@@ -1,13 +1,16 @@
 //! Selected Rust crate Copy-absence proof. The SQL bounds every arm to one
 //! selected unit and this reader folds its rows before releasing the statement.
 
+pub use brokk_bifrost_store_api::rust_copy_absence::{
+    RustCopyAbsence, RustCopyAbsenceRead, RustCopyAbsenceReason,
+};
+
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
 use brokk_bifrost_semantic::analyzer::semantic::read_ledger::LookupQuestion;
 use rusqlite::{params, types::ValueRef};
 
 use super::resolution::with_resolution_read_progress_handler;
-use super::resolution_selection::SelectedResolutionMountInventory;
 use super::rust_drop_inventory::rust_summary_current_digest;
 use super::{AnalyzerStore, Result, StoreError, WorkspaceSnapshots};
 use crate::analyzer::canonical_hash::CanonicalHasher;
@@ -49,12 +52,10 @@ pub(crate) const RUST_COPY_ABSENCE_QUESTION_SQL: &str =
              JOIN resolution_rust_declaration_authorities AS authority
                ON authority.blob_id = declaration.blob_id
               AND authority.declaration = declaration.declaration_id
-             JOIN rust_resolution_unit_summary_exports AS e
+             JOIN rust_resolution_unit_summary_exports_surface AS e
                ON e.summary_id = m.summary_id
               AND e.declaration_member_ordinal = m.member_ordinal
-              /* Rust child sites use the retained derived-from blob. */
-              AND m.blob_id = authority.blob_id
-              AND e.declaration_site = authority.source_site
+              AND e.declaration_site_surface_ordinal = (SELECT surface_ordinal FROM temp.surface_dense WHERE blob_id=attachment.blob_id AND id_space=0 AND dense_id=authority.source_site)
               AND e.origin = 'declaration' AND e.namespace = 'type'
              JOIN resolution_identities AS identity ON identity.id = e.identity_id
              WHERE blob.blob_oid = ?2 AND blob.lang = 'rust'
@@ -63,56 +64,6 @@ pub(crate) const RUST_COPY_ABSENCE_QUESTION_SQL: &str =
              ORDER BY u.unit_key, e.module_path, identity.identity_digest";
 
 pub(crate) const RUST_COPY_ABSENCE_SQL: &str = include_str!("rust_copy_absence.sql");
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RustCopyAbsenceReason {
-    CensusMissing,
-    CensusCorrupt,
-    Boundary(u8),
-    ModuleUniverseOpen,
-    UnresolvedSubject,
-    AliasSubject,
-    UnpairedImpl,
-    MatchingTraitImpl,
-    PublicationIncomplete,
-}
-
-impl RustCopyAbsenceReason {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::CensusMissing => "rust_copy.census_missing",
-            Self::CensusCorrupt => "rust_copy.census_corrupt",
-            Self::Boundary(0) => "rust_copy.boundary_macro",
-            Self::Boundary(1) => "rust_copy.boundary_derive",
-            Self::Boundary(2) => "rust_copy.boundary_expanding_attribute",
-            Self::Boundary(3) => "rust_copy.boundary_internal_attribute",
-            Self::Boundary(4) => "rust_copy.boundary_syntax_error",
-            Self::Boundary(_) => "rust_copy.census_corrupt",
-            Self::ModuleUniverseOpen => "rust_copy.module_universe_open",
-            Self::UnresolvedSubject => "rust_copy.unresolved_subject",
-            Self::AliasSubject => "rust_copy.alias_subject",
-            Self::UnpairedImpl => "rust_copy.unpaired_impl",
-            Self::MatchingTraitImpl => "rust_copy.matching_trait_impl",
-            Self::PublicationIncomplete => "rust_copy.publication_incomplete",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RustCopyAbsence {
-    Absent { digest: StableDigest },
-    Unknown(RustCopyAbsenceReason),
-}
-
-/// One evaluated Copy question and the census rows it visited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RustCopyAbsenceRead {
-    pub answer: RustCopyAbsence,
-    pub rows: usize,
-    /// Absence that only the missing Current verdict turned into Unknown.
-    /// Measures what the full-unit gate withholds.
-    pub negative_withheld_by_currentness: bool,
-}
 
 fn digest(bytes: Vec<u8>, column: &str) -> Result<StableDigest> {
     let array: [u8; 32] = bytes.try_into().map_err(|_| {
@@ -180,7 +131,7 @@ impl AnalyzerStore {
     pub fn rust_copy_absence_answer(
         &self,
         snapshots: &WorkspaceSnapshots,
-        selection: Option<&SelectedResolutionMountInventory<'_>>,
+        selection: Option<&dyn brokk_bifrost_resolution::inventory::SelectedMountInventory>,
         question: &LookupQuestion,
         selected_stdlib_revision: Option<&str>,
         cancellation: &CancellationToken,
@@ -402,7 +353,7 @@ impl AnalyzerStore {
             }))
         };
         let result = if let Some(selection_cancel) =
-            selection.map(SelectedResolutionMountInventory::selected_read_cancellation)
+            selection.map(|selection| selection.selected_read_cancellation())
         {
             with_resolution_read_progress_handler(&conn, &selection_cancel, |conn| {
                 with_resolution_read_progress_handler(conn, cancellation, scan)
@@ -425,6 +376,63 @@ mod tests {
     use super::super::planner_statistics::pinned_plans::pinned_queries;
 
     #[test]
+    fn copy_absence_keeps_gap_multiplicity_and_selected_unit_boundary() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        store
+            .select_writer_workspace_snapshots(&conn, &Default::default())
+            .unwrap();
+        let _fixture = super::super::sealed_families::Fixture::new(&conn);
+        for id in 1..=2_i64 {
+            let unit_key = vec![id as u8; 32];
+            let digest = vec![(id + 2) as u8; 32];
+            conn.execute(
+                "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state)
+                 VALUES(?1,'rust','rust_crate',?2,?3,'test',zeroblob(32),1,zeroblob(32),'complete')",
+                rusqlite::params![id, unit_key, digest],
+            ).unwrap();
+            super::super::insert_selected_rust_copy_fixture(&conn, id).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO rust_resolution_unit_summary_gaps VALUES
+               (1,'external_dependency','public-module-surface:shared',jsonb('{}')),
+               (1,'conditional_binding','ignored',jsonb('{}')),
+               (2,'external_dependency','other-unit',jsonb('{}'));
+             INSERT INTO rust_resolution_unit_summary_public_surface_gaps VALUES
+               (1,'external_dependency','public-module-surface:shared');",
+        )
+        .unwrap();
+        let mut statement = conn.prepare(super::RUST_COPY_ABSENCE_SQL).unwrap();
+        let mut rows = statement
+            .query(rusqlite::params![
+                vec![1_u8; 32],
+                vec![1_u8; 32],
+                "crate",
+                vec![0_u8; 32]
+            ])
+            .unwrap();
+        let mut gaps = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            if row.get::<_, i64>(0).unwrap() == 5 {
+                gaps.push((
+                    row.get::<_, String>(1).unwrap(),
+                    row.get::<_, String>(2).unwrap(),
+                ));
+            }
+        }
+        assert_eq!(
+            gaps,
+            vec![
+                (
+                    "external_dependency".into(),
+                    "public-module-surface:shared".into()
+                );
+                2
+            ]
+        );
+    }
+
+    #[test]
     #[hardwon(
         "#6394: cross-file reads must seek by key; the impl and gap arms now read unit-summary rows"
     )]
@@ -434,16 +442,6 @@ mod tests {
         store
             .select_writer_workspace_snapshots(&conn, &Default::default())
             .unwrap();
-        for (name, sql) in [
-            ("question", super::RUST_COPY_ABSENCE_QUESTION_SQL),
-            ("answer", super::RUST_COPY_ABSENCE_SQL),
-        ] {
-            let tables = super::super::rust_drop_inventory::topology_tables_read(&conn, sql);
-            assert!(
-                tables.is_empty(),
-                "Copy {name} reads topology tables {tables:?}"
-            );
-        }
         let query = pinned_queries()
             .into_iter()
             .find(|query| query.name == "rust_copy_absence")
@@ -460,11 +458,14 @@ mod tests {
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
             for expected in [
+                // Translate the source impl once and seek the paired endpoint.
+                "rust_resolution_unit_summary_trait_endpoints_surface_impl (summary_id=? AND member_ordinal=? AND impl_declaration_surface_ordinal=?)",
+                "resolution_rust_declaration_authorities_source_site (blob_id=? AND source_site=?)",
                 // per-member inherent and unresolved-inherent counts
-                "rust_summary_inherent_declaration (summary_id=? AND impl_member_ordinal=? AND impl_declaration_id=?)",
-                "rust_summary_unresolved_inherent_declaration (summary_id=? AND impl_member_ordinal=? AND impl_declaration_id=?)",
+                "rust_summary_inherent_surface_declaration (summary_id=? AND impl_member_ordinal=? AND impl_declaration_surface_ordinal=?)",
+                "rust_summary_unresolved_inherent_surface_declaration (summary_id=? AND impl_member_ordinal=? AND impl_declaration_surface_ordinal=?)",
                 // the foreign subject's one declaration export, by name form
-                "rust_summary_decl_export_endpoint (summary_id=? AND module_path=? AND namespace=? AND name=?",
+                "rust_summary_decl_export_surface_endpoint (summary_id=? AND module_path=? AND namespace=? AND name=?",
                 // the subject rows of one impl member
                 "SEARCH h USING PRIMARY KEY (summary_id=? AND impl_member_ordinal=?)",
             ] {
@@ -473,21 +474,24 @@ mod tests {
                     "{state:?}: missing {expected}: {plan:?}"
                 );
             }
-            // The gap arm reads both summary gap tables of the one selected unit.
             assert!(
-                plan.iter()
-                    .any(|step| step.contains("gaps") && step.contains("summary_id=?")),
-                "{state:?}: the gap arm does not seek by summary: {plan:?}"
+                plan.iter().any(|step| step.starts_with("LIST SUBQUERY")),
+                "{state:?} must build the macro-name lookup once: {plan:?}"
             );
-            // No arm reads a topology table (plan text names tables by alias, so
-            // the authorizer below checks reads through views and aliases), and
-            // no summary table is read by a scan of every unit.
+            // The gap arm reads both summary gap tables of the one selected unit.
+            assert_eq!(
+                plan.iter()
+                    .filter(|step| step.starts_with("SEARCH g USING ")
+                        && step.contains("(summary_id=?)"))
+                    .count(),
+                2,
+                "{state:?}: both gap arms must seek by summary: {plan:?}"
+            );
+            // No summary table is read by a scan of every unit.
             for step in &plan {
                 assert!(
                     !step.contains("rust_crate_")
-                        // The pairs CTE's own automatic index is not a table probe.
-                        && !(step.contains("AUTOMATIC")
-                            && (step.contains("inherent") || step.contains("gaps")))
+                        && !step.contains("AUTOMATIC")
                         && !(step.starts_with("SCAN")
                             && step.contains("rust_resolution_unit_summary_")),
                     "{state:?}: {step}: {plan:?}"

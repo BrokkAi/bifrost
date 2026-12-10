@@ -50,7 +50,7 @@ use std::time::Instant;
 // from the PY14-PY21 lane. Version 11 separately added origin/master vocabulary
 // and polynomial Python regex-risk postings (#4324); version 12 combines them.
 // Version 13 separates normalized node cardinality from node-and-role work (#5297).
-pub const STRUCTURAL_INDEX_REPRESENTATION_VERSION: u32 = 13;
+pub const STRUCTURAL_INDEX_REPRESENTATION_VERSION: u32 = 14;
 const MAX_INDEX_FILES: usize = 1_000_000;
 const MAX_INDEX_FACT_NODES: u64 = 100_000_000;
 const MAX_INDEX_SOURCE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -183,6 +183,42 @@ struct RolePostingKey {
 type KindNamePostings = HashMap<Box<str>, Vec<(NormalizedKind, Box<[FactAddress]>)>>;
 type MutableKindNamePostings = HashMap<Box<str>, Vec<(NormalizedKind, Vec<FactAddress>)>>;
 
+// The common, unread-free case has exactly the old recovered-files footprint.
+// Extra allocations exist only when a file actually has unread item regions.
+#[derive(Debug)]
+struct UnreadItemFile {
+    file_id: u32,
+    regions: Box<[crate::analyzer::Range]>,
+}
+
+#[derive(Debug)]
+struct CoverageWithUnread {
+    recovered: Box<[u32]>,
+    unread: Box<[UnreadItemFile]>,
+}
+
+#[derive(Debug)]
+enum CoverageIndex {
+    RecoveredOnly(Box<[u32]>),
+    WithUnread(Box<CoverageWithUnread>),
+}
+
+impl CoverageIndex {
+    fn recovered(&self) -> &[u32] {
+        match self {
+            Self::RecoveredOnly(ids) => ids,
+            Self::WithUnread(coverage) => &coverage.recovered,
+        }
+    }
+
+    fn unread(&self) -> &[UnreadItemFile] {
+        match self {
+            Self::RecoveredOnly(_) => &[],
+            Self::WithUnread(coverage) => &coverage.unread,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SnapshotStructuralIndex {
     charge: AllocationCharge,
@@ -200,7 +236,7 @@ pub struct SnapshotStructuralIndex {
     /// Ids of the files that carry recovered regions (#3777). A node that
     /// syntax recovery removed has no posting, so no candidate set can name
     /// these files; a query that visits only candidate files adds them.
-    recovered_files: Box<[u32]>,
+    coverage: CoverageIndex,
     fact_nodes: u64,
     /// Raw: compared with `max_retained_bytes`, unchanged until the R follow-up.
     retained_bytes: u64,
@@ -274,8 +310,8 @@ impl SnapshotStructuralIndex {
     /// Every recovered path, including one with no candidate fact.
     pub fn recovered_inventory(&self) -> (StableDigest, Vec<ProjectFile>) {
         let mut hasher = CanonicalHasher::new(b"bifrost-structural-recovered-inventory:v1");
-        let mut paths = Vec::with_capacity(self.recovered_files.len());
-        for id in self.recovered_files.iter() {
+        let mut paths = Vec::with_capacity(self.coverage.recovered().len());
+        for id in self.coverage.recovered().iter() {
             let file = &self.files[*id as usize];
             hasher.field(
                 "path",
@@ -285,6 +321,42 @@ impl SnapshotStructuralIndex {
             paths.push(file.file.clone());
         }
         (StableDigest::from_array(hasher.finish()), paths)
+    }
+
+    pub fn unread_item_inventory(&self) -> (StableDigest, Vec<ProjectFile>) {
+        let mut hasher = CanonicalHasher::new(b"bifrost-structural-unread-item-inventory:v1");
+        let mut paths = Vec::with_capacity(self.coverage.unread().len());
+        for entry in self.coverage.unread() {
+            let file = &self.files[entry.file_id as usize];
+            hasher.field(
+                "path",
+                brokk_bifrost_core::path_utils::rel_path_string(&file.file).as_bytes(),
+            );
+            hasher.field("facts", file.selection_digest.as_bytes());
+            for range in &entry.regions {
+                hasher.field("start", &(range.start_byte as u64).to_be_bytes());
+                hasher.field("end", &(range.end_byte as u64).to_be_bytes());
+            }
+            paths.push(file.file.clone());
+        }
+        (StableDigest::from_array(hasher.finish()), paths)
+    }
+
+    pub fn files_with_unread_item_regions(&self) -> impl Iterator<Item = &ProjectFile> {
+        self.coverage
+            .unread()
+            .iter()
+            .map(|entry| &self.files[entry.file_id as usize].file)
+    }
+
+    pub fn unread_item_regions(&self, file: &ProjectFile) -> &[crate::analyzer::Range] {
+        let Some(id) = self.file_ids.get(file) else {
+            return &[];
+        };
+        let entries = self.coverage.unread();
+        entries
+            .binary_search_by_key(id, |entry| entry.file_id)
+            .map_or(&[], |position| &entries[position].regions)
     }
 
     pub const fn content_identity(&self) -> WorkspaceContentIdentity {
@@ -306,7 +378,8 @@ impl SnapshotStructuralIndex {
 
     /// The indexed files that carry recovered regions, in file-id order.
     pub fn files_with_recovered_regions(&self) -> impl Iterator<Item = &ProjectFile> {
-        self.recovered_files
+        self.coverage
+            .recovered()
             .iter()
             .map(|id| &self.files[*id as usize].file)
     }
@@ -818,6 +891,7 @@ pub struct SnapshotStructuralIndexCache {
 struct ProviderIndexBudget {
     estimated_retained_bytes: u64,
     max_retained_bytes: u64,
+    share_bytes: u64,
 }
 
 /// Size one provider's posting index against the workspace it indexes.
@@ -832,9 +906,9 @@ struct ProviderIndexBudget {
 /// memo budget however many providers there are. The floor keeps a provider
 /// whose index costs per file rather than per byte from being apportioned out
 /// of existence, and adds at most one sixty-fourth of the budget per provider
-/// on top. The estimate caps both, because a provider is never handed more
-/// budget than its own index can use, so the retained total is bounded by the
-/// workspace's own size whenever that is the smaller number.
+/// on top. The source estimate caps the ordinary index cost. During a build,
+/// the actual sparse unread-region inventory extends that estimate by its own
+/// retained bytes, still capped by the provider's share.
 fn provider_index_budget(
     memo_budget_bytes: u64,
     census: StructuralIndexCensus,
@@ -856,6 +930,7 @@ fn provider_index_budget(
         estimated_retained_bytes,
         max_retained_bytes: estimated_retained_bytes
             .min(apportioned.max(memo_budget_bytes / MINIMUM_INDEX_BUDGET_DIVISOR)),
+        share_bytes: apportioned.max(memo_budget_bytes / MINIMUM_INDEX_BUDGET_DIVISOR),
     }
 }
 
@@ -1054,7 +1129,9 @@ impl SnapshotStructuralIndexCache {
                 // the build would walk, so a provider whose index cannot fit
                 // is rejected here for zero build work rather than after the
                 // build measures the finished index (#2879).
-                let max_retained_bytes = match provider.structural_index_census(&files) {
+                let (max_retained_bytes, share_bytes) = match provider
+                    .structural_index_census(&files)
+                {
                     Some(census) => {
                         let budget = provider_index_budget(self.construction_budget_bytes, census);
                         crate::profiling::note_with(|| {
@@ -1083,15 +1160,20 @@ impl SnapshotStructuralIndexCache {
                                 build: StructuralIndexBuildMetrics::default(),
                             };
                         }
-                        budget.max_retained_bytes
+                        (budget.max_retained_bytes, budget.share_bytes)
                     }
-                    None => self.construction_budget_bytes / UNCENSUSED_INDEX_BUDGET_DIVISOR,
+                    None => {
+                        let limit =
+                            self.construction_budget_bytes / UNCENSUSED_INDEX_BUDGET_DIVISOR;
+                        (limit, limit)
+                    }
                 };
                 match build_index(
                     provider,
                     files,
                     cancellation,
                     max_retained_bytes,
+                    share_bytes,
                     key.content_identity,
                 ) {
                     Ok((_index, build)) if cancellation.is_cancelled() => {
@@ -1333,9 +1415,12 @@ fn build_index(
     provider: &dyn StructuralFactProvider,
     files: Vec<ProjectFile>,
     cancellation: &CancellationToken,
-    max_retained_bytes: u64,
+    base_retained_bytes: u64,
+    share_bytes: u64,
     content_identity: WorkspaceContentIdentity,
 ) -> Result<(SnapshotStructuralIndex, StructuralIndexBuildMetrics), BuildFailure> {
+    let mut max_retained_bytes = base_retained_bytes;
+    let mut unread_retained_bytes = 0u64;
     let started = Instant::now();
     debug_assert!(files.windows(2).all(|pair| pair[0] < pair[1]));
     let mut metrics = StructuralIndexBuildMetrics::default();
@@ -1389,6 +1474,7 @@ fn build_index(
     }
     // Do not reserve provider-sized index tables until the fixed-footprint
     // preflight has proved that this snapshot is viable for the cache budget.
+    let mut unread_files: Vec<UnreadItemFile> = Vec::new();
     let mut indexed_files = Vec::with_capacity(files.len());
     let mut file_ids = map_with_capacity(files.len());
     let mut kind_rows: HashMap<NormalizedKind, Vec<FactAddress>> = HashMap::default();
@@ -1474,6 +1560,65 @@ fn build_index(
                     "structural index node-and-role fact limit exceeded",
                     metrics,
                 ));
+            }
+            let unread_item_regions =
+                provider
+                    .structural_unread_item_regions(file)
+                    .ok_or_else(|| {
+                        unavailable_failure(
+                            started,
+                            "structural item-region census unavailable",
+                            metrics,
+                        )
+                    })?;
+            if !unread_item_regions.is_empty() {
+                let first = unread_files.is_empty();
+                unread_retained_bytes = unread_retained_bytes
+                    .saturating_add(size_of::<UnreadItemFile>() as u64)
+                    .saturating_add((unread_item_regions.len() as u64).saturating_mul(size_of::<
+                        crate::analyzer::Range,
+                    >(
+                    )
+                        as u64));
+                if first {
+                    unread_retained_bytes =
+                        unread_retained_bytes
+                            .saturating_add(size_of::<CoverageWithUnread>() as u64);
+                }
+                // The ordinary source estimate predates this inventory. Add its
+                // actual retained cost, without exceeding the provider's share.
+                max_retained_bytes = base_retained_bytes
+                    .saturating_add(unread_retained_bytes)
+                    .min(share_bytes);
+                estimated_working_bytes = estimated_working_bytes
+                    .saturating_add(
+                        (unread_item_regions.capacity() as u64).saturating_mul(size_of::<
+                            crate::analyzer::Range,
+                        >(
+                        )
+                            as u64),
+                    )
+                    .saturating_add(
+                        (if first { 4 } else { 2 }) * size_of::<UnreadItemFile>() as u64,
+                    )
+                    .saturating_add(if first {
+                        size_of::<CoverageWithUnread>() as u64
+                    } else {
+                        0
+                    });
+            }
+            if working_budget_exceeded(estimated_working_bytes, max_retained_bytes) {
+                return Err(unavailable_failure(
+                    started,
+                    "structural index construction-byte limit exceeded",
+                    metrics,
+                ));
+            }
+            if !unread_item_regions.is_empty() {
+                unread_files.push(UnreadItemFile {
+                    file_id,
+                    regions: unread_item_regions.into_boxed_slice(),
+                });
             }
             file_ids.insert(file.clone(), file_id);
             indexed_files.push(StructuralIndexFile {
@@ -1763,6 +1908,14 @@ fn build_index(
         .filter(|(_, file)| !file.recovered_regions.is_empty())
         .map(|(id, _)| u32::try_from(id).expect("structural index file ids fit in u32"))
         .collect();
+    let coverage = if unread_files.is_empty() {
+        CoverageIndex::RecoveredOnly(recovered_files)
+    } else {
+        CoverageIndex::WithUnread(Box::new(CoverageWithUnread {
+            recovered: recovered_files,
+            unread: unread_files.into_boxed_slice(),
+        }))
+    };
     let mut index = SnapshotStructuralIndex {
         charge: AllocationCharge::default(),
         content_identity,
@@ -1773,7 +1926,7 @@ fn build_index(
         kind_name_postings,
         role_postings,
         source_trigram_filters: source_trigram_filters.into_boxed_slice(),
-        recovered_files,
+        coverage,
         fact_nodes: metrics.fact_nodes,
         retained_bytes: 0,
         allocated_bytes: 0,
@@ -1906,7 +2059,30 @@ fn retained_bytes(
                 .saturating_mul(size_of::<super::facts::RecoveredRegion>()),
         );
     }
-    bytes.add_buffer(index.recovered_files.len().saturating_mul(size_of::<u32>()));
+    if let CoverageIndex::WithUnread(coverage) = &index.coverage {
+        bytes.add_buffer(size_of::<CoverageWithUnread>());
+        bytes.add_buffer(
+            coverage
+                .unread
+                .len()
+                .saturating_mul(size_of::<UnreadItemFile>()),
+        );
+        for entry in &coverage.unread {
+            bytes.add_buffer(
+                entry
+                    .regions
+                    .len()
+                    .saturating_mul(size_of::<crate::analyzer::Range>()),
+            );
+        }
+    }
+    bytes.add_buffer(
+        index
+            .coverage
+            .recovered()
+            .len()
+            .saturating_mul(size_of::<u32>()),
+    );
     bytes.add_table::<ProjectFile, u32>(index.file_ids.capacity());
     bytes.add_table::<NormalizedKind, Box<[FactAddress]>>(index.kind_postings.capacity());
     bytes.add_table::<Box<str>, Box<[FactAddress]>>(index.name_postings.capacity());
@@ -1990,6 +2166,7 @@ mod tests {
     struct FakeProvider {
         files: Vec<ProjectFile>,
         facts: HashMap<ProjectFile, Arc<FileFacts>>,
+        unread_count: usize,
         /// What this provider reports before a build. `None` models a
         /// third-party provider that cannot answer, which leaves the build
         /// governed by its own construction limits.
@@ -2045,6 +2222,18 @@ mod tests {
                 gate.wait();
             }
             self.facts.get(file).cloned()
+        }
+
+        fn structural_unread_item_regions(&self, _file: &ProjectFile) -> Option<Vec<Range>> {
+            Some(vec![
+                Range {
+                    start_byte: 0,
+                    end_byte: 1,
+                    start_line: 1,
+                    end_line: 1,
+                };
+                self.unread_count
+            ])
         }
 
         fn structural_extraction_count(&self) -> u64 {
@@ -2145,6 +2334,7 @@ mod tests {
         FakeProvider {
             files: vec![file.clone()],
             facts: HashMap::from_iter([(file, Arc::new(facts))]),
+            unread_count: 0,
             census: None,
             gate: None,
         }
@@ -2199,6 +2389,7 @@ mod tests {
             provider,
             files,
             &CancellationToken::default(),
+            max_retained_bytes,
             max_retained_bytes,
             content_identity,
         )
@@ -2257,6 +2448,7 @@ mod tests {
         FakeProvider {
             files: vec![file.clone()],
             facts: HashMap::from_iter([(file, Arc::new(facts))]),
+            unread_count: 0,
             census: None,
             gate: None,
         }
@@ -2514,6 +2706,7 @@ mod tests {
         let provider = FakeProvider {
             files: vec![file.clone()],
             facts: HashMap::from_iter([(file.clone(), Arc::new(facts))]),
+            unread_count: 0,
             census: None,
             gate: None,
         };
@@ -3021,6 +3214,152 @@ mod tests {
         assert_eq!(cache.len_for_test(), 0);
     }
 
+    // These are the layouts at master e0b353889e5. Keeping the empty
+    // inventory in the existing recovered-files slot makes the raw index cost
+    // identical for a macro-free provider, including its per-file footprint.
+    #[allow(dead_code)]
+    struct MasterIndexFile {
+        file: ProjectFile,
+        selection_digest: StableDigest,
+        source_bytes: u64,
+        node_count: u32,
+        fact_nodes: u32,
+        recovered_regions: Box<[super::super::facts::RecoveredRegion]>,
+    }
+
+    #[allow(dead_code)]
+    struct MasterSnapshotIndex {
+        charge: AllocationCharge,
+        content_identity: WorkspaceContentIdentity,
+        files: Box<[MasterIndexFile]>,
+        file_ids: HashMap<ProjectFile, u32>,
+        kind_postings: HashMap<NormalizedKind, Box<[FactAddress]>>,
+        name_postings: HashMap<Box<str>, Box<[FactAddress]>>,
+        kind_name_postings: KindNamePostings,
+        role_postings: HashMap<RolePostingKey, Box<[FactAddress]>>,
+        source_trigram_filters: Box<[u64]>,
+        recovered_files: Box<[u32]>,
+        fact_nodes: u64,
+        retained_bytes: u64,
+        allocated_bytes: u64,
+    }
+
+    #[test]
+    #[hardwon("#14077: empty item inventories must not change the master index footprint")]
+    fn macro_free_index_size_matches_master() {
+        let provider = provider();
+        let (index, _) = build_index_for_test(&provider, 32 * 1024, content(1)).unwrap();
+        assert!(matches!(index.coverage, CoverageIndex::RecoveredOnly(_)));
+        assert_eq!(
+            size_of::<StructuralIndexFile>(),
+            size_of::<MasterIndexFile>()
+        );
+        assert_eq!(
+            size_of::<SnapshotStructuralIndex>(),
+            size_of::<MasterSnapshotIndex>()
+        );
+        // Recompute the complete raw total using the e0b353889e5 accounting,
+        // independently of retained_bytes(), including every owned buffer.
+        let mut master_bytes = (size_of::<MasterSnapshotIndex>()
+            + 2 * size_of::<Arc<MasterSnapshotIndex>>()
+            + index.files.len() * size_of::<MasterIndexFile>()
+            + std::mem::size_of_val(index.coverage.recovered())
+            + index.source_trigram_filters.len() * size_of::<u64>())
+            as u64;
+        master_bytes += hash_table_allocation_bytes::<ProjectFile, u32>(index.file_ids.capacity());
+        master_bytes += hash_table_allocation_bytes::<NormalizedKind, Box<[FactAddress]>>(
+            index.kind_postings.capacity(),
+        );
+        master_bytes += hash_table_allocation_bytes::<Box<str>, Box<[FactAddress]>>(
+            index.name_postings.capacity(),
+        );
+        master_bytes += hash_table_allocation_bytes::<
+            Box<str>,
+            Vec<(NormalizedKind, Box<[FactAddress]>)>,
+        >(index.kind_name_postings.capacity());
+        master_bytes += hash_table_allocation_bytes::<RolePostingKey, Box<[FactAddress]>>(
+            index.role_postings.capacity(),
+        );
+        master_bytes += index
+            .files
+            .iter()
+            .map(|file| {
+                file.recovered_regions.len() * size_of::<super::super::facts::RecoveredRegion>()
+            })
+            .sum::<usize>() as u64;
+        master_bytes += index
+            .name_postings
+            .iter()
+            .map(|(name, posting)| name.len() + posting.len() * size_of::<FactAddress>())
+            .sum::<usize>() as u64;
+        master_bytes += index
+            .role_postings
+            .iter()
+            .map(|(key, posting)| key.value.len() + posting.len() * size_of::<FactAddress>())
+            .sum::<usize>() as u64;
+        master_bytes += index
+            .kind_name_postings
+            .iter()
+            .map(|(name, combinations)| {
+                name.len()
+                    + combinations.capacity() * size_of::<(NormalizedKind, Box<[FactAddress]>)>()
+                    + combinations
+                        .iter()
+                        .map(|(_, posting)| posting.len() * size_of::<FactAddress>())
+                        .sum::<usize>()
+            })
+            .sum::<usize>() as u64;
+        master_bytes += index
+            .kind_postings
+            .values()
+            .map(|posting| posting.len() * size_of::<FactAddress>())
+            .sum::<usize>() as u64;
+        assert_eq!(index.retained_bytes, master_bytes);
+    }
+
+    #[test]
+    #[hardwon("#14077: sparse item inventory gets its exact retained allowance")]
+    fn unread_inventory_retention_allowance_boundary() {
+        let mut provider = provider();
+        let (without, _) = build_index_for_test(&provider, 32 * 1024, content(1)).unwrap();
+        provider.unread_count = 2;
+        let (with, _) = build_index_for_test(&provider, 32 * 1024, content(1)).unwrap();
+        let extra = (size_of::<CoverageWithUnread>()
+            + size_of::<UnreadItemFile>()
+            + 2 * size_of::<Range>()) as u64;
+        assert_eq!(with.retained_bytes, without.retained_bytes + extra);
+        assert_eq!(with.unread_item_regions(&provider.files[0]).len(), 2);
+        let files = provider.structural_files();
+        let cancellation = CancellationToken::default();
+        assert!(
+            build_index(
+                &provider,
+                files.clone(),
+                &cancellation,
+                without.retained_bytes,
+                with.retained_bytes,
+                content(1)
+            )
+            .is_ok()
+        );
+        assert!(matches!(build_index(&provider, files, &cancellation,
+            without.retained_bytes, with.retained_bytes - 1, content(1)),
+            Err(BuildFailure::Unavailable { reason, .. })
+                if &*reason == "structural index retained-byte limit exceeded"));
+    }
+
+    #[test]
+    #[hardwon("#14077: unread region arrays bypassed the index construction budget")]
+    fn unread_regions_are_charged_during_index_construction() {
+        let mut provider = provider();
+        assert!(build_index_for_test(&provider, 32 * 1024, content(1)).is_ok());
+        provider.unread_count = 100_000;
+        let failure = build_index_for_test(&provider, 32 * 1024, content(1))
+            .expect_err("the region array must exhaust the construction budget");
+        assert!(matches!(failure, BuildFailure::Unavailable { reason, .. }
+            if &*reason == "structural index construction-byte limit exceeded"));
+    }
+
     #[test]
     fn long_identifier_is_rejected_before_index_key_allocation_exceeds_budget() {
         let temp = tempfile::tempdir().expect("temp dir").keep();
@@ -3065,6 +3404,7 @@ mod tests {
         let provider = FakeProvider {
             files: vec![file.clone()],
             facts: HashMap::from_iter([(file, Arc::new(facts))]),
+            unread_count: 0,
             census: None,
             gate: None,
         };

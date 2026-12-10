@@ -3,6 +3,8 @@
 //! Inactive item-macro inputs use the same exact reason-closure mechanism as
 //! derive helpers. Only predicates false in every selected membership close;
 //! active or unknown predicates retain the original frontier.
+//! Active placed modules have a separate match-time eligibility memo; they
+//! never publish a global closure, because Macro lookups remain open (#15855).
 //!
 //! A Rust item that carries a derive may carry a bare attribute that is really
 //! an inert helper of that derive (`#[serde(..)]`). The producer cannot tell
@@ -25,7 +27,6 @@ use crate::analyzer::resolution::{
     LoweringGapOrigin, ResolutionCompletion, ResolutionIncompleteReason,
     SelectedResolutionMountOrdinal, SemanticId,
 };
-use crate::analyzer::store::Result;
 use crate::analyzer::store::resolution_prepare::resolution_rows::{
     gap_origin_code, namespace_code,
 };
@@ -33,6 +34,7 @@ use crate::analyzer::store::resolution_selection::SelectedResolutionMountInvento
 use crate::analyzer::store::resolution_stage::{
     SelectedResolutionStage, SelectedResolutionStageOutcome,
 };
+use crate::analyzer::store::{Result, StoreError};
 use crate::hash::{HashMap, HashSet};
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
 use brokk_bifrost_core::analyzer::structural::resolution::ResolutionGapOriginKind;
@@ -48,18 +50,29 @@ pub(in crate::analyzer::store) struct DeriveHelperDecisions {
     enabled: bool,
     mounts: HashSet<u32>,
     reasons: HashSet<(u32, u32)>,
+    placed_modules: HashMap<u32, Vec<ActivePlacedModuleBoundary>>,
 }
 
 impl DeriveHelperDecisions {
     pub(in crate::analyzer::store) fn clear(&mut self) {
         self.mounts.clear();
         self.reasons.clear();
+        self.placed_modules.clear();
     }
 
     fn contains(&self, mount: u32, reason: Option<u32>) -> bool {
         self.mounts.contains(&mount)
             || reason.is_some_and(|reason| self.reasons.contains(&(mount, reason)))
     }
+}
+
+/// A source-owned boundary eligible only at a non-Macro match. It is never
+/// inserted into the request-wide closed-reason relation (#15855).
+#[derive(Clone, Copy)]
+pub(in crate::analyzer::store) struct ActivePlacedModuleBoundary {
+    pub mount: u32,
+    pub reason: u32,
+    pub terminal: i64,
 }
 
 impl SelectedResolutionMountInventory<'_> {
@@ -71,6 +84,150 @@ impl SelectedResolutionMountInventory<'_> {
     #[cfg(any(test, feature = "test-support"))]
     pub(in crate::analyzer::store) fn derive_helper_decisions_enabled_for_test(&self) -> bool {
         self.derive_helper_decisions().borrow().enabled
+    }
+
+    /// One shared A1 proof for forward terminal matching and reverse inventory.
+    /// Eligibility is independent of the consuming namespace; consumers must
+    /// explicitly establish non-Macro scope. Canonical paths remain unchanged.
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub(in crate::analyzer::store) fn active_placed_module_boundaries_of_mounts(
+        &self,
+        mounts: impl IntoIterator<Item = u32>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Vec<ActivePlacedModuleBoundary>>> {
+        if !self.derive_helper_decisions().borrow().enabled {
+            return Ok(Some(Vec::new()));
+        }
+        let mut mounts = mounts.into_iter().collect::<Vec<_>>();
+        mounts.sort_unstable();
+        mounts.dedup();
+        let undecided = {
+            let decisions = self.derive_helper_decisions().borrow();
+            mounts
+                .iter()
+                .copied()
+                .filter(|mount| !decisions.placed_modules.contains_key(mount))
+                .collect::<Vec<_>>()
+        };
+        if !undecided.is_empty() {
+            let reached = undecided
+                .iter()
+                .map(|mount| (*mount, Option::<u32>::None))
+                .collect::<Vec<_>>();
+            let connection = self.connection();
+            let origin = gap_origin_code(LoweringGapOrigin::from_kind(
+                ResolutionGapOriginKind::UnsupportedPlacementBoundary,
+            ));
+            let Some(rows) = crate::analyzer::store::resolution::read_resolution_statement(
+                connection,
+                cancellation,
+                |connection| {
+                    let rows = connection
+                        .prepare_cached(rust_crate_context::ACTIVE_PLACED_MODULES)?
+                        .query_map(
+                            rusqlite::params![
+                                origin,
+                                serde_json::to_string(&reached)
+                                    .expect("placement requests serialize")
+                            ],
+                            |row| {
+                                Ok((
+                                    row.get::<_, u32>(0)?,
+                                    row.get::<_, u32>(1)?,
+                                    row.get::<_, i64>(2)?,
+                                    row.get::<_, u32>(3)?,
+                                ))
+                            },
+                        )?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(Some(rows))
+                },
+            )?
+            else {
+                return Ok(None);
+            };
+            let mut proofs = undecided
+                .iter()
+                .map(|mount| (*mount, Vec::new()))
+                .collect::<HashMap<_, _>>();
+            let mut requested = Vec::with_capacity(rows.len());
+            for (mount, reason, blob, site) in rows {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let identity =
+                    crate::analyzer::resolution::fact_lowering::placement_terminal_node_identity(
+                        brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId::new(site),
+                    );
+                requested.push((
+                    mount,
+                    reason,
+                    blob,
+                    crate::analyzer::store::resolution_lexical::hex_digest(identity.digest()),
+                ));
+            }
+            if !requested.is_empty() {
+                let Some(terminals) =
+                    crate::analyzer::store::resolution::read_resolution_statement(
+                        connection,
+                        cancellation,
+                        |connection| {
+                            let rows = connection
+                                .prepare_cached(rust_crate_context::PLACEMENT_TERMINAL_NODE)?
+                                .query_map(
+                                    [serde_json::to_string(&requested)
+                                        .expect("placement terminal requests serialize")],
+                                    |row| {
+                                        Ok((
+                                            row.get::<_, u32>(0)?,
+                                            row.get::<_, u32>(1)?,
+                                            row.get::<_, i64>(2)?,
+                                        ))
+                                    },
+                                )?
+                                .collect::<rusqlite::Result<Vec<_>>>()?;
+                            Ok(Some(rows))
+                        },
+                    )?
+                else {
+                    return Ok(None);
+                };
+                for (mount, reason, terminal) in terminals {
+                    if cancellation.is_cancelled() {
+                        return Ok(None);
+                    }
+                    proofs
+                        .get_mut(&mount)
+                        .expect("a reached mount owns its proof")
+                        .push(ActivePlacedModuleBoundary {
+                            mount,
+                            reason,
+                            terminal,
+                        });
+                }
+            }
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            self.derive_helper_decisions()
+                .borrow_mut()
+                .placed_modules
+                .extend(proofs);
+        }
+        let decisions = self.derive_helper_decisions().borrow();
+        Ok(Some(
+            mounts
+                .iter()
+                .flat_map(|mount| {
+                    decisions
+                        .placed_modules
+                        .get(mount)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                })
+                .collect(),
+        ))
     }
 
     /// Decide every derive-helper gap of `mounts`. `false` means cancelled.
@@ -257,8 +414,81 @@ pub(super) fn helper_absent_from_macro_lookup(
     path: &str,
     helper: &str,
 ) -> Result<bool> {
-    let workspace_macro = connection
-        .prepare_cached(rust_crate_context::PUBLISHED_EXPORT)?
+    Ok(matches!(
+        macro_lookup_authority(connection, crate_summary, path, helper, &mut |_| true)?,
+        MacroLookupAuthority::Absent
+    ))
+}
+
+pub(super) enum MacroLookupAuthority {
+    Absent,
+    Present,
+    External,
+    Open,
+    PreludeExternalGlob,
+}
+
+enum MacroLookupScope {
+    All,
+    CompilingUnitPrelude,
+}
+
+/// The same selected module lookup used by derive-helper absence proofs.
+/// Macro-use providers are reached through the requester's dependency edges.
+pub(super) fn macro_lookup_authority(
+    connection: &rusqlite::Connection,
+    crate_summary: i64,
+    path: &str,
+    helper: &str,
+    charge: &mut dyn FnMut(usize) -> bool,
+) -> Result<MacroLookupAuthority> {
+    lookup_authority(
+        connection,
+        crate_summary,
+        path,
+        helper,
+        charge,
+        rust_crate_context::PUBLISHED_EXPORT,
+        MacroLookupScope::All,
+    )
+}
+
+pub(super) fn invocation_macro_lookup_authority(
+    connection: &rusqlite::Connection,
+    crate_summary: i64,
+    path: &str,
+    name: &str,
+    charge: &mut dyn FnMut(usize) -> bool,
+) -> Result<MacroLookupAuthority> {
+    lookup_authority(
+        connection,
+        crate_summary,
+        path,
+        name,
+        charge,
+        rust_crate_context::INVOCATION_MACRO_BINDING,
+        if brokk_bifrost_rust::macro_matcher::rust_glob_cannot_shadow_prelude_macro(name) {
+            MacroLookupScope::CompilingUnitPrelude
+        } else {
+            MacroLookupScope::All
+        },
+    )
+}
+
+fn lookup_authority(
+    connection: &rusqlite::Connection,
+    crate_summary: i64,
+    path: &str,
+    helper: &str,
+    charge: &mut dyn FnMut(usize) -> bool,
+    published: &str,
+    scope: MacroLookupScope,
+) -> Result<MacroLookupAuthority> {
+    if !charge(1) {
+        return Ok(MacroLookupAuthority::Open);
+    }
+    if connection
+        .prepare_cached(published)?
         .exists(rusqlite::params![
             crate_summary,
             path,
@@ -266,46 +496,107 @@ pub(super) fn helper_absent_from_macro_lookup(
             helper,
             crate_summary,
             path
-        ])?;
-    let external_binding = !workspace_macro
-        && connection
-            .prepare_cached(rust_crate_context::EXTERNAL_BINDING)?
-            .exists(rusqlite::params![
-                crate_summary,
-                path,
-                "macro",
-                helper,
-                crate_summary,
-                path,
-                namespace_code(ResolutionNamespace::Macro),
-            ])?;
-    let open_inventory = !workspace_macro
-        && !external_binding
-        && match rust_crate_context::published_inventory(
-            connection,
+        ])?
+    {
+        return Ok(MacroLookupAuthority::Present);
+    }
+    if !charge(1) {
+        return Ok(MacroLookupAuthority::Open);
+    }
+    if connection
+        .prepare_cached(rust_crate_context::EXTERNAL_BINDING)?
+        .exists(rusqlite::params![
             crate_summary,
             path,
             "macro",
             helper,
             crate_summary,
             path,
-        )? {
-            rust_crate_context::PublishedInventory::Current(details) => !details.is_empty(),
-            // A stale selected multiset cannot prove a derive helper absent.
-            rust_crate_context::PublishedInventory::Stale { .. } => true,
-        };
-    let unindexed_scope = !workspace_macro
-        && !external_binding
-        && !open_inventory
-        && connection
-            .prepare_cached(rust_crate_context::UNINDEXED_SCOPE)?
-            .exists(rusqlite::params![
-                crate_summary,
-                path,
-                "macro",
-                helper,
-                crate_summary,
-                path
-            ])?;
-    Ok(!workspace_macro && !external_binding && !open_inventory && !unindexed_scope)
+            namespace_code(ResolutionNamespace::Macro)
+        ])?
+    {
+        return Ok(MacroLookupAuthority::External);
+    }
+    if !charge(1) {
+        return Ok(MacroLookupAuthority::Open);
+    }
+    let mut prelude_external_glob = false;
+    match rust_crate_context::published_inventory(
+        connection,
+        crate_summary,
+        path,
+        "macro",
+        helper,
+        crate_summary,
+        path,
+    )? {
+        rust_crate_context::PublishedInventory::Current(details) => {
+            if !details.is_empty() && matches!(scope, MacroLookupScope::All) {
+                return Ok(MacroLookupAuthority::Open);
+            }
+            for detail in details {
+                let detail: serde_json::Value = serde_json::from_str(&detail)
+                    .map_err(|error| StoreError::corrupt(error.to_string()))?;
+                let evidence = super::super::rust_crates::derivation::gap_evidence(&detail)?;
+                // A compiling unit's unindexed external glob is assumed not to
+                // shadow std prelude macros (#16450); certification is #18615.
+                if evidence.is_empty()
+                    || evidence.iter().any(|item| {
+                        item["reason"] != "OpenBoundary"
+                            || item["boundary"] != "external_declared_unindexed"
+                            || item["inventory"]["reason"] != "UncertifiedExternalGlob"
+                            || !item["import_paths"].is_null()
+                    })
+                {
+                    return Ok(MacroLookupAuthority::Open);
+                }
+                prelude_external_glob = true;
+            }
+        }
+        // A stale selected multiset cannot prove a macro absent.
+        rust_crate_context::PublishedInventory::Stale { .. } => {
+            return Ok(MacroLookupAuthority::Open);
+        }
+    }
+    if !charge(1) {
+        return Ok(MacroLookupAuthority::Open);
+    }
+    if connection
+        .prepare_cached(match scope {
+            MacroLookupScope::All => rust_crate_context::UNINDEXED_SCOPE,
+            MacroLookupScope::CompilingUnitPrelude => rust_crate_context::UNINDEXED_MACRO_USE_SCOPE,
+        })?
+        .exists(rusqlite::params![
+            crate_summary,
+            path,
+            "macro",
+            helper,
+            crate_summary,
+            path
+        ])?
+    {
+        return Ok(MacroLookupAuthority::Open);
+    }
+    Ok(if prelude_external_glob {
+        MacroLookupAuthority::PreludeExternalGlob
+    } else {
+        MacroLookupAuthority::Absent
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MacroLookupAuthority, invocation_macro_lookup_authority};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17973: the prelude glob exception must not bypass an exhausted lookup budget"
+    )]
+    fn prelude_lookup_budget_stop_remains_open() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        let answer =
+            invocation_macro_lookup_authority(&connection, 0, "crate", "println", &mut |_| false)
+                .unwrap();
+        assert!(matches!(answer, MacroLookupAuthority::Open));
+    }
 }

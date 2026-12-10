@@ -5,6 +5,8 @@
 //! sentinel.  This module only uses the resulting AST nodes and byte ranges;
 //! it never recovers a binding by searching replacement text.
 
+mod retained_bytes;
+
 use super::resolver::{
     MacroLexicalBinding, MacroLexicalBindingKind, MacroLexicalReferences, MacroLocalBinding,
     ParsedReplacementBody, VisibilityIndex, declaration_declarator, declarator_name_node,
@@ -945,6 +947,16 @@ pub(crate) fn typed_binding<'tree>(
         .into_iter()
         .max_by_key(|(byte, _)| *byte)
         .map(|(_, binding)| binding)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn receipt_test_definition_template(
+    visibility: &VisibilityIndex<'_>,
+    file: &ProjectFile,
+    definition: Node<'_>,
+    source: &str,
+) {
+    definition_template(visibility, file, definition, source);
 }
 
 #[cfg(test)]

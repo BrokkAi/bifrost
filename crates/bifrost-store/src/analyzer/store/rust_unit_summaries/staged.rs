@@ -8,7 +8,7 @@ use rusqlite::{Connection, ToSql, params};
 
 // All staging SQL uses this address. Changing the storage schema or table
 // prefix must not require editing individual family writers or test oracles.
-const SCHEMA: &str = "rust_summary_staging";
+pub(super) const SCHEMA: &str = "rust_summary_staging";
 const TABLE_PREFIX: &str = "rust_summary_stage_";
 pub(super) mod inventory;
 pub(in crate::analyzer::store) mod owned;
@@ -145,7 +145,43 @@ pub(in crate::analyzer::store) struct StagedWitness {
 
 // Named scalar columns, never a serialized row or a source-text interpretation.
 // The ordinal preserves multiplicity even where every projected cell is equal.
-const RELATIONS: &[(&str, &str)] = &[
+// Writer scratch for the binding-authority and inventory publication. Unlike the families above, the spool
+// never fills these: the summary writer derives them from the staged gaps and
+// decisions of one unit, reads them back inside the same writer step, and deletes them
+// after use. They live in the pass file, not in TEMP, so their pages are reclaimed
+// with the pass and never raise the long-lived writer connection's memory. Each table
+// is keyed by the unit, so clear_unit reclaims a failed attempt's rows.
+const WRITER_SCRATCH: &[(&str, &str)] = &[
+    (
+        "inventory_mirror",
+        "unit_key BLOB NOT NULL,gap_kind TEXT NOT NULL,subject TEXT NOT NULL,detail TEXT NOT NULL,
+         element_ordinal INTEGER NOT NULL,
+         PRIMARY KEY(unit_key,gap_kind,subject,detail,element_ordinal)",
+    ),
+    (
+        "inventory_mirror_ranked",
+        "unit_key BLOB NOT NULL,gap_kind TEXT NOT NULL,subject TEXT NOT NULL,detail TEXT NOT NULL,
+         equal_ordinal INTEGER NOT NULL,element_ordinal INTEGER NOT NULL,
+         PRIMARY KEY(unit_key,gap_kind,subject,detail,equal_ordinal)",
+    ),
+    (
+        "alternative_targets",
+        "unit_key BLOB NOT NULL,declaration_blob_id INTEGER NOT NULL,
+         target_module_path TEXT NOT NULL,is_direct INTEGER NOT NULL CHECK(is_direct IN (0,1)),
+         namespace TEXT NOT NULL,target_name TEXT NOT NULL,declaration_site INTEGER NOT NULL,
+         member_ordinal INTEGER,member_matches INTEGER NOT NULL,
+         PRIMARY KEY(unit_key,declaration_blob_id,target_module_path,is_direct,namespace,
+                     target_name,declaration_site)",
+    ),
+    (
+        "inventory_decision_ids",
+        "unit_key BLOB NOT NULL,gap_id INTEGER NOT NULL,decision_id INTEGER NOT NULL,
+         element_ordinal INTEGER NOT NULL,
+         PRIMARY KEY(unit_key,gap_id)",
+    ),
+];
+
+pub(in crate::analyzer::store) const RELATIONS: &[(&str, &str)] = &[
     (
         "containers",
         "container_path TEXT, kind TEXT, source_kind TEXT",
@@ -236,7 +272,7 @@ const RELATIONS: &[(&str, &str)] = &[
     ),
     (
         "context",
-        "target_kind TEXT, crate_name TEXT, edition TEXT, cfg_atoms TEXT, inventory_complete INTEGER, prelude TEXT, broad_complete INTEGER, manifest_version INTEGER, manifest_bytes BLOB, public_surface_digest BLOB",
+        "target_kind TEXT, crate_name TEXT, edition TEXT, cfg_atoms TEXT, inventory_complete INTEGER, prelude TEXT, broad_complete INTEGER, manifest_version INTEGER, manifest_bytes BLOB, public_surface_digest BLOB, extern_prelude_open INTEGER, broad_partial_scope TEXT, workspace_root_dir TEXT",
     ),
     (
         "sources",
@@ -263,13 +299,108 @@ const RELATIONS: &[(&str, &str)] = &[
     ("path_probes", "probe_key TEXT"),
 ];
 
+#[cfg(any(test, feature = "test-support"))]
+pub(super) mod poison {
+    use super::Connection;
+    use brokk_bifrost_core::attribution::ConnectionTag;
+    use brokk_bifrost_core::cache_db::sql_profile;
+    use std::sync::{Mutex, OnceLock};
+
+    fn poison_tests() -> &'static Mutex<
+        std::collections::HashMap<ConnectionTag, std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    > {
+        static TESTS: OnceLock<
+            Mutex<
+                std::collections::HashMap<
+                    ConnectionTag,
+                    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+                >,
+            >,
+        > = OnceLock::new();
+        TESTS.get_or_init(Mutex::default)
+    }
+
+    pub struct ForeignGapPoisonGuard {
+        tag: ConnectionTag,
+        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        _listener: sql_profile::ListenerGuard,
+    }
+    impl ForeignGapPoisonGuard {
+        pub(in crate::analyzer::store) fn enable(conn: &Connection) -> Self {
+            let listener = sql_profile::attach_listener(conn, std::sync::Arc::new(|_| {}));
+            let tag = sql_profile::connection_tag(conn).expect("registered writer connection");
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            assert!(
+                poison_tests()
+                    .lock()
+                    .unwrap()
+                    .insert(tag, count.clone())
+                    .is_none()
+            );
+            Self {
+                tag,
+                count,
+                _listener: listener,
+            }
+        }
+        pub fn count(&self) -> usize {
+            self.count.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+    impl Drop for ForeignGapPoisonGuard {
+        fn drop(&mut self) {
+            poison_tests().lock().unwrap().remove(&self.tag);
+        }
+    }
+    pub(in crate::analyzer::store) fn poison_test_counter(
+        conn: &Connection,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
+        sql_profile::connection_tag(conn)
+            .and_then(|tag| poison_tests().lock().unwrap().get(&tag).cloned())
+    }
+}
+
 // Spool-only families never reach the staging file: topology publication reads
 // them back from the worker's spool. Digest inputs are declared where they are
 // captured. Names are engine constants, never source identifiers.
-const SPOOL_ONLY: &[(&str, &str)] = &[(
-    "public_module_reachability",
-    "target_crate_key BLOB, target_module_path TEXT",
-)];
+pub(in crate::analyzer::store) const SPOOL_ONLY: &[(&str, &str)] = &[
+    (
+        "public_module_reachability",
+        "target_crate_key BLOB, target_module_path TEXT",
+    ),
+    (
+        "summary_propagated_gaps",
+        "gap_kind TEXT, subject TEXT, detail BLOB",
+    ),
+    (
+        "summary_reexports",
+        "module_path TEXT, namespace TEXT, name TEXT, identity_id INTEGER, visibility TEXT, origin TEXT, restricted_module_path TEXT, dependency_ordinal INTEGER, target_unit_key BLOB, alias_identity_id INTEGER, target_module_path TEXT, target_name TEXT, declaration_kind TEXT, occurrences INTEGER",
+    ),
+    (
+        "summary_identities",
+        "namespace TEXT,name TEXT,identity_id INTEGER",
+    ),
+    (
+        "summary_glob_imports",
+        "member_ordinal INTEGER,source_import_id INTEGER,route_ordinal INTEGER,module_path TEXT,binder_scope INTEGER,target_unit_key BLOB,dependency_ordinal INTEGER,target_module_path TEXT",
+    ),
+    (
+        "summary_trait_endpoints",
+        "member_ordinal INTEGER, owner_module_path TEXT, relation_key INTEGER, endpoint_role TEXT, endpoint_state TEXT, impl_site INTEGER, impl_declaration_id INTEGER, target_unit_key BLOB, target_module_path TEXT, target_identity_id INTEGER, local_target_member_ordinal INTEGER, dependency_ordinal INTEGER, unresolved_spelling TEXT, unresolved_reason TEXT, ignore_conflict INTEGER",
+    ),
+    (
+        "summary_effective_bindings",
+        "member_ordinal INTEGER,module_path TEXT,binder_scope INTEGER,name TEXT,namespace TEXT,visibility_kind TEXT,visibility_crate_root TEXT,visibility_module_path TEXT,target_unit_key BLOB,target_identity_id INTEGER,target_module_path TEXT,target_name TEXT,route_ordinal INTEGER,source_import_id INTEGER,source_import_ordinal INTEGER",
+    ),
+    (
+        "summary_binding_provenance",
+        "member_ordinal INTEGER,import_id INTEGER,import_ordinal INTEGER,route_ordinal INTEGER,target_unit_key BLOB,target_module_path TEXT,target_name TEXT,namespace TEXT,target_identity_id INTEGER",
+    ),
+    (
+        "summary_binding_completeness",
+        "member_ordinal INTEGER,complete INTEGER,gap_kind TEXT,gap_subject TEXT",
+    ),
+];
 
 impl RustSummaryStagedProducts {
     pub(in crate::analyzer::store) fn with_spool(spool: owned::OwnedRows) -> Self {
@@ -283,6 +414,21 @@ impl RustSummaryStagedProducts {
         self.spool
             .as_ref()
             .expect("a producing worker owns its spool")
+    }
+
+    /// Summary derivation owns a second spool, separate from the topology
+    /// worker's already sealed handoff. The spool charges its pager and row
+    /// chunks; this charge covers the fixed product state.
+    pub(super) fn charge_summary_derivation(
+        &mut self,
+        budget: &super::super::cache_budget::StoreCacheBudget,
+    ) {
+        assert!(
+            !self.charge.is_charged(),
+            "staged products are charged once"
+        );
+        self.charge =
+            AllocationCharge::acquire_required(&budget.owner, std::mem::size_of::<Self>());
     }
 
     pub(in crate::analyzer::store) fn charge(
@@ -461,10 +607,85 @@ impl RustSummaryStagedProducts {
     }
 }
 
+/// Output of the summary derive stage. Do not create a file, take a topology
+/// permit, or charge a pager until a writer row actually exists.
+pub(super) struct SummarySpool<'a> {
+    source: &'a Connection,
+    budget: &'a super::super::cache_budget::StoreCacheBudget,
+    cancellation: &'a crate::CancellationToken,
+    #[cfg(any(test, feature = "test-support"))]
+    label: &'a str,
+    spool: Option<owned::OwnedRows>,
+}
+
+impl<'a> SummarySpool<'a> {
+    pub(super) fn new(
+        source: &'a Connection,
+        budget: &'a super::super::cache_budget::StoreCacheBudget,
+        cancellation: &'a crate::CancellationToken,
+        label: &'a str,
+    ) -> Self {
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = label;
+        Self {
+            source,
+            budget,
+            cancellation,
+            #[cfg(any(test, feature = "test-support"))]
+            label,
+            spool: None,
+        }
+    }
+
+    pub(super) fn append(
+        &mut self,
+        family: &'static str,
+        rows: impl IntoIterator<Item = Result<Vec<rusqlite::types::Value>>>,
+    ) -> Result<()> {
+        let mut rows = rows.into_iter();
+        let Some(first) = rows.next() else {
+            return Ok(());
+        };
+        let first = first?;
+        if self.spool.is_none() {
+            let spool =
+                owned::OwnedRows::create_for_summary(self.source, self.budget, self.cancellation)?;
+            #[cfg(any(test, feature = "test-support"))]
+            spool.set_label(format!("summary derive {}", self.label));
+            self.spool = Some(spool);
+        }
+        self.spool
+            .as_ref()
+            .expect("a first row creates the summary spool")
+            .append(family, std::iter::once(Ok(first)).chain(rows))
+    }
+
+    pub(super) fn finish(self) -> Result<Option<RustSummaryStagedProducts>> {
+        let Some(spool) = self.spool else {
+            return Ok(None);
+        };
+        spool.seal()?;
+        let mut products = RustSummaryStagedProducts::with_spool(spool);
+        products.charge_summary_derivation(self.budget);
+        Ok(Some(products))
+    }
+
+    pub(super) fn visit_pending(
+        &self,
+        family: &'static str,
+        refs_per_row: usize,
+        visitor: impl FnMut(&[Vec<rusqlite::types::Value>], usize) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(spool) = &self.spool {
+            spool.visit_pending(family, refs_per_row, visitor)?;
+        }
+        Ok(())
+    }
+}
+
 const SELECTED_SQL: &str = "SELECT EXISTS(SELECT 1 FROM $stage.attempts staged
              JOIN temp.rust_unit_summary_units selected ON selected.crate_key=staged.unit_key
-             JOIN main.rust_crate_topologies topology ON topology.topology_id=selected.topology_id
-               AND topology.topology_digest=staged.content_witness
+               AND selected.content_witness=staged.content_witness
              WHERE staged.unit_key=?1 AND staged.producer=?2)";
 
 pub(in crate::analyzer::store) fn is_selected(conn: &Connection, unit: &[u8; 32]) -> Result<bool> {
@@ -515,6 +736,11 @@ fn create_staging_schema(conn: &Connection) -> Result<()> {
             "CREATE TABLE IF NOT EXISTS $stage.{name}(
             unit_key BLOB NOT NULL,row_ordinal INTEGER NOT NULL,{columns},
             PRIMARY KEY(unit_key,row_ordinal)) WITHOUT ROWID,STRICT;"
+        )))?;
+    }
+    for &(name, columns) in WRITER_SCRATCH {
+        conn.execute_batch(&sql(&format!(
+            "CREATE TABLE IF NOT EXISTS $stage.{name}({columns}) WITHOUT ROWID,STRICT;"
         )))?;
     }
     // SQLite qualifies the index schema but requires an unqualified table
@@ -603,6 +829,12 @@ fn clear_unit(conn: &Connection, unit: &[u8; 32]) -> Result<()> {
         )))?
         .execute([unit.as_slice()])?;
     }
+    for &(name, _) in WRITER_SCRATCH {
+        conn.prepare_cached(&sql(&format!(
+            "DELETE FROM $stage.{name} WHERE unit_key=?1"
+        )))?
+        .execute([unit.as_slice()])?;
+    }
     conn.prepare_cached(&sql("DELETE FROM $stage.attempts WHERE unit_key=?1"))?
         .execute([unit.as_slice()])?;
     Ok(())
@@ -639,9 +871,43 @@ pub(in crate::analyzer::store) fn clear(conn: &Connection) -> Result<()> {
 
 pub(in crate::analyzer::store) mod walk;
 
+/// Evidence held until the wave's summary publication transaction.
+pub(in crate::analyzer::store) enum PendingFrontier {
+    Produced(PendingProducedFrontier),
+    Global {
+        raw_input: [u8; 32],
+        content_key: super::super::rust_crates::derivation::TopologyDigest,
+        frontier_id: i64,
+        reads: Vec<super::super::rust_crates::derivation::TopologyRead>,
+        candidate: Box<super::super::rust_frontier_evidence::FrontierCandidate>,
+        _map_charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+    },
+}
+
+/// One wave's producer proof, kept charged until summary publication or refusal.
+pub(in crate::analyzer::store) struct PendingProducedFrontier {
+    pub raw_input: [u8; 32],
+    pub content_key: super::super::rust_crates::derivation::TopologyDigest,
+    pub reads: Vec<super::super::rust_crates::derivation::TopologyRead>,
+    pub witnesses: Vec<super::super::rust_crates::derivation::foreign_capture::WitnessEvidence>,
+    pub _witness_charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+    pub _reads_charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+}
+
+/// The wave owns all unfinished proofs, including on cancellation and unwind.
+pub(in crate::analyzer::store) struct FrontierWave(std::sync::Arc<StagedMemory>);
+impl Drop for FrontierWave {
+    fn drop(&mut self) {
+        drop(std::mem::take(
+            &mut *self.0.pending_frontiers.lock().unwrap(),
+        ));
+    }
+}
+
 /// Request-owned counters, never retained as a workspace index.
 #[derive(Default)]
 pub(in crate::analyzer::store) struct StagedMemory {
+    pending_frontiers: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], PendingFrontier>>,
     // Initialized by the first producer from inside the pool it runs in, so
     // the permit count is the real worker count, not the caller's pool.
     spool_slots: std::sync::OnceLock<std::sync::Arc<owned::Slots>>,
@@ -681,6 +947,30 @@ pub(in crate::analyzer::store) struct StagedMemory {
 static SPOOL_PERMIT_OVERRIDE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 impl StagedMemory {
+    pub(in crate::analyzer::store) fn frontier_wave(self: &std::sync::Arc<Self>) -> FrontierWave {
+        assert!(self.pending_frontiers.lock().unwrap().is_empty());
+        FrontierWave(self.clone())
+    }
+    pub(in crate::analyzer::store) fn stage_frontier(
+        &self,
+        unit: [u8; 32],
+        proof: PendingFrontier,
+    ) {
+        assert!(
+            self.pending_frontiers
+                .lock()
+                .unwrap()
+                .insert(unit, proof)
+                .is_none(),
+            "one proof per wave unit: {unit:?}"
+        );
+    }
+    pub(in crate::analyzer::store) fn take_frontier(
+        &self,
+        unit: &[u8; 32],
+    ) -> Option<PendingFrontier> {
+        self.pending_frontiers.lock().unwrap().remove(unit)
+    }
     fn spool_slots(&self) -> std::sync::Arc<owned::Slots> {
         self.spool_slots
             .get_or_init(|| {
@@ -705,6 +995,18 @@ impl StagedMemory {
             .fetch_max(owner.accounted_bytes(), Relaxed);
         self.owner_occupied_at_charge_max
             .fetch_max(owner.occupied_bytes(), Relaxed);
+    }
+    /// Track verification diagnostics in the same request pressure as its products.
+    pub(in crate::analyzer::store) fn charge_verification(
+        &self,
+        owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        bytes: usize,
+    ) {
+        self.grow(owner, bytes);
+    }
+    pub(in crate::analyzer::store) fn release_verification(&self, bytes: usize) {
+        self.live_bytes
+            .fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
     }
     fn spool_opened(&self, path: &std::path::Path) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -941,6 +1243,10 @@ pub struct SpoolUnitReport {
     /// (a retry dropped it): it hashed but never staged, published or answered
     /// the inventory check.
     pub sealed: bool,
+    /// Completed pre-seal reads of the derive-owned identity family.
+    pub pending_identity_visits: u64,
+    /// Sealed summary-family reads made by writer attempts, including retries.
+    pub summary_writer_visits: std::collections::BTreeMap<String, u64>,
     pub shapes: std::collections::BTreeMap<String, u64>,
 }
 
@@ -1002,6 +1308,138 @@ impl SpoolUnitReport {
                 }
             }
         }
+        // Native reducers run once for each nonempty input family. Keep these
+        // SQL prefixes aligned with statement_shape's 80-character boundary.
+        for (family, sql_prefix) in [
+            (
+                "inmem_authority_owners",
+                "SELECT DISTINCT module_path,kind,rel_path,scope_identity,blob_id,native_scope,pa",
+            ),
+            (
+                "inmem_authority_names",
+                "SELECT DISTINCT module_path,rel_path,scope_identity,namespace,name,complete FROM",
+            ),
+            (
+                "inmem_authority_alternatives",
+                "SELECT DISTINCT module_path,rel_path,scope_identity,namespace,name,target_crate_",
+            ),
+            (
+                "inmem_authority_blockers",
+                "SELECT module_path,rel_path,scope_identity,namespace,name,reason,boundary,eviden",
+            ),
+            (
+                "inmem_authority_blockers",
+                "WITH ranked AS (SELECT dense_rank() OVER (ORDER BY module_path,rel_path,scope_id",
+            ),
+            (
+                "inmem_inventory_decisions",
+                "SELECT gap_id,gap_kind,subject,module_path,row_number() OVER (PARTITION BY gap_k",
+            ),
+            (
+                "inmem_export_candidates",
+                "SELECT module_path,namespace,name,origin,visibility,restricted_module_path,decla",
+            ),
+            (
+                "inmem_reexport_candidates",
+                "SELECT module_path,bound_name,target_crate_key,target_module_path,target_name,vi",
+            ),
+            (
+                "reexports",
+                "SELECT module_path,bound_name,target_crate_key,target_module_path,target_name FR",
+            ),
+            (
+                "glob_reexports",
+                "SELECT module_path,target_crate_key,target_module_path FROM main.rust_owned_glob",
+            ),
+            (
+                "inmem_binding_provenance",
+                "SELECT module_path,blob_id,binder_scope,namespace,name,import_ordinal,provider_c",
+            ),
+            (
+                "surface_provenance_candidates",
+                "SELECT module_path,rel_path,owner_kind,namespace,name,provider_crate_key,provide",
+            ),
+            (
+                "inmem_enum_containers",
+                "SELECT DISTINCT container_path,'enum','enum_declaration' FROM main.rust_owned_in",
+            ),
+            (
+                "inmem_enum_sources",
+                "SELECT container_path,blob_id,scope_ordinal,rel_path,source_kind,enum_scope_node",
+            ),
+            (
+                "inmem_macro_candidates",
+                "SELECT module_path,namespace,name,visibility,restricted_module_path,blob_id,invo",
+            ),
+            (
+                "inmem_decided_macro_candidates",
+                "SELECT blob_id,invocation_occurrence_id,decoration_cfg FROM main.rust_owned_inme",
+            ),
+            (
+                "macro_items",
+                "SELECT module_path,namespace,name FROM main.rust_owned_macro_items WHERE visibil",
+            ),
+            (
+                "inmem_imports",
+                "SELECT module_path,namespace,bound_name,blob_id,import_ordinal,binder_scope,targ",
+            ),
+            (
+                "inmem_trait_impl_candidates",
+                "SELECT subject_declaration_blob_id,subject_declaration_site,subject_rel_path,tra",
+            ),
+            (
+                "inmem_inherent_impl_candidates",
+                "SELECT subject_declaration_blob_id,subject_declaration_site,subject_rel_path,imp",
+            ),
+            (
+                "inmem_unresolved_inherent_impl_candidates",
+                "SELECT DISTINCT subject_name,impl_blob_id,impl_site,impl_rel_path,impl_declarati",
+            ),
+            (
+                "inmem_unresolved_trait_impl_candidates",
+                "SELECT DISTINCT side,spelling,impl_blob_id,impl_site,impl_rel_path,impl_declarat",
+            ),
+        ] {
+            if rows(family) > 0 {
+                add(format!("other: {sql_prefix}"), 1);
+            }
+        }
+        for family in [
+            "inmem_authority_owners",
+            "inmem_authority_names",
+            "inmem_authority_alternatives",
+            "inmem_authority_blockers",
+            "inmem_inventory_decisions",
+            "inmem_export_candidates",
+            "inmem_reexport_candidates",
+            "inmem_binding_provenance",
+            "inmem_enum_containers",
+            "inmem_enum_sources",
+            "inmem_macro_candidates",
+            "inmem_decided_macro_candidates",
+            "inmem_imports",
+            "inmem_trait_impl_candidates",
+            "inmem_inherent_impl_candidates",
+            "inmem_unresolved_inherent_impl_candidates",
+            "inmem_unresolved_trait_impl_candidates",
+            "surface_provenance_candidates",
+            "probe_surface_gap_evidence",
+            "probe_impl_gap_evidence",
+            "inmem_import_conflict_gaps",
+        ] {
+            if rows(family) > 0 {
+                add(format!("drop {family}"), 1);
+            }
+        }
+        for family in [
+            "probe_surface_gap_evidence",
+            "probe_impl_gap_evidence",
+            "inmem_import_conflict_gaps",
+        ] {
+            if rows(family) > 0 {
+                add(format!("visit {family}"), 1);
+            }
+        }
         // Digest hashing. Authority families filter by scope; names also
         // key-match; alternatives and blockers are indexed once.
         for family in [
@@ -1047,6 +1485,20 @@ impl SpoolUnitReport {
             if self.sealed && rows(family) > 0 {
                 add(format!("visit {family}"), 1);
             }
+        }
+        if rows("summary_identities") > 0 {
+            add(
+                "visit summary_identities".into(),
+                self.pending_identity_visits,
+            );
+        }
+        // Every nonempty summary family, including propagated conditional gaps,
+        // records each sealed writer visit. Empty families issue no visit SQL.
+        for (family, visits) in &self.summary_writer_visits {
+            if rows(family) == 0 {
+                return Err(format!("writer visited empty summary family {family}"));
+            }
+            add(format!("visit {family}"), *visits);
         }
         if self.published {
             for family in [
@@ -1167,6 +1619,10 @@ impl super::super::AnalyzerStore {
     /// See `SPOOL_PERMIT_OVERRIDE`; process-wide, so call it before the build.
     pub fn set_rust_spool_permit_limit_for_test(limit: usize) {
         SPOOL_PERMIT_OVERRIDE.store(limit, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn enable_rust_foreign_gap_poison_for_test(&self) -> super::ForeignGapPoisonGuard {
+        self.conn
+            .execute(|conn| poison::ForeignGapPoisonGuard::enable(conn))
     }
     pub fn is_rust_staged_file_sql_for_test(sql: &str) -> bool {
         sql.contains(SCHEMA) || sql.starts_with("ATTACH ") || sql.starts_with("DETACH ")
@@ -1402,6 +1858,120 @@ mod tests {
     use rusqlite::types::Value;
 
     #[test]
+    fn frontier_wave_releases_charges_for_taken_and_abandoned_proofs() {
+        use brokk_bifrost_core::retention_budget::AllocationCharge;
+        let owner = RetentionBudget::for_test_capacity(1024 * 1024);
+        let budget = StoreCacheBudget::new(&owner).for_rust_request(&owner);
+        let baseline = owner.accounted_bytes();
+        let memory = &budget.rust_staged_memory;
+        let wave = memory.frontier_wave();
+        let proof = || {
+            PendingFrontier::Produced(PendingProducedFrontier {
+                raw_input: [1; 32],
+                content_key: super::super::super::rust_crates::derivation::TopologyDigest([2; 32]),
+                reads: Vec::new(),
+                witnesses: Vec::new(),
+                _witness_charge: AllocationCharge::acquire_required(&owner, 128),
+                _reads_charge: AllocationCharge::acquire_required(&owner, 256),
+            })
+        };
+        memory.stage_frontier([1; 32], proof());
+        memory.stage_frontier([2; 32], proof());
+        assert!(owner.accounted_bytes() >= baseline + 768);
+        let taken = memory.take_frontier(&[1; 32]).unwrap();
+        drop(wave);
+        assert!(memory.take_frontier(&[2; 32]).is_none());
+        assert!(owner.accounted_bytes() >= baseline + 384);
+        drop(taken);
+        assert_eq!(owner.accounted_bytes(), baseline);
+    }
+
+    #[test]
+    fn empty_summary_derive_rows_create_no_spool_file() {
+        let owner = RetentionBudget::for_test_capacity(8 * 1024 * 1024);
+        let budget = StoreCacheBudget::new(&owner).for_rust_request(&owner);
+        let conn = Connection::open_in_memory().unwrap();
+        let cancellation = CancellationToken::default();
+        let before = owner.accounted_bytes();
+        let mut spool = SummarySpool::new(&conn, &budget, &cancellation, "empty");
+        let mut polled = false;
+        spool
+            .append(
+                "summary_reexports",
+                std::iter::from_fn(|| {
+                    polled = true;
+                    None::<Result<Vec<Value>>>
+                }),
+            )
+            .unwrap();
+        assert!(polled, "the summary row producer must run");
+        assert!(spool.finish().unwrap().is_none());
+        assert_eq!(
+            budget
+                .rust_staged_memory
+                .spools_created
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(
+            budget
+                .rust_staged_memory
+                .spool_paths
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(budget.rust_staged_memory.spool_slots.get().is_none());
+        assert_eq!(owner.accounted_bytes(), before);
+    }
+
+    #[test]
+    fn summary_spool_does_not_wait_for_a_topology_permit() {
+        let owner = RetentionBudget::for_test_capacity(16 * 1024 * 1024);
+        let budget = StoreCacheBudget::new(&owner).for_rust_request(&owner);
+        let slots = std::sync::Arc::new(owned::Slots::new(1));
+        assert!(
+            budget
+                .rust_staged_memory
+                .spool_slots
+                .set(slots.clone())
+                .is_ok()
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let conn = Connection::open(directory.path().join("store.sqlite")).unwrap();
+        let cancellation = CancellationToken::default();
+        let topology = owned::OwnedRows::create(&conn, &budget, &cancellation).unwrap();
+        assert_eq!(slots.live(), 1, "the topology owns the only permit");
+        let (finished, wait) = std::sync::mpsc::channel();
+        let watchdog_token = cancellation.clone();
+        let watchdog = std::thread::spawn(move || {
+            if wait
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .is_err()
+            {
+                watchdog_token.cancel();
+            }
+        });
+        let mut summary = SummarySpool::new(&conn, &budget, &cancellation, "summary");
+        let result = summary.append("summary_reexports", [Ok(vec![Value::Null; 14])]);
+        let signaled = finished.send(());
+        watchdog.join().unwrap();
+        result.expect("summary spool must not wait for the topology permit");
+        assert!(
+            signaled.is_ok(),
+            "summary spool must finish before the watchdog"
+        );
+        let summary = summary
+            .finish()
+            .unwrap()
+            .expect("a nonempty summary owns a spool");
+        assert_eq!(slots.live(), 1, "summary creation must not take a permit");
+        drop(summary);
+        drop(topology);
+        assert_eq!(slots.live(), 0);
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#11173: product-only pressure sampling missed late work and inherited earlier request evictions"
     )]
@@ -1535,7 +2105,7 @@ mod tests {
         "#11173: attached staging ignored the cache synchronization policy"
     )]
     fn m6_staged_rows_survive_worker_close_cancelled_publication_and_retry() {
-        let owner = RetentionBudget::new(1024 * 1024);
+        let owner = RetentionBudget::for_test_capacity(1024 * 1024);
         let budget = StoreCacheBudget::new(&owner).for_rust_request(&owner);
         let before = owner.accounted_bytes();
         let directory = tempfile::tempdir().unwrap();
@@ -1585,6 +2155,9 @@ mod tests {
                     Value::Null,
                     Value::Null,
                     Value::Blob(vec![0; 32]),
+                    Value::Integer(0),
+                    Value::Text("none".into()),
+                    Value::Text("".into()),
                 ])),
             )
             .unwrap();
@@ -1723,10 +2296,10 @@ mod tests {
         super::super::prepare_feature_stage(&conn, None).unwrap();
         prepare(&conn).unwrap();
         conn.execute_batch(
-            "INSERT INTO temp.rust_unit_summary_units(unit_id,crate_key,label,pending)
-            VALUES(0,zeroblob(32),'owner',0);
+            "INSERT INTO temp.rust_unit_summary_units(unit_id,selected_unit_id,crate_key,label,pending)
+            VALUES(0,0,zeroblob(32),'owner',0);
             INSERT INTO temp.rust_unit_feature_selection VALUES(zeroblob(32));
-            INSERT INTO temp.rust_unit_summary_carried VALUES(0,1,zeroblob(32),1);
+            INSERT INTO temp.rust_unit_summary_carried VALUES(0,1,zeroblob(32),0);
             INSERT INTO temp.unit_summary_work VALUES(0);",
         )
         .unwrap();
@@ -1810,7 +2383,7 @@ mod tests {
             &[super::super::SummaryInventoryUnit {
                 key: [0; 32],
                 label: "owner".into(),
-                topology_id: None,
+                pass_unit_id: None,
                 selected_digest: None,
                 inventory_complete: true,
                 pending: true,
@@ -1893,6 +2466,49 @@ mod tests {
         assert!(
             weak.upgrade().is_none(),
             "closed writers must release diagnostic state"
+        );
+    }
+}
+
+#[cfg(test)]
+mod witness_tests {
+    use super::*;
+
+    #[test]
+    fn staged_products_require_the_selected_content_witness() {
+        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch(super::super::STAGE_SCHEMA_SQL).unwrap();
+        prepare(&conn).unwrap();
+        let unit = [0x42_u8; 32];
+        let producer = super::super::rust_unit_summary_derivation_identity();
+        conn.execute(
+            "INSERT INTO temp.rust_unit_summary_units(crate_key,label,content_witness)
+             VALUES(?1,'fixture',?2)",
+            params![unit.as_slice(), [7_u8; 32].as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            &sql("INSERT INTO $stage.attempts
+                  (unit_key,workspace_id,generation,revision,producer,input_witness,content_witness)
+                  VALUES(?1,?2,0,1,?3,zeroblob(32),?4)"),
+            params![
+                unit.as_slice(),
+                "a".repeat(64),
+                producer.as_slice(),
+                [7_u8; 32].as_slice()
+            ],
+        )
+        .unwrap();
+        assert!(is_selected(&conn, &unit).unwrap());
+        conn.execute(
+            "UPDATE temp.rust_unit_summary_units SET content_witness=?2 WHERE crate_key=?1",
+            params![unit.as_slice(), [8_u8; 32].as_slice()],
+        )
+        .unwrap();
+        assert!(
+            !is_selected(&conn, &unit).unwrap(),
+            "a staged attempt whose witness differs from the selected pass value is refused"
         );
     }
 }

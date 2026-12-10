@@ -1,14 +1,14 @@
 use crate::inline_project::InlineTestProject;
 use brokk_bifrost_analysis::analyzer::QueryScope;
 use brokk_bifrost_analysis::analyzer::resolution::SelectedSemanticLocator;
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-    SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
-    csharp_demand::probe_type,
-};
-use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
 use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, WorkspaceAnalyzer};
 use brokk_bifrost_core::{analyzer::Language, cancellation::CancellationToken};
+use brokk_bifrost_store::analyzer::store::resolution_operation::{
+    SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+    csharp_demand::probe_type,
+};
+use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 use brokk_bifrost_test_macros::hardwon;
 
 #[test]
@@ -49,7 +49,7 @@ fn csharp_demand_searches_only_reached_namespace_levels() {
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         context,
@@ -61,7 +61,7 @@ fn csharp_demand_searches_only_reached_namespace_levels() {
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let cancellation = CancellationToken::new();
     let project = fixture.project_dyn();
@@ -86,27 +86,27 @@ fn csharp_demand_searches_only_reached_namespace_levels() {
             start + name.len(),
         );
         let measure = std::env::var_os("BIFROST_SQL_PROFILE").is_some();
-        if measure {
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::begin_production_selected_sql_trace(&store);
-        }
-        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-            .open_selected_resolution_operation(
-                SelectedResolutionOperationInput::new(
-                    project.as_ref(),
-                    &workspace_id,
-                    &snapshots,
-                    &languages,
-                    &[],
+        let _trace_scope = measure.then(|| brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::begin_production_selected_sql_trace(brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())));
+
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        project.as_ref(),
+                        &workspace_id,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    )
+                    .with_analyzer(&services),
+                    &cancellation,
                 )
-                .with_analyzer(&services),
-                &cancellation,
-            )
-            .unwrap()
+                .unwrap()
         else {
             panic!("selected C# operation");
         };
         if measure {
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::checkpoint_production_selected_sql_trace();
+            brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::checkpoint_production_selected_sql_trace();
         }
         let _request = brokk_bifrost_core::cache_db::sql_profile::request_scope(name);
         let result = probe_type(&operation, &snapshots["csharp"], &locator, &cancellation)
@@ -116,7 +116,7 @@ fn csharp_demand_searches_only_reached_namespace_levels() {
         let targets = result.targets;
         let visited = result.visited;
         if measure {
-            let cost = brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::finish_production_selected_sql_trace(&store);
+            let cost = brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::finish_production_selected_sql_trace(brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()));
             let ordinary = cost.statements.iter().filter(|sql| sql.trim() == brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_namespaces::ORDINARY_CANDIDATES.trim()).count();
             let staged = cost.statements.iter().filter(|sql| sql.trim() == brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_namespaces::STAGED_CANDIDATES.trim()).count();
             eprintln!(
@@ -215,7 +215,7 @@ fn csharp_base_receiver_factory_admits_only_proven_class_owners() {
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         context,
@@ -227,7 +227,7 @@ fn csharp_base_receiver_factory_admits_only_proven_class_owners() {
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let cancellation = CancellationToken::new();
     let project = fixture.project_dyn();
@@ -238,19 +238,20 @@ fn csharp_base_receiver_factory_admits_only_proven_class_owners() {
             >(workspace.analyzer())
             .expect("C# analyzer"),
         );
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                project.as_ref(),
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    project.as_ref(),
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services),
+                &cancellation,
             )
-            .with_analyzer(&services),
-            &cancellation,
-        )
-        .unwrap()
+            .unwrap()
     else {
         panic!("selected C# operation");
     };
@@ -312,7 +313,7 @@ fn csharp_base_receiver_factory_admits_only_proven_class_owners() {
 #[test]
 #[hardwon("#7314: unpublishable receiver proof still discharged transfer gaps")]
 fn csharp_base_context_reads_real_selected_member_and_replays_both_receipts() {
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedBaseReceiverContextProofCycleForTest;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedBaseReceiverContextProofCycleForTest;
 
     if std::env::var_os("BIFROST_TRIAL_NATIVE_CSHARP").is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -372,7 +373,7 @@ fn csharp_base_context_reads_real_selected_member_and_replays_both_receipts() {
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         context,
@@ -384,7 +385,7 @@ fn csharp_base_context_reads_real_selected_member_and_replays_both_receipts() {
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let cancellation = CancellationToken::new();
     let project = fixture.project_dyn();
@@ -404,19 +405,20 @@ fn csharp_base_context_reads_real_selected_member_and_replays_both_receipts() {
             start,
             start + member.len(),
         );
-        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-            .open_selected_resolution_operation(
-                SelectedResolutionOperationInput::new(
-                    project.as_ref(),
-                    &workspace_id,
-                    &snapshots,
-                    &languages,
-                    &[],
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        project.as_ref(),
+                        &workspace_id,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    )
+                    .with_analyzer(&services),
+                    &cancellation,
                 )
-                .with_analyzer(&services),
-                &cancellation,
-            )
-            .unwrap()
+                .unwrap()
         else {
             panic!("selected C# operation");
         };
@@ -538,19 +540,20 @@ fn csharp_base_context_reads_real_selected_member_and_replays_both_receipts() {
         start,
         start + member.len(),
     );
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                project.as_ref(),
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    project.as_ref(),
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services),
+                &cancellation,
             )
-            .with_analyzer(&services),
-            &cancellation,
-        )
-        .unwrap()
+            .unwrap()
     else {
         panic!("selected C# operation for static-method negative control");
     };
@@ -1024,19 +1027,20 @@ fn csharp_base_context_reads_real_selected_member_and_replays_both_receipts() {
         this_shared_start + "Shared".len(),
     );
     let run_this_query = || {
-        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-            .open_selected_resolution_operation(
-                SelectedResolutionOperationInput::new(
-                    project.as_ref(),
-                    &workspace_id,
-                    &snapshots,
-                    &languages,
-                    &[],
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        project.as_ref(),
+                        &workspace_id,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    )
+                    .with_analyzer(&services),
+                    &cancellation,
                 )
-                .with_analyzer(&services),
-                &cancellation,
-            )
-            .unwrap()
+                .unwrap()
         else {
             panic!("selected C# current-instance operation");
         };
@@ -1048,7 +1052,7 @@ fn csharp_base_context_reads_real_selected_member_and_replays_both_receipts() {
             &this_shared_locator,
             brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget::default(),
             &cancellation,
-            &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics,
+            &mut brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionContextMetrics,
         )
     };
     let (_native_result, native_reads) =
@@ -1090,8 +1094,8 @@ fn csharp_base_context_reads_real_selected_member_and_replays_both_receipts() {
     )));
     let refused_completion = match &refused_capture {
         brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution::Complete {
-            value: brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Native(
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated::Found(answer),
+            value: brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Native(
+                brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionLocated::Found(answer),
             ),
             ..
         } => answer.answer.completion(),
@@ -1218,7 +1222,7 @@ fn csharp_demand_unmodeled_using_stops_outer_namespace_lookup() {
         let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
         let workspace_id = context.workspace_id.clone();
         let store = std::sync::Arc::clone(&context.store);
-        let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+        let workspace = super::build_resolution_workspace_for_test(
             fixture.project_dyn(),
             AnalyzerConfig::default(),
             context,
@@ -1230,7 +1234,7 @@ fn csharp_demand_unmodeled_using_stops_outer_namespace_lookup() {
         let languages = [SelectedResolutionLanguage::with_epoch(
             "csharp",
             Language::CSharp,
-            brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+            brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
         )];
         let cancellation = CancellationToken::new();
         let project = fixture.project_dyn();
@@ -1241,19 +1245,20 @@ fn csharp_demand_unmodeled_using_stops_outer_namespace_lookup() {
                 >(workspace.analyzer())
                 .expect("C# analyzer"),
             );
-        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-            .open_selected_resolution_operation(
-                SelectedResolutionOperationInput::new(
-                    project.as_ref(),
-                    &workspace_id,
-                    &snapshots,
-                    &languages,
-                    &[],
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        project.as_ref(),
+                        &workspace_id,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    )
+                    .with_analyzer(&services),
+                    &cancellation,
                 )
-                .with_analyzer(&services),
-                &cancellation,
-            )
-            .unwrap()
+                .unwrap()
         else {
             panic!("selected C# operation");
         };
@@ -1376,13 +1381,13 @@ fn csharp_demand_unmodeled_using_stops_outer_namespace_lookup() {
 #[brokk_bifrost_test_macros::hardwon(
     "#7314: C# certification deadlocked on a single-connection store inside a selected operation"
 )]
-fn csharp_configuration_overlay_refuses_pooled_demand() {
+fn csharp_configuration_change_refuses_pooled_demand() {
     // This regression now runs on the pooled store.
     if std::env::var_os("BIFROST_TRIAL_NATIVE_CSHARP").is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "engine_tests::csharp_demand::csharp_configuration_overlay_refuses_pooled_demand",
+                "engine_tests::csharp_demand::csharp_configuration_change_refuses_pooled_demand",
                 "--nocapture",
             ])
             .env("BIFROST_TRIAL_NATIVE_CSHARP", "1")
@@ -1392,7 +1397,6 @@ fn csharp_configuration_overlay_refuses_pooled_demand() {
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
         return;
     }
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
     let source = "class Caller { Peer value; } class Peer {}";
     let fixture = InlineTestProject::with_language(Language::CSharp)
         .file("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />")
@@ -1401,7 +1405,7 @@ fn csharp_configuration_overlay_refuses_pooled_demand() {
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         context,
@@ -1413,7 +1417,7 @@ fn csharp_configuration_overlay_refuses_pooled_demand() {
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let services =
         brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services_for_test(
@@ -1424,31 +1428,30 @@ fn csharp_configuration_overlay_refuses_pooled_demand() {
         );
     let cancellation = CancellationToken::new();
     let project = fixture.project_dyn();
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                project.as_ref(),
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    project.as_ref(),
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services),
+                &cancellation,
             )
-            .with_analyzer(&services),
-            &cancellation,
-        )
-        .unwrap()
+            .unwrap()
     else {
         panic!("selected C# operation");
     };
-    assert!(brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_demand::probe_configuration_admission(&operation).unwrap());
+    assert!(brokk_bifrost_store::analyzer::store::resolution_operation::csharp_demand::probe_configuration_admission(&operation).unwrap());
     drop(operation);
-    let source_overlay = OverlayProject::new(std::sync::Arc::clone(&project));
-    assert!(source_overlay.set(
-        fixture.file("App/Caller.cs").abs_path(),
-        "class Caller { Peer other; } class Peer {}".into(),
-    ));
-    let source_analyzer =
-        workspace.clone_with_project(std::sync::Arc::new(source_overlay.snapshot()));
+    fixture
+        .file("App/Caller.cs")
+        .write("class Caller { Peer other; } class Peer {}")
+        .expect("save changed caller source");
+    let source_analyzer = workspace.clone_with_project(fixture.project_dyn());
     let source_services =
         brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services_for_test(
             brokk_bifrost_analysis::analyzer::resolve_analyzer::<
@@ -1456,34 +1459,33 @@ fn csharp_configuration_overlay_refuses_pooled_demand() {
             >(source_analyzer.analyzer())
             .unwrap(),
         );
-    // The selected inventory retains the disk project; the request analyzer has
-    // unrelated source overlay content. Certification uses the retained reader.
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                project.as_ref(),
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
+    // The request analyzer reads the saved caller change. Certification
+    // covers configuration only, so the source change still admits.
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    project.as_ref(),
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&source_services),
+                &cancellation,
             )
-            .with_analyzer(&source_services),
-            &cancellation,
-        )
-        .unwrap()
+            .unwrap()
     else {
-        panic!("source overlay selected operation");
+        panic!("source changed selected operation");
     };
-    assert!(brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_demand::probe_configuration_admission(&operation).unwrap());
+    assert!(brokk_bifrost_store::analyzer::store::resolution_operation::csharp_demand::probe_configuration_admission(&operation).unwrap());
     drop(operation);
 
-    let config_overlay = OverlayProject::new(std::sync::Arc::clone(&project));
-    assert!(config_overlay.set(
-        fixture.file("App/App.csproj").abs_path(),
-        "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup /></Project>".into(),
-    ));
-    let config_analyzer =
-        workspace.clone_with_project(std::sync::Arc::new(config_overlay.snapshot()));
+    fixture
+        .file("App/App.csproj")
+        .write("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup /></Project>")
+        .expect("save changed project configuration");
+    let config_analyzer = workspace.clone_with_project(fixture.project_dyn());
     let config_services =
         brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services_for_test(
             brokk_bifrost_analysis::analyzer::resolve_analyzer::<
@@ -1491,170 +1493,27 @@ fn csharp_configuration_overlay_refuses_pooled_demand() {
             >(config_analyzer.analyzer())
             .unwrap(),
         );
-    // A request analyzer can see a changed editor configuration after the
-    // disk selection opens. Admission must refuse on its held connection.
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                project.as_ref(),
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
+    // The request analyzer sees a saved configuration change after the
+    // selection opened. Admission must refuse on its held connection.
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    project.as_ref(),
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&config_services),
+                &cancellation,
             )
-            .with_analyzer(&config_services),
-            &cancellation,
-        )
-        .unwrap()
+            .unwrap()
     else {
-        panic!("configuration request selected operation");
+        panic!("configuration changed selected operation");
     };
-    assert!(!brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_demand::probe_configuration_admission(&operation).unwrap());
+    assert!(!brokk_bifrost_store::analyzer::store::resolution_operation::csharp_demand::probe_configuration_admission(&operation).unwrap());
     drop(operation);
-
-    let outcome = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                &config_overlay,
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
-            )
-            .with_analyzer(&services),
-            &cancellation,
-        )
-        .unwrap();
-    assert!(matches!(
-        outcome,
-        SelectedResolutionOperationOpenOutcome::Unavailable(
-            brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionUnavailable::MissingTransientOverlayInput {
-                storage_language,
-                persisted_relative_path,
-            }
-        ) if storage_language == "csharp" && persisted_relative_path == "App/App.csproj"
-    ));
-}
-
-#[test]
-#[brokk_bifrost_test_macros::hardwon(
-    "#7314: a live configuration overlay could change between two admissions of one C# operation"
-)]
-fn csharp_live_configuration_overlay_refuses_the_next_admission() {
-    // This regression now runs on the pooled store.
-    if std::env::var_os("BIFROST_TRIAL_NATIVE_CSHARP").is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "engine_tests::csharp_demand::csharp_live_configuration_overlay_refuses_the_next_admission",
-                "--nocapture",
-            ])
-            .env("BIFROST_TRIAL_NATIVE_CSHARP", "1")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
-        return;
-    }
-    use brokk_bifrost_analysis::analyzer::read_ledger::{
-        FactSubject, ReadKey, WorkspaceFactFamily,
-    };
-    use brokk_bifrost_analysis::analyzer::semantic::read_ledger::LookupQuestion;
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
-    let fixture = InlineTestProject::with_language(Language::CSharp)
-        .file("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />")
-        .file(
-            "App/Caller.cs",
-            "class Caller { Peer value; } class Peer {}",
-        )
-        .build();
-    let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
-    let workspace_id = context.workspace_id.clone();
-    let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
-        fixture.project_dyn(),
-        AnalyzerConfig::default(),
-        context,
-    )
-    .unwrap();
-    // The request analyzer reads this live overlay itself, not a snapshot of
-    // it, so a later edit reaches the operation that is already open.
-    let disk = fixture.project_dyn();
-    let live = std::sync::Arc::new(OverlayProject::new(std::sync::Arc::clone(&disk)));
-    let request = workspace.clone_with_project(live.clone());
-    let csharp = brokk_bifrost_analysis::analyzer::resolve_analyzer::<
-        brokk_bifrost_csharp_analysis::analyzer::csharp::CSharpAnalyzer,
-    >(request.analyzer())
-    .unwrap();
-    let services =
-        brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services_for_test(
-            csharp,
-        );
-    let snapshots = store
-        .workspace_snapshots_for_current_languages(&workspace_id, &["csharp".into()])
-        .unwrap();
-    let languages = [SelectedResolutionLanguage::with_epoch(
-        "csharp",
-        Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
-    )];
-    let cancellation = CancellationToken::new();
-    // Begin the query before retaining the selected operation's only reader.
-    brokk_bifrost_analysis::analyzer::capture_query_reads(csharp, || ());
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                disk.as_ref(),
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
-            )
-            .with_analyzer(&services),
-            &cancellation,
-        )
-        .unwrap()
-    else {
-        panic!("selected C# operation");
-    };
-    let admit = || {
-        brokk_bifrost_analysis::analyzer::capture_query_reads(csharp, || {
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_demand::probe_configuration_admission(&operation).unwrap()
-        })
-    };
-    let (admitted, reads) = admit();
-    assert!(admitted, "an unchanged configuration certifies");
-    assert!(!reads.reuse_refused());
-    let keys = reads.keys();
-    assert!(
-        keys.iter().any(|key| matches!(
-            key,
-            ReadKey::Lookup {
-                question: LookupQuestion::WorkspaceFact {
-                    family: WorkspaceFactFamily::CSharpCompilationConfiguration,
-                    language: Language::CSharp,
-                    subject: FactSubject::Whole,
-                },
-                ..
-            }
-        )),
-        "admission must record the configuration fact: {keys:?}"
-    );
-    assert!(live.set(
-        fixture.file("App/App.csproj").abs_path(),
-        "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup /></Project>".into(),
-    ));
-    // Same operation, same captured handle: the next admission re-certifies
-    // against the live overlay and refuses before any retained caller hit.
-    let (admitted, reads) = admit();
-    assert!(
-        !admitted,
-        "a changed live configuration overlay must refuse"
-    );
-    assert!(
-        reads.reuse_refused(),
-        "a refused admission must refuse reuse"
-    );
 }
 
 #[test]
@@ -1676,7 +1535,6 @@ fn csharp_nested_selected_reads_on_pooled_store() {
         assert!(output.status.success(), "{output:?}");
         return;
     }
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
     let source = "class Caller { Peer value; } class Peer {}";
     let fixture = InlineTestProject::with_language(Language::CSharp)
         .file("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />")
@@ -1686,15 +1544,13 @@ fn csharp_nested_selected_reads_on_pooled_store() {
     let context = ephemeral_store_context(disk.as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         std::sync::Arc::clone(&disk),
         AnalyzerConfig::default(),
         context,
     )
     .unwrap();
-    let overlay = OverlayProject::new(std::sync::Arc::clone(&disk));
-    assert!(overlay.set(fixture.file("App/Caller.cs").abs_path(), source.into(),));
-    let request = workspace.clone_with_project(std::sync::Arc::new(overlay.snapshot()));
+    let request = workspace.clone_with_project(std::sync::Arc::clone(&disk));
     let csharp = brokk_bifrost_analysis::analyzer::resolve_analyzer::<
         brokk_bifrost_csharp_analysis::analyzer::csharp::CSharpAnalyzer,
     >(request.analyzer())
@@ -1709,24 +1565,25 @@ fn csharp_nested_selected_reads_on_pooled_store() {
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let cancellation = CancellationToken::new();
     // Begin the query before retaining the selected operation's only reader.
     brokk_bifrost_analysis::analyzer::capture_query_reads(csharp, || ());
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                disk.as_ref(),
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    disk.as_ref(),
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services),
+                &cancellation,
             )
-            .with_analyzer(&services),
-            &cancellation,
-        )
-        .unwrap()
+            .unwrap()
     else {
         panic!("selected C# operation");
     };
@@ -1751,11 +1608,11 @@ fn csharp_nested_selected_reads_on_pooled_store() {
 // written inventories. Expected parents are source declarations, not model IDs.
 fn check_normalized_csharp_roots(files: &[(&str, &str)], cases: &[(&str, &str, Option<&str>)]) {
     use brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-        SelectedNativeDefinition, SelectedNativeDefinitions, SelectedResolutionOperationOutcome,
-    };
     use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::{
+        SelectedNativeDefinition, SelectedNativeDefinitions, SelectedResolutionOperationOutcome,
+    };
     let mut builder = InlineTestProject::with_language(Language::CSharp)
         .file("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
     for &(path, text) in files {
@@ -1765,7 +1622,7 @@ fn check_normalized_csharp_roots(files: &[(&str, &str)], cases: &[(&str, &str, O
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         context,
@@ -1786,7 +1643,7 @@ fn check_normalized_csharp_roots(files: &[(&str, &str)], cases: &[(&str, &str, O
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let cancellation = CancellationToken::new();
     let project = fixture.project_dyn();
@@ -1803,19 +1660,20 @@ fn check_normalized_csharp_roots(files: &[(&str, &str)], cases: &[(&str, &str, O
                 .unwrap_or_else(|| panic!("source type {name} in {file}: {declarations:?}"))
         })
         .collect::<Vec<_>>();
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                project.as_ref(),
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    project.as_ref(),
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services),
+                &cancellation,
             )
-            .with_analyzer(&services),
-            &cancellation,
-        )
-        .unwrap()
+            .unwrap()
     else {
         panic!("selected root operation");
     };
@@ -2046,7 +1904,7 @@ fn csharp_binding_only_member_invocation_remains_open() {
         .file("App/System.cs", "namespace System { public class Object {} }")
         .file("App/Caller.cs", source)
         .build();
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap(),
@@ -2108,8 +1966,8 @@ fn csharp_source_member_routes_keep_access_open() {
         return;
     }
     use brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_demand::probe_references;
     use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::csharp_demand::probe_references;
     let source = "namespace Cases { public class C { public static void Public() {} private static void Hidden() {} } public class Use { public void Test() { C.Public(); C.Hidden(); C.Missing(); } } }";
     let fixture = InlineTestProject::with_language(Language::CSharp)
         .file("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />")
@@ -2118,7 +1976,7 @@ fn csharp_source_member_routes_keep_access_open() {
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         context,
@@ -2146,23 +2004,24 @@ fn csharp_source_member_routes_keep_access_open() {
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let cancellation = CancellationToken::new();
     let project = fixture.project_dyn();
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                project.as_ref(),
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    project.as_ref(),
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services),
+                &cancellation,
             )
-            .with_analyzer(&services),
-            &cancellation,
-        )
-        .unwrap()
+            .unwrap()
     else {
         panic!("source member operation");
     };
@@ -2302,7 +2161,7 @@ fn csharp_private_access_containing_types_distinguish_nested_sibling_partial_and
     let fixture = private_access_project(PRIVATE_ACCESS_TARGETS)
         .file("App/Owners.cs", source)
         .build();
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap(),
@@ -2387,7 +2246,7 @@ fn csharp_private_candidates_preserve_accessible_alternatives_and_partial_uncert
     }
     use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
     let fixture = private_access_project(PRIVATE_ACCESS_TARGETS).build();
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap(),
@@ -2506,11 +2365,11 @@ fn csharp_denied_private_file_certificate_replays_source_changes_and_rejects_bin
         ChangedFacts, LookupMemo, LookupReplayLimits, NoSummaryAnswers, ReadVerdict,
         verify_read_set,
     };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+    use brokk_bifrost_store::analyzer::store::resolution_operation::{
         SelectedAnalyzerServices, SelectedSourceFileCertificate,
     };
     let fixture = private_access_project(PRIVATE_ACCESS_TARGETS).build();
-    let base = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let base = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap(),
@@ -2547,7 +2406,7 @@ fn csharp_denied_private_file_certificate_replays_source_changes_and_rejects_bin
     );
     let changed_source = format!("\n\n{PRIVATE_ACCESS_TARGETS}\n");
     let changed_fixture = private_access_project(&changed_source).build();
-    let head = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let head = super::build_resolution_workspace_for_test(
         changed_fixture.project_dyn(),
         AnalyzerConfig::default(),
         ephemeral_store_context(changed_fixture.project_dyn().as_ref()).unwrap(),
@@ -2573,7 +2432,7 @@ fn csharp_denied_private_file_certificate_replays_source_changes_and_rejects_bin
     );
     assert_eq!(verify(&stable_keys), ReadVerdict::Unchanged);
     let restored_fixture = private_access_project(PRIVATE_ACCESS_TARGETS).build();
-    let restored = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let restored = super::build_resolution_workspace_for_test(
         restored_fixture.project_dyn(),
         AnalyzerConfig::default(),
         ephemeral_store_context(restored_fixture.project_dyn().as_ref()).unwrap(),
@@ -2612,7 +2471,7 @@ fn csharp_denied_private_file_certificate_replays_source_changes_and_rejects_bin
         }
         brokk_bifrost_core::gitblob::ParseVariant::Digest(value) => value[0] ^= 1,
     }
-    let epoch = brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch();
+    let epoch = brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch();
     for (label, variant, producer, accepted) in [
         ("matching", parse_variant, epoch, true),
         ("wrong-variant", wrong_variant, epoch, false),
@@ -2667,12 +2526,12 @@ fn csharp_private_access_contexts_share_same_type_entries_and_preserve_request_o
     use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::{
         access_context_cross_site_reuses_for_test, reset_access_context_cross_site_reuses_for_test,
     };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_demand::probe_references;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::csharp_demand::probe_references;
     let fixture = private_access_project(PRIVATE_ACCESS_TARGETS).build();
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         context,
@@ -2738,24 +2597,25 @@ fn csharp_private_access_contexts_share_same_type_entries_and_preserve_request_o
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let cancellation = CancellationToken::new();
     let project = fixture.project_dyn();
     let run = |locators: &[SelectedSemanticLocator]| {
-        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-            .open_selected_resolution_operation(
-                SelectedResolutionOperationInput::new(
-                    project.as_ref(),
-                    &workspace_id,
-                    &snapshots,
-                    &languages,
-                    &[],
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        project.as_ref(),
+                        &workspace_id,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    )
+                    .with_analyzer(&services),
+                    &cancellation,
                 )
-                .with_analyzer(&services),
-                &cancellation,
-            )
-            .unwrap()
+                .unwrap()
         else {
             panic!("normal selected context operation");
         };
@@ -2817,16 +2677,16 @@ fn csharp_selected_access_source_round_trips_the_selected_blob_variant() {
         return;
     }
     use brokk_bifrost_analysis::analyzer::read_ledger::{ReadKey, ReadLedger};
-    use brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome;
     use brokk_bifrost_analysis::native_resolution_test_support::SelectedTypedFactSource;
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+    use brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome;
     let fixture = private_access_project(PRIVATE_ACCESS_TARGETS)
         .file("App/Caller.cs", PRIVATE_ORDINARY_ACCESS_CALLER)
         .build();
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         context,
@@ -2860,23 +2720,24 @@ fn csharp_selected_access_source_round_trips_the_selected_blob_variant() {
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let project = fixture.project_dyn();
     let cancellation = CancellationToken::new();
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                project.as_ref(),
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    project.as_ref(),
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services),
+                &cancellation,
             )
-            .with_analyzer(&services),
-            &cancellation,
-        )
-        .unwrap()
+            .unwrap()
     else {
         panic!("real selected source inventory");
     };
@@ -2937,8 +2798,8 @@ fn csharp_private_access_keeps_lexical_formals_out_of_member_admission_and_recei
     use brokk_bifrost_analysis::analyzer::semantic::read_ledger::{
         SelectedReceiverProofAnswer, SelectedReceiverProofQuestion,
     };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_demand::probe_current_instance_receiver_frontier;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+    use brokk_bifrost_store::analyzer::store::resolution_operation::csharp_demand::probe_current_instance_receiver_frontier;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::{
         SelectedResolutionLocated, SelectedResolutionOperationOutcome,
     };
     #[derive(Default)]
@@ -2994,7 +2855,7 @@ fn csharp_private_access_keeps_lexical_formals_out_of_member_admission_and_recei
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         context,
@@ -3008,7 +2869,7 @@ fn csharp_private_access_keeps_lexical_formals_out_of_member_admission_and_recei
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let project = fixture.project_dyn();
     let services =
@@ -3026,19 +2887,20 @@ fn csharp_private_access_keeps_lexical_formals_out_of_member_admission_and_recei
             ledger.clone(),
         );
         let cancellation = CancellationToken::new();
-        let SelectedResolutionOperationOpenOutcome::Ready(mut operation) = store
-            .open_selected_resolution_operation(
-                SelectedResolutionOperationInput::new(
-                    project.as_ref(),
-                    &workspace_id,
-                    &snapshots,
-                    &languages,
-                    &[],
+        let SelectedResolutionOperationOpenOutcome::Ready(mut operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        project.as_ref(),
+                        &workspace_id,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    )
+                    .with_analyzer(&services),
+                    &cancellation,
                 )
-                .with_analyzer(&services),
-                &cancellation,
-            )
-            .unwrap()
+                .unwrap()
         else {
             panic!("normal selected receiver operation")
         };
@@ -3197,8 +3059,8 @@ fn csharp_absolute_source_member_routes_keep_access_open() {
         return;
     }
     use brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_demand::probe_references;
     use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::csharp_demand::probe_references;
     let source = "namespace Cases { public class C { public static void Public() {} private static void Hidden() {} } public class Use { public void Test() { global::Cases.C.Public(); global::Cases.C.Hidden(); global::Cases.C.Missing(); } } }";
     let fixture = InlineTestProject::with_language(Language::CSharp)
         .file("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />")
@@ -3207,7 +3069,7 @@ fn csharp_absolute_source_member_routes_keep_access_open() {
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         context,
@@ -3235,23 +3097,24 @@ fn csharp_absolute_source_member_routes_keep_access_open() {
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let cancellation = CancellationToken::new();
     let project = fixture.project_dyn();
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                project.as_ref(),
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    project.as_ref(),
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services),
+                &cancellation,
             )
-            .with_analyzer(&services),
-            &cancellation,
-        )
-        .unwrap()
+            .unwrap()
     else {
         panic!("source member operation");
     };
@@ -3318,7 +3181,7 @@ fn csharp_source_half_static_qualified_pair_preserves_access_gap() {
         .file("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />")
         .file("App/Caller.cs", source)
         .build();
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap(),
@@ -3414,11 +3277,11 @@ fn csharp_expression_receiver_preserves_actual_property_output_and_static_uncert
         return;
     }
     use brokk_bifrost_analysis::analyzer::resolution::ResolutionSlotValue;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::{
         SelectedResolutionLocated, SelectedResolutionOperationOutcome,
         csharp_demand::probe_expression_receiver_frontier,
     };
-    use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
     let plain = "public class Plain { public int Own; public Plain Self => this; public int Probe() => this.Self.Own; public static int Invalid() => this.Self.Own; }";
     let generic = "public class Generic<T> { public T Identity(T value) => value; public Generic<T> Self => this; public T Probe(T value) => this.Self.Identity(value); }";
     let fixture = private_access_project(PRIVATE_ACCESS_TARGETS)
@@ -3428,7 +3291,7 @@ fn csharp_expression_receiver_preserves_actual_property_output_and_static_uncert
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         context,
@@ -3440,7 +3303,7 @@ fn csharp_expression_receiver_preserves_actual_property_output_and_static_uncert
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let project = fixture.project_dyn();
     let services =
@@ -3480,19 +3343,20 @@ fn csharp_expression_receiver_preserves_actual_property_output_and_static_uncert
             probe_ledger.clone(),
         );
         let cancellation = CancellationToken::new();
-        let SelectedResolutionOperationOpenOutcome::Ready(mut operation) = store
-            .open_selected_resolution_operation(
-                SelectedResolutionOperationInput::new(
-                    project.as_ref(),
-                    &workspace_id,
-                    &snapshots,
-                    &languages,
-                    &[],
+        let SelectedResolutionOperationOpenOutcome::Ready(mut operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        project.as_ref(),
+                        &workspace_id,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    )
+                    .with_analyzer(&services),
+                    &cancellation,
                 )
-                .with_analyzer(&services),
-                &cancellation,
-            )
-            .unwrap()
+                .unwrap()
         else {
             panic!("normal selected expression operation");
         };
@@ -3679,7 +3543,7 @@ fn csharp_reference_inventory_certificate() {
         return;
     }
     use brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+    use brokk_bifrost_store::analyzer::store::resolution_operation::{
         ReferenceInventoryCompleteness, SelectedResolutionContextMetrics,
         SelectedResolutionLocated, SelectedResolutionOperationOutcome,
     };
@@ -3719,12 +3583,9 @@ fn csharp_reference_inventory_certificate() {
                 config.csharp.native_trial =
                     brokk_bifrost_core::analyzer::config::CSharpNativeTrial::Off;
             }
-            let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
-                fixture.project_dyn(),
-                config,
-                context,
-            )
-            .unwrap();
+            let workspace =
+                super::build_resolution_workspace_for_test(fixture.project_dyn(), config, context)
+                    .unwrap();
             let snapshots = store
                 .workspace_snapshots_for_current_languages(&workspace_id, &[storage.to_owned()])
                 .unwrap();
@@ -3732,27 +3593,28 @@ fn csharp_reference_inventory_certificate() {
                 storage,
                 language,
                 if language == Language::CSharp && trial {
-                    brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch()
+                    brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch()
                 } else {
-                    brokk_bifrost_analysis::analyzer::store::resolution::resolution_bundle_epoch(
+                    brokk_bifrost_store::analyzer::store::resolution::resolution_bundle_epoch(
                         language,
                     )
                 },
             )];
             let cancellation = CancellationToken::new();
             let project = fixture.project_dyn();
-            let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-                .open_selected_resolution_operation(
-                    SelectedResolutionOperationInput::new(
-                        project.as_ref(),
-                        &workspace_id,
-                        &snapshots,
-                        &languages,
-                        &[],
-                    ),
-                    &cancellation,
-                )
-                .unwrap()
+            let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .open_selected_resolution_operation(
+                        SelectedResolutionOperationInput::new(
+                            project.as_ref(),
+                            &workspace_id,
+                            &snapshots,
+                            &languages,
+                            &[],
+                        ),
+                        &cancellation,
+                    )
+                    .unwrap()
             else {
                 panic!("selected operation");
             };
@@ -3811,7 +3673,10 @@ fn csharp_reference_inventory_certificate() {
             match expected {
                 "certified" => assert_eq!(certificate, ReferenceInventoryCompleteness::Certified),
                 "incomplete" => assert!(
-                    matches!(certificate, ReferenceInventoryCompleteness::Incomplete(_)),
+                    matches!(
+                        certificate,
+                        ReferenceInventoryCompleteness::Incomplete(_, _)
+                    ),
                     "{certificate:?}"
                 ),
                 _ => assert_eq!(certificate, ReferenceInventoryCompleteness::Unavailable),
@@ -3844,7 +3709,7 @@ fn csharp_reference_inventory_warm_edit() {
         let mut config = AnalyzerConfig::default();
         config.csharp.native_trial = brokk_bifrost_core::analyzer::config::CSharpNativeTrial::On;
         let build = || {
-            WorkspaceAnalyzer::build_with_store_context_for_test(
+            super::build_resolution_workspace_for_test(
                 project.clone(),
                 config.clone(),
                 ephemeral_store_context(project.as_ref()).unwrap(),
@@ -3871,6 +3736,17 @@ fn csharp_reference_inventory_warm_edit() {
         assert_eq!(lookup(&warm).status, DefinitionLookupStatus::NotAReference);
         file.write(edited).unwrap();
         let updated = warm.update(&std::collections::BTreeSet::from([file.clone()]));
+        let cancellation = CancellationToken::new();
+        let prepared = updated
+            .ensure_resolution_for_languages(&[Language::CSharp], &cancellation, &cancellation)
+            .unwrap();
+        assert!(
+            matches!(
+                prepared,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{prepared:?}"
+        );
         let actual = lookup(&updated);
         let cold = lookup(&build());
         assert_ne!(
@@ -3903,7 +3779,7 @@ fn csharp_receiver_proof_receipts_replay_across_checkout_roots() {
     let second = private_access_project(PRIVATE_ACCESS_TARGETS).build();
     assert_ne!(first.root(), second.root());
     let build = |fixture: &crate::inline_project::BuiltInlineTestProject| {
-        WorkspaceAnalyzer::build_with_store_context_for_test(
+        super::build_resolution_workspace_for_test(
             fixture.project_dyn(),
             AnalyzerConfig::default(),
             ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap(),
@@ -3991,7 +3867,7 @@ impl CSharpReceipt {
         let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
         let workspace_id = context.workspace_id.clone();
         let store = std::sync::Arc::clone(&context.store);
-        let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+        let workspace = super::build_resolution_workspace_for_test(
             fixture.project_dyn(),
             AnalyzerConfig::default(),
             context,
@@ -4012,31 +3888,32 @@ impl CSharpReceipt {
         let languages = [SelectedResolutionLanguage::with_epoch(
             "csharp",
             Language::CSharp,
-            brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+            brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
         )];
         let cancellation = CancellationToken::new();
         // Begin the query before retaining the selected operation's only reader.
         brokk_bifrost_analysis::analyzer::capture_query_reads(csharp, || ());
-        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-            .open_selected_resolution_operation(
-                SelectedResolutionOperationInput::new(
-                    disk.as_ref(),
-                    &workspace_id,
-                    &snapshots,
-                    &languages,
-                    &[],
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        disk.as_ref(),
+                        &workspace_id,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    )
+                    .with_analyzer(&services),
+                    &cancellation,
                 )
-                .with_analyzer(&services),
-                &cancellation,
-            )
-            .unwrap()
+                .unwrap()
         else {
             panic!("selected C# operation");
         };
         let (admitted, reads) = brokk_bifrost_analysis::analyzer::capture_query_reads(
             csharp,
             || {
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::csharp_demand::probe_certified_reader_receipt(&operation, caller).unwrap()
+                brokk_bifrost_store::analyzer::store::resolution_operation::csharp_demand::probe_certified_reader_receipt(&operation, caller).unwrap()
             },
         );
         let (keys, reuse_refused) = (reads.keys(), reads.reuse_refused());

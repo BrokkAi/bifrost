@@ -197,12 +197,12 @@ impl<Work> BudgetLedger<Work> {
 /// records the common ambient mark without maintaining a second counter.
 #[must_use = "a budget refusal makes the answer it shaped execution dependent"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BudgetRefused(());
+pub struct BudgetRefused(ReuseVerdict);
 
 impl BudgetRefused {
     #[track_caller]
     pub fn record<Work>() -> Self {
-        super::carried_context::mark_budget_refusal();
+        let reuse = super::carried_context::record_budget_refusal();
         let origin = std::panic::Location::caller();
         crate::profiling::note_with(|| {
             format!(
@@ -212,13 +212,13 @@ impl BudgetRefused {
                 std::any::type_name::<Work>()
             )
         });
-        Self(())
+        Self(reuse)
     }
 }
 
 impl CarriesReuseVerdict for BudgetRefused {
     fn reuse_verdict(&self) -> ReuseVerdict {
-        ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+        self.0
     }
 }
 
@@ -625,12 +625,6 @@ pub struct LimitedCounter {
 impl LimitedCounter {
     pub fn from_usage(used: usize, limit: usize) -> Self {
         Self { used, limit }
-    }
-
-    /// [`Self::try_allow`] for a caller that does not yet carry the verdict.
-    #[track_caller]
-    pub fn allows(&self, additional: usize) -> bool {
-        self.try_allow(additional).is_ok()
     }
 
     /// Whether `additional` more units fit. A refusal is returned as a value

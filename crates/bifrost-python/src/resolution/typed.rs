@@ -4,11 +4,25 @@ use crate::structural::python_unwrap_type;
 
 mod member_operations;
 
+fn annotation_binder(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "lambda"
+            | "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression"
+            | "named_expression"
+    )
+}
+
 struct Typed<'a, 'source, 'collector, 'tree> {
     p: &'a mut Producer<'source, 'collector>,
     scopes: HashMap<usize, ResolutionScopeId>,
     quoted_roots: HashMap<usize, Node<'tree>>,
     references: HashMap<(usize, usize), ResolutionSiteId>,
+    binding_targets: HashSet<ResolutionSiteId>,
+    annotation_binder_sites: HashSet<ResolutionSiteId>,
     values: HashMap<usize, ResolutionTypeSlotId>,
     type_nodes: HashSet<usize>,
 }
@@ -105,6 +119,10 @@ impl Typed<'_, '_, '_, '_> {
     ) -> ResolutionSiteId {
         let key = (node.start_byte(), node.end_byte());
         if let Some(&site) = self.references.get(&key) {
+            assert!(
+                kind == ResolutionSiteKind::ValueReference || !self.binding_targets.contains(&site),
+                "binding-event target {site:?} cannot be retyped to {kind:?}"
+            );
             let fact = &mut self.p.facts.sites[site.index()];
             fact.kind = kind;
             self.p
@@ -158,24 +176,16 @@ impl Typed<'_, '_, '_, '_> {
                 .add_gap(reference, ResolutionGapKind::MalformedSyntax);
             return;
         };
-        self.p
-            .facts
-            .root_references
-            .push(ResolutionRootReferenceFact {
+        self.p.facts.push_root_reference(
+            ResolutionRootReferenceFact {
                 reference,
                 root_scope: ResolutionScopeId::new(0),
                 anchor: ResolutionRootImportAnchor::Lexical,
                 prefix_reference: Some(prefix_reference),
                 owner_continued: false,
-            });
-        self.p
-            .facts
-            .root_reference_segments
-            .push(ResolutionRootReferenceSegmentFact {
-                reference,
-                position: 0,
-                name,
-            });
+            },
+            [name],
+        );
     }
 
     /// The member reference of `object.attribute`, qualified by the object's
@@ -613,7 +623,7 @@ impl Typed<'_, '_, '_, '_> {
         while let Some((node, ready)) = pending.pop() {
             if !ready {
                 pending.push((node, true));
-                if node.kind() != "string" {
+                if node.kind() != "string" && !annotation_binder(node) {
                     // The owner of a qualified type is an ordinary Python
                     // expression. Only its terminal is a type reference.
                     for child in named_children_iter(node)
@@ -797,10 +807,17 @@ impl Typed<'_, '_, '_, '_> {
                 }
                 _ => {
                     let slot = self.slot(node, ResolutionTypeSlotRole::TargetTypeIdentity);
-                    self.p.facts.add_gap(
-                        self.p.facts.type_slots[slot.index()].site,
-                        ResolutionGapKind::UnsupportedExpressionType,
-                    );
+                    let site = self.p.facts.type_slots[slot.index()].site;
+                    self.p
+                        .facts
+                        .add_gap(site, ResolutionGapKind::UnsupportedExpressionType);
+                    if annotation_binder(node) {
+                        self.annotation_binder_sites.insert(site);
+                        self.p.facts.add_reference_enumeration_gap(
+                            site,
+                            ResolutionGapKind::UnsupportedScopeOrBinder,
+                        );
+                    }
                     slot
                 }
             };
@@ -983,6 +1000,7 @@ pub(super) fn produce(
     formal_lists: &HashSet<usize>,
     units: &HashMap<SourceDeclarationId, &CodeUnit>,
     receiver_fields: &HashMap<CodeUnit, (SourceDeclarationId, CodeUnit)>,
+    hazards: &crate::source_facts::PythonDynamicHazards,
 ) {
     // Retain each embedded tree for this file's typed production. Its node IDs
     // remain live alongside the original tree, so per-node maps cannot alias
@@ -1018,11 +1036,19 @@ pub(super) fn produce(
             ((site.start_byte, site.end_byte), id.site)
         })
         .collect();
+    let binding_targets = p
+        .facts
+        .binding_events
+        .iter()
+        .map(|event| event.target)
+        .collect();
     let mut t = Typed {
         p,
         scopes,
         quoted_roots,
         references,
+        binding_targets,
+        annotation_binder_sites: HashSet::default(),
         values: HashMap::default(),
         type_nodes: HashSet::default(),
     };
@@ -1483,32 +1509,89 @@ pub(super) fn produce(
                     .add_gap(class, ResolutionGapKind::UnsupportedHierarchyTraversal);
             }
         }
-        if node.kind() == "assignment"
-            && let Some(left) = node
-                .child_by_field_name("left")
-                .filter(|left| left.kind() == "attribute")
-            && left.child_by_field_name("object").is_some()
-        {
-            let target = t.expression(left);
-            let site = t.p.facts.type_slots[target.index()].site;
-            let receiver =
+        let binding_target = match node.kind() {
+            "assignment" | "augmented_assignment"
+                if node.child_by_field_name("right").is_some() =>
+            {
+                node.child_by_field_name("left")
+            }
+            "for_statement" | "for_in_clause" => node.child_by_field_name("left"),
+            "with_item" => node
+                .child_by_field_name("value")
+                .filter(|value| value.kind() == "as_pattern")
+                .and_then(|value| value.child_by_field_name("alias")),
+            _ => None,
+        };
+        if let Some(left) = binding_target {
+            let targets = crate::structural::python_assignment_targets(left);
+            for target in targets
+                .into_iter()
+                .filter(|target| target.kind() == "attribute")
+            {
+                let output = t.expression(target);
+                let site = t.p.facts.type_slots[output.index()].site;
+                let receiver =
+                    t.p.facts
+                        .identifiers
+                        .iter()
+                        .find(|row| row.site == site)
+                        .expect("attribute write target")
+                        .qualifier
+                        .expect("attribute receiver");
+                // Unpacking, loop, context-manager and augmented writes do not
+                // have a known replacement value equal to their input expression.
+                let value = if node.kind() == "assignment" && target.id() == left.id() {
+                    node.child_by_field_name("right")
+                        .map(|right| t.expression(right))
+                } else {
+                    None
+                };
                 t.p.facts
-                    .identifiers
-                    .iter()
-                    .find(|row| row.site == site)
-                    .expect("attribute write target")
-                    .qualifier
-                    .expect("attribute receiver");
-            let value = node
-                .child_by_field_name("right")
-                .map(|right| t.expression(right));
-            t.p.facts
-                .python_receiver_writes
-                .push(PythonNativeReceiverWriteFact {
-                    site,
-                    receiver,
-                    value,
-                });
+                    .python_receiver_writes
+                    .push(PythonNativeReceiverWriteFact {
+                        site,
+                        receiver,
+                        value,
+                    });
+            }
+        }
+        // #12717: tree-sitter-python 0.25 parses `type(x).member = value`
+        // as an alias with an attribute on the left. Until the grammar is
+        // fixed, retain the structurally named write with an open receiver.
+        if node.kind() == "type_alias_statement"
+            && let Some(left) = node.child_by_field_name("left").map(python_unwrap_type)
+            && !matches!(left.kind(), "identifier" | "generic_type")
+        {
+            if left.kind() == "attribute" {
+                let target = t.expression(left);
+                let site = t.p.facts.type_slots[target.index()].site;
+                let receiver = t.slot(node, ResolutionTypeSlotRole::Receiver);
+                t.p.facts
+                    .python_receiver_writes
+                    .push(PythonNativeReceiverWriteFact {
+                        site,
+                        receiver,
+                        value: None,
+                    });
+            } else {
+                let site = t.p.site(
+                    node,
+                    t.scopes[&node.id()],
+                    ResolutionSiteKind::UnsupportedExpression,
+                );
+                t.p.facts
+                    .python_member_operations
+                    .push(PythonNativeMemberOperationFact {
+                        site,
+                        form: PythonMemberForm::Setattr,
+                        effect: PythonMemberEffect::Write,
+                        callee_reference: None,
+                        receiver_reference: None,
+                        receiver_slot: None,
+                        name_site: site,
+                        names: PythonMemberNames::Any,
+                    });
+            }
         }
         if node.kind() == "return_statement" || node.kind() == "lambda" {
             let return_scope = if node.kind() == "lambda" {
@@ -1658,7 +1741,7 @@ pub(super) fn produce(
             t.expression(node);
         }
     }
-    member_operations::produce(&mut t, nodes, event_by_token);
+    member_operations::produce(&mut t, nodes, event_by_token, hazards);
     // Source-contained class members. Their role does not certify access semantics.
     let events = t.p.facts.binding_events.clone();
     let mut fields = HashSet::default();
@@ -2326,7 +2409,9 @@ pub(super) fn produce(
         !(gap.kind == ResolutionGapKind::UnsupportedScopeOrBinder && covered.contains(&gap.site))
     });
     t.p.facts.reference_enumeration_gaps.retain(|gap| {
-        !(gap.kind == ResolutionGapKind::UnsupportedScopeOrBinder && covered.contains(&gap.site))
+        !(gap.kind == ResolutionGapKind::UnsupportedScopeOrBinder
+            && covered.contains(&gap.site)
+            && !t.annotation_binder_sites.contains(&gap.site))
     });
     // Include exact authored containment on every reference, with header lookup
     // scopes still separate. Lambda and module references have explicit owners.

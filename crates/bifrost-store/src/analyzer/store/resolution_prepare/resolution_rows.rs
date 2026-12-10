@@ -37,8 +37,8 @@ use super::variable_number;
 
 use brokk_bifrost_core::analyzer::Language;
 use brokk_bifrost_core::analyzer::resolution_facts::{
-    ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS, ALL_RESOLUTION_NAMESPACES, ALL_RESOLUTION_SITE_KINDS,
-    ResolutionCallableReceiverOrigin, ResolutionNamespace, ResolutionSiteKind,
+    ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS, ALL_RESOLUTION_NAMESPACES,
+    ResolutionCallableReceiverOrigin, ResolutionNamespace,
 };
 use brokk_bifrost_core::analyzer::structural::resolution::{
     ALL_BOUNDARY_STATUSES, ALL_PRECEDENCE_TIERS, ALL_REJECTION_REASONS,
@@ -48,9 +48,9 @@ use brokk_bifrost_core::analyzer::structural::resolution::{
 
 use crate::analyzer::resolution::{
     BindingFragmentId, BindingNodeId, EndpointSignature, LexicalChoiceRecord,
-    LoweredCandidateDirection, LoweredCoverageGap, LoweredSemanticRole, LoweredSemanticSite,
-    LoweringCoverageFrontier, LoweringGapOrigin, PartialPath, PartialPathId, PartialScopedSymbol,
-    PrecedenceStep, ResolutionCompletion, ResolutionIdentityCatalog, ResolutionIdentityDomain,
+    LoweredCandidateDirection, LoweredCoverageGap, LoweredSemanticSite, LoweringCoverageFrontier,
+    LoweringGapOrigin, PartialPath, PartialPathId, PartialScopedSymbol, PrecedenceStep,
+    ResolutionCompletion, ResolutionIdentityCatalog, ResolutionIdentityDomain,
     ResolutionIncompleteReason, ResolutionLookupSemanticRecipe, SemanticId, SharedNameId,
     StackPattern, StackVariableId, WitnessStep,
 };
@@ -313,17 +313,9 @@ pub(crate) const fn import_route_kind_label(
 // Vocabulary codes
 // ---------------------------------------------------------------------------
 
-/// The integer code of one enumeration value: its declaration position in the
-/// vocabulary that owns it. One rule for every enumeration, so nothing here
-/// invents a numbering of its own.
+pub(crate) use crate::analyzer::resolution::vocabulary_codes::site_kind_code;
 #[doc(hidden)]
-pub fn code<T: PartialEq + Copy>(all: &[T], value: T) -> i64 {
-    let index = all
-        .iter()
-        .position(|candidate| *candidate == value)
-        .expect("an enumeration value belongs to its own vocabulary");
-    i64::try_from(index).expect("a vocabulary position fits an integer")
-}
+pub use crate::analyzer::resolution::vocabulary_codes::{code, semantic_role_code};
 
 pub(crate) fn from_code<T: Copy>(
     all: &[T],
@@ -384,21 +376,8 @@ pub fn namespace_from_code(value: i64) -> crate::analyzer::store::Result<Resolut
     from_code(ALL_RESOLUTION_NAMESPACES, value, "resolution namespace")
 }
 
-pub(crate) fn site_kind_code(kind: ResolutionSiteKind) -> i64 {
-    code(ALL_RESOLUTION_SITE_KINDS, kind)
-}
-
 pub(crate) fn receiver_origin_code(origin: ResolutionCallableReceiverOrigin) -> i64 {
     code(ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS, origin)
-}
-
-/// `0` a reference, `1` a definition.
-#[doc(hidden)]
-pub const fn semantic_role_code(role: LoweredSemanticRole) -> i64 {
-    match role {
-        LoweredSemanticRole::Reference => 0,
-        LoweredSemanticRole::Definition => 1,
-    }
 }
 
 /// `0` selected, otherwise one more than the rejection reason's code.
@@ -936,7 +915,7 @@ pub(super) fn prepare_site_rows(
         .collect()
 }
 
-use super::{signed_semantic, stored_integer as integer};
+use super::signed_semantic;
 
 /// `(lead_local, lead_shared, lead_scoped)` for one endpoint.
 fn endpoint_lead(
@@ -1080,6 +1059,13 @@ fn path_body(
     out.push(PathBodyToken::Close);
     write_completion(&mut out, keys, path.completion());
     out.push(PathBodyToken::Int(i64::from(path.owner_continued())));
+    if language == Language::Rust {
+        out.push(PathBodyToken::Int(
+            path.rust_lexical_shadowability()
+                .map(i64::from)
+                .unwrap_or(-1),
+        ));
+    }
     if crate::analyzer::resolution::fact_source::language_has_jvm_semantics(language) {
         out.push(PathBodyToken::Open);
         out.push(PathBodyToken::Open);
@@ -1139,7 +1125,9 @@ fn write_completion(
                 | ResolutionIncompleteReason::UnsupportedSemantic(semantic) => {
                     out.push(PathBodyToken::Int(keys.semantic(*semantic)));
                 }
-                ResolutionIncompleteReason::OpenBoundary { semantic, status } => {
+                ResolutionIncompleteReason::OpenBoundary {
+                    semantic, status, ..
+                } => {
                     out.push(PathBodyToken::Int(keys.semantic(*semantic)));
                     out.push(PathBodyToken::Int(code(ALL_BOUNDARY_STATUSES, *status)));
                 }
@@ -1197,56 +1185,78 @@ pub(crate) struct PathBodyContext {
 }
 
 impl PathBodyContext {
-    fn semantic(&self, signed: i64) -> SemanticId {
+    fn checked_semantic(&self, signed: i64) -> crate::analyzer::store::Result<SemanticId> {
         if signed < 0 {
-            return SemanticId::shared_name(SharedNameId::interned(-signed));
+            let id = signed
+                .checked_neg()
+                .filter(|id| *id < i64::from(SharedNameId::PER_REQUEST_BASE))
+                .ok_or_else(|| {
+                    StoreError::corrupt(format!("invalid stored shared identity: {signed}"))
+                })?;
+            Ok(SemanticId::shared_name(SharedNameId::interned(id)))
+        } else {
+            Ok(SemanticId::local(
+                self.fragment.ordinal(),
+                checked_u32(signed, "semantic")?,
+            ))
         }
-        SemanticId::local(
-            self.fragment.ordinal(),
-            u32::try_from(signed).expect("stored local semantic fits u32"),
-        )
     }
-
-    fn node(&self, key: i64) -> BindingNodeId {
+    fn checked_node(&self, key: i64) -> crate::analyzer::store::Result<BindingNodeId> {
         if key == -1 {
-            return BindingNodeId::universal_root();
+            Ok(BindingNodeId::universal_root())
+        } else {
+            Ok(BindingNodeId::local(
+                self.fragment.ordinal(),
+                checked_u32(key, "node")?,
+            ))
         }
-        super::stored_local_node(self.fragment.ordinal(), key)
     }
-
-    fn path(&self, key: i64) -> PartialPathId {
-        super::stored_local_path(self.fragment.ordinal(), key)
-    }
-
-    /// A body's stack variables are numbered per path, so a number is the
-    /// storage-local key of an alpha-equivalent variable of this blob. The
-    /// engine renames a path's variables before every composition
-    /// (`EndpointSignature::can_concatenate_with_poll`), so the numbering that
-    /// survives a round trip is a choice of representative and not a fact.
-    fn variable(&self, number: i64) -> StackVariableId {
-        StackVariableId::local(
+    fn checked_variable(&self, number: i64) -> crate::analyzer::store::Result<StackVariableId> {
+        Ok(StackVariableId::local(
             self.fragment.ordinal(),
-            u32::try_from(number).expect("a path-local variable number fits u32"),
-        )
+            checked_u32(number, "variable")?,
+        ))
+    }
+    fn checked_path(&self, key: i64) -> crate::analyzer::store::Result<PartialPathId> {
+        Ok(PartialPathId::local(
+            self.fragment.ordinal(),
+            checked_u32(key, "path")?,
+        ))
     }
 }
 
 /// One JSON element of a body, as `serde_json` hands it over.
 type Element = serde_json::Value;
 
-fn array<'value>(value: &'value Element, what: &str) -> &'value [Element] {
+fn checked_u32(value: i64, what: &str) -> crate::analyzer::store::Result<u32> {
+    u32::try_from(value)
+        .map_err(|_| StoreError::corrupt(format!("stored {what} does not fit u32: {value}")))
+}
+fn checked_integer(value: &Element, what: &str) -> crate::analyzer::store::Result<i64> {
+    super::stored_integer(value, what)
+}
+fn checked_array<'a>(
+    value: &'a Element,
+    what: &str,
+) -> crate::analyzer::store::Result<&'a [Element]> {
     super::require_array(value, |value| {
-        format!("a stored path body's {what} is an array, got {value}")
+        format!("stored {what} is not an array: {value}")
     })
 }
-
-fn optional_integer(value: &Element, what: &str) -> Option<i64> {
-    if value.is_null() {
-        return None;
+fn checked_arity<'a>(
+    value: &'a Element,
+    what: &str,
+    len: usize,
+) -> crate::analyzer::store::Result<&'a [Element]> {
+    let cells = checked_array(value, what)?;
+    if cells.len() != len {
+        return Err(StoreError::corrupt(format!(
+            "stored {what} has invalid arity: {}",
+            cells.len()
+        )));
     }
-    Some(integer(value, what))
+    Ok(cells)
 }
-
 /// One stored path body, parsed once.
 pub(crate) struct ParsedPathBody(Vec<Element>);
 
@@ -1277,15 +1287,20 @@ impl ParsedPathBody {
     }
 }
 
-pub(crate) fn parse_path_body(body: &str) -> ParsedPathBody {
-    let document: Element =
-        serde_json::from_str(body).expect("a stored path body is the JSON this module wrote");
-    let cells = array(&document, "body").to_vec();
-    assert!(
-        matches!(cells.len(), 11..=13),
-        "a stored path body has eleven legacy, twelve, or thirteen positions"
-    );
-    ParsedPathBody(cells)
+pub(crate) fn parse_path_body(body: &str) -> crate::analyzer::store::Result<ParsedPathBody> {
+    let document: Element = serde_json::from_str(body).map_err(|error| {
+        StoreError::corrupt(format!("stored path body is invalid JSON: {error}"))
+    })?;
+    let cells = document
+        .as_array()
+        .ok_or_else(|| StoreError::corrupt("stored path body must be an array"))?;
+    if !matches!(cells.len(), 11..=13) {
+        return Err(StoreError::corrupt(format!(
+            "stored path body has invalid arity: {}",
+            cells.len()
+        )));
+    }
+    Ok(ParsedPathBody(cells.to_vec()))
 }
 
 /// Rebuild one path row's `PartialPath`.
@@ -1301,37 +1316,25 @@ pub(crate) fn decode_path_row(
     root_import_activation: Option<u32>,
 ) -> crate::analyzer::store::Result<PartialPath> {
     let cells = &body.0;
-    let start = decode_endpoint(context, context.node(start_node), &cells[0..4]);
-    let end = decode_endpoint(context, context.node(end_node), &cells[4..8]);
-    let precedence = array(&cells[8], "precedence")
-        .iter()
-        .map(|step| {
-            let step = array(step, "precedence step");
-            assert_eq!(step.len(), 3, "a precedence step has three positions");
-            Ok(PrecedenceStep {
-                tier: from_code::<PrecedenceTier>(
-                    ALL_PRECEDENCE_TIERS,
-                    integer(&step[0], "precedence tier"),
-                    "precedence tier",
-                )?,
-                ordinal: u32::try_from(integer(&step[1], "precedence ordinal"))
-                    .expect("a precedence ordinal fits u32"),
-                semantic: context.semantic(integer(&step[2], "precedence semantic")),
-            })
-        })
-        .collect::<crate::analyzer::store::Result<Vec<_>>>()?;
-    let witness = array(&cells[9], "witness")
+    let start = decode_endpoint(context, context.checked_node(start_node)?, &cells[0..4])?;
+    let end = decode_endpoint(context, context.checked_node(end_node)?, &cells[4..8])?;
+    let precedence = decode_precedence(context, &cells[8])?;
+    let witness = checked_array(&cells[9], "witness")?
         .iter()
         .map(|step| decode_witness_step(context, step))
         .collect::<crate::analyzer::store::Result<Vec<_>>>()?;
-    let owner_continued = match body
-        .0
+    let owner_continued = match cells
         .get(11)
-        .map(|cell| integer(cell, "owner continuation"))
+        .map(|cell| checked_integer(cell, "owner continuation"))
+        .transpose()?
     {
         None | Some(0) => false,
         Some(1) => true,
-        Some(value) => panic!("a path owner-continuation bit is 0 or 1, got {value}"),
+        Some(value) => {
+            return Err(StoreError::corrupt(format!(
+                "invalid owner continuation: {value}"
+            )));
+        }
     };
     let mut path = PartialPath::new(
         start,
@@ -1341,70 +1344,101 @@ pub(crate) fn decode_path_row(
         decode_completion(context, &cells[10])?,
     )
     .with_root_import_activation(root_import_activation);
+    if language == Language::Rust {
+        let shadowable = match cells
+            .get(12)
+            .map(|v| checked_integer(v, "Rust lexical shadowability"))
+            .transpose()?
+        {
+            None | Some(-1) => None,
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            Some(value) => {
+                return Err(StoreError::corrupt(format!(
+                    "invalid Rust lexical shadowability: {value}"
+                )));
+            }
+        };
+        path = path.with_rust_lexical_shadowability(shadowable);
+    }
     if crate::analyzer::resolution::fact_source::language_has_jvm_semantics(language) {
-        let metadata = array(
+        let metadata = checked_arity(
             cells
                 .get(12)
-                .expect("a selected JVM bundle has #9002 lexical metadata"),
+                .ok_or_else(|| StoreError::corrupt("missing JVM lexical metadata"))?,
             "lexical metadata",
-        );
-        assert_eq!(
-            metadata.len(),
             3,
-            "lexical metadata has records, address and segment count"
-        );
-        let records = array(&metadata[0], "lexical records")
+        )?;
+        let records = checked_array(&metadata[0], "lexical records")?
             .iter()
             .map(|cell| {
-                let cell = array(cell, "lexical record");
-                assert_eq!(cell.len(), 5);
-                let reason = match decode_completion(context, &cell[4])? {
-                    ResolutionCompletion::Incomplete(reasons) if reasons.iter().count() == 1 => {
-                        reasons.iter().next().copied().expect("one reason")
-                    }
-                    other => panic!("a lexical record has one incomplete reason: {other:?}"),
-                };
-                let precedence = array(&cell[3], "lexical precedence")
-                    .iter()
-                    .map(|step| {
-                        let step = array(step, "lexical precedence step");
-                        assert_eq!(step.len(), 3);
-                        Ok(PrecedenceStep {
-                            tier: from_code::<PrecedenceTier>(
-                                ALL_PRECEDENCE_TIERS,
-                                integer(&step[0], "precedence tier"),
-                                "precedence tier",
-                            )?,
-                            ordinal: u32::try_from(integer(&step[1], "precedence ordinal"))
-                                .expect("precedence ordinal fits u32"),
-                            semantic: context.semantic(integer(&step[2], "precedence semantic")),
-                        })
-                    })
-                    .collect::<crate::analyzer::store::Result<Vec<_>>>()?
-                    .into_boxed_slice();
+                let cell = checked_arity(cell, "lexical record", 5)?;
                 Ok(LexicalChoiceRecord {
                     source_fragment: context.fragment,
-                    source_path: context.path(integer(&cell[0], "lexical source path")),
-                    owner: context.node(integer(&cell[1], "lexical owner")),
-                    segment_position: u32::try_from(integer(&cell[2], "lexical position"))
-                        .expect("segment position fits u32"),
-                    precedence,
-                    reason,
+                    source_path: context
+                        .checked_path(checked_integer(&cell[0], "lexical source path")?)?,
+                    owner: context.checked_node(checked_integer(&cell[1], "lexical owner")?)?,
+                    segment_position: checked_u32(
+                        checked_integer(&cell[2], "lexical position")?,
+                        "lexical position",
+                    )?,
+                    precedence: decode_precedence(context, &cell[3])?.into_boxed_slice(),
+                    reason: lexical_choice_reason(&cell[4], |cell| {
+                        decode_completion(context, cell)
+                    })?,
                 })
             })
             .collect::<crate::analyzer::store::Result<Vec<_>>>()?
             .into_boxed_slice();
-        let addressed = optional_integer(&metadata[1], "addressed lexical occurrence")
-            .map(|value| usize::try_from(value).expect("addressed occurrence is nonnegative"));
-        let segment_count =
-            u32::try_from(integer(&metadata[2], "segment count")).expect("segment count fits u32");
-        path = path.with_lexical_metadata(records, addressed, segment_count);
+        let addressed = if metadata[1].is_null() {
+            None
+        } else {
+            let value = checked_integer(&metadata[1], "addressed occurrence")?;
+            Some(usize::try_from(value).map_err(|_| {
+                StoreError::corrupt(format!("invalid addressed occurrence: {value}"))
+            })?)
+        };
+        let count = checked_u32(
+            checked_integer(&metadata[2], "segment count")?,
+            "segment count",
+        )?;
+        if count == 0 || addressed.is_some_and(|index| index >= records.len()) {
+            return Err(StoreError::corrupt(
+                "invalid lexical metadata address or segment count",
+            ));
+        }
+        path = path.with_lexical_metadata(records, addressed, count);
     }
     Ok(if owner_continued {
         path.with_owner_continued()
     } else {
         path
     })
+}
+
+fn decode_precedence(
+    context: &PathBodyContext,
+    cell: &Element,
+) -> crate::analyzer::store::Result<Vec<PrecedenceStep>> {
+    checked_array(cell, "precedence")?
+        .iter()
+        .map(|step| {
+            let step = checked_arity(step, "precedence step", 3)?;
+            Ok(PrecedenceStep {
+                tier: from_code::<PrecedenceTier>(
+                    ALL_PRECEDENCE_TIERS,
+                    checked_integer(&step[0], "precedence tier")?,
+                    "precedence tier",
+                )?,
+                ordinal: checked_u32(
+                    checked_integer(&step[1], "precedence ordinal")?,
+                    "precedence ordinal",
+                )?,
+                semantic: context
+                    .checked_semantic(checked_integer(&step[2], "precedence semantic")?)?,
+            })
+        })
+        .collect()
 }
 
 /// The four positions of one endpoint, as the candidate match selects them.
@@ -1416,12 +1450,50 @@ pub(crate) fn decode_path_row(
 #[derive(Clone)]
 pub(crate) struct ParsedEndpointCells(Vec<Element>);
 
-pub(crate) fn parse_endpoint_cells(cells: &str) -> ParsedEndpointCells {
-    let document: Element =
-        serde_json::from_str(cells).expect("a selected endpoint is the JSON this module wrote");
-    let cells = array(&document, "endpoint cells").to_vec();
-    assert_eq!(cells.len(), 4, "an endpoint has four positions");
-    ParsedEndpointCells(cells)
+impl ParsedEndpointCells {
+    /// Conservative heap-byte estimate for exact-read memo byte accounting.
+    pub(crate) fn estimated_heap_bytes(&self) -> usize {
+        fn element_heap_bytes(element: &Element) -> usize {
+            match element {
+                Element::Null | Element::Bool(_) | Element::Number(_) => 0,
+                Element::String(text) => text.capacity(),
+                Element::Array(items) => items
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Element>())
+                    .saturating_add(items.iter().map(element_heap_bytes).sum::<usize>()),
+                Element::Object(map) => map
+                    .iter()
+                    .map(|(key, value)| {
+                        key.capacity()
+                            .saturating_add(std::mem::size_of::<(String, Element)>())
+                            .saturating_add(element_heap_bytes(value))
+                    })
+                    .sum(),
+            }
+        }
+        self.0
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Element>())
+            .saturating_add(self.0.iter().map(element_heap_bytes).sum::<usize>())
+    }
+}
+
+pub(crate) fn parse_endpoint_cells(
+    cells: &str,
+) -> crate::analyzer::store::Result<ParsedEndpointCells> {
+    let document: Element = serde_json::from_str(cells).map_err(|error| {
+        StoreError::corrupt(format!("stored endpoint is invalid JSON: {error}"))
+    })?;
+    let cells = document
+        .as_array()
+        .ok_or_else(|| StoreError::corrupt("stored endpoint must be an array"))?;
+    if cells.len() != 4 {
+        return Err(StoreError::corrupt(format!(
+            "stored endpoint has invalid arity: {}",
+            cells.len()
+        )));
+    }
+    Ok(ParsedEndpointCells(cells.to_vec()))
 }
 
 /// One endpoint, for a candidate match's admission test.
@@ -1430,7 +1502,7 @@ pub(crate) fn decode_selected_endpoint(
     node: i64,
     cells: &ParsedEndpointCells,
 ) -> crate::analyzer::store::Result<EndpointSignature> {
-    Ok(decode_endpoint(context, context.node(node), &cells.0))
+    decode_endpoint(context, context.checked_node(node)?, &cells.0)
 }
 
 fn decode_witness_step(
@@ -1438,25 +1510,23 @@ fn decode_witness_step(
     step: &Element,
 ) -> crate::analyzer::store::Result<WitnessStep> {
     if let Some(node) = step.as_i64() {
-        return Ok(WitnessStep::Node(context.node(node)));
+        return Ok(WitnessStep::Node(context.checked_node(node)?));
     }
-    let step = array(step, "witness step");
-    assert_eq!(step.len(), 3, "a keyed witness step has three positions");
-    let semantic = context.semantic(integer(&step[1], "witness semantic"));
-    match integer(&step[0], "witness kind") {
+    let step = checked_arity(step, "witness step", 3)?;
+    let semantic = context.checked_semantic(checked_integer(&step[1], "witness semantic")?)?;
+    let payload = checked_integer(&step[2], "witness payload")?;
+    match checked_integer(&step[0], "witness kind")? {
         1 => Ok(WitnessStep::Candidate {
             semantic,
-            outcome: candidate_outcome_from_code(integer(&step[2], "candidate outcome"))?,
+            outcome: candidate_outcome_from_code(payload)?,
         }),
         2 => Ok(WitnessStep::Boundary {
             semantic,
-            status: from_code::<BoundaryStatus>(
-                ALL_BOUNDARY_STATUSES,
-                integer(&step[2], "boundary status"),
-                "boundary status",
-            )?,
+            status: from_code::<BoundaryStatus>(ALL_BOUNDARY_STATUSES, payload, "boundary status")?,
         }),
-        other => panic!("a stored witness step cannot be of kind {other}"),
+        other => Err(StoreError::corrupt(format!(
+            "invalid witness kind: {other}"
+        ))),
     }
 }
 
@@ -1464,90 +1534,138 @@ fn decode_endpoint(
     context: &PathBodyContext,
     node: BindingNodeId,
     cells: &[Element],
-) -> EndpointSignature {
-    let symbols = array(&cells[0], "symbol stack")
+) -> crate::analyzer::store::Result<EndpointSignature> {
+    if cells.len() != 4 {
+        return Err(StoreError::corrupt("stored endpoint must have four cells"));
+    }
+    let symbols = checked_array(&cells[0], "symbol stack")?
         .iter()
         .map(|symbol| decode_symbol(context, symbol))
-        .collect::<Vec<_>>();
-    let symbol_tail =
-        optional_integer(&cells[1], "symbol tail").map(|number| context.variable(number));
-    let scopes = array(&cells[2], "scope stack")
+        .collect::<crate::analyzer::store::Result<Vec<_>>>()?;
+    let tail = |cell: &Element| -> crate::analyzer::store::Result<Option<StackVariableId>> {
+        if cell.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(
+                context.checked_variable(checked_integer(cell, "stack tail")?)?,
+            ))
+        }
+    };
+    let scopes = checked_array(&cells[2], "scope stack")?
         .iter()
-        .map(|scope| context.node(integer(scope, "scope")))
-        .collect::<Vec<_>>();
-    let scope_tail =
-        optional_integer(&cells[3], "scope tail").map(|number| context.variable(number));
-    EndpointSignature::new_scoped(
+        .map(|scope| context.checked_node(checked_integer(scope, "scope")?))
+        .collect::<crate::analyzer::store::Result<Vec<_>>>()?;
+    Ok(EndpointSignature::new_scoped(
         node,
-        StackPattern::new(symbols, symbol_tail),
-        StackPattern::new(scopes, scope_tail),
-    )
+        StackPattern::new(symbols, tail(&cells[1])?),
+        StackPattern::new(scopes, tail(&cells[3])?),
+    ))
 }
 
-fn decode_symbol(context: &PathBodyContext, symbol: &Element) -> PartialScopedSymbol {
+fn decode_symbol(
+    context: &PathBodyContext,
+    symbol: &Element,
+) -> crate::analyzer::store::Result<PartialScopedSymbol> {
     if let Some(signed) = symbol.as_i64() {
-        return PartialScopedSymbol::unscoped(context.semantic(signed));
+        return Ok(PartialScopedSymbol::unscoped(
+            context.checked_semantic(signed)?,
+        ));
     }
-    let cells = array(symbol, "scoped symbol");
-    assert_eq!(cells.len(), 3, "a scoped symbol has three positions");
-    let scopes = array(&cells[1], "symbol scope stack")
+    let cells = checked_arity(symbol, "scoped symbol", 3)?;
+    let scopes = checked_array(&cells[1], "symbol scope stack")?
         .iter()
-        .map(|scope| context.node(integer(scope, "symbol scope")))
-        .collect::<Vec<_>>();
-    let tail =
-        optional_integer(&cells[2], "symbol scope tail").map(|number| context.variable(number));
-    PartialScopedSymbol::scoped(
-        context.semantic(integer(&cells[0], "scoped symbol semantic")),
+        .map(|scope| context.checked_node(checked_integer(scope, "symbol scope")?))
+        .collect::<crate::analyzer::store::Result<Vec<_>>>()?;
+    let tail = if cells[2].is_null() {
+        None
+    } else {
+        Some(context.checked_variable(checked_integer(&cells[2], "symbol scope tail")?)?)
+    };
+    Ok(PartialScopedSymbol::scoped(
+        context.checked_semantic(checked_integer(&cells[0], "scoped symbol semantic")?)?,
         StackPattern::new(scopes, tail),
-    )
+    ))
+}
+
+pub(in crate::analyzer::store) fn lexical_choice_reason(
+    cell: &Element,
+    decode: impl FnOnce(&Element) -> crate::analyzer::store::Result<ResolutionCompletion>,
+) -> crate::analyzer::store::Result<ResolutionIncompleteReason> {
+    // Check before decoding: an empty incomplete bucket is invalid, and
+    // completion canonicalization would hide duplicate persisted reasons.
+    if !cell.as_array().is_some_and(|reasons| reasons.len() == 1) {
+        return Err(StoreError::corrupt(format!(
+            "a lexical choice completion has exactly one reason: {cell}"
+        )));
+    }
+    let completion = decode(cell)?;
+    if let ResolutionCompletion::Incomplete(reasons) = &completion {
+        let mut reasons = reasons.iter().copied();
+        if let Some(reason) = reasons.next()
+            && reasons.next().is_none()
+        {
+            return Ok(reason);
+        }
+    }
+    Err(StoreError::corrupt(format!(
+        "a lexical choice record has exactly one incomplete reason: {completion:?}"
+    )))
 }
 
 fn decode_completion(
     context: &PathBodyContext,
     cells: &Element,
 ) -> crate::analyzer::store::Result<ResolutionCompletion> {
-    let reasons = array(cells, "completion");
+    use brokk_bifrost_core::analyzer::structural::resolution::ResolutionCompletionReasonKind as Kind;
+    let reasons = checked_array(cells, "completion")?;
     if reasons.is_empty() {
         return Ok(ResolutionCompletion::Complete);
     }
-    let mut decoded = Vec::with_capacity(reasons.len());
+    let mut decoded = Vec::new();
     for reason in reasons {
-        let reason = array(reason, "completion reason");
+        let reason = checked_array(reason, "completion reason")?;
+        let tag = reason
+            .first()
+            .ok_or_else(|| StoreError::corrupt("missing completion tag"))?;
         let kind = from_code(
             ALL_RESOLUTION_COMPLETION_REASON_KINDS,
-            integer(&reason[0], "completion reason kind"),
-            "completion reason kind",
+            checked_integer(tag, "completion kind")?,
+            "completion kind",
         )?;
-        decoded.push(decode_incomplete_reason(context, kind, &reason[1..])?);
+        let expected = if matches!(kind, Kind::OpenBoundary) {
+            3
+        } else {
+            2
+        };
+        if reason.len() != expected {
+            return Err(StoreError::corrupt(format!(
+                "invalid completion arity: {}",
+                reason.len()
+            )));
+        }
+        let payload = checked_integer(&reason[1], "completion payload")?;
+        decoded.push(match kind {
+            Kind::CyclicExpansion => {
+                ResolutionIncompleteReason::CyclicExpansion(context.checked_path(payload)?)
+            }
+            Kind::InconsistentPrecedence => ResolutionIncompleteReason::InconsistentPrecedence(
+                context.checked_semantic(payload)?,
+            ),
+            Kind::UnsupportedSemantic => {
+                ResolutionIncompleteReason::UnsupportedSemantic(context.checked_semantic(payload)?)
+            }
+            Kind::OpenBoundary => ResolutionIncompleteReason::OpenBoundary {
+                semantic: context.checked_semantic(payload)?,
+                status: from_code(
+                    ALL_BOUNDARY_STATUSES,
+                    checked_integer(&reason[2], "boundary status")?,
+                    "boundary status",
+                )?,
+                provenance: None,
+            },
+        });
     }
     Ok(ResolutionCompletion::incomplete(decoded))
-}
-
-fn decode_incomplete_reason(
-    context: &PathBodyContext,
-    kind: brokk_bifrost_core::analyzer::structural::resolution::ResolutionCompletionReasonKind,
-    rest: &[Element],
-) -> crate::analyzer::store::Result<ResolutionIncompleteReason> {
-    use brokk_bifrost_core::analyzer::structural::resolution::ResolutionCompletionReasonKind as Kind;
-    Ok(match kind {
-        Kind::CyclicExpansion => ResolutionIncompleteReason::CyclicExpansion(
-            context.path(integer(&rest[0], "cyclic expansion path")),
-        ),
-        Kind::InconsistentPrecedence => ResolutionIncompleteReason::InconsistentPrecedence(
-            context.semantic(integer(&rest[0], "inconsistent precedence semantic")),
-        ),
-        Kind::UnsupportedSemantic => ResolutionIncompleteReason::UnsupportedSemantic(
-            context.semantic(integer(&rest[0], "unsupported semantic")),
-        ),
-        Kind::OpenBoundary => ResolutionIncompleteReason::OpenBoundary {
-            semantic: context.semantic(integer(&rest[0], "open boundary semantic")),
-            status: from_code(
-                ALL_BOUNDARY_STATUSES,
-                integer(&rest[1], "open boundary status"),
-                "boundary status",
-            )?,
-        },
-    })
 }
 
 /// One recipe row, decoded into the value the engine holds.
@@ -1581,6 +1699,60 @@ pub(crate) fn decode_stored_lookup_recipe(
 #[cfg(test)]
 mod identity_domain_tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15702: persisted lexical choice completion cardinality panicked path decoding"
+    )]
+    fn corrupt_lexical_choice_completion_cardinality_fails_closed() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let body = serde_json::json!([
+            [],
+            null,
+            [],
+            null,
+            [],
+            null,
+            [],
+            null,
+            [],
+            [],
+            [],
+            0,
+            [[[0, 0, 0, [], [[3, 0]]]], null, 1]
+        ]);
+        conn.execute("INSERT INTO resolution_paths(blob_id,path,start_node,end_node,start_lead_scoped,end_lead_scoped,body) VALUES(1,0,0,0,0,0,jsonb(?1))", [body.to_string()]).unwrap();
+        let context = PathBodyContext {
+            fragment: BindingFragmentId::at_ordinal(0),
+        };
+        let read = || {
+            let body: String = conn
+                .query_row("SELECT json(body) FROM resolution_paths", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            decode_path_row(
+                &context,
+                Language::Java,
+                0,
+                0,
+                &parse_path_body(&body).unwrap(),
+                None,
+            )
+        };
+        assert_eq!(read().unwrap().lexical_choices().len(), 1);
+        for completion in [serde_json::json!([]), serde_json::json!([[3, 0], [3, 0]])] {
+            conn.execute(
+                "UPDATE resolution_paths SET body=jsonb_set(body,'$[12][0][0][4]',jsonb(?1))",
+                [completion.to_string()],
+            )
+            .unwrap();
+            let error = read().unwrap_err();
+            assert!(error.is_corrupt(), "{completion}: {error:?}");
+        }
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

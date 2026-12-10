@@ -7,20 +7,8 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
-pub(crate) struct PythonUsageEdgesKey {
-    caller_nodes: Arc<[String]>,
-    callee_targets: Arc<[String]>,
-}
-
-#[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) struct PythonClassMutationKey {
     identity_groups: Arc<[Arc<[String]>]>,
-    member: String,
-}
-
-#[derive(Clone, Eq, Hash, PartialEq)]
-pub(crate) struct PythonModuleMemberMutationKey {
-    module: String,
     member: String,
 }
 
@@ -47,77 +35,28 @@ impl PythonClassMutationKey {
     }
 }
 
-pub(crate) type PythonClassMutationCache = Cache<
-    PythonClassMutationKey,
-    Arc<
-        brokk_bifrost_analysis::analyzer::workspace_authority::ReplayingMemoEntry<
-            bool,
-            brokk_bifrost_analysis::analyzer::ReadKey,
-        >,
-    >,
->;
-
-pub(crate) fn build_python_class_mutation_cache() -> PythonClassMutationCache {
-    Cache::builder()
-        .max_capacity(4 * 1024 * 1024)
-        .weigher(
-            |key: &PythonClassMutationKey,
-             entry: &Arc<
-                brokk_bifrost_analysis::analyzer::workspace_authority::ReplayingMemoEntry<
-                    bool,
-                    brokk_bifrost_analysis::analyzer::ReadKey,
-                >,
-            >| {
-                use brokk_bifrost_analysis::analyzer::store::cache_budget::{
-                    RetainedHeap, retained_read_key,
-                };
-                let bytes = entry.retained_bytes(|key| {
-                    let mut heap = RetainedHeap::default();
-                    retained_read_key(&mut heap, key);
-                    heap.total()
-                }) + std::mem::size_of::<PythonClassMutationKey>()
-                    + std::mem::size_of_val(key.identity_groups.as_ref())
-                    + 2 * std::mem::size_of::<usize>()
-                    + key.member.capacity()
-                    + key
-                        .identity_groups
-                        .iter()
-                        .map(|group| {
-                            std::mem::size_of_val(group.as_ref())
-                                + 2 * std::mem::size_of::<usize>()
-                                + group.iter().map(String::capacity).sum::<usize>()
-                        })
-                        .sum::<usize>();
-                // A minimum charge also preserves the original 4,096-entry cap.
-                u32::try_from(bytes.max(1024)).unwrap_or(u32::MAX)
-            },
-        )
-        .build()
-}
-
-pub(crate) fn build_python_module_member_mutation_cache()
--> Cache<PythonModuleMemberMutationKey, bool> {
-    Cache::builder().max_capacity(4_096).build()
-}
-
-impl PythonModuleMemberMutationKey {
-    pub(crate) fn new(module: &str, member: &str) -> Self {
-        Self {
-            module: module.to_owned(),
-            member: member.to_owned(),
-        }
-    }
-}
-
-pub(crate) fn weight_module_global_source_facts(
-    _key: &(
-        brokk_bifrost_analysis::analyzer::store::GenerationId,
-        git2::Oid,
-        ProjectFile,
-    ),
-    value: &Arc<brokk_bifrost_python::source_facts::PythonModuleGlobalSourceFacts>,
-) -> u32 {
-    u32::try_from(value.estimated_retained_bytes()).unwrap_or(u32::MAX)
+pub(crate) type PythonClassMutationCache =
+    brokk_bifrost_analysis::analyzer::common::BudgetedReplayingCache<PythonClassMutationKey, bool>;
+pub(crate) fn build_python_class_mutation_cache(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+) -> PythonClassMutationCache {
+    PythonClassMutationCache::with_byte_cap(
+        budget,
+        "python.class_member_mutation_free",
+        4 * 1024 * 1024,
+        |key| {
+            std::mem::size_of_val(key.identity_groups.as_ref())
+                + key.member.capacity()
+                + key
+                    .identity_groups
+                    .iter()
+                    .map(|group| {
+                        std::mem::size_of_val(group.as_ref())
+                            + group.iter().map(String::capacity).sum::<usize>()
+                    })
+                    .sum::<usize>()
+        },
+    )
 }
 
 pub(crate) fn weight_import_binder(_key: &ProjectFile, value: &Arc<ImportBinder>) -> u32 {
@@ -138,123 +77,86 @@ pub(crate) fn weight_import_binder(_key: &ProjectFile, value: &Arc<ImportBinder>
     (bindings_size + size_of::<ImportBinder>()).min(u32::MAX as usize) as u32
 }
 
-/// A bounded derived value retains its complete input receipt on every hit.
-pub(crate) type PythonMemo<K, V> =
-    ReplayingMemo<Cache<K, Arc<ReplayingMemoEntry<Arc<V>, ReadKey>>>>;
-
-fn read_key_heap(key: &ReadKey) -> usize {
-    use brokk_bifrost_analysis::analyzer::store::cache_budget::{RetainedHeap, retained_read_key};
-    let mut heap = RetainedHeap::default();
-    retained_read_key(&mut heap, key);
-    heap.total()
-}
-
-pub(crate) fn replaying_cache<K, V>(budget: u64) -> PythonMemo<K, V>
-where
-    K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
-    V: Send + Sync + 'static,
-{
-    ReplayingMemo::new(build_weighted_cache(
-        budget,
-        |_, value: &Arc<ReplayingMemoEntry<Arc<V>, ReadKey>>| {
-            u32::try_from(value.retained_bytes(read_key_heap)).unwrap_or(u32::MAX)
-        },
-    ))
-}
-
-pub(crate) fn read_memo<K, V>(
+pub(crate) fn read_budgeted_memo<K, V>(
     analyzer: &PythonAnalyzer,
-    memo: &PythonMemo<K, V>,
+    memo: &brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<K, V>,
     key: K,
     build: impl FnOnce() -> Arc<V>,
     weight: impl Fn(&K, &Arc<V>) -> u32,
-) -> Arc<V>
+) -> Arc<brokk_bifrost_core::retention_budget::Accounted<V>>
 where
     K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
     V: Send + Sync + 'static,
 {
-    let value = memo
-        .read(&memo_attribution(analyzer), |memo, capture| {
-            let entry = memo
-                .try_get_with(key.clone(), || {
-                    let (attempt, receipt) =
-                        brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(
-                            analyzer,
-                            || {
-                                brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
-                                    analyzer,
-                                    || {
-                                        Arc::new(capture.build_weighted(|| {
-                                            let value = build();
-                                            let bytes = weight(&key, &value) as usize;
-                                            (value, bytes)
-                                        }))
-                                    },
-                                )
-                            },
-                        );
-                    attempt.map_err(|value| (value, receipt))
+    let value = memo.read(&memo_attribution(analyzer), |region, capture| {
+        let entry = if let Some(entry) = brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::get_entry(region, &key) {
+            entry
+        } else {
+            #[allow(clippy::result_large_err)]
+            let (attempt, receipt) = brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(analyzer, || {
+                brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(analyzer, || {
+                    capture.build(|| {
+                        let value = build();
+                        let bytes = weight(&key, &value) as usize;
+                        let value = Arc::try_unwrap(value).ok().expect("memo builder returns a uniquely owned value");
+                        Arc::new(brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(memo.budget(), value, bytes))
+                    })
                 })
-                .unwrap_or_else(|failure| {
-                    failure.1.replay();
-                    Arc::clone(&failure.0)
-                });
-            Ok::<_, std::convert::Infallible>(entry)
-        })
-        .unwrap();
+            });
+            match attempt {
+                Ok(entry) => memo.retain_entry(region, key, entry),
+                Err(entry) => { receipt.replay(); Arc::new(entry) }
+            }
+        };
+        Ok::<_, std::convert::Infallible>(entry)
+    }).expect("infallible memo read");
     Arc::clone(&value)
 }
 
-/// File-local syntax values have an explicit entry cap. Keeping ownership here
-/// lets the same replay wrapper retain language-independent read receipts.
-pub(crate) fn syntax_memo<V: Send + Sync + 'static>() -> PythonMemo<ProjectFile, V> {
-    ReplayingMemo::new(Cache::builder().max_capacity(128).build())
+pub(crate) fn syntax_memo<V: Send + Sync + 'static>(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    name: &'static str,
+) -> brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<ProjectFile, V> {
+    brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_entry_cap(
+        budget,
+        name,
+        Some(128),
+        |file: &ProjectFile| {
+            brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file)
+        },
+    )
 }
 
 pub(crate) fn read_optional_memo<K, V>(
     analyzer: &PythonAnalyzer,
-    memo: &PythonMemo<K, V>,
+    memo: &brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<K, V>,
     key: K,
     build: impl FnOnce() -> Option<Arc<V>>,
     weight: impl Fn(&K, &Arc<V>) -> u32,
-) -> Option<Arc<V>>
+) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<V>>>
 where
     K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
     V: Send + Sync + 'static,
 {
-    let value = memo
-        .read(&memo_attribution(analyzer), |memo, capture| {
-            memo.try_get_with(key.clone(), || {
-                let (attempt, receipt) =
-                    brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(
-                        analyzer,
-                        || {
-                            brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
-                                analyzer,
-                                || {
-                                    capture
-                                        .try_build_weighted(|| {
-                                            let value = build().ok_or(())?;
-                                            let bytes = weight(&key, &value) as usize;
-                                            Ok::<_, ()>((value, bytes))
-                                        })
-                                        .map(Arc::new)
-                                },
-                            )
-                        },
-                    );
-                match attempt {
-                    Ok(Ok(entry)) => Ok(entry),
-                    Err(Ok(entry)) => Err((Some(entry), receipt)),
-                    Ok(Err(())) | Err(Err(())) => Err((None, receipt)),
-                }
+    let value = memo.read(&memo_attribution(analyzer), |region, capture| {
+        if let Some(entry) = brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::get_entry(region, &key) { return Ok(entry); }
+        #[allow(clippy::result_large_err)]
+        let (attempt, receipt) = brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(analyzer, || {
+            brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(analyzer, || {
+                capture.try_build(|| {
+                    let value = build().ok_or(())?;
+                    let bytes = weight(&key, &value) as usize;
+                    let value = Arc::try_unwrap(value).ok().expect("memo builder returns a uniquely owned value");
+                    Ok::<_, ()>(Arc::new(brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(memo.budget(), value, bytes)))
+                })
             })
-            .or_else(|failure| {
-                failure.1.replay();
-                failure.0.clone().ok_or(())
-            })
-        })
-        .ok()?;
+        });
+        match attempt {
+            Ok(Ok(entry)) => Ok(memo.retain_entry(region, key, entry)),
+            Err(Ok(entry)) => { receipt.replay(); Ok(Arc::new(entry)) },
+            Ok(Err(())) | Err(Err(())) => { receipt.replay(); Err(()) },
+        }
+    }).ok()?;
     Some(Arc::clone(&value))
 }
 
@@ -274,6 +176,58 @@ mod tests {
 
     use brokk_bifrost_test_macros::hardwon;
     #[test]
+    fn identical_python_source_at_distinct_paths_keeps_distinct_facts() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+        use brokk_bifrost_python::source_facts::PythonSourceFactProvider;
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("a.py", "class Widget: pass\n")
+            .file("nested/b.py", "class Widget: pass\n")
+            .build();
+        let analyzer = PythonAnalyzer::new(fixture.project_dyn());
+        analyzer.isolate_input_epoch_for_test();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let first = analyzer
+            .python_source_facts(scope.token(), &fixture.file("a.py"), &|| true)
+            .unwrap();
+        let second = analyzer
+            .python_source_facts(scope.token(), &fixture.file("nested/b.py"), &|| true)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(
+            &first,
+            &analyzer
+                .python_source_facts(scope.token(), &fixture.file("a.py"), &|| true)
+                .unwrap()
+        ));
+    }
+
+    #[test]
+    fn reprojected_views_keep_mutation_proofs_separate() {
+        let root = tempfile::tempdir().expect("project root");
+        let other = tempfile::tempdir().expect("other root");
+        ProjectFile::new(root.path(), "module.py")
+            .write("class Widget: pass\n")
+            .expect("first branch");
+        ProjectFile::new(other.path(), "module.py")
+            .write("class Widget:\n    run = 1\n")
+            .expect("other branch");
+        let analyzer = PythonAnalyzer::new(Arc::new(TestProject::new(
+            root.path().to_path_buf(),
+            Language::Python,
+        )));
+        let view = analyzer.clone_with_project(Arc::new(TestProject::new(
+            other.path().to_path_buf(),
+            Language::Python,
+        )));
+        let groups = vec![vec!["module.Widget"]];
+        assert!(analyzer.cached_class_member_mutation_free(&groups, "run", || Some(true)));
+        assert!(!view.cached_class_member_mutation_free(&groups, "run", || Some(false)));
+        assert!(analyzer.cached_module_member_mutation_free("module", "value", || Some(true)));
+        assert!(!view.cached_module_member_mutation_free("module", "value", || Some(false)));
+    }
+
+    #[test]
     #[hardwon("#4598: constructor member lookups repeated the same full-workspace mutation scan")]
     fn class_mutation_scan_cache_keys_sorted_inputs_and_resets_on_update() {
         let root = tempfile::tempdir().expect("temporary project root");
@@ -284,6 +238,7 @@ mod tests {
             root.path().to_path_buf(),
             Language::Python,
         )));
+        analyzer.isolate_input_epoch_for_test();
         let identity_groups = vec![
             vec!["pkg.Widget", "alias.Widget"],
             vec!["pkg.Other", "other"],
@@ -301,7 +256,7 @@ mod tests {
         assert!(
             analyzer.cached_class_member_mutation_free(&identity_groups, "run", || {
                 scans.fetch_add(1, Ordering::Relaxed);
-                true
+                Some(true)
             },)
         );
         assert!(
@@ -314,7 +269,7 @@ mod tests {
         assert!(
             !analyzer.cached_class_member_mutation_free(&changed_groups, "run", || {
                 scans.fetch_add(1, Ordering::Relaxed);
-                false
+                Some(false)
             },)
         );
         assert!(
@@ -327,7 +282,7 @@ mod tests {
         assert!(
             !analyzer.cached_class_member_mutation_free(&identity_groups, "close", || {
                 scans.fetch_add(1, Ordering::Relaxed);
-                false
+                Some(false)
             },)
         );
         assert_eq!(3, scans.load(Ordering::Relaxed));
@@ -338,7 +293,7 @@ mod tests {
         assert!(
             updated.cached_class_member_mutation_free(&identity_groups, "run", || {
                 scans.fetch_add(1, Ordering::Relaxed);
-                true
+                Some(true)
             },)
         );
         assert_eq!(4, scans.load(Ordering::Relaxed));
@@ -357,6 +312,7 @@ mod tests {
             root.path().to_path_buf(),
             Language::Python,
         )));
+        analyzer.isolate_input_epoch_for_test();
         let scans = AtomicUsize::new(0);
 
         assert!(
@@ -418,6 +374,7 @@ mod tests {
             root.path().to_path_buf(),
             Language::Python,
         )));
+        index.isolate_input_epoch_for_test();
         let first = index.module_binding_timeline(&file, &mut || {
             brokk_bifrost_python::usage_index::ModuleBindingTimeline::from_iter([(
                 "target".to_string(),
@@ -445,5 +402,32 @@ mod tests {
             })
             .unwrap();
         assert!(Arc::ptr_eq(&first_facts, &second_facts));
+    }
+}
+
+#[cfg(test)]
+mod retention_budget_tests {
+    use brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache;
+    use brokk_bifrost_core::retention_budget::RetentionBudget;
+
+    #[test]
+    fn evicted_python_mutation_result_stays_charged_until_last_holder_drops() {
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        let baseline = budget.accounted_bytes();
+        let cache = BudgetedKeyedCache::with_entry_cap(
+            &budget,
+            "python.test_mutation",
+            Some(8),
+            |key: &String| key.capacity(),
+            |_| 0,
+        );
+        let answer = cache.insert("module.value".to_owned(), true);
+        cache.region().evict_all_for_test();
+        assert!(budget.accounted_bytes() > baseline);
+        drop(cache);
+        assert!(budget.accounted_bytes() > baseline);
+        drop(answer);
+        budget.run_pending_tasks();
+        assert_eq!(budget.accounted_bytes(), baseline);
     }
 }

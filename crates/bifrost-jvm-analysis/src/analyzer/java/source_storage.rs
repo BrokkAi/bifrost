@@ -1,28 +1,29 @@
 //! Generation-selected Java source facts.
-pub use brokk_bifrost_analysis::analyzer::store::source_facts::java::*;
-use brokk_bifrost_analysis::analyzer::store::{AnalyzerStore, GenerationId, Result};
+#[doc(hidden)]
+pub use crate::analyzer::jvm::hierarchy::JvmSourceFactsCache;
+use brokk_bifrost_analysis::analyzer::store::{GenerationId, Result};
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 use brokk_bifrost_core::analyzer::ProjectFile;
 use brokk_bifrost_jvm::java::source_facts::JavaFileSourceFacts;
 use git2::Oid;
 #[doc(hidden)]
 pub trait JavaSourceStorage {
-    fn java_source_facts<A: LanguageAdapter>(
+    fn java_source_facts(
         &self,
         oid: Oid,
         generation: GenerationId,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         file: &ProjectFile,
         keep_going: &dyn Fn() -> bool,
     ) -> Result<Option<JavaFileSourceFacts>>;
 }
 
-impl JavaSourceStorage for AnalyzerStore {
-    fn java_source_facts<A: LanguageAdapter>(
+impl<T: brokk_bifrost_analysis::analyzer::store::StoreApi + ?Sized> JavaSourceStorage for T {
+    fn java_source_facts(
         &self,
         oid: Oid,
         generation: GenerationId,
-        adapter: &A,
+        adapter: &dyn LanguageAdapter,
         file: &ProjectFile,
         keep_going: &dyn Fn() -> bool,
     ) -> Result<Option<JavaFileSourceFacts>> {
@@ -34,7 +35,11 @@ impl JavaSourceStorage for AnalyzerStore {
                 source: stored.source,
                 facts: stored.facts,
                 declaration_units: stored.declaration_units,
+                retention_charge: Default::default(),
             }),
         )
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub use brokk_bifrost_analysis::analyzer::store::source_facts::java::JAVA_SOURCE_HEADER_SQL;

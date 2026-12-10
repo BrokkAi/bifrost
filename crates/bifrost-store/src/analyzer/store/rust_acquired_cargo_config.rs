@@ -72,7 +72,7 @@ fn failure(label: &str) -> Result<RustCargoConfigReadFailure> {
 pub(super) fn bound_digest(derived: &str, acquired: &[u8; 32]) -> String {
     format!("{DERIVED}:{derived}:{}", lower_hex_string(acquired))
 }
-fn acquired_digest(identity: &str) -> Option<[u8; 32]> {
+pub(super) fn acquired_digest(identity: &str) -> Option<[u8; 32]> {
     let suffix = identity.strip_prefix(DERIVED)?.strip_prefix(':')?;
     let (derived, acquired) = suffix.split_once(':')?;
     parse_lower_sha256(derived)?;
@@ -171,6 +171,46 @@ pub(super) fn persist(
     Ok(digest)
 }
 
+fn read_facts(body: &Value) -> Result<RustCargoConfigRead> {
+    let state = body.get("state").ok_or_else(invalid)?;
+    let kind: String = value(state, "kind")?;
+    let state = match kind.as_str() {
+        "absent" => RustCargoConfigReadState::Absent,
+        "file" => {
+            let digest: String = value(state, "sha256")?;
+            RustCargoConfigReadState::File {
+                sha256: parse_lower_sha256(&digest).ok_or_else(invalid)?,
+                bytes: value(state, "bytes")?,
+            }
+        }
+        "environment" => {
+            let digest: Option<String> = value(state, "value_sha256")?;
+            RustCargoConfigReadState::Environment {
+                working_directory_sha256: state
+                    .get("working_directory_sha256")
+                    .map(|digest| {
+                        digest
+                            .as_str()
+                            .and_then(parse_lower_sha256)
+                            .ok_or_else(invalid)
+                    })
+                    .transpose()?,
+                value_sha256: digest
+                    .map(|digest| parse_lower_sha256(&digest).ok_or_else(invalid))
+                    .transpose()?,
+            }
+        }
+        "unavailable" => RustCargoConfigReadState::Unavailable {
+            reason: failure(&value::<String>(state, "reason")?)?,
+        },
+        _ => return Err(invalid()),
+    };
+    Ok(RustCargoConfigRead {
+        label: value(body, "label")?,
+        state,
+    })
+}
+
 pub(super) fn load(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
@@ -213,43 +253,7 @@ pub(super) fn load(
                 },
             );
         } else if id.starts_with("read/") {
-            let state = body.get("state").ok_or_else(invalid)?;
-            let kind: String = value(state, "kind")?;
-            let state = match kind.as_str() {
-                "absent" => RustCargoConfigReadState::Absent,
-                "file" => {
-                    let digest: String = value(state, "sha256")?;
-                    RustCargoConfigReadState::File {
-                        sha256: parse_lower_sha256(&digest).ok_or_else(invalid)?,
-                        bytes: value(state, "bytes")?,
-                    }
-                }
-                "environment" => {
-                    let digest: Option<String> = value(state, "value_sha256")?;
-                    RustCargoConfigReadState::Environment {
-                        working_directory_sha256: state
-                            .get("working_directory_sha256")
-                            .map(|digest| {
-                                digest
-                                    .as_str()
-                                    .and_then(parse_lower_sha256)
-                                    .ok_or_else(invalid)
-                            })
-                            .transpose()?,
-                        value_sha256: digest
-                            .map(|digest| parse_lower_sha256(&digest).ok_or_else(invalid))
-                            .transpose()?,
-                    }
-                }
-                "unavailable" => RustCargoConfigReadState::Unavailable {
-                    reason: failure(&value::<String>(state, "reason")?)?,
-                },
-                _ => return Err(invalid()),
-            };
-            view.reads.push(RustCargoConfigRead {
-                label: value(&body, "label")?,
-                state,
-            });
+            view.reads.push(read_facts(&body)?);
         } else if id.starts_with("owner/") {
             let (owner, facts) = owner_facts(&body)?;
             view.owners.insert(owner, facts);
@@ -445,6 +449,109 @@ pub(super) fn configuration_at_directory(
     recorder: &dyn EvidenceReadRecorder,
     directory: &std::path::Path,
 ) -> Result<Option<brokk_bifrost_rust::cargo_config::RustCargoConfiguration>> {
+    let Some((view, snapshots, _)) =
+        configuration_parts_at_directory(conn, snapshot, recorder, directory)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(reconstruct_configuration(&view, &snapshots)))
+}
+
+/// The standard-root proof also needs read states (including absent external
+/// documents); keep the common point reconstruction without burdening callers.
+#[cfg(test)]
+pub(super) fn configuration_with_reads_at_directory(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    recorder: &dyn EvidenceReadRecorder,
+    directory: &std::path::Path,
+) -> Result<Option<brokk_bifrost_rust::cargo_config::RustCargoConfiguration>> {
+    let Some((mut view, snapshots, set)) =
+        configuration_parts_at_directory(conn, snapshot, recorder, directory)?
+    else {
+        return Ok(None);
+    };
+    view.reads = point_read_rows(conn, set)?;
+    Ok(Some(reconstruct_configuration(&view, &snapshots)))
+}
+
+/// Selected-operation variant: reuse the immutable read rows only while the
+/// selected reader remains bound to the same operation and evidence set.
+pub(super) fn selected_configuration_with_reads_at_directory(
+    conn: &Connection,
+    inventory: &super::resolution_selection::SelectedResolutionMountInventory<'_>,
+    snapshot: &WorkspaceSnapshotId,
+    recorder: &dyn EvidenceReadRecorder,
+    directory: &std::path::Path,
+) -> Result<Option<brokk_bifrost_rust::cargo_config::RustCargoConfiguration>> {
+    let Some((mut view, snapshots, set)) =
+        configuration_parts_at_directory(conn, snapshot, recorder, directory)?
+    else {
+        return Ok(None);
+    };
+    let Some(reads) = inventory.shared_rust_config_reads(set, || point_read_rows(conn, set))?
+    else {
+        view.reads = point_read_rows(conn, set)?;
+        return Ok(Some(reconstruct_configuration(&view, &snapshots)));
+    };
+    Ok(Some(brokk_bifrost_rust::cargo_config::RustCargoConfiguration::from_acquired_view_with_shared_reads(
+        &view,
+        snapshots.iter().map(|(path, oid, present, bytes)| (path.as_path(), *oid, *present, bytes.as_slice())),
+        reads,
+    )))
+}
+
+#[cfg(test)]
+thread_local! { static POINT_READ_DECODE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(super) fn reset_point_read_decode_count() {
+    POINT_READ_DECODE_COUNT.with(|count| count.set(0));
+}
+#[cfg(test)]
+pub(super) fn point_read_decode_count() -> usize {
+    POINT_READ_DECODE_COUNT.with(|count| count.get())
+}
+
+fn point_read_rows(conn: &Connection, set: i64) -> Result<Vec<RustCargoConfigRead>> {
+    let mut statement = conn.prepare_cached("SELECT id,conditions FROM dependency_file_evidence WHERE set_id=?1 AND id>='read/' AND id<'read0' ORDER BY id")?;
+    let mut rows = statement.query([set])?;
+    let mut ordered = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let suffix = id.strip_prefix("read/").ok_or_else(invalid)?;
+        let index = suffix.parse::<usize>().map_err(|_| invalid())?;
+        if index.to_string() != suffix {
+            return Err(invalid());
+        }
+        let text: String = row.get(1)?;
+        let read = read_facts(&serde_json::from_str(&text).map_err(|_| invalid())?)?;
+        #[cfg(test)]
+        POINT_READ_DECODE_COUNT.with(|count| count.set(count.get() + 1));
+        ordered.push((index, read));
+    }
+    ordered.sort_by_key(|(index, _)| *index);
+    Ok(ordered.into_iter().map(|(_, read)| read).collect())
+}
+
+type ConfigurationSnapshots = Vec<(PathBuf, git2::Oid, Option<bool>, Vec<u8>)>;
+fn reconstruct_configuration(
+    view: &RustCargoAcquiredConfigView,
+    snapshots: &ConfigurationSnapshots,
+) -> brokk_bifrost_rust::cargo_config::RustCargoConfiguration {
+    brokk_bifrost_rust::cargo_config::RustCargoConfiguration::from_acquired_view(
+        view,
+        snapshots
+            .iter()
+            .map(|(path, oid, present, bytes)| (path.as_path(), *oid, *present, bytes.as_slice())),
+    )
+}
+
+fn configuration_parts_at_directory(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    recorder: &dyn EvidenceReadRecorder,
+    directory: &std::path::Path,
+) -> Result<Option<(RustCargoAcquiredConfigView, ConfigurationSnapshots, i64)>> {
     let Some(expected) = selected_digest(conn, snapshot, recorder)? else {
         return Ok(None);
     };
@@ -467,9 +574,11 @@ pub(super) fn configuration_at_directory(
         return Err(invalid());
     };
     let Some(body) = read(&path_row_id("owner", directory))? else {
-        return Ok(Some(
-            brokk_bifrost_rust::cargo_config::RustCargoConfiguration::unknown_acquired(),
-        ));
+        return Ok(Some((
+            RustCargoAcquiredConfigView::default(),
+            Vec::new(),
+            set,
+        )));
     };
     let (owner, facts) = owner_facts(&body)?;
     if owner != directory {
@@ -506,14 +615,7 @@ pub(super) fn configuration_at_directory(
         }
     }
     view.owners.insert(owner, facts);
-    Ok(Some(
-        brokk_bifrost_rust::cargo_config::RustCargoConfiguration::from_acquired_view(
-            &view,
-            snapshots.iter().map(|(path, oid, present, bytes)| {
-                (path.as_path(), *oid, *present, bytes.as_slice())
-            }),
-        ),
-    ))
+    Ok(Some((view, snapshots, set)))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -543,5 +645,64 @@ impl super::AnalyzerStore {
             tx.commit()?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod point_reader_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#16133: point hydration must preserve the acquisition order of equal-label reads")]
+    fn point_reads_follow_numeric_acquisition_order() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dependency_file_evidence (set_id INTEGER, id TEXT, conditions TEXT)",
+        )
+        .unwrap();
+        for index in 0..23 {
+            let (label, state) = match index {
+                9 => (
+                    "duplicate".to_owned(),
+                    json!({"kind":"file", "sha256":"00".repeat(32), "bytes":7}),
+                ),
+                10 => (
+                    "duplicate".to_owned(),
+                    json!({"kind":"unavailable", "reason":"malformed"}),
+                ),
+                _ => (format!("distinct/{index}"), json!({"kind":"absent"})),
+            };
+            conn.execute(
+                "INSERT INTO dependency_file_evidence VALUES (?1,?2,?3)",
+                params![
+                    1,
+                    format!("read/{index}"),
+                    json!({"label":label,"state":state}).to_string()
+                ],
+            )
+            .unwrap();
+        }
+        let reads = point_read_rows(&conn, 1).unwrap();
+        assert_eq!(reads.len(), 23);
+        assert_eq!(reads[9].label, "duplicate");
+        assert!(matches!(
+            reads[9].state,
+            RustCargoConfigReadState::File { .. }
+        ));
+        assert_eq!(reads[10].label, "duplicate");
+        assert!(matches!(
+            reads[10].state,
+            RustCargoConfigReadState::Unavailable {
+                reason: RustCargoConfigReadFailure::Malformed
+            }
+        ));
+        for (index, read) in reads
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 9 && *i != 10)
+        {
+            assert_eq!(read.label, format!("distinct/{index}"));
+        }
     }
 }

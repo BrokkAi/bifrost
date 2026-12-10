@@ -656,6 +656,42 @@ fn free() {}
         }
     }
 
+    /// A startup-macro function keeps `generated_surface` set (#15814): the
+    /// attribute may be an item-replacing macro, and the static column is an
+    /// upper bound that no proof closes. Only an inert attribute clears it.
+    #[test]
+    fn startup_functions_keep_the_generated_surface_flag() {
+        let source = "#[ctor::ctor] fn eligible() {} #[ctor::ctor] fn generic<T>() {} #[inline] fn inert() {} fn plain() {}";
+        let tree = parse(source);
+        let mut identities = PrimarySourceFactCollector::new(source);
+        let mut properties = RustDeclarationPropertyCollector::new(source);
+        let mut flags = Vec::new();
+        for node in all_nodes(tree.root_node()) {
+            if node.kind() != "function_item" {
+                continue;
+            }
+            let name = node
+                .child_by_field_name("name")
+                .unwrap()
+                .utf8_text(source.as_bytes())
+                .unwrap();
+            properties.ensure_primary(node, &mut identities).unwrap();
+            let property = properties.for_primary_node(node).unwrap();
+            assert!(property.builtin_derives.is_none(), "{name}");
+            flags.push((name, property.generated_surface));
+        }
+        flags.sort_unstable();
+        assert_eq!(
+            flags,
+            [
+                ("eligible", true),
+                ("generic", true),
+                ("inert", false),
+                ("plain", false)
+            ]
+        );
+    }
+
     #[test]
     fn nearest_impl_classification_does_not_use_a_farther_trait_impl() {
         // Production deliberately does not admit all nested trait-body items.

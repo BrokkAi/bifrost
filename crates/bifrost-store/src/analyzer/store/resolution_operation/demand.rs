@@ -140,13 +140,15 @@ pub(crate) trait DemandLanguage {
         member_completion: &ResolutionCompletion,
         _provenance: HierarchyProvenanceView<'_>,
         resume: CloseResume<'_>,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<CloseProgress<LanguageClosure>> {
         assert!(
             matches!(resume, CloseResume::Start),
             "only a suspended language resumes"
         );
         let closure = if let Some(selection) = initial_members {
-            self.close_selected_members(endpoint, question, context, inputs, selection)?
+            self.close_selected_members(endpoint, question, context, inputs, selection, _reads)?
         } else {
             self.close_root_with_member_completion(
                 endpoint,
@@ -154,6 +156,7 @@ pub(crate) trait DemandLanguage {
                 context,
                 inputs,
                 member_completion,
+                _reads,
             )?
         };
         Ok(CloseProgress::Ready(closure))
@@ -166,6 +169,7 @@ pub(crate) trait DemandLanguage {
     fn discover_root(
         &mut self,
         endpoint: &EndpointSignature,
+        reads: &dyn super::demand_closure::PollDemandReads,
     ) -> Result<LanguageRootDiscovery<Self::RootQuestion>>;
 
     fn bind_relation(&self, _question: &mut Self::RootQuestion, _relation: &DemandRelationKey) {}
@@ -205,6 +209,8 @@ pub(crate) trait DemandLanguage {
         question: &Self::RootQuestion,
         context: Option<&Self::ContextData>,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<LanguageClosure>;
 
     /// Include a ready member reader's evidence before publication and memoization.
@@ -215,8 +221,10 @@ pub(crate) trait DemandLanguage {
         context: Option<&Self::ContextData>,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
         member_completion: &ResolutionCompletion,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<LanguageClosure> {
-        let mut closure = self.close_root(endpoint, question, context, inputs)?;
+        let mut closure = self.close_root(endpoint, question, context, inputs, _reads)?;
         closure.outcome = closure.outcome.combine(member_completion);
         Ok(closure)
     }
@@ -242,6 +250,8 @@ pub(crate) trait DemandLanguage {
         _context: Option<&Self::ContextData>,
         _inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
         _selection: &DemandMemberSelection,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<LanguageClosure> {
         unreachable!("a language requesting member selection installs its result")
     }
@@ -451,6 +461,8 @@ impl<L: DemandLanguage> RootProvider for DemandProvider<L> {
         member_completion: &ResolutionCompletion,
         provenance: HierarchyProvenanceView<'_>,
         resume: CloseResume<'_>,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<CloseProgress<RootClosure>> {
         self.begin_close(endpoint);
         let root = self
@@ -472,6 +484,7 @@ impl<L: DemandLanguage> RootProvider for DemandProvider<L> {
                 member_completion,
                 provenance,
                 resume,
+                _reads,
             )? {
                 CloseProgress::Ready(closure) => {
                     CloseProgress::Ready(self.finish_closure(endpoint, inputs, closure)?)
@@ -503,7 +516,11 @@ impl<L: DemandLanguage> RootProvider for DemandProvider<L> {
         self.language.supports_batched_root_discoveries()
     }
 
-    fn discover_many(&mut self, endpoints: &[DemandRelationKey]) -> Result<Vec<RootDiscovery>> {
+    fn discover_many(
+        &mut self,
+        endpoints: &[DemandRelationKey],
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
+    ) -> Result<Vec<RootDiscovery>> {
         let mut missing = Vec::new();
         let mut seen = HashSet::default();
         for endpoint in endpoints {
@@ -522,7 +539,7 @@ impl<L: DemandLanguage> RootProvider for DemandProvider<L> {
         self.language.prepare_root_discoveries(&missing)?;
         endpoints
             .iter()
-            .map(|endpoint| self.discover(endpoint))
+            .map(|endpoint| self.discover(endpoint, _reads))
             .collect()
     }
 
@@ -556,7 +573,11 @@ impl<L: DemandLanguage> RootProvider for DemandProvider<L> {
         self.language.close_reverse(endpoint);
     }
 
-    fn discover(&mut self, endpoint: &DemandRelationKey) -> Result<RootDiscovery> {
+    fn discover(
+        &mut self,
+        endpoint: &DemandRelationKey,
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
+    ) -> Result<RootDiscovery> {
         assert_eq!(
             endpoint.environment, CALLER_ENVIRONMENT,
             "language providers still execute in the caller environment"
@@ -574,7 +595,10 @@ impl<L: DemandLanguage> RootProvider for DemandProvider<L> {
                 RootDiscovery::Ready(Self::plan(root))
             });
         }
-        let (mut question, mut evidence) = match self.language.discover_root(endpoint)? {
+        let (mut question, mut evidence) = match self.language.discover_root(
+            endpoint,
+            &super::demand_closure::PollDemandReadsCell(std::cell::RefCell::new(_reads)),
+        )? {
             LanguageRootDiscovery::AlreadyReady { completion } => {
                 return Ok(RootDiscovery::AlreadyReady { completion });
             }
@@ -643,8 +667,10 @@ impl<L: DemandLanguage> RootProvider for DemandProvider<L> {
         &mut self,
         endpoint: &DemandRelationKey,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<RootClosure> {
-        self.close_with_member_completion(endpoint, inputs, &ResolutionCompletion::Complete)
+        self.close_with_member_completion(endpoint, inputs, &ResolutionCompletion::Complete, _reads)
     }
 
     fn close_with_member_completion(
@@ -652,6 +678,8 @@ impl<L: DemandLanguage> RootProvider for DemandProvider<L> {
         endpoint: &DemandRelationKey,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
         member_completion: &ResolutionCompletion,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<RootClosure> {
         self.begin_close(endpoint);
         let root = self
@@ -669,6 +697,7 @@ impl<L: DemandLanguage> RootProvider for DemandProvider<L> {
             context,
             inputs,
             member_completion,
+            _reads,
         )?;
         self.finish_closure(endpoint, inputs, closure)
     }
@@ -677,6 +706,8 @@ impl<L: DemandLanguage> RootProvider for DemandProvider<L> {
         &mut self,
         endpoint: &DemandRelationKey,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<DemandMemberSelectionOutcome> {
         let root = self
             .pending
@@ -696,6 +727,8 @@ impl<L: DemandLanguage> RootProvider for DemandProvider<L> {
         endpoint: &DemandRelationKey,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
         selection: &DemandMemberSelection,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<RootClosure> {
         self.begin_close(endpoint);
         let root = self
@@ -713,6 +746,7 @@ impl<L: DemandLanguage> RootProvider for DemandProvider<L> {
             context,
             inputs,
             selection,
+            _reads,
         )?;
         self.finish_closure(endpoint, inputs, closure)
     }
@@ -781,6 +815,7 @@ mod tests {
         fn discover_root(
             &mut self,
             _endpoint: &EndpointSignature,
+            _reads: &dyn super::demand_closure::PollDemandReads,
         ) -> Result<LanguageRootDiscovery<Self::RootQuestion>> {
             self.discoveries.set(self.discoveries.get() + 1);
             Ok(LanguageRootDiscovery::Ready {
@@ -818,6 +853,8 @@ mod tests {
             _question: &Self::RootQuestion,
             _context: Option<&Self::ContextData>,
             _inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+            _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
         ) -> Result<LanguageClosure> {
             Ok(LanguageClosure {
                 outcome: RootClosure::Published(self.closure_completion.clone()),
@@ -849,17 +886,17 @@ mod tests {
             discharged: SemanticId::for_test("memo-discharged"),
         });
         assert!(matches!(
-            provider.discover(&endpoint).unwrap(),
+            provider.discover(&endpoint, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads).unwrap(),
             RootDiscovery::Ready(_)
         ));
         assert_eq!(
             provider
-                .close_with_member_completion(&endpoint, &[], &gap)
+                .close_with_member_completion(&endpoint, &[], &gap, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads)
                 .unwrap()
                 .completion(),
             &gap
         );
-        let RootDiscovery::AlreadyReady { completion } = provider.discover(&endpoint).unwrap()
+        let RootDiscovery::AlreadyReady { completion } = provider.discover(&endpoint, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads).unwrap()
         else {
             panic!("positive memo")
         };
@@ -891,14 +928,23 @@ mod tests {
         });
 
         assert!(matches!(
-            RootProvider::discover(&mut provider, &endpoint).unwrap(),
+            RootProvider::discover(&mut provider, &endpoint, &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads).unwrap(),
             RootDiscovery::Ready(_)
         ));
-        RootProvider::close(&mut provider, &endpoint, &[]).unwrap();
+        RootProvider::close(
+            &mut provider,
+            &endpoint,
+            &[],
+            &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads,
+        )
+        .unwrap();
 
-        let RootDiscovery::AlreadyReady { completion } =
-            RootProvider::discover(&mut provider, &endpoint).unwrap()
-        else {
+        let RootDiscovery::AlreadyReady { completion } = RootProvider::discover(
+            &mut provider,
+            &endpoint,
+            &mut crate::analyzer::store::resolution_operation::demand_closure::UnusedDemandReads,
+        )
+        .unwrap() else {
             panic!("a closed endpoint is reused instead of being planned again");
         };
         assert!(

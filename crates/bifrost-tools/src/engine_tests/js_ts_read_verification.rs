@@ -342,8 +342,10 @@ mod js_ts_extraction_tests {
             true,
             brokk_bifrost_analysis::analyzer::semantic::type_flow::DispatchHintProof::Proven,
         )]);
-        let hinted = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
-            &workspace, None, hints,
+        let hinted = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
+            &workspace,
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
+            hints,
         );
         let mut attribution_budget = SemanticBudget::default();
         let hinted_outcome = hinted
@@ -1143,6 +1145,7 @@ mod js_ts_extraction_tests {
             .file("stream.py", source)
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_python_resolution(&workspace);
         let file = project.file("stream.py");
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();

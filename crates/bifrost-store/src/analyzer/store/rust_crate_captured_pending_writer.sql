@@ -4,6 +4,9 @@ INSERT INTO cr_gaps(gap_kind,subject,detail,inventory_owner_module,inventory_sou
  FROM cr_binding_owners owner CROSS JOIN cr_identity identity ON identity.crate_key=owner.crate_key
  CROSS JOIN cr_gaps gap ON gap.subject=owner.module_path
  AND gap.gap_kind IN ('open_export_inventory','unknown_activation','unresolved_visibility')
+ AND (gap.gap_kind<>'unknown_activation' OR json_extract(gap.detail,'$.binder_scope') IS NULL
+ OR (json_extract(gap.detail,'$.member_blob')=owner.blob_id
+ AND json_extract(gap.detail,'$.binder_scope')=owner.binder_scope))
  UNION
  SELECT owner.owner,provided.inventory
  FROM cr_binding_owners owner CROSS JOIN captured_foreign provided ON provided.crate_key=owner.crate_key
@@ -49,12 +52,14 @@ INSERT INTO cr_gaps(gap_kind,subject,detail,inventory_owner_module,inventory_sou
  json_object('subject_level','binding','reason',CASE WHEN opened.node IS NOT NULL THEN 'OpenBoundary' ELSE 'CyclicExpansion' END,
  'boundary',opened.boundary,'namespace',node.namespace,'member_blob',owner.blob_id,'binder_scope',owner.binder_scope,
  'inventory',json(opened.inventory),
- 'import_paths',json((SELECT json_group_array(json(route.path)) FROM (
- SELECT (SELECT json_group_array(segment) FROM (
- SELECT segment.ordinal,segment.segment FROM cr_binding_segments segment
+ -- Order both aggregates explicitly: external_paths is a recursive UNION, so
+ -- scan order is not stable across builds, and the detail is persisted and
+ -- digested. Equal path texts are equal elements, so the text order is total.
+ 'import_paths',json((SELECT json_group_array(json(route.path) ORDER BY route.path) FROM (
+ SELECT (SELECT json_group_array(segment ORDER BY ordinal) FROM (
+ SELECT segment.ordinal AS ordinal,segment.segment AS segment FROM cr_binding_segments segment
  WHERE segment.blob_id=path.blob_id AND segment.import_ordinal=path.import_ordinal
- UNION ALL SELECT 2147483647,source.imported_name WHERE source.imported_name<>'self'
- ORDER BY 1)) AS path
+ UNION ALL SELECT 2147483647,source.imported_name WHERE source.imported_name<>'self')) AS path
  FROM external_paths path CROSS JOIN cr_binding_imports source
  ON source.blob_id=path.blob_id AND source.import_ordinal=path.import_ordinal
  AND source.module_path=path.module_path WHERE path.node=node.node) route))),

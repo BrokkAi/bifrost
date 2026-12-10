@@ -24,6 +24,15 @@ use std::path::Path;
 const CROSS_DOMAIN_ROW_ID_DOMAIN: &[u8] = b"bifrost.code_query.cross_domain.row.v1";
 const CROSS_DOMAIN_CODE_ID_DOMAIN: &[u8] = b"bifrost.code_query.cross_domain.code.v1";
 
+#[derive(PartialEq, Eq, Hash)]
+struct ConfigurationKey<'a>(&'a str);
+
+impl keyed_matcher::MatcherKey for ConfigurationKey<'_> {
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+}
+
 /// Whether a correlated key named exactly one authored fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum CrossDomainBinding {
@@ -36,7 +45,9 @@ pub(super) enum CrossDomainBinding {
 }
 
 impl CrossDomainBinding {
-    pub(super) const LABELS: &[&str] = &["unique", "ambiguous"];
+    #[allow(dead_code)] // Compatibility path for the API-owned schema labels.
+    pub(super) const LABELS: &[&str] =
+        brokk_bifrost_rql_api::structural::labels::CROSS_DOMAIN_BINDING_LABELS;
 
     pub(super) const fn label(self) -> &'static str {
         match self {
@@ -47,13 +58,12 @@ impl CrossDomainBinding {
 }
 
 /// The published `operator`, `domain`, and `relation` vocabularies.
-pub(super) const CROSS_DOMAIN_OPERATOR_LABELS: &[&str] = &["correlate", "require_both"];
-pub(super) const CROSS_DOMAIN_ROW_DOMAIN_LABELS: &[&str] = &["correlated", "code", "configuration"];
-pub(super) const CROSS_DOMAIN_RELATION_LABELS: &[&str] = &[
-    "configuration_key",
-    "configuration_code",
-    "dependency_configuration",
-];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::CROSS_DOMAIN_OPERATOR_LABELS;
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::CROSS_DOMAIN_RELATION_LABELS;
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::CROSS_DOMAIN_ROW_DOMAIN_LABELS;
 
 /// One row of a cross-domain operator. The variant is the domain
 /// discriminator: a correlated pair, or a single witness of one domain.
@@ -61,8 +71,7 @@ pub(super) const CROSS_DOMAIN_RELATION_LABELS: &[&str] = &[
 pub(super) enum CrossDomainValue {
     DependencyConfiguration(Box<super::dependency_configuration::DependencyConfigurationValue>),
     Correlated {
-        code: Box<PipelineValue>,
-        configuration: ConfigurationFactValue,
+        pair: BudgetedArc<PipelinePair>,
         key: String,
         binding: CrossDomainBinding,
     },
@@ -139,11 +148,12 @@ impl CrossDomainValue {
             Self::DependencyConfiguration(value) => {
                 CrossDomainKey::DependencyConfiguration(value.code.key(), value.mapping_id.clone())
             }
-            Self::Correlated {
-                code,
-                configuration,
-                ..
-            } => CrossDomainKey::Correlated(code.key(), configuration.key()),
+            Self::Correlated { pair, .. } => {
+                let PipelineValue::ConfigurationFact(configuration) = &pair.right.value else {
+                    unreachable!("configuration-key pair has a configuration fact on the right");
+                };
+                CrossDomainKey::Correlated(pair.left.value.key(), configuration.key())
+            }
             Self::ConfigurationCode {
                 code,
                 configuration,
@@ -162,7 +172,8 @@ impl CrossDomainValue {
     pub(super) fn code(&self) -> Option<&PipelineValue> {
         match self {
             Self::DependencyConfiguration(value) => Some(&value.code),
-            Self::Correlated { code, .. } | Self::CodeWitness(code) => Some(code),
+            Self::Correlated { pair, .. } => Some(&pair.left.value),
+            Self::CodeWitness(code) => Some(code),
             Self::ConfigurationCode { code, .. } => Some(code),
             Self::ConfigurationCodeAbsent { .. } => None,
             Self::ConfigurationWitness(_) => None,
@@ -172,9 +183,11 @@ impl CrossDomainValue {
     pub(super) fn configuration(&self) -> Option<&ConfigurationFactValue> {
         match self {
             Self::DependencyConfiguration(value) => value.configuration.as_ref(),
-            Self::Correlated { configuration, .. } | Self::ConfigurationWitness(configuration) => {
-                Some(configuration)
-            }
+            Self::Correlated { pair, .. } => match &pair.right.value {
+                PipelineValue::ConfigurationFact(configuration) => Some(configuration),
+                _ => unreachable!("configuration-key pair has a configuration fact on the right"),
+            },
+            Self::ConfigurationWitness(configuration) => Some(configuration),
             Self::ConfigurationCode { configuration, .. }
             | Self::ConfigurationCodeAbsent { configuration, .. } => Some(configuration),
             Self::CodeWitness(_) => None,
@@ -186,9 +199,8 @@ impl CrossDomainValue {
         match self {
             Self::DependencyConfiguration(value) => terminal_source_file(&value.code)
                 .expect("dependency rows name their retained source file"),
-            Self::Correlated { code, .. }
-            | Self::CodeWitness(code)
-            | Self::ConfigurationCode { code, .. } => code_row_file(code),
+            Self::Correlated { pair, .. } => code_row_file(&pair.left.value),
+            Self::CodeWitness(code) | Self::ConfigurationCode { code, .. } => code_row_file(code),
             Self::ConfigurationCodeAbsent { configuration, .. } => configuration.file(),
             Self::ConfigurationWitness(configuration) => configuration.file(),
         }
@@ -253,13 +265,14 @@ pub(super) fn plan_rows_budget(
 pub(super) fn cross_domain_diagnostic(
     code: CodeQueryDiagnosticCode,
     impact: CodeQueryDiagnosticImpact,
-    message: String,
+    message: brokk_bifrost_core::bounded_output::BoundedProse,
 ) -> CodeQueryDiagnostic {
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
         origin_paths: DiagnosticOriginPaths::Global,
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
@@ -404,17 +417,26 @@ pub(super) fn execute_correlate_configuration_key(
         diagnostics.push(cross_domain_diagnostic(
             CodeQueryDiagnosticCode::CrossDomainDocumentIncomplete,
             CodeQueryDiagnosticImpact::Incomplete,
-            format!(
-                "configuration_key cannot read every declared document exhaustively, so a missing pair is not evidence of an unbound key: {document_gaps:?}"
+            brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!("configuration_key cannot read every declared document exhaustively, so a missing pair is not evidence of an unbound key: {document_gaps:?}"),
+                format_args!("configuration_key cannot read every declared document exhaustively"),
+                document_gaps.iter(),
             ),
         ));
     }
 
     // Query-lifetime index: flat key -> configuration rows in declared
     // documents that declare it.
-    let mut by_key: HashMap<&str, Vec<usize>> = HashMap::default();
-    let mut key_reservation = MemoryReservation::new(state.memory_budget.clone());
+    // Configuration keys and decoded code literals are the same typed value;
+    // the shared index retains every matching configuration row in input order.
+    let mut by_key = keyed_matcher::KeyedMatcher::new(state.memory_budget.clone());
     for (index, row) in configuration.rows.iter().enumerate() {
+        if state
+            .cancellation
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return PlanExecution::cancelled();
+        }
         let PipelineValue::ConfigurationFact(fact) = &row.value else {
             unreachable!("validated configuration inputs produce configuration facts");
         };
@@ -422,19 +444,13 @@ pub(super) fn execute_correlate_configuration_key(
         if !relation.documents.contains(&path) {
             continue;
         }
-        if let Some(key) = single_key_member(fact) {
-            let mut bytes = std::mem::size_of::<usize>();
-            if !by_key.contains_key(key) {
-                bytes += std::mem::size_of::<(&str, Vec<usize>)>();
-            }
-            if let Err(exceeded) =
-                reserve_query_bytes(&mut state.seed_cache, &mut key_reservation, bytes)
-            {
-                push_memory_budget_diagnostic(diagnostics, exceeded, "cross_domain");
-                state.mark_execution_dependent();
-                return PlanExecution::truncated();
-            }
-            by_key.entry(key).or_default().push(index);
+        if let Some(key) = single_key_member(fact)
+            && let Err(exceeded) =
+                by_key.insert(ConfigurationKey(key), index, &mut state.seed_cache)
+        {
+            push_memory_budget_diagnostic(diagnostics, exceeded, "cross_domain");
+            state.mark_execution_dependent();
+            return PlanExecution::truncated();
         }
     }
 
@@ -500,9 +516,10 @@ pub(super) fn execute_correlate_configuration_key(
                 continue;
             }
         };
-        let Some(matches) = by_key.get(key.as_str()) else {
+        let matches = by_key.probe(&ConfigurationKey(&key));
+        if matches.is_empty() {
             continue;
-        };
+        }
         let binding = if matches.len() == 1 {
             CrossDomainBinding::Unique
         } else {
@@ -526,9 +543,6 @@ pub(super) fn execute_correlate_configuration_key(
                 break 'code_rows;
             }
             let configuration_row = &configuration.rows[index];
-            let PipelineValue::ConfigurationFact(fact) = &configuration_row.value else {
-                unreachable!("the key index holds configuration fact rows");
-            };
             state.budget.pipeline_rows = state.budget.pipeline_rows.saturating_add(1);
             let traces = code_row
                 .traces
@@ -536,12 +550,33 @@ pub(super) fn execute_correlate_configuration_key(
                 .chain(&configuration_row.traces)
                 .cloned()
                 .collect();
+            let mut pair = PipelinePair {
+                left: code_row.clone(),
+                right: configuration_row.clone(),
+            };
+            refresh_pipeline_row_bytes(&mut pair.left);
+            refresh_pipeline_row_bytes(&mut pair.right);
+            let heap_bytes = pair.heap_bytes();
+            let pair = match BudgetedArc::try_new(
+                &state.memory_budget,
+                &mut state.seed_cache,
+                pair,
+                heap_bytes,
+            ) {
+                Ok(pair) => pair,
+                Err(exceeded) => {
+                    push_memory_budget_diagnostic(diagnostics, exceeded, "cross_domain");
+                    // dual-write: state
+                    state.mark_execution_dependent();
+                    truncated = true;
+                    break 'code_rows;
+                }
+            };
             if let Err(exceeded) = insert_pipeline_row_budgeted(
                 &mut rows,
                 &mut indexes,
                 PipelineValue::CrossDomain(Box::new(CrossDomainValue::Correlated {
-                    code: Box::new(code_row.value.clone()),
-                    configuration: fact.clone(),
+                    pair,
                     key: key.clone(),
                     binding,
                 })),
@@ -587,15 +622,21 @@ pub(super) fn execute_correlate_configuration_key(
         diagnostics.push(cross_domain_diagnostic(
             code,
             CodeQueryDiagnosticImpact::Incomplete,
-            format!("{explanation}, so their keys may correlate unseen: {locations:?}"),
+            brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!("{explanation}, so their keys may correlate unseen: {locations:?}"),
+                format_args!("{explanation}, so their keys may correlate unseen"),
+                locations.iter(),
+            ),
         ));
     }
     if !ambiguous.is_empty() {
         diagnostics.push(cross_domain_diagnostic(
             CodeQueryDiagnosticCode::CrossDomainCorrelationAmbiguous,
             CodeQueryDiagnosticImpact::Advisory,
-            format!(
-                "configuration_key paired these bound keys with more than one authored fact; every candidate is returned with binding ambiguous, and which one is effective is not claimed: {ambiguous:?}"
+            brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!("configuration_key paired these bound keys with more than one authored fact; every candidate is returned with binding ambiguous, and which one is effective is not claimed: {ambiguous:?}"),
+                format_args!("configuration_key paired these bound keys with more than one authored fact"),
+                ambiguous.iter(),
             ),
         ));
     }
@@ -607,6 +648,7 @@ pub(super) fn execute_correlate_configuration_key(
 
 /// Evaluate `require-both`: boolean satisfaction of both inputs, with each
 /// contributing row returned under its own domain and nothing paired.
+// This tests satisfaction and emits independent witnesses; it is not a join.
 pub(super) fn execute_require_both(
     code: PlanExecution,
     configuration: PlanExecution,

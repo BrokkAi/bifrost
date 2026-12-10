@@ -1,0 +1,96 @@
+{
+  "path_id": "<id1>",
+  "direction": "outgoing",
+  "depth": 0,
+  "procedure": {
+    "file": "src/f.js",
+    "name": "f",
+    "range": {
+      "start_line": 1,
+      "start_column": 1,
+      "end_line": 1,
+      "end_column": 58
+    },
+    "declaration_id": null,
+    "procedure_id": "<id2>"
+  },
+  "entry": {
+    "file": "src/f.js",
+    "name": "f",
+    "range": {
+      "start_line": 1,
+      "start_column": 1,
+      "end_line": 1,
+      "end_column": 58
+    },
+    "declaration_id": null,
+    "procedure_id": "<id2>"
+  },
+  "pivot": null,
+  "event": {
+    "kind": "call",
+    "file": "src/f.js",
+    "range": {
+      "start_line": 1,
+      "start_column": 50,
+      "end_line": 1,
+      "end_column": 55
+    },
+    "point_id": "<id3>",
+    "containing_invocation": null,
+    "target_or_place": "hit",
+    "operands": [],
+    "async_mode": "sync",
+    "raise_certainty": null,
+    "cfg_gate": null,
+    "exit_or_panic_origin": null
+  },
+  "collapsed_branches": [
+    {
+      "file": "src/f.js",
+      "range": {
+        "start_line": 1,
+        "start_column": 28,
+        "end_line": 1,
+        "end_column": 37
+      }
+    }
+  ],
+  "guards": [],
+  "calls": [],
+  "prior": [
+    {
+      "kind": "call",
+      "file": "src/f.js",
+      "range": {
+        "start_line": 1,
+        "start_column": 28,
+        "end_line": 1,
+        "end_column": 37
+      },
+      "target_or_place": "has",
+      "ordering": "always_before_on_represented_graph",
+      "scc_id": null
+    }
+  ],
+  "may_prior": [],
+  "alternatives": [],
+  "route_count": 1,
+  "held": [],
+  "continuation": {
+    "kind": "fallthrough",
+    "file": "src/f.js",
+    "range": {
+      "start_line": 1,
+      "start_column": 50,
+      "end_line": 1,
+      "end_column": 55
+    },
+    "complete": true,
+    "detail": null
+  },
+  "loops": [],
+  "feasibility": "constant_proven",
+  "open": [],
+  "complete": true
+}

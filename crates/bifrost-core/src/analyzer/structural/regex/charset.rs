@@ -5,60 +5,176 @@ pub struct CharacterSet {
 
 impl CharacterSet {
     pub fn one(value: char) -> Self {
+        Self::one_with_admission(
+            value,
+            &mut crate::analyzer::structural::admission::NoopStructuralAdmission,
+        )
+        .expect("unbounded character-set admission succeeds")
+    }
+
+    pub fn one_with_admission(
+        value: char,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Self, crate::execution_memory_budget::MemoryBudgetExceeded> {
         let value = value as u32;
-        Self {
-            ranges: vec![(value, value)],
-        }
+        Self::from_ranges_with_admission(&[(value, value)], admission)
+    }
+
+    pub fn from_ranges_with_admission(
+        input: &[(u32, u32)],
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Self, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        use crate::analyzer::structural::admission::{AdmissionFrame, reserve_array};
+        use crate::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+        let mut frame = AdmissionFrame::new(admission);
+        reserve_array::<(u32, u32)>(input.len(), &mut frame)?;
+        let mut ranges = Vec::new();
+        ranges
+            .try_reserve_exact(input.len())
+            .map_err(|_| MemoryBudgetExceeded {
+                scope: MemoryBudgetScope::Request,
+                attempted_bytes: input
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+                live_bytes: 0,
+                capacity_bytes: usize::MAX,
+            })?;
+        assert_eq!(
+            ranges.capacity(),
+            input.len(),
+            "unexpected character-set growth"
+        );
+        ranges.extend_from_slice(input);
+        frame.finish();
+        Ok(Self { ranges })
+    }
+
+    pub fn clone_with_admission(
+        &self,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Self, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Self::from_ranges_with_admission(&self.ranges, admission)
     }
 
     pub fn any_except_newline() -> Self {
-        Self {
-            ranges: vec![(0, 9), (11, 0x10ffff)],
-        }
+        Self::any_except_newline_with_admission(
+            &mut crate::analyzer::structural::admission::NoopStructuralAdmission,
+        )
+        .expect("unbounded character-set admission succeeds")
     }
 
-    pub fn complement(mut self) -> Self {
-        let mut ranges = Vec::new();
-        let mut next = 0u32;
-        self.ranges.sort_unstable();
-        for (start, end) in self.ranges {
-            if next < start {
-                ranges.push((next, start - 1));
+    pub fn any_except_newline_with_admission(
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Self, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Self::from_ranges_with_admission(&[(0, 9), (11, 0x10ffff)], admission)
+    }
+
+    pub fn complement(self) -> Self {
+        self.complement_with_admission(
+            &mut crate::analyzer::structural::admission::NoopStructuralAdmission,
+        )
+        .expect("unbounded character-set admission succeeds")
+    }
+
+    /// The consumed set's backing must already belong to `admission`.
+    pub fn complement_with_admission(
+        mut self,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Self, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        use crate::analyzer::structural::admission::{AdmissionFrame, try_push, vec_bytes};
+        let input_bytes = vec_bytes::<(u32, u32)>(self.ranges.capacity())?;
+        let result = {
+            let mut frame = AdmissionFrame::new(admission);
+            let result = (|| {
+                let mut ranges = Vec::new();
+                let mut next = 0u32;
+                self.ranges.sort_unstable();
+                for &(start, end) in &self.ranges {
+                    if next < start {
+                        try_push(&mut ranges, (next, start - 1), &mut frame)?;
+                    }
+                    next = end.saturating_add(1);
+                    if next > 0x10ffff {
+                        break;
+                    }
+                }
+                if next <= 0x10ffff {
+                    try_push(&mut ranges, (next, 0x10ffff), &mut frame)?;
+                }
+                Ok(Self { ranges })
+            })();
+            if result.is_ok() {
+                frame.finish();
             }
-            next = end.saturating_add(1);
-            if next > 0x10ffff {
-                break;
-            }
-        }
-        if next <= 0x10ffff {
-            ranges.push((next, 0x10ffff));
-        }
-        Self { ranges }
+            result
+        };
+        drop(self);
+        admission.release(input_bytes);
+        result
     }
 
     pub fn union_with(&mut self, other: &Self) {
+        self.union_with_admission(
+            other,
+            &mut crate::analyzer::structural::admission::NoopStructuralAdmission,
+        )
+        .expect("unbounded character-set admission succeeds");
+    }
+
+    /// Both the current backing and its growth must belong to `admission`.
+    pub fn union_with_admission(
+        &mut self,
+        other: &Self,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        crate::analyzer::structural::admission::reserve_vec(
+            &mut self.ranges,
+            other.ranges.len(),
+            admission,
+        )?;
         self.ranges.extend_from_slice(&other.ranges);
+        self.normalize();
+        Ok(())
+    }
+
+    fn normalize(&mut self) {
         self.ranges.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.ranges.len());
-        for (start, end) in self.ranges.drain(..) {
-            if let Some((_, previous_end)) = merged.last_mut()
-                && start <= previous_end.saturating_add(1)
-            {
-                *previous_end = (*previous_end).max(end);
+        let mut retained = 0;
+        for index in 0..self.ranges.len() {
+            let (start, end) = self.ranges[index];
+            if retained > 0 && start <= self.ranges[retained - 1].1.saturating_add(1) {
+                self.ranges[retained - 1].1 = self.ranges[retained - 1].1.max(end);
             } else {
-                merged.push((start, end));
+                self.ranges[retained] = (start, end);
+                retained += 1;
             }
         }
-        self.ranges = merged;
+        self.ranges.truncate(retained);
     }
 
     /// The characters of `self` that are not in `other`, as merged ranges.
     pub fn difference(&self, other: &Self) -> Self {
+        self.difference_with_admission(
+            other,
+            &mut crate::analyzer::structural::admission::NoopStructuralAdmission,
+        )
+        .expect("unbounded character-set admission succeeds")
+    }
+
+    pub fn difference_with_admission(
+        &self,
+        other: &Self,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Self, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        use crate::analyzer::structural::admission::AdmissionFrame;
+        let mut frame = AdmissionFrame::new(admission);
         let mut merged = Self { ranges: Vec::new() };
-        merged.union_with(self);
-        let mut excluded = merged.complement();
-        excluded.union_with(other);
-        excluded.complement()
+        merged.union_with_admission(self, &mut frame)?;
+        let mut excluded = merged.complement_with_admission(&mut frame)?;
+        excluded.union_with_admission(other, &mut frame)?;
+        let result = excluded.complement_with_admission(&mut frame)?;
+        frame.finish();
+        Ok(result)
     }
 
     pub fn intersects(&self, other: &Self) -> bool {
@@ -78,15 +194,35 @@ impl CharacterSet {
     }
 
     pub fn with_ascii_case_variants(mut self) -> Self {
+        self.add_ascii_case_variants_with_admission(
+            &mut crate::analyzer::structural::admission::NoopStructuralAdmission,
+        )
+        .expect("unbounded character-set admission succeeds");
+        self
+    }
+
+    pub fn add_ascii_case_variants_with_admission(
+        &mut self,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
         for lower in 'a'..='z' {
             let upper = lower.to_ascii_uppercase();
-            match (self.contains(lower), self.contains(upper)) {
-                (true, false) => self.union_with(&Self::one(upper)),
-                (false, true) => self.union_with(&Self::one(lower)),
-                _ => {}
+            let missing = match (self.contains(lower), self.contains(upper)) {
+                (true, false) => Some(upper),
+                (false, true) => Some(lower),
+                _ => None,
+            };
+            if let Some(character) = missing {
+                let value = character as u32;
+                crate::analyzer::structural::admission::try_push(
+                    &mut self.ranges,
+                    (value, value),
+                    admission,
+                )?;
+                self.normalize();
             }
         }
-        self
+        Ok(())
     }
 }
 
@@ -115,14 +251,29 @@ pub(super) fn is_overly_broad_range(start: char, end: char) -> bool {
 }
 
 pub(super) fn codeql_range_character_set(start: char, end: char) -> CharacterSet {
+    codeql_range_character_set_admitted(
+        start,
+        end,
+        &mut crate::analyzer::structural::admission::NoopStructuralAdmission,
+    )
+    .expect("unbounded character-set admission succeeds")
+}
+
+pub(super) fn codeql_range_character_set_admitted(
+    start: char,
+    end: char,
+    admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+) -> Result<CharacterSet, crate::execution_memory_budget::MemoryBudgetExceeded> {
     let codepoint = |character: char| {
         let value = character as u32;
         if value > 0xffff { 0xfffd } else { value }
     };
     let start = codepoint(start);
     let end = codepoint(end);
-    CharacterSet {
-        ranges: (start <= end).then_some((start, end)).into_iter().collect(),
+    if start <= end {
+        CharacterSet::from_ranges_with_admission(&[(start, end)], admission)
+    } else {
+        Ok(CharacterSet { ranges: Vec::new() })
     }
 }
 

@@ -8,17 +8,15 @@
 //! Unknown is never read as an empty class set: merging preserves every
 //! reason, and a site's status degrades to the weakest any root reported.
 
-use std::sync::Arc;
-
 use crate::analyzer::semantic::{
     CancellationToken, IcfgProvider, SemanticBudget, SemanticRequest, SourceSpan, TypeFlowAdapter,
     UnknownReason, WorkspaceIcfgProvider, type_flow_adapter,
 };
-use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
 use crate::analyzer::{AnalyzerQueryScope, Language, ProjectFile, WorkspaceAnalyzer};
 use crate::dataflow::{DataflowRequest, SolverBudget, SolverBudgetExceeded};
 use crate::hash::HashMap;
 use crate::value_flow::{ClosureLimits, ValueFlowCache};
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 
 use super::plan::TypeFlowSitePurpose;
 use super::solve::{
@@ -244,10 +242,10 @@ pub fn solve_type_flow_workspace(
     budget: SolverBudget,
     cancellation: &CancellationToken,
 ) -> Result<TypeFlowReport, TypeFlowError> {
-    let active_semantic_model_snapshot = workspace.analyzer().active_semantic_model_snapshot();
-    let _semantic_scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+    let semantic_model_input = SemanticModelInput::capture(workspace.analyzer());
+    let _semantic_scope = AnalyzerQueryScope::with_semantic_model_input(
         workspace.analyzer(),
-        active_semantic_model_snapshot.clone(),
+        semantic_model_input.clone(),
     );
     let _cancellation_scope =
         AnalyzerQueryScope::with_cancellation(workspace.analyzer(), cancellation);
@@ -264,7 +262,7 @@ pub fn solve_type_flow_workspace(
             limits,
             &budget,
             cancellation,
-            active_semantic_model_snapshot.clone(),
+            semantic_model_input.clone(),
             value_flow_cache.clone(),
             summary_state.clone(),
             &mut report,
@@ -280,21 +278,19 @@ fn solve_language(
     limits: ClosureLimits,
     budget: &SolverBudget,
     cancellation: &CancellationToken,
-    active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: SemanticModelInput,
     value_flow_cache: ValueFlowCache,
     summary_state: TypeFlowSummaryState,
     report: &mut TypeFlowReport,
 ) -> Result<(), TypeFlowError> {
     let mut field_slot_budget = SemanticBudget::default();
-    let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot(
-        workspace,
-        active_semantic_model_snapshot.clone(),
-    );
+    let provider =
+        WorkspaceIcfgProvider::with_semantic_model_input(workspace, semantic_model_input.clone());
     let field_slots = FieldSlotIndex::acquire(
         workspace,
         adapter,
         provider.behavior_identity(),
-        active_semantic_model_snapshot.clone(),
+        semantic_model_input.clone(),
         &summary_state.field_slot_indexes(),
         value_flow_cache.clone(),
         &mut field_slot_budget,
@@ -335,7 +331,7 @@ fn solve_language(
                 adapter,
                 &field_slots,
                 &root,
-                active_semantic_model_snapshot.clone(),
+                semantic_model_input.clone(),
                 limits,
                 FeedbackLimits::default(),
                 value_flow_cache.clone(),

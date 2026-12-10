@@ -229,7 +229,6 @@ fn plans(conn: &Connection) -> rusqlite::Result<Vec<RootPlan>> {
     let keys = foreign_keys(conn)?;
     Ok(vec![
         root_plan(&keys, "resolution_unit_summaries", "summary_id"),
-        root_plan(&keys, "rust_crate_topologies", "topology_id"),
         root_plan(&keys, "blobs", "id"),
     ])
 }
@@ -332,6 +331,28 @@ mod tests {
         crate::cache_db::configure_connection(&mut conn).unwrap();
         crate::cache_db::migrate(&mut conn).unwrap();
         let plans = plans(&conn).unwrap();
+        let summaries = plans
+            .iter()
+            .find(|plan| plan.collectable == "resolution_unit_summaries")
+            .expect("summary GC plan");
+        for table in [
+            "rust_summary_coordinate_families",
+            "rust_resolution_unit_summary_path_probes",
+            "rust_resolution_unit_summary_placement_attributes_surface",
+            "rust_resolution_unit_summary_exports_surface",
+            "rust_resolution_unit_summary_inherent_impls_surface",
+            "rust_resolution_unit_summary_unresolved_inherent_impls_surface",
+            "rust_resolution_unit_summary_trait_endpoints_surface",
+        ] {
+            assert!(
+                summaries
+                    .certificates
+                    .iter()
+                    .any(|((child, _), certificate)| child == table
+                        && certificate == "cascade-owned"),
+                "{table}"
+            );
+        }
         for plan in &plans {
             // Independent SQL graph walk over the migrated schema. UNION makes
             // cycles finite. Every incoming FK group needs a certificate, including
@@ -538,7 +559,7 @@ mod tests {
         );
     }
     #[test]
-    #[hardwon("#11197: pruning a topology must release its blob roots in the same collection")]
+    #[hardwon("#11197: pruning a summary must release its blob roots in the same collection")]
     fn pruning_releases_owned_blob_roots_and_keeps_cross_owner_targets() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys=ON;
@@ -547,38 +568,29 @@ mod tests {
             CREATE TABLE resolution_unit_summary_versions(summary_id INTEGER REFERENCES resolution_unit_summaries(summary_id));
             CREATE TABLE summary_use(summary_id INTEGER REFERENCES resolution_unit_summaries(summary_id) ON DELETE CASCADE,
                 consumed INTEGER REFERENCES resolution_unit_summaries(summary_id) ON DELETE SET NULL);
-            CREATE TABLE rust_crate_topologies(topology_id INTEGER PRIMARY KEY);
-            CREATE TABLE rust_crate_versions(topology_id INTEGER REFERENCES rust_crate_topologies(topology_id));
-            CREATE TABLE rust_package_route_unit_inputs(topology_id INTEGER REFERENCES rust_crate_topologies(topology_id));
-            CREATE TABLE rust_resolution_unit_summary_versions(topology_id INTEGER REFERENCES rust_crate_topologies(topology_id));
-            CREATE TABLE topology_fact(fact_id INTEGER PRIMARY KEY,
-                topology_id INTEGER REFERENCES rust_crate_topologies(topology_id) ON DELETE CASCADE,
-                parent_fact_id INTEGER REFERENCES topology_fact(fact_id),
+            CREATE TABLE rust_package_route_unit_inputs(summary_id INTEGER REFERENCES resolution_unit_summaries(summary_id));
+            CREATE TABLE summary_fact(fact_id INTEGER PRIMARY KEY,
+                summary_id INTEGER REFERENCES resolution_unit_summaries(summary_id) ON DELETE CASCADE,
+                parent_fact_id INTEGER REFERENCES summary_fact(fact_id),
                 blob_id INTEGER REFERENCES blobs(id));
             INSERT INTO resolution_unit_summaries VALUES(1),(2),(3);
             INSERT INTO resolution_unit_summary_versions VALUES(1);
             INSERT INTO summary_use VALUES(1,2),(3,3);
             INSERT INTO blobs VALUES(1),(2),(3);
-            INSERT INTO rust_crate_topologies VALUES(1),(2),(3);
-            INSERT INTO rust_crate_versions VALUES(1);
-            INSERT INTO topology_fact VALUES(1,1,NULL,1),(2,2,NULL,2),(3,3,3,3),(4,1,2,NULL);").unwrap();
+            INSERT INTO summary_fact VALUES(1,1,NULL,1),(2,2,NULL,2),(3,3,3,3),(4,1,2,NULL);").unwrap();
         // Reclamation deletes unbound headers before root materialization.
         // This synthetic schema stands in for that bounded phase; the final
         // sweep itself must only read roots and never cascade headers.
-        conn.execute_batch(
-            "DELETE FROM resolution_unit_summaries WHERE summary_id = 3;
-                            DELETE FROM rust_crate_topologies WHERE topology_id = 3;",
-        )
-        .unwrap();
+        conn.execute_batch("DELETE FROM resolution_unit_summaries WHERE summary_id = 3;")
+            .unwrap();
         materialize(&conn).unwrap();
-        for table in ["resolution_unit_summaries", "rust_crate_topologies"] {
-            assert_eq!(
-                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
-                    .get::<_, i64>(0))
-                    .unwrap(),
-                2
-            );
-        }
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM resolution_unit_summaries", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap(),
+            2
+        );
         assert_eq!(
             conn.query_row(
                 "SELECT consumed FROM summary_use WHERE summary_id=1",

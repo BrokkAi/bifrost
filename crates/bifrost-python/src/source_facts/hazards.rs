@@ -25,6 +25,8 @@ const MUTATOR: u32 = 65536;
 const TYPES: u32 = 131072;
 const FUNCTION_FACTORY: u32 = 262144;
 const MAPPING_GET: u32 = 524288;
+const CURRENT_NAMESPACE: u32 = 1048576;
+const NAMESPACE_COPY: u32 = 2097152;
 const ESCAPES: u32 = EXEC
     | BUILTINS
     | MAPPING
@@ -57,6 +59,9 @@ fn attribute(input: u32, name: &str) -> u32 {
     }
     if input & (BUILTINS | MODULE) != 0 && name == "__dict__" {
         result |= MAPPING;
+        if input & MODULE != 0 {
+            result |= CURRENT_NAMESPACE;
+        }
     }
     if input & TYPES != 0 && matches!(name, "FunctionType" | "LambdaType") {
         result |= FUNCTION_FACTORY;
@@ -75,27 +80,57 @@ fn attribute(input: u32, name: &str) -> u32 {
         result |= GETFRAME;
     }
     if input & FRAME != 0 && name == "f_globals" {
-        result |= MAPPING;
+        result |= MAPPING | CURRENT_NAMESPACE;
     }
     if input & MAPPING != 0 && matches!(name, "get" | "__getitem__") {
         result |= MAPPING_GET;
     }
+    if input & CURRENT_NAMESPACE != 0 && name == "copy" {
+        result |= NAMESPACE_COPY;
+    }
     if input & MAPPING != 0
-        && matches!(
+        && !matches!(
             name,
-            "__setitem__"
-                | "__ior__"
-                | "__delitem__"
-                | "update"
-                | "setdefault"
-                | "pop"
-                | "popitem"
-                | "clear"
+            "get"
+                | "keys"
+                | "values"
+                | "items"
+                | "copy"
+                | "__contains__"
+                | "__getitem__"
+                | "__len__"
+                | "__iter__"
         )
     {
         result |= MUTATOR;
     }
+    // Bound methods expose their receiver, including for otherwise read-only methods.
+    if input & MAPPING != 0 {
+        result |= input & (MAPPING | CURRENT_NAMESPACE);
+    }
+
     result
+}
+
+/// The value element of a destructured `(key, value)` pair target, such as
+/// `k, v`, `(k, v)` or `[k, v]`. Other targets (`box.b`, `holder[k]`, a single
+/// name or another arity) are not pair destructuring, even when they have two
+/// named children.
+fn pair_value_target(target: Node<'_>) -> Option<Node<'_>> {
+    if !matches!(
+        target.kind(),
+        "pattern_list" | "tuple_pattern" | "list_pattern"
+    ) {
+        return None;
+    }
+    let mut cursor = target.walk();
+    let mut children = target
+        .named_children(&mut cursor)
+        .filter(|child| !child.is_extra());
+    let (Some(_), Some(value), None) = (children.next(), children.next(), children.next()) else {
+        return None;
+    };
+    Some(value)
 }
 
 struct Scope<'tree> {
@@ -154,6 +189,10 @@ fn binding_scope(
 #[derive(Clone, Copy)]
 enum Transfer<'tree> {
     Identity,
+    NamespaceSlot {
+        receiver: usize,
+        slot: usize,
+    },
     Attribute(Node<'tree>),
     Call {
         module: u32,
@@ -174,6 +213,13 @@ impl Transfer<'_> {
     fn apply(self, input: u32, source: &str, values: &[u32]) -> u32 {
         match self {
             Self::Identity => input,
+            Self::NamespaceSlot { receiver, slot } => {
+                if values[receiver] & CURRENT_NAMESPACE != 0 {
+                    values[slot]
+                } else {
+                    0
+                }
+            }
             Self::Attribute(name) => attribute(
                 input,
                 name.utf8_text(source.as_bytes()).expect("UTF-8 attribute"),
@@ -185,6 +231,11 @@ impl Transfer<'_> {
                 member,
             } => {
                 let mut result = 0;
+                // Copies retain namespace origins so subsequent loads are tracked;
+                // mutations of the copy are conservatively flagged as well.
+                if input & NAMESPACE_COPY != 0 {
+                    result |= MAPPING | CURRENT_NAMESPACE;
+                }
                 if input & MAPPING_GET != 0 {
                     result |= member;
                 }
@@ -195,7 +246,7 @@ impl Transfer<'_> {
                     || (module_scope
                         && (input & LOCALS != 0 || (input & VARS != 0 && first.is_none())))
                 {
-                    result |= MAPPING;
+                    result |= MAPPING | CURRENT_NAMESPACE;
                 }
                 if input & GETFRAME != 0 {
                     result |= FRAME;
@@ -204,12 +255,20 @@ impl Transfer<'_> {
                     && first.is_some_and(|id| values[id] & (BUILTINS | MODULE) != 0)
                 {
                     result |= MAPPING;
+                    if first.is_some_and(|id| values[id] & MODULE != 0) {
+                        result |= CURRENT_NAMESPACE;
+                    }
                 }
                 result
             }
             Self::Vars { callee } => {
                 if input & (BUILTINS | MODULE) != 0 && values[callee] & VARS != 0 {
                     MAPPING
+                        | if input & MODULE != 0 {
+                            CURRENT_NAMESPACE
+                        } else {
+                            0
+                        }
                 } else {
                     0
                 }
@@ -229,14 +288,25 @@ impl Transfer<'_> {
 }
 
 /// One completed source-local collection, shared by all hazard consumers.
-/// Temporary origins and scope inventories are discarded before publication.
+/// Retain only module-origin node IDs; scope inventories are discarded.
 pub(crate) struct PythonDynamicHazards {
     sites: HashSet<usize>,
+    modules: HashSet<usize>,
+    namespace_reached: bool,
 }
 
 impl PythonDynamicHazards {
     pub(crate) fn contains(&self, node: Node<'_>) -> bool {
         self.sites.contains(&node.id())
+    }
+
+    pub(crate) fn may_be_module(&self, node: Node<'_>) -> bool {
+        self.modules.contains(&node.id())
+    }
+
+    /// Whether any expression may evaluate to a namespace mapping.
+    pub(crate) fn namespace_reached(&self) -> bool {
+        self.namespace_reached
     }
 
     pub(crate) fn collect_bounded(
@@ -509,13 +579,21 @@ impl PythonDynamicHazards {
                         edges[by_id[&object.id()]].push((id, Transfer::Attribute(name)));
                     }
                 }
-                "parenthesized_expression" | "conditional_expression" => {
+                "parenthesized_expression" | "conditional_expression" | "boolean_operator" => {
                     let mut cursor = node.walk();
+                    let mut operand = 0;
                     for child in node.named_children(&mut cursor) {
                         if !step() {
                             return None;
                         }
-                        edges[by_id[&child.id()]].push((id, Transfer::Identity));
+                        if child.is_extra() {
+                            continue;
+                        }
+                        let condition = node.kind() == "conditional_expression" && operand == 1;
+                        operand += 1;
+                        if !condition {
+                            edges[by_id[&child.id()]].push((id, Transfer::Identity));
+                        }
                     }
                 }
                 "call" => {
@@ -635,6 +713,219 @@ impl PythonDynamicHazards {
                 _ => {}
             }
         }
+        // Any load joins all module bindings and stored values, so unrelated keys
+        // over-taint; caller frames also count as this module. Both only add
+        // hazard sites, never a false Complete. Both inputs have an
+        // edge: either the receiver or the slot may become known later in the
+        // monotone fixed point, including through cyclic aliases.
+        let all_slots = values.len();
+        // The interpreter supplies __builtins__ even without a source binding,
+        // so `globals()[key].clear()` may mutate the builtins mapping.
+        values.push(builtin("__builtins__"));
+        edges.push(Vec::new());
+        for (&(owner, _), &slot) in &slots {
+            if !step() {
+                return None;
+            }
+            if owner == 0 {
+                edges[slot].push((all_slots, Transfer::Identity));
+            }
+        }
+        for &node in &nodes {
+            if !step() {
+                return None;
+            }
+            let mut writes = Vec::new();
+            if node.kind() == "assignment" {
+                if let (Some(target), Some(rhs)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) && target.kind() == "subscript"
+                    && let Some(receiver) = target.child_by_field_name("value")
+                {
+                    writes.push((receiver, rhs));
+                }
+            } else if node.kind() == "call"
+                && let Some(function) = node.child_by_field_name("function")
+                && let function =
+                    brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression(
+                        function,
+                    )
+                && function.kind() == "attribute"
+                && let Some(method) = function.child_by_field_name("attribute")
+                && let (Some(receiver), Some(arguments)) = (
+                    function.child_by_field_name("object"),
+                    node.child_by_field_name("arguments"),
+                )
+            {
+                match text(method) {
+                    "setdefault" | "__setitem__" | "update" => {
+                        let mut cursor = arguments.walk();
+                        let mut position = 0;
+                        for argument in arguments.named_children(&mut cursor) {
+                            if !step() {
+                                return None;
+                            }
+                            if argument.is_extra() {
+                                continue;
+                            }
+                            if text(method) != "update" {
+                                if position == 1 {
+                                    writes.push((receiver, argument));
+                                    break;
+                                }
+                                position += 1;
+                            } else if argument.kind() == "keyword_argument" {
+                                if let Some(value) = argument.child_by_field_name("value") {
+                                    writes.push((receiver, value));
+                                }
+                            } else if argument.kind() == "dictionary" {
+                                let mut cursor = argument.walk();
+                                for pair in argument.named_children(&mut cursor) {
+                                    if !step() {
+                                        return None;
+                                    }
+                                    if pair.is_extra() {
+                                        continue;
+                                    }
+                                    writes.push((
+                                        receiver,
+                                        pair.child_by_field_name("value").unwrap_or(pair),
+                                    ));
+                                }
+                            } else {
+                                writes.push((receiver, argument));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (receiver, value) in writes {
+                let receiver = by_id[&receiver.id()];
+                let slot = by_id[&value.id()];
+                let target = all_slots;
+                let transfer = Transfer::NamespaceSlot { receiver, slot };
+                edges[slot].push((target, transfer));
+                edges[receiver].push((target, transfer));
+            }
+        }
+        for &node in &nodes {
+            if !step() {
+                return None;
+            }
+            let destination = by_id[&node.id()];
+            let (receiver, tuple_value, iteration_values) = if node.kind() == "subscript" {
+                (node.child_by_field_name("value"), false, false)
+            } else if node.kind() == "call" {
+                let Some(function) = node.child_by_field_name("function") else {
+                    continue;
+                };
+                let function =
+                    brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression(
+                        function,
+                    );
+                if function.kind() != "attribute" {
+                    continue;
+                }
+                let Some(name) = function.child_by_field_name("attribute") else {
+                    continue;
+                };
+                let method = text(name);
+                if !matches!(
+                    method,
+                    "get" | "__getitem__" | "pop" | "setdefault" | "values" | "items" | "popitem"
+                ) {
+                    continue;
+                }
+                if matches!(method, "get" | "pop" | "setdefault")
+                    && let Some(arguments) = node.child_by_field_name("arguments")
+                {
+                    let mut cursor = arguments.walk();
+                    let mut position = 0;
+                    let mut default = None;
+                    for argument in arguments.named_children(&mut cursor) {
+                        if !step() {
+                            return None;
+                        }
+                        if !argument.is_extra() {
+                            if position == 1 {
+                                default = Some(argument);
+                                break;
+                            }
+                            position += 1;
+                        }
+                    }
+                    if let Some(default) = default {
+                        let receiver = by_id[&function.child_by_field_name("object")?.id()];
+                        let slot = by_id[&default.id()];
+                        let transfer = Transfer::NamespaceSlot { receiver, slot };
+                        edges[slot].push((destination, transfer));
+                        edges[receiver].push((destination, transfer));
+                    }
+                }
+                (
+                    function.child_by_field_name("object"),
+                    matches!(method, "items" | "popitem"),
+                    matches!(method, "values" | "items"),
+                )
+            } else {
+                continue;
+            };
+            let Some(receiver) = receiver else {
+                continue;
+            };
+            let receiver = by_id[&receiver.id()];
+            let slot = all_slots;
+            // Iteration binds the value part of items to the second target.
+            // The same applies to unpacking popitem's pair.
+            if let Some(parent) = node.parent() {
+                let target = if parent.child_by_field_name("right") == Some(node)
+                    && ((parent.kind() == "for_statement" && iteration_values)
+                        || (parent.kind() == "assignment" && tuple_value))
+                {
+                    parent.child_by_field_name("left")
+                } else {
+                    None
+                };
+                if let Some(mut target) = target {
+                    if tuple_value {
+                        let Some(value) = pair_value_target(target) else {
+                            continue;
+                        };
+                        target = value;
+                    }
+                    for binding in python_binding_targets_bounded(target, source, &mut step)? {
+                        let scope = scope_at[&binding.declaration.id()];
+                        let owner = binding_scope(
+                            scope,
+                            binding.declaration,
+                            text(binding.declaration),
+                            &scopes,
+                            &mut step,
+                        )?
+                        .unwrap_or(scope);
+                        if let Some(&target_slot) =
+                            slots.get(&(owner, text(binding.declaration).to_owned()))
+                        {
+                            let transfer = Transfer::NamespaceSlot { receiver, slot };
+                            edges[slot].push((target_slot, transfer));
+                            edges[receiver].push((target_slot, transfer));
+                        }
+                    }
+                    if tuple_value {
+                        continue;
+                    }
+                }
+            }
+            // A pair itself is not its value; its unpacking was handled above.
+            if tuple_value {
+                continue;
+            }
+            let transfer = Transfer::NamespaceSlot { receiver, slot };
+            edges[slot].push((destination, transfer));
+            edges[receiver].push((destination, transfer));
+        }
         let mut pending: VecDeque<_> = (0..values.len()).filter(|&i| values[i] != 0).collect();
         while let Some(input) = pending.pop_front() {
             if !step() {
@@ -652,6 +943,10 @@ impl PythonDynamicHazards {
             }
         }
         let mut identity_comparisons = HashSet::new();
+        // `key in mapping` hands user hooks only the key, never the mapping.
+        // Only the final comparand qualifies; an earlier one is also the left
+        // operand of the next rich comparison.
+        let mut membership_containers = HashSet::new();
         for &node in &nodes {
             if !step() {
                 return None;
@@ -661,6 +956,8 @@ impl PythonDynamicHazards {
             }
             let mut only_identity = true;
             let mut operators = 0_usize;
+            let mut last_operator = None;
+            let mut last_operand = None;
             let complete =
                 crate::structural::visit_python_comparison_children(node, |child, operator| {
                     if !step() {
@@ -669,6 +966,9 @@ impl PythonDynamicHazards {
                     if operator {
                         operators += 1;
                         only_identity &= matches!(child.kind(), "is" | "is not");
+                        last_operator = Some(child.kind());
+                    } else if child.is_named() {
+                        last_operand = Some((child.id(), last_operator));
                     }
                     true
                 });
@@ -678,17 +978,87 @@ impl PythonDynamicHazards {
             if only_identity && operators > 0 {
                 identity_comparisons.insert(node.id());
             }
+            if let Some((operand, Some("in" | "not in"))) = last_operand {
+                membership_containers.insert(operand);
+            }
+        }
+        let mut binding_nodes = HashSet::new();
+        for scope in &scopes {
+            for binding in scope.inventory.binding_nodes() {
+                if !step() {
+                    return None;
+                }
+                binding_nodes.insert(binding.id());
+            }
         }
         let mut sites = HashSet::new();
+        let mut modules = HashSet::new();
+        // The aggregate's implicit __builtins__ seed is not an expression; it
+        // reaches code only through a namespace receiver, which counts itself.
+        let namespace_reached = values
+            .iter()
+            .enumerate()
+            .any(|(index, value)| index != all_slots && value & MAPPING != 0);
         for (id, &node) in nodes.iter().enumerate() {
             if !step() {
                 return None;
+            }
+            if values[id] & MODULE != 0 {
+                modules.insert(node.id());
             }
             let origin = |n: Node<'_>| values[by_id[&n.id()]];
             if node.kind() == "call"
                 && let Some(function) = node.child_by_field_name("function")
             {
                 let callee = origin(function);
+                // A view that escapes direct iteration can expose namespace
+                // values later, outside the modeled unpacking operation.
+                let view_function =
+                    brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression(
+                        function,
+                    );
+                let mut exhausted = false;
+                if view_function.kind() == "attribute"
+                    && view_function
+                        .child_by_field_name("attribute")
+                        .is_some_and(|name| matches!(text(name), "values" | "items"))
+                    && view_function
+                        .child_by_field_name("object")
+                        .is_some_and(|object| origin(object) & CURRENT_NAMESPACE != 0)
+                    && !node.parent().is_some_and(|parent| {
+                        if parent.kind() != "for_statement"
+                            || parent.child_by_field_name("right") != Some(node)
+                        {
+                            return false;
+                        }
+                        let Some(mut target) = parent.child_by_field_name("left") else {
+                            return false;
+                        };
+                        if view_function
+                            .child_by_field_name("attribute")
+                            .is_some_and(|name| text(name) == "items")
+                        {
+                            let Some(value) = pair_value_target(target) else {
+                                return false;
+                            };
+                            target = value;
+                        }
+                        if target.kind() != "identifier" {
+                            return false;
+                        }
+                        let scope = scope_at[&target.id()];
+                        let owner = binding_scope(scope, target, text(target), &scopes, &mut step);
+                        exhausted = owner.is_none();
+                        owner.flatten().is_some_and(|owner| {
+                            slots.contains_key(&(owner, text(target).to_owned()))
+                        })
+                    })
+                {
+                    sites.insert(node.id());
+                }
+                if exhausted {
+                    return None;
+                }
                 let receiver = node
                     .child_by_field_name("arguments")
                     .and_then(|arguments| call_arguments.get(&arguments.id()))
@@ -704,6 +1074,27 @@ impl PythonDynamicHazards {
                     sites.insert(node.id());
                 }
             }
+            if node.kind() == "attribute"
+                && node
+                    .child_by_field_name("object")
+                    .is_some_and(|object| origin(object) & MAPPING != 0)
+            {
+                let mut callee = node;
+                while let Some(parent) = callee.parent()
+                    && parent.kind() == "parenthesized_expression"
+                {
+                    if !step() {
+                        return None;
+                    }
+                    callee = parent;
+                }
+                if !callee.parent().is_some_and(|parent| {
+                    parent.kind() == "call"
+                        && parent.child_by_field_name("function") == Some(callee)
+                }) {
+                    sites.insert(node.id());
+                }
+            }
             if node.kind() == "augmented_assignment"
                 && node
                     .child_by_field_name("left")
@@ -713,67 +1104,85 @@ impl PythonDynamicHazards {
             }
             // Find structured write targets without treating reads of a module
             // or its dictionary as a mutation.
-            if matches!(node.kind(), "attribute" | "subscript") {
-                let mut current = node;
-                while let Some(parent) = current.parent() {
+            if matches!(node.kind(), "attribute" | "subscript")
+                && let Some(parent) =
+                    crate::bindings::python_binding_operation_bounded(node, &mut step)?
+            {
+                // Any namespace receiver in a structured write chain can be
+                // mutated, including through an unrecognized intermediate load.
+                let mut receiver = Some(node);
+                while let Some(current) = receiver {
                     if !step() {
                         return None;
                     }
-                    let write = match parent.kind() {
-                        "assignment" | "augmented_assignment" => {
-                            parent.child_by_field_name("left") == Some(current)
-                        }
-                        "delete_statement" => true,
-                        "pattern_list" | "tuple_pattern" | "list_pattern" | "expression_list" => {
-                            current = parent;
-                            continue;
-                        }
-                        _ => false,
-                    };
-                    if write {
-                        let receiver = node
-                            .child_by_field_name("object")
-                            .or_else(|| node.child_by_field_name("value"));
-                        if receiver.is_some_and(|r| origin(r) & (BUILTINS | MODULE | MAPPING) != 0)
-                        {
-                            sites.insert(parent.id());
-                        }
+                    if current != node && origin(current) & (BUILTINS | MODULE | MAPPING) != 0 {
+                        sites.insert(parent.id());
+                        break;
                     }
-                    break;
+                    receiver = match current.kind() {
+                        "attribute" => current.child_by_field_name("object"),
+                        "subscript" => current.child_by_field_name("value"),
+                        "parenthesized_expression" => current.named_child(0),
+                        _ => None,
+                    };
                 }
             }
-            if values[id] & ESCAPES != 0
+            if values[id] & (ESCAPES | MODULE) != 0
                 && let Some(parent) = node.parent()
             {
-                let escape = match parent.kind() {
-                    "argument_list"
-                    | "list_splat"
-                    | "dictionary_splat"
-                    | "list_comprehension"
-                    | "set_comprehension"
-                    | "dictionary_comprehension"
-                    | "generator_expression" => true,
-                    "keyword_argument" | "default_parameter" | "typed_default_parameter" => {
-                        parent.child_by_field_name("value") == Some(node)
+                // Declarations and structural names are not evaluations of their spelling.
+                if node.kind() == "identifier" {
+                    let mut structural = binding_nodes.contains(&node.id());
+                    let mut ancestor = node;
+                    while let Some(p) = ancestor.parent() {
+                        if !step() {
+                            return None;
+                        }
+                        if matches!(p.kind(), "default_parameter" | "typed_default_parameter")
+                            && p.child_by_field_name("value") == Some(ancestor)
+                        {
+                            break;
+                        }
+                        if matches!(
+                            p.kind(),
+                            "import_statement"
+                                | "import_from_statement"
+                                | "global_statement"
+                                | "nonlocal_statement"
+                                | "parameters"
+                                | "type_parameter"
+                        ) {
+                            structural = true;
+                            break;
+                        }
+                        if matches!(
+                            p.kind(),
+                            "attribute"
+                                | "keyword_argument"
+                                | "function_definition"
+                                | "class_definition"
+                        ) {
+                            structural |= p.child_by_field_name("attribute") == Some(ancestor)
+                                || p.child_by_field_name("name") == Some(ancestor);
+                            break;
+                        }
+                        if !matches!(
+                            p.kind(),
+                            "dotted_name"
+                                | "relative_import"
+                                | "aliased_import"
+                                | "typed_parameter"
+                                | "default_parameter"
+                                | "typed_default_parameter"
+                        ) {
+                            break;
+                        }
+                        ancestor = p;
                     }
-                    "lambda" => parent.child_by_field_name("body") == Some(node),
-                    "return_statement"
-                    | "yield"
-                    | "list"
-                    | "tuple"
-                    | "set"
-                    | "pair"
-                    | "comparison_operator" => true,
-                    "assignment" => {
-                        parent.child_by_field_name("right") == Some(node)
-                            && parent.child_by_field_name("left").is_some_and(|left| {
-                                matches!(left.kind(), "attribute" | "subscript")
-                            })
+                    if structural {
+                        continue;
                     }
-                    _ => false,
-                };
-                // Rich comparisons and predicate calls can hand a capability to
-                // user code. Only is/is not are unconditionally non-calling.
+                }
                 let mut token = node;
                 let mut in_tuple = false;
                 while let Some(wrapper) = token.parent() {
@@ -791,11 +1200,53 @@ impl PythonDynamicHazards {
                     && token
                         .parent()
                         .is_some_and(|comparison| identity_comparisons.contains(&comparison.id()));
-                if escape && !type_token {
+                // A direct plain-assignment subscript target is a store, not a use of the
+                // computed value. Keep the recognised `sys.modules[__name__] = <replacement>`
+                // compatibility idiom a registry write: writes through a module or mapping
+                // object are still charged by the receiver-chain walk above. Augmented
+                // assignment still loads its target, and a module object on the right-hand
+                // side is still an escape.
+                let store_target = node.kind() == "subscript"
+                    && parent.kind() == "assignment"
+                    && parent.child_by_field_name("left") == Some(node);
+                let safe = store_target
+                    || match parent.kind() {
+                        "call" => parent.child_by_field_name("function") == Some(node),
+                        "attribute" => parent.child_by_field_name("object") == Some(node),
+                        "subscript" => parent.child_by_field_name("value") == Some(node),
+                        "parenthesized_expression"
+                        | "conditional_expression"
+                        | "boolean_operator"
+                        | "not_operator"
+                        | "expression_statement" => true,
+                        "assignment" | "named_expression" => {
+                            let rhs = parent
+                                .child_by_field_name("right")
+                                .or_else(|| parent.child_by_field_name("value"));
+                            let target = parent
+                                .child_by_field_name("left")
+                                .or_else(|| parent.child_by_field_name("name"));
+                            rhs == Some(node) && target.is_some_and(|n| n.kind() == "identifier")
+                        }
+                        "for_statement" | "for_in_clause" => {
+                            parent.child_by_field_name("right") == Some(node)
+                        }
+                        "comparison_operator" => membership_containers.contains(&node.id()),
+                        // A statement condition only tests the mapping's truth value.
+                        "if_statement" | "elif_clause" | "while_statement" => {
+                            parent.child_by_field_name("condition") == Some(node)
+                        }
+                        _ => false,
+                    };
+                if !safe && !type_token {
                     sites.insert(node.id());
                 }
             }
         }
-        step().then_some(Self { sites })
+        step().then_some(Self {
+            sites,
+            modules,
+            namespace_reached,
+        })
     }
 }

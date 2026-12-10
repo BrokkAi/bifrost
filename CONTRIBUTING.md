@@ -92,7 +92,8 @@ BIFROST_OPEN_PACKS_DISABLE="${BIFROST_OPEN_PACKS_DISABLE-1}" cargo test -p brokk
 ```
 
 Changes in `brokk-bifrost-core`, `brokk-bifrost-analysis`,
-`brokk-bifrost-flow`, `brokk-bifrost-rql`, `brokk-bifrost-policy`, or
+`brokk-bifrost-flow-lib`, `brokk-bifrost-flow`, `brokk-bifrost-rql-api`, `brokk-bifrost-rql`,
+`brokk-bifrost-policy-api`, `brokk-bifrost-policy`, or
 `brokk-bifrost-runtime` affect both hosts and should use the full workspace
 gate. MCP and LSP are versioned
 implementation dependencies of the stable `brokk-bifrost` facade, not
@@ -144,8 +145,6 @@ citation live in [`docs/src/content/docs/cite-bifrost.md`](docs/src/content/docs
 
 The Rust crates, the `bifrost` binary, the Python wheel, and the engine's agent
 plugin release metadata are versioned **together** and cut from a **single tag**.
-The standalone language server and VS Code extension in
-[bifrost-lsp](https://github.com/BrokkAi/bifrost-lsp) have independent versions.
 `Cargo.toml`'s `[workspace.package]` version is the committed source of truth for the release version:
 `pyproject.toml` inherits it via maturin's `dynamic = ["version"]`, and
 `scripts/public/release-version.mjs sync` copies it into citation, retained semantic-pack,
@@ -210,16 +209,15 @@ There is no permanent release-ready branch, campaign registry, or promotion
 controller.
 
 `Release gate` (`.github/workflows/release-gate.yml`) runs on `master` daily at
-08:23 UTC, on every push to a `candidate/v*-rc` (or legacy `dave/v*-rc`)
-branch, and on demand through `workflow_dispatch`. It runs the whole workspace
+08:23 UTC and on every push to a `candidate/v*-rc` (or legacy `dave/v*-rc`)
+branch. It runs the whole workspace
 with `--cfg scheduled_tests` on Windows/x86 and macOS/ARM64, the cadenced
 Python, extension and plugin legs, and, on daily runs only, calls
 `.github/workflows/nightly.yml` as an internal reusable workflow for the full
 Linux x86-64 suite, Python policy integration and property stress. Linux/ARM64
 Rust build/tests and Python tests run weekly in
 `.github/workflows/weekly-linux-arm64.yml` on Sundays at 12:43 UTC; they are
-not part of release-gate qualification, including on RC pushes and manual gate
-runs. The gate also runs the
+not part of release-gate qualification, including on RC pushes. The gate also runs the
 licenses-and-crates assurance job (which also packages the exact crate
 archives), the open-core `classification` check, and the `release preflight`
 jobs, which rehearse the release harness on Linux/x86 against locally built
@@ -304,8 +302,7 @@ Those checksum-bearing files must match the actual release archives.
 release metadata when that metadata is already on the same version as
 `Cargo.toml`. The release-readiness workflow prepares checksum metadata from the
 built `.sha256` sidecars, validates the plugin manifests, and packages
-`bifrost-agent-<tag>.tar.gz`. VSIX packaging and publishing are owned by
-[`BrokkAi/bifrost-lsp`](https://github.com/BrokkAi/bifrost-lsp). A separate Pi
+`bifrost-agent-<tag>.tar.gz`. A separate Pi
 package job prepares the same release metadata for the npm tarball, validates
 the packed package, and attaches it to the existing GitHub Release. If you
 perform those packaging steps manually, run the same script against the release
@@ -558,15 +555,27 @@ the dependency graph: `brokk-bifrost-core`, then the language crates
 `brokk-bifrost-cpp`, `brokk-bifrost-csharp`, `brokk-bifrost-go`,
 `brokk-bifrost-js-ts`, `brokk-bifrost-jvm`, `brokk-bifrost-php`,
 `brokk-bifrost-python`, `brokk-bifrost-ruby` and `brokk-bifrost-rust` (which may
-run in parallel), then `brokk-bifrost-semantic`, `brokk-bifrost-store-api`,
-then `brokk-bifrost-store`,
+run in parallel); `brokk-bifrost-semantic-api` follows core, then `brokk-bifrost-store-api`, then `brokk-bifrost-semantic` and `brokk-bifrost-semantic-model` in parallel,
+then `brokk-bifrost-resolution-api`, then `brokk-bifrost-resolution`, then `brokk-bifrost-store`,
 then `brokk-bifrost-analysis`,
-then `brokk-bifrost-jvm-analysis`, `brokk-bifrost-go-analysis`, `brokk-bifrost-cpp-analysis`, `brokk-bifrost-csharp-analysis`, `brokk-bifrost-php-analysis`, `brokk-bifrost-python-analysis`, `brokk-bifrost-ruby-analysis`, `brokk-bifrost-rust-analysis`, `brokk-bifrost-js-ts-analysis` and `brokk-bifrost-flow` in parallel, then
-`brokk-bifrost-tools` and `brokk-bifrost-rql` in parallel, then `brokk-bifrost-policy`,
+then `brokk-bifrost-jvm-analysis`, `brokk-bifrost-go-analysis`, `brokk-bifrost-cpp-analysis`, `brokk-bifrost-csharp-analysis`, `brokk-bifrost-php-analysis`, `brokk-bifrost-python-analysis`, `brokk-bifrost-ruby-analysis`, `brokk-bifrost-rust-analysis`, `brokk-bifrost-js-ts-analysis`, `brokk-bifrost-tools` and `brokk-bifrost-flow-api` in parallel,
+then `brokk-bifrost-flow-lib` and `brokk-bifrost-language-registry` in parallel,
+then `brokk-bifrost-flow` and `brokk-bifrost-rql-api` in parallel, then `brokk-bifrost-rql` and
+`brokk-bifrost-policy-api` in parallel, then `brokk-bifrost-policy` (policy compiles against
+`brokk-bifrost-policy-api` and `brokk-bifrost-rql-api` and retains `brokk-bifrost-rql` as a
+development dependency; RQL and policy publication also wait for flow, and policy publication
+waits for RQL and the policy API, because their versioned dependencies must be published first),
 then `brokk-bifrost-runtime` and `brokk-bifrost-semantic-packs` in parallel,
 then MCP and LSP (which may run in parallel), and the
 stable `brokk-bifrost` facade last. Each publication waits for crates.io to
 expose the exact version and archive checksum before its dependents proceed.
+
+Normal library builds compile store in parallel with analysis, all nine language
+analysis crates, flow and semantic-packs. Analysis depends on store only through
+optional test-support and development dependencies. Publishing still orders store
+before analysis because versioned optional and development dependencies must exist.
+Semantic-packs takes a versioned optional store edge behind `release-tooling`, so
+its publication also waits for store.
 
 ### Published crate inventory
 
@@ -584,27 +593,36 @@ This table is the expected crates.io publication set for the workspace.
 | `brokk-bifrost-python` | `crates/bifrost-python/Cargo.toml` | 2 |
 | `brokk-bifrost-ruby` | `crates/bifrost-ruby/Cargo.toml` | 2 |
 | `brokk-bifrost-rust` | `crates/bifrost-rust/Cargo.toml` | 2 |
+| `brokk-bifrost-semantic-api` | `crates/bifrost-semantic-api/Cargo.toml` | 2 |
+| `brokk-bifrost-store-api` | `crates/bifrost-store-api/Cargo.toml` | 3 |
 | `brokk-bifrost-semantic` | `crates/bifrost-semantic/Cargo.toml` | 3 |
-| `brokk-bifrost-store-api` | `crates/bifrost-store-api/Cargo.toml` | 4 |
-| `brokk-bifrost-store` | `crates/bifrost-store/Cargo.toml` | 5 |
-| `brokk-bifrost-analysis` | `crates/bifrost-analysis/Cargo.toml` | 6 |
-| `brokk-bifrost-go-analysis` | `crates/bifrost-go-analysis/Cargo.toml` | 7 |
-| `brokk-bifrost-csharp-analysis` | `crates/bifrost-csharp-analysis/Cargo.toml` | 7 |
-| `brokk-bifrost-jvm-analysis` | `crates/bifrost-jvm-analysis/Cargo.toml` | 7 |
-| `brokk-bifrost-php-analysis` | `crates/bifrost-php-analysis/Cargo.toml` | 7 |
-| `brokk-bifrost-cpp-analysis` | `crates/bifrost-cpp-analysis/Cargo.toml` | 7 |
-| `brokk-bifrost-python-analysis` | `crates/bifrost-python-analysis/Cargo.toml` | 7 |
-| `brokk-bifrost-ruby-analysis` | `crates/bifrost-ruby-analysis/Cargo.toml` | 7 |
-| `brokk-bifrost-js-ts-analysis` | `crates/bifrost-js-ts-analysis/Cargo.toml` | 7 |
-| `brokk-bifrost-rust-analysis` | `crates/bifrost-rust-analysis/Cargo.toml` | 7 |
-| `brokk-bifrost-tools` | `crates/bifrost-tools/Cargo.toml` | 8 |
-| `brokk-bifrost-flow` | `crates/bifrost-flow/Cargo.toml` | 7 |
-| `brokk-bifrost-rql` | `crates/bifrost-rql/Cargo.toml` | 8 |
-| `brokk-bifrost-semantic-packs` | `crates/bifrost-semantic-packs/Cargo.toml` | 10 |
-| `brokk-bifrost-policy` | `crates/bifrost-policy/Cargo.toml` | 9 |
-| `brokk-bifrost-runtime` | `crates/bifrost-runtime/Cargo.toml` | 10 |
-| `brokk-bifrost-mcp` | `crates/bifrost-mcp/Cargo.toml` | 11 |
-| `brokk-bifrost` | `Cargo.toml` | 12 |
+| `brokk-bifrost-semantic-model` | `crates/bifrost-semantic-model/Cargo.toml` | 4 |
+| `brokk-bifrost-resolution-api` | `crates/bifrost-resolution-api/Cargo.toml` | 5 |
+| `brokk-bifrost-resolution` | `crates/bifrost-resolution/Cargo.toml` | 6 |
+| `brokk-bifrost-store` | `crates/bifrost-store/Cargo.toml` | 7 |
+| `brokk-bifrost-analysis` | `crates/bifrost-analysis/Cargo.toml` | 8 |
+| `brokk-bifrost-language-registry` | `crates/bifrost-language-registry/Cargo.toml` | 10 |
+| `brokk-bifrost-go-analysis` | `crates/bifrost-go-analysis/Cargo.toml` | 9 |
+| `brokk-bifrost-csharp-analysis` | `crates/bifrost-csharp-analysis/Cargo.toml` | 9 |
+| `brokk-bifrost-jvm-analysis` | `crates/bifrost-jvm-analysis/Cargo.toml` | 9 |
+| `brokk-bifrost-php-analysis` | `crates/bifrost-php-analysis/Cargo.toml` | 9 |
+| `brokk-bifrost-cpp-analysis` | `crates/bifrost-cpp-analysis/Cargo.toml` | 9 |
+| `brokk-bifrost-python-analysis` | `crates/bifrost-python-analysis/Cargo.toml` | 9 |
+| `brokk-bifrost-ruby-analysis` | `crates/bifrost-ruby-analysis/Cargo.toml` | 9 |
+| `brokk-bifrost-js-ts-analysis` | `crates/bifrost-js-ts-analysis/Cargo.toml` | 9 |
+| `brokk-bifrost-rust-analysis` | `crates/bifrost-rust-analysis/Cargo.toml` | 9 |
+| `brokk-bifrost-tools` | `crates/bifrost-tools/Cargo.toml` | 9 |
+| `brokk-bifrost-flow-api` | `crates/bifrost-flow-api/Cargo.toml` | 9 |
+| `brokk-bifrost-flow-lib` | `crates/bifrost-flow-lib/Cargo.toml` | 10 |
+| `brokk-bifrost-rql-api` | `crates/bifrost-rql-api/Cargo.toml` | 11 |
+| `brokk-bifrost-flow` | `crates/bifrost-flow/Cargo.toml` | 11 |
+| `brokk-bifrost-rql` | `crates/bifrost-rql/Cargo.toml` | 12 |
+| `brokk-bifrost-policy-api` | `crates/bifrost-policy-api/Cargo.toml` | 12 |
+| `brokk-bifrost-policy` | `crates/bifrost-policy/Cargo.toml` | 13 |
+| `brokk-bifrost-semantic-packs` | `crates/bifrost-semantic-packs/Cargo.toml` | 14 |
+| `brokk-bifrost-runtime` | `crates/bifrost-runtime/Cargo.toml` | 14 |
+| `brokk-bifrost-mcp` | `crates/bifrost-mcp/Cargo.toml` | 15 |
+| `brokk-bifrost` | `Cargo.toml` | 16 |
 
 Before each release, compare this table with the root workspace members and
 package names. Confirm these items for each package:

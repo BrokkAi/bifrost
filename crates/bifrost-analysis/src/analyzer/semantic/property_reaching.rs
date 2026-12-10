@@ -7,7 +7,8 @@
 
 use crate::analyzer::semantic::oracle::{OracleCallContext, ValueFlowOracle};
 use crate::analyzer::semantic::provider::{SemanticBudget, SemanticRequest};
-use crate::analyzer::{ProjectFile, WorkspaceAnalyzer};
+use crate::analyzer::semantic_model::SemanticModelInput;
+use crate::analyzer::{AnalyzerQueryScope, ProjectFile, WorkspaceAnalyzer};
 use crate::cancellation::CancellationToken;
 pub use brokk_bifrost_semantic::analyzer::semantic::property_reaching::*;
 use std::collections::HashSet;
@@ -39,6 +40,10 @@ pub(crate) fn property_source_query(
         );
     }
     let workspace = WorkspaceAnalyzer::Multi(Box::new(analyzer.clone()));
+    let _semantic_scope = AnalyzerQueryScope::with_semantic_model_input(
+        workspace.analyzer(),
+        SemanticModelInput::capture(analyzer),
+    );
     // A property query owns its allotment. Its answer must not depend on the
     // consuming policy's remaining continuation budget; typed exhaustion is
     // retained below and refuses execution-independent reuse.

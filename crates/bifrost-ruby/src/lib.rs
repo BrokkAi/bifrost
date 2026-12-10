@@ -16,7 +16,7 @@
 //! [`brokk_bifrost_core::analyzer::CodeUnitIndex`] plus the memoized Ruby
 //! products the language logic resolves through. `analyzer/ruby/` in
 //! `brokk-bifrost-analysis` keeps the shim: the `RubyAnalyzer` struct with its
-//! three moka caches, nine `OnceLock` cells and one `PoolSafeMemo`, the
+//! memoized query state, the
 //! accessors that satisfy those traits, the `RubyAdapter` forwarding shell, the
 //! SPI block, and the downcasts that produce the arguments.
 

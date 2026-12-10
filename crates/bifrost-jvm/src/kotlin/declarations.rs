@@ -252,8 +252,9 @@ impl<'a> KotlinVisitor<'a> {
                     .expect("complete Kotlin collection is unbounded");
                 let mut sink = structural.role_sink(&mut self.source_collector);
                 KOTLIN_STRUCTURAL_SPEC.extract(node, kind, &mut sink);
+                let parts = sink.into_parts();
                 structural
-                    .accept_roles(id, sink.into_parts())
+                    .accept_roles(id, parts)
                     .expect("complete Kotlin collection is unbounded");
                 structural_parent = Some(id);
             }

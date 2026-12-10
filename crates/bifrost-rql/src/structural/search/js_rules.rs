@@ -14,10 +14,12 @@ use crate::analyzer::{IAnalyzer, Language, ProjectFile, Range};
 use crate::query::JsRule;
 use crate::structural::identifier_dictionary::IdentifierDictionary;
 use crate::structural::identifier_typos::IdentifierTypoTable;
+use brokk_bifrost_core::bounded_output::bounded_diagnostic_items_with_summary;
 use brokk_bifrost_js_ts::syntax::{
     JsTsLexicalBindingIndex, JsTsLexicalBindingScope, is_jsx_intrinsic_element_name,
     js_ts_string_literal_code_units, object_literal_property_key_node,
     object_literal_property_key_value, static_member_property, static_property_name,
+    visit_directive_prologue,
 };
 use std::collections::HashMap;
 use tree_sitter::{Node, Tree};
@@ -62,7 +64,7 @@ pub(super) fn matches_for_file(
             return LanguageRuleMatches::incomplete(
                 Vec::<Range>::new(),
                 language.config_label(),
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "{} misspelled-identifier is incomplete for {}: no identifier typo table is active; a rules pack supplies one",
                     language.config_label(),
                     file.rel_path().display(),
@@ -77,8 +79,11 @@ pub(super) fn matches_for_file(
     let root = tree.root_node();
     let lexical = JsTsLexicalBindingIndex::build(root, source);
     let mut unknown_property_keys = Vec::new();
+    let mut unknown_strict_scopes = Vec::new();
     let mut ranges = match rule {
-        JsRule::FunctionDeclarationConflict => function_declaration_conflicts(root, source),
+        JsRule::FunctionDeclarationConflict => {
+            function_declaration_conflicts(root, source, &mut unknown_strict_scopes)
+        }
         JsRule::VariableRedeclaration => variable_redeclarations(root, source, &lexical),
         JsRule::VariableInitializationConflict => variable_initialization_conflicts(root, source),
         JsRule::MissingVariableDeclaration => missing_variable_declarations(root, source, &lexical),
@@ -109,14 +114,29 @@ pub(super) fn matches_for_file(
             .map(LanguageRuleMatch::from)
             .collect::<Vec<_>>(),
     };
+    let label = language.config_label();
+    let path = file.rel_path().display();
+    if !unknown_strict_scopes.is_empty() {
+        return LanguageRuleMatches::incomplete(
+            ranges,
+            label,
+            bounded_diagnostic_items_with_summary(
+                format_args!("{label} function-declaration-conflict is incomplete for {path}: recovered syntax leaves enclosing strictness unknown at {unknown_strict_scopes:?}"),
+                &format!("{label} function-declaration-conflict detail_kind=UnknownStrictScope"),
+                format_args!("{label} function-declaration-conflict is incomplete for {path}: recovered syntax leaves enclosing strictness unknown at"),
+                unknown_strict_scopes.iter(),
+            ),
+        );
+    }
     if !unknown_property_keys.is_empty() {
         return LanguageRuleMatches::incomplete(
             ranges,
-            language.config_label(),
-            format!(
-                "{} overwritten-property is incomplete for {}: computed property keys without a static value may equal any property at {unknown_property_keys:?}",
-                language.config_label(),
-                file.rel_path().display(),
+            label,
+            bounded_diagnostic_items_with_summary(
+                format_args!("{label} overwritten-property is incomplete for {path}: computed property keys without a static value may equal any property at {unknown_property_keys:?}"),
+                &format!("{label} overwritten-property detail_kind=UnknownComputedKey"),
+                format_args!("{label} overwritten-property is incomplete for {path}: computed property keys without a static value may equal any property at"),
+                unknown_property_keys.iter(),
             ),
         );
     }
@@ -129,11 +149,12 @@ pub(super) fn matches_for_file(
                 .collect::<Vec<_>>();
             return LanguageRuleMatches::incomplete(
                 ranges,
-                language.config_label(),
-                format!(
-                    "{} missing-variable-declaration is incomplete for {}: dynamic scope prevents exhaustive binding and liveness resolution at {scope_details:?}",
-                    language.config_label(),
-                    file.rel_path().display(),
+                label,
+                bounded_diagnostic_items_with_summary(
+                    format_args!("{label} missing-variable-declaration is incomplete for {path}: dynamic scope prevents exhaustive binding and liveness resolution at {scope_details:?}"),
+                    &format!("{label} missing-variable-declaration detail_kind=DynamicScope"),
+                    format_args!("{label} missing-variable-declaration is incomplete for {path}: dynamic scope prevents exhaustive binding and liveness resolution at"),
+                    scope_details.iter(),
                 ),
             );
         }
@@ -161,8 +182,14 @@ fn heuristic_reason(rule: JsRule) -> Option<&'static str> {
     }
 }
 
-fn function_declaration_conflicts(root: Node<'_>, source: &str) -> Vec<Range> {
+fn function_declaration_conflicts(
+    root: Node<'_>,
+    source: &str,
+    unknown: &mut Vec<Range>,
+) -> Vec<Range> {
     let mut groups: HashMap<(ScopeId, String), Vec<Node<'_>>> = HashMap::new();
+    let mut directive_cache = HashMap::new();
+    let mut module_cache = None;
     for function in descendants(root) {
         if !is_function_declaration(function) || !has_function_body(function) {
             continue;
@@ -170,8 +197,17 @@ fn function_declaration_conflicts(root: Node<'_>, source: &str) -> Vec<Range> {
         let Some(name) = function.child_by_field_name("name") else {
             continue;
         };
-        let scope = function_declaration_scope(function, root, source);
-        if scope.kind == ScopeKind::File && !is_module(root) {
+        let Some(scope) = function_declaration_scope(
+            function,
+            root,
+            source,
+            &mut directive_cache,
+            &mut module_cache,
+        ) else {
+            unknown.push(node_range(function));
+            continue;
+        };
+        if scope.kind == ScopeKind::File && !*module_cache.get_or_insert_with(|| is_module(root)) {
             continue;
         }
         groups
@@ -524,12 +560,20 @@ fn is_import_name(node: Node<'_>) -> bool {
     )
 }
 
-fn function_declaration_scope(node: Node<'_>, root: Node<'_>, source: &str) -> ScopeId {
-    if strict_context(node, root, source) {
-        scope_for_reference(node.parent().unwrap_or(node), root, source)
-    } else {
-        function_scope_for(node, root)
-    }
+fn function_declaration_scope(
+    node: Node<'_>,
+    root: Node<'_>,
+    source: &str,
+    directive_cache: &mut HashMap<usize, Option<bool>>,
+    module_cache: &mut Option<bool>,
+) -> Option<ScopeId> {
+    strict_context(node, root, source, directive_cache, module_cache).map(|strict| {
+        if strict {
+            scope_for_reference(node.parent().unwrap_or(node), root, source)
+        } else {
+            function_scope_for(node, root)
+        }
+    })
 }
 
 fn scope_for_reference(node: Node<'_>, root: Node<'_>, source: &str) -> ScopeId {
@@ -573,33 +617,66 @@ fn function_scope_for(node: Node<'_>, root: Node<'_>) -> ScopeId {
     file_scope(root)
 }
 
-fn strict_context(node: Node<'_>, root: Node<'_>, source: &str) -> bool {
-    let mut current = Some(node);
+fn strict_context(
+    node: Node<'_>,
+    root: Node<'_>,
+    source: &str,
+    directive_cache: &mut HashMap<usize, Option<bool>>,
+    module_cache: &mut Option<bool>,
+) -> Option<bool> {
+    let mut unknown = false;
+    let mut current = node.parent();
     while let Some(candidate) = current {
+        if candidate.kind() == "class_body" {
+            return Some(true);
+        }
         if is_function_node(candidate.kind())
-            && candidate
-                .child_by_field_name("body")
-                .is_some_and(|body| has_use_strict(body, source))
+            && let Some(body) = candidate.child_by_field_name("body")
         {
-            return true;
+            match has_use_strict(body, source, directive_cache) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => unknown = true,
+            }
         }
         current = candidate.parent();
     }
-    is_module(root) || has_use_strict(root, source)
+    // A module is strict even if an enclosing prologue was recovered, but a
+    // proven strict enclosing function or class can short-circuit this read.
+    if *module_cache.get_or_insert_with(|| is_module(root)) {
+        return Some(true);
+    }
+    match has_use_strict(root, source, directive_cache) {
+        Some(true) => Some(true),
+        Some(false) if !unknown => Some(false),
+        Some(false) | None => None,
+    }
 }
 
-fn has_use_strict(container: Node<'_>, source: &str) -> bool {
-    let Some(first) = named_children(container).into_iter().next() else {
-        return false;
-    };
-    if first.kind() != "expression_statement" {
-        return false;
-    }
-    let Some(expression) = first.named_child(0) else {
-        return false;
-    };
-    matches!(expression.kind(), "string" | "string_fragment")
-        && node_text(source, expression).trim_matches(['"', '\'']) == "use strict"
+fn has_use_strict(
+    container: Node<'_>,
+    source: &str,
+    cache: &mut HashMap<usize, Option<bool>>,
+) -> Option<bool> {
+    *cache.entry(container.id()).or_insert_with(|| {
+        let mut strict = false;
+        let result = visit_directive_prologue(
+            container,
+            source,
+            || true,
+            |directive| {
+                strict |= directive.spelling == "use strict";
+                true
+            },
+        );
+        if strict {
+            Some(true)
+        } else if result.is_ok() {
+            Some(false)
+        } else {
+            None
+        }
+    })
 }
 
 fn is_module(root: Node<'_>) -> bool {

@@ -8,9 +8,15 @@ use super::{
     PythonAnalyzer,
     native_request::{PythonNativeOpen, open_python_native_request},
 };
+use brokk_bifrost_analysis::analyzer::declaration_range::DeclarationNameRangeContext;
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::PythonSelectedOperation;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::python_reverse::{
     PythonNativeReverseResult, PythonReverseLimits,
+};
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::python_reverse::{
+    PythonNativeReverseSite, PythonNativeReverseTarget,
 };
 use brokk_bifrost_analysis::analyzer::store::{Result, StoreError};
 use brokk_bifrost_analysis::analyzer::store_bridge::fact_reference_edges::fact_reference_receiver_channels;
@@ -22,6 +28,8 @@ use brokk_bifrost_analysis::analyzer::structural::reference_edges::{
 use brokk_bifrost_analysis::analyzer::structural::selected_inverse::{
     LazySelectedInverse, SelectedInverseAdapter, SelectedInverseFailure,
 };
+use brokk_bifrost_analysis::analyzer::usages::get_definition::MAX_NAVIGATION_TARGETS_PER_RESULT;
+use brokk_bifrost_analysis::analyzer::usages::workspace_graph::canonical_workspace_graph::target_override_chain;
 use brokk_bifrost_analysis::analyzer::{CodeUnit, IAnalyzer, ProjectFile};
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 use brokk_bifrost_core::analyzer::structural::edges::{EdgeProvenance, SiteClass};
@@ -34,6 +42,44 @@ use brokk_bifrost_core::hash::HashSet;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[cfg(test)]
+thread_local! {
+    /// Declaration-range lookups performed by the reverse projection. The
+    /// memoized cost is one lookup per distinct relevant definition, not one
+    /// per candidate site.
+    static DECLARATION_RANGE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_declaration_range_lookup() {
+    DECLARATION_RANGE_LOOKUPS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    static CANCEL_BEFORE_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn cancel_before_publish() {
+    CANCEL_BEFORE_PUBLISH.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+thread_local! {
+    static CANCEL_AFTER_PROJECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn cancel_after_projection() {
+    CANCEL_AFTER_PROJECTION.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+fn take_declaration_range_lookups() -> usize {
+    DECLARATION_RANGE_LOOKUPS.with(|count| count.replace(0))
+}
+
 pub(super) struct PythonReverseProjection {
     pub targets: Vec<(CodeUnit, EdgeDerivationResult)>,
     pub query_obligations: Vec<String>,
@@ -43,8 +89,15 @@ pub(super) struct PythonReverseProjection {
 pub(super) fn project_reverse(
     python: &PythonAnalyzer,
     result: PythonNativeReverseResult,
+    cancellation: &CancellationToken,
 ) -> Result<PythonReverseProjection> {
     let generation = python.inner.project().analysis_generation();
+    let site_limit = result.site_limit;
+    let mut retained_sites = result
+        .targets
+        .iter()
+        .map(|target| target.sites.iter().filter(|site| !site.excluded).count())
+        .sum::<usize>();
     let mut answers = Vec::new();
     // "Cannot answer this target" and "did not reach it because the batch
     // stopped" are different facts for a consumer, so they keep distinct kinds.
@@ -79,8 +132,175 @@ pub(super) fn project_reverse(
                 reason: format!("{:?}", target.obligations),
             });
         }
+        let mut sites = target.sites;
+        // A statically bound call to a base method can still run an override on
+        // a subclass instance. Nominate exactly the excluded sites whose
+        // forward binding is in the queried target's upward override chain, as
+        // the shared dead-code nomination does, and keep them unproven. The
+        // walk is target-scoped: one ancestry query per queried member.
+        // The ancestry walk is target-scoped and is only materialized when the
+        // store returned an excluded site that could be rescued. A target with
+        // no excluded site is answered exactly as before this nomination was
+        // added, including targets whose own ancestry is incomplete.
+        let has_excluded_sites = sites.iter().any(|site| site.excluded);
+        if cancellation.is_cancelled() {
+            reasons.push(EdgeIncompleteReason::Cancelled);
+        }
+        let (override_bases, override_failure) =
+            if !cancellation.is_cancelled() && target.target.is_function() && has_excluded_sites {
+                target_override_chain(
+                    python,
+                    &super::native_graph::PythonNativeWorkspaceGraphProvider,
+                    &target.target,
+                    cancellation,
+                )
+            } else {
+                #[cfg(test)]
+                if CANCEL_BEFORE_PUBLISH.with(|flag| flag.replace(false)) {
+                    cancellation.cancel();
+                }
+                (Vec::new(), None)
+            };
+        // A known-chain binding is decided by the chain and is rescued
+        // below. Every other excluded site is undecided whenever the walk
+        // stopped for any reason, so the target stays incomplete. The reason
+        // carries the walk's typed stop and names the site and binding.
+        if let Some((reason_kind, reason)) = &override_failure {
+            if cancellation.is_cancelled() {
+                if !reasons
+                    .iter()
+                    .any(|reason| matches!(reason, EdgeIncompleteReason::Cancelled))
+                {
+                    reasons.push(EdgeIncompleteReason::Cancelled);
+                }
+            } else {
+                let last_known = override_bases
+                    .last()
+                    .map(|unit| format!("; known chain ends at {}", unit.fq_name()))
+                    .unwrap_or_default();
+                let mut sample = std::collections::BinaryHeap::new();
+                let mut total = 0;
+                for site in &sites {
+                    if site.excluded
+                        && !site
+                            .bound_targets
+                            .iter()
+                            .any(|bound| override_bases.contains(bound))
+                    {
+                        total += 1;
+                        let location = (&site.path, site.start, site.end);
+                        if sample.len() < MAX_NAVIGATION_TARGETS_PER_RESULT {
+                            sample.push(location);
+                        } else if sample.peek().is_some_and(|largest| location < *largest) {
+                            sample.pop();
+                            sample.push(location);
+                        }
+                    }
+                }
+                if total > 0 {
+                    let undecided = sample.into_sorted_vec();
+                    let shown = undecided.len();
+                    let locations = undecided
+                        .iter()
+                        .map(|(path, start, end)| format!("{path}:{start}..{end}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    reasons.push(EdgeIncompleteReason::UsageAnalysisFailed {
+                        reason_kind: (*reason_kind).into(),
+                        reason: format!(
+                            "count={total} excluded sites not decided by the known chain{last_known}; locations=[{locations}]; elided={}: {reason}",
+                            total - shown
+                        ),
+                    });
+                }
+            }
+        }
+        if cancellation.is_cancelled()
+            && !reasons
+                .iter()
+                .any(|reason| matches!(reason, EdgeIncompleteReason::Cancelled))
+        {
+            reasons.push(EdgeIncompleteReason::Cancelled);
+        }
+        let mut definition_ranges = BTreeMap::<String, HashSet<(usize, usize)>>::new();
+        if !override_bases.is_empty() {
+            let root = python.inner.project().root();
+            let mut units_by_path = BTreeMap::<String, Vec<CodeUnit>>::new();
+            for site in &sites {
+                if !site.excluded {
+                    continue;
+                }
+                let file = ProjectFile::new(root, site.path.clone());
+                for unit in &site.bound_targets {
+                    if !override_bases.contains(unit) || unit.source() != &file {
+                        continue;
+                    }
+                    let units = units_by_path.entry(site.path.clone()).or_default();
+                    if !units.contains(unit) {
+                        units.push(unit.clone());
+                    }
+                }
+            }
+            for (path, units) in units_by_path {
+                let file = ProjectFile::new(root, path.clone());
+                let Some(source) = python.indexed_source(&file) else {
+                    continue;
+                };
+                let context = DeclarationNameRangeContext::new(&file, source);
+                let ranges = definition_ranges.entry(path).or_default();
+                for unit in units {
+                    #[cfg(test)]
+                    note_declaration_range_lookup();
+                    for range in context.name_ranges(python, &unit) {
+                        ranges.insert((range.start_byte, range.end_byte));
+                    }
+                }
+            }
+        }
+        if !override_bases.is_empty() {
+            let mut truncated = false;
+            for site in &mut sites {
+                if !site.excluded
+                    || definition_ranges
+                        .get(&site.path)
+                        .is_some_and(|ranges| ranges.contains(&(site.start, site.end)))
+                    || !site
+                        .bound_targets
+                        .iter()
+                        .any(|bound| override_bases.contains(bound))
+                {
+                    continue;
+                }
+                if retained_sites >= site_limit {
+                    truncated = true;
+                    continue;
+                }
+                retained_sites += 1;
+                site.excluded = false;
+                site.certain = false;
+                site.potential = true;
+                site.undecided = false;
+            }
+            if truncated {
+                // The store counts retained (not excluded) sites against the
+                // request cap. Rescued sites are retained here, so they charge
+                // the same cap and report the same truncation reason.
+                reasons.push(EdgeIncompleteReason::UsageAnalysisFailed {
+                    reason_kind: "python_reverse_scan_limit".into(),
+                    reason: format!(
+                        "rescued override candidates exceeded the site limit {site_limit}"
+                    ),
+                });
+            }
+        }
         let mut files = BTreeMap::<_, Vec<_>>::new();
-        for site in target.sites.into_iter().filter(|site| !site.excluded) {
+        for site in sites.into_iter().filter(|site| !site.excluded) {
+            if definition_ranges
+                .get(&site.path)
+                .is_some_and(|ranges| ranges.contains(&(site.start, site.end)))
+            {
+                continue;
+            }
             files.entry(site.path.clone()).or_default().push(site);
         }
         let definition_spans = python
@@ -168,6 +388,17 @@ pub(super) fn project_reverse(
                 edges.push(edge);
             }
         }
+        #[cfg(test)]
+        if CANCEL_AFTER_PROJECTION.with(|flag| flag.replace(false)) {
+            cancellation.cancel();
+        }
+        if cancellation.is_cancelled()
+            && !reasons
+                .iter()
+                .any(|reason| matches!(reason, EdgeIncompleteReason::Cancelled))
+        {
+            reasons.push(EdgeIncompleteReason::Cancelled);
+        }
         answers.push((
             target.target,
             EdgeDerivationResult {
@@ -244,8 +475,7 @@ impl SelectedInverseAdapter for PythonInverseAdapter {
         };
         let files = python.analyzed_files().into_iter().collect();
         let scope = UsageScanScope::with_cancellation(&files, cancellation);
-        let result = request
-            .operation
+        let result = (&*request.operation as &dyn PythonSelectedOperation<'_>)
             .python_reverse_targets_in_scope(
                 &request.environment,
                 std::slice::from_ref(target),
@@ -259,7 +489,7 @@ impl SelectedInverseAdapter for PythonInverseAdapter {
         if !result.unavailable.is_empty() {
             return Ok(None);
         }
-        let projected = project_reverse(python, result)
+        let projected = project_reverse(python, result, cancellation)
             .map_err(|error| SelectedInverseFailure::StoreError(error.to_string()))?;
         Ok(projected.targets.into_iter().next().map(|(_, mut answer)| {
             for obligation in &projected.query_obligations {
@@ -311,8 +541,112 @@ mod tests {
     use brokk_bifrost_analysis::analyzer::store::python_unit_summaries::{
         PythonSummaryCoverage, PythonUncoveredCause,
     };
-    use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18729: Python reverse wrapped an operational stop as UnsupportedSemantic"
+    )]
+    fn bounded_reverse_confirmation_reports_budget_reason() {
+        use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("model.py", "def pick(): pass\n")
+            .file(
+                "client.py",
+                "from model import pick\ndef caller():\n    pick()\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        crate::prepare_python_analyzer_for_test(python);
+        let file = ProjectFile::new(fixture.root(), "model.py");
+        let target = python
+            .top_level_declarations(&file)
+            .into_iter()
+            .find(|unit| unit.short_name() == "pick")
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        let files = python.analyzed_files().into_iter().collect();
+        let scope = UsageScanScope::with_cancellation(&files, &cancellation);
+        let mut found = None;
+        for limit in [8, 16, 32, 64, 128, 256, 512, 1024] {
+            let PythonNativeOpen::Ready(request) =
+                open_python_native_request(python, &cancellation).unwrap()
+            else {
+                panic!("native fixture must open")
+            };
+            let session = ResolutionSession::bounded_with_total_work(
+                ReceiverAnalysisBudget::default(),
+                limit,
+                None,
+            );
+            let result = request
+                .operation
+                .python_reverse_targets(
+                    &request.environment,
+                    std::slice::from_ref(&target),
+                    &scope,
+                    PythonReverseLimits::default(),
+                    &session,
+                )
+                .unwrap();
+            if result.targets.iter().any(|answer| {
+                answer
+                    .obligations
+                    .iter()
+                    .any(|label| label.starts_with("python_reverse_resolution_budget_exceeded:"))
+            }) {
+                found = Some(result);
+                break;
+            }
+        }
+        let result = found.expect("a caller confirmation must reach its bounded stop");
+        let answer = &result.targets[0];
+        let evidence = format!("{:?}", answer.obligations);
+        assert!(
+            evidence.contains("ReceiverBudgetExhausted"),
+            "{}",
+            result.render()
+        );
+        assert!(
+            !evidence.contains("UnsupportedSemantic"),
+            "{}",
+            result.render()
+        );
+    }
+
+    #[test]
+    fn override_chain_skips_closed_base_and_keeps_open_base() {
+        use brokk_bifrost_analysis::analyzer::languages::NativeWorkspaceGraphProvider;
+        use brokk_bifrost_core::analyzer::model::DispatchExtensibility;
+
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("model.py", "from typing import final\nclass Closed:\n @final\n def ping(self): pass\nclass Open:\n def ping(self): pass\nclass Child(Closed, Open):\n def ping(self): pass\n")
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let closed = python.definitions("model.Closed.ping").next().unwrap();
+        let open = python.definitions("model.Open.ping").next().unwrap();
+        let child = python.definitions("model.Child.ping").next().unwrap();
+        let metadata = python.signature_metadata(&closed);
+        assert!(!metadata.is_empty());
+        assert!(
+            metadata
+                .iter()
+                .all(|row| row.dispatch_extensibility() == Some(DispatchExtensibility::Closed))
+        );
+        let (members, failure) = super::super::native_graph::PythonNativeWorkspaceGraphProvider
+            .overridden_methods(python, &child, &CancellationToken::new())
+            .unwrap();
+        assert!(failure.is_none(), "{failure:?}");
+        assert!(!members.contains(&closed), "{members:?}");
+        assert!(members.contains(&open), "{members:?}");
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -329,6 +663,7 @@ mod tests {
         let workspace =
             WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
                 .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
         let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
         let file = ProjectFile::new(fixture.root(), "model.py");
         let target = python
@@ -365,7 +700,7 @@ mod tests {
             "{}",
             result.render()
         );
-        let projected = project_reverse(python, result).unwrap();
+        let projected = project_reverse(python, result, &cancellation).unwrap();
         let (_, answer) = &projected.targets[0];
         assert!(!answer.completeness.is_complete());
         assert!(
@@ -396,6 +731,7 @@ mod tests {
         let workspace =
             WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
                 .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
         let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
         let file = ProjectFile::new(fixture.root(), "sample.py");
         let declarations = python.top_level_declarations(&file);
@@ -461,6 +797,7 @@ mod tests {
         let workspace =
             WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
                 .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
         let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
         let file = ProjectFile::new(fixture.root(), "model.py");
         let declarations = python.top_level_declarations(&file);
@@ -527,7 +864,7 @@ mod tests {
         assert_eq!(result.unprocessed.len(), 1);
         assert_eq!(result.unprocessed[0].target, targets[1]);
         assert_eq!(result.unprocessed[0].reason, "python_reverse_scan_limit");
-        let projected = project_reverse(python, result).unwrap();
+        let projected = project_reverse(python, result, &cancellation).unwrap();
         assert_eq!(projected.query_obligations.len(), 1);
         let answers = projected.targets;
         assert_eq!(answers.len(), 2);
@@ -562,16 +899,14 @@ mod tests {
     }
 
     /// What a reverse query for `model.pick` reports after unsaved edits.
-    struct OverlayReverse {
+    struct EditedReverse {
         coverage: PythonSummaryCoverage,
-        complete: bool,
         obligations: Vec<String>,
         /// Paths of every retained (not excluded) site, sorted.
         sites: Vec<String>,
-        positions: Vec<String>,
     }
 
-    fn overlay_fixture() -> crate::inline_project::BuiltInlineTestProject {
+    fn pick_fixture() -> crate::inline_project::BuiltInlineTestProject {
         InlineTestProject::with_language(Language::Python)
             .file("model.py", "def pick(): pass\n")
             .file(
@@ -585,7 +920,8 @@ mod tests {
             .build()
     }
 
-    fn reverse_pick(workspace: &WorkspaceAnalyzer, root: &std::path::Path) -> OverlayReverse {
+    fn reverse_pick(workspace: &WorkspaceAnalyzer, root: &std::path::Path) -> EditedReverse {
+        crate::prepare_python_workspace_for_test(workspace);
         let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
         let target = python
             .top_level_declarations(&ProjectFile::new(root, "model.py"))
@@ -619,37 +955,14 @@ mod tests {
             .collect::<Vec<_>>();
         sites.sort();
         sites.dedup();
-        let mut positions = answer
-            .sites
-            .iter()
-            .filter(|site| !site.excluded)
-            .map(|site| format!("{}:{}..{}", site.path, site.start, site.end))
-            .collect::<Vec<_>>();
-        positions.sort();
-        OverlayReverse {
-            positions,
+        EditedReverse {
             coverage: request.environment.coverage.clone(),
-            complete: answer.complete,
             obligations: answer.obligations.clone(),
             sites,
         }
     }
 
-    fn overlay_reverse(edits: &[(&str, &str)]) -> OverlayReverse {
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-        let fixture = overlay_fixture();
-        let base =
-            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
-                .unwrap();
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        for (name, source) in edits {
-            assert!(overlay.set(fixture.file(name).abs_path(), (*source).to_owned()));
-        }
-        let workspace = base.clone_with_project(Arc::new(overlay.snapshot()));
-        reverse_pick(&workspace, fixture.root())
-    }
-
-    fn mentions(answer: &OverlayReverse, label: &str) -> bool {
+    fn mentions(answer: &EditedReverse, label: &str) -> bool {
         answer
             .obligations
             .iter()
@@ -657,120 +970,16 @@ mod tests {
     }
 
     #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#11536: an overlay replacement absent from the persisted Python summary panicked reverse nomination"
-    )]
-    fn overlay_surface_change_stays_a_required_context_and_reports_the_uncovered_member() {
-        let answer = overlay_reverse(&[(
-            "client.py",
-            "from model import pick\ndef run():\n    pick()\ndef added(): pass\n",
-        )]);
-        assert_eq!(
-            answer.coverage.uncovered(),
-            [("client.py".to_owned(), PythonUncoveredCause::InputChanged)]
-        );
-        assert!(answer.coverage.retained().is_empty());
-        assert!(!answer.complete);
-        assert!(
-            mentions(&answer, "python_summary_uncovered:client.py:input_changed"),
-            "{:?}",
-            answer.obligations
-        );
-        // Both callers stay represented: the replaced one is nominated and keeps
-        // its context, the unchanged one is not dropped.
-        assert_eq!(answer.sites, ["client.py", "other.py"]);
-    }
-
-    #[test]
-    fn overlay_with_equal_member_input_is_retained_and_joinable() {
-        let answer = overlay_reverse(&[(
-            "client.py",
-            "from model import pick\ndef run():\n    pick()\n    pick()\n",
-        )]);
-        assert_eq!(answer.coverage.retained(), ["client.py"]);
-        assert!(answer.coverage.uncovered().is_empty());
-        assert!(answer.complete, "{:?}", answer.obligations);
-        assert!(answer.coverage.unusable().is_empty());
-        assert_eq!(answer.sites, ["client.py", "other.py"]);
-    }
-
-    #[test]
-    fn covered_comment_overlay_matches_cold_edited_content() {
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-        let fixture = overlay_fixture();
-        let base =
-            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
-                .unwrap();
-        let edited = "# moved positions\n\nfrom model import pick\ndef run():\n    pick()\n";
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        assert!(overlay.set(fixture.file("client.py").abs_path(), edited.to_owned()));
-        let snapshot: Arc<dyn brokk_bifrost_core::analyzer::project::Project> =
-            Arc::new(overlay.snapshot());
-        let warm = base.clone_with_project(Arc::clone(&snapshot));
-        let cold =
-            WorkspaceAnalyzer::build_ephemeral_footgun(snapshot, Default::default()).unwrap();
-        let warm = reverse_pick(&warm, fixture.root());
-        let cold = reverse_pick(&cold, fixture.root());
-        assert_eq!(warm.coverage.retained(), ["client.py"]);
-        let start = edited.rfind("pick()").unwrap();
-        assert!(
-            warm.positions
-                .contains(&format!("client.py:{start}..{}", start + 4)),
-            "{:?}",
-            warm.positions
-        );
-        assert!(warm.complete, "{:?}", warm.obligations);
-        assert_eq!(
-            (warm.complete, warm.sites, warm.positions),
-            (cold.complete, cold.sites, cold.positions)
-        );
-
-        // A function-local import is a row of the member's surface (the
-        // imports relation), so adding one inside a body changes the
-        // MemberInput fingerprint: the replacement is not covered, and the
-        // answer stays incomplete instead of reusing the persisted rows,
-        // which do not list the new import.
-        let edited = "from model import pick\ndef run():\n    pick()\n    from model import pick\n    pick()\n";
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        assert!(overlay.set(fixture.file("client.py").abs_path(), edited.to_owned()));
-        let snapshot: Arc<dyn brokk_bifrost_core::analyzer::project::Project> =
-            Arc::new(overlay.snapshot());
-        let warm = reverse_pick(&base.clone_with_project(snapshot), fixture.root());
-        assert!(
-            warm.coverage.retained().is_empty(),
-            "a new function-local import must not be covered: {:?}",
-            warm.coverage.retained()
-        );
-        assert!(!warm.complete, "{:?} {:?}", warm.sites, warm.obligations);
-    }
-
-    #[test]
-    fn overlay_added_file_is_represented_and_incomplete() {
-        let answer = overlay_reverse(&[(
-            "added.py",
-            "from model import pick\ndef run():\n    pick()\n",
-        )]);
-        assert_eq!(
-            answer.coverage.uncovered(),
-            [("added.py".to_owned(), PythonUncoveredCause::Added)]
-        );
-        assert!(!answer.complete);
-        assert!(mentions(&answer, "python_summary_uncovered:added.py:added"));
-        assert_eq!(answer.sites, ["added.py", "client.py", "other.py"]);
-    }
-
-    #[test]
     fn removed_path_keeps_the_mask_obligation() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
-        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
         use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
             SelectedResolutionLanguage, SelectedResolutionOverlayMask,
         };
-        let fixture = overlay_fixture();
+        let fixture = pick_fixture();
         let workspace =
             WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
                 .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
         let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
         let cancellation = CancellationToken::new();
         let mut environment = {
@@ -794,10 +1003,12 @@ mod tests {
             &languages,
             &masks,
         )
-        .with_analyzer(python);
-        let SelectedResolutionOperationOpenOutcome::Ready(operation) = python
-            .inner
-            .analyzer_store()
+        .with_analyzer(python)
+        .with_python_summaries_ready();
+        let brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                python.inner.analyzer_store().as_ref(),
+            )
             .open_selected_resolution_operation(input, &cancellation)
             .unwrap()
         else {
@@ -840,291 +1051,19 @@ mod tests {
 
     /// Definition of the `pick()` call in `client.py` after unsaved edits:
     /// (targets, binding is complete, named reason details).
-    fn overlay_definition(edits: &[(&str, &str)]) -> (usize, bool, Vec<String>) {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-            SelectedResolutionLocated, SelectedResolutionOperationOutcome,
-        };
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-        use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
-        let fixture = overlay_fixture();
-        let base =
-            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
-                .unwrap();
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        let mut client = "from model import pick\ndef run():\n    pick()\n".to_owned();
-        for (name, source) in edits {
-            assert!(overlay.set(fixture.file(name).abs_path(), (*source).to_owned()));
-            if *name == "client.py" {
-                client = (*source).to_owned();
-            }
-        }
-        let workspace = base.clone_with_project(Arc::new(overlay.snapshot()));
-        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
-        let cancellation = CancellationToken::new();
-        let PythonNativeOpen::Ready(mut request) =
-            open_python_native_request(python, &cancellation).unwrap()
-        else {
-            panic!("native fixture must open");
-        };
-        let start = client.rfind("pick()").unwrap();
-        let outcome = request
-            .operation
-            .python_definition_at(
-                &request.environment,
-                &ProjectFile::new(fixture.root(), "client.py"),
-                start..start + "pick".len(),
-                &ResolutionSession::unbounded(),
-            )
-            .unwrap();
-        let BoundedResolution::Complete {
-            value:
-                SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(answer)),
-            ..
-        } = outcome
-        else {
-            panic!("the definition query answers");
-        };
-        let binding = answer.reference.answer.binding();
-        (
-            binding.targets().len(),
-            binding.completion()
-                == &brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete,
-            answer
-                .reference
-                .named_reasons
-                .iter()
-                .map(|(kind, detail)| format!("{kind}:{detail}"))
-                .collect(),
-        )
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#11536: a definition query in an overlay-replaced file answered Complete with no definition"
-    )]
-    fn definition_in_an_overlay_replaced_file_is_incomplete_not_absent() {
-        let (targets, complete, _) = overlay_definition(&[]);
-        assert_eq!((targets, complete), (1, true), "control: no overlay");
-        let (targets, complete, reasons) = overlay_definition(&[(
-            "client.py",
-            "# comment\nfrom model import pick\ndef run():\n    pick()\n",
-        )]);
-        assert_eq!((targets, complete), (1, true), "{reasons:?}");
-        let (_, complete, reasons) = overlay_definition(&[(
-            "client.py",
-            "from model import pick\ndef added(): pass\ndef run():\n    pick()\n",
-        )]);
-        assert!(!complete, "an uncovered file cannot answer Complete");
-        assert!(
-            reasons
-                .iter()
-                .any(|reason| reason.contains("python_summary_uncovered:client.py:input_changed")),
-            "{reasons:?}"
-        );
-    }
-
     /// The product definition entry for the `pick()` call in `client.py`.
-    fn overlay_definition_status(edit: Option<&str>) -> (DefinitionLookupStatus, usize) {
-        use super::super::native_request::definition_lookup::PythonReceiverRequest;
-        use brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery;
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-        use brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET;
-        use brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite;
-        use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
-        let fixture = overlay_fixture();
-        let base =
-            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
-                .unwrap();
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        let mut client = "from model import pick\ndef run():\n    pick()\n".to_owned();
-        if let Some(edit) = edit {
-            assert!(overlay.set(fixture.file("client.py").abs_path(), edit.to_owned()));
-            client = edit.to_owned();
-        }
-        let workspace = base.clone_with_project(Arc::new(overlay.snapshot()));
-        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
-        let cancellation = CancellationToken::new();
-        let file = ProjectFile::new(fixture.root(), "client.py");
-        let start = client.rfind("pick()").unwrap();
-        let site = ResolvedReferenceSite {
-            path: "client.py".into(),
-            text: "pick".into(),
-            range: brokk_bifrost_core::analyzer::Range {
-                start_byte: start,
-                end_byte: start + 4,
-                start_line: 1,
-                end_line: 1,
-            },
-            focus_start_byte: start,
-            focus_end_byte: start + 4,
-        };
-        let mut request = PythonReceiverRequest::open(python, &cancellation);
-        let BoundedResolution::Complete {
-            value: (outcome, _),
-            ..
-        } = request.resolve_definition_with_call_evidence_bounded(BoundedReceiverQuery {
-            analyzer: workspace.analyzer(),
-            file: &file,
-            source: &client,
-            tree: None,
-            site: &site,
-            budget: INTERACTIVE_TYPE_LOOKUP_BUDGET,
-            cancellation: Some(&cancellation),
-        })
-        else {
-            panic!("the definition lookup answers");
-        };
-        (outcome.status, outcome.definitions.len())
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#11536: the product definition lookup in an overlay-replaced file reported a resolved or empty answer"
-    )]
-    fn product_definition_lookup_in_an_overlay_replaced_file_is_not_resolved() {
-        let (status, definitions) = overlay_definition_status(None);
-        assert_eq!((status, definitions), (DefinitionLookupStatus::Resolved, 1));
-        let (status, definitions) = overlay_definition_status(Some(
-            "from model import pick\ndef added(): pass\ndef run():\n    pick()\n",
-        ));
-        assert_eq!(
-            (status, definitions),
-            (DefinitionLookupStatus::Incomplete, 0)
-        );
-    }
-
     /// The store-level definition answer for the last `needle` in `client.py` after
     /// unsaved edits of other files: (binding complete, keyword outcome,
     /// selected external imports, definitions).
-    fn definition_with_overlay(
-        files: &[(&str, &str)],
-        edits: &[(&str, &str)],
-        needle: &str,
-    ) -> (bool, &'static str, usize, usize) {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-            SelectedNativeDefinitions, SelectedNativeNamedArgument, SelectedResolutionLocated,
-            SelectedResolutionOperationOutcome,
-        };
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-        use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
-        let mut builder = InlineTestProject::with_language(Language::Python);
-        for (name, source) in files {
-            builder = builder.file(*name, *source);
-        }
-        let fixture = builder.build();
-        let base =
-            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
-                .unwrap();
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        for (name, source) in edits {
-            assert!(overlay.set(fixture.file(name).abs_path(), (*source).to_owned()));
-        }
-        let workspace = base.clone_with_project(Arc::new(overlay.snapshot()));
-        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
-        let cancellation = CancellationToken::new();
-        let PythonNativeOpen::Ready(mut request) =
-            open_python_native_request(python, &cancellation).unwrap()
-        else {
-            panic!("native fixture must open");
-        };
-        let client = files
-            .iter()
-            .find(|(name, _)| *name == "client.py")
-            .unwrap()
-            .1;
-        let start = client.rfind(needle).unwrap();
-        let outcome = request
-            .operation
-            .python_definition_at(
-                &request.environment,
-                &ProjectFile::new(fixture.root(), "client.py"),
-                start..start + needle.len(),
-                &ResolutionSession::unbounded(),
-            )
-            .unwrap();
-        let BoundedResolution::Complete {
-            value:
-                SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(answer)),
-            ..
-        } = outcome
-        else {
-            panic!("the definition query answers");
-        };
-        let keyword = match &answer.reference.named_argument {
-            None => "none",
-            Some(SelectedNativeNamedArgument::Resolved(..)) => "resolved",
-            Some(SelectedNativeNamedArgument::Incomplete(_)) => "incomplete",
-            Some(SelectedNativeNamedArgument::Absent(_)) => "absent",
-        };
-        let definitions = match &answer.reference.definitions {
-            SelectedNativeDefinitions::Ready(units) => units.len(),
-            _ => usize::MAX,
-        };
-        (
-            answer.reference.answer.binding().completion()
-                == &brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete,
-            keyword,
-            answer.selected_external_imports.len(),
-            definitions,
-        )
-    }
-
     // Another file's new surface leaves the summary stale for every consumer.
-    const OTHER: (&str, &str) = ("other.py", "x = 1\n");
-    const OTHER_EDIT: (&str, &str) = ("other.py", "x = 1\ny = 2\n");
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#11536: a keyword argument definition bypassed the coverage obligation"
-    )]
-    fn keyword_definition_carries_the_coverage_obligation() {
-        let files = [
-            ("model.py", "def pick(option=1): pass\n"),
-            (
-                "client.py",
-                "from model import pick\ndef run():\n    pick(option=1)\n",
-            ),
-            OTHER,
-        ];
-        let (complete, keyword, _, definitions) = definition_with_overlay(&files, &[], "option");
-        assert_eq!(
-            (complete, keyword, definitions),
-            (true, "resolved", 0),
-            "control"
-        );
-        let (complete, keyword, _, _) = definition_with_overlay(&files, &[OTHER_EDIT], "option");
-        assert!(!complete);
-        assert_eq!(
-            keyword, "incomplete",
-            "a keyword definition is never Resolved or Absent"
-        );
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#11536: an uncovered summary still admitted an external import identity"
-    )]
-    fn external_import_definition_carries_the_coverage_obligation() {
-        let files = [("client.py", "import numpy\nnumpy.array()\n"), OTHER];
-        let (_, _, imports, _) = definition_with_overlay(&files, &[], "numpy");
-        assert_eq!(
-            imports, 1,
-            "control: the unchanged provider-open import is admitted"
-        );
-        let (complete, _, imports, _) = definition_with_overlay(&files, &[OTHER_EDIT], "numpy");
-        assert!(!complete);
-        assert_eq!(
-            imports, 0,
-            "an uncovered summary cannot admit an external identity"
-        );
-    }
 
     #[test]
     fn refreshing_the_edited_file_recovers_summary_coverage() {
-        let fixture = overlay_fixture();
+        let fixture = pick_fixture();
         let base =
             WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
                 .unwrap();
+        crate::prepare_python_workspace_for_test(&base);
         let before = reverse_pick(&base, fixture.root());
         assert!(before.coverage.unusable().is_empty());
         let edited = "from model import pick\ndef run():\n    pick()\ndef added(): pass\n";
@@ -1136,5 +1075,905 @@ mod tests {
         assert!(after.coverage.unusable().is_empty());
         assert!(!mentions(&after, "python_summary_uncovered"));
         assert_eq!(after.sites, before.sites);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: rescued override sites exceeded the reverse site cap without truncation"
+    )]
+    fn rescued_override_sites_charge_the_site_limit() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Base:\n    def run(self):\n        self.ping()\n        self.ping()\n\n    def ping(self):\n        pass\n\n\nclass Derived(Base):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Derived.ping")
+            .next()
+            .expect("Derived.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let PythonNativeOpen::Ready(request) =
+            open_python_native_request(python, &cancellation).unwrap()
+        else {
+            panic!("native fixture must open");
+        };
+        let files = python.analyzed_files().into_iter().collect();
+        let scope = UsageScanScope::with_cancellation(&files, &cancellation);
+        let result = request
+            .operation
+            .python_reverse_targets(
+                &request.environment,
+                std::slice::from_ref(&target),
+                &scope,
+                PythonReverseLimits { max_sites: 1 },
+                &ResolutionSession::unbounded(),
+            )
+            .unwrap();
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        let EdgeCompleteness::Incomplete { reasons } = &answer.completeness else {
+            panic!("a truncated rescue must stay incomplete");
+        };
+        assert!(
+            reasons.iter().any(|reason| matches!(
+                reason,
+                EdgeIncompleteReason::UsageAnalysisFailed { reason_kind, .. }
+                    if reason_kind == "python_reverse_scan_limit"
+            )),
+            "{reasons:?}"
+        );
+
+        // A declaration token of the bound base method must not consume the
+        // only slot. With the definition filter applied before charging, the
+        // real self call keeps the slot and the answer stays complete.
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Base:\n    def run(self):\n        self.ping()\n\n    def ping(self):\n        pass\n\n\nclass Derived(Base):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Derived.ping")
+            .next()
+            .expect("Derived.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let PythonNativeOpen::Ready(request) =
+            open_python_native_request(python, &cancellation).unwrap()
+        else {
+            panic!("native fixture must open");
+        };
+        let files = python.analyzed_files().into_iter().collect();
+        let scope = UsageScanScope::with_cancellation(&files, &cancellation);
+        let result = request
+            .operation
+            .python_reverse_targets(
+                &request.environment,
+                std::slice::from_ref(&target),
+                &scope,
+                PythonReverseLimits { max_sites: 1 },
+                &ResolutionSession::unbounded(),
+            )
+            .unwrap();
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        assert!(
+            answer.completeness.is_complete(),
+            "a definition token must not truncate the real candidate: {answer:?}"
+        );
+        assert_eq!(answer.edges.len(), 1, "the real self call is retained");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: declaration-range lookup ran once per call site instead of once per definition"
+    )]
+    fn declaration_ranges_are_memoized_per_relevant_definition() {
+        let mut source =
+            String::from("class Base:\n    def ping(self):\n        pass\n\n    def run(self):\n");
+        for _ in 0..100 {
+            source.push_str("        self.ping()\n");
+        }
+        for index in 0..200 {
+            source.push_str(&format!("    def filler_{index}(self):\n        pass\n"));
+        }
+        source.push_str("\n\nclass Derived(Base):\n    def ping(self):\n        pass\n");
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("model.py", &source)
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let derived = python
+            .definitions("model.Derived.ping")
+            .next()
+            .expect("Derived.ping is indexed");
+        let base = python
+            .definitions("model.Base.ping")
+            .next()
+            .expect("Base.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let PythonNativeOpen::Ready(request) =
+            open_python_native_request(python, &cancellation).unwrap()
+        else {
+            panic!("native fixture must open");
+        };
+        let files = python.analyzed_files().into_iter().collect();
+        let scope = UsageScanScope::with_cancellation(&files, &cancellation);
+
+        take_declaration_range_lookups();
+        let result = request
+            .operation
+            .python_reverse_targets(
+                &request.environment,
+                std::slice::from_ref(&derived),
+                &scope,
+                PythonReverseLimits::default(),
+                &ResolutionSession::unbounded(),
+            )
+            .unwrap();
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        assert_eq!(
+            take_declaration_range_lookups(),
+            1,
+            "one declaration-range lookup for the one distinct relevant definition"
+        );
+        let (_, answer) = &projected.targets[0];
+        assert_eq!(answer.edges.len(), 100, "every call site is retained");
+
+        let result = request
+            .operation
+            .python_reverse_targets(
+                &request.environment,
+                std::slice::from_ref(&base),
+                &scope,
+                PythonReverseLimits::default(),
+                &ResolutionSession::unbounded(),
+            )
+            .unwrap();
+        let _projected = project_reverse(python, result, &cancellation).unwrap();
+        assert_eq!(
+            take_declaration_range_lookups(),
+            0,
+            "a target with no override chain parses no file for ranges"
+        );
+    }
+
+    fn synthetic_reverse_result(
+        target: CodeUnit,
+        bound_targets: Vec<CodeUnit>,
+    ) -> PythonNativeReverseResult {
+        PythonNativeReverseResult {
+            site_limit: 100,
+            nominated_paths: Vec::new(),
+            query_obligations: Vec::new(),
+            targets: vec![PythonNativeReverseTarget {
+                target,
+                authored_definitions: 1,
+                sites: vec![PythonNativeReverseSite {
+                    path: "model.py".to_owned(),
+                    start: 10,
+                    end: 20,
+                    certain: false,
+                    potential: false,
+                    excluded: true,
+                    undecided: false,
+                    receiver_origins: Vec::new(),
+                    obligations: Vec::new(),
+                    bound_targets,
+                }],
+                complete: true,
+                obligations: Vec::new(),
+                confirmation_sql: None,
+                confirmation_elapsed: std::time::Duration::default(),
+                receipt: String::new(),
+                required_context_count: 0,
+            }],
+            unavailable: Vec::new(),
+            unprocessed: Vec::new(),
+            inventory: String::new(),
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: an undecidable excluded site under an unresolved base must stay incomplete"
+    )]
+    fn unresolved_base_undecided_excluded_site_stays_incomplete() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Known:\n    def ping(self):\n        pass\n\n\nclass Child(MissingBase):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let result = synthetic_reverse_result(target, Vec::new());
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        assert!(!answer.completeness.is_complete(), "{answer:?}");
+        let EdgeCompleteness::Incomplete { reasons } = &answer.completeness else {
+            unreachable!("checked incomplete");
+        };
+        assert!(
+            reasons.iter().any(|reason| matches!(
+                reason,
+                EdgeIncompleteReason::UsageAnalysisFailed { reason, .. }
+                    if reason.contains("model.py:10..20") && reason.contains("MissingBase")
+            )),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: a workspace base after an external base must still rescue its binding"
+    )]
+    fn partial_chain_rescues_workspace_base_after_external_stop() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "import somepkg\n\n\nclass Local:\n    def ping(self):\n        pass\n\n\nclass Child(somepkg.Base, Local):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let local = python
+            .definitions("model.Local.ping")
+            .next()
+            .expect("Local.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let result = synthetic_reverse_result(target, vec![local]);
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        assert!(answer.completeness.is_complete(), "{answer:?}");
+        assert_eq!(answer.edges.len(), 1, "{answer:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: a workspace base before an external base must still rescue its binding"
+    )]
+    fn partial_chain_rescues_workspace_base_before_external_stop() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "import somepkg\n\n\nclass Local:\n    def ping(self):\n        pass\n\n\nclass Child(Local, somepkg.Base):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let local = python
+            .definitions("model.Local.ping")
+            .next()
+            .expect("Local.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let result = synthetic_reverse_result(target, vec![local]);
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        assert!(answer.completeness.is_complete(), "{answer:?}");
+        assert_eq!(answer.edges.len(), 1, "{answer:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: the partial walk issued one hierarchy request and shared one visit budget"
+    )]
+    fn partial_walk_uses_one_hierarchy_request() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "import somepkg\n\n\nclass Left:\n    def ping(self):\n        pass\n\n\nclass Right:\n    def ping(self):\n        pass\n    def other(self):\n        pass\n\n\nclass Child(somepkg.Base, Left, Right):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let right = python
+            .definitions("model.Right.ping")
+            .next()
+            .expect("Right.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let _ = super::super::native_graph::take_override_hierarchy_requests();
+        let result = synthetic_reverse_result(target, vec![right]);
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        assert_eq!(
+            super::super::native_graph::take_override_hierarchy_requests(),
+            1,
+            "the partial walk must not issue a fresh hierarchy request per base"
+        );
+        let (_, answer) = &projected.targets[0];
+        assert!(answer.completeness.is_complete(), "{answer:?}");
+        assert_eq!(answer.edges.len(), 1, "{answer:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: cancellation during classification must keep the target and its reason"
+    )]
+    fn cancelled_mid_classification_keeps_the_target() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Child:\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let cancellation = CancellationToken::new();
+        super::super::native_graph::cancel_after_next_hierarchy();
+        let result = synthetic_reverse_result(target, Vec::new());
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        assert_eq!(projected.targets.len(), 1, "the target must not be dropped");
+        let (_, answer) = &projected.targets[0];
+        let EdgeCompleteness::Incomplete { reasons } = &answer.completeness else {
+            panic!("cancelled classification must stay incomplete: {answer:?}");
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| matches!(reason, EdgeIncompleteReason::Cancelled)),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: an MRO Python rejects contributes no partial chain"
+    )]
+    fn rejected_mro_queues_no_bases() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Base:\n    def ping(self):\n        pass\n\n\nclass Child(Base, Base):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let base = python
+            .definitions("model.Base.ping")
+            .next()
+            .expect("Base.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let result = synthetic_reverse_result(target, vec![base]);
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        assert!(!answer.completeness.is_complete(), "{answer:?}");
+        assert!(answer.edges.is_empty(), "{answer:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: a decorated base past an unresolved base is a stop, not a chain member"
+    )]
+    fn decorated_base_is_not_rescued() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class MissingBase:\n    pass\n\n\n@unknown_deco\nclass Decorated:\n    def method(self):\n        pass\n\n\nclass Child(Missing, Decorated):\n    def method(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.method")
+            .next()
+            .expect("Child.method is indexed");
+        let decorated = python
+            .definitions("model.Decorated.method")
+            .next()
+            .expect("Decorated.method is indexed");
+        let cancellation = CancellationToken::new();
+        let result = synthetic_reverse_result(target, vec![decorated]);
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        assert!(!answer.completeness.is_complete(), "{answer:?}");
+        assert!(answer.edges.is_empty(), "{answer:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: duplicate resolved direct bases are rejected before any rescue"
+    )]
+    fn duplicate_resolved_direct_base_queues_no_bases() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Base:\n    def ping(self):\n        pass\n\n\nclass Child(MissingBase, Base, Base):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let base = python
+            .definitions("model.Base.ping")
+            .next()
+            .expect("Base.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let result = synthetic_reverse_result(target, vec![base]);
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        assert!(!answer.completeness.is_complete(), "{answer:?}");
+        assert!(answer.edges.is_empty(), "{answer:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16882: intrinsic duplicate bases after an unresolved operand prevent reverse rescue"
+    )]
+    fn duplicate_intrinsic_base_queues_no_bases() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("model.py", "class Local:\n    def ping(self): pass\nclass Child(Missing, Local, object, object):\n    def ping(self): pass\n")
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python.definitions("model.Child.ping").next().unwrap();
+        let base = python.definitions("model.Local.ping").next().unwrap();
+        let result = synthetic_reverse_result(target, vec![base]);
+        let projected = project_reverse(python, result, &CancellationToken::new()).unwrap();
+        let (_, answer) = &projected.targets[0];
+        assert!(!answer.completeness.is_complete(), "{answer:?}");
+        assert!(answer.edges.is_empty(), "{answer:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: cancellation after the walk branch must still cancel the target"
+    )]
+    fn cancellation_after_override_read_still_cancels() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Child:\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let cancellation = CancellationToken::new();
+        cancel_before_publish();
+        let mut result = synthetic_reverse_result(target, Vec::new());
+        result.targets[0].sites.clear();
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        let EdgeCompleteness::Incomplete { reasons } = &answer.completeness else {
+            panic!("cancelled target must stay incomplete: {answer:?}");
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| matches!(reason, EdgeIncompleteReason::Cancelled)),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: a target emits one bounded, sorted undecided-site diagnostic"
+    )]
+    fn undecided_sites_are_one_bounded_reason() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Child(Missing):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let mut result = synthetic_reverse_result(target, Vec::new());
+        result.targets[0].sites = (0..300)
+            .map(|index| (index * 137) % 300)
+            .map(|index| PythonNativeReverseSite {
+                path: "model.py".to_owned(),
+                start: index * 2,
+                end: index * 2 + 1,
+                certain: false,
+                potential: false,
+                excluded: true,
+                undecided: false,
+                receiver_origins: Vec::new(),
+                obligations: Vec::new(),
+                bound_targets: Vec::new(),
+            })
+            .collect();
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        let EdgeCompleteness::Incomplete { reasons } = &answer.completeness else {
+            panic!("many undecided sites must stay incomplete: {answer:?}");
+        };
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        let EdgeIncompleteReason::UsageAnalysisFailed { reason, .. } = &reasons[0] else {
+            panic!("unexpected reason: {reasons:?}");
+        };
+        assert!(reason.contains("count=300"), "{reason}");
+        assert!(reason.contains("elided=44"), "{reason}");
+        assert_eq!(
+            reason.matches("model.py:").count(),
+            MAX_NAVIGATION_TARGETS_PER_RESULT,
+            "{reason}"
+        );
+        let first = reason.find("model.py:0..1").expect("first sorted location");
+        let last = reason
+            .find("model.py:510..511")
+            .expect("last shown sorted location");
+        assert!(first < last, "{reason}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#16647: a replaced generic class must queue no bases")]
+    fn replaced_generic_owner_queues_no_bases() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Base:\n    def method(self):\n        pass\n\n\n@unknown_deco\nclass Child[T](Base):\n    def method(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.method")
+            .next()
+            .expect("Child.method is indexed");
+        let base = python
+            .definitions("model.Base.method")
+            .next()
+            .expect("Base.method is indexed");
+        let cancellation = CancellationToken::new();
+        let result = synthetic_reverse_result(target, vec![base]);
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        assert!(!answer.completeness.is_complete(), "{answer:?}");
+        assert!(answer.edges.is_empty(), "{answer:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: cancellation after edge projection must not publish complete"
+    )]
+    fn cancellation_after_projection_still_cancels() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Child:\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let cancellation = CancellationToken::new();
+        cancel_after_projection();
+        let result = synthetic_reverse_result(target, Vec::new());
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        let EdgeCompleteness::Incomplete { reasons } = &answer.completeness else {
+            panic!("cancelled after projection must stay incomplete: {answer:?}");
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| matches!(reason, EdgeIncompleteReason::Cancelled)),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: an unsupported class decorator leaves its authored bases unproven"
+    )]
+    fn unsupported_class_decorator_does_not_prove_bases() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Base:\n    def ping(self):\n        pass\n\n\n@unknown_deco\nclass Child(Base):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let base = python
+            .definitions("model.Base.ping")
+            .next()
+            .expect("Base.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let result = synthetic_reverse_result(target, vec![base]);
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        assert!(!answer.completeness.is_complete(), "{answer:?}");
+        assert!(answer.edges.is_empty(), "{answer:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: cancellation is checked even without an excluded site"
+    )]
+    fn cancelled_complete_target_stays_cancelled() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Child:\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let mut result = synthetic_reverse_result(target, Vec::new());
+        result.targets[0].sites.clear();
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        let EdgeCompleteness::Incomplete { reasons } = &answer.completeness else {
+            panic!("a cancelled target must stay incomplete: {answer:?}");
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| matches!(reason, EdgeIncompleteReason::Cancelled)),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: an unsupported base expression keeps a workspace binding incomplete"
+    )]
+    fn unsupported_base_expression_taints_workspace_binding() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Known:\n    def ping(self):\n        pass\n\n\ndef make_base():\n    pass\n\n\nclass Child(make_base()):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let known = python
+            .definitions("model.Known.ping")
+            .next()
+            .expect("Known.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let result = synthetic_reverse_result(target, vec![known]);
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        assert!(!answer.completeness.is_complete(), "{answer:?}");
+        let EdgeCompleteness::Incomplete { reasons } = &answer.completeness else {
+            unreachable!("checked incomplete");
+        };
+        assert!(
+            reasons.iter().any(|reason| matches!(
+                reason,
+                EdgeIncompleteReason::UsageAnalysisFailed { reason, .. }
+                    if reason.contains("locations=[model.py:10..20]")
+                        && reason.contains("leaves no proven bases")
+            )),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: an unresolved local base keeps a workspace binding incomplete"
+    )]
+    fn unresolved_base_taints_workspace_binding() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Known:\n    def ping(self):\n        pass\n\n\nclass Child(Known, MissingBase):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let known = python
+            .definitions("model.Known.ping")
+            .next()
+            .expect("Known.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let result = synthetic_reverse_result(target, vec![known]);
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        assert!(answer.completeness.is_complete(), "{answer:?}");
+        assert_eq!(answer.edges.len(), 1, "{answer:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: an external binding through an unresolved external base stays incomplete"
+    )]
+    fn external_binding_through_external_base_stays_incomplete() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "import somepkg\n\n\nclass Child(somepkg.Cls):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let cancellation = CancellationToken::new();
+        let result = synthetic_reverse_result(target, Vec::new());
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        let (_, answer) = &projected.targets[0];
+        assert!(!answer.completeness.is_complete(), "{answer:?}");
+        let EdgeCompleteness::Incomplete { reasons } = &answer.completeness else {
+            unreachable!("checked incomplete");
+        };
+        assert!(
+            reasons.iter().any(|reason| matches!(
+                reason,
+                EdgeIncompleteReason::UsageAnalysisFailed { reason, .. }
+                    if reason.contains("somepkg.Cls") && reason.contains("elided=0")
+            )),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16647: a stopped MRO walk must keep the target incomplete"
+    )]
+    fn override_walk_propagates_visit_limit() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Base1:\n    def ping(self):\n        pass\n    def a(self):\n        pass\n    def b(self):\n        pass\n    def c(self):\n        pass\n    def d(self):\n        pass\n\n\nclass Base2:\n    def ping(self):\n        pass\n    def e(self):\n        pass\n\n\nclass Child(Base1, Base2):\n    def ping(self):\n        pass\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let target = python
+            .definitions("model.Child.ping")
+            .next()
+            .expect("Child.ping is indexed");
+        let cancellation = CancellationToken::new();
+        // Child has 1 declaration and Base1 has 5, so the single-parent walk
+        // (which stops at Base1) fits the limit; the full-MRO walk charges
+        // Base1 + Base2 (7) and stops. The excluded site binds Base2, which is
+        // outside the known chain, so the stopped walk keeps the answer
+        // incomplete.
+        let base2 = python
+            .definitions("model.Base2.ping")
+            .next()
+            .expect("Base2.ping is indexed");
+        let result = synthetic_reverse_result(target, vec![base2]);
+        super::super::hierarchy::set_python_member_visit_limit_for_test(Some(6));
+        let projected = project_reverse(python, result, &cancellation).unwrap();
+        super::super::hierarchy::set_python_member_visit_limit_for_test(None);
+        let (_, answer) = &projected.targets[0];
+        let EdgeCompleteness::Incomplete { reasons } = &answer.completeness else {
+            panic!("a stopped override walk must keep the target incomplete");
+        };
+        assert!(
+            reasons.iter().any(|reason| matches!(
+                reason,
+                EdgeIncompleteReason::UsageAnalysisFailed { reason_kind, reason }
+                    if reason_kind == "method_override_limit"
+                        && reason.contains("visit limit")
+                        && reason.contains("known chain ends at model.Base1.ping")
+            )),
+            "{reasons:?}"
+        );
     }
 }

@@ -1,91 +1,99 @@
 //! The route layer's single interpretation of selected unit availability.
 use super::*;
 use brokk_bifrost_rust::selected_context::RustTargetRootUnavailableReason;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-#[derive(Debug, Clone)]
-pub struct RustUnavailableUnitCause {
-    pub manifest: PathBuf,
-    pub target_name: String,
-    pub declared_root: PathBuf,
-    pub reason: RustTargetRootUnavailableReason,
-}
-
-#[derive(Debug, Clone)]
-pub enum RustUnitAvailability {
-    Published {
-        input: [u8; 32],
-        complete: bool,
-    },
-    IntentionallyUnavailable {
-        cause: RustUnavailableUnitCause,
-        evidence: [u8; 32],
-    },
-    Unpublished,
-    Stale,
-}
-
-impl RustUnitAvailability {
-    /// Fails for a unit with a retained version but no summary row: a store
-    /// fault no binary upgrade produces. A [`Self::Stale`] row is the normal
-    /// window between a derivation change and reconcile; callers count it as
-    /// incomplete or partial and this check lets it pass.
-    pub fn require_published_or_stale(&self, unit: &[u8; 32]) -> Result<()> {
-        match self {
-            Self::Unpublished => Err(StoreError::corrupt(format!(
-                "unpublished selected Rust unit {unit:02x?}"
-            ))),
-            _ => Ok(()),
-        }
-    }
-}
+pub use brokk_bifrost_resolution::inventory::{
+    RustFileUnitAvailabilityEntry, RustUnavailableUnitCause, RustUnitAvailability,
+};
 
 // The selected crate interval owns the manifest binding. A reused summary
 // retains its original publication inputs across meaning-preserving edits.
-pub(super) const NORMAL_AVAILABILITY: &str = "SELECT cv.crate_key,t.publication_state,t.producer_epoch=(SELECT epoch FROM analysis_epochs WHERE lang='rust'),v.summary_id,x.publication_state,x.derivation_identity,EXISTS(SELECT 1 FROM resolution_producer_epochs e WHERE e.lang='rust' AND e.producer_epoch=x.producer_epoch),ctx.broad_complete,x.summary_digest,rv.topology_id=cv.topology_id,
-    (cv.manifest_file_version_id IS NULL OR EXISTS(SELECT 1 FROM workspace_file_versions f WHERE f.file_version_id=cv.manifest_file_version_id AND f.workspace_id=cv.workspace_id AND f.generation=cv.generation AND f.valid_from<=?3 AND (f.valid_until IS NULL OR ?3<f.valid_until)))
-    FROM rust_crate_versions cv LEFT JOIN rust_crate_topologies t ON t.topology_id=cv.topology_id
-    LEFT JOIN resolution_unit_summary_versions v ON v.workspace_id=cv.workspace_id AND v.lang='rust' AND v.generation=cv.generation AND v.unit_key=cv.crate_key AND v.valid_from<=?3 AND (v.valid_until IS NULL OR ?3<v.valid_until)
-    LEFT JOIN resolution_unit_summaries x ON x.summary_id=v.summary_id AND x.lang='rust' AND x.unit_kind='rust_crate'
-    LEFT JOIN rust_resolution_unit_summary_versions rv ON rv.workspace_id=v.workspace_id AND rv.generation=v.generation AND rv.unit_key=v.unit_key AND rv.valid_from=v.valid_from AND rv.summary_id=v.summary_id
-    LEFT JOIN rust_resolution_unit_summary_contexts ctx ON ctx.summary_id=v.summary_id
-    WHERE cv.workspace_id=?1 AND cv.generation=?2 AND cv.lang='rust' AND cv.valid_from<=?3 AND (cv.valid_until IS NULL OR ?3<cv.valid_until)";
+// The roster owns the selected units; the admitted summary owns the
+// publication. A manifest file version is read live so a stale binding is
+// Stale rather than Published.
+pub(super) const NORMAL_AVAILABILITY: &str = "SELECT binding.unit_key,
+    header.summary_id, header.publication_state, header.derivation_identity,
+    header.producer_epoch = (SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='rust'),
+    EXISTS(SELECT 1 FROM resolution_producer_epochs e WHERE e.lang='rust' AND e.producer_epoch=header.producer_epoch),
+    context.broad_complete, header.summary_digest,
+    (binding.manifest_file_version_id IS NULL OR EXISTS(SELECT 1 FROM workspace_file_versions f
+      WHERE f.file_version_id=binding.manifest_file_version_id AND f.workspace_id=?1
+        AND f.lang='rust' AND f.generation=?2 AND f.input_kind='configuration'
+        AND f.file_present=1 AND f.valid_from<=?3 AND (f.valid_until IS NULL OR ?3<f.valid_until))),
+    unverified.summary_id IS NULL, (live.summary_id IS NOT NULL AND live_rust.summary_id IS NOT NULL),
+    EXISTS(SELECT 1 FROM main.resolution_unit_summary_versions existing
+      WHERE existing.workspace_id=?1 AND existing.lang='rust' AND existing.generation=?2
+        AND existing.unit_key=binding.unit_key AND existing.valid_from<=?3
+        AND (existing.valid_until IS NULL OR ?3<existing.valid_until))
+    FROM temp.selected_rust_roster_bindings binding
+    LEFT JOIN temp.selected_rust_unit_summaries chosen ON chosen.unit_key=binding.unit_key
+    -- The selection is a cache: a withdrawn or replaced summary is not live.
+    LEFT JOIN main.resolution_unit_summary_versions live
+      ON live.workspace_id=?1 AND live.lang='rust' AND live.generation=?2
+     AND live.unit_key=chosen.unit_key AND live.summary_id=chosen.summary_id
+     AND live.valid_from=chosen.valid_from
+     AND live.valid_from<=?3 AND (live.valid_until IS NULL OR ?3<live.valid_until)
+    LEFT JOIN main.rust_resolution_unit_summary_versions live_rust
+      ON live_rust.workspace_id=live.workspace_id AND live_rust.lang=live.lang
+     AND live_rust.generation=live.generation AND live_rust.unit_key=live.unit_key
+     AND live_rust.profile_digest=live.profile_digest AND live_rust.valid_from=live.valid_from
+     AND live_rust.summary_id=live.summary_id
+    LEFT JOIN main.resolution_unit_summaries header ON header.summary_id=chosen.summary_id
+    LEFT JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=chosen.summary_id
+    LEFT JOIN temp.selected_rust_unverified_summaries unverified
+      ON unverified.summary_id=chosen.summary_id
+    WHERE binding.eligible=1";
 
 fn normal_availability(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<([u8; 32], RustUnitAvailability)> {
     let key = row.get(0)?;
-    let topology_state: Option<String> = row.get(1)?;
-    let topology_current: Option<bool> = row.get(2)?;
-    let summary: Option<i64> = row.get(3)?;
-    let state: Option<String> = row.get(4)?;
-    let producer: Option<[u8; 32]> = row.get(5)?;
-    let epoch_current: bool = row.get(6)?;
-    let inventory: Option<bool> = row.get(7)?;
-    let digest: Option<[u8; 32]> = row.get(8)?;
-    let crosswalk: Option<bool> = row.get(9)?;
-    let manifest_current: bool = row.get(10)?;
+    let summary: Option<i64> = row.get(1)?;
+    let state: Option<String> = row.get(2)?;
+    let identity: Option<Vec<u8>> = row.get(3)?;
+    let epoch_current: Option<bool> = row.get(4)?;
+    let epoch_row: bool = row.get(5)?;
+    let inventory: Option<bool> = row.get(6)?;
+    let digest: Option<[u8; 32]> = row.get(7)?;
+    let manifest_current: bool = row.get(8)?;
+    let attached: bool = row.get(9)?;
+    let live: bool = row.get(10)?;
+    let existing: bool = row.get(11)?;
+    if live && (summary.is_none() || state.as_deref() != Some("complete") || inventory.is_none()) {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            1,
+            rusqlite::types::Type::Integer,
+            Box::new(StoreError::corrupt(format!(
+                "live selected Rust unit {key:02x?} has an invalid summary"
+            ))),
+        ));
+    }
     let Some(inventory) = inventory else {
-        return Ok((key, RustUnitAvailability::Unpublished));
+        return Ok((
+            key,
+            if existing {
+                RustUnitAvailability::Stale
+            } else {
+                RustUnitAvailability::Unpublished
+            },
+        ));
     };
-    let availability = if summary.is_none()
-        || topology_state.as_deref() != Some("complete")
-        || state.as_deref() != Some("complete")
-        || crosswalk != Some(true)
-    {
-        RustUnitAvailability::Unpublished
-    } else if topology_current != Some(true)
-        || producer != Some(rust_unit_summary_derivation_identity())
-        || !epoch_current
-        || !manifest_current
-    {
-        RustUnitAvailability::Stale
-    } else {
-        RustUnitAvailability::Published {
-            input: digest.expect("published summary digest"),
-            complete: inventory,
-        }
-    };
+    let availability =
+        if summary.is_none() || state.as_deref() != Some("complete") || !attached || !live {
+            RustUnitAvailability::Unpublished
+        } else if identity.as_deref() != Some(rust_unit_summary_derivation_identity().as_slice())
+            || epoch_current != Some(true)
+            || !epoch_row
+            || !manifest_current
+        {
+            RustUnitAvailability::Stale
+        } else {
+            RustUnitAvailability::Published {
+                input: digest.expect("published summary digest"),
+                complete: inventory,
+            }
+        };
     Ok((key, availability))
 }
 
@@ -93,13 +101,32 @@ pub(super) fn rust_published_units_availability(
     c: &Connection,
     s: &WorkspaceSnapshotId,
 ) -> Result<Vec<([u8; 32], RustUnitAvailability)>> {
-    c.prepare_cached(NORMAL_AVAILABILITY)?
+    brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+        brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements,
+        1,
+    );
+    let mut states = c
+        .prepare_cached(NORMAL_AVAILABILITY)?
         .query_map(
             params![s.workspace_id.as_str(), s.generation.0, s.revision],
             normal_availability,
         )?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Deliberately unavailable bindings are part of the known membership only
+    // while their carrier is current. A stale or missing carrier is unknown.
+    let mut unavailable = c
+        .prepare_cached("SELECT unit_key FROM temp.selected_rust_roster_bindings WHERE eligible=0")?
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for key in unavailable.drain(..) {
+        let key: [u8; 32] = key.try_into().map_err(|key: Vec<u8>| {
+            StoreError::corrupt(format!("unit key is {} bytes", key.len()))
+        })?;
+        let state =
+            unavailable_unit_availability(c, s, &key)?.unwrap_or(RustUnitAvailability::Unpublished);
+        states.push((key, state));
+    }
+    Ok(states)
 }
 
 /// None means no selected unit, never an intentionally unavailable target.
@@ -110,35 +137,90 @@ pub fn rust_unit_availability(
 ) -> Result<Option<RustUnitAvailability>> {
     check_rust_summary_selection(c, s)?;
     super::super::require_current_generation(c, "rust", s.generation)?;
-    selected_unit_availability(c, s, unit)
+    let roster = crate::analyzer::store::rust_roster_state(c, s)?;
+    unit_availability_with_verified_roster(c, s, unit, &roster)
 }
 
-/// [`rust_unit_availability`] for a caller that already checked the selection
-/// and generation once for several units.
+pub(in crate::analyzer::store) fn unit_availability_with_verified_roster(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    unit: &[u8; 32],
+    roster: &super::super::RustRosterState,
+) -> Result<Option<RustUnitAvailability>> {
+    if *roster == super::super::RustRosterState::Unpublished {
+        // Unknown roster: every unit's membership is unknown, never absent.
+        return Ok(Some(RustUnitAvailability::Stale));
+    }
+    let eligible: Option<bool> = c
+        .prepare_cached(
+            "SELECT eligible FROM temp.selected_rust_roster_bindings WHERE unit_key=?1",
+        )?
+        .query_row([unit], |row| row.get(0))
+        .optional()?;
+    let Some(eligible) = eligible else {
+        // A key omitted by incomplete discovery may still name a real unit.
+        // This point query has no path with which to narrow the failure scope.
+        return Ok(
+            if *roster == super::super::RustRosterState::CertifiedComplete {
+                None
+            } else {
+                Some(RustUnitAvailability::Unknown)
+            },
+        );
+    };
+    if eligible {
+        let normal = c
+            .prepare_cached(&format!("{NORMAL_AVAILABILITY} AND binding.unit_key=?4"))?
+            .query_row(
+                params![
+                    s.workspace_id.as_str(),
+                    s.generation.0,
+                    s.revision,
+                    unit.as_slice()
+                ],
+                normal_availability,
+            )
+            .optional()?
+            .map(|(_, state)| state);
+        return Ok(Some(normal.unwrap_or(RustUnitAvailability::Unpublished)));
+    }
+    Ok(Some(
+        unavailable_unit_availability(c, s, unit)?.unwrap_or(RustUnitAvailability::Unpublished),
+    ))
+}
+
+// Autocommit readers can observe a new receipt between statements.
+fn batch_roster(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+) -> Result<Option<super::super::RustRosterState>> {
+    if c.is_autocommit() {
+        return Ok(None);
+    }
+    check_rust_summary_selection(c, s)?;
+    super::super::require_current_generation(c, "rust", s.generation)?;
+    Ok(Some(crate::analyzer::store::rust_roster_state(c, s)?))
+}
+
 fn selected_unit_availability(
     c: &Connection,
     s: &WorkspaceSnapshotId,
     unit: &[u8; 32],
+    roster: Option<&super::super::RustRosterState>,
 ) -> Result<Option<RustUnitAvailability>> {
-    let normal = c
-        .prepare_cached(&format!("{NORMAL_AVAILABILITY} AND cv.crate_key=?4"))?
-        .query_row(
-            params![
-                s.workspace_id.as_str(),
-                s.generation.0,
-                s.revision,
-                unit.as_slice()
-            ],
-            normal_availability,
-        )
-        .optional()?
-        .map(|(_, state)| state);
-    // A unit is either a published topology or an unavailable target, never
-    // both (the reconcile publishes them from one partition of the targets),
-    // so a topology answers without reading the carrier.
-    if let Some(state) = normal {
-        return Ok(Some(state));
+    match roster {
+        Some(roster) => unit_availability_with_verified_roster(c, s, unit, roster),
+        None => rust_unit_availability(c, s, unit),
     }
+}
+
+/// The route carrier's deliberately-unavailable target, with its existing
+/// producer, manifest and reconciliation freshness checks.
+fn unavailable_unit_availability(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    unit: &[u8; 32],
+) -> Result<Option<RustUnitAvailability>> {
     let unavailable = c.query_row(
         "SELECT p.manifest_path,u.target_name,u.declared_root,u.reason,p.output_digest,p.derivation_identity,
          EXISTS(SELECT 1 FROM workspace_file_versions f WHERE f.file_version_id=p.manifest_file_version_id AND f.workspace_id=p.workspace_id AND f.generation=p.generation AND f.rel_path=p.manifest_path AND f.valid_from<=?4 AND (f.valid_until IS NULL OR ?4<f.valid_until))
@@ -187,13 +269,20 @@ pub fn rust_file_unit_availability(
     s: &WorkspaceSnapshotId,
     path: &str,
 ) -> Result<Vec<([u8; 32], RustUnitAvailability)>> {
-    selected_files_unit_availability(c, s, &[path.to_owned()])
+    rust_file_unit_availability_with_roster(c, s, path, None)
 }
 
-#[derive(Debug, Clone)]
-pub enum RustFileUnitAvailabilityEntry {
-    Available(RustUnitAvailability),
-    MissingClaim,
+pub(in crate::analyzer::store) fn rust_file_unit_availability_with_roster(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    path: &str,
+    verified: Option<&super::super::RustRosterState>,
+) -> Result<Vec<([u8; 32], RustUnitAvailability)>> {
+    let roster = match verified {
+        Some(roster) => Some(*roster),
+        None => batch_roster(c, s)?,
+    };
+    selected_files_unit_availability(c, s, &[path.to_owned()], roster.as_ref())
 }
 
 /// Classify every direct owner and claim, including missing claims and unpublished units.
@@ -204,10 +293,23 @@ pub fn rust_file_unit_availability_all(
     s: &WorkspaceSnapshotId,
     path: &str,
 ) -> Result<Vec<([u8; 32], RustFileUnitAvailabilityEntry)>> {
-    let FileUnitKeys { keys, healthy } = direct_file_unit_keys(c, s, path)?;
+    rust_file_unit_availability_all_with_roster(c, s, path, None)
+}
+
+pub(in crate::analyzer::store) fn rust_file_unit_availability_all_with_roster(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    path: &str,
+    verified: Option<&super::super::RustRosterState>,
+) -> Result<Vec<([u8; 32], RustFileUnitAvailabilityEntry)>> {
+    let FileUnitKeys { keys, healthy } = direct_file_unit_keys(c, s, path, verified)?;
+    let roster = match verified {
+        Some(roster) => Some(*roster),
+        None => batch_roster(c, s)?,
+    };
     let mut states = Vec::new();
     for unit in keys {
-        match selected_unit_availability(c, s, &unit)? {
+        match selected_unit_availability(c, s, &unit, roster.as_ref())? {
             None => states.push((unit, RustFileUnitAvailabilityEntry::MissingClaim)),
             Some(state)
                 if healthy.contains(&unit)
@@ -227,11 +329,12 @@ fn selected_files_unit_availability(
     c: &Connection,
     s: &WorkspaceSnapshotId,
     paths: &[String],
+    roster: Option<&super::super::RustRosterState>,
 ) -> Result<Vec<([u8; 32], RustUnitAvailability)>> {
-    let FileUnitKeys { keys, healthy } = selected_files_unit_keys(c, s, paths)?;
+    let FileUnitKeys { keys, healthy } = selected_files_unit_keys(c, s, paths, roster)?;
     let mut states = Vec::new();
     for unit in keys {
-        let state = selected_unit_availability(c, s, &unit)?.ok_or_else(|| {
+        let state = selected_unit_availability(c, s, &unit, roster)?.ok_or_else(|| {
             StoreError::stale_generation(format!(
                 "selected target claim {unit:02x?} has no current unit"
             ))
@@ -266,12 +369,26 @@ pub(in crate::analyzer::store) const DIRECT_FILE_UNIT_KEYS: &str = "SELECT v.uni
      WHERE claim.rel_path=?4 AND p.workspace_id=?1 AND p.generation=?2
        AND p.valid_from<=?3 AND (p.valid_until IS NULL OR ?3<p.valid_until)";
 
+fn files_units(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    paths: &[String],
+    verified: Option<&super::super::RustRosterState>,
+) -> Result<Vec<([u8; 32], String)>> {
+    if verified.is_some() {
+        super::route_questions::rust_files_units_checked(c, paths)
+    } else {
+        super::route_questions::rust_files_units(c, s, paths)
+    }
+}
+
 fn direct_file_unit_keys(
     c: &Connection,
     s: &WorkspaceSnapshotId,
     path: &str,
+    verified: Option<&super::super::RustRosterState>,
 ) -> Result<FileUnitKeys> {
-    let healthy: BTreeSet<_> = super::route_questions::rust_files_units(c, s, &[path.to_owned()])?
+    let healthy: BTreeSet<_> = files_units(c, s, &[path.to_owned()], verified)?
         .into_iter()
         .map(|(unit, _)| unit)
         .collect();
@@ -318,8 +435,9 @@ fn selected_files_unit_keys(
     c: &Connection,
     s: &WorkspaceSnapshotId,
     paths: &[String],
+    verified: Option<&super::super::RustRosterState>,
 ) -> Result<FileUnitKeys> {
-    let memberships = super::route_questions::rust_files_units(c, s, paths)?;
+    let memberships = files_units(c, s, paths, verified)?;
     let healthy: BTreeSet<_> = memberships.iter().map(|(unit, _)| *unit).collect();
     let owned: BTreeSet<_> = memberships.iter().map(|(_, path)| path.as_str()).collect();
     let mut keys = healthy.clone();
@@ -383,8 +501,19 @@ pub fn rust_name_unit_availability(
     s: &WorkspaceSnapshotId,
     name: &str,
 ) -> Result<Vec<([u8; 32], RustUnitAvailability)>> {
-    check_rust_summary_selection(c, s)?;
-    super::super::require_current_generation(c, "rust", s.generation)?;
+    rust_name_unit_availability_with_roster(c, s, name, None)
+}
+
+pub(in crate::analyzer::store) fn rust_name_unit_availability_with_roster(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    name: &str,
+    verified: Option<&super::super::RustRosterState>,
+) -> Result<Vec<([u8; 32], RustUnitAvailability)>> {
+    if verified.is_none() {
+        check_rust_summary_selection(c, s)?;
+        super::super::require_current_generation(c, "rust", s.generation)?;
+    }
     let mut rows=c.prepare_cached("SELECT u.unit_key FROM rust_package_route_versions p JOIN rust_package_unavailable_targets u USING(route_set_id) WHERE p.workspace_id=?1 AND p.generation=?2 AND p.valid_from<=?3 AND (p.valid_until IS NULL OR ?3<p.valid_until) AND (u.target_name=?4 OR substr(?4,1,length(u.target_name)+1)=u.target_name||'.' OR EXISTS(
         SELECT 1 FROM resolution_unit_summary_dependency_names n
         JOIN resolution_unit_summary_dependencies d ON d.summary_id=n.summary_id AND d.dependency_ordinal=n.dependency_ordinal AND d.boundary='workspace'
@@ -397,10 +526,14 @@ pub fn rust_name_unit_availability(
             |r| r.get::<_, [u8; 32]>(0),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let roster = match verified {
+        Some(roster) => Some(*roster),
+        None => batch_roster(c, s)?,
+    };
     let mut states = keys
         .into_iter()
         .map(|unit| {
-            let state = selected_unit_availability(c, s, &unit)?
+            let state = selected_unit_availability(c, s, &unit, roster.as_ref())?
                 .expect("selected unavailable target has a state");
             state.require_published_or_stale(&unit)?;
             Ok((unit, state))
@@ -434,7 +567,12 @@ pub fn rust_name_unit_availability(
         .query_map(params![s.workspace_id.as_str(),s.generation.0,s.revision,names], |r| r.get::<_,String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !paths.is_empty() {
-        states.extend(selected_files_unit_availability(c, s, &paths)?);
+        states.extend(selected_files_unit_availability(
+            c,
+            s,
+            &paths,
+            roster.as_ref(),
+        )?);
     }
     Ok(states.into_iter().collect())
 }

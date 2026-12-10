@@ -54,7 +54,7 @@ pub fn visit_rust_reference_context_pages(
                 SourceOccurrenceId::new(row.get(5)?),
                 row.get::<_, Option<u32>>(6)?.map(SourceDeclarationId::new),
             )
-            .with_cfg_condition(rust_authority::decode_cfg(&row.get::<_, String>(7)?)))
+            .with_cfg_condition(rust_authority::decode_cfg(&row.get::<_, String>(7)?)?))
         },
         |_, _| {},
     )

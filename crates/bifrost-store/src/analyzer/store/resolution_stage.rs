@@ -110,6 +110,7 @@ pub(super) fn completion_from_reasons(
     }
 }
 
+pub use brokk_bifrost_resolution::operation::rust::SelectedResolutionStageOutcome;
 use rusqlite::types::Value;
 
 use rusqlite::Connection;
@@ -260,14 +261,6 @@ pub(super) fn generic_formal_defaults_schema_sql() -> &'static str {
 }
 
 pub(super) const CLEAR_REQUEST_SQL: &str = "DELETE FROM temp.selected_resolution_stage_producers; DELETE FROM temp.selected_resolution_stage_nodes; DELETE FROM temp.selected_resolution_admissions; DELETE FROM temp.selected_resolution_contexts; DELETE FROM temp.selected_resolution_stage_allocation_counters;";
-
-#[doc(hidden)]
-pub enum SelectedResolutionStageOutcome {
-    Ready,
-    Cancelled,
-    Unavailable(SelectedResolutionUnavailable),
-    Stale(SelectedResolutionStale),
-}
 
 pub(crate) use generated::SelectedIncludeBindingPair;
 
@@ -584,7 +577,7 @@ impl<'selection, 'store> SelectedResolutionStage<'selection, 'store> {
             && owner.generation.get() == host.generation()
             && owner.revision == host.revision()
             && matches!(witness.input(), ResolutionContentInput::Capsule { key, .. }
-                if key.host_content_oid == host.blob_oid());
+                if key.host_content_oid() == host.blob_oid());
         if !host_agrees {
             return Ok(SelectedResolutionStageOutcome::Unavailable(
                 SelectedResolutionUnavailable::InteriorOwnershipMismatch {
@@ -732,11 +725,11 @@ fn witness_cells(witness: &ResolutionContentWitness) -> Vec<Value> {
             checkpoint_digest,
             host_module_scope,
         } => {
-            assert_eq!(key.producer_epoch, witness.producer_epoch());
+            assert_eq!(key.producer_epoch(), witness.producer_epoch());
             cells.extend([
                 Value::Integer(1),
                 Value::Null,
-                Value::Text(key.host_content_oid.to_string()),
+                Value::Text(key.host_content_oid().to_string()),
                 Value::Integer(i64::from(key.invocation.get())),
                 Value::Text(key.definition_content_oid.to_string()),
                 Value::Integer(i64::from(key.selected_declaration.get())),

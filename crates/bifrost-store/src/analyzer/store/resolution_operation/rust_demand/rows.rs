@@ -15,6 +15,19 @@ use rusqlite::{OptionalExtension, params};
 
 pub(crate) type RowRootPlan = super::super::demand_closure::RootFrame;
 
+/// A target-free prefix with only proven sysroot boundaries already accounts
+/// for every placement: complete-empty placements need no additional reason.
+fn proven_sysroot_prefix(
+    resolved: Option<&super::super::rust_prefix::RustQualifiedPrefixResolution>,
+) -> bool {
+    resolved.is_some_and(|resolved| {
+        resolved.targets.is_empty()
+            && matches!(&resolved.completion, ResolutionCompletion::Incomplete(reasons)
+                if !reasons.is_empty() && reasons.iter().all(|reason|
+                    matches!(reason, ResolutionIncompleteReason::OpenBoundary { provenance: Some(_), .. })))
+    })
+}
+
 pub(super) struct EndpointRows<'a, 'store, 'input> {
     pub(super) ready: &'a ReadySelectedResolution<'store, 'input>,
     pub(super) base: &'a dyn BatchResolutionFragmentSource,
@@ -22,6 +35,51 @@ pub(super) struct EndpointRows<'a, 'store, 'input> {
     pub(super) session: &'a ResolutionSession,
     pub(super) topologies: &'a [i64],
     pub(super) export_topologies: &'a super::forward::RustExportTopologies,
+}
+
+/// In edition 2015 the compiler injects the selected standard crate as a
+/// crate-root binder, even when the implicit prelude is disabled. Other
+/// dependency names still require an explicit `extern crate` binder.
+pub(crate) fn relative_extern_prelude(
+    ready: &ReadySelectedResolution<'_, '_>,
+    module: &Module,
+    name: &str,
+) -> Result<brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude> {
+    use brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude;
+    let state = implicit_prelude(ready, module)?;
+    if state != RustImplicitPrelude::Enabled
+        && module.edition == "2015"
+        && module.path == "crate"
+        && matches!(name, "std" | "core")
+        && matches!(
+            (RustCrateRows { ready }).absolute_root(
+                module.crate_summary,
+                name,
+                ResolutionNamespace::Type,
+            )?,
+            super::super::rust_crate_rows::RustAbsoluteRoot::Standard(_)
+        )
+    {
+        return Ok(RustImplicitPrelude::Enabled);
+    }
+    Ok(crate::analyzer::store::rust_crates::derivation::extern_prelude_availability(state, false))
+}
+
+/// Read the implicit-prelude inputs actually used by this placement.
+pub(crate) fn implicit_prelude(
+    ready: &ReadySelectedResolution<'_, '_>,
+    module: &Module,
+) -> Result<brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude> {
+    let read = ready.recorded_read();
+    let Some(content) = read.mount_by_path(Language::Rust, &module.rel_path)? else {
+        return Ok(brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude::Unknown);
+    };
+    read.rust_implicit_prelude(
+        content,
+        module.crate_summary,
+        &module.path,
+        &module.rel_path,
+    )
 }
 
 impl<'a, 'store> EndpointRows<'a, 'store, '_> {
@@ -38,6 +96,7 @@ impl<'a, 'store> EndpointRows<'a, 'store, '_> {
         module: &Module,
         scope: ResolutionScopeId,
         name: &str,
+        reference: SemanticId,
         completion: &mut ResolutionCompletion,
     ) -> Result<StartSelection> {
         let conn = self.ready.inventory.connection();
@@ -66,8 +125,25 @@ impl<'a, 'store> EndpointRows<'a, 'store, '_> {
                 providers: Vec::new(),
             });
         }
-        let dependency = sql::selected_dependency_summaries(conn, module.crate_summary, name)?;
-        if !dependency.targets.is_empty() || !dependency.unavailable_local.is_empty() {
+        use brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude;
+        let state = relative_extern_prelude(self.ready, module, name)?;
+        if state == RustImplicitPrelude::Unknown {
+            *completion = completion.combine(&ResolutionCompletion::incomplete([
+                ResolutionIncompleteReason::UnsupportedSemantic(reference),
+            ]));
+        }
+        let dependency = if state == RustImplicitPrelude::Enabled {
+            Some(sql::selected_dependency_summaries(
+                conn,
+                module.crate_summary,
+                name,
+            )?)
+        } else {
+            None
+        };
+        if let Some(dependency) = dependency
+            && (!dependency.targets.is_empty() || !dependency.unavailable_local.is_empty())
+        {
             if !dependency.unavailable_local.is_empty() {
                 *completion = completion.combine(&sql::unavailable_local_dependency(
                     &self.ready.context_identities,
@@ -119,6 +195,7 @@ impl<'a, 'store> EndpointRows<'a, 'store, '_> {
     /// names its own crate, which this request compiles no route for, so the
     /// half has no answer here and says so. Leaving it unasked made the
     /// lookup a complete absence.
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn modules(&self, fragment: BindingFragmentId) -> Result<(Vec<Module>, ResolutionCompletion)> {
         let mount = self
             .mount_table()
@@ -137,10 +214,12 @@ impl<'a, 'store> EndpointRows<'a, 'store, '_> {
             modules.into_iter().partition(|module| module.requested);
         let completion = match (asked.is_empty(), outside.as_slice()) {
             (true, [first, ..]) => sql::placed_outside_request_crates(
+                self.ready.inventory.connection(),
+                self.ready.inventory.rust_reason_coordinates(),
                 &self.ready.context_identities,
                 &first.rel_path,
                 outside.iter().map(|module| module.crate_summary),
-            ),
+            )?,
             _ => ResolutionCompletion::Complete,
         };
         Ok((asked, completion))
@@ -180,7 +259,7 @@ impl<'a, 'store> EndpointRows<'a, 'store, '_> {
         )?;
         let completion = completion
             .combine(&binding_inventory.completion)
-            .combine(&rows.unplaced_exports_completion(&exports));
+            .combine(&rows.unplaced_exports_completion(&exports)?);
         exports.sort_unstable();
         exports.dedup();
         use super::super::demand_closure::{ExportDeclaration, export_definitions};
@@ -275,11 +354,13 @@ impl<'a, 'store> EndpointRows<'a, 'store, '_> {
                         declaration,
                         module,
                     } => sql::unstaged_macro_item(
+                        self.ready.inventory.connection(),
+                        self.ready.inventory.rust_reason_coordinates(),
                         &self.ready.context_identities,
                         &path,
                         declaration,
                         module,
-                    ),
+                    )?,
                 })
             },
         )?
@@ -407,11 +488,15 @@ pub(crate) struct RustHalfRows<'a, 'store, 'input> {
     // Import routes and the route-less root spelling both read it: an
     // undecided root selection must reach either association.
     route_coverage: std::cell::Cell<Coverage>,
+    unsupported_local_import_target: std::cell::Cell<bool>,
+    // Half-level evidence only; it must never suppress another placement.
+    unblocked_import_placement: bool,
     prefix_spelling: Option<String>,
     prefix_kind: super::super::rust_crate_context::RoutePrefixKind,
     local_type_prefix_is_decided: bool,
     prefix_source_scope: Option<ResolutionScopeId>,
     placed_topologies: Vec<i64>,
+    prelude_modules: Vec<Module>,
     prefix_has_no_placements: bool,
     fallback_name: Option<String>,
 }
@@ -510,6 +595,7 @@ impl<'a, 'store, 'input> EndpointRows<'a, 'store, 'input> {
             let generated_surface =
                 super::super::rust_crate_context::generated_surface_prefix_boundary(
                     conn,
+                    self.ready.inventory.rust_reason_coordinates(),
                     &self.ready.context_identities,
                     &modules,
                     prefix_mount,
@@ -525,6 +611,19 @@ impl<'a, 'store, 'input> EndpointRows<'a, 'store, 'input> {
             .iter()
             .map(|module| module.crate_summary)
             .collect::<Vec<_>>();
+        let prelude_modules = modules
+            .iter()
+            .filter(|module| {
+                source.is_import
+                    || lexical.node_is_scope_head_in(
+                        scope_ordinals,
+                        source.scope,
+                        module.fragment,
+                        module.scope,
+                    )
+            })
+            .cloned()
+            .collect();
         let route_coverage = if external_route_obligations_represented(&pending_completion)
             && modules
                 .iter()
@@ -549,11 +648,14 @@ impl<'a, 'store, 'input> EndpointRows<'a, 'store, 'input> {
             external_root_bindings,
             external_type_import_scopes,
             route_coverage: std::cell::Cell::new(route_coverage),
+            unsupported_local_import_target: std::cell::Cell::new(false),
+            unblocked_import_placement: false,
             prefix_spelling,
             prefix_kind,
             local_type_prefix_is_decided,
             prefix_source_scope,
             placed_topologies,
+            prelude_modules,
             prefix_has_no_placements: false,
             fallback_name: None,
         })
@@ -583,6 +685,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
         self.source_completion.clone()
     }
     fn placement(&self, module: &Module, tag: ClosureTag) -> Option<PlacementFacts<Self::Target>> {
+        self.unsupported_local_import_target.set(false);
         if !self.source.is_import
             && !self.lexical.node_is_scope_head_in(
                 self.scope_ordinals,
@@ -723,6 +826,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             route,
             terminal: self.source.demand.spelling(),
             demand_namespace: self.source.demand.namespace(),
+            boundary_semantic: Some(self.source.token),
         }
     }
     fn route_target(
@@ -824,6 +928,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             module,
             scope,
             name,
+            self.source.token,
             &mut facts.completion,
         )?))
     }
@@ -867,9 +972,11 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
                     self.known_prefix = true;
                     facts.completion = facts.completion.combine(
                         &super::super::rust_crate_context::macro_gated_route_boundary(
+                            conn,
+                            self.rows.ready.inventory.rust_reason_coordinates(),
                             &self.rows.ready.context_identities,
                             &details,
-                        ),
+                        )?,
                     );
                 } else if module.unmounted {
                     let details =
@@ -908,13 +1015,14 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
         facts: &mut PlacementFacts<Self::Target>,
     ) -> Result<Option<bool>> {
         if self.resolved.is_some() || !self.source.is_import {
+            self.unblocked_import_placement = true;
             return Ok(Some(true));
         }
         let lexical = self.lexical;
         let scope_ordinals = self.scope_ordinals;
         let source_scope = self.source.scope;
         let fragment = module.fragment;
-        (RustCrateRows {
+        let result = (RustCrateRows {
             ready: self.rows.ready,
         })
         .resolve_import_half_targets(
@@ -923,13 +1031,22 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             self.source.is_wildcard_precedence,
             &self.source.demand,
             &self.source.route,
+            self.source.anchor,
             |raw| lexical.node_is_scope_head_in(scope_ordinals, source_scope, fragment, raw),
             &mut facts.targets,
             &mut facts.completion,
             Some(&mut self.external_type_import_scopes),
             Some(&mut self.import_root_name),
             self.rows.cancellation,
-        )
+        )?;
+        Ok(result.map(|result| {
+            self.unsupported_local_import_target
+                .set(result.unsupported_local_target);
+            if result.active {
+                self.unblocked_import_placement |= !result.unsupported_local_target;
+            }
+            result.active
+        }))
     }
     fn canonical_targets(
         &self,
@@ -981,6 +1098,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
         facts: &PlacementFacts<Self::Target>,
     ) -> Vec<PlacementStart<Self::Member>> {
         if facts.targets.is_empty()
+            && !self.unsupported_local_import_target.get()
             && self.source.prefix.is_none()
             && !(self.source.is_import && self.source.route.is_empty())
             && self.lexical.node_is_scope_head_in(
@@ -1038,6 +1156,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
                 module.crate_summary,
                 &module.path,
                 module.selected_blob,
+                module.blob,
                 scope.get(),
                 "type",
                 name,
@@ -1116,6 +1235,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
         facts: &mut PlacementFacts<Self::Target>,
     ) -> Result<Option<StartSelection>> {
         if !(facts.targets.is_empty()
+            && !self.unsupported_local_import_target.get()
             && self.source.prefix.is_none()
             && self.source.anchor == ResolutionRootImportAnchor::Lexical)
         {
@@ -1131,9 +1251,13 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             .flatten()
             .filter(|(fragment, _)| *fragment == module.fragment)
             .map_or(module.scope, |(_, owner_scope)| owner_scope);
-        let selected =
-            self.rows
-                .route_starts(module, start_scope, root.spelling(), &mut facts.completion)?;
+        let selected = self.rows.route_starts(
+            module,
+            start_scope,
+            root.spelling(),
+            self.source.token,
+            &mut facts.completion,
+        )?;
         Ok(Some(selected))
     }
     fn lexical_starts(
@@ -1276,14 +1400,18 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
                 ResolutionIncompleteReason::OpenBoundary {
                     semantic,
                     status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                    provenance: None,
                 }
             }));
         }
         Ok(inventory.combine(&unmounted))
     }
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn empty_placement(
         &mut self,
+        module: &Module,
         facts: &PlacementFacts<Self::Target>,
+        placement_reached: bool,
         observation: &mut HalfObservation,
     ) -> Result<()> {
         if !external_route_obligations_represented(&facts.completion) {
@@ -1301,6 +1429,108 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             }
         }
         observation.completion = observation.completion.combine(&facts.completion);
+        if !self.source.is_import
+            && self.source.prefix.is_none()
+            && self.source.anchor != ResolutionRootImportAnchor::Absolute
+            && !placement_reached
+            && facts.members.is_empty()
+            && let Some(root) = self.source.route.first()
+            && !sql::is_module_anchor(root.spelling())
+        {
+            use brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude;
+            use brokk_bifrost_store_api::resolution::{
+                RustOpenBoundaryKind, RustOpenBoundaryProvenance, RustStandardCrate,
+            };
+            let state = relative_extern_prelude(self.rows.ready, module, root.spelling())?;
+            let rows = RustCrateRows {
+                ready: self.rows.ready,
+            };
+            let bindings = rows.crate_external_bindings(
+                module,
+                module.crate_summary,
+                &module.path,
+                self.source.demand.namespace(),
+                root.spelling(),
+            )?;
+            if bindings.is_empty() {
+                match state {
+                    RustImplicitPrelude::Unknown => {
+                        observation.completion =
+                            observation
+                                .completion
+                                .combine(&ResolutionCompletion::incomplete([
+                                    ResolutionIncompleteReason::UnsupportedSemantic(
+                                        self.source.token,
+                                    ),
+                                ]))
+                    }
+                    RustImplicitPrelude::Disabled => {}
+                    RustImplicitPrelude::Enabled => {
+                        let (root_decision, extern_prelude_closed) = rows
+                            .absolute_root_with_context(
+                                module.crate_summary,
+                                root.spelling(),
+                                ResolutionNamespace::Type,
+                            )?;
+                        let provenance = match &root_decision {
+                            super::super::rust_crate_rows::RustAbsoluteRoot::Standard(path)
+                                if !self.known_prefix
+                                    && !self.local_type_prefix_is_decided
+                                    && extern_prelude_closed
+                                    && !self.source.rust_lexically_shadowable =>
+                            {
+                                match path.first().map(String::as_str) {
+                                    Some("std") => Some(RustStandardCrate::Std),
+                                    Some("core") => Some(RustStandardCrate::Core),
+                                    Some("alloc") => Some(RustStandardCrate::Alloc),
+                                    _ => None,
+                                }
+                                .map(|krate| {
+                                    RustOpenBoundaryProvenance {
+                                        kind: RustOpenBoundaryKind::ExternPrelude,
+                                        krate,
+                                    }
+                                })
+                            }
+                            _ => None,
+                        };
+                        if let Some(provenance) = provenance {
+                            observation.completion = observation.completion.combine(&ResolutionCompletion::incomplete([
+                                ResolutionIncompleteReason::OpenBoundary { semantic: self.source.token,
+                                    status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed, provenance: Some(provenance) },
+                            ]));
+                        }
+                    }
+                }
+            }
+        }
+        if !self.source.is_import
+            && self.source.prefix.is_none()
+            && self.source.route.is_empty()
+            && facts.members.is_empty()
+            && (self.source.demand.namespace() == ResolutionNamespace::Macro
+                || sql::prelude_boundary(
+                    self.rows.ready.inventory.connection(),
+                    &self.rows.ready.context_identities,
+                    module.crate_summary,
+                    &self.source.demand,
+                )?
+                .is_some())
+        {
+            use brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude;
+            let state = implicit_prelude(self.rows.ready, module)?;
+            let disabled_macro = state == RustImplicitPrelude::Disabled
+                && self.source.demand.namespace() == ResolutionNamespace::Macro;
+            let unknown_prelude = state == RustImplicitPrelude::Unknown;
+            if disabled_macro || unknown_prelude {
+                observation.completion =
+                    observation
+                        .completion
+                        .combine(&ResolutionCompletion::incomplete([
+                            ResolutionIncompleteReason::UnsupportedSemantic(self.source.token),
+                        ]));
+            }
+        }
         Ok(())
     }
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -1370,10 +1600,9 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
                 {
                     let mut digest = CanonicalHasher::new(b"bifrost-rust-dropped-dev-edge:v1");
                     digest.field("detail", detail.as_bytes());
-                    let reason = self.rows.ready.context_identities.named_semantic(
+                    let reason = self.rows.ready.context_identities.named_unaudited_semantic(
                         digest.finish(),
-                        "DevDependencyCycleEdgeDropped",
-                        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+                        brokk_bifrost_store_api::resolution::FrozenLabel::DevDependencyCycleEdgeDropped,
                         &detail,
                     );
                     return Ok(Some(HalfBoundary {
@@ -1426,6 +1655,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             _ => false,
         };
         let accepts_external_root = !observation.answered_placements.is_empty()
+            && (!self.source.is_import || self.unblocked_import_placement)
             && !observation.route_reached_a_target
             && !self.root_names_a_workspace_crate;
         let accepts_external_prefix = !self.known_prefix
@@ -1445,7 +1675,24 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
                         })
                 }
             };
-        if external_root {
+        let can_associate_external = if external_root
+            && self.source.anchor != ResolutionRootImportAnchor::Absolute
+            && !self.source.is_import
+            && self.source.prefix.is_none()
+            && self.external_root_bindings.is_empty()
+        {
+            let mut available = false;
+            for module in &self.prelude_modules {
+                if let Some(name) = root_name {
+                    available |= relative_extern_prelude(self.rows.ready, module, name)?
+                        == brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude::Enabled;
+                }
+            }
+            available
+        } else {
+            true
+        };
+        if external_root && can_associate_external {
             if self.source.is_import && !self.external_type_import_scopes.is_empty() {
                 let mut import_paths = Vec::new();
                 let mut coverage = self.route_coverage.get();
@@ -1528,18 +1775,20 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
                     },
                 );
             }
-            if self.external_root_bindings.is_empty() {
-                self.external_root_bindings.push(self.source.token);
+            if !(self.source.prefix.is_some() && proven_sysroot_prefix(self.resolved.as_ref())) {
+                if self.external_root_bindings.is_empty() {
+                    self.external_root_bindings.push(self.source.token);
+                }
+                pending_completion = pending_completion.combine(&ResolutionCompletion::incomplete(
+                    self.external_root_bindings.iter().copied().map(|semantic| {
+                        ResolutionIncompleteReason::OpenBoundary {
+                            semantic,
+                            status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                            provenance: None,
+                        }
+                    }),
+                ));
             }
-            pending_completion = pending_completion.combine(&ResolutionCompletion::incomplete(
-                self.external_root_bindings.iter().copied().map(|semantic| {
-                    ResolutionIncompleteReason::OpenBoundary {
-                        semantic,
-                        status:
-                            crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
-                    }
-                }),
-            ));
         } else if accepts_external_root
             && accepts_external_prefix
             && !self.source.is_import
@@ -1566,29 +1815,52 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             && route.is_empty()
             && !external_root
         {
-            for &crate_summary in &self.placed_topologies {
-                if let Some(boundary) = sql::prelude_boundary(
+            use brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude;
+            use brokk_bifrost_store_api::resolution::{
+                RustOpenBoundaryKind, RustOpenBoundaryProvenance,
+            };
+            let mut first_boundary = None;
+            let mut same_enabled_crate = !self.source.rust_lexically_shadowable;
+            for module in &self.prelude_modules {
+                if implicit_prelude(self.rows.ready, module)? != RustImplicitPrelude::Enabled {
+                    same_enabled_crate = false;
+                    continue;
+                }
+                let Some((boundary, krate, extern_prelude_closed)) = sql::prelude_boundary(
                     conn,
                     &self.rows.ready.context_identities,
-                    crate_summary,
+                    module.crate_summary,
                     demand,
-                )? {
-                    associations.push(
-                        super::super::demand_closure::ContextAssociation::PreludeReference {
-                            reference: self.source.token,
-                            boundary,
-                        },
-                    );
-                    pending_completion = pending_completion.combine(
-                                &ResolutionCompletion::incomplete([
-                                    ResolutionIncompleteReason::OpenBoundary {
-                                        semantic: boundary,
-                                        status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
-                                    },
-                                ]),
-                            );
-                    break;
+                )?
+                else {
+                    same_enabled_crate = false;
+                    continue;
+                };
+                same_enabled_crate &= extern_prelude_closed;
+                if let Some((_, first_krate)) = first_boundary {
+                    same_enabled_crate &= first_krate == krate;
+                } else {
+                    first_boundary = Some((boundary, krate));
                 }
+            }
+            if let Some((boundary, krate)) = first_boundary {
+                associations.push(
+                    super::super::demand_closure::ContextAssociation::PreludeReference {
+                        reference: self.source.token,
+                        boundary,
+                    },
+                );
+                pending_completion = pending_completion.combine(&ResolutionCompletion::incomplete(
+                    [ResolutionIncompleteReason::OpenBoundary {
+                        semantic: boundary,
+                        status:
+                            crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                        provenance: same_enabled_crate.then_some(RustOpenBoundaryProvenance {
+                            kind: RustOpenBoundaryKind::StdPrelude,
+                            krate,
+                        }),
+                    }],
+                ));
             }
         }
         // A boundary is the answer to this question. When the claim
@@ -1601,15 +1873,18 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
         // `unresolvable_import_boundary`. The coarse reason is
         // discharged here, beside the claim, so no consumer has to
         // match reason kinds against semantics.
-        let claimed_boundary =
-            pending_completion.contains_reason(ResolutionIncompleteReason::OpenBoundary {
-                semantic: self.source.token,
-                status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
-            });
+        let claimed_boundary = matches!(&pending_completion,
+            ResolutionCompletion::Incomplete(reasons) if reasons.iter().any(|reason|
+                matches!(reason, ResolutionIncompleteReason::OpenBoundary {
+                    semantic,
+                    status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                    ..
+                } if *semantic == self.source.token)));
         if let Some(prefix) = self.source.prefix
             && !self.known_prefix
             && !claimed_boundary
             && !type_prefix
+            && !proven_sysroot_prefix(self.resolved.as_ref())
         {
             let rel_path = self
                 .rows

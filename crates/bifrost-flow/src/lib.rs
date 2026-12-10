@@ -5,20 +5,23 @@
 #![allow(clippy::mutable_key_type)]
 
 #[cfg(test)]
-use brokk_bifrost_tools as _;
+use brokk_bifrost_language_registry as _;
 use std::sync::Arc;
 
 pub use brokk_bifrost_analysis::analyzer;
 pub use brokk_bifrost_analysis::path_utils;
 pub use brokk_bifrost_core::{cancellation, hash, text_utils};
 
+pub use brokk_bifrost_flow_lib::flow_state;
+pub use brokk_bifrost_flow_lib::lockset;
+pub use brokk_bifrost_flow_lib::scalar_state;
+
 pub mod composition;
 pub mod dataflow;
 pub mod detached_task;
-pub mod flow_state;
+mod engine_impl;
 pub mod model_attribution;
 mod ordering;
-pub mod scalar_state;
 mod semantic_summary;
 pub mod taint;
 pub mod type_flow;
@@ -45,19 +48,19 @@ pub use semantic_summary::{
 /// The keys inside both caches bind exact semantic content, so this state can
 /// survive replacement of an analyzer generation without serving stale data.
 #[derive(Debug, Clone)]
-pub struct FlowWorkspaceState {
+pub struct FlowWorkspaceStateImpl {
     value_flow: value_flow::ValueFlowCache,
     semantic_summaries: Arc<dataflow::ProductionSemanticSummaryStorage>,
-    type_flow_summaries: type_flow::TypeFlowSummaryPartitions,
+    type_flow_summaries: type_flow::summary::TypeFlowSummaryPartitions,
     typestate_summaries: Arc<typestate::ProductionTypestateSummaryStorage>,
 }
 
-impl Default for FlowWorkspaceState {
+impl Default for FlowWorkspaceStateImpl {
     fn default() -> Self {
         let semantic_summaries = Arc::new(dataflow::ProductionSemanticSummaryStorage::default());
         Self {
             value_flow: value_flow::ValueFlowCache::default(),
-            type_flow_summaries: type_flow::TypeFlowSummaryPartitions::default(),
+            type_flow_summaries: type_flow::summary::TypeFlowSummaryPartitions::default(),
             typestate_summaries: Arc::new(
                 typestate::ProductionTypestateSummaryStorage::with_shared_semantic_summaries(
                     typestate::TypestateSummaryRepositoryLimits::default(),
@@ -69,7 +72,7 @@ impl Default for FlowWorkspaceState {
     }
 }
 
-impl FlowWorkspaceState {
+impl FlowWorkspaceStateImpl {
     pub fn new() -> Self {
         Self::default()
     }
@@ -82,12 +85,16 @@ impl FlowWorkspaceState {
         &self,
         workspace: &analyzer::WorkspaceAnalyzer,
     ) -> Arc<typestate::ProductionTypestateSummaryRepository> {
-        Arc::new(self.typestate_summaries.reader(
-            analyzer::workspace_authority::workspace_memo_attribution(workspace),
-        ))
+        Arc::new(
+            brokk_bifrost_flow_lib::engine::ProductionTypestateSummaryRepository::from_backend(
+                Arc::new(self.typestate_summaries.reader(
+                    analyzer::workspace_authority::workspace_memo_attribution(workspace),
+                )),
+            ),
+        )
     }
 
-    pub fn type_flow_summaries(&self) -> type_flow::TypeFlowSummaryPartitions {
+    pub fn type_flow_summaries(&self) -> type_flow::summary::TypeFlowSummaryPartitions {
         self.type_flow_summaries.clone()
     }
 
@@ -95,16 +102,20 @@ impl FlowWorkspaceState {
         &self,
         workspace: &analyzer::WorkspaceAnalyzer,
     ) -> Arc<dataflow::ProductionSemanticSummaryRepository> {
-        Arc::new(self.semantic_summaries.reader(
-            analyzer::workspace_authority::workspace_memo_attribution(workspace),
-        ))
+        Arc::new(
+            brokk_bifrost_flow_lib::engine::SemanticSummaryRepository::from_backend(Arc::new(
+                self.semantic_summaries.reader(
+                    analyzer::workspace_authority::workspace_memo_attribution(workspace),
+                ),
+            )),
+        )
     }
 
     /// Observe the state reachable from this workspace owner for an explicit
     /// test-support census. This method is passive: it does not settle cache
     /// maintenance or alter retention. Allocation pins live only until the
     /// caller finishes this census.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn retention_census_for_test(
         &self,
@@ -117,4 +128,21 @@ impl FlowWorkspaceState {
         self.typestate_summaries
             .retention_census_for_test(census, "flow.typestate");
     }
+}
+
+pub use brokk_bifrost_flow_lib::engine::FlowWorkspaceState;
+
+/// Observe a workspace's retained caches without changing cache maintenance.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn flow_workspace_retention_census_for_test(
+    state: &FlowWorkspaceState,
+    census: &mut brokk_bifrost_core::retention_census::RetentionCensus<'_>,
+) {
+    state
+        .backend()
+        .as_any()
+        .downcast_ref::<FlowWorkspaceStateImpl>()
+        .expect("FlowEngine handle must come from FlowEngineImpl")
+        .retention_census_for_test(census);
 }

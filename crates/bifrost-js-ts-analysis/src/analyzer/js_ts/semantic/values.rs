@@ -1,6 +1,24 @@
 use crate::analyzer::js_ts::semantic::syntax::*;
+use brokk_bifrost_core::analyzer::tree_walk::try_walk_named_tree_preorder_with_parent;
 
 use crate::analyzer::js_ts::semantic::*;
+
+const JAVASCRIPT_BOOLEAN_OPERATOR_RESULT: &str = "javascript.boolean_operator_result";
+const TYPESCRIPT_BOOLEAN_OPERATOR_RESULT: &str = "typescript.boolean_operator_result";
+
+/// The answer [`LoweringContext::lexical_value_at`] gives for one lexical
+/// use. The two non-resolved outcomes separate a binding that exists but has
+/// no lowered value (its gap is already recorded) from a name with no binding
+/// at all (only the caller knows how to account for it).
+pub(in crate::analyzer::js_ts::semantic) enum LexicalValue {
+    /// The use resolves to a value and the flow kind that reaches it.
+    Resolved(ValueId, ValueFlowKind),
+    /// The name is a parameter shadowed by an unlowered lexical binding;
+    /// `lexical_value_at` already recorded the gap for it.
+    Unlowered,
+    /// No local, parameter or captured binding holds a value for this use.
+    Absent,
+}
 
 impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     pub(in crate::analyzer::js_ts::semantic) fn emit_capture_inputs(
@@ -10,6 +28,25 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         spec: &ProcedureSpec<'tree>,
         capture_binding_expected: bool,
     ) -> Result<(), TsLoweringError> {
+        if spec.lexical_parent.is_none()
+            && (spec.writes_module_binding || spec.escaped_unresolved_reference)
+        {
+            let detail = if spec.writes_module_binding {
+                "procedure writes module-scope bindings; module memory is not modeled"
+            } else {
+                "escaped identifier may hide a module-scope binding"
+            };
+            self.session.add_gap_with_impacts(
+                builder,
+                entry,
+                SemanticGapSubject::Procedure,
+                SemanticCapability::StaticMemory,
+                SemanticGapImpacts::single(SemanticGapImpact::HeapRead)
+                    .with(SemanticGapImpact::HeapWrite),
+                SemanticGapKind::Unsupported,
+                detail,
+            )?;
+        }
         let Some(lexical_parent) = spec.lexical_parent else {
             return Ok(());
         };
@@ -76,18 +113,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.captured_bindings.insert(capture.binding, value);
         }
         for capture in &spec.omitted_captures {
-            // A captured reference can also be a call callee. Classify it by
-            // its structural role before caching it so call lowering reuses a
-            // Callable row rather than a Local row.
-            let value = self.expression_value(
+            let metadata = self.value_mapping(builder, capture.reference)?;
+            let value = self.session.add_value_with_metadata(
                 builder,
-                capture.reference,
-                if is_call_callee(capture.reference) {
-                    SemanticValueKind::Callable
-                } else {
-                    SemanticValueKind::Local
-                },
+                metadata,
+                SemanticValueKind::Local,
             )?;
+            self.omitted_capture_inputs.insert(capture.binding, value);
             self.add_gap(
                 builder,
                 entry,
@@ -95,6 +127,30 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 SemanticCapability::Captures,
                 SemanticGapKind::Unsupported,
                 "closure capture is mutable, relayed, ambiguous, or not initialized before callable creation",
+            )?;
+        }
+        // A namespace import is the one module binding with a real static load
+        // today: its read is lowered by `emit_namespace_import_load` and needs
+        // no gap. Any other module-scope reference has no producer, and module
+        // writes are unmodeled, so the whole procedure gets one explicit
+        // StaticMemory gap. The gap is procedure-scoped rather than attached to
+        // one value: assignment lowering emits no store or flow for a module
+        // target, so a value-scoped gap on that target cannot be reached from
+        // the assigned value or from later reads. #17244
+        if spec
+            .module_references
+            .iter()
+            .any(|reference| !self.reads_namespace_import(reference.reference))
+        {
+            self.session.add_gap_with_impacts(
+                builder,
+                entry,
+                SemanticGapSubject::Procedure,
+                SemanticCapability::StaticMemory,
+                SemanticGapImpacts::single(SemanticGapImpact::HeapRead)
+                    .with(SemanticGapImpact::HeapWrite),
+                SemanticGapKind::Unsupported,
+                "procedure reads or writes module-scope bindings; module memory is not modeled",
             )?;
         }
         Ok(())
@@ -105,23 +161,43 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         builder: &mut ProcedureCfgBuilder,
         entry: ProgramPointId,
         body: Node<'tree>,
-    ) -> Result<(), TsLoweringError> {
+    ) -> Result<Vec<(ValueId, ValueId)>, TsLoweringError> {
         let mut hoisted = Vec::new();
-        try_walk_named_tree_preorder(body, true, |node| {
+        let body_functions: HashSet<_> = named_children(body)
+            .into_iter()
+            .filter(|node| {
+                matches!(
+                    node.kind(),
+                    "function_declaration" | "generator_function_declaration"
+                )
+            })
+            .filter_map(|node| node.child_by_field_name("name"))
+            .filter_map(|name| node_text(self.prepared.source(), name))
+            .filter_map(decoded_identifier)
+            .collect();
+        try_walk_named_tree_preorder_with_parent(body, true, |node, parent| {
             if self.session.cancellation().is_cancelled() {
                 return Err(TsLoweringError::Cancelled(Box::new(
                     builder.prospective_work(),
                 )));
             }
-            if is_js_ts_nested_execution_boundary(node, body) {
+            if is_js_ts_nested_execution_boundary_with_parent(node, body, || parent.get()) {
                 return Ok(WalkControl::SkipChildren);
             }
             let binding_pattern = if node.kind() == "variable_declarator" {
                 node.child_by_field_name("name")
-            } else if node.kind() == "array_pattern"
-                && node.parent().is_some_and(|parent| {
-                    simple_for_of_binding(parent).is_some_and(|left| left.id() == node.id())
+            } else if is_js_ts_binding_name_kind(node.kind())
+                && parent.get().is_some_and(|parent| {
+                    parent.kind() == "for_in_statement"
+                        && parent.child_by_field_name("left") == Some(node)
+                        && ["var", "let", "const"]
+                            .into_iter()
+                            .any(|kind| has_child_kind(parent, kind))
                 })
+                || node.kind() == "array_pattern"
+                    && parent.get().is_some_and(|parent| {
+                        simple_for_of_binding(parent).is_some_and(|left| left.id() == node.id())
+                    })
             {
                 Some(node)
             } else {
@@ -130,8 +206,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             if let Some(name) = binding_pattern
                 && js_ts_local_scope(node).is_some()
             {
-                let names = if name.kind() == "identifier" {
+                let names = if is_js_ts_binding_name_kind(name.kind()) {
                     vec![name]
+                } else if node.kind() == "variable_declarator"
+                    && matches!(name.kind(), "array_pattern" | "object_pattern")
+                {
+                    // Every identifier a destructuring declarator binds,
+                    // including nested, rest, default, and shorthand binders.
+                    pattern_binder_identifiers(name)
                 } else if name.kind() == "array_pattern"
                     && name.parent().is_some_and(|for_node| {
                         simple_for_of_binding(for_node).is_some_and(|left| left.id() == name.id())
@@ -139,13 +221,24 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 {
                     pattern_binder_identifiers(name)
                         .into_iter()
-                        .filter(|binder| binder.kind() == "identifier")
+                        .filter(|binder| is_js_ts_binding_name_kind(binder.kind()))
                         .collect()
                 } else {
                     Vec::new()
                 };
                 for name in names {
                     let Some(text) = node_text(self.prepared.source(), name) else {
+                        continue;
+                    };
+                    let Some(key) = decoded_identifier(text) else {
+                        self.add_gap(
+                            builder,
+                            entry,
+                            SemanticGapSubject::Procedure,
+                            SemanticCapability::LocalFlow,
+                            SemanticGapKind::Unknown,
+                            "undecodable local binding",
+                        )?;
                         continue;
                     };
                     let scope = self
@@ -156,7 +249,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                                 "local binding `{text}` has no lexical environment"
                             ))
                         })?;
-                    if self.locals.get(text).is_some_and(|bindings| {
+                    if self.locals.get(key.as_ref()).is_some_and(|bindings| {
                         bindings.iter().any(|binding| binding.scope == scope)
                     }) {
                         continue;
@@ -181,40 +274,58 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             ))
                         })?;
                     self.locals
-                        .entry(text.into())
+                        .entry(key.clone().into_owned().into_boxed_str())
                         .or_default()
                         .push(LocalBinding {
                             binding,
                             scope,
                             value,
                         });
-                    // Function-scoped `var` exists as undefined before the
-                    // body runs. Module bindings need separate global rules.
-                    if node.kind() == "variable_declarator"
+                    // A function-scoped var redeclaring a formal starts with
+                    // the argument value; other vars start as undefined.
+                    if (node.kind() == "variable_declarator"
                         && node
                             .parent()
                             .is_some_and(|parent| parent.kind() == "variable_declaration")
+                        || (node.kind() == "array_pattern"
+                            || is_js_ts_binding_name_kind(node.kind()))
+                            && node
+                                .parent()
+                                .is_some_and(|parent| has_child_kind(parent, "var")))
                         && body.kind() != "program"
                     {
-                        hoisted.push(value);
+                        let parameter = (!body_functions.contains(key.as_ref()))
+                            .then(|| self.parameters.get(key.as_ref()).copied())
+                            .flatten();
+                        hoisted.push((value, parameter));
                     }
                 }
             }
             Ok(WalkControl::Continue)
         })?;
+        let mut copies = Vec::new();
         if !hoisted.is_empty() {
-            let undefined = self.value(
-                builder,
-                entry,
-                SemanticValueKind::LanguageDefined("js.undefined".into()),
-            )?;
-            for target in hoisted {
+            let undefined = if hoisted.iter().any(|(_, parameter)| parameter.is_none()) {
+                Some(self.value(
+                    builder,
+                    entry,
+                    SemanticValueKind::LanguageDefined("js.undefined".into()),
+                )?)
+            } else {
+                None
+            };
+            for (target, parameter) in hoisted {
+                if let Some(parameter) = parameter {
+                    copies.push((target, parameter));
+                    continue;
+                }
+                let source = undefined.expect("non-parameter var has an undefined value");
                 self.append_effect(
                     builder,
                     entry,
                     SemanticEffect::Assignment {
                         target,
-                        value: undefined,
+                        value: source,
                     },
                 )?;
                 self.append_effect(
@@ -222,13 +333,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     entry,
                     SemanticEffect::ValueFlow {
                         kind: ValueFlowKind::Local,
-                        source: undefined,
+                        source,
                         target,
                     },
                 )?;
             }
         }
-        Ok(())
+        Ok(copies)
     }
 
     /// Identify locals that hold a proven allocation for their whole extent,
@@ -276,26 +387,32 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         bindings.dedup_by_key(|(_, _, value)| *value);
         let root = self.prepared.tree().root_node();
         for (name, byte, value) in bindings {
-            let nested = self
+            let nested = !self
                 .lexical_bindings
-                .binding_write_sites_at(&name, byte)
-                .into_iter()
-                .any(|site| {
-                    let Some(mut node) = root.descendant_for_byte_range(site, site + name.len())
-                    else {
-                        return false;
-                    };
-                    while node.id() != body.id() {
-                        if is_js_ts_nested_execution_boundary(node, body) {
-                            return true;
-                        }
-                        let Some(parent) = node.parent() else {
+                .binding_write_sites_complete_at(&name, byte)
+                || self
+                    .lexical_bindings
+                    .binding_write_sites_at(&name, byte)
+                    .into_iter()
+                    .any(|site| {
+                        // Write spelling may have a different length from the queried name.
+                        let Some(mut node) = root.descendant_for_byte_range(site, site) else {
                             return false;
                         };
-                        node = parent;
-                    }
-                    false
-                });
+                        while node.id() != body.id() {
+                            let parent = std::cell::OnceCell::new();
+                            if is_js_ts_nested_execution_boundary_with_parent(node, body, || {
+                                *parent.get_or_init(|| node.parent())
+                            }) {
+                                return true;
+                            }
+                            let Some(parent) = *parent.get_or_init(|| node.parent()) else {
+                                return false;
+                            };
+                            node = parent;
+                        }
+                        false
+                    });
             if nested {
                 self.session.add_gap_with_impacts_and_discharge(
                     builder,
@@ -327,13 +444,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let mut candidates: HashMap<ValueId, Candidate> = HashMap::default();
         let mut field_locators: HashMap<ValueId, HashMap<Box<str>, SemanticLocator>> =
             HashMap::default();
-        try_walk_named_tree_preorder(body, true, |node| {
+        try_walk_named_tree_preorder_with_parent(body, true, |node, parent| {
             if self.session.cancellation().is_cancelled() {
                 return Err(TsLoweringError::Cancelled(Box::new(
                     builder.prospective_work(),
                 )));
             }
-            if is_js_ts_nested_execution_boundary(node, body) {
+            if is_js_ts_nested_execution_boundary_with_parent(node, body, || parent.get()) {
                 return Ok(WalkControl::SkipChildren);
             }
             if node.kind() == "variable_declarator"
@@ -346,7 +463,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 && let Some(text) = node_text(source, name)
                 && let Some(value) = self.local_at(text, name.start_byte())
                 && let Some(declaration_parent) =
-                    node.parent().and_then(|declaration| declaration.parent())
+                    parent.get().and_then(|declaration| declaration.parent())
             {
                 candidates.entry(value).or_insert(Candidate {
                     root: value,
@@ -355,7 +472,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 });
                 let fields = field_locators.entry(value).or_default();
                 for member in named_children(initializer) {
-                    let Some(key) = member.child_by_field_name("key") else {
+                    let Some(key) = (if member.kind() == "shorthand_property_identifier" {
+                        Some(member)
+                    } else {
+                        member.child_by_field_name("key")
+                    }) else {
                         continue;
                     };
                     let Some(field) = stable_member_key(source, key) else {
@@ -376,13 +497,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // aliases iteratively so a chain can retain the same allocation root,
         // while keeping the declaration point of each alias for dominance.
         let mut aliases = Vec::new();
-        try_walk_named_tree_preorder(body, true, |node| {
+        try_walk_named_tree_preorder_with_parent(body, true, |node, parent| {
             if self.session.cancellation().is_cancelled() {
                 return Err(TsLoweringError::Cancelled(Box::new(
                     builder.prospective_work(),
                 )));
             }
-            if is_js_ts_nested_execution_boundary(node, body) {
+            if is_js_ts_nested_execution_boundary_with_parent(node, body, || parent.get()) {
                 return Ok(WalkControl::SkipChildren);
             }
             let (target, value) = match node.kind() {
@@ -409,7 +530,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 aliases.push((
                     target_value,
                     value_value,
-                    node.parent()
+                    parent
+                        .get()
                         .and_then(|parent| parent.parent())
                         .unwrap_or(node)
                         .id(),
@@ -447,7 +569,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let mut invalid_roots = HashSet::default();
         let mut escapes: HashMap<ValueId, usize> = HashMap::default();
         let mut boundary_ends: Vec<usize> = Vec::new();
-        try_walk_named_tree_preorder(body, true, |node| {
+        try_walk_named_tree_preorder_with_parent(body, true, |node, parent| {
             if self.session.cancellation().is_cancelled() {
                 return Err(TsLoweringError::Cancelled(Box::new(
                     builder.prospective_work(),
@@ -460,15 +582,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 boundary_ends.pop();
             }
             let inside_nested = !boundary_ends.is_empty();
-            if is_js_ts_nested_execution_boundary(node, body) {
+            if is_js_ts_nested_execution_boundary_with_parent(node, body, || parent.get()) {
                 boundary_ends.push(node.end_byte());
             }
+            // A lexically bound `undefined` is a local read like any other
+            // name (#17176); `local_at` ignores the unbound global. The
+            // TypeScript type `undefined` is a `literal_type` child and names
+            // no value binding.
             if !matches!(
                 node.kind(),
                 "identifier"
+                    | "undefined"
                     | "shorthand_property_identifier"
                     | "shorthand_property_identifier_pattern"
-            ) {
+            ) || is_type_only_undefined(node)
+            {
                 return Ok(WalkControl::Continue);
             }
             let Some(text) = node_text(source, node) else {
@@ -574,13 +702,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let mut candidates: HashMap<ValueId, Candidate> = HashMap::default();
         let mut element_fields: HashMap<ValueId, HashMap<u64, HashMap<Box<str>, SemanticLocator>>> =
             HashMap::default();
-        try_walk_named_tree_preorder(body, true, |node| {
+        try_walk_named_tree_preorder_with_parent(body, true, |node, parent| {
             if self.session.cancellation().is_cancelled() {
                 return Err(TsLoweringError::Cancelled(Box::new(
                     builder.prospective_work(),
                 )));
             }
-            if is_js_ts_nested_execution_boundary(node, body) {
+            if is_js_ts_nested_execution_boundary_with_parent(node, body, || parent.get()) {
                 return Ok(WalkControl::SkipChildren);
             }
             if node.kind() == "variable_declarator"
@@ -591,7 +719,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 && let Some(text) = node_text(source, name)
                 && let Some(value) = self.local_at(text, name.start_byte())
                 && let Some(declaration_parent) =
-                    node.parent().and_then(|declaration| declaration.parent())
+                    parent.get().and_then(|declaration| declaration.parent())
             {
                 candidates.entry(value).or_insert(Candidate {
                     root: value,
@@ -612,13 +740,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // rebind an already-live local. Assignment aliases are deliberately
         // excluded, because they can execute after an earlier access.
         let mut aliases = Vec::new();
-        try_walk_named_tree_preorder(body, true, |node| {
+        try_walk_named_tree_preorder_with_parent(body, true, |node, parent| {
             if self.session.cancellation().is_cancelled() {
                 return Err(TsLoweringError::Cancelled(Box::new(
                     builder.prospective_work(),
                 )));
             }
-            if is_js_ts_nested_execution_boundary(node, body) {
+            if is_js_ts_nested_execution_boundary_with_parent(node, body, || parent.get()) {
                 return Ok(WalkControl::SkipChildren);
             }
             if node.kind() == "variable_declarator"
@@ -638,7 +766,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 aliases.push((
                     target_value,
                     value_value,
-                    node.parent()
+                    parent
+                        .get()
                         .and_then(|parent| parent.parent())
                         .unwrap_or(node)
                         .id(),
@@ -675,7 +804,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let mut invalid_element_indices: HashMap<ValueId, HashSet<u64>> = HashMap::default();
         let mut escapes: HashMap<ValueId, usize> = HashMap::default();
         let mut boundary_ends = Vec::new();
-        try_walk_named_tree_preorder(body, true, |node| {
+        try_walk_named_tree_preorder_with_parent(body, true, |node, parent| {
             if self.session.cancellation().is_cancelled() {
                 return Err(TsLoweringError::Cancelled(Box::new(
                     builder.prospective_work(),
@@ -688,15 +817,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 boundary_ends.pop();
             }
             let inside_nested = !boundary_ends.is_empty();
-            if is_js_ts_nested_execution_boundary(node, body) {
+            if is_js_ts_nested_execution_boundary_with_parent(node, body, || parent.get()) {
                 boundary_ends.push(node.end_byte());
             }
+            // A lexically bound `undefined` is a local read like any other
+            // name (#17176); `local_at` ignores the unbound global. The
+            // TypeScript type `undefined` is a `literal_type` child and names
+            // no value binding.
             if !matches!(
                 node.kind(),
                 "identifier"
+                    | "undefined"
                     | "shorthand_property_identifier"
                     | "shorthand_property_identifier_pattern"
-            ) {
+            ) || is_type_only_undefined(node)
+            {
                 return Ok(WalkControl::Continue);
             }
             let Some(text) = node_text(source, node) else {
@@ -718,7 +853,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             // invalidates only that element's literal field map. The array's
             // own constant-index proof remains valid for other elements.
             if let Some(index) = element_index
-                && let Some(subscript) = node.parent()
+                && let Some(subscript) = parent.get()
                 && !direct_array_element_member_use(subscript)
             {
                 invalid_element_indices
@@ -1150,9 +1285,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         name: &str,
         byte: usize,
     ) -> Option<&LocalBinding> {
+        if decoded_identifier(name).is_none()
+            || self
+                .lexical_bindings
+                .may_have_undecodable_binding_at(name, byte)
+        {
+            return None;
+        }
         let scope = self.lexical_bindings.binding_scope_at(name, byte)?;
+        let key = decoded_identifier(name)?;
         self.locals
-            .get(name)?
+            .get(key.as_ref())?
             .iter()
             .find(|binding| binding.scope == scope)
     }
@@ -1167,6 +1310,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .find(|local| local.binding == *binding)
             .map(|local| local.value)
             .or_else(|| self.captured_bindings.get(binding).copied())
+            .or_else(|| {
+                // The inventory admits a parameter capture only for a simple
+                // formal of this procedure, which owns its name here.
+                let name = self
+                    .prepared
+                    .source()
+                    .get(binding.start_byte..binding.end_byte)?;
+                self.parameters
+                    .get(decoded_identifier(name)?.as_ref())
+                    .copied()
+            })
     }
 
     fn captured_binding_at(&self, name: &str, byte: usize) -> Option<ValueId> {
@@ -1178,6 +1332,88 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .flatten()
     }
 
+    /// Resolve a use through its active lexical binding, never by spelling alone.
+    pub(in crate::analyzer::js_ts::semantic) fn lexical_value_at(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        name: &str,
+        byte: usize,
+    ) -> Result<LexicalValue, TsLoweringError> {
+        if self
+            .lexical_bindings
+            .may_have_undecodable_binding_at(name, byte)
+        {
+            self.add_gap(
+                builder,
+                point,
+                SemanticGapSubject::Point,
+                SemanticCapability::LocalFlow,
+                SemanticGapKind::Unknown,
+                "undecodable lexical binding or reference",
+            )?;
+            return Ok(LexicalValue::Unlowered);
+        }
+        let Some(key) = decoded_identifier(name) else {
+            self.add_gap(
+                builder,
+                point,
+                SemanticGapSubject::Point,
+                SemanticCapability::LocalFlow,
+                SemanticGapKind::Unknown,
+                "undecodable lexical identifier spelling",
+            )?;
+            return Ok(LexicalValue::Unlowered);
+        };
+        if let Some(value) = self.local_at(name, byte) {
+            return Ok(LexicalValue::Resolved(value, ValueFlowKind::Local));
+        }
+        let ranges = self
+            .lexical_bindings
+            .binding_identifier_ranges_at(name, byte);
+        if !ranges.is_empty()
+            && self.formal_range.is_some_and(|(start, end)| {
+                ranges
+                    .iter()
+                    .any(|range| start <= range.start_byte && range.end_byte <= end)
+            })
+            && let Some(value) = self.parameters.get(key.as_ref()).copied()
+        {
+            let kind = if self.formal_binders.contains(&value) {
+                ValueFlowKind::Local
+            } else {
+                ValueFlowKind::Parameter
+            };
+            return Ok(LexicalValue::Resolved(value, kind));
+        }
+        if let Some(value) = self.captured_binding_at(name, byte) {
+            return Ok(LexicalValue::Resolved(value, ValueFlowKind::Local));
+        }
+        if self.parameters.contains_key(key.as_ref())
+            && self.lexical_bindings.binding_scope_at(name, byte).is_some()
+            && !self.lexical_bindings.is_program_binding_at(
+                name,
+                byte,
+                self.prepared.tree().root_node(),
+            )
+            && !matches!(
+                self.imports.binding_at(name, byte),
+                brokk_bifrost_js_ts::syntax::JsTsImportBindingResolution::Exact(_)
+            )
+        {
+            self.add_gap(
+                builder,
+                point,
+                SemanticGapSubject::Point,
+                SemanticCapability::LocalFlow,
+                SemanticGapKind::Unknown,
+                &format!("unlowered lexical binding `{name}` has no local value"),
+            )?;
+            return Ok(LexicalValue::Unlowered);
+        }
+        Ok(LexicalValue::Absent)
+    }
+
     pub(in crate::analyzer::js_ts::semantic) fn emit_procedure_inputs(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -1185,6 +1421,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         spec: &ProcedureSpec<'tree>,
     ) -> Result<(), TsLoweringError> {
         let callable = spec.callable;
+        self.formal_range = callable
+            .child_by_field_name("parameters")
+            .or_else(|| callable.child_by_field_name("parameter"))
+            .map(|node| (node.start_byte(), node.end_byte()));
         if self.session.cancellation().is_cancelled() {
             return Err(TsLoweringError::Cancelled(Box::new(
                 builder.prospective_work(),
@@ -1220,6 +1460,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         };
         let mut ordinal = 0_u32;
         for (slot, node) in parameter_slots {
+            if self.session.cancellation().is_cancelled() {
+                return Err(TsLoweringError::Cancelled(Box::new(
+                    builder.prospective_work(),
+                )));
+            }
             let metadata = if self.prepared.dialect().language() == Language::TypeScript {
                 self.parameter_mapping(builder, node)?
             } else {
@@ -1249,8 +1494,87 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         passing_mode,
                     },
                 )?;
-                for name in slot.names {
-                    self.parameters.insert(name.into_boxed_str(), parameter);
+                let pattern = match node.kind() {
+                    "required_parameter" | "optional_parameter" => {
+                        node.child_by_field_name("pattern")
+                    }
+                    "assignment_pattern" => node.child_by_field_name("left"),
+                    _ => Some(node),
+                }
+                .filter(|pattern| matches!(pattern.kind(), "object_pattern" | "array_pattern"));
+                if let Some(pattern) = pattern.filter(|_| slot.variadic.is_none()) {
+                    self.formal_patterns
+                        .insert(node.id(), (pattern, Some(parameter)));
+                    for name in pattern_binder_identifiers(pattern) {
+                        let Some(text) = node_text(self.prepared.source(), name) else {
+                            continue;
+                        };
+                        let Some(key) = decoded_identifier(text) else {
+                            self.add_gap(
+                                builder,
+                                entry,
+                                SemanticGapSubject::Procedure,
+                                SemanticCapability::ParameterFlow,
+                                SemanticGapKind::Unknown,
+                                "undecodable formal binding",
+                            )?;
+                            continue;
+                        };
+                        let scope = self
+                            .lexical_bindings
+                            .binding_scope_for_binder(name)
+                            .ok_or_else(|| {
+                                TsLoweringError::Invalid(format!(
+                                    "formal binding `{text}` has no lexical environment"
+                                ))
+                            })?;
+                        let binding = self
+                            .lexical_bindings
+                            .binding_identifier_ranges_for_binder(text, name)
+                            .into_iter()
+                            .find(|range| {
+                                range.start_byte == name.start_byte()
+                                    && range.end_byte == name.end_byte()
+                            })
+                            .ok_or_else(|| {
+                                TsLoweringError::Invalid(format!(
+                                    "formal binding `{text}` has no declaration identity"
+                                ))
+                            })?;
+                        let metadata = self.value_mapping(builder, name)?;
+                        let binder = self.session.add_value_with_metadata(
+                            builder,
+                            metadata,
+                            SemanticValueKind::Local,
+                        )?;
+                        self.locals
+                            .entry(key.clone().into_owned().into_boxed_str())
+                            .or_default()
+                            .push(LocalBinding {
+                                binding,
+                                scope,
+                                value: binder,
+                            });
+                        self.formal_binders.insert(binder);
+                        self.parameters
+                            .insert(key.into_owned().into_boxed_str(), binder);
+                    }
+                } else {
+                    for name in slot.names {
+                        if let Some(key) = decoded_identifier(&name) {
+                            self.parameters
+                                .insert(key.into_owned().into_boxed_str(), parameter);
+                        } else {
+                            self.add_gap(
+                                builder,
+                                entry,
+                                SemanticGapSubject::Procedure,
+                                SemanticCapability::ParameterFlow,
+                                SemanticGapKind::Unknown,
+                                "undecodable formal binding",
+                            )?;
+                        }
+                    }
                 }
                 ordinal = ordinal
                     .checked_add(1)
@@ -1281,6 +1605,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         if let Some(value) = self.expression_values.get(&node.id()) {
             return Ok(*value);
         }
+        let kind = if super::control::js_ts_operator_result_is_data_free(node) {
+            let name = match self.prepared.dialect().language() {
+                Language::JavaScript => JAVASCRIPT_BOOLEAN_OPERATOR_RESULT,
+                Language::TypeScript => TYPESCRIPT_BOOLEAN_OPERATOR_RESULT,
+                _ => unreachable!("JS/TS lowering requires a JavaScript or TypeScript dialect"),
+            };
+            SemanticValueKind::LanguageDefined(name.into())
+        } else {
+            kind
+        };
         let metadata = self.value_mapping(builder, node)?;
         let value = self.session.insert_cached_value_with_metadata(
             builder,
@@ -1292,6 +1626,22 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Ok(value)
     }
 
+    /// Whether `node` is an `undefined` token that names a lexically bound
+    /// `undefined` binding (a formal, local or catch parameter spelled
+    /// `undefined`, #17176) rather than the unwritable global constant.
+    pub(in crate::analyzer::js_ts::semantic) fn is_bound_undefined(
+        &self,
+        node: Node<'tree>,
+    ) -> bool {
+        is_js_ts_binding_name_kind(node.kind())
+            && node_text(self.prepared.source(), node)
+                .and_then(decoded_identifier)
+                .is_some_and(|name| name == "undefined")
+            && self
+                .lexical_bindings
+                .is_bound_at("undefined", node.start_byte())
+    }
+
     /// The value of one expression node, minted with the kind its syntax
     /// fixes. Every lowering path that reaches the node agrees on that kind.
     pub(in crate::analyzer::js_ts::semantic) fn node_value(
@@ -1300,6 +1650,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         node: Node<'tree>,
     ) -> Result<ValueId, TsLoweringError> {
         let kind = expression_value_kind(self.prepared.source(), node);
+        // A lexically bound `undefined` denotes that binding's current value,
+        // not the global constant.
+        let kind = if self.is_bound_undefined(node) {
+            SemanticValueKind::Temporary
+        } else if is_unbound_global_undefined(self.prepared.source(), node, self.lexical_bindings) {
+            SemanticValueKind::Constant
+        } else {
+            kind
+        };
         self.expression_value(builder, node, kind)
     }
 
@@ -1338,27 +1697,79 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     self.receiver
                         .map(|source| (source, ValueFlowKind::Receiver))
                 })
-        } else if node.kind() == "identifier" {
-            let name = node_text(self.prepared.source(), node);
-            name.and_then(|name| {
-                self.local_at(name, node.start_byte())
-                    .map(|source| (source, ValueFlowKind::Local))
-                    .or_else(|| {
-                        self.parameters
-                            .get(name)
-                            .copied()
-                            .map(|source| (source, ValueFlowKind::Parameter))
-                    })
-                    .or_else(|| {
-                        self.captured_binding_at(name, node.start_byte())
-                            .map(|source| (source, ValueFlowKind::Local))
-                    })
-            })
+        } else if is_js_ts_binding_name_kind(node.kind())
+            || node.kind() == "shorthand_property_identifier"
+        {
+            if let Some(name) = node_text(self.prepared.source(), node) {
+                match self.lexical_value_at(builder, point, name, node.start_byte())? {
+                    LexicalValue::Resolved(value, kind) => Some((value, kind)),
+                    LexicalValue::Unlowered | LexicalValue::Absent => None,
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
-        if source.is_none() && node.kind() == "identifier" {
-            return self.emit_namespace_import_load(builder, node, point, target);
+        let escaped_unknown = self.parentless
+            && inventory::has_unindexed_identifier_escape(self.prepared.source(), node);
+        if escaped_unknown
+            || (self.module_body
+                && source.is_none()
+                && matches!(node.kind(), "identifier" | "shorthand_property_identifier")
+                && !self.reads_namespace_import(node)
+                && !self.is_exact_module_call_read(node))
+            || (self.module_read_occurrences.contains(&node.id())
+                && !self.reads_namespace_import(node)
+                && !self.is_exact_module_call_read(node))
+        {
+            self.session.add_gap_with_impacts_and_discharge(
+                builder,
+                point,
+                SemanticGapSubject::Value(target),
+                SemanticCapability::LocalFlow,
+                SemanticGapImpacts::NONE,
+                SemanticGapKind::Unsupported,
+                brokk_bifrost_analysis::analyzer::semantic::SemanticGapDischarge::DataDependency,
+                "module binding read has no modeled value",
+            )?;
+        }
+        if source.is_none()
+            && (matches!(node.kind(), "identifier" | "shorthand_property_identifier")
+                || self.is_bound_undefined(node))
+        {
+            if self.exact_namespace_import_binding(node).is_some() {
+                return self.emit_namespace_import_load(builder, node, point, target);
+            }
+            // Redeclarations of one `var` return several declaration ranges for
+            // the same variable; one flow and one gap per read are enough.
+            let omitted_input = node_text(self.prepared.source(), node).and_then(|name| {
+                self.lexical_bindings
+                    .binding_identifier_ranges_at(name, node.start_byte())
+                    .into_iter()
+                    .find_map(|binding| self.omitted_capture_inputs.get(&binding).copied())
+            });
+            if let Some(input) = omitted_input {
+                let metadata = self.session.add_node_mapping(builder, node)?;
+                self.session.append_effect_with_metadata(
+                    builder,
+                    point,
+                    metadata,
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Local,
+                        source: input,
+                        target,
+                    },
+                )?;
+                self.add_gap(
+                    builder,
+                    point,
+                    SemanticGapSubject::Value(target),
+                    SemanticCapability::Captures,
+                    SemanticGapKind::Unsupported,
+                    "closure capture is mutable, relayed, ambiguous, or not initialized before callable creation",
+                )?;
+            }
         }
         if let Some((source, kind)) = source
             && source != target
@@ -1383,6 +1794,273 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Ok(())
     }
 
+    /// Only the specific use for which the resolver has a callable/import
+    /// proof is exempt. A first-class use remains a value read.
+    pub(super) fn is_exact_module_call_read(&self, node: Node<'tree>) -> bool {
+        // Escaped names, direct eval and with may write a module binding
+        // without a reassignment the lexical index can recognize.
+        if self.module_binding_is_unstable {
+            return false;
+        }
+        let source = self.prepared.source();
+        let root = self.prepared.tree().root_node();
+        let Some(name) = node_text(source, node) else {
+            return false;
+        };
+        if (is_call_callee(node)
+            && node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "new_expression"))
+            || crate::analyzer::usages::get_definition::js_ts::wrapped_call_callee(node).is_some()
+        {
+            let ranges = self
+                .lexical_bindings
+                .binding_identifier_ranges_at(name, node.start_byte());
+            let exact = ranges.len() == 1
+                && self
+                    .lexical_bindings
+                    .is_program_binding_at(name, node.start_byte(), root)
+                && !self
+                    .lexical_bindings
+                    .is_program_binding_reassigned(name, root);
+            // These bindings have the declared or imported callable value. The
+            // call resolver separately reports an unresolved target.
+            if exact
+                && let Some(binder) =
+                    root.named_descendant_for_byte_range(ranges[0].start_byte, ranges[0].end_byte)
+                && binder.parent().is_some_and(|parent| {
+                    matches!(
+                        parent.kind(),
+                        "function_declaration"
+                            | "generator_function_declaration"
+                            | "class_declaration"
+                    ) && parent
+                        .child_by_field_name("name")
+                        .is_some_and(|name| name.id() == binder.id())
+                })
+            {
+                return true;
+            }
+            if exact
+                && matches!(self.imports.binding_at(name, node.start_byte()),
+                brokk_bifrost_js_ts::syntax::JsTsImportBindingResolution::Exact(binding)
+                    if binding.is_static && matches!(binding.binding.kind,
+                        brokk_bifrost_core::analyzer::usages::model::ImportKind::Named | brokk_bifrost_core::analyzer::usages::model::ImportKind::Default))
+            {
+                return true;
+            }
+            let site =
+                brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite {
+                    path: String::new(),
+                    text: name.to_owned(),
+                    range: brokk_bifrost_core::analyzer::usages::reference_site::node_range(node),
+                    focus_start_byte: node.start_byte(),
+                    focus_end_byte: node.end_byte(),
+                };
+            return self.exact_import_origin_is_unshadowed(node)
+                && crate::analyzer::usages::get_definition::js_ts::exact_direct_named_import_call_with_index(
+                    source,
+                    self.prepared.tree(),
+                    &site,
+                    self.imports,
+                    self.lexical_bindings,
+                )
+                .is_some();
+        }
+        let Some(mut chain) = node
+            .parent()
+            .filter(|parent| matches!(parent.kind(), "member_expression" | "subscript_expression"))
+        else {
+            return false;
+        };
+        while let Some(parent) = chain.parent().filter(|parent| {
+            matches!(parent.kind(), "member_expression" | "subscript_expression")
+                && parent
+                    .child_by_field_name("object")
+                    .is_some_and(|object| object.id() == chain.id())
+        }) {
+            chain = parent;
+        }
+        if !chain.parent().is_some_and(|parent| {
+            parent.kind() == "call_expression"
+                && parent
+                    .child_by_field_name("function")
+                    .is_some_and(|function| function.id() == chain.id())
+        }) {
+            return false;
+        }
+        // The declared/imported receiver value is known at this use. The call
+        // resolver separately accounts for whether its member target is known.
+        if chain.kind() != "member_expression"
+            || chain
+                .child_by_field_name("object")
+                .is_none_or(|object| object.id() != node.id())
+            || chain
+                .child_by_field_name("property")
+                .is_none_or(|property| property.kind() != "property_identifier")
+        {
+            return false;
+        }
+        let ranges = self
+            .lexical_bindings
+            .binding_identifier_ranges_at(name, node.start_byte());
+        if ranges.len() != 1
+            || !self
+                .lexical_bindings
+                .is_program_binding_at(name, node.start_byte(), root)
+            || self
+                .lexical_bindings
+                .is_program_binding_reassigned(name, root)
+            || self.unsafe_receiver_bindings.contains(&ranges[0])
+            || self.unsafe_receiver_names.contains(name)
+        {
+            return false;
+        }
+        if let Some(binder) =
+            root.named_descendant_for_byte_range(ranges[0].start_byte, ranges[0].end_byte)
+            && binder.parent().is_some_and(|parent| {
+                matches!(
+                    parent.kind(),
+                    "function_declaration" | "generator_function_declaration" | "class_declaration"
+                ) && parent
+                    .child_by_field_name("name")
+                    .is_some_and(|declared| declared.id() == binder.id())
+            })
+        {
+            return true;
+        }
+        if matches!(self.imports.binding_at(name, node.start_byte()),
+            brokk_bifrost_js_ts::syntax::JsTsImportBindingResolution::Exact(binding)
+                if binding.is_static && binding.binding.kind == brokk_bifrost_core::analyzer::usages::model::ImportKind::Named)
+        {
+            return true;
+        }
+        let brokk_bifrost_js_ts::access_chain::JsTsImportedMemberChainResolution::Exact(chain) =
+            brokk_bifrost_js_ts::access_chain::resolve_import_member_chain(chain, source)
+        else {
+            return false;
+        };
+        if chain.root.id() != node.id() {
+            return false;
+        }
+        if !self.exact_import_origin_is_unshadowed(node) {
+            return false;
+        }
+        let Some(binding) = brokk_bifrost_js_ts::syntax::exact_import_event_at(
+            self.prepared.tree().root_node(),
+            self.prepared.source(),
+            self.imports,
+            node,
+        ) else {
+            return false;
+        };
+        // The mutation scan covers namespace, default and CommonJS receivers,
+        // but not named imports used as objects.
+        if !matches!(
+            binding.binding.kind,
+            brokk_bifrost_core::analyzer::usages::model::ImportKind::Namespace
+                | brokk_bifrost_core::analyzer::usages::model::ImportKind::Default
+                | brokk_bifrost_core::analyzer::usages::model::ImportKind::CommonJsRequire
+        ) {
+            return false;
+        }
+        let Some(member) = chain.members.first() else {
+            return false;
+        };
+        let Some(module) =
+            brokk_bifrost_js_ts::imports::js_ts_module_identity(&binding.binding.module_specifier)
+        else {
+            return false;
+        };
+        self.module_member_writes
+            .writes(
+                root,
+                source,
+                module.specifier,
+                self.lexical_bindings,
+                self.imports,
+            )
+            .mutation_at(&member.name, root, node.start_byte())
+            .is_none()
+    }
+
+    fn exact_import_origin_is_unshadowed(&self, node: Node<'tree>) -> bool {
+        let Some(binding) = brokk_bifrost_js_ts::syntax::exact_import_event_at(
+            self.prepared.tree().root_node(),
+            self.prepared.source(),
+            self.imports,
+            node,
+        ) else {
+            return false;
+        };
+        if binding.is_static {
+            return !self.require_unbound_write
+                || !brokk_bifrost_js_ts::syntax::is_import_require_event(
+                    self.prepared.tree().root_node(),
+                    binding,
+                );
+        }
+        let Some(range) = binding.provenance.initializer_range else {
+            return false;
+        };
+        let Some(initializer) = self
+            .prepared
+            .tree()
+            .root_node()
+            .named_descendant_for_byte_range(range.start_byte, range.end_byte)
+        else {
+            return false;
+        };
+        if brokk_bifrost_js_ts::imports::require_call_module_specifier(
+            initializer,
+            self.prepared.source(),
+        )
+        .is_none()
+        {
+            return false;
+        }
+        let Some(callee) = initializer.child_by_field_name("function") else {
+            return false;
+        };
+        !self.require_unbound_write
+            && !self
+                .lexical_bindings
+                .is_bound_at("require", callee.start_byte())
+            && brokk_bifrost_js_ts::syntax::exact_commonjs_import_event(
+                self.prepared.tree().root_node(),
+                self.prepared.source(),
+                self.lexical_bindings,
+                binding,
+                node,
+            )
+    }
+
+    /// Whether `node` reads an exact static namespace import binding.
+    ///
+    /// Such a read is the one module-scope binding with a real producer
+    /// (`emit_namespace_import_load`), so a module read of it needs no
+    /// StaticMemory gap. Any shadowed, reassigned, ambiguous or unresolved name
+    /// answers false and keeps its ordinary lowering. #17244
+    fn reads_namespace_import(&self, node: Node<'tree>) -> bool {
+        !self.has_escaped_identifier && self.exact_namespace_import_binding(node).is_some()
+    }
+
+    fn exact_namespace_import_binding(
+        &self,
+        node: Node<'tree>,
+    ) -> Option<&brokk_bifrost_js_ts::syntax::JsTsImportBinding> {
+        let name = node_text(self.prepared.source(), node)?;
+        let brokk_bifrost_js_ts::syntax::JsTsImportBindingResolution::Exact(binding) =
+            self.imports.binding_at(name, node.start_byte())
+        else {
+            return None;
+        };
+        (binding.is_static
+            && binding.binding.kind
+                == brokk_bifrost_core::analyzer::usages::model::ImportKind::Namespace)
+            .then_some(binding)
+    }
+
     /// Load the module namespace object when the identifier `node` reads a
     /// namespace import binding (`import * as ns`).
     ///
@@ -1398,20 +2076,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         point: ProgramPointId,
         target: ValueId,
     ) -> Result<(), TsLoweringError> {
-        let Some(name) = node_text(self.prepared.source(), node) else {
+        let Some(binding) = self.exact_namespace_import_binding(node) else {
             return Ok(());
         };
-        let brokk_bifrost_js_ts::syntax::JsTsImportBindingResolution::Exact(binding) =
-            self.imports.binding_at(name, node.start_byte())
-        else {
-            return Ok(());
-        };
-        if !binding.is_static
-            || binding.binding.kind
-                != brokk_bifrost_core::analyzer::usages::model::ImportKind::Namespace
-        {
-            return Ok(());
-        }
         let declaration = binding.provenance.declaration_range;
         let location = if let Some(location) = self.namespace_import_locations.get(&declaration) {
             *location
@@ -1776,6 +2443,10 @@ pub(in crate::analyzer::js_ts::semantic) fn stable_member_key(
     node: Node<'_>,
 ) -> Option<Box<str>> {
     match node.kind() {
+        "shorthand_property_identifier" => {
+            let text = node_text(source, node)?;
+            Some(format!("property_identifier:{text}").into_boxed_str())
+        }
         "property_identifier" | "private_property_identifier" => {
             let text = node_text(source, node)?;
             Some(format!("{}:{text}", node.kind()).into_boxed_str())

@@ -79,18 +79,30 @@ impl CSharpAnalyzer {
             .memo_caches
             .direct_ancestors
             .read(&memo_attribution(self), |cache, capture| {
-                Ok::<_, std::convert::Infallible>(cache.get(code_unit).unwrap_or_else(|| {
-                    let entry = Arc::new(capture.build_weighted(|| {
-                        let mut ancestors = logical_direct_ancestors(self, token, code_unit, false);
-                        classify_unindexed_clauses(self, token, &mut ancestors);
-                        let bytes = super::cache::estimate_direct_ancestors(&ancestors) as usize;
-                        (Arc::new(ancestors), bytes)
-                    }));
-                    if cache_fill.is_complete() {
-                        cache.insert(code_unit.clone(), Arc::clone(&entry));
-                    }
-                    entry
-                }))
+                Ok::<_, std::convert::Infallible>(
+                    brokk_bifrost_analysis::analyzer::common::BudgetedReplayingCache::get_entry(
+                        cache, code_unit,
+                    )
+                    .unwrap_or_else(|| {
+                        let entry = capture.build_weighted(|| {
+                            let mut ancestors =
+                                logical_direct_ancestors(self, token, code_unit, false);
+                            classify_unindexed_clauses(self, token, &mut ancestors);
+                            let bytes =
+                                super::cache::estimate_direct_ancestors(&ancestors) as usize;
+                            (Arc::new(ancestors), bytes)
+                        });
+                        if cache_fill.is_complete() {
+                            self.memo_caches.direct_ancestors.retain_entry(
+                                cache,
+                                code_unit.clone(),
+                                entry,
+                            )
+                        } else {
+                            Arc::new(entry)
+                        }
+                    }),
+                )
             })
             .expect("ancestor memo build is infallible");
         ancestors.hierarchy_answer()
@@ -230,7 +242,7 @@ impl CSharpAnalyzer {
                     &services,
                     &cancellation,
                 ) {
-                    Ok(SelectedResolutionOperationOpenOutcome::Ready(operation)) => Some(operation),
+                    Ok(SelectedOperationOpenOutcome::Ready(operation)) => Some(operation),
                     Ok(_) => None,
                     Err(error) => {
                         self.inner.record_query_failure(error);
@@ -242,6 +254,8 @@ impl CSharpAnalyzer {
             let Some(operation) = (*operation).as_ref() else {
                 return stopped();
             };
+            let operation: &dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperation<'_> =
+                &**operation;
             let resolve = || -> brokk_bifrost_analysis::analyzer::store::Result<HierarchyAnswer> {
                 if cancellation.is_cancelled() {
                     return Ok(stopped());

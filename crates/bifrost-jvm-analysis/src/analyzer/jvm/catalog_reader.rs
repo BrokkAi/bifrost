@@ -2,7 +2,8 @@
 use brokk_bifrost_analysis::analyzer::store::jvm_external_publication::jvm_external_provider_id;
 #[cfg(test)]
 use brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogRowReaderStoreExt;
-use brokk_bifrost_semantic::analyzer::semantic_model::dependency::JvmDependencyGap;
+use brokk_bifrost_analysis::analyzer::store_jvm_python_api::AnalyzerStoreJvmPythonApi;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGap;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -42,6 +43,10 @@ use brokk_bifrost_analysis::analyzer::store::active_models::{
     CatalogShardDatabase, PublicationDiagnostics, ResolvedActiveSemanticModels,
 };
 
+/// Why a request that pinned a listing naming a vanished build manifest reads
+/// no JVM catalog. Names `update_paths`, the only call that refreshes it.
+const STALE_MEMBERSHIP_REASON: &str = "JVM catalog stale: the resident listing names a build manifest that is gone or unreadable; update_paths and retry";
+
 pub struct JvmSelectionAuthority {
     pub config: brokk_bifrost_core::analyzer::config::JvmAnalyzerConfig,
     pub project: Arc<dyn Project>,
@@ -69,10 +74,20 @@ impl ExternalSelectionAuthority for JvmSelectionAuthority {
                 .iter()
                 .any(|candidate| candidate == question)
         );
+        // The request pinned one generation's listing when it opened; a
+        // request that pinned none (a watcher maintains the listing, or the
+        // generation's last update failed) walks, as does every project the
+        // scope declines (see `manifest_scope_from`).
+        let listing = request
+            .manual_listing()
+            .map_or(super::dependency_discovery::ListingSource::Walk, |pair| {
+                super::dependency_discovery::ListingSource::Retained(pair)
+            });
         request.external_selection(self.project.as_ref(), question.digest, || {
-            super::verified_selection::verify_selection_with(
+            super::verified_selection::verify_selection_from(
                 &self.config,
                 self.project.as_ref(),
+                &listing,
                 &self.digests,
                 &self.verifications,
                 question,
@@ -121,7 +136,10 @@ impl ExternalSelectionAuthority for JvmSelectionAuthority {
             ExternalSelectionQuestionKind::Dependencies => {
                 super::verified_selection::dependencies_answer_under_basis(
                     &self.config,
-                    self.project.root(),
+                    brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(
+                        self.project.as_ref(),
+                    )?,
+                    super::external::JvmRepositoryBase::for_project(self.project.as_ref()),
                     question,
                     basis,
                 )
@@ -131,6 +149,78 @@ impl ExternalSelectionAuthority for JvmSelectionAuthority {
             }
         }
     }
+}
+
+/// Read the JDK answer already pinned to this request; do not discover a
+/// home or treat a release version as an artifact identity.
+pub(crate) fn unique_default_jdk_identity(
+    authority: &JvmSelectionAuthority,
+    cancellation: &CancellationToken,
+) -> Option<super::external::SelectedJdkIdentity> {
+    if !authority
+        .config
+        .standard_library_discovery
+        .source_toolchains
+        .is_empty()
+    {
+        return None;
+    }
+    // The default has one canonical home and no source bindings. A release
+    // changed since publication cannot match the pinned publication's records.
+    let answer = selected_jdk_answer(authority, cancellation)?;
+    certified_default_jdk_identity(&answer)
+}
+
+fn selected_jdk_answer(
+    authority: &JvmSelectionAuthority,
+    cancellation: &CancellationToken,
+) -> Option<Arc<VerifiedSelection>> {
+    let request = brokk_bifrost_analysis::analyzer::i_analyzer::current_outer_request()?;
+    let question = authority
+        .questions()
+        .into_iter()
+        .find(|q| q.kind == ExternalSelectionQuestionKind::Jdk)?;
+    authority
+        .answer(
+            &request,
+            &question,
+            &SelectionRetry::default(),
+            cancellation,
+        )
+        .ok()
+}
+
+pub(super) fn certified_default_jdk_identity(
+    answer: &VerifiedSelection,
+) -> Option<super::external::SelectedJdkIdentity> {
+    if !answer.certified || !answer.complete || !answer.verified {
+        return None;
+    }
+    answer
+        .records
+        .downcast_ref::<SelectedJdk>()?
+        .unique_identity()
+}
+
+static READER_CONFINEMENT_MINTER: std::sync::OnceLock<
+    brokk_bifrost_resolution::model_catalog::JvmReaderConfinementMinter,
+> = std::sync::OnceLock::new();
+
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_jvm_receive_reader_confinement_minter_v1(
+    minter: brokk_bifrost_resolution::model_catalog::JvmReaderConfinementMinter,
+) {
+    READER_CONFINEMENT_MINTER.get_or_init(|| minter);
+}
+
+fn reader_confinement_minter() -> brokk_bifrost_resolution::model_catalog::JvmReaderConfinementMinter
+{
+    if READER_CONFINEMENT_MINTER.get().is_none() {
+        brokk_bifrost_resolution::model_catalog::deliver_jvm_reader_confinement_minter();
+    }
+    *READER_CONFINEMENT_MINTER
+        .get()
+        .expect("JVM reader confinement minter delivered")
 }
 
 pub struct JvmRequestRowReaderSource {
@@ -167,10 +257,7 @@ impl RequestRowReaderSource for JvmRequestRowReaderSource {
         if cancellation.is_cancelled() {
             return Err(CatalogError::Cancelled);
         }
-        let writable = self.store.conn.execute(|conn| -> rusqlite::Result<bool> {
-            Ok(!conn.is_readonly(rusqlite::MAIN_DB)?
-                && !conn.pragma_query_value(None, "query_only", |row| row.get::<_, bool>(0))?)
-        });
+        let writable = self.store.jvm_inventory_writable();
         let mut providers = std::collections::BTreeMap::<String, Vec<ExpectedCatalogEntry>>::new();
         for shard in activation
             .shards
@@ -262,7 +349,7 @@ impl RequestRowReaderSource for JvmRequestRowReaderSource {
                 #[cfg(test)]
                 projection_calls: &std::sync::atomic::AtomicUsize::new(0),
             };
-            match projections.publish_providers(&self.store, cancellation, |_| {}) {
+            match projections.publish_providers(&*self.store, cancellation, |_| {}) {
                 Err(JvmCatalogReaderError::Reader(PinnedReaderError::Cancelled)) => {
                     return Err(CatalogError::Cancelled);
                 }
@@ -316,30 +403,139 @@ impl RequestRowReaderSource for JvmRequestRowReaderSource {
         &self,
         activation: &ResolvedActiveSemanticModels,
     ) -> Result<RequestRowReader, FamilyOpen> {
-        let request = brokk_bifrost_analysis::analyzer::i_analyzer::current_outer_request()
-            .ok_or_else(|| {
+        let result = (|| {
+            let request = brokk_bifrost_analysis::analyzer::i_analyzer::current_outer_request()
+                .ok_or_else(|| {
+                    brokk_bifrost_analysis::analyzer::i_analyzer::refuse_request_row_read_reuse();
+                    ReaderRefusal::new(
+                        ReaderRefusalReason::NoRequest,
+                        FamilyOpen::jvm("no request scope"),
+                    )
+                })?;
+            if request.is_closed() {
                 brokk_bifrost_analysis::analyzer::i_analyzer::refuse_request_row_read_reuse();
-                FamilyOpen::jvm("no request scope")
-            })?;
-        if request.is_closed() {
-            brokk_bifrost_analysis::analyzer::i_analyzer::refuse_request_row_read_reuse();
-            return Err(FamilyOpen::jvm("JVM catalog closed"));
+                return Err(ReaderRefusal::new(
+                    ReaderRefusalReason::Closed,
+                    FamilyOpen::jvm("JVM catalog closed"),
+                ));
+            }
+            if brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return Err(ReaderRefusal::new(
+                    ReaderRefusalReason::Cancelled,
+                    cancelled_open(),
+                ));
+            }
+            let key = self.reader_entry_key(activation);
+            let memo = request
+                .resource::<ReaderDerivationMemo, std::convert::Infallible>(key, || {
+                    Ok(Arc::new(ReaderDerivationMemo::default()))
+                })
+                .map_err(|_| {
+                    brokk_bifrost_analysis::analyzer::i_analyzer::refuse_request_row_read_reuse();
+                    ReaderRefusal::new(
+                        ReaderRefusalReason::Closed,
+                        FamilyOpen::jvm("JVM catalog closed"),
+                    )
+                })?;
+            memo.get_or_derive(|| self.derive_jvm_reader(activation))
+        })();
+        result.map_err(|refusal: ReaderRefusal| {
+            refusal.count();
+            refusal.open
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReaderRefusalReason {
+    NoRequest,
+    Closed,
+    SelectionIncomplete,
+    CertificateConflict,
+    PublicationUnavailable,
+    CatalogUnavailable,
+    Stale,
+    SelectionShardsUnavailable,
+    ProductionPartiallyExcluded,
+    CuratedPackPartiallySelected,
+    StaleMembership,
+    Cancelled,
+    CuratedProviderUnpublished,
+    PackManifestUnavailable,
+    PackDeclarationNamesUnavailable,
+    StoreNotWritable,
+    StoreUnavailable,
+    ReaderFailed,
+    InvalidProjection,
+}
+
+impl ReaderRefusalReason {
+    fn is_deterministic(self) -> bool {
+        match self {
+            Self::Closed
+            | Self::SelectionIncomplete
+            | Self::CertificateConflict
+            | Self::PublicationUnavailable
+            | Self::CatalogUnavailable
+            | Self::Stale
+            | Self::SelectionShardsUnavailable
+            | Self::ProductionPartiallyExcluded
+            | Self::CuratedPackPartiallySelected
+            | Self::StaleMembership => true,
+            Self::NoRequest
+            | Self::Cancelled
+            | Self::CuratedProviderUnpublished
+            | Self::PackManifestUnavailable
+            | Self::PackDeclarationNamesUnavailable
+            | Self::StoreNotWritable
+            | Self::StoreUnavailable
+            | Self::ReaderFailed
+            | Self::InvalidProjection => false,
         }
-        if brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation()
-            .is_some_and(|token| token.is_cancelled())
-        {
-            return Err(cancelled_open());
+    }
+}
+
+#[derive(Clone)]
+struct ReaderRefusal {
+    reason: ReaderRefusalReason,
+    open: FamilyOpen,
+}
+
+impl ReaderRefusal {
+    fn new(reason: ReaderRefusalReason, open: FamilyOpen) -> Self {
+        Self { reason, open }
+    }
+
+    fn count(&self) {
+        if !brokk_bifrost_core::profiling::counters_enabled() {
+            return;
         }
-        let key = self.reader_entry_key(activation);
-        let memo = request
-            .resource::<ReaderDerivationMemo, std::convert::Infallible>(key, || {
-                Ok(Arc::new(ReaderDerivationMemo::default()))
-            })
-            .map_err(|_| {
-                brokk_bifrost_analysis::analyzer::i_analyzer::refuse_request_row_read_reuse();
-                FamilyOpen::jvm("JVM catalog closed")
-            })?;
-        memo.get_or_derive(|| self.derive_jvm_reader(activation))
+        let label = match self.reason {
+            ReaderRefusalReason::NoRequest => "no_request_scope",
+            ReaderRefusalReason::Closed => "catalog_closed",
+            ReaderRefusalReason::SelectionIncomplete => "selection_incomplete",
+            ReaderRefusalReason::CertificateConflict => "provider_certificate_conflict",
+            ReaderRefusalReason::PublicationUnavailable => "provider_publication_unavailable",
+            ReaderRefusalReason::CatalogUnavailable => "catalog_unavailable",
+            ReaderRefusalReason::Stale => "catalog_stale",
+            ReaderRefusalReason::SelectionShardsUnavailable => "selection_shards_unavailable",
+            ReaderRefusalReason::ProductionPartiallyExcluded => "production_partially_excluded",
+            ReaderRefusalReason::CuratedPackPartiallySelected => "curated_pack_partially_selected",
+            ReaderRefusalReason::StaleMembership => "stale_membership",
+            ReaderRefusalReason::Cancelled => "cancelled",
+            ReaderRefusalReason::CuratedProviderUnpublished => "curated_provider_unpublished",
+            ReaderRefusalReason::PackManifestUnavailable => "pack_manifest_unavailable",
+            ReaderRefusalReason::PackDeclarationNamesUnavailable => {
+                "pack_declaration_names_unavailable"
+            }
+            ReaderRefusalReason::StoreNotWritable => "store_not_writable",
+            ReaderRefusalReason::StoreUnavailable => "store_unavailable",
+            ReaderRefusalReason::ReaderFailed => "reader_failed",
+            ReaderRefusalReason::InvalidProjection => "invalid_projection",
+        };
+        brokk_bifrost_core::profiling::profile_count_labeled("jvm.reader.refusal", label, 1);
     }
 }
 
@@ -349,7 +545,7 @@ struct ReaderDerivationMemo {
     fills: std::sync::atomic::AtomicUsize,
     value: Mutex<
         Option<(
-            Result<RequestRowReader, FamilyOpen>,
+            Result<RequestRowReader, ReaderRefusal>,
             brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
         )>,
     >,
@@ -358,8 +554,8 @@ struct ReaderDerivationMemo {
 impl ReaderDerivationMemo {
     fn get_or_derive(
         &self,
-        derive: impl FnOnce() -> Result<RequestRowReader, FamilyOpen>,
-    ) -> Result<RequestRowReader, FamilyOpen> {
+        derive: impl FnOnce() -> Result<RequestRowReader, ReaderRefusal>,
+    ) -> Result<RequestRowReader, ReaderRefusal> {
         // The slot mutex spans the fill: carried helper threads share one derivation.
         let mut slot = self.value.lock().expect("reader derivation poisoned");
         if let Some((result, receipt)) = slot.as_ref() {
@@ -373,20 +569,10 @@ impl ReaderDerivationMemo {
         // Keep resolved readers, incomplete/uncertified selections, missing productions,
         // conflicts, publication unavailable, stale and closed outcomes only. Never keep
         // cancellation, budget/deadline exhaustion, or store failures.
-        let deterministic = result.as_ref().err().is_none_or(|open| {
-            matches!(
-                open.reason,
-                "JVM selection incomplete"
-                    | "JVM provider certificate conflict"
-                    | "JVM provider publication unavailable"
-                    | "JVM catalog unavailable"
-                    | "JVM catalog stale"
-                    | "JVM catalog closed"
-                    | "JVM selection shards unavailable"
-                    | "JVM production partially excluded"
-                    | "curated JVM pack partially selected"
-            )
-        });
+        let deterministic = result
+            .as_ref()
+            .err()
+            .is_none_or(|open| open.reason.is_deterministic());
         if deterministic && receipt.request_memo_admissible() {
             *slot = Some((result.clone(), receipt));
         }
@@ -405,7 +591,7 @@ impl JvmRequestRowReaderSource {
             view: *activation
                 .request_view_digest
                 .get_or_init(|| view_digest(&request_owned_view(activation))),
-            excluded: activation.excluded_shards.digest(),
+            excluded: activation.excluded_shards().digest(),
             questions: *self.questions_digest.get_or_init(|| {
                 let mut hash = CanonicalHasher::new(b"jvm-request-authority-questions-v1");
                 for question in self.authority.questions() {
@@ -421,10 +607,13 @@ impl JvmRequestRowReaderSource {
     fn derive_jvm_reader(
         &self,
         activation: &ResolvedActiveSemanticModels,
-    ) -> Result<RequestRowReader, FamilyOpen> {
+    ) -> Result<RequestRowReader, ReaderRefusal> {
         let result = (|| {
             let request = brokk_bifrost_analysis::analyzer::i_analyzer::current_outer_request()
-                .ok_or(FamilyOpen::jvm("no request scope"))?;
+                .ok_or(ReaderRefusal::new(
+                    ReaderRefusalReason::NoRequest,
+                    FamilyOpen::jvm("no request scope"),
+                ))?;
             let cancellation =
                 brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation()
                     .unwrap_or_default();
@@ -434,7 +623,7 @@ impl JvmRequestRowReaderSource {
                 Some(&request),
                 Arc::clone(&self.project),
                 &self.catalog,
-                &self.store,
+                &*self.store,
                 // Analyzer stores are writable; P1 publishes the provider
                 // certificate. A hosted resident read must not publish shared
                 // state it then reads back (#15007): it takes the status-only
@@ -446,24 +635,53 @@ impl JvmRequestRowReaderSource {
             let handle = match access {
                 Ok(JvmCatalogReaderAccess::Ready(handle)) => handle,
                 Ok(JvmCatalogReaderAccess::SelectionIncomplete) => {
-                    return Err(FamilyOpen::jvm("JVM selection incomplete"));
+                    return Err(ReaderRefusal::new(
+                        ReaderRefusalReason::SelectionIncomplete,
+                        FamilyOpen::jvm("JVM selection incomplete"),
+                    ));
                 }
                 Ok(JvmCatalogReaderAccess::CertificateConflict) => {
-                    return Err(FamilyOpen::jvm("JVM provider certificate conflict"));
+                    return Err(ReaderRefusal::new(
+                        ReaderRefusalReason::CertificateConflict,
+                        FamilyOpen::jvm("JVM provider certificate conflict"),
+                    ));
                 }
                 Ok(JvmCatalogReaderAccess::ProviderPublicationUnavailable) => {
-                    return Err(FamilyOpen::jvm("JVM provider publication unavailable"));
+                    return Err(ReaderRefusal::new(
+                        ReaderRefusalReason::PublicationUnavailable,
+                        FamilyOpen::jvm("JVM provider publication unavailable"),
+                    ));
                 }
                 Ok(JvmCatalogReaderAccess::Unavailable(_)) => {
-                    return Err(FamilyOpen::jvm("JVM catalog unavailable"));
+                    return Err(ReaderRefusal::new(
+                        ReaderRefusalReason::CatalogUnavailable,
+                        FamilyOpen::jvm("JVM catalog unavailable"),
+                    ));
                 }
                 Ok(JvmCatalogReaderAccess::Stale) => {
-                    return Err(FamilyOpen::jvm("JVM catalog stale"));
+                    return Err(ReaderRefusal::new(
+                        ReaderRefusalReason::Stale,
+                        FamilyOpen::jvm("JVM catalog stale"),
+                    ));
+                }
+                Ok(JvmCatalogReaderAccess::StaleMembership) => {
+                    return Err(ReaderRefusal::new(
+                        ReaderRefusalReason::StaleMembership,
+                        FamilyOpen::jvm_stale_membership(STALE_MEMBERSHIP_REASON),
+                    ));
                 }
                 Ok(JvmCatalogReaderAccess::Closed) => {
-                    return Err(FamilyOpen::jvm("JVM catalog closed"));
+                    return Err(ReaderRefusal::new(
+                        ReaderRefusalReason::Closed,
+                        FamilyOpen::jvm("JVM catalog closed"),
+                    ));
                 }
-                Ok(JvmCatalogReaderAccess::Cancelled) => return Err(cancelled_open()),
+                Ok(JvmCatalogReaderAccess::Cancelled) => {
+                    return Err(ReaderRefusal::new(
+                        ReaderRefusalReason::Cancelled,
+                        cancelled_open(),
+                    ));
+                }
                 Err(error) => return Err(reader_failure_open(error)),
             };
             // A selection-wide gap is owned by no declared dependency: what it
@@ -496,7 +714,10 @@ impl JvmRequestRowReaderSource {
                 if rows.iter().any(|row| {
                     row.status != PinnedCatalogStatus::Present || row.shard_key.is_none()
                 }) {
-                    return Err(FamilyOpen::jvm("JVM selection shards unavailable"));
+                    return Err(ReaderRefusal::new(
+                        ReaderRefusalReason::SelectionShardsUnavailable,
+                        FamilyOpen::jvm("JVM selection shards unavailable"),
+                    ));
                 }
                 let pinned_all = rows
                     .iter()
@@ -520,11 +741,14 @@ impl JvmRequestRowReaderSource {
                             .as_ref()
                             .zip(row.shard_id.as_ref())
                             .is_some_and(|(manifest, shard)| {
-                                activation.excluded_shards.contains(manifest, shard)
+                                activation.excluded_shards().contains(manifest, shard)
                             })
                     })
                 {
-                    return Err(FamilyOpen::jvm("JVM selection shards unavailable"));
+                    return Err(ReaderRefusal::new(
+                        ReaderRefusalReason::SelectionShardsUnavailable,
+                        FamilyOpen::jvm("JVM selection shards unavailable"),
+                    ));
                 }
                 // Publication writes each generated production's whole projection,
                 // without shard provenance, under its semantic digest, and store
@@ -551,7 +775,10 @@ impl JvmRequestRowReaderSource {
                                 .as_str(),
                         )
                 }) {
-                    return Err(FamilyOpen::jvm("JVM production partially excluded"));
+                    return Err(ReaderRefusal::new(
+                        ReaderRefusalReason::ProductionPartiallyExcluded,
+                        FamilyOpen::jvm("JVM production partially excluded"),
+                    ));
                 }
                 if rows.iter().any(|row| {
                     matches!(
@@ -570,7 +797,10 @@ impl JvmRequestRowReaderSource {
                             .as_str(),
                     )
                 }) {
-                    return Err(FamilyOpen::jvm("curated JVM pack partially selected"));
+                    return Err(ReaderRefusal::new(
+                        ReaderRefusalReason::CuratedPackPartiallySelected,
+                        FamilyOpen::jvm("curated JVM pack partially selected"),
+                    ));
                 }
                 // The pinned reader loads every Present membership row into its active
                 // view, including shards the activation excluded. Narrow the view to
@@ -651,32 +881,71 @@ impl JvmRequestRowReaderSource {
                 // verify them (#14322).
                 brokk_bifrost_analysis::analyzer::i_analyzer::record_request_pinned_input();
             }
+            let certificates = handle
+                .provider_certificates
+                .lock()
+                .expect("provider certificates poisoned")
+                .clone();
             let inventory_generation = self
                 .store
-                .jvm_external_certified_generation(
-                    handle
-                        .provider_certificates
-                        .lock()
-                        .expect("provider certificates poisoned")
-                        .clone(),
-                )
+                .jvm_external_certified_generation(certificates.clone())
                 .map_err(|error| reader_failure_open(store_failure(error)))?
-                .ok_or_else(|| FamilyOpen::jvm("JVM provider publication unavailable"))?;
+                .ok_or_else(|| {
+                    ReaderRefusal::new(
+                        ReaderRefusalReason::PublicationUnavailable,
+                        FamilyOpen::jvm("JVM provider publication unavailable"),
+                    )
+                })?;
+            let certified_providers = handle.certified_providers();
+            let certificate_providers: std::collections::HashSet<_> = certificates
+                .iter()
+                .map(|certificate| certificate.provider_id.as_str())
+                .collect();
+            let certificates_cover_providers = certified_providers
+                .iter()
+                .all(|provider| certificate_providers.contains(provider.as_str()));
+            let reader: Arc<dyn CatalogRowReader + Send + Sync> = handle.clone();
+            let mut clock = self.store.jvm_inventory_read_clock(inventory_generation);
+            // Every certified exact pin can support a fresh provider proof.
+            // Only replayable selections may back a cross-request memo.
+            if certificates_cover_providers {
+                let weak_store = Arc::downgrade(&self.store);
+                let weak_handle = Arc::downgrade(&handle);
+                let revalidate = Arc::new(move || {
+                    let store = weak_store.upgrade()?;
+                    let handle = weak_handle.upgrade()?;
+                    handle.guard().ok()?;
+                    // At mint every certificate was checked in the same store
+                    // snapshot as the captured generation. Every INSERT,
+                    // UPDATE and DELETE on providers, owners, members and
+                    // supertypes increments this singleton. Refuse even our
+                    // own later writes so a point read suffices here.
+                    store.jvm_external_inventory_generation().ok()
+                });
+                clock = reader_confinement_minter().bind(
+                    clock,
+                    &reader,
+                    binding,
+                    certified_providers.clone(),
+                    inventory_generation,
+                    &self.store,
+                    handle.reader.durable_snapshot_fingerprint(),
+                    selections.iter().all(|selection| selection.replayable),
+                    revalidate,
+                );
+            }
             Ok(RequestRowReader {
                 derivation_extension: Default::default(),
-                certified_providers: handle.certified_providers(),
+                certified_providers,
                 inventory_generation: Some(inventory_generation),
-                inventory_clock: Some(
-                    self.store
-                        .jvm_inventory_publication_clock(inventory_generation),
-                ),
-                reader: handle,
+                inventory_clock: Some(clock),
+                reader,
                 binding,
             })
         })();
         if let Err(open) = &result {
             brokk_bifrost_core::profiling::note_with(|| {
-                format!("jvm_request_owner open reason={}", open.reason)
+                format!("jvm_request_owner open reason={}", open.open.reason)
             });
             brokk_bifrost_analysis::analyzer::i_analyzer::refuse_request_row_read_reuse();
         }
@@ -747,39 +1016,103 @@ fn cancelled_open() -> FamilyOpen {
 }
 
 /// The Open answer of a reader failure, keeping its cause class.
-fn reader_failure_open(error: JvmCatalogReaderError) -> FamilyOpen {
+fn reader_failure_open(error: JvmCatalogReaderError) -> ReaderRefusal {
     match error {
-        JvmCatalogReaderError::Open(reason) => FamilyOpen::jvm(reason),
+        JvmCatalogReaderError::Open(reason) => {
+            let cause = match reason {
+                JvmCatalogOpenReason::CuratedPackPartiallySelected => {
+                    ReaderRefusalReason::CuratedPackPartiallySelected
+                }
+                JvmCatalogOpenReason::SelectionShardsUnavailable => {
+                    ReaderRefusalReason::SelectionShardsUnavailable
+                }
+                JvmCatalogOpenReason::CuratedProviderUnpublished => {
+                    ReaderRefusalReason::CuratedProviderUnpublished
+                }
+                JvmCatalogOpenReason::PackManifestUnavailable => {
+                    ReaderRefusalReason::PackManifestUnavailable
+                }
+                JvmCatalogOpenReason::PackDeclarationNamesUnavailable => {
+                    ReaderRefusalReason::PackDeclarationNamesUnavailable
+                }
+            };
+            ReaderRefusal::new(cause, FamilyOpen::jvm(reason.message()))
+        }
         JvmCatalogReaderError::Store(error)
             if error.kind()
                 == brokk_bifrost_analysis::analyzer::store::StoreErrorKind::NotWritable =>
         {
-            FamilyOpen::jvm("analyzer store not writable")
+            ReaderRefusal::new(
+                ReaderRefusalReason::StoreNotWritable,
+                FamilyOpen::jvm("analyzer store not writable"),
+            )
         }
-        JvmCatalogReaderError::Store(_) => FamilyOpen::jvm("analyzer store unavailable"),
-        JvmCatalogReaderError::Reader(PinnedReaderError::Cancelled) => cancelled_open(),
+        JvmCatalogReaderError::Store(_) => ReaderRefusal::new(
+            ReaderRefusalReason::StoreUnavailable,
+            FamilyOpen::jvm("analyzer store unavailable"),
+        ),
+        JvmCatalogReaderError::Reader(PinnedReaderError::Cancelled) => {
+            ReaderRefusal::new(ReaderRefusalReason::Cancelled, cancelled_open())
+        }
         JvmCatalogReaderError::Closed
-        | JvmCatalogReaderError::Reader(PinnedReaderError::Closed) => {
-            FamilyOpen::jvm("JVM catalog closed")
-        }
+        | JvmCatalogReaderError::Reader(PinnedReaderError::Closed) => ReaderRefusal::new(
+            ReaderRefusalReason::Closed,
+            FamilyOpen::jvm("JVM catalog closed"),
+        ),
         error @ JvmCatalogReaderError::Reader(PinnedReaderError::Catalog(_)) => {
             brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
                 brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
                     format!("JVM catalog reader failed: {error:?}").into(),
                 ),
             );
-            FamilyOpen::jvm("JVM catalog reader failed")
+            ReaderRefusal::new(
+                ReaderRefusalReason::ReaderFailed,
+                FamilyOpen::jvm("JVM catalog reader failed"),
+            )
         }
-        JvmCatalogReaderError::Stale => FamilyOpen::jvm("JVM catalog stale"),
-        JvmCatalogReaderError::InvalidProjection(_) => {
-            FamilyOpen::jvm("JVM catalog reader invalidated")
+        JvmCatalogReaderError::Stale => ReaderRefusal::new(
+            ReaderRefusalReason::Stale,
+            FamilyOpen::jvm("JVM catalog stale"),
+        ),
+        JvmCatalogReaderError::InvalidProjection(_) => ReaderRefusal::new(
+            ReaderRefusalReason::InvalidProjection,
+            FamilyOpen::jvm("JVM catalog reader invalidated"),
+        ),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum JvmCatalogOpenReason {
+    CuratedPackPartiallySelected,
+    SelectionShardsUnavailable,
+    CuratedProviderUnpublished,
+    PackManifestUnavailable,
+    PackDeclarationNamesUnavailable,
+}
+
+impl JvmCatalogOpenReason {
+    fn message(self) -> &'static str {
+        match self {
+            Self::CuratedPackPartiallySelected => "curated JVM pack partially selected",
+            Self::SelectionShardsUnavailable => "JVM selection shards unavailable",
+            Self::CuratedProviderUnpublished => {
+                "curated JVM provider unpublished on a read-only store"
+            }
+            Self::PackManifestUnavailable => "JVM pack manifest unavailable",
+            Self::PackDeclarationNamesUnavailable => "JVM pack declaration names unavailable",
         }
+    }
+}
+
+impl std::fmt::Debug for JvmCatalogOpenReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.message().fmt(f)
     }
 }
 
 #[derive(Debug)]
 pub enum JvmCatalogReaderError {
-    Open(&'static str),
+    Open(JvmCatalogOpenReason),
     Closed,
     Stale,
     Reader(PinnedReaderError),
@@ -913,8 +1246,10 @@ impl JvmCatalogReaderHandle {
             cancellation,
             |certificate| self.retain_provider_certificate(certificate),
             |projection| {
-                let (status, certificate) = store
-                    .jvm_external_publication_status_with_certificate(projection)
+                let (status, certificate) =
+                    AnalyzerStoreJvmPythonApi::jvm_external_publication_status_with_certificate(
+                        store, projection,
+                    )
                     .map_err(store_failure)?;
                 Ok((
                     match status {
@@ -934,8 +1269,12 @@ impl JvmCatalogReaderHandle {
         cancellation: &CancellationToken,
     ) -> Result<Option<JvmExternalProjection>, JvmCatalogReaderError> {
         self.guard()?;
-        self.projections()
-            .external_projection(membership, cancellation)
+        if membership.status != PinnedCatalogStatus::Present {
+            return Ok(None);
+        }
+        let projections = self.projections();
+        let catalog_names = projections.catalog_declaration_names(membership, cancellation)?;
+        projections.external_projection(membership, cancellation, &catalog_names)
     }
     fn guard(&self) -> Result<(), JvmCatalogReaderError> {
         // The reader checks its own closed state under its connection lock.
@@ -1096,10 +1435,11 @@ impl ProviderProjections<'_> {
                 outcomes.push((ordinal, ProviderPublication::Certified));
                 continue;
             }
+            let catalog_names = self.catalog_declaration_names(first, cancellation)?;
             for row in rows {
                 assert_eq!(row.manifest_digest.as_ref(), Some(manifest_digest));
                 let shard = self
-                    .external_projection(row, cancellation)?
+                    .external_projection(row, cancellation, &catalog_names)?
                     .expect("present shard projects");
                 assert_eq!(shard.provider_id, combined.provider_id);
                 combined.owners.extend(shard.owners);
@@ -1171,12 +1511,12 @@ impl ProviderProjections<'_> {
                         && row.shard_id.as_ref() == Some(&descriptor.shard_id)
                 }) else {
                     return Err(JvmCatalogReaderError::Open(
-                        "curated JVM pack partially selected",
+                        JvmCatalogOpenReason::CuratedPackPartiallySelected,
                     ));
                 };
                 if row.status != PinnedCatalogStatus::Present {
                     return Err(JvmCatalogReaderError::Open(
-                        "JVM selection shards unavailable",
+                        JvmCatalogOpenReason::SelectionShardsUnavailable,
                     ));
                 }
                 selected_rows.push(row);
@@ -1220,9 +1560,10 @@ impl ProviderProjections<'_> {
                         retain_certificate(certificate);
                         ProviderPublication::Certified
                     } else {
+                        let catalog_names = self.catalog_declaration_names(first, cancellation)?;
                         for row in selected_rows {
                             let shard = self
-                                .external_projection(row, cancellation)?
+                                .external_projection(row, cancellation, &catalog_names)?
                                 .expect("present shard projects");
                             combined.owners.extend(shard.owners);
                             combined.members.extend(shard.members);
@@ -1281,14 +1622,14 @@ impl ProviderProjections<'_> {
             let provider = projection.provider_id.clone();
             let owners = projection.owners.len();
             let members = projection.members.len();
-            let (status, certificate) = store
-                    .publish_jvm_external_projection_with_certificate(
-                        || Ok(Some(projection)),
-                        move || cancellation.is_cancelled(),
+            let mut projection = Some(projection);
+            let (status, certificate) = AnalyzerStoreJvmPythonApi::publish_jvm_external_projection_with_certificate(store,
+                        &mut || Ok(projection.take()),
+                        Box::new(move || cancellation.is_cancelled()),
                     )
                     .map_err(|error| {
                         if curated && error.kind() == brokk_bifrost_analysis::analyzer::store::StoreErrorKind::NotWritable {
-                            JvmCatalogReaderError::Open("curated JVM provider unpublished on a read-only store")
+                            JvmCatalogReaderError::Open(JvmCatalogOpenReason::CuratedProviderUnpublished)
                         } else { store_failure(error) }
                     })?;
             let outcome = match status {
@@ -1304,10 +1645,15 @@ impl ProviderProjections<'_> {
     }
 
     /// Project exactly one present shard from the pinned pair of snapshots.
+    ///
+    /// `catalog_names` resolves `Declared` parent ids outside this shard to
+    /// the visible declarations of the other shards of the same pack, so a
+    /// complete cross-module owner keeps its public parent edges.
     pub fn external_projection(
         &self,
         membership: &PinnedCatalogRow,
         cancellation: &CancellationToken,
+        catalog_names: &brokk_bifrost_core::hash::HashMap<String, String>,
     ) -> Result<Option<JvmExternalProjection>, JvmCatalogReaderError> {
         #[cfg(test)]
         self.projection_calls
@@ -1325,30 +1671,29 @@ impl ProviderProjections<'_> {
             CatalogShardDatabase::Session => "session",
             CatalogShardDatabase::Durable => "durable",
         };
-        let read = |table: &str| -> Result<Vec<String>, JvmCatalogReaderError> {
-            let statement = format!(
-                "SELECT record_json FROM active_catalog_{table} WHERE source_db=?1 AND shard_key=?2 ORDER BY record_key"
-            );
-            self.reader
-                .owned_rows(&statement, (source_db, shard_key), cancellation)
-                .map_err(JvmCatalogReaderError::Reader)?
-                .into_iter()
-                .map(|row| match row.as_slice() {
-                    [Value::Text(value)] => Ok(value.clone()),
-                    _ => Err(JvmCatalogReaderError::InvalidProjection(
+        let records =
+            brokk_bifrost_analysis::analyzer::store::jvm_inventory::catalog_projection_records(
+                |statement| {
+                    self.reader
+                        .owned_rows(statement, (source_db, shard_key), cancellation)
+                        .map_err(JvmCatalogReaderError::Reader)
+                },
+                || {
+                    JvmCatalogReaderError::InvalidProjection(
                         "catalog declaration record is not text".into(),
-                    )),
-                })
-                .collect()
-        };
-        let types = read("declaration_types")?
+                    )
+                },
+            )?;
+        let types = records
+            .types
             .into_iter()
             .map(|json| {
                 serde_json::from_str::<TypeFact>(&json)
                     .map_err(|error| JvmCatalogReaderError::InvalidProjection(error.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let members = read("declaration_members")?
+        let members = records
+            .members
             .into_iter()
             .map(|json| {
                 serde_json::from_str::<MemberFact>(&json)
@@ -1371,9 +1716,50 @@ impl ProviderProjections<'_> {
                 types.iter().filter(|owner| owner.guard.is_none()),
                 members.iter(),
                 manifest.completeness == Completeness::Complete,
+                catalog_names,
             )
             .map_err(|error| JvmCatalogReaderError::InvalidProjection(error.to_string()))?,
         ))
+    }
+
+    /// The pack-wide visible declaration names the projection of one shard
+    /// needs to keep cross-shard `Declared` parent edges.
+    fn catalog_declaration_names(
+        &self,
+        row: &PinnedCatalogRow,
+        cancellation: &CancellationToken,
+    ) -> Result<brokk_bifrost_core::hash::HashMap<String, String>, JvmCatalogReaderError> {
+        let manifest = row.manifest.as_ref().ok_or(JvmCatalogReaderError::Open(
+            JvmCatalogOpenReason::PackManifestUnavailable,
+        ))?;
+        let source_db = match row.kind.shard_database() {
+            CatalogShardDatabase::Session => "session",
+            CatalogShardDatabase::Durable => "durable",
+        };
+        let records = self.reader.owned_rows(
+            brokk_bifrost_analysis::analyzer::semantic_model::catalog::statements::CATALOG_PACK_TYPE_NAMES,
+            rusqlite::named_params! { ":source_db": source_db, ":manifest_digest": &manifest.content_sha256 },
+            cancellation,
+        ).map_err(JvmCatalogReaderError::Reader)?;
+        let mut names = Vec::with_capacity(records.len());
+        for record in records {
+            match &record[..] {
+                [Value::Text(shard), Value::Text(id), Value::Text(name)] => {
+                    names.push((shard.clone(), Some(id.clone()), Some(name.clone())))
+                }
+                [Value::Text(shard), Value::Null, Value::Null] => {
+                    names.push((shard.clone(), None, None))
+                }
+                _ => {
+                    return Err(JvmCatalogReaderError::InvalidProjection(
+                        "invalid catalog pack declaration name row".into(),
+                    ));
+                }
+            }
+        }
+        brokk_bifrost_analysis::analyzer::store::jvm_external_inventory::complete_jvm_pack_declaration_names(manifest, names)
+            .map_err(|error| JvmCatalogReaderError::InvalidProjection(error.into()))?
+            .ok_or(JvmCatalogReaderError::Open(JvmCatalogOpenReason::PackDeclarationNamesUnavailable))
     }
 }
 
@@ -1382,8 +1768,9 @@ impl CatalogRowReader for JvmCatalogReaderHandle {
         &self,
         operation: &'static str,
         error: brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogRowError,
-    ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError {
+    ) -> brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogReadError {
         brokk_bifrost_analysis::analyzer::store::model_catalog::catalog_row_error(operation, error)
+            .into()
     }
 
     fn jvm_dependency_gaps(&self) -> &[JvmDependencyGap] {
@@ -1398,29 +1785,34 @@ impl CatalogRowReader for JvmCatalogReaderHandle {
             brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogParam<'_>,
         )],
         cancellation: &CancellationToken,
-    ) -> Result<OwnedCatalogRows, CatalogError> {
-        self.guard().map_err(|_| {
-            brokk_bifrost_core::profiling::note_with(|| {
-                "jvm_request_owner open reason=invalidated".to_owned()
-            });
-            CatalogError::FamilyOpen(FamilyOpen::jvm("JVM catalog reader invalidated"))
-        })?;
-        // Catalog row questions pass no token of their own. A read through the
-        // request owner stops when the operation running it is cancelled: the
-        // query context's token (searched through enclosing scopes), never
-        // another caller's, and an explicit token that is already cancelled.
-        if cancellation.is_cancelled() {
-            brokk_bifrost_core::profiling::note_with(|| {
-                "jvm_request_owner open reason=cancelled".to_owned()
-            });
-            brokk_bifrost_analysis::analyzer::i_analyzer::record_request_row_read_cancelled();
-            return Err(CatalogError::Cancelled);
-        }
-        let current = brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation();
-        let combined = current
-            .as_ref()
-            .map(|operation| cancellation.combined_with(operation));
-        self.reader
+    ) -> std::result::Result<
+        OwnedCatalogRows,
+        brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogReadError,
+    > {
+        let result: Result<OwnedCatalogRows, CatalogError> = 'catalog_read: {
+            self.guard().map_err(|_| {
+                brokk_bifrost_core::profiling::note_with(|| {
+                    "jvm_request_owner open reason=invalidated".to_owned()
+                });
+                CatalogError::FamilyOpen(FamilyOpen::jvm("JVM catalog reader invalidated"))
+            })?;
+            // Catalog row questions pass no token of their own. A read through the
+            // request owner stops when the operation running it is cancelled: the
+            // query context's token (searched through enclosing scopes), never
+            // another caller's, and an explicit token that is already cancelled.
+            if cancellation.is_cancelled() {
+                brokk_bifrost_core::profiling::note_with(|| {
+                    "jvm_request_owner open reason=cancelled".to_owned()
+                });
+                brokk_bifrost_analysis::analyzer::i_analyzer::record_request_row_read_cancelled();
+                break 'catalog_read Err(CatalogError::Cancelled);
+            }
+            let current =
+                brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation();
+            let combined = current
+                .as_ref()
+                .map(|operation| cancellation.combined_with(operation));
+            self.reader
             .owned_named_rows(
                 statement,
                 bindings,
@@ -1466,6 +1858,8 @@ impl CatalogRowReader for JvmCatalogReaderHandle {
                     CatalogError::FamilyOpen(FamilyOpen::jvm("JVM catalog reader invalidated"))
                 }
             })
+        };
+        result.map_err(Into::into)
     }
 }
 
@@ -1566,9 +1960,11 @@ pub fn open_jvm_catalog_reader(
 
 pub(crate) fn jvm_preparation_failures(
     activation: &ResolvedActiveSemanticModels,
-) -> Vec<brokk_bifrost_semantic::analyzer::semantic_model::dependency::RecordedPreparationFailure> {
+) -> Vec<
+    brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::RecordedPreparationFailure,
+> {
     activation
-        .preparation_failures
+        .preparation_failures()
         .iter()
         .filter(|failure| {
             matches!(
@@ -1585,7 +1981,7 @@ fn activation_view_digest(activation: &ResolvedActiveSemanticModels) -> [u8; 32]
     view_hash.field("view", &view_digest(&request_owned_view(activation)));
     view_hash.field(
         "preparation_failures",
-        &brokk_bifrost_semantic::analyzer::semantic_model::dependency::preparation_failures_digest(
+        &brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::preparation_failures_digest(
             &jvm_preparation_failures(activation),
         ),
     );
@@ -1600,6 +1996,9 @@ pub enum JvmCatalogReaderAccess {
     CertificateConflict,
     ProviderPublicationUnavailable,
     Stale,
+    /// The pinned listing names a build manifest that is gone from the disk;
+    /// only `update_paths` refreshes it (see [`SelectionRefused::StaleMembership`]).
+    StaleMembership,
     Closed,
     Cancelled,
 }
@@ -1646,7 +2045,17 @@ pub fn jvm_catalog_reader_for_request(
     }
     let activation_id = activation.active_model_set_hash();
     let view = activation_view_digest(activation);
-    if let Some(key) = request.jvm_catalog_binding(activation_id, view) {
+    // A reader answers the two admitted selections, which were verified
+    // against this project's listing. A derivation whose view moved must open
+    // its own reader: reusing the earlier handle would fail its own guard and
+    // turn one listing invalidation into a request-wide stale refusal. The
+    // analyzer snapshot stays pinned; only the external selection follows the
+    // newer view, which is the request-scoped selection contract.
+    let binding_view_stamp = project.view_stamp();
+    let binding_generation = project.analysis_generation();
+    if let Some(key) =
+        request.jvm_catalog_binding(activation_id, view, binding_view_stamp, binding_generation)
+    {
         return match request.resource::<JvmCatalogReaderHandle, PinnedReaderError>(
             RequestEntryKey::JvmCatalogReader(key),
             || unreachable!("bound JVM reader is already open"),
@@ -1683,6 +2092,11 @@ pub fn jvm_catalog_reader_for_request(
         Ok(selection) => selection,
         Err(brokk_bifrost_core::analyzer::external_selection::SelectionRefused::Cancelled) => {
             return Ok(JvmCatalogReaderAccess::Cancelled);
+        }
+        Err(
+            brokk_bifrost_core::analyzer::external_selection::SelectionRefused::StaleMembership,
+        ) => {
+            return Ok(JvmCatalogReaderAccess::StaleMembership);
         }
         Err(_) => return Ok(JvmCatalogReaderAccess::Stale),
     };
@@ -1872,7 +2286,7 @@ pub fn jvm_catalog_reader_for_request(
                 "jvm_request_owner open reason=curated JVM provider unpublished on a read-only store".into()
             });
             return Err(JvmCatalogReaderError::Open(
-                "curated JVM provider unpublished on a read-only store",
+                JvmCatalogOpenReason::CuratedProviderUnpublished,
             ));
         }
         if outcomes
@@ -1922,7 +2336,15 @@ pub fn jvm_catalog_reader_for_request(
         Err(JvmCatalogReaderError::Stale) => return Ok(JvmCatalogReaderAccess::Stale),
         Err(error) => return Err(error),
     }
-    request.bind_jvm_catalog(activation_id.to_owned(), view, handle.key().clone());
+    // Bind under the view the handle's selections were admitted for; the
+    // guard above proved it is the current one.
+    request.bind_jvm_catalog(
+        activation_id.to_owned(),
+        view,
+        handle.key().dependencies.view_stamp.clone(),
+        handle.key().generation,
+        handle.key().clone(),
+    );
     if request.is_closed() {
         return Ok(JvmCatalogReaderAccess::Closed);
     }
@@ -1932,7 +2354,10 @@ pub fn jvm_catalog_reader_for_request(
 #[cfg(test)]
 mod tests {
     // Simulate another binary's certificate while retaining its own inventory.
-    fn rewrite_test_certificates(store: &super::AnalyzerStore, change: &str) {
+    fn rewrite_test_certificates(
+        store: &brokk_bifrost_store::analyzer::store::AnalyzerStore,
+        change: &str,
+    ) {
         let change = change.to_owned();
         store.conn.execute_fixture(move |conn| -> brokk_bifrost_analysis::analyzer::store::Result<()> {
             let tx = conn.transaction()?;
@@ -2032,7 +2457,7 @@ mod tests {
                     assert!(memo.get_or_derive(|| {
                         fills.fetch_add(1, Ordering::SeqCst);
                         brokk_bifrost_analysis::analyzer::i_analyzer::record_request_row_selection_read(key.clone());
-                        Err(FamilyOpen::jvm("JVM selection incomplete"))
+                        Err(ReaderRefusal::new(ReaderRefusalReason::SelectionIncomplete, FamilyOpen::jvm("JVM selection incomplete")))
                     }).is_err());
                 }));
             }
@@ -2095,11 +2520,12 @@ mod tests {
                 &self,
                 operation: &'static str,
                 error: brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogRowError,
-            ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError
+            ) -> brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogReadError
             {
                 brokk_bifrost_analysis::analyzer::store::model_catalog::catalog_row_error(
                     operation, error,
                 )
+                .into()
             }
 
             fn owned_rows(
@@ -2110,7 +2536,10 @@ mod tests {
                     brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogParam<'_>,
                 )],
                 _: &CancellationToken,
-            ) -> Result<OwnedCatalogRows, CatalogError> {
+            ) -> std::result::Result<
+                OwnedCatalogRows,
+                brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogReadError,
+            > {
                 unimplemented!("the pin only opens the reader")
             }
         }
@@ -2125,7 +2554,13 @@ mod tests {
             })
         };
         let memo = ReaderDerivationMemo::default();
-        assert!(memo.get_or_derive(|| Err(cancelled_open())).is_err());
+        assert!(
+            memo.get_or_derive(|| Err(ReaderRefusal::new(
+                ReaderRefusalReason::Cancelled,
+                cancelled_open()
+            )))
+            .is_err()
+        );
         assert!(memo.value.lock().unwrap().is_none());
         assert!(
             memo.get_or_derive(|| {
@@ -2141,7 +2576,10 @@ mod tests {
                         })
                         .is_err()
                 );
-                Err(FamilyOpen::jvm("JVM selection incomplete"))
+                Err(ReaderRefusal::new(
+                    ReaderRefusalReason::SelectionIncomplete,
+                    FamilyOpen::jvm("JVM selection incomplete"),
+                ))
             })
             .is_err()
         );
@@ -2194,6 +2632,7 @@ mod tests {
     }
 
     use super::*;
+    use brokk_bifrost_store::analyzer::store::AnalyzerStore;
 
     /// A configuration that reads no host JDK: fixture catalogs hold no shard
     /// for whatever JDK `JAVA_HOME` or `java` on `PATH` names on the test host.
@@ -2219,7 +2658,7 @@ mod tests {
         ExternalSelectionQuestion, SelectionRefused,
     };
     use brokk_bifrost_core::analyzer::model::Language;
-    use brokk_bifrost_core::analyzer::project::{OverlayProject, TestProject};
+    use brokk_bifrost_core::analyzer::project::TestProject;
     use brokk_bifrost_test_macros::hardwon;
 
     #[cfg(unix)]
@@ -2359,7 +2798,7 @@ mod tests {
         fn advance_clock(&self) {
             use super::super::external::{JDK_IDENTITY_CLOCK, observe_jdk};
             let observe = || {
-                observe_jdk(&self.authority.config, self.authority.project.root())
+                observe_jdk(&self.authority.config, Some(self.authority.project.root()))
                     .expect("fixture JDK observation")
             };
             let before = observe();
@@ -2378,7 +2817,7 @@ mod tests {
                         &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                     ),
                 ),
-                &self.store,
+                self.store.as_ref(),
                 true,
                 CancellationToken::new(),
             )
@@ -2404,7 +2843,7 @@ mod tests {
     )]
     fn jdk_alias_binds_at_the_producer_schema() {
         use super::super::external::{JvmDependencyPackAdapter, VerifiedJdkRecord};
-        use brokk_bifrost_semantic::analyzer::semantic_model::dependency::{
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::{
             DependencyPackAdapter, dependency_source_identity,
         };
 
@@ -2418,7 +2857,7 @@ mod tests {
         let producer = adapter.producer();
         let schema = adapter.production_schema_version();
         let base_schema =
-            brokk_bifrost_semantic::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION;
+            brokk_bifrost_semantic_model::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION;
         assert_eq!(key.schema_version(), schema);
         assert_ne!(schema, base_schema);
         let question = fixture.authority.questions().remove(1);
@@ -2505,7 +2944,11 @@ mod tests {
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ),
-            store: Arc::clone(&fixture.store),
+            store: {
+                let concrete = Arc::clone(&fixture.store);
+                let store: Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore> = concrete;
+                store
+            },
         };
         let analyzer = crate::analyzer::java::JavaAnalyzer::new(Arc::clone(&source.project));
         let fills = Cell::new(0);
@@ -2933,7 +3376,7 @@ mod tests {
             )))
             .unwrap();
         curated.schema_version =
-            brokk_bifrost_semantic::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION;
+            brokk_bifrost_semantic_model::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION;
         curated.compatibility.bifrost = None;
         let pack = compile_pack(&curated, &CompilerOptions::default()).unwrap();
         fixture
@@ -2949,6 +3392,7 @@ mod tests {
         let activation = test_snapshot_from_compiled_pack(
             pack,
             SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "java".into(),
                 ecosystem: "maven".into(),
                 package: None,
@@ -2985,12 +3429,12 @@ mod tests {
                     Some(&OuterRequest::new()),
                     Arc::clone(&fixture.authority.project),
                     &catalog,
-                    &fixture.store,
+                    fixture.store.as_ref(),
                     false,
                     CancellationToken::new(),
                 ),
                 Err(JvmCatalogReaderError::Open(
-                    "curated JVM provider unpublished on a read-only store"
+                    JvmCatalogOpenReason::CuratedProviderUnpublished
                 ))
             ));
         }
@@ -3018,7 +3462,7 @@ mod tests {
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
         let source = analyzer
             .request_row_reader_source(&catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ))
@@ -3130,6 +3574,7 @@ mod tests {
             bifrost_version: semver::Version::new(0, 15, 1),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![brokk_bifrost_analysis::analyzer::semantic_model::runtime::SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(), ecosystem: "jdk".into(), package: None, module: None,
                 toolchain: Some(brokk_bifrost_analysis::analyzer::semantic_model::catalog::CatalogCoordinate { name: "jdk".into(), version: Some(semver::Version::new(21, 0, 2)) }),
                 target: Some("jvm".into()), configuration: None, production_input_digest: None,
@@ -3150,7 +3595,7 @@ verified_raw_artifacts: Vec::new(),
         assert!(!active.shards.is_empty());
         let source = analyzer
             .request_row_reader_source(&catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ))
@@ -3191,7 +3636,7 @@ verified_raw_artifacts: Vec::new(),
         assert!(!duplicate_active.shards.is_empty());
         assert!(
             duplicate_active
-                .excluded_shards
+                .excluded_shards()
                 .contains(&pack.manifest.content_sha256, "jdk.core")
         );
         {
@@ -3297,6 +3742,7 @@ verified_raw_artifacts: Vec::new(),
             bifrost_version: semver::Version::new(0, 15, 1),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![brokk_bifrost_analysis::analyzer::semantic_model::runtime::SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(), ecosystem: "jdk".into(), package: None, module: None,
                 toolchain: Some(brokk_bifrost_analysis::analyzer::semantic_model::catalog::CatalogCoordinate { name: "jdk".into(), version: Some(semver::Version::new(21, 0, 2)) }),
                 target: Some("jvm".into()), configuration: None, production_input_digest: None,
@@ -3314,18 +3760,18 @@ verified_raw_artifacts: Vec::new(),
         ) else {
             panic!("JDK activation ready")
         };
-        assert_eq!(active.shards.len(), 1, "{:?}", active.report);
+        assert_eq!(active.shards.len(), 1, "{:?}", active.activation_report());
         assert!(
-            active.excluded_shards.contains(
+            active.excluded_shards().contains(
                 &active.shards[0].manifest.content_sha256,
                 "declarations.rejected",
             ),
             "{:?}",
-            active.report
+            active.activation_report()
         );
         let source = analyzer
             .request_row_reader_source(&catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ))
@@ -3381,7 +3827,7 @@ verified_raw_artifacts: Vec::new(),
         let same_config = composite(AnalyzerConfig::default());
         let same_source = same_config
             .request_row_reader_source(&catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ))
@@ -3399,7 +3845,7 @@ verified_raw_artifacts: Vec::new(),
         let different_config = composite(other_config);
         let different_source = different_config
             .request_row_reader_source(&catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ))
@@ -3478,7 +3924,7 @@ verified_raw_artifacts: Vec::new(),
         }
         let source = analyzer
             .request_row_reader_source(&catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ))
@@ -3489,6 +3935,7 @@ verified_raw_artifacts: Vec::new(),
             bifrost_version: semver::Version::new(0, 15, 1),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(),
                 ecosystem: "maven".into(),
                 package: None,
@@ -3532,7 +3979,7 @@ verified_raw_artifacts: Vec::new(),
             kinds.contains(&(PayloadKind::GeneratorRules, false))
                 && kinds.iter().any(|(_, owned)| *owned),
             "{kinds:?} {:?}",
-            active.report
+            active.activation_report()
         );
         // Inventory is the first request read: it must bind before touching
         // durable rows, including when an earlier request left rows behind.
@@ -3607,8 +4054,8 @@ verified_raw_artifacts: Vec::new(),
                 &catalog, &activation, &CancellationToken::new(), &[],
             )
         else { panic!("disabled pack activation ready") };
-        assert!(active.report.explanations.is_empty());
-        assert!(!active.excluded_shards.is_empty());
+        assert!(active.activation_report().explanations.is_empty());
+        assert!(!active.excluded_shards().is_empty());
         let _scope = AnalyzerQueryScope::with_outer_request(&analyzer, OuterRequest::new());
         source
             .jvm_reader(&active)
@@ -3639,7 +4086,7 @@ verified_raw_artifacts: Vec::new(),
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
         let source = analyzer
             .request_row_reader_source(&catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ))
@@ -3650,6 +4097,7 @@ verified_raw_artifacts: Vec::new(),
             bifrost_version: semver::Version::new(0, 15, 1),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(),
                 ecosystem: "maven".into(),
                 package: None,
@@ -3713,7 +4161,7 @@ verified_raw_artifacts: Vec::new(),
             before.active_model_set_hash(),
             after.active_model_set_hash(),
             "after activation: {:?}",
-            after.report
+            after.activation_report()
         );
         let second_binding = {
             let request = OuterRequest::new();
@@ -3796,6 +4244,7 @@ verified_raw_artifacts: Vec::new(),
             evidence: [("python", "pypi"), ("java", "maven")]
                 .into_iter()
                 .map(|(language, ecosystem)| SemanticModelActivationEvidence {
+            authored_block: None,
                     language: language.into(),
                     ecosystem: ecosystem.into(),
                     package: None,
@@ -3888,13 +4337,14 @@ verified_raw_artifacts: Vec::new(),
                     true,
                 )),
                 project: Arc::clone(&project),
-                catalog: catalog.pinned_catalog_source(&brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(&brokk_bifrost_core::retention_budget::RetentionBudget::for_tests())),
-                store: Arc::clone(&inventory_store),
+                catalog: catalog.pinned_catalog_source(&brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(&brokk_bifrost_core::retention_budget::RetentionBudget::for_tests())),
+                store: inventory_store.clone(),
             }));
             active.install_request_source(installed_source).unwrap();
         };
         let active = Arc::new(active);
-        let slot = super::super::authority::JvmExternalIndexSlot::new(8 << 20);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+        let slot = super::super::authority::JvmExternalIndexSlot::new(&budget, 8 << 20);
         for request_number in 0..2 {
             let _request = AnalyzerQueryScope::with_outer_request(&analyzer, OuterRequest::new());
             let ledger = Arc::new(ReadLedger::new());
@@ -3922,9 +4372,10 @@ verified_raw_artifacts: Vec::new(),
                 |_| {},
                 || {
                     assert_eq!(request_number, 0, "second request must reuse the index");
-                    super::super::external::JvmExternalDeclarationIndex::build_for_project(
+                    super::super::external::JvmExternalDeclarationIndex::build_for_project_budgeted(
                         &Default::default(),
                         project.as_ref(),
+                        &budget,
                     )
                 },
             );
@@ -4081,6 +4532,7 @@ verified_raw_artifacts: Vec::new(),
             evidence: [("python", "pypi"), ("java", "maven")]
                 .into_iter()
                 .map(|(language, ecosystem)| SemanticModelActivationEvidence {
+            authored_block: None,
                     language: language.into(),
                     ecosystem: ecosystem.into(),
                     package: None,
@@ -4172,7 +4624,7 @@ verified_raw_artifacts: Vec::new(),
                     true,
                 )),
                 project: Arc::clone(&project),
-                catalog: catalog.pinned_catalog_source(&brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(&brokk_bifrost_core::retention_budget::RetentionBudget::for_tests())),
+                catalog: catalog.pinned_catalog_source(&brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(&brokk_bifrost_core::retention_budget::RetentionBudget::for_tests())),
                 store: Arc::new(AnalyzerStore::open_ephemeral().unwrap()),
             }));
             active.install_request_source(installed_source).unwrap();
@@ -4310,6 +4762,9 @@ verified_raw_artifacts: Vec::new(),
     #[brokk_bifrost_test_macros::hardwon(
         "#9559: request reader cancellation panicked and ignored the explicit token mid-read"
     )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17057: a moved project view must not reuse the reader admitted under the earlier view"
+    )]
     fn real_request_source_reuses_one_binding_per_activation() {
         use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
             SemanticModelActivationRequest, SemanticModelRuntimeLimits,
@@ -4334,7 +4789,7 @@ verified_raw_artifacts: Vec::new(),
             }),
             project: project.clone(),
             catalog: catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ),
@@ -4388,7 +4843,7 @@ verified_raw_artifacts: Vec::new(),
                 RequestEntryKey::JvmReaderDerivation {
                     activation: active.active_model_set_hash().to_owned(),
                     view: view_digest(&request_owned_view(&active)),
-                    excluded: active.excluded_shards.digest(),
+                    excluded: active.excluded_shards().digest(),
                     questions: *source.questions_digest.get().unwrap(),
                     view_stamp: source.project.view_stamp(),
                     generation: source.project.analysis_generation(),
@@ -4397,36 +4852,34 @@ verified_raw_artifacts: Vec::new(),
             )
             .unwrap();
         assert_eq!(memo.fills.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let live = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            Arc::new(
-                brokk_bifrost_core::analyzer::project::FilesystemProject::new(root.path()).unwrap(),
-            ),
-        ));
+        let live = Arc::new(
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(root.path()).unwrap(),
+        );
         let live_source = JvmRequestRowReaderSource {
             questions_digest: Default::default(),
-            authority: source.authority.clone(),
+            authority: Arc::new(JvmSelectionAuthority {
+                config: hermetic_jvm_config(),
+                project: live.clone(),
+                digests: source.store.content_digests(),
+                verifications: source.store.toolchain_verifications(),
+            }),
             project: live.clone(),
             catalog: source.catalog.clone(),
             store: source.store.clone(),
         };
         let before = live_source.reader_entry_key(&active);
-        live.set(root.path().join("Live.java"), "class Live {}".into());
+        // The delegate canonicalizes its root, so the file must be spelled
+        // under that root (a raw temp root can sit behind a symlink).
+        let live_root = live.root().to_path_buf();
+        std::fs::write(live_root.join("Live.java"), "class Live {}").unwrap();
+        live.invalidate_cached_file_listing();
         let after = live_source.reader_entry_key(&active);
         match (&before, &after) {
             (
-                RequestEntryKey::JvmReaderDerivation {
-                    view_stamp: a,
-                    generation: ag,
-                    ..
-                },
-                RequestEntryKey::JvmReaderDerivation {
-                    view_stamp: b,
-                    generation: bg,
-                    ..
-                },
+                RequestEntryKey::JvmReaderDerivation { view_stamp: a, .. },
+                RequestEntryKey::JvmReaderDerivation { view_stamp: b, .. },
             ) => {
                 assert_ne!(a, b);
-                assert_ne!(ag, bg);
             }
             _ => unreachable!(),
         }
@@ -4439,12 +4892,29 @@ verified_raw_artifacts: Vec::new(),
         };
         assert!(!Arc::ptr_eq(&entry(before), &entry(after)));
 
+        // The derivation memo is keyed by the project view, so the admitted
+        // binding must be too: a new view derives its own reader instead of
+        // reusing one whose admitted selections belong to the earlier view.
+        let live_first = live_source
+            .jvm_reader(&active)
+            .expect("reader admitted for the first view");
+        live.invalidate_cached_file_listing();
+        let live_second = live_source
+            .jvm_reader(&active)
+            .expect("a moved view admits its own reader");
+        assert!(
+            !Arc::ptr_eq(&live_first.reader, &live_second.reader),
+            "a moved view reused the superseded reader"
+        );
+
         assert_eq!(first.binding, second.binding);
         assert!(Arc::ptr_eq(&first.reader, &second.reader));
         let key = request
             .jvm_catalog_binding(
                 active.active_model_set_hash(),
                 super::activation_view_digest(&active),
+                source.project.view_stamp(),
+                source.project.analysis_generation(),
             )
             .unwrap();
         let handle = request
@@ -4550,7 +5020,7 @@ verified_raw_artifacts: Vec::new(),
             )),
             project: Arc::clone(&project),
             catalog: catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ),
@@ -4589,7 +5059,7 @@ verified_raw_artifacts: Vec::new(),
             )),
             project: Arc::clone(&project),
             catalog: catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ),
@@ -4798,7 +5268,7 @@ verified_raw_artifacts: Vec::new(),
             }),
             project: Arc::clone(&project),
             catalog: catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ),
@@ -4815,7 +5285,7 @@ verified_raw_artifacts: Vec::new(),
                 request,
                 Arc::clone(&project),
                 &catalog.pinned_catalog_source(
-                    &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                    &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                         &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                     ),
                 ),
@@ -4866,7 +5336,7 @@ verified_raw_artifacts: Vec::new(),
                 Some(&failed_request),
                 Arc::clone(&project),
                 &catalog.pinned_catalog_source(
-                    &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                    &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                         &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests()
                     )
                 ),
@@ -4992,6 +5462,7 @@ verified_raw_artifacts: Vec::new(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 bifrost_version: semver::Version::new(0, 15, 1),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "java".into(),
                     ecosystem: "maven".into(),
                     package: None,
@@ -5033,7 +5504,9 @@ verified_raw_artifacts: Vec::new(),
                 Some(&outer),
                 Arc::clone(&source.project),
                 &source.catalog,
-                &source.store,
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    source.store.as_ref(),
+                ),
                 false,
                 CancellationToken::new(),
             )
@@ -5066,7 +5539,7 @@ verified_raw_artifacts: Vec::new(),
                     .jvm_dependency_gaps()
                     .iter()
                     .map(|gap| {
-                        assert_eq!(gap.cause, brokk_bifrost_semantic::analyzer::semantic_model::dependency::JvmDependencyGapCause::PartialCoverage);
+                        assert_eq!(gap.cause, brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGapCause::PartialCoverage);
                         gap.dependency_id.clone()
                     })
                     .collect(),
@@ -5141,6 +5614,95 @@ verified_raw_artifacts: Vec::new(),
         assert_ne!(wider.models, base.models);
         assert_ne!(wider.binding, base.binding);
         assert_eq!(wider.keys, base.keys);
+    }
+
+    #[test]
+    #[hardwon("#17359+#17358: partial Maven manifests pinned JVM reader receipts to each request")]
+    fn partial_manifest_real_reader_records_replayable_receipt() {
+        use brokk_bifrost_analysis::analyzer::common::capture_query_cache_build;
+        use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey, ReadLedger};
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("module");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(temp.path().join("pom.xml"), "<project><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>managed</artifactId><version>1</version></dependency></dependencies></dependencyManagement></project>").unwrap();
+        let pom = |version| {
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>app</artifactId><dependencies><dependency><groupId>g</groupId><artifactId>managed</artifactId></dependency><dependency><groupId>g</groupId><artifactId>missing</artifactId><version>{version}</version></dependency></dependencies></project>"
+            )
+        };
+        std::fs::write(root.join("pom.xml"), pom("1")).unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let mut config = hermetic_jvm_config();
+        config.external_dependencies.repository_roots = vec![temp.path().join("repo")];
+        config.external_dependencies.gradle_cache_roots = vec![temp.path().join("gradle")];
+        let analyzer = crate::analyzer::java::JavaAnalyzer::new_with_config(
+            Arc::clone(&project),
+            brokk_bifrost_core::analyzer::config::AnalyzerConfig {
+                jvm: config.clone(),
+                ..Default::default()
+            },
+        );
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let store = Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let source = JvmRequestRowReaderSource {
+            questions_digest: Default::default(),
+            authority: Arc::new(JvmSelectionAuthority {
+                config,
+                project: Arc::clone(&project),
+                digests: store.content_digests(),
+                verifications: store.toolchain_verifications(),
+            }),
+            project: Arc::clone(&project),
+            catalog: catalog.pinned_catalog_source(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                ),
+            ),
+            store,
+        };
+        let activation = ResolvedActiveSemanticModels::default();
+        let read = || {
+            let request = OuterRequest::new();
+            let _scope = AnalyzerQueryScope::with_outer_request(&analyzer, request);
+            let ledger = Arc::new(ReadLedger::new());
+            let _capture = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+            let (reader, receipt) = capture_query_cache_build(&analyzer, || {
+                source.jvm_reader(&activation).expect("real reader")
+            });
+            assert!(receipt.is_complete(), "reader receipt must be reusable");
+            assert!(
+                reader
+                    .reader
+                    .jvm_dependency_gaps()
+                    .iter()
+                    .any(|gap| gap.cause_label() == "partial-manifest")
+            );
+            let keys = ledger
+                .keys()
+                .iter()
+                .filter(|key| {
+                    matches!(
+                        key,
+                        ReadKey::Lookup {
+                            kind: LookupKind::ExternalSelection,
+                            ..
+                        }
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(keys.len(), 2, "both authority reads must be captured");
+            keys
+        };
+        let first = read();
+        assert_eq!(first, read());
+        std::fs::write(root.join("pom.xml"), pom("2")).unwrap();
+        assert_ne!(
+            first,
+            read(),
+            "changed declared coordinate must invalidate the receipt"
+        );
     }
 
     #[test]
@@ -5353,7 +5915,11 @@ verified_raw_artifacts: Vec::new(),
         for (name, failures, jdk_complete, jdk_certified, labels) in cases {
             let admitted = !labels.is_empty();
             // Only fixed gaps under a certified JDK leave the reader reusable.
-            let reusable = labels == ["unresolved"] && jdk_certified;
+            let reusable = jdk_certified
+                && !labels.is_empty()
+                && labels
+                    .iter()
+                    .all(|label| matches!(*label, "unresolved" | "partial-manifest"));
             let root = tempfile::tempdir().unwrap();
             let (_, catalog, _, mut source, mut active) = generated_jvm_source(root.path(), []);
             let project = Arc::clone(&source.project);
@@ -5480,6 +6046,7 @@ verified_raw_artifacts: Vec::new(),
                     bifrost_version: semver::Version::new(0, 15, 2),
                     approximate_standard_libraries: Vec::new(),
                     evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                         language: "java".into(),
                         ecosystem: "jdk".into(),
                         package: None,
@@ -5504,7 +6071,7 @@ verified_raw_artifacts: Vec::new(),
                 };
                 active = resolved;
                 source.catalog = catalog.pinned_catalog_source(
-                    &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                    &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                         &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                     ),
                 );
@@ -5784,7 +6351,7 @@ verified_raw_artifacts: Vec::new(),
             }),
             project,
             catalog: catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ),
@@ -5820,6 +6387,7 @@ verified_raw_artifacts: Vec::new(),
                 bifrost_version: semver::Version::new(0, 15, 1),
                 approximate_standard_libraries: Vec::new(),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "java".into(),
                     ecosystem: "maven".into(),
                     package: None,
@@ -5839,8 +6407,7 @@ verified_raw_artifacts: Vec::new(),
             else {
                 panic!("production activates")
             };
-            source
-                .store
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(source.store.as_ref())
                 .conn
                 .execute(|conn| {
                     conn.execute_batch(
@@ -5852,15 +6419,16 @@ verified_raw_artifacts: Vec::new(),
                 })
                 .unwrap();
             let writes = || {
-                source
-                    .store
-                    .conn
-                    .execute(|conn| {
-                        conn.query_row("SELECT count FROM publication_writes", [], |row| {
-                            row.get::<_, i64>(0)
-                        })
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    source.store.as_ref(),
+                )
+                .conn
+                .execute(|conn| {
+                    conn.query_row("SELECT count FROM publication_writes", [], |row| {
+                        row.get::<_, i64>(0)
                     })
-                    .unwrap()
+                })
+                .unwrap()
             };
             let bind = || {
                 let analyzer =
@@ -5889,20 +6457,22 @@ verified_raw_artifacts: Vec::new(),
                     task.join().unwrap();
                 });
             } else {
-                source
-                    .store
-                    .conn
-                    .execute(|conn| conn.execute_batch("PRAGMA query_only=ON"))
-                    .unwrap();
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    source.store.as_ref(),
+                )
+                .conn
+                .execute(|conn| conn.execute_batch("PRAGMA query_only=ON"))
+                .unwrap();
                 source
                     .publish_activation(&active, &CancellationToken::new())
                     .unwrap();
                 assert_eq!(writes(), 0);
-                source
-                    .store
-                    .conn
-                    .execute(|conn| conn.execute_batch("PRAGMA query_only=OFF"))
-                    .unwrap();
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    source.store.as_ref(),
+                )
+                .conn
+                .execute(|conn| conn.execute_batch("PRAGMA query_only=OFF"))
+                .unwrap();
                 let cancelled = CancellationToken::new();
                 cancelled.cancel();
                 assert!(matches!(
@@ -5918,20 +6488,23 @@ verified_raw_artifacts: Vec::new(),
                 bind();
                 assert_eq!(writes(), before);
             }
-            let expected = source
-                .store
-                .conn
-                .execute(|conn| {
-                    conn.query_row("SELECT count(*) FROM jvm_external_owners", [], |row| {
-                        row.get::<_, i64>(0)
-                    })
+            let expected = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                source.store.as_ref(),
+            )
+            .conn
+            .execute(|conn| {
+                conn.query_row("SELECT count(*) FROM jvm_external_owners", [], |row| {
+                    row.get::<_, i64>(0)
                 })
-                .unwrap();
+            })
+            .unwrap();
             assert!(expected > 0);
             assert_eq!(writes(), expected);
             // A different projection identity must be replaced on activation.
             rewrite_test_certificates(
-                &source.store,
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    source.store.as_ref(),
+                ),
                 "UPDATE stale_certificate SET projection_identity=zeroblob(32)",
             );
             source
@@ -5941,7 +6514,9 @@ verified_raw_artifacts: Vec::new(),
             // A different source identity retains the existing equality contract:
             // equal rows certify availability without rewriting either rows or identity.
             rewrite_test_certificates(
-                &source.store,
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    source.store.as_ref(),
+                ),
                 "UPDATE stale_certificate SET source_identity='other-source'",
             );
             source
@@ -5951,14 +6526,16 @@ verified_raw_artifacts: Vec::new(),
             // A different identity with a conflicting certified projection stays
             // unavailable instead of overwriting a provider with different rows.
             rewrite_test_certificates(
-                &source.store,
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    source.store.as_ref(),
+                ),
                 "UPDATE stale_certificate SET projected_rows_sha256=zeroblob(32)",
             );
             source
                 .publish_activation(&active, &CancellationToken::new())
                 .unwrap();
             let diagnostics = active
-                .report
+                .activation_report()
                 .publication_diagnostics
                 .lock()
                 .unwrap()
@@ -5970,7 +6547,9 @@ verified_raw_artifacts: Vec::new(),
                 "{diagnostics:?}"
             );
             // A real store write error must also preserve successful activation.
-            source.store.conn.execute_fixture(|conn| conn.execute_batch(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(source.store.as_ref())
+                .conn
+                .execute_fixture(|conn| conn.execute_batch(
                 "DELETE FROM jvm_external_provider_publications;
                  CREATE TRIGGER reject_publication BEFORE INSERT ON jvm_external_provider_publications
                  BEGIN SELECT RAISE(ABORT, 'forced publication write error'); END;"
@@ -5979,7 +6558,7 @@ verified_raw_artifacts: Vec::new(),
                 .publish_activation(&active, &CancellationToken::new())
                 .unwrap();
             let diagnostics = active
-                .report
+                .activation_report()
                 .publication_diagnostics
                 .lock()
                 .unwrap()
@@ -6006,7 +6585,26 @@ verified_raw_artifacts: Vec::new(),
             SemanticModelResolutionOutcome, SemanticModelRuntimeLimits,
             resolve_active_semantic_models,
         };
-        // The mode is fixed per process; nextest runs each test in its own.
+        // Hosted mode and its miss counter are process-wide. Isolate them even
+        // when libtest runs this test alongside non-hosted tests in one process.
+        const CHILD: &str = "BIFROST_TEST_HOSTED_CATALOG_BIND_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "analyzer::jvm::catalog_reader::tests::hosted_bind_answers_an_uncertified_provider_without_publishing",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "child test failed or did not run:\n{stdout}\n{stderr}"
+            );
+            return;
+        }
         brokk_bifrost_core::hosted_resident::configure(true).unwrap();
         let root = tempfile::tempdir().unwrap();
         let (_, catalog, _, source, empty) = generated_jvm_source(root.path(), []);
@@ -6016,6 +6614,7 @@ verified_raw_artifacts: Vec::new(),
             bifrost_version: semver::Version::new(0, 15, 1),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(),
                 ecosystem: "maven".into(),
                 package: None,
@@ -6041,8 +6640,8 @@ verified_raw_artifacts: Vec::new(),
             .publish_activation(&empty, &CancellationToken::new())
             .unwrap();
         let published = || {
-            source
-                .store
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(source
+                .store.as_ref())
                 .conn
                 .execute(|conn| {
                     conn.query_row(
@@ -6153,6 +6752,7 @@ verified_raw_artifacts: Vec::new(),
             bifrost_version: semver::Version::new(0, 15, 1),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(),
                 ecosystem: "maven".into(),
                 package: None,
@@ -6265,20 +6865,20 @@ verified_raw_artifacts: Vec::new(),
         };
         assert_eq!(
             handle
-                .provider_certificate_status(&source.store, &cancellation)
+                .provider_certificate_status(source.store.as_ref(), &cancellation)
                 .unwrap(),
             vec![(0, ProviderPublication::Unavailable), (1, missing.clone())],
         );
         let outcomes = vec![(0, ProviderPublication::Certified), (1, missing)];
         assert_eq!(
             handle
-                .publish_providers(&source.store, &cancellation)
+                .publish_providers(source.store.as_ref(), &cancellation)
                 .unwrap(),
             outcomes,
         );
         assert_eq!(
             handle
-                .provider_certificate_status(&source.store, &cancellation)
+                .provider_certificate_status(source.store.as_ref(), &cancellation)
                 .unwrap(),
             outcomes,
         );
@@ -6296,7 +6896,7 @@ verified_raw_artifacts: Vec::new(),
                 Some(&request),
                 Arc::clone(&source.project),
                 &source.catalog,
-                &source.store,
+                source.store.as_ref(),
                 true,
                 cancellation,
             )
@@ -6381,7 +6981,7 @@ verified_raw_artifacts: Vec::new(),
             reader: &reader,
             projection_calls: &std::sync::atomic::AtomicUsize::new(0),
         }
-        .publish_providers(&source.store, &cancellation, |certificate| {
+        .publish_providers(source.store.as_ref(), &cancellation, |certificate| {
             certificates.push(certificate);
         })
         .unwrap();
@@ -6422,14 +7022,15 @@ verified_raw_artifacts: Vec::new(),
         // Admit the production through an evaluated exclusion, as
         // request_source_opens_family_when_provider_publication_is_not_writable
         // does, so that without the refusal this bind is Ready.
-        activation.excluded_shards =
+        activation.set_excluded_shards(
             brokk_bifrost_analysis::analyzer::store::active_models::ActivationExclusions::new(
                 [(
                     pack.manifest.content_sha256.clone(),
                     "declarations.widget".into(),
                 )]
                 .into(),
-            );
+            ),
+        );
         let analyzer = crate::analyzer::java::JavaAnalyzer::new_with_config(
             Arc::clone(&source.project),
             hermetic_analyzer_config(),
@@ -6488,6 +7089,75 @@ verified_raw_artifacts: Vec::new(),
     }
 
     #[test]
+    fn request_reader_refusal_counters_include_memo_hits() {
+        const CHILD: &str = "JVM_READER_COUNTER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "analyzer::jvm::catalog_reader::tests::request_reader_refusal_counters_include_memo_hits"])
+                .env(CHILD, "1")
+                .env("BIFROST_COUNTERS", "1")
+                .env("BIFROST_SQL_PROFILE", root.path().join("profile.jsonl"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed: {output:?}\nstderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (_, _, key, source, activation) = generated_jvm_source(root.path(), []);
+        let analyzer = crate::analyzer::java::JavaAnalyzer::new_with_config(
+            Arc::clone(&source.project),
+            hermetic_analyzer_config(),
+        );
+        let incomplete = JvmRequestRowReaderSource {
+            questions_digest: Default::default(),
+            authority: Arc::new(Authority {
+                project: Arc::clone(&source.project),
+                key,
+                complete: false,
+            }),
+            project: Arc::clone(&source.project),
+            catalog: source.catalog.clone(),
+            store: Arc::clone(&source.store),
+        };
+        let before = brokk_bifrost_core::profiling::counters_snapshot().unwrap();
+        for (reader, message) in [
+            (&incomplete, "JVM selection incomplete"),
+            (&source, "JVM selection shards unavailable"),
+        ] {
+            let request = OuterRequest::new();
+            let _scope = AnalyzerQueryScope::with_outer_request(&analyzer, Arc::clone(&request));
+            for _ in 0..2 {
+                assert_eq!(
+                    reader.jvm_reader(&activation).err(),
+                    Some(FamilyOpen::jvm(message))
+                );
+            }
+            let memo = request
+                .resource::<ReaderDerivationMemo, std::convert::Infallible>(
+                    reader.reader_entry_key(&activation),
+                    || panic!("memo was not installed"),
+                )
+                .unwrap();
+            assert_eq!(memo.fills.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+        let after = brokk_bifrost_core::profiling::counters_snapshot().unwrap();
+        let delta = brokk_bifrost_core::profiling::counters_delta(&before, &after);
+        assert_eq!(
+            delta.get("jvm.reader.refusal.selection_incomplete"),
+            Some(&2)
+        );
+        assert_eq!(
+            delta.get("jvm.reader.refusal.selection_shards_unavailable"),
+            Some(&2)
+        );
+    }
+
+    #[test]
     #[hardwon("#9559: conflicting provider certificates admitted a Ready reader")]
     #[expect(
         clippy::disallowed_methods,
@@ -6497,7 +7167,12 @@ verified_raw_artifacts: Vec::new(),
         use brokk_bifrost_analysis::analyzer::store::writer::StoreWriter;
         let root = tempfile::tempdir().unwrap();
         let (pack, catalog, key, source, mut activation) = generated_jvm_source(root.path(), []);
-        let StoreWriter::Local(writer) = &source.store.conn else {
+        let StoreWriter::Local(writer) =
+            &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                source.store.as_ref(),
+            )
+            .conn
+        else {
             panic!("ephemeral writer")
         };
         writer
@@ -6543,19 +7218,20 @@ verified_raw_artifacts: Vec::new(),
             source.jvm_reader(&activation).err(),
             Some(FamilyOpen::jvm("JVM selection shards unavailable"))
         );
-        activation.excluded_shards =
+        activation.set_excluded_shards(
             brokk_bifrost_analysis::analyzer::store::active_models::ActivationExclusions::new(
                 [(
                     pack.manifest.content_sha256.clone(),
                     "declarations.widget".into(),
                 )]
                 .into(),
-            );
+            ),
+        );
         source
             .jvm_reader(&activation)
             .expect("evaluated exclusion permits a selected production");
         // The active hash is unchanged: membership must also key exclusions.
-        activation.excluded_shards = Default::default();
+        activation.set_excluded_shards(Default::default());
         assert_eq!(
             source.jvm_reader(&activation).err(),
             Some(FamilyOpen::jvm("JVM selection shards unavailable"))
@@ -6597,30 +7273,32 @@ verified_raw_artifacts: Vec::new(),
             Some(FamilyOpen::jvm("JVM selection shards unavailable"))
         );
         drop(_scope);
-        activation.excluded_shards =
+        activation.set_excluded_shards(
             brokk_bifrost_analysis::analyzer::store::active_models::ActivationExclusions::new(
                 [(
                     pack.manifest.content_sha256.clone(),
                     "declarations.widget".into(),
                 )]
                 .into(),
-            );
+            ),
+        );
         {
             let _scope = AnalyzerQueryScope::with_outer_request(&analyzer, OuterRequest::new());
             conflicting
                 .jvm_reader(&activation)
                 .expect("identical projected rows certify another generated source");
         }
-        let provider_id: String = conflicting
-            .store
-            .read_conn()
-            .unwrap()
-            .query_row(
-                "SELECT semantic_sha256 FROM jvm_external_provider_publications",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let provider_id: String = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            conflicting.store.as_ref(),
+        )
+        .read_conn()
+        .unwrap()
+        .query_row(
+            "SELECT semantic_sha256 FROM jvm_external_provider_publications",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
         let mismatched_store = Arc::new(AnalyzerStore::open_ephemeral().unwrap());
         assert_eq!(
             mismatched_store
@@ -6759,6 +7437,7 @@ verified_raw_artifacts: Vec::new(),
             bifrost_version: semver::Version::new(0, 15, 1),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(),
                 ecosystem: "maven".into(),
                 package: None,
@@ -6793,14 +7472,14 @@ verified_raw_artifacts: Vec::new(),
                 ) == Some(0)
             })
             .collect::<Vec<_>>();
-        assert_eq!(owned.len(), 1, "{:?}", active.report);
+        assert_eq!(owned.len(), 1, "{:?}", active.activation_report());
         assert_eq!(owned[0].descriptor.shard_id, "declarations.widget");
         assert!(
             active
-                .excluded_shards
+                .excluded_shards()
                 .contains(&pack.manifest.content_sha256, "declarations.gadget"),
             "{:?}",
-            active.report
+            active.activation_report()
         );
 
         let store = Arc::new(AnalyzerStore::open_ephemeral().unwrap());
@@ -6813,7 +7492,7 @@ verified_raw_artifacts: Vec::new(),
             }),
             project,
             catalog: catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ),
@@ -6832,6 +7511,7 @@ verified_raw_artifacts: Vec::new(),
         whole_request
             .evidence
             .push(SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "java".into(),
                 ecosystem: "maven".into(),
                 package: Some(
@@ -6873,7 +7553,7 @@ verified_raw_artifacts: Vec::new(),
                 .count(),
             2,
             "{:?}",
-            whole.report
+            whole.activation_report()
         );
         let whole_rows = |source: &JvmRequestRowReaderSource| {
             let reader = source.jvm_reader(&whole).expect("whole production binds");
@@ -6890,6 +7570,115 @@ verified_raw_artifacts: Vec::new(),
         };
         let whole_before = whole_rows(&source);
         assert!(whole_before > 0);
+
+        // Real binder path: a replayable selection mints the sealed witness.
+        struct ReplayableAuthority(Arc<dyn ExternalSelectionAuthority>, bool);
+        impl ExternalSelectionAuthority for ReplayableAuthority {
+            fn basis(
+                &self,
+                _: &ExternalSelectionQuestion,
+                _: [u8; 32],
+            ) -> Option<brokk_bifrost_core::analyzer::external_selection::JvmDependencyBasis>
+            {
+                None
+            }
+            fn answer_under_basis(
+                &self,
+                _: &ExternalSelectionQuestion,
+                _: &brokk_bifrost_core::analyzer::external_selection::JvmDependencyBasis,
+            ) -> Option<[u8; 32]> {
+                None
+            }
+            fn questions(&self) -> Vec<ExternalSelectionQuestion> {
+                self.0.questions()
+            }
+            fn answer(
+                &self,
+                request: &OuterRequest,
+                question: &ExternalSelectionQuestion,
+                retry: &SelectionRetry,
+                cancellation: &CancellationToken,
+            ) -> Result<Arc<VerifiedSelection>, SelectionRefused> {
+                let answer = self.0.answer(request, question, retry, cancellation)?;
+                let unrelated_open =
+                    self.1 && question.kind == ExternalSelectionQuestionKind::Dependencies;
+                Ok(Arc::new(VerifiedSelection {
+                    question_digest: answer.question_digest,
+                    answer_digest: answer.answer_digest,
+                    view_stamp: answer.view_stamp.clone(),
+                    verified: true,
+                    certified: answer.complete && !unrelated_open,
+                    complete: answer.complete && !unrelated_open,
+                    only_replayable_gaps: answer.only_replayable_gaps && !unrelated_open,
+                    records: Arc::clone(&answer.records),
+                }))
+            }
+        }
+        let replayable = JvmRequestRowReaderSource {
+            questions_digest: Default::default(),
+            authority: Arc::new(ReplayableAuthority(Arc::clone(&source.authority), false)),
+            project: Arc::clone(&source.project),
+            catalog: source.catalog.clone(),
+            store: Arc::clone(&source.store),
+        };
+        let first_key = {
+            let _new_request =
+                AnalyzerQueryScope::with_outer_request(&analyzer, OuterRequest::new());
+            let first = replayable.jvm_reader(&whole).unwrap();
+            let provider = first
+                .certified_providers
+                .iter()
+                .next()
+                .expect("certified provider");
+            let key = first
+                .confinement_key(provider)
+                .expect("verified binder witness");
+            assert!(key.permits_cross_request_reuse());
+            let mut wrong = first.clone();
+            wrong.binding = ReaderBinding([42; 32]);
+            assert!(wrong.confinement_key(provider).is_none());
+            key
+        };
+        {
+            let _new_request =
+                AnalyzerQueryScope::with_outer_request(&analyzer, OuterRequest::new());
+            let second = replayable.jvm_reader(&whole).unwrap();
+            let provider = second
+                .certified_providers
+                .iter()
+                .next()
+                .expect("certified provider");
+            let second_key = second.confinement_key(provider).unwrap();
+            assert_ne!(second_key, first_key);
+            assert!(first_key.equivalent_durable_snapshot(&second_key));
+            assert_eq!(
+                second.clone().confinement_key(provider),
+                second.confinement_key(provider)
+            );
+        }
+
+        let nonreplayable = JvmRequestRowReaderSource {
+            questions_digest: Default::default(),
+            authority: Arc::new(ReplayableAuthority(Arc::clone(&source.authority), true)),
+            project: Arc::clone(&source.project),
+            catalog: source.catalog.clone(),
+            store: Arc::clone(&source.store),
+        };
+        {
+            let _new_request =
+                AnalyzerQueryScope::with_outer_request(&analyzer, OuterRequest::new());
+            let pinned = nonreplayable.jvm_reader(&whole).unwrap();
+            let provider = pinned.certified_providers.iter().next().unwrap();
+            let key = pinned
+                .confinement_key(provider)
+                .expect("fresh certified pin");
+            assert!(!key.permits_cross_request_reuse());
+            assert!(!key.equivalent_durable_snapshot(&first_key));
+            assert!(pinned.confinement_key("uncertified-provider").is_none());
+            let mut wrong = pinned.clone();
+            wrong.binding = ReaderBinding([42; 32]);
+            assert!(wrong.confinement_key(provider).is_none());
+        }
 
         // Excluding the entire production is safe: no active shard selects its
         // published provider, and the narrowed catalog view must be empty.
@@ -6977,7 +7766,7 @@ verified_raw_artifacts: Vec::new(),
                 .iter()
                 .all(|shard| shard.source_kind == CatalogPackSourceKind::EphemeralWorkspace),
             "{:?}",
-            shadowed.report
+            shadowed.activation_report()
         );
         assert_eq!(
             source.jvm_reader(&shadowed).err(),
@@ -7076,7 +7865,7 @@ verified_raw_artifacts: Vec::new(),
                 &request,
                 Arc::clone(&project),
                 &catalog.pinned_catalog_source(
-                    &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                    &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                         &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                     ),
                 ),
@@ -7115,7 +7904,7 @@ verified_raw_artifacts: Vec::new(),
             &curated_request,
             Arc::clone(&project),
             &catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ),
@@ -7144,7 +7933,7 @@ verified_raw_artifacts: Vec::new(),
             &partial_request,
             Arc::clone(&project),
             &catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ),
@@ -7167,7 +7956,7 @@ verified_raw_artifacts: Vec::new(),
         assert!(matches!(
             partial.publish_providers(&partial_store, &CancellationToken::new()),
             Err(JvmCatalogReaderError::Open(
-                "curated JVM pack partially selected"
+                JvmCatalogOpenReason::CuratedPackPartiallySelected
             ))
         ));
         let readonly = AnalyzerStore::open_ephemeral().unwrap();
@@ -7182,7 +7971,7 @@ verified_raw_artifacts: Vec::new(),
         assert!(matches!(
             curated.publish_providers(&readonly, &CancellationToken::new()),
             Err(JvmCatalogReaderError::Open(
-                "curated JVM provider unpublished on a read-only store"
+                JvmCatalogOpenReason::CuratedProviderUnpublished
             ))
         ));
         let curated_store = AnalyzerStore::open_ephemeral().unwrap();
@@ -7209,7 +7998,7 @@ verified_raw_artifacts: Vec::new(),
         let duplicate_store = AnalyzerStore::open_ephemeral().unwrap();
         let duplicate_reader = catalog
             .pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             )
@@ -7332,7 +8121,7 @@ verified_raw_artifacts: Vec::new(),
         // A live certificate cannot override stale membership in the pinned view.
         let mut stale_reader = catalog
             .pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             )
@@ -7483,7 +8272,7 @@ verified_raw_artifacts: Vec::new(),
             &request,
             project,
             &catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ),
@@ -7613,6 +8402,7 @@ verified_raw_artifacts: Vec::new(),
                 .filter(|owner| owner.guard.is_none()),
             members.iter().map(AsRef::as_ref),
             true,
+            &brokk_bifrost_core::hash::HashMap::default(),
         )
         .unwrap();
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
@@ -7649,7 +8439,7 @@ verified_raw_artifacts: Vec::new(),
             &request,
             project,
             &catalog.pinned_catalog_source(
-                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                     &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                 ),
             ),
@@ -7686,19 +8476,165 @@ verified_raw_artifacts: Vec::new(),
         assert!(
             flags
                 .iter()
-                .any(|(name, flag)| name == &Value::Text("additional".into())
-                    && flag == &Value::Integer(1)),
+                .any(|(name, flag)| name == &brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogValue::Text("additional".into())
+                    && flag == &brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogValue::Integer(1)),
             "{flags:?}"
         );
         assert!(
             flags
                 .iter()
-                .any(|(name, flag)| name != &Value::Text("additional".into())
-                    && flag == &Value::Integer(0)),
+                .any(|(name, flag)| name != &brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogValue::Text("additional".into())
+                    && flag == &brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogValue::Integer(0)),
             "{flags:?}"
         );
         assert_eq!(actual.members, expected.members);
         assert_eq!(actual.supertypes, expected.supertypes);
+    }
+
+    #[test]
+    #[hardwon(
+        "#17104: a Declared parent id in another shard dropped the public parent edge and zeroed a complete cross-module owner"
+    )]
+    fn pinned_projection_resolves_cross_shard_declared_parents() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            SessionPackSource, SessionPackSourceKind, validate_pack,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            AuthoredSemanticModelPack, CompilerOptions, DecodeLimits, compile_pack,
+        };
+        use serde_json::{Value as JsonValue, json};
+        let mut source: JsonValue = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../bifrost-analysis/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        source["schema_version"] =
+            json!(brokk_bifrost_analysis::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+        source["compatibility"] = json!({});
+        let base_shard = source["shards"][0].clone();
+        {
+            let payload = &mut source["shards"][0]["payload"];
+            payload["types"][0]["hierarchy"] =
+                json!([{"hierarchy_kind":"extends","target":{"kind":"declared","id":"type.base"}}]);
+            payload["types"][0]["jvm_inventory"] = json!({
+                "callables_complete":true,"values_complete":true,"types_complete":true,
+                "supertypes_complete":true,
+                "supertypes":[{"hierarchy_kind":"extends","target":{"kind":"declared","id":"type.base"}}],
+                "nested_types":[],"additional_members":[]
+            });
+        }
+        let mut base = base_shard;
+        base["id"] = json!("base-shard");
+        base["payload"]["types"][0]["id"] = json!("type.base");
+        base["payload"]["types"][0]["name"] = json!("com.acme.Base");
+        base["payload"]["types"][0]["hierarchy"] = json!([]);
+        base["payload"]["members"] = json!([]);
+        base["payload"]["relations"] = json!([]);
+        source["shards"].as_array_mut().unwrap().push(base);
+        let authored: AuthoredSemanticModelPack = serde_json::from_value(source).unwrap();
+        let pack = compile_pack(&authored, &CompilerOptions::default()).unwrap();
+        let _validated = validate_pack(&pack, &DecodeLimits::default()).unwrap();
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        catalog
+            .register_compiled_pack(
+                &pack,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::EphemeralWorkspace,
+                    source_id: "projection-cross-shard".into(),
+                },
+            )
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(root.path(), Language::Java));
+        let selection = |digest, records: Arc<dyn std::any::Any + Send + Sync>| VerifiedSelection {
+            question_digest: [1; 32],
+            answer_digest: digest,
+            view_stamp: project.view_stamp(),
+            verified: false,
+            certified: false,
+            complete: true,
+            only_replayable_gaps: false,
+            records,
+        };
+        let dependencies = selection(
+            [2; 32],
+            Arc::new(Some(
+                ExternalInventorySelection::empty_for_catalog_reader_test(),
+            )),
+        );
+        let jdk = selection([3; 32], Arc::new(()));
+        let request = OuterRequest::new();
+        let handle = open_jvm_catalog_reader(
+            &request,
+            project,
+            &catalog.pinned_catalog_source(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                ),
+            ),
+            &dependencies,
+            &jdk,
+            Vec::new(),
+            CuratedAuthority {
+                admitted_digest: [4; 32],
+                shards: pack
+                    .manifest
+                    .shards
+                    .iter()
+                    .filter(|descriptor| descriptor.shard_id != "base-shard")
+                    .map(|descriptor| CuratedShard {
+                        kind: CatalogPackSourceKind::EphemeralWorkspace,
+                        manifest_digest: pack.manifest.content_sha256.clone(),
+                        shard_id: descriptor.shard_id.clone(),
+                    })
+                    .collect(),
+            },
+            [0; 32],
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let membership = handle.membership().unwrap();
+        assert!(
+            membership
+                .iter()
+                .all(|row| row.shard_id.as_deref() != Some("base-shard"))
+        );
+        let widget_row = membership
+            .iter()
+            .find(|row| row.shard_id.as_deref() == Some("declarations.widget"))
+            .expect("widget shard pinned");
+        let actual = handle
+            .external_projection(widget_row, &CancellationToken::new())
+            .unwrap()
+            .unwrap();
+        let owner = actual
+            .owners
+            .iter()
+            .find(|row| {
+                row[1]
+                    == brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogValue::Text(
+                        "com.acme.Widget".into(),
+                    )
+            })
+            .expect("widget owner projected");
+        assert_eq!(
+            owner[2..6],
+            [
+                brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogValue::Integer(1),
+                brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogValue::Integer(1),
+                brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogValue::Integer(1),
+                brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogValue::Integer(1)
+            ],
+            "a complete cross-module owner keeps every coverage bit"
+        );
+        assert_eq!(actual.supertypes.len(), 1);
+        assert_eq!(
+            actual.supertypes[0][2],
+            brokk_bifrost_analysis::analyzer::store::model_catalog::CatalogValue::Text(
+                "com.acme.Base".into()
+            ),
+            "the cross-shard Declared parent keeps its public edge"
+        );
     }
 
     #[test]
@@ -7711,9 +8647,13 @@ verified_raw_artifacts: Vec::new(),
             CatalogOptions::default(),
         )
         .unwrap();
-        let base: Arc<dyn Project> = Arc::new(TestProject::new(root.path(), Language::Java));
-        let overlay = Arc::new(OverlayProject::new(base));
-        let project: Arc<dyn Project> = overlay.clone();
+        let mutable_project = Arc::new(
+            brokk_bifrost_analysis::analyzer::store_support::test_support::operation_fixture_support::MutableGenerationProject::new(
+                root.path(),
+                Language::Java,
+            ),
+        );
+        let project: Arc<dyn Project> = mutable_project.clone();
         let selection =
             |answer_digest, records: Arc<dyn std::any::Any + Send + Sync>| VerifiedSelection {
                 question_digest: [1; 32],
@@ -7742,7 +8682,7 @@ verified_raw_artifacts: Vec::new(),
                 &request,
                 project.clone(),
                 &catalog.pinned_catalog_source(
-                    &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                    &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                         &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
                     ),
                 ),
@@ -7794,14 +8734,16 @@ verified_raw_artifacts: Vec::new(),
         .unwrap();
         locked.execute_batch("BEGIN EXCLUSIVE").unwrap();
         assert!(matches!(
-            CatalogRowReader::owned_rows(first.as_ref(), "SELECT * FROM locked.locked_value", &[], &CancellationToken::new()),
+            CatalogRowReader::owned_rows(first.as_ref(), "SELECT * FROM locked.locked_value", &[], &CancellationToken::new()).map_err(CatalogError::from),
             Err(CatalogError::FamilyOpen(open)) if open == FamilyOpen::jvm("JVM catalog busy")
         ));
         locked.execute_batch("ROLLBACK").unwrap();
         let changed_jdk = selection([5; 32], Arc::new(()));
         assert!(!Arc::ptr_eq(&first, &open(&changed_jdk, [4; 32])));
         assert!(!Arc::ptr_eq(&first, &open(&jdk, [6; 32])));
-        overlay.set(root.path().join("Changed.java"), "class Changed {}".into());
+        // A membership change advances the project generation; the old handle
+        // must fail closed rather than serve the pinned membership.
+        mutable_project.advance();
         assert!(matches!(
             first.membership(),
             Err(JvmCatalogReaderError::Stale)
@@ -7812,7 +8754,7 @@ verified_raw_artifacts: Vec::new(),
             Err(JvmCatalogReaderError::Closed)
         ));
         assert!(matches!(
-            CatalogRowReader::owned_rows(first.as_ref(), "SELECT 1", &[], &CancellationToken::new()),
+            CatalogRowReader::owned_rows(first.as_ref(), "SELECT 1", &[], &CancellationToken::new()).map_err(CatalogError::from),
             Err(CatalogError::FamilyOpen(open)) if open == FamilyOpen::jvm("JVM catalog reader invalidated")
         ));
     }
@@ -7888,6 +8830,7 @@ verified_raw_artifacts: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(),
                 ecosystem: "maven".into(),
                 package: None,
@@ -7916,7 +8859,7 @@ verified_raw_artifacts: Vec::new(),
         );
         let (_, _, _, mut source, _) = generated_jvm_source(root.path(), []);
         source.catalog = catalog.pinned_catalog_source(
-            &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+            &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                 &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
             ),
         );
@@ -7924,7 +8867,7 @@ verified_raw_artifacts: Vec::new(),
             .publish_activation(&active, &CancellationToken::new())
             .unwrap();
         let direct_diagnostics = active
-            .report
+            .activation_report()
             .publication_diagnostics
             .lock()
             .unwrap()
@@ -7969,7 +8912,7 @@ verified_raw_artifacts: Vec::new(),
         );
         let first_diagnostics = snapshot
             .active_models()
-            .report
+            .activation_report()
             .publication_diagnostics
             .lock()
             .unwrap()
@@ -8080,6 +9023,7 @@ verified_raw_artifacts: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(),
                 ecosystem: "maven".into(),
                 package: None,
@@ -8106,7 +9050,7 @@ verified_raw_artifacts: Vec::new(),
 
         let (_, _, _, mut source, _) = generated_jvm_source(root.path(), []);
         source.catalog = catalog.pinned_catalog_source(
-            &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+            &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                 &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
             ),
         );
@@ -8114,7 +9058,7 @@ verified_raw_artifacts: Vec::new(),
             .publish_activation(&active, &CancellationToken::new())
             .unwrap();
         let diagnostics = active
-            .report
+            .activation_report()
             .publication_diagnostics
             .lock()
             .unwrap()
@@ -8191,6 +9135,7 @@ verified_raw_artifacts: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "java".into(),
                 ecosystem: "maven".into(),
                 package: None,
@@ -8247,7 +9192,7 @@ verified_raw_artifacts: Vec::new(),
         .unwrap();
         let (_, _, _, mut missing_source, _) = generated_jvm_source(root.path(), []);
         missing_source.catalog = empty_catalog.pinned_catalog_source(
-            &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+            &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
                 &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
             ),
         );
@@ -8256,7 +9201,7 @@ verified_raw_artifacts: Vec::new(),
             .unwrap();
         let diagnostics = snapshot
             .active_models()
-            .report
+            .activation_report()
             .publication_diagnostics
             .lock()
             .unwrap()

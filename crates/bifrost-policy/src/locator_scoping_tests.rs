@@ -52,9 +52,23 @@ fn compile_callable_pack(
     owner_fqn: &str,
     member: &str,
 ) -> CompiledSemanticModelPack {
+    compile_callable_pack_with_root_alias(
+        pack_id, language, ecosystem, package, owner_fqn, member, None,
+    )
+}
+
+fn compile_callable_pack_with_root_alias(
+    pack_id: &str,
+    language: &str,
+    ecosystem: &str,
+    package: &str,
+    owner_fqn: &str,
+    member: &str,
+    root_alias: Option<&str>,
+) -> CompiledSemanticModelPack {
     let type_id = format!("type.{pack_id}.owner");
     let member_id = format!("member.{pack_id}.{}", member.to_ascii_lowercase());
-    let source = json!({
+    let mut source = json!({
         "schema_version": 2,
         "pack_id": pack_id,
         "version": "1.0.0",
@@ -98,12 +112,87 @@ fn compile_callable_pack(
             }
         }]
     });
+    if let Some(alias) = root_alias {
+        source["shards"][0]["payload"]["types"][0]["aliases"] = json!([alias]);
+    }
     compile_source(
         SourceFormat::Json,
         &serde_json::to_vec(&source).unwrap(),
         &CompilerOptions::default(),
     )
     .unwrap_or_else(|diagnostics| panic!("compile {pack_id}: {diagnostics:#?}"))
+}
+
+fn compile_python_inherited_pack() -> CompiledSemanticModelPack {
+    let base_id = "type.test.python.owner.base";
+    let child_id = "type.test.python.owner.child";
+    let source = json!({
+        "schema_version": 2,
+        "pack_id": "test.python.owner",
+        "version": "1.0.0",
+        "producer": {"name": "test-fixture", "version": "1.0.0"},
+        "language": "python",
+        "ecosystem": "pypi",
+        "compatibility": {"bifrost": "*", "toolchains": []},
+        "provenance": {"source": "test:locator-scoping"},
+        "license": "NOASSERTION",
+        "completeness": "complete",
+        "safety": {"generated_code_only": false, "review_required": false},
+        "shards": [{
+            "id": "decl.test.python.owner",
+            "activation": [{"package": {"name": "pkg"}}],
+            "payload": {
+                "kind": "declaration_facts",
+                "types": [
+                    {
+                        "id": base_id,
+                        "name": "pkg.Base",
+                        "type_kind": "class",
+                        "visibility": "public",
+                        "locator": {
+                            "kind": "artifact",
+                            "path": "test.python.owner/api",
+                            "symbol": "pkg.Base"
+                        }
+                    },
+                    {
+                        "id": child_id,
+                        "name": "pkg.Child",
+                        "type_kind": "class",
+                        "visibility": "public",
+                        "hierarchy": [{
+                            "hierarchy_kind": "extends",
+                            "target": {"kind": "declared", "id": base_id}
+                        }],
+                        "locator": {
+                            "kind": "artifact",
+                            "path": "test.python.owner/api",
+                            "symbol": "pkg.Child"
+                        }
+                    }
+                ],
+                "members": [{
+                    "id": "member.test.python.owner.base.run",
+                    "owner": base_id,
+                    "name": "run",
+                    "member_kind": "method",
+                    "visibility": "public",
+                    "signature": {"parameters": []},
+                    "locator": {
+                        "kind": "artifact",
+                        "path": "test.python.owner/api",
+                        "symbol": "pkg.Base.run"
+                    }
+                }]
+            }
+        }]
+    });
+    compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap_or_else(|diagnostics| panic!("compile test.python.owner: {diagnostics:#?}"))
 }
 
 fn build_multi_family_overlay(jvm_selection_incomplete: bool) -> Arc<SemanticModelOverlay> {
@@ -116,11 +205,21 @@ fn build_multi_family_overlay_with_jvm_counter(
     Arc<SemanticModelOverlay>,
     Arc<std::sync::atomic::AtomicUsize>,
 ) {
+    build_multi_family_overlay_with_jvm_counter_and_python(jvm_selection_incomplete, false)
+}
+
+fn build_multi_family_overlay_with_jvm_counter_and_python(
+    jvm_selection_incomplete: bool,
+    with_python_owner: bool,
+) -> (
+    Arc<SemanticModelOverlay>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
     let jvm_reader_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let dir = tempfile::tempdir().unwrap();
     let base_analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(dir.path(), Language::Java)));
 
-    let packs = [
+    let mut packs = vec![
         (
             compile_callable_pack(
                 "test.csharp.console",
@@ -170,6 +269,12 @@ fn build_multi_family_overlay_with_jvm_counter(
             CatalogPackSourceKind::WorkspaceProduced,
         ),
     ];
+    if with_python_owner {
+        packs.push((
+            compile_python_inherited_pack(),
+            CatalogPackSourceKind::WorkspaceProduced,
+        ));
+    }
 
     let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
     let mut shards = Vec::new();
@@ -185,6 +290,7 @@ fn build_multi_family_overlay_with_jvm_counter(
             .unwrap();
         let manifest = Arc::new(pack.manifest.clone());
         let evidence = SemanticModelActivationEvidence {
+            authored_block: None,
             language: manifest.language.clone(),
             ecosystem: manifest.ecosystem.clone(),
             package: Some(CatalogCoordinate {
@@ -206,6 +312,8 @@ fn build_multi_family_overlay_with_jvm_counter(
             )
             .unwrap();
             let metadata = Arc::new(ActiveSemanticModelShardMetadata {
+                hidden_ids: None,
+                standard_library_selection: None,
                 assumed_rust_toolchain: false,
                 approximation: None,
                 descriptor: artifact.descriptor.clone(),
@@ -259,14 +367,14 @@ fn build_multi_family_overlay_with_jvm_counter(
         meta.source_kind = *source_kind;
     }
     let reader = Arc::new(reader);
-    active.source_reader = Some(Arc::clone(&reader));
+    active.source_reader = Some(reader.clone());
     let request_source: Arc<dyn RequestRowReaderSource> = if jvm_selection_incomplete {
         Arc::new(OpenJvmRequestSource {
             jvm_reader_calls: Arc::clone(&jvm_reader_calls),
         })
     } else {
         Arc::new(ActivationRowReaderSource::new(
-            Arc::clone(&reader),
+            reader.clone(),
             &active.active_model_set_hash,
         ))
     };
@@ -309,6 +417,14 @@ struct LocatorTestAnalyzer {
     query_read_incomplete: bool,
     record_thread_incomplete_on_def_name: Option<String>,
     advance_epoch_on_def_name: Option<String>,
+    snapshot: Option<
+        Arc<brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
+    >,
+    python_provider: Option<
+        Arc<
+            dyn brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonModelAncestryProvider,
+        >,
+    >,
 }
 
 impl LocatorTestAnalyzer {
@@ -347,7 +463,29 @@ impl LocatorTestAnalyzer {
             query_read_incomplete: false,
             record_thread_incomplete_on_def_name: None,
             advance_epoch_on_def_name: None,
+            snapshot: None,
+            python_provider: None,
         }
+    }
+
+    fn with_model_snapshot(
+        mut self,
+        snapshot: Arc<
+            brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot,
+        >,
+    ) -> Self {
+        self.snapshot = Some(snapshot);
+        self
+    }
+
+    fn with_python_ancestry_provider(
+        mut self,
+        provider: Arc<
+            dyn brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonModelAncestryProvider,
+        >,
+    ) -> Self {
+        self.python_provider = Some(provider);
+        self
     }
 }
 
@@ -507,6 +645,21 @@ impl IAnalyzer for LocatorTestAnalyzer {
         SemanticModelOverlayRead::Published(Arc::clone(&self.overlay))
     }
 
+    fn active_semantic_model_snapshot(
+        &self,
+    ) -> Option<Arc<brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot>>
+    {
+        self.snapshot.clone()
+    }
+
+    fn python_model_ancestry_provider(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonModelAncestryProvider,
+    >{
+        self.python_provider.as_deref()
+    }
+
     fn update_with_listing(
         &self,
         _changed_files: &BTreeSet<ProjectFile>,
@@ -550,6 +703,33 @@ fn fresh_registry() -> PolicyRegistry {
         CatalogRegistryLimits::default(),
     ));
     PolicyRegistry::new_without_workspace(catalogs, PolicyRegistryLimits::default())
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17677: loop pattern skipped qualifying type locator resolution"
+)]
+fn locator_inside_iteration_resolves_nested_qualifying_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let (overlay, _) = build_multi_family_overlay_with_jvm_counter(false);
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), overlay, &[Language::CSharp]);
+    let mut registry = fresh_registry();
+    let policy = r#"(policy :schema-version 1 :id "test.iteration.locator" :name "Test" :message "Hit" :severity warning
+      :analysis (analysis :type match :selector (rql (language csharp
+        (inside-iteration (loop :has (call :qualifying-type (instantiated-type :identity (qualified "Missing.Type")))) (call))))))"#;
+    let error = registry
+        .register_policy_bytes_with_analyzer(
+            PolicySourceIdentity::new("iteration.rqlp"),
+            policy.as_bytes(),
+            &analyzer,
+        )
+        .expect_err("missing nested type locator must fail registration");
+    match error {
+        PolicyRegistryError::Source(error) => {
+            assert_eq!(error.diagnostic.code, "qualified-receiver-locator-zero")
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
 }
 
 #[test]
@@ -1457,5 +1637,2552 @@ fn registration_locator_memo_invalidates_on_mid_batch_analyzer_input_epoch_advan
     assert_eq!(
         race_analyzer.scoped_definition_calls.lock().unwrap().len(),
         2
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17742: an authored Ruby alias crossed singleton and instance locator domains"
+)]
+fn ruby_explicit_locator_excludes_an_alias_from_the_opposite_domain() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, method, overlay as test_overlay,
+    };
+    let owner = class("Foo", "ruby");
+    let mut instance = method(&owner, "member.foo.instance", "run", None);
+    instance.is_static = false;
+    instance.aliases.push("Foo::run".to_owned());
+    let mut singleton = method(&owner, "member.foo.singleton", "run", None);
+    singleton.is_static = true;
+    singleton.aliases.push("Foo::run".to_owned());
+    for include_singleton in [false, true] {
+        let mut symbols = vec![owner.clone(), instance.clone()];
+        if include_singleton {
+            symbols.push(singleton.clone());
+        }
+        let overlay = Arc::new(test_overlay(symbols, Vec::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let analyzer = LocatorTestAnalyzer::new(dir.path(), overlay, &[Language::Ruby]);
+        let candidates = super::qualified_locator_candidates(
+            &analyzer,
+            None,
+            &super::PolicyLocator {
+                value: "Foo::run".to_owned(),
+                range: 0..0,
+            },
+            super::LocatorRole::Callable,
+            &[Language::Ruby],
+        );
+        let (_, records) = candidates.model_records.expect("model records");
+        let ids = records
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>();
+        if include_singleton {
+            assert_eq!(ids, [singleton.id.as_str()]);
+        } else {
+            assert!(
+                ids.is_empty(),
+                "instance alias must not match singleton locator: {ids:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_java_field_and_method_with_the_same_name_resolves_the_method() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, method, overlay as test_overlay,
+    };
+    let widget = class("com.acme.Widget", "java");
+    let mut field = method(&widget, "member.field", "both", None);
+    field.kind = SemanticModelSymbolKind::Field;
+    let callable = method(&widget, "member.method", "both", None);
+    let overlay = Arc::new(test_overlay(
+        vec![widget.clone(), field, callable.clone()],
+        Vec::new(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), overlay, &[Language::Java]);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "com.acme.Widget.both".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Java],
+    );
+    assert!(
+        candidates.inherited_failure.is_none(),
+        "Java call syntax selects the method; the mixed-kind guard is Python-only"
+    );
+    let (_, records) = candidates.model_records.expect("model records");
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![callable.id.as_str()]
+    );
+}
+
+#[test]
+fn an_all_non_callable_python_conflict_is_not_reported_as_mixed() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, method, overlay as test_overlay,
+    };
+    let widget = class("pkg.Widget", "python");
+    let mut first = method(&widget, "member.first", "both", None);
+    first.kind = SemanticModelSymbolKind::Field;
+    let mut second = method(&widget, "member.second", "both", None);
+    second.kind = SemanticModelSymbolKind::Field;
+    let overlay = Arc::new(test_overlay(vec![widget, first, second], Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), overlay, &[Language::Python]);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Widget.both".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    assert!(
+        candidates.inherited_failure.is_none(),
+        "an all-non-callable conflict is not a mixed callable conflict"
+    );
+    let (_, records) = candidates.model_records.expect("model records");
+    assert!(records.is_empty());
+}
+
+#[test]
+fn a_model_refresh_between_lookups_uses_one_publication() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    let base = class("pkg.Base", "python");
+    let child = class("pkg.Child", "python");
+    let run = method(&base, "member.run", "run", None);
+    let old = Arc::new(test_overlay(
+        vec![base.clone(), child.clone()],
+        vec![extends(&child, &base.id)],
+    ));
+    let refreshed = Arc::new(test_overlay(
+        vec![base.clone(), child.clone(), run.clone()],
+        vec![extends(&child, &base.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&refreshed));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: child.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), old, &[Language::Python])
+        .with_model_snapshot(snapshot)
+        .with_python_ancestry_provider(provider);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Child.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    // The request's effective overlay is the one the locator reads. A snapshot
+    // that refreshed after that read is a different publication: the owner and
+    // member lookups use the effective overlay, and the ancestry walk fails
+    // closed on the publication mismatch instead of mixing the two.
+    let (_, records) = candidates.model_records.expect("model records");
+    assert!(
+        records.is_empty(),
+        "the effective overlay has no `run`: {records:?}"
+    );
+    let failure = candidates
+        .inherited_failure
+        .expect("a refreshed snapshot is another publication");
+    assert_eq!(failure.diagnostic.code, "qualified-call-locator-partial");
+    assert!(
+        failure.diagnostic.message.contains("different overlay"),
+        "{}",
+        failure.diagnostic.message
+    );
+}
+
+#[test]
+fn a_mixed_language_exact_and_python_inherited_member_are_ambiguous() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    let python_child = class("pkg.Child", "python");
+    let mut java_child = class("pkg.Child", "java");
+    java_child.id = "type.java.pkg.Child".to_owned();
+    let python_base = class("pkg.Base", "python");
+    let java_run = method(&java_child, "member.java.run", "run", None);
+    let python_run = method(&python_base, "member.python.run", "run", None);
+    let overlay = Arc::new(test_overlay(
+        vec![
+            python_child.clone(),
+            java_child,
+            python_base.clone(),
+            java_run,
+            python_run,
+        ],
+        vec![extends(&python_child, &python_base.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: python_child.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: python_base.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python])
+        .with_model_snapshot(snapshot)
+        .with_python_ancestry_provider(provider);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Child.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[],
+    );
+    let (_, records) = candidates.model_records.expect("model records");
+    assert!(
+        records.len() > 1,
+        "both the exact Java target and the Python inherited member are candidates"
+    );
+    let error = super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Child.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[],
+    );
+    let error = match error {
+        Err(error) => error,
+        Ok(_) => panic!("an exact Java target plus a Python inherited member is ambiguous"),
+    };
+    assert_eq!(error.diagnostic.code, "qualified-call-locator-ambiguous");
+}
+
+#[test]
+fn an_alias_field_on_an_unrelated_class_does_not_make_a_python_binding_mixed() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, method, overlay as test_overlay,
+    };
+    let owner = class("pkg.A", "python");
+    let other = class("pkg.B", "python");
+    let callable = method(&owner, "member.a.run", "run", None);
+    let mut field = method(&other, "member.b.run", "run", None);
+    field.kind = SemanticModelSymbolKind::Field;
+    field.aliases = vec!["pkg.A.run".to_owned()];
+    let overlay = Arc::new(test_overlay(
+        vec![owner.clone(), other, callable.clone(), field],
+        Vec::new(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), overlay, &[Language::Python]);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.A.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    assert!(
+        candidates.inherited_failure.is_none(),
+        "an alias field on another owner is not the same Python binding"
+    );
+    let (_, records) = candidates.model_records.expect("model records");
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![callable.id.as_str()]
+    );
+}
+
+#[test]
+fn an_ownerless_locator_without_a_snapshot_keeps_zero_candidates() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, overlay as test_overlay,
+    };
+    let value = class("pkg.A", "python");
+    let overlay = Arc::new(test_overlay(vec![value], Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), overlay, &[Language::Python]);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "nodot".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    assert!(
+        candidates.inherited_failure.is_none(),
+        "an ownerless spelling must keep its zero-candidate result"
+    );
+}
+
+#[test]
+fn a_locator_without_a_python_owner_keeps_zero_candidates_without_a_snapshot() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, overlay as test_overlay,
+    };
+    let value = class("pkg.A", "python");
+    let overlay = Arc::new(test_overlay(vec![value], Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), overlay, &[Language::Python]);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Missing.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    assert!(
+        candidates.inherited_failure.is_none(),
+        "no Python owner candidate means no ancestry question"
+    );
+}
+
+#[test]
+fn a_python_owner_without_a_snapshot_is_partial() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed;
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(Vec::<PythonModelAncestor>::new())
+        }
+    }
+    let owner = class("pkg.A", "python");
+    let overlay = Arc::new(test_overlay(vec![owner], Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), overlay, &[Language::Python])
+        .with_python_ancestry_provider(Arc::new(Fixed));
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.A.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    let failure = candidates
+        .inherited_failure
+        .expect("a Python owner without a publication is partial");
+    assert_eq!(failure.diagnostic.code, "qualified-call-locator-partial");
+    assert!(failure.diagnostic.message.contains("snapshot"));
+}
+
+#[test]
+fn a_non_python_workspace_declaration_does_not_skip_python_inherited_candidates() {
+    use brokk_bifrost_analysis::analyzer::CodeUnitType;
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    let child = class("pkg.Child", "python");
+    let base = class("pkg.Base", "python");
+    let run = method(&base, "member.run", "run", None);
+    let overlay = Arc::new(test_overlay(
+        vec![child.clone(), base.clone(), run.clone()],
+        vec![extends(&child, &base.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: child.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let mut analyzer = LocatorTestAnalyzer::new(
+        dir.path(),
+        Arc::clone(&overlay),
+        &[Language::Python, Language::Java],
+    )
+    .with_model_snapshot(snapshot)
+    .with_python_ancestry_provider(provider);
+    let java_file = ProjectFile::new(dir.path().to_path_buf(), PathBuf::from("src/App.java"));
+    analyzer.definitions.push(CodeUnit::new(
+        java_file,
+        CodeUnitType::Function,
+        "pkg.Child",
+        "run",
+    ));
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Child.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[],
+    );
+    let (_, records) = candidates.model_records.expect("model records");
+    assert!(
+        records.iter().any(|record| record.id == run.id),
+        "a non-Python workspace declaration must not skip the Python inherited candidate"
+    );
+    let error = super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Child.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[],
+    );
+    let error = match error {
+        Err(error) => error,
+        Ok(_) => panic!("a Java workspace method plus an inherited Python member is ambiguous"),
+    };
+    assert_eq!(error.diagnostic.code, "qualified-call-locator-ambiguous");
+}
+
+#[test]
+fn a_java_field_plus_inherited_python_resolves_the_python_method() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    let child = class("pkg.Child", "python");
+    let base = class("pkg.Base", "python");
+    let mut java_child = class("pkg.Child", "java");
+    java_child.id = "type.java.pkg.Child".to_owned();
+    let mut java_field = method(&java_child, "member.java.field", "run", None);
+    java_field.kind = SemanticModelSymbolKind::Field;
+    let run = method(&base, "member.run", "run", None);
+    let overlay = Arc::new(test_overlay(
+        vec![
+            child.clone(),
+            base.clone(),
+            java_child,
+            java_field,
+            run.clone(),
+        ],
+        vec![extends(&child, &base.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: child.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python])
+        .with_model_snapshot(snapshot)
+        .with_python_ancestry_provider(provider);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Child.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[],
+    );
+    assert!(
+        candidates.inherited_failure.is_none(),
+        "a non-callable exact record does not compete with the inherited callable"
+    );
+    let (_, records) = candidates.model_records.expect("model records");
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![run.id.as_str()]
+    );
+}
+
+#[test]
+fn an_alias_field_on_an_unrelated_owner_does_not_shadow_the_inherited_member() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    let child = class("pkg.Child", "python");
+    let base = class("pkg.Base", "python");
+    let other = class("pkg.Other", "python");
+    let inherited = method(&base, "member.base.m", "m", None);
+    let mut alias_field = method(&other, "member.other.m", "m", None);
+    alias_field.kind = SemanticModelSymbolKind::Field;
+    alias_field.aliases = vec!["pkg.Child.m".to_owned()];
+    let overlay = Arc::new(test_overlay(
+        vec![
+            child.clone(),
+            base.clone(),
+            other,
+            inherited.clone(),
+            alias_field,
+        ],
+        vec![extends(&child, &base.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: child.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python])
+        .with_model_snapshot(snapshot)
+        .with_python_ancestry_provider(provider);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Child.m".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    let (_, records) = candidates.model_records.expect("model records");
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![inherited.id.as_str()],
+        "an alias on another owner cannot shadow the inherited member"
+    );
+}
+
+#[test]
+fn an_open_inventory_beside_known_records_stays_open() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayDisposition;
+    // The plan selects C# and the JVM together. The C# row read answers with
+    // the known `WriteLine` member while the JVM request reader is open, so
+    // the combined locator keeps the open inventory beside the record instead
+    // of narrowing it to one candidate.
+    let dir = tempfile::tempdir().unwrap();
+    let (overlay, _jvm_reader_calls) = build_multi_family_overlay_with_jvm_counter(true);
+    let analyzer =
+        LocatorTestAnalyzer::new(dir.path(), overlay, &[Language::CSharp, Language::Java]);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "System.Console.WriteLine".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::CSharp, Language::Java],
+    );
+    let (disposition, records) = candidates.model_records.expect("model records");
+    assert!(
+        matches!(disposition, SemanticModelOverlayDisposition::Open(_)),
+        "an open inventory stays open beside known records: {disposition:?}"
+    );
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["member.test.csharp.console.writeline"],
+        "the known C# record is still reported"
+    );
+}
+
+#[test]
+fn an_open_other_language_realm_does_not_skip_the_python_inherited_candidate() {
+    use brokk_bifrost_analysis::analyzer::CodeUnitType;
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition;
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    // The JVM realm's request reader is open; the Python realm is complete and
+    // supplies `pkg.Base.run` to `pkg.Child`. The locator's exact spelling has
+    // no model records, and a Java workspace method answers the same spelling.
+    let (overlay, _jvm_reader_calls) =
+        build_multi_family_overlay_with_jvm_counter_and_python(true, true);
+    let child = overlay
+        .symbols_named_for("pkg.Child", "python")
+        .records
+        .first()
+        .cloned()
+        .expect("the fixture declares pkg.Child");
+    let base = overlay
+        .symbols_named_for("pkg.Base", "python")
+        .records
+        .first()
+        .cloned()
+        .expect("the fixture declares pkg.Base");
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: child.as_ref().clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.as_ref().clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let mut analyzer = LocatorTestAnalyzer::new(
+        dir.path(),
+        Arc::clone(&overlay),
+        &[Language::Python, Language::Java],
+    )
+    .with_model_snapshot(snapshot)
+    .with_python_ancestry_provider(provider);
+    let java_file = ProjectFile::new(dir.path().to_path_buf(), PathBuf::from("src/App.java"));
+    analyzer.definitions.push(CodeUnit::new(
+        java_file,
+        CodeUnitType::Function,
+        "pkg.Child",
+        "run",
+    ));
+    let locator = super::PolicyLocator {
+        value: "pkg.Child.run".to_owned(),
+        range: 0..0,
+    };
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python, Language::Java],
+    );
+    let (disposition, records) = candidates.model_records.expect("model records");
+    assert!(
+        matches!(disposition, SemanticModelOverlayDisposition::Open(_)),
+        "the open JVM realm keeps the combined disposition open: {disposition:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| record.id == "member.test.python.owner.base.run"),
+        "the open JVM realm must not suppress the Python inherited candidate: {records:?}"
+    );
+    match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python, Language::Java],
+    ) {
+        Err(error) => assert_eq!(error.diagnostic.code, "qualified-call-locator-partial"),
+        Ok(_) => panic!("a known inherited Python member must prevent a unique Java answer"),
+    }
+}
+
+#[test]
+fn an_ambiguous_python_owner_stops_before_member_shadowing() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    let mut first = class("pkg.First", "python");
+    first.aliases = vec!["pkg.Owner".to_owned()];
+    let mut second = class("pkg.Second", "python");
+    second.aliases = vec!["pkg.Owner".to_owned()];
+    let base = class("pkg.Base", "python");
+    let mut exact = method(&first, "member.first.m", "m", None);
+    exact.aliases = vec!["pkg.Owner.m".to_owned()];
+    let inherited = method(&base, "member.base.m", "m", None);
+    let overlay = Arc::new(test_overlay(
+        vec![
+            first.clone(),
+            second.clone(),
+            base.clone(),
+            exact,
+            inherited,
+        ],
+        vec![extends(&first, &base.id), extends(&second, &base.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: second.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python])
+        .with_model_snapshot(snapshot)
+        .with_python_ancestry_provider(provider);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Owner.m".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    let failure = candidates
+        .inherited_failure
+        .expect("two model classes claim the owner alias");
+    assert_eq!(failure.diagnostic.code, "qualified-call-locator-ambiguous");
+    assert!(
+        candidates
+            .model_records
+            .expect("model records")
+            .1
+            .is_empty(),
+        "the ambiguous owner must not offer one owner's exact callable"
+    );
+}
+
+/// Scope-boundary guard, not a red-before-the-fix test. Before the fix the
+/// owner read was unconditional but had no observable outcome in this
+/// harness: only the JVM realm can be opened here
+/// (`RequestRowReaderSource::jvm_reader`), decoded overlay symbols never
+/// report an open lookup, and the finding's effect needs an unavailable
+/// Python catalog. The test goes red if the owner admission is widened to
+/// non-Python or non-Callable locators.
+#[test]
+fn python_owner_reads_are_scoped_to_callable_python_locators() {
+    use brokk_bifrost_analysis::analyzer::CodeUnitType;
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, method, overlay as test_overlay,
+    };
+    // Two Python classes claim `pkg.Owner`. A callable locator in a Java-only
+    // plan and a receiver-type locator in a Python plan never resolve inherited
+    // members, so neither may read the Python owner or report its ambiguity.
+    let mut first = class("pkg.First", "python");
+    first.aliases = vec!["pkg.Owner".to_owned()];
+    let mut second = class("pkg.Second", "python");
+    second.aliases = vec!["pkg.Owner".to_owned()];
+    let mut receiver = class("pkg.Actual", "python");
+    receiver.aliases = vec!["pkg.Owner.Inner".to_owned()];
+    let mut exact = method(&first, "member.first.run", "run", None);
+    exact.aliases = vec!["pkg.Owner.run".to_owned()];
+    let overlay = Arc::new(test_overlay(
+        vec![first, second, receiver, exact],
+        Vec::new(),
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let dir = tempfile::tempdir().unwrap();
+    let mut analyzer = LocatorTestAnalyzer::new(
+        dir.path(),
+        Arc::clone(&overlay),
+        &[Language::Java, Language::Python],
+    )
+    .with_model_snapshot(snapshot);
+    let java_file = ProjectFile::new(dir.path().to_path_buf(), PathBuf::from("src/App.java"));
+    let java_method = CodeUnit::new(java_file, CodeUnitType::Function, "pkg.Owner", "run");
+    let expected_identity = java_method.declaration_id().to_string();
+    analyzer.definitions.push(java_method);
+    let java_callable = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Owner.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Java],
+    );
+    assert!(
+        java_callable.inherited_failure.is_none(),
+        "a Java-only locator must not read the Python owner"
+    );
+    let identity = match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Owner.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Java],
+    ) {
+        Ok(identity) => identity,
+        Err(error) => panic!("a Java-only locator resolves its workspace declaration: {error:?}"),
+    };
+    assert_eq!(identity.identity(), expected_identity);
+    let receiver_type = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Owner.Inner".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::ReceiverType,
+        &[Language::Python],
+    );
+    assert!(
+        receiver_type.inherited_failure.is_none(),
+        "a receiver-type locator must not read the Python owner"
+    );
+    let (_, records) = receiver_type.model_records.expect("model records");
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["type.pkg.Actual"]
+    );
+}
+
+#[test]
+fn a_certifying_pack_record_survives_deduplication_before_certification() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition;
+    use brokk_bifrost_analysis::analyzer::semantic_model::model::Signature;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, method, overlay as test_overlay,
+    };
+    let owner = class("pkg.Child", "python");
+    let signature = || Signature {
+        bounds: None,
+        type_parameters: Vec::new(),
+        parameters: Vec::new(),
+        returns: None,
+    };
+    let mut first = method(&owner, "member.run", "run", Some(signature()));
+    first.provenance.pack_digest = "pack.a".to_owned();
+    first.callable_family_complete = false;
+    let mut second = method(&owner, "member.run", "run", Some(signature()));
+    second.provenance.pack_digest = "pack.b".to_owned();
+    second.callable_family_complete = true;
+    let overlay = Arc::new(test_overlay(vec![owner.clone(), first, second], Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python]);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Child.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    assert!(
+        !candidates.answered_by_other_pack,
+        "the certifying pack's record must survive until certification"
+    );
+    let (disposition, records) = candidates.model_records.expect("model records");
+    assert_eq!(disposition, SemanticModelOverlayDisposition::Unique);
+    assert_eq!(
+        records.len(),
+        1,
+        "one declaration id stays one candidate: {records:?}"
+    );
+    assert_eq!(records[0].provenance.pack_digest, "pack.b");
+}
+
+#[test]
+fn a_cancelled_ancestry_read_stops_before_the_ancestor_member_walk() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    // The provider cancels the request token during the ancestry read, so the
+    // token is cancelled after a Complete ancestry call and before the first
+    // ancestor member read. No harness timing is needed. The post-read recheck
+    // (after members_of_for and members_named_for) has no injectable
+    // cancellation point because those reads are pure in-memory overlay reads,
+    // so it is a structural guard; this test pins the cancellation contract
+    // (partial, never a selected identity) for the walk.
+    struct Cancelling(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Cancelling {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            if let Some(cancellation) = cancellation {
+                cancellation.cancel();
+            }
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    let child = class("pkg.Child", "python");
+    let base = class("pkg.Base", "python");
+    let run = method(&base, "member.base.run", "run", None);
+    let overlay = Arc::new(test_overlay(
+        vec![child.clone(), base.clone(), run],
+        vec![extends(&child, &base.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Cancelling(vec![
+        PythonModelAncestor {
+            symbol: child.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python])
+        .with_model_snapshot(snapshot)
+        .with_python_ancestry_provider(provider);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Child.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    let failure = candidates
+        .inherited_failure
+        .expect("a cancelled member walk must not select an identity");
+    assert_eq!(failure.diagnostic.code, "qualified-call-locator-partial");
+    assert!(
+        failure.diagnostic.message.contains("cancelled"),
+        "{}",
+        failure.diagnostic.message
+    );
+    assert!(
+        candidates
+            .model_records
+            .expect("model records")
+            .1
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_workspace_python_class_owner_keeps_the_model_inherited_member_unproven() {
+    use brokk_bifrost_analysis::analyzer::CodeUnitType;
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::model::Signature;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    // Vendored-shaped fixture: the workspace declares `pkg.Child` with a
+    // different base and no `run`, while the pack models a different
+    // `pkg.Child` extending `pkg.Base` and declares `Base.run`. The workspace
+    // class owns the spelling, so the pack's ancestry must not answer it.
+    let other = class("pkg.Other", "python");
+    let model_child = class("pkg.Child", "python");
+    let base = class("pkg.Base", "python");
+    let run = method(
+        &base,
+        "member.base.run",
+        "run",
+        Some(Signature {
+            bounds: None,
+            type_parameters: Vec::new(),
+            parameters: Vec::new(),
+            returns: None,
+        }),
+    );
+    let overlay = Arc::new(test_overlay(
+        vec![other, model_child.clone(), base.clone(), run.clone()],
+        vec![extends(&model_child, &base.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: model_child.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let mut analyzer =
+        LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python])
+            .with_model_snapshot(snapshot)
+            .with_python_ancestry_provider(provider);
+    let other_file = ProjectFile::new(dir.path().to_path_buf(), PathBuf::from("src/other.py"));
+    analyzer.definitions.push(CodeUnit::new(
+        other_file,
+        CodeUnitType::Class,
+        "pkg",
+        "Other",
+    ));
+    let child_file = ProjectFile::new(dir.path().to_path_buf(), PathBuf::from("src/child.py"));
+    analyzer.definitions.push(CodeUnit::new(
+        child_file,
+        CodeUnitType::Class,
+        "pkg",
+        "Child",
+    ));
+    let locator = super::PolicyLocator {
+        value: "pkg.Child.run".to_owned(),
+        range: 0..0,
+    };
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    let (_, records) = candidates.model_records.expect("model records");
+    assert!(
+        records.is_empty(),
+        "the workspace class owns the spelling: {records:?}"
+    );
+    let failure = candidates
+        .inherited_failure
+        .expect("the workspace owner is not the model owner");
+    assert_eq!(failure.diagnostic.code, "qualified-call-locator-partial");
+    assert!(
+        failure.diagnostic.message.contains("pkg.Child"),
+        "{}",
+        failure.diagnostic.message
+    );
+    match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    ) {
+        Err(error) => assert_eq!(error.diagnostic.code, "qualified-call-locator-partial"),
+        Ok(_) => panic!("the pack's inherited identity must not bind over the workspace class"),
+    }
+}
+
+#[test]
+fn an_ambiguous_provider_record_reaches_the_resolver() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition;
+    use brokk_bifrost_analysis::analyzer::semantic_model::model::Signature;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, method, overlay as test_overlay,
+    };
+    let owner = class("pkg.Child", "python");
+    let signature = || Signature {
+        bounds: None,
+        type_parameters: Vec::new(),
+        parameters: Vec::new(),
+        returns: None,
+    };
+    // Two packs publish the same declaration id; only the second marks its
+    // record ambiguous. Neither certifies the callable.
+    let mut first = method(&owner, "member.run", "run", Some(signature()));
+    first.provenance.pack_digest = "pack.a".to_owned();
+    first.callable_family_complete = false;
+    let mut second = method(&owner, "member.run", "run", Some(signature()));
+    second.provenance.pack_digest = "pack.b".to_owned();
+    second.provenance.ambiguous = true;
+    second.callable_family_complete = false;
+    let overlay = Arc::new(test_overlay(vec![owner.clone(), first, second], Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python]);
+    let locator = super::PolicyLocator {
+        value: "pkg.Child.run".to_owned(),
+        range: 0..0,
+    };
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    let (disposition, records) = candidates.model_records.expect("model records");
+    assert_eq!(
+        disposition,
+        SemanticModelOverlayDisposition::Unique,
+        "the decision counts one distinct declaration id"
+    );
+    assert_eq!(
+        records.len(),
+        2,
+        "every provider record reaches the resolver, not just one survivor"
+    );
+    assert!(
+        records.iter().any(|record| record.provenance.ambiguous),
+        "the ambiguous provider record must reach the resolver"
+    );
+    match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    ) {
+        Err(error) => assert_eq!(error.diagnostic.code, "qualified-call-locator-ambiguous"),
+        Ok(_) => panic!("an ambiguous provider record must not resolve uniquely"),
+    }
+}
+
+#[test]
+fn an_unrelated_workspace_python_class_does_not_block_a_java_method() {
+    use brokk_bifrost_analysis::analyzer::CodeUnitType;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::overlay as test_overlay;
+    // The workspace has a Python class with the owner spelling but no `run`,
+    // and a Java method `pkg.Child.run`. The active overlay has no Python model
+    // class for `pkg.Child`, so there is no model ancestry to block; the Java
+    // method is the only candidate and must resolve, as on master.
+    let overlay = Arc::new(test_overlay(Vec::new(), Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let mut analyzer =
+        LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python]);
+    let child_file = ProjectFile::new(dir.path().to_path_buf(), PathBuf::from("src/child.py"));
+    analyzer.definitions.push(CodeUnit::new(
+        child_file,
+        CodeUnitType::Class,
+        "pkg",
+        "Child",
+    ));
+    let java_file = ProjectFile::new(dir.path().to_path_buf(), PathBuf::from("src/Child.java"));
+    let java_method = CodeUnit::new(java_file, CodeUnitType::Function, "pkg.Child", "run");
+    analyzer.definitions.push(java_method.clone());
+    let locator = super::PolicyLocator {
+        value: "pkg.Child.run".to_owned(),
+        range: 0..0,
+    };
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[],
+    );
+    assert!(
+        candidates.inherited_failure.is_none(),
+        "a workspace class with no model ancestry blocks nothing"
+    );
+    match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[],
+    ) {
+        Ok(identity) => assert_eq!(
+            identity.identity(),
+            java_method.declaration_id().to_string()
+        ),
+        Err(error) => panic!(
+            "the Java method must stay resolvable: {} {}",
+            error.diagnostic.code, error.diagnostic.message
+        ),
+    }
+}
+
+#[test]
+fn an_ancestor_member_alias_stops_the_walk_before_a_farther_declaration() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::model::Signature;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    let signature = || Signature {
+        bounds: None,
+        type_parameters: Vec::new(),
+        parameters: Vec::new(),
+        returns: None,
+    };
+    let child = class("pkg.Child", "python");
+    let base = class("pkg.Base", "python");
+    let far = class("pkg.Far", "python");
+    // The nearest ancestor declares `execute` only as an alias of `run`; a
+    // farther ancestor declares `execute` literally. The walk must fail closed
+    // at the alias instead of continuing to the farther declaration.
+    let mut run = method(&base, "member.base.run", "run", Some(signature()));
+    run.aliases = vec!["execute".to_owned()];
+    let far_execute = method(&far, "member.far.execute", "execute", Some(signature()));
+    let overlay = Arc::new(test_overlay(
+        vec![child.clone(), base.clone(), far.clone(), run, far_execute],
+        vec![extends(&child, &base.id), extends(&base, &far.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: child.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: far.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python])
+        .with_model_snapshot(snapshot)
+        .with_python_ancestry_provider(provider);
+    let locator = super::PolicyLocator {
+        value: "pkg.Child.execute".to_owned(),
+        range: 0..0,
+    };
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    let failure = candidates
+        .inherited_failure
+        .expect("an ancestor member alias must stop the walk");
+    assert_eq!(failure.diagnostic.code, "qualified-call-locator-partial");
+    assert!(
+        failure
+            .diagnostic
+            .message
+            .contains("ancestor member alias not supported"),
+        "{}",
+        failure.diagnostic.message
+    );
+    assert!(
+        candidates
+            .model_records
+            .expect("model records")
+            .1
+            .is_empty()
+    );
+    match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    ) {
+        Err(error) => assert_eq!(error.diagnostic.code, "qualified-call-locator-partial"),
+        Ok(_) => panic!("a farther literal declaration must not answer past the alias"),
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17890: targeted selector rejected before shared policy language scope"
+)]
+fn targeted_external_selector_loads_with_shared_rust_scope() {
+    let source = r#"(policy :schema-version 1 :id "test.shared-rust" :name "Shared Rust" :message "call" :severity warning
+      :analysis (analysis :type match :languages [rust] :selector (rql :schema-version 1
+        (exact-external-callee :resolves-to "std.mem.drop" (call-shape (call))))))"#;
+    fresh_registry()
+        .register_policy_bytes(PolicySourceIdentity::new("rust.rqlp"), source.as_bytes())
+        .expect("shared Rust scope must load");
+    let python = source.replace("[rust]", "[python]");
+    let error = fresh_registry()
+        .register_policy_bytes(PolicySourceIdentity::new("python.rqlp"), python.as_bytes())
+        .expect_err("shared Python scope must not load");
+    assert!(format!("{error:?}").contains("Rust-only"), "{error:?}");
+}
+
+#[test]
+fn an_exact_workspace_callable_survives_an_ambiguous_model_owner() {
+    use brokk_bifrost_analysis::analyzer::CodeUnitType;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, overlay as test_overlay,
+    };
+    // The workspace defines `pkg.Owner.m`; two model classes claim `pkg.Owner`
+    // and neither publishes an exact `pkg.Owner.m` record. The exact workspace
+    // declaration means no inherited walk is needed, so the model-owner
+    // ambiguity must not replace the workspace answer.
+    let mut first = class("pkg.First", "python");
+    first.aliases = vec!["pkg.Owner".to_owned()];
+    let mut second = class("pkg.Second", "python");
+    second.aliases = vec!["pkg.Owner".to_owned()];
+    let overlay = Arc::new(test_overlay(vec![first, second], Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let mut analyzer =
+        LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python]);
+    let file = ProjectFile::new(dir.path().to_path_buf(), PathBuf::from("src/owner.py"));
+    let workspace_method = CodeUnit::new(file, CodeUnitType::Function, "pkg.Owner", "m");
+    analyzer.definitions.push(workspace_method.clone());
+    let locator = super::PolicyLocator {
+        value: "pkg.Owner.m".to_owned(),
+        range: 0..0,
+    };
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    assert!(
+        candidates.inherited_failure.is_none(),
+        "an exact workspace declaration means the inherited walk is not needed"
+    );
+    match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    ) {
+        Ok(identity) => assert_eq!(
+            identity.identity(),
+            workspace_method.declaration_id().to_string()
+        ),
+        Err(error) => panic!(
+            "the exact workspace identity must win: {} {}",
+            error.diagnostic.code, error.diagnostic.message
+        ),
+    }
+}
+
+#[test]
+fn a_class_and_an_unrelated_function_make_the_python_owner_ambiguous() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+    use brokk_bifrost_analysis::analyzer::semantic_model::model::Signature;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    let owner = class("pkg.Owner", "python");
+    let base = class("pkg.Base", "python");
+    let run = method(
+        &base,
+        "member.base.run",
+        "run",
+        Some(Signature {
+            bounds: None,
+            type_parameters: Vec::new(),
+            parameters: Vec::new(),
+            returns: None,
+        }),
+    );
+    // A module-level function shares the owner spelling but is not a proven
+    // construction function for the class, so the name has two bindings.
+    let mut unrelated = class("pkg.Owner", "python");
+    unrelated.id = "function.pkg.Owner".to_owned();
+    unrelated.kind = SemanticModelSymbolKind::Function;
+    unrelated.owner_id = Some("module.pkg".to_owned());
+    let overlay = Arc::new(test_overlay(
+        vec![owner.clone(), base.clone(), run.clone(), unrelated],
+        vec![extends(&owner, &base.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: owner.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python])
+        .with_model_snapshot(snapshot)
+        .with_python_ancestry_provider(provider);
+    let locator = super::PolicyLocator {
+        value: "pkg.Owner.run".to_owned(),
+        range: 0..0,
+    };
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    let failure = candidates
+        .inherited_failure
+        .expect("a class plus an unrelated function is not one owner");
+    assert_eq!(failure.diagnostic.code, "qualified-call-locator-ambiguous");
+    assert!(
+        candidates
+            .model_records
+            .expect("model records")
+            .1
+            .is_empty()
+    );
+    match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    ) {
+        Err(error) => assert_eq!(error.diagnostic.code, "qualified-call-locator-ambiguous"),
+        Ok(_) => panic!("an unrelated function must keep the owner ambiguous"),
+    }
+}
+
+#[test]
+fn a_proven_construction_function_keeps_the_python_owner_resolvable() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+    use brokk_bifrost_analysis::analyzer::semantic_model::model::{Signature, TypeRef};
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    let owner = class("pkg.Owner", "python");
+    let base = class("pkg.Base", "python");
+    let run = method(
+        &base,
+        "member.base.run",
+        "run",
+        Some(Signature {
+            bounds: None,
+            type_parameters: Vec::new(),
+            parameters: Vec::new(),
+            returns: None,
+        }),
+    );
+    // The shared Python binding rule collapses a class and its proven
+    // construction function to the class alone.
+    let mut constructor = class("pkg.Owner", "python");
+    constructor.id = "function.pkg.Owner".to_owned();
+    constructor.kind = SemanticModelSymbolKind::Function;
+    constructor.owner_id = Some("module.pkg".to_owned());
+    constructor.exact_return_classes = vec![TypeRef::Named {
+        name: "pkg.Owner".to_owned(),
+        arguments: Vec::new(),
+        nullable: false,
+    }];
+    let overlay = Arc::new(test_overlay(
+        vec![owner.clone(), base.clone(), run.clone(), constructor],
+        vec![extends(&owner, &base.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: owner.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python])
+        .with_model_snapshot(snapshot)
+        .with_python_ancestry_provider(provider);
+    let locator = super::PolicyLocator {
+        value: "pkg.Owner.run".to_owned(),
+        range: 0..0,
+    };
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    assert!(
+        candidates.inherited_failure.is_none(),
+        "a proven construction function is the class's own binding"
+    );
+    match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    ) {
+        Ok(identity) => assert_eq!(identity.identity(), run.id),
+        Err(error) => panic!(
+            "the proven constructor pair must still resolve the inherited member: {} {}",
+            error.diagnostic.code, error.diagnostic.message
+        ),
+    }
+}
+
+#[test]
+fn duplicate_module_owner_records_do_not_make_a_class_owner_ambiguous() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+    use brokk_bifrost_analysis::analyzer::semantic_model::model::Signature;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, method, overlay as test_overlay,
+    };
+    // Two packs publish the same module `rsa`, so the name lookup has two
+    // records. Neither is a class, so the inherited walk does not apply and
+    // the exact member identity must still resolve.
+    let mut first = class("rsa", "python");
+    first.id = "type.python.rsa-module".to_owned();
+    first.kind = SemanticModelSymbolKind::Module;
+    first.provenance.pack_digest = "pack.fixture".to_owned();
+    let mut second = class("rsa", "python");
+    second.id = "type.test.rsa-module".to_owned();
+    second.kind = SemanticModelSymbolKind::Module;
+    second.provenance.pack_digest = "pack.test".to_owned();
+    let newkeys = method(
+        &first,
+        "member.python.rsa.newkeys",
+        "newkeys",
+        Some(Signature {
+            bounds: None,
+            type_parameters: Vec::new(),
+            parameters: Vec::new(),
+            returns: None,
+        }),
+    );
+    let overlay = Arc::new(test_overlay(
+        vec![first, second, newkeys.clone()],
+        Vec::new(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python]);
+    let locator = super::PolicyLocator {
+        value: "rsa.newkeys".to_owned(),
+        range: 0..0,
+    };
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    assert!(
+        candidates.inherited_failure.is_none(),
+        "two module records are not a class owner"
+    );
+    match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    ) {
+        Ok(identity) => assert_eq!(identity.identity(), newkeys.id),
+        Err(error) => panic!(
+            "the exact module member must resolve: {} {}",
+            error.diagnostic.code, error.diagnostic.message
+        ),
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16932: sink-fix review: a class plus an unrelated non-class owner binding must stay ambiguous even with an exact member"
+)]
+fn unrelated_non_class_owner_keeps_exact_member_ambiguous() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, method, overlay as test_overlay,
+    };
+    let owner = class("pkg.Owner", "python");
+    let mut duplicate = owner.clone();
+    duplicate.provenance.pack_digest = "pack.b".to_owned();
+    let mut constructor = class("pkg.Owner", "python");
+    constructor.id = "function.pkg.Owner".to_owned();
+    constructor.kind = SemanticModelSymbolKind::Function;
+    constructor.owner_id = Some("module.pkg".to_owned());
+    let exact = method(&owner, "member.pkg.Owner.m", "m", None);
+    let overlay = Arc::new(test_overlay(
+        vec![owner, duplicate, constructor, exact],
+        Vec::new(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), overlay, &[Language::Python]);
+    let locator = super::PolicyLocator {
+        value: "pkg.Owner.m".to_owned(),
+        range: 0..0,
+    };
+    match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    ) {
+        Ok(identity) => panic!(
+            "ambiguous owner must not register identity: {}",
+            identity.identity()
+        ),
+        Err(error) => assert_eq!(error.diagnostic.code, "qualified-call-locator-ambiguous"),
+    }
+}
+
+#[test]
+fn unrelated_owner_exact_member_does_not_shadow_ambiguous_walk() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, method, overlay as test_overlay,
+    };
+    let mut first = class("pkg.First", "python");
+    first.aliases = vec!["pkg.Owner".to_owned()];
+    let mut second = class("pkg.Second", "python");
+    second.aliases = vec!["pkg.Owner".to_owned()];
+    let outsider = class("pkg.Outside", "python");
+    let mut exact = method(&outsider, "member.outside.m", "m", None);
+    exact.aliases = vec!["pkg.Owner.m".to_owned()];
+    let overlay = Arc::new(test_overlay(
+        vec![first, second, outsider, exact],
+        Vec::new(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), overlay, &[Language::Python]);
+    let locator = super::PolicyLocator {
+        value: "pkg.Owner.m".to_owned(),
+        range: 0..0,
+    };
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    assert_eq!(
+        candidates.inherited_failure.unwrap().diagnostic.code,
+        "qualified-call-locator-ambiguous"
+    );
+    assert!(candidates.model_records.unwrap().1.is_empty());
+}
+
+#[test]
+fn two_packs_with_one_class_id_keep_the_exact_model_method() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::model::Signature;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, method, overlay as test_overlay,
+    };
+    // Two packs publish agreeing records for one class id, and the class has
+    // an exact model method. The owner is one class, so the exact method must
+    // resolve through certification instead of becoming ambiguous.
+    let owner = class("pkg.Owner", "python");
+    let mut duplicate = class("pkg.Owner", "python");
+    duplicate.provenance.pack_digest = "pack.b".to_owned();
+    let exact = method(
+        &owner,
+        "member.pkg.Owner.m",
+        "m",
+        Some(Signature {
+            bounds: None,
+            type_parameters: Vec::new(),
+            parameters: Vec::new(),
+            returns: None,
+        }),
+    );
+    let overlay = Arc::new(test_overlay(
+        vec![owner.clone(), duplicate, exact.clone()],
+        Vec::new(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python]);
+    let locator = super::PolicyLocator {
+        value: "pkg.Owner.m".to_owned(),
+        range: 0..0,
+    };
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    assert!(
+        candidates.inherited_failure.is_none(),
+        "one declaration id is one owner"
+    );
+    match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    ) {
+        Ok(identity) => assert_eq!(identity.identity(), exact.id),
+        Err(error) => panic!(
+            "the exact model method must resolve: {} {}",
+            error.diagnostic.code, error.diagnostic.message
+        ),
+    }
+}
+
+#[test]
+fn a_workspace_python_function_owner_keeps_the_model_inherited_member_unproven() {
+    use brokk_bifrost_analysis::analyzer::CodeUnitType;
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::model::Signature;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    // The workspace binds `pkg.Child` to a function, while the pack models a
+    // class with that name extending pkg.Base. The workspace declaration owns
+    // the spelling, so the pack's inherited Base.run must not answer.
+    let model_child = class("pkg.Child", "python");
+    let base = class("pkg.Base", "python");
+    let run = method(
+        &base,
+        "member.base.run",
+        "run",
+        Some(Signature {
+            bounds: None,
+            type_parameters: Vec::new(),
+            parameters: Vec::new(),
+            returns: None,
+        }),
+    );
+    let overlay = Arc::new(test_overlay(
+        vec![model_child.clone(), base.clone(), run.clone()],
+        vec![extends(&model_child, &base.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: model_child.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let mut analyzer =
+        LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python])
+            .with_model_snapshot(snapshot)
+            .with_python_ancestry_provider(provider);
+    let child_file = ProjectFile::new(dir.path().to_path_buf(), PathBuf::from("src/child.py"));
+    analyzer.definitions.push(CodeUnit::new(
+        child_file,
+        CodeUnitType::Function,
+        "pkg",
+        "Child",
+    ));
+    let locator = super::PolicyLocator {
+        value: "pkg.Child.run".to_owned(),
+        range: 0..0,
+    };
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    let failure = candidates
+        .inherited_failure
+        .expect("a workspace function owns the owner spelling");
+    assert_eq!(failure.diagnostic.code, "qualified-call-locator-partial");
+    assert!(
+        failure
+            .diagnostic
+            .message
+            .contains("workspace Python function `pkg.Child`"),
+        "{}",
+        failure.diagnostic.message
+    );
+    assert!(
+        candidates
+            .model_records
+            .expect("model records")
+            .1
+            .is_empty()
+    );
+    match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    ) {
+        Err(error) => assert_eq!(error.diagnostic.code, "qualified-call-locator-partial"),
+        Ok(_) => panic!("the pack's inherited identity must not bind over the workspace function"),
+    }
+}
+
+#[test]
+fn a_qualified_ancestor_member_alias_stops_the_walk() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::model::Signature;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    let signature = || Signature {
+        bounds: None,
+        type_parameters: Vec::new(),
+        parameters: Vec::new(),
+        returns: None,
+    };
+    let child = class("pkg.Child", "python");
+    let base = class("pkg.Base", "python");
+    let far = class("pkg.Far", "python");
+    // The nearest ancestor records the alias in the name index's qualified
+    // form; a farther ancestor declares the requested name literally.
+    let mut run = method(&base, "member.base.run", "run", Some(signature()));
+    run.aliases = vec!["pkg.Base.execute".to_owned()];
+    let far_execute = method(&far, "member.far.execute", "execute", Some(signature()));
+    let overlay = Arc::new(test_overlay(
+        vec![child.clone(), base.clone(), far.clone(), run, far_execute],
+        vec![extends(&child, &base.id), extends(&base, &far.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: child.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: far.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python])
+        .with_model_snapshot(snapshot)
+        .with_python_ancestry_provider(provider);
+    let locator = super::PolicyLocator {
+        value: "pkg.Child.execute".to_owned(),
+        range: 0..0,
+    };
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    let failure = candidates
+        .inherited_failure
+        .expect("a qualified ancestor alias must stop the walk");
+    assert_eq!(failure.diagnostic.code, "qualified-call-locator-partial");
+    assert!(
+        failure
+            .diagnostic
+            .message
+            .contains("ancestor member alias not supported"),
+        "{}",
+        failure.diagnostic.message
+    );
+    assert!(
+        candidates
+            .model_records
+            .expect("model records")
+            .1
+            .is_empty()
+    );
+    match super::resolve_qualified_locator(
+        Some(&analyzer),
+        None,
+        &locator,
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    ) {
+        Err(error) => assert_eq!(error.diagnostic.code, "qualified-call-locator-partial"),
+        Ok(_) => panic!("a farther literal declaration must not answer past the qualified alias"),
+    }
+}
+
+#[test]
+fn a_partial_and_complete_record_for_one_type_id_never_bind() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCompleteness;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, overlay as test_overlay,
+    };
+    // Two packs contribute the same qualifying type id; only one is Partial.
+    // The decision counts one declaration id, but the resolver must still see
+    // the Partial record and refuse to bind, in either provider order.
+    for complete_first in [true, false] {
+        let mut complete = class("pkg.Owner", "python");
+        complete.provenance.completeness = SemanticModelCompleteness::Complete;
+        let mut partial = class("pkg.Owner", "python");
+        partial.provenance.completeness = SemanticModelCompleteness::Partial;
+        let records = if complete_first {
+            vec![complete, partial]
+        } else {
+            vec![partial, complete]
+        };
+        let overlay = Arc::new(test_overlay(records, Vec::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let analyzer =
+            LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python]);
+        let locator = super::PolicyLocator {
+            value: "pkg.Owner".to_owned(),
+            range: 0..0,
+        };
+        match super::resolve_qualified_type_family(
+            Some(&analyzer),
+            None,
+            &locator,
+            &[Language::Python],
+        ) {
+            Err(error) => assert_eq!(
+                error.diagnostic.code, "qualified-receiver-locator-partial",
+                "complete_first={complete_first}"
+            ),
+            Ok(identities) => panic!(
+                "a partial record must keep the type unresolved (complete_first={complete_first}, identities={})",
+                identities.len()
+            ),
+        }
+    }
+}
+
+#[test]
+fn the_python_owner_lookup_is_python_scoped_in_a_mixed_language_workspace() {
+    use brokk_bifrost_analysis::analyzer::CodeUnitType;
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::model::Signature;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    let model_child = class("pkg.Child", "python");
+    let base = class("pkg.Base", "python");
+    let run = method(
+        &base,
+        "member.base.run",
+        "run",
+        Some(Signature {
+            bounds: None,
+            type_parameters: Vec::new(),
+            parameters: Vec::new(),
+            returns: None,
+        }),
+    );
+    let overlay = Arc::new(test_overlay(
+        vec![model_child.clone(), base.clone(), run],
+        vec![extends(&model_child, &base.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: model_child.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let mut analyzer =
+        LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python])
+            .with_model_snapshot(snapshot)
+            .with_python_ancestry_provider(provider);
+    analyzer.definitions.push(CodeUnit::new(
+        ProjectFile::new(dir.path().to_path_buf(), PathBuf::from("src/child.py")),
+        CodeUnitType::Class,
+        "pkg",
+        "Child",
+    ));
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Child.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[],
+    );
+    assert!(
+        candidates.inherited_failure.is_some(),
+        "the workspace Python class owns the spelling"
+    );
+    let scoped = analyzer.scoped_definition_calls.lock().unwrap().clone();
+    assert!(
+        scoped
+            .iter()
+            .any(|(languages, name)| languages == &[Language::Python] && name == "pkg.Child"),
+        "the owner lookup is Python-scoped: {scoped:?}"
+    );
+    assert!(
+        scoped
+            .iter()
+            .all(|(languages, _)| languages == &[Language::Python]),
+        "the owner lookup reads no other language: {scoped:?}"
+    );
+    let unscoped = analyzer.unscoped_definition_calls.lock().unwrap().clone();
+    assert!(
+        unscoped.iter().any(|name| name == "pkg.Child.run"),
+        "the exact spelling still uses the workspace lookup: {unscoped:?}"
+    );
+    assert!(
+        !unscoped.iter().any(|name| name == "pkg.Child"),
+        "the owner lookup must not be workspace-wide: {unscoped:?}"
+    );
+}
+
+#[test]
+fn an_exact_workspace_match_makes_no_python_owner_lookup() {
+    use brokk_bifrost_analysis::analyzer::CodeUnitType;
+    use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay as test_overlay,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::{
+        PythonModelAncestor, PythonModelAncestryAnswer, PythonModelAncestryProvider,
+    };
+    struct Fixed(Vec<PythonModelAncestor>);
+    impl PythonModelAncestryProvider for Fixed {
+        fn model_ancestry(
+            &self,
+            _class: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            _cancellation: Option<&CancellationToken>,
+            _snapshot: &ActiveSemanticModelSnapshot,
+        ) -> PythonModelAncestryAnswer {
+            PythonModelAncestryAnswer::complete(self.0.clone())
+        }
+    }
+    let model_child = class("pkg.Child", "python");
+    let base = class("pkg.Base", "python");
+    let inherited = method(&base, "member.base.run", "run", None);
+    let overlay = Arc::new(test_overlay(
+        vec![model_child.clone(), base.clone(), inherited],
+        vec![extends(&model_child, &base.id)],
+    ));
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::clone(&overlay));
+    let provider = Arc::new(Fixed(vec![
+        PythonModelAncestor {
+            symbol: model_child.clone(),
+            member_surface_exact: true,
+        },
+        PythonModelAncestor {
+            symbol: base.clone(),
+            member_surface_exact: true,
+        },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let mut analyzer =
+        LocatorTestAnalyzer::new(dir.path(), Arc::clone(&overlay), &[Language::Python])
+            .with_model_snapshot(snapshot)
+            .with_python_ancestry_provider(provider);
+    let workspace_run = CodeUnit::new(
+        ProjectFile::new(dir.path().to_path_buf(), PathBuf::from("src/child.py")),
+        CodeUnitType::Function,
+        "pkg.Child",
+        "run",
+    );
+    analyzer.definitions.push(workspace_run);
+    let candidates = super::qualified_locator_candidates(
+        &analyzer,
+        None,
+        &super::PolicyLocator {
+            value: "pkg.Child.run".to_owned(),
+            range: 0..0,
+        },
+        super::LocatorRole::Callable,
+        &[Language::Python],
+    );
+    assert!(
+        candidates.inherited_failure.is_none(),
+        "the exact workspace declaration answers"
+    );
+    let scoped = analyzer.scoped_definition_calls.lock().unwrap().clone();
+    assert!(
+        scoped.is_empty(),
+        "an exact match must make no scoped owner lookup: {scoped:?}"
+    );
+    let unscoped = analyzer.unscoped_definition_calls.lock().unwrap().clone();
+    assert!(
+        unscoped.iter().any(|name| name == "pkg.Child.run"),
+        "the exact spelling is still looked up: {unscoped:?}"
+    );
+    assert!(
+        !unscoped.iter().any(|name| name == "pkg.Child"),
+        "an exact match must make no owner lookup: {unscoped:?}"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16561: a non-Python qualified locator recorded the active snapshot's model digest and could not replay its policy unit"
+)]
+fn a_non_python_locator_records_only_the_effective_model_read() {
+    use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
+    use brokk_bifrost_analysis::analyzer::ReadKey;
+    use brokk_bifrost_analysis::analyzer::ReadLedger;
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_digest;
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        ActiveSemanticModelSnapshot, SemanticModelActivationRead, SemanticModelInput,
+        SemanticModelOverlayStatus,
+    };
+
+    use crate::inline_project::InlineTestProject;
+
+    let project = InlineTestProject::with_language(Language::Java)
+        .file(
+            "Example.java",
+            "class Widget { int create(int value) { return value; } }",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    // A publication with active models and no declaration overlay.
+    let snapshot = ActiveSemanticModelSnapshot::for_test_with_active_models_only(Arc::new(
+        ResolvedActiveSemanticModels::default(),
+    ));
+    let active_digest =
+        current_model_set_digest(Some(snapshot.active_models().active_model_set_hash()));
+    let no_overlay_digest = workspace.analyzer().model_snapshot_digest(Some(&snapshot));
+    let model_input = SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+        Some(Arc::clone(&snapshot)),
+        SemanticModelOverlayStatus::NoModels,
+    ));
+    let ledger = Arc::new(ReadLedger::new());
+    let locator = super::PolicyLocator {
+        value: "Widget.create".to_owned(),
+        range: 0..0,
+    };
+    {
+        let _input_scope =
+            AnalyzerQueryScope::with_semantic_model_input(workspace.analyzer(), model_input);
+        let _ledger_scope =
+            AnalyzerQueryScope::with_read_ledger(workspace.analyzer(), Arc::clone(&ledger));
+        let sources = super::qualified_locator_candidates(
+            workspace.analyzer(),
+            None,
+            &locator,
+            super::LocatorRole::Callable,
+            &[Language::Java],
+        );
+        assert_eq!(
+            sources.source_identities.len(),
+            1,
+            "the workspace method answers the locator"
+        );
+    }
+    let models = ledger
+        .keys()
+        .into_iter()
+        .filter(|key| matches!(key, ReadKey::Models(_)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        models,
+        vec![ReadKey::Models(no_overlay_digest)],
+        "the no-overlay publication differs from the overlay-present digest ({active_digest:?})"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17751: a facade-only model must not cause a targeted external locator to be skipped"
+)]
+fn external_callee_locator_keeps_possible_facade_target() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        RustExternalReexport, RustExternalReexportTarget, RustReexportTargetNamespace,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = EmptyAnalyzer::new(Arc::new(TestProject::new(dir.path(), Language::Rust)));
+    let mut pack = compile_callable_pack_with_root_alias(
+        "test.rust.facade",
+        "rust",
+        "cargo",
+        "facade",
+        "facade",
+        "other",
+        Some("facade_alias"),
+    );
+    // Only the facade's declaration shard is active: its edge names a
+    // defining-crate callable whose own declaration model is not installed.
+    pack.manifest.rust_external_reexports = vec![RustExternalReexport::ExplicitUse {
+        facade_path: "facade.extract".into(),
+        use_item_id: 1,
+        target: RustExternalReexportTarget {
+            namespace: Some(RustReexportTargetNamespace::Value),
+            external_crate_id: 1,
+            external_crate_name: "sevenz_rust2".into(),
+            item_id: 2,
+            path: vec!["sevenz_rust2".into(), "decompress_file".into()],
+        },
+    }];
+    let manifest = Arc::new(pack.manifest.clone());
+    let evidence = SemanticModelActivationEvidence {
+        authored_block: None,
+        language: "rust".into(),
+        ecosystem: "cargo".into(),
+        package: Some(CatalogCoordinate {
+            name: "facade".into(),
+            version: Some(semver::Version::new(1, 0, 0)),
+        }),
+        module: None,
+        toolchain: None,
+        target: None,
+        configuration: None,
+        production_input_digest: None,
+        verified_raw_artifacts: Vec::new(),
+    };
+    let shards: Vec<_> = pack
+        .shards
+        .iter()
+        .map(|artifact| {
+            let decoded = decode_shard(
+                &artifact.descriptor,
+                &artifact.bytes,
+                &DecodeLimits::default(),
+            )
+            .unwrap();
+            Arc::new(ActiveSemanticModelShard {
+                metadata: Arc::new(ActiveSemanticModelShardMetadata {
+                    hidden_ids: None,
+                    standard_library_selection: None,
+                    assumed_rust_toolchain: false,
+                    approximation: None,
+                    descriptor: artifact.descriptor.clone(),
+                    selectors: decoded.activation().to_vec(),
+                    row_store: None,
+                    has_callable_values: decoded.callable_values().is_some(),
+                    manifest: Arc::clone(&manifest),
+                    source_kind: CatalogPackSourceKind::EphemeralWorkspace,
+                    source_id: "test:rust-facade".into(),
+                    matched_evidence: evidence.clone(),
+                    matching_evidence: vec![evidence.clone()],
+                    evidence_rank: EvidenceRank::VersionedCoordinate,
+                    source_rank: 0,
+                    extraction_deferred: false,
+                }),
+                decoded: Some(decoded),
+            })
+        })
+        .collect();
+    let mut report = SemanticModelActivationReport::default();
+    let indexes = MatcherIndexes::build(
+        &shards,
+        Default::default(),
+        &CancellationToken::default(),
+        &mut report,
+    )
+    .unwrap();
+    let active = Arc::new(ResolvedActiveSemanticModels::new(
+        "test:rust-facade".into(),
+        None,
+        shards,
+        indexes,
+        Vec::new(),
+        Default::default(),
+        Default::default(),
+        report,
+    ));
+    let overlay = Arc::new(
+        SemanticModelOverlay::build(
+            &base,
+            &active,
+            &CancellationToken::default(),
+            u64::MAX,
+            &RetentionBudget::for_tests(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        overlay.active_models().unwrap().shards().len(),
+        1,
+        "only facade active"
+    );
+    let mut analyzer = LocatorTestAnalyzer::new(dir.path(), overlay, &[Language::Rust]);
+    let file = ProjectFile::new(dir.path().to_path_buf(), PathBuf::from("src/owner.rs"));
+    analyzer.definitions.push(CodeUnit::new(
+        file,
+        brokk_bifrost_analysis::analyzer::CodeUnitType::Function,
+        "pkg.Owner",
+        "m",
+    ));
+    let workspace_policy = r#"(policy :schema-version 1 :id "test.workspace.external" :name "Workspace" :message "call" :severity warning
+      :analysis (analysis :type match :selector (rql :schema-version 1
+        (exact-external-callee :resolves-to "pkg.Owner.m" (call-shape (language rust (call)))))))"#;
+    let error = fresh_registry()
+        .register_policy_bytes_with_analyzer(
+            PolicySourceIdentity::new("workspace.rqlp"),
+            workspace_policy.as_bytes(),
+            &analyzer,
+        )
+        .expect_err("external selector must reject a workspace declaration");
+    assert!(
+        format!("{error:?}").contains("invalid-external-callee-source-locator"),
+        "{error:?}"
+    );
+    let policy = r#"(policy :schema-version 1 :id "test.facade.locator" :name "Facade locator" :message "call" :severity warning
+      :analysis (analysis :type match :selector (rql :schema-version 1
+        (exact-external-callee :resolves-to "sevenz_rust2.decompress_file"
+          (call-shape (language rust (call :arity 2)))))))"#;
+    fresh_registry()
+        .register_policy_bytes_with_analyzer(
+            PolicySourceIdentity::new("facade.rqlp"),
+            policy.as_bytes(),
+            &analyzer,
+        )
+        .expect("a possible active facade route must not become an absent-locator NotRun");
+    assert!(!matches!(analyzer.semantic_model_overlay_read().published().unwrap().rust_reexport_lookup_recording("facade_alias.extract", brokk_bifrost_analysis::analyzer::semantic_model::overlay::RustReexportNamespace::Value), brokk_bifrost_analysis::analyzer::semantic_model::overlay::RustReexportLookup::Absent), "published alias must reach facade routing");
+    let alias_policy = policy.replace("sevenz_rust2.decompress_file", "facade_alias.extract");
+    fresh_registry()
+        .register_policy_bytes_with_analyzer(
+            PolicySourceIdentity::new("facade-alias.rqlp"),
+            alias_policy.as_bytes(),
+            &analyzer,
+        )
+        .expect("a published crate-root alias must keep the facade route eligible");
+    let unrelated = policy.replace("sevenz_rust2.decompress_file", "unrelated.target");
+    let error = fresh_registry()
+        .register_policy_bytes_with_analyzer(
+            PolicySourceIdentity::new("unrelated.rqlp"),
+            unrelated.as_bytes(),
+            &analyzer,
+        )
+        .expect_err("an unrelated facade must not keep an absent target eligible");
+    assert!(
+        format!("{error:?}").contains("qualified-call-locator"),
+        "{error:?}"
     );
 }

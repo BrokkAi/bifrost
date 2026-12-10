@@ -39,11 +39,11 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
     ResolutionPackageMemberFact, ResolutionReferenceOwnerFact, ResolutionRootExportFact,
     ResolutionRootImportAnchor, ResolutionRootImportFact, ResolutionRootImportKind,
     ResolutionRootImportKindFact, ResolutionRootImportSegmentFact, ResolutionRootReferenceFact,
-    ResolutionRootReferenceSegmentFact, ResolutionRouteGap, ResolutionScopeFact, ResolutionScopeId,
-    ResolutionScopeInheritance, ResolutionScopeKind, ResolutionSiteFact, ResolutionSiteId,
-    ResolutionSiteKind, ResolutionSupertypeFact, ResolutionSupertypeKind,
-    ResolutionTypeComponentFact, ResolutionTypeComponentKind, ResolutionTypeConstructorKind,
-    ResolutionTypeRelationId, ResolutionTypeSlotFact, ResolutionTypeSlotId, ResolutionTypeSlotRole,
+    ResolutionRouteGap, ResolutionScopeFact, ResolutionScopeId, ResolutionScopeInheritance,
+    ResolutionScopeKind, ResolutionSiteFact, ResolutionSiteId, ResolutionSiteKind,
+    ResolutionSupertypeFact, ResolutionSupertypeKind, ResolutionTypeComponentFact,
+    ResolutionTypeComponentKind, ResolutionTypeConstructorKind, ResolutionTypeRelationId,
+    ResolutionTypeSlotFact, ResolutionTypeSlotId, ResolutionTypeSlotRole,
     ResolutionTypeTransferFact, ResolutionTypeTransferKind, ResolutionTypeTransferValueTransform,
     dense_ordinal,
 };
@@ -4490,22 +4490,16 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             self.add_gap(reference, ResolutionGapKind::MalformedSyntax);
             return;
         };
-        self.facts
-            .root_references
-            .push(ResolutionRootReferenceFact {
+        self.facts.push_root_reference(
+            ResolutionRootReferenceFact {
                 reference,
                 root_scope: ResolutionScopeId::new(1),
                 anchor: ResolutionRootImportAnchor::Lexical,
                 prefix_reference: Some(prefix_reference),
                 owner_continued: false,
-            });
-        self.facts
-            .root_reference_segments
-            .push(ResolutionRootReferenceSegmentFact {
-                reference,
-                position: 0,
-                name,
-            });
+            },
+            [name],
+        );
     }
 
     fn lower_plain_type_reference(&mut self, node: Node<'_>) -> LoweredTypeSyntax {
@@ -5265,6 +5259,10 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     // A selector's root identifier may name an imported package
                     // even when the selector is a value rather than a callee.
                     return node.kind() == "identifier"
+                        || (node.kind() == "selector_expression"
+                            && node
+                                .child_by_field_name("operand")
+                                .is_some_and(|operand| self.is_package_import_qualifier(operand)))
                         || parent.parent().is_some_and(|call| {
                             call.kind() == "call_expression"
                                 && call
@@ -7586,11 +7584,7 @@ mod tests {
                     ));
                 }
             }
-            for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
-                    pending.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_children_reversed(node, &mut pending);
         }
         Ok(())
     }
@@ -8202,11 +8196,7 @@ func use(values []int, outer int) {
             if node.kind() == "func_literal" {
                 literal_nodes.push(node);
             }
-            for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
-                    pending.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_children_reversed(node, &mut pending);
         }
         assert_eq!(literal_nodes.len(), 3);
         let literal_sites = literal_nodes

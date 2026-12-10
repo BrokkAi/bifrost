@@ -1,7 +1,7 @@
 //! Found-defect pins that require this binary's registered language rules.
 mod fact_resolution {
     mod tests {
-        use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::*;
+        use brokk_bifrost_resolution::resolution::fact_resolution::*;
         use std::collections::{BTreeSet, HashSet};
 
         use brokk_bifrost_analysis::{
@@ -688,10 +688,20 @@ mod fact_resolution {
                 "A",
                 ResolutionIdentifierRole::Declaration,
             )[0];
-            fixture.service.set_java_inheritance_metadata([JavaInheritanceDeclaration {
-                definition: owner, name: "A".to_owned(),
-                package: brokk_bifrost_analysis::analyzer::resolution::fact_source::JvmDeclarationPackage::Known(Some(String::new())),
-                kind: JavaInheritanceDeclarationKind::Type { is_interface: false, is_singleton: false },
+            fixture
+                .service
+                .set_java_inheritance_metadata([JavaInheritanceDeclaration {
+                definition: owner,
+                name: "A".to_owned(),
+                package:
+                    brokk_bifrost_resolution::resolution::fact_source::JvmDeclarationPackage::Known(
+                        Some(String::new()),
+                    ),
+                kind: JavaInheritanceDeclarationKind::Type {
+                    is_interface: false,
+                    is_singleton: false,
+                    is_sealed: None,
+                },
             }]);
             let (answer, reason) =
                 resolve_java_call_at(&fixture, source.rfind("m(values)").unwrap());

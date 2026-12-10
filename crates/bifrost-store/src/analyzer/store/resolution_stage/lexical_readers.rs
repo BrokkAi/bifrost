@@ -85,7 +85,11 @@ pub fn hydrate_candidate_paths_with_origin(
                     site_kind: row.get(4)?,
                 };
                 result[position] = Some(crate::analyzer::resolution::HydratedCandidatePath {
-                    path: codec::decode_path(row.get(1)?, row.get(2)?, &row.get::<_, String>(5)?)?,
+                    path: codec::decode_path(
+                        row.get(1)?,
+                        row.get(2)?,
+                        &super::super::stored_json_column::<_, String>(row, 5)?,
+                    )?,
                     origin,
                 });
             }
@@ -687,8 +691,8 @@ fn read_candidate_rows(
             None => CandidateAdmission::ExactSeek,
             Some(node) => CandidateAdmission::Endpoint(codec::decode_endpoint(
                 node,
-                &row.get::<_, String>(4)?,
-            )),
+                &super::super::stored_json_column::<_, String>(row, 4)?,
+            )?),
         };
         offered.push((ordinal, identity, admission));
     }
@@ -1244,10 +1248,11 @@ AND r.origin=:qualified_origin
 /// origin. An identity with no gap row, such as an operation-minted reason, has no
 /// entry and keeps its bare classification.
 ///
-/// This is the only reader of gap origins for outward evidence. The resolution
-/// operation, the lexical readers and staging never carry an origin; the caller
-/// attaches it with `ResolutionCompletion::with_gap_origins` where reasons leave
-/// the store. The read is keyed by the finite reason set of this query.
+/// The caller attaches origins to unsupported reasons with
+/// `ResolutionCompletion::with_gap_origins` where evidence leaves the store.
+/// Gap completion readers also use the origin to construct the canonical reason;
+/// open boundaries retain their semantic and need no StoredGap annotation. This
+/// read is keyed by the finite reason set of the query.
 pub(in crate::analyzer::store) fn stored_gap_origins(
     selection: &SelectedResolutionMountInventory<'_>,
     completions: &[&crate::analyzer::resolution::ResolutionCompletion],
@@ -1567,7 +1572,7 @@ pub(in crate::analyzer::store) fn candidate_unconditional_sql() -> &'static str 
     static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SQL.get_or_init(|| {
         let sql = format!(
-        "WITH raw_gaps(host,reason_key,origin,covers,gap_key) AS (SELECT fact.host_ordinal,fact.reason_key,fact.origin,fact.covers,fact.gap_key FROM temp.selected_resolution_stage_gaps fact JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=fact.host_ordinal WHERE fact.covers IN(0,:inventory_cover) AND (:scope IS NULL OR fact.host_ordinal IN(SELECT value FROM json_each(:scope)))) SELECT g.reason_key FROM raw_gaps g WHERE {} AND (g.covers=0 OR (g.host,g.gap_key) NOT IN(SELECT input.value->>0,input.value->>1 FROM json_each(:excluded) input))",
+        "WITH raw_gaps(host,reason_key,origin,covers,gap_key) AS (SELECT fact.host_ordinal,fact.reason_key,fact.origin,fact.covers,fact.gap_key FROM temp.selected_resolution_stage_gaps fact JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=fact.host_ordinal WHERE fact.covers IN(0,:inventory_cover) AND (:scope IS NULL OR fact.host_ordinal IN(SELECT value FROM json_each(:scope)))) SELECT g.reason_key,g.origin FROM raw_gaps g WHERE {} AND (g.covers=0 OR (g.host,g.gap_key) NOT IN(SELECT input.value->>0,input.value->>1 FROM json_each(:excluded) input))",
         super::frontier_completion::effective_gap_remains_sql(),
     );
         #[cfg(any(test, feature = "test-support"))]
@@ -1582,7 +1587,7 @@ pub(in crate::analyzer::store) fn candidate_branches_sql() -> &'static str {
         let sql = {
         let base = "SELECT input.key,fact.host_ordinal,fact.reason_key,fact.origin,fact.gap_key FROM json_each(:requests) input CROSS JOIN temp.selected_resolution_stage_gaps fact ON fact.covers=:endpoint_cover AND fact.endpoint_node=input.value->>0";
         let suffix = " CROSS JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=fact.host_ordinal WHERE (:scope IS NULL OR fact.host_ordinal IN(SELECT value FROM json_each(:scope)))";
-        format!("WITH raw_gaps(request_ordinal,host,reason_key,origin,gap_key) AS ({base} AND fact.lookup_key IS NULL AND fact.lookup_shared IS NULL{suffix} UNION ALL {base} AND fact.lookup_key IS input.value->>1 AND fact.lookup_shared IS input.value->>2{suffix} AND input.value->>3=1 UNION ALL {base}{suffix} AND input.value->>3=2 AND (fact.lookup_key IS NOT NULL OR fact.lookup_shared IS NOT NULL)) SELECT g.request_ordinal,g.reason_key FROM raw_gaps g WHERE {} AND (g.host,g.gap_key) NOT IN(SELECT input.value->>0,input.value->>1 FROM json_each(:excluded) input)",super::frontier_completion::effective_gap_remains_sql())
+        format!("WITH raw_gaps(request_ordinal,host,reason_key,origin,gap_key) AS ({base} AND fact.lookup_key IS NULL AND fact.lookup_shared IS NULL{suffix} UNION ALL {base} AND fact.lookup_key IS input.value->>1 AND fact.lookup_shared IS input.value->>2{suffix} AND input.value->>3=1 UNION ALL {base}{suffix} AND input.value->>3=2 AND (fact.lookup_key IS NOT NULL OR fact.lookup_shared IS NOT NULL)) SELECT g.request_ordinal,g.reason_key,g.origin FROM raw_gaps g WHERE {} AND (g.host,g.gap_key) NOT IN(SELECT input.value->>0,input.value->>1 FROM json_each(:excluded) input)",super::frontier_completion::effective_gap_remains_sql())
     };
         #[cfg(any(test, feature = "test-support"))]
         crate::analyzer::store::resolution_selection::note_selected_static_sql_capacity(12, sql.capacity());
@@ -1673,7 +1678,12 @@ pub fn candidate_completion(
             })?;
             while let Some(row) = rows.next()? {
                 let semantic = codec::decode_semantic(row.get(0)?);
-                unconditional.push(ResolutionIncompleteReason::UnsupportedSemantic(semantic));
+                unconditional.push(ResolutionIncompleteReason::from_coverage_gap(
+                    semantic,
+                    super::super::resolution_prepare::resolution_rows::gap_origin_from_code(
+                        row.get(1)?,
+                    )?,
+                ));
                 if cancellation.is_cancelled() {
                     return Ok(());
                 }
@@ -1687,7 +1697,12 @@ pub fn candidate_completion(
             while let Some(row) = rows.next()? {
                 let ordinal: usize = row.get(0)?;
                 let semantic = codec::decode_semantic(row.get(1)?);
-                branches[ordinal].push(ResolutionIncompleteReason::UnsupportedSemantic(semantic));
+                branches[ordinal].push(ResolutionIncompleteReason::from_coverage_gap(
+                    semantic,
+                    super::super::resolution_prepare::resolution_rows::gap_origin_from_code(
+                        row.get(2)?,
+                    )?,
+                ));
                 if cancellation.is_cancelled() {
                     return Ok(());
                 }
@@ -1993,7 +2008,11 @@ pub(in crate::analyzer::store) fn context_paths(
                 BindingFragmentId::at_ordinal(row.get(0)?),
                 codec::decode_path_id(row.get(1)?),
             );
-            let path = codec::decode_path(row.get(2)?, row.get(3)?, &row.get::<_, String>(4)?)?;
+            let path = codec::decode_path(
+                row.get(2)?,
+                row.get(3)?,
+                &super::super::stored_json_column::<_, String>(row, 4)?,
+            )?;
             result.push((identity, path));
         }
         Ok(Some(result))
@@ -2040,7 +2059,11 @@ pub(in crate::analyzer::store) fn hydrate_context_paths(
             if !seen.insert(identity) {
                 continue;
             }
-            let path = codec::decode_path(row.get(1)?, row.get(2)?, &row.get::<_, String>(3)?)?;
+            let path = codec::decode_path(
+                row.get(1)?,
+                row.get(2)?,
+                &super::super::stored_json_column::<_, String>(row, 3)?,
+            )?;
             result.push((identity, path));
         }
         Ok(Some((result, decoded_rows)))
@@ -2087,7 +2110,7 @@ pub(in crate::analyzer::store) fn reference_completions(
     )
     .expect("stage reference completion requests serialize");
     let sql = format!(
-        "WITH raw_gaps(request_ordinal,host,reason_key,origin) AS (SELECT input.value->>0,fact.host_ordinal,fact.reason_key,fact.origin FROM json_each(:requests) input CROSS JOIN temp.selected_resolution_stage_gaps fact ON fact.host_ordinal=input.value->>1 AND fact.covers=0 UNION ALL SELECT input.value->>0,fact.host_ordinal,fact.reason_key,fact.origin FROM json_each(:requests) input CROSS JOIN temp.selected_resolution_stage_gaps fact ON fact.subject_key IS input.value->>2 AND fact.subject_shared IS input.value->>3 AND fact.covers=4 AND fact.host_ordinal=input.value->>1 AND fact.endpoint_node=input.value->>4) SELECT g.request_ordinal,g.reason_key FROM raw_gaps g JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=g.host WHERE {}",
+        "WITH raw_gaps(request_ordinal,host,reason_key,origin) AS (SELECT input.value->>0,fact.host_ordinal,fact.reason_key,fact.origin FROM json_each(:requests) input CROSS JOIN temp.selected_resolution_stage_gaps fact ON fact.host_ordinal=input.value->>1 AND fact.covers=0 UNION ALL SELECT input.value->>0,fact.host_ordinal,fact.reason_key,fact.origin FROM json_each(:requests) input CROSS JOIN temp.selected_resolution_stage_gaps fact ON fact.subject_key IS input.value->>2 AND fact.subject_shared IS input.value->>3 AND fact.covers=4 AND fact.host_ordinal=input.value->>1 AND fact.endpoint_node=input.value->>4) SELECT g.request_ordinal,g.reason_key,g.origin FROM raw_gaps g JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=g.host WHERE {}",
         super::frontier_completion::effective_gap_remains_sql()
     );
     let mut reasons = vec![Vec::new(); queries.len()];
@@ -2104,7 +2127,12 @@ pub(in crate::analyzer::store) fn reference_completions(
             while let Some(row) = rows.next()? {
                 let ordinal: usize = row.get(0)?;
                 let reason = codec::decode_semantic(row.get(1)?);
-                reasons[ordinal].push(ResolutionIncompleteReason::UnsupportedSemantic(reason));
+                reasons[ordinal].push(ResolutionIncompleteReason::from_coverage_gap(
+                    reason,
+                    super::super::resolution_prepare::resolution_rows::gap_origin_from_code(
+                        row.get(2)?,
+                    )?,
+                ));
                 if cancellation.is_cancelled() {
                     return Ok(());
                 }
@@ -2150,8 +2178,11 @@ pub(in crate::analyzer::store) fn reference_inventory_completion(
             ":local_base":codec::encode_semantic(SemanticId::local(0,0)),
         })?;
             while let Some(row) = rows.next()? {
-                reasons.push(ResolutionIncompleteReason::UnsupportedSemantic(
+                reasons.push(ResolutionIncompleteReason::from_coverage_gap(
                     codec::decode_semantic(row.get(0)?),
+                    super::super::resolution_prepare::resolution_rows::gap_origin_from_code(
+                        row.get(1)?,
+                    )?,
                 ));
                 if cancellation.is_cancelled() {
                     return Ok(());
@@ -2174,7 +2205,7 @@ pub(in crate::analyzer::store) fn reference_inventory_completion(
 pub(in crate::analyzer::store) fn reference_inventory_completion_sql() -> String {
     let wanted_hosts = wanted_hosts_cte(":fragments");
     format!(
-        "WITH {wanted_hosts}, raw_gaps(host,reason_key,origin) AS (SELECT mount.mount_ordinal,:local_base+(mount.mount_ordinal<<32)+fact.reason,reason.origin FROM wanted_hosts host CROSS JOIN temp.selected_resolution_mounts mount ON mount.mount_ordinal=host.mount_ordinal CROSS JOIN main.resolution_gaps fact ON fact.blob_id=mount.blob_id AND fact.covers IN(0,1) CROSS JOIN main.resolution_gap_reasons reason ON reason.blob_id=fact.blob_id AND reason.reason=fact.reason UNION ALL SELECT fact.host_ordinal,fact.reason_key,fact.origin FROM wanted_hosts host CROSS JOIN temp.selected_resolution_stage_gaps fact ON fact.host_ordinal=host.mount_ordinal AND fact.covers IN(0,1)) SELECT g.reason_key FROM raw_gaps g WHERE {}",
+        "WITH {wanted_hosts}, raw_gaps(host,reason_key,origin) AS (SELECT mount.mount_ordinal,:local_base+(mount.mount_ordinal<<32)+fact.reason,reason.origin FROM wanted_hosts host CROSS JOIN temp.selected_resolution_mounts mount ON mount.mount_ordinal=host.mount_ordinal CROSS JOIN main.resolution_gaps fact ON fact.blob_id=mount.blob_id AND fact.covers IN(0,1) CROSS JOIN main.resolution_gap_reasons reason ON reason.blob_id=fact.blob_id AND reason.reason=fact.reason UNION ALL SELECT fact.host_ordinal,fact.reason_key,fact.origin FROM wanted_hosts host CROSS JOIN temp.selected_resolution_stage_gaps fact ON fact.host_ordinal=host.mount_ordinal AND fact.covers IN(0,1)) SELECT g.reason_key,g.origin FROM raw_gaps g WHERE {}",
         super::frontier_completion::effective_gap_remains_sql()
     )
 }
@@ -2387,7 +2418,7 @@ pub fn raw_reverse_candidate_rows(
     });
     let columns = "fact.host_ordinal,fact.covers,fact.gap_key,fact.reason_key,fact.endpoint_node,fact.lookup_key,fact.lookup_shared,fact.origin";
     let sql = format!(
-        "WITH raw_gaps(host,covers,gap_key,reason_key,endpoint_node,lookup_key,lookup_shared,origin) AS (SELECT {columns} FROM temp.selected_resolution_stage_gaps fact WHERE fact.covers IN(0,3) UNION SELECT {columns} FROM json_each(:endpoints) input CROSS JOIN temp.selected_resolution_stage_gaps fact ON fact.covers=6 AND fact.endpoint_node=input.value UNION SELECT {columns} FROM json_each(:excluded) input CROSS JOIN temp.selected_resolution_stage_gaps fact ON fact.host_ordinal=input.value->>0 AND fact.covers=6 AND fact.gap_key=input.value->>1) SELECT g.host,g.covers,g.gap_key,g.reason_key,g.endpoint_node,g.lookup_key,g.lookup_shared,EXISTS(SELECT 1 FROM temp.selected_resolution_scope_mounts scope WHERE scope.mount_ordinal=g.host) AND (:scope IS NULL OR g.host IN(SELECT value FROM json_each(:scope))) AND ({}) FROM raw_gaps g WHERE {}",
+        "WITH raw_gaps(host,covers,gap_key,reason_key,endpoint_node,lookup_key,lookup_shared,origin) AS (SELECT {columns} FROM temp.selected_resolution_stage_gaps fact WHERE fact.covers IN(0,3) UNION SELECT {columns} FROM json_each(:endpoints) input CROSS JOIN temp.selected_resolution_stage_gaps fact ON fact.covers=6 AND fact.endpoint_node=input.value UNION SELECT {columns} FROM json_each(:excluded) input CROSS JOIN temp.selected_resolution_stage_gaps fact ON fact.host_ordinal=input.value->>0 AND fact.covers=6 AND fact.gap_key=input.value->>1) SELECT g.host,g.covers,g.gap_key,g.reason_key,g.endpoint_node,g.lookup_key,g.lookup_shared,g.origin,EXISTS(SELECT 1 FROM temp.selected_resolution_scope_mounts scope WHERE scope.mount_ordinal=g.host) AND (:scope IS NULL OR g.host IN(SELECT value FROM json_each(:scope))) AND ({}) FROM raw_gaps g WHERE {}",
         super::frontier_completion::effective_gap_remains_sql(),
         super::frontier_completion::QUALIFIED_GAP_REMAINS_SQL
     );
@@ -2405,8 +2436,11 @@ pub fn raw_reverse_candidate_rows(
             while let Some(row) = rows.next()? {
                 let host = BindingFragmentId::at_ordinal(row.get(0)?);
                 let covers: i64 = row.get(1)?;
-                let reason = ResolutionIncompleteReason::UnsupportedSemantic(
+                let reason = ResolutionIncompleteReason::from_coverage_gap(
                     codec::decode_semantic(row.get(3)?),
+                    super::super::resolution_prepare::resolution_rows::gap_origin_from_code(
+                        row.get(7)?,
+                    )?,
                 );
                 let gap = if covers == 0 {
                     None
@@ -2432,7 +2466,7 @@ pub fn raw_reverse_candidate_rows(
                     host,
                     gap,
                     reason,
-                    eligible: row.get(7)?,
+                    eligible: row.get(8)?,
                 });
                 if cancellation.is_cancelled() {
                     return Ok(());
@@ -2461,7 +2495,7 @@ pub(in crate::analyzer::store) fn fragment_completion(
         return Ok(super::completion_from_reasons([]));
     }
     let sql = format!(
-        "WITH raw_gaps(host,reason_key,origin) AS (SELECT fact.host_ordinal,fact.reason_key,fact.origin FROM temp.selected_resolution_stage_gaps fact CROSS JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=fact.host_ordinal WHERE fact.covers=0) SELECT g.reason_key FROM raw_gaps g WHERE {}",
+        "WITH raw_gaps(host,reason_key,origin) AS (SELECT fact.host_ordinal,fact.reason_key,fact.origin FROM temp.selected_resolution_stage_gaps fact CROSS JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=fact.host_ordinal WHERE fact.covers=0) SELECT g.reason_key,g.origin FROM raw_gaps g WHERE {}",
         super::frontier_completion::effective_gap_remains_sql()
     );
     let mut reasons = Vec::new();
@@ -2475,8 +2509,11 @@ pub(in crate::analyzer::store) fn fragment_completion(
             ":local_base":codec::encode_semantic(SemanticId::local(0,0)),
         })?;
             while let Some(row) = rows.next()? {
-                reasons.push(ResolutionIncompleteReason::UnsupportedSemantic(
+                reasons.push(ResolutionIncompleteReason::from_coverage_gap(
                     codec::decode_semantic(row.get(0)?),
+                    super::super::resolution_prepare::resolution_rows::gap_origin_from_code(
+                        row.get(1)?,
+                    )?,
                 ));
                 if cancellation.is_cancelled() {
                     return Ok(());

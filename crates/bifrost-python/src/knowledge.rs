@@ -12,6 +12,15 @@ use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 pub struct PythonKnowledge;
 
 impl LanguageKnowledge for PythonKnowledge {
+    fn runtime_reads(
+        &self,
+        root: tree_sitter::Node<'_>,
+        source: &str,
+        max_facts: usize,
+    ) -> Option<brokk_bifrost_core::analyzer::language_knowledge::RuntimeReadFacts> {
+        Some(crate::runtime_values::extract_python_runtime_reads(root, source, max_facts).into())
+    }
+
     fn unmarked_member_stores(
         &self,
     ) -> brokk_bifrost_core::analyzer::language_knowledge::UnmarkedMemberStores {
@@ -72,6 +81,10 @@ impl LanguageKnowledge for PythonKnowledge {
     }
 
     fn keyed_property_reads_container_element(&self) -> bool {
+        true
+    }
+
+    fn fresh_exact_container_reads_carry_no_container_flow(&self) -> bool {
         true
     }
 

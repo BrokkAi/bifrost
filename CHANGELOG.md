@@ -7,7 +7,497 @@ projection and its commit history does not contain every source commit.
 
 ## [Unreleased]
 
-## [0.15.5] - 2026-11-26
+## [0.16.0] - 2026-12-08
+
+### Added
+
+- A policy run that ends `inconclusive` because a summary it consumed was
+  refused for a stale resident listing (a deleted or unreadable JVM build
+  manifest) now carries the completion reason `stale_workspace_membership`
+  beside `partial_discovery`. The remedy is to call `update_paths` and run the
+  policy again. Policy reports use schema 34, up from 26 in 0.15.5; readers
+  must accept the new reasons and fields. Schema 31 adds field sink bindings
+  (#18353), schema 32 adds directive-row anchors (#18405), schema 33
+  identifies each diagnostic cause by its diagnostic code and registered
+  reason, with at least one origin on every cause (#18649), and schema 34
+  adds the completion reason `execution_memory_budget` (#19858) (#16330,
+  #17827, #17799).
+- A policy stopped by its per-policy or request execution memory budget now
+  ends with the completion reason `execution_memory_budget` and the RQL code
+  `execution_memory_budget_exhausted`. Before, it reported
+  `pipeline_row_budget`, the same as a row-count cap. Row caps and rendered
+  output limits keep the old reason (#19858).
+- Typestate policies honour `.bifrost/policy-scope.json` `exclude_roots` in
+  every language, not only for certified Java subjects. Excluded code stays
+  visible to event and dependency queries. Taint and flow policies still
+  refuse a scope (#20065).
+- Policies can cap their findings at `possible` with
+  `:certainty (possible :reason "text")`; such findings carry the certainty
+  reason `policy_declared` with the authored text. The RQLP policy document
+  schema is 5, up from 2 in 0.15.5: schema 3 adds the certainty cap (#17827),
+  schema 4 is required by policies whose sink selects a field or an
+  options-object property (#18353), and schema 5 adds the `:access` filter of
+  `resolved-value` (#19197).
+- A policy run over a language with no active standard-library semantic
+  models reports the warning diagnostic `stdlib-models-unavailable`, starting
+  with Go (#17799).
+- New RQL structure: `inside-iteration` (capability
+  `loop-iteration-containment`) matches the per-iteration regions of a loop
+  (#17943); `directives-of` projects JS/TS directive prologues as `directive`
+  rows (#18059); `failure_handler_state`, `branch_relation`,
+  `assignment_relation` and `nilness_operation` rows gain fields (#17934,
+  #17879, #17752, #17835); Ruby calls expose a `block` role for literal blocks
+  (#18022); Go exposes composite literals as collection rows with keyed member
+  targets and value-reference occurrences (#17974, #18056, #18099); PHP binds
+  parameter attributes to their attribute class (#17989, #18008) and relates
+  files to their owning Composer project in build topology (#18021).
+- Semantic pack schema 49 lets Ruby models declare a singleton method
+  (`Owner::name`) and an instance method (`Owner#name`) of the same name;
+  older engines refuse packs that use them (#18067). Schema 50 lets Rust
+  packs declare typed type-parameter bounds on declarations (including
+  `?Sized` relaxations); packs that use them require this engine, and the
+  bounds are withdrawn when only a release-approximate standard library is
+  active (#18074). Schema 51 lets Java source packs declare an explicit
+  enclosing type-parameter scope, so static members see only their own type
+  parameters; packs that use it require this engine (#19114). Ruby model
+  summaries also apply to calls with literal blocks (#18068).
+- Conflicting declaration ids for one type across packs are reported as
+  `model_type_id_conflict`, and same-id authored declarations from different
+  packs reconcile in every language, not only Python (#17976, #17965).
+- Java taint is position-precise through closed local lists (#17436).
+- `most_relevant_files` reports why a ranking is incomplete
+  (`usage_graph_incomplete`, `history_unavailable`,
+  `import_neighbourhood_incomplete`); the Python client enum gains these
+  values (#17876).
+- RQL gains a Rust-only `(exact-external-callee :resolves-to "<locator>" query)`
+  selector that picks calls by their resolved external identity, so a modeled
+  external function is found even when it is called through a renamed import
+  (`use crate_x::f as g`). Name-anchored `:callee (name ...)` selectors keep
+  matching the name as written (#17890).
+- RQL `site.value` projects typed Boolean and null literals. Filters accept
+  `(site.value eq true)`, `false` and `(site-null)`, distinct from the strings
+  `"true"` and `"nil"`; Go, PHP and C/C++ spellings stay unknown until they
+  are proven non-shadowable (#18226).
+- The RQL `call_site` field `self_recursion_bound` (capability
+  `self-recursion-depth-bound`) reports whether a direct Rust self-call is
+  depth-bounded, with values `proven`, `not-proven`, `not-a-self-call` and
+  `unknown` (#18054).
+- A TypeScript `resolved-value` selector can select a field read on a
+  parameter typed by an npm model type, for example `req.body` on an Express
+  `Request` (`:proof exact`) (#18075).
+- Usage graph JSON carries a nonempty `reasons` list of `{code, message}`
+  entries on each withheld reference, and `withheld_references_complete`
+  says whether every withheld reference could be named (#18149).
+- A taint sink can bind the properties of an options object (for example
+  `{url: ...}` passed to a call) as sink operands, and a field sink is
+  refused after an earlier spread argument (#18353, #18648).
+- Match policies can anchor a finding on an RQL `directive` row (#18405).
+  Directive rows carry file-scoped identities (#18285), unwrap wrapped
+  declaration initializers (#18434) and keep strong owners for TypeScript
+  overloads (#18680).
+- A new RQL step, `sibling-argument`, keeps or excludes a `call-bindings`
+  sink by the typed `site.value` of another argument of the same call. An
+  argument whose value cannot be proven is reported as incomplete, never
+  silently excluded. Packs that use it require the `rql-sibling-argument`
+  capability (#18325).
+- PHP occurrence rows expose resolver-proven modeled external type targets,
+  and PHP modeled type and namespace lookup is case-insensitive (#18402,
+  #18399).
+- `.mts` and `.cts` files are indexed as TypeScript, and TypeScript import
+  types are recognized in every type position (#18756, #18964, #18767).
+- Comments are accepted in `tsconfig`/`jsconfig` and in the VS Code
+  `settings.json`, `launch.json`, `tasks.json` and `extensions.json` files;
+  trailing commas and parser recovery still report incomplete (#18466).
+- Java imports of Kotlin declarations resolve, unresolved cross-language
+  imports are reported as gaps, and Java reverse imports include static-import
+  referrers (pathless imports report incomplete) (#18858, #18751, #18976).
+- Rename and symbol search recognize Unicode identifiers, Rust raw
+  identifiers and escaped C# identifiers; renames of Kotlin and Scala
+  backtick-quoted identifiers are refused (#18719, #18558, #18722, #18870).
+- Incomplete `scan_usages` answers report the call-site cap that stopped
+  them, and `score_diff` flags call deltas computed from an incomplete call
+  graph (#18590, #18907).
+- Java, Kotlin, C# and C++ usages are attributed per overload; an undecided
+  overload call stays unproven (#18375, #18517).
+- Call lowering covers PHP `...$xs` unpacking, C++ parameter pack expansions,
+  Scala vararg splices and a final Go `xs...` spread, each as a positional
+  spread of unknown or exact width, and Go method expressions and lone results
+  of multi-result callees fail closed (#18838, #18849, #18887, #18706,
+  #18644, #18860).
+- The indexed JDK pack is completed through protected member-type access, JVM
+  source extraction normalizes the enum, annotation and record structure the
+  JLS implies, and the JVM class-file reader skips unknown attributes, so
+  Scala, TASTY and AspectJ classes are no longer rejected (#19202, #18874,
+  #19199).
+- RQL `resolved-value` accepts `:access read|write|any` to select read or
+  write positions; policies that use it need policy document schema 5
+  (#19197).
+- JS/TS resolves `package.json` `exports` subpath maps (including patterns and
+  `null` targets) and `imports` maps such as `#internal` (#18825).
+- XML namespace declarations (`xmlns`, `xmlns:p`) have their own
+  `xml-namespace-declaration` configuration member role instead of appearing
+  as attributes (#19239).
+- `search_symbols` reports commit history that is still loading separately
+  from history that is unavailable (#19270).
+- Python decorator references (`@dec`) are classified as implicit calls in the
+  usage graph (#19269).
+- `semantic_models_pending` is a new incomplete reason, reported instead of
+  `analysis_failure` while semantic models are still activating; the Python
+  client enums gain it (#19006).
+- Symbol search ranking folds Unicode case, relevance keeps Unicode identifier
+  words, and Python ctypes library identities accept Unicode names (#19076,
+  #19203).
+- Policy `(argument :index N)` is the zero-based runtime positional argument;
+  earlier spreads and unknown-width operands fail closed, and Ruby explicit
+  block passes (`&blk`) take zero positional width (#19017, #19120).
+- Language coverage: PHP direct calls of inline closures and arrow functions
+  resolve (#19832); proven generic Rust standard-library inherent methods
+  such as `m.lock()` and `s.len()` resolve, and an applicable inherent method
+  wins over a same-name trait method (#20035); Rust proves `Unpin`, `Send`
+  and `Sync` bounds structurally for primitives, references, raw pointers and
+  `Box` (#20176); Rust pointer flow treats `std::ptr::drop_in_place` as
+  invalidating its pointee (#20099); Java selects forward overloads by
+  reference-typed arguments (#19588); Kotlin lambdas capture enclosing formal
+  parameters and a trailing lambda binds to the callee's last formal (#19414,
+  #19210); Scala infix tuple operands are separate arguments (#19951); C++
+  parenthesized member-call callees resolve in usages, navigation and the
+  call graph, and recovered include guards are proven (#19774, #19904,
+  #19581); Python computed-key dict reads observe literal-key stores, `__all__`
+  shapes public-scope policy facts, and decorated classes have a declaration
+  scope (#18940, #18892, #20066); typestate event conditions resolve to the
+  written call operands (#19253).
+- JVM reverse-import answers include cross-language importers, Java files
+  that import Kotlin declarations and the reverse (#18925, #19367).
+- Java go-to-definition picks among overloads by argument type, including
+  reference types, instead of returning every overload when an argument is
+  not a primitive (#19588).
+
+### Changed
+
+- The lower-level library crates are split further. New published crates
+  `brokk-bifrost-flow-api`, `brokk-bifrost-flow-lib`,
+  `brokk-bifrost-language-registry`, `brokk-bifrost-policy-api`,
+  `brokk-bifrost-resolution`, `brokk-bifrost-resolution-api`,
+  `brokk-bifrost-rql-api`, `brokk-bifrost-semantic-api` and
+  `brokk-bifrost-semantic-model` take over code from `brokk-bifrost-analysis`,
+  `brokk-bifrost-flow`, `brokk-bifrost-policy`, `brokk-bifrost-rql` and
+  `brokk-bifrost-store`, and `brokk-bifrost-runtime` and `brokk-bifrost-mcp` no
+  longer re-export the flow, policy and RQL crates. A host that depends on the
+  lower-level crates directly must update its dependencies and imports. This
+  release is a minor version so that Cargo does not pick it up as a
+  compatible update of 0.15 (#15556).
+- The `OverlayProject` API is removed, including its re-export from
+  `brokk-bifrost` (#16342).
+- When Git tracks a database in the default repository cache, Bifrost warns
+  and uses a separate machine-local cache instead (#16768).
+- The policy-scan action's default pack pin moves from rules 0.5.1 with packs
+  0.6.0 to rules 0.15.0 with packs 0.14.0. Python standard-library declaration
+  packs from before schema 19 (packs 0.8.0 and earlier) no longer satisfy
+  `python-declaration-models`; use packs 0.9.0 or later (#15239).
+- The ids of statement-reachability findings (for example `unreachable-statement`)
+  no longer depend on which sibling statements are reported. Each finding is
+  keyed by how many byte-identical statements precede it in its file, counted
+  from syntax, instead of by how many were reported before it. A finding with
+  an earlier identical statement in its file gets a new id once, and that id is
+  never one the old numbering produced for any statement, so a suppression or
+  baseline that names an old id is reported as orphaned and re-keyed through
+  the orphaned-suppression review's candidates, never applied to another
+  statement. A finding with no earlier identical statement keeps its id
+  (#16432).
+- The cache schema floor moves from 586 to 589. An older cache is derived
+  state: Bifrost removes it and rebuilds on first use, so the first run after
+  upgrading is cold (#17700, #17846, #18017).
+- Several answers that were silently complete now report incomplete:
+  reverse-usage scans when a candidate file cannot be read or parsed
+  (#18028), JS/TS hierarchy answers when the usage index is unavailable
+  (#18132), RQL when cross-file members reach a refused source (#18123), and
+  C# whole-scope reads with undecided files (#17891).
+- Python exact external calls are withheld when the workspace may replace the
+  module member, for example `os.chmod = ...` or `setattr` (#18144).
+- Taint precision changes that alter findings: comparison and logical-not
+  results no longer carry operand taint in Go, JS/TS, Java, PHP and Rust
+  (#17775, #17600, #17791); C# struct member taint survives struct copies
+  (#17850, #17615); Go slice literals, Ruby string interpolation and PHP
+  conditional/match values keep their flow (#17768, #17865, #17644); a proven
+  Python `@final` class has closed dispatch (#17604, #17711); Go nil
+  dereferences that depend on correlated guards are `possible`, not
+  `definite` (#17835).
+- Resolution improvements: Java simple names resolve to member types of the
+  innermost enclosing scope and lambda parameter types are inferred (#18082,
+  #18095); JS/TS calls through nested npm namespaces and destructured
+  `require(m).x` members bind to curated models (#18109, #18110, #17933);
+  Rust decides `target_env` cfg for built-in targets and no longer marks
+  every unit's feature inventory incomplete for one missing registry manifest
+  (#18039, #18077).
+- Python documentation rules no longer treat nested functions or standalone
+  script modules as public documentation targets (#17913).
+- Statement-reachability and call-result policies complete on a resident
+  `run_policy` with `selected_roots` instead of falling back to the whole
+  workspace (#17991, #18020, #17957).
+- `bifrost --version`, `--help` and `--list-policies` exit cleanly when the
+  reader closes the pipe; policy reports and `--tool` results still fail the
+  command when their output is lost (#17576, #17718). `--policy-timings`
+  prints progress for each build phase and policy (#17993).
+- Callers and usages from non-RQL clients (`CallRelationService` callers,
+  `scan_usages_by_reference`, rename and LSP references) now report incomplete,
+  with a `SourceAdmissionRefused` diagnostic naming the path, when a source in
+  the target's language family was refused by source admission or hidden by a
+  listing omission. Previously they could answer complete (#18172).
+- A failed selected lookup in Rust dispatch (a store error, a stale snapshot,
+  an exhausted budget or a cancellation) is now reported as an operational
+  incomplete diagnostic. Before, RQL treated it as content, so
+  `call-sites-from :proof proven` could report a clean absence (#18126,
+  #18217).
+- Rust route-evidence gaps name their cause (compiled-unit listing, unit keys,
+  overlay or added edges) instead of reporting "incomplete for units []"
+  (#18120).
+- Rust call queries use the workspace-scaled receiver-analysis allowance
+  rather than stopping at 64 receiver summary expansions when the host grants
+  workspace-scaled limits. Policy reports record the six receiver allowances
+  in `evaluation.budget.effective_grant`; default interactive limits are
+  unchanged (#18065).
+- Taint and dispatch precision changes that alter findings: Go, JavaScript and
+  TypeScript closures returned from a call no longer prove which instance was
+  invoked (a second closure that never received the tainted value is
+  `possible`, not `definite`) (#18201); Ruby `if`/`unless`/ternary, `case`,
+  `&&`/`||`, parenthesized and `begin`/`rescue`/`ensure` expressions pass the
+  selected branch value to sinks instead of proving clean (#18276); a call
+  statically bound to an overridable body stays unproven while dispatch is
+  open (#18194); Rust calls through a workspace `pub use` re-export prove
+  their external callee (#18037); a sink inside a source-defined wrapper
+  behind a modeled store call is no longer missed, and type-flow source
+  replacement refreshes which procedures the solve enters (#18133).
+- Java, Kotlin, Scala, JavaScript, TypeScript, PHP, Ruby, C++ and C# index
+  source facts first and build per-file resolution data on the first semantic
+  query; symbol, outline and summary tools never trigger it (#18125, #18166).
+- Cache upgrade: the cache schema floor stays at 589. New in-place
+  migrations 596 (Rust roster epochs and summary attempts), 597 (Rust
+  per-module implicit-prelude state; unrecorded modules stay unknown), 598
+  (per-file JS/TS module-member mutation facts) and 599 (retires the legacy
+  Rust crate-topology tables and clears the derived Rust route and frontier
+  caches, which are rebuilt on demand) and semantic-pack catalog migration
+  0035 upgrade an existing cache without a cold rebuild (#17487, #18329,
+  #18549, #18971, #19125).
+- Rust unit summaries are derived by an in-memory solver instead of per-unit
+  SQL, and Python and Go defer resolution persistence until the first
+  semantic query, as the other languages already did (#18272, #18626,
+  #18331).
+- Authored (workspace-written) semantic packs are refused for a Cargo, npm or
+  Ruby package that its lockfile locks at more than one version. The
+  refusal names the package, the versions and the
+  `<ecosystem>.lockfile.ambiguous_activation` diagnostic; generated packs
+  are unaffected. Ruby reports `ruby.lockfile.ambiguous_activation`, which
+  was `rubygems.lockfile.ambiguous_activation` (#19849, #19987).
+- MCP `query_code` responses are smaller: 15 diagnostics are inline (was 100;
+  the rest stay pageable through `query_code_diagnostics`), and with the
+  default `result_detail: "compact"` the structured content leaves out each
+  row's `provenance` traces; `"full"` keeps them. CLI output is unchanged
+  (#20122). `analyze_diff` in `changed_lines` scope groups per-site gaps by
+  file and status instead of one reason per site (#20139).
+- Java, C# and C++ declaration rules (for example `undocumented-function`,
+  `raw-return-type`, `unknown-xmldoc-parameter`, `missing-header-guard`)
+  report their finding on the declaration name or header instead of the
+  whole declaration, so diff-scoped review no longer re-reports them after an
+  unrelated body edit. Finding regions change; selection is unchanged
+  (#19948).
+- A durable `run_policy` task that runs out of time while the workspace is
+  still preparing completes with the same `workspace_not_ready` result as a
+  synchronous call, instead of failing with JSON-RPC `-32603` (#19537). The
+  hosted MCP server retries a stale Rust selection once and then returns a
+  retryable `snapshot_install_refused` error, not `Internal` (#20083), and
+  MCP task calls for a task whose scope record is missing are refused
+  (#19549).
+- More answers fail closed instead of answering precisely or completely:
+  structural and typestate argument picks after a spread (#19129); JS/TS
+  import binders whose module is unresolved or unread (#18928, #19590,
+  #19802); usage scans over a language whose inventory lost an unpublished
+  source (#19690, #19540); Java static-import calls with an applicable
+  imported competitor, and same-package expression heads past unresolved
+  supertypes (#19807, #19972, #19900); Rust impls whose `Self` is a qualified
+  projection, external call proofs shadowed by nearer block imports, and
+  qualified paths under a doubted qualifier (#19878, #20049, #20184); C/C++
+  unknown-arity callables and ADL-only bare calls (#19673, #19726); JS/TS
+  tagged templates and optional-chain assignment targets (#19479, #19701); C#
+  unclassified object-initializer member assignments (#19804); Python
+  certified pack provenance with a competing arity, and called `@dataclass`
+  decorators with unknown keyword arguments (#20033, #20060); Rust placement
+  gaps in location scans and test classification (#19794); call-relation
+  store faults in `call-sites-to`, callers and callees (#20115).
+- Operational stops keep their typed cause: a typestate binding-plan
+  capacity overflow is an inconclusive budget stop, not a failed plan
+  (#19145); an operational dispatch stop no longer discharges effects
+  residuals (#20196); `NoSemanticProvider` is reported only for an
+  unsupported semantic outcome, not for budget stops or cancellations
+  (#20195); a withdrawn Rust summary is stale resolution, not corruption,
+  and pinned unobservable authority inputs are incomplete, not store
+  failures (#20025, #19516, #19584).
+- `java/undocumented-exception` checks `@throws` coverage before requiring a
+  declaration site, `dead_code_smells` honours source-gap coverage, and
+  JS/TS private brand checks count as uses (#20154, #19568, #19693, #19718).
+- Performance: Python reverse-import lookups are batched, preorder walks carry
+  parents, busy resolution selections keep parallel reader copies, Java
+  import dependencies are batch-warmed, cached name lookups stop re-preparing
+  SQL, JVM point reads are shared per request, Java generic varargs
+  applicability is linear, retained memos share read snapshots, and Rust
+  reverse paths reuse the macro-frontier cache (#19124, #19301, #19304,
+  #19396, #19401, #19427, #19844, #19882, #20180).
+- Refusals and operational stops that used to look like content or success:
+  parse deadlines are reported as an operational stop rather than
+  unavailable syntax (#18733, #18758); JVM provider selection returns open
+  when a JVM read is refused (#18448); `run_policy` refuses reuse instead of
+  failing on unmaterialized bounded-view inputs such as Gradle and Maven
+  wrappers (#18888); a source whose blob identity cannot be proven is
+  refused (#18826); HEAD policy row publication is refused when the live
+  listing differs from HEAD or committed paths collide after case folding
+  (#18556, #19001); the MCP server refuses unapproved Windows UNC and device
+  paths and Windows-forbidden path characters before touching the filesystem
+  (#18393, #18766).
+- Taint and resolution precision changes that alter findings: modeled
+  write-back through an unproven call is incomplete, not complete (#18491);
+  composition taint no longer claims complete answers when a searched
+  procedure reads static state, on implicit receivers or after writeback
+  discovery gaps (#18268, #18523, #18432); address-taken and captured lexical
+  cells fail closed (#18814, #18953); Ruby plain strings are constants only
+  in provably frozen-literal files (#18741); JS/TS const folding requires an
+  initialization-order proof (#18367) and certifies the CommonJS loader
+  before exact model calls (#18388); Python and JS/TS module proofs are
+  refused when the module namespace escapes or a member write is visible
+  through a function-local import (#18540, #18543, #18563, #18330, #18544);
+  Rust reports field-stored callable calls as open with a typed
+  unenumerated-target boundary and fails closed on Cargo resolver v1 feature
+  absences (#18322, #18374); C# static member memory and untyped positional
+  patterns, and C++ macro-recovered declaration scopes, are reported as
+  unsupported or gaps instead of dropped (#18423, #18990, #18745); Java
+  resolves same-package types ahead of on-demand imports through one
+  type-name tier ladder (#18333).
+- Policy findings that depended on parenthesization now keep parentheses that
+  change meaning (JS/TS optional chains, C# and C++ `decltype`, callees),
+  and ignore optional syntax tokens, so repeated-condition and equality
+  findings can change (#18516, #18700, #18721, #18768).
+- `--policy`/`run_policy` completes content-incomplete intersect prefixes by
+  evaluating the whole policy, and discovery replays no longer count against
+  `max_scanned_files` (#18819, #18929).
+- Policy diff-base runs in a partial clone (for example `filter: blob:none`)
+  that lacks the base revision's objects are refused instead of silently
+  labelling persisting findings `new`; the policy-scan action docs say the
+  checkout must contain the base revision's file contents (#19111, #19069).
+- More constructs fail closed: reflective and unfolded Python `__all__` writes
+  (#19012, #18938); re-captured closure capture slots and whole reads of
+  captured or address-taken lexical cells (#19105, #19014, #19075); cyclic
+  external JVM member-type hierarchies (#19086); JS/TS calls under `with` or
+  direct `eval` (#19166); JS/TS global declaration usages are reported
+  incomplete instead of verified absent (#19110); Rust diff omit mode goes
+  through the workspace analyzer (#19127); unowned Rust reverse callers are
+  content gaps, not provider failures (#19187).
+- Resolution and flow precision that can change findings: C++
+  using-declarations are proven against any imported overload (#19097); C#
+  member accesses in index arguments and `with` initializers resolve, and the
+  write-accessor `value` parameter is shadowed (#19138, #19208); JS/TS no
+  longer assumes spelled `globalThis`, `exports` or `module.exports` receivers
+  are non-instances, treats wrapped callees such as `(f)()` as bare calls, and
+  prefers same-language external declarations (#19095, #19236, #19258,
+  #19273); JS/TS `export const { a, b: c } = x` exports each binder separately
+  (#19061); Go, PHP, JS/TS and Kotlin expression results (builtin and tuple
+  results, closure captures, magic constants, short-circuit, ternary and
+  spread) are defined, so policy flows lost through them are no longer
+  reported complete when empty (#19142, #19159, #19262, #19205, #19284,
+  #19225).
+- Performance: Python reverse-import rebuilds share import-root probes,
+  mutation-fact preparation is bounded per file, surface admission reads are
+  batched and route narrowing streams in bounded memory (#19039, #19056,
+  #19089, #19101); workspace configuration retention uses a few statements
+  instead of many (753 to 17 on a 500-file Python workspace) (#19058); C++
+  single-call dispatch carries per-file definition state, Go builds import
+  indexes once and batches package-clause reads after edits, Ruby memoizes
+  require edges per usage query, and the JVM hierarchy request memo keeps
+  content-incomplete answers (#19055, #19263, #19220, #19248); RQL
+  `inside-iteration` walks are charged and cancellable (#19249).
+- Keyed-read RQL selectors continue past certified content gaps, and typed
+  runtime read causes survive source aggregation (#18872, #18800).
+- Summary owner reads are scoped to their semantic realm, so a failed JVM pack
+  read no longer makes unrelated JS and Ruby summaries answer open (#19264).
+
+### Fixed
+
+- Windows path handling in search tools, file tools and diff analysis
+  (#18184, #18183, #18215).
+- Hosts that embed the published `brokk-bifrost-runtime` crate link again
+  (#17738).
+- `analyze_diff` no longer fails with `query_failed` when a tracked
+  `.cargo/config.toml` is unchanged (#18096).
+- Scoped `--sources` runs no longer report coverage gaps for files left
+  unselected on purpose (#17908).
+- Concurrent processes sharing one semantic-pack catalog no longer fail
+  activation with "catalog read changed during selection" (#17803).
+- The MCP server uses the CLI's 8 MiB thread stack, fixing stack overflows in
+  deep `run_policy` evaluation (#17787).
+- Concurrent cache builds no longer race on a retired build-lock sidecar
+  (#17637, #17927).
+- Analyzer panics (process exit 101) in change-scoped `--policy --sources`
+  runs: an unavailable reverse-resolution session and a Java lambda with a
+  typed varargs parameter such as `(String... values) -> {}` now yield a typed
+  incomplete result (#18198).
+- Rust topology publication no longer fails with
+  `NOT NULL constraint failed: rust_crate_trait_impls.owner_crate_key` or a
+  stale-resolution error when garbage collection reclaims a topology between
+  the read and the publication (#18269).
+- Semantic-pack activation publishes catalog and analyzer-store membership
+  under one shared generation, so concurrent readers and processes no longer
+  see a new catalog set with an old store set (#18142).
+- Memoized owner-hierarchy and selected-inverse results that depended on
+  execution state are recomputed instead of replayed within a stage (#18203).
+- Rust macro fragment parsing admits its native memory (retained tree plus
+  parser scratch) up front instead of underestimating it (#18140).
+- A served symlink alias is refreshed when only its target changes, and JS/TS
+  diff expansion selects files through the resolver's own candidates
+  (#18803, #18868).
+- JS/TS barrel files with declaration-free imports are no longer dropped by
+  a fresh analyzer (#18299).
+- Python `unsafe-cyclic-import` reports only definitely evaluated reads as
+  proven and names the first blocker for open rows (#18532, #18673, #18692).
+- Deleting the only `.go` file of a package and running `update_paths` no
+  longer leaves usages partial or the next update refused (#19200).
+- `python_documentation` accounts for hidden Python importers (admission
+  denials and listing omissions) when classifying script modules (#19227).
+- In mixed JS/TS workspaces, `discarded-pure-result` on a JavaScript string
+  call is complete with both String packs active (#19273).
+- A JS/TS `for...of` or `for...in` binder shadowed by a block `class` or
+  `function` records one gap instead of failing the file (#19225).
+- File-state fallback no longer reads foreign sources in the Java
+  reverse-importer lookup (#19326).
+- The compiled first-party pack approval covers `packs/v0.14.0` through
+  `packs/v0.19.0`, so the official `packs/v0.19.0` `bifrost.rust-stdlib` no
+  longer needs a `.bifrost/packs.json` approval (#19950).
+- A warm server whose workspace inventory became incomplete recovers on the
+  next incremental update instead of staying incomplete until restart, and
+  file-watcher rescan events are treated as lost events (#19368, #19486,
+  #19439, #19591, #19499). Explicit MCP updates stay incremental (#20161),
+  and linked Git worktrees no longer relist the workspace on every update
+  (#19464).
+- Child processes no longer inherit the analyzer cache build lock or file
+  locks between fork and exec, which made background cache GC yield
+  (#19667, #19697). Hardened Git spawns use `posix_spawn` again instead of
+  forking the resident server (#19339), and a contained `openat2` that
+  returns `EAGAIN` is retried and then fails as a typed transient error
+  (#19756).
+- On a shallow clone, commit-history ranking for `search_symbols` and
+  `most_relevant_files` treats the boundary commit as truncated history
+  instead of a root commit that changed every file (#19458).
+- Rename validates the new name against each language's identifier rules, so
+  JavaScript `$` names and combining marks are accepted and non-identifier
+  characters refused (#19322). `scan_usages` resolves a location target only
+  in the target file (#19440).
+- C# callers in files with invalid UTF-8 are indexed and found (#19503).
+- Comments inside parenthesized expressions no longer change which operand
+  or `else` body a rule sees (#19420, #19424).
+- PHP keeps literal backslashes in Unix Composer project identities and
+  honours Composer `config.vendor-dir` in dependency evidence (#20117,
+  #20138).
+- Dependency updates clear open RustSec advisories (including `zip` 9.0.5
+  and `rustls` 0.23.46) and the production npm advisories in
+  `@brokk/bifrost-agent` (#20047, #20125, #20062).
+
+## [0.15.5] - 2026-11-29
 
 ### Breaking
 
@@ -131,6 +621,21 @@ projection and its commit history does not contain every source commit.
 
 ### Fixed
 
+- Cold indexing of large Rust workspaces no longer stalls publishing
+  placement root routes. Alternative-binding lookups seek by owner and name
+  instead of scanning every summary's alternatives, and cancellation reaches
+  the publication and rolls it back (#15818).
+- First-party pack approval covers the official v0.16.0 packs and keeps
+  verified v0.14.0 and v0.15.0 pack contents approved, so cached packs from
+  earlier releases stay enabled. Offline pack archives from different
+  releases that share a file name are kept apart by release tag (#14313).
+- Python absent-member analysis and the `python-declaration-models` policy
+  capability require a stub-produced whole-standard-library declaration surface for the
+  resolved CPython toolchain, not any pack that claims a complete surface of its
+  own members. A policy that cannot run now reports why: the failed or missing
+  activation, the missing standard-library pack for the resolved toolchain
+  subject, the toolchain outside the pack's range, or the open-pack acquisition
+  the launch skipped (#15239).
 - Bifrost no longer reads or hashes files through symlinks that leave the
   checkout. File tools, search, indexing, Git listing, the MCP project
   watcher, and Go module, vendor and workspace reads refuse escaping links

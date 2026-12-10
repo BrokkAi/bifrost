@@ -72,6 +72,11 @@ use crate::analyzer::semantic::ir::validation::validate_artifact;
 static REJECTED_ARTIFACT_PATHS_FOR_TEST: std::sync::Mutex<Vec<String>> =
     std::sync::Mutex::new(Vec::new());
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_CONTROL_FLOW_FREEZE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Keeps one path's artifacts rejected until it is dropped.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -105,6 +110,24 @@ pub fn reject_artifacts_at_path_for_test(path: &str) -> ArtifactRejectionForTest
     ArtifactRejectionForTest(path.to_owned())
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn reject_registered_artifact(key: &SemanticArtifactKey) -> Result<(), SemanticArtifactBuildError> {
+    if REJECTED_ARTIFACT_PATHS_FOR_TEST
+        .lock()
+        .expect("rejected artifact paths mutex poisoned")
+        .iter()
+        .any(|path| path == key.path().as_str())
+    {
+        return Err(SemanticArtifactBuildError::Invalid(
+            SemanticIrError::artifact(
+                SemanticIrErrorKind::GapContract,
+                "artifact rejected by the test registry",
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Failure to validate or fit a semantic artifact into its retained-work
 /// budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,20 +135,24 @@ pub enum SemanticArtifactBuildError {
     Cancelled,
     Invalid(SemanticIrError),
     ExceededBudget(SemanticBudgetExceeded),
+    IndexOverflow(SemanticIrError),
+    Memory(brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded),
 }
 
 impl SemanticArtifactBuildError {
     pub const fn invalid_ir(&self) -> Option<&SemanticIrError> {
         match self {
-            Self::Cancelled => None,
             Self::Invalid(error) => Some(error),
-            Self::ExceededBudget(_) => None,
+            Self::Cancelled
+            | Self::ExceededBudget(_)
+            | Self::IndexOverflow(_)
+            | Self::Memory(_) => None,
         }
     }
 
     pub const fn budget_exceeded(&self) -> Option<SemanticBudgetExceeded> {
         match self {
-            Self::Invalid(_) | Self::Cancelled => None,
+            Self::Invalid(_) | Self::IndexOverflow(_) | Self::Cancelled | Self::Memory(_) => None,
             Self::ExceededBudget(error) => Some(*error),
         }
     }
@@ -135,6 +162,8 @@ impl From<SemanticIrError> for SemanticArtifactBuildError {
     fn from(error: SemanticIrError) -> Self {
         if error.kind() == SemanticIrErrorKind::Cancelled {
             Self::Cancelled
+        } else if error.kind() == SemanticIrErrorKind::ResourceLimit {
+            Self::IndexOverflow(error)
         } else {
             Self::Invalid(error)
         }
@@ -147,12 +176,23 @@ impl From<SemanticBudgetExceeded> for SemanticArtifactBuildError {
     }
 }
 
+impl From<brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    for SemanticArtifactBuildError
+{
+    fn from(error: brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded) -> Self {
+        Self::Memory(error)
+    }
+}
+
 impl fmt::Display for SemanticArtifactBuildError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => formatter.write_str("semantic publication cancelled"),
-            Self::Invalid(error) => error.fmt(formatter),
+            Self::Invalid(error) | Self::IndexOverflow(error) => error.fmt(formatter),
             Self::ExceededBudget(error) => error.fmt(formatter),
+            Self::Memory(error) => {
+                write!(formatter, "semantic execution memory exceeded: {error:?}")
+            }
         }
     }
 }
@@ -161,8 +201,9 @@ impl std::error::Error for SemanticArtifactBuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Cancelled => None,
-            Self::Invalid(error) => Some(error),
+            Self::Invalid(error) | Self::IndexOverflow(error) => Some(error),
             Self::ExceededBudget(error) => Some(error),
+            Self::Memory(_) => None,
         }
     }
 }
@@ -184,6 +225,14 @@ impl ControlFlowGraph {
         point_count: usize,
         mut edges: Vec<ControlEdge>,
     ) -> Result<Self, SemanticIrError> {
+        #[cfg(test)]
+        if FAIL_CONTROL_FLOW_FREEZE_FOR_TEST.with(|fail| fail.replace(false)) {
+            return Err(SemanticIrError::procedure(
+                procedure,
+                SemanticIrErrorKind::ResourceLimit,
+                "injected control-flow freeze failure",
+            ));
+        }
         let edge_count = u32::try_from(edges.len()).map_err(|_| {
             SemanticIrError::procedure(
                 procedure,
@@ -655,6 +704,33 @@ impl Clone for CallGapDerived {
     }
 }
 
+/// Row sizes of the five slices of [`CallGapScopes`], in the order of
+/// [`call_gap_slice`].
+const CALL_GAP_SLICE_ROW_BYTES: [usize; 5] = [
+    size_of::<usize>(),
+    size_of::<(ProgramPointId, usize)>(),
+    size_of::<(ValueId, usize)>(),
+    size_of::<(CallSiteId, usize)>(),
+    size_of::<usize>(),
+];
+
+/// The slice of the call-gap index that holds a gap of this subject, matching
+/// the index builder in `call_gap_candidates`.
+fn call_gap_slice(subject: &SemanticGapSubject) -> Option<usize> {
+    match subject {
+        SemanticGapSubject::Procedure
+        | SemanticGapSubject::FutureConstruction
+        | SemanticGapSubject::FutureActivation => Some(0),
+        SemanticGapSubject::Point => Some(1),
+        SemanticGapSubject::Value(_) => Some(2),
+        SemanticGapSubject::CallSite(_) | SemanticGapSubject::CallContinuation { .. } => Some(3),
+        SemanticGapSubject::CleanupOwners(_) => Some(4),
+        SemanticGapSubject::MemoryLocation(_)
+        | SemanticGapSubject::Capture(_)
+        | SemanticGapSubject::AsyncContinuation { .. } => None,
+    }
+}
+
 #[derive(Debug)]
 struct CallGapScopes {
     procedure: Box<[usize]>,
@@ -668,7 +744,7 @@ struct CallGapScopes {
 
 /// One isolated body and the authority its query owner must admit.
 /// Executable evidence lives in the query receipt, never in the artifact.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct GuardedProcedureBody {
     semantics: ProcedureSemantics,
     authority: GuardedProcedureAuthority,
@@ -682,12 +758,26 @@ enum GuardedProcedureAuthority {
     Executable,
 }
 
-/// One validated executable body.
-#[derive(Debug, Clone)]
-pub struct ProcedureSemantics {
-    guarded_alternate: Option<Box<GuardedProcedureBody>>,
+/// One validated executable body's rows and derived-index cells.
+///
+/// Immutable and shared: an artifact's base procedure and a guarded candidate
+/// child's copy of the same procedure hold the same `Arc<ProcedureBody>`, so
+/// attaching an alternate never copies base rows. A body is reachable only
+/// through the `ArtifactBase` container (or a clone of a `ProcedureSemantics`
+/// taken from one) and every artifact that hands out such a clone also holds
+/// that container, so the container's charge outlives every reachable body.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ProcedureBody {
     callable_selection_dominance: CallableSelectionDominance,
     call_gap_derived: CallGapDerived,
+    /// Retained-byte weights of the rows and of the derived indexes. The body
+    /// is immutable and shared, so each is computed once, however many
+    /// artifacts or ownership projections weigh the same body.
+    rows_weight: std::sync::OnceLock<u64>,
+    index_weight: std::sync::OnceLock<u64>,
+    used_values: std::sync::OnceLock<Box<[bool]>>,
+    has_indexed_return: bool,
     declared_result_classes: Option<Box<[StaticTypeClass]>>,
     id: ProcedureId,
     materialization_id: ProcedureMaterializationId,
@@ -705,6 +795,7 @@ pub struct ProcedureSemantics {
     value_identity_ordinals: Box<[(ValueId, u32)]>,
     allocations: Box<[AllocationSite]>,
     memory_locations: Box<[MemoryLocation]>,
+    occurrence_metadata: Option<Box<ProcedureOccurrenceMetadata>>,
     captures: Box<[CaptureBinding]>,
     call_sites: Box<[SemanticCallSite]>,
     call_phase_points: CallPhasePointIndex,
@@ -736,6 +827,109 @@ pub struct ProcedureSemantics {
     exceptional_exit_point: ProgramPointId,
 }
 
+/// Identity retained when a procedure body cannot be frozen.
+#[derive(Debug, Clone)]
+pub struct ProcedureHeader {
+    pub id: ProcedureId,
+    pub locator: SemanticLocator,
+    pub lexical_parent: Option<ProcedureId>,
+    pub kind: ProcedureKind,
+    pub properties: ProcedureProperties,
+}
+
+/// The first failure of a procedure or of its capture dependency.
+#[derive(Debug, Clone)]
+pub struct ProcedureUnavailable {
+    pub failure: Arc<SemanticIrError>,
+    pub via: Option<ProcedureId>,
+}
+
+/// Dense artifact slot; its position is the procedure ID even if unavailable.
+#[derive(Debug)]
+pub enum ProcedureSlot {
+    Available(ProcedureSemantics),
+    Unavailable(Box<UnavailableProcedure>),
+}
+
+#[derive(Debug)]
+pub struct UnavailableProcedure {
+    pub header: ProcedureHeader,
+    pub cause: ProcedureUnavailable,
+}
+
+const _: () = assert!(size_of::<ProcedureSlot>() <= size_of::<ProcedureSemantics>());
+
+/// Lookup distinguishes an absent ID from an unavailable body.
+pub enum ProcedureLookup<'a> {
+    Available(ProcedureHandle),
+    Unavailable(&'a ProcedureHeader, &'a ProcedureUnavailable),
+    Missing,
+}
+
+/// An artifact that may have unavailable slots and cannot be published.
+/// Convert it to a `SemanticArtifact` only after checking every slot.
+#[derive(Debug)]
+pub struct ContainedSemanticArtifact(SemanticArtifact);
+
+/// Borrowed lookup cannot expose a publishable artifact through a handle.
+pub enum ContainedProcedureLookup<'a> {
+    Available(&'a ProcedureSemantics),
+    Unavailable(&'a ProcedureHeader, &'a ProcedureUnavailable),
+    Missing,
+}
+
+impl ContainedSemanticArtifact {
+    pub fn lookup(&self, id: ProcedureId) -> ContainedProcedureLookup<'_> {
+        match self.0.slot_base().procedures.get(id.index()) {
+            Some(ProcedureSlot::Available(body)) => ContainedProcedureLookup::Available(body),
+            Some(ProcedureSlot::Unavailable(unavailable)) => {
+                ContainedProcedureLookup::Unavailable(&unavailable.header, &unavailable.cause)
+            }
+            None => ContainedProcedureLookup::Missing,
+        }
+    }
+
+    pub fn unavailable_slots(
+        &self,
+    ) -> impl Iterator<Item = (&ProcedureHeader, &ProcedureUnavailable)> {
+        self.0.unavailable_slots()
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.0.slot_count()
+    }
+
+    pub fn require_fully_available(self) -> Result<SemanticArtifact, SemanticIrError> {
+        self.0.require_fully_available()
+    }
+}
+
+/// One validated executable body: shared rows plus the guarded alternate this
+/// particular artifact attaches to them, if any.
+///
+/// Deliberately not `Clone`: the rows are an `Arc<ProcedureBody>` whose bytes
+/// are charged with the `ArtifactBase` that holds them, so a copy that kept the
+/// rows alive after that container dropped would hold uncharged memory. Only
+/// this module copies the handle (`with_guarded_alternate`), inside an artifact
+/// that holds the container; a caller that needs an owned copy of the rows
+/// builds one from parts.
+#[derive(Debug)]
+pub struct ProcedureSemantics {
+    body: Arc<ProcedureBody>,
+    guarded_alternate: Option<Box<GuardedProcedureBody>>,
+}
+
+impl std::ops::Deref for ProcedureSemantics {
+    type Target = ProcedureBody;
+    fn deref(&self) -> &ProcedureBody {
+        &self.body
+    }
+}
+
+/// One `Arc<ProcedureBody>` allocation: the body and the Arc's two counters.
+pub(crate) const PROCEDURE_BODY_ALLOCATION_BYTES: usize =
+    size_of::<ProcedureBody>() + 2 * size_of::<usize>();
+
 impl ProcedureSemantics {
     /// Isolated candidate lowering; callers must never substitute it without admission.
     /// Dedicated alternate projection keeps this interpretation separate from base handles.
@@ -747,6 +941,13 @@ impl ProcedureSemantics {
                 None
             }
         }
+    }
+
+    /// Identity of the isolated alternate parts; base-only changes do not affect it.
+    #[doc(hidden)]
+    pub fn candidate_macro_alternate_materialization_id(&self) -> Option<StableDigest> {
+        self.candidate_macro_alternate()
+            .map(|(alternate, _)| alternate.parts_materialization_id())
     }
 
     /// A non-macro ownership view. Admission and optional observations live in
@@ -769,11 +970,21 @@ impl ProcedureSemantics {
             .map(|body| &body.semantics)
     }
 
+    /// Whether both handles name the same body allocation, which is then
+    /// charged once however many procedure wrappers share it.
+    #[doc(hidden)]
+    pub fn shares_body_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.body, &other.body)
+    }
+
     #[doc(hidden)]
     pub fn guarded_alternate_wrapper_bytes(&self) -> u64 {
-        self.guarded_alternate
-            .as_ref()
-            .map_or(0, |_| size_of::<GuardedProcedureBody>() as u64)
+        // The alternate's rows sit in their own `Arc<ProcedureBody>` allocation,
+        // separate from the boxed wrapper that names them.
+        self.guarded_alternate.as_ref().map_or(0, |_| {
+            let heap = brokk_bifrost_core::allocation_size::conservative_heap_bytes;
+            (heap(size_of::<GuardedProcedureBody>()) + heap(PROCEDURE_BODY_ALLOCATION_BYTES)) as u64
+        })
     }
 
     /// An isolated body refined by executable refinement, requiring the owning
@@ -815,10 +1026,8 @@ impl ProcedureSemantics {
         exceptional_exit_point: ProgramPointId,
     ) -> Result<Self, SemanticIrError> {
         let guarded_alternate = parts
-            .candidate_alternate
-            .take()
-            .map(|alternate| {
-                let CandidateMacroAlternateParts { parts, candidates } = *alternate;
+            .take_candidate_macro_alternate_parts()
+            .map(|(parts, candidates)| {
                 let boundaries = find_boundaries(&parts)?;
                 Self::try_from_parts(
                     parts,
@@ -834,17 +1043,38 @@ impl ProcedureSemantics {
                 })
             })
             .transpose()?;
+        let mut occurrence_metadata = parts.take_occurrence_metadata();
+        if let Some(metadata) = &mut occurrence_metadata {
+            metadata.shrink_to_fit();
+        }
         let cfg =
             ControlFlowGraph::try_from_edges(parts.id, parts.points.len(), parts.control_edges)?;
         let guard_facts = freeze_guard_facts(&cfg, &parts.guard_facts);
         let switch_facts = freeze_switch_facts(&cfg, &parts.switch_facts);
         let (call_phase_points, call_result_sites) = index_call_phases(&parts.call_sites);
         let value_identity_ordinals =
-            duplicate_value_ordinals(&parts.values, &parts.source_mappings);
-        let mut semantics = Self {
-            guarded_alternate,
+            duplicate_value_ordinals(&parts.values, &parts.source_mappings)?;
+        let mut semantics = ProcedureBody {
             callable_selection_dominance: CallableSelectionDominance::default(),
             call_gap_derived: CallGapDerived::default(),
+            rows_weight: Default::default(),
+            index_weight: Default::default(),
+            used_values: Default::default(),
+            has_indexed_return: parts
+                .declared_result_classes
+                .as_ref()
+                .is_some_and(|classes| classes.len() >= 2)
+                || parts.points.iter().any(|point| {
+                    point.events.iter().any(|event| {
+                        matches!(
+                            event.effect,
+                            SemanticEffect::ValueFlow {
+                                kind: ValueFlowKind::IndexedReturn { .. },
+                                ..
+                            }
+                        )
+                    })
+                }),
             id: parts.id,
             materialization_id: ProcedureMaterializationId(StableDigest::from_array([0; 32])),
             locator: parts.locator,
@@ -859,6 +1089,7 @@ impl ProcedureSemantics {
             value_identity_ordinals,
             allocations: parts.allocations.into_boxed_slice(),
             memory_locations: parts.memory_locations.into_boxed_slice(),
+            occurrence_metadata,
             captures: parts.captures.into_boxed_slice(),
             call_sites: parts.call_sites.into_boxed_slice(),
             call_phase_points,
@@ -890,7 +1121,176 @@ impl ProcedureSemantics {
             exceptional_exit_point,
         };
         semantics.materialization_id = semantics.compute_materialization_id();
-        Ok(semantics)
+        Ok(Self {
+            body: Arc::new(semantics),
+            guarded_alternate,
+        })
+    }
+
+    /// The same shared rows with a guarded alternate attached, without copying them.
+    fn with_guarded_alternate(&self, body: GuardedProcedureBody) -> Self {
+        Self {
+            body: Arc::clone(&self.body),
+            guarded_alternate: Some(Box::new(body)),
+        }
+    }
+}
+
+impl StaticReferenceControlUses for ProcedureBody {
+    fn work(&self, poll: &mut dyn FnMut() -> bool) -> Option<usize> {
+        let mut work = self.guard_facts.len();
+        for row in self.switch_facts.iter() {
+            if !poll() {
+                return None;
+            }
+            work = work.saturating_add(1).saturating_add(row.cases.len());
+        }
+        Some(work)
+    }
+    fn guards(
+        &self,
+        visit: &mut dyn FnMut(Option<ValueId>, &GuardPredicate),
+        poll: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        for GuardFact {
+            id: _,
+            point: _,
+            subject,
+            predicate,
+            true_edge: _,
+            false_edge: _,
+            source: _,
+            evidence: _,
+        } in self.guard_facts.iter()
+        {
+            if !poll() {
+                return false;
+            }
+            visit(*subject, predicate);
+        }
+        true
+    }
+    fn switch_values(
+        &self,
+        visit: &mut dyn FnMut(ValueId),
+        poll: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        for SwitchFact {
+            id: _,
+            kind: _,
+            point: _,
+            selector,
+            selector_domain: _,
+            cases,
+            default_edge: _,
+            default_present: _,
+            source: _,
+            evidence: _,
+        } in self.switch_facts.iter()
+        {
+            if !poll() {
+                return false;
+            }
+            if let Some(value) = selector {
+                visit(*value);
+            }
+            for SwitchCaseFact { value, edge: _ } in cases.iter() {
+                if !poll() {
+                    return false;
+                }
+                visit(*value);
+            }
+        }
+        true
+    }
+}
+
+impl ProcedureBody {
+    /// Borrow the immutable executable rows for the shared static census.
+    /// The exhaustive destructure forces new body tables to be classified.
+    pub fn static_reference_view(&self) -> StaticReferenceView<'_> {
+        let Self {
+            callable_selection_dominance: _,
+            call_gap_derived: _,
+            rows_weight: _,
+            index_weight: _,
+            used_values: _,
+            has_indexed_return: _,
+            declared_result_classes: _,
+            id: _,
+            materialization_id: _,
+            locator: _,
+            source_range_holes: _,
+            lexical_parent: _,
+            kind: _,
+            properties: _,
+            source: _,
+            evidence: _,
+            values,
+            value_identity_ordinals: _,
+            allocations: _,
+            memory_locations,
+            occurrence_metadata,
+            captures,
+            call_sites,
+            call_phase_points: _,
+            call_result_sites: _,
+            source_mappings: _,
+            statement_entries: _,
+            program_point_sources: _,
+            loop_sites: _,
+            cleanup_chains,
+            drops,
+            move_outs,
+            scope_ends,
+            pointer_origins,
+            pointer_aliases,
+            pointer_accesses,
+            pointer_invalidations,
+            incomplete_facts,
+            receiver_type_facts: _,
+            guarded_pattern_projections,
+            evidence_rows: _,
+            gaps,
+            blocks: _,
+            points,
+            guard_facts: _,
+            switch_facts: _,
+            cfg: _,
+            entry_point: _,
+            normal_exit_point: _,
+            exceptional_exit_point: _,
+        } = self;
+        StaticReferenceView {
+            locations: memory_locations,
+            values,
+            points,
+            calls: call_sites,
+            captures,
+            gaps,
+            drops,
+            moves: move_outs,
+            scope_ends,
+            origins: pointer_origins,
+            incomplete: incomplete_facts,
+            cleanup: cleanup_chains,
+            certified_writes: occurrence_metadata
+                .as_deref()
+                .map_or(&[], |m| m.certified_indexed_writes()),
+            aliases: pointer_aliases,
+            accesses: pointer_accesses,
+            invalidations: pointer_invalidations,
+            projections: guarded_pattern_projections,
+            control_uses: self,
+        }
+    }
+
+    pub(crate) fn rows_weight_with(&self, compute: impl FnOnce() -> u64) -> u64 {
+        *self.rows_weight.get_or_init(compute)
+    }
+
+    pub(crate) fn index_weight_with(&self, compute: impl FnOnce() -> u64) -> u64 {
+        *self.index_weight.get_or_init(compute)
     }
 
     fn compute_materialization_id(&self) -> ProcedureMaterializationId {
@@ -912,6 +1312,9 @@ impl ProcedureSemantics {
         self.value_identity_ordinals.hash(&mut digest);
         self.allocations.hash(&mut digest);
         self.memory_locations.hash(&mut digest);
+        if let Some(metadata) = &self.occurrence_metadata {
+            metadata.hash(&mut digest);
+        }
         self.captures.hash(&mut digest);
         self.call_sites.hash(&mut digest);
         self.source_mappings.hash(&mut digest);
@@ -958,15 +1361,14 @@ impl ProcedureSemantics {
         self.materialization_id.0
     }
 
-    /// Identity of the isolated alternate parts; base-only changes do not affect it.
-    #[doc(hidden)]
-    pub fn candidate_macro_alternate_materialization_id(&self) -> Option<StableDigest> {
-        self.candidate_macro_alternate()
-            .map(|(alternate, _)| alternate.parts_materialization_id())
-    }
-
     const fn materialization_id(&self) -> ProcedureMaterializationId {
         self.materialization_id
+    }
+
+    /// The program points whose source anchors this procedure records.
+    #[doc(hidden)]
+    pub fn program_point_sources(&self) -> &[ProgramPointSourceSite] {
+        &self.program_point_sources
     }
 
     pub fn locator(&self) -> &SemanticLocator {
@@ -1023,12 +1425,43 @@ impl ProcedureSemantics {
     /// Exact heap payload retained by the sparse value-identity index.
     #[doc(hidden)]
     pub fn value_identity_index_retained_bytes(&self) -> u64 {
-        (self.value_identity_ordinals.len() as u64)
-            .saturating_mul(std::mem::size_of::<(ValueId, u32)>() as u64)
+        brokk_bifrost_core::allocation_size::conservative_heap_bytes(std::mem::size_of_val(
+            &*self.value_identity_ordinals,
+        )) as u64
     }
 
     pub fn allocations(&self) -> &[AllocationSite] {
         &self.allocations
+    }
+
+    pub fn certified_calls(&self) -> &[CertifiedCall] {
+        self.occurrence_metadata
+            .as_deref()
+            .map_or(&[], |m| m.certified_calls())
+    }
+    pub fn certified_call(&self, id: CallSiteId) -> Option<&ClosedCallTransfer> {
+        self.occurrence_metadata
+            .as_deref()
+            .and_then(|m| m.certified_call(id))
+    }
+    pub fn certified_indexed_writes(&self) -> &[CertifiedIndexedWrite] {
+        self.occurrence_metadata
+            .as_deref()
+            .map_or(&[], |m| m.certified_indexed_writes())
+    }
+    pub(crate) fn occurrence_metadata(&self) -> Option<&ProcedureOccurrenceMetadata> {
+        self.occurrence_metadata.as_deref()
+    }
+
+    /// Find one occurrence without rescanning the procedure's events.
+    pub fn certified_indexed_write(
+        &self,
+        location: MemoryLocationId,
+    ) -> Option<&CertifiedIndexedWrite> {
+        let rows = self.certified_indexed_writes();
+        rows.binary_search_by_key(&location, |row| row.location())
+            .ok()
+            .map(|index| &rows[index])
     }
 
     pub fn memory_locations(&self) -> &[MemoryLocation] {
@@ -1528,23 +1961,34 @@ impl ProcedureSemantics {
 
     /// Return the unique local storage owned by one lexical binding.
     pub fn binding_memory_location(&self, binding: ValueId) -> Option<MemoryLocationId> {
-        let mut matching = self.memory_locations.iter().filter_map(|location| {
-            matches!(
+        self.binding_memory_location_bounded(binding, &mut || Ok::<_, std::convert::Infallible>(()))
+            .expect("an unbounded scan cannot stop")
+    }
+
+    /// Return the same unique storage while accounting for each inspected row.
+    pub fn binding_memory_location_bounded<E>(
+        &self,
+        binding: ValueId,
+        step: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<MemoryLocationId>, E> {
+        let mut matching = None;
+        for location in &self.memory_locations {
+            step()?;
+            if matches!(
                 location.kind,
                 MemoryLocationKind::LexicalCell { binding: candidate }
                     | MemoryLocationKind::Capture {
                         binding: Some(candidate),
                         ..
                     } if candidate == binding
-            )
-            .then_some(location.id)
-        });
-        let location = matching.next()?;
-        assert!(
-            matching.next().is_none(),
-            "one semantic binding cannot own multiple local memory cells"
-        );
-        Some(location)
+            ) {
+                assert!(
+                    matching.replace(location.id).is_none(),
+                    "one semantic binding cannot own multiple local memory cells"
+                );
+            }
+        }
+        Ok(matching)
     }
 
     pub fn capture(&self, id: CaptureId) -> Option<&CaptureBinding> {
@@ -1831,20 +2275,107 @@ impl ProcedureSemantics {
         *self.call_gap_derived.abort_user_code.get_or_init(compute)
     }
 
-    /// Reserve all possible lazy gap-index rows before artifact admission.
+    /// Whether this procedure exposes at least one indexed normal return.
+    pub fn has_indexed_normal_return(&self) -> bool {
+        self.has_indexed_return
+    }
+
+    /// Whether the value occurs as an operand in any structural row.
+    pub fn value_is_structurally_used(&self, value: ValueId) -> bool {
+        self.used_values.get_or_init(|| {
+            let guards: Vec<_> = self
+                .guard_facts
+                .iter()
+                .map(|g| (g.point, g.subject, g.predicate))
+                .collect();
+            let switch_values: Vec<_> = self
+                .switch_facts
+                .iter()
+                .flat_map(|s| {
+                    s.selector
+                        .into_iter()
+                        .map(|v| (s.point, v, "switch_selector"))
+                        .chain(s.cases.iter().map(|c| (s.point, c.value, "switch_case")))
+                })
+                .collect();
+            let rows = ValueReadRows {
+                points: &self.points,
+                memory_locations: &self.memory_locations,
+                captures: &self.captures,
+                call_sites: &self.call_sites,
+                drops: &self.drops,
+                move_outs: &self.move_outs,
+                scope_ends: &self.scope_ends,
+                pointer_origins: &self.pointer_origins,
+                pointer_aliases: &self.pointer_aliases,
+                pointer_accesses: &self.pointer_accesses,
+                pointer_invalidations: &self.pointer_invalidations,
+                guarded_pattern_projections: &self.guarded_pattern_projections,
+                cleanup_chains: &self.cleanup_chains,
+                guards: &guards,
+                switch_values: &switch_values,
+            };
+            let mut used = vec![false; self.values.len()];
+            for read in read_value_rows(&rows) {
+                used[read.value.index()] = true;
+            }
+            used.into_boxed_slice()
+        })[value.index()]
+    }
+
+    /// Reserve the lazy used-value index before artifact admission.
+    pub fn used_values_index_reserved_bytes(&self) -> u64 {
+        brokk_bifrost_core::allocation_size::conservative_heap_bytes(self.values.len()) as u64
+    }
+
+    /// Reserve the lazy gap index before artifact admission. The index keeps
+    /// each gap in at most one of five boxed slices, chosen by its subject, so
+    /// each slice is weighed as its own allocation.
     pub fn call_gap_index_reserved_bytes(&self) -> u64 {
-        (self.gaps.len() as u64).saturating_mul(
-            size_of::<(ProgramPointId, usize)>()
-                .max(size_of::<(ValueId, usize)>())
-                .max(size_of::<(CallSiteId, usize)>()) as u64,
+        let mut counts = [0usize; CALL_GAP_SLICE_ROW_BYTES.len()];
+        for gap in self.gaps.iter() {
+            if let Some(slice) = call_gap_slice(&gap.subject) {
+                counts[slice] += 1;
+            }
+        }
+        counts
+            .iter()
+            .zip(CALL_GAP_SLICE_ROW_BYTES)
+            .map(|(count, row)| {
+                brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+                    count.saturating_mul(row),
+                ) as u64
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Bytes of the gap index if it has been built, for tests that compare it
+    /// with the reservation.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn call_gap_index_built_bytes(&self) -> Option<u64> {
+        let scopes = self.call_gap_derived.scopes.get()?;
+        let heap = brokk_bifrost_core::allocation_size::conservative_heap_bytes;
+        Some(
+            [
+                size_of_val(&*scopes.procedure),
+                size_of_val(&*scopes.points),
+                size_of_val(&*scopes.values),
+                size_of_val(&*scopes.calls),
+                size_of_val(&*scopes.cleanup_owners),
+            ]
+            .into_iter()
+            .map(|bytes| heap(bytes) as u64)
+            .fold(0, u64::saturating_add),
         )
     }
 
     /// Reserve the largest lazy dominance payload before artifact admission.
     /// The inline cell is already included in size_of::<ProcedureSemantics>.
     pub fn callable_selection_dominance_reserved_bytes(&self) -> u64 {
-        (self.points.len() as u64)
-            .saturating_mul(size_of::<u32>() as u64)
+        (brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+            self.points.len().saturating_mul(size_of::<u32>()),
+        ) as u64)
             .saturating_add((size_of::<usize>() * 2) as u64)
     }
 
@@ -2077,6 +2608,16 @@ impl ProcedureSemantics {
     /// incomplete, duplicate, or contradictory callable-reference evidence
     /// returns `None` instead of turning absent semantic support into a fact.
     pub fn proven_caller_receiver_binding(&self, id: CallSiteId) -> Option<CallerReceiverBinding> {
+        let callable = self.proven_callee_reference(id)?;
+        self.caller_receiver_binding_for(id, callable)
+    }
+
+    /// The one callable reference that a proven, complete call evaluates as
+    /// its callee, when that reference is itself proven and complete.
+    /// Missing, incomplete, duplicate, or contradictory evidence returns
+    /// `None`. This scans the procedure's selection events, so a caller that
+    /// needs several facts about one call should read it once.
+    pub fn proven_callee_reference(&self, id: CallSiteId) -> Option<&CallableValue> {
         let call = self.call_site(id)?;
         let call_evidence = self.evidence_row(call.evidence)?;
         if !matches!(call_evidence.proof, ProofStatus::Proven)
@@ -2090,7 +2631,7 @@ impl ProcedureSemantics {
             let SemanticEffect::CallableReference { result, callable } = &event.effect else {
                 return None;
             };
-            (*result == call.callee).then_some((event, callable))
+            (*result == call.callee).then_some((*event, callable))
         });
         let (event, callable) = references.next()?;
         if references.next().is_some() {
@@ -2102,7 +2643,17 @@ impl ProcedureSemantics {
         {
             return None;
         }
+        Some(callable)
+    }
 
+    /// How a call's receiver relates to a callable reference already proven
+    /// by [`Self::proven_callee_reference`].
+    pub fn caller_receiver_binding_for(
+        &self,
+        id: CallSiteId,
+        callable: &CallableValue,
+    ) -> Option<CallerReceiverBinding> {
+        let call = self.call_site(id)?;
         match (call.receiver, callable.kind, callable.bound_receiver) {
             (Some(receiver), CallableReferenceKind::BoundMethod, Some(bound_receiver))
                 if self.selected_receiver_matches(id, bound_receiver) =>
@@ -2215,7 +2766,7 @@ fn freeze_switch_facts(cfg: &ControlFlowGraph, parts: &[SwitchFactParts]) -> Box
 fn duplicate_value_ordinals(
     values: &[SemanticValue],
     source_mappings: &[SourceMapping],
-) -> Box<[(ValueId, u32)]> {
+) -> Result<Box<[(ValueId, u32)]>, SemanticIrError> {
     duplicate_value_ordinals_by(values, |source| {
         &source_mappings
             .get(source.index())
@@ -2227,7 +2778,7 @@ fn duplicate_value_ordinals(
 fn duplicate_value_ordinals_by<K>(
     values: &[SemanticValue],
     source_group: impl Fn(SourceMappingId) -> K,
-) -> Box<[(ValueId, u32)]>
+) -> Result<Box<[(ValueId, u32)]>, SemanticIrError>
 where
     K: Copy + Eq + Hash,
 {
@@ -2241,26 +2792,31 @@ where
             .or_default() += 1;
     }
 
-    let mut seen = HashMap::<(K, &'static str), u32>::default();
-    values
-        .iter()
-        .filter_map(|value| {
-            if matches!(value.kind, SemanticValueKind::Parameter { .. }) {
-                return None;
-            }
-            let key = (source_group(value.source), value.kind.label());
-            if totals.get(&key).copied().unwrap_or_default() < 2 {
-                return None;
-            }
-            let ordinal = seen.entry(key).or_default();
-            let current = *ordinal;
-            *ordinal = ordinal
-                .checked_add(1)
-                .expect("one source role cannot mint more than u32::MAX semantic values");
-            Some((value.id, current))
-        })
-        .collect::<Vec<_>>()
-        .into_boxed_slice()
+    let mut seen = HashMap::<(K, &'static str), usize>::default();
+    let mut result = Vec::new();
+    for value in values {
+        if matches!(value.kind, SemanticValueKind::Parameter { .. }) {
+            continue;
+        }
+        let key = (source_group(value.source), value.kind.label());
+        if totals.get(&key).copied().unwrap_or_default() < 2 {
+            continue;
+        }
+        let ordinal = seen.entry(key).or_default();
+        let current = checked_value_ordinal(*ordinal)?;
+        *ordinal = ordinal.saturating_add(1);
+        result.push((value.id, current));
+    }
+    Ok(result.into_boxed_slice())
+}
+
+fn checked_value_ordinal(ordinal: usize) -> Result<u32, SemanticIrError> {
+    u32::try_from(ordinal).map_err(|_| {
+        SemanticIrError::artifact(
+            SemanticIrErrorKind::ResourceLimit,
+            "semantic value identity ordinal does not fit in u32",
+        )
+    })
 }
 
 #[cfg(test)]
@@ -2299,9 +2855,22 @@ mod value_identity_tests {
         ];
 
         assert_eq!(
-            duplicate_value_ordinals_by(&values, |_| 0_u32).as_ref(),
+            duplicate_value_ordinals_by(&values, |_| 0_u32)
+                .unwrap()
+                .as_ref(),
             [(ValueId::new(0), 0), (ValueId::new(2), 1)]
         );
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn value_identity_ordinal_overflow_is_a_typed_stop() {
+        assert_eq!(checked_value_ordinal(u32::MAX as usize).unwrap(), u32::MAX);
+        let error = checked_value_ordinal(u32::MAX as usize + 1).unwrap_err();
+        assert!(matches!(
+            SemanticArtifactBuildError::from(error),
+            SemanticArtifactBuildError::IndexOverflow(_)
+        ));
     }
 }
 
@@ -2348,21 +2917,18 @@ fn index_call_phases(
     (phase_points, result_sites)
 }
 
+/// A hash index of boxed slices: the table's bucket allocation (by its
+/// capacity, which counts buckets rather than entries) and each payload's own
+/// allocation, all rounded to what the allocator occupies.
 fn boxed_slice_index_retained_bytes<K, V>(index: &HashMap<K, Box<[V]>>) -> u64 {
-    fn rows(count: usize, row_size: usize) -> u64 {
-        (count as u64).saturating_mul(row_size as u64)
-    }
-
-    let bucket_size = size_of::<K>()
-        .saturating_add(size_of::<Box<[V]>>())
-        .saturating_add(size_of::<usize>().saturating_mul(2));
-    index
-        .values()
-        .fold(rows(index.capacity(), bucket_size), |retained, payload| {
+    use brokk_bifrost_core::allocation_size::{conservative_heap_bytes, hash_table_heap_bytes};
+    index.values().fold(
+        hash_table_heap_bytes(index.capacity(), size_of::<(K, Box<[V]>)>()) as u64,
+        |retained, payload| {
             retained
-                .saturating_add(rows(payload.len(), size_of::<V>()))
-                .saturating_add((size_of::<usize>().saturating_mul(2)) as u64)
-        })
+                .saturating_add(conservative_heap_bytes(std::mem::size_of_val(&**payload)) as u64)
+        },
+    )
 }
 
 struct CandidateEvidence {
@@ -2384,8 +2950,16 @@ pub struct SemanticArtifact {
     /// Guarded IR shares the lifetime and allocation identity of this base.
     /// Flows and admission decisions remain per acquisition.
     candidate_arena: std::sync::OnceLock<std::sync::Mutex<CandidateArena>>,
+    /// The weight of this artifact's guarded alternates, computed on first use.
+    /// Alternates are fixed at construction, so it never changes; lease
+    /// registration weighs a reused artifact on every request.
+    alternates_weight: std::sync::OnceLock<u64>,
     candidate_evidence: Option<CandidateEvidence>,
     pub(crate) charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+    pub(crate) exclusive_credit: u64,
+    construction_peak: u64,
+    pub(crate) construction_reservation:
+        std::sync::Mutex<Option<brokk_bifrost_core::execution_memory_budget::MemoryReservation>>,
     pub(crate) cache_pins: Arc<ArtifactCachePins>,
     #[doc(hidden)]
     pub query_source: Option<Arc<str>>,
@@ -2393,10 +2967,36 @@ pub struct SemanticArtifact {
     materialization_id: SemanticArtifactMaterializationId,
     capabilities: SemanticCapabilities,
     work: SemanticWork,
+    /// The immutable base container, shared with every artifact over the same
+    /// stored publication. `None` only for an ownership projection, which
+    /// routes every base accessor to its own base artifact.
+    base: Option<Arc<ArtifactBase>>,
+    /// A guarded candidate child's own copies of the procedures that carry an
+    /// alternate, sorted by id. Each shares its rows with the base procedure.
+    /// Empty for every other artifact.
+    guarded: Box<[ProcedureSemantics]>,
+    /// Call-source extents of this child's alternates (flag set), with their own
+    /// running maximum. The base extents never contain alternates when a
+    /// child shares them.
+    alternate_extents: Box<[CallSourceExtent]>,
+    ownership_projection: Option<Box<OwnershipProjection>>,
+}
+
+/// The base rows and base-derived indexes of one artifact: the part a root
+/// and a guarded candidate child over the same stored publication share.
+///
+/// This container is the unit of sharing and of accounting. Root and child
+/// each hold their own strong `Arc<ArtifactBase>`, and the container holds no
+/// artifact, so there is no ownership cycle. Every procedure body is reachable
+/// only through a container someone holds: a child's guarded wrappers clone
+/// bodies out of the container it also holds, never the reverse, so the pin
+/// that keeps the container's charge outlives every reachable body.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ArtifactBase {
     base_work: SemanticWork,
     go_predeclared_builtin_assumptions: Box<[GoPredeclaredBuiltin]>,
-    procedures: Box<[ProcedureSemantics]>,
-    ownership_projection: Option<Box<OwnershipProjection>>,
+    procedures: Box<[ProcedureSlot]>,
     procedures_by_locator: HashMap<SemanticLocator, ProcedureId>,
     /// Procedures lexically enclosed by each procedure, built once from the
     /// validated parent links so a closure walk never rescans the procedure
@@ -2406,6 +3006,91 @@ pub struct SemanticArtifact {
     /// Built once so a range lookup examines only procedures that can own a
     /// call site containing the range.
     call_source_extents: Box<[CallSourceExtent]>,
+    /// The sealed `row_digest` of the stored publication these rows were
+    /// decoded from in one snapshot. `None` when the rows were lowered from
+    /// source or built by a test: such a base is never reused for a child.
+    publication: Option<StableDigest>,
+    /// Keeps this container's own budget charge, its weight under
+    /// `artifact_base_retained_bytes` and nothing else, until the last holder of
+    /// the container drops. A holder's own charge covers only what it holds
+    /// alone, so dropping the root never releases the rows a child still holds.
+    pin: std::sync::OnceLock<brokk_bifrost_core::retention_budget::AllocationPin>,
+    /// The container's census weight. Its rows and indexes are immutable, so the
+    /// walk over the procedure table runs once, not on every lease observation.
+    weight: std::sync::OnceLock<u64>,
+}
+
+impl ArtifactBase {
+    /// The stored publication these rows are bound to, if any.
+    pub fn publication(&self) -> Option<StableDigest> {
+        self.publication
+    }
+
+    /// The container's weight, computed by `compute` on first use.
+    pub(crate) fn weight_with(&self, compute: impl FnOnce() -> u64) -> u64 {
+        *self.weight.get_or_init(compute)
+    }
+
+    /// The container's own charge, when it holds one.
+    pub(crate) fn pin(&self) -> Option<&brokk_bifrost_core::retention_budget::AllocationPin> {
+        self.pin.get()
+    }
+
+    /// Retained row census of the base procedures, excluding any guarded rows.
+    pub const fn base_work(&self) -> SemanticWork {
+        self.base_work
+    }
+
+    pub(crate) fn procedure_table(&self) -> &[ProcedureSlot] {
+        &self.procedures
+    }
+
+    /// The Go builtin assumptions this container holds for its artifacts.
+    pub(crate) fn go_predeclared_builtin_assumptions(&self) -> &[GoPredeclaredBuiltin] {
+        &self.go_predeclared_builtin_assumptions
+    }
+
+    /// The locator index: its bucket allocation and the heap each key owns.
+    /// Each key is a shallow clone of its procedure's locator that shares the
+    /// path and declaration allocations, so the base's weight charges the
+    /// shared pieces once through the walk's ledger.
+    pub(crate) fn procedures_by_locator_retained_bytes(
+        &self,
+        shared: &mut crate::analyzer::semantic::retained_weight::SharedAllocations,
+    ) -> u64 {
+        self.procedures_by_locator.keys().fold(
+            brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+                self.procedures_by_locator.capacity(),
+                size_of::<(SemanticLocator, ProcedureId)>(),
+            ) as u64,
+            |bytes, key| {
+                bytes.saturating_add(
+                    crate::analyzer::semantic::retained_weight::locator(key, shared).shared(),
+                )
+            },
+        )
+    }
+
+    pub(crate) fn lexical_children_index_retained_bytes(&self) -> u64 {
+        boxed_slice_index_retained_bytes(&self.lexical_children)
+    }
+
+    pub(crate) fn call_source_extents_retained_bytes(&self) -> u64 {
+        brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+            self.call_source_extents
+                .len()
+                .saturating_mul(size_of::<CallSourceExtent>()),
+        ) as u64
+    }
+}
+
+struct FullyValidatedArtifact {
+    key: SemanticArtifactKey,
+    capabilities: SemanticCapabilities,
+    procedure_parts: Vec<ProcedureSemanticsParts>,
+    assumptions: Vec<GoPredeclaredBuiltin>,
+    base_work: SemanticWork,
+    work: SemanticWork,
 }
 
 /// A demand view owns one target and shares every unrelated body and index.
@@ -2414,6 +3099,17 @@ struct OwnershipProjection {
     base: Arc<SemanticArtifact>,
     target: ProcedureSemantics,
     owned_bytes: u64,
+    /// The native base container that charges the original body this
+    /// projection shares, and the weight of that body in it (its rows and
+    /// derived indexes). Present only when the container's own charge provably
+    /// covers the body: see `charged_original_container`.
+    shared_original: Option<SharedOriginal>,
+}
+
+#[derive(Debug)]
+struct SharedOriginal {
+    container: Arc<ArtifactBase>,
+    bytes: u64,
 }
 
 /// Dense logical procedure table backed by either an ordinary artifact or a
@@ -2423,10 +3119,7 @@ pub struct SemanticProcedures<'a>(&'a SemanticArtifact);
 
 impl<'a> SemanticProcedures<'a> {
     pub fn len(self) -> usize {
-        self.0
-            .ownership_projection
-            .as_ref()
-            .map_or(self.0.procedures.len(), |view| view.base.procedures().len())
+        self.0.slot_base().base_work.procedures
     }
     pub fn is_empty(self) -> bool {
         self.len() == 0
@@ -2436,12 +3129,12 @@ impl<'a> SemanticProcedures<'a> {
             .procedure(ProcedureId::new(u32::try_from(index).ok()?))
     }
     pub fn first(self) -> Option<&'a ProcedureSemantics> {
-        self.get(0)
+        self.iter().next()
     }
     pub fn iter(self) -> SemanticProcedureIter<'a> {
         SemanticProcedureIter {
             table: self,
-            indices: 0..self.len(),
+            indices: 0..self.0.slot_count(),
         }
     }
 }
@@ -2453,21 +3146,20 @@ pub struct SemanticProcedureIter<'a> {
 impl<'a> Iterator for SemanticProcedureIter<'a> {
     type Item = &'a ProcedureSemantics;
     fn next(&mut self) -> Option<Self::Item> {
-        self.indices.next().and_then(|index| self.table.get(index))
+        self.indices
+            .by_ref()
+            .find_map(|index| self.table.get(index))
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.indices.size_hint()
-    }
-    fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        self.indices.nth(n).and_then(|index| self.table.get(index))
+        (0, Some(self.indices.len()))
     }
 }
-impl ExactSizeIterator for SemanticProcedureIter<'_> {}
 impl DoubleEndedIterator for SemanticProcedureIter<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
         self.indices
-            .next_back()
-            .and_then(|index| self.table.get(index))
+            .by_ref()
+            .rev()
+            .find_map(|index| self.table.get(index))
     }
 }
 impl<'a> IntoIterator for SemanticProcedures<'a> {
@@ -2508,6 +3200,18 @@ struct CandidateArena {
 }
 
 impl SemanticArtifact {
+    /// Computed execution bytes needed to construct this artifact.
+    #[doc(hidden)]
+    pub fn construction_peak(&self) -> u64 {
+        self.construction_peak
+    }
+
+    /// Set before the artifact is published to any cache or reader.
+    #[doc(hidden)]
+    pub fn set_construction_peak(&mut self, peak: u64) {
+        self.construction_peak = peak;
+    }
+
     #[doc(hidden)]
     pub fn candidate_evidence(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
         self.candidate_evidence
@@ -2515,17 +3219,23 @@ impl SemanticArtifact {
             .map(|evidence| &evidence.value)
     }
 
+    /// Attach the evidence receipt. `payload_bytes` is the exact payload the
+    /// resident census counts in `owned_text_bytes` (request admission);
+    /// `retained_bytes` is what the retention budget charges for it, rounded
+    /// to the allocator's usable sizes. The two are never interchangeable: a
+    /// rounded value in the census would change which requests are admitted.
     #[doc(hidden)]
     pub fn attach_candidate_evidence(
         &mut self,
         evidence: Arc<dyn std::any::Any + Send + Sync>,
-        bytes: usize,
+        payload_bytes: usize,
+        retained_bytes: usize,
     ) {
         assert!(self.candidate_evidence.is_none());
-        self.work.owned_text_bytes = self.work.owned_text_bytes.saturating_add(bytes);
+        self.work.owned_text_bytes = self.work.owned_text_bytes.saturating_add(payload_bytes);
         self.candidate_evidence = Some(CandidateEvidence {
             value: evidence,
-            bytes,
+            bytes: retained_bytes,
         });
     }
 
@@ -2601,7 +3311,15 @@ impl SemanticArtifact {
         self.candidate_arena.get().map_or(0, |slot| {
             let slot = slot.lock().expect("candidate arena mutex poisoned");
             slot.retained.as_ref().map_or(0, |arena| {
-                crate::analyzer::semantic::service::semantic_artifact_retained_bytes(arena)
+                let bytes =
+                    crate::analyzer::semantic::service::semantic_artifact_retained_bytes(arena);
+                // A child over this artifact's own base container does not add it again.
+                match (self.base.as_ref(), arena.base.as_ref()) {
+                    (Some(own), Some(shared)) if Arc::ptr_eq(own, shared) => bytes.saturating_sub(
+                        crate::analyzer::semantic::service::artifact_base_retained_bytes(own),
+                    ),
+                    _ => bytes,
+                }
             })
         })
     }
@@ -2646,13 +3364,17 @@ impl SemanticArtifact {
             &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .map_err(|error| match error {
-            SemanticArtifactBuildError::Invalid(error) => error,
+            SemanticArtifactBuildError::Invalid(error)
+            | SemanticArtifactBuildError::IndexOverflow(error) => error,
             SemanticArtifactBuildError::Cancelled => SemanticIrError::artifact(
                 SemanticIrErrorKind::Cancelled,
                 "semantic validation cancelled",
             ),
             SemanticArtifactBuildError::ExceededBudget(error) => {
                 SemanticIrError::artifact(SemanticIrErrorKind::ResourceLimit, error.to_string())
+            }
+            SemanticArtifactBuildError::Memory(error) => {
+                SemanticIrError::artifact(SemanticIrErrorKind::ResourceLimit, format!("{error:?}"))
             }
         })
     }
@@ -2668,6 +3390,13 @@ impl SemanticArtifact {
     ) -> Result<Self, SemanticArtifactBuildError> {
         for (alternate, candidates) in alternates {
             let id = alternate.id;
+            // Candidate-record validation builds temporary anchor and call
+            // sets before attaching the alternate. Admit them before that
+            // validation, and release them before the next candidate.
+            let candidate_work = super::validation::measure_procedure_work(&alternate);
+            let candidate_bytes = super::validation::validation_scratch_bytes(candidate_work);
+            let mut scratch = budget.construction_reservation();
+            scratch.reserve(usize::try_from(candidate_bytes).unwrap_or(usize::MAX))?;
             let base = base_parts
                 .get_mut(id.index())
                 .filter(|base| base.id == id)
@@ -2678,7 +3407,100 @@ impl SemanticArtifact {
                         "unknown guarded procedure",
                     )
                 })?;
-            if base.candidate_alternate.is_some() || alternate.candidate_alternate.is_some() {
+            base.try_attach_candidate_macro_alternate(alternate, candidates)
+                .map_err(|detail| {
+                    SemanticIrError::procedure(id, SemanticIrErrorKind::CallContract, detail)
+                })?;
+        }
+        // The selective candidate parts hand-over belongs to M2. Validation
+        // scratch is still admitted here and released before returning.
+        let (scratch_bytes, _) = Self::validation_memory_bounds(&key, &base_parts);
+        let mut scratch = budget.construction_reservation();
+        scratch.reserve(scratch_bytes)?;
+        Self::try_new_after_validation_admission(
+            key,
+            capabilities,
+            base_parts,
+            budget,
+            cancellation,
+        )
+    }
+
+    /// Attach decoded guarded alternates to `root`'s already validated base
+    /// rows without decoding, validating, indexing or copying them again.
+    ///
+    /// The result holds its own strong `Arc<ArtifactBase>` (never a reference
+    /// to `root`) plus owned copies of the guarded procedures, which share
+    /// their rows with the base procedures. Every alternate gets the checks of
+    /// `try_new_with_candidate_alternates_and_budget`, against the frozen base.
+    /// The census and materialization id equal those of the artifact that
+    /// decoding the base again would have built. The caller admits the returned
+    /// allocation when it becomes a tracked holder.
+    ///
+    /// The caller proves that `root`'s base rows are the base of the
+    /// publication the alternates were decoded from (see
+    /// [`Self::base_publication`]).
+    pub fn try_new_over_shared_base(
+        root: &Self,
+        alternates: impl IntoIterator<Item = (ProcedureSemanticsParts, Box<[CandidateRecord]>)>,
+        budget: &mut SemanticBudget,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<Self, SemanticArtifactBuildError> {
+        if let Some((_, cause)) = root.unavailable_slots().next() {
+            return Err(cause.failure.as_ref().clone().into());
+        }
+        assert!(
+            root.ownership_projection.is_none() && root.guarded.is_empty(),
+            "a guarded child shares the base of an ordinary artifact"
+        );
+        let base = Arc::clone(
+            root.base
+                .as_ref()
+                .expect("an ordinary artifact has a base container"),
+        );
+        assert!(
+            base.procedures.iter().all(|slot| match slot {
+                ProcedureSlot::Available(procedure) => procedure.guarded_alternate().is_none(),
+                ProcedureSlot::Unavailable(_) => false,
+            }),
+            "a shared base carries no guarded alternates"
+        );
+        // Check the resident row limit before validating or freezing anything,
+        // as the fresh-base constructor does: only light contract checks and the
+        // census of the decoded parts run first.
+        let mut pending: Vec<(ProcedureSemanticsParts, Box<[CandidateRecord]>)> = Vec::new();
+        let mut seen: HashSet<ProcedureId> = HashSet::default();
+        let mut metadata = budget.construction_reservation();
+        let mut extra = SemanticWork::default();
+        for (alternate, candidates) in alternates {
+            let candidate_work = super::validation::measure_procedure_work(&alternate);
+            let mut scratch = budget.construction_reservation();
+            scratch.reserve(
+                usize::try_from(super::validation::validation_scratch_bytes(candidate_work))
+                    .unwrap_or(usize::MAX),
+            )?;
+            let vector = crate::analyzer::semantic::construction_memory::vector_growth_bytes(
+                size_of::<(ProcedureSemanticsParts, Box<[CandidateRecord]>)>(),
+                pending.len(),
+                pending.capacity(),
+            );
+            let set = crate::analyzer::semantic::construction_memory::hash_growth_bytes(
+                size_of::<ProcedureId>(),
+                seen.len(),
+                seen.capacity(),
+                1,
+            );
+            metadata.reserve(usize::try_from(vector.saturating_add(set)).unwrap_or(usize::MAX))?;
+            let id = alternate.id;
+            let Some(original) = root.procedure(id).filter(|original| original.id() == id) else {
+                return Err(SemanticIrError::procedure(
+                    id,
+                    SemanticIrErrorKind::OutOfBounds,
+                    "unknown guarded procedure",
+                )
+                .into());
+            };
+            if alternate.candidate_macro_alternate_parts().is_some() || !seen.insert(id) {
                 return Err(SemanticIrError::procedure(
                     id,
                     SemanticIrErrorKind::CallContract,
@@ -2686,7 +3508,7 @@ impl SemanticArtifact {
                 )
                 .into());
             }
-            if base.locator != alternate.locator {
+            if original.locator() != &alternate.locator {
                 return Err(SemanticIrError::procedure(
                     id,
                     SemanticIrErrorKind::CallContract,
@@ -2694,7 +3516,16 @@ impl SemanticArtifact {
                 )
                 .into());
             }
-            if let Err(violation) = validate_candidate_records(base, &alternate, &candidates) {
+            if let Err(violation) = super::model::validate_candidate_records_with_anchor(
+                |call| {
+                    original
+                        .call_site(call)
+                        .and_then(|call| original.source_mapping(call.source))
+                        .map(|mapping| CandidateAnchor::of(mapping.locator.anchor().span()))
+                },
+                &alternate,
+                &candidates,
+            ) {
                 return Err(SemanticIrError::procedure(
                     id,
                     SemanticIrErrorKind::CallContract,
@@ -2702,12 +3533,89 @@ impl SemanticArtifact {
                 )
                 .into());
             }
-            base.candidate_alternate = Some(Box::new(CandidateMacroAlternateParts {
-                parts: alternate,
-                candidates,
+            extra = extra.conservative_add(super::validation::measure_guarded_alternate_work(
+                &alternate,
+                candidates.len(),
+            ));
+            pending.push((alternate, candidates));
+        }
+        let work = root.base_work().conservative_add(extra);
+        let mut charged_budget = budget.clone();
+        charged_budget.admit_guarded_base(&base, extra)?;
+        // Like the fresh-base constructor, stop before building anything once
+        // cancelled: with no alternates `frozen.validate` never runs, so nothing
+        // else would, and the caller would drop a result whose rows are charged.
+        if cancellation.is_cancelled() {
+            return Err(SemanticArtifactBuildError::Cancelled);
+        }
+        let mut global_scratch = budget.construction_reservation();
+        global_scratch.reserve(
+            usize::try_from(super::validation::artifact_validation_scratch_bytes(
+                root.work(),
+            ))
+            .unwrap_or(usize::MAX),
+        )?;
+        let frozen = super::validation::FrozenBaseContext::new(root);
+        let mut guarded = Vec::with_capacity(pending.len());
+        for (alternate, candidates) in pending {
+            let mut scratch = budget.construction_reservation();
+            scratch.reserve(
+                usize::try_from(super::validation::validation_scratch_bytes(
+                    super::validation::measure_procedure_work(&alternate),
+                ))
+                .unwrap_or(usize::MAX),
+            )?;
+            let original = root
+                .procedure(alternate.id)
+                .expect("checked while collecting the alternates");
+            frozen.validate(&alternate, cancellation)?;
+            let boundaries =
+                find_boundaries(&alternate).map_err(|error| error.at_source(&alternate.locator))?;
+            let locator = alternate.locator.clone();
+            let semantics = ProcedureSemantics::try_from_parts(
+                alternate,
+                boundaries.entry,
+                boundaries.normal_exit,
+                boundaries.exceptional_exit,
+            )
+            .map_err(|error| error.at_source(&locator))?;
+            guarded.push(original.with_guarded_alternate(GuardedProcedureBody {
+                semantics,
+                authority: GuardedProcedureAuthority::Macro(candidates),
             }));
         }
-        Self::try_new_with_budget(key, capabilities, base_parts, budget, cancellation)
+        guarded.sort_unstable_by_key(|procedure| procedure.id());
+        let alternate_extents = alternate_extent_index(&guarded);
+        let mut child = Self {
+            candidate_arena: Default::default(),
+            alternates_weight: Default::default(),
+            candidate_evidence: None,
+            construction_peak: root.construction_peak,
+            construction_reservation: Default::default(),
+            charge: Default::default(),
+            exclusive_credit: 0,
+            cache_pins: Arc::new(ArtifactCachePins::default()),
+            query_source: None,
+            key: root.key.clone(),
+            materialization_id: root.materialization_id,
+            capabilities: root.capabilities.clone(),
+            work,
+            base: Some(base),
+            guarded: guarded.into_boxed_slice(),
+            alternate_extents,
+            ownership_projection: None,
+        };
+        child.materialization_id = compute_artifact_materialization_id(
+            &child.key,
+            &child.capabilities,
+            child.procedures().iter(),
+            child.go_predeclared_builtin_assumptions(),
+        );
+        // Only a result the caller will use proceeds to central admission.
+        if cancellation.is_cancelled() {
+            return Err(SemanticArtifactBuildError::Cancelled);
+        }
+        Ok(child)
     }
 
     /// Validate all artifact, procedure, side-table, event, and topology
@@ -2726,13 +3634,17 @@ impl SemanticArtifact {
             &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .map_err(|error| match error {
-            SemanticArtifactBuildError::Invalid(error) => error,
+            SemanticArtifactBuildError::Invalid(error)
+            | SemanticArtifactBuildError::IndexOverflow(error) => error,
             SemanticArtifactBuildError::Cancelled => SemanticIrError::artifact(
                 SemanticIrErrorKind::Cancelled,
                 "semantic validation cancelled",
             ),
             SemanticArtifactBuildError::ExceededBudget(error) => {
                 SemanticIrError::artifact(SemanticIrErrorKind::ResourceLimit, error.to_string())
+            }
+            SemanticArtifactBuildError::Memory(error) => {
+                SemanticIrError::artifact(SemanticIrErrorKind::ResourceLimit, format!("{error:?}"))
             }
         })
     }
@@ -2743,92 +3655,638 @@ impl SemanticArtifact {
     pub fn try_new_with_budget(
         key: SemanticArtifactKey,
         capabilities: SemanticCapabilities,
+        procedure_parts: Vec<ProcedureSemanticsParts>,
+        budget: &mut SemanticBudget,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<Self, SemanticArtifactBuildError> {
+        let (scratch_bytes, index_bytes) = Self::validation_memory_bounds(&key, &procedure_parts);
+        let mut scratch = budget.construction_reservation();
+        let mut indexes = budget.construction_reservation();
+        scratch.reserve(scratch_bytes)?;
+        indexes.reserve(index_bytes)?;
+        let artifact = Self::try_new_after_validation_admission(
+            key,
+            capabilities,
+            procedure_parts,
+            budget,
+            cancellation,
+        )?;
+        indexes.hand_over(budget);
+        Ok(artifact)
+    }
+
+    /// Whole-artifact SQLite decode already admitted a bound containing the
+    /// persisted construction peak. Reuse that reservation during validation.
+    pub(crate) fn try_new_with_prepaid_validation(
+        key: SemanticArtifactKey,
+        capabilities: SemanticCapabilities,
+        procedure_parts: Vec<ProcedureSemanticsParts>,
+        budget: &mut SemanticBudget,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<Self, SemanticArtifactBuildError> {
+        let (scratch_bytes, index_bytes) = Self::validation_memory_bounds(&key, &procedure_parts);
+        budget.ensure_decode_reservation(scratch_bytes.saturating_add(index_bytes))?;
+        Self::try_new_after_validation_admission(
+            key,
+            capabilities,
+            procedure_parts,
+            budget,
+            cancellation,
+        )
+    }
+
+    fn validation_memory_bounds(
+        key: &SemanticArtifactKey,
+        procedure_parts: &[ProcedureSemanticsParts],
+    ) -> (usize, usize) {
+        let (_, mut memory_work) = measure_artifact_work(key, procedure_parts, &[]);
+        memory_work.nested_entries = procedure_parts
+            .iter()
+            .fold(memory_work.nested_entries, |count, part| {
+                count.saturating_add(part.go_predeclared_builtin_assumptions.len())
+            });
+        let procedure_scratch = procedure_parts
+            .iter()
+            .map(super::validation::measure_procedure_work)
+            .map(super::validation::validation_scratch_bytes)
+            .max()
+            .unwrap_or(0);
+        let scratch_bytes = super::validation::artifact_validation_scratch_bytes(memory_work)
+            .saturating_add(procedure_scratch);
+        let index_bytes = Self::freeze_index_bytes(procedure_parts);
+        (
+            usize::try_from(scratch_bytes).unwrap_or(usize::MAX),
+            usize::try_from(index_bytes).unwrap_or(usize::MAX),
+        )
+    }
+
+    /// New allocations made while freezing the supplied rows. Existing row
+    /// payloads stay under the builders' parts guards and are not counted a
+    /// second time here.
+    fn freeze_index_bytes(procedures: &[ProcedureSemanticsParts]) -> u64 {
+        use crate::analyzer::semantic::construction_memory::{capacity_bytes, hash_growth_bytes};
+        use crate::analyzer::semantic::retained_weight::heap;
+
+        fn procedure_indexes(parts: &ProcedureSemanticsParts) -> u64 {
+            let points = parts.points.len();
+            let edges = parts.control_edges.len();
+            let values = parts.values.len();
+            let results = parts.call_sites.iter().fold(0_usize, |count, call| {
+                count.saturating_add(call.normal_result_values().count())
+            });
+            let phases = parts
+                .call_sites
+                .len()
+                .saturating_mul(2)
+                .saturating_add(results);
+            let switches = parts.switch_facts.iter().fold(0_u64, |bytes, fact| {
+                bytes.saturating_add(capacity_bytes(
+                    size_of::<SwitchCaseFact>(),
+                    fact.cases.len(),
+                ))
+            });
+            heap(size_of::<ProcedureBody>() + 2 * size_of::<usize>())
+                .saturating_add(capacity_bytes(
+                    size_of::<u32>(),
+                    points.saturating_add(1).saturating_mul(2),
+                ))
+                .saturating_add(capacity_bytes(size_of::<ControlEdgeId>(), edges))
+                .saturating_add(capacity_bytes(
+                    size_of::<(ValueId, u32)>(),
+                    values.saturating_mul(4),
+                ))
+                .saturating_add(capacity_bytes(
+                    size_of::<GuardFact>(),
+                    parts.guard_facts.len(),
+                ))
+                .saturating_add(capacity_bytes(
+                    size_of::<SwitchFact>(),
+                    parts.switch_facts.len(),
+                ))
+                .saturating_add(switches)
+                .saturating_add(hash_growth_bytes(
+                    size_of::<(ValueId, Box<[ProgramPointId]>)>(),
+                    0,
+                    0,
+                    phases,
+                ))
+                .saturating_add(hash_growth_bytes(
+                    size_of::<((ValueId, ProgramPointId), Box<[CallSiteId]>)>(),
+                    0,
+                    0,
+                    results,
+                ))
+                .saturating_add(capacity_bytes(
+                    size_of::<ProgramPointId>(),
+                    phases.saturating_mul(4),
+                ))
+                .saturating_add(capacity_bytes(
+                    size_of::<CallSiteId>(),
+                    results.saturating_mul(4),
+                ))
+                .saturating_add((phases.saturating_add(results) as u64).saturating_mul(heap(1)))
+        }
+
+        let count = procedures.len();
+        let mut bytes = heap(size_of::<ArtifactBase>() + 2 * size_of::<usize>())
+            .saturating_add(heap(size_of::<SemanticArtifact>() + 2 * size_of::<usize>()))
+            .saturating_add(heap(
+                size_of::<ArtifactCachePins>() + 2 * size_of::<usize>(),
+            ))
+            .saturating_add(capacity_bytes(size_of::<ProcedureSemantics>(), count))
+            .saturating_add(capacity_bytes(
+                size_of::<CallSourceExtent>(),
+                count.saturating_mul(2),
+            ))
+            .saturating_add(hash_growth_bytes(
+                size_of::<(SemanticLocator, ProcedureId)>(),
+                0,
+                0,
+                count,
+            ))
+            .saturating_add(hash_growth_bytes(
+                size_of::<(ProcedureId, Box<[ProcedureId]>)>(),
+                0,
+                0,
+                count,
+            ))
+            .saturating_add(capacity_bytes(
+                size_of::<ProcedureId>(),
+                count.saturating_mul(4),
+            ))
+            .saturating_add((count as u64).saturating_mul(heap(1)));
+        for parts in procedures {
+            bytes = bytes.saturating_add(procedure_indexes(parts));
+            bytes = bytes.saturating_add(capacity_bytes(
+                size_of::<GoPredeclaredBuiltin>(),
+                parts
+                    .go_predeclared_builtin_assumptions
+                    .len()
+                    .saturating_mul(4),
+            ));
+            if let Some((alternate, _)) = parts.candidate_macro_alternate_parts() {
+                bytes = bytes.saturating_add(procedure_indexes(alternate));
+                bytes = bytes.saturating_add(heap(size_of::<GuardedProcedureBody>()));
+            }
+        }
+        bytes
+    }
+
+    fn try_new_after_validation_admission(
+        key: SemanticArtifactKey,
+        capabilities: SemanticCapabilities,
         mut procedure_parts: Vec<ProcedureSemanticsParts>,
         budget: &mut SemanticBudget,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> Result<Self, SemanticArtifactBuildError> {
-        let mut go_predeclared_builtin_assumptions = Vec::new();
-        for procedure in &mut procedure_parts {
-            go_predeclared_builtin_assumptions
-                .append(&mut procedure.go_predeclared_builtin_assumptions);
+        match Self::prepare_full_validation(
+            &key,
+            &capabilities,
+            &procedure_parts,
+            budget,
+            cancellation,
+        ) {
+            Ok((assumptions, base_work, work, charged)) => {
+                for part in &mut procedure_parts {
+                    part.go_predeclared_builtin_assumptions.clear();
+                }
+                let input = FullyValidatedArtifact {
+                    key,
+                    capabilities,
+                    procedure_parts,
+                    assumptions,
+                    base_work,
+                    work,
+                };
+                Self::finish_fully_validated(input, budget, charged, cancellation, |_| ())
+                    .map(|(artifact, ())| artifact)
+            }
+            Err(error) => Err(error),
         }
-        go_predeclared_builtin_assumptions.sort_unstable_by_key(|builtin| builtin.name());
-        go_predeclared_builtin_assumptions.dedup();
-        let (base_work, work) =
-            measure_artifact_work(&key, &procedure_parts, &go_predeclared_builtin_assumptions);
-        let mut charged_budget = budget.clone();
-        charged_budget.admit_artifact_rows(work)?;
-        #[cfg(any(test, feature = "test-support"))]
-        if REJECTED_ARTIFACT_PATHS_FOR_TEST
-            .lock()
-            .expect("rejected artifact paths mutex poisoned")
-            .iter()
-            .any(|path| path == key.path().as_str())
-        {
-            return Err(SemanticArtifactBuildError::Invalid(
-                SemanticIrError::artifact(
-                    SemanticIrErrorKind::GapContract,
-                    "artifact rejected by the test registry",
-                ),
-            ));
-        }
-        validate_artifact(&key, &capabilities, &procedure_parts, cancellation)?;
+    }
 
+    /// Observe validated parts before freezing them. Go builtin assumptions have
+    /// already been extracted and are available on the finished artifact. The
+    /// observed value is returned only if freezing succeeds; on any error it is
+    /// dropped and the budget admission is not committed.
+    pub fn try_new_with_budget_observing<T>(
+        key: SemanticArtifactKey,
+        capabilities: SemanticCapabilities,
+        procedure_parts: Vec<ProcedureSemanticsParts>,
+        budget: &mut SemanticBudget,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        observe: impl FnOnce(&[ProcedureSemanticsParts]) -> T,
+    ) -> Result<(Self, T), SemanticArtifactBuildError> {
+        let (scratch_bytes, index_bytes) = Self::validation_memory_bounds(&key, &procedure_parts);
+        let mut scratch = budget.construction_reservation();
+        let mut indexes = budget.construction_reservation();
+        scratch.reserve(scratch_bytes)?;
+        indexes.reserve(index_bytes)?;
+        let result = Self::try_new_observing_after_admission(
+            key,
+            capabilities,
+            procedure_parts,
+            budget,
+            cancellation,
+            observe,
+        )?;
+        indexes.hand_over(budget);
+        Ok(result)
+    }
+
+    fn prepare_full_validation(
+        key: &SemanticArtifactKey,
+        capabilities: &SemanticCapabilities,
+        procedure_parts: &[ProcedureSemanticsParts],
+        budget: &SemanticBudget,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<
+        (
+            Vec<GoPredeclaredBuiltin>,
+            SemanticWork,
+            SemanticWork,
+            SemanticBudget,
+        ),
+        SemanticArtifactBuildError,
+    > {
+        let mut assumptions: Vec<_> = procedure_parts
+            .iter()
+            .flat_map(|part| part.go_predeclared_builtin_assumptions.iter().copied())
+            .collect();
+        assumptions.sort_unstable_by_key(|builtin| builtin.name());
+        assumptions.dedup();
+        let (base_work, work) = measure_artifact_work(key, procedure_parts, &assumptions);
+        let mut charged = budget.clone();
+        charged.admit_artifact_rows(work)?;
+        #[cfg(any(test, feature = "test-support"))]
+        reject_registered_artifact(key)?;
+        super::validation::validate_artifact_fully(
+            key,
+            capabilities,
+            procedure_parts,
+            cancellation,
+        )?;
+        Ok((assumptions, base_work, work, charged))
+    }
+
+    fn try_new_observing_after_admission<T>(
+        key: SemanticArtifactKey,
+        capabilities: SemanticCapabilities,
+        mut procedure_parts: Vec<ProcedureSemanticsParts>,
+        budget: &mut SemanticBudget,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        observe: impl FnOnce(&[ProcedureSemanticsParts]) -> T,
+    ) -> Result<(Self, T), SemanticArtifactBuildError> {
+        let (assumptions, base_work, work, charged) = Self::prepare_full_validation(
+            &key,
+            &capabilities,
+            &procedure_parts,
+            budget,
+            cancellation,
+        )?;
+        for part in &mut procedure_parts {
+            part.go_predeclared_builtin_assumptions.clear();
+        }
+        let input = FullyValidatedArtifact {
+            key,
+            capabilities,
+            procedure_parts,
+            assumptions,
+            base_work,
+            work,
+        };
+        Self::finish_fully_validated(input, budget, charged, cancellation, observe)
+    }
+
+    fn finish_fully_validated<T>(
+        input: FullyValidatedArtifact,
+        budget: &mut SemanticBudget,
+        charged_budget: SemanticBudget,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        observe: impl FnOnce(&[ProcedureSemanticsParts]) -> T,
+    ) -> Result<(Self, T), SemanticArtifactBuildError> {
+        let FullyValidatedArtifact {
+            key,
+            capabilities,
+            procedure_parts,
+            assumptions,
+            base_work,
+            work,
+        } = input;
+        let observed = observe(&procedure_parts);
+        if cancellation.is_cancelled() {
+            return Err(SemanticArtifactBuildError::Cancelled);
+        }
         let mut procedures_by_locator = HashMap::default();
+        let mut lexical_children: HashMap<ProcedureId, Vec<ProcedureId>> = HashMap::default();
         let mut procedures = Vec::with_capacity(procedure_parts.len());
         for parts in procedure_parts {
             let id = parts.id;
             let locator = parts.locator.clone();
+            if let Some(parent) = parts.lexical_parent {
+                lexical_children.entry(parent).or_default().push(id);
+            }
             let boundaries = find_boundaries(&parts).map_err(|error| error.at_source(&locator))?;
-            procedures.push(
-                ProcedureSemantics::try_from_parts(
-                    parts,
-                    boundaries.entry,
-                    boundaries.normal_exit,
-                    boundaries.exceptional_exit,
-                )
-                .map_err(|error| error.at_source(&locator))?,
-            );
+            let body = ProcedureSemantics::try_from_parts(
+                parts,
+                boundaries.entry,
+                boundaries.normal_exit,
+                boundaries.exceptional_exit,
+            )
+            .map_err(|error| error.at_source(&locator))?;
+            procedures.push(ProcedureSlot::Available(body));
             procedures_by_locator.insert(locator, id);
         }
-
         let procedures = procedures.into_boxed_slice();
-        let mut lexical_children: HashMap<ProcedureId, Vec<ProcedureId>> = HashMap::default();
-        for child in &procedures {
-            if let Some(parent) = child.lexical_parent() {
-                lexical_children.entry(parent).or_default().push(child.id());
-            }
-        }
         let lexical_children = lexical_children
             .into_iter()
             .map(|(parent, children)| (parent, children.into_boxed_slice()))
             .collect();
-        let call_source_extents = call_source_extent_index(&procedures);
-        let materialization_id = compute_artifact_materialization_id(
-            &key,
-            &capabilities,
-            &procedures,
-            &go_predeclared_builtin_assumptions,
+        let call_source_extents = index_call_source_extents(
+            procedures
+                .iter()
+                .filter_map(|slot| match slot {
+                    ProcedureSlot::Available(body) => Some(body),
+                    ProcedureSlot::Unavailable(_) => None,
+                })
+                .flat_map(|body| {
+                    std::iter::once((body, false)).chain(
+                        body.candidate_macro_alternate()
+                            .map(|(alternate, _)| (alternate, true)),
+                    )
+                }),
         );
+        let materialization_id =
+            compute_slot_materialization_id(&key, &capabilities, &procedures, &assumptions);
         let artifact = Self {
+            construction_peak: 0,
+            construction_reservation: Default::default(),
             candidate_arena: Default::default(),
+            alternates_weight: Default::default(),
             candidate_evidence: None,
             charge: Default::default(),
+            exclusive_credit: 0,
             cache_pins: Arc::new(ArtifactCachePins::default()),
             query_source: None,
             key,
             materialization_id,
             capabilities,
             work,
-            base_work,
-            go_predeclared_builtin_assumptions: go_predeclared_builtin_assumptions.into(),
-            procedures,
+            base: Some(Arc::new(ArtifactBase {
+                base_work,
+                go_predeclared_builtin_assumptions: assumptions.into(),
+                procedures,
+                procedures_by_locator,
+                lexical_children,
+                call_source_extents,
+                publication: None,
+                pin: std::sync::OnceLock::new(),
+                weight: std::sync::OnceLock::new(),
+            })),
+            guarded: Box::default(),
+            alternate_extents: Box::default(),
             ownership_projection: None,
-            procedures_by_locator,
-            lexical_children,
-            call_source_extents,
         };
+        let artifact = artifact.require_fully_available()?;
         *budget = charged_budget;
+        Ok((artifact, observed))
+    }
+
+    /// Construct a contained artifact for tests and future slot-aware consumers.
+    /// Production publication continues through the fully-available wrappers.
+    #[doc(hidden)]
+    pub fn try_new_contained_with_budget(
+        key: SemanticArtifactKey,
+        capabilities: SemanticCapabilities,
+        procedure_parts: Vec<ProcedureSemanticsParts>,
+        budget: &mut SemanticBudget,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<ContainedSemanticArtifact, SemanticArtifactBuildError> {
+        let (scratch_bytes, index_bytes) = Self::validation_memory_bounds(&key, &procedure_parts);
+        let mut scratch = budget.construction_reservation();
+        let mut indexes = budget.construction_reservation();
+        scratch.reserve(scratch_bytes)?;
+        let (_, work) = measure_artifact_work(&key, &procedure_parts, &[]);
+        let mut containment_scratch = budget.construction_reservation();
+        containment_scratch.reserve(
+            usize::try_from(super::validation::containment_scratch_bytes(work))
+                .unwrap_or(usize::MAX),
+        )?;
+        indexes.reserve(index_bytes)?;
+        let artifact =
+            Self::freeze_contained(key, capabilities, procedure_parts, budget, cancellation)?;
+        indexes.hand_over(budget);
+        Ok(ContainedSemanticArtifact(artifact))
+    }
+
+    fn freeze_contained(
+        key: SemanticArtifactKey,
+        capabilities: SemanticCapabilities,
+        mut parts: Vec<ProcedureSemanticsParts>,
+        budget: &mut SemanticBudget,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<Self, SemanticArtifactBuildError> {
+        let mut assumptions = Vec::new();
+        for part in &mut parts {
+            assumptions.append(&mut part.go_predeclared_builtin_assumptions);
+        }
+        assumptions.sort_unstable_by_key(|builtin| builtin.name());
+        assumptions.dedup();
+        let (mut base_work, mut work) = measure_artifact_work(&key, &parts, &assumptions);
+        let mut charged = budget.clone();
+        charged.admit_artifact_rows(work)?;
+        #[cfg(any(test, feature = "test-support"))]
+        reject_registered_artifact(&key)?;
+        let row_work: Vec<_> = parts
+            .iter()
+            .map(|part| {
+                (
+                    super::validation::measure_base_procedure_work(part),
+                    super::validation::measure_procedure_work(part),
+                )
+            })
+            .collect();
+        let validation = validate_artifact(&key, &capabilities, &parts, cancellation)?;
+        let mut headers: Vec<_> = parts
+            .iter()
+            .map(|part| {
+                Some(ProcedureHeader {
+                    id: part.id,
+                    locator: part.locator.clone(),
+                    lexical_parent: part.lexical_parent,
+                    kind: part.kind,
+                    properties: part.properties,
+                })
+            })
+            .collect();
+        let mut by_locator = HashMap::default();
+        let mut lexical_children: HashMap<ProcedureId, Vec<ProcedureId>> = HashMap::default();
+        for header in headers.iter().flatten() {
+            by_locator.insert(header.locator.clone(), header.id);
+            if let Some(parent) = header.lexical_parent {
+                lexical_children.entry(parent).or_default().push(header.id);
+            }
+        }
+        let lexical_children = lexical_children
+            .into_iter()
+            .map(|(id, children)| (id, children.into_boxed_slice()))
+            .collect();
+        let mut slots = Vec::with_capacity(parts.len());
+        for (index, (part, local_error)) in parts.into_iter().zip(validation.errors).enumerate() {
+            if cancellation.is_cancelled() {
+                return Err(SemanticArtifactBuildError::Cancelled);
+            }
+            let header = headers[index].as_ref().expect("header for each dense slot");
+            let frozen = match local_error {
+                Some(error) => Err(error),
+                None => find_boundaries(&part)
+                    .and_then(|boundaries| {
+                        ProcedureSemantics::try_from_parts(
+                            part,
+                            boundaries.entry,
+                            boundaries.normal_exit,
+                            boundaries.exceptional_exit,
+                        )
+                    })
+                    .map_err(|error| error.at_source(&header.locator)),
+            };
+            match frozen {
+                Ok(body) => slots.push(ProcedureSlot::Available(body)),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        SemanticIrErrorKind::Cancelled | SemanticIrErrorKind::ResourceLimit
+                    ) =>
+                {
+                    return Err(error.into());
+                }
+                Err(failure) => {
+                    slots.push(ProcedureSlot::Unavailable(Box::new(UnavailableProcedure {
+                        header: headers[index].take().expect("header for failed slot"),
+                        cause: ProcedureUnavailable {
+                            failure: Arc::new(failure),
+                            via: None,
+                        },
+                    })))
+                }
+            }
+        }
+        // Each edge points from a failed dependency to the procedure which
+        // needs it. A min-heap makes the first propagated cause deterministic.
+        let mut dependents = vec![Vec::new(); slots.len()];
+        for fact in &validation.interfaces {
+            let (neighbor, dependent) = fact.edge();
+            dependents[neighbor.index()].push(dependent);
+        }
+        for entries in &mut dependents {
+            entries.sort_unstable();
+            entries.dedup();
+        }
+        let mut pending = std::collections::BinaryHeap::new();
+        for (index, slot) in slots.iter().enumerate() {
+            if matches!(slot, ProcedureSlot::Unavailable(_)) {
+                pending.push(std::cmp::Reverse(index));
+            }
+        }
+        while let Some(std::cmp::Reverse(index)) = pending.pop() {
+            if cancellation.is_cancelled() {
+                return Err(SemanticArtifactBuildError::Cancelled);
+            }
+            let failure = match &slots[index] {
+                ProcedureSlot::Unavailable(unavailable) => Arc::clone(&unavailable.cause.failure),
+                ProcedureSlot::Available(_) => unreachable!("only failed slots enter the worklist"),
+            };
+            for dependent in &dependents[index] {
+                let child = dependent.index();
+                if matches!(slots[child], ProcedureSlot::Available(_)) {
+                    slots[child] = ProcedureSlot::Unavailable(Box::new(UnavailableProcedure {
+                        header: headers[child].take().expect("header for available slot"),
+                        cause: ProcedureUnavailable {
+                            failure: Arc::clone(&failure),
+                            via: Some(ProcedureId::new(
+                                u32::try_from(index).expect("dense ID fits u32"),
+                            )),
+                        },
+                    }));
+                    pending.push(std::cmp::Reverse(child));
+                }
+            }
+        }
+        let failed: Vec<_> = slots
+            .iter()
+            .map(|slot| matches!(slot, ProcedureSlot::Unavailable(_)))
+            .collect();
+        for fact in &validation.interfaces {
+            let (_, owner) = fact.edge();
+            fact.validate(|id| failed[id.index()]).map_err(|error| {
+                let locator = match &slots[owner.index()] {
+                    ProcedureSlot::Available(body) => body.locator(),
+                    ProcedureSlot::Unavailable(unavailable) => &unavailable.header.locator,
+                };
+                error.at_source(locator)
+            })?;
+        }
+        let mut removed = SemanticWork::default();
+        let mut removed_base = SemanticWork::default();
+        for (index, slot) in slots.iter().enumerate() {
+            if matches!(slot, ProcedureSlot::Unavailable(_)) {
+                removed_base = removed_base.conservative_add(row_work[index].0);
+                removed = removed.conservative_add(row_work[index].1);
+            }
+        }
+        base_work = base_work.saturating_sub(removed_base);
+        work = work.saturating_sub(removed);
+        // Keep the full raw-row admission. It conservatively covers failed
+        // bodies without splitting their residency and artifact-window grant.
+        let extents = index_call_source_extents(
+            slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    ProcedureSlot::Available(body) => Some(body),
+                    ProcedureSlot::Unavailable(_) => None,
+                })
+                .flat_map(|body| {
+                    std::iter::once((body, false)).chain(
+                        body.candidate_macro_alternate()
+                            .map(|(alternate, _)| (alternate, true)),
+                    )
+                }),
+        );
+        let materialization_id =
+            compute_slot_materialization_id(&key, &capabilities, &slots, &assumptions);
+        let artifact = Self {
+            construction_peak: 0,
+            construction_reservation: Default::default(),
+            candidate_arena: Default::default(),
+            alternates_weight: Default::default(),
+            candidate_evidence: None,
+            charge: Default::default(),
+            exclusive_credit: 0,
+            cache_pins: Arc::new(ArtifactCachePins::default()),
+            query_source: None,
+            key,
+            materialization_id,
+            capabilities,
+            work,
+            base: Some(Arc::new(ArtifactBase {
+                base_work,
+                go_predeclared_builtin_assumptions: assumptions.into(),
+                procedures: slots.into_boxed_slice(),
+                procedures_by_locator: by_locator,
+                lexical_children,
+                call_source_extents: extents,
+                publication: None,
+                pin: std::sync::OnceLock::new(),
+                weight: std::sync::OnceLock::new(),
+            })),
+            guarded: Box::default(),
+            alternate_extents: Box::default(),
+            ownership_projection: None,
+        };
+        if cancellation.is_cancelled() {
+            return Err(SemanticArtifactBuildError::Cancelled);
+        }
+        *budget = charged;
         Ok(artifact)
     }
 
@@ -2839,10 +4297,10 @@ impl SemanticArtifact {
         base: Arc<Self>,
         alternate: ProcedureSemanticsParts,
         candidates: Box<[CandidateRecord]>,
-        native_target_census: SemanticWork,
         budget: &mut SemanticBudget,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> Result<Self, SemanticArtifactBuildError> {
+        let _scratch = Self::reserve_projection_scratch(&base, &alternate, budget)?;
         let original = Self::validate_ownership_target(&base, &alternate, cancellation)?;
         let id = alternate.id;
         if let Err(detail) = super::model::validate_candidate_records_with_anchor(
@@ -2863,7 +4321,6 @@ impl SemanticArtifact {
             base,
             alternate,
             GuardedProcedureAuthority::Macro(candidates),
-            native_target_census,
             budget,
         )
     }
@@ -2875,16 +4332,15 @@ impl SemanticArtifact {
     pub fn try_executable_projection(
         base: Arc<Self>,
         alternate: ProcedureSemanticsParts,
-        native_target_census: SemanticWork,
         budget: &mut SemanticBudget,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> Result<Self, SemanticArtifactBuildError> {
+        let _scratch = Self::reserve_projection_scratch(&base, &alternate, budget)?;
         Self::validate_ownership_target(&base, &alternate, cancellation)?;
         Self::freeze_ownership_projection(
             base,
             alternate,
             GuardedProcedureAuthority::Executable,
-            native_target_census,
             budget,
         )
     }
@@ -2895,18 +4351,40 @@ impl SemanticArtifact {
     pub fn try_lexical_ownership_projection(
         base: Arc<Self>,
         alternate: ProcedureSemanticsParts,
-        native_target_census: SemanticWork,
         budget: &mut SemanticBudget,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> Result<Self, SemanticArtifactBuildError> {
+        let _scratch = Self::reserve_projection_scratch(&base, &alternate, budget)?;
         Self::validate_ownership_target(&base, &alternate, cancellation)?;
         Self::freeze_ownership_projection(
             base,
             alternate,
             GuardedProcedureAuthority::LexicalOwnership,
-            native_target_census,
             budget,
         )
+    }
+
+    fn reserve_projection_scratch(
+        base: &Self,
+        alternate: &ProcedureSemanticsParts,
+        budget: &SemanticBudget,
+    ) -> Result<
+        crate::analyzer::semantic::ArtifactConstructionReservation,
+        SemanticArtifactBuildError,
+    > {
+        let alternate_work = super::validation::measure_procedure_work(alternate);
+        let bytes = super::validation::artifact_validation_scratch_bytes(base.work())
+            .saturating_add(super::validation::validation_scratch_bytes(alternate_work))
+            .saturating_add(
+                crate::analyzer::semantic::service::artifact_weighing_scratch_bytes(base).max(
+                    crate::analyzer::semantic::service::procedure_parts_weighing_scratch_bytes(
+                        alternate,
+                    ),
+                ),
+            );
+        let mut scratch = budget.construction_reservation();
+        scratch.reserve(usize::try_from(bytes).unwrap_or(usize::MAX))?;
+        Ok(scratch)
     }
 
     fn validate_ownership_target<'a>(
@@ -2935,7 +4413,6 @@ impl SemanticArtifact {
         base: Arc<Self>,
         alternate: ProcedureSemanticsParts,
         authority: GuardedProcedureAuthority,
-        native_target_census: SemanticWork,
         budget: &mut SemanticBudget,
     ) -> Result<Self, SemanticArtifactBuildError> {
         let original = base
@@ -2952,14 +4429,35 @@ impl SemanticArtifact {
         extra.nested_entries = extra.nested_entries.saturating_add(candidate_count);
         let work = base.work.conservative_add(extra);
         let mut staged = budget.clone();
-        staged.admit_artifact_rows(work)?;
+        staged.admit_projection_base(&base, extra)?;
+        let index_bytes = Self::freeze_index_bytes(std::slice::from_ref(&alternate));
+        let mut indexes = budget.construction_reservation();
+        indexes.reserve(usize::try_from(index_bytes).unwrap_or(usize::MAX))?;
+        let original_rows =
+            crate::analyzer::semantic::service::frozen_procedure_row_bytes(original);
         let owned_bytes =
             crate::analyzer::semantic::service::procedure_parts_retained_bytes(&alternate) as u64
-                + crate::analyzer::semantic::service::frozen_procedure_row_bytes(
-                    original,
-                    native_target_census,
-                )
-                + (candidate_count * size_of::<CandidateRecord>()) as u64;
+                + original_rows
+                + brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+                    candidate_count.saturating_mul(size_of::<CandidateRecord>()),
+                ) as u64;
+        // The original body's rows and derived indexes are charged in full, except
+        // where the native base container provably charges them (see
+        // `charged_original_container`).
+        let shared_original =
+            Self::charged_original_container(&base, original).map(|container| SharedOriginal {
+                bytes: original_rows.saturating_add(
+                    crate::analyzer::semantic::service::procedure_index_bytes(original),
+                ),
+                container,
+            });
+        debug_assert!(
+            shared_original.as_ref().is_none_or(|shared| shared.bytes
+                <= crate::analyzer::semantic::service::artifact_base_retained_bytes(
+                    &shared.container
+                )),
+            "one body cannot weigh more than the container that holds it"
+        );
         let boundaries = find_boundaries(&alternate)?;
         let alternate = ProcedureSemantics::try_from_parts(
             alternate,
@@ -2967,31 +4465,32 @@ impl SemanticArtifact {
             boundaries.normal_exit,
             boundaries.exceptional_exit,
         )?;
-        let mut target = original.clone();
-        target.guarded_alternate = Some(Box::new(GuardedProcedureBody {
+        let target = original.with_guarded_alternate(GuardedProcedureBody {
             semantics: alternate,
             authority,
-        }));
+        });
         let mut view = Self {
+            construction_peak: base.construction_peak,
+            construction_reservation: Default::default(),
             candidate_arena: Default::default(),
+            alternates_weight: Default::default(),
             candidate_evidence: None,
             charge: Default::default(),
+            exclusive_credit: 0,
             cache_pins: Arc::new(ArtifactCachePins::default()),
             query_source: base.query_source.clone(),
             key: base.key.clone(),
             materialization_id: base.materialization_id,
             capabilities: base.capabilities.clone(),
             work,
-            base_work: base.base_work,
-            go_predeclared_builtin_assumptions: Box::default(),
-            procedures: Box::default(),
-            procedures_by_locator: HashMap::default(),
-            lexical_children: HashMap::default(),
-            call_source_extents: Box::default(),
+            base: None,
+            guarded: Box::default(),
+            alternate_extents: Box::default(),
             ownership_projection: Some(Box::new(OwnershipProjection {
                 base,
                 target,
                 owned_bytes,
+                shared_original,
             })),
         };
         view.materialization_id = compute_artifact_materialization_id(
@@ -3000,8 +4499,55 @@ impl SemanticArtifact {
             view.procedures().iter(),
             view.go_predeclared_builtin_assumptions(),
         );
-        *budget = staged;
+        indexes.hand_over(budget);
         Ok(view)
+    }
+
+    /// The container that charges `original`'s rows and indexes for as long as
+    /// the projection over `base` lives, if that is proven.
+    ///
+    /// The projection's target shares `original`'s `Arc<ProcedureBody>` and holds
+    /// `base`, so the proof is allocation identity: the native artifact at the
+    /// end of the projection chain holds a container whose table contains that
+    /// same body allocation, and the container's own charge is held (it covers
+    /// every table body, this one included) until the container's last holder
+    /// drops, which cannot happen while the projection holds `base`.
+    fn charged_original_container(
+        base: &Arc<Self>,
+        original: &ProcedureSemantics,
+    ) -> Option<Arc<ArtifactBase>> {
+        let mut native = base;
+        while let Some(next) = native.shared_ownership_base() {
+            native = next;
+        }
+        let container = native.base.as_ref()?;
+        let ProcedureSlot::Available(row) = container.procedures.get(original.id().index())? else {
+            return None;
+        };
+        (container.pin().is_some() && Arc::ptr_eq(&row.body, &original.body))
+            .then(|| Arc::clone(container))
+    }
+
+    /// The bytes of the shared original body that `budget` already charges
+    /// through the native base container's own charge, so an ownership
+    /// projection's charge in `budget` omits them. Zero for any other artifact,
+    /// for a projection whose original body is not proven shared, and for one
+    /// whose container is charged to another budget.
+    #[doc(hidden)]
+    pub fn original_body_bytes_charged_by_base(
+        &self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> u64 {
+        self.ownership_projection
+            .as_ref()
+            .and_then(|view| view.shared_original.as_ref())
+            .filter(|shared| {
+                shared
+                    .container
+                    .pin()
+                    .is_some_and(|pin| pin.is_charged_to(budget))
+            })
+            .map_or(0, |shared| shared.bytes)
     }
 
     #[doc(hidden)]
@@ -3019,21 +4565,28 @@ impl SemanticArtifact {
     pub fn ownership_projection_retained_bytes(&self) -> Option<u64> {
         self.ownership_projection.as_ref().map(|view| {
             // Shared base/index/source storage has its own allocation charge.
+            let heap = brokk_bifrost_core::allocation_size::conservative_heap_bytes;
             view.owned_bytes
-                .saturating_add(size_of::<Self>() as u64)
-                .saturating_add(size_of::<OwnershipProjection>() as u64)
-                .saturating_add(view.target.call_indexes_retained_bytes())
-                .saturating_add(view.target.cleanup_chains().index_retained_bytes() as u64)
-                .saturating_add(view.target.callable_selection_dominance_reserved_bytes())
-                .saturating_add(view.target.call_gap_index_reserved_bytes())
-                .saturating_add(view.target.value_identity_index_retained_bytes())
+                .saturating_add(heap(size_of::<Self>() + 2 * size_of::<usize>()) as u64)
+                .saturating_add(heap(size_of::<OwnershipProjection>()) as u64)
+                // The projection's own clone of the artifact key's strings.
+                .saturating_add(crate::analyzer::semantic::service::artifact_key_heap_bytes(
+                    &self.key,
+                ))
+                // The projection's own `Arc<ArtifactCachePins>`.
+                .saturating_add(heap(
+                    std::mem::size_of_val(self.cache_pins.as_ref()) + 2 * size_of::<usize>(),
+                ) as u64)
+                // The memoized index weights: every lease registration and
+                // projection reuses them instead of rescanning the bodies.
+                .saturating_add(crate::analyzer::semantic::service::procedure_index_bytes(
+                    &view.target,
+                ))
                 .saturating_add(view.target.guarded_alternate().map_or(0, |alternate| {
-                    alternate
-                        .call_indexes_retained_bytes()
-                        .saturating_add(alternate.cleanup_chains().index_retained_bytes() as u64)
-                        .saturating_add(alternate.callable_selection_dominance_reserved_bytes())
-                        .saturating_add(alternate.call_gap_index_reserved_bytes())
-                        .saturating_add(alternate.value_identity_index_retained_bytes())
+                    // The alternate's rows are their own allocation.
+                    (heap(PROCEDURE_BODY_ALLOCATION_BYTES) as u64).saturating_add(
+                        crate::analyzer::semantic::service::procedure_index_bytes(alternate),
+                    )
                 }))
         })
     }
@@ -3072,8 +4625,10 @@ impl SemanticArtifact {
 
     /// Retained row census of the ordinary IR, excluding isolated guarded rows.
     #[doc(hidden)]
-    pub const fn base_work(&self) -> SemanticWork {
-        self.base_work
+    pub fn base_work(&self) -> SemanticWork {
+        self.ownership_projection
+            .as_ref()
+            .map_or_else(|| self.base().base_work, |view| view.base.base_work())
     }
 
     pub const fn work(&self) -> SemanticWork {
@@ -3081,28 +4636,216 @@ impl SemanticArtifact {
     }
 
     pub fn go_predeclared_builtin_assumptions(&self) -> &[GoPredeclaredBuiltin] {
-        self.ownership_projection
+        self.ownership_projection.as_ref().map_or_else(
+            || self.base().go_predeclared_builtin_assumptions.as_ref(),
+            |view| view.base.go_predeclared_builtin_assumptions(),
+        )
+    }
+
+    /// The shared base container of an ordinary artifact or guarded child.
+    fn base(&self) -> &ArtifactBase {
+        self.base
+            .as_deref()
+            .expect("only an ownership projection lacks a base container")
+    }
+
+    /// Bytes of this child's own slice of per-alternate procedure wrappers,
+    /// which sit beside the shared base rows.
+    #[doc(hidden)]
+    pub fn guarded_slice_retained_bytes(&self) -> u64 {
+        (self.guarded.len() as u64).saturating_mul(size_of::<ProcedureSemantics>() as u64)
+    }
+
+    /// The shared base container, for accounting. `None` for an ownership
+    /// projection, whose base is a separate artifact with its own charge.
+    #[doc(hidden)]
+    pub fn base_allocation(&self) -> Option<&Arc<ArtifactBase>> {
+        self.base.as_ref()
+    }
+
+    /// Address of the shared base container, as an accounting identity. Charge
+    /// the container (`base_retained_bytes`) once per distinct identity and the
+    /// artifact itself at `exclusive_retained_bytes`.
+    ///
+    /// The identity is meaningful only while some holder keeps the container
+    /// alive (this artifact, or the lease or reservation entry that holds its
+    /// `Arc`): once every holder drops, the address may be reused by another
+    /// allocation. Compare identities only among allocations that are held.
+    #[doc(hidden)]
+    pub fn base_allocation_identity(&self) -> Option<usize> {
+        self.base.as_ref().map(|base| Arc::as_ptr(base) as usize)
+    }
+
+    /// Bytes this artifact weighs beyond its shared base container, excluding
+    /// a retained arena child; see [`Self::base_retained_bytes`] for the rest.
+    #[doc(hidden)]
+    pub fn exclusive_retained_bytes(&self) -> u64 {
+        crate::analyzer::semantic::service::artifact_exclusive_retained_bytes(self)
+    }
+
+    /// Whether this guarded child shares its base rows with `other`.
+    #[doc(hidden)]
+    pub fn shares_base_with(&self, other: &Self) -> bool {
+        matches!((&self.base, &other.base), (Some(left), Some(right)) if Arc::ptr_eq(left, right))
+    }
+
+    /// Record the stored publication this artifact's base rows were decoded
+    /// from, in the same snapshot. Call before the artifact is shared.
+    #[doc(hidden)]
+    pub fn bind_base_publication(&mut self, row_digest: StableDigest) {
+        let base = self
+            .base
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .expect("a base binds its publication before it is shared");
+        assert!(base.publication.is_none(), "a base binds one publication");
+        base.publication = Some(row_digest);
+    }
+
+    /// Hand the base container the pin of its own charge, so the container
+    /// keeps its bytes charged until its last holder drops, whichever artifact
+    /// that is. Call once per container, with the pin of the charge for exactly
+    /// the container's weight, before the artifact is shared; a second call or
+    /// a call on an ownership projection (which has no container) is a bug and
+    /// panics.
+    #[doc(hidden)]
+    pub fn pin_base(&self, pin: brokk_bifrost_core::retention_budget::AllocationPin) {
+        let base = self
+            .base
             .as_ref()
-            .map_or(self.go_predeclared_builtin_assumptions.as_ref(), |view| {
-                view.base.go_predeclared_builtin_assumptions()
-            })
+            .expect("an ownership projection has no base container to pin");
+        assert!(
+            base.pin.set(pin).is_ok(),
+            "a base container is pinned by one charge"
+        );
+    }
+
+    /// Whether the guarded rows of `publication` can be attached to this
+    /// artifact's base without decoding the base again.
+    #[doc(hidden)]
+    pub fn base_publication(&self) -> Option<StableDigest> {
+        // Only an ordinary artifact over decoded rows can seed a child: a child
+        // already carries alternates, and an inline-alternate base is not shareable.
+        if !self.guarded.is_empty() {
+            return None;
+        }
+        self.base.as_ref().and_then(|base| base.publication)
+    }
+
+    /// Bytes of the shared base container under the census weights; 0 for a projection.
+    #[doc(hidden)]
+    pub fn base_retained_bytes(&self) -> u64 {
+        self.base.as_ref().map_or(0, |base| {
+            crate::analyzer::semantic::service::artifact_base_retained_bytes(base)
+        })
+    }
+
+    /// Bytes of the base container's own charge; 0 when it holds none.
+    #[doc(hidden)]
+    pub fn base_charged_bytes(&self) -> u64 {
+        self.base
+            .as_ref()
+            .and_then(|base| base.pin())
+            .map_or(0, |pin| pin.bytes())
+    }
+
+    /// Whether the base container's own charge is held in `budget`.
+    #[doc(hidden)]
+    pub fn base_is_pinned_to(
+        &self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> bool {
+        self.base
+            .as_ref()
+            .and_then(|base| base.pin())
+            .is_some_and(|pin| pin.is_charged_to(budget))
+    }
+
+    /// Whether this artifact is the sole strong owner of its base container, so
+    /// dropping it releases the base container's [`AllocationPin`].
+    pub(crate) fn base_is_exclusively_owned(&self) -> bool {
+        self.base
+            .as_ref()
+            .is_some_and(|base| Arc::strong_count(base) == 1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clone_base_for_test(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.base
+            .as_ref()
+            .map(|base| Arc::clone(base) as Arc<dyn std::any::Any + Send + Sync>)
     }
 
     pub fn procedures(&self) -> SemanticProcedures<'_> {
         SemanticProcedures(self)
     }
 
+    /// Number of dense procedure IDs, including unavailable slots.
+    pub fn slot_count(&self) -> usize {
+        self.slot_base().procedures.len()
+    }
+
+    fn slot_base(&self) -> &ArtifactBase {
+        let mut artifact = self;
+        while let Some(view) = &artifact.ownership_projection {
+            artifact = view.base.as_ref();
+        }
+        artifact.base()
+    }
+
+    /// Distinguish an unavailable body from an absent procedure ID.
+    pub fn lookup(self: &Arc<Self>, id: ProcedureId) -> ProcedureLookup<'_> {
+        if let Some(handle) = self.procedure_handle(id) {
+            return ProcedureLookup::Available(handle);
+        }
+        match self.slot_base().procedures.get(id.index()) {
+            Some(ProcedureSlot::Unavailable(unavailable)) => {
+                ProcedureLookup::Unavailable(&unavailable.header, &unavailable.cause)
+            }
+            Some(ProcedureSlot::Available(_)) | None => ProcedureLookup::Missing,
+        }
+    }
+
+    pub fn unavailable_slots(
+        &self,
+    ) -> impl Iterator<Item = (&ProcedureHeader, &ProcedureUnavailable)> {
+        self.slot_base()
+            .procedures
+            .iter()
+            .filter_map(|slot| match slot {
+                ProcedureSlot::Unavailable(unavailable) => {
+                    Some((&unavailable.header, &unavailable.cause))
+                }
+                ProcedureSlot::Available(_) => None,
+            })
+    }
+
+    pub fn require_fully_available(self) -> Result<Self, SemanticIrError> {
+        if let Some((_, cause)) = self.unavailable_slots().next() {
+            return Err(cause.failure.as_ref().clone());
+        }
+        Ok(self)
+    }
+
+    // Body-only until #13314 migrates consumers to lookup. Production
+    // constructors gate unavailable slots in PR 1a.
     pub fn procedure(&self, id: ProcedureId) -> Option<&ProcedureSemantics> {
         match &self.ownership_projection {
             Some(view) if view.target.id == id => Some(&view.target),
             Some(view) => view.base.procedure(id),
-            None => self.procedures.get(id.index()),
+            None => match self.guarded.binary_search_by_key(&id, |body| body.id()) {
+                Ok(index) => Some(&self.guarded[index]),
+                Err(_) => match self.base().procedures.get(id.index()) {
+                    Some(ProcedureSlot::Available(body)) => Some(body),
+                    Some(ProcedureSlot::Unavailable(_)) | None => None,
+                },
+            },
         }
     }
 
     pub fn procedure_id(&self, locator: &SemanticLocator) -> Option<ProcedureId> {
         self.ownership_projection.as_ref().map_or_else(
-            || self.procedures_by_locator.get(locator).copied(),
+            || self.base().procedures_by_locator.get(locator).copied(),
             |view| view.base.procedure_id(locator),
         )
     }
@@ -3114,7 +4857,8 @@ impl SemanticArtifact {
         if let Some(view) = &self.ownership_projection {
             return view.base.lexical_children(procedure);
         }
-        self.lexical_children
+        self.base()
+            .lexical_children
             .get(&procedure)
             .map_or(&[][..], Box::as_ref)
     }
@@ -3124,7 +4868,7 @@ impl SemanticArtifact {
     /// procedure-local derived indexes.
     #[doc(hidden)]
     pub fn lexical_children_index_retained_bytes(&self) -> u64 {
-        boxed_slice_index_retained_bytes(&self.lexical_children)
+        self.base().lexical_children_index_retained_bytes()
     }
 
     /// Procedures, in procedure-table order, that own a call site whose source
@@ -3153,19 +4897,24 @@ impl SemanticArtifact {
                 .base
                 .source_call_candidate_procedures(range, include_candidate_macro_owners);
         }
-        let candidates = self
-            .call_source_extents
-            .partition_point(|extent| extent.start_byte <= range.start_byte);
         let mut found = Vec::new();
-        for extent in self.call_source_extents[..candidates].iter().rev() {
-            if extent.max_end_byte < range.end_byte {
-                break;
+        let mut scan = |extents: &[CallSourceExtent]| {
+            let candidates =
+                extents.partition_point(|extent| extent.start_byte <= range.start_byte);
+            for extent in extents[..candidates].iter().rev() {
+                if extent.max_end_byte < range.end_byte {
+                    break;
+                }
+                if extent.end_byte >= range.end_byte
+                    && (include_candidate_macro_owners || !extent.candidate_macro_alternate)
+                {
+                    found.push(extent.procedure);
+                }
             }
-            if extent.end_byte >= range.end_byte
-                && (include_candidate_macro_owners || !extent.candidate_macro_alternate)
-            {
-                found.push(extent.procedure);
-            }
+        };
+        scan(&self.base().call_source_extents);
+        if include_candidate_macro_owners {
+            scan(&self.alternate_extents);
         }
         found.sort_unstable();
         found.dedup();
@@ -3175,7 +4924,21 @@ impl SemanticArtifact {
     /// Conservative heap storage retained by the call-source extent index.
     #[doc(hidden)]
     pub fn call_source_extents_retained_bytes(&self) -> u64 {
-        (self.call_source_extents.len() as u64).saturating_mul(size_of::<CallSourceExtent>() as u64)
+        self.base()
+            .call_source_extents_retained_bytes()
+            .saturating_add(self.alternate_extents_retained_bytes())
+    }
+
+    /// The weight of the guarded alternates, from `compute` on first use.
+    pub(crate) fn guarded_alternates_weight_with(&self, compute: impl FnOnce() -> u64) -> u64 {
+        *self.alternates_weight.get_or_init(compute)
+    }
+
+    /// Bytes of the call-source extents this guarded child holds beside the
+    /// shared base extents.
+    #[doc(hidden)]
+    pub fn alternate_extents_retained_bytes(&self) -> u64 {
+        (self.alternate_extents.len() as u64).saturating_mul(size_of::<CallSourceExtent>() as u64)
     }
 
     pub fn procedure_by_locator(&self, locator: &SemanticLocator) -> Option<&ProcedureSemantics> {
@@ -3225,15 +4988,19 @@ impl SemanticArtifact {
 /// Build the call-source extent index. A procedure contributes the hull of
 /// every call-site mapping it owns, so the hull contains each of its call
 /// sites regardless of what the procedure's own anchor covers.
-fn call_source_extent_index(procedures: &[ProcedureSemantics]) -> Box<[CallSourceExtent]> {
+/// Extents of only the macro alternates carried by a guarded child's own copies.
+fn alternate_extent_index(guarded: &[ProcedureSemantics]) -> Box<[CallSourceExtent]> {
+    index_call_source_extents(guarded.iter().filter_map(|procedure| {
+        procedure
+            .candidate_macro_alternate()
+            .map(|(alternate, _)| (alternate, true))
+    }))
+}
+
+fn index_call_source_extents<'a>(
+    bodies: impl Iterator<Item = (&'a ProcedureSemantics, bool)>,
+) -> Box<[CallSourceExtent]> {
     let mut extents = Vec::new();
-    let bodies = procedures.iter().flat_map(|procedure| {
-        std::iter::once((procedure, false)).chain(
-            procedure
-                .candidate_macro_alternate()
-                .map(|(alternate, _)| (alternate, true)),
-        )
-    });
     for (procedure, candidate_macro_alternate) in bodies {
         let mut hull: Option<(usize, usize)> = None;
         for call in procedure.call_sites() {
@@ -3267,10 +5034,73 @@ fn call_source_extent_index(procedures: &[ProcedureSemantics]) -> Box<[CallSourc
     extents.into_boxed_slice()
 }
 
+fn compute_slot_materialization_id(
+    key: &SemanticArtifactKey,
+    capabilities: &SemanticCapabilities,
+    slots: &[ProcedureSlot],
+    go_predeclared_builtin_assumptions: &[GoPredeclaredBuiltin],
+) -> SemanticArtifactMaterializationId {
+    let available = slots.iter().filter_map(|slot| match slot {
+        ProcedureSlot::Available(body) => Some(body),
+        ProcedureSlot::Unavailable(_) => None,
+    });
+    if slots
+        .iter()
+        .all(|slot| matches!(slot, ProcedureSlot::Available(_)))
+    {
+        return compute_artifact_materialization_id(
+            key,
+            capabilities,
+            available,
+            go_predeclared_builtin_assumptions,
+        );
+    }
+    let mut digest =
+        MaterializationFingerprintHasher::new(b"bifrost-semantic-artifact-contained-v1");
+    key.fingerprint().hash(&mut digest);
+    capabilities.iter().for_each(|(capability, support)| {
+        capability.hash(&mut digest);
+        support.hash(&mut digest);
+    });
+    go_predeclared_builtin_assumptions.hash(&mut digest);
+    compute_artifact_materialization_id(
+        key,
+        capabilities,
+        available,
+        go_predeclared_builtin_assumptions,
+    )
+    .hash(&mut digest);
+    slots.len().hash(&mut digest);
+    for slot in slots {
+        match slot {
+            ProcedureSlot::Available(body) => {
+                0_u8.hash(&mut digest);
+                body.id().hash(&mut digest);
+                body.materialization_id().hash(&mut digest);
+            }
+            ProcedureSlot::Unavailable(unavailable) => {
+                let UnavailableProcedure { header, cause } = unavailable.as_ref();
+                1_u8.hash(&mut digest);
+                header.id.hash(&mut digest);
+                header.locator.hash(&mut digest);
+                header.lexical_parent.hash(&mut digest);
+                header.kind.hash(&mut digest);
+                header.properties.hash(&mut digest);
+                cause.failure.kind().hash(&mut digest);
+                cause.failure.procedure_id().hash(&mut digest);
+                cause.failure.source_locator().hash(&mut digest);
+                cause.failure.detail().hash(&mut digest);
+                cause.via.hash(&mut digest);
+            }
+        }
+    }
+    SemanticArtifactMaterializationId(digest.finish_digest())
+}
+
 fn compute_artifact_materialization_id<'a>(
     key: &SemanticArtifactKey,
     capabilities: &SemanticCapabilities,
-    procedures: impl IntoIterator<Item = &'a ProcedureSemantics, IntoIter: ExactSizeIterator + Clone>,
+    procedures: impl IntoIterator<Item = &'a ProcedureSemantics, IntoIter: Clone>,
     go_predeclared_builtin_assumptions: &[GoPredeclaredBuiltin],
 ) -> SemanticArtifactMaterializationId {
     let procedures = procedures.into_iter();
@@ -3280,7 +5110,7 @@ fn compute_artifact_materialization_id<'a>(
         capability.hash(&mut digest);
         support.hash(&mut digest);
     });
-    procedures.len().hash(&mut digest);
+    procedures.clone().count().hash(&mut digest);
     go_predeclared_builtin_assumptions.hash(&mut digest);
     for procedure in procedures.clone() {
         procedure.id().hash(&mut digest);
@@ -3294,7 +5124,7 @@ fn compute_artifact_materialization_id<'a>(
         .any(|procedure| procedure.candidate_macro_alternate().is_some())
     {
         b"candidate-alternate-materializations-v1".hash(&mut digest);
-        procedures.len().hash(&mut digest);
+        procedures.clone().count().hash(&mut digest);
         for procedure in procedures.clone() {
             procedure.id().hash(&mut digest);
             match procedure.candidate_macro_alternate() {
@@ -3314,7 +5144,7 @@ fn compute_artifact_materialization_id<'a>(
         .any(|procedure| procedure.lexical_ownership_alternate().is_some())
     {
         b"lexical-ownership-materializations-v1".hash(&mut digest);
-        procedures.len().hash(&mut digest);
+        procedures.clone().count().hash(&mut digest);
         for procedure in procedures.clone() {
             procedure.id().hash(&mut digest);
             match procedure.lexical_ownership_alternate() {
@@ -3333,7 +5163,7 @@ fn compute_artifact_materialization_id<'a>(
         .any(|procedure| procedure.executable_alternate().is_some())
     {
         b"executable-alternate-materializations-v1".hash(&mut digest);
-        procedures.len().hash(&mut digest);
+        procedures.clone().count().hash(&mut digest);
         for procedure in procedures {
             procedure.id().hash(&mut digest);
             match procedure.executable_alternate() {
@@ -3914,6 +5744,1171 @@ impl ProcedureLocalLocator<ControlEdgeId> {
 mod tests {
 
     use crate::analyzer::semantic::ir::artifact::*;
+
+    fn observing_fixture() -> (SemanticArtifactKey, ProcedureSemanticsParts) {
+        use crate::analyzer::semantic::cfg::ProcedureCfgBuilder;
+        use crate::analyzer::semantic::*;
+        let mount = WorkspaceMountId::hash_bytes(b"observing-artifact");
+        let path = WorkspaceRelativePath::new("observing.rs").unwrap();
+        let language =
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust);
+        let key = SemanticArtifactKey::new(
+            mount,
+            path.clone(),
+            language,
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"observing"),
+            },
+            AdapterSemanticsVersion::new("observing", StableDigest::sha256(b"observing")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"observing")),
+            ConfigurationFingerprint::hash_bytes(b"observing"),
+            DependencyFingerprint::hash_bytes(b"observing"),
+        );
+        let anchor = SourceAnchor::new(
+            SourceSpan::new(SourcePosition::new(0, 0, 0), SourcePosition::new(1, 0, 1)).unwrap(),
+            0,
+        );
+        let declaration = DeclarationLocator::new(vec![
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "fixture", anchor, 0)
+                .unwrap(),
+        ])
+        .unwrap();
+        let locator = SemanticLocator::new(
+            mount,
+            path,
+            language,
+            declaration,
+            SemanticRole::Procedure,
+            anchor,
+        );
+        let (source, evidence) = (SourceMappingId::new(0), EvidenceId::new(0));
+        let mut parts = ProcedureSemanticsParts::new(
+            ProcedureId::new(0),
+            locator.clone(),
+            ProcedureKind::Function,
+            source,
+            evidence,
+            ProcedureSemanticsParts::may_replace_properties(),
+        );
+        parts.source_mappings.push(SourceMapping {
+            id: source,
+            locator,
+            kind: SourceMappingKind::Exact,
+            ast_identity: None,
+        });
+        parts.evidence_rows.push(Evidence {
+            id: evidence,
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            sources: Box::new([source]),
+        });
+        let mut builder = ProcedureCfgBuilder::new(parts, &SemanticBudget::default()).unwrap();
+        let mut point = |effect| {
+            builder
+                .add_point(
+                    vec![SemanticEvent::new(effect, source, evidence)],
+                    source,
+                    evidence,
+                )
+                .unwrap()
+        };
+        let entry = point(SemanticEffect::Entry);
+        let normal = point(SemanticEffect::NormalExit);
+        let exceptional = point(SemanticEffect::ExceptionalExit);
+        for (from, to, kind) in [
+            (entry, normal, ControlEdgeKind::Normal),
+            (entry, exceptional, ControlEdgeKind::Exceptional),
+        ] {
+            builder
+                .add_edge(ControlEdge {
+                    source_point: from,
+                    target_point: to,
+                    kind,
+                    source,
+                    evidence,
+                })
+                .unwrap();
+        }
+        let mut parts = builder
+            .finish_with_work(&brokk_bifrost_core::cancellation::CancellationToken::default())
+            .unwrap()
+            .0;
+        parts.go_predeclared_builtin_assumptions = vec![
+            GoPredeclaredBuiltin::Len,
+            GoPredeclaredBuiltin::Append,
+            GoPredeclaredBuiltin::Len,
+        ];
+        (key, parts)
+    }
+
+    fn containment_fixture(
+        language: brokk_bifrost_core::analyzer::model::Language,
+    ) -> (SemanticArtifactKey, Vec<ProcedureSemanticsParts>) {
+        use crate::analyzer::semantic::*;
+        let (old_key, template) = observing_fixture();
+        let language = SemanticLanguage::Standard(language);
+        let key = SemanticArtifactKey::new(
+            old_key.mount(),
+            old_key.path().clone(),
+            language,
+            old_key.revision(),
+            old_key.adapter().clone(),
+            old_key.ir_version(),
+            old_key.configuration(),
+            old_key.dependencies(),
+        );
+        let mut parts = Vec::new();
+        for (index, name) in ["healthy", "failed", "child", "caller"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut part = template.clone();
+            part.id = ProcedureId::new(index as u32);
+            let anchor = part.locator.anchor();
+            let declaration = DeclarationLocator::new(vec![
+                DeclarationSegment::named(DeclarationSegmentKind::Function, name, anchor, 0)
+                    .unwrap(),
+            ])
+            .unwrap();
+            let locator = SemanticLocator::new(
+                key.mount(),
+                key.path().clone(),
+                language,
+                declaration,
+                SemanticRole::Procedure,
+                anchor,
+            );
+            part.locator = locator.clone();
+            part.source_mappings[0].locator = locator;
+            parts.push(part);
+        }
+        let gap = SemanticGap {
+            id: SemanticGapId::new(0),
+            point: ProgramPointId::new(0),
+            subject: SemanticGapSubject::Procedure,
+            capability: SemanticCapability::Captures,
+            impacts: SemanticGapImpacts::for_gap_with_discharge(
+                SemanticCapability::Captures,
+                SemanticGapSubject::Procedure,
+                SemanticGapDischarge::None,
+            ),
+            kind: SemanticGapKind::Unknown,
+            budget: None,
+            discharge: SemanticGapDischarge::None,
+            dispatch: CallTargetDispatch::Unspecified,
+            detail: Arc::from("unresolved capture"),
+            source: SourceMappingId::new(0),
+            evidence: EvidenceId::new(0),
+        };
+        let mut duplicate = gap.clone();
+        duplicate.id = SemanticGapId::new(1);
+        parts[1].gaps.extend([gap, duplicate]);
+        parts[2].lexical_parent = Some(ProcedureId::new(1));
+        parts[2].memory_locations.push(MemoryLocation {
+            id: MemoryLocationId::new(0),
+            kind: MemoryLocationKind::Capture {
+                lexical_parent: ProcedureId::new(1),
+                binding: None,
+            },
+            value_copy: MemoryValueCopy::Unknown,
+            source: SourceMappingId::new(0),
+            evidence: EvidenceId::new(0),
+        });
+        let caller = &mut parts[3];
+        caller.values.push(SemanticValue {
+            actual_borrow: ActualBorrowKind::Unknown,
+            id: ValueId::new(0),
+            kind: SemanticValueKind::Callable,
+            source: SourceMappingId::new(0),
+            evidence: EvidenceId::new(0),
+            static_type_class: StaticTypeClass::Unknown,
+            static_type_origin: None,
+        });
+        let mut call = call_with_shared_result(0);
+        call.result = None;
+        call.declared_targets =
+            CallableTargetResolution::Proven(CallableTarget::Local(ProcedureId::new(1)));
+        call.normal_continuation = ControlContinuation::Target(ProgramPointId::new(1));
+        call.exceptional_continuation = ControlContinuation::Target(ProgramPointId::new(2));
+        caller.call_sites.push(call);
+        for (index, effect) in [
+            SemanticEffect::Invoke {
+                call_site: CallSiteId::new(0),
+            },
+            SemanticEffect::CallContinuation {
+                call_site: CallSiteId::new(0),
+                kind: CallContinuationKind::Normal,
+            },
+            SemanticEffect::CallContinuation {
+                call_site: CallSiteId::new(0),
+                kind: CallContinuationKind::Exceptional,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut events = caller.points[index].events.to_vec();
+            events.push(SemanticEvent::new(
+                effect,
+                SourceMappingId::new(0),
+                EvidenceId::new(0),
+            ));
+            caller.points[index].events = events.into_boxed_slice();
+        }
+        (key, parts)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13303: one procedure's duplicate capture gap invalidated every procedure in the file"
+    )]
+    fn contained_capture_failure_keeps_unrelated_bodies() {
+        use brokk_bifrost_core::analyzer::model::Language;
+        for language in [Language::Rust, Language::JavaScript] {
+            let (key, parts) = containment_fixture(language);
+            let capabilities =
+                crate::analyzer::semantic::tree_sitter_adapter_capabilities().build();
+            let healthy = SemanticArtifact::try_new(
+                key.clone(),
+                capabilities.clone(),
+                vec![parts[0].clone()],
+            )
+            .unwrap();
+            let mut clean_budget = SemanticBudget::producer();
+            let clean = SemanticArtifact::try_new_contained_with_budget(
+                key.clone(),
+                capabilities.clone(),
+                vec![parts[0].clone()],
+                &mut clean_budget,
+                &Default::default(),
+            )
+            .unwrap();
+            assert!(matches!(
+                clean.lookup(ProcedureId::new(0)),
+                ContainedProcedureLookup::Available(_)
+            ));
+            assert_eq!(clean.unavailable_slots().count(), 0);
+            let promoted = clean.require_fully_available().unwrap();
+            assert_eq!(promoted.materialization_id(), healthy.materialization_id());
+            let production_error =
+                SemanticArtifact::try_new(key.clone(), capabilities.clone(), parts.clone())
+                    .unwrap_err();
+            let mut budget = SemanticBudget::producer();
+            let artifact = SemanticArtifact::try_new_contained_with_budget(
+                key,
+                capabilities,
+                parts,
+                &mut budget,
+                &Default::default(),
+            )
+            .unwrap();
+            let ContainedProcedureLookup::Available(body) = artifact.lookup(ProcedureId::new(0))
+            else {
+                panic!("healthy procedure must remain available");
+            };
+            assert_eq!(
+                body.materialization_id(),
+                healthy
+                    .procedure(ProcedureId::new(0))
+                    .unwrap()
+                    .materialization_id()
+            );
+            let (origin, failure) = match artifact.lookup(ProcedureId::new(1)) {
+                ContainedProcedureLookup::Unavailable(header, cause) => (header, cause),
+                _ => panic!("failed procedure must be unavailable"),
+            };
+            assert_eq!(origin.id, ProcedureId::new(1));
+            assert_eq!(failure.failure.kind(), SemanticIrErrorKind::GapContract);
+            assert!(
+                failure.failure.detail().contains("duplicates gap"),
+                "{:?}",
+                failure.failure
+            );
+            assert_eq!(failure.via, None);
+            let expected = failure.failure.as_ref().clone();
+            assert_eq!(production_error, expected);
+            match artifact.lookup(ProcedureId::new(2)) {
+                ContainedProcedureLookup::Unavailable(_, cause) => {
+                    assert_eq!(cause.via, Some(ProcedureId::new(1)));
+                    assert_eq!(cause.failure.as_ref(), &expected);
+                }
+                _ => panic!("capture child must be unavailable"),
+            }
+            assert!(matches!(
+                artifact.lookup(ProcedureId::new(3)),
+                ContainedProcedureLookup::Available(_)
+            ));
+            assert!(
+                matches!(artifact.0.procedure(ProcedureId::new(3)).unwrap().call_sites()[0].declared_targets, CallableTargetResolution::Proven(CallableTarget::Local(target)) if target == ProcedureId::new(1))
+            );
+            assert_eq!(artifact.0.procedures().iter().count(), 2);
+            assert_eq!(artifact.0.procedures().len(), 2);
+            assert!(!artifact.0.procedures().is_empty());
+            assert_eq!(artifact.slot_count(), 4);
+            assert_eq!(artifact.unavailable_slots().count(), 2);
+            assert!(matches!(
+                artifact.lookup(ProcedureId::new(99)),
+                ContainedProcedureLookup::Missing
+            ));
+            assert_eq!(artifact.0.work().procedures, 2);
+            assert_eq!(artifact.require_fully_available().unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn contained_freeze_resource_limit_is_a_stop() {
+        let (key, parts) = observing_fixture();
+        let mut budget = SemanticBudget::producer();
+        FAIL_CONTROL_FLOW_FREEZE_FOR_TEST.with(|fail| fail.set(true));
+        let result = SemanticArtifact::try_new_contained_with_budget(
+            key,
+            crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+            vec![parts],
+            &mut budget,
+            &Default::default(),
+        );
+        assert!(
+            matches!(result, Err(SemanticArtifactBuildError::IndexOverflow(ref error)) if error.kind() == SemanticIrErrorKind::ResourceLimit)
+        );
+        let (key, mut parts) =
+            containment_fixture(brokk_bifrost_core::analyzer::model::Language::Rust);
+        let mut failed = parts.remove(1);
+        failed.id = ProcedureId::new(0);
+        let mut budget = SemanticBudget::producer();
+        let unavailable = SemanticArtifact::try_new_contained_with_budget(
+            key,
+            crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+            vec![failed],
+            &mut budget,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(unavailable.slot_count(), 1);
+        assert!(unavailable.0.procedures().is_empty());
+        assert_eq!(unavailable.0.procedures().iter().count(), 0);
+    }
+
+    #[test]
+    fn strict_invalid_does_not_reserve_containment_scratch() {
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let (key, parts) = containment_fixture(Language::Rust);
+        let (scratch, indexes) = SemanticArtifact::validation_memory_bounds(&key, &parts);
+        let memory = ExecutionMemoryBudget::new(scratch + indexes, None);
+        let mut budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let result = SemanticArtifact::try_new_with_budget(
+            key.clone(),
+            crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+            parts.clone(),
+            &mut budget,
+            &Default::default(),
+        );
+        assert!(
+            matches!(result, Err(SemanticArtifactBuildError::Invalid(ref error)) if error.kind() == SemanticIrErrorKind::GapContract && error.detail().contains("duplicates gap"))
+        );
+        assert_eq!(memory.local_live_bytes(), 0);
+        let other = ExecutionMemoryBudget::new(scratch + indexes, None);
+        let mut contained_budget = SemanticBudget::producer().with_execution_memory(other);
+        let contained = SemanticArtifact::try_new_contained_with_budget(
+            key,
+            crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+            parts,
+            &mut contained_budget,
+            &Default::default(),
+        );
+        assert!(matches!(
+            contained,
+            Err(SemanticArtifactBuildError::Memory(_))
+        ));
+    }
+
+    #[test]
+    fn unavailable_identity_binds_every_header_field() {
+        use brokk_bifrost_core::analyzer::model::Language;
+        let (key, parts) = containment_fixture(Language::Rust);
+        let materialize = |parts| {
+            let mut budget = SemanticBudget::producer();
+            SemanticArtifact::try_new_contained_with_budget(
+                key.clone(),
+                crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+                parts,
+                &mut budget,
+                &Default::default(),
+            )
+            .unwrap()
+            .0
+            .materialization_id()
+        };
+        let original = materialize(parts.clone());
+        let mut changed = parts.clone();
+        changed[1].lexical_parent = Some(ProcedureId::new(0));
+        assert_ne!(materialize(changed), original, "lexical parent");
+        let mut changed = parts.clone();
+        changed[1].kind = ProcedureKind::Method;
+        assert_ne!(materialize(changed), original, "procedure kind");
+        let mut changed = parts.clone();
+        changed[1].properties.is_async = true;
+        assert_ne!(materialize(changed), original, "properties");
+    }
+
+    #[test]
+    fn later_foreign_corruption_rejects_contained_artifact() {
+        use brokk_bifrost_core::analyzer::model::Language;
+        let (key, mut parts) = containment_fixture(Language::Rust);
+        parts[3].call_sites[0].declared_targets =
+            CallableTargetResolution::Proven(CallableTarget::Local(ProcedureId::new(99)));
+        let mut budget = SemanticBudget::producer();
+        let error = SemanticArtifact::try_new_contained_with_budget(
+            key,
+            crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+            parts,
+            &mut budget,
+            &Default::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, SemanticArtifactBuildError::Invalid(ref error) if error.procedure_id() == Some(ProcedureId::new(3)) && error.kind() == SemanticIrErrorKind::OutOfBounds)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#16193: a guarded child re-admitted its resident base")]
+    fn guarded_child_shares_resident_base_until_last_holder() {
+        let (key, parts) = observing_fixture();
+        let root = Arc::new(
+            SemanticArtifact::try_new(
+                key,
+                crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+                vec![parts],
+            )
+            .unwrap(),
+        );
+        let base = root.work();
+        assert!(base.nested_entries > 0);
+        for root_first in [true, false] {
+            let mut limits = SemanticWork::uniform(usize::MAX);
+            limits.nested_entries = base.nested_entries + 1;
+            let mut budget = SemanticBudget::new(limits).unwrap();
+            budget.charge_complete_artifact(&root).unwrap();
+            let replay_start = budget.replay_snapshot();
+            let mut child = SemanticArtifact::try_new_over_shared_base(
+                &root,
+                std::iter::empty(),
+                &mut budget,
+                &Default::default(),
+            )
+            .unwrap();
+            child.include_candidate_census(SemanticWork {
+                nested_entries: 1,
+                ..SemanticWork::default()
+            });
+            let child = Arc::new(child);
+            budget.charge_complete_artifact(&child).unwrap();
+            assert_eq!(budget.resident().nested_entries, base.nested_entries + 1);
+            assert_eq!(
+                budget.resident_peak().nested_entries,
+                base.nested_entries + 1
+            );
+            let replay = budget.replay_since(&replay_start);
+            assert_eq!(replay.retained.nested_entries, 1);
+            assert_eq!(replay.resident_peak.nested_entries, 1);
+            let mut warm = SemanticBudget::new(limits).unwrap();
+            warm.charge_complete_artifact(&root).unwrap();
+            warm.replay_product(replay).unwrap();
+            assert_eq!(
+                warm.resident().nested_entries,
+                budget.resident().nested_entries
+            );
+            let memo_owner = Arc::new(());
+            let admission = budget.memo_admission_since(&replay_start, &memo_owner);
+            let mut memo = SemanticBudget::new(limits).unwrap();
+            memo.charge_complete_artifact(&root).unwrap();
+            memo.admit_memo_hit(&admission).unwrap();
+            assert_eq!(
+                memo.resident().nested_entries,
+                budget.resident().nested_entries
+            );
+            if root_first {
+                budget.release_artifact_allocation(&root);
+                assert_eq!(budget.resident().nested_entries, base.nested_entries + 1);
+                budget.release_artifact_allocation(&child);
+            } else {
+                budget.release_artifact_allocation(&child);
+                assert_eq!(budget.resident().nested_entries, base.nested_entries);
+                budget.release_artifact_allocation(&root);
+            }
+            assert_eq!(budget.resident(), SemanticWork::default());
+        }
+        let mut parent = SemanticBudget::producer();
+        parent.charge_complete_artifact(&root).unwrap();
+        let mut independent = SemanticBudget::new_child(parent.limits(), &parent.scope_snapshot());
+        independent.admit_held_artifact(&root).unwrap();
+        assert_eq!(independent.resident(), SemanticWork::default());
+        let mut child_ledger = SemanticBudget::new_root_child(&parent);
+        let mut artifact = SemanticArtifact::try_new_over_shared_base(
+            &root,
+            std::iter::empty(),
+            &mut child_ledger,
+            &Default::default(),
+        )
+        .unwrap();
+        artifact.include_candidate_census(SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        });
+        let artifact = Arc::new(artifact);
+        child_ledger.charge_complete_artifact(&artifact).unwrap();
+        parent
+            .apply_child_charge(SemanticWork::default(), child_ledger.into_child_charge())
+            .unwrap();
+        assert_eq!(parent.resident().nested_entries, base.nested_entries + 1);
+        parent.release_artifact_allocation(&root);
+        parent.release_artifact_allocation(&artifact);
+        assert_eq!(parent.resident(), SemanticWork::default());
+        let mut limits = SemanticWork::uniform(usize::MAX);
+        limits.nested_entries = base.nested_entries + 1;
+        let mut parent = SemanticBudget::new(limits).unwrap();
+        parent.charge_complete_artifact(&root).unwrap();
+        let mut carved =
+            SemanticBudget::new_carved_child(parent.remaining(), &parent.scope_snapshot());
+        let before = carved.replay_snapshot();
+        let mut artifact = SemanticArtifact::try_new_over_shared_base(
+            &root,
+            std::iter::empty(),
+            &mut carved,
+            &Default::default(),
+        )
+        .unwrap();
+        artifact.include_candidate_census(SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        });
+        let artifact = Arc::new(artifact);
+        carved.charge_complete_artifact(&artifact).unwrap();
+        let replay = carved.replay_since(&before);
+        assert_eq!(
+            replay.retained,
+            SemanticWork {
+                nested_entries: 1,
+                ..SemanticWork::default()
+            }
+        );
+        let mut replay_parent = parent.clone();
+        replay_parent.replay_product(replay).unwrap();
+        assert_eq!(
+            replay_parent.resident().nested_entries,
+            base.nested_entries + 1
+        );
+        parent
+            .apply_child_charge(SemanticWork::default(), carved.into_child_charge())
+            .unwrap();
+        assert_eq!(parent.resident().nested_entries, base.nested_entries + 1);
+        {
+            let mut parent = SemanticBudget::new(limits).unwrap();
+            parent.charge_complete_artifact(&root).unwrap();
+            let mut child =
+                SemanticBudget::new_carved_child(parent.remaining(), &parent.scope_snapshot());
+            let mut grandchild =
+                SemanticBudget::new_carved_child(child.remaining(), &child.scope_snapshot());
+            let mut guarded = SemanticArtifact::try_new_over_shared_base(
+                &root,
+                std::iter::empty(),
+                &mut grandchild,
+                &Default::default(),
+            )
+            .unwrap();
+            guarded.include_candidate_census(SemanticWork {
+                nested_entries: 1,
+                ..SemanticWork::default()
+            });
+            let guarded = Arc::new(guarded);
+            grandchild.charge_complete_artifact(&guarded).unwrap();
+            child
+                .apply_child_charge(SemanticWork::default(), grandchild.into_child_charge())
+                .unwrap();
+            assert_eq!(child.resident().nested_entries, 1);
+            parent.release_artifact_allocation(&root);
+            parent
+                .apply_child_charge(SemanticWork::default(), child.into_child_charge())
+                .unwrap();
+            assert_eq!(parent.resident(), guarded.work());
+        }
+        {
+            let (key, parts) = observing_fixture();
+            let root = Arc::new(
+                SemanticArtifact::try_new(
+                    key,
+                    crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+                    vec![parts],
+                )
+                .unwrap(),
+            );
+            let mut parent = SemanticBudget::new(limits).unwrap();
+            parent.charge_complete_artifact(&root).unwrap();
+            let mut carved =
+                SemanticBudget::new_carved_child(parent.remaining(), &parent.scope_snapshot());
+            let artifact = Arc::new(
+                SemanticArtifact::try_new_over_shared_base(
+                    &root,
+                    std::iter::empty(),
+                    &mut carved,
+                    &Default::default(),
+                )
+                .unwrap(),
+            );
+            carved.charge_complete_artifact(&artifact).unwrap();
+            drop(root);
+            parent
+                .apply_child_charge(SemanticWork::default(), carved.into_child_charge())
+                .unwrap();
+            assert_eq!(parent.resident(), artifact.work());
+        }
+        let mut budget = SemanticBudget::producer();
+        budget.charge_complete_artifact(&root).unwrap();
+        let child = Arc::new(
+            SemanticArtifact::try_new_over_shared_base(
+                &root,
+                std::iter::empty(),
+                &mut budget,
+                &Default::default(),
+            )
+            .unwrap(),
+        );
+        budget.charge_complete_artifact(&child).unwrap();
+        drop(root);
+        assert_eq!(budget.resident(), child.work());
+        drop(child);
+        assert_eq!(budget.resident(), SemanticWork::default());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16193: an ownership projection re-admitted its resident base"
+    )]
+    fn projection_and_independent_bases_charge_distinct_components() {
+        let (key, parts) = observing_fixture();
+        let root = Arc::new(
+            SemanticArtifact::try_new(
+                key.clone(),
+                crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+                vec![parts.clone()],
+            )
+            .unwrap(),
+        );
+        let independent = Arc::new(
+            SemanticArtifact::try_new(
+                key,
+                crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+                vec![parts.clone()],
+            )
+            .unwrap(),
+        );
+        let mut budget = SemanticBudget::producer();
+        budget.charge_complete_artifact(&root).unwrap();
+        let view = Arc::new(
+            SemanticArtifact::try_lexical_ownership_projection(
+                root.clone(),
+                parts,
+                &mut budget,
+                &Default::default(),
+            )
+            .unwrap(),
+        );
+        budget.charge_complete_artifact(&view).unwrap();
+        assert_eq!(budget.resident(), view.work());
+        budget.charge_complete_artifact(&independent).unwrap();
+        assert_eq!(
+            budget.resident(),
+            view.work().conservative_add(independent.work())
+        );
+        budget.release_artifact_allocation(&root);
+        budget.release_artifact_allocation(&view);
+        assert_eq!(budget.resident(), independent.work());
+        budget.release_artifact_allocation(&independent);
+        assert_eq!(budget.resident(), SemanticWork::default());
+    }
+
+    #[test]
+    fn carved_child_shared_cap_excludes_its_inherited_census() {
+        let (key, parts) = observing_fixture();
+        let mut root = SemanticArtifact::try_new(
+            key,
+            crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+            vec![parts],
+        )
+        .unwrap();
+        root.include_candidate_census(SemanticWork {
+            captures: 5,
+            ..SemanticWork::default()
+        });
+        let root = Arc::new(root);
+        let mut parent = SemanticBudget::producer().with_shared_summary_expansion_limit(6);
+        parent.charge_complete_artifact(&root).unwrap();
+        let mut child =
+            SemanticBudget::new_carved_child(parent.remaining(), &parent.scope_snapshot());
+        child
+            .admit(SemanticWork {
+                captures: 1,
+                ..SemanticWork::default()
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn carved_child_limit_saturates_each_lane_independently() {
+        let (key, parts) = observing_fixture();
+        let root = Arc::new(
+            SemanticArtifact::try_new(
+                key,
+                crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+                vec![parts],
+            )
+            .unwrap(),
+        );
+        assert!(root.work().events > 0 && root.work().nested_entries > 0);
+        let mut limits = SemanticWork::uniform(usize::MAX);
+        limits.nested_entries = root.work().nested_entries + 1;
+        let mut parent = SemanticBudget::new(limits).unwrap();
+        parent.charge_complete_artifact(&root).unwrap();
+        let mut remaining = parent.remaining();
+        remaining.events = usize::MAX;
+        let child = SemanticBudget::new_carved_child(remaining, &parent.scope_snapshot());
+        assert_eq!(child.limits().events, usize::MAX);
+        assert_eq!(child.limits().nested_entries, remaining.nested_entries);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16193: a readmitted base was counted twice by memo replay"
+    )]
+    fn memo_replay_checks_inherited_base_with_scratch() {
+        let (key, parts) = observing_fixture();
+        let root = Arc::new(
+            SemanticArtifact::try_new(
+                key,
+                crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+                vec![parts],
+            )
+            .unwrap(),
+        );
+        let mut fill = SemanticBudget::producer();
+        fill.charge_complete_artifact(&root).unwrap();
+        let before = fill.replay_snapshot();
+        let scratch = SemanticWork {
+            nested_entries: 2,
+            ..SemanticWork::default()
+        };
+        fill.admit(scratch).unwrap();
+        let mut child = SemanticArtifact::try_new_over_shared_base(
+            &root,
+            std::iter::empty(),
+            &mut fill,
+            &Default::default(),
+        )
+        .unwrap();
+        child.include_candidate_census(SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        });
+        let child = Arc::new(child);
+        fill.charge_complete_artifact(&child).unwrap();
+        fill.release_admission(scratch);
+        let admission = fill.memo_admission_since(&before, &Arc::new(()));
+
+        let mut limits = SemanticWork::uniform(usize::MAX);
+        limits.nested_entries = root.work().nested_entries + 1;
+        let mut replay = SemanticBudget::new(limits).unwrap();
+        assert!(replay.admit_memo_hit(&admission).is_err());
+        assert_eq!(replay.refusal_count(), 0);
+        assert_eq!(replay.resident(), SemanticWork::default());
+        let mut warm_limits = limits;
+        warm_limits.nested_entries += 2;
+        let mut warm = SemanticBudget::new(warm_limits).unwrap();
+        warm.charge_complete_artifact(&root).unwrap();
+        warm.admit_memo_hit(&admission).unwrap();
+        assert_eq!(warm.resident(), child.work());
+        let mut cold = SemanticBudget::new(limits).unwrap();
+        cold.charge_complete_artifact(&root).unwrap();
+        assert!(cold.admit(scratch).is_err());
+        assert_eq!(cold.refusal_count(), 1);
+
+        // A carved child borrows the parent's base without charging it, but
+        // its memo must still check that base when replayed in a fresh ledger.
+        let mut parent = SemanticBudget::producer();
+        parent.charge_complete_artifact(&root).unwrap();
+        let mut carved =
+            SemanticBudget::new_carved_child(parent.remaining(), &parent.scope_snapshot());
+        let before_touch = carved.replay_snapshot();
+        carved.admit_held_artifact(&root).unwrap();
+        carved.admit(scratch).unwrap();
+        carved.release_admission(scratch);
+        let touch_receipt = carved.memo_admission_since(&before_touch, &Arc::new(()));
+        let mut replay = SemanticBudget::new(limits).unwrap();
+        assert!(replay.admit_memo_hit(&touch_receipt).is_err());
+        assert_eq!(replay.refusal_count(), 0);
+        let before = carved.replay_snapshot();
+        carved.admit(scratch).unwrap();
+        let mut guarded = SemanticArtifact::try_new_over_shared_base(
+            &root,
+            std::iter::empty(),
+            &mut carved,
+            &Default::default(),
+        )
+        .unwrap();
+        guarded.include_candidate_census(SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        });
+        let guarded = Arc::new(guarded);
+        carved.charge_complete_artifact(&guarded).unwrap();
+        carved.release_admission(scratch);
+        let receipt = carved.memo_admission_since(&before, &Arc::new(()));
+        let mut replay = SemanticBudget::new(limits).unwrap();
+        assert!(replay.admit_memo_hit(&receipt).is_err());
+        assert_eq!(replay.refusal_count(), 0);
+
+        // A child that dies before capture still contributed the inherited
+        // base to the fill's peak; the receipt must remember that dependency.
+        let mut fill = SemanticBudget::producer();
+        fill.charge_complete_artifact(&root).unwrap();
+        let before = fill.replay_snapshot();
+        fill.admit(scratch).unwrap();
+        let mut transient = SemanticArtifact::try_new_over_shared_base(
+            &root,
+            std::iter::empty(),
+            &mut fill,
+            &Default::default(),
+        )
+        .unwrap();
+        transient.include_candidate_census(SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        });
+        let transient = Arc::new(transient);
+        fill.charge_complete_artifact(&transient).unwrap();
+        drop(transient);
+        fill.release_admission(scratch);
+        let admission = fill.memo_admission_since(&before, &Arc::new(()));
+        let mut replay = SemanticBudget::new(limits).unwrap();
+        assert!(replay.admit_memo_hit(&admission).is_err());
+        assert_eq!(replay.refusal_count(), 0);
+        assert_eq!(replay.resident(), SemanticWork::default());
+        let mut warm = SemanticBudget::new(warm_limits).unwrap();
+        warm.charge_complete_artifact(&root).unwrap();
+        warm.admit_memo_hit(&admission).unwrap();
+        assert_eq!(warm.resident(), root.work());
+
+        // A memo replay inside another fill must relay the transient base
+        // dependency even though it retains no child artifact.
+        let mut enclosing = SemanticBudget::producer();
+        enclosing.charge_complete_artifact(&root).unwrap();
+        let outer = enclosing.replay_snapshot();
+        enclosing.admit_memo_hit(&admission).unwrap();
+        let outer_admission = enclosing.memo_admission_since(&outer, &Arc::new(()));
+        let mut replay = SemanticBudget::new(limits).unwrap();
+        assert!(replay.admit_memo_hit(&outer_admission).is_err());
+        assert_eq!(replay.refusal_count(), 0);
+
+        // A child ledger can release the temporary artifact before either
+        // kind of handoff to the enclosing fill.
+        for absorb in [false, true] {
+            let mut enclosing = SemanticBudget::producer();
+            enclosing.charge_complete_artifact(&root).unwrap();
+            let outer = enclosing.replay_snapshot();
+            let mut child_ledger = if absorb {
+                SemanticBudget::new_root_child(&enclosing)
+            } else {
+                SemanticBudget::new_carved_child(enclosing.remaining(), &enclosing.scope_snapshot())
+            };
+            child_ledger.admit(scratch).unwrap();
+            let mut temporary = SemanticArtifact::try_new_over_shared_base(
+                &root,
+                std::iter::empty(),
+                &mut child_ledger,
+                &Default::default(),
+            )
+            .unwrap();
+            temporary.include_candidate_census(SemanticWork {
+                nested_entries: 1,
+                ..SemanticWork::default()
+            });
+            let temporary = Arc::new(temporary);
+            child_ledger.charge_complete_artifact(&temporary).unwrap();
+            drop(temporary);
+            child_ledger.release_admission(scratch);
+            if absorb {
+                enclosing.absorb_root_work(child_ledger);
+            } else {
+                enclosing
+                    .apply_child_charge(SemanticWork::default(), child_ledger.into_child_charge())
+                    .unwrap();
+            }
+            let receipt = enclosing.memo_admission_since(&outer, &Arc::new(()));
+            let mut replay = SemanticBudget::new(limits).unwrap();
+            assert!(replay.admit_memo_hit(&receipt).is_err(), "absorb={absorb}");
+            assert_eq!(replay.refusal_count(), 0);
+        }
+
+        // A touched root and its child may both expire before capture. Their
+        // common base must be counted once, even though both paths saw it.
+        let (key, parts) = observing_fixture();
+        let root = Arc::new(
+            SemanticArtifact::try_new(
+                key,
+                crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+                vec![parts],
+            )
+            .unwrap(),
+        );
+        let mut fill = SemanticBudget::producer();
+        fill.charge_complete_artifact(&root).unwrap();
+        let before = fill.replay_snapshot();
+        fill.admit_held_artifact(&root).unwrap();
+        fill.admit(scratch).unwrap();
+        let mut child = SemanticArtifact::try_new_over_shared_base(
+            &root,
+            std::iter::empty(),
+            &mut fill,
+            &Default::default(),
+        )
+        .unwrap();
+        child.include_candidate_census(SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        });
+        let child = Arc::new(child);
+        fill.charge_complete_artifact(&child).unwrap();
+        let required = root.work().nested_entries + 3;
+        drop(child);
+        drop(root);
+        fill.release_admission(scratch);
+        let admission = fill.memo_admission_since(&before, &Arc::new(()));
+        let mut limits = SemanticWork::uniform(usize::MAX);
+        limits.nested_entries = required;
+        let mut replay = SemanticBudget::new(limits).unwrap();
+        replay.admit_memo_hit(&admission).unwrap();
+        assert_eq!(replay.resident(), SemanticWork::default());
+        assert_eq!(replay.refusal_count(), 0);
+
+        // An initially inherited base that is released and admitted again is
+        // already included in the transient peak, including when a later child
+        // shares it. Replaying must not charge the base twice.
+        let (key, parts) = observing_fixture();
+        let root = Arc::new(
+            SemanticArtifact::try_new(
+                key,
+                crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+                vec![parts],
+            )
+            .unwrap(),
+        );
+        let mut fill = SemanticBudget::producer();
+        fill.charge_complete_artifact(&root).unwrap();
+        let before = fill.replay_snapshot();
+        fill.release_artifact_allocation(&root);
+        fill.charge_complete_artifact(&root).unwrap();
+        fill.admit(scratch).unwrap();
+        let mut child = SemanticArtifact::try_new_over_shared_base(
+            &root,
+            std::iter::empty(),
+            &mut fill,
+            &Default::default(),
+        )
+        .unwrap();
+        child.include_candidate_census(SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        });
+        let child = Arc::new(child);
+        fill.charge_complete_artifact(&child).unwrap();
+        let required = root.work().nested_entries + 3;
+        fill.release_artifact_allocation(&child);
+        fill.release_artifact_allocation(&root);
+        fill.release_admission(scratch);
+        let admission = fill.memo_admission_since(&before, &Arc::new(()));
+        let mut limits = SemanticWork::uniform(usize::MAX);
+        limits.nested_entries = required;
+        let mut replay = SemanticBudget::new(limits).unwrap();
+        replay.admit_memo_hit(&admission).unwrap();
+        assert_eq!(replay.refusal_count(), 0);
+    }
+
+    #[test]
+    fn observer_sees_validated_parts_and_normalized_builtins() {
+        let (key, parts) = observing_fixture();
+        // Origin/master 84e5a66ff6c reservation for this fixture on 64-bit hosts.
+        // std's Mutex and Once are futex words where std has futexes, but a
+        // lazily boxed pthread mutex and a queue pointer elsewhere, including
+        // macOS. SemanticArtifact is then 16 bytes larger, and its conservative
+        // allocation size rounds up 8 bytes further.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let futex_sync = cfg!(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "dragonfly",
+                windows
+            ));
+            let index_bytes = if futex_sync { 3_424 } else { 3_432 };
+            assert_eq!(
+                SemanticArtifact::validation_memory_bounds(&key, std::slice::from_ref(&parts)),
+                (10_748, index_bytes)
+            );
+        }
+        let capabilities = crate::analyzer::semantic::tree_sitter_adapter_capabilities().build();
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let mut budget = SemanticBudget::producer();
+        let (artifact, observed) = SemanticArtifact::try_new_with_budget_observing(
+            key.clone(),
+            capabilities.clone(),
+            vec![parts.clone()],
+            &mut budget,
+            &cancellation,
+            |parts| {
+                assert_eq!(parts.len(), 1);
+                assert_eq!(parts[0].id, ProcedureId::new(0));
+                assert!(parts[0].go_predeclared_builtin_assumptions.is_empty());
+                parts[0].id
+            },
+        )
+        .unwrap();
+        assert_eq!(observed, ProcedureId::new(0));
+        assert_eq!(
+            artifact.go_predeclared_builtin_assumptions(),
+            &[GoPredeclaredBuiltin::Append, GoPredeclaredBuiltin::Len]
+        );
+        let mut old_budget = SemanticBudget::producer();
+        let old = SemanticArtifact::try_new_with_budget(
+            key,
+            capabilities,
+            vec![parts],
+            &mut old_budget,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(artifact.materialization_id(), old.materialization_id());
+        assert_eq!(budget.used(), old_budget.used());
+        assert_eq!(budget.performed(), old_budget.performed());
+        assert_eq!(budget.resident_peak(), old_budget.resident_peak());
+        assert_eq!(budget.root_work_peak(), old_budget.root_work_peak());
+    }
+
+    #[test]
+    fn observer_is_not_called_when_admission_or_validation_fails() {
+        let (key, parts) = observing_fixture();
+        let capabilities = crate::analyzer::semantic::tree_sitter_adapter_capabilities().build();
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let mut budget = SemanticBudget::uniform(1).unwrap();
+        let before = budget.used();
+        let result = SemanticArtifact::try_new_with_budget_observing(
+            key.clone(),
+            capabilities.clone(),
+            vec![parts.clone()],
+            &mut budget,
+            &cancellation,
+            |_| panic!("observer ran after failed admission"),
+        );
+        assert!(matches!(
+            result,
+            Err(SemanticArtifactBuildError::ExceededBudget(_))
+        ));
+        assert_eq!(budget.used(), before);
+
+        let mut invalid_parts = parts.clone();
+        invalid_parts.id = ProcedureId::new(99);
+        let mut tiny = SemanticBudget::uniform(1).unwrap();
+        let ordinary = SemanticArtifact::try_new_with_budget(
+            key.clone(),
+            capabilities.clone(),
+            vec![invalid_parts],
+            &mut tiny,
+            &cancellation,
+        );
+        assert!(matches!(
+            ordinary,
+            Err(SemanticArtifactBuildError::ExceededBudget(_))
+        ));
+
+        let mut budget = SemanticBudget::producer();
+        let before = budget.used();
+        let result = SemanticArtifact::try_new_with_budget_observing(
+            key.clone(),
+            Default::default(),
+            vec![parts.clone()],
+            &mut budget,
+            &cancellation,
+            |_| panic!("observer ran after failed validation"),
+        );
+        assert!(matches!(
+            result,
+            Err(SemanticArtifactBuildError::Invalid(_))
+        ));
+        assert_eq!(budget.used(), before);
+
+        cancellation.cancel();
+        let result = SemanticArtifact::try_new_with_budget_observing(
+            key,
+            capabilities,
+            vec![parts],
+            &mut budget,
+            &cancellation,
+            |_| panic!("observer ran after cancellation"),
+        );
+        assert!(matches!(result, Err(SemanticArtifactBuildError::Cancelled)));
+        assert_eq!(budget.used(), before);
+    }
+
+    #[test]
+    fn staged_observation_is_dropped_on_cancellation_and_freeze_error() {
+        struct DropFlag<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for DropFlag<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let (key, parts) = observing_fixture();
+        let capabilities = crate::analyzer::semantic::tree_sitter_adapter_capabilities().build();
+        let dropped = std::cell::Cell::new(false);
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let mut budget = SemanticBudget::producer();
+        let before = budget.used();
+        let result = SemanticArtifact::try_new_with_budget_observing(
+            key.clone(),
+            capabilities.clone(),
+            vec![parts.clone()],
+            &mut budget,
+            &cancellation,
+            |_| {
+                cancellation.cancel();
+                DropFlag(&dropped)
+            },
+        );
+        assert!(matches!(result, Err(SemanticArtifactBuildError::Cancelled)));
+        assert!(dropped.get());
+        assert_eq!(budget.used(), before);
+
+        dropped.set(false);
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let result = SemanticArtifact::try_new_with_budget_observing(
+            key,
+            capabilities,
+            vec![parts],
+            &mut budget,
+            &cancellation,
+            |_| {
+                FAIL_CONTROL_FLOW_FREEZE_FOR_TEST.with(|fail| fail.set(true));
+                DropFlag(&dropped)
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(SemanticArtifactBuildError::IndexOverflow(_))
+        ));
+        assert!(dropped.get());
+        assert_eq!(budget.used(), before);
+    }
 
     #[test]
     fn base_only_materialization_identity_pin() {

@@ -145,15 +145,15 @@ use crate::analyzer::semantic::WeakUpdateReason;
 
 use crate::analyzer::semantic::assignment_transfer;
 
-use crate::analyzer::semantic_model::CompiledProcedureSummary;
+use brokk_bifrost_semantic_api::analyzer::semantic_model::CompiledProcedureSummary;
 
-use crate::analyzer::semantic_model::CompiledSummaryEffect;
+use brokk_bifrost_semantic_api::analyzer::semantic_model::CompiledSummaryEffect;
 
-use crate::analyzer::semantic_model::CompiledSummaryExitKind;
+use brokk_bifrost_semantic_api::analyzer::semantic_model::CompiledSummaryExitKind;
 
-use crate::analyzer::semantic_model::CompiledSummaryInput;
+use brokk_bifrost_semantic_api::analyzer::semantic_model::CompiledSummaryInput;
 
-use crate::analyzer::semantic_model::CompiledSummaryOutput;
+use brokk_bifrost_semantic_api::analyzer::semantic_model::CompiledSummaryOutput;
 
 use brokk_bifrost_core::hash::HashMap;
 
@@ -822,24 +822,6 @@ fn cyclic_regions(
         region_by_point: region_by_point.into_boxed_slice(),
         back_edge_evidence: back_edge_evidence.into_boxed_slice(),
     }))
-}
-
-/// Whether a closure publishes this allocation outside its own activation.
-///
-/// A captured allocation is reachable from another procedure's activation, and
-/// this procedure's loop and recursion evidence says nothing about how many
-/// times that activation ran the site. The same rule already makes a
-/// [`AccessPathRoot::CaptureSlot`] root a summary object; applying it to the
-/// allocation the capture names keeps the two answers consistent.
-#[doc(hidden)]
-pub fn allocation_is_captured(
-    procedure: &ProcedureHandle,
-    allocation: crate::analyzer::semantic::AllocationId,
-    result: crate::analyzer::semantic::ValueId,
-    staged: &mut WorkStager,
-    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
-) -> Result<bool, Interruption> {
-    allocation_site_is_captured(procedure, Some(allocation), result, staged, cancellation)
 }
 
 // Weak ledger receipts follow the actual consumer lifetime, including early
@@ -1959,7 +1941,7 @@ fn first_call_name(
             match selection.receiver_place.as_ref()? {
                 crate::analyzer::semantic::SemanticPlace::MemoryLocation(location) => {
                     let kind = &semantics.memory_location(*location)?.kind;
-                    names.iter().copied().find(|name| kind.uses_value(*name))
+                    kind.used_values().find(|value| names.contains(value))
                 }
                 crate::analyzer::semantic::SemanticPlace::LocalBinding(expected) => {
                     names.iter().copied().find(|name| {
@@ -2057,7 +2039,8 @@ pub fn exact_addressed_pointer_root(
     addressed_place_root(procedure, place)
 }
 
-pub(super) fn effect_names_any(
+#[doc(hidden)]
+pub fn effect_names_any(
     semantics: &crate::analyzer::semantic::ProcedureSemantics,
     effect: &SemanticEffect,
     names: &HashSet<crate::analyzer::semantic::ValueId>,
@@ -2080,7 +2063,10 @@ pub(super) fn effect_names_any(
                 || semantics
                     .memory_location(*location)
                     .is_some_and(|location| {
-                        names.iter().any(|value| location.kind.uses_value(*value))
+                        location
+                            .kind
+                            .used_values()
+                            .any(|value| names.contains(&value))
                     })
         }
         SemanticEffect::MemoryStore {
@@ -2090,7 +2076,10 @@ pub(super) fn effect_names_any(
                 || semantics
                     .memory_location(*location)
                     .is_some_and(|location| {
-                        names.iter().any(|value| location.kind.uses_value(*value))
+                        location
+                            .kind
+                            .used_values()
+                            .any(|value| names.contains(&value))
                     })
         }
         SemanticEffect::CallableCreation {
@@ -2104,18 +2093,21 @@ pub(super) fn effect_names_any(
                     .bound_receiver
                     .is_some_and(|receiver| names.contains(&receiver))
         }
-        SemanticEffect::CaptureBind { capture } => semantics
-            .captures()
-            .iter()
-            .find(|row| row.id == *capture)
-            .is_some_and(|capture| match capture.captured {
-                CaptureSource::Value(value) => names.contains(&value),
-                CaptureSource::Location(location) => {
-                    semantics.memory_location(location).is_some_and(|location| {
-                        names.iter().any(|value| location.kind.uses_value(*value))
-                    })
-                }
-            }),
+        SemanticEffect::CaptureBind { capture } => {
+            semantics
+                .capture(*capture)
+                .is_some_and(|capture| match capture.captured {
+                    CaptureSource::Value(value) => names.contains(&value),
+                    CaptureSource::Location(location) => {
+                        semantics.memory_location(location).is_some_and(|location| {
+                            location
+                                .kind
+                                .used_values()
+                                .any(|value| names.contains(&value))
+                        })
+                    }
+                })
+        }
         SemanticEffect::Invoke { call_site }
         | SemanticEffect::CallContinuation { call_site, .. } => semantics
             .call_site(*call_site)
@@ -2163,21 +2155,29 @@ pub fn publication_gap_affects_names(
         SemanticGapSubject::CleanupOwners(segment) => names
             .iter()
             .any(|value| semantics.cleanup_chains().contains_owner(segment, *value)),
-        SemanticGapSubject::MemoryLocation(location) => semantics
-            .memory_location(location)
-            .is_some_and(|location| names.iter().any(|value| location.kind.uses_value(*value))),
-        SemanticGapSubject::Capture(capture) => semantics
-            .captures()
-            .iter()
-            .find(|row| row.id == capture)
-            .is_some_and(|capture| match capture.captured {
-                CaptureSource::Value(value) => names.contains(&value),
-                CaptureSource::Location(location) => {
-                    semantics.memory_location(location).is_some_and(|location| {
-                        names.iter().any(|value| location.kind.uses_value(*value))
-                    })
-                }
-            }),
+        SemanticGapSubject::MemoryLocation(location) => {
+            semantics.memory_location(location).is_some_and(|location| {
+                location
+                    .kind
+                    .used_values()
+                    .any(|value| names.contains(&value))
+            })
+        }
+        SemanticGapSubject::Capture(capture) => {
+            semantics
+                .capture(capture)
+                .is_some_and(|capture| match capture.captured {
+                    CaptureSource::Value(value) => names.contains(&value),
+                    CaptureSource::Location(location) => {
+                        semantics.memory_location(location).is_some_and(|location| {
+                            location
+                                .kind
+                                .used_values()
+                                .any(|value| names.contains(&value))
+                        })
+                    }
+                })
+        }
         SemanticGapSubject::CallSite(call_site)
         | SemanticGapSubject::CallContinuation { call_site, .. } => semantics
             .call_site(call_site)
@@ -2226,6 +2226,16 @@ pub fn mapped_formals_for_actual(
     bindings: &crate::analyzer::semantic::CallBindings,
     actual: crate::analyzer::semantic::ValueId,
 ) -> Vec<ProcedurePortHandle> {
+    let Some(value) = bindings.call().procedure().value_handle(actual) else {
+        return Vec::new();
+    };
+    if bindings
+        .port_step(crate::analyzer::semantic::CallBindingPort::Actual(&value))
+        .incomplete
+        .is_some()
+    {
+        return Vec::new();
+    }
     let mut formals = Vec::new();
     for binding in bindings.bindings() {
         match binding {

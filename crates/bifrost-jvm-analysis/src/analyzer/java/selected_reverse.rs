@@ -13,7 +13,7 @@ use brokk_bifrost_analysis::analyzer::structural::reference_edges::{
 use brokk_bifrost_analysis::analyzer::structural::selected_inverse::{
     LazySelectedInverse, SelectedInverseAdapter, SelectedInverseFailure,
 };
-use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{LanguageAdapter, TreeSitterAnalyzer};
+use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzerCore;
 use brokk_bifrost_core::analyzer::common::language_for_target;
 
 pub(crate) fn jvm_target_analyzer<'a>(
@@ -32,7 +32,7 @@ pub(crate) fn jvm_target_analyzer<'a>(
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::nominal_reverse::NominalReverseCandidateOutcome;
 
@@ -207,10 +207,10 @@ fn java_selected_inverse_detailed_for_snapshots(
     }
 }
 
-fn java_selected_inverse_for_inner<A: LanguageAdapter>(
+fn java_selected_inverse_for_inner(
     analyzer: &dyn IAnalyzer,
     java: &dyn IAnalyzer,
-    inner: &TreeSitterAnalyzer<A>,
+    inner: &TreeSitterAnalyzerCore,
     target: &CodeUnit,
     cancellation: &CancellationToken,
     snapshots: Option<&brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>,
@@ -238,21 +238,21 @@ fn java_selected_inverse_for_inner<A: LanguageAdapter>(
             "the workspace has no selected Java snapshot".into(),
         ));
     }
-    let operation = match recipe.open(cancellation)? {
-        crate::analyzer::jvm::selected_operation::SelectedJvmOperationOutcome::Ready(operation) => {
+    let operation = match recipe.open_for_test(cancellation)? {
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => {
             *operation
         }
-        crate::analyzer::jvm::selected_operation::SelectedJvmOperationOutcome::Unavailable(
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Unavailable(
             reason,
         ) => {
             return Ok(JavaSelectedReverseOutcome::Unavailable(format!(
                 "{reason:?}"
             )));
         }
-        crate::analyzer::jvm::selected_operation::SelectedJvmOperationOutcome::Stale(reason) => {
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Stale(reason) => {
             return Ok(JavaSelectedReverseOutcome::Stale(format!("{reason:?}")));
         }
-        crate::analyzer::jvm::selected_operation::SelectedJvmOperationOutcome::Cancelled => {
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Cancelled => {
             return Ok(JavaSelectedReverseOutcome::Cancelled);
         }
     };
@@ -481,7 +481,7 @@ fn project_confirmed_references(
 }
 
 fn selected_usage_kind(
-    metadata: brokk_bifrost_analysis::analyzer::resolution::batch::FactReferenceSiteMetadata,
+    metadata: brokk_bifrost_resolution::resolution::batch::FactReferenceSiteMetadata,
 ) -> UsageHitKind {
     if metadata.site_kind() == ResolutionSiteKind::ImportDeclaration {
         UsageHitKind::Import

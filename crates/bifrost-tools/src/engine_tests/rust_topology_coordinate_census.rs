@@ -11,48 +11,45 @@ fn rust_topology_coordinate_census_enforces_each_endpoint_state() {
         .file("src/generated.rs", "generate! { pub struct Generated; }\n")
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
-    let store = workspace.store().unwrap();
-    // The negative INSERT controls need the fixture-authorized writer connection.
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
     let mut conn = store.conn.lock().unwrap();
+    // Each foreign form must exist in real derived data, contain no local
+    // coordinate, and reject the addition of one at the schema boundary.
     let families = [
         (
-            "rust_crate_exports",
-            "target_crate_key",
-            "declaration_blob_id IS NOT NULL OR declaration_site IS NOT NULL",
-            "declaration_blob_id",
+            "rust_resolution_unit_summary_exports_surface",
+            "origin<>'declaration' AND target_unit_key<>(SELECT unit_key FROM resolution_unit_summaries WHERE summary_id=rust_resolution_unit_summary_exports_surface.summary_id)",
+            "declaration_member_ordinal IS NOT NULL OR declaration_site_surface_ordinal IS NOT NULL",
+            "declaration_member_ordinal",
         ),
         (
-            "rust_crate_binding_alternatives",
-            "target_crate_key",
-            "declaration_blob_id IS NOT NULL OR declaration_site IS NOT NULL OR generated_declaration_id IS NOT NULL",
-            "declaration_blob_id",
+            "rust_resolution_unit_summary_binding_alternatives",
+            "target_form='foreign'",
+            "target_member_ordinal IS NOT NULL OR target_site IS NOT NULL OR target_declaration_id IS NOT NULL",
+            "target_member_ordinal",
         ),
         (
-            "rust_crate_binding_blockers",
-            "evidence_crate_key",
-            "evidence_rel_path IS NOT NULL OR evidence_key IS NOT NULL",
-            "evidence_key",
+            "rust_resolution_unit_summary_binding_blockers",
+            "evidence_form='foreign'",
+            "evidence_member_ordinal IS NOT NULL OR evidence_declaration_id IS NOT NULL OR evidence_invocation_occurrence_id IS NOT NULL OR evidence_import_ordinal IS NOT NULL OR evidence_owner_handle IS NOT NULL",
+            "evidence_member_ordinal",
         ),
         (
-            "rust_crate_inherent_impls",
-            "subject_unit_key",
-            "subject_declaration_blob_id IS NOT NULL OR subject_declaration_site IS NOT NULL OR subject_rel_path IS NOT NULL",
-            "subject_declaration_blob_id",
+            "rust_resolution_unit_summary_inherent_impls_surface",
+            "subject_form='foreign'",
+            "subject_member_ordinal IS NOT NULL OR subject_site_surface_ordinal IS NOT NULL",
+            "subject_member_ordinal",
         ),
         (
-            "rust_crate_trait_impls",
-            "subject_declaring_crate_key",
-            "subject_declaration_blob_id IS NOT NULL OR subject_declaration_site IS NOT NULL OR subject_rel_path IS NOT NULL",
-            "subject_declaration_blob_id",
-        ),
-        (
-            "rust_crate_unresolved_trait_impls",
-            "declaring_crate_key",
-            "declaration_blob_id IS NOT NULL OR declaration_site IS NOT NULL OR declaration_rel_path IS NOT NULL",
-            "declaration_blob_id",
+            "rust_resolution_unit_summary_trait_endpoints_surface",
+            "endpoint_state='resolved' AND dependency_ordinal IS NOT NULL",
+            "local_target_member_ordinal IS NOT NULL",
+            "local_target_member_ordinal",
         ),
     ];
-    for (table, endpoint, coordinates, coordinate) in families {
+    for (table, foreign, coordinates, coordinate) in families {
         let count = |predicate: &str| -> i64 {
             conn.query_row(
                 &format!("SELECT count(*) FROM {table} WHERE {predicate}"),
@@ -61,52 +58,19 @@ fn rust_topology_coordinate_census_enforces_each_endpoint_state() {
             )
             .unwrap()
         };
-        assert!(
-            count(&format!("{endpoint}<>owner_crate_key")) > 0,
-            "missing foreign state: {table}"
-        );
-        assert!(
-            count(&format!(
-                "{endpoint}=owner_crate_key AND {coordinate} IS NOT NULL"
-            )) > 0,
-            "missing located own state: {table}"
-        );
+        assert!(count(foreign) > 0, "missing foreign state: {table}");
         assert_eq!(
-            count(&format!("{endpoint}<>owner_crate_key AND ({coordinates})")),
+            count(&format!("({foreign}) AND ({coordinates})")),
             0,
             "foreign coordinates: {table}"
         );
-        let columns = conn
-            .prepare(&format!("PRAGMA table_info({table})"))
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        let columns: Vec<_> = columns
-            .into_iter()
-            .filter(|column| column != "alternative_id")
-            .collect();
-        let projection = columns
-            .iter()
-            .map(|column| {
-                if column == coordinate {
-                    "1".to_owned()
-                } else {
-                    format!("\"{column}\"")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let names = columns
-            .iter()
-            .map(|column| format!("\"{column}\""))
-            .collect::<Vec<_>>()
-            .join(",");
-        // Keep the real derived row and every other column intact. CHECK must
-        // reject the coordinate before duplicate-key constraints are considered.
-        brokk_bifrost_analysis::analyzer::store::sealed_families::fixture_rows(&mut conn, |conn| {
-            let error = conn.execute(&format!("INSERT INTO {table}({names}) SELECT {projection} FROM {table} WHERE {endpoint}<>owner_crate_key LIMIT 1"), []).unwrap_err();
+        brokk_bifrost_store::analyzer::store::sealed_families::fixture_rows(&mut conn, |conn| {
+            let error = conn
+                .execute(
+                    &format!("UPDATE {table} SET {coordinate}=1 WHERE {foreign}"),
+                    [],
+                )
+                .unwrap_err();
             assert_eq!(
                 error.sqlite_error().unwrap().extended_code,
                 rusqlite::ffi::SQLITE_CONSTRAINT_CHECK,
@@ -114,61 +78,34 @@ fn rust_topology_coordinate_census_enforces_each_endpoint_state() {
             );
         });
     }
-    // Exact declaration export collection excludes crate/module root anchors:
-    // they have no declaration site. Exercise this explicit schema-only state
-    // directly. Missing module placements emit owner evidence (without a
-    // source coordinate), not unplaced evidence. Probe unplaced separately:
-    // it describes an own coordinate-bearing kind without a selected member.
-    // Ordinary own declarations, generated alternatives, anchors, owner/local
-    // blockers and mixed trait endpoints below come from the source fixture.
-    for (state, admitted, rejected) in [(
-        "own export anchor",
-        "INSERT INTO rust_crate_exports(topology_id,module_path,namespace,name,origin,visibility,owner_crate_key,target_crate_key,target_module_path,target_name,target_kind)
-         SELECT topology_id,module_path,'type','__schema_anchor','reexport','public',owner_crate_key,owner_crate_key,'crate','crate','module'
-         FROM rust_crate_exports WHERE target_crate_key=owner_crate_key LIMIT 1",
-        "UPDATE rust_crate_exports SET declaration_site=1 WHERE name='__schema_anchor'",
-    ), (
-        "unplaced own blocker",
-        "INSERT INTO rust_crate_binding_blockers(owner_id,namespace,name,reason,boundary,evidence_crate_key,evidence_module_path,evidence_kind,owner_crate_key,evidence_form)
-         SELECT owner_id,namespace,name,reason,boundary,owner_crate_key,evidence_module_path,evidence_kind,owner_crate_key,'unplaced'
-         FROM rust_crate_binding_blockers WHERE evidence_form='local' LIMIT 1",
-        "UPDATE rust_crate_binding_blockers SET evidence_key=1 WHERE rowid=last_insert_rowid()",
-    )] {
-        brokk_bifrost_analysis::analyzer::store::sealed_families::fixture_rows(&mut conn, |conn| {
-            let tx=conn.transaction().unwrap();
-            assert_eq!(tx.execute(admitted, []).unwrap(),1,"missing admitted state: {state}");
-            let error=tx.execute(rejected, []).unwrap_err();
-            assert_eq!(error.sqlite_error().unwrap().extended_code,rusqlite::ffi::SQLITE_CONSTRAINT_CHECK,"wrong rejection for {state}: {error}");
-            tx.rollback().unwrap();
-        });
-    }
-    let blocker_states = conn
-        .prepare("SELECT evidence_form,evidence_kind,reason,evidence_rel_path,count(*) FROM rust_crate_binding_blockers GROUP BY 1,2,3,4 ORDER BY 1,2,3,4")
-        .unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,row.get::<_, Option<String>>(3)?,row.get::<_, i64>(4)?)))
-        .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-    let alternative_states = conn.prepare("SELECT target_form,target_kind,origin,count(*) FROM rust_crate_binding_alternatives GROUP BY 1,2,3 ORDER BY 1,2,3").unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,row.get::<_, i64>(3)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-    let mut missing_states = Vec::new();
     for (table, predicate) in [
-        ("rust_crate_binding_alternatives", "target_form='anchor'"),
         (
-            "rust_crate_binding_alternatives",
+            "rust_resolution_unit_summary_exports_surface",
+            "origin='declaration' AND declaration_member_ordinal IS NOT NULL AND declaration_site_surface_ordinal IS NOT NULL",
+        ),
+        (
+            "rust_resolution_unit_summary_binding_alternatives",
+            "target_form='local_site' AND target_member_ordinal IS NOT NULL AND target_site IS NOT NULL",
+        ),
+        (
+            "rust_resolution_unit_summary_binding_alternatives",
+            "target_form='anchor'",
+        ),
+        (
+            "rust_resolution_unit_summary_binding_alternatives",
             "target_form='local_generated'",
         ),
         (
-            "rust_crate_binding_blockers",
+            "rust_resolution_unit_summary_binding_blockers",
             "evidence_form='owner' AND reason='unplaced_module'",
         ),
         (
-            "rust_crate_unresolved_trait_impls",
-            "reason<>'resolved' AND declaring_crate_key IS NULL AND declaration_blob_id IS NULL AND declaration_site IS NULL AND declaration_rel_path IS NULL",
+            "rust_resolution_unit_summary_inherent_impls_surface",
+            "subject_form='local_site' AND subject_member_ordinal IS NOT NULL AND subject_site_surface_ordinal IS NOT NULL",
         ),
         (
-            "rust_crate_trait_impls",
-            "trait_declaring_crate_key<>owner_crate_key AND subject_declaring_crate_key=owner_crate_key AND trait_declaration_blob_id IS NULL AND trait_declaration_site IS NULL AND trait_rel_path IS NULL AND subject_declaration_blob_id IS NOT NULL",
-        ),
-        (
-            "rust_crate_trait_impls",
-            "trait_declaring_crate_key=owner_crate_key AND subject_declaring_crate_key<>owner_crate_key AND subject_declaration_blob_id IS NULL AND subject_declaration_site IS NULL AND subject_rel_path IS NULL AND trait_declaration_blob_id IS NOT NULL",
+            "rust_resolution_unit_summary_trait_endpoints_surface",
+            "endpoint_state='unresolved' AND target_unit_key IS NULL AND target_identity_id IS NULL AND local_target_member_ordinal IS NULL",
         ),
     ] {
         let count: i64 = conn
@@ -178,14 +115,58 @@ fn rust_topology_coordinate_census_enforces_each_endpoint_state() {
                 |row| row.get(0),
             )
             .unwrap();
-        if count == 0 {
-            missing_states.push((table, predicate));
-        }
+        assert!(count > 0, "missing state {table}: {predicate}");
     }
+    // An unplaced own blocker has evidence but no selected member. It is a
+    // valid schema state even when the fixture's missing module emits owner
+    // evidence instead. A local coordinate must still be rejected.
+    let columns = conn
+        .prepare("PRAGMA table_info(rust_resolution_unit_summary_binding_blockers)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let names = columns
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let projection = columns
+        .iter()
+        .map(|name| match name.as_str() {
+            "evidence_form" => "'unplaced'".to_owned(),
+            "blocker_ordinal" => "blocker_ordinal+1000000000".to_owned(),
+            "evidence_member_ordinal"
+            | "evidence_declaration_id"
+            | "evidence_invocation_occurrence_id"
+            | "evidence_import_ordinal"
+            | "evidence_owner_handle" => "NULL".to_owned(),
+            _ => format!("\"{name}\""),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    brokk_bifrost_store::analyzer::store::sealed_families::fixture_rows(&mut conn, |conn| {
+        let tx = conn.transaction().unwrap();
+        assert_eq!(tx.execute(&format!("INSERT INTO rust_resolution_unit_summary_binding_blockers({names}) SELECT {projection} FROM rust_resolution_unit_summary_binding_blockers WHERE evidence_form='local' LIMIT 1"), []).unwrap(), 1);
+        let error = tx.execute("UPDATE rust_resolution_unit_summary_binding_blockers SET evidence_member_ordinal=1 WHERE evidence_form='unplaced' AND blocker_ordinal>=1000000000", []).unwrap_err();
+        assert_eq!(
+            error.sqlite_error().unwrap().extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+        );
+        tx.rollback().unwrap();
+    });
+    let mixed: (i64, i64) = conn.query_row(
+        "SELECT sum(subject.local_target_member_ordinal IS NOT NULL AND trait.dependency_ordinal IS NOT NULL),
+                sum(subject.dependency_ordinal IS NOT NULL AND trait.local_target_member_ordinal IS NOT NULL)
+         FROM rust_resolution_unit_summary_trait_endpoints_surface subject
+         JOIN rust_resolution_unit_summary_trait_endpoints_surface trait
+           USING(summary_id,member_ordinal,owner_module_path,relation_surface_ordinal)
+         WHERE subject.endpoint_role='subject' AND trait.endpoint_role='trait'",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
     assert!(
-        missing_states.is_empty(),
-        "missing states: {missing_states:?}; blocker states: {blocker_states:?}; alternatives: {alternative_states:?}"
+        mixed.0 > 0 && mixed.1 > 0,
+        "both mixed trait endpoint states: {mixed:?}"
     );
-    let leaked_traits: i64 = conn.query_row("SELECT count(*) FROM rust_crate_trait_impls WHERE trait_declaring_crate_key<>owner_crate_key AND (trait_declaration_blob_id IS NOT NULL OR trait_declaration_site IS NOT NULL OR trait_rel_path IS NOT NULL)", [], |row| row.get(0)).unwrap();
-    assert_eq!(leaked_traits, 0);
 }

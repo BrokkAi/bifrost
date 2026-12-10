@@ -739,6 +739,7 @@ fn round_trip(
             deferred_yields: None,
             conditional_type_refinements: None,
             callable_values: None,
+            macro_effects: None,
         }],
     };
     let source = serde_json::to_vec(&pack).expect("the authored pack is serializable");

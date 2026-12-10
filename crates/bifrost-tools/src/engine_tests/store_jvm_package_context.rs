@@ -1,5 +1,5 @@
 use brokk_bifrost_analysis::analyzer::store::jvm_package_context::*;
-use brokk_bifrost_analysis::analyzer::store::{AnalyzerStore, WorkspaceSnapshotId};
+use brokk_bifrost_analysis::analyzer::store::{ConcreteAnalyzerStore, WorkspaceSnapshotId};
 use rusqlite::{TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "test-support"))]
@@ -9,7 +9,7 @@ pub mod tests {
     #[cfg(test)]
     use brokk_bifrost_analysis::analyzer::Language;
 
-    use brokk_bifrost_analysis::analyzer::store::{
+    use brokk_bifrost_store::analyzer::store::{
         WorkspaceConfigurationInput, WorkspaceFileRow, WorkspaceId,
     };
 
@@ -41,7 +41,7 @@ pub mod tests {
 
     #[doc(hidden)]
     pub fn snapshot(
-        store: &AnalyzerStore,
+        store: &ConcreteAnalyzerStore,
         language: &str,
         sources: &[(&str, &str)],
         configurations: &[(&str, &str)],
@@ -87,7 +87,10 @@ pub mod tests {
     }
 
     #[doc(hidden)]
-    pub fn members(store: &AnalyzerStore, context_id: i64) -> Vec<(String, String, String)> {
+    pub fn members(
+        store: &ConcreteAnalyzerStore,
+        context_id: i64,
+    ) -> Vec<(String, String, String)> {
         store.conn.execute(move |connection| {
             connection.prepare("SELECT rel_path,pom_path,role FROM jvm_selected_source_root_files WHERE context_id=?1 ORDER BY rel_path,pom_path,role")
                 .unwrap().query_map([context_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))
@@ -96,7 +99,7 @@ pub mod tests {
     }
 
     #[cfg(test)]
-    fn gap_codes(store: &AnalyzerStore, context_id: i64) -> Vec<String> {
+    fn gap_codes(store: &ConcreteAnalyzerStore, context_id: i64) -> Vec<String> {
         store.conn.execute(move |connection| {
             connection
                 .prepare(
@@ -122,7 +125,7 @@ pub mod tests {
         const JAVA_CALLER: &str = "src/main/java/JdbcCall.java";
         const JAVA_TARGET: &str = "src/main/java/java/sql/Statement.java";
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let java_snapshot = snapshot(
             &store,
             "java",
@@ -169,7 +172,7 @@ pub mod tests {
                 let access = |context, caller, caller_path: &str, target| {
                     connection
                         .query_row(
-                            brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::SOURCE_ACCESS,
+                            brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::SOURCE_ACCESS,
                             rusqlite::params![context, caller, caller_path, target, JAVA_TARGET],
                             |row| row.get::<_, String>(0),
                         )
@@ -231,7 +234,7 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn selected_jvm_roots_keep_path_identity_and_direct_dependency_uncertainty() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let selected = snapshot(
             &store,
             "java",
@@ -289,13 +292,13 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn selected_jvm_source_membership_uses_bounded_snapshot_path_index() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::{
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::{
             pinned, plan_rows,
         };
-        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
         use rusqlite::types::Value;
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let paths = (0..512)
             .map(|index| format!("module{}/src/main/java/Class{index}.java", index % 8))
             .collect::<Vec<_>>();
@@ -345,7 +348,7 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn selected_jvm_publication_is_atomic_and_retryable() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let selected = snapshot(
             &store,
             "java",
@@ -374,7 +377,7 @@ pub mod tests {
     fn jvm_context_publication_reserves_the_writer_slot_before_reading() {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("jvm-context.db");
-        let store = AnalyzerStore::open_persistent(&database).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&database).unwrap();
         let selected = snapshot(
             &store,
             "java",
@@ -472,7 +475,7 @@ pub mod tests {
             .file("App.java", "class App {}")
             .build();
         let database = fixture.root().join("jvm-context.db");
-        let store = AnalyzerStore::open_persistent(&database).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&database).unwrap();
         let old_snapshot = snapshot(
             &store,
             "java",
@@ -521,7 +524,7 @@ pub mod tests {
             "scoped gaps cannot name another context's project"
         );
         drop(store);
-        let reopened = AnalyzerStore::open_persistent(&database).unwrap();
+        let reopened = ConcreteAnalyzerStore::open_persistent(&database).unwrap();
         assert_eq!(
             reopened
                 .reconcile_jvm_package_context(&new_snapshot)
@@ -537,7 +540,7 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn selected_jvm_scratch_gradle_and_overlapping_roots_stay_partial() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let scratch = snapshot(
             &store,
             "java",
@@ -588,7 +591,7 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn selected_jvm_gap_view_preserves_exact_scope_validation() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let old = snapshot(
             &store,
             "java",

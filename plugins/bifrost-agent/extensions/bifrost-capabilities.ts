@@ -8,6 +8,7 @@ interface CapabilityShape {
   serverToolsets: readonly ServerToolset[];
   toolRequirements: readonly (readonly string[])[];
   toolVariants?: readonly (readonly string[])[];
+  optionalTools?: readonly string[];
 }
 
 export const BIFROST_CAPABILITIES = [
@@ -34,7 +35,12 @@ export const BIFROST_CAPABILITIES = [
     label: "Structural queries",
     description: "RQL, CodeQuery, symbol locations, and symbol ancestry",
     serverToolsets: ["extended"],
-    toolRequirements: [["query_code"], ["get_symbol_locations"], ["get_symbol_ancestors"]],
+    optionalTools: ["query_code_diagnostics"],
+    toolRequirements: [
+      ["query_code"],
+      ["get_symbol_locations"],
+      ["get_symbol_ancestors"],
+    ],
   },
   {
     id: "files",
@@ -96,7 +102,8 @@ const CAPABILITIES_BY_ID = new Map<BifrostCapability, BifrostCapabilityDefinitio
 );
 const CAPABILITY_BY_TOOL = new Map<string, BifrostCapability>(
   BIFROST_CAPABILITIES.flatMap((capability) =>
-    [...capability.toolRequirements, ...("toolVariants" in capability ? capability.toolVariants : [])]
+    [...capability.toolRequirements, ...("toolVariants" in capability ? capability.toolVariants : []),
+      ...("optionalTools" in capability ? [capability.optionalTools] : [])]
       .flatMap((alternatives) =>
         alternatives.map((toolName) => [toolName, capability.id] as const),
       ),

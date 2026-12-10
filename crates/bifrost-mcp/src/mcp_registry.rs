@@ -74,7 +74,7 @@ fn expand_toolset(
     resolution: &mut ServerSpecResolution,
 ) -> Result<(), String> {
     match name {
-        "symbol" | "workspace" | "diff" | "text" | "extended" | "slopcop" => {
+        "symbol" | "workspace" | "diff" | "text" | "extended" | "slopcop" | "lsp" => {
             append_named_toolset(name, render_options, resolution)
         }
         "cli" => Err(CLI_MODE_REJECTED.to_string()),
@@ -141,6 +141,13 @@ fn discovery_instructions(effective_toolsets: &HashSet<String>) -> String {
         };
         instructions.push_str(capability);
     }
+    // `lsp` is deliberately outside SEARCHTOOLS_ORDER: it is selected by name
+    // only, so it never joins `searchtools` or the plugin default.
+    if effective_toolsets.contains("lsp") {
+        instructions.push_str(
+            " The lsp tool answers goToDefinition, findReferences, hover, documentSymbol, workspaceSymbol, goToImplementation and call-hierarchy questions about a file position, with the result text of Claude Code's built-in LSP tool.",
+        );
+    }
     instructions
 }
 
@@ -152,6 +159,7 @@ fn descriptors_for_toolset(name: &str, render_options: McpRenderOptions) -> Vec<
         "text" => crate::mcp_text::text_tool_descriptors(),
         "extended" => crate::mcp_extended::extended_tool_descriptors(),
         "slopcop" => crate::mcp_slopcop::slopcop_tool_descriptors(),
+        "lsp" => crate::mcp_lsp::lsp_tool_descriptors(),
         other => panic!("unknown toolset requested from registry: {other}"),
     }
 }

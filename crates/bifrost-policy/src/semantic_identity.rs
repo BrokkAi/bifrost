@@ -1,6 +1,7 @@
 use crate::finding::PolicySourceLocation;
 use brokk_bifrost_analysis::analyzer::semantic::{
-    CallSiteHandle, DeclarationSegmentKind, ProcedureHandle, ProgramPointHandle, SemanticLocator,
+    CallSiteHandle, DeclarationLocator, DeclarationSegment, DeclarationSegmentKind,
+    ProcedureHandle, ProgramPointHandle, SemanticLocator,
     is_unmaterialized_external_artifact_locator,
 };
 use brokk_bifrost_analysis::analyzer::{ProjectFile, WorkspaceAnalyzer};
@@ -45,6 +46,43 @@ pub(super) fn policy_location(
         end_line as u64,
         end_column as u64,
     )
+}
+
+/// The dotted declaration name a policy diagnostic prints for a procedure.
+pub(super) fn procedure_display_name(procedure: &ProcedureHandle) -> String {
+    declaration_display_name(procedure.semantics().locator().declaration())
+}
+
+/// Every segment of a declaration path, labeled by
+/// [`declaration_segment_label`] and joined with `.`.
+pub(super) fn declaration_display_name(declaration: &DeclarationLocator) -> String {
+    declaration
+        .segments()
+        .iter()
+        .map(declaration_segment_label)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// The label of one declaration segment in diagnostic text. A named segment
+/// prints its name. An anonymous segment prints its kind and the 1-based line
+/// and byte column where it starts, such as `<anonymous_callable@3:20>`, so a
+/// diagnostic about a callback names that callback rather than its enclosing
+/// named declaration (#17247). Both values come from the locator, so the label
+/// is the same on every run over the same source.
+pub(super) fn declaration_segment_label(segment: &DeclarationSegment) -> String {
+    match segment.name() {
+        Some(name) => name.to_owned(),
+        None => {
+            let start = segment.anchor().span().start();
+            format!(
+                "<{}@{}:{}>",
+                segment.kind().stable_label(),
+                start.line() + 1,
+                start.byte_column() + 1
+            )
+        }
+    }
 }
 
 /// Render a locator for user-facing diagnostic text: workspace-relative path,
@@ -587,5 +625,71 @@ mod tests {
         assert_eq!(ordinary.files, before);
         assert_eq!(ordinary.table_allocations, allocations);
         assert_eq!(no_grant, 0);
+    }
+
+    /// A zero-width anchor at a zero-based line and byte column.
+    fn anchor_at(line: u32, column: u32) -> SourceAnchor {
+        let start = SourcePosition::new(line * 100 + column, line, column);
+        SourceAnchor::new(SourceSpan::new(start, start).unwrap(), 0)
+    }
+
+    fn named(
+        kind: DeclarationSegmentKind,
+        name: &str,
+        line: u32,
+        column: u32,
+    ) -> DeclarationSegment {
+        DeclarationSegment::named(kind, name, anchor_at(line, column), 0).unwrap()
+    }
+
+    fn anonymous(kind: DeclarationSegmentKind, line: u32, column: u32) -> DeclarationSegment {
+        DeclarationSegment::anonymous(kind, anchor_at(line, column), 0)
+    }
+
+    #[test]
+    fn declaration_display_name_labels_anonymous_segments_by_kind_and_position() {
+        use DeclarationSegmentKind::{
+            AnonymousCallable, Closure, File, Function, Lambda, Method, Type,
+        };
+        let cases = [
+            // A named method keeps its dotted name path.
+            (
+                vec![
+                    named(File, "App.java", 0, 0),
+                    named(Type, "App", 2, 0),
+                    named(Method, "run", 4, 2),
+                ],
+                "App.java.App.run",
+            ),
+            // A JS callback inside a named function names the callback, not
+            // `handle` (#17247).
+            (
+                vec![
+                    named(File, "main.js", 0, 0),
+                    named(Function, "handle", 0, 0),
+                    anonymous(AnonymousCallable, 1, 23),
+                ],
+                "main.js.handle.<anonymous_callable@2:24>",
+            ),
+            // Two nested Rust closures each print their own position.
+            (
+                vec![
+                    named(File, "main.rs", 0, 0),
+                    named(Function, "main", 0, 0),
+                    anonymous(Closure, 1, 12),
+                    anonymous(Closure, 2, 16),
+                ],
+                "main.rs.main.<closure@2:13>.<closure@3:17>",
+            ),
+            // A top-level Python lambda has no enclosing named procedure.
+            (
+                vec![named(File, "app.py", 0, 0), anonymous(Lambda, 4, 8)],
+                "app.py.<lambda@5:9>",
+            ),
+        ];
+        for (segments, expected) in cases {
+            let declaration = DeclarationLocator::new(segments).unwrap();
+            assert_eq!(declaration_display_name(&declaration), expected);
+        }
     }
 }

@@ -8,7 +8,10 @@
 //! - semantic-pack registration, which the MCP session warm runs in its
 //!   expensive stage while queries report the acquisition as pending;
 //! - policy catalog and bundle loading, which a policy tool reaches on first
-//!   use.
+//!   use;
+//! - `flow_query`, which waits for the session's final pack activation. A
+//!   `query_code` answer instead runs on the installed packs and carries the
+//!   `semantic_pack_acquisition_pending` diagnostic until the set is final.
 //!
 //! One-shot CLI commands acquire before they run, so they never observe a
 //! pending acquisition. Nothing here writes the pack roots into the process
@@ -19,6 +22,7 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use brokk_bifrost_analysis::analyzer::semantic_model::OpenPackAcquisition;
 use brokk_bifrost_policy::HostPolicyRoots;
 use brokk_bifrost_semantic_packs::download::{
     OpenPackFallbackKind, OpenPackRuntimeOutcome, open_pack_runtime_semantic_cache_root,
@@ -31,10 +35,15 @@ pub(crate) const SEMANTIC_BUNDLE_ENV: &str = "BIFROST_OPEN_SEMANTIC_PACK_BUNDLE"
 struct OpenPackRoots {
     semantic_bundle_root: Option<PathBuf>,
     policy: HostPolicyRoots,
+    /// Why acquisition selected nothing, when it ran and did.
+    unselected: Option<String>,
 }
 
 /// Set once this process has committed to acquiring open packs.
 static REQUESTED: OnceLock<()> = OnceLock::new();
+/// Why this process skipped open-pack acquisition, captured once at startup by
+/// [`request_acquisition`] so no later consumer has to infer it from absence.
+static SKIPPED: OnceLock<OpenPackAcquisition> = OnceLock::new();
 static OUTCOME: OnceLock<Result<OpenPackRoots, String>> = OnceLock::new();
 
 /// Acquire the open packs before returning, for one-shot commands. An
@@ -82,6 +91,30 @@ pub(crate) enum AcquiredSemanticBundle {
     Selected(PathBuf),
 }
 
+/// What this process did about open-pack acquisition, for the host activation
+/// context. It never waits: a running acquisition reports as pending.
+pub fn acquisition_report() -> OpenPackAcquisition {
+    if let Some(skipped) = SKIPPED.get() {
+        return skipped.clone();
+    }
+    if REQUESTED.get().is_none() {
+        return OpenPackAcquisition::NotReported;
+    }
+    match OUTCOME.get() {
+        None => OpenPackAcquisition::Pending,
+        Some(Err(message)) => OpenPackAcquisition::Failed {
+            message: message.clone(),
+        },
+        Some(Ok(roots)) if roots.semantic_bundle_root.is_some() => OpenPackAcquisition::Selected,
+        Some(Ok(roots)) => OpenPackAcquisition::SelectedEmpty {
+            reason: roots
+                .unselected
+                .clone()
+                .unwrap_or_else(|| "the selected release has no semantic packs".to_owned()),
+        },
+    }
+}
+
 /// The selected semantic bundle, waiting for a running acquisition.
 pub(crate) fn acquired_semantic_bundle() -> Result<AcquiredSemanticBundle, String> {
     if REQUESTED.get().is_none() {
@@ -99,12 +132,25 @@ pub(crate) fn acquired_semantic_bundle() -> Result<AcquiredSemanticBundle, Strin
 fn request_acquisition() -> Result<bool, String> {
     const SEMANTIC_CACHE_ROOT_ENV: &str = "BIFROST_SEMANTIC_PACK_CACHE_ROOT";
 
-    if open_packs_disabled()
-        || std::env::var_os(SEMANTIC_BUNDLE_ENV).is_some()
-        || brokk_bifrost_policy::policy_pack_roots_from_env()
-            .map_err(|error| error.to_string())?
-            .is_some()
+    // Disabling acquisition or supplying a semantic bundle decides the skip
+    // before policy-root configuration is read, so an unrelated policy-root
+    // setting cannot fail a launch that acquires nothing.
+    let skipped = if open_packs_disabled() {
+        Some(OpenPackAcquisition::Disabled)
+    } else if std::env::var_os(SEMANTIC_BUNDLE_ENV).is_some() {
+        Some(OpenPackAcquisition::ExplicitSemanticBundle)
+    } else if brokk_bifrost_policy::policy_pack_roots_from_env()
+        .map_err(|error| error.to_string())?
+        .is_some()
     {
+        Some(OpenPackAcquisition::PolicyRootsWithoutSemanticBundle)
+    } else {
+        None
+    };
+    if let Some(skipped) = skipped {
+        // The startup thread decides this once; a repeat call decides the
+        // same from the same environment.
+        SKIPPED.get_or_init(|| skipped);
         return Ok(false);
     }
     if REQUESTED.get().is_some() {
@@ -153,6 +199,7 @@ fn select_open_packs() -> Result<OpenPackRoots, String> {
                     pack_root: selection.policy_pack_root,
                     bundle_root: selection.policy_bundle_root,
                 },
+                unselected: None,
             })
         }
         Ok(OpenPackRuntimeOutcome::Unselected { kind, message }) => {
@@ -163,7 +210,10 @@ fn select_open_packs() -> Result<OpenPackRoots, String> {
                      to use one offline."
                 );
             }
-            Ok(OpenPackRoots::default())
+            Ok(OpenPackRoots {
+                unselected: Some(kind.to_string()),
+                ..OpenPackRoots::default()
+            })
         }
         Err(error) => Err(format!("open pack acquisition failed: {error}")),
     }

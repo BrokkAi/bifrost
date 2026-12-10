@@ -92,6 +92,7 @@ use brokk_bifrost_ruby::syntax::ruby_semantic_identifier_range;
 
 use brokk_bifrost_core::analyzer::query_batch::LimitedQueryRows;
 
+use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
 use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed_as;
 
 use brokk_bifrost_analysis::analyzer::usages::target_kind::TypeLookupTargetKind;
@@ -104,7 +105,10 @@ use brokk_bifrost_ruby::graph::resolver::{
     RubyMethodFind, RubyMethodLookupMode, ruby_dispatch_matches_lookup_mode,
 };
 use brokk_bifrost_ruby::graph::scope::{RubyScopeFrame, RubyScopeStack};
-use brokk_bifrost_ruby::mixins::ruby_forward_superclass_targets;
+use brokk_bifrost_ruby::hierarchy::ruby_core_name_shadowable;
+use brokk_bifrost_ruby::mixins::{
+    RubyConstantPath, RubySuperclass, ruby_forward_superclass_targets,
+};
 
 mod instance_fields;
 use crate::analyzer::ruby::workspace_signatures::{
@@ -194,7 +198,8 @@ impl<'a> RubyDefinitionProvider<'a> {
         &self,
         owner: &str,
         member: &str,
-    ) -> Option<Arc<RubyWorkspaceSignatureAnswer>> {
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<RubyWorkspaceSignatureAnswer>>>
+    {
         self.scope_step().then(|| {
             self.ruby
                 .workspace_signature(owner, member, &|| self.session.observe_cancellation())
@@ -222,6 +227,80 @@ impl<'a> RubyDefinitionProvider<'a> {
             closure.rows
         });
         (!files.is_empty()).then(|| files.into_iter().collect())
+    }
+}
+
+/// Reuse the bounded owner/member resolver question and its completeness
+/// verdict. Preserve empty, single-domain and dual-domain complete answers.
+pub(crate) fn workspace_member_domains(
+    analyzer: &dyn IAnalyzer,
+    owner: &str,
+    member: &str,
+    cancellation: Option<&CancellationToken>,
+) -> Option<brokk_bifrost_analysis::analyzer::semantic_model::RubyWorkspaceMemberDomains> {
+    use brokk_bifrost_analysis::analyzer::semantic_model::RubyWorkspaceMemberDomains;
+    let ruby = resolve_analyzer::<RubyAnalyzer>(analyzer)?;
+    let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), cancellation);
+    let provider = RubyDefinitionProvider::new(ruby, &session);
+    let workspace_owner = brokk_bifrost_core::analyzer::fq_name::joined_segments(owner, "::")
+        .collect::<Vec<_>>()
+        .join("$");
+    let domain = (|| {
+        let mut domains = 0;
+        for unit in provider.members_for_owner_name(&workspace_owner, member) {
+            if !unit.is_function() {
+                continue;
+            }
+            domains |= match provider.method_dispatch_mode(&unit)? {
+                RubyMethodDispatchMode::Instance => 1,
+                RubyMethodDispatchMode::Singleton => 2,
+                RubyMethodDispatchMode::ModuleFunction => 3,
+            };
+        }
+        Some(match domains {
+            0 => RubyWorkspaceMemberDomains::Empty,
+            1 => RubyWorkspaceMemberDomains::Instance,
+            2 => RubyWorkspaceMemberDomains::Singleton,
+            3 => RubyWorkspaceMemberDomains::Both,
+            _ => unreachable!("only the two Ruby domain bits are set"),
+        })
+    })();
+    let answer = session.finish(domain);
+    analyzer.join_reuse_verdict(
+        brokk_bifrost_analysis::analyzer::reuse_verdict::CarriesReuseVerdict::reuse_verdict(
+            &session,
+        ),
+    );
+    match answer {
+        BoundedResolution::Complete { value, .. } => value,
+        _ => None,
+    }
+}
+
+/// A module_function is reachable through both method tables. Only a
+/// single, completely read resolver mode can identify a source domain.
+pub(crate) fn workspace_member_dispatch_domain(
+    analyzer: &dyn IAnalyzer,
+    member: &CodeUnit,
+    cancellation: Option<&CancellationToken>,
+) -> Option<bool> {
+    let ruby = resolve_analyzer::<RubyAnalyzer>(analyzer)?;
+    let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), cancellation);
+    let provider = RubyDefinitionProvider::new(ruby, &session);
+    let domain = match provider.method_dispatch_mode(member) {
+        Some(RubyMethodDispatchMode::Instance) => Some(false),
+        Some(RubyMethodDispatchMode::Singleton) => Some(true),
+        Some(RubyMethodDispatchMode::ModuleFunction) | None => None,
+    };
+    let answer = session.finish(domain);
+    analyzer.join_reuse_verdict(
+        brokk_bifrost_analysis::analyzer::reuse_verdict::CarriesReuseVerdict::reuse_verdict(
+            &session,
+        ),
+    );
+    match answer {
+        BoundedResolution::Complete { value, .. } => value,
+        _ => None,
     }
 }
 
@@ -1785,7 +1864,8 @@ impl<'a, 'tree> BoundedRubyLookupContext<'a, 'tree> {
     }
 
     fn call_result_receiver_type(&self, call: Node<'_>, depth: usize) -> Option<RubyReceiverType> {
-        if depth >= 12 || !self.provider.scope_step() {
+        if depth >= 12 || !self.provider.scope_step() || call.child_by_field_name("block").is_some()
+        {
             return None;
         }
         let method = call.child_by_field_name("method")?;
@@ -1805,10 +1885,8 @@ impl<'a, 'tree> BoundedRubyLookupContext<'a, 'tree> {
                 &owner,
                 method_name,
                 &ruby_written_application(call, self.source)?,
+                receiver.mode,
             )?;
-            if member.is_static() != (receiver.mode == RubyReceiverMode::Class) {
-                return None;
-            }
             let result = constants.declared_result(&member)?;
             return Some(RubyReceiverType {
                 owner_fq_name: result.qualified_name.clone(),
@@ -2831,6 +2909,12 @@ fn exact_ruby_external_call_in_session(
         return None;
     }
     let call = ruby_call_for_focus(callee)?;
+    if call
+        .child_by_field_name("method")
+        .is_some_and(|method| ruby_is_dynamic_dispatch_method(method, source))
+    {
+        return None;
+    }
     let context =
         BoundedRubyLookupContext::build(&provider, file, source, root, site.focus_start_byte);
     let receiver_node = ruby_call_receiver(call);
@@ -2843,19 +2927,27 @@ fn exact_ruby_external_call_in_session(
         if !ruby_bare_core_method_is_proven(&provider, &context, call, source) {
             return None;
         }
+        // A singleton self may see a singleton method as well as Kernel's
+        // instance method; this fallback does not prove their lookup order.
+        if context.enclosing_receiver()?.mode == RubyReceiverMode::Class {
+            return None;
+        }
         let constants = RubyOverlayConstants::new(overlay.as_deref());
         let owner = ruby_unshadowed_external_type(ruby, session, constants, "Kernel")?;
-        let member = constants.callable(&owner, "system", &application)?;
-        let proof = ExactExternalCallProof::ruby_bound_external_member(
+        let member =
+            constants.callable(&owner, "system", &application, RubyReceiverMode::Instance)?;
+        let proof = ExactExternalCallProof::for_ruby_unshadowed_external(
             &owner.qualified_name,
             &member.name,
             parameter_count,
+            false,
         );
         let identity = ResolverOwnedExternalCalleeIdentity::new(
             Language::Ruby,
             owner.qualified_name.clone(),
             member.name.clone(),
-        );
+        )
+        .with_ruby_member_domain(false);
         return match session.finish((proof, identity)) {
             BoundedResolution::Complete { value, .. } => Some(value),
             _ => None,
@@ -2887,10 +2979,7 @@ fn exact_ruby_external_call_in_session(
     // The declared result can name a different class from the constructor's
     // owner, so check this result identity independently.
     let owner = ruby_unshadowed_external_type(ruby, session, constants, &receiver.owner_fq_name)?;
-    let member = constants.callable(&owner, member_name, &application)?;
-    if member.is_static() != (receiver.mode == RubyReceiverMode::Class) {
-        return None;
-    }
+    let member = constants.callable(&owner, member_name, &application, receiver.mode)?;
     // #9336: the model answers for the singleton method only while the
     // workspace leaves it alone. The caller's file carries the #3494
     // method-table rules, including refinements active at the call. The
@@ -2904,16 +2993,18 @@ fn exact_ruby_external_call_in_session(
     {
         return None;
     }
-    let proof = ExactExternalCallProof::ruby_bound_external_member(
+    let proof = ExactExternalCallProof::for_ruby_unshadowed_external(
         &owner.qualified_name,
         &member.name,
         parameter_count,
+        receiver.mode == RubyReceiverMode::Class,
     );
     let identity = ResolverOwnedExternalCalleeIdentity::new(
         Language::Ruby,
         owner.qualified_name.clone(),
         member.name.clone(),
-    );
+    )
+    .with_ruby_member_domain(receiver.mode == RubyReceiverMode::Class);
     match session.finish((proof, identity)) {
         BoundedResolution::Complete { value, .. } => Some(value),
         _ => None,
@@ -3024,9 +3115,7 @@ fn ruby_has_active_refinement(root: Node<'_>, call: Node<'_>, source: &str) -> b
         {
             return true;
         }
-        for index in (0..node.named_child_count()).rev() {
-            pending.push(node.named_child(index).expect("named child exists"));
-        }
+        push_named_children_reversed(node, &mut pending);
     }
     false
 }
@@ -3076,9 +3165,7 @@ fn ruby_type_contains_dynamic_dispatch(root: Node<'_>, source: &str) -> bool {
         {
             return true;
         }
-        for index in (0..node.named_child_count()).rev() {
-            pending.push(node.named_child(index).expect("named child exists"));
-        }
+        push_named_children_reversed(node, &mut pending);
     }
     false
 }
@@ -3139,9 +3226,7 @@ fn ruby_has_unknown_receiver_ancestry(
                     return true;
                 }
             }
-            for index in (0..node.named_child_count()).rev() {
-                pending.push(node.named_child(index).expect("named child exists"));
-            }
+            push_named_children_reversed(node, &mut pending);
         }
     }
     false
@@ -3162,8 +3247,8 @@ fn ruby_owner_ancestry_is_unknown(
 /// superclass other than the few Ruby always supplies, an unresolved mixin, or
 /// an owner the workspace declares more than once (a reopened class).
 ///
-/// Mixins resolve per owner, from the declaring owner's own forward facts and
-/// the files `file` can see, the way method lookup resolves them. The
+/// Mixins bind per owner, from the declaring owner's own declarations and the
+/// files `file` can see, by lexical constant lookup alone (#20160). The
 /// analyzer's workspace mixin graph would answer the same question by
 /// hydrating every Ruby file, which a warm per-call query must not do (#677).
 fn ruby_closed_ancestry(
@@ -3213,22 +3298,46 @@ fn ruby_closed_ancestry(
         // when the caller's load closure does not name the owner's file.
         visible_files.insert(declaration.source().clone());
         let visible = visible_files.iter().cloned().collect::<Vec<_>>();
-        let raw_ancestors = ruby_forward_superclass_targets(provider.ruby, declaration);
-        if raw_ancestors.len() > 1 {
-            return None;
+        // A class reopened in one file keeps each block's superclass clause.
+        // They must all name one class (Ruby raises a superclass mismatch
+        // otherwise); `None` is the core root.
+        let mut superclass: Option<Option<String>> = None;
+        for clause in ruby_forward_superclass_targets(provider.ruby, declaration) {
+            let target = match &clause {
+                // A core name is the core class only when no workspace class,
+                // module or constant of that name could shadow it; otherwise
+                // which one it names is not proven, so the ancestry is not
+                // closed.
+                RubySuperclass::Path(path) if ruby_known_core_superclass(path) => {
+                    if ruby_core_name_shadowable(provider.ruby, path) {
+                        return None;
+                    }
+                    None
+                }
+                RubySuperclass::Path(path) => Some(semantic.resolve_forward_owner_path(
+                    provider,
+                    &visible,
+                    path,
+                    Some(&owner),
+                )?),
+                // The ancestry an expression superclass computes is not closed.
+                RubySuperclass::Expression(_) => return None,
+            };
+            if superclass.get_or_insert_with(|| target.clone()) != &target {
+                return None;
+            }
         }
-        if let Some(raw) = raw_ancestors.first()
-            && !ruby_known_core_superclass(raw)
-        {
-            pending.push(semantic.resolve_forward_owner_name(provider, &visible, &owner, raw)?);
-        }
+        pending.extend(superclass.flatten());
         pending.extend(semantic.forward_mixin_targets(provider, &visible, &owner)?);
     }
     Some(ancestry)
 }
 
-fn ruby_known_core_superclass(raw: &str) -> bool {
-    matches!(raw, "Object" | "BasicObject" | "Kernel" | "String")
+fn ruby_known_core_superclass(path: &RubyConstantPath) -> bool {
+    matches!(
+        path.segments.as_slice(),
+        [name] if matches!(name.as_str(), "Object" | "BasicObject" | "Kernel" | "String")
+    )
 }
 
 fn ruby_known_core_ancestor(node: Node<'_>, context: &BoundedRubyLookupContext<'_, '_>) -> bool {
@@ -3362,8 +3471,26 @@ pub(crate) fn ruby_member_selection_closed(
         return false;
     };
     let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), cancellation);
+    let closed = ruby_member_selection_closed_in_session(
+        analyzer, ruby, file, source, tree, site, targets, &session,
+    );
+    brokk_bifrost_analysis::analyzer::i_analyzer::join_session_verdict(analyzer, &session);
+    closed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ruby_member_selection_closed_in_session(
+    analyzer: &dyn IAnalyzer,
+    ruby: &RubyAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+    tree: &Tree,
+    site: &ResolvedReferenceSite,
+    targets: &[CodeUnit],
+    session: &ResolutionSession,
+) -> bool {
     let overlay = analyzer.semantic_model_overlay_read().published();
-    let mut provider = RubyDefinitionProvider::new(ruby, &session);
+    let mut provider = RubyDefinitionProvider::new(ruby, session);
     provider.overlay = overlay.as_deref();
     let root = tree.root_node();
     let Some(callee) = ruby_smallest_named_node_covering_bounded(
@@ -3681,12 +3808,7 @@ fn ruby_scope_file_keeps_method_table(
             _ => {}
         }
         let in_method = in_method || matches!(node.kind(), "method" | "singleton_method");
-        for index in (0..node.named_child_count()).rev() {
-            pending.push((
-                node.named_child(index).expect("named child exists"),
-                in_method,
-            ));
-        }
+        push_named_children_reversed_as(node, &mut pending, |child| (child, in_method));
     }
     true
 }
@@ -3877,14 +3999,14 @@ fn ruby_reference_keeps_singleton(reference: Node<'_>, source: &str, member: &st
 /// The written application of one call: how many positional actuals it
 /// passes and the labels of its keyword actuals, in written order (#11368).
 ///
-/// A splat, double splat, block or forwarded argument does not prove a
+/// A splat, double splat, block argument or forwarded argument does not prove a
 /// written application, and neither does a `pair` whose key is not a symbol
 /// label (`"name" => value`). Keep those calls open instead of counting a
 /// group as one argument.
 fn ruby_written_application(call: Node<'_>, source: &str) -> Option<SemanticModelCallApplication> {
-    if call.child_by_field_name("block").is_some() {
-        return None;
-    }
+    // A literal block is passed separately from positional and keyword actuals.
+    // Its presence can still change the result type, so callers inferring a
+    // receiver from a call must reject it before using this application.
     // A writer passes its assigned value as the last positional argument. A
     // destructured target's value has no source expression to count.
     let value: usize = match ruby_writer_position(call) {

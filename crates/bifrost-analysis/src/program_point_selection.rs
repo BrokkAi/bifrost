@@ -261,12 +261,12 @@ pub fn select_program_point(
             };
             let span = operand.map_or_else(|| node.span(), |target| target.span);
             let value = operand.map_or_else(
-                || node_site_value(node),
+                || node_site_value(node, file),
                 |target| {
                     target
                         .node
                         .map_or(SiteValue::Unknown(UnknownValueCause::NotConstant), |id| {
-                            node_site_value(facts.node(id))
+                            node_site_value(facts.node(id), file)
                         })
                 },
             );
@@ -307,8 +307,31 @@ pub fn source_site(
 }
 
 /// Borrow a structural constant without copying its retained payload.
-pub fn node_site_value_ref(node: &NormalizedNode) -> crate::site_context::SiteValueRef<'_> {
+pub fn node_site_value_ref<'a>(
+    node: &'a NormalizedNode,
+    file: &ProjectFile,
+) -> crate::site_context::SiteValueRef<'a> {
     use crate::site_context::{SiteValueRef, UnknownValueCauseRef};
+    if node.kind == NormalizedKind::BooleanLiteral {
+        let spec =
+            crate::analyzer::structural_spec_for(crate::analyzer::common::language_for_file(file));
+        if !spec.is_some_and(|spec| spec.boolean_literal_is_reserved()) {
+            return SiteValueRef::Unknown(UnknownValueCauseRef::ConstantPayloadUnavailable);
+        }
+        return node.boolean_value.map_or(
+            SiteValueRef::Unknown(UnknownValueCauseRef::ConstantPayloadUnavailable),
+            SiteValueRef::Bool,
+        );
+    }
+    if node.kind == NormalizedKind::NullLiteral {
+        let spec =
+            crate::analyzer::structural_spec_for(crate::analyzer::common::language_for_file(file));
+        return if spec.is_some_and(|spec| spec.null_literal_is_reserved()) {
+            SiteValueRef::Null
+        } else {
+            SiteValueRef::Unknown(UnknownValueCauseRef::ConstantPayloadUnavailable)
+        };
+    }
     match (&node.string_value, &node.integer_literal_value) {
         (Some(text), _) => SiteValueRef::Str(text),
         (None, Some(integer)) => match &integer.decimal {
@@ -323,18 +346,24 @@ pub fn node_site_value_ref(node: &NormalizedNode) -> crate::site_context::SiteVa
 }
 
 /// What the structural facts of `node` say about its constant value.
-pub fn node_site_value(node: &NormalizedNode) -> SiteValue {
-    match (&node.string_value, &node.integer_literal_value) {
-        (Some(text), _) => SiteValue::Known(KnownValue::Str(text.clone())),
-        (None, Some(integer)) => match &integer.decimal {
-            Some(decimal) => SiteValue::Known(KnownValue::Int(if integer.negative {
-                format!("-{decimal}")
-            } else {
-                decimal.clone()
-            })),
-            None => SiteValue::Unknown(UnknownValueCause::ConstantPayloadUnavailable),
-        },
-        (None, None) => SiteValue::Unknown(UnknownValueCause::NotConstant),
+pub fn node_site_value(node: &NormalizedNode, file: &ProjectFile) -> SiteValue {
+    use crate::site_context::{SiteValueRef, UnknownValueCauseRef};
+    match node_site_value_ref(node, file) {
+        SiteValueRef::Str(text) => SiteValue::Known(KnownValue::Str(text.to_owned())),
+        SiteValueRef::Int { decimal, negative } => SiteValue::Known(KnownValue::Int(if negative {
+            format!("-{decimal}")
+        } else {
+            decimal.to_owned()
+        })),
+        SiteValueRef::Bool(value) => SiteValue::Known(KnownValue::Bool(value)),
+        SiteValueRef::Null => SiteValue::Known(KnownValue::Null),
+        SiteValueRef::Unknown(UnknownValueCauseRef::NotConstant) => {
+            SiteValue::Unknown(UnknownValueCause::NotConstant)
+        }
+        SiteValueRef::Unknown(UnknownValueCauseRef::ConstantPayloadUnavailable) => {
+            SiteValue::Unknown(UnknownValueCause::ConstantPayloadUnavailable)
+        }
+        SiteValueRef::Unknown(_) => unreachable!("node facts do not produce analysis refusals"),
     }
 }
 

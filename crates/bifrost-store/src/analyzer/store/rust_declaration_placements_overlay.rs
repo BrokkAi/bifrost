@@ -1,7 +1,6 @@
 //! Request-local overlay module-route invalidation for Rust declaration placements.
 //!
-//! Saved Cargo placements in `rust_crate_containers` and
-//! `rust_crate_container_sources` describe the persisted workspace revision.
+//! Admitted Rust summary placements describe the persisted workspace revision.
 //! When an unsaved overlay buffer modifies, adds, or removes a Rust host file
 //! in a way that changes its structured module routes (`mod`, `#[path]`,
 //! `include!`, inline `mod` nesting, `#[cfg]`, or item-position macros), the
@@ -43,15 +42,15 @@ pub struct RustOverlayPlacementDelta {
     /// Workspace-relative paths (forward slashes) whose saved placements are
     /// invalidated (unplaced, retargeted, newly targeted, or removed).
     pub(super) invalidated_files: HashSet<String>,
-    /// Exact persisted `(topology_id, container_path)` placements unplaced by
+    /// Exact persisted `(summary_id, container_path)` placements unplaced by
     /// the overlay, indexed by workspace-relative file path for O(1) lookup in
     /// route-disambiguated `projected_unit`.
     pub(super) unplaced_file_placements: HashMap<String, HashSet<(i64, String)>>,
-    /// Exact `topology_id`s targeted by an added route, transitive added
+    /// Exact `summary_id`s targeted by an added route, transitive added
     /// descendant, or path-probe hit, indexed by workspace-relative target path
     /// for O(1) lookup in route-disambiguated `projected_unit`.
     pub(super) added_file_topologies: HashMap<String, HashSet<i64>>,
-    /// `(topology_id, container_path)` pairs whose module/include placement
+    /// `(summary_id, container_path)` pairs whose module/include placement
     /// inventory changed (old or new FQN prefixes matching these must be
     /// incomplete).
     pub(super) invalidated_containers: HashSet<(i64, String)>,
@@ -75,20 +74,20 @@ impl RustOverlayPlacementDelta {
     pub(super) fn insert_unplaced_file_placement(
         &mut self,
         rel_path: String,
-        topology_id: i64,
+        summary_id: i64,
         container_path: String,
     ) {
         self.unplaced_file_placements
             .entry(rel_path)
             .or_default()
-            .insert((topology_id, container_path));
+            .insert((summary_id, container_path));
     }
 
-    pub(super) fn insert_added_file_topology(&mut self, rel_path: String, topology_id: i64) {
+    pub(super) fn insert_added_file_topology(&mut self, rel_path: String, summary_id: i64) {
         self.added_file_topologies
             .entry(rel_path)
             .or_default()
-            .insert(topology_id);
+            .insert(summary_id);
     }
 
     pub(super) fn has_invalidated_file(&self, rel_path: &str) -> bool {
@@ -151,12 +150,12 @@ impl RustOverlayPlacementDelta {
             .any(|topology| self.broadly_invalidated_topologies.contains(topology))
     }
 
-    pub(super) fn invalidates_container(&self, topology_id: i64, container_path: &str) -> bool {
+    pub(super) fn invalidates_container(&self, summary_id: i64, container_path: &str) -> bool {
         self.global_invalidated
-            || self.broadly_invalidated_topologies.contains(&topology_id)
+            || self.broadly_invalidated_topologies.contains(&summary_id)
             || self
                 .invalidated_containers
-                .contains(&(topology_id, container_path.to_owned()))
+                .contains(&(summary_id, container_path.to_owned()))
     }
 }
 
@@ -1871,7 +1870,7 @@ fn persisted_blob_by_oid(conn: &Connection, oid_hex: &str) -> Result<Option<i64>
 
 #[derive(Debug, Clone)]
 struct TopologyRootPlacement {
-    topology_id: i64,
+    summary_id: i64,
     crate_key: CrateKey,
     container_path: String,
     source_kind: String,
@@ -1883,18 +1882,10 @@ fn root_placements_for_file(
     rel_path: &str,
 ) -> Result<Vec<TopologyRootPlacement>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT DISTINCT source.topology_id, target.crate_key, source.container_path,
-                source.source_kind, json(topology.cfg_atoms)
-         FROM main.rust_crate_container_sources AS source INDEXED BY rust_crate_containers_rel_path
-         CROSS JOIN selected_rust_crates AS target ON target.topology_id = source.topology_id
-         CROSS JOIN main.rust_crate_containers AS container
-           ON container.topology_id = source.topology_id
-          AND container.container_path = source.container_path
-         CROSS JOIN main.rust_crate_topologies AS topology
-           ON topology.topology_id = source.topology_id
-         WHERE source.rel_path = ?1
-           AND container.kind = 'module'
-           AND source.scope_ordinal = 0",
+        "SELECT DISTINCT source.summary_id,source.crate_key,source.container_path,
+                source.source_kind,json(source.cfg_atoms)
+         FROM temp.selected_rust_placement_sources source
+         WHERE source.rel_path=?1 AND source.kind='module' AND source.scope_ordinal=0",
     )?;
     let rows = stmt.query_map([rel_path], |row| {
         Ok((
@@ -1907,14 +1898,12 @@ fn root_placements_for_file(
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (topology_id, crate_key, container_path, source_kind, atoms_json) = row?;
+        let (summary_id, crate_key, container_path, source_kind, atoms_json) = row?;
         let cfg_atoms: BTreeSet<String> = serde_json::from_str(&atoms_json).map_err(|error| {
-            StoreError::corrupt(format!(
-                "invalid rust_crate_topologies.cfg_atoms JSON: {error}"
-            ))
+            StoreError::corrupt(format!("invalid Rust summary cfg_atoms JSON: {error}"))
         })?;
         out.push(TopologyRootPlacement {
-            topology_id,
+            summary_id,
             crate_key: crate_key_from_row(crate_key)?,
             container_path,
             source_kind,
@@ -1926,7 +1915,7 @@ fn root_placements_for_file(
 
 fn container_dirs(
     conn: &Connection,
-    topology_id: i64,
+    summary_id: i64,
     container_path: &str,
 ) -> Result<(Option<String>, Option<String>)> {
     // Walk up the container tree until we hit the nearest non-inline declared
@@ -1941,15 +1930,11 @@ fn container_dirs(
             return Ok((None, None));
         }
         let mut stmt = conn.prepare_cached(
-            "SELECT container.placement, source.rel_path, source.blob_id,
-                    source.scope_ordinal, source.parent_container_path
-             FROM main.rust_crate_containers AS container
-             JOIN main.rust_crate_container_sources AS source
-               ON source.topology_id = container.topology_id
-              AND source.container_path = container.container_path
-              AND source.source_kind = 'declared'
-             WHERE container.topology_id = ?1 AND container.container_path = ?2
-             LIMIT 1",
+            "SELECT source.placement,source.rel_path,source.blob_id,
+                    source.scope_ordinal,source.parent_container_path
+             FROM temp.selected_rust_placement_sources source
+             WHERE source.summary_id=?1 AND source.container_path=?2 AND source.source_kind='declared'
+             ORDER BY source.rel_path,source.blob_id LIMIT 1",
         )?;
         struct OpenerRow {
             placement: String,
@@ -1959,7 +1944,7 @@ fn container_dirs(
             parent_container: Option<String>,
         }
         let row = stmt
-            .query_row(params![topology_id, &cursor], |row| {
+            .query_row(params![summary_id, &cursor], |row| {
                 Ok(OpenerRow {
                     placement: row.get(0)?,
                     rel_path: row.get(1)?,
@@ -2158,6 +2143,50 @@ fn build_rust_overlay_delta_from_inputs(
 
     for source in sources {
         let persisted = persisted_blob_for_path(conn, &source.rel_path)?;
+        if persisted
+            .as_ref()
+            .zip(source.live_oid.as_ref())
+            .is_some_and(|((_, base_oid), live_oid)| *base_oid == live_oid.to_string())
+        {
+            continue;
+        }
+        // An unadmitted unit in this scope may have routes anywhere, and an
+        // untranslated base placement cannot prove which routes survived.
+        let unknown_scope: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM temp.selected_rust_placement_sources
+             WHERE rel_path=?1 AND kind='module' AND (blob_id IS NULL OR scope_ordinal IS NULL))",
+            )?
+            .query_row([&source.rel_path], |row| row.get(0))?;
+        let known = super::super::super::rust_placement_inputs_known(conn, Some(&source.rel_path))?;
+        // A pre-existing roster gap does not invalidate an admitted mount.
+        // Compare its route surfaces below; the roster still carries the gap
+        // for membership and absence proofs.
+        let admitted_in_incomplete_roster = if !known && !unknown_scope {
+            if let Some(snapshot) = super::super::super::selected_rust_snapshot(conn)? {
+                if super::super::super::rust_roster_state(conn, &snapshot)?
+                    == super::super::super::RustRosterState::PublishedIncomplete
+                {
+                    match super::placements_for_file(conn, Path::new(&source.rel_path))? {
+                        Some(super::RustFilePlacementRead::Complete(placements)) => {
+                            !placements.is_empty()
+                        }
+                        Some(super::RustFilePlacementRead::Gap) | None => false,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if unknown_scope || (!known && !admitted_in_incomplete_roster) {
+            delta.invalidated_files.insert(source.rel_path.clone());
+            delta.global_invalidated = true;
+            continue;
+        }
         match (persisted, source.live_oid) {
             (Some((_, base_oid)), Some(live_oid)) if base_oid == live_oid.to_string() => {
                 // Byte-identical overlay: no route changes possible.
@@ -2258,10 +2287,14 @@ fn build_rust_overlay_delta_from_inputs(
                 let probe_key =
                     brokk_bifrost_rust::cargo_routes::rust_case_fold_key(&source.rel_path);
                 let mut probe_stmt = conn.prepare_cached(
-                    "SELECT probe.topology_id, selected.crate_key
-                     FROM main.rust_crate_path_probes AS probe
-                     CROSS JOIN selected_rust_crates AS selected USING (topology_id)
-                     WHERE probe.probe_key = ?1",
+                    "SELECT selected.summary_id,selected.unit_key
+                     FROM main.rust_resolution_unit_summary_path_probes AS probe
+                     CROSS JOIN temp.selected_rust_unit_summaries AS selected USING(summary_id)
+                     CROSS JOIN temp.selected_rust_roster_bindings binding
+                       ON binding.unit_key=selected.unit_key AND binding.eligible=1
+                     WHERE probe.probe_key=?1
+                       AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries unverified
+                                      WHERE unverified.summary_id=selected.summary_id)",
                 )?;
                 let probed = probe_stmt
                     .query_map([&probe_key], |row| {
@@ -2282,11 +2315,11 @@ fn build_rust_overlay_delta_from_inputs(
                         delta.global_invalidated = true;
                     }
                     let mut probed_topologies = Vec::with_capacity(probed.len());
-                    for (topology_id, crate_key) in probed {
+                    for (summary_id, crate_key) in probed {
                         let key = crate_key_from_row(crate_key)?;
-                        probed_topologies.push((topology_id, key));
-                        delta.insert_added_file_topology(source.rel_path.clone(), topology_id);
-                        delta.broadly_invalidated_topologies.insert(topology_id);
+                        probed_topologies.push((summary_id, key));
+                        delta.insert_added_file_topology(source.rel_path.clone(), summary_id);
+                        delta.broadly_invalidated_topologies.insert(summary_id);
                         delta.invalidated_crate_keys.insert(key);
                     }
                     if side_1_ref.is_some_and(|s| !s.import_routes.is_empty()) {
@@ -2339,26 +2372,21 @@ fn build_rust_overlay_delta_from_inputs(
             }
         }
 
-        fn topology_has_item_macros(&mut self, topology_id: i64) -> Result<bool> {
+        fn topology_has_item_macros(&mut self, summary_id: i64) -> Result<bool> {
             if self.any_overlay_has_item_macros {
                 return Ok(true);
             }
-            if let Some(&cached) = self.topology_cache.get(&topology_id) {
+            if let Some(&cached) = self.topology_cache.get(&summary_id) {
                 return Ok(cached);
             }
-            let present = self
-                .conn
-                .prepare_cached(
-                    "SELECT 1
-                     FROM main.rust_crate_container_sources AS src
-                     CROSS JOIN main.source_rust_item_macro_expansions AS inv
-                       ON inv.blob_id = src.blob_id
-                     WHERE src.topology_id = ?1
-                       AND inv.source_position IN (0, 1)
-                     LIMIT 1",
-                )?
-                .exists([topology_id])?;
-            self.topology_cache.insert(topology_id, present);
+            let present: bool = self.conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM temp.selected_rust_placement_sources src
+                     WHERE src.summary_id=?1 AND src.blob_id IS NULL)
+                 OR EXISTS(SELECT 1 FROM temp.selected_rust_placement_sources src
+                     CROSS JOIN main.source_rust_item_macro_expansions inv ON inv.blob_id=src.blob_id
+                     WHERE src.summary_id=?1 AND inv.source_position IN (0,1))",
+            )?.query_row([summary_id], |row| row.get(0))?;
+            self.topology_cache.insert(summary_id, present);
             Ok(present)
         }
 
@@ -2369,32 +2397,26 @@ fn build_rust_overlay_delta_from_inputs(
             if let Some(cached) = self.workspace_cache {
                 return Ok(cached);
             }
-            let present = self
-                .conn
-                .prepare_cached(
-                    "SELECT 1
-                     FROM selected_rust_crates AS selected
-                     CROSS JOIN main.rust_crate_container_sources AS src
-                       ON src.topology_id = selected.topology_id
-                     CROSS JOIN main.source_rust_item_macro_expansions AS inv
-                       ON inv.blob_id = src.blob_id
-                     WHERE inv.source_position IN (0, 1)
-                     LIMIT 1",
-                )?
-                .exists([])?;
+            let present: bool = !super::super::super::rust_placement_inputs_known(self.conn, None)?
+                || self.conn.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM temp.selected_rust_placement_sources src WHERE src.blob_id IS NULL)
+                     OR EXISTS(SELECT 1 FROM temp.selected_rust_placement_sources src
+                         CROSS JOIN main.source_rust_item_macro_expansions inv ON inv.blob_id=src.blob_id
+                         WHERE inv.source_position IN (0,1))",
+                )?.query_row([], |row| row.get(0))?;
             self.workspace_cache = Some(present);
             Ok(present)
         }
 
         fn import_may_affect_macros(
             &mut self,
-            topology_id: i64,
+            summary_id: i64,
             import: &MacroImportRoute,
         ) -> Result<bool> {
             if import.has_macro_use() {
                 return Ok(true);
             }
-            if self.topology_has_item_macros(topology_id)? {
+            if self.topology_has_item_macros(summary_id)? {
                 return Ok(true);
             }
             if import.visibility == "public" && self.workspace_has_item_macros()? {
@@ -2407,7 +2429,7 @@ fn build_rust_overlay_delta_from_inputs(
             &mut self,
             surface: &RustOverlayRouteSurface,
             atoms: &BTreeSet<String>,
-            topology_id: i64,
+            summary_id: i64,
             treat_nested_includes_as_macro_bearing: bool,
         ) -> Result<bool> {
             if !surface.complete {
@@ -2451,7 +2473,7 @@ fn build_rust_overlay_delta_from_inputs(
             for imp in &surface.import_routes {
                 if combined_activation(atoms, &imp.enclosing_cfgs, Some(&imp.own_cfg), false)
                     != RustSelectedActivation::Inactive
-                    && self.import_may_affect_macros(topology_id, imp)?
+                    && self.import_may_affect_macros(summary_id, imp)?
                 {
                     return Ok(true);
                 }
@@ -2473,9 +2495,9 @@ fn build_rust_overlay_delta_from_inputs(
             break;
         }
         if let Some(surface) = overlay_surfaces_by_path.get(&rel_path) {
-            'probed_import: for (topology_id, _) in &probed_topologies {
+            'probed_import: for (summary_id, _) in &probed_topologies {
                 for imp in &surface.import_routes {
-                    if item_macro_presence.import_may_affect_macros(*topology_id, imp)? {
+                    if item_macro_presence.import_may_affect_macros(*summary_id, imp)? {
                         delta.global_invalidated = true;
                         break 'probed_import;
                     }
@@ -2507,7 +2529,7 @@ fn build_rust_overlay_delta_from_inputs(
     const MAX_OVERLAY_TARGET_WALK_STEPS: usize = 4096;
 
     struct TransitiveTarget {
-        topology_id: i64,
+        summary_id: i64,
         crate_key: CrateKey,
         cfg_atoms: BTreeSet<String>,
         module_path: String,
@@ -2535,18 +2557,29 @@ fn build_rust_overlay_delta_from_inputs(
             for placement in &placements {
                 delta
                     .broadly_invalidated_topologies
-                    .insert(placement.topology_id);
+                    .insert(placement.summary_id);
                 delta.invalidated_crate_keys.insert(placement.crate_key);
             }
             continue;
         }
 
         for placement in &placements {
-            let topology_id = placement.topology_id;
+            let summary_id = placement.summary_id;
+            let unknown: bool = conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM temp.selected_rust_placement_sources
+                 WHERE summary_id=?1 AND kind='module' AND (blob_id IS NULL OR scope_ordinal IS NULL))",
+            )?.query_row([summary_id], |row| row.get(0))?;
+            if unknown {
+                delta.global_invalidated = true;
+                delta.invalidated_files.insert(changed.rel_path.clone());
+                delta.broadly_invalidated_topologies.insert(summary_id);
+                delta.invalidated_crate_keys.insert(placement.crate_key);
+                continue;
+            }
             let crate_key = placement.crate_key;
             let atoms = &placement.cfg_atoms;
             topology_atoms
-                .entry(topology_id)
+                .entry(summary_id)
                 .or_insert_with(|| atoms.clone());
             let root_module = &placement.container_path;
 
@@ -2555,10 +2588,10 @@ fn build_rust_overlay_delta_from_inputs(
                 if placement.source_kind == "include" {
                     delta
                         .invalidated_containers
-                        .insert((topology_id, root_module.clone()));
+                        .insert((summary_id, root_module.clone()));
                     enqueue_dead(
                         DeadItem::IncludedFile(
-                            topology_id,
+                            summary_id,
                             crate_key,
                             root_module.clone(),
                             changed.rel_path.clone(),
@@ -2568,32 +2601,28 @@ fn build_rust_overlay_delta_from_inputs(
                     );
                 } else {
                     enqueue_dead(
-                        DeadItem::Container(topology_id, crate_key, root_module.clone()),
+                        DeadItem::Container(summary_id, crate_key, root_module.clone()),
                         &mut dead_queue,
                         &mut dead_seen,
                     );
                 }
             }
 
-            // 1. Check persisted inline scopes of `changed` in `topology_id`.
+            // 1. Check persisted inline scopes of `changed` in `summary_id`.
             let mut inline_stmt = conn.prepare_cached(
                 "SELECT source.container_path
-                 FROM main.rust_crate_container_sources AS source
-                 JOIN main.rust_crate_containers AS container
-                   ON container.topology_id = source.topology_id
-                  AND container.container_path = source.container_path
-                 WHERE source.topology_id = ?1
+                 FROM temp.selected_rust_placement_sources AS source
+                 WHERE source.summary_id = ?1
                    AND source.rel_path = ?2
                    AND source.scope_ordinal > 0
-                   AND container.placement = 'inline'
+                   AND source.placement = 'inline'
                    AND source.container_path > ?3 || '::'
                    AND source.container_path < ?3 || ';'",
             )?;
             let persisted_inlines = inline_stmt
-                .query_map(
-                    params![topology_id, &changed.rel_path, root_module],
-                    |row| row.get::<_, String>(0),
-                )?
+                .query_map(params![summary_id, &changed.rel_path, root_module], |row| {
+                    row.get::<_, String>(0)
+                })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             for inline_container in persisted_inlines {
                 let Some(suffix) = inline_container
@@ -2622,7 +2651,7 @@ fn build_rust_overlay_delta_from_inputs(
                 });
                 if !survived {
                     enqueue_dead(
-                        DeadItem::Container(topology_id, crate_key, inline_container),
+                        DeadItem::Container(summary_id, crate_key, inline_container),
                         &mut dead_queue,
                         &mut dead_seen,
                     );
@@ -2633,34 +2662,28 @@ fn build_rust_overlay_delta_from_inputs(
             //    `path_attribute`) declared by `changed` in `root_module` or
             //    one of `changed`'s inline modules.
             let mut child_stmt = conn.prepare_cached(
-                "SELECT DISTINCT child_source.parent_container_path, child.container_path, child.placement
-                 FROM main.rust_crate_container_sources AS parent_source
-                 JOIN main.rust_crate_container_sources AS child_source
-                   ON child_source.topology_id = parent_source.topology_id
+                "SELECT DISTINCT child_source.parent_container_path, child_source.container_path, child_source.placement
+                 FROM temp.selected_rust_placement_sources AS parent_source
+                 JOIN temp.selected_rust_placement_sources AS child_source
+                   ON child_source.summary_id = parent_source.summary_id
                   AND child_source.parent_container_path = parent_source.container_path
                   AND child_source.source_kind = 'declared'
                   AND child_source.scope_ordinal = 0
-                 JOIN main.rust_crate_containers AS child
-                   ON child.topology_id = child_source.topology_id
-                  AND child.container_path = child_source.container_path
-                  AND child.placement IN ('mod_declaration', 'path_attribute')
-                 WHERE parent_source.topology_id = ?1
+                  AND child_source.placement IN ('mod_declaration', 'path_attribute')
+                 WHERE parent_source.summary_id = ?1
                    AND parent_source.rel_path = ?2
                    AND (parent_source.container_path = ?3
                         OR (parent_source.container_path > ?3 || '::'
                             AND parent_source.container_path < ?3 || ';'))",
             )?;
             let persisted_children = child_stmt
-                .query_map(
-                    params![topology_id, &changed.rel_path, root_module],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    },
-                )?
+                .query_map(params![summary_id, &changed.rel_path, root_module], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             for (parent_mod, child_mod, child_placement) in persisted_children {
                 let declared_by_path = child_placement == "path_attribute";
@@ -2698,7 +2721,7 @@ fn build_rust_overlay_delta_from_inputs(
                 });
                 if !survived {
                     enqueue_dead(
-                        DeadItem::Container(topology_id, crate_key, child_mod),
+                        DeadItem::Container(summary_id, crate_key, child_mod),
                         &mut dead_queue,
                         &mut dead_seen,
                     );
@@ -2718,13 +2741,13 @@ fn build_rust_overlay_delta_from_inputs(
                 let was_placed: bool = conn
                     .prepare_cached(
                         "SELECT EXISTS(
-                            SELECT 1 FROM main.rust_crate_container_sources
-                            WHERE topology_id = ?1 AND container_path = ?2
+                            SELECT 1 FROM temp.selected_rust_placement_sources
+                            WHERE summary_id = ?1 AND container_path = ?2
                               AND rel_path = ?3 AND source_kind = 'include'
                               AND scope_ordinal = 0
                          )",
                     )?
-                    .query_row(params![topology_id, &host_mod, &target_path], |row| {
+                    .query_row(params![summary_id, &host_mod, &target_path], |row| {
                         row.get(0)
                     })?;
                 if !was_placed {
@@ -2747,7 +2770,7 @@ fn build_rust_overlay_delta_from_inputs(
                 // Check unchanged co-hosts placed in `host_mod`.
                 if !unchanged_cohost_keeps_include(
                     conn,
-                    topology_id,
+                    summary_id,
                     &host_mod,
                     &target_path,
                     atoms,
@@ -2756,10 +2779,10 @@ fn build_rust_overlay_delta_from_inputs(
                 )? {
                     delta
                         .invalidated_containers
-                        .insert((topology_id, host_mod.clone()));
+                        .insert((summary_id, host_mod.clone()));
                     delta.invalidated_crate_keys.insert(crate_key);
                     enqueue_dead(
-                        DeadItem::IncludedFile(topology_id, crate_key, host_mod, target_path),
+                        DeadItem::IncludedFile(summary_id, crate_key, host_mod, target_path),
                         &mut dead_queue,
                         &mut dead_seen,
                     );
@@ -2782,22 +2805,18 @@ fn build_rust_overlay_delta_from_inputs(
                             None
                         };
                     if let Some(surface) = persisted_surface
-                        && item_macro_presence.surface_has_active_macro_effect(
-                            &surface,
-                            atoms,
-                            topology_id,
-                            true,
-                        )?
+                        && item_macro_presence
+                            .surface_has_active_macro_effect(&surface, atoms, summary_id, true)?
                     {
                         delta.global_invalidated = true;
-                        delta.broadly_invalidated_topologies.insert(topology_id);
+                        delta.broadly_invalidated_topologies.insert(summary_id);
                         delta.invalidated_crate_keys.insert(crate_key);
                     }
                 }
             }
 
             // 4. Added edges (side 1 minus persisted side 0 + topology).
-            let (root_module_dir, root_path_dir) = container_dirs(conn, topology_id, root_module)?;
+            let (root_module_dir, root_path_dir) = container_dirs(conn, summary_id, root_module)?;
 
             // 4a. Added external `mod` / `#[path]` routes.
             for new_route in &changed.side_1.module_routes {
@@ -2841,15 +2860,14 @@ fn build_rust_overlay_delta_from_inputs(
                         };
                         conn.prepare_cached(
                             "SELECT EXISTS(
-                            SELECT 1 FROM main.rust_crate_containers
-                            WHERE topology_id = ?1 AND container_path = ?2
+                            SELECT 1 FROM temp.selected_rust_placement_sources
+                            WHERE summary_id = ?1 AND container_path = ?2
                               AND placement = ?3
                          )",
                         )?
-                        .query_row(
-                            params![topology_id, &child_mod, expected_placement],
-                            |row| row.get(0),
-                        )?
+                        .query_row(params![summary_id, &child_mod, expected_placement], |row| {
+                            row.get(0)
+                        })?
                     } else {
                         matched_persisted
                     };
@@ -2860,7 +2878,7 @@ fn build_rust_overlay_delta_from_inputs(
                 delta.has_added_routes = true;
                 delta
                     .invalidated_containers
-                    .insert((topology_id, child_mod.clone()));
+                    .insert((summary_id, child_mod.clone()));
                 delta.invalidated_crate_keys.insert(crate_key);
                 let (scope_mod_dir, scope_path_dir) = advance_dirs_for_chain(
                     root_module_dir.clone(),
@@ -2877,7 +2895,7 @@ fn build_rust_overlay_delta_from_inputs(
                     Some(candidates) => {
                         for target_path in candidates {
                             delta.invalidated_files.insert(target_path.clone());
-                            delta.insert_added_file_topology(target_path.clone(), topology_id);
+                            delta.insert_added_file_topology(target_path.clone(), summary_id);
                             let child_placement_kind = if new_route.path_attribute.is_some() {
                                 "path_attribute"
                             } else {
@@ -2887,19 +2905,19 @@ fn build_rust_overlay_delta_from_inputs(
                             let next_path_dir = Some(parent_dir(&target_path).to_owned());
                             if added_walk_steps >= MAX_OVERLAY_TARGET_WALK_STEPS {
                                 delta.global_invalidated = true;
-                                delta.broadly_invalidated_topologies.insert(topology_id);
+                                delta.broadly_invalidated_topologies.insert(summary_id);
                                 delta.invalidated_crate_keys.insert(crate_key);
                             } else if target_path == changed.rel_path {
-                                delta.broadly_invalidated_topologies.insert(topology_id);
+                                delta.broadly_invalidated_topologies.insert(summary_id);
                                 delta.invalidated_crate_keys.insert(crate_key);
                             } else if added_target_seen.insert((
-                                topology_id,
+                                summary_id,
                                 child_mod.clone(),
                                 target_path.clone(),
                             )) {
                                 added_walk_steps += 1;
                                 added_target_queue.push_back(TransitiveTarget {
-                                    topology_id,
+                                    summary_id,
                                     crate_key,
                                     cfg_atoms: atoms.clone(),
                                     module_path: child_mod.clone(),
@@ -2914,7 +2932,7 @@ fn build_rust_overlay_delta_from_inputs(
                     }
                     None => {
                         delta.global_invalidated = true;
-                        delta.broadly_invalidated_topologies.insert(topology_id);
+                        delta.broadly_invalidated_topologies.insert(summary_id);
                     }
                 }
             }
@@ -2934,9 +2952,7 @@ fn build_rust_overlay_delta_from_inputs(
                 if !matched_persisted {
                     let child_mod = append_module_chain(root_module, &new_inline.chain);
                     delta.has_added_routes = true;
-                    delta
-                        .invalidated_containers
-                        .insert((topology_id, child_mod));
+                    delta.invalidated_containers.insert((summary_id, child_mod));
                     delta.invalidated_crate_keys.insert(crate_key);
                 }
             }
@@ -2958,13 +2974,13 @@ fn build_rust_overlay_delta_from_inputs(
                     (Some(target_path), RustSelectedActivation::Active) => conn
                         .prepare_cached(
                             "SELECT EXISTS(
-                                SELECT 1 FROM main.rust_crate_container_sources
-                                WHERE topology_id = ?1 AND container_path = ?2
+                                SELECT 1 FROM temp.selected_rust_placement_sources
+                                WHERE summary_id = ?1 AND container_path = ?2
                                   AND rel_path = ?3 AND source_kind = 'include'
                                   AND scope_ordinal = 0
                              )",
                         )?
-                        .query_row(params![topology_id, &host_mod, target_path], |row| {
+                        .query_row(params![summary_id, &host_mod, target_path], |row| {
                             row.get(0)
                         })?,
                     (_, RustSelectedActivation::Unknown) => {
@@ -3014,14 +3030,11 @@ fn build_rust_overlay_delta_from_inputs(
                             };
                         if let Some(surface) = target_surface
                             && item_macro_presence.surface_has_active_macro_effect(
-                                &surface,
-                                atoms,
-                                topology_id,
-                                true,
+                                &surface, atoms, summary_id, true,
                             )?
                         {
                             delta.global_invalidated = true;
-                            delta.broadly_invalidated_topologies.insert(topology_id);
+                            delta.broadly_invalidated_topologies.insert(summary_id);
                             delta.invalidated_crate_keys.insert(crate_key);
                         }
                     }
@@ -3030,12 +3043,12 @@ fn build_rust_overlay_delta_from_inputs(
                 delta.has_added_routes = true;
                 delta
                     .invalidated_containers
-                    .insert((topology_id, host_mod.clone()));
+                    .insert((summary_id, host_mod.clone()));
                 delta.invalidated_crate_keys.insert(crate_key);
                 match target_opt {
                     Some(target_path) => {
                         delta.invalidated_files.insert(target_path.clone());
-                        delta.insert_added_file_topology(target_path.clone(), topology_id);
+                        delta.insert_added_file_topology(target_path.clone(), summary_id);
                         let (scope_mod_dir, scope_path_dir) = advance_dirs_for_chain(
                             root_module_dir.clone(),
                             root_path_dir.clone(),
@@ -3044,19 +3057,19 @@ fn build_rust_overlay_delta_from_inputs(
                         );
                         if added_walk_steps >= MAX_OVERLAY_TARGET_WALK_STEPS {
                             delta.global_invalidated = true;
-                            delta.broadly_invalidated_topologies.insert(topology_id);
+                            delta.broadly_invalidated_topologies.insert(summary_id);
                             delta.invalidated_crate_keys.insert(crate_key);
                         } else if target_path == changed.rel_path {
-                            delta.broadly_invalidated_topologies.insert(topology_id);
+                            delta.broadly_invalidated_topologies.insert(summary_id);
                             delta.invalidated_crate_keys.insert(crate_key);
                         } else if added_target_seen.insert((
-                            topology_id,
+                            summary_id,
                             host_mod.clone(),
                             target_path.clone(),
                         )) {
                             added_walk_steps += 1;
                             added_target_queue.push_back(TransitiveTarget {
-                                topology_id,
+                                summary_id,
                                 crate_key,
                                 cfg_atoms: atoms.clone(),
                                 module_path: host_mod,
@@ -3070,7 +3083,7 @@ fn build_rust_overlay_delta_from_inputs(
                     }
                     None => {
                         delta.global_invalidated = true;
-                        delta.broadly_invalidated_topologies.insert(topology_id);
+                        delta.broadly_invalidated_topologies.insert(summary_id);
                     }
                 }
             }
@@ -3099,12 +3112,12 @@ fn build_rust_overlay_delta_from_inputs(
                     // An opaque item-position macro can generate a
                     // `#[macro_export]` macro or a cross-crate `#[path] mod`.
                     delta.global_invalidated = true;
-                    delta.broadly_invalidated_topologies.insert(topology_id);
+                    delta.broadly_invalidated_topologies.insert(summary_id);
                     delta.invalidated_crate_keys.insert(crate_key);
                     for module_path in touched_modules {
                         delta
                             .invalidated_containers
-                            .insert((topology_id, module_path));
+                            .insert((summary_id, module_path));
                     }
                 }
             }
@@ -3166,7 +3179,7 @@ fn build_rust_overlay_delta_from_inputs(
                 // A `#[macro_use]` change can expose or hide an item macro that
                 // generates a cross-crate `#[path] mod` route.
                 delta.global_invalidated = true;
-                delta.broadly_invalidated_topologies.insert(topology_id);
+                delta.broadly_invalidated_topologies.insert(summary_id);
                 delta.invalidated_crate_keys.insert(crate_key);
             }
 
@@ -3202,7 +3215,7 @@ fn build_rust_overlay_delta_from_inputs(
             }
             if macro_def_changed {
                 delta.global_invalidated = true;
-                delta.broadly_invalidated_topologies.insert(topology_id);
+                delta.broadly_invalidated_topologies.insert(summary_id);
                 delta.invalidated_crate_keys.insert(crate_key);
             }
 
@@ -3221,7 +3234,7 @@ fn build_rust_overlay_delta_from_inputs(
                             Some(&imp.own_cfg),
                             false,
                         ) != RustSelectedActivation::Inactive
-                        && item_macro_presence.import_may_affect_macros(topology_id, imp)?
+                        && item_macro_presence.import_may_affect_macros(summary_id, imp)?
                     {
                         macro_import_changed = true;
                         break;
@@ -3236,7 +3249,7 @@ fn build_rust_overlay_delta_from_inputs(
                                 Some(&imp.own_cfg),
                                 false,
                             ) != RustSelectedActivation::Inactive
-                            && item_macro_presence.import_may_affect_macros(topology_id, imp)?
+                            && item_macro_presence.import_may_affect_macros(summary_id, imp)?
                         {
                             macro_import_changed = true;
                             break;
@@ -3245,7 +3258,7 @@ fn build_rust_overlay_delta_from_inputs(
                 }
                 if macro_import_changed {
                     delta.global_invalidated = true;
-                    delta.broadly_invalidated_topologies.insert(topology_id);
+                    delta.broadly_invalidated_topologies.insert(summary_id);
                     delta.invalidated_crate_keys.insert(crate_key);
                 }
             }
@@ -3256,11 +3269,11 @@ fn build_rust_overlay_delta_from_inputs(
     let empty_atoms = BTreeSet::new();
     while let Some(item) = dead_queue.pop_front() {
         match item {
-            DeadItem::Container(topology_id, crate_key, container_path) => {
-                let atoms = topology_atoms.get(&topology_id).unwrap_or(&empty_atoms);
+            DeadItem::Container(summary_id, crate_key, container_path) => {
+                let atoms = topology_atoms.get(&summary_id).unwrap_or(&empty_atoms);
                 delta
                     .invalidated_containers
-                    .insert((topology_id, container_path.clone()));
+                    .insert((summary_id, container_path.clone()));
                 delta.invalidated_crate_keys.insert(crate_key);
 
                 // Every file placed in this dead container is invalidated.
@@ -3270,11 +3283,11 @@ fn build_rust_overlay_delta_from_inputs(
                 // does not invalidate the host file's own root placement.
                 let mut files_stmt = conn.prepare_cached(
                     "SELECT DISTINCT rel_path
-                     FROM main.rust_crate_container_sources
-                     WHERE topology_id = ?1 AND container_path = ?2 AND scope_ordinal = 0",
+                     FROM temp.selected_rust_placement_sources
+                     WHERE summary_id = ?1 AND container_path = ?2 AND scope_ordinal = 0",
                 )?;
                 let files = files_stmt
-                    .query_map(params![topology_id, &container_path], |row| {
+                    .query_map(params![summary_id, &container_path], |row| {
                         row.get::<_, String>(0)
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -3287,19 +3300,16 @@ fn build_rust_overlay_delta_from_inputs(
                             surface_cache.insert(blob_id, loaded.clone());
                             loaded
                         };
-                        if item_macro_presence.surface_has_active_macro_effect(
-                            &surface,
-                            atoms,
-                            topology_id,
-                            false,
-                        )? {
+                        if item_macro_presence
+                            .surface_has_active_macro_effect(&surface, atoms, summary_id, false)?
+                        {
                             delta.global_invalidated = true;
-                            delta.broadly_invalidated_topologies.insert(topology_id);
+                            delta.broadly_invalidated_topologies.insert(summary_id);
                         }
                     }
                     delta.insert_unplaced_file_placement(
                         rel_path.clone(),
-                        topology_id,
+                        summary_id,
                         container_path.clone(),
                     );
                     delta.invalidated_files.insert(rel_path);
@@ -3308,33 +3318,33 @@ fn build_rust_overlay_delta_from_inputs(
                 // Every child container under this dead container dies transitively.
                 let mut children_stmt = conn.prepare_cached(
                     "SELECT DISTINCT container_path
-                     FROM main.rust_crate_container_sources
-                     WHERE topology_id = ?1 AND parent_container_path = ?2",
+                     FROM temp.selected_rust_placement_sources
+                     WHERE summary_id = ?1 AND parent_container_path = ?2",
                 )?;
                 let children = children_stmt
-                    .query_map(params![topology_id, &container_path], |row| {
+                    .query_map(params![summary_id, &container_path], |row| {
                         row.get::<_, String>(0)
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 for child in children {
                     enqueue_dead(
-                        DeadItem::Container(topology_id, crate_key, child),
+                        DeadItem::Container(summary_id, crate_key, child),
                         &mut dead_queue,
                         &mut dead_seen,
                     );
                 }
             }
-            DeadItem::IncludedFile(topology_id, crate_key, container_path, rel_path) => {
-                let atoms = topology_atoms.get(&topology_id).unwrap_or(&empty_atoms);
+            DeadItem::IncludedFile(summary_id, crate_key, container_path, rel_path) => {
+                let atoms = topology_atoms.get(&summary_id).unwrap_or(&empty_atoms);
                 delta.insert_unplaced_file_placement(
                     rel_path.clone(),
-                    topology_id,
+                    summary_id,
                     container_path.clone(),
                 );
                 delta.invalidated_files.insert(rel_path.clone());
                 delta
                     .invalidated_containers
-                    .insert((topology_id, container_path.clone()));
+                    .insert((summary_id, container_path.clone()));
                 delta.invalidated_crate_keys.insert(crate_key);
 
                 let Some((blob_id, _)) = persisted_blob_for_path(conn, &rel_path)? else {
@@ -3347,14 +3357,11 @@ fn build_rust_overlay_delta_from_inputs(
                     surface_cache.insert(blob_id, loaded.clone());
                     loaded
                 };
-                if item_macro_presence.surface_has_active_macro_effect(
-                    &surface,
-                    atoms,
-                    topology_id,
-                    false,
-                )? {
+                if item_macro_presence
+                    .surface_has_active_macro_effect(&surface, atoms, summary_id, false)?
+                {
                     delta.global_invalidated = true;
-                    delta.broadly_invalidated_topologies.insert(topology_id);
+                    delta.broadly_invalidated_topologies.insert(summary_id);
                 }
 
                 // Any child container declared by this dead included file dies.
@@ -3364,14 +3371,14 @@ fn build_rust_overlay_delta_from_inputs(
                     let exists: bool = conn
                         .prepare_cached(
                             "SELECT EXISTS(
-                                SELECT 1 FROM main.rust_crate_containers
-                                WHERE topology_id = ?1 AND container_path = ?2
+                                SELECT 1 FROM temp.selected_rust_placement_sources
+                                WHERE summary_id = ?1 AND container_path = ?2
                              )",
                         )?
-                        .query_row(params![topology_id, &child], |row| row.get(0))?;
+                        .query_row(params![summary_id, &child], |row| row.get(0))?;
                     if exists {
                         enqueue_dead(
-                            DeadItem::Container(topology_id, crate_key, child),
+                            DeadItem::Container(summary_id, crate_key, child),
                             &mut dead_queue,
                             &mut dead_seen,
                         );
@@ -3382,14 +3389,14 @@ fn build_rust_overlay_delta_from_inputs(
                     let exists: bool = conn
                         .prepare_cached(
                             "SELECT EXISTS(
-                                SELECT 1 FROM main.rust_crate_containers
-                                WHERE topology_id = ?1 AND container_path = ?2
+                                SELECT 1 FROM temp.selected_rust_placement_sources
+                                WHERE summary_id = ?1 AND container_path = ?2
                              )",
                         )?
-                        .query_row(params![topology_id, &child], |row| row.get(0))?;
+                        .query_row(params![summary_id, &child], |row| row.get(0))?;
                     if exists {
                         enqueue_dead(
-                            DeadItem::Container(topology_id, crate_key, child),
+                            DeadItem::Container(summary_id, crate_key, child),
                             &mut dead_queue,
                             &mut dead_seen,
                         );
@@ -3405,18 +3412,18 @@ fn build_rust_overlay_delta_from_inputs(
                     let placed: bool = conn
                         .prepare_cached(
                             "SELECT EXISTS(
-                                SELECT 1 FROM main.rust_crate_container_sources
-                                WHERE topology_id = ?1 AND container_path = ?2
+                                SELECT 1 FROM temp.selected_rust_placement_sources
+                                WHERE summary_id = ?1 AND container_path = ?2
                                   AND rel_path = ?3 AND source_kind = 'include'
                                   AND scope_ordinal = 0
                              )",
                         )?
-                        .query_row(params![topology_id, &host_mod, &sub_target], |row| {
+                        .query_row(params![summary_id, &host_mod, &sub_target], |row| {
                             row.get(0)
                         })?;
                     if placed {
                         enqueue_dead(
-                            DeadItem::IncludedFile(topology_id, crate_key, host_mod, sub_target),
+                            DeadItem::IncludedFile(summary_id, crate_key, host_mod, sub_target),
                             &mut dead_queue,
                             &mut dead_seen,
                         );
@@ -3448,7 +3455,7 @@ fn build_rust_overlay_delta_from_inputs(
             delta.global_invalidated = true;
             delta
                 .broadly_invalidated_topologies
-                .insert(target.topology_id);
+                .insert(target.summary_id);
             delta.invalidated_crate_keys.insert(target.crate_key);
             continue;
         }
@@ -3466,7 +3473,7 @@ fn build_rust_overlay_delta_from_inputs(
                 delta.global_invalidated = true;
                 delta
                     .broadly_invalidated_topologies
-                    .insert(target.topology_id);
+                    .insert(target.summary_id);
                 delta.invalidated_crate_keys.insert(target.crate_key);
             }
         }
@@ -3481,10 +3488,10 @@ fn build_rust_overlay_delta_from_inputs(
                 let host_mod = append_module_chain(&target.module_path, &m.parent_chain);
                 delta
                     .invalidated_containers
-                    .insert((target.topology_id, host_mod));
+                    .insert((target.summary_id, host_mod));
                 delta
                     .broadly_invalidated_topologies
-                    .insert(target.topology_id);
+                    .insert(target.summary_id);
                 delta.invalidated_crate_keys.insert(target.crate_key);
                 delta.global_invalidated = true;
             }
@@ -3496,12 +3503,12 @@ fn build_rust_overlay_delta_from_inputs(
                 Some(&imp.own_cfg),
                 false,
             ) != RustSelectedActivation::Inactive
-                && item_macro_presence.import_may_affect_macros(target.topology_id, imp)?
+                && item_macro_presence.import_may_affect_macros(target.summary_id, imp)?
             {
                 delta.global_invalidated = true;
                 delta
                     .broadly_invalidated_topologies
-                    .insert(target.topology_id);
+                    .insert(target.summary_id);
                 delta.invalidated_crate_keys.insert(target.crate_key);
                 break;
             }
@@ -3513,7 +3520,7 @@ fn build_rust_overlay_delta_from_inputs(
                 let child_mod = append_module_chain(&target.module_path, &inline.chain);
                 delta
                     .invalidated_containers
-                    .insert((target.topology_id, child_mod));
+                    .insert((target.summary_id, child_mod));
             }
         }
         for route in &surface.module_routes {
@@ -3530,7 +3537,7 @@ fn build_rust_overlay_delta_from_inputs(
             let child_mod = format!("{parent_mod}::{}", route.module_name);
             delta
                 .invalidated_containers
-                .insert((target.topology_id, child_mod.clone()));
+                .insert((target.summary_id, child_mod.clone()));
             let (scope_mod_dir, scope_path_dir) = advance_dirs_for_chain(
                 target.module_dir.clone(),
                 target.path_dir.clone(),
@@ -3545,7 +3552,7 @@ fn build_rust_overlay_delta_from_inputs(
             ) {
                 for next_path in candidates {
                     delta.invalidated_files.insert(next_path.clone());
-                    delta.insert_added_file_topology(next_path.clone(), target.topology_id);
+                    delta.insert_added_file_topology(next_path.clone(), target.summary_id);
                     let kind = if route.path_attribute.is_some() {
                         "path_attribute"
                     } else {
@@ -3561,15 +3568,15 @@ fn build_rust_overlay_delta_from_inputs(
                         delta.global_invalidated = true;
                         delta
                             .broadly_invalidated_topologies
-                            .insert(target.topology_id);
+                            .insert(target.summary_id);
                         delta.invalidated_crate_keys.insert(target.crate_key);
                     } else if is_cycle {
                         delta
                             .broadly_invalidated_topologies
-                            .insert(target.topology_id);
+                            .insert(target.summary_id);
                         delta.invalidated_crate_keys.insert(target.crate_key);
                     } else if added_target_seen.insert((
-                        target.topology_id,
+                        target.summary_id,
                         child_mod.clone(),
                         next_path.clone(),
                     )) {
@@ -3577,7 +3584,7 @@ fn build_rust_overlay_delta_from_inputs(
                         let mut next_ancestors = target.ancestors.clone();
                         next_ancestors.push(next_path.clone());
                         added_target_queue.push_back(TransitiveTarget {
-                            topology_id: target.topology_id,
+                            summary_id: target.summary_id,
                             crate_key: target.crate_key,
                             cfg_atoms: target.cfg_atoms.clone(),
                             module_path: child_mod.clone(),
@@ -3593,7 +3600,7 @@ fn build_rust_overlay_delta_from_inputs(
                 delta.global_invalidated = true;
                 delta
                     .broadly_invalidated_topologies
-                    .insert(target.topology_id);
+                    .insert(target.summary_id);
                 delta.invalidated_crate_keys.insert(target.crate_key);
             }
         }
@@ -3611,10 +3618,10 @@ fn build_rust_overlay_delta_from_inputs(
             let host_mod = append_module_chain(&target.module_path, &inc.parent_chain);
             delta
                 .invalidated_containers
-                .insert((target.topology_id, host_mod.clone()));
+                .insert((target.summary_id, host_mod.clone()));
             if let Some(next_path) = join_relative(dir, &inc.relative_path) {
                 delta.invalidated_files.insert(next_path.clone());
-                delta.insert_added_file_topology(next_path.clone(), target.topology_id);
+                delta.insert_added_file_topology(next_path.clone(), target.summary_id);
                 let (scope_mod_dir, scope_path_dir) = advance_dirs_for_chain(
                     target.module_dir.clone(),
                     target.path_dir.clone(),
@@ -3631,15 +3638,15 @@ fn build_rust_overlay_delta_from_inputs(
                     delta.global_invalidated = true;
                     delta
                         .broadly_invalidated_topologies
-                        .insert(target.topology_id);
+                        .insert(target.summary_id);
                     delta.invalidated_crate_keys.insert(target.crate_key);
                 } else if is_cycle {
                     delta
                         .broadly_invalidated_topologies
-                        .insert(target.topology_id);
+                        .insert(target.summary_id);
                     delta.invalidated_crate_keys.insert(target.crate_key);
                 } else if added_target_seen.insert((
-                    target.topology_id,
+                    target.summary_id,
                     host_mod.clone(),
                     next_path.clone(),
                 )) {
@@ -3647,7 +3654,7 @@ fn build_rust_overlay_delta_from_inputs(
                     let mut next_ancestors = target.ancestors.clone();
                     next_ancestors.push(next_path.clone());
                     added_target_queue.push_back(TransitiveTarget {
-                        topology_id: target.topology_id,
+                        summary_id: target.summary_id,
                         crate_key: target.crate_key,
                         cfg_atoms: target.cfg_atoms.clone(),
                         module_path: host_mod,
@@ -3662,7 +3669,7 @@ fn build_rust_overlay_delta_from_inputs(
                 delta.global_invalidated = true;
                 delta
                     .broadly_invalidated_topologies
-                    .insert(target.topology_id);
+                    .insert(target.summary_id);
                 delta.invalidated_crate_keys.insert(target.crate_key);
             }
         }
@@ -3677,7 +3684,7 @@ fn build_rust_overlay_delta_from_inputs(
 
 fn unchanged_cohost_keeps_include(
     conn: &Connection,
-    topology_id: i64,
+    summary_id: i64,
     host_mod: &str,
     target_path: &str,
     atoms: &BTreeSet<String>,
@@ -3686,13 +3693,13 @@ fn unchanged_cohost_keeps_include(
 ) -> Result<bool> {
     let mut stmt = conn.prepare_cached(
         "SELECT DISTINCT source.rel_path, source.blob_id, source.container_path
-         FROM main.rust_crate_container_sources AS source
-         WHERE source.topology_id = ?1
+         FROM temp.selected_rust_placement_sources AS source
+         WHERE source.summary_id = ?1
            AND source.container_path = ?2
            AND source.rel_path <> ?3",
     )?;
     let rows = stmt
-        .query_map(params![topology_id, host_mod, target_path], |row| {
+        .query_map(params![summary_id, host_mod, target_path], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
@@ -3709,10 +3716,10 @@ fn unchanged_cohost_keeps_include(
         let root_containers: Vec<String> = conn
             .prepare_cached(
                 "SELECT DISTINCT container_path
-                 FROM main.rust_crate_container_sources
-                 WHERE topology_id = ?1 AND rel_path = ?2 AND scope_ordinal = 0",
+                 FROM temp.selected_rust_placement_sources
+                 WHERE summary_id = ?1 AND rel_path = ?2 AND scope_ordinal = 0",
             )?
-            .query_map(params![topology_id, &co_path], |row| row.get(0))?
+            .query_map(params![summary_id, &co_path], |row| row.get(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let surface = if let Some(cached) = surface_cache.get(&co_blob_id) {
             cached.clone()
@@ -3749,7 +3756,7 @@ mod persisted_macro_use_scope_tests {
         brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
         conn.pragma_update(None, "foreign_keys", false).unwrap();
         conn.execute_batch(
-            "INSERT INTO source_rust_module_manifests(root_provenance, blob_id, facts_version, root_occurrence_id, root_start_byte, root_end_byte) VALUES(0, 1, 1, 0, 0, 0);
+            "INSERT INTO source_rust_manifests(blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,macro_contexts_version,census_version,impl_count,boundary_count,arguments_version) VALUES(1,1,0,0,0,0,2,1,0,1,1,1,1,0,0,1);
              INSERT INTO source_imports(blob_id, import_id, statement, is_wildcard, is_global, is_macro_use, identifier, path_kind, declaration_occurrence_id, declaration_start_byte, declaration_end_byte)
                VALUES(1, 0, 'extern crate dep;', 0, 0, 0, 'dep', 'extern_crate', 0, 0, 1);
              INSERT INTO source_rust_import_contexts(declaration_start_byte, declaration_end_byte, blob_id, declaration_occurrence_id, owner_module, visibility, cfg_condition, macro_use_scope)

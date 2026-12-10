@@ -78,6 +78,19 @@ pub struct ListFunctionSourcesResult {
     pub records: Vec<FunctionSource>,
 }
 
+impl crate::searchtools::summaries::ReadCompleted for ListFunctionSourcesResult {
+    fn reports_complete(&self) -> bool {
+        self.incomplete.is_empty()
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        self.incomplete.push(reason.into());
+    }
+}
+
 /// Inventory one analyzer generation. All grouping and output live only for this query;
 /// each file's indexed source is fetched once and dropped after its records are built.
 pub fn list_function_sources(
@@ -160,7 +173,7 @@ fn list_function_sources_with_selection(
     };
     let mut by_file: HashMap<ProjectFile, Vec<(CodeUnit, Option<bool>)>> = HashMap::new();
     let answer = select(&paths);
-    let units = match answer.into_inventory_result() {
+    let mut units = match answer.into_inventory_result() {
         Ok(units) => units,
         Err(reason) => {
             analyzer.record_query_incomplete(reason);
@@ -170,43 +183,45 @@ fn list_function_sources_with_selection(
             };
         }
     };
-    for unit in units {
-        if unit.is_synthetic() || !unit.is_function() {
-            continue;
-        }
-        let file = unit.source();
-        let rel_path = path_utils::rel_path_string(file);
-        if paths
-            .as_ref()
-            .is_some_and(|paths| !paths.contains(&rel_path))
-        {
-            continue;
-        }
-        let language = Language::from_path(file.rel_path());
-        // An unclassified function is kept with an unknown status: it belongs
-        // to the inventory either way. Only a request that excludes tests
-        // depends on the verdict, so only that one is incomplete.
-        let is_test = if test_paths::is_test_like_path(&rel_path, language) {
-            Some(true)
-        } else {
-            match analyzer.in_test_region(&unit) {
-                Ok(value) => Some(value),
-                Err(reason) => {
-                    if !params.include_tests {
-                        analyzer.record_query_incomplete(reason);
-                    }
-                    None
-                }
+    analyzer.with_batched_route_reads(&mut || {
+        for unit in units.drain(..) {
+            if unit.is_synthetic() || !unit.is_function() {
+                continue;
             }
-        };
-        if is_test == Some(true) && !params.include_tests {
-            continue;
+            let file = unit.source();
+            let rel_path = path_utils::rel_path_string(file);
+            if paths
+                .as_ref()
+                .is_some_and(|paths| !paths.contains(&rel_path))
+            {
+                continue;
+            }
+            let language = Language::from_path(file.rel_path());
+            // An unclassified function is kept with an unknown status: it belongs
+            // to the inventory either way. Only a request that excludes tests
+            // depends on the verdict, so only that one is incomplete.
+            let is_test = if test_paths::is_test_like_path(&rel_path, language) {
+                Some(true)
+            } else {
+                match analyzer.in_test_region(&unit) {
+                    Ok(value) => Some(value),
+                    Err(reason) => {
+                        if !params.include_tests {
+                            analyzer.record_query_incomplete(reason);
+                        }
+                        None
+                    }
+                }
+            };
+            if is_test == Some(true) && !params.include_tests {
+                continue;
+            }
+            by_file
+                .entry(file.clone())
+                .or_default()
+                .push((unit, is_test));
         }
-        by_file
-            .entry(file.clone())
-            .or_default()
-            .push((unit, is_test));
-    }
+    });
     let mut files: Vec<_> = by_file.into_iter().collect();
     files.sort_by(|(left, _), (right, _)| left.rel_path().cmp(right.rel_path()));
     let mut result = ListFunctionSourcesResult::default();
@@ -357,7 +372,8 @@ mod tests {
             analyzer
                 .test_hooks()
                 .reset_full_declaration_scan_count_for_test();
-            store.take_mounted_declarations_hydrated_for_test();
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .take_mounted_declarations_hydrated_for_test();
             let result = list_function_sources(
                 analyzer,
                 ListFunctionSourcesParams {
@@ -380,7 +396,10 @@ mod tests {
                 0,
                 "a delegate fell back to the all_declarations filter"
             );
-            hydrated.push(store.take_mounted_declarations_hydrated_for_test());
+            hydrated.push(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .take_mounted_declarations_hydrated_for_test(),
+            );
         }
         // Per-file SQL ran, and it hydrated only the requested file's rows.
         assert!(hydrated[0] > 0, "{hydrated:?}");
@@ -418,9 +437,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn colliding_indexed_identities_are_incomplete() {
-        use brokk_bifrost_analysis::analyzer::store::liveness::{LivePathEntry, LivePathMap};
         use brokk_bifrost_analysis::{CodeUnitIndex, TreeSitterAnalyzer};
         use brokk_bifrost_js_ts_analysis::analyzer::javascript::JavascriptAdapter;
+        use brokk_bifrost_store::analyzer::store::liveness::{LivePathEntry, LivePathMap};
         let project = InlineTestProject::new()
             .file("src/api.js", "function work() {}\n")
             .file("healthy.js", "function healthy() {}\n")
@@ -702,11 +721,10 @@ mod tests {
         );
         let healthy = serde_json::to_vec(&list_function_sources(&analyzer, params())).unwrap();
         for failed in ["owner.cpp", "donor.h", "healthy.cpp"] {
-            analyzer
-                .inner()
-                .store_context
-                .store
-                .inject_declaration_read_failure_for_test(failed);
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.inner().store_context.store.as_ref(),
+            )
+            .inject_declaration_read_failure_for_test(failed);
             let reference = list_function_sources_with_selection(&analyzer, params(), |_| {
                 full_inventory(&analyzer)
             });

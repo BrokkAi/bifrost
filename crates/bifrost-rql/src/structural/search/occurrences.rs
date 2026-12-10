@@ -24,6 +24,7 @@ use super::results::{
     CodeQueryDiagnostic, CodeQueryDiagnosticCode, CodeQueryDiagnosticImpact, CodeQueryRange,
 };
 use super::traversal_memo::{self, TraversalMemo};
+use super::{GapCapture, WorkspaceRelativePath};
 use crate::analyzer::{IAnalyzer, Language, ProjectFile};
 use crate::cancellation::CancellationToken;
 use crate::hash::{HashMap, HashSet};
@@ -31,10 +32,16 @@ use brokk_bifrost_analysis::analyzer::capture_query_reads;
 use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
 use brokk_bifrost_analysis::analyzer::structural::provider::StructuralSyntaxLimitedOutcome;
 use brokk_bifrost_analysis::analyzer::workspace_authority::{CaptureScopedMemo, memo_attribution};
+use brokk_bifrost_core::analyzer::reuse_verdict::CarriesReuseVerdict;
 use brokk_bifrost_rql::OccurrenceFilter;
 use std::sync::{Arc, Mutex};
 
 type OccurrenceFileKey = (ProjectFile, Vec<OccurrenceRole>);
+type OccurrenceTargetAnswer = (
+    OccurrenceTarget,
+    Option<brokk_bifrost_analysis::analyzer::QueryReadIncomplete>,
+    Vec<brokk_bifrost_core::analyzer::model::CodeUnit>,
+);
 
 /// Complete occurrence products retained by an explicitly scoped row-family
 /// session. Diagnostic suppression stays query-local in
@@ -45,7 +52,7 @@ pub(super) struct OccurrenceTraversalStore {
     /// Demand-resolved target outcomes reused only inside the surrounding
     /// row-family session. The session pins the workspace and model snapshot;
     /// keys retain the exact occurrence role.
-    targets: TraversalMemo<OccurrenceKey, OccurrenceTarget>,
+    targets: TraversalMemo<OccurrenceKey, OccurrenceTargetAnswer>,
     derivations: usize,
     reuses: usize,
 }
@@ -63,8 +70,20 @@ impl Default for OccurrenceTraversalStore {
 
 impl OccurrenceTraversalStore {
     #[cfg(test)]
+    pub(super) fn target_count(&self) -> usize {
+        self.targets
+            .account(|entries| entries.lock().unwrap().len())
+    }
+
+    #[cfg(test)]
     pub(super) fn stats(&self) -> (usize, usize) {
         (self.derivations, self.reuses)
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_targets(&self) -> usize {
+        self.targets
+            .account(|entries| entries.lock().unwrap().len())
     }
 }
 
@@ -109,7 +128,7 @@ impl RustMacroRanges {
 pub(super) struct OccurrenceTraversalCache {
     pub(super) reporting: OccurrenceReportingState,
     files: CaptureScopedMemo<HashMap<OccurrenceFileKey, Arc<OccurrenceFileResult>>>,
-    targets: CaptureScopedMemo<HashMap<OccurrenceKey, OccurrenceTarget>>,
+    targets: CaptureScopedMemo<HashMap<OccurrenceKey, OccurrenceTargetAnswer>>,
     complete_families: CaptureScopedMemo<HashMap<ProjectFile, HashSet<OccurrenceRole>>>,
     shared: Option<Arc<Mutex<OccurrenceTraversalStore>>>,
     selected_ast_ids: Option<Arc<std::collections::HashSet<String>>>,
@@ -118,9 +137,14 @@ pub(super) struct OccurrenceTraversalCache {
     /// A cancelled inventory never enters the cache.
     rust_macro_ranges: HashMap<ProjectFile, RustMacroRanges>,
     rust_macro_syntax: CaptureScopedMemo<BoundedFileLru<ProjectFile, CachedRustMacroSyntax>>,
-    rust_macro_access:
-        CaptureScopedMemo<HashMap<(ProjectFile, usize, usize), CachedRustMacroAccess>>,
     rust_macro_index: CaptureScopedMemo<HashMap<ProjectFile, Arc<RustMacroAccessIndex>>>,
+    definition_sources: CaptureScopedMemo<
+        Option<
+            brokk_bifrost_core::retention_budget::BudgetRegion<ProjectFile, CachedDefinitionSource>,
+        >,
+    >,
+    #[cfg(test)]
+    pub(super) definition_source_builds: usize,
     #[cfg(test)]
     pub(super) rust_macro_proof_evaluations: usize,
     #[cfg(test)]
@@ -136,16 +160,29 @@ pub(super) struct OccurrenceTraversalCache {
 }
 
 #[derive(Default)]
-pub(super) struct OccurrenceReportingState {}
+pub(super) struct OccurrenceReportingState {
+    // One file/reason producer contributes once even if several rows replay it.
+    gap_sites: HashSet<(ProjectFile, u8, Option<OccurrenceRole>)>,
+}
 
-struct CachedRustMacroSyntax {
-    outcome: Arc<StructuralSyntaxLimitedOutcome>,
-    exported: Option<Arc<brokk_bifrost_rust_analysis::analyzer::MacroDefinitionInventory>>,
+struct CachedDefinitionSource {
+    content_identity: crate::analyzer::semantic::ContentIdentity,
+    source: brokk_bifrost_analysis::analyzer::usages::get_definition::PreparedDefinitionSource,
+    facts: Arc<crate::analyzer::structural::FileFacts>,
     reads: QueryReadReceipt,
 }
 
-struct CachedRustMacroAccess {
-    proof: Option<brokk_bifrost_rust_analysis::analyzer::RustMacroBindingAccess>,
+impl brokk_bifrost_core::retention_budget::RetainedBytes for CachedDefinitionSource {
+    fn retained_bytes(&self) -> usize {
+        // FileFacts owns its own charge; this entry only holds its Arc.
+        std::mem::size_of::<Self>() + self.source.retained_bytes() + self.reads.retained_bytes()
+    }
+}
+
+struct CachedRustMacroSyntax {
+    outcome: Arc<StructuralSyntaxLimitedOutcome>,
+    exported:
+        Option<Arc<Box<dyn brokk_bifrost_analysis::analyzer::i_analyzer::PreparedMacroInventory>>>,
     reads: QueryReadReceipt,
 }
 
@@ -187,79 +224,157 @@ impl OccurrenceTraversalCache {
         let ranges = self.rust_macro_ranges.get(file).expect("inventoried file");
         let attribution = memo_attribution(analyzer);
         let index = self.rust_macro_index.read_mut(&attribution, |indexes| {
-            Arc::clone(indexes.entry(file.clone()).or_insert_with(|| {
+            if let Some(index) = indexes.get(file) {
+                return Arc::clone(index);
+            }
+            {
                 #[cfg(test)]
-                { self.rust_macro_index_builds += 1; }
+                {
+                    self.rust_macro_index_builds += 1;
+                }
                 // Bind all scoped memos in the enclosing capture. Receipt
                 // captures below replay reads without accessing another memo.
-                let (syntax, inventory, syntax_reads) = self.rust_macro_syntax.read_mut(&attribution, |syntax| {
-                    if let Some(cached) = syntax.get(file) {
-                        return (Arc::clone(&cached.outcome), cached.exported.clone(), cached.reads.clone());
-                    }
-                    let ((outcome, inventory), reads) = QueryReadReceipt::capture(analyzer, || {
-                        let outcome = analyzer.structural_fact_providers().into_iter()
-                            .find(|provider| provider.structural_language() == Language::Rust)
-                            .map_or(StructuralSyntaxLimitedOutcome::Unavailable, |provider| {
-                                provider.structural_syntax_limited(file, usize::MAX, cancellation)
+                let (syntax, inventory, syntax_reads) =
+                    self.rust_macro_syntax.read_mut(&attribution, |syntax| {
+                        if let Some(cached) = syntax.get(file) {
+                            return (
+                                Arc::clone(&cached.outcome),
+                                cached.exported.clone(),
+                                cached.reads.clone(),
+                            );
+                        }
+                        let ((outcome, inventory), reads) =
+                            QueryReadReceipt::capture(analyzer, || {
+                                let outcome = analyzer
+                                    .structural_fact_providers()
+                                    .into_iter()
+                                    .find(|provider| {
+                                        provider.structural_language() == Language::Rust
+                                    })
+                                    .map_or(
+                                        StructuralSyntaxLimitedOutcome::Unavailable,
+                                        |provider| {
+                                            provider.structural_syntax_limited(
+                                                file,
+                                                usize::MAX,
+                                                cancellation,
+                                            )
+                                        },
+                                    );
+                                let inventory = match &outcome {
+                                    StructuralSyntaxLimitedOutcome::Available(syntax) => {
+                                        #[cfg(test)]
+                                        {
+                                            self.rust_macro_definition_builds += 1;
+                                        }
+                                        analyzer
+                                            .prepare_macro_inventory(
+                                                file,
+                                                syntax.prepared(),
+                                                &|| {
+                                                    !cancellation.is_some_and(
+                                                        CancellationToken::is_cancelled,
+                                                    )
+                                                },
+                                            )
+                                            .map(Arc::new)
+                                    }
+                                    stopped @ StructuralSyntaxLimitedOutcome::Stopped(_) => {
+                                        analyzer.join_reuse_verdict(stopped.reuse_verdict());
+                                        None
+                                    }
+                                    StructuralSyntaxLimitedOutcome::Exceeded { .. }
+                                    | StructuralSyntaxLimitedOutcome::Cancelled
+                                    | StructuralSyntaxLimitedOutcome::Unavailable => None,
+                                };
+                                (outcome, inventory)
                             });
-                        let inventory = match &outcome {
-                            StructuralSyntaxLimitedOutcome::Available(syntax) => {
-                                #[cfg(test)]
-                                { self.rust_macro_definition_builds += 1; }
-                                brokk_bifrost_rust_analysis::analyzer::MacroDefinitionInventory::build(
-                                    syntax.prepared().tree(), syntax.prepared().source(),
-                                    &|| !cancellation.is_some_and(CancellationToken::is_cancelled),
-                                ).ok().map(Arc::new)
-                            }
-                            _ => None,
+                        let cached = CachedRustMacroSyntax {
+                            outcome: Arc::new(outcome),
+                            exported: inventory,
+                            reads,
                         };
-                        (outcome, inventory)
-                    });
-                    let cached = CachedRustMacroSyntax { outcome: Arc::new(outcome), exported: inventory, reads };
-                    let loaded = (Arc::clone(&cached.outcome), cached.exported.clone(), cached.reads.clone());
-                    syntax.insert(file.clone(), cached);
-                    loaded
-                });
-                let mut opaque = Vec::new();
-                let mut named: HashMap<String, Vec<(usize, usize)>> = HashMap::default();
-                let mut receipts = Vec::new();
-                self.rust_macro_access.read_mut(&attribution, |access| {
-                    for &range in &ranges.ranges {
-                        let cached = access.entry((file.clone(), range.0, range.1)).or_insert_with(|| {
-                            #[cfg(test)]
-                            { self.rust_macro_proof_evaluations += 1; }
-                            let (proof, reads) = QueryReadReceipt::capture(analyzer, || {
-                                syntax_reads.replay(analyzer);
-                                let StructuralSyntaxLimitedOutcome::Available(syntax) = syntax.as_ref() else { return None; };
-                                brokk_bifrost_rust_analysis::analyzer::rust_macro_binding_access(
-                                    analyzer, file, syntax.prepared(), inventory.as_deref()?, range.0..range.1,
-                                    &|| !cancellation.is_some_and(CancellationToken::is_cancelled),
-                                )
-                            });
-                            CachedRustMacroAccess { proof, reads }
-                        });
-                        match &cached.proof {
-                            None => opaque.push(range),
-                            Some(proof) => {
-                                for name in proof.accessed_names() {
-                                    named.entry(name.to_owned()).or_default().push(range);
-                                }
+                        let loaded = (
+                            Arc::clone(&cached.outcome),
+                            cached.exported.clone(),
+                            cached.reads.clone(),
+                        );
+                        match cached.outcome.as_ref() {
+                            StructuralSyntaxLimitedOutcome::Stopped(_) => {}
+                            StructuralSyntaxLimitedOutcome::Available(_)
+                            | StructuralSyntaxLimitedOutcome::Exceeded { .. }
+                            | StructuralSyntaxLimitedOutcome::Cancelled
+                            | StructuralSyntaxLimitedOutcome::Unavailable => {
+                                syntax.insert(file.clone(), cached);
                             }
                         }
-                        receipts.push(cached.reads.clone());
-                    }
-                });
-                let (_, reads) = QueryReadReceipt::capture(analyzer, || {
+                        loaded
+                    });
+                let mut opaque = Vec::new();
+                let mut named: HashMap<String, Vec<(usize, usize)>> = HashMap::default();
+                let (proofs, reads) = QueryReadReceipt::capture(analyzer, || {
                     syntax_reads.replay(analyzer);
-                    for receipt in receipts { receipt.replay(analyzer); }
+                    let syntax = match syntax.as_ref() {
+                        StructuralSyntaxLimitedOutcome::Available(syntax) => syntax,
+                        StructuralSyntaxLimitedOutcome::Exceeded { .. }
+                        | StructuralSyntaxLimitedOutcome::Stopped(_)
+                        | StructuralSyntaxLimitedOutcome::Cancelled
+                        | StructuralSyntaxLimitedOutcome::Unavailable => {
+                            return vec![None; ranges.ranges.len()];
+                        }
+                    };
+                    let Some(inventory) = inventory.as_deref() else {
+                        return vec![None; ranges.ranges.len()];
+                    };
+                    let requests = ranges
+                        .ranges
+                        .iter()
+                        .map(|&(start, end)| start..end)
+                        .collect::<Vec<_>>();
+                    #[cfg(test)]
+                    {
+                        self.rust_macro_proof_evaluations += requests.len();
+                    }
+                    inventory.accessed_names_batch(
+                        analyzer,
+                        file,
+                        syntax.prepared(),
+                        &requests,
+                        &|| !cancellation.is_some_and(CancellationToken::is_cancelled),
+                    )
                 });
-                Arc::new(RustMacroAccessIndex {
+                assert_eq!(proofs.len(), ranges.ranges.len());
+                for (&range, proof) in ranges.ranges.iter().zip(proofs) {
+                    match proof {
+                        None => opaque.push(range),
+                        Some(proof) => {
+                            for name in proof {
+                                named.entry(name).or_default().push(range);
+                            }
+                        }
+                    }
+                }
+                let cacheable = match syntax.as_ref() {
+                    StructuralSyntaxLimitedOutcome::Stopped(_) => false,
+                    StructuralSyntaxLimitedOutcome::Available(_)
+                    | StructuralSyntaxLimitedOutcome::Exceeded { .. }
+                    | StructuralSyntaxLimitedOutcome::Cancelled
+                    | StructuralSyntaxLimitedOutcome::Unavailable => true,
+                };
+                let index = Arc::new(RustMacroAccessIndex {
                     all: ranges.clone(),
                     opaque: RustMacroRanges::new(opaque),
-                    named: named.into_iter().map(|(name, ranges)| (name, RustMacroRanges::new(ranges))).collect(),
+                    named: named
+                        .into_iter()
+                        .map(|(name, ranges)| (name, RustMacroRanges::new(ranges)))
+                        .collect(),
                     reads,
-                })
-            }))
+                });
+                if cacheable {
+                    indexes.insert(file.clone(), Arc::clone(&index));
+                }
+                index
+            }
         });
         index.reads.replay(analyzer);
         Some(index)
@@ -386,6 +501,9 @@ impl OccurrenceTraversalCache {
             let (value, built) =
                 traversal_memo::derive(&shared.files, analyzer, key.clone(), build, |value| {
                     key.1.iter().all(|role| value.completeness.covers(*role))
+                        && value.rows.iter().all(|row| {
+                            super::pipeline::occurrence_target_execution_cause(row).is_none()
+                        })
                 })
                 .ok()?;
             if built {
@@ -449,13 +567,21 @@ impl OccurrenceTraversalCache {
             if let Some(target) = self.targets.read(&memo_attribution(analyzer), |targets| {
                 targets.get(&key).cloned()
             }) {
-                row.target = target.clone();
+                (
+                    row.target,
+                    row.resolution_incompleteness,
+                    row.forward_candidates,
+                ) = target.clone();
             } else if shareable
                 && let Some(target) = shared
                     .as_ref()
                     .and_then(|shared| traversal_memo::cached(&shared.targets, analyzer, &key))
             {
-                row.target = target.clone();
+                (
+                    row.target,
+                    row.resolution_incompleteness,
+                    row.forward_candidates,
+                ) = target.clone();
                 self.targets
                     .read_mut(&memo_attribution(analyzer), |targets| {
                         targets.insert(key, target.clone())
@@ -473,12 +599,64 @@ impl OccurrenceTraversalCache {
 
         if !pending_rows.is_empty() {
             let token = cancellation.cloned().unwrap_or_default();
+            // Bind the file window to the enclosing capture, not the fresh
+            // per-batch capture. Replay preparation into each target receipt.
+            let prepared = if crate::analyzer::common::language_for_file(file) == Language::Rust {
+                self.definition_sources.read_mut(&memo_attribution(analyzer), |slot| {
+                    if slot.is_none() {
+                        let owner = analyzer.owned_lookup_memo()?;
+                        *slot = Some(owner.owner().region("rql.binding-target-source", Some(1)));
+                    }
+                    let region = slot.as_ref().expect("the region was initialized");
+                    if let Some(cached) = region.get(file)
+                        && cached.content_identity == pending_rows[0].content_identity
+                    {
+                        return Some(brokk_bifrost_core::retention_budget::BudgetedValue::Retained(cached));
+                    }
+                    if token.is_cancelled() {
+                        return None;
+                    }
+                    #[cfg(test)]
+                    { self.definition_source_builds += 1; }
+                    let (loaded, reads) = QueryReadReceipt::capture(analyzer, || {
+                        let facts = analyzer.structural_fact_providers().into_iter()
+                            .find(|provider| provider.structural_language() == Language::Rust)?
+                            .structural_facts(file)?;
+                        assert_eq!(facts.source_identity(), pending_rows[0].content_identity);
+                        let source = brokk_bifrost_analysis::analyzer::usages::get_definition::PreparedDefinitionSource::for_occurrences(
+                            analyzer, file, Arc::from(facts.source()),
+                        )?;
+                        Some((source, facts))
+                    });
+                    let (source, facts) = loaded?;
+                    Some(region.insert(file.clone(), CachedDefinitionSource {
+                        content_identity: pending_rows[0].content_identity, source, facts, reads,
+                    }))
+                })
+            } else {
+                None
+            };
             let (outcome, reads) = capture_query_reads(analyzer, || {
-                derive_targets_for_rows(analyzer, file, &mut pending_rows, &token)
+                if let Some(prepared) = &prepared {
+                    prepared.reads.replay(analyzer);
+                    super::super::occurrence_rows::resolve_occurrence_targets_for_rows_prepared(
+                        analyzer,
+                        file,
+                        &mut pending_rows,
+                        &prepared.facts,
+                        &prepared.source,
+                        &token,
+                    )
+                } else {
+                    derive_targets_for_rows(analyzer, file, &mut pending_rows, &token)
+                }
             });
             if outcome.is_err() {
                 return false;
             }
+            // Every retained target replays this whole batch receipt. A gap
+            // on any sibling therefore prevents sharing every answer.
+            let batch_operational = reads.channels().bound_to_execution();
             let mut shared = shared_store.as_ref().map(|shared_store| {
                 shared_store
                     .lock()
@@ -495,9 +673,20 @@ impl OccurrenceTraversalCache {
                 );
                 self.targets
                     .read_mut(&memo_attribution(analyzer), |targets| {
-                        targets.insert(key.clone(), row.target.clone())
+                        targets.insert(
+                            key.clone(),
+                            (
+                                row.target.clone(),
+                                row.resolution_incompleteness.clone(),
+                                row.forward_candidates.clone(),
+                            ),
+                        )
                     });
-                if shareable && let Some(shared) = shared.as_deref_mut() {
+                if shareable
+                    && !batch_operational
+                    && super::pipeline::occurrence_target_execution_cause(&row).is_none()
+                    && let Some(shared) = shared.as_deref_mut()
+                {
                     let _chosen = traversal_memo::derive(
                         &shared.targets,
                         analyzer,
@@ -508,7 +697,11 @@ impl OccurrenceTraversalCache {
                                 reads.keys(),
                                 reads.channels(),
                             );
-                            Ok::<_, std::convert::Infallible>(row.target)
+                            Ok::<_, std::convert::Infallible>((
+                                row.target,
+                                row.resolution_incompleteness,
+                                row.forward_candidates,
+                            ))
                         },
                         |_| true,
                     )
@@ -521,7 +714,11 @@ impl OccurrenceTraversalCache {
             if row.class == OccurrenceClass::Reference
                 && matches!(&row.target, OccurrenceTarget::NotDerived)
             {
-                row.target = self
+                (
+                    row.target,
+                    row.resolution_incompleteness,
+                    row.forward_candidates,
+                ) = self
                     .targets
                     .read(&memo_attribution(analyzer), |targets| {
                         targets.get(&OccurrenceKey::from_row(row)).cloned()
@@ -579,7 +776,7 @@ impl OccurrenceTraversalCache {
         filter: &OccurrenceFilter,
         diagnostics: &mut Vec<CodeQueryDiagnostic>,
     ) {
-        self.report_completeness_inner(file, result, filter, false, diagnostics);
+        self.report_completeness_inner(file, result, filter, false, None, diagnostics);
     }
 
     /// Report a derivation gap scoped to the file when the caller's rows are file-local.
@@ -590,7 +787,18 @@ impl OccurrenceTraversalCache {
         filter: &OccurrenceFilter,
         diagnostics: &mut Vec<CodeQueryDiagnostic>,
     ) {
-        self.report_completeness_inner(file, result, filter, true, diagnostics);
+        self.report_completeness_inner(file, result, filter, true, None, diagnostics);
+    }
+
+    pub(super) fn report_subtree_completeness(
+        &mut self,
+        file: &ProjectFile,
+        result: &OccurrenceFileResult,
+        filter: &OccurrenceFilter,
+        subtree: Option<super::row_relations::OccurrenceSubtree>,
+        diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    ) {
+        self.report_completeness_inner(file, result, filter, true, subtree, diagnostics);
     }
 
     fn report_completeness_inner(
@@ -599,6 +807,7 @@ impl OccurrenceTraversalCache {
         result: &OccurrenceFileResult,
         filter: &OccurrenceFilter,
         attribute_file: bool,
+        subtree: Option<super::row_relations::OccurrenceSubtree>,
         diagnostics: &mut Vec<CodeQueryDiagnostic>,
     ) {
         let OccurrenceCompleteness::Incomplete { reasons, .. } = &result.completeness else {
@@ -607,20 +816,56 @@ impl OccurrenceTraversalCache {
         let language = crate::analyzer::common::language_for_file(file);
         let required = filter.required_roles();
         for reason in reasons {
+            if let (
+                Some(subtree),
+                OccurrenceIncompleteReason::AmbiguousRole {
+                    content_identity,
+                    nodes,
+                    ..
+                },
+            ) = (subtree, reason)
+                && !subtree.contains_ambiguity(*content_identity, nodes)
+            {
+                continue;
+            }
             match reason {
                 OccurrenceIncompleteReason::RoleUnsupported(role)
-                | OccurrenceIncompleteReason::NamespaceUnknown(role) => {
+                | OccurrenceIncompleteReason::NamespaceUnknown(role)
+                | OccurrenceIncompleteReason::AmbiguousRole { role, .. } => {
                     if !required.contains(role) {
                         continue;
                     }
                     let code = CodeQueryDiagnosticCode::OccurrenceRoleUnsupported;
+                    let reason_kind = u8::from(matches!(
+                        reason,
+                        OccurrenceIncompleteReason::NamespaceUnknown(_)
+                            | OccurrenceIncompleteReason::AmbiguousRole { .. }
+                    ));
+                    if self
+                        .reporting
+                        .gap_sites
+                        .insert((file.clone(), reason_kind, Some(*role)))
+                    {
+                        let cause = if reason_kind == 0 {
+                            format!("Occurrence role {} is unsupported", role.label())
+                        } else {
+                            format!("Occurrence role {} has an unknown namespace", role.label())
+                        };
+                        GapCapture::record_gap_site(
+                            code,
+                            WorkspaceRelativePath::try_from_path(file.rel_path())
+                                .ok()
+                                .and_then(|path| super::GapSite::site(path, None, &cause)),
+                        );
+                    }
                     let file_origin = super::DiagnosticOriginPaths::single_file(file);
                     let (message, withheld_rows_path) = match reason {
-                        OccurrenceIncompleteReason::NamespaceUnknown(_) => {
+                        OccurrenceIncompleteReason::NamespaceUnknown(_)
+                        | OccurrenceIncompleteReason::AmbiguousRole { .. } => {
                             let withheld_rows_path = attribute_file
                                 .then(|| super::attributed_rows_path(file))
                                 .flatten();
-                            let message = format!(
+                            let message = brokk_bifrost_core::bounded_prose!(
                                 "structural adapter for {} cannot assign a namespace to occurrence role(s): {}",
                                 language.config_label(),
                                 role.label()
@@ -638,7 +883,7 @@ impl OccurrenceTraversalCache {
                             (message, withheld_rows_path)
                         }
                         _ => {
-                            let message = QueryFeatures::for_occurrence_filter(filter)
+                            let message_text = QueryFeatures::for_occurrence_filter(filter)
                                 .unsupported_by(|feature| {
                                     !matches!(
                                         feature,
@@ -649,6 +894,7 @@ impl OccurrenceTraversalCache {
                                 .first()
                                 .expect("one unsupported occurrence role yields one diagnostic")
                                 .message();
+                            let message = brokk_bifrost_core::bounded_prose!("{message_text}");
                             if let Some(existing) = diagnostics.iter_mut().rev().find(|d| {
                                 d.code == code
                                     && d.language == language.config_label()
@@ -662,11 +908,20 @@ impl OccurrenceTraversalCache {
                             (message, None)
                         }
                     };
+                    // Namespace uncertainty can omit only this file's
+                    // occurrence rows when the caller requested locality.
+                    let _proof = withheld_rows_path.as_deref().map(|path| {
+                        GapCapture::local_diagnostic_proof(
+                            code,
+                            WorkspaceRelativePath::new(path).ok(),
+                        )
+                    });
                     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                         origin_paths: file_origin,
                         ambiguity_sites: Vec::new(),
                         has_non_utf8_refusal: false,
                         refusal_sites: Default::default(),
+                        undecided_call_sites: Default::default(),
                         call_relation_facts: None,
                         uses_omissions: Vec::new(),
                         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -688,6 +943,34 @@ impl OccurrenceTraversalCache {
                 OccurrenceIncompleteReason::NoStructuralAdapter
                 | OccurrenceIncompleteReason::FactsUnavailable => {
                     let code = CodeQueryDiagnosticCode::OccurrenceResolutionIncomplete;
+                    let reason_kind =
+                        if matches!(reason, OccurrenceIncompleteReason::NoStructuralAdapter) {
+                            2
+                        } else {
+                            3
+                        };
+                    if self
+                        .reporting
+                        .gap_sites
+                        .insert((file.clone(), reason_kind, None))
+                    {
+                        GapCapture::record_gap_site(
+                            code,
+                            WorkspaceRelativePath::try_from_path(file.rel_path())
+                                .ok()
+                                .and_then(|path| {
+                                    super::GapSite::site(
+                                        path,
+                                        None,
+                                        if reason_kind == 2 {
+                                            "No structural adapter for occurrence analysis"
+                                        } else {
+                                            "Structural occurrence facts are unavailable"
+                                        },
+                                    )
+                                }),
+                        );
+                    }
                     let withheld_rows_path = (attribute_file
                         && matches!(reason, OccurrenceIncompleteReason::NoStructuralAdapter))
                     .then(|| super::attributed_rows_path(file))
@@ -698,7 +981,7 @@ impl OccurrenceTraversalCache {
                         }
                         _ => "has no structural facts in this workspace",
                     };
-                    let message = format!(
+                    let message = brokk_bifrost_core::bounded_prose!(
                         "{} {detail}; its occurrences were omitted",
                         super::rel_path_string(file)
                     );
@@ -711,11 +994,20 @@ impl OccurrenceTraversalCache {
                     }) {
                         continue;
                     }
+                    // An absent adapter is content-local only when the caller
+                    // selected this file; unavailable facts remain global.
+                    let _proof = withheld_rows_path.as_deref().map(|path| {
+                        GapCapture::local_diagnostic_proof(
+                            code,
+                            WorkspaceRelativePath::new(path).ok(),
+                        )
+                    });
                     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                         origin_paths: super::DiagnosticOriginPaths::single_file(file),
                         ambiguity_sites: Vec::new(),
                         has_non_utf8_refusal: false,
                         refusal_sites: Default::default(),
+                        undecided_call_sites: Default::default(),
                         call_relation_facts: None,
                         uses_omissions: Vec::new(),
                         incompleteness: match reason {
@@ -833,6 +1125,7 @@ pub(super) fn target_status_label(target: &OccurrenceTarget) -> &'static str {
         OccurrenceTarget::None => "none",
         OccurrenceTarget::Resolved(_) => "resolved",
         OccurrenceTarget::Lexical(_) => "lexical",
+        OccurrenceTarget::ModeledExternal(_) => "modeled_external",
         OccurrenceTarget::Unresolved(status) => status.as_str(),
         OccurrenceTarget::NotDerived => "not_derived",
     }

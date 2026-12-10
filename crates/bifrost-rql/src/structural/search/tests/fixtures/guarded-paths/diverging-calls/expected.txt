@@ -1,0 +1,12 @@
+panic_case: before=1 after=0 loop_rows=0
+unreachable_case: before=1 after=0 loop_rows=0
+todo_case: before=1 after=0 loop_rows=0
+unimplemented_case: before=1 after=0 loop_rows=0
+assertion_case: before=1 after=0 loop_rows=0
+qualified_assertion_case: before=1 after=0 loop_rows=0
+dead_loop: before=1 after=0 loop_rows=0
+debug assertion after=1 conditional assertion after=1 shadow assertion after=1 shadow after=1
+function controls after=5 constant hit=1
+branch guards=[(Some("flag"), Some(true))]
+held statuses=[Proven]
+incoming refined=true

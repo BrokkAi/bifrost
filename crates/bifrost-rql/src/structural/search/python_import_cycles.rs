@@ -19,6 +19,9 @@ pub(super) struct PythonImportCycleContext<'a> {
 
 #[derive(Default)]
 pub(super) struct PythonImportCycleCache {
+    pub(super) execution: CaptureScopedMemo<
+        HashMap<ProjectFile, Arc<super::python_unsafe_import_cycles::ExecutionIndex>>,
+    >,
     content_identity: CaptureScopedMemo<Option<WorkspaceContentIdentity>>,
     identity_checked: CaptureScopedMemo<bool>,
     graph_ready: CaptureScopedMemo<bool>,
@@ -626,6 +629,23 @@ pub(super) fn report_budget_exhausted(
     dimension: &str,
     context: &mut PythonImportCycleContext<'_>,
 ) {
+    report_budget_exhausted_for(diagnostics, dimension, context, "python_import_cycles");
+}
+
+pub(super) fn report_script_module_budget_exhausted(
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    dimension: &str,
+    context: &mut PythonImportCycleContext<'_>,
+) {
+    report_budget_exhausted_for(diagnostics, dimension, context, "python_script_module");
+}
+
+fn report_budget_exhausted_for(
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    dimension: &str,
+    context: &mut PythonImportCycleContext<'_>,
+    stage: &str,
+) {
     let (lane, charge) = match dimension {
         "file" => (
             "query/scanned_files",
@@ -637,7 +657,7 @@ pub(super) fn report_budget_exhausted(
         "edge" => ("query/pipeline_rows", None),
         _ => unreachable!("import cycle budgets are file or edge allowances"),
     };
-    push_budget_diagnostic(diagnostics, dimension, lane, charge, context);
+    push_budget_diagnostic(diagnostics, dimension, lane, charge, context, stage);
 }
 
 /// A graph refresh that needed `refused` stale files beyond the file allowance:
@@ -657,6 +677,7 @@ fn report_refused_files(
         "query/scanned_files",
         Some(charge),
         context,
+        "python_import_cycles",
     );
 }
 
@@ -666,6 +687,7 @@ fn push_budget_diagnostic(
     lane: &str,
     charge: Option<CodeQueryExhaustedCharge>,
     context: &mut PythonImportCycleContext<'_>,
+    stage: &str,
 ) {
     brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
     // Persisted adjacency reports its row cap after the bounded store read.
@@ -674,14 +696,21 @@ fn push_budget_diagnostic(
         CodeQueryDiagnosticCode::ImportGraphBudgetExhausted,
         Incompleteness::Operational(DerivationExecutionCause::Budget),
         "python",
-        format!("Python import-cycle {dimension} budget was exhausted."),
+        brokk_bifrost_core::bounded_prose!(
+            "Python {} {dimension} budget was exhausted.",
+            if stage == "python_import_cycles" {
+                "import-cycle"
+            } else {
+                "script-module"
+            }
+        ),
         Vec::new(),
     );
     diagnostic.exhausted_roots.push(CodeQueryExhaustedRoot {
         path: ".".to_string(),
         procedure: None,
         lane: lane.to_string(),
-        stage: Some("python_import_cycles".to_string()),
+        stage: Some(stage.to_string()),
         budget: None,
         charge,
         feedback_iteration: None,
@@ -698,7 +727,7 @@ pub(super) fn report_incomplete(
         diagnostics,
         CodeQueryDiagnosticCode::SemanticAnalysisPartial,
         incompleteness,
-        message.to_owned(),
+        brokk_bifrost_core::bounded_prose!("{message}"),
     );
 }
 
@@ -726,7 +755,7 @@ fn push_cycle_diagnostic(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     code: CodeQueryDiagnosticCode,
     incompleteness: Incompleteness,
-    message: String,
+    message: brokk_bifrost_core::bounded_output::BoundedProse,
 ) {
     if diagnostics.iter().any(|diagnostic| {
         diagnostic.code == code
@@ -740,6 +769,7 @@ fn push_cycle_diagnostic(
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness,

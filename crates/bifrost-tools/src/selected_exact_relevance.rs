@@ -210,7 +210,7 @@ pub(crate) fn rank_exact_workspace_usage_graph_with_cancellation(
     if cancellation.is_cancelled() {
         return None;
     }
-    let seed_weights = seed_weight_map(seeds);
+    let seed_weights = seed_weight_map(seeds.iter().filter(|(seed, _)| seed.exists()));
     if cancellation.is_cancelled() {
         return None;
     }

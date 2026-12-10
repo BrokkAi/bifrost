@@ -13,11 +13,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use brokk_bifrost_rql::query::{QueryStep, QueryStepOp, QueryValueKind};
-use brokk_bifrost_rql::structural::search::DetailedCodeQueryDomain;
-use brokk_bifrost_rql::structural::{
-    CodeQueryEnumDomain, CodeQueryIdentityScope, CodeQueryRowField, CodeQueryRowScalarRef,
-    CodeQueryRowScalarType,
+use brokk_bifrost_rql_api::query::schema::QueryStepOp;
+use brokk_bifrost_rql_api::query::{QueryStep, QueryValueKind};
+use brokk_bifrost_rql_api::structural::DetailedCodeQueryDomain;
+use brokk_bifrost_rql_api::structural::results::CodeQueryRowScalarRef;
+use brokk_bifrost_rql_api::structural::rows::{
+    CodeQueryEnumDomain, CodeQueryIdentityScope, CodeQueryRowField, CodeQueryRowScalarType,
 };
 
 use crate::definition::{
@@ -39,6 +40,7 @@ pub enum RowScalar {
     Boolean(bool),
     ConstrainedEnum(String),
     DeclarationIdentity(String),
+    SiteValue(brokk_bifrost_rql_api::structural::results::SiteConstant),
 }
 
 impl RowScalar {
@@ -53,6 +55,7 @@ impl RowScalar {
             Self::Boolean(_) => CodeQueryRowScalarType::Boolean,
             Self::ConstrainedEnum(_) => CodeQueryRowScalarType::ConstrainedEnum,
             Self::DeclarationIdentity(_) => CodeQueryRowScalarType::DeclarationIdentity,
+            Self::SiteValue(_) => CodeQueryRowScalarType::SiteValue,
         }
     }
 }
@@ -81,6 +84,7 @@ impl fmt::Display for RowScalar {
             Self::Boolean(value) => write!(formatter, "{value}"),
             Self::StringList(value) => write!(formatter, "{value:?}"),
             Self::IntegerList(value) => write!(formatter, "{value:?}"),
+            Self::SiteValue(value) => write!(formatter, "{value:?}"),
         }
     }
 }
@@ -100,6 +104,7 @@ impl From<CodeQueryRowScalarRef<'_>> for RowScalar {
             CodeQueryRowScalarRef::DeclarationIdentity(value) => {
                 Self::DeclarationIdentity(value.to_string())
             }
+            CodeQueryRowScalarRef::SiteValue(value) => Self::SiteValue(value.to_owned()),
         }
     }
 }
@@ -843,6 +848,61 @@ impl RelationalPlanIr {
         }
     }
 
+    /// The earliest declared source when every asserted group necessarily
+    /// retains its row in every contributor tuple. The renderer uses the first
+    /// contributor in declaration order, independent of the group's key.
+    pub(crate) fn mandatory_primary_binding(&self) -> Option<&RowBindingName> {
+        let first = self
+            .relations
+            .iter()
+            .find_map(|relation| match &relation.op {
+                IrRelationOp::Source { binding, .. } => Some(binding),
+                IrRelationOp::Project { .. }
+                | IrRelationOp::Filter { .. }
+                | IrRelationOp::Join { .. }
+                | IrRelationOp::Group { .. } => None,
+            })?;
+        fn mandatory(
+            ir: &RelationalPlanIr,
+            id: IrRelationId,
+            first: &RowBindingName,
+        ) -> Option<bool> {
+            match &ir.relation(id)?.op {
+                IrRelationOp::Source { binding, .. } => Some(binding == first),
+                IrRelationOp::Project { input, .. } | IrRelationOp::Filter { input, .. } => {
+                    mandatory(ir, *input, first)
+                }
+                IrRelationOp::Join {
+                    left, right, kind, ..
+                } => {
+                    let left = mandatory(ir, *left, first)?;
+                    let right = mandatory(ir, *right, first)?;
+                    Some(match kind {
+                        IrJoinKind::Inner => left || right,
+                        IrJoinKind::Left | IrJoinKind::Semi | IrJoinKind::Anti => left,
+                    })
+                }
+                IrRelationOp::Group { .. } => None,
+            }
+        }
+        if self.assertions.is_empty() {
+            return None;
+        }
+        for assertion in &self.assertions {
+            let input = match &self.relation(assertion.relation)?.op {
+                IrRelationOp::Group { input, .. } => *input,
+                IrRelationOp::Source { .. }
+                | IrRelationOp::Project { .. }
+                | IrRelationOp::Filter { .. }
+                | IrRelationOp::Join { .. } => return None,
+            };
+            if !mandatory(self, input, first)? {
+                return None;
+            }
+        }
+        Some(first)
+    }
+
     /// Whether every finding a complete row set would add is anchored at a
     /// row this evaluation did not see (#5451).
     ///
@@ -860,6 +920,7 @@ impl RelationalPlanIr {
             .iter()
             .any(|relation| matches!(relation.op, IrRelationOp::Join { .. }));
         !joins
+            && self.has_file_isolating_keys(|_, schema| schema.source_file_keys.clone())
             && self.assertions.iter().all(|assertion| {
                 let Some(IrRelationOp::Group {
                     input, aggregates, ..
@@ -902,7 +963,7 @@ impl RelationalPlanIr {
     /// Edge-parity assertions read targets from their dedicated edge rows, not
     /// from an occurrence row, and therefore do not appear in this demand.
     pub fn occurrence_target_fields_for_source(&self, source: &str) -> Vec<&'static str> {
-        let mut read = [false; 3];
+        let mut read = [false; 4];
         for relation in &self.relations {
             match &relation.op {
                 IrRelationOp::Source { .. } => {}
@@ -965,7 +1026,7 @@ impl RelationalPlanIr {
                 }
             }
         }
-        ["target_id", "target_kind", "target_count"]
+        ["target_id", "target_kind", "target_count", "target_fq_name"]
             .into_iter()
             .zip(read)
             .filter_map(|(field, was_read)| was_read.then_some(field))
@@ -973,7 +1034,7 @@ impl RelationalPlanIr {
     }
 }
 
-fn record_occurrence_target_field(source: &str, column: &IrColumn, read: &mut [bool; 3]) {
+fn record_occurrence_target_field(source: &str, column: &IrColumn, read: &mut [bool; 4]) {
     if column.qualifier != source {
         return;
     }
@@ -981,6 +1042,7 @@ fn record_occurrence_target_field(source: &str, column: &IrColumn, read: &mut [b
         "target_id" => 0,
         "target_kind" => 1,
         "target_count" => 2,
+        "target_fq_name" => 3,
         _ => return,
     };
     read[index] = true;
@@ -1063,7 +1125,10 @@ pub fn domain_schema(qualifier: &str, domain: DetailedCodeQueryDomain) -> IrSche
 /// The schema published by a query binding after all RQL projections.
 pub fn query_schema(
     qualifier: &str,
-    fields: &[(String, brokk_bifrost_rql::structural::CodeQueryRowField)],
+    fields: &[(
+        String,
+        brokk_bifrost_rql_api::structural::rows::CodeQueryRowField,
+    )],
 ) -> IrSchema {
     schema_from_row_fields(
         qualifier,

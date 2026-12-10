@@ -17,6 +17,9 @@ const STATEMENT_REACHABILITY_ID_DOMAIN: &[u8] = b"bifrost.code_query.statement_r
 pub(super) struct StatementReachabilityValue {
     pub(super) file: ProjectFile,
     pub(super) anchor: Range,
+    /// Producer-certified rank of this statement's text among the file's
+    /// byte-identical statements (`StatementAssessment::source_occurrence`).
+    pub(super) source_occurrence: u32,
     pub(super) row: CodeQueryStatementReachability,
 }
 
@@ -47,6 +50,7 @@ fn row(
         StatementReachabilityValue {
             file: procedure.file().clone(),
             anchor: assessment.range,
+            source_occurrence: assessment.source_occurrence,
             row: CodeQueryStatementReachability {
                 id: digest.finish().to_string(),
                 procedure_id,
@@ -98,30 +102,35 @@ fn report_open(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) {
     let code = CodeQueryDiagnosticCode::StatementReachabilityDerivationIncomplete;
-    let mut diagnostic = super::QueryExecutionState::diagnostic(
-        analyzer,
-        super::incomplete_diagnostic(
-            code,
-            match cause {
-                Some(cause) => brokk_bifrost_rql::Incompleteness::Operational(cause),
-                None => brokk_bifrost_rql::Incompleteness::Content,
-            },
-            procedure
-                .handle
-                .artifact()
-                .key()
-                .language()
-                .language()
-                .config_label(),
-            format!(
-                "{} has open statement reachability evidence: {reason}",
-                procedure.wire_id()
-            ),
-            Vec::new(),
-        ),
-        cause,
+    let language = procedure
+        .handle
+        .artifact()
+        .key()
+        .language()
+        .language()
+        .config_label();
+    let message = brokk_bifrost_core::bounded_prose!(
+        "{} has open statement reachability evidence: {reason}",
+        procedure.wire_id()
     );
     // Every statement row of a procedure is a row of the procedure's file.
+    // Operational stops have no exhaustive file-local guarantee.
+    let mut diagnostic = match cause {
+        None => brokk_bifrost_rql_api::structural::results::incomplete_file_gap_diagnostic(
+            code,
+            language,
+            message,
+            WorkspaceRelativePath::try_from_path(procedure.file().rel_path()).ok(),
+        ),
+        Some(cause) => super::incomplete_diagnostic(
+            code,
+            brokk_bifrost_rql::Incompleteness::Operational(cause),
+            language,
+            message,
+            Vec::new(),
+        ),
+    };
+    diagnostic = super::QueryExecutionState::diagnostic(analyzer, diagnostic, cause);
     diagnostic.withheld_rows_path = Some(rel_path_string(procedure.file()));
     diagnostics.push(diagnostic);
 }

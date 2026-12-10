@@ -106,12 +106,24 @@ fn override_claim_binding_and_external_continuations() {
             SummaryBehaviorKey::hash_bytes(b"test"),
             SummaryOrigin::External(origin.clone()),
         );
-        let summary = SemanticProcedureSummary::try_new(
+        let summary = SemanticProcedureSummary::try_new_with_coverage(
             ProcedureSummaryKey::try_new(identity, &[], None).unwrap(),
             vec![],
             vec![],
             vec![],
             SummaryCompleteness::Complete,
+            vec![
+                SummaryDimensionClaim::new(
+                    SummaryDimension::ValueTransfer,
+                    SummaryDimensionStatus::Complete,
+                )
+                .unwrap(),
+                SummaryDimensionClaim::new(
+                    SummaryDimension::Effect,
+                    SummaryDimensionStatus::Complete,
+                )
+                .unwrap(),
+            ],
         )
         .unwrap();
         let compatibility = ExternalSummaryCompatibilityKey::new(
@@ -130,6 +142,12 @@ fn override_claim_binding_and_external_continuations() {
                 compatibility,
             )
             .unwrap();
+        let actual = DispatchBoundaryKind::External(Some(target.clone()));
+        assert!(closed_call_summary_eligible(Some(&summaries), &actual));
+        assert!(
+            !closed_call_summary_eligible(None, &actual),
+            "absent summary binding"
+        );
         let caller_key = SemanticArtifactKey::new(
             key.mount(),
             WorkspaceRelativePath::new("caller.py").unwrap(),
@@ -153,6 +171,13 @@ fn override_claim_binding_and_external_continuations() {
             .unwrap(),
             SemanticRole::Procedure,
             anchor,
+        );
+        assert!(
+            !closed_call_summary_eligible(
+                Some(&summaries),
+                &DispatchBoundaryKind::External(Some(caller_locator.clone())),
+            ),
+            "a different target must not inherit this binding"
         );
         let mut parts = minimal_semantic_procedure(
             ProcedureId::new(0),
@@ -219,6 +244,84 @@ fn override_claim_binding_and_external_continuations() {
             );
             parts.points[point].events = events.into_boxed_slice();
         }
+        if !has_receiver {
+            // A missing call body is a dispatch obligation, whereas a
+            // budget-limited caller evaluation is a distinct unresolved
+            // obligation. Exercise the shared proof over real semantic gaps.
+            let project = crate::inline_project::InlineTestProject::with_language(Language::Python)
+                .file("caller.py", "def caller():\n    pass\n")
+                .build();
+            let workspace = project.workspace_analyzer(Default::default());
+            let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+            for evaluation_gap in [false, true] {
+                let mut variant = parts.clone();
+                if !evaluation_gap {
+                    variant.call_sites[0].declared_targets = CallableTargetResolution::Unknown;
+                }
+                let gap_id = SemanticGapId::new(0);
+                let subject = SemanticGapSubject::CallSite(CallSiteId::new(0));
+                let capability = if evaluation_gap {
+                    SemanticCapability::DeferredExecution
+                } else {
+                    SemanticCapability::Calls
+                };
+                variant.gaps.push(SemanticGap {
+                    id: gap_id,
+                    point: ProgramPointId::new(0),
+                    subject,
+                    capability,
+                    impacts: SemanticGapImpacts::for_gap(capability, subject).with(
+                        if evaluation_gap {
+                            SemanticGapImpact::CallEvaluation
+                        } else {
+                            SemanticGapImpact::DispatchCoverage
+                        },
+                    ),
+                    kind: if evaluation_gap {
+                        SemanticGapKind::ExceededBudget
+                    } else {
+                        SemanticGapKind::Unknown
+                    },
+                    budget: evaluation_gap.then(|| {
+                        SemanticBudgetExceeded::new(SemanticBudgetDimension::CallSites, 1, 2)
+                    }),
+                    dispatch: CallTargetDispatch::Unspecified,
+                    discharge: SemanticGapDischarge::None,
+                    detail: "test caller obligation".into(),
+                    source,
+                    evidence,
+                });
+                let mut events = variant.points[0].events.to_vec();
+                events.insert(
+                    0,
+                    SemanticEvent::new(SemanticEffect::Gap { gap: gap_id }, source, evidence),
+                );
+                variant.points[0].events = events.into_boxed_slice();
+                let variant = Arc::new(
+                    SemanticArtifact::try_new(
+                        caller_key.clone(),
+                        complete_semantic_capabilities(&[
+                            SemanticCapability::Calls,
+                            SemanticCapability::Values,
+                            SemanticCapability::DeferredExecution,
+                            SemanticCapability::NormalCallContinuation,
+                            SemanticCapability::ExceptionalCallContinuation,
+                        ]),
+                        vec![variant],
+                    )
+                    .unwrap(),
+                );
+                let caller = variant.procedure_handle(ProcedureId::new(0)).unwrap();
+                let row = caller.semantics().call_site(CallSiteId::new(0)).unwrap();
+                let mut budget = SemanticBudget::default();
+                let mut request = SemanticRequest::new(&mut budget, &cancellation);
+                let gaps = brokk_bifrost_analysis::analyzer::semantic::icfg::undischarged_call_evaluation_gaps(
+                    &workspace, &caller, row, &mut request,
+                ).unwrap();
+                assert_eq!(!gaps.is_empty(), evaluation_gap);
+                assert!(!request.stop_observed());
+            }
+        }
         let artifact = Arc::new(
             SemanticArtifact::try_new(
                 caller_key,
@@ -254,6 +357,7 @@ fn override_claim_binding_and_external_continuations() {
         ] {
             let complete = completeness == EvidenceCompleteness::Complete;
             let mut boundaries = vec![DispatchBoundary {
+                executed_external_target: None,
                 from_import_boundary: false,
                 kind: kind.clone(),
                 external_callee_identity: None,

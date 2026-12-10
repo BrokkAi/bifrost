@@ -8,3 +8,4 @@
 # Replaced the literal: GO_UNIT_SUMMARY_DERIVATION_VERSION = 10.
 11570-slice2b-derivation-identity
 12904-go-conflicting-subject-stable-key
+11173-p1-3-go-xtest-tested-package

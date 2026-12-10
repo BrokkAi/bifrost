@@ -248,7 +248,8 @@ fn loaded_catalog_closure_is_public_and_order_independent() {
                             version: 1,
                             origin: SchemaVersionOrigin::Explicit,
                         },
-                        query: brokk_bifrost_rql::CodeQuery::from_sexp("(call)").unwrap(),
+                        query: brokk_bifrost_rql_api::query::CodeQuery::from_sexp("(call)")
+                            .unwrap(),
                         resolved_locators: vec![],
                     },
                     bind: PolicyPort::ReturnValue { path: None },

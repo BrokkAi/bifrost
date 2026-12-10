@@ -24,10 +24,8 @@ use brokk_bifrost_analysis::analyzer::usages::workspace_graph_cache::WorkspaceUs
 
 use brokk_bifrost_analysis::analyzer::usages::workspace_graph_cache::WorkspaceUsageGraphKind;
 
-#[cfg(test)]
 use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 use brokk_bifrost_analysis::analyzer::usages::workspace_graph_cache::WorkspaceUsageGraphProducer;
-#[cfg(test)]
 use brokk_bifrost_core::analyzer::query_token::QueryScope;
 
 use brokk_bifrost_core::analyzer::model::CodeUnit;
@@ -35,6 +33,9 @@ use brokk_bifrost_core::analyzer::model::CodeUnit;
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
+use brokk_bifrost_core::analyzer::project::Project;
+
+use crate::searchtools::navigation::SimpleCaseFolder;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
@@ -93,12 +94,6 @@ static GIT_STATUS_RENAMED: AtomicUsize = AtomicUsize::new(0);
 static GIT_STATUS_COPIED: AtomicUsize = AtomicUsize::new(0);
 static GIT_NATIVE_RENAME_CANDIDATES: AtomicUsize = AtomicUsize::new(0);
 static GIT_FIND_SIMILAR_MICROS: AtomicU64 = AtomicU64::new(0);
-/// Counts `git rev-list` subprocess spawns across the process lifetime (not reset by
-/// `reset_git_counters`, unlike the per-call diff counters above). Exists so tests and manual
-/// measurement can confirm the HEAD-keyed cache is actually skipping the subprocess on repeat
-/// calls with an unchanged HEAD, rather than only inferring it from wall-clock time.
-static GIT_REV_LIST_SPAWNS: AtomicUsize = AtomicUsize::new(0);
-
 fn reset_git_counters() {
     GIT_COMMITS_SCANNED.store(0, Ordering::Relaxed);
     GIT_COMMITS_WITH_CHURN.store(0, Ordering::Relaxed);
@@ -173,8 +168,15 @@ pub(crate) enum MostRelevantProjectFilesOutcome {
     /// import graph, so the caller returns them and reports the response as
     /// incomplete rather than failing.
     HistoryUnavailable(Vec<ProjectFile>),
+    HistoryPartial(Vec<ProjectFile>),
+    UsageGraphIncompleteAndHistoryPartial(Vec<ProjectFile>),
+    ImportNeighbourhoodIncompleteAndHistoryPartial(Vec<ProjectFile>),
     /// Both independent quality shortfalls occurred in the same ranking.
     UsageGraphIncompleteAndHistoryUnavailable(Vec<ProjectFile>),
+    /// The reverse-import batch could not certify a complete neighbourhood.
+    ImportNeighbourhoodIncomplete(Vec<ProjectFile>),
+    /// Both the reverse-import neighbourhood and history were unavailable.
+    ImportNeighbourhoodIncompleteAndHistoryUnavailable(Vec<ProjectFile>),
     Cancelled,
 }
 
@@ -223,17 +225,29 @@ pub(crate) fn most_relevant_project_files_with_half_life(
     half_life: Option<f64>,
     cancellation: &CancellationToken,
 ) -> (Vec<ProjectFile>, HistoryRankingStatus) {
+    let (files, history, _) =
+        most_relevant_files_with_import_status(analyzer, seeds, top_k, half_life, cancellation);
+    (files, history)
+}
+
+fn most_relevant_files_with_import_status(
+    analyzer: &dyn IAnalyzer,
+    seeds: &[(ProjectFile, f64)],
+    top_k: usize,
+    half_life: Option<f64>,
+    cancellation: &CancellationToken,
+) -> (Vec<ProjectFile>, HistoryRankingStatus, bool) {
     let _scope = profiling::scope("relevance::most_relevant_project_files");
     if cancellation.is_cancelled() {
-        return (Vec::new(), HistoryRankingStatus::Cancelled);
+        return (Vec::new(), HistoryRankingStatus::Cancelled, true);
     }
     if top_k == 0 {
-        return (Vec::new(), HistoryRankingStatus::Complete);
+        return (Vec::new(), HistoryRankingStatus::Complete, true);
     }
 
-    let seed_weights = seed_weight_map(seeds);
+    let seed_weights = seed_weight_map(present_seeds(analyzer.project(), seeds));
     if seed_weights.is_empty() {
-        return (Vec::new(), HistoryRankingStatus::Complete);
+        return (Vec::new(), HistoryRankingStatus::Complete, true);
     }
 
     let excluded: HashSet<_> = seed_weights.keys().cloned().collect();
@@ -247,22 +261,23 @@ pub(crate) fn most_relevant_project_files_with_half_life(
                 .unwrap_or_else(|_| (Vec::new(), HistoryRankingStatus::HistoryUnavailable));
         for candidate in candidates {
             if cancellation.is_cancelled() {
-                return (Vec::new(), HistoryRankingStatus::Cancelled);
+                return (Vec::new(), HistoryRankingStatus::Cancelled, true);
             }
             if append_candidate(&mut results, &mut seen, &excluded, candidate.file, top_k) {
                 return if cancellation.is_cancelled() {
-                    (Vec::new(), HistoryRankingStatus::Cancelled)
+                    (Vec::new(), HistoryRankingStatus::Cancelled, true)
                 } else {
-                    (results, history_status)
+                    (results, history_status, true)
                 };
             }
         }
         history_status
     };
     if history_status == HistoryRankingStatus::Cancelled || cancellation.is_cancelled() {
-        return (Vec::new(), HistoryRankingStatus::Cancelled);
+        return (Vec::new(), HistoryRankingStatus::Cancelled, true);
     }
 
+    let mut imports_complete = true;
     {
         let _scope = profiling::scope("relevance::imports");
         match related_files_by_imports_with_cancellation(
@@ -272,28 +287,36 @@ pub(crate) fn most_relevant_project_files_with_half_life(
             false,
             cancellation,
         ) {
-            Cancellable::Complete(candidates) | Cancellable::Incomplete(candidates) => {
+            outcome @ (Cancellable::Complete(_) | Cancellable::Incomplete(_)) => {
+                let candidates = match outcome {
+                    Cancellable::Complete(candidates) => candidates,
+                    Cancellable::Incomplete(candidates) => {
+                        imports_complete = false;
+                        candidates
+                    }
+                    Cancellable::Cancelled => unreachable!(),
+                };
                 for candidate in candidates {
                     if cancellation.is_cancelled() {
-                        return (Vec::new(), HistoryRankingStatus::Cancelled);
+                        return (Vec::new(), HistoryRankingStatus::Cancelled, true);
                     }
                     if append_candidate(&mut results, &mut seen, &excluded, candidate.file, top_k) {
                         return if cancellation.is_cancelled() {
-                            (Vec::new(), HistoryRankingStatus::Cancelled)
+                            (Vec::new(), HistoryRankingStatus::Cancelled, true)
                         } else {
-                            (results, history_status)
+                            (results, history_status, imports_complete)
                         };
                     }
                 }
             }
-            Cancellable::Cancelled => return (Vec::new(), HistoryRankingStatus::Cancelled),
+            Cancellable::Cancelled => return (Vec::new(), HistoryRankingStatus::Cancelled, true),
         }
     }
 
     if cancellation.is_cancelled() {
-        (Vec::new(), HistoryRankingStatus::Cancelled)
+        (Vec::new(), HistoryRankingStatus::Cancelled, true)
     } else {
-        (results, history_status)
+        (results, history_status, imports_complete)
     }
 }
 
@@ -318,7 +341,7 @@ pub(crate) fn most_relevant_project_files_history_only(
         return (Vec::new(), HistoryRankingStatus::Cancelled);
     }
 
-    let seed_weights = seed_weight_map(seeds);
+    let seed_weights = seed_weight_map(present_seeds(analyzer.project(), seeds));
     if seed_weights.is_empty() {
         return (Vec::new(), HistoryRankingStatus::Complete);
     }
@@ -364,6 +387,24 @@ pub(crate) fn most_relevant_project_files_cascade(
     half_life: Option<f64>,
     cancellation: &CancellationToken,
 ) -> MostRelevantProjectFilesOutcome {
+    most_relevant_project_files_cascade_with_provider(
+        analyzer,
+        seeds,
+        top_k,
+        half_life,
+        cancellation,
+        analyzer.import_analysis_provider(),
+    )
+}
+
+fn most_relevant_project_files_cascade_with_provider(
+    analyzer: &dyn IAnalyzer,
+    seeds: &[(ProjectFile, f64)],
+    top_k: usize,
+    half_life: Option<f64>,
+    cancellation: &CancellationToken,
+    provider: Option<&dyn brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider>,
+) -> MostRelevantProjectFilesOutcome {
     let _scope = profiling::scope("relevance::most_relevant_project_files_cascade");
     if top_k == 0 {
         return MostRelevantProjectFilesOutcome::Complete(Vec::new());
@@ -372,7 +413,7 @@ pub(crate) fn most_relevant_project_files_cascade(
         return MostRelevantProjectFilesOutcome::Cancelled;
     }
 
-    let seed_weights = seed_weight_map(seeds);
+    let seed_weights = seed_weight_map(present_seeds(analyzer.project(), seeds));
     if seed_weights.is_empty() {
         return MostRelevantProjectFilesOutcome::Complete(Vec::new());
     }
@@ -393,7 +434,8 @@ pub(crate) fn most_relevant_project_files_cascade(
     if history.status == HistoryRankingStatus::Cancelled {
         return MostRelevantProjectFilesOutcome::Cancelled;
     }
-    let neighbours = import_neighbourhood(analyzer, &seed_files, cancellation);
+    let (neighbours, imports_complete) =
+        import_neighbourhood(analyzer, provider, &seed_files, cancellation);
     if cancellation.is_cancelled() {
         return MostRelevantProjectFilesOutcome::Cancelled;
     }
@@ -409,12 +451,27 @@ pub(crate) fn most_relevant_project_files_cascade(
         },
         top_k,
     );
-    match history.status {
-        HistoryRankingStatus::Complete => MostRelevantProjectFilesOutcome::Complete(ranked),
-        HistoryRankingStatus::HistoryUnavailable => {
+    match (imports_complete, history.status) {
+        (_, HistoryRankingStatus::Cancelled) => MostRelevantProjectFilesOutcome::Cancelled,
+        (true, HistoryRankingStatus::Complete) => MostRelevantProjectFilesOutcome::Complete(ranked),
+        (true, HistoryRankingStatus::HistoryPartial) => {
+            MostRelevantProjectFilesOutcome::HistoryPartial(ranked)
+        }
+        (false, HistoryRankingStatus::HistoryPartial) => {
+            MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncompleteAndHistoryPartial(ranked)
+        }
+        (true, HistoryRankingStatus::HistoryUnavailable | HistoryRankingStatus::HistoryWarming) => {
             MostRelevantProjectFilesOutcome::HistoryUnavailable(ranked)
         }
-        HistoryRankingStatus::Cancelled => MostRelevantProjectFilesOutcome::Cancelled,
+        (false, HistoryRankingStatus::Complete) => {
+            MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncomplete(ranked)
+        }
+        (
+            false,
+            HistoryRankingStatus::HistoryUnavailable | HistoryRankingStatus::HistoryWarming,
+        ) => MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncompleteAndHistoryUnavailable(
+            ranked,
+        ),
     }
 }
 
@@ -441,27 +498,60 @@ fn cascade_universe(analyzer: &dyn IAnalyzer) -> Vec<ProjectFile> {
 /// for its seeds and asks the provider for all reverse seed edges in one batch.
 fn import_neighbourhood(
     analyzer: &dyn IAnalyzer,
+    provider: Option<&dyn brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider>,
     seeds: &HashSet<ProjectFile>,
     cancellation: &CancellationToken,
-) -> HashSet<ProjectFile> {
+) -> (HashSet<ProjectFile>, bool) {
     let _scope = profiling::scope("relevance::cascade_import_neighbourhood");
     let mut neighbours = HashSet::default();
-    let Some(provider) = analyzer.import_analysis_provider() else {
-        return neighbours;
+    let Some(provider) = provider else {
+        return (neighbours, true);
     };
+    let probe = brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(analyzer);
+    let scope = AnalyzerQueryScope::new(analyzer);
+    let mut imports_complete = true;
     for seed in seeds {
         if cancellation.is_cancelled() {
-            return HashSet::default();
+            return (HashSet::default(), false);
         }
-        neighbours.extend(
-            provider
-                .imported_code_units_of(seed)
-                .iter()
-                .map(|code_unit| code_unit.source().clone()),
-        );
+        let resolved = provider.workspace_imported_units_of(scope.token(), seed);
+        imports_complete &= resolved.gaps.is_empty();
+        neighbours.extend(resolved.units.iter().map(|unit| unit.source().clone()));
+        neighbours.extend(js_ts_binderless_import_files(provider, seed, scope.token()));
     }
-    neighbours.extend(provider.referencing_files_of_targets(seeds, cancellation));
-    neighbours
+    let (shares, complete) = provider.referencing_files_of_targets(seeds, cancellation);
+    neighbours.extend(shares.into_values().flatten());
+    (
+        neighbours,
+        complete && imports_complete && !cancellation.is_cancelled() && probe.is_read_complete(),
+    )
+}
+
+// Binder-less JS/TS imports project no units, so include their direct file
+// edges. Once MultiAnalyzer's file edges use the workspace import hook (#18688),
+// forward relevance can use resolve_imported_files_from_infos for all languages.
+fn js_ts_binderless_import_files(
+    provider: &dyn brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider,
+    file: &ProjectFile,
+    token: QueryToken<'_>,
+) -> HashSet<ProjectFile> {
+    use brokk_bifrost_core::analyzer::model::Language;
+    if !matches!(file.language(), Language::JavaScript | Language::TypeScript) {
+        return HashSet::default();
+    }
+    let imports: Vec<_> = provider
+        .import_info_of(token, file)
+        .into_iter()
+        .filter(|import| {
+            !import.is_wildcard && import.identifier.is_none() && import.alias.is_none()
+        })
+        .collect();
+    if imports.is_empty() {
+        return HashSet::default();
+    }
+    provider
+        .imported_files_from_infos(file, &imports)
+        .unwrap_or_default()
 }
 
 /// What one walk of the commit window tells the cascade.
@@ -514,7 +604,10 @@ fn cascade_history_evidence(
             });
         }
     };
-    let Some(commit_files) = canonical_commit_files(&repo, changes, cancellation) else {
+    let history_status = changes_status(&changes);
+    let Some(commit_files) =
+        canonical_commit_files(&repo, analyzer.project(), changes, cancellation)
+    else {
         return CascadeHistoryEvidence::none(HistoryRankingStatus::Cancelled);
     };
 
@@ -540,6 +633,7 @@ fn cascade_history_evidence(
             &commit_files,
             seed_weights,
             coedit_depth,
+            history_status,
             half_life,
             cancellation,
         );
@@ -555,7 +649,7 @@ fn cascade_history_evidence(
         coedit,
         popularity,
         dir_stats,
-        status: HistoryRankingStatus::Complete,
+        status: history_status,
     }
 }
 
@@ -582,19 +676,36 @@ pub(crate) fn most_relevant_project_files_with_ranking_mode_and_cancellation(
         );
     }
     if ranking_mode == MostRelevantFilesRankingMode::HistoryImports {
-        let (files, history_status) = most_relevant_project_files_with_half_life(
-            analyzer,
-            seeds,
-            top_k,
-            half_life,
-            cancellation,
-        );
-        return match history_status {
-            HistoryRankingStatus::Complete => MostRelevantProjectFilesOutcome::Complete(files),
-            HistoryRankingStatus::HistoryUnavailable => {
-                MostRelevantProjectFilesOutcome::HistoryUnavailable(files)
+        let (files, history_status, imports_complete) =
+            most_relevant_files_with_import_status(analyzer, seeds, top_k, half_life, cancellation);
+        return match (imports_complete, history_status) {
+            (_, HistoryRankingStatus::Cancelled) => MostRelevantProjectFilesOutcome::Cancelled,
+            (true, HistoryRankingStatus::Complete) => {
+                MostRelevantProjectFilesOutcome::Complete(files)
             }
-            HistoryRankingStatus::Cancelled => MostRelevantProjectFilesOutcome::Cancelled,
+            (
+                true,
+                HistoryRankingStatus::HistoryUnavailable | HistoryRankingStatus::HistoryWarming,
+            ) => MostRelevantProjectFilesOutcome::HistoryUnavailable(files),
+            (false, HistoryRankingStatus::Complete) => {
+                MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncomplete(files)
+            }
+            (
+                false,
+                HistoryRankingStatus::HistoryUnavailable | HistoryRankingStatus::HistoryWarming,
+            ) => {
+                MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncompleteAndHistoryUnavailable(
+                    files,
+                )
+            }
+            (true, HistoryRankingStatus::HistoryPartial) => {
+                MostRelevantProjectFilesOutcome::HistoryPartial(files)
+            }
+            (false, HistoryRankingStatus::HistoryPartial) => {
+                MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncompleteAndHistoryPartial(
+                    files,
+                )
+            }
         };
     }
     let graph_kind = match ranking_mode {
@@ -644,7 +755,7 @@ fn most_relevant_project_files_with_usage_candidates<E>(
         return Ok(MostRelevantProjectFilesOutcome::Complete(Vec::new()));
     }
 
-    let seed_weights = seed_weight_map(seeds);
+    let seed_weights = seed_weight_map(present_seeds(analyzer.project(), seeds));
     if cancellation.is_cancelled() {
         return Ok(MostRelevantProjectFilesOutcome::Cancelled);
     }
@@ -677,8 +788,8 @@ fn most_relevant_project_files_with_usage_candidates<E>(
     if cancellation.is_cancelled() {
         return Ok(MostRelevantProjectFilesOutcome::Cancelled);
     }
-    let (history_files, history_status) =
-        most_relevant_project_files_with_half_life(analyzer, seeds, top_k, half_life, cancellation);
+    let (history_files, history_status, imports_complete) =
+        most_relevant_files_with_import_status(analyzer, seeds, top_k, half_life, cancellation);
     for candidate in history_files {
         if cancellation.is_cancelled() {
             return Ok(MostRelevantProjectFilesOutcome::Cancelled);
@@ -689,6 +800,23 @@ fn most_relevant_project_files_with_usage_candidates<E>(
     }
     Ok(if cancellation.is_cancelled() {
         MostRelevantProjectFilesOutcome::Cancelled
+    } else if !imports_complete && !usage_graph_incomplete {
+        match history_status {
+            HistoryRankingStatus::Complete => {
+                MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncomplete(results)
+            }
+            HistoryRankingStatus::HistoryUnavailable | HistoryRankingStatus::HistoryWarming => {
+                MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncompleteAndHistoryUnavailable(
+                    results,
+                )
+            }
+            HistoryRankingStatus::HistoryPartial => {
+                MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncompleteAndHistoryPartial(
+                    results,
+                )
+            }
+            HistoryRankingStatus::Cancelled => MostRelevantProjectFilesOutcome::Cancelled,
+        }
     } else {
         usage_graph_history_outcome(results, usage_graph_incomplete, history_status)
     })
@@ -707,10 +835,17 @@ fn usage_graph_history_outcome(
         (true, HistoryRankingStatus::Complete) => {
             MostRelevantProjectFilesOutcome::UsageGraphIncomplete(results)
         }
-        (false, HistoryRankingStatus::HistoryUnavailable) => {
-            MostRelevantProjectFilesOutcome::HistoryUnavailable(results)
+        (false, HistoryRankingStatus::HistoryPartial) => {
+            MostRelevantProjectFilesOutcome::HistoryPartial(results)
         }
-        (true, HistoryRankingStatus::HistoryUnavailable) => {
+        (true, HistoryRankingStatus::HistoryPartial) => {
+            MostRelevantProjectFilesOutcome::UsageGraphIncompleteAndHistoryPartial(results)
+        }
+        (
+            false,
+            HistoryRankingStatus::HistoryUnavailable | HistoryRankingStatus::HistoryWarming,
+        ) => MostRelevantProjectFilesOutcome::HistoryUnavailable(results),
+        (true, HistoryRankingStatus::HistoryUnavailable | HistoryRankingStatus::HistoryWarming) => {
             MostRelevantProjectFilesOutcome::UsageGraphIncompleteAndHistoryUnavailable(results)
         }
     }
@@ -846,6 +981,9 @@ pub(crate) fn acquire_file_usage_graph_with_cancellation(
     selected_ecosystems: &BTreeSet<UsageEcosystem>,
     cancellation: &CancellationToken,
 ) -> Cancellable<Arc<brokk_bifrost_core::retention_budget::Accounted<UsageRankingGraph>>> {
+    if cancellation.is_cancelled() {
+        return Cancellable::Cancelled;
+    }
     acquire_usage_ranking_graph_with_cancellation(
         analyzer,
         token,
@@ -1046,7 +1184,9 @@ fn build_usage_ranking_graph_uncached(
         };
         return match graph_outcome {
             WorkspaceFileUsageGraphBuildOutcome::Complete(graph) => Cancellable::Complete(graph),
-            WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph) => {
+            WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph, _) => {
+                // Relevance exposes one incomplete reason; detailed cause counts
+                // remain available to graph consumers on the build outcome.
                 Cancellable::Incomplete(graph)
             }
             WorkspaceFileUsageGraphBuildOutcome::Cancelled => Cancellable::Cancelled,
@@ -1113,19 +1253,15 @@ fn build_usage_ranking_graph_for_ecosystems_with_cancellation(
         }
         WorkspaceUsageGraphBuildOutcome::Cancelled => return Cancellable::Cancelled,
         WorkspaceUsageGraphBuildOutcome::Stale => {
-            analyzer.record_query_failure(
-                brokk_bifrost_analysis::analyzer::store::StoreError::new(
-                    "native ranking graph lost selected generation authority",
-                ),
-            );
+            analyzer.record_query_failure(brokk_bifrost_store::analyzer::store::StoreError::new(
+                "native ranking graph lost selected generation authority",
+            ));
             return Cancellable::Cancelled;
         }
         WorkspaceUsageGraphBuildOutcome::Unavailable(reason) => {
-            analyzer.record_query_failure(
-                brokk_bifrost_analysis::analyzer::store::StoreError::new(format!(
-                    "native ranking graph inputs unavailable: {reason}",
-                )),
-            );
+            analyzer.record_query_failure(brokk_bifrost_store::analyzer::store::StoreError::new(
+                format!("native ranking graph inputs unavailable: {reason}",),
+            ));
             return Cancellable::Cancelled;
         }
         WorkspaceUsageGraphBuildOutcome::Failed(error) => {
@@ -1266,10 +1402,15 @@ pub(crate) enum HistoryRankingStatus {
     /// A cancellation token fired mid-computation; the returned file set may be an incomplete
     /// subset of the true answer.
     Cancelled,
-    /// No cancellation occurred, but the commit-change cache was cold (or the lookup otherwise
-    /// failed), so files were returned without recency-weighted ranking. The candidate set is
-    /// still complete.
+    /// No cancellation occurred, but commit history could not be read for this request (a git
+    /// error, a network promisor clone, or a failed warm spawn), so files were returned without
+    /// recency-weighted ranking. The candidate set is still complete.
     HistoryUnavailable,
+    HistoryPartial,
+    /// No cancellation occurred, but the commit-change cache was cold, so files were returned
+    /// without recency-weighted ranking while a background fill runs (issue #2327). The
+    /// candidate set is still complete; a later request after the fill ranks with history.
+    HistoryWarming,
 }
 
 pub(crate) fn most_important_project_files(
@@ -1310,14 +1451,31 @@ pub(crate) fn most_important_project_files_with_cancellation(
 
     let (changes, history_status) = if cancellation.is_some() {
         match repo.cached_recent_commit_changes(COMMITS_TO_PROCESS) {
-            Ok(Some(changes)) => (changes, HistoryRankingStatus::Complete),
-            Ok(None) | Err(_) => {
+            Ok(Some(changes)) => {
+                let status = changes_status(&changes);
+                (changes, status)
+            }
+            Ok(None) => {
                 // This request still reports the truthful incomplete ranking; the fill it
                 // could not afford runs on its own thread so the next one has history
                 // (issue #2327).
-                repo.schedule_background_history_warm();
-                (Vec::new(), HistoryRankingStatus::HistoryUnavailable)
+                let cache = repo_commit_change_cache(&repo.repo_root);
+                let failed = repo.head_commit_oid().is_some_and(|head| {
+                    *cache
+                        .last_failed_warm_head
+                        .lock()
+                        .expect("history warm outcome mutex")
+                        == Some(head)
+                });
+                let scheduled = repo.schedule_background_history_warm();
+                let status = if scheduled && !failed {
+                    HistoryRankingStatus::HistoryWarming
+                } else {
+                    HistoryRankingStatus::HistoryUnavailable
+                };
+                (Vec::new(), status)
             }
+            Err(_) => (Vec::new(), HistoryRankingStatus::HistoryUnavailable),
         }
     } else {
         let Ok(Some(changes)) =
@@ -1325,7 +1483,8 @@ pub(crate) fn most_important_project_files_with_cancellation(
         else {
             return (Vec::new(), HistoryRankingStatus::Complete);
         };
-        (changes, HistoryRankingStatus::Complete)
+        let status = changes_status(&changes);
+        (changes, status)
     };
     if changes.is_empty() {
         return (Vec::new(), history_status);
@@ -1343,7 +1502,7 @@ pub(crate) fn most_important_project_files_with_cancellation(
         let age_weight = commit_age_weight(index, Some(DEFAULT_RECENCY_HALF_LIFE));
         for path in change.paths {
             let canonical = canonicalizer.canonicalize(&path);
-            let Some(file) = repo.repo_path_to_project_file(&canonical) else {
+            let Some(file) = repo.repo_path_to_project_file(analyzer.project(), &canonical) else {
                 continue;
             };
             if candidate_set.contains(&file) {
@@ -1393,9 +1552,21 @@ fn append_candidate(
     results.len() >= top_k
 }
 
-fn seed_weight_map(seeds: &[(ProjectFile, f64)]) -> HashMap<ProjectFile, f64> {
+/// The seeds that still name an entry in the project's view.
+fn present_seeds<'a>(
+    project: &'a dyn Project,
+    seeds: &'a [(ProjectFile, f64)],
+) -> impl Iterator<Item = &'a (ProjectFile, f64)> {
+    seeds.iter().filter(|(seed, _)| {
+        brokk_bifrost_analysis::path_utils::project_path_present(project, seed.rel_path())
+    })
+}
+
+fn seed_weight_map<'a>(
+    seeds: impl Iterator<Item = &'a (ProjectFile, f64)>,
+) -> HashMap<ProjectFile, f64> {
     let mut weights = HashMap::default();
-    for (seed, weight) in seeds.iter().filter(|(seed, _)| seed.exists()) {
+    for (seed, weight) in seeds {
         *weights.entry(seed.clone()).or_insert(0.0) += *weight;
     }
     weights
@@ -1514,7 +1685,7 @@ fn related_files_by_imports_with_cancellation(
         };
     }
 
-    let Some(graph) = ({
+    let Some((graph, imports_complete)) = ({
         let _scope = profiling::scope("relevance::build_import_graph");
         build_import_graph_with_cancellation(analyzer, &positive_seeds, cancellation)
     }) else {
@@ -1601,7 +1772,11 @@ fn related_files_by_imports_with_cancellation(
     if cancellation.is_cancelled() {
         Cancellable::Cancelled
     } else {
-        Cancellable::Complete(ranked)
+        if imports_complete {
+            Cancellable::Complete(ranked)
+        } else {
+            Cancellable::Incomplete(ranked)
+        }
     }
 }
 
@@ -1807,12 +1982,13 @@ fn build_import_graph_with_cancellation(
     analyzer: &dyn IAnalyzer,
     seed_weights: &HashMap<ProjectFile, f64>,
     cancellation: &CancellationToken,
-) -> Option<CompactDirectedGraph<ProjectFile>> {
+) -> Option<(CompactDirectedGraph<ProjectFile>, bool)> {
     let _scope = profiling::scope("relevance::build_import_graph");
     if cancellation.is_cancelled() {
         return None;
     }
     let mut graph = ImportGraphBuilder::default();
+    let mut imports_complete = true;
     let mut import_cache = HashMap::default();
     let mut reverse_cache = HashMap::default();
     let mut frontier: VecDeque<_> = seed_weights.keys().cloned().collect();
@@ -1839,6 +2015,10 @@ fn build_import_graph_with_cancellation(
         }
         depth += 1;
         let frontier_len = frontier.len();
+        let reverse_started = Instant::now();
+        imports_complete &=
+            prefetch_referencing_files(analyzer, &frontier, &mut reverse_cache, cancellation)?;
+        reverse_lookup_ms += reverse_started.elapsed().as_secs_f64() * 1000.0;
 
         let mut next = VecDeque::new();
         while let Some(file) = frontier.pop_front() {
@@ -1889,10 +2069,11 @@ fn build_import_graph_with_cancellation(
                 ));
             }
             let reverse_started = Instant::now();
-            let referencing =
-                referencing_files_for(analyzer, &file, &mut reverse_cache, cancellation)?;
+            let referencing = reverse_cache
+                .get(&file)
+                .expect("frontier was prefetched")
+                .clone();
             let reverse_elapsed_ms = reverse_started.elapsed().as_secs_f64() * 1000.0;
-            reverse_lookup_ms += reverse_elapsed_ms;
             if profiling::enabled() && (reverse_elapsed_ms >= 100.0 || referencing.len() >= 100) {
                 profiling::note(format!(
                     "relevance::build_import_graph reverse file={} referencing={} elapsed_ms={:.1}",
@@ -1927,7 +2108,9 @@ fn build_import_graph_with_cancellation(
         frontier = next;
     }
 
-    graph.finish_with_cancellation(cancellation)
+    graph
+        .finish_with_cancellation(cancellation)
+        .map(|graph| (graph, imports_complete))
 }
 
 fn imported_files_for(
@@ -1950,13 +2133,16 @@ fn imported_files_for(
         if cancellation.is_cancelled() {
             return None;
         }
-        if !imported_units.is_empty() {
-            for code_unit in imported_units.iter() {
-                if cancellation.is_cancelled() {
-                    return None;
-                }
-                resolved.insert(code_unit.source().clone());
+        for unit in imported_units.iter() {
+            if cancellation.is_cancelled() {
+                return None;
             }
+            resolved.insert(unit.source().clone());
+        }
+        let scope = AnalyzerQueryScope::new(analyzer);
+        resolved.extend(js_ts_binderless_import_files(provider, file, scope.token()));
+        if cancellation.is_cancelled() {
+            return None;
         }
     }
 
@@ -1997,40 +2183,57 @@ fn add_definitions_to_files(
     !cancellation.is_cancelled()
 }
 
-fn referencing_files_for(
+fn prefetch_referencing_files(
     analyzer: &dyn IAnalyzer,
-    file: &ProjectFile,
+    frontier: &VecDeque<ProjectFile>,
     cache: &mut HashMap<ProjectFile, BTreeSet<ProjectFile>>,
     cancellation: &CancellationToken,
-) -> Option<BTreeSet<ProjectFile>> {
+) -> Option<bool> {
     if cancellation.is_cancelled() {
         return None;
     }
-    if let Some(cached) = cache.get(file) {
-        let resolved = cached.clone();
-        return (!cancellation.is_cancelled()).then_some(resolved);
+    let targets: HashSet<_> = frontier
+        .iter()
+        .filter(|file| !cache.contains_key(*file))
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        return Some(true);
     }
-
-    let resolved: BTreeSet<ProjectFile> = analyzer
+    let probe = brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(analyzer);
+    let (mut answers, complete) = analyzer
         .import_analysis_provider()
-        .map(|provider| provider.referencing_files_of(file).into_iter().collect())
-        .unwrap_or_default();
-    if brokk_bifrost_analysis::analyzer::read_attribution_records_reads(|| {
-        analyzer.read_ledger_attached()
-    }) {
-        analyzer.record_read(
-            brokk_bifrost_analysis::analyzer::read_ledger::ReadKey::lookup(
-                brokk_bifrost_analysis::analyzer::read_ledger::LookupKind::Importers,
-                brokk_bifrost_analysis::analyzer::read_ledger::LookupQuestion::file(file),
-                brokk_bifrost_analysis::analyzer::read_ledger::file_set_digest(&resolved),
-            ),
-        );
-    }
+        .map(|provider| provider.referencing_files_of_targets(&targets, cancellation))
+        .unwrap_or_else(|| (HashMap::default(), true));
     if cancellation.is_cancelled() {
         return None;
     }
-    cache.insert(file.clone(), resolved.clone());
-    (!cancellation.is_cancelled()).then_some(resolved)
+    let reusable = complete && probe.is_read_complete();
+    if !reusable {
+        analyzer.record_unattributed_read();
+    }
+    for target in targets {
+        let resolved: BTreeSet<_> = answers
+            .remove(&target)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if reusable
+            && brokk_bifrost_analysis::analyzer::read_attribution_records_reads(|| {
+                analyzer.read_ledger_attached()
+            })
+        {
+            analyzer.record_read(
+                brokk_bifrost_analysis::analyzer::read_ledger::ReadKey::lookup(
+                    brokk_bifrost_analysis::analyzer::read_ledger::LookupKind::Importers,
+                    brokk_bifrost_analysis::analyzer::read_ledger::LookupQuestion::file(&target),
+                    brokk_bifrost_analysis::analyzer::read_ledger::file_set_digest(&resolved),
+                ),
+            );
+        }
+        cache.insert(target, resolved);
+    }
+    Some(reusable)
 }
 
 /// Shared Git-relevance contract for bifrost and Brokk.
@@ -2107,15 +2310,27 @@ fn related_files_by_git(
         return Ok((Vec::new(), HistoryRankingStatus::Complete));
     }
 
-    let Some(commit_files) = canonical_commit_files(&repo, changes, cancellation) else {
+    let history_status = changes_status(&changes);
+    let Some(commit_files) =
+        canonical_commit_files(&repo, analyzer.project(), changes, cancellation)
+    else {
         return Ok((Vec::new(), HistoryRankingStatus::Cancelled));
     };
-    Ok(score_git_co_change(
+    let (ranked, status) = score_git_co_change(
         &commit_files,
         seed_weights,
         k,
+        history_status,
         half_life,
         cancellation,
+    );
+    Ok((
+        ranked,
+        if status == HistoryRankingStatus::Cancelled {
+            status
+        } else {
+            history_status
+        },
     ))
 }
 
@@ -2129,6 +2344,7 @@ fn related_files_by_git(
 /// Returns `None` when the caller's budget expired mid-walk.
 fn canonical_commit_files(
     repo: &GitProjectContext,
+    project: &dyn Project,
     changes: Vec<CommitChange>,
     cancellation: &CancellationToken,
 ) -> Option<Vec<BTreeSet<ProjectFile>>> {
@@ -2137,6 +2353,9 @@ fn canonical_commit_files(
     let mut canonicalize_ms = 0.0;
     let mut commit_files = Vec::with_capacity(changes.len());
     for change in changes {
+        if change.boundary {
+            continue;
+        }
         if cancellation.is_cancelled() {
             return None;
         }
@@ -2147,7 +2366,7 @@ fn canonical_commit_files(
                 .paths
                 .iter()
                 .map(|path| canonicalizer.canonicalize(path))
-                .filter_map(|path| repo.repo_path_to_project_file(&path))
+                .filter_map(|path| repo.repo_path_to_project_file(project, &path))
                 .collect::<BTreeSet<_>>(),
         );
         canonicalize_ms += started.elapsed().as_secs_f64() * 1000.0;
@@ -2174,6 +2393,7 @@ fn score_git_co_change(
     commit_files: &[BTreeSet<ProjectFile>],
     seed_weights: &HashMap<ProjectFile, f64>,
     k: usize,
+    history_status: HistoryRankingStatus,
     half_life: Option<f64>,
     cancellation: &CancellationToken,
 ) -> (Vec<FileRelevance>, HistoryRankingStatus) {
@@ -2183,6 +2403,16 @@ fn score_git_co_change(
     let mut seed_mass: HashMap<ProjectFile, f64> = HashMap::default();
     let mut commits_with_tracked_churn = 0usize;
 
+    if commit_files.is_empty() {
+        return (
+            Vec::new(),
+            if cancellation.is_cancelled() {
+                HistoryRankingStatus::Cancelled
+            } else {
+                HistoryRankingStatus::Complete
+            },
+        );
+    }
     let baseline_commit_count = commit_files.len() as f64;
     for (index, changed_files) in commit_files.iter().enumerate() {
         if cancellation.is_cancelled() {
@@ -2224,12 +2454,11 @@ fn score_git_co_change(
         }
     }
 
-    // A single contributing commit carries no co-occurrence information: every
-    // file in it co-occurs with every other file exactly once, so the scores
-    // only restate that one snapshot. A squashed mirror or a fresh repository
-    // looks like this. The walk itself succeeded, so this is `Complete` with no
-    // signal rather than unavailable history.
-    if commits_with_tracked_churn < 2 {
+    // Complete single-commit histories can be squashed snapshots and carry no
+    // co-occurrence information. In partial history the boundary is excluded,
+    // so even one remaining commit is a genuine diff and supplies evidence.
+    // The uniform-tie guard below still applies to partial windows.
+    if commits_with_tracked_churn < 2 && history_status == HistoryRankingStatus::Complete {
         return (Vec::new(), HistoryRankingStatus::Complete);
     }
 
@@ -2389,16 +2618,15 @@ struct RepoCommitChangeCache {
     /// The ordered recent-commit OID list (topo-order, first-parent, as produced by
     /// `git rev-list -n <limit> HEAD`), keyed by the peeled HEAD commit OID it was computed for.
     /// A cheap libgit2 HEAD-peel (no subprocess) on each call is compared against this key; on a
-    /// match the `git rev-list` spawn is skipped entirely. A new commit moves HEAD to a new OID,
-    /// which misses the cached key and forces a refill, so the list can never be observed stale.
+    /// match the history subprocesses are skipped entirely. A new commit moves HEAD to a new OID,
+    /// which misses the cached key and forces a refill. Partial windows are revalidated on read.
     recent_oids: Mutex<Option<CachedRecentOids>>,
-    /// Counts rev-list refills performed FOR THIS CACHE, so tests can assert cache-hit
-    /// behavior deterministically under parallel test execution (the process-global
-    /// GIT_REV_LIST_SPAWNS counter is shared across concurrently-running tests and is
-    /// observability-only).
+    /// Counts window refills for deterministic cache-hit tests.
     recent_oid_fills: AtomicUsize,
+    /// Most recent failed fill, keyed by the HEAD it attempted to fill.
+    last_failed_warm_head: Mutex<Option<Oid>>,
     /// True while a background history warm holds this repo root (issue #2327). One warm at
-    /// a time: a burst of cold-cache requests would otherwise launch one `git rev-list` walk
+    /// a time: a burst of cold-cache requests would otherwise launch one history walk
     /// each, all filling the same HEAD-keyed entry. `warm_idle` publishes the release, so a
     /// test can wait for a scheduled warm instead of sleeping.
     warm_in_flight: Mutex<bool>,
@@ -2409,21 +2637,94 @@ struct CachedRecentOids {
     head: Oid,
     oids: Arc<Vec<Oid>>,
     /// True once `oids` is known to hold every first-parent commit reachable from `head` (the
-    /// fill that produced it asked `git rev-list` for `limit` commits and got back fewer than
-    /// that, so there is nothing left to discover for this HEAD no matter what `limit` is
-    /// requested next). Repos with fewer than `COMMITS_TO_PROCESS` total first-parent commits can
+    /// fill asked `git rev-list` for `limit` commits and got back fewer. A partial
+    /// window can be exhausted only while its recorded boundary remains grafted). Repos with fewer than `COMMITS_TO_PROCESS` total first-parent commits can
     /// never reach `oids.len() >= limit` for the constant the MCP path requests, so without this
     /// flag they were permanently cold on that path (issue #1333) even though a single fill had
     /// already captured all of their history.
     exhausted: bool,
+    boundaries: Vec<Oid>,
+    shallow: ShallowFingerprint,
 }
 
-fn cached_recent_oids(cache: &RepoCommitChangeCache, head: Oid, limit: usize) -> Option<Vec<Oid>> {
-    let guard = cache.recent_oids.lock().expect("recent oids mutex");
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ShallowFingerprint {
+    Absent,
+    Disabled,
+    Present(Option<PathBuf>, [u8; 32]),
+}
+
+// This is only a window-cache validity token, never commit classification.
+// Identical content restored between observations is an unavoidable ABA limit.
+fn shallow_fingerprint(repo: &Repository, git_cwd: &Path) -> Option<ShallowFingerprint> {
+    use std::io::Read;
+    const MAX_SHALLOW_BYTES: u64 = 1024 * 1024;
+    // Git resolves relative overrides after its -C change to the repository root.
+    let override_path = std::env::var_os("GIT_SHALLOW_FILE").map(PathBuf::from);
+    if override_path
+        .as_ref()
+        .is_some_and(|path| path.as_os_str().is_empty())
+    {
+        return Some(ShallowFingerprint::Disabled);
+    }
+    let path = match &override_path {
+        Some(path) if path.is_absolute() => path.clone(),
+        Some(path) => git_cwd.join(path),
+        None => repo.commondir().join("shallow"),
+    };
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(ShallowFingerprint::Absent);
+        }
+        Err(_) => return None,
+    };
+    let effective_path = if override_path.is_some() {
+        Some(path.canonicalize().ok()?)
+    } else {
+        None
+    };
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SHALLOW_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SHALLOW_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_SHALLOW_BYTES {
+        return None;
+    }
+    Some(ShallowFingerprint::Present(
+        effective_path,
+        brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(&bytes),
+    ))
+}
+
+fn cached_recent_oids(
+    cache: &RepoCommitChangeCache,
+    repo: &Repository,
+    git_cwd: &Path,
+    head: Oid,
+    limit: usize,
+) -> Option<(Vec<Oid>, Vec<Oid>)> {
+    let current = shallow_fingerprint(repo, git_cwd);
+    let mut guard = cache.recent_oids.lock().expect("recent oids mutex");
+    if current.is_none()
+        || guard
+            .as_ref()
+            .is_some_and(|cached| Some(&cached.shallow) != current.as_ref())
+    {
+        *guard = None;
+        return None;
+    }
     let cached = guard
         .as_ref()
         .filter(|cached| cached.head == head && (cached.oids.len() >= limit || cached.exhausted))?;
-    Some(cached.oids[..cached.oids.len().min(limit)].to_vec())
+    Some((
+        cached.oids[..cached.oids.len().min(limit)].to_vec(),
+        cached.boundaries.clone(),
+    ))
 }
 
 impl RepoCommitChangeCache {
@@ -2434,6 +2735,7 @@ impl RepoCommitChangeCache {
             fill_commits_scanned: AtomicUsize::new(0),
             recent_oids: Mutex::new(None),
             recent_oid_fills: AtomicUsize::new(0),
+            last_failed_warm_head: Mutex::new(None),
             warm_in_flight: Mutex::new(false),
             warm_idle: Condvar::new(),
         }
@@ -2443,11 +2745,18 @@ impl RepoCommitChangeCache {
     /// already in flight. The returned claim is released when it drops, including while a
     /// panic unwinds, so a failed warm never wedges the next one.
     fn claim_history_warm(self: &Arc<Self>, repo_root: PathBuf) -> Option<HistoryWarmClaim> {
+        let mut active = active_history_warms()
+            .lock()
+            .expect("active history warms mutex");
+        if active.contains_key(&repo_root) {
+            return None;
+        }
         let mut in_flight = self.warm_in_flight.lock().expect("history warm mutex");
         if *in_flight {
             return None;
         }
         *in_flight = true;
+        active.insert(repo_root.clone(), Arc::clone(self));
         Some(HistoryWarmClaim {
             cache: Arc::clone(self),
             repo_root,
@@ -2459,21 +2768,36 @@ impl RepoCommitChangeCache {
         *self.warm_in_flight.lock().expect("history warm mutex")
     }
 
-    /// Block until no background history warm holds this repo root. Test-only: production
-    /// code schedules a warm and never waits for it.
+    /// Block until no background history warm holds this repo root, bounded by `timeout`.
+    /// Returns false if a warm still holds it when the timeout expires. Production request
+    /// paths never call this: they schedule a warm and never wait for it.
+    fn wait_for_history_warm_idle(&self, timeout: Duration) -> bool {
+        let in_flight = self.warm_in_flight.lock().expect("history warm mutex");
+        let (in_flight, _) = self
+            .warm_idle
+            .wait_timeout_while(in_flight, timeout, |in_flight| *in_flight)
+            .expect("history warm mutex poisoned while waiting for idle");
+        !*in_flight
+    }
+
     #[cfg(test)]
     fn wait_for_history_warm(&self) {
-        let in_flight = self.warm_in_flight.lock().expect("history warm mutex");
-        let (in_flight, timeout) = self
-            .warm_idle
-            .wait_timeout_while(in_flight, Duration::from_secs(60), |in_flight| *in_flight)
-            .expect("history warm mutex poisoned while waiting for idle");
         assert!(
-            !timeout.timed_out(),
+            self.wait_for_history_warm_idle(Duration::from_secs(60)),
             "background commit-history warm did not complete"
         );
-        assert!(!*in_flight);
     }
+}
+
+/// Wait for an already scheduled history warm of the repository containing `project_root`,
+/// bounded by `timeout`. Returns false if the warm is still running when the timeout expires.
+/// For harnesses and tests that must not compare requests across a cache fill; request paths
+/// never wait for history (issue #2327).
+pub fn wait_for_scheduled_commit_history_warm(project_root: &Path, timeout: Duration) -> bool {
+    let Some(context) = GitProjectContext::discover(project_root) else {
+        return true;
+    };
+    repo_commit_change_cache(&context.repo_root).wait_for_history_warm_idle(timeout)
 }
 
 /// The exclusive right to fill one repository's commit-history cache in the background.
@@ -2488,6 +2812,15 @@ struct HistoryWarmClaim {
 
 impl Drop for HistoryWarmClaim {
     fn drop(&mut self) {
+        // A long walk can outlive eviction from the bounded repository cache.
+        // Keep its cache discoverable during the walk and publish it again before
+        // releasing the claim, so later requests can use the completed fill.
+        let mut active = active_history_warms()
+            .lock()
+            .expect("active history warms mutex");
+        repo_commit_change_caches().insert(self.repo_root.clone(), Arc::clone(&self.cache));
+        repo_commit_change_caches().run_pending_tasks();
+        active.remove(&self.repo_root);
         *self
             .cache
             .warm_in_flight
@@ -2537,20 +2870,33 @@ fn fill_history_cache_from_project_root(project_root: &Path, claim: HistoryWarmC
     context.fill_history_cache(claim);
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct MissingCommitRange {
-    start: usize,
-    end: usize,
+fn active_history_warms() -> &'static Mutex<HashMap<PathBuf, Arc<RepoCommitChangeCache>>> {
+    static ACTIVE: OnceLock<Mutex<HashMap<PathBuf, Arc<RepoCommitChangeCache>>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashMap::default()))
 }
 
 fn repo_commit_change_caches() -> &'static Cache<PathBuf, Arc<RepoCommitChangeCache>> {
     // Eight active repositories retain at most eight bounded commit windows; evicted
     // repositories can rebuild their history when next requested.
     static CACHES: OnceLock<Cache<PathBuf, Arc<RepoCommitChangeCache>>> = OnceLock::new();
-    CACHES.get_or_init(|| Cache::new(8))
+    CACHES.get_or_init(|| {
+        Cache::builder()
+            .max_capacity(8)
+            // A completed warm must be admitted even when older entries have
+            // higher historical frequency; the most recently used repositories
+            // own the bounded set.
+            .eviction_policy(moka::policy::EvictionPolicy::lru())
+            .build()
+    })
 }
 
 fn repo_commit_change_cache(repo_root: &Path) -> Arc<RepoCommitChangeCache> {
+    let active = active_history_warms()
+        .lock()
+        .expect("active history warms mutex");
+    if let Some(cache) = active.get(repo_root) {
+        return Arc::clone(cache);
+    }
     repo_commit_change_caches().get_with(repo_root.to_path_buf(), || {
         Arc::new(RepoCommitChangeCache::new(COMMIT_CHANGE_CACHE_MAX_ENTRIES))
     })
@@ -2685,10 +3031,12 @@ impl GitProjectContext {
         let Some(head) = self.head_commit_oid() else {
             return Ok(Some(Vec::new()));
         };
-        let Some(ordered_oids) = cached_recent_oids(&cache, head, limit) else {
+        let Some((ordered_oids, boundaries)) =
+            cached_recent_oids(&cache, &self.repo, &self.repo_root, head, limit)
+        else {
             return Ok(None);
         };
-        match self.collect_cached_commit_changes(&ordered_oids, &cache) {
+        match self.collect_cached_commit_changes(&ordered_oids, &boundaries, &cache) {
             Ok(changes) => Ok(Some(changes)),
             Err(_) => Ok(None),
         }
@@ -2735,9 +3083,15 @@ impl GitProjectContext {
     /// keyed by the peeled HEAD oid, so a new commit, checkout, or reset misses it. Either way
     /// the request keeps the truthful incomplete ranking it already computed; the walk runs on
     /// its own thread so the next request finds history warm (issue #2327).
-    fn schedule_background_history_warm(&self) {
+    ///
+    /// Returns true when a warm is running for this repo root (newly spawned or already in
+    /// flight), and false when none will run: a network promisor clone, or a failed spawn.
+    fn schedule_background_history_warm(&self) -> bool {
+        if self.has_network_promisor_remote() {
+            return false;
+        }
         let Some(claim) = self.claim_background_history_warm() else {
-            return;
+            return true;
         };
         let project_root = self.project_root.clone();
         // Spawn failure drops the claim along with the closure, leaving the next cold hit free
@@ -2750,10 +3104,12 @@ impl GitProjectContext {
                 "bifrost failed to spawn a commit-history warm thread for {}: {error}",
                 self.repo_root.display()
             );
+            return false;
         }
+        true
     }
 
-    /// Run the `git rev-list` and `git log` walk that fills this repository's commit-history
+    /// Run the Git walks that fill this repository's commit-history
     /// cache, on the calling thread. Never call this from a request path: it passes an
     /// uncancelled token, so no budget can interrupt it.
     ///
@@ -2765,7 +3121,23 @@ impl GitProjectContext {
             "a history warm claim belongs to the repository it was taken for"
         );
         let _scope = profiling::scope("relevance::background_history_warm");
-        let filled = self.recent_commit_changes(COMMITS_TO_PROCESS, &CancellationToken::default());
+        let head = self.head_commit_oid();
+        let filled = self.recent_commit_changes_with_cache(
+            COMMITS_TO_PROCESS,
+            &claim.cache,
+            &CancellationToken::default(),
+        );
+        if self.head_commit_oid() == head {
+            *claim
+                .cache
+                .last_failed_warm_head
+                .lock()
+                .expect("history warm outcome mutex") = if matches!(filled, Ok(Some(_))) {
+                None
+            } else {
+                head
+            };
+        }
         drop(claim);
         if let Err(error) = filled {
             eprintln!(
@@ -2781,75 +3153,151 @@ impl GitProjectContext {
         cache: &RepoCommitChangeCache,
         cancellation: &CancellationToken,
     ) -> Result<Option<Vec<CommitChange>>, String> {
-        let Some(ordered_oids) = self.recent_commit_oids_cached(limit, cache, cancellation)? else {
-            return Ok(None);
-        };
-        if ordered_oids.is_empty() {
+        let Some(head) = self.head_commit_oid() else {
             return Ok(Some(Vec::new()));
-        }
-
-        if self
-            .fill_missing_commit_ranges(&ordered_oids, cache, cancellation)?
-            .is_none()
+        };
+        if let Some((oids, boundaries)) =
+            cached_recent_oids(cache, &self.repo, &self.repo_root, head, limit)
+            && let Ok(changes) = self.collect_cached_commit_changes(&oids, &boundaries, cache)
         {
-            return Ok(None);
+            return Ok(Some(changes));
         }
-        cache.commits.run_pending_tasks();
-        self.collect_cached_commit_changes(&ordered_oids, cache)
-            .map(Some)
+        let _guard = cache.fill_lock.lock().expect("repo fill mutex");
+        if let Some((oids, boundaries)) =
+            cached_recent_oids(cache, &self.repo, &self.repo_root, head, limit)
+            && let Ok(changes) = self.collect_cached_commit_changes(&oids, &boundaries, cache)
+        {
+            return Ok(Some(changes));
+        }
+        // Retry once if a concurrent shallow-state change invalidates the walk.
+        // No mixed window may be served, even when its immutable entries were cached.
+        type FilledWindow = (Vec<Oid>, Vec<CommitChange>);
+        for attempt in 0..2 {
+            let shallow_before = shallow_fingerprint(&self.repo, &self.repo_root);
+            let trusted_window = cache
+                .recent_oids
+                .lock()
+                .expect("recent oids mutex")
+                .as_ref()
+                .filter(|window| Some(&window.shallow) == shallow_before.as_ref())
+                .map(|window| (Arc::clone(&window.oids), window.boundaries.clone()));
+            cache.recent_oid_fills.fetch_add(1, Ordering::Relaxed);
+            let fill = (|| -> Result<Option<FilledWindow>, String> {
+                let Some(oids) = self.recent_commit_oids(limit, head, cancellation)? else {
+                    return Ok(None);
+                };
+                let mut fresh = HashMap::default();
+                let mut start = None;
+                // A cached commit's change is immutable. An uncached boundary is always
+                // classified by its own log record; a cached terminal with raw parents
+                // is also rechecked, since a new graft may have made it a boundary.
+                // Mixing cached entries with fresh records remains valid even if grafts
+                // change between commands: no boundary change is cached by OID.
+                for index in 0..=oids.len() {
+                    let missing = index < oids.len()
+                        && (cache.commits.get(&oids[index]).is_none()
+                            || (index + 1 == oids.len()
+                                && !trusted_window.as_ref().is_some_and(
+                                    |(window, boundaries)| {
+                                        window.contains(&oids[index])
+                                            && !boundaries.contains(&oids[index])
+                                    },
+                                )
+                                && self.raw_has_parent(oids[index]).unwrap_or(true)));
+                    if missing {
+                        start.get_or_insert(index);
+                    } else if let Some(first) = start.take() {
+                        let expected = &oids[first..index];
+                        let Some(changes) =
+                            self.run_git_log_command(expected.len(), expected[0], cancellation)?
+                        else {
+                            return Ok(None);
+                        };
+                        if changes.len() != expected.len()
+                            || changes
+                                .iter()
+                                .zip(expected)
+                                .any(|(change, oid)| change.id != *oid)
+                        {
+                            return Ok(None);
+                        }
+                        cache
+                            .fill_commits_scanned
+                            .fetch_add(changes.len(), Ordering::Relaxed);
+                        for change in changes {
+                            if !change.boundary {
+                                cache.commits.insert(change.id, Arc::new(change.clone()));
+                            }
+                            fresh.insert(change.id, change);
+                        }
+                    }
+                }
+                cache.commits.run_pending_tasks();
+                let mut changes = Vec::with_capacity(oids.len());
+                for oid in &oids {
+                    if let Some(change) = fresh.remove(oid) {
+                        changes.push(change);
+                    } else if let Some(change) = cache.commits.get(oid) {
+                        changes.push((*change).clone());
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                // If rev-list stopped at a graft that disappeared before log ran, it
+                // omitted ancestors. Do not publish that shortened window as complete.
+                if oids.len() < limit
+                    && changes.last().is_some_and(|change| {
+                        !change.boundary && self.raw_has_parent(change.id).unwrap_or(true)
+                    })
+                {
+                    return Ok(None);
+                }
+                Ok(Some((oids, changes)))
+            })();
+            let shallow_after = shallow_fingerprint(&self.repo, &self.repo_root);
+            let Some(shallow) =
+                shallow_before.filter(|before| Some(before) == shallow_after.as_ref())
+            else {
+                if attempt == 0 {
+                    continue;
+                }
+                return Ok(None);
+            };
+            let Some((oids, changes)) = fill? else {
+                return Ok(None);
+            };
+            *cache.recent_oids.lock().expect("recent oids mutex") = Some(CachedRecentOids {
+                head,
+                oids: Arc::new(oids),
+                exhausted: changes.len() < limit,
+                boundaries: changes
+                    .iter()
+                    .filter(|change| change.boundary)
+                    .map(|change| change.id)
+                    .collect(),
+                shallow,
+            });
+            return Ok(Some(changes));
+        }
+        unreachable!()
     }
 
-    #[cfg(test)]
-    fn recent_commit_changes_uncached(&self, limit: usize) -> Result<Vec<CommitChange>, String> {
-        Ok(self
-            .run_git_log_command(limit, None, &CancellationToken::default())?
-            .expect("an uncancelled token cannot interrupt the history walk"))
-    }
-
-    /// Returns the ordered recent-commit OID list, reusing the cache entry keyed by the current
-    /// peeled HEAD OID when it matches and already covers at least `limit` commits. On a HEAD
-    /// change (new commit, checkout, reset, …) or a first/insufficient cache entry, this refills
-    /// via `recent_commit_oids` (the `git rev-list` subprocess) and replaces the cached entry.
-    fn recent_commit_oids_cached(
-        &self,
-        limit: usize,
-        cache: &RepoCommitChangeCache,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<Vec<Oid>>, String> {
-        let Some(head_oid) = self.head_commit_oid() else {
-            // Unborn HEAD (or otherwise unresolvable): no stable key to cache against. Fall back
-            // to the direct, uncached path, which preserves today's error behavior (git itself
-            // fails to resolve "HEAD" for an unborn branch).
-            return self.recent_commit_oids(limit, cancellation);
-        };
-
-        if let Some(oids) = cached_recent_oids(cache, head_oid, limit) {
-            return Ok(Some(oids));
-        }
-
-        cache.recent_oid_fills.fetch_add(1, Ordering::Relaxed);
-        let Some(refilled_oids) = self.recent_commit_oids(limit, cancellation)? else {
-            return Ok(None);
-        };
-        // Fewer OIDs came back than were asked for: `git rev-list` walked first-parent history to
-        // its root and stopped there, so this list is known-complete for `head_oid` regardless of
-        // what `limit` a later caller requests (see `CachedRecentOids::exhausted`, issue #1333).
-        let exhausted = refilled_oids.len() < limit;
-        let refilled = Arc::new(refilled_oids);
-        *cache.recent_oids.lock().expect("recent oids mutex") = Some(CachedRecentOids {
-            head: head_oid,
-            oids: Arc::clone(&refilled),
-            exhausted,
-        });
-        Ok(Some((*refilled).clone()))
+    fn raw_has_parent(&self, oid: Oid) -> Option<bool> {
+        let commit = self.repo.find_commit(oid).ok()?;
+        Some(
+            commit
+                .raw_header_bytes()
+                .split(|byte| *byte == b'\n')
+                .any(|line| line.starts_with(b"parent ")),
+        )
     }
 
     fn recent_commit_oids(
         &self,
         limit: usize,
+        head: Oid,
         cancellation: &CancellationToken,
     ) -> Result<Option<Vec<Oid>>, String> {
-        GIT_REV_LIST_SPAWNS.fetch_add(1, Ordering::Relaxed);
         let mut command = Command::new("git");
         command
             .arg("-C")
@@ -2859,19 +3307,17 @@ impl GitProjectContext {
             .arg("--first-parent")
             .arg("-n")
             .arg(limit.to_string())
-            .arg("HEAD");
-
+            .arg(head.to_string());
         let Some(output) = run_git_command_with_cancellation(&mut command, cancellation)? else {
             return Ok(None);
         };
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
-                "git rev-list exited with {}: {stderr}",
-                output.status
+                "git rev-list exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
             ));
         }
-
         String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -2882,76 +3328,46 @@ impl GitProjectContext {
             .map(Some)
     }
 
-    fn fill_missing_commit_ranges(
-        &self,
-        ordered_oids: &[Oid],
-        cache: &RepoCommitChangeCache,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<()>, String> {
-        let mut missing_ranges = missing_commit_ranges(ordered_oids, &cache.commits);
-        if missing_ranges.is_empty() {
-            return Ok(Some(()));
-        }
-
-        let _guard = cache.fill_lock.lock().expect("repo fill mutex");
-        missing_ranges = missing_commit_ranges(ordered_oids, &cache.commits);
-        for range in missing_ranges {
-            if self
-                .populate_commit_range(ordered_oids, range, cache, cancellation)?
-                .is_none()
-            {
-                return Ok(None);
-            }
-        }
-
-        Ok(Some(()))
-    }
-
-    fn populate_commit_range(
-        &self,
-        ordered_oids: &[Oid],
-        range: MissingCommitRange,
-        cache: &RepoCommitChangeCache,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<()>, String> {
-        let newest = ordered_oids[range.start];
-        let oldest = ordered_oids[range.end];
-        let range_len = range.end - range.start + 1;
-        let Some(changes) =
-            self.run_git_log_command(range_len, Some((newest, oldest)), cancellation)?
-        else {
-            return Ok(None);
+    #[cfg(test)]
+    fn recent_commit_changes_uncached(&self, limit: usize) -> Result<Vec<CommitChange>, String> {
+        let Some(head) = self.head_commit_oid() else {
+            return Ok(Vec::new());
         };
-        cache
-            .fill_commits_scanned
-            .fetch_add(changes.len(), Ordering::Relaxed);
-
-        for change in changes {
-            cache.commits.insert(change.id, Arc::new(change));
-        }
-
-        Ok(Some(()))
+        Ok(self
+            .run_git_log_command(limit, head, &CancellationToken::default())?
+            .expect("an uncancelled token cannot interrupt the history walk"))
     }
 
     fn collect_cached_commit_changes(
         &self,
         ordered_oids: &[Oid],
+        boundaries: &[Oid],
         cache: &RepoCommitChangeCache,
     ) -> Result<Vec<CommitChange>, String> {
-        let mut changes = Vec::with_capacity(ordered_oids.len());
-        for oid in ordered_oids {
-            let Some(change) = cache.commits.get(oid) else {
-                return Err(format!("missing cached commit change for {}", oid));
-            };
-            changes.push((*change).clone());
-        }
-        Ok(changes)
+        ordered_oids
+            .iter()
+            .map(|oid| {
+                if boundaries.contains(oid) {
+                    return Ok(CommitChange {
+                        id: *oid,
+                        paths: Vec::new(),
+                        renames: Vec::new(),
+                        boundary: true,
+                    });
+                }
+                cache
+                    .commits
+                    .get(oid)
+                    .map(|change| (*change).clone())
+                    .ok_or_else(|| format!("missing cached commit change for {oid}"))
+            })
+            .collect()
     }
 
     fn run_git_log_command(
         &self,
         limit: usize,
-        range: Option<(Oid, Oid)>,
+        head: Oid,
         cancellation: &CancellationToken,
     ) -> Result<Option<Vec<CommitChange>>, String> {
         let mut command = Command::new("git");
@@ -2962,34 +3378,14 @@ impl GitProjectContext {
             .arg("--topo-order")
             .arg("--first-parent")
             .arg("--no-color")
-            // Merge diffs against the first parent only. `-m` with
-            // `--first-parent` is the documented pre-2.31 spelling of
-            // `--diff-merges=first-parent`; using it keeps the command
-            // working on older git (the flag alone aborts with
-            // "unrecognized argument" there, silently emptying results).
             .arg("-m")
             .arg(format!("-M{NATIVE_RENAME_THRESHOLD}"))
             .arg("--name-status")
             .arg("-z")
-            .arg("--format=format:%x1e%H")
+            .arg("--format=format:%x1e%H%x00%P%x00")
             .arg("-n")
             .arg(limit.to_string())
-            .args(match range {
-                Some((newest, oldest)) => {
-                    let parent = self.first_parent_oid(oldest);
-                    let mut args = Vec::with_capacity(2);
-                    if parent.is_none() {
-                        args.push("--root".to_string());
-                    }
-                    args.push(match parent {
-                        Some(parent) => format!("{parent}..{newest}"),
-                        None => newest.to_string(),
-                    });
-                    args
-                }
-                None => vec!["--root".to_string()],
-            });
-
+            .arg(head.to_string());
         let Some(output) = run_git_command_with_cancellation(&mut command, cancellation)? else {
             return Ok(None);
         };
@@ -2997,24 +3393,7 @@ impl GitProjectContext {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!("git log exited with {}: {stderr}", output.status));
         }
-
         Ok(Some(self.parse_git_log_name_status(&output.stdout)))
-    }
-
-    /// The first parent of `oid`, but only when that parent object is present
-    /// locally.
-    ///
-    /// A commit header records its parent ids whether or not this clone holds
-    /// those objects. At a shallow-clone boundary the parent is named and
-    /// absent, and `git log <missing>..<newest>` aborts with "fatal: Invalid
-    /// revision range", which fails the whole history walk. Reporting `None`
-    /// sends the caller to its `--root <newest>` form, which walks the
-    /// truncated history this clone does hold. libgit2 does not resolve missing
-    /// objects through a promisor remote, so probing the parent is local work
-    /// and never a network fetch.
-    fn first_parent_oid(&self, oid: Oid) -> Option<Oid> {
-        let parent = self.repo.find_commit(oid).ok()?.parent_ids().next()?;
-        self.repo.find_commit(parent).is_ok().then_some(parent)
     }
 
     /// Whether this repository resolves missing objects through a promisor
@@ -3060,11 +3439,44 @@ impl GitProjectContext {
         let oid = Oid::from_str(oid_text).ok()?;
         GIT_COMMITS_SCANNED.fetch_add(1, Ordering::Relaxed);
 
-        let mut rest = &record[40..];
+        let parent_field = record.get(41..)?.split(|byte| *byte == 0).next()?;
+        let mut rest = record.get(41 + parent_field.len()..)?;
+        if parent_field.is_empty() {
+            let mut change = CommitChange {
+                id: oid,
+                paths: Vec::new(),
+                renames: Vec::new(),
+                boundary: true,
+            };
+            if let Ok(commit) = self.repo.find_commit(oid)
+                && !commit
+                    .raw_header_bytes()
+                    .split(|byte| *byte == b'\n')
+                    .any(|line| line.starts_with(b"parent "))
+                && let Ok(tree) = commit.tree()
+                && let Ok(diff) = self.repo.diff_tree_to_tree(None, Some(&tree), None)
+            {
+                change.boundary = false;
+                for delta in diff.deltas() {
+                    if let Some(path) = delta.new_file().path_bytes() {
+                        change.paths.push(pathbuf_from_git_log_token(path));
+                        GIT_STATUS_ADDED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            if !change.paths.is_empty() {
+                GIT_COMMITS_WITH_CHURN.fetch_add(1, Ordering::Relaxed);
+            }
+            return Some(change);
+        }
         while matches!(rest.first(), Some(b'\0' | b'\n' | b'\r')) {
             rest = &rest[1..];
         }
 
+        let parent_oid = Oid::from_str(
+            std::str::from_utf8(parent_field.split(|byte| *byte == b' ').next()?).ok()?,
+        )
+        .ok()?;
         let mut paths = Vec::new();
         let mut renames = Vec::new();
         let mut commit_has_churn = false;
@@ -3115,7 +3527,7 @@ impl GitProjectContext {
                     commit_has_churn = true;
                     GIT_STATUS_RENAMED.fetch_add(1, Ordering::Relaxed);
                     GIT_NATIVE_RENAME_CANDIDATES.fetch_add(1, Ordering::Relaxed);
-                    if self.native_rename_paths_are_safe(oid, &old_path, &new_path) {
+                    if self.native_rename_paths_are_safe(oid, parent_oid, &old_path, &new_path) {
                         paths.push(new_path.clone());
                         renames.push((old_path, new_path));
                     } else {
@@ -3137,17 +3549,23 @@ impl GitProjectContext {
             id: oid,
             paths,
             renames,
+            boundary: false,
         })
     }
 
-    fn repo_path_to_project_file(&self, repo_rel: &Path) -> Option<ProjectFile> {
+    fn repo_path_to_project_file(
+        &self,
+        project: &dyn Project,
+        repo_rel: &Path,
+    ) -> Option<ProjectFile> {
         let project_rel = if self.repo_prefix.as_os_str().is_empty() {
             repo_rel.to_path_buf()
         } else {
             repo_rel.strip_prefix(&self.repo_prefix).ok()?.to_path_buf()
         };
         let file = ProjectFile::new(self.project_root.clone(), project_rel);
-        file.exists().then_some(file)
+        brokk_bifrost_analysis::path_utils::project_path_present(project, file.rel_path())
+            .then_some(file)
     }
 
     fn project_rel_to_repo_rel(&self, project_rel: &Path) -> PathBuf {
@@ -3158,8 +3576,15 @@ impl GitProjectContext {
         }
     }
 
-    fn native_rename_paths_are_safe(&self, oid: Oid, old_path: &Path, new_path: &Path) -> bool {
-        let Some((parent_tree, current_tree)) = self.commit_parent_and_current_trees(oid) else {
+    fn native_rename_paths_are_safe(
+        &self,
+        oid: Oid,
+        parent: Oid,
+        old_path: &Path,
+        new_path: &Path,
+    ) -> bool {
+        let Some((parent_tree, current_tree)) = self.commit_parent_and_current_trees(oid, parent)
+        else {
             return false;
         };
         native_rename_replaces_path(Some(&parent_tree), &current_tree, old_path, new_path)
@@ -3177,46 +3602,13 @@ impl GitProjectContext {
     fn commit_parent_and_current_trees(
         &self,
         oid: Oid,
+        parent: Oid,
     ) -> Option<(git2::Tree<'_>, git2::Tree<'_>)> {
         let commit = self.repo.find_commit(oid).ok()?;
-        if commit.parent_count() == 0 {
-            return None;
-        }
-        let parent_tree = commit.parent(0).ok()?.tree().ok()?;
+        let parent_tree = self.repo.find_commit(parent).ok()?.tree().ok()?;
         let current_tree = commit.tree().ok()?;
         Some((parent_tree, current_tree))
     }
-}
-
-fn missing_commit_ranges(
-    ordered_oids: &[Oid],
-    cache: &Cache<Oid, Arc<CommitChange>>,
-) -> Vec<MissingCommitRange> {
-    let mut ranges = Vec::new();
-    let mut current_start = None;
-
-    for (index, oid) in ordered_oids.iter().enumerate() {
-        if cache.get(oid).is_some() {
-            if let Some(start) = current_start.take() {
-                ranges.push(MissingCommitRange {
-                    start,
-                    end: index - 1,
-                });
-            }
-            continue;
-        }
-
-        current_start.get_or_insert(index);
-    }
-
-    if let Some(start) = current_start {
-        ranges.push(MissingCommitRange {
-            start,
-            end: ordered_oids.len() - 1,
-        });
-    }
-
-    ranges
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3225,6 +3617,15 @@ struct CommitChange {
     id: Oid,
     paths: Vec<PathBuf>,
     renames: Vec<(PathBuf, PathBuf)>,
+    boundary: bool,
+}
+
+fn changes_status(changes: &[CommitChange]) -> HistoryRankingStatus {
+    if changes.iter().any(|change| change.boundary) {
+        HistoryRankingStatus::HistoryPartial
+    } else {
+        HistoryRankingStatus::Complete
+    }
 }
 
 fn native_rename_replaces_path(
@@ -3293,11 +3694,20 @@ fn pathbuf_from_git_log_token(token: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(token).into_owned())
 }
 
+// Rename guards keep identifier characters (XID_Continue, so combining marks
+// stay part of a word) except `_`, which separates words, and compare them
+// with the same simple case folding as symbol search, so a case-only change
+// (including Greek final sigma) matches.
+fn rename_word_char(ch: char) -> bool {
+    ch != '_' && brokk_bifrost_core::text_utils::is_unicode_identifier_char(ch)
+}
+
 fn blob_token_set(blob: &git2::Blob<'_>) -> HashSet<String> {
+    let mut folder = SimpleCaseFolder::default();
     String::from_utf8_lossy(blob.content())
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .split(|ch: char| !rename_word_char(ch))
         .filter(|token| !token.is_empty())
-        .map(|token| token.to_ascii_lowercase())
+        .map(|token| folder.fold(token))
         .collect()
 }
 
@@ -3309,9 +3719,10 @@ fn compact_stem_key(path: &Path) -> String {
         .rsplit_once('.')
         .map(|(stem, _)| stem)
         .unwrap_or(file_name);
+    let mut folder = SimpleCaseFolder::default();
     stem.chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
+        .filter(|&ch| rename_word_char(ch))
+        .map(|ch| folder.fold_char(ch))
         .collect()
 }
 
@@ -3363,11 +3774,13 @@ mod history_contract_tests;
 #[cfg(test)]
 mod tests {
 
-    use crate::relevance::DEFAULT_RECENCY_HALF_LIFE;
+    use crate::relevance::{
+        DEFAULT_RECENCY_HALF_LIFE, canonical_commit_files, score_git_co_change,
+    };
 
     use crate::relevance::FileRelevance;
 
-    use crate::relevance::GitProjectContext;
+    use crate::relevance::{CommitChange, GitProjectContext, HistoryRankingStatus, changes_status};
 
     use crate::relevance::RepoCommitChangeCache;
 
@@ -3391,19 +3804,11 @@ mod tests {
 
     use crate::relevance::weighted_page_rank;
 
-    use brokk_bifrost_core::analyzer::model::Language;
-
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
-
-    use brokk_bifrost_core::analyzer::project::Project;
-
     use brokk_bifrost_core::analyzer::model::ProjectFile;
 
     use brokk_bifrost_core::analyzer::project::TestProject;
 
     use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
-
-    use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
     use brokk_bifrost_core::analyzer::query_token::QueryScope;
 
@@ -3415,7 +3820,7 @@ mod tests {
     use brokk_bifrost_core::test_support::write_file;
     use git2::{Repository, Signature};
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use tempfile::TempDir;
@@ -3428,94 +3833,176 @@ mod tests {
     }
 
     #[test]
-    fn go_exact_ranking_reports_unreprojected_module_overlay_and_recovers() {
-        let project = crate::inline_project::InlineTestProject::with_language(Language::Go)
-            .file("go.mod", "module example.com/relevance\n\ngo 1.24\n")
-            .file("target/target.go", "package target\n\nfunc Target() {}\n")
-            .file(
-                "main.go",
-                r#"package main
+    fn binderless_imports_remain_relevance_neighbours() {
+        use brokk_bifrost_analysis::inline_project::InlineTestProject;
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_core::hash::HashSet;
 
-import "example.com/relevance/target"
-
-func run() {
-	target.Target()
-}
-"#,
-            )
-            .build();
-        if std::process::Command::new("go")
-            .arg("version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
-        let overlay = Arc::new(OverlayProject::new(project.project_dyn()));
-        let mut config = brokk_bifrost_core::analyzer::config::AnalyzerConfig::default();
-        config.go.dependency_discovery.mode =
-            brokk_bifrost_core::analyzer::config::GoDependencyDiscoveryMode::FullProduction;
-        let workspace =
-            brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun(
-                overlay.clone() as Arc<dyn Project>,
-                config.clone(),
+        for (language, ext) in [(Language::JavaScript, "js"), (Language::TypeScript, "ts")] {
+            let main = format!("main.{ext}");
+            let side = format!("side.{ext}");
+            let project = InlineTestProject::with_language(language)
+                .file(&main, "import './side';")
+                .file(&side, "export function visible() {} function hidden() {}")
+                .build();
+            let workspace = project.workspace_analyzer(Default::default());
+            let analyzer = workspace.analyzer();
+            let source = project.file(&main);
+            let target = project.file(&side);
+            let provider = analyzer.import_analysis_provider().unwrap();
+            let cancellation = CancellationToken::new();
+            let (neighbours, complete) = super::import_neighbourhood(
+                analyzer,
+                Some(provider),
+                &HashSet::from_iter([source.clone()]),
+                &cancellation,
+            );
+            assert!(complete);
+            assert!(neighbours.contains(&target));
+            let files = super::imported_files_for(
+                analyzer,
+                &source,
+                &mut HashMap::default(),
+                &cancellation,
             )
             .unwrap();
-        let discovery = workspace.resolve_dependency_discovery(
-            brokk_bifrost_analysis::analyzer::workspace::DependencyPackEcosystem::Go,
-            &config,
-            &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default(),
-            &brokk_bifrost_core::cancellation::CancellationToken::default(),
+            assert!(files.contains(&target));
+        }
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17665: incomplete reverse imports must not produce a complete cascade ranking"
+    )]
+    #[test]
+    fn cascade_surfaces_incomplete_reverse_imports() {
+        use brokk_bifrost_core::analyzer::capabilities::{
+            ImportAnalysisProvider, uncharged_imported_code_units,
+        };
+        use brokk_bifrost_core::analyzer::model::CodeUnit;
+        use brokk_bifrost_core::hash::HashSet;
+        struct Partial(AtomicUsize, ProjectFile);
+        impl ImportAnalysisProvider for Partial {
+            fn imported_code_units_of(
+                &self,
+                _: &ProjectFile,
+            ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>
+            {
+                uncharged_imported_code_units(HashSet::default)
+            }
+            fn referencing_files_of(&self, _: &ProjectFile) -> HashSet<ProjectFile> {
+                panic!("batch expected")
+            }
+            fn referencing_files_of_targets(
+                &self,
+                seeds: &HashSet<ProjectFile>,
+                _: &CancellationToken,
+            ) -> (HashMap<ProjectFile, HashSet<ProjectFile>>, bool) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                (
+                    seeds
+                        .iter()
+                        .cloned()
+                        .map(|seed| (seed, [self.1.clone()].into_iter().collect()))
+                        .collect(),
+                    false,
+                )
+            }
+        }
+        let temp = TempDir::new().unwrap();
+        let seed = write_file(temp.path(), "test/Seed.java", "package test; class Seed {}");
+        let neighbour = write_file(
+            temp.path(),
+            "test/Neighbour.java",
+            "package test; class Neighbour {}",
         );
-        assert!(
-            discovery.complete,
-            "Go build selection failed: {discovery:#?}"
-        );
-        let analyzer = workspace.analyzer();
-        let seed_weights = hash_map([(project.file("main.go"), 1.0)]);
-        let selected_ecosystems = std::collections::BTreeSet::from([
-            brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem::Go,
-        ]);
-        let build = |analyzer: &dyn IAnalyzer| {
-            let scope = AnalyzerQueryScope::new(analyzer);
-            crate::relevance::build_usage_ranking_graph_uncached(
-                analyzer,
-                scope.token(),
-                &seed_weights,
-                &selected_ecosystems,
-                brokk_bifrost_analysis::analyzer::usages::workspace_graph_cache::WorkspaceUsageGraphKind::Exact,
-                &brokk_bifrost_core::cancellation::CancellationToken::default(),
+        let analyzer = java_analyzer(temp.path());
+        let provider = Partial(AtomicUsize::new(0), neighbour.clone());
+        let run = || {
+            super::most_relevant_project_files_cascade_with_provider(
+                &analyzer,
+                &[(seed.clone(), 1.0)],
+                10,
+                None,
+                &CancellationToken::new(),
+                Some(&provider),
             )
         };
+        match run() {
+            super::MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncompleteAndHistoryUnavailable(files) => assert!(files.contains(&neighbour)),
+            _ => panic!("expected incomplete imports and unavailable history"),
+        }
+        assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+        let repo = Repository::init(temp.path()).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = Signature::now("test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+            .unwrap();
+        match run() {
+            super::MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncomplete(files) => {
+                assert!(files.contains(&neighbour))
+            }
+            _ => panic!("expected incomplete imports"),
+        }
+        assert_eq!(provider.0.load(Ordering::SeqCst), 2);
+    }
 
-        let initial = build(analyzer);
-        let crate::relevance::Cancellable::Complete(initial) = initial else {
-            panic!("initial Go ranking graph must be complete");
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17843: default referencing_files_of_targets certified a failed single-target importer read as complete"
+    )]
+    #[test]
+    fn cascade_attributes_default_batch_read_failure_to_imports() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
+        use brokk_bifrost_core::analyzer::capabilities::{
+            ImportAnalysisProvider, uncharged_imported_code_units,
         };
-        assert!(
-            !initial.nodes.is_empty(),
-            "initial Go ranking graph must retain roots"
+        use brokk_bifrost_core::analyzer::model::CodeUnit;
+        use brokk_bifrost_core::hash::HashSet;
+        struct Failed<'a>(&'a dyn IAnalyzer, AtomicUsize);
+        impl ImportAnalysisProvider for Failed<'_> {
+            fn imported_code_units_of(
+                &self,
+                _: &ProjectFile,
+            ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>
+            {
+                uncharged_imported_code_units(HashSet::default)
+            }
+            fn referencing_files_of(&self, file: &ProjectFile) -> HashSet<ProjectFile> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.record_query_incomplete(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(format!("failed importer read: {file:?}").into()));
+                HashSet::default()
+            }
+        }
+        let temp = TempDir::new().unwrap();
+        let seed = write_file(temp.path(), "test/Seed.java", "package test; class Seed {}");
+        let repo = Repository::init(temp.path()).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = Signature::now("test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+            .unwrap();
+        let analyzer = java_analyzer(temp.path());
+        let provider = Failed(&analyzer, AtomicUsize::new(0));
+        let result = super::most_relevant_project_files_cascade_with_provider(
+            &analyzer,
+            &[(seed, 1.0)],
+            10,
+            None,
+            &CancellationToken::new(),
+            Some(&provider),
         );
-
-        let module = project.file("go.mod");
-        assert!(overlay.set(
-            module.abs_path(),
-            "module example.com/renamed\n\ngo 1.24\n".to_owned(),
-        ));
         assert!(matches!(
-            build(analyzer),
-            crate::relevance::Cancellable::Incomplete(_)
+            result,
+            super::MostRelevantProjectFilesOutcome::ImportNeighbourhoodIncomplete(_)
         ));
-
-        assert!(overlay.clear(&module.abs_path()));
-        let recovered = build(analyzer);
-        let crate::relevance::Cancellable::Complete(recovered) = recovered else {
-            panic!("clearing the module overlay must recover Go ranking");
-        };
-        assert!(
-            !recovered.nodes.is_empty(),
-            "recovered Go ranking graph must retain roots"
-        );
+        assert_eq!(provider.1.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -3618,6 +4105,297 @@ func run() {
 
     fn git_context(root: &Path) -> GitProjectContext {
         GitProjectContext::discover(root).expect("git project context")
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19212: shallow boundary was diffed against the empty tree and counted untouched files"
+    )]
+    fn shallow_boundary_history_changes() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        write_file(&source, "a.rs", "initial\n");
+        write_file(&source, "b.rs", "untouched\n");
+        let repo = Repository::init(&source).unwrap();
+        commit_paths(&repo, "root", &["a.rs", "b.rs"], &[]);
+        write_file(&source, "a.rs", "second\n");
+        commit_paths(&repo, "second", &["a.rs"], &[]);
+        write_file(&source, "a.rs", "third\n");
+        commit_paths(&repo, "third", &["a.rs"], &[]);
+        let clone = |depth: &str, name: &str| {
+            let path = temp.path().join(name);
+            assert!(
+                std::process::Command::new("git")
+                    .args(["clone", "--no-local", "--depth", depth])
+                    .arg(&source)
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            path
+        };
+        let d1 = clone("1", "d1");
+        let d2 = clone("2", "d2");
+        let d3 = clone("3", "d3");
+        let linked = temp.path().join("linked");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&d1)
+                .args(["worktree", "add", "--detach"])
+                .arg(&linked)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let changes = |path: &Path| {
+            let ctx = git_context(path);
+            let uncached = ctx.recent_commit_changes_uncached(10).unwrap();
+            let cached = ctx
+                .recent_commit_changes(10, &CancellationToken::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(cached, uncached);
+            cached
+        };
+        let one = changes(&d1);
+        assert_eq!(one.len(), 1);
+        assert!(one[0].paths.is_empty(), "depth 1: {one:?}");
+        assert_eq!(changes_status(&one), HistoryRankingStatus::HistoryPartial);
+        assert_eq!(
+            git_context(&d1).cached_recent_commit_changes(10).unwrap(),
+            Some(one.clone())
+        );
+        let two = changes(&d2);
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].paths, vec![Path::new("a.rs").to_path_buf()]);
+        assert!(two[1].paths.is_empty(), "depth 2: {two:?}");
+        let three = changes(&d3);
+        assert_eq!(three.len(), 3);
+        assert!(!three[2].boundary);
+        assert_eq!(three[2].paths.len(), 2);
+        assert_eq!(changes_status(&three), HistoryRankingStatus::Complete);
+        let linked_changes = changes(&linked);
+        assert_eq!(linked_changes, one);
+        let full = changes(&source);
+        assert_eq!(full.len(), 3);
+        assert_eq!(full[2].paths.len(), 2);
+        assert!(full[2].paths.contains(&Path::new("a.rs").to_path_buf()));
+        assert!(full[2].paths.contains(&Path::new("b.rs").to_path_buf()));
+
+        // Making an already partial clone shallower invalidates the cached window.
+        let partial_head = Repository::open(&d2)
+            .unwrap()
+            .head()
+            .unwrap()
+            .target()
+            .unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&d2)
+                .args(["fetch", "--depth", "1"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            partial_head,
+            Repository::open(&d2)
+                .unwrap()
+                .head()
+                .unwrap()
+                .target()
+                .unwrap()
+        );
+        assert!(
+            git_context(&d2)
+                .cached_recent_commit_changes(10)
+                .unwrap()
+                .is_none()
+        );
+        let shallower = changes(&d2);
+        assert_eq!(shallower.len(), 1);
+        assert_eq!(
+            changes_status(&shallower),
+            HistoryRankingStatus::HistoryPartial
+        );
+
+        // A shallow boundary on an unrelated branch must not hide this root.
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let sig = Signature::now("Test User", "test@example.com").unwrap();
+        let unrelated = repo
+            .commit(None, &sig, &sig, "unrelated", &tree, &[])
+            .unwrap();
+        fs::write(repo.commondir().join("shallow"), format!("{unrelated}\n")).unwrap();
+        let still_full = changes(&source);
+        assert_eq!(still_full[2].paths.len(), 2);
+        assert!(!still_full[2].boundary);
+
+        fs::remove_file(repo.commondir().join("shallow")).unwrap();
+
+        // Warming a partial window must not hide history fetched under the same HEAD.
+        let before = Repository::open(&d1)
+            .unwrap()
+            .head()
+            .unwrap()
+            .target()
+            .unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&d1)
+                .args(["fetch", "--unshallow"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let after = Repository::open(&d1)
+            .unwrap()
+            .head()
+            .unwrap()
+            .target()
+            .unwrap();
+        assert_eq!(before, after);
+        assert!(
+            git_context(&d1)
+                .cached_recent_commit_changes(10)
+                .unwrap()
+                .is_none()
+        );
+        let deepened = changes(&d1);
+        assert_eq!(deepened.len(), 3);
+        assert_eq!(deepened[0].paths, vec![Path::new("a.rs").to_path_buf()]);
+        assert_eq!(changes_status(&deepened), HistoryRankingStatus::Complete);
+
+        // A parent object can exist locally while Git treats its child as a root.
+        let uncollected = temp.path().join("uncollected");
+        assert!(
+            std::process::Command::new("git")
+                .args(["clone", "--no-local"])
+                .arg(&source)
+                .arg(&uncollected)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let previously_full = changes(&uncollected);
+        assert_eq!(
+            changes_status(&previously_full),
+            HistoryRankingStatus::Complete
+        );
+        let uncollected_repo = Repository::open(&uncollected).unwrap();
+        let head = uncollected_repo.head().unwrap().peel_to_commit().unwrap();
+        assert!(
+            uncollected_repo
+                .find_commit(head.parent_id(0).unwrap())
+                .is_ok()
+        );
+        fs::write(
+            uncollected_repo.commondir().join("shallow"),
+            format!("{}\n", head.id()),
+        )
+        .unwrap();
+        assert!(
+            git_context(&uncollected)
+                .cached_recent_commit_changes(10)
+                .unwrap()
+                .is_none()
+        );
+        let truncated = changes(&uncollected);
+        assert_eq!(truncated.len(), 1);
+        assert!(truncated[0].boundary && truncated[0].paths.is_empty());
+        assert_eq!(
+            changes_status(&truncated),
+            HistoryRankingStatus::HistoryPartial
+        );
+
+        // A zero-file commit with a visible parent is not a boundary.
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&source)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgSign=false",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "empty"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let empty = changes(&source);
+        assert!(empty[0].paths.is_empty() && !empty[0].boundary);
+        assert_eq!(changes_status(&empty), HistoryRankingStatus::Complete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19212: genuine shallow roots must retain git path and submodule semantics"
+    )]
+    fn shallow_root_paths_include_gitlinks_and_unquoted_names() {
+        let temp = TempDir::new().unwrap();
+        let module = temp.path().join("module");
+        let source = temp.path().join("source");
+        fs::create_dir(&module).unwrap();
+        fs::create_dir(&source).unwrap();
+        write_file(&module, "inner", "content");
+        let module_repo = Repository::init(&module).unwrap();
+        commit_paths(&module_repo, "module", &["inner"], &[]);
+        let module_head = module_repo.head().unwrap().target().unwrap();
+        let repo = Repository::init(&source).unwrap();
+        write_file(&source, "\nquoted name", "content");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&source)
+                .args(["update-index", "--add", "--cacheinfo"])
+                .arg(format!("160000,{module_head},submodule"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        commit_paths(&repo, "root", &["\nquoted name"], &[]);
+        let clone = temp.path().join("clone");
+        assert!(
+            std::process::Command::new("git")
+                .args(["clone", "--no-local", "--depth", "1"])
+                .arg(&source)
+                .arg(&clone)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let context = git_context(&clone);
+        let uncached = context.recent_commit_changes_uncached(10).unwrap();
+        let cached = context
+            .recent_commit_changes(10, &CancellationToken::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached, uncached);
+        assert_eq!(cached.len(), 1);
+        assert_eq!(changes_status(&cached), HistoryRankingStatus::Complete);
+        assert_eq!(cached[0].paths.len(), 2);
+        assert!(
+            cached[0]
+                .paths
+                .contains(&Path::new("\nquoted name").to_path_buf())
+        );
+        assert!(
+            cached[0]
+                .paths
+                .contains(&Path::new("submodule").to_path_buf())
+        );
     }
 
     #[cfg(unix)]
@@ -3869,7 +4647,8 @@ func run() {
         );
         write_file(root, "py_target.py", "def target():\n    pass\n");
 
-        // Native Python requires cold reconciliation and a selected summary, supplied by WorkspaceAnalyzer.
+        // This direct API test prepares lazy Python resolution explicitly;
+        // production enters through most_relevant_files_with_cancellation, which ensures it.
         let project = TestProject::from_root_with_inferred_languages(root).unwrap();
         let workspace =
             brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer::build_ephemeral_footgun(
@@ -3877,6 +4656,7 @@ func run() {
                 brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
             )
             .unwrap();
+        crate::engine_tests::prepare_python_resolution(&workspace);
         let analyzer = workspace.analyzer();
         let seed_weights = hash_map([(rust_seed.clone(), 1.0)]);
 
@@ -4115,7 +4895,7 @@ func run() {
     }
 
     /// One background history warm per repository root. A burst of cold-cache requests would
-    /// otherwise launch one `git rev-list` walk each, all filling the same HEAD-keyed entry
+    /// otherwise launch one history walk each, all filling the same HEAD-keyed entry
     /// (issue #2327). The fake filler below stands in for that walk so the dedup is observed
     /// without any Git process, and the barrier keeps the second schedule inside the first
     /// warm's lifetime instead of racing it.
@@ -4160,12 +4940,42 @@ func run() {
         assert!(cache.claim_history_warm(repo_root).is_some());
     }
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19212: eviction during a background history warm detached the fill from later requests"
+    )]
+    fn history_warm_cache_remains_available_through_eviction() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        cochanging_seed_and_target_repo(root);
+        let context = git_context(root);
+        let cache = repo_commit_change_cache(&context.repo_root);
+        let claim = cache.claim_history_warm(context.repo_root.clone()).unwrap();
+        // Force the bounded outer cache to evict the entry during the walk.
+        clear_repo_commit_change_cache_for_root(&context.repo_root);
+        assert!(Arc::ptr_eq(
+            &cache,
+            &repo_commit_change_cache(&context.repo_root)
+        ));
+        context.fill_history_cache(claim);
+        assert!(Arc::ptr_eq(
+            &cache,
+            &repo_commit_change_cache(&context.repo_root)
+        ));
+        assert!(
+            context
+                .cached_recent_commit_changes(crate::relevance::COMMITS_TO_PROCESS)
+                .unwrap()
+                .is_some()
+        );
+    }
+
     /// A cancellable ranking on a cold cache tells the truth now and fixes itself for later:
     /// the request reports `HistoryUnavailable` without starting a Git subprocess, and the
     /// fill it could not afford runs on its own thread, so the next identical request ranks
     /// with the history tier (issue #2327).
     #[brokk_bifrost_test_macros::hardwon(
-        "#2327: Verifies a cold cancellable request reports unavailable promptly, warms history asynchronously, and ranks on retry"
+        "#2327: Verifies a cold cancellable request reports warming promptly, warms history asynchronously, and ranks on retry"
     )]
     #[test]
     fn issue_2327_a_cold_cancellable_ranking_warms_history_in_the_background() {
@@ -4190,7 +5000,7 @@ func run() {
             Some(&cancellation),
         );
         assert_eq!(
-            crate::relevance::HistoryRankingStatus::HistoryUnavailable,
+            crate::relevance::HistoryRankingStatus::HistoryWarming,
             status
         );
         assert!(ranked.is_empty(), "{ranked:?}");
@@ -4215,6 +5025,50 @@ func run() {
         );
         assert_eq!(crate::relevance::HistoryRankingStatus::Complete, status);
         assert!(!ranked.is_empty(), "{ranked:?}");
+    }
+
+    #[test]
+    fn issue_2327_failed_history_warm_reports_unavailable() {
+        use crate::relevance::HistoryRankingStatus;
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let repo = cochanging_seed_and_target_repo(root);
+        let parent = repo
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .parent_id(0)
+            .unwrap()
+            .to_string();
+        let object = root
+            .join(".git/objects")
+            .join(&parent[..2])
+            .join(&parent[2..]);
+        let saved = fs::read(&object).unwrap();
+        fs::remove_file(&object).unwrap();
+        drop(repo);
+        let analyzer = java_analyzer(root);
+        let candidates = [ProjectFile::new(root.to_path_buf(), "Seed.java")];
+        let cancellation = CancellationToken::default();
+        let rank = || {
+            crate::relevance::most_important_project_files_with_cancellation(
+                &analyzer,
+                &candidates,
+                1,
+                Some(&cancellation),
+            )
+            .1
+        };
+        assert_eq!(rank(), HistoryRankingStatus::HistoryWarming);
+        let cache = repo_commit_change_cache(&root.canonicalize().unwrap());
+        cache.wait_for_history_warm();
+        assert_eq!(rank(), HistoryRankingStatus::HistoryUnavailable);
+        cache.wait_for_history_warm();
+        fs::write(&object, saved).unwrap();
+        assert_eq!(rank(), HistoryRankingStatus::HistoryUnavailable);
+        cache.wait_for_history_warm();
+        assert_eq!(rank(), HistoryRankingStatus::Complete);
     }
 
     /// The startup warm fills a cold cache from its own thread, which is what a session that
@@ -4417,6 +5271,386 @@ func run() {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19212: shallow boundary distorted IDF and depth-one scoring"
+    )]
+    fn boundary_is_excluded_from_idf_and_depth_one_is_finite() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let root = source.as_path();
+        write_file(root, "Seed.java", "class Seed {} ");
+        write_file(root, "Peer.java", "class Peer {} ");
+        let repo = Repository::init(root).unwrap();
+        commit_paths(&repo, "root", &["Seed.java", "Peer.java"], &[]);
+        for n in 0..3 {
+            write_file(root, "Seed.java", &format!("class Seed {{ int n = {n}; }}"));
+            write_file(root, "Peer.java", &format!("class Peer {{ int n = {n}; }}"));
+            commit_paths(&repo, "change", &["Seed.java", "Peer.java"], &[]);
+        }
+        let clone = |depth: &str| {
+            let path = temp.path().join(format!("clone-{depth}"));
+            assert!(
+                std::process::Command::new("git")
+                    .args(["clone", "--no-local", "--depth", depth])
+                    .arg(root)
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            path
+        };
+        let shallow = clone("3");
+        let project = TestProject::from_root_with_inferred_languages(&shallow).unwrap();
+        let ctx = git_context(&shallow);
+        let changes = ctx.recent_commit_changes_uncached(10).unwrap();
+        assert_eq!(
+            changes_status(&changes),
+            HistoryRankingStatus::HistoryPartial
+        );
+        assert_eq!(changes.len(), 3);
+        assert!(changes.last().unwrap().boundary);
+        let files = canonical_commit_files(
+            &ctx,
+            &project,
+            changes.clone(),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert_eq!(files.len(), 2);
+        let seed = ProjectFile::new(shallow.clone(), "Seed.java");
+        let weights = hash_map([(seed, 1.0)]);
+        let (scores, _) = score_git_co_change(
+            &files,
+            &weights,
+            10,
+            HistoryRankingStatus::HistoryPartial,
+            None,
+            &CancellationToken::default(),
+        );
+        assert_eq!(scores.len(), 1);
+        assert!((scores[0].score - (2.0_f64.ln() / 2.0)).abs() < 1e-9);
+        let depth_one = clone("1");
+        let ctx = git_context(&depth_one);
+        let project = TestProject::from_root_with_inferred_languages(&depth_one).unwrap();
+        let changes = ctx.recent_commit_changes_uncached(10).unwrap();
+        assert_eq!(
+            changes_status(&changes),
+            HistoryRankingStatus::HistoryPartial
+        );
+        assert_eq!(changes.len(), 1);
+        let files =
+            canonical_commit_files(&ctx, &project, changes, &CancellationToken::default()).unwrap();
+        assert!(files.is_empty());
+        let (scores, _) = score_git_co_change(
+            &files,
+            &weights,
+            10,
+            HistoryRankingStatus::HistoryPartial,
+            None,
+            &CancellationToken::default(),
+        );
+        assert!(scores.iter().all(|entry| entry.score.is_finite()));
+        assert!(scores.is_empty());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19212: extending a full history window repeated its oldest diff"
+    )]
+    fn full_window_extension_logs_only_new_commit() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        write_file(root, "a", "0");
+        let repo = Repository::init(root).unwrap();
+        for n in 0..4 {
+            write_file(root, "a", &n.to_string());
+            commit_paths_at(&repo, "change", &["a"], &[], n + 1);
+        }
+        let ctx = git_context(root);
+        let cache = RepoCommitChangeCache::new(64);
+        let cancel = CancellationToken::default();
+        assert_eq!(
+            ctx.recent_commit_changes_with_cache(2, &cache, &cancel)
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(cache.fill_commits_scanned.load(Ordering::Relaxed), 2);
+        write_file(root, "a", "new");
+        commit_paths_at(&repo, "new", &["a"], &[], 5);
+        assert_eq!(
+            ctx.recent_commit_changes_with_cache(2, &cache, &cancel)
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(cache.fill_commits_scanned.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "7b1873d92f5b: shallow window with one genuine diff lost its co-change ranking"
+    )]
+    fn shallow_single_diff_ranking_survives_cached_window_reuse() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        write_file(&source, "Seed.java", "class Seed {} ");
+        write_file(&source, "Peer.java", "class Peer {} ");
+        let repo = Repository::init(&source).unwrap();
+        commit_paths(&repo, "root", &["Seed.java", "Peer.java"], &[]);
+        for n in 0..2 {
+            write_file(
+                &source,
+                "Seed.java",
+                &format!("class Seed {{ int n = {n}; }}"),
+            );
+            write_file(
+                &source,
+                "Peer.java",
+                &format!("class Peer {{ int n = {n}; }}"),
+            );
+            commit_paths(&repo, "change", &["Seed.java", "Peer.java"], &[]);
+        }
+        let shallow = temp.path().join("shallow");
+        assert!(
+            std::process::Command::new("git")
+                .args(["clone", "--no-local", "--depth", "2"])
+                .arg(&source)
+                .arg(&shallow)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let ctx = git_context(&shallow);
+        let project = TestProject::from_root_with_inferred_languages(&shallow).unwrap();
+        let cache = RepoCommitChangeCache::new(64);
+        let cancel = CancellationToken::default();
+        let weights = hash_map([(ProjectFile::new(shallow.clone(), "Seed.java"), 1.0)]);
+        let rank = |changes: Vec<CommitChange>| {
+            let status = changes_status(&changes);
+            let files = canonical_commit_files(&ctx, &project, changes, &cancel).unwrap();
+            let (scores, _) = score_git_co_change(&files, &weights, 10, status, None, &cancel);
+            (
+                status,
+                scores
+                    .into_iter()
+                    .map(|entry| entry.file)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let first = ctx
+            .recent_commit_changes_with_cache(10, &cache, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.len(), 2);
+        assert!(first[1].boundary);
+        let first = rank(first);
+        assert_eq!(first.0, HistoryRankingStatus::HistoryPartial);
+        assert_eq!(first.1, vec![ProjectFile::new(shallow, "Peer.java")]);
+        let cached = ctx
+            .recent_commit_changes_with_cache(10, &cache, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cache.recent_oid_fills.load(Ordering::Relaxed), 1);
+        assert_eq!(rank(cached), first);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19212: cached full diff replaced a later shallow boundary on extension"
+    )]
+    fn extension_preserves_boundary_over_older_cached_diff() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let repo = Repository::init(root).unwrap();
+        for n in 0..3 {
+            write_file(root, "a", &n.to_string());
+            commit_paths_at(&repo, "change", &["a"], &[], n + 1);
+        }
+        let ctx = git_context(root);
+        let cache = RepoCommitChangeCache::new(64);
+        let cancel = CancellationToken::default();
+        let full = ctx
+            .recent_commit_changes_with_cache(2, &cache, &cancel)
+            .unwrap()
+            .unwrap();
+        assert!(!full[0].boundary);
+        fs::write(
+            repo.commondir().join("shallow"),
+            format!("{}\n", full[0].id),
+        )
+        .unwrap();
+        let shallow = ctx
+            .recent_commit_changes_with_cache(2, &cache, &cancel)
+            .unwrap()
+            .unwrap();
+        assert!(shallow[0].boundary);
+        write_file(root, "a", "new");
+        commit_paths_at(&repo, "new", &["a"], &[], 4);
+        let extended = ctx
+            .recent_commit_changes_with_cache(2, &cache, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(extended.len(), 2);
+        assert!(!extended[0].boundary);
+        assert!(extended[1].boundary);
+        assert_eq!(
+            changes_status(&extended),
+            HistoryRankingStatus::HistoryPartial
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#19212: shallow override prevented warm history reuse")]
+    fn shallow_override_cached_in_isolated_process() {
+        const CHILD: &str = "BIFROST_19212_OVERRIDE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
+            let ctx = git_context(&root);
+            let cache = RepoCommitChangeCache::new(64);
+            let cancel = CancellationToken::default();
+            let warm = ctx
+                .recent_commit_changes_with_cache(10, &cache, &cancel)
+                .unwrap()
+                .unwrap();
+            assert_eq!(changes_status(&warm), HistoryRankingStatus::HistoryPartial);
+            let cached = ctx
+                .recent_commit_changes_with_cache(10, &cache, &cancel)
+                .unwrap()
+                .unwrap();
+            assert_eq!(warm, cached);
+            assert_eq!(cache.recent_oid_fills.load(Ordering::Relaxed), 1);
+            fs::write(root.join("child-ran"), "yes").unwrap();
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        write_file(root, "a", "0");
+        let repo = Repository::init(root).unwrap();
+        commit_paths(&repo, "root", &["a"], &[]);
+        write_file(root, "a", "1");
+        commit_paths(&repo, "next", &["a"], &[]);
+        fs::write(
+            root.join("override"),
+            format!("{}\n", repo.head().unwrap().target().unwrap()),
+        )
+        .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "relevance::tests::shallow_override_cached_in_isolated_process",
+                "--nocapture",
+            ])
+            .env(CHILD, root)
+            .env("GIT_SHALLOW_FILE", "override")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(root.join("child-ran").exists());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "28d1ff9d2880: missing shallow override discarded successful history walks"
+    )]
+    fn missing_shallow_override_invalidates_when_created() {
+        const CHILD: &str = "BIFROST_19458_MISSING_OVERRIDE_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let ctx = git_context(&root);
+            let cache = repo_commit_change_cache(&ctx.repo_root);
+            let analyzer = java_analyzer(&root);
+            let seed = ProjectFile::new(root.clone(), "Seed.java");
+            let weights = hash_map([(seed, 1.0)]);
+            let cancel = CancellationToken::default();
+            let (ranked, status) =
+                related_files_by_git(&analyzer, &weights, 10, None, &cancel).unwrap();
+            assert_eq!(status, HistoryRankingStatus::Complete);
+            assert!(
+                ranked
+                    .iter()
+                    .any(|entry| entry.file == ProjectFile::new(root.clone(), "Target.java"))
+            );
+            assert_eq!(cache.recent_oid_fills.load(Ordering::Relaxed), 1);
+            fs::write(
+                root.join("override"),
+                format!("{}\n", ctx.head_commit_oid().unwrap()),
+            )
+            .unwrap();
+            let (ranked, status) =
+                related_files_by_git(&analyzer, &weights, 10, None, &cancel).unwrap();
+            assert_eq!(status, HistoryRankingStatus::HistoryPartial);
+            assert!(ranked.is_empty());
+            assert_eq!(cache.recent_oid_fills.load(Ordering::Relaxed), 2);
+            fs::write(root.join("child-ran"), "yes").unwrap();
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        cochanging_seed_and_target_repo(root);
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "relevance::tests::missing_shallow_override_invalidates_when_created",
+                    "--nocapture"
+                ])
+                .env(CHILD, root)
+                .env("GIT_SHALLOW_FILE", "override")
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(root.join("child-ran").exists());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "28d1ff9d2880: unpublished background history fill repeatedly reported warming"
+    )]
+    fn unpublished_history_warm_retries_without_claiming_warming() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let repo = cochanging_seed_and_target_repo(root);
+        let head = repo.head().unwrap().target().unwrap();
+        fs::write(
+            repo.commondir().join("shallow"),
+            format!("{head}\n").repeat(26_000),
+        )
+        .unwrap();
+        let analyzer = java_analyzer(root);
+        let candidates = [ProjectFile::new(root.to_path_buf(), "Seed.java")];
+        let cancel = CancellationToken::default();
+        let rank = || {
+            crate::relevance::most_important_project_files_with_cancellation(
+                &analyzer,
+                &candidates,
+                1,
+                Some(&cancel),
+            )
+            .1
+        };
+        assert_eq!(rank(), HistoryRankingStatus::HistoryWarming);
+        let cache = repo_commit_change_cache(&root.canonicalize().unwrap());
+        cache.wait_for_history_warm();
+        assert_eq!(*cache.last_failed_warm_head.lock().unwrap(), Some(head));
+        let fills = cache.recent_oid_fills.load(Ordering::Relaxed);
+        assert!(fills > 0);
+        assert_eq!(rank(), HistoryRankingStatus::HistoryUnavailable);
+        cache.wait_for_history_warm();
+        assert!(cache.recent_oid_fills.load(Ordering::Relaxed) > fills);
+        fs::remove_file(repo.commondir().join("shallow")).unwrap();
+        assert_eq!(rank(), HistoryRankingStatus::HistoryUnavailable);
+        cache.wait_for_history_warm();
+        assert_eq!(rank(), HistoryRankingStatus::Complete);
+    }
+
+    #[test]
     fn incremental_fill_scans_only_new_commits() {
         let temp = TempDir::new().unwrap();
         let root = temp.path();
@@ -4510,24 +5744,8 @@ func run() {
 
         let context = git_context(root);
         let cache = RepoCommitChangeCache::new(2);
-        let ordered_oids = context
-            .recent_commit_oids(
-                10,
-                &brokk_bifrost_core::cancellation::CancellationToken::default(),
-            )
-            .unwrap()
-            .expect("an uncancelled token cannot interrupt the rev-list walk");
-        let last_range = crate::relevance::MissingCommitRange {
-            start: ordered_oids.len() - 2,
-            end: ordered_oids.len() - 1,
-        };
         context
-            .populate_commit_range(
-                &ordered_oids,
-                last_range,
-                &cache,
-                &brokk_bifrost_core::cancellation::CancellationToken::default(),
-            )
+            .recent_commit_changes_with_cache(10, &cache, &CancellationToken::default())
             .unwrap();
         cache.commits.run_pending_tasks();
 
@@ -4668,11 +5886,8 @@ func run() {
         assert_ne!(before, after);
     }
 
-    /// M5 unit test: `recent_commit_oids_cached` must reuse the cached list (and avoid spawning
-    /// `git rev-list` again) when HEAD is unchanged, while still matching what an uncached call
-    /// would return.
     #[test]
-    fn recent_commit_oids_cached_matches_uncached_and_skips_second_spawn() {
+    fn cached_commit_window_reuses_prefix_and_extends_for_larger_limit() {
         let temp = TempDir::new().unwrap();
         let root = temp.path();
         write_file(root, "File.java", "class File {}");
@@ -4692,64 +5907,23 @@ func run() {
                 index + 2,
             );
         }
-
         let context = git_context(root);
-        let uncached = context
-            .recent_commit_oids(
-                3,
-                &brokk_bifrost_core::cancellation::CancellationToken::default(),
-            )
-            .unwrap()
-            .expect("an uncancelled token cannot interrupt the rev-list walk");
-
         let cache = RepoCommitChangeCache::new(64);
-        let cached_first = context
-            .recent_commit_oids_cached(
-                3,
-                &cache,
-                &brokk_bifrost_core::cancellation::CancellationToken::default(),
-            )
-            .unwrap()
-            .expect("an uncancelled token cannot interrupt the rev-list walk");
-        assert_eq!(1, cache.recent_oid_fills.load(Ordering::Relaxed));
-        assert_eq!(uncached, cached_first);
-
-        // HEAD unchanged: the second call must reuse the cached list without spawning again.
-        let cached_second = context
-            .recent_commit_oids_cached(
-                3,
-                &cache,
-                &brokk_bifrost_core::cancellation::CancellationToken::default(),
-            )
-            .unwrap()
-            .expect("an uncancelled token cannot interrupt the rev-list walk");
-        assert_eq!(1, cache.recent_oid_fills.load(Ordering::Relaxed));
-        assert_eq!(cached_first, cached_second);
-
-        // A smaller limit is served from the same cached entry (a prefix slice), still with no
-        // extra spawn.
-        let cached_smaller = context
-            .recent_commit_oids_cached(
-                2,
-                &cache,
-                &brokk_bifrost_core::cancellation::CancellationToken::default(),
-            )
-            .unwrap()
-            .expect("an uncancelled token cannot interrupt the rev-list walk");
-        assert_eq!(1, cache.recent_oid_fills.load(Ordering::Relaxed));
-        assert_eq!(&cached_first[..2], cached_smaller.as_slice());
-
-        // A larger limit than what is cached forces exactly one more refill.
-        let cached_larger = context
-            .recent_commit_oids_cached(
-                5,
-                &cache,
-                &brokk_bifrost_core::cancellation::CancellationToken::default(),
-            )
-            .unwrap()
-            .expect("an uncancelled token cannot interrupt the rev-list walk");
-        assert_eq!(2, cache.recent_oid_fills.load(Ordering::Relaxed));
-        assert_eq!(5, cached_larger.len());
+        let walk = |limit| {
+            context
+                .recent_commit_changes_with_cache(limit, &cache, &CancellationToken::default())
+                .unwrap()
+                .unwrap()
+        };
+        let first = walk(3);
+        assert_eq!(cache.recent_oid_fills.load(Ordering::Relaxed), 1);
+        assert_eq!(walk(3), first);
+        assert_eq!(walk(2), first[..2]);
+        assert_eq!(cache.recent_oid_fills.load(Ordering::Relaxed), 1);
+        let larger = walk(5);
+        assert_eq!(cache.recent_oid_fills.load(Ordering::Relaxed), 2);
+        assert_eq!(&larger[..3], first.as_slice());
+        assert_eq!(larger, context.recent_commit_changes_uncached(5).unwrap());
     }
 
     #[brokk_bifrost_test_macros::hardwon(

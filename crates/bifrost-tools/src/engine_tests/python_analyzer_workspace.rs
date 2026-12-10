@@ -80,7 +80,7 @@ mod python_extraction_tests {
         let second =
             WorkspaceAnalyzer::build_scoped_persisted(second_project, AnalyzerConfig::default())
                 .unwrap();
-        let conn = Connection::open(brokk_bifrost_analysis::analyzer::store::analyzer_db_path(
+        let conn = Connection::open(brokk_bifrost_store::analyzer::store::analyzer_db_path(
             fixture.root(),
         ))
         .unwrap();
@@ -250,6 +250,34 @@ mod python_extraction_tests {
         assert_eq!(project.workspace_file_listing_count(), 4);
     }
     #[test]
+    #[hardwon(
+        "e8cae1614d5e: a source scope refused its root pyproject.toml, so a --sources scan of a Python repository failed to capture workspace configuration"
+    )]
+    fn source_scope_captures_root_python_configuration_through_the_build_provider() {
+        use brokk_bifrost_core::analyzer::project::FileSetProject;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/app.py"), "class App:\n    pass\n").unwrap();
+        std::fs::write(
+            root.join("pyproject.toml"),
+            "[project]\nname = \"scoped\"\nrequires-python = \">=3.12\"\n",
+        )
+        .unwrap();
+
+        let delegate = Arc::new(FilesystemProject::new(&root).unwrap());
+        let project = Arc::new(
+            FileSetProject::new(&root, [PathBuf::from("pkg/app.py")]).with_project_build(delegate),
+        );
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::clone(&project) as Arc<dyn Project>,
+            AnalyzerConfig::default(),
+        )
+        .expect("a source scope captures its root configuration through the build provider");
+
+        assert!(workspace.analyzer().languages().contains(&Language::Python));
+    }
+    #[test]
     #[hardwon("#847: unsupported analyzer queries must remain healthy empty results")]
     fn unsupported_analyzer_query_remains_a_healthy_empty_result() {
         let temp = tempfile::tempdir().unwrap();
@@ -358,10 +386,7 @@ mod python_extraction_tests {
             active.shards()[0].manifest.pack_id,
             "bifrost.external.python"
         );
-        assert_eq!(
-            active.shards()[0].manifest.completeness,
-            Completeness::Partial
-        );
+        assert_eq!(active.shards()[0].completeness(), Completeness::Partial);
     }
     #[test]
     #[hardwon(

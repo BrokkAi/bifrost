@@ -3,7 +3,7 @@ mod jvm_extraction_tests {
 
     use crate::engine_tests::store_jvm_package_context::tests::POM;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId;
 
     use crate::engine_tests::store_jvm_package_context::tests::members;
 
@@ -43,13 +43,20 @@ mod jvm_extraction_tests {
         let initial = first.selected_workspace_snapshots()["java"].clone();
         let context_for = |snapshot: &WorkspaceSnapshotId| {
             let snapshot = snapshot.clone();
-            store.conn.execute(move |connection| connection.query_row(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).conn.execute(move |connection| connection.query_row(
                 "SELECT context_id FROM jvm_context_revisions WHERE workspace_id=?1 AND lang='java' AND generation=?2 AND revision=?3",
                 params![snapshot.workspace_id.as_str(),snapshot.generation.get(),snapshot.revision], |row| row.get::<_,i64>(0),
             )).unwrap()
         };
         let initial_context = context_for(&initial);
-        assert_eq!(members(&store, initial_context).len(), 1);
+        assert_eq!(
+            members(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()),
+                initial_context
+            )
+            .len(),
+            1
+        );
         let source = fixture.file("src/main/java/App.java");
         source.write("class App { int changed; }").unwrap();
         let updated = first.update(&BTreeSet::from([source]));

@@ -26,8 +26,8 @@ pub fn background_blob_rows(
 ) -> rusqlite::Result<Option<usize>> {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         let complete = complete_blob_cascade_rows_sql("blob.id");
-        let class_set_probe_rows = class_set_summary_fact_probe_rows_sql("blob.id");
-        let semantic_ir_probe_rows = semantic_ir_fk_probe_rows_sql();
+        // JSONB exits/reached no longer have fact foreign keys to probe.
+        let class_set_probe_rows = "0";
         let python = PYTHON_BINDING_CASCADE_TABLES
             .iter()
             .map(|table| format!("(SELECT count(*) FROM {table} WHERE blob_id = blob.id)"))
@@ -60,7 +60,6 @@ pub fn background_blob_rows(
                WHEN EXISTS (SELECT 1 FROM resolution_unit_summary_members AS member
                             WHERE member.blob_id = blob.id) THEN NULL
                ELSE {complete} + {class_set_probe_rows}
-               + CASE WHEN sizes.ir_state IS NULL THEN 0 ELSE {semantic_ir_probe_rows} END
                + COALESCE(2 * meta.stored_unit_count * meta.child_count, 0)
                + CASE WHEN sizes.source_state IS NULL THEN 0 ELSE
                    (SELECT COUNT(*) FROM source_imports WHERE blob_id = blob.id)
@@ -68,7 +67,6 @@ pub fn background_blob_rows(
                      (SELECT COUNT(*) FROM rust_exports WHERE blob_id = blob.id)
                      + (SELECT COUNT(*) FROM rust_import_targets WHERE blob_id = blob.id)
                      + (SELECT COUNT(*) FROM import_statements WHERE blob_id = blob.id)
-                     + 2 * (SELECT COUNT(*) FROM source_js_ts_exports WHERE blob_id = blob.id)
                    )
                    + (SELECT COUNT(*) FROM source_rust_import_contexts WHERE blob_id = blob.id)
                    * (SELECT COUNT(*) FROM rust_import_targets WHERE blob_id = blob.id)
@@ -117,54 +115,6 @@ pub fn background_blob_rows(
     .transpose()
 }
 
-fn semantic_ir_fk_probe_rows_sql() -> String {
-    // Each entry lists a parent, a child, and the number of range scans.
-    // These FKs can seek the procedure prefix only. NO ACTION verifies the
-    // reference once, while CASCADE also reads it to perform the action.
-    const PROCEDURE_RANGES: &[(&str, &str, usize)] = &[
-        ("gaps", "call_control_obligations", 1),
-        ("gaps", "footprint_call_target_obligations", 1),
-        ("memory_locations", "call_sites", 2),
-        ("evidence", "cleanup_actions", 2),
-        ("source_mappings", "cleanup_actions", 1),
-        ("cleanup_nodes", "cleanup_anchors", 1),
-        ("cleanup_projections", "cleanup_anchors", 1),
-        ("points", "cleanup_anchors", 1),
-        ("cleanup_nodes", "cleanup_nodes", 1),
-        ("evidence", "cleanup_owners", 1),
-        ("pointer_origins", "cleanup_owners", 1),
-        ("source_mappings", "cleanup_owners", 1),
-        ("values", "cleanup_owners", 2),
-        ("cleanup_actions", "cleanup_projection_members", 1),
-        ("cleanup_nodes", "gaps", 2),
-        ("ports", "ports", 1),
-    ];
-    ["semantic_ir_", "candidate_macro_semantic_ir_"]
-        .into_iter()
-        .flat_map(|prefix| {
-            PROCEDURE_RANGES
-                .iter()
-                .map(move |(parent, child, scans)| {
-                    format!(
-                        "(SELECT COALESCE(SUM({scans} * parent_rows * (
-                       SELECT COUNT(*) FROM {prefix}{child}
-                       WHERE blob_id = blob.id AND procedure = part.procedure
-                     )), 0) FROM (
-                       SELECT procedure, COUNT(*) AS parent_rows FROM {prefix}{parent}
-                       WHERE blob_id = blob.id GROUP BY procedure
-                     ) AS part)"
-                    )
-                })
-                .chain(std::iter::once(format!(
-                    // The receiver locator FK can only seek by blob.
-                    "(2 * (SELECT COUNT(*) FROM {prefix}locators WHERE blob_id = blob.id)
-                    * (SELECT COUNT(*) FROM {prefix}call_sites WHERE blob_id = blob.id))"
-                )))
-        })
-        .collect::<Vec<_>>()
-        .join(" + ")
-}
-
 // The Python binding publisher owns these rows separately from the generic
 // resolution and source manifests. Operation names use the operation key.
 const PYTHON_BINDING_CASCADE_TABLES: &[&str] = &[
@@ -180,12 +130,10 @@ const PYTHON_BINDING_CASCADE_TABLES: &[&str] = &[
     "python_member_call_arguments",
     "python_member_class_keywords",
     "python_member_classes",
-    "python_member_decorator_receivers",
     "python_member_decorators",
     "python_member_member_roles",
     "python_member_operations",
     "python_member_parameters",
-    "python_member_receiver_writes",
     "python_member_sites",
     "python_member_super_contexts",
     "python_member_super_members",
@@ -227,9 +175,11 @@ const RUST_PROJECTION_PAYLOAD_COLUMNS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The semantic IR head's `logical_rows` is the head plus every child row. Its
-/// children go with the head through `ON DELETE CASCADE`, so the head is the
-/// one place this count reads. A blob without a head counts zero.
+/// The semantic IR head's `logical_rows` is the head plus every procedure row
+/// (and the candidate-macro rows). The children go with the head through
+/// `ON DELETE CASCADE`, and none has an internal foreign key, so the cascade
+/// reads no per-child probe rows and the head is the one place this count
+/// reads. A blob without a head counts zero.
 fn semantic_ir_cascade_rows_sql(blob_id: &str) -> String {
     format!(
         "COALESCE((SELECT logical_rows FROM semantic_ir_publications WHERE blob_id = {blob_id}), 0)"
@@ -279,17 +229,66 @@ pub fn surface_cascade_payload_bytes_sql(blob_id: &str) -> String {
 }
 
 pub(crate) fn rust_placement_root_route_cascade_rows_sql(blob_id: &str) -> String {
+    let certificates = rust_placement_root_route_cascade_certificates_sql(blob_id);
     format!(
         "(SELECT COALESCE(SUM(1 + route_count), 0)
-          FROM rust_placement_root_route_seals WHERE blob_id = {blob_id})"
+          FROM rust_placement_root_route_seals WHERE blob_id = {blob_id})
+         + (SELECT COUNT(*) FROM rust_placement_root_route_seals seal INDEXED BY rust_placement_root_route_seals_blob
+            CROSS JOIN rust_placement_root_route_selections selection INDEXED BY rust_placement_root_route_selections_product
+             ON selection.summary_id=seal.summary_id AND selection.rel_path=seal.rel_path
+              AND selection.blob_id=seal.blob_id AND selection.product_digest=seal.authority_digest
+            WHERE seal.blob_id={blob_id})
+         + (SELECT COUNT(*) FROM rust_placement_root_route_seals seal INDEXED BY rust_placement_root_route_seals_blob
+            CROSS JOIN rust_placement_root_route_witnesses witness
+             ON witness.summary_id=seal.summary_id AND witness.rel_path=seal.rel_path
+              AND witness.blob_id=seal.blob_id AND witness.product_digest=seal.authority_digest
+            WHERE seal.blob_id={blob_id})
+         + (SELECT COUNT(*) FROM ({certificates}))"
+    )
+}
+
+// One certificate can cover several products of the same blob. The seal
+// deletion trigger revokes it once, so deduplicate by its complete primary key.
+fn rust_placement_root_route_cascade_certificates_sql(blob_id: &str) -> String {
+    format!(
+        "SELECT DISTINCT publication.workspace_id,publication.lang,publication.generation,publication.revision,
+                         publication.derivation_identity,publication.authority_digest
+         FROM rust_placement_root_route_seals seal INDEXED BY rust_placement_root_route_seals_blob
+         CROSS JOIN rust_placement_root_route_selections selection INDEXED BY rust_placement_root_route_selections_product
+          ON selection.summary_id=seal.summary_id AND selection.rel_path=seal.rel_path
+           AND selection.blob_id=seal.blob_id AND selection.product_digest=seal.authority_digest
+         CROSS JOIN rust_placement_root_route_publications publication
+          ON publication.workspace_id=selection.workspace_id AND publication.lang=selection.lang
+           AND publication.generation=selection.generation AND publication.revision>=selection.valid_from
+           AND (selection.valid_until IS NULL OR publication.revision<selection.valid_until)
+         WHERE seal.blob_id={blob_id}"
     )
 }
 
 #[doc(hidden)]
 pub fn rust_placement_root_route_cascade_payload_bytes_sql(blob_id: &str) -> String {
+    let certificates = rust_placement_root_route_cascade_certificates_sql(blob_id);
     format!(
         "(SELECT COALESCE(SUM(payload_bytes), 0)
-          FROM rust_placement_root_route_seals WHERE blob_id = {blob_id})"
+          FROM rust_placement_root_route_seals WHERE blob_id = {blob_id})
+         + (SELECT COALESCE(SUM(length(CAST(selection.workspace_id AS BLOB)) + length(CAST(selection.lang AS BLOB))
+                    + length(selection.unit_key) + length(CAST(selection.rel_path AS BLOB)) + length(selection.product_digest)),0)
+            FROM rust_placement_root_route_seals seal INDEXED BY rust_placement_root_route_seals_blob
+            CROSS JOIN rust_placement_root_route_selections selection INDEXED BY rust_placement_root_route_selections_product
+             ON selection.summary_id=seal.summary_id AND selection.rel_path=seal.rel_path
+              AND selection.blob_id=seal.blob_id AND selection.product_digest=seal.authority_digest
+            WHERE seal.blob_id={blob_id})
+         + (SELECT COALESCE(SUM(length(CAST(witness.rel_path AS BLOB)) + length(witness.product_digest)
+                    + length(witness.consulted_unit_key) + length(CAST(witness.state AS BLOB))
+                    + COALESCE(length(witness.summary_digest),0) + COALESCE(length(CAST(witness.edition AS BLOB)),0)
+                    + COALESCE(length(witness.feature_projection_digest),0) + COALESCE(length(witness.unavailable_digest),0)),0)
+            FROM rust_placement_root_route_seals seal INDEXED BY rust_placement_root_route_seals_blob
+            CROSS JOIN rust_placement_root_route_witnesses witness
+             ON witness.summary_id=seal.summary_id AND witness.rel_path=seal.rel_path
+              AND witness.blob_id=seal.blob_id AND witness.product_digest=seal.authority_digest
+            WHERE seal.blob_id={blob_id})
+         + (SELECT COALESCE(SUM(length(CAST(workspace_id AS BLOB)) + length(CAST(lang AS BLOB))
+                    + length(derivation_identity) + length(authority_digest)),0) FROM ({certificates}))"
     )
 }
 
@@ -306,14 +305,6 @@ pub fn complete_blob_cascade_rows_sql(blob_id: &str) -> String {
          {PARSED_BLOB_HEADER_ROWS_SQL}
            + (SELECT COUNT(*) FROM unit_signature_parameters AS parameters
               WHERE parameters.blob_id = meta.blob_id)
-           + (SELECT COUNT(*) FROM unit_cpp_class_template_parameters AS cpp_parameters
-              WHERE cpp_parameters.blob_id = meta.blob_id)
-           + (SELECT COUNT(*) FROM unit_cpp_class_template_alias_components AS cpp_components
-              WHERE cpp_components.blob_id = meta.blob_id)
-           + (SELECT COUNT(*) FROM unit_cpp_class_template_expressions AS cpp_expressions
-              WHERE cpp_expressions.blob_id = meta.blob_id)
-           + (SELECT COUNT(*) FROM unit_cpp_class_template_terms AS cpp_terms
-              WHERE cpp_terms.blob_id = meta.blob_id)
            + (SELECT COUNT(*) FROM code_unit_fq_segments AS fq_segments
               WHERE fq_segments.blob_id = meta.blob_id)
            + (SELECT COALESCE(SUM(row_count), 0) + COUNT(*)
@@ -333,6 +324,7 @@ pub fn complete_blob_cascade_rows_sql(blob_id: &str) -> String {
              ), 0)
            + (SELECT COUNT(*) FROM blob_payload_costs AS costs
               WHERE costs.blob_id = meta.blob_id) END
+         + (SELECT COUNT(*) FROM module_member_mutation_facts WHERE blob_id = {blob_id})
          + (SELECT COUNT(*) FROM csharp_source_condition_symbols WHERE blob_id = {blob_id})
          + (SELECT COUNT(*) FROM csharp_undecided_chains WHERE blob_id = {blob_id})
          + {class_set_rows}
@@ -356,7 +348,7 @@ struct ClassSetCascadeChild {
     payload_bytes: &'static str,
 }
 
-const CLASS_SET_SUMMARY_CASCADE_CHILDREN: [ClassSetCascadeChild; 7] = [
+const CLASS_SET_SUMMARY_CASCADE_CHILDREN: [ClassSetCascadeChild; 4] = [
     ClassSetCascadeChild {
         table: "class_set_summary_facts",
         payload_bytes: "length(CAST(child_cost.fact_kind AS BLOB))
@@ -364,14 +356,6 @@ const CLASS_SET_SUMMARY_CASCADE_CHILDREN: [ClassSetCascadeChild; 7] = [
              + COALESCE(length(child_cost.source_event_key), 0)
              + COALESCE(length(child_cost.carrier_key), 0)
              + COALESCE(length(child_cost.sink_event_key), 0)",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_summary_exits",
-        payload_bytes: "length(CAST(child_cost.exit_kind AS BLOB))",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_summary_reached",
-        payload_bytes: "0",
     },
     ClassSetCascadeChild {
         table: "class_set_summary_dependencies",
@@ -399,50 +383,6 @@ const CLASS_SET_SUMMARY_CASCADE_CHILDREN: [ClassSetCascadeChild; 7] = [
              + COALESCE(length(child_cost.subject), 0)
              + COALESCE(length(child_cost.digest), 0)",
     },
-    ClassSetCascadeChild {
-        table: "class_set_summary_charges",
-        payload_bytes: "length(CAST(child_cost.charge_kind AS BLOB))",
-    },
-];
-
-const CLASS_SET_SURFACE_CASCADE_CHILDREN: [ClassSetCascadeChild; 5] = [
-    ClassSetCascadeChild {
-        table: "class_set_procedure_surface_calls",
-        payload_bytes: "length(CAST(child_cost.dispatch_kind AS BLOB))
-             + length(CAST(child_cost.dispatch_status AS BLOB))
-             + COALESCE(length(CAST(child_cost.dispatch_capability AS BLOB)), 0)
-             + COALESCE(length(CAST(child_cost.dispatch_coverage AS BLOB)), 0)",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_procedure_surface_bindings",
-        payload_bytes: "length(CAST(child_cost.binding_status AS BLOB))
-             + COALESCE(length(CAST(child_cost.binding_capability AS BLOB)), 0)",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_procedure_surface_entered",
-        payload_bytes: "length(child_cost.target_procedure_lineage)
-             + length(CAST(child_cost.target_rel_path AS BLOB))
-             + length(CAST(child_cost.target_lang AS BLOB))
-             + length(child_cost.target_artifact_public_identity)
-             + length(child_cost.target_artifact_content_identity)
-             + length(child_cost.target_local_structure_digest)",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_procedure_surface_lexical_children",
-        payload_bytes: "length(child_cost.child_procedure_lineage)
-             + length(CAST(child_cost.child_rel_path AS BLOB))
-             + length(CAST(child_cost.child_lang AS BLOB))
-             + length(child_cost.child_artifact_public_identity)
-             + length(child_cost.child_artifact_content_identity)
-             + length(child_cost.child_local_structure_digest)",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_procedure_surface_reads",
-        payload_bytes: "length(child_cost.key_digest) + length(CAST(child_cost.kind AS BLOB))
-             + length(CAST(child_cost.family AS BLOB))
-             + length(CAST(child_cost.rel_path AS BLOB))
-             + length(child_cost.subject) + length(child_cost.digest)",
-    },
 ];
 
 fn class_set_summary_cascade_rows_sql(blob_id: &str) -> String {
@@ -458,28 +398,22 @@ fn class_set_summary_cascade_rows_sql(blob_id: &str) -> String {
             )
         })
         .join(" + ");
-    let surface_child_rows = CLASS_SET_SURFACE_CASCADE_CHILDREN
-        .map(|child| {
-            format!(
-                "(SELECT COUNT(*) FROM {table} AS child_cost
-              JOIN class_set_procedure_surfaces AS surface_cost
-                ON surface_cost.surface_id = child_cost.surface_id
-              WHERE surface_cost.owner_blob_id = {blob_id})",
-                table = child.table,
-            )
-        })
-        .join(" + ");
+    let surface_child_rows = format!(
+        "COALESCE((SELECT SUM(call_count + binding_count + entered_count + lexical_child_count + read_count)
+          FROM class_set_procedure_surfaces AS surface_cost
+          WHERE surface_cost.owner_blob_id = {blob_id}), 0)"
+    );
     let root_result_rows = format!(
         "(SELECT COUNT(*) FROM class_set_finding_free_root_results AS root_result_cost
           WHERE root_result_cost.owner_blob_id = {blob_id})
-         + (SELECT COUNT(*) FROM class_set_finding_free_root_rows AS child_cost
-            JOIN class_set_finding_free_root_results AS root_result_cost
-              ON root_result_cost.result_id = child_cost.result_id
-            WHERE root_result_cost.owner_blob_id = {blob_id})"
+         + COALESCE((SELECT SUM(row_count) FROM class_set_finding_free_root_results AS root_result_cost
+            WHERE root_result_cost.owner_blob_id = {blob_id}), 0)"
     );
     format!(
         "(SELECT COUNT(*) FROM class_set_summaries AS summary_cost
           WHERE {summary_predicate}) + {child_rows}
+          + COALESCE((SELECT SUM(exit_count + reached_count + charge_count)
+             FROM class_set_summaries AS summary_cost WHERE {summary_predicate}), 0)
           + (SELECT COUNT(*) FROM class_set_procedure_surfaces AS surface_cost
              WHERE surface_cost.owner_blob_id = {blob_id}) + {surface_child_rows}
           + {root_result_rows}"
@@ -500,7 +434,8 @@ pub fn class_set_summary_cascade_payload_bytes_sql(blob_id: &str) -> String {
             + length(root_surface_digest)
             + length(direct_calls_digest)
             + length(CAST(completion AS BLOB)) + length(CAST(budget_mode AS BLOB))
-            + length(output_digest) + length(content_digest))
+            + length(output_digest) + length(content_digest)
+            + exits_jsonb_bytes + reached_jsonb_bytes + charges_jsonb_bytes)
           FROM class_set_summaries AS summary_cost
           WHERE {summary_predicate}), 0)"
     );
@@ -527,18 +462,12 @@ pub fn class_set_summary_cascade_payload_bytes_sql(blob_id: &str) -> String {
           FROM class_set_procedure_surfaces AS surface_cost
           WHERE surface_cost.owner_blob_id = {blob_id}), 0)"
     );
-    let surface_child_payloads = CLASS_SET_SURFACE_CASCADE_CHILDREN
-        .map(|child| {
-            format!(
-                "COALESCE((SELECT SUM({payload}) FROM {table} AS child_cost
-              JOIN class_set_procedure_surfaces AS surface_cost
-                ON surface_cost.surface_id = child_cost.surface_id
-              WHERE surface_cost.owner_blob_id = {blob_id}), 0)",
-                payload = child.payload_bytes,
-                table = child.table,
-            )
-        })
-        .join(" + ");
+    let surface_child_payloads = format!(
+        "COALESCE((SELECT SUM(calls_jsonb_bytes + bindings_jsonb_bytes + entered_jsonb_bytes
+             + lexical_children_jsonb_bytes + reads_jsonb_bytes)
+          FROM class_set_procedure_surfaces AS surface_cost
+          WHERE surface_cost.owner_blob_id = {blob_id}), 0)"
+    );
     let root_result_header = format!(
         "COALESCE((SELECT SUM(
             length(root_public_digest) + length(CAST(owner_rel_path AS BLOB))
@@ -548,16 +477,8 @@ pub fn class_set_summary_cascade_payload_bytes_sql(blob_id: &str) -> String {
           WHERE root_result_cost.owner_blob_id = {blob_id}), 0)"
     );
     let root_result_children = format!(
-        "COALESCE((SELECT SUM(
-            length(CAST(child_cost.rel_path AS BLOB))
-            + length(CAST(child_cost.member AS BLOB))
-            + length(CAST(child_cost.atom_kind AS BLOB))
-            + COALESCE(length(CAST(child_cost.class_name AS BLOB)), 0)
-            + COALESCE(length(CAST(child_cost.unknown_reason AS BLOB)), 0)
-            + length(CAST(child_cost.class_set_status AS BLOB)))
-          FROM class_set_finding_free_root_rows AS child_cost
-          JOIN class_set_finding_free_root_results AS root_result_cost
-            ON root_result_cost.result_id = child_cost.result_id
+        "COALESCE((SELECT SUM(rows_jsonb_bytes)
+          FROM class_set_finding_free_root_results AS root_result_cost
           WHERE root_result_cost.owner_blob_id = {blob_id}), 0)"
     );
     format!(
@@ -574,23 +495,5 @@ fn class_set_summary_owner_or_surface_predicate(summary: &str, blob_id: &str) ->
             FROM class_set_procedure_surfaces AS surface_cost
             WHERE surface_cost.owner_blob_id = {blob_id}
           ))"
-    )
-}
-
-fn class_set_summary_fact_probe_rows_sql(blob_id: &str) -> String {
-    let summaries = class_set_summary_owner_or_surface_predicate("summary_cost", blob_id);
-    // The child primary keys seek only by summary ID for these foreign keys.
-    // SQLite traverses that range for both its FK check and cascade action.
-    format!(
-        "(SELECT COALESCE(SUM(2 *
-            (SELECT COUNT(*) FROM class_set_summary_facts AS facts
-             WHERE facts.summary_id = summary_cost.summary_id)
-            * (
-                (SELECT COUNT(*) FROM class_set_summary_exits AS exits
-                 WHERE exits.summary_id = summary_cost.summary_id)
-                + (SELECT COUNT(*) FROM class_set_summary_reached AS reached
-                   WHERE reached.summary_id = summary_cost.summary_id)
-            )
-        ), 0) FROM class_set_summaries AS summary_cost WHERE {summaries})"
     )
 }

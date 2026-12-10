@@ -44,6 +44,7 @@ use brokk_bifrost_semantic::analyzer::semantic::type_flow::UnknownReason;
 use brokk_bifrost_semantic::analyzer::semantic::type_flow::accessed_member_locator;
 
 use brokk_bifrost_analysis::analyzer::semantic::type_flow::external_class_identity;
+use brokk_bifrost_analysis::analyzer::semantic::type_flow::external_class_identity_with_visits;
 
 use brokk_bifrost_analysis::analyzer::semantic::type_flow::file_for_locator;
 
@@ -58,6 +59,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOver
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+use brokk_bifrost_analysis::analyzer::semantic_model::Visibility;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::semantic_model_callable_family_id;
 
@@ -333,6 +335,236 @@ pub(super) fn resolve_constructor(
         | TypeLookupStatus::UnsupportedLanguage
         | TypeLookupStatus::NotFound => ClassSeed::Unknown(UnknownReason::ExternalNotModeled),
     }
+}
+
+fn modeled_static_factory_seed(
+    workspace: &WorkspaceAnalyzer,
+    procedure: &ProcedureHandle,
+    file: &ProjectFile,
+    prepared: &PreparedSyntaxTree,
+    call: Node<'_>,
+) -> Option<ClassSeed> {
+    // `X::m(...)` evaluates to a Closure, not m's result.
+    if call.has_error()
+        || call.is_missing()
+        || crate::analyzer::php::semantic::is_first_class_callable(call)
+    {
+        return None;
+    }
+    let scope = call.child_by_field_name("scope")?;
+    if !matches!(
+        scope.kind(),
+        "name" | "qualified_name" | "fully_qualified_name" | "relative_name"
+    ) {
+        return None;
+    }
+    let method = call.child_by_field_name("name")?;
+    if method.kind() != "name" {
+        return None;
+    }
+    let site = reference_site(file, call, scope, prepared.source())?;
+    let outcome = resolve_type_at_reference_site_with_budget(
+        workspace.analyzer(),
+        file,
+        prepared.source(),
+        Some(prepared.tree()),
+        site,
+        ReceiverAnalysisBudget::default(),
+    );
+    if !matches!(outcome.status, TypeLookupStatus::Resolved)
+        || !workspace
+            .analyzer()
+            .indexed_source_matches(file, prepared.source())
+        || procedure.artifact().key().language() != prepared.dialect()
+    {
+        return None;
+    }
+    let [lookup] = outcome.types.as_slice() else {
+        return None;
+    };
+    let ClassIdentity::External { symbol_id, .. } =
+        identity_from_lookup(workspace, lookup).ok()??
+    else {
+        return None;
+    };
+    let overlay = workspace
+        .analyzer()
+        .semantic_model_overlay_read()
+        .published()?;
+    let class = modeled_static_factory_return(
+        &overlay,
+        &symbol_id,
+        node_text(method, prepared.source())?,
+        &mut |name| {
+            php_analyzer(workspace)
+                .definitions(name)
+                .any(|unit| unit.is_class())
+        },
+        &mut || true,
+    )?;
+    Some(ClassSeed::ClassWithOpenBound(class))
+}
+
+pub(crate) fn modeled_static_factory_return(
+    overlay: &SemanticModelOverlay,
+    symbol_id: &str,
+    name: &str,
+    workspace_defines_class: &mut dyn FnMut(&str) -> bool,
+    step: &mut dyn FnMut() -> bool,
+) -> Option<ClassIdentity> {
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        TypeRef, overlay::SemanticModelOverlayDisposition,
+    };
+    let owners = overlay.symbols_with_id_for(symbol_id, "php");
+    if !matches!(owners.disposition, SemanticModelOverlayDisposition::Unique) {
+        return None;
+    }
+    let [owner] = owners.records.as_slice() else {
+        return None;
+    };
+    if owner.kind != SemanticModelSymbolKind::Class || owner.provenance.ambiguous {
+        return None;
+    }
+    // Every declaration of the name anywhere in the modeled closure must agree
+    // on one return class. PHP return covariance makes each declaration an
+    // upper bound of the selected implementation, but requiring agreement keeps
+    // the answer independent of the closure's visiting order. PHP method names
+    // and class names are case-insensitive, so an extraction gap on any
+    // closure owner, or for the name on it, in any spelling may hide an
+    // overriding declaration; the overlay indexes gaps by exact key, so they
+    // are compared here with ASCII case folded.
+    let surface = overlay.owner_surface(owner);
+    if !surface.gaps.is_empty() {
+        return None;
+    }
+    let gapped_owners = overlay
+        .active_models()
+        .map(|active| {
+            active
+                .extraction_gaps()
+                .iter()
+                .flat_map(|gap| {
+                    let whole = gap.declaration.to_ascii_lowercase();
+                    let member_owner = gap
+                        .declaration
+                        .rsplit_once('.')
+                        .filter(|(_, member)| member.eq_ignore_ascii_case(name))
+                        .map(|(owner, _)| owner.to_ascii_lowercase());
+                    std::iter::once(whole).chain(member_owner)
+                })
+                .collect::<HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let mut result: Option<ClassIdentity> = None;
+    let mut cache = ExternalClassCache::default();
+    for owner in &surface.closure {
+        if !step() {
+            return None;
+        }
+        // Trait members reach the using class through adaptations (aliases,
+        // visibility changes, insteadof) the modeled closure does not carry,
+        // so any trait in the closure leaves the effective member unknown.
+        // A workspace class with a closure owner's name shadows the modeled
+        // one, so its members, not the pack's, answer the call.
+        // Each closure owner must also be the only activated declaration of
+        // its PHP name; another pack publishing the same class under another
+        // id may declare a different factory return.
+        if owner.kind == SemanticModelSymbolKind::Trait
+            || workspace_defines_class(&owner.qualified_name)
+            || crate::analyzer::php::diagnostics::php_overlay_type(
+                Some(overlay),
+                &owner.qualified_name,
+            ) != crate::analyzer::php::diagnostics::PhpOverlayType::Indexed(owner.id.clone())
+            || gapped_owners.contains(&owner.qualified_name.to_ascii_lowercase())
+        {
+            return None;
+        }
+        let members = overlay.members_of_for(&owner.id, "php");
+        if matches!(
+            members.disposition,
+            SemanticModelOverlayDisposition::Open(_)
+        ) {
+            return None;
+        }
+        for symbol in &members.records {
+            if !step() {
+                return None;
+            }
+            // A static call selects only a callable; a same-named constant or
+            // property lives in another PHP namespace.
+            if !symbol.name.eq_ignore_ascii_case(name)
+                || !matches!(
+                    symbol.kind,
+                    SemanticModelSymbolKind::Method
+                        | SemanticModelSymbolKind::Function
+                        | SemanticModelSymbolKind::Constructor
+                )
+            {
+                continue;
+            }
+            // A non-public method called from outside its class reaches
+            // `__callStatic` instead, whose result is unrelated.
+            if symbol.name != name
+                || symbol.kind != SemanticModelSymbolKind::Method
+                || !symbol.is_static
+                || symbol.has_receiver()
+                || symbol.visibility != Visibility::Public
+                || symbol.provenance.ambiguous
+            {
+                return None;
+            }
+            let returns = symbol.structured_signature()?.returns.as_ref()?;
+            // Authored packs and installed bundles can still contain collapsed
+            // or unchecked names, so only a declared class id is trusted.
+            let TypeRef::Declared {
+                id,
+                arguments,
+                nullable: false,
+            } = returns
+            else {
+                return None;
+            };
+            if !arguments.is_empty() {
+                return None;
+            }
+            let class = external_class_identity_with_visits(
+                Some(overlay),
+                Language::Php,
+                "",
+                Some(id.as_str()),
+                &mut cache,
+                &mut || if step() { Ok(()) } else { Err(()) },
+            )
+            .ok()??;
+            // The shared lookup may answer with another pack's representative
+            // of the same name; only the declared class itself, as the single
+            // activated declaration of its PHP name, bounds the result.
+            let ClassIdentity::External {
+                qualified_name,
+                symbol_id,
+            } = &class
+            else {
+                return None;
+            };
+            if symbol_id.as_ref() != id.as_str()
+                || !step()
+                || crate::analyzer::php::diagnostics::php_overlay_type(
+                    Some(overlay),
+                    qualified_name,
+                ) != crate::analyzer::php::diagnostics::PhpOverlayType::Indexed(id.clone())
+            {
+                return None;
+            }
+            match &result {
+                Some(existing) if *existing != class => return None,
+                Some(_) => {}
+                None => result = Some(class),
+            }
+        }
+    }
+    // A workspace class with the returned name shadows the modeled one, so
+    // the external identity would answer with the wrong member surface.
+    result.filter(|class| !workspace_defines_class(class.qualified_name()))
 }
 
 #[derive(Debug)]
@@ -870,7 +1102,7 @@ impl TypeFlowAdapter for PhpTypeFlowAdapter {
     fn semantics_version(&self) -> AdapterSemanticsVersion {
         AdapterSemanticsVersion::hash_bytes(
             "php-type-flow",
-            b"php-type-flow-same-name-external-class-records-trivia-covered-reference-sites-v3",
+            b"php-type-flow-same-name-external-class-records-trivia-covered-reference-sites-v3-modeled-static-factory-returns",
         )
         .expect("adapter name is non-empty")
     }
@@ -904,6 +1136,19 @@ impl TypeFlowAdapter for PhpTypeFlowAdapter {
         let Some(candidate) = nearest_call(node) else {
             return ClassSeed::NotApplicable;
         };
+        if candidate.kind() == "scoped_call_expression" {
+            // PHP lowering anchors a scoped call's callee at its method name.
+            // `X::m()()` anchors the outer invocation at the inner scoped call
+            // itself, whose result is not this call's.
+            if candidate
+                .child_by_field_name("name")
+                .is_none_or(|name| name.byte_range() != node.byte_range())
+            {
+                return ClassSeed::NotApplicable;
+            }
+            return modeled_static_factory_seed(workspace, procedure, &file, &prepared, candidate)
+                .unwrap_or(ClassSeed::NotApplicable);
+        }
         if candidate.kind() != "object_creation_expression" {
             return ClassSeed::NotApplicable;
         }

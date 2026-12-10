@@ -9,6 +9,7 @@ pub use super::nominal_reverse::{
 };
 use super::nominal_rules::nominal_language_rules;
 use super::reverse::*;
+use super::reverse_candidates::reverse_mount_inventory_completions;
 use super::*;
 use crate::analyzer::resolution::{ResolutionLookupSemanticRecipe, SelectedSemanticLocator};
 use crate::analyzer::store::resolution_operation::native_units;
@@ -486,35 +487,36 @@ impl SelectedResolutionOperation<'_, '_> {
             }
         }
 
+        let inventory_mounts = self
+            .ready
+            .inventory
+            .mounts()?
+            .iter()
+            .filter(|mount| {
+                rules
+                    .candidate_languages()
+                    .iter()
+                    .any(|(_, language)| *language == mount.storage_language())
+            })
+            .map(|mount| (mount.ordinal().get(), mount.blob_id(), mount.fragment_id()))
+            .collect::<Vec<_>>();
+        let fragments = inventory_mounts
+            .iter()
+            .map(|&(_, _, fragment)| fragment)
+            .collect::<Vec<_>>();
+        let Some(inventories) =
+            reverse_mount_inventory_completions(&lexical, &fragments, cancellation)?
+        else {
+            return Ok(NominalReverseCandidateOutcome::Cancelled);
+        };
         let mut inventory_complete = true;
-        let inventory_session = ResolutionSession::unbounded();
-        for mount in self.ready.inventory.mounts()?.iter().filter(|mount| {
-            rules
-                .candidate_languages()
-                .iter()
-                .any(|(_, language)| *language == mount.storage_language())
-        }) {
-            if cancellation.is_cancelled() {
-                return Ok(NominalReverseCandidateOutcome::Cancelled);
-            }
-            let inventory = lexical.reference_inventory_completion(
-                mount.fragment_id(),
-                cancellation,
-                &inventory_session,
-            )?;
-            let Some(inventory) = lexical.close_completion(&inventory, cancellation)? else {
-                return Ok(NominalReverseCandidateOutcome::Cancelled);
-            };
-            evidence.enumeration.record(
-                ReverseSubject::Context(ReverseContextWitness::new(
-                    self,
-                    mount.ordinal().get(),
-                    mount.blob_id(),
-                )),
-                ReverseEvidenceOrigin::Inventory,
-                inventory.clone(),
-            );
+        for ((ordinal, blob, _), inventory) in inventory_mounts.into_iter().zip(inventories) {
             inventory_complete &= inventory == ResolutionCompletion::Complete;
+            evidence.enumeration.record(
+                ReverseSubject::Context(ReverseContextWitness::new(self, ordinal, blob)),
+                ReverseEvidenceOrigin::Inventory,
+                inventory,
+            );
         }
         if !inventory_complete {
             let inventory_completion = ResolutionCompletion::incomplete([

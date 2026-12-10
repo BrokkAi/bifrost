@@ -21,3 +21,9 @@
 13854-creating-realization-capture-proof
 11269-actual-borrow-identity
 13639-rust-source-point-identities
+14261-java-callee-return-types
+16963-call-site-disposition-local-transfer
+19123-kotlin-trailing-lambda-last-formal
+
+# #13791: track dropped pointees and initialization writes.
+13791-rust-drop-in-place

@@ -349,6 +349,79 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17997: unpinned referenced access left policy schema metadata stale"
+    )]
+    fn referenced_resolved_value_access_checks_explicit_policy_pin() {
+        let temp = TempDir::new().unwrap();
+        fs::create_dir(temp.path().join("queries")).unwrap();
+        fs::write(temp.path().join("queries/a.rql"), "(resolved-value :resolves-to target :proof exact :access read (language python (decorator)))").unwrap();
+        let root = WorkspaceRoot::open(temp.path()).unwrap();
+        let source = endpoint("(rql-file :path \"queries/a.rql\")");
+        for version in [None, Some(4), Some(5)] {
+            let text = match version {
+                Some(version) => source.replacen(
+                    "(endpoint ",
+                    &format!("(endpoint :schema-version {version} "),
+                    1,
+                ),
+                None => source.clone(),
+            };
+            let parsed =
+                parse_rqlp_source(&text, PolicySourceIdentity::new("policies/endpoint.rqlp"))
+                    .unwrap();
+            let result = load_endpoint_closure(
+                Some(&root),
+                parsed,
+                text.as_bytes(),
+                LocatorResolution::Deferred,
+            );
+            if version != Some(5) {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("set :schema-version 5")
+                );
+            } else {
+                let loaded = result.unwrap();
+                assert_eq!(loaded.endpoint.schema_resolution().version, 5);
+            }
+        }
+
+        for version in [None, Some(4), Some(5)] {
+            let pin = version
+                .map(|v| format!(" :schema-version {v}"))
+                .unwrap_or_default();
+            let text = format!(
+                r#"(policy{pin} :id "test.file" :name "File" :message "m" :severity warning :analysis (analysis :type match :selector (rql-file :path "queries/a.rql")))"#
+            );
+            let mut registry = crate::PolicyRegistry::new_for_workspace(
+                temp.path().to_path_buf(),
+                std::sync::Arc::new(crate::TaintCatalogRegistry::new_without_workspace(
+                    Default::default(),
+                )),
+                Default::default(),
+            )
+            .unwrap();
+            let result = registry.register_policy_bytes_deferred(
+                PolicySourceIdentity::new("policy.rqlp"),
+                text.as_bytes(),
+            );
+            if version != Some(5) {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("set :schema-version 5")
+                );
+            } else {
+                assert_eq!(result.unwrap().schema_resolution().version, 5);
+            }
+        }
+    }
+
+    #[test]
     fn endpoint_closure_rejects_policy_document() {
         let source = r#"(policy
           :id "policy-a"

@@ -4,7 +4,7 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::{
 };
 use brokk_bifrost_analysis::analyzer::read_ledger::ReadLedger;
 use brokk_bifrost_analysis::analyzer::read_verification::WorkspaceFactIndex;
-use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
     BulkFileStateSource, LanguageAdapter, TreeSitterAnalyzer, store_context_from_store,
 };
@@ -32,8 +32,8 @@ fn persisted_java_analyzer(
     project: Arc<dyn Project>,
     db: &std::path::Path,
 ) -> TreeSitterAnalyzer<JavaAdapter> {
-    let store = AnalyzerStore::open_persistent(db).expect("persistent analyzer store");
-    let context = store_context_from_store(project.as_ref(), store, false);
+    let store = ConcreteAnalyzerStore::open_persistent(db).expect("persistent analyzer store");
+    let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
     TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         project,
         JavaAdapter,
@@ -48,11 +48,11 @@ fn persisted_go_analyzer(
     project: Arc<dyn Project>,
     db: &std::path::Path,
 ) -> TreeSitterAnalyzer<GoAdapter> {
-    let store = AnalyzerStore::open_persistent(db).expect("persistent analyzer store");
-    let context = store_context_from_store(project.as_ref(), store, false);
+    let store = ConcreteAnalyzerStore::open_persistent(db).expect("persistent analyzer store");
+    let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
     TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         project,
-        GoAdapter,
+        GoAdapter::default(),
         AnalyzerConfig::default(),
         context,
         None,
@@ -72,10 +72,11 @@ fn fail_blob_writes<A: LanguageAdapter>(
     } else {
         "DROP TRIGGER lane7_fail_blob_writes".to_string()
     };
-    analyzer
-        .analyzer_store()
-        .conn
-        .execute(move |connection| connection.execute_batch(&sql).expect("toggle test trigger"));
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .conn
+    .execute(move |connection| connection.execute_batch(&sql).expect("toggle test trigger"));
 }
 
 #[test]
@@ -401,14 +402,14 @@ fn stored_blob_keys_use_the_generation_for_each_language() {
             .any(|unit| unit.identifier() == "Widget")
     );
     let go_project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Go));
-    let store = AnalyzerStore::open_persistent(&db).expect("shared store");
+    let store = ConcreteAnalyzerStore::open_persistent(&db).expect("shared store");
     store
         .ensure_language_epoch_value("go", "distinct-generation-for-routing-test")
         .expect("set Go generation independently");
-    let context = store_context_from_store(go_project.as_ref(), store, false);
+    let context = store_context_from_store(go_project.as_ref(), std::sync::Arc::new(store), false);
     let go = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         Arc::clone(&go_project),
-        GoAdapter,
+        GoAdapter::default(),
         AnalyzerConfig::default(),
         context,
         None,

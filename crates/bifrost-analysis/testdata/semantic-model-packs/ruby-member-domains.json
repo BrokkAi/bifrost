@@ -1,0 +1,210 @@
+{
+  "schema_version": 49,
+  "pack_id": "test.ruby.issue-17742",
+  "version": "0.1.0",
+  "producer": {
+    "name": "bifrost-test-fixture",
+    "version": "1.0.0"
+  },
+  "language": "ruby",
+  "ecosystem": "rubygems",
+  "compatibility": {
+    "toolchains": []
+  },
+  "provenance": {
+    "source": "Synthetic Ruby member-domain test fixture",
+    "revision": "#17742"
+  },
+  "license": "NOASSERTION",
+  "completeness": "complete",
+  "safety": {
+    "generated_code_only": false,
+    "review_required": false
+  },
+  "shards": [
+    {
+      "id": "decl.ruby.issue-9336",
+      "activation": [
+        {
+          "targets": [],
+          "configurations": []
+        }
+      ],
+      "payload": {
+        "kind": "declaration_facts",
+        "types": [
+          {
+            "id": "type.e9a90590ee14db1681f9fb6b8a6e94db0b0fbb5e948a6250398d02db5c48aa6a",
+            "name": "Mustache",
+            "type_kind": "class",
+            "visibility": "public",
+            "is_abstract": false,
+            "is_sealed": false,
+            "has_explicit_type_terms": false,
+            "type_parameters": [],
+            "type_parameter_constraints": [],
+            "embedded_types": [],
+            "hierarchy": [],
+            "aliases": [],
+            "extension_surfaces": [],
+            "locator": {
+              "kind": "artifact",
+              "path": "mustache.rb",
+              "symbol": "Mustache"
+            }
+          }
+        ],
+        "members": [
+          {
+            "id": "m.mustache-class-render",
+            "owner": "type.e9a90590ee14db1681f9fb6b8a6e94db0b0fbb5e948a6250398d02db5c48aa6a",
+            "name": "render",
+            "member_kind": "method",
+            "visibility": "public",
+            "is_static": true,
+            "is_abstract": false,
+            "is_virtual": false,
+            "callable_family_complete": true,
+            "signature": {
+              "type_parameters": [],
+              "parameters": [
+                {
+                  "name": "template",
+                  "type": {
+                    "kind": "named",
+                    "name": "untyped",
+                    "arguments": [],
+                    "nullable": false
+                  },
+                  "optional": false,
+                  "variadic": false
+                },
+                {
+                  "name": "user",
+                  "type": {
+                    "kind": "named",
+                    "name": "untyped",
+                    "arguments": [],
+                    "nullable": false
+                  },
+                  "optional": false,
+                  "variadic": false,
+                  "passing_mode": "named_only"
+                }
+              ],
+              "returns": null
+            },
+            "aliases": [],
+            "locator": {
+              "kind": "artifact",
+              "path": "mustache.rb",
+              "symbol": "Mustache::render"
+            }
+          },
+          {
+            "id": "m.mustache-instance-render",
+            "owner": "type.e9a90590ee14db1681f9fb6b8a6e94db0b0fbb5e948a6250398d02db5c48aa6a",
+            "name": "render",
+            "member_kind": "method",
+            "visibility": "public",
+            "is_static": false,
+            "is_abstract": false,
+            "is_virtual": false,
+            "callable_family_complete": true,
+            "signature": {
+              "type_parameters": [],
+              "parameters": [
+                {
+                  "name": "data",
+                  "type": {
+                    "kind": "named",
+                    "name": "untyped",
+                    "arguments": [],
+                    "nullable": false
+                  },
+                  "optional": false,
+                  "variadic": false
+                },
+                {
+                  "name": "ctx",
+                  "type": {
+                    "kind": "named",
+                    "name": "untyped",
+                    "arguments": [],
+                    "nullable": false
+                  },
+                  "optional": false,
+                  "variadic": false
+                }
+              ],
+              "returns": null
+            },
+            "aliases": [],
+            "locator": {
+              "kind": "artifact",
+              "path": "mustache.rb",
+              "symbol": "Mustache#render"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "summaries.ruby.issue-9336",
+      "activation": [
+        {
+          "targets": [],
+          "configurations": []
+        }
+      ],
+      "payload": {
+        "kind": "procedure_summaries",
+        "summaries": [
+          {
+            "id": "summary.mustache-class-render",
+            "target": {
+              "path": "mustache.rb",
+              "symbol": "Mustache::render",
+              "has_receiver": true,
+              "parameter_count": 2,
+              "formals": [
+                {
+                  "name": "template"
+                },
+                {
+                  "name": "user",
+                  "passing_mode": "named_only"
+                }
+              ]
+            },
+            "completeness": "complete",
+            "transfers": [],
+            "effects": [],
+            "covers_overrides": true
+          },
+          {
+            "id": "summary.mustache-instance-render",
+            "target": {
+              "path": "mustache.rb",
+              "symbol": "Mustache#render",
+              "has_receiver": true,
+              "parameter_count": 2,
+              "formals": [
+                {
+                  "name": "data"
+                },
+                {
+                  "name": "ctx"
+                }
+              ]
+            },
+            "completeness": "complete",
+            "transfers": [],
+            "effects": [],
+            "covers_overrides": true
+          }
+        ]
+      }
+    }
+  ]
+}

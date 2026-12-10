@@ -17,6 +17,117 @@ mod js_ts_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::structural::branch_relations::js_ts_tests_support::verdicts;
     #[test]
+    #[hardwon("#19862: pure JS/TS boolean and initialized typeof conditions remained open")]
+    fn js_boolean_and_typeof_conditions() {
+        for (language, path) in [
+            (Language::JavaScript, "sample.js"),
+            (Language::TypeScript, "sample.ts"),
+        ] {
+            for (setup, first, second, expected) in [
+                (
+                    "",
+                    "flag && value === 1",
+                    "flag && value === 1",
+                    BranchRelationVerdict::Proven,
+                ),
+                (
+                    "",
+                    "flag || value === 1",
+                    "flag || value === 1",
+                    BranchRelationVerdict::Proven,
+                ),
+                ("", "!flag", "!flag", BranchRelationVerdict::Proven),
+                (
+                    "",
+                    "!(value === 1 && flag !== 2)",
+                    "!(value === 1 && flag !== 2)",
+                    BranchRelationVerdict::Proven,
+                ),
+                (
+                    "",
+                    "typeof value === 'string'",
+                    "typeof value === 'string'",
+                    BranchRelationVerdict::Proven,
+                ),
+                (
+                    "",
+                    "typeof value !== 'undefined'",
+                    "typeof value !== 'undefined'",
+                    BranchRelationVerdict::Proven,
+                ),
+                (
+                    "const x = 1;",
+                    "typeof x === 'string'",
+                    "typeof x === 'string'",
+                    BranchRelationVerdict::Proven,
+                ),
+                (
+                    "let x = 1;",
+                    "typeof x !== 'undefined'",
+                    "typeof x !== 'undefined'",
+                    BranchRelationVerdict::Proven,
+                ),
+                (
+                    "",
+                    "flag && value === 1",
+                    "flag && value === 2",
+                    BranchRelationVerdict::Distinct,
+                ),
+            ] {
+                let source = format!(
+                    "function f(flag, value, check) {{ {setup} if ({first}) return 1; else if ({second}) return 2; }}"
+                );
+                let found = rows(language, path, &source);
+                assert_eq!(
+                    verdicts(&found, BranchRelationKind::RepeatedCondition),
+                    vec![expected],
+                    "{path} {source}: {found:#?}"
+                );
+            }
+            let source = "const f = x => { if (typeof x === 'string') return 1; else if (typeof x === 'string') return 2; };";
+            let found = rows(language, path, source);
+            assert_eq!(
+                verdicts(&found, BranchRelationKind::RepeatedCondition),
+                vec![BranchRelationVerdict::Proven],
+                "{path} {source}: {found:#?}"
+            );
+            for source in [
+                "function f(x, obj) { with (obj) { if (typeof x === 'string') return 1; else if (typeof x === 'string') return 2; } }",
+                "function f(x) { if (typeof x === 'string') return 1; else if ((x = 2)) return 2; else if (typeof x === 'string') return 3; }",
+                "function f(x) { const change = () => { x = 2; return false; }; if (typeof x === 'string') return 1; else if (change()) return 2; else if (typeof x === 'string') return 3; }",
+                "function f() { run(); let x = 1; function run() { if (typeof x === 'string') return 1; else if (typeof x === 'string') return 2; } }",
+            ] {
+                let found = rows(language, path, source);
+                let repeated = verdicts(&found, BranchRelationKind::RepeatedCondition);
+                assert!(
+                    !repeated.is_empty()
+                        && repeated.iter().all(|v| *v != BranchRelationVerdict::Proven),
+                    "{path} {source}: {found:#?}"
+                );
+            }
+            for (setup, condition, suffix) in [
+                ("", "typeof x === 'string'", "let x = 1;"),
+                ("", "typeof x === 'string'", "const x = 1;"),
+                ("let x;", "typeof x === 'string'", ""),
+                ("", "typeof unknownGlobal === 'string'", ""),
+                ("", "flag && check(value)", ""),
+                ("", "typeof value.prop === 'string'", ""),
+            ] {
+                let source = format!(
+                    "function f(flag, value, check) {{ {setup} if ({condition}) return 1; else if ({condition}) return 2; {suffix} }}"
+                );
+                let found = rows(language, path, &source);
+                assert!(
+                    matches!(
+                        verdicts(&found, BranchRelationKind::RepeatedCondition).as_slice(),
+                        [BranchRelationVerdict::Open(_)]
+                    ),
+                    "{path} {source}: {found:#?}"
+                );
+            }
+        }
+    }
+    #[test]
     fn typescript_branch_relations_ignore_comments_but_abstain_on_calls() {
         let branch_rows = rows(
             Language::TypeScript,

@@ -11,6 +11,20 @@ use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 pub struct GoKnowledge;
 
 impl LanguageKnowledge for GoKnowledge {
+    // A := or var x = e local has the initializer's fixed static type; later
+    // assignments cannot change it. Writes still feed the observed value join.
+    fn inferred_local_type_is_initializer_type(&self) -> bool {
+        true
+    }
+
+    fn final_spread_is_variadic_value(&self) -> bool {
+        true
+    }
+
+    fn sole_call_argument_expands_results(&self) -> bool {
+        true
+    }
+
     fn scalar_object_field_is_copy(&self, _kind: ScalarObjectFieldKind) -> bool {
         true
     }

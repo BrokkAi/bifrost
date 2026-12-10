@@ -12,13 +12,21 @@
 
 use super::facts::{FileFacts, RoleTarget, Span};
 use super::kinds::{NormalizedKind, Role};
-use crate::analyzer::Range;
 use crate::analyzer::semantic::ContentIdentity;
+use crate::analyzer::{ProjectFile, Range};
 use crate::cancellation::CancellationToken;
+use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
+use brokk_bifrost_analysis::analyzer::structural::provider::StructuralFactProvider;
 use brokk_bifrost_core::analyzer::structural::facts::ArgumentMode;
-use brokk_bifrost_core::analyzer::structural::kinds::RoleCoverage;
+use brokk_bifrost_core::analyzer::structural::kinds::{
+    RoleCoverage, RoleCoverageGap, RoleCoverageGaps,
+};
 use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
+use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 use brokk_bifrost_rql::{CodeQuerySeed, Pattern};
+use brokk_bifrost_rql_api::structural::results::{
+    CodeQueryDiagnosticCode, GapCapture, GapSite, GapSiteLocation,
+};
 
 /// The fact budget of [`match_query`], which runs outside any query execution.
 #[cfg(any(test, feature = "test-support"))]
@@ -34,6 +42,8 @@ pub(super) const EACH_CAPTURE_BINDING_OVERHEAD_BYTES: usize = 64;
 pub(crate) static EACH_BINDINGS_BUILT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -58,7 +68,7 @@ pub(crate) trait CallableSignatureOracle {
     }
 }
 
-/// Query-local lookup from a Python variable read to the exact normalized RHS
+/// Query-local lookup from a supported variable read to the exact normalized RHS
 /// node of its unique direct function-local assignment guaranteed before this
 /// read: scope-unconditional or an earlier statement in the identical immediate
 /// suite. An empty slice is a proven absence of such a value; `None` means the
@@ -72,6 +82,9 @@ pub(crate) trait LocalValueOracle {
 /// use this path because the impl's type declaration is a separate syntax
 /// tree node and can live in another file.
 pub(crate) trait DeclarationOwnerOracle {
+    /// `Some(false)` is a proven miss. `None` means several declarations
+    /// share the declaration's range and their owners are not proven to be
+    /// one declaration, so the containment answer is unknown.
     #[allow(clippy::too_many_arguments)]
     fn owner_matches(
         &self,
@@ -82,7 +95,7 @@ pub(crate) trait DeclarationOwnerOracle {
         incomplete: &CallableSignatureIncomplete,
         cancellation: Option<&CancellationToken>,
         max_examined_facts: u64,
-    ) -> bool;
+    ) -> Option<bool>;
 }
 
 /// Resolution's answer for one selection whose call-ness depends on the
@@ -115,8 +128,132 @@ pub(crate) struct CountGap {
     pub coverage: Option<RoleCoverage>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LiteralClassifier(pub &'static dyn StructuralSpec);
+
+impl std::fmt::Debug for LiteralClassifier {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("StructuralSpec")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum MatcherGap {
+    Visibility,
+    ParameterTypes,
+    DuplicateKey,
+    StringValue,
+    LocalValue,
+    RoleTarget,
+    Each,
+    ArgumentMode,
+    FactBudget,
+    RoleCoverage,
+    SelectionApplication,
+    RoleAbsence,
+    DeclarationOwner,
+    LoopFrequency,
+}
+
+impl MatcherGap {
+    fn diagnostic(self) -> (CodeQueryDiagnosticCode, &'static str) {
+        use CodeQueryDiagnosticCode as Code;
+        match self {
+            Self::Visibility => (
+                Code::UnsupportedStructuralFeature,
+                "Callable visibility is unrecorded or unknown",
+            ),
+            Self::ParameterTypes => (
+                Code::UnsupportedStructuralFeature,
+                "Callable parameter types are unrecorded",
+            ),
+            Self::DuplicateKey => (
+                Code::UnsupportedStructuralFeature,
+                "Duplicate dictionary-key equality is unsupported",
+            ),
+            Self::StringValue => (
+                Code::UnsupportedStructuralFeature,
+                "Decoded string value is unrecorded",
+            ),
+            Self::LocalValue => (
+                Code::UnsupportedStructuralFeature,
+                "Local value could not be resolved",
+            ),
+            Self::RoleTarget => (
+                Code::UnsupportedStructuralFeature,
+                "Structural role target has no normalized fact",
+            ),
+            Self::Each => (
+                Code::UnsupportedStructuralFeature,
+                "Each subtree contains recovered syntax",
+            ),
+            Self::ArgumentMode => (
+                Code::UnsupportedStructuralFeature,
+                "Requested argument mode is unrecorded",
+            ),
+            Self::FactBudget => (
+                Code::ExecutionBudgetExhausted,
+                "Structural matching exceeded its execution budget",
+            ),
+            Self::RoleCoverage => (
+                Code::StructuralRoleCoverageIncomplete,
+                "Structural role coverage is incomplete",
+            ),
+            Self::SelectionApplication => (
+                Code::UnsupportedStructuralFeature,
+                "Member selection could not be classified as a call or field read",
+            ),
+            Self::LoopFrequency => (
+                Code::UnsupportedStructuralFeature,
+                "Loop child evaluation frequency is unrecorded",
+            ),
+            Self::RoleAbsence => (
+                Code::UnsupportedStructuralFeature,
+                "Structural role absence is uncertified",
+            ),
+            Self::DeclarationOwner => (
+                Code::SemanticResultsOmitted,
+                "Declarations sharing this range have no single proven owner",
+            ),
+        }
+    }
+}
+
+type MatcherGapKey = (MatcherGap, usize, usize, usize);
+
+/// One observation per flagged fact per candidate-file evaluation; the site is
+/// the fact's own location, including nested owner reads.
+pub(crate) struct CandidateGapSitesGuard<'a> {
+    incomplete: &'a CallableSignatureIncomplete,
+}
+
+impl Drop for CandidateGapSitesGuard<'_> {
+    fn drop(&mut self) {
+        self.incomplete.gap_file.set(None);
+        *self.incomplete.gap_sites.borrow_mut() = HashSet::new();
+        *self.incomplete.gap_files.borrow_mut() = Vec::new();
+    }
+}
+
+pub(crate) struct MatcherGapFileGuard<'a> {
+    incomplete: &'a CallableSignatureIncomplete,
+    previous: Option<usize>,
+}
+
+impl Drop for MatcherGapFileGuard<'_> {
+    fn drop(&mut self) {
+        self.incomplete.gap_file.set(self.previous);
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct CallableSignatureIncomplete {
+    gap_file: Cell<Option<usize>>,
+    gap_files: RefCell<Vec<PathBuf>>,
+    // A few fixed-size words per flagged fact in the candidate or owner files;
+    // their resident facts are already charged to the scan's memory grant.
+    gap_sites: RefCell<HashSet<MatcherGapKey>>,
+    gap_sites_isolated: Cell<usize>,
     pub visibility_unrecorded: Cell<bool>,
     pub parameter_types_unrecorded: Cell<bool>,
     pub duplicate_dictionary_key_unrecorded: Cell<bool>,
@@ -125,23 +262,35 @@ pub(crate) struct CallableSignatureIncomplete {
     pub qualifying_type_unresolved: Cell<bool>,
     pub qualifying_type_sites: RefCell<Vec<FactMatch>>,
     pub role_target_unrecorded: Cell<bool>,
+    pub loop_frequency_unrecorded: Cell<bool>,
     /// An `each` subtree holds recovered syntax, so its answer is incomplete.
     pub each_incomplete: Cell<bool>,
     pub argument_mode_unrecorded: Cell<bool>,
-    /// `each`, an argument-mode owner lookup or a descendant walk under
-    /// `each` stopped at the fact budget or the per-row capture budget. The
-    /// answer is incomplete for an execution budget, not for missing support.
+    /// A scoped probe encountered a previously recorded stop or exhausted a
+    /// budget. Negation treats this as unknown, while the stop reason is sticky.
+    probe_stopped: Cell<bool>,
+    /// Seed-wide execution-budget status; predicate probes never roll it back.
     pub fact_budget_exhausted: Cell<bool>,
     pub fact_budget_refusal: Cell<Option<(u64, u64)>>,
     pub capture_budget_refusal: Cell<Option<(usize, usize, usize)>>,
     pub role_coverage_incomplete: Cell<bool>,
     pub selection_application_undecided: Cell<bool>,
+    /// Several declarations share a member's exact range and their
+    /// non-lexical owners are not proven to be one declaration.
+    pub declaration_owner_ambiguous: Cell<bool>,
     /// A role whose absence needs certification was missing from a fact whose
     /// adapter does not certify it (`Role::absence_needs_certification`).
     pub role_absence_uncertified: Cell<bool>,
+    /// An unsupported kind/role cannot prove a failed role predicate.
+    pub kind_role_unavailable: Cell<bool>,
+    pub supported_kind_roles: Cell<&'static [(NormalizedKind, Role)]>,
+    pub provider_language: Cell<Option<crate::analyzer::Language>>,
     /// The roles the language of the facts being matched certifies; the scan
     /// sets it for each provider it visits.
     pub certified_roles: Cell<&'static [Role]>,
+    /// Classifies string-literal spellings for the provider being scanned; the
+    /// scan sets it. `None` leaves every value-less literal incomplete.
+    pub literal_classifier: Cell<Option<LiteralClassifier>>,
     /// The roles behind `role_absence_uncertified`, for the diagnostic.
     pub uncertified_role_absences: RefCell<Vec<Role>>,
     pub role_coverage_gaps: RefCell<Vec<(Range, Role, Option<RoleCoverage>)>>,
@@ -152,9 +301,112 @@ pub(crate) struct CallableSignatureIncomplete {
     pub cancelled: Cell<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatcherStop {
+    Running,
+    ExaminedFacts,
+    Cancelled,
+}
+
 impl CallableSignatureIncomplete {
+    pub(crate) fn stop_state(&self) -> MatcherStop {
+        if self.cancelled.get() {
+            MatcherStop::Cancelled
+        } else if self.fact_budget_refusal.get().is_some() {
+            MatcherStop::ExaminedFacts
+        } else {
+            MatcherStop::Running
+        }
+    }
+
+    fn note_stopped_probe(&self) {
+        self.probe_stopped.set(true);
+        if self.stop_state() == MatcherStop::ExaminedFacts {
+            self.fact_budget_exhausted.set(true);
+        }
+    }
+
+    pub(crate) fn candidate_gap_sites(&self, file: &ProjectFile) -> CandidateGapSitesGuard<'_> {
+        debug_assert!(self.gap_file.get().is_none());
+        debug_assert!(self.gap_sites.borrow().is_empty());
+        debug_assert!(self.gap_files.borrow().is_empty());
+        self.gap_files
+            .borrow_mut()
+            .push(file.rel_path().to_path_buf());
+        self.gap_file.set(Some(0));
+        CandidateGapSitesGuard { incomplete: self }
+    }
+
+    pub(crate) fn gap_site_file(&self, file: &ProjectFile) -> MatcherGapFileGuard<'_> {
+        let previous = self.gap_file.get();
+        if previous.is_some() {
+            let mut files = self.gap_files.borrow_mut();
+            let index = files
+                .iter()
+                .position(|path| path == file.rel_path())
+                .unwrap_or_else(|| {
+                    files.push(file.rel_path().to_path_buf());
+                    files.len() - 1
+                });
+            self.gap_file.set(Some(index));
+        }
+        MatcherGapFileGuard {
+            incomplete: self,
+            previous,
+        }
+    }
+
+    fn record_gap(&self, flag: MatcherGap, facts: &FileFacts, span: Span) {
+        if self.gap_sites_isolated.get() > 0 {
+            return;
+        }
+        let Some(file_index) = self.gap_file.get() else {
+            return;
+        };
+        if !self
+            .gap_sites
+            .borrow_mut()
+            .insert((flag, file_index, span.start_byte, span.end_byte))
+        {
+            return;
+        }
+        let start = facts.line_of_byte(span.start_byte);
+        let end_byte = if span.end_byte > span.start_byte {
+            span.end_byte - 1
+        } else {
+            span.start_byte
+        };
+        let end = facts.line_of_byte(end_byte);
+        let lines = u32::try_from(start).ok().zip(u32::try_from(end).ok());
+        let location = GapSiteLocation::new(None, lines);
+        let site = WorkspaceRelativePath::try_from_path(&self.gap_files.borrow()[file_index])
+            .ok()
+            .and_then(|path| GapSite::site(path, location, flag.diagnostic().1));
+        GapCapture::record_gap_site(flag.diagnostic().0, site);
+    }
+
+    /// Configure the matcher from the provider whose facts it will inspect.
+    pub(crate) fn set_provider(&self, provider: &dyn StructuralFactProvider) {
+        self.provider_language
+            .set(Some(provider.structural_language()));
+        self.certified_roles
+            .set(provider.structural_certified_roles());
+        self.supported_kind_roles
+            .set(provider.structural_supported_kind_roles());
+        self.literal_classifier.set(
+            provider
+                .structural_literal_classifier()
+                .map(LiteralClassifier),
+        );
+    }
+
+    fn kind_role_unavailable(&self, kind: NormalizedKind, role: Role) -> bool {
+        !role.kind_capability_supported(kind, self.supported_kind_roles.get())
+    }
+
     fn record_fact_budget(&self, consumed: u64, limit: u64) {
         self.fact_budget_exhausted.set(true);
+        self.probe_stopped.set(true);
         if self.fact_budget_refusal.get().is_none() {
             self.fact_budget_refusal.set(Some((consumed, limit)));
         }
@@ -162,14 +414,19 @@ impl CallableSignatureIncomplete {
 
     fn record_capture_budget(&self, consumed: usize, attempted: usize, limit: usize) {
         self.fact_budget_exhausted.set(true);
+        self.probe_stopped.set(true);
         if self.capture_budget_refusal.get().is_none() {
             self.capture_budget_refusal
                 .set(Some((consumed, attempted, limit)));
         }
     }
 
-    fn flags(&self) -> [&Cell<bool>; 13] {
+    fn flags(&self) -> [&Cell<bool>; 17] {
         let Self {
+            gap_file: _,
+            gap_files: _,
+            gap_sites: _,
+            gap_sites_isolated: _,
             visibility_unrecorded,
             parameter_types_unrecorded,
             duplicate_dictionary_key_unrecorded,
@@ -178,15 +435,22 @@ impl CallableSignatureIncomplete {
             qualifying_type_unresolved,
             qualifying_type_sites: _,
             role_target_unrecorded,
+            loop_frequency_unrecorded,
             each_incomplete,
             argument_mode_unrecorded,
+            probe_stopped,
             fact_budget_exhausted,
             fact_budget_refusal: _,
             capture_budget_refusal: _,
             role_coverage_incomplete,
             selection_application_undecided,
+            declaration_owner_ambiguous,
             role_absence_uncertified,
+            kind_role_unavailable,
+            supported_kind_roles: _,
+            provider_language: _,
             certified_roles: _,
+            literal_classifier: _,
             uncertified_role_absences: _,
             role_coverage_gaps: _,
             count_gaps: _,
@@ -200,12 +464,16 @@ impl CallableSignatureIncomplete {
             local_value_unresolved,
             qualifying_type_unresolved,
             role_target_unrecorded,
+            loop_frequency_unrecorded,
             each_incomplete,
             argument_mode_unrecorded,
+            probe_stopped,
             fact_budget_exhausted,
             role_coverage_incomplete,
             selection_application_undecided,
+            declaration_owner_ambiguous,
             role_absence_uncertified,
+            kind_role_unavailable,
         ]
     }
 
@@ -216,7 +484,12 @@ impl CallableSignatureIncomplete {
         // Isolate this probe so an earlier incomplete candidate cannot mask
         // the same missing capability on this candidate (or a nested not).
         let before = flags.map(|flag| flag.replace(false));
-        let matched = evaluate();
+        let matched = if self.stop_state() == MatcherStop::Running {
+            evaluate()
+        } else {
+            self.note_stopped_probe();
+            false
+        };
         let unknown = flags.iter().any(|flag| flag.get());
         for (flag, previous) in flags.into_iter().zip(before) {
             flag.set(flag.get() || previous);
@@ -227,6 +500,10 @@ impl CallableSignatureIncomplete {
     /// Isolate only the additive qualifying predicate. Other capability and
     /// execution-budget diagnostics remain attributed to their original cause.
     fn qualifying_probe(&self, evaluate: impl FnOnce() -> bool) -> (bool, bool) {
+        if self.stop_state() != MatcherStop::Running {
+            self.note_stopped_probe();
+            return (false, false);
+        }
         let previous = self.qualifying_type_unresolved.replace(false);
         let matched = evaluate();
         let unknown = self.qualifying_type_unresolved.replace(previous);
@@ -236,14 +513,27 @@ impl CallableSignatureIncomplete {
     pub(crate) fn isolated(&self, evaluate: impl FnOnce() -> bool) -> (bool, bool) {
         let flags = self.flags();
         let before = flags.map(|flag| flag.replace(false));
+        self.gap_sites_isolated
+            .set(self.gap_sites_isolated.get() + 1);
         let role_gaps = self.role_coverage_gaps.borrow().len();
         let count_gaps = self.count_gaps.borrow().len();
         let uncertified = self.uncertified_role_absences.borrow().len();
-        let matched = evaluate();
+        let fact_budget_was_refused = self.fact_budget_refusal.get().is_some();
+        let matched = if self.stop_state() == MatcherStop::Running {
+            evaluate()
+        } else {
+            self.note_stopped_probe();
+            false
+        };
         let unknown = flags.iter().any(|flag| flag.get());
         for (flag, previous) in flags.into_iter().zip(before) {
             flag.set(previous);
         }
+        if fact_budget_was_refused || self.fact_budget_refusal.get().is_some() {
+            self.fact_budget_exhausted.set(true);
+        }
+        self.gap_sites_isolated
+            .set(self.gap_sites_isolated.get() - 1);
         self.role_coverage_gaps.borrow_mut().truncate(role_gaps);
         self.count_gaps.borrow_mut().truncate(count_gaps);
         self.uncertified_role_absences
@@ -456,7 +746,12 @@ const CANCELLATION_POLL_INTERVAL: u64 = 256;
 /// An `args` or `kwargs` sub-pattern that found no argument can still be
 /// asking for a passing mode the adapter never records, even when the role has
 /// no edge at all (PHP `f(...$a)` emits none). The absence then proves nothing.
-fn flag_unrecorded_argument_modes(sub_pattern: &Pattern, context: &PatternEvalContext<'_>) {
+fn flag_unrecorded_argument_modes(
+    sub_pattern: &Pattern,
+    facts: &FileFacts,
+    span: Span,
+    context: &PatternEvalContext<'_>,
+) {
     let mut stack = vec![sub_pattern];
     while let Some(pattern) = stack.pop() {
         if pattern
@@ -464,6 +759,9 @@ fn flag_unrecorded_argument_modes(sub_pattern: &Pattern, context: &PatternEvalCo
             .iter()
             .any(|mode| !context.recorded_argument_modes.contains(mode))
         {
+            context
+                .incomplete
+                .record_gap(MatcherGap::ArgumentMode, facts, span);
             context.incomplete.argument_mode_unrecorded.set(true);
             return;
         }
@@ -476,18 +774,53 @@ impl PatternEvalContext<'_> {
     /// remember a cancellation so the candidate loop and the caller see it.
     fn cancelled_at(&self, work: u64) -> bool {
         if self.incomplete.cancelled.get() {
+            self.incomplete.note_stopped_probe();
             return true;
         }
-        if work.is_multiple_of(CANCELLATION_POLL_INTERVAL)
-            && self
-                .cancellation
-                .is_some_and(CancellationToken::is_cancelled)
-        {
-            self.incomplete.cancelled.set(true);
+        if work.is_multiple_of(CANCELLATION_POLL_INTERVAL) && self.poll_cancellation() {
             return true;
         }
         false
     }
+
+    fn poll_cancellation(&self) -> bool {
+        if self.incomplete.cancelled.get() {
+            self.incomplete.note_stopped_probe();
+            return true;
+        }
+        if self
+            .cancellation
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            self.incomplete.cancelled.set(true);
+            self.incomplete.note_stopped_probe();
+            return true;
+        }
+        false
+    }
+}
+
+fn charge_examined_fact(
+    context: &mut PatternEvalContext<'_>,
+    facts: &FileFacts,
+    span: Span,
+) -> bool {
+    if context.incomplete.stop_state() != MatcherStop::Running {
+        context.incomplete.note_stopped_probe();
+        return false;
+    }
+    *context.examined_facts = context.examined_facts.saturating_add(1);
+    if *context.examined_facts >= context.max_examined_facts {
+        context
+            .incomplete
+            .record_gap(MatcherGap::FactBudget, facts, span);
+        context
+            .incomplete
+            .record_fact_budget(*context.examined_facts, context.max_examined_facts);
+        context.poll_cancellation();
+        return false;
+    }
+    !context.cancelled_at(*context.examined_facts)
 }
 
 pub(crate) struct PatternEvalInputs<'a> {
@@ -550,9 +883,9 @@ pub(crate) fn match_query_candidates(
     let mut previous = None;
     let mut refused = false;
     for id in candidates {
-        // Only `each` and `argument-mode` work polls the token, so ordinary
-        // matching consumes the same cancellation checks it always did.
-        if refused || context.incomplete.cancelled.get() {
+        // Only explicitly budgeted walks poll the token; ordinary matching
+        // consumes the same cancellation checks it always did.
+        if refused || context.incomplete.stop_state() != MatcherStop::Running {
             break;
         }
         debug_assert!((id as usize) < facts.nodes().len());
@@ -616,6 +949,7 @@ pub(crate) fn match_query_candidates(
             if !matched {
                 return;
             }
+            let mut qualifying_unknown = unknown;
             if let Some(inside) = &query.inside {
                 let (matched, undecided) = probe_candidate_constraint(probe, || {
                     eval_containment(inside, facts, id, &mut captures, context)
@@ -624,6 +958,7 @@ pub(crate) fn match_query_candidates(
                     return;
                 }
                 unknown |= undecided;
+                qualifying_unknown |= undecided;
             }
             if let Some(inside_decl) = &query.inside_decl {
                 let (matched, undecided) = probe_candidate_constraint(probe, || {
@@ -633,6 +968,7 @@ pub(crate) fn match_query_candidates(
                         id,
                         &mut captures,
                         owner_oracle,
+                        false,
                         context,
                     )
                 });
@@ -640,6 +976,32 @@ pub(crate) fn match_query_candidates(
                     return;
                 }
                 unknown |= undecided;
+                qualifying_unknown |= undecided;
+            }
+            let mut frequency_gap = false;
+            if let Some(pattern) = &query.inside_iteration {
+                let previous_frequency_gap =
+                    context.incomplete.loop_frequency_unrecorded.replace(false);
+                let (matched, undecided) = probe_candidate_constraint(probe, || {
+                    eval_declaration_containment(
+                        pattern,
+                        facts,
+                        id,
+                        &mut captures,
+                        owner_oracle,
+                        true,
+                        context,
+                    )
+                });
+                frequency_gap = context
+                    .incomplete
+                    .loop_frequency_unrecorded
+                    .replace(previous_frequency_gap);
+                if !matched {
+                    return;
+                }
+                unknown |= undecided;
+                qualifying_unknown |= undecided && !frequency_gap;
             }
             if let Some(not_inside) = &query.not_inside {
                 let mut discarded = Vec::new();
@@ -654,20 +1016,31 @@ pub(crate) fn match_query_candidates(
                     return;
                 }
                 unknown |= undecided;
+                qualifying_unknown |= undecided;
+            }
+            if frequency_gap {
+                context.incomplete.loop_frequency_unrecorded.set(true);
+                context.incomplete.record_gap(
+                    MatcherGap::LoopFrequency,
+                    facts,
+                    facts.node(id).span(),
+                );
             }
             let reported_range = name_span.map(|span| facts.range_of_span(span));
             if unknown {
-                context
-                    .incomplete
-                    .qualifying_type_sites
-                    .borrow_mut()
-                    .push(FactMatch {
-                        selected_pattern_source: Default::default(),
-                        node: id,
-                        captures: Default::default(),
-                        reported_range,
-                        heuristic: None,
-                    });
+                if qualifying_unknown {
+                    context
+                        .incomplete
+                        .qualifying_type_sites
+                        .borrow_mut()
+                        .push(FactMatch {
+                            selected_pattern_source: Default::default(),
+                            node: id,
+                            captures: Default::default(),
+                            reported_range,
+                            heuristic: None,
+                        });
+                }
                 return;
             }
             let matched = FactMatch {
@@ -687,7 +1060,10 @@ pub(crate) fn match_query_candidates(
             eval_one_site(None, &mut context, &mut matches, &mut refused);
         } else {
             for span in per_name_spans {
-                if refused || context.incomplete.cancelled.get() || matches.len() >= max_matches {
+                if refused
+                    || context.incomplete.stop_state() != MatcherStop::Running
+                    || matches.len() >= max_matches
+                {
                     break;
                 }
                 eval_one_site(Some(span), &mut context, &mut matches, &mut refused);
@@ -721,11 +1097,13 @@ fn pattern_has_positive_own_name(pattern: &Pattern) -> bool {
 }
 
 fn seed_constrains_qualifying_type(seed: &CodeQuerySeed) -> bool {
-    std::iter::once(&seed.root)
-        .chain(seed.inside.iter())
-        .chain(seed.inside_decl.iter())
-        .chain(seed.not_inside.iter())
-        .any(Pattern::constrains_qualifying_type)
+    seed.inside_iteration.is_some()
+        || std::iter::once(&seed.root)
+            .chain(seed.inside.iter())
+            .chain(seed.inside_decl.iter())
+            .chain(seed.inside_iteration.iter())
+            .chain(seed.not_inside.iter())
+            .any(Pattern::constrains_qualifying_type)
 }
 
 /// For the new semantic predicate, Unknown is a provisional conjunction
@@ -783,14 +1161,25 @@ fn qualifying_any<'a, T>(
     mut evaluate: impl FnMut(T, &mut Vec<CaptureBinding>, &mut PatternEvalContext<'a>) -> bool,
 ) -> bool {
     let Some(incomplete) = incomplete else {
-        return candidates
-            .into_iter()
-            .any(|candidate| evaluate(candidate, captures, context));
+        for candidate in candidates {
+            if context.incomplete.stop_state() != MatcherStop::Running {
+                context.incomplete.note_stopped_probe();
+                break;
+            }
+            if evaluate(candidate, captures, context) {
+                return true;
+            }
+        }
+        return false;
     };
     let checkpoint = captures.len();
     let previous_budget = context.each_budget;
     let mut unknown = false;
     for candidate in candidates {
+        if incomplete.stop_state() != MatcherStop::Running {
+            incomplete.note_stopped_probe();
+            break;
+        }
         let (matched, undecided) =
             incomplete.qualifying_probe(|| evaluate(candidate, captures, context));
         if matched && !undecided {
@@ -811,12 +1200,17 @@ fn qualifying_any<'a, T>(
     unknown
 }
 
+fn argument_mode_owner(kind: NormalizedKind) -> bool {
+    kind.satisfies(NormalizedKind::Call) || kind == NormalizedKind::Decorator
+}
+
 /// Greedy subsequence scan under one interpretation of a qualifying unknown.
 /// The known scan proves a complete witness; the possible scan preserves earlier
 /// undecided positions when a later known position is needed by the next pattern.
 fn ordered_role_scan(
     patterns: &[Pattern],
     targets: &[&RoleTarget],
+    owner_kind: NormalizedKind,
     facts: &FileFacts,
     captures: &mut Vec<CaptureBinding>,
     context: &mut PatternEvalContext<'_>,
@@ -838,6 +1232,7 @@ fn ordered_role_scan(
                         facts,
                         IndexedRoleTarget {
                             target,
+                            owner_kind,
                             index: Some(index),
                             name: None,
                         },
@@ -852,6 +1247,7 @@ fn ordered_role_scan(
                         facts,
                         IndexedRoleTarget {
                             target,
+                            owner_kind,
                             index: Some(index),
                             name: None,
                         },
@@ -881,6 +1277,7 @@ fn ordered_role_scan(
 fn ordered_roles_match(
     patterns: &[Pattern],
     targets: &[&RoleTarget],
+    owner_kind: NormalizedKind,
     facts: &FileFacts,
     captures: &mut Vec<CaptureBinding>,
     context: &mut PatternEvalContext<'_>,
@@ -890,6 +1287,7 @@ fn ordered_roles_match(
     let (matched, unknown, capture_uncertain) = ordered_role_scan(
         patterns,
         targets,
+        owner_kind,
         facts,
         captures,
         context,
@@ -908,6 +1306,7 @@ fn ordered_roles_match(
     let (possible, _, _) = ordered_role_scan(
         patterns,
         targets,
+        owner_kind,
         facts,
         captures,
         context,
@@ -958,11 +1357,17 @@ fn eval_declaration_containment(
     node: u32,
     captures: &mut Vec<CaptureBinding>,
     owner_oracle: Option<&dyn DeclarationOwnerOracle>,
+    iteration: bool,
     context: &mut PatternEvalContext<'_>,
 ) -> bool {
     let mut current = facts.node(node).parent;
     let mut boundary = false;
+    let incomplete = context.incomplete;
     let ancestors = std::iter::from_fn(|| {
+        if iteration && incomplete.stop_state() != MatcherStop::Running {
+            incomplete.note_stopped_probe();
+            return None;
+        }
         let ancestor = current?;
         boundary = facts
             .node(ancestor)
@@ -975,33 +1380,90 @@ fn eval_declaration_containment(
         };
         Some(ancestor)
     });
-    if qualifying_any(
-        pattern
-            .constrains_qualifying_type()
-            .then_some(context.incomplete),
+    let missing_frequency = Cell::new(false);
+    let matched = qualifying_any(
+        (iteration || pattern.constrains_qualifying_type()).then_some(context.incomplete),
         || pattern_exports_captures(pattern),
         ancestors,
         captures,
         context,
-        |ancestor, captures, context| eval_pattern(pattern, facts, ancestor, captures, context),
-    ) {
+        |ancestor, captures, context| {
+            if !iteration {
+                return eval_pattern(pattern, facts, ancestor, captures, context);
+            }
+            let site = facts.node(node).span();
+            if !charge_examined_fact(context, facts, site) {
+                return false;
+            }
+            if !facts.node(ancestor).kind.satisfies(NormalizedKind::Loop) {
+                return false;
+            }
+            let mut role = None;
+            for target in facts.roles(ancestor) {
+                if !charge_examined_fact(context, facts, site) {
+                    return false;
+                }
+                if matches!(target.role, Role::LoopPerIteration | Role::LoopOncePerEntry)
+                    && target.span.start_byte <= site.start_byte
+                    && target.span.end_byte >= site.end_byte
+                    && role.is_none_or(|current: &RoleTarget| {
+                        target.span.end_byte - target.span.start_byte
+                            < current.span.end_byte - current.span.start_byte
+                    })
+                {
+                    role = Some(target);
+                }
+            }
+            if role.is_some_and(|target| target.role == Role::LoopOncePerEntry) {
+                return false;
+            }
+            let checkpoint = captures.len();
+            if !eval_pattern(pattern, facts, ancestor, captures, context) {
+                return false;
+            }
+            match role.map(|target| target.role) {
+                Some(Role::LoopPerIteration) => true,
+                None => {
+                    captures.truncate(checkpoint);
+                    missing_frequency.set(true);
+                    context.incomplete.qualifying_type_unresolved.set(true);
+                    false
+                }
+                _ => unreachable!(),
+            }
+        },
+    );
+    if missing_frequency.get() && context.incomplete.qualifying_type_unresolved.get() {
+        context.incomplete.loop_frequency_unrecorded.set(true);
+    }
+    if matched {
         return true;
     }
-    if boundary {
+    if boundary || iteration {
         return false;
     }
     let fact = facts.node(node);
-    owner_oracle.is_some_and(|oracle| {
-        oracle.owner_matches(
-            fact.range,
-            pattern,
-            captures,
-            context.examined_facts,
-            context.incomplete,
-            context.cancellation,
-            context.max_examined_facts,
-        )
-    })
+    let Some(oracle) = owner_oracle else {
+        return false;
+    };
+    match oracle.owner_matches(
+        fact.range,
+        pattern,
+        captures,
+        context.examined_facts,
+        context.incomplete,
+        context.cancellation,
+        context.max_examined_facts,
+    ) {
+        Some(matched) => matched,
+        None => {
+            context
+                .incomplete
+                .record_gap(MatcherGap::DeclarationOwner, facts, fact.span());
+            context.incomplete.declaration_owner_ambiguous.set(true);
+            false
+        }
+    }
 }
 
 /// Evaluate one declaration pattern against a fact selected by a workspace
@@ -1148,6 +1610,9 @@ fn eval_pattern_inner_with_name(
             Some(false) => {}
             Some(true) => return false,
             None => {
+                context
+                    .incomplete
+                    .record_gap(MatcherGap::SelectionApplication, facts, fact.span());
                 context.incomplete.selection_application_undecided.set(true);
                 return false;
             }
@@ -1170,11 +1635,30 @@ fn eval_pattern_inner_with_name(
     }
     if let Some(value) = &pattern.string_value {
         if fact.kind != NormalizedKind::StringLiteral {
+            context
+                .incomplete
+                .record_gap(MatcherGap::StringValue, facts, fact.span());
             context.incomplete.string_literal_value_unrecorded.set(true);
             return false;
         }
         let Some(actual) = fact.string_value.as_deref() else {
-            context.incomplete.string_literal_value_unrecorded.set(true);
+            // A character, byte or C-string literal has no string value by
+            // construction, so it cannot satisfy a value predicate. Only a
+            // literal that lacks a value for another reason is undecided.
+            if !context
+                .incomplete
+                .literal_classifier
+                .get()
+                .is_some_and(|spec| {
+                    spec.0
+                        .string_literal_has_no_str_value(fact.span().text(facts.source()))
+                })
+            {
+                context
+                    .incomplete
+                    .record_gap(MatcherGap::StringValue, facts, fact.span());
+                context.incomplete.string_literal_value_unrecorded.set(true);
+            }
             return false;
         };
         if !value.matches(actual) {
@@ -1245,6 +1729,11 @@ fn eval_pattern_inner_with_name(
                 if facts.node(sibling).kind == NormalizedKind::ObjectProperty
                     && facts.node(sibling).duplicate_key.is_none()
                 {
+                    context.incomplete.record_gap(
+                        MatcherGap::DuplicateKey,
+                        facts,
+                        facts.node(sibling).span(),
+                    );
                     context
                         .incomplete
                         .duplicate_dictionary_key_unrecorded
@@ -1253,6 +1742,9 @@ fn eval_pattern_inner_with_name(
             }
         }
         let Some(actual) = fact.duplicate_key else {
+            context
+                .incomplete
+                .record_gap(MatcherGap::DuplicateKey, facts, fact.span());
             context
                 .incomplete
                 .duplicate_dictionary_key_unrecorded
@@ -1438,14 +1930,7 @@ fn eval_pattern_inner_with_name(
         let mut owner = fact.parent;
         let mut parent = true;
         while let Some(id) = owner {
-            *context.examined_facts = context.examined_facts.saturating_add(1);
-            if *context.examined_facts >= context.max_examined_facts {
-                context
-                    .incomplete
-                    .record_fact_budget(*context.examined_facts, context.max_examined_facts);
-                return false;
-            }
-            if context.cancelled_at(*context.examined_facts) {
+            if !charge_examined_fact(context, facts, fact.span()) {
                 return false;
             }
             // An argument's path to its call crosses no statement, block,
@@ -1466,21 +1951,16 @@ fn eval_pattern_inner_with_name(
             let mut has_arguments = false;
             let mut owns_node = false;
             for target in roles {
-                *context.examined_facts = context.examined_facts.saturating_add(1);
-                if *context.examined_facts >= context.max_examined_facts {
-                    context
-                        .incomplete
-                        .record_fact_budget(*context.examined_facts, context.max_examined_facts);
-                    return false;
-                }
-                if context.cancelled_at(*context.examined_facts) {
+                if !charge_examined_fact(context, facts, fact.span()) {
                     return false;
                 }
                 let argument = matches!(target.role, Role::Arg | Role::Kwarg);
                 has_arguments |= argument;
                 if target.node == Some(node) {
                     owns_node = true;
-                    matched |= argument && pattern.argument_modes.contains(&target.mode);
+                    matched |= argument
+                        && argument_mode_owner(ancestor.kind)
+                        && pattern.argument_modes.contains(&target.mode);
                 }
             }
             // The nearest ancestor with an edge to the node owns its role, and
@@ -1497,6 +1977,9 @@ fn eval_pattern_inner_with_name(
                 .iter()
                 .any(|mode| !context.recorded_argument_modes.contains(mode))
             {
+                context
+                    .incomplete
+                    .record_gap(MatcherGap::ArgumentMode, facts, fact.span());
                 context.incomplete.argument_mode_unrecorded.set(true);
             }
             return false;
@@ -1525,6 +2008,7 @@ fn eval_pattern_inner_with_name(
                     facts,
                     IndexedRoleTarget {
                         target,
+                        owner_kind: fact.kind,
                         index: Some(index),
                         name: None,
                     },
@@ -1545,7 +2029,14 @@ fn eval_pattern_inner_with_name(
                 other_unknown_children += usize::from(!qualifying_only);
             }
         }
-        let coverage = facts.role_coverage(node, count.role);
+        let coverage = if context
+            .incomplete
+            .kind_role_unavailable(fact.kind, count.role)
+        {
+            None
+        } else {
+            facts.role_coverage(node, count.role)
+        };
         let upper =
             matches!(coverage, Some(RoleCoverage::Complete)).then_some(lower + unknown_children);
         let min = count.min as usize;
@@ -1560,6 +2051,9 @@ fn eval_pattern_inner_with_name(
                 // composition may still decide this candidate.
                 context.incomplete.qualifying_type_unresolved.set(true);
             } else {
+                context
+                    .incomplete
+                    .record_gap(MatcherGap::RoleCoverage, facts, fact.span());
                 context.incomplete.role_coverage_incomplete.set(true);
                 context.incomplete.count_gaps.borrow_mut().push(CountGap {
                     owner: fact.range,
@@ -1592,6 +2086,7 @@ fn eval_pattern_inner_with_name(
     for &role in Role::single_target_roles() {
         if let Some(sub_pattern) = pattern.single_role_pattern(role) {
             let spelled_name = spelled_callee.as_deref().filter(|_| role == Role::Callee);
+            let mut saw_target = false;
             let matched = qualifying_any(
                 sub_pattern
                     .constrains_qualifying_type()
@@ -1603,11 +2098,13 @@ fn eval_pattern_inner_with_name(
                 captures,
                 context,
                 |target, captures, context| {
+                    saw_target = true;
                     eval_target(
                         sub_pattern,
                         facts,
                         IndexedRoleTarget {
                             target,
+                            owner_kind: fact.kind,
                             index: None,
                             name: spelled_name,
                         },
@@ -1617,6 +2114,12 @@ fn eval_pattern_inner_with_name(
                 },
             );
             if !matched {
+                if !saw_target || php_scalar_role_has_multiple_targets(fact.kind, role) {
+                    mark_php_recovered_role_gap(facts, fact, role, context.incomplete);
+                }
+                if context.incomplete.kind_role_unavailable(fact.kind, role) {
+                    context.incomplete.kind_role_unavailable.set(true);
+                }
                 // A fact with no edge for a role proves the role absent only
                 // when the adapter emits every edge of that role. A fact whose
                 // own kind cannot carry the role (an identifier under a
@@ -1626,6 +2129,9 @@ fn eval_pattern_inner_with_name(
                     && !roles.iter().any(|target| target.role == role)
                     && !context.incomplete.certified_roles.get().contains(&role)
                 {
+                    context
+                        .incomplete
+                        .record_gap(MatcherGap::RoleAbsence, facts, fact.span());
                     context.incomplete.role_absence_uncertified.set(true);
                     let mut absences = context.incomplete.uncertified_role_absences.borrow_mut();
                     if !absences.contains(&role) {
@@ -1651,13 +2157,22 @@ fn eval_pattern_inner_with_name(
             continue;
         }
         let targets: Vec<&RoleTarget> = roles.iter().filter(|target| target.role == role).collect();
-        if let Err(failed) = ordered_roles_match(sub_patterns, &targets, facts, captures, context) {
-            if role == Role::Arg {
-                flag_unrecorded_argument_modes(&sub_patterns[failed], context);
+        if let Err(failed) =
+            ordered_roles_match(sub_patterns, &targets, fact.kind, facts, captures, context)
+        {
+            mark_php_recovered_role_gap(facts, fact, role, context.incomplete);
+            if context.incomplete.kind_role_unavailable(fact.kind, role) {
+                context.incomplete.kind_role_unavailable.set(true);
             }
-            if role.has_coverage() {
+            if role == Role::Arg {
+                flag_unrecorded_argument_modes(&sub_patterns[failed], facts, fact.span(), context);
+            }
+            if role.list_match_checks_coverage() {
                 let coverage = facts.role_coverage(node, role);
                 if !matches!(coverage, Some(RoleCoverage::Complete)) {
+                    context
+                        .incomplete
+                        .record_gap(MatcherGap::RoleCoverage, facts, fact.span());
                     context.incomplete.role_coverage_incomplete.set(true);
                     let gap = (facts.node(node).range, role, coverage);
                     let mut gaps = context.incomplete.role_coverage_gaps.borrow_mut();
@@ -1689,6 +2204,7 @@ fn eval_pattern_inner_with_name(
                         facts,
                         IndexedRoleTarget {
                             target,
+                            owner_kind: fact.kind,
                             index: None,
                             name: None,
                         },
@@ -1698,7 +2214,7 @@ fn eval_pattern_inner_with_name(
             },
         );
         if !matched {
-            flag_unrecorded_argument_modes(value_pattern, context);
+            flag_unrecorded_argument_modes(value_pattern, facts, fact.span(), context);
             return false;
         }
     }
@@ -1711,26 +2227,10 @@ fn eval_pattern_inner_with_name(
     if let Some(each) = &pattern.each {
         let mut matched = false;
         let mut unknown = false;
-        let subtree = facts.node(node).span();
-        // A zero-width region (an inserted missing token) touching either
-        // boundary belongs to the subtree too: it may close the quantified fact.
-        // The regions are in source order without overlaps, so a binary search
-        // finds the first one that does not end before the subtree, and at most
-        // the boundary regions after it fail the overlap test.
-        let regions = facts.recovered_regions();
-        let first = regions.partition_point(|region| region.range.end_byte < subtree.start_byte);
-        if regions[first..]
-            .iter()
-            .take_while(|region| region.range.start_byte <= subtree.end_byte)
-            .any(|region| {
-                let range = &region.range;
-                if range.start_byte == range.end_byte {
-                    true
-                } else {
-                    range.start_byte < subtree.end_byte && range.end_byte > subtree.start_byte
-                }
-            })
-        {
+        if recovered_region_overlaps(facts, facts.node(node).span()) {
+            context
+                .incomplete
+                .record_gap(MatcherGap::Each, facts, fact.span());
             context.incomplete.each_incomplete.set(true);
         }
         // Only the labels the child guarantees leave the `each`; a label
@@ -1744,13 +2244,23 @@ fn eval_pattern_inner_with_name(
         );
         context.each_depth += 1;
         for candidate in node..facts.subtree_end(node) {
+            if context.incomplete.stop_state() != MatcherStop::Running {
+                context.incomplete.note_stopped_probe();
+                break;
+            }
             if *context.examined_facts >= context.max_examined_facts {
+                context
+                    .incomplete
+                    .record_gap(MatcherGap::FactBudget, facts, fact.span());
                 context
                     .incomplete
                     .record_fact_budget(*context.examined_facts, context.max_examined_facts);
                 break;
             }
             if context.each_budget.exhausted {
+                context
+                    .incomplete
+                    .record_gap(MatcherGap::FactBudget, facts, fact.span());
                 context.incomplete.fact_budget_exhausted.set(true);
                 break;
             }
@@ -1761,10 +2271,16 @@ fn eval_pattern_inner_with_name(
             if candidate_span.start_byte == candidate_span.end_byte {
                 // A missing grammar token can be represented as an empty
                 // normalized fact without a recovered-region row.
+                context
+                    .incomplete
+                    .record_gap(MatcherGap::Each, facts, candidate_span);
                 context.incomplete.each_incomplete.set(true);
                 continue;
             }
             if facts.node(candidate).kind == NormalizedKind::SyntaxError {
+                context
+                    .incomplete
+                    .record_gap(MatcherGap::Each, facts, candidate_span);
                 context.incomplete.each_incomplete.set(true);
             }
             let mut child_captures = Vec::new();
@@ -1848,10 +2364,16 @@ fn eval_pattern_inner_with_name(
             return false;
         }
         let Some(oracle) = context.local_value_oracle else {
+            context
+                .incomplete
+                .record_gap(MatcherGap::LocalValue, facts, fact.span());
             context.incomplete.local_value_unresolved.set(true);
             return false;
         };
         let Some(targets) = oracle.lookup(fact.range) else {
+            context
+                .incomplete
+                .record_gap(MatcherGap::LocalValue, facts, fact.span());
             context.incomplete.local_value_unresolved.set(true);
             return false;
         };
@@ -1890,6 +2412,9 @@ fn eval_pattern_inner_with_name(
     }
 
     if undecided_kind {
+        context
+            .incomplete
+            .record_gap(MatcherGap::SelectionApplication, facts, fact.span());
         context.incomplete.selection_application_undecided.set(true);
         return false;
     }
@@ -2008,9 +2533,11 @@ fn eval_callable_signature(
     }
     let Some(oracle) = oracle else {
         if constrains_visibility {
+            incomplete.record_gap(MatcherGap::Visibility, facts, fact.span());
             incomplete.visibility_unrecorded.set(true);
         }
         if constrains_parameter_type {
+            incomplete.record_gap(MatcherGap::ParameterTypes, facts, fact.span());
             incomplete.parameter_types_unrecorded.set(true);
         }
         return false;
@@ -2027,19 +2554,23 @@ fn eval_callable_signature(
         // Callable but has no declaration row. That is an unanswered constraint,
         // not a clean miss.
         if constrains_visibility {
+            incomplete.record_gap(MatcherGap::Visibility, facts, fact.span());
             incomplete.visibility_unrecorded.set(true);
         }
         if constrains_parameter_type {
+            incomplete.record_gap(MatcherGap::ParameterTypes, facts, fact.span());
             incomplete.parameter_types_unrecorded.set(true);
         }
         return false;
     };
     if constrains_visibility {
         if !recorded.modifiers_recorded {
+            incomplete.record_gap(MatcherGap::Visibility, facts, fact.span());
             incomplete.visibility_unrecorded.set(true);
             return false;
         }
         let Some(visibility) = recorded.visibility else {
+            incomplete.record_gap(MatcherGap::Visibility, facts, fact.span());
             incomplete.visibility_unrecorded.set(true);
             return false;
         };
@@ -2053,6 +2584,7 @@ fn eval_callable_signature(
         if visibility == DeclaredVisibility::Unknown
             && !pattern.visibility.contains(&DeclaredVisibility::Unknown)
         {
+            incomplete.record_gap(MatcherGap::Visibility, facts, fact.span());
             incomplete.visibility_unrecorded.set(true);
             return false;
         }
@@ -2062,6 +2594,7 @@ fn eval_callable_signature(
     }
     if let Some(predicate) = &pattern.parameter_type {
         let Some(types) = recorded.parameter_types.as_deref() else {
+            incomplete.record_gap(MatcherGap::ParameterTypes, facts, fact.span());
             incomplete.parameter_types_unrecorded.set(true);
             return false;
         };
@@ -2070,6 +2603,69 @@ fn eval_callable_signature(
         }
     }
     true
+}
+
+// PHP's if grammar permits multiple elseif/else alternatives; case/default
+// contain multiple statements; and a use declaration can import many clauses.
+// Other scalar roles have at most one semantic target (some have multiple name
+// edges for that same target), so an observed mismatch remains decisive.
+fn php_scalar_role_has_multiple_targets(kind: NormalizedKind, role: Role) -> bool {
+    matches!(
+        (kind, role),
+        (NormalizedKind::If, Role::Alternative)
+            | (NormalizedKind::Case, Role::Body)
+            | (NormalizedKind::Import, Role::Module)
+    )
+}
+
+fn mark_php_recovered_role_gap(
+    facts: &FileFacts,
+    fact: &super::facts::NormalizedNode,
+    role: Role,
+    incomplete: &CallableSignatureIncomplete,
+) {
+    if incomplete.provider_language.get() != Some(crate::analyzer::Language::Php)
+        || !fact.kinds().any(|kind| role.valid_for(kind))
+        // PHP foreach never has a written condition, including during recovery.
+        || (fact.kind == NormalizedKind::ForLoop && role == Role::Test)
+        || !recovered_region_overlaps(facts, fact.span())
+    {
+        return;
+    }
+    incomplete.record_gap(MatcherGap::RoleCoverage, facts, fact.span());
+    incomplete.role_coverage_incomplete.set(true);
+    let gap = (
+        fact.range,
+        role,
+        Some(RoleCoverage::Incomplete(RoleCoverageGaps::new(
+            RoleCoverageGap::Recovery,
+        ))),
+    );
+    let mut gaps = incomplete.role_coverage_gaps.borrow_mut();
+    if !gaps.contains(&gap) {
+        gaps.push(gap);
+    }
+}
+
+// A zero-width region (an inserted missing token) touching either
+// boundary belongs to the span too: it may close the quantified fact.
+// The regions are in source order without overlaps, so a binary search
+// finds the first one that does not end before the subtree, and at most
+// the boundary regions after it fail the overlap test.
+fn recovered_region_overlaps(facts: &FileFacts, span: Span) -> bool {
+    let regions = facts.recovered_regions();
+    let first = regions.partition_point(|region| region.range.end_byte < span.start_byte);
+    regions[first..]
+        .iter()
+        .take_while(|region| region.range.start_byte <= span.end_byte)
+        .any(|region| {
+            let range = &region.range;
+            if range.start_byte == range.end_byte {
+                true
+            } else {
+                range.start_byte < span.end_byte && range.end_byte > span.start_byte
+            }
+        })
 }
 
 fn some_descendant_matches(
@@ -2090,8 +2686,18 @@ fn some_descendant_matches(
         captures,
         context,
         |candidate, captures, context| {
+            if context.incomplete.stop_state() != MatcherStop::Running {
+                context.incomplete.note_stopped_probe();
+                stopped.set(true);
+                return false;
+            }
             if context.each_depth > 0 {
                 if *context.examined_facts >= context.max_examined_facts {
+                    context.incomplete.record_gap(
+                        MatcherGap::FactBudget,
+                        facts,
+                        facts.node(candidate).span(),
+                    );
                     context
                         .incomplete
                         .record_fact_budget(*context.examined_facts, context.max_examined_facts);
@@ -2119,6 +2725,7 @@ fn some_descendant_matches(
 /// arguments, and role constraints.
 struct IndexedRoleTarget<'a> {
     target: &'a RoleTarget,
+    owner_kind: NormalizedKind,
     index: Option<usize>,
     /// The name the target answers to when it is not its recorded name: the
     /// derived callee name of a spelled call's callee.
@@ -2134,6 +2741,7 @@ fn eval_target(
 ) -> bool {
     let IndexedRoleTarget {
         target,
+        owner_kind,
         index,
         name,
     } = indexed;
@@ -2150,7 +2758,7 @@ fn eval_target(
                 captures,
                 context,
             ),
-            None => eval_span_only(pattern, facts, target, name, captures, context),
+            None => eval_span_only(pattern, facts, target, owner_kind, name, captures, context),
         }
     })
 }
@@ -2159,6 +2767,7 @@ fn eval_span_only(
     pattern: &Pattern,
     facts: &FileFacts,
     target: &RoleTarget,
+    owner_kind: NormalizedKind,
     name: Option<&str>,
     captures: &mut Vec<CaptureBinding>,
     context: &mut PatternEvalContext<'_>,
@@ -2168,6 +2777,9 @@ fn eval_span_only(
     // fail, while `not_kind` is vacuously satisfied (the target provably is
     // none of the normalized kinds).
     if pattern.string_value.is_some() {
+        context
+            .incomplete
+            .record_gap(MatcherGap::StringValue, facts, target.span);
         context.incomplete.string_literal_value_unrecorded.set(true);
         return false;
     }
@@ -2175,7 +2787,8 @@ fn eval_span_only(
         return false;
     }
     if !pattern.argument_modes.is_empty()
-        && (!matches!(target.role, Role::Arg | Role::Kwarg)
+        && (!argument_mode_owner(owner_kind)
+            || !matches!(target.role, Role::Arg | Role::Kwarg)
             || !pattern.argument_modes.contains(&target.mode))
     {
         if pattern
@@ -2183,6 +2796,9 @@ fn eval_span_only(
             .iter()
             .any(|mode| !context.recorded_argument_modes.contains(mode))
         {
+            context
+                .incomplete
+                .record_gap(MatcherGap::ArgumentMode, facts, target.span);
             context.incomplete.argument_mode_unrecorded.set(true);
         }
         return false;
@@ -2228,6 +2844,9 @@ fn eval_span_only(
         || !pattern.kwargs.is_empty()
         || pattern.has_role_constraints()
     {
+        context
+            .incomplete
+            .record_gap(MatcherGap::RoleTarget, facts, target.span);
         context.incomplete.role_target_unrecorded.set(true);
         return false;
     }
@@ -2235,8 +2854,8 @@ fn eval_span_only(
         let checkpoint = captures.len();
         let previous_budget = context.each_budget;
         let incomplete = context.incomplete;
-        let absent =
-            incomplete.negate(|| eval_span_only(negated, facts, target, name, captures, context));
+        let absent = incomplete
+            .negate(|| eval_span_only(negated, facts, target, owner_kind, name, captures, context));
         captures.truncate(checkpoint);
         context.each_budget = previous_budget;
         if !absent {
@@ -2245,7 +2864,7 @@ fn eval_span_only(
     }
     for child in &pattern.all {
         if !eval_with_rollback(captures, context, |captures, context| {
-            eval_span_only(child, facts, target, name, captures, context)
+            eval_span_only(child, facts, target, owner_kind, name, captures, context)
         }) {
             return false;
         }
@@ -2253,7 +2872,7 @@ fn eval_span_only(
     if !pattern.any.is_empty()
         && !pattern.any.iter().any(|child| {
             eval_with_rollback(captures, context, |captures, context| {
-                eval_span_only(child, facts, target, name, captures, context)
+                eval_span_only(child, facts, target, owner_kind, name, captures, context)
             })
         })
     {
@@ -2295,6 +2914,9 @@ fn add_capture(
             .len()
             .saturating_add(EACH_CAPTURE_BINDING_OVERHEAD_BYTES);
         if context.each_budget.bytes.saturating_add(charge) > MAX_EACH_CAPTURE_BYTES_PER_ROW {
+            context
+                .incomplete
+                .record_gap(MatcherGap::FactBudget, facts, span);
             context.incomplete.record_capture_budget(
                 context.each_budget.bytes,
                 context.each_budget.bytes.saturating_add(charge),
@@ -2323,4 +2945,557 @@ fn add_capture(
         node,
     });
     true
+}
+
+#[cfg(test)]
+mod gap_site_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::source_facts::SourceFactRows;
+    use brokk_bifrost_core::analyzer::structural::facts::StructuralFactRows;
+    use brokk_bifrost_core::compact_graph::CompactRows;
+
+    fn facts() -> FileFacts {
+        FileFacts::from_source_and_rows(
+            "first\nsecond\n".to_string(),
+            SourceFactRows::default(),
+            StructuralFactRows::new(
+                Vec::new(),
+                CompactRows::from_parts(vec![0], Vec::new()),
+                CompactRows::from_parts(vec![0], Vec::new()),
+                Vec::new(),
+            ),
+        )
+    }
+
+    fn nested_block_calls(depth: usize, calls: usize) -> FileFacts {
+        use brokk_bifrost_core::analyzer::source_facts::{
+            SourceOccurrence, SourceOccurrenceId, SourceOccurrenceProvenance,
+        };
+        use brokk_bifrost_core::analyzer::structural::facts::NormalizedNode;
+
+        let total = depth + calls;
+        let occurrences = (0..total)
+            .map(|id| {
+                let (start_byte, end_byte) = if id < depth { (0, total) } else { (id, id + 1) };
+                SourceOccurrence {
+                    range: Range {
+                        start_byte,
+                        end_byte,
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                    provenance: SourceOccurrenceProvenance::PrimaryNode,
+                }
+            })
+            .collect();
+        let mut nodes = (0..depth)
+            .map(|id| NormalizedNode {
+                kind: NormalizedKind::Block,
+                secondary_kind: None,
+                boolean_value: None,
+                parent: id
+                    .checked_sub(1)
+                    .map(|parent| u32::try_from(parent).unwrap()),
+                subtree_end: u32::try_from(total).unwrap(),
+                occurrence: SourceOccurrenceId::new(u32::try_from(id).unwrap()),
+                assignment_shape: None,
+                parenthesized: None,
+                integer_literal_value: None,
+                duplicate_key: None,
+                is_async: None,
+                unsafe_context: None,
+                declaration_attributes: None,
+                string_value: None,
+                construct: None,
+                call_site: None,
+                name: None,
+                extra_names: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        nodes.extend((0..calls).map(|offset| {
+            let id = depth + offset;
+            NormalizedNode {
+                kind: NormalizedKind::Call,
+                secondary_kind: None,
+                boolean_value: None,
+                parent: Some(u32::try_from(depth - 1).unwrap()),
+                subtree_end: u32::try_from(total).unwrap(),
+                occurrence: SourceOccurrenceId::new(u32::try_from(id).unwrap()),
+                assignment_shape: None,
+                parenthesized: None,
+                integer_literal_value: None,
+                duplicate_key: None,
+                is_async: None,
+                unsafe_context: None,
+                declaration_attributes: None,
+                string_value: None,
+                construct: None,
+                call_site: None,
+                name: None,
+                extra_names: Vec::new(),
+            }
+        }));
+        FileFacts::from_source_and_rows(
+            "x".repeat(total),
+            SourceFactRows::new(occurrences, Vec::new()),
+            StructuralFactRows::new(
+                nodes,
+                CompactRows::from_parts(vec![0; total + 1], Vec::new()),
+                CompactRows::from_parts(vec![0; total + 1], Vec::new()),
+                Vec::new(),
+            ),
+        )
+    }
+
+    fn nested_block_identifiers(depth: usize, multiple_names: bool) -> FileFacts {
+        use brokk_bifrost_core::analyzer::source_facts::{
+            SourceOccurrence, SourceOccurrenceId, SourceOccurrenceProvenance,
+        };
+        use brokk_bifrost_core::analyzer::structural::facts::NormalizedNode;
+
+        let occurrence_count = depth + 1 + usize::from(multiple_names);
+        let source = format!(
+            "{}first{}",
+            "x".repeat(depth),
+            if multiple_names { "second" } else { "" }
+        );
+        let source_end = source.len();
+        let occurrences = (0..occurrence_count)
+            .map(|id| {
+                let range = if id < depth {
+                    Range {
+                        start_byte: 0,
+                        end_byte: source_end,
+                        start_line: 1,
+                        end_line: 1,
+                    }
+                } else if id == depth {
+                    Range {
+                        start_byte: depth,
+                        end_byte: depth + "first".len(),
+                        start_line: 1,
+                        end_line: 1,
+                    }
+                } else {
+                    Range {
+                        start_byte: depth + "first".len(),
+                        end_byte: source_end,
+                        start_line: 1,
+                        end_line: 1,
+                    }
+                };
+                SourceOccurrence {
+                    range,
+                    provenance: SourceOccurrenceProvenance::PrimaryNode,
+                }
+            })
+            .collect();
+        let subtree_end = u32::try_from(depth + 1).unwrap();
+        let mut nodes = (0..depth)
+            .map(|id| NormalizedNode {
+                kind: NormalizedKind::FieldAccess,
+                secondary_kind: None,
+                boolean_value: None,
+                parent: id
+                    .checked_sub(1)
+                    .map(|parent| u32::try_from(parent).unwrap()),
+                subtree_end,
+                occurrence: SourceOccurrenceId::new(u32::try_from(id).unwrap()),
+                assignment_shape: None,
+                parenthesized: None,
+                integer_literal_value: None,
+                duplicate_key: None,
+                is_async: None,
+                unsafe_context: None,
+                declaration_attributes: None,
+                string_value: None,
+                construct: None,
+                call_site: None,
+                name: None,
+                extra_names: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        nodes.push(NormalizedNode {
+            kind: NormalizedKind::Identifier,
+            secondary_kind: None,
+            boolean_value: None,
+            parent: depth
+                .checked_sub(1)
+                .map(|parent| u32::try_from(parent).unwrap()),
+            subtree_end,
+            occurrence: SourceOccurrenceId::new(u32::try_from(depth).unwrap()),
+            assignment_shape: None,
+            parenthesized: None,
+            integer_literal_value: None,
+            duplicate_key: None,
+            is_async: None,
+            unsafe_context: None,
+            declaration_attributes: None,
+            string_value: None,
+            construct: None,
+            call_site: None,
+            name: Some(SourceOccurrenceId::new(u32::try_from(depth).unwrap())),
+            extra_names: multiple_names
+                .then(|| SourceOccurrenceId::new(u32::try_from(depth + 1).unwrap()))
+                .into_iter()
+                .collect(),
+        });
+        let node_count = nodes.len();
+        FileFacts::from_source_and_rows(
+            source,
+            SourceFactRows::new(occurrences, Vec::new()),
+            StructuralFactRows::new(
+                nodes,
+                CompactRows::from_parts(vec![0; node_count + 1], Vec::new()),
+                CompactRows::from_parts(vec![0; node_count + 1], Vec::new()),
+                Vec::new(),
+            ),
+        )
+    }
+
+    fn run_inside_iteration(
+        facts: &FileFacts,
+        budget: u64,
+        cancellation: Option<&CancellationToken>,
+        incomplete: &CallableSignatureIncomplete,
+    ) -> u64 {
+        use brokk_bifrost_rql_api::query::{CodeQuery, CodeQueryPlanSource};
+
+        let query = CodeQuery::from_sexp("(inside-iteration (loop) (call))").unwrap();
+        let CodeQueryPlanSource::Seed(seed) = &query.plan.source else {
+            panic!("expected seed query")
+        };
+        let candidates = (300..facts.nodes().len()).map(|id| u32::try_from(id).unwrap());
+        let mut examined_facts = 0;
+        match_query_candidates(
+            seed,
+            facts,
+            candidates,
+            usize::MAX,
+            &mut examined_facts,
+            None,
+            None,
+            None,
+            None,
+            incomplete,
+            &[],
+            cancellation,
+            budget,
+            |_| true,
+        );
+        examined_facts
+    }
+
+    fn run_single_candidate_query(
+        query_source: &str,
+        facts: &FileFacts,
+        candidate: u32,
+        budget: u64,
+    ) -> (Vec<FactMatch>, CallableSignatureIncomplete, u64) {
+        use brokk_bifrost_rql_api::query::{CodeQuery, CodeQueryPlanSource};
+
+        let query = CodeQuery::from_sexp(query_source).unwrap();
+        let CodeQueryPlanSource::Seed(seed) = &query.plan.source else {
+            panic!("expected seed query")
+        };
+        let incomplete = CallableSignatureIncomplete::default();
+        let mut examined = 0;
+        let matches = match_query_candidates(
+            seed,
+            facts,
+            [candidate],
+            usize::MAX,
+            &mut examined,
+            None,
+            None,
+            None,
+            None,
+            &incomplete,
+            &[],
+            None,
+            budget,
+            |_| true,
+        );
+        (matches, incomplete, examined)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "901867385890: inside-iteration containment walked ancestors and role edges without charging examined_facts or polling cancellation"
+    )]
+    fn inside_iteration_charges_deep_ancestor_walk_to_fact_budget() {
+        let facts = nested_block_calls(300, 12);
+        let incomplete = CallableSignatureIncomplete::default();
+        let capture = GapCapture::enter_isolated(false);
+        let cancellation = CancellationToken::default();
+        cancellation.cancel();
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("workspace"),
+            "candidate.py",
+        );
+        let _candidate = incomplete.candidate_gap_sites(&file);
+        let max_examined_facts = 100;
+        let examined =
+            run_inside_iteration(&facts, max_examined_facts, Some(&cancellation), &incomplete);
+        assert!(incomplete.fact_budget_exhausted.get());
+        assert!(incomplete.cancelled.get());
+        assert!(examined >= max_examined_facts);
+        assert!(examined <= max_examined_facts + 2);
+        let gaps = capture.gap_sites().select(32).0;
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].occurrences, 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "901867385890: inside-iteration containment walked ancestors and role edges without charging examined_facts or polling cancellation"
+    )]
+    fn inside_iteration_polls_pre_cancelled_token_during_ancestor_walk() {
+        let facts = nested_block_calls(300, 12);
+        let incomplete = CallableSignatureIncomplete::default();
+        let cancellation = CancellationToken::default();
+        cancellation.cancel();
+        let _ = run_inside_iteration(&facts, u64::MAX, Some(&cancellation), &incomplete);
+        assert!(incomplete.cancelled.get());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "a5f92e3c58f0: isolated multi-name probe hid fact-budget exhaustion from the seed"
+    )]
+    fn isolated_multi_name_probe_keeps_budget_exhaustion_sticky() {
+        let facts = nested_block_identifiers(300, true);
+        let (matches, incomplete, examined) = run_single_candidate_query(
+            r#"(identifier (or (identifier :argument-mode [plain]) (name "first")))"#,
+            &facts,
+            300,
+            12,
+        );
+
+        assert!(!matches.is_empty());
+        assert!(examined <= 20, "examined {examined}");
+        assert!(incomplete.fact_budget_exhausted.get());
+        assert_eq!(incomplete.stop_state(), MatcherStop::ExaminedFacts);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "a5f92e3c58f0: negation treated skipped argument-mode work as proof after budget exhaustion"
+    )]
+    fn any_alternative_negation_cannot_match_after_argument_mode_budget_stop() {
+        let facts = nested_block_identifiers(300, false);
+        let (matches, incomplete, examined) = run_single_candidate_query(
+            r#"(identifier (or (identifier :argument-mode [plain]) (identifier :not (identifier :argument-mode [ref]))))"#,
+            &facts,
+            300,
+            12,
+        );
+
+        assert!(matches.is_empty());
+        assert!(examined <= 20);
+        assert!(incomplete.fact_budget_exhausted.get());
+        assert_eq!(incomplete.stop_state(), MatcherStop::ExaminedFacts);
+    }
+
+    #[test]
+    fn candidate_dedup_and_later_candidate_observations() {
+        let capture = GapCapture::enter_isolated(false);
+        let incomplete = CallableSignatureIncomplete::default();
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("workspace"),
+            "candidate.rs",
+        );
+        let facts = facts();
+        let span = Span {
+            start_byte: 0,
+            end_byte: 6,
+        };
+        {
+            let _candidate = incomplete.candidate_gap_sites(&file);
+            incomplete.record_gap(MatcherGap::Visibility, &facts, span);
+            incomplete.record_gap(MatcherGap::Visibility, &facts, span);
+        }
+        let (items, omitted) = capture.gap_sites().select(32);
+        assert_eq!(omitted, 0);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].occurrences, 1);
+        match &items[0].site {
+            GapSite::Site {
+                location: Some(location),
+                ..
+            } => {
+                assert_eq!((location.start_line, location.end_line), (Some(1), Some(1)));
+            }
+            other => panic!("unexpected site: {other:?}"),
+        }
+        {
+            let _candidate = incomplete.candidate_gap_sites(&file);
+            incomplete.record_gap(MatcherGap::Visibility, &facts, span);
+        }
+        assert_eq!(capture.gap_sites().select(32).0[0].occurrences, 2);
+    }
+
+    #[test]
+    fn nested_owner_site_uses_owner_file_and_restores_candidate_file() {
+        let capture = GapCapture::enter_isolated(false);
+        let incomplete = CallableSignatureIncomplete::default();
+        let candidate = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("workspace"),
+            "member.rs",
+        );
+        let owner = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("workspace"),
+            "owner.rs",
+        );
+        let facts = facts();
+        let span = Span {
+            start_byte: 6,
+            end_byte: 12,
+        };
+        {
+            let _candidate = incomplete.candidate_gap_sites(&candidate);
+            {
+                let _owner = incomplete.gap_site_file(&owner);
+                incomplete.record_gap(MatcherGap::Visibility, &facts, span);
+            }
+            incomplete.record_gap(MatcherGap::Visibility, &facts, span);
+        }
+        let (items, omitted) = capture.gap_sites().select(32);
+        assert_eq!(omitted, 0);
+        let paths = items
+            .iter()
+            .map(|item| match &item.site {
+                GapSite::Site {
+                    file,
+                    location: Some(location),
+                    ..
+                } => {
+                    assert_eq!((location.start_line, location.end_line), (Some(2), Some(2)));
+                    file.as_str()
+                }
+                other => panic!("unexpected site: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(paths, vec!["member.rs", "owner.rs"]);
+    }
+
+    #[test]
+    fn excluded_candidate_discards_loop_frequency_gap() {
+        use brokk_bifrost_core::analyzer::source_facts::{
+            SourceOccurrence, SourceOccurrenceId, SourceOccurrenceProvenance,
+        };
+        use brokk_bifrost_core::analyzer::structural::facts::NormalizedNode;
+        use brokk_bifrost_rql_api::query::{CodeQuery, CodeQueryPlanSource};
+
+        let make_node = |kind, occurrence, parent, subtree_end| NormalizedNode {
+            kind,
+            secondary_kind: None,
+            boolean_value: None,
+            parenthesized: None,
+            assignment_shape: None,
+            integer_literal_value: None,
+            duplicate_key: None,
+            is_async: None,
+            unsafe_context: None,
+            declaration_attributes: None,
+            string_value: None,
+            construct: None,
+            occurrence: SourceOccurrenceId::new(occurrence),
+            parent,
+            name: None,
+            extra_names: Vec::new(),
+            subtree_end,
+            call_site: None,
+        };
+        let occurrences = [(0, 10), (3, 7)]
+            .into_iter()
+            .map(|(start_byte, end_byte)| SourceOccurrence {
+                range: Range {
+                    start_byte,
+                    end_byte,
+                    start_line: 1,
+                    end_line: 1,
+                },
+                provenance: SourceOccurrenceProvenance::PrimaryNode,
+            })
+            .collect();
+        let facts = FileFacts::from_source_and_rows(
+            "0123456789".into(),
+            SourceFactRows::new(occurrences, Vec::new()),
+            StructuralFactRows::new(
+                vec![
+                    make_node(NormalizedKind::Loop, 0, None, 2),
+                    make_node(NormalizedKind::Call, 1, Some(0), 2),
+                ],
+                CompactRows::from_parts(vec![0, 0, 0], Vec::new()),
+                CompactRows::from_parts(vec![0, 0, 0], Vec::new()),
+                Vec::new(),
+            ),
+        );
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("workspace"),
+            "candidate.rs",
+        );
+        for (query, expect_gap) in [
+            ("(inside-iteration (loop) (call))", true),
+            (
+                "(not-inside (loop) (inside-iteration (loop) (call)))",
+                false,
+            ),
+        ] {
+            let query = CodeQuery::from_sexp(query).unwrap();
+            let CodeQueryPlanSource::Seed(seed) = &query.plan.source else {
+                panic!("seed")
+            };
+            let capture = GapCapture::enter_isolated(false);
+            let incomplete = CallableSignatureIncomplete::default();
+            let _candidate = incomplete.candidate_gap_sites(&file);
+            let matches = match_query_candidates(
+                seed,
+                &facts,
+                [1],
+                10,
+                &mut 0,
+                None,
+                None,
+                None,
+                None,
+                &incomplete,
+                &[],
+                None,
+                u64::MAX,
+                |_| true,
+            );
+            assert!(matches.is_empty());
+            assert_eq!(incomplete.loop_frequency_unrecorded.get(), expect_gap);
+            assert_eq!(!capture.gap_sites().select(32).0.is_empty(), expect_gap);
+        }
+    }
+
+    #[test]
+    fn isolated_probe_discards_transient_observations() {
+        let capture = GapCapture::enter_isolated(false);
+        let incomplete = CallableSignatureIncomplete::default();
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("workspace"),
+            "candidate.rs",
+        );
+        let facts = facts();
+        {
+            let _candidate = incomplete.candidate_gap_sites(&file);
+            incomplete.isolated(|| {
+                incomplete.record_gap(
+                    MatcherGap::Visibility,
+                    &facts,
+                    Span {
+                        start_byte: 0,
+                        end_byte: 1,
+                    },
+                );
+                incomplete.visibility_unrecorded.set(true);
+                false
+            });
+        }
+        assert!(capture.gap_sites().select(32).0.is_empty());
+    }
 }

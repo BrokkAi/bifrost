@@ -101,7 +101,14 @@ pub struct ReportExceptionHandlingSmellsResult {
     pub unsupported_files: Vec<ExceptionAnalysisNote>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub failed_files: Vec<ExceptionAnalysisNote>,
+    /// Always serialized. `false` when any read behind the report failed or
+    /// was refused, so a file the walk could not read is not taken for one
+    /// without a finding (#15918).
+    pub complete: bool,
+    pub incomplete_reason: Option<crate::searchtools::summaries::SummaryIncompleteReason>,
 }
+
+crate::code_quality::impl_read_completed_report!(ReportExceptionHandlingSmellsResult);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExceptionAnalysisNote {
@@ -110,6 +117,16 @@ pub struct ExceptionAnalysisNote {
 }
 
 pub fn report_exception_handling_smells(
+    analyzer: &dyn IAnalyzer,
+    params: ReportExceptionHandlingSmellsParams,
+) -> ReportExceptionHandlingSmellsResult {
+    crate::code_quality::with_read_completion(analyzer, || {
+        exception_handling_smells_report(analyzer, params)
+    })
+}
+
+/// The report before its scope's read completion is folded in.
+fn exception_handling_smells_report(
     analyzer: &dyn IAnalyzer,
     params: ReportExceptionHandlingSmellsParams,
 ) -> ReportExceptionHandlingSmellsResult {
@@ -218,6 +235,8 @@ pub fn report_exception_handling_smells(
             ambiguous_paths,
             unsupported_files,
             failed_files,
+            complete: true,
+            incomplete_reason: None,
         };
     }
     let total = filtered.len();
@@ -273,6 +292,8 @@ pub fn report_exception_handling_smells(
         ambiguous_paths,
         unsupported_files,
         failed_files,
+        complete: true,
+        incomplete_reason: None,
     }
 }
 

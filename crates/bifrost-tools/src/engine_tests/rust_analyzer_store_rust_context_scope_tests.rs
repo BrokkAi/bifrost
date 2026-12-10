@@ -18,13 +18,13 @@ mod rust_context_scope_tests {
     use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
     use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     const CONTEXT_SOURCE: &str = r#"
 fn host(value: u8) {
@@ -55,7 +55,7 @@ fn host(value: u8) {
             .collect()
     }
 
-    fn publish_context_fixture() -> (BuiltInlineTestProject, AnalyzerStore, git2::Oid) {
+    fn publish_context_fixture() -> (BuiltInlineTestProject, ConcreteAnalyzerStore, git2::Oid) {
         let fixture = InlineTestProject::new()
             .file("src/lib.rs", CONTEXT_SOURCE)
             .build();
@@ -82,8 +82,9 @@ fn host(value: u8) {
         );
 
         let oid = oid_for(CONTEXT_SOURCE.as_bytes());
-        let store = AnalyzerStore::open_persistent(&fixture.root().join("rust-contexts.db"))
-            .expect("persistent context store");
+        let store =
+            ConcreteAnalyzerStore::open_persistent(&fixture.root().join("rust-contexts.db"))
+                .expect("persistent context store");
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -154,8 +155,9 @@ fn host(value: u8) {
         drop(store);
         std::fs::remove_file(file.abs_path()).expect("remove source before persisted reopen");
 
-        let reopened = AnalyzerStore::open_persistent(&fixture.root().join("rust-contexts.db"))
-            .expect("reopen context store");
+        let reopened =
+            ConcreteAnalyzerStore::open_persistent(&fixture.root().join("rust-contexts.db"))
+                .expect("reopen context store");
         let at_start = reopened
             .rust_primary_contexts_at(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -244,13 +246,14 @@ fn host(value: u8) {
         assert!(!expected.is_empty());
         // Model an old sealed item publication without its current shape marker.
         // This temporary store alone has its reopen/shape guards disabled.
-        store.conn.execute(|connection| {
+        store.conn.execute_fixture(|connection| {
             connection
                 .execute_batch(
                     "DROP TRIGGER source_fact_manifests_no_reopen;
-             DROP TRIGGER source_fact_manifests_validate_rust_type_forms;
              UPDATE source_fact_manifests SET publication_state = 'building';
-             UPDATE source_rust_item_manifests SET type_forms_version = NULL;
+             PRAGMA ignore_check_constraints = ON;
+             UPDATE source_rust_manifests SET type_forms_version = 0;
+             PRAGMA ignore_check_constraints = OFF;
              UPDATE source_fact_manifests SET publication_state = 'complete';",
                 )
                 .unwrap();
@@ -392,16 +395,7 @@ fn host(value: u8) {
     }
 
     fn assert_context_manifest_plan(plan: &[String]) {
-        for alias in [
-            "keys",
-            "meta",
-            "source",
-            "module",
-            "scope",
-            "inventory",
-            "manifest",
-            "item",
-        ] {
+        for alias in ["keys", "meta", "source", "scope", "inventory", "manifest"] {
             assert!(
                 plan.iter().any(|detail| {
                     detail.contains(&format!("SEARCH {alias}"))
@@ -419,6 +413,17 @@ fn host(value: u8) {
                 "context manifest scans witness alias {alias}: {plan:?}"
             );
         }
+        assert!(
+            plan.iter().any(|detail| {
+                detail.contains("SEARCH source_rust_manifests USING INTEGER PRIMARY KEY")
+            }),
+            "context manifest lacks a bounded Rust manifest rowid lookup: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .all(|detail| !detail.contains("SCAN source_rust_manifests")),
+            "context manifest scans Rust manifests: {plan:?}"
+        );
         assert!(
             plan.iter()
                 .all(|detail| !detail.contains("AUTOMATIC") && !detail.contains("TEMP B-TREE")),
@@ -459,7 +464,7 @@ fn host(value: u8) {
             sources.push(source);
         }
         let fixture = project.build();
-        let store = AnalyzerStore::open_ephemeral().expect("context query plan store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("context query plan store");
         let mut oids = Vec::new();
         for (index, source) in sources.iter().enumerate() {
             let file = fixture.file(format!("src/context_plan_{index}.rs"));
@@ -533,38 +538,37 @@ fn host(value: u8) {
         let manifest_parameters = [
             Value::Text(oid.to_string()),
             Value::Integer(generation.get()),
-            Value::Integer(
-                brokk_bifrost_analysis::analyzer::store::source_facts::SOURCE_FACTS_VERSION,
-            ),
+            Value::Integer(brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Rust).facts_version),
             Value::Integer(item_version),
             Value::Integer(macro_version),
             Value::Integer(type_version),
             Value::Integer(macro_context_version),
             Value::Blob(Vec::new()),
+            brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Rust).witness.map_or(Value::Null, |w| Value::Blob(w.to_vec())),
         ];
         let manifest_blob: i64 = connection
         .query_row(
-            brokk_bifrost_analysis::analyzer::store::source_facts::RUST_PRIMARY_CONTEXT_MANIFEST_SQL,
+            brokk_bifrost_store::analyzer::store::source_facts::RUST_PRIMARY_CONTEXT_MANIFEST_SQL,
             params_from_iter(&manifest_parameters),
             |row| row.get(0),
         )
         .expect("published context manifest witness");
         assert_eq!(manifest_blob, blob_id);
         assert_context_manifest_plan(&explain_context_plan(
-        &connection,
-        brokk_bifrost_analysis::analyzer::store::source_facts::RUST_PRIMARY_CONTEXT_MANIFEST_SQL,
-        &manifest_parameters,
-        "context manifest query",
-    ));
+            &connection,
+            brokk_bifrost_store::analyzer::store::source_facts::RUST_PRIMARY_CONTEXT_MANIFEST_SQL,
+            &manifest_parameters,
+            "context manifest query",
+        ));
         assert_context_query_plan(&explain_context_plan(
             &connection,
-            brokk_bifrost_analysis::analyzer::store::source_facts::RUST_PRIMARY_CONTEXTS_AT_SQL,
+            brokk_bifrost_store::analyzer::store::source_facts::RUST_PRIMARY_CONTEXTS_AT_SQL,
             &[Value::Integer(blob_id), Value::Integer(reference_byte)],
             "context query",
         ));
         assert!(
         connection
-            .prepare(brokk_bifrost_analysis::analyzer::store::source_facts::RUST_PRIMARY_CONTEXTS_AT_SQL)
+            .prepare(brokk_bifrost_store::analyzer::store::source_facts::RUST_PRIMARY_CONTEXTS_AT_SQL)
             .unwrap()
             .query(params![blob_id, reference_byte])
             .unwrap()
@@ -580,21 +584,21 @@ fn host(value: u8) {
         let connection = store.read_conn().unwrap();
         let manifest_blob: i64 = connection
         .query_row(
-            brokk_bifrost_analysis::analyzer::store::source_facts::RUST_PRIMARY_CONTEXT_MANIFEST_SQL,
+            brokk_bifrost_store::analyzer::store::source_facts::RUST_PRIMARY_CONTEXT_MANIFEST_SQL,
             params_from_iter(&manifest_parameters),
             |row| row.get(0),
         )
         .expect("published context manifest witness after ANALYZE");
         assert_eq!(manifest_blob, blob_id);
         assert_context_manifest_plan(&explain_context_plan(
-        &connection,
-        brokk_bifrost_analysis::analyzer::store::source_facts::RUST_PRIMARY_CONTEXT_MANIFEST_SQL,
-        &manifest_parameters,
-        "context manifest query",
-    ));
+            &connection,
+            brokk_bifrost_store::analyzer::store::source_facts::RUST_PRIMARY_CONTEXT_MANIFEST_SQL,
+            &manifest_parameters,
+            "context manifest query",
+        ));
         assert_context_query_plan(&explain_context_plan(
             &connection,
-            brokk_bifrost_analysis::analyzer::store::source_facts::RUST_PRIMARY_CONTEXTS_AT_SQL,
+            brokk_bifrost_store::analyzer::store::source_facts::RUST_PRIMARY_CONTEXTS_AT_SQL,
             &[Value::Integer(blob_id), Value::Integer(reference_byte)],
             "context query",
         ));

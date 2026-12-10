@@ -1,5 +1,6 @@
 use super::*;
 use brokk_bifrost_core::gitblob::test_repo;
+use std::fs;
 
 #[test]
 fn committed_source_snapshot_accepts_its_exact_byte_limit() {
@@ -12,7 +13,6 @@ fn committed_source_snapshot_accepts_its_exact_byte_limit() {
     let commit = test_repo::commit_all(&repo, "source");
     let image = RevisionImage::materialize_file_dependencies(
         &repo,
-        ImageCheckout::of_root(&repo),
         Snapshot::Commit(commit),
         &BTreeSet::from([Language::Rust]),
         &[],
@@ -51,22 +51,22 @@ fn committed_revision_ignore_rules_have_distinct_digests() {
     let second = test_repo::commit_all(&repo, "after ignore");
     let before = RevisionImage::materialize(
         &repo,
-        ImageCheckout::of_root(&repo),
         Snapshot::Commit(first),
         None,
         &[],
         None,
         None,
+        &brokk_bifrost_core::cancellation::CancellationToken::default(),
     )
     .expect("before image");
     let after = RevisionImage::materialize(
         &repo,
-        ImageCheckout::of_root(&repo),
         Snapshot::Commit(second),
         None,
         &[],
         None,
         None,
+        &brokk_bifrost_core::cancellation::CancellationToken::default(),
     )
     .expect("after image");
     let (before, _) = before.project();
@@ -80,7 +80,7 @@ fn committed_revision_ignore_rules_have_distinct_digests() {
 }
 
 #[test]
-fn file_dependency_placeholder_reads_committed_snapshot_bytes() {
+fn file_dependency_image_reads_committed_snapshot_bytes() {
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path();
     let repo = test_repo::init_repo(root);
@@ -90,7 +90,6 @@ fn file_dependency_placeholder_reads_committed_snapshot_bytes() {
     let commit = test_repo::commit_all(&repo, "source");
     let image = RevisionImage::materialize_file_dependencies(
         &repo,
-        ImageCheckout::of_root(&repo),
         Snapshot::Commit(commit),
         &BTreeSet::from([Language::Rust]),
         &[],
@@ -101,10 +100,10 @@ fn file_dependency_placeholder_reads_committed_snapshot_bytes() {
         .file_by_rel_path(Path::new("src/lib.rs"))
         .expect("source file");
 
-    assert_eq!(
-        fs::read(image.root().join("src/lib.rs")).unwrap(),
-        b"",
-        "export keeps only a placeholder"
+    assert!(
+        !image.root().exists(),
+        "a file-dependency image exports no source: {}",
+        image.root().display()
     );
     assert_eq!(project.read_file_snapshot(&file).unwrap().bytes(), source);
 }
@@ -146,14 +145,17 @@ fn a_revision_symlink_entry_fails_the_rust_listing_certificate() {
         let languages = BTreeSet::from([Language::Rust]);
         let image = RevisionImage::materialize_file_dependencies(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(commit),
             &languages,
             &[],
         )
         .expect("file dependency image");
         let (project, _) = image.project();
-        let (_, omissions) = project.all_files_with_omissions().unwrap();
+        let omissions = project
+            .all_files_with_omissions()
+            .unwrap()
+            .omissions()
+            .clone();
         let omitted = omissions
             .iter()
             .map(|omission| (omission.path.clone(), omission.reason))
@@ -164,6 +166,7 @@ fn a_revision_symlink_entry_fails_the_rust_listing_certificate() {
             None,
             &languages,
             &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .expect("revision analyzer");
         let rust = resolve_analyzer::<RustAnalyzer>(analyzer.analyzer())
@@ -207,12 +210,12 @@ fn revision_view_stamp_tracks_tree_and_visible_inventory() {
     let image = |oid| {
         RevisionImage::materialize(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Commit(oid),
             None,
             &[],
             None,
             None,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap()
     };
@@ -248,6 +251,7 @@ fn revision_view_stamp_tracks_omissions_alone() {
     let tree = snapshot_tree(&repo, Snapshot::Commit(commit)).unwrap();
     let visible = BTreeSet::from([PathBuf::from("A.java")]);
     let omissions = vec![WorkspaceFileOmission {
+        link_target: None,
         path: PathBuf::from("submodule"),
         reason: WorkspaceFileOmissionReason::Unknown,
         bounded: None,
@@ -297,12 +301,12 @@ fn revision_worktree_image_tracks_live_delegate() {
     fs::write(temp.path().join("A.java"), "class A {}\n").unwrap();
     let image = RevisionImage::materialize(
         &repo,
-        ImageCheckout::of_root(&repo),
         Snapshot::Worktree,
         None,
         &[],
         None,
         None,
+        &brokk_bifrost_core::cancellation::CancellationToken::default(),
     )
     .unwrap();
     let project = image.project().0;
@@ -310,8 +314,10 @@ fn revision_worktree_image_tracks_live_delegate() {
     fs::create_dir_all(temp.path().join(".bifrost")).unwrap();
     let config = temp.path().join(".bifrost/jvm-toolchains.json");
     fs::write(&config, "{}").unwrap();
+    // The image's root is the canonical spelling; on Windows the temp path
+    // may be an 8.3 short name (`ADMINI~1`) that names a different root.
     let file = brokk_bifrost_core::analyzer::ProjectFile::new(
-        temp.path().to_path_buf(),
+        project.root().to_path_buf(),
         PathBuf::from(".bifrost/jvm-toolchains.json"),
     );
     fs::write(&config, "{ \"schema_version\": 1 }").unwrap();
@@ -348,17 +354,16 @@ fn revision_worktree_image_root_matches_its_live_delegate() {
     fs::write(temp.path().join("A.java"), "class A {}\n").unwrap();
     let whole = RevisionImage::materialize(
         &repo,
-        ImageCheckout::of_root(&repo),
         Snapshot::Worktree,
         None,
         &[],
         None,
         None,
+        &brokk_bifrost_core::cancellation::CancellationToken::default(),
     )
     .unwrap();
     let file_dependencies = RevisionImage::materialize_file_dependencies(
         &repo,
-        ImageCheckout::of_root(&repo),
         Snapshot::Worktree,
         &BTreeSet::from([Language::Java]),
         &[],
@@ -406,6 +411,7 @@ fn symbol_only_worktree_image_lists_only_selected_paths_and_has_no_stamp() {
         None,
         &BTreeSet::from([Language::Java]),
         &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        &brokk_bifrost_core::cancellation::CancellationToken::default(),
     );
     assert!(matches!(
         resolution,
@@ -415,6 +421,7 @@ fn symbol_only_worktree_image_lists_only_selected_paths_and_has_no_stamp() {
         &image,
         None,
         &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        &brokk_bifrost_core::cancellation::CancellationToken::default(),
     );
     assert!(matches!(
         calls,
@@ -445,12 +452,12 @@ fn revision_worktree_jdk_selection_is_certified_warm_and_cold() {
     fs::write(home.join("jmods/java.base.jmod"), b"jmod bytes").unwrap();
     let image = RevisionImage::materialize(
         &repo,
-        ImageCheckout::of_root(&repo),
         Snapshot::Worktree,
         None,
         &[],
         None,
         None,
+        &brokk_bifrost_core::cancellation::CancellationToken::default(),
     )
     .unwrap();
     let mut config = brokk_bifrost_core::analyzer::config::JvmAnalyzerConfig::default();
@@ -521,12 +528,12 @@ fn revision_worktree_requests_have_fresh_certifications() {
         fs::write(root.join("pom.xml"), manifest).unwrap();
         let image = RevisionImage::materialize(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Worktree,
             None,
             &[],
             None,
             None,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
         let authority = JvmSelectionAuthority {
@@ -603,12 +610,12 @@ fn revision_worktree_dependency_selection_refuses_inventory_drift() {
         }
         let image = RevisionImage::materialize(
             &repo,
-            ImageCheckout::of_root(&repo),
             Snapshot::Worktree,
             None,
             &[],
             None,
             None,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
         let config = brokk_bifrost_core::analyzer::config::JvmAnalyzerConfig::default();
@@ -671,12 +678,12 @@ fn revision_dependency_selection_requires_complete_inventory() {
     for snapshot in [Snapshot::Commit(commit)] {
         let whole = RevisionImage::materialize(
             &repo,
-            ImageCheckout::of_root(&repo),
             snapshot,
             None,
             &[],
             None,
             None,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
         let subset =
@@ -723,12 +730,12 @@ fn revision_dependency_selection_requires_complete_inventory() {
         for (commit, complete) in [(irrelevant, true), (relevant, false)] {
             let image = RevisionImage::materialize(
                 &repo,
-                ImageCheckout::of_root(&repo),
                 Snapshot::Commit(commit),
                 None,
                 &[],
                 None,
                 None,
+                &brokk_bifrost_core::cancellation::CancellationToken::default(),
             )
             .unwrap();
             let config = brokk_bifrost_core::analyzer::config::JvmAnalyzerConfig::default();

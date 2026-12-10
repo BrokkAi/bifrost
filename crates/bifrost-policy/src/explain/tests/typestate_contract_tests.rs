@@ -56,7 +56,9 @@ impl crate::evaluator::TypestatePolicyEvaluator for TruncatedProtocolAdapter {
         _policy: &LoadedPolicy,
         _spec: &crate::resolved::ResolvedTypestatePolicySpec,
         _context: &PolicyEvaluationContext<'_>,
-        _subject_scope: brokk_bifrost_rql::structural::search::CodeQueryExecutionScope<'_>,
+        _subject_scope: brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope<
+            '_,
+        >,
         _budget: &PolicyBudget,
     ) -> Result<
         crate::projection::TypestateCompilationHashes,

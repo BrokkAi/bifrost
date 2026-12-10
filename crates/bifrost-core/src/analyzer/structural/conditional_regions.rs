@@ -70,7 +70,28 @@ pub struct ConditionalRegions {
 
 impl ConditionalRegions {
     pub fn new(regions: Vec<ConditionalRegion>, source: &str) -> Self {
-        let mut events = Vec::with_capacity(regions.len() * 2);
+        struct Unbounded;
+        impl super::admission::StructuralAdmission for Unbounded {
+            fn reserve(
+                &mut self,
+                _: usize,
+            ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+                Ok(())
+            }
+            fn release(&mut self, _: usize) {}
+        }
+        Self::try_new(regions, source, &mut Unbounded).expect("unbounded conditional regions")
+    }
+
+    /// Build the interval projection while admitting each event and result backing.
+    pub fn try_new(
+        regions: impl IntoIterator<Item = ConditionalRegion>,
+        source: &str,
+        admission: &mut dyn super::admission::StructuralAdmission,
+    ) -> Result<Self, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        use super::admission::{AdmissionFrame, try_push, vec_bytes};
+        let mut frame = AdmissionFrame::new(admission);
+        let mut events = Vec::new();
         for region in regions {
             assert!(region.range.start <= region.range.end && region.range.end <= source.len());
             let counts = [
@@ -78,14 +99,18 @@ impl ConditionalRegions {
                 i32::from(region.activation == Activation::Uncertain),
                 i32::from(region.omitted),
             ];
-            events.push((region.range.start, counts));
-            events.push((region.range.end, counts.map(|count| -count)));
+            try_push(&mut events, (region.range.start, counts), &mut frame)?;
+            try_push(
+                &mut events,
+                (region.range.end, counts.map(|count| -count)),
+                &mut frame,
+            )?;
         }
         events.sort_unstable_by_key(|event| event.0);
         let mut result = Self::default();
         let mut counts = [0; 3];
         let mut start = 0;
-        for (end, delta) in events {
+        for &(end, delta) in &events {
             if start < end {
                 let activation = if counts[0] > 0 {
                     Activation::DecidedInactive
@@ -94,19 +119,25 @@ impl ConditionalRegions {
                 } else {
                     Activation::CertainActive
                 };
-                result.regions.push(ConditionalRegion {
-                    range: start..end,
-                    activation,
-                    omitted: counts[2] > 0,
-                });
+                try_push(
+                    &mut result.regions,
+                    ConditionalRegion {
+                        range: start..end,
+                        activation,
+                        omitted: counts[2] > 0,
+                    },
+                    &mut frame,
+                )?;
                 if activation == Activation::Uncertain && counts[2] > 0 {
                     let text = &source[start..end];
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
                         let offset = text.len() - text.trim_start().len();
-                        result
-                            .omitted_text
-                            .push(start + offset..start + offset + trimmed.len());
+                        try_push(
+                            &mut result.omitted_text,
+                            start + offset..start + offset + trimmed.len(),
+                            &mut frame,
+                        )?;
                     }
                 }
             }
@@ -115,7 +146,11 @@ impl ConditionalRegions {
             }
             start = end;
         }
-        result
+        let event_bytes = vec_bytes::<(usize, [i32; 3])>(events.capacity())?;
+        drop(events);
+        frame.release(event_bytes);
+        frame.finish();
+        Ok(result)
     }
 
     pub fn activation_at(&self, byte: usize) -> Activation {
@@ -147,5 +182,88 @@ impl ConditionalRegions {
         self.omitted_text
             .get(index)
             .is_some_and(|text| text.start < range.end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::structural::admission::{StructuralAdmission, vec_bytes};
+    use crate::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+
+    struct Budget {
+        live: usize,
+        peak: usize,
+        limit: usize,
+    }
+    impl StructuralAdmission for Budget {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.limit.saturating_sub(self.live) {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.limit,
+                });
+            }
+            self.live += bytes;
+            self.peak = self.peak.max(self.live);
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+
+    #[test]
+    fn projection_refusal_releases_all_scratch_and_preserves_overlaps() {
+        let source = "abcdefghijklmnop";
+        let input = [
+            ConditionalRegion {
+                range: 0..12,
+                activation: Activation::Uncertain,
+                omitted: true,
+            },
+            ConditionalRegion {
+                range: 4..8,
+                activation: Activation::DecidedInactive,
+                omitted: true,
+            },
+            ConditionalRegion {
+                range: 8..16,
+                activation: Activation::CertainActive,
+                omitted: false,
+            },
+        ];
+        let mut budget = Budget {
+            live: 0,
+            peak: 0,
+            limit: usize::MAX,
+        };
+        let result =
+            ConditionalRegions::try_new(input.iter().cloned(), source, &mut budget).unwrap();
+        assert_eq!(result.activation_at(2), Activation::Uncertain);
+        assert_eq!(result.activation_at(6), Activation::DecidedInactive);
+        assert_eq!(result.activation_at(10), Activation::Uncertain);
+        assert_eq!(result.activation_at(14), Activation::CertainActive);
+        assert!(result.has_uncertain_omission(0..4));
+        let retained = vec_bytes::<ConditionalRegion>(result.regions.capacity()).unwrap()
+            + vec_bytes::<Range<usize>>(result.omitted_text.capacity()).unwrap();
+        let peak = budget.peak;
+        assert_eq!(budget.live, retained);
+        drop(result);
+        budget.release(retained);
+        for limit in 0..peak {
+            let mut refused = Budget {
+                live: 0,
+                peak: 0,
+                limit,
+            };
+            assert!(
+                ConditionalRegions::try_new(input.iter().cloned(), source, &mut refused).is_err(),
+                "limit {limit}"
+            );
+            assert_eq!(refused.live, 0, "limit {limit}");
+        }
     }
 }

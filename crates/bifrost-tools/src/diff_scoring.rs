@@ -307,19 +307,14 @@ pub(crate) fn retained_endpoint_identity_is_current(
             .configuration_external_inputs_unchanged())
 }
 
-#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 fn target_epochs(endpoint: &EndpointAnalysis) -> Result<HashMap<String, i64>, String> {
     let store = endpoint
         .workspace()
         .store()
         .expect("immutable target has a persisted store");
-    let read = || -> Result<_, brokk_bifrost_analysis::analyzer::store::StoreError> {
-        let connection = store.read_conn()?;
-        let mut statement = connection.prepare("SELECT lang, generation FROM analysis_epochs")?;
-        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
-    };
-    read().map_err(|error| format!("Failed to validate cached target generations: {error}"))
+    store
+        .analysis_epochs()
+        .map_err(|error| format!("Failed to validate cached target generations: {error}"))
 }
 
 impl DiffScoringSession {
@@ -475,6 +470,7 @@ impl DiffScoringSession {
         )?;
         assert!(!prepared.target.is_immutable());
         let analyzed = analyze_prepared_diff_with_endpoints(&prepared, true)?;
+        crate::result_incomplete::ensure_resolution_allowing_cancellation(analyzer, cancellation)?;
         Ok(score_analyzed_diff(
             analyzed,
             workspace.analyzer(),
@@ -500,15 +496,11 @@ impl DiffScoringSession {
 
 /// Whether the host's live workspace can answer a question about the disk
 /// worktree. Worktree endpoints select disk bytes over the complete project;
-/// partial analyzers and unsaved editor buffers cannot answer that.
+/// partial analyzers cannot answer that.
 pub(crate) fn workspace_serves_disk_worktree(workspace: &WorkspaceAnalyzer) -> bool {
     let analyzer = workspace.analyzer();
     let project = analyzer.project();
-    project.coverage().subset().is_none()
-        && analyzer.languages() == project.analyzer_languages()
-        && !project
-            .overlay_content()
-            .is_some_and(|overlay| !overlay.entries().is_empty())
+    project.coverage().subset().is_none() && analyzer.languages() == project.analyzer_languages()
 }
 
 impl ScoreDiffParams {
@@ -539,6 +531,7 @@ fn score_analyzed_diff(
         &analyzed.result.file_changes,
         &analyzed.result.patch_symbols,
         whole_target,
+        cancellation,
     );
     let references = resolve_reference_sites(
         &analyzed.result.patch_symbols,
@@ -553,6 +546,7 @@ fn score_analyzed_diff(
     let excluded = excluded_files(&analyzed.result.file_changes);
 
     let mut incomplete = analyzed.result.incomplete.clone();
+    incomplete.extend(call_analysis_incomplete(&analyzed.result.call_analysis));
     incomplete.extend(crate::result_incomplete::query_read_incomplete(&scope));
     if cancellation.is_cancelled()
         && !incomplete.iter().any(|entry| {
@@ -572,12 +566,45 @@ fn score_analyzed_diff(
     }
 }
 
+/// Changed-file call deltas stay best-effort against an incomplete call graph:
+/// an edge absent from that side may be missing rather than gone. The call
+/// weights and unattributed edges summed from them therefore carry the
+/// graph's incompleteness, as `analyze_diff` reports it in `call_analysis`.
+pub(crate) fn call_analysis_incomplete(
+    analysis: &crate::diff_analysis::DiffCallAnalysis,
+) -> Option<crate::result_incomplete::ToolResultIncomplete> {
+    use crate::diff_analysis::{DiffCallEndpoint, DiffCallStatus};
+    use crate::result_incomplete::{ToolResultIncomplete, ToolResultIncompleteReason};
+    fn codes(endpoint: &Option<DiffCallEndpoint>) -> Vec<&str> {
+        endpoint
+            .iter()
+            .flat_map(|endpoint| endpoint.incomplete_reasons.iter())
+            .map(|reason| reason.code.as_str())
+            .collect()
+    }
+    match analysis.status {
+        DiffCallStatus::Complete => None,
+        DiffCallStatus::Omitted => {
+            unreachable!("score_diff always requests changed-file call facts")
+        }
+        DiffCallStatus::Incomplete => Some(ToolResultIncomplete {
+            reason: ToolResultIncompleteReason::SemanticEvidenceIncomplete,
+            detail: Some(format!(
+                "call graph incomplete, so call-edge deltas are best-effort (base reasons: {:?}; target reasons: {:?})",
+                codes(&analysis.base),
+                codes(&analysis.target),
+            )),
+        }),
+    }
+}
+
 // ---------------------------------------------------------------- geometry
 
 fn geometry_features(
     file_changes: &[FileChange],
     patch_symbols: &PatchSymbols,
     target: &dyn IAnalyzer,
+    cancellation: &CancellationToken,
 ) -> GeometryFeatures {
     let measured = MeasuredFiles::of(file_changes);
     let (mean_directory_distance, max_directory_distance) = measured.dispersion();
@@ -591,7 +618,11 @@ fn geometry_features(
         production_files_changed: measured.paths.len(),
         test_files_changed: file_changes.iter().filter(|change| change.is_test).count(),
         directories_changed: measured.directories.iter().collect::<BTreeSet<_>>().len(),
-        edit_clusters: measured.edit_clusters(target),
+        edit_clusters: if cancellation.is_cancelled() {
+            measured.paths.len()
+        } else {
+            measured.edit_clusters(target)
+        },
         mean_directory_distance,
         max_directory_distance,
         insertions: file_changes.iter().map(|change| change.insertions).sum(),
@@ -737,7 +768,7 @@ impl MeasuredFiles {
             .collect();
         let mut edges = Vec::new();
         for (index, path) in self.paths.iter().enumerate() {
-            for import in resolved_imports_of(target, target.project().root(), Path::new(path)) {
+            for import in resolved_imports_of(target, Path::new(path)) {
                 match import {
                     ImportExpansionTarget::File(file) => {
                         if let Some(other) = index_by_path.get(path_string(&file).as_str())
@@ -878,10 +909,8 @@ fn coordination_features(
 ///
 /// A patch symbol is a serialized description, not a handle, so the declaration
 /// has to be recovered before the analyzer can be asked anything about it. The
-/// symbol's own line span is what recovers it: `enclosing_code_unit_for_lines`
-/// is the indexed innermost-declaration lookup every other consumer of a line
-/// position uses, so this asks the same question the same way instead of
-/// reading and re-ranging every declaration of every touched file.
+/// serialized symbol provides an FQN and line span, which select a unique
+/// matching declaration when possible.
 fn dispatch_extensible_edited_symbols(analyzed: &AnalyzedDiff) -> usize {
     let analyzer = analyzed.target.analyzer();
     analyzed
@@ -896,13 +925,19 @@ fn dispatch_extensible_edited_symbols(analyzed: &AnalyzedDiff) -> usize {
             else {
                 return false;
             };
-            analyzer
-                .enclosing_code_unit_for_lines(&file, pair.after.start_line, pair.after.end_line)
-                .is_some_and(|unit| {
-                    analyzer.signature_metadata(&unit).iter().any(|metadata| {
-                        metadata.dispatch_extensibility() == Some(DispatchExtensibility::Open)
-                    })
+            crate::diff_analysis::declaration_by_fqn_and_lines(
+                analyzer,
+                &file,
+                &pair.after.fqn,
+                &pair.after.signature,
+                pair.after.start_line,
+                pair.after.end_line,
+            )
+            .is_some_and(|unit| {
+                analyzer.signature_metadata(&unit).iter().any(|metadata| {
+                    metadata.dispatch_extensibility() == Some(DispatchExtensibility::Open)
                 })
+            })
         })
         .count()
 }
@@ -1496,6 +1531,125 @@ mod tests {
         );
     }
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "07c84cffeaef: worktree score must prepare deferred resolution"
+    )]
+    fn score_worktree_prepares_cold_java_resolution() {
+        use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
+        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        use std::sync::Arc;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("Value.java"),
+            "class Value { int value() { return 1; } }\n",
+        )
+        .unwrap();
+        let repo = test_repo::init_repo(root);
+        brokk_bifrost_analysis::test_support::commit_all(&repo, "base");
+        fs::write(
+            root.join("Value.java"),
+            "class Value { int value() { return 2; } }\n",
+        )
+        .unwrap();
+        let project = Arc::new(FilesystemProject::new(root).unwrap());
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+        let store = workspace.store().unwrap();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let count = || {
+            concrete.conn.execute(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM resolution_fragment_interiors",
+                    [],
+                    |row| row.get::<_, usize>(0),
+                )
+                .unwrap()
+            })
+        };
+        assert_eq!(count(), 0);
+        super::DiffScoringSession::default()
+            .score_worktree(
+                &workspace,
+                ScoreDiffParams {
+                    base: None,
+                    target: None,
+                },
+                &DiffAnalysisOptions::default(),
+                &CancellationToken::default(),
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+        assert!(count() > 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "9b551eaf8d09: cancelled worktree score must retain its incomplete result"
+    )]
+    fn score_worktree_cancelled_cold_java_stays_source_only() {
+        use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
+        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        use std::sync::Arc;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("Value.java"),
+            "class Value { int value() { return 1; } }\n",
+        )
+        .unwrap();
+        let repo = test_repo::init_repo(root);
+        brokk_bifrost_analysis::test_support::commit_all(&repo, "base");
+        fs::write(
+            root.join("Value.java"),
+            "class Value { int value() { return 2; } }\n",
+        )
+        .unwrap();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(FilesystemProject::new(root).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let concrete = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let count = || {
+            concrete.conn.execute(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM resolution_fragment_interiors",
+                    [],
+                    |row| row.get::<_, usize>(0),
+                )
+                .unwrap()
+            })
+        };
+        assert_eq!(count(), 0);
+        let token = CancellationToken::new();
+        token.cancel();
+        let score = super::DiffScoringSession::default()
+            .score_worktree(
+                &workspace,
+                ScoreDiffParams {
+                    base: None,
+                    target: None,
+                },
+                &DiffAnalysisOptions::default(),
+                &token,
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+        assert!(
+            score.incomplete.iter().any(|item| item.reason
+                == crate::result_incomplete::ToolResultIncompleteReason::Cancelled),
+            "{score:?}"
+        );
+        assert_eq!(count(), 0);
+    }
+
     const MANIFEST: &str = "[package]\nname = \"repro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 
     /// Score the range `HEAD~1..HEAD` of a repository built by `build`, which
@@ -1516,6 +1670,60 @@ mod tests {
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .expect("score_diff failed")
+    }
+
+    /// A committed TypeScript base is a path-restricted image whose source
+    /// inventory is incomplete, so the full-file graph cannot prove that
+    /// `makeThing` was not already called. The added call stays a best-effort
+    /// feature, and the score must say that it rests on an incomplete graph.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17723: score_diff summed call-edge deltas from an incomplete call graph without reporting incompleteness"
+    )]
+    fn call_weights_from_an_incomplete_call_graph_are_reported_incomplete() {
+        let score = score_two_commits(|root, repo| {
+            write(root, "package.json", "{\"name\": \"repro\"}\n");
+            write(
+                root,
+                "pkgb/other.ts",
+                "export function makeThing(x: number): number { return x; }\n",
+            );
+            write(
+                root,
+                "a.ts",
+                "function helper(): number { return 1; }\n\
+                 export function caller(): number { return helper(); }\n",
+            );
+            test_repo::commit_all(repo, "base");
+            write(
+                root,
+                "a.ts",
+                "import { makeThing } from './pkgb/other';\n\n\
+                 function helper(): number { return 1; }\n\
+                 export function caller(): number { return helper() + makeThing(2); }\n",
+            );
+            test_repo::commit_all(repo, "target");
+        });
+        assert_eq!(
+            score.coordination.added_call_weight, 1,
+            "the best-effort added call is kept: {:?}",
+            score.coordination
+        );
+        let gaps: Vec<_> = score
+            .incomplete
+            .iter()
+            .filter(|entry| {
+                entry.detail.as_deref().is_some_and(|detail| {
+                    detail.starts_with("call graph incomplete")
+                        && detail.contains("source_inventory_incomplete")
+                })
+            })
+            .collect();
+        assert_eq!(gaps.len(), 1, "{:?}", score.incomplete);
+        assert_eq!(
+            gaps[0].reason,
+            crate::result_incomplete::ToolResultIncompleteReason::SemanticEvidenceIncomplete
+        );
     }
 
     /// Two edited production functions in the same crate, one of which a test
@@ -1970,6 +2178,104 @@ mod tests {
         });
         assert_eq!(score.geometry.production_files_changed, 2);
         assert_eq!(score.geometry.edit_clusters, 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18752: b87f3cc025c speculative same-stem sibling created a false main.ts -> lib/worker.js scoring edge (#18697 review r4)"
+    )]
+    fn typescript_import_does_not_connect_runtime_sibling() {
+        let score = score_two_commits(|root, repo| {
+            write(
+                root,
+                "client/main.ts",
+                "import { run } from '../lib/worker.ts';\nexport const x = run();\n",
+            );
+            write(
+                root,
+                "lib/worker.ts",
+                "export function run() { return 1; }\n",
+            );
+            write(
+                root,
+                "lib/worker.js",
+                "export function other() { return 1; }\n",
+            );
+            test_repo::commit_all(repo, "base");
+            write(
+                root,
+                "client/main.ts",
+                "import { run } from '../lib/worker.ts';\nexport const x = run() + 1;\n",
+            );
+            write(
+                root,
+                "lib/worker.js",
+                "export function other() { return 2; }\n",
+            );
+            test_repo::commit_all(repo, "target");
+        });
+        assert_eq!(score.geometry.production_files_changed, 2);
+        assert_eq!(score.geometry.edit_clusters, 2, "{:?}", score.geometry);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18752: c3a16e9f68e missed a scoring edge from JavaScript to TypeScript"
+    )]
+    fn javascript_import_connects_typescript_target() {
+        let score = score_two_commits(|root, repo| {
+            write(
+                root,
+                "client/main.js",
+                "import { run } from '../lib/worker.ts';\nexport const x = run();\n",
+            );
+            write(
+                root,
+                "lib/worker.ts",
+                "export function run() { return 1; }\n",
+            );
+            test_repo::commit_all(repo, "base");
+            write(
+                root,
+                "client/main.js",
+                "import { run } from '../lib/worker.ts';\nexport const x = run() + 1;\n",
+            );
+            write(
+                root,
+                "lib/worker.ts",
+                "export function run() { return 2; }\n",
+            );
+            test_repo::commit_all(repo, "target");
+        });
+        assert_eq!(score.geometry.production_files_changed, 2);
+        assert_eq!(score.geometry.edit_clusters, 1, "{:?}", score.geometry);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18752: 60eb8120787 lost the scoring edge for a CommonJS package"
+    )]
+    fn unresolved_commonjs_package_connects_changed_member() {
+        let score = score_two_commits(|root, repo| {
+            write(
+                root,
+                "client/main.js",
+                "const value = require('../pkg');\nexport const x = value;\n",
+            );
+            write(root, "pkg/package.json", "{\"main\":\"entry.cjs\"}\n");
+            write(root, "pkg/entry.cjs", "module.exports = 1;\n");
+            write(root, "pkg/index.js", "module.exports = 'fallback';\n");
+            test_repo::commit_all(repo, "base");
+            write(
+                root,
+                "client/main.js",
+                "const value = require('../pkg');\nexport const x = value + 1;\n",
+            );
+            write(root, "pkg/entry.cjs", "module.exports = 2;\n");
+            test_repo::commit_all(repo, "target");
+        });
+        assert_eq!(score.geometry.production_files_changed, 2);
+        assert_eq!(score.geometry.edit_clusters, 1, "{:?}", score.geometry);
     }
 
     #[test]

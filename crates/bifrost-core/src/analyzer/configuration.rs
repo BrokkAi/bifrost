@@ -7,6 +7,142 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+/// Store-scoped observations of failed selected-configuration reads.
+#[derive(Clone, Debug, Default)]
+pub struct SelectedFailureCounter(Arc<AtomicU64>);
+
+impl SelectedFailureCounter {
+    pub fn bump(&self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn begin(&self) -> SelectedFailureSnapshot<'_> {
+        SelectedFailureSnapshot {
+            counter: self,
+            start: self.current(),
+        }
+    }
+
+    pub fn current(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// A fill may be retained only if no selected read failed since it began.
+pub struct SelectedFailureSnapshot<'a> {
+    counter: &'a SelectedFailureCounter,
+    start: u64,
+}
+
+impl SelectedFailureSnapshot<'_> {
+    pub fn clean(&self) -> bool {
+        self.start == self.counter.0.load(Ordering::Acquire)
+    }
+}
+
+thread_local! {
+    static SELECTED_FILLS: std::cell::RefCell<Vec<std::rc::Rc<std::cell::RefCell<Option<super::store_error::StoreError>>>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A fill is bound to the thread running its build. A value crossing a memo
+/// boundary carries its observation and every reader replays it, including when
+/// a nested build runs on a pool thread. QueryCacheFill cannot serve here: these
+/// builds can run without a query context or an IAnalyzer.
+pub struct SelectedConfigurationFill<'a> {
+    snapshot: Option<SelectedFailureSnapshot<'a>>,
+    frame: std::rc::Rc<std::cell::RefCell<Option<super::store_error::StoreError>>>,
+    thread: std::thread::ThreadId,
+}
+
+impl<'a> SelectedConfigurationFill<'a> {
+    pub fn begin(counter: Option<&'a SelectedFailureCounter>) -> Self {
+        let frame = std::rc::Rc::new(std::cell::RefCell::new(None));
+        SELECTED_FILLS.with(|frames| frames.borrow_mut().push(frame.clone()));
+        Self {
+            snapshot: counter.map(SelectedFailureCounter::begin),
+            frame,
+            thread: std::thread::current().id(),
+        }
+    }
+
+    /// Replay bumps the counter so fills that started after the original failure
+    /// still refuse retention when they consume its shared value on any thread.
+    pub fn replay(project: &dyn super::project::Project, error: super::store_error::StoreError) {
+        if let Some(counter) = project.selected_failure_counter() {
+            counter.bump();
+        }
+        project.replay_selected_store_failure(error);
+    }
+
+    /// Start a counter-only fill whose work may run on other threads.
+    pub fn begin_parallel(
+        counter: Option<&'a SelectedFailureCounter>,
+    ) -> SelectedConfigurationParallelFill<'a> {
+        SelectedConfigurationParallelFill {
+            snapshot: counter.map(SelectedFailureCounter::begin),
+        }
+    }
+
+    pub fn finish(self) -> (bool, Option<super::store_error::StoreError>) {
+        let observed = self.frame.borrow().clone();
+        let retain = observed.is_none()
+            && self
+                .snapshot
+                .as_ref()
+                .is_none_or(SelectedFailureSnapshot::clean);
+        (retain, observed)
+    }
+}
+
+/// Counter-only retention guard for a fill that dispatches work across threads.
+pub struct SelectedConfigurationParallelFill<'a> {
+    snapshot: Option<SelectedFailureSnapshot<'a>>,
+}
+
+impl SelectedConfigurationParallelFill<'_> {
+    pub fn finish(self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_none_or(SelectedFailureSnapshot::clean)
+    }
+}
+
+impl Drop for SelectedConfigurationFill<'_> {
+    fn drop(&mut self) {
+        debug_assert_eq!(self.thread, std::thread::current().id());
+        SELECTED_FILLS.with(|frames| {
+            let frame = frames
+                .borrow_mut()
+                .pop()
+                .expect("selected fill stack underflow");
+            assert!(
+                std::rc::Rc::ptr_eq(&frame, &self.frame),
+                "selected fills must finish in order"
+            );
+        });
+    }
+}
+
+/// Record the failure in every enclosing fill on this thread.
+pub fn observe_selected_store_failure(error: &super::store_error::StoreError) {
+    SELECTED_FILLS.with(|frames| {
+        for frame in frames.borrow().iter() {
+            let mut slot = frame.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(error.clone());
+            }
+        }
+    });
+}
 
 /// The canonical registry of structured configuration formats.
 ///
@@ -93,6 +229,87 @@ pub fn classify_configuration_path(path: &Path) -> ConfigurationPathClassificati
     match ConfigurationFormat::from_discovery_extension(extension) {
         Some(format) => ConfigurationPathClassification::Supported(format),
         None => ConfigurationPathClassification::Unsupported,
+    }
+}
+
+/// JSON syntax accepted for a configuration path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonDialect {
+    Strict,
+    Jsonc,
+}
+
+pub fn classify_json_dialect(path: &Path) -> JsonDialect {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return JsonDialect::Strict;
+    };
+    let config_name = ["tsconfig", "jsconfig"].iter().any(|prefix| {
+        name == format!("{prefix}.json")
+            || name
+                .strip_prefix(&format!("{prefix}."))
+                .and_then(|rest| rest.strip_suffix(".json"))
+                .is_some_and(|middle| !middle.is_empty())
+    });
+    // VS Code documents these as JSON with comments. Other files in `.vscode`
+    // keep the syntax of the tool that reads them.
+    let vscode = [
+        "settings.json",
+        "launch.json",
+        "tasks.json",
+        "extensions.json",
+    ]
+    .contains(&name)
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|parent| parent == ".vscode");
+    if config_name || vscode {
+        JsonDialect::Jsonc
+    } else {
+        JsonDialect::Strict
+    }
+}
+
+#[cfg(test)]
+mod json_dialect_tests {
+    use super::*;
+
+    #[test]
+    fn configuration_json_dialect_paths() {
+        for (path, expected) in [
+            ("tsconfig.json", JsonDialect::Jsonc),
+            ("jsconfig.json", JsonDialect::Jsonc),
+            ("tsconfig.base.json", JsonDialect::Jsonc),
+            ("jsconfig.app.json", JsonDialect::Jsonc),
+            (".vscode/settings.json", JsonDialect::Jsonc),
+            ("tsconfig..json", JsonDialect::Strict),
+            ("tsconfigx.json", JsonDialect::Strict),
+            ("tsconfig.json.bak", JsonDialect::Strict),
+            ("Tsconfig.json", JsonDialect::Strict),
+            ("settings.json", JsonDialect::Strict),
+            ("x/.vscode/nested/settings.json", JsonDialect::Strict),
+            ("package.json", JsonDialect::Strict),
+            ("devcontainer.json", JsonDialect::Strict),
+            (".eslintrc.json", JsonDialect::Strict),
+            ("deno.json", JsonDialect::Strict),
+            ("tsconfig.jsonc", JsonDialect::Strict),
+            (".vscode/settings.JSON", JsonDialect::Strict),
+            (".vscode/launch.json", JsonDialect::Jsonc),
+            (".vscode/tasks.json", JsonDialect::Jsonc),
+            (".vscode/extensions.json", JsonDialect::Jsonc),
+            (".vscode/package.json", JsonDialect::Strict),
+            (".vscode/other.json", JsonDialect::Strict),
+            (".vscode/settings.template.json", JsonDialect::Strict),
+        ] {
+            assert_eq!(classify_json_dialect(Path::new(path)), expected, "{path}");
+        }
+        // A backslash is an ordinary file-name character on Unix, not a
+        // separator, so this final component is not `tsconfig.json`.
+        #[cfg(unix)]
+        assert_eq!(
+            classify_json_dialect(Path::new("notes\\tsconfig.json")),
+            JsonDialect::Strict
+        );
     }
 }
 
@@ -304,6 +521,9 @@ impl ConfigurationStableId {
                         ConfigurationMemberRole::TableEntry => "table-entry",
                         ConfigurationMemberRole::Property => "property",
                         ConfigurationMemberRole::XmlAttribute => "xml-attribute",
+                        ConfigurationMemberRole::XmlNamespaceDeclaration => {
+                            "xml-namespace-declaration"
+                        }
                         ConfigurationMemberRole::XmlElement => "xml-element",
                     };
                     role_label.as_bytes()
@@ -357,6 +577,7 @@ pub enum ConfigurationMemberRole {
     TableEntry,
     Property,
     XmlAttribute,
+    XmlNamespaceDeclaration,
     XmlElement,
 }
 
@@ -1581,6 +1802,37 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    #[hardwon("#18442: unrelated selected failure must not taint a clean fill")]
+    fn selected_fill_counter_only_refuses_retention() {
+        let counter = super::SelectedFailureCounter::default();
+        let fill = super::SelectedConfigurationFill::begin(Some(&counter));
+        counter.bump();
+        let (retain, observed) = fill.finish();
+        assert!(!retain);
+        assert!(observed.is_none());
+    }
+
+    #[test]
+    #[hardwon("#18442: nested pool fill must replay its failure to the outer fill")]
+    fn selected_fill_pool_replays_to_outer() {
+        let counter = super::SelectedFailureCounter::default();
+        let fill = super::SelectedConfigurationFill::begin(Some(&counter));
+        let memo = crate::analyzer::pool_memo::PoolSafeMemo::new();
+        let result = memo.get_or_build_on_dedicated_pool(|| {
+            let inner = super::SelectedConfigurationFill::begin(Some(&counter));
+            let error = crate::analyzer::store_error::StoreError::new("selected bytes missing");
+            super::observe_selected_store_failure(&error);
+            let (retain, observed) = inner.finish();
+            assert!(!retain);
+            observed
+        });
+        super::observe_selected_store_failure(result.as_ref().as_ref().unwrap());
+        let (retain, observed) = fill.finish();
+        assert!(!retain);
+        assert_eq!(observed, *result);
+    }
 
     fn range(start: usize, end: usize) -> ConfigurationSourceRange {
         ConfigurationSourceRange::new(start, end).expect("valid range")

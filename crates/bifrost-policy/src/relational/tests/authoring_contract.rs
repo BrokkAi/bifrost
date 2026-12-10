@@ -50,7 +50,8 @@ fn unknown_columns_report_only_the_addressed_binding_fields() {
                 "argument_index",
                 "name",
                 "literal_value",
-                "spread"
+                "spread",
+                "site.value"
             ]
             .into_iter()
             .map(str::to_string)

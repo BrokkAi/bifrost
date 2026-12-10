@@ -549,7 +549,7 @@ pub(crate) mod tests {
             budget: None,
             dispatch: Default::default(),
             discharge: brokk_bifrost_analysis::analyzer::semantic::ir::SemanticGapDischarge::None,
-            detail,
+            detail: detail.into(),
             source,
             evidence,
         }];

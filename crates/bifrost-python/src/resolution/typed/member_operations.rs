@@ -15,6 +15,29 @@ fn named_form(node: Node<'_>, source: &str) -> Option<PythonMemberForm> {
         "getattr" => Some(PythonMemberForm::Getattr),
         "setattr" => Some(PythonMemberForm::Setattr),
         "delattr" => Some(PythonMemberForm::Delattr),
+        "__setattr__" | "__delattr__"
+            if node.kind() == "attribute"
+                && node.child_by_field_name("object").is_some_and(|object| {
+                    (object.kind() == "identifier"
+                        && object.utf8_text(source.as_bytes()) == Ok("type"))
+                        || (object.kind() == "attribute"
+                            && object.child_by_field_name("attribute").is_some_and(|name| {
+                                name.utf8_text(source.as_bytes()) == Ok("type")
+                            })
+                            && object
+                                .child_by_field_name("object")
+                                .is_some_and(|receiver| {
+                                    receiver.kind() == "identifier"
+                                        && receiver.utf8_text(source.as_bytes()) == Ok("builtins")
+                                }))
+                }) =>
+        {
+            if name.utf8_text(source.as_bytes()) == Ok("__setattr__") {
+                Some(PythonMemberForm::Setattr)
+            } else {
+                Some(PythonMemberForm::Delattr)
+            }
+        }
         "patch" => Some(PythonMemberForm::PatchPath),
         "object"
             if node.kind() == "attribute"
@@ -241,14 +264,8 @@ pub(super) fn produce(
     t: &mut Typed<'_, '_, '_, '_>,
     nodes: &[Node<'_>],
     events: &HashMap<usize, u32>,
+    hazards: &crate::source_facts::PythonDynamicHazards,
 ) {
-    let mut root = *nodes.first().expect("parsed Python file contains a root");
-    while let Some(parent) = root.parent() {
-        root = parent;
-    }
-    let hazards =
-        crate::source_facts::PythonDynamicHazards::collect_bounded(root, t.p.source, || true)
-            .expect("unbounded hazard collection completes");
     let mut parents: Vec<_> = t.p.facts.scopes.iter().map(|scope| scope.parent).collect();
     for continuation in &t.p.facts.scope_continuations {
         parents[continuation.scope.index()] = continuation.parent;
@@ -386,7 +403,7 @@ pub(super) fn produce(
         if python_node_is_in_annotation(node) {
             continue;
         }
-        if crate::source_facts::python_module_dynamic_write_candidate(node, t.p.source, &hazards) {
+        if crate::source_facts::python_module_dynamic_write_candidate(node, t.p.source, hazards) {
             let site = t.p.site(
                 node,
                 t.scopes[&node.id()],
@@ -626,26 +643,24 @@ pub(super) fn produce(
                     namespace: ResolutionNamespace::Value,
                     qualifier: None,
                 });
-                t.p.facts.root_references.push(ResolutionRootReferenceFact {
-                    reference,
-                    root_scope: ResolutionScopeId::new(0),
-                    anchor: ResolutionRootImportAnchor::Absolute,
-                    prefix_reference: None,
-                    owner_continued: false,
-                });
-                for (position, part) in parts.into_iter().enumerate() {
-                    let name =
+                let route = parts
+                    .into_iter()
+                    .map(|part| {
                         t.p.facts
                             .intern_name(&mut t.p.names, part)
-                            .expect("non-empty Python member path segment");
-                    t.p.facts
-                        .root_reference_segments
-                        .push(ResolutionRootReferenceSegmentFact {
-                            reference,
-                            position: dense_ordinal(position, "Python patch target route"),
-                            name,
-                        });
-                }
+                            .expect("non-empty Python member path segment")
+                    })
+                    .collect::<Vec<_>>();
+                t.p.facts.push_root_reference(
+                    ResolutionRootReferenceFact {
+                        reference,
+                        root_scope: ResolutionScopeId::new(0),
+                        anchor: ResolutionRootImportAnchor::Absolute,
+                        prefix_reference: None,
+                        owner_continued: false,
+                    },
+                    route,
+                );
                 receiver_reference = Some(reference);
             }
             // Literal member observations use the operation's existing receiver

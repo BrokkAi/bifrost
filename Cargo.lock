@@ -171,7 +171,7 @@ checksum = "36f64beae40a84da1b4b26ff2761a5b895c12adc41dc25aaee1c4f2bbfe97a6e"
 
 [[package]]
 name = "brokk-bifrost"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "bincode",
  "brokk-bifrost-analysis",
@@ -180,31 +180,35 @@ dependencies = [
  "brokk-bifrost-csharp",
  "brokk-bifrost-csharp-analysis",
  "brokk-bifrost-flow",
+ "brokk-bifrost-flow-api",
  "brokk-bifrost-go-analysis",
  "brokk-bifrost-js-ts",
  "brokk-bifrost-js-ts-analysis",
  "brokk-bifrost-jvm",
  "brokk-bifrost-jvm-analysis",
+ "brokk-bifrost-language-registry",
  "brokk-bifrost-mcp",
  "brokk-bifrost-php-analysis",
  "brokk-bifrost-policy",
  "brokk-bifrost-python-analysis",
+ "brokk-bifrost-resolution",
  "brokk-bifrost-rql",
  "brokk-bifrost-ruby-analysis",
  "brokk-bifrost-runtime",
  "brokk-bifrost-rust",
  "brokk-bifrost-rust-analysis",
  "brokk-bifrost-semantic-packs",
+ "brokk-bifrost-store",
  "brokk-bifrost-test-macros",
  "brokk-bifrost-tools",
  "brokk-tree-sitter-cpp",
  "chrono",
- "csv",
  "filetime",
  "flate2",
  "git2",
  "jsonschema",
  "libc",
+ "libgit2-sys",
  "nu-ansi-term",
  "pretty_assertions",
  "proc-macro2",
@@ -213,6 +217,7 @@ dependencies = [
  "rayon",
  "reedline",
  "regex",
+ "ring",
  "rusqlite",
  "rustdoc-types 0.54.0",
  "rustdoc-types 0.56.0",
@@ -227,6 +232,7 @@ dependencies = [
  "tempfile",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
+ "tokio",
  "toml",
  "tree-sitter",
  "tree-sitter-python",
@@ -238,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-analysis"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "arc-swap",
  "brokk-bifrost-core",
@@ -249,9 +255,12 @@ dependencies = [
  "brokk-bifrost-jvm",
  "brokk-bifrost-php",
  "brokk-bifrost-python",
+ "brokk-bifrost-resolution",
+ "brokk-bifrost-resolution-api",
  "brokk-bifrost-ruby",
  "brokk-bifrost-rust",
  "brokk-bifrost-semantic",
+ "brokk-bifrost-semantic-model",
  "brokk-bifrost-store",
  "brokk-bifrost-store-api",
  "brokk-bifrost-test-macros",
@@ -271,7 +280,9 @@ dependencies = [
  "jsonschema",
  "libc",
  "moka",
+ "proc-macro2",
  "proptest",
+ "proptest-state-machine",
  "quick-xml",
  "rayon",
  "regex",
@@ -285,6 +296,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2",
+ "syn 2.0.118",
  "tar",
  "tempfile",
  "toml_edit",
@@ -302,11 +314,13 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-core"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "bincode",
  "brokk-bifrost-test-macros",
+ "brokk-tree-sitter-rust",
  "cap-std",
+ "crossbeam-epoch",
  "ctor",
  "filetime",
  "git2",
@@ -328,13 +342,16 @@ dependencies = [
  "smallvec",
  "tempfile",
  "tree-sitter",
+ "unicode-general-category",
+ "unicode-ident",
+ "unicode-normalization",
  "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
 [[package]]
 name = "brokk-bifrost-cpp"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -351,17 +368,16 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-cpp-analysis"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
  "brokk-bifrost-cpp",
+ "brokk-bifrost-store",
  "brokk-bifrost-test-macros",
  "brokk-tree-sitter-cpp",
  "git2",
- "moka",
  "rayon",
- "rusqlite",
  "semver",
  "serde_json",
  "tempfile",
@@ -371,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-csharp"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -384,12 +400,14 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-csharp-analysis"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
  "brokk-bifrost-csharp",
  "brokk-bifrost-semantic",
+ "brokk-bifrost-semantic-model",
+ "brokk-bifrost-store",
  "brokk-bifrost-test-macros",
  "brokk-tree-sitter-c-sharp",
  "git2",
@@ -397,7 +415,6 @@ dependencies = [
  "moka",
  "quick-xml",
  "rayon",
- "rusqlite",
  "semver",
  "serde_json",
  "sha1",
@@ -410,17 +427,47 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-flow"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
+ "brokk-bifrost-flow-api",
+ "brokk-bifrost-flow-lib",
+ "brokk-bifrost-language-registry",
+ "brokk-bifrost-test-macros",
+ "proptest",
+ "serde_json",
+ "tempfile",
+ "workspace-hack",
+]
+
+[[package]]
+name = "brokk-bifrost-flow-api"
+version = "0.16.0"
+dependencies = [
+ "brokk-bifrost-analysis",
+ "brokk-bifrost-core",
+ "brokk-bifrost-language-registry",
+ "brokk-bifrost-test-macros",
+ "schemars",
+ "serde",
+ "serde_json",
+ "workspace-hack",
+]
+
+[[package]]
+name = "brokk-bifrost-flow-lib"
+version = "0.16.0"
+dependencies = [
+ "brokk-bifrost-analysis",
+ "brokk-bifrost-core",
+ "brokk-bifrost-flow-api",
+ "brokk-bifrost-language-registry",
  "brokk-bifrost-test-macros",
  "brokk-bifrost-tools",
  "proptest",
- "semver",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tree-sitter",
  "workspace-hack",
@@ -428,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-go"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -444,15 +491,18 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-go-analysis"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
  "brokk-bifrost-go",
+ "brokk-bifrost-jvm",
+ "brokk-bifrost-resolution",
  "brokk-bifrost-semantic",
+ "brokk-bifrost-semantic-model",
+ "brokk-bifrost-store",
  "brokk-bifrost-test-macros",
  "git2",
- "moka",
  "rusqlite",
  "schemars",
  "semver",
@@ -466,14 +516,17 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-js-ts"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
  "brokk-tree-sitter-javascript",
  "brokk-tree-sitter-typescript",
+ "git2",
+ "icu_properties",
  "js-semver",
  "rayon",
+ "serde",
  "serde_json",
  "tempfile",
  "tree-sitter",
@@ -482,19 +535,18 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-js-ts-analysis"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
  "brokk-bifrost-js-ts",
  "brokk-bifrost-semantic",
+ "brokk-bifrost-semantic-model",
  "brokk-bifrost-test-macros",
  "brokk-tree-sitter-javascript",
  "brokk-tree-sitter-typescript",
  "git2",
  "glob",
- "moka",
- "rusqlite",
  "semver",
  "serde-saphyr",
  "serde_json",
@@ -508,14 +560,12 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-jvm"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
  "brokk-tree-sitter-kotlin",
  "brokk-tree-sitter-scala",
- "moka",
- "regex",
  "semver",
  "serde",
  "serde_json",
@@ -527,16 +577,19 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-jvm-analysis"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
  "brokk-bifrost-jvm",
+ "brokk-bifrost-python",
+ "brokk-bifrost-resolution",
  "brokk-bifrost-semantic",
+ "brokk-bifrost-semantic-model",
+ "brokk-bifrost-store",
  "brokk-bifrost-test-macros",
+ "cesu8",
  "git2",
- "jclassfile",
- "moka",
  "rayon",
  "rusqlite",
  "semver",
@@ -552,15 +605,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "brokk-bifrost-language-registry"
+version = "0.16.0"
+dependencies = [
+ "brokk-bifrost-analysis",
+ "brokk-bifrost-core",
+ "brokk-bifrost-cpp-analysis",
+ "brokk-bifrost-csharp-analysis",
+ "brokk-bifrost-go-analysis",
+ "brokk-bifrost-js-ts-analysis",
+ "brokk-bifrost-jvm-analysis",
+ "brokk-bifrost-php-analysis",
+ "brokk-bifrost-python-analysis",
+ "brokk-bifrost-resolution",
+ "brokk-bifrost-ruby-analysis",
+ "brokk-bifrost-rust-analysis",
+ "tempfile",
+ "workspace-hack",
+]
+
+[[package]]
 name = "brokk-bifrost-mcp"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
  "brokk-bifrost-flow",
+ "brokk-bifrost-flow-api",
+ "brokk-bifrost-flow-lib",
  "brokk-bifrost-go-analysis",
+ "brokk-bifrost-language-registry",
  "brokk-bifrost-policy",
+ "brokk-bifrost-policy-api",
  "brokk-bifrost-rql",
+ "brokk-bifrost-rql-api",
  "brokk-bifrost-runtime",
  "brokk-bifrost-test-macros",
  "brokk-bifrost-tools",
@@ -571,6 +649,7 @@ dependencies = [
  "proptest",
  "rmcp",
  "rusqlite",
+ "same-file",
  "schemars",
  "semver",
  "serde",
@@ -582,12 +661,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
  "workspace-hack",
 ]
 
 [[package]]
 name = "brokk-bifrost-php"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -595,25 +675,24 @@ dependencies = [
  "mago-allocator",
  "mago-database",
  "mago-phpdoc-syntax",
- "regex",
  "serde_json",
+ "tempfile",
  "tree-sitter",
  "workspace-hack",
 ]
 
 [[package]]
 name = "brokk-bifrost-php-analysis"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
  "brokk-bifrost-php",
  "brokk-bifrost-semantic",
+ "brokk-bifrost-semantic-model",
  "brokk-bifrost-test-macros",
  "brokk-tree-sitter-php",
  "git2",
- "moka",
- "rusqlite",
  "semver",
  "serde",
  "serde_json",
@@ -624,16 +703,21 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-policy"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
  "brokk-bifrost-cpp-analysis",
  "brokk-bifrost-flow",
+ "brokk-bifrost-flow-api",
+ "brokk-bifrost-flow-lib",
  "brokk-bifrost-js-ts-analysis",
  "brokk-bifrost-jvm-analysis",
+ "brokk-bifrost-language-registry",
+ "brokk-bifrost-policy-api",
  "brokk-bifrost-python-analysis",
  "brokk-bifrost-rql",
+ "brokk-bifrost-rql-api",
  "brokk-bifrost-rust-analysis",
  "brokk-bifrost-test-macros",
  "brokk-bifrost-tools",
@@ -654,8 +738,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "brokk-bifrost-policy-api"
+version = "0.16.0"
+dependencies = [
+ "brokk-bifrost-analysis",
+ "brokk-bifrost-core",
+ "brokk-bifrost-flow-api",
+ "brokk-bifrost-flow-lib",
+ "brokk-bifrost-language-registry",
+ "brokk-bifrost-rql-api",
+ "brokk-bifrost-test-macros",
+ "chrono",
+ "cvss",
+ "schemars",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2",
+ "workspace-hack",
+]
+
+[[package]]
 name = "brokk-bifrost-python"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -670,16 +776,18 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-python-analysis"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
  "brokk-bifrost-python",
+ "brokk-bifrost-resolution",
  "brokk-bifrost-semantic",
+ "brokk-bifrost-semantic-model",
+ "brokk-bifrost-store",
  "brokk-bifrost-test-macros",
  "configparser",
  "git2",
- "moka",
  "pep440_rs",
  "pep508_rs",
  "rusqlite",
@@ -701,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-python-ext"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost",
  "pyo3",
@@ -710,8 +818,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "brokk-bifrost-resolution"
+version = "0.16.0"
+dependencies = [
+ "brokk-bifrost-core",
+ "brokk-bifrost-go",
+ "brokk-bifrost-jvm",
+ "brokk-bifrost-python",
+ "brokk-bifrost-resolution-api",
+ "brokk-bifrost-rust",
+ "brokk-bifrost-semantic",
+ "brokk-bifrost-semantic-model",
+ "brokk-bifrost-store-api",
+ "brokk-bifrost-test-macros",
+ "brokk-tree-sitter-rust",
+ "proptest",
+ "serde_json",
+ "tempfile",
+ "tree-sitter",
+ "tree-sitter-go",
+ "tree-sitter-java",
+ "workspace-hack",
+]
+
+[[package]]
+name = "brokk-bifrost-resolution-api"
+version = "0.16.0"
+dependencies = [
+ "brokk-bifrost-core",
+ "brokk-bifrost-go",
+ "brokk-bifrost-jvm",
+ "brokk-bifrost-python",
+ "brokk-bifrost-rust",
+ "brokk-bifrost-semantic",
+ "brokk-bifrost-semantic-model",
+ "brokk-bifrost-store-api",
+ "brokk-bifrost-test-macros",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tree-sitter",
+ "url",
+ "workspace-hack",
+]
+
+[[package]]
 name = "brokk-bifrost-rql"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -720,16 +874,20 @@ dependencies = [
  "brokk-bifrost-csharp",
  "brokk-bifrost-csharp-analysis",
  "brokk-bifrost-flow",
+ "brokk-bifrost-flow-api",
+ "brokk-bifrost-flow-lib",
  "brokk-bifrost-go",
  "brokk-bifrost-go-analysis",
  "brokk-bifrost-js-ts",
  "brokk-bifrost-js-ts-analysis",
  "brokk-bifrost-jvm",
  "brokk-bifrost-jvm-analysis",
+ "brokk-bifrost-language-registry",
  "brokk-bifrost-php",
  "brokk-bifrost-php-analysis",
  "brokk-bifrost-python",
  "brokk-bifrost-python-analysis",
+ "brokk-bifrost-rql-api",
  "brokk-bifrost-ruby",
  "brokk-bifrost-ruby-analysis",
  "brokk-bifrost-rust",
@@ -737,16 +895,14 @@ dependencies = [
  "brokk-bifrost-test-macros",
  "brokk-bifrost-tools",
  "git2",
- "glob",
  "proptest",
  "regex",
- "regex-syntax",
+ "rusqlite",
  "schemars",
  "semver",
  "serde",
  "serde_json",
  "sha2",
- "strsim",
  "tempfile",
  "tree-sitter",
  "workspace-hack",
@@ -754,8 +910,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "brokk-bifrost-rql-api"
+version = "0.16.0"
+dependencies = [
+ "brokk-bifrost-analysis",
+ "brokk-bifrost-core",
+ "brokk-bifrost-flow-api",
+ "brokk-bifrost-flow-lib",
+ "brokk-bifrost-language-registry",
+ "brokk-bifrost-test-macros",
+ "glob",
+ "regex",
+ "regex-syntax",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "strsim",
+ "workspace-hack",
+]
+
+[[package]]
 name = "brokk-bifrost-ruby"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -768,17 +945,16 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-ruby-analysis"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
  "brokk-bifrost-ruby",
+ "brokk-bifrost-semantic-model",
  "brokk-bifrost-test-macros",
  "flate2",
  "git2",
- "moka",
  "rubund",
- "rusqlite",
  "semver",
  "tar",
  "tempfile",
@@ -790,14 +966,18 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-runtime"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-flow",
+ "brokk-bifrost-flow-lib",
+ "brokk-bifrost-language-registry",
  "brokk-bifrost-policy",
+ "brokk-bifrost-policy-api",
  "brokk-bifrost-rql",
+ "brokk-bifrost-rql-api",
+ "brokk-bifrost-store",
  "brokk-bifrost-test-macros",
- "brokk-bifrost-tools",
  "git2",
  "serde",
  "serde_json",
@@ -808,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-rust"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -825,17 +1005,21 @@ dependencies = [
  "toml",
  "tree-sitter",
  "unicode-normalization",
+ "url",
  "workspace-hack",
 ]
 
 [[package]]
 name = "brokk-bifrost-rust-analysis"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
+ "brokk-bifrost-resolution",
  "brokk-bifrost-rust",
  "brokk-bifrost-semantic",
+ "brokk-bifrost-semantic-model",
+ "brokk-bifrost-store",
  "brokk-bifrost-test-macros",
  "brokk-tree-sitter-rust",
  "flate2",
@@ -860,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-semantic"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-cpp",
@@ -872,9 +1056,50 @@ dependencies = [
  "brokk-bifrost-python",
  "brokk-bifrost-ruby",
  "brokk-bifrost-rust",
+ "brokk-bifrost-semantic-api",
+ "brokk-bifrost-test-macros",
+ "git2",
+ "proptest",
+ "schemars",
+ "serde",
+ "sha2",
+ "tree-sitter",
+ "workspace-hack",
+]
+
+[[package]]
+name = "brokk-bifrost-semantic-api"
+version = "0.16.0"
+dependencies = [
+ "brokk-bifrost-core",
+ "brokk-bifrost-test-macros",
+ "git2",
+ "schemars",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "workspace-hack",
+]
+
+[[package]]
+name = "brokk-bifrost-semantic-model"
+version = "0.16.0"
+dependencies = [
+ "brokk-bifrost-core",
+ "brokk-bifrost-cpp",
+ "brokk-bifrost-csharp",
+ "brokk-bifrost-go",
+ "brokk-bifrost-js-ts",
+ "brokk-bifrost-jvm",
+ "brokk-bifrost-php",
+ "brokk-bifrost-python",
+ "brokk-bifrost-ruby",
+ "brokk-bifrost-rust",
+ "brokk-bifrost-semantic-api",
+ "brokk-bifrost-store-api",
  "brokk-bifrost-test-macros",
  "flate2",
- "git2",
  "jsonschema",
  "proptest",
  "rusqlite",
@@ -887,14 +1112,14 @@ dependencies = [
  "sha2",
  "spdx",
  "tempfile",
- "tree-sitter",
  "url",
  "workspace-hack",
+ "zip",
 ]
 
 [[package]]
 name = "brokk-bifrost-semantic-packs"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-csharp-analysis",
@@ -902,14 +1127,15 @@ dependencies = [
  "brokk-bifrost-go-analysis",
  "brokk-bifrost-js-ts-analysis",
  "brokk-bifrost-jvm-analysis",
+ "brokk-bifrost-language-registry",
  "brokk-bifrost-php-analysis",
  "brokk-bifrost-policy",
  "brokk-bifrost-python-analysis",
  "brokk-bifrost-rql",
  "brokk-bifrost-ruby-analysis",
  "brokk-bifrost-rust-analysis",
+ "brokk-bifrost-store",
  "brokk-bifrost-test-macros",
- "brokk-bifrost-tools",
  "brokk-tree-sitter-rust",
  "flate2",
  "jsonschema",
@@ -929,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-store"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "bincode",
  "brokk-bifrost-core",
@@ -940,9 +1166,11 @@ dependencies = [
  "brokk-bifrost-jvm",
  "brokk-bifrost-php",
  "brokk-bifrost-python",
+ "brokk-bifrost-resolution",
  "brokk-bifrost-ruby",
  "brokk-bifrost-rust",
  "brokk-bifrost-semantic",
+ "brokk-bifrost-semantic-model",
  "brokk-bifrost-store-api",
  "brokk-bifrost-test-macros",
  "brokk-tree-sitter-c-sharp",
@@ -964,11 +1192,10 @@ dependencies = [
  "syn 2.0.118",
  "tempfile",
  "toml",
+ "tracing",
  "tree-sitter",
  "tree-sitter-go",
- "tree-sitter-java",
  "tree-sitter-python",
- "url",
  "uuid",
  "walkdir",
  "workspace-hack",
@@ -976,10 +1203,10 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-store-api"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-core",
- "brokk-bifrost-semantic",
+ "brokk-bifrost-semantic-api",
  "brokk-bifrost-test-macros",
  "git2",
  "uuid",
@@ -988,14 +1215,14 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-test-macros"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "workspace-hack",
 ]
 
 [[package]]
 name = "brokk-bifrost-tools"
-version = "0.15.5"
+version = "0.16.0"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -1009,6 +1236,7 @@ dependencies = [
  "brokk-bifrost-js-ts-analysis",
  "brokk-bifrost-jvm",
  "brokk-bifrost-jvm-analysis",
+ "brokk-bifrost-language-registry",
  "brokk-bifrost-php",
  "brokk-bifrost-php-analysis",
  "brokk-bifrost-python",
@@ -1018,6 +1246,8 @@ dependencies = [
  "brokk-bifrost-rust",
  "brokk-bifrost-rust-analysis",
  "brokk-bifrost-semantic",
+ "brokk-bifrost-semantic-model",
+ "brokk-bifrost-store",
  "brokk-bifrost-test-macros",
  "brokk-tree-sitter-cpp",
  "brokk-tree-sitter-json",
@@ -1030,6 +1260,7 @@ dependencies = [
  "proptest",
  "rayon",
  "regex",
+ "regex-syntax",
  "rusqlite",
  "schemars",
  "semver",
@@ -1040,6 +1271,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-go",
  "tree-sitter-properties",
+ "tree-sitter-python",
  "tree-sitter-ruby",
  "tree-sitter-yaml",
  "walkdir",
@@ -1119,9 +1351,9 @@ dependencies = [
 
 [[package]]
 name = "brokk-tree-sitter-rust"
-version = "0.24.7"
+version = "0.24.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e24de9cec3030bfde3ff394bbd196406f4d1513e18b25d3d4f65fa0bd81d17eb"
+checksum = "d853b3eb95f11f2889d7a9801b5775136699768bc9ad5c246d13808fa57f4a90"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -1189,9 +1421,9 @@ dependencies = [
 
 [[package]]
 name = "cap-primitives"
-version = "4.0.2"
+version = "4.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdadbd7c002d3a484b35243669abdae85a0ebaded5a61117169dc3400f9a7ff0"
+checksum = "8b5f74729fd2f44701d1a8eb47e906cdb3ccd9ec0f02baad85a744b791940b18"
 dependencies = [
  "ambient-authority",
  "fs-set-times",
@@ -1404,27 +1636,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "csv"
-version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52cd9d68cf7efc6ddfaaee42e7288d3a99d613d4b50f76ce9827ae0c6e14f938"
-dependencies = [
- "csv-core",
- "itoa",
- "ryu",
- "serde_core",
-]
-
-[[package]]
-name = "csv-core"
-version = "0.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "704a3c26996a80471189265814dbc2c257598b96b8a7feae2d31ace646bb9782"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "ctor"
 version = "1.0.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1444,17 +1655,6 @@ name = "data-encoding"
 version = "2.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4ae5f15dda3c708c0ade84bfee31ccab44a3da4f88015ed22f63732abe300c8"
-
-[[package]]
-name = "derive-new"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cdc8d50f426189eef89dac62fabfa0abb27d5cc008f25bf4156a0203325becc"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.118",
-]
 
 [[package]]
 name = "derive_more"
@@ -1577,7 +1777,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1617,7 +1817,7 @@ checksum = "0ce92ff622d6dadf7349484f42c93271a0d49b7cc4d466a936405bacbe10aa78"
 dependencies = [
  "cfg-if",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1671,9 +1871,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -1696,7 +1896,7 @@ checksum = "94e7099f6313ecacbe1256e8ff9d617b75d1bcb16a6fddef94866d225a01a14a"
 dependencies = [
  "io-lifetimes 2.0.4",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1840,17 +2040,6 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi 6.0.0",
-]
-
-[[package]]
-name = "getset"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cf442baaabe4213ce7d1239afc26c039180b6456da2cededa316ae2c8a77a77"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.118",
 ]
 
 [[package]]
@@ -2188,19 +2377,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
-name = "jclassfile"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fe249f0ba6da1f55ca5db5204b79a52d6c62aaddffebbf7fb4752c0b5efa9dc"
-dependencies = [
- "bitflags",
- "cesu8",
- "derive-new",
- "getset",
- "num-traits",
-]
-
-[[package]]
 name = "jobserver"
 version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2320,9 +2496,9 @@ dependencies = [
 
 [[package]]
 name = "libz-sys"
-version = "1.1.29"
+version = "1.1.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85bc9657773828b90eeb625adff10eeac83cc21bbfd8e23a03eaa8a33c9e28d9"
+checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
 dependencies = [
  "cc",
  "libc",
@@ -2776,9 +2952,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -3236,15 +3412,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3259,9 +3435,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.43"
+version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0283386ce02abc0151e1761d08802dfe86c173b0b494af5cbc086574e453da06"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "log",
  "once_cell",
@@ -3283,9 +3459,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.15"
+version = "0.103.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
+checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -3309,12 +3485,6 @@ dependencies = [
  "tempfile",
  "wait-timeout",
 ]
-
-[[package]]
-name = "ryu"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "ryu-js"
@@ -3458,10 +3628,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
  "indexmap",
  "itoa",
  "memchr",
@@ -3728,10 +3899,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3821,9 +3992,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.53.1"
+version = "1.53.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "202caea871b69668250d242070849eb495be178ed697a3e98aebce5bc81a0bed"
+checksum = "ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e"
 dependencies = [
  "bytes",
  "pin-project-lite",
@@ -4148,9 +4319,9 @@ dependencies = [
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -4315,9 +4486,9 @@ dependencies = [
 
 [[package]]
 name = "webpki-roots"
-version = "1.0.9"
+version = "1.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dcd9d09a39985f5344844e66b0c530a33843579125f23e21e9f0f220850f22a"
+checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -4344,7 +4515,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4417,15 +4588,6 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
-dependencies = [
- "windows-targets 0.52.6",
-]
-
-[[package]]
-name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets 0.52.6",
 ]
@@ -4593,7 +4755,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f3fd376f71958b862e7afb20cfe5a22830e1963462f3a17f49d82a6c1d1f42d"
 dependencies = [
  "bitflags",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4619,6 +4781,7 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",
  "hashbrown",
+ "icu_properties",
  "idna",
  "indexmap",
  "libc",
@@ -4637,13 +4800,13 @@ dependencies = [
  "serde",
  "serde_core",
  "serde_json",
- "simd-adler32",
  "smallvec",
  "syn 2.0.118",
  "syn 3.0.3",
  "toml_edit",
  "tracing",
  "url",
+ "windows-sys 0.52.0",
  "windows-sys 0.60.2",
  "windows-sys 0.61.2",
 ]
@@ -4782,9 +4945,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.0.4"
+version = "9.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a954114b47a54df49f83d2722814e86b23d4bb1b54a1b90fb7d92b41619ddc22"
+checksum = "6e04976da629d3b04204ba8105b396a193af8ad2583b2c79bfb3ab8af580a11e"
 dependencies = [
  "crc32fast",
  "flate2",

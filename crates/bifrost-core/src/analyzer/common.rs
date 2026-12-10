@@ -79,7 +79,14 @@ pub(crate) fn estimated_string_vec_bytes(values: &[String], capacity: usize) -> 
 /// Metadata activates its reader without becoming a programming-language file.
 /// Admission and refresh must use the same rule for files-only workspaces.
 pub fn workspace_language_for_file(file: &ProjectFile) -> Language {
-    match file.rel_path().file_name().and_then(|name| name.to_str()) {
+    workspace_language_for_path(file.rel_path())
+}
+
+/// [`workspace_language_for_file`] without a project root. Callers selecting a
+/// path set before creating its files use this same rule, so the languages a
+/// selection declares match the delegates a file set would build.
+pub fn workspace_language_for_path(path: &Path) -> Language {
+    match path.file_name().and_then(|name| name.to_str()) {
         Some("Cargo.toml" | "Cargo.lock") => Language::Rust,
         Some("go.mod") => Language::Go,
         Some(
@@ -89,7 +96,7 @@ pub fn workspace_language_for_file(file: &ProjectFile) -> Language {
             | "pnpm-lock.yaml"
             | "yarn.lock",
         ) => Language::JavaScript,
-        _ => language_for_file(file),
+        _ => Language::from_path(path),
     }
 }
 
@@ -227,25 +234,6 @@ pub fn collapse_whitespace(text: &str) -> String {
     out
 }
 
-/// Split a language-specific call reference into its receiver and member.
-///
-/// The first parenthesis begins the argument list. Separators are tried in
-/// order, and the last occurrence of the first matching separator is used.
-pub fn extract_call_reference_parts<'a>(
-    reference: &'a str,
-    separators: &[&str],
-) -> Option<(&'a str, &'a str)> {
-    debug_assert!(separators.iter().all(|separator| !separator.is_empty()));
-    let trimmed = reference.trim();
-    let before_args = trimmed
-        .split_once('(')
-        .map(|(head, _)| head)
-        .unwrap_or(trimmed);
-    separators
-        .iter()
-        .find_map(|separator| before_args.rsplit_once(*separator))
-}
-
 /// Verbatim source text spanned by `node`, or `""` when the byte range is not a
 /// valid `str` boundary (adversarial or partially-parsed input).
 ///
@@ -296,6 +284,12 @@ pub struct IdentifierSigil {
     pub prefix: &'static str,
 }
 
+impl IdentifierSigil {
+    pub fn canonical<'a>(&self, text: &'a str) -> &'a str {
+        text.strip_prefix(self.prefix).unwrap_or(text)
+    }
+}
+
 /// Node text with a language identifier sigil normalized off.
 ///
 /// Slices `node`'s source (empty on a bad range), optionally trims, then strips
@@ -312,7 +306,7 @@ pub fn node_ident_text<'a>(
     let raw = source.get(node.byte_range()).unwrap_or("");
     let text = if trim { raw.trim() } else { raw };
     if (sigil.is_identifier_kind)(node.kind()) {
-        text.strip_prefix(sigil.prefix).unwrap_or(text)
+        sigil.canonical(text)
     } else {
         text
     }

@@ -576,7 +576,7 @@ fn budget_telemetry_projection_cuts_preserve_refused_lanes() {
     use crate::finding::{
         PolicyDiagnosticCode, PolicyDiagnosticImpact, PolicyDiagnosticSeverity, PolicyRun,
     };
-    use brokk_bifrost_rql::structural::CodeQueryExhaustedRoot;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryExhaustedRoot;
 
     let budget = PolicyBudget::builder()
         .with_max_diagnostics(0)
@@ -650,6 +650,7 @@ fn budget_telemetry_projection_cuts_preserve_refused_lanes() {
                 )
             };
         let run = PolicyRun::try_new(
+            None,
             policy.definition().metadata.id.clone(),
             policy.semantic_hash(),
             policy.definition().analysis.analysis_type(),

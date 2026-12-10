@@ -1,7 +1,9 @@
 use super::*;
 use brokk_bifrost_analysis::analyzer::{Language, TestProject};
 use brokk_bifrost_js_ts_analysis::TypescriptAnalyzer;
-use brokk_bifrost_rql::structural::{DetailedCodeQueryKey, DetailedCodeQueryProvenanceRefEvidence};
+use brokk_bifrost_rql_api::structural::results::{
+    DetailedCodeQueryKey, DetailedCodeQueryProvenanceRefEvidence,
+};
 
 fn analyzer(source: &str) -> (tempfile::TempDir, TypescriptAnalyzer) {
     let temp = tempfile::tempdir().unwrap();
@@ -15,7 +17,7 @@ fn analyzer(source: &str) -> (tempfile::TempDir, TypescriptAnalyzer) {
     )
 }
 
-fn rows() -> brokk_bifrost_rql::structural::search::DetailedCodeQueryResult {
+fn rows() -> brokk_bifrost_rql_api::structural::search::detailed_result::DetailedCodeQueryResult {
     let (_temp, analyzer) = analyzer("function render() {}\n");
     let query = CodeQuery::from_sexp("(function :name \"render\")").unwrap();
     let flow_state = brokk_bifrost_flow::FlowWorkspaceState::new();
@@ -40,7 +42,7 @@ fn candidate_hop_anchor_carries_candidate_id_across_asts() {
     let (_temp, analyzer) = analyzer(SOURCE);
     let query = CodeQuery::from_sexp("(candidate-hierarchy (occurrences :role [member_position]))")
         .unwrap();
-    let result = brokk_bifrost_rql::structural::execute(&analyzer, &query);
+    let result = brokk_bifrost_rql::structural::search::execute(&analyzer, &query);
     let hop = result
         .results
         .iter()

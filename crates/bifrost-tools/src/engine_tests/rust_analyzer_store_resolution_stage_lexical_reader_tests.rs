@@ -27,7 +27,7 @@ mod rust_departing_root_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::model::StackPattern;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
+    use brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
 
     use rusqlite::params;
     #[test]
@@ -61,7 +61,7 @@ mod rust_departing_root_tests {
         );
         let lookup = SemanticId::shared_name(names.intern(recipe.name_digest()));
         let stage =
-            brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage::new(
+            brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage::new(
                 &selection,
             );
         let publish =
@@ -85,7 +85,7 @@ mod rust_departing_root_tests {
                     &cancellation
                 )
                 .unwrap(),
-            brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStageOutcome::Ready
+            brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStageOutcome::Ready
         ));
             };
         let owner = LoweredResolutionFragment::selected_macro_head_bridge(
@@ -218,7 +218,7 @@ mod rust_departing_root_tests {
             .unwrap();
         let (ordinary_key, ordinary_spelling): (u32, String) = selection.connection().query_row(
         "SELECT p.start_node,i.spelling FROM main.resolution_paths p JOIN main.resolution_sites s ON s.blob_id=p.blob_id AND s.site=p.start_node AND s.role=0 JOIN main.resolution_identities i ON i.id=p.end_lead_identity WHERE p.blob_id=?1 AND i.namespace=?2 ORDER BY p.path LIMIT 1",
-        params![host.blob_id(),brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::namespace_code(ResolutionNamespace::Type)],
+        params![host.blob_id(),brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::namespace_code(ResolutionNamespace::Type)],
         |row| Ok((row.get(0)?,row.get(1)?)),
     ).unwrap();
         let ordinary_reference = SemanticId::local(0, ordinary_key);

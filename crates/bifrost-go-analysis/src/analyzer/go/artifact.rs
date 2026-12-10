@@ -18,11 +18,11 @@ use brokk_bifrost_core::cancellation::CancellationToken;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::ActivationSelector;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProducerLimits;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProduction;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProduction;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProductionRequest;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProductionRequest;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::AuthoredPayload;
 
@@ -30,7 +30,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::AuthoredSemanticModelPack;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::AuthoredShard;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::ChannelDirection;
 
@@ -44,11 +44,11 @@ use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackProduction;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::EmbeddedTypeFact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExactArtifact;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExactArtifact;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::ExactDependencyArtifact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactKind;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactKind;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::HierarchyFact;
 
@@ -58,7 +58,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::Locator;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::MemberFact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::MemberIdentity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::MemberIdentity;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::MemberKind;
 
@@ -66,9 +66,9 @@ use brokk_bifrost_analysis::analyzer::semantic_model::Parameter;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::Producer;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ProducerDiagnostic;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProducerDiagnostic;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ProducerDiagnosticSeverity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProducerDiagnosticSeverity;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::Provenance;
 
@@ -84,7 +84,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::StructuredTypeExpression;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::TypeFact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::TypeIdentity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::TypeIdentity;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::TypeKind;
 
@@ -98,9 +98,9 @@ use brokk_bifrost_analysis::analyzer::semantic_model::Visibility;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::go_method_signatures_match;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::member_declaration_id;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::member_declaration_id;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::type_declaration_id;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::type_declaration_id;
 
 use brokk_bifrost_core::analyzer::tree_walk::WalkControl;
 
@@ -156,6 +156,7 @@ impl DependencyPackAdapter for GoDependencyPackAdapter {
             );
             let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
             return DependencyPackProduction {
+                loss_report: Default::default(),
                 pack: None,
                 diagnostics,
                 suppressed_diagnostics,
@@ -176,6 +177,7 @@ impl DependencyPackAdapter for GoDependencyPackAdapter {
                 );
                 let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
                 return DependencyPackProduction {
+                    loss_report: Default::default(),
                     pack: None,
                     diagnostics,
                     suppressed_diagnostics,
@@ -189,6 +191,7 @@ impl DependencyPackAdapter for GoDependencyPackAdapter {
                 );
                 let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
                 return DependencyPackProduction {
+                    loss_report: Default::default(),
                     pack: None,
                     diagnostics,
                     suppressed_diagnostics,
@@ -216,6 +219,7 @@ impl DependencyPackAdapter for GoDependencyPackAdapter {
         let Some((types, members)) = facts else {
             let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
             return DependencyPackProduction {
+                loss_report: Default::default(),
                 pack: None,
                 diagnostics,
                 suppressed_diagnostics,
@@ -229,8 +233,9 @@ impl DependencyPackAdapter for GoDependencyPackAdapter {
             Completeness::Partial
         };
         DependencyPackProduction {
+            loss_report: Default::default(),
             pack: Some(AuthoredSemanticModelPack {
-                extraction: Some(brokk_bifrost_semantic::analyzer::semantic_model::ArtifactExtraction::source_set(brokk_bifrost_semantic::analyzer::semantic_model::ArtifactExtractionKind::GoSourceSet, artifact.sha256())),
+                extraction: Some(brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtraction::source_set(brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtractionKind::GoSourceSet, artifact.sha256())),
 schema_version:
                     brokk_bifrost_analysis::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION,
                 pack_id: request.pack_id,
@@ -271,6 +276,7 @@ type_forwards: Vec::new(),
                     deferred_yields: None,
                     conditional_type_refinements: None,
                     callable_values: None,
+                    macro_effects: None,
                 }],
             }),
             diagnostics,
@@ -347,6 +353,7 @@ impl GoModulePackProducer {
         let Some((types, members)) = facts else {
             let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
             return ArtifactProduction {
+                loss_report: Default::default(),
                 artifact_sha256: Some(artifact.sha256().to_owned()),
                 pack: None,
                 completeness: Completeness::Partial,
@@ -365,9 +372,10 @@ impl GoModulePackProducer {
             selector.artifact_sha256 = Some(artifact.sha256().to_owned());
         }
         ArtifactProduction {
+            loss_report: Default::default(),
             artifact_sha256: Some(artifact.sha256().to_owned()),
             pack: Some(AuthoredSemanticModelPack {
-                extraction: Some(brokk_bifrost_semantic::analyzer::semantic_model::ArtifactExtraction::from_artifact(request.artifact_kind, artifact)),
+                extraction: Some(<brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtraction as brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtractionExt>::from_artifact(request.artifact_kind, artifact)),
 schema_version:
                     brokk_bifrost_analysis::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION,
                 pack_id: request.pack_id.clone(),
@@ -405,6 +413,7 @@ type_forwards: Vec::new(),
                     deferred_yields: None,
                     conditional_type_refinements: None,
                     callable_values: None,
+                    macro_effects: None,
                 }],
             }),
             completeness,
@@ -443,7 +452,7 @@ fn production_request(dependency: &ResolvedDependency) -> ProductionRequest {
                 .collect(),
         },
         activation: vec![
-            brokk_bifrost_semantic::analyzer::semantic_model::dependency::activation_selector_for_evidence(&dependency.evidence),
+            brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::activation_selector_for_evidence(&dependency.evidence),
         ],
     }
 }
@@ -811,6 +820,8 @@ fn augment_go_api_surface(
                     parameter_types: &parameter_types,
                     parameter_variadics: &parameter_variadics,
                     extension_receiver: None,
+                    method_type_parameters: &[],
+                    type_parameter_bounds: &[],
                     return_type,
                 });
                 members.push(promoted);
@@ -1010,6 +1021,7 @@ fn module_type_drafts(
                         implemented_traits_complete: false,
                         generic_trait_impls_complete: false,
                         jvm_inventory: None,
+                        jvm_hierarchy_only: None,
                         type_parameter_defaults: Vec::new(),
                         implemented_traits: Vec::new(),
                         generic_trait_impls: Vec::new(),
@@ -1029,6 +1041,8 @@ fn module_type_drafts(
                         has_explicit_type_terms: false,
                         type_parameters: Vec::new(),
                         type_parameter_constraints: Vec::new(),
+                        enclosing_type_parameters: Vec::new(),
+                        declaration_type_parameter_bounds: None,
                         underlying_type: None,
                         value_semantics: None,
                         embedded_types: Vec::new(),
@@ -1272,6 +1286,7 @@ fn collect_type_draft(
             implemented_traits_complete: false,
             generic_trait_impls_complete: false,
             jvm_inventory: None,
+            jvm_hierarchy_only: None,
             type_parameter_defaults: Vec::new(),
             implemented_traits: Vec::new(),
             generic_trait_impls: Vec::new(),
@@ -1293,6 +1308,8 @@ fn collect_type_draft(
                 && interface_has_explicit_type_terms(type_node),
             type_parameters,
             type_parameter_constraints,
+            enclosing_type_parameters: Vec::new(),
+            declaration_type_parameter_bounds: None,
             underlying_type,
             value_semantics: None,
             embedded_types,
@@ -1673,6 +1690,8 @@ fn push_member(
         parameter_types: &parameter_types,
         parameter_variadics: &parameter_variadics,
         extension_receiver: None,
+        method_type_parameters: &[],
+        type_parameter_bounds: &[],
         return_type,
     });
     let referenced_type_ids = signature
@@ -2621,15 +2640,15 @@ mod tests {
 
     use crate::analyzer::go::artifact::*;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::compiler::CompilerOptions;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::CompilerOptions;
 
     use brokk_bifrost_analysis::analyzer::semantic_model::NameSelector;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::producer::ProducerDiagnostic;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProducerDiagnostic;
 
     use brokk_bifrost_analysis::analyzer::semantic_model::SuppressedDiagnostics;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::compiler::compile_pack;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::compile_pack;
     use brokk_bifrost_test_macros::hardwon;
 
     fn package(files: &[&str]) -> DiscoveredGoPackage {
@@ -2832,6 +2851,8 @@ func Slices(seq Box[[]byte]) {}
                     parameter_types: std::slice::from_ref(&parameter),
                     parameter_variadics: &[false],
                     extension_receiver: None,
+                    method_type_parameters: &[],
+                    type_parameter_bounds: &[],
                     return_type: returns.as_ref(),
                 });
                 assert_eq!(member.id, expected_id, "{name}");
@@ -2973,6 +2994,7 @@ var privateValue int
                 deferred_yields: None,
                 conditional_type_refinements: None,
                 callable_values: None,
+                macro_effects: None,
             }],
         };
         compile_pack(&pack, &CompilerOptions::default()).unwrap();

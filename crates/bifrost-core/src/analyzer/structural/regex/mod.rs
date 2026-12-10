@@ -4,11 +4,11 @@
 //! character offsets to source ranges. All retained state belongs to one pattern.
 
 use super::kinds::NormalizedKind;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 mod charset;
 mod mapping;
-pub use mapping::{MappedChar, facts_to_embedded};
+pub use mapping::{MappedChar, facts_to_embedded, facts_to_embedded_admitted};
 mod nfa;
 mod parser;
 mod risks;
@@ -104,24 +104,6 @@ pub struct EscapeValue {
     pub backspace: bool,
 }
 
-fn regex_sequence_branches(
-    facts: &[Fact],
-    children: impl IntoIterator<Item = usize>,
-) -> Vec<Vec<usize>> {
-    let mut branches = vec![Vec::new()];
-    for child in children {
-        if facts[child].kind == NormalizedKind::RegexAlternation {
-            branches.push(Vec::new());
-        } else {
-            branches
-                .last_mut()
-                .expect("a regex sequence has a branch")
-                .push(child);
-        }
-    }
-    branches
-}
-
 fn polynomial_atoms_overlap(left: &Fact, right: &Fact) -> bool {
     match (&left.first_set, &right.first_set) {
         (Some(left), Some(right)) => left.intersects(right),
@@ -160,6 +142,16 @@ pub enum GroupPrefix {
 /// shared algorithm together; recognizing a token alone is not semantic support.
 pub trait RegexSyntax {
     fn group_prefix(&self, chars: &[char], start: usize) -> GroupPrefix;
+    /// Dialects must opt into budgeted extraction for every allocating hook.
+    /// The default refuses rather than invoking an unmetered implementation.
+    fn group_prefix_admitted(
+        &self,
+        _chars: &[char],
+        _start: usize,
+        _admission: &mut dyn super::admission::StructuralAdmission,
+    ) -> Result<GroupPrefix, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Err(unadmitted_dialect_hook())
+    }
     fn incomplete_group_end(&self, chars: &[char], start: usize) -> Option<usize>;
     /// Returns the delimiter and updated flags, preserving `flags.complete`.
     /// `None` is the only incompleteness channel for inline flags.
@@ -177,9 +169,44 @@ pub trait RegexSyntax {
         flags: RegexFlags,
         groups: &CaptureGroups,
     ) -> Option<EscapeValue>;
+    fn escape_admitted(
+        &self,
+        _chars: &[char],
+        _start: usize,
+        _in_class: bool,
+        _flags: RegexFlags,
+        _groups: &CaptureGroups,
+        _admission: &mut dyn super::admission::StructuralAdmission,
+    ) -> Result<Option<EscapeValue>, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Err(unadmitted_dialect_hook())
+    }
     fn class_atom(&self, chars: &[char], start: usize, flags: RegexFlags) -> Option<ClassAtom>;
+    fn class_atom_admitted(
+        &self,
+        _chars: &[char],
+        _start: usize,
+        _flags: RegexFlags,
+        _admission: &mut dyn super::admission::StructuralAdmission,
+    ) -> Result<Option<ClassAtom>, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Err(unadmitted_dialect_hook())
+    }
     fn wildcard(&self, flags: RegexFlags) -> CharacterSet;
+    fn wildcard_admitted(
+        &self,
+        _flags: RegexFlags,
+        _admission: &mut dyn super::admission::StructuralAdmission,
+    ) -> Result<CharacterSet, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Err(unadmitted_dialect_hook())
+    }
     fn fold_case(&self, set: CharacterSet, flags: RegexFlags) -> CharacterSet;
+    fn fold_case_admitted(
+        &self,
+        _set: CharacterSet,
+        _flags: RegexFlags,
+        _admission: &mut dyn super::admission::StructuralAdmission,
+    ) -> Result<CharacterSet, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Err(unadmitted_dialect_hook())
+    }
     fn case_folding_is_complete(&self, flags: RegexFlags) -> bool;
     fn verbose_whitespace(&self, character: char) -> bool;
     fn verbose_comment_terminator(&self, character: char) -> bool;
@@ -189,6 +216,22 @@ pub trait RegexSyntax {
     fn final_line_terminators(&self, flags: RegexFlags) -> &'static [&'static str];
     /// Producer-owned analysis run before ReDoS classifiers; may mark incomplete.
     fn analyze(&self, context: &mut RegexAnalysis<'_>);
+    fn analyze_admitted(
+        &self,
+        _context: &mut RegexAnalysis<'_>,
+        _admission: &mut dyn super::admission::StructuralAdmission,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        Err(unadmitted_dialect_hook())
+    }
+}
+
+fn unadmitted_dialect_hook() -> crate::execution_memory_budget::MemoryBudgetExceeded {
+    crate::execution_memory_budget::MemoryBudgetExceeded {
+        scope: crate::execution_memory_budget::MemoryBudgetScope::Request,
+        attempted_bytes: usize::MAX,
+        live_bytes: 0,
+        capacity_bytes: 0,
+    }
 }
 
 pub type PendingRisk = (NormalizedKind, usize, usize, usize, String);

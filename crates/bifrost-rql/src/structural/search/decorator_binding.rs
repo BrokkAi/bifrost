@@ -27,16 +27,12 @@ use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
 use brokk_bifrost_analysis::analyzer::i_analyzer::AttributeTypeStatus as CSharpAttributeTypeStatus;
 use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
 
-pub(super) const BINDING_STATUS: &[&str] = &[
-    "imported",
-    "local",
-    "unresolved",
-    "ambiguous",
-    "unsupported",
-    "incomplete",
-];
-pub(super) const COMPLETION: &[&str] = &["complete", "incomplete"];
-pub(super) const COVERAGE: &[&str] = &["complete", "partial"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::BINDING_STATUS;
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::COMPLETION;
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::COVERAGE;
 
 #[derive(Debug, Clone)]
 pub(super) struct DecoratedParameterValue {
@@ -58,12 +54,38 @@ pub(super) fn expansions_for_seed(
     seed: &SeedMatch,
     declarations: &mut HashMap<ProjectFile, EnclosingDeclarationIndex>,
     semantic: Option<&mut SemanticQueryContext<'_>>,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    sink: &mut guarded_paths::DiagnosticSink,
     cancellation: Option<&CancellationToken>,
 ) -> Vec<PipelineExpansion> {
     let parameter = seed.facts.node(seed.fact_match.node);
     let parameter_range = seed_range(seed);
     let parameter_id = ast_id(seed.facts.source_identity(), seed.fact_match.node);
-    let owner = enclosing_declaration_value(analyzer, seed, declarations).0;
+    let (_, omitted) = enclosing_declaration_value(analyzer, seed, declarations);
+    // Promoted constructor parameters can also be indexed as fields, so the
+    // owner must be an exact enclosing callable declaration; a field owner
+    // would erase the formal ordinal. Local callables such as a class declared
+    // inside a method body are not in the declaration index, so fall back to
+    // the nearest enclosing callable declaration that is.
+    let owner = parameter_callable_owner(analyzer, seed, declarations);
+    // Rows come only from decorator targets, so an undecorated parameter
+    // withholds nothing when its owner is not proven unique.
+    if owner.is_none()
+        && let Some(incompleteness) = omitted
+        && seed
+            .facts
+            .role_targets(seed.fact_match.node, Role::Decorator)
+            .next()
+            .is_some()
+    {
+        report_unproven_enclosing_owner(
+            diagnostics,
+            sink,
+            seed.language,
+            "decorator-bindings",
+            incompleteness,
+        );
+    }
     let owner_id = owner.as_ref().map(DeclarationValue::site_id);
     let environment = environment_for_file(analyzer, &seed.file);
     let (semantic_identity, semantic_reason) = semantic.map_or((None, None), |context| {
@@ -96,7 +118,7 @@ pub(super) fn expansions_for_seed(
     });
     let identity = semantic_identity
         .or_else(|| syntax_ordinal.map(ParameterIdentity::incomplete_with_ordinal));
-    let csharp_tree = (seed.language == Language::CSharp)
+    let attribute_tree = matches!(seed.language, Language::CSharp | Language::Php)
         .then(|| parse_tree_for_language(&seed.file, seed.language, seed.facts.source()))
         .flatten();
     let decorator_targets = seed
@@ -125,8 +147,16 @@ pub(super) fn expansions_for_seed(
                     name.to_owned(),
                     if seed.language == Language::Java {
                         java_annotation_binding(analyzer, seed, &decorator_range, cancellation)
+                    } else if seed.language == Language::Php {
+                        php_attribute_binding(
+                            analyzer,
+                            seed,
+                            attribute_tree.as_ref(),
+                            target.span,
+                            &environment,
+                        )
                     } else if seed.language == Language::CSharp {
-                        csharp_attribute_binding(analyzer, seed, csharp_tree.as_ref(), target.span)
+                        attribute_type_binding(analyzer, seed, attribute_tree.as_ref(), target.span)
                     } else {
                         decorator_binding(&environment, name, decorator_range.start_byte)
                     },
@@ -148,6 +178,10 @@ pub(super) fn expansions_for_seed(
             if reason.is_none() {
                 reason = semantic_reason.clone();
             }
+            if reason.is_none() && owner.is_none() {
+                reason =
+                    Some("the parameter has no exact enclosing callable declaration".to_string());
+            }
             let identity = identity
                 .clone()
                 .unwrap_or_else(ParameterIdentity::incomplete);
@@ -157,12 +191,13 @@ pub(super) fn expansions_for_seed(
                 );
             }
             let binding_status = binding.status;
-            let effective_completion = if identity.completion == "complete" && binding.complete {
-                "complete"
-            } else {
-                "incomplete"
-            };
-            let effective_coverage = if binding.complete {
+            let effective_completion =
+                if identity.completion == "complete" && binding.complete && owner.is_some() {
+                    "complete"
+                } else {
+                    "incomplete"
+                };
+            let effective_coverage = if binding.complete && owner.is_some() {
                 identity.coverage
             } else {
                 "partial"
@@ -212,6 +247,27 @@ pub(super) fn expansions_for_seed(
             )))
         })
         .collect()
+}
+
+fn parameter_callable_owner(
+    analyzer: &dyn IAnalyzer,
+    seed: &SeedMatch,
+    declarations: &mut HashMap<ProjectFile, EnclosingDeclarationIndex>,
+) -> Option<DeclarationValue> {
+    let mut parent = seed.facts.node(seed.fact_match.node).parent;
+    while let Some(node) = parent {
+        let fact = seed.facts.node(node);
+        if fact.kind.satisfies(NormalizedKind::Callable) {
+            let index = declaration_index_for_seed(analyzer, seed, declarations);
+            if let Some(declaration) = index.exact.iter().find(|declaration| {
+                declaration.unit.is_callable() && declaration.range == fact.range
+            }) {
+                return Some(declaration.clone());
+            }
+        }
+        parent = fact.parent;
+    }
+    None
 }
 
 /// Whether the formal one call-binding row binds carries an annotation type.
@@ -285,6 +341,7 @@ pub(super) fn formal_annotation_match(
     };
     let seed = SeedMatch {
         language,
+        native_producer: None,
         file: file.clone(),
         facts,
         fact_match: FactMatch {
@@ -298,9 +355,16 @@ pub(super) fn formal_annotation_match(
         memory: Default::default(),
     };
     let mut undecided = Vec::new();
-    for expansion in
-        expansions_for_seed(analyzer, &seed, &mut HashMap::default(), None, cancellation)
-    {
+    let mut sink = guarded_paths::DiagnosticSink::default();
+    for expansion in expansions_for_seed(
+        analyzer,
+        &seed,
+        &mut HashMap::default(),
+        None,
+        &mut Vec::new(),
+        &mut sink,
+        cancellation,
+    ) {
         let PipelineValue::DecoratedParameter(decorated) = expansion.value else {
             continue;
         };
@@ -329,7 +393,8 @@ pub(super) fn formal_annotation_match(
                 format_args!("its decorator types are unproven: {undecided:?}"),
                 format_args!("its decorator types are unproven"),
                 undecided.iter(),
-            ),
+            )
+            .into_string(),
         )
     }
 }
@@ -414,10 +479,60 @@ fn java_annotation_binding(
     }
 }
 
+fn php_attribute_binding(
+    analyzer: &dyn IAnalyzer,
+    seed: &SeedMatch,
+    tree: Option<&tree_sitter::Tree>,
+    span: Span,
+    environment: &EnvironmentFileResult,
+) -> DecoratorBinding {
+    let mut binding = attribute_type_binding(analyzer, seed, tree, span);
+    let name = tree
+        .and_then(|tree| {
+            tree.root_node()
+                .named_descendant_for_byte_range(span.start_byte, span.end_byte)
+        })
+        .and_then(|node| {
+            std::iter::successors(Some(node), |node| node.parent())
+                .take_while(|node| node.byte_range() == (span.start_byte..span.end_byte))
+                .find(|node| node.kind() == "attribute")
+        })
+        .and_then(|attribute| attribute.named_child(0))
+        .filter(|name| name.kind() == "name");
+    let Some(name) = name else {
+        return binding;
+    };
+    let Some(spelling) = seed.facts.source().get(name.byte_range()) else {
+        return binding;
+    };
+    let outcome = super::super::lexical_environment::binding_of(
+        environment,
+        spelling,
+        name.start_byte(),
+        Some(Namespace::Type),
+    );
+    let index = match outcome {
+        BindingOfOutcome::Reached(index) => index,
+        BindingOfOutcome::Shadowed { winner, .. } => winner,
+        _ => return binding,
+    };
+    if let Some(import) = environment.bindings[index].import.as_ref()
+        && binding.annotation_fq_name.as_deref() == Some(import.target_segments.join(".").as_str())
+    {
+        binding.local_name = Some(import.local_name.clone());
+        binding.imported_name = import.imported_name.clone();
+        if import.target_segments.len() > 1 {
+            binding.module =
+                Some(import.target_segments[..import.target_segments.len() - 1].join("."));
+        }
+    }
+    binding
+}
+
 /// Bind a C# attribute to the class it applies. The status vocabulary is the
 /// one Java annotation rows publish; C# has no import tier, so a resolved row
 /// carries a route only when a workspace declaration decided it.
-fn csharp_attribute_binding(
+fn attribute_type_binding(
     analyzer: &dyn IAnalyzer,
     seed: &SeedMatch,
     tree: Option<&tree_sitter::Tree>,
@@ -443,7 +558,11 @@ fn csharp_attribute_binding(
         ..DecoratorBinding::default()
     };
     let Some(attribute) = attribute else {
-        return unsupported("the decorator span does not select one C# attribute AST");
+        return unsupported(if seed.language == Language::CSharp {
+            "the decorator span does not select one C# attribute AST"
+        } else {
+            "the decorator span does not select one PHP attribute AST"
+        });
     };
     let scope = AnalyzerQueryScope::new(analyzer);
     let Some(resolved) = analyzer.resolve_attribute_type(

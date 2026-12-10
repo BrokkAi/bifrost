@@ -1,5 +1,7 @@
 //! Exact semantic packs from explicit C++ include roots.
 
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_analysis::analyzer::semantic_model::{identity, producer};
 
 use brokk_bifrost_core::cancellation::CancellationToken;
@@ -816,7 +818,7 @@ pub(crate) fn external_member_resolution(
 fn directly_reached_external_headers(
     analyzer: &CppAnalyzer,
     file: &ProjectFile,
-) -> Option<Arc<ReachedExternalHeaders>> {
+) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<ReachedExternalHeaders>>> {
     let cancellation = analyzer.active_query_cancellation();
     let keep_going = || {
         !cancellation
@@ -830,16 +832,68 @@ fn directly_reached_external_headers_while(
     analyzer: &CppAnalyzer,
     file: &ProjectFile,
     keep_going: &impl Fn() -> bool,
-) -> Option<Arc<ReachedExternalHeaders>> {
-    let cell = analyzer.external_header_closure_cell(file);
-    match cell.get_or_try_build_pool_independent_while(keep_going, || {
-        brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(analyzer, || {
-            build_directly_reached_external_headers(analyzer, file, keep_going)
-        })
-    }) {
-        Ok(outcome) => outcome,
-        Err(value) => value.map(Arc::new),
-    }
+) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<ReachedExternalHeaders>>> {
+    use brokk_bifrost_analysis::analyzer::common::BudgetedKey;
+    use brokk_bifrost_analysis::analyzer::workspace_authority::{
+        AuthorityInputs, memo_attribution,
+    };
+    use brokk_bifrost_core::budgeted_value_cache::BudgetedValueAcquisition;
+    use brokk_bifrost_core::retention_budget::{Accounted, SharedAllocation};
+
+    analyzer.external_header_closures.read(
+        &memo_attribution(analyzer),
+        |cache| {
+            let key = BudgetedKey::new(
+                file.clone(),
+                file.allocated_heap_bytes()
+                    .saturating_add(std::mem::size_of::<BudgetedKey<ProjectFile>>()),
+            );
+            loop {
+                let (acquisition, _) = cache.acquire_while(&key, keep_going);
+                match acquisition {
+                    BudgetedValueAcquisition::Cached { value } => {
+                        return Some(Arc::clone(value.arc()));
+                    }
+                    BudgetedValueAcquisition::Cancelled => return None,
+                    BudgetedValueAcquisition::Rejected => continue,
+                    BudgetedValueAcquisition::Leader { permit } => {
+                        let result =
+                            brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
+                                analyzer,
+                                || {
+                                    build_directly_reached_external_headers(
+                                        analyzer, file, keep_going,
+                                    )
+                                },
+                            );
+                        let (outcome, complete) = match result {
+                            Ok(outcome) => (outcome, true),
+                            Err(outcome) => (outcome, false),
+                        };
+                        let Some(outcome) = outcome else {
+                            permit.publish_rejected();
+                            return None;
+                        };
+                        let bytes = outcome.allocated_bytes();
+                        let value = Arc::new(Accounted::charged_with_bytes(
+                            analyzer.retention_budget(),
+                            outcome,
+                            bytes,
+                        ));
+                        if complete {
+                            let published =
+                                permit.publish_shared(SharedAllocation::new(Arc::clone(&value)));
+                            return Some(Arc::clone(published.arc()));
+                        } else {
+                            permit.publish_rejected();
+                            return Some(value);
+                        }
+                    }
+                }
+            }
+        },
+        |_| AuthorityInputs::Unnamed,
+    )
 }
 
 fn build_directly_reached_external_headers(
@@ -884,6 +938,16 @@ fn walk_directly_reached_external_headers(
     if !keep_going() {
         return None;
     }
+    if brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(
+        analyzer.inner.project(),
+    )
+    .is_none()
+    {
+        brokk_bifrost_analysis::analyzer::dependency_support::refuse_external_discovery_reads();
+        return Some(ReachedExternalHeaders::Unavailable(UnavailableCause::Io(
+            "external host root unavailable".to_owned(),
+        )));
+    }
     analyzer.record_external_header_closure_build();
     // Runs on a cache miss only, nested inside whatever request scope the
     // caller opened (issue #2414 step 3).
@@ -925,14 +989,15 @@ fn walk_directly_reached_external_headers(
                     dependency_name: root_dependency_name(&root),
                     relative_path: relative_path.to_path_buf(),
                 });
-                let (header_source, raw_bytes) = match read_external_header(&header) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return Some(ReachedExternalHeaders::Unavailable(UnavailableCause::Io(
-                            error.to_string(),
-                        )));
-                    }
-                };
+                let (header_source, raw_bytes) =
+                    match read_external_header(analyzer.inner.project(), &header) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            return Some(ReachedExternalHeaders::Unavailable(
+                                UnavailableCause::Io(error.to_string()),
+                            ));
+                        }
+                    };
                 bytes_read = bytes_read.saturating_add(raw_bytes);
                 if bytes_read > MAX_CLOSURE_BYTES {
                     return Some(ReachedExternalHeaders::Unavailable(
@@ -968,6 +1033,31 @@ fn walk_directly_reached_external_headers(
 pub(crate) enum ReachedExternalHeaders {
     Complete(Vec<ReachedExternalHeader>),
     Unavailable(UnavailableCause),
+}
+
+impl ReachedExternalHeaders {
+    fn allocated_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let payload = match self {
+            Self::Complete(headers) => allocation_size(
+                headers
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ReachedExternalHeader>()),
+            )
+            .saturating_add(headers.iter().fold(0usize, |bytes, header| {
+                bytes
+                    .saturating_add(allocation_size(header.dependency_name.capacity()))
+                    .saturating_add(allocation_size(header.relative_path.capacity()))
+            })),
+            Self::Unavailable(UnavailableCause::Io(error)) => allocation_size(error.capacity()),
+            Self::Unavailable(_) => 0,
+        };
+        allocation_size(
+            std::mem::size_of::<brokk_bifrost_core::retention_budget::Accounted<Self>>()
+                + 2 * std::mem::size_of::<usize>(),
+        )
+        .saturating_add(payload)
+    }
 }
 
 /// Why the include closure has no complete answer.
@@ -1083,6 +1173,7 @@ fn header_module_fact(dependency_name: &str, header: &str) -> Option<TypeFact> {
         implemented_traits_complete: false,
         generic_trait_impls_complete: false,
         jvm_inventory: None,
+        jvm_hierarchy_only: None,
         type_parameter_defaults: Vec::new(),
         implemented_traits: Vec::new(),
         generic_trait_impls: Vec::new(),
@@ -1099,6 +1190,8 @@ fn header_module_fact(dependency_name: &str, header: &str) -> Option<TypeFact> {
         has_explicit_type_terms: false,
         type_parameters: Vec::new(),
         type_parameter_constraints: Vec::new(),
+        enclosing_type_parameters: Vec::new(),
+        declaration_type_parameter_bounds: None,
         underlying_type: None,
         value_semantics: None,
         embedded_types: Vec::new(),
@@ -1361,6 +1454,7 @@ impl DependencyPackAdapter for CppDependencyPackAdapter {
             );
             let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
             return DependencyPackProduction {
+                loss_report: Default::default(),
                 pack: None,
                 diagnostics,
                 suppressed_diagnostics,
@@ -1381,6 +1475,7 @@ impl DependencyPackAdapter for CppDependencyPackAdapter {
                 );
                 let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
                 return DependencyPackProduction {
+                    loss_report: Default::default(),
                     pack: None,
                     diagnostics,
                     suppressed_diagnostics,
@@ -1575,6 +1670,7 @@ impl DependencyPackAdapter for CppDependencyPackAdapter {
                 implemented_traits_complete: false,
                 generic_trait_impls_complete: false,
                 jvm_inventory: None,
+                jvm_hierarchy_only: None,
                 type_parameter_defaults: Vec::new(),
                 implemented_traits: Vec::new(),
                 generic_trait_impls: Vec::new(),
@@ -1602,6 +1698,8 @@ impl DependencyPackAdapter for CppDependencyPackAdapter {
                     .cloned()
                     .unwrap_or_default(),
                 type_parameter_constraints: Vec::new(),
+                enclosing_type_parameters: Vec::new(),
+                declaration_type_parameter_bounds: None,
                 underlying_type: record
                     .underlying_type
                     .as_ref()
@@ -1748,6 +1846,8 @@ impl DependencyPackAdapter for CppDependencyPackAdapter {
                 parameter_types: &parameter_types,
                 parameter_variadics: &parameter_variadics,
                 extension_receiver: None,
+                method_type_parameters: &[],
+                type_parameter_bounds: &[],
                 return_type: return_type.as_ref(),
             });
             let signature = (record.kind == CppExternalMemberKind::Function).then(|| Signature {
@@ -1874,6 +1974,7 @@ impl DependencyPackAdapter for CppDependencyPackAdapter {
                     .map(|version| format!("={version}")),
             });
         DependencyPackProduction {
+            loss_report: Default::default(),
             pack: Some(AuthoredSemanticModelPack {
                 extraction: Some(brokk_bifrost_analysis::analyzer::semantic_model::ArtifactExtraction::source_set(brokk_bifrost_analysis::analyzer::semantic_model::ArtifactExtractionKind::CppHeaderSourceSet, artifact.sha256())),
 schema_version:
@@ -1927,6 +2028,7 @@ type_forwards: Vec::new(),
                     deferred_yields: None,
                     conditional_type_refinements: None,
                     callable_values: None,
+                    macro_effects: None,
                 }],
             }),
             diagnostics,
@@ -1942,13 +2044,7 @@ pub fn resolve_cpp_semantic_pack_dependencies(
 ) -> DependencyDiscoveryOutcome {
     use brokk_bifrost_analysis::analyzer::dependency_support::refuse_external_discovery_reads;
 
-    // The fixed database is a project input. The shared loader below still
-    // bypasses the facade, and include resolution probes unreported paths;
-    // those gaps require a refusal until the shared APIs expose the reads.
-    let database = ProjectFile::new(project.root().to_path_buf(), "compile_commands.json");
-    if project.read_source(&database).is_err() {
-        refuse_external_discovery_reads();
-    }
+    // Include probing is host I/O and does not yet report every attempted path.
     refuse_external_discovery_reads();
     let contexts = CppCompileContexts::load(project);
     let mut dependencies = Vec::new();
@@ -2023,6 +2119,7 @@ pub fn resolve_cpp_semantic_pack_dependencies(
         dependencies.push(ResolvedDependency {
             id: name.clone(),
             evidence: SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "cpp".to_owned(),
                 ecosystem: "cpp-headers".to_owned(),
                 package: Some(CatalogCoordinate {
@@ -2096,6 +2193,12 @@ fn discover_reachable_header_sets(
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut BoundedDependencyDiagnostics,
 ) -> Result<Vec<(PathBuf, Vec<PathBuf>)>, HeaderDiscoveryError> {
+    if brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project).is_none() {
+        brokk_bifrost_analysis::analyzer::dependency_support::refuse_external_discovery_reads();
+        return Err(HeaderDiscoveryError::Failed(
+            "external host root unavailable".to_owned(),
+        ));
+    }
     // A literal include reaches an external root only through the compile
     // contexts of the translation unit that spells it: with no entry naming
     // that source, `resolve_external_include` answers `MissingCompileContext`
@@ -2173,7 +2276,7 @@ fn discover_reachable_header_sets(
         // Read before recording: a header this run could not read is not a
         // member of the source set it publishes, so the artifact a producer
         // later materializes names no path that already failed here.
-        let (source, raw_bytes) = match read_external_header(&header) {
+        let (source, raw_bytes) = match read_external_header(project, &header) {
             Ok(source) => source,
             Err(error) => {
                 diagnostics.push(header_discovery_failed(
@@ -2216,7 +2319,11 @@ fn discover_reachable_header_sets(
     Ok(sets)
 }
 
-fn read_external_header(path: &Path) -> std::io::Result<(String, usize)> {
+fn read_external_header(project: &dyn Project, path: &Path) -> std::io::Result<(String, usize)> {
+    if brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project).is_none() {
+        brokk_bifrost_analysis::analyzer::dependency_support::refuse_external_discovery_reads();
+        return Err(std::io::Error::other("external host root unavailable"));
+    }
     let bytes = std::fs::read(path)?;
     brokk_bifrost_analysis::analyzer::dependency_support::report_external_discovery_read(
         brokk_bifrost_analysis::analyzer::semantic_model::ExternalDiscoveryRead::file(path, &bytes),
@@ -2569,8 +2676,6 @@ mod tests {
     use brokk_bifrost_analysis::analyzer::workspace::DependencyPackWorkspaceContext;
 
     use brokk_bifrost_core::analyzer::model::Language;
-
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
 
     use brokk_bifrost_core::analyzer::project::Project;
 
@@ -4190,9 +4295,9 @@ mod tests {
         );
         assert!(outcome.complete(), "{outcome:#?}");
 
-        let snapshot = workspace.analyzer().active_semantic_model_snapshot();
+        let activation_read = SemanticModelInput::capture(workspace.analyzer());
         let _scope =
-            AnalyzerQueryScope::with_active_semantic_model_snapshot(workspace.analyzer(), snapshot);
+            AnalyzerQueryScope::with_semantic_model_input(workspace.analyzer(), activation_read);
         let mut budget = SemanticBudget::default();
         let SemanticOutcome::Complete {
             value: artifact, ..
@@ -4638,9 +4743,14 @@ mod tests {
             .expect("database");
         let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Cpp));
         let analyzer = CppAnalyzer::new(project);
-        let checks = std::sync::atomic::AtomicUsize::new(0);
+        // The budgeted cache probes cancellation while acquiring the flight,
+        // before the leader's build starts. Let acquisition and the start of
+        // the walk through, then interrupt after the first external header is
+        // parsed, so this covers interrupted build work regardless of how many
+        // probes acquisition makes.
         let interrupted = directly_reached_external_headers_while(&analyzer, &file, &|| {
-            checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+            let counts = analyzer.external_header_closure_work_counts_for_test();
+            counts.builds == 0 || counts.external_header_parses == 0
         });
         assert!(interrupted.is_none(), "interrupted work is not an answer");
         let interrupted_counts = analyzer.external_header_closure_work_counts_for_test();
@@ -4667,6 +4777,19 @@ mod tests {
             analyzer.external_header_closure_work_counts_for_test(),
             "completed work is published exactly once"
         );
+        use brokk_bifrost_core::retention_budget::SelfCharged;
+        let charge = complete.allocation_charge().bytes();
+        assert!(charge > 0);
+        analyzer.external_header_closures.read(
+            &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(&analyzer),
+            |cache| cache.invalidate_all(),
+            |_| brokk_bifrost_analysis::analyzer::workspace_authority::AuthorityInputs::Unnamed,
+        );
+        let held = analyzer.retention_budget().accounted_bytes();
+        assert!(held >= charge);
+        drop(cached);
+        drop(complete);
+        assert_eq!(analyzer.retention_budget().accounted_bytes(), held - charge);
     }
     #[test]
     fn conflicting_compile_context_is_cached_without_claiming_one_header() {
@@ -5113,25 +5236,20 @@ mod tests {
     }
 
     #[test]
-    fn discovery_uses_unsaved_project_source_overlays() {
+    fn discovery_uses_project_source() {
         let temp = tempfile::tempdir().expect("temp root");
         let root = temp.path().canonicalize().expect("canonical root");
         let source = ProjectFile::new(root.clone(), "src/main.cpp");
         source
-            .write("int main() { return 0; }\n")
-            .expect("disk source");
+            .write("#include <widget.h>\nint main() { return 0; }\n")
+            .expect("project source");
         ProjectFile::new(root.clone(), "fake/include/widget.h")
             .write("class Widget {};\n")
             .expect("header");
         ProjectFile::new(root.clone(), "compile_commands.json")
             .write(r#"[{"directory":".","file":"src/main.cpp","arguments":["clang++","-isystem","fake/include","-c","src/main.cpp"]}]"#)
             .expect("database");
-        let base: Arc<dyn Project> = Arc::new(TestProject::new(root.clone(), Language::Cpp));
-        let project = OverlayProject::new(base);
-        assert!(project.set(
-            source.abs_path(),
-            "#include <widget.h>\nint main() { return 0; }\n".to_owned(),
-        ));
+        let project = TestProject::new(root.clone(), Language::Cpp);
 
         let discovery = resolve_cpp_semantic_pack_dependencies(
             &project,

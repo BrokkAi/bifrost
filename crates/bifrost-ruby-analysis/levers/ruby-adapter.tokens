@@ -14,3 +14,14 @@
 11369-writer-and-element-call-sites
 14713-ruby-multiple-value-return
 14713-ruby-catch-block-gap
+17794-ruby-compound-expression-values
+17793-ruby-string-interpolation-taint
+17744-ruby-hash-array-literal-stores
+17795-ruby-plain-string-allocation
+17741-literal-block-actual
+17795-ruby-plain-string-temporary-kind
+18639-ruby-frozen-string-literals
+18988-ruby-block-pass-width
+19036-constructor-preserves-allocation
+19087-ruby-operator-result-values
+19133-ruby-yield-super-result-values

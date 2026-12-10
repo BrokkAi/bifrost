@@ -30,6 +30,7 @@ either = { version = "1", default-features = false, features = ["use_std"] }
 foldhash = { version = "0.2" }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 hashbrown = { version = "0.17" }
+icu_properties = { version = "2" }
 idna = { version = "1" }
 indexmap = { version = "2", features = ["serde"] }
 lzma-rust2 = { version = "0.25", default-features = false, features = ["encoder", "std", "xz"] }
@@ -45,7 +46,6 @@ schemars = { version = "1", features = ["chrono04"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["alloc", "float_roundtrip", "unbounded_depth"] }
-simd-adler32 = { version = "0.3", default-features = false, features = ["std"] }
 smallvec = { version = "1", default-features = false, features = ["const_generics", "union"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit"] }
 toml_edit = { version = "0.22", features = ["serde"] }
@@ -53,12 +53,11 @@ tracing = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
 
 [build-dependencies]
-indexmap = { version = "2" }
 memchr = { version = "2", default-features = false, features = ["std"] }
 proc-macro2 = { version = "1" }
 quote = { version = "1" }
 serde = { version = "1", features = ["derive"] }
-serde_core = { version = "1", default-features = false, features = ["result", "std"] }
+serde_core = { version = "1", default-features = false, features = ["alloc", "result", "std"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["full"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
@@ -92,15 +91,16 @@ rustix = { version = "1", features = ["fs", "process", "stdio", "termios", "time
 libc = { version = "0.2" }
 
 [target.x86_64-pc-windows-msvc.dependencies]
-windows-sys-4db8c43aad08e7ae = { package = "windows-sys", version = "0.60", features = ["Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
-windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys-4db8c43aad08e7ae = { package = "windows-sys", version = "0.60", features = ["Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std"] }
 
 [target.aarch64-pc-windows-msvc.dependencies]
-windows-sys-4db8c43aad08e7ae = { package = "windows-sys", version = "0.60", features = ["Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
-windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys-4db8c43aad08e7ae = { package = "windows-sys", version = "0.60", features = ["Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys-b21d60becc0929df = { package = "windows-sys", version = "0.52", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [target.aarch64-pc-windows-msvc.build-dependencies]
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std"] }
@@ -109,4 +109,4 @@ getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-f
 
 # Generated cargo-machete exemptions; run node scripts/public/workspace-hack.mjs.
 [package.metadata.cargo-machete]
-ignored = ["aho-corasick","allocator-api2","bit-set","bit-vec","bitflags","cap-std","chrono","either","errno","foldhash","getrandom-468e82937335b1c9","getrandom-9fbad63c4bcf4a8f","hashbrown","idna","indexmap","libc","lzma-rust2","memchr","mio","num-traits","percent-encoding","proc-macro2","quote","regex","regex-automata","regex-syntax","rustix","schemars","serde","serde_core","serde_json","simd-adler32","smallvec","syn-7b89eefb6aaa9bf3","syn-f595c2ba2a3f28df","toml_edit","tracing","url","windows-sys-4db8c43aad08e7ae","windows-sys-d4189bed749088b6"]
+ignored = ["aho-corasick","allocator-api2","bit-set","bit-vec","bitflags","cap-std","chrono","either","errno","foldhash","getrandom-468e82937335b1c9","getrandom-9fbad63c4bcf4a8f","hashbrown","icu_properties","idna","indexmap","libc","lzma-rust2","memchr","mio","num-traits","percent-encoding","proc-macro2","quote","regex","regex-automata","regex-syntax","rustix","schemars","serde","serde_core","serde_json","smallvec","syn-7b89eefb6aaa9bf3","syn-f595c2ba2a3f28df","toml_edit","tracing","url","windows-sys-4db8c43aad08e7ae","windows-sys-b21d60becc0929df","windows-sys-d4189bed749088b6"]

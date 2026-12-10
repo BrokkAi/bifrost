@@ -1,7 +1,5 @@
 use crate::analyzer::ruby::RubyAdapter;
 
-use crate::analyzer::ruby::source_storage::RubySourceStorage;
-
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;

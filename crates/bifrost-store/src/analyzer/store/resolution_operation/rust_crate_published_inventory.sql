@@ -130,10 +130,20 @@ conditional_details AS MATERIALIZED (
  WHERE NOT row_damaged AND NOT domain_damaged AND NOT payload_damaged AND NOT is_module_gap
    AND json_type(witness,'$.origin_unit_key') IS NULL
 ), details AS (
-SELECT CASE WHEN EXISTS(SELECT 1 FROM json_each(gap.detail,'$.evidence') scoped
- WHERE json_extract(scoped.value,'$.reason') IN ('InconsistentPrecedence','CyclicExpansion','OpenBoundary'))
- OR (gap.gap_kind='unknown_activation' AND COUNT(*)<>json_array_length(gap.detail,'$.evidence'))
- THEN json_object('evidence',json_group_array(json(evidence.value) ORDER BY evidence.value)) ELSE json(gap.detail) END FROM subjects AS targets
+SELECT CASE
+ WHEN EXISTS(SELECT 1 FROM json_each(
+   CASE WHEN json_type(gap.detail,'$.evidence')='array' THEN json_extract(gap.detail,'$.evidence') END
+  ) scoped
+  WHERE CASE WHEN scoped.type='object' THEN json_extract(scoped.value,'$.reason') END IN ('InconsistentPrecedence','CyclicExpansion','OpenBoundary'))
+  OR (gap.gap_kind='unknown_activation' AND COUNT(*)<>json_array_length(gap.detail,'$.evidence'))
+  OR EXISTS(SELECT 1 FROM json_each(
+   CASE WHEN json_type(gap.detail,'$.evidence')='array' THEN json_extract(gap.detail,'$.evidence') END
+  ) bad WHERE bad.type IS NOT 'object')
+ THEN json_object('evidence',json_group_array(
+  CASE WHEN evidence.type='object' THEN json(evidence.value) END
+  ORDER BY evidence.value
+ ))
+ ELSE json(gap.detail) END FROM subjects AS targets
  CROSS JOIN selected_rust_unit_summaries AS unit ON unit.summary_id=targets.summary_id
  -- Drive separate primary-key seeks for the module and binding subjects.
  CROSS JOIN (SELECT 0 AS binding UNION ALL SELECT 1) AS subject_kind
@@ -141,46 +151,142 @@ SELECT CASE WHEN EXISTS(SELECT 1 FROM json_each(gap.detail,'$.evidence') scoped
  ON gap.summary_id=unit.summary_id
  AND gap.gap_kind IN ('open_export_inventory','unknown_activation','unresolved_visibility','unplaced_module','duplicate_placement')
  AND gap.subject=CASE subject_kind.binding WHEN 0 THEN targets.module_path ELSE targets.module_path || '::' || targets.name END
- CROSS JOIN json_each(gap.detail,'$.evidence') AS evidence
+ CROSS JOIN json_each(
+  CASE WHEN json_type(gap.detail,'$.evidence')='array' THEN json_extract(gap.detail,'$.evidence') END
+ ) AS evidence
  -- A module invocation's namespace names the invoked macro, not the names
  -- its unknown expansion may introduce. Only binding evidence is filtered.
- WHERE (json_extract(evidence.value,'$.subject_level')='module'
-        OR json_extract(evidence.value,'$.namespace') IS NULL
-        OR ?3='' OR json_extract(evidence.value,'$.namespace')=?3)
- AND (json_extract(evidence.value,'$.binder_scope') IS NULL
-      OR json_extract(evidence.value,'$.member_blob')=0)
- -- A scoped row is an obligation for this exact binding, never a module
- -- inventory. The parent's binding of this module name can share the module's
- -- rendered gap subject; it must not open names inside the module.
- AND (json_type(evidence.value,'$.binder_scope') IS NULL
-      OR (gap.subject=targets.module_path || '::' || targets.name
-          AND json_extract(evidence.value,'$.member_blob')=0
-          AND json_extract(evidence.value,'$.binder_scope')=0
-          AND json_extract(evidence.value,'$.reason') NOT IN
-            ('InconsistentPrecedence','UnsupportedGlobConflictVisibility')))
- -- The summary carries a richer rendition of this same conditional
- -- producer. Retain one cause and preserve any other legacy evidence.
- AND NOT (gap.gap_kind='unknown_activation'
-  AND json_array(
-   targets.summary_id, targets.module_path, evidence.value->>'subject_level',
-   evidence.value->>'member_blob', evidence.value->>'cfg_condition',
-   evidence.value->>'declaration_id', evidence.value->>'import_ordinal',
-   evidence.value->>'namespace'
-  ) IN (SELECT dedup_key FROM conditional_origin_keys))
+ WHERE evidence.type='object'
+  AND CASE WHEN evidence.type='object' THEN (
+   (json_extract(evidence.value,'$.subject_level')='module'
+          OR json_extract(evidence.value,'$.namespace') IS NULL
+          OR ?3='' OR json_extract(evidence.value,'$.namespace')=?3)
+ -- An enum-variant unknown_activation gap opens the enum container, never
+ -- the enclosing module's binding of the enum name (#13299).
+ AND NOT (gap.subject=targets.module_path || '::' || targets.name
+          AND gap.gap_kind='unknown_activation'
+          AND CASE WHEN evidence.type IS 'object'
+                   THEN json_extract(evidence.value,'$.subject_level') IS 'module'
+                        AND json_extract(evidence.value,'$.declaration_id') IS NOT NULL
+                   ELSE 0 END)
+   AND (json_extract(evidence.value,'$.binder_scope') IS NULL
+        OR json_extract(evidence.value,'$.member_blob')=0)
+   -- A scoped row is an obligation for this exact binding, never a module
+   -- inventory. The parent's binding of this module name can share the module's
+   -- rendered gap subject; it must not open names inside the module.
+   AND (json_type(evidence.value,'$.binder_scope') IS NULL
+        OR (gap.subject=targets.module_path || '::' || targets.name
+            AND json_extract(evidence.value,'$.member_blob')=0
+            AND json_extract(evidence.value,'$.binder_scope')=0
+            AND json_extract(evidence.value,'$.reason') NOT IN
+              ('InconsistentPrecedence','UnsupportedGlobConflictVisibility')))
+   -- The summary carries a richer rendition of this same conditional
+   -- producer. Retain one cause and preserve any other legacy evidence.
+   AND NOT (gap.gap_kind='unknown_activation'
+    AND json_array(
+     targets.summary_id, targets.module_path, evidence.value->>'subject_level',
+     evidence.value->>'member_blob', evidence.value->>'cfg_condition',
+     evidence.value->>'declaration_id', evidence.value->>'import_ordinal',
+     evidence.value->>'namespace'
+    ) IN (SELECT dedup_key FROM conditional_origin_keys))
+  ) ELSE 0 END = 1
  GROUP BY gap.summary_id,gap.gap_kind,gap.subject
+UNION ALL
+-- Malformed non-array, empty, or non-object inventory gap evidence fails closed
+-- in its own row so any surviving valid objects keep their exact named cause.
+-- Flat placement gaps (`unplaced_module`, `duplicate_placement`, and placement
+-- `unknown_activation` carrying an integer `$.activation`) legitimately omit
+-- `$.evidence` and are served by `OPEN_ROUTE`.
+SELECT json_object('evidence', json_array(json_object(
+ 'subject_level', CASE WHEN gap.subject=targets.module_path THEN 'module' ELSE 'binding' END,
+ 'boundary', 'workspace_local'
+)))
+FROM subjects AS targets
+ CROSS JOIN selected_rust_unit_summaries AS unit ON unit.summary_id=targets.summary_id
+ CROSS JOIN (SELECT 0 AS binding UNION ALL SELECT 1) AS subject_kind
+ CROSS JOIN main.rust_resolution_unit_summary_gaps AS gap
+ ON gap.summary_id=unit.summary_id
+ AND gap.gap_kind IN ('open_export_inventory','unknown_activation','unresolved_visibility','unplaced_module','duplicate_placement')
+ AND gap.subject=CASE subject_kind.binding WHEN 0 THEN targets.module_path ELSE targets.module_path || '::' || targets.name END
+WHERE (gap.gap_kind IN ('open_export_inventory','unresolved_visibility')
+  AND json_type(gap.detail,'$.evidence') IS NULL)
+ OR (gap.gap_kind='unknown_activation'
+  AND json_type(gap.detail,'$.evidence') IS NULL
+  AND json_type(gap.detail,'$.activation') IS NOT 'integer')
+ OR (json_type(gap.detail,'$.evidence') IS NOT NULL
+  AND json_type(gap.detail,'$.evidence') IS NOT 'array')
+ OR (json_type(gap.detail,'$.evidence')='array'
+  AND COALESCE(json_array_length(gap.detail,'$.evidence'), 0)=0)
+ OR EXISTS(
+  SELECT 1 FROM json_each(
+   CASE WHEN json_type(gap.detail,'$.evidence')='array' THEN json_extract(gap.detail,'$.evidence') END
+  ) AS bad WHERE bad.type IS NOT 'object'
+ )
+UNION ALL
+-- Unindexed external globs can supply an arbitrary name in any namespace. The owner
+-- publication carries wildcard blockers through glob chains, so a missing
+-- name is not a closed inventory. It does not retain per-hop visibility yet:
+-- retain the boundary conservatively even when a private hop may exclude it.
+-- The blocker selection above already excludes names with a complete strong
+-- binding. Only the requested owner contributes here: the extra macro root
+-- and macro-use owners serve their existing composition and prelude readers.
+-- Implicit language preludes are not authored glob blockers.
+-- A name the owner lists in its binding names is not missing: the owner's own
+-- resolution already considered it and recorded its complete certificate or
+-- per-name evidence. An explicit item, named import or extern crate shadows
+-- the glob for that name even when its unindexed target cannot be certified,
+-- so only an absent name takes this wildcard. A P2c summary publishes
+-- alternatives only for certified targets; an authored import of an unindexed
+-- dependency therefore remains visible through its own external_dependency
+-- import gap. Admit that gap only for a module-level, non-glob source import so
+-- a block-local binding or a name merely demanded through another module's glob
+-- cannot shadow this owner's glob.
+SELECT DISTINCT json_object('evidence',json_array(json_object(
+ 'subject_level','binding','reason','OpenBoundary',
+ 'boundary','external_declared_unindexed',
+ 'inventory',json_object('reason','UncertifiedExternalGlob'))))
+FROM blockers AS blocker
+WHERE blocker.summary_id=?1 AND blocker.module_path=?2
+ AND blocker.name='' AND blocker.reason='OpenBoundary'
+ AND blocker.boundary='external_declared_unindexed'
+ AND NOT EXISTS(SELECT 1 FROM rust_resolution_unit_summary_binding_names listed
+  WHERE listed.summary_id=blocker.summary_id AND listed.owner_handle=blocker.owner_handle
+   AND listed.namespace=blocker.namespace AND listed.name=?4
+   AND (EXISTS(SELECT 1 FROM rust_resolution_unit_summary_binding_alternatives explicit
+        WHERE explicit.summary_id=listed.summary_id
+         AND explicit.owner_handle=listed.owner_handle
+         AND explicit.namespace=listed.namespace AND explicit.name=listed.name
+         AND explicit.origin IN ('declaration','named_import'))
+    OR (blocker.namespace='type' AND EXISTS(
+     SELECT 1
+     FROM rust_resolution_unit_summary_gaps import_gap
+     JOIN json_each(import_gap.detail,'$.evidence') AS import_evidence
+     JOIN source_rust_import_targets authored
+      ON authored.blob_id=json_extract(import_evidence.value,'$.member_blob')
+     AND authored.ordinal=json_extract(import_evidence.value,'$.import_ordinal')
+     WHERE import_gap.summary_id=listed.summary_id
+      AND import_gap.gap_kind='external_dependency'
+      AND import_gap.subject=blocker.module_path || '::' || ?4
+      AND authored.bound_name=?4
+      AND authored.is_glob=0
+      AND authored.native_scope=0))))
 UNION ALL
 -- A rooted source demand may have no named row in the surface publication.
 -- Restore its binding boundary from the visible invocation inventory. A
 -- synthetic name probe does not ask for this additional source obligation.
 SELECT json_object('evidence',json_array(json_object(
- 'reason','OpenBoundary','boundary','workspace_local','inventory',json(evidence.value))))
+ 'reason','OpenBoundary','boundary','workspace_local','inventory',
+ CASE WHEN evidence.type='object' THEN json(evidence.value) END)))
 FROM evidence_blockers AS blocker
 CROSS JOIN main.rust_resolution_unit_summary_gaps AS gap
  ON gap.summary_id=blocker.summary_id AND gap.gap_kind='open_export_inventory'
  AND gap.subject=blocker.evidence_module_path
-CROSS JOIN json_each(gap.detail,'$.evidence') AS evidence
+CROSS JOIN json_each(
+ CASE WHEN json_type(gap.detail,'$.evidence')='array' THEN json_extract(gap.detail,'$.evidence') END
+) AS evidence
 WHERE blocker.name='' AND blocker.reason='UnsupportedMacroGeneratedModule'
  AND blocker.evidence_form='local' AND blocker.evidence_kind='macro'
+ AND evidence.type='object'
  AND evidence.value->>'reason'='UnsupportedMacroGeneratedModule'
  AND evidence.value->>'invocation_occurrence'=blocker.evidence_invocation_occurrence_id
  AND evidence.value->>'member_blob'=(SELECT member.blob_id
@@ -193,20 +299,43 @@ WHERE blocker.name='' AND blocker.reason='UnsupportedMacroGeneratedModule'
   WHERE named.namespace=?3 AND named.name=?4)
  AND EXISTS(
   SELECT 1 FROM selected_rust_unit_summaries unit
-  CROSS JOIN temp.selected_rust_root_route_coverage coverage
-  CROSS JOIN main.rust_placement_root_routes route
-   INDEXED BY rust_placement_root_routes_target
-   ON route.target_unit_key=unit.unit_key AND route.target_module_path=?2 AND route.target_name=?4
-   AND route.authority_digest=coverage.authority_digest
-  CROSS JOIN main.rust_placement_root_route_seals seal
-   ON seal.summary_id=route.summary_id AND seal.rel_path=route.rel_path
-   AND seal.blob_id=route.blob_id AND seal.authority_digest=route.authority_digest
-  CROSS JOIN temp.selected_resolution_mounts mount
-   INDEXED BY selected_resolution_mounts_blob_ordinal
-   ON mount.blob_id=route.blob_id AND mount.storage_language='rust'
-   AND mount.persisted_relative_path=route.rel_path
-  WHERE unit.summary_id=?1 AND seal.derivation_identity=coverage.derivation_identity
-  AND EXISTS(SELECT 1 FROM selected_rust_unit_summaries source WHERE source.summary_id=route.summary_id))
+  WHERE unit.summary_id=?1 AND EXISTS(
+   -- Enumerate distinct target digests, then only their selected products.
+   -- A digest may be shared by several distinct product keys.
+   WITH RECURSIVE products(digest) AS (
+    SELECT (SELECT min(r.authority_digest)
+     FROM main.rust_placement_root_routes r INDEXED BY rust_placement_root_routes_target
+     WHERE r.target_unit_key=unit.unit_key AND r.target_module_path=?2 AND r.target_name=?4)
+    UNION ALL
+    SELECT (SELECT min(r.authority_digest)
+     FROM main.rust_placement_root_routes r INDEXED BY rust_placement_root_routes_target
+     WHERE r.target_unit_key=unit.unit_key AND r.target_module_path=?2 AND r.target_name=?4
+      AND r.authority_digest>products.digest)
+    FROM products WHERE digest IS NOT NULL
+   )
+   SELECT 1 FROM products
+   CROSS JOIN temp.selected_rust_root_route_coverage coverage
+   CROSS JOIN main.rust_placement_root_route_selections selection
+    INDEXED BY rust_placement_root_route_selections_digest
+    ON selection.product_digest=products.digest AND selection.workspace_id=coverage.workspace_id
+   AND selection.lang='rust' AND selection.generation=coverage.generation
+   AND selection.valid_from<=coverage.revision
+   AND (selection.valid_until IS NULL OR coverage.revision<selection.valid_until)
+   CROSS JOIN main.rust_placement_root_routes route INDEXED BY rust_placement_root_routes_target
+    ON route.target_unit_key=unit.unit_key AND route.target_module_path=?2 AND route.target_name=?4
+   AND route.authority_digest=selection.product_digest AND route.summary_id=selection.summary_id
+   AND route.rel_path=selection.rel_path AND route.blob_id=selection.blob_id
+   CROSS JOIN temp.selected_rust_unit_summaries source
+    ON source.summary_id=selection.summary_id AND source.unit_key=selection.unit_key
+   CROSS JOIN main.rust_placement_root_route_seals seal
+    ON seal.summary_id=selection.summary_id AND seal.rel_path=selection.rel_path
+   AND seal.blob_id=selection.blob_id AND seal.authority_digest=selection.product_digest
+   AND seal.derivation_identity=coverage.derivation_identity
+   CROSS JOIN temp.selected_resolution_mounts mount
+    INDEXED BY selected_resolution_mounts_blob_ordinal
+    ON mount.blob_id=selection.blob_id AND mount.storage_language='rust'
+   AND mount.persisted_relative_path=selection.rel_path
+   WHERE products.digest IS NOT NULL))
 UNION ALL
 SELECT CASE WHEN missing_evidence THEN json_object('evidence',json_array(
         json_object('reason','UnknownActivation','subject',subject)))
@@ -254,6 +383,59 @@ WHERE blocker.name<>'' AND blocker.reason='unknown_activation'
      AND origin.value->>'member_blob'=member.blob_id
      AND origin.value->>'declaration_id'=blocker.evidence_declaration_id
    ELSE true END
+ )
+UNION ALL
+-- A positive named direct cfg blocker must still fail closed if store damage
+-- drops a linked decision or removes/mutates its exact mirror element (#15058).
+-- Emit at most one binding-level UnsupportedSemantic row per damaged blocker
+-- without duplicating any surviving valid linked origins.
+SELECT json_object('evidence',json_array(json_object('subject_level','binding','boundary',blocker.boundary)))
+FROM blockers AS blocker
+WHERE blocker.name<>'' AND blocker.reason='unknown_activation'
+ AND blocker.evidence_form<>'foreign'
+ AND blocker.evidence_module_path=blocker.module_path
+ AND blocker.inventory_decision_count>0
+ AND (
+  (SELECT COUNT(*)
+   FROM main.rust_summary_inventory_blocker_links AS link
+   CROSS JOIN main.rust_summary_inventory_decisions AS decision
+    ON decision.summary_id=link.summary_id AND decision.decision_id=link.decision_id
+   WHERE link.summary_id=blocker.summary_id
+    AND link.owner_handle=blocker.owner_handle
+    AND link.namespace=blocker.namespace
+    AND link.name=blocker.name
+    AND link.blocker_ordinal=blocker.blocker_ordinal) <> blocker.inventory_decision_count
+  OR EXISTS(
+   SELECT 1
+   FROM main.rust_summary_inventory_blocker_links AS link
+   CROSS JOIN main.rust_summary_inventory_decisions AS decision
+    ON decision.summary_id=link.summary_id AND decision.decision_id=link.decision_id
+   LEFT JOIN main.rust_resolution_unit_summary_gaps AS gap
+    ON gap.summary_id=decision.summary_id
+   AND gap.gap_kind=decision.gap_kind
+   AND gap.subject=decision.mirror_subject
+   WHERE link.summary_id=blocker.summary_id
+    AND link.owner_handle=blocker.owner_handle
+    AND link.namespace=blocker.namespace
+    AND link.name=blocker.name
+    AND link.blocker_ordinal=blocker.blocker_ordinal
+    AND CASE
+     WHEN gap.summary_id IS NOT NULL
+      AND json_valid(decision.detail, 9)=1
+      AND json_valid(gap.detail, 9)=1
+      AND decision.mirror_element_ordinal>=0
+     THEN CASE
+      WHEN json_type(gap.detail,'$.evidence')='array'
+      THEN CASE
+       WHEN json_type(gap.detail,'$.evidence[' || decision.mirror_element_ordinal || ']')='object'
+       THEN json(json_extract(gap.detail,'$.evidence[' || decision.mirror_element_ordinal || ']'))=json(decision.detail)
+       ELSE 0
+      END
+      ELSE 0
+     END
+     ELSE 0
+    END IS NOT 1
+  )
  )
 UNION ALL
 -- The crate declared the items of a module's decided item-macro invocations

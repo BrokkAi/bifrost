@@ -34,7 +34,7 @@ const canonicalSkills = [
   "./skills/bifrost-policy-checking",
 ];
 assert.deepEqual(manifest.pi.skills, canonicalSkills);
-assert.equal(manifest.dependencies["@modelcontextprotocol/sdk"], "1.29.0");
+assert.equal(manifest.dependencies["@modelcontextprotocol/sdk"], "1.32.0");
 assert.equal(manifest.peerDependencies["@earendil-works/pi-coding-agent"], "*");
 assert.equal(manifest.peerDependencies["@earendil-works/pi-tui"], "*");
 assert.equal(manifest.peerDependencies.typebox, "*");

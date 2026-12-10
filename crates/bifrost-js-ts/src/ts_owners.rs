@@ -18,6 +18,7 @@
 //! that only read declaration ranges take `&dyn CodeUnitIndex` instead, so their
 //! framework callers need no downcast at all.
 
+use crate::compatible_source::read_compatible_source_or_incomplete;
 use crate::imports::{
     resolve_js_ts_direct_import_candidates, resolve_js_ts_module_binding_candidates,
 };
@@ -31,6 +32,7 @@ use crate::syntax::{
 };
 use crate::tsconfig::AliasResolver;
 use crate::type_text::{
+    jsts_strict_type_space_candidates, jsts_strict_value_space_candidates,
     jsts_type_space_candidates, jsts_unit_is_type_only, jsts_value_space_candidates,
     ts_clean_type_text,
 };
@@ -38,6 +40,8 @@ use brokk_bifrost_core::analyzer::definition_lookup::sort_units;
 use brokk_bifrost_core::analyzer::js_ts_facts::{
     JsTsDeclarationFact, JsTsSourceTypeId, JsTsTypeShape,
 };
+use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
+use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
 use brokk_bifrost_core::analyzer::usages::model::{ImportBinding, ImportKind};
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::{
     ReceiverAnalysisBudget, ReceiverAnalysisOutcome,
@@ -107,9 +111,9 @@ pub fn jsts_member_candidates(
         candidates.extend(support.fqn(&format!("{}.{}", receiver.fq_name(), member)));
     }
     if value_position {
-        jsts_value_space_candidates(host, candidates)
+        jsts_strict_value_space_candidates(host, candidates)
     } else {
-        jsts_type_space_candidates(host, candidates)
+        jsts_strict_type_space_candidates(host, candidates)
     }
 }
 
@@ -126,18 +130,33 @@ pub fn ts_direct_object_literal_value(node: Node<'_>) -> Option<Node<'_>> {
 /// The expression inside parentheses and `as`, `satisfies` and `<T>` type
 /// assertions. `None` when a recovered wrapper has no operand.
 pub fn ts_unwrap_expression(mut node: Node<'_>) -> Option<Node<'_>> {
-    loop {
-        node = match node.kind() {
-            "as_expression" | "satisfies_expression" | "type_assertion" => {
-                ts_type_wrapper_operand(node)?
-            }
-            "parenthesized_expression" => {
-                let mut cursor = node.walk();
-                node.named_children(&mut cursor)
-                    .find(|child| !child.is_extra())?
-            }
-            _ => return Some(node),
-        };
+    while is_ts_expression_wrapper(node) {
+        node = ts_wrapper_operand(node)?;
+    }
+    Some(node)
+}
+
+/// Whether `node` is one of the wrappers `ts_unwrap_expression` removes.
+fn is_ts_expression_wrapper(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "as_expression" | "satisfies_expression" | "type_assertion" | "parenthesized_expression"
+    )
+}
+
+/// The immediate operand of one wrapper `ts_unwrap_expression` removes. `None`
+/// for any other node or a recovered wrapper without an operand.
+pub fn ts_wrapper_operand(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
+        "as_expression" | "satisfies_expression" | "type_assertion" => {
+            ts_type_wrapper_operand(node)
+        }
+        "parenthesized_expression" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .find(|child| !child.is_extra())
+        }
+        _ => None,
     }
 }
 
@@ -152,7 +171,7 @@ pub fn ts_receiver_owner_candidates_at_byte(
     aliases: &AliasResolver,
     receiver: &str,
     byte: usize,
-) -> Vec<CodeUnit> {
+) -> Result<Vec<CodeUnit>, QueryReadIncomplete> {
     ts_receiver_owner_candidates_at_byte_with_resolution(
         host,
         support,
@@ -187,14 +206,19 @@ fn ts_receiver_owner_candidates_at_byte_with_resolution(
     byte: usize,
     depth: usize,
     resolution: &TsReceiverResolution,
-) -> Vec<CodeUnit> {
+) -> Result<Vec<CodeUnit>, QueryReadIncomplete> {
+    if smallest_named_node_covering(root, byte, byte).is_some_and(|focus| {
+        crate::syntax::reads_uninitialized_enclosing_binder(focus, source, receiver)
+    }) {
+        return Ok(Vec::new());
+    }
     if receiver == "this"
         && let Some(owner) = jsts_enclosing_class(host, file, byte)
     {
-        return vec![owner];
+        return Ok(vec![owner]);
     }
     let Some(scope) = jsts_enclosing_function_scope(root, byte) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let key = TsReceiverResolutionKey {
         scope_id: scope.id(),
@@ -202,7 +226,7 @@ fn ts_receiver_owner_candidates_at_byte_with_resolution(
         byte,
     };
     let Some(_guard) = resolution.enter(key) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
 
     // Parameter and callback annotations seed the same conservative history
@@ -215,7 +239,7 @@ fn ts_receiver_owner_candidates_at_byte_with_resolution(
     if initial_owners.is_empty() {
         initial_owners.extend(ts_receiver_owners_from_contextual_callback(
             host, support, file, source, root, imports, aliases, scope, receiver, resolution,
-        ));
+        )?);
     }
     let mut candidates = ts_receiver_owners_from_local_bindings(
         host,
@@ -231,10 +255,10 @@ fn ts_receiver_owner_candidates_at_byte_with_resolution(
         depth,
         initial_owners,
         resolution,
-    );
+    )?;
     sort_units(&mut candidates);
     candidates.dedup();
-    candidates
+    Ok(candidates)
 }
 
 fn jsts_enclosing_class(
@@ -386,20 +410,20 @@ fn ts_receiver_owners_from_contextual_callback(
     scope: Node<'_>,
     receiver: &str,
     resolution: &TsReceiverResolution,
-) -> Vec<CodeUnit> {
+) -> Result<Vec<CodeUnit>, QueryReadIncomplete> {
     let Some(callback_parameter_index) = ts_callback_parameter_index(scope, source, receiver)
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Some((call, argument_index)) = ts_callback_argument_context(scope) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Some(function) = call.child_by_field_name("function") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let callees = ts_call_expression_callees(
         host, support, file, source, root, imports, aliases, function, 0, resolution,
-    );
+    )?;
 
     let mut owners = Vec::new();
     for callee in callees {
@@ -412,7 +436,7 @@ fn ts_receiver_owners_from_contextual_callback(
             0,
         ));
     }
-    owners
+    Ok(owners)
 }
 
 fn ts_callback_parameter_index(scope: Node<'_>, source: &str, receiver: &str) -> Option<usize> {
@@ -525,9 +549,9 @@ fn ts_receiver_owners_from_local_bindings(
     depth: usize,
     initial_owners: Vec<CodeUnit>,
     resolution: &TsReceiverResolution,
-) -> Vec<CodeUnit> {
+) -> Result<Vec<CodeUnit>, QueryReadIncomplete> {
     if depth > 8 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut owners = ReceiverOwnerWrites::Unseen;
     if !initial_owners.is_empty() {
@@ -548,13 +572,13 @@ fn ts_receiver_owners_from_local_bindings(
         depth,
         &mut owners,
         resolution,
-    );
-    match owners {
+    )?;
+    Ok(match owners {
         ReceiverOwnerWrites::Owners(owners) => owners,
         ReceiverOwnerWrites::Unseen
         | ReceiverOwnerWrites::Unknown
         | ReceiverOwnerWrites::Conflicted => Vec::new(),
-    }
+    })
 }
 
 enum ReceiverOwnerWrites {
@@ -599,11 +623,18 @@ fn ts_collect_receiver_owners_from_bindings(
     depth: usize,
     out: &mut ReceiverOwnerWrites,
     resolution: &TsReceiverResolution,
-) {
+) -> Result<(), QueryReadIncomplete> {
+    // A write whose value could not be examined leaves the receiver's owner
+    // unknown, so the first such gap fails the whole collection instead of
+    // letting the writes that did resolve stand for the receiver.
+    let mut gap: Option<QueryReadIncomplete> = None;
     visit_local_receiver_binding_writes(node, root_id, source, receiver, before_byte, |node| {
+        if gap.is_some() {
+            return;
+        }
         if node.kind() == "variable_declarator" {
             if let Some(value) = node.child_by_field_name("value") {
-                let initialized = ts_expression_property_owners(
+                let initialized = match ts_expression_property_owners(
                     host,
                     support,
                     file,
@@ -614,7 +645,13 @@ fn ts_collect_receiver_owners_from_bindings(
                     value,
                     depth + 1,
                     resolution,
-                );
+                ) {
+                    Ok(owners) => owners,
+                    Err(reason) => {
+                        gap = Some(reason);
+                        return;
+                    }
+                };
                 // An annotation is a structural contract, not a second
                 // nominal runtime owner. When an initializer exists, its
                 // structured value evidence is authoritative; an unresolved
@@ -638,6 +675,7 @@ fn ts_collect_receiver_owners_from_bindings(
                     ReceiverAnalysisOutcome::Unknown
                     | ReceiverAnalysisOutcome::Incomplete { .. }
                     | ReceiverAnalysisOutcome::Unsupported { .. }
+                    | ReceiverAnalysisOutcome::Stopped { .. }
                     | ReceiverAnalysisOutcome::ExceededBudget { .. } => Vec::new(),
                 };
                 out.record(annotated);
@@ -645,26 +683,31 @@ fn ts_collect_receiver_owners_from_bindings(
         }
 
         if node.kind() == "assignment_expression" {
-            let latest = node
-                .child_by_field_name("right")
-                .map(|value| {
-                    ts_expression_property_owners(
-                        host,
-                        support,
-                        file,
-                        source,
-                        root,
-                        imports,
-                        aliases,
-                        value,
-                        depth + 1,
-                        resolution,
-                    )
-                })
-                .unwrap_or_default();
+            let latest = match node.child_by_field_name("right") {
+                Some(value) => match ts_expression_property_owners(
+                    host,
+                    support,
+                    file,
+                    source,
+                    root,
+                    imports,
+                    aliases,
+                    value,
+                    depth + 1,
+                    resolution,
+                ) {
+                    Ok(owners) => owners,
+                    Err(reason) => {
+                        gap = Some(reason);
+                        return;
+                    }
+                },
+                None => Vec::new(),
+            };
             out.record(latest);
         }
     });
+    gap.map_or(Ok(()), Err)
 }
 
 fn is_nested_local_receiver_scope(node: Node<'_>, root_id: usize) -> bool {
@@ -726,57 +769,54 @@ fn ts_expression_property_owners(
     expression: Node<'_>,
     depth: usize,
     resolution: &TsReceiverResolution,
-) -> Vec<CodeUnit> {
+) -> Result<Vec<CodeUnit>, QueryReadIncomplete> {
     if depth > 8 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     match expression.kind() {
-        "call_expression" => expression
-            .child_by_field_name("function")
-            .map(|function| {
-                let callees = ts_call_expression_callees(
-                    host,
-                    support,
-                    file,
-                    source,
-                    root,
-                    imports,
-                    aliases,
-                    function,
-                    depth + 1,
-                    resolution,
-                );
-                ts_expand_call_return_property_owners_with_resolution(
-                    host,
-                    support,
-                    callees,
-                    depth + 1,
-                    resolution,
-                )
-            })
-            .unwrap_or_default(),
+        "call_expression" => {
+            let Some(function) = expression.child_by_field_name("function") else {
+                return Ok(Vec::new());
+            };
+            let callees = ts_call_expression_callees(
+                host,
+                support,
+                file,
+                source,
+                root,
+                imports,
+                aliases,
+                function,
+                depth + 1,
+                resolution,
+            )?;
+            ts_expand_call_return_property_owners_with_resolution(
+                host,
+                support,
+                callees,
+                depth + 1,
+                resolution,
+            )
+        }
         "await_expression" => {
             let mut cursor = expression.walk();
-            expression
-                .named_children(&mut cursor)
-                .next()
-                .map(|child| {
-                    ts_expression_property_owners(
-                        host,
-                        support,
-                        file,
-                        source,
-                        root,
-                        imports,
-                        aliases,
-                        child,
-                        depth + 1,
-                        resolution,
-                    )
-                })
-                .unwrap_or_default()
+            let Some(child) = expression.named_children(&mut cursor).next() else {
+                return Ok(Vec::new());
+            };
+            ts_expression_property_owners(
+                host,
+                support,
+                file,
+                source,
+                root,
+                imports,
+                aliases,
+                child,
+                depth + 1,
+                resolution,
+            )
         }
-        "new_expression" => expression
+        "new_expression" => Ok(expression
             .child_by_field_name("constructor")
             .map(|constructor| {
                 jsts_constructor_owner_candidates(
@@ -791,45 +831,41 @@ fn ts_expression_property_owners(
                     false,
                 )
             })
-            .unwrap_or_default(),
+            .unwrap_or_default()),
         "as_expression" | "satisfies_expression" | "type_assertion" => {
-            ts_type_wrapper_type(expression)
-                .map(|type_node| {
-                    ts_resolve_type_node_to_property_owner_outcome(
-                        host,
-                        support,
-                        file,
-                        source,
-                        imports,
-                        aliases,
-                        type_node,
-                        depth + 1,
-                        ReceiverAnalysisBudget::default(),
-                    )
-                    .values()
-                    .map(|values| values.to_vec())
-                    .unwrap_or_default()
-                })
-                .unwrap_or_else(|| {
-                    ts_type_wrapper_operand(expression)
-                        .map(|child| {
-                            ts_expression_property_owners(
-                                host,
-                                support,
-                                file,
-                                source,
-                                root,
-                                imports,
-                                aliases,
-                                child,
-                                depth + 1,
-                                resolution,
-                            )
-                        })
-                        .unwrap_or_default()
-                })
+            if let Some(type_node) = ts_type_wrapper_type(expression) {
+                return Ok(ts_resolve_type_node_to_property_owner_outcome(
+                    host,
+                    support,
+                    file,
+                    source,
+                    imports,
+                    aliases,
+                    type_node,
+                    depth + 1,
+                    ReceiverAnalysisBudget::default(),
+                )
+                .values()
+                .map(|values| values.to_vec())
+                .unwrap_or_default());
+            }
+            match ts_type_wrapper_operand(expression) {
+                Some(child) => ts_expression_property_owners(
+                    host,
+                    support,
+                    file,
+                    source,
+                    root,
+                    imports,
+                    aliases,
+                    child,
+                    depth + 1,
+                    resolution,
+                ),
+                None => Ok(Vec::new()),
+            }
         }
-        _ => Vec::new(),
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -858,6 +894,10 @@ pub fn jsts_constructor_owner_candidates(
         Some(aliases),
         value_position,
     )
+    .unwrap_or_else(|gap| {
+        host.record_read_gap(gap);
+        Some(Vec::new())
+    })
     .unwrap_or_else(|| {
         if imports.binding(name).is_some() {
             Vec::new()
@@ -893,19 +933,19 @@ pub fn ts_call_expression_callees(
     function: Node<'_>,
     depth: usize,
     resolution: &TsReceiverResolution,
-) -> Vec<CodeUnit> {
+) -> Result<Vec<CodeUnit>, QueryReadIncomplete> {
     if depth > 8 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if function.kind() == "member_expression" {
         let Some(object) = function.child_by_field_name("object") else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let Some(property) = function
             .child_by_field_name("property")
             .and_then(|property| ts_simple_call_reference_name(property, source))
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if let Some(namespace) = source
             .get(object.start_byte()..object.end_byte())
@@ -926,7 +966,8 @@ pub fn ts_call_expression_callees(
                 &property,
                 Some(aliases),
                 true,
-            );
+            )
+            .into_result(file, &binding.module_specifier);
         }
         let receiver_owners = ts_expression_receiver_owners(
             host,
@@ -939,19 +980,21 @@ pub fn ts_call_expression_callees(
             object,
             depth + 1,
             resolution,
-        );
-        let callees = jsts_member_candidates(host, support, receiver_owners, &property, true);
-        if !callees.is_empty() {
-            return callees;
-        }
-        return Vec::new();
+        )?;
+        return Ok(jsts_member_candidates(
+            host,
+            support,
+            receiver_owners,
+            &property,
+            true,
+        ));
     }
 
-    ts_simple_call_reference_name(function, source)
+    Ok(ts_simple_call_reference_name(function, source)
         .map(|name| {
             ts_identifier_candidates(host, support, file, source, imports, aliases, &name, true)
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -966,9 +1009,9 @@ fn ts_expression_receiver_owners(
     expression: Node<'_>,
     depth: usize,
     resolution: &TsReceiverResolution,
-) -> Vec<CodeUnit> {
+) -> Result<Vec<CodeUnit>, QueryReadIncomplete> {
     if depth > 8 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     match expression.kind() {
         "identifier" | "this" => {
@@ -976,7 +1019,7 @@ fn ts_expression_receiver_owners(
                 .get(expression.start_byte()..expression.end_byte())
                 .map(str::trim)
             else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             ts_receiver_owner_candidates_at_byte_with_resolution(
                 host,
@@ -1082,6 +1125,10 @@ pub fn jsts_identifier_candidates_unfiltered(
         Some(aliases),
         value_position,
     )
+    .unwrap_or_else(|gap| {
+        host.record_read_gap(gap);
+        Some(Vec::new())
+    })
     .unwrap_or_else(|| {
         if imports.binding(name).is_some() {
             Vec::new()
@@ -1144,6 +1191,10 @@ pub fn ts_resolve_type_text_to_property_owners(
 /// plus one open arm remains ambiguous instead of becoming falsely precise.
 /// Known non-object arms (`null`, `undefined`, and `never`) contribute no
 /// receiver evidence and therefore do not make a nullable receiver open.
+///
+/// A return-property expansion of an alias or function candidate whose source
+/// the selected view cannot supply is a gap: it is recorded on the request and
+/// the whole answer is `Incomplete`, never a closed owner set.
 #[allow(clippy::too_many_arguments)]
 pub fn ts_resolve_type_node_to_property_owner_outcome(
     host: &dyn JsTsSource,
@@ -1156,10 +1207,40 @@ pub fn ts_resolve_type_node_to_property_owner_outcome(
     depth: usize,
     budget: ReceiverAnalysisBudget,
 ) -> ReceiverAnalysisOutcome<CodeUnit> {
+    ts_resolve_type_node_to_owner_outcome_checked(
+        host, support, file, source, imports, aliases, type_node, depth, budget,
+    )
+    .unwrap_or_else(|gap| incomplete_owner_outcome(host, gap))
+}
+
+/// A gap met while expanding owners: report it on the request and leave the
+/// answer open.
+fn incomplete_owner_outcome(
+    host: &dyn JsTsSource,
+    gap: QueryReadIncomplete,
+) -> ReceiverAnalysisOutcome<CodeUnit> {
+    host.record_read_gap(gap);
+    ReceiverAnalysisOutcome::Incomplete {
+        candidates: Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ts_resolve_type_node_to_owner_outcome_checked(
+    host: &dyn JsTsSource,
+    support: &dyn BoundedDefinitionLookup,
+    file: &ProjectFile,
+    source: &str,
+    imports: &JsTsImportBinder,
+    aliases: &AliasResolver,
+    type_node: Node<'_>,
+    depth: usize,
+    budget: ReceiverAnalysisBudget,
+) -> Result<ReceiverAnalysisOutcome<CodeUnit>, QueryReadIncomplete> {
     if depth > 8 {
-        return ReceiverAnalysisOutcome::ExceededBudget {
+        return Ok(ReceiverAnalysisOutcome::ExceededBudget {
             limit: "type_resolution_depth",
-        };
+        });
     }
 
     let mut stack = vec![(type_node, depth)];
@@ -1216,7 +1297,7 @@ pub fn ts_resolve_type_node_to_property_owner_outcome(
                 } else {
                     outcomes.push(ts_resolve_named_type_node(
                         host, support, file, source, imports, aliases, name, node_depth, budget,
-                    ));
+                    )?);
                 }
             }
             "type_query" => {
@@ -1228,21 +1309,23 @@ pub fn ts_resolve_type_node_to_property_owner_outcome(
                     host, support, file, source, imports, aliases, target, true,
                 );
                 outcomes.push(ReceiverAnalysisOutcome::single_precise_or_ambiguous(
-                    ts_expand_property_owners(host, support, candidates, node_depth + 1),
+                    ts_expand_property_owners(host, support, candidates, node_depth + 1)?,
                     budget,
                 ));
             }
             "type_identifier" | "nested_type_identifier" => {
                 outcomes.push(ts_resolve_named_type_node(
                     host, support, file, source, imports, aliases, node, node_depth, budget,
-                ));
+                )?);
             }
             "predefined_type" | "literal_type" if known_non_receiver_type(node, source) => {}
             _ => outcomes.push(ReceiverAnalysisOutcome::Unknown),
         }
     }
 
-    ReceiverAnalysisOutcome::merge_branch_outcomes(outcomes, budget)
+    Ok(ReceiverAnalysisOutcome::merge_branch_outcomes(
+        outcomes, budget,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1256,11 +1339,13 @@ fn ts_resolve_named_type_node(
     node: Node<'_>,
     depth: usize,
     budget: ReceiverAnalysisBudget,
-) -> ReceiverAnalysisOutcome<CodeUnit> {
+) -> Result<ReceiverAnalysisOutcome<CodeUnit>, QueryReadIncomplete> {
     let candidates =
         ts_named_type_candidates(host, support, file, source, imports, aliases, node, false);
-    let owners = ts_expand_property_owners(host, support, candidates, depth + 1);
-    ReceiverAnalysisOutcome::single_precise_or_ambiguous(owners, budget)
+    let owners = ts_expand_property_owners(host, support, candidates, depth + 1)?;
+    Ok(ReceiverAnalysisOutcome::single_precise_or_ambiguous(
+        owners, budget,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1332,6 +1417,10 @@ fn ts_named_type_path_candidates(
             member,
             value_position,
         )
+        .unwrap_or_else(|gap| {
+            host.record_read_gap(gap);
+            Some(Vec::new())
+        })
         .expect("the namespace import was checked above")
     } else if has_qualified_tail {
         // A namespace/module qualifier is neither purely a type nor purely a
@@ -1372,14 +1461,14 @@ pub fn ts_namespace_import_member_candidates(
     aliases: &AliasResolver,
     member: &str,
     value_position: bool,
-) -> Option<Vec<CodeUnit>> {
+) -> Result<Option<Vec<CodeUnit>>, QueryReadIncomplete> {
     if !matches!(
         binding.kind,
         ImportKind::Namespace | ImportKind::CommonJsRequire
     ) {
-        return None;
+        return Ok(None);
     }
-    Some(resolve_js_ts_module_binding_candidates(
+    resolve_js_ts_module_binding_candidates(
         host,
         support,
         Language::TypeScript,
@@ -1388,7 +1477,9 @@ pub fn ts_namespace_import_member_candidates(
         member,
         Some(aliases),
         value_position,
-    ))
+    )
+    .into_result(file, &binding.module_specifier)
+    .map(Some)
 }
 
 fn source_declarations_for_unit<'a>(
@@ -1415,6 +1506,21 @@ pub(crate) fn ts_resolve_source_type_to_property_owner_outcome(
     depth: usize,
     budget: ReceiverAnalysisBudget,
 ) -> ReceiverAnalysisOutcome<CodeUnit> {
+    ts_resolve_source_type_to_owner_outcome_checked(
+        host, support, file, facts, type_id, depth, budget,
+    )
+    .unwrap_or_else(|gap| incomplete_owner_outcome(host, gap))
+}
+
+fn ts_resolve_source_type_to_owner_outcome_checked(
+    host: &dyn JsTsSource,
+    support: &dyn BoundedDefinitionLookup,
+    file: &ProjectFile,
+    facts: &JsTsFileSourceFacts,
+    type_id: JsTsSourceTypeId,
+    depth: usize,
+    budget: ReceiverAnalysisBudget,
+) -> Result<ReceiverAnalysisOutcome<CodeUnit>, QueryReadIncomplete> {
     let imports = JsTsImportBinder::from_source_facts(&facts.facts, &facts.imports, &facts.source);
     let aliases = host.alias_resolver().as_ref();
     let mut pending = vec![(type_id, depth, false)];
@@ -1468,7 +1574,7 @@ pub(crate) fn ts_resolve_source_type_to_property_owner_outcome(
                     path,
                     value_position,
                 );
-                let owners = ts_expand_property_owners(host, support, candidates, depth + 1);
+                let owners = ts_expand_property_owners(host, support, candidates, depth + 1)?;
                 outcomes.push(ReceiverAnalysisOutcome::single_precise_or_ambiguous(
                     owners, budget,
                 ));
@@ -1477,7 +1583,9 @@ pub(crate) fn ts_resolve_source_type_to_property_owner_outcome(
             _ => outcomes.push(ReceiverAnalysisOutcome::Unknown),
         }
     }
-    ReceiverAnalysisOutcome::merge_branch_outcomes(outcomes, budget)
+    Ok(ReceiverAnalysisOutcome::merge_branch_outcomes(
+        outcomes, budget,
+    ))
 }
 
 pub(crate) fn ts_source_type_property_owners(
@@ -1548,9 +1656,9 @@ fn ts_expand_property_owners(
     support: &dyn BoundedDefinitionLookup,
     candidates: Vec<CodeUnit>,
     depth: usize,
-) -> Vec<CodeUnit> {
+) -> Result<Vec<CodeUnit>, QueryReadIncomplete> {
     if depth > 8 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut owners = Vec::new();
     for candidate in candidates {
@@ -1561,19 +1669,25 @@ fn ts_expand_property_owners(
             let Some(facts) = host.source_facts(candidate.source()) else {
                 continue;
             };
-            let expanded = source_declarations_for_unit(&facts, &candidate)
+            let mut expanded = Vec::new();
+            for type_id in source_declarations_for_unit(&facts, &candidate)
                 .filter_map(|declaration| declaration.alias_type)
-                .flat_map(|type_id| {
-                    ts_source_type_property_owners(
-                        host,
-                        support,
-                        candidate.source(),
-                        &facts,
-                        type_id,
-                        depth + 1,
-                    )
-                })
-                .collect::<Vec<_>>();
+            {
+                // A gap in the alias expansion must not leave the alias itself
+                // standing as the owner, so it fails the expansion.
+                let outcome = ts_resolve_source_type_to_owner_outcome_checked(
+                    host,
+                    support,
+                    candidate.source(),
+                    &facts,
+                    type_id,
+                    depth + 1,
+                    ReceiverAnalysisBudget::default(),
+                )?;
+                if let Some(values) = outcome.values() {
+                    expanded.extend(values.iter().cloned());
+                }
+            }
             if expanded.is_empty() {
                 owners.push(candidate);
             } else {
@@ -1586,14 +1700,14 @@ fn ts_expand_property_owners(
                 support,
                 &candidate,
                 depth + 1,
-            ));
+            )?);
         } else {
             owners.push(candidate);
         }
     }
     sort_units(&mut owners);
     owners.dedup();
-    owners
+    Ok(owners)
 }
 
 /// Entry point for a caller outside the recursive cluster, which starts a fresh
@@ -1605,7 +1719,7 @@ pub fn ts_expand_call_return_property_owners(
     support: &dyn BoundedDefinitionLookup,
     callees: Vec<CodeUnit>,
     depth: usize,
-) -> Vec<CodeUnit> {
+) -> Result<Vec<CodeUnit>, QueryReadIncomplete> {
     ts_expand_call_return_property_owners_with_resolution(
         host,
         support,
@@ -1621,13 +1735,13 @@ fn ts_expand_call_return_property_owners_with_resolution(
     callees: Vec<CodeUnit>,
     depth: usize,
     resolution: &TsReceiverResolution,
-) -> Vec<CodeUnit> {
+) -> Result<Vec<CodeUnit>, QueryReadIncomplete> {
     if depth > 8 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut owners = Vec::new();
     for callee in callees.into_iter().filter(|callee| callee.is_function()) {
-        if jsts_function_returns_direct_object_literal(host, &callee) {
+        if jsts_function_returns_direct_object_literal(host, &callee)? {
             owners.push(callee.clone());
         }
         owners.extend(ts_function_return_property_owners_with_resolution(
@@ -1636,23 +1750,33 @@ fn ts_expand_call_return_property_owners_with_resolution(
             &callee,
             depth + 1,
             resolution,
-        ));
+        )?);
     }
     sort_units(&mut owners);
     owners.dedup();
-    owners
+    Ok(owners)
 }
 
+/// Whether the function directly returns an object literal.
+///
+/// `Ok(false)` is a negative shape decision, so only a compatible source that
+/// was read and parsed can establish it. A source the selected view cannot
+/// supply, one that is not the indexed source, or one that does not parse is
+/// `StructureUnavailable`. A file this analyzer does not own never had indexed
+/// evidence to pair with a source and answers `Ok(false)`.
 fn jsts_function_returns_direct_object_literal(
     unit_index: &dyn CodeUnitIndex,
     function: &CodeUnit,
-) -> bool {
-    let Ok(source) = function.source().read_to_string() else {
-        return false;
-    };
+) -> Result<bool, QueryReadIncomplete> {
+    if !unit_index.owns_source_file(function.source()) {
+        return Ok(false);
+    }
+    let source = read_compatible_source_or_incomplete(unit_index, function.source())?;
     let language = brokk_bifrost_core::analyzer::common::language_for_file(function.source());
     let Some(tree) = parse_js_ts_tree(function.source(), &source, language) else {
-        return false;
+        return Err(QueryReadIncomplete::StructureUnavailable(
+            function.source().clone(),
+        ));
     };
     for indexed_node in ts_nodes_for_code_unit(unit_index, function, tree.root_node()) {
         let function_node = jsts_indexed_callable_node(indexed_node).unwrap_or(indexed_node);
@@ -1662,7 +1786,7 @@ fn jsts_function_returns_direct_object_literal(
                 .and_then(ts_direct_object_literal_value)
                 .is_some()
         {
-            return true;
+            return Ok(true);
         }
         let mut stack = vec![function_node];
         while let Some(node) = stack.pop() {
@@ -1685,18 +1809,14 @@ fn jsts_function_returns_direct_object_literal(
                     .and_then(ts_direct_object_literal_value)
                     .is_some()
                 {
-                    return true;
+                    return Ok(true);
                 }
                 continue;
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push(child);
-                }
-            }
+            push_named_children_reversed(node, &mut stack);
         }
     }
-    false
+    Ok(false)
 }
 
 /// The callable an indexed declaration node wraps.
@@ -1735,7 +1855,7 @@ pub fn ts_function_return_property_owners(
     support: &dyn BoundedDefinitionLookup,
     function: &CodeUnit,
     depth: usize,
-) -> Vec<CodeUnit> {
+) -> Result<Vec<CodeUnit>, QueryReadIncomplete> {
     ts_function_return_property_owners_with_resolution(
         host,
         support,
@@ -1745,39 +1865,57 @@ pub fn ts_function_return_property_owners(
     )
 }
 
+/// The owners a function's declared return type and its `return` expressions
+/// expose.
+///
+/// The compatible source is acquired before the facts check: a function whose
+/// body cannot be examined has no body evidence, and its declared return type
+/// alone must not stand in for the body (the annotation is structural, the
+/// body decides the nominal owner). A file this analyzer does not own has no
+/// indexed evidence and answers no owners. Missing facts or a failed parse of
+/// an owned file are `StructureUnavailable`.
 fn ts_function_return_property_owners_with_resolution(
     host: &dyn JsTsSource,
     support: &dyn BoundedDefinitionLookup,
     function: &CodeUnit,
     depth: usize,
     resolution: &TsReceiverResolution,
-) -> Vec<CodeUnit> {
+) -> Result<Vec<CodeUnit>, QueryReadIncomplete> {
     if depth > 8 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    if !host.owns_source_file(function.source()) {
+        return Ok(Vec::new());
+    }
+    let source = read_compatible_source_or_incomplete(host, function.source())?;
     let Some(facts) = host.source_facts(function.source()) else {
-        return Vec::new();
+        return Err(QueryReadIncomplete::StructureUnavailable(
+            function.source().clone(),
+        ));
     };
-    let mut owners = source_declarations_for_unit(&facts, function)
+    let mut owners = Vec::new();
+    for type_id in source_declarations_for_unit(&facts, function)
         .filter_map(|declaration| declaration.return_type)
-        .flat_map(|type_id| {
-            ts_source_type_property_owners(
-                host,
-                support,
-                function.source(),
-                &facts,
-                type_id,
-                depth + 1,
-            )
-        })
-        .collect::<Vec<_>>();
+    {
+        let outcome = ts_resolve_source_type_to_owner_outcome_checked(
+            host,
+            support,
+            function.source(),
+            &facts,
+            type_id,
+            depth + 1,
+            ReceiverAnalysisBudget::default(),
+        )?;
+        if let Some(values) = outcome.values() {
+            owners.extend(values.iter().cloned());
+        }
+    }
     sort_units(&mut owners);
     owners.dedup();
-    let Ok(source) = function.source().read_to_string() else {
-        return owners;
-    };
     let Some(tree) = parse_js_ts_tree(function.source(), &source, Language::TypeScript) else {
-        return owners;
+        return Err(QueryReadIncomplete::StructureUnavailable(
+            function.source().clone(),
+        ));
     };
     let imports = JsTsImportBinder::from_source_facts(&facts.facts, &facts.imports, &facts.source);
     // The analyzer's shared resolver, so this route reuses its warm config and
@@ -1798,11 +1936,11 @@ fn ts_function_return_property_owners_with_resolution(
             depth + 1,
             resolution,
             &mut owners,
-        );
+        )?;
     }
     sort_units(&mut owners);
     owners.dedup();
-    owners
+    Ok(owners)
 }
 
 pub fn ts_nodes_for_code_unit<'tree>(
@@ -1842,9 +1980,9 @@ fn ts_collect_return_property_owners(
     // (#2744).
     resolution: &TsReceiverResolution,
     out: &mut Vec<CodeUnit>,
-) {
+) -> Result<(), QueryReadIncomplete> {
     if depth > 8 {
-        return;
+        return Ok(());
     }
     let mut stack = vec![node];
     while let Some(node) = stack.pop() {
@@ -1864,7 +2002,7 @@ fn ts_collect_return_property_owners(
                     expression,
                     depth + 1,
                     resolution,
-                ));
+                )?);
             }
             continue;
         }
@@ -1873,6 +2011,7 @@ fn ts_collect_return_property_owners(
         let children: Vec<_> = node.named_children(&mut cursor).collect();
         stack.extend(children.into_iter().rev());
     }
+    Ok(())
 }
 
 fn ts_field_signature_type_owners(
@@ -2008,6 +2147,10 @@ export function caller(items: string[]): Wrapped<string> | string {
         source_facts: Arc<JsTsFileSourceFacts>,
         source_facts_available: bool,
         source_inventory_complete: bool,
+        /// The blob identity the fake generation indexed for `file`; `None`
+        /// leaves the file without indexed evidence.
+        indexed_blob: Option<git2::Oid>,
+        incomplete: std::sync::Mutex<Vec<QueryReadIncomplete>>,
     }
 
     impl FakeJsTsSource {
@@ -2044,6 +2187,11 @@ export function caller(items: string[]): Wrapped<string> | string {
                 source_facts,
                 source_facts_available: true,
                 source_inventory_complete: true,
+                indexed_blob: Some(
+                    git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
+                        .expect("hash fixture"),
+                ),
+                incomplete: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -2055,6 +2203,10 @@ export function caller(items: string[]): Wrapped<string> | string {
 
         fn languages(&self) -> BTreeSet<Language> {
             BTreeSet::from([Language::TypeScript])
+        }
+
+        fn indexed_blob_oid(&self, file: &ProjectFile) -> Option<git2::Oid> {
+            self.indexed_blob.filter(|_| file == &self.file)
         }
 
         fn analyzed_files(&self) -> Vec<ProjectFile> {
@@ -2187,8 +2339,16 @@ export function caller(items: string[]): Wrapped<string> | string {
             }
         }
 
-        fn source_facts(&self, file: &ProjectFile) -> Option<Arc<JsTsFileSourceFacts>> {
-            (self.source_facts_available && file == &self.file).then(|| self.source_facts.clone())
+        fn source_facts(
+            &self,
+            file: &ProjectFile,
+        ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsFileSourceFacts>>>
+        {
+            (self.source_facts_available && file == &self.file).then(|| {
+                Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                    (*self.source_facts).clone(),
+                ))
+            })
         }
         fn alias_resolver(&self) -> &Arc<AliasResolver> {
             &self.aliases
@@ -2213,8 +2373,8 @@ export function caller(items: string[]): Wrapped<string> | string {
             HashMap::default()
         }
 
-        fn raw_supertypes_of(&self, _code_unit: &CodeUnit) -> Vec<String> {
-            Vec::new()
+        fn declared_raw_supertypes(&self, _code_unit: &CodeUnit) -> Option<Vec<String>> {
+            Some(Vec::new())
         }
 
         fn is_type_alias(&self, code_unit: &CodeUnit) -> bool {
@@ -2237,14 +2397,28 @@ export function caller(items: string[]): Wrapped<string> | string {
         fn usage_index(
             &self,
             _cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-        ) -> Option<Arc<crate::graph::resolver::JsTsUsageIndex>> {
+        ) -> Option<
+            Arc<
+                brokk_bifrost_core::retention_budget::Accounted<
+                    crate::graph::resolver::JsTsUsageIndex,
+                >,
+            >,
+        > {
             crate::graph::resolver::build_jsts_usage_index(
                 self,
                 &self.aliases,
                 Language::TypeScript,
                 false,
             )
-            .map(Arc::new)
+            .map(|index| {
+                Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                    index,
+                ))
+            })
+        }
+
+        fn record_read_gap(&self, reason: QueryReadIncomplete) {
+            self.incomplete.lock().expect("incomplete log").push(reason);
         }
     }
 
@@ -2323,7 +2497,8 @@ export function caller(items: string[]): Wrapped<string> | string {
             host.aliases.as_ref(),
             "rolled",
             byte,
-        );
+        )
+        .expect("owners resolve over a compatible source");
 
         // The budgets bound the walk; the answer itself is whatever the bounded
         // walk reaches, so only termination is pinned here.
@@ -2358,7 +2533,8 @@ export function caller(items: string[]): Wrapped<string> | string {
                 0,
                 &resolution,
                 &mut owners,
-            );
+            )
+            .expect("owners resolve over a compatible source");
             assert_eq!(
                 owners.iter().map(CodeUnit::identifier).collect::<Vec<_>>(),
                 ["A"],
@@ -2366,7 +2542,10 @@ export function caller(items: string[]): Wrapped<string> | string {
             );
         }
         let object = host.file_identifier(&host.file, "object").pop().unwrap();
-        assert!(jsts_function_returns_direct_object_literal(&host, &object));
+        assert!(
+            jsts_function_returns_direct_object_literal(&host, &object)
+                .expect("shape is decided over a compatible source")
+        );
         let object_node = ts_nodes_for_code_unit(&host, &object, tree.root_node())[0];
         let mut stack = vec![object_node];
         let mut saw_return = false;
@@ -2412,7 +2591,8 @@ export function caller(items: string[]): Wrapped<string> | string {
                 &host.aliases,
                 receiver,
                 byte,
-            );
+            )
+            .expect("owners resolve over a compatible source");
             assert_eq!(
                 owners.iter().map(CodeUnit::identifier).collect::<Vec<_>>(),
                 ["A"],
@@ -2549,7 +2729,8 @@ export function caller(items: string[]): Wrapped<string> | string {
                 &host.aliases,
                 receiver,
                 byte,
-            );
+            )
+            .expect("owners resolve over a compatible source");
             assert_eq!(
                 owners.iter().map(CodeUnit::identifier).collect::<Vec<_>>(),
                 expected,
@@ -2739,7 +2920,8 @@ export function caller(items: string[]): Wrapped<string> | string {
                 byte,
                 0,
                 &resolution,
-            );
+            )
+            .expect("owners resolve over a compatible source");
             assert_eq!(
                 owners.iter().map(CodeUnit::identifier).collect::<Vec<_>>(),
                 if count < 64 { vec!["A"] } else { vec![] },
@@ -2760,7 +2942,8 @@ export function caller(items: string[]): Wrapped<string> | string {
                     shallow_byte,
                     0,
                     &resolution,
-                );
+                )
+                .expect("owners resolve over a compatible source");
                 assert_eq!(
                     owners.iter().map(CodeUnit::identifier).collect::<Vec<_>>(),
                     ["A"]
@@ -2803,7 +2986,8 @@ export function caller(items: string[]): Wrapped<string> | string {
                     &host.aliases,
                     "r",
                     byte,
-                );
+                )
+                .expect("owners resolve over a compatible source");
                 assert_eq!(
                     owners.iter().map(CodeUnit::identifier).collect::<Vec<_>>(),
                     if depth <= last_depth {
@@ -2836,7 +3020,8 @@ export function caller(items: string[]): Wrapped<string> | string {
                 &host.aliases,
                 "original",
                 byte,
-            );
+            )
+            .expect("owners resolve over a compatible source");
             assert_eq!(
                 owners.iter().map(CodeUnit::identifier).collect::<Vec<_>>(),
                 if depth <= 5 { vec!["A"] } else { vec![] },
@@ -2872,7 +3057,8 @@ export function caller(items: string[]): Wrapped<string> | string {
                 &host.aliases,
                 "r",
                 source.rfind("r.work").unwrap(),
-            );
+            )
+            .expect("owners resolve over a compatible source");
             assert!(
                 owners.is_empty(),
                 "competing imports must not select one owner: {owners:?}; {imports}"
@@ -2982,11 +3168,148 @@ export function caller(items: string[]): Wrapped<string> | string {
         );
         assert_eq!(outcome.values(), Some([props].as_slice()));
     }
+
+    fn other_blob() -> git2::Oid {
+        git2::Oid::hash_object(
+            git2::ObjectType::Blob,
+            b"bytes the generation never indexed",
+        )
+        .expect("hash")
+    }
+
+    #[test]
+    #[hardwon(
+        "#14923: a direct-object shape read from a source that was not the indexed one answered no shape"
+    )]
+    fn direct_object_shape_is_decided_only_over_the_compatible_source() {
+        let source = "function shaped() { return { work() {} }; } function plain() { return 1; }";
+        let root = tempfile::tempdir().unwrap();
+        let mut host = FakeJsTsSource::new(root.path(), source);
+        let shaped = host.file_identifier(&host.file, "shaped").pop().unwrap();
+        let plain = host.file_identifier(&host.file, "plain").pop().unwrap();
+
+        // The compatible source decides both ways.
+        assert!(jsts_function_returns_direct_object_literal(&host, &shaped).unwrap());
+        assert!(!jsts_function_returns_direct_object_literal(&host, &plain).unwrap());
+
+        // Other indexed bytes, or none: the negative decision is withheld.
+        for indexed in [Some(other_blob()), None] {
+            host.indexed_blob = indexed;
+            let gap = jsts_function_returns_direct_object_literal(&host, &plain)
+                .expect_err("a source that is not the indexed one cannot decide the shape");
+            assert!(
+                matches!(&gap, QueryReadIncomplete::StructureUnavailable(file) if file == &host.file),
+                "{gap:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14923: an annotated factory whose body could not be examined still reported its annotation owner"
+    )]
+    fn body_derived_owners_report_incomplete_instead_of_the_annotation_alone() {
+        let source = "class Annotated { work() {} } class Body { work() {} } function make(): Annotated { return new Body(); } function caller() { const r = make(); return r.work(); }";
+        let root = tempfile::tempdir().unwrap();
+        let mut host = FakeJsTsSource::new(root.path(), source);
+        let tree = parse_js_ts_tree(&host.file, source, Language::TypeScript).unwrap();
+        let imports = compute_jsts_import_binder(source, &tree);
+        let make = host.file_identifier(&host.file, "make").pop().unwrap();
+        let byte = source.rfind("r.work").unwrap();
+        let receiver_owners = |host: &FakeJsTsSource| {
+            ts_receiver_owner_candidates_at_byte(
+                host,
+                host,
+                &host.file,
+                source,
+                tree.root_node(),
+                &imports,
+                &host.aliases,
+                "r",
+                byte,
+            )
+        };
+
+        // Control: the body contributes `Body` beside the annotation.
+        let function_owners = ts_function_return_property_owners(&host, &host, &make, 0).unwrap();
+        assert!(
+            function_owners
+                .iter()
+                .any(|owner| owner.identifier() == "Body"),
+            "{function_owners:?}"
+        );
+        let local_owners = receiver_owners(&host).unwrap();
+        assert!(
+            local_owners
+                .iter()
+                .any(|owner| owner.identifier() == "Body"),
+            "{local_owners:?}"
+        );
+
+        // The indexed generation holds other bytes: no owner of any kind is
+        // certified, including the one the annotation alone would name.
+        host.indexed_blob = Some(other_blob());
+        for failed in [
+            ts_function_return_property_owners(&host, &host, &make, 0),
+            ts_expand_call_return_property_owners(&host, &host, vec![make.clone()], 0),
+            receiver_owners(&host),
+        ] {
+            let gap = failed.expect_err("an unexamined body must not certify owners");
+            assert!(
+                matches!(&gap, QueryReadIncomplete::StructureUnavailable(file) if file == &host.file),
+                "{gap:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14923: a failed alias or factory expansion left the alias itself standing as the exact owner"
+    )]
+    fn failed_owner_expansion_is_incomplete_and_recorded_on_the_request() {
+        let source = "class Body { work() {} } function make() { return new Body(); } type Made = ReturnType<typeof make>; function use_it(r: Made) { return r.work(); }";
+        let root = tempfile::tempdir().unwrap();
+        let mut host = FakeJsTsSource::new(root.path(), source);
+        host.indexed_blob = Some(other_blob());
+        let tree = parse_js_ts_tree(&host.file, source, Language::TypeScript).unwrap();
+        let imports = compute_jsts_import_binder(source, &tree);
+        let type_node = tree
+            .root_node()
+            .named_child(2)
+            .and_then(|declaration| declaration.child_by_field_name("value"))
+            .expect("alias value");
+
+        let outcome = ts_resolve_type_node_to_property_owner_outcome(
+            &host,
+            &host,
+            &host.file,
+            source,
+            &imports,
+            &host.aliases,
+            type_node,
+            0,
+            ReceiverAnalysisBudget::default(),
+        );
+
+        assert!(
+            !outcome.is_precise() && outcome.values().is_none(),
+            "an unexamined factory cannot close the owner set: {outcome:?}"
+        );
+        let recorded = host.incomplete.lock().unwrap();
+        assert!(
+            !recorded.is_empty()
+                && recorded
+                    .iter()
+                    .all(|reason| matches!(reason, QueryReadIncomplete::StructureUnavailable(file) if file == &host.file)),
+            "the gap must reach the request: {recorded:?}"
+        );
+    }
 }
 
 #[cfg(test)]
 mod pattern_binding_tests {
     use super::ts_object_pattern_property;
+    use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
     use tree_sitter::Parser;
 
     #[test]
@@ -3004,9 +3327,7 @@ mod pattern_binding_tests {
                 parameter_pattern = node.child_by_field_name("pattern");
                 break;
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).unwrap());
-            }
+            push_named_children_reversed(node, &mut stack);
         }
         let pattern = parameter_pattern.expect("parameter destructuring pattern");
         let mut grammar_kinds = std::collections::BTreeSet::new();
@@ -3018,9 +3339,7 @@ mod pattern_binding_tests {
             ) {
                 grammar_kinds.insert(node.kind());
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).unwrap());
-            }
+            push_named_children_reversed(node, &mut stack);
         }
         assert_eq!(
             grammar_kinds,
@@ -3048,9 +3367,7 @@ mod pattern_binding_tests {
             {
                 assignments.push(node);
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).unwrap());
-            }
+            push_named_children_reversed(node, &mut stack);
         }
         assert_eq!(assignments.len(), 1);
         assert!(crate::syntax::direct_pattern_binding(assignments[0]).is_some());
@@ -3126,4 +3443,85 @@ mod resolution_guard_tests {
         assert_eq!(resolution.depth.get(), 0);
         assert!(resolution.enter(key).is_some());
     }
+}
+
+/// Syntax proof for a direct field on a parameter with a named npm type import.
+/// Type-space shadows anywhere in the file fail closed; the lexical index only
+/// certifies the value-space parameter binding, not the type import.
+pub fn ts_imported_parameter_field<'tree, 'src>(
+    root: Node<'tree>,
+    source: &'src str,
+    member: Node<'tree>,
+    imports: &JsTsImportBinder,
+    lexical: &crate::syntax::JsTsLexicalBindingIndex,
+) -> Option<(&'src str, &'src str, String, String)> {
+    if member.kind() != "member_expression" {
+        return None;
+    }
+    let property = member.child_by_field_name("property")?;
+    if property.kind() != "property_identifier" {
+        return None;
+    }
+    let mut cursor = member.walk();
+    if member
+        .children(&mut cursor)
+        .any(|node| node.kind() == "optional_chain")
+    {
+        return None;
+    }
+    let receiver = member.child_by_field_name("object")?;
+    if receiver.kind() != "identifier" {
+        return None;
+    }
+    let receiver_name = source.get(receiver.byte_range())?;
+    let function = jsts_enclosing_function_scope(root, receiver.start_byte())?;
+    if imports.function_has_escaped_identifier(root, source, function) {
+        return None;
+    }
+    let parameters = function.child_by_field_name("parameters")?;
+    let mut cursor = parameters.walk();
+    let parameter = parameters.named_children(&mut cursor).find(|parameter| {
+        ts_parameter_name_node(*parameter)
+            .is_some_and(|name| source.get(name.byte_range()) == Some(receiver_name))
+    })?;
+    if parameter.kind() == "optional_parameter"
+        || lexical.is_binding_reassigned_at(receiver_name, receiver.start_byte())
+    {
+        return None;
+    }
+    let name = ts_parameter_name_node(parameter)?;
+    let ranges = lexical.binding_identifier_ranges_at(receiver_name, receiver.start_byte());
+    if ranges.len() != 1
+        || ranges[0].start_byte != name.start_byte()
+        || ranges[0].end_byte != name.end_byte()
+    {
+        return None;
+    }
+    let wrapper = parameter.child_by_field_name("type")?;
+    let annotation = if wrapper.kind() == "type_annotation" {
+        wrapper.named_child(0)?
+    } else {
+        wrapper
+    };
+    if !matches!(annotation.kind(), "type_identifier" | "identifier") {
+        return None;
+    }
+    let local_type = source.get(annotation.byte_range())?;
+    let binding = imports.binding(local_type)?;
+    if binding.kind != ImportKind::Named {
+        return None;
+    }
+    let imported = binding.imported_name.as_deref()?;
+    let module = crate::imports::js_ts_module_identity(&binding.module_specifier)?;
+    if module.package != binding.module_specifier
+        || !imports.unique_type_import(root, source, local_type)
+    {
+        return None;
+    }
+    Some((
+        receiver_name,
+        source.get(property.byte_range())?,
+        binding.module_specifier.clone(),
+        imported.to_owned(),
+    ))
 }

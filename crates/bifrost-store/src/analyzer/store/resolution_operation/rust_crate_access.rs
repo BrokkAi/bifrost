@@ -20,28 +20,7 @@ WHERE gap.blob_id=?1
   AND gap.reason IN (SELECT value FROM json_each(?2))
 ORDER BY gap.reason";
 
-/// Configuration activity of a caller blob across its selected Cargo routes.
-/// Only `Inactive` is sufficient evidence to exclude a caller from analysis.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum RustBlobActivity {
-    Active,
-    Inactive,
-    Unknown,
-}
-
-impl RustBlobActivity {
-    /// The verdict a stored activation stands for: 1 active, 0 inactive, -1
-    /// unknown. `rust_file_activity.sql` defines the activation.
-    pub fn from_activation(activation: i64) -> Self {
-        debug_assert!((-1..=1).contains(&activation));
-        match activation {
-            1 => Self::Active,
-            0 => Self::Inactive,
-            _ => Self::Unknown,
-        }
-    }
-}
+pub use brokk_bifrost_resolution::inventory::RustBlobActivity;
 
 /// Reverse-reference gate: the activity of each requested blob, aggregated over
 /// the non-detached selected units whose summaries store a placement of the
@@ -395,7 +374,12 @@ fn read_rust_access_endpoints(
     )))
 }
 
-impl<T: RustSelectedAccessPolicy> SelectedDeclarationAccessSource for T {
+// The engine trait is foreign, so the policy implementations are written out
+// for each local policy type instead of as a blanket impl over
+// `RustSelectedAccessPolicy`.
+macro_rules! impl_selected_declaration_access_source {
+    ($($policy:ty),+ $(,)?) => {$(
+    impl SelectedDeclarationAccessSource for $policy {
     fn qualify_selection_path(
         &self,
         facts: &dyn SelectedTypedFactSource,
@@ -457,7 +441,11 @@ impl<T: RustSelectedAccessPolicy> SelectedDeclarationAccessSource for T {
             visitor,
         )
     }
+    }
+    )+};
 }
+
+impl_selected_declaration_access_source!(RustCrateAccessPolicy, RustCrateSetAccessPolicy);
 
 // Seek the blob's materialized placements before scanning its dependency
 // closure. Driving from graph used to repeat all module alignment per crate.
@@ -503,6 +491,7 @@ pub(super) const VISIBILITY: &str = "SELECT CASE WHEN ?5='public' THEN 1
 
 type CratePlacement = (i64, String, BTreeSet<String>);
 type CrateMembership = (i64, BTreeSet<String>, String);
+type VisibilityKey = ((i64, String), (i64, String), (String, Option<String>));
 
 /// One crate stage's answers from [`PLACEMENTS`] and [`MEMBERSHIPS`], keyed by
 /// their bound parameters.
@@ -517,17 +506,43 @@ type CrateMembership = (i64, BTreeSet<String>, String);
 /// Only a crate stage holds one, with the export memo beside it: see
 /// `rust_crate_rows::CrateStageMemos`. Outside a crate stage the decisions run
 /// the statements directly.
-#[derive(Default)]
 pub(crate) struct CrateAccessMemo {
     placements: super::placement_access::PlacementMemo<CratePlacement>,
     reference_placements: super::placement_access::PlacementMemo<CratePlacement>,
     memberships: super::placement_access::PlacementMemo<CrateMembership>,
+    // Exact bound parameters; entries exist only while the stage snapshot and
+    // selected mounts are fixed. RustPlacementRules bypasses both regions
+    // under an unattributed capture so SQLite's statement-start callback can
+    // mark the read, just as it does for uncached point queries. The forward
+    // and graph stage guards clear this memo when their stage ends.
+    parents: BudgetRegion<(i64, String), Option<String>>,
+    visibility: BudgetRegion<VisibilityKey, Option<bool>>,
     /// Whether a definition, by mount ordinal and semantic key, declares a
     /// module (`rust_crate_rows::MODULE_DEFINITIONS`). Every projection round
     /// asks it again for the same targets: on the whole tract graph the
     /// statement ran 1,295,894 times for 17.3 s. A definition's declaration
     /// kind does not change while a stage runs.
     pub(super) module_definitions: HashMap<(u32, i64), bool>,
+}
+
+impl CrateAccessMemo {
+    pub(super) fn new(budget: &RetentionBudget) -> Self {
+        Self {
+            placements: Default::default(),
+            reference_placements: Default::default(),
+            memberships: Default::default(),
+            parents: budget.region("store.rust-stage-access-parents", None),
+            visibility: budget.region("store.rust-stage-access-visibility", None),
+            module_definitions: Default::default(),
+        }
+    }
+}
+
+impl Drop for CrateAccessMemo {
+    fn drop(&mut self) {
+        self.parents.invalidate_all();
+        self.visibility.invalidate_all();
+    }
 }
 
 fn definition_placements(
@@ -592,6 +607,8 @@ fn placement_rows(
         subject,
         declaration: declaration.map(SourceDeclarationId::get),
     };
+    // Like the parent and visibility memos, preserve SQL attribution under capture.
+    let mut access_memo = super::rust_crate_rows::crate_memo_mut(selection.crate_access_memo());
     read_placements(
         selection,
         &key,
@@ -614,15 +631,10 @@ fn placement_rows(
                 ))
             },
         },
-        selection
-            .crate_access_memo()
-            .borrow_mut()
-            .as_mut()
-            .map(memo_rows),
+        access_memo.as_deref_mut().map(memo_rows),
     )
 }
 
-#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 pub(crate) fn access(
     selection: &super::super::resolution_selection::SelectedResolutionMountInventory<'_>,
     crate_key: [u8; 32],
@@ -725,16 +737,9 @@ pub(crate) fn access(
             RustSelectedActivation::Active => (),
         }
     }
-    finish_placement_access(
-        selection.connection(),
-        reference,
-        definition,
-        &references,
-        &definitions,
-    )
+    finish_placement_access(selection, reference, definition, &references, &definitions)
 }
 
-#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 pub(crate) fn set_access(
     selection: &super::super::resolution_selection::SelectedResolutionMountInventory<'_>,
     crate_key: [u8; 32],
@@ -744,7 +749,6 @@ pub(crate) fn set_access(
 ) -> Result<Option<DeclarationAccessDecision>> {
     use brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition;
     use brokk_bifrost_rust::selected_context::RustSelectedActivation;
-    let conn = selection.connection();
     let memberships = |fragment| {
         let Some(subject) =
             certified_predecessor_or_selected_mount(selection, base_blobs, fragment)?
@@ -757,6 +761,7 @@ pub(crate) fn set_access(
             subject,
             declaration: None,
         };
+        let mut access_memo = super::rust_crate_rows::crate_memo_mut(selection.crate_access_memo());
         read_placements(
             selection,
             &key,
@@ -775,11 +780,7 @@ pub(crate) fn set_access(
                     ))
                 },
             },
-            selection
-                .crate_access_memo()
-                .borrow_mut()
-                .as_mut()
-                .map(|memo| &mut memo.memberships),
+            access_memo.as_deref_mut().map(|memo| &mut memo.memberships),
         )
     };
     let references = reference
@@ -893,7 +894,7 @@ pub(crate) fn set_access(
             RustSelectedActivation::Active => (),
         }
     }
-    finish_placement_access(conn, reference, definition, &references, &definitions)
+    finish_placement_access(selection, reference, definition, &references, &definitions)
 }
 
 trait RustSelectedAccessPolicy: RustAccessDecisionSource {
@@ -1210,6 +1211,7 @@ struct RustPlacementRules<'a> {
     conn: &'a rusqlite::Connection,
     visibility: String,
     reaches: RefCell<rusqlite::CachedStatement<'a>>,
+    memo: &'a RefCell<Option<CrateAccessMemo>>,
 }
 
 impl super::declaration_access::DeclarationAccessRules for RustPlacementRules<'_> {
@@ -1218,11 +1220,26 @@ impl super::declaration_access::DeclarationAccessRules for RustPlacementRules<'_
     type TargetContext = Option<String>;
 
     fn prepare_target(&self, target: &Self::Endpoint) -> Result<Self::TargetContext> {
-        Ok(self
+        let key = (target.0, target.1.clone());
+        let cacheable = super::rust_crate_rows::crate_memo_enabled();
+        if cacheable
+            && let Some(answer) = self
+                .memo
+                .borrow()
+                .as_ref()
+                .and_then(|memo| memo.parents.get(&key))
+        {
+            return Ok((*answer).clone());
+        }
+        let answer = self
             .conn
             .prepare_cached(super::rust_crate_context::PARENT)?
             .query_row(rusqlite::params![target.0, target.1], |row| row.get(0))
-            .optional()?)
+            .optional()?;
+        if cacheable && let Some(memo) = self.memo.borrow_mut().as_mut() {
+            drop(memo.parents.insert(key, answer.clone()));
+        }
+        Ok(answer)
     }
 
     fn declaration_relation(
@@ -1232,17 +1249,39 @@ impl super::declaration_access::DeclarationAccessRules for RustPlacementRules<'_
         _facts: &(),
         parent: &Self::TargetContext,
     ) -> Result<Option<super::declaration_access::AccessEvidence>> {
-        let reaches: Option<bool> = self.reaches.borrow_mut().query_row(
-            rusqlite::params![
-                caller.0,
-                caller.1,
-                target.0,
-                target.1,
-                self.visibility,
-                parent
-            ],
-            |row| row.get(0),
-        )?;
+        let key = (
+            (caller.0, caller.1.clone()),
+            (target.0, target.1.clone()),
+            (self.visibility.clone(), parent.clone()),
+        );
+        let cacheable = super::rust_crate_rows::crate_memo_enabled();
+        let cached = if cacheable {
+            self.memo
+                .borrow()
+                .as_ref()
+                .and_then(|memo| memo.visibility.get(&key).map(|answer| *answer))
+        } else {
+            None
+        };
+        let reaches = if let Some(answer) = cached {
+            answer
+        } else {
+            let answer = self.reaches.borrow_mut().query_row(
+                rusqlite::params![
+                    caller.0,
+                    caller.1,
+                    target.0,
+                    target.1,
+                    self.visibility,
+                    parent
+                ],
+                |row| row.get(0),
+            )?;
+            if cacheable && let Some(memo) = self.memo.borrow_mut().as_mut() {
+                drop(memo.visibility.insert(key, answer));
+            }
+            answer
+        };
         Ok(Some(rust_access_evidence(match reaches {
             Some(true) => DeclarationAccessDecision::Allowed,
             Some(false) => DeclarationAccessDecision::Denied,
@@ -1278,8 +1317,9 @@ impl super::declaration_access::DeclarationAccessRules for RustPlacementRules<'_
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 fn finish_placement_access(
-    conn: &rusqlite::Connection,
+    selection: &super::super::resolution_selection::SelectedResolutionMountInventory<'_>,
     reference: Option<&SelectedTypedRow<LoweredRustReferenceContext>>,
     definition: Option<&SelectedTypedRow<LoweredRustDeclarationAuthority>>,
     references: &[CratePlacement],
@@ -1292,8 +1332,10 @@ fn finish_placement_access(
     let Some(visibility) = definition.row().visibility() else {
         return Ok(Some(DeclarationAccessDecision::Unknown));
     };
+    let conn = selection.connection();
     let rules = RustPlacementRules {
         conn,
+        memo: selection.crate_access_memo(),
         visibility: encode_rust_visibility(visibility),
         reaches: RefCell::new(conn.prepare_cached(VISIBILITY)?),
     };
@@ -1565,7 +1607,7 @@ pub(crate) fn qualify_import_path(
     let Some(site) = site else {
         return Ok(Some(true));
     };
-    let site = super::super::resolution_prepare::rust_authority::decode_cfg(&site);
+    let site = super::super::resolution_prepare::rust_authority::decode_cfg(&site)?;
     let contexts = conn
         .prepare_cached(
             "SELECT DISTINCT json(context.cfg_atoms), context.target_kind
@@ -1762,7 +1804,7 @@ pub fn take_rust_import_provenance_builds_for_test() -> usize {
 /// refused or evicted value is rebuilt by this same builder; nothing falls back
 /// to a per-token read.
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-fn selected_rust_import_provenance(
+pub(super) fn selected_rust_import_provenance(
     selection: &super::super::resolution_selection::SelectedResolutionMountInventory<'_>,
     blob_id: i64,
     cancellation: &CancellationToken,
@@ -1952,6 +1994,18 @@ pub(crate) fn build_rust_import_provenance(
 }
 
 impl RustImportProvenance {
+    pub(super) fn condition(
+        &self,
+        token: u32,
+    ) -> Option<&brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition> {
+        use brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition;
+        match self.by_token.get(&token) {
+            None => Some(&RustCfgCondition::Always),
+            Some(ImportProvenanceEntry::Conditional { condition, .. }) => Some(condition),
+            Some(ImportProvenanceEntry::Unestablished) => None,
+        }
+    }
+
     /// Sorted `(token, rendering)` rows, for differential tests.
     #[cfg(any(test, feature = "test-support"))]
     fn render_for_test(&self) -> Vec<(u32, String)> {
@@ -2274,5 +2328,266 @@ mod import_provenance_budget_tests {
         drop(region);
         budget.run_pending_tasks();
         assert_eq!(budget.accounted_bytes(), 0, "drop invalidates residents");
+    }
+}
+
+#[cfg(test)]
+mod access_memo_tests {
+    use super::super::declaration_access::DeclarationAccessRules;
+    use super::*;
+    use brokk_bifrost_core::analyzer::rust_facts::{RustVisibility, encode_rust_visibility};
+    use brokk_bifrost_test_macros::hardwon;
+    use std::sync::{Arc, Mutex};
+
+    fn fixture() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::analyzer::store::rust_crates::derivation::register_export_functions(&conn).unwrap();
+        conn.execute_batch("\
+            CREATE VIEW selected_rust_unit_summaries AS SELECT 1 AS summary_id UNION ALL SELECT 2;\
+            CREATE TABLE resolution_unit_summary_containers(summary_id INTEGER, container_path TEXT, parent_container_path TEXT);\
+            CREATE TABLE rust_resolution_unit_summary_container_attributes(summary_id INTEGER, container_path TEXT, kind TEXT);\
+            CREATE TABLE resolution_unit_summary_placements(summary_id INTEGER, container_path TEXT);\
+            CREATE TABLE rust_unit_summary_containers(summary_id INTEGER, module_path TEXT);\
+            INSERT INTO resolution_unit_summary_containers VALUES\
+                (1,'crate::a',''),(1,'crate::a::b','crate::a'),(2,'crate::a','');\
+            INSERT INTO rust_resolution_unit_summary_container_attributes \
+                SELECT summary_id, container_path, 'module' FROM resolution_unit_summary_containers;\
+            INSERT INTO resolution_unit_summary_placements \
+                SELECT summary_id, container_path FROM resolution_unit_summary_containers;\
+            INSERT INTO rust_unit_summary_containers \
+                SELECT summary_id, container_path FROM resolution_unit_summary_containers;\
+            INSERT INTO rust_unit_summary_containers VALUES(1,'crate::missing');").unwrap();
+        conn
+    }
+
+    fn placement(summary: i64, path: &str) -> CratePlacement {
+        (summary, path.to_owned(), BTreeSet::new())
+    }
+
+    fn probe(
+        conn: &rusqlite::Connection,
+        memo: &RefCell<Option<CrateAccessMemo>>,
+        caller: &CratePlacement,
+        target: &CratePlacement,
+        visibility: &RustVisibility,
+    ) -> (Option<String>, DeclarationAccessDecision) {
+        let rules = RustPlacementRules {
+            conn,
+            memo,
+            visibility: encode_rust_visibility(visibility),
+            reaches: RefCell::new(conn.prepare_cached(VISIBILITY).unwrap()),
+        };
+        let parent = rules.prepare_target(target).unwrap();
+        let answer = rules
+            .declaration_relation(caller, target, &(), &parent)
+            .unwrap()
+            .unwrap()
+            .decision;
+        (parent, answer)
+    }
+
+    #[test]
+    #[hardwon(
+        "#16147: Rust container-parent and visibility lookups re-ran per candidate without a memo"
+    )]
+    fn access_reads_once_per_binding_and_stage() {
+        let conn = fixture();
+        let _listener =
+            brokk_bifrost_core::cache_db::sql_profile::attach_listener(&conn, Arc::new(|_| {}));
+        let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&statements);
+        let _subscription = brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+            &conn,
+            Arc::new(move |sql| captured.lock().unwrap().push(sql.to_owned())),
+        );
+        let rows = RefCell::new(None);
+        let memo = RefCell::new(None);
+        let budget = RetentionBudget::for_tests();
+        let stage =
+            super::super::rust_crate_rows::RustGraphStageTables::install(&rows, &memo, &budget);
+        let a = placement(1, "crate::a");
+        let b = placement(1, "crate::a::b");
+        for _ in 0..5 {
+            probe(&conn, &memo, &a, &b, &RustVisibility::Private);
+            probe(&conn, &memo, &b, &b, &RustVisibility::Private);
+            probe(&conn, &memo, &a, &b, &RustVisibility::Public);
+        }
+        let counts = |statements: &[String]| {
+            (
+                statements
+                    .iter()
+                    .filter(|s| s.starts_with("SELECT CASE container.parent_container_path"))
+                    .count(),
+                statements
+                    .iter()
+                    .filter(|s| s.starts_with("SELECT CASE WHEN ?5='public'"))
+                    .count(),
+            )
+        };
+        assert_eq!(counts(&statements.lock().unwrap()), (1, 3));
+        assert!(budget.accounted_bytes() > 0);
+        drop(stage);
+        budget.run_pending_tasks();
+        assert_eq!(budget.accounted_bytes(), 0);
+        let _stage =
+            super::super::rust_crate_rows::RustGraphStageTables::install(&rows, &memo, &budget);
+        probe(&conn, &memo, &a, &b, &RustVisibility::Private);
+        assert_eq!(counts(&statements.lock().unwrap()), (2, 4));
+    }
+
+    #[test]
+    fn memoized_access_matches_point_reads_across_stages() {
+        let conn = fixture();
+        let fresh = RefCell::new(None);
+        let rows = RefCell::new(None);
+        let memo = RefCell::new(None);
+        let budget = RetentionBudget::for_tests();
+        let callers = [
+            placement(1, "crate::a"),
+            placement(1, "crate::a::b"),
+            placement(2, "crate::a"),
+        ];
+        let targets = [
+            placement(1, "crate::a"),
+            placement(1, "crate::a::b"),
+            placement(2, "crate::a"),
+            placement(1, "crate::missing"),
+        ];
+        let visibilities = [
+            RustVisibility::Public,
+            RustVisibility::Crate,
+            RustVisibility::Private,
+            RustVisibility::SuperModule,
+            RustVisibility::InPath(vec!["crate".into(), "a".into()]),
+        ];
+        for stage in 0..2 {
+            if stage == 1 {
+                conn.execute("UPDATE resolution_unit_summary_containers SET parent_container_path='' WHERE summary_id=1 AND container_path='crate::a::b'", []).unwrap();
+            }
+            let _stage =
+                super::super::rust_crate_rows::RustGraphStageTables::install(&rows, &memo, &budget);
+            for caller in &callers {
+                for target in &targets {
+                    for visibility in &visibilities {
+                        let expected = probe(&conn, &fresh, caller, target, visibility);
+                        assert_eq!(probe(&conn, &memo, caller, target, visibility), expected);
+                        assert_eq!(probe(&conn, &memo, caller, target, visibility), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exhausted_budget_recomputes_access_from_point_reads() {
+        let conn = fixture();
+        let _listener =
+            brokk_bifrost_core::cache_db::sql_profile::attach_listener(&conn, Arc::new(|_| {}));
+        let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&statements);
+        let _subscription = brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+            &conn,
+            Arc::new(move |sql| captured.lock().unwrap().push(sql.to_owned())),
+        );
+        let rows = RefCell::new(None);
+        let memo = RefCell::new(None);
+        let budget = RetentionBudget::retain_nothing();
+        let stage =
+            super::super::rust_crate_rows::RustGraphStageTables::install(&rows, &memo, &budget);
+        let caller = placement(1, "crate::a");
+        let target = placement(1, "crate::a::b");
+        let expected = probe(
+            &conn,
+            &RefCell::new(None),
+            &caller,
+            &target,
+            &RustVisibility::SuperModule,
+        );
+        statements.lock().unwrap().clear();
+        for _ in 0..2 {
+            assert_eq!(
+                probe(&conn, &memo, &caller, &target, &RustVisibility::SuperModule),
+                expected
+            );
+        }
+        let statements = statements.lock().unwrap();
+        assert_eq!(
+            statements
+                .iter()
+                .filter(|s| s.starts_with("SELECT CASE container.parent_container_path"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            statements
+                .iter()
+                .filter(|s| s.starts_with("SELECT CASE WHEN ?5='public'"))
+                .count(),
+            2
+        );
+        drop(statements);
+        drop(stage);
+        budget.run_pending_tasks();
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+    #[test]
+    fn unattributed_capture_bypasses_warm_access_memos() {
+        use brokk_bifrost_core::attribution::{AttributionFrame, ConnectionTag, enter_frame};
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<String>>);
+        impl AttributionFrame for Capture {
+            fn mark_unattributed(&self, sql: &str, _: Option<&'static str>, _: ConnectionTag) {
+                self.0.lock().unwrap().push(sql.to_owned());
+            }
+        }
+
+        let conn = fixture();
+        let _listener =
+            brokk_bifrost_core::cache_db::sql_profile::attach_listener(&conn, Arc::new(|_| {}));
+        let rows = RefCell::new(None);
+        let memo = RefCell::new(None);
+        let budget = RetentionBudget::for_tests();
+        let _stage =
+            super::super::rust_crate_rows::RustGraphStageTables::install(&rows, &memo, &budget);
+        let caller = placement(1, "crate::a");
+        let target = placement(1, "crate::a::b");
+        let expected = probe(&conn, &memo, &caller, &target, &RustVisibility::Private);
+        let capture = |memo: &RefCell<Option<CrateAccessMemo>>, visibility: &RustVisibility| {
+            let frame = Arc::new(Capture::default());
+            let guard = enter_frame(frame.clone());
+            let answer = probe(&conn, memo, &caller, &target, visibility);
+            drop(guard);
+            let sql = frame.0.lock().unwrap().clone();
+            (answer, sql)
+        };
+        let (cold, cold_reads) = capture(&RefCell::new(None), &RustVisibility::Private);
+        let (warm, warm_reads) = capture(&memo, &RustVisibility::Private);
+        assert_eq!(cold, expected);
+        assert_eq!(warm, expected);
+        assert_eq!(cold_reads, warm_reads);
+        assert_eq!(cold_reads.len(), 2, "{cold_reads:?}");
+        assert!(cold_reads[0].starts_with("SELECT CASE container.parent_container_path"));
+        assert!(cold_reads[1].starts_with("SELECT CASE WHEN ?5='public'"));
+
+        // An unscoped capture also must not publish a new memo entry.
+        let fresh = RefCell::new(None);
+        let fresh_rows = RefCell::new(None);
+        let _fresh_stage = super::super::rust_crate_rows::RustGraphStageTables::install(
+            &fresh_rows,
+            &fresh,
+            &budget,
+        );
+        let (_, first_reads) = capture(&fresh, &RustVisibility::Crate);
+        assert_eq!(first_reads.len(), 2);
+        let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&statements);
+        let _subscription = brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+            &conn,
+            Arc::new(move |sql| captured.lock().unwrap().push(sql.to_owned())),
+        );
+        probe(&conn, &fresh, &caller, &target, &RustVisibility::Crate);
+        probe(&conn, &fresh, &caller, &target, &RustVisibility::Crate);
+        assert_eq!(statements.lock().unwrap().len(), 2);
     }
 }

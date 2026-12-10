@@ -349,12 +349,22 @@ int invoke_direct(Base* receiver) {
                 .available_value()
                 .expect("virtual dispatch transfers");
             assert_eq!(dynamic.transfers.len(), 1, "{dynamic:#?}");
-            assert!(matches!(&dynamic.transfers[0].proof, ProofStatus::Proven));
-            // The open virtual target set does not weaken this retained
-            // candidate's proof or its represented normal call mechanics.
+            // #13148 (#18194): a materialized body proves availability, not
+            // runtime selection. With the virtual target set open and no
+            // proven-empty override family, the retained statically bound
+            // body is a possible runtime target, so its transfer stays
+            // unproven and partial rather than claiming a proven edge.
+            assert_eq!(
+                dynamic.transfers[0].proof,
+                ProofStatus::Unproven(
+                    "a statically bound member may dispatch to an override".into()
+                )
+            );
             assert_eq!(
                 dynamic.transfers[0].completeness,
-                EvidenceCompleteness::Complete
+                EvidenceCompleteness::Partial(
+                    "the selected runtime body is not established".into()
+                )
             );
             assert!(dynamic.boundaries.iter().any(|boundary| {
                 boundary.dispatch.kind == DispatchBoundaryKind::Unresolved
@@ -807,6 +817,600 @@ use brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchLookup
 
         use brokk_bifrost_analysis::test_support::AnalyzerFixture;
 
+        #[test]
+        fn cpp_prepared_dispatch_carry_matches_fresh_calls_and_receipts() {
+            let _skip_prefetch = brokk_bifrost_analysis::analyzer::usages::call_relations::skip_cpp_dispatch_prefetch_for_test();
+            use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+            use brokk_bifrost_cpp_analysis::analyzer::usages::get_definition::cpp::take_definition_builds_for_test;
+            let header = "#pragma once\nnamespace lib { int pick(int); int pick(double); int from_header(); }\n";
+            let source = r#"#include "defs.h"
+using namespace lib;
+int local(int x) { return x; }
+int run() {
+  local(1); pick(1); pick(1.0); from_header();
+  missing(); local(2); pick(unknown); from_header();
+  return local(3);
+}
+"#;
+            let fixture = AnalyzerFixture::new_for_language(
+                Language::Cpp,
+                &[("defs.h", header), ("calls.cpp", source)],
+            );
+            let file = ProjectFile::new(fixture.project_root(), "calls.cpp");
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = fixture
+                .analyzer
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("materialize")
+                .available_value()
+                .cloned()
+                .expect("artifact");
+            let calls = calls_in_source_order(&artifact);
+            assert_eq!(calls.len(), 9);
+            let oracle = fixture.analyzer.semantic_oracle_provider();
+            // The carry lives only within one enclosing request, as in production.
+            let _request = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(
+                fixture.analyzer.analyzer(),
+            );
+            let mut session =
+                oracle.prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
+            let mut no_carry =
+                oracle.prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
+            for (index, call) in calls.iter().enumerate() {
+                let mut fresh = oracle
+                    .prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
+                let mut fresh_budget = SemanticBudget::default();
+                let mut carried_budget = SemanticBudget::default();
+                let (expected, expected_reads) =
+                    QueryReadReceipt::capture(fixture.analyzer.analyzer(), || {
+                        fresh
+                            .resolve_call(
+                                call,
+                                &mut SemanticRequest::new(&mut fresh_budget, &cancellation),
+                            )
+                            .expect("fresh dispatch")
+                    });
+                take_definition_builds_for_test();
+                let (actual, actual_reads) =
+                    QueryReadReceipt::capture(fixture.analyzer.analyzer(), || {
+                        session
+                            .resolve_call(
+                                call,
+                                &mut SemanticRequest::new(&mut carried_budget, &cancellation),
+                            )
+                            .expect("carried dispatch")
+                    });
+                let carried_builds = take_definition_builds_for_test();
+                no_carry.clear_definition_carry_for_test();
+                let mut control_budget = SemanticBudget::default();
+                let (_, control_reads) =
+                    QueryReadReceipt::capture(fixture.analyzer.analyzer(), || {
+                        no_carry
+                            .resolve_call(
+                                call,
+                                &mut SemanticRequest::new(&mut control_budget, &cancellation),
+                            )
+                            .expect("no-carry dispatch")
+                    });
+                let control_builds = take_definition_builds_for_test();
+                assert_eq!(control_builds, (1, 1), "each no-carry call rebuilds");
+                assert_eq!(
+                    carried_builds,
+                    if index == 0 { (1, 1) } else { (0, 0) },
+                    "carried call {index} should reuse both indexes"
+                );
+                assert_eq!(
+                    std::mem::discriminant(&actual),
+                    std::mem::discriminant(&expected),
+                    "call {index}"
+                );
+                assert_eq!(
+                    format!("{:?}", actual.available_value()),
+                    format!("{:?}", expected.available_value()),
+                    "call {index}"
+                );
+                let actual_keys = actual_reads
+                    .captured_keys_for_test()
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>();
+                let fresh_keys = expected_reads
+                    .captured_keys_for_test()
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>();
+                let control_keys = control_reads
+                    .captured_keys_for_test()
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>();
+                if index == 4 {
+                    use brokk_bifrost_analysis::analyzer::ReadKey;
+                    let mut groups = std::collections::BTreeMap::<&str, Vec<_>>::new();
+                    for key in fresh_keys.difference(&control_keys) {
+                        let kind = match key {
+                            ReadKey::File { .. } => "File",
+                            ReadKey::Index { .. } => "Index",
+                            ReadKey::PathAbsent { .. } => "PathAbsent",
+                            ReadKey::Lookup { .. } => "Lookup",
+                            ReadKey::Artifact { .. } => "Artifact",
+                            ReadKey::Scope { .. } => "Scope",
+                            ReadKey::Models(..) => "Models",
+                            ReadKey::Policy { .. } => "Policy",
+                            ReadKey::Configuration(..) => "Configuration",
+                            ReadKey::Epoch(..) => "Epoch",
+                        };
+                        groups.entry(kind).or_default().push(key);
+                    }
+                    eprintln!("middle fresh-only keys by variant: {groups:#?}");
+                }
+                if [0, 4, 8].contains(&index) {
+                    assert_eq!(
+                        actual_keys,
+                        control_keys,
+                        "call {index}: carried vs no-carry; carried-only {:?}; no-carry-only {:?}",
+                        actual_keys.difference(&control_keys).collect::<Vec<_>>(),
+                        control_keys.difference(&actual_keys).collect::<Vec<_>>()
+                    );
+                }
+                if [0, 4, 8].contains(&index) {
+                    eprintln!(
+                        "call {index}: carried={} fresh={}",
+                        actual_keys.len(),
+                        fresh_keys.len()
+                    );
+                }
+                assert!(
+                    actual_keys.is_subset(&fresh_keys),
+                    "call {index}: carried-only keys {:?}",
+                    actual_keys.difference(&fresh_keys).collect::<Vec<_>>()
+                );
+            }
+        }
+
+        #[test]
+        fn cpp_prepared_dispatch_carry_is_charged_to_the_retention_budget() {
+            let _skip_prefetch = brokk_bifrost_analysis::analyzer::usages::call_relations::skip_cpp_dispatch_prefetch_for_test();
+            let header = "#pragma once\nnamespace lib { int pick(int); int pick(double); }\n";
+            let source = "#include \"defs.h\"\nusing namespace lib;\nint run() { pick(1); return pick(1.0); }\n";
+            let fixture = AnalyzerFixture::new_for_language(
+                Language::Cpp,
+                &[("defs.h", header), ("calls.cpp", source)],
+            );
+            let file = ProjectFile::new(fixture.project_root(), "calls.cpp");
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = fixture
+                .analyzer
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("materialize")
+                .available_value()
+                .cloned()
+                .expect("artifact");
+            let calls = calls_in_source_order(&artifact);
+            let oracle = fixture.analyzer.semantic_oracle_provider();
+            // The carry lives only within one enclosing request, as in production.
+            let _request = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(
+                fixture.analyzer.analyzer(),
+            );
+            let mut session =
+                oracle.prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
+            session
+                .resolve_call(
+                    &calls[0],
+                    &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                )
+                .expect("first call");
+            let carried = session.carried_definition_bytes_for_test();
+            assert!(
+                carried > 0,
+                "a standalone session keeps its definition state"
+            );
+            let retention = fixture.analyzer.retention_budget();
+            let held = retention.accounted_bytes();
+            drop(session);
+            let released = held.saturating_sub(retention.accounted_bytes());
+            assert!(
+                released >= carried as u64,
+                "dropping the session releases its carry charge: released {released}, carried {carried}"
+            );
+        }
+
+        #[test]
+        fn cpp_prepared_dispatch_carry_stays_within_its_request() {
+            let _skip_prefetch = brokk_bifrost_analysis::analyzer::usages::call_relations::skip_cpp_dispatch_prefetch_for_test();
+            use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+            use brokk_bifrost_cpp_analysis::analyzer::usages::get_definition::cpp::take_definition_builds_for_test;
+            let header = "#pragma once\nnamespace lib { int pick(int); }\n";
+            let source = "#include \"defs.h\"\nusing namespace lib;\nint run() { pick(1); pick(2); return pick(3); }\n";
+            let fixture = AnalyzerFixture::new_for_language(
+                Language::Cpp,
+                &[("defs.h", header), ("calls.cpp", source)],
+            );
+            let file = ProjectFile::new(fixture.project_root(), "calls.cpp");
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = fixture
+                .analyzer
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("materialize")
+                .available_value()
+                .cloned()
+                .expect("artifact");
+            let calls = calls_in_source_order(&artifact);
+            assert_eq!(calls.len(), 3);
+            let oracle = fixture.analyzer.semantic_oracle_provider();
+            let resolve = |session: &mut brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::PreparedWorkspaceDispatchSession<'_>,
+                           index: usize| {
+                session
+                    .resolve_call(
+                        &calls[index],
+                        &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                    )
+                    .expect("dispatch")
+            };
+            let mut session =
+                oracle.prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
+
+            // Without an enclosing request every call is its own request, so
+            // nothing is reused between calls.
+            take_definition_builds_for_test();
+            resolve(&mut session, 0);
+            resolve(&mut session, 1);
+            assert_eq!(
+                take_definition_builds_for_test(),
+                (2, 2),
+                "calls outside a request never share carried state"
+            );
+
+            // Within one request the second call reuses the first call's state.
+            {
+                let _request = AnalyzerQueryScope::new(fixture.analyzer.analyzer());
+                resolve(&mut session, 0);
+                assert_eq!(take_definition_builds_for_test(), (1, 1));
+                resolve(&mut session, 1);
+                assert_eq!(take_definition_builds_for_test(), (0, 0));
+            }
+
+            // A header edited between requests: the next request rebuilds and
+            // answers exactly as a fresh session in that request does.
+            ProjectFile::new(fixture.project_root(), "defs.h")
+                .write("#pragma once\nnamespace lib { int pick(int); int pick(long); }\n")
+                .expect("edit header");
+            let _request = AnalyzerQueryScope::new(fixture.analyzer.analyzer());
+            let actual = resolve(&mut session, 2);
+            assert_eq!(
+                take_definition_builds_for_test(),
+                (1, 1),
+                "a new request does not reuse the previous request's state"
+            );
+            let mut fresh =
+                oracle.prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
+            let expected = resolve(&mut fresh, 2);
+            assert_eq!(
+                std::mem::discriminant(&actual),
+                std::mem::discriminant(&expected)
+            );
+            assert_eq!(
+                format!("{:?}", actual.available_value()),
+                format!("{:?}", expected.available_value())
+            );
+        }
+
+        #[test]
+        fn cpp_prepared_dispatch_cancellation_preserves_untouched_carry() {
+            let _skip_prefetch = brokk_bifrost_analysis::analyzer::usages::call_relations::skip_cpp_dispatch_prefetch_for_test();
+            use brokk_bifrost_cpp_analysis::analyzer::usages::get_definition::cpp::take_definition_builds_for_test;
+            let header = "#pragma once\nnamespace lib { int pick(int); int pick(double); int from_header(); }\n";
+            let source = r#"#include "defs.h"
+using namespace lib;
+int local(int x) { return x; }
+int run() {
+  local(1); pick(1); pick(1.0); from_header();
+  missing(); local(2); pick(unknown); from_header();
+  return local(3);
+}
+"#;
+            let fixture = AnalyzerFixture::new_for_language(
+                Language::Cpp,
+                &[("defs.h", header), ("calls.cpp", source)],
+            );
+            let file = ProjectFile::new(fixture.project_root(), "calls.cpp");
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = fixture
+                .analyzer
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("materialize")
+                .available_value()
+                .cloned()
+                .expect("artifact");
+            let calls = calls_in_source_order(&artifact);
+            assert_eq!(calls.len(), 9);
+            let oracle = fixture.analyzer.semantic_oracle_provider();
+            // The carry lives only within one enclosing request, as in production.
+            let _request = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(
+                fixture.analyzer.analyzer(),
+            );
+            let mut session =
+                oracle.prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
+            take_definition_builds_for_test();
+            session
+                .resolve_call(
+                    &calls[0],
+                    &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                )
+                .expect("first");
+            assert_eq!(take_definition_builds_for_test(), (1, 1));
+            let cancelled = CancellationToken::default();
+            cancelled.cancel();
+            let stopped = session
+                .resolve_call(
+                    &calls[1],
+                    &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancelled),
+                )
+                .expect("cancelled dispatch");
+            assert!(matches!(stopped, SemanticOutcome::Cancelled { .. }));
+            take_definition_builds_for_test();
+            let actual = session
+                .resolve_call(
+                    &calls[2],
+                    &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                )
+                .expect("after cancellation");
+            assert_eq!(
+                take_definition_builds_for_test(),
+                (0, 0),
+                "early cancellation leaves carry untouched"
+            );
+            let mut fresh =
+                oracle.prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
+            let expected = fresh
+                .resolve_call(
+                    &calls[2],
+                    &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                )
+                .expect("fresh");
+            assert_eq!(
+                std::mem::discriminant(&actual),
+                std::mem::discriminant(&expected)
+            );
+            assert_eq!(
+                format!("{:?}", actual.available_value()),
+                format!("{:?}", expected.available_value())
+            );
+        }
+
+        #[test]
+        fn cpp_prepared_dispatch_cancelled_lookup_discards_carry() {
+            let _skip_prefetch = brokk_bifrost_analysis::analyzer::usages::call_relations::skip_cpp_dispatch_prefetch_for_test();
+            use brokk_bifrost_cpp_analysis::analyzer::usages::get_definition::cpp::take_definition_builds_for_test;
+            let header = "#pragma once\nnamespace lib { int pick(int); int pick(double); int from_header(); }\n";
+            let source = r#"#include "defs.h"
+using namespace lib;
+int local(int x) { return x; }
+int run() {
+  local(1); pick(1); pick(1.0); from_header();
+  missing(); local(2); pick(unknown); from_header();
+  return local(3);
+}
+"#;
+            let fixture = AnalyzerFixture::new_for_language(
+                Language::Cpp,
+                &[("defs.h", header), ("calls.cpp", source)],
+            );
+            let file = ProjectFile::new(fixture.project_root(), "calls.cpp");
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = fixture
+                .analyzer
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("materialize")
+                .available_value()
+                .cloned()
+                .expect("artifact");
+            let calls = calls_in_source_order(&artifact);
+            assert_eq!(calls.len(), 9);
+            let oracle = fixture.analyzer.semantic_oracle_provider();
+            // The carry lives only within one enclosing request, as in production.
+            let _request = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(
+                fixture.analyzer.analyzer(),
+            );
+            let mut session =
+                oracle.prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
+            take_definition_builds_for_test();
+            session
+                .resolve_call(
+                    &calls[0],
+                    &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                )
+                .expect("first");
+            assert_eq!(take_definition_builds_for_test(), (1, 1));
+            let stopped = CancellationToken::default();
+            stopped.cancel();
+            session.cancelled_definition_batch_for_test(file.clone(), Arc::from(source), &stopped);
+            take_definition_builds_for_test();
+            let actual = session
+                .resolve_call(
+                    &calls[1],
+                    &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                )
+                .expect("after cancellation");
+            assert_eq!(take_definition_builds_for_test(), (1, 1));
+            let mut fresh =
+                oracle.prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
+            let expected = fresh
+                .resolve_call(
+                    &calls[1],
+                    &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                )
+                .expect("fresh");
+            assert_eq!(
+                std::mem::discriminant(&actual),
+                std::mem::discriminant(&expected)
+            );
+            assert_eq!(
+                format!("{:?}", actual.available_value()),
+                format!("{:?}", expected.available_value())
+            );
+        }
+
+        #[test]
+        fn cpp_prepared_dispatch_batch_matches_carried_calls() {
+            let header = "#pragma once\nnamespace lib { int pick(int); int pick(double); int from_header(); }\n";
+            let source = r#"#include "defs.h"
+using namespace lib;
+int local(int x) { return x; }
+int run() {
+  local(1); pick(1); pick(1.0); from_header();
+  missing(); local(2); pick(unknown); from_header();
+  return local(3);
+}
+"#;
+            let fixture = AnalyzerFixture::new_for_language(
+                Language::Cpp,
+                &[("defs.h", header), ("calls.cpp", source)],
+            );
+            let file = ProjectFile::new(fixture.project_root(), "calls.cpp");
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = fixture
+                .analyzer
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("materialize")
+                .available_value()
+                .cloned()
+                .expect("artifact");
+            let calls = calls_in_source_order(&artifact);
+            assert_eq!(calls.len(), 9);
+            let oracle = fixture.analyzer.semantic_oracle_provider();
+            // The carry lives only within one enclosing request, as in production.
+            let _request = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(
+                fixture.analyzer.analyzer(),
+            );
+            let actual = {
+                let _skip_prefetch = brokk_bifrost_analysis::analyzer::usages::call_relations::skip_cpp_dispatch_prefetch_for_test();
+                let mut session = oracle
+                    .prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
+                calls
+                    .iter()
+                    .map(|call| {
+                        session
+                            .resolve_call(
+                                call,
+                                &mut SemanticRequest::new(
+                                    &mut SemanticBudget::default(),
+                                    &cancellation,
+                                ),
+                            )
+                            .expect("single")
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let pool = oracle.prepare_workspace_dispatch_pool();
+            pool.expect_calls(calls.iter());
+            for (call, single) in calls.iter().zip(actual.iter()) {
+                let batch = pool
+                    .resolve_call(
+                        call,
+                        &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                    )
+                    .expect("batch");
+                assert_eq!(
+                    std::mem::discriminant(single),
+                    std::mem::discriminant(&batch)
+                );
+                assert_eq!(
+                    format!("{:?}", single.available_value()),
+                    format!("{:?}", batch.available_value())
+                );
+            }
+        }
+
+        #[test]
+        fn cpp_prepared_dispatch_pool_reuses_and_evicts_carry() {
+            let _skip_prefetch = brokk_bifrost_analysis::analyzer::usages::call_relations::skip_cpp_dispatch_prefetch_for_test();
+            use brokk_bifrost_cpp_analysis::analyzer::usages::get_definition::cpp::take_definition_builds_for_test;
+            let header = "#pragma once\nnamespace lib { int pick(int); int pick(double); int from_header(); }\n";
+            let source = r#"#include "defs.h"
+using namespace lib;
+int local(int x) { return x; }
+int run() {
+  local(1); pick(1); pick(1.0); from_header();
+  missing(); local(2); pick(unknown); from_header();
+  return local(3);
+}
+"#;
+            let fixture = AnalyzerFixture::new_for_language(
+                Language::Cpp,
+                &[("defs.h", header), ("calls.cpp", source)],
+            );
+            let file = ProjectFile::new(fixture.project_root(), "calls.cpp");
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = fixture
+                .analyzer
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("materialize")
+                .available_value()
+                .cloned()
+                .expect("artifact");
+            let calls = calls_in_source_order(&artifact);
+            assert_eq!(calls.len(), 9);
+            let oracle = fixture.analyzer.semantic_oracle_provider();
+            // The carry lives only within one enclosing request, as in production.
+            let _request = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(
+                fixture.analyzer.analyzer(),
+            );
+            let pool = oracle.prepare_workspace_dispatch_pool();
+            take_definition_builds_for_test();
+            pool.resolve_call(
+                &calls[0],
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .expect("first");
+            assert_eq!(take_definition_builds_for_test(), (1, 1));
+            pool.resolve_call(
+                &calls[1],
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .expect("second");
+            assert_eq!(take_definition_builds_for_test(), (0, 0));
+            let weights = pool.weights_without_carry_for_test();
+            assert_eq!(weights.len(), 1);
+            assert!(
+                u64::from(weights[0].0) > weights[0].1,
+                "pool weight includes carry"
+            );
+            pool.sessions.invalidate_all();
+            pool.sessions.run_pending_tasks();
+            pool.resolve_call(
+                &calls[2],
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .expect("after eviction");
+            assert_eq!(take_definition_builds_for_test(), (1, 1));
+        }
+
         /// The C++ fixture behind the #2606 acceptance. It holds one external call
         /// per qualification shape plus the two workspace-defined controls that
         /// must keep resolving in the workspace.
@@ -997,7 +1601,9 @@ int run(const char* p) {
             let mut session = fixture
                 .analyzer
                 .semantic_oracle_provider()
-                .prepare_call_dispatch_session(Arc::clone(call.procedure().artifact()));
+                .prepare_call_dispatch_session_retained_across_calls(Arc::clone(
+                    call.procedure().artifact(),
+                ));
             let mut dispatch_budget = SemanticBudget::default();
             let outcome = session
                 .resolve_call(
@@ -1064,6 +1670,56 @@ int run(const char* p) {
                     "{name} must not retain an initializer target"
                 );
             }
+        }
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#18728: evicted C++ dispatch batches were rebuilt for each call"
+        )]
+        fn cpp_dispatch_pool_eviction_and_one_shot_do_not_rebuild_18728() {
+            use brokk_bifrost_analysis::analyzer::semantic::DispatchOracle;
+            use brokk_bifrost_analysis::analyzer::usages::get_definition::test_support::dispatch_batch_sizes;
+            let source = "void first(); void second(); void caller() { first(); second(); }";
+            let fixture =
+                AnalyzerFixture::new_for_language(Language::Cpp, &[("sample.cpp", source)]);
+            let file = ProjectFile::new(fixture.project_root(), "sample.cpp");
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = fixture
+                .analyzer
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+            let calls = calls_in_source_order(&artifact);
+            assert_eq!(calls.len(), 2);
+            let oracle = fixture.analyzer.semantic_oracle_provider();
+            let before = dispatch_batch_sizes().len();
+            let pool = oracle.prepare_workspace_dispatch_pool();
+            pool.resolve_call(
+                &calls[0],
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap();
+            assert_eq!(&dispatch_batch_sizes()[before..], &[2]);
+            pool.sessions.invalidate_all();
+            pool.sessions.run_pending_tasks();
+            pool.resolve_call(
+                &calls[1],
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap();
+            assert_eq!(&dispatch_batch_sizes()[before..], &[2, 1]);
+            oracle
+                .resolve_call(
+                    &calls[0],
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap();
+            assert_eq!(&dispatch_batch_sizes()[before..], &[2, 1, 1]);
         }
     }
 

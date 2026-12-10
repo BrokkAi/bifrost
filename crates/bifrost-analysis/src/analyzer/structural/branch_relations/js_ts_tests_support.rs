@@ -39,6 +39,7 @@ pub fn rows(language: Language, path: &str, source: &str) -> Vec<BranchRelationR
     let env = environment_for_file(analyzer.analyzer(), &file);
     relations_for_if(
         &syntax,
+        syntax.tree(),
         language,
         node_range(node),
         &env,

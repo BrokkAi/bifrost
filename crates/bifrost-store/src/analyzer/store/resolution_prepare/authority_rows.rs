@@ -19,7 +19,10 @@ pub(crate) const SEMANTIC_FOR_IDENTITY_SQL: &str =
 
 pub(crate) const SEMANTIC_FOR_IDENTITY_2_SQL: &str = "SELECT shared_identity FROM resolution_semantic_catalog WHERE blob_id=?1 AND shared_identity=?2";
 
-pub(crate) const SEMANTICS_FOR_IDENTITIES_SQL: &str = "SELECT k.key,c.local_key FROM json_each(?2) k JOIN resolution_semantic_catalog c ON c.blob_id=?1 AND c.identity_digest=unhex(k.value) ORDER BY k.key";
+// The digest is unique within a blob. Tell the planner its selectivity: otherwise
+// it prefers scanning the blob's covering primary-key range over the unique index.
+// CROSS JOIN keeps the JSON batch on the outside of the point seeks.
+pub(crate) const SEMANTICS_FOR_IDENTITIES_SQL: &str = "SELECT k.key,c.local_key FROM json_each(?2) k CROSS JOIN resolution_semantic_catalog c ON c.blob_id=?1 AND likelihood(c.identity_digest=unhex(k.value),0.000001) ORDER BY k.key";
 
 pub(crate) const NODE_FOR_IDENTITY_SQL: &str =
     "SELECT local_key FROM resolution_node_catalog WHERE blob_id=?1 AND identity_digest=?2";

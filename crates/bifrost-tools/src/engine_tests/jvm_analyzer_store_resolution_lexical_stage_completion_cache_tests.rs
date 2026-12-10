@@ -7,11 +7,11 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::model::BindingNodeId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_lexical::BoundaryHeaderProbe;
+    use brokk_bifrost_store::analyzer::store::resolution_lexical::BoundaryHeaderProbe;
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_lexical::CandidateDirection;
+    use brokk_bifrost_store::analyzer::store::resolution_lexical::CandidateDirection;
 
     use brokk_bifrost_analysis::analyzer::resolution::completion_reasons::CompletionReasons;
 
@@ -21,7 +21,7 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionIncompleteReason;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
+    use brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
 
     use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedResolutionMountOrdinal;
 
@@ -29,7 +29,7 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::model::SharedNameId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_lexical::UnconditionalCandidateBox;
+    use brokk_bifrost_store::analyzer::store::resolution_lexical::UnconditionalCandidateBox;
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -40,8 +40,8 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn jvm_scoped_unconditional_gaps_keep_only_the_visited_mounts() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_lexical::UnconditionalCandidateCache;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+        use brokk_bifrost_store::analyzer::store::resolution_lexical::UnconditionalCandidateCache;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{
             begin_production_selected_sql_trace_on_connection,
             finish_production_selected_sql_trace_on_connection,
         };
@@ -117,7 +117,7 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn jvm_mount_path_memo_retains_hits_and_absence_in_its_selection() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{
             begin_production_selected_sql_trace_on_connection,
             finish_production_selected_sql_trace_on_connection,
         };
@@ -160,8 +160,8 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn jvm_operation_gap_memo_survives_publication_but_follows_scope_writes() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_lexical::UnconditionalCandidateCache;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+        use brokk_bifrost_store::analyzer::store::resolution_lexical::UnconditionalCandidateCache;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{
             begin_production_selected_sql_trace_on_connection,
             finish_production_selected_sql_trace_on_connection,
         };
@@ -274,7 +274,7 @@ mod jvm_extraction_tests {
             .chain([closed, survivor])
             .collect::<Vec<_>>();
         reasons.sort_unstable();
-        let whole = ResolutionCompletion::Incomplete(CompletionReasons::shared_from_canonical(
+        let whole = ResolutionCompletion::Incomplete(CompletionReasons::from_canonical_box(
             reasons.clone().into_boxed_slice(),
         ));
         selection.with_owned_temp_write(|connection| {
@@ -307,7 +307,6 @@ mod jvm_extraction_tests {
             let ResolutionCompletion::Incomplete(kept) = answer.unconditional_completion() else {
                 panic!("unclosed ordinary evidence remains");
             };
-            assert!(kept.is_shared(), "suppression preserves the factored base");
             assert_eq!(kept.len(), reasons.len() - 1);
         }
         let authority = source
@@ -316,7 +315,7 @@ mod jvm_extraction_tests {
             .as_ref()
             .unwrap()
             .authority;
-        brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage::new(
+        brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage::new(
             &selection,
         )
         .clear_facts()
@@ -352,7 +351,7 @@ mod jvm_extraction_tests {
             .unwrap()
             .unwrap();
         assert!(matches!(
-            brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage::new(&selection)
+            brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage::new(&selection)
                 .insert_generated_bridge(
                     &host,
                     [173; 32],
@@ -363,7 +362,7 @@ mod jvm_extraction_tests {
                     &cancellation
                 )
                 .unwrap(),
-            brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStageOutcome::Ready
+            brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStageOutcome::Ready
         ));
         assert_ne!(before_commit, selection.candidate_coverage_fingerprint());
         let (answer, cancelled) = source

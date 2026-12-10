@@ -1,4 +1,5 @@
 use super::*;
+use crate::PolicySuppressionPolicyHashState;
 use serde_json::json;
 
 fn document(reason: &str, accepted_by: &str) -> String {

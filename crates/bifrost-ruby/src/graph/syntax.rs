@@ -97,11 +97,7 @@ pub fn for_each_ruby_superclass_constant<'tree>(
     let mut stack = vec![superclass];
     while let Some(current) = stack.pop() {
         visit(current);
-        for index in (0..current.named_child_count()).rev() {
-            if let Some(child) = current.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(current, &mut stack);
     }
 }
 
@@ -265,9 +261,7 @@ mod tests {
                 }
                 _ => {}
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).unwrap());
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         assert_eq!(
             constants,

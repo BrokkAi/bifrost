@@ -6,7 +6,7 @@
 use crate::imports::{default_go_import_local_name, go_import_path};
 use crate::packages::{GoWorkspacePathIndex, source_inventory_role};
 use crate::source_facts::{GoFileSourceFacts, GoSourceFactProvider};
-use brokk_bifrost_core::analyzer::capabilities::{ImportAnalysisProvider, TypeAliasProvider};
+use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
 use brokk_bifrost_core::analyzer::common::language_for_file;
 use brokk_bifrost_core::analyzer::go_facts::{
     GoSourceTypeId, GoSourceTypeShape, GoTypeCompoundKind,
@@ -32,7 +32,6 @@ pub struct GoGraphSource<'a> {
     pub token: QueryToken<'a>,
     pub index: &'a dyn CodeUnitIndex,
     pub imports: &'a dyn ImportAnalysisProvider,
-    pub type_aliases: &'a dyn TypeAliasProvider,
     pub workspace_paths: &'a GoWorkspacePathIndex,
     pub package_clauses: &'a dyn GoPackageClauseProvider,
     pub source_facts: &'a dyn GoSourceFactProvider,
@@ -76,7 +75,7 @@ impl GoGraphBuildError {
 #[derive(Clone)]
 pub(crate) struct GoFactFile {
     pub file: ProjectFile,
-    pub facts: Arc<GoFileSourceFacts>,
+    pub facts: Arc<brokk_bifrost_core::retention_budget::Accounted<GoFileSourceFacts>>,
     pub package_name: String,
     pub imports: HashMap<String, Vec<String>>,
     pub dot_imports: Vec<String>,
@@ -190,6 +189,23 @@ pub struct GoEdgeIndex {
 }
 
 impl GoEdgeIndex {
+    pub fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::hash::allocated_table_slot_bytes;
+        std::mem::size_of::<Self>()
+            + allocated_table_slot_bytes::<String>(self.non_alias_type_fqns.capacity())
+            + self
+                .non_alias_type_fqns
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
+            + allocated_table_slot_bytes::<(String, String)>(self.type_alias_targets.capacity())
+            + self
+                .type_alias_targets
+                .iter()
+                .map(|(name, target)| name.capacity() + target.capacity())
+                .sum::<usize>()
+    }
+
     /// Digest the complete legacy alias projection with deterministic ordering.
     pub fn read_answer(&self) -> [u8; 32] {
         use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
@@ -210,10 +226,6 @@ impl GoEdgeIndex {
         hash.finish()
     }
 
-    pub fn is_known_non_alias_type(&self, fq_name: &str) -> bool {
-        self.non_alias_type_fqns.contains(fq_name)
-    }
-
     pub fn resolve_type_alias(&self, fq_name: &str) -> String {
         resolve_go_alias_fqn(&self.type_alias_targets, fq_name)
     }
@@ -229,6 +241,15 @@ pub struct GoWorkspaceIndexes {
     pub usage_answer: [u8; 32],
     pub hierarchy: Arc<crate::hierarchy::GoHierarchyIndex>,
     pub edges: Arc<GoEdgeIndex>,
+}
+
+impl GoWorkspaceIndexes {
+    pub fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + 4 * std::mem::size_of::<usize>()
+            + self.hierarchy.retained_bytes()
+            + self.edges.retained_bytes()
+    }
 }
 
 /// Build the hierarchy and legacy alias products from one canonical input

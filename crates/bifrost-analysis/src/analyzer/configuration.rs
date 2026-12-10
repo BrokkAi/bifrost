@@ -6,7 +6,8 @@ use brokk_bifrost_core::analyzer::configuration::{
     ConfigurationKey, ConfigurationMemberRole, ConfigurationModelError, ConfigurationNodeKind,
     ConfigurationPathClassification, ConfigurationRecovery, ConfigurationRecoveryReason,
     ConfigurationRoute, ConfigurationRouteSegment, ConfigurationRouteSelector,
-    ConfigurationScalarKind, ConfigurationSourceRange, classify_configuration_path,
+    ConfigurationScalarKind, ConfigurationSourceRange, JsonDialect, classify_configuration_path,
+    classify_json_dialect,
 };
 use quick_xml::Reader;
 use quick_xml::events::{BytesRef, BytesStart, Event};
@@ -25,7 +26,7 @@ use tree_sitter::{Language, Node, Parser, Tree};
 const JSON_ADAPTER_SCHEMA_VERSION: u32 = 4;
 const PROPERTIES_ADAPTER_SCHEMA_VERSION: u32 = 1;
 const TOML_ADAPTER_SCHEMA_VERSION: u32 = 1;
-const XML_ADAPTER_SCHEMA_VERSION: u32 = 2;
+const XML_ADAPTER_SCHEMA_VERSION: u32 = 3;
 const YAML_ADAPTER_SCHEMA_VERSION: u32 = 1;
 const HOCON_ADAPTER_SCHEMA_VERSION: u32 = 1;
 
@@ -70,20 +71,19 @@ pub fn ingest_configuration_document(path: &Path, bytes: &[u8]) -> Configuration
             return ConfigurationIngestionOutcome::Unsupported { format: None };
         }
     };
-    let ingest = match format {
-        ConfigurationFormat::Json => ingest_json,
-        ConfigurationFormat::Properties => ingest_properties,
-        ConfigurationFormat::Toml => ingest_toml,
-        ConfigurationFormat::Xml => ingest_xml,
-        ConfigurationFormat::Yaml => ingest_yaml,
-        ConfigurationFormat::Hocon => ingest_hocon,
-    };
     let Ok(source) = std::str::from_utf8(bytes) else {
         return ConfigurationIngestionOutcome::Incomplete {
             reason: ConfigurationIngestionError::InvalidUtf8,
         };
     };
-    let result = ingest(source);
+    let result = match format {
+        ConfigurationFormat::Json => ingest_json(source, classify_json_dialect(path)),
+        ConfigurationFormat::Properties => ingest_properties(source),
+        ConfigurationFormat::Toml => ingest_toml(source),
+        ConfigurationFormat::Xml => ingest_xml(source),
+        ConfigurationFormat::Yaml => ingest_yaml(source),
+        ConfigurationFormat::Hocon => ingest_hocon(source),
+    };
     match result {
         Ok(facts) => ConfigurationIngestionOutcome::Facts(Box::new(facts)),
         Err(error) => ConfigurationIngestionOutcome::Incomplete { reason: error },
@@ -911,7 +911,10 @@ fn parse_tree(
     })
 }
 
-fn ingest_json(source: &str) -> Result<ConfigurationDocumentFacts, ConfigurationIngestionError> {
+fn ingest_json(
+    source: &str,
+    dialect: JsonDialect,
+) -> Result<ConfigurationDocumentFacts, ConfigurationIngestionError> {
     let tree = parse_tree(&tree_sitter_json::LANGUAGE.into(), "JSON", source)?;
     let root = tree.root_node();
     let document_range = source_range(root)?;
@@ -921,10 +924,12 @@ fn ingest_json(source: &str) -> Result<ConfigurationDocumentFacts, Configuration
         range: document_range,
         kind: PendingKind::Document(None),
     }];
-    // JSON has no comments, so a grammar `comment` extra is malformed syntax
-    // alongside the parser's own error and missing nodes.
+    // Comments are grammar extras; strict JSON still reports them as malformed.
     let mut recoveries = collect_recoveries(root, |node| {
-        node.is_error() || node.is_missing() || node.kind() == "comment"
+        node.is_error()
+            || node.is_missing()
+            || (node.kind() == "comment"
+                && (dialect == JsonDialect::Strict || line_comment_hides_line_break(node, source)))
     })?;
     // RFC 8259 admits exactly one top-level value, but the grammar's document
     // rule repeats values, so a document with none or with more than one is
@@ -1278,6 +1283,16 @@ fn source_range(node: Node<'_>) -> Result<ConfigurationSourceRange, Configuratio
 
 /// Malformed-syntax recovery evidence for every node of the tree that the
 /// grammar-specific predicate names, walked with an explicit stack.
+/// The JSON grammar ends a `//` comment only at LF, while TypeScript also ends
+/// it at CR, U+2028 and U+2029. A line comment that holds one of those before
+/// its end may have absorbed members the tool reads, so JSONC reports it as
+/// malformed. A CR as the comment's last byte is part of a CRLF line ending.
+fn line_comment_hides_line_break(node: Node<'_>, source: &str) -> bool {
+    let text = &source[node.byte_range()];
+    let body = text.strip_suffix('\r').unwrap_or(text);
+    text.starts_with("//") && body.contains(['\r', '\u{2028}', '\u{2029}'])
+}
+
 fn collect_recoveries(
     root: Node<'_>,
     is_malformed: impl Fn(Node<'_>) -> bool,
@@ -2236,13 +2251,23 @@ fn add_xml_element(
                 value_range,
             ));
         }
-        let key = std::str::from_utf8(attribute.key.as_ref())
-            .map_err(|_| ConfigurationIngestionError::InvalidUtf8)?
-            .to_owned();
-        let occurrence = occurrences.entry(key.clone()).or_default();
+        let qualified_name = std::str::from_utf8(attribute.key.as_ref())
+            .map_err(|_| ConfigurationIngestionError::InvalidUtf8)?;
+        let (role, key) = match attribute.key.as_namespace_binding() {
+            Some(quick_xml::name::PrefixDeclaration::Default) => {
+                (ConfigurationMemberRole::XmlNamespaceDeclaration, "")
+            }
+            Some(quick_xml::name::PrefixDeclaration::Named(prefix)) => (
+                ConfigurationMemberRole::XmlNamespaceDeclaration,
+                std::str::from_utf8(prefix)
+                    .map_err(|_| ConfigurationIngestionError::InvalidUtf8)?,
+            ),
+            None => (ConfigurationMemberRole::XmlAttribute, qualified_name),
+        };
+        let occurrence = occurrences.entry(qualified_name.to_owned()).or_default();
         *occurrence += 1;
         let attribute_route = route.clone().child(ConfigurationRouteSegment::key(
-            key.clone(),
+            qualified_name.to_owned(),
             *occurrence,
             key_range,
         ));
@@ -2255,8 +2280,8 @@ fn add_xml_element(
             route: attribute_route.clone(),
             range: key_range,
             kind: PendingKind::Member {
-                role: ConfigurationMemberRole::XmlAttribute,
-                key: ConfigurationKey::new(key, key_range),
+                role,
+                key: ConfigurationKey::new(key.to_owned(), key_range),
                 value: None,
             },
         });
@@ -3875,6 +3900,57 @@ caf\\u00e9.mode=on\n";
             }),
             "{recoveries:#?}"
         );
+    }
+
+    #[test]
+    fn jsonc_comments_preserve_facts_and_ranges() {
+        let source = "// header\n{\"url\":\"http://x//y\", /* middle */ \"block\":\"/* */\", \"line\":\"//\"} // end";
+        let strict = facts(source);
+        let jsonc = crate::test_support::configuration_facts(Path::new("tsconfig.json"), source);
+        assert!(!strict.completeness().is_complete());
+        assert!(jsonc.completeness().is_complete(), "{jsonc:#?}");
+        assert_eq!(strict.facts(), jsonc.facts());
+        let ranges = crate::test_support::configuration_scalar_ranges(&jsonc);
+        let values: Vec<_> = ranges
+            .iter()
+            .map(|(_, range)| &source[range.clone()])
+            .collect();
+        assert!(values.contains(&"\"http://x//y\""), "{values:?}");
+        assert!(values.contains(&"\"/* */\""), "{values:?}");
+        assert!(values.contains(&"\"//\""), "{values:?}");
+        let crlf = crate::test_support::configuration_facts(
+            Path::new("tsconfig.json"),
+            "// header\r\n{\"a\": 1, // note\r\n\"b\": 2}\r\n",
+        );
+        assert!(crlf.completeness().is_complete(), "{crlf:#?}");
+    }
+
+    #[test]
+    fn jsonc_recovery_remains_incomplete() {
+        for source in [
+            r#"{"a":1,}"#,
+            "[1,2,]",
+            r#"{"a":[1,],}"#,
+            "[1, /* c */ ]",
+            r#"{"a":1,"b"}"#,
+            "{} /* unterminated",
+            "{} {}",
+            "{\"host\":\"example\" // note\r,\"required\":true\n}",
+            "{\"host\":\"example\" // note\u{2028},\"required\":true\n}",
+        ] {
+            let document =
+                crate::test_support::configuration_facts(Path::new("tsconfig.json"), source);
+            let ConfigurationCompleteness::Incomplete { recoveries } = document.completeness()
+            else {
+                panic!("expected incomplete: {source}");
+            };
+            assert!(
+                recoveries
+                    .iter()
+                    .any(|r| r.reason() == ConfigurationRecoveryReason::MalformedSyntax),
+                "{source}: {recoveries:?}"
+            );
+        }
     }
 
     #[test]

@@ -43,10 +43,12 @@ pub fn standard_macro_identity_at(
     let exported = ExportedMacroDefinitions::from_root(tree.root_node(), source);
     standard_macro_identity(
         analyzer,
-        &walks,
+        walks.token(),
+        &|| true,
         file,
         invocation,
         source,
+        &tree,
         Some(&exported),
         invocation,
         &[],

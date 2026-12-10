@@ -7,7 +7,7 @@ WITH keys AS MATERIALIZED (
 SELECT hex(k.crate_key),k.at_module,k.at_name,count(e.summary_id)>0,
  COALESCE(sum(e.occurrences),0)
 FROM keys k JOIN cr_foreign_summary f ON f.crate_key=k.crate_key
-LEFT JOIN rust_resolution_unit_summary_exports e ON e.summary_id=f.summary_id
+LEFT JOIN rust_resolution_unit_summary_exports_surface e ON e.summary_id=f.summary_id
  AND e.module_path=k.at_module AND e.namespace='type' AND e.name=k.at_name
  AND e.origin='declaration' AND e.surface=?2 AND e.visibility='public'
 GROUP BY k.crate_key,k.at_module,k.at_name ORDER BY 1,2,3;

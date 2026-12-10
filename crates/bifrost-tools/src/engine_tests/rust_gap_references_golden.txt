@@ -50,8 +50,8 @@ read-time multiplicity:
 top -> kernel::crate::event unknown: paths=3 sites=1
 top total=1 keys=1
 == identical_invocations
-kernel | open_export_inventory crate::event #0 inventory/0 local member=0 invocation=6 -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=2
-kernel | open_export_inventory crate::event #1 inventory/0 local member=0 invocation=14 -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=2
+kernel | open_export_inventory crate::event #0 inventory/0 local member=0 invocation=14 -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=2
+kernel | open_export_inventory crate::event #1 inventory/0 local member=0 invocation=6 -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=2
 top | open_export_inventory crate::missing #0 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
 top | open_export_inventory crate::missing #1 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
 top | open_export_inventory crate::missing #2 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
@@ -59,8 +59,8 @@ read-time multiplicity:
 top -> kernel::crate::event unknown: paths=3 sites=2
 top total=2 keys=1
 == diamond
-kernel | open_export_inventory crate::event #0 inventory/0 local member=0 invocation=6 -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=2
-kernel | open_export_inventory crate::event #1 inventory/0 local member=0 invocation=14 -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=2
+kernel | open_export_inventory crate::event #0 inventory/0 local member=0 invocation=14 -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=2
+kernel | open_export_inventory crate::event #1 inventory/0 local member=0 invocation=6 -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=2
 top | open_export_inventory crate::via_left #0 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
 top | open_export_inventory crate::via_left #1 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
 top | open_export_inventory crate::via_left #2 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0

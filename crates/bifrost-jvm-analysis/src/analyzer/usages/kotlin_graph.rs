@@ -129,15 +129,15 @@ pub(crate) fn kotlin_target_spec_replayable(
     relational_session: &brokk_bifrost_analysis::analyzer::relational_frontier::RelationalFrontierSession<'_>,
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
-    targets: &[CodeUnit],
+    target: &CodeUnit,
 ) -> brokk_bifrost_core::analyzer::definition_lookup::RelationalFrontierOutcome<
     Option<brokk_bifrost_jvm::kotlin::graph::resolver::TargetSpec>,
 > {
     relational_session.resolve_owned("kotlin_target_spec", |frontier| {
-        brokk_bifrost_jvm::kotlin::graph::resolver::TargetSpec::from_targets(
+        brokk_bifrost_jvm::kotlin::graph::resolver::TargetSpec::from_target(
             &kotlin_graph_source(analyzer, frontier.as_ref()),
             token,
-            targets,
+            target,
         )
     })
 }
@@ -147,7 +147,8 @@ pub(crate) fn kotlin_target_spec_replayable(
 /// layer.
 pub(crate) struct PreparedKotlinScanFile {
     pub(crate) file: ProjectFile,
-    pub(crate) parsed: brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeFile,
+    pub(crate) parsed:
+        std::sync::Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>,
 }
 
 /// Read and parse each candidate once from the analyzer's indexed source.
@@ -155,22 +156,43 @@ pub(crate) struct PreparedKotlinScanFile {
 pub(crate) fn prepare_kotlin_scan_files(
     analyzer: &dyn IAnalyzer,
     files: &[ProjectFile],
-) -> Vec<PreparedKotlinScanFile> {
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> (
+    Vec<PreparedKotlinScanFile>,
+    Vec<brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure>,
+) {
     use brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec;
 
-    use brokk_bifrost_core::analyzer::usages::parsed_tree::parse_tree_sitter_source;
     let language = brokk_bifrost_jvm::kotlin::language::LANGUAGE.into();
-    files
-        .iter()
-        .filter_map(|file| {
-            let source = analyzer.indexed_source(file)?;
-            let parsed = parse_tree_sitter_source(source, ParseSpec::whole(&language))?;
-            Some(PreparedKotlinScanFile {
-                file: file.clone(),
-                parsed,
-            })
-        })
-        .collect()
+    let mut prepared = Vec::with_capacity(files.len());
+    let mut failures = Vec::new();
+    for file in files {
+        if cancellation.is_cancelled() {
+            break;
+        }
+        use brokk_bifrost_core::analyzer::usages::parsed_tree::{
+            UsageCandidateParse, parse_indexed_usage_candidate,
+        };
+        let parsed = match parse_indexed_usage_candidate(
+            analyzer,
+            file,
+            "kotlin:whole",
+            ParseSpec::whole(&language),
+            cancellation,
+        ) {
+            UsageCandidateParse::Parsed(parsed) => parsed,
+            UsageCandidateParse::Omitted(failure) => {
+                failures.push(failure);
+                continue;
+            }
+            UsageCandidateParse::Cancelled => break,
+        };
+        prepared.push(PreparedKotlinScanFile {
+            file: file.clone(),
+            parsed,
+        });
+    }
+    (prepared, failures)
 }
 
 /// Scan every prepared file against `spec` over immutable frontier snapshots.
@@ -199,9 +221,9 @@ pub(crate) fn scan_kotlin_files_replayable(
             &kotlin_graph_source(analyzer, frontier.as_ref()),
             token,
             &prepared.file,
-            &prepared.parsed.source,
-            &prepared.parsed.line_starts,
-            prepared.parsed.tree.root_node(),
+            prepared.parsed.source(),
+            prepared.parsed.line_starts(),
+            prepared.parsed.tree().root_node(),
             spec,
             &mut usages,
         );
@@ -345,6 +367,7 @@ mod tests {
             )
             .build();
         let analyzer = KotlinAnalyzer::new(fixture.project_arc());
+        brokk_bifrost_analysis::test_support::ensure_analyzer_resolution(&analyzer);
         let target = analyzer
             .get_all_declarations()
             .into_iter()

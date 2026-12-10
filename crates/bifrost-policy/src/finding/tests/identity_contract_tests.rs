@@ -74,6 +74,7 @@ fn retained_report_cap_counts_strong_owner_namespace_and_declaration() {
     };
     let make_run = |finding: PolicyFinding, budget: &PolicyBudget| {
         PolicyRun::try_new(
+            None,
             loaded.definition().metadata.id.clone(),
             loaded.semantic_hash(),
             PolicyAnalysisType::Match,
@@ -247,5 +248,40 @@ fn match_vulnerability_digest_uses_its_domain_and_occurrence() {
     assert_ne!(
         crate::finding_identity::match_vulnerability_digest(&first),
         crate::finding_identity::match_vulnerability_digest(&second),
+    );
+}
+
+#[test]
+fn directive_anchor_wire_requires_matching_terminal_domain() {
+    let anchor = MatchFindingAnchor::strong(
+        MatchResultDomain::Directive,
+        path(),
+        None,
+        Some(SourceSliceHash::from_bytes([7; 32])),
+        0,
+    )
+    .unwrap();
+    let evidence = MatchFindingEvidence::try_new(
+        MatchResultDomain::Directive,
+        anchor.clone(),
+        PolicyQueryResultRef::Directive {
+            location: location(),
+        },
+        Vec::new(),
+        false,
+    )
+    .unwrap();
+    let wire = serde_json::to_value(&evidence).unwrap();
+    let decoded: MatchFindingEvidence = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded, evidence);
+    assert!(
+        MatchFindingEvidence::try_new(
+            MatchResultDomain::Directive,
+            anchor,
+            call_terminal(),
+            Vec::new(),
+            false,
+        )
+        .is_err()
     );
 }

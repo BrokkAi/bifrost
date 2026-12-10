@@ -129,6 +129,9 @@ pub(crate) fn resolved_policy_to_json(
                 "type": "match",
                 "selector": resolved_selector_to_json(selector),
             });
+            if spec.barrier_out_at_sinks {
+                value["barrier_out_at_sinks"] = json!(true);
+            }
             if !spec.guards.barriers.is_empty() {
                 let mut guards = spec.guards.barriers.iter().collect::<Vec<_>>();
                 guards.sort_by(|left, right| left.id.cmp(&right.id));
@@ -328,7 +331,7 @@ pub(crate) fn resolved_typestate_to_json(
     let mut subjects = spec.subjects.iter().collect::<Vec<_>>();
     subjects.sort_by(|left, right| left.identity.cmp(&right.identity));
     let mut dependencies = spec.endpoint_dependencies.iter().collect::<Vec<_>>();
-    dependencies.sort_by(|left, right| left.identity.cmp(&right.identity));
+    dependencies.sort_by(|left, right| left.identity().cmp(right.identity()));
     Ok(json!({
         "type": "typestate",
         "mode": spec.mode.label(),
@@ -364,27 +367,6 @@ pub(crate) fn match_set_semantic_to_json(
         selected,
         resolved_manifest_entry_to_json,
     )
-}
-
-/// Canonical public hash projection for one selected match set.
-///
-/// The richer manifest entries retain schema and analysis-projection details
-/// for provenance and integrity checks. The public manifest hash deliberately
-/// covers only the selection predicate plus each selected endpoint's stable
-/// identity and full semantic hash, as frozen by the schema-version-1
-/// contract.
-pub(crate) fn match_set_hash_projection_to_json(
-    scope: DirectoryScope,
-    role: Option<EndpointRole>,
-    categories: &CategoryPredicate,
-    selected: &[ResolvedEndpointManifestEntry],
-) -> Value {
-    match_set_projection_to_json(scope, role, categories, selected, |entry| {
-        json!({
-            "identity": resolved_endpoint_identity_to_json(&entry.identity),
-            "semantic_hash": entry.semantic_hash.to_string(),
-        })
-    })
 }
 
 fn match_set_projection_to_json(
@@ -427,6 +409,12 @@ fn resolved_taint_to_json(
     let mut combinations = spec.finding_combinations.iter().collect::<Vec<_>>();
     combinations.sort_by(|left, right| left.id.cmp(&right.id));
 
+    let mut roots = spec.execution_roots.iter().collect::<Vec<_>>();
+    roots.sort_by(|left, right| left.identity.cmp(&right.identity));
+    let execution_roots = roots.into_iter().map(|root| {
+        let selector = selector_by_path(selectors, &root.selector_path)?;
+        Ok(json!({ "identity": resolved_endpoint_identity_to_json(&root.identity), "selector": resolved_selector_to_json(selector) }))
+    }).collect::<Result<Vec<_>, LoadedModelError>>()?;
     let mut value = json!({
         "type": "taint",
         "mode": spec.mode.label(),
@@ -469,6 +457,9 @@ fn resolved_taint_to_json(
             .map(resolved_finding_combination_to_json)
             .collect::<Vec<_>>(),
     });
+    if !execution_roots.is_empty() {
+        value["execution_roots"] = Value::Array(execution_roots);
+    }
     if !spec.barriers.is_empty() {
         let mut barriers = spec.barriers.iter().collect::<Vec<_>>();
         barriers.sort_by(|left, right| left.id.cmp(&right.id));
@@ -964,7 +955,7 @@ fn sorted_catalogs(catalogs: &[ResolvedCatalogIdentity]) -> Vec<Value> {
 fn sorted_dependencies(endpoints: &[ResolvedEndpointDependency]) -> Vec<Value> {
     sorted_by_endpoint_identity(
         endpoints,
-        |dependency| &dependency.identity,
+        |dependency| dependency.identity(),
         resolved_endpoint_dependency_to_json,
     )
 }
@@ -974,7 +965,12 @@ fn sorted_manifests(
 ) -> Result<Vec<Value>, LoadedModelError> {
     let mut manifests = manifests
         .iter()
-        .map(|manifest| (manifest.semantic_hash, resolved_manifest_to_json(manifest)))
+        .map(|manifest| {
+            (
+                manifest.semantic_hash(),
+                resolved_manifest_to_json(manifest),
+            )
+        })
         .collect::<Vec<_>>();
     manifests.sort_by(|left, right| {
         left.0
@@ -1009,7 +1005,8 @@ pub(crate) fn resolved_selector_to_json(selector: &ResolvedPolicySelector) -> Va
     match &selector.kind {
         ResolvedPolicySelectorKind::Query {
             schema_resolution,
-            query,
+            authored_query: query,
+            ..
         } => json!({
             "schema_version": schema_resolution.version,
             "query": query.to_canonical_query_plan_json(),
@@ -1027,18 +1024,18 @@ fn resolved_catalog_identity_to_json(catalog: &ResolvedCatalogIdentity) -> Value
 
 fn resolved_endpoint_dependency_to_json(dependency: &ResolvedEndpointDependency) -> Value {
     let mut value = resolved_endpoint_manifest_fields_to_json(
-        &dependency.identity,
-        dependency.definition_schema.version(),
-        dependency.semantic_hash.to_string(),
-        dependency.analysis_projection_hash.to_string(),
-        &dependency.selector_schemas,
+        dependency.identity(),
+        dependency.definition_schema().version(),
+        dependency.semantic_hash().to_string(),
+        dependency.analysis_projection_hash().to_string(),
+        dependency.selector_schemas(),
     );
     value
         .as_object_mut()
         .expect("resolved endpoint projection is an object")
         .insert(
             "model".to_string(),
-            resolved_endpoint_model_to_json(&dependency.model),
+            resolved_endpoint_model_to_json(dependency.model()),
         );
     value
 }
@@ -1060,17 +1057,17 @@ fn resolved_endpoint_model_to_json(model: &ResolvedEndpointModel) -> Value {
 
 fn resolved_manifest_to_json(manifest: &ResolvedMatchDirectoryManifest) -> Value {
     let mut value = match_set_semantic_to_json(
-        manifest.scope,
-        manifest.role,
-        &manifest.categories,
-        &manifest.selected,
+        manifest.scope(),
+        manifest.role(),
+        manifest.categories(),
+        manifest.selected(),
     );
     value
         .as_object_mut()
         .expect("match-set projection is an object")
         .insert(
             "semantic_hash".to_string(),
-            json!(manifest.semantic_hash.to_string()),
+            json!(manifest.semantic_hash().to_string()),
         );
     value
 }
@@ -1275,7 +1272,7 @@ fn resolve_classification_endpoint_refs(
 ) -> Result<(), LoadedModelError> {
     let selected: HashSet<_> = endpoints
         .iter()
-        .map(|dependency| dependency.identity.clone())
+        .map(|dependency| dependency.identity().clone())
         .collect();
     let mut stack = vec![value];
     while let Some(value) = stack.pop() {

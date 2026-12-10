@@ -14,7 +14,7 @@ pub(crate) struct PreparedUnitInput {
 
 pub(crate) enum PreparedUnitValue {
     Healthy {
-        topology: i64,
+        summary: i64,
     },
     Unavailable {
         target: brokk_bifrost_rust::selected_context::RustUnavailableTargetRoot,
@@ -112,7 +112,7 @@ impl PreparedPackageInputs {
     ) -> Result<Self> {
         assert!(sources.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let mut digest = Sha256::new();
-        hash_cell(&mut digest, b"rust-package-route-input:v3");
+        hash_cell(&mut digest, b"rust-package-route-input:v4");
         hash_cell(&mut digest, &derivation_identity());
         hash_cell(&mut digest, manifest_oid.as_bytes());
         hash_cell(&mut digest, &(units.len() as u64).to_le_bytes());
@@ -120,10 +120,10 @@ impl PreparedPackageInputs {
             hash_cell(&mut digest, key);
             hash_cell(&mut digest, &unit.configuration);
             match &unit.value {
-                PreparedUnitValue::Healthy { topology } => {
-                    assert!(*topology > 0);
+                PreparedUnitValue::Healthy { summary } => {
+                    assert!(*summary > 0);
                     hash_cell(&mut digest, b"healthy");
-                    hash_cell(&mut digest, &topology.to_le_bytes());
+                    hash_cell(&mut digest, &summary.to_le_bytes());
                 }
                 PreparedUnitValue::Unavailable {
                     target,
@@ -245,13 +245,13 @@ impl PreparedPackageInputs {
         let input = conn.last_insert_rowid();
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
         for (key, unit) in &self.units {
-            let (kind, topology, walk) = match &unit.value {
-                PreparedUnitValue::Healthy { topology } => ("healthy", Some(*topology), None),
+            let (summary, walk) = match &unit.value {
+                PreparedUnitValue::Healthy { summary } => (Some(*summary), None),
                 PreparedUnitValue::Unavailable { walk_digest, .. } => {
-                    ("unavailable", None, Some(walk_digest.as_slice()))
+                    (None, Some(walk_digest.as_slice()))
                 }
             };
-            conn.prepare_cached("INSERT INTO rust_package_route_unit_inputs(input_set_id,workspace_id,generation,unit_key,configuration_digest,topology_id,walk_input_digest,input_kind) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?.execute(params![input,workspace,generation,key,unit.configuration,topology,walk,kind])?;
+            conn.prepare_cached("INSERT INTO rust_package_route_unit_inputs(input_set_id,workspace_id,generation,unit_key,configuration_digest,summary_id,walk_input_digest) VALUES(?1,?2,?3,?4,?5,?6,?7)")?.execute(params![input,workspace,generation,key,unit.configuration,summary,walk])?;
             let id = conn.last_insert_rowid();
             if walk.is_none() {
                 continue;
@@ -381,10 +381,14 @@ pub(super) fn unavailable_input(
             &item.target.features,
         );
         let cfg = serde_json::to_string(&atoms).expect("cfg atoms serialize");
+        // The walk reads this view for enum claims. This connection has not
+        // prepared the derivation tables.
+        conn.execute_batch(derivation::source_declaration_scopes_schema_sql())?;
         let walk = store.walk_crate_modules_observing(conn, root, &cfg, |round| {
             for row in round {
                 read_blobs.extend(row.blob);
                 complete &= !row.depth_capped
+                    && !row.cycle
                     && (row.blob.is_some()
                         || (row.path.is_none() && row.missing_path_covered_by_listing()));
                 questions.extend(row.path.iter().cloned().map(|path| (path, "source")));
@@ -488,7 +492,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v3_input_rows_carry_empty_claim_units_and_preserve_output() {
+    fn input_rows_carry_empty_claim_units_and_preserve_output() {
         let store = super::super::super::super::AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
         let _fixture = super::super::super::super::sealed_families::Fixture::new(&conn);
@@ -500,7 +504,7 @@ mod tests {
         )
         .unwrap();
         conn.execute("INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,rel_path,blob_oid,input_kind,valid_from,file_present) VALUES(1,?1,'rust',0,'p/Cargo.toml',?2,'configuration',1,1)",params![workspace,oid.to_string()]).unwrap();
-        conn.execute("INSERT INTO rust_crate_topologies VALUES(1,?1,?2,'test','lib','p','2021','std',jsonb('[]'),1,zeroblob(32),'complete',1,1,'none','')",params![vec![1_u8;32],vec![2_u8;32]]).unwrap();
+        conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES(1,'rust','rust_crate',?1,?2,'test',zeroblob(32),1,zeroblob(32),'complete')",params![vec![2_u8;32],vec![1_u8;32]]).unwrap();
         conn.execute("INSERT INTO rust_package_route_versions(route_set_id,workspace_id,generation,manifest_path,manifest_file_version_id,valid_from,derivation_identity,input_digest,output_digest) VALUES(1,?1,0,'p/Cargo.toml',1,1,?2,zeroblob(32),?3)",params![workspace,derivation_identity(),vec![9_u8;32]]).unwrap();
         let snapshot = WorkspaceSnapshotId {
             workspace_id: super::super::super::super::WorkspaceId(workspace),
@@ -517,7 +521,7 @@ mod tests {
                     [2; 32],
                     PreparedUnitInput {
                         configuration: [configuration; 32],
-                        value: PreparedUnitValue::Healthy { topology: 1 },
+                        value: PreparedUnitValue::Healthy { summary: 1 },
                     },
                 )]),
                 &[],

@@ -1,6 +1,3 @@
-use crate::analyzer::store::file_state::FileState;
-pub use crate::analyzer::store::test_blob_oid as oid_for;
-use crate::analyzer::store::*;
 use crate::analyzer::store_bridge::AnalyzerStoreEngineExt;
 use crate::analyzer::tree_sitter_analyzer::LanguageAdapter;
 use crate::analyzer::tree_sitter_analyzer::ParsedFile;
@@ -8,7 +5,10 @@ use crate::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
 use crate::analyzer::{ProjectFile, SignatureMetadata};
 use crate::hash::HashMap;
 use brokk_bifrost_core::cache_db::OPTIONAL_FACT_KIND_SIGNATURE_METADATA_SIGNATURE;
+use brokk_bifrost_store::analyzer::store::file_state::FileState;
+pub use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 pub use brokk_bifrost_store::analyzer::store::test_support::*;
+use brokk_bifrost_store::analyzer::store::*;
 use rusqlite::params;
 use std::sync::Arc;
 use tree_sitter::Parser;
@@ -29,7 +29,10 @@ pub fn assert_signature_metadata_round_trips<A: LanguageAdapter>(
     file: &ProjectFile,
     metadata: &[SignatureMetadata],
 ) {
-    let source = file.read_to_string().unwrap();
+    let source = String::from_utf8(
+        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+    )
+    .unwrap();
     let oid = oid_for(source.as_bytes());
     let mut state = parse_state(adapter, file);
     let target = state
@@ -103,13 +106,13 @@ pub fn assert_signature_metadata_round_trips<A: LanguageAdapter>(
         .insert(target.clone(), expected_pairs.clone());
     let state = Arc::new(state);
 
-    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
     let generation = store
         .ensure_language_epoch_value(lang, "signature-metadata-round-trip")
         .unwrap();
     store
         .write_parsed_blob_at_generation(
-            &crate::analyzer::store::test_blob_file(),
+            &brokk_bifrost_store::analyzer::store::test_blob_file(),
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
             generation,
             adapter,
@@ -236,10 +239,13 @@ pub fn assert_signature_metadata_round_trips<A: LanguageAdapter>(
 }
 #[doc(hidden)]
 pub fn assert_round_trip<A: LanguageAdapter>(adapter: &A, lang: &str, file: &ProjectFile) {
-    let source = file.read_to_string().unwrap();
+    let source = String::from_utf8(
+        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+    )
+    .unwrap();
     let oid = oid_for(source.as_bytes());
     let parsed = parse_state(adapter, file);
-    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
     store
         .write_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
@@ -252,6 +258,10 @@ pub fn assert_round_trip<A: LanguageAdapter>(adapter: &A, lang: &str, file: &Pro
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
             adapter,
             file,
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap(),
         )
         .unwrap()
         .unwrap();
@@ -265,10 +275,13 @@ pub fn assert_direct_prepared_parity<A: LanguageAdapter>(
     lang: &str,
     file: &ProjectFile,
 ) {
-    let source = file.read_to_string().unwrap();
+    let source = String::from_utf8(
+        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+    )
+    .unwrap();
     let oid = oid_for(source.as_bytes());
     let parsed = Arc::new(parse_state(adapter, file));
-    let direct = AnalyzerStore::open_ephemeral().unwrap();
+    let direct = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
     direct
         .write_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
@@ -276,7 +289,8 @@ pub fn assert_direct_prepared_parity<A: LanguageAdapter>(
             parsed.as_ref(),
         )
         .unwrap();
-    let prepared_store = AnalyzerStore::open_ephemeral().unwrap();
+    let prepared_store =
+        brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
     let prepared = AnalyzerStore::prepare_parsed_blob(
         &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
         GenerationId::BOOTSTRAP,
@@ -284,8 +298,9 @@ pub fn assert_direct_prepared_parity<A: LanguageAdapter>(
         Arc::clone(&parsed),
     )
     .unwrap();
-    let (outcomes, stats) =
-        prepared_store.persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION);
+    let (outcomes, stats) = prepared_store
+        .persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION)
+        .unwrap();
     assert_eq!(stats.transactions, 1);
     assert_eq!(stats.committed_blobs, 1);
     assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
@@ -295,6 +310,10 @@ pub fn assert_direct_prepared_parity<A: LanguageAdapter>(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
             adapter,
             file,
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap(),
         )
         .unwrap()
         .unwrap();
@@ -303,6 +322,10 @@ pub fn assert_direct_prepared_parity<A: LanguageAdapter>(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
             adapter,
             file,
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap(),
         )
         .unwrap()
         .unwrap();
@@ -340,10 +363,13 @@ pub fn assert_deleting_side_table_marks_incomplete<A: LanguageAdapter>(
     file: &ProjectFile,
     table: &str,
 ) {
-    let source = file.read_to_string().unwrap();
+    let source = String::from_utf8(
+        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+    )
+    .unwrap();
     let oid = oid_for(source.as_bytes());
     let parsed = parse_state(adapter, file);
-    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
     store
         .write_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
@@ -369,41 +395,6 @@ pub fn assert_deleting_side_table_marks_incomplete<A: LanguageAdapter>(
         let delete_sql = format!(
             "DELETE FROM {table} WHERE blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2)"
         );
-        let corruption_setup = match table {
-            "import_statements" => {
-                Some("DROP TRIGGER import_statements_no_delete_after_source_seal;")
-            }
-            "unit_cpp_class_templates" => Some(
-                "DROP TRIGGER unit_cpp_class_templates_no_delete_after_seal;
-                     DROP TRIGGER unit_cpp_class_template_parameters_no_delete_after_seal;
-                     DROP TRIGGER unit_cpp_class_template_alias_components_no_delete_after_seal;
-                     DROP TRIGGER unit_cpp_class_template_expressions_no_delete_after_seal;
-                     DROP TRIGGER unit_cpp_class_template_terms_no_delete_after_seal;",
-            ),
-            "unit_signatures" => Some(
-                "DROP TRIGGER unit_signatures_no_delete_after_pair_seal;
-                     DROP TRIGGER unit_signature_metadata_signatures_no_delete_after_seal;",
-            ),
-            "unit_signature_metadata" => Some(
-                "DROP TRIGGER unit_signature_metadata_no_delete_after_pair_seal;
-                     DROP TRIGGER unit_signature_metadata_signatures_no_delete_after_seal;
-                     DROP TRIGGER unit_signature_parameters_no_delete_after_seal;
-                     DROP TRIGGER source_declaration_metadata_bridges_no_delete_after_seal;",
-            ),
-            "unit_signature_metadata_signatures" => {
-                Some("DROP TRIGGER unit_signature_metadata_signatures_no_delete_after_seal;")
-            }
-            _ => None,
-        };
-        if let Some(corruption_setup) = corruption_setup {
-            assert!(
-                conn.execute(&delete_sql, params![oid.to_string(), lang])
-                    .is_err()
-            );
-            // Bypass only the tested immutability guards to model external
-            // cache damage, then exercise the independent read validation.
-            conn.execute_batch(corruption_setup).unwrap();
-        }
         if table == "unit_signature_metadata" {
             // Metadata bridges have a deferred NO ACTION foreign key, so
             // remove those links before damaging their referenced rows.
@@ -434,7 +425,11 @@ pub fn assert_deleting_side_table_marks_incomplete<A: LanguageAdapter>(
             .hydrate_file_state(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
                 adapter,
-                file
+                file,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap()
+                )
+                .unwrap()
             )
             .unwrap()
             .is_none()
@@ -454,7 +449,10 @@ pub fn assert_deleting_side_table_marks_incomplete<A: LanguageAdapter>(
 #[doc(hidden)]
 #[track_caller]
 pub fn parse_state<A: LanguageAdapter>(adapter: &A, file: &ProjectFile) -> FileState {
-    let source = file.read_to_string().unwrap();
+    let source = String::from_utf8(
+        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+    )
+    .unwrap();
     file_state_from_source_with_grammar(
         adapter,
         file,
@@ -503,13 +501,13 @@ pub fn assert_prior_parsed_blob_invalidated<A: LanguageAdapter>(
     let language = adapter.language();
     let language_key = language.config_label();
     let oid = oid_for(state.source.as_bytes());
-    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
     let prior_generation = store
         .ensure_language_epoch_value(language_key, prior_epoch)
         .unwrap();
     store
         .write_parsed_blob_at_generation(
-            &crate::analyzer::store::test_blob_file(),
+            &brokk_bifrost_store::analyzer::store::test_blob_file(),
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, language_key),
             prior_generation,
             adapter,
@@ -558,13 +556,13 @@ pub fn persisted_short_names<A: LanguageAdapter>(
 ) -> Vec<String> {
     let state = parse_state(adapter, file);
     let oid = oid_for(state.source.as_bytes());
-    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
     let generation = store
         .ensure_language_epoch_value(lang, "short-name-vocabulary-pin-v1")
         .unwrap();
     store
         .write_parsed_blob_at_generation(
-            &crate::analyzer::store::test_blob_file(),
+            &brokk_bifrost_store::analyzer::store::test_blob_file(),
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
             generation,
             adapter,
@@ -609,26 +607,26 @@ pub fn file_state_from_source<A: LanguageAdapter>(
 pub mod operation_fixture_support {
     use crate::CancellationToken;
     use crate::analyzer::resolution::SelectedResolutionMountOrdinal;
-    use crate::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
     use brokk_bifrost_core::analyzer::project::AsProject;
+    use brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
     use brokk_bifrost_store_api::resolution::BindingFragmentId;
 
     use crate::analyzer::resolution::{
         LoweredResolutionFactsWithIdentityCatalog, LoweredSemanticRole, SelectedSemanticLocator,
     };
 
-    use crate::analyzer::store::file_state::FileState;
-    use crate::analyzer::store::resolution_operation::*;
-    use crate::analyzer::store::resolution_selection::{
-        SelectedResolutionContentMountRequest, SelectedResolutionLanguage,
-    };
-    use crate::analyzer::store::{AnalyzerStore, WorkspaceFileRow};
     use crate::analyzer::tree_sitter_analyzer::LanguageAdapter;
     use crate::analyzer::{Language, Project, ProjectFile, TestProject};
-    use brokk_bifrost_core::analyzer::project::{WorkspaceFileOmission, WorkspaceOverlayContent};
+    use brokk_bifrost_core::analyzer::project::WorkspaceFileOmission;
     use brokk_bifrost_core::analyzer::resolution_facts::{
         FileResolutionFacts, ResolutionIdentifierRole, ResolutionNamespace, ResolutionSiteId,
     };
+    use brokk_bifrost_store::analyzer::store::file_state::FileState;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::*;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::{
+        SelectedResolutionContentMountRequest, SelectedResolutionLanguage,
+    };
+    use brokk_bifrost_store::analyzer::store::{AnalyzerStore, WorkspaceFileRow};
     use brokk_bifrost_store_api::error::Result;
     use brokk_bifrost_store_api::selection::SelectedResolutionOverlayMask;
     use brokk_bifrost_store_api::snapshot::{
@@ -738,7 +736,7 @@ pub mod operation_fixture_support {
     }
     #[doc(hidden)]
     pub fn content_mount_request(
-        publication: crate::analyzer::store::resolution_publication::ResolutionContentWitness,
+        publication: brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionContentWitness,
         path: &str,
         blob_oid: Oid,
     ) -> SelectedResolutionContentMountRequest {
@@ -770,25 +768,34 @@ pub mod operation_fixture_support {
         project_reads: brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot,
         delegate: TestProject,
         generation: Arc<AtomicU64>,
-        overlay_project:
-            Arc<Mutex<Option<Arc<brokk_bifrost_core::analyzer::project::OverlayProject>>>>,
         /// The listing's omissions when a test sets them. Unset, the project
         /// uses `TestProject`'s real enumeration.
         omissions: Arc<Mutex<Option<Arc<Vec<WorkspaceFileOmission>>>>>,
         /// Make the cached-omission lookup of a point update fail.
         omissions_fail: Arc<std::sync::atomic::AtomicBool>,
+        omissions_fail_countdown: Arc<AtomicU64>,
     }
     impl MutableGenerationProject {
         #[doc(hidden)]
         pub fn new(root: &Path, language: Language) -> Self {
+            Self::with_languages(root, std::collections::BTreeSet::from([language]))
+        }
+
+        /// A mixed-language project whose generation a test can advance
+        /// without re-indexing, standing in for a changed project view.
+        #[doc(hidden)]
+        pub fn with_languages(
+            root: &Path,
+            languages: std::collections::BTreeSet<Language>,
+        ) -> Self {
             Self {
-                delegate: TestProject::new(root, language),
+                delegate: TestProject::with_languages(root, languages),
                 project_reads:
                     brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot::default(),
                 generation: Arc::new(AtomicU64::new(0)),
-                overlay_project: Arc::new(Mutex::new(None)),
                 omissions: Arc::new(Mutex::new(None)),
                 omissions_fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                omissions_fail_countdown: Arc::new(AtomicU64::new(0)),
             }
         }
 
@@ -809,6 +816,21 @@ pub mod operation_fixture_support {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
 
+        /// Fail one cached-omission read after `call` calls.
+        #[doc(hidden)]
+        pub fn fail_cached_omissions_on_call(&self, call: u64) {
+            assert!(call > 0);
+            self.omissions_fail_countdown.store(call, Ordering::SeqCst);
+        }
+
+        /// Let cached-omission reads succeed again after an injected failure.
+        #[doc(hidden)]
+        pub fn restore_cached_omissions(&self) {
+            self.omissions_fail
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.omissions_fail_countdown.store(0, Ordering::SeqCst);
+        }
+
         /// Report no cached listing, as a project without a listing cache does
         /// for a point update.
         #[doc(hidden)]
@@ -827,19 +849,6 @@ pub mod operation_fixture_support {
         #[doc(hidden)]
         pub fn advance(&self) {
             self.generation.fetch_add(1, Ordering::SeqCst);
-        }
-
-        #[doc(hidden)]
-        pub fn set_overlay_content(&self, file: ProjectFile, content: &str) {
-            // Each setter replaces the fixture's entire advertised overlay set.
-            let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                Arc::new(self.delegate.clone()),
-            ));
-            assert!(overlay.set(file.abs_path(), content.to_owned()));
-            *self
-                .overlay_project
-                .lock()
-                .expect("operation test overlay lock") = Some(overlay);
         }
     }
     impl Project for MutableGenerationProject {
@@ -893,9 +902,16 @@ pub mod operation_fixture_support {
             &self,
         ) -> std::io::Result<Option<Arc<Vec<WorkspaceFileOmission>>>> {
             let _project_read = self.project_reads.inventory(self.as_project());
+            let fail_once = self
+                .omissions_fail_countdown
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok_and(|previous| previous == 1);
             if self
                 .omissions_fail
                 .load(std::sync::atomic::Ordering::SeqCst)
+                || fail_once
             {
                 return Err(std::io::Error::other("injected omission lookup failure"));
             }
@@ -916,39 +932,16 @@ pub mod operation_fixture_support {
                 .expect("operation test omissions lock")
                 .clone();
             match omissions {
-                Some(omissions) => Ok((self.all_files_shared()?, omissions)),
+                Some(omissions) => Ok(
+                    brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                        self.all_files_shared()?,
+                        omissions,
+                    ),
+                ),
                 None => {
                     let _project_read = self.project_reads.inventory(self.as_project());
                     self.delegate.all_files_with_omissions()
                 }
-            }
-        }
-
-        fn overlay_content(&self) -> Option<Arc<WorkspaceOverlayContent>> {
-            let _project_read = self.project_reads.overlays(self.as_project());
-            let answer = {
-                self.overlay_project
-                    .lock()
-                    .expect("operation test overlay lock")
-                    .as_ref()
-                    .and_then(|project| project.overlay_content())
-            };
-            brokk_bifrost_core::analyzer::project_reads::publish_overlays(&answer);
-            answer
-        }
-
-        fn capture_source_overlays(
-            &self,
-        ) -> std::io::Result<Arc<brokk_bifrost_core::analyzer::project::PinnedSourceOverlayView>>
-        {
-            let overlay = self
-                .overlay_project
-                .lock()
-                .expect("operation test overlay lock")
-                .clone();
-            match overlay {
-                Some(project) => project.capture_source_overlays(),
-                None => self.delegate.capture_source_overlays(),
             }
         }
     }
@@ -1058,56 +1051,5 @@ pub mod operation_fixture_support {
     #[doc(hidden)]
     pub fn assert_empty_context_metrics(metrics: &SelectedResolutionContextMetrics) {
         assert_eq!(metrics, &SelectedResolutionContextMetrics);
-    }
-}
-
-#[cfg(test)]
-mod overlay_input_tests {
-    use super::operation_fixture_support::MutableGenerationProject;
-    use crate::analyzer::{Language, MultiAnalyzer, Project, ProjectFile, capture_query_reads};
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#12170: the dirty-replacement fixture advertised overlays it could not pin"
-    )]
-    fn overlay_content_can_be_pinned_without_disk_content() {
-        let root = tempfile::tempdir().unwrap();
-        let project = MutableGenerationProject::new(root.path(), Language::Rust);
-        let file = ProjectFile::new(root.path(), "input.rs");
-        file.write("disk").unwrap();
-        project.set_overlay_content(file.clone(), "unsaved");
-        let pinned = project.capture_source_overlays().unwrap();
-        assert_eq!(
-            pinned.content().unwrap().entries(),
-            project.overlay_content().unwrap().entries()
-        );
-        assert_eq!(pinned.source_snapshot(&file).unwrap().source(), "unsaved");
-        let disk_only = ProjectFile::new(root.path(), "disk_only.rs");
-        disk_only.write("disk only").unwrap();
-        assert!(pinned.source_snapshot(&disk_only).is_none());
-        project.set_overlay_content(file.clone(), "later");
-        assert_eq!(pinned.source_snapshot(&file).unwrap().source(), "unsaved");
-    }
-
-    #[test]
-    fn overlay_content_only_projects_explicit_fixture_inputs() {
-        let root = std::env::temp_dir();
-        let project = MutableGenerationProject::new(&root, Language::Rust);
-        let file = ProjectFile::new(&root, "input.rs");
-        project.set_overlay_content(file.clone(), "first");
-        let before = project.overlay_content().unwrap();
-        let analyzer = MultiAnalyzer::default();
-        let (_, reads) = capture_query_reads(&analyzer, || {
-            assert_eq!(
-                project.overlay_content().unwrap().entries(),
-                before.entries()
-            );
-            project.set_overlay_content(file, "second");
-            assert_ne!(
-                project.overlay_content().unwrap().entries(),
-                before.entries()
-            );
-        });
-        assert!(reads.keys().is_empty());
     }
 }

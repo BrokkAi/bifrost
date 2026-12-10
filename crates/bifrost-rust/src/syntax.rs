@@ -64,6 +64,21 @@ pub fn unwrap_attributes(mut node: Node<'_>) -> Node<'_> {
     node
 }
 
+/// Follow attribute wrappers with a check for every inspected node.
+#[doc(hidden)]
+pub fn unwrap_attributes_bounded<'tree, E>(
+    mut node: Node<'tree>,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Node<'tree>, E> {
+    loop {
+        charge(1)?;
+        let Some(child) = attribute_payload(node) else {
+            return Ok(node);
+        };
+        node = child;
+    }
+}
+
 /// The direct declaration or expression carried by one attribute wrapper.
 pub(crate) fn attribute_payload(node: Node<'_>) -> Option<Node<'_>> {
     if !ATTRIBUTE_WRAPPER_KINDS.contains(&node.kind()) {
@@ -233,7 +248,10 @@ fn attached_attributes<'tree>(
     })
 }
 
-fn attached_attributes_with_predecessor<'tree>(
+/// Return an item's attribute group using a caller-tracked preceding sibling.
+/// The predecessor must skip comments and must not skip punctuation.
+#[doc(hidden)]
+pub fn attached_attributes_with_predecessor<'tree>(
     node: Node<'tree>,
     parent: Option<Node<'tree>>,
     previous: impl FnOnce() -> Option<Node<'tree>>,
@@ -288,28 +306,60 @@ pub(crate) struct RustAttributeGroups<'tree> {
     groups: brokk_bifrost_core::hash::HashMap<usize, Node<'tree>>,
 }
 
+enum AttributeGroupEvent<'tree, 'map> {
+    Charge(usize),
+    Insert(
+        &'map mut brokk_bifrost_core::hash::HashMap<usize, Node<'tree>>,
+        usize,
+        Node<'tree>,
+    ),
+}
+
 impl<'tree> RustAttributeGroups<'tree> {
     pub(crate) fn prepare<F, E>(nodes: &[Node<'tree>], charge: &mut F) -> Result<Self, E>
     where
         F: FnMut(usize) -> Result<(), E>,
     {
+        Self::prepare_with(nodes, &mut |event| match event {
+            AttributeGroupEvent::Charge(amount) => charge(amount),
+            AttributeGroupEvent::Insert(groups, key, value) => {
+                groups.insert(key, value);
+                Ok(())
+            }
+        })
+    }
+
+    pub(crate) fn prepare_admitted(
+        nodes: &[Node<'tree>],
+        work: &mut crate::lexical_scope::RustPreparationWork<'_>,
+    ) -> Result<Self, crate::lexical_scope::RustPreparationStop> {
+        Self::prepare_with(nodes, &mut |event| match event {
+            AttributeGroupEvent::Charge(amount) => work.charge(amount),
+            AttributeGroupEvent::Insert(groups, key, value) => work.insert(groups, key, value),
+        })
+    }
+
+    fn prepare_with<E>(
+        nodes: &[Node<'tree>],
+        event: &mut impl for<'map> FnMut(AttributeGroupEvent<'tree, 'map>) -> Result<(), E>,
+    ) -> Result<Self, E> {
         let mut groups = brokk_bifrost_core::hash::HashMap::default();
         if let Some(&root) = nodes.first()
             && let Some(group) = attached_attributes_with_predecessor(root, None, || None)
         {
-            groups.insert(root.id(), group);
+            event(AttributeGroupEvent::Insert(&mut groups, root.id(), group))?;
         }
         for &parent in nodes {
-            charge(1)?;
+            event(AttributeGroupEvent::Charge(1))?;
             let mut previous = None;
             let mut cursor = parent.walk();
             for child in parent.children(&mut cursor) {
-                charge(1)?;
+                event(AttributeGroupEvent::Charge(1))?;
                 if child.is_named()
                     && let Some(group) =
                         attached_attributes_with_predecessor(child, Some(parent), || previous)
                 {
-                    groups.insert(child.id(), group);
+                    event(AttributeGroupEvent::Insert(&mut groups, child.id(), group))?;
                 }
                 if !matches!(child.kind(), "line_comment" | "block_comment") {
                     previous = Some(child);
@@ -501,6 +551,16 @@ mod tests {
         tree
     }
 
+    #[test]
+    fn cfg_final_statement_attachment() {
+        let source = "fn f() { #[cfg(any())] return; }";
+        let tree = parse(source);
+        let statement = named_descendant(tree.root_node(), "expression_statement");
+        let expression = statement.named_child(0).expect("statement expression");
+        assert_eq!(expression.kind(), "expression_with_attribute");
+        assert_eq!(attribute_paths(expression, source), ["cfg"]);
+    }
+
     fn named_descendant<'tree>(root: Node<'tree>, kind: &str) -> Node<'tree> {
         brokk_bifrost_core::analyzer::tree_walk::first_named_descendant_of_kind_inclusive(
             root, kind,
@@ -608,6 +668,46 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn prelude_disabling_attributes_use_structured_paths() {
+        for (source, disabled) in [
+            (
+                r#"#[doc = "no_implicit_prelude no_core"] mod child {}"#,
+                false,
+            ),
+            (r#"#![doc = "no_implicit_prelude"] fn f() {}"#, false),
+            ("#[no_implicit_prelude] mod child {}", true),
+            ("#[no_core] mod child {}", true),
+            ("#[custom::no_core] mod child {}", false),
+            (
+                r#"#[cfg_attr(feature = "x", no_implicit_prelude)] mod child {}"#,
+                true,
+            ),
+            (
+                r#"#[cfg_attr(all(), doc = "no_implicit_prelude")] mod child {}"#,
+                false,
+            ),
+            (
+                "#[cfg_attr(all(), cfg_attr(any(), no_core))] mod child {}",
+                true,
+            ),
+        ] {
+            let tree = parse(source);
+            let root = tree.root_node();
+            let attribute =
+                brokk_bifrost_core::analyzer::tree_walk::first_named_descendant_of_kind_inclusive(
+                    root,
+                    "inner_attribute_item",
+                )
+                .unwrap_or_else(|| named_descendant(root, "attribute_item"));
+            assert_eq!(
+                rust_attribute_may_disable_implicit_prelude(attribute, source),
+                disabled,
+                "{source}"
+            );
+        }
     }
 
     #[test]
@@ -1118,6 +1218,52 @@ pub fn rust_literal_type(node: Node<'_>, source: &str) -> Option<RustLiteralType
         "float_literal" => suffixed(&FLOAT_SUFFIXES),
         _ => return None,
     })
+}
+
+/// Whether an outer or inner attribute can disable the implicit prelude.
+/// Conditional attributes are expanded conservatively, and malformed
+/// attributes leave the prelude unproven. Attribute values are not paths.
+pub fn rust_attribute_may_disable_implicit_prelude(attribute_item: Node<'_>, source: &str) -> bool {
+    debug_assert!(matches!(
+        attribute_item.kind(),
+        "attribute_item" | "inner_attribute_item"
+    ));
+    let Some(attributes) =
+        crate::resolution::rust_effective_attributes(std::iter::once(attribute_item), source)
+    else {
+        return true;
+    };
+    attributes.iter().any(|attribute| {
+        matches!(attribute.path.as_slice(), [name]
+            if name.kind() == "identifier"
+                && matches!(crate::declarations::rust_node_text(*name, source), "no_implicit_prelude" | "no_core"))
+    })
+}
+
+/// Identify root prelude controls nested in cfg_attr without evaluating cfg.
+pub fn rust_conditional_macro_prelude_controls(root: Node<'_>, source: &str) -> [bool; 3] {
+    let Some(attributes) = crate::resolution::rust_effective_attributes(
+        root.named_children(&mut root.walk())
+            .filter(|node| node.kind() == "inner_attribute_item"),
+        source,
+    ) else {
+        return [true; 3];
+    };
+    let mut controls = [false; 3];
+    for attribute in attributes {
+        if !attribute.from_cfg_attr || attribute.path.len() != 1 {
+            continue;
+        }
+        let name = crate::declarations::rust_node_text(attribute.path[0], source);
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        match name {
+            "no_std" => controls[0] = true,
+            "no_core" => controls[1] = true,
+            "no_implicit_prelude" => controls[2] = true,
+            _ => {}
+        }
+    }
+    controls
 }
 
 /// Whether a crate root's effective inner attributes retain a canonical

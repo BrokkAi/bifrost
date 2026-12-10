@@ -7,28 +7,34 @@
 
 use crate::bindings::{
     PythonLexicalNameResolution, python_comprehension_binds_name_at,
-    python_module_or_class_scope_binds_name_bounded, python_name_resolution_at,
+    python_module_or_class_scope_binds_name_admitted, python_name_resolution_at_admitted,
 };
-use crate::syntax::python_static_attribute_path;
+use crate::syntax::{python_static_attribute_pair, python_static_attribute_path_all};
 use brokk_bifrost_core::analyzer::Range;
+use brokk_bifrost_core::analyzer::structural::admission::NoopStructuralAdmission as Unbounded;
+use brokk_bifrost_core::analyzer::structural::admission::{StructuralAdmission, vec_bytes};
 use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
-use brokk_bifrost_core::analyzer::structural::spec::EmbeddedLeafFact;
-use brokk_bifrost_core::text_utils::{compute_line_starts, find_line_index_for_offset};
-use std::collections::{HashMap, HashSet};
+use brokk_bifrost_core::analyzer::structural::spec::{
+    EmbeddedLeafFact, EmbeddedLeafSink, EmbeddedLeafTemporary,
+};
+use brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded;
+use brokk_bifrost_core::hash::HashMap;
+use brokk_bifrost_core::text_utils::line_index_for_content_offset;
 use tree_sitter::Node;
 
 use brokk_bifrost_core::analyzer::structural::regex::{
-    CaptureGroups, CharacterSet, ClassAtom, EscapeValue, Fact, GroupPrefix, MAX_PATTERN_CHARS,
+    CaptureGroups, CharacterSet, ClassAtom, EscapeValue, GroupPrefix, MAX_PATTERN_CHARS,
     MappedChar, NfaError, RegexAnalysis, RegexFlags, RegexNfa, RegexParser, RegexSyntax,
     single_character,
 };
 
+#[cfg(test)]
+use brokk_bifrost_core::analyzer::structural::regex::Fact;
+
+#[cfg(test)]
 #[derive(Debug)]
 struct DecodedValue {
     value: String,
-    chars: Vec<MappedChar>,
-    source_range: Range,
-    is_bytes: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,12 +43,28 @@ struct Api {
     scans_from_each_offset: bool,
 }
 
-/// Return facts for a string-literal node or a call node in the Python AST.
-/// A string is analyzed only when it is the first positional argument or the
-/// `pattern` keyword of a statically named `re` API call.
-pub(crate) fn embedded_facts(node: Node<'_>, source: &str) -> Vec<EmbeddedLeafFact> {
+struct ModuleRegexScan<'tree, 'source> {
+    assignments: HashMap<&'source str, (usize, Option<Node<'tree>>)>,
+    calls: Vec<(Node<'tree>, Node<'tree>, Api, &'source str)>,
+}
+
+/// Stream facts for a selected regex literal or dynamic pattern call.
+pub(crate) fn embedded_facts_admitted(
+    node: Node<'_>,
+    source: &str,
+    sink: &mut EmbeddedLeafSink<'_>,
+) -> Result<(), MemoryBudgetExceeded> {
+    let mut scratch = sink.temporary(0)?;
     if node.kind() == "call" {
-        return dynamic_pattern_fact(node, source).into_iter().collect();
+        if let Some((pattern, api)) = dynamic_pattern(node, source) {
+            push_incomplete(
+                pattern,
+                source,
+                &format_args!("dynamic-pattern:{}", api.flags_position),
+                &mut scratch,
+            )?;
+        }
+        return Ok(());
     }
     if !matches!(node.kind(), "string" | "concatenated_string")
         || (node.kind() == "string"
@@ -50,166 +72,227 @@ pub(crate) fn embedded_facts(node: Node<'_>, source: &str) -> Vec<EmbeddedLeafFa
                 .parent()
                 .is_some_and(|parent| parent.kind() == "concatenated_string"))
     {
-        return Vec::new();
+        return Ok(());
     }
     let Some((call, api)) = pattern_call(node, source) else {
-        return Vec::new();
+        return Ok(());
     };
-    let decoded = match decode_regex_pattern_string(node, source) {
-        Ok(decoded) => decoded,
-        Err(reason) => return vec![incomplete_fact(node, source, reason)],
-    };
-    let flags = call_flags(call, api, source);
-    let facts = parse_pattern(&decoded, flags, api);
-    facts_to_embedded(facts, &decoded, source)
+    emit_pattern(node, call, api, source, 0, &mut scratch)?;
+    Ok(())
 }
 
-pub(crate) fn module_assigned_facts(root: Node<'_>, source: &str) -> Vec<EmbeddedLeafFact> {
-    assert_eq!(root.kind(), "module");
-    let mut assignments = HashMap::<String, (usize, Option<Node<'_>>)>::new();
-    let mut calls = Vec::new();
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        if module_level_statement(node)
-            .is_some_and(|statement| statement.kind() == "expression_statement")
-            && node.kind() == "assignment"
-            && let (Some(left), Some(right)) = (
-                node.child_by_field_name("left"),
-                node.child_by_field_name("right"),
-            )
-            && left.kind() == "identifier"
-        {
-            let candidate =
-                matches!(right.kind(), "string" | "concatenated_string").then_some(right);
-            let entry = assignments
-                .entry(node_text(left, source).to_owned())
-                .or_insert((0, None));
-            entry.0 += 1;
-            entry.1 = (entry.0 == 1).then_some(candidate).flatten();
-        }
-        if node.kind() == "call"
-            && let Some(function) = node.child_by_field_name("function")
-            && let Some(api) = recognized_api(function, source)
-            && let Some(arguments) = node.child_by_field_name("arguments")
-            && let Some(pattern) = selected_pattern_argument(arguments, source)
-            && pattern.kind() == "identifier"
-        {
-            calls.push((node, pattern, api, node_text(pattern, source).to_owned()));
-        }
-        let mut cursor = node.walk();
-        let children = node.named_children(&mut cursor).collect::<Vec<_>>();
-        pending.extend(children.into_iter().rev());
-    }
-
-    let mut facts = Vec::new();
+pub(crate) fn module_assigned_facts_admitted(
+    root: Node<'_>,
+    source: &str,
+    sink: &mut EmbeddedLeafSink<'_>,
+) -> Result<(), MemoryBudgetExceeded> {
+    let mut scratch = sink.temporary(0)?;
+    let ModuleRegexScan { assignments, calls } =
+        scan_module_regex_calls(root, source, &mut scratch)?;
+    let mut base = 0;
     for (call, pattern, api, name) in calls {
-        let resolved = assignments
-            .get(&name)
-            .and_then(|(writes, candidate)| {
-                (*writes == 1)
-                    .then_some(*candidate)
-                    .flatten()
-                    .filter(|candidate| candidate.end_byte() < call.start_byte())
-            })
-            .filter(|_| module_pattern_binding_is_visible(&name, pattern, source));
+        let candidate = assignments.get(name).and_then(|(writes, candidate)| {
+            (*writes == 1)
+                .then_some(*candidate)
+                .flatten()
+                .filter(|candidate| candidate.end_byte() < call.start_byte())
+        });
+        let resolved = if candidate.is_some()
+            && module_pattern_binding_is_visible(name, pattern, source, &mut scratch)?
+        {
+            candidate
+        } else {
+            None
+        };
+        // The module scan lives for the whole producer, but each parsed pattern
+        // has independent scratch that can be released before the next call.
+        let mut pattern_scratch = scratch.temporary(0)?;
         let Some(selected) = resolved else {
-            let range = node_range(pattern, source);
-            facts.push(EmbeddedLeafFact {
-                kind: NormalizedKind::RegexIncomplete,
-                range,
-                parent: None,
-                construct: Some(format!("dynamic-pattern:{}", api.flags_position)),
-                occurrence_role: None,
-            });
+            push_incomplete(
+                pattern,
+                source,
+                &format_args!("dynamic-pattern:{}", api.flags_position),
+                &mut pattern_scratch,
+            )?;
+            base += 1;
             continue;
         };
-        let decoded = match decode_regex_pattern_string(selected, source) {
-            Ok(decoded) => decoded,
-            Err(reason) => {
-                facts.push(incomplete_fact(selected, source, reason));
-                continue;
-            }
-        };
-        let flags = call_flags(call, api, source);
-        let mut parsed = facts_to_embedded(parse_pattern(&decoded, flags, api), &decoded, source);
-        let base = facts.len();
-        for fact in &mut parsed {
-            fact.parent = fact.parent.map(|parent| base + parent);
-        }
-        facts.extend(parsed);
+        base += emit_pattern(selected, call, api, source, base, &mut pattern_scratch)?;
     }
-    facts
+    Ok(())
 }
 
-fn module_pattern_binding_is_visible(name: &str, reference: Node<'_>, source: &str) -> bool {
+fn emit_pattern(
+    node: Node<'_>,
+    call: Node<'_>,
+    api: Api,
+    source: &str,
+    base: usize,
+    scratch: &mut EmbeddedLeafTemporary<'_, '_>,
+) -> Result<usize, MemoryBudgetExceeded> {
+    let (value, chars, _) =
+        match decode_python_string_content_with_admission(node, source, scratch)? {
+            Ok(decoded) => decoded,
+            Err(reason) => {
+                push_incomplete(node, source, &format_args!("{reason}"), scratch)?;
+                return Ok(1);
+            }
+        };
+    let flags = call_flags_admitted(call, api, source, scratch)?;
+    let facts = RegexParser::parse_value_admitted(
+        &value,
+        flags,
+        api.scans_from_each_offset,
+        &PythonRegexSyntax,
+        scratch,
+    )?;
+    let count = facts.len();
+    brokk_bifrost_core::analyzer::structural::regex::facts_to_embedded_admitted(
+        facts,
+        &chars,
+        node_range(node, source),
+        source,
+        base,
+        scratch,
+    )?;
+    Ok(count)
+}
+
+fn push_incomplete(
+    node: Node<'_>,
+    source: &str,
+    reason: &std::fmt::Arguments<'_>,
+    scratch: &mut EmbeddedLeafTemporary<'_, '_>,
+) -> Result<(), MemoryBudgetExceeded> {
+    let construct = admitted_format(*reason, scratch)?;
+    let bytes = vec_bytes::<u8>(construct.capacity())?;
+    scratch.push_with_construct_charge(
+        EmbeddedLeafFact {
+            kind: NormalizedKind::RegexIncomplete,
+            range: node_range(node, source),
+            parent: None,
+            construct: Some(construct),
+            occurrence_role: None,
+        },
+        bytes,
+    )
+}
+
+#[cfg(test)]
+fn embedded_facts(node: Node<'_>, source: &str) -> Vec<EmbeddedLeafFact> {
+    let mut sink = EmbeddedLeafSink::new(None);
+    embedded_facts_admitted(node, source, &mut sink).unwrap();
+    sink.finish_with_charges().0
+}
+
+#[cfg(test)]
+fn module_assigned_facts(root: Node<'_>, source: &str) -> Vec<EmbeddedLeafFact> {
+    let mut sink = EmbeddedLeafSink::new(None);
+    module_assigned_facts_admitted(root, source, &mut sink).unwrap();
+    sink.finish_with_charges().0
+}
+
+fn scan_module_regex_calls<'tree, 'source>(
+    root: Node<'tree>,
+    source: &'source str,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<
+    ModuleRegexScan<'tree, 'source>,
+    brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+> {
+    use brokk_bifrost_core::analyzer::structural::admission::{
+        AdmissionFrame, try_insert, try_push,
+    };
+    assert_eq!(root.kind(), "module");
+    let mut frame = AdmissionFrame::new(admission);
+    let mut assignments = HashMap::<&str, (usize, Option<Node<'_>>)>::default();
+    let mut calls = Vec::new();
+    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, try_walk_tree_preorder};
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        try_walk_tree_preorder(statement, true, |node| {
+            if !node.is_named() {
+                return Ok(WalkControl::SkipChildren);
+            }
+            if statement.kind() == "expression_statement"
+                && node.kind() == "assignment"
+                && let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                )
+                && left.kind() == "identifier"
+            {
+                let candidate =
+                    matches!(right.kind(), "string" | "concatenated_string").then_some(right);
+                let name = node_text(left, source);
+                if !assignments.contains_key(name) {
+                    try_insert(&mut assignments, name, (0, None), &mut frame)?;
+                }
+                let entry = assignments.get_mut(name).expect("assignment was inserted");
+                entry.0 += 1;
+                entry.1 = (entry.0 == 1).then_some(candidate).flatten();
+            }
+            if node.kind() == "call"
+                && let Some(function) = node.child_by_field_name("function")
+                && let Some(api) = recognized_api(function, source)
+                && let Some(arguments) = node.child_by_field_name("arguments")
+                && let Some(pattern) = selected_pattern_argument(arguments, source)
+                && pattern.kind() == "identifier"
+            {
+                try_push(
+                    &mut calls,
+                    (node, pattern, api, node_text(pattern, source)),
+                    &mut frame,
+                )?;
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    frame.finish();
+    Ok(ModuleRegexScan { assignments, calls })
+}
+
+fn module_pattern_binding_is_visible(
+    name: &str,
+    reference: Node<'_>,
+    source: &str,
+    admission: &mut dyn StructuralAdmission,
+) -> Result<bool, MemoryBudgetExceeded> {
     if python_comprehension_binds_name_at(name, reference, source)
         || matches!(
-            python_name_resolution_at(name, reference, source),
+            python_name_resolution_at_admitted(name, reference, source, admission)?,
             PythonLexicalNameResolution::Local | PythonLexicalNameResolution::Nonlocal
         )
     {
-        return false;
+        return Ok(false);
     }
-
     let mut current = reference;
     while let Some(parent) = current.parent() {
         match parent.kind() {
             "function_definition" | "lambda" => break,
             "class_definition" => {
-                return python_module_or_class_scope_binds_name_bounded(
-                    parent,
-                    name,
-                    source,
-                    || true,
-                ) == Some(false);
+                return Ok(python_module_or_class_scope_binds_name_admitted(
+                    parent, name, source, admission,
+                )? == Some(false));
             }
             _ => current = parent,
         }
     }
-    true
+    Ok(true)
 }
 
-fn module_level_statement<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
-    let mut current = node;
-    loop {
-        let parent = current.parent()?;
-        if parent.kind() == "module" {
-            return Some(current);
-        }
-        current = parent;
-    }
-}
-
-fn incomplete_fact(node: Node<'_>, source: &str, reason: &str) -> EmbeddedLeafFact {
-    let range = node_range(node, source);
-    EmbeddedLeafFact {
-        kind: NormalizedKind::RegexIncomplete,
-        range,
-        parent: None,
-        construct: Some(reason.to_owned()),
-        occurrence_role: None,
-    }
-}
-
-fn dynamic_pattern_fact(node: Node<'_>, source: &str) -> Option<EmbeddedLeafFact> {
+fn dynamic_pattern<'tree>(node: Node<'tree>, source: &str) -> Option<(Node<'tree>, Api)> {
     let function = node.child_by_field_name("function")?;
     let api = recognized_api(function, source)?;
     let arguments = node.child_by_field_name("arguments")?;
     let pattern = selected_pattern_argument(arguments, source)?;
-    if matches!(pattern.kind(), "string" | "concatenated_string") {
+    if matches!(
+        pattern.kind(),
+        "string" | "concatenated_string" | "identifier"
+    ) {
         return None;
     }
-    if pattern.kind() == "identifier" {
-        return None;
-    }
-    let range = node_range(pattern, source);
-    Some(EmbeddedLeafFact {
-        kind: NormalizedKind::RegexIncomplete,
-        range,
-        parent: None,
-        construct: Some(format!("dynamic-pattern:{}", api.flags_position)),
-        occurrence_role: None,
-    })
+    Some((pattern, api))
 }
 
 fn pattern_call<'tree>(node: Node<'tree>, source: &str) -> Option<(Node<'tree>, Api)> {
@@ -268,8 +351,8 @@ fn selected_pattern_argument<'tree>(arguments: Node<'tree>, source: &str) -> Opt
 }
 
 fn recognized_api(function: Node<'_>, source: &str) -> Option<Api> {
-    let path = python_static_attribute_path(function)?;
-    if path.len() != 2 || node_text(path[0], source) != "re" {
+    let path = python_static_attribute_pair(function)?;
+    if node_text(path[0], source) != "re" {
         return None;
     }
     let (flags_position, scans_from_each_offset) = match node_text(path[1], source) {
@@ -286,7 +369,18 @@ fn recognized_api(function: Node<'_>, source: &str) -> Option<Api> {
     })
 }
 
+#[cfg(test)]
 fn call_flags(call: Node<'_>, api: Api, source: &str) -> RegexFlags {
+    call_flags_admitted(call, api, source, &mut Unbounded)
+        .expect("unbounded flag admission succeeds")
+}
+
+fn call_flags_admitted(
+    call: Node<'_>,
+    api: Api,
+    source: &str,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<RegexFlags, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
     let mut flags_node = None;
     if let Some(arguments) = call.child_by_field_name("arguments") {
         let mut positional = 0usize;
@@ -312,7 +406,7 @@ fn call_flags(call: Node<'_>, api: Api, source: &str) -> RegexFlags {
         }
     }
     let Some(flags_node) = flags_node else {
-        return RegexFlags {
+        return Ok(RegexFlags {
             dialect_flags: 0,
             dotall: false,
             multiline: false,
@@ -320,9 +414,12 @@ fn call_flags(call: Node<'_>, api: Api, source: &str) -> RegexFlags {
             ascii: false,
             verbose: false,
             complete: true,
-        };
+        });
     };
-    let mut pending = vec![flags_node];
+    use brokk_bifrost_core::analyzer::structural::admission::{AdmissionFrame, try_push};
+    let mut frame = AdmissionFrame::new(admission);
+    let mut pending = Vec::new();
+    try_push(&mut pending, flags_node, &mut frame)?;
     let mut flags = RegexFlags {
         dialect_flags: 0,
         dotall: false,
@@ -335,8 +432,8 @@ fn call_flags(call: Node<'_>, api: Api, source: &str) -> RegexFlags {
     while let Some(node) = pending.pop() {
         match node.kind() {
             "integer" => {
-                let text = node_text(node, source).replace('_', "");
-                match python_integer_value(&text) {
+                let text = node_text(node, source);
+                match python_integer_value_admitted(text, &mut frame)? {
                     Some(value) => {
                         flags.ignorecase |= value & 2 != 0;
                         flags.dotall |= value & 16 != 0;
@@ -349,15 +446,18 @@ fn call_flags(call: Node<'_>, api: Api, source: &str) -> RegexFlags {
                 }
             }
             "attribute" | "identifier" => {
-                let path = python_static_attribute_path(node);
-                let name = path.as_ref().and_then(|path| {
-                    (path.len() >= 2
-                        && node_text(path[0], source) == "re"
-                        && path[1..path.len() - 1]
-                            .iter()
-                            .all(|part| node_text(*part, source) == "re"))
-                    .then(|| node_text(*path.last().expect("flag path is nonempty"), source))
+                let mut count = 0;
+                let mut last = None;
+                let valid = python_static_attribute_path_all(node, |part| {
+                    count += 1;
+                    if count == 1 {
+                        last = Some(node_text(part, source));
+                        true
+                    } else {
+                        node_text(part, source) == "re"
+                    }
                 });
+                let name = (valid && count >= 2).then_some(last).flatten();
                 match name {
                     Some("S" | "DOTALL") => flags.dotall = true,
                     Some("M" | "MULTILINE") => flags.multiline = true,
@@ -374,8 +474,8 @@ fn call_flags(call: Node<'_>, api: Api, source: &str) -> RegexFlags {
                     node.child_by_field_name("left"),
                     node.child_by_field_name("right"),
                 ) {
-                    pending.push(right);
-                    pending.push(left);
+                    try_push(&mut pending, right, &mut frame)?;
+                    try_push(&mut pending, left, &mut frame)?;
                 } else {
                     flags.complete = false;
                 }
@@ -383,7 +483,7 @@ fn call_flags(call: Node<'_>, api: Api, source: &str) -> RegexFlags {
             _ => flags.complete = false,
         }
     }
-    flags
+    Ok(flags)
 }
 
 fn parse_inline_flags(
@@ -435,6 +535,31 @@ fn parse_inline_flags(
     None
 }
 
+fn python_integer_value_admitted(
+    text: &str,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<Option<u64>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+    use brokk_bifrost_core::analyzer::structural::admission::{AdmissionFrame, reserve_array};
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    if !text.contains('_') {
+        return Ok(python_integer_value(text));
+    }
+    let mut frame = AdmissionFrame::new(admission);
+    reserve_array::<u8>(text.len(), &mut frame)?;
+    let mut digits = String::new();
+    digits
+        .try_reserve_exact(text.len())
+        .map_err(|_| MemoryBudgetExceeded {
+            scope: MemoryBudgetScope::Request,
+            attempted_bytes: text.len(),
+            live_bytes: 0,
+            capacity_bytes: usize::MAX,
+        })?;
+    assert_eq!(digits.capacity(), text.len(), "unexpected string growth");
+    digits.extend(text.chars().filter(|character| *character != '_'));
+    Ok(python_integer_value(&digits))
+}
+
 fn python_integer_value(text: &str) -> Option<u64> {
     let (radix, digits) =
         if let Some(digits) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
@@ -455,64 +580,85 @@ fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
 }
 
 fn node_range(node: Node<'_>, source: &str) -> Range {
-    let line_starts = compute_line_starts(source);
     let start_byte = node.start_byte();
     let end_byte = node.end_byte();
     Range {
         start_byte,
         end_byte,
-        start_line: find_line_index_for_offset(&line_starts, start_byte) + 1,
-        end_line: find_line_index_for_offset(
-            &line_starts,
-            end_byte.saturating_sub(1).max(start_byte),
-        ) + 1,
+        start_line: line_index_for_content_offset(source, start_byte) + 1,
+        end_line: line_index_for_content_offset(source, end_byte.saturating_sub(1).max(start_byte))
+            + 1,
     }
 }
 
-fn decode_python_string(node: Node<'_>, source: &str) -> Result<DecodedValue, &'static str> {
-    let decoded = decode_string_literal(node, source)?;
-    if decoded.is_bytes {
-        return Err("non-text-or-formatted-string");
+#[cfg(test)]
+fn decode_string_literal(node: Node<'_>, source: &str) -> Result<DecodedValue, &'static str> {
+    let (value, _, _) = decode_string_content_value(node, source)?;
+    Ok(DecodedValue { value })
+}
+
+type DecodedStringContent = (String, Vec<MappedChar>, bool);
+
+fn decode_string_content_value(
+    node: Node<'_>,
+    source: &str,
+) -> Result<DecodedStringContent, &'static str> {
+    decode_python_string_content_with_admission(node, source, &mut Unbounded)
+        .expect("unbounded literal buffer admission succeeds")
+}
+
+/// Decode a selected literal with prospectively admitted value and mapping
+/// buffers. On success their backing charges transfer to `admission`; on a
+/// syntax error or memory refusal all charges are released.
+pub fn decode_python_string_content_with_admission(
+    node: Node<'_>,
+    source: &str,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<
+    Result<DecodedStringContent, &'static str>,
+    brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+> {
+    use brokk_bifrost_core::analyzer::structural::admission::{
+        AdmissionFrame, reserve_array, reserve_vec,
+    };
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+
+    let mut frame = AdmissionFrame::new(admission);
+    let source_bytes = node.end_byte() - node.start_byte();
+    // A decoded scalar occupies at most four bytes, and every emitted scalar
+    // consumes at least one byte in the selected literal syntax.
+    let value_capacity = source_bytes.min(MAX_PATTERN_CHARS * 4);
+    let chars_capacity = source_bytes.min(MAX_PATTERN_CHARS);
+    reserve_array::<u8>(value_capacity, &mut frame)?;
+    let mut value = String::new();
+    value
+        .try_reserve_exact(value_capacity)
+        .map_err(|_| MemoryBudgetExceeded {
+            scope: MemoryBudgetScope::Request,
+            attempted_bytes: value_capacity,
+            live_bytes: 0,
+            capacity_bytes: usize::MAX,
+        })?;
+    assert_eq!(value.capacity(), value_capacity, "unexpected string growth");
+    let mut chars = Vec::new();
+    reserve_vec(&mut chars, chars_capacity, &mut frame)?;
+    let decoded = decode_string_content_into(node, source, value, chars);
+    if decoded.is_ok() {
+        frame.finish();
     }
     Ok(decoded)
 }
 
-fn decode_regex_pattern_string(node: Node<'_>, source: &str) -> Result<DecodedValue, &'static str> {
-    decode_string_literal(node, source)
-}
-
-fn decode_string_literal(node: Node<'_>, source: &str) -> Result<DecodedValue, &'static str> {
-    let mut strings = Vec::new();
-    if node.kind() == "string" {
-        strings.push(node);
-    } else {
-        let mut stack = vec![node];
-        while let Some(current) = stack.pop() {
-            if current.kind() == "string" {
-                strings.push(current);
-                continue;
-            }
-            let mut children = Vec::new();
-            let mut cursor = current.walk();
-            for child in current.named_children(&mut cursor) {
-                if child.kind() == "concatenated_string" || child.kind() == "string" {
-                    children.push(child);
-                } else {
-                    return Err("non-literal-string-segment");
-                }
-            }
-            for child in children.into_iter().rev() {
-                stack.push(child);
-            }
-        }
-    }
-    if strings.is_empty() {
-        return Err("empty-concatenated-string");
-    }
-    let mut value = String::new();
-    let mut chars = Vec::new();
+fn decode_string_content_into(
+    node: Node<'_>,
+    source: &str,
+    mut value: String,
+    mut chars: Vec<MappedChar>,
+) -> Result<DecodedStringContent, &'static str> {
+    // Preserve structural-error precedence before decoding any segment.
+    visit_literal_strings(node, |_| Ok(()))?;
     let mut byte_string = None;
-    for string in strings {
+    visit_literal_strings(node, |string| {
         let is_bytes = decode_string_segment(string, source, &mut value, &mut chars)?;
         if byte_string.is_some_and(|previous| previous != is_bytes) {
             return Err("mixed-bytes-and-text-concatenation");
@@ -521,13 +667,43 @@ fn decode_string_literal(node: Node<'_>, source: &str) -> Result<DecodedValue, &
         if chars.len() > MAX_PATTERN_CHARS {
             return Err("pattern-character-budget");
         }
-    }
-    Ok(DecodedValue {
+        Ok(())
+    })?;
+    Ok((
         value,
         chars,
-        source_range: node_range(node, source),
-        is_bytes: byte_string.expect("non-empty literal expression has a string segment"),
-    })
+        byte_string.expect("non-empty literal expression has a string segment"),
+    ))
+}
+
+fn visit_literal_strings<'tree>(
+    root: Node<'tree>,
+    mut visit: impl FnMut(Node<'tree>) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, try_walk_tree_preorder};
+    let mut found = false;
+    try_walk_tree_preorder(root, true, |current| {
+        if !current.is_named() {
+            return Ok(WalkControl::SkipChildren);
+        }
+        if current.kind() == "string" {
+            found = true;
+            visit(current)?;
+            return Ok(WalkControl::SkipChildren);
+        }
+        let mut cursor = current.walk();
+        for child in current.named_children(&mut cursor) {
+            if !matches!(child.kind(), "concatenated_string" | "string") {
+                return Err("non-literal-string-segment");
+            }
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    if found {
+        Ok(())
+    } else {
+        Err("empty-concatenated-string")
+    }
 }
 
 /// Decode the value of a tree-sitter-selected Python string expression.
@@ -535,7 +711,11 @@ fn decode_string_literal(node: Node<'_>, source: &str) -> Result<DecodedValue, &
 /// Callers must select the literal from syntax before invoking this helper;
 /// this function classifies only the selected expression's value.
 pub fn decode_python_string_value(node: Node<'_>, source: &str) -> Result<String, &'static str> {
-    decode_python_string(node, source).map(|decoded| decoded.value)
+    let (value, _, is_bytes) = decode_string_content_value(node, source)?;
+    if is_bytes {
+        return Err("non-text-or-formatted-string");
+    }
+    Ok(value)
 }
 
 /// Decode each literal segment in a selected Python f-string, omitting its
@@ -566,16 +746,16 @@ pub fn decode_python_fstring_literal_segments(
     }
     let start_token = start_token.ok_or("missing-fstring-start")?;
     let prefix = string_prefix(node_text(start_token, source));
-    if !prefix.contains('f')
+    if prefix_count(prefix, 'f') == 0
         || prefix
             .chars()
-            .any(|character| !matches!(character, 'f' | 'r'))
-        || prefix.matches('f').count() != 1
-        || prefix.matches('r').count() > 1
+            .any(|character| !matches!(character.to_ascii_lowercase(), 'f' | 'r'))
+        || prefix_count(prefix, 'f') != 1
+        || prefix_count(prefix, 'r') > 1
     {
         return Err("unsupported-fstring-prefix");
     }
-    let raw = prefix.contains('r');
+    let raw = prefix_count(prefix, 'r') != 0;
     segments
         .into_iter()
         .map(|parts| {
@@ -614,39 +794,42 @@ fn decode_string_segment(
     output: &mut Vec<MappedChar>,
 ) -> Result<bool, &'static str> {
     let mut start_token = None;
-    let mut body = Vec::new();
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         match child.kind() {
             "string_start" => start_token = Some(child),
             "string_end" => {}
-            "string_content" | "escape_sequence" => body.push(child),
+            "string_content" | "escape_sequence" => {}
             "interpolation" => return Err("formatted-string-interpolation"),
             _ => return Err("unsupported-string-segment"),
         }
     }
     let start_token = start_token.ok_or("missing-string-start")?;
     let prefix = string_prefix(node_text(start_token, source));
-    if prefix.contains('f') || prefix.contains('t') {
+    if prefix_count(prefix, 'f') != 0 || prefix_count(prefix, 't') != 0 {
         return Err("non-text-or-formatted-string");
     }
     if prefix
         .chars()
-        .any(|prefix| !matches!(prefix, 'r' | 'u' | 'b'))
-        || prefix.matches('r').count() > 1
-        || prefix.matches('u').count() > 1
-        || prefix.matches('b').count() > 1
-        || (prefix.contains('r') && prefix.contains('u'))
-        || (prefix.contains('b') && prefix.contains('u'))
+        .any(|prefix| !matches!(prefix.to_ascii_lowercase(), 'r' | 'u' | 'b'))
+        || prefix_count(prefix, 'r') > 1
+        || prefix_count(prefix, 'u') > 1
+        || prefix_count(prefix, 'b') > 1
+        || (prefix_count(prefix, 'r') != 0 && prefix_count(prefix, 'u') != 0)
+        || (prefix_count(prefix, 'b') != 0 && prefix_count(prefix, 'u') != 0)
     {
         return Err("unsupported-string-prefix");
     }
-    let is_bytes = prefix.contains('b');
+    let is_bytes = prefix_count(prefix, 'b') != 0;
     if is_bytes && !node_text(node, source).is_ascii() {
         return Err("non-ascii-byte-literal");
     }
-    let raw = prefix.contains('r');
-    for part in body {
+    let raw = prefix_count(prefix, 'r') != 0;
+    let mut cursor = node.walk();
+    for part in node
+        .named_children(&mut cursor)
+        .filter(|part| matches!(part.kind(), "string_content" | "escape_sequence"))
+    {
         let raw_text = node_text(part, source);
         if raw && matches!(part.kind(), "escape_sequence" | "string_content") {
             append_mapped_text(raw_text, part.start_byte(), part.end_byte(), value, output)?;
@@ -667,12 +850,15 @@ fn decode_string_segment(
     Ok(is_bytes)
 }
 
-fn string_prefix(start: &str) -> String {
-    start
+fn string_prefix(start: &str) -> &str {
+    &start[..start.find(['\'', '"']).unwrap_or(start.len())]
+}
+
+fn prefix_count(prefix: &str, character: char) -> usize {
+    prefix
         .chars()
-        .take_while(|character| !matches!(character, '\'' | '"'))
-        .map(|character| character.to_ascii_lowercase())
-        .collect()
+        .filter(|value| value.to_ascii_lowercase() == character)
+        .count()
 }
 
 fn append_mapped_text(
@@ -742,7 +928,15 @@ fn decode_literal_escape(
     output: &mut Vec<MappedChar>,
     bytes: bool,
 ) -> Result<(), &'static str> {
-    let chars: Vec<char> = raw.chars().collect();
+    // Escape decoding inspects at most the backslash, the introducer and
+    // eight Unicode digits. Keep those characters on the stack.
+    let mut buffer = ['\0'; 10];
+    let mut length = 0;
+    for character in raw.chars().take(buffer.len()) {
+        buffer[length] = character;
+        length += 1;
+    }
+    let chars = &buffer[..length];
     if chars.first() != Some(&'\\') || chars.len() < 2 {
         return Err("malformed-literal-escape");
     }
@@ -771,15 +965,15 @@ fn decode_literal_escape(
         't' => Some('\t'),
         'v' => Some('\u{b}'),
         'x' => Some(
-            char::from_u32(hex_value(&chars, 2, 2).ok_or("invalid-hex-escape")?)
+            char::from_u32(hex_value(chars, 2, 2).ok_or("invalid-hex-escape")?)
                 .ok_or("invalid-hex-scalar")?,
         ),
         'u' => Some(
-            char::from_u32(hex_value(&chars, 2, 4).ok_or("invalid-unicode-escape")?)
+            char::from_u32(hex_value(chars, 2, 4).ok_or("invalid-unicode-escape")?)
                 .ok_or("invalid-unicode-scalar")?,
         ),
         'U' => Some(
-            char::from_u32(hex_value(&chars, 2, 8).ok_or("invalid-unicode-escape")?)
+            char::from_u32(hex_value(chars, 2, 8).ok_or("invalid-unicode-escape")?)
                 .ok_or("invalid-unicode-scalar")?,
         ),
         'N' => return Err("named-unicode-escape"),
@@ -839,6 +1033,87 @@ fn hex_value(chars: &[char], start: usize, digits: usize) -> Option<u32> {
 /// Python's existing bounded regex-value grammar and Rust-regex bad-tag analysis.
 struct PythonRegexSyntax;
 
+/// The regex crate's size limit approximates its compiled NFA size, not peak
+/// build memory. This reservation is the owner's accepted M1 estimate.
+fn bad_tag_syntax_admitted(
+    value: &str,
+    flags: RegexFlags,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<bool, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+    use brokk_bifrost_core::analyzer::structural::admission::{AdmissionFrame, reserve_array};
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    use std::borrow::Cow;
+
+    const REGEX_SIZE_LIMIT: usize = 10 * 1024 * 1024;
+    let mut frame = AdmissionFrame::new(admission);
+    let mut pattern = Cow::Borrowed(value);
+    for (from, to) in [(r"\/", "/"), (r#"\""#, "\""), (r"\'", "'")] {
+        if !pattern.contains(from) {
+            continue;
+        }
+        let capacity = pattern.len() - pattern.matches(from).count();
+        reserve_array::<u8>(capacity, &mut frame)?;
+        let mut replaced = String::new();
+        replaced
+            .try_reserve_exact(capacity)
+            .map_err(|_| MemoryBudgetExceeded {
+                scope: MemoryBudgetScope::Request,
+                attempted_bytes: capacity,
+                live_bytes: 0,
+                capacity_bytes: usize::MAX,
+            })?;
+        assert_eq!(replaced.capacity(), capacity, "unexpected string growth");
+        let mut remainder = pattern.as_ref();
+        while let Some(offset) = remainder.find(from) {
+            replaced.push_str(&remainder[..offset]);
+            replaced.push_str(to);
+            remainder = &remainder[offset + from.len()..];
+        }
+        replaced.push_str(remainder);
+        pattern = Cow::Owned(replaced);
+    }
+    enum BuildResult {
+        Supported,
+        Syntax,
+        TooBig,
+    }
+    let mut cap = pattern
+        .len()
+        .saturating_mul(64)
+        .clamp(64 * 1024, REGEX_SIZE_LIMIT);
+    loop {
+        let result = {
+            let mut build_frame = AdmissionFrame::new(&mut frame);
+            build_frame.reserve(cap)?;
+            let mut builder = regex::RegexBuilder::new(&pattern);
+            builder
+                .case_insensitive(flags.ignorecase)
+                .multi_line(flags.multiline)
+                .dot_matches_new_line(flags.dotall)
+                .unicode(!flags.ascii)
+                .ignore_whitespace(flags.verbose)
+                .size_limit(cap)
+                .dfa_size_limit(0);
+            match builder.build() {
+                Ok(regex) => {
+                    drop(regex);
+                    BuildResult::Supported
+                }
+                Err(regex::Error::CompiledTooBig(_)) => BuildResult::TooBig,
+                Err(_) => BuildResult::Syntax,
+            }
+        };
+        match result {
+            BuildResult::Supported => return Ok(true),
+            BuildResult::Syntax => return Ok(false),
+            BuildResult::TooBig if cap < REGEX_SIZE_LIMIT => {
+                cap = cap.saturating_mul(4).min(REGEX_SIZE_LIMIT);
+            }
+            BuildResult::TooBig => return Ok(false),
+        }
+    }
+}
+
 impl RegexSyntax for PythonRegexSyntax {
     fn group_prefix(&self, chars: &[char], start: usize) -> GroupPrefix {
         match (chars.get(start + 1), chars.get(start + 2)) {
@@ -852,6 +1127,15 @@ impl RegexSyntax for PythonRegexSyntax {
             (Some('i' | 'm' | 's' | 'x' | 'a' | 'u' | '-'), _) => GroupPrefix::Flags,
             _ => GroupPrefix::Unsupported,
         }
+    }
+    fn group_prefix_admitted(
+        &self,
+        chars: &[char],
+        start: usize,
+        _admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<GroupPrefix, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        Ok(self.group_prefix(chars, start))
     }
     fn incomplete_group_end(&self, chars: &[char], start: usize) -> Option<usize> {
         if chars.get(start) != Some(&'P') || chars.get(start + 1) != Some(&'<') {
@@ -891,8 +1175,32 @@ impl RegexSyntax for PythonRegexSyntax {
     ) -> Option<EscapeValue> {
         parse_regex_escape(chars, start, in_class, flags.ascii, groups)
     }
+    fn escape_admitted(
+        &self,
+        chars: &[char],
+        start: usize,
+        in_class: bool,
+        flags: RegexFlags,
+        groups: &CaptureGroups,
+        admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<
+        Option<EscapeValue>,
+        brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+    > {
+        parse_regex_escape_admitted(chars, start, in_class, flags.ascii, groups, admission)
+    }
     fn class_atom(&self, chars: &[char], start: usize, flags: RegexFlags) -> Option<ClassAtom> {
         parse_class_atom(chars, start, flags.ascii)
+    }
+    fn class_atom_admitted(
+        &self,
+        chars: &[char],
+        start: usize,
+        flags: RegexFlags,
+        admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Option<ClassAtom>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        parse_class_atom_admitted(chars, start, flags.ascii, admission)
     }
     fn wildcard(&self, flags: RegexFlags) -> CharacterSet {
         if flags.dotall {
@@ -903,12 +1211,36 @@ impl RegexSyntax for PythonRegexSyntax {
             CharacterSet::any_except_newline()
         }
     }
+    fn wildcard_admitted(
+        &self,
+        flags: RegexFlags,
+        admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<CharacterSet, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        if flags.dotall {
+            CharacterSet::from_ranges_with_admission(&[(0, 0x10ffff)], admission)
+        } else {
+            CharacterSet::any_except_newline_with_admission(admission)
+        }
+    }
     fn fold_case(&self, set: CharacterSet, flags: RegexFlags) -> CharacterSet {
         if flags.ignorecase {
             set.with_ascii_case_variants()
         } else {
             set
         }
+    }
+    fn fold_case_admitted(
+        &self,
+        mut set: CharacterSet,
+        flags: RegexFlags,
+        admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<CharacterSet, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        if flags.ignorecase {
+            set.add_ascii_case_variants_with_admission(admission)?;
+        }
+        Ok(set)
     }
     fn case_folding_is_complete(&self, flags: RegexFlags) -> bool {
         !flags.ignorecase || flags.ascii
@@ -926,8 +1258,16 @@ impl RegexSyntax for PythonRegexSyntax {
         &["\n"]
     }
     fn analyze(&self, context: &mut RegexAnalysis<'_>) {
+        self.analyze_admitted(context, &mut Unbounded).unwrap_or(());
+    }
+    fn analyze_admitted(
+        &self,
+        context: &mut RegexAnalysis<'_>,
+        admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+        use brokk_bifrost_core::analyzer::structural::admission::{AdmissionFrame, try_push};
         if context.incomplete.is_some() || !context.flags.complete {
-            return;
+            return Ok(());
         }
         let value = context.value;
         if !(value.contains('<') && value.contains('>'))
@@ -935,168 +1275,221 @@ impl RegexSyntax for PythonRegexSyntax {
                 .iter()
                 .any(|marker| value.contains(marker))
         {
-            return;
+            return Ok(());
         }
-        let rust_pattern = value
-            .replace("\\/", "/")
-            .replace("\\\"", "\"")
-            .replace("\\'", "'");
-        let mut builder = regex::RegexBuilder::new(&rust_pattern);
-        builder
-            .case_insensitive(context.flags.ignorecase)
-            .multi_line(context.flags.multiline)
-            .dot_matches_new_line(context.flags.dotall)
-            .unicode(!context.flags.ascii)
-            .ignore_whitespace(context.flags.verbose);
-        let Ok(regex) = builder.build() else {
-            return;
-        };
-        let capture_nfa = match RegexNfa::compile(context.facts, 0, None) {
-            Ok(nfa) => Some(nfa),
-            Err(error) => {
-                context.mark_incomplete(
-                    0,
-                    context.chars.len(),
-                    match error {
-                        NfaError::Unsupported => "bad-tag-nfa-unsupported",
-                        NfaError::Budget => "bad-tag-nfa-state-budget",
-                    },
-                );
-                return;
+        if !bad_tag_syntax_admitted(value, context.flags, admission)? {
+            return Ok(());
+        }
+        let warning = {
+            let mut scratch = AdmissionFrame::new(admission);
+            let capture_nfa =
+                match RegexNfa::compile_admitted(context.facts, 0, None, &mut scratch)? {
+                    Ok(nfa) => nfa,
+                    Err(error) => {
+                        drop(scratch);
+                        let reason = match error {
+                            NfaError::Unsupported => "bad-tag-nfa-unsupported",
+                            NfaError::Budget => "bad-tag-nfa-state-budget",
+                        };
+                        let reason = admitted_format(format_args!("{reason}"), admission)?;
+                        *context.incomplete = Some((0, context.chars.len(), reason));
+                        return Ok(());
+                    }
+                };
+            macro_rules! sample_matches {
+                ($sample:expr) => {
+                    sample_matches_admitted(&capture_nfa, $sample, &mut scratch)?
+                };
             }
-        };
-        let matches = |sample: &str| {
-            capture_nfa.as_ref().map_or_else(
-                || regex.is_match(sample),
-                |nfa| nfa.match_prefix_capture_groups(sample).0,
-            )
-        };
-        let groups = |sample: &str| {
-            capture_nfa.as_ref().map_or_else(
-                || {
-                    regex
-                        .captures(sample)
-                        .map(|captures| {
-                            captures
-                                .iter()
-                                .enumerate()
-                                .skip(1)
-                                .filter_map(|(index, capture)| capture.map(|_| index))
-                                .collect::<HashSet<_>>()
-                        })
-                        .unwrap_or_default()
-                },
-                |nfa| nfa.match_prefix_capture_groups(sample).1,
-            )
-        };
-        let comment = "<!-- foo -->";
-        let comment_bang = "<!-- foo --!>";
-        let comment_groups = groups(comment);
-        let comment_bang_groups = groups(comment_bang);
-        let comment_group_mismatch = matches(comment)
-            && matches(comment_bang)
-            && comment_groups.iter().any(|group| {
-                !comment_bang_groups.contains(group)
-                    && comment_bang_groups.iter().any(|other| group != other)
-            });
-        let plain_tag_groups = groups("<foo>");
-        let only_comment_group = groups(comment).iter().any(|group| {
-            plain_tag_groups.iter().any(|other| other != group)
-                && !matches(comment_bang)
-                && !groups("<!- foo ->").contains(group)
-                && !plain_tag_groups.contains(group)
-                && !groups("<script>").contains(group)
-        });
-        let bounded_script_opener = value
-            .to_ascii_lowercase()
-            .find("<script")
-            .map(|start| {
-                let start = value[..start].chars().count() + "<script".len();
-                context
-                    .facts
-                    .iter()
-                    .filter(|fact| {
-                        fact.kind == NormalizedKind::RegexLiteral
-                            && fact.construct.as_deref() == Some(">")
-                            && fact.start >= start
-                            && !fact.parent.is_some_and(|parent| {
-                                context.facts[parent].kind == NormalizedKind::RegexCharacterClass
-                            })
-                    })
-                    .map(|fact| fact.start)
-                    .min()
-                    .is_some_and(|tag_end| {
-                        context.facts.iter().enumerate().any(|(id, fact)| {
-                            fact.kind == NormalizedKind::RegexCharacterClass
+            macro_rules! sample_groups {
+                ($sample:expr) => {
+                    capture_nfa
+                        .match_prefix_capture_groups_admitted($sample, &mut scratch)?
+                        .1
+                };
+            }
+            let comment = "<!-- foo -->";
+            let comment_bang = "<!-- foo --!>";
+            let comment_groups = sample_groups!(comment);
+            let comment_bang_groups = sample_groups!(comment_bang);
+            let comment_group_mismatch = sample_matches!(comment)
+                && sample_matches!(comment_bang)
+                && comment_groups.iter().any(|group| {
+                    !comment_bang_groups.contains(group)
+                        && comment_bang_groups.iter().any(|other| group != other)
+                });
+            let plain_tag_groups = sample_groups!("<foo>");
+            let comment_again = sample_groups!(comment);
+            let mut only_comment_group = false;
+            for group in &comment_again {
+                if plain_tag_groups.iter().any(|other| other != group)
+                    && !sample_matches!(comment_bang)
+                    && !sample_groups!("<!- foo ->").contains(group)
+                    && !plain_tag_groups.contains(group)
+                    && !sample_groups!("<script>").contains(group)
+                {
+                    only_comment_group = true;
+                    break;
+                }
+            }
+            let bounded_script_opener = value
+                .as_bytes()
+                .windows("<script".len())
+                .position(|window| window.eq_ignore_ascii_case(b"<script"))
+                .map(|start| {
+                    let start = value[..start].chars().count() + "<script".len();
+                    context
+                        .facts
+                        .iter()
+                        .filter(|fact| {
+                            fact.kind == NormalizedKind::RegexLiteral
+                                && fact.construct.as_deref() == Some(">")
                                 && fact.start >= start
-                                && fact.end <= tag_end
-                                && fact
-                                    .first_set
-                                    .as_ref()
-                                    .is_some_and(|set| !set.contains('>'))
-                                && context.facts.iter().any(|quantifier| {
-                                    quantifier.kind == NormalizedKind::RegexQuantifier
-                                        && quantifier.parent == Some(id)
-                                        && quantifier
-                                            .quantifier
-                                            .is_some_and(|quantifier| quantifier.maximum.is_none())
+                                && !fact.parent.is_some_and(|parent| {
+                                    context.facts[parent].kind
+                                        == NormalizedKind::RegexCharacterClass
                                 })
                         })
-                    })
-            })
-            .unwrap_or(false);
-        let script_warning = !bounded_script_opener
-            && ((matches("<script>foo</script>")
-                && matches("<script src=\"foo\"></script>")
-                && !matches("<foo ></foo>")
-                && (!matches("<script \n>foo</script>") || !matches("<script >foo\n</script>")))
-                || (matches("<script>foo</script>")
-                    && matches("<script src=\"foo\"></script>")
-                    && !matches("<script src='foo'></script>")
-                    && !matches("<foo>"))
-                || (matches("<script>foo</script>")
-                    && matches("<script src='foo'></script>")
-                    && !matches("<script src=\"foo\"></script>")
-                    && !matches("<foo>"))
-                || (matches("<script>foo</script>")
-                    && matches("<script src='foo'></script>")
-                    && !matches("<script\tsrc='foo'></script>")
-                    && !matches("<foo>")
-                    && !matches("<foo src=\"foo\"></foo>"))
-                || (matches("<script>foo</script>")
-                    && !context.flags.ignorecase
-                    && !matches("<foo>")
-                    && !matches("<foo ></foo>")
-                    && (!matches("<SCRIPT>foo</SCRIPT>")
-                        || (matches("<SCRIPT>foo</SCRIPT>") && !matches("<sCrIpT>foo</ScRiPt>"))))
-                || (matches("<script src=\"foo\"></script>")
-                    && !matches("<foo>")
-                    && !matches("<foo ></foo>")
-                    && (!matches("<script src=\"foo\">foo</script >")
-                        || !matches("<script src=\"foo\">foo</script foo=\"bar\">")
-                        || !matches("<script src=\"foo\">foo</script\t\n bar>"))));
-        let warning = comment_group_mismatch
-            || only_comment_group
-            || (matches("-->") && !matches("--!>") && !matches("--"))
-            || (matches(comment)
-                && !matches("<!-- foo\n -->")
-                && !matches("<!- foo ->")
-                && !matches("<foo>")
-                && !matches("<script>"))
-            || script_warning;
+                        .map(|fact| fact.start)
+                        .min()
+                        .is_some_and(|tag_end| {
+                            context.facts.iter().enumerate().any(|(id, fact)| {
+                                fact.kind == NormalizedKind::RegexCharacterClass
+                                    && fact.start >= start
+                                    && fact.end <= tag_end
+                                    && fact
+                                        .first_set
+                                        .as_ref()
+                                        .is_some_and(|set| !set.contains('>'))
+                                    && context.facts.iter().any(|quantifier| {
+                                        quantifier.kind == NormalizedKind::RegexQuantifier
+                                            && quantifier.parent == Some(id)
+                                            && quantifier.quantifier.is_some_and(|quantifier| {
+                                                quantifier.maximum.is_none()
+                                            })
+                                    })
+                            })
+                        })
+                })
+                .unwrap_or(false);
+            let script_warning = !bounded_script_opener
+                && ((sample_matches!("<script>foo</script>")
+                    && sample_matches!("<script src=\"foo\"></script>")
+                    && !sample_matches!("<foo ></foo>")
+                    && (!sample_matches!("<script \n>foo</script>")
+                        || !sample_matches!("<script >foo\n</script>")))
+                    || (sample_matches!("<script>foo</script>")
+                        && sample_matches!("<script src=\"foo\"></script>")
+                        && !sample_matches!("<script src='foo'></script>")
+                        && !sample_matches!("<foo>"))
+                    || (sample_matches!("<script>foo</script>")
+                        && sample_matches!("<script src='foo'></script>")
+                        && !sample_matches!("<script src=\"foo\"></script>")
+                        && !sample_matches!("<foo>"))
+                    || (sample_matches!("<script>foo</script>")
+                        && sample_matches!("<script src='foo'></script>")
+                        && !sample_matches!("<script\tsrc='foo'></script>")
+                        && !sample_matches!("<foo>")
+                        && !sample_matches!("<foo src=\"foo\"></foo>"))
+                    || (sample_matches!("<script>foo</script>")
+                        && !context.flags.ignorecase
+                        && !sample_matches!("<foo>")
+                        && !sample_matches!("<foo ></foo>")
+                        && (!sample_matches!("<SCRIPT>foo</SCRIPT>")
+                            || (sample_matches!("<SCRIPT>foo</SCRIPT>")
+                                && !sample_matches!("<sCrIpT>foo</ScRiPt>"))))
+                    || (sample_matches!("<script src=\"foo\"></script>")
+                        && !sample_matches!("<foo>")
+                        && !sample_matches!("<foo ></foo>")
+                        && (!sample_matches!("<script src=\"foo\">foo</script >")
+                            || !sample_matches!("<script src=\"foo\">foo</script foo=\"bar\">")
+                            || !sample_matches!("<script src=\"foo\">foo</script\t\n bar>"))));
+            comment_group_mismatch
+                || only_comment_group
+                || (sample_matches!("-->") && !sample_matches!("--!>") && !sample_matches!("--"))
+                || (sample_matches!(comment)
+                    && !sample_matches!("<!-- foo\n -->")
+                    && !sample_matches!("<!- foo ->")
+                    && !sample_matches!("<foo>")
+                    && !sample_matches!("<script>"))
+                || script_warning
+        };
         if warning {
-            context.pending_risks.push((
-                NormalizedKind::RegexRiskBadTag,
-                0,
-                0,
-                context.chars.len(),
-                "matches-html-samples-inconsistently".to_owned(),
-            ));
+            let reason = admitted_format(
+                format_args!("matches-html-samples-inconsistently"),
+                admission,
+            )?;
+            try_push(
+                context.pending_risks,
+                (
+                    NormalizedKind::RegexRiskBadTag,
+                    0,
+                    0,
+                    context.chars.len(),
+                    reason,
+                ),
+                admission,
+            )?;
         }
+        Ok(())
     }
 }
 
-fn category_character_set(escaped: char, ascii: bool) -> Option<CharacterSet> {
+fn sample_matches_admitted(
+    nfa: &RegexNfa,
+    sample: &str,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<bool, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+    let mut frame =
+        brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame::new(admission);
+    let (matched, groups) = nfa.match_prefix_capture_groups_admitted(sample, &mut frame)?;
+    drop(groups);
+    Ok(matched)
+}
+
+fn admitted_format(
+    args: std::fmt::Arguments<'_>,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<String, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+    use brokk_bifrost_core::analyzer::structural::admission::{AdmissionFrame, reserve_array};
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct Count(usize);
+    impl std::fmt::Write for Count {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0 = self.0.checked_add(text.len()).ok_or(std::fmt::Error)?;
+            Ok(())
+        }
+    }
+    let overflow = || MemoryBudgetExceeded {
+        scope: MemoryBudgetScope::Request,
+        attempted_bytes: usize::MAX,
+        live_bytes: 0,
+        capacity_bytes: usize::MAX,
+    };
+    let mut count = Count(0);
+    std::fmt::write(&mut count, args).map_err(|_| overflow())?;
+    let mut frame = AdmissionFrame::new(admission);
+    reserve_array::<u8>(count.0, &mut frame)?;
+    let mut output = String::new();
+    output.try_reserve_exact(count.0).map_err(|_| overflow())?;
+    assert_eq!(
+        output.capacity(),
+        count.0,
+        "unexpected format buffer growth"
+    );
+    // All call sites format immutable chars, integers, or static strings.
+    std::fmt::write(&mut output, args).expect("formatting primitive values succeeds");
+    assert_eq!(output.len(), count.0, "format size changed between passes");
+    frame.finish();
+    Ok(output)
+}
+
+fn category_character_set_admitted(
+    escaped: char,
+    ascii: bool,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<Option<CharacterSet>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+{
     let (category, negated) = match escaped {
         'd' => ('d', false),
         'D' => ('d', true),
@@ -1104,36 +1497,29 @@ fn category_character_set(escaped: char, ascii: bool) -> Option<CharacterSet> {
         'S' => ('s', true),
         'w' => ('w', false),
         'W' => ('w', true),
-        _ => return None,
+        _ => return Ok(None),
     };
+    if !ascii && negated {
+        return Ok(None);
+    }
     let mut set = match category {
-        'd' => CharacterSet {
-            ranges: vec![(b'0' as u32, b'9' as u32)],
-        },
-        's' => CharacterSet {
-            ranges: vec![(9, 13), (32, 32)],
-        },
-        'w' => CharacterSet {
-            ranges: vec![
+        'd' => CharacterSet::from_ranges_with_admission(&[(b'0' as u32, b'9' as u32)], admission)?,
+        's' => CharacterSet::from_ranges_with_admission(&[(9, 13), (32, 32)], admission)?,
+        'w' => CharacterSet::from_ranges_with_admission(
+            &[
                 (b'0' as u32, b'9' as u32),
                 (b'A' as u32, b'Z' as u32),
                 (b'_' as u32, b'_' as u32),
                 (b'a' as u32, b'z' as u32),
             ],
-        },
+            admission,
+        )?,
         _ => unreachable!("category is selected from d, s, w"),
     };
-    if !ascii && negated {
-        // A Unicode negated category is not the complement of its ASCII
-        // subset. Leave it unknown rather than claim a false overlap.
-    }
-    if !ascii && negated {
-        return None;
-    }
     if negated {
-        set = set.complement();
+        set = set.complement_with_admission(admission)?;
     }
-    Some(set)
+    Ok(Some(set))
 }
 
 fn parse_regex_escape(
@@ -1143,10 +1529,27 @@ fn parse_regex_escape(
     ascii: bool,
     groups: &CaptureGroups,
 ) -> Option<EscapeValue> {
+    parse_regex_escape_admitted(chars, start, in_class, ascii, groups, &mut Unbounded)
+        .expect("unbounded regex escape admission succeeds")
+}
+
+fn parse_regex_escape_admitted(
+    chars: &[char],
+    start: usize,
+    in_class: bool,
+    ascii: bool,
+    groups: &CaptureGroups,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<Option<EscapeValue>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+{
+    use brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame;
     if chars.get(start) != Some(&'\\') {
-        return None;
+        return Ok(None);
     }
-    let escaped = *chars.get(start + 1)?;
+    let Some(&escaped) = chars.get(start + 1) else {
+        return Ok(None);
+    };
+    let mut frame = AdmissionFrame::new(admission);
     let mut end = start + 2;
     let mut value = None;
     let mut anchor = false;
@@ -1155,37 +1558,43 @@ fn parse_regex_escape(
     let construct = match escaped {
         'A' | 'Z' | 'z' | 'b' | 'B' if !in_class => {
             anchor = true;
-            Some(format!("boundary:{escaped}"))
+            Some(admitted_format(
+                format_args!("boundary:{escaped}"),
+                &mut frame,
+            )?)
         }
-        'd' | 'D' | 's' | 'S' | 'w' | 'W' => Some(format!("category:{escaped}")),
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => Some(admitted_format(
+            format_args!("category:{escaped}"),
+            &mut frame,
+        )?),
         'a' => {
             value = Some('\u{7}');
-            Some("U+0007".to_owned())
+            Some(admitted_format(format_args!("U+0007"), &mut frame)?)
         }
         'f' => {
             value = Some('\u{c}');
-            Some("U+000C".to_owned())
+            Some(admitted_format(format_args!("U+000C"), &mut frame)?)
         }
         'n' => {
             value = Some('\n');
-            Some("U+000A".to_owned())
+            Some(admitted_format(format_args!("U+000A"), &mut frame)?)
         }
         'r' => {
             value = Some('\r');
-            Some("U+000D".to_owned())
+            Some(admitted_format(format_args!("U+000D"), &mut frame)?)
         }
         't' => {
             value = Some('\t');
-            Some("U+0009".to_owned())
+            Some(admitted_format(format_args!("U+0009"), &mut frame)?)
         }
         'v' => {
             value = Some('\u{b}');
-            Some("U+000B".to_owned())
+            Some(admitted_format(format_args!("U+000B"), &mut frame)?)
         }
         'b' if in_class => {
             value = Some('\u{8}');
             backspace = true;
-            Some("backspace".to_owned())
+            Some(admitted_format(format_args!("backspace"), &mut frame)?)
         }
         'x' | 'u' | 'U' => {
             let digits = match escaped {
@@ -1198,11 +1607,17 @@ fn parse_regex_escape(
             match scalar.and_then(char::from_u32) {
                 Some(character) => {
                     value = Some(character);
-                    Some(format!("U+{:04X}", character as u32))
+                    Some(admitted_format(
+                        format_args!("U+{:04X}", character as u32),
+                        &mut frame,
+                    )?)
                 }
                 None => {
                     incomplete = Some("invalid-hex-escape");
-                    Some(format!("invalid:{escaped}"))
+                    Some(admitted_format(
+                        format_args!("invalid:{escaped}"),
+                        &mut frame,
+                    )?)
                 }
             }
         }
@@ -1215,7 +1630,7 @@ fn parse_regex_escape(
                 }
                 end = (close + 1).min(chars.len());
             }
-            Some("unicode-name".to_owned())
+            Some(admitted_format(format_args!("unicode-name"), &mut frame)?)
         }
         // CPython sre_parse: `\0` and, inside a class, `\1` to `\7` start an
         // octal escape of at most three digits. Outside a class a nonzero digit
@@ -1235,10 +1650,13 @@ fn parse_regex_escape(
             if codepoint <= 0o377 {
                 let character = char::from_u32(codepoint).expect("an octal byte is a scalar");
                 value = Some(character);
-                Some(format!("U+{codepoint:04X}"))
+                Some(admitted_format(
+                    format_args!("U+{codepoint:04X}"),
+                    &mut frame,
+                )?)
             } else {
                 incomplete = Some("invalid-octal-escape");
-                Some("invalid-octal".to_owned())
+                Some(admitted_format(format_args!("invalid-octal"), &mut frame)?)
             }
         }
         '1'..='9' if !in_class => {
@@ -1254,39 +1672,55 @@ fn parse_regex_escape(
             } else {
                 "backreference-not-supported"
             });
-            Some(format!("backreference:{group}"))
+            Some(admitted_format(
+                format_args!("backreference:{group}"),
+                &mut frame,
+            )?)
         }
         '8' | '9' => {
             incomplete = Some("invalid-class-escape");
-            Some(format!("unknown:{escaped}"))
+            Some(admitted_format(
+                format_args!("unknown:{escaped}"),
+                &mut frame,
+            )?)
         }
         'g' | 'k' if !in_class => {
             incomplete = Some("named-backreference-not-supported");
-            Some(format!("backreference:{escaped}"))
+            Some(admitted_format(
+                format_args!("backreference:{escaped}"),
+                &mut frame,
+            )?)
         }
         other if other.is_ascii_alphabetic() => {
             incomplete = Some("unknown-regex-escape");
-            Some(format!("unknown:{other}"))
+            Some(admitted_format(
+                format_args!("unknown:{other}"),
+                &mut frame,
+            )?)
         }
         other => {
             value = Some(other);
-            Some(other.to_string())
+            Some(admitted_format(format_args!("{other}"), &mut frame)?)
         }
     };
     if end > chars.len() {
-        return None;
+        return Ok(None);
     }
-    let first_set = value
-        .map(CharacterSet::one)
-        .or_else(|| category_character_set(escaped, ascii));
-    Some(EscapeValue {
+    let first_set = if let Some(value) = value {
+        Some(CharacterSet::one_with_admission(value, &mut frame)?)
+    } else {
+        category_character_set_admitted(escaped, ascii, &mut frame)?
+    };
+    let result = EscapeValue {
         end,
         anchor,
         construct,
         first_set,
         incomplete,
         backspace,
-    })
+    };
+    frame.finish();
+    Ok(Some(result))
 }
 
 fn three_octal_digits(chars: &[char], start: usize) -> bool {
@@ -1296,21 +1730,49 @@ fn three_octal_digits(chars: &[char], start: usize) -> bool {
 }
 
 fn parse_class_atom(chars: &[char], start: usize, ascii: bool) -> Option<ClassAtom> {
-    let value = *chars.get(start)?;
+    parse_class_atom_admitted(chars, start, ascii, &mut Unbounded)
+        .expect("unbounded regex class admission succeeds")
+}
+
+fn parse_class_atom_admitted(
+    chars: &[char],
+    start: usize,
+    ascii: bool,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<Option<ClassAtom>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+    use brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame;
+    let Some(&value) = chars.get(start) else {
+        return Ok(None);
+    };
+    let mut frame = AdmissionFrame::new(admission);
     if value != '\\' {
-        return Some(ClassAtom {
+        let set = CharacterSet::one_with_admission(value, &mut frame)?;
+        let construct = admitted_format(format_args!("{value}"), &mut frame)?;
+        let result = ClassAtom {
             start,
             end: start + 1,
             value: Some(value),
-            set: Some(CharacterSet::one(value)),
+            set: Some(set),
             kind: NormalizedKind::RegexLiteral,
-            construct: Some(value.to_string()),
+            construct: Some(construct),
             backspace: false,
             incomplete: None,
-        });
+        };
+        frame.finish();
+        return Ok(Some(result));
     }
-    let escape = parse_regex_escape(chars, start, true, ascii, &CaptureGroups::default())?;
-    Some(ClassAtom {
+    let Some(escape) = parse_regex_escape_admitted(
+        chars,
+        start,
+        true,
+        ascii,
+        &CaptureGroups::default(),
+        &mut frame,
+    )?
+    else {
+        return Ok(None);
+    };
+    let result = ClassAtom {
         start,
         end: escape.end,
         value: escape.first_set.as_ref().and_then(single_character),
@@ -1319,22 +1781,12 @@ fn parse_class_atom(chars: &[char], start: usize, ascii: bool) -> Option<ClassAt
         construct: escape.construct,
         backspace: escape.backspace,
         incomplete: escape.incomplete,
-    })
+    };
+    frame.finish();
+    Ok(Some(result))
 }
 
-fn facts_to_embedded(
-    facts: Vec<Fact>,
-    decoded: &DecodedValue,
-    source: &str,
-) -> Vec<EmbeddedLeafFact> {
-    brokk_bifrost_core::analyzer::structural::regex::facts_to_embedded(
-        facts,
-        &decoded.chars,
-        decoded.source_range,
-        source,
-    )
-}
-
+#[cfg(test)]
 fn parse_pattern(decoded: &DecodedValue, flags: RegexFlags, api: Api) -> Vec<Fact> {
     RegexParser::new(
         &decoded.value,
@@ -1349,6 +1801,544 @@ fn parse_pattern(decoded: &DecodedValue, flags: RegexFlags, api: Api) -> Vec<Fac
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+    use std::collections::HashSet;
+
+    #[test]
+    #[hardwon("#9440: Python regex flag chains repeatedly climbed to the physical tree root")]
+    fn wide_flag_chain_admits_stack_and_releases_on_refusal() {
+        use brokk_bifrost_core::execution_memory_budget::MemoryBudgetScope;
+        struct Owner {
+            live: usize,
+            peak: usize,
+            limit: usize,
+        }
+        impl StructuralAdmission for Owner {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit.saturating_sub(self.live) {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                self.peak = self.peak.max(self.live);
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        let expression = std::iter::repeat_n("re.I | re.M | re.S", 150)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let source = format!("import re\nre.compile('x', {expression})\n");
+        let tree = crate::declarations::parse_python_tree(&source).unwrap();
+        assert!(!tree.root_node().has_error());
+        let call = tree
+            .root_node()
+            .named_child(1)
+            .unwrap()
+            .named_child(0)
+            .unwrap();
+        let api = recognized_api(call.child_by_field_name("function").unwrap(), &source).unwrap();
+        let mut denied = Owner {
+            live: 0,
+            peak: 0,
+            limit: 0,
+        };
+        assert!(call_flags_admitted(call, api, &source, &mut denied).is_err());
+        assert_eq!(denied.live, 0);
+        let mut accepted = Owner {
+            live: 0,
+            peak: 0,
+            limit: usize::MAX,
+        };
+        let flags = call_flags_admitted(call, api, &source, &mut accepted).unwrap();
+        assert!(flags.ignorecase && flags.multiline && flags.dotall && flags.complete);
+        assert!(accepted.peak > 0);
+        assert_eq!(accepted.live, 0);
+    }
+
+    #[test]
+    fn streaming_producers_calibrate_refusal_and_preserve_facts() {
+        use brokk_bifrost_core::execution_memory_budget::MemoryBudgetScope;
+        struct Owner {
+            live: usize,
+            peak: usize,
+            limit: usize,
+        }
+        impl StructuralAdmission for Owner {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit.saturating_sub(self.live) {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                self.peak = self.peak.max(self.live);
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        for (source, module) in [
+            ("import re\nre.search(r'(a+)+$', text)\n", false),
+            (
+                "import re\npattern = r'(a+)+$'\ndef f():\n return re.search(pattern, text)\n",
+                true,
+            ),
+            (
+                "import re\na = r'(a+)+$'\nb = r'(b+)+$'\nre.search(a, text)\nre.search(b, text)\n",
+                true,
+            ),
+            ("import re\nre.search(make_pattern(), text)\n", false),
+        ] {
+            let tree = crate::declarations::parse_python_tree(source).unwrap();
+            let root = tree.root_node();
+            let mut pending = vec![root];
+            let mut selected = None;
+            while let Some(node) = pending.pop() {
+                if !module
+                    && ((node.kind() == "string" && pattern_call(node, source).is_some())
+                        || (node.kind() == "call" && dynamic_pattern(node, source).is_some()))
+                {
+                    selected = Some(node);
+                    break;
+                }
+                let mut cursor = node.walk();
+                pending.extend(node.named_children(&mut cursor));
+            }
+            let selected = if module { root } else { selected.unwrap() };
+            let produce = |sink: &mut EmbeddedLeafSink<'_>| {
+                if module {
+                    module_assigned_facts_admitted(selected, source, sink)
+                } else {
+                    embedded_facts_admitted(selected, source, sink)
+                }
+            };
+            let mut expected_sink = EmbeddedLeafSink::new(None);
+            produce(&mut expected_sink).unwrap();
+            let expected = expected_sink.finish_with_charges().0;
+            assert!(!expected.is_empty());
+            assert!(expected.iter().any(|fact| matches!(
+                fact.kind,
+                NormalizedKind::RegexPattern | NormalizedKind::RegexIncomplete
+            )));
+            let run = |limit| {
+                let mut owner = Owner {
+                    live: 0,
+                    peak: 0,
+                    limit,
+                };
+                let mut sink = EmbeddedLeafSink::new(Some(&mut owner));
+                let result = produce(&mut sink);
+                if result.is_ok() {
+                    let (facts, strings) = sink.finish_with_charges();
+                    assert_eq!(facts, expected);
+                    let bytes = vec_bytes::<EmbeddedLeafFact>(facts.capacity()).unwrap() + strings;
+                    drop(facts);
+                    owner.release(bytes);
+                } else {
+                    drop(sink);
+                }
+                assert_eq!(owner.live, 0, "limit={limit}, source={source}");
+                (result.is_ok(), owner.peak)
+            };
+            let (ok, peak) = run(usize::MAX);
+            assert!(ok && peak > 0);
+            assert!(!run(0).0);
+            assert!(!run(peak - 1).0);
+            assert!(run(peak).0);
+        }
+    }
+
+    #[test]
+    fn admitted_python_analysis_refuses_without_leaking() {
+        use brokk_bifrost_core::analyzer::structural::admission::{
+            AdmissionFrame, StructuralAdmission,
+        };
+        use brokk_bifrost_core::execution_memory_budget::{
+            MemoryBudgetExceeded, MemoryBudgetScope,
+        };
+        struct Owner {
+            live: usize,
+            limit: usize,
+        }
+        impl StructuralAdmission for Owner {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit - self.live {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        let pattern = "(?:(<!--.*?--)|(<foo))?>";
+        let facts = qs6_parse(pattern);
+        let chars = pattern.chars().collect::<Vec<_>>();
+        let flags = RegexFlags {
+            dialect_flags: 0,
+            dotall: false,
+            multiline: false,
+            ignorecase: false,
+            ascii: false,
+            verbose: false,
+            complete: true,
+        };
+        let mut failed = 0;
+        let mut succeeded = 0;
+        for limit in [0, 64 * 1024, 128 * 1024, 1024 * 1024, 10 * 1024 * 1024] {
+            let mut owner = Owner { live: 0, limit };
+            {
+                let mut frame = AdmissionFrame::new(&mut owner);
+                let mut pending = Vec::new();
+                let mut incomplete = None;
+                let mut context = RegexAnalysis {
+                    value: pattern,
+                    flags,
+                    chars: &chars,
+                    facts: &facts,
+                    pending_risks: &mut pending,
+                    incomplete: &mut incomplete,
+                };
+                match PythonRegexSyntax.analyze_admitted(&mut context, &mut frame) {
+                    Err(_) => failed += 1,
+                    Ok(()) => {
+                        succeeded += 1;
+                        assert!(incomplete.is_none());
+                        assert!(
+                            pending
+                                .iter()
+                                .any(|risk| risk.0 == NormalizedKind::RegexRiskBadTag)
+                        );
+                    }
+                }
+            }
+            assert_eq!(owner.live, 0, "limit={limit}");
+        }
+        assert!(failed > 0 && succeeded > 0);
+    }
+
+    #[test]
+    fn admitted_python_regex_atoms_unwind_across_byte_limits() {
+        use brokk_bifrost_core::analyzer::structural::admission::{
+            AdmissionFrame, StructuralAdmission,
+        };
+        use brokk_bifrost_core::execution_memory_budget::{
+            MemoryBudgetExceeded, MemoryBudgetScope,
+        };
+        struct Owner {
+            live: usize,
+            limit: usize,
+        }
+        impl StructuralAdmission for Owner {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit - self.live {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        for pattern in [r"\x61", r"\D", "é"] {
+            let chars = pattern.chars().collect::<Vec<_>>();
+            let expected = parse_class_atom(&chars, 0, true).unwrap();
+            let mut failures = 0;
+            let mut successes = 0;
+            for limit in 0..=1024 {
+                let mut owner = Owner { live: 0, limit };
+                {
+                    let mut frame = AdmissionFrame::new(&mut owner);
+                    match parse_class_atom_admitted(&chars, 0, true, &mut frame) {
+                        Err(_) => failures += 1,
+                        Ok(Some(atom)) => {
+                            successes += 1;
+                            assert_eq!(atom.end, expected.end);
+                            assert_eq!(atom.value, expected.value);
+                            assert_eq!(atom.set, expected.set);
+                            assert_eq!(atom.construct, expected.construct);
+                            assert_eq!(atom.incomplete, expected.incomplete);
+                        }
+                        Ok(None) => panic!("missing class atom for {pattern}"),
+                    }
+                }
+                assert_eq!(owner.live, 0, "pattern={pattern}, limit={limit}");
+            }
+            assert!(failures > 0 && successes > 0, "pattern={pattern}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#9440: a regex compiler size limit was reported as request memory refusal")]
+    fn admitted_bad_tag_syntax_gate_releases_on_all_results() {
+        use brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission;
+        use brokk_bifrost_core::execution_memory_budget::{
+            MemoryBudgetExceeded, MemoryBudgetScope,
+        };
+        struct Owner {
+            live: usize,
+            limit: usize,
+        }
+        impl StructuralAdmission for Owner {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit - self.live {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        let flags = RegexFlags {
+            dialect_flags: 0,
+            dotall: false,
+            multiline: false,
+            ignorecase: false,
+            ascii: false,
+            verbose: false,
+            complete: true,
+        };
+        let mut denied = Owner {
+            live: 0,
+            limit: 1024,
+        };
+        assert!(bad_tag_syntax_admitted(r"<foo\/>", flags, &mut denied).is_err());
+        assert_eq!(denied.live, 0);
+        let mut accepted = Owner {
+            live: 0,
+            limit: 128 * 1024,
+        };
+        assert!(bad_tag_syntax_admitted(r"<foo\/>", flags, &mut accepted).unwrap());
+        assert_eq!(accepted.live, 0);
+        assert!(!bad_tag_syntax_admitted("(?=a)", flags, &mut accepted).unwrap());
+        assert_eq!(accepted.live, 0);
+        let pattern = "[a-z]{2000}";
+        assert!(matches!(
+            regex::RegexBuilder::new(pattern)
+                .size_limit(64 * 1024)
+                .build(),
+            Err(regex::Error::CompiledTooBig(_))
+        ));
+        let mut intermediate = Owner {
+            live: 0,
+            limit: 128 * 1024,
+        };
+        assert!(bad_tag_syntax_admitted(pattern, flags, &mut intermediate).is_err());
+        assert_eq!(intermediate.live, 0);
+        let mut large = Owner {
+            live: 0,
+            limit: 10 * 1024 * 1024,
+        };
+        assert!(bad_tag_syntax_admitted(pattern, flags, &mut large).unwrap());
+        assert_eq!(large.live, 0);
+        let oversized = "<a{10000000}>";
+        assert!(bad_tag_syntax_admitted(oversized, flags, &mut intermediate).is_err());
+        assert_eq!(intermediate.live, 0);
+        assert!(!bad_tag_syntax_admitted(oversized, flags, &mut large).unwrap());
+        assert_eq!(large.live, 0);
+        let facts =
+            embedded_for_source("import re\nre.compile(r'<a{10000000}>')\nre.compile(r'ok')\n");
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|fact| fact.kind == NormalizedKind::RegexPattern)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn underscored_flag_integer_respects_scratch_admission() {
+        use brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission;
+        use brokk_bifrost_core::execution_memory_budget::{
+            MemoryBudgetExceeded, MemoryBudgetScope,
+        };
+        struct Owner {
+            live: usize,
+            limit: usize,
+        }
+        impl StructuralAdmission for Owner {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit - self.live {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        let mut denied = Owner { live: 0, limit: 0 };
+        assert!(python_integer_value_admitted("0x00_10", &mut denied).is_err());
+        assert_eq!(denied.live, 0);
+        let mut accepted = Owner {
+            live: 0,
+            limit: 1024,
+        };
+        assert_eq!(
+            python_integer_value_admitted("0x00_10", &mut accepted).unwrap(),
+            Some(16)
+        );
+        assert_eq!(accepted.live, 0);
+    }
+
+    #[test]
+    fn admitted_module_scan_refuses_without_leaking() {
+        use brokk_bifrost_core::analyzer::structural::admission::{StructuralAdmission, vec_bytes};
+        use brokk_bifrost_core::execution_memory_budget::{
+            MemoryBudgetExceeded, MemoryBudgetScope,
+        };
+        struct Owner {
+            live: usize,
+            limit: usize,
+        }
+        impl StructuralAdmission for Owner {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit - self.live {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        let source = "import re\np = 'a'\nre.compile(p)\n";
+        let tree = crate::declarations::parse_python_tree(source).unwrap();
+        let mut failures = 0;
+        let mut successes = 0;
+        for limit in 0..=1024 {
+            let mut owner = Owner { live: 0, limit };
+            match scan_module_regex_calls(tree.root_node(), source, &mut owner) {
+                Err(_) => failures += 1,
+                Ok(scan) => {
+                    successes += 1;
+                    assert_eq!(scan.assignments.get("p").map(|entry| entry.0), Some(1));
+                    assert_eq!(scan.calls.len(), 1);
+                    let bytes =
+                        brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+                            scan.assignments.capacity(),
+                            std::mem::size_of::<(&str, (usize, Option<Node<'_>>))>(),
+                        ) + vec_bytes::<(Node<'_>, Node<'_>, Api, &str)>(scan.calls.capacity())
+                            .unwrap();
+                    drop(scan);
+                    owner.release(bytes);
+                }
+            }
+            assert_eq!(owner.live, 0, "limit={limit}");
+        }
+        assert!(failures > 0 && successes > 0);
+    }
+
+    #[test]
+    fn admitted_literal_decoding_refuses_without_leaking() {
+        use brokk_bifrost_core::analyzer::structural::admission::{StructuralAdmission, vec_bytes};
+        use brokk_bifrost_core::execution_memory_budget::{
+            MemoryBudgetExceeded, MemoryBudgetScope,
+        };
+        struct Owner {
+            live: usize,
+            limit: usize,
+        }
+        impl StructuralAdmission for Owner {
+            fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+                if bytes > self.limit - self.live {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: self.live,
+                        capacity_bytes: self.limit,
+                    });
+                }
+                self.live += bytes;
+                Ok(())
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live -= bytes;
+            }
+        }
+        let source = "'a\\u0062' 'é'";
+        let tree = crate::declarations::parse_python_tree(source).unwrap();
+        let node = tree
+            .root_node()
+            .named_child(0)
+            .unwrap()
+            .named_child(0)
+            .unwrap();
+        let expected = decode_string_content_value(node, source).unwrap();
+        let mut failed = 0;
+        let mut succeeded = 0;
+        for limit in 0..=1024 {
+            let mut owner = Owner { live: 0, limit };
+            match decode_python_string_content_with_admission(node, source, &mut owner) {
+                Err(_) => failed += 1,
+                Ok(Err(reason)) => panic!("unexpected literal error: {reason}"),
+                Ok(Ok((value, chars, bytes))) => {
+                    succeeded += 1;
+                    assert_eq!(value, expected.0);
+                    assert_eq!(bytes, expected.2);
+                    assert_eq!(
+                        chars
+                            .iter()
+                            .map(|c| (c.source_start, c.source_end))
+                            .collect::<Vec<_>>(),
+                        expected
+                            .1
+                            .iter()
+                            .map(|c| (c.source_start, c.source_end))
+                            .collect::<Vec<_>>()
+                    );
+                    let charge = vec_bytes::<u8>(value.capacity()).unwrap()
+                        + vec_bytes::<MappedChar>(chars.capacity()).unwrap();
+                    drop((value, chars));
+                    owner.release(charge);
+                }
+            }
+            assert_eq!(owner.live, 0, "limit={limit}");
+        }
+        assert!(failed > 0 && succeeded > 0);
+    }
 
     #[test]
     fn public_string_value_decoder_decodes_escaped_format_braces() {
@@ -2003,14 +2993,6 @@ re.compile(pattern)
     fn qs6_parse(pattern: &str) -> Vec<Fact> {
         let decoded = DecodedValue {
             value: pattern.to_owned(),
-            chars: Vec::new(),
-            source_range: Range {
-                start_byte: 0,
-                end_byte: pattern.len(),
-                start_line: 1,
-                end_line: 1,
-            },
-            is_bytes: false,
         };
         parse_pattern(
             &decoded,

@@ -63,6 +63,7 @@ use crate::analyzer::semantic_model::CompiledDeclaredEffect;
 use crate::analyzer::semantic_model::CompiledDeclaredEffectCertainty;
 use crate::analyzer::semantic_model::CompiledDeclaredEffectTiming;
 
+use crate::analyzer::semantic::ResolverOwnedExternalCalleeIdentity;
 use crate::analyzer::usages::call_relations::CallDispatchBoundaryKind;
 use crate::analyzer::usages::call_relations::CallRelationLimits;
 use crate::analyzer::usages::call_relations::CallRelationService;
@@ -77,12 +78,16 @@ use crate::analyzer::usages::get_definition::DefinitionLookupStatus;
 
 use crate::analyzer::AnalyzerQueryScope;
 use crate::analyzer::CodeUnit;
+use crate::analyzer::DispatchExtensibility;
 use crate::analyzer::Language;
 use crate::analyzer::ProjectFile;
 use crate::analyzer::QueryScope;
 use crate::analyzer::Range;
 
 use crate::cancellation::CancellationToken;
+
+use super::UsageProof;
+use brokk_bifrost_core::analyzer::query_token::QueryToken;
 
 use brokk_bifrost_core::analyzer::structural::callable::ReceiverContract;
 
@@ -338,13 +343,39 @@ impl EffectCertainty {
 /// procedure by the same rule. It is a qualified identity: an owner-less name
 /// never produces a key, so nothing here can degrade into unqualified
 /// method-name matching.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ModeledProcedureKey {
+    pub ruby_is_static: Option<bool>,
+    /// Workspace-relative source path of a Ruby source declaration.
+    ///
+    /// `None` for unmaterialized external targets and all non-Ruby keys, so
+    /// canonical member identity alone cannot bind an external summary to a
+    /// workspace body that shadows it.
+    pub ruby_workspace_source_path: Option<String>,
     pub language: String,
     pub owner: String,
     pub member: String,
     pub has_receiver: bool,
     pub parameter_count: u32,
+}
+
+impl std::fmt::Debug for ModeledProcedureKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = formatter.debug_struct("ModeledProcedureKey");
+        debug
+            .field("language", &self.language)
+            .field("owner", &self.owner)
+            .field("member", &self.member)
+            .field("has_receiver", &self.has_receiver)
+            .field("parameter_count", &self.parameter_count);
+        if let Some(domain) = self.ruby_is_static {
+            debug.field("ruby_is_static", &domain);
+        }
+        if let Some(source_path) = &self.ruby_workspace_source_path {
+            debug.field("ruby_workspace_source_path", source_path);
+        }
+        debug.finish()
+    }
 }
 
 /// Exact declaration name and receiver shape retained when persisted signature
@@ -565,6 +596,189 @@ pub fn native_call_targets_for_shapes(
         .collect()
 }
 
+/// The complete target set of one exact call, resolved without semantic
+/// lowering. See [`exact_rust_call_targets_for_spans`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExactCallTargets {
+    /// Workspace declarations the resolver selected.
+    pub workspace: Vec<CodeUnit>,
+    /// Exact external callees, keyed for an authored-model lookup.
+    pub external: Vec<ModeledProcedureKey>,
+    /// `workspace` and `external` together name every possible immediate
+    /// target of the call. When this is false the lists are only the targets
+    /// the resolver happened to name, and a consumer must treat the call as
+    /// open.
+    pub exhaustive: bool,
+    /// The members of `workspace` the resolver retained without proving them
+    /// targets of the call (candidates of a truncated or incomplete lookup).
+    /// A consumer must not let one decide anything about the call.
+    pub unproven: Vec<CodeUnit>,
+    /// Why the set is not exhaustive when the resolution did not finish for an
+    /// operational reason. `None` with `exhaustive == false` means the
+    /// resolution finished and the set is genuinely open or unresolved, which
+    /// is an answer and not a stop.
+    pub stop: Option<ExactCallTargetsStop>,
+}
+
+/// An operational reason a call's target set is incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExactCallTargetsStop {
+    Cancelled,
+    /// The target set exceeded the per-call target limit, or the resolver
+    /// truncated it.
+    Truncated,
+    /// A resolver work budget stopped the resolution.
+    Budget,
+    /// An input the resolution needs was unavailable or incomplete.
+    Unavailable,
+}
+
+fn exact_call_targets_stop(
+    lookup: &super::call_relations::CallDispatchLookup,
+) -> Option<ExactCallTargetsStop> {
+    use crate::analyzer::read_ledger::DerivationExecutionCause;
+    let incomplete_cause = lookup.incomplete_cause;
+    let status_stop = |status: &DefinitionLookupStatus| match status {
+        DefinitionLookupStatus::Cancelled => Some(ExactCallTargetsStop::Cancelled),
+        DefinitionLookupStatus::ExceededBudget(_) => Some(ExactCallTargetsStop::Budget),
+        DefinitionLookupStatus::Unavailable => Some(ExactCallTargetsStop::Unavailable),
+        // An incomplete resolution keeps its typed cause: a budget stop is
+        // exhaustion of work, not missing input, and cancellation is its own
+        // class. Only a genuinely unavailable or deterministic gap stays
+        // `Unavailable`.
+        DefinitionLookupStatus::Incomplete => Some(match incomplete_cause {
+            Some(DerivationExecutionCause::Cancelled) => ExactCallTargetsStop::Cancelled,
+            Some(DerivationExecutionCause::Budget) => ExactCallTargetsStop::Budget,
+            Some(DerivationExecutionCause::Snapshot | DerivationExecutionCause::Provider)
+            | None => ExactCallTargetsStop::Unavailable,
+        }),
+        _ => None,
+    };
+    if lookup.cancelled {
+        return Some(ExactCallTargetsStop::Cancelled);
+    }
+    if lookup.budget_exhausted {
+        return Some(ExactCallTargetsStop::Budget);
+    }
+    if lookup.truncated
+        || lookup
+            .boundaries
+            .iter()
+            .any(|boundary| matches!(boundary, CallDispatchBoundaryKind::Truncated))
+    {
+        return Some(ExactCallTargetsStop::Truncated);
+    }
+    lookup.status.as_ref().and_then(status_stop).or_else(|| {
+        lookup
+            .boundaries
+            .iter()
+            .find_map(|boundary| match boundary {
+                CallDispatchBoundaryKind::Unresolved(status)
+                | CallDispatchBoundaryKind::UnresolvedWithTarget { status, .. } => {
+                    status_stop(status)
+                }
+                _ => None,
+            })
+    })
+}
+
+/// Resolve the exact target sets of several Rust calls of one source snapshot
+/// in one parse and one definition-resolution batch.
+///
+/// This is the declaration-only counterpart of semantic dispatch: it never
+/// acquires a callee artifact or lowers a callee body. A set is exhaustive
+/// only for a complete, unambiguous, untruncated, uncancelled resolution whose
+/// targets are all proven workspace declarations or exact external callees,
+/// and whose dispatch the resolver did not report as extensible. A name lookup
+/// alone never closes dynamic dispatch.
+pub fn exact_rust_call_targets_for_spans(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    file: &ProjectFile,
+    call_spans: &[Range],
+    exact_source: Arc<str>,
+    limits: CallRelationLimits,
+    cancellation: Option<&CancellationToken>,
+) -> Vec<ExactCallTargets> {
+    debug_assert_eq!(language_for_file(file), Language::Rust);
+    CallRelationService::dispatch_many_at_bounded(
+        analyzer,
+        token,
+        file,
+        call_spans,
+        exact_source,
+        limits,
+        cancellation,
+    )
+    .into_iter()
+    .map(|lookup| {
+        let stop = exact_call_targets_stop(&lookup);
+        let mut external = Vec::new();
+        // An exact external callee reports its own status (an import
+        // boundary); what closes the set is that every target and boundary
+        // below is named, not the status word.
+        let mut closed = lookup.status.is_some()
+            && stop.is_none()
+            && !lookup.cancelled
+            && !lookup.budget_exhausted
+            && !lookup.truncated
+            && !lookup.adjudicated_no_target
+            && !lookup.adjudicated_non_callable
+            && lookup.dispatch_extensibility != Some(DispatchExtensibility::Open)
+            && lookup.targets.iter().all(|target| {
+                target.proof == UsageProof::Proven
+                    && target.native_incomplete_source_reason.is_none()
+            });
+        for boundary in &lookup.boundaries {
+            match boundary {
+                CallDispatchBoundaryKind::External {
+                    callee_text: Some(target),
+                    external_callee_identity,
+                    ..
+                } => match rust_external_arm(
+                    &lookup,
+                    target,
+                    external_callee_identity.as_ref(),
+                    true,
+                ) {
+                    Some(arm) => external.push(arm.key),
+                    None => closed = false,
+                },
+                _ => closed = false,
+            }
+        }
+        external.sort();
+        external.dedup();
+        let mut unproven: Vec<_> = lookup
+            .targets
+            .iter()
+            .filter(|target| {
+                target.proof != UsageProof::Proven
+                    || target.native_incomplete_source_reason.is_some()
+            })
+            .map(|target| target.definition.clone())
+            .collect();
+        unproven.sort();
+        unproven.dedup();
+        let mut workspace: Vec<_> = lookup
+            .targets
+            .into_iter()
+            .map(|target| target.definition)
+            .collect();
+        workspace.sort();
+        workspace.dedup();
+        let exhaustive = closed && !(workspace.is_empty() && external.is_empty());
+        ExactCallTargets {
+            exhaustive,
+            unproven,
+            stop: (!exhaustive).then_some(stop).flatten(),
+            workspace,
+            external,
+        }
+    })
+    .collect()
+}
+
 #[doc(hidden)]
 pub fn project_modeled_call_target_lookup(
     analyzer: &dyn IAnalyzer,
@@ -624,6 +838,8 @@ pub fn project_modeled_call_target_lookup(
                 {
                     arms.push(ModeledCallTargetArm {
                         key: ModeledProcedureKey {
+                            ruby_is_static: None,
+                            ruby_workspace_source_path: None,
                             language: identity.language().config_label().to_owned(),
                             owner: identity.owner_fqn().to_owned(),
                             member: identity.member().to_owned(),
@@ -667,6 +883,8 @@ pub fn project_modeled_call_target_lookup(
                     (Some(proof), Some(has_receiver), Some((owner, member))) => {
                         arms.push(ModeledCallTargetArm {
                             key: ModeledProcedureKey {
+                                ruby_is_static: None,
+                                ruby_workspace_source_path: None,
                                 language: Language::Go.config_label().to_owned(),
                                 owner: owner.to_owned(),
                                 member: member.to_owned(),
@@ -687,46 +905,14 @@ pub fn project_modeled_call_target_lookup(
                 external_callee_identity,
                 ..
             } if language_for_file(&shape.outcome.file) == Language::Rust => {
-                let exact = external_shape_supported
-                    .then_some(lookup.exact_external_call.as_ref())
-                    .flatten()
-                    .filter(|proof| match proof.call_application() {
-                        CallApplicationKind::PackageFunction => {
-                            proof.canonical_callee() == target.as_ref()
-                        }
-                        CallApplicationKind::BoundReceiver => {
-                            external_callee_identity.as_ref().is_some_and(|identity| {
-                                proof.canonical_callee()
-                                    == format!("{}::{}", identity.owner_fqn(), identity.member())
-                            })
-                        }
-                        CallApplicationKind::ReceiverBindingUnknown
-                        | CallApplicationKind::ExtensionArgument
-                        | CallApplicationKind::Unknown => false,
-                    });
-                let has_receiver = exact.and_then(|proof| match proof.call_application() {
-                    CallApplicationKind::PackageFunction => Some(false),
-                    CallApplicationKind::BoundReceiver => Some(true),
-                    CallApplicationKind::ReceiverBindingUnknown
-                    | CallApplicationKind::ExtensionArgument
-                    | CallApplicationKind::Unknown => None,
-                });
-                match (exact, has_receiver, external_callee_identity.as_ref()) {
-                    (Some(proof), Some(has_receiver), Some(identity))
-                        if identity.language() == Language::Rust =>
-                    {
-                        arms.push(ModeledCallTargetArm {
-                            key: ModeledProcedureKey {
-                                language: Language::Rust.config_label().to_owned(),
-                                owner: identity.owner_fqn().to_owned(),
-                                member: identity.member().to_owned(),
-                                has_receiver,
-                                parameter_count: proof.parameter_count(),
-                            },
-                            origin: ModeledCallTargetOrigin::UnmaterializedExternal,
-                        });
-                    }
-                    _ => {
+                match rust_external_arm(
+                    &lookup,
+                    target,
+                    external_callee_identity.as_ref(),
+                    external_shape_supported,
+                ) {
+                    Some(arm) => arms.push(arm),
+                    None => {
                         residual = residual.saturating_add(1);
                         potentially_modeled_residual = true;
                     }
@@ -856,6 +1042,54 @@ pub fn project_modeled_call_target_lookup(
         },
         coverage,
     }
+}
+
+/// The modeled identity of a Rust external callee, when the resolver proved
+/// exactly which callable the boundary names: an exact call proof whose
+/// canonical callee matches the boundary, with the receiver shape and arity it
+/// established. A boundary without that proof stays an open residual.
+fn rust_external_arm(
+    lookup: &super::call_relations::CallDispatchLookup,
+    target: &str,
+    external_callee_identity: Option<&ResolverOwnedExternalCalleeIdentity>,
+    external_shape_supported: bool,
+) -> Option<ModeledCallTargetArm> {
+    let proof = external_shape_supported
+        .then_some(lookup.exact_external_call.as_ref())
+        .flatten()
+        .filter(|proof| match proof.call_application() {
+            CallApplicationKind::PackageFunction => proof.canonical_callee() == target,
+            CallApplicationKind::BoundReceiver => {
+                external_callee_identity.is_some_and(|identity| {
+                    proof.canonical_callee()
+                        == format!("{}::{}", identity.owner_fqn(), identity.member())
+                })
+            }
+            CallApplicationKind::ReceiverBindingUnknown
+            | CallApplicationKind::ExtensionArgument
+            | CallApplicationKind::Unknown => false,
+        })?;
+    let has_receiver = match proof.call_application() {
+        CallApplicationKind::PackageFunction => false,
+        CallApplicationKind::BoundReceiver => true,
+        CallApplicationKind::ReceiverBindingUnknown
+        | CallApplicationKind::ExtensionArgument
+        | CallApplicationKind::Unknown => return None,
+    };
+    let identity =
+        external_callee_identity.filter(|identity| identity.language() == Language::Rust)?;
+    Some(ModeledCallTargetArm {
+        key: ModeledProcedureKey {
+            ruby_is_static: None,
+            ruby_workspace_source_path: None,
+            language: Language::Rust.config_label().to_owned(),
+            owner: identity.owner_fqn().to_owned(),
+            member: identity.member().to_owned(),
+            has_receiver,
+            parameter_count: proof.parameter_count(),
+        },
+        origin: ModeledCallTargetOrigin::UnmaterializedExternal,
+    })
 }
 
 impl ModeledProcedureKey {
@@ -1880,6 +2114,8 @@ pub fn modeled_procedure_key(
         None => (module_level_owner(unit)?, unit.terminal_name().to_owned()),
     };
     Some(ModeledProcedureKey {
+        ruby_is_static: None,
+        ruby_workspace_source_path: None,
         language: language.to_owned(),
         owner,
         member,
@@ -1907,13 +2143,37 @@ pub fn modeled_procedure_key_for_unit(
     let entries = analyzer.signature_metadata(unit);
     let reports = callable_signature_reports("modeled-procedure-key", unit, &entries);
     let identity = agreed_callable_identity(&reports)?;
+    let language = crate::analyzer::common::language_for_file(unit.source()).config_label();
     let has_receiver = match identity.receiver_contract {
         ReceiverContract::Instance | ReceiverContract::Extension => true,
-        ReceiverContract::None | ReceiverContract::StaticOrCompanion => false,
+        ReceiverContract::StaticOrCompanion => language == "ruby",
+        ReceiverContract::None => false,
     };
     let parameter_count = u32::try_from(identity.parameter_count).ok()?;
-    let language = crate::analyzer::common::language_for_file(unit.source()).config_label();
-    modeled_procedure_key(language, unit, Some(has_receiver), Some(parameter_count))
+    let mut key = modeled_procedure_key(language, unit, Some(has_receiver), Some(parameter_count))?;
+    if language == "ruby" {
+        key.ruby_workspace_source_path = Some(
+            brokk_bifrost_core::path_utils::workspace_relative_slash_path(unit.source().rel_path()),
+        );
+    }
+    if language == "ruby"
+        && matches!(
+            identity.receiver_contract,
+            ReceiverContract::Instance | ReceiverContract::StaticOrCompanion
+        )
+    {
+        let mut segments = unit.fq_segment_texts();
+        segments.pop();
+        if !segments.is_empty() {
+            key.owner = segments.join("::");
+        }
+        let cancellation = crate::analyzer::i_analyzer::current_query_cancellation();
+        key.ruby_is_static =
+            crate::analyzer::languages::language_support(Language::Ruby).and_then(|support| {
+                support.workspace_member_dispatch_domain(analyzer, unit, cancellation.as_ref())
+            });
+    }
+    Some(key)
 }
 
 #[cfg(test)]
@@ -1926,6 +2186,43 @@ mod tests {
 
     #[cfg(test)]
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#16000: guarded paths crossed diverging calls and proved held values from unreachable uses"
+    )]
+    fn an_incomplete_call_resolution_stops_by_its_typed_cause() {
+        use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
+        let stop = |status, cause| {
+            exact_call_targets_stop(&super::super::call_relations::CallDispatchLookup {
+                status: Some(status),
+                incomplete_cause: cause,
+                ..Default::default()
+            })
+        };
+        let incomplete = DefinitionLookupStatus::Incomplete;
+        assert_eq!(
+            stop(incomplete, Some(Cause::Budget)),
+            Some(ExactCallTargetsStop::Budget)
+        );
+        assert_eq!(
+            stop(incomplete, Some(Cause::Cancelled)),
+            Some(ExactCallTargetsStop::Cancelled)
+        );
+        // Only genuinely unavailable input, or a deterministic gap, stays
+        // unavailable.
+        for cause in [Some(Cause::Provider), Some(Cause::Snapshot), None] {
+            assert_eq!(
+                stop(incomplete, cause),
+                Some(ExactCallTargetsStop::Unavailable)
+            );
+        }
+        assert_eq!(
+            stop(DefinitionLookupStatus::Unavailable, None),
+            Some(ExactCallTargetsStop::Unavailable)
+        );
+        assert_eq!(stop(DefinitionLookupStatus::Resolved, None), None);
+    }
 
     fn range() -> Range {
         Range {
@@ -2584,6 +2881,8 @@ pub mod go_extraction_support_5 {
             target_id: target.to_owned(),
             callee_declaration_id: Some(format!("decl:{target}")),
             key: Some(ModeledProcedureKey {
+                ruby_is_static: None,
+                ruby_workspace_source_path: None,
                 language: "java".to_owned(),
                 owner: "com.acme.AcmeHttpClient".to_owned(),
                 member: "send".to_owned(),

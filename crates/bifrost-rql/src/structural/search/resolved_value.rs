@@ -5,16 +5,186 @@ use super::*;
 use crate::analyzer::usages::call_binding::{CallBindingCoverage, CallBindingMapping};
 use crate::analyzer::usages::get_definition::{
     DefinitionLookupRequest, ResolvedValueIdentity, ResolvedValueIdentityKind,
+    ValueIdentityFileContext,
     resolve_value_identity_with_source_outcome as resolve_value_identity_with_source,
 };
-use crate::query::{CallIdentity, ResolvedCallIdentityKind, ResolvedValueFilter};
+use crate::query::{
+    CallIdentity, ResolvedCallIdentityKind, ResolvedValueAccess, ResolvedValueFilter,
+};
+use brokk_bifrost_analysis::analyzer::structural::syntax_access::{
+    AccessDisposition, syntax_access_disposition,
+};
 use brokk_bifrost_core::analyzer::tree_walk::expression_target_node;
 use tree_sitter::Node;
+
+#[cfg(test)]
+thread_local! {
+    static RESOLVED_VALUE_TREE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_tree_parse_count() {
+    RESOLVED_VALUE_TREE_PARSES.set(0);
+}
+#[cfg(test)]
+pub(super) fn tree_parse_count() -> usize {
+    RESOLVED_VALUE_TREE_PARSES.get()
+}
+
+pub(super) struct ValueIdentityStepContext<'a: 'token, 'token> {
+    analyzer: &'a dyn IAnalyzer,
+    token: crate::analyzer::QueryToken<'token>,
+    syntax: Option<(
+        ProjectFile,
+        crate::analyzer::semantic::ContentIdentity,
+        Option<tree_sitter::Tree>,
+    )>,
+    file_context: Option<(
+        ProjectFile,
+        crate::analyzer::semantic::ContentIdentity,
+        ValueIdentityFileContext<'a, 'token>,
+    )>,
+}
+
+impl<'a: 'token, 'token> ValueIdentityStepContext<'a, 'token> {
+    pub(super) fn new(
+        analyzer: &'a dyn IAnalyzer,
+        token: crate::analyzer::QueryToken<'token>,
+    ) -> Self {
+        Self {
+            analyzer,
+            token,
+            file_context: None,
+            syntax: None,
+        }
+    }
+    fn enter_file(
+        &mut self,
+        file: &ProjectFile,
+        content: crate::analyzer::semantic::ContentIdentity,
+    ) {
+        if self
+            .syntax
+            .as_ref()
+            .is_some_and(|(f, c, _)| f != file || *c != content)
+        {
+            self.syntax = None;
+        }
+        if self
+            .file_context
+            .as_ref()
+            .is_some_and(|(f, c, _)| f != file || *c != content)
+        {
+            self.file_context = None;
+        }
+    }
+    fn syntax_tree(
+        &mut self,
+        file: &ProjectFile,
+        content: crate::analyzer::semantic::ContentIdentity,
+        language: Language,
+        source: &str,
+    ) -> Option<tree_sitter::Tree> {
+        if !self
+            .syntax
+            .as_ref()
+            .is_some_and(|(f, c, _)| f == file && *c == content)
+        {
+            #[cfg(test)]
+            RESOLVED_VALUE_TREE_PARSES.with(|count| count.set(count.get() + 1));
+            let tree = parse_tree_for_language(file, language, source)
+                .filter(|tree| !tree.root_node().has_error());
+            self.syntax = Some((file.clone(), content, tree));
+        }
+        self.syntax
+            .as_ref()
+            .expect("syntax slot just installed")
+            .2
+            .clone()
+    }
+    fn resolve(
+        &mut self,
+        file: &ProjectFile,
+        content: crate::analyzer::semantic::ContentIdentity,
+        source: &str,
+        request: DefinitionLookupRequest,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Option<ResolvedValueIdentity>, DerivationExecutionCause> {
+        if !self
+            .file_context
+            .as_ref()
+            .is_some_and(|(cached_file, cached_content, _)| {
+                cached_file == file && *cached_content == content
+            })
+        {
+            self.file_context = None;
+            self.file_context = Some((
+                file.clone(),
+                content,
+                ValueIdentityFileContext::new(
+                    self.analyzer,
+                    self.token,
+                    file.clone(),
+                    Arc::from(source),
+                ),
+            ));
+        }
+        self.file_context
+            .as_mut()
+            .expect("context just installed")
+            .2
+            .resolve_outcome(request, cancellation)
+    }
+}
 
 enum FilterOutcome {
     Match,
     Different,
     Incomplete(Incompleteness, String),
+}
+
+enum AccessOutcome {
+    Compatible,
+    Incompatible,
+    Undecided,
+}
+
+fn classify_access(
+    filter: &ResolvedValueFilter,
+    language: Language,
+    node: Node<'_>,
+    source: &str,
+) -> AccessOutcome {
+    let Some(access @ (ResolvedValueAccess::Read | ResolvedValueAccess::Write)) = filter.access
+    else {
+        return AccessOutcome::Compatible;
+    };
+    match (access, syntax_access_disposition(language, node, source)) {
+        (ResolvedValueAccess::Read, AccessDisposition::Read | AccessDisposition::ReadWrite)
+        | (
+            ResolvedValueAccess::Write,
+            AccessDisposition::Write
+            | AccessDisposition::ReadWrite
+            | AccessDisposition::WriteReadUndecided,
+        ) => AccessOutcome::Compatible,
+        (ResolvedValueAccess::Read, AccessDisposition::Write | AccessDisposition::Neither)
+        | (ResolvedValueAccess::Write, AccessDisposition::Read | AccessDisposition::Neither) => {
+            AccessOutcome::Incompatible
+        }
+        _ => AccessOutcome::Undecided,
+    }
+}
+
+fn combine_access(access: AccessOutcome, identity: FilterOutcome) -> FilterOutcome {
+    match (access, identity) {
+        (AccessOutcome::Incompatible, _) => FilterOutcome::Different,
+        // One fixed reason per file keeps diagnostic deduplication constant-time.
+        (AccessOutcome::Undecided, FilterOutcome::Match) => FilterOutcome::Incomplete(
+            Incompleteness::Content,
+            "resolved-value access position is undecided".to_owned(),
+        ),
+        (_, outcome) => outcome,
+    }
 }
 
 pub(super) fn call_binding_expansions(
@@ -24,9 +194,18 @@ pub(super) fn call_binding_expansions(
     filter: &ResolvedValueFilter,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    failed_languages: &mut BTreeSet<Language>,
 ) -> Vec<PipelineExpansion> {
     let row = value.row();
-    let outcome = if row.argument_id.is_none()
+    let outcome = if matches!(
+        crate::analyzer::common::language_for_file(value.file()),
+        crate::analyzer::Language::JavaScript | crate::analyzer::Language::TypeScript
+    ) {
+        FilterOutcome::Incomplete(
+            Incompleteness::Content,
+            "JS/TS resolved-value call arguments are not supported".to_owned(),
+        )
+    } else if row.argument_id.is_none()
         || row.terminal
         || row.mapping != CallBindingMapping::Exact
         || value.site.report.coverage != CallBindingCoverage::Exhaustive
@@ -41,12 +220,16 @@ pub(super) fn call_binding_expansions(
                 analyzer,
                 environment_cache,
                 value.file(),
+                None,
+                None,
                 &source,
                 row.range.start_byte,
                 row.range.end_byte,
                 filter,
                 cancellation,
                 diagnostics,
+                failed_languages,
+                None,
             ),
             None => FilterOutcome::Incomplete(
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
@@ -66,14 +249,18 @@ pub(super) fn call_binding_expansions(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn structural_expansions(
     analyzer: &dyn IAnalyzer,
     environment_cache: &mut EnvironmentTraversalCache,
     seed: &Arc<SeedMatch>,
+    value_context: &mut ValueIdentityStepContext<'_, '_>,
     filter: &ResolvedValueFilter,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    failed_languages: &mut BTreeSet<Language>,
 ) -> Vec<PipelineExpansion> {
+    value_context.enter_file(&seed.file, seed.facts.source_identity());
     let fact = seed.facts.node(seed.fact_match.node);
     if fact.kind == crate::analyzer::structural::NormalizedKind::Decorator
         && matches!(
@@ -85,16 +272,21 @@ pub(super) fn structural_expansions(
             analyzer,
             environment_cache,
             seed,
+            value_context,
             filter,
             cancellation,
             diagnostics,
+            failed_languages,
         );
     }
 
     let source = seed.facts.source();
     if !matches!(
         seed.language,
-        crate::analyzer::Language::Python | crate::analyzer::Language::CSharp
+        crate::analyzer::Language::Python
+            | crate::analyzer::Language::CSharp
+            | crate::analyzer::Language::JavaScript
+            | crate::analyzer::Language::TypeScript
     ) {
         record_incomplete(
             diagnostics,
@@ -105,16 +297,39 @@ pub(super) fn structural_expansions(
         return Vec::new();
     }
 
+    let js_ts_syntax = if seed.language == crate::analyzer::Language::TypeScript {
+        environment_cache.js_ts_resolved_value_syntax(
+            analyzer,
+            &seed.file,
+            seed.facts.source_identity(),
+            source,
+        )
+    } else {
+        None
+    };
+    let prepared_tree = matches!(seed.language, Language::Python | Language::CSharp).then(|| {
+        value_context.syntax_tree(
+            &seed.file,
+            seed.facts.source_identity(),
+            seed.language,
+            source,
+        )
+    });
     let outcome = expression_filter_outcome(
         analyzer,
         environment_cache,
         &seed.file,
+        js_ts_syntax,
+        prepared_tree,
         source,
         fact.range.start_byte,
         fact.range.end_byte,
         filter,
         cancellation,
         diagnostics,
+        failed_languages,
+        (seed.language == Language::TypeScript)
+            .then_some((value_context, seed.facts.source_identity())),
     );
     match outcome {
         FilterOutcome::Match => vec![pipeline_expansion(PipelineValue::StructuralMatch(
@@ -128,13 +343,16 @@ pub(super) fn structural_expansions(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decorator_expansions(
     analyzer: &dyn IAnalyzer,
     environment_cache: &mut EnvironmentTraversalCache,
     seed: &Arc<SeedMatch>,
+    value_context: &mut ValueIdentityStepContext<'_, '_>,
     filter: &ResolvedValueFilter,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    failed_languages: &mut BTreeSet<Language>,
 ) -> Vec<PipelineExpansion> {
     let fact = seed.facts.node(seed.fact_match.node);
     if fact.kind != crate::analyzer::structural::NormalizedKind::Decorator {
@@ -147,9 +365,12 @@ pub(super) fn decorator_expansions(
         return Vec::new();
     }
     let source = seed.facts.source();
-    let Some(tree) = parse_tree_for_language(&seed.file, seed.language, source)
-        .filter(|tree| !tree.root_node().has_error())
-    else {
+    let Some(tree) = value_context.syntax_tree(
+        &seed.file,
+        seed.facts.source_identity(),
+        seed.language,
+        source,
+    ) else {
         record_incomplete(
             diagnostics,
             Incompleteness::Operational(DerivationExecutionCause::Provider),
@@ -196,30 +417,33 @@ pub(super) fn decorator_expansions(
             );
             return Vec::new();
         };
-        let identity = match resolve_csharp_type_name(
+        let access = classify_access(filter, seed.language, terminal_name, source);
+        if matches!(access, AccessOutcome::Incompatible) {
+            return Vec::new();
+        }
+        let outcome = match resolve_csharp_type_name(
             analyzer,
             &seed.file,
             source,
             terminal_name,
             cancellation,
         ) {
-            Ok(identity) => identity,
-            Err(incompleteness) => {
-                record_incomplete(
-                    diagnostics,
-                    incompleteness,
-                    &seed.file,
-                    "C# attribute resolver could not prove one exact declaration identity"
-                        .to_owned(),
-                );
-                return Vec::new();
-            }
+            Ok(identity) if filter_matches(&identity, &filter.resolves_to) => FilterOutcome::Match,
+            Ok(_) => FilterOutcome::Different,
+            Err(incompleteness) => FilterOutcome::Incomplete(
+                incompleteness,
+                "C# attribute resolver could not prove one exact declaration identity".to_owned(),
+            ),
         };
-        return match filter_matches(&identity, &filter.resolves_to) {
-            true => vec![pipeline_expansion(PipelineValue::StructuralMatch(
+        return match combine_access(access, outcome) {
+            FilterOutcome::Match => vec![pipeline_expansion(PipelineValue::StructuralMatch(
                 Arc::clone(seed),
             ))],
-            false => Vec::new(),
+            FilterOutcome::Different => Vec::new(),
+            FilterOutcome::Incomplete(incompleteness, reason) => {
+                record_incomplete(diagnostics, incompleteness, &seed.file, reason);
+                Vec::new()
+            }
         };
     }
 
@@ -246,12 +470,16 @@ pub(super) fn decorator_expansions(
         analyzer,
         environment_cache,
         &seed.file,
+        None,
+        Some(Some(tree.clone())),
         source,
         expression.start_byte(),
         expression.end_byte(),
         filter,
         cancellation,
         diagnostics,
+        failed_languages,
+        None,
     );
     match outcome {
         FilterOutcome::Match => vec![pipeline_expansion(PipelineValue::StructuralMatch(
@@ -270,23 +498,93 @@ fn expression_filter_outcome(
     analyzer: &dyn IAnalyzer,
     environment_cache: &mut EnvironmentTraversalCache,
     file: &ProjectFile,
+    js_ts_syntax: Option<(
+        tree_sitter::Tree,
+        Arc<brokk_bifrost_js_ts::syntax::JsTsImportBinder>,
+    )>,
+    prepared_tree: Option<Option<tree_sitter::Tree>>,
     source: &str,
     start_byte: usize,
     end_byte: usize,
     filter: &ResolvedValueFilter,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    failed_languages: &mut BTreeSet<Language>,
+    value_context: Option<(
+        &mut ValueIdentityStepContext<'_, '_>,
+        crate::analyzer::semantic::ContentIdentity,
+    )>,
 ) -> FilterOutcome {
-    let Some(tree) = parse_tree_for_language(
+    let (request, access) = match prepare_value_request(
+        analyzer,
+        environment_cache,
         file,
-        crate::analyzer::common::language_for_file(file),
+        js_ts_syntax,
+        prepared_tree,
         source,
+        start_byte,
+        end_byte,
+        filter,
+        cancellation,
+        diagnostics,
+    ) {
+        Ok(prepared) => prepared,
+        Err(outcome) => return outcome,
+    };
+    let identity = if let Some((context, content)) = value_context {
+        context.resolve(file, content, source, request, cancellation)
+    } else {
+        resolve_value_identity_with_source(
+            analyzer,
+            request,
+            file.clone(),
+            Arc::from(source),
+            cancellation,
+        )
+    };
+    combine_access(
+        access,
+        finish_value_outcome(identity, file, filter, failed_languages),
     )
-    .filter(|tree| !tree.root_node().has_error()) else {
-        return FilterOutcome::Incomplete(
-            Incompleteness::Operational(DerivationExecutionCause::Provider),
-            "expression syntax is unavailable".to_owned(),
-        );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_value_request(
+    analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
+    file: &ProjectFile,
+    js_ts_syntax: Option<(
+        tree_sitter::Tree,
+        Arc<brokk_bifrost_js_ts::syntax::JsTsImportBinder>,
+    )>,
+    prepared_tree: Option<Option<tree_sitter::Tree>>,
+    source: &str,
+    start_byte: usize,
+    end_byte: usize,
+    filter: &ResolvedValueFilter,
+    cancellation: Option<&CancellationToken>,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+) -> Result<(DefinitionLookupRequest, AccessOutcome), FilterOutcome> {
+    let language = crate::analyzer::common::language_for_file(file);
+    let (tree, js_imports) = if language == crate::analyzer::Language::TypeScript {
+        let Some((tree, imports)) = js_ts_syntax else {
+            return Err(FilterOutcome::Incomplete(
+                Incompleteness::Operational(DerivationExecutionCause::Provider),
+                "expression syntax is unavailable".to_owned(),
+            ));
+        };
+        (tree, Some(imports))
+    } else {
+        let Some(tree) = prepared_tree.unwrap_or_else(|| {
+            parse_tree_for_language(file, language, source)
+                .filter(|tree| !tree.root_node().has_error())
+        }) else {
+            return Err(FilterOutcome::Incomplete(
+                Incompleteness::Operational(DerivationExecutionCause::Provider),
+                "expression syntax is unavailable".to_owned(),
+            ));
+        };
+        (tree, None)
     };
     let accepted_kinds = match crate::analyzer::common::language_for_file(file) {
         crate::analyzer::Language::Python => &[
@@ -315,15 +613,50 @@ fn expression_filter_outcome(
             "character_literal",
             "typeof_expression",
         ][..],
+        crate::analyzer::Language::JavaScript | crate::analyzer::Language::TypeScript => {
+            &["member_expression"][..]
+        }
         _ => &[][..],
     };
-    let Some(mut expression) = exact_node(tree.root_node(), start_byte, end_byte, accepted_kinds)
-    else {
-        return FilterOutcome::Incomplete(
+    let Some(selected) = exact_node(tree.root_node(), start_byte, end_byte, accepted_kinds) else {
+        return Err(FilterOutcome::Incomplete(
             Incompleteness::Content,
             "selected expression range has no unique structured value node".to_owned(),
-        );
+        ));
     };
+    let access = classify_access(filter, language, selected, source);
+    if matches!(access, AccessOutcome::Incompatible) {
+        return Err(FilterOutcome::Different);
+    }
+    let mut expression = selected;
+    if matches!(
+        crate::analyzer::common::language_for_file(file),
+        crate::analyzer::Language::JavaScript | crate::analyzer::Language::TypeScript
+    ) {
+        // The shared syntax proof guarantees definition lookup takes the npm
+        // proof-only path; generic definition fallback must not supply identity.
+        let root = tree.root_node();
+        let Some(imports) = js_imports.as_ref() else {
+            return Err(FilterOutcome::Incomplete(
+                Incompleteness::Content,
+                "JS/TS field is unsupported".to_owned(),
+            ));
+        };
+        let lexical = imports
+            .lexical_bindings()
+            .expect("source binder carries its lexical index");
+        if crate::analyzer::common::language_for_file(file) != crate::analyzer::Language::TypeScript
+            || brokk_bifrost_js_ts::ts_owners::ts_imported_parameter_field(
+                root, source, expression, imports, lexical,
+            )
+            .is_none()
+        {
+            return Err(FilterOutcome::Incomplete(
+                Incompleteness::Content,
+                "JS/TS field is not a proven npm-model parameter read".to_owned(),
+            ));
+        }
+    }
     while matches!(
         expression.kind(),
         "keyword_argument" | "parenthesized_expression"
@@ -334,10 +667,10 @@ fn expression_filter_outcome(
             expression.named_child(0)
         };
         let Some(child) = child else {
-            return FilterOutcome::Incomplete(
+            return Err(FilterOutcome::Incomplete(
                 Incompleteness::Content,
                 "value wrapper has no expression child".to_owned(),
-            );
+            ));
         };
         expression = child;
     }
@@ -354,27 +687,26 @@ fn expression_filter_outcome(
             | "dictionary"
             | "set"
     ) {
-        return FilterOutcome::Different;
+        return Err(FilterOutcome::Different);
     }
     if let Some(operand) = csharp_type_literal_operand(expression, source) {
         let Some(terminal_name) =
             csharp_type_name_terminal_node(operand).filter(|name| name.kind() == "identifier")
         else {
-            return FilterOutcome::Incomplete(
+            return Err(FilterOutcome::Incomplete(
                 Incompleteness::Content,
                 format!("typeof operand {} has no declaration name", operand.kind()),
-            );
+            ));
         };
-        return match resolve_csharp_type_name(analyzer, file, source, terminal_name, cancellation)
-        {
+        let identity = match resolve_csharp_type_name(analyzer, file, source, terminal_name, cancellation) {
             Ok(identity) if filter_matches(&identity, &filter.resolves_to) => FilterOutcome::Match,
             Ok(_) => FilterOutcome::Different,
             Err(incompleteness) => FilterOutcome::Incomplete(
                 incompleteness,
-                "C# type resolver could not prove one exact declaration identity for a typeof operand"
-                    .to_owned(),
+                "C# type resolver could not prove one exact declaration identity for a typeof operand".to_owned(),
             ),
         };
+        return Err(combine_access(access, identity));
     }
     if !matches!(
         expression.kind(),
@@ -382,16 +714,17 @@ fn expression_filter_outcome(
             | "attribute"
             | "identifier"
             | "member_access_expression"
+            | "member_expression"
             | "conditional_access_expression"
             | "element_access_expression"
     ) {
-        return FilterOutcome::Incomplete(
+        return Err(FilterOutcome::Incomplete(
             Incompleteness::Content,
             format!(
                 "{} expressions do not have a direct declaration identity",
                 expression.kind()
             ),
-        );
+        ));
     }
 
     if crate::analyzer::common::language_for_file(file) == crate::analyzer::Language::CSharp
@@ -399,15 +732,15 @@ fn expression_filter_outcome(
         && let Some(actual_member) = csharp_member_access_name(expression, source)
         && actual_member != expected_member
     {
-        return FilterOutcome::Different;
+        return Err(FilterOutcome::Different);
     }
 
     let reference_expression = if expression.kind() == "call" {
         let Some(function) = expression.child_by_field_name("function") else {
-            return FilterOutcome::Incomplete(
+            return Err(FilterOutcome::Incomplete(
                 Incompleteness::Content,
                 "constructor call has no function expression".to_owned(),
-            );
+            ));
         };
         function
     } else {
@@ -426,7 +759,7 @@ fn expression_filter_outcome(
             diagnostics,
         ) {
             Ok(Some(identity)) => {
-                return if filter_matches(
+                let outcome = if filter_matches(
                     &ResolvedValueIdentity {
                         kind: ResolvedValueIdentityKind::ActiveSemanticModel,
                         identity,
@@ -438,12 +771,16 @@ fn expression_filter_outcome(
                 } else {
                     FilterOutcome::Different
                 };
+                return Err(combine_access(access, outcome));
             }
             Err(reason) => {
-                return FilterOutcome::Incomplete(
-                    Incompleteness::Operational(DerivationExecutionCause::Provider),
-                    reason,
-                );
+                return Err(combine_access(
+                    access,
+                    FilterOutcome::Incomplete(
+                        Incompleteness::Operational(DerivationExecutionCause::Provider),
+                        reason,
+                    ),
+                ));
             }
             Ok(None) => {}
         }
@@ -473,15 +810,21 @@ fn expression_filter_outcome(
         start_byte: Some(focus_start_byte),
         end_byte: Some(focus_end_byte),
     };
-    let identity = match resolve_value_identity_with_source(
-        analyzer,
-        request,
-        file.clone(),
-        Arc::<str>::from(source),
-        cancellation,
-    ) {
+    Ok((request, access))
+}
+
+fn finish_value_outcome(
+    identity_result: Result<Option<ResolvedValueIdentity>, DerivationExecutionCause>,
+    file: &ProjectFile,
+    filter: &ResolvedValueFilter,
+    failed_languages: &mut BTreeSet<Language>,
+) -> FilterOutcome {
+    let identity = match identity_result {
         Ok(Some(identity)) => identity,
         result => {
+            if matches!(&result, Ok(None) | Err(DerivationExecutionCause::Provider)) {
+                failed_languages.insert(crate::analyzer::common::language_for_file(file));
+            }
             let incompleteness = match result {
                 Ok(None) => Incompleteness::Content,
                 Err(cause) => Incompleteness::Operational(cause),
@@ -493,10 +836,72 @@ fn expression_filter_outcome(
             );
         }
     };
+    if matches!(
+        crate::analyzer::common::language_for_file(file),
+        crate::analyzer::Language::JavaScript | crate::analyzer::Language::TypeScript
+    ) && identity.kind != ResolvedValueIdentityKind::ActiveSemanticModel
+    {
+        return FilterOutcome::Incomplete(
+            Incompleteness::Content,
+            "JS/TS field did not resolve to a modeled declaration".to_owned(),
+        );
+    }
     if filter_matches(&identity, &filter.resolves_to) {
         FilterOutcome::Match
     } else {
         FilterOutcome::Different
+    }
+}
+
+pub(super) fn record_model_type_id_conflict(
+    analyzer: &dyn IAnalyzer,
+    language: Language,
+    filter: &ResolvedValueFilter,
+    cancellation: Option<&CancellationToken>,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+) {
+    use crate::analyzer::semantic_model::{ModelTypeOwnerAnswer, TypeRef, model_type_id_conflict};
+    let CallIdentity::Qualified { value, .. } = &filter.resolves_to else {
+        return;
+    };
+    let Some((owner, _)) = qualified_owner_member(&filter.resolves_to) else {
+        return;
+    };
+    let (Some(active), Some(overlay)) = (
+        analyzer.active_semantic_models(),
+        analyzer.semantic_model_overlay_read().published(),
+    ) else {
+        return;
+    };
+    let default_cancellation = CancellationToken::new();
+    let nominal = TypeRef::Named {
+        name: owner.to_owned(),
+        arguments: Vec::new(),
+        nullable: false,
+    };
+    let Ok(ModelTypeOwnerAnswer::Ambiguous(owners)) = overlay.model_type_owner(
+        language.config_label(),
+        &nominal,
+        &active.model_provider_selection(),
+        cancellation.unwrap_or(&default_cancellation),
+    ) else {
+        return;
+    };
+    if let Ok(Some(detail)) = model_type_id_conflict(
+        &overlay,
+        language.config_label(),
+        owner,
+        &active.model_provider_selection(),
+        &owners,
+        cancellation.unwrap_or(&default_cancellation),
+    ) {
+        diagnostics.push(super::incomplete_diagnostic(
+            CodeQueryDiagnosticCode::ModelTypeIdConflict,
+            Incompleteness::Content,
+            "workspace",
+            brokk_bifrost_core::bounded_prose!("resolves-to target {value}: {detail}; no exact identity can be proven for its members"),
+            Vec::new(),
+        ));
     }
 }
 
@@ -524,10 +929,15 @@ fn filter_matches(identity: &ResolvedValueIdentity, expected: &CallIdentity) -> 
 }
 
 fn expected_member_name(identity: &CallIdentity) -> Option<&str> {
+    qualified_owner_member(identity).map(|(_, member)| member)
+}
+
+fn qualified_owner_member(identity: &CallIdentity) -> Option<(&str, &str)> {
     let CallIdentity::Qualified { value, .. } = identity else {
         return None;
     };
-    value.rsplit_once('.').map(|(_, member)| member)
+    let (owner, member) = value.rsplit_once('.')?;
+    (!owner.is_empty() && !member.is_empty()).then_some((owner, member))
 }
 
 fn csharp_member_access_name<'source>(
@@ -544,15 +954,19 @@ fn csharp_member_access_name<'source>(
     member.utf8_text(source.as_bytes()).ok()
 }
 
+// Every named node with this exact range lies on the covering node's ancestor chain.
 fn exact_node<'tree>(
     root: Node<'tree>,
     start_byte: usize,
     end_byte: usize,
     accepted_kinds: &[&str],
 ) -> Option<Node<'tree>> {
-    let mut stack = vec![root];
+    if start_byte >= end_byte {
+        return None;
+    }
+    let mut node = root.named_descendant_for_byte_range(start_byte, end_byte - 1)?;
     let mut selected = None;
-    while let Some(node) = stack.pop() {
+    loop {
         if node.start_byte() == start_byte
             && node.end_byte() == end_byte
             && accepted_kinds.contains(&node.kind())
@@ -562,8 +976,13 @@ fn exact_node<'tree>(
             }
             selected = Some(node);
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
+        let Some(parent) = node.parent() else {
+            break;
+        };
+        if parent.start_byte() < start_byte || parent.end_byte() > end_byte {
+            break;
+        }
+        node = parent;
     }
     selected
 }
@@ -571,6 +990,7 @@ fn exact_node<'tree>(
 fn definition_focus_range(node: Node<'_>) -> Option<(usize, usize)> {
     let mut focus = match node.kind() {
         "member_access_expression" => node.child_by_field_name("name")?,
+        "member_expression" => node.child_by_field_name("property")?,
         "conditional_access_expression" => node
             .named_children(&mut node.walk())
             .find_map(|child| child.child_by_field_name("name"))?,
@@ -655,12 +1075,26 @@ fn record_incomplete(
     file: &ProjectFile,
     reason: String,
 ) {
+    record_incomplete_code(
+        diagnostics,
+        incompleteness,
+        file,
+        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+        reason,
+    );
+}
+
+fn record_incomplete_code(
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    incompleteness: Incompleteness,
+    file: &ProjectFile,
+    code: CodeQueryDiagnosticCode,
+    reason: String,
+) {
     let language = crate::analyzer::common::language_for_file(file).config_label();
-    let message = format!("resolved_value: {reason}");
+    let message = brokk_bifrost_core::bounded_prose!("resolved_value: {reason}");
     if let Some(diagnostic) = diagnostics.iter_mut().find(|diagnostic| {
-        diagnostic.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial
-            && diagnostic.language == language
-            && diagnostic.message == message
+        diagnostic.code == code && diagnostic.language == language && diagnostic.message == message
     }) {
         diagnostic.incompleteness = diagnostic.incompleteness.combine(incompleteness);
         return;
@@ -670,12 +1104,13 @@ fn record_incomplete(
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness,
         related: Vec::new(),
         source: None,
-        code: CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+        code,
         impact: CodeQueryDiagnosticImpact::Incomplete,
         branch: Vec::new(),
         language,
@@ -687,4 +1122,23 @@ fn record_incomplete(
         no_rows_reason: None,
         cause_codes: Vec::new(),
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolved_value_exact_range_rejects_ambiguous_ancestors() {
+        let root = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(root.path().to_path_buf(), "app.py");
+        let tree = parse_tree_for_language(&file, Language::Python, "x").unwrap();
+        let root = tree.root_node();
+        assert!(exact_node(root, 0, 1, &["identifier", "expression_statement"]).is_none());
+        assert_eq!(
+            exact_node(root, 0, 1, &["identifier"]).unwrap().kind(),
+            "identifier"
+        );
+        assert!(exact_node(root, 0, 0, &["identifier"]).is_none());
+    }
 }

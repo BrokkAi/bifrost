@@ -16,7 +16,7 @@
 
 use crate::analyzer::go::package_identity::GoOverlayPackages;
 
-use brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryEvidence;
+use brokk_bifrost_analysis::analyzer::semantic_model::DependencyBoundaryEvidence;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
 
@@ -32,9 +32,9 @@ use brokk_bifrost_core::analyzer::model::ProjectFile;
 
 use brokk_bifrost_core::analyzer::model::SemanticDiagnosticIncompleteReason;
 
-use brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion;
 use brokk_bifrost_core::analyzer::model::SemanticDiagnosticDomain;
 use brokk_bifrost_core::analyzer::model::SemanticDiagnosticReport;
+use brokk_bifrost_resolution::resolution::ResolutionCompletion;
 
 use crate::analyzer::go::native_points::{GoNativePointRequest, GoNativePointRequestOpen};
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
@@ -173,8 +173,13 @@ pub(crate) fn collect_go_semantic_diagnostics(
             analyzer,
             Language::None,
         );
-    let mut report = brokk_bifrost_go::diagnostics::collect_go_semantic_diagnostics(
-        &bindings, &support, &external, file, source,
+    let mut report = brokk_bifrost_go::diagnostics::collect_go_semantic_diagnostics_in_project(
+        go.inner.project(),
+        &bindings,
+        &support,
+        &external,
+        file,
+        source,
     );
     report.degrade_absences(|domain| {
         incomplete
@@ -211,7 +216,7 @@ pub(crate) fn collect_go_semantic_diagnostics(
 /// The retained external Go state one diagnostic request may read.
 struct AnalyzerGoExternalEvidence {
     overlay: Option<Arc<SemanticModelOverlay>>,
-    discovery: Option<Arc<DependencyDiscoveryEvidence>>,
+    discovery: Option<DependencyBoundaryEvidence>,
 }
 
 impl AnalyzerGoExternalEvidence {
@@ -279,7 +284,11 @@ mod tests {
 
         fn report_for(&self, rel_path: &str) -> SemanticDiagnosticReport {
             let file = self.file(rel_path);
-            let source = file.read_to_string().expect("read source");
+            let source = String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path())
+                    .expect("read source"),
+            )
+            .expect("utf8 source");
             self.analyzer.semantic_diagnostics(&file, &source)
         }
 
@@ -317,6 +326,7 @@ mod tests {
         }
         let project = TestProject::new(root.clone(), Language::Go);
         let analyzer = GoAnalyzer::from_project(project);
+        super::super::prepare_go_for_test(&analyzer);
         Fixture {
             _temp: temp,
             analyzer,
@@ -410,6 +420,7 @@ func Run(values []int) {
             .file("main.go", source)
             .build();
         let analyzer = GoAnalyzer::from_project(project.project().clone());
+        super::super::prepare_go_for_test(&analyzer);
         let report = analyzer.semantic_diagnostics(&project.file("main.go"), source);
         assert_eq!(
             report.status(),
@@ -544,14 +555,11 @@ func Run() {
     }
 
     #[test]
-    #[hardwon("94224b15a07d: Go diagnostics read stale package identity after an overlay edit")]
-    fn go_semantic_diagnostics_read_canonical_overlay_package_clauses() {
+    #[hardwon(
+        "94224b15a07d: Go diagnostics read stale package identity after an edited package clause"
+    )]
+    fn go_semantic_diagnostics_read_canonical_edited_package_clauses() {
         use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
-
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-
-        use brokk_bifrost_core::analyzer::project::Project;
-        use std::sync::Arc;
 
         let source = "package main\nimport \"example.com/app/postgres\"\nfunc Run() { fresh.Present(); fresh.Missing() }\n";
         let project = crate::inline_project::InlineTestProject::with_language(Language::Go)
@@ -559,12 +567,12 @@ func Run() {
             .file("postgres/postgres.go", "package old\nfunc Present() {}\n")
             .file("main.go", source)
             .build();
-        let overlay = Arc::new(OverlayProject::new(project.project_dyn()));
-        assert!(overlay.set(
-            project.file("postgres/postgres.go").abs_path(),
-            "package fresh /* canonical clause */\nfunc Present() {}\n".to_owned(),
-        ));
-        let analyzer = GoAnalyzer::new(overlay as Arc<dyn Project>);
+        project
+            .file("postgres/postgres.go")
+            .write("package fresh /* canonical clause */\nfunc Present() {}\n")
+            .unwrap();
+        let analyzer = GoAnalyzer::new(project.certified_project_dyn());
+        super::super::prepare_go_for_test(&analyzer);
         let report = analyzer.semantic_diagnostics(&project.file("main.go"), source);
         assert_eq!(report.diagnostics().len(), 1, "{report:#?}");
         assert_eq!(report.diagnostics()[0].kind, GO_UNRECOGNIZED_PACKAGE_MEMBER);
@@ -614,12 +622,12 @@ func Run() {
 
         // A test provider's opaque GoTool path is not the canonical FQN
         // prefix. Exercise real selected publication and diagnostic lookup.
-        use brokk_bifrost_analysis::analyzer::store::go_package_context::{
-            GoContextPublicationOutcome, GoInputObservationOutcome, profile_digest,
-        };
         use brokk_bifrost_core::cancellation::CancellationToken;
         use brokk_bifrost_go::package_discovery::{
             GoDiscoveryDomain, GoPackageDiscovery, host_build_configuration,
+        };
+        use brokk_bifrost_store::analyzer::store::go_package_context::{
+            GoContextPublicationOutcome, GoInputObservationOutcome, profile_digest,
         };
         use serde_json::json;
 
@@ -627,9 +635,10 @@ func Run() {
         let snapshot = analyzer.selected_snapshot_for_test().unwrap();
         let store = analyzer.inner.analyzer_store();
         let cancellation = CancellationToken::new();
-        let GoInputObservationOutcome::Ready(observation) = store
-            .observe_go_context_inputs(&snapshot, analyzer.inner.project(), &cancellation)
-            .unwrap()
+        let GoInputObservationOutcome::Ready(observation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .observe_go_context_inputs(&snapshot, analyzer.inner.project(), &cancellation)
+                .unwrap()
         else {
             panic!("fixture inputs must be selected")
         };
@@ -675,7 +684,12 @@ func Run() {
         else {
             panic!("test-variant publication must succeed")
         };
-        assert!(analyzer.activate_native_context_profile(&snapshot, profile));
+        assert!(
+            analyzer
+                .activate_native_context_profile(&snapshot, profile)
+                .unwrap()
+        );
+        super::super::prepare_go_for_test(analyzer);
         let diagnostics = fixture.diagnostics_for("external_test.go");
         assert_single_unknown_package_member(&diagnostics);
         assert_eq!(

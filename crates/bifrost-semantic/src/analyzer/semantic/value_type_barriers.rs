@@ -33,8 +33,16 @@ pub enum ValueTypeBarrierReason {
     IncompleteType,
     IncompleteEnumSurface,
     UnavailableObservation,
-    BudgetExceeded,
+    OperationalStop {
+        cause: brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause,
+    },
     Cancelled,
+}
+
+impl ValueTypeBarrierReason {
+    pub fn is_operational(self) -> bool {
+        matches!(self, Self::OperationalStop { .. } | Self::Cancelled)
+    }
 }
 
 /// The resolved shape of a carrier, before any nominal immutability question.
@@ -167,7 +175,7 @@ pub trait ValueTypeBarrierContext {
     /// mutability. Default is `Unknown` (fail closed).
     fn guard_type_ref_interior_mutability(
         &self,
-        _ty: &crate::analyzer::semantic_model::TypeRef,
+        _ty: &brokk_bifrost_semantic_api::analyzer::semantic_model::TypeRef,
         _request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
     ) -> crate::analyzer::semantic::partial_flow::guard_bindings::GuardInteriorMutability {
         crate::analyzer::semantic::partial_flow::guard_bindings::GuardInteriorMutability::Unknown
@@ -177,7 +185,7 @@ pub trait ValueTypeBarrierContext {
     /// Default is `Unknown` (fail closed).
     fn guard_type_ref_storage_exclusivity(
         &self,
-        _ty: &crate::analyzer::semantic_model::TypeRef,
+        _ty: &brokk_bifrost_semantic_api::analyzer::semantic_model::TypeRef,
         _request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
     ) -> crate::analyzer::semantic::partial_flow::guard_bindings::GuardStorageExclusivity {
         crate::analyzer::semantic::partial_flow::guard_bindings::GuardStorageExclusivity::Unknown
@@ -221,40 +229,20 @@ impl ValueTypeBarrierFilter for StrictValueTypeBarriers {
 }
 
 /// Check source identity before using syntax to prove a semantic observation.
-/// Both disk content and overlay snapshot belong to the selected artifact.
+/// The selected artifact's exact source content must match the prepared tree.
 pub fn value_type_barrier_source_matches(
     observation: &BarrierObservation,
     prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
 ) -> bool {
-    use crate::analyzer::semantic::{
-        ContentIdentity, OverlaySnapshotId, SourceRevision, StableDigest,
-    };
-    use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSourceOrigin;
+    use crate::analyzer::semantic::{ContentIdentity, SourceRevision, StableDigest};
     let content = ContentIdentity::from_source_digest(
         StableDigest::from_array(prepared.source_sha256()),
         prepared.dialect().language(),
         prepared.parse_variant(),
     );
-    match (
-        observation.point().procedure().artifact().key().revision(),
-        prepared.origin(),
-    ) {
-        (SourceRevision::Disk { content: expected }, PreparedSourceOrigin::Disk) => {
-            content == expected
-        }
-        (
-            SourceRevision::Overlay {
-                content: expected,
-                snapshot,
-            },
-            PreparedSourceOrigin::Overlay,
-        ) => {
-            content == expected
-                && prepared.overlay_revision().is_some_and(|revision| {
-                    OverlaySnapshotId::hash_bytes(revision.get().to_le_bytes()) == snapshot
-                })
-        }
-        _ => false,
+    match observation.point().procedure().artifact().key().revision() {
+        SourceRevision::Disk { content: expected } => content == expected,
+        SourceRevision::Overlay { .. } => false,
     }
 }
 

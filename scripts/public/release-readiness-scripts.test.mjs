@@ -114,6 +114,14 @@ test("the release crate inventory matches the workspace members plus the facade"
   const expected = [...published.map((member) => `brokk-${member}`), "brokk-bifrost"];
   assert.deepEqual([...crates].sort(), expected.sort());
   assert.equal(crates.at(-1), "brokk-bifrost", "the facade must be packaged last");
+  const storeApi = crates.indexOf("brokk-bifrost-store-api");
+  assert.ok(crates.indexOf("brokk-bifrost-semantic-api") < storeApi);
+  assert.ok(storeApi < crates.indexOf("brokk-bifrost-semantic"));
+  const resolutionApi = crates.indexOf("brokk-bifrost-resolution-api");
+  assert.ok(storeApi < resolutionApi);
+  assert.deepEqual(crates.slice(resolutionApi, resolutionApi + 2), [
+    "brokk-bifrost-resolution-api", "brokk-bifrost-resolution",
+  ]);
 });
 
 test("the facade excludes readiness artifacts and the packager enforces crates.io's size cap", () => {

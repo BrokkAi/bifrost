@@ -46,7 +46,8 @@ use brokk_bifrost_core::hash::HashMap;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_csharp::graph::extractor::{
-    BatchScanState, PreparedCSharpFile, prepare_file, scan_prepared_file, scan_prepared_file_batch,
+    BatchScanState, ExtensionInventory, PrepareCSharpFile, PreparedCSharpFile, prepare_file,
+    scan_prepared_file, scan_prepared_file_batch,
 };
 use brokk_bifrost_csharp::graph::resolver::TargetSpec;
 use std::sync::Arc;
@@ -68,9 +69,11 @@ pub struct CSharpAuthoritativeUsageBatch<'a> {
     analyzer: &'a dyn IAnalyzer,
     resolver: CSharpQueryResolver<'a>,
     prepared_files: HashMap<ProjectFile, Arc<PreparedCSharpFile>>,
-    /// Roots whose indexed source could not be read. An empty or unparseable
-    /// file is not here: it has nothing to scan.
-    unavailable_files: HashSet<ProjectFile>,
+    /// Roots omitted during source acquisition or parsing.
+    unavailable_files: HashMap<
+        ProjectFile,
+        brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure,
+    >,
     token: QueryToken<'a>,
     #[cfg(any(test, feature = "test-support"))]
     batch_file_scans: AtomicUsize,
@@ -96,24 +99,6 @@ impl<'a> CSharpAuthoritativeUsageRequest<'a> {
     }
 }
 
-fn csharp_target_specs(
-    overloads: &[CodeUnit],
-    mut spec_for: impl FnMut(&CodeUnit) -> Option<TargetSpec>,
-) -> Result<Vec<TargetSpec>, Box<GraphUsageOutcome>> {
-    overloads
-        .iter()
-        .map(|overload| {
-            spec_for(overload).ok_or_else(|| {
-                Box::new(GraphUsageOutcome::fallback_safe(
-                    overload.fq_name(),
-                    GraphFailureReason::UnsupportedTargetShape("target shape is unsupported"),
-                    "CSharpUsageGraphStrategy",
-                ))
-            })
-        })
-        .collect()
-}
-
 impl<'a> CSharpAuthoritativeUsageBatch<'a> {
     pub fn new(
         analyzer: &'a dyn IAnalyzer,
@@ -122,14 +107,20 @@ impl<'a> CSharpAuthoritativeUsageBatch<'a> {
     ) -> Option<Self> {
         let resolver = CSharpQueryResolver::try_new(analyzer)?;
         let mut prepared_files = HashMap::default();
-        let mut unavailable_files = HashSet::default();
+        let mut unavailable_files = HashMap::default();
         for file in roots {
-            let Some(source) = analyzer.indexed_source(file) else {
-                unavailable_files.insert(file.clone());
-                continue;
-            };
-            if let Some(prepared) = prepare_file(resolver.csharp, file, source) {
-                prepared_files.insert(file.clone(), Arc::new(prepared));
+            let source = analyzer
+                .indexed_source(file)
+                .ok_or_else(|| "indexed source unavailable".to_string());
+            match prepare_file(resolver.csharp, analyzer, file, source, &Default::default()) {
+                PrepareCSharpFile::Prepared(prepared) => {
+                    prepared_files.insert(file.clone(), Arc::new(prepared));
+                }
+                PrepareCSharpFile::Omitted(failure) => {
+                    unavailable_files.insert(file.clone(), failure);
+                }
+                PrepareCSharpFile::Empty => {}
+                PrepareCSharpFile::Cancelled => unreachable!("batch uses an uncancelled token"),
             }
         }
         Some(Self {
@@ -163,60 +154,39 @@ impl<'a> CSharpAuthoritativeUsageBatch<'a> {
         requests: &[CSharpAuthoritativeUsageRequest<'_>],
     ) -> Vec<GraphUsageOutcome> {
         struct SpecResult {
-            spec: TargetSpec,
+            target: CodeUnit,
+            spec: Option<TargetSpec>,
             usages: UsageAccumulator,
         }
 
         struct QueryPlan<'a> {
-            target: CodeUnit,
             candidate_files: &'a HashSet<ProjectFile>,
             max_usages: usize,
             specs: Vec<SpecResult>,
         }
 
         let graph = csharp_graph_source(self.analyzer);
+        let extensions = ExtensionInventory::default();
         let mut outcomes: Vec<Option<GraphUsageOutcome>> = std::iter::repeat_with(|| None)
             .take(requests.len())
             .collect();
         let mut plans: Vec<Option<QueryPlan<'_>>> = Vec::with_capacity(requests.len());
         for (index, request) in requests.iter().enumerate() {
-            let Some(target) = request.overloads.first() else {
+            if request.overloads.is_empty() {
                 outcomes[index] = Some(GraphUsageOutcome::Resolved(FuzzyResult::empty_success()));
                 plans.push(None);
                 continue;
             };
-            let mut unavailable: Vec<_> = request
-                .candidate_files
+            let specs = request
+                .overloads
                 .iter()
-                .filter(|file| self.unavailable_files.contains(*file))
-                .cloned()
+                .map(|target| SpecResult {
+                    target: target.clone(),
+                    spec: TargetSpec::from_target(&graph, target),
+                    usages: UsageAccumulator::bounded(request.max_usages),
+                })
                 .collect();
-            unavailable.sort();
-            if !unavailable.is_empty() {
-                outcomes[index] = Some(GraphUsageOutcome::TerminalFailure(
-                    brokk_bifrost_core::analyzer::usages::model::UsageAnalysisDiagnostic::indexed_source_unavailable(&unavailable),
-                ));
-                plans.push(None);
-                continue;
-            }
-            let specs = match csharp_target_specs(request.overloads, |overload| {
-                TargetSpec::from_target(&graph, overload)
-            }) {
-                Ok(specs) => specs
-                    .into_iter()
-                    .map(|spec| SpecResult {
-                        spec,
-                        usages: UsageAccumulator::bounded(request.max_usages),
-                    })
-                    .collect(),
-                Err(outcome) => {
-                    outcomes[index] = Some(*outcome);
-                    plans.push(None);
-                    continue;
-                }
-            };
             plans.push(Some(QueryPlan {
-                target: target.clone(),
                 candidate_files: request.candidate_files,
                 max_usages: request.max_usages,
                 specs,
@@ -234,10 +204,12 @@ impl<'a> CSharpAuthoritativeUsageBatch<'a> {
                     continue;
                 }
                 for result in &mut plan.specs {
-                    scans.push(BatchScanState {
-                        spec: &result.spec,
-                        usages: &mut result.usages,
-                    });
+                    if let Some(spec) = &result.spec {
+                        scans.push(BatchScanState {
+                            spec,
+                            usages: &mut result.usages,
+                        });
+                    }
                 }
             }
             if !scans.is_empty() {
@@ -250,6 +222,7 @@ impl<'a> CSharpAuthoritativeUsageBatch<'a> {
                     file,
                     prepared,
                     &mut scans,
+                    &extensions,
                 );
             }
         }
@@ -258,13 +231,41 @@ impl<'a> CSharpAuthoritativeUsageBatch<'a> {
             let Some(plan) = plan else {
                 continue;
             };
-            let mut usages = UsageAccumulator::bounded(plan.max_usages);
-            for result in plan.specs {
-                usages.absorb(result.usages);
+            let mut failures: Vec<_> = plan
+                .candidate_files
+                .iter()
+                .filter_map(|file| self.unavailable_files.get(file).cloned())
+                .collect();
+            failures.sort();
+            if !failures.is_empty() {
+                brokk_bifrost_core::analyzer::usages::outcome::record_operational_source_omission();
             }
-            outcomes[index] = Some(GraphUsageOutcome::Resolved(
-                usages.finish(&plan.target, FuzzyResult::MAX_UNPROVEN_HITS_PER_SYMBOL),
-            ));
+            outcomes[index] = Some(
+                brokk_bifrost_core::analyzer::usages::outcome::assemble_overload_usages(
+                    plan.specs.into_iter().map(|result| {
+                        let target = result.target;
+                        let outcome = if result.spec.is_some() {
+                            GraphUsageOutcome::source_incomplete(
+                                &target,
+                                result
+                                    .usages
+                                    .finish(&target, FuzzyResult::MAX_UNPROVEN_HITS_PER_SYMBOL),
+                                failures.clone(),
+                            )
+                        } else {
+                            GraphUsageOutcome::fallback_safe(
+                                target.fq_name(),
+                                GraphFailureReason::UnsupportedTargetShape(
+                                    "target shape is unsupported",
+                                ),
+                                "CSharpUsageGraphStrategy",
+                            )
+                        };
+                        (target, outcome)
+                    }),
+                    plan.max_usages,
+                ),
+            );
         }
 
         outcomes
@@ -300,8 +301,22 @@ impl<'a> UsageQueryResolver<'a> for CSharpQueryResolver<'a> {
     ) -> GraphUsageOutcome {
         let scope = AnalyzerQueryScope::new(analyzer);
         let token = scope.token();
-        self.find_usages_with_prepared_files(
-            analyzer, token, overloads, scan_scope, max_usages, None,
+        let extensions = ExtensionInventory::default();
+        brokk_bifrost_core::analyzer::usages::outcome::find_overload_usages_per_target(
+            overloads,
+            scan_scope,
+            max_usages,
+            |target| {
+                self.find_usages_with_prepared_files(
+                    analyzer,
+                    token,
+                    target,
+                    scan_scope,
+                    max_usages,
+                    None,
+                    &extensions,
+                )
+            },
         )
     }
 }
@@ -312,20 +327,19 @@ impl CSharpQueryResolver<'_> {
         &self,
         analyzer: &dyn IAnalyzer,
         token: QueryToken<'_>,
-        overloads: &[CodeUnit],
+        target: &CodeUnit,
         scan_scope: &UsageScanScope<'_>,
         max_usages: usize,
         prepared_files: Option<&HashMap<ProjectFile, Arc<PreparedCSharpFile>>>,
+        extensions: &ExtensionInventory,
     ) -> GraphUsageOutcome {
-        let Some(target) = overloads.first() else {
-            return GraphUsageOutcome::Resolved(FuzzyResult::empty_success());
-        };
         let graph = csharp_graph_source(analyzer);
-        let specs = match csharp_target_specs(overloads, |overload| {
-            TargetSpec::from_target(&graph, overload)
-        }) {
-            Ok(specs) => specs,
-            Err(outcome) => return *outcome,
+        let Some(spec) = TargetSpec::from_target(&graph, target) else {
+            return GraphUsageOutcome::fallback_safe(
+                target.fq_name(),
+                GraphFailureReason::UnsupportedTargetShape("target shape is unsupported"),
+                "CSharpUsageGraphStrategy",
+            );
         };
 
         // The scan stops at the `max_usages` cap, so the files it reached
@@ -339,9 +353,7 @@ impl CSharpQueryResolver<'_> {
             .filter(|file| language_for_file(file) == Language::CSharp)
             .cloned()
             .chain(
-                overloads
-                    .iter()
-                    .map(CodeUnit::source)
+                std::iter::once(target.source())
                     .filter(|source| scan_scope.allows(source))
                     .cloned(),
             )
@@ -350,6 +362,7 @@ impl CSharpQueryResolver<'_> {
         files.dedup();
 
         let mut usages = UsageAccumulator::bounded(max_usages);
+        let mut failures = Vec::new();
         for file in files {
             if scan_scope.is_cancelled() || usages.limit_reached() {
                 break;
@@ -359,36 +372,48 @@ impl CSharpQueryResolver<'_> {
                 // The batch reported unavailable roots before planning.
                 Some(files) => files.get(&file).map(Arc::as_ref),
                 None => {
-                    let Some(source) = analyzer.indexed_source(&file) else {
-                        return GraphUsageOutcome::TerminalFailure(
-                            brokk_bifrost_core::analyzer::usages::model::UsageAnalysisDiagnostic::indexed_source_unavailable(&[file]),
-                        );
+                    let source = analyzer
+                        .indexed_source(&file)
+                        .ok_or_else(|| "indexed source unavailable".to_string());
+                    local_prepared = match prepare_file(
+                        self.csharp,
+                        analyzer,
+                        &file,
+                        source,
+                        scan_scope.cancellation().unwrap_or(&Default::default()),
+                    ) {
+                        PrepareCSharpFile::Prepared(prepared) => Some(prepared),
+                        PrepareCSharpFile::Empty => None,
+                        PrepareCSharpFile::Omitted(failure) => {
+                            failures.push(failure);
+                            None
+                        }
+                        PrepareCSharpFile::Cancelled => break,
                     };
-                    local_prepared = prepare_file(self.csharp, &file, source);
                     local_prepared.as_ref()
                 }
             };
-            // An empty or unparseable file has nothing to scan.
+            // Empty files have no hits; omissions are recorded above.
             let Some(prepared) = prepared else {
                 continue;
             };
-            for spec in &specs {
-                scan_prepared_file(
-                    self.csharp,
-                    token,
-                    &graph,
-                    &file,
-                    prepared,
-                    spec,
-                    &mut usages,
-                );
-                if usages.limit_reached() {
-                    break;
-                }
-            }
+            scan_prepared_file(
+                self.csharp,
+                token,
+                &graph,
+                &file,
+                prepared,
+                &spec,
+                &mut usages,
+                extensions,
+            );
         }
 
-        GraphUsageOutcome::Resolved(usages.finish(target, scan_scope.max_unproven()))
+        GraphUsageOutcome::source_incomplete(
+            target,
+            usages.finish(target, scan_scope.max_unproven()),
+            failures,
+        )
     }
 }
 

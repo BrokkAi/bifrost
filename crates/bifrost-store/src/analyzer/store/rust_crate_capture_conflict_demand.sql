@@ -1,1 +1,0 @@
-SELECT DISTINCT o.crate_key,'subject',o.module_path||'::'||n.name,n.namespace,NULL FROM cr_binding_name_delta n JOIN cr_binding_owners o USING(owner) WHERE o.crate_key<>(SELECT crate_key FROM cr_identity);

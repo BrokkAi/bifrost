@@ -49,10 +49,3 @@ pub const RUST_CLONE_NUMBER_LITERAL_KINDS: &[&str] = &["integer_literal", "float
 
 /// Node kinds that are comments for structural-clone normalization.
 pub const RUST_CLONE_COMMENT_KINDS: &[&str] = &["line_comment", "block_comment"];
-
-/// The receiver of a Rust call reference, i.e. everything before the final `::`
-/// of the callee path, with any argument list dropped.
-pub fn rust_extract_call_receiver(reference: &str) -> Option<String> {
-    brokk_bifrost_core::analyzer::common::extract_call_reference_parts(reference, &["::"])
-        .map(|(receiver, _)| receiver.to_string())
-}

@@ -33,7 +33,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     TypeRef, Visibility,
 };
 use brokk_bifrost_core::hash::{HashMap, HashSet};
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::{
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::{
     MemberIdentity, member_declaration_id,
 };
 
@@ -620,6 +620,8 @@ fn static_forwarder(member: &MemberFact, owner: &TypeFact) -> MemberFact {
         parameter_types: &parameter_types,
         parameter_variadics: &parameter_variadics,
         extension_receiver: key.receiver.as_ref(),
+        method_type_parameters: &[],
+        type_parameter_bounds: &[],
         return_type: return_type.as_ref(),
     });
     forwarder.owner = owner.id.clone();

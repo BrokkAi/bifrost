@@ -18,12 +18,12 @@ export default defineConfig({
   site,
   base: isDev ? '/' : productionBase,
   redirects: {
-    '/lsp/': 'https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md',
-    '/vscode/': 'https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/vscode.md',
-    '/rql-vscode/': 'https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/rql-vscode.md',
-    '/zed-lsp/': 'https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/zed.md',
-    '/neovim/': 'https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/neovim.md',
-    '/helix/': 'https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/helix.md',
+    '/lsp/': '/choose-bifrost/',
+    '/vscode/': '/choose-bifrost/',
+    '/rql-vscode/': '/rune-query-language/',
+    '/zed-lsp/': '/zed-mcp/',
+    '/neovim/': '/choose-bifrost/',
+    '/helix/': '/choose-bifrost/',
   },
   markdown: {
     processor: unified({
@@ -117,17 +117,6 @@ export default defineConfig({
           ],
         },
         {
-          label: 'Use Bifrost via LSP',
-          items: [
-            { label: 'LSP Server', link: 'https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md' },
-            { label: 'VS Code', link: 'https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/vscode.md' },
-            { label: 'Cursor', link: 'https://github.com/BrokkAi/bifrost-lsp/blob/c3e7caaed7c3e8db54521edc985a7ff1fc51cdf2/docs/cursor.md' },
-            { label: 'Zed', link: 'https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/zed.md' },
-            { label: 'Neovim / Vim', link: 'https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/neovim.md' },
-            { label: 'Helix', link: 'https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/helix.md' },
-          ],
-        },
-        {
           label: 'Code Querying',
           items: [
             { label: 'Overview', slug: 'code-querying' },
@@ -144,7 +133,6 @@ export default defineConfig({
               items: [
                 { label: 'Overview', slug: 'rune-query-language' },
                 { label: 'Rune IR', slug: 'rune-ir' },
-                { label: 'VS Code', link: 'https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/rql-vscode.md' },
                 {
                   label: 'Language Tutorials',
                   items: [

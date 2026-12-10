@@ -1,14 +1,20 @@
 //! Revision publication shared by source projections and retained configuration.
 
 pub(super) const OPEN_PARTITION_DECISIONS_SQL: &str = "SELECT files.file_version_id, files.rel_path, files.blob_oid, files.projection_digest, files.file_present,
-                    decisions.decision_digest, decisions.assignment_digest
+                    files.decision_digest, files.assignment_digest
              FROM workspace_file_versions AS files
-             LEFT JOIN csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
              WHERE files.workspace_id = ?1 AND files.lang = ?2 AND files.generation = ?3
                AND files.input_kind = ?4 AND files.valid_until IS NULL";
 
+/// Source-admission refusals one storage language holds at a selected revision.
+pub(super) const SOURCE_ADMISSION_REFUSALS_SQL: &str =
+    "SELECT rel_path, blob_oid, json(reason) FROM workspace_source_refusals
+     WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3
+       AND valid_from <= ?4 AND (valid_until IS NULL OR ?4 < valid_until)
+     ORDER BY rel_path";
+
 use git2::Oid;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params, params_from_iter};
 
 use crate::analyzer::semantic::source_admission::SourceAdmissionRefusal;
 use crate::hash::{HashMap, HashSet};
@@ -20,320 +26,16 @@ pub use brokk_bifrost_store_api::snapshot::{
     WorkspaceProjectionIncarnations,
 };
 
-/// Exact input bytes retained independently of source extraction or Cargo parsing.
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct WorkspaceConfigurationInput {
-    #[doc(hidden)]
-    pub relative_path: String,
-    content_oid: Oid,
-    #[doc(hidden)]
-    pub source_bytes: Box<[u8]>,
-    #[doc(hidden)]
-    pub file_present: bool,
-    // Request-only capture metadata; retain() persists local bytes separately.
-    // The acquired input set stores typed facts/hashes, never external TOML.
-    rust_cargo_external_reads:
-        std::sync::Arc<[crate::analyzer::semantic_model::ExternalDiscoveryRead]>,
-    rust_cargo_acquisition: Option<
-        std::sync::Arc<brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView>,
-    >,
+pub use brokk_bifrost_resolution::workspace_inputs::WorkspaceConfigurationInput;
+pub use brokk_bifrost_resolution::workspace_inputs::{
+    admit_optional_metadata_rel, lookup_optional_metadata_rel, metadata_project,
+};
+pub(super) trait WorkspaceConfigurationInputStorage {
+    fn row(&self) -> WorkspaceInputRow<'_>;
+    fn retain(&self, tx: &Transaction<'_>) -> Result<()>;
 }
-
-impl WorkspaceConfigurationInput {
-    /// Whether a recorder may name this source or native metadata path in a
-    /// File read for `language`. Metadata ownership does not make it source
-    /// code, so source admission keeps its narrower language classification.
-    #[doc(hidden)]
-    pub fn may_record_file_read(
-        language: crate::analyzer::Language,
-        file: &crate::analyzer::ProjectFile,
-    ) -> bool {
-        brokk_bifrost_core::analyzer::common::workspace_language_for_file(file) == language
-            || Self::is_native_input(language, file.rel_path())
-    }
-
-    /// Workspace-contained inputs shared by capture and selected-context guards.
-    #[doc(hidden)]
-    pub fn is_native_input(language: crate::analyzer::Language, path: &std::path::Path) -> bool {
-        crate::analyzer::store::store_language_support_for_hook(
-            language,
-            "is_configuration_input_path",
-        )
-        .is_some_and(|support| support.is_configuration_input_path(path))
-    }
-
-    #[doc(hidden)]
-    pub fn include_native_metadata_paths(
-        project: &dyn crate::analyzer::Project,
-        files: &std::collections::BTreeSet<crate::analyzer::ProjectFile>,
-        language: crate::analyzer::Language,
-        inputs: &mut std::collections::BTreeSet<crate::analyzer::ProjectFile>,
-    ) -> std::io::Result<()> {
-        use crate::analyzer::{Language, ProjectFile};
-        use std::collections::BTreeSet;
-        let root = project.root();
-        // Metadata can be readable by path even when ignore rules omit it
-        // from enumeration. Membership still belongs to the selected Project.
-        if let Some(support) = crate::analyzer::store::store_language_support_for_hook(
-            language,
-            "include_native_metadata_paths",
-        ) {
-            support.include_native_metadata_paths(project, files, inputs)?;
-        }
-        if super::resolution_operation::nominal_rules::jvm_package_rules().admits(language) {
-            // The toolchain selector is read explicitly even when .bifrost is
-            // excluded from the project's ordinary source listing.
-            let toolchains = ProjectFile::new(
-                root,
-                std::path::PathBuf::from(".bifrost/jvm-toolchains.json"),
-            );
-            if toolchains.abs_path().try_exists()? {
-                inputs.insert(toolchains);
-            }
-        }
-        if language == Language::Rust {
-            let source_directories = metadata_ancestor_directories(files.iter().filter(|file| {
-                file.rel_path()
-                    .extension()
-                    .is_some_and(|extension| extension == "rs")
-            }));
-            for directory in source_directories {
-                let manifest = ProjectFile::new(root, directory.join("Cargo.toml"));
-                if manifest.abs_path().try_exists()? {
-                    inputs.insert(manifest);
-                }
-            }
-            let crate_directories = inputs
-                .iter()
-                .filter(|file| {
-                    file.rel_path()
-                        .file_name()
-                        .is_some_and(|name| name == "Cargo.toml")
-                })
-                .map(|file| {
-                    file.rel_path()
-                        .parent()
-                        .expect("manifest parent")
-                        .to_path_buf()
-                })
-                .collect::<Vec<_>>();
-            for directory in crate_directories {
-                for kind in brokk_bifrost_core::analyzer::project::RUST_TARGET_LAYOUT_DIRECTORIES {
-                    let target_directory = root.join(&directory).join(kind);
-                    let entries = match std::fs::read_dir(target_directory) {
-                        Ok(entries) => entries,
-                        // Cargo discovers no targets where the layout directory is
-                        // absent or is an ordinary file.
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                            ) =>
-                        {
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    for entry in entries {
-                        let entry = entry?;
-                        let main = ProjectFile::new(
-                            root,
-                            directory.join(kind).join(entry.file_name()).join("main.rs"),
-                        );
-                        if main.abs_path().is_file() {
-                            inputs.insert(main);
-                        }
-                    }
-                }
-            }
-            let directories = metadata_ancestor_directories(inputs.iter().filter(|file| {
-                file.rel_path()
-                    .file_name()
-                    .is_some_and(|name| name == "Cargo.toml")
-            }));
-            for directory in directories {
-                for name in ["Cargo.lock", ".cargo/config.toml", ".cargo/config"] {
-                    let file = ProjectFile::new(root, directory.join(name));
-                    if file.abs_path().try_exists()? {
-                        inputs.insert(file);
-                    }
-                }
-            }
-        }
-        if matches!(language, Language::JavaScript | Language::TypeScript) {
-            let directories = metadata_ancestor_directories(inputs.iter().filter(|file| {
-                file.rel_path()
-                    .file_name()
-                    .is_some_and(|name| name == "package.json")
-            }));
-            for directory in directories {
-                for name in [
-                    "package.json",
-                    "package-lock.json",
-                    "npm-shrinkwrap.json",
-                    "pnpm-lock.yaml",
-                    "yarn.lock",
-                ] {
-                    let file = ProjectFile::new(root, directory.join(name));
-                    if file.abs_path().try_exists()? {
-                        inputs.insert(file);
-                    }
-                }
-            }
-        }
-        if language == Language::CSharp {
-            // MSBuild imports the nearest Directory.Build.props/.targets and
-            // Directory.Packages.props above a project whether or not ignore
-            // rules list them, and each can change the project's items. Probe
-            // them by path so membership records their bytes, or absence.
-            let directories = metadata_ancestor_directories(inputs.iter().filter(|file| {
-                file.rel_path()
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("csproj"))
-            }));
-            for directory in directories {
-                for name in [
-                    "Directory.Build.props",
-                    "Directory.Build.targets",
-                    "Directory.Packages.props",
-                ] {
-                    let file = ProjectFile::new(root, directory.join(name));
-                    if file.abs_path().try_exists()? {
-                        inputs.insert(file);
-                    }
-                }
-            }
-        }
-        if language == Language::Go {
-            // Go reads metadata beside its module/workspace manifests even
-            // when ignore rules omit checksums or vendor metadata from listing.
-            let mut roots = BTreeSet::from([std::path::PathBuf::new()]);
-            for file in inputs.iter() {
-                if matches!(
-                    file.rel_path().file_name().and_then(|name| name.to_str()),
-                    Some("go.mod" | "go.work")
-                ) {
-                    roots.insert(
-                        file.rel_path()
-                            .parent()
-                            .expect("relative input parent")
-                            .to_path_buf(),
-                    );
-                }
-            }
-            for relative_root in roots {
-                for name in [
-                    "go.mod",
-                    "go.sum",
-                    "go.work",
-                    "go.work.sum",
-                    "vendor/modules.txt",
-                ] {
-                    let file = ProjectFile::new(root, relative_root.join(name));
-                    if file.abs_path().try_exists()? {
-                        inputs.insert(file);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[doc(hidden)]
-    pub fn new(relative_path: String, source_bytes: Box<[u8]>) -> Self {
-        assert!(!relative_path.is_empty());
-        assert!(
-            std::path::Path::new(&relative_path)
-                .components()
-                .all(|component| { matches!(component, std::path::Component::Normal(_)) }),
-            "configuration path must be workspace relative"
-        );
-        Self {
-            content_oid: Oid::hash_object(git2::ObjectType::Blob, &source_bytes)
-                .expect("hashing configuration input"),
-            relative_path,
-            source_bytes,
-            file_present: true,
-            rust_cargo_acquisition: None,
-            rust_cargo_external_reads: Default::default(),
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn absent(relative_path: String) -> Self {
-        let mut input = Self::new(relative_path, Box::new([]));
-        input.file_present = false;
-        input
-    }
-
-    /// Attach one explicitly acquired input view to this capture. The chosen
-    /// anchor is an existing local configuration input, not a synthetic file.
-    #[doc(hidden)]
-    pub fn attach_rust_cargo_acquisition(
-        inputs: &mut [Self],
-        view: brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView,
-    ) {
-        for input in inputs.iter_mut() {
-            input.rust_cargo_acquisition = None;
-        }
-        if let Some(input) = inputs.first_mut() {
-            input.rust_cargo_acquisition = Some(std::sync::Arc::new(view));
-        }
-    }
-
-    /// Existing read keys are ephemeral admission receipts. They are never
-    /// written by retain() or included in the persisted acquired input record.
-    #[doc(hidden)]
-    pub fn attach_rust_cargo_external_reads(
-        inputs: &mut [Self],
-        reads: Vec<crate::analyzer::semantic_model::ExternalDiscoveryRead>,
-    ) {
-        for input in inputs.iter_mut() {
-            input.rust_cargo_external_reads = Default::default();
-        }
-        if let Some(input) = inputs.first_mut() {
-            input.rust_cargo_external_reads = reads.into();
-        }
-    }
-    #[doc(hidden)]
-    pub fn rust_cargo_external_reads(
-        inputs: &[Self],
-    ) -> std::sync::Arc<[crate::analyzer::semantic_model::ExternalDiscoveryRead]> {
-        inputs
-            .iter()
-            .find(|input| !input.rust_cargo_external_reads.is_empty())
-            .map_or_else(Default::default, |input| {
-                std::sync::Arc::clone(&input.rust_cargo_external_reads)
-            })
-    }
-
-    #[doc(hidden)]
-    pub fn rust_cargo_acquisition(
-        inputs: &[Self],
-    ) -> Option<&brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView> {
-        let mut views = inputs
-            .iter()
-            .filter_map(|input| input.rust_cargo_acquisition.as_deref());
-        let view = views.next()?;
-        views.next().is_none().then_some(view)
-    }
-
-    #[doc(hidden)]
-    pub fn relative_path(&self) -> &str {
-        &self.relative_path
-    }
-    #[doc(hidden)]
-    pub fn content_oid(&self) -> Oid {
-        self.content_oid
-    }
-    #[doc(hidden)]
-    pub fn source_bytes(&self) -> &[u8] {
-        &self.source_bytes
-    }
-
-    pub(super) fn row(&self) -> WorkspaceInputRow<'_> {
+impl WorkspaceConfigurationInputStorage for WorkspaceConfigurationInput {
+    fn row(&self) -> WorkspaceInputRow<'_> {
         WorkspaceInputRow {
             relative_path: &self.relative_path,
             content_oid: self.content_oid(),
@@ -343,79 +45,324 @@ impl WorkspaceConfigurationInput {
         }
     }
 
-    pub(super) fn retain(&self, tx: &Transaction<'_>) -> Result<()> {
-        let oid = self.content_oid.to_string();
-        let affected_computed = collect_computed_rust_manifest_set_digests_for_blob(tx, &oid)?;
-        let inserted = tx.execute(
-            "INSERT OR IGNORE INTO workspace_input_sources(content_oid, source_bytes)
-             VALUES(?1, ?2)",
-            params![&oid, &self.source_bytes],
-        )?;
-        let equal: bool = tx.query_row(
-            "SELECT source_bytes = ?2 FROM workspace_input_sources WHERE content_oid = ?1",
-            params![&oid, &self.source_bytes],
-            |row| row.get(0),
-        )?;
-        if !equal {
-            return Err(StoreError::new(format!(
-                "retained configuration bytes conflict for {} at {:?}",
-                self.content_oid, self.relative_path,
-            )));
+    fn retain(&self, tx: &Transaction<'_>) -> Result<()> {
+        retain_configuration_inputs(tx, &[self])
+    }
+}
+
+/// Retain configuration blobs together while preserving fail-closed Rust digest states.
+///
+/// Statements follow the store's batched-insert shape: rows go out in the
+/// fixed `row_batch` arities, bounded by the shared writer byte target, with
+/// each prepared statement reused across chunks.
+pub(super) fn retain_configuration_inputs(
+    tx: &Transaction<'_>,
+    inputs: &[&WorkspaceConfigurationInput],
+) -> Result<()> {
+    use super::WRITER_JSON_ARRAY_BATCH_TARGET_BYTES as MAX_BYTES;
+    use super::row_batch::ROWS_PER_STATEMENT;
+
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let input_oids: Vec<String> = inputs.iter().map(|i| i.content_oid().to_string()).collect();
+    let mut unique = Vec::new();
+    let mut seen = HashSet::default();
+    for (input, oid) in inputs.iter().zip(&input_oids) {
+        if seen.insert(oid.as_str()) {
+            unique.push((oid.as_str(), &*input.source_bytes));
         }
-        if inserted == 1 && !affected_computed.is_empty() {
-            recompute_rust_manifest_set_digests(tx, &affected_computed)?;
+    }
+
+    // One indexed lookup per chunk of OIDs; without Rust manifests it finds
+    // nothing. It covers only blobs not yet retained, and the insert below
+    // retains every one of them, so each collected snapshot needs one
+    // recompute.
+    let mut affected = HashSet::default();
+    for chunk in unique.chunks(ROWS_PER_STATEMENT[0]) {
+        collect_computed_rust_manifest_set_digests_for_blobs(tx, chunk, &mut affected)?;
+    }
+
+    let completed = super::row_batch::insert_typed_rows_iter_bounded(
+        tx,
+        "INSERT OR IGNORE INTO workspace_input_sources(content_oid, source_bytes) VALUES",
+        "(?, ?)",
+        MAX_BYTES,
+        |(_, bytes): &(&str, &[u8])| bytes.len(),
+        unique.iter().copied(),
+        &crate::CancellationToken::new(),
+    )?;
+    assert!(completed, "an unshared cancellation token never fires");
+
+    // Verify every input against the retained bytes in the same fixed
+    // arities and byte bound. The ordinal is the input's batch index.
+    let verify_sql = |rows: usize| {
+        format!(
+            "WITH requested(ordinal, content_oid, source_bytes) AS (VALUES {})
+             SELECT requested.ordinal FROM requested
+             JOIN workspace_input_sources AS s USING(content_oid)
+             WHERE s.source_bytes != requested.source_bytes
+             ORDER BY requested.ordinal LIMIT 1",
+            vec!["(?, ?, ?)"; rows].join(", ")
+        )
+    };
+    let ordinals: Vec<i64> = (0..inputs.len())
+        .map(|i| i64::try_from(i).expect("batch index fits i64"))
+        .collect();
+    let verify = |range: std::ops::Range<usize>| -> Result<()> {
+        let mut rest = range;
+        for rows in ROWS_PER_STATEMENT {
+            let mut statement = None;
+            while rest.len() >= rows {
+                let chunk = rest.start..rest.start + rows;
+                rest.start = chunk.end;
+                let statement = match statement.as_mut() {
+                    Some(statement) => statement,
+                    None => statement.insert(tx.prepare_cached(&verify_sql(rows))?),
+                };
+                let mut values: Vec<&dyn ToSql> = Vec::with_capacity(3 * rows);
+                for index in chunk {
+                    values.extend([
+                        &ordinals[index] as &dyn ToSql,
+                        &input_oids[index],
+                        &inputs[index].source_bytes,
+                    ]);
+                }
+                let mismatch: Option<usize> = statement
+                    .query_row(params_from_iter(values), |row| row.get(0))
+                    .optional()?;
+                if let Some(index) = mismatch {
+                    let input = inputs[index];
+                    return Err(StoreError::new(format!(
+                        "retained configuration bytes conflict for {} at {:?}",
+                        input.content_oid(),
+                        input.relative_path,
+                    )));
+                }
+            }
         }
         Ok(())
+    };
+    // Same chunking rule as the batched insert: flush before a row would
+    // exceed the byte target and at a full chunk; a larger input goes alone.
+    let (mut start, mut bytes) = (0, 0usize);
+    for (index, input) in inputs.iter().enumerate() {
+        let len = input.source_bytes.len();
+        if index > start && bytes.saturating_add(len) > MAX_BYTES {
+            verify(start..index)?;
+            (start, bytes) = (index, 0);
+        }
+        bytes = bytes.saturating_add(len);
+        if index + 1 - start == ROWS_PER_STATEMENT[0] || bytes >= MAX_BYTES {
+            verify(start..index + 1)?;
+            (start, bytes) = (index + 1, 0);
+        }
+    }
+    verify(start..inputs.len())?;
+
+    recompute_rust_manifest_set_digests(tx, &affected.into_iter().collect::<Vec<_>>())?;
+    Ok(())
+}
+
+/// Reserved provider-owned input, published from verified runtime evidence.
+/// It is not a file in the customer's workspace. Runtime context/summary
+/// selection verifies its producer's input/output chain separately.
+pub const PYTHON_RUNTIME_SELECTION_CONFIGURATION_PATH: &str =
+    ".bifrost/python-runtime-selection.json";
+
+impl AnalyzerStore {
+    /// Atomically adopt the pinned revisions as heads without changing their
+    /// selected-set completeness. The caller holds the revisions' pin.
+    pub fn publish_workspace_heads(
+        &self,
+        snapshots: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshots,
+    ) -> Result<
+        std::result::Result<(), brokk_bifrost_store_api::snapshot::PublishWorkspaceHeadsRefusal>,
+    > {
+        use brokk_bifrost_store_api::snapshot::PublishWorkspaceHeadsRefusal;
+
+        let mut entries: Vec<_> = snapshots.iter().collect();
+        entries.sort_unstable_by_key(|(lang, _)| *lang);
+        for (lang, snapshot) in &entries {
+            super::candidate_isolation::require_unfrozen(&snapshot.workspace_id)?;
+            if *lang != &snapshot.lang {
+                return Ok(Err(PublishWorkspaceHeadsRefusal::InvalidSnapshot(
+                    (*snapshot).clone(),
+                )));
+            }
+        }
+        let snapshots: Vec<_> = entries.into_iter().map(|(_, s)| s.clone()).collect();
+        self.execute_selection_publication(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut complete = Vec::with_capacity(snapshots.len());
+            for snapshot in &snapshots {
+                let key = params![snapshot.workspace_id.as_str(), snapshot.lang, snapshot.generation.0, snapshot.revision];
+                let head: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspace_heads WHERE workspace_id=?1 AND lang=?2 AND generation=?3)",
+                    params![snapshot.workspace_id.as_str(), snapshot.lang, snapshot.generation.0], |row| row.get(0),
+                )?;
+                if head {
+                    return Ok(Err(PublishWorkspaceHeadsRefusal::HeadAlreadyExists(snapshot.clone())));
+                }
+                let available: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspace_revisions WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND revision=?4 AND retiring=0)",
+                    key, |row| row.get(0),
+                )?;
+                if !available {
+                    return Ok(Err(PublishWorkspaceHeadsRefusal::RevisionMissingOrRetiring(snapshot.clone())));
+                }
+                if super::current_generation_conn(&tx, &snapshot.lang)? != snapshot.generation {
+                    return Ok(Err(PublishWorkspaceHeadsRefusal::StaleGeneration(snapshot.clone())));
+                }
+                complete.push(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspace_selected_set_completeness WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND revision=?4)",
+                    key, |row| row.get::<_, bool>(0),
+                )?);
+            }
+            for (snapshot, complete) in snapshots.iter().zip(complete) {
+                let key = params![snapshot.workspace_id.as_str(), snapshot.lang, snapshot.generation.0, snapshot.revision];
+                tx.execute("INSERT INTO workspace_heads(workspace_id,lang,generation,revision) VALUES(?1,?2,?3,?4)", key)?;
+                if complete {
+                    tx.execute("INSERT INTO workspace_selected_set_completeness(workspace_id,lang,generation,revision) VALUES(?1,?2,?3,?4)", key)?;
+                }
+            }
+            tx.commit()?;
+            Ok(Ok(()))
+        })
+    }
+
+    /// Reacquire membership and optional configuration before exact summary reuse.
+    /// A stored revision alone does not certify the current provider's authority.
+    pub fn workspace_inputs_match_project(
+        &self,
+        project: &dyn crate::analyzer::Project,
+        snapshot: &WorkspaceSnapshotId,
+        language: crate::analyzer::Language,
+    ) -> Result<bool> {
+        brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+            use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+            use std::collections::{BTreeMap, BTreeSet};
+            let files = project.authoritative_files()?;
+            let mut configuration = files
+                .iter()
+                .filter(|file| {
+                    WorkspaceConfigurationInput::is_native_input(language, file.rel_path())
+                })
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            WorkspaceConfigurationInput::include_native_metadata_paths(
+                project,
+                &files,
+                language,
+                &mut configuration,
+            )?;
+            let conn = self.checkout_read_conn()?;
+            let mut statement = conn.prepare_cached(
+                "SELECT rel_path, blob_oid, file_present, input_kind FROM workspace_file_versions
+             WHERE workspace_id=?1 AND lang=?2 AND generation=?3
+               AND valid_from<=?4 AND (valid_until IS NULL OR ?4<valid_until)",
+            )?;
+            let rows = statement.query_map(
+                params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.lang,
+                    snapshot.generation.get(),
+                    snapshot.revision
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<bool>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )?;
+            let mut retained_configuration = BTreeMap::new();
+            let mut sources = BTreeSet::new();
+            for row in rows {
+                let (path, oid, present, kind) = row?;
+                if language == crate::analyzer::Language::Python
+                    && kind == "configuration"
+                    && path == PYTHON_RUNTIME_SELECTION_CONFIGURATION_PATH
+                {
+                    continue;
+                }
+                let coordinate = std::path::Path::new(&path);
+                let provider = if kind == "source" {
+                    project
+                } else {
+                    metadata_project(project, coordinate)
+                };
+                let (file, observed) = provider.lookup_literal(coordinate);
+                if present == Some(false) {
+                    if observed != WorkspacePathKind::Absent {
+                        return Ok(false);
+                    }
+                } else {
+                    let Some(file) = file.filter(|_| observed == WorkspacePathKind::File) else {
+                        return Ok(false);
+                    };
+                    let current_oid = if kind == "source" {
+                        project.read_source_snapshot(&file)?.oid()
+                    } else if language == crate::analyzer::Language::Python {
+                        // Python configuration capture hashes decoded UTF-8 text.
+                        Oid::hash_object(
+                            git2::ObjectType::Blob,
+                            provider.read_source(&file)?.as_bytes(),
+                        )?
+                    } else {
+                        // Other native contexts retain the physical generation.
+                        Oid::hash_object(git2::ObjectType::Blob, &provider.read_disk_bytes(&file)?)?
+                    };
+                    if current_oid.to_string() != oid {
+                        return Ok(false);
+                    }
+                }
+                retained_configuration
+                    .insert(std::path::PathBuf::from(&path), present != Some(false));
+                if kind == "source" {
+                    sources.insert(std::path::PathBuf::from(path));
+                }
+            }
+            let current_sources = project
+                .analyzable_files_from(&files, language)?
+                .iter()
+                .map(|file| file.rel_path().to_path_buf())
+                .collect::<BTreeSet<_>>();
+            Ok(sources == current_sources
+                && configuration
+                    .iter()
+                    .all(|file| retained_configuration.get(file.rel_path()) == Some(&true)))
+        })
     }
 }
 
 /// Ancestors of selected inputs, including the workspace root.
 #[doc(hidden)]
-pub fn metadata_ancestor_directories<'a>(
-    files: impl Iterator<Item = &'a crate::analyzer::ProjectFile>,
-) -> std::collections::BTreeSet<std::path::PathBuf> {
-    std::iter::once(std::path::PathBuf::new())
-        .chain(files.flat_map(|file| {
-            file.rel_path()
-                .parent()
-                .into_iter()
-                .flat_map(std::path::Path::ancestors)
-                .map(std::path::Path::to_path_buf)
-        }))
-        .collect()
-}
+pub use brokk_bifrost_store_api::workspace_inputs::metadata_ancestor_directories;
 
 /// Digest of one revision's complete configuration partition. Inputs must be
 /// ordered by relative path, the order SQL `ORDER BY rel_path` also yields.
 #[doc(hidden)]
-pub fn configuration_digest<'a>(
-    inputs: impl IntoIterator<Item = (&'a str, Oid, Option<bool>)>,
-) -> crate::analyzer::semantic::ids::StableDigest {
-    let mut digest = crate::analyzer::canonical_hash::CanonicalHasher::new(
-        b"bifrost-workspace-configuration:v1",
-    );
-    let mut previous: Option<&str> = None;
-    for (relative_path, content_oid, present) in inputs {
-        debug_assert!(
-            previous.is_none_or(|previous| previous < relative_path),
-            "configuration inputs ordered by unique path: {previous:?} then {relative_path:?}"
-        );
-        previous = Some(relative_path);
-        digest.field(
-            relative_path,
-            match present {
-                Some(true) => content_oid.as_bytes(),
-                Some(false) => b"absent",
-                None => b"unvalidated",
-            },
-        );
-    }
-    crate::analyzer::semantic::ids::StableDigest::from_array(digest.finish())
-}
+pub use brokk_bifrost_store_api::workspace_inputs::configuration_digest;
 
-pub(super) const SELECTED_CONFIGURATION_BYTES_SQL: &str = "SELECT retained.source_bytes
+pub(super) const SELECTED_CONFIGURATION_BYTES_SQL: &str =
+    "SELECT versions.file_present, retained.source_bytes
      FROM workspace_file_versions AS versions
-     JOIN workspace_input_sources AS retained ON retained.content_oid = versions.blob_oid
+     LEFT JOIN workspace_input_sources AS retained ON retained.content_oid = versions.blob_oid
+     WHERE versions.workspace_id = ?1 AND versions.lang = ?2
+       AND versions.generation = ?3 AND versions.rel_path = ?4
+       AND versions.input_kind = 'configuration'
+       AND versions.valid_from <= ?5
+       AND (versions.valid_until IS NULL OR ?5 < versions.valid_until)";
+
+/// The selected configuration answer's byte length, without materializing the
+/// retained BLOB. A bounded reader checks this before deciding to fetch it.
+pub(super) const SELECTED_CONFIGURATION_LENGTH_SQL: &str =
+    "SELECT versions.file_present, length(retained.source_bytes)
+     FROM workspace_file_versions AS versions
+     LEFT JOIN workspace_input_sources AS retained ON retained.content_oid = versions.blob_oid
      WHERE versions.workspace_id = ?1 AND versions.lang = ?2
        AND versions.generation = ?3 AND versions.rel_path = ?4
        AND versions.input_kind = 'configuration'
@@ -423,9 +370,9 @@ pub(super) const SELECTED_CONFIGURATION_BYTES_SQL: &str = "SELECT retained.sourc
        AND (versions.valid_until IS NULL OR ?5 < versions.valid_until)";
 
 pub(super) const SELECTED_CARGO_MANIFESTS_SQL: &str =
-    "SELECT versions.rel_path, retained.source_bytes
+    "SELECT versions.rel_path, versions.file_present, retained.source_bytes
      FROM workspace_file_versions AS versions
-     JOIN workspace_input_sources AS retained ON retained.content_oid = versions.blob_oid
+     LEFT JOIN workspace_input_sources AS retained ON retained.content_oid = versions.blob_oid
      WHERE versions.workspace_id = ?1 AND versions.lang = ?2
        AND versions.generation = ?3 AND versions.input_kind = 'configuration'
        AND versions.valid_from <= ?4
@@ -440,13 +387,7 @@ pub(super) const SELECTED_RUST_TARGET_ROOTS_SQL: &str = "SELECT rel_path
          AND (valid_until IS NULL OR ?4 < valid_until)
          AND rel_path GLOB '*/main.rs'";
 
-#[derive(Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub enum NativeConfigurationOverlayAuthority {
-    Current,
-    Mismatch(String),
-    Cancelled,
-}
+pub use brokk_bifrost_core::analyzer::pinned_reads::NativeConfigurationOverlayAuthority;
 
 impl super::AnalyzerStore {
     /// The canonical OwnModule identity already published with this file version.
@@ -456,12 +397,117 @@ impl super::AnalyzerStore {
         snapshot: &WorkspaceSnapshotId,
         relative_path: &str,
     ) -> Result<Option<String>> {
-        let conn = self.read_conn()?;
-        Self::selected_module_name_with_conn(&conn, snapshot, relative_path)
+        let conn = self.read_conn().inspect_err(|error| {
+            if !error.is_cancelled() {
+                self.selected_failure_counter.bump();
+            }
+        })?;
+        Self::selected_module_name_with_conn(
+            &super::CountedConnection {
+                conn: &conn,
+                failures: &self.selected_failure_counter,
+            },
+            snapshot,
+            relative_path,
+        )
+    }
+
+    /// Read a bounded set of own-module anchors. `None` for the whole result
+    /// requests point reads when a chunk exceeds its resource bound.
+    // Receipts are recorded only when the anchors are consumed in a file capture.
+    #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820 reviewed freeze exception (#18248): set-shaped prefetch variant of exempt `selected_module_name`; speculative collection records nothing and consumption-time receipts match the point path (equality-tested)"
+    )]
+    pub fn selected_module_names_set(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_paths: &[String],
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<Option<Vec<Option<String>>>> {
+        const MAX_REQUESTS: usize = 128;
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        if relative_paths.len() > MAX_REQUESTS || cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let paths = serde_json::to_string(relative_paths).expect("paths serialize");
+        if paths.len() > MAX_BYTES {
+            return Ok(None);
+        }
+        let snapshots = [(snapshot.lang.clone(), snapshot.clone())]
+            .into_iter()
+            .collect();
+        let generations = [(snapshot.lang.clone(), snapshot.generation)]
+            .into_iter()
+            .collect();
+        let mut conn = self.read_conn_for_workspace(&snapshots)?;
+        let tx = conn.transaction()?;
+        super::require_generation_map(&tx, &generations, [snapshot.lang.as_str()])?;
+        let mut answers = vec![None; relative_paths.len()];
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT CAST(requests.key AS INTEGER), anchors.package_name
+                 FROM json_each(?1) requests
+                 CROSS JOIN workspace_file_versions versions
+                 JOIN workspace_file_anchor_rows anchors USING(file_version_id)
+                 WHERE versions.workspace_id=?2 AND versions.lang=?3
+                   AND versions.generation=?4 AND versions.rel_path=requests.value
+                   AND versions.input_kind='source' AND versions.valid_from<=?5
+                   AND (versions.valid_until IS NULL OR ?5<versions.valid_until)
+                   AND anchors.anchor_kind='own_module' AND anchors.anchor_pop=0",
+            )?;
+            let mut rows = stmt.query(params![
+                paths,
+                snapshot.workspace_id.as_str(),
+                snapshot.lang,
+                snapshot.generation.get(),
+                snapshot.revision
+            ])?;
+            let mut bytes = 0usize;
+            let mut row_count = 0usize;
+            while let Some(row) = rows.next()? {
+                row_count += 1;
+                if row_count > 16_384 {
+                    return Ok(None);
+                }
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let ordinal: usize = row.get(0)?;
+                let name: String = row.get(1)?;
+                bytes = bytes.saturating_add(name.len());
+                if bytes > MAX_BYTES {
+                    return Ok(None);
+                }
+                let answer = answers
+                    .get_mut(ordinal)
+                    .ok_or_else(|| StoreError::corrupt("anchor request ordinal out of range"))?;
+                if answer.is_none() {
+                    *answer = Some(name);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(Some(answers))
     }
 
     /// Read a selected module without checking out another store connection.
     pub fn selected_module_name_with_conn(
+        conn: &super::CountedConnection<'_>,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<Option<String>> {
+        Self::selected_module_name_with_conn_uncounted(conn, snapshot, relative_path).inspect_err(
+            |error| {
+                if !error.is_cancelled() {
+                    conn.failures.bump();
+                }
+            },
+        )
+    }
+
+    fn selected_module_name_with_conn_uncounted(
         conn: &Connection,
         snapshot: &WorkspaceSnapshotId,
         relative_path: &str,
@@ -489,8 +535,20 @@ impl super::AnalyzerStore {
     }
 
     /// Preload target layout before a query holds a store reader.
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn selected_rust_target_roots(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<std::collections::HashSet<String>> {
+        self.selected_rust_target_roots_uncounted(snapshot)
+            .inspect_err(|error| {
+                if !error.is_cancelled() {
+                    self.selected_failure_counter.bump();
+                }
+            })
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn selected_rust_target_roots_uncounted(
         &self,
         snapshot: &WorkspaceSnapshotId,
     ) -> Result<std::collections::HashSet<String>> {
@@ -517,8 +575,20 @@ impl super::AnalyzerStore {
     }
 
     /// Capture naming authority at publication, before any query holds a reader.
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn selected_cargo_manifests(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<crate::hash::HashMap<String, Vec<u8>>> {
+        self.selected_cargo_manifests_uncounted(snapshot)
+            .inspect_err(|error| {
+                if !error.is_cancelled() {
+                    self.selected_failure_counter.bump();
+                }
+            })
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn selected_cargo_manifests_uncounted(
         &self,
         snapshot: &WorkspaceSnapshotId,
     ) -> Result<crate::hash::HashMap<String, Vec<u8>>> {
@@ -531,14 +601,43 @@ impl super::AnalyzerStore {
                 snapshot.generation.get(),
                 snapshot.revision
             ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<bool>>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            },
         )?;
-        rows.collect::<rusqlite::Result<_>>()
-            .map_err(StoreError::from)
+        let mut manifests = crate::hash::HashMap::default();
+        for row in rows {
+            let (path, present, bytes) = row?;
+            if present == Some(false) {
+                continue;
+            }
+            let bytes = bytes.ok_or_else(|| {
+                StoreError::corrupt(format!("configuration bytes missing: {path}"))
+            })?;
+            manifests.insert(path, bytes);
+        }
+        Ok(manifests)
     }
 
     /// Configuration-class inputs only; capture and overlay proofs use the same language hook.
     pub fn rust_configuration_inputs_on_connection(
+        conn: &super::CountedConnection<'_>,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<Vec<(String, String, Vec<u8>)>> {
+        Self::rust_configuration_inputs_on_connection_uncounted(conn, snapshot).inspect_err(
+            |error| {
+                if !error.is_cancelled() {
+                    conn.failures.bump();
+                }
+            },
+        )
+    }
+
+    fn rust_configuration_inputs_on_connection_uncounted(
         conn: &Connection,
         snapshot: &WorkspaceSnapshotId,
     ) -> Result<Vec<(String, String, Vec<u8>)>> {
@@ -590,123 +689,180 @@ impl super::AnalyzerStore {
         snapshot: &WorkspaceSnapshotId,
         relative_path: &str,
     ) -> Result<Option<Vec<u8>>> {
-        let conn = self.read_conn()?;
-        Self::selected_configuration_source_with_conn(&conn, snapshot, relative_path)
+        let conn = self.read_conn().inspect_err(|error| {
+            if !error.is_cancelled() {
+                self.selected_failure_counter.bump();
+            }
+        })?;
+        Self::selected_configuration_source_with_conn(
+            &super::CountedConnection {
+                conn: &conn,
+                failures: &self.selected_failure_counter,
+            },
+            snapshot,
+            relative_path,
+        )
     }
 
     /// Read retained configuration without checking out a second connection.
     pub fn selected_configuration_source_with_conn(
+        conn: &super::CountedConnection<'_>,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        Self::selected_configuration_source_with_conn_uncounted(conn, snapshot, relative_path)
+            .inspect_err(|error| {
+                if !error.is_cancelled() {
+                    conn.failures.bump();
+                }
+            })
+    }
+
+    fn selected_configuration_source_with_conn_uncounted(
         conn: &Connection,
         snapshot: &WorkspaceSnapshotId,
         relative_path: &str,
     ) -> Result<Option<Vec<u8>>> {
-        conn.query_row(
-            SELECTED_CONFIGURATION_BYTES_SQL,
-            params![
-                snapshot.workspace_id.as_str(),
-                snapshot.lang,
-                snapshot.generation.get(),
-                relative_path,
-                snapshot.revision
-            ],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(StoreError::from)
+        let row = conn
+            .query_row(
+                SELECTED_CONFIGURATION_BYTES_SQL,
+                params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.lang,
+                    snapshot.generation.get(),
+                    relative_path,
+                    snapshot.revision
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<bool>>(0)?,
+                        row.get::<_, Option<Vec<u8>>>(1)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)?;
+        match row {
+            None | Some((Some(false), _)) => Ok(None),
+            Some((_, Some(bytes))) => Ok(Some(bytes)),
+            Some((_, None)) => Err(StoreError::corrupt(format!(
+                "configuration bytes missing: {relative_path}"
+            ))),
+        }
     }
 
-    /// Return the first native configuration overlay that cannot use the disk
-    /// context selected by this exact workspace revision. Bytes live in SQL;
-    /// this check retains only one input for the duration of the request.
+    /// The selected configuration answer's byte length without materializing
+    /// the retained BLOB. `None` when the revision has no answer at the path.
     #[doc(hidden)]
+    // #12820: this bounded read uses the supplied pinned snapshot at a facade
+    // boundary that has no selected inventory or recorder.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub fn selected_configuration_source_length(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<Option<u64>> {
+        let conn = self.read_conn().inspect_err(|error| {
+            if !error.is_cancelled() {
+                self.selected_failure_counter.bump();
+            }
+        })?;
+        Self::selected_configuration_source_length_with_conn(
+            &super::CountedConnection {
+                conn: &conn,
+                failures: &self.selected_failure_counter,
+            },
+            snapshot,
+            relative_path,
+        )
+    }
+
+    /// Bounded sibling of [`Self::selected_configuration_source_with_conn`].
+    pub fn selected_configuration_source_length_with_conn(
+        conn: &super::CountedConnection<'_>,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<Option<u64>> {
+        Self::selected_configuration_source_length_with_conn_uncounted(
+            conn,
+            snapshot,
+            relative_path,
+        )
+        .inspect_err(|error| {
+            if !error.is_cancelled() {
+                conn.failures.bump();
+            }
+        })
+    }
+
+    fn selected_configuration_source_length_with_conn_uncounted(
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<Option<u64>> {
+        let row = conn
+            .query_row(
+                SELECTED_CONFIGURATION_LENGTH_SQL,
+                params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.lang,
+                    snapshot.generation.get(),
+                    relative_path,
+                    snapshot.revision
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<bool>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)?;
+        match row {
+            None | Some((Some(false), _)) => Ok(None),
+            Some((_, Some(length))) => u64::try_from(length)
+                .map(Some)
+                .map_err(|_| StoreError::corrupt("negative configuration length")),
+            Some((_, None)) => Err(StoreError::corrupt(format!(
+                "configuration bytes missing: {relative_path}"
+            ))),
+        }
+    }
+
+    /// Native configuration overlays no longer exist: unsaved-buffer projects
+    /// are deleted, so the selected disk revision is the only authority.
+    #[doc(hidden)]
     pub fn native_configuration_overlay_mismatch(
         &self,
-        project: &dyn crate::analyzer::Project,
-        snapshots: &super::WorkspaceSnapshots,
-        storage_language: &str,
-        language: crate::analyzer::Language,
+        _project: &dyn crate::analyzer::Project,
+        _snapshots: &super::WorkspaceSnapshots,
+        _storage_language: &str,
+        _language: crate::analyzer::Language,
         cancellation: &crate::CancellationToken,
     ) -> Result<NativeConfigurationOverlayAuthority> {
-        if cancellation.is_cancelled() {
-            return Ok(NativeConfigurationOverlayAuthority::Cancelled);
-        }
-        let Some(overlays) = project.overlay_content() else {
-            return Ok(NativeConfigurationOverlayAuthority::Current);
-        };
-        if !overlays.entries().iter().any(|(file, _)| {
-            WorkspaceConfigurationInput::is_native_input(language, file.rel_path())
-        }) {
-            return Ok(if cancellation.is_cancelled() {
-                NativeConfigurationOverlayAuthority::Cancelled
-            } else {
-                NativeConfigurationOverlayAuthority::Current
-            });
-        }
-        let conn = self.read_conn()?;
-        Self::native_configuration_overlay_mismatch_on_connection(
-            &conn,
-            project,
-            snapshots,
-            storage_language,
-            language,
-            cancellation,
-        )
+        Ok(if cancellation.is_cancelled() {
+            NativeConfigurationOverlayAuthority::Cancelled
+        } else {
+            NativeConfigurationOverlayAuthority::Current
+        })
     }
 
     /// Check configuration bytes on the connection held by a selected operation.
     #[doc(hidden)]
     pub fn native_configuration_overlay_mismatch_on_connection(
-        conn: &Connection,
-        project: &dyn crate::analyzer::Project,
-        snapshots: &super::WorkspaceSnapshots,
-        storage_language: &str,
-        language: crate::analyzer::Language,
+        _conn: &Connection,
+        _project: &dyn crate::analyzer::Project,
+        _snapshots: &super::WorkspaceSnapshots,
+        _storage_language: &str,
+        _language: crate::analyzer::Language,
         cancellation: &crate::CancellationToken,
     ) -> Result<NativeConfigurationOverlayAuthority> {
-        if cancellation.is_cancelled() {
-            return Ok(NativeConfigurationOverlayAuthority::Cancelled);
-        }
-        let Some(overlays) = project.overlay_content() else {
-            return Ok(NativeConfigurationOverlayAuthority::Current);
-        };
-        for (file, digest) in overlays.entries() {
-            if cancellation.is_cancelled() {
-                return Ok(NativeConfigurationOverlayAuthority::Cancelled);
-            }
-            if !WorkspaceConfigurationInput::is_native_input(language, file.rel_path()) {
-                continue;
-            }
-            let path = crate::path_utils::rel_path_string(file);
-            let Some(snapshot) = snapshots.get(storage_language) else {
-                return Ok(NativeConfigurationOverlayAuthority::Mismatch(path));
-            };
-            let bytes: Option<Vec<u8>> = conn
-                .query_row(
-                    SELECTED_CONFIGURATION_BYTES_SQL,
-                    params![
-                        snapshot.workspace_id.as_str(),
-                        storage_language,
-                        snapshot.generation.get(),
-                        path,
-                        snapshot.revision
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if cancellation.is_cancelled() {
-                return Ok(NativeConfigurationOverlayAuthority::Cancelled);
-            }
-            if !bytes.is_some_and(|bytes| {
-                crate::analyzer::canonical_hash::sha256_bytes(&bytes) == *digest
-            }) {
-                return Ok(NativeConfigurationOverlayAuthority::Mismatch(path));
-            }
-        }
-        if cancellation.is_cancelled() {
-            return Ok(NativeConfigurationOverlayAuthority::Cancelled);
-        }
-        Ok(NativeConfigurationOverlayAuthority::Current)
+        Ok(if cancellation.is_cancelled() {
+            NativeConfigurationOverlayAuthority::Cancelled
+        } else {
+            NativeConfigurationOverlayAuthority::Current
+        })
     }
 }
 
@@ -733,21 +889,13 @@ pub(super) struct WorkspaceInputRow<'a> {
     pub file_present: Option<bool>,
 }
 
-/// A live source that source admission refused. It has no source row; this
-/// row completes the revision's input domain with the refusal evidence, so a
-/// reader can tell an explained exclusion from a missing or changed input.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct WorkspaceSourceRefusalRow {
-    #[doc(hidden)]
-    pub rel_path: String,
-    #[doc(hidden)]
-    pub blob_oid: Oid,
-    #[doc(hidden)]
-    pub reason: SourceAdmissionRefusal,
+pub use brokk_bifrost_store_api::workspace_inputs::WorkspaceSourceRefusalRow;
+
+trait RefusalRowEncoding {
+    fn reason_json(&self) -> serde_json::Value;
 }
 
-impl WorkspaceSourceRefusalRow {
+impl RefusalRowEncoding for WorkspaceSourceRefusalRow {
     /// The `workspace_source_refusals.reason` object.
     fn reason_json(&self) -> serde_json::Value {
         use crate::analyzer::semantic::source_admission::AdmissionDimension;
@@ -819,10 +967,14 @@ impl<'a> WorkspaceRefusalChanges<'a> {
             if foreign_paths.contains(&path) {
                 continue;
             }
-            let (oid, reason): (String, String) = (row.get(1)?, row.get(2)?);
-            let unchanged = incoming
-                .get(path.as_str())
-                .is_some_and(|new| refusal_matches(new, &oid, &reason));
+            let (oid, reason): (String, String) = (
+                row.get(1)?,
+                crate::analyzer::store::stored_json_column(row, 2)?,
+            );
+            let unchanged = match incoming.get(path.as_str()) {
+                Some(new) => refusal_matches(new, &oid, &reason)?,
+                None => false,
+            };
             if unchanged {
                 incoming.remove(path.as_str());
             } else {
@@ -854,12 +1006,21 @@ impl<'a> WorkspaceRefusalChanges<'a> {
                  WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3
                    AND rel_path = ?4 AND valid_until IS NULL",
                 params![workspace_id.as_str(), lang, generation.0, rel_path],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        crate::analyzer::store::stored_json_column::<_, String>(row, 1),
+                    ))
+                },
             )
             .optional()?;
+        let open = match open {
+            Some((oid, reason)) => Some((oid, reason?)),
+            None => None,
+        };
         let unchanged = match (&open, refusal) {
             (None, None) => true,
-            (Some((oid, reason)), Some(new)) => refusal_matches(new, oid, reason),
+            (Some((oid, reason)), Some(new)) => refusal_matches(new, oid, reason)?,
             _ => false,
         };
         let mut changes = Self::default();
@@ -876,11 +1037,40 @@ impl<'a> WorkspaceRefusalChanges<'a> {
 /// Admission is a function of the bytes and the process's admission policy,
 /// which not every language folds into its epoch, so the reason is compared
 /// as well as the blob.
-fn refusal_matches(new: &WorkspaceSourceRefusalRow, oid: &str, reason: &str) -> bool {
-    oid == new.blob_oid.to_string()
-        && serde_json::from_str::<serde_json::Value>(reason)
-            .expect("the schema checks refusal reasons are JSON")
-            == new.reason_json()
+fn refusal_matches(new: &WorkspaceSourceRefusalRow, oid: &str, reason: &str) -> Result<bool> {
+    let reason = decode_refusal_reason(reason)?;
+    Ok(oid == new.blob_oid.to_string() && reason == new.reason_json())
+}
+
+pub(super) fn decode_refusal_reason(reason: &str) -> Result<serde_json::Value> {
+    let value: serde_json::Value =
+        serde_json::from_str(reason).map_err(|error| StoreError::corrupt(error.to_string()))?;
+    let number = |key| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .is_some()
+    };
+    let valid = match value.get("code").and_then(serde_json::Value::as_str) {
+        Some("binary" | "proof_rejected") => true,
+        Some("structural_line") => number("limit") && number("observed"),
+        Some("budget") => {
+            number("limit")
+                && number("observed")
+                && matches!(
+                    value.get("dimension").and_then(serde_json::Value::as_str),
+                    Some("source_bytes" | "excluded_nodes")
+                )
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(StoreError::corrupt(format!(
+            "invalid source refusal reason: {value}"
+        )));
+    }
+    Ok(value)
 }
 
 /// A complete replacement of the rows one publisher owns in one input family;
@@ -1037,7 +1227,7 @@ pub(super) fn replace_workspace_input_partitions(
     )
 }
 
-fn workspace_projection_incarnation_on(
+pub(super) fn workspace_projection_incarnation_on(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
 ) -> Result<Option<WorkspaceProjectionIncarnation>> {
@@ -1121,6 +1311,52 @@ pub fn require_workspace_projection_incarnation(
 }
 
 impl AnalyzerStore {
+    /// The `(rel_path, blob, reason JSON)` refusals recorded at each selected
+    /// snapshot, in the order of `storage_languages` and then by path.
+    #[doc(hidden)]
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub fn persisted_source_admission_refusal_rows(
+        &self,
+        snapshots: &super::WorkspaceSnapshots,
+        storage_languages: &[String],
+    ) -> Result<Vec<(String, Oid, String)>> {
+        let conn = self.read_conn()?;
+        let mut statement = conn.prepare_cached(SOURCE_ADMISSION_REFUSALS_SQL)?;
+        let mut refusals = Vec::new();
+        for lang in storage_languages {
+            let Some(snapshot) = snapshots.get(lang) else {
+                continue;
+            };
+            let rows = statement.query_map(
+                params![
+                    snapshot.workspace_id.as_str(),
+                    lang,
+                    snapshot.generation.get(),
+                    snapshot.revision
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        crate::analyzer::store::stored_json_column::<_, String>(row, 2),
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (path, blob, reason) = row?;
+                let reason = reason?;
+                let blob = blob.parse::<Oid>().map_err(|error| {
+                    StoreError::corrupt(format!(
+                        "invalid persisted source-admission refusal blob OID {blob:?}: {error}"
+                    ))
+                })?;
+                decode_refusal_reason(&reason)?;
+                refusals.push((path, blob, reason));
+            }
+        }
+        Ok(refusals)
+    }
+
     /// Capture the live projection before staging rows for a later writer job.
     #[doc(hidden)]
     pub fn capture_workspace_projection_incarnation(
@@ -1164,6 +1400,7 @@ pub(super) fn open_workspace_revision(
     generation: GenerationId,
     head: Option<i64>,
 ) -> Result<i64> {
+    super::candidate_isolation::require_unfrozen(workspace_id)?;
     let revision = super::candidate_isolation::allocate_revision_and_record_pending(
         tx,
         workspace_id,
@@ -1301,27 +1538,27 @@ pub(super) fn publish_workspace_input_changes(
                     },
                 )?;
             }
-            {
-                let mut close = tx.prepare_cached(
-                    "UPDATE workspace_file_versions SET valid_until = ?2
-                 WHERE file_version_id = ?1 AND valid_until IS NULL",
-                )?;
-                for id in closed_ids {
-                    assert_eq!(
-                        close.execute(params![id, revision])?,
-                        1,
-                        "one open input version"
-                    );
-                }
-            }
+            super::versioned_relation::close_open_intervals_in_tx(
+                tx,
+                "workspace_file_versions",
+                "file_version_id",
+                closed_ids,
+                revision,
+            )?;
             {
                 let mut insert = tx.prepare_cached(
                     "INSERT INTO workspace_file_versions(
                    workspace_id, lang, generation, input_kind, rel_path, blob_oid,
-                   projection_digest, valid_from, file_present
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                   projection_digest, valid_from, file_present, decision_digest, assignment_digest
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 )?;
                 for (kind, row) in replacements {
+                    if row.csharp_decision.is_some() {
+                        assert!(
+                            lang == "csharp" && *kind == WorkspaceInputKind::Source,
+                            "only C# source file versions carry decisions"
+                        );
+                    }
                     insert.execute(params![
                         workspace_id.as_str(),
                         lang,
@@ -1332,19 +1569,14 @@ pub(super) fn publish_workspace_input_changes(
                         row.projection_digest,
                         revision,
                         row.file_present,
+                        row.csharp_decision
+                            .as_ref()
+                            .map(|d| d.decision_digest.as_slice()),
+                        row.csharp_decision
+                            .as_ref()
+                            .map(|d| d.assignment_digest.as_slice()),
                     ])?;
                     let file_version_id = tx.last_insert_rowid();
-                    if let Some(decision) = row.csharp_decision {
-                        assert!(
-                            lang == "csharp" && *kind == WorkspaceInputKind::Source,
-                            "only C# source file versions carry decisions"
-                        );
-                        tx.execute(
-                            "INSERT INTO csharp_file_version_decisions(file_version_id, decision_digest, assignment_digest)
-                             VALUES(?1, ?2, ?3)",
-                            params![file_version_id, decision.decision_digest.as_slice(), decision.assignment_digest.as_slice()],
-                        )?;
-                    }
                     inserted.insert((*kind, row.relative_path.to_owned()), file_version_id);
                 }
             }
@@ -1404,7 +1636,9 @@ pub(super) fn publish_workspace_input_changes(
         )?;
     }
     super::dependency_file_evidence::publish_with_acquired(tx, &snapshot, effective_acquired)?;
+    let candidate_owner = super::candidate_isolation::candidate_fence_on_writer(tx, workspace_id);
     if lang == "rust"
+        && candidate_owner.is_none()
         && previous_acquired_effect
             != super::rust_acquired_cargo_config::selected(
                 tx,
@@ -1427,14 +1661,23 @@ pub(super) fn publish_workspace_input_changes(
             params![workspace_id.as_str(), generation.get()],
         )?;
     }
-    super::csharp_compilation::publish(tx, &snapshot)?;
     if lang == super::csharp_compilation::STORAGE_LANGUAGE {
         let changed = closed_ids
             .iter()
             .copied()
             .chain(inserted.values().copied())
             .collect::<Vec<_>>();
-        super::csharp_compilation::extent::publish(tx, &snapshot, head, &changed, budget)?;
+        if let Some(owner) = candidate_owner {
+            let selected = snapshot.clone();
+            let budget = budget.clone();
+            super::candidate_isolation::stage_final_publication(owner, move |tx| {
+                super::csharp_compilation::publish(tx, &selected)?;
+                super::csharp_compilation::extent::publish(tx, &selected, head, &changed, &budget)
+            });
+        } else {
+            super::csharp_compilation::publish(tx, &snapshot)?;
+            super::csharp_compilation::extent::publish(tx, &snapshot, head, &changed, budget)?;
+        }
     }
     if predecessor_complete && replacements_complete || selected_decisions_complete(tx, &snapshot)?
     {
@@ -1689,35 +1932,40 @@ pub(in crate::analyzer::store) fn seed_rust_head_manifest_set_digest(
     Ok(digest)
 }
 
-fn collect_computed_rust_manifest_set_digests_for_blob(
+/// Computed digests a retain may invalidate: only blobs not yet retained can be
+/// inserted, so already-retained blobs never materialize revision history.
+fn collect_computed_rust_manifest_set_digests_for_blobs(
     tx: &Transaction<'_>,
-    content_oid: &str,
-) -> Result<Vec<(String, i64, i64)>> {
-    let mut stmt = tx.prepare_cached(
+    blobs: &[(&str, &[u8])],
+    affected: &mut HashSet<(String, i64, i64)>,
+) -> Result<()> {
+    let placeholders = vec!["?"; blobs.len()].join(", ");
+    let sql = format!(
         "SELECT DISTINCT d.workspace_id, d.generation, d.revision
          FROM rust_workspace_manifest_versions AS mv
          JOIN rust_snapshot_manifest_set_digests AS d
-           ON d.workspace_id = mv.workspace_id
-          AND d.lang = 'rust'
-          AND d.generation = mv.generation
-          AND d.revision >= mv.valid_from
+           ON d.workspace_id = mv.workspace_id AND d.lang = 'rust'
+          AND d.generation = mv.generation AND d.revision >= mv.valid_from
           AND (mv.valid_until IS NULL OR d.revision < mv.valid_until)
-         WHERE mv.blob_oid = ?1
-           AND COALESCE(mv.file_present, 1) = 1
-           AND d.state = 'computed'",
-    )?;
-    let rows = stmt
-        .query_map(params![content_oid], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows)
+         WHERE mv.blob_oid IN ({placeholders})
+           AND COALESCE(mv.file_present, 1) = 1 AND d.state = 'computed'
+           AND NOT EXISTS(SELECT 1 FROM workspace_input_sources AS s WHERE s.content_oid = mv.blob_oid)"
+    );
+    let mut stmt = tx.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params_from_iter(blobs.iter().map(|(oid, _)| oid)))?;
+    while let Some(row) = rows.next()? {
+        affected.insert((row.get(0)?, row.get(1)?, row.get(2)?));
+    }
+    Ok(())
 }
 
 fn recompute_rust_manifest_set_digests(
     tx: &Transaction<'_>,
     affected: &[(String, i64, i64)],
 ) -> Result<()> {
+    if affected.is_empty() {
+        return Ok(());
+    }
     let mut update = tx.prepare_cached(
         "UPDATE rust_snapshot_manifest_set_digests
          SET state = 'computed', manifest_set_digest = ?4
@@ -1901,26 +2149,13 @@ fn selected_decisions_complete(
     if snapshot.lang != "csharp" {
         return Ok(true);
     }
-    Ok(!conn.query_row("SELECT EXISTS(SELECT 1 FROM workspace_file_versions AS files LEFT JOIN csharp_file_version_decisions AS decisions ON decisions.file_version_id=files.file_version_id WHERE files.workspace_id=?1 AND files.lang=?2 AND files.generation=?3 AND files.input_kind='source' AND files.valid_from<=?4 AND (files.valid_until IS NULL OR ?4<files.valid_until) AND decisions.file_version_id IS NULL)",
+    Ok(!conn.query_row("SELECT EXISTS(SELECT 1 FROM workspace_file_versions AS files WHERE files.workspace_id=?1 AND files.lang=?2 AND files.generation=?3 AND files.input_kind='source' AND files.valid_from<=?4 AND (files.valid_until IS NULL OR ?4<files.valid_until) AND files.decision_digest IS NULL)",
         params![snapshot.workspace_id.as_str(), snapshot.lang, snapshot.generation.get(), snapshot.revision], |row|row.get::<_,bool>(0))?)
 }
 
 /// Acquisition is part of selection identity, including external-only edits.
 #[doc(hidden)]
-pub fn bind_acquired_configuration_digest(
-    configuration: crate::analyzer::semantic::ids::StableDigest,
-    acquired: Option<[u8; 32]>,
-) -> crate::analyzer::semantic::ids::StableDigest {
-    let Some(acquired) = acquired else {
-        return configuration;
-    };
-    let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
-        b"bifrost.captured-configuration-with-acquired-cargo.v1",
-    );
-    hash.field("configuration", configuration.as_bytes());
-    hash.field("acquired-cargo-config", &acquired);
-    crate::analyzer::semantic::ids::StableDigest::from_array(hash.finish())
-}
+pub use brokk_bifrost_store_api::workspace_inputs::bind_acquired_configuration_digest;
 
 #[cfg(test)]
 mod tests {
@@ -2334,6 +2569,20 @@ mod tests {
         use brokk_bifrost_core::analyzer::project::{BoundedListingResolver, ListingUnknown};
         struct Fixed;
         impl BoundedListingResolver for Fixed {
+            fn any_omitted_configuration_file(
+                &self,
+                keep: &dyn Fn(
+                    &str,
+                    brokk_bifrost_core::analyzer::project::BoundedConfigurationEntry,
+                ) -> bool,
+                _: &dyn Fn(&str) -> bool,
+                _: &brokk_bifrost_core::CancellationToken,
+            ) -> std::result::Result<
+                bool,
+                brokk_bifrost_core::analyzer::project::ConfigurationListingError,
+            > {
+                Ok(keep("fixed", brokk_bifrost_core::analyzer::project::BoundedConfigurationEntry::UnmaterializedFile))
+            }
             fn omitted_files(
                 &self,
                 _: &[&str],
@@ -2537,8 +2786,8 @@ mod tests {
         let decisions: Vec<(String, String)> = conn
             .prepare(
                 "SELECT versions.lang, versions.input_kind
-                 FROM csharp_file_version_decisions AS decisions
-                 JOIN workspace_file_versions AS versions USING(file_version_id)
+                 FROM workspace_file_versions AS versions
+                 WHERE versions.decision_digest IS NOT NULL
                  ORDER BY versions.file_version_id",
             )
             .unwrap()
@@ -2692,7 +2941,15 @@ mod selected_set_certificate_tests {
             if step % 5 == 0 && !files.is_empty() {
                 let selected = snapshot.clone();
                 store.execute_selection_publication(move |conn| {
-                    conn.execute("DELETE FROM csharp_file_version_decisions WHERE file_version_id=(SELECT file_version_id FROM workspace_file_versions WHERE workspace_id=?1 AND lang='csharp' AND generation=0 AND valid_until IS NULL LIMIT 1)",[selected.workspace_id.as_str()]).unwrap();
+                    let key = params![selected.workspace_id.as_str(), selected.lang, selected.generation.0, selected.revision];
+                    let certificate = || conn.query_row("SELECT EXISTS(SELECT 1 FROM workspace_selected_set_completeness WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND revision=?4)", key, |row| row.get::<_, bool>(0)).unwrap();
+                    assert!(certificate());
+                    let target = "file_version_id=(SELECT file_version_id FROM workspace_file_versions WHERE workspace_id=?1 AND lang='csharp' AND generation=0 AND valid_until IS NULL LIMIT 1)";
+                    conn.execute(&format!("UPDATE workspace_file_versions SET decision_digest=zeroblob(32), assignment_digest=zeroblob(32) WHERE {target}"), [selected.workspace_id.as_str()]).unwrap();
+                    assert!(!certificate(), "digest change must invalidate the certificate");
+                    conn.execute("INSERT INTO workspace_selected_set_completeness(workspace_id,lang,generation,revision) VALUES(?1,?2,?3,?4)", key).unwrap();
+                    conn.execute(&format!("UPDATE workspace_file_versions SET decision_digest=NULL, assignment_digest=NULL WHERE {target}"), [selected.workspace_id.as_str()]).unwrap();
+                    assert!(!certificate(), "digest retraction must invalidate the certificate");
                 });
                 let read = store.begin_update_projection_read().unwrap();
                 assert!(
@@ -2940,6 +3197,172 @@ mod rust_manifest_set_tests {
                 );
                 assert_eq!(selection_epoch(conn, &s3), 0);
             }
+        });
+    }
+
+    #[test]
+    fn batched_configuration_retention_uses_constant_statements() {
+        use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+        use std::sync::{Arc, Mutex};
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.execute_selection_publication(|conn| {
+            let tx = conn.unchecked_transaction().unwrap();
+            let inputs: Vec<_> = (0..250)
+                .map(|i| cfg_input(&format!("{i}.toml"), format!("content-{i}").as_bytes()))
+                .collect();
+            let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+            let captured = Arc::clone(&seen);
+            let _listener = attach_listener(
+                &tx,
+                Arc::new(move |event| {
+                    if let ListenerEvent::Statement { sql: Some(sql), .. } = event {
+                        captured.lock().unwrap().push(sql.to_owned());
+                    }
+                }),
+            );
+            retain_configuration_inputs(&tx, &[]).unwrap();
+            assert!(seen.lock().unwrap().is_empty());
+            retain_configuration_inputs(&tx, &inputs.iter().collect::<Vec<_>>()).unwrap();
+            let statements = std::mem::take(&mut *seen.lock().unwrap());
+            let direct: Vec<_> = statements.iter().filter(|s| !s.starts_with("--")).collect();
+            // Fixed-arity batches, not one statement per input: 4 lookups of at
+            // most 64 OIDs, then 64/8/1-row insert and verify statements.
+            assert!(direct.len() <= inputs.len() / 8, "{direct:?}");
+            assert_eq!(
+                direct
+                    .iter()
+                    .filter(|s| s.contains("rust_workspace_manifest_versions"))
+                    .count(),
+                inputs.len().div_ceil(64),
+                "batched Rust digest lookups, not one per blob: {direct:?}"
+            );
+            drop(_listener);
+            tx.rollback().unwrap();
+        });
+    }
+
+    #[test]
+    fn batched_configuration_retention_bounds_statement_payload() {
+        use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+        use std::sync::{Arc, Mutex};
+
+        const MIB: usize = 1 << 20;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.execute_selection_publication(|conn| {
+            let tx = conn.unchecked_transaction().unwrap();
+            // 3 MiB + 3 MiB exceed the 4 MiB budget; the 5 MiB input exceeds it
+            // alone; the two small inputs share one chunk.
+            let inputs: Vec<_> = [
+                (3 * MIB, b'a'),
+                (3 * MIB, b'b'),
+                (5 * MIB, b'c'),
+                (1, b'd'),
+                (1, b'e'),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (len, byte))| cfg_input(&format!("{i}.toml"), &vec![byte; len]))
+            .collect();
+            let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+            let captured = Arc::clone(&seen);
+            let listener = attach_listener(
+                &tx,
+                Arc::new(move |event| {
+                    if let ListenerEvent::Statement { sql: Some(sql), .. } = event {
+                        captured.lock().unwrap().push(sql.to_owned());
+                    }
+                }),
+            );
+            retain_configuration_inputs(&tx, &inputs.iter().collect::<Vec<_>>()).unwrap();
+            drop(listener);
+            let statements = std::mem::take(&mut *seen.lock().unwrap());
+            let count = |prefix: &str| statements.iter().filter(|s| s.starts_with(prefix)).count();
+            // [3 MiB] [3 MiB] [5 MiB] alone, then the two small rows as 1-row statements.
+            assert_eq!(
+                count("INSERT OR IGNORE INTO workspace_input_sources"),
+                5,
+                "{statements:?}"
+            );
+            assert_eq!(count("WITH requested"), 5, "{statements:?}");
+            let stored: i64 = tx
+                .query_row("SELECT count(*) FROM workspace_input_sources", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(stored, 5);
+            tx.rollback().unwrap();
+        });
+    }
+
+    #[test]
+    fn batched_configuration_retention_edges() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.execute_selection_publication(|conn| {
+            let tx = conn.unchecked_transaction().unwrap();
+            retain_configuration_inputs(&tx, &[]).unwrap();
+            let inputs: Vec<_> = (0..405)
+                .map(|i| cfg_input(&format!("{i}.toml"), format!("content-{i}").as_bytes()))
+                .collect();
+            let mut refs: Vec<_> = inputs.iter().collect();
+            refs.push(&inputs[0]);
+            retain_configuration_inputs(&tx, &refs).unwrap();
+            retain_configuration_inputs(&tx, &refs).unwrap();
+            let count: i64 = tx
+                .query_row("SELECT count(*) FROM workspace_input_sources", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 405);
+            let mut bad = cfg_input("bad.toml", b"content-0");
+            bad.source_bytes = b"conflict".to_vec().into_boxed_slice();
+            let err = retain_configuration_inputs(&tx, &[&inputs[0], &bad]).unwrap_err();
+            assert!(err.to_string().contains("bad.toml"));
+            tx.rollback().unwrap();
+        });
+    }
+
+    #[test]
+    fn batched_rust_manifest_retention_matches_individual() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws_id("batch-retain");
+        let a = cfg_input("Cargo.toml", b"first manifest");
+        let b = cfg_input("sub/Cargo.toml", b"second manifest");
+        let rows = [
+            WorkspaceFileRow {
+                rel_path: a.relative_path.clone(),
+                blob_oid: a.content_oid(),
+                decision: None,
+            },
+            WorkspaceFileRow {
+                rel_path: b.relative_path.clone(),
+                blob_oid: b.content_oid(),
+                decision: None,
+            },
+        ];
+        // Both manifests absent: each retain fires the invalidating insert
+        // trigger on the same computed digest.
+        let snap = sync_rust(&store, &workspace, &rows, &[]);
+        store.execute_selection_publication(move |conn| {
+            let tx = conn.unchecked_transaction().unwrap();
+            assert!(matches!(
+                read_rust_snapshot_manifest_set_digest(&tx, &snap).unwrap(),
+                RetainedManifestSet::Recorded(_)
+            ));
+            tx.execute_batch("SAVEPOINT compare").unwrap();
+            a.retain(&tx).unwrap();
+            b.retain(&tx).unwrap();
+            let individual = read_rust_snapshot_manifest_set_digest(&tx, &snap).unwrap();
+            tx.execute_batch("ROLLBACK TO compare; RELEASE compare")
+                .unwrap();
+            retain_configuration_inputs(&tx, &[&a, &b]).unwrap();
+            let batched = read_rust_snapshot_manifest_set_digest(&tx, &snap).unwrap();
+            assert_eq!(individual, batched);
+            assert_eq!(
+                batched,
+                RetainedManifestSet::Recorded(legacy_manifest_set_digest(&tx, &snap))
+            );
+            tx.rollback().unwrap();
         });
     }
 
@@ -3254,7 +3677,14 @@ mod rust_manifest_set_tests {
                 // Retaining a blob already in the stale mirror must NOT promote the
                 // already-`never_computed` digest back to `computed`.
                 let tx = conn.unchecked_transaction().unwrap();
-                cfg_input("Cargo.toml", manifest_bytes).retain(&tx).unwrap();
+                retain_configuration_inputs(
+                    &tx,
+                    &[
+                        &cfg_input("Cargo.toml", manifest_bytes),
+                        &cfg_input("other.toml", b"new"),
+                    ],
+                )
+                .unwrap();
                 tx.commit().unwrap();
                 assert_eq!(
                     read_rust_snapshot_manifest_set_digest(conn, &s).unwrap(),
@@ -3382,6 +3812,153 @@ pub(super) mod projection_incarnation_tests {
                 .unwrap(),
             new
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16342: M4b review round 2: adopting an old generation published an undiscoverable head"
+    )]
+    fn publish_heads_refuses_stale_seed_generation() {
+        use brokk_bifrost_store_api::snapshot::{
+            PublishWorkspaceHeadsRefusal, SeedWorkspaceEpochs, SeedWorkspaceOutcome,
+        };
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store
+            .initialize_candidate_build_epochs(
+                &[("rust".into(), "projection-aba".into())],
+                "seed-resolution",
+                None,
+            )
+            .unwrap();
+        let source = sync_recreated_rust_projection(&store, b"pub fn present() {}");
+        let source = [(source.lang.clone(), source)].into_iter().collect();
+        let destination = WorkspaceId("b".repeat(64));
+        let outcome = store
+            .seed_workspace(
+                &source,
+                &destination,
+                &[SeedWorkspaceEpochs {
+                    lang: "rust".into(),
+                    analysis: "projection-aba".into(),
+                    resolution: "seed-resolution".into(),
+                    semantic_ir: None,
+                }],
+            )
+            .unwrap();
+        let SeedWorkspaceOutcome::Seeded {
+            snapshots,
+            pin: _pin,
+        } = outcome
+        else {
+            panic!("seed refused: {outcome:?}");
+        };
+        let snapshot = snapshots["rust"].clone();
+        let generation = store
+            .ensure_language_epoch_value("rust", "projection-next")
+            .unwrap();
+        assert_ne!(generation, snapshot.generation);
+        assert_eq!(
+            store.publish_workspace_heads(&snapshots).unwrap(),
+            Err(PublishWorkspaceHeadsRefusal::StaleGeneration(snapshot))
+        );
+        let conn = store.conn.lock().unwrap();
+        let heads: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM workspace_heads WHERE workspace_id=?1",
+                [destination.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(heads, 0);
+    }
+
+    #[test]
+    fn publish_heads_preserves_completeness_and_refuses_atomically() {
+        use brokk_bifrost_store_api::snapshot::{PublishWorkspaceHeadsRefusal, WorkspaceSnapshots};
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let snapshot = sync_recreated_rust_projection(&store, b"pub fn present() {}");
+        let key = snapshot.clone();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute("DELETE FROM workspace_heads WHERE workspace_id=?1 AND lang=?2 AND generation=?3", params![key.workspace_id.as_str(), key.lang, key.generation.0])?;
+            conn.execute("INSERT OR IGNORE INTO workspace_selected_set_completeness(workspace_id,lang,generation,revision) VALUES (?1,?2,?3,?4)", params![key.workspace_id.as_str(), key.lang, key.generation.0, key.revision])?;
+            Ok::<_, rusqlite::Error>(())
+        }).unwrap();
+        let mut snapshots = WorkspaceSnapshots::default();
+        snapshots.insert(snapshot.lang.clone(), snapshot.clone());
+        let mut missing = snapshot.clone();
+        missing.lang = "zz-missing".into();
+        snapshots.insert(missing.lang.clone(), missing.clone());
+        assert_eq!(
+            store.publish_workspace_heads(&snapshots).unwrap(),
+            Err(PublishWorkspaceHeadsRefusal::RevisionMissingOrRetiring(
+                missing.clone()
+            ))
+        );
+        assert_eq!(
+            store
+                .workspace_snapshots_for_langs(
+                    &snapshot.workspace_id,
+                    std::slice::from_ref(&snapshot.lang),
+                    &[(snapshot.lang.clone(), snapshot.generation)]
+                        .into_iter()
+                        .collect()
+                )
+                .unwrap()
+                .len(),
+            0
+        );
+        snapshots.remove(&missing.lang);
+        assert_eq!(store.publish_workspace_heads(&snapshots).unwrap(), Ok(()));
+        assert_eq!(
+            store.publish_workspace_heads(&snapshots).unwrap(),
+            Err(PublishWorkspaceHeadsRefusal::HeadAlreadyExists(
+                snapshot.clone()
+            ))
+        );
+        let key = snapshot.clone();
+        store
+            .conn
+            .execute_fixture(move |conn| {
+                assert!(selected_set_complete(conn, &key).unwrap());
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn publish_heads_refuses_retiring_and_does_not_invent_completeness() {
+        use brokk_bifrost_store_api::snapshot::{PublishWorkspaceHeadsRefusal, WorkspaceSnapshots};
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let snapshot = sync_recreated_rust_projection(&store, b"pub fn present() {}");
+        {
+            let conn = store.conn.lock().unwrap();
+            let key = params![
+                snapshot.workspace_id.as_str(),
+                snapshot.lang,
+                snapshot.generation.0,
+                snapshot.revision
+            ];
+            conn.execute("DELETE FROM workspace_heads WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND revision=?4", key).unwrap();
+            conn.execute("UPDATE workspace_revisions SET retiring=1 WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND revision=?4", key).unwrap();
+        }
+        let snapshots = WorkspaceSnapshots::from_iter([(snapshot.lang.clone(), snapshot.clone())]);
+        assert_eq!(
+            store.publish_workspace_heads(&snapshots).unwrap(),
+            Err(PublishWorkspaceHeadsRefusal::RevisionMissingOrRetiring(
+                snapshot.clone()
+            ))
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("UPDATE workspace_revisions SET retiring=0 WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND revision=?4", params![snapshot.workspace_id.as_str(), snapshot.lang, snapshot.generation.0, snapshot.revision]).unwrap();
+            assert!(!selected_set_complete(&conn, &snapshot).unwrap());
+        }
+        assert_eq!(store.publish_workspace_heads(&snapshots).unwrap(), Ok(()));
+        let conn = store.conn.lock().unwrap();
+        assert!(!selected_set_complete(&conn, &snapshot).unwrap());
     }
 
     fn sync_recreated_rust_projection(store: &AnalyzerStore, source: &[u8]) -> WorkspaceSnapshotId {
@@ -3623,6 +4200,10 @@ pub(super) mod projection_incarnation_tests {
         )
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: fixture publication inspection"
+    )]
     fn assert_paused_crate_publication(later: LaterReconcile) {
         use super::super::rust_crates::{
             derivation_identity, rust_package_route_publication_exists,
@@ -3669,10 +4250,68 @@ pub(super) mod projection_incarnation_tests {
             LaterReconcile::Staged | LaterReconcile::StagedWithLateInterval
         );
         let complete_r3 = matches!(later, LaterReconcile::Complete | LaterReconcile::Staged);
+        let late_summary = if inject_late_interval {
+            // Publish a real detached summary in another workspace, so the
+            // late writer can attach it without inventing its sealed rows.
+            let oid = Oid::hash_object(git2::ObjectType::Blob, b"").unwrap();
+            seal_empty_rust_source(&store, oid, generation);
+            let other = store
+                .sync_workspace_inputs_with_rust_listing(
+                    &WorkspaceId("b".repeat(64)),
+                    "rust",
+                    generation,
+                    &[super::super::WorkspaceFileRow {
+                        rel_path: "late.rs".into(),
+                        blob_oid: oid,
+                        decision: None,
+                    }],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    Some(super::super::RustListingInput::new(
+                        super::super::rust_source_listing_derivation_identity(),
+                        Vec::new(),
+                    )),
+                )
+                .unwrap();
+            let seeded = store.reconcile_rust_crates(&other).unwrap();
+            assert!(seeded.failed.is_empty(), "{seeded:?}");
+            Some(
+                store
+                    .read_conn()
+                    .unwrap()
+                    .query_row(
+                        "SELECT version.unit_key,version.summary_id
+                 FROM resolution_unit_summary_versions version
+                 JOIN rust_resolution_unit_summary_versions attachment
+                   USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
+                 WHERE version.workspace_id=?1 AND version.valid_until IS NULL",
+                        [other.workspace_id.as_str()],
+                        |row| Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
         let retired: Vec<_> = pause_r3
             .then(|| super::super::WorkspaceFileRow {
                 rel_path: "retired.rs".into(),
-                blob_oid: Oid::hash_object(git2::ObjectType::Blob, b"fn retired() {}").unwrap(),
+                blob_oid: Oid::hash_object(
+                    git2::ObjectType::Blob,
+                    if inject_late_interval {
+                        &b""[..]
+                    } else {
+                        &b"fn retired() {}"[..]
+                    },
+                )
+                .unwrap(),
                 decision: None,
             })
             .into_iter()
@@ -3723,21 +4362,19 @@ pub(super) mod projection_incarnation_tests {
             .expect("hook advanced head");
         if inject_late_interval {
             let writer = competing_writer(&store);
+            let (late_key, late_summary) = late_summary.unwrap();
+            let late_workspace = r3.workspace_id.as_str().to_owned();
+            let late_revision = r3.revision;
             BEFORE_PUBLICATION.with(|slot| {
                 *slot.borrow_mut() = Some((
                     PublicationBoundary::Routes,
                     Box::new(move || {
                         writer.conn.execute_fixture(move |conn| {
-                            assert_eq!(
-                                conn.execute(
-                                    "INSERT INTO rust_crate_versions(
-                                        workspace_id,lang,generation,crate_key,valid_from,topology_id)
-                                     SELECT workspace_id,lang,generation,zeroblob(32),?1,topology_id
-                                     FROM rust_crate_versions WHERE valid_until IS NULL",
-                                    [r2_revision],
-                                ).unwrap(),
-                                1
-                            );
+                            // The route fence now reads summary-side state: a
+                            // legacy-only interval no longer changes its set.
+                            conn.execute("INSERT INTO rust_unit_manifest_bindings(workspace_id,lang,generation,unit_key,valid_from,eligible) VALUES(?1,'rust',?2,?3,?4,1)", params![late_workspace,generation.get(),late_key,late_revision]).unwrap();
+                            conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(?1,'rust',?2,?3,?4,?5)", params![late_workspace,generation.get(),late_key,late_revision,late_summary]).unwrap();
+                            conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(?1,'rust',?2,?3,?4,?5)", params![late_workspace,generation.get(),late_key,late_revision,late_summary]).unwrap();
                         });
                     }),
                 ));
@@ -3754,15 +4391,15 @@ pub(super) mod projection_incarnation_tests {
         store.conn.execute(move |conn| {
             let visible: i64 = conn
                 .query_row(
-                    "SELECT count(*) FROM rust_crate_versions
-                 WHERE workspace_id=?1 AND generation=?2
+                    "SELECT count(*) FROM resolution_unit_summary_versions
+                 WHERE lang='rust' AND workspace_id=?1 AND generation=?2
                    AND valid_from<=?3 AND (valid_until IS NULL OR ?3<valid_until)",
                     params![r3.workspace_id.as_str(), r3.generation.get(), r3.revision],
                     |row| row.get(0),
                 )
                 .unwrap();
-            // Only the fixture bypass can leave the late interval. On that
-            // failure the original interval must also remain open.
+            // The failed set check retains the original summary and the
+            // competing writer's newly attached summary.
             assert_eq!(visible, 2 * i64::from(inject_late_interval));
             let marker: i64 = conn.query_row(
                 "SELECT revision FROM rust_crate_reconciliations WHERE workspace_id=?1 AND generation=?2",
@@ -3960,7 +4597,8 @@ pub(super) mod projection_incarnation_tests {
             )
             .unwrap();
             let blob = tx.last_insert_rowid();
-            let version = super::super::source_facts::SOURCE_FACTS_VERSION;
+            let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(crate::analyzer::Language::Rust);
+            let version = identity.facts_version;
             tx.execute(
                 "INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,
                      stored_unit_count,range_count,signature_count,signature_metadata_count,
@@ -3973,9 +4611,9 @@ pub(super) mod projection_incarnation_tests {
             tx.execute(
                 "INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,
                      occurrence_count,declaration_count,declaration_unit_count,node_count,
-                     role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state)
-                 VALUES(?1,?2,0,1,0,0,0,0,0,10,0,'building')",
-                params![blob, version],
+                     role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state,structural_format_identity)
+                 VALUES(?1,?2,0,1,0,0,0,0,0,10,0,'building',?3)",
+                params![blob, version, identity.witness.as_ref().map(|w| w.as_slice())],
             )
             .unwrap();
             // The topology can see a blob before it can publish a summary.
@@ -3985,24 +4623,19 @@ pub(super) mod projection_incarnation_tests {
                 "INSERT INTO source_occurrence_arenas VALUES(?1,jsonb('[[0,0,1,1,0]]'))",
                 "INSERT INTO source_structural_facts(blob_id,nodes,roles,occurrence_roles)
                  VALUES(?1,jsonb('[]'),jsonb('[]'),jsonb('[]'))",
-                "INSERT INTO source_rust_module_manifests(
-                    blob_id,facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance)
-                 VALUES(?1,1,0,0,0,0)",
+                "INSERT INTO source_rust_manifests(
+                    blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,
+                    item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,
+                    macro_contexts_version,census_version,impl_count,boundary_count,arguments_version)
+                 VALUES(?1,1,0,0,0,0,2,4,0,1,1,1,1,0,0,1)",
                 "INSERT INTO source_rust_module_scopes(blob_id,ordinal,module_name,imports_macros)
                  VALUES(?1,0,'',1)",
                 "INSERT INTO source_rust_module_inventory(blob_id,ordinal,parent_scope_ordinal,module_name)
                  VALUES(?1,0,0,'')",
-                "INSERT INTO source_rust_item_manifests(
-                    blob_id,facts_version,logical_rows,payload_bytes,macro_facts_version,
-                    type_forms_version,macro_contexts_version)
-                 VALUES(?1,2,4,0,1,1,1)",
                 "INSERT INTO source_rust_item_syntax VALUES(?1,0,0)",
                 "INSERT INTO source_rust_item_contexts(
                     blob_id,occurrence_id,ordinal,context_kind,start_byte,end_byte,provenance)
                  VALUES(?1,0,0,0,0,0,0)",
-                "INSERT INTO source_rust_impl_census_files(
-                    blob_id,census_version,impl_count,boundary_count,arguments_version)
-                 VALUES(?1,1,0,0,1)",
                 "UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1",
             ] {
                 tx.execute(sql, [blob]).unwrap();
@@ -4025,7 +4658,7 @@ pub(super) mod projection_incarnation_tests {
                 blob,
                 "rust",
                 &resolution,
-                &cancellation
+                &mut Default::default(), &cancellation
             ).unwrap());
             assert!(
                 super::super::surface_relations::member_has_admitted_facts(&tx, blob).unwrap(),
@@ -4050,7 +4683,7 @@ pub(super) mod projection_incarnation_tests {
         let publication = |conn: &Connection| {
             let topology = conn
                 .query_row(
-                    "SELECT topology_id FROM rust_crate_versions WHERE valid_until IS NULL",
+                    "SELECT summary_id FROM resolution_unit_summary_versions WHERE lang='rust' AND valid_until IS NULL",
                     [],
                     |row| row.get::<_, i64>(0),
                 )
@@ -4125,9 +4758,9 @@ pub(super) mod projection_incarnation_tests {
 
         let crate_versions = |conn: &Connection, snapshot: &WorkspaceSnapshotId| {
             conn.prepare(
-                "SELECT topology_id, valid_until FROM rust_crate_versions
+                "SELECT summary_id, valid_until FROM resolution_unit_summary_versions
                  WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND valid_from=?3
-                 ORDER BY topology_id, valid_until",
+                 ORDER BY summary_id, valid_until",
             )
             .unwrap()
             .query_map(
@@ -4255,18 +4888,29 @@ pub(super) mod projection_incarnation_tests {
         let generation = snapshot.generation;
         let report = store.reconcile_rust_crates(&snapshot).unwrap();
         assert!(report.failed.is_empty(), "{report:?}");
+        // This race deliberately starts before the old blob has Rust facts;
+        // production must not certify that incomplete roster. Mark the test
+        // fixture certified solely to reach the later competing-writer fence.
+        store.conn.execute_fixture(|conn| {
+            conn.execute(
+                "UPDATE rust_unit_manifest_binding_receipts SET discovery_complete=1",
+                [],
+            )
+            .unwrap();
+        });
 
-        let topology_and_marker = |conn: &Connection| {
+        let summary_and_marker = |conn: &Connection| {
             conn.query_row(
-                "SELECT topology_id, route_publication_attempt
-                 FROM rust_crate_versions JOIN rust_crate_reconciliations USING(workspace_id,generation)
-                 WHERE valid_until IS NULL",
+                "SELECT summary_id, route_publication_attempt
+                 FROM resolution_unit_summary_versions JOIN rust_crate_reconciliations USING(workspace_id,generation)
+                 WHERE lang='rust' AND valid_until IS NULL",
                 [],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, [u8; 16]>(1)?)),
             )
             .unwrap()
         };
-        let (old_topology, old_attempt) = store.conn.execute(move |conn| topology_and_marker(conn));
+        let (old_publication, old_attempt) =
+            store.conn.execute(move |conn| summary_and_marker(conn));
         let old_summary = store.conn.execute_fixture(|conn| {
             let summary = conn
                 .query_row(
@@ -4328,8 +4972,8 @@ pub(super) mod projection_incarnation_tests {
             "warm reconcile failed before materializing the old summary inputs: {result:?}"
         );
         store.conn.execute(move |conn| {
-            let (new_topology, attempt) = topology_and_marker(conn);
-            assert_ne!(new_topology, old_topology);
+            let (new_publication, attempt) = summary_and_marker(conn);
+            assert_ne!(new_publication, old_publication);
             assert_eq!(attempt, old_attempt);
             let receipt: bool = conn
                 .query_row(
@@ -4352,18 +4996,83 @@ pub(super) mod projection_incarnation_tests {
             let wrong_binding: bool = conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM rust_resolution_unit_summary_versions
-                 WHERE summary_id=?1 AND topology_id=?2)",
-                    params![old_summary, new_topology],
+                 WHERE summary_id=?1)",
+                    [old_summary],
                     |row| row.get(0),
                 )
                 .unwrap();
             assert!(
                 !wrong_binding,
-                "the old summary was bound to the replacement topology"
+                "the old summary was rebound after the competing publication"
             );
         });
         let error = result.expect_err("the summary job with a withdrawn receipt must fail");
         assert!(error.is_stale_generation(), "{error:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19394: a carried summary can leave complete after staging but before publication"
+    )]
+    fn carried_summary_rebuilt_before_publication_is_not_attached() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let (source, oid) = detached_retry_snapshot(&store);
+        seal_empty_rust_source(&store, oid, source.generation);
+        let report = store.reconcile_rust_crates(&source).unwrap();
+        assert!(report.failed.is_empty(), "{report:?}");
+        let summary: i64 = store.conn.execute(|conn| conn.query_row(
+            "SELECT summary_id FROM rust_content_frontiers WHERE summary_id IS NOT NULL AND publication_context IS NOT NULL", [], |row| row.get(0)
+        ).expect("source must publish an attested summary"));
+        let target = store
+            .sync_workspace_inputs_with_rust_listing(
+                &WorkspaceId("b".repeat(64)),
+                "rust",
+                source.generation,
+                &[super::super::WorkspaceFileRow {
+                    rel_path: "orphan.rs".into(),
+                    blob_oid: oid,
+                    decision: None,
+                }],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                Some(super::super::RustListingInput::new(
+                    super::super::rust_source_listing_derivation_identity(),
+                    Vec::new(),
+                )),
+            )
+            .unwrap();
+        let writer = competing_writer(&store);
+        BEFORE_PUBLICATION.with(|slot| {
+            *slot.borrow_mut() = Some((PublicationBoundary::SummaryInputs, Box::new(move || {
+                writer.conn.execute_fixture(move |conn| {
+                    assert_eq!(conn.execute("UPDATE resolution_unit_summaries SET publication_state='building',output_digest=NULL WHERE summary_id=?1 AND publication_state='complete'", [summary]).unwrap(), 1);
+                });
+            })));
+        });
+        let result = store.reconcile_rust_crates(&target);
+        assert!(
+            BEFORE_PUBLICATION.with(|slot| slot.borrow_mut().take().is_none()),
+            "the publication boundary must run: {result:?}"
+        );
+        let error = result.expect_err("the carried candidate must be rechecked");
+        assert!(error.is_stale_resolution(), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("carried Rust summary changed before publication"),
+            "the transaction recheck must refuse the building summary: {error:?}"
+        );
+        store.conn.execute(move |conn| {
+            let attached: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM resolution_unit_summary_versions WHERE workspace_id=?1 AND summary_id=?2)", params![target.workspace_id.as_str(), summary], |row| row.get(0)).unwrap();
+            assert!(!attached, "the building summary must not attach to the target");
+        });
     }
 
     fn assert_superseded_rust_summary_preserves_winner(boundary: PublicationBoundary) {
@@ -4383,6 +5092,16 @@ pub(super) mod projection_incarnation_tests {
         let generation = snapshot.generation;
         let report = store.reconcile_rust_crates(&snapshot).unwrap();
         assert!(report.failed.is_empty(), "{report:?}");
+        // This race deliberately starts before the old blob has Rust facts;
+        // production must not certify that incomplete roster. Mark the test
+        // fixture certified solely to reach the later competing-writer fence.
+        store.conn.execute_fixture(|conn| {
+            conn.execute(
+                "UPDATE rust_unit_manifest_binding_receipts SET discovery_complete=1",
+                [],
+            )
+            .unwrap();
+        });
 
         if boundary == PublicationBoundary::SummaryStaged {
             // Represent an older feature-discovery selector with the same
@@ -4403,7 +5122,7 @@ pub(super) mod projection_incarnation_tests {
         let publication = |conn: &Connection| {
             let summary = conn
                 .query_row(
-                    "SELECT v.summary_id, b.summary_id, b.topology_id, b.manifest_file_version_id
+                    "SELECT v.summary_id, b.summary_id, b.manifest_file_version_id
                      FROM resolution_unit_summary_versions AS v
                      JOIN rust_resolution_unit_summary_versions AS b
                      USING(workspace_id,lang,generation,unit_key,valid_from,profile_digest)
@@ -4413,8 +5132,7 @@ pub(super) mod projection_incarnation_tests {
                         Ok((
                             row.get::<_, i64>(0)?,
                             row.get::<_, i64>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, Option<i64>>(3)?,
+                            row.get::<_, Option<i64>>(2)?,
                         ))
                     },
                 )
@@ -4482,10 +5200,6 @@ pub(super) mod projection_incarnation_tests {
         assert_ne!(
             winning_summary.0, old_summary.0,
             "the winning summary changed"
-        );
-        assert_ne!(
-            winning_summary.2, old_summary.2,
-            "the winning topology changed"
         );
         assert_ne!(winner.1, first.1, "the winning pass advanced the marker");
         assert_eq!(winner.3, first.3, "both attempts used the same derivation");
@@ -4584,8 +5298,8 @@ pub(super) mod projection_incarnation_tests {
         store.conn.execute(|conn| {
             let rows: (i64, i64, i64, i64, i64) = conn
                 .query_row(
-                    "SELECT (SELECT count(*) FROM rust_crate_versions),
-                        (SELECT count(*) FROM rust_crate_topologies),
+                    "SELECT (SELECT count(*) FROM resolution_unit_summary_versions WHERE lang='rust'),
+                        (SELECT count(*) FROM rust_resolution_unit_summary_versions),
                         (SELECT count(*) FROM rust_package_route_versions),
                         (SELECT count(*) FROM rust_crate_reconciliations),
                         (SELECT count(*) FROM rust_feature_discoveries)",

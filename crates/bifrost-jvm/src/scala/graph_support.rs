@@ -230,6 +230,172 @@ pub struct ScalaFileFacts {
     pub children: HashMap<CodeUnit, Vec<CodeUnit>>,
     pub scala_traits: HashSet<CodeUnit>,
     pub type_aliases: HashSet<CodeUnit>,
+    #[doc(hidden)]
+    pub retention_charge: brokk_bifrost_core::retention_budget::LazyRetentionCharge,
+}
+
+impl brokk_bifrost_core::retention_budget::SelfCharged for ScalaFileFacts {
+    fn allocation_charge(&self) -> &brokk_bifrost_core::retention_budget::AllocationCharge {
+        self.retention_charge.allocation_charge()
+    }
+}
+
+impl ScalaFileFacts {
+    pub fn estimated_retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::analyzer::model::ScalaExportSelector;
+        use brokk_bifrost_core::retention_budget::RetainedBytes;
+
+        let map_table = |cap: usize, entry_size: usize| {
+            if cap == 0 {
+                0
+            } else {
+                allocation_size(cap.saturating_mul(entry_size.saturating_add(1)))
+            }
+        };
+        let export_extra = |export: &ScalaExportInfo| {
+            export
+                .owner_path
+                .retained_bytes()
+                .saturating_sub(std::mem::size_of::<Vec<String>>())
+                .saturating_add(allocation_size(
+                    export
+                        .selectors
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<ScalaExportSelector>()),
+                ))
+                .saturating_add(
+                    export
+                        .selectors
+                        .iter()
+                        .map(|selector| match selector {
+                            ScalaExportSelector::Wildcard | ScalaExportSelector::GivenWildcard => 0,
+                            ScalaExportSelector::Named {
+                                source_name,
+                                visible_name,
+                            } => allocation_size(source_name.capacity()).saturating_add(
+                                visible_name
+                                    .as_ref()
+                                    .map_or(0, |name| allocation_size(name.capacity())),
+                            ),
+                        })
+                        .fold(0usize, usize::saturating_add),
+                )
+        };
+        let exports_bytes = map_table(
+            self.scala_exports.capacity(),
+            std::mem::size_of::<(CodeUnit, Vec<ScalaExportInfo>)>(),
+        )
+        .saturating_add(
+            self.scala_exports
+                .iter()
+                .map(|(unit, exports)| {
+                    unit.retained_bytes()
+                        .saturating_sub(std::mem::size_of::<CodeUnit>())
+                        .saturating_add(allocation_size(
+                            exports
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<ScalaExportInfo>()),
+                        ))
+                        .saturating_add(
+                            exports
+                                .iter()
+                                .map(export_extra)
+                                .fold(0usize, usize::saturating_add),
+                        )
+                })
+                .fold(0usize, usize::saturating_add),
+        );
+        let ranges_bytes = map_table(
+            self.ranges.capacity(),
+            std::mem::size_of::<(CodeUnit, Vec<Range>)>(),
+        )
+        .saturating_add(
+            self.ranges
+                .iter()
+                .map(|(unit, ranges)| {
+                    unit.retained_bytes()
+                        .saturating_sub(std::mem::size_of::<CodeUnit>())
+                        .saturating_add(allocation_size(
+                            ranges
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<Range>()),
+                        ))
+                })
+                .fold(0usize, usize::saturating_add),
+        );
+
+        allocation_size(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
+            .saturating_add(allocation_size(self.source.capacity()))
+            .saturating_add(allocation_size(self.package_name.capacity()))
+            .saturating_add(
+                self.declarations
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<HashSet<CodeUnit>>()),
+            )
+            .saturating_add(
+                self.definition_lookup_units
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<HashSet<CodeUnit>>()),
+            )
+            .saturating_add(
+                self.imports
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<Vec<ImportInfo>>()),
+            )
+            .saturating_add(exports_bytes)
+            .saturating_add(
+                self.supertype_lookup_paths
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<HashMap<CodeUnit, Vec<String>>>()),
+            )
+            .saturating_add(
+                self.signatures
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<HashMap<CodeUnit, Vec<String>>>()),
+            )
+            .saturating_add(
+                self.signature_metadata
+                    .retained_bytes()
+                    .saturating_sub(
+                        std::mem::size_of::<HashMap<CodeUnit, Vec<SignatureMetadata>>>(),
+                    ),
+            )
+            .saturating_add(ranges_bytes)
+            .saturating_add(
+                self.children
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<HashMap<CodeUnit, Vec<CodeUnit>>>()),
+            )
+            .saturating_add(
+                self.scala_traits
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<HashSet<CodeUnit>>()),
+            )
+            .saturating_add(
+                self.type_aliases
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<HashSet<CodeUnit>>()),
+            )
+    }
+
+    pub fn charge_to_budget(
+        &self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> bool {
+        self.retention_charge.ensure_charged(budget.owner_id(), || {
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+                budget,
+                self.estimated_retained_bytes(),
+            )
+        })
+    }
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for ScalaFileFacts {
+    fn retained_bytes(&self) -> usize {
+        self.estimated_retained_bytes()
+    }
 }
 
 /// One file's [`ScalaFileFacts`], either borrowed from a whole-workspace read

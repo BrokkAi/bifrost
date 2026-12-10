@@ -1,19 +1,19 @@
 #[cfg(test)]
 mod jvm_extraction_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::projection::CAPSULE_MEMBERSHIP_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::projection::CAPSULE_MEMBERSHIP_SQL;
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
     use brokk_bifrost_analysis::analyzer::resolution::fact_lowering::LoweredResolutionFragment;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStageOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStageOutcome;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::lexical;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
@@ -226,11 +226,11 @@ mod jvm_extraction_tests {
 
         use brokk_bifrost_analysis::analyzer::resolution::local_identity::SharedNameInterner;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution::SharedNameCache;
+        use brokk_bifrost_store::analyzer::store::resolution::SharedNameCache;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution::SharedNameTable;
+        use brokk_bifrost_store::analyzer::store::resolution::SharedNameTable;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_authority::SelectedResolutionAuthority;
+        use brokk_bifrost_store::analyzer::store::resolution_authority::SelectedResolutionAuthority;
 
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::custom_source(
             1,
@@ -451,7 +451,7 @@ mod jvm_extraction_tests {
 
         use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionIncompleteReason;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
+        use brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::new(2);
         let selection = fixture.open_ready(&[]);
         let live = CancellationToken::new();
@@ -609,13 +609,13 @@ mod jvm_extraction_tests {
     }
     #[test]
     fn capsule_membership_uses_active_producer_seek_under_both_statistics_states() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::plan_rows;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::plan_rows;
 
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
-        use brokk_bifrost_analysis::analyzer::store::resolution::RESOLUTION_MANIFEST_COUNT_COLUMNS;
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
+        use brokk_bifrost_store::analyzer::store::resolution::RESOLUTION_MANIFEST_COUNT_COLUMNS;
         use rusqlite::{StatementStatus, types::Value};
         for noise in [16, 4096] {
             for statistics in PlannerStatisticsState::BOTH {

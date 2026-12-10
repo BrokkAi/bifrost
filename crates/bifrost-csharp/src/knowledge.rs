@@ -9,6 +9,10 @@ use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 pub struct CSharpKnowledge;
 
 impl LanguageKnowledge for CSharpKnowledge {
+    fn canonical_identifier<'s>(&self, spelling: &'s str) -> &'s str {
+        crate::declarations::CSHARP_IDENTIFIER_SIGIL.canonical(spelling)
+    }
+
     // ECMA-334 13.6.2: an implicitly typed local takes its initializer's type.
     // Later assignments change observed values, never the local's static type.
     fn inferred_local_type_is_initializer_type(&self) -> bool {

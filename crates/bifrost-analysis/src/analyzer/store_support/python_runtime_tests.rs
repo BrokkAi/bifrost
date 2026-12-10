@@ -1,7 +1,7 @@
 use crate::CancellationToken;
-use crate::analyzer::store::AnalyzerStore;
-use crate::analyzer::store::python_runtime::test_support::*;
-use crate::analyzer::store::python_runtime::*;
+
+use brokk_bifrost_store::analyzer::store::python_runtime::test_support::*;
+use brokk_bifrost_store::analyzer::store::python_runtime::*;
 use brokk_bifrost_store_api::snapshot::WorkspaceId;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,7 +9,10 @@ use std::sync::Arc;
 fn existing_projection_lease_drop_reclaims_provider_acquisition() {
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(
-        AnalyzerStore::open_persistent(&temp.path().join("analyzer-cache.sqlite")).unwrap(),
+        brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(
+            &temp.path().join("analyzer-cache.sqlite"),
+        )
+        .unwrap(),
     );
     let workspace_id = WorkspaceId("d".repeat(64));
     let snapshot =
@@ -38,7 +41,7 @@ fn existing_projection_lease_drop_reclaims_provider_acquisition() {
         .unwrap();
 
     let lease =
-        crate::analyzer::workspace::WorkspaceProjectionLease::new(Arc::clone(&store), workspace_id);
+        crate::analyzer::workspace::WorkspaceProjectionLease::new(store.clone(), workspace_id);
     drop(lease);
     let reclaimed =
         store.with_python_runtime_acquisition(publication.acquisition_id, &snapshot, |_| Ok(()));
@@ -47,19 +50,17 @@ fn existing_projection_lease_drop_reclaims_provider_acquisition() {
     assert!(reclaimed.is_err_and(|error| error.is_revision_retired()));
     store
         .read_source_transaction("python", snapshot.generation, |tx| {
-            for table in [
-                "python_runtime_declared_environments",
-                "python_runtime_declared_roots",
-                "python_runtime_declared_inputs",
-                "python_runtime_declared_extras",
-            ] {
-                let count: i64 = tx
-                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                        row.get(0)
-                    })
-                    .unwrap();
-                assert_eq!(count, 0, "lease reclamation must cascade to {table}");
-            }
+            let count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM python_runtime_declared_environments",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                count, 0,
+                "lease reclamation must cascade to declared environments"
+            );
             Ok(())
         })
         .unwrap();

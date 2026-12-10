@@ -19,21 +19,13 @@ name = "brokk_bifrost_js_ts_analysis"
 workspace = true
 
 [dependencies]
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.15.5" }
-brokk-bifrost-semantic = { path = "../bifrost-semantic", version = "=0.15.5" }
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5" }
-brokk-bifrost-js-ts = { path = "../bifrost-js-ts", version = "=0.15.5" }
+brokk-bifrost-semantic-model = { path = "../bifrost-semantic-model", version = "=0.16.0" }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0" }
+brokk-bifrost-semantic = { path = "../bifrost-semantic", version = "=0.16.0" }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0" }
+brokk-bifrost-js-ts = { path = "../bifrost-js-ts", version = "=0.16.0" }
 git2 = { version = "0.20.2", default-features = false }
 glob = "0.3.3"
-moka = { version = "0.12.11", features = ["sync"] }
-rusqlite = { version = "0.40.2", default-features = false, features = [
-"bundled",
-"cache",
-"fallible_uint",
-"trace",
-"hooks",
-"functions",
-] }
 semver = "1.0.28"
 serde_json = "1.0.145"
 serde-saphyr = { version = "0.0.29", default-features = false, features = ["deserialize"] }
@@ -47,16 +39,10 @@ yarn-lock-parser = "=0.14.0"
 workspace-hack.workspace = true
 
 [dev-dependencies]
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0", features = ["test-support"] }
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5", features = ["test-support"] }
-brokk-bifrost-js-ts = { path = "../bifrost-js-ts", version = "=0.15.5", features = ["test-support"] }
-rusqlite = { version = "0.40.2", default-features = false, features = [
-"bundled",
-"cache",
-"fallible_uint",
-"trace",
-] }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-js-ts = { path = "../bifrost-js-ts", version = "=0.16.0", features = ["test-support"] }
 
 [features]
 default = []

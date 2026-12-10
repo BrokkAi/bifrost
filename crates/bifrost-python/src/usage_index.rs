@@ -8,7 +8,7 @@
 //! resolves which local names in an importer bind a seed
 //! ([`PythonUsageIndex::matching_edges_for_importer`]). Candidate-file narrowing
 //! stays in the forward path's scoped import closure (`PythonProjectGraph`), not
-//! here. Module resolution reuses the analyzer's existing [`python_module_name`]
+//! here. Module resolution reuses the analyzer's existing [`crate::declarations::python_module_name`]
 //! + [`resolve_python_module_specifier`].
 
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
@@ -23,21 +23,22 @@ use brokk_bifrost_core::hash::{HashMap, HashSet};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::declarations::python_module_name;
 use crate::graph_support::{
-    PythonModuleSpellings, PythonSource, PythonUsageSource, export_index_from_file_facts,
-    import_binder_from_imports, import_bindings_from_imports, python_module_file_under_source_root,
-    retain_modules_for_importer,
+    PythonImportRoots, PythonModuleSpellings, PythonSource, PythonUsageSource,
+    export_index_from_file_facts_with_roots, import_binder_from_imports_with_roots,
+    import_bindings_from_imports_with_roots, python_module_file_under_source_root_with_roots,
+    retain_modules_for_importer_with_roots,
 };
 use crate::imports::{
-    literal_importlib_modules, module_replacement_of, resolve_python_module_specifier,
+    literal_importlib_modules, module_replacement_with_roots,
+    resolve_python_module_specifier_with_roots,
 };
 
 /// Re-export and reverse-import indices over the Python workspace.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PythonUsageIndex {
     module_index: HashMap<String, Vec<ProjectFile>>,
-    module_spellings: Arc<PythonModuleSpellings>,
+    module_spellings: Arc<brokk_bifrost_core::retention_budget::Accounted<PythonModuleSpellings>>,
     exports_by_file: HashMap<ProjectFile, Arc<ExportIndex>>,
     reexport_edges: HashMap<(ProjectFile, String), Vec<(ProjectFile, String)>>,
     star_reexports: HashMap<ProjectFile, Vec<ProjectFile>>,
@@ -92,12 +93,17 @@ fn resolve_module(
     module_spellings: &PythonModuleSpellings,
     importing_file: &ProjectFile,
     module_specifier: &str,
+    roots: &dyn PythonImportRoots,
 ) -> Vec<ProjectFile> {
     let Some(project) = module_spellings.project() else {
         return Vec::new();
     };
-    let resolved_module =
-        resolve_python_module_specifier(project, importing_file, module_specifier);
+    let resolved_module = resolve_python_module_specifier_with_roots(
+        project,
+        importing_file,
+        module_specifier,
+        roots,
+    );
     let Some(resolved_module) = resolved_module else {
         return Vec::new();
     };
@@ -107,14 +113,15 @@ fn resolve_module(
         .unwrap_or_default();
     // Two sibling source roots can index the same module name, so the root
     // that owns the importing file decides which of them its import means.
-    retain_modules_for_importer(project, importing_file, &mut files, |file| file);
+    retain_modules_for_importer_with_roots(project, importing_file, &mut files, |file| file, roots);
     if files.is_empty() {
         // No module name in the index spells the specifier, because it is
         // written against a source root the workspace does not state (#3506).
-        files.extend(python_module_file_under_source_root(
+        files.extend(python_module_file_under_source_root_with_roots(
             module_spellings,
             importing_file,
             &resolved_module,
+            roots,
         ));
     }
     files
@@ -138,9 +145,60 @@ fn is_namespace_binding_for_module(binding: &ImportBinding, module: &str) -> boo
 }
 
 impl PythonUsageIndex {
+    pub fn estimated_retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::retention_budget::RetainedBytes;
+        let exports = self
+            .exports_by_file
+            .iter()
+            .map(|(file, exports)| {
+                file.retained_bytes()
+                    + brokk_bifrost_core::analyzer::weighted_cache::weight_export_index(
+                        file, exports,
+                    ) as usize
+            })
+            .sum::<usize>();
+        let importers = self
+            .importer_reverse
+            .iter()
+            .map(|(file, edges)| {
+                file.retained_bytes()
+                    + edges.capacity() * std::mem::size_of::<ImportEdge>()
+                    + edges
+                        .iter()
+                        .map(|edge| {
+                            edge.importer.retained_bytes()
+                                + edge.target_file.retained_bytes()
+                                + edge.local_name.capacity()
+                                + match &edge.kind {
+                                    ImportEdgeKind::Named(name)
+                                    | ImportEdgeKind::CommonJsRequire(name) => name.capacity(),
+                                    _ => 0,
+                                }
+                        })
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
+        self.module_index.retained_bytes()
+            + self.reexport_edges.retained_bytes()
+            + self.star_reexports.retained_bytes()
+            + self.literal_importlib_importers.retained_bytes()
+            + exports
+            + importers
+    }
+
     /// The complete immutable authority. Lazy per-file syntax memos are not part of it.
     pub fn authority_rows(&self) -> Vec<String> {
-        let mut rows = self.module_spellings.authority_rows();
+        self.authority_rows_from(self.module_spellings.authority_rows())
+    }
+
+    pub fn authority_rows_with(
+        &self,
+        declared_root: impl Fn(&ProjectFile) -> Option<std::path::PathBuf>,
+    ) -> Vec<String> {
+        self.authority_rows_from(self.module_spellings.authority_rows_with(declared_root))
+    }
+
+    fn authority_rows_from(&self, mut rows: Vec<String>) -> Vec<String> {
         for (name, files) in &self.module_index {
             for file in files {
                 rows.push(format!(
@@ -219,6 +277,33 @@ impl PythonUsageIndex {
         token: QueryToken<'_>,
         keep_going: &dyn Fn() -> bool,
     ) -> Option<Self> {
+        Self::build_with_roots(
+            python,
+            token,
+            keep_going,
+            &crate::source_support::UncachedImportRoots,
+        )
+    }
+
+    pub fn build_with_roots(
+        python: &dyn PythonSource,
+        token: QueryToken<'_>,
+        keep_going: &dyn Fn() -> bool,
+        roots: &dyn PythonImportRoots,
+    ) -> Option<Self> {
+        let mut result = None;
+        python.with_workspace_roots(roots, &mut |roots| {
+            result = Self::build_with_operation_roots(python, token, keep_going, roots);
+        });
+        result
+    }
+
+    fn build_with_operation_roots(
+        python: &dyn PythonSource,
+        token: QueryToken<'_>,
+        keep_going: &dyn Fn() -> bool,
+        roots: &dyn PythonImportRoots,
+    ) -> Option<Self> {
         if !keep_going() {
             return None;
         }
@@ -231,7 +316,7 @@ impl PythonUsageIndex {
         files.sort();
         files.dedup();
 
-        let module_spellings = python.module_spellings();
+        let module_spellings = python.module_spellings_with_roots(roots);
         let mut module_index: HashMap<String, Vec<ProjectFile>> = HashMap::default();
         let mut exports_by_file: HashMap<ProjectFile, Arc<ExportIndex>> = HashMap::default();
         let mut binders_by_file: HashMap<ProjectFile, Arc<ImportBinder>> = HashMap::default();
@@ -252,14 +337,26 @@ impl PythonUsageIndex {
                         .find(|unit| unit.is_module())
                 })
                 .map(|unit| unit.fq_name().to_string())
-                .unwrap_or_else(|| python_module_name(python.project(), file));
+                .unwrap_or_else(|| {
+                    crate::declarations::python_module_components_from_root(
+                        file,
+                        &roots.effective(python.project(), file),
+                    )
+                    .join(".")
+                });
             module_index
                 .entry(module_name.clone())
                 .or_default()
                 .push(file.clone());
             if let Some(facts) = facts {
-                let import_bindings = import_bindings_from_imports(python, file, facts.imports());
-                let binder = Arc::new(import_binder_from_imports(python, file, facts.imports()));
+                let import_bindings =
+                    import_bindings_from_imports_with_roots(python, file, facts.imports(), roots);
+                let binder = Arc::new(import_binder_from_imports_with_roots(
+                    python,
+                    file,
+                    facts.imports(),
+                    roots,
+                ));
                 if binder.bindings.values().any(is_importlib_namespace_binding) {
                     literal_importlib_modules_by_file.insert(
                         file.clone(),
@@ -267,25 +364,34 @@ impl PythonUsageIndex {
                     );
                 }
                 if binder.bindings.values().any(is_sys_namespace_binding)
-                    && let Some(replacement) =
-                        module_replacement_of(python, file, facts.source(), facts.imports())
+                    && let Some(replacement) = module_replacement_with_roots(
+                        python,
+                        file,
+                        facts.source(),
+                        facts.imports(),
+                        roots,
+                    )
                 {
                     replacement_modules.insert(file.clone(), replacement.target_module);
                 }
                 exports_by_file.insert(
                     file.clone(),
-                    Arc::new(export_index_from_file_facts(
+                    Arc::new(export_index_from_file_facts_with_roots(
                         python,
                         file,
                         facts,
                         &module_name,
+                        roots,
                     )),
                 );
                 import_bindings_by_file.insert(file.clone(), import_bindings);
                 binders_by_file.insert(file.clone(), binder);
             } else {
-                exports_by_file.insert(file.clone(), python.export_index_of(file));
-                let binder = python.import_binder_of(file);
+                exports_by_file.insert(
+                    file.clone(),
+                    Arc::new((**python.export_index_with_roots(file, roots)).clone()),
+                );
+                let binder = python.import_binder_with_roots(file, roots);
                 let imports = python.import_info_of(token, file);
                 if let Ok(source) = python.project().read_source(file) {
                     if binder.bindings.values().any(is_importlib_namespace_binding) {
@@ -296,16 +402,16 @@ impl PythonUsageIndex {
                     }
                     if binder.bindings.values().any(is_sys_namespace_binding)
                         && let Some(replacement) =
-                            module_replacement_of(python, file, &source, &imports)
+                            module_replacement_with_roots(python, file, &source, &imports, roots)
                     {
                         replacement_modules.insert(file.clone(), replacement.target_module);
                     }
                 }
                 import_bindings_by_file.insert(
                     file.clone(),
-                    import_bindings_from_imports(python, file, &imports),
+                    import_bindings_from_imports_with_roots(python, file, &imports, roots),
                 );
-                binders_by_file.insert(file.clone(), binder);
+                binders_by_file.insert(file.clone(), Arc::new((**binder).clone()));
             }
         });
         for resolved in module_index.values_mut() {
@@ -321,8 +427,13 @@ impl PythonUsageIndex {
             if !keep_going() {
                 return None;
             }
-            let mut targets =
-                resolve_module(&module_index, &module_spellings, &file, &target_module);
+            let mut targets = resolve_module(
+                &module_index,
+                &module_spellings,
+                &file,
+                &target_module,
+                roots,
+            );
             if targets.len() != 1 {
                 continue;
             }
@@ -381,6 +492,7 @@ impl PythonUsageIndex {
                             &module_spellings,
                             file,
                             &binding.module_specifier,
+                            roots,
                         ) {
                             reexport_edges
                                 .entry((resolved_file, imported_name.clone()))
@@ -395,9 +507,13 @@ impl PythonUsageIndex {
                         module_specifier,
                         imported_name,
                     } => {
-                        for resolved_file in
-                            resolve_module(&module_index, &module_spellings, file, module_specifier)
-                        {
+                        for resolved_file in resolve_module(
+                            &module_index,
+                            &module_spellings,
+                            file,
+                            module_specifier,
+                            roots,
+                        ) {
                             reexport_edges
                                 .entry((resolved_file, imported_name.clone()))
                                 .or_default()
@@ -412,6 +528,7 @@ impl PythonUsageIndex {
                     &module_spellings,
                     file,
                     &star.module_specifier,
+                    roots,
                 ) {
                     star_reexports
                         .entry(resolved_file)
@@ -431,6 +548,7 @@ impl PythonUsageIndex {
             &import_bindings_by_file,
             &exports_by_file,
             keep_going,
+            roots,
         )?;
         let mut literal_importlib_importers: HashMap<ProjectFile, Vec<ProjectFile>> =
             HashMap::default();
@@ -440,7 +558,7 @@ impl PythonUsageIndex {
             }
             for module in modules {
                 for target_file in
-                    resolve_module(&module_index, &module_spellings, &importer, &module)
+                    resolve_module(&module_index, &module_spellings, &importer, &module, roots)
                 {
                     literal_importlib_importers
                         .entry(target_file.clone())
@@ -542,6 +660,7 @@ impl PythonUsageIndex {
             &self.module_spellings,
             importing_file,
             module_specifier,
+            &crate::source_support::UncachedImportRoots,
         )
     }
 
@@ -583,6 +702,7 @@ fn build_importer_reverse(
     bindings_by_file: &HashMap<ProjectFile, Vec<(String, ImportBinding)>>,
     exports_by_file: &HashMap<ProjectFile, Arc<ExportIndex>>,
     keep_going: &dyn Fn() -> bool,
+    roots: &dyn PythonImportRoots,
 ) -> Option<HashMap<ProjectFile, Vec<ImportEdge>>> {
     let mut reverse: HashMap<ProjectFile, Vec<ImportEdge>> = HashMap::default();
     for file in files {
@@ -597,7 +717,8 @@ fn build_importer_reverse(
                 .namespace_imported_module
                 .as_deref()
                 .unwrap_or(&binding.module_specifier);
-            for target_file in resolve_module(module_index, module_spellings, file, imported_module)
+            for target_file in
+                resolve_module(module_index, module_spellings, file, imported_module, roots)
             {
                 // A glob `from m import *` binds every export of the target file
                 // as a named edge, mirroring the graph it replaces.
@@ -687,7 +808,7 @@ pub fn usage_module_binding_timeline(
     python: &dyn PythonUsageSource,
     file: &ProjectFile,
     build: impl FnOnce() -> ModuleBindingTimeline,
-) -> Arc<ModuleBindingTimeline> {
+) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ModuleBindingTimeline>> {
     let mut build = Some(build);
     python.module_binding_timeline(file, &mut || {
         build.take().expect("memo builds at most once")()
@@ -698,7 +819,7 @@ pub fn usage_scope_facts(
     python: &dyn PythonUsageSource,
     file: &ProjectFile,
     build: impl FnOnce() -> Option<PythonScopeFacts>,
-) -> Option<Arc<PythonScopeFacts>> {
+) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<PythonScopeFacts>>> {
     let mut build = Some(build);
     python.scope_facts(file, &mut || {
         build.take().expect("memo builds at most once")()

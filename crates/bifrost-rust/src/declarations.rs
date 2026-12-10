@@ -2134,7 +2134,9 @@ impl<'source, 'parsed, 'tree> RustPrimaryParseState<'source, 'parsed, 'tree> {
                                 name,
                                 node.start_byte(),
                             ),
-                            crate::cfg::RustMacroDefinitionOutcome::Missing
+                            crate::cfg::RustMacroDefinitionOutcome::Missing {
+                                hazard_visible: false
+                            }
                         )
                     },
                 ));
@@ -2468,7 +2470,8 @@ impl<'source, 'parsed, 'tree> RustPrimaryParseState<'source, 'parsed, 'tree> {
             .collect();
         let mut rust_items = self.item_sources.into_facts();
         rust_items.native_impl_scopes = native.impl_scopes;
-        let native_frontiers = native.facts.gaps.iter().filter(|gap| {
+        let mut native_frontiers = HashMap::default();
+        for gap in native.facts.gaps.iter().filter(|gap| {
             matches!(gap.kind,
                 brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnsupportedScopeOrBinder
                 | brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnsupportedExpression
@@ -2477,10 +2480,14 @@ impl<'source, 'parsed, 'tree> RustPrimaryParseState<'source, 'parsed, 'tree> {
                 | brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::GeneratedItemSurface
                 | brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnprovenActivation
             )
-        }).map(|gap| {
+        }) {
             let site = native.facts.sites[gap.site.index()];
-            (native.site_occurrences[gap.site.index()], (gap.site, site.scope))
-        }).collect::<HashMap<_, _>>();
+            // Keep the first (authored) frontier on an occurrence so a later
+            // synthetic gap sharing the same occurrence never hides it.
+            native_frontiers
+                .entry(native.site_occurrences[gap.site.index()])
+                .or_insert((gap.site, site.scope));
+        }
         for input in &mut rust_items.macro_inputs {
             input.native_frontier = native_frontiers.get(&input.invocation).copied();
         }
@@ -4151,7 +4158,7 @@ pub(crate) fn rust_rules_item_macro_definitions(
                     crate::cfg::RustMacroDefinitionOutcome::Resolved(definition) => {
                         Some(definition)
                     }
-                    crate::cfg::RustMacroDefinitionOutcome::Missing
+                    crate::cfg::RustMacroDefinitionOutcome::Missing { .. }
                     | crate::cfg::RustMacroDefinitionOutcome::Ambiguous
                     | crate::cfg::RustMacroDefinitionOutcome::UnprovenActivation => None,
                 }
@@ -4628,7 +4635,7 @@ fn rust_latest_visible_rules_item_macro_definition<'a>(
 ) -> Option<&'a RustRulesItemMacroDefinition> {
     match rust_select_visible_rules_item_macro_definition(definitions, name, invocation_start) {
         crate::cfg::RustMacroDefinitionOutcome::Resolved(definition) => Some(definition),
-        crate::cfg::RustMacroDefinitionOutcome::Missing
+        crate::cfg::RustMacroDefinitionOutcome::Missing { .. }
         | crate::cfg::RustMacroDefinitionOutcome::Ambiguous
         | crate::cfg::RustMacroDefinitionOutcome::UnprovenActivation => None,
     }
@@ -5486,65 +5493,112 @@ fn rust_impl_owner_identity_from_path(
 /// distinguish `Foo` from a non-nominal target such as `&Foo` must validate
 /// the outer Tree-sitter shape before calling it.
 pub fn rust_nominal_type_path(node: Node<'_>, source: &str) -> Option<Vec<String>> {
-    let mut pending = vec![node];
-    while let Some(candidate) = pending.pop() {
+    let mut components = Vec::new();
+    let found = visit_rust_nominal_type_path(node, source, &mut |part| {
+        components.push(part.to_owned());
+        Ok::<_, std::convert::Infallible>(())
+    })
+    .expect("infallible nominal path visitor");
+    found.then_some(components)
+}
+
+/// Visit the first nominal path's components without allocating a path or
+/// traversal worklist. The caller owns any strings it chooses to retain.
+pub(crate) fn visit_rust_nominal_type_path<'source, E>(
+    node: Node<'_>,
+    source: &'source str,
+    visit: &mut impl FnMut(&'source str) -> Result<(), E>,
+) -> Result<bool, E> {
+    use brokk_bifrost_core::analyzer::tree_walk::{
+        WalkControl, try_walk_named_children_preorder_control,
+    };
+    let mut found = false;
+    try_walk_named_children_preorder_control(node, |candidate| {
+        if candidate != node
+            && let Some(parent) = candidate.parent()
+            && matches!(
+                parent.kind(),
+                "generic_type" | "reference_type" | "pointer_type" | "array_type" | "slice_type"
+            )
+            && (parent
+                .child_by_field_name("type")
+                .is_some_and(|inner| inner != candidate)
+                || (parent.child_by_field_name("type").is_none()
+                    && candidate.kind() == "type_arguments"))
+        {
+            return Ok(WalkControl::SkipChildren);
+        }
         match candidate.kind() {
-            // Primitive spellings can name user declarations (for example
-            // half::f16). The parser classifies the token, not its binding.
+            // Primitive spellings can name user declarations. The parser
+            // classifies the token, not its binding.
             "type_identifier" | "identifier" | "primitive_type" => {
                 let name = rust_node_text(candidate, source).trim();
                 if !name.is_empty() {
-                    return Some(vec![name.to_string()]);
+                    visit(name)?;
+                    found = true;
+                    return Ok(WalkControl::Break);
                 }
+                Ok(WalkControl::SkipChildren)
             }
             "scoped_type_identifier" => {
-                let path = rust_path_components(candidate, source);
-                if !path.is_empty() {
-                    return Some(path);
+                if visit_rust_path_components(candidate, source, visit)? > 0 {
+                    found = true;
+                    Ok(WalkControl::Break)
+                } else {
+                    Ok(WalkControl::SkipChildren)
                 }
             }
             "generic_type" | "reference_type" | "pointer_type" | "array_type" | "slice_type" => {
-                if let Some(inner) = candidate.child_by_field_name("type") {
-                    pending.push(inner);
-                } else {
-                    for index in (0..candidate.named_child_count()).rev() {
-                        if let Some(child) = candidate.named_child(index)
-                            && child.kind() != "type_arguments"
-                        {
-                            pending.push(child);
-                        }
-                    }
-                }
+                Ok(WalkControl::Continue)
             }
-            _ => {}
+            _ => Ok(WalkControl::SkipChildren),
         }
-    }
-    None
+    })?;
+    Ok(found)
 }
 
+#[cfg(test)]
 fn rust_path_components(node: Node<'_>, source: &str) -> Vec<String> {
     let mut components = Vec::new();
-    let mut pending = vec![node];
-    while let Some(candidate) = pending.pop() {
+    visit_rust_path_components(node, source, &mut |part| {
+        components.push(part.to_owned());
+        Ok::<_, std::convert::Infallible>(())
+    })
+    .expect("infallible path visitor");
+    components
+}
+
+fn visit_rust_path_components<'source, E>(
+    node: Node<'_>,
+    source: &'source str,
+    visit: &mut impl FnMut(&'source str) -> Result<(), E>,
+) -> Result<usize, E> {
+    use brokk_bifrost_core::analyzer::tree_walk::{
+        WalkControl, try_walk_named_children_preorder_control,
+    };
+    let mut count = 0;
+    try_walk_named_children_preorder_control(node, |candidate| {
+        if candidate != node
+            && let Some(parent) = candidate.parent()
+            && parent.child_by_field_name("path") != Some(candidate)
+            && parent.child_by_field_name("name") != Some(candidate)
+        {
+            return Ok(WalkControl::SkipChildren);
+        }
         match candidate.kind() {
             "crate" | "self" | "super" | "identifier" | "type_identifier" | "primitive_type" => {
                 let text = rust_node_text(candidate, source).trim();
                 if !text.is_empty() {
-                    components.push(text.to_string());
+                    visit(text)?;
+                    count += 1;
                 }
+                Ok(WalkControl::SkipChildren)
             }
-            "scoped_identifier" | "scoped_type_identifier" => {
-                if let Some(name) = candidate.child_by_field_name("name") {
-                    pending.push(name);
-                }
-                if let Some(path) = candidate.child_by_field_name("path") {
-                    pending.push(path);
-                }
-            }
-            _ => {}
+            "scoped_identifier" | "scoped_type_identifier" => Ok(WalkControl::Continue),
+            _ => Ok(WalkControl::SkipChildren),
         }
-    }
-    components
+    })?;
+    Ok(count)
 }
 
 fn rust_declaration_header<'a>(node: Node<'_>, source: &'a str) -> &'a str {
@@ -11372,4 +11426,31 @@ mod inner {
             );
         }
     }
+}
+
+/// Item emission is open until both emission authority and structural coverage
+/// of the emitted tree are established. Parsed replay and native admission are
+/// insufficient: structural operand extraction is a separate tree consumer.
+/// No current item replay has that combined certificate (#14077, #14030).
+/// Each primary host therefore covers its nested item regions. A future
+/// discharge certificate must also project embedded item regions of every
+/// discharged host; otherwise those regions could be certified unread.
+pub fn rust_structural_unread_item_regions(
+    facts: &brokk_bifrost_core::analyzer::parsed_file::ParsedSourceFacts,
+) -> Vec<brokk_bifrost_core::analyzer::Range> {
+    facts
+        .rust_items
+        .macros
+        .iter()
+        .filter(|row| {
+            facts.occurrences.occurrence(row.invocation).provenance
+                == SourceOccurrenceProvenance::PrimaryNode
+                && matches!(
+                    row.position,
+                    RustItemMacroSourcePosition::DirectItem
+                        | RustItemMacroSourcePosition::ItemStatement
+                )
+        })
+        .map(|row| facts.occurrences.occurrence(row.invocation).range)
+        .collect()
 }

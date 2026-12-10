@@ -6,6 +6,7 @@
 //! returns a constructed value.
 
 use crate::access_chain::{JsTsImportedMemberChainResolution, resolve_import_member_chain};
+use crate::compatible_source::read_compatible_source;
 use crate::graph::common::{enclosing_function_scope, simple_identifier_text};
 use crate::graph::function_exits::function_body_exits;
 use crate::imports::{
@@ -15,12 +16,15 @@ use crate::imports::{
     resolve_js_ts_direct_import_candidates, resolve_js_ts_imported_member_chain,
     resolve_js_ts_module_binding_candidates, resolve_js_ts_module_specifier,
 };
-use crate::providers::{JsTsSource, compute_direct_ancestors};
+use crate::providers::{
+    JsTsSource, compute_direct_ancestors_with_spellings, direct_supertype_spellings,
+};
 use crate::source_facts::JsTsFileSourceFacts;
 use crate::syntax::parse_js_ts_tree;
 use crate::syntax::{
     JsTsImportBinder, JsTsImportBinding, JsTsImportBindingResolution, JsTsLexicalBindingIndex,
-    js_ts_is_class_scope_kind, pattern_binder_identifiers, slice, static_member_property,
+    decoded_identifier, js_ts_is_class_scope_kind, pattern_binder_identifiers, slice,
+    static_member_property,
 };
 use crate::ts_owners::{
     jsts_identifier_candidates, jsts_indexed_callable_node, ts_nodes_for_code_unit,
@@ -33,10 +37,15 @@ use brokk_bifrost_core::analyzer::js_ts_facts::{
     JsTsComponentPropsFact, JsTsExportKind, JsTsSourceTypeId, JsTsTypeShape,
 };
 use brokk_bifrost_core::analyzer::model::CodeUnitType;
+use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
 use brokk_bifrost_core::analyzer::tree_walk::{
     CancellableNamedTreeWalk, walk_named_tree_preorder_cancellable,
 };
+use brokk_bifrost_core::analyzer::tree_walk::{
+    push_named_children_reversed, push_named_children_reversed_as,
+};
 use brokk_bifrost_core::analyzer::usages::model::ImportKind;
+use brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure;
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::{
     ReceiverAnalysisBudget, ReceiverAnalysisBudgetTracker, ReceiverAnalysisCacheKey,
     ReceiverAnalysisOutcome, ReceiverAnalysisQuery, ReceiverAnalysisReport, ReceiverContext,
@@ -52,9 +61,235 @@ use brokk_bifrost_core::analyzer::{
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use brokk_bifrost_core::profiling;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use tree_sitter::Node;
+
+type ReceiverMemoEntry<T> = brokk_bifrost_core::analyzer::memo_attribution::ReplayingMemoEntry<
+    T,
+    brokk_bifrost_core::analyzer::project_reads::OpaqueReadReceipt,
+>;
+use brokk_bifrost_core::retention_budget::{
+    Accounted, BudgetRegion, RetainedBytes, RetentionBudget, SharedAllocation,
+};
+
+trait ReceiverMemoKeyBytes {
+    fn key_bytes(&self) -> usize;
+}
+impl ReceiverMemoKeyBytes for CodeUnit {
+    fn key_bytes(&self) -> usize {
+        self.retained_bytes()
+    }
+}
+impl ReceiverMemoKeyBytes for (ProjectFile, String) {
+    fn key_bytes(&self) -> usize {
+        self.retained_bytes()
+    }
+}
+impl ReceiverMemoKeyBytes for (usize, String) {
+    fn key_bytes(&self) -> usize {
+        self.retained_bytes()
+    }
+}
+impl ReceiverMemoKeyBytes for ReceiverAnalysisCacheKey {
+    fn key_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .file
+                .retained_bytes()
+                .saturating_sub(std::mem::size_of::<ProjectFile>())
+            + self.member_name.as_ref().map_or(0, |s| s.capacity())
+    }
+}
+#[derive(Clone)]
+struct ReceiverKey<K> {
+    key: K,
+    bytes: usize,
+}
+impl<K: PartialEq> PartialEq for ReceiverKey<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+impl<K: Eq> Eq for ReceiverKey<K> {}
+impl<K: std::hash::Hash> std::hash::Hash for ReceiverKey<K> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key.hash(state);
+    }
+}
+impl<K> RetainedBytes for ReceiverKey<K> {
+    fn retained_bytes(&self) -> usize {
+        self.bytes + std::mem::size_of::<usize>()
+    }
+}
+fn receiver_key<K: ReceiverMemoKeyBytes>(key: K) -> ReceiverKey<K> {
+    let bytes = key.key_bytes();
+    ReceiverKey { key, bytes }
+}
+trait ReceiverMemoValueBytes {
+    fn value_bytes(&self) -> usize;
+}
+impl ReceiverMemoValueBytes for bool {
+    fn value_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+impl ReceiverMemoValueBytes for Vec<CodeUnit> {
+    fn value_bytes(&self) -> usize {
+        self.retained_bytes()
+    }
+}
+impl ReceiverMemoValueBytes for (ReceiverAnalysisOutcome<CodeUnit>, bool) {
+    fn value_bytes(&self) -> usize {
+        let values = match &self.0 {
+            ReceiverAnalysisOutcome::Precise(v) | ReceiverAnalysisOutcome::Ambiguous(v) => Some(v),
+            ReceiverAnalysisOutcome::Incomplete { candidates } => Some(candidates),
+            _ => None,
+        };
+        std::mem::size_of::<Self>()
+            + values.map_or(0, |v| {
+                v.retained_bytes()
+                    .saturating_sub(std::mem::size_of::<Vec<CodeUnit>>())
+            })
+    }
+}
+fn receiver_entry_replayable<V>(entry: &ReceiverMemoEntry<V>) -> bool {
+    let channels = entry.captured_reads().channels;
+    !entry.bound_to_execution()
+        && channels.unattributed_reads == 0
+        && !channels.store_failed
+        && !channels.reuse_refused
+}
+
+enum ReceiverMemoValue<V> {
+    Captured(
+        Box<ReceiverMemoEntry<V>>,
+        Option<Arc<dyn crate::providers::JsTsReceiverMemoReceipt>>,
+    ),
+    Uncaptured(V),
+}
+type ReceiverMemoRegion<K, V> =
+    BudgetRegion<ReceiverKey<K>, SharedAllocation<Accounted<ReceiverMemoValue<V>>>>;
+struct ReceiverMemo<
+    K: Eq + std::hash::Hash + Clone + Send + Sync + ReceiverMemoKeyBytes + 'static,
+    V: Send + Sync + ReceiverMemoValueBytes + 'static,
+> {
+    region: ReceiverMemoRegion<K, V>,
+    budget: RetentionBudget,
+}
+impl<
+    K: Eq + std::hash::Hash + Clone + Send + Sync + ReceiverMemoKeyBytes + 'static,
+    V: Send + Sync + ReceiverMemoValueBytes + 'static,
+> ReceiverMemo<K, V>
+{
+    fn new(budget: &RetentionBudget, name: &'static str) -> Self {
+        Self {
+            region: budget.region(name, None),
+            budget: budget.clone(),
+        }
+    }
+    fn insert(&self, key: K, entry: ReceiverMemoValue<V>) {
+        if matches!(&entry, ReceiverMemoValue::Captured(entry, receipt) if !receiver_entry_replayable(entry) || receipt.as_ref().is_none_or(|r| !r.reusable()))
+        {
+            return;
+        }
+        let bytes = std::mem::size_of::<Accounted<ReceiverMemoValue<V>>>()
+            + match &entry {
+                ReceiverMemoValue::Captured(e, receipt) => {
+                    let receipt_bytes = receipt.as_ref().map_or(0, |r| r.retained_bytes());
+                    receipt_bytes
+                        + std::mem::size_of::<ReceiverMemoEntry<V>>()
+                        + e.retained_read_bytes(|receipt| receipt.retained_bytes())
+                        + e.value().value_bytes()
+                }
+                ReceiverMemoValue::Uncaptured(value) => value.value_bytes(),
+            };
+        let value = Arc::new(Accounted::charged_with_bytes(&self.budget, entry, bytes));
+        drop(
+            self.region
+                .insert_shared(receiver_key(key), SharedAllocation::new(value)),
+        );
+    }
+    #[cfg(test)]
+    fn contains_key(&self, key: &K) -> bool {
+        self.region.get(&receiver_key(key.clone())).is_some()
+    }
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.budget
+            .snapshot()
+            .regions
+            .iter()
+            .find(|r| r.namespace == self.region.namespace())
+            .is_none_or(|r| r.stats.entries == 0)
+    }
+}
+impl<
+    K: Eq + std::hash::Hash + Clone + Send + Sync + ReceiverMemoKeyBytes + 'static,
+    V: Send + Sync + ReceiverMemoValueBytes + 'static,
+> Drop for ReceiverMemo<K, V>
+{
+    fn drop(&mut self) {
+        self.region.invalidate_all();
+    }
+}
+
+fn receiver_memo_get<
+    K: Eq + std::hash::Hash + Clone + Send + Sync + ReceiverMemoKeyBytes + 'static,
+    V: Clone + Send + Sync + ReceiverMemoValueBytes + 'static,
+>(
+    memo: &ReceiverMemo<K, V>,
+    key: &K,
+    capability: Option<&brokk_bifrost_core::analyzer::project_reads::ReadCapability>,
+    allow_uncaptured: bool,
+) -> Option<V> {
+    let retained = memo.region.get(&receiver_key(key.clone()))?;
+    match (&***retained.arc(), capability) {
+        (ReceiverMemoValue::Uncaptured(value), None) if allow_uncaptured => Some(value.clone()),
+        (ReceiverMemoValue::Captured(entry, receipt), Some(capability)) => {
+            if !receiver_entry_replayable(entry) {
+                return None;
+            }
+            entry.replay(&capability.memo_attribution());
+            if let Some(receipt) = receipt {
+                receipt.replay();
+            }
+            Some(entry.value().clone())
+        }
+        _ => None,
+    }
+}
+#[cfg(test)]
+thread_local! { static RECEIVER_MEMO_BUILDS: Cell<usize> = const { Cell::new(0) }; }
+fn receiver_memo_build<V: Clone>(
+    capability: Option<&brokk_bifrost_core::analyzer::project_reads::ReadCapability>,
+    host: &dyn crate::providers::JsTsSource,
+    build: impl FnOnce() -> V,
+) -> (V, ReceiverMemoValue<V>) {
+    #[cfg(test)]
+    RECEIVER_MEMO_BUILDS.with(|count| count.set(count.get() + 1));
+    match capability {
+        Some(capability) => {
+            let mut build = Some(build);
+            let mut value = None;
+            let mut receipt = None;
+            let entry = ReceiverMemoEntry::capture(&capability.memo_attribution(), || {
+                receipt = host.capture_receiver_memo(&mut || {
+                    value = Some(build.take().expect("single fill")());
+                });
+                value.take().expect("fill ran")
+            });
+            (
+                entry.value().clone(),
+                ReceiverMemoValue::Captured(Box::new(entry), receipt),
+            )
+        }
+        None => {
+            let value = build();
+            (value.clone(), ReceiverMemoValue::Uncaptured(value))
+        }
+    }
+}
 
 const MAX_JSTS_RECEIVER_RECURSION: usize = 8;
 const MAX_JSTS_MEMBER_FRONTIER: usize = 512;
@@ -64,6 +299,20 @@ const MAX_JSTS_MEMBER_FRONTIER: usize = 512;
 /// one step, and a module that re-exports another component's default costs the
 /// next (#2041).
 const MAX_JSX_COMPONENT_HOPS: usize = 3;
+
+/// Member candidates together with hierarchy completeness for vector-returning callers.
+#[derive(Debug, Default)]
+pub struct ReceiverMemberTargets {
+    pub targets: Vec<CodeUnit>,
+    pub incomplete: bool,
+}
+
+impl std::ops::Deref for ReceiverMemberTargets {
+    type Target = [CodeUnit];
+    fn deref(&self) -> &Self::Target {
+        &self.targets
+    }
+}
 
 pub struct JsTsReceiverFactProvider<'tree, 'a> {
     host: &'a dyn JsTsSource,
@@ -76,17 +325,24 @@ pub struct JsTsReceiverFactProvider<'tree, 'a> {
     aliases: Arc<AliasResolver>,
     syntax_index: Arc<JsTsReceiverSyntaxIndex>,
     /// Declaration-kind checks live only for this file's receiver analysis.
-    imported_class_cache: RefCell<HashMap<CodeUnit, bool>>,
+    imported_class_cache: ReceiverMemo<CodeUnit, bool>,
     /// Export checks are scoped to this receiver analysis, not the workspace.
-    export_value_gap_cache: RefCell<HashMap<(ProjectFile, String), bool>>,
+    export_value_gap_cache: ReceiverMemo<(ProjectFile, String), bool>,
     member_target_cache:
-        RefCell<HashMap<ReceiverAnalysisCacheKey, ReceiverAnalysisOutcome<CodeUnit>>>,
-    jsx_props_owner_cache: RefCell<HashMap<(ProjectFile, String), Vec<CodeUnit>>>,
+        ReceiverMemo<ReceiverAnalysisCacheKey, (ReceiverAnalysisOutcome<CodeUnit>, bool)>,
+    jsx_props_owner_cache: ReceiverMemo<(ProjectFile, String), Vec<CodeUnit>>,
     /// Props owners by (enclosing scope, component name) in this file.
-    jsx_component_owner_cache: RefCell<HashMap<(usize, String), Vec<CodeUnit>>>,
+    jsx_component_owner_cache: ReceiverMemo<(usize, String), Vec<CodeUnit>>,
     /// The request's cancellation. A cancelled walk stops early with a
     /// non-precise answer and the receiver query reports the cancellation.
     cancellation: Option<&'a CancellationToken>,
+    /// Sources an external summary needed and the selected view could not
+    /// supply, sorted and deduplicated. Kept for this provider's whole
+    /// lifetime so the scan can report every source needed by the provider
+    /// independently of individual memoized outcomes (#14869).
+    source_gaps: RefCell<Vec<SourceAcquisitionFailure>>,
+    ancestor_unavailable: Cell<usize>,
+    ancestor_reads: Cell<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +355,26 @@ struct IndexedNodeRange {
 pub struct JsTsReceiverSyntaxIndex {
     function_declarations_by_name: HashMap<String, Vec<IndexedNodeRange>>,
     class_declarations_by_name: HashMap<String, Vec<IndexedNodeRange>>,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for JsTsReceiverSyntaxIndex {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::hash::{allocated_table_slot_bytes, vec_slot_bytes};
+        std::mem::size_of::<Self>()
+            + [
+                &self.function_declarations_by_name,
+                &self.class_declarations_by_name,
+            ]
+            .into_iter()
+            .map(|map| {
+                allocated_table_slot_bytes::<(String, Vec<IndexedNodeRange>)>(map.capacity())
+                    + map
+                        .iter()
+                        .map(|(name, ranges)| name.retained_bytes() + vec_slot_bytes(ranges))
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+    }
 }
 
 impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
@@ -177,14 +453,68 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
             source,
             root,
             imports,
-            aliases,
+            aliases: Arc::clone(&aliases),
             syntax_index,
-            imported_class_cache: RefCell::new(HashMap::default()),
-            export_value_gap_cache: RefCell::new(HashMap::default()),
-            member_target_cache: RefCell::new(HashMap::default()),
-            jsx_props_owner_cache: RefCell::new(HashMap::default()),
-            jsx_component_owner_cache: RefCell::new(HashMap::default()),
+            imported_class_cache: ReceiverMemo::new(
+                aliases.retention_budget(),
+                "jsts.receiver.class",
+            ),
+            export_value_gap_cache: ReceiverMemo::new(
+                aliases.retention_budget(),
+                "jsts.receiver.export",
+            ),
+            member_target_cache: ReceiverMemo::new(
+                aliases.retention_budget(),
+                "jsts.receiver.member",
+            ),
+            jsx_props_owner_cache: ReceiverMemo::new(
+                aliases.retention_budget(),
+                "jsts.receiver.props",
+            ),
+            jsx_component_owner_cache: ReceiverMemo::new(
+                aliases.retention_budget(),
+                "jsts.receiver.component",
+            ),
             cancellation: None,
+            source_gaps: RefCell::new(Vec::new()),
+            ancestor_unavailable: Cell::new(0),
+            ancestor_reads: Cell::new(0),
+        }
+    }
+
+    /// Whether any external summary this provider ran lacked a source.
+    pub fn has_source_gaps(&self) -> bool {
+        !self.source_gaps.borrow().is_empty()
+    }
+
+    /// Hand the recorded gaps to the scan that owns this provider.
+    pub fn take_source_gaps(&self) -> Vec<SourceAcquisitionFailure> {
+        std::mem::take(&mut *self.source_gaps.borrow_mut())
+    }
+
+    /// Record a source a summary could not examine on this provider and on the
+    /// request, and answer the summary as incomplete: a candidate that was not
+    /// read neither supplies nor excludes a receiver value.
+    fn source_gap_outcome(
+        &self,
+        failure: SourceAcquisitionFailure,
+    ) -> ReceiverAnalysisOutcome<ReceiverValue> {
+        self.host
+            .record_read_gap(QueryReadIncomplete::StructureUnavailable(
+                failure.file.clone(),
+            ));
+        self.absorb_source_gaps([failure]);
+        ReceiverAnalysisOutcome::Incomplete {
+            candidates: Vec::new(),
+        }
+    }
+
+    fn absorb_source_gaps(&self, failures: impl IntoIterator<Item = SourceAcquisitionFailure>) {
+        let mut gaps = self.source_gaps.borrow_mut();
+        for failure in failures {
+            if let Err(index) = gaps.binary_search(&failure) {
+                gaps.insert(index, failure);
+            }
         }
     }
 
@@ -224,12 +554,23 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         ReceiverAnalysisOutcome<ReceiverValue>,
         ReceiverAnalysisBudgetTracker,
     ) {
+        let before = self.ancestor_unavailable.get();
         let mut tracker = ReceiverAnalysisBudgetTracker::new(budget);
         let outcome = self.resolve_expression(node, 0, budget, &mut tracker);
-        (outcome, tracker)
+        (self.hierarchy_outcome(before, outcome), tracker)
     }
 
     pub fn resolve_iterable_element(
+        &self,
+        node: Node<'tree>,
+        budget: ReceiverAnalysisBudget,
+    ) -> ReceiverAnalysisOutcome<ReceiverValue> {
+        let before = self.ancestor_unavailable.get();
+        let outcome = self.resolve_iterable_element_inner(node, budget);
+        self.hierarchy_outcome(before, outcome)
+    }
+
+    fn resolve_iterable_element_inner(
         &self,
         node: Node<'tree>,
         budget: ReceiverAnalysisBudget,
@@ -256,6 +597,38 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
             }
         }
         ReceiverAnalysisOutcome::Unknown
+    }
+
+    fn hierarchy_incomplete_since(&self, before: usize) -> bool {
+        self.ancestor_unavailable.get() != before
+    }
+
+    fn hierarchy_outcome<T>(
+        &self,
+        before: usize,
+        outcome: ReceiverAnalysisOutcome<T>,
+    ) -> ReceiverAnalysisOutcome<T> {
+        if !self.hierarchy_incomplete_since(before) {
+            return outcome;
+        }
+        let candidates = match outcome {
+            ReceiverAnalysisOutcome::Precise(values)
+            | ReceiverAnalysisOutcome::Ambiguous(values)
+            | ReceiverAnalysisOutcome::Incomplete { candidates: values } => values,
+            _ => Vec::new(),
+        };
+        ReceiverAnalysisOutcome::Incomplete { candidates }
+    }
+
+    fn member_targets_result(
+        &self,
+        before: usize,
+        targets: Vec<CodeUnit>,
+    ) -> ReceiverMemberTargets {
+        ReceiverMemberTargets {
+            targets,
+            incomplete: self.hierarchy_incomplete_since(before),
+        }
     }
 
     pub fn resolve_member_targets(
@@ -289,55 +662,74 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         self.aliases
             .record_authority_read(crate::tsconfig::JsTsReadAuthority::ReceiverMembers);
         let cache_key = ReceiverAnalysisCacheKey::for_receiver(&query);
-        if let Some(cached) = self.member_target_cache.borrow().get(&cache_key).cloned() {
+        if let Some((cached, reads_ancestors)) = receiver_memo_get(
+            &self.member_target_cache,
+            &cache_key,
+            self.aliases.read_capability(),
+            !self.aliases.has_read_capability(),
+        ) && (!reads_ancestors || self.host.complete_usage_index(None).is_some())
+        {
             return ReceiverAnalysisReport::without_work(cached, budget);
         }
+        let initial_gaps = self.ancestor_unavailable.get();
+        let initial_reads = self.ancestor_reads.get();
         let mut tracker = ReceiverAnalysisBudgetTracker::new(budget);
-        let outcome = match self.resolve_expression(receiver, 0, budget, &mut tracker) {
-            ReceiverAnalysisOutcome::Precise(values) => {
-                let targets = values
-                    .iter()
-                    .flat_map(|value| self.member_targets_for_value(value, member))
-                    .collect::<Vec<_>>();
-                ReceiverAnalysisOutcome::single_precise_or_ambiguous(targets, budget)
-            }
-            ReceiverAnalysisOutcome::Ambiguous(values) => {
-                let targets = values
-                    .iter()
-                    .flat_map(|value| self.member_targets_for_value(value, member))
-                    .collect::<Vec<_>>();
-                let bounded = ReceiverAnalysisOutcome::single_precise_or_ambiguous(targets, budget);
-                match bounded {
-                    ReceiverAnalysisOutcome::Precise(targets)
-                    | ReceiverAnalysisOutcome::Ambiguous(targets) => {
-                        ReceiverAnalysisOutcome::Ambiguous(targets)
+        let ((outcome, _reads_ancestors), entry) =
+            receiver_memo_build(self.aliases.read_capability(), self.host, || {
+                let outcome = match self.resolve_expression(receiver, 0, budget, &mut tracker) {
+                    ReceiverAnalysisOutcome::Precise(values) => {
+                        let targets = values
+                            .iter()
+                            .flat_map(|value| self.member_targets_for_value(value, member))
+                            .collect::<Vec<_>>();
+                        ReceiverAnalysisOutcome::single_precise_or_ambiguous(targets, budget)
                     }
-                    ReceiverAnalysisOutcome::Unknown => {
-                        ReceiverAnalysisOutcome::Ambiguous(Vec::new())
+                    ReceiverAnalysisOutcome::Ambiguous(values) => {
+                        let targets = values
+                            .iter()
+                            .flat_map(|value| self.member_targets_for_value(value, member))
+                            .collect::<Vec<_>>();
+                        let bounded =
+                            ReceiverAnalysisOutcome::single_precise_or_ambiguous(targets, budget);
+                        match bounded {
+                            ReceiverAnalysisOutcome::Precise(targets)
+                            | ReceiverAnalysisOutcome::Ambiguous(targets) => {
+                                ReceiverAnalysisOutcome::Ambiguous(targets)
+                            }
+                            ReceiverAnalysisOutcome::Unknown => {
+                                ReceiverAnalysisOutcome::Ambiguous(Vec::new())
+                            }
+                            other => other,
+                        }
                     }
-                    other => other,
-                }
-            }
-            ReceiverAnalysisOutcome::Incomplete { candidates } => {
-                ReceiverAnalysisOutcome::Incomplete {
-                    candidates: candidates
-                        .iter()
-                        .flat_map(|value| self.member_targets_for_value(value, member))
-                        .take(budget.max_targets.saturating_add(1))
-                        .collect(),
-                }
-            }
-            ReceiverAnalysisOutcome::Unknown => ReceiverAnalysisOutcome::Unknown,
-            ReceiverAnalysisOutcome::Unsupported { reason } => {
-                ReceiverAnalysisOutcome::Unsupported { reason }
-            }
-            ReceiverAnalysisOutcome::ExceededBudget { limit } => {
-                ReceiverAnalysisOutcome::ExceededBudget { limit }
-            }
-        };
-        self.member_target_cache
-            .borrow_mut()
-            .insert(cache_key, outcome.clone());
+                    ReceiverAnalysisOutcome::Incomplete { candidates } => {
+                        ReceiverAnalysisOutcome::Incomplete {
+                            candidates: candidates
+                                .iter()
+                                .flat_map(|value| self.member_targets_for_value(value, member))
+                                .take(budget.max_targets.saturating_add(1))
+                                .collect(),
+                        }
+                    }
+                    ReceiverAnalysisOutcome::Unknown => ReceiverAnalysisOutcome::Unknown,
+                    ReceiverAnalysisOutcome::Unsupported { reason } => {
+                        ReceiverAnalysisOutcome::Unsupported { reason }
+                    }
+                    ReceiverAnalysisOutcome::Stopped { reason, cause } => {
+                        ReceiverAnalysisOutcome::Stopped { reason, cause }
+                    }
+                    ReceiverAnalysisOutcome::ExceededBudget { limit } => {
+                        ReceiverAnalysisOutcome::ExceededBudget { limit }
+                    }
+                };
+                let outcome = self.hierarchy_outcome(initial_gaps, outcome);
+                (outcome, self.ancestor_reads.get() != initial_reads)
+            });
+        if !self.hierarchy_incomplete_since(initial_gaps)
+            && !matches!(outcome, ReceiverAnalysisOutcome::Stopped { .. })
+        {
+            self.member_target_cache.insert(cache_key, entry);
+        }
         tracker.report(outcome)
     }
 
@@ -457,11 +849,7 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
                 return IdentifierBindingProofSearch::NotImmutable;
             }
 
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push(child);
-                }
-            }
+            push_named_children_reversed(node, &mut stack);
         }
         proof
     }
@@ -477,11 +865,12 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         iterable: Node<'tree>,
         member: &str,
         budget: ReceiverAnalysisBudget,
-    ) -> Vec<CodeUnit> {
-        let ReceiverAnalysisOutcome::Precise(values) =
-            self.resolve_iterable_element(iterable, budget)
-        else {
-            return Vec::new();
+    ) -> ReceiverMemberTargets {
+        let before = self.ancestor_unavailable.get();
+        let (values, source_incomplete) = match self.resolve_iterable_element(iterable, budget) {
+            ReceiverAnalysisOutcome::Precise(values) => (values, false),
+            ReceiverAnalysisOutcome::Incomplete { candidates } => (candidates, true),
+            _ => return self.member_targets_result(before, Vec::new()),
         };
         let mut targets = values
             .iter()
@@ -490,23 +879,26 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         sort_units(&mut targets);
         targets.dedup();
         targets.truncate(budget.max_targets.saturating_add(1));
-        targets
+        let mut result = self.member_targets_result(before, targets);
+        result.incomplete |= source_incomplete;
+        result
     }
 
     pub fn resolve_contextual_object_literal_key_targets(
         &self,
         key: Node<'tree>,
         budget: ReceiverAnalysisBudget,
-    ) -> Vec<CodeUnit> {
+    ) -> ReceiverMemberTargets {
+        let before = self.ancestor_unavailable.get();
         if self.language != Language::TypeScript {
-            return Vec::new();
+            return self.member_targets_result(before, Vec::new());
         }
         let Some((property, object, member)) = object_literal_property_at_key(key, self.source)
         else {
-            return Vec::new();
+            return self.member_targets_result(before, Vec::new());
         };
         if !(property.start_byte() <= key.start_byte() && key.end_byte() <= property.end_byte()) {
-            return Vec::new();
+            return self.member_targets_result(before, Vec::new());
         }
         let owners = self.contextual_object_literal_receiver_values(object, budget);
         let mut targets = owners
@@ -516,7 +908,7 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         sort_units(&mut targets);
         targets.dedup();
         targets.truncate(budget.max_targets.saturating_add(1));
-        targets
+        self.member_targets_result(before, targets)
     }
 
     /// Resolves a JSX attribute name through the element's component declaration to
@@ -526,10 +918,11 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         &self,
         node: Node<'tree>,
         budget: ReceiverAnalysisBudget,
-    ) -> Option<Vec<CodeUnit>> {
+    ) -> Option<ReceiverMemberTargets> {
+        let before = self.ancestor_unavailable.get();
         let (attribute_name, element_name) = jsx_attribute_site(node)?;
         if self.language != Language::TypeScript {
-            return Some(Vec::new());
+            return Some(self.member_targets_result(before, Vec::new()));
         }
         let attribute = slice(attribute_name, self.source);
         // A lower-case tag names an intrinsic element: the host environment
@@ -537,7 +930,7 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         let Some(component) = simple_identifier_text(element_name, self.source)
             .filter(|name| name.starts_with(|ch: char| ch.is_ascii_uppercase()))
         else {
-            return Some(Vec::new());
+            return Some(self.member_targets_result(before, Vec::new()));
         };
 
         let mut targets = self
@@ -548,7 +941,7 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         sort_units(&mut targets);
         targets.dedup();
         targets.truncate(budget.max_targets.saturating_add(1));
-        Some(targets)
+        Some(self.member_targets_result(before, targets))
     }
 
     /// The props owners of the component `name` names at `site`.
@@ -566,17 +959,20 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         self.aliases
             .record_authority_read(crate::tsconfig::JsTsReadAuthority::JsxComponentOwners);
         let scope = enclosing_scope_id(site);
-        if let Some(cached) = self
-            .jsx_component_owner_cache
-            .borrow()
-            .get(&(scope, name.to_string()))
-        {
-            return cached.clone();
+        let key = (scope, name.to_string());
+        if let Some(cached) = receiver_memo_get(
+            &self.jsx_component_owner_cache,
+            &key,
+            self.aliases.read_capability(),
+            !self.aliases.has_read_capability(),
+        ) {
+            return cached;
         }
-        let owners = self.resolve_jsx_component_props_owners(site, name);
-        self.jsx_component_owner_cache
-            .borrow_mut()
-            .insert((scope, name.to_string()), owners.clone());
+        let (owners, entry) =
+            receiver_memo_build(self.aliases.read_capability(), self.host, || {
+                self.resolve_jsx_component_props_owners(site, name)
+            });
+        self.jsx_component_owner_cache.insert(key, entry);
         owners
     }
 
@@ -725,12 +1121,16 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         if hops == 0 {
             return Vec::new();
         }
-        resolve_js_ts_module_specifier(file, specifier, Language::TypeScript, Some(aliases))
-            .iter()
-            .flat_map(|module| {
-                self.module_default_component_props_owners(module, aliases, hops - 1)
-            })
-            .collect()
+        resolve_js_ts_module_specifier(
+            aliases.project(),
+            file,
+            specifier,
+            Language::TypeScript,
+            Some(aliases),
+        )
+        .iter()
+        .flat_map(|module| self.module_default_component_props_owners(module, aliases, hops - 1))
+        .collect()
     }
 
     /// The props a component *type* declares: `type DevtoolsComponentType =
@@ -891,6 +1291,10 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
             Some(&self.aliases),
             true,
         )
+        .unwrap_or_else(|gap| {
+            self.host.record_read_gap(gap);
+            Some(Vec::new())
+        })
         .unwrap_or_else(|| {
             self.support
                 .file_identifier(self.file, name)
@@ -908,39 +1312,46 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         self.aliases
             .record_authority_read(crate::tsconfig::JsTsReadAuthority::JsxPropsOwners);
         let cache_key = (component.source().clone(), component.fq_name());
-        if let Some(cached) = self.jsx_props_owner_cache.borrow().get(&cache_key) {
-            return cached.clone();
+        if let Some(cached) = receiver_memo_get(
+            &self.jsx_props_owner_cache,
+            &cache_key,
+            self.aliases.read_capability(),
+            !self.aliases.has_read_capability(),
+        ) {
+            return cached;
         }
-        let Some(facts) = self.host.source_facts(component.source()) else {
-            return Vec::new();
-        };
-        let aliases = self.host.alias_resolver();
-        let mut owners = facts
-            .facts
-            .declarations
-            .iter()
-            .filter(|declaration| {
-                facts
-                    .declaration_units
-                    .get(&declaration.declaration)
-                    .is_some_and(|units| units.contains(component))
-            })
-            .filter_map(|declaration| declaration.component_props.as_ref())
-            .flat_map(|props| {
-                self.canonical_props_source_owners(
-                    props,
-                    component.source(),
-                    &facts,
-                    aliases,
-                    MAX_JSX_COMPONENT_HOPS,
-                )
-            })
-            .collect::<Vec<_>>();
-        sort_units(&mut owners);
-        owners.dedup();
-        self.jsx_props_owner_cache
-            .borrow_mut()
-            .insert(cache_key, owners.clone());
+        let (owners, entry) =
+            receiver_memo_build(self.aliases.read_capability(), self.host, || {
+                let Some(facts) = self.host.source_facts(component.source()) else {
+                    return Vec::new();
+                };
+                let aliases = self.host.alias_resolver();
+                let mut owners = facts
+                    .facts
+                    .declarations
+                    .iter()
+                    .filter(|declaration| {
+                        facts
+                            .declaration_units
+                            .get(&declaration.declaration)
+                            .is_some_and(|units| units.contains(component))
+                    })
+                    .filter_map(|declaration| declaration.component_props.as_ref())
+                    .flat_map(|props| {
+                        self.canonical_props_source_owners(
+                            props,
+                            component.source(),
+                            &facts,
+                            aliases,
+                            MAX_JSX_COMPONENT_HOPS,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                sort_units(&mut owners);
+                owners.dedup();
+                owners
+            });
+        self.jsx_props_owner_cache.insert(cache_key, entry);
         owners
     }
 
@@ -1035,26 +1446,68 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
             }
             // A single exported class is not proof when the module path itself
             // has more than one possible source file.
-            let modules = resolve_js_ts_module_specifier(
+            let modules = match crate::imports::resolve_js_ts_binder_module(
+                self.aliases.project(),
                 self.file,
                 &binding.module_specifier,
                 self.language,
                 Some(&self.aliases),
-            );
+            ) {
+                crate::imports::JsTsModuleResolution::Resolved(files) => files,
+                crate::imports::JsTsModuleResolution::External => {
+                    return ReceiverAnalysisOutcome::Unknown;
+                }
+                crate::imports::JsTsModuleResolution::InventoryUnavailable => {
+                    self.host
+                        .record_read_gap(crate::imports::import_inventory_unavailable());
+                    return ReceiverAnalysisOutcome::Incomplete {
+                        candidates: Vec::new(),
+                    };
+                }
+                crate::imports::JsTsModuleResolution::Unanalyzed(target) => {
+                    self.host
+                        .record_read_gap(crate::imports::unanalyzed_import_target_gap(
+                            self.file,
+                            &binding.module_specifier,
+                            &target,
+                        ));
+                    return ReceiverAnalysisOutcome::Incomplete {
+                        candidates: Vec::new(),
+                    };
+                }
+                crate::imports::JsTsModuleResolution::Unresolved => {
+                    self.host
+                        .record_read_gap(crate::imports::unresolved_import_gap(
+                            self.file,
+                            &binding.module_specifier,
+                        ));
+                    return ReceiverAnalysisOutcome::Incomplete {
+                        candidates: Vec::new(),
+                    };
+                }
+            };
             if modules.len() != 1 {
                 return ReceiverAnalysisOutcome::Unknown;
             }
             let exported_name = js_ts_direct_import_export_name(binding, name);
-            classes = resolve_js_ts_module_binding_candidates(
+            classes = match crate::imports::resolve_js_ts_module_binding_from_files(
                 self.host,
                 self.support,
                 self.language,
-                self.file,
-                &binding.module_specifier,
+                &modules,
                 exported_name,
-                Some(&self.aliases),
                 true,
-            );
+            )
+            .into_result(self.file, &binding.module_specifier)
+            {
+                Ok(classes) => classes,
+                Err(gap) => {
+                    self.host.record_read_gap(gap);
+                    return ReceiverAnalysisOutcome::Incomplete {
+                        candidates: Vec::new(),
+                    };
+                }
+            };
             let [candidate] = classes.as_slice() else {
                 return ReceiverAnalysisOutcome::Unknown;
             };
@@ -1062,7 +1515,17 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
                 return ReceiverAnalysisOutcome::Unknown;
             }
             let Some(index) = self.host.complete_usage_index(None) else {
-                return ReceiverAnalysisOutcome::Unknown;
+                self.host
+                    .record_read_gap(QueryReadIncomplete::SemanticEvidenceUnavailable(
+                        "JS/TS usage index unavailable".into(),
+                    ));
+                return ReceiverAnalysisOutcome::Incomplete {
+                    candidates: vec![ReceiverValue::AllocationSite {
+                        ty: candidate.clone(),
+                        file: self.file.clone(),
+                        range: node_range(expression),
+                    }],
+                };
             };
             if index
                 .unresolved_reexport_boundary(&modules, exported_name)
@@ -1089,51 +1552,61 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
     fn is_imported_class_declaration(&self, candidate: &CodeUnit) -> bool {
         self.aliases
             .record_authority_read(crate::tsconfig::JsTsReadAuthority::ReceiverMembers);
-        if let Some(is_class) = self.imported_class_cache.borrow().get(candidate) {
-            return *is_class;
+        if let Some(is_class) = receiver_memo_get(
+            &self.imported_class_cache,
+            candidate,
+            self.aliases.read_capability(),
+            !self.aliases.has_read_capability(),
+        ) {
+            return is_class;
         }
-        // CodeUnitType::Class also represents TS interfaces, aliases, and
-        // enums. Use the indexed source and declaration ranges to distinguish
-        // an actual class without relying on its spelling or current disk.
-        let is_class = self
-            .host
-            .source_facts(candidate.source())
-            .is_some_and(|facts| {
+        let (is_class, entry) =
+            receiver_memo_build(self.aliases.read_capability(), self.host, || {
+                // CodeUnitType::Class also represents TS interfaces, aliases, and
+                // enums. Use the indexed source and declaration ranges to distinguish
+                // an actual class without relying on its spelling or current disk.
                 self.host
-                    .indexed_source(candidate.source())
-                    .and_then(|source| parse_js_ts_tree(candidate.source(), &source, self.language))
-                    .is_some_and(|tree| {
-                        crate::graph::source::declaration_ids_for_unit(&facts, candidate)
-                            .into_iter()
-                            .filter_map(|id| {
-                                let declaration = facts.source.declaration(id);
-                                let range = facts.source.occurrence(declaration.occurrence).range;
-                                smallest_named_node_covering(
-                                    tree.root_node(),
-                                    range.start_byte,
-                                    range.end_byte,
-                                )
+                    .source_facts(candidate.source())
+                    .is_some_and(|facts| {
+                        self.host
+                            .indexed_source(candidate.source())
+                            .and_then(|source| {
+                                parse_js_ts_tree(candidate.source(), &source, self.language)
                             })
-                            .filter(|node| {
-                                let definition = if node.kind() == "export_statement" {
-                                    node.child_by_field_name("declaration")
-                                        .or_else(|| node.child_by_field_name("value"))
-                                        .unwrap_or(*node)
-                                } else {
-                                    *node
-                                };
-                                matches!(
-                                    definition.kind(),
-                                    "class" | "class_declaration" | "abstract_class_declaration"
-                                )
+                            .is_some_and(|tree| {
+                                crate::graph::source::declaration_ids_for_unit(&facts, candidate)
+                                    .into_iter()
+                                    .filter_map(|id| {
+                                        let declaration = facts.source.declaration(id);
+                                        let range =
+                                            facts.source.occurrence(declaration.occurrence).range;
+                                        smallest_named_node_covering(
+                                            tree.root_node(),
+                                            range.start_byte,
+                                            range.end_byte,
+                                        )
+                                    })
+                                    .filter(|node| {
+                                        let definition = if node.kind() == "export_statement" {
+                                            node.child_by_field_name("declaration")
+                                                .or_else(|| node.child_by_field_name("value"))
+                                                .unwrap_or(*node)
+                                        } else {
+                                            *node
+                                        };
+                                        matches!(
+                                            definition.kind(),
+                                            "class"
+                                                | "class_declaration"
+                                                | "abstract_class_declaration"
+                                        )
+                                    })
+                                    .count()
+                                    == 1
                             })
-                            .count()
-                            == 1
                     })
             });
-        self.imported_class_cache
-            .borrow_mut()
-            .insert(candidate.clone(), is_class);
+        self.imported_class_cache.insert(candidate.clone(), entry);
         is_class
     }
 
@@ -1141,111 +1614,120 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         self.aliases
             .record_authority_read(crate::tsconfig::JsTsReadAuthority::ReceiverMembers);
         let key = (file.clone(), name.to_string());
-        if let Some(gap) = self.export_value_gap_cache.borrow().get(&key) {
-            return *gap;
+        if let Some(gap) = receiver_memo_get(
+            &self.export_value_gap_cache,
+            &key,
+            self.aliases.read_capability(),
+            !self.aliases.has_read_capability(),
+        ) {
+            return gap;
         }
-        let gap = (|| {
-            let facts = self.host.source_facts(file)?;
-            let named = facts
-                .facts
-                .exports
-                .iter()
-                .filter(|fact| fact.name.as_deref() == Some(name))
-                .collect::<Vec<_>>();
-            let exports = if named.is_empty() {
-                facts
+        let (gap, entry) = receiver_memo_build(self.aliases.read_capability(), self.host, || {
+            (|| {
+                let facts = self.host.source_facts(file)?;
+                let named = facts
                     .facts
                     .exports
                     .iter()
-                    .filter(|fact| matches!(fact.kind, JsTsExportKind::Star { .. }))
-                    .collect::<Vec<_>>()
-            } else {
-                named
-            };
-            if exports.iter().all(|fact| !fact.is_esm) {
-                return Some(false);
-            }
-            let source = self.host.indexed_source(file)?;
-            let tree = parse_js_ts_tree(file, &source, self.language)?;
-            let root = tree.root_node();
-            for fact in exports {
-                if !fact.is_esm {
-                    continue;
+                    .filter(|fact| fact.name.as_deref() == Some(name))
+                    .collect::<Vec<_>>();
+                let exports = if named.is_empty() {
+                    facts
+                        .facts
+                        .exports
+                        .iter()
+                        .filter(|fact| matches!(fact.kind, JsTsExportKind::Star { .. }))
+                        .collect::<Vec<_>>()
+                } else {
+                    named
+                };
+                if exports.iter().all(|fact| !fact.is_esm) {
+                    return Some(false);
                 }
-                let range = facts.source.occurrence(fact.occurrence).range;
-                let node = smallest_named_node_covering(root, range.start_byte, range.end_byte)?;
-                if node.kind() != "export_statement" || node_has_type_modifier(node) {
-                    return Some(true);
-                }
-                let mut cursor = node.walk();
-                if let Some(clause) = node
-                    .named_children(&mut cursor)
-                    .find(|child| child.kind() == "export_clause")
-                {
-                    let mut cursor = clause.walk();
-                    let specifier = clause.named_children(&mut cursor).find(|specifier| {
-                        specifier.kind() == "export_specifier"
-                            && specifier
-                                .child_by_field_name("alias")
-                                .or_else(|| specifier.child_by_field_name("name"))
-                                .is_some_and(|exported| slice(exported, &source) == name)
-                    })?;
-                    if node_has_type_modifier(specifier) {
+                let source = self.host.indexed_source(file)?;
+                let tree = parse_js_ts_tree(file, &source, self.language)?;
+                let root = tree.root_node();
+                for fact in exports {
+                    if !fact.is_esm {
+                        continue;
+                    }
+                    let range = facts.source.occurrence(fact.occurrence).range;
+                    let node =
+                        smallest_named_node_covering(root, range.start_byte, range.end_byte)?;
+                    if node.kind() != "export_statement" || node_has_type_modifier(node) {
                         return Some(true);
                     }
-                }
-                if let JsTsExportKind::Local { local_name } = &fact.kind {
-                    let binder = JsTsImportBinder::from_source_facts(
-                        &facts.facts,
-                        &facts.imports,
-                        &facts.source,
-                    );
-                    if binder.has_binding_records(local_name) {
-                        let bindings = JsTsLexicalBindingIndex::build(root, &source);
-                        let binder = binder.with_lexical_bindings(root, bindings);
-                        let JsTsImportBindingResolution::Exact(import) =
-                            binder.binding_at(local_name, node.start_byte())
-                        else {
+                    let mut cursor = node.walk();
+                    if let Some(clause) = node
+                        .named_children(&mut cursor)
+                        .find(|child| child.kind() == "export_clause")
+                    {
+                        let mut cursor = clause.walk();
+                        let specifier = clause.named_children(&mut cursor).find(|specifier| {
+                            specifier.kind() == "export_specifier"
+                                && specifier
+                                    .child_by_field_name("alias")
+                                    .or_else(|| specifier.child_by_field_name("name"))
+                                    .is_some_and(|exported| slice(exported, &source) == name)
+                        })?;
+                        if node_has_type_modifier(specifier) {
+                            return Some(true);
+                        }
+                    }
+                    if let JsTsExportKind::Local { local_name } = &fact.kind {
+                        let binder = JsTsImportBinder::from_source_facts(
+                            &facts.facts,
+                            &facts.imports,
+                            &facts.source,
+                        );
+                        if binder.has_binding_records(local_name) {
+                            let bindings = JsTsLexicalBindingIndex::build(root, &source);
+                            let binder = binder.with_lexical_bindings(root, bindings);
+                            let JsTsImportBindingResolution::Exact(import) =
+                                binder.binding_at(local_name, node.start_byte())
+                            else {
+                                return Some(true);
+                            };
+                            if !import_binding_is_unique_value(
+                                import,
+                                root,
+                                binder.lexical_bindings().expect("attached lexical scopes"),
+                                node.start_byte(),
+                            ) {
+                                return Some(true);
+                            }
+                        }
+                    }
+                    let import = match fact.kind {
+                        JsTsExportKind::ReexportNamed { import }
+                        | JsTsExportKind::ReexportModule { import }
+                        | JsTsExportKind::Star { import } => Some(import),
+                        _ => None,
+                    };
+                    if let Some(import) = import {
+                        let path = facts.imports.get(import.index())?.path.as_ref()?;
+                        let [specifier] = path.segments.as_slice() else {
                             return Some(true);
                         };
-                        if !import_binding_is_unique_value(
-                            import,
-                            root,
-                            binder.lexical_bindings().expect("attached lexical scopes"),
-                            node.start_byte(),
-                        ) {
+                        if resolve_js_ts_module_specifier(
+                            self.aliases.project(),
+                            file,
+                            specifier,
+                            self.language,
+                            Some(&self.aliases),
+                        )
+                        .len()
+                            != 1
+                        {
                             return Some(true);
                         }
                     }
                 }
-                let import = match fact.kind {
-                    JsTsExportKind::ReexportNamed { import }
-                    | JsTsExportKind::ReexportModule { import }
-                    | JsTsExportKind::Star { import } => Some(import),
-                    _ => None,
-                };
-                if let Some(import) = import {
-                    let path = facts.imports.get(import.index())?.path.as_ref()?;
-                    let [specifier] = path.segments.as_slice() else {
-                        return Some(true);
-                    };
-                    if resolve_js_ts_module_specifier(
-                        file,
-                        specifier,
-                        self.language,
-                        Some(&self.aliases),
-                    )
-                    .len()
-                        != 1
-                    {
-                        return Some(true);
-                    }
-                }
-            }
-            Some(false)
-        })()
-        .unwrap_or(true);
-        self.export_value_gap_cache.borrow_mut().insert(key, gap);
+                Some(false)
+            })()
+            .unwrap_or(true)
+        });
+        self.export_value_gap_cache.insert(key, entry);
         gap
     }
 
@@ -1340,6 +1822,9 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
             .imports
             .lexical_bindings()
             .expect("receiver provider has lexical scopes");
+        if !bindings.binding_write_sites_complete_at(receiver, receiver_node.start_byte()) {
+            return ReceiverAnalysisOutcome::Unknown;
+        }
         let function = enclosing_function_scope(receiver_node).map(|node| node.id());
         for byte in bindings.binding_write_sites_at(receiver, receiver_node.start_byte()) {
             tracker.record_scope_node();
@@ -1465,11 +1950,7 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
                 );
             }
 
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push(child);
-                }
-            }
+            push_named_children_reversed(node, &mut stack);
         }
         latest
     }
@@ -1495,8 +1976,10 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
                 Some(
                     ReceiverAnalysisOutcome::Unknown
                         | ReceiverAnalysisOutcome::Ambiguous(_)
+                        | ReceiverAnalysisOutcome::Incomplete { .. }
                         | ReceiverAnalysisOutcome::Unsupported { .. }
                         | ReceiverAnalysisOutcome::ExceededBudget { .. }
+                        | ReceiverAnalysisOutcome::Stopped { .. }
                 )
             ) {
                 *latest = Some(outcome);
@@ -1590,11 +2073,7 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
             } else {
                 same_scope
             };
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push((child, children_same_scope));
-                }
-            }
+            push_named_children_reversed_as(node, &mut stack, |child| (child, children_same_scope));
         }
         latest
     }
@@ -1795,7 +2274,7 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         budget: ReceiverAnalysisBudget,
         tracker: &mut ReceiverAnalysisBudgetTracker,
     ) -> Option<ReceiverAnalysisOutcome<ReceiverValue>> {
-        let functions = resolve_js_ts_direct_import_candidates(
+        let functions = match resolve_js_ts_direct_import_candidates(
             self.host,
             self.support,
             self.language,
@@ -1804,7 +2283,15 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
             name,
             Some(&self.aliases),
             true,
-        )?;
+        ) {
+            Ok(functions) => functions?,
+            Err(gap) => {
+                self.host.record_read_gap(gap);
+                return Some(ReceiverAnalysisOutcome::Incomplete {
+                    candidates: Vec::new(),
+                });
+            }
+        };
         self.summarize_external_functions(functions, depth, budget, tracker)
     }
 
@@ -1817,13 +2304,28 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
     ) -> Option<ReceiverAnalysisOutcome<ReceiverValue>> {
         let mut outcomes = Vec::new();
         for function in functions.into_iter().filter(CodeUnit::is_function) {
-            let Ok(source) = function.source().read_to_string() else {
+            // A file this analyzer does not own has no indexed evidence to pair
+            // with a source; it is out of this summary's domain, not a gap.
+            if !self.host.owns_source_file(function.source()) {
                 continue;
+            }
+            let source = match read_compatible_source(self.host, function.source()) {
+                Ok(source) => source,
+                Err(failure) => {
+                    outcomes.push(self.source_gap_outcome(failure));
+                    continue;
+                }
+            };
+            let gap = |detail: &str| SourceAcquisitionFailure {
+                file: function.source().clone(),
+                detail: detail.to_string(),
             };
             let Some(tree) = parse_js_ts_tree(function.source(), &source, self.language) else {
+                outcomes.push(self.source_gap_outcome(gap("selected source did not parse")));
                 continue;
             };
             let Some(facts) = self.host.source_facts(function.source()) else {
+                outcomes.push(self.source_gap_outcome(gap("source facts are unpublished")));
                 continue;
             };
             let imports = JsTsImportBinder::from_source_facts_with_lexical_bindings(
@@ -1862,6 +2364,9 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
                     &function,
                 ));
             }
+            // The summary's own provider met the gaps of the sources it reads in
+            // turn; they belong to this provider's scan as well.
+            self.absorb_source_gaps(provider.take_source_gaps());
         }
         (!outcomes.is_empty())
             .then(|| ReceiverAnalysisOutcome::merge_branch_outcomes(outcomes, budget))
@@ -1893,7 +2398,7 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
                 )
                 .then(|| binding.module_specifier.clone())
             })?;
-        let functions = resolve_js_ts_module_binding_candidates(
+        let functions = match resolve_js_ts_module_binding_candidates(
             self.host,
             self.support,
             self.language,
@@ -1902,7 +2407,17 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
             member,
             Some(&self.aliases),
             true,
-        );
+        )
+        .into_result(self.file, &module_specifier)
+        {
+            Ok(functions) => functions,
+            Err(gap) => {
+                self.host.record_read_gap(gap);
+                return Some(ReceiverAnalysisOutcome::Incomplete {
+                    candidates: Vec::new(),
+                });
+            }
+        };
         self.summarize_external_functions(functions, depth, budget, tracker)
     }
 
@@ -1941,6 +2456,7 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
         let ReceiverAnalysisOutcome::Precise(values) = class_values else {
             return class_values;
         };
+        let initial_gaps = self.ancestor_unavailable.get();
         let mut methods = Vec::new();
         for value in values {
             for factory in self.member_targets_for_value(&value, &member) {
@@ -1950,6 +2466,11 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
                         .map(|node| (node, factory.clone())),
                 );
             }
+        }
+        if self.hierarchy_incomplete_since(initial_gaps) {
+            return ReceiverAnalysisOutcome::Incomplete {
+                candidates: Vec::new(),
+            };
         }
         if methods.is_empty() {
             return ReceiverAnalysisOutcome::Unknown;
@@ -2029,6 +2550,9 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
             ReceiverAnalysisOutcome::Unsupported { reason } => {
                 Some(ReceiverAnalysisOutcome::Unsupported { reason })
             }
+            ReceiverAnalysisOutcome::Stopped { reason, cause } => {
+                Some(ReceiverAnalysisOutcome::Stopped { reason, cause })
+            }
             ReceiverAnalysisOutcome::ExceededBudget { limit } => {
                 Some(ReceiverAnalysisOutcome::ExceededBudget { limit })
             }
@@ -2044,6 +2568,19 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
     /// (#2159), and the function is therefore the owner a read through the call
     /// resolves against.
     fn summarize_function_body(
+        &self,
+        function: Node<'tree>,
+        callee: &CodeUnit,
+        depth: usize,
+        budget: ReceiverAnalysisBudget,
+        tracker: &mut ReceiverAnalysisBudgetTracker,
+    ) -> ReceiverAnalysisOutcome<ReceiverValue> {
+        let before = self.ancestor_unavailable.get();
+        let outcome = self.summarize_function_body_inner(function, callee, depth, budget, tracker);
+        self.hierarchy_outcome(before, outcome)
+    }
+
+    fn summarize_function_body_inner(
         &self,
         function: Node<'tree>,
         callee: &CodeUnit,
@@ -2194,12 +2731,34 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
             let mut next_level = Vec::new();
             let mut inherited = Vec::new();
             for current in level {
-                for ancestor in compute_direct_ancestors(self.host, &current) {
+                let Some(spellings) = direct_supertype_spellings(self.host, &current) else {
+                    self.ancestor_unavailable
+                        .set(self.ancestor_unavailable.get() + 1);
+                    return Vec::new();
+                };
+                if spellings.is_empty() {
+                    continue;
+                }
+                self.ancestor_reads.set(self.ancestor_reads.get() + 1);
+                let Some(ancestors) =
+                    compute_direct_ancestors_with_spellings(self.host, &current, &spellings)
+                else {
+                    self.ancestor_unavailable
+                        .set(self.ancestor_unavailable.get() + 1);
+                    return Vec::new();
+                };
+                for ancestor in ancestors {
                     if !seen.insert(ancestor.clone()) {
                         continue;
                     }
                     if visited == MAX_JSTS_MEMBER_FRONTIER {
-                        break;
+                        self.host
+                            .record_read_gap(QueryReadIncomplete::SemanticEvidenceGap(
+                                "JS/TS member hierarchy frontier exhausted".into(),
+                            ));
+                        self.ancestor_unavailable
+                            .set(self.ancestor_unavailable.get() + 1);
+                        return Vec::new();
                     }
                     visited += 1;
                     let found = self.member_targets_on_owner(&ancestor, member);
@@ -2215,6 +2774,14 @@ impl<'tree, 'a> JsTsReceiverFactProvider<'tree, 'a> {
                 return inherited;
             }
             level = next_level;
+        }
+        if !level.is_empty() {
+            self.host
+                .record_read_gap(QueryReadIncomplete::SemanticEvidenceGap(
+                    "JS/TS member hierarchy frontier exhausted".into(),
+                ));
+            self.ancestor_unavailable
+                .set(self.ancestor_unavailable.get() + 1);
         }
         Vec::new()
     }
@@ -2508,18 +3075,12 @@ fn wrapped_dynamic_import_specifier(value: Node<'_>, source: &str) -> Option<Str
                 .child_by_field_name("function")
                 .is_some_and(|function| function.kind() == "import")
         {
-            return node
-                .child_by_field_name("arguments")
-                .and_then(|arguments| arguments.named_child(0))
-                .filter(|argument| argument.kind() == "string")
-                .and_then(|argument| argument.named_child(0))
-                .map(|fragment| slice(fragment, source).to_string());
-        }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
+            if crate::imports::import_call_in_type_context(node) {
+                continue;
             }
+            return crate::imports::dynamic_import_module_specifier(node, source);
         }
+        push_named_children_reversed(node, &mut stack);
     }
     None
 }
@@ -2668,6 +3229,9 @@ fn source_owner_receiver_outcome(
         ReceiverAnalysisOutcome::Unsupported { reason } => {
             ReceiverAnalysisOutcome::Unsupported { reason }
         }
+        ReceiverAnalysisOutcome::Stopped { reason, cause } => {
+            ReceiverAnalysisOutcome::Stopped { reason, cause }
+        }
         ReceiverAnalysisOutcome::ExceededBudget { limit } => {
             ReceiverAnalysisOutcome::ExceededBudget { limit }
         }
@@ -2756,11 +3320,7 @@ fn component_bindings_in_scope<'tree>(
         if node.id() != scope.id() && is_scope_boundary(node.kind()) {
             continue;
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        push_named_children_reversed(node, &mut stack);
     }
     bindings
 }
@@ -2818,11 +3378,7 @@ fn destructured_pattern_entry<'tree>(
             }
             _ => {}
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        push_named_children_reversed(node, &mut stack);
     }
     None
 }
@@ -2870,11 +3426,7 @@ fn function_component_wrapper_argument<'tree>(
             node.kind(),
             "type_annotation" | "parenthesized_type" | "union_type" | "intersection_type"
         ) {
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push(child);
-                }
-            }
+            push_named_children_reversed(node, &mut stack);
         }
     }
     None
@@ -2986,7 +3538,10 @@ impl ReceiverFactProvider for JsTsReceiverFactProvider<'_, '_> {
                 reason: "summary_query_not_call_expression",
             };
         }
-        self.summarize_call_node(node, query.context.byte, 0, query.budget, &mut tracker)
+        let before = self.ancestor_unavailable.get();
+        let outcome =
+            self.summarize_call_node(node, query.context.byte, 0, query.budget, &mut tracker);
+        self.hierarchy_outcome(before, outcome)
     }
 }
 
@@ -3224,7 +3779,16 @@ pub fn build_js_ts_receiver_syntax_index<'tree>(
 }
 
 fn node_text_matches(node: Node<'_>, source: &str, expected: &str) -> bool {
-    slice(node, source) == expected
+    if matches!(
+        node.kind(),
+        "identifier" | "type_identifier" | "shorthand_property_identifier_pattern"
+    ) {
+        decoded_identifier(slice(node, source))
+            .zip(decoded_identifier(expected))
+            .is_some_and(|(actual, expected)| actual == expected)
+    } else {
+        slice(node, source) == expected
+    }
 }
 
 fn wrap_factory_outcome(
@@ -3248,6 +3812,9 @@ fn wrap_factory_outcome(
         ReceiverAnalysisOutcome::Unknown => ReceiverAnalysisOutcome::Unknown,
         ReceiverAnalysisOutcome::Unsupported { reason } => {
             ReceiverAnalysisOutcome::Unsupported { reason }
+        }
+        ReceiverAnalysisOutcome::Stopped { reason, cause } => {
+            ReceiverAnalysisOutcome::Stopped { reason, cause }
         }
         ReceiverAnalysisOutcome::ExceededBudget { limit } => {
             ReceiverAnalysisOutcome::ExceededBudget { limit }
@@ -3297,6 +3864,53 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    #[hardwon("#18846: execution-bound receiver answers must not be retained")]
+    fn receiver_execution_bound_answer_is_not_retained() {
+        use brokk_bifrost_core::analyzer::memo_attribution::{CapturedMemoReads, ReadChannels};
+        let budget = RetentionBudget::for_tests();
+        let memo = ReceiverMemo::<(usize, String), bool>::new(&budget, "jsts.receiver.test");
+        let key = (1, "component".to_owned());
+        let entry = |channels| {
+            ReceiverMemoEntry::from_parts(
+                true,
+                CapturedMemoReads::flat(Arc::from([]), false, channels, None, None),
+            )
+        };
+        for channels in [
+            ReadChannels {
+                execution_dependences: 1,
+                ..ReadChannels::default()
+            },
+            ReadChannels {
+                unattributed_reads: 1,
+                ..ReadChannels::default()
+            },
+            ReadChannels {
+                store_failed: true,
+                ..ReadChannels::default()
+            },
+            ReadChannels {
+                reuse_refused: true,
+                ..ReadChannels::default()
+            },
+        ] {
+            memo.insert(
+                key.clone(),
+                ReceiverMemoValue::Captured(Box::new(entry(channels)), Some(Arc::new(FakeReceipt))),
+            );
+            assert!(!memo.contains_key(&key));
+        }
+        memo.insert(
+            key.clone(),
+            ReceiverMemoValue::Captured(
+                Box::new(entry(ReadChannels::default())),
+                Some(Arc::new(FakeReceipt)),
+            ),
+        );
+        assert!(memo.contains_key(&key));
+    }
+
+    #[test]
     #[hardwon(
         "#2445: operation-local JS/TS receiver cache hits omitted their workspace dependencies"
     )]
@@ -3308,9 +3922,10 @@ mod tests {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = Arc::clone(&seen);
         host.aliases = Arc::new(
-            AliasResolver::new(host.project.clone()).with_configuration_read_recorder(Arc::new(
-                move |authority, _| recorded.lock().unwrap().push(authority),
-            )),
+            AliasResolver::new_budgeted(host.project.clone(), &RetentionBudget::for_tests())
+                .with_configuration_read_recorder(Arc::new(move |authority, _| {
+                    recorded.lock().unwrap().push(authority)
+                })),
         );
         let tree = parse_js_ts_tree(&host.file, source, Language::TypeScript).unwrap();
         let provider = JsTsReceiverFactProvider::new(
@@ -3344,7 +3959,8 @@ mod tests {
             brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         let receiver = receiver.unwrap();
-        for _ in 0..2 {
+        let mut first_builds = 0;
+        for iteration in 0..2 {
             seen.lock().unwrap().clear();
             provider.resolve_member_targets_report(
                 receiver,
@@ -3362,11 +3978,17 @@ mod tests {
             ] {
                 assert!(seen.contains(&authority), "{seen:?} lacks {authority:?}");
             }
+            let builds = RECEIVER_MEMO_BUILDS.with(Cell::get);
+            if iteration == 0 {
+                first_builds = builds;
+            } else {
+                assert_eq!(builds, first_builds, "cache hit rebuilt a value");
+            }
         }
-        assert!(!provider.member_target_cache.borrow().is_empty());
-        assert!(!provider.jsx_props_owner_cache.borrow().is_empty());
-        assert!(!provider.jsx_component_owner_cache.borrow().is_empty());
-        for _ in 0..2 {
+        assert!(!provider.member_target_cache.is_empty());
+        assert!(!provider.jsx_props_owner_cache.is_empty());
+        assert!(!provider.jsx_component_owner_cache.is_empty());
+        for iteration in 0..2 {
             seen.lock().unwrap().clear();
             provider.is_imported_class_declaration(owner);
             assert!(
@@ -3381,12 +4003,19 @@ mod tests {
                     .unwrap()
                     .contains(&JsTsReadAuthority::ReceiverMembers)
             );
+            let builds = RECEIVER_MEMO_BUILDS.with(Cell::get);
+            if iteration == 0 {
+                first_builds = builds;
+            } else {
+                assert_eq!(builds, first_builds, "cache hit rebuilt a value");
+            }
         }
-        assert!(provider.imported_class_cache.borrow().contains_key(owner));
+        assert!(provider.imported_class_cache.contains_key(owner));
+        assert!(receiver_memo_get(&provider.imported_class_cache, owner, None, true).is_some());
+        assert!(receiver_memo_get(&provider.imported_class_cache, owner, None, false).is_none());
         assert!(
             provider
                 .export_value_gap_cache
-                .borrow()
                 .contains_key(&(host.file.clone(), "Owner".to_string()))
         );
     }
@@ -3419,6 +4048,10 @@ mod tests {
         source_facts: Arc<JsTsFileSourceFacts>,
         additional_facts: HashMap<ProjectFile, Arc<JsTsFileSourceFacts>>,
         supertypes: HashMap<CodeUnit, Vec<String>>,
+        /// The blob identity the fake generation indexed per file. A file
+        /// absent here has no indexed evidence.
+        indexed_blobs: HashMap<ProjectFile, git2::Oid>,
+        incomplete: std::sync::Mutex<Vec<QueryReadIncomplete>>,
     }
 
     impl FakeJsTsSource {
@@ -3428,6 +4061,7 @@ mod tests {
             let language = brokk_bifrost_core::analyzer::common::language_for_file(&file);
             let project = Arc::new(TestProject::new(root, language));
             let aliases = Arc::new(AliasResolver::new(project.clone() as Arc<dyn Project>));
+            let file_for_blob = file.clone();
 
             let tree = parse_js_ts_tree(&file, source, language).expect("parse");
             let parsed = match language {
@@ -3455,6 +4089,12 @@ mod tests {
                 facts: publication.js_ts.expect("JS/TS source family"),
                 declaration_units,
             });
+            let mut indexed_blobs = HashMap::default();
+            indexed_blobs.insert(
+                file_for_blob,
+                git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
+                    .expect("hash fixture"),
+            );
             Self {
                 project,
                 aliases,
@@ -3464,6 +4104,8 @@ mod tests {
                 source_facts,
                 additional_facts: HashMap::default(),
                 supertypes: parsed.raw_supertypes,
+                indexed_blobs,
+                incomplete: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -3490,6 +4132,10 @@ mod tests {
         }
         fn project(&self) -> &dyn Project {
             self.project.as_ref()
+        }
+
+        fn indexed_blob_oid(&self, file: &ProjectFile) -> Option<git2::Oid> {
+            self.indexed_blobs.get(file).copied()
         }
 
         fn languages(&self) -> BTreeSet<Language> {
@@ -3595,7 +4241,23 @@ mod tests {
         }
     }
 
+    struct FakeReceipt;
+    impl crate::providers::JsTsReceiverMemoReceipt for FakeReceipt {
+        fn replay(&self) {}
+        fn reusable(&self) -> bool {
+            true
+        }
+    }
+
     impl JsTsSource for FakeJsTsSource {
+        fn capture_receiver_memo(
+            &self,
+            build: &mut dyn FnMut(),
+        ) -> Option<Arc<dyn crate::providers::JsTsReceiverMemoReceipt>> {
+            build();
+            Some(Arc::new(FakeReceipt))
+        }
+
         fn source_file_inventory(
             &self,
         ) -> brokk_bifrost_core::analyzer::query_batch::QueryBatch<ProjectFile> {
@@ -3604,11 +4266,23 @@ mod tests {
             brokk_bifrost_core::analyzer::query_batch::QueryBatch::complete(files, count)
         }
 
-        fn source_facts(&self, file: &ProjectFile) -> Option<Arc<JsTsFileSourceFacts>> {
+        fn source_facts(
+            &self,
+            file: &ProjectFile,
+        ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<JsTsFileSourceFacts>>>
+        {
             if file == &self.file {
-                Some(self.source_facts.clone())
+                Some(Arc::new(
+                    brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                        (*self.source_facts).clone(),
+                    ),
+                ))
             } else {
-                self.additional_facts.get(file).cloned()
+                self.additional_facts.get(file).map(|f| {
+                    Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                        (**f).clone(),
+                    ))
+                })
             }
         }
         fn alias_resolver(&self) -> &Arc<AliasResolver> {
@@ -3636,8 +4310,11 @@ mod tests {
             HashMap::default()
         }
 
-        fn raw_supertypes_of(&self, code_unit: &CodeUnit) -> Vec<String> {
-            self.supertypes.get(code_unit).cloned().unwrap_or_default()
+        fn declared_raw_supertypes(&self, code_unit: &CodeUnit) -> Option<Vec<String>> {
+            self.declarations
+                .iter()
+                .any(|(unit, _)| unit == code_unit)
+                .then(|| self.supertypes.get(code_unit).cloned().unwrap_or_default())
         }
 
         fn is_type_alias(&self, code_unit: &CodeUnit) -> bool {
@@ -3666,14 +4343,28 @@ mod tests {
         fn usage_index(
             &self,
             _cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-        ) -> Option<Arc<crate::graph::resolver::JsTsUsageIndex>> {
+        ) -> Option<
+            Arc<
+                brokk_bifrost_core::retention_budget::Accounted<
+                    crate::graph::resolver::JsTsUsageIndex,
+                >,
+            >,
+        > {
             crate::graph::resolver::build_jsts_usage_index(
                 self,
                 &self.aliases,
                 self.language,
                 false,
             )
-            .map(Arc::new)
+            .map(|index| {
+                Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                    index,
+                ))
+            })
+        }
+
+        fn record_read_gap(&self, reason: QueryReadIncomplete) {
+            self.incomplete.lock().expect("incomplete log").push(reason);
         }
     }
 
@@ -3740,6 +4431,7 @@ mod tests {
             let module = FakeJsTsSource::new_in(root.path(), path, text);
             host.declarations.extend(module.declarations);
             host.supertypes.extend(module.supertypes);
+            host.indexed_blobs.extend(module.indexed_blobs);
             host.additional_facts
                 .insert(module.file, module.source_facts);
         }
@@ -3769,9 +4461,7 @@ mod tests {
             if node.kind() == kind {
                 found.push(node);
             }
-            for i in (0..node.named_child_count()).rev() {
-                pending.push(node.named_child(i).unwrap());
-            }
+            push_named_children_reversed(node, &mut pending);
         }
         found
     }
@@ -3812,6 +4502,25 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    #[hardwon("#19309: escaped assignment spelling hid a reassignment")]
+    fn receiver_sees_escaped_reassignment() {
+        with_provider(
+            r"class A {m(){}} class B {m(){}} function f(){let o = new A(); \u006f = new B(); o.m();}",
+            |p| {
+                let member = nodes(p.root, "member_expression")[0];
+                let result = p.resolve_receiver_node(
+                    member.child_by_field_name("object").unwrap(),
+                    ReceiverAnalysisBudget::default(),
+                );
+                assert!(
+                    !matches!(result, ReceiverAnalysisOutcome::Precise(ref v) if v[0].owner().identifier() == "A"),
+                    "{result:?}"
+                );
+            },
+        );
     }
 
     #[test]
@@ -4365,6 +5074,40 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#18740: a type predicate import hid the runtime JSX lazy module")]
+    fn jsx_lazy_predicate_import_before_runtime_import() {
+        for extension in ["ts", "tsx"] {
+            let wrapper = format!("wrapper.{extension}");
+            let modules = [
+                (
+                    "real.tsx",
+                    "export default function Panel(props: Props) { return null; } export interface Props { label: string }",
+                ),
+                ("other.ts", "export interface T {}"),
+                (
+                    wrapper.as_str(),
+                    "export const Panel = lazy((x: unknown): x is import('./other').T => import('./real'));",
+                ),
+            ];
+            with_workspace(
+                "import {Panel} from './wrapper'; <Panel label='x'/>;",
+                &modules,
+                |p| {
+                    let attribute = nodes(p.root, "jsx_attribute")[0];
+                    let targets = p
+                        .resolve_jsx_attribute_targets(attribute, ReceiverAnalysisBudget::default())
+                        .unwrap();
+                    assert_eq!(
+                        targets.iter().map(|u| u.fq_name()).collect::<Vec<_>>(),
+                        ["Props.label"],
+                        "{extension}: {targets:?}"
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
     fn jsx_module_hop_budget_matrix() {
         let modules = [
             (
@@ -4373,7 +5116,7 @@ mod tests {
             ),
             (
                 "two.tsx",
-                "const Panel = lazy(() => import('./one')); export default Panel;",
+                "const Panel = lazy((): Promise<typeof import('./one')> => import('./one')); export default Panel;",
             ),
             (
                 "three.tsx",

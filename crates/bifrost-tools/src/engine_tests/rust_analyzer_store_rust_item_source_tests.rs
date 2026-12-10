@@ -2,15 +2,15 @@
 mod rust_item_source_tests {
     //! Canonical Rust item/type publication through the real producer and store.
 
-    use brokk_bifrost_analysis::analyzer::store::test_support::assert_rust_source_read_cancellation_retries;
+    use brokk_bifrost_store::analyzer::store::test_support::assert_rust_source_read_cancellation_retries;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use std::sync::Arc;
 
@@ -20,7 +20,7 @@ mod rust_item_source_tests {
 
     use brokk_bifrost_core::hash::HashSet;
 
-    use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+    use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
 
     use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
 
@@ -72,6 +72,444 @@ mod outer {
     );
 
     #[test]
+    #[hardwon("#14077: stored unread item regions must agree with canonical macro positions")]
+    fn unread_item_macro_spans_read_the_published_census() {
+        let source =
+            "outer! { inner! { fn generated() {} } }\nfn ordinary() { call!(matches!(x, 1)); }\n";
+        let fixture = InlineTestProject::new().file("src/lib.rs", source).build();
+        let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
+        let facts = state.source_facts.as_ref().unwrap();
+        let expected = vec![(0, source.find('\n').unwrap())];
+        let projected =
+            brokk_bifrost_rust::declarations::rust_structural_unread_item_regions(facts)
+                .into_iter()
+                .map(|range| (range.start_byte, range.end_byte))
+                .collect::<Vec<_>>();
+        assert_eq!(projected, expected);
+        let oid = oid_for(source.as_bytes());
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        store
+            .write_parsed_blob(
+                &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
+                &RustAdapter::for_tests(),
+                &state,
+            )
+            .unwrap();
+        let generation = store.current_generation("rust").unwrap();
+        let store_api: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore = &store;
+        let mut actual = store_api
+            .rust_unread_item_macro_spans(oid, generation, &|| true)
+            .unwrap()
+            .unwrap();
+        actual.sort();
+        assert_eq!(actual, expected);
+        assert!(
+            store_api
+                .rust_unread_item_macro_spans(oid, generation, &|| false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store_api
+                .rust_unread_item_macro_spans(oid_for(b"missing"), generation, &|| true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[hardwon("#16766: foreign Rust facts withdrew the owner publication")]
+    fn rust_readers_refuse_foreign_formats_without_withdrawing_healthy_publication() {
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_store::analyzer::store::structural_vocabulary::{
+            StructuralFormatIdentity, structural_format_identity,
+        };
+        let source = "emit_items! {}\n";
+        let fixture = InlineTestProject::new().file("src/lib.rs", source).build();
+        let file = fixture.file("src/lib.rs");
+        let adapter = RustAdapter::for_tests();
+        let state = parse_state(&adapter, &file);
+        let oid = oid_for(source.as_bytes());
+        let expected = structural_format_identity(Language::Rust);
+        let tag = StructuralFormatIdentity::TOKENIZED_MARKER;
+        let global = if expected.witness.is_some() {
+            expected.facts_version - tag
+        } else {
+            expected.facts_version
+        };
+        let foreign_witness = if expected.witness == Some([7; 32]) {
+            [8; 32]
+        } else {
+            [7; 32]
+        };
+        let formats = [
+            StructuralFormatIdentity::new(global + 1, expected.witness),
+            StructuralFormatIdentity::new(global, Some(foreign_witness)),
+        ];
+        if expected.witness.is_some() {
+            assert_eq!(
+                formats[1].facts_version, expected.facts_version,
+                "same-marker full-witness refusal"
+            );
+        }
+        for foreign in formats {
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+            store
+                .write_parsed_blob(
+                    &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
+                    &adapter,
+                    &state,
+                )
+                .unwrap();
+            let generation = store.current_generation("rust").unwrap();
+            store.conn.execute(move |conn| {
+                conn.execute_batch("DROP TRIGGER source_fact_manifests_declared_fields_are_immutable; DROP TRIGGER common_source_requirements_are_immutable;").unwrap();
+                conn.execute("UPDATE source_fact_manifests SET facts_version=?1, structural_format_identity=?2", rusqlite::params![foreign.facts_version, foreign.witness.as_ref().map(|w| w.as_slice())]).unwrap();
+                conn.execute("UPDATE blob_meta SET source_facts_version=?1", [foreign.facts_version]).unwrap();
+            });
+            let before = store.conn.execute(|conn| {
+                conn.query_row(
+                    "SELECT is_complete, publication_witness, source_facts_version, (SELECT structural_format_identity FROM source_fact_manifests) FROM blob_meta",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, bool>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, Option<Vec<u8>>>(3)?,
+                        ))
+                    },
+                )
+                .unwrap()
+            });
+            let unread = store
+                .rust_unread_item_macro_spans(oid, generation, &|| true)
+                .unwrap_err();
+            assert!(unread.is_missing_required_source_facts(), "{unread}");
+            let hierarchy =
+                match store.rust_hierarchy_source_facts(oid, generation, &adapter, &file, &|| true)
+                {
+                    Err(error) => error,
+                    Ok(_) => panic!("foreign format must be unavailable"),
+                };
+            assert!(hierarchy.is_missing_required_source_facts(), "{hierarchy}");
+            let after = store.conn.execute(|conn| {
+                conn.query_row(
+                    "SELECT is_complete, publication_witness, source_facts_version, (SELECT structural_format_identity FROM source_fact_manifests) FROM blob_meta",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, bool>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, Option<Vec<u8>>>(3)?,
+                        ))
+                    },
+                )
+                .unwrap()
+            });
+            assert_eq!(before, after);
+            assert!(after.0);
+        }
+    }
+
+    #[test]
+    #[hardwon("#16766: malformed Rust format tuples must remain corruption")]
+    fn rust_readers_withdraw_invalid_format_tuples() {
+        let source = "emit_items! {}\n";
+        let fixture = InlineTestProject::new().file("src/lib.rs", source).build();
+        let file = fixture.file("src/lib.rs");
+        let adapter = RustAdapter::for_tests();
+        let state = parse_state(&adapter, &file);
+        let oid = oid_for(source.as_bytes());
+        for hierarchy in [false, true] {
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+            store
+                .write_parsed_blob(
+                    &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
+                    &adapter,
+                    &state,
+                )
+                .unwrap();
+            let generation = store.current_generation("rust").unwrap();
+            store.conn.execute(|conn| conn.execute_batch("DROP TRIGGER source_fact_manifests_declared_fields_are_immutable; UPDATE source_fact_manifests SET structural_format_identity=x'01';").unwrap());
+            let error = if hierarchy {
+                match store.rust_hierarchy_source_facts(oid, generation, &adapter, &file, &|| true)
+                {
+                    Err(error) => error,
+                    Ok(_) => panic!("invalid tuple"),
+                }
+            } else {
+                store
+                    .rust_unread_item_macro_spans(oid, generation, &|| true)
+                    .unwrap_err()
+            };
+            assert!(error.is_corrupt(), "{error}");
+            assert!(!store.conn.execute(|conn| {
+                conn.query_row("SELECT is_complete FROM blob_meta", [], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .unwrap()
+            }));
+        }
+    }
+
+    #[test]
+    #[hardwon("#16766: a missing Rust family marker must remain corruption")]
+    fn rust_hierarchy_invalid_current_format_marker_withdraws_publication() {
+        let source = "emit_items! {}\n";
+        let fixture = InlineTestProject::new().file("src/lib.rs", source).build();
+        let file = fixture.file("src/lib.rs");
+        let adapter = RustAdapter::for_tests();
+        let state = parse_state(&adapter, &file);
+        let oid = oid_for(source.as_bytes());
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        store
+            .write_parsed_blob(
+                &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
+                &adapter,
+                &state,
+            )
+            .unwrap();
+        let generation = store.current_generation("rust").unwrap();
+        store.conn.execute_fixture(|conn| {
+            conn.execute_batch("DROP TRIGGER source_fact_manifests_no_reopen; UPDATE source_fact_manifests SET publication_state='building'; PRAGMA ignore_check_constraints=ON; UPDATE source_rust_manifests SET macro_facts_version=0; PRAGMA ignore_check_constraints=OFF; UPDATE source_fact_manifests SET publication_state='complete';").unwrap();
+        });
+        let error =
+            match store.rust_hierarchy_source_facts(oid, generation, &adapter, &file, &|| true) {
+                Err(error) => error,
+                Ok(_) => panic!("invalid marker must be corrupt"),
+            };
+        assert!(error.is_corrupt(), "{error}");
+        assert!(!store.conn.execute(|conn| {
+            conn.query_row("SELECT is_complete FROM blob_meta", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .unwrap()
+        }));
+    }
+
+    #[test]
+    #[hardwon("#16766: the unread item census admitted a missing metadata format version")]
+    fn unread_item_census_rejects_inconsistent_source_format_metadata() {
+        let source = "emit_items! {}\n";
+        let fixture = InlineTestProject::new().file("src/lib.rs", source).build();
+        let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
+        let oid = oid_for(source.as_bytes());
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        store
+            .write_parsed_blob(
+                &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
+                &RustAdapter::for_tests(),
+                &state,
+            )
+            .unwrap();
+        let generation = store.current_generation("rust").unwrap();
+        assert!(
+            !store
+                .rust_unread_item_macro_spans(oid, generation, &|| true)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        store.conn.execute(|conn| {
+            // Simulate a corrupt on-disk publication despite the normal sealing guard.
+            conn.execute_batch("DROP TRIGGER common_source_requirements_are_immutable; UPDATE blob_meta SET source_facts_version = NULL;").unwrap();
+        });
+        let error = store
+            .rust_unread_item_macro_spans(oid, generation, &|| true)
+            .unwrap_err();
+        assert!(error.is_corrupt(), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("inconsistent source format metadata"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#14077: an unpublished item census withdrew a complete source blob")]
+    fn unread_item_census_distinguishes_unpublished_and_corrupt_markers() {
+        let source = "emit_items! {}\n";
+        let fixture = InlineTestProject::new().file("src/lib.rs", source).build();
+        let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
+        let oid = oid_for(source.as_bytes());
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        store
+            .write_parsed_blob(
+                &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
+                &RustAdapter::for_tests(),
+                &state,
+            )
+            .unwrap();
+        let generation = store.current_generation("rust").unwrap();
+        store.conn.execute_fixture(|conn| {
+            conn.execute_batch(
+                "DROP TRIGGER source_fact_manifests_no_reopen;
+                 UPDATE source_fact_manifests SET publication_state = 'building';",
+            )
+            .unwrap();
+        });
+        assert!(
+            store
+                .rust_unread_item_macro_spans(oid, generation, &|| true)
+                .unwrap()
+                .is_none()
+        );
+        store.conn.execute_fixture(|conn| {
+            let complete: bool = conn
+                .query_row("SELECT is_complete FROM blob_meta", [], |row| row.get(0))
+                .unwrap();
+            assert!(complete, "an unpublished census must not withdraw the blob");
+            conn.execute_batch(
+                "PRAGMA ignore_check_constraints = ON;
+                 UPDATE source_rust_manifests SET macro_facts_version = 0;
+                 PRAGMA ignore_check_constraints = OFF;
+                 UPDATE source_fact_manifests SET publication_state = 'complete';",
+            )
+            .unwrap();
+        });
+        assert!(
+            store
+                .rust_unread_item_macro_spans(oid, generation, &|| true)
+                .is_err()
+        );
+        store.conn.execute(|conn| {
+            let complete: bool = conn
+                .query_row("SELECT is_complete FROM blob_meta", [], |row| row.get(0))
+                .unwrap();
+            assert!(
+                !complete,
+                "a malformed marker is corrupt and withdraws its publication"
+            );
+        });
+    }
+
+    #[test]
+    #[hardwon("#14077: reading each macro rescanned the occurrence arena")]
+    fn many_unread_item_macros_read_one_filtered_arena_pass() {
+        use std::cell::Cell;
+
+        let source = (0..1000)
+            .map(|index| format!("emit_{index}! {{ fn hidden_{index}() {{}} }}\n"))
+            .collect::<String>();
+        let fixture = InlineTestProject::new().file("src/lib.rs", &source).build();
+        let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
+        let facts = state.source_facts.as_ref().unwrap();
+        let expected = brokk_bifrost_rust::declarations::rust_structural_unread_item_regions(facts)
+            .into_iter()
+            .map(|range| (range.start_byte, range.end_byte))
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), 1000);
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        let oid = oid_for(source.as_bytes());
+        store
+            .write_parsed_blob(
+                &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
+                &RustAdapter::for_tests(),
+                &state,
+            )
+            .unwrap();
+        let generation = store.current_generation("rust").unwrap();
+        let polls = Cell::new(0);
+        let actual = store
+            .rust_unread_item_macro_spans(oid, generation, &|| {
+                polls.set(polls.get() + 1);
+                true
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual, expected);
+        // Poll each matching arena row to avoid returning a partially read census.
+        assert_eq!(
+            polls.get(),
+            3 + facts.rust_items.macros.len() + expected.len() * 2,
+            "one cancellation poll per macro, matching arena row, and projected item"
+        );
+        let polls = Cell::new(0);
+        assert!(
+            store
+                .rust_unread_item_macro_spans(oid, generation, &|| {
+                    polls.set(polls.get() + 1);
+                    polls.get() <= facts.rust_items.macros.len() + 2
+                })
+                .unwrap()
+                .is_none(),
+            "cancellation during the filtered arena traversal refuses the census"
+        );
+        assert_eq!(
+            store
+                .rust_unread_item_macro_spans(oid, generation, &|| true)
+                .unwrap()
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn unread_macro_provenance_filter_and_corruption() {
+        use serde_json::json;
+        for (count, value, missing) in [
+            (1, json!(0), false),
+            (2, json!(1), false),
+            (4, json!(2), false),
+            (5, json!(0), false),
+            (65, json!(0), false),
+            (1, json!(null), false),
+            (1, json!(true), false),
+            (1, json!("0"), false),
+            (1, json!(0.5), false),
+            (1, json!(3), false),
+            (1, json!(0), true),
+            (1, json!("out-of-range"), false),
+            (5, json!(false), false),
+        ] {
+            let source = (0..count)
+                .map(|i| format!("emit_{i}! {{}}\n"))
+                .collect::<String>();
+            let fixture = InlineTestProject::new().file("src/lib.rs", &source).build();
+            let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
+            let oid = oid_for(source.as_bytes());
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+            store
+                .write_parsed_blob(
+                    &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
+                    &RustAdapter::for_tests(),
+                    &state,
+                )
+                .unwrap();
+            let generation = store.current_generation("rust").unwrap();
+            let v = value.clone();
+            store.conn.execute_fixture(move |conn| {
+                let mut stmt = conn.prepare("SELECT invocation_occurrence_id FROM source_rust_item_macro_expansions WHERE source_position IN (0,1) ORDER BY invocation_occurrence_id").unwrap();
+                let ids: Vec<usize> = stmt.query_map([], |row| row.get(0)).unwrap().map(|r| r.unwrap()).collect();
+                assert_eq!(ids.len(), count);
+                if missing {
+                    conn.execute("DELETE FROM source_occurrence_arenas", []).unwrap();
+                } else {
+                    let len = if v == json!("out-of-range") { ids[0] } else { ids[ids.len()-1]+1 };
+                    let mut arena = vec![json!([0, 1, 1, 1, 0]); len];
+                    if v != json!("out-of-range") {
+                        for id in ids { arena[id][4] = v.clone(); }
+                    }
+                    conn.execute("UPDATE source_occurrence_arenas SET spans=jsonb(?1)", [serde_json::to_string(&arena).unwrap()]).unwrap();
+                }
+            });
+            let result = store.rust_unread_item_macro_spans(oid, generation, &|| true);
+            if !missing && value == json!(0) {
+                assert_eq!(result.unwrap().unwrap().len(), count);
+            } else if !missing && (value == json!(1) || value == json!(2)) {
+                assert!(result.unwrap().unwrap().is_empty());
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.is_corrupt(), "{value}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#16766: macro arguments admitted a foreign structural witness")]
     fn rust_macro_argument_keys_cross_the_source_store_boundary() {
         use brokk_bifrost_core::analyzer::rust_facts::{
             RustImplCensusBoundaryKind, RustMacroArgumentKey,
@@ -85,14 +523,14 @@ mod outer {
         let expected_arguments = facts.macro_arguments.clone();
         let key = BlobKey::unvaried(oid_for(source.as_bytes()), "rust");
         let database = fixture.root().join("macro-arguments.db");
-        let store = AnalyzerStore::open_persistent(&database).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&database).unwrap();
         store
             .write_parsed_blob(&key, &RustAdapter::for_tests(), &state)
             .unwrap();
         let generation = store.current_generation("rust").unwrap();
         drop(store);
         drop(state);
-        let store = AnalyzerStore::open_persistent(&database).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&database).unwrap();
         let restored = store
             .rust_hierarchy_source_facts(
                 key.oid,
@@ -204,18 +642,27 @@ mod outer {
                 vec![expected("fixture::test", false, &[])]
             ]
         );
-        store.conn.execute(|conn| {
-            for statement in [
-                "UPDATE source_rust_macro_attributes SET from_cfg_attr=0",
-                "UPDATE source_rust_macro_attribute_paths SET segment='changed'",
-                "DELETE FROM source_rust_macro_argument_keys",
-            ] {
-                assert!(
-                    conn.execute(statement, []).is_err(),
-                    "sealed rows accepted {statement}"
-                );
-            }
-        });
+        let assert_denied = |statement: &str| {
+            let statement = statement.to_owned();
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.conn.execute(move |conn| conn.execute(&statement, []))
+            }))
+            .expect_err("sealed-family writer unexpectedly allowed a write");
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&'static str>().copied())
+                .unwrap_or("non-string panic");
+            assert!(message.contains("sealed family"), "{message}");
+            assert!(message.contains("expected"), "{message}");
+        };
+        for statement in [
+            "UPDATE source_rust_macro_attributes SET from_cfg_attr=0",
+            "UPDATE source_rust_macro_attribute_paths SET segment='changed'",
+            "DELETE FROM source_rust_macro_argument_keys",
+        ] {
+            assert_denied(statement);
+        }
         assert!(
             store
                 .rust_macro_argument_attributes(
@@ -227,25 +674,79 @@ mod outer {
                 .unwrap()
                 .is_none()
         );
-        let oid_text = key.oid.to_string();
+        // Recreate a same-generation publication produced by a different
+        // structural-format branch without changing its valid Rust census.
+        use brokk_bifrost_store::analyzer::store::structural_vocabulary::{
+            StructuralFormatIdentity, structural_format_identity,
+        };
+        let expected =
+            structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Rust);
+        let tag = StructuralFormatIdentity::TOKENIZED_MARKER;
+        let global = if expected.witness.is_some() {
+            expected.facts_version - tag
+        } else {
+            expected.facts_version
+        };
+        let witness = if expected.witness == Some([0x5a; 32]) {
+            [0x5b; 32]
+        } else {
+            [0x5a; 32]
+        };
+        let foreign = StructuralFormatIdentity::new(global, Some(witness));
         store.conn.execute(move |conn| {
-            // Historical producers published sealed censuses without an
-            // arguments_version. Bypass immutability only to recreate that marker.
-            conn.execute_batch("DROP TRIGGER source_rust_impl_census_files_no_update_after_seal")
+            conn.execute_batch("DROP TRIGGER source_fact_manifests_declared_fields_are_immutable; DROP TRIGGER common_source_requirements_are_immutable;").unwrap();
+            conn.execute("UPDATE source_fact_manifests SET facts_version=?1, structural_format_identity=?2", rusqlite::params![foreign.facts_version, witness.as_slice()]).unwrap();
+            conn.execute("UPDATE blob_meta SET source_facts_version=?1", [foreign.facts_version]).unwrap();
+        });
+        assert!(
+            store
+                .rust_macro_argument_attributes(&key, generation, 0, &CancellationToken::new())
+                .unwrap()
+                .is_none(),
+            "foreign structural facts must not supply macro arguments"
+        );
+        store.conn.execute(move |conn| {
+            conn.execute(
+                "UPDATE source_fact_manifests SET facts_version=?1, structural_format_identity=?2",
+                rusqlite::params![
+                    expected.facts_version,
+                    expected.witness.as_ref().map(|w| w.as_slice())
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE blob_meta SET source_facts_version=?1",
+                [expected.facts_version],
+            )
+            .unwrap();
+        });
+        assert!(
+            store
+                .rust_macro_argument_attributes(&key, generation, 0, &CancellationToken::new())
+                .unwrap()
+                .is_some()
+        );
+        let oid_text = key.oid.to_string();
+        store.conn.execute_fixture(move |conn| {
+            // M3a cannot represent a missing marker in its non-NULL manifest.
+            // A malformed marker must fail closed as corruption.
+            conn.execute_batch("PRAGMA ignore_check_constraints = ON")
                 .unwrap();
             assert_eq!(
                 conn.execute(
-                    "UPDATE source_rust_impl_census_files SET arguments_version=NULL
+                    "UPDATE source_rust_manifests SET arguments_version=0
                  WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust')",
                     [oid_text],
                 )
                 .unwrap(),
                 1
             );
+            conn.execute_batch("PRAGMA ignore_check_constraints = OFF")
+                .unwrap();
         });
         assert!(
             store
-                .rust_macro_argument_attributes(&key, generation, 0, &CancellationToken::new(),)
+                .rust_macro_argument_attributes(&key, generation, 0, &CancellationToken::new())
                 .unwrap()
                 .is_none()
         );
@@ -258,10 +759,14 @@ mod outer {
                 &|| true,
             )
             .unwrap_err();
+        assert_eq!(
+            unavailable.kind(),
+            brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Corrupt
+        );
         assert!(
             unavailable
                 .to_string()
-                .contains("unavailable macro argument facts marker None"),
+                .contains("unavailable macro argument facts marker Some(0)"),
             "{unavailable}"
         );
     }
@@ -327,7 +832,7 @@ mod outer {
             SourceFactRows::new(occurrences, facts.occurrences.declarations().to_vec());
         let oid = oid_for(ITEM_SOURCE.as_bytes());
         let path = fixture.root().join("primary-query-source.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -339,7 +844,7 @@ mod outer {
         drop(state);
         drop(store);
         std::fs::remove_file(file.abs_path()).unwrap();
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let query_range = range.start_byte..range.end_byte;
         assert!(
             store
@@ -507,7 +1012,7 @@ mod outer {
         let expected_links: HashSet<_> = state.source_declaration_units.iter().cloned().collect();
         let oid = oid_for(ITEM_SOURCE.as_bytes());
         let path = fixture.root().join("rust-item-source.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -523,7 +1028,7 @@ mod outer {
         // even when the temporary project's original source is no longer readable.
         std::fs::remove_file(fixture.file("src/lib.rs").abs_path()).unwrap();
 
-        let reopened = AnalyzerStore::open_persistent(&path).unwrap();
+        let reopened = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let actual = reopened
             .rust_hierarchy_source_facts(
                 oid,
@@ -684,7 +1189,7 @@ fn nested() { qualified::nested!(); }
 
         let oid = oid_for(source.as_bytes());
         let path = fixture.root().join("rust-item-macro-source.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -697,7 +1202,7 @@ fn nested() { qualified::nested!(); }
         drop(store);
         std::fs::remove_file(fixture.file("src/lib.rs").abs_path()).unwrap();
 
-        let reopened = AnalyzerStore::open_persistent(&path).unwrap();
+        let reopened = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let actual = reopened
             .rust_hierarchy_source_facts(
                 oid,
@@ -756,7 +1261,7 @@ fn use_macro() { evaluate!(answer, 42); }
 
         let oid = oid_for(source.as_bytes());
         let path = fixture.root().join("rust-macro-source-facts.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -769,7 +1274,7 @@ fn use_macro() { evaluate!(answer, 42); }
         drop(store);
         std::fs::remove_file(file.abs_path()).unwrap();
 
-        let reopened = AnalyzerStore::open_persistent(&path).unwrap();
+        let reopened = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let actual = reopened
             .rust_hierarchy_source_facts(oid, generation, &RustAdapter::for_tests(), &file, &|| {
                 true
@@ -785,7 +1290,7 @@ fn use_macro() { evaluate!(answer, 42); }
         let file = fixture.file("src/lib.rs");
         let state = parse_state(&RustAdapter::for_tests(), &file);
         let oid = oid_for(b"");
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -802,11 +1307,13 @@ fn use_macro() { evaluate!(answer, 42); }
             .unwrap();
         assert!(fresh.items.macro_definitions.is_empty());
 
-        store.conn.execute(|conn| {
+        store.conn.execute_fixture(|conn| {
             conn.execute_batch(
                 "DROP TRIGGER source_fact_manifests_no_reopen;
              UPDATE source_fact_manifests SET publication_state = 'building';
-             UPDATE source_rust_item_manifests SET macro_facts_version = NULL;
+             PRAGMA ignore_check_constraints = ON;
+             UPDATE source_rust_manifests SET macro_facts_version = 0;
+             PRAGMA ignore_check_constraints = OFF;
              UPDATE source_fact_manifests SET publication_state = 'complete';",
             )
             .unwrap();
@@ -856,7 +1363,7 @@ fn invoke() { many!(value); }
         let file = fixture.file("src/lib.rs");
         let state = parse_state(&RustAdapter::for_tests(), &file);
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -950,9 +1457,10 @@ passthrough! { macro_rules! second { ($name:ident) => {}; } }
         }
 
         let oid = oid_for(source.as_bytes());
-        let store =
-            AnalyzerStore::open_persistent(&fixture.root().join("embedded-macro-source.db"))
-                .unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(
+            &fixture.root().join("embedded-macro-source.db"),
+        )
+        .unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -964,9 +1472,10 @@ passthrough! { macro_rules! second { ($name:ident) => {}; } }
         drop(state);
         drop(store);
         std::fs::remove_file(file.abs_path()).unwrap();
-        let reopened =
-            AnalyzerStore::open_persistent(&fixture.root().join("embedded-macro-source.db"))
-                .unwrap();
+        let reopened = ConcreteAnalyzerStore::open_persistent(
+            &fixture.root().join("embedded-macro-source.db"),
+        )
+        .unwrap();
         let actual = reopened
             .rust_hierarchy_source_facts(oid, generation, &RustAdapter::for_tests(), &file, &|| {
                 true
@@ -993,7 +1502,7 @@ passthrough! { macro_rules! second { ($name:ident) => {}; } }
         let file = fixture.file("src/lib.rs");
         let state = parse_state(&RustAdapter::for_tests(), &file);
         let oid = oid_for(ITEM_SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1008,11 +1517,11 @@ passthrough! { macro_rules! second { ($name:ident) => {}; } }
             })
             .unwrap()
             .unwrap();
-        for (table, column) in [
-            ("source_rust_callable_items", "return_type_occurrence_id"),
-            ("source_rust_value_items", "declared_type_occurrence_id"),
+        for (item_kind, column) in [
+            ("callable", "return_type_occurrence_id"),
+            ("value", "declared_type_occurrence_id"),
         ] {
-            store.conn.execute(move |conn| {
+            store.conn.execute_fixture(move |conn| {
                 conn.execute_batch(
                     "SAVEPOINT annotation_fault;
                  DROP TRIGGER source_fact_manifests_no_reopen;
@@ -1022,21 +1531,29 @@ passthrough! { macro_rules! second { ($name:ident) => {}; } }
                 let changed = conn
                     .execute(
                         &format!(
-                            "UPDATE {table} SET {column} = (
+                            "UPDATE source_rust_items SET {column} = (
                    SELECT target_type_occurrence_id FROM source_rust_alias_items
                    WHERE target_type_occurrence_id IS NOT NULL ORDER BY declaration_id LIMIT 1
-                 ) WHERE {column} IS NOT NULL"
+                 ) WHERE item_kind = ?1 AND {column} IS NOT NULL"
                         ),
-                        [],
+                        [item_kind],
                     )
                     .unwrap();
-                assert!(changed > 0, "annotation fixture has no {table} rows");
-                let error = conn
-                    .execute(
-                        "UPDATE source_fact_manifests SET publication_state = 'complete'",
-                        [],
+                assert!(changed > 0, "annotation fixture has no {item_kind} rows");
+                let blob_id: i64 = conn
+                    .query_row("SELECT blob_id FROM source_fact_manifests", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                let error =
+                    brokk_bifrost_core::cache_db::seal_validation::validate_source_fact_seal(
+                        conn, blob_id,
                     )
                     .expect_err("annotation from another source owner cannot seal");
+                assert_eq!(
+                    error.kind(),
+                    brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Corrupt
+                );
                 assert!(
                     error
                         .to_string()
@@ -1073,7 +1590,7 @@ fn nested() { qualified::nested!(); }
         let fixture = InlineTestProject::new().file("src/lib.rs", source).build();
         let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1109,7 +1626,7 @@ fn nested() { qualified::nested!(); }
         ] {
             let label = label.to_owned();
             let mutation = mutation.to_owned();
-            store.conn.execute(move |conn| {
+            store.conn.execute_fixture(move |conn| {
                 let id: i64 = conn
                     .query_row(
                         "SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = 'rust'",
@@ -1131,14 +1648,15 @@ fn nested() { qualified::nested!(); }
                 .unwrap();
                 let changed = conn.execute(mutation.as_str(), [id]).unwrap();
                 assert!(changed > 0, "{label} fixture mutation changed no rows");
-                let error = conn
-                    .execute(
-                        "UPDATE source_fact_manifests
-                     SET publication_state = 'complete'
-                     WHERE blob_id = ?1",
-                        [id],
+                let error =
+                    brokk_bifrost_core::cache_db::seal_validation::validate_source_fact_seal(
+                        conn, id,
                     )
                     .expect_err("incomplete macro descriptors must not seal");
+                assert_eq!(
+                    error.kind(),
+                    brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Corrupt
+                );
                 // Removing a parsed root also leaves its embedded context without
                 // expansion evidence. Both sealing constraints reject that state;
                 // their execution order is not part of the schema contract.
@@ -1176,7 +1694,7 @@ fn nested() { qualified::nested!(); }
         let fixture = InlineTestProject::new().file("src/lib.rs", "").build();
         let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
         let oid = oid_for(b"");
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1185,6 +1703,18 @@ fn nested() { qualified::nested!(); }
             )
             .unwrap();
         let generation = store.current_generation("rust").unwrap();
+        assert_eq!(
+            store
+                .rust_unread_item_macro_spans(oid, generation, &|| true)
+                .unwrap(),
+            Some(Vec::new())
+        );
+        assert!(
+            store
+                .rust_unread_item_macro_spans(oid, generation, &|| false)
+                .unwrap()
+                .is_none()
+        );
         let RustHierarchySourceFacts { items, types, .. } = store
             .rust_hierarchy_source_facts(
                 oid,
@@ -1260,7 +1790,7 @@ fn nested() { qualified::nested!(); }
         let fixture = InlineTestProject::new()
             .file("src/lib.rs", "struct Pending;")
             .build();
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("rust", "item-source-unpublished")
             .unwrap();
@@ -1328,7 +1858,7 @@ fn nested() { qualified::nested!(); }
             }
         }
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1366,7 +1896,7 @@ fn nested() { qualified::nested!(); }
             .build();
         let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
         let oid = oid_for(ITEM_SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1486,7 +2016,7 @@ fn local_item_decoy() -> usize { const EXACT: usize = 4; evaluate!(EXACT) }
         let fixture = InlineTestProject::new().file("src/lib.rs", source).build();
         let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1526,7 +2056,7 @@ fn local_item_decoy() -> usize { const EXACT: usize = 4; evaluate!(EXACT) }
             &fixture.file("src/lib.rs"),
         ));
         let oid = oid_for(ITEM_SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1546,7 +2076,7 @@ fn local_item_decoy() -> usize { const EXACT: usize = 4; evaluate!(EXACT) }
             .unwrap()
             .unwrap();
         for checks in [4, 40, 200] {
-            let prepared = AnalyzerStore::prepare_parsed_blob(
+            let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
                 generation,
                 &RustAdapter::for_tests(),
@@ -1555,12 +2085,13 @@ fn local_item_decoy() -> usize { const EXACT: usize = 4; evaluate!(EXACT) }
             .unwrap();
             let cancellation = CancellationToken::cancel_after_checks_for_test(checks);
             let (outcomes, stats) =
-                brokk_bifrost_analysis::analyzer::store::test_support::repair_prepared_blobs(
+                brokk_bifrost_store::analyzer::store::test_support::repair_prepared_blobs(
                     &store,
                     vec![prepared],
                     &cancellation,
                     PersistBatchTargets::PRODUCTION,
-                );
+                )
+                .unwrap();
             assert!(
                 cancellation.is_cancelled(),
                 "cancellation checkpoint {checks}"
@@ -1588,13 +2119,13 @@ fn local_item_decoy() -> usize { const EXACT: usize = 4; evaluate!(EXACT) }
 
     #[test]
     fn damaged_item_publication_is_rejected_and_repaired_by_normal_replacement() {
-        for table in ["source_rust_item_manifests", "source_rust_type_segments"] {
+        for table in ["source_rust_manifests", "source_rust_type_segments"] {
             let fixture = InlineTestProject::new()
                 .file("src/lib.rs", ITEM_SOURCE)
                 .build();
             let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
             let oid = oid_for(ITEM_SOURCE.as_bytes());
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             store
                 .write_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1603,6 +2134,14 @@ fn local_item_decoy() -> usize { const EXACT: usize = 4; evaluate!(EXACT) }
                 )
                 .unwrap();
             let generation = store.current_generation("rust").unwrap();
+            let original_blob: i64 = store.conn.execute(move |conn| {
+                conn.query_row(
+                    "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust'",
+                    [oid.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            });
             let before = store
                 .rust_hierarchy_source_facts(
                     oid,
@@ -1613,17 +2152,80 @@ fn local_item_decoy() -> usize { const EXACT: usize = 4; evaluate!(EXACT) }
                 )
                 .unwrap()
                 .unwrap();
-            store.conn.execute(move |conn| {
+            store.conn.execute_fixture(move |conn| {
                 // Fault injection deliberately bypasses sealing and FK protection.
                 // Normal publication must still reject a missing witness or child.
-                conn.execute_batch(&format!(
-                    "PRAGMA foreign_keys = OFF;
-                 DROP TRIGGER {table}_no_delete_after_seal;
-                 DELETE FROM {table};
-                 PRAGMA foreign_keys = ON;"
-                ))
-                .unwrap();
+                if table == "source_rust_manifests" {
+                    let blob_id: i64 = conn
+                        .query_row(
+                            "SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = 'rust'",
+                            [oid.to_string()],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+                    let mut statement = conn
+                        .prepare(
+                            "SELECT name FROM sqlite_schema
+                             WHERE type = 'table' AND name GLOB 'source_rust_*'
+                             ORDER BY name",
+                        )
+                        .unwrap();
+                    let tables = statement
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    drop(statement);
+                    for rust_table in tables {
+                        if rust_table != "source_rust_manifests" {
+                            if matches!(
+                                rust_table.as_str(),
+                                "source_rust_macro_argument_keys" | "source_rust_macro_attribute_paths"
+                            ) {
+                                conn.execute(
+                                    &format!(
+                                        "DELETE FROM \"{rust_table}\"
+                                         WHERE attribute_id IN (
+                                             SELECT id FROM source_rust_macro_attributes WHERE blob_id = ?1
+                                         )"
+                                    ),
+                                    [blob_id],
+                                )
+                                .unwrap();
+                            } else {
+                                conn.execute(
+                                    &format!("DELETE FROM \"{rust_table}\" WHERE blob_id = ?1"),
+                                    [blob_id],
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }
+                    conn.execute(
+                        "DELETE FROM source_rust_manifests WHERE blob_id = ?1",
+                        [blob_id],
+                    )
+                    .unwrap();
+                    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+                } else {
+                    conn.execute_batch(&format!(
+                        "PRAGMA foreign_keys = OFF;
+                     DELETE FROM {table};
+                     PRAGMA foreign_keys = ON;"
+                    ))
+                    .unwrap();
+                }
             });
+            if table == "source_rust_type_segments" {
+                let orphans: i64 = store.conn.execute(|conn| {
+                    conn.query_row("SELECT count(*) FROM pragma_foreign_key_check WHERE \"table\"='source_rust_type_generic_lists'", [], |row| row.get(0)).unwrap()
+                });
+                assert!(
+                    orphans > 0,
+                    "deleting type segments must orphan generic lists"
+                );
+            }
             assert!(
                 store
                     .rust_hierarchy_source_facts(
@@ -1657,7 +2259,18 @@ fn local_item_decoy() -> usize { const EXACT: usize = 4; evaluate!(EXACT) }
                 before,
                 "{table}"
             );
-            store.conn.execute(|conn| {
+            store.conn.execute(move |conn| {
+                let repaired_blob: i64 = conn
+                    .query_row(
+                        "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust'",
+                        [oid.to_string()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    repaired_blob, original_blob,
+                    "same-content repair preserves the blob id"
+                );
                 let violations: i64 = conn
                     .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
                         row.get(0)
@@ -1666,6 +2279,65 @@ fn local_item_decoy() -> usize { const EXACT: usize = 4; evaluate!(EXACT) }
                 assert_eq!(violations, 0);
             });
         }
+    }
+
+    #[test]
+    #[hardwon(
+        "6402bbb96f71: pre-existing orphans underflowed SQLite's deferred FK counter, so repair COMMIT failed 787"
+    )]
+    fn damaged_repair_rolls_back_if_another_foreign_key_violation_remains() {
+        let fixture = InlineTestProject::new()
+            .file("src/lib.rs", ITEM_SOURCE)
+            .build();
+        let file = fixture.file("src/lib.rs");
+        let adapter = RustAdapter::for_tests();
+        let state = parse_state(&adapter, &file);
+        let oid = oid_for(ITEM_SOURCE.as_bytes());
+        let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust");
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        store.write_parsed_blob(&key, &adapter, &state).unwrap();
+        let generation = store.current_generation("rust").unwrap();
+        store.conn.execute(|conn| {
+            let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                UPDATE source_rust_manifests SET impl_count=impl_count+1;
+                ATTACH DATABASE ':memory:' AS repair_probe;
+                CREATE TABLE repair_probe.parent(id INTEGER PRIMARY KEY);
+                CREATE TABLE repair_probe.child(parent_id INTEGER REFERENCES parent(id));
+                INSERT INTO repair_probe.child VALUES(123);
+                PRAGMA foreign_keys=ON;",
+            )
+            .unwrap();
+            assert!(conn.query_row(
+                "SELECT impl_count=(SELECT count(*) FROM source_rust_impl_items WHERE blob_id=manifest.blob_id)+1 FROM source_rust_manifests manifest",
+                [], |row| row.get::<_, bool>(0),
+            ).unwrap(), "the census must be damaged");
+            let remaining: i64 = conn.query_row(
+                "SELECT count(*) FROM pragma_foreign_key_check('child','repair_probe')",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(remaining, 1, "the unrelated attached-schema orphan must exist");
+        });
+        assert!(
+            store
+                .rust_hierarchy_source_facts(oid, generation, &adapter, &file, &|| true)
+                .is_err()
+        );
+        let before = store.conn.execute(|conn| {
+            conn.query_row("SELECT id, (SELECT is_complete FROM blob_meta WHERE blob_id=blobs.id), (SELECT count(*) FROM source_rust_item_manifests WHERE blob_id=blobs.id) FROM blobs WHERE lang='rust'", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))).unwrap()
+        });
+        let error = store.write_parsed_blob(&key, &adapter, &state).unwrap_err();
+        assert!(error.is_corrupt(), "{error:?}");
+        let after = store.conn.execute(|conn| {
+            conn.query_row("SELECT id, (SELECT is_complete FROM blob_meta WHERE blob_id=blobs.id), (SELECT count(*) FROM source_rust_item_manifests WHERE blob_id=blobs.id) FROM blobs WHERE lang='rust'", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))).unwrap()
+        });
+        assert_eq!(
+            before, after,
+            "failed repair must roll back all publication changes"
+        );
+        assert_eq!(before.1, 0, "the corrupt publication was withdrawn");
+        assert_eq!(before.2, 1, "the damaged manifest remains on failure");
     }
 
     #[test]
@@ -1679,29 +2351,18 @@ fn local_item_decoy() -> usize { const EXACT: usize = 4; evaluate!(EXACT) }
         let oid = oid_for(source.as_bytes());
         let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust");
         let path = fixture.root().join("copy-absence-upgrade.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         store
             .write_parsed_blob(&key, &RustAdapter::for_tests(), &state)
             .unwrap();
-        store.conn.execute(move |conn| {
-            let trigger: String = conn.query_row(
-                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='source_rust_item_manifests_no_update_after_seal'",
-                [], |row| row.get(0),
-            ).unwrap();
-            let census_trigger: String = conn.query_row(
-                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='source_rust_impl_census_files_no_delete_after_seal'",
-                [], |row| row.get(0),
-            ).unwrap();
-            conn.execute_batch("DROP TRIGGER source_rust_item_manifests_no_update_after_seal").unwrap();
-            conn.execute_batch("DROP TRIGGER source_rust_impl_census_files_no_delete_after_seal").unwrap();
-            conn.execute("UPDATE source_rust_item_manifests SET facts_version=1 WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust')", [oid.to_string()]).unwrap();
-            conn.execute("DELETE FROM source_rust_impl_census_files WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust')", [oid.to_string()]).unwrap();
-            conn.execute_batch(&trigger).unwrap();
-            conn.execute_batch(&census_trigger).unwrap();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute_batch("PRAGMA ignore_check_constraints = ON").unwrap();
+            conn.execute("UPDATE source_rust_manifests SET item_facts_version=1, census_version=0, arguments_version=0 WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust')", [oid.to_string()]).unwrap();
+            conn.execute_batch("PRAGMA ignore_check_constraints = OFF").unwrap();
         });
         drop(store);
 
-        let reopened = AnalyzerStore::open_persistent(&path).unwrap();
+        let reopened = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         assert_eq!(
             reopened
                 .missing_parsed_blob_keys(std::slice::from_ref(&key))
@@ -1732,13 +2393,13 @@ fn local_item_decoy() -> usize { const EXACT: usize = 4; evaluate!(EXACT) }
     }
 
     #[test]
-    fn sealed_item_rows_are_immutable_and_sparse_child_ordinals_cannot_reseal() {
+    fn sealed_item_rows_are_guarded_and_sparse_child_ordinals_cannot_reseal() {
         let fixture = InlineTestProject::new()
             .file("src/lib.rs", ITEM_SOURCE)
             .build();
         let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
         let oid = oid_for(ITEM_SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1746,29 +2407,46 @@ fn local_item_decoy() -> usize { const EXACT: usize = 4; evaluate!(EXACT) }
                 &state,
             )
             .unwrap();
-        store.conn.execute(|conn| {
+        let assert_denied = |statement: &str| {
+            let statement = statement.to_owned();
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.conn.execute(move |conn| conn.execute(&statement, []))
+            }))
+            .expect_err("sealed-family writer unexpectedly allowed a write");
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&'static str>().copied())
+                .unwrap_or("non-string panic");
+            assert!(message.contains("sealed family"), "{message}");
+            assert!(message.contains("expected"), "{message}");
+        };
         for (table, column) in [
-            ("source_rust_item_manifests", "facts_version"),
             ("source_rust_item_syntax", "has_error"),
             ("source_rust_item_contexts", "context_kind"),
             ("source_rust_types", "path_kind"),
             ("source_rust_type_segments", "name"),
-            ("source_rust_callable_items", "return_type_occurrence_id"),
-            ("source_rust_value_items", "declared_type_occurrence_id"),
+            ("source_rust_items", "return_type_occurrence_id"),
+            ("source_rust_items", "declared_type_occurrence_id"),
             ("source_rust_item_macro_expansions", "expansion_kind"),
             ("source_rust_item_macro_expansions", "source_position"),
         ] {
-            for sql in [format!("UPDATE {table} SET {column} = {column}"), format!("DELETE FROM {table}")] {
-                let error = conn.execute(&sql, []).expect_err("sealed item mutation must fail");
-                assert!(error.to_string().contains("immutable"), "{sql}: {error}");
+            for statement in [
+                format!("UPDATE {table} SET {column} = {column}"),
+                format!("DELETE FROM {table}"),
+            ] {
+                assert_denied(&statement);
             }
         }
+        store.conn.execute_fixture(|conn| {
         for table in ["source_rust_item_generic_parameters", "source_rust_item_body_children", "source_rust_callable_parameters", "source_rust_type_wrappers", "source_rust_type_segments", "source_rust_type_generic_arguments"] {
             conn.execute_batch("SAVEPOINT item_shape_fault; DROP TRIGGER source_fact_manifests_no_reopen; UPDATE source_fact_manifests SET publication_state = 'building';").unwrap();
             // Preserve row/payload accounting while making the last child sparse.
             let changed = conn.execute(&format!("UPDATE {table} SET ordinal = ordinal + 1 WHERE ordinal = (SELECT MAX(ordinal) FROM {table})"), []).unwrap();
             assert!(changed > 0, "fixture must populate {table}");
-            let error = conn.execute("UPDATE source_fact_manifests SET publication_state = 'complete'", []).expect_err("sparse ordinals must fail sealing");
+            let blob_id: i64 = conn.query_row("SELECT blob_id FROM source_fact_manifests", [], |row| row.get(0)).unwrap();
+            let error = brokk_bifrost_core::cache_db::seal_validation::validate_source_fact_seal(conn, blob_id).expect_err("sparse ordinals must fail sealing");
+            assert_eq!(error.kind(), brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Corrupt);
             assert!(error.to_string().contains("canonical Rust item or type"), "{table}: {error}");
             conn.execute_batch("ROLLBACK TO item_shape_fault; RELEASE item_shape_fault;").unwrap();
         }

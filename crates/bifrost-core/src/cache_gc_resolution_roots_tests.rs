@@ -144,10 +144,10 @@ fn real_collector_root_seeks_have_constant_vm_work_across_history_sizes() {
                     .unwrap(),
                 0
             );
-            // The decision join is a primary-key point probe, independent of unrelated history.
+            // The direct digest read stays on the indexed file-version probe.
             assert!(
-                plan.iter()
-                    .any(|detail| detail.contains("decisions USING INTEGER PRIMARY KEY")),
+                plan.iter().any(|detail| detail
+                    .contains("versions USING INDEX idx_workspace_file_versions_blob_root")),
                 "{plan:?}"
             );
             let vm = delete.get_status(rusqlite::StatementStatus::VmStep);
@@ -170,7 +170,7 @@ fn configured_file_version_pins_only_its_published_variant() {
     conn.execute_batch("INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064d',0),'csharp',1,1);
         INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from)
         VALUES(printf('%064d',0),'csharp',1,'App.cs',printf('%040d',1),printf('%064d',0),1);
-        INSERT INTO csharp_file_version_decisions(file_version_id,decision_digest,assignment_digest) VALUES(1,zeroblob(32),zeroblob(32));").unwrap();
+        UPDATE workspace_file_versions SET decision_digest=zeroblob(32),assignment_digest=zeroblob(32) WHERE file_version_id=1;").unwrap();
     let oid = git2::Oid::from_str(&format!("{:040}", 1)).unwrap();
     for digest in [[0_u8; 32], [1_u8; 32]] {
         conn.execute(

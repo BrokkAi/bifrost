@@ -8,7 +8,65 @@
 # two branches that each add a line keep both. Never edit or remove a line;
 # compaction replaces a prefix with a checkpoint line and keeps the identity.
 # See .agents/docs/cache-identity-levers.md.
-#
 # Replaced the numbered literal `typescript-value-semantics-v45`.
 11570-slice2a-token-files
 12128-memory-interference-at-await
+# A binding spelled `undefined` parses as node kind `undefined`; it now gets a
+# binder identity, scope and parameter slot like any identifier (#17176).
+17176-undefined-binding-identifier
+# Member reads carry their base object taint: partial flows and policy units change.
+17222-member-read-base-taint
+17175-js-closure-value-captures
+# Destructuring declarators now write each pattern binder from a fresh
+# opaque value and publish a value-scoped gap (#17202).
+17202-js-ts-destructuring-declarator-writes
+17244-js-ts-closure-module-scope-reads
+# #17243: the IIFE route is entered and a `new` expression no longer publishes a proven local target.
+17243-js-ts-iife-dispatch
+17372-jsts-concise-arrow-root-boundary
+17370-jsts-module-read-value-gaps
+17474-shared-const-eval-java-python-jsts
+17397-jsts-wrapped-assignment-targets
+17117-js-ts-destructuring-memory-loads
+17532-data-free-boolean-operator-results
+
+# Per-iteration for-in/of identifier writes (#17281).
+17281-js-ts-loop-binder-writes
+17732-jsts-shorthand-object-property
+17729-top-level-module-escape-order
+18087-js-ts-const-tdz-order
+# #18108: require a stable CommonJS loader and initialized, unique binding for exact modeled calls.
+18108-commonjs-loader-binding-proof
+17795-nonrust-value-repairs
+18428-jsts-escaped-require-census
+18740-ts-type-context-import-calls
+18394-module-mutation-budget
+19134-jsts-lexical-call-with-eval
+18956-jsts-undefined-temporary-definitions
+19170-jsts-member-update-result
+19475-jsts-compound-assignment-coercion-order
+19484-jsts-catch-binding-writes
+# #19207: a for-of/in binder shadowed by a block class or function recorded two gaps at one scoped fact and failed the whole file.
+19207-forof-shadowed-binder-gap
+18525-jsts-parenthesized-module-callee
+19235-jsts-wrapped-cjs-callee
+19652-jsts-optional-chain-assignment-target
+19583-jsts-destructured-formal-write-gaps
+
+# Decode JS/TS lexical binding keys (#19309).
+19309-jsts-decoded-lexical-binding-keys
+19158-paren-unwrap-skip-comment-extras
+19198-jsts-commented-binding-names
+
+# Decode semantic lexical binding keys (#19412).
+19412-jsts-semantic-decoded-binding-keys
+19589-jsts-destructured-global-alias
+
+# Reject invalid escaped JS/TS identifier identities (#19494).
+19494-jsts-identifier-escape-validity
+19168-jsts-omitted-capture-reads
+19444-jsts-tagged-template-call-arity
+19257-jsts-wrapped-callee-spine
+19837-jsts-operator-abort-after-operands
+19850-jsts-template-substitution-abort
+19483-jsts-member-store-abort

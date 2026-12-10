@@ -43,7 +43,10 @@ impl SourceReadPublication {
 
     pub(super) fn withdraw(self, store: &AnalyzerStore) -> Result<()> {
         let key = self.key;
+        let withdrawal_epoch = store.conn.withdrawal_epoch();
         store.conn.execute(move |conn| {
+            // Mark the entire transaction, including commit, as in flight.
+            let _withdrawal = super::writer::WriteEpoch::begin(&withdrawal_epoch);
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let withdrawn = tx.execute(
                 "UPDATE blob_meta SET is_complete = 0
@@ -80,16 +83,16 @@ pub(super) struct StoredBlobReplacementCost {
 
 /// Private construction distinguishes an explicit repair from ordinary work.
 struct ExplicitRepair {
-    prepared: PreparedParsedBlob,
+    prepared: PreparedParsedBlobRows,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct ExplicitRepairRef<'a> {
-    prepared: &'a PreparedParsedBlob,
+    prepared: &'a PreparedParsedBlobRows,
 }
 
 impl<'a> ExplicitRepairRef<'a> {
-    pub(super) fn prepared(self) -> &'a PreparedParsedBlob {
+    pub(super) fn prepared(self) -> &'a PreparedParsedBlobRows {
         self.prepared
     }
 }
@@ -117,21 +120,21 @@ impl PreparedPersistenceEnvelope for ExplicitRepair {
 /// Its private envelope is the only way to request replacement of healthy source.
 pub(super) fn repair_prepared_blobs_on_connection(
     conn: &mut Connection,
-    prepared: Vec<PreparedParsedBlob>,
+    prepared: Vec<PreparedParsedBlobRows>,
     counters: PreparedWriteCounters,
     cancellation: CancellationToken,
     limits: PersistBatchTargets,
-) -> (Vec<PersistBlobOutcome>, PersistBatchStats) {
+) -> (Vec<PersistBlobRowsOutcome>, PersistBatchStats) {
     let repairs = prepared
         .into_iter()
         .map(|prepared| ExplicitRepair { prepared })
         .collect();
     let (outcomes, stats) = PreparedPersistenceWriter::new(conn, counters, cancellation)
-        .persist_prepared_blobs(repairs, limits);
+        .persist_prepared_blob_rows(repairs, limits);
     (
         outcomes
             .into_iter()
-            .map(|outcome| PersistBlobOutcome {
+            .map(|outcome| PersistBlobRowsOutcome {
                 prepared: outcome.prepared.prepared,
                 error: outcome.error,
             })
@@ -144,7 +147,7 @@ pub(super) fn repair_prepared_blobs_on_connection(
 /// Neither its fields nor its constructor are available to other store modules.
 struct SourceReplacement<'a, 'conn> {
     tx: &'a Transaction<'conn>,
-    prepared: &'a PreparedParsedBlob,
+    prepared: &'a PreparedParsedBlobRows,
     replaces_existing: bool,
 }
 
@@ -155,7 +158,7 @@ enum PublicationWrite<'a, 'conn> {
         replacement: DerivedReplacement,
     },
     AdoptedDerived {
-        prepared: &'a PreparedParsedBlob,
+        prepared: &'a PreparedParsedBlobRows,
         source: SourcePublicationWitness,
         replacement: DerivedReplacement,
     },
@@ -165,6 +168,7 @@ pub(super) struct PublicationPlan<'a, 'conn> {
     tx: &'a Transaction<'conn>,
     write: PublicationWrite<'a, 'conn>,
     cost: PersistedMutationCost,
+    known_damaged: bool,
 }
 
 impl PublicationPlan<'_, '_> {
@@ -172,16 +176,38 @@ impl PublicationPlan<'_, '_> {
         self.cost
     }
 
+    pub(super) fn known_damaged(&self) -> bool {
+        self.known_damaged
+    }
+
+    pub(super) fn rust_source_oid(&self) -> Option<String> {
+        let key = match &self.write {
+            PublicationWrite::Source(source) => &source.prepared.key,
+            PublicationWrite::PinnedDerived {
+                products,
+                replacement,
+            } if replacement.writes_resolution() => products.source().key(),
+            PublicationWrite::AdoptedDerived {
+                source,
+                replacement,
+                ..
+            } if replacement.writes_resolution() => source.key(),
+            _ => return None,
+        };
+        (key.lang == "rust").then(|| key.oid.to_string())
+    }
+
     pub(super) fn publish(
         self,
         surfaces: &mut surface_relations::SurfaceBatch,
+        interner: &mut resolution::IdentityInterner,
         cancellation: &CancellationToken,
     ) -> Result<(i64, PersistedMutationCost)> {
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled("source publication was cancelled"));
         }
         match self.write {
-            PublicationWrite::Source(source) => source.publish(surfaces, cancellation),
+            PublicationWrite::Source(source) => source.publish(surfaces, interner, cancellation),
             PublicationWrite::PinnedDerived {
                 products,
                 replacement,
@@ -189,7 +215,7 @@ impl PublicationPlan<'_, '_> {
                 let id = products.source().blob_id();
                 Ok((
                     id,
-                    products.publish(self.tx, replacement, surfaces, cancellation)?,
+                    products.publish(self.tx, replacement, surfaces, interner, cancellation)?,
                 ))
             }
             PublicationWrite::AdoptedDerived {
@@ -200,7 +226,7 @@ impl PublicationPlan<'_, '_> {
                 let products = DerivedProducts::from_parsed(&source, prepared);
                 Ok((
                     source.blob_id(),
-                    products.publish(self.tx, replacement, surfaces, cancellation)?,
+                    products.publish(self.tx, replacement, surfaces, interner, cancellation)?,
                 ))
             }
         }
@@ -216,7 +242,6 @@ fn require_prepared_publication_authorities(
     let _ = counters;
     let mut generations = HashMap::default();
     let mut producer_epochs = HashMap::default();
-    let mut semantic_epochs = HashMap::default();
     for blob in fragments {
         if let Some(existing) = generations.insert(blob.lang(), blob.generation())
             && existing != blob.generation()
@@ -226,7 +251,10 @@ fn require_prepared_publication_authorities(
                 blob.lang()
             )));
         }
-        let expected = blob.resolution().producer_epoch();
+        let Some(resolution) = blob.resolution() else {
+            continue;
+        };
+        let expected = resolution.producer_epoch();
         if let Some(existing) = producer_epochs.insert(blob.lang(), expected)
             && existing != expected
         {
@@ -236,19 +264,6 @@ fn require_prepared_publication_authorities(
             )));
         }
     }
-    for blob in fragments {
-        if let Some(prepared) = blob.semantic_ir() {
-            let epoch = prepared.producer_epoch();
-            if let Some(existing) = semantic_epochs.insert(blob.lang(), epoch)
-                && existing != epoch
-            {
-                return Err(StoreError::stale_resolution(format!(
-                    "conflicting prepared IR producers for {}",
-                    blob.lang()
-                )));
-            }
-        }
-    }
     for (lang, generation) in generations {
         #[cfg(any(test, feature = "test-support"))]
         counters.generation_lookups.fetch_add(1, Ordering::SeqCst);
@@ -256,17 +271,6 @@ fn require_prepared_publication_authorities(
     }
     for (lang, epoch) in producer_epochs {
         resolution::require_active_resolution_epoch(tx, lang, epoch)?;
-    }
-    for (lang, expected) in semantic_epochs {
-        let active: Option<String> = tx
-            .prepare_cached("SELECT producer_epoch FROM semantic_ir_producer_epochs WHERE lang=?1")?
-            .query_row([lang], |row| row.get(0))
-            .optional()?;
-        if active.as_deref() != Some(expected) {
-            return Err(StoreError::stale_resolution(format!(
-                "semantic IR producer moved before publication: {lang}"
-            )));
-        }
     }
     Ok(())
 }
@@ -295,6 +299,7 @@ pub(super) fn prepare_publication_plans<'a, 'conn>(
     .into_iter();
     let mut plans = Vec::with_capacity(fragments.len());
     for &fragment in fragments {
+        let mut known_damaged = false;
         let (write, cost) = match fragment {
             PreparedPublicationRef::Derived(blob) => {
                 let products = blob.products();
@@ -315,10 +320,27 @@ pub(super) fn prepare_publication_plans<'a, 'conn>(
                     StoredCascadeCost::Known(_) | StoredCascadeCost::Legacy => {
                         match SourcePublicationWitness::read(tx, &blob.key) {
                             Ok(source) => source,
-                            Err(error) if error.is_corrupt() => None,
+                            Err(error) if error.is_corrupt() => {
+                                known_damaged = true;
+                                None
+                            }
                             Err(error) => return Err(error),
                         }
                     }
+                };
+                let healthy = match healthy {
+                    Some(source) if blob.resolution.is_none() => {
+                        if super::derived_publication::source_format_matches_tx(
+                            tx,
+                            source.blob_id(),
+                            blob.semantic_language,
+                        )? {
+                            Some(source)
+                        } else {
+                            None
+                        }
+                    }
+                    other => other,
                 };
                 if let Some(source) = healthy {
                     let products = DerivedProducts::from_parsed(&source, blob);
@@ -333,6 +355,12 @@ pub(super) fn prepare_publication_plans<'a, 'conn>(
                         cost,
                     )
                 } else {
+                    // New publications insert their metadata only when complete;
+                    // the insert trigger mints its witness. A withdrawn sealed
+                    // source keeps that witness when is_complete becomes zero.
+                    if stored.generation == Some(blob.generation) && !known_damaged {
+                        known_damaged = known_withdrawn_source(tx, &blob.key, blob.generation)?;
+                    }
                     // A damaged publication's cached cost is no longer proof.
                     if stored.generation == Some(blob.generation) {
                         stored.cascade = StoredCascadeCost::Legacy;
@@ -356,6 +384,9 @@ pub(super) fn prepare_publication_plans<'a, 'conn>(
                 let stored = costs
                     .next()
                     .expect("one source cost per explicit repair fragment");
+                if stored.generation == Some(blob.generation) {
+                    known_damaged = known_withdrawn_source(tx, &blob.key, blob.generation)?;
+                }
                 let cost = replacement_cost(tx, blob, stored, counters)?;
                 (
                     PublicationWrite::Source(SourceReplacement {
@@ -367,15 +398,67 @@ pub(super) fn prepare_publication_plans<'a, 'conn>(
                 )
             }
         };
-        plans.push(PublicationPlan { tx, write, cost });
+        plans.push(PublicationPlan {
+            tx,
+            write,
+            cost,
+            known_damaged,
+        });
     }
     assert!(costs.next().is_none());
     Ok(plans)
 }
 
+fn known_withdrawn_source(
+    conn: &Connection,
+    key: &BlobKey,
+    generation: GenerationId,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM blobs AS blob JOIN blob_meta AS meta ON meta.blob_id=blob.id WHERE blob.blob_oid=?1 AND blob.lang=?2 AND blob.parse_variant=?3 AND blob.generation=?4 AND meta.is_complete=0 AND meta.publication_witness IS NOT NULL)",
+        params![key.oid.to_string(), key.lang, key.variant, generation.0], |row| row.get(0),
+    )?)
+}
+
+/// Check every attached schema before clearing SQLite's deferred-FK counters.
+pub(super) fn finish_damaged_repair(
+    tx: &Transaction<'_>,
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    let schemas = tx
+        .prepare("PRAGMA database_list")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for schema in schemas {
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("source repair was cancelled"));
+        }
+        let quoted = schema.replace('"', "\"\"");
+        let sql = format!("PRAGMA \"{quoted}\".foreign_key_check");
+        let mut statement = tx.prepare(&sql)?;
+        let mut rows = statement.query([])?;
+        if let Some(row) = rows.next()? {
+            let table: String = row.get(0)?;
+            let rowid: Option<i64> = row.get(1)?;
+            let parent: String = row.get(2)?;
+            let foreign_key: i64 = row.get(3)?;
+            return Err(StoreError::corrupt(format!(
+                "foreign key violation in schema {schema:?}, table {table:?}, row {rowid:?}, parent {parent:?}, foreign key {foreign_key}"
+            )));
+        }
+    }
+    if cancellation.is_cancelled() {
+        return Err(StoreError::cancelled("source repair was cancelled"));
+    }
+    // libsqlite3-sys 0.38.2 sqlite3.c:145829-145833 resets both deferred
+    // counters here. Every schema was checked before discarding those counters.
+    tx.execute_batch("PRAGMA defer_foreign_keys=OFF")?;
+    Ok(())
+}
+
 fn replacement_cost(
     tx: &Transaction<'_>,
-    blob: &PreparedParsedBlob,
+    blob: &PreparedParsedBlobRows,
     stored: StoredBlobReplacementCost,
     counters: &PreparedWriteCounters,
 ) -> Result<PersistedMutationCost> {
@@ -409,21 +492,26 @@ impl SourceReplacement<'_, '_> {
     fn publish(
         self,
         surfaces: &mut surface_relations::SurfaceBatch,
+        interner: &mut resolution::IdentityInterner,
         cancellation: &CancellationToken,
     ) -> Result<(i64, PersistedMutationCost)> {
         let tx = self.tx;
         let blob = self.prepared;
-        let blob_id = write_prepared_blob_rows_tx(self, cancellation)?;
-        if let Some(support) = store_language_support(blob.resolution.semantic_language()) {
-            support.publish_native_resolution_rows(
+        let blob_id = write_prepared_blob_rows_tx(self, interner, cancellation)?;
+        let surface_cost = if let Some(resolution) = &blob.resolution {
+            super::native_rows::publish_native_resolution_rows(
+                resolution.semantic_language(),
                 tx,
                 blob_id,
                 &blob.state.resolution_facts,
                 cancellation,
             )?;
-        }
-        let (_, surface_cost) = surfaces.ensure_tx(tx, blob_id, &blob.key, blob.generation)?;
-        csharp_compilation::extent::content_available(tx, &blob.key.lang, blob_id)?;
+            let (_, cost) = surfaces.ensure_tx(tx, blob_id, &blob.key, blob.generation)?;
+            csharp_compilation::extent::content_available(tx, &blob.key.lang, blob_id)?;
+            cost
+        } else {
+            PersistedMutationCost::default()
+        };
         brokk_bifrost_core::definition_inventory::reconcile_definition_inventory_for_blob_tx(
             tx,
             &blob.key.oid.to_string(),
@@ -438,9 +526,9 @@ impl SourceReplacement<'_, '_> {
 /// Owner validation and the transaction belong to resolution_publication.
 pub(super) fn publish_selected_source_tx(
     tx: &Transaction<'_>,
-    prepared: &PreparedParsedBlob,
+    prepared: &PreparedParsedBlobRows,
     cancellation: &CancellationToken,
-) -> Result<i64> {
+) -> Result<(i64, bool)> {
     let fragments = prepared.publication_fragments();
     // Unlike the ordinary batch, this envelope is already one source plus
     // at most one prepared projection for each of its other languages.
@@ -450,15 +538,49 @@ pub(super) fn publish_selected_source_tx(
             .any(|prior| prior.key() == fragment.key())
     }));
     let plans = prepare_publication_plans(tx, &fragments, &PreparedWriteCounters::default())?;
+    let known_damaged = plans.iter().any(PublicationPlan::known_damaged);
+    let rust_oids = plans
+        .iter()
+        .filter_map(PublicationPlan::rust_source_oid)
+        .collect::<Vec<_>>();
+    invalidate_rust_head_attempts(tx, &rust_oids)?;
     let mut primary = None;
     let mut surfaces = surface_relations::SurfaceBatch::default();
+    let mut interner = resolution::IdentityInterner::default();
     for (fragment, plan) in fragments.into_iter().zip(plans) {
-        let (id, _) = plan.publish(&mut surfaces, cancellation)?;
+        let (id, _) = plan.publish(&mut surfaces, &mut interner, cancellation)?;
         if fragment.key() == &prepared.key {
             primary = Some(id);
         }
     }
-    Ok(primary.expect("one primary source in the publication envelope"))
+    Ok((
+        primary.expect("one primary source in the publication envelope"),
+        known_damaged,
+    ))
+}
+
+// Each written blob invalidates all current heads selecting it. Deduplicate
+// before updating the reconciliation primary key, once per transaction.
+pub(super) const INVALIDATE_RUST_HEAD_ATTEMPTS_SQL: &str = "
+    UPDATE rust_crate_reconciliations AS rec SET head_parsed_seq=rec.head_parsed_seq+1
+    FROM (
+      SELECT DISTINCT heads.workspace_id,heads.generation
+      FROM json_each(?1) published
+      CROSS JOIN workspace_file_versions files INDEXED BY idx_workspace_file_versions_blob_root
+        ON files.blob_oid=published.value AND files.lang='rust' AND files.input_kind='source'
+      JOIN workspace_heads heads ON heads.workspace_id=files.workspace_id
+        AND heads.lang=files.lang AND heads.generation=files.generation
+      WHERE files.valid_from<=heads.revision
+        AND (files.valid_until IS NULL OR heads.revision<files.valid_until)
+    ) affected
+    WHERE rec.workspace_id=affected.workspace_id AND rec.generation=affected.generation";
+
+pub(super) fn invalidate_rust_head_attempts(tx: &Transaction<'_>, oids: &[String]) -> Result<()> {
+    if !oids.is_empty() {
+        tx.prepare_cached(INVALIDATE_RUST_HEAD_ATTEMPTS_SQL)?
+            .execute([serde_json::to_string(oids).expect("blob keys serialize")])?;
+    }
+    Ok(())
 }
 
 /// Withdraw the dependents of the old blob before cascading its fact rows.
@@ -471,6 +593,17 @@ fn withdraw_replaced_source(
     cancellation: &CancellationToken,
 ) -> Result<(Vec<WorkspaceSnapshotId>, Option<i64>)> {
     let lang = key.lang.as_str();
+    if super::candidate_isolation::preparation_blocks_shared_repair(tx)?
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blobs WHERE blob_oid=?1 AND lang=?2 AND parse_variant=?3 AND generation=?4)",
+            params![oid, lang, key.variant, generation.0],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(StoreError::new(
+            "shared source repair requires exclusive workspace recovery",
+        ));
+    }
     let Some(previous_owners) =
         resolution_publication::repair_owners_tx(tx, key, generation, cancellation)?
     else {
@@ -478,7 +611,7 @@ fn withdraw_replaced_source(
             "prepared blob persistence was cancelled",
         ));
     };
-    let replacement_id = super::prepare_stale_blob_replacement(tx, key, generation, usize::MAX)?;
+    let replacement_id = super::prepare_stale_blob_replacement(tx, key, generation)?;
     let previous_blob = if lang == "rust" {
         tx.prepare_cached(rust_crates::REPLACED_BLOB_ID_SQL)?
             .query_row(params![oid, lang, generation.0, key.variant], |row| {
@@ -489,9 +622,9 @@ fn withdraw_replaced_source(
         None
     };
     if previous_blob.is_some() {
-        // Crate rows retain blob IDs inside SQLite. A repair of the same
-        // content and epoch preserves their facts and ID. Defer FK validation
-        // across the delete/reinsert so the normal cascade clears damaged facts.
+        // Crate rows can retain the blob even when summary publication failed
+        // before any summary or placement seal existed. Preserve its ID and
+        // defer FK validation while the source facts are replaced.
         tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
     }
     // The delete below cascades away the old row's unit summary members, exports
@@ -551,6 +684,7 @@ fn withdraw_replaced_source(
 
 fn write_prepared_blob_rows_tx(
     publication: SourceReplacement<'_, '_>,
+    interner: &mut resolution::IdentityInterner,
     cancellation: &CancellationToken,
 ) -> Result<i64> {
     let tx = publication.tx;
@@ -629,7 +763,7 @@ fn write_prepared_blob_rows_tx(
     // scopes.
     let blob_rows = sealed_families::Scope::new(tx, sealed_families::Owner::BlobRows);
     {
-        let mut stmt = sealed_families::prepare_cached(
+        if !super::row_batch::insert_typed_rows_iter(
             tx,
             "INSERT OR IGNORE INTO code_units(
                blob_id, lang, unit_key, kind, short_name, identifier, content_qualifier,
@@ -639,77 +773,96 @@ fn write_prepared_blob_rows_tx(
                fq_anchor_kind, fq_anchor_pop,
                fq_package_tail_segments, exact_fqn_tail, normalized_fqn_tail,
                exact_parent_fqn_tail, normalized_parent_fqn_tail, package_fqn_tail
-             ) VALUES(
-               ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-               ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27
+             ) VALUES",
+            "(
+               ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+               ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
              )",
-        )?;
-        for row in &blob.units {
-            stmt.execute(params![
-                blob_id,
-                lang,
-                row.key,
-                row.kind,
-                row.short_name,
-                row.identifier,
-                row.content_qualifier,
-                row.exact_fqn,
-                row.normalized_fqn,
-                row.simple_type_name,
-                row.signature,
-                row.synthetic,
-                row.is_type_alias,
-                row.top_level_ordinal,
-                row.in_declarations,
-                row.in_definition_lookup,
-                row.in_test_region,
-                row.fq_segment_count,
-                row.fq_segment_bytes,
-                row.fq_anchor_kind,
-                row.fq_anchor_pop,
-                row.fq_package_tail_segments,
-                row.exact_fqn_tail,
-                row.normalized_fqn_tail,
-                row.exact_parent_fqn_tail,
-                row.normalized_parent_fqn_tail,
-                row.package_fqn_tail,
-            ])?;
+            blob.units.iter().map(|row| {
+                (
+                    blob_id,
+                    lang,
+                    &row.key,
+                    &row.kind,
+                    &row.short_name,
+                    &row.identifier,
+                    &row.content_qualifier,
+                    &row.exact_fqn,
+                    &row.normalized_fqn,
+                    &row.simple_type_name,
+                    &row.signature,
+                    &row.synthetic,
+                    &row.is_type_alias,
+                    &row.top_level_ordinal,
+                    &row.in_declarations,
+                    &row.in_definition_lookup,
+                    &row.in_test_region,
+                    &row.fq_segment_count,
+                    &row.fq_segment_bytes,
+                    &row.fq_anchor_kind,
+                    &row.fq_anchor_pop,
+                    &row.fq_package_tail_segments,
+                    &row.exact_fqn_tail,
+                    &row.normalized_fqn_tail,
+                    &row.exact_parent_fqn_tail,
+                    &row.normalized_parent_fqn_tail,
+                    &row.package_fqn_tail,
+                )
+            }),
+            cancellation,
+        )? {
+            return Err(StoreError::cancelled(
+                "prepared blob persistence was cancelled",
+            ));
         }
     }
     {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO code_unit_fq_segments(
-               blob_id, lang, unit_key, seg_ordinal, seg_kind, segment
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
-        for row in &blob.units {
-            for (ordinal, kind, segment) in &row.relational_fq_segments {
-                stmt.execute(params![blob_id, lang, row.key, ordinal, kind, segment])?;
-            }
+        if !super::row_batch::insert_typed_rows_iter(
+            tx,
+            "INSERT INTO code_unit_fq_segments(blob_id, lang, unit_key, seg_ordinal, seg_kind, segment) VALUES",
+            "(?, ?, ?, ?, ?, ?)",
+            blob.units.iter().flat_map(|row| {
+                row.relational_fq_segments
+                    .iter()
+                    .map(move |(ordinal, kind, segment)| {
+                        (blob_id, lang, row.key, ordinal, kind, segment)
+                    })
+            }),
+            cancellation,
+        )? {
+            return Err(StoreError::cancelled(
+                "prepared blob persistence was cancelled",
+            ));
         }
     }
-    macro_rules! insert_rows {
-        ($sql:expr, $rows:expr, |$stmt:ident, $row:ident| $body:block) => {{
-            let mut $stmt = tx.prepare_cached($sql)?;
-            for $row in $rows $body
-        }};
+    if !super::row_batch::insert_typed_rows_iter(
+        tx,
+        "INSERT OR IGNORE INTO unit_ranges(blob_id, lang, unit_key, ordinal, start_byte, end_byte, start_line, end_line) VALUES",
+        "(?, ?, ?, ?, ?, ?, ?, ?)",
+        blob.ranges.iter().map(|row| {
+            (
+                blob_id, lang, &row.0, &row.1, &row.2, &row.3, &row.4, &row.5,
+            )
+        }),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled(
+            "prepared blob persistence was cancelled",
+        ));
     }
-    insert_rows!(
-        "INSERT OR IGNORE INTO unit_ranges(blob_id, lang, unit_key, ordinal, start_byte, end_byte, start_line, end_line) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        &blob.ranges,
-        |stmt, row| {
-            stmt.execute(params![
-                blob_id, lang, row.0, row.1, row.2, row.3, row.4, row.5
-            ])?;
-        }
-    );
-    insert_rows!(
-        "INSERT OR IGNORE INTO unit_signatures(blob_id, lang, unit_key, ordinal, text) VALUES(?1, ?2, ?3, ?4, ?5)",
-        &blob.signatures,
-        |stmt, row| {
-            stmt.execute(params![blob_id, lang, row.0, row.1, row.2])?;
-        }
-    );
+    if !super::row_batch::insert_typed_rows_iter(
+        tx,
+        "INSERT OR IGNORE INTO unit_signatures(blob_id, lang, unit_key, ordinal, text) VALUES",
+        "(?, ?, ?, ?, ?)",
+        blob.signatures
+            .iter()
+            .map(|row| (blob_id, lang, &row.0, &row.1, &row.2)),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled(
+            "prepared blob persistence was cancelled",
+        ));
+    }
     {
         let rows = blob
             .signature_metadata
@@ -724,68 +877,116 @@ fn write_prepared_blob_rows_tx(
         let prefix = format!("{prefix} VALUES");
         let arity = 4 + SIGNATURE_METADATA_VALUE_COLUMNS.len();
         let row_sql = format!("({})", vec!["?"; arity].join(", "));
-        source_facts::insert_rows(tx, &prefix, &row_sql, &rows, cancellation)?;
+        if !super::row_batch::insert_typed_rows(tx, &prefix, &row_sql, &rows, cancellation)? {
+            return Err(StoreError::cancelled(
+                "prepared blob persistence was cancelled",
+            ));
+        }
     }
-    insert_rows!(
+    if !super::row_batch::insert_typed_rows_iter(
+        tx,
         "INSERT OR IGNORE INTO unit_signature_metadata_signatures(
            blob_id, unit_key, metadata_ordinal, signature_ordinal
-         ) VALUES(?1, ?2, ?3, ?4)",
-        &blob.signature_metadata_signature_ordinals,
-        |stmt, row| {
-            stmt.execute(params![blob_id, row.0, row.1, row.2])?;
-        }
-    );
-    insert_rows!(
-        "INSERT OR IGNORE INTO unit_supertypes(blob_id, lang, unit_key, ordinal, raw, lookup_path) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-        &blob.supertypes,
-        |stmt, row| {
-            stmt.execute(params![blob_id, lang, row.0, row.1, row.2, row.3])?;
-        }
-    );
-    insert_rows!(
-        "INSERT OR IGNORE INTO unit_children(blob_id, lang, parent_key, child_key, ordinal) VALUES(?1, ?2, ?3, ?4, ?5)",
-        &blob.children,
-        |stmt, row| {
-            stmt.execute(params![blob_id, lang, row.0, row.1, row.2])?;
-        }
-    );
-    insert_import_rows(tx, blob_id, lang, &blob.imports)?;
-    insert_rows!(
-        "INSERT OR IGNORE INTO scala_exports(blob_id, lang, owner_key, ordinal, info) VALUES(?1, ?2, ?3, ?4, ?5)",
-        &blob.scala_exports,
-        |stmt, row| {
-            stmt.execute(params![blob_id, lang, row.0, row.1, row.2])?;
-        }
-    );
-    insert_rows!(
-        "INSERT OR IGNORE INTO reference_identifiers(blob_id, lang, identifier) VALUES(?1, ?2, ?3)",
-        &blob.type_identifiers,
-        |stmt, row| {
-            stmt.execute(params![blob_id, lang, row])?;
-        }
-    );
-    insert_rows!(
-        "INSERT OR IGNORE INTO ruby_method_dispatch_modes(blob_id, lang, unit_key, mode) VALUES(?1, ?2, ?3, ?4)",
-        &blob.ruby_dispatch_modes,
-        |stmt, row| {
-            stmt.execute(params![blob_id, lang, row.0, row.1])?;
-        }
-    );
-    insert_rows!(
-        "INSERT OR IGNORE INTO materialization_records(blob_id, lang, ordinal, unit_key, payload) VALUES(?1, ?2, ?3, ?4, ?5)",
-        &blob.materialization_records,
-        |stmt, row| {
-            stmt.execute(params![blob_id, lang, row.0, row.1, row.2])?;
-        }
-    );
-    insert_rows!(
-        "INSERT OR IGNORE INTO scala_traits(blob_id, lang, unit_key) VALUES(?1, ?2, ?3)",
-        &blob.scala_traits,
-        |stmt, row| {
-            stmt.execute(params![blob_id, lang, row])?;
-        }
-    );
-    insert_rust_fact_rows(tx, blob_id, lang, &blob.rust_facts)?;
+         ) VALUES",
+        "(?, ?, ?, ?)",
+        blob.signature_metadata_signature_ordinals
+            .iter()
+            .map(|row| (blob_id, &row.0, &row.1, &row.2)),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled(
+            "prepared blob persistence was cancelled",
+        ));
+    }
+    if !super::row_batch::insert_typed_rows_iter(
+        tx,
+        "INSERT OR IGNORE INTO unit_supertypes(blob_id, lang, unit_key, ordinal, raw, lookup_path) VALUES",
+        "(?, ?, ?, ?, ?, ?)",
+        blob.supertypes
+            .iter()
+            .map(|row| (blob_id, lang, &row.0, &row.1, &row.2, &row.3)),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled(
+            "prepared blob persistence was cancelled",
+        ));
+    }
+    if !super::row_batch::insert_typed_rows_iter(
+        tx,
+        "INSERT OR IGNORE INTO unit_children(blob_id, lang, parent_key, child_key, ordinal) VALUES",
+        "(?, ?, ?, ?, ?)",
+        blob.children
+            .iter()
+            .map(|row| (blob_id, lang, &row.0, &row.1, &row.2)),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled(
+            "prepared blob persistence was cancelled",
+        ));
+    }
+    insert_import_rows(tx, blob_id, lang, &blob.imports, cancellation)?;
+    if !super::row_batch::insert_typed_rows_iter(
+        tx,
+        "INSERT OR IGNORE INTO scala_exports(blob_id, lang, owner_key, ordinal, info) VALUES",
+        "(?, ?, ?, ?, ?)",
+        blob.scala_exports
+            .iter()
+            .map(|row| (blob_id, lang, &row.0, &row.1, &row.2)),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled(
+            "prepared blob persistence was cancelled",
+        ));
+    }
+    if !super::row_batch::insert_typed_rows_iter(
+        tx,
+        "INSERT OR IGNORE INTO reference_identifiers(blob_id, lang, identifier) VALUES",
+        "(?, ?, ?)",
+        blob.type_identifiers.iter().map(|row| (blob_id, lang, row)),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled(
+            "prepared blob persistence was cancelled",
+        ));
+    }
+    if !super::row_batch::insert_typed_rows_iter(
+        tx,
+        "INSERT OR IGNORE INTO ruby_method_dispatch_modes(blob_id, lang, unit_key, mode) VALUES",
+        "(?, ?, ?, ?)",
+        blob.ruby_dispatch_modes
+            .iter()
+            .map(|row| (blob_id, lang, &row.0, &row.1)),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled(
+            "prepared blob persistence was cancelled",
+        ));
+    }
+    if !super::row_batch::insert_typed_rows_iter(
+        tx,
+        "INSERT OR IGNORE INTO materialization_records(blob_id, lang, ordinal, unit_key, payload) VALUES",
+        "(?, ?, ?, ?, ?)",
+        blob.materialization_records
+            .iter()
+            .map(|row| (blob_id, lang, &row.0, &row.1, &row.2)),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled(
+            "prepared blob persistence was cancelled",
+        ));
+    }
+    if !super::row_batch::insert_typed_rows_iter(
+        tx,
+        "INSERT OR IGNORE INTO scala_traits(blob_id, lang, unit_key) VALUES",
+        "(?, ?, ?)",
+        blob.scala_traits.iter().map(|row| (blob_id, lang, row)),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled(
+            "prepared blob persistence was cancelled",
+        ));
+    }
+    insert_rust_fact_rows(tx, blob_id, lang, &blob.rust_facts, cancellation)?;
     blob.cpp_templates.insert(tx, blob_id, cancellation)?;
     tx.prepare_cached("INSERT OR IGNORE INTO reference_fact_epochs(lang, epoch) VALUES(?1, 1)")?
         .execute([lang])?;
@@ -868,22 +1069,29 @@ fn write_prepared_blob_rows_tx(
     blob_rows.end();
     if let Some(facts) = blob.state.source_facts.as_ref() {
         source_facts::insert_source_facts_tx(
-            blob.source_storage,
+            blob.source_writer,
             tx,
             blob_id,
+            brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                blob.semantic_language,
+            ),
             facts,
-            &blob.source_declaration_units,
-            &blob.source_declaration_metadata,
+            source_facts::SourceDeclarationLinks {
+                declaration_units: &blob.source_declaration_units,
+                metadata_links: &blob.source_declaration_metadata,
+            },
             cancellation,
         )?;
     }
-    if !resolution::insert_prepared_bundle_tx(tx, blob_id, lang, &blob.resolution, cancellation)? {
-        return Err(StoreError::cancelled(
-            "prepared blob persistence was cancelled",
-        ));
-    }
-    if let Some(semantic_ir) = blob.semantic_ir.as_ref()
-        && !insert_semantic_ir_tx(tx, blob_id, lang, semantic_ir, cancellation)?
+    if let Some(resolution) = &blob.resolution
+        && !resolution::insert_prepared_bundle_tx(
+            tx,
+            blob_id,
+            lang,
+            resolution,
+            interner,
+            cancellation,
+        )?
     {
         return Err(StoreError::cancelled(
             "prepared blob persistence was cancelled",
@@ -914,23 +1122,89 @@ fn write_prepared_blob_rows_tx(
             )));
         }
     }
-    let resolution_payload_bytes: usize = tx
-        .prepare_cached(
-            "SELECT payload_bytes FROM resolution_fragment_interiors WHERE blob_id = ?1",
-        )?
-        .query_row([blob_id], |row| row.get(0))?;
-    let persisted_payload_bytes = blob
-        .persisted_payload_bytes()
-        .checked_sub(
-            blob.resolution
-                .payload_bytes()
-                .saturating_add(blob.key.lang.len()),
-        )
-        .expect("parsed publication includes its resolution estimate and storage language")
-        .saturating_add(resolution_payload_bytes);
+    let persisted_payload_bytes = if let Some(resolution) = &blob.resolution {
+        let resolution_payload_bytes: usize = tx
+            .prepare_cached(
+                "SELECT payload_bytes FROM resolution_fragment_interiors WHERE blob_id = ?1",
+            )?
+            .query_row([blob_id], |row| row.get(0))?;
+        blob.persisted_payload_bytes()
+            .checked_sub(
+                resolution
+                    .payload_bytes()
+                    .saturating_add(blob.key.lang.len()),
+            )
+            .expect("parsed publication includes its resolution estimate and storage language")
+            .saturating_add(resolution_payload_bytes)
+    } else {
+        blob.canonical_payload_bytes()
+    };
     insert_blob_payload_cost_tx(tx, blob_id, persisted_payload_bytes)?;
     for owner in &previous_owners {
         resolution_publication::root_content_tx(tx, owner, blob_id)?;
     }
     Ok(blob_id)
+}
+
+#[cfg(test)]
+mod withdrawal_epoch_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#17647: source withdrawal must invalidate every handle of its backing store")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn source_withdrawal_epoch_shared_and_conditional() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.db");
+        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let peer = AnalyzerStore::open_persistent(&path).unwrap();
+        let other = AnalyzerStore::open_ephemeral().unwrap();
+        let oid = git2::Oid::from_str(&"a".repeat(40)).unwrap();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(1,?1,'go',0)", [oid.to_string()]).unwrap();
+            conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,source_facts_version,go_source_version) VALUES(1,'go',0,'pkg',0,0,0,0,0,0,0,0,1,1,1)", []).unwrap();
+        });
+        let key = BlobKey::unvaried(oid, "go");
+        let generation = GenerationId::from_persisted(0);
+        let before = peer.source_withdrawal_epoch();
+        let other_before = other.source_withdrawal_epoch();
+        // Retain two witnesses so the second withdrawal is a real no-op attempt.
+        let stale = {
+            let conn = store.read_conn().unwrap();
+            SourceReadPublication::capture(&conn, &key, generation)
+                .unwrap()
+                .unwrap()
+        };
+        store.conn.execute_fixture(|conn| conn.execute_batch(
+            "CREATE TRIGGER reject_fixture_withdrawal BEFORE UPDATE OF is_complete ON blob_meta BEGIN SELECT RAISE(ABORT, 'fixture'); END;"
+        ).unwrap());
+        assert!(
+            store
+                .read_blob_source_transaction::<()>(&key, generation, |_| Err(StoreError::corrupt(
+                    "fixture"
+                )))
+                .is_err()
+        );
+        assert_eq!(peer.source_withdrawal_epoch(), before + 2);
+        store.conn.execute_fixture(|conn| {
+            conn.execute_batch("DROP TRIGGER reject_fixture_withdrawal")
+                .unwrap()
+        });
+        assert!(
+            store
+                .read_blob_source_transaction::<()>(&key, generation, |_| Err(StoreError::corrupt(
+                    "fixture"
+                )))
+                .is_err()
+        );
+        assert_eq!(peer.source_withdrawal_epoch(), before + 4);
+        stale.withdraw(&store).unwrap();
+        assert_eq!(peer.source_withdrawal_epoch(), before + 6);
+        assert_eq!(store.source_withdrawal_epoch(), before + 6);
+        assert_eq!(other.source_withdrawal_epoch(), other_before);
+    }
 }

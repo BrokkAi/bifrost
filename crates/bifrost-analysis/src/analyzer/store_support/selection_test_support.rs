@@ -1,7 +1,7 @@
 use crate::CancellationToken;
 use crate::analyzer::Language;
-use crate::analyzer::store::AnalyzerStore;
-use crate::analyzer::store::resolution_selection::*;
+use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+use brokk_bifrost_store::analyzer::store::resolution_selection::*;
 use brokk_bifrost_store_api::snapshot::{
     GenerationId, WorkspaceId, WorkspaceSnapshotId, WorkspaceSnapshots,
 };
@@ -9,8 +9,8 @@ use git2::Oid;
 use rusqlite::params;
 
 use crate::analyzer::ProjectFile;
-use crate::analyzer::store::file_state::FileState;
 use crate::analyzer::tree_sitter_analyzer::LanguageAdapter;
+use brokk_bifrost_store::analyzer::store::file_state::FileState;
 #[doc(hidden)]
 pub const WORKSPACE_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 pub fn parsed_fixture_state<A: LanguageAdapter>(
@@ -44,8 +44,9 @@ impl SelectionFixture {
     pub fn content_witness(
         &self,
         oid: &str,
-    ) -> crate::analyzer::store::resolution_publication::ResolutionContentWitness {
-        use crate::analyzer::store::resolution_publication::{
+    ) -> brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionContentWitness
+    {
+        use brokk_bifrost_store::analyzer::store::resolution_publication::{
             ResolutionContentInput, ResolutionContentPublicationOutcome,
         };
 

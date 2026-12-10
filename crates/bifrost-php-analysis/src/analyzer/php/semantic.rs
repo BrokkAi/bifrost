@@ -14,8 +14,11 @@ use brokk_bifrost_analysis::analyzer::semantic::inventory::{
 use brokk_bifrost_analysis::analyzer::semantic::lowering::{
     CallSiteScaffold, CleanupRoutePlanner, ControlTarget, PointMetadata, ProcedureLoweringError,
     ProcedureLoweringSession, ProcedureLoweringStart, drive_and_finish_procedure,
-    formal_multiplicity, lower_procedure_batch, missing_field, node_text, nonempty_node_text,
-    source_anchor,
+    formal_multiplicity, lexical_capture_destination, lower_procedure_batch, missing_field,
+    node_text, nonempty_node_text, source_anchor,
+};
+use brokk_bifrost_analysis::analyzer::semantic::structural_identity::{
+    StructuralNodeIndex, StructuralNodeIndexOutcome,
 };
 use brokk_bifrost_core::analyzer::tree_walk::children_by_field_name;
 
@@ -66,12 +69,18 @@ use brokk_bifrost_core::analyzer::model::DispatchExtensibility;
 use brokk_bifrost_core::analyzer::model::Language;
 
 use crate::analyzer::PhpAnalyzer;
+use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 
 use brokk_bifrost_core::hash::HashMap;
-use brokk_bifrost_php::graph::syntax::{clone_object_operand, object_creation_type};
+use brokk_bifrost_php::graph::syntax::{
+    anonymous_function_capture_entries, clone_object_operand, object_creation_type,
+};
 use brokk_bifrost_php::graph_support::php_is_constructor_name;
+use brokk_bifrost_php::structural::{
+    PhpCallArgumentShape, php_call_argument_shape, php_call_argument_value,
+};
 
 /// The php adapter lever (#11570): `levers/php-adapter.tokens`. Add a line there
 /// when a change alters the semantics this lowerer publishes for unchanged
@@ -106,7 +115,7 @@ impl ProgramSemanticsLowerer for PhpSemanticLowerer {
         cancellation: &CancellationToken,
         _memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Result<SemanticOutcome<Vec<ProcedureSemanticsParts>>, SemanticProviderError> {
-        let (specs, initial_work) =
+        let (specs, mut initial_work) =
             match enumerate_procedures(file, prepared, budget, cancellation)?.into_lowering_input()
             {
                 ProcedureLoweringInput::Complete {
@@ -116,7 +125,46 @@ impl ProgramSemanticsLowerer for PhpSemanticLowerer {
                 ProcedureLoweringInput::Stopped(outcome) => return Ok(outcome),
             };
 
+        let structural_node_index = match StructuralNodeIndex::for_source(
+            &brokk_bifrost_php::structural::PHP_STRUCTURAL_SPEC,
+            prepared,
+            budget.limits().nested_entries,
+            budget,
+            cancellation,
+        )? {
+            StructuralNodeIndexOutcome::Complete { index, work_items } => {
+                initial_work = initial_work.conservative_add(SemanticWork {
+                    nested_entries: work_items,
+                    ..SemanticWork::default()
+                });
+                Some(index)
+            }
+            StructuralNodeIndexOutcome::Exceeded { minimum_work_items } => {
+                let work = initial_work.conservative_add(SemanticWork {
+                    nested_entries: minimum_work_items,
+                    ..SemanticWork::default()
+                });
+                let exceeded = budget
+                    .check_admission(work)
+                    .expect_err("structural minimum exceeds the semantic budget");
+                return Ok(SemanticOutcome::ExceededBudget {
+                    partial: None,
+                    exceeded,
+                    work,
+                });
+            }
+            StructuralNodeIndexOutcome::Cancelled => {
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: None,
+                    work: initial_work,
+                });
+            }
+        };
         let classes = php_class_inventory(prepared);
+        let procedure_targets: HashMap<_, _> = specs
+            .iter()
+            .map(|spec| (spec.callable.id(), spec))
+            .collect();
 
         lower_procedure_batch(
             &specs,
@@ -124,7 +172,15 @@ impl ProgramSemanticsLowerer for PhpSemanticLowerer {
             budget,
             cancellation,
             |spec, staged_budget, cancellation| {
-                lower_procedure(prepared, &classes, spec, staged_budget, cancellation)
+                lower_procedure(
+                    prepared,
+                    &classes,
+                    &procedure_targets,
+                    structural_node_index.as_ref(),
+                    spec,
+                    staged_budget,
+                    cancellation,
+                )
             },
         )
     }
@@ -159,6 +215,8 @@ struct ProcedureSpec<'tree> {
     kind: ProcedureKind,
     properties: ProcedureProperties,
     returns_value: bool,
+    captures: Vec<(Box<str>, Node<'tree>)>,
+    incomplete_captures: bool,
 }
 
 type ProcedureEnumeration<'tree> = ProcedureInventoryOutcome<Vec<ProcedureSpec<'tree>>>;
@@ -222,6 +280,8 @@ fn enumerate_procedures<'tree>(
                     kind,
                     properties,
                     returns_value,
+                    captures: Vec::new(),
+                    incomplete_captures: false,
                 })
             } else {
                 None
@@ -242,7 +302,168 @@ fn enumerate_procedures<'tree>(
         ProcedureTreeWalkOutcome::Cancelled => return Ok(inventory.cancelled()),
     };
 
+    let mut specs = specs;
+    match inventory_php_captures(prepared.source(), &mut specs, &mut inventory, cancellation) {
+        Ok(()) => {}
+        Err(brokk_bifrost_semantic::analyzer::semantic::inventory::ProcedureInventoryPrepassStop::Budget(stop)) => return Ok(stop.into_outcome()),
+        Err(brokk_bifrost_semantic::analyzer::semantic::inventory::ProcedureInventoryPrepassStop::Cancelled) => return Ok(inventory.cancelled()),
+    }
     Ok(inventory.complete(specs))
+}
+
+fn inventory_php_captures<'tree>(
+    source: &str,
+    specs: &mut [ProcedureSpec<'tree>],
+    inventory: &mut ProcedureInventoryBuilder<'_>,
+    cancellation: &CancellationToken,
+) -> Result<(), brokk_bifrost_semantic::analyzer::semantic::inventory::ProcedureInventoryPrepassStop>
+{
+    use brokk_bifrost_semantic::analyzer::semantic::inventory::charge_prepass;
+    use std::collections::HashSet;
+    let indices: HashMap<_, _> = specs.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
+    let mut bindings = vec![HashSet::<Box<str>>::new(); specs.len()];
+    let mut parameters = vec![HashSet::<Box<str>>::new(); specs.len()];
+    // Ordered capture demands per callable; `demanded` mirrors their names so
+    // deduplication stays linear in the charged traversal.
+    let mut demands = vec![Vec::<(Box<str>, Node<'tree>)>::new(); specs.len()];
+    let mut demanded = vec![HashSet::<Box<str>>::new(); specs.len()];
+    let mut reference_demands = vec![Vec::<(Box<str>, Node<'tree>)>::new(); specs.len()];
+    let mut receiver_demands = vec![false; specs.len()];
+    for (i, spec) in specs.iter_mut().enumerate() {
+        charge_prepass(inventory, cancellation)?;
+        if let Some(parameters) = spec.callable.child_by_field_name("parameters") {
+            for param in named_children(parameters) {
+                if let Some(name) = param.child_by_field_name("name") {
+                    let name = if name.kind() == "by_ref" {
+                        first_named_child(name).unwrap_or(name)
+                    } else {
+                        name
+                    };
+                    bindings[i].insert(php_variable_name(source, name).into());
+                }
+            }
+        }
+        parameters[i] = bindings[i].clone();
+        if spec.callable.kind() == "anonymous_function" {
+            for (node, by_ref) in anonymous_function_capture_entries(spec.callable) {
+                charge_prepass(inventory, cancellation)?;
+                if by_ref {
+                    spec.incomplete_captures = true;
+                    reference_demands[i].push((php_variable_name(source, node).into(), node));
+                } else {
+                    let name = php_variable_name(source, node);
+                    if !bindings[i].contains(name) && demanded[i].insert(name.into()) {
+                        demands[i].push((name.into(), node));
+                    }
+                }
+            }
+        }
+        let mut stack = vec![spec.body];
+        while let Some(node) = stack.pop() {
+            charge_prepass(inventory, cancellation)?;
+            if is_callable_kind(node.kind()) {
+                continue;
+            }
+            if node.kind() == "dynamic_variable_name" || php_symbol_table_function(source, node) {
+                spec.incomplete_captures = true;
+            }
+            if node.kind() == "assignment_expression"
+                && let Some(left) = node.child_by_field_name("left")
+                && left.kind() == "variable_name"
+            {
+                bindings[i].insert(php_variable_name(source, left).into());
+            }
+            if node.kind() == "foreach_statement" {
+                for target in php_foreach_targets(node).0 {
+                    bindings[i].insert(php_variable_name(source, target).into());
+                }
+            }
+            if node.kind() == "catch_clause"
+                && let Some(target) = node.child_by_field_name("name")
+                && target.kind() == "variable_name"
+            {
+                bindings[i].insert(php_variable_name(source, target).into());
+            }
+            if node.kind() == "variable_name" {
+                let name = php_variable_name(source, node);
+                if name == "this" {
+                    spec.incomplete_captures = true;
+                    receiver_demands[i] = true;
+                }
+                if spec.callable.kind() == "arrow_function"
+                    && name != "this"
+                    && name != "GLOBALS"
+                    && name != "_SESSION"
+                    && !PHP_REQUEST_SUPERGLOBALS.contains(&name)
+                {
+                    let parent = node.parent();
+                    let static_name = parent.is_some_and(|p| {
+                        p.kind() == "scoped_property_access_expression"
+                            && p.child_by_field_name("name")
+                                .is_some_and(|n| n.id() == node.id())
+                    });
+                    if !static_name
+                        && !parameters[i].contains(name)
+                        && demanded[i].insert(name.into())
+                    {
+                        demands[i].push((name.into(), node));
+                    }
+                }
+            }
+            stack.extend(named_children(node).into_iter().rev());
+        }
+    }
+    for i in (0..specs.len()).rev() {
+        if let Some(parent) = specs[i]
+            .lexical_parent
+            .and_then(|id| indices.get(&id).copied())
+            && specs[parent].callable.kind() == "arrow_function"
+        {
+            for (name, node) in demands[i]
+                .iter()
+                .chain(&reference_demands[i])
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                charge_prepass(inventory, cancellation)?;
+                if !parameters[parent].contains(&name) && demanded[parent].insert(name.clone()) {
+                    demands[parent].push((name, node));
+                }
+            }
+        }
+        if let Some(parent) = specs[i]
+            .lexical_parent
+            .and_then(|id| indices.get(&id).copied())
+            && receiver_demands[i]
+            && matches!(
+                specs[parent].callable.kind(),
+                "arrow_function" | "anonymous_function"
+            )
+            && !specs[parent].properties.is_static
+        {
+            receiver_demands[parent] = true;
+            specs[parent].incomplete_captures = true;
+        }
+    }
+    for i in 0..specs.len() {
+        if let Some(parent) = specs[i]
+            .lexical_parent
+            .and_then(|id| indices.get(&id).copied())
+        {
+            for (name, node) in &demands[i] {
+                charge_prepass(inventory, cancellation)?;
+                if bindings[parent].contains(name) {
+                    specs[i].captures.push((name.clone(), *node));
+                    bindings[i].insert(name.clone());
+                } else {
+                    specs[i].incomplete_captures = true;
+                }
+            }
+        } else if !demands[i].is_empty() {
+            specs[i].incomplete_captures = true;
+        }
+    }
+    Ok(())
 }
 
 fn declaration_container_kind(node: Node<'_>) -> Option<DeclarationSegmentKind> {
@@ -415,7 +636,11 @@ fn callable_shape<'tree>(
             dispatch_extensibility,
             call_boundary: ProcedureCallBoundary::Direct,
             receiver_binding: Default::default(),
-            construction_return: Default::default(),
+            construction_return: if kind == ProcedureKind::Constructor {
+                brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::PreservesAllocation
+            } else {
+                brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::MayReplaceAllocation
+            },
         },
         returns_value,
     ))
@@ -478,11 +703,14 @@ fn property_hook_name(node: Node<'_>) -> Option<Node<'_>> {
 }
 
 fn body_contains_yield(body: Node<'_>) -> bool {
-    brokk_bifrost_analysis::analyzer::tree_walk::body_contains_kind_outside_nested_callables(
-        body,
-        "yield_expression",
-        is_callable_kind,
-    )
+    // An arrow whose body is itself a callable (`fn() => fn() => yield 1`)
+    // returns that callable; its `yield` belongs to the inner one.
+    !is_callable_kind(body.kind())
+        && brokk_bifrost_analysis::analyzer::tree_walk::body_contains_kind_outside_nested_callables(
+            body,
+            "yield_expression",
+            is_callable_kind,
+        )
 }
 
 type PhpLoweringError = ProcedureLoweringError;
@@ -543,6 +771,8 @@ struct PhpControlFrame {
 
 struct LoweringContext<'tree, 'targets> {
     prepared: &'tree PreparedSyntaxTree,
+    structural_node_index: Option<&'targets StructuralNodeIndex>,
+    procedure_targets: &'targets HashMap<usize, &'targets ProcedureSpec<'tree>>,
     session: ProcedureLoweringSession<'targets>,
     expression_values: HashMap<usize, ValueId>,
     parameters: HashMap<Box<str>, ValueId>,
@@ -576,6 +806,8 @@ struct LocalBinding {
 fn lower_procedure<'tree>(
     prepared: &'tree PreparedSyntaxTree,
     classes: &'tree PhpClassInventory,
+    procedure_targets: &HashMap<usize, &ProcedureSpec<'tree>>,
+    structural_node_index: Option<&StructuralNodeIndex>,
     spec: &ProcedureSpec<'tree>,
     budget: &SemanticBudget,
     cancellation: &CancellationToken,
@@ -586,6 +818,7 @@ fn lower_procedure<'tree>(
         spec.kind,
         SourceMappingId::new(0),
         EvidenceId::new(0),
+        spec.properties,
     );
     parts.lexical_parent = spec.lexical_parent;
     parts.properties = spec.properties;
@@ -600,15 +833,20 @@ fn lower_procedure<'tree>(
     let mut controls = HashMap::default();
     controls.insert(function_scope, Box::default());
     let enclosing_class = enclosing_class_name(prepared.source(), spec.callable);
-    let local_types = php_local_types(
+    let mut local_types = php_local_types(
         prepared,
         classes,
         spec.callable,
         spec.body,
         enclosing_class.as_deref(),
     );
+    for (name, _) in &spec.captures {
+        local_types.remove(name);
+    }
     let mut context = LoweringContext {
         prepared,
+        structural_node_index,
+        procedure_targets,
         session,
         expression_values: HashMap::default(),
         parameters: HashMap::default(),
@@ -630,6 +868,7 @@ fn lower_procedure<'tree>(
         spec.kind,
         spec.properties,
     )?;
+    context.emit_capture_inputs(&mut builder, entry, spec)?;
     context.emit_local_bindings(&mut builder, spec.body)?;
 
     if spec.properties.is_generator {
@@ -642,7 +881,13 @@ fn lower_procedure<'tree>(
             "generator construction, suspension, delegation, send, and resumption are not fully modeled",
         )?;
     }
-    if spec.lexical_parent.is_some() {
+    if spec.incomplete_captures
+        && (spec.lexical_parent.is_some()
+            || matches!(
+                spec.callable.kind(),
+                "arrow_function" | "anonymous_function"
+            ))
+    {
         context.session.record_gap(
             &mut builder,
             entry,
@@ -774,17 +1019,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     builder.prospective_work(),
                 )));
             }
-            let mapping_node = slot
-                .names
-                .first()
-                .and_then(|name| {
-                    declaration.child_by_field_name("name").filter(|candidate| {
-                        php_variable_name(self.prepared.source(), *candidate)
-                            == normalize_php_name(name)
-                    })
-                })
-                .unwrap_or(declaration);
-            let metadata = self.session.add_value_mapping(builder, mapping_node)?;
+            let identity = self
+                .structural_node_index
+                .and_then(|index| index.identity(declaration));
+            let metadata =
+                self.session
+                    .add_node_mapping_with_ast_identity(builder, declaration, identity)?;
             let parameter_name = slot
                 .unique_name()
                 .map(normalize_php_name)
@@ -872,6 +1112,56 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Ok(())
     }
 
+    fn emit_capture_inputs(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        entry: ProgramPointId,
+        spec: &ProcedureSpec<'tree>,
+    ) -> Result<(), PhpLoweringError> {
+        let Some(parent) = spec.lexical_parent else {
+            return Ok(());
+        };
+        for (index, (name, reference)) in spec.captures.iter().enumerate() {
+            let metadata = self.session.add_value_mapping(builder, *reference)?;
+            let value = self.session.add_value_with_metadata(
+                builder,
+                metadata,
+                SemanticValueKind::Local,
+            )?;
+            let location = self.session.add_memory_location(
+                builder,
+                entry,
+                MemoryLocationKind::Capture {
+                    lexical_parent: parent,
+                    binding: Some(value),
+                },
+            )?;
+            let expected = lexical_capture_destination(false, index, "php")?;
+            if location != expected {
+                return Err(PhpLoweringError::Invalid(format!(
+                    "PHP capture destination must be {expected}, allocated {location}"
+                )));
+            }
+            self.append_effect(
+                builder,
+                entry,
+                SemanticEffect::MemoryLoad {
+                    kind: MemoryAccessKind::Capture,
+                    location,
+                    result: value,
+                },
+            )?;
+            self.locals.insert(
+                name.clone(),
+                LocalBinding {
+                    declaration_start: reference.start_byte(),
+                    value,
+                },
+            );
+        }
+        Ok(())
+    }
+
     fn emit_local_bindings(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -891,6 +1181,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             // procedure too.
             let bound = if node.kind() == "foreach_statement" {
                 php_foreach_targets(node).0
+            } else if node.kind() == "catch_clause" {
+                node.child_by_field_name("name")
+                    .filter(|name| name.kind() == "variable_name")
+                    .into_iter()
+                    .collect()
             } else if node.kind() == "assignment_expression" {
                 node.child_by_field_name("left")
                     .filter(|left| left.kind() == "variable_name")
@@ -1019,33 +1314,32 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let left = required_field(node, "left")?;
         let right = required_field(node, "right")?;
         let terminal = self.point(builder, node, Vec::new())?;
+        let value = self.expression_value(
+            builder,
+            right,
+            expression_value_kind(self.prepared.source(), right),
+        )?;
+        let result = self.expression_value(
+            builder,
+            node,
+            expression_value_kind(self.prepared.source(), node),
+        )?;
+        self.session
+            .append_language_defined_value_flows(builder, terminal, [value], result)?;
         if left.kind() == "variable_name" {
             let name = php_variable_name(self.prepared.source(), left);
             let target = self
                 .local_declaration_value(name, left.start_byte())
                 .or_else(|| self.binding_value(name).map(|(value, _)| value));
             if let Some(target) = target {
-                let value = self.expression_value(
-                    builder,
-                    right,
-                    expression_value_kind(self.prepared.source(), right),
-                )?;
                 self.append_effect(
                     builder,
                     terminal,
                     SemanticEffect::Assignment { target, value },
                 )?;
-                // `??` lowers its join as flows from both operands, and any
-                // other non-boolean operator lowers as an ordinary expression
-                // with its own gaps; only the joins below are still opaque.
-                let opaque_join = match right.kind() {
-                    "match_expression" | "conditional_expression" => true,
-                    "binary_expression" => matches!(
-                        php_short_circuit_operator(right),
-                        Some("&&" | "and" | "||" | "or")
-                    ),
-                    _ => false,
-                };
+                // Boolean short-circuit results do not yet have value joins,
+                // including when nested in another value-forwarding join.
+                let opaque_join = php_contains_opaque_boolean_join(right)?;
                 if opaque_join {
                     let children = runtime_expression_children(node);
                     self.note_unspecified_evaluation_order(builder, terminal, node, &children)?;
@@ -1060,7 +1354,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         SemanticGapSubject::Value(target),
                         SemanticCapability::Values,
                         SemanticGapKind::Unknown,
-                        "PHP branch and coalescing value joins are not yet lowered into explicit alternatives",
+                        "PHP boolean value joins are not yet lowered into explicit alternatives",
                     )?;
                 }
             } else {
@@ -1085,11 +1379,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
 
         if let Some(place) = php_place(left) {
-            let value = self.expression_value(
-                builder,
-                right,
-                expression_value_kind(self.prepared.source(), right),
-            )?;
             let evaluations = self.emit_memory_store(builder, terminal, &place, value, right)?;
             self.session.add_target_edge(builder, terminal, next)?;
             return self.schedule_expressions(
@@ -1192,16 +1481,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // after it, nothing else in the frozen artifact says the branch was
         // constant (#2443).
         if let Some(value) = php_folded_boolean_constant(self.prepared.source(), node) {
-            let taken = if value { when_true } else { when_false };
-            self.session.add_target_edge(builder, entry, taken)?;
-            return self.record_guard(
-                builder,
-                entry,
-                GuardPredicate::ConstantBoolean { value },
-                None,
-                value.then_some(when_true),
-                (!value).then_some(when_false),
-            );
+            self.session
+                .fold_constant_condition(builder, entry, value, when_true, when_false)?;
+            return Ok(());
         }
         // A negated guard is the same guard with its outcome swapped rather
         // than a decision of its own, so `!` is peeled instead of minting a
@@ -1247,24 +1529,25 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             ("binary_expression", Some("??")) => {
                 let left = required_field(node, "left")?;
                 let right = required_field(node, "right")?;
+                let (when_true, when_false) = self.condition_value_exits(
+                    builder,
+                    node,
+                    [left, right],
+                    when_true,
+                    when_false,
+                )?;
                 let right_entry = self.point(builder, right, Vec::new())?;
                 let nullish_decision = self.point(builder, left, Vec::new())?;
                 let nonnull_truthiness = self.point(builder, left, Vec::new())?;
                 self.session.add_target_edge(
                     builder,
                     nullish_decision,
-                    EdgeTarget {
-                        point: nonnull_truthiness,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
+                    EdgeTarget::conditional_true(nonnull_truthiness),
                 )?;
                 self.session.add_target_edge(
                     builder,
                     nullish_decision,
-                    EdgeTarget {
-                        point: right_entry,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    EdgeTarget::conditional_false(right_entry),
                 )?;
                 self.session
                     .add_target_edge(builder, nonnull_truthiness, when_true)?;
@@ -1290,6 +1573,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 let condition = required_field(node, "condition")?;
                 let body = node.child_by_field_name("body");
                 let alternative = required_field(node, "alternative")?;
+                let (when_true, when_false) = self.condition_value_exits(
+                    builder,
+                    node,
+                    [body.unwrap_or(condition), alternative],
+                    when_true,
+                    when_false,
+                )?;
                 let body_entry = body
                     .map(|body| self.point(builder, body, Vec::new()))
                     .transpose()?;
@@ -1313,19 +1603,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 stack.push(Work::Condition {
                     node: condition,
                     entry,
-                    when_true: EdgeTarget {
-                        point: body_entry.unwrap_or(when_true.point),
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
-                    when_false: EdgeTarget {
-                        point: alternative_entry,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_true: EdgeTarget::conditional_true(body_entry.unwrap_or(when_true.point)),
+                    when_false: EdgeTarget::conditional_false(alternative_entry),
                     scope,
                 });
                 Ok(())
             }
-            ("parenthesized_expression", _) => {
+            ("parenthesized_expression" | "error_suppression_expression", _) => {
                 let value =
                     first_runtime_named_child(node).ok_or_else(|| missing_field(node, "value"))?;
                 stack.push(Work::Condition {
@@ -1378,6 +1662,52 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
     }
 
+    // A value-producing condition may itself be the returned operand of an
+    // enclosing Elvis expression. Preserve its value on either truth exit.
+    fn condition_value_exits(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        operands: [Node<'tree>; 2],
+        when_true: EdgeTarget,
+        when_false: EdgeTarget,
+    ) -> Result<(EdgeTarget, EdgeTarget), PhpLoweringError> {
+        let result = self.expression_value(
+            builder,
+            node,
+            expression_value_kind(self.prepared.source(), node),
+        )?;
+        let operands = operands
+            .into_iter()
+            .map(|operand| {
+                // Condition-position parentheses have no value exit: adding
+                // points changes guard and branch relations for if and while.
+                let operand = peel_php_condition_parentheses(operand);
+                self.expression_value(
+                    builder,
+                    operand,
+                    expression_value_kind(self.prepared.source(), operand),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut exits = Vec::new();
+        for target in [when_true, when_false] {
+            let point = self.point(builder, node, Vec::new())?;
+            self.session.append_language_defined_value_flows(
+                builder,
+                point,
+                operands.clone(),
+                result,
+            )?;
+            self.session.add_target_edge(builder, point, target)?;
+            exits.push(EdgeTarget {
+                point,
+                kind: target.kind,
+            });
+        }
+        Ok((exits[0], exits[1]))
+    }
+
     /// Normalize the PHP conditions whose built-in scalar behavior is exact.
     /// A dynamic variable is admitted only through its exact local or
     /// parameter binding; the scalar state then keeps the guard open unless
@@ -1392,7 +1722,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let mut negated = false;
         loop {
             match cursor.kind() {
-                "parenthesized_expression" => {
+                "parenthesized_expression" | "error_suppression_expression" => {
                     let Some(inner) = first_runtime_named_child(cursor) else {
                         return Ok(None);
                     };
@@ -1903,22 +2233,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             "function-static initializers execute only on first initialization; both initialized and uninitialized states are represented",
         )?;
         let first = self.point(builder, initializers[0], Vec::new())?;
-        self.session.add_target_edge(
-            builder,
-            entry,
-            EdgeTarget {
-                point: first,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-        )?;
-        self.session.add_target_edge(
-            builder,
-            entry,
-            EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, entry, EdgeTarget::conditional_true(first))?;
+        self.session
+            .add_target_edge(builder, entry, EdgeTarget::conditional_false(next.point))?;
         self.schedule_expressions_from_first(builder, first, &initializers, next, scope, stack)
     }
 
@@ -2042,10 +2360,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             stack.push(Work::Condition {
                 node: *condition,
                 entry: *condition_entry,
-                when_true: EdgeTarget {
-                    point: *body_entry,
-                    kind: ControlEdgeKind::ConditionalTrue,
-                },
+                when_true: EdgeTarget::conditional_true(*body_entry),
                 when_false: false_target,
                 scope,
             });
@@ -2145,18 +2460,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             next,
             condition_entry,
             ControlEdgeKind::Normal,
-        );
+        )?;
         stack.push(Work::Condition {
             node: condition,
             entry: condition_entry,
-            when_true: EdgeTarget {
-                point: body_entry,
-                kind: ControlEdgeKind::LoopBack,
-            },
-            when_false: EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            when_true: EdgeTarget::loop_back(body_entry),
+            when_false: EdgeTarget::conditional_false(next.point),
             scope: loop_scope,
         });
         stack.push(Work::Statement {
@@ -2296,7 +2605,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         self.emit_foreach_binding(builder, node, binding, iterable)?;
         let body_entry = self.point(builder, body.unwrap_or(node), Vec::new())?;
         let loop_scope =
-            self.push_loop_scope(builder, scope, next, test, ControlEdgeKind::LoopBack);
+            self.push_loop_scope(builder, scope, next, test, ControlEdgeKind::LoopBack)?;
         // A native PHP array is traversed by the language itself: acquiring
         // and advancing the foreach cursor invokes no user-defined iterator
         // methods. The simple targets accepted by `php_foreach_targets` also
@@ -2346,26 +2655,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 "foreach iterator and destructuring failures are not lowered",
             )?;
         }
-        self.session.add_target_edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: binding,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-        )?;
-        self.session.add_target_edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
-        )?;
-        let body_next = EdgeTarget {
-            point: test,
-            kind: ControlEdgeKind::LoopBack,
-        };
+        self.session
+            .add_target_edge(builder, test, EdgeTarget::conditional_true(binding))?;
+        self.session
+            .add_target_edge(builder, test, EdgeTarget::conditional_false(next.point))?;
+        let body_next = EdgeTarget::loop_back(test);
         if let Some(body) = body {
             stack.push(Work::Statement {
                 node: body,
@@ -2405,10 +2699,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), PhpLoweringError> {
-        let value = required_field(node, "condition")?;
+        let condition = required_field(node, "condition")?;
+        // The outer parentheses are part of switch syntax, not a value expression.
+        let value = first_runtime_named_child(condition)
+            .ok_or_else(|| missing_field(condition, "value"))?;
         let body = required_field(node, "body")?;
         let dispatch = self.point(builder, node, Vec::new())?;
-        let switch_scope = self.push_switch_scope(builder, scope, next);
+        let switch_scope = self.push_switch_scope(builder, scope, next)?;
         let cases = named_children(body)
             .into_iter()
             .filter(|child| matches!(child.kind(), "case_statement" | "default_statement"))
@@ -2468,10 +2765,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.session.add_target_edge(
                     builder,
                     comparison,
-                    EdgeTarget {
-                        point: no_match.point,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    EdgeTarget::conditional_false(no_match.point),
                 )?;
                 stack.push(Work::Expression {
                     node: predicate,
@@ -2527,7 +2821,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 body: finalizer,
                 outer_scope: scope,
             });
-            let cleanup_scope = builder.push_scope(Some(scope), ScopeBinding::Cleanup { region });
+            let cleanup_scope =
+                builder.push_scope(Some(scope), ScopeBinding::Cleanup { region })?;
             self.copy_controls(scope, cleanup_scope);
             (cleanup_scope, Some(region))
         } else {
@@ -2543,7 +2838,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             next.point
         };
         let normal_route = cleanup_region
-            .map(|region| builder.normal_cleanup_completion(region, normal_destination));
+            .map(|region| builder.normal_cleanup_completion(region, normal_destination))
+            .transpose()?;
 
         let catch_bodies = catches
             .iter()
@@ -2579,10 +2875,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.session.add_target_edge(
                 builder,
                 dispatcher,
-                EdgeTarget {
-                    point: unmatched,
-                    kind: ControlEdgeKind::Exceptional,
-                },
+                EdgeTarget::exceptional(unmatched),
             )?;
             self.abrupt(
                 builder,
@@ -2595,7 +2888,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             let handler_scope = builder.push_scope(
                 Some(cleanup_scope),
                 ScopeBinding::Handler { entry: dispatcher },
-            );
+            )?;
             self.copy_controls(cleanup_scope, handler_scope);
             handler_scope
         };
@@ -2656,7 +2949,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.note_unspecified_evaluation_order(builder, boundary, node, &children)?;
             self.add_magic_dispatch_gaps(builder, boundary, "operator or assignment dispatch")?;
         }
-        if node.kind() == "augmented_assignment_expression" {
+        if matches!(
+            node.kind(),
+            "augmented_assignment_expression" | "update_expression"
+        ) {
             // The new value is computed from the old target and the right
             // operand, which both evaluate as children before the write, so
             // the flows precede the assignment that publishes the result.
@@ -2716,11 +3012,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         operands
             .iter()
             .all(|operand| self.converts_to_string_without_user_code(*operand))
-            && operands
-                .iter()
-                .filter(|operand| !self.is_effect_free_operand(**operand))
-                .count()
-                < 2
+            && self.operands_have_closed_evaluation_order(&operands)
     }
 
     fn operator_write_target(&self, node: Node<'tree>) -> Option<ValueId> {
@@ -2845,7 +3137,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             | "cast_expression" => {
                 let boundary = self.point(builder, node, Vec::new())?;
                 let children = runtime_expression_children(node);
-                if !self.is_scalar_operator_syntax(node) && !self.is_closed_concatenation(node) {
+                if self.is_closed_strict_scalar_binding_comparison(node)
+                    && children
+                        .iter()
+                        .any(|child| !self.is_effect_free_operand(*child))
+                {
+                    self.note_unspecified_evaluation_order(builder, boundary, node, &children)?;
+                }
+                if !self.is_scalar_operator_syntax(node)
+                    && !self.is_closed_strict_literal_comparison(node)
+                    && !self.is_closed_strict_scalar_binding_comparison(node)
+                    && !php_is_negated_numeric_literal(node)
+                    && !self.is_closed_concatenation(node)
+                {
                     self.note_unspecified_evaluation_order(builder, boundary, node, &children)?;
                     self.add_magic_dispatch_gaps(
                         builder,
@@ -2853,10 +3157,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         "operator or assignment dispatch",
                     )?;
                 }
-                if node.kind() != "reference_assignment_expression" {
-                    // An operator's result depends on every operand it reads;
-                    // the default flow keeps that dependence without claiming
-                    // the scalar it computes.
+                if node.kind() != "reference_assignment_expression"
+                    && !php_operator_result_is_data_free(self.prepared.source(), node)
+                {
+                    // Value-carrying operators retain their operands' data.
                     let result = self.expression_value(
                         builder,
                         node,
@@ -2897,8 +3201,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             | "arguments"
             | "variadic_unpacking"
             | "string_value"
-            | "print_intrinsic"
-            | "error_suppression_expression" => {
+            | "print_intrinsic" => {
                 let children = runtime_expression_children(node);
                 self.note_unspecified_evaluation_order(builder, entry, node, &children)?;
                 self.schedule_expressions(builder, entry, &children, next, scope, stack)
@@ -2920,13 +3223,32 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             "encapsed_string" | "heredoc" | "nowdoc" => {
                 self.string_literal(builder, node, entry, next, scope, stack)
             }
-            "parenthesized_expression" => {
-                let children = runtime_expression_children(node);
+            "parenthesized_expression" | "error_suppression_expression" => {
+                let value =
+                    first_runtime_named_child(node).ok_or_else(|| missing_field(node, "value"))?;
+                let boundary = self.point(builder, node, Vec::new())?;
+                let source = self.expression_value(
+                    builder,
+                    value,
+                    expression_value_kind(self.prepared.source(), value),
+                )?;
+                let result = self.expression_value(
+                    builder,
+                    node,
+                    expression_value_kind(self.prepared.source(), node),
+                )?;
+                self.session.append_language_defined_value_flows(
+                    builder,
+                    boundary,
+                    [source],
+                    result,
+                )?;
+                self.session.add_target_edge(builder, boundary, next)?;
                 self.schedule_expressions_with_first_chain_short_circuit(
                     builder,
                     entry,
-                    &children,
-                    next,
+                    &[value],
+                    EdgeTarget::normal(boundary),
                     scope,
                     chain_short_circuit,
                     stack,
@@ -2937,42 +3259,137 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
     }
 
-    /// A comparison over a binding or literal has no PHP operator dispatch or
-    /// evaluation-order uncertainty once the scalar solver proves the binding
-    /// type. If the binding is dynamic, the solver leaves the guard open; the
-    /// producer must still avoid turning this exact syntax into a procedure
-    /// gap that blocks the proof for unrelated scalar facts.
+    /// Close null comparisons over bindings or literals, and otherwise close
+    /// loose comparisons only with non-object operands and at least one proven
+    /// non-array operand. Two possible arrays can recurse or abort. Strict
+    /// comparisons are handled below.
+    ///
+    /// PHP 8.3 `Zend/zend_operators.c:2310-2314` returns 1 for
+    /// `TYPE_PAIR(IS_OBJECT, IS_NULL)` and -1 for
+    /// `TYPE_PAIR(IS_NULL, IS_OBJECT)` before object comparison handlers.
     fn is_scalar_operator_syntax(&self, node: Node<'tree>) -> bool {
         let source = self.prepared.source();
         match node.kind() {
             "binary_expression" => {
-                let Some(operator) = node.child_by_field_name("operator") else {
-                    return false;
-                };
-                if !matches!(
-                    operator.kind(),
-                    "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!=="
-                ) {
+                if !node
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| {
+                        matches!(
+                            operator.kind(),
+                            "<" | "<=" | ">" | ">=" | "==" | "!=" | "<>"
+                        )
+                    })
+                {
                     return false;
                 }
-                let Some(left) = node.child_by_field_name("left") else {
+                let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) else {
                     return false;
                 };
-                let Some(right) = node.child_by_field_name("right") else {
-                    return false;
+                // Arrays compared to null do not recurse into their elements.
+                let null_literal = |operand| {
+                    matches!(
+                        php_scalar_literal_value_kind(
+                            source,
+                            peel_php_condition_parentheses(operand)
+                        ),
+                        Some(SemanticValueKind::Null)
+                    )
                 };
-                self.is_scalar_operator_operand(source, left)
-                    && self.is_scalar_operator_operand(source, right)
+                let binding_or_literal = |operand| {
+                    self.php_condition_binding(peel_php_condition_parentheses(operand))
+                        .is_some()
+                        || php_is_pure_scalar_literal(source, operand)
+                };
+                if (null_literal(left) && binding_or_literal(right))
+                    || (null_literal(right) && binding_or_literal(left))
+                {
+                    return true;
+                }
+                let literal = |operand| {
+                    php_scalar_literal_value_kind(source, peel_php_condition_parentheses(operand))
+                        .is_some_and(|kind| {
+                            matches!(
+                                kind,
+                                SemanticValueKind::SignedInteger(_)
+                                    | SemanticValueKind::UnsignedInteger(_)
+                                    | SemanticValueKind::Boolean(_)
+                                    | SemanticValueKind::Null
+                            )
+                        })
+                };
+                let scalar = |operand| {
+                    self.php_condition_binding(peel_php_condition_parentheses(operand))
+                        .is_some()
+                        && self.local_type_of(operand) == Some(PhpLocalType::Scalar)
+                };
+                let non_object = |operand| {
+                    literal(operand)
+                        || (self
+                            .php_condition_binding(peel_php_condition_parentheses(operand))
+                            .is_some()
+                            && matches!(
+                                self.local_type_of(operand),
+                                Some(
+                                    PhpLocalType::Scalar
+                                        | PhpLocalType::Plain
+                                        | PhpLocalType::Array
+                                )
+                            ))
+                };
+                non_object(left)
+                    && non_object(right)
+                    && (literal(left) || literal(right) || scalar(left) || scalar(right))
             }
-            "unary_op_expression" => {
-                node.child_by_field_name("operator")
-                    .is_some_and(|operator| operator.kind() == "!")
-                    && node
-                        .child_by_field_name("argument")
-                        .is_some_and(|argument| self.is_scalar_operator_operand(source, argument))
-            }
+            // zend_is_true does not invoke user code, even for objects.
+            "unary_op_expression" => php_logical_not_operand(node).is_some_and(|argument| {
+                let argument = peel_php_condition_parentheses(argument);
+                self.php_condition_binding(argument).is_some()
+                    || php_scalar_literal_value_kind(source, argument).is_some()
+            }),
             _ => false,
         }
+    }
+
+    /// Strict identity comparisons never dispatch user code. Zend returns on a
+    /// type mismatch, so a scalar literal excludes the two-array recursive
+    /// comparison that can error. It also leaves no competing mutable read:
+    /// Zend reads a variable operand after the call.
+    fn is_closed_strict_literal_comparison(&self, node: Node<'tree>) -> bool {
+        if node.kind() != "binary_expression"
+            || !node
+                .child_by_field_name("operator")
+                .is_some_and(|operator| matches!(operator.kind(), "===" | "!=="))
+        {
+            return false;
+        }
+        let (Some(left), Some(right)) = (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        ) else {
+            return false;
+        };
+        [left, right]
+            .into_iter()
+            .any(|operand| php_is_pure_scalar_literal(self.prepared.source(), operand))
+    }
+
+    /// A scalar binding also excludes the two-array identity comparison.
+    fn is_closed_strict_scalar_binding_comparison(&self, node: Node<'tree>) -> bool {
+        node.kind() == "binary_expression"
+            && node
+                .child_by_field_name("operator")
+                .is_some_and(|op| matches!(op.kind(), "===" | "!=="))
+            && ["left", "right"]
+                .into_iter()
+                .filter_map(|field| node.child_by_field_name(field))
+                .any(|operand| {
+                    self.php_condition_binding(peel_php_condition_parentheses(operand))
+                        .is_some()
+                        && self.local_type_of(operand) == Some(PhpLocalType::Scalar)
+                })
     }
 
     /// Lower a quoted, heredoc or nowdoc string.
@@ -3048,11 +3465,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         operands
             .iter()
             .all(|operand| self.converts_to_string_without_user_code(*operand))
-            && operands
-                .iter()
-                .filter(|operand| !self.is_effect_free_operand(**operand))
-                .count()
-                < 2
+            && self.operands_have_closed_evaluation_order(&operands)
+    }
+
+    fn operands_have_closed_evaluation_order(&self, operands: &[Node<'tree>]) -> bool {
+        operands
+            .iter()
+            .filter(|operand| !self.is_effect_free_operand(**operand))
+            .count()
+            < 2
     }
 
     fn converts_to_string_without_user_code(&self, node: Node<'tree>) -> bool {
@@ -3070,6 +3491,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 !php_variable_name(self.prepared.source(), node).eq_ignore_ascii_case("GLOBALS")
             }
             "string" | "integer" | "float" | "boolean" | "null" | "nowdoc" => true,
+            "unary_op_expression" => php_is_negated_numeric_literal(node),
             "encapsed_string" => runtime_expression_children(node)
                 .iter()
                 .all(|part| matches!(part.kind(), "string_content" | "escape_sequence")),
@@ -3094,20 +3516,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
     }
 
-    fn is_scalar_operator_operand(&self, source: &str, node: Node<'tree>) -> bool {
-        let node = peel_php_condition_parentheses(node);
-        self.php_condition_binding(node).is_some()
-            || php_scalar_literal_value_kind(source, node).is_some_and(|kind| {
-                matches!(
-                    kind,
-                    SemanticValueKind::SignedInteger(_)
-                        | SemanticValueKind::UnsignedInteger(_)
-                        | SemanticValueKind::Boolean(_)
-                        | SemanticValueKind::Null
-                )
-            })
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn short_circuit_expression(
         &mut self,
@@ -3121,7 +3529,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let merge = self.point(builder, node, Vec::new())?;
         if php_short_circuit_operator(node) == Some("??") {
             // `$a ?? $b` is the left operand when it is set and the right one
-            // otherwise; the merge reads both alternatives.
+            // otherwise; the merge reads both alternatives. The operands are
+            // lowered as conditions, which peel parentheses without giving
+            // the wrapper a value, so the merge reads the peeled operand.
             let result = self.expression_value(
                 builder,
                 node,
@@ -3133,6 +3543,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             ]
             .into_iter()
             .map(|operand| {
+                let operand = peel_php_condition_parentheses(operand);
                 self.expression_value(
                     builder,
                     operand,
@@ -3147,14 +3558,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack.push(Work::Condition {
             node,
             entry,
-            when_true: EdgeTarget {
-                point: merge,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-            when_false: EdgeTarget {
-                point: merge,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            when_true: EdgeTarget::conditional_true(merge),
+            when_false: EdgeTarget::conditional_false(merge),
             scope,
         });
         Ok(())
@@ -3205,10 +3610,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.session.add_target_edge(
                 builder,
                 decision,
-                EdgeTarget {
-                    point: chain_destination,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                },
+                EdgeTarget::conditional_false(chain_destination),
             )?;
             self.schedule_nullable_tail(builder, decision, &remaining, boundary, scope, stack)?;
             self.session
@@ -3248,21 +3650,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             return self.session.add_target_edge(
                 builder,
                 decision,
-                EdgeTarget {
-                    point: boundary,
-                    kind: ControlEdgeKind::ConditionalTrue,
-                },
+                EdgeTarget::conditional_true(boundary),
             );
         }
         let first = self.point(builder, remaining[0], Vec::new())?;
-        self.session.add_target_edge(
-            builder,
-            decision,
-            EdgeTarget {
-                point: first,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, decision, EdgeTarget::conditional_true(first))?;
         self.schedule_expressions_from_first(
             builder,
             first,
@@ -3287,6 +3680,26 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let body = node.child_by_field_name("body");
         let alternative = required_field(node, "alternative")?;
         let merge = self.point(builder, node, Vec::new())?;
+        let result = self.expression_value(
+            builder,
+            node,
+            expression_value_kind(self.prepared.source(), node),
+        )?;
+        let operands = [body.unwrap_or(condition), alternative]
+            .into_iter()
+            .map(|operand| {
+                // Condition-position parentheses have no value exit: adding
+                // points changes guard and branch relations for if and while.
+                let operand = peel_php_condition_parentheses(operand);
+                self.expression_value(
+                    builder,
+                    operand,
+                    expression_value_kind(self.prepared.source(), operand),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.session
+            .append_language_defined_value_flows(builder, merge, operands, result)?;
         let alternative_entry = self.point(builder, alternative, Vec::new())?;
         self.session.add_target_edge(builder, merge, next)?;
         stack.push(Work::Expression {
@@ -3312,14 +3725,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack.push(Work::Condition {
             node: condition,
             entry,
-            when_true: EdgeTarget {
-                point: true_target,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-            when_false: EdgeTarget {
-                point: alternative_entry,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            when_true: EdgeTarget::conditional_true(true_target),
+            when_false: EdgeTarget::conditional_false(alternative_entry),
             scope,
         });
         Ok(())
@@ -3335,16 +3742,31 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), PhpLoweringError> {
-        let subject = required_field(node, "condition")?;
+        let condition = required_field(node, "condition")?;
+        // The outer parentheses are part of match syntax, not a value expression.
+        let subject = first_runtime_named_child(condition)
+            .ok_or_else(|| missing_field(condition, "value"))?;
         let body = required_field(node, "body")?;
         let arms = named_children_without_comments(body);
         let merge = self.point(builder, node, Vec::new())?;
         self.session.add_target_edge(builder, merge, next)?;
 
+        let result = self.expression_value(
+            builder,
+            node,
+            expression_value_kind(self.prepared.source(), node),
+        )?;
+        let mut values = Vec::new();
         let mut conditional_candidates = Vec::new();
         let mut default_entry = None;
         for arm in arms {
-            let result = required_field(arm, "return_expression")?;
+            let arm_value = required_field(arm, "return_expression")?;
+            values.push(self.expression_value(
+                builder,
+                arm_value,
+                expression_value_kind(self.prepared.source(), arm_value),
+            )?);
+            let result = arm_value;
             let result_entry = self.point(builder, result, Vec::new())?;
             stack.push(Work::Expression {
                 node: result,
@@ -3364,6 +3786,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 _ => {}
             }
         }
+
+        self.session
+            .append_language_defined_value_flows(builder, merge, values, result)?;
 
         let unmatched = if let Some(default_entry) = default_entry {
             EdgeTarget::normal(default_entry)
@@ -3393,10 +3818,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 None,
                 stack,
             )?;
-            EdgeTarget {
-                point: unmatched,
-                kind: ControlEdgeKind::Exceptional,
-            }
+            EdgeTarget::exceptional(unmatched)
         };
 
         let mut no_match = unmatched;
@@ -3414,10 +3836,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.session.add_target_edge(
                 builder,
                 comparison,
-                EdgeTarget {
-                    point: no_match.point,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                },
+                EdgeTarget::conditional_false(no_match.point),
             )?;
             stack.push(Work::Expression {
                 node: predicate,
@@ -3599,9 +4018,28 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let normal = self.point(builder, node, Vec::new())?;
         let exceptional = self.point(builder, node, Vec::new())?;
         let callable_anchor = php_callable_anchor(node).unwrap_or(node);
-        let callee =
+        // Only a syntactically inline callable has an unambiguous target here.
+        // Local variables require a separate reaching-definition proof.
+        let mut inline = callable_anchor;
+        while inline.kind() == "parenthesized_expression" {
+            let Some(inner) = first_runtime_named_child(inline) else {
+                break;
+            };
+            inline = inner;
+        }
+        let inline_target = (node.kind() == "function_call_expression"
+            && matches!(inline.kind(), "anonymous_function" | "arrow_function")
+            && !php_closure_captures_by_reference(inline))
+        .then(|| self.procedure_targets.get(&inline.id()).copied())
+        .flatten()
+        // Calling a generator only creates it; its body runs when iterated.
+        .filter(|spec| !spec.properties.is_generator);
+        let callee = if inline_target.is_some() {
+            self.expression_value(builder, inline, SemanticValueKind::Callable)?
+        } else {
             self.session
-                .add_node_value(builder, callable_anchor, SemanticValueKind::Callable)?;
+                .add_node_value(builder, callable_anchor, SemanticValueKind::Callable)?
+        };
         let result = self.expression_value(builder, node, SemanticValueKind::Temporary)?;
         let thrown =
             self.session
@@ -3629,7 +4067,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             "object_creation_expression" => CallableReferenceKind::Constructor,
             _ => CallableReferenceKind::Function,
         };
-        let resolution = CallableTargetResolution::Unknown;
+        let resolution = inline_target
+            .map(|target| CallableTargetResolution::Proven(CallableTarget::Local(target.id)))
+            .unwrap_or(CallableTargetResolution::Unknown);
         self.callable_reference(
             builder,
             invoke,
@@ -3671,7 +4111,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         })?;
                     SemanticCallArgument::keyword(value, name)
                 }
-                PhpCallArgumentShape::ByReferenceOrSpread => {
+                PhpCallArgumentShape::Spread => {
+                    incomplete_argument_mapping = true;
+                    SemanticCallArgument {
+                        value,
+                        expansion: CallArgumentExpansion::Spread(
+                            ArgumentDomain::PositionalOrKeyword,
+                        ),
+                        keyword: None,
+                    }
+                }
+                PhpCallArgumentShape::Reference | PhpCallArgumentShape::Placeholder => {
                     incomplete_argument_mapping = true;
                     SemanticCallArgument::unclassified(value)
                 }
@@ -3710,14 +4160,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
         self.session
             .add_target_edge(builder, invoke, EdgeTarget::normal(normal))?;
-        self.session.add_target_edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
         self.session.add_target_edge(builder, normal, next)?;
         self.abrupt(
             builder,
@@ -3775,29 +4219,20 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.session.add_target_edge(
                 builder,
                 decision,
-                EdgeTarget {
-                    point: chain_destination,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                },
+                EdgeTarget::conditional_false(chain_destination),
             )?;
             if remaining.is_empty() {
                 self.session.add_target_edge(
                     builder,
                     decision,
-                    EdgeTarget {
-                        point: invoke,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
+                    EdgeTarget::conditional_true(invoke),
                 )?;
             } else {
                 let first = self.point(builder, remaining[0], Vec::new())?;
                 self.session.add_target_edge(
                     builder,
                     decision,
-                    EdgeTarget {
-                        point: first,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
+                    EdgeTarget::conditional_true(first),
                 )?;
                 self.schedule_expressions_from_first(
                     builder,
@@ -3849,7 +4284,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), PhpLoweringError> {
         let boundary = self.point(builder, node, Vec::new())?;
-        let result = self.value(builder, boundary, SemanticValueKind::Callable)?;
+        let result = self.expression_value(builder, node, SemanticValueKind::Callable)?;
         let receiver = matches!(
             node.kind(),
             "member_call_expression" | "nullsafe_member_call_expression"
@@ -3898,10 +4333,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.session.add_target_edge(
                 builder,
                 decision,
-                EdgeTarget {
-                    point: chain_destination,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                },
+                EdgeTarget::conditional_false(chain_destination),
             )?;
             self.schedule_nullable_tail(builder, decision, &remaining, boundary, scope, stack)?;
             self.session
@@ -3940,31 +4372,71 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         entry: ProgramPointId,
         next: EdgeTarget,
     ) -> Result<(), PhpLoweringError> {
-        let result = self.value(builder, entry, SemanticValueKind::Callable)?;
+        let result = self.expression_value(builder, node, SemanticValueKind::Callable)?;
         let metadata = self.metadata(entry)?;
+        let target = self.procedure_targets.get(&node.id()).copied();
+        let environment = if target.is_some_and(|target| !target.captures.is_empty()) {
+            Some(self.session.add_allocation(
+                builder,
+                entry,
+                result,
+                AllocationKind::ClosureEnvironment,
+            )?)
+        } else {
+            None
+        };
         self.append_effect(
             builder,
             entry,
             SemanticEffect::CallableCreation {
                 result,
-                callable: CallableValue::unknown_target(
-                    if node.kind() == "arrow_function" {
+                callable: CallableValue {
+                    kind: if node.kind() == "arrow_function" {
                         CallableReferenceKind::Lambda
                     } else {
                         CallableReferenceKind::Function
                     },
-                    metadata.evidence,
-                ),
+                    targets: target
+                        .map(|target| {
+                            CallableTargetResolution::Proven(CallableTarget::Local(target.id))
+                        })
+                        .unwrap_or(CallableTargetResolution::Unknown),
+                    target_evidence: metadata.evidence,
+                    bound_receiver: None,
+                    environment,
+                },
             },
         )?;
-        self.session.record_gap(
-            builder,
-            entry,
-            SemanticGapSubject::Value(result),
-            SemanticCapability::CallableReferences,
-            SemanticGapKind::Unknown,
-            "closure body target and capture environment require location-first refinement",
-        )?;
+        if let (Some(target), Some(environment)) = (target, environment) {
+            for (index, (name, _)) in target.captures.iter().enumerate() {
+                let (source, _) = self.binding_value(name).ok_or_else(|| {
+                    PhpLoweringError::Invalid(format!(
+                        "PHP captured binding {name} is absent in parent"
+                    ))
+                })?;
+                let destination = lexical_capture_destination(false, index, "php")?;
+                self.session.add_capture(
+                    builder,
+                    entry,
+                    result,
+                    target.id,
+                    environment,
+                    CaptureSource::Value(source),
+                    destination,
+                    CaptureMode::Value,
+                )?;
+            }
+        }
+        if target.is_none_or(|target| target.incomplete_captures) {
+            self.session.record_gap(
+                builder,
+                entry,
+                SemanticGapSubject::Value(result),
+                SemanticCapability::CallableReferences,
+                SemanticGapKind::Unknown,
+                "closure body target and capture environment require location-first refinement",
+            )?;
+        }
         if php_closure_captures_by_reference(node) {
             self.session.record_gap(
                 builder,
@@ -4174,7 +4646,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let elements = self.session.add_value_with_metadata(
             builder,
             metadata,
-            SemanticValueKind::Temporary,
+            SemanticValueKind::LanguageDefined("php.array_value".into()),
         )?;
         let mut next_key = Some(0_i64);
         for element in &children {
@@ -4613,7 +5085,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     exceptional_target: dead_exceptional,
                     control_target: dead_normal,
                 },
-            );
+            )?;
             self.controls.insert(dead_scope, Box::default());
             Some((dead_start, dead_normal, dead_scope))
         } else {
@@ -4740,7 +5212,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         break_target: EdgeTarget,
         continue_target: ProgramPointId,
         continue_edge_kind: ControlEdgeKind,
-    ) -> ScopeFrameId {
+    ) -> Result<ScopeFrameId, PhpLoweringError> {
         let label = self.next_control_label();
         let scope = builder.push_scope(
             Some(parent),
@@ -4751,7 +5223,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target,
                 continue_edge_kind,
             },
-        );
+        )?;
         self.extend_controls(
             parent,
             scope,
@@ -4760,7 +5232,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 kind: PhpControlKind::Loop,
             },
         );
-        scope
+        Ok(scope)
     }
 
     fn push_switch_scope(
@@ -4768,7 +5240,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         builder: &mut ProcedureCfgBuilder,
         parent: ScopeFrameId,
         break_target: EdgeTarget,
-    ) -> ScopeFrameId {
+    ) -> Result<ScopeFrameId, PhpLoweringError> {
         let label = self.next_control_label();
         let scope = builder.push_scope(
             Some(parent),
@@ -4778,7 +5250,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 break_target: break_target.point,
                 break_edge_kind: break_target.kind,
             },
-        );
+        )?;
         self.extend_controls(
             parent,
             scope,
@@ -4787,7 +5259,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 kind: PhpControlKind::Switch,
             },
         );
-        scope
+        Ok(scope)
     }
 
     fn next_control_label(&mut self) -> Box<str> {
@@ -4831,7 +5303,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         label: Option<&str>,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), PhpLoweringError> {
-        let Some(route) = builder.resolve_completion(scope, &CompletionRequest::new(kind, label))
+        let Some(route) =
+            builder.resolve_completion(scope, &CompletionRequest::new(kind, label))?
         else {
             if matches!(kind, CompletionKind::Break | CompletionKind::Continue) {
                 return self.session.add_unmatched_completion_gap(
@@ -4958,6 +5431,42 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     }
 }
 
+/// These results contain no operand data, even when evaluation invokes user code.
+fn php_operator_result_is_data_free(source: &str, node: Node<'_>) -> bool {
+    match node.kind() {
+        "binary_expression" => node
+            .child_by_field_name("operator")
+            .is_some_and(|operator| {
+                matches!(
+                    operator.kind(),
+                    "==" | "!="
+                        | "<>"
+                        | "==="
+                        | "!=="
+                        | "<"
+                        | "<="
+                        | ">"
+                        | ">="
+                        | "<=>"
+                        | "instanceof"
+                        | "xor"
+                        | "and"
+                        | "or"
+                        | "&&"
+                        | "||"
+                )
+            }),
+        "unary_op_expression" => php_logical_not_operand(node).is_some(),
+        "cast_expression" => node
+            .child_by_field_name("type")
+            .and_then(|ty| nonempty_node_text(source, ty))
+            .is_some_and(|ty| {
+                ty.eq_ignore_ascii_case("bool") || ty.eq_ignore_ascii_case("boolean")
+            }),
+        _ => false,
+    }
+}
+
 fn php_short_circuit_operator(node: Node<'_>) -> Option<&'static str> {
     let operator = node.child_by_field_name("operator")?;
     match operator.kind() {
@@ -4968,6 +5477,40 @@ fn php_short_circuit_operator(node: Node<'_>) -> Option<&'static str> {
         "??" => Some("??"),
         _ => None,
     }
+}
+
+// Inspect only values forwarded into the enclosing expression, never tests or
+// match subjects. Boolean short-circuit expressions still lack result joins.
+fn php_contains_opaque_boolean_join(node: Node<'_>) -> Result<bool, PhpLoweringError> {
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        let node = peel_php_condition_parentheses(node);
+        match node.kind() {
+            "conditional_expression" => {
+                pending.push(
+                    node.child_by_field_name("body")
+                        .unwrap_or(required_field(node, "condition")?),
+                );
+                pending.push(required_field(node, "alternative")?);
+            }
+            "binary_expression" => match php_short_circuit_operator(node) {
+                Some("&&" | "and" | "||" | "or") => return Ok(true),
+                Some("??") => {
+                    pending.push(required_field(node, "left")?);
+                    pending.push(required_field(node, "right")?);
+                }
+                _ => {}
+            },
+            "match_expression" => {
+                let body = required_field(node, "body")?;
+                for arm in named_children_without_comments(body) {
+                    pending.push(required_field(arm, "return_expression")?);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 /// The operand of a logical negation, or `None` when the node is any other
@@ -5002,7 +5545,10 @@ fn php_boolean_literal_value(source: &str, node: Node<'_>) -> Option<bool> {
 }
 
 fn peel_php_condition_parentheses(mut node: Node<'_>) -> Node<'_> {
-    while node.kind() == "parenthesized_expression" {
+    while matches!(
+        node.kind(),
+        "parenthesized_expression" | "error_suppression_expression"
+    ) {
         let Some(inner) = first_runtime_named_child(node) else {
             break;
         };
@@ -5020,7 +5566,9 @@ fn php_scalar_literal_value_kind(source: &str, mut node: Node<'_>) -> Option<Sem
     let mut negative = false;
     loop {
         match node.kind() {
-            "parenthesized_expression" => node = first_runtime_named_child(node)?,
+            "parenthesized_expression" | "error_suppression_expression" => {
+                node = first_runtime_named_child(node)?;
+            }
             "unary_op_expression"
                 if node
                     .child_by_field_name("operator")
@@ -5051,6 +5599,42 @@ fn php_scalar_literal_value_kind(source: &str, mut node: Node<'_>) -> Option<Sem
     }
 }
 
+/// Negating a numeric literal cannot dispatch user code or throw.
+fn php_is_negated_numeric_literal(node: Node<'_>) -> bool {
+    node.kind() == "unary_op_expression"
+        && node
+            .child_by_field_name("operator")
+            .is_some_and(|operator| operator.kind() == "-")
+        && node
+            .child_by_field_name("argument")
+            .is_some_and(|argument| {
+                matches!(
+                    peel_php_condition_parentheses(argument).kind(),
+                    "integer" | "float"
+                )
+            })
+}
+
+/// Recognize scalar literal syntax without changing the exact value facts
+/// exposed by `php_scalar_literal_value_kind` to the scalar solver.
+fn php_is_pure_scalar_literal(source: &str, node: Node<'_>) -> bool {
+    let node = peel_php_condition_parentheses(node);
+    if node.kind() == "unary_op_expression" {
+        return php_is_negated_numeric_literal(node);
+    }
+    if php_scalar_literal_value_kind(source, node).is_some() {
+        return true;
+    }
+    match node.kind() {
+        // An integer outside the platform range is still a scalar in PHP.
+        "integer" | "float" | "string" => true,
+        "encapsed_string" => named_children(node)
+            .iter()
+            .all(|part| matches!(part.kind(), "string_content" | "escape_sequence")),
+        _ => false,
+    }
+}
+
 /// The constant value of a condition, when its parenthesis and `!` wrappers
 /// bottom out in a boolean literal.
 ///
@@ -5063,7 +5647,9 @@ fn php_folded_boolean_constant(source: &str, node: Node<'_>) -> Option<bool> {
     let mut negated = false;
     loop {
         match cursor.kind() {
-            "parenthesized_expression" => cursor = first_runtime_named_child(cursor)?,
+            "parenthesized_expression" | "error_suppression_expression" => {
+                cursor = first_runtime_named_child(cursor)?;
+            }
             "unary_op_expression" => {
                 cursor = php_logical_not_operand(cursor)?;
                 negated = !negated;
@@ -5115,9 +5701,10 @@ fn declaration_initializers(node: Node<'_>) -> Vec<Node<'_>> {
     initializers
 }
 
-fn is_first_class_callable(node: Node<'_>) -> bool {
+pub(crate) fn is_first_class_callable(node: Node<'_>) -> bool {
     call_arguments_node(node).is_some_and(|arguments| {
-        let arguments = named_children(arguments);
+        // `f(/* c */ ...)` is still first-class.
+        let arguments = named_children_without_comments(arguments);
         matches!(arguments.as_slice(), [argument] if argument.kind() == "variadic_placeholder")
     })
 }
@@ -5152,39 +5739,6 @@ fn call_arguments_node(node: Node<'_>) -> Option<Node<'_>> {
     child_by_field_or_named_child_of_kinds(node, "arguments", &["arguments"])
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PhpCallArgumentShape {
-    Positional,
-    Named,
-    ByReferenceOrSpread,
-}
-
-fn php_call_argument_value(argument: Node<'_>) -> Option<Node<'_>> {
-    argument
-        .child_by_field_name("value")
-        .or_else(|| first_runtime_named_child(argument))
-        .or_else(|| {
-            (!matches!(
-                argument.kind(),
-                "argument" | "named_argument" | "variadic_unpacking"
-            ))
-            .then_some(argument)
-        })
-}
-
-fn php_call_argument_shape(argument: Node<'_>) -> PhpCallArgumentShape {
-    if argument.kind() == "named_argument" || argument.child_by_field_name("name").is_some() {
-        PhpCallArgumentShape::Named
-    } else if argument.kind() == "variadic_unpacking"
-        || has_direct_token(argument, "&")
-        || has_direct_named_child(argument, "reference_modifier")
-    {
-        PhpCallArgumentShape::ByReferenceOrSpread
-    } else {
-        PhpCallArgumentShape::Positional
-    }
-}
-
 fn php_callable_anchor(node: Node<'_>) -> Option<Node<'_>> {
     match node.kind() {
         "function_call_expression" => node.child_by_field_name("function"),
@@ -5208,7 +5762,7 @@ fn php_symbol_table_function(source: &str, node: Node<'_>) -> bool {
     };
     matches!(
         name.rsplit('\\').next(),
-        Some(name) if name.eq_ignore_ascii_case("extract") || name.eq_ignore_ascii_case("compact")
+        Some(name) if name.eq_ignore_ascii_case("extract") || name.eq_ignore_ascii_case("compact") || name.eq_ignore_ascii_case("get_defined_vars")
     )
 }
 
@@ -5637,6 +6191,73 @@ fn php_unqualified_class_name<'source>(
     nonempty_node_text(source, node)
 }
 
+/// Whether the handlers of the dispatcher `dispatcher` catch every exception,
+/// for the guarded-path analysis.
+///
+/// PHP's exception root is the `Throwable` interface, so a catch clause with a
+/// globally qualified `\Throwable` catches every exception, including an
+/// `Error`. Class names are case-insensitive, so `\throwable` and `\THROWABLE`
+/// name the same interface. The unqualified spelling is resolved against the
+/// current namespace and imports, so it is not proof of the global interface
+/// and stays non-exhaustive here. A union that includes `\Throwable` is
+/// exhaustive.
+pub(crate) fn dispatcher_handlers_are_exhaustive(
+    _analyzer: &dyn IAnalyzer,
+    _file: &ProjectFile,
+    syntax: &PreparedSyntaxTree,
+    semantics: &ProcedureSemantics,
+    dispatcher: ProgramPointId,
+) -> bool {
+    let Some(statement) = exact_dispatcher_node(semantics, syntax, dispatcher) else {
+        return false;
+    };
+    if statement.kind() != "try_statement" || statement.has_error() {
+        return false;
+    }
+    named_children(statement)
+        .into_iter()
+        .filter(|child| child.kind() == "catch_clause")
+        .any(|clause| php_catch_clause_catches_everything(clause, syntax.source()))
+}
+
+fn php_catch_clause_catches_everything(clause: Node<'_>, source: &str) -> bool {
+    let Some(type_list) = clause.child_by_field_name("type") else {
+        return false;
+    };
+    named_children(type_list)
+        .into_iter()
+        .any(|entry| php_type_names_global_throwable(entry, source))
+}
+
+fn php_type_names_global_throwable(node: Node<'_>, source: &str) -> bool {
+    match node.kind() {
+        "named_type" => named_children(node)
+            .into_iter()
+            .any(|inner| php_type_names_global_throwable(inner, source)),
+        "qualified_name" => {
+            let mut has_root = false;
+            let mut names_namespace = false;
+            let mut terminal = None;
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                match child.kind() {
+                    "\\" => has_root = true,
+                    "namespace_name" => names_namespace = true,
+                    "name" => terminal = Some(child),
+                    _ => {}
+                }
+            }
+            has_root
+                && !names_namespace
+                && terminal.is_some_and(|name| {
+                    node_text(source, name)
+                        .is_some_and(|name| name.eq_ignore_ascii_case("Throwable"))
+                })
+        }
+        _ => false,
+    }
+}
+
 /// The class a `type` node names, when it names exactly one class this file
 /// can be sure of.
 ///
@@ -5685,8 +6306,9 @@ fn php_parameter_local_type(source: &str, type_node: Node<'_>) -> Option<PhpLoca
                 let name = nonempty_node_text(source, current)?.to_ascii_lowercase();
                 return match name.as_str() {
                     "array" if !nullable => Some(PhpLocalType::Array),
-                    "array" | "int" | "float" | "string" | "bool" | "false" | "true" | "null" => {
-                        Some(PhpLocalType::Plain)
+                    "array" => Some(PhpLocalType::Plain),
+                    "int" | "float" | "string" | "bool" | "false" | "true" | "null" => {
+                        Some(PhpLocalType::Scalar)
                     }
                     _ => None,
                 };
@@ -6266,6 +6888,8 @@ enum PhpLocalType {
     /// them. Converting it to a string runs no `__toString`, but an element
     /// read on it may still be a string offset, so it is not an `Array`.
     Plain,
+    /// A scalar value, excluding arrays and objects.
+    Scalar,
 }
 
 impl PhpLocalType {
@@ -6273,7 +6897,7 @@ impl PhpLocalType {
     /// converts to `"Array"` with a warning, like the missing-element read the
     /// adapter already treats as a warning rather than an abort.
     fn converts_to_string_without_user_code(&self) -> bool {
-        matches!(self, Self::Array | Self::Plain)
+        matches!(self, Self::Array | Self::Plain | Self::Scalar)
     }
 }
 
@@ -6319,7 +6943,9 @@ fn php_local_types(
     let source = prepared.source();
     let mut types: HashMap<Box<str>, PhpLocalType> = HashMap::default();
     let mut conflicting: Vec<Box<str>> = Vec::new();
+    let mut dependencies: Vec<(Box<str>, Box<str>, PhpLocalType)> = Vec::new();
 
+    let mut parameter_names = Vec::new();
     for parameter in callable
         .child_by_field_name("parameters")
         .map(named_children)
@@ -6327,22 +6953,45 @@ fn php_local_types(
     {
         if !matches!(
             parameter.kind(),
-            "simple_parameter" | "property_promotion_parameter"
+            "simple_parameter" | "property_promotion_parameter" | "variadic_parameter"
         ) {
             continue;
         }
-        let (Some(name), Some(declared)) = (
-            parameter.child_by_field_name("name"),
-            parameter
-                .child_by_field_name("type")
-                .and_then(|type_node| php_parameter_local_type(source, type_node)),
-        ) else {
+        let Some(mut name_node) = parameter.child_by_field_name("name") else {
             continue;
         };
-        let name = php_variable_name(source, name);
-        if !name.is_empty() {
-            types.insert(name.into(), declared);
+        let by_reference =
+            name_node.kind() == "by_ref" || has_direct_named_child(parameter, "reference_modifier");
+        if name_node.kind() == "by_ref" {
+            let Some(inner) = first_named_child(name_node) else {
+                continue;
+            };
+            name_node = inner;
         }
+        let name = php_variable_name(source, name_node);
+        if name.is_empty() {
+            continue;
+        }
+        parameter_names.push(Box::<str>::from(name));
+        let declared = (!by_reference && parameter.kind() != "variadic_parameter")
+            .then(|| {
+                parameter
+                    .child_by_field_name("type")
+                    .and_then(|type_node| php_parameter_local_type(source, type_node))
+            })
+            .flatten();
+        if let Some(declared) = declared {
+            types.insert(name.into(), declared);
+        } else {
+            conflicting.push(name.into());
+        }
+    }
+    if callable.kind() == "anonymous_function"
+        && let Some(use_clause) = named_children(callable)
+            .into_iter()
+            .find(|child| child.kind() == "anonymous_function_use_clause")
+    {
+        php_conflict_binding_variables(source, use_clause, &mut conflicting);
     }
     for name in PHP_REQUEST_SUPERGLOBALS {
         types.insert(name.into(), PhpLocalType::Array);
@@ -6357,6 +7006,14 @@ fn php_local_types(
         }
         match inferred {
             Some(inferred) if types.get(name) == Some(&inferred) => {}
+            Some(PhpLocalType::Scalar | PhpLocalType::Plain)
+                if matches!(
+                    types.get(name),
+                    Some(PhpLocalType::Scalar | PhpLocalType::Plain)
+                ) =>
+            {
+                types.insert(name.into(), PhpLocalType::Plain);
+            }
             Some(inferred) if !types.contains_key(name) => {
                 types.insert(name.into(), inferred);
             }
@@ -6369,17 +7026,52 @@ fn php_local_types(
 
     let mut stack = vec![body];
     let mut ordered = Vec::new();
+    let mut unknown_symbol_table = false;
     while let Some(node) = stack.pop() {
-        if node.id() != body.id() && is_callable_kind(node.kind()) {
+        if is_callable_kind(node.kind()) {
+            // A nested closure can mutate the outer variable through a use-by-reference capture.
+            if node.kind() == "anonymous_function"
+                && let Some(use_clause) = named_children(node)
+                    .into_iter()
+                    .find(|child| child.kind() == "anonymous_function_use_clause")
+            {
+                for capture in named_children(use_clause) {
+                    if capture.kind() == "by_ref" {
+                        php_conflict_binding_variables(source, capture, &mut conflicting);
+                    }
+                }
+            }
             continue;
+        }
+        if node.kind() == "dynamic_variable_name" || php_symbol_table_function(source, node) {
+            unknown_symbol_table = true;
+        }
+        if callable.kind() == "arrow_function" && node.kind() == "variable_name" {
+            let name = php_variable_name(source, node);
+            if !name.is_empty()
+                && name != "this"
+                && !PHP_REQUEST_SUPERGLOBALS.contains(&name)
+                && !parameter_names
+                    .iter()
+                    .any(|parameter| parameter.as_ref() == name)
+            {
+                conflicting.push(name.into());
+            }
         }
         ordered.push(node);
         stack.extend(named_children(node));
     }
+    if unknown_symbol_table && !is_callable_kind(callable.kind()) {
+        return HashMap::default();
+    }
     ordered.sort_by_key(|node| (node.start_byte(), node.end_byte()));
     for node in ordered {
         match node.kind() {
-            "assignment_expression" | "reference_assignment_expression" => {
+            "reference_assignment_expression" => {
+                // Both names can be rebound through the resulting alias.
+                php_conflict_binding_variables(source, node, &mut conflicting);
+            }
+            "assignment_expression" => {
                 let (Some(left), Some(right)) = (
                     node.child_by_field_name("left"),
                     node.child_by_field_name("right"),
@@ -6399,10 +7091,29 @@ fn php_local_types(
                     continue;
                 }
                 if left.kind() != "variable_name" {
+                    if matches!(left.kind(), "list_literal" | "array_creation_expression") {
+                        php_conflict_binding_variables(source, left, &mut conflicting);
+                    }
+                    continue;
+                }
+                let name = php_variable_name(source, left);
+                if PHP_REQUEST_SUPERGLOBALS.contains(&name) {
+                    // A replacement array may contain arbitrary objects.
+                    types.remove(name);
+                    conflicting.push(name.into());
                     continue;
                 }
                 let inferred =
                     php_expression_local_type(source, inventory, &types, enclosing_class, right, 0);
+                if inferred.is_some() {
+                    record_php_local_type_dependency(
+                        &mut dependencies,
+                        &types,
+                        source,
+                        php_variable_name(source, left),
+                        right,
+                    );
+                }
                 bind(
                     &mut types,
                     &mut conflicting,
@@ -6411,50 +7122,125 @@ fn php_local_types(
                 );
             }
             "augmented_assignment_expression" => {
-                // `.=` leaves a string behind whatever the target held; any
-                // other compound operator keeps what the sweep knew before.
                 let (Some(left), Some(operator)) = (
                     node.child_by_field_name("left"),
                     node.child_by_field_name("operator"),
                 ) else {
                     continue;
                 };
-                if left.kind() == "variable_name" && operator.kind() == ".=" {
+                if left.kind() != "variable_name" {
+                    continue;
+                }
+                let name = php_variable_name(source, left);
+                if operator.kind() == ".=" {
                     bind(
                         &mut types,
                         &mut conflicting,
-                        php_variable_name(source, left),
-                        Some(PhpLocalType::Plain),
+                        name,
+                        Some(PhpLocalType::Scalar),
                     );
+                } else if operator.kind() == "??=" {
+                    // The result is either the old value or the right operand.
+                    let inferred = node.child_by_field_name("right").and_then(|right| {
+                        php_expression_local_type(
+                            source,
+                            inventory,
+                            &types,
+                            enclosing_class,
+                            right,
+                            0,
+                        )
+                    });
+                    if types.contains_key(name) {
+                        if inferred.is_some()
+                            && let Some(right) = node.child_by_field_name("right")
+                        {
+                            record_php_local_type_dependency(
+                                &mut dependencies,
+                                &types,
+                                source,
+                                name,
+                                right,
+                            );
+                        }
+                        bind(&mut types, &mut conflicting, name, inferred);
+                    } else {
+                        conflicting.push(name.into());
+                    }
+                } else {
+                    let right = node.child_by_field_name("right");
+                    let rhs_type = right.and_then(|right| {
+                        php_expression_local_type(
+                            source,
+                            inventory,
+                            &types,
+                            enclosing_class,
+                            right,
+                            0,
+                        )
+                    });
+                    // Scalar arithmetic stays scalar, and array union of two
+                    // arrays stays an array. Any other operand pair can reach
+                    // an extension operator handler that returns an object.
+                    let keeps_type = match (types.get(name), &rhs_type) {
+                        (Some(PhpLocalType::Scalar), Some(PhpLocalType::Scalar)) => true,
+                        (Some(PhpLocalType::Array), Some(PhpLocalType::Array)) => {
+                            operator.kind() == "+="
+                        }
+                        _ => false,
+                    };
+                    if keeps_type {
+                        record_php_local_type_dependency(
+                            &mut dependencies,
+                            &types,
+                            source,
+                            name,
+                            right.expect("typed RHS exists"),
+                        );
+                    } else if rhs_type != Some(PhpLocalType::Scalar) {
+                        types.remove(name);
+                        conflicting.push(name.into());
+                    }
                 }
             }
             "catch_clause" => {
-                let (Some(name), Some(class)) = (
-                    node.child_by_field_name("name"),
-                    node.child_by_field_name("type")
-                        .and_then(|type_node| php_declared_class(source, type_node)),
-                ) else {
-                    continue;
-                };
-                bind(
-                    &mut types,
-                    &mut conflicting,
-                    php_variable_name(source, name),
-                    Some(PhpLocalType::Class(class)),
-                );
-            }
-            "foreach_statement" => {
-                // A loop variable takes whatever the iterated collection
-                // yields, which this pass does not model. The collection
-                // itself is read, not bound, and keeps what it held.
-                for target in php_foreach_targets(node).0 {
+                if let Some(name) = node.child_by_field_name("name") {
+                    let inferred = node
+                        .child_by_field_name("type")
+                        .and_then(|type_node| php_declared_class(source, type_node))
+                        .map(PhpLocalType::Class);
                     bind(
                         &mut types,
                         &mut conflicting,
-                        php_variable_name(source, target),
-                        None,
+                        php_variable_name(source, name),
+                        inferred,
                     );
                 }
+            }
+            "foreach_statement" => {
+                // The first non-body child is the collection; the rest are targets.
+                let body = node.child_by_field_name("body");
+                let children = named_children(node)
+                    .into_iter()
+                    .filter(|child| body.is_none_or(|body| child.id() != body.id()))
+                    .collect::<Vec<_>>();
+                let mut has_reference = false;
+                for target in children.iter().skip(1) {
+                    php_conflict_binding_variables(source, *target, &mut conflicting);
+                    let mut pending = vec![*target];
+                    while let Some(part) = pending.pop() {
+                        has_reference |= part.kind() == "by_ref";
+                        pending.extend(named_children(part));
+                    }
+                }
+                // An element alias can modify the iterated array, including
+                // the strings-and-arrays invariant of a request superglobal.
+                if has_reference && let Some(collection) = children.first() {
+                    php_conflict_binding_variables(source, *collection, &mut conflicting);
+                }
+            }
+            "global_declaration" | "static_variable_declaration" | "unset_statement" | "by_ref" => {
+                php_conflict_binding_variables(source, node, &mut conflicting);
             }
             _ => {}
         }
@@ -6462,7 +7248,86 @@ fn php_local_types(
     for name in conflicting {
         types.remove(&name);
     }
+    if unknown_symbol_table {
+        // Function-local dynamic lookup and extract/compact cannot name
+        // superglobals; preserve only their still-valid global facts.
+        types.retain(|name, _| PHP_REQUEST_SUPERGLOBALS.contains(&name.as_ref()));
+    }
+    // A source may conflict later in a loop, or weaken from Scalar to Plain.
+    // Once a dependent is removed, all facts derived from it are invalid too.
+    let mut dependents: HashMap<Box<str>, Vec<Box<str>>> = HashMap::default();
+    let mut pending = Vec::new();
+    for (target, dependency, observed) in dependencies {
+        if types.get(&dependency) != Some(&observed) {
+            pending.push(target.clone());
+        }
+        dependents.entry(dependency).or_default().push(target);
+    }
+    while let Some(target) = pending.pop() {
+        if types.remove(&target).is_some()
+            && let Some(next) = dependents.get(&target)
+        {
+            pending.extend(next.iter().cloned());
+        }
+    }
     types
+}
+
+/// Conservatively invalidate local names mentioned in a binding target.
+fn php_conflict_binding_variables(source: &str, node: Node<'_>, conflicting: &mut Vec<Box<str>>) {
+    let mut pending = vec![node];
+    while let Some(current) = pending.pop() {
+        if current.kind() == "variable_name" {
+            let name = php_variable_name(source, current);
+            if !name.is_empty() && name != "this" {
+                conflicting.push(name.into());
+            }
+        } else {
+            pending.extend(named_children(current));
+        }
+    }
+}
+
+/// Record the local fact that php_expression_local_type reads, if any.
+fn record_php_local_type_dependency(
+    dependencies: &mut Vec<(Box<str>, Box<str>, PhpLocalType)>,
+    types: &HashMap<Box<str>, PhpLocalType>,
+    source: &str,
+    target: &str,
+    mut node: Node<'_>,
+) {
+    loop {
+        node = match node.kind() {
+            "variable_name" => {
+                let name = php_variable_name(source, node);
+                if let Some(local_type) = types.get(name) {
+                    dependencies.push((target.into(), name.into(), local_type.clone()));
+                }
+                return;
+            }
+            "subscript_expression" => match php_subscript_base_variable(node) {
+                Some(base) => base,
+                None => return,
+            },
+            "parenthesized_expression" | "error_suppression_expression" => {
+                match first_runtime_named_child(node) {
+                    Some(inner) => inner,
+                    None => return,
+                }
+            }
+            "clone_expression" => match clone_object_operand(node, source) {
+                Some(inner) => inner,
+                None => return,
+            },
+            "member_access_expression" | "nullsafe_member_access_expression" => {
+                match node.child_by_field_name("object") {
+                    Some(object) => object,
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+    }
 }
 
 /// The local type an expression produces, when its syntax states one.
@@ -6482,13 +7347,13 @@ fn php_expression_local_type(
     match node.kind() {
         "array_creation_expression" => Some(PhpLocalType::Array),
         "string" | "encapsed_string" | "heredoc" | "nowdoc" | "integer" | "float" | "boolean"
-        | "null" => Some(PhpLocalType::Plain),
+        | "null" => Some(PhpLocalType::Scalar),
         "binary_expression"
             if node
                 .child_by_field_name("operator")
                 .is_some_and(|operator| operator.kind() == ".") =>
         {
-            Some(PhpLocalType::Plain)
+            Some(PhpLocalType::Scalar)
         }
         // An element of request input is a string or a nested array, as long
         // as this procedure left the superglobal itself alone.
@@ -6509,7 +7374,7 @@ fn php_expression_local_type(
             })
             .and_then(|child| php_unqualified_class_name(source, child))
             .map(|name| PhpLocalType::Class(name.into())),
-        "parenthesized_expression" | "clone_expression" => {
+        "parenthesized_expression" | "error_suppression_expression" | "clone_expression" => {
             let inner = if node.kind() == "clone_expression" {
                 clone_object_operand(node, source)
             } else {
@@ -6553,14 +7418,79 @@ fn php_expression_local_type(
     }
 }
 
+fn php_magic_constant_expression(source: &str, node: Node<'_>) -> bool {
+    if node.kind() != "name"
+        || !node_text(source, node)
+            .is_some_and(|name| brokk_bifrost_php::php_magic_constant(name).is_some())
+    {
+        return false;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let kind = parent.kind();
+    if matches!(
+        kind,
+        "qualified_name"
+            | "relative_name"
+            | "namespace_name"
+            | "named_type"
+            | "const_element"
+            | "goto_statement"
+            | "named_label_statement"
+    ) {
+        return false;
+    }
+    let is_field = |field| {
+        parent
+            .child_by_field_name(field)
+            .is_some_and(|child| child.id() == node.id())
+    };
+    if ((kind.starts_with("member_")
+        || kind.starts_with("scoped_")
+        || kind == "class_constant_access_expression")
+        && (is_field("name") || is_field("scope")))
+        || (kind == "named_argument" && is_field("name"))
+        || (kind == "function_call_expression" && is_field("function"))
+        || ((kind.ends_with("_declaration") || kind.ends_with("_definition")) && is_field("name"))
+        || kind == "class_constant_access_expression"
+    {
+        return false;
+    }
+    true
+}
+
 fn expression_value_kind(source: &str, node: Node<'_>) -> SemanticValueKind {
+    if php_magic_constant_expression(source, node) {
+        return SemanticValueKind::Constant;
+    }
     if let Some(kind) = php_scalar_literal_value_kind(source, node) {
         return kind;
     }
+    if php_operator_result_is_data_free(source, node) || node.kind() == "print_intrinsic" {
+        return SemanticValueKind::LanguageDefined("php.data_free_operator_result".into());
+    }
+    if is_first_class_callable(node) {
+        return SemanticValueKind::Callable;
+    }
+    // `Foo::class` on a static scope is the compile-time class-name string;
+    // a dynamic `$object::class` is left to the access lowering.
+    if node.kind() == "class_constant_access_expression"
+        && let [scope, member] = named_children_without_comments(node).as_slice()
+        && matches!(
+            scope.kind(),
+            "name" | "qualified_name" | "relative_name" | "relative_scope"
+        )
+        && member.kind() == "name"
+        && node_text(source, *member).is_some_and(|name| name.eq_ignore_ascii_case("class"))
+    {
+        return SemanticValueKind::Constant;
+    }
     match node.kind() {
         "anonymous_function" | "arrow_function" => SemanticValueKind::Callable,
-        "integer" | "float" | "boolean" | "null" | "string" | "string_content"
-        | "magic_constant" => SemanticValueKind::Constant,
+        "integer" | "float" | "boolean" | "null" | "string" | "string_content" => {
+            SemanticValueKind::Constant
+        }
         _ => SemanticValueKind::Temporary,
     }
 }
@@ -6621,10 +7551,24 @@ pub fn php_declared_scalar_types(
         .into_iter()
         .filter_map(|(value, parameter, name)| {
             if parameter {
-                let declaration = name.parent()?;
+                // A formal parameter maps to its whole declaration; accept
+                // its variable name as well.
+                let declaration = if name.kind() == "variable_name" {
+                    name.parent()?
+                } else {
+                    name
+                };
+                // A default that may be `null`, including a constant
+                // expression, makes a scalar type implicitly nullable, so only
+                // an integer or Boolean literal default keeps the seed.
                 if declaration.kind() != "simple_parameter"
                     || has_direct_named_child(declaration, "reference_modifier")
                     || has_direct_named_child(declaration, "by_ref")
+                    || declaration
+                        .child_by_field_name("default_value")
+                        .is_some_and(|default| {
+                            php_scalar_literal_declared_type(source, default).is_none()
+                        })
                 {
                     return None;
                 }
@@ -6685,7 +7629,6 @@ fn is_runtime_leaf(kind: &str) -> bool {
             | "string"
             | "string_content"
             | "escape_sequence"
-            | "magic_constant"
             | "variadic_placeholder"
             | "comment"
     )
@@ -6724,7 +7667,6 @@ mod tests {
             compute_line_starts(source),
             LanguageDialect::Standard(Language::Php),
             PreparedSourceOrigin::Disk,
-            None,
         );
         let file = ProjectFile::new(std::env::temp_dir(), "fixture.php");
         let outcome = PhpSemanticLowerer
@@ -6740,6 +7682,354 @@ mod tests {
             panic!("the fixture is small enough to lower completely");
         };
         value
+    }
+
+    #[test]
+    #[hardwon("#18787: unpacked PHP member and constructor calls gained a false exact arity")]
+    fn php_unpack_has_no_positional_arity() {
+        let source = "<?php $o->m(...$xs); new C(...$xs); $o->m($xs); new C($xs);";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_php::LANGUAGE_PHP.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let mut nodes = Vec::new();
+        walk_named_tree_preorder(tree.root_node(), true, |node| {
+            if matches!(
+                node.kind(),
+                "member_call_expression" | "object_creation_expression"
+            ) {
+                nodes.push(node);
+            }
+            WalkControl::Continue
+        });
+        assert_eq!(nodes.len(), 4);
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| php_positional_call_arity(*node))
+                .collect::<Vec<_>>(),
+            [None, None, Some(1), Some(1)]
+        );
+    }
+
+    #[test]
+    #[hardwon("#19246: direct inline closure calls had unknown targets")]
+    fn php_inline_closure_call_targets() {
+        let procedures = lower_php(
+            r"<?php function outer() {
+            (function () {})();
+            ((fn() => 1))();
+            (static function () {})();
+            (static fn() => 1)();
+            $f = function () {}; $f();
+            (function () { yield 1; })();
+            (fn() => fn() => yield 1)();
+        }",
+        );
+        let parent = &procedures[0];
+        assert_eq!(parent.call_sites.len(), 7);
+        for call in &parent.call_sites[..4] {
+            let CallableTargetResolution::Proven(CallableTarget::Local(target)) =
+                call.declared_targets
+            else {
+                panic!("inline target was not proven: {:?}", call.declared_targets);
+            };
+            assert!(procedures.iter().any(|procedure| procedure.id == target));
+            assert!(
+                parent
+                    .points
+                    .iter()
+                    .flat_map(|point| &point.events)
+                    .any(|event| matches!(
+                        &event.effect,
+                        SemanticEffect::CallableCreation { result, callable }
+                            if *result == call.callee && callable.targets == call.declared_targets
+                    ))
+            );
+        }
+        assert_eq!(
+            parent.call_sites[4].declared_targets,
+            CallableTargetResolution::Unknown
+        );
+        // Calling an inline generator only creates it, so its body is not a
+        // proven call target.
+        assert_eq!(
+            parent.call_sites[5].declared_targets,
+            CallableTargetResolution::Unknown
+        );
+        // The outer arrow runs at once and returns the inner generator
+        // closure, so it is not a generator itself.
+        assert!(matches!(
+            parent.call_sites[6].declared_targets,
+            CallableTargetResolution::Proven(CallableTarget::Local(_))
+        ));
+    }
+
+    #[test]
+    #[hardwon("#19149: PHP closure captures were absent from executable value flow")]
+    fn php_closure_snapshots_keep_capture_boundaries() {
+        let source = r"<?php function outer($x, $bar) {
+            $a = function() use ($x) { sink($x); $x = 2; }; $a();
+            $b = fn() => sink($x); $b();
+            $c = fn() => fn() => sink($x); $c();
+        }";
+        let procedures = lower_php(source);
+        assert!(procedures.len() >= 5);
+        for procedure in &procedures {
+            let reads =
+                brokk_bifrost_semantic::analyzer::semantic::ir::uncovered_consumed_temporaries(
+                    procedure,
+                    &[],
+                );
+            assert!(reads.is_empty(), "uncovered: {reads:#?}");
+        }
+        let captures: usize = procedures.iter().map(|p| p.captures.len()).sum();
+        assert_eq!(
+            captures, 4,
+            "only use, arrow and nested-arrow relay capture x"
+        );
+        for parent in &procedures {
+            for capture in &parent.captures {
+                assert_eq!(capture.mode, CaptureMode::Value);
+                assert!(matches!(capture.captured, CaptureSource::Value(_)));
+                let point = &parent.points[capture.point.index()];
+                assert!(point.events.iter().any(|event| matches!(&event.effect, SemanticEffect::CaptureBind { capture: id } if *id == capture.id)));
+                assert!(point.events.iter().any(|event| matches!(&event.effect, SemanticEffect::CallableCreation { result, callable } if *result == capture.callable && callable.environment == Some(capture.environment) && callable.targets == CallableTargetResolution::Proven(CallableTarget::Local(capture.target)))));
+                assert!(
+                    parent
+                        .allocations
+                        .iter()
+                        .any(|a| a.id == capture.environment
+                            && a.kind == AllocationKind::ClosureEnvironment)
+                );
+                let child = procedures.iter().find(|p| p.id == capture.target).unwrap();
+                assert!(child.points.iter().flat_map(|p| &p.events).any(|event| matches!(&event.effect, SemanticEffect::MemoryLoad { kind: MemoryAccessKind::Capture, location, result } if *location == capture.destination && child.values[result.index()].kind == SemanticValueKind::Local && child.values[result.index()].static_type_class == StaticTypeClass::Unknown)));
+            }
+        }
+        let parent = &procedures[0];
+        let captured_parameter = parent
+            .captures
+            .iter()
+            .find_map(|c| match c.captured {
+                CaptureSource::Value(value)
+                    if matches!(
+                        parent.values[value.index()].kind,
+                        SemanticValueKind::Parameter { .. }
+                    ) =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            })
+            .expect("outer parameter is captured");
+        assert!(!parent.points.iter().flat_map(|p| &p.events).any(|event| matches!(event.effect, SemanticEffect::Assignment { target, .. } if target == captured_parameter)));
+        let static_property = lower_php("<?php function outer($bar) { $d = fn() => Foo::$bar; }");
+        assert!(static_property.iter().all(|p| p.captures.is_empty()));
+        for body in [
+            "$f = function() use (&$x) { sink($x); };",
+            "$f = function() { return fn() => $x; };",
+            "$f = function() use ($missing) { sink($missing); };",
+            "$f = fn() => $$x;",
+            "$f = fn() => get_defined_vars();",
+            "$f = fn() => $this;",
+        ] {
+            let negative = lower_php(&format!("<?php function outer($x) {{ {body} }}"));
+            assert!(
+                negative
+                    .iter()
+                    .flat_map(|p| &p.gaps)
+                    .any(|g| g.capability == SemanticCapability::Captures),
+                "missing capture gap: {body}"
+            );
+        }
+        let shadow = lower_php("<?php function outer($x) { $f = fn($x) => $x; }");
+        assert!(shadow.iter().all(|p| p.captures.is_empty()));
+        for expression in ["($x = $x + 1)", "[$y = 1, $x][1]", "($x = 1)"] {
+            let source = format!("<?php function outer($x, $y) {{ return fn() => {expression}; }}");
+            let procedures = lower_php(&source);
+            let parent = &procedures[0];
+            let capture = parent
+                .captures
+                .iter()
+                .find(|capture| {
+                    let CaptureSource::Value(value) = capture.captured else {
+                        return false;
+                    };
+                    let span = parent.source_mappings[parent.values[value.index()].source.index()]
+                        .locator
+                        .anchor()
+                        .span();
+                    source.get(span.start_byte() as usize..span.end_byte() as usize) == Some("$x")
+                })
+                .expect("arrow captures the outer $x parameter");
+            assert!(parent.points[capture.point.index()].events.iter().any(|event| matches!(event.effect, SemanticEffect::CaptureBind { capture: id } if id == capture.id)));
+            let arrow = procedures.iter().find(|p| p.id == capture.target).unwrap();
+            let loaded = arrow
+                .points
+                .iter()
+                .flat_map(|p| &p.events)
+                .find_map(|event| match event.effect {
+                    SemanticEffect::MemoryLoad {
+                        kind: MemoryAccessKind::Capture,
+                        location,
+                        result,
+                    } if location == capture.destination => Some(result),
+                    _ => None,
+                })
+                .expect("capture slot is loaded");
+            if expression != "($x = 1)" {
+                let read_offset = source.rfind("$x").unwrap();
+                assert!(
+                    arrow
+                        .points
+                        .iter()
+                        .flat_map(|p| &p.events)
+                        .any(|event| match event.effect {
+                            SemanticEffect::ValueFlow {
+                                kind: ValueFlowKind::Local,
+                                source: from,
+                                target,
+                            } if from == loaded => {
+                                let span = arrow.source_mappings
+                                    [arrow.values[target.index()].source.index()]
+                                .locator
+                                .anchor()
+                                .span();
+                                span.start_byte() as usize == read_offset
+                            }
+                            _ => false,
+                        }),
+                    "arrow read of $x flows from the capture load: {expression}"
+                );
+            }
+        }
+        let relay_reference = lower_php(
+            "<?php function outer($x) { $f = fn() => function() use (&$x) { sink($x); }; }",
+        );
+        assert_eq!(
+            relay_reference
+                .iter()
+                .map(|p| p.captures.len())
+                .sum::<usize>(),
+            1,
+            "the arrow snapshots the reference-use name for its child"
+        );
+        let root_closure = lower_php("<?php $f = fn() => $missing;");
+        assert!(
+            root_closure
+                .iter()
+                .flat_map(|p| &p.gaps)
+                .any(|g| g.capability == SemanticCapability::Captures)
+        );
+        let receiver_relay =
+            lower_php("<?php class C { function f() { return fn() => fn() => $this; } }");
+        assert!(
+            receiver_relay
+                .iter()
+                .filter(|p| p.kind == ProcedureKind::Lambda
+                    && p.gaps
+                        .iter()
+                        .any(|g| g.capability == SemanticCapability::Captures))
+                .count()
+                >= 2
+        );
+    }
+
+    #[test]
+    #[hardwon("#19149: PHP magic constants were consumed as undefined temporaries")]
+    fn php_magic_constants_have_definitions_and_require_expression_names() {
+        let source = r"<?php function f() {
+            sink(__FILE__, __dir__, __LINE__, __class__, __TRAIT__, __method__, __FUNCTION__, __namespace__);
+            sink(\__FILE__, Foo::__FILE__);
+        }";
+        let positive_source = source.replace("sink(\\__FILE__, Foo::__FILE__);", "");
+        let procedures = lower_php(&positive_source);
+        assert!(!procedures.is_empty());
+        for procedure in &procedures {
+            let reads =
+                brokk_bifrost_semantic::analyzer::semantic::ir::uncovered_consumed_temporaries(
+                    procedure,
+                    &[],
+                );
+            assert!(reads.is_empty(), "{reads:#?}");
+        }
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_php::LANGUAGE_PHP.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let mut stack = vec![tree.root_node()];
+        let mut constants = 0;
+        let mut rejected = 0;
+        while let Some(node) = stack.pop() {
+            if node.kind() == "name"
+                && node_text(source, node)
+                    .is_some_and(|text| brokk_bifrost_php::php_magic_constant(text).is_some())
+            {
+                if php_magic_constant_expression(source, node) {
+                    constants += 1;
+                } else {
+                    rejected += 1;
+                }
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        assert_eq!(constants, 8);
+        assert_eq!(rejected, 2);
+    }
+
+    #[test]
+    #[hardwon("#18957: PHP consumed temporary results lacked definitions")]
+    fn php_consumed_results_have_definitions() {
+        let source = r#"<?php
+class Foo {
+    function f($a, $b, $fn, $args) {
+        $x = $a === $b; $x = $a instanceof Foo;
+        $x = $a && $b; $x = $a || $b; $x = !$a; $x = (bool)$a;
+        $x = print $a; $x = []; $x = array($a);
+        $x = Foo::class; $x = self::class; $x = static::class; $x = namespace\Foo::class;
+        $x = ++$a; $x = $a++; $x = --$a; $x = $a--;
+        $x = $fn(...); $x = Foo::m(...);
+        $x = $a ?? ($fn($a) ? $a : $b); $x = ($a) ?? @$b;
+        $x = ($a ? (!false) : $b) ?: $fn; $x = ($a ? (true) : $b) ?: $fn;
+        try { throw $a; } catch (E $e) { $fn($e); }
+        return $x;
+    }
+}
+"#;
+        let procedures = lower_php(source);
+        assert!(!procedures.is_empty());
+        for procedure in &procedures {
+            let reads =
+                brokk_bifrost_semantic::analyzer::semantic::ir::uncovered_consumed_temporaries(
+                    procedure,
+                    &[],
+                );
+            assert!(reads.is_empty(), "uncovered reads: {reads:?}");
+        }
+        assert!(procedures.iter().flat_map(|p| &p.values).any(|v| matches!(&v.kind, SemanticValueKind::LanguageDefined(label) if label.as_ref() == "php.array_value")));
+        let procedure = &procedures[0];
+        let catch_local = procedure
+            .values
+            .iter()
+            .find(|v| {
+                let span = procedure.source_mappings[v.source.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                v.kind == SemanticValueKind::Local
+                    && source.get(span.start_byte() as usize..span.end_byte() as usize)
+                        == Some("$e")
+            })
+            .expect("catch binder local");
+        assert!(
+            !brokk_bifrost_semantic::analyzer::semantic::ir::defined_values(procedure)
+                .contains(&catch_local.id)
+        );
+        assert!(procedure.points.iter().flat_map(|p| &p.events).any(|event| matches!(event.effect,
+            SemanticEffect::ValueFlow { kind: ValueFlowKind::Local, source, .. } if source == catch_local.id)));
     }
 
     /// The one procedure's program point and control edge counts, which say

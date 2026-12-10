@@ -11,11 +11,11 @@
 use brokk_bifrost_analysis::analyzer::resolution::{
     BindingFragmentId, lower_resolution_facts_with_identity_catalog,
 };
-use brokk_bifrost_analysis::analyzer::store::resolution_prepare::{
-    ResolutionInteriorPreparation, prepare_resolution_bundle_with_source_facts,
-};
 use brokk_bifrost_core::analyzer::Language;
 use brokk_bifrost_core::analyzer::model::ProjectFile;
+use brokk_bifrost_store::analyzer::store::resolution_prepare::{
+    ResolutionInteriorPreparation, prepare_resolution_bundle_with_source_facts,
+};
 use std::io::Write;
 use std::path::PathBuf;
 

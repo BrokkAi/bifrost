@@ -1,642 +1,14 @@
 //! Normalized persistence for complete, exact-workspace class-set field slots.
 
-use std::path::Path;
+pub use brokk_bifrost_store_api::class_set_field_slots::*;
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use sha2::Sha256;
 
 use super::{AnalyzerStore, Result, StoreError};
 use crate::CancellationToken;
+#[cfg(test)]
 use crate::analyzer::Language;
-use crate::analyzer::semantic::{SemanticWork, SourcePosition, SourceSpan, StableDigest};
-
-pub type ClassSetFieldSlotDigest = [u8; 32];
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ClassSetFieldSlotIndexKey {
-    pub language: Language,
-    pub workspace_content_digest: ClassSetFieldSlotDigest,
-    pub provider_behavior_digest: ClassSetFieldSlotDigest,
-    pub active_pack_digest: ClassSetFieldSlotDigest,
-    pub adapter_semantics_digest: ClassSetFieldSlotDigest,
-    pub representation_version: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassSetFieldSlotArtifactRow {
-    pub rel_path: String,
-    pub public_digest: ClassSetFieldSlotDigest,
-    pub work: SemanticWork,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClassSetFieldSlotClassRow {
-    Workspace {
-        declaration_id: String,
-        fq_name: String,
-        rel_path: String,
-    },
-    External {
-        fq_name: String,
-        symbol_id: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClassSetFieldSlotAtomValueRow {
-    Class(ClassSetFieldSlotClassRow),
-    Unknown(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassSetFieldSlotSourceRow {
-    pub rel_path: String,
-    pub start_byte: u32,
-    pub start_line: u32,
-    pub start_byte_column: u32,
-    pub end_byte: u32,
-    pub end_line: u32,
-    pub end_byte_column: u32,
-    pub kind: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassSetFieldSlotAtomRow {
-    pub value: ClassSetFieldSlotAtomValueRow,
-    pub source: ClassSetFieldSlotSourceRow,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassSetFieldSlotRow {
-    pub owner: ClassSetFieldSlotClassRow,
-    pub member: String,
-    pub atoms: Vec<ClassSetFieldSlotAtomRow>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ClassSetFieldStoreSurveyRow {
-    pub stores: Vec<ClassSetFieldStoreRow>,
-    pub unknown_members: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassSetFieldStoreRow {
-    pub owner: Option<ClassSetFieldSlotClassRow>,
-    pub member: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassSetFieldSlotIndexRow {
-    pub key: ClassSetFieldSlotIndexKey,
-    pub slots: Vec<ClassSetFieldSlotRow>,
-    pub artifacts: Vec<ClassSetFieldSlotArtifactRow>,
-    pub store_survey: ClassSetFieldStoreSurveyRow,
-    content_digest: ClassSetFieldSlotDigest,
-}
-
-impl ClassSetFieldSlotIndexRow {
-    pub fn try_new(
-        key: ClassSetFieldSlotIndexKey,
-        slots: Vec<ClassSetFieldSlotRow>,
-        artifacts: Vec<ClassSetFieldSlotArtifactRow>,
-        store_survey: ClassSetFieldStoreSurveyRow,
-    ) -> Result<Self> {
-        Self::try_new_cancellable(key, slots, artifacts, store_survey, None)
-    }
-
-    fn try_new_cancellable(
-        key: ClassSetFieldSlotIndexKey,
-        slots: Vec<ClassSetFieldSlotRow>,
-        artifacts: Vec<ClassSetFieldSlotArtifactRow>,
-        store_survey: ClassSetFieldStoreSurveyRow,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<Self> {
-        ensure_optional_cancellation(cancellation)?;
-        if key.language == Language::None || key.representation_version == 0 {
-            return Err(StoreError::new("class-set field-slot key is invalid"));
-        }
-        for slot in &slots {
-            ensure_optional_cancellation(cancellation)?;
-            validate_class(&slot.owner)?;
-            if slot.member.is_empty() || slot.atoms.is_empty() {
-                return Err(StoreError::new(
-                    "class-set field slot has an empty member or atom set",
-                ));
-            }
-            for atom in &slot.atoms {
-                ensure_optional_cancellation(cancellation)?;
-                match &atom.value {
-                    ClassSetFieldSlotAtomValueRow::Class(class) => validate_class(class)?,
-                    ClassSetFieldSlotAtomValueRow::Unknown(reason) if reason.is_empty() => {
-                        return Err(StoreError::new(
-                            "class-set field-slot unknown reason is empty",
-                        ));
-                    }
-                    ClassSetFieldSlotAtomValueRow::Unknown(_) => {}
-                }
-                if !super::valid_workspace_relative_path(Path::new(&atom.source.rel_path))
-                    || SourceSpan::new(
-                        SourcePosition::new(
-                            atom.source.start_byte,
-                            atom.source.start_line,
-                            atom.source.start_byte_column,
-                        ),
-                        SourcePosition::new(
-                            atom.source.end_byte,
-                            atom.source.end_line,
-                            atom.source.end_byte_column,
-                        ),
-                    )
-                    .is_err()
-                    || !valid_source_kind(&atom.source.kind)
-                {
-                    return Err(StoreError::new("class-set field-slot source is invalid"));
-                }
-                if let ClassSetFieldSlotAtomValueRow::Unknown(reason) = &atom.value
-                    && !valid_unknown_reason(reason)
-                {
-                    return Err(StoreError::new(
-                        "class-set field-slot unknown reason is invalid",
-                    ));
-                }
-            }
-        }
-        ensure_optional_cancellation(cancellation)?;
-        if slots.windows(2).any(|pair| {
-            class_row_order(&pair[0].owner, &pair[1].owner)
-                .then_with(|| pair[0].member.cmp(&pair[1].member))
-                .is_ge()
-        }) || slots.iter().any(|slot| {
-            slot.atoms
-                .windows(2)
-                .any(|pair| atom_row_order(&pair[0], &pair[1]).is_ge())
-        }) {
-            return Err(StoreError::new(
-                "class-set field-slot rows are not canonical",
-            ));
-        }
-        for store in &store_survey.stores {
-            ensure_optional_cancellation(cancellation)?;
-            if store.member.is_empty() {
-                return Err(StoreError::new(
-                    "class-set field-store survey has an empty member",
-                ));
-            }
-            if let Some(owner) = &store.owner {
-                validate_class(owner)?;
-            }
-        }
-        if store_survey
-            .stores
-            .windows(2)
-            .any(|pair| field_store_row_order(&pair[0], &pair[1]).is_ge())
-        {
-            return Err(StoreError::new(
-                "class-set field-store survey rows are not canonical",
-            ));
-        }
-        if artifacts
-            .windows(2)
-            .any(|pair| pair[0].rel_path >= pair[1].rel_path)
-            || artifacts.iter().any(|artifact| {
-                !super::valid_workspace_relative_path(Path::new(&artifact.rel_path))
-                    || artifact.work.source_bytes != 0
-            })
-        {
-            return Err(StoreError::new(
-                "class-set field-slot artifact identities are not canonical",
-            ));
-        }
-        enforce_payload_bounds_cancellable(&store_survey, &slots, &artifacts, cancellation)?;
-        let mut row = Self {
-            key,
-            slots,
-            artifacts,
-            store_survey,
-            content_digest: [0; 32],
-        };
-        row.content_digest = row.canonical_content_digest_cancellable(cancellation)?;
-        Ok(row)
-    }
-
-    pub const fn content_digest(&self) -> &ClassSetFieldSlotDigest {
-        &self.content_digest
-    }
-
-    fn canonical_content_digest_cancellable(
-        &self,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<ClassSetFieldSlotDigest> {
-        let mut hash = FieldSlotDigest::new(b"bifrost-class-set-field-slot-store-v2");
-        hash.text(self.key.language.config_label());
-        hash.bytes(&self.key.workspace_content_digest);
-        hash.bytes(&self.key.provider_behavior_digest);
-        hash.bytes(&self.key.active_pack_digest);
-        hash.bytes(&self.key.adapter_semantics_digest);
-        hash.u64(u64::from(self.key.representation_version));
-        hash.u64(self.store_survey.stores.len() as u64);
-        for store in &self.store_survey.stores {
-            ensure_optional_cancellation(cancellation)?;
-            match &store.owner {
-                Some(owner) => {
-                    hash.tag(1);
-                    hash.class(owner);
-                }
-                None => hash.tag(0),
-            }
-            hash.text(&store.member);
-        }
-        hash.tag(u8::from(self.store_survey.unknown_members));
-        hash.u64(self.artifacts.len() as u64);
-        for artifact in &self.artifacts {
-            ensure_optional_cancellation(cancellation)?;
-            hash.text(&artifact.rel_path);
-            hash.bytes(&artifact.public_digest);
-            hash.semantic_work(artifact.work);
-        }
-        hash.u64(self.slots.len() as u64);
-        for slot in &self.slots {
-            ensure_optional_cancellation(cancellation)?;
-            hash.class(&slot.owner);
-            hash.text(&slot.member);
-            hash.u64(slot.atoms.len() as u64);
-            for atom in &slot.atoms {
-                ensure_optional_cancellation(cancellation)?;
-                match &atom.value {
-                    ClassSetFieldSlotAtomValueRow::Class(class) => {
-                        hash.tag(0);
-                        hash.class(class);
-                    }
-                    ClassSetFieldSlotAtomValueRow::Unknown(reason) => {
-                        hash.tag(1);
-                        hash.text(reason);
-                    }
-                }
-                hash.text(&atom.source.rel_path);
-                hash.u64(u64::from(atom.source.start_byte));
-                hash.u64(u64::from(atom.source.start_line));
-                hash.u64(u64::from(atom.source.start_byte_column));
-                hash.u64(u64::from(atom.source.end_byte));
-                hash.u64(u64::from(atom.source.end_line));
-                hash.u64(u64::from(atom.source.end_byte_column));
-                hash.text(&atom.source.kind);
-            }
-        }
-        Ok(hash.finish())
-    }
-}
-
-fn class_row_order(
-    left: &ClassSetFieldSlotClassRow,
-    right: &ClassSetFieldSlotClassRow,
-) -> std::cmp::Ordering {
-    match (left, right) {
-        (
-            ClassSetFieldSlotClassRow::Workspace {
-                declaration_id: left_id,
-                fq_name: left_name,
-                rel_path: left_path,
-            },
-            ClassSetFieldSlotClassRow::Workspace {
-                declaration_id: right_id,
-                fq_name: right_name,
-                rel_path: right_path,
-            },
-        ) => left_name
-            .cmp(right_name)
-            .then_with(|| left_path.cmp(right_path))
-            .then_with(|| left_id.cmp(right_id)),
-        (ClassSetFieldSlotClassRow::Workspace { .. }, _) => std::cmp::Ordering::Less,
-        (_, ClassSetFieldSlotClassRow::Workspace { .. }) => std::cmp::Ordering::Greater,
-        (
-            ClassSetFieldSlotClassRow::External {
-                fq_name: left_name,
-                symbol_id: left_id,
-            },
-            ClassSetFieldSlotClassRow::External {
-                fq_name: right_name,
-                symbol_id: right_id,
-            },
-        ) => left_name
-            .cmp(right_name)
-            .then_with(|| left_id.cmp(right_id)),
-    }
-}
-
-fn field_store_row_order(
-    left: &ClassSetFieldStoreRow,
-    right: &ClassSetFieldStoreRow,
-) -> std::cmp::Ordering {
-    match (&left.owner, &right.owner) {
-        (None, None) => left.member.cmp(&right.member),
-        (None, Some(_)) => std::cmp::Ordering::Less,
-        (Some(_), None) => std::cmp::Ordering::Greater,
-        (Some(left_owner), Some(right_owner)) => {
-            class_row_order(left_owner, right_owner).then_with(|| left.member.cmp(&right.member))
-        }
-    }
-}
-
-fn atom_row_order(
-    left: &ClassSetFieldSlotAtomRow,
-    right: &ClassSetFieldSlotAtomRow,
-) -> std::cmp::Ordering {
-    let value = match (&left.value, &right.value) {
-        (
-            ClassSetFieldSlotAtomValueRow::Class(left),
-            ClassSetFieldSlotAtomValueRow::Class(right),
-        ) => class_row_order(left, right),
-        (ClassSetFieldSlotAtomValueRow::Class(_), ClassSetFieldSlotAtomValueRow::Unknown(_)) => {
-            std::cmp::Ordering::Less
-        }
-        (ClassSetFieldSlotAtomValueRow::Unknown(_), ClassSetFieldSlotAtomValueRow::Class(_)) => {
-            std::cmp::Ordering::Greater
-        }
-        (
-            ClassSetFieldSlotAtomValueRow::Unknown(left),
-            ClassSetFieldSlotAtomValueRow::Unknown(right),
-        ) => left.cmp(right),
-    };
-    value
-        .then_with(|| left.source.rel_path.cmp(&right.source.rel_path))
-        .then_with(|| left.source.start_byte.cmp(&right.source.start_byte))
-        .then_with(|| left.source.end_byte.cmp(&right.source.end_byte))
-        .then_with(|| left.source.kind.cmp(&right.source.kind))
-}
-
-/// Source kinds accepted by the persisted field-slot representation.
-pub const CLASS_SET_FIELD_SLOT_SOURCE_KINDS: &[&str] = &[
-    "constructor_call",
-    "exact_call_result",
-    "exact_access_result",
-    "literal",
-    "container_literal",
-    "declared_parameter",
-    "root_receiver",
-    "unknown",
-];
-
-/// Unknown reasons accepted by the persisted field-slot representation.
-///
-/// A guard's `unmodeled_guard:<class>` reason is deliberately absent. The
-/// field-slot index persists only the unknown atoms it builds itself; any other
-/// unknown reason in a stored value's seed, a guard's included, marks the slot
-/// incomplete and is written as `field_slot_incomplete` instead (`observe_seed`
-/// and `finish` in bifrost-flow's type_flow/field_slots.rs). A guard narrows a
-/// value inside one root's plan and never seeds a slot.
-pub const CLASS_SET_FIELD_SLOT_UNKNOWN_REASONS: &[&str] = &[
-    "root_parameter",
-    "self_receiver",
-    "variadic_parameter",
-    "unresolved_call",
-    "truncated",
-    "unmodeled_load",
-    "await",
-    "capture",
-    "ambiguous_callee",
-    "external_not_modeled",
-    "unresolved_base",
-    "dynamic_attributes",
-    "pack_incomplete",
-    "uncertain_flow",
-    "field_slot_incomplete",
-    "dynamic_field_write",
-    "solver_budget",
-    "semantic_budget",
-    "incomplete_root",
-    "open_type_bound",
-    "scalar_receiver",
-    "class_creation",
-    "class_object",
-    "unmodeled_predicate",
-];
-
-fn valid_source_kind(kind: &str) -> bool {
-    CLASS_SET_FIELD_SLOT_SOURCE_KINDS.contains(&kind)
-}
-
-fn valid_unknown_reason(reason: &str) -> bool {
-    CLASS_SET_FIELD_SLOT_UNKNOWN_REASONS.contains(&reason)
-}
-
-fn validate_class(class: &ClassSetFieldSlotClassRow) -> Result<()> {
-    match class {
-        ClassSetFieldSlotClassRow::Workspace {
-            declaration_id,
-            fq_name,
-            rel_path,
-        } if !declaration_id.is_empty()
-            && !fq_name.is_empty()
-            && super::valid_workspace_relative_path(Path::new(rel_path)) =>
-        {
-            Ok(())
-        }
-        ClassSetFieldSlotClassRow::External { fq_name, symbol_id }
-            if !fq_name.is_empty() && !symbol_id.is_empty() =>
-        {
-            Ok(())
-        }
-        _ => Err(StoreError::new("class-set field-slot class is invalid")),
-    }
-}
-
-fn payload_text_bytes_cancellable(
-    store_survey: &ClassSetFieldStoreSurveyRow,
-    slots: &[ClassSetFieldSlotRow],
-    artifacts: &[ClassSetFieldSlotArtifactRow],
-    cancellation: Option<&CancellationToken>,
-) -> Result<usize> {
-    fn checked_add(left: usize, right: usize) -> Result<usize> {
-        left.checked_add(right).ok_or_else(|| {
-            StoreError::resource_bound("class-set field-slot payload text size overflows usize")
-        })
-    }
-
-    fn class_bytes(class: &ClassSetFieldSlotClassRow) -> Result<usize> {
-        match class {
-            ClassSetFieldSlotClassRow::Workspace {
-                declaration_id,
-                fq_name,
-                rel_path,
-            } => checked_add(
-                checked_add(declaration_id.len(), fq_name.len())?,
-                rel_path.len(),
-            ),
-            ClassSetFieldSlotClassRow::External { fq_name, symbol_id } => {
-                checked_add(fq_name.len(), symbol_id.len())
-            }
-        }
-    }
-
-    let mut total = 0usize;
-    for artifact in artifacts {
-        ensure_optional_cancellation(cancellation)?;
-        total = checked_add(total, artifact.rel_path.len())?;
-    }
-    for store in &store_survey.stores {
-        ensure_optional_cancellation(cancellation)?;
-        if let Some(owner) = &store.owner {
-            total = checked_add(total, class_bytes(owner)?)?;
-        }
-        total = checked_add(total, store.member.len())?;
-    }
-    for slot in slots {
-        ensure_optional_cancellation(cancellation)?;
-        total = checked_add(total, class_bytes(&slot.owner)?)?;
-        total = checked_add(total, slot.member.len())?;
-        for atom in &slot.atoms {
-            ensure_optional_cancellation(cancellation)?;
-            let value_bytes = match &atom.value {
-                ClassSetFieldSlotAtomValueRow::Class(class) => class_bytes(class)?,
-                ClassSetFieldSlotAtomValueRow::Unknown(reason) => reason.len(),
-            };
-            total = checked_add(total, value_bytes)?;
-            total = checked_add(total, atom.source.rel_path.len())?;
-            total = checked_add(total, atom.source.kind.len())?;
-        }
-    }
-    Ok(total)
-}
-
-fn enforce_payload_bounds_cancellable(
-    store_survey: &ClassSetFieldStoreSurveyRow,
-    slots: &[ClassSetFieldSlotRow],
-    artifacts: &[ClassSetFieldSlotArtifactRow],
-    cancellation: Option<&CancellationToken>,
-) -> Result<()> {
-    ensure_optional_cancellation(cancellation)?;
-    if slots.len() > MAX_FIELD_SLOTS {
-        return Err(StoreError::resource_bound(format!(
-            "class-set field-slot count exceeds {MAX_FIELD_SLOTS}"
-        )));
-    }
-    if artifacts.len() > MAX_FIELD_SLOT_ARTIFACTS {
-        return Err(StoreError::resource_bound(format!(
-            "class-set field-slot artifact count exceeds {MAX_FIELD_SLOT_ARTIFACTS}"
-        )));
-    }
-    if store_survey.stores.len() > MAX_FIELD_SLOT_STORES {
-        return Err(StoreError::resource_bound(format!(
-            "class-set field-store survey count exceeds {MAX_FIELD_SLOT_STORES}"
-        )));
-    }
-    let atom_count = slots.iter().try_fold(0usize, |total, slot| {
-        ensure_optional_cancellation(cancellation)?;
-        total.checked_add(slot.atoms.len()).ok_or_else(|| {
-            StoreError::resource_bound("class-set field-slot atom count overflows usize")
-        })
-    })?;
-    if atom_count > MAX_FIELD_SLOT_ATOMS {
-        return Err(StoreError::resource_bound(format!(
-            "class-set field-slot atom count exceeds {MAX_FIELD_SLOT_ATOMS}"
-        )));
-    }
-    enforce_declared_payload_bounds(
-        store_survey.stores.len(),
-        slots.len(),
-        atom_count,
-        artifacts.len(),
-        payload_text_bytes_cancellable(store_survey, slots, artifacts, cancellation)?,
-    )
-}
-
-fn enforce_declared_payload_bounds(
-    store_count: usize,
-    slot_count: usize,
-    atom_count: usize,
-    artifact_count: usize,
-    text_bytes: usize,
-) -> Result<()> {
-    let fixed_bytes = store_count
-        .checked_mul(std::mem::size_of::<ClassSetFieldStoreRow>())
-        .and_then(|stores| {
-            slot_count
-                .checked_mul(std::mem::size_of::<ClassSetFieldSlotRow>())
-                .and_then(|slots| stores.checked_add(slots))
-        })
-        .and_then(|bytes| {
-            atom_count
-                .checked_mul(std::mem::size_of::<ClassSetFieldSlotAtomRow>())
-                .and_then(|atoms| bytes.checked_add(atoms))
-        })
-        .and_then(|bytes| {
-            artifact_count
-                .checked_mul(std::mem::size_of::<ClassSetFieldSlotArtifactRow>())
-                .and_then(|artifacts| bytes.checked_add(artifacts))
-        })
-        .and_then(|bytes| bytes.checked_add(text_bytes))
-        .and_then(|bytes| bytes.checked_mul(2))
-        .ok_or_else(|| {
-            StoreError::resource_bound("class-set field-slot retained size overflows usize")
-        })?;
-    if fixed_bytes > MAX_FIELD_SLOT_RETAINED_BYTES {
-        return Err(StoreError::resource_bound(format!(
-            "class-set field-slot retained size exceeds {MAX_FIELD_SLOT_RETAINED_BYTES} bytes"
-        )));
-    }
-    Ok(())
-}
-
-struct FieldSlotDigest(Sha256);
-
-impl FieldSlotDigest {
-    fn new(domain: &[u8]) -> Self {
-        Self(super::new_sha256_with_length_prefixed_domain(domain))
-    }
-
-    fn bytes(&mut self, value: &[u8]) {
-        super::update_sha256_with_length_prefix(&mut self.0, value);
-    }
-
-    fn text(&mut self, value: &str) {
-        super::update_sha256_with_length_prefixed_text(&mut self.0, value);
-    }
-
-    fn tag(&mut self, value: u8) {
-        super::update_sha256_with_length_prefixed_byte(&mut self.0, value);
-    }
-
-    fn u64(&mut self, value: u64) {
-        super::update_sha256_with_length_prefixed_u64(&mut self.0, value);
-    }
-
-    fn class(&mut self, class: &ClassSetFieldSlotClassRow) {
-        match class {
-            ClassSetFieldSlotClassRow::Workspace {
-                declaration_id,
-                fq_name,
-                rel_path,
-            } => {
-                self.tag(0);
-                self.text(declaration_id);
-                self.text(fq_name);
-                self.text(rel_path);
-            }
-            ClassSetFieldSlotClassRow::External { fq_name, symbol_id } => {
-                self.tag(1);
-                self.text(fq_name);
-                self.text(symbol_id);
-            }
-        }
-    }
-
-    fn semantic_work(&mut self, work: SemanticWork) {
-        for amount in semantic_work_values(work) {
-            self.u64(amount as u64);
-        }
-    }
-
-    fn finish(self) -> [u8; 32] {
-        brokk_bifrost_core::analyzer::canonical_hash::finish_sha256(self.0)
-    }
-}
-
-const MAX_FIELD_SLOTS: usize = 262_144;
-const MAX_FIELD_SLOT_ATOMS: usize = 262_144;
-const MAX_FIELD_SLOT_ARTIFACTS: usize = 262_144;
-const MAX_FIELD_SLOT_STORES: usize = 262_144;
-const MAX_FIELD_SLOT_RETAINED_BYTES: usize = 64 * 1024 * 1024;
-const MAX_FIELD_SLOT_TEXT_BYTES: usize = MAX_FIELD_SLOT_RETAINED_BYTES;
+use crate::analyzer::semantic::{SemanticWork, StableDigest};
 
 pub(crate) const CLASS_SET_FIELD_SLOT_INDEX_SQL: &str = "SELECT index_id,
             CASE WHEN length(content_digest)=32 THEN content_digest END,
@@ -656,7 +28,16 @@ pub(crate) const CLASS_SET_FIELD_SLOTS_SQL: &str =
               + length(CAST(member AS BLOB)),
             slot_ordinal,owner_kind,owner_declaration_id,owner_fq_name,
             owner_rel_path,owner_symbol_id,member
-     FROM class_set_field_slots WHERE index_id=?1 ORDER BY slot_ordinal LIMIT ?2";
+     FROM (SELECT json_extract(entry.value,'$[0]') AS slot_ordinal,
+            json_extract(entry.value,'$[1]') AS owner_kind,
+            json_extract(entry.value,'$[2]') AS owner_declaration_id,
+            json_extract(entry.value,'$[3]') AS owner_fq_name,
+            json_extract(entry.value,'$[4]') AS owner_rel_path,
+            json_extract(entry.value,'$[5]') AS owner_symbol_id,
+            json_extract(entry.value,'$[6]') AS member
+           FROM class_set_field_slot_indexes AS parent, json_each(parent.slots_jsonb) AS entry
+           WHERE parent.index_id=?1)
+     WHERE 1 ORDER BY slot_ordinal LIMIT ?2";
 
 pub(crate) const CLASS_SET_FIELD_SLOT_STORES_SQL: &str =
     "SELECT length(CAST(COALESCE(owner_declaration_id,'') AS BLOB))
@@ -666,7 +47,16 @@ pub(crate) const CLASS_SET_FIELD_SLOT_STORES_SQL: &str =
               + length(CAST(member AS BLOB)),
             store_ordinal,owner_kind,owner_declaration_id,owner_fq_name,
             owner_rel_path,owner_symbol_id,member
-     FROM class_set_field_slot_stores WHERE index_id=?1
+     FROM (SELECT json_extract(entry.value,'$[0]') AS store_ordinal,
+            json_extract(entry.value,'$[1]') AS owner_kind,
+            json_extract(entry.value,'$[2]') AS owner_declaration_id,
+            json_extract(entry.value,'$[3]') AS owner_fq_name,
+            json_extract(entry.value,'$[4]') AS owner_rel_path,
+            json_extract(entry.value,'$[5]') AS owner_symbol_id,
+            json_extract(entry.value,'$[6]') AS member
+           FROM class_set_field_slot_indexes AS parent, json_each(parent.stores_jsonb) AS entry
+           WHERE parent.index_id=?1)
+     WHERE 1
      ORDER BY store_ordinal LIMIT ?2";
 
 pub(crate) const CLASS_SET_FIELD_SLOT_ATOMS_SQL: &str =
@@ -681,7 +71,25 @@ pub(crate) const CLASS_SET_FIELD_SLOT_ATOMS_SQL: &str =
             class_rel_path,class_symbol_id,unknown_reason,source_rel_path,
             source_start_byte,source_start_line,source_start_byte_column,
             source_end_byte,source_end_line,source_end_byte_column,source_kind
-     FROM class_set_field_slot_atoms WHERE index_id=?1
+     FROM (SELECT json_extract(entry.value,'$[0]') AS slot_ordinal,
+            json_extract(entry.value,'$[1]') AS atom_ordinal,
+            json_extract(entry.value,'$[2]') AS atom_kind,
+            json_extract(entry.value,'$[3]') AS class_declaration_id,
+            json_extract(entry.value,'$[4]') AS class_fq_name,
+            json_extract(entry.value,'$[5]') AS class_rel_path,
+            json_extract(entry.value,'$[6]') AS class_symbol_id,
+            json_extract(entry.value,'$[7]') AS unknown_reason,
+            json_extract(entry.value,'$[8]') AS source_rel_path,
+            json_extract(entry.value,'$[9]') AS source_start_byte,
+            json_extract(entry.value,'$[10]') AS source_start_line,
+            json_extract(entry.value,'$[11]') AS source_start_byte_column,
+            json_extract(entry.value,'$[12]') AS source_end_byte,
+            json_extract(entry.value,'$[13]') AS source_end_line,
+            json_extract(entry.value,'$[14]') AS source_end_byte_column,
+            json_extract(entry.value,'$[15]') AS source_kind
+           FROM class_set_field_slot_indexes AS parent, json_each(parent.atoms_jsonb) AS entry
+           WHERE parent.index_id=?1)
+     WHERE 1
      ORDER BY slot_ordinal,atom_ordinal LIMIT ?2";
 
 pub(crate) const CLASS_SET_FIELD_SLOT_ARTIFACTS_SQL: &str =
@@ -691,7 +99,28 @@ pub(crate) const CLASS_SET_FIELD_SLOT_ARTIFACTS_SQL: &str =
             source_bytes,procedures,blocks,program_points,values_count,allocations,call_sites,
             memory_locations,captures,source_mappings,evidence,gaps,events,control_edges,
             nested_entries,owned_text_bytes
-     FROM class_set_field_slot_artifacts WHERE index_id=?1 ORDER BY artifact_ordinal LIMIT ?2";
+     FROM (SELECT json_extract(entry.value,'$[0]') AS artifact_ordinal,
+            json_extract(entry.value,'$[1]') AS artifact_rel_path,
+            CASE WHEN json_type(entry.value,'$[2]')='null' OR (json_type(entry.value,'$[2]')='text' AND hex(unhex(json_extract(entry.value,'$[2]')))=upper(json_extract(entry.value,'$[2]'))) THEN unhex(json_extract(entry.value,'$[2]')) ELSE json('invalid class-set hex blob') END AS artifact_public_digest,
+            json_extract(entry.value,'$[3]') AS source_bytes,
+            json_extract(entry.value,'$[4]') AS procedures,
+            json_extract(entry.value,'$[5]') AS blocks,
+            json_extract(entry.value,'$[6]') AS program_points,
+            json_extract(entry.value,'$[7]') AS values_count,
+            json_extract(entry.value,'$[8]') AS allocations,
+            json_extract(entry.value,'$[9]') AS call_sites,
+            json_extract(entry.value,'$[10]') AS memory_locations,
+            json_extract(entry.value,'$[11]') AS captures,
+            json_extract(entry.value,'$[12]') AS source_mappings,
+            json_extract(entry.value,'$[13]') AS evidence,
+            json_extract(entry.value,'$[14]') AS gaps,
+            json_extract(entry.value,'$[15]') AS events,
+            json_extract(entry.value,'$[16]') AS control_edges,
+            json_extract(entry.value,'$[17]') AS nested_entries,
+            json_extract(entry.value,'$[18]') AS owned_text_bytes
+           FROM class_set_field_slot_indexes AS parent, json_each(parent.artifacts_jsonb) AS entry
+           WHERE parent.index_id=?1)
+     WHERE 1 ORDER BY artifact_ordinal LIMIT ?2";
 
 pub(crate) const PRUNE_OLD_CLASS_SET_FIELD_SLOT_INDEXES_SQL: &str =
     "DELETE FROM class_set_field_slot_indexes
@@ -757,7 +186,7 @@ impl AnalyzerStore {
             &row.artifacts,
             Some(cancellation),
         )?;
-        if row.content_digest != row.canonical_content_digest_cancellable(Some(cancellation))? {
+        if *row.content_digest() != row.canonical_content_digest_cancellable(Some(cancellation))? {
             return Err(StoreError::new(
                 "class-set field-slot index changed after construction",
             ));
@@ -904,6 +333,30 @@ fn load_index(
         artifact_count,
         text_bytes,
     )?;
+    super::class_set_jsonb::admit_and_validate(
+        conn,
+        "class_set_field_slot_indexes",
+        "index_id",
+        index_id,
+        &[
+            ("slots_jsonb", 7, slot_count),
+            ("stores_jsonb", 7, store_count),
+            ("atoms_jsonb", 16, atom_count),
+            ("artifacts_jsonb", 19, artifact_count),
+        ],
+        // Every row carries at most 1 KiB of positional framing and scalars;
+        // control characters expand up to 6 bytes (\u00XX) in JSON / SQLite JSONB.
+        text_bytes
+            .saturating_mul(6)
+            .saturating_add(
+                slot_count
+                    .saturating_add(store_count)
+                    .saturating_add(atom_count)
+                    .saturating_add(artifact_count)
+                    .saturating_mul(1024),
+            )
+            .saturating_add(1024),
+    )?;
     let unknown_members = bool_value(unknown_members, "store survey unknown-members bit")?;
     let mut actual_text_bytes = 0usize;
     let stores = load_store_survey(
@@ -959,7 +412,7 @@ fn load_index(
             StoreError::corrupt(format!("invalid persisted class-set field slots: {error}"))
         }
     })?;
-    if row.content_digest != digest(content_digest, "content")? {
+    if *row.content_digest() != digest(content_digest, "content")? {
         return Err(StoreError::corrupt(
             "class-set field-slot content digest is corrupt",
         ));
@@ -1270,7 +723,7 @@ fn insert_index(
             row.key.active_pack_digest.as_slice(),
             row.key.adapter_semantics_digest.as_slice(),
             row.key.representation_version,
-            row.content_digest.as_slice(),
+            row.content_digest().as_slice(),
             row.slots.len(),
             atom_count,
             row.artifacts.len(),
@@ -1285,12 +738,15 @@ fn insert_index(
         ],
     )?;
     let index_id = conn.last_insert_rowid();
+    let mut json_slots_jsonb = super::class_set_jsonb::JsonRows::default();
+    let mut json_stores_jsonb = super::class_set_jsonb::JsonRows::default();
+    let mut json_atoms_jsonb = super::class_set_jsonb::JsonRows::default();
+    let mut json_artifacts_jsonb = super::class_set_jsonb::JsonRows::default();
     for (store_ordinal, store) in row.store_survey.stores.iter().enumerate() {
         ensure_not_cancelled(cancellation)?;
         let owner = store.owner.as_ref().map(class_columns);
-        conn.execute(
-            "INSERT INTO class_set_field_slot_stores VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
+        json_stores_jsonb.push(
+            &params![
                 index_id,
                 store_ordinal,
                 owner.as_ref().map(|columns| columns.kind),
@@ -1299,16 +755,14 @@ fn insert_index(
                 owner.as_ref().and_then(|columns| columns.rel_path),
                 owner.as_ref().and_then(|columns| columns.symbol_id),
                 &store.member,
-            ],
+            ][1..],
         )?;
     }
     for (artifact_ordinal, artifact) in row.artifacts.iter().enumerate() {
         ensure_not_cancelled(cancellation)?;
         let artifact_work = semantic_work_values(artifact.work);
-        conn.execute(
-            "INSERT INTO class_set_field_slot_artifacts VALUES(
-               ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
-            params![
+        json_artifacts_jsonb.push(
+            &params![
                 index_id,
                 artifact_ordinal,
                 &artifact.rel_path,
@@ -1329,15 +783,14 @@ fn insert_index(
                 artifact_work[13],
                 artifact_work[14],
                 artifact_work[15],
-            ],
+            ][1..],
         )?;
     }
     for (slot_ordinal, slot) in row.slots.iter().enumerate() {
         ensure_not_cancelled(cancellation)?;
         let owner = class_columns(&slot.owner);
-        conn.execute(
-            "INSERT INTO class_set_field_slots VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
+        json_slots_jsonb.push(
+            &params![
                 index_id,
                 slot_ordinal,
                 owner.kind,
@@ -1346,7 +799,7 @@ fn insert_index(
                 owner.rel_path,
                 owner.symbol_id,
                 &slot.member,
-            ],
+            ][1..],
         )?;
         for (atom_ordinal, atom) in slot.atoms.iter().enumerate() {
             ensure_not_cancelled(cancellation)?;
@@ -1359,10 +812,8 @@ fn insert_index(
                     ("unknown", None, Some(reason.as_str()))
                 }
             };
-            conn.execute(
-                "INSERT INTO class_set_field_slot_atoms VALUES(
-                   ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-                params![
+            json_atoms_jsonb.push(
+                &params![
                     index_id,
                     slot_ordinal,
                     atom_ordinal,
@@ -1380,10 +831,38 @@ fn insert_index(
                     atom.source.end_line,
                     atom.source.end_byte_column,
                     &atom.source.kind,
-                ],
+                ][1..],
             )?;
         }
     }
+    json_slots_jsonb.publish(
+        conn,
+        "class_set_field_slot_indexes",
+        "index_id",
+        index_id,
+        "slots_jsonb",
+    )?;
+    json_stores_jsonb.publish(
+        conn,
+        "class_set_field_slot_indexes",
+        "index_id",
+        index_id,
+        "stores_jsonb",
+    )?;
+    json_atoms_jsonb.publish(
+        conn,
+        "class_set_field_slot_indexes",
+        "index_id",
+        index_id,
+        "atoms_jsonb",
+    )?;
+    json_artifacts_jsonb.publish(
+        conn,
+        "class_set_field_slot_indexes",
+        "index_id",
+        index_id,
+        "artifacts_jsonb",
+    )?;
     Ok(index_id)
 }
 
@@ -1416,27 +895,6 @@ fn class_columns(class: &ClassSetFieldSlotClassRow) -> ClassColumns<'_> {
             symbol_id: Some(symbol_id),
         },
     }
-}
-
-fn semantic_work_values(work: SemanticWork) -> [usize; 16] {
-    [
-        work.source_bytes,
-        work.procedures,
-        work.blocks,
-        work.program_points,
-        work.values,
-        work.allocations,
-        work.call_sites,
-        work.memory_locations,
-        work.captures,
-        work.source_mappings,
-        work.evidence,
-        work.gaps,
-        work.events,
-        work.control_edges,
-        work.nested_entries,
-        work.owned_text_bytes,
-    ]
 }
 
 fn semantic_work_from_values(values: &[i64]) -> Result<SemanticWork> {
@@ -1515,17 +973,6 @@ fn digest(bytes: Vec<u8>, name: &str) -> Result<[u8; 32]> {
             "class-set field-slot {name} digest has {length} bytes"
         ))
     })
-}
-
-fn ensure_not_cancelled(cancellation: &CancellationToken) -> Result<()> {
-    super::ensure_store_not_cancelled(cancellation, "class-set field-slot publication cancelled")
-}
-
-fn ensure_optional_cancellation(cancellation: Option<&CancellationToken>) -> Result<()> {
-    match cancellation {
-        Some(cancellation) => ensure_not_cancelled(cancellation),
-        None => Ok(()),
-    }
 }
 
 #[cfg(test)]
@@ -1646,16 +1093,18 @@ mod tests {
     fn table_counts(store: &AnalyzerStore) -> [i64; 5] {
         let conn = store.read_conn().unwrap();
         [
-            "class_set_field_slot_indexes",
-            "class_set_field_slot_artifacts",
-            "class_set_field_slots",
-            "class_set_field_slot_atoms",
-            "class_set_field_slot_stores",
+            "COUNT(*)",
+            "COALESCE(SUM(json_array_length(artifacts_jsonb)),0)",
+            "COALESCE(SUM(json_array_length(slots_jsonb)),0)",
+            "COALESCE(SUM(json_array_length(atoms_jsonb)),0)",
+            "COALESCE(SUM(json_array_length(stores_jsonb)),0)",
         ]
-        .map(|table| {
-            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                row.get(0)
-            })
+        .map(|expression| {
+            conn.query_row(
+                &format!("SELECT {expression} FROM class_set_field_slot_indexes"),
+                [],
+                |row| row.get(0),
+            )
             .unwrap()
         })
     }
@@ -1758,25 +1207,80 @@ mod tests {
                 .lock()
                 .unwrap()
                 .query_row(
-                    "SELECT source_kind FROM class_set_field_slot_atoms LIMIT 1",
+                    "SELECT json_extract(atoms_jsonb,'$[0][15]') FROM class_set_field_slot_indexes LIMIT 1",
                     [],
                     |row| row.get(0),
                 )
                 .unwrap();
             assert_eq!(stored, *kind);
         }
-        let error = store
+        store
             .conn
             .lock()
             .unwrap()
             .execute(
-                "UPDATE class_set_field_slot_atoms SET source_kind='outside_vocabulary'",
+                "UPDATE class_set_field_slot_indexes SET
+             atoms_jsonb=jsonb_set(atoms_jsonb,'$[0][15]','outside_vocabulary'),
+             atoms_jsonb_bytes=length(jsonb_set(atoms_jsonb,'$[0][15]','outside_vocabulary'))",
                 [],
             )
-            .unwrap_err();
-        assert_eq!(
-            error.sqlite_error_code(),
-            Some(rusqlite::ErrorCode::ConstraintViolation)
+            .unwrap();
+        assert!(load(&store, &key()).unwrap_err().is_corrupt());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: all field-family scalar admission precedes JSONB decode"
+    )]
+    fn field_jsonb_scalar_admission_precedes_corrupt_payload() {
+        for (column, cap) in [
+            ("slot_count", MAX_FIELD_SLOTS),
+            ("atom_count", MAX_FIELD_SLOT_ATOMS),
+            ("artifact_count", MAX_FIELD_SLOT_ARTIFACTS),
+            ("store_survey_count", MAX_FIELD_SLOT_STORES),
+            ("payload_text_bytes", MAX_FIELD_SLOT_TEXT_BYTES),
+        ] {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let expected = row();
+            store
+                .publish_class_set_field_slot_index(expected.clone(), &CancellationToken::new())
+                .unwrap();
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(&format!(
+                    "PRAGMA ignore_check_constraints=ON;
+                 UPDATE class_set_field_slot_indexes SET {column}={}, atoms_jsonb=X'FF';",
+                    cap + 1,
+                ))
+                .unwrap();
+            assert!(
+                load(&store, &expected.key).unwrap_err().is_resource_bound(),
+                "{column}"
+            );
+        }
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let expected = row();
+        store
+            .publish_class_set_field_slot_index(expected.clone(), &CancellationToken::new())
+            .unwrap();
+        store.conn.lock().unwrap().execute_batch(
+            "PRAGMA ignore_check_constraints=ON; UPDATE class_set_field_slot_indexes SET atoms_jsonb=X'FF';"
+        ).unwrap();
+        assert!(load(&store, &expected.key).unwrap_err().is_corrupt());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("UPDATE class_set_field_slot_indexes SET artifacts_jsonb_bytes=-1;")
+            .unwrap();
+        let error = load(&store, &expected.key).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("negative class-set JSONB byte size"),
+            "{error}"
         );
     }
 
@@ -1830,8 +1334,9 @@ mod tests {
             .unwrap()
             .execute_batch(
                 "PRAGMA ignore_check_constraints=ON;
-                 UPDATE class_set_field_slot_artifacts
-                 SET artifact_public_digest=zeroblob(31);
+                 UPDATE class_set_field_slot_indexes
+                 SET artifacts_jsonb=jsonb_set(artifacts_jsonb,'$[0][2]',hex(zeroblob(31))),
+                     artifacts_jsonb_bytes=length(jsonb_set(artifacts_jsonb,'$[0][2]',hex(zeroblob(31))));
                  PRAGMA ignore_check_constraints=OFF;",
             )
             .unwrap();
@@ -1858,8 +1363,7 @@ mod tests {
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO class_set_field_slots VALUES(
-                   ?1,1,'external',NULL,'sample.Extra',NULL,'python:sample:extra','extra')",
+                "UPDATE class_set_field_slot_indexes SET slots_jsonb=jsonb_insert(slots_jsonb,'$[#]',json_array(1,'external',NULL,'sample.Extra',NULL,'python:sample:extra','extra')), slots_jsonb_bytes=length(jsonb_insert(slots_jsonb,'$[#]',json_array(1,'external',NULL,'sample.Extra',NULL,'python:sample:extra','extra'))) WHERE index_id=?1",
                 params![index_id],
             )
             .unwrap();
@@ -1886,7 +1390,11 @@ mod tests {
             .conn
             .lock()
             .unwrap()
-            .execute("DROP TABLE class_set_field_slot_artifacts", [])
+            .execute_batch(
+                "PRAGMA legacy_alter_table=ON;
+                 ALTER TABLE class_set_field_slot_indexes RENAME TO class_set_field_slot_indexes_gone;
+                 PRAGMA legacy_alter_table=OFF;",
+            )
             .unwrap();
 
         let error = load(&store, &expected.key).unwrap_err();
@@ -1898,7 +1406,7 @@ mod tests {
         let conn = store.conn.lock().unwrap();
         assert_eq!(
             conn.query_row(
-                "SELECT COUNT(*) FROM class_set_field_slot_indexes",
+                "SELECT COUNT(*) FROM class_set_field_slot_indexes_gone",
                 [],
                 |row| { row.get::<_, i64>(0) }
             )
@@ -2201,7 +1709,7 @@ mod tests {
         );
         assert_eq!(
             conn.query_row(
-                "SELECT COUNT(*) FROM class_set_field_slot_stores WHERE owner_kind IS NULL",
+                "SELECT COUNT(*) FROM class_set_field_slot_indexes, json_each(stores_jsonb) AS entry WHERE json_extract(entry.value,'$[1]') IS NULL",
                 [],
                 |row| row.get::<_, i64>(0),
             )
@@ -2313,22 +1821,10 @@ mod tests {
                     "class_set_field_slot_index",
                     "sqlite_autoindex_class_set_field_slot_indexes_1",
                 ),
-                (
-                    "class_set_field_slots",
-                    "sqlite_autoindex_class_set_field_slots_1",
-                ),
-                (
-                    "class_set_field_slot_stores",
-                    "sqlite_autoindex_class_set_field_slot_stores_1",
-                ),
-                (
-                    "class_set_field_slot_atoms",
-                    "sqlite_autoindex_class_set_field_slot_atoms_1",
-                ),
-                (
-                    "class_set_field_slot_artifacts",
-                    "sqlite_autoindex_class_set_field_slot_artifacts_1",
-                ),
+                ("class_set_field_slots", "INTEGER PRIMARY KEY"),
+                ("class_set_field_slot_stores", "INTEGER PRIMARY KEY"),
+                ("class_set_field_slot_atoms", "INTEGER PRIMARY KEY"),
+                ("class_set_field_slot_artifacts", "INTEGER PRIMARY KEY"),
                 (
                     "prune_old_class_set_field_slot_indexes",
                     "class_set_field_slot_indexes_recent",
@@ -2339,7 +1835,11 @@ mod tests {
                     state,
                     name,
                     expected,
-                    &["AUTOMATIC", "TEMP B-TREE", "SCAN "],
+                    if expected == "INTEGER PRIMARY KEY" {
+                        &["AUTOMATIC"]
+                    } else {
+                        &["AUTOMATIC", "TEMP B-TREE", "SCAN "]
+                    },
                 );
             }
         }

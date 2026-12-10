@@ -1,15 +1,18 @@
 //! Structural identity of two parsed subtrees, with explicit open reasons.
-use super::lexical_environment::{BindingOfOutcome, EnvironmentFileResult, binding_of};
+use super::lexical_environment::{
+    BindingOfOutcome, EnvironmentFileResult, WILDCARD_IMPORT_NAME, binding_of,
+    binding_of_with_ancestry,
+};
 use super::occurrences::Namespace;
 use super::resolution::BindingKind;
-use crate::analyzer::languages::language_support_for_hook;
+use crate::analyzer::languages::{LanguageSupport, language_support_for_hook};
 use crate::analyzer::{CodeUnit, CodeUnitType};
 use crate::analyzer::{Language, Range};
 use brokk_bifrost_core::analyzer::tree_walk::has_child_of_kind as has_direct_token;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-pub(super) const MAX_COMPARISON_TREE_NODES: usize = 4096;
+pub const MAX_COMPARISON_TREE_NODES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityOpenReason {
@@ -21,6 +24,7 @@ pub enum IdentityOpenReason {
     MemberResolutionUnavailable,
     AmbiguousMember,
     DeferredBody,
+    OptionalSyntax,
     UnprovenActivation,
 }
 
@@ -155,6 +159,31 @@ fn transparent_wrapper_child<'tree>(node: Node<'tree>, kinds: &[&str]) -> Option
     (kinds.contains(&node.kind()) && node.named_child_count() == 1)
         .then(|| node.named_child(0))
         .flatten()
+}
+
+/// Peel a direct identity wrapper. The outer `None` signals the scan limit;
+/// `Some(None)` means the child is not a peelable wrapper.
+pub fn wrapper_content<'tree>(
+    child: Option<Node<'tree>>,
+    kinds: &[&str],
+) -> Option<Option<Node<'tree>>> {
+    let Some(child) = child else {
+        return Some(None);
+    };
+    let Some(mut node) = transparent_wrapper_child(child, kinds) else {
+        return Some(None);
+    };
+    for _ in 1..MAX_COMPARISON_TREE_NODES {
+        let Some(inner) = transparent_wrapper_child(node, kinds) else {
+            return Some(Some(node));
+        };
+        node = inner;
+    }
+    if transparent_wrapper_child(node, kinds).is_some() {
+        None
+    } else {
+        Some(Some(node))
+    }
 }
 
 fn receiver_member_parts(node: Node<'_>, language: Language) -> Option<(Node<'_>, Node<'_>)> {
@@ -422,6 +451,200 @@ fn same_member_lookup_scope<B: IdentityBudget>(
     Ok(true)
 }
 
+/// Refute a repeated-condition candidate using only parsed structure. Parentheses
+/// around one expression, whitespace and comments are ignored; operand order and
+/// all other syntax are retained. Unresolved names never establish a difference
+/// when their spellings match. This is a refutation, not a proof of equality.
+pub(super) fn structurally_distinct_condition<P: IdentityProofs, B: IdentityBudget>(
+    earlier: Node<'_>,
+    later: Node<'_>,
+    context: &ComparisonContext<'_, P>,
+    budget: &mut B,
+) -> Result<bool, IdentityOpenReason> {
+    if earlier.has_error() || later.has_error() || earlier.is_missing() || later.is_missing() {
+        return Err(IdentityOpenReason::SyntaxRecovery);
+    }
+    let mut stack = vec![(earlier, later)];
+    let mut visited = 0;
+    let support = language_support_for_hook(context.language, "structural_identity");
+    let wrapper_kinds = support.map_or(&[][..], |support| {
+        support.identity_transparent_wrapper_kinds()
+    });
+    while let Some((left, right)) = stack.pop() {
+        budget.visit(left, &mut visited, stack.len())?;
+        budget.visit(right, &mut visited, stack.len())?;
+        if left.has_error() || right.has_error() || left.is_missing() || right.is_missing() {
+            return Err(IdentityOpenReason::SyntaxRecovery);
+        }
+        if context.language == Language::Ruby {
+            match ruby_statement_pairs(left, right, stack.len(), budget)? {
+                RubyStatementPairs::NotStatementLists => {}
+                RubyStatementPairs::DifferentCounts => return Ok(true),
+                RubyStatementPairs::Pairs(pairs) => {
+                    stack.extend(pairs.into_iter().rev());
+                    continue;
+                }
+            }
+        }
+        // Match the identity comparator's wrapper handling exactly. In
+        // particular, a named comment prevents peeling a wrapper.
+        if left.kind() != right.kind() {
+            if let Some(inner) = transparent_wrapper_child(left, wrapper_kinds) {
+                stack.push((inner, right));
+                continue;
+            }
+            if let Some(inner) = transparent_wrapper_child(right, wrapper_kinds) {
+                stack.push((left, inner));
+                continue;
+            }
+        }
+        if left.kind() == right.kind()
+            && let Some(support) = support
+        {
+            let left_keeps = support
+                .identity_keeps_child_wrapper(left)
+                .ok_or(IdentityOpenReason::ComparisonBudget)?;
+            let right_keeps = support
+                .identity_keeps_child_wrapper(right)
+                .ok_or(IdentityOpenReason::ComparisonBudget)?;
+            if left_keeps != right_keeps {
+                return Ok(true);
+            }
+        }
+        if left.kind() != right.kind() {
+            // The identity comparator can equate bare and qualified current or
+            // enclosing-type members; unresolved resolution must remain open.
+            if let Some(spec) = support.and_then(|support| support.branch_current_object_fields()) {
+                let possible_member = |node: Node<'_>| {
+                    spec.member(node).is_some()
+                        || spec.receiver_and_member(node).is_some()
+                        || receiver_member_parts(node, context.language).is_some()
+                };
+                if possible_member(left) || possible_member(right) {
+                    continue;
+                }
+            }
+            return Ok(true);
+        }
+        // These comparator branches can equate different receiver spellings
+        // or declaration names; do not bypass their semantic proof.
+        let support = language_support_for_hook(context.language, "structural_identity");
+        let special_field = support
+            .and_then(|support| support.branch_current_object_fields())
+            .is_some_and(|spec| spec.member(left).is_some() || spec.member(right).is_some());
+        if special_field
+            || left.kind() == "field_access"
+            || (context.language == Language::Java && left.kind() == "method_invocation")
+            || receiver_member_parts(left, context.language).is_some()
+            || receiver_member_parts(right, context.language).is_some()
+        {
+            // Method/receiver identity may be unresolved or equivalent despite
+            // its spelling. Arguments are independent of that choice; only
+            // compare them when both calls expose their argument lists.
+            if let (Some(left_args), Some(right_args)) = (
+                left.child_by_field_name("arguments"),
+                right.child_by_field_name("arguments"),
+            ) {
+                stack.push((left_args, right_args));
+            }
+            continue;
+        }
+        if is_nested_callable(left, context.language) {
+            // Local binders can be alpha-renamed by the identity comparator.
+            continue;
+        }
+        let (left_children, _) = identity_children(left, support, stack.len(), budget)?;
+        let (right_children, _) = identity_children(right, support, stack.len(), budget)?;
+        if left_children.len() != right_children.len() {
+            return Ok(true);
+        }
+        if left_children.is_empty() {
+            let left_text = context
+                .source
+                .get(left.byte_range())
+                .ok_or(IdentityOpenReason::SyntaxRecovery)?;
+            let right_text = context
+                .source
+                .get(right.byte_range())
+                .ok_or(IdentityOpenReason::SyntaxRecovery)?;
+            if left_text != right_text {
+                // compare_trees cannot establish identical value references
+                // with different spellings, except paired subtree binders;
+                // those and member selectors are deferred below. This is a
+                // structural identity refutation, not value inequality.
+                if matches!(left.kind(), "identifier" | "simple_identifier") {
+                    let roles = (
+                        identifier_role(left, budget)?,
+                        identifier_role(right, budget)?,
+                    );
+                    if roles != (IdentifierRole::Value, IdentifierRole::Value) {
+                        continue;
+                    }
+                    let subtree_binding = |name: &str, subtree: Node<'_>| {
+                        context
+                            .env
+                            .bindings_named(name)
+                            .iter()
+                            .copied()
+                            .any(|index| {
+                                subtree_local_binding(context.env, index, subtree)
+                                    || subtree_callable_binding(context.env, index, subtree)
+                            })
+                    };
+                    if subtree_binding(left_text, earlier) || subtree_binding(right_text, later) {
+                        continue;
+                    }
+                }
+                return Ok(true);
+            }
+            if matches!(left.kind(), "identifier" | "simple_identifier")
+                && identifier_role(left, budget)? == IdentifierRole::Value
+                && identifier_role(right, budget)? == IdentifierRole::Value
+            {
+                let binding = |node: Node<'_>| match binding_of(
+                    context.env,
+                    left_text,
+                    node.start_byte(),
+                    Some(Namespace::Value),
+                ) {
+                    BindingOfOutcome::Reached(index)
+                    | BindingOfOutcome::Shadowed { winner: index, .. } => Some(index),
+                    _ => None,
+                };
+                if let (Some(a), Some(b)) = (binding(left), binding(right)) {
+                    let same_redeclared_local =
+                        matches!(context.language, Language::Go | Language::Ruby)
+                            && context.env.bindings[a].kind == BindingKind::Local
+                            && context.env.bindings[b].kind == BindingKind::Local
+                            && context.env.bindings[a].declaring_scope
+                                == context.env.bindings[b].declaring_scope;
+                    if a != b
+                        && ordinary_binding(context.env, a)
+                        && ordinary_binding(context.env, b)
+                        && !same_redeclared_local
+                        && !subtree_local_binding(context.env, a, earlier)
+                        && !subtree_local_binding(context.env, b, later)
+                        && !subtree_callable_binding(context.env, a, earlier)
+                        && !subtree_callable_binding(context.env, b, later)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            continue;
+        }
+        for ((left_field, left_child), (right_field, right_child)) in
+            left_children.into_iter().zip(right_children).rev()
+        {
+            if left_field != right_field {
+                return Ok(true);
+            }
+            stack.push((left_child, right_child));
+        }
+    }
+    Ok(false)
+}
+
 /// Compare two subtrees node for node.
 ///
 /// A nested callable or local class at matching positions makes an otherwise
@@ -449,6 +672,12 @@ pub fn compare_trees<P: IdentityProofs, B: IdentityBudget>(
     let wrapper_kinds = support.map_or(&[][..], |support| {
         support.identity_transparent_wrapper_kinds()
     });
+    let literal_text_kinds =
+        support.map_or(&[][..], |support| support.identity_literal_text_kinds());
+    let literal_code_delimiters = support.map_or(&[][..], |support| {
+        support.identity_literal_code_delimiters()
+    });
+    let token_gap_kinds = support.map_or(&[][..], |support| support.identity_token_gap_kinds());
     let receiver_lookup = support.map_or(ReceiverLookupPolicy::ProofRequired, |support| {
         support.identity_receiver_lookup()
     });
@@ -462,6 +691,7 @@ pub fn compare_trees<P: IdentityProofs, B: IdentityBudget>(
     let mut reads = Vec::new();
     let mut receiver_determined_members = HashSet::new();
     let mut deferred = false;
+    let mut optional_syntax = false;
     let mut visited = 0;
     while let Some((left, right, nested)) = stack.pop() {
         if let Err(reason) = budget.step() {
@@ -474,35 +704,21 @@ pub fn compare_trees<P: IdentityProofs, B: IdentityBudget>(
         if left.has_error() || right.has_error() || left.is_missing() || right.is_missing() {
             return IdentityVerdict::Open(IdentityOpenReason::SyntaxRecovery);
         }
-        // Ruby `then` and `else` are statement lists; only
-        // their statements are compared.
-        let ruby_statement_list = |node: Node<'_>| matches!(node.kind(), "then" | "else");
-        if language == Language::Ruby && ruby_statement_list(left) && ruby_statement_list(right) {
-            if left.child_count() > MAX_COMPARISON_TREE_NODES
-                || right.child_count() > MAX_COMPARISON_TREE_NODES
-                || stack.len() + left.child_count() > MAX_COMPARISON_TREE_NODES
-            {
-                return IdentityVerdict::Open(IdentityOpenReason::ComparisonBudget);
-            }
-            let left_statements = match bounded_named_statements(left, stack.len(), budget) {
-                Ok(children) => children,
+        if language == Language::Ruby {
+            match ruby_statement_pairs(left, right, stack.len(), budget) {
+                Ok(RubyStatementPairs::NotStatementLists) => {}
+                Ok(RubyStatementPairs::DifferentCounts) => return IdentityVerdict::Distinct,
+                Ok(RubyStatementPairs::Pairs(pairs)) => {
+                    stack.extend(
+                        pairs
+                            .into_iter()
+                            .rev()
+                            .map(|(left, right)| (left, right, nested)),
+                    );
+                    continue;
+                }
                 Err(reason) => return IdentityVerdict::Open(reason),
-            };
-            let right_statements = match bounded_named_statements(right, stack.len(), budget) {
-                Ok(children) => children,
-                Err(reason) => return IdentityVerdict::Open(reason),
-            };
-            if left_statements.len() != right_statements.len() {
-                return IdentityVerdict::Distinct;
             }
-            stack.extend(
-                left_statements
-                    .into_iter()
-                    .zip(right_statements)
-                    .rev()
-                    .map(|(left, right)| (left, right, nested)),
-            );
-            continue;
         }
         // A one-expression wrapper has no independent value or binding. Peel
         // it on either side before comparing kinds and reference identities.
@@ -514,6 +730,19 @@ pub fn compare_trees<P: IdentityProofs, B: IdentityBudget>(
             if let Some(inner) = transparent_wrapper_child(right, wrapper_kinds) {
                 stack.push((left, inner, nested));
                 continue;
+            }
+        }
+        if left.kind() == right.kind()
+            && let Some(support) = support
+        {
+            let (Some(left_keeps), Some(right_keeps)) = (
+                support.identity_keeps_child_wrapper(left),
+                support.identity_keeps_child_wrapper(right),
+            ) else {
+                return IdentityVerdict::Open(IdentityOpenReason::ComparisonBudget);
+            };
+            if left_keeps != right_keeps {
+                return IdentityVerdict::Distinct;
             }
         }
         if !nested
@@ -775,20 +1004,25 @@ pub fn compare_trees<P: IdentityProofs, B: IdentityBudget>(
             if !same_member(left_name, right_name, source, members) {
                 return IdentityVerdict::Distinct;
             }
-            let mut left_children = match bounded_non_extra_children(left, stack.len(), budget) {
-                Ok(children) => children,
-                Err(reason) => return IdentityVerdict::Open(reason),
-            }
-            .into_iter()
-            .filter(|(field, _)| *field != Some("name"))
-            .collect::<Vec<_>>();
-            let mut right_children = match bounded_non_extra_children(right, stack.len(), budget) {
-                Ok(children) => children,
-                Err(reason) => return IdentityVerdict::Open(reason),
-            }
-            .into_iter()
-            .filter(|(field, _)| *field != Some("name"))
-            .collect::<Vec<_>>();
+            let (left_children, left_unlisted) =
+                match identity_children(left, support, stack.len(), budget) {
+                    Ok(children) => children,
+                    Err(reason) => return IdentityVerdict::Open(reason),
+                };
+            let (right_children, right_unlisted) =
+                match identity_children(right, support, stack.len(), budget) {
+                    Ok(children) => children,
+                    Err(reason) => return IdentityVerdict::Open(reason),
+                };
+            optional_syntax |= left_unlisted != right_unlisted;
+            let mut left_children = left_children
+                .into_iter()
+                .filter(|(field, _)| *field != Some("name"))
+                .collect::<Vec<_>>();
+            let mut right_children = right_children
+                .into_iter()
+                .filter(|(field, _)| *field != Some("name"))
+                .collect::<Vec<_>>();
             // Java method invocation uses the method namespace. A local or
             // parameter of the same name does not shadow a method call.
             let left_this = explicit_this_receiver(left);
@@ -820,14 +1054,59 @@ pub fn compare_trees<P: IdentityProofs, B: IdentityBudget>(
         {
             return IdentityVerdict::Open(IdentityOpenReason::ComparisonBudget);
         }
-        let left_children = match bounded_non_extra_children(left, stack.len(), budget) {
-            Ok(children) => children,
-            Err(reason) => return IdentityVerdict::Open(reason),
-        };
-        let right_children = match bounded_non_extra_children(right, stack.len(), budget) {
-            Ok(children) => children,
-            Err(reason) => return IdentityVerdict::Open(reason),
-        };
+        // Hidden grammar tokens are not children. A literal node that has
+        // children still carries their text, which must match.
+        if literal_text_kinds.contains(&left.kind()) {
+            match (
+                uncovered_text(left, source, literal_code_delimiters, budget),
+                uncovered_text(right, source, literal_code_delimiters, budget),
+            ) {
+                (Ok(Some(left_text)), Ok(Some(right_text))) => {
+                    if left_text != right_text {
+                        return IdentityVerdict::Distinct;
+                    }
+                }
+                (Ok(_), Ok(_)) => return IdentityVerdict::Open(IdentityOpenReason::SyntaxRecovery),
+                (Err(reason), _) | (_, Err(reason)) => return IdentityVerdict::Open(reason),
+            }
+        }
+        if token_gap_kinds.contains(&left.kind()) {
+            match (
+                uncovered_text(left, source, &[], budget),
+                uncovered_text(right, source, &[], budget),
+            ) {
+                (Ok(Some(left_text)), Ok(Some(right_text))) => {
+                    // Tree-sitter hides one lexical token per gap. Multiple Rust
+                    // separator tokens are a compile error, so trim is enough.
+                    // This compares selected token values, not source syntax.
+                    let left_tokens = left_text.iter().filter_map(|&(index, text)| {
+                        let token = text.trim();
+                        (!token.is_empty()).then_some((index, token))
+                    });
+                    let right_tokens = right_text.iter().filter_map(|&(index, text)| {
+                        let token = text.trim();
+                        (!token.is_empty()).then_some((index, token))
+                    });
+                    // Whitespace-only gaps emit nothing, matching absent gaps.
+                    if !left_tokens.eq(right_tokens) {
+                        return IdentityVerdict::Distinct;
+                    }
+                }
+                (Ok(_), Ok(_)) => return IdentityVerdict::Open(IdentityOpenReason::SyntaxRecovery),
+                (Err(reason), _) | (_, Err(reason)) => return IdentityVerdict::Open(reason),
+            }
+        }
+        let (left_children, left_unlisted) =
+            match identity_children(left, support, stack.len(), budget) {
+                Ok(children) => children,
+                Err(reason) => return IdentityVerdict::Open(reason),
+            };
+        let (right_children, right_unlisted) =
+            match identity_children(right, support, stack.len(), budget) {
+                Ok(children) => children,
+                Err(reason) => return IdentityVerdict::Open(reason),
+            };
+        optional_syntax |= left_unlisted != right_unlisted;
         if left_children.len() != right_children.len() {
             return IdentityVerdict::Distinct;
         }
@@ -973,7 +1252,38 @@ pub fn compare_trees<P: IdentityProofs, B: IdentityBudget>(
                 None => binding_of(env, spelling, node.start_byte(), Some(Namespace::Value)),
             }
         };
-        let (a, b) = match (resolve(left, name), resolve(right, other_name)) {
+        let (outcomes, ancestries) = if language == Language::Rust {
+            let (a, left_ancestry) =
+                binding_of_with_ancestry(env, name, left.start_byte(), Some(Namespace::Value));
+            let (b, right_ancestry) = binding_of_with_ancestry(
+                env,
+                other_name,
+                right.start_byte(),
+                Some(Namespace::Value),
+            );
+            ((a, b), (left_ancestry, right_ancestry))
+        } else {
+            (
+                (resolve(left, name), resolve(right, other_name)),
+                (None, None),
+            )
+        };
+        if language == Language::Rust
+            && (matches!(outcomes.0, BindingOfOutcome::NoBinding)
+                || matches!(outcomes.1, BindingOfOutcome::NoBinding))
+            && !env.bindings_named(WILDCARD_IMPORT_NAME).is_empty()
+            && ((matches!(outcomes.0, BindingOfOutcome::NoBinding)
+                && ancestries.0.as_deref().is_some_and(|ancestry| {
+                    env.has_visible_wildcard_in(left.start_byte(), ancestry)
+                }))
+                || (matches!(outcomes.1, BindingOfOutcome::NoBinding)
+                    && ancestries.1.as_deref().is_some_and(|ancestry| {
+                        env.has_visible_wildcard_in(right.start_byte(), ancestry)
+                    })))
+        {
+            return IdentityVerdict::Open(IdentityOpenReason::NonLocalReference);
+        }
+        let (a, b) = match outcomes {
             (BindingOfOutcome::Reached(a), BindingOfOutcome::Reached(b)) => (a, b),
             (
                 BindingOfOutcome::Shadowed { winner: a, .. },
@@ -989,6 +1299,12 @@ pub fn compare_trees<P: IdentityProofs, B: IdentityBudget>(
             (BindingOfOutcome::NoBinding, BindingOfOutcome::NoBinding) if name == other_name => {
                 if enclosing_binders.contains(&name) {
                     return IdentityVerdict::Open(IdentityOpenReason::LexicalBindingUnavailable);
+                }
+                if language == Language::Rust
+                    && ancestries.0.as_ref().and_then(|ancestry| ancestry.last())
+                        != ancestries.1.as_ref().and_then(|ancestry| ancestry.last())
+                {
+                    return IdentityVerdict::Open(IdentityOpenReason::NonLocalReference);
                 }
                 continue;
             }
@@ -1078,7 +1394,10 @@ pub fn compare_trees<P: IdentityProofs, B: IdentityBudget>(
             return IdentityVerdict::Distinct;
         }
     }
-    if deferred {
+    // An unclassified comma difference takes precedence over deferred body names.
+    if optional_syntax {
+        IdentityVerdict::Open(IdentityOpenReason::OptionalSyntax)
+    } else if deferred {
         IdentityVerdict::Open(IdentityOpenReason::DeferredBody)
     } else {
         IdentityVerdict::Identical
@@ -1236,6 +1555,153 @@ pub(super) fn bounded_named_statements<'tree, B: IdentityBudget>(
         .map(|(_, child)| child)
         .filter(Node::is_named)
         .collect())
+}
+
+enum RubyStatementPairs<'tree> {
+    NotStatementLists,
+    DifferentCounts,
+    Pairs(Vec<(Node<'tree>, Node<'tree>)>),
+}
+
+/// Ruby `then` and `else` are statement lists: only their named statements
+/// are compared, so an optional `then` keyword or `;` terminator, which the
+/// grammar keeps as an anonymous child, never distinguishes two lists.
+fn ruby_statement_pairs<'tree, B: IdentityBudget>(
+    left: Node<'tree>,
+    right: Node<'tree>,
+    pending: usize,
+    budget: &mut B,
+) -> Result<RubyStatementPairs<'tree>, IdentityOpenReason> {
+    let statement_list = |node: Node<'_>| matches!(node.kind(), "then" | "else");
+    if !(statement_list(left) && statement_list(right)
+        || left.kind() == "do" && right.kind() == "do")
+    {
+        return Ok(RubyStatementPairs::NotStatementLists);
+    }
+    let left_statements = bounded_named_statements(left, pending, budget)?;
+    let right_statements = bounded_named_statements(right, pending, budget)?;
+    if left_statements.len() != right_statements.len() {
+        return Ok(RubyStatementPairs::DifferentCounts);
+    }
+    Ok(RubyStatementPairs::Pairs(
+        left_statements.into_iter().zip(right_statements).collect(),
+    ))
+}
+
+/// The text of `node` that none of its children cover, each piece keyed by
+/// the number of non-extra children before it. Extras cover their text but
+/// do not count. `None` when a range is not on a character boundary of `source`.
+/// Delimited embedded code may have whitespace gaps, which are not literal data;
+/// unexpected non-whitespace gaps or delimiter shapes fail closed.
+fn uncovered_text<'source, B: IdentityBudget>(
+    node: Node<'_>,
+    source: &'source str,
+    code_delimiters: &[(&str, &str)],
+    budget: &mut B,
+) -> Result<Option<Vec<(usize, &'source str)>>, IdentityOpenReason> {
+    let mut pieces = Vec::new();
+    let mut position = node.start_byte();
+    let mut cursor = node.walk();
+    let mut index = 0;
+    let mut code_close = None;
+    if cursor.goto_first_child() {
+        loop {
+            budget.step()?;
+            let child = cursor.node();
+            if child.start_byte() > position {
+                let Some(piece) = source.get(position..child.start_byte()) else {
+                    return Ok(None);
+                };
+                if code_close.is_some() {
+                    if !piece.trim().is_empty() {
+                        return Err(IdentityOpenReason::SyntaxRecovery);
+                    }
+                } else {
+                    pieces.push((index, piece));
+                }
+            }
+            position = child.end_byte();
+            if !child.is_extra() {
+                if let Some(close) = code_close {
+                    if child.kind() == close {
+                        code_close = None;
+                    } else if code_delimiters
+                        .iter()
+                        .any(|(open, close)| child.kind() == *open || child.kind() == *close)
+                    {
+                        return Err(IdentityOpenReason::SyntaxRecovery);
+                    }
+                } else if let Some((_, close)) = code_delimiters
+                    .iter()
+                    .find(|(open, _)| child.kind() == *open)
+                {
+                    code_close = Some(*close);
+                } else if code_delimiters
+                    .iter()
+                    .any(|(_, close)| child.kind() == *close)
+                {
+                    return Err(IdentityOpenReason::SyntaxRecovery);
+                }
+                index += 1;
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    if code_close.is_some() {
+        return Err(IdentityOpenReason::SyntaxRecovery);
+    }
+    if node.end_byte() > position {
+        let Some(piece) = source.get(position..node.end_byte()) else {
+            return Ok(None);
+        };
+        pieces.push((index, piece));
+    }
+    Ok(Some(pieces))
+}
+
+type IdentityChildren<'tree> = (Vec<(Option<&'static str>, Node<'tree>)>, bool);
+
+/// Select the same children for both identity and structural refutation.
+/// A trailing comma, an anonymous `,` after a named child and before the
+/// anonymous closing child, is dropped in every parent. The flag reports one
+/// whose parent kind the language has not classified as optional, so a
+/// difference in its presence stays open instead of proven equal. Literal-text
+/// and token-gap parents key their uncovered text by child index, so nothing
+/// is dropped from them.
+fn identity_children<'tree, B: IdentityBudget>(
+    node: Node<'tree>,
+    support: Option<&dyn LanguageSupport>,
+    pending: usize,
+    budget: &mut B,
+) -> Result<IdentityChildren<'tree>, IdentityOpenReason> {
+    let children = bounded_non_extra_children(node, pending, budget)?;
+    if support.is_some_and(|s| {
+        s.identity_literal_text_kinds().contains(&node.kind())
+            || s.identity_token_gap_kinds().contains(&node.kind())
+    }) {
+        return Ok((children, false));
+    }
+    let mut kept = Vec::with_capacity(children.len());
+    let mut unlisted_comma = false;
+    for (index, &entry) in children.iter().enumerate() {
+        let child = entry.1;
+        let trailing_comma = !child.is_named()
+            && child.kind() == ","
+            && index > 0
+            && children[index - 1].1.is_named()
+            && index + 2 == children.len()
+            && !children[index + 1].1.is_named();
+        unlisted_comma |= trailing_comma
+            && !support.is_some_and(|s| s.identity_trailing_comma_kinds().contains(&node.kind()));
+        let optional = trailing_comma
+            || support.is_some_and(|s| s.identity_optional_child(node, &children, index));
+        if !optional {
+            kept.push(entry);
+        }
+    }
+    Ok((kept, unlisted_comma))
 }
 
 /// Admit each inspected child before filtering or retaining it. A bounded
@@ -1444,4 +1910,115 @@ pub(super) fn php_callable_has_by_ref_capture(node: Node<'_>) -> bool {
                 || has_direct_token(use_clause, "reference_modifier")
                 || has_direct_token(use_clause, "&")
         })
+}
+
+/// Position-free identity of a facts node and its ancestor chain.
+pub fn canonical_ast_key_with_visit(
+    facts: &super::facts::FileFacts,
+    node_id: u32,
+    mut visit: impl FnMut(&super::facts::NormalizedNode) -> bool,
+) -> Option<String> {
+    let mut segments = Vec::new();
+    let mut current = Some(node_id);
+    while let Some(node_id) = current {
+        let node = facts.node(node_id);
+        if !visit(node) {
+            return None;
+        }
+        segments.push((
+            node.kind.label(),
+            node.name.map(|name| name.text(facts.source())),
+        ));
+        current = node.parent;
+    }
+    segments.reverse();
+    let semantic_key = bounded_canonical_ast_key(&segments)?;
+    Some(semantic_key)
+}
+
+const MAX_CANONICAL_AST_KEY_BYTES: usize = 256;
+
+/// Serialize an ancestor chain into a canonical AST key that fits the stable
+/// identity limit. Deeply nested matches (closures in closures, generated
+/// code) can exceed it, so the middle of the chain is deterministically
+/// replaced by a digest segment while the outermost and innermost context is
+/// kept verbatim; the digest covers the full chain, so distinct chains keep
+/// distinct keys.
+fn bounded_canonical_ast_key(segments: &[(&str, Option<&str>)]) -> Option<String> {
+    let full = serde_json::to_string(segments).ok()?;
+    if full.len() <= MAX_CANONICAL_AST_KEY_BYTES {
+        return Some(full);
+    }
+    let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(full.as_bytes()).into();
+    let mut elided_name = String::with_capacity(33);
+    elided_name.push('h');
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        write!(elided_name, "{byte:02x}").ok()?;
+    }
+    for keep in (0..=3usize).rev() {
+        if segments.len() < keep.saturating_mul(2) {
+            continue;
+        }
+        let mut compact: Vec<(&str, Option<&str>)> = Vec::with_capacity(keep * 2 + 1);
+        compact.extend_from_slice(&segments[..keep]);
+        compact.push(("elided", Some(elided_name.as_str())));
+        compact.extend_from_slice(&segments[segments.len() - keep..]);
+        let key = serde_json::to_string(&compact).ok()?;
+        if key.len() <= MAX_CANONICAL_AST_KEY_BYTES {
+            return Some(key);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod canonical_key_tests {
+    use super::bounded_canonical_ast_key;
+
+    #[test]
+    fn canonical_ast_keys_stay_within_the_stable_identity_limit() {
+        let shallow = vec![("module", None), ("function", Some("run"))];
+        let key = bounded_canonical_ast_key(&shallow).expect("shallow key");
+        assert_eq!(key, serde_json::to_string(&shallow).expect("json"));
+
+        // A chain deep enough to overflow 256 bytes verbatim (closures in
+        // closures) must still produce a valid bounded key that keeps the
+        // outermost and innermost context and stays deterministic.
+        let deep: Vec<(&str, Option<&str>)> = (0..40)
+            .map(|depth| {
+                if depth % 2 == 0 {
+                    ("call", Some("unwrap_or_else_with_a_long_name"))
+                } else {
+                    ("lambda", None)
+                }
+            })
+            .collect();
+        let key = bounded_canonical_ast_key(&deep).expect("bounded key");
+        assert!(key.len() <= 256, "key must fit the identity limit: {key}");
+        let segments: Vec<(String, Option<String>)> =
+            serde_json::from_str(&key).expect("bounded key stays canonical JSON");
+        assert!(
+            segments.iter().any(|(kind, name)| kind == "elided"
+                && name.as_deref().is_some_and(|name| name.starts_with('h'))),
+            "long chains elide their middle: {key}"
+        );
+        assert_eq!(
+            segments.first().map(|(kind, _)| kind.as_str()),
+            Some("call")
+        );
+        assert_eq!(
+            segments.last().map(|(kind, _)| kind.as_str()),
+            Some("lambda")
+        );
+        assert_eq!(
+            bounded_canonical_ast_key(&deep).expect("deterministic"),
+            key
+        );
+
+        // Distinct chains must keep distinct keys even when both are elided.
+        let mut other = deep.clone();
+        other[20] = ("call", Some("a_different_middle_segment"));
+        assert_ne!(bounded_canonical_ast_key(&other).expect("other key"), key);
+    }
 }

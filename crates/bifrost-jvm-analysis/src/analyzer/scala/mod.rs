@@ -11,7 +11,6 @@ mod scalar;
 mod semantic;
 mod semantic_adaptation;
 mod source_facts;
-pub(crate) mod source_publication;
 #[doc(hidden)]
 pub mod source_storage;
 mod structural;
@@ -110,8 +109,6 @@ use brokk_bifrost_analysis::analyzer::languages::ready_preflight;
 
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState;
 
-use brokk_bifrost_core::analyzer::type_relations::TypeRelation;
-
 use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
 
 use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupOutcome;
@@ -123,8 +120,6 @@ use brokk_bifrost_analysis::analyzer::usages::get_type::TypeLookupOutcome;
 use crate::analyzer::usages::get_type::resolve_scala_type_bounded;
 
 use brokk_bifrost_analysis::analyzer::usages::inverted_edges::UsageEdgesCache;
-
-use brokk_bifrost_analysis::analyzer::usages::inverted_edges::weight_usage_edges;
 
 use crate::analyzer::usages::scala_graph::ScalaDeadCodeBulkContext;
 
@@ -139,10 +134,6 @@ use crate::analyzer::usages::scala_graph::build_scala_usage_edge_weights;
 use crate::analyzer::usages::scala_graph::dead_code_bulk_eligibility;
 
 use brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem;
-
-use brokk_bifrost_core::analyzer::weighted_cache::build_weighted_cache;
-
-use brokk_bifrost_core::analyzer::weighted_cache::weight_project_file_set;
 
 use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 
@@ -163,8 +154,6 @@ use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
 use brokk_bifrost_core::analyzer::config::JvmAnalyzerConfig;
 
 use brokk_bifrost_core::analyzer::model::Language;
-
-use brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo;
 
 use brokk_bifrost_core::analyzer::project::Project;
 
@@ -202,10 +191,9 @@ use brokk_bifrost_core::analyzer::{
     RelationalDefinitionQuestion, RelationalDefinitionValue, RelationalName,
     RelationalPointOutcome,
 };
-use moka::sync::Cache;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) use brokk_bifrost_jvm::scala::graph::inverted::ProjectTypes as ScalaProjectTypes;
 
@@ -218,7 +206,7 @@ pub(crate) use brokk_bifrost_jvm::proof::{
 };
 use brokk_bifrost_jvm::scala::graph::inverted::{
     ScalaProjectTypesSeed, ScalaProjectTypesSweep, ScalaSourceFactsCache,
-    new_scala_source_facts_cache,
+    new_scala_source_facts_cache_budgeted,
 };
 pub(crate) use brokk_bifrost_jvm::scala::graph_support::{
     ScalaCallableFactsIndex, ScalaDefinitionIndex, ScalaFileFacts, ScalaFileFactsProvider,
@@ -310,6 +298,7 @@ fn scala_file_facts(mut state: FileState) -> ScalaFileFacts {
         children: state.children.into_map(),
         scala_traits: state.scala_traits,
         type_aliases: state.type_aliases,
+        retention_charge: Default::default(),
     }
 }
 
@@ -329,12 +318,24 @@ impl ScalaRelationalDefinitionIndex {
         name: RelationalName,
         query: RelationalDefinitionQuery,
     ) -> RelationalDefinitionValue {
+        let mut value = self.unfiltered_definition_query(name, query);
+        if let RelationalDefinitionValue::Definitions(units) = &mut value {
+            units.retain(scala_usage_graph_declaration);
+        }
+        value
+    }
+
+    fn unfiltered_definition_query(
+        &self,
+        name: RelationalName,
+        query: RelationalDefinitionQuery,
+    ) -> RelationalDefinitionValue {
         let question = RelationalDefinitionQuestion {
             language_scope: DefinitionLanguageScope::Language(Language::Scala),
             name,
             query,
         };
-        let mut value = match &self.backend {
+        match &self.backend {
             ScalaRelationalBackend::Frontier(frontier) => frontier.ask(&question),
             ScalaRelationalBackend::Store(inner) => {
                 let request = question.request(0);
@@ -353,11 +354,7 @@ impl ScalaRelationalDefinitionIndex {
                     }
                 }
             }
-        };
-        if let RelationalDefinitionValue::Definitions(units) = &mut value {
-            units.retain(scala_usage_graph_declaration);
         }
-        value
     }
 
     fn package_query(
@@ -741,8 +738,9 @@ pub(crate) fn build_scala_project_types(
         .into_iter()
         .map(|(file, state)| (file, scala_file_facts(state)))
         .collect();
+    let budget = inner.analyzer_store().retention_budget().clone();
     let (index, facts) = scala_store_backed_indexes(inner);
-    ScalaProjectTypes::from_parts(index, facts, file_states)
+    ScalaProjectTypes::from_parts_budgeted(index, facts, file_states, &budget)
 }
 
 /// The analyzer-cached [`ScalaProjectTypes`] from a seed whose hierarchy was
@@ -755,8 +753,9 @@ fn build_scala_project_types_from_seed(
     inner: TreeSitterAnalyzer<ScalaAdapter>,
     seed: ScalaProjectTypesSeed,
 ) -> ScalaProjectTypes {
+    let budget = inner.analyzer_store().retention_budget().clone();
     let (index, facts) = scala_store_backed_indexes(inner);
-    ScalaProjectTypes::from_seed(index, facts, seed)
+    ScalaProjectTypes::from_seed_budgeted(index, facts, seed, &budget)
 }
 
 fn scala_store_backed_indexes(
@@ -789,93 +788,83 @@ pub(crate) enum ScalaResolvedSeedOutcome {
     Failed(&'static str),
 }
 
-/// One file's lazily hydrated facts cell in [`ScalaQueryFileFactsProvider`].
-type ScalaQueryFileFactsCell =
-    Arc<brokk_bifrost_analysis::analyzer::common::QueryCacheCell<Option<Arc<ScalaFileFacts>>>>;
-
-/// The per-file facts source a targeted Scala usage query resolves through
-/// (#3142).
-///
-/// One `OnceLock` cell per touched file pins a single hydration, exactly as
-/// the eager whole-workspace read hydrated each file once; the cells outlive
-/// the frontier's provisional rebuilds because a file's persisted facts are
-/// not a provisional relational answer. A file the store cannot hydrate
-/// caches `None`, the same answer its absence from the eager map gave.
+/// Facts hydrated during one query, kept on the analyzer store budget.
 struct ScalaQueryFileFactsProvider {
     inner: TreeSitterAnalyzer<ScalaAdapter>,
-    cells: CaptureScopedMemo<Mutex<HashMap<ProjectFile, ScalaQueryFileFactsCell>>>,
+    cells: CaptureScopedMemo<
+        brokk_bifrost_core::retention_budget::BudgetRegion<
+            ProjectFile,
+            brokk_bifrost_core::retention_budget::SharedAllocation<ScalaFileFacts>,
+        >,
+    >,
     touched: Arc<AtomicUsize>,
 }
 
 impl ScalaQueryFileFactsProvider {
-    /// The file's cell, creating it empty on first touch. Cell creation is
-    /// the query's touched-file count: every created cell hydrates once and
-    /// stays for the rest of the query.
-    fn cell_for(
-        &self,
-        cells: &mut HashMap<ProjectFile, ScalaQueryFileFactsCell>,
-        file: &ProjectFile,
-    ) -> ScalaQueryFileFactsCell {
-        match cells.entry(file.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                self.touched.fetch_add(1, Ordering::Relaxed);
-                entry
-                    .insert(Arc::new(
-                        brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
-                    ))
-                    .clone()
-            }
+    fn retained(&self, file: &ProjectFile) -> Option<Arc<ScalaFileFacts>> {
+        self.cells
+            .read(&self.inner.read_capability().memo_attribution(), |cells| {
+                cells
+                    .get(file)
+                    .or_else(|| cells.revive(file))
+                    .map(|entry| Arc::clone(entry.arc()))
+            })
+    }
+    fn retain(&self, file: ProjectFile, facts: Arc<ScalaFileFacts>) {
+        if facts.charge_to_budget(self.inner.analyzer_store().retention_budget()) {
+            self.cells
+                .read(&self.inner.read_capability().memo_attribution(), |cells| {
+                    drop(cells.insert_shared(
+                        file,
+                        brokk_bifrost_core::retention_budget::SharedAllocation::new(facts),
+                    ));
+                });
         }
     }
 }
 
 impl ScalaFileFactsProvider for ScalaQueryFileFactsProvider {
     fn file_facts(&self, file: &ProjectFile) -> Option<Arc<ScalaFileFacts>> {
-        let cell = self
-            .cells
-            .read(&self.inner.read_capability().memo_attribution(), |cells| {
-                let mut guard = cells.lock().expect("Scala query file-facts cache poisoned");
-                self.cell_for(&mut guard, file)
-            });
-        brokk_bifrost_analysis::analyzer::common::complete_query_cache_cell(
+        if let Some(facts) = self.retained(file) {
+            return Some(facts);
+        }
+        self.touched.fetch_add(1, Ordering::Relaxed);
+        let result = brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
             &self.inner,
-            &cell,
             || {
                 self.inner
                     .bulk_file_states([file.clone()], BulkFileStateSource::Omit)
                     .remove(file)
                     .map(|state| Arc::new(scala_file_facts(state)))
             },
-        )
+        );
+        match result {
+            Ok(Some(facts)) => {
+                self.retain(file.clone(), Arc::clone(&facts));
+                Some(facts)
+            }
+            Ok(None) | Err(None) => None,
+            Err(Some(facts)) => Some(facts),
+        }
     }
 
     fn prefetch_file_facts(&self, files: &[ProjectFile]) {
-        let pending: Vec<(ProjectFile, ScalaQueryFileFactsCell)> =
-            self.cells
-                .read(&self.inner.read_capability().memo_attribution(), |cells| {
-                    let mut guard = cells.lock().expect("Scala query file-facts cache poisoned");
-                    files
-                        .iter()
-                        .map(|file| (file.clone(), self.cell_for(&mut guard, file)))
-                        .filter(|(_, cell)| cell.get().is_none())
-                        .collect()
-                });
+        let pending: Vec<_> = files
+            .iter()
+            .filter(|file| self.retained(file).is_none())
+            .cloned()
+            .collect();
         for chunk in pending.chunks(SCALA_QUERY_SWEEP_CHUNK_FILES) {
             let scope = AnalyzerQueryScope::capturing_read_incompleteness(&self.inner);
-            let mut states = self.inner.bulk_file_states(
-                chunk.iter().map(|(file, _)| file.clone()),
-                BulkFileStateSource::Omit,
-            );
+            let states = self
+                .inner
+                .bulk_file_states(chunk.iter().cloned(), BulkFileStateSource::Omit);
             if !scope.captured_read_incompleteness().is_empty() {
                 continue;
             }
-            for (file, cell) in chunk {
-                cell.get_or_init(|| {
-                    states
-                        .remove(file)
-                        .map(|state| Arc::new(scala_file_facts(state)))
-                });
+            for (file, state) in states {
+                self.touched.fetch_add(1, Ordering::Relaxed);
+                self.retain(file, Arc::new(scala_file_facts(state)));
             }
         }
     }
@@ -899,7 +888,12 @@ fn scala_query_file_facts_provider(
 ) -> Arc<dyn ScalaFileFactsProvider> {
     Arc::new(ScalaQueryFileFactsProvider {
         inner: inner.clone(),
-        cells: CaptureScopedMemo::new(Mutex::new(HashMap::default())),
+        cells: CaptureScopedMemo::new(
+            inner
+                .analyzer_store()
+                .retention_budget()
+                .region("scala-query-file-facts", None),
+        ),
         touched,
     })
 }
@@ -923,6 +917,7 @@ fn scala_project_types_query_seed(
 fn build_scala_project_types_from_frontier(
     frontier: Arc<dyn RelationalDefinitionFrontier>,
     seed: ScalaProjectTypesSeed,
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
 ) -> ScalaProjectTypes {
     let index = Arc::new(ScalaRelationalDefinitionIndex {
         backend: ScalaRelationalBackend::Frontier(frontier.clone()),
@@ -930,7 +925,7 @@ fn build_scala_project_types_from_frontier(
     let facts = Arc::new(ScalaRelationalCallableFacts {
         backend: ScalaRelationalBackend::Frontier(frontier),
     });
-    ScalaProjectTypes::from_seed(index, facts, seed)
+    ScalaProjectTypes::from_seed_budgeted(index, facts, seed, budget)
 }
 
 #[derive(Clone)]
@@ -940,53 +935,57 @@ pub struct ScalaAnalyzer {
     selection_authority: Arc<crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority>,
     external_index: crate::analyzer::jvm::authority::JvmExternalIndexSlot,
     memo_budget: u64,
-    imported_code_units: crate::analyzer::jvm::hierarchy::DerivedMemo<
-        ProjectFile,
-        brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>,
+    imported_code_units:
+        crate::analyzer::jvm::hierarchy::DerivedMemo<ProjectFile, HashSet<CodeUnit>>,
+    referencing_files: Arc<
+        WorkspaceAuthorityMemo<
+            brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+                ProjectFile,
+                HashSet<ProjectFile>,
+            >,
+        >,
     >,
-    referencing_files: Arc<WorkspaceAuthorityMemo<Cache<ProjectFile, Arc<HashSet<ProjectFile>>>>>,
     direct_ancestors: crate::analyzer::jvm::hierarchy::AncestorMemo,
     /// Where each template's written supertypes land, for the external-root
     /// member-family walk (#11162).
     supertype_landings: hierarchy::ScalaSupertypeLandingMemo,
-    source_facts: Cache<
-        (
-            brokk_bifrost_analysis::analyzer::store::GenerationId,
-            brokk_bifrost_core::gitblob::BlobKey,
-            ProjectFile,
-        ),
-        Arc<brokk_bifrost_jvm::scala::source_facts::ScalaFileSourceFacts>,
+    source_facts: crate::analyzer::jvm::hierarchy::JvmSourceFactsCache<
+        brokk_bifrost_jvm::scala::source_facts::ScalaFileSourceFacts,
     >,
     reverse_import_index: ScalaProjectFileSetAuthority,
-    file_dependency_index: Arc<WorkspaceAuthorityMemo<OnceLock<imports::ScalaFileDependencyIndex>>>,
+    file_dependency_index: Arc<
+        WorkspaceAuthorityMemo<
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<
+                imports::ScalaFileDependencyIndex,
+            >,
+        >,
+    >,
     importable_declarations_by_package: ScalaImportableDeclarationsAuthority,
     package_namespaces: Arc<
         WorkspaceAuthorityMemo<
-            brokk_bifrost_analysis::analyzer::common::QueryCacheCell<Arc<Vec<String>>>,
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<Vec<String>>,
         >,
     >,
     same_package_reference_index: ScalaProjectFileSetAuthority,
     lazy_hierarchy_index: Arc<
         WorkspaceAuthorityMemo<
-            brokk_bifrost_analysis::analyzer::common::QueryCacheCell<
-                Arc<hierarchy::ScalaLazyHierarchyIndex>,
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<
+                hierarchy::ScalaLazyHierarchyIndex,
             >,
         >,
     >,
     /// Analyzer-cached Scala usage/type-resolution support, built once per
     /// analyzer generation and reset on `update`/`update_all`.
-    project_types: Arc<
-        WorkspaceAuthorityMemo<
-            brokk_bifrost_analysis::analyzer::common::QueryCacheCell<
-                Arc<brokk_bifrost_jvm::scala::graph::inverted::ProjectTypes>,
-            >,
-        >,
-    >,
+    project_types: Arc<WorkspaceAuthorityMemo<ScalaProjectTypesCell>>,
     /// The workspace's Scala seed with its hierarchy resolved on the
     /// relational frontier, built once per analyzer generation. Every
     /// targeted usage query and the analyzer-cached `project_types` build
     /// start from it instead of re-sweeping the workspace.
-    resolved_query_seed: Arc<WorkspaceAuthorityMemo<OnceLock<ScalaResolvedQuerySeed>>>,
+    resolved_query_seed: Arc<
+        WorkspaceAuthorityMemo<
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<ScalaResolvedQuerySeed>,
+        >,
+    >,
     pub(crate) dead_code_usage_edges: WorkspaceAuthorityMemo<UsageEdgesCache>,
     project_types_build_count: Arc<AtomicUsize>,
     /// Files whose full per-file facts the current analyzer generation's
@@ -999,123 +998,290 @@ pub struct ScalaAnalyzer {
     scala_query_parse_count: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
     scala_query_walk_count: Arc<AtomicUsize>,
-    #[allow(dead_code)]
-    type_relations: Arc<
-        WorkspaceAuthorityMemo<
-            brokk_bifrost_analysis::analyzer::common::QueryCacheCell<Arc<Vec<TypeRelation>>>,
-        >,
-    >,
 }
 
 impl_forward_query_provider!(ScalaAnalyzer);
 
-type ScalaProjectFileSetMemo = Arc<PoolSafeMemo<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>>>;
+type ScalaProjectFileSetMemo = Arc<
+    brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<
+        HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+    >,
+>;
 type ScalaProjectFileSetAuthority = Arc<WorkspaceAuthorityMemo<ScalaProjectFileSetMemo>>;
 type ScalaImportableDeclarations = HashMap<String, Arc<Vec<CodeUnit>>>;
 type ScalaImportableDeclarationsAuthority = Arc<
     WorkspaceAuthorityMemo<
-        brokk_bifrost_analysis::analyzer::common::QueryCacheCell<Arc<ScalaImportableDeclarations>>,
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<ScalaImportableDeclarations>,
     >,
 >;
 
-fn new_scala_project_types_authority() -> Arc<
+struct ScalaProjectTypesCell {
+    budget: brokk_bifrost_core::retention_budget::RetentionBudget,
+    region: brokk_bifrost_core::retention_budget::BudgetRegion<
+        u8,
+        brokk_bifrost_core::retention_budget::SharedAllocation<ScalaProjectTypes>,
+    >,
+    wave: std::sync::Mutex<
+        std::sync::Weak<
+            brokk_bifrost_analysis::analyzer::common::QueryCacheCell<Arc<ScalaProjectTypes>>,
+        >,
+    >,
+}
+
+impl ScalaProjectTypesCell {
+    fn get(&self) -> Option<Arc<ScalaProjectTypes>> {
+        self.region
+            .get(&0)
+            .or_else(|| self.region.revive(&0))
+            .map(|entry| Arc::clone(entry.arc()))
+    }
+    fn get_or_build(
+        &self,
+        analyzer: &ScalaAnalyzer,
+        build: impl FnOnce() -> ScalaProjectTypes,
+    ) -> Arc<ScalaProjectTypes> {
+        if let Some(value) = self.get() {
+            return value;
+        }
+        let wave = {
+            let mut weak = self.wave.lock().expect("project types wave poisoned");
+            if let Some(wave) = weak.upgrade() {
+                wave
+            } else {
+                let wave =
+                    Arc::new(brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new());
+                *weak = Arc::downgrade(&wave);
+                wave
+            }
+        };
+        let value = brokk_bifrost_analysis::analyzer::common::complete_query_cache_cell(
+            analyzer,
+            &wave,
+            || Arc::new(build()),
+        );
+        if wave.get().is_some() && value.charge_to_budget(&self.budget) {
+            drop(self.region.insert_shared(
+                0,
+                brokk_bifrost_core::retention_budget::SharedAllocation::new(Arc::clone(&value)),
+            ));
+        }
+        value
+    }
+}
+
+fn new_scala_project_types_authority(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+) -> Arc<WorkspaceAuthorityMemo<ScalaProjectTypesCell>> {
+    Arc::new(WorkspaceAuthorityMemo::new(
+        WorkspaceFactFamily::ScalaProjectTypes,
+        ScalaProjectTypesCell {
+            budget: budget.clone(),
+            region: budget.region("scala-project-types", Some(1)),
+            wave: std::sync::Mutex::new(std::sync::Weak::new()),
+        },
+    ))
+}
+
+fn new_scala_resolved_seed_authority(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    cap: u64,
+) -> Arc<
     WorkspaceAuthorityMemo<
-        brokk_bifrost_analysis::analyzer::common::QueryCacheCell<
-            Arc<brokk_bifrost_jvm::scala::graph::inverted::ProjectTypes>,
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<ScalaResolvedQuerySeed>,
+    >,
+> {
+    Arc::new(WorkspaceAuthorityMemo::new(
+        WorkspaceFactFamily::ScalaResolvedQuerySeed,
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(
+            budget,
+            "scala-resolved-seed",
+            cap,
+            |value: &ScalaResolvedQuerySeed| {
+                // `value.seed`'s shared maps carry their own shared
+                // `LazyRetentionCharge` handles (attached via
+                // `charge_shared_to_budget`), so outer cell weight covers only
+                // the seed shell and the frontier answers without double-counting
+                // with `ProjectTypes`.
+                std::mem::size_of::<ScalaResolvedQuerySeed>().saturating_add(
+                    brokk_bifrost_analysis::analyzer::relational_frontier::estimated_frontier_answers_retained_bytes(
+                        &value.answers,
+                    ),
+                )
+            },
+        ),
+    ))
+}
+
+fn new_scala_importable_declarations_authority(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    cap: u64,
+) -> ScalaImportableDeclarationsAuthority {
+    Arc::new(WorkspaceAuthorityMemo::new(
+        WorkspaceFactFamily::ScalaImportableDeclarations,
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(
+            budget,
+            "scala-importable",
+            cap,
+            |map: &ScalaImportableDeclarations| {
+                map.capacity()
+                    .saturating_mul(2)
+                    .saturating_mul(std::mem::size_of::<(String, Arc<Vec<CodeUnit>>)>() + 1)
+                    .saturating_add(
+                        map.iter()
+                            .map(|(name, units)| {
+                                name.capacity()
+                                    .saturating_add(
+                                        units
+                                            .capacity()
+                                            .saturating_mul(std::mem::size_of::<CodeUnit>()),
+                                    )
+                                    .saturating_add(
+                                        units
+                                            .iter()
+                                            .map(CodeUnit::allocated_bytes)
+                                            .fold(0usize, usize::saturating_add),
+                                    )
+                            })
+                            .fold(0usize, usize::saturating_add),
+                    )
+            },
+        ),
+    ))
+}
+
+fn new_scala_package_namespaces_authority(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    cap: u64,
+) -> Arc<
+    WorkspaceAuthorityMemo<brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<Vec<String>>>,
+> {
+    Arc::new(WorkspaceAuthorityMemo::new(
+        WorkspaceFactFamily::ScalaPackageNamespaces,
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(
+            budget,
+            "scala-package-namespaces",
+            cap,
+            |values: &Vec<String>| {
+                values
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>())
+                    .saturating_add(
+                        values
+                            .iter()
+                            .map(String::capacity)
+                            .fold(0usize, usize::saturating_add),
+                    )
+            },
+        ),
+    ))
+}
+
+fn new_scala_file_dependency_authority(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    cap: u64,
+) -> Arc<
+    WorkspaceAuthorityMemo<
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<
+            imports::ScalaFileDependencyIndex,
         >,
     >,
 > {
     Arc::new(WorkspaceAuthorityMemo::new(
-        WorkspaceFactFamily::ScalaProjectTypes,
-        brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
-    ))
-}
-
-fn new_scala_resolved_seed_authority()
--> Arc<WorkspaceAuthorityMemo<OnceLock<ScalaResolvedQuerySeed>>> {
-    Arc::new(WorkspaceAuthorityMemo::new(
-        WorkspaceFactFamily::ScalaResolvedQuerySeed,
-        OnceLock::new(),
-    ))
-}
-
-fn new_scala_importable_declarations_authority() -> ScalaImportableDeclarationsAuthority {
-    Arc::new(WorkspaceAuthorityMemo::new(
-        WorkspaceFactFamily::ScalaImportableDeclarations,
-        brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
-    ))
-}
-
-fn new_scala_package_namespaces_authority() -> Arc<
-    WorkspaceAuthorityMemo<
-        brokk_bifrost_analysis::analyzer::common::QueryCacheCell<Arc<Vec<String>>>,
-    >,
-> {
-    Arc::new(WorkspaceAuthorityMemo::new(
-        WorkspaceFactFamily::ScalaPackageNamespaces,
-        brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
-    ))
-}
-
-fn new_scala_file_dependency_authority()
--> Arc<WorkspaceAuthorityMemo<OnceLock<imports::ScalaFileDependencyIndex>>> {
-    Arc::new(WorkspaceAuthorityMemo::new(
         WorkspaceFactFamily::ScalaFileDependencyIndex,
-        OnceLock::new(),
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(
+            budget,
+            "scala-file-dependencies",
+            cap,
+            imports::ScalaFileDependencyIndex::retained_bytes,
+        ),
     ))
 }
 
-fn new_scala_lazy_hierarchy_authority() -> Arc<
+fn new_scala_lazy_hierarchy_authority(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    cap: u64,
+) -> Arc<
     WorkspaceAuthorityMemo<
-        brokk_bifrost_analysis::analyzer::common::QueryCacheCell<
-            Arc<hierarchy::ScalaLazyHierarchyIndex>,
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<
+            hierarchy::ScalaLazyHierarchyIndex,
         >,
     >,
 > {
     Arc::new(WorkspaceAuthorityMemo::new(
         WorkspaceFactFamily::ScalaLazyHierarchyIndex,
-        brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
-    ))
-}
-
-fn new_scala_type_relations_authority() -> Arc<
-    WorkspaceAuthorityMemo<
-        brokk_bifrost_analysis::analyzer::common::QueryCacheCell<Arc<Vec<TypeRelation>>>,
-    >,
-> {
-    Arc::new(WorkspaceAuthorityMemo::new(
-        WorkspaceFactFamily::ScalaTypeRelations,
-        brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(
+            budget,
+            "scala-lazy-hierarchy",
+            cap,
+            hierarchy::ScalaLazyHierarchyIndex::retained_bytes,
+        ),
     ))
 }
 
 fn new_scala_referencing_files_authority(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     memo_budget: u64,
-) -> Arc<WorkspaceAuthorityMemo<Cache<ProjectFile, Arc<HashSet<ProjectFile>>>>> {
+) -> Arc<
+    WorkspaceAuthorityMemo<
+        brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+            ProjectFile,
+            HashSet<ProjectFile>,
+        >,
+    >,
+> {
     Arc::new(WorkspaceAuthorityMemo::new(
         WorkspaceFactFamily::ScalaReferencingFiles,
-        build_weighted_cache(memo_budget, weight_project_file_set),
+        brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+            budget,
+            "scala-referencing-files",
+            memo_budget,
+            crate::analyzer::jvm::hierarchy::retained_referencing_file_bytes,
+            crate::analyzer::jvm::hierarchy::retained_referencing_file_set_bytes,
+        ),
     ))
 }
 
-fn new_scala_reverse_import_authority() -> ScalaProjectFileSetAuthority {
+fn new_scala_reverse_import_authority(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    cap: u64,
+) -> ScalaProjectFileSetAuthority {
     Arc::new(WorkspaceAuthorityMemo::new(
         WorkspaceFactFamily::ScalaReverseImportIndex,
-        Arc::new(PoolSafeMemo::new()),
+        Arc::new(
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(
+                budget,
+                "scala-reverse-imports",
+                cap,
+                crate::analyzer::jvm::hierarchy::retained_referencing_file_map_bytes,
+            ),
+        ),
     ))
 }
 
-fn new_scala_same_package_authority() -> ScalaProjectFileSetAuthority {
+fn new_scala_same_package_authority(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    cap: u64,
+) -> ScalaProjectFileSetAuthority {
     Arc::new(WorkspaceAuthorityMemo::new(
         WorkspaceFactFamily::ScalaSamePackageReferenceIndex,
-        Arc::new(PoolSafeMemo::new()),
+        Arc::new(
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(
+                budget,
+                "scala-same-package",
+                cap,
+                crate::analyzer::jvm::hierarchy::retained_referencing_file_map_bytes,
+            ),
+        ),
     ))
 }
 
-fn new_scala_dead_code_authority(memo_budget: u64) -> WorkspaceAuthorityMemo<UsageEdgesCache> {
+fn new_scala_dead_code_authority(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    memo_budget: u64,
+) -> WorkspaceAuthorityMemo<UsageEdgesCache> {
     WorkspaceAuthorityMemo::new(
         WorkspaceFactFamily::ScalaDeadCodeUsageEdges,
-        build_weighted_cache(memo_budget / 8, weight_usage_edges),
+        UsageEdgesCache::new(budget, "scala.dead_code_usage_edges", memo_budget / 8),
     )
 }
 
@@ -1125,7 +1291,10 @@ impl ScalaAnalyzer {
     /// (#12745). Called for every generation, including one in which no file of
     /// this language changed.
     fn renew_external_index(&mut self) {
-        self.external_index = self.external_index.updated(self.memo_budget);
+        self.external_index = self.external_index.updated(
+            self.inner.analyzer_store().retention_budget(),
+            self.memo_budget,
+        );
     }
 
     #[doc(hidden)]
@@ -1367,18 +1536,70 @@ impl ScalaAnalyzer {
     pub(crate) fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
         let mut clone = self.clone();
         clone.inner = clone.inner.clone_with_project(project);
-        clone.external_index =
-            crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(self.memo_budget);
-        clone.file_dependency_index = new_scala_file_dependency_authority();
-        clone.project_types = new_scala_project_types_authority();
-        clone.resolved_query_seed = new_scala_resolved_seed_authority();
-        clone.referencing_files = new_scala_referencing_files_authority(self.memo_budget / 8);
-        clone.reverse_import_index = new_scala_reverse_import_authority();
-        clone.same_package_reference_index = new_scala_same_package_authority();
-        clone.dead_code_usage_edges = new_scala_dead_code_authority(self.memo_budget);
+        let budget = clone.inner.analyzer_store().retention_budget();
+        clone.imported_code_units = crate::analyzer::jvm::hierarchy::derived_memo(
+            budget,
+            "scala-imports",
+            self.memo_budget / 4,
+        );
+        clone.direct_ancestors = crate::analyzer::jvm::hierarchy::ancestor_memo(
+            budget,
+            "scala-ancestors",
+            self.memo_budget / 8,
+        );
+        clone.supertype_landings = crate::analyzer::jvm::hierarchy::derived_memo(
+            budget,
+            "scala-landings",
+            self.memo_budget / 16,
+        );
+        clone.external_index = crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(
+            self.inner.analyzer_store().retention_budget(),
+            self.memo_budget,
+        );
+        clone.importable_declarations_by_package = new_scala_importable_declarations_authority(
+            clone.inner.analyzer_store().retention_budget(),
+            self.memo_budget / 16,
+        );
+        clone.package_namespaces = new_scala_package_namespaces_authority(
+            clone.inner.analyzer_store().retention_budget(),
+            self.memo_budget / 16,
+        );
+        clone.lazy_hierarchy_index = new_scala_lazy_hierarchy_authority(
+            clone.inner.analyzer_store().retention_budget(),
+            self.memo_budget / 16,
+        );
+        clone.file_dependency_index = new_scala_file_dependency_authority(
+            clone.inner.analyzer_store().retention_budget(),
+            self.memo_budget / 16,
+        );
+        clone.project_types =
+            new_scala_project_types_authority(clone.inner.analyzer_store().retention_budget());
+        clone.resolved_query_seed = new_scala_resolved_seed_authority(
+            clone.inner.analyzer_store().retention_budget(),
+            self.memo_budget / 16,
+        );
+        clone.referencing_files = new_scala_referencing_files_authority(
+            clone.inner.analyzer_store().retention_budget(),
+            self.memo_budget / 8,
+        );
+        clone.reverse_import_index = new_scala_reverse_import_authority(
+            clone.inner.analyzer_store().retention_budget(),
+            self.memo_budget / 16,
+        );
+        clone.same_package_reference_index = new_scala_same_package_authority(
+            clone.inner.analyzer_store().retention_budget(),
+            self.memo_budget / 16,
+        );
+        clone.dead_code_usage_edges = new_scala_dead_code_authority(
+            clone.inner.analyzer_store().retention_budget(),
+            self.memo_budget,
+        );
         clone.project_types_build_count = Arc::new(AtomicUsize::new(0));
         clone.scala_query_file_facts_touched = Arc::new(AtomicUsize::new(0));
-        clone.scala_source_facts_by_file = new_scala_source_facts_cache(self.memo_budget / 8);
+        clone.scala_source_facts_by_file = new_scala_source_facts_cache_budgeted(
+            clone.inner.analyzer_store().retention_budget(),
+            self.memo_budget / 8,
+        );
         #[cfg(any(test, feature = "test-support"))]
         {
             clone.scala_query_parse_count = Arc::new(AtomicUsize::new(0));
@@ -1421,39 +1642,66 @@ impl ScalaAnalyzer {
                 verifications: inner.analyzer_store().toolchain_verifications(),
             },
         );
+        let budget = inner.analyzer_store().retention_budget().clone();
+        let referencing_files = new_scala_referencing_files_authority(
+            inner.analyzer_store().retention_budget(),
+            memo_budget / 8,
+        );
         Self {
             selection_authority,
             inner,
             java_config,
-            external_index: crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(memo_budget),
-            memo_budget,
-            imported_code_units: crate::analyzer::jvm::hierarchy::derived_memo(memo_budget / 4),
-            referencing_files: new_scala_referencing_files_authority(memo_budget / 8),
-            direct_ancestors: crate::analyzer::jvm::hierarchy::ancestor_memo(memo_budget / 8),
-            supertype_landings: crate::analyzer::jvm::hierarchy::derived_memo(memo_budget / 16),
-            source_facts: build_weighted_cache(
-                memo_budget / 8,
-                |_, facts: &Arc<brokk_bifrost_jvm::scala::source_facts::ScalaFileSourceFacts>| {
-                    u32::try_from(facts.estimated_retained_bytes()).unwrap_or(u32::MAX)
-                },
+            external_index: crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(
+                &budget,
+                memo_budget,
             ),
-            reverse_import_index: new_scala_reverse_import_authority(),
-            file_dependency_index: new_scala_file_dependency_authority(),
-            importable_declarations_by_package: new_scala_importable_declarations_authority(),
-            package_namespaces: new_scala_package_namespaces_authority(),
-            same_package_reference_index: new_scala_same_package_authority(),
-            lazy_hierarchy_index: new_scala_lazy_hierarchy_authority(),
-            project_types: new_scala_project_types_authority(),
-            resolved_query_seed: new_scala_resolved_seed_authority(),
-            dead_code_usage_edges: new_scala_dead_code_authority(memo_budget),
+            memo_budget,
+            imported_code_units: crate::analyzer::jvm::hierarchy::derived_memo(
+                &budget,
+                "scala-imported-code-units",
+                memo_budget / 4,
+            ),
+            referencing_files,
+            direct_ancestors: crate::analyzer::jvm::hierarchy::ancestor_memo(
+                &budget,
+                "scala-direct-ancestors",
+                memo_budget / 8,
+            ),
+            supertype_landings: crate::analyzer::jvm::hierarchy::derived_memo(
+                &budget,
+                "scala-supertype-landings",
+                memo_budget / 16,
+            ),
+            source_facts: crate::analyzer::jvm::hierarchy::JvmSourceFactsCache::new(
+                &budget,
+                "scala-source-facts",
+                memo_budget / 8,
+            ),
+            reverse_import_index: new_scala_reverse_import_authority(&budget, memo_budget / 16),
+            file_dependency_index: new_scala_file_dependency_authority(&budget, memo_budget / 16),
+            importable_declarations_by_package: new_scala_importable_declarations_authority(
+                &budget,
+                memo_budget / 16,
+            ),
+            package_namespaces: new_scala_package_namespaces_authority(&budget, memo_budget / 16),
+            same_package_reference_index: new_scala_same_package_authority(
+                &budget,
+                memo_budget / 16,
+            ),
+            lazy_hierarchy_index: new_scala_lazy_hierarchy_authority(&budget, memo_budget / 16),
+            project_types: new_scala_project_types_authority(&budget),
+            resolved_query_seed: new_scala_resolved_seed_authority(&budget, memo_budget / 16),
+            dead_code_usage_edges: new_scala_dead_code_authority(&budget, memo_budget),
             project_types_build_count: Arc::new(AtomicUsize::new(0)),
             scala_query_file_facts_touched: Arc::new(AtomicUsize::new(0)),
-            scala_source_facts_by_file: new_scala_source_facts_cache(memo_budget / 8),
+            scala_source_facts_by_file: new_scala_source_facts_cache_budgeted(
+                &budget,
+                memo_budget / 8,
+            ),
             #[cfg(any(test, feature = "test-support"))]
             scala_query_parse_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             scala_query_walk_count: Arc::new(AtomicUsize::new(0)),
-            type_relations: new_scala_type_relations_authority(),
         }
     }
 
@@ -1497,13 +1745,13 @@ impl ScalaAnalyzer {
 
     fn cached_resolved_query_seed(
         &self,
-        memo: &OnceLock<ScalaResolvedQuerySeed>,
+        memo: &brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<ScalaResolvedQuerySeed>,
         session: &brokk_bifrost_analysis::analyzer::relational_frontier::RelationalFrontierSession<
             '_,
         >,
     ) -> Option<ScalaProjectTypesSeed> {
         let winner = memo.get()?;
-        Some(self.request_seed_from_winner(winner, session))
+        Some(self.request_seed_from_winner(&winner, session))
     }
 
     /// Adopt the published hierarchy answers and return its seed with fresh
@@ -1530,7 +1778,7 @@ impl ScalaAnalyzer {
     /// map and targeted callers replace it with a fresh per-query provider.
     fn resolve_query_seed(
         &self,
-        memo: &OnceLock<ScalaResolvedQuerySeed>,
+        memo: &brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<ScalaResolvedQuerySeed>,
         session: &brokk_bifrost_analysis::analyzer::relational_frontier::RelationalFrontierSession<
             '_,
         >,
@@ -1557,17 +1805,25 @@ impl ScalaAnalyzer {
                 return ScalaResolvedSeedOutcome::Failed("the Scala hierarchy frontier failed");
             }
         };
+        // Attach shared seed charges once before publishing. On tight-budget
+        // refusal, return the request-local seed uncached rather than retaining
+        // uncharged workspace maps.
+        let budget = self.inner.analyzer_store().retention_budget();
+        let publishable_seed = resolved_seed
+            .clone()
+            .with_file_facts_provider(fresh_provider());
+        if !publishable_seed.charge_shared_to_budget(budget) {
+            return ScalaResolvedSeedOutcome::Ready(publishable_seed);
+        }
         // The cached copy carries a provider nothing hydrates through, so no
         // query's touched facts outlive it; each request gets its own.
-        let cached = memo.get_or_init(|| ScalaResolvedQuerySeed {
-            seed: resolved_seed
-                .clone()
-                .with_file_facts_provider(fresh_provider()),
+        let cached = memo.get_or_build_pool_independent(|| ScalaResolvedQuerySeed {
+            seed: publishable_seed,
             answers: session.answer_snapshot(),
         });
         // A concurrent resolver may have published the winning seed. Its
         // hierarchy and recorded answers must travel together in this session.
-        ScalaResolvedSeedOutcome::Ready(self.request_seed_from_winner(cached, session))
+        ScalaResolvedSeedOutcome::Ready(self.request_seed_from_winner(&cached, session))
     }
 
     fn retained_external_declaration_index(&self) -> Option<Arc<JvmExternalDeclarationIndex>> {
@@ -1590,7 +1846,7 @@ impl ScalaAnalyzer {
         inputs.registration_current_for_owner(
             self,
             &self.external_index,
-            self.inner.analyzer_store(),
+            self.inner.analyzer_store().as_ref(),
         )
     }
 
@@ -1602,7 +1858,7 @@ impl ScalaAnalyzer {
             self,
             &self.external_index,
             &self.java_config,
-            self.inner.analyzer_store(),
+            self.inner.analyzer_store().as_ref(),
         )
     }
 
@@ -1617,7 +1873,7 @@ impl ScalaAnalyzer {
                 brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::ScalaExternalIndex,
             ),
             &self.java_config,
-            self.inner.analyzer_store(),
+            self.inner.analyzer_store().as_ref(),
         );
         crate::analyzer::jvm::external::QueryGapRecorder::new(self).whole_index(&acquisition.index);
         acquisition
@@ -1629,7 +1885,7 @@ impl ScalaAnalyzer {
             &self.external_index,
             (Language::Scala, WorkspaceFactFamily::ScalaExternalIndex),
             &self.java_config,
-            self.inner.analyzer_store(),
+            self.inner.analyzer_store().as_ref(),
         );
         crate::analyzer::jvm::external::QueryGapRecorder::new(self).whole_index(&index);
         index
@@ -1986,7 +2242,11 @@ impl ScalaAnalyzer {
         frontier: Arc<dyn RelationalDefinitionFrontier>,
         seed: ScalaProjectTypesSeed,
     ) -> ScalaProjectTypes {
-        build_scala_project_types_from_frontier(frontier, seed)
+        build_scala_project_types_from_frontier(
+            frontier,
+            seed,
+            self.inner.analyzer_store().retention_budget(),
+        )
     }
 
     fn initialize_project_types<F>(&self, file_states: F) -> Arc<ScalaProjectTypes>
@@ -1995,7 +2255,7 @@ impl ScalaAnalyzer {
     {
         self.project_types.read(
             &memo_attribution(self),
-            |memo| brokk_bifrost_analysis::analyzer::common::complete_query_cache_cell(self, memo, || {
+            |memo| memo.get_or_build(self, || {
                 self.project_types_build_count
                     .fetch_add(1, Ordering::Relaxed);
                 let file_states: HashMap<ProjectFile, ScalaFileFacts> = file_states()
@@ -2015,7 +2275,7 @@ impl ScalaAnalyzer {
                     |seed_memo| self.resolve_query_seed(seed_memo, &session, &unresolved_seed),
                     |_| AuthorityInputs::SourceOf(&[Language::Scala]),
                 );
-                let types = match outcome {
+                match outcome {
                     ScalaResolvedSeedOutcome::Ready(seed) => build_scala_project_types_from_seed(
                         self.inner.clone(),
                         seed.with_eager_file_facts(file_states),
@@ -2027,8 +2287,7 @@ impl ScalaAnalyzer {
                         self.record_query_failure(brokk_bifrost_analysis::analyzer::store::StoreError::new("Scala project types frontier did not complete"));
                         build_scala_project_types_from_seed(self.inner.clone(), unresolved_seed)
                     }
-                };
-                Arc::new(types)
+                }
                     }),
             |_| AuthorityInputs::SourceOf(&[Language::Scala]),
         )
@@ -2442,6 +2701,14 @@ impl CodeUnitIndex for ScalaAnalyzer {
 
     delegate_inner_methods! {
         fn indexed_source(&self, file: &ProjectFile) -> Option<String>;
+        fn shared_usage_parse(
+            &self,
+            file: &ProjectFile,
+            source: std::borrow::Cow<'_, str>,
+            spec_id: &'static str,
+            spec: brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec<'_>,
+            cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        ) -> Result<Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>, brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure>;
     }
 
     delegate_inner_methods! {
@@ -2493,6 +2760,7 @@ impl CodeUnitIndex for ScalaAnalyzer {
 
     delegate_inner_methods! {
         fn declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit>;
+        fn declares(&self, file: &ProjectFile, unit: &CodeUnit) -> bool;
     }
 
     fn definitions(&self, fq_name: &str) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
@@ -2593,6 +2861,17 @@ impl CodeUnitIndex for ScalaAnalyzer {
 }
 
 impl IAnalyzer for ScalaAnalyzer {
+    fn ensure_resolution_for_tool(
+        &self,
+        build: &brokk_bifrost_analysis::CancellationToken,
+        wait: &brokk_bifrost_analysis::CancellationToken,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        self.inner.ensure_resolution_for_tool(build, wait)
+    }
+
     fn file_declared_scalar_types(
         &self,
         _file: &ProjectFile,
@@ -2689,6 +2968,7 @@ impl IAnalyzer for ScalaAnalyzer {
     }
 
     delegate_inner_methods! {
+        fn workspace_scope_read_key(&self, languages: &[Language]) -> brokk_bifrost_analysis::analyzer::ReadKey;
         fn workspace_content_identities(
         &self,
     ) -> Option<brokk_bifrost_analysis::analyzer::content_identity::WorkspaceContentIdentities>;
@@ -2783,7 +3063,10 @@ impl IAnalyzer for ScalaAnalyzer {
             let (inner, effects) = self
                 .inner
                 .update_with_listing_report(changed_files, listing);
-            let external_index = self.external_index.updated(self.memo_budget);
+            let external_index = self.external_index.updated(
+                self.inner.analyzer_store().retention_budget(),
+                self.memo_budget,
+            );
             let mut updated = Self::from_inner(inner, self.memo_budget, self.java_config.clone());
             updated.external_index = external_index;
             (updated, effects.no_changes_or_unreported(changed_files))
@@ -2818,10 +3101,6 @@ impl IAnalyzer for ScalaAnalyzer {
         file: &ProjectFile,
     ) -> Option<Vec<brokk_bifrost_core::analyzer::model::ParseError>> {
         self.inner.parse_errors(file)
-    }
-
-    delegate_inner_methods! {
-        fn extract_call_receiver(&self, reference: &str) -> Option<String>;
     }
 
     delegate_inner_methods! {
@@ -3032,11 +3311,23 @@ impl brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerTestHooks for ScalaAn
 static SCALA_USAGE_STRATEGY: ScalaUsageGraphStrategy = ScalaUsageGraphStrategy::new();
 
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for ScalaAnalyzer {
+    fn resolution_backfill_provider(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider,
+    > {
+        Some(&self.inner)
+    }
+
     fn set_pinned_jvm_workspace_snapshots(
         &mut self,
-        snapshots: Arc<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>,
+        snapshots: Option<Arc<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>>,
+        identities: Option<
+            Arc<brokk_bifrost_analysis::analyzer::content_identity::WorkspaceContentIdentities>,
+        >,
     ) {
-        self.inner.set_pinned_jvm_workspace_snapshots(snapshots);
+        self.inner
+            .set_pinned_jvm_workspace_snapshots(snapshots, identities);
     }
 
     fn analyzer(&self) -> &dyn IAnalyzer {
@@ -3117,7 +3408,80 @@ impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for Scal
 #[doc(hidden)]
 pub struct ScalaSupport;
 
+struct ScalaWorkspaceImportResolver<'a> {
+    scala: &'a ScalaAnalyzer,
+}
+
+impl brokk_bifrost_analysis::analyzer::languages::WorkspaceImportResolver
+    for ScalaWorkspaceImportResolver<'_>
+{
+    fn resolve(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+        imports: &[brokk_bifrost_core::analyzer::model::ImportInfo],
+    ) -> brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedUnits {
+        use brokk_bifrost_core::analyzer::capabilities::{
+            WorkspaceImportGap, WorkspaceImportGapCause, WorkspaceImportedUnits,
+        };
+        // Scala cannot resolve Kotlin declarations yet; #18734 removes this rule.
+        let gaps = if imports.is_empty() {
+            Vec::new()
+        } else {
+            vec![WorkspaceImportGap {
+                cause: WorkspaceImportGapCause::ScalaToKotlinUnsupported,
+            }]
+        };
+        WorkspaceImportedUnits {
+            units: self.scala.workspace_units_from_infos(token, file, imports),
+            gaps,
+        }
+    }
+}
+
 impl LanguageSupport for ScalaSupport {
+    fn workspace_import_resolver<'a>(
+        &self,
+        workspace: &'a brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::languages::WorkspaceImportResolver + 'a>>
+    {
+        let scala = workspace
+            .delegates()
+            .get(&Language::Scala)?
+            .as_any()
+            .downcast_ref::<ScalaAnalyzer>()?;
+        workspace
+            .delegates()
+            .get(&Language::Kotlin)?
+            .as_any()
+            .downcast_ref::<crate::analyzer::kotlin::KotlinAnalyzer>()?;
+        Some(Box::new(ScalaWorkspaceImportResolver { scala }))
+    }
+
+    fn identity_optional_child(
+        &self,
+        parent: tree_sitter::Node<'_>,
+        children: &[(Option<&'static str>, tree_sitter::Node<'_>)],
+        index: usize,
+    ) -> bool {
+        parent.kind() == "block" && !children[index].1.is_named() && children[index].1.kind() == ";"
+    }
+
+    fn identity_trailing_comma_kinds(&self) -> &'static [&'static str] {
+        &["arguments"]
+    }
+
+    fn supports_light_adapter(&self) -> bool {
+        true
+    }
+
+    fn light_adapter(
+        &self,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter>>
+    {
+        Some(Box::new(self::adapter::ScalaAdapter))
+    }
+
     /// The member leaf of a selection `holder.stored` names a member of the
     /// receiver's type, never a lexical binding. A block local may be visible
     /// at that position, as in `val stored = holder.stored`, but only the
@@ -3152,6 +3516,10 @@ impl LanguageSupport for ScalaSupport {
         &self,
     ) -> brokk_bifrost_analysis::analyzer::structural::identity::ReceiverLookupPolicy {
         brokk_bifrost_analysis::analyzer::structural::identity::ReceiverLookupPolicy::ScalaImportsImplicits
+    }
+
+    fn identity_literal_text_kinds(&self) -> &'static [&'static str] {
+        &["string", "interpolated_string"]
     }
 
     fn branch_current_object_fields(
@@ -3343,7 +3711,7 @@ impl LanguageSupport for ScalaSupport {
         context: &brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::ProjectedNativeMemberContext,
         _outcome: brokk_bifrost_core::analyzer::structural::resolution::CandidateOutcome,
     ) -> Option<brokk_bifrost_analysis::analyzer::languages::NativeMemberAttribution> {
-        use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::FactMemberRouteKind;
+        use brokk_bifrost_resolution::resolution::fact_resolution::FactMemberRouteKind;
 
         use brokk_bifrost_core::analyzer::structural::resolution::MemberDispatchTier;
 
@@ -3600,9 +3968,8 @@ impl LanguageSupport for ScalaSupport {
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for ScalaSupport {
     fn precedence_rules(
         &self,
-    ) -> &'static dyn brokk_bifrost_analysis::analyzer::resolution::precedence::PrecedenceRules
-    {
-        use brokk_bifrost_analysis::analyzer::resolution::precedence;
+    ) -> &'static dyn brokk_bifrost_resolution::resolution::precedence::PrecedenceRules {
+        use brokk_bifrost_resolution::resolution::precedence;
         precedence::SCALA_PRECEDENCE_RULES
     }
 
@@ -3625,7 +3992,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for ScalaSupp
         _files: &std::collections::BTreeSet<ProjectFile>,
         inputs: &mut std::collections::BTreeSet<ProjectFile>,
     ) -> std::io::Result<()> {
-        crate::analyzer::jvm::dependency_evidence::include_runtime_pins(project, inputs);
+        crate::analyzer::jvm::dependency_evidence::include_runtime_pins(project, inputs)?;
         Ok(())
     }
 
@@ -3647,10 +4014,13 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for ScalaSupp
             &selected, limits,
         )
     }
-fn call_applicability_adapter(
+    fn no_applicable_call_diagnostic(&self) -> Option<&'static str> {
+        Some("no_applicable_scala_callable")
+    }
+    fn type_in_call_position(
         &self,
-    ) -> Option<&'static dyn brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter>{
-        Some(&call_applicability::SCALA_CALL_APPLICABILITY_ADAPTER)
+    ) -> brokk_bifrost_resolution::resolution::language_hooks::TypeInCallPosition {
+        brokk_bifrost_resolution::resolution::language_hooks::TypeInCallPosition::ApplyMembers
     }
 }
 
@@ -3747,7 +4117,7 @@ impl StructuralReceiverResolver for ScalaSupport {
 }
 
 #[cfg(test)]
-mod overlay_usage_tests {
+mod changed_content_usage_tests {
 
     use crate::analyzer::scala::*;
 
@@ -3755,9 +4125,49 @@ mod overlay_usage_tests {
 
     use crate::analyzer::usages::scala_graph::build_scala_usage_edges;
 
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
+    use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
     use brokk_bifrost_core::analyzer::project::TestProject;
+
+    /// An immutable revision view over `root` with exactly `files` visible.
+    /// The view answers from its own tree, so the disk bytes under `root`
+    /// stay unchanged while an analyzer reads the selected content.
+    fn revision_project(root: &std::path::Path, files: &[(&str, &str)]) -> Arc<dyn Project> {
+        use brokk_bifrost_analysis::revision_input::image::{
+            RevisionImageProject, RevisionObjectDatabase,
+        };
+        use brokk_bifrost_analysis::revision_input::tree_builder::{
+            SyntheticTreeBuilder, TreeChange,
+        };
+        use brokk_bifrost_core::analyzer::tree_identity::{HostExternalContext, TreeScope};
+        let objects =
+            Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).expect("revision object database"));
+        let changes = files
+            .iter()
+            .map(|(rel_path, source)| TreeChange::UpsertBytes {
+                rel_path: std::path::PathBuf::from(rel_path),
+                bytes: source.as_bytes().to_vec(),
+                mode: 0o100644,
+            })
+            .collect::<Vec<_>>();
+        let tree = SyntheticTreeBuilder::build(&objects, None, &changes).expect("revision tree");
+        Arc::new(
+            RevisionImageProject::from_tree(
+                objects,
+                tree,
+                root.to_path_buf(),
+                TreeScope::Whole,
+                HostExternalContext {
+                    host_root: Some(root.to_path_buf()),
+                    host_config_dir: None,
+                    ..Default::default()
+                },
+                Vec::new(),
+                None,
+            )
+            .expect("revision project"),
+        )
+    }
 
     /// The producer/SQLite boundary preserves written parent order, including
     /// swapped mixins. Read SQL ordinals as well as rehydrated source facts.
@@ -3801,13 +4211,24 @@ mod overlay_usage_tests {
             }
         }
         expected.sort();
-        let conn = analyzer.inner.store_context.store.read_conn().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT p.declaration_id, p.ordinal, s.segment FROM source_scala_generic_supertypes p
-             JOIN source_scala_type_expression_segments s
-               ON s.blob_id=p.blob_id AND s.expression_id=p.expression_id
-             WHERE s.ordinal=0 ORDER BY p.declaration_id,p.ordinal"
-        ).unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.store_context.store.as_ref(),
+        )
+        .read_conn()
+        .unwrap();
+        // Arena arrays 11 (generic supertypes: declaration_id, ordinal,
+        // expression_id) and 13 (expression segments: expression_id, ordinal, segment).
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.value ->> '$[0]', p.value ->> '$[1]', s.value ->> '$[2]'
+             FROM source_scala_arenas a
+             JOIN json_each(a.payload_jsonb, '$[11]') p
+             JOIN json_each(a.payload_jsonb, '$[13]') s
+               ON s.value ->> '$[0]' = p.value ->> '$[2]'
+             WHERE s.value ->> '$[1]' = 0
+             ORDER BY p.value ->> '$[0]', p.value ->> '$[1]'",
+            )
+            .unwrap();
         let rows = stmt
             .query_map([], |row| {
                 Ok((
@@ -3823,7 +4244,7 @@ mod overlay_usage_tests {
     }
 
     #[test]
-    fn canonical_declaration_properties_follow_overlay_content_without_mutating_disk_snapshot() {
+    fn canonical_declaration_properties_follow_selected_content_without_mutating_disk_snapshot() {
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Scala)
             .file("Types.scala", "package app\ncase class Shape(value: Int)\nobject Api { def build(value: Int): Shape = Shape(value) }\n")
             .build();
@@ -3844,23 +4265,32 @@ mod overlay_usage_tests {
                 .canonical_source_facts(&file)
                 .expect("memoized disk publication")
         ));
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        assert!(overlay.set(file.abs_path(), "package app\nclass Shape(value: Int)\nobject Api { def build(value: Int)(label: String): Shape = new Shape(value) }\n".to_string()));
-        let snapshot = disk.clone_with_project(overlay);
-        let overlay_shape = snapshot
+        let selected = revision_project(
+            fixture.root(),
+            &[(
+                "Types.scala",
+                "package app\nclass Shape(value: Int)\nobject Api { def build(value: Int)(label: String): Shape = new Shape(value) }\n",
+            )],
+        );
+        // The revision view supplies the bytes; re-deriving the selected file
+        // rebuilds the name index the declaration query reads.
+        let snapshot = disk
+            .clone_with_project(selected)
+            .update(&std::collections::BTreeSet::from([file.clone()]));
+        let selected_shape = snapshot
             .get_definitions("app.Shape")
             .into_iter()
             .next()
-            .expect("overlay shape");
-        assert!(!snapshot.is_case_class_declaration(&overlay_shape));
+            .expect("selected shape");
+        assert!(!snapshot.is_case_class_declaration(&selected_shape));
         let after = snapshot
             .canonical_source_facts(&file)
-            .expect("overlay canonical publication");
+            .expect("selected canonical publication");
         let build = snapshot
             .get_definitions("app.Api$.build")
             .into_iter()
             .next()
-            .expect("overlay build");
+            .expect("selected build");
         assert!(
             after
                 .for_unit(&build)
@@ -3877,7 +4307,7 @@ mod overlay_usage_tests {
     }
 
     #[test]
-    fn cloned_overlay_rebuilds_scala_source_facts_for_targeted_and_inverted_ranges() {
+    fn cloned_changed_content_rebuilds_scala_source_facts_for_targeted_and_inverted_ranges() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical temp dir");
         let file = ProjectFile::new(root.clone(), "app/Calls.scala");
@@ -3899,7 +4329,7 @@ class Use(api: Api) { def call(): Int = api.choose(1) }
             .into_iter()
             .next()
             .expect("disk target");
-        // This test exercises the legacy project-types cache across overlays.
+        // This test exercises the legacy project-types cache across project snapshots.
         // Native hierarchy routing does not promise to warm that cache.
         disk.project_types();
         let disk_hits = UsageFinder::new()
@@ -3929,42 +4359,42 @@ class Use(api: Api) { def call(): Int = api.choose(1) }
             "disk file-dependency index should be warm"
         );
 
-        let overlay_source = r#"package app
-// This overlay shifts every exact declaration range and changes the callable shape.
+        let changed_source = r#"package app
+// This change shifts every exact declaration range and changes the callable shape.
 class Api { def choose(value: Int)(label: String): Int = value }
-class Use(api: Api) { def call(): Int = api.choose(1)("overlay") }
+class Use(api: Api) { def call(): Int = api.choose(1)("changed") }
 "#;
-        let overlay = Arc::new(OverlayProject::new(Arc::clone(&disk_project)));
-        assert!(overlay.set(file.abs_path(), overlay_source.to_string()));
-        let snapshot = disk.clone_with_project(Arc::clone(&overlay) as Arc<dyn Project>);
+        let changed = revision_project(&root, &[("app/Calls.scala", changed_source)]);
+        let snapshot = disk.clone_with_project(changed);
         assert!(
             snapshot
                 .project_types
                 .account(|cell| usize::from(cell.get().is_some()))
                 == 0,
-            "an overlay clone needs an independent source-facts generation"
+            "a clone over changed content needs an independent source-facts generation"
         );
         assert!(
             snapshot
                 .file_dependency_index
                 .account(|cell| usize::from(cell.get().is_some()))
                 == 0,
-            "an overlay clone needs an independent file-dependency index"
+            "a clone over changed content needs an independent file-dependency index"
         );
-        let overlay_target = snapshot
+        let snapshot = snapshot.update(&std::collections::BTreeSet::from([file.clone()]));
+        let changed_target = snapshot
             .get_definitions("app.Api.choose")
             .into_iter()
             .next()
-            .expect("overlay target");
-        let overlay_hits = UsageFinder::new()
-            .find_usages_default(&snapshot, std::slice::from_ref(&overlay_target))
+            .expect("changed target");
+        let changed_hits = UsageFinder::new()
+            .find_usages_default(&snapshot, std::slice::from_ref(&changed_target))
             .into_either()
-            .expect("overlay usages");
+            .expect("changed usages");
         assert!(
-            overlay_hits
+            changed_hits
                 .iter()
-                .any(|hit| hit.snippet.contains("api.choose(1)(\"overlay\")")),
-            "targeted lookup must use overlay ranges and callable facts: {overlay_hits:#?}"
+                .any(|hit| hit.snippet.contains("api.choose(1)(\"changed\")")),
+            "targeted lookup must use selected ranges and callable facts: {changed_hits:#?}"
         );
 
         let nodes = snapshot
@@ -3981,7 +4411,7 @@ class Use(api: Api) { def call(): Int = api.choose(1)("overlay") }
                 .edges
                 .keys()
                 .any(|(caller, callee)| caller == "app.Use.call" && callee == "app.Api.choose"),
-            "inverted lookup must use overlay ranges and callable facts: {:?}",
+            "inverted lookup must use selected ranges and callable facts: {:?}",
             edges.edges.keys().collect::<Vec<_>>()
         );
     }
@@ -4299,7 +4729,7 @@ mod dead_code_cache_tests {
     #[brokk_bifrost_test_macros::hardwon(
         "#2844: update paths retained stale dead-code usage graphs"
     )]
-    fn update_all_update_and_overlay_clone_start_with_empty_dead_code_caches() {
+    fn update_all_update_and_project_clone_start_with_empty_dead_code_caches() {
         let fixture = InlineTestProject::with_language(Language::Scala)
             .file("A.scala", "class A")
             .build();
@@ -4471,11 +4901,7 @@ mod external_receipt_budget_tests {
             .file("App.scala", "class App {}")
             .file("pom.xml", "<project/>")
             .build();
-        let config = brokk_bifrost_analysis::analyzer::AnalyzerConfig {
-            retention_budget_bytes: Some(4 * (8)),
-            ..Default::default()
-        };
-        let analyzer = ScalaAnalyzer::new_with_config(project.project_arc(), config);
+        let analyzer = ScalaAnalyzer::new(project.project_arc());
         crate::analyzer::jvm::authority::assert_receipt_loss_refuses_live_index(
             &analyzer,
             &analyzer.external_index,
@@ -4483,11 +4909,114 @@ mod external_receipt_budget_tests {
                 analyzer.external_declaration_index();
             },
         );
+        let tiny = ScalaAnalyzer::new_with_config(
+            project.project_arc(),
+            brokk_bifrost_analysis::analyzer::AnalyzerConfig {
+                retention_budget_bytes: Some(4 * 8),
+                ..Default::default()
+            },
+        );
+        let _ = tiny.external_declaration_index();
+        assert!(!tiny.external_index.is_built());
     }
 }
 
 impl crate::analyzer::jvm::hierarchy::JvmDerivedAnalyzer for ScalaAnalyzer {
     fn request_memos(&self) -> Option<Arc<brokk_bifrost_core::domain_memo::DomainMemoRegistry>> {
         self.inner.active_query_request_registry()
+    }
+}
+
+impl brokk_bifrost_resolution::resolution::solver_language_hooks::SolverLanguageHooks
+    for ScalaSupport
+{
+    fn call_applicability_adapter(
+        &self,
+    ) -> Option<&'static dyn brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter>{
+        Some(&call_applicability::SCALA_CALL_APPLICABILITY_ADAPTER)
+    }
+}
+
+#[cfg(test)]
+mod incomplete_prefetch_tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
+        DirtyFileStateStatus, TreeSitterAnalyzer,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::file_usage_graph::{
+        WorkspaceFileUsageGraphBuildOutcome, build_workspace_file_usage_graph_with_cancellation,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem;
+    use brokk_bifrost_core::analyzer::query_token::QueryScope;
+    use std::collections::BTreeSet;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19323: rejected Scala prefetch hid dirty parse gaps from the graph walk"
+    )]
+    fn scala_graph_reports_incomplete_rejected_prefetch() {
+        let fixture = InlineTestProject::with_language(Language::Scala)
+            .file("api/Owner.scala", "package api\nclass Owner\n")
+            .file(
+                "app/Client.scala",
+                "package app\nimport api._\nclass Client\n",
+            )
+            .build();
+        let mut analyzer = ScalaAnalyzer::new_with_config(
+            fixture.project_arc(),
+            brokk_bifrost_analysis::analyzer::AnalyzerConfig {
+                retention_budget_bytes: Some(0),
+                ..Default::default()
+            },
+        )
+        .update_all();
+        let file = fixture.file("api/Owner.scala");
+        let client = fixture.file("app/Client.scala");
+        let owner = Arc::as_ptr(&analyzer.file_dependency_index) as usize;
+        brokk_bifrost_core::analyzer::carried_context::with_file_usage_graph_prefetch_scope(|| {
+            analyzer.prefetch_file_dependency_targets(
+                &[file.clone(), client],
+                None,
+                &Default::default(),
+            );
+            assert!(
+                brokk_bifrost_core::analyzer::carried_context::pinned_file_usage_graph_prefetch::<
+                    brokk_bifrost_core::retention_budget::Accounted<
+                        super::imports::ScalaFileDependencyIndex,
+                    >,
+                >(owner)
+                .is_some(),
+                "complete over-budget index should be pinned"
+            );
+        });
+        let inner = &mut analyzer.inner;
+        let mut state = (*inner.fetch_file_state(&file).expect("state")).clone();
+        state.parse_complete = false;
+        state.declarations.clear();
+        inner.clear_retained_file_states_for_test();
+        let oid = inner.indexed_blob_oid(&file).expect("oid");
+        let mut key = TreeSitterAnalyzer::<ScalaAdapter>::transient_cache_key(oid, &file);
+        key.variant = inner.selected_parse_variant(&file).expect("variant");
+        let dirty = TreeSitterAnalyzer::<ScalaAdapter>::dirty_file_state(
+            Arc::new(state),
+            Arc::clone(&inner.store_context.generations),
+            Vec::new(),
+            1,
+            "test incomplete parse".to_owned(),
+            DirtyFileStateStatus::TerminalResourceBound,
+        );
+        inner.state.insert_dirty_file_state_for_test(key, dirty);
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let result = build_workspace_file_usage_graph_with_cancellation(
+            &analyzer,
+            scope.token(),
+            &BTreeSet::from([UsageEcosystem::Jvm]),
+            &Default::default(),
+        );
+        assert!(
+            matches!(result, WorkspaceFileUsageGraphBuildOutcome::Incomplete(..)),
+            "dirty parse gap must make graph incomplete"
+        );
     }
 }

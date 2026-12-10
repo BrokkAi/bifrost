@@ -10,8 +10,9 @@ use super::imports::{
     import_bindings_for_lookup,
 };
 use super::jvm_context::{
-    JvmImportContext, JvmImportContextGap, assert_compatible_scoped_gap_reasons,
-    jvm_prefix_defers_member_selection,
+    JVM_IMPORT_MEMBER_ACCESS_GAP, JvmImportContext, JvmImportContextGap,
+    assert_compatible_scoped_gap_reasons, jvm_implicit_package_gap_kind,
+    jvm_implicit_provider_gap_root, jvm_prefix_defers_member_selection,
 };
 use super::package_context::SelectedPackageRows;
 use super::*;
@@ -330,31 +331,6 @@ mod import_precedence_tests {
             ]
         );
     }
-}
-
-fn jvm_implicit_provider_gap(language: Language, gap: &JvmImportContextGap) -> bool {
-    jvm_implicit_provider_gap_precedence(language, gap).is_some()
-}
-
-/// The language-defined precedence of the implicit root whose inventory this gap leaves open.
-fn jvm_implicit_provider_gap_precedence(
-    language: Language,
-    gap: &JvmImportContextGap,
-) -> Option<u32> {
-    brokk_bifrost_jvm::intrinsics::language_implicit_roots(language)
-        .iter()
-        .find_map(|(provider, precedence)| {
-            match provider {
-                JvmImplicitRootProvider::Package(package) => {
-                    matches!(
-                        gap.kind,
-                        "jvm-default-import-package-open" | "jvm-pack-package-member"
-                    ) && gap.owner.as_deref() == Some(*package)
-                }
-                JvmImplicitRootProvider::ScalaPredef => gap.kind == "scala-predef-route-open",
-            }
-            .then_some(*precedence)
-        })
 }
 
 struct JvmSourceDemand {
@@ -1126,9 +1102,7 @@ impl JvmDemandState<'_, '_, '_> {
                     .iter()
                     .any(|package| **package == target.package);
                 let default_package = target.package.as_ref().is_some_and(|package| {
-                    language_implicit_root_providers(language).iter().any(|provider| {
-                        matches!(provider, JvmImplicitRootProvider::Package(name) if *name == package)
-                    })
+                    brokk_bifrost_jvm::intrinsics::language_has_implicit_package(language, package)
                 });
                 let package_rank = if same_package {
                     binding_origin_rank(language, BindingOrigin::SamePackage).or_else(|| {
@@ -1260,7 +1234,11 @@ impl JvmDemandState<'_, '_, '_> {
         Ok(candidates)
     }
 
-    fn complete_external_type_receiver(&self, reference: SemanticId) -> Result<bool> {
+    fn complete_external_type_receiver(
+        &self,
+        reference: SemanticId,
+        reads: &dyn super::demand_closure::PollDemandReads,
+    ) -> Result<Option<bool>> {
         use crate::analyzer::resolution::{TypedFactPageVisitor, TypedFactRequest};
         use brokk_bifrost_core::analyzer::resolution_facts::BindingProjectionKind;
         let typed = self.operation.ready.typed_source();
@@ -1283,7 +1261,7 @@ impl JvmDemandState<'_, '_, '_> {
             || routes.evidence() != &ResolutionCompletion::Complete
             || qualifier_slots.len() != 1
         {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let mut receivers = Vec::new();
         let projections = typed.visit_binding_projection_pages_for_outputs(
@@ -1315,7 +1293,7 @@ impl JvmDemandState<'_, '_, '_> {
             || projections.evidence() != &ResolutionCompletion::Complete
             || receivers.len() != 1
         {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let receiver = receivers[0];
         let Some(local) = authored_reference_local_path_evidence(
@@ -1324,10 +1302,10 @@ impl JvmDemandState<'_, '_, '_> {
             self.cancellation,
         )?
         else {
-            return Ok(false);
+            return Ok(Some(false));
         };
         if !local.local_definitions().is_empty() {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let identities = &self.operation.ready.context_identities;
         self.operation.profile_jvm_read(
@@ -1345,56 +1323,63 @@ impl JvmDemandState<'_, '_, '_> {
             crate::analyzer::resolution::ExternalOwnerLanguage::Jvm,
             receiver,
         ) else {
-            return Ok(false);
+            return Ok(Some(false));
         };
         if identities.external_owner_identity(owner).is_none() {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let mut complete = false;
-        let scope = typed.visit_member_scope_pages_for_definitions(
-            TypedFactRequest::new(&[owner]),
-            self.cancellation,
-            &mut TypedFactPageVisitor::new(&mut |page| {
-                complete |= page.iter().any(|row| {
-                    row.row().external_coverage().is_some_and(|coverage| {
-                        // A flattened name closure cannot prove the absence of
-                        // a runtime singleton or companion declaration.
-                        !coverage.member_names_only
-                            && coverage.callables_complete
-                            && coverage.values_complete
-                            && coverage.types_complete
-                            && coverage.supertypes_complete
-                    })
-                });
-                Ok(true)
-            }),
-        )?;
+        let scope = reads.visit_member_scopes_by_definition(&[owner], &mut |row| {
+            complete |= row.row().external_coverage().is_some_and(|coverage| {
+                // A flattened name closure cannot prove the absence of
+                // a runtime singleton or companion declaration.
+                !coverage.member_names_only
+                    && coverage.callables_complete
+                    && coverage.values_complete
+                    && coverage.types_complete
+                    && coverage.supertypes_complete
+            });
+            Ok(true)
+        })?;
         let mut runtime_type_value = false;
-        let members = typed.visit_member_owner_pages_for_owners(
-            TypedFactRequest::new(&[owner]),
-            self.cancellation,
-            &mut TypedFactPageVisitor::new(&mut |page| {
-                runtime_type_value |= page.iter().any(|row| matches!(
-                    row.row().kind(),
-                    brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::NestedType
-                        | brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::Field
-                ));
-                Ok(true)
-            }),
-        )?;
+        let members = reads.visit_member_owners_by_owner(&[owner], &mut |row| {
+            runtime_type_value |=
+                matches!(row.row().kind(),
+                brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::NestedType
+                | brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::Field);
+            Ok(true)
+        })?;
+        use crate::analyzer::resolution::DemandOwnerRead;
+        // A session read stopped by cancellation or the scope budget proves
+        // nothing; report it so discovery stops instead of keeping the gaps.
+        if matches!(scope, DemandOwnerRead::Cancelled(_))
+            || matches!(members, DemandOwnerRead::Cancelled(_))
+        {
+            return Ok(None);
+        }
         // The external inventory, not an empty source-only companion read,
         // proves there is no runtime singleton/companion receiver here.
         let result = complete
-            && scope.is_exhausted()
-            && scope.evidence() == &ResolutionCompletion::Complete
+            && matches!(
+                scope,
+                DemandOwnerRead::Exhausted {
+                    completion: ResolutionCompletion::Complete,
+                    ..
+                }
+            )
             && !runtime_type_value
-            && members.is_exhausted()
-            && members.evidence() == &ResolutionCompletion::Complete;
+            && matches!(
+                members,
+                DemandOwnerRead::Exhausted {
+                    completion: ResolutionCompletion::Complete,
+                    ..
+                }
+            );
         self.operation.profile_jvm_read(
             "binding_precedence_type_receiver",
             (reference, receiver, owner, result),
         );
-        Ok(result)
+        Ok(Some(result))
     }
 
     fn discharged_provider_reasons(
@@ -1404,7 +1389,8 @@ impl JvmDemandState<'_, '_, '_> {
         lookup: &ResolutionLookupSemanticRecipe,
         source_tokens: &[SemanticId],
         complete_bindings: &[JvmBindingCandidate],
-    ) -> Result<BTreeSet<SemanticId>> {
+        reads: &dyn super::demand_closure::PollDemandReads,
+    ) -> Result<Option<BTreeSet<SemanticId>>> {
         let language = self
             .operation
             .mount_table()
@@ -1417,9 +1403,7 @@ impl JvmDemandState<'_, '_, '_> {
         let mut completed_provider_reasons = gaps
             .iter()
             .filter_map(|gap| {
-                if !jvm_implicit_provider_gap(language, gap) {
-                    return None;
-                }
+                jvm_implicit_provider_gap_root(language, gap)?;
                 let provider = gap.owner.as_deref()?;
                 if gap.boundary_status
                     == Some(crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed)
@@ -1437,15 +1421,16 @@ impl JvmDemandState<'_, '_, '_> {
                     gap.lookup.spelling(),
                 )?;
                 let (provider, _) = entry.identity_spelling.rsplit_once('.')?;
-                (jvm_implicit_provider_gap(language, gap) && gap.owner.as_deref() == Some(provider))
-                    .then_some(gap.reason)
+                (jvm_implicit_provider_gap_root(language, gap).is_some()
+                    && gap.owner.as_deref() == Some(provider))
+                .then_some(gap.reason)
             })
             .collect::<BTreeSet<_>>();
         let lexical = self.operation.ready.lexical_source();
         let type_alternatives = gaps
             .iter()
             .filter(|gap| {
-                jvm_implicit_provider_gap(language, gap)
+                jvm_implicit_provider_gap_root(language, gap).is_some()
                     && matches!(
                         gap.lookup.namespace(),
                         ResolutionNamespace::Type
@@ -1466,12 +1451,15 @@ impl JvmDemandState<'_, '_, '_> {
             if seed.site_metadata().is_some_and(|metadata| {
                 !metadata.unqualified() && metadata.namespace() == ResolutionNamespace::Callable
             }) {
-                let type_receiver = self.complete_external_type_receiver(reference)?;
+                let Some(type_receiver) = self.complete_external_type_receiver(reference, reads)?
+                else {
+                    return Ok(None);
+                };
                 completed_provider_reasons.extend(
                     gaps.iter()
                         .filter(|gap| {
                             gap.source_reference == Some(reference)
-                                && jvm_implicit_provider_gap(language, gap)
+                                && jvm_implicit_provider_gap_root(language, gap).is_some()
                                 && (gap.lookup.namespace() == ResolutionNamespace::Type
                                     || type_receiver)
                         })
@@ -1486,12 +1474,12 @@ impl JvmDemandState<'_, '_, '_> {
                     for gap in gaps.iter().filter(|gap| {
                         gap.source_reference.is_none()
                             && member_lookups.contains(gap.lookup.spelling())
-                            && !jvm_implicit_provider_gap(language, gap)
+                            && jvm_implicit_provider_gap_root(language, gap).is_none()
                     }) {
                         let Some(bindings) =
                             self.jvm_import_bindings_for_lookup(mount, &gap.lookup)?
                         else {
-                            return Ok(BTreeSet::new());
+                            return Ok(Some(BTreeSet::new()));
                         };
                         // This closed receiver's member is not a name bound by
                         // that import. Its package frontier cannot supply it.
@@ -1506,7 +1494,7 @@ impl JvmDemandState<'_, '_, '_> {
             }
         }
         if complete_bindings.is_empty() {
-            return Ok(completed_provider_reasons);
+            return Ok(Some(completed_provider_reasons));
         }
         let mut source_references = BTreeSet::new();
         for &token in source_tokens {
@@ -1515,87 +1503,89 @@ impl JvmDemandState<'_, '_, '_> {
                 .ready
                 .selected_package_reference_for_token(mount, token, self.cancellation)?
             else {
-                return Ok(BTreeSet::new());
+                return Ok(Some(BTreeSet::new()));
             };
             source_references.extend(rows.into_iter().map(|row| row.reference));
         }
         let mut import_bindings = HashMap::default();
         for gap in gaps
             .iter()
-            .filter(|gap| !jvm_implicit_provider_gap(language, gap))
+            .filter(|gap| jvm_implicit_provider_gap_root(language, gap).is_none())
         {
             if import_bindings.contains_key(&gap.lookup) {
                 continue;
             }
             let Some(bindings) = self.jvm_import_bindings_for_lookup(mount, &gap.lookup)? else {
-                return Ok(BTreeSet::new());
+                return Ok(Some(BTreeSet::new()));
             };
             import_bindings.insert(gap.lookup.clone(), bindings);
         }
-        Ok(gaps
-            .iter()
-            .filter(|gap| gap.lookup.spelling() == lookup.spelling())
-            .filter(|gap| {
-                gap.source_reference.map_or_else(
-                    || source_tokens.contains(&gap.source_token),
-                    |reference| source_references.contains(&reference),
-                )
-            })
-            .filter_map(|gap| {
-                let providers =
-                    if let Some(depth) = jvm_implicit_provider_gap_precedence(language, gap) {
-                        // The open root keeps its own implicit-root precedence, so
-                        // only a binding from a stronger root discharges it. A
-                        // binding from the same root (Predef's `Map` alias to an
-                        // unindexed owner) or a weaker one leaves it open.
-                        binding_origin_rank(language, BindingOrigin::DefaultImport)
-                            .map(|rank| JvmBindingCandidate {
-                                precedence: JvmBindingPrecedence { depth, rank },
-                                source_scope: Some(JvmBindingSourceScope::ImplicitRoot),
+        Ok(Some(
+            gaps.iter()
+                .filter(|gap| gap.lookup.spelling() == lookup.spelling())
+                .filter(|gap| {
+                    gap.source_reference.map_or_else(
+                        || source_tokens.contains(&gap.source_token),
+                        |reference| source_references.contains(&reference),
+                    )
+                })
+                .filter_map(|gap| {
+                    let providers =
+                        if let Some((_, depth)) = jvm_implicit_provider_gap_root(language, gap) {
+                            // The open root keeps its own implicit-root precedence, so
+                            // only a binding from a stronger root discharges it. A
+                            // binding from the same root (Predef's `Map` alias to an
+                            // unindexed owner) or a weaker one leaves it open.
+                            binding_origin_rank(language, BindingOrigin::DefaultImport)
+                                .map(|rank| JvmBindingCandidate {
+                                    precedence: JvmBindingPrecedence { depth, rank },
+                                    source_scope: Some(JvmBindingSourceScope::ImplicitRoot),
+                                })
+                                .into_iter()
+                                .collect::<Vec<_>>()
+                        } else {
+                            import_bindings
+                                .get(&gap.lookup)
+                                .into_iter()
+                                .flatten()
+                                .filter(|binding| {
+                                    binding.token == gap.source_token
+                                        && gap
+                                            .source_reference
+                                            .is_none_or(|reference| reference == binding.reference)
+                                })
+                                .map(|binding| JvmBindingCandidate {
+                                    precedence: binding.precedence,
+                                    source_scope: binding
+                                        .coordinate
+                                        .clone()
+                                        .map(JvmBindingSourceScope::Lexical),
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                    // Every possible provider must be shadowed. Equal rank alone
+                    // cannot prove absence from a split package.
+                    (!providers.is_empty()
+                        && providers.iter().all(|provider| {
+                            complete_bindings.iter().any(|binding| {
+                                if language == Language::Scala {
+                                    jvm_candidate_shadows(language, binding, provider)
+                                } else {
+                                    binding.precedence.rank < provider.precedence.rank
+                                }
                             })
-                            .into_iter()
-                            .collect::<Vec<_>>()
-                    } else {
-                        import_bindings
-                            .get(&gap.lookup)
-                            .into_iter()
-                            .flatten()
-                            .filter(|binding| {
-                                binding.token == gap.source_token
-                                    && gap
-                                        .source_reference
-                                        .is_none_or(|reference| reference == binding.reference)
-                            })
-                            .map(|binding| JvmBindingCandidate {
-                                precedence: binding.precedence,
-                                source_scope: binding
-                                    .coordinate
-                                    .clone()
-                                    .map(JvmBindingSourceScope::Lexical),
-                            })
-                            .collect::<Vec<_>>()
-                    };
-                // Every possible provider must be shadowed. Equal rank alone
-                // cannot prove absence from a split package.
-                (!providers.is_empty()
-                    && providers.iter().all(|provider| {
-                        complete_bindings.iter().any(|binding| {
-                            if language == Language::Scala {
-                                jvm_candidate_shadows(language, binding, provider)
-                            } else {
-                                binding.precedence.rank < provider.precedence.rank
-                            }
-                        })
-                    }))
-                .then_some(gap.reason)
-            })
-            .chain(completed_provider_reasons)
-            .collect())
+                        }))
+                    .then_some(gap.reason)
+                })
+                .chain(completed_provider_reasons)
+                .collect::<BTreeSet<_>>(),
+        ))
     }
 
     fn caller_scoped_gap_reasons(
         &mut self,
         source: &mut JvmSourceDemand,
+        reads: &dyn super::demand_closure::PollDemandReads,
     ) -> Result<Option<Vec<ResolutionIncompleteReason>>> {
         let Some(caller_source) = source.caller_scoped_source else {
             return Ok(Some(Vec::new()));
@@ -1630,13 +1620,17 @@ impl JvmDemandState<'_, '_, '_> {
         } else {
             self.complete_binding_origins(&context, source, &[source_token], &root_lookup)?
         };
-        let shadowed = self.discharged_provider_reasons(
+        let Some(shadowed) = self.discharged_provider_reasons(
             self.caller,
             &context_gaps,
             &root_lookup,
             &[source_token],
             &complete_bindings,
-        )?;
+            reads,
+        )?
+        else {
+            return Ok(None);
+        };
         // A local candidate is not a successful binding yet: constructor and
         // receiver refinement can still reject it. Keep its provider evidence
         // open until the shared final-answer phase sees this exact target.
@@ -1688,7 +1682,7 @@ impl JvmDemandState<'_, '_, '_> {
                                         && gap.source_reference.is_some_and(|reference| {
                                             source_references.contains(&reference)
                                         })
-                                        && jvm_implicit_provider_gap(language, gap)
+                                        && jvm_implicit_provider_gap_root(language, gap).is_some()
                                 })
                                 .map(|gap| gap.reason),
                         );
@@ -1745,14 +1739,12 @@ impl JvmDemandState<'_, '_, '_> {
                 if shadowed.contains(&gap.reason) {
                     return false;
                 }
-                if matches!(
-                    gap.kind,
-                    "jvm-default-import-package-open" | "jvm-pack-package-member"
-                ) && language_implicit_root_providers_in_namespace(
-                    language,
-                    gap.lookup.namespace(),
-                )
-                .is_empty()
+                if jvm_implicit_package_gap_kind(gap.kind)
+                    && language_implicit_root_providers_in_namespace(
+                        language,
+                        gap.lookup.namespace(),
+                    )
+                    .is_empty()
                 {
                     return false;
                 }
@@ -1789,6 +1781,7 @@ impl JvmDemandState<'_, '_, '_> {
                     Some(status) => Some(ResolutionIncompleteReason::OpenBoundary {
                         semantic: gap.reason,
                         status,
+                        provenance: None,
                     }),
                     None if !implicit_root_reference => {
                         Some(ResolutionIncompleteReason::UnsupportedSemantic(gap.reason))
@@ -1861,6 +1854,7 @@ impl JvmDemandState<'_, '_, '_> {
     fn discover_source(
         &mut self,
         endpoint: &EndpointSignature,
+        reads: &dyn super::demand_closure::PollDemandReads,
     ) -> Result<LanguageRootDiscovery<JvmSourceDemand>> {
         if let Some(retained) = self.arena.borrow().registered_endpoint(endpoint) {
             return Ok(LanguageRootDiscovery::AlreadyReady {
@@ -1887,7 +1881,7 @@ impl JvmDemandState<'_, '_, '_> {
         };
         let mut completion = ResolutionCompletion::Complete;
         if source.mount == self.caller && source.qualified.is_none() {
-            let Some(reasons) = self.caller_scoped_gap_reasons(&mut source)? else {
+            let Some(reasons) = self.caller_scoped_gap_reasons(&mut source, reads)? else {
                 return Ok(LanguageRootDiscovery::Cancelled(cancelled_completion()));
             };
             if source.import_qualifiers.is_none() {
@@ -2127,6 +2121,7 @@ impl JvmDemandState<'_, '_, '_> {
                     |status| ResolutionIncompleteReason::OpenBoundary {
                         semantic: gap.reason,
                         status,
+                        provenance: None,
                     },
                 );
                 evidence = evidence.combine(&ResolutionCompletion::incomplete([reason]));
@@ -2568,12 +2563,15 @@ impl JvmDemandState<'_, '_, '_> {
                     .identity_content_digest(key, self.cancellation)
             });
         descriptor.field("head", CanonicalIdentityPart::identity(reference))?;
-        Ok(self.operation.ready.context_identities.named_semantic(
-            descriptor.finish(),
-            "jvm-expression-prefix-unproven",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-            "Java expression prefix has non-unique or unsupported type evidence",
-        ))
+        Ok(self
+            .operation
+            .ready
+            .context_identities
+            .named_unaudited_semantic(
+                descriptor.finish(),
+                brokk_bifrost_store_api::resolution::FrozenLabel::JvmExpressionPrefixUnproven,
+                "Java expression prefix has non-unique or unsupported type evidence",
+            ))
     }
 
     /// A selected JVM type prefix can retire only its own unsupported
@@ -2764,18 +2762,7 @@ impl JvmDemandState<'_, '_, '_> {
     }
 }
 
-/// Inputs for one caller file's shared JVM forward operation.
-#[doc(hidden)]
-pub struct JvmForwardOperationContext<'a> {
-    pub storage_language: &'a str,
-    pub blueprint: &'a SelectedFactOperationBlueprint,
-    pub caller_path: &'a str,
-    pub import_gaps: &'a [JvmImportContextGap],
-    pub lexical: &'a dyn BatchResolutionFragmentSource,
-    pub typed: &'a dyn SelectedTypedFactSource,
-    pub cancellation: &'a CancellationToken,
-    pub session: &'a ResolutionSession,
-}
+pub use brokk_bifrost_resolution::operation::stage::JvmForwardOperationContext;
 
 impl SelectedResolutionOperation<'_, '_> {
     #[cfg(any(test, feature = "test-support"))]
@@ -2797,7 +2784,7 @@ impl SelectedResolutionOperation<'_, '_> {
     ) -> Result<T> {
         self.with_jvm_forward_operation(
             context.storage_language,
-            context.blueprint,
+            super::concrete_fact_blueprint(context.blueprint)?,
             context.lexical,
             context.typed,
             context.caller_path,
@@ -2818,7 +2805,7 @@ impl SelectedResolutionOperation<'_, '_> {
     ) -> Result<FactResolutionBatchSummary> {
         self.with_jvm_forward_operation(
             context.storage_language,
-            context.blueprint,
+            super::concrete_fact_blueprint(context.blueprint)?,
             context.lexical,
             context.typed,
             context.caller_path,
@@ -2958,45 +2945,29 @@ impl JvmDemandState<'_, '_, '_> {
         )))
     }
 
-    fn register_context(
+    /// Charge one prepared JVM provider context's new cells against its
+    /// provider ledger, once per request.
+    fn register_provider_blueprint(
         &self,
         mount: SelectedResolutionMountOrdinal,
-        context: SelectedResolutionContextSet,
-    ) -> Result<Option<SelectedFactOperationBlueprint>> {
-        let SelectedResolutionContextValidationOutcome::Ready(context) = context
-            .validate_exact_mounts_in_session(
-                self.operation.mount_table().mount_count(),
-                &selected_mount_lookup(self.operation.mount_table()),
-                self.cancellation,
-                self.session,
-            )?
-        else {
-            return Ok(None);
+        blueprint: &SelectedFactOperationBlueprint,
+    ) -> Result<ContextRegistrationOutcome> {
+        let key = JvmProviderRegistrationKey {
+            mount,
+            scope: self.operation.ready.inventory.scope_identity(),
+            stage_epoch: self.operation.ready.inventory.staged_read_epoch(),
         };
-        self.operation.ready.publish_prepared_context(
-            context,
-            self.cancellation,
-            self.session,
-            Some(&self.operation.jvm_context_blueprints),
-            |blueprint| {
-                let key = JvmProviderRegistrationKey {
-                    mount,
-                    scope: self.operation.ready.inventory.scope_identity(),
-                    stage_epoch: self.operation.ready.inventory.staged_read_epoch(),
-                };
-                self.operation
-                    .jvm_context_registrations
-                    .borrow_mut()
-                    .register(key, blueprint, |cells| {
-                        self.operation.ready.register_context_cells_in_session(
-                            blueprint,
-                            cells,
-                            self.cancellation,
-                            self.session,
-                        )
-                    })
-            },
-        )
+        self.operation
+            .jvm_context_registrations
+            .borrow_mut()
+            .register(key, blueprint, |cells| {
+                self.operation.ready.register_context_cells_in_session(
+                    blueprint,
+                    cells,
+                    self.cancellation,
+                    self.session,
+                )
+            })
     }
 }
 
@@ -3187,7 +3158,7 @@ impl<'a, 'store, 'input> JvmRules<'a, 'store, 'input> {
                 retired_import_reasons.insert(reason);
             }
             let push_open = |alternatives: &mut Vec<PositionedRouteAlternative>,
-                             kind: &'static str,
+                             kind: brokk_bifrost_store_api::resolution::FrozenLabel,
                              detail: String,
                              obligation: Option<crate::analyzer::resolution::QueryObligation>|
              -> Result<()> {
@@ -3223,18 +3194,16 @@ impl<'a, 'store, 'input> JvmRules<'a, 'store, 'input> {
                     ),
                 )?;
                 descriptor.field("environment", CanonicalIdentityPart::Content(b"caller"))?;
-                descriptor.field("kind", CanonicalIdentityPart::Content(kind.as_bytes()))?;
+                descriptor.field(
+                    "kind",
+                    CanonicalIdentityPart::Content(kind.label().as_bytes()),
+                )?;
                 let reason = self
                     .state
                     .operation
                     .ready
                     .context_identities
-                    .named_semantic(
-                        descriptor.finish(),
-                        kind,
-                        crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-                        &detail,
-                    );
+                    .named_unaudited_semantic(descriptor.finish(), kind, &detail);
                 self.state
                     .operation
                     .ready
@@ -3252,7 +3221,7 @@ impl<'a, 'store, 'input> JvmRules<'a, 'store, 'input> {
                         reason: ResolutionIncompleteReason::OpenBoundary {
                             semantic: reason,
                             status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
-                        },
+                         provenance: None,},
                         pending: obligation.map(|obligation| crate::analyzer::resolution::query_obligations::PendingQueryObligation { reason, obligation }),
                     }),
                 });
@@ -3266,7 +3235,7 @@ impl<'a, 'store, 'input> JvmRules<'a, 'store, 'input> {
                 }),
                 JvmPackageOutcome::Unacquired => push_open(
                     &mut alternatives,
-                    "jvm-package-provider-unacquired",
+                    brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackageProviderUnacquired,
                     "unacquired".to_owned(),
                     Some(crate::analyzer::resolution::QueryObligation::new(
                         "jvm-package-provider-unacquired",
@@ -3276,7 +3245,7 @@ impl<'a, 'store, 'input> JvmRules<'a, 'store, 'input> {
                 )?,
                 JvmPackageOutcome::Partial(reasons) => push_open(
                     &mut alternatives,
-                    "jvm-package-provider-partial",
+                    brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackageProviderPartial,
                     format!("{reasons:?}"),
                     None,
                 )?,
@@ -3291,7 +3260,7 @@ impl<'a, 'store, 'input> JvmRules<'a, 'store, 'input> {
                     if !partial.is_empty() {
                         push_open(
                             &mut alternatives,
-                            "jvm-package-provider-partial",
+                            brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackageProviderPartial,
                             format!("{partial:?}"),
                             None,
                         )?;
@@ -3363,6 +3332,7 @@ impl<'store, 'input> super::demand_closure::DemandRules for JvmRules<'_, 'store,
         &mut self,
         endpoint: &EndpointSignature,
         _: Option<&ResolutionCompletion>,
+        _reads: &dyn super::demand_closure::PollDemandReads,
     ) -> Result<Read<super::demand_closure::EndpointAdmission>> {
         use super::demand_closure::{Admission, ContextId, EndpointAdmission, RootFrame};
         self.state
@@ -3370,7 +3340,7 @@ impl<'store, 'input> super::demand_closure::DemandRules for JvmRules<'_, 'store,
             .profile_jvm_read("discover_root", (self.state.caller, endpoint));
         // Reuse the existing discovery and JVM reason minting. Its outer
         // scope-step is supplied once by SharedDemand, not charged again here.
-        Ok(match self.state.discover_source(endpoint)? {
+        Ok(match self.state.discover_source(endpoint, _reads)? {
             LanguageRootDiscovery::Ready {
                 question,
                 completion,
@@ -3482,6 +3452,8 @@ impl<'store, 'input> super::demand_closure::DemandRules for JvmRules<'_, 'store,
         _: &'b crate::analyzer::store::resolution_lexical::NodeSourceScopes,
         _: &'b dyn super::demand_closure::HalfSource,
         _: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+        _reads: &'b dyn super::demand_closure::PollDemandReads,
     ) -> Result<super::demand_closure::HalfRowsOutcome<Self::Half<'b>>> {
         assert!(
             self.source_roots.contains_key(&frame.endpoint),
@@ -3953,7 +3925,7 @@ impl<'store, 'input> super::demand_closure::DemandRules for JvmRules<'_, 'store,
                                     ResolutionIncompleteReason::UnsupportedSemantic(semantic) => {
                                         unsupported.push(*semantic);
                                     }
-                                    ResolutionIncompleteReason::OpenBoundary { semantic, status }
+                                    ResolutionIncompleteReason::OpenBoundary { semantic, status , ..}
                                         if *status == crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed => {
                                         provider_reasons.push(*semantic);
                                     }
@@ -4082,7 +4054,7 @@ impl<'store, 'input> super::demand_closure::DemandRules for JvmRules<'_, 'store,
                         if let ResolutionCompletion::Incomplete(reasons) = normalized {
                             for reason in reasons.iter() {
                                 if !matches!(reason,
-                                    ResolutionIncompleteReason::OpenBoundary { semantic, status }
+                                    ResolutionIncompleteReason::OpenBoundary { semantic, status , ..}
                                         if provider_reasons.contains(semantic)
                                             && *status == crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed
                                 ) {
@@ -4209,7 +4181,9 @@ impl<'store, 'input> super::demand_closure::DemandRules for JvmRules<'_, 'store,
                 }
                 context = register_scoped_gap_identities(context, &gaps);
                 for gap in gaps {
-                    if gap.lookup == lookup {
+                    if gap.lookup == lookup
+                        && (gap.kind != JVM_IMPORT_MEMBER_ACCESS_GAP || gap.source_token == *token)
+                    {
                         completion = completion.combine(&ResolutionCompletion::incomplete([gap
                             .boundary_status
                             .map_or(
@@ -4217,6 +4191,7 @@ impl<'store, 'input> super::demand_closure::DemandRules for JvmRules<'_, 'store,
                                 |status| ResolutionIncompleteReason::OpenBoundary {
                                     semantic: gap.reason,
                                     status,
+                                    provenance: None,
                                 },
                             )]));
                     }
@@ -4387,7 +4362,16 @@ impl<'store, 'input> super::demand_closure::DemandRules for JvmRules<'_, 'store,
         // completion stays on the blueprint returned by prepared_publication.
         let completion = gaps;
         if let JvmNamePublication::Prepared(contexts) = publication {
-            let Some(blueprint) = self.state.register_context(source.mount, contexts)? else {
+            let Some(blueprint) = self.state.operation.publish_provider_context(
+                contexts,
+                self.state.cancellation,
+                self.state.session,
+                |blueprint| {
+                    self.state
+                        .register_provider_blueprint(source.mount, blueprint)
+                },
+            )?
+            else {
                 return Ok(Some(
                     super::demand_closure::ProviderPreparation::Unavailable(cancelled_completion()),
                 ));
@@ -4421,15 +4405,18 @@ impl<'store, 'input> super::demand_closure::DemandRules for JvmRules<'_, 'store,
         }))
     }
 
-    fn prepared_publication(&self, key: &Self::PreparationKey) -> SelectedFactOperationBlueprint {
-        match key {
+    fn prepared_publication(
+        &self,
+        key: &Self::PreparationKey,
+    ) -> Result<SelectedFactOperationBlueprint> {
+        Ok(match key {
             JvmNameContextKey::Caller(key) => self.state.caller_registered_contexts[key].clone(),
             JvmNameContextKey::Provider { context, name } => {
                 self.prepared[context].contexts.borrow()[name]
                     .blueprint
                     .clone()
             }
-        }
+        })
     }
 
     fn publication_context(
@@ -4923,20 +4910,15 @@ impl<'store, 'input> super::demand_closure::DemandRules for JvmRules<'_, 'store,
         session: &ResolutionSession,
         cancellation: &CancellationToken,
     ) -> Result<ContextRegistrationOutcome> {
-        let source = &self.sources[&frame.endpoint];
-        let key = JvmProviderRegistrationKey {
-            mount: source.mount,
-            scope: self.state.operation.ready.inventory.scope_identity(),
-            stage_epoch: self.state.operation.ready.inventory.staged_read_epoch(),
-        };
+        // The shared closer runs over this operation's own request state.
+        debug_assert!(
+            std::ptr::eq(ready, &self.state.operation.ready)
+                && std::ptr::eq(session, self.state.session)
+                && std::ptr::eq(cancellation, self.state.cancellation)
+        );
         let result = self
             .state
-            .operation
-            .jvm_context_registrations
-            .borrow_mut()
-            .register(key, registration, |cells| {
-                ready.register_context_cells_in_session(registration, cells, cancellation, session)
-            })?;
+            .register_provider_blueprint(self.sources[&frame.endpoint].mount, registration)?;
         if !matches!(result, ContextRegistrationOutcome::Cancelled) {
             self.state.remember_registration(
                 frame.context.and_then(|key| self.prepared.get(&key)),
@@ -5208,7 +5190,7 @@ impl JvmHalfRows<'_, '_, '_> {
                 let mut outcome = self.package_open_outcome(
                     cursor,
                     lookup,
-                    "jvm-unit-package-unknown",
+                    brokk_bifrost_store_api::resolution::FrozenLabel::JvmUnitPackageUnknown,
                     "unknown unit package",
                     None,
                 )?;
@@ -5223,14 +5205,14 @@ impl JvmHalfRows<'_, '_, '_> {
             JvmPackageOutcome::Partial(reasons) => self.package_open_outcome(
                 cursor,
                 lookup,
-                "jvm-package-provider-partial",
+                brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackageProviderPartial,
                 &format!("{reasons:?}"),
                 None,
             )?,
             JvmPackageOutcome::Unacquired => self.package_open_outcome(
                 cursor,
                 lookup,
-                "jvm-package-provider-unacquired",
+                brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackageProviderUnacquired,
                 "unacquired",
                 Some(crate::analyzer::resolution::QueryObligation::new(
                     "jvm-package-provider-unacquired",
@@ -5261,7 +5243,7 @@ impl JvmHalfRows<'_, '_, '_> {
         &self,
         cursor: &super::demand_closure::WalkCursor<super::demand_closure::ClosureTag>,
         lookup: &ResolutionLookupSemanticRecipe,
-        kind: &'static str,
+        kind: brokk_bifrost_store_api::resolution::FrozenLabel,
         detail: &str,
         obligation: Option<crate::analyzer::resolution::QueryObligation>,
     ) -> Result<super::demand_closure::PositionedRouteOutcome> {
@@ -5276,7 +5258,10 @@ impl JvmHalfRows<'_, '_, '_> {
             "source-token",
             CanonicalIdentityPart::identity(self.source.token),
         )?;
-        descriptor.field("kind", CanonicalIdentityPart::Content(kind.as_bytes()))?;
+        descriptor.field(
+            "kind",
+            CanonicalIdentityPart::Content(kind.label().as_bytes()),
+        )?;
         if let super::demand_closure::RouteLocation::Container { container, .. } = &cursor.location
         {
             descriptor.field(
@@ -5296,10 +5281,9 @@ impl JvmHalfRows<'_, '_, '_> {
             "start",
             CanonicalIdentityPart::Content(&(cursor.start_step as u64).to_le_bytes()),
         )?;
-        let reason = operation.ready.context_identities.named_semantic(
+        let reason = operation.ready.context_identities.named_unaudited_semantic(
             descriptor.finish(),
             kind,
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
             detail,
         );
         operation
@@ -5316,6 +5300,7 @@ impl JvmHalfRows<'_, '_, '_> {
                 reason: ResolutionIncompleteReason::OpenBoundary {
                     semantic: reason,
                     status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                    provenance: None,
                 },
                 pending: obligation.map(|obligation| {
                     crate::analyzer::resolution::query_obligations::PendingQueryObligation {
@@ -5426,16 +5411,6 @@ impl super::demand_closure::RouteRules<super::demand_closure::ClosureTag>
             &cursor.location,
             &self.qualifier_lookup(lookup),
         )))
-    }
-    fn root_starts(
-        &self,
-        cursor: &super::demand_closure::WalkCursor<super::demand_closure::ClosureTag>,
-        _: &mut ResolutionCompletion,
-    ) -> Result<super::demand_closure::RouteStarts> {
-        Ok(super::demand_closure::RouteStarts {
-            locations: vec![cursor.location.clone()],
-            consumed: 0,
-        })
     }
     fn route_tier(
         &self,

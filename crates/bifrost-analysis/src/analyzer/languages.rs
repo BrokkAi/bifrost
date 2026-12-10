@@ -14,6 +14,57 @@ use brokk_bifrost_core::analyzer::usages::model::FuzzyResult;
 
 use crate::analyzer::loop_facts::LoopSyntax;
 
+/// Rust syntax certificates that exclude individual calls as direct self calls.
+#[derive(Debug, Clone)]
+pub struct RecursionCallExclusions {
+    pub nonself_calls: Vec<crate::analyzer::semantic::CallSiteId>,
+    pub self_value_open: bool,
+}
+
+/// Source certificates for a function-level self-recursion proof. Only exact
+/// binding and syntax facts belong here; the shared consumer performs the proof.
+#[derive(Debug, Clone)]
+pub struct RecursionSyntaxFacts {
+    /// A potential formal could not be certified or ruled out.
+    pub incomplete_formals: bool,
+    pub formals: Vec<RecursionFormal>,
+    pub subjects: Vec<(
+        crate::analyzer::semantic::ValueId,
+        crate::analyzer::semantic::ValueId,
+    )>,
+    pub actuals: Vec<RecursionActual>,
+    pub gaps: Vec<(crate::analyzer::semantic::SemanticGapId, RecursionCallGap)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RecursionFormal {
+    pub value: crate::analyzer::semantic::ValueId,
+    pub ordinal: u32,
+    pub signed: bool,
+    pub bits: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RecursionActual {
+    pub call: crate::analyzer::semantic::CallSiteId,
+    pub ordinal: u32,
+    pub increment: RecursionIncrement,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum RecursionIncrement {
+    Positive(u128),
+    Mismatch,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum RecursionCallGap {
+    Implicit,
+    RefinedCall(crate::analyzer::semantic::CallSiteId),
+    Unavailable,
+}
+
 use crate::analyzer::semantic::ids::LengthDelimitedDigest;
 use crate::analyzer::semantic::ids::StableDigest;
 use crate::analyzer::semantic::ids::WorkspaceRelativePath;
@@ -72,6 +123,7 @@ use crate::analyzer::Range;
 use crate::analyzer::SignatureMetadata;
 use crate::analyzer::resolve_analyzer;
 use crate::analyzer::structural;
+use brokk_bifrost_jvm::java::structural::JavaCallResultUse;
 
 use crate::cancellation::CancellationToken;
 
@@ -151,9 +203,52 @@ pub struct SavedDefaultArgumentSafety {
     positional_functions_open: HashSet<SavedDefaultFunction>,
     keyword_only_functions_open: HashSet<SavedDefaultFunction>,
     fact_fingerprint: Option<StableDigest>,
+    retention_charge: brokk_bifrost_core::retention_budget::LazyRetentionCharge,
+}
+
+impl brokk_bifrost_core::retention_budget::SelfCharged for SavedDefaultArgumentSafety {
+    fn allocation_charge(&self) -> &brokk_bifrost_core::retention_budget::AllocationCharge {
+        self.retention_charge.allocation_charge()
+    }
 }
 
 impl SavedDefaultArgumentSafety {
+    #[doc(hidden)]
+    pub fn estimated_retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let set_bytes = |set: &HashSet<SavedDefaultFunction>| {
+            let table = if set.capacity() == 0 {
+                0
+            } else {
+                allocation_size(
+                    set.capacity()
+                        .saturating_mul(std::mem::size_of::<SavedDefaultFunction>() + 1),
+                )
+            };
+            let items: usize = set
+                .iter()
+                .map(|item| allocation_size(item.path.as_str().len()))
+                .sum();
+            table.saturating_add(items)
+        };
+        allocation_size(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
+            .saturating_add(set_bytes(&self.positional_functions_open))
+            .saturating_add(set_bytes(&self.keyword_only_functions_open))
+    }
+
+    #[doc(hidden)]
+    pub fn charge_to_budget(
+        &self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> bool {
+        self.retention_charge.ensure_charged(budget.owner_id(), || {
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+                budget,
+                self.estimated_retained_bytes(),
+            )
+        })
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn workspace_is_open(&self, kind: SavedDefaultKind) -> bool {
@@ -596,6 +691,84 @@ pub enum SelectedIdentityConversion {
     Unknown,
 }
 
+/// Whether a call returns, unchanged, the object its receiver wraps.
+///
+/// This is an identity-preserving move of the receiver's Ok or Some payload,
+/// not a value transfer: the result is the same object, so a consumer that
+/// follows one owned object (a lock guard) may continue through the call.
+/// `Unknown` is any call that might return a different object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiverPayloadHop {
+    Identity,
+    Unknown,
+}
+
+/// How one field or static item stores its declared type, as far as lock
+/// identity needs: a lock stored in place has an address that no other path
+/// names; a shared handle, reference or raw pointer may be reached by another
+/// path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockStorage {
+    /// The declared type is a lock itself (`Mutex<T>`, `RwLock<T>`).
+    InlineLock,
+    /// A reference-counted handle (`Arc<T>`, `Rc<T>`, `Weak<T>`).
+    SharedHandle,
+    Reference,
+    RawPointer,
+    /// An owned value with no handle in between: a uniquely resolved local
+    /// struct or enum, or a `Box`.
+    Owned,
+    /// Any other declared type, including an alias or an unresolved type.
+    Other,
+}
+
+/// Result of inspecting one workspace callable's declared return type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockGuardReturn {
+    NoGuard,
+    Exclusive,
+    Shared,
+    /// Multiple modes, or a proven guard plus another unresolved field.
+    GuardModeUnknown,
+    Unproven,
+}
+
+/// A macro invocation span and the span of an argument's resolved binder.
+pub type MacroBindingUse = ((usize, usize), Option<(usize, usize)>);
+
+/// Name and enclosing declaration byte extents for a lock-bearing field.
+pub type LockStorageDeclaration = ((usize, usize), (usize, usize));
+
+/// The syntax facts of one source file that lockset analysis reads. Spans are
+/// byte ranges of the file's source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LockSyntaxFacts {
+    /// Precomputed return classifications for callable spans in this source.
+    pub guard_returns: Vec<((usize, usize), LockGuardReturn)>,
+    /// Error-propagation expressions (`operand?`): each one extracts the
+    /// success payload of its operand and keeps the object unchanged.
+    pub error_propagation: Vec<(usize, usize)>,
+    /// Structured address expressions and whether they can mutably borrow a binding.
+    pub address_mutability: Vec<((usize, usize), bool)>,
+    /// Structured casts whose target is a mutable raw pointer.
+    pub mutable_raw_casts: Vec<(usize, usize)>,
+    /// Macro invocation spans paired with structurally resolved binding spans.
+    /// A missing binding span means the selected binder was not uniquely anchored.
+    pub macro_binding_uses: Vec<MacroBindingUse>,
+    /// The file's name-resolution index could not be built, so type and
+    /// return classifications fail closed and a consumer reports the gap.
+    pub index_unavailable: bool,
+    /// The declared storage of each field or static item, keyed by the byte
+    /// span of its name.
+    pub storage: Vec<((usize, usize), LockStorage)>,
+    /// Structured declaration-name and declaration extents for lock storage.
+    pub storage_declarations: Vec<LockStorageDeclaration>,
+    /// The declared storage of each parameter, receiver included, keyed by the
+    /// byte span of the whole parameter node. A by-value receiver is classified
+    /// by the type of its enclosing impl; a borrowed one is a `Reference`.
+    pub parameters: Vec<((usize, usize), LockStorage)>,
+}
+
 /// Whether one exact allocation endpoint creates a fresh logical referent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FreshEndpoint {
@@ -662,6 +835,11 @@ pub enum SelectedBindingUnavailable {
     /// A visible glob or unexpanded macro could bind the external root.
     ExternalRootUnproven,
     Cancelled,
+    /// An operational failure stopped syntax acquisition.
+    Operational(
+        brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause,
+        &'static str,
+    ),
     /// A limit stopped the candidate before its constructor was known to be an
     /// external declaration, so it may be an ordinary local pattern.
     LimitExceeded(&'static str),
@@ -677,7 +855,9 @@ impl SelectedBindingUnavailable {
             Self::ExternalRootUnproven => {
                 "external root may be bound by a visible glob or unexpanded macro"
             }
-            Self::LimitExceeded(limit) | Self::ExternalLimitExceeded(limit) => limit,
+            Self::LimitExceeded(limit)
+            | Self::ExternalLimitExceeded(limit)
+            | Self::Operational(_, limit) => limit,
         }
     }
 }
@@ -889,13 +1069,300 @@ pub(crate) fn selected_source_membership_support(
     language_support(language)?.selected_source_membership_support()
 }
 
+/// Generated functions a reference resolves to, or why their route failed.
+pub type GeneratedFunctionResolution = Result<
+    Vec<std::sync::Arc<crate::analyzer::semantic_model::SemanticModelSymbol>>,
+    brokk_bifrost_rust::graph_support::RustCargoRouteError,
+>;
+
+/// Selected C# compilation configurations; `None` when the selection is unavailable.
+pub type CSharpUsageGraphSelection =
+    Option<Vec<crate::analyzer::store::csharp_compilation::SelectedCSharpCompilationConfiguration>>;
+
+pub use crate::analyzer::semantic::{PositionalWidth, default_positional_width};
+
+/// Resolves a supplied set of imports using the workspace's language peers.
+pub trait WorkspaceImportResolver {
+    /// Resolve the complete file, allowing a language to preserve receipts
+    /// owned by its whole-file import memo.
+    fn resolve_file(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+        imports: &[brokk_bifrost_core::analyzer::model::ImportInfo],
+    ) -> brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedUnits {
+        self.resolve(token, file, imports)
+    }
+
+    fn resolve(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+        imports: &[brokk_bifrost_core::analyzer::model::ImportInfo],
+    ) -> brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedUnits;
+}
+
 pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send + Sync {
+    fn positional_width(
+        &self,
+        argument: &crate::analyzer::semantic::SemanticCallArgument,
+        later_positional: bool,
+    ) -> PositionalWidth {
+        default_positional_width(argument, later_positional)
+    }
+
+    /// Whether this flow can preserve a sole call argument's result list.
+    fn is_result_list_preserving_flow(
+        &self,
+        _effect: &crate::analyzer::semantic::SemanticEffect,
+        _events: &[crate::analyzer::semantic::SemanticEvent],
+        _target: &crate::analyzer::semantic::SemanticValueKind,
+    ) -> bool {
+        false
+    }
+
+    /// Exact source member's one dispatch domain, if the language can prove it.
+    fn workspace_member_dispatch_domain(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _member: &CodeUnit,
+        _cancellation: Option<&CancellationToken>,
+    ) -> Option<bool> {
+        None
+    }
+
+    /// Complete workspace owner/member domains. None means unsupported or open.
+    fn workspace_member_domains(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _owner: &str,
+        _member: &str,
+        _cancellation: Option<&CancellationToken>,
+    ) -> Option<crate::analyzer::semantic_model::RubyWorkspaceMemberDomains> {
+        None
+    }
+
+    /// A selected operation's language-owned binary type prover, if any.
+    fn binary_operation_type_provider(
+        &self,
+    ) -> Option<
+        std::sync::Arc<dyn crate::analyzer::store::language_support::BinaryOperationTypeProvider>,
+    > {
+        None
+    }
+    /// A syntax-only adapter that reads declarations straight from a parsed
+    /// file with no workspace analyzer. Only languages whose declaration
+    /// identity is file-local provide one; the diff omit mode uses it.
+    fn supports_light_adapter(&self) -> bool {
+        false
+    }
+
+    fn light_adapter(
+        &self,
+    ) -> Option<Box<dyn crate::analyzer::tree_sitter_analyzer::LanguageAdapter>> {
+        None
+    }
+
+    fn light_adapter_for_project(
+        &self,
+        _project: std::sync::Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
+    ) -> Option<Box<dyn crate::analyzer::tree_sitter_analyzer::LanguageAdapter>> {
+        self.light_adapter()
+    }
+
+    /// Whether an activated model symbol is a function a model rule generated
+    /// for this language. Languages without generated functions answer false.
+    fn is_generated_function(
+        &self,
+        _symbol: &crate::analyzer::semantic_model::SemanticModelSymbol,
+    ) -> bool {
+        false
+    }
+
+    /// Whether a model-only navigation probe can select this declaration
+    /// without a language-specific receiver applicability proof.
+    fn model_navigation_candidate_is_exact(
+        &self,
+        _analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer,
+        _overlay: &crate::analyzer::semantic_model::overlay::SemanticModelOverlay,
+        _symbol: &crate::analyzer::semantic_model::SemanticModelSymbol,
+    ) -> bool {
+        true
+    }
+
+    /// Applicability of an unselected modeled owner/member to a Rust call.
+    fn model_name_only_target_applicability(
+        &self,
+        _analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer,
+        _overlay: &crate::analyzer::semantic_model::overlay::SemanticModelOverlay,
+        _target: &crate::analyzer::semantic::UnmaterializedExternalTarget,
+    ) -> brokk_bifrost_resolution_api::active_models::RustExternalMemberApplicability {
+        brokk_bifrost_resolution_api::active_models::RustExternalMemberApplicability::Unknown
+    }
+
+    /// Generated functions a reference may resolve to, from the activated
+    /// overlay and the language's own scope rules. Languages without generated
+    /// functions resolve none.
+    fn resolve_generated_functions(
+        &self,
+        _analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer,
+        _overlay: &crate::analyzer::semantic_model::overlay::SemanticModelOverlay,
+        _file: &ProjectFile,
+        _reference: &ResolvedReferenceSite,
+    ) -> GeneratedFunctionResolution {
+        Ok(Vec::new())
+    }
+
+    /// The one overlay symbol a source reference spelling `qualified_name` may
+    /// name, applying the language's crate-root visibility rules. Languages
+    /// without such an index answer `None`.
+    fn overlay_referenceable_symbol(
+        &self,
+        _overlay: Option<&crate::analyzer::semantic_model::overlay::SemanticModelOverlay>,
+        _qualified_name: &str,
+    ) -> Option<std::sync::Arc<crate::analyzer::semantic_model::SemanticModelSymbol>> {
+        None
+    }
+
+    /// The one overlay symbol a source import path with structured `segments`
+    /// may name, delegating path-to-pack-name conversion and crate-root
+    /// visibility rules to the language support.
+    fn overlay_referenceable_symbol_for_segments(
+        &self,
+        _overlay: Option<&crate::analyzer::semantic_model::overlay::SemanticModelOverlay>,
+        _segments: &[String],
+    ) -> Option<std::sync::Arc<crate::analyzer::semantic_model::SemanticModelSymbol>> {
+        None
+    }
+
+    /// Whether two files are one header and body pair of the same logical
+    /// unit, judged from the include closure.
+    fn header_body_files_are_related(
+        &self,
+        _analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer,
+        _token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+        _left: &brokk_bifrost_core::analyzer::model::ProjectFile,
+        _right: &brokk_bifrost_core::analyzer::model::ProjectFile,
+    ) -> bool {
+        false
+    }
+
+    /// Whether the candidate is the program's main entry point, decided from
+    /// declaration metadata alone, so no unused-code report should list it.
+    fn is_main_entry_point(
+        &self,
+        _analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer,
+        _candidate: &brokk_bifrost_core::analyzer::model::CodeUnit,
+    ) -> bool {
+        false
+    }
+
+    /// Whether a function declaration is an entry point reachable without an
+    /// in-workspace caller, given the caller-owned declaration syntax.
+    fn is_implicit_entry_point_at_declaration(
+        &self,
+        _analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer,
+        _candidate: &brokk_bifrost_core::analyzer::model::CodeUnit,
+        _declaration: tree_sitter::Node<'_>,
+        _source: &str,
+    ) -> bool {
+        false
+    }
+
+    /// Selected C# compilation configurations for a usage-graph tool result.
+    /// Outer `None`: this analyzer has no C# support. Inner `None`: the C#
+    /// selection is unavailable (a recorded store error), so the caller cannot
+    /// state a configuration list.
+    fn csharp_selected_usage_graph_configurations(
+        &self,
+        _analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer,
+    ) -> Option<CSharpUsageGraphSelection> {
+        None
+    }
+
+    /// Whether a declaration node carries the named modifier keyword.
+    fn declaration_has_modifier(
+        &self,
+        _source: &str,
+        _declaration: tree_sitter::Node<'_>,
+        _modifier: &str,
+    ) -> bool {
+        false
+    }
+
+    /// Whether a declaration node carries an annotation with this simple name.
+    fn declaration_has_annotation(
+        &self,
+        _declaration: tree_sitter::Node<'_>,
+        _simple_name: &str,
+        _source: &str,
+    ) -> bool {
+        false
+    }
+
+    /// Resolve a source token to the source-written macro formal or local.
+    fn macro_lexical_definition(
+        &self,
+        _analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer,
+        _file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+        _root: tree_sitter::Node<'_>,
+        _source: &str,
+        _start_byte: usize,
+        _end_byte: usize,
+    ) -> Option<crate::analyzer::lexical_definitions::LexicalDefinition> {
+        None
+    }
+
+    /// Enumerate structured macro lexical references in one admitted file.
+    /// Callers own source and result budgets and keep cancellation reporting.
+    fn macro_lexical_references(
+        &self,
+        _analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer,
+        _file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+        _root: tree_sitter::Node<'_>,
+        _source: &str,
+        _max_references: usize,
+        _cancelled: &mut dyn FnMut() -> bool,
+    ) -> brokk_bifrost_cpp::graph::resolver::MacroLexicalReferences {
+        Default::default()
+    }
+
+    /// Files that can reach a macro: its defining file and its transitive
+    /// importers.
+    fn macro_lexical_candidate_files(
+        &self,
+        _analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer,
+        _definition_file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+        _cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Vec<brokk_bifrost_core::analyzer::model::ProjectFile> {
+        Vec::new()
+    }
+
     /// Prepare exact call spans from the caller's selected source tree.
     fn prepare_call_result_use(
         &self,
         _root: tree_sitter::Node<'_>,
         _source: &str,
     ) -> Option<Box<dyn crate::analyzer::usages::effects::PreparedCallResultUse>> {
+        None
+    }
+
+    /// Classify the result use of a call whose syntax alone cannot decide it
+    /// because it is the body of an expression lambda. `remaining_work` is the
+    /// caller's traversal budget; `None` is an explicit missing proof (budget,
+    /// cancellation, unresolved declaration, or an absent capability), never a
+    /// retained-result verdict.
+    #[allow(clippy::too_many_arguments)]
+    fn java_expression_lambda_result_use(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _snapshot: Option<&crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
+        _file: &ProjectFile,
+        _source: &str,
+        _range: Range,
+        _remaining_work: &mut usize,
+        _cancellation: &CancellationToken,
+    ) -> Option<JavaCallResultUse> {
         None
     }
 
@@ -1240,6 +1707,31 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         Ok(SelectedCallResultOwnership::Unknown)
     }
 
+    /// Whether this language answers
+    /// [`crate::analyzer::semantic::ReceiverPassing`]: its resolver reports the
+    /// selected member's declared receiver form
+    /// ([`crate::analyzer::semantic::DeclaredReceiver`]) and its external
+    /// members declare theirs. A language that does not answers
+    /// `UnsupportedLanguage` for every call.
+    fn declares_receiver_passing(&self) -> bool {
+        false
+    }
+
+    /// The receiver form of the exact external member dispatch selected,
+    /// read from the active semantic models by the selected record, never by
+    /// name. An absent or unmodeled declaration is `UndeclaredReceiverMode`.
+    fn declared_receiver_passing_of_external_member(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _target: &crate::analyzer::semantic::UnmaterializedExternalTarget,
+        _receiver_only_record: Option<&crate::analyzer::semantic::ReceiverOnlyRecord>,
+        _cancellation: &CancellationToken,
+    ) -> crate::analyzer::semantic::ReceiverPassing {
+        crate::analyzer::semantic::ReceiverPassing::Unknown(
+            crate::analyzer::semantic::UnknownReceiverPassing::UnsupportedLanguage,
+        )
+    }
+
     /// A selected method's declared receiver is a direct pointer. Call-site
     /// preparation and selected-owner evidence are checked separately.
     fn selected_method_has_pointer_receiver(
@@ -1337,6 +1829,41 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         Ok(SelectedIdentityConversion::Unknown)
     }
 
+    /// True only when a resolved external acquiring member returns its owning RAII guard.
+    fn lock_acquire_returns_guard(&self, _owner_fqn: &str, _member: &str) -> bool {
+        false
+    }
+
+    /// True only when the certified owning acquisition can fail without a guard.
+    fn lock_acquire_may_fail(&self, _owner_fqn: &str, _member: &str) -> bool {
+        false
+    }
+
+    /// Whether a call to the resolved external member returns, unchanged, the
+    /// object its receiver wraps. `owner_fqn` and `member` are the exact
+    /// resolved callee. `first_argument_recovers_poison` is true when the
+    /// call's first argument resolves exactly to the poison-recovery function;
+    /// a call that takes any other function or closure may return a different
+    /// object, so it is not a hop.
+    fn call_result_is_receiver_payload(
+        &self,
+        _owner_fqn: &str,
+        _member: &str,
+        _first_argument_recovers_poison: bool,
+    ) -> ReceiverPayloadHop {
+        ReceiverPayloadHop::Unknown
+    }
+
+    /// Syntax facts for lockset analysis, charging traversal to the caller's ledger.
+    /// The callback returns false when work is refused or cancelled.
+    fn lock_syntax_facts(
+        &self,
+        _source: &str,
+        _charge: &mut dyn FnMut(usize) -> bool,
+    ) -> LockSyntaxFacts {
+        LockSyntaxFacts::default()
+    }
+
     /// The native incoming-call reader can certify complete caller inventories.
     fn certifies_caller_inventory(&self) -> bool {
         false
@@ -1345,6 +1872,24 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
     /// Whether unresolved indirect calls may be closed from an exact local
     /// callable value without the language's declared-target proof.
     fn local_callable_dispatch(&self) -> bool {
+        false
+    }
+
+    /// Whether field-loaded callable values use the open field dispatch path.
+    fn field_callable_dispatch(&self) -> bool {
+        false
+    }
+
+    /// Whether the exact call syntax invokes a callable value loaded from a field.
+    fn field_callable_syntax(&self, _call: tree_sitter::Node<'_>) -> bool {
+        false
+    }
+
+    /// Whether a local closure passed to a call with no candidate body may be
+    /// entered as a possible execution of that call. The language must lower
+    /// closure creations with exact capture bindings, so that entering the
+    /// body from the call carries the values the creation captured.
+    fn unmodeled_callback_entry(&self) -> bool {
         false
     }
 
@@ -1413,13 +1958,11 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         false
     }
 
-    /// Workspace-aware imports; None keeps the delegate's own answer.
-    fn workspace_imported_code_units(
+    /// Select workspace-aware import resolution when peers are available.
+    fn workspace_import_resolver<'a>(
         &self,
-        _workspace: &crate::analyzer::multi_analyzer::MultiAnalyzer,
-        _token: QueryToken<'_>,
-        _file: &ProjectFile,
-    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>> {
+        _workspace: &'a crate::analyzer::multi_analyzer::MultiAnalyzer,
+    ) -> Option<Box<dyn WorkspaceImportResolver + 'a>> {
         None
     }
 
@@ -1451,12 +1994,21 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _token: QueryToken<'_>,
         _unit: &CodeUnit,
         _scope: &crate::analyzer::DescendantIndexScope<'_>,
-    ) -> Option<HashSet<CodeUnit>> {
-        Some(HashSet::default())
+    ) -> Result<
+        brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer,
+        brokk_bifrost_core::analyzer::capabilities::Cancelled,
+    > {
+        Ok(brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer::complete(Vec::new()))
     }
 
     /// Native definition route used without a rollout environment gate.
     fn default_definition_points(&self) -> Option<&'static dyn StructuralReceiverResolver> {
+        None
+    }
+
+    /// Native projection for definition-only requests when it differs from
+    /// the ordinary language dispatch.
+    fn definition_only_points(&self) -> Option<&'static dyn StructuralReceiverResolver> {
         None
     }
 
@@ -1550,6 +2102,39 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _file: &ProjectFile,
     ) -> Option<Arc<crate::analyzer::tree_sitter_analyzer::PreparedSyntaxTree>> {
         None
+    }
+
+    /// Calls structurally excluded as direct self calls, and any open use of
+    /// the function as a value. Languages without a certificate stay open.
+    #[allow(clippy::too_many_arguments)]
+    fn self_recursion_call_exclusions(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _prepared: &crate::analyzer::tree_sitter_analyzer::PreparedSyntaxTree,
+        _expected_source: &str,
+        _procedure: &crate::analyzer::semantic::ProcedureHandle,
+        _reserve_certificates: &mut dyn FnMut(usize) -> bool,
+        _admit_work: &mut dyn FnMut(usize) -> bool,
+        _request: &mut SemanticRequest<'_>,
+    ) -> Result<Option<RecursionCallExclusions>, SemanticProviderError> {
+        Ok(None)
+    }
+
+    /// Exact language syntax certificates for the shared recursion-bound proof.
+    /// Languages without this hook cannot certify a bound.
+    #[allow(clippy::too_many_arguments)]
+    fn self_recursion_syntax(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _prepared: &crate::analyzer::tree_sitter_analyzer::PreparedSyntaxTree,
+        _expected_source: &str,
+        _procedure: &crate::analyzer::semantic::ProcedureHandle,
+        _calls: &[crate::analyzer::semantic::CallSiteId],
+        _reserve_certificates: &mut dyn FnMut(usize) -> bool,
+        _admit_work: &mut dyn FnMut(usize) -> bool,
+        _request: &mut SemanticRequest<'_>,
+    ) -> Result<Option<RecursionSyntaxFacts>, SemanticProviderError> {
+        Ok(None)
     }
 
     /// Native macro syntax supplied by the language for shared call consumers.
@@ -1647,6 +2232,28 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         structural::identity::ReceiverLookupPolicy::ProofRequired
     }
 
+    /// Grammar nodes whose children do not cover all of their text and whose
+    /// uncovered text is literal content, such as Python's `string_content`,
+    /// whose hidden fragments sit between its `escape_sequence` children.
+    /// Identity compares that text together with the children.
+    fn identity_literal_text_kinds(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Pairs of direct-child kinds that surround embedded code in a literal.
+    /// Gaps between these delimiters are code formatting, not literal data;
+    /// the expression children still compare structurally.
+    fn identity_literal_code_delimiters(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+
+    /// Nodes whose uncovered gaps each contain one hidden token surrounded by
+    /// formatting whitespace. Identity compares trimmed text at each child
+    /// index, ignoring gaps containing only whitespace.
+    fn identity_token_gap_kinds(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// The nearest scope that changes what `this` or `self` denotes. An
     /// anonymous or non-self-type owner blocks qualified-to-bare identity.
     fn identity_current_object_owner(
@@ -1670,6 +2277,29 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
     /// identity and binding as the wrapper itself.
     fn identity_transparent_wrapper_kinds(&self) -> &'static [&'static str] {
         &["parenthesized_expression"]
+    }
+
+    /// Parent kinds where a trailing comma after a named child is optional.
+    fn identity_trailing_comma_kinds(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Whether this direct non-extra child is optional for structural identity.
+    fn identity_optional_child(
+        &self,
+        _parent: tree_sitter::Node<'_>,
+        _children: &[(Option<&'static str>, tree_sitter::Node<'_>)],
+        _index: usize,
+    ) -> bool {
+        false
+    }
+
+    /// Whether a direct child wrapper carries meaning that removing it changes,
+    /// such as parentheses ending an optional chain. Nested wrappers remain
+    /// transparent because one wrapper preserves that meaning.
+    /// Returns `None` if the bounded wrapper or spine scan exceeds its limit.
+    fn identity_keeps_child_wrapper(&self, _node: tree_sitter::Node<'_>) -> Option<bool> {
+        Some(false)
     }
 
     /// Whether a resolved target at this reference site denotes a conversion
@@ -1920,9 +2550,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _workspace: &crate::analyzer::WorkspaceAnalyzer,
         _files: &[(crate::analyzer::ProjectFile, Vec<crate::analyzer::Range>)],
         _cancellation: &crate::CancellationToken,
-        _snapshot: Option<
-            std::sync::Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
-        >,
+        _semantic_model_input: crate::analyzer::semantic_model::SemanticModelInput,
     ) -> Option<
         brokk_bifrost_store_api::error::Result<
             Vec<(
@@ -1945,9 +2573,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _workspace: &crate::analyzer::WorkspaceAnalyzer,
         _sites: &[crate::analyzer::usages::CallSite],
         _cancellation: &crate::CancellationToken,
-        _snapshot: Option<
-            std::sync::Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
-        >,
+        _semantic_model_input: crate::analyzer::semantic_model::SemanticModelInput,
     ) -> Option<
         brokk_bifrost_store_api::error::Result<
             crate::hash::HashMap<
@@ -2023,7 +2649,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
     fn configure_dependency_workspace(
         &self,
         _config: &mut crate::analyzer::AnalyzerConfig,
-        _project_root: &std::path::Path,
+        _project: &dyn crate::analyzer::Project,
     ) -> Result<(), brokk_bifrost_store_api::error::StoreError> {
         Ok(())
     }
@@ -2102,6 +2728,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
     /// a declaration with the same qualified name.
     fn is_vendored_copy_of(
         &self,
+        _project: &dyn crate::analyzer::Project,
         _file: &ProjectFile,
         _evidence: &crate::analyzer::semantic_model::SemanticModelMatchedEvidence,
         _record: &mut dyn FnMut(&brokk_bifrost_core::analyzer::project::IdentityWalkInput),
@@ -2110,10 +2737,13 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
     }
 
     /// Bind prepared dependency artifacts to configured source toolchains.
+    /// `host_root` is `Some(root)` for live-disk projects and hosted trees, or
+    /// `None` for hostless tree projects (where relative `jdk_home` paths cannot
+    /// resolve against disk).
     fn dependency_source_artifacts(
         &self,
         _config: &crate::analyzer::AnalyzerConfig,
-        _project_root: &std::path::Path,
+        _host_root: Option<&std::path::Path>,
         _outcomes: &[crate::analyzer::workspace::DependencyPackEcosystemOutcome],
     ) -> Option<
         crate::hash::HashMap<
@@ -2124,15 +2754,15 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         None
     }
 
-    /// Publish verified runtime dependency providers for this workspace.
-    fn publish_dependency_runtime(
+    /// Verify runtime dependency providers before their activation commits.
+    fn prepare_dependency_runtime<'a>(
         &self,
-        _workspace: &crate::analyzer::WorkspaceAnalyzer,
+        _workspace: &'a crate::analyzer::WorkspaceAnalyzer,
         _config: &crate::analyzer::AnalyzerConfig,
         _activation: &mut crate::analyzer::semantic_model::SemanticModelActivationRequest,
         _context: &crate::analyzer::workspace::DependencyPackWorkspaceContext<'_>,
     ) -> Result<
-        Option<brokk_bifrost_store_api::python_runtime::PythonRuntimeProviderPublication>,
+        Option<crate::analyzer::workspace::PreparedDependencyRuntime<'a>>,
         brokk_bifrost_store_api::error::StoreError,
     > {
         Ok(None)
@@ -2202,7 +2832,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _token: crate::analyzer::QueryToken<'_>,
         _file: &crate::analyzer::ProjectFile,
         _leading: &str,
-        _evidence: &crate::analyzer::semantic_model::DependencyDiscoveryEvidence,
+        _evidence: &crate::analyzer::semantic_model::DependencyBoundaryEvidence,
     ) -> bool {
         false
     }
@@ -2286,6 +2916,39 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         )
     }
 
+    /// [`Self::resolve_definition_call_target_batch`] seeded with definition
+    /// state carried from earlier lookups of one prepared dispatch session,
+    /// returning the state to carry on. Only the generic driver can use a
+    /// carry, so a language that overrides the batch above must override this
+    /// too and hand the carry back untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_definition_call_target_batch_with_carry(
+        &self,
+        analyzer: &dyn crate::analyzer::IAnalyzer,
+        token: crate::analyzer::QueryToken<'_>,
+        requests: Vec<crate::analyzer::usages::get_definition::DefinitionLookupRequest>,
+        file: crate::analyzer::ProjectFile,
+        source: std::sync::Arc<str>,
+        primary_tree: Option<tree_sitter::Tree>,
+        cancellation: Option<&crate::cancellation::CancellationToken>,
+        carry: crate::analyzer::usages::get_definition::DefinitionLanguageCarry,
+        _reuse: &mut brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
+    ) -> (
+        Vec<crate::analyzer::usages::get_definition::CallTargetLookupOutcome>,
+        crate::analyzer::usages::get_definition::DefinitionLanguageCarry,
+    ) {
+        crate::analyzer::usages::get_definition::resolve_generic_call_target_batch_with_carry(
+            analyzer,
+            token,
+            requests,
+            file,
+            source,
+            primary_tree,
+            cancellation,
+            carry,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_definition_call_target_batch(
         &self,
@@ -2339,7 +3002,10 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         token: crate::analyzer::QueryToken<'_>,
         candidate: crate::analyzer::CodeUnit,
         operation: crate::navigation::NavigationOperation,
-    ) -> Vec<crate::analyzer::usages::get_definition::NavigationTarget> {
+    ) -> Result<
+        crate::analyzer::usages::get_definition::AssociatedNavigationTargets,
+        brokk_bifrost_core::analyzer::capabilities::Cancelled,
+    > {
         self.definition_associated_navigation_targets(analyzer, token, candidate, operation)
     }
 
@@ -2349,11 +3015,22 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _token: crate::analyzer::QueryToken<'_>,
         candidate: crate::analyzer::CodeUnit,
         _operation: crate::navigation::NavigationOperation,
-    ) -> Vec<crate::analyzer::usages::get_definition::NavigationTarget> {
-        vec![crate::analyzer::usages::get_definition::NavigationTarget {
-            code_unit: candidate,
-            declaration_range: None,
-        }]
+    ) -> Result<
+        crate::analyzer::usages::get_definition::AssociatedNavigationTargets,
+        brokk_bifrost_core::analyzer::capabilities::Cancelled,
+    > {
+        Ok(
+            crate::analyzer::usages::get_definition::AssociatedNavigationTargets {
+                targets: vec![crate::analyzer::usages::get_definition::NavigationTarget {
+                    code_unit: candidate,
+                    declaration_range: None,
+                }],
+                incomplete_reason: None,
+                truncated: false,
+                structure_unavailable: false,
+                unproven_link_unit: false,
+            },
+        )
     }
 
     fn definition_value_identity(
@@ -2368,13 +3045,6 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         crate::analyzer::read_ledger::DerivationExecutionCause,
     > {
         Ok(None)
-    }
-
-    fn release_definition_file(
-        &self,
-        _context: &mut crate::analyzer::usages::get_definition::DefinitionBatchContext<'_, '_>,
-        _file: &crate::analyzer::ProjectFile,
-    ) {
     }
 
     /// `primary_tree`, when supplied, was parsed for this exact source using
@@ -3066,6 +3736,34 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         Vec::new()
     }
 
+    /// Whether every exception the protected region of the handler dispatcher
+    /// `dispatcher` can raise enters one of its handlers.
+    ///
+    /// Lowering gives a `try` with handlers one dispatcher: a switch-case edge
+    /// to each handler and one exceptional edge that rethrows out of the
+    /// statement. Guarded paths read that exceptional successor as
+    /// propagation out of the protected statement, so the hook lets a language
+    /// whose clauses cover every exception resume in the handler instead. The
+    /// default is `false`: without a proof the exception's continuation stays
+    /// open.
+    ///
+    /// An implementation reads the dispatcher's exact syntax (see
+    /// [`crate::analyzer::semantic::exact_dispatcher_node`]) and answers `true`
+    /// only from the handler clauses and the language's own exception typing
+    /// rules. An unresolved, filtered, or non-exhaustive handler type answers
+    /// `false`. The answer may depend on the workspace, so only a caller that
+    /// records its reads may consume it.
+    fn handler_dispatcher_is_exhaustive(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _file: &ProjectFile,
+        _syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        _semantics: &crate::analyzer::semantic::ProcedureSemantics,
+        _dispatcher: crate::analyzer::semantic::ProgramPointId,
+    ) -> bool {
+        false
+    }
+
     /// Prove the selected value gaps of one procedure using recorded resolution.
     /// The shared sweep memoizes the result for that procedure. Languages
     /// without a proof keep all Values gaps open by default.
@@ -3137,6 +3835,9 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _file: &ProjectFile,
         _source: &Arc<str>,
         _callable: std::ops::Range<usize>,
+        _macro_proofs: Option<
+            crate::analyzer::usages::call_conversion::NativeMacroProofSession<'_>,
+        >,
     ) -> bool {
         false
     }
@@ -3157,6 +3858,9 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _file: &ProjectFile,
         _source: &Arc<str>,
         _callable: std::ops::Range<usize>,
+        _macro_proofs: Option<
+            crate::analyzer::usages::call_conversion::NativeMacroProofSession<'_>,
+        >,
     ) -> bool {
         false
     }
@@ -3170,25 +3874,61 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _file: &ProjectFile,
         _source: &Arc<str>,
         _expression: std::ops::Range<usize>,
+        _macro_proofs: Option<
+            crate::analyzer::usages::call_conversion::NativeMacroProofSession<'_>,
+        >,
     ) -> bool {
         false
     }
 
     /// Whether the residual conversion spanned by `conversion` in `source`
-    /// provably runs no user code (#4967, #8299).
+    /// provably runs no user code and cannot throw (#4967, #8299, #14261).
     ///
     /// The workspace oracle uses this to discharge a gap whose declared
     /// obligation is `SemanticGapDischarge::ResidualConversion`: in Rust the
     /// `?` operator's `From` conversion on the error path, in C# the implicit
-    /// conversion of a typed local's initializer. The default is `false`,
-    /// which keeps every such gap. An implementation must answer `true` only
-    /// from structured resolver proof, never from spelling.
+    /// conversion of a typed local's initializer, in Java the caller-side
+    /// conversion of a method-call result stored into a reference target.
+    /// Java also needs the stronger property: a conversion whose declared
+    /// type needs a runtime `checkcast` can throw `ClassCastException` after
+    /// the callee returned, so an identity conversion that runs no operator
+    /// is not enough. The default is `false`, which keeps every such gap. An
+    /// implementation must answer `true` only from structured resolver proof,
+    /// never from spelling.
     fn residual_conversion_runs_no_user_code(
         &self,
         _analyzer: &dyn IAnalyzer,
         _file: &ProjectFile,
         _source: &Arc<str>,
         _conversion: std::ops::Range<usize>,
+    ) -> bool {
+        false
+    }
+
+    /// Whether initializing the type declared exactly at `class` in `file`
+    /// provably runs no user code (#17208, #11246).
+    ///
+    /// Typestate call closure keeps a class-initialization gap for every call
+    /// into another class that can start initialization. The default `false`
+    /// keeps that gap. An implementation must answer `true` only from
+    /// structured workspace facts, never from spelling.
+    fn class_initialization_runs_no_user_code(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _file: &ProjectFile,
+        _source: &Arc<str>,
+        _class: std::ops::Range<usize>,
+    ) -> bool {
+        false
+    }
+
+    /// Prove a typed conversion site retained by procedure coverage.
+    fn coverage_residual_conversion_runs_no_user_code(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _file: &ProjectFile,
+        _source: &Arc<str>,
+        _site: crate::analyzer::semantic::ResidualConversionSite,
     ) -> bool {
         false
     }
@@ -3603,6 +4343,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
     /// The default leaves generated symbols unchanged.
     fn bind_generated_symbols(
         &self,
+        _project: &dyn crate::analyzer::Project,
         _file: &ProjectFile,
         _source: &str,
         _symbols: &mut [crate::analyzer::semantic_model::SemanticModelSymbol],
@@ -3811,6 +4552,11 @@ impl LanguageGraphBackend {
 }
 
 /// Exact upward member relation used only by dead-code proof nomination.
+/// The members an effective method overrides, nearest first, and the typed
+/// stop reason when the relation is incomplete.
+#[doc(hidden)]
+pub type NativeOverrideChain = (Vec<CodeUnit>, Option<(&'static str, String)>);
+
 #[doc(hidden)]
 pub enum NativeMethodOverride {
     Overrides(CodeUnit),
@@ -3830,6 +4576,23 @@ pub trait NativeWorkspaceGraphProvider: Send + Sync {
         _cancellation: &CancellationToken,
     ) -> NativeMethodOverride {
         NativeMethodOverride::NoOverride
+    }
+
+    /// Overridable workspace base members `method` overrides, nearest first,
+    /// across every base the language hierarchy reaches.
+    ///
+    /// `method_override` names one parent (the first MRO match), which is
+    /// sufficient for single-inheritance languages. A multiple-inheritance
+    /// language overrides this to return every base declaration; `None` means
+    /// the shared single-parent walk applies. A `Some` answer with a failure
+    /// is a partial chain and stays incomplete.
+    fn overridden_methods(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _method: &CodeUnit,
+        _cancellation: &CancellationToken,
+    ) -> Option<NativeOverrideChain> {
+        None
     }
 
     /// Dead-code proofs can retain unproven override nominations without
@@ -4348,6 +5111,27 @@ pub trait ReceiverRequest {
 /// leave the receiver query with half an implementation part-way through a report.
 #[doc(hidden)]
 pub trait StructuralReceiverResolver: Send + Sync {
+    /// Resolve a language-specific structured member site before ordinary receiver selection.
+    #[allow(clippy::too_many_arguments)]
+    fn keyed_entry_member_targets(
+        &self,
+        _service: &crate::analyzer::usages::receiver_query::ReceiverQueryService<'_>,
+        _analyzer: &dyn crate::analyzer::IAnalyzer,
+        _file: &ProjectFile,
+        _source: &str,
+        _tree: &tree_sitter::Tree,
+        _range: crate::analyzer::Range,
+        _ledger: &mut crate::analyzer::usages::receiver_query::ReceiverWorkLedger,
+        _cancellation: Option<&crate::CancellationToken>,
+    ) -> Option<
+        Result<
+            crate::analyzer::usages::receiver_query::ReceiverQueryReport,
+            crate::analyzer::usages::receiver_query::ReceiverQueryError,
+        >,
+    > {
+        None
+    }
+
     /// Whether this resolver consumes caller-owned selected-operation state
     /// shared by the bounded queries in one receiver request.
     fn reuses_request_scoped_native_points(&self) -> bool {
@@ -4370,6 +5154,23 @@ pub trait StructuralReceiverResolver: Send + Sync {
         &self,
         query: BoundedReceiverQuery<'_>,
     ) -> BoundedResolution<DefinitionLookupOutcome>;
+
+    /// Definition projection for callers that cannot request call evidence.
+    /// Languages without a distinct projection retain their normal dispatch.
+    fn resolve_definition_only_bounded(
+        &self,
+        query: BoundedReceiverQuery<'_>,
+    ) -> BoundedResolution<DefinitionLookupOutcome> {
+        self.resolve_definition_with_call_evidence_bounded(query)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Authority this route's answers carry, including stops.
+    fn definition_authority(
+        &self,
+    ) -> crate::analyzer::usages::get_definition::DefinitionResolutionAuthority {
+        crate::analyzer::usages::get_definition::DefinitionResolutionAuthority::Incumbent
+    }
 
     fn resolve_definition_with_call_evidence_bounded(
         &self,
@@ -4829,6 +5630,66 @@ pub fn omission_hides_workspace_source(
         })
 }
 
+/// Whether `language` covers a known-path listing omission in a workspace
+/// holding `present` languages: its listing rule claims the path, and the
+/// language either owns the path by extension or is present (an adopting
+/// language such as C++ claims arbitrary unclaimed paths only when present).
+/// This is the per-language form of [`omission_hides_workspace_source`].
+#[doc(hidden)]
+pub fn omission_covers_workspace_language(
+    language: Language,
+    omission: &brokk_bifrost_core::analyzer::project::WorkspaceFileOmission,
+    present: &std::collections::BTreeSet<Language>,
+) -> bool {
+    omission_hides_source(language, omission)
+        && (Language::from_path(&omission.path) == language || present.contains(&language))
+}
+
+/// Whether a known-path listing omission is an input of some covering
+/// language other than one of that language's own source files: a build or
+/// project input (a C# MSBuild file, a Cargo manifest) or a path an adopting
+/// language would take in through an include. Such an input can change which
+/// sources a compilation holds or how they read, so its absence can change
+/// rows of files anywhere in that language, not only at its own path.
+#[doc(hidden)]
+pub fn omission_is_language_wide_input(
+    omission: &brokk_bifrost_core::analyzer::project::WorkspaceFileOmission,
+    present: &std::collections::BTreeSet<Language>,
+) -> bool {
+    let by_path = Language::from_path(&omission.path);
+    Language::ANALYZABLE.iter().copied().any(|language| {
+        language != by_path && omission_covers_workspace_language(language, omission, present)
+    })
+}
+
+/// Whether a known-path listing omission names only native configuration
+/// metadata for the languages the live selection holds: every present language
+/// that claims the path reads it through the root build authority, and no
+/// present language could treat it as source or an adopted input. The live
+/// `--sources` subset drops such a supplied-but-unselected row; a revision
+/// image keeps the row because its build authority cannot be assumed to serve
+/// an omitted link.
+#[doc(hidden)]
+pub fn omission_is_native_build_input(
+    omission: &brokk_bifrost_core::analyzer::project::WorkspaceFileOmission,
+    present: &std::collections::BTreeSet<Language>,
+) -> bool {
+    !brokk_bifrost_core::analyzer::project::omission_may_hide_source(omission.reason)
+        && present
+            .iter()
+            .copied()
+            .filter(|&language| {
+                language != Language::from_path(&omission.path)
+                    && omission_covers_workspace_language(language, omission, present)
+            })
+            .all(|language| {
+                crate::analyzer::store::WorkspaceConfigurationInput::is_native_input(
+                    language,
+                    &omission.path,
+                )
+            })
+}
+
 #[doc(hidden)]
 pub use crate::analyzer::semantic::languages::{
     calls_external_declarations_of, language_knowledge,
@@ -4934,11 +5795,15 @@ pub fn registered_language_supports() -> impl Iterator<Item = &'static dyn Langu
 pub mod neutral_fixture {
     use super::*;
     use std::cell::RefCell;
+    enum FixtureSupport {
+        Neutral(Vec<Language>),
+        Language(&'static dyn LanguageSupport),
+    }
     thread_local! {
-        static OVERLAYS: RefCell<Vec<Vec<Language>>> = const { RefCell::new(Vec::new()) };
+        static OVERLAYS: RefCell<Vec<FixtureSupport>> = const { RefCell::new(Vec::new()) };
     }
     struct NeutralFakeLanguageSupport;
-    impl crate::analyzer::store::StoreLanguageSupport for NeutralFakeLanguageSupport {}
+    impl brokk_bifrost_store::analyzer::store::StoreLanguageSupport for NeutralFakeLanguageSupport {}
     impl LanguageSupport for NeutralFakeLanguageSupport {
         fn build_analyzer(
             &self,
@@ -4981,16 +5846,32 @@ pub mod neutral_fixture {
     }
     pub struct NeutralRulesFixture {
         depth: usize,
-        _store: crate::analyzer::store::language_support::neutral_fixture::NeutralRulesFixture,
+        _store: brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::NeutralRulesFixture,
     }
     pub fn neutral_rules_fixture(languages: &[Language]) -> NeutralRulesFixture {
         let store =
-            crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(
+            brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(
                 languages,
             );
         let depth = OVERLAYS.with(|overlays| {
             let mut overlays = overlays.borrow_mut();
-            overlays.push(languages.to_vec());
+            overlays.push(FixtureSupport::Neutral(languages.to_vec()));
+            overlays.len()
+        });
+        NeutralRulesFixture {
+            depth,
+            _store: store,
+        }
+    }
+    /// A hand-written language fake with its own grammar-level knowledge.
+    pub fn language_rules_fixture(support: &'static dyn LanguageSupport) -> NeutralRulesFixture {
+        let store =
+            brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+                support.knowledge().language(),
+            ]);
+        let depth = OVERLAYS.with(|overlays| {
+            let mut overlays = overlays.borrow_mut();
+            overlays.push(FixtureSupport::Language(support));
             overlays.len()
         });
         NeutralRulesFixture {
@@ -5012,14 +5893,22 @@ pub mod neutral_fixture {
         }
     }
     pub(super) fn support(language: Language) -> Option<&'static dyn LanguageSupport> {
-        OVERLAYS
-            .with(|overlays| {
-                overlays
-                    .borrow()
-                    .iter()
-                    .rev()
-                    .any(|languages| languages.contains(&language))
-            })
-            .then_some(&NeutralFakeLanguageSupport as &dyn LanguageSupport)
+        OVERLAYS.with(|overlays| {
+            overlays
+                .borrow()
+                .iter()
+                .rev()
+                .find_map(|support| match support {
+                    FixtureSupport::Neutral(languages) if languages.contains(&language) => {
+                        Some(&NeutralFakeLanguageSupport as &dyn LanguageSupport)
+                    }
+                    FixtureSupport::Language(support)
+                        if support.knowledge().language() == language =>
+                    {
+                        Some(*support)
+                    }
+                    _ => None,
+                })
+        })
     }
 }

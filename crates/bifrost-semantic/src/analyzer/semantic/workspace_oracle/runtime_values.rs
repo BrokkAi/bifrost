@@ -204,10 +204,51 @@ impl RuntimeReadLimitation {
     }
 }
 
+/// Producer provenance for an incomplete runtime read. These are not
+/// classifications: consumers must certify individual causes separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuntimeReadCause {
+    DynamicKey,
+    AccessorOrProxy,
+    CompletedWriteFootprint,
+    SyntaxMutation,
+    UnsupportedProfile,
+    MutationModel,
+    Acquisition,
+    FootprintCoverage,
+    Materialization,
+    StaleEvidence,
+    SyntaxBudget,
+    SyntaxCoverage,
+    ModelCoverage,
+    Unclassified,
+}
+
+/// Scope is selected by the producer, not inferred from a limitation label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuntimeReadGap {
+    Enumeration(RuntimeReadCause, RuntimeReadLimitation),
+    Read(RuntimeReadCause, RuntimeReadLimitation),
+    Footprint,
+    FootprintCoverage,
+}
+
+impl RuntimeReadGap {
+    pub fn limitation(self) -> RuntimeReadLimitation {
+        match self {
+            Self::Enumeration(_, limitation) | Self::Read(_, limitation) => limitation,
+            Self::Footprint => RuntimeReadLimitation::MutationIncomplete,
+            Self::FootprintCoverage => RuntimeReadLimitation::CoverageLimited,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeKeyedReadResult {
     pub endpoints: Vec<RuntimeKeyedReadEndpoint>,
     pub limitations: Vec<RuntimeReadLimitation>,
+    pub causes: Vec<RuntimeReadCause>,
+    pub gaps: Vec<RuntimeReadGap>,
     pub conclusive_exclusion: bool,
     #[doc(hidden)]
     pub candidates: Vec<RuntimeKeyedReadCandidate>,
@@ -325,19 +366,14 @@ pub fn gap_belongs_to_load(
                 && gap.capability == SemanticCapability::ExceptionalControlFlow))
 }
 
+use brokk_bifrost_core::analyzer::language_knowledge::{
+    RuntimeAccessKey as SyntaxAccessKey, RuntimeAccessorCoverage, RuntimeMutationEvidence,
+    RuntimeReadFacts, RuntimeRootResolution,
+};
 use brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache;
 use brokk_bifrost_core::retention_budget::{
     Accounted, RetainedBytes, RetentionBudget, SharedAllocation,
 };
-use brokk_bifrost_js_ts::syntax::{
-    JsTsRuntimeAccessKey, JsTsRuntimeAccessorCoverage, JsTsRuntimeMutationEvidence,
-    JsTsRuntimeReadFacts, JsTsRuntimeRootResolution, extract_js_ts_runtime_reads,
-};
-use brokk_bifrost_python::runtime_values::{
-    PythonRuntimeAccessKey, PythonRuntimeAccessorCoverage, PythonRuntimeMutationEvidence,
-    PythonRuntimeReadFacts, PythonRuntimeRootResolution, extract_python_runtime_reads,
-};
-
 /// What one language's bounded syntax pass proves about the root identifier of
 /// a runtime-shaped access path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,24 +434,22 @@ pub struct RuntimeSyntaxFacts {
     pub complete: bool,
 }
 
-impl From<JsTsRuntimeReadFacts> for RuntimeSyntaxFacts {
-    fn from(facts: JsTsRuntimeReadFacts) -> Self {
+impl From<RuntimeReadFacts> for RuntimeSyntaxFacts {
+    fn from(facts: RuntimeReadFacts) -> Self {
         Self {
             reads: facts
                 .reads
-                .iter()
+                .into_iter()
                 .map(|read| RuntimeSyntaxRead {
-                    root_name: read.root_name.clone(),
-                    container: read.container.clone(),
-                    key: match &read.access {
-                        JsTsRuntimeAccessKey::Property(property) => {
-                            Ok(RuntimeAccessKey::Property(property.clone()))
+                    root_name: read.root_name,
+                    container: read.container,
+                    key: match read.access {
+                        SyntaxAccessKey::Property(property) => {
+                            Ok(RuntimeAccessKey::Property(property))
                         }
-                        JsTsRuntimeAccessKey::Index(index) => {
-                            Ok(RuntimeAccessKey::Index(u128::from(*index)))
-                        }
-                        JsTsRuntimeAccessKey::Dynamic => Err(RuntimeReadLimitation::DynamicKey),
-                        JsTsRuntimeAccessKey::Unsupported => {
+                        SyntaxAccessKey::Index(index) => Ok(RuntimeAccessKey::Index(index)),
+                        SyntaxAccessKey::Dynamic => Err(RuntimeReadLimitation::DynamicKey),
+                        SyntaxAccessKey::Unsupported => {
                             Err(RuntimeReadLimitation::UnsupportedIndex)
                         }
                     },
@@ -423,69 +457,19 @@ impl From<JsTsRuntimeReadFacts> for RuntimeSyntaxFacts {
                     container_range: read.container_range,
                     candidate_anchor: read.candidate_anchor,
                     root: match read.lexical_resolution {
-                        JsTsRuntimeRootResolution::UnboundGlobal => RuntimeSyntaxRoot::Modeled,
-                        JsTsRuntimeRootResolution::LexicallyBound => RuntimeSyntaxRoot::Excluded,
-                        JsTsRuntimeRootResolution::ProvenGlobalAlias
-                        | JsTsRuntimeRootResolution::Unknown => RuntimeSyntaxRoot::Indeterminate,
-                    },
-                    accessor_open: read.accessor
-                        != JsTsRuntimeAccessorCoverage::NoKnownAccessorEffects,
-                    mutated: read.mutation != JsTsRuntimeMutationEvidence::NoKnownWrite,
-                })
-                .collect(),
-            // `root_name` is the canonical global root the extractor proved:
-            // direct `process` writes and the reflective `globalThis.process`
-            // routes all arrive as `process`, and a lexically bound `process`
-            // is never reported as one.
-            writes: facts
-                .writes
-                .iter()
-                .filter(|write| write.root_name == "process")
-                .map(|write| write.root_name.clone())
-                .collect(),
-            visited_nodes: facts.visited_nodes,
-            complete: facts.complete,
-        }
-    }
-}
-
-impl From<PythonRuntimeReadFacts> for RuntimeSyntaxFacts {
-    fn from(facts: PythonRuntimeReadFacts) -> Self {
-        Self {
-            reads: facts
-                .reads
-                .iter()
-                .map(|read| RuntimeSyntaxRead {
-                    root_name: read.root_name.clone(),
-                    container: read.container.clone(),
-                    key: match &read.access {
-                        PythonRuntimeAccessKey::Property(property) => {
-                            Ok(RuntimeAccessKey::Property(property.clone()))
-                        }
-                        PythonRuntimeAccessKey::Index(index) => Ok(RuntimeAccessKey::Index(*index)),
-                        PythonRuntimeAccessKey::Dynamic => Err(RuntimeReadLimitation::DynamicKey),
-                        PythonRuntimeAccessKey::Unsupported => {
-                            Err(RuntimeReadLimitation::UnsupportedIndex)
+                        RuntimeRootResolution::UnboundGlobal
+                        | RuntimeRootResolution::ImportedModule => RuntimeSyntaxRoot::Modeled,
+                        RuntimeRootResolution::LexicallyBound => RuntimeSyntaxRoot::Excluded,
+                        RuntimeRootResolution::Unknown
+                        | RuntimeRootResolution::ProvenGlobalAlias => {
+                            RuntimeSyntaxRoot::Indeterminate
                         }
                     },
-                    range: read.range,
-                    container_range: read.container_range,
-                    candidate_anchor: read.candidate_anchor,
-                    root: match read.lexical_resolution {
-                        PythonRuntimeRootResolution::ImportedModule => RuntimeSyntaxRoot::Modeled,
-                        PythonRuntimeRootResolution::LexicallyBound => RuntimeSyntaxRoot::Excluded,
-                        PythonRuntimeRootResolution::Unknown => RuntimeSyntaxRoot::Indeterminate,
-                    },
-                    accessor_open: read.accessor
-                        != PythonRuntimeAccessorCoverage::NoKnownAccessorEffects,
-                    mutated: read.mutation != PythonRuntimeMutationEvidence::NoKnownWrite,
+                    accessor_open: read.accessor != RuntimeAccessorCoverage::NoKnownAccessorEffects,
+                    mutated: read.mutation != RuntimeMutationEvidence::NoKnownWrite,
                 })
                 .collect(),
-            writes: facts
-                .writes
-                .iter()
-                .map(|write| write.root_name.clone())
-                .collect(),
+            writes: facts.writes,
             visited_nodes: facts.visited_nodes,
             complete: facts.complete,
         }
@@ -496,8 +480,8 @@ impl From<PythonRuntimeReadFacts> for RuntimeSyntaxFacts {
 /// its exposure claims.
 #[doc(hidden)]
 pub fn evidence_binds_runtime_artifact(
-    evidence: &crate::analyzer::semantic_model::SemanticModelActivationEvidence,
-    runtime: &crate::analyzer::semantic_model::RuntimeApplicability,
+    evidence: &brokk_bifrost_semantic_api::analyzer::semantic_model::SemanticModelActivationEvidence,
+    runtime: &brokk_bifrost_semantic_api::analyzer::semantic_model::RuntimeApplicability,
 ) -> bool {
     match (
         runtime.runtime_artifact.as_deref(),
@@ -524,7 +508,7 @@ pub fn evidence_binds_runtime_artifact(
 /// instead of silently publishing under it.
 #[doc(hidden)]
 pub fn engine_implements_profile(
-    runtime: &crate::analyzer::semantic_model::RuntimeApplicability,
+    runtime: &brokk_bifrost_semantic_api::analyzer::semantic_model::RuntimeApplicability,
 ) -> bool {
     if runtime.initialization_boundary != "pristine-runtime-at-entry"
         || runtime.realm != "main"
@@ -569,16 +553,10 @@ pub fn runtime_syntax_facts(
     source: &str,
     max_facts: usize,
 ) -> RuntimeSyntaxFacts {
-    match language {
-        Language::JavaScript | Language::TypeScript => {
-            extract_js_ts_runtime_reads(root, source, max_facts).into()
-        }
-        Language::Python => extract_python_runtime_reads(root, source, max_facts).into(),
-        _ => RuntimeSyntaxFacts {
-            complete: false,
-            ..RuntimeSyntaxFacts::default()
-        },
-    }
+    crate::analyzer::semantic::languages::language_knowledge(language)
+        .and_then(|knowledge| knowledge.runtime_reads(root, source, max_facts))
+        .map(Into::into)
+        .unwrap_or_default()
 }
 
 #[doc(hidden)]
@@ -700,7 +678,9 @@ impl RetainedBytes for RuntimeKeyedReadResult {
             )
             + allocation_size(
                 self.limitations.capacity() * std::mem::size_of::<RuntimeReadLimitation>(),
-            );
+            )
+            + allocation_size(self.causes.capacity() * std::mem::size_of::<RuntimeReadCause>())
+            + allocation_size(self.gaps.capacity() * std::mem::size_of::<RuntimeReadGap>());
         let candidates = self
             .candidates
             .iter()

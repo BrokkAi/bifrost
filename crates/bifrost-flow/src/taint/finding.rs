@@ -1,763 +1,22 @@
-use std::{collections::BTreeSet, error::Error, fmt, mem::size_of_val, sync::Arc};
+use std::{collections::BTreeSet, mem::size_of_val, sync::Arc};
 
-use crate::analyzer::semantic::{
-    OracleCallContext, ProcedureHandle, ProgramPointHandle, SemanticArtifactKey, SemanticLocator,
-};
 use crate::dataflow::{
     PathQualityFrontier, SummaryEntry, SummaryWitness, SummaryWitnessError, SummaryWitnessStep,
-    WitnessReconstructionLimits, WitnessTruncationCause,
+    WitnessReconstructionLimits,
 };
-use crate::value_flow::{
-    AuthoredArmClosure, ValueFlowCarrier, ValueFlowCarrierKey, ValueFlowEventKey,
-    ValueFlowObservationPhase, ValueFlowSinkId, semantic_locator_heap_bytes,
+use crate::value_flow::{AuthoredArmClosure, ValueFlowSinkId};
+use brokk_bifrost_analysis::analyzer::semantic::{OracleCallContext, SemanticLocator};
+
+use brokk_bifrost_core::hash::HashMap;
+
+use super::{SourceEventKey, TaintAnalysisPlan, TaintClassSet, TaintSummaryResult};
+
+pub use brokk_bifrost_flow_api::taint::finding::{
+    TaintAttributionBudget, TaintAttributionWork, TaintFindingCollectionLimits, TaintFindingError,
+    TaintWitnessTruncationCause,
 };
 
-use crate::analyzer::store::cache_budget::RetainedHeap;
-use crate::hash::HashMap;
-
-use super::{
-    SourceEventKey, TaintAnalysisPlan, TaintClassSet, TaintSummaryResult, TaintUniverseHash,
-};
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TaintFindingKey {
-    universe: TaintUniverseHash,
-    snapshot: SemanticArtifactKey,
-    sink: ValueFlowEventKey,
-    entry: SemanticLocator,
-    entry_carrier: Option<ValueFlowCarrierKey>,
-    entry_uncertain: bool,
-    meeting_site: SemanticLocator,
-    meeting_uncertain: bool,
-}
-
-impl TaintFindingKey {
-    pub const fn universe(&self) -> TaintUniverseHash {
-        self.universe
-    }
-
-    pub const fn sink(&self) -> &ValueFlowEventKey {
-        &self.sink
-    }
-}
-
-/// Why retained witness evidence for one finding is incomplete.
-///
-/// The first cause encountered while collecting the finding is retained.
-/// Unretained sibling alternatives are not a cause: the retained witness's own
-/// steps are complete without them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TaintWitnessTruncationCause {
-    /// The finding-collection witness, step, expansion, or byte budget refused
-    /// a reconstruction or a reconstructed witness.
-    CollectionBudget,
-    /// The solver did not retain a witness for a reached path quality.
-    QualityNotRetained,
-    /// A retained witness's own reconstruction is incomplete.
-    Reconstruction(WitnessTruncationCause),
-}
-
-impl TaintWitnessTruncationCause {
-    /// Stable diagnostic label safe for public projection.
-    pub const fn stable_label(self) -> &'static str {
-        match self {
-            Self::CollectionBudget => "collection_budget",
-            Self::QualityNotRetained => "quality_not_retained",
-            Self::Reconstruction(cause) => cause.stable_label(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaintOriginStatus {
-    origins: Box<[SourceEventKey]>,
-    evidence: Box<[TaintOriginFindingEvidence]>,
-    origin_truncated: bool,
-    witness_truncated: bool,
-    witness_truncation_cause: Option<TaintWitnessTruncationCause>,
-    witness_unavailable: bool,
-}
-
-/// Exact retained evidence for one source occurrence contributing to a finding.
-///
-/// The class set is computed at the source step by the taint problem rather
-/// than reconstructed later from policy labels. Witnesses are the bounded
-/// values already reconstructed while collecting the finding; consumers must
-/// not invoke the solver again to project them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaintOriginFindingEvidence {
-    origin: SourceEventKey,
-    /// Source-declared classes that contributed along this witness.
-    classes: TaintClassSet,
-    /// Classes observed at the sink after every intervening transform.
-    reached_classes: TaintClassSet,
-    witnesses: Box<[Arc<SummaryWitness>]>,
-    certain_path: bool,
-    authored_arm_closures: Box<[AuthoredArmClosure]>,
-    /// The phase and carrier of a source that a composition matched on its
-    /// frontier, which the plan does not hold. `None` for a source of the
-    /// plan, whose specification the plan answers.
-    frontier_source: Option<(ValueFlowObservationPhase, ValueFlowCarrier)>,
-}
-
-impl TaintOriginFindingEvidence {
-    /// The phase and carrier of a source matched on a composition's frontier;
-    /// `None` when the plan holds the source's specification.
-    pub fn frontier_source(&self) -> Option<(ValueFlowObservationPhase, &ValueFlowCarrier)> {
-        self.frontier_source
-            .as_ref()
-            .map(|(phase, carrier)| (*phase, carrier))
-    }
-
-    pub const fn origin(&self) -> &SourceEventKey {
-        &self.origin
-    }
-
-    pub const fn classes(&self) -> &TaintClassSet {
-        &self.classes
-    }
-
-    pub const fn reached_classes(&self) -> &TaintClassSet {
-        &self.reached_classes
-    }
-
-    pub const fn witnesses(&self) -> &[Arc<SummaryWitness>] {
-        &self.witnesses
-    }
-
-    /// A concrete retained path that is proven and complete at every hop,
-    /// counting a complete, exactly bound authored summary from an active
-    /// pack as closing its call (#5218). The authored dependencies it rests
-    /// on are in `authored_arm_closures`.
-    pub const fn has_certain_path(&self) -> bool {
-        self.certain_path
-    }
-
-    /// Authored dependencies associated with this source occurrence's paths.
-    pub fn authored_arm_closures(&self) -> &[AuthoredArmClosure] {
-        &self.authored_arm_closures
-    }
-}
-
-/// Stable semantic entry attached to one finding.
-///
-/// This retains the sink-owning procedure and its live entry fact rather than
-/// a query-local `FactId`, so cached transitive observations and uncached
-/// callee observations compare identically after actual-to-formal remapping.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaintFindingEntry {
-    procedure: ProcedureHandle,
-    point: ProgramPointHandle,
-    fact: super::TaintFact,
-}
-
-impl TaintFindingEntry {
-    pub const fn procedure(&self) -> &ProcedureHandle {
-        &self.procedure
-    }
-
-    pub const fn point(&self) -> &ProgramPointHandle {
-        &self.point
-    }
-
-    pub const fn fact(&self) -> super::TaintFact {
-        self.fact
-    }
-}
-
-impl TaintOriginStatus {
-    /// Fold paths from distinct composed sources that resolve to one durable
-    /// origin, as happens when several sources cross the same store read.
-    pub(crate) fn composed_merged(
-        mut evidence: Vec<TaintOriginFindingEvidence>,
-        witness_unavailable: bool,
-    ) -> Result<Self, TaintFindingError> {
-        evidence.sort_by(|left, right| left.origin.cmp(&right.origin));
-        let mut origins: Vec<TaintOriginFindingEvidence> = Vec::new();
-        for origin in evidence {
-            if let Some(existing) = origins.last_mut()
-                && existing.origin == origin.origin
-            {
-                if existing.frontier_source != origin.frontier_source {
-                    return Err(TaintFindingError::InvalidResult);
-                }
-                existing.classes = existing.classes.union(&origin.classes);
-                existing.reached_classes = existing.reached_classes.union(&origin.reached_classes);
-                existing.certain_path |= origin.certain_path;
-                let mut witnesses = Vec::from(std::mem::take(&mut existing.witnesses));
-                for witness in origin.witnesses {
-                    if !witnesses.contains(&witness) {
-                        witnesses.push(witness);
-                    }
-                }
-                existing.witnesses = witnesses.into_boxed_slice();
-                let mut closures = Vec::from(std::mem::take(&mut existing.authored_arm_closures));
-                for closure in origin.authored_arm_closures {
-                    if !closures.contains(&closure) {
-                        closures.push(closure);
-                    }
-                }
-                existing.authored_arm_closures = closures.into_boxed_slice();
-            } else {
-                origins.push(origin);
-            }
-        }
-        Ok(Self::composed(origins, witness_unavailable))
-    }
-
-    pub const fn origins(&self) -> &[SourceEventKey] {
-        &self.origins
-    }
-
-    pub const fn evidence(&self) -> &[TaintOriginFindingEvidence] {
-        &self.evidence
-    }
-
-    pub const fn origin_truncated(&self) -> bool {
-        self.origin_truncated
-    }
-
-    pub const fn witness_truncated(&self) -> bool {
-        self.witness_truncated
-    }
-
-    /// The exact first cause that made retained witness evidence incomplete.
-    pub const fn witness_truncation_cause(&self) -> Option<TaintWitnessTruncationCause> {
-        self.witness_truncation_cause
-    }
-
-    pub const fn witness_unavailable(&self) -> bool {
-        self.witness_unavailable
-    }
-
-    pub const fn is_complete(&self) -> bool {
-        !self.origin_truncated && !self.witness_truncated && !self.witness_unavailable
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaintFinding {
-    model_receipt: crate::model_attribution::ModelReceipt,
-    key: TaintFindingKey,
-    sink: ValueFlowSinkId,
-    classes: TaintClassSet,
-    entry: TaintFindingEntry,
-    path_qualities: PathQualityFrontier,
-    proven: bool,
-    complete: bool,
-    origins: TaintOriginStatus,
-}
-
-impl TaintFinding {
-    fn retained_inputs_heap(&self, heap: &mut RetainedHeap) {
-        use crate::analyzer::semantic::service::{
-            ArtifactRetentionVisitor, RetainedArtifactWalker,
-        };
-        self.classes.retained_heap(heap);
-        heap.add(crate::model_attribution::model_receipt_heap_bytes(
-            &self.model_receipt,
-        ));
-        heap.owned_slice(self.origins.origins.as_ref());
-        heap.owned_slice(self.origins.evidence.as_ref());
-        for evidence in &self.origins.evidence {
-            evidence.classes.retained_heap(heap);
-            evidence.reached_classes.retained_heap(heap);
-            heap.owned_slice(evidence.witnesses.as_ref());
-            heap.owned_slice(evidence.authored_arm_closures.as_ref());
-            for closure in &evidence.authored_arm_closures {
-                heap.add(closure.origin().model().as_str().len());
-            }
-            for witness in &evidence.witnesses {
-                heap.arc(witness, |witness, heap| {
-                    heap.add(
-                        witness
-                            .retained_bytes()
-                            .saturating_sub(std::mem::size_of::<SummaryWitness>()),
-                    );
-                });
-            }
-        }
-        let mut census = RetainedArtifactWalker::new(heap);
-        census.artifact_key(&self.key.snapshot);
-        census.procedure(self.entry.procedure());
-        census.procedure(self.entry.point().procedure());
-        census.locator(self.key.sink.site());
-        census.locator(&self.key.entry);
-        census.locator(&self.key.meeting_site);
-        if let Some(carrier) = &self.key.entry_carrier {
-            carrier.retained_allocations(&mut census);
-        }
-        for origin in &self.origins.origins {
-            census.locator(origin.value_flow_key().site());
-        }
-        for evidence in &self.origins.evidence {
-            census.locator(evidence.origin.value_flow_key().site());
-            if let Some((_, carrier)) = &evidence.frontier_source {
-                carrier.retained_artifacts(&mut census);
-            }
-            for closure in &evidence.authored_arm_closures {
-                census.locator(closure.target());
-                census.context(closure.call_context());
-                census.procedure(closure.call().procedure());
-            }
-            for witness in &evidence.witnesses {
-                for step in witness.steps() {
-                    census.procedure(step.source().procedure());
-                    if let Some(target) = step.target() {
-                        census.procedure(target.procedure());
-                    }
-                    if let Some(origin) = step.origin() {
-                        census.procedure(origin.procedure());
-                    }
-                }
-            }
-        }
-        census.finish();
-    }
-
-    pub(crate) fn retained_heap(&self, heap: &mut RetainedHeap) {
-        let witness_bytes = self
-            .origins
-            .evidence
-            .iter()
-            .flat_map(|e| e.witnesses.iter())
-            .map(|w| w.retained_bytes())
-            .sum::<usize>();
-        heap.add(self.owned_heap_bytes().saturating_sub(witness_bytes));
-        for witness in self
-            .origins
-            .evidence
-            .iter()
-            .flat_map(|e| e.witnesses.iter())
-        {
-            heap.arc(witness, |witness, heap| {
-                heap.add(
-                    witness
-                        .retained_bytes()
-                        .saturating_sub(std::mem::size_of::<SummaryWitness>()),
-                )
-            });
-        }
-    }
-
-    pub(super) fn owned_heap_bytes(&self) -> usize {
-        let finding = self;
-
-        finding
-            .key
-            .sink
-            .retained_bytes()
-            .saturating_add(semantic_locator_heap_bytes(&finding.key.entry))
-            .saturating_add(
-                finding
-                    .key
-                    .entry_carrier
-                    .as_ref()
-                    .map_or(0, ValueFlowCarrierKey::retained_bytes),
-            )
-            .saturating_add(semantic_locator_heap_bytes(&finding.key.meeting_site))
-            .saturating_add(finding.classes.retained_heap_bytes())
-            .saturating_add(crate::model_attribution::model_receipt_heap_bytes(
-                &finding.model_receipt,
-            ))
-            .saturating_add(size_of_val(&*finding.origins.origins))
-            .saturating_add(size_of_val(&*finding.origins.evidence))
-            .saturating_add(
-                finding
-                    .origins
-                    .origins
-                    .iter()
-                    .map(|origin| origin.value_flow_key().retained_bytes())
-                    .fold(0usize, usize::saturating_add),
-            )
-            .saturating_add(
-                finding
-                    .origins
-                    .evidence
-                    .iter()
-                    .map(|evidence| {
-                        evidence
-                            .origin
-                            .value_flow_key()
-                            .retained_bytes()
-                            .saturating_add(evidence.classes.retained_heap_bytes())
-                            .saturating_add(evidence.reached_classes.retained_heap_bytes())
-                            .saturating_add(size_of_val(&*evidence.authored_arm_closures))
-                            .saturating_add(
-                                evidence
-                                    .authored_arm_closures
-                                    .iter()
-                                    .map(AuthoredArmClosure::retained_heap_bytes)
-                                    .fold(0usize, usize::saturating_add),
-                            )
-                            .saturating_add(size_of_val(&*evidence.witnesses))
-                            .saturating_add(
-                                evidence
-                                    .witnesses
-                                    .iter()
-                                    .map(|witness| witness.retained_bytes())
-                                    .fold(0usize, usize::saturating_add),
-                            )
-                    })
-                    .fold(0usize, usize::saturating_add),
-            )
-    }
-
-    pub fn model_receipt(&self) -> &crate::model_attribution::ModelReceipt {
-        &self.model_receipt
-    }
-
-    pub fn merge_model_receipt(&mut self, receipt: &crate::model_attribution::ModelReceipt) {
-        self.model_receipt = crate::model_attribution::model_receipt_merge(
-            &self.model_receipt,
-            receipt,
-            crate::model_attribution::SUMMARY_RECEIPT_CAP,
-        );
-    }
-
-    /// Preserve the captured meeting's uncertainty separately from its siblings.
-    pub(crate) fn with_meeting_fact(mut self, fact: super::TaintFact) -> Self {
-        assert_eq!(
-            fact.sink(),
-            Some(self.sink),
-            "a finding retains its own meeting"
-        );
-        self.key.meeting_uncertain = fact.is_uncertain();
-        self
-    }
-
-    pub const fn key(&self) -> &TaintFindingKey {
-        &self.key
-    }
-
-    pub const fn sink(&self) -> ValueFlowSinkId {
-        self.sink
-    }
-
-    pub const fn classes(&self) -> &TaintClassSet {
-        &self.classes
-    }
-
-    pub const fn entry(&self) -> &TaintFindingEntry {
-        &self.entry
-    }
-
-    pub const fn path_qualities(&self) -> PathQualityFrontier {
-        self.path_qualities
-    }
-
-    pub const fn is_proven(&self) -> bool {
-        self.proven
-    }
-
-    pub const fn is_complete(&self) -> bool {
-        self.complete
-    }
-
-    pub const fn origins(&self) -> &TaintOriginStatus {
-        &self.origins
-    }
-}
-
-/// Query-local reconstruction work, including duplicate candidates and witnesses
-/// refused by the evidence-retention budget.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct TaintAttributionWork {
-    pub attempts: usize,
-    pub steps: usize,
-    pub expansions: usize,
-    pub candidate_exhaustions: usize,
-    pub run_exhausted: bool,
-}
-
-impl TaintAttributionWork {
-    /// Work charged since an earlier snapshot of the same query ledger.
-    pub fn since(self, earlier: Self) -> Self {
-        assert!(
-            self.attempts >= earlier.attempts
-                && self.steps >= earlier.steps
-                && self.expansions >= earlier.expansions
-                && self.candidate_exhaustions >= earlier.candidate_exhaustions,
-            "attribution snapshots belong to one monotone query ledger"
-        );
-        Self {
-            attempts: self.attempts - earlier.attempts,
-            steps: self.steps - earlier.steps,
-            expansions: self.expansions - earlier.expansions,
-            candidate_exhaustions: self.candidate_exhaustions - earlier.candidate_exhaustions,
-            run_exhausted: self.run_exhausted && !earlier.run_exhausted,
-        }
-    }
-}
-
-/// One query's attribution allowance, shared across collections and charged
-/// at reconstruction, including when later projection or refinement fails.
-#[derive(Debug, Clone)]
-pub struct TaintAttributionBudget {
-    limits: (usize, usize),
-    work: TaintAttributionWork,
-}
-
-impl TaintAttributionBudget {
-    pub fn new(max_steps: usize, max_expansions: usize) -> Self {
-        Self {
-            limits: (max_steps, max_expansions),
-            work: TaintAttributionWork::default(),
-        }
-    }
-
-    pub const fn work(&self) -> TaintAttributionWork {
-        self.work
-    }
-
-    pub(super) fn witness_grant(
-        &self,
-        limits: WitnessReconstructionLimits,
-    ) -> Option<WitnessReconstructionLimits> {
-        WitnessReconstructionLimits::new(
-            limits
-                .max_steps()
-                .min(self.limits.0.saturating_sub(self.work.steps)),
-            limits
-                .max_expansions()
-                .min(self.limits.1.saturating_sub(self.work.expansions)),
-        )
-        .ok()
-    }
-
-    pub(super) fn charge_witness_walk(&mut self, steps: usize, expansions: usize, exhausted: bool) {
-        self.work.attempts += 1;
-        self.work.steps += steps;
-        self.work.expansions += expansions;
-        self.work.candidate_exhaustions += usize::from(exhausted);
-        assert!(self.work.steps <= self.limits.0 && self.work.expansions <= self.limits.1);
-        self.work.run_exhausted |=
-            self.work.steps == self.limits.0 || self.work.expansions == self.limits.1;
-    }
-
-    /// Admit the work of a stored, complete Output unit before the next anchor.
-    pub fn replay_fits(&self, work: TaintAttributionWork) -> bool {
-        !work.run_exhausted
-            && self.work.steps.saturating_add(work.steps) <= self.limits.0
-            && self.work.expansions.saturating_add(work.expansions) <= self.limits.1
-    }
-
-    pub fn replay(&mut self, work: TaintAttributionWork) {
-        assert!(self.replay_fits(work), "stored attribution work must fit");
-        self.work.attempts = self.work.attempts.saturating_add(work.attempts);
-        self.work.steps += work.steps;
-        self.work.expansions += work.expansions;
-        self.work.candidate_exhaustions = self
-            .work
-            .candidate_exhaustions
-            .saturating_add(work.candidate_exhaustions);
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaintFindingReport {
-    result: TaintSummaryResult,
-    findings: Box<[TaintFinding]>,
-    collection_truncated: bool,
-    omitted_findings_lower_bound: usize,
-    retained_witnesses: usize,
-    retained_witness_steps: usize,
-    witness_expansions: usize,
-    retained_witness_bytes: usize,
-    attribution: TaintAttributionWork,
-}
-
-impl TaintFindingReport {
-    /// One reported site from a composed batch, for the stable Output product.
-    /// Per-site execution uses the selected-sink search; this extraction lets
-    /// the existing batch route use the same row projector during migration.
-    pub(crate) fn composed_site(&self, site: &SemanticLocator) -> Self {
-        let findings = self
-            .findings
-            .iter()
-            .filter(|finding| finding.key.sink.site() == site)
-            .cloned()
-            .collect();
-        let mut site_report = Self::composed(self.result.clone(), findings);
-        site_report.collection_truncated = self.collection_truncated;
-        site_report.omitted_findings_lower_bound = self.omitted_findings_lower_bound;
-        site_report.attribution = self.attribution;
-        site_report
-    }
-
-    /// Release what projection no longer needs once the findings, with their
-    /// reconstructed witnesses, are final. Retained readers (policy and
-    /// CodeQuery projection, candidate certification, per-root completion)
-    /// read the findings, facts, coverage and termination; the solved rows,
-    /// IDE values and proof graph would otherwise stay live for every batch
-    /// until the request's outcome is dropped.
-    pub fn into_projected(mut self) -> Self {
-        self.result = self.result.into_verdict();
-        self
-    }
-
-    pub(super) fn take_findings(&mut self) -> Box<[TaintFinding]> {
-        std::mem::take(&mut self.findings)
-    }
-
-    pub(super) fn with_open_source_coverage(mut self) -> Self {
-        self.collection_truncated = true;
-        self
-    }
-
-    pub(super) fn add_attribution_work(&mut self, work: TaintAttributionWork) {
-        self.attribution.attempts += work.attempts;
-        self.attribution.steps += work.steps;
-        self.attribution.expansions += work.expansions;
-        self.attribution.candidate_exhaustions += work.candidate_exhaustions;
-        self.attribution.run_exhausted |= work.run_exhausted;
-    }
-
-    pub const fn result(&self) -> &TaintSummaryResult {
-        &self.result
-    }
-
-    pub fn findings(&self) -> &[TaintFinding] {
-        &self.findings
-    }
-
-    pub fn is_complete(&self) -> bool {
-        self.result.is_complete() && !self.collection_truncated
-    }
-
-    /// Whether the run concludes precisely only because authored-complete
-    /// external procedure summaries closed every open boundary (#1916). A
-    /// truncated collection is a real gap, so it never earns this state.
-    pub fn is_proven_by_authored_summaries(&self) -> bool {
-        self.result.is_proven_by_authored_summaries() && !self.collection_truncated
-    }
-
-    /// Authored identities that closed a residual dispatch arm when this
-    /// report is proven by summary (#2342). Empty otherwise.
-    pub fn authored_arm_closures(&self) -> &[AuthoredArmClosure] {
-        if self.collection_truncated {
-            return &[];
-        }
-        self.result.authored_arm_closures()
-    }
-
-    pub const fn omitted_findings_lower_bound(&self) -> usize {
-        self.omitted_findings_lower_bound
-    }
-
-    pub const fn attribution_work(&self) -> TaintAttributionWork {
-        self.attribution
-    }
-
-    pub const fn retained_witnesses(&self) -> usize {
-        self.retained_witnesses
-    }
-
-    pub const fn retained_witness_steps(&self) -> usize {
-        self.retained_witness_steps
-    }
-
-    pub const fn witness_expansions(&self) -> usize {
-        self.witness_expansions
-    }
-
-    pub const fn retained_witness_bytes(&self) -> usize {
-        self.retained_witness_bytes
-    }
-
-    pub(crate) fn belongs_to(&self, plan: &TaintAnalysisPlan) -> bool {
-        Arc::ptr_eq(plan.owner(), self.result.owner())
-    }
-
-    /// Full input-product children, including semantic owners. The caller pays
-    /// the enclosing report's inline/Arc storage and pins it until census drop.
-    #[doc(hidden)]
-    pub fn retained_inputs_heap(&self, heap: &mut RetainedHeap) {
-        heap.add(
-            self.result
-                .retained_bytes()
-                .saturating_sub(std::mem::size_of::<TaintSummaryResult>())
-                .saturating_sub(self.result.fact_result().fact_storage_retained_bytes()),
-        );
-        heap.arc(self.result.owner(), |_, _| {});
-        self.result.fact_result().retained_facts_heap(heap);
-        heap.owned_slice(self.findings.as_ref());
-        for finding in &self.findings {
-            finding.retained_inputs_heap(heap);
-        }
-        use crate::analyzer::semantic::service::{
-            ArtifactRetentionVisitor, RetainedArtifactWalker,
-        };
-        let mut census = RetainedArtifactWalker::new(heap);
-        for closure in self.result.authored_arm_closures() {
-            census.procedure(closure.call().procedure());
-            for call in closure.call_context().calls() {
-                census.procedure(call.procedure());
-            }
-        }
-        census.finish();
-    }
-
-    pub(crate) fn retained_heap(&self, heap: &mut RetainedHeap) {
-        heap.add(
-            self.result
-                .retained_bytes()
-                .saturating_sub(std::mem::size_of::<TaintSummaryResult>())
-                .saturating_sub(self.result.fact_result().fact_storage_retained_bytes()),
-        );
-        self.result.fact_result().retained_facts_heap(heap);
-        heap.slice(&self.findings);
-        for finding in &self.findings {
-            finding.retained_heap(heap);
-        }
-    }
-
-    pub(crate) fn retained_bytes(&self) -> usize {
-        let mut heap = RetainedHeap::default();
-        heap.add(std::mem::size_of::<Self>());
-        self.retained_heap(&mut heap);
-        heap.total()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TaintFindingCollectionLimits {
-    pub max_findings: usize,
-    pub max_witnesses: usize,
-    pub max_witness_steps: usize,
-    pub max_witness_expansions: usize,
-    pub max_retained_witness_bytes: usize,
-}
-
-impl TaintFindingCollectionLimits {
-    pub fn new(
-        max_findings: usize,
-        max_witnesses: usize,
-        max_witness_steps: usize,
-        max_witness_expansions: usize,
-        max_retained_witness_bytes: usize,
-    ) -> Result<Self, TaintFindingError> {
-        if [
-            max_findings,
-            max_witnesses,
-            max_witness_steps,
-            max_witness_expansions,
-            max_retained_witness_bytes,
-        ]
-        .contains(&0)
-        {
-            return Err(TaintFindingError::InvalidCollectionLimits);
-        }
-        Ok(Self {
-            max_findings,
-            max_witnesses,
-            max_witness_steps,
-            max_witness_expansions,
-            max_retained_witness_bytes,
-        })
-    }
-}
-
+pub use brokk_bifrost_flow_lib::taint::finding::*;
 #[derive(Debug)]
 struct CollectionBudget<'a> {
     limits: TaintFindingCollectionLimits,
@@ -776,21 +35,14 @@ impl CollectionBudget<'_> {
         candidate: &TaintAttributionWork,
         limits: WitnessReconstructionLimits,
     ) -> Option<WitnessReconstructionLimits> {
-        let steps = limits.max_steps().saturating_sub(candidate.steps).min(
-            self.attribution
-                .limits
-                .0
-                .saturating_sub(self.attribution.work.steps),
-        );
+        let steps = limits
+            .max_steps()
+            .saturating_sub(candidate.steps)
+            .min(self.attribution.remaining_steps());
         let expansions = limits
             .max_expansions()
             .saturating_sub(candidate.expansions)
-            .min(
-                self.attribution
-                    .limits
-                    .1
-                    .saturating_sub(self.attribution.work.expansions),
-            );
+            .min(self.attribution.remaining_expansions());
         WitnessReconstructionLimits::new(steps, expansions)
             .ok()
             .and_then(|limits| self.attribution.witness_grant(limits))
@@ -816,7 +68,7 @@ impl CollectionBudget<'_> {
             // carries no work receipt, so charge its entire grant rather than
             // allow a failed batch to refund work before the next batch.
             Err(_) => {
-                self.attribution.work.candidate_exhaustions += 1;
+                self.attribution.record_candidate_exhaustion();
                 (granted.max_steps(), granted.max_expansions())
             }
         };
@@ -865,243 +117,6 @@ impl CollectionBudget<'_> {
 
 /// Constructors for a report composed over partial flows instead of solved
 /// by the IDE kernel. The public shape of the report is unchanged.
-impl TaintOriginFindingEvidence {
-    pub(crate) fn composed(
-        origin: SourceEventKey,
-        classes: TaintClassSet,
-        reached_classes: TaintClassSet,
-        witnesses: Vec<Arc<SummaryWitness>>,
-        certain_path: bool,
-        authored_arm_closures: Vec<AuthoredArmClosure>,
-        frontier_source: Option<(ValueFlowObservationPhase, ValueFlowCarrier)>,
-    ) -> Self {
-        Self {
-            origin,
-            classes,
-            reached_classes,
-            witnesses: witnesses.into_boxed_slice(),
-            certain_path,
-            authored_arm_closures: authored_arm_closures.into_boxed_slice(),
-            frontier_source,
-        }
-    }
-}
-
-impl TaintOriginStatus {
-    /// `evidence` holds one entry per distinct origin, sorted by origin.
-    pub(crate) fn composed(
-        evidence: Vec<TaintOriginFindingEvidence>,
-        witness_unavailable: bool,
-    ) -> Self {
-        assert!(
-            evidence
-                .windows(2)
-                .all(|pair| pair[0].origin < pair[1].origin),
-            "composed origin evidence is sorted and distinct"
-        );
-        Self {
-            origins: evidence
-                .iter()
-                .map(|evidence| evidence.origin.clone())
-                .collect(),
-            evidence: evidence.into_boxed_slice(),
-            origin_truncated: false,
-            witness_truncated: false,
-            witness_truncation_cause: None,
-            witness_unavailable,
-        }
-    }
-}
-
-impl TaintFinding {
-    /// A finding at `sink` whose entry is the zero fact at the entry of the
-    /// sink's procedure.
-    pub(crate) fn composed(
-        plan: &TaintAnalysisPlan,
-        sink: ValueFlowSinkId,
-        classes: TaintClassSet,
-        path_qualities: PathQualityFrontier,
-        proven: bool,
-        complete: bool,
-        origins: TaintOriginStatus,
-    ) -> Result<Self, TaintFindingError> {
-        let sink_spec = plan
-            .value_flow()
-            .sink(sink)
-            .ok_or(TaintFindingError::InvalidResult)?;
-        let procedure = sink_spec.point().procedure().clone();
-        let point = procedure
-            .point_handle(procedure.semantics().entry_point())
-            .ok_or(TaintFindingError::InvalidResult)?;
-        let fact = super::TaintFact::zero();
-        let key = TaintFindingKey {
-            universe: plan.universe().hash(),
-            snapshot: plan.value_flow().root().artifact().key().clone(),
-            sink: sink_spec.key().clone(),
-            entry: point_locator(&point)?,
-            entry_carrier: None,
-            entry_uncertain: false,
-            meeting_site: sink_spec.key().site().clone(),
-            meeting_uncertain: !path_qualities.has_proven_complete_path(),
-        };
-        Ok(Self {
-            model_receipt: Default::default(),
-            key,
-            sink,
-            classes,
-            entry: TaintFindingEntry {
-                procedure,
-                point,
-                fact,
-            },
-            path_qualities,
-            proven,
-            complete,
-            origins,
-        })
-    }
-}
-
-impl TaintFindingReport {
-    /// Combine independently composed complete output sites before policy
-    /// projection. A repeated event is one public finding with all origins.
-    pub fn merge_complete_composed(
-        plan: &TaintAnalysisPlan,
-        reports: impl IntoIterator<Item = Self>,
-    ) -> Result<Self, TaintFindingError> {
-        let mut findings = Vec::new();
-        let mut attribution = TaintAttributionWork::default();
-        let mut derived_complete = true;
-        let mut authored = Vec::new();
-        for report in reports {
-            if !report.belongs_to(plan)
-                || !(report.is_complete() || report.is_proven_by_authored_summaries())
-                || report
-                    .findings
-                    .iter()
-                    .any(|finding| !finding.complete || !finding.origins.is_complete())
-            {
-                return Err(TaintFindingError::InvalidResult);
-            }
-            if report.is_proven_by_authored_summaries() {
-                derived_complete = false;
-                for closure in report.authored_arm_closures() {
-                    if !authored.contains(closure) {
-                        authored.push(closure.clone());
-                    }
-                }
-            }
-            attribution.attempts = attribution
-                .attempts
-                .saturating_add(report.attribution.attempts);
-            attribution.steps = attribution.steps.saturating_add(report.attribution.steps);
-            attribution.expansions = attribution
-                .expansions
-                .saturating_add(report.attribution.expansions);
-            attribution.candidate_exhaustions = attribution
-                .candidate_exhaustions
-                .saturating_add(report.attribution.candidate_exhaustions);
-            attribution.run_exhausted |= report.attribution.run_exhausted;
-            findings.extend(report.findings);
-        }
-        findings.sort_by(|left, right| left.key.cmp(&right.key));
-        let mut merged: Vec<TaintFinding> = Vec::with_capacity(findings.len());
-        for finding in findings {
-            if let Some(previous) = merged.last_mut()
-                && previous.key == finding.key
-            {
-                if previous.sink != finding.sink || previous.entry != finding.entry {
-                    return Err(TaintFindingError::InvalidResult);
-                }
-                previous.merge_model_receipt(&finding.model_receipt);
-                previous.classes = previous.classes.union(&finding.classes);
-                for quality in finding.path_qualities.iter() {
-                    previous.path_qualities.insert(quality);
-                }
-                previous.proven |= finding.proven;
-                previous.complete &= finding.complete;
-                previous.origins.witness_unavailable |= finding.origins.witness_unavailable;
-                let mut evidence = Vec::from(std::mem::take(&mut previous.origins.evidence));
-                evidence.extend(finding.origins.evidence);
-                previous.origins = TaintOriginStatus::composed_merged(
-                    evidence,
-                    previous.origins.witness_unavailable,
-                )?;
-            } else {
-                merged.push(finding);
-            }
-        }
-        let result = TaintSummaryResult::composed(
-            plan,
-            vec![super::TaintFact::zero()],
-            crate::dataflow::SolverTermination::FixedPoint,
-            derived_complete,
-            (!derived_complete).then_some(authored),
-        );
-        let mut report = Self::composed(result, merged);
-        report.attribution = attribution;
-        Ok(report)
-    }
-
-    /// Per-pair envelopes retain the first collection's incompleteness without
-    /// copying its complete IDE graph for every source/sink pair.
-    pub(crate) fn refined_pair(
-        &self,
-        result: TaintSummaryResult,
-        findings: Vec<TaintFinding>,
-        incomplete: bool,
-    ) -> Self {
-        let mut report = Self::composed(result, findings);
-        report.collection_truncated = self.collection_truncated || incomplete;
-        report.omitted_findings_lower_bound = self.omitted_findings_lower_bound;
-        report.attribution = self.attribution;
-        report
-    }
-
-    /// Move the first solve's coverage into the final report. Its original
-    /// unfiltered values cannot be used to reconstruct removed origins.
-    pub(crate) fn into_refined_findings(
-        self,
-        findings: Vec<TaintFinding>,
-        incomplete: bool,
-    ) -> Self {
-        let mut report = Self::composed(self.result.without_observed_values(), findings);
-        report.collection_truncated = self.collection_truncated || incomplete;
-        report.omitted_findings_lower_bound = self.omitted_findings_lower_bound;
-        report.attribution = self.attribution;
-        report
-    }
-
-    pub(crate) fn composed(result: TaintSummaryResult, mut findings: Vec<TaintFinding>) -> Self {
-        findings.sort_by(|left, right| left.key.cmp(&right.key));
-        let (retained_witnesses, retained_witness_steps, retained_witness_bytes) = findings
-            .iter()
-            .flat_map(|finding| finding.origins.evidence.iter())
-            .flat_map(|evidence| evidence.witnesses.iter())
-            .fold(
-                (0usize, 0usize, 0usize),
-                |(count, steps, bytes), witness| {
-                    (
-                        count + 1,
-                        steps.saturating_add(witness.steps().len()),
-                        bytes.saturating_add(witness.retained_bytes()),
-                    )
-                },
-            );
-        Self {
-            result,
-            collection_truncated: false,
-            omitted_findings_lower_bound: 0,
-            retained_witnesses,
-            retained_witness_steps,
-            witness_expansions: 0,
-            attribution: TaintAttributionWork::default(),
-            retained_witness_bytes,
-            findings: findings.into_boxed_slice(),
-        }
-    }
-}
-
 pub fn collect_taint_findings(
     plan: &TaintAnalysisPlan,
     result: TaintSummaryResult,
@@ -1174,7 +189,7 @@ pub fn collect_taint_findings_with_model_receipts(
     witness_limits: WitnessReconstructionLimits,
     collection_limits: TaintFindingCollectionLimits,
     attribution: &mut TaintAttributionBudget,
-    receipts: &crate::model_attribution::TaintModelReceiptInputs,
+    receipts: &brokk_bifrost_flow_api::model_attribution::TaintModelReceiptInputs,
 ) -> Result<TaintFindingReport, TaintFindingError> {
     collect_taint_findings_internal(
         plan,
@@ -1195,7 +210,7 @@ fn collect_taint_findings_internal(
     witness_limits: WitnessReconstructionLimits,
     collection_limits: TaintFindingCollectionLimits,
     attribution: &mut TaintAttributionBudget,
-    receipts: Option<&crate::model_attribution::TaintModelReceiptInputs>,
+    receipts: Option<&brokk_bifrost_flow_api::model_attribution::TaintModelReceiptInputs>,
 ) -> Result<TaintFindingReport, TaintFindingError> {
     if max_origins_per_finding == 0 {
         return Err(TaintFindingError::InvalidOriginLimit);
@@ -1292,10 +307,10 @@ fn collect_taint_findings_internal(
             .model_receipt(point_value.value(), &classes)
             .ok_or(TaintFindingError::InvalidResult)?;
         if let Some(sink_receipt) = receipts.and_then(|inputs| inputs.sinks.get(&sink)) {
-            model_receipt = crate::model_attribution::model_receipt_merge(
+            model_receipt = brokk_bifrost_flow_api::model_attribution::model_receipt_merge(
                 &model_receipt,
                 sink_receipt,
-                crate::model_attribution::SUMMARY_RECEIPT_CAP,
+                brokk_bifrost_flow_api::model_attribution::SUMMARY_RECEIPT_CAP,
             );
         }
         let sink_spec = plan
@@ -1312,11 +327,7 @@ fn collect_taint_findings_internal(
         let entry_point = entry_procedure
             .point_handle(entry_procedure.semantics().entry_point())
             .ok_or(TaintFindingError::InvalidResult)?;
-        let entry = TaintFindingEntry {
-            procedure: entry_procedure,
-            point: entry_point,
-            fact: entry_fact,
-        };
+        let entry = TaintFindingEntry::from_parts(entry_procedure, entry_point, entry_fact);
         let entry_carrier = entry_fact
             .carrier()
             .map(|carrier| {
@@ -1326,19 +337,16 @@ fn collect_taint_findings_internal(
                     .ok_or(TaintFindingError::InvalidResult)
             })
             .transpose()?;
-        let key = TaintFindingKey {
-            universe: plan.universe().hash(),
-            snapshot: plan.value_flow().root().artifact().key().clone(),
-            sink: sink_spec.key().clone(),
-            entry: point_locator(entry.point())?,
+        let key = TaintFindingKey::from_parts(
+            plan.universe().hash(),
+            plan.value_flow().root().artifact().key().clone(),
+            sink_spec.key().clone(),
+            point_locator(entry.point())?,
             entry_carrier,
-            entry_uncertain: entry_fact.is_uncertain(),
-            // A meeting fact is materialized on the edge leaving the sink
-            // point, so its reached point is an implementation detail rather
-            // than the semantic observation site.
-            meeting_site: sink_spec.key().site().clone(),
-            meeting_uncertain: fact.is_uncertain(),
-        };
+            entry_fact.is_uncertain(),
+            sink_spec.key().site().clone(),
+            fact.is_uncertain(),
+        );
         // A certain finding for this key whose evidence already names every
         // source of the plan with all of that source's classes and all of the
         // classes reached here, and which holds a path at least as strong, is
@@ -1347,11 +355,11 @@ fn collect_taint_findings_internal(
         // could name no new origin or class, and its paths are dominated. Keep
         // its receipt without walking a witness.
         if let Some(existing) = findings.iter_mut().find(|existing: &&mut TaintFinding| {
-            existing.key == key
-                && existing.origins.is_complete()
-                && !existing.origins.evidence().is_empty()
+            existing.key() == &key
+                && existing.origins().is_complete()
+                && !existing.origins().evidence().is_empty()
                 && plan.sources().iter().all(|source| {
-                    existing.origins.evidence().iter().any(|evidence| {
+                    existing.origins().evidence().iter().any(|evidence| {
                         evidence.origin() == source.origin()
                             && evidence.classes().intersection(source.classes())
                                 == *source.classes()
@@ -1359,14 +367,14 @@ fn collect_taint_findings_internal(
                     })
                 })
                 && existing
-                    .origins
+                    .origins()
                     .evidence()
                     .iter()
                     .all(TaintOriginFindingEvidence::has_certain_path)
-                && classes.intersection(&existing.classes) == classes
+                && classes.intersection(existing.classes()) == classes
                 && path_qualities.iter().all(|quality| {
                     existing
-                        .path_qualities
+                        .path_qualities()
                         .iter()
                         .any(|stronger| stronger.dominates(quality))
                 })
@@ -1377,7 +385,7 @@ fn collect_taint_findings_internal(
         if findings.len() == budget.limits.max_findings {
             if let Some(existing) = findings
                 .iter_mut()
-                .find(|finding: &&mut TaintFinding| finding.key == key)
+                .find(|finding: &&mut TaintFinding| finding.key() == &key)
             {
                 existing.merge_model_receipt(&model_receipt);
             } else {
@@ -1403,59 +411,53 @@ fn collect_taint_findings_internal(
                 .evidence()
                 .iter()
                 .all(|origin| origin.has_certain_path());
-        let finding = TaintFinding {
+        let finding = TaintFinding::from_parts(
             model_receipt,
             key,
             sink,
             classes,
             entry,
             path_qualities,
-            // A derived-complete run has discharged every unproven or partial
-            // edge it retained -- an abort-only exceptional return carries no
-            // value, and a fully modeled call's continuation is modeled -- so
-            // none of them can weaken this finding's proven path. Counting
-            // them raw left every Rust finding possible, because Rust lowers
-            // its implicit aborts as exactly such edges.
-            proven: !fact.is_uncertain()
+            !fact.is_uncertain()
                 && result.termination().is_fixed_point()
                 && (result.is_complete()
                     || (result.coverage().unproven_edges().is_empty()
                         && result.coverage().partial_edges().is_empty()))
                 && path_qualities.has_proven_path()
                 || certain_path,
-            complete: (result.is_complete() && path_qualities.has_complete_path()) || certain_path,
+            (result.is_complete() && path_qualities.has_complete_path()) || certain_path,
             origins,
-        };
+        );
         // Distinct summary entries can reach one sink with identical facts --
         // the resolved-call continuation edges (#1952) make that routine --
         // and an identical finding carries no additional information.
         if let Some(existing) = findings.iter_mut().find(|existing: &&mut TaintFinding| {
-            existing.key == finding.key
-                && existing.sink == finding.sink
-                && existing.classes == finding.classes
-                && existing.entry == finding.entry
-                && existing.path_qualities == finding.path_qualities
-                && existing.proven == finding.proven
-                && existing.complete == finding.complete
-                && existing.origins == finding.origins
+            existing.key() == finding.key()
+                && existing.sink() == finding.sink()
+                && existing.classes() == finding.classes()
+                && existing.entry() == finding.entry()
+                && existing.path_qualities() == finding.path_qualities()
+                && existing.is_proven() == finding.is_proven()
+                && existing.is_complete() == finding.is_complete()
+                && existing.origins() == finding.origins()
         }) {
-            existing.merge_model_receipt(&finding.model_receipt);
+            existing.merge_model_receipt(finding.model_receipt());
             continue;
         }
         findings.push(finding);
     }
-    findings.sort_by(|left, right| left.key.cmp(&right.key));
-    Ok(TaintFindingReport {
+    findings.sort_by(|left, right| left.key().cmp(right.key()));
+    Ok(TaintFindingReport::from_parts(
         result,
-        findings: findings.into_boxed_slice(),
-        collection_truncated: budget.truncated,
+        findings.into_boxed_slice(),
+        budget.truncated,
         omitted_findings_lower_bound,
-        retained_witnesses: budget.witnesses,
-        retained_witness_steps: budget.witness_steps,
-        witness_expansions: budget.witness_expansions,
-        retained_witness_bytes: budget.retained_witness_bytes,
-        attribution: budget.attribution.work().since(budget.attribution_start),
-    })
+        budget.witnesses,
+        budget.witness_steps,
+        budget.witness_expansions,
+        budget.retained_witness_bytes,
+        budget.attribution.work().since(budget.attribution_start),
+    ))
 }
 
 /// The most caller contexts one finding's origin reconstruction replays.
@@ -1656,7 +658,8 @@ fn reconstruct_origins(
     let mut pending_callers = Vec::<PendingCallerContext>::new();
     let mut candidate = TaintAttributionWork::default();
     let problem = super::TaintFlowProblem::new(plan)
-        .with_caller_conversions(result.fact_result().caller_conversions());
+        .with_caller_conversions(result.fact_result().caller_conversions())
+        .with_closed_call_eligible(result.fact_result().closed_call_eligible());
     for quality in point_value.path_qualities().iter() {
         // One reached fact is routinely derived along several paths, and two
         // paths can generate it from different sources, so the origin set is
@@ -1673,9 +676,7 @@ fn reconstruct_origins(
                 witness_truncation_cause = witness_truncation_cause
                     .or(Some(TaintWitnessTruncationCause::CollectionBudget));
                 budget.truncated = true;
-                budget.attribution.work.run_exhausted |= budget.attribution.work.steps
-                    == budget.attribution.limits.0
-                    || budget.attribution.work.expansions == budget.attribution.limits.1;
+                budget.attribution.note_run_exhausted_at_limit();
                 break;
             };
             let reconstructed = result.fact_result().witness_for_reached_derivation(
@@ -1778,9 +779,7 @@ fn reconstruct_origins(
                         witness_truncation_cause = witness_truncation_cause
                             .or(Some(TaintWitnessTruncationCause::CollectionBudget));
                         budget.truncated = true;
-                        budget.attribution.work.run_exhausted |= budget.attribution.work.steps
-                            == budget.attribution.limits.0
-                            || budget.attribution.work.expansions == budget.attribution.limits.1;
+                        budget.attribution.note_run_exhausted_at_limit();
                         break 'callers;
                     };
                     let reconstructed = result.fact_result().witness_for_incoming_call_derivation(
@@ -1863,7 +862,7 @@ fn reconstruct_origins(
         && (candidate.steps == witness_limits.max_steps()
             || candidate.expansions == witness_limits.max_expansions())
     {
-        budget.attribution.work.candidate_exhaustions += 1;
+        budget.attribution.record_candidate_exhaustion();
     }
     evidence.sort_by(|left, right| left.0.cmp(&right.0));
     let evidence = evidence
@@ -1925,30 +924,30 @@ fn reconstruct_origins(
                 budget.retained_witness_bytes =
                     budget.retained_witness_bytes.saturating_add(closure_bytes);
             }
-            TaintOriginFindingEvidence {
+            TaintOriginFindingEvidence::from_parts(
                 origin,
                 classes,
                 reached_classes,
-                witnesses: witnesses.into_boxed_slice(),
+                witnesses.into_boxed_slice(),
                 certain_path,
-                authored_arm_closures: closures.into_boxed_slice(),
-                frontier_source: None,
-            }
+                closures.into_boxed_slice(),
+                None,
+            )
         })
         .collect::<Vec<_>>()
         .into_boxed_slice();
-    Ok(TaintOriginStatus {
-        origins: origins.into_iter().collect::<Vec<_>>().into_boxed_slice(),
+    Ok(TaintOriginStatus::from_parts(
+        origins.into_iter().collect::<Vec<_>>().into_boxed_slice(),
         evidence,
         origin_truncated,
         witness_truncated,
         witness_truncation_cause,
         witness_unavailable,
-    })
+    ))
 }
 
 fn point_locator(
-    point: &crate::analyzer::semantic::ProgramPointHandle,
+    point: &brokk_bifrost_analysis::analyzer::semantic::ProgramPointHandle,
 ) -> Result<SemanticLocator, TaintFindingError> {
     let _row = point
         .procedure()
@@ -1959,39 +958,4 @@ fn point_locator(
         .locator()
         .cloned()
         .ok_or(TaintFindingError::InvalidResult)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TaintFindingError {
-    InvalidOriginLimit,
-    InvalidCollectionLimits,
-    PlanMismatch,
-    InvalidResult,
-    Witness(SummaryWitnessError),
-}
-
-impl fmt::Display for TaintFindingError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidOriginLimit => formatter.write_str("taint origin limit must be positive"),
-            Self::InvalidCollectionLimits => {
-                formatter.write_str("taint finding collection limits must be positive")
-            }
-            Self::PlanMismatch => formatter.write_str("taint result belongs to another plan"),
-            Self::InvalidResult => formatter.write_str("taint result does not match its plan"),
-            Self::Witness(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl Error for TaintFindingError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Witness(error) => Some(error),
-            Self::InvalidOriginLimit
-            | Self::InvalidCollectionLimits
-            | Self::PlanMismatch
-            | Self::InvalidResult => None,
-        }
-    }
 }

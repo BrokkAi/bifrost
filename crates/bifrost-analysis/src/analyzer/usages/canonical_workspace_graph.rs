@@ -1848,6 +1848,55 @@ pub struct NativeWorkspaceGraphBuilder {
     generation: u64,
 }
 
+/// The methods `target` overrides, nearest first, discovered through the
+/// language's exact upward override relation.
+///
+/// The walk is target-scoped: a caller that asks about one member pays for that
+/// member's ancestry, not for every declaration in the workspace. `failure`
+/// names the reason the relation stopped early; a caller that nominates reverse
+/// candidates must keep its answer incomplete instead of treating the partial
+/// chain as exhaustive. `nominate_overrides` (the dead-code proof's full walk)
+/// and Python's public reverse projection share this algorithm; only the
+/// relation itself is a language hook.
+pub fn target_override_chain(
+    analyzer: &dyn IAnalyzer,
+    provider: &dyn crate::analyzer::languages::NativeWorkspaceGraphProvider,
+    target: &CodeUnit,
+    cancellation: &CancellationToken,
+) -> crate::analyzer::languages::NativeOverrideChain {
+    use crate::analyzer::languages::NativeMethodOverride;
+    if let Some(chain) = provider.overridden_methods(analyzer, target, cancellation) {
+        return chain;
+    }
+    let mut chain = Vec::new();
+    let mut current = target.clone();
+    let mut visited = HashSet::default();
+    visited.insert(current.clone());
+    loop {
+        if cancellation.is_cancelled() {
+            return (
+                chain,
+                Some(("cancelled", "the override walk was cancelled".into())),
+            );
+        }
+        match provider.method_override(analyzer, &current, cancellation) {
+            NativeMethodOverride::NoOverride => return (chain, None),
+            NativeMethodOverride::Incomplete {
+                reason_kind,
+                reason,
+            } => return (chain, Some((reason_kind, reason))),
+            NativeMethodOverride::Overrides(base) => {
+                assert!(
+                    visited.insert(base.clone()),
+                    "upward override relation must be acyclic: {visited:?}"
+                );
+                chain.push(base.clone());
+                current = base;
+            }
+        }
+    }
+}
+
 impl NativeWorkspaceGraphBuilder {
     pub fn new(
         analyzer: &dyn IAnalyzer,
@@ -1957,7 +2006,6 @@ impl NativeWorkspaceGraphBuilder {
         provider: &dyn crate::analyzer::languages::NativeWorkspaceGraphProvider,
         cancellation: &CancellationToken,
     ) -> bool {
-        use crate::analyzer::languages::NativeMethodOverride;
         use brokk_bifrost_core::analyzer::model::DispatchExtensibility;
         let mut open_inbound = HashMap::<CodeUnit, Vec<usize>>::default();
         for (index, row) in self.rows.iter().enumerate() {
@@ -1977,43 +2025,32 @@ impl NativeWorkspaceGraphBuilder {
             if !method.is_function() {
                 continue;
             }
-            let mut current = method.clone();
-            let mut visited = HashSet::default();
-            visited.insert(current.clone());
-            loop {
-                if cancellation.is_cancelled() {
-                    return false;
-                }
-                match provider.method_override(analyzer, &current, cancellation) {
-                    NativeMethodOverride::NoOverride => break,
-                    NativeMethodOverride::Incomplete {
-                        reason_kind,
-                        reason,
-                    } => {
-                        failures.push(EdgeIncompleteReason::UsageAnalysisFailed {
-                            reason_kind: reason_kind.into(),
-                            reason: format!("{}: {reason}", method.fq_name()),
-                        });
-                        break;
-                    }
-                    NativeMethodOverride::Overrides(base) => {
-                        assert!(
-                            visited.insert(base.clone()),
-                            "upward override relation must be acyclic: {visited:?}"
+            let (chain, failure) = target_override_chain(analyzer, provider, method, cancellation);
+            if cancellation.is_cancelled() {
+                return false;
+            }
+            for base in chain {
+                for &index in open_inbound.get(&base).into_iter().flatten() {
+                    let mut row = self.rows[index].clone();
+                    row.target = method.clone();
+                    row.proof = UsageProof::Unproven;
+                    row.ambiguous_candidate = false;
+                    row.usage_kind = UsageHitKind::Reference;
+                    row.owner_relation =
+                        crate::analyzer::structural::reference_edges::classify_owner_relation(
+                            analyzer,
+                            row.site.enclosing.as_ref(),
+                            method,
                         );
-                        for &index in open_inbound.get(&base).into_iter().flatten() {
-                            let mut row = self.rows[index].clone();
-                            row.target = method.clone();
-                            row.proof = UsageProof::Unproven;
-                            row.ambiguous_candidate = false;
-                            row.usage_kind = UsageHitKind::Reference;
-                            row.owner_relation = crate::analyzer::structural::reference_edges::classify_owner_relation(analyzer, row.site.enclosing.as_ref(), method);
-                            row.dispatch_extensibility = None;
-                            nominations.push(row);
-                        }
-                        current = base;
-                    }
+                    row.dispatch_extensibility = None;
+                    nominations.push(row);
                 }
+            }
+            if let Some((reason_kind, reason)) = failure {
+                failures.push(EdgeIncompleteReason::UsageAnalysisFailed {
+                    reason_kind: reason_kind.into(),
+                    reason: format!("{}: {reason}", method.fq_name()),
+                });
             }
         }
         self.rows.extend(nominations);
@@ -2028,12 +2065,9 @@ impl NativeWorkspaceGraphBuilder {
         true
     }
 
-    pub fn finish(
+    pub fn finish<'input>(
         self,
-        operation: &mut crate::analyzer::store::resolution_operation::SelectedResolutionOperation<
-            '_,
-            '_,
-        >,
+        operation: &mut (impl crate::analyzer::operation::SelectedOperation<'input> + ?Sized),
         mut summary: crate::analyzer::resolution::FactResolutionBatchSummary,
         skipped: GraphSkippedCallers,
         mut admitted_callers: HashSet<ProjectFile>,
@@ -2065,7 +2099,12 @@ impl NativeWorkspaceGraphBuilder {
         let completion = summary
             .completion()
             .combine(summary.reference_enumeration_completion());
-        summary = match operation.finish_native(summary, &completion, cancellation)? {
+        summary = match crate::analyzer::operation::SelectedOperationExt::finish_native(
+            operation,
+            summary,
+            &completion,
+            cancellation,
+        )? {
             SelectedResolutionOperationOutcome::Native(summary) => summary,
             SelectedResolutionOperationOutcome::Cancelled(_) => {
                 return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled);

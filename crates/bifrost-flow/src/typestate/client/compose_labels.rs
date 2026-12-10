@@ -6,6 +6,7 @@ use crate::taint::compose::{ComposeLabels, HopQuality, ObjectAnchor, ObjectReach
 use crate::typestate::call_map::SubjectUnprovenPort;
 use crate::value_flow::DurableCallSiteKey;
 use crate::value_flow::DurableProcedureKey;
+pub use brokk_bifrost_flow_api::typestate::fact::FirstUnprovenRelationKind;
 
 /// The first subject-bound unresolved relation retained by one path.
 /// A Guard belongs to the alias arm and retains that arm's continuation;
@@ -243,14 +244,6 @@ pub enum FirstUnprovenEvent {
 type FirstUnprovenPairs = Vec<(TypestateFact, FirstUnprovenEvent)>;
 type GroupedFirstUnproven = Vec<(TypestateFact, Box<[FirstUnprovenEvent]>)>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FirstUnprovenRelationKind {
-    Handoff,
-    UnresolvedCall,
-    UnprovenConversion,
-    Guard,
-}
-
 impl FirstUnprovenRelation {
     pub fn kind(&self) -> FirstUnprovenRelationKind {
         match self {
@@ -368,15 +361,7 @@ pub fn fold_object_reach(
     observations
 }
 
-#[derive(Debug, Clone)]
-pub struct TypestateObjectJudgment {
-    pub binding: TypestateTerminalBindingId,
-    pub root: ObjectAnchor,
-    pub reached: TypestateComposeFact,
-    pub quality: HopQuality,
-    pub complete: bool,
-    pub closed: bool,
-}
+pub use brokk_bifrost_flow_lib::engine::TypestateObjectJudgment;
 
 /// Judge the whole alternative set of every demanded object terminal. A
 /// uncertain hop, abstention, or incomplete search cannot prove closure.
@@ -450,87 +435,7 @@ pub fn judge_object_roots(
         .collect()
 }
 
-/// Alternatives at one port. Every alternative keeps its own uncertainty and
-/// abstention, so an incomplete branch cannot certify a clean path.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TypestateComposeFact(Box<[TypestateFact]>);
-
-impl TypestateComposeFact {
-    pub fn formal_entry(
-        bindings: &TypestateBindingPlan,
-        subject: TypestateSubjectId,
-        initial_state: ProtocolStateId,
-    ) -> Self {
-        Self::new([TypestateFact::summary_state(
-            bindings.hash(),
-            subject,
-            initial_state,
-            TypestateUncertaintySet(0),
-            false,
-        )])
-    }
-
-    pub fn from_initial_seed(
-        bindings: &TypestateBindingPlan,
-        seed: &BoundTypestateInitialSeed,
-    ) -> Self {
-        let fact = TypestateFact::summary_state(
-            bindings.hash(),
-            seed.subject(),
-            seed.state(),
-            TypestateUncertaintySet(0),
-            false,
-        );
-        Self::new([if seed.quality().is_definitive() {
-            fact
-        } else {
-            mark_incomplete(fact, TypestateUncertainty::IncompleteAnalysis)
-        }])
-    }
-
-    pub fn new(facts: impl IntoIterator<Item = TypestateFact>) -> Self {
-        let mut facts: Vec<_> = facts.into_iter().collect();
-        facts.sort_unstable();
-        facts.dedup();
-        Self(facts.into())
-    }
-
-    pub fn alternatives(&self) -> &[TypestateFact] {
-        &self.0
-    }
-
-    /// A negative lifecycle proof needs every live alternative closed and
-    /// every traversed hop and search inventory complete. Observation facts
-    /// remain evidence, but a violation or uncertain observation vetoes it.
-    pub fn proves_closed(
-        &self,
-        expected_states: &[ProtocolStateId],
-        quality: crate::taint::compose::HopQuality,
-        search_complete: bool,
-    ) -> bool {
-        if !search_complete || !quality.is_certain() || self.0.is_empty() {
-            return false;
-        }
-        let mut saw_state = false;
-        for fact in &self.0 {
-            if !fact.uncertainty().is_empty() || fact.abstained() {
-                return false;
-            }
-            match fact.0 {
-                TypestateFactKind::State { state, .. }
-                | TypestateFactKind::Terminal { state, .. } => {
-                    saw_state = true;
-                    if expected_states.binary_search(&state).is_err() {
-                        return false;
-                    }
-                }
-                TypestateFactKind::Violation { .. } | TypestateFactKind::Zero => return false,
-                TypestateFactKind::NonViolation { .. } => {}
-            }
-        }
-        saw_state
-    }
-}
+pub use brokk_bifrost_flow_lib::engine::TypestateComposeFact;
 
 /// One primitive transition of a query-local path relation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1090,65 +995,7 @@ impl ComposeLabels for TypestateComposeLabels<'_> {
     }
 }
 
-fn mark_incomplete(fact: TypestateFact, cause: TypestateUncertainty) -> TypestateFact {
-    match fact.0 {
-        TypestateFactKind::Zero => fact,
-        TypestateFactKind::State {
-            plan,
-            subject,
-            state,
-            uncertainty,
-            abstained,
-        } => TypestateFact(TypestateFactKind::State {
-            plan,
-            subject,
-            state,
-            uncertainty: uncertainty.with(cause),
-            abstained,
-        }),
-        TypestateFactKind::Violation {
-            plan,
-            subject,
-            violation,
-            uncertainty,
-            abstained,
-        } => TypestateFact(TypestateFactKind::Violation {
-            plan,
-            subject,
-            violation,
-            uncertainty: uncertainty.with(cause),
-            abstained,
-        }),
-        TypestateFactKind::NonViolation {
-            plan,
-            subject,
-            event_binding,
-            uncertainty,
-            abstained,
-        } => TypestateFact(TypestateFactKind::NonViolation {
-            plan,
-            subject,
-            event_binding,
-            uncertainty: uncertainty.with(cause),
-            abstained,
-        }),
-        TypestateFactKind::Terminal {
-            plan,
-            subject,
-            terminal_binding,
-            state,
-            uncertainty,
-            abstained,
-        } => TypestateFact(TypestateFactKind::Terminal {
-            plan,
-            subject,
-            terminal_binding,
-            state,
-            uncertainty: uncertainty.with(cause),
-            abstained,
-        }),
-    }
-}
+use brokk_bifrost_flow_lib::engine::mark_incomplete;
 
 fn map_subject(fact: TypestateFact, subject: TypestateSubjectId) -> TypestateFact {
     match fact.0 {
@@ -1244,11 +1091,7 @@ pub(super) fn apply_bound_event(
                 TypestateFact(TypestateFactKind::Violation {
                     plan,
                     subject,
-                    violation: TypestateViolation {
-                        event_binding: binding.id(),
-                        from: state,
-                        to: transition.to(),
-                    },
+                    violation: TypestateViolation::new(binding.id(), state, transition.to()),
                     uncertainty,
                     abstained,
                 }),

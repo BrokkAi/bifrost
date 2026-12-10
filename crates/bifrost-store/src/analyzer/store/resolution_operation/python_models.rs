@@ -38,7 +38,9 @@ pub(in crate::analyzer::store) fn declaration(
     }
     match answer.map_err(|error| StoreError::new(format!("model declarations: {error:?}")))? {
         Some(ModelOwnerAnswer::Declared(declaration)) => Ok(Some(declaration)),
-        Some(ModelOwnerAnswer::UnresolvedForward { .. }) | None => Ok(None),
+        Some(ModelOwnerAnswer::UnresolvedForward { .. } | ModelOwnerAnswer::Conflict(_)) | None => {
+            Ok(None)
+        }
     }
 }
 pub(in crate::analyzer::store) fn type_owner(
@@ -113,7 +115,9 @@ pub(in crate::analyzer::store) fn agreed_class_owner(
                     return Ok(None);
                 };
                 let owner = owner.declaration;
-                if owner.kind != SemanticModelSymbolKind::Class || owner.provenance.ambiguous {
+                if owner.kind != SemanticModelSymbolKind::Class
+                    || owner.composed_identity().ambiguous
+                {
                     return Ok(None);
                 }
                 match &chosen {
@@ -153,7 +157,7 @@ impl super::SelectedResolutionOperation<'_, '_> {
         let owner = type_owner(&*authority, &active, &ty, cancellation)?;
         Ok(owner.filter(|owner| {
             owner.qualified_name == fqn
-                && !owner.provenance.ambiguous
+                && !owner.composed_identity().ambiguous
                 && owner.provenance.completeness
                     == crate::analyzer::semantic_model::SemanticModelCompleteness::Complete
         }))
@@ -187,7 +191,7 @@ impl super::SelectedResolutionOperation<'_, '_> {
             .map(|owner| owner.declaration)
             .filter(|owner| {
                 owner.kind == SemanticModelSymbolKind::Class
-                    && !owner.provenance.ambiguous
+                    && !owner.composed_identity().ambiguous
                     && owner.provenance.completeness
                         == crate::analyzer::semantic_model::SemanticModelCompleteness::Complete
             }))
@@ -269,6 +273,7 @@ impl super::python_demand::PythonRules<'_, '_, '_> {
         token: SemanticId,
         lookup: &ResolutionLookupSemanticRecipe,
         fragment: BindingFragmentId,
+        completion: &ResolutionCompletion,
     ) -> SelectedMemberTarget {
         let mut hash = CanonicalHasher::new(b"python-model-definition-node:v1");
         let model = self
@@ -288,7 +293,7 @@ impl super::python_demand::PythonRules<'_, '_, '_> {
             token,
             definition,
             lookup: lookup.clone(),
-            completion: ResolutionCompletion::Complete,
+            completion: completion.clone(),
         }
     }
     pub(super) fn model_construction(
@@ -301,6 +306,8 @@ impl super::python_demand::PythonRules<'_, '_, '_> {
         if owner.declaration.kind != SemanticModelSymbolKind::Class {
             return Ok(None);
         }
+        // Keep ambiguous allocator rows as evidence: they are not absence.
+        // The callable-result authority refuses them, leaving construction open.
         let allocators = owner
             .members
             .iter()
@@ -356,7 +363,7 @@ impl super::python_demand::PythonRules<'_, '_, '_> {
                 super::python_demand::model_open(
                     self,
                     token,
-                    "python_model_allocator_result_unknown",
+                    brokk_bifrost_store_api::resolution::FrozenLabel::PythonModelAllocatorResultUnknown,
                 )
             },
         }))
@@ -369,6 +376,9 @@ pub(super) struct ModelMemberRow {
     pub owner: SemanticId,
     pub receiver: ResolutionSlotValue,
     pub provider: crate::analyzer::resolution::HierarchyProviderKey,
+    /// The inventory completion this row was read under. A mixed exact and
+    /// ambiguous spelling keeps the rows but never their exactness.
+    pub completion: ResolutionCompletion,
 }
 impl super::python_demand::PythonRules<'_, '_, '_> {
     pub(super) fn own_model_dictionaries(
@@ -409,18 +419,38 @@ pub(super) fn member_rows(
     let Some(owner) = context.rules.model_declaration(token)? else {
         return Ok(None);
     };
-    let members = owner
+    let matching = owner
         .members
         .into_iter()
         .filter(|member| member.declaration.name == route.lookup.spelling())
         .collect::<Vec<_>>();
-    let known = !members.is_empty()
-        || owner.declaration.provenance.completeness
-            == crate::analyzer::semantic_model::SemanticModelCompleteness::Complete;
+    // Reach every composed member through its one identity accessor. An
+    // ambiguous member can never become an exact target, and it cannot be
+    // counted as a known absence either.
+    let has_ambiguous = matching
+        .iter()
+        .any(|member| member.declaration.composed_identity().ambiguous);
+    // Keep the clean declarations as possible bindings. An ambiguous sibling
+    // opens the spelling even when a clean candidate or complete inventory
+    // exists; only an unambiguous complete inventory can prove absence.
+    let members = matching
+        .into_iter()
+        .filter(|member| !member.declaration.composed_identity().ambiguous)
+        .collect::<Vec<_>>();
+    let known = !has_ambiguous
+        && (!members.is_empty()
+            || matches!(
+                owner.inventory,
+                crate::analyzer::semantic_model::ModelInventoryState::Complete
+            ));
     let completion = if known {
         ResolutionCompletion::Complete
     } else {
-        super::python_demand::model_open(context.rules, token, "python_model_member_inventory_open")
+        super::python_demand::model_open(
+            context.rules,
+            token,
+            brokk_bifrost_store_api::resolution::FrozenLabel::PythonModelMemberInventoryOpen,
+        )
     };
     let provider = HierarchyProviderKey::source(
         token,
@@ -449,6 +479,7 @@ pub(super) fn member_rows(
                     owner: token,
                     receiver,
                     provider: provider.clone(),
+                    completion: completion.clone(),
                 },
             )));
         }
@@ -486,13 +517,13 @@ pub(super) fn classify(
         MemberBinding::Unchanged
     };
     let completion = if matches!(binding, MemberBinding::Unknown) {
-        super::python_demand::model_open(
+        row.completion.combine(&super::python_demand::model_open(
             context.rules,
             token,
-            "python_model_descriptor_role_unknown",
-        )
+            brokk_bifrost_store_api::resolution::FrozenLabel::PythonModelDescriptorRoleUnknown,
+        ))
     } else {
-        ResolutionCompletion::Complete
+        row.completion.clone()
     };
     let key = if access.selection.own_dictionary {
         AccessKey::Fixed(0)

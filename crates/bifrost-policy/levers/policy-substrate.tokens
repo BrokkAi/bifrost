@@ -214,6 +214,7 @@
 13215-endpoint-role-unresolved
 13310-cq11-array-copy-elements
 13312-inferred-integer-literal-facts
+12985-per-write-cleanup-relevance
 10572-java-model-final-bound-unknown
 # Certified activation replaces provisional JVM inventory under the same identity.
 12744-explicit-scan-limits
@@ -314,6 +315,8 @@
 13639-call-observation-boundaries
 # java/non-final-immutable-field now checks writes from other files (++/-- and assignments) through budgeted usage facets before reporting a non-private field, so findings change for unchanged source.
 14640-java-cross-file-field-writes
+# An ordinary query carries the selected owner Read into its Python delegate. Native model answers can replace provider-open evidence for unchanged inputs.
+14377-selected-model-reads
 # Rust use-import bindings now honor the imported namespace; RQL branch and assignment relations consume raw point answers whose recorded reads are only index probes, so reused units would not miss.
 14873-import-binding-namespace
 # Rust declarations in include!() and #[path] files take their placed module path; native point probes record only name-index reads whose rows keep the old spelling, so a reused unit holding the projected callee name or ID would not miss without this token.
@@ -393,6 +396,8 @@
 10213-compose-admitted-pattern-delta
 # Rust A3 member-selection shortcut drops spurious unresolved-trait-impl sub-entries when overlay has zero candidates and A1 removes redundant external-call probe leak (#13024 PR 1a).
 13024-pr1a-member-selection-shortcut
+# Carry consulted or competing Rust import gaps into dispatch completeness (#14999).
+14999-rust-consulted-import-gap-dispatch
 # Pointer-safety closures select the Rust ownership procedure interpretation consistently across roots, callees, lexical children, and recursive self-calls (#15452).
 15452-pointer-closure-ownership-selection
 # Owned-carrier storage_exclusivity hooks, generic tuple-pattern substitution, destructured call-conversion typing, and authoritative scoped drop-review provenance (#12805 PR 1).
@@ -404,6 +409,12 @@
 15447-glob-boundary-import-names
 # Multi-hop unavailable foreign Rust globs preserve explicit per-name shadowing and damaged access_domain preserves intact witness namespace (#15292).
 15292-conditional-binding-followups
+15352-rust-unseeded-root-binder-cfg
+13019-3e-tuple-struct-patterns
+15622-python-member-target-dedup
+# Declaration-level Python rule rows (documentation, useless_class, overly_complex_delete, iterator_return_protocol) anchor on the declaration name, or the first line of a module, instead of the whole declaration (#15627).
+15627-python-declaration-header-anchor
+14869-owning-checkout-reads
 13019-3b-match-call-arg
 # call-sites-from and call-sites-to now share canonical site identity and merge producer-specific evidence commutatively, so union/intersect/except over call_site and call-input rows match the same call across directions (#15124).
 15124-call-site-value-site-identity
@@ -411,6 +422,10 @@
 15551-block-local-extern-shadowing
 # Go workspace_facts provider reads are held to checkout, GOROOT/src and GOMODCACHE capabilities: a repository-selected local replace outside the checkout is refused, never certified, and replayed provider names are reauthorized (#15530).
 15530-contained-go-provider-reads
+14696-busy-delegate-publication
+15539-rust-reverse-exports-summary-id
+# Owned-carrier guard binding proof, single-hop certified view universal use audit, and canonical Rust observed_value_type (#12805 PR 2).
+12805-pr2-owned-carrier-guard-proof
 # Unbound Rust callable receivers on external unindexed crate types stay excluded and incomplete rather than matching local methods by name (#15441).
 15441-rust-callers-external-receiver
 # Unseeded Rust path heads bound by an ancestor glob import, bare roots declared locally in their own namespace, and heads naming a dependency of another Cargo target kind of the same package answer complete instead of an external open boundary for unchanged inputs (#15518).
@@ -420,3 +435,650 @@
 15458-rust-closure-fn-once-field-borrow
 15455-own-trait-endpoint-tie-break
 14549-unavailable-taint-identity-not-run
+# Selected Rust macro answers change for a module file's root #![macro_use], which policy units consume for unchanged source (#15837).
+15837-rust-inner-macro-use
+15863-rust-macro-generated-macro-rules
+13869-approx-std-absence
+15808-selector-refusal-candidate-scoping
+15786-blocklocal-cfg-unknown-imports
+15732-guarded-paths-feasibility
+15732-guarded-paths-pruning-hammocks
+15732-guarded-paths-hammock-calls
+15732-guarded-paths-b2-admission
+# Python absent-member and declaration-model gates read the whole stub-produced standard-library surface, not any complete pack (#15239).
+15239-python-declaration-surface
+# Rust completion-reason identities hash blob content coordinates, not store-local blobs.id values, and rendered evidence arrays are ordered by content (#15816).
+15816-rust-reason-content-identities
+15936-rust-dispatch-failure-isolation
+15591-verified-unwrap-receiver
+13204-detail-only-baselines
+15581-rust-runtime-value-field-self
+12255-uses-own-lexical-bindings
+16000-guarded-paths-divergence
+16000-guarded-paths-never-returning-calls
+15657-rust-same-path-container-duplicate
+15679-rust-block-local-glob-head
+15819-byte-budget-semantic-and-rql-limit
+15951-decorator-procedure-entry
+13299-glob-absence-soundness
+# Live indexed std/core/alloc dependencies close instead of staying OpenBoundary(external_declared_unindexed), changing Rust completeness answers consumed by policy units for unchanged inputs (#15419).
+15419-indexed-sysroot-dep-binding
+15167-rust-inactive-module-cfg-callers
+
+# Unified generated-state source admission (#15649).
+15649-analyzer-owned-paths
+# A Rust file that another detached root places is no longer its own detached crate, so retained Rust completeness and policy answers over manifestless files change (#11073).
+11073-detached-roots-absorb-placed-modules
+14077-unread-item-macro-region-coverage
+16103-std-variant-proof
+16007-include-ancestry-identity
+# File-scoped selector rejection and resolved-call argument admission (#15246).
+15246-option3-resolved-call-argument
+# A guarded candidate child now shares its root's base allocation, so semantic leases that were refused under the 256 MiB retained-bytes cap can be admitted, changing partial policy answers for unchanged inputs (#15820).
+15820-shared-candidate-base
+# Positive AtMost bounds retain whole-workspace absence coverage (#15246).
+15246-option3-decline-atmost
+# Value-flow snapshots now accept a container relation reached through a store redirect, so Python taint that failed with InternalInvariant completes (#15950).
+15950-store-redirect-container-validation
+# Attribute refused Go predeclared-type sibling reads to their language family.
+16040-go-predeclared-gap-attribution
+# PR 1 (#15246): bounded-reachability recovered inventory reads canonical store publications, not the posting index
+15246-store-recovered-inventory
+15655-rust-macro-inventory-empty-name-key
+# Branch and condition identity compares the Python and Scala literal text that sits between grammar children, so escape sequences no longer make different strings compare equal (#16203).
+16203-branch-relations-literal-text-gaps
+# guarded-paths classifies every standard macro by one table: print and vec![x; n] are labelled conditional raises, unmodeled std macros are omitted expansions (#16300).
+16300-guarded-paths-std-macro-effects
+16292-guarded-paths-held-arms
+16289-calibrated-retained-weights
+16074-per-site-resolution-budget
+16166-loop-dominance-requested-axes
+# #16168: selected bounded reachability seeds every outside seed leaf (or declines), so its completion and diagnostics equal the whole run's
+16168-bounded-reachability-macro-predicate
+16160-zero-subject-typestate-skips-events
+16202-branch-relation-intervening-arms
+15461-rust-level-one-proof-memo-keys
+16490-python-agreed-class-reconciliation
+16383-rust-macro-import-module-scope
+16206-callbinding-per-entry-receipts
+16577-glob-macro-frontier-census
+16311-trait-impl-member-applicability
+16371-unproven-hint-dispatch
+13472-p4c-std-macro-literal-leaf
+16297-autoref-reference-rule-rivals
+15732-guard-identity-std-routes
+16497-rust-glob-head-pack-extern
+16349-rust-cfg-unknown-include
+16432-statement-reachability-finding-anchor
+16329-alias-head-definition-acyclic
+16460-renamed-std-dependency-guard
+16226-rust-macro-operand-branch-relations
+16317-file-segment-name-from-placement
+16409-guarded-paths-value-hammock-alternatives
+15855-rust-placed-mod-boundary-discharge
+16290-field-access-diagnostic-source-order
+# A seeded single-pass Rust crate no longer loses external_declared_unindexed open-boundary rows (named import settled before an open glob), so those rows change for unchanged inputs (#16264)
+16264-import-complete-under-speculative-seeds
+15892-rust-external-entitlements
+16016-request-indexed-definition-slots
+16307-go-method-expression-qualified-type
+16276-python-module-dict-escape
+16226-literal-no-str-value
+14438-certified-standard-roots
+16578-s2-trait-default-self
+# #16663: a binding from an enclosing scope keeps an inner generated-item gap open.
+16663-rust-generated-item-scope-shadow
+16288-go-panic-shadow-fail-closed
+16761-rust-unit-key-identity
+16682-rust-scoped-pattern-path-not-binder
+16578-s1-tuple-struct-return
+16647-python-reverse-override-nomination
+16578-s3-generic-impl-self
+16578-s4-iter-closure-elements
+# A named Rust import whose head a cfg-unknown binding may shadow no longer resolves through a glob, so policy units and evaluation rows over unchanged inputs change (#16710).
+16710-named-import-cfg-shadow
+16561-python-model-locator-hierarchy
+16598-listing-membership-read
+16704-guarded-paths-families-budget
+16733-shared-arc-identity-weights
+16582-resident-owns-published-artifacts
+# Guarded-path loop history closes only when the region cannot carry a reported prior, value or held fact (#16593).
+16593-loop-irrelevance
+
+# Guarded paths resume an exception in its single handler when the language proves the handler catches every exception (#16521).
+16521-catch-all-handler-exhaustiveness
+16741-rust-extern-root-glob-rebind
+16816-config-absence-code-completion
+16903-shared-reference-trait-declared-member
+# #16000: guarded paths follows a never-return call through a re-export alias
+16000-never-return-reexport-alias
+16582-callbindings-skip-over-budget-file
+16821-guard-identity-field-receivers
+16984-scoped-metadata-authority-receipts
+6522-gap-receipt-anchor-domain
+6522-gap-receipt-producer-attribution
+16944-taint-disconnected-fallback-per-region
+16942-go-nested-call-arity
+16893-field-refusal-cause
+15952-rql-mixed-file-selector-rejection-sites
+15952-policy-regional-refusal-intersection
+17011-java-external-overload-identity
+17011-java-hidden-ancestor-and-accounting
+17001-cargo-explicit-package-extern-name
+16994-constructor-summary-object-taint
+# 17028: historical Go source-inventory membership changes policy completeness.
+17028-historical-go-source-fallback
+17025-infeasible-cfg-edge-propagation
+17095-rust-cargo-workspace-escape
+17042-go-historical-subset-nearer-gomod
+16995-exact-constructed-receiver-override-discharge
+14996-call-site-callee-projection
+16732-statement-reachability-kind-domain
+16204-relational-owner-coverage
+16205-shared-seed-union-scan-admission
+17136-local-value-origins-ambient-execution-dependent
+17094-rust-workspace-dependencies-validation
+17115-php-local-value-def-use
+17111-php-indirect-assignment-targets
+17160-policy-gap-sites
+13921-enclosing-decl-located-rows
+17165-kotlin-overload-applicability
+17208-java-call-control-syntax-claims
+13956-reverse-call-source-refusal-gap
+13611-detached-task-transfers-open-models
+# Persist typed site values for expression sites, call arguments, and call bindings.
+13942-pr2-value-join-keys
+17169-listing-omission-source-gap
+# Rust field-receiver dispatch answers change for unchanged source; policy units and evaluation rows built over the old open dispatch are retired (#13753).
+13753-rust-field-receiver-generics
+# 17208: typestate findings become definite when no uncertainty reason remains.
+17208-typestate-definite-certainty
+14395-typestate-selector-content-gaps
+# #17243: dispatch materializes an adapter-proven local target written in place (IIFE), so dispatch answers change for unchanged source.
+17243-js-ts-iife-dispatch
+17223-js-external-callback-entry
+13919-where-literal-directory-prefix
+10989-sequence-collection-cells
+# Java call results stored into reference targets defer their callee declared-return conversion to a query-time proof, changing policy-visible completeness.
+14261-java-callee-return-types
+16963-fresh-container-element-reads
+# A binding enters its callee only from an entered call, so a body behind an uninvoked closure no longer counts as covered (#17251).
+17251-binding-entry-closure
+16834-rust-generated-binder-positive-proof
+16437-dedup-rust-consulted-import-gap
+# A finding whose flow-removing selector query was incomplete, or whose crossing conditional sanitizer proof is unproven, is possible rather than definite (#17330).
+17330-taint-kill-selector-certainty
+# Go model-scope pin conflicts now report the shared native_stale kind; policy products that retained the old Go-only kind are retired (#16295).
+16295-go-pin-failure-native-stale
+17416-jdk-release-identity
+17464-pr-a-missing-return-port-fail-closed
+# An except whose exclusion is proven file-local keeps its file-attributed gap receipt and diagnostic paths instead of reporting run scope (#17217).
+17217-rql-except-file-attribution
+
+# #16884: compatible model families bind only consensus parameter names
+16884-rql-compatible-layout-param-names
+9217-kotlin-native-hierarchy
+16564-python-overload-slot-family
+# Python interface and stub definition flags change unused-parameter policy results (#17435).
+17435-python-unused-parameter-overload-stubs
+12614-python-parent-mutations
+# Model-read and policy-unit digests distinguish active models without an overlay (#16852).
+16852-policy-unit-reuse-model-overlay-digest
+17563-exact-class-executed-member
+# Same-ID authored model owners join in every language, changing policy unit answers (#16723).
+16723-universal-same-id-model-reconciliation
+# Shared artifact-base residency is counted once, so stored replay retained/peak censuses change (#16193).
+16193-shared-artifact-base-residency
+16153-rust-std-variant-prover
+# Composite descendant receipts now certify the whole workspace (#16531).
+16531-composite-descendants-digest
+
+# Fence retained policy results from ambient inert-Drop proof authority (#17593).
+17593-inert-drop-memo-authority
+16882-python-decorated-ancestry
+17489-aggregate-copy-container-collapse
+# #17476: empty endpoint roles with selector gaps are inconclusive, not failed.
+17476-empty-role-gaps-inconclusive
+17447-assertion-finding-anchor
+
+# Capture carried verdicts in query read receipts (#16912).
+16912-capture-verdict-observer
+17684-self-recursion-bound
+
+# Retained read-set budget work is charged by key count, not hash-order-dependent sort comparisons; replayed budgets and boundary completion can change (#17606).
+17606-deterministic-read-set-charge
+17483-java-call-typing-overload-depth
+# #8380: member-gap admission discharges every proved gap and hierarchy transfer discharges ReceiverSubclassObligation, so some answers close for unchanged inputs.
+8380-canonical-completion-reasons
+13914-assignment-relation-name
+17633-heap-callresult-return-gap
+12579-go-local-receiver-overlay-store-errors
+17685-python-module-qualifier-dispatch
+# #16385: guarded-paths dedup merges every procedure's exhausted roots and origins.
+16385-guarded-paths-merge-exhausted-roots
+# #8716: Kotlin semantic diagnostics look up a type reference's lexical owner by its own 1-based line.
+8716-kotlin-diagnostic-owner-lines
+17640-bound-callable-escape
+
+17296-gap-sites-enclosing-callable
+17678-nilness-path-certainty
+
+# C# scope reads emit every undecided file, including in retained units (#16461).
+16461-csharp-scope-unseen-branches
+17683-python-script-module-scope
+17454-agreeing-collection-flow-contracts
+17681-failure-handler-selection-else
+# A package-private JVM value the caller cannot access no longer blocks a Kotlin property read or Scala parameterless selection from becoming a call, so those public call targets and policy answers change for unchanged bytes (#17579).
+17579-inaccessible-jvm-value-rivals
+
+# Procedure-selection budget diagnostics now carry the exhausted semantic dimension and charge (#16193).
+16193-procedure-selection-budget-diagnostic
+17751-rust-exact-external-callee-ordinary-calls
+
+# #17862: resolver-proven workspace re-exports change policy call answers.
+17862-workspace-external-reexport
+17924-lazy-branch-reference-resolution
+13148-p5-family-retention
+17266-rql-enclosing-decl-tie-aware
+
+# Prune unrelated Python lifecycle work for call-context demand and emit the context fallback independently (#17699).
+17699-python-call-relations-fact-kind-demand
+17750-config-unresolved-interpolation
+
+# Report conflicting cross-pack type declaration IDs on unresolved values.
+17740-pack-type-id-conflict-diagnostic
+17946-go-value-reference-occurrences
+# #17247: taint and typestate diagnostics label anonymous procedures by kind and position.
+17247-anonymous-procedure-display-name
+17731-field-of-argument-sink
+17902-modeled-external-occurrence-target
+17935-registry-missing-manifest-complete
+7415-catalog-deref-open-inventory
+17734-jsts-directives
+17730-ts-resolved-value-model-field
+17936-route-gap-attribution
+
+# Typed boolean and null site values change selector answers for unchanged facts (#17743).
+17743-typed-bool-null-site-value
+# E1a admits pipeline scratch before growth; older stored unit byte peaks are incomplete.
+9440-e1a-pipeline-scratch-byte-peaks
+17743-sibling-argument-filter
+17935-target-env-cfg-atom
+17939-unavailable-dispatch-operational
+# Endpoint discovery follows installed call models and refreshed source observations (#17325, #17327).
+17325-17327-value-flow-endpoint-entry
+# Fence open Rust selected operations from inert-Drop reuse (#17593).
+17593-open-selected-operation-fence
+17697-branch-relation-run-start-ordinal
+
+# A diagnostic whose fallback context exceeds 768 bytes now keeps a bounded prefix plus the context length and digest instead of one anonymous marker, and the C# unseen-branch gap context names its file, so policy diagnostics for unchanged bytes change (#17777).
+17777-bounded-diagnostic-context-identity
+# #17389: scoped --sources subsets no longer report gaps for deliberately unselected files; scoped completeness can change.
+17389-scoped-subset-omissions
+12390-external-prelude-boundary-completion
+
+17762-python-external-member-replacement
+17680-rql-enclosing-for-name-tie-aware
+17764-provider-qualified-collection-deferred-yields
+17663-lazy-scalar-projection
+
+# Language-specific RQL steps narrow input seeds, removing non-target incompleteness, truncation and StepProducedNoRows advisories.
+17663-intrinsic-language-pushdown
+# Branch contradiction answers now read conditional-expression tests through language adapters (#7581).
+7581-conditional-expression-contradictions
+# Scalar guard arms no longer leave an input unconstrained; pure truth tests state truthiness (#17912).
+17912-scalar-truthiness-contradiction
+# #9440 Slice B: row-sort scratch reservations can raise the persisted peak_tracked_bytes that policy unit replay admits.
+9440-slice-b-row-sort-scratch-peak
+# #11377: Rust region_first follows structural statement succession through unreachable code.
+11377-region-first-statement-succession
+# #17747: PHP Composer project ownership and per-provider topology support.
+17747-php-composer-topology
+# #17971: reverse usage scans report unread or unparsed candidates as incomplete; retire success answers admitted under the old skip.
+17971-usage-scanner-source-omissions
+17487-17198-rust-native-sysroot-provenance
+# #11608: composition writeback and declined sanitizer certainty fail closed.
+11608-composition-honesty
+18221-java-type-tier-order
+18173-python-call-relations-diagnostics
+17955-cargo-resolver-v1-features
+18128-java-grouped-overload-usages
+9440-e1b-group-filter-unit-merge-peaks
+18320-sealed-family-completeness
+# #18342: composition reports implicit-receiver caller locations as incomplete instead of panicking.
+18342-composition-implicit-receiver
+# #18413: only certain-reachable cleanup proofs contribute to statement assessments.
+18413-lazy-certain-cleanup-proofs
+18162-kotlin-csharp-cpp-grouped-overloads
+# Go keyed composite literal member-target answers change on unchanged inputs.
+17749-go-keyed-member-targets
+# #17742: Ruby singleton and instance model targets retain distinct summary identities.
+17742-ruby-member-domains
+7634-dependency-discovery-read
+13971-members-refusal-domain
+
+# #18094: JS/TS hierarchy answers built while the usage index was unavailable were falsely complete-empty; retire products that may hold them.
+18094-jsts-hierarchy-unavailable
+17973-rust-external-glob-open-boundary
+13148-field-callable-may-set
+# #18377: Correct row-backed hierarchy conflict and ambiguity verdicts.
+18377-row-hierarchy-conflicts
+18394-module-mutation-budget
+18458-overwritten-unread-axes
+
+# #18396: selected configuration reads were recorded on an uninstalled read slot; retire policy units that lack those receipts.
+18396-selected-configuration-read-receipts
+18260-icfg-output-writeback-gap
+18460-assignment-binding-gate
+18356-python-unsafe-cyclic-import-typed-causes
+13148-open-member-dispatch
+# #11608: returned capture carriers require an invoked instance certificate.
+11608-returned-capture-instance-certainty
+# #18238: PHP typed int/bool formal parameters regain their declared scalar seeds after the #18008 anchor remap; contradictory_condition answers change for unchanged PHP bytes.
+18238-php-typed-parameter-scalar-seeds
+18694-selected-binding-stop-join
+# #18731: content-incomplete intersect prefixes widen to whole evaluation instead of withholding findings; answers change for unchanged inputs.
+18731-intersect-content-widen
+# #18681: a heap oracle chain deeper than the new heap nesting caps is now an incomplete (Open) answer; policy evaluation rows are served by key alone and unit keys omit the ICFG pair, so retire answers that held the complete chain.
+18681-heap-reentry-cap
+
+# #18599: captured and escaped lexical roots change policy completeness.
+18599-escaped-cell-prefix-completeness
+
+# Whole reads of captured or address-taken cells can have missing writes.
+18861-captured-cell-whole-read
+# #18624: policy runtime positions refuse Go sole-call operands of unknown width.
+18624-go-runtime-argument-width
+# #18631: lexical-cell content obligations change policy completeness and findings.
+18631-lexical-cell-root-content
+18584-go-exact-variadic-spread
+18624-lone-result-multi-return-binding
+
+18679-runtime-keyed-read-operational-gaps
+18679-part2-keyed-read-content-continuation
+18136-python-local-import-mutation
+# #18535: Python exact-receiver call bindings and policy outcomes change for unchanged inputs.
+18535-python-exact-receiver-override-demotion
+18518-reuse-refusal-preserves-selected-answer
+# #18650: property queries honor their caller's pinned semantic model input.
+18650-property-reaching-model-pin
+
+# #18316: rebinding a Python module alias is not a module member replacement; retire policy outcomes admitted under the old escape.
+18316-python-module-alias-rebinding
+# 17208: Java constructors whose implicit super() targets Object are admitted, and inert class initialization closes typestate call closures.
+17208-java-object-superclass-constructors
+17208-java-inert-class-initialization
+
+# #18046: an uncertain store-fed batch after another incomplete batch kept a stale completion; retire evaluations that may hold it.
+18046-taint-store-seed-inconclusive-monotonicity
+18300-jsts-alias-fallback-receipts
+
+# #18720: declaration-name recovery changes branch and assignment relation answers.
+18720-escaped-identifier-references
+# #18712: CodeQueryDiagnostic messages are BoundedProse; Deserialize now rejects messages over 4096 bytes, so retire stored units written by older binaries, and overflowing producers now give bounded prose instead of failing the evaluation.
+18712-bounded-diagnostic-prose-type
+18696-jsts-package-maps
+18728-cpp-prefetch-dispatch-receipt
+18573-unowned-caller-content-gap
+18383-cpp-if-init-statement-condition
+
+# #18688: workspace import edges can change RQL inbound expansion candidates.
+18688-workspace-import-file-edges
+18114-php-modeled-case-folding
+17992-directive-anchor
+18309-repeated-condition-structural-open-gate
+# #18049: directive declaration selection unwraps initializers and charges indexed scans.
+18049-directives-of-wrapped-initializers
+
+# #18358: retire policy units missing discovery evidence receipts.
+18358-discovery-evidence-receipts
+18614-unit-discovery-evidence-family
+
+# #18364: refuse incomplete selected provider and empty request inventories.
+18364-jvm-family-open-bypass
+
+# JSONC comments change policy answers over configuration facts for unchanged files.
+18355-jsonc-configuration-dialect
+18309-config-empty-scope-complete
+18410-structural-identity-meaningful-parens
+
+18270-composition-static-gap
+
+# #18427: whole tree images now record committed-link omissions and certify their configuration listing, so configuration answers can turn complete for unchanged keys; retire products that may hold the old answers.
+18427-from-tree-link-omissions
+18463-python-escaped-module-mapping
+# #18344: rebinding a Python module alias is not a module member replacement; retire policy outcomes admitted under the old escape.
+18344-python-module-alias-rebinding
+18457-dirty-head-publication
+# #18032: policy branch-relation reference sites no longer truncate non-ASCII identifiers; policy answers change for unchanged non-ASCII bytes.
+18032-unicode-reference-sites
+# Python documentation and useless-class answers now honor module __all__.
+17716-python-public-exports
+# #17345: a computed-key Python dict read observes literal-key stores.
+17345-keyed-property-wildcard-element
+# #18671: match-policy directive anchors now require the evidence span and path to match the native directive row identity; rows with a mismatched span are rejected.
+18671-directive-span-identity
+
+# Java imports of Kotlin workspace declarations and typed gaps (#18688).
+18727-jvm-cross-language-reverse-imports
+# #18909: Exclude imports with dotted structured segments from JVM reverse candidates.
+18909-jvm-reverse-dotted-segment-imports
+18688-java-kotlin-workspace-imports
+# #18832: Go inferred local type changes affect policy completion.
+18832-go-inferred-local-initializer-type
+# #18426: every configuration seed, not only an empty scoped one, now proves the listing exhaustive for its scope; seeds whose scope could match an omitted document become incomplete.
+18426-config-seed-omissions
+# #18809: retire policy units that read Scala file import topology
+18809-scala-file-edge-route
+# #18846: JS/TS configuration receipts scope to the host language and replay the ambient inventory listing they were built from; retire policy units whose receipts could pair a stale retained ambient answer with later listing evidence.
+18846-jsts-config-read-recorder-scope
+18919-java-static-import-reverse
+18679-p2-tuple-return-cause
+18914-python-structural-all-hazards
+18620-runtime-positional-prefix
+
+18620-review-runtime-argument-width
+
+# #18729: dispatch freezes existing reason labels and fails unlisted limits as Provider.
+18729-unify-dispatch-reason-classifier
+# #18729: typed operational stops change incomplete dispatch and policy answers for unchanged inputs.
+18729-typed-operational-stops
+17795-ruby-plain-string-temporary-kind
+17979-cargo-activation-cap
+18397-python-service-obligation-public-identity
+
+# #18594: field sinks refuse operands whose runtime position follows an expansion.
+18594-field-sink-spread-alignment
+18514-ruby-structural-statement-lists
+18493-python-unsafe-cyclic-import-deferred-boundary
+# #18595: TypeScript overload signatures retain strong directive owners.
+18595-ts-overload-directive-owner
+
+# #18643: Python definitely evaluated expression classification
+18643-python-definitely-evaluated-expressions
+18653-structural-identity-optional-tokens
+
+# #18693: JS rule diagnostics with many unknown keys or scopes now report bounded prose instead of failing the policy; retire evaluations that recorded the failure.
+18693-bounded-js-rule-prose
+18619-typestate-undecided-cause-bit
+# #18547: C++ get-definition identifier and local-expression checks change answers for unchanged non-ASCII bytes.
+18547-unicode-identifier-scanners
+18655-18701-cpp-jsts-identity-wrapper-fixes
+18639-ruby-frozen-string-literals
+# #18016: retire cached policy products with lower inside-iteration fact charges.
+18016-inside-iteration-fact-accounting
+
+# Retire policy results whose reference-edge call facets change for decorators.
+7694-python-decorator-edge-kind
+18977-python-namespace-key-load-hazards
+# #18793: a Go value-producer flow gap no longer suppresses the flow-independent nonbinding RHS identity proof, so assignment-relation verdicts and reasons change for unchanged inputs.
+18793-nonbinding-rhs-incomplete-flow
+18698-jsts-result-use-model-gate
+
+# #18697 / PR #18756: .mts and .cts files are TypeScript workspace members; retire policy units resolved before them (ICFG pair moved in #18756, policy units do not fold it).
+18697-typescript-mts-cts-membership
+
+# Decode JS/TS lexical binding keys (#19309).
+19309-jsts-decoded-lexical-binding-keys
+# #19374: a static member selected through its type keeps its exact call binding, so policy kills over it are proven while open-receiver evidence still keeps the run incomplete.
+19374-static-member-call-binding
+18875-jsts-static-member-model-certificate
+19191-jvm-import-member-access-gap
+# #19384: prove JavaScript literal String receivers without field slots.
+19384-js-literal-string-receiver-proof
+
+# Decode semantic lexical binding keys (#19412).
+19412-jsts-semantic-decoded-binding-keys
+# #19139: JS/TS definition answers must bind the requested declaration space (value vs type); same-file and imported wrong-space declarations no longer end the lookup, TS modules see script globals.
+19139-jsts-declaration-space
+# #18245: Java forward overload resolution uses complete applicability and specificity proofs.
+18245-java-forward-overload-selection
+19008-python-mutation-facts-file-budget
+# #19022: a plain module-registry replacement target is not a module-object escape; retire hazard-derived answers for unchanged Python bytes.
+19022-python-module-replacement-target
+18995-shadowed-host-receivers
+
+# #18979: omit unmodelled re-captured capture slots
+18979-recaptured-capture-slot-omission
+18813-runtime-width-consumers
+19007-ts-declare-global-usages
+
+# #19466: lexical environments read checked import facts; unavailable imports no longer prove identical captures or branch identity.
+19466-lexical-env-checked-imports
+# Reject invalid escaped JS/TS identifier identities (#19494).
+19494-jsts-identifier-escape-validity
+# #18852: revision-backed explicit source selections (scoped revision sessions and scoped diff bases) now certify their configuration listing; seeds that reported incomplete become complete for unchanged inputs.
+18852-revision-source-configuration-certification
+18891-python-reflective-all-writes
+
+# #19045: re-captured capture slots may have unindexed writes.
+19045-recaptured-capture-slots
+18739-jvm-external-member-cycle-open
+
+# C# definition answers inside index arguments change policy selections.
+19102-csharp-field-access-index-and-with
+19080-unowned-caller-reverse-content-gap
+19036-constructor-preserves-allocation
+19291-constructor-chaining-special-dispatch
+
+# #19003: Unicode ctypes library identities change Python external call answers
+19003-python-ctypes-unicode-library-identity
+
+# Write-accessor receiver definitions change policy selections.
+19137-csharp-accessor-value-shadow
+# Python script-module classification accounts for hidden importers.
+18083-python-script-module-refused-sources
+
+# #7613: XML namespace declarations get their own configuration member role
+7613-xml-namespace-declaration-role
+
+# #18936: summary owner-spelling and Ruby member-domain reads are realm scoped, so an unrelated realm read failure no longer opens them; policy units do not fold the ICFG pair.
+18936-summary-owner-spellings-realm-scope
+18813-runtime-width-policy-binding
+19107-typestate-binding-plan-budget-stop
+19123-kotlin-trailing-lambda-last-formal
+19209-typestate-condition-written-operand
+
+19332-python-usage-authority-admission
+
+19342-structured-class-members
+19158-paren-unwrap-skip-comment-extras
+# #19371: every published value-flow relation's nested entry is charged on the semantic ledger, so stored Output units carry the pre-fix resident census.
+19371-value-flow-relation-nested-entry-charge
+19393-php-structured-diagnostic-members
+# #19467: retain the gap for Scala typed catch dispatch
+19467-scala-single-typed-catch-gap
+
+# #19358: publish captured lossy sources under their raw blob identity
+19358-lossy-source-identity
+16122-rust-macro-prelude-glob
+19508-jsts-runtime-root-undecodable-binder
+19589-jsts-destructured-global-alias
+19634-rust-block-local-trait-alias-spellings
+
+# #19196: fail closed on unclassified C# initializer writes
+19196-csharp-initializer-write-undecided
+
+# #18373: refuse authored package models for ambiguous Cargo lock versions
+18373-ambiguous-package-authored-block
+16266-execution-memory-budget-reason
+18928-jsts-package-map-manifest-order
+# Retire policy results using incorrect annotation reference facets.
+19256-annotation-reference-facets
+19444-jsts-tagged-template-call-arity
+19257-jsts-wrapped-callee-spine
+# #17466: call-target receiver inference skips speculative object/type lookups for shadowed bare local terms, so partial Scala artifacts do not open the result.
+17466-scala-local-term-inference
+
+# Rust inline module lexical binding and identity boundaries.
+19594-rust-inline-mod-scopes
+
+# #18986: declaration-free Python modules publish own_module anchors and join workspace package membership; policy units do not fold the ICFG pair.
+18986-python-own-module-anchors
+# #16629: nearer Rust globs affect external call dispatch
+16629-rust-nearer-scope-glob
+14946-typestate-execution-scope
+
+# #19914: concrete Rust inherent applicability and receiver probe precedence change dispatch.
+19914-rust-generic-inherent-dispatch
+# Exclude self-addressed call writeback from address aliases.
+16101-exclude-self-addressed-writeback-alias
+# #19791: block authored models for ambiguous npm and Ruby locks
+19791-npm-ruby-ambiguous-package-authored-block
+# Declaration scope for admitted Python class decorators.
+15717-python-decorated-class-declaration-scope
+19632-rust-inline-mod-macro-imports
+19743-jsts-binder-exact-targets
+19766-java-nested-interface-static-shadow
+20026-python-dataclass-decorator-args
+# #15673: declaration rule findings report declaration names, return types, or documentation tags.
+15673-declaration-header-anchors
+# #14988: refuse certified source provenance when a competing declaration matches the source parameter count.
+14988-python-certifying-pack-arity
+20077-rust-authored-member-call-exclusion
+
+# #18581: the Python receiver-prefix content bound changes definition and
+# dispatch answers for unchanged source, so policy units built over them move.
+18581-python-receiver-prefix-bound
+20030-relational-coverage-memory-budget-reason
+19193-shared-construction-predicate
+
+# #19870: an unindexed external glob no longer opens a name the owner lists with
+# its own binding, so explicit Rust roots resolve again for unchanged source.
+19870-rust-external-glob-listed-name-shadow
+
+# #16609: preserve incomplete Java candidates past unresolved supertypes.
+16609-java-open-supertype-same-package-candidate
+
+# #19862: JS/TS pure boolean and initialized typeof branch proofs.
+19862-jsts-boolean-typeof
+# Preserve Ruby core-root alternatives in ambiguous superclass answers.
+19883-ruby-ambiguous-superclass-coreroot
+19859-branch-relation-file-scope
+19925-row-file-path-scoped-audit
+19531-java-static-import-competitors
+# #19962: JS/TS navigation on a local export-specifier name resolves either declaration space; retire policy units/evaluation rows built over the old export-specifier answers (policy units do not fold the ICFG pair).
+19962-jsts-export-specifier-name-space
+19880-jsts-object-literal-element-coverage
+19864-request-level-max-dependencies
+20105-java-recovered-throws-coverage
+17471-rust-qualified-prefix-gen-doubt
+17978-composer-project-identity-backslash
+# #17938: Rust trait-family navigation retains same-file and later-file edges when a census inventory read is unavailable; retire policy units built over the old edge-free family answers (policy units do not fold the ICFG pair).
+17938-rust-trait-family-cap-open-census
+17950-php-composer-vendor-dir-evidence
+18027-typestate-ruby-dot-workspace-domains
+17425-partition-unselected-composition-by-realm
+
+# #20131: an authored module-level external import drops the unindexed external glob boundary for its name.
+20131-rust-authored-import-glob-shadow
+19925-b2-procedure-point-row-file-scope
+18066-jvm-external-field-order
+# #18007: PHP topology checks only omissions that can hide PHP sources, so a non-PHP source symlink no longer fails every PHP file closed; retire policy evaluation rows built over the old inconclusive topology.
+18007-php-topology-php-scoped-omissions
+# #20160: Ruby closure proofs bind mixin targets lexically, so a same-named module in an unrelated namespace no longer certifies dispatch.
+20160-ruby-mixin-lexical-binding
+14198-no-spurious-semantic-provider-reason
+17811-rust-structural-auto-traits-primitives-ptrs-box
+# #8971: the effects engine no longer discharges an operational (Snapshot or Provider) dispatch stop as the ordinary unresolved residual, so rows that were published exhaustive over such a stop are retired.
+8971-effects-no-exhaustive-promotion-on-unknown

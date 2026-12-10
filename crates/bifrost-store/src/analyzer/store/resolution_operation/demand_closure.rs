@@ -29,11 +29,86 @@ use crate::analyzer::resolution::DemandRootUnavailableReason;
 use crate::analyzer::resolution::DemandSelectedOverlayBlueprint;
 use crate::analyzer::resolution::EndpointSignature;
 use crate::analyzer::resolution::FactResolutionAnswer;
-use crate::analyzer::resolution::LoweredMemberScopeProperty;
-use crate::analyzer::resolution::PrecedenceStep;
 use crate::analyzer::resolution::SelectedContextPathSource;
-use crate::analyzer::resolution::SelectedJvmBridgeEvidence;
 use crate::analyzer::resolution::StackPattern;
+use crate::analyzer::resolution::{LoweredMemberOwnerProperty, LoweredMemberScopeProperty};
+
+#[doc(hidden)]
+pub trait PollDemandReads {
+    fn visit_member_owners_by_owner(
+        &self,
+        owners: &[SemanticId],
+        visitor: &mut dyn FnMut(&SelectedTypedRow<LoweredMemberOwnerProperty>) -> Result<bool>,
+    ) -> Result<crate::analyzer::resolution::DemandOwnerRead>;
+    fn visit_member_scopes_by_definition(
+        &self,
+        definitions: &[SemanticId],
+        visitor: &mut dyn FnMut(&SelectedTypedRow<LoweredMemberScopeProperty>) -> Result<bool>,
+    ) -> Result<crate::analyzer::resolution::DemandOwnerRead>;
+}
+
+pub(super) struct PollDemandReadsCell<'a>(
+    pub(super) std::cell::RefCell<&'a mut dyn crate::analyzer::resolution::DemandFactReads>,
+);
+
+impl PollDemandReads for PollDemandReadsCell<'_> {
+    fn visit_member_owners_by_owner(
+        &self,
+        owners: &[SemanticId],
+        visitor: &mut dyn FnMut(&SelectedTypedRow<LoweredMemberOwnerProperty>) -> Result<bool>,
+    ) -> Result<crate::analyzer::resolution::DemandOwnerRead> {
+        self.0
+            .borrow_mut()
+            .visit_member_owners_by_owner(owners, visitor)
+    }
+    fn visit_member_scopes_by_definition(
+        &self,
+        definitions: &[SemanticId],
+        visitor: &mut dyn FnMut(&SelectedTypedRow<LoweredMemberScopeProperty>) -> Result<bool>,
+    ) -> Result<crate::analyzer::resolution::DemandOwnerRead> {
+        self.0
+            .borrow_mut()
+            .visit_member_scopes_by_definition(definitions, visitor)
+    }
+}
+
+#[doc(hidden)]
+pub struct UnusedDemandReads;
+
+impl PollDemandReads for UnusedDemandReads {
+    fn visit_member_owners_by_owner(
+        &self,
+        _: &[SemanticId],
+        _: &mut dyn FnMut(&SelectedTypedRow<LoweredMemberOwnerProperty>) -> Result<bool>,
+    ) -> Result<crate::analyzer::resolution::DemandOwnerRead> {
+        unreachable!("this caller does not read member-owner facts")
+    }
+    fn visit_member_scopes_by_definition(
+        &self,
+        _: &[SemanticId],
+        _: &mut dyn FnMut(&SelectedTypedRow<LoweredMemberScopeProperty>) -> Result<bool>,
+    ) -> Result<crate::analyzer::resolution::DemandOwnerRead> {
+        unreachable!("this caller does not read member-scope facts")
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl crate::analyzer::resolution::DemandFactReads for UnusedDemandReads {
+    fn visit_member_owners_by_owner(
+        &mut self,
+        _: &[SemanticId],
+        _: &mut dyn FnMut(&SelectedTypedRow<LoweredMemberOwnerProperty>) -> Result<bool>,
+    ) -> Result<crate::analyzer::resolution::DemandOwnerRead> {
+        unreachable!("this test does not read member-owner facts")
+    }
+    fn visit_member_scopes_by_definition(
+        &mut self,
+        _: &[SemanticId],
+        _: &mut dyn FnMut(&SelectedTypedRow<LoweredMemberScopeProperty>) -> Result<bool>,
+    ) -> Result<crate::analyzer::resolution::DemandOwnerRead> {
+        unreachable!("this test does not read member-scope facts")
+    }
+}
 
 pub use crate::analyzer::resolution::seam_profile::CloserWork;
 #[cfg(any(test, feature = "test-support"))]
@@ -61,11 +136,13 @@ pub(super) fn context_publishable_qualifier_completion(
             // live mount selection, not the import context's inventory.
             ResolutionIncompleteReason::Cancelled
             | ResolutionIncompleteReason::CyclicPrefixDependency(_)
+            | ResolutionIncompleteReason::ProviderPublicationChanged(_)
             | ResolutionIncompleteReason::ReceiverBudgetExhausted(_)
             | ResolutionIncompleteReason::TimeBudgetExceeded(_)
             | ResolutionIncompleteReason::UnmountedFile { .. }
             | ResolutionIncompleteReason::OverlayFrontierUnknown(_)
             | ResolutionIncompleteReason::InactiveCfgTarget(_)
+            | ResolutionIncompleteReason::RustUnownedReverseCaller(_)
             | ResolutionIncompleteReason::Unclassified(_) => false,
             ResolutionIncompleteReason::StoredGap { .. } => {
                 unreachable!("a stored-gap origin is attached after resolution")
@@ -80,6 +157,11 @@ pub(super) fn context_publishable_qualifier_completion(
     }
 }
 
+pub use crate::analyzer::resolution::demand_reads::{
+    BridgeMaterial, HalfId, Read, RouteAlternativeOwner, RouteLocation, SelectedMemberRouteTarget,
+    SelectedMemberTarget,
+};
+
 pub(super) fn closer_step(
     session: &ResolutionSession,
     cancellation: &CancellationToken,
@@ -89,9 +171,6 @@ pub(super) fn closer_step(
     !cancellation.is_cancelled() && session.scope_step()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[doc(hidden)]
-pub struct HalfId(pub usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[doc(hidden)]
 pub struct PlacementId(pub usize);
@@ -200,18 +279,6 @@ pub struct RouteCursor {
     pub proof: ProofId,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[doc(hidden)]
-pub enum RouteLocation {
-    /// The selected unit and its stored container key. This key comes from
-    /// relational rows, never from parsing a rendered source path.
-    Container { unit: i64, container: String },
-    Owner {
-        definition: SemanticId,
-        scope: Option<BindingNodeId>,
-    },
-}
-
 /// A route walk carries only its caller's identity, never a root frame.
 #[derive(Clone)]
 #[doc(hidden)]
@@ -298,8 +365,13 @@ pub trait RouteRules<T: Clone + Eq + std::hash::Hash> {
     fn root_starts(
         &self,
         start: &WalkCursor<T>,
-        completion: &mut ResolutionCompletion,
-    ) -> Result<RouteStarts>;
+        _completion: &mut ResolutionCompletion,
+    ) -> Result<RouteStarts> {
+        Ok(RouteStarts {
+            locations: vec![start.location.clone()],
+            consumed: 0,
+        })
+    }
     fn route_tier(
         &self,
         cursor: &WalkCursor<T>,
@@ -825,18 +897,6 @@ impl<R: Clone + Ord, P> LexicalRouteCursor<R, P> {
     }
 }
 
-/// A declaration already proven by the language's selected-member reader.
-/// It has no canonical root-export path identity.
-#[derive(Clone, Debug)]
-#[doc(hidden)]
-pub struct SelectedMemberTarget {
-    pub fragment: BindingFragmentId,
-    pub token: SemanticId,
-    pub definition: BindingNodeId,
-    pub lookup: ResolutionLookupSemanticRecipe,
-    pub completion: ResolutionCompletion,
-}
-
 #[derive(Clone, Debug)]
 pub(super) enum CandidateTarget {
     Export(SelectedRootPathHalf),
@@ -898,7 +958,7 @@ pub enum CandidateDecision {
 }
 
 /// The sealed export authority, independent of the installed path that proved it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[doc(hidden)]
 pub struct ExportAuthority {
     pub fragment: BindingFragmentId,
@@ -907,7 +967,7 @@ pub struct ExportAuthority {
     pub definition: BindingNodeId,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[doc(hidden)]
 pub enum TargetAuthority {
     Export(ExportAuthority),
@@ -923,23 +983,6 @@ impl TargetAuthority {
         match self {
             Self::Export(authority) => authority.definition,
             Self::Member { definition, .. } => definition,
-        }
-    }
-}
-impl std::hash::Hash for TargetAuthority {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self {
-            // Preserve existing export-group iteration and descriptor order.
-            Self::Export(authority) => authority.hash(state),
-            Self::Member {
-                fragment,
-                token,
-                demand,
-                definition,
-            } => {
-                "selected-member".hash(state);
-                (fragment, token, demand, definition).hash(state);
-            }
         }
     }
 }
@@ -1049,6 +1092,7 @@ pub struct SourceHalf {
     pub prefix_scope_head: Option<BindingNodeId>,
     pub is_import: bool,
     pub is_wildcard_precedence: bool,
+    pub rust_lexically_shadowable: bool,
 }
 
 #[doc(hidden)]
@@ -1244,14 +1288,6 @@ impl RouteRules<ClosureTag> for EmptyHalf {
 #[doc(hidden)]
 pub struct ProvenTarget {
     pub target: SelectedMemberTarget,
-    pub material: BridgeMaterial,
-}
-
-#[doc(hidden)]
-pub struct SelectedMemberRouteTarget {
-    pub target: SelectedMemberTarget,
-    pub location: RouteLocation,
-    pub namespace: ResolutionNamespace,
     pub material: BridgeMaterial,
 }
 
@@ -1551,7 +1587,9 @@ pub trait HalfRules {
     }
     fn empty_placement(
         &mut self,
+        _: &Self::Placement,
         _: &PlacementFacts<Self::Target>,
+        _: bool,
         _: &mut HalfObservation,
     ) -> Result<()> {
         Ok(())
@@ -1922,27 +1960,6 @@ pub enum Admission {
         completion: ResolutionCompletion,
     },
 }
-#[doc(hidden)]
-pub enum Read<T> {
-    Ready {
-        value: T,
-        completion: ResolutionCompletion,
-    },
-    Unavailable {
-        reason: DemandRootUnavailableReason,
-        completion: ResolutionCompletion,
-    },
-    Cancelled(ResolutionCompletion),
-}
-impl<T> Read<T> {
-    #[doc(hidden)]
-    pub fn ready(value: T) -> Self {
-        Self::Ready {
-            value,
-            completion: ResolutionCompletion::Complete,
-        }
-    }
-}
 
 #[allow(clippy::large_enum_variant)] // Keep source-owned admission frames inline.
 #[doc(hidden)]
@@ -2002,31 +2019,6 @@ impl ClosureWitness {
                 *evidence = evidence.combine(&completion);
                 std::ops::ControlFlow::Break(LanguageClosure::cancelled(evidence.clone()))
             }
-        }
-    }
-}
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct BridgeMaterial {
-    pub source_language: Language,
-    pub target_language: Language,
-    pub precedence: Option<PrecedenceStep>,
-    pub candidate_origin_rank: Option<u32>,
-    pub target_definition: Option<BindingNodeId>,
-    pub cross_language_evidence: Option<SelectedJvmBridgeEvidence>,
-    /// Authored binder whose traversal grants the external callable channel.
-    pub callable_import: Option<SemanticId>,
-}
-impl BridgeMaterial {
-    pub fn same_language(language: Language) -> Self {
-        Self {
-            source_language: language,
-            target_language: language,
-            precedence: None,
-            candidate_origin_rank: None,
-            target_definition: None,
-            cross_language_evidence: None,
-            callable_import: None,
         }
     }
 }
@@ -2149,6 +2141,8 @@ pub trait DemandRules {
         _scopes: &'a crate::analyzer::store::resolution_lexical::NodeSourceScopes,
         _lexical: &'a dyn HalfSource,
         _inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+        _reads: &'a dyn super::demand_closure::PollDemandReads,
     ) -> Result<HalfRowsOutcome<Self::Half<'a>>> {
         unreachable!("source rows require language rules")
     }
@@ -2159,7 +2153,10 @@ pub trait DemandRules {
     /// Project a validated request-owned blueprint without traversal, SQL
     /// derivation or charging. Missing promised preparation is an invariant
     /// failure. The shared publisher still enumerates its relation before policy.
-    fn prepared_publication(&self, _key: &Self::PreparationKey) -> SelectedFactOperationBlueprint {
+    fn prepared_publication(
+        &self,
+        _key: &Self::PreparationKey,
+    ) -> Result<SelectedFactOperationBlueprint> {
         unreachable!("a preparation key requires a publication consumer")
     }
 
@@ -2212,7 +2209,20 @@ pub trait DemandRules {
         source: Option<SourceDemandKey>,
         halves: Vec<SelectedRootPathHalf>,
         completion: ResolutionCompletion,
-    ) -> Result<Read<Admission>>;
+    ) -> Result<Read<Admission>> {
+        // A source-owned frame positions every half at the source. Provisional
+        // path evidence stays with the base evaluator; language rows own
+        // closure evidence. A missing source provenance is unavailable.
+        Ok(match source {
+            Some(source) => Read::ready(Admission::SourceOwned(RootFrame::positioned(
+                endpoint, source, halves,
+            ))),
+            None => Read::Unavailable {
+                reason: DemandRootUnavailableReason::MissingSourceProvenance,
+                completion,
+            },
+        })
+    }
     fn root_starts<'a>(
         &self,
         rules: &mut Self::Half<'a>,
@@ -2229,6 +2239,7 @@ pub trait DemandRules {
         &mut self,
         endpoint: &EndpointSignature,
         retained_completion: Option<&ResolutionCompletion>,
+        _reads: &dyn PollDemandReads,
     ) -> Result<Read<EndpointAdmission>> {
         if let Some(completion) = retained_completion {
             return Ok(Read::ready(EndpointAdmission::Ready(completion.clone())));
@@ -2651,12 +2662,14 @@ where
         member_completion: &ResolutionCompletion,
         provenance: crate::analyzer::resolution::HierarchyProvenanceView<'_>,
         resume: crate::analyzer::resolution::CloseResume<'_>,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<crate::analyzer::resolution::CloseProgress<LanguageClosure>> {
         use crate::analyzer::resolution::{CloseProgress, CloseResume};
         if let Some(selection) = initial_members {
             assert!(matches!(resume, CloseResume::Start));
             return Ok(CloseProgress::Ready(self.close_selected_members(
-                endpoint, frame, context, inputs, selection,
+                endpoint, frame, context, inputs, selection, _reads,
             )?));
         }
         // Module import preparation can itself request a reference, after the
@@ -2713,6 +2726,7 @@ where
         }
         // A failed call drops its removed slot. No outstanding token or prepared
         // publication can survive an error and be resumed by a copied token.
+        let reads = PollDemandReadsCell(std::cell::RefCell::new(_reads));
         let progress = poll_root(
             self,
             endpoint,
@@ -2722,6 +2736,7 @@ where
             &mut slot,
             Some(provenance),
             resume,
+            &reads,
         )?;
         if matches!(
             progress,
@@ -2745,8 +2760,9 @@ where
     fn discover_root(
         &mut self,
         endpoint: &EndpointSignature,
+        reads: &dyn PollDemandReads,
     ) -> Result<LanguageRootDiscovery<RootFrame>> {
-        discover_root(self, endpoint)
+        discover_root(self, endpoint, reads)
     }
     fn bind_relation(&self, frame: &mut RootFrame, relation: &DemandRelationKey) {
         assert_eq!(frame.endpoint, relation.endpoint);
@@ -2808,6 +2824,8 @@ where
         _context: Option<&Self::ContextData>,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
         selection: &DemandMemberSelection,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<LanguageClosure> {
         let evidence = frame
             .prefix_evidence_with(inputs, |prefix| {
@@ -2856,6 +2874,8 @@ where
         frame: &RootFrame,
         context: Option<&Self::ContextData>,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<LanguageClosure> {
         self.close_root_with_member_completion(
             endpoint,
@@ -2863,6 +2883,7 @@ where
             context,
             inputs,
             &ResolutionCompletion::Complete,
+            _reads,
         )
     }
     fn close_root_with_member_completion(
@@ -2872,6 +2893,8 @@ where
         _context: Option<&Self::ContextData>,
         inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
         member_completion: &ResolutionCompletion,
+
+        _reads: &mut dyn crate::analyzer::resolution::DemandFactReads,
     ) -> Result<LanguageClosure> {
         let evidence = frame
             .prefix_evidence_with(inputs, |prefix| {
@@ -2883,7 +2906,8 @@ where
                 evidence.combine(&crate::analyzer::resolution::cancelled_completion()),
             ));
         }
-        let closure = close_root(self, endpoint, frame, inputs, member_completion)?;
+        let reads = PollDemandReadsCell(std::cell::RefCell::new(_reads));
+        let closure = close_root(self, endpoint, frame, inputs, member_completion, &reads)?;
         Ok(closure)
     }
     fn finish_closure(
@@ -3027,6 +3051,7 @@ impl RootFrame {
 pub(super) fn discover_root<R: DemandRules>(
     shared: &mut SharedDemand<'_, '_, '_, R>,
     endpoint: &EndpointSignature,
+    reads: &dyn PollDemandReads,
 ) -> Result<LanguageRootDiscovery<RootFrame>> {
     let stopped = || {
         shared
@@ -3041,33 +3066,34 @@ pub(super) fn discover_root<R: DemandRules>(
         .borrow()
         .registered_endpoint(endpoint)
         .map(|registered| registered.completion.clone());
-    let (mut admission_completion, context) = match shared
-        .rules
-        .admit_endpoint(endpoint, retained_completion.as_ref())?
-    {
-        Read::Ready {
-            value: EndpointAdmission::Ready(completion),
-            completion: admission,
-        } => {
-            return Ok(LanguageRootDiscovery::AlreadyReady {
-                completion: completion.combine(&admission),
-            });
-        }
-        Read::Ready {
-            value: EndpointAdmission::Discover,
-            completion,
-        } => (completion, None),
-        Read::Ready {
-            value: EndpointAdmission::Context(source),
-            completion,
-        } => (completion, Some(source)),
-        // Admission already classified this endpoint; do not add the source
-        // reader's later cancellation checkpoint to an early admission return.
-        Read::Unavailable { reason, completion } => {
-            return Ok(LanguageRootDiscovery::Unavailable { reason, completion });
-        }
-        Read::Cancelled(completion) => return Ok(LanguageRootDiscovery::Cancelled(completion)),
-    };
+    let (mut admission_completion, context) =
+        match shared
+            .rules
+            .admit_endpoint(endpoint, retained_completion.as_ref(), reads)?
+        {
+            Read::Ready {
+                value: EndpointAdmission::Ready(completion),
+                completion: admission,
+            } => {
+                return Ok(LanguageRootDiscovery::AlreadyReady {
+                    completion: completion.combine(&admission),
+                });
+            }
+            Read::Ready {
+                value: EndpointAdmission::Discover,
+                completion,
+            } => (completion, None),
+            Read::Ready {
+                value: EndpointAdmission::Context(source),
+                completion,
+            } => (completion, Some(source)),
+            // Admission already classified this endpoint; do not add the source
+            // reader's later cancellation checkpoint to an early admission return.
+            Read::Unavailable { reason, completion } => {
+                return Ok(LanguageRootDiscovery::Unavailable { reason, completion });
+            }
+            Read::Cancelled(completion) => return Ok(LanguageRootDiscovery::Cancelled(completion)),
+        };
     // The reader applies the language horizon before intersecting this
     // admission scope. Unrestricted never widens a proved horizon.
     let result = if let Some(context) = context {
@@ -3582,16 +3608,6 @@ mod tests {
             stop_after: usize,
         }
         impl RouteRules<()> for Rows<'_> {
-            fn root_starts(
-                &self,
-                start: &WalkCursor<()>,
-                _: &mut ResolutionCompletion,
-            ) -> Result<RouteStarts> {
-                Ok(RouteStarts {
-                    locations: vec![start.location.clone()],
-                    consumed: 0,
-                })
-            }
             fn route_tier(
                 &self,
                 cursor: &WalkCursor<()>,
@@ -3667,16 +3683,6 @@ mod tests {
         }
         struct CancelledCoverage;
         impl RouteRules<()> for CancelledCoverage {
-            fn root_starts(
-                &self,
-                start: &WalkCursor<()>,
-                _: &mut ResolutionCompletion,
-            ) -> Result<RouteStarts> {
-                Ok(RouteStarts {
-                    locations: vec![start.location.clone()],
-                    consumed: 0,
-                })
-            }
             fn route_tier(
                 &self,
                 _: &WalkCursor<()>,
@@ -3940,6 +3946,7 @@ mod tests {
             lexical_scope_head: Some(BindingNodeId::for_test("lexical-scope")),
             prefix_reference: Some(SemanticId::for_test(prefix)),
             owner_continued: false,
+            rust_lexically_shadowable: Some(true),
             route: Box::new([]),
             anchor: ResolutionRootImportAnchor::Lexical,
             anchor_semantic: SemanticId::for_test("anchor"),
@@ -4025,7 +4032,7 @@ mod tests {
 
 /// Distinct canonical-export and proven-member authorities to their proofs.
 /// Each map belongs to exactly one source half. Pending inventory is separate.
-pub(super) type TargetProofGroups = HashMap<
+pub(super) type TargetProofGroups = BTreeMap<
     TargetAuthority,
     (
         CandidateTarget,
@@ -4068,10 +4075,10 @@ pub(super) fn retain_export_proof(
         definition: *definition,
     });
     match groups.entry(key) {
-        std::collections::hash_map::Entry::Vacant(entry) => {
+        std::collections::btree_map::Entry::Vacant(entry) => {
             entry.insert((CandidateTarget::Export(export), lookup, evidence));
         }
-        std::collections::hash_map::Entry::Occupied(mut entry) => {
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
             let previous = &mut entry.get_mut().2;
             *previous = if *previous == ResolutionCompletion::Complete
                 || evidence == ResolutionCompletion::Complete
@@ -4808,6 +4815,13 @@ fn decode_source_half(
         prefix,
         prefix_scope_head,
         is_import: matches!(half, SelectedRootPathHalf::Import { .. }),
+        rust_lexically_shadowable: match half {
+            SelectedRootPathHalf::Reference {
+                rust_lexically_shadowable,
+                ..
+            } => rust_lexically_shadowable.unwrap_or(true),
+            _ => true,
+        },
         is_wildcard_precedence: matches!(
             half,
             SelectedRootPathHalf::Import { precedence, .. }
@@ -5076,13 +5090,6 @@ impl Default for SourceAccumulator {
         }
     }
 }
-// One positioned qualifier obligation; tiers compete only within this key.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[doc(hidden)]
-pub enum RouteAlternativeOwner {
-    Half(HalfId),
-    ProviderFrame(DemandRelationKey),
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[doc(hidden)]
@@ -5167,13 +5174,9 @@ pub(in crate::analyzer) fn route_keeps_complete_terminal(
     // #7869: typed/member selection can prove the terminal after half closure.
     // #8500 replaces this arm when all owners become binding targets.
     selected.is_some_and(|(answer, own)| {
-        !answer.targets().is_empty()
-            && match answer.completion() {
-                ResolutionCompletion::Complete => true,
-                ResolutionCompletion::Incomplete(reasons) => {
-                    reasons.iter().all(|r| own.contains(r))
-                }
-            }
+        crate::analyzer::resolution::demand_reads::selected_answer_keeps_complete_terminal(
+            answer, own,
+        )
     }) || frame.is_some_and(|frame| {
         frame.alternatives.iter().any(|alternative| {
             alternative.position.owner == *frame.owner
@@ -6112,10 +6115,15 @@ fn finish_source_placement<'a, R: DemandRules + 'a>(
             .to_vec()
             .into_boxed_slice(),
     });
-    member_bridges.append(&mut facts.members);
     if authorities.len() == before {
-        rules.empty_placement(facts, observation)?;
+        rules.empty_placement(
+            owner,
+            facts,
+            observation.reached.len() > reached_start,
+            observation,
+        )?;
     }
+    member_bridges.append(&mut facts.members);
 
     Ok(Read::ready(()))
 }
@@ -6315,6 +6323,8 @@ fn poll_source_rows<R: DemandRules>(
     state: &mut SourceCloseState<R>,
     selection: Option<SourceMemberReply<'_>>,
     provenance: Option<crate::analyzer::resolution::HierarchyProvenanceView<'_>>,
+
+    reads: &dyn PollDemandReads,
 ) -> Result<Read<SourceRowsProgress<R::PreparationKey>>> {
     let lexical = shared.ready.lexical_source();
     if state.scopes.is_none() {
@@ -6398,6 +6408,7 @@ fn poll_source_rows<R: DemandRules>(
                 .expect("source scopes are initialized"),
             &lexical,
             inputs,
+            reads,
         )? {
             HalfRowsOutcome::Rows(rules) => rules,
             HalfRowsOutcome::Stopped => {
@@ -7112,14 +7123,14 @@ fn retain_proven_target<R: DemandRules>(
     );
     alternatives.entry(authority).or_default().push(proof);
     match authorities.entry(authority) {
-        std::collections::hash_map::Entry::Vacant(entry) => {
+        std::collections::btree_map::Entry::Vacant(entry) => {
             entry.insert((
                 CandidateTarget::Member(member.clone()),
                 member.lookup.clone(),
                 member.completion.clone(),
             ));
         }
-        std::collections::hash_map::Entry::Occupied(mut entry) => {
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
             let previous = &mut entry.get_mut().2;
             *previous = if *previous == ResolutionCompletion::Complete
                 || member.completion == ResolutionCompletion::Complete
@@ -7267,6 +7278,8 @@ fn poll_suspended_source<R: DemandRules>(
     slot: &mut Option<SourceCloseSlot<R>>,
     selection: Option<SourceMemberReply<'_>>,
     provenance: Option<crate::analyzer::resolution::HierarchyProvenanceView<'_>>,
+
+    reads: &dyn PollDemandReads,
 ) -> Result<crate::analyzer::resolution::CloseProgress<LanguageClosure>> {
     use crate::analyzer::resolution::{CloseContinuationId, CloseProgress};
     let retained = slot.as_mut().expect("source polling owns its row state");
@@ -7277,6 +7290,7 @@ fn poll_suspended_source<R: DemandRules>(
         &mut retained.state,
         selection,
         provenance,
+        reads,
     )?;
     match progress {
         Read::Ready {
@@ -7342,6 +7356,8 @@ pub fn close_root<R: DemandRules>(
     plan: &RootFrame,
     inputs: &[(DemandReferenceKey, &FactResolutionAnswer)],
     member_completion: &ResolutionCompletion,
+
+    reads: &dyn PollDemandReads,
 ) -> Result<LanguageClosure> {
     use crate::analyzer::resolution::{CloseProgress, CloseResume};
     let mut slot = None;
@@ -7354,6 +7370,7 @@ pub fn close_root<R: DemandRules>(
         &mut slot,
         None,
         CloseResume::Start,
+        reads,
     )? {
         CloseProgress::Ready(closure) => Ok(closure),
         CloseProgress::Members { .. } | CloseProgress::Reference { .. } => {
@@ -7373,6 +7390,8 @@ fn poll_root<R: DemandRules>(
     slot: &mut Option<SourceCloseSlot<R>>,
     provenance: Option<crate::analyzer::resolution::HierarchyProvenanceView<'_>>,
     resume: crate::analyzer::resolution::CloseResume<'_>,
+
+    reads: &dyn PollDemandReads,
 ) -> Result<crate::analyzer::resolution::CloseProgress<LanguageClosure>> {
     use crate::analyzer::resolution::{CloseProgress, CloseResume};
     if let Some(retained) = slot {
@@ -7402,6 +7421,7 @@ fn poll_root<R: DemandRules>(
             slot,
             Some(reply),
             provenance,
+            reads,
         );
     }
     assert!(matches!(resume, CloseResume::Start));
@@ -7433,7 +7453,9 @@ fn poll_root<R: DemandRules>(
                 evidence,
                 outstanding: None,
             });
-            return poll_suspended_source(shared, endpoint, plan, inputs, slot, None, provenance);
+            return poll_suspended_source(
+                shared, endpoint, plan, inputs, slot, None, provenance, reads,
+            );
         }
     };
     let Some(rows) = closed_rows else {
@@ -7644,7 +7666,7 @@ pub(super) fn publish_closure<R: DemandRules>(
         // relations. Reconstructing them here would duplicate preparation work.
         assert!(descriptors.is_empty());
         assert!(plan.halves.is_empty());
-        shared.rules.prepared_publication(key)
+        shared.rules.prepared_publication(key)?
     } else {
         // Register with the existing selected owner, including exact local
         // anchor keys. Build the readable overlay and retained registration
@@ -8206,16 +8228,6 @@ mod continuation_contract_tests {
         }
     }
     impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for Rows {
-        fn root_starts(
-            &self,
-            cursor: &WalkCursor<T>,
-            _: &mut ResolutionCompletion,
-        ) -> Result<RouteStarts> {
-            Ok(RouteStarts {
-                locations: vec![cursor.location.clone()],
-                consumed: 0,
-            })
-        }
         fn route_tier(
             &self,
             cursor: &WalkCursor<T>,
@@ -8256,13 +8268,6 @@ mod continuation_contract_tests {
     }
     struct SegmentRows;
     impl RouteRules<()> for SegmentRows {
-        fn root_starts(
-            &self,
-            cursor: &WalkCursor<()>,
-            completion: &mut ResolutionCompletion,
-        ) -> Result<RouteStarts> {
-            Rows.root_starts(cursor, completion)
-        }
         fn route_tier(
             &self,
             cursor: &WalkCursor<()>,

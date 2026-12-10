@@ -19,14 +19,24 @@ use crate::analyzer::{
 use brokk_bifrost_store_api::cache_budget::RetainedHeap;
 use brokk_bifrost_store_api::cache_budget::retained_read_key;
 
+use brokk_bifrost_core::allocation_size::allocation_size;
+use brokk_bifrost_core::analyzer::memo_attribution::{
+    MemoAttribution, MemoCapability, MemoReadCapture, ReplayedMemoValue, ReplayingMemo,
+    ReplayingMemoEntry,
+};
 use brokk_bifrost_core::analyzer::reuse_verdict::{
     CarriesReuseVerdict, ExecutionCause, ReuseVerdict,
 };
+use brokk_bifrost_core::retention_budget::{
+    Accounted, BudgetRegion, RetainedBytes, RetentionBudget, SelfCharged, SharedAllocation,
+    SharedValue,
+};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use tree_sitter::Node;
 
-use crate::hash::{HashMap, HashSet};
+use crate::hash::HashMap;
 
 #[doc(hidden)]
 pub fn read_bounded_source(
@@ -77,22 +87,234 @@ pub struct CandidateState<T> {
     pub reason: Option<&'static str>,
 }
 
-/// A completed cell with a transient coordinator for concurrent cold fills.
-/// Failed attempts live only as long as their wave's callers; the OnceLock
-/// itself contains completed values exclusively.
+/// Allocated bytes of one [`ReadKey`] for `ReplayingMemoEntry::charge_allocated`.
 #[doc(hidden)]
-#[derive(Debug)]
+pub fn allocated_read_key_bytes(key: &crate::analyzer::ReadKey) -> usize {
+    let mut heap = RetainedHeap::allocated();
+    retained_read_key(&mut heap, key);
+    heap.total()
+}
+
+fn budgeted_accounted_bytes<T>(payload_bytes: usize) -> usize {
+    allocation_size(std::mem::size_of::<Accounted<T>>() + 2 * std::mem::size_of::<usize>())
+        .saturating_add(payload_bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BudgetedCellKey;
+
+impl RetainedBytes for BudgetedCellKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
+/// Key wrapper that carries an explicit byte estimate for any key type,
+/// including unit keys and foreign types without a `RetainedBytes` impl.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct BudgetedKey<K> {
+    key: K,
+    bytes: usize,
+}
+
+impl<K> BudgetedKey<K> {
+    pub fn new(key: K, bytes: usize) -> Self {
+        Self {
+            key,
+            bytes: bytes.max(std::mem::size_of::<Self>()),
+        }
+    }
+
+    pub fn lookup(key: K) -> Self {
+        Self { key, bytes: 0 }
+    }
+
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
+    pub fn into_inner(self) -> K {
+        self.key
+    }
+}
+
+impl<K: PartialEq> PartialEq for BudgetedKey<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl<K: Eq> Eq for BudgetedKey<K> {}
+
+impl<K: Hash> Hash for BudgetedKey<K> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key.hash(state);
+    }
+}
+
+impl<K> RetainedBytes for BudgetedKey<K> {
+    fn retained_bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+/// Transient in-flight build coordinator backed by a weak `PoolSafeMemo`.
+/// Callers in the same cold wave deduplicate with full `PoolSafeMemo` deadlock
+/// safety, and once the wave finishes no strong reference remains outside the
+/// owning `BudgetRegion`.
+struct TransientWave<W>(Mutex<Option<Weak<crate::analyzer::pool_memo::PoolSafeMemo<W>>>>);
+
+impl<W> TransientWave<W> {
+    fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn join(&self) -> Arc<crate::analyzer::pool_memo::PoolSafeMemo<W>> {
+        let mut slot = self.0.lock().expect("transient wave poisoned");
+        if let Some(wave) = slot.as_ref().and_then(Weak::upgrade) {
+            return wave;
+        }
+        let wave = Arc::new(crate::analyzer::pool_memo::PoolSafeMemo::new());
+        *slot = Some(Arc::downgrade(&wave));
+        wave
+    }
+
+    fn finish(&self, wave: &Arc<crate::analyzer::pool_memo::PoolSafeMemo<W>>) {
+        let mut slot = self.0.lock().expect("transient wave poisoned");
+        if slot
+            .as_ref()
+            .is_some_and(|current| Weak::ptr_eq(current, &Arc::downgrade(wave)))
+        {
+            *slot = None;
+        }
+    }
+}
+
+struct BudgetedCellBacking<T> {
+    budget: RetentionBudget,
+    region: BudgetRegion<BudgetedCellKey, SharedAllocation<Accounted<T>>>,
+    weigh: Arc<dyn Fn(&T) -> usize + Send + Sync>,
+    wave: TransientWave<T>,
+}
+
+/// A completed cell with a transient coordinator for concurrent cold fills.
+/// Failed attempts live only as long as their wave's callers; unbudgeted
+/// request-local cells keep completed values in their `OnceLock`, while
+/// budgeted whole-workspace cells keep them in a single-key `BudgetRegion` so
+/// they are charged and evictable under memory pressure.
+#[doc(hidden)]
 pub struct QueryCacheCell<T> {
     value: std::sync::OnceLock<T>,
+    budgeted: Option<BudgetedCellBacking<T>>,
     attempts: crate::analyzer::pool_memo::PoolSafeMemo<T>,
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for QueryCacheCell<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryCacheCell")
+            .field("value", &self.value)
+            .field("budgeted", &self.budgeted.is_some())
+            .finish()
+    }
 }
 
 impl<T> QueryCacheCell<T> {
     pub fn new() -> Self {
         Self {
             value: std::sync::OnceLock::new(),
+            budgeted: None,
             attempts: crate::analyzer::pool_memo::PoolSafeMemo::new(),
         }
+    }
+
+    pub fn new_budgeted(
+        budget: &RetentionBudget,
+        name: &'static str,
+        weigh: impl Fn(&T) -> usize + Send + Sync + 'static,
+    ) -> Self
+    where
+        T: Send + Sync + 'static,
+    {
+        Self {
+            value: std::sync::OnceLock::new(),
+            budgeted: Some(BudgetedCellBacking {
+                budget: budget.clone(),
+                region: budget.region(name, None),
+                weigh: Arc::new(weigh),
+                wave: TransientWave::new(),
+            }),
+            attempts: crate::analyzer::pool_memo::PoolSafeMemo::new(),
+        }
+    }
+
+    pub fn new_budgeted_with_byte_cap(
+        budget: &RetentionBudget,
+        name: &'static str,
+        byte_cap: u64,
+        weigh: impl Fn(&T) -> usize + Send + Sync + 'static,
+    ) -> Self
+    where
+        T: Send + Sync + 'static,
+    {
+        Self {
+            value: std::sync::OnceLock::new(),
+            budgeted: Some(BudgetedCellBacking {
+                budget: budget.clone(),
+                region: budget.region_with_byte_cap(name, byte_cap),
+                weigh: Arc::new(weigh),
+                wave: TransientWave::new(),
+            }),
+            attempts: crate::analyzer::pool_memo::PoolSafeMemo::new(),
+        }
+    }
+
+    pub fn is_resident(&self) -> bool
+    where
+        T: Send + Sync + 'static,
+    {
+        match &self.budgeted {
+            Some(backing) => backing.region.get(&BudgetedCellKey).is_some(),
+            None => self.value.get().is_some(),
+        }
+    }
+
+    pub fn get_cloned(&self) -> Option<T>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        match &self.budgeted {
+            Some(backing) => backing
+                .region
+                .get(&BudgetedCellKey)
+                .or_else(|| backing.region.revive(&BudgetedCellKey))
+                .map(|hit| (***hit).clone()),
+            None => self.value.get().cloned(),
+        }
+    }
+
+    pub fn invalidate(&self)
+    where
+        T: Send + Sync + 'static,
+    {
+        if let Some(backing) = &self.budgeted {
+            backing.region.invalidate_all();
+        }
+    }
+}
+
+impl<V: Send + Sync + 'static> QueryCacheCell<ReplayableQueryCacheValue<V>> {
+    pub fn new_budgeted_replayable(
+        budget: &RetentionBudget,
+        name: &'static str,
+        weigh_value: impl Fn(&V) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        Self::new_budgeted(budget, name, move |entry: &ReplayableQueryCacheValue<V>| {
+            entry
+                .allocated_receipt_bytes()
+                .saturating_add(2 * std::mem::size_of::<usize>())
+                .saturating_add(weigh_value(&entry.value))
+        })
     }
 }
 
@@ -109,6 +331,21 @@ impl<T> std::ops::Deref for QueryCacheCell<T> {
     }
 }
 
+fn retain_in_budgeted_cell<T: Clone + Send + Sync + 'static>(
+    backing: &BudgetedCellBacking<T>,
+    value: T,
+) -> T {
+    let bytes = budgeted_accounted_bytes::<T>((backing.weigh)(&value));
+    let accounted = Arc::new(Accounted::charged_with_bytes(&backing.budget, value, bytes));
+    if accounted.allocation_charge().is_charged() {
+        drop(backing.region.insert_shared(
+            BudgetedCellKey,
+            SharedAllocation::new(Arc::clone(&accounted)),
+        ));
+    }
+    (**accounted).clone()
+}
+
 /// Read a complete shared cell, or return this invocation's unretained answer.
 /// Values are cheap owned handles (usually Arc), so a failed build need not be
 /// stored on the analyzer merely to satisfy a borrowed result's lifetime.
@@ -118,15 +355,43 @@ pub fn complete_query_cache_cell<T: Clone + Send + Sync + 'static>(
     cell: &QueryCacheCell<T>,
     build: impl FnOnce() -> T,
 ) -> T {
+    let built_here = std::sync::atomic::AtomicBool::new(false);
+    if let Some(backing) = &cell.budgeted {
+        if let Some(hit) = backing
+            .region
+            .get(&BudgetedCellKey)
+            .or_else(|| backing.region.revive(&BudgetedCellKey))
+        {
+            return (***hit).clone();
+        }
+        let wave = backing.wave.join();
+        let result = wave
+            .get_or_try_build_wave_inline(|| shared_query_cache_fill(analyzer, &built_here, build));
+        backing.wave.finish(&wave);
+        return match result {
+            Ok(value) => retain_in_budgeted_cell(backing, value.as_ref().clone()),
+            Err(failure) => replay_failed_query_cache_build(
+                failure,
+                built_here.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .as_ref()
+            .clone(),
+        };
+    }
     if let Some(value) = cell.get() {
         return value.clone();
     }
     match cell
         .attempts
-        .get_or_try_build_wave_inline(|| shared_query_cache_fill(analyzer, build))
+        .get_or_try_build_wave_inline(|| shared_query_cache_fill(analyzer, &built_here, build))
     {
         Ok(value) => cell.value.get_or_init(|| value.as_ref().clone()).clone(),
-        Err(failure) => replay_failed_query_cache_build(failure).as_ref().clone(),
+        Err(failure) => replay_failed_query_cache_build(
+            failure,
+            built_here.load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .as_ref()
+        .clone(),
     }
 }
 
@@ -141,30 +406,61 @@ where
     T: Clone + Send + Sync + 'static,
     E: Clone + Send + Sync + 'static,
 {
+    let built_here = std::sync::atomic::AtomicBool::new(false);
+    if let Some(backing) = &cell.budgeted {
+        if let Some(hit) = backing
+            .region
+            .get(&BudgetedCellKey)
+            .or_else(|| backing.region.revive(&BudgetedCellKey))
+        {
+            return Ok((***hit).clone());
+        }
+        let wave = backing.wave.join();
+        let attempt = wave.get_or_try_build_wave_inline(|| {
+            built_here.store(true, std::sync::atomic::Ordering::Relaxed);
+            let (result, receipt) = capture_query_cache_build(analyzer, build);
+            match result {
+                Ok(value) if retention_channels_admitted(receipt.channels) => Ok(value),
+                result => Err(FailedQueryCacheBuild {
+                    value: Arc::new(result),
+                    receipt,
+                }),
+            }
+        });
+        backing.wave.finish(&wave);
+        return match attempt {
+            Ok(value) => Ok(retain_in_budgeted_cell(backing, value.as_ref().clone())),
+            Err(failure) => replay_failed_query_cache_build(
+                failure,
+                built_here.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .as_ref()
+            .clone(),
+        };
+    }
     if let Some(value) = cell.get() {
         return Ok(value.clone());
     }
     let attempt = cell.attempts.get_or_try_build_wave_inline(|| {
+        built_here.store(true, std::sync::atomic::Ordering::Relaxed);
         let (result, receipt) = capture_query_cache_build(analyzer, build);
-        result.map_err(|value| FailedQueryCacheBuild {
-            value: Arc::new(value),
-            receipt,
-        })
+        match result {
+            Ok(value) if retention_channels_admitted(receipt.channels) => Ok(value),
+            result => Err(FailedQueryCacheBuild {
+                value: Arc::new(result),
+                receipt,
+            }),
+        }
     });
     match attempt {
         Ok(value) => Ok(cell.value.get_or_init(|| value.as_ref().clone()).clone()),
-        Err(failure) => Err(replay_failed_query_cache_build(failure).as_ref().clone()),
+        Err(failure) => replay_failed_query_cache_build(
+            failure,
+            built_here.load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .as_ref()
+        .clone(),
     }
-}
-
-/// Complete-only publication for an immutable owned cache result.
-#[doc(hidden)]
-pub fn complete_query_cache_arc_cell<T: Send + Sync + 'static>(
-    analyzer: &dyn IAnalyzer,
-    cell: &QueryCacheCell<Arc<T>>,
-    build: impl FnOnce() -> T,
-) -> Arc<T> {
-    complete_query_cache_cell(analyzer, cell, || Arc::new(build()))
 }
 
 /// A retained answer with the typed evidence of its exact build. Stable
@@ -202,7 +498,8 @@ impl<T> ReplayableQueryCacheValue<T> {
     pub fn request_pinned_memo_admissible(&self) -> bool {
         self.receipt.channels.request_pinned_dependences > 0
             && self.receipt.request_memo_admissible()
-            && replayable_receipt_admitted(&self.receipt)
+            && !self.receipt.channels.reuse_refused
+            && replayable_receipt_size_admitted(&self.receipt, "unlabeled", || "-".to_owned())
     }
 
     pub fn retained_receipt_bytes(&self) -> usize {
@@ -227,6 +524,14 @@ impl<T> ReplayableQueryCacheValue<T> {
 }
 
 impl QueryCacheBuildReceipt {
+    pub fn replayable_within_cap_labeled(
+        &self,
+        producer: &str,
+        subject: impl FnOnce() -> String,
+    ) -> bool {
+        replayable_receipt_admitted_labeled(self, producer, subject)
+    }
+
     /// Raw: compared with `MAX_REPLAYABLE_RECEIPT_BYTES`, unchanged until the R follow-up.
     fn retained_bytes(&self) -> usize {
         self.bytes_with_heap(RetainedHeap::default())
@@ -262,7 +567,133 @@ impl QueryCacheBuildReceipt {
     }
 }
 
+// These owners do not carry a recorded cap grant or prove request ownership.
+fn retention_channels_admitted(
+    channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
+) -> bool {
+    !channels.has_noncontent_verdict() && channels.execution_dependences == 0
+}
+
+fn walk_content_reason(reason: &crate::analyzer::QueryReadIncomplete) -> bool {
+    matches!(
+        reason.base_cause(),
+        crate::analyzer::QueryReadIncomplete::StructureUnavailable(_)
+            | crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceUnavailableCause::GoPackageInventoryIncomplete | brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceUnavailableCause::CppParseIncomplete(_)
+            )
+    )
+}
+
+// Preserve #19387: a typed Go or C++ gap is required, and every companion
+// reason must itself be an admitted content gap (including structural gaps).
+fn walk_incomplete_reasons(reasons: &[crate::analyzer::QueryReadIncomplete]) -> bool {
+    reasons.iter().any(|reason| matches!(reason.base_cause(),
+        crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+            brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceUnavailableCause::GoPackageInventoryIncomplete | brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceUnavailableCause::CppParseIncomplete(_)
+        ))) && reasons.iter().all(walk_content_reason)
+}
+
+// A walk may hold an incomplete inventory only with its typed gap. Its
+// receipt replays every co-joined verdict; counted unrelated refusals still
+// disqualify the fill. Apply this to nested and outer receipts.
+fn walk_content_channels_admitted(
+    channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
+) -> bool {
+    !channels.reuse_refused
+        && !channels.store_failed
+        && channels.budget_dependences == 0
+        && channels.request_pinned_dependences == 0
+        && channels.refused_dependences == 0
+        && channels.persistence_refusals == 0
+        && !channels.has_unexplained_execution_dependence()
+        && channels.verdict_causes
+            & !ReuseVerdict::ExecutionDependent(ExecutionCause::Other).cause_bit()
+            == 0
+        && matches!(
+            channels.explicit_verdict,
+            ReuseVerdict::Content | ReuseVerdict::ExecutionDependent(ExecutionCause::Other)
+        )
+}
+
 const MAX_REPLAYABLE_RECEIPT_BYTES: usize = 1 << 20;
+
+/// Request-local inventory, shared only within one import walk.
+#[doc(hidden)]
+pub enum ImportWalkSlot<T> {
+    Empty,
+    Held(T, Arc<crate::analyzer::i_analyzer::QueryReadReceipt>, u64),
+    Bypass,
+}
+
+/// Capture a first-demand inventory and replay its receipt on each consumer.
+#[doc(hidden)]
+pub fn import_walk_value<T: Clone>(
+    analyzer: &dyn IAnalyzer,
+    slot: &std::sync::Mutex<ImportWalkSlot<T>>,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    generation: impl Fn() -> u64,
+    build: impl Fn() -> (T, bool),
+    held_value: impl Fn(&T) -> T,
+) -> Option<T> {
+    let mut slot = slot.lock().expect("import walk context poisoned");
+    if cancellation.is_cancelled() {
+        *slot = ImportWalkSlot::Bypass;
+        drop(slot);
+        analyzer.record_query_incomplete(crate::analyzer::QueryReadIncomplete::Cancelled);
+        return None;
+    }
+    match &*slot {
+        ImportWalkSlot::Held(_, _, old) if *old != generation() => {
+            *slot = ImportWalkSlot::Bypass;
+            drop(slot);
+            let _scope =
+                crate::analyzer::AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
+            return Some(build().0);
+        }
+        ImportWalkSlot::Held(value, receipt, _) => {
+            let value = value.clone();
+            let receipt = Arc::clone(receipt);
+            drop(slot);
+            receipt.replay(analyzer);
+            return Some(value);
+        }
+        ImportWalkSlot::Bypass => {
+            drop(slot);
+            let _scope =
+                crate::analyzer::AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
+            return Some(build().0);
+        }
+        ImportWalkSlot::Empty => {}
+    }
+    let before = generation();
+    let ((value, admissible), receipt) =
+        crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(analyzer, || {
+            let _scope =
+                crate::analyzer::AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
+            build()
+        });
+    let cancelled = cancellation.is_cancelled();
+    if !cancelled
+        && admissible
+        && !receipt.incomplete_reasons().is_empty()
+        && generation() == before
+        && walk_receipt_size_admitted(&receipt)
+    {
+        *slot = ImportWalkSlot::Held(held_value(&value), Arc::new(receipt.clone()), before);
+    } else {
+        *slot = ImportWalkSlot::Bypass;
+    }
+    drop(slot);
+    receipt.replay(analyzer);
+    if cancelled {
+        // A cancelled walk answers nothing; callers must not rebuild the
+        // inventory after the deadline.
+        analyzer.record_query_incomplete(crate::analyzer::QueryReadIncomplete::Cancelled);
+        None
+    } else {
+        Some(value)
+    }
+}
 
 /// Retain a receipt only within the byte cap; refuse rather than truncate. An
 /// unattributed crossing is kept and replayed on every hit: the enclosing
@@ -276,9 +707,23 @@ fn replayable_receipt_admitted_labeled(
     producer: &str,
     subject: impl FnOnce() -> String,
 ) -> bool {
-    if receipt.channels.reuse_refused {
+    if receipt.channels.reuse_refused || !retention_channels_admitted(receipt.channels) {
         return false;
     }
+    replayable_receipt_size_admitted(receipt, producer, subject)
+}
+
+/// Apply the replayable-receipt cap to the receipt actually retained by a walk.
+#[doc(hidden)]
+pub fn walk_receipt_size_admitted(receipt: &crate::analyzer::i_analyzer::QueryReadReceipt) -> bool {
+    receipt.retained_bytes() <= MAX_REPLAYABLE_RECEIPT_BYTES
+}
+
+fn replayable_receipt_size_admitted(
+    receipt: &QueryCacheBuildReceipt,
+    producer: &str,
+    subject: impl FnOnce() -> String,
+) -> bool {
     let receipt_bytes = receipt.retained_bytes();
     if receipt_bytes > MAX_REPLAYABLE_RECEIPT_BYTES {
         crate::profiling::note_with(|| {
@@ -364,6 +809,48 @@ pub fn replayable_query_cache_cell<T: Clone + Send + Sync + 'static>(
     cell: &QueryCacheCell<ReplayableQueryCacheValue<T>>,
     build: impl FnOnce() -> T,
 ) -> T {
+    if let Some(backing) = &cell.budgeted {
+        if let Some(hit) = backing
+            .region
+            .get(&BudgetedCellKey)
+            .or_else(|| backing.region.revive(&BudgetedCellKey))
+        {
+            return hit.replay().clone();
+        }
+        let built_here = std::cell::Cell::new(false);
+        let wave = backing.wave.join();
+        let result = wave.get_or_try_build_wave_inline(|| {
+            built_here.set(true);
+            let _fill = crate::analyzer::AnalyzerQueryScope::for_retained_fill(analyzer);
+            let (attempt, mut receipt) = capture_query_cache_build(analyzer, || {
+                replayable_query_cache_fill(analyzer, build)
+            });
+            let attempt = attempt.and_then(|value| {
+                let keys = std::mem::take(&mut receipt.keys);
+                if replayable_receipt_admitted(&receipt) {
+                    Ok(value)
+                } else {
+                    receipt.keys = keys;
+                    Err(value)
+                }
+            });
+            let receipt = Arc::new(receipt);
+            let entry = |value| ReplayableQueryCacheValue {
+                value,
+                receipt: Arc::clone(&receipt),
+            };
+            attempt.map(entry).map_err(entry)
+        });
+        backing.wave.finish(&wave);
+        let value = match result {
+            Ok(value) => retain_in_budgeted_cell(backing, value.as_ref().clone()),
+            Err(failure) => failure.as_ref().clone(),
+        };
+        if !built_here.get() {
+            value.receipt.replay();
+        }
+        return value.value;
+    }
     if let Some(value) = cell.get() {
         return value.replay().clone();
     }
@@ -418,6 +905,33 @@ pub struct QueryCacheBuildReceipt {
     runtime_cache_touched: bool,
 }
 
+/// Completion evidence retained alongside a separate full read receipt.
+pub struct QueryCacheCompletionReceipt {
+    completion: Option<Box<super::query_content::CapturedCompletion>>,
+    reusable: bool,
+}
+
+impl QueryCacheCompletionReceipt {
+    pub fn replay(&self) {
+        if let Some(completion) = &self.completion {
+            completion.replay();
+        }
+    }
+
+    pub fn reusable(&self) -> bool {
+        self.reusable
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        let mut heap = RetainedHeap::allocated();
+        if let Some(completion) = &self.completion {
+            heap.add_allocation(std::mem::size_of_val(completion.as_ref()));
+            completion.retained_heap(&mut heap);
+        }
+        std::mem::size_of::<Self>() + heap.total()
+    }
+}
+
 impl CarriesReuseVerdict for QueryCacheBuildReceipt {
     fn reuse_verdict(&self) -> ReuseVerdict {
         let verdict = self
@@ -427,10 +941,12 @@ impl CarriesReuseVerdict for QueryCacheBuildReceipt {
                 self.channels.execution_dependences,
                 self.channels.budget_dependences,
                 self.channels.request_pinned_dependences,
+                self.channels.refused_dependences,
             ));
-        if verdict.is_content() && (self.has_execution_dependences() || self.channels.reuse_refused)
-        {
+        if verdict.is_content() && self.has_execution_dependences() {
             ReuseVerdict::ExecutionDependent(ExecutionCause::Other)
+        } else if verdict.is_content() && self.channels.reuse_refused {
+            ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused)
         } else {
             verdict
         }
@@ -451,6 +967,15 @@ impl QueryCacheBuildReceipt {
         }
     }
 
+    /// Discard reads and channels after computing request-memo admission.
+    pub fn into_completion_receipt(self) -> QueryCacheCompletionReceipt {
+        let reusable = self.request_memo_admissible();
+        QueryCacheCompletionReceipt {
+            completion: self.completion,
+            reusable,
+        }
+    }
+
     pub fn stable_reasons(&self) -> &[crate::analyzer::QueryReadIncomplete] {
         debug_assert!(!self.has_unpinned_execution_dependences());
         &self.reasons
@@ -468,7 +993,8 @@ impl QueryCacheBuildReceipt {
     }
 
     pub fn has_execution_dependences(&self) -> bool {
-        self.channels.execution_dependences > 0
+        self.channels.has_noncontent_verdict()
+            || self.channels.execution_dependences > 0
             || self
                 .reasons
                 .iter()
@@ -480,7 +1006,7 @@ impl QueryCacheBuildReceipt {
     /// those; a product any later request may reuse checks
     /// [`Self::has_execution_dependences`] instead.
     pub fn has_unpinned_execution_dependences(&self) -> bool {
-        self.channels.unpinned_execution_dependences() > 0
+        self.channels.bound_to_execution()
             || self.reasons.iter().any(|reason| {
                 reason.is_execution_dependent()
                     && !crate::analyzer::i_analyzer::current_request_pins_read_incompleteness(
@@ -504,6 +1030,7 @@ impl QueryCacheBuildReceipt {
 
     pub fn is_complete(&self) -> bool {
         self.reasons.is_empty()
+            && !self.channels.has_noncontent_verdict()
             && self.channels.execution_dependences == 0
             && !self.channels.reuse_refused
     }
@@ -533,6 +1060,8 @@ impl QueryCacheBuildReceipt {
             // not become a warm caller that persists it.
             channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels {
                 persistence_refusals: self.channels.persistence_refusals,
+                explicit_verdict: self.channels.explicit_verdict,
+                verdict_causes: self.channels.verdict_causes,
                 ..Default::default()
             },
             runtime_cache_touched: self.runtime_cache_touched,
@@ -541,6 +1070,22 @@ impl QueryCacheBuildReceipt {
 
     pub fn unattributed_reads(&self) -> usize {
         self.channels.unattributed_reads
+    }
+
+    /// A JS/TS scan may only replay when its selected inventory was captured.
+    pub fn has_workspace_file_inventory(&self) -> bool {
+        self.keys.iter().any(|key| {
+            matches!(
+                key,
+                crate::analyzer::ReadKey::Lookup {
+                    question: crate::analyzer::LookupQuestion::WorkspaceFact {
+                        family: crate::analyzer::WorkspaceFactFamily::WorkspaceFileInventory,
+                        ..
+                    },
+                    ..
+                }
+            )
+        })
     }
 
     pub fn replay(&self) {
@@ -609,7 +1154,7 @@ pub fn capture_query_cache_build<T>(
     build: impl FnOnce() -> T,
 ) -> (T, QueryCacheBuildReceipt) {
     let (value, reads, completion) =
-        crate::analyzer::i_analyzer::capture_query_completion(analyzer, build);
+        crate::analyzer::i_analyzer::capture_memo_query_completion(analyzer, build);
     (
         value,
         QueryCacheBuildReceipt::from_capture(&reads, completion),
@@ -655,19 +1200,1348 @@ impl<T> CarriesReuseVerdict for FailedQueryCacheBuild<T> {
 
 fn shared_query_cache_fill<T>(
     analyzer: &dyn IAnalyzer,
+    built_here: &std::sync::atomic::AtomicBool,
     build: impl FnOnce() -> T,
 ) -> Result<T, FailedQueryCacheBuild<T>> {
+    built_here.store(true, std::sync::atomic::Ordering::Relaxed);
     let (attempt, receipt) =
         capture_query_cache_build(analyzer, || complete_query_cache_fill(analyzer, build));
-    attempt.map_err(|value| FailedQueryCacheBuild {
-        value: Arc::new(value),
-        receipt,
-    })
+    match attempt {
+        Ok(value) if retention_channels_admitted(receipt.channels) => Ok(value),
+        Ok(value) | Err(value) => Err(FailedQueryCacheBuild {
+            value: Arc::new(value),
+            receipt,
+        }),
+    }
 }
 
-fn replay_failed_query_cache_build<T>(failure: Arc<FailedQueryCacheBuild<T>>) -> Arc<T> {
-    failure.receipt.replay();
+fn replay_failed_query_cache_build<T>(
+    failure: Arc<FailedQueryCacheBuild<T>>,
+    built_here: bool,
+) -> Arc<T> {
+    if !built_here {
+        failure.receipt.replay();
+    }
     Arc::clone(&failure.value)
+}
+
+/// Budgeted single-key whole-workspace cell backed directly by
+/// `BudgetRegion<(), SharedAllocation<Accounted<T>>>` plus a transient wave
+/// coordinator. Values stay charged until the last external `Arc<Accounted<T>>`
+/// drops, evict cleanly under pressure, and return uncharged request-local
+/// fallbacks when the budget refuses admission.
+#[doc(hidden)]
+pub struct BudgetedArcCell<T> {
+    budget: RetentionBudget,
+    region: BudgetRegion<BudgetedCellKey, SharedAllocation<Accounted<T>>>,
+    weigh: Arc<dyn Fn(&T) -> usize + Send + Sync>,
+    wave: TransientWave<Arc<Accounted<T>>>,
+}
+
+impl<T> std::fmt::Debug for BudgetedArcCell<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BudgetedArcCell")
+            .field("budget_owner_id", &self.budget.owner_id())
+            .finish()
+    }
+}
+
+impl<T: Send + Sync + 'static> BudgetedArcCell<T> {
+    pub fn new(
+        budget: &RetentionBudget,
+        name: &'static str,
+        weigh: impl Fn(&T) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            budget: budget.clone(),
+            region: budget.region(name, None),
+            weigh: Arc::new(weigh),
+            wave: TransientWave::new(),
+        }
+    }
+
+    pub fn with_byte_cap(
+        budget: &RetentionBudget,
+        name: &'static str,
+        byte_cap: u64,
+        weigh: impl Fn(&T) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            budget: budget.clone(),
+            region: budget.region_with_byte_cap(name, byte_cap),
+            weigh: Arc::new(weigh),
+            wave: TransientWave::new(),
+        }
+    }
+
+    pub fn budget(&self) -> &RetentionBudget {
+        &self.budget
+    }
+
+    pub fn get(&self) -> Option<Arc<Accounted<T>>> {
+        self.region
+            .get(&BudgetedCellKey)
+            .or_else(|| self.region.revive(&BudgetedCellKey))
+            .map(|hit| Arc::clone(hit.arc()))
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.get().is_some()
+    }
+
+    pub fn invalidate_all(&self) {
+        self.region.invalidate_all();
+    }
+
+    fn charge_and_retain(&self, value: T) -> Arc<Accounted<T>> {
+        let bytes = budgeted_accounted_bytes::<T>((self.weigh)(&value));
+        let accounted = Arc::new(Accounted::charged_with_bytes(&self.budget, value, bytes));
+        if accounted.allocation_charge().is_charged() {
+            drop(self.region.insert_shared(
+                BudgetedCellKey,
+                SharedAllocation::new(Arc::clone(&accounted)),
+            ));
+        }
+        accounted
+    }
+
+    pub fn get_or_build(
+        &self,
+        build_parallel: impl FnOnce() -> T,
+        build_serial: impl FnOnce() -> T,
+    ) -> Arc<Accounted<T>> {
+        if let Some(hit) = self.get() {
+            return hit;
+        }
+        let wave = self.wave.join();
+        let built = wave.get_or_build(
+            || self.charge_and_retain(build_parallel()),
+            || self.charge_and_retain(build_serial()),
+        );
+        self.wave.finish(&wave);
+        Arc::clone(built.as_ref())
+    }
+
+    pub fn get_or_build_on_dedicated_pool(
+        &self,
+        build: impl FnOnce() -> T + Send,
+    ) -> Arc<Accounted<T>> {
+        if let Some(hit) = self.get() {
+            return hit;
+        }
+        let wave = self.wave.join();
+        let built = wave.get_or_build_on_dedicated_pool(|| self.charge_and_retain(build()));
+        self.wave.finish(&wave);
+        Arc::clone(built.as_ref())
+    }
+
+    pub fn get_or_build_pool_independent(&self, build: impl FnOnce() -> T) -> Arc<Accounted<T>> {
+        if let Some(hit) = self.get() {
+            return hit;
+        }
+        let wave = self.wave.join();
+        let built = wave
+            .get_or_try_build_pool_independent(|| {
+                Ok::<_, std::convert::Infallible>(self.charge_and_retain(build()))
+            })
+            .expect("infallible pool-independent build");
+        self.wave.finish(&wave);
+        Arc::clone(built.as_ref())
+    }
+}
+
+impl<V: Send + Sync + 'static> BudgetedArcCell<ReplayableQueryCacheValue<V>> {
+    pub fn new_replayable(
+        budget: &RetentionBudget,
+        name: &'static str,
+        weigh_value: impl Fn(&V) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        Self::new(budget, name, move |entry: &ReplayableQueryCacheValue<V>| {
+            entry
+                .allocated_receipt_bytes()
+                .saturating_add(2 * std::mem::size_of::<usize>())
+                .saturating_add(weigh_value(&entry.value))
+        })
+    }
+}
+
+struct FailedBudgetedBuild<T> {
+    value: Arc<Accounted<T>>,
+    receipt: QueryCacheBuildReceipt,
+}
+
+impl<T> CarriesReuseVerdict for FailedBudgetedBuild<T> {
+    fn reuse_verdict(&self) -> ReuseVerdict {
+        self.receipt.reuse_verdict()
+    }
+}
+
+fn shared_budgeted_fill<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<T>,
+    built_here: &std::sync::atomic::AtomicBool,
+    build: impl FnOnce() -> T,
+) -> Result<Arc<Accounted<T>>, FailedBudgetedBuild<T>> {
+    built_here.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (attempt, receipt) =
+        capture_query_cache_build(analyzer, || complete_query_cache_fill(analyzer, build));
+    match attempt {
+        Ok(value) => Ok(cell.charge_and_retain(value)),
+        Err(value) => Err(FailedBudgetedBuild {
+            value: Arc::new(Accounted::uncharged(value)),
+            receipt,
+        }),
+    }
+}
+
+fn replay_failed_budgeted_build<T>(
+    failure: Arc<FailedBudgetedBuild<T>>,
+    built_here: bool,
+) -> Arc<Accounted<T>> {
+    if !built_here {
+        failure.receipt.replay();
+    }
+    Arc::clone(&failure.value)
+}
+
+#[doc(hidden)]
+pub fn complete_budgeted_arc_cell<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<T>,
+    build: impl FnOnce() -> T,
+) -> Arc<Accounted<T>> {
+    if let Some(hit) = cell.get() {
+        return hit;
+    }
+    let built_here = std::sync::atomic::AtomicBool::new(false);
+    let wave = cell.wave.join();
+    let result = wave
+        .get_or_try_build_wave_inline(|| shared_budgeted_fill(analyzer, cell, &built_here, build));
+    cell.wave.finish(&wave);
+    match result {
+        Ok(value) => Arc::clone(value.as_ref()),
+        Err(failure) => replay_failed_budgeted_build(
+            failure,
+            built_here.load(std::sync::atomic::Ordering::Relaxed),
+        ),
+    }
+}
+
+#[doc(hidden)]
+pub fn complete_budgeted_arc_cell_pool<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<T>,
+    build_parallel: impl FnOnce() -> T,
+    build_serial: impl FnOnce() -> T,
+) -> Arc<Accounted<T>> {
+    if let Some(hit) = cell.get() {
+        return hit;
+    }
+    let built_here = std::sync::atomic::AtomicBool::new(false);
+    let wave = cell.wave.join();
+    let result = wave.get_or_try_build_wave(
+        || shared_budgeted_fill(analyzer, cell, &built_here, build_parallel),
+        || shared_budgeted_fill(analyzer, cell, &built_here, build_serial),
+    );
+    cell.wave.finish(&wave);
+    match result {
+        Ok(value) => Arc::clone(value.as_ref()),
+        Err(failure) => replay_failed_budgeted_build(
+            failure,
+            built_here.load(std::sync::atomic::Ordering::Relaxed),
+        ),
+    }
+}
+
+struct FailedOptionalBudgetedBuild<T> {
+    value: Option<Arc<Accounted<T>>>,
+    receipt: QueryCacheBuildReceipt,
+}
+
+impl<T> CarriesReuseVerdict for FailedOptionalBudgetedBuild<T> {
+    fn reuse_verdict(&self) -> ReuseVerdict {
+        self.receipt.reuse_verdict()
+    }
+}
+
+fn shared_optional_budgeted_fill<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<T>,
+    built_here: &std::sync::atomic::AtomicBool,
+    build: impl FnOnce() -> Option<T>,
+) -> Result<Arc<Accounted<T>>, FailedOptionalBudgetedBuild<T>> {
+    built_here.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (attempt, receipt) =
+        capture_query_cache_build(analyzer, || complete_query_cache_fill(analyzer, build));
+    match attempt {
+        Ok(Some(value)) => Ok(cell.charge_and_retain(value)),
+        Ok(None) => Err(FailedOptionalBudgetedBuild {
+            value: None,
+            receipt,
+        }),
+        Err(value) => Err(FailedOptionalBudgetedBuild {
+            value: value.map(|inner| Arc::new(Accounted::uncharged(inner))),
+            receipt,
+        }),
+    }
+}
+
+#[doc(hidden)]
+pub fn complete_budgeted_arc_cell_pool_while<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<T>,
+    keep_going: &impl Fn() -> bool,
+    parallel: impl FnOnce() -> Option<T>,
+    serial: impl FnOnce() -> Option<T>,
+) -> Option<Arc<Accounted<T>>> {
+    complete_budgeted_arc_cell_pool_while_result(analyzer, cell, keep_going, parallel, serial)
+        .unwrap_or_else(|value| value)
+}
+
+/// Return only complete, gap-free fills for pinning beyond the build's read scope.
+/// A complete fill is returned even if the retention budget cannot retain it.
+#[doc(hidden)]
+pub fn complete_budgeted_arc_cell_pool_while_for_pin<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<T>,
+    keep_going: &impl Fn() -> bool,
+    parallel: impl FnOnce() -> Option<T>,
+    serial: impl FnOnce() -> Option<T>,
+) -> Option<Arc<Accounted<T>>> {
+    complete_budgeted_arc_cell_pool_while_result(analyzer, cell, keep_going, parallel, serial)
+        .ok()
+        .flatten()
+}
+
+type OptionalBudgetedValue<T> = Option<Arc<Accounted<T>>>;
+
+fn complete_budgeted_arc_cell_pool_while_result<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<T>,
+    keep_going: &impl Fn() -> bool,
+    parallel: impl FnOnce() -> Option<T>,
+    serial: impl FnOnce() -> Option<T>,
+) -> Result<OptionalBudgetedValue<T>, OptionalBudgetedValue<T>> {
+    if let Some(hit) = cell.get() {
+        return Ok(Some(hit));
+    }
+    let built_here = std::sync::atomic::AtomicBool::new(false);
+    let wave = cell.wave.join();
+    let result = wave.get_or_try_build_wave_while(
+        keep_going,
+        || shared_optional_budgeted_fill(analyzer, cell, &built_here, parallel),
+        || shared_optional_budgeted_fill(analyzer, cell, &built_here, serial),
+    );
+    cell.wave.finish(&wave);
+    match result {
+        Ok(value) => Ok(value.map(|inner| Arc::clone(inner.as_ref()))),
+        Err(failure) => {
+            if !built_here.load(std::sync::atomic::Ordering::Relaxed) {
+                failure.receipt.replay();
+            }
+            Err(failure.value.as_ref().map(Arc::clone))
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn complete_budgeted_arc_cell_on_dedicated_pool<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<T>,
+    build: impl FnOnce() -> T + Send,
+) -> Arc<Accounted<T>> {
+    if let Some(hit) = cell.get() {
+        return hit;
+    }
+    let built_here = std::sync::atomic::AtomicBool::new(false);
+    let wave = cell.wave.join();
+    let result = wave.get_or_try_build_on_dedicated_pool_wave(|| {
+        shared_budgeted_fill(analyzer, cell, &built_here, build)
+    });
+    cell.wave.finish(&wave);
+    match result {
+        Ok(value) => Arc::clone(value.as_ref()),
+        Err(failure) => replay_failed_budgeted_build(
+            failure,
+            built_here.load(std::sync::atomic::Ordering::Relaxed),
+        ),
+    }
+}
+
+struct ReplayableBudgetedFailure<T> {
+    value: Arc<Accounted<ReplayableQueryCacheValue<T>>>,
+    walk_admissible: bool,
+}
+
+impl<T> CarriesReuseVerdict for ReplayableBudgetedFailure<T> {
+    fn reuse_verdict(&self) -> ReuseVerdict {
+        self.value.reuse_verdict()
+    }
+}
+
+/// Replayable budgeted whole-workspace cell returning an accounted handle
+/// whose `value()` borrows `&T` without re-replaying the receipt.
+#[doc(hidden)]
+pub fn replayable_budgeted_arc_cell<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<ReplayableQueryCacheValue<T>>,
+    build: impl FnOnce() -> T,
+) -> Arc<Accounted<ReplayableQueryCacheValue<T>>> {
+    replayable_budgeted_arc_cell_with_walk_admission(analyzer, cell, build).0
+}
+
+/// Return the shared fill's admission decision for a walk-scoped consumer.
+/// Only a stable, content-incomplete failed fill may outlive its wave.
+#[doc(hidden)]
+pub fn replayable_budgeted_arc_cell_with_walk_admission<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<ReplayableQueryCacheValue<T>>,
+    build: impl FnOnce() -> T,
+) -> (Arc<Accounted<ReplayableQueryCacheValue<T>>>, bool) {
+    budgeted_arc_cell_with_walk_admission(analyzer, cell, build, |_| true)
+}
+
+/// Publish only complete results, while still admitting stable incomplete fills
+/// to a walk-scoped consumer with their receipts.
+#[doc(hidden)]
+pub fn complete_budgeted_arc_cell_with_walk_admission<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<ReplayableQueryCacheValue<T>>,
+    build: impl FnOnce() -> T,
+) -> (Arc<Accounted<ReplayableQueryCacheValue<T>>>, bool) {
+    budgeted_arc_cell_with_walk_admission(
+        analyzer,
+        cell,
+        build,
+        QueryCacheBuildReceipt::is_complete,
+    )
+}
+
+fn budgeted_arc_cell_with_walk_admission<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<ReplayableQueryCacheValue<T>>,
+    build: impl FnOnce() -> T,
+    publish: impl Fn(&QueryCacheBuildReceipt) -> bool,
+) -> (Arc<Accounted<ReplayableQueryCacheValue<T>>>, bool) {
+    if let Some(hit) = cell.get() {
+        hit.receipt.replay();
+        let complete = hit.receipt.is_complete();
+        return (hit, complete);
+    }
+    let built_here = std::sync::atomic::AtomicBool::new(false);
+    let wave = cell.wave.join();
+    let result = wave.get_or_try_build_wave_inline(|| {
+        built_here.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _fill = crate::analyzer::AnalyzerQueryScope::for_retained_fill(analyzer);
+        let ((attempt, mut walk_admissible), mut receipt) =
+            capture_query_cache_build(analyzer, || {
+                replayable_query_cache_fill_classified(analyzer, build)
+            });
+        let attempt = attempt.and_then(|value| {
+            if !publish(&receipt) {
+                return Err(value);
+            }
+            let keys = std::mem::take(&mut receipt.keys);
+            if replayable_receipt_admitted(&receipt) {
+                Ok(value)
+            } else {
+                receipt.keys = keys;
+                walk_admissible = false;
+                Err(value)
+            }
+        });
+        // The consumer caps its own retained receipt, after its authority
+        // boundary has removed reads that it does not retain.
+        walk_admissible &= walk_incomplete_reasons(&receipt.reasons)
+            && walk_content_channels_admitted(receipt.channels);
+        let receipt = Arc::new(receipt);
+        match attempt {
+            Ok(value) => Ok(cell.charge_and_retain(ReplayableQueryCacheValue { value, receipt })),
+            Err(value) => Err(ReplayableBudgetedFailure {
+                value: Arc::new(Accounted::uncharged(ReplayableQueryCacheValue {
+                    value,
+                    receipt,
+                })),
+                walk_admissible,
+            }),
+        }
+    });
+    cell.wave.finish(&wave);
+    let (entry, walk_admissible) = match result {
+        Ok(value) => (Arc::clone(value.as_ref()), value.receipt.is_complete()),
+        Err(failure) => (Arc::clone(&failure.value), failure.walk_admissible),
+    };
+    if !built_here.load(std::sync::atomic::Ordering::Relaxed) {
+        entry.receipt.replay();
+    }
+    (entry, walk_admissible)
+}
+
+/// Like `replayable_budgeted_arc_cell`, but builds on the dedicated pool.
+#[doc(hidden)]
+pub fn replayable_budgeted_arc_cell_on_dedicated_pool<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<ReplayableQueryCacheValue<T>>,
+    build: impl FnOnce() -> T + Send,
+) -> Arc<Accounted<ReplayableQueryCacheValue<T>>> {
+    if let Some(hit) = cell.get() {
+        hit.receipt.replay();
+        return hit;
+    }
+    let built_here = std::sync::atomic::AtomicBool::new(false);
+    let wave = cell.wave.join();
+    let result = wave.get_or_try_build_on_dedicated_pool_wave(|| {
+        shared_replayable_budgeted_fill(analyzer, cell, &built_here, build)
+    });
+    cell.wave.finish(&wave);
+    replay_budgeted_wave_result(result, &built_here)
+}
+
+fn shared_replayable_budgeted_fill<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<ReplayableQueryCacheValue<T>>,
+    built_here: &std::sync::atomic::AtomicBool,
+    build: impl FnOnce() -> T,
+) -> Result<Arc<Accounted<ReplayableQueryCacheValue<T>>>, ReplayableBudgetedFailure<T>> {
+    built_here.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _fill = crate::analyzer::AnalyzerQueryScope::for_retained_fill(analyzer);
+    let (attempt, mut receipt) =
+        capture_query_cache_build(analyzer, || replayable_query_cache_fill(analyzer, build));
+    let attempt = attempt.and_then(|value| {
+        let keys = std::mem::take(&mut receipt.keys);
+        if replayable_receipt_admitted(&receipt) {
+            Ok(value)
+        } else {
+            receipt.keys = keys;
+            Err(value)
+        }
+    });
+    let receipt = Arc::new(receipt);
+    match attempt {
+        Ok(value) => Ok(cell.charge_and_retain(ReplayableQueryCacheValue { value, receipt })),
+        Err(value) => Err(ReplayableBudgetedFailure {
+            value: Arc::new(Accounted::uncharged(ReplayableQueryCacheValue {
+                value,
+                receipt,
+            })),
+            walk_admissible: false,
+        }),
+    }
+}
+
+type ReplayableBudgetedWaveResult<T> =
+    Result<Arc<Arc<Accounted<ReplayableQueryCacheValue<T>>>>, Arc<ReplayableBudgetedFailure<T>>>;
+
+fn replay_budgeted_wave_result<T>(
+    result: ReplayableBudgetedWaveResult<T>,
+    built_here: &std::sync::atomic::AtomicBool,
+) -> Arc<Accounted<ReplayableQueryCacheValue<T>>> {
+    let entry = match result {
+        Ok(value) => Arc::clone(value.as_ref()),
+        Err(failure) => Arc::clone(&failure.value),
+    };
+    if !built_here.load(std::sync::atomic::Ordering::Relaxed) {
+        entry.receipt.replay();
+    }
+    entry
+}
+
+/// Byte-capped keyed cache backed by `BudgetRegion<BudgetedKey<K>, SharedAllocation<Accounted<V>>>`.
+#[doc(hidden)]
+pub struct BudgetedKeyedCache<K, V> {
+    budget: RetentionBudget,
+    region: BudgetRegion<BudgetedKey<K>, SharedAllocation<Accounted<V>>>,
+    weigh_key: Arc<dyn Fn(&K) -> usize + Send + Sync>,
+    weigh_value: Arc<dyn Fn(&V) -> usize + Send + Sync>,
+}
+
+impl<K, V> Clone for BudgetedKeyedCache<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            budget: self.budget.clone(),
+            region: self.region.clone(),
+            weigh_key: Arc::clone(&self.weigh_key),
+            weigh_value: Arc::clone(&self.weigh_value),
+        }
+    }
+}
+
+impl<K, V> std::fmt::Debug for BudgetedKeyedCache<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BudgetedKeyedCache")
+            .field("budget_owner_id", &self.budget.owner_id())
+            .finish()
+    }
+}
+
+impl<K, V> BudgetedKeyedCache<K, V>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    V: Send + Sync + 'static,
+{
+    pub fn with_byte_cap(
+        budget: &RetentionBudget,
+        name: &'static str,
+        byte_cap: u64,
+        weigh_key: impl Fn(&K) -> usize + Send + Sync + 'static,
+        weigh_value: impl Fn(&V) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            budget: budget.clone(),
+            region: budget.region_with_byte_cap(name, byte_cap),
+            weigh_key: Arc::new(weigh_key),
+            weigh_value: Arc::new(weigh_value),
+        }
+    }
+
+    pub fn with_entry_cap(
+        budget: &RetentionBudget,
+        name: &'static str,
+        entry_cap: Option<usize>,
+        weigh_key: impl Fn(&K) -> usize + Send + Sync + 'static,
+        weigh_value: impl Fn(&V) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            budget: budget.clone(),
+            region: budget.region(name, entry_cap),
+            weigh_key: Arc::new(weigh_key),
+            weigh_value: Arc::new(weigh_value),
+        }
+    }
+
+    pub fn budget(&self) -> &RetentionBudget {
+        &self.budget
+    }
+
+    pub fn region(&self) -> &BudgetRegion<BudgetedKey<K>, SharedAllocation<Accounted<V>>> {
+        &self.region
+    }
+
+    pub fn get(&self, key: &K) -> Option<Arc<Accounted<V>>> {
+        let lookup = BudgetedKey::lookup(key.clone());
+        self.region
+            .get(&lookup)
+            .or_else(|| self.region.revive(&lookup))
+            .map(|hit| Arc::clone(hit.arc()))
+    }
+
+    pub fn insert(&self, key: K, value: V) -> Arc<Accounted<V>> {
+        let bytes = budgeted_accounted_bytes::<V>((self.weigh_value)(&value));
+        let accounted = Arc::new(Accounted::charged_with_bytes(&self.budget, value, bytes));
+        self.insert_accounted(key, Arc::clone(&accounted));
+        accounted
+    }
+
+    pub fn insert_accounted(&self, key: K, accounted: Arc<Accounted<V>>) {
+        if accounted.allocation_charge().is_charged() {
+            let key_bytes = (self.weigh_key)(&key);
+            drop(self.region.insert_shared(
+                BudgetedKey::new(key, key_bytes),
+                SharedAllocation::new(accounted),
+            ));
+        }
+    }
+
+    pub fn get_or_insert_with(&self, key: K, build: impl FnOnce() -> V) -> Arc<Accounted<V>> {
+        if let Some(hit) = self.get(&key) {
+            return hit;
+        }
+        self.insert(key, build())
+    }
+
+    pub fn invalidate(&self, key: &K) {
+        self.region.invalidate(&BudgetedKey::lookup(key.clone()));
+    }
+
+    pub fn invalidate_all(&self) {
+        self.region.invalidate_all();
+    }
+}
+
+/// Region value for a `ReplayingMemoEntry<Arc<Accounted<V>>, K>` whose inner
+/// `Accounted<V>` owns the payload charge while the entry owns only its own
+/// wrapper + receipt charge. `retained_bytes` avoids double-charging, while
+/// `eviction_bytes` includes the inner `Accounted<V>` payload so region byte
+/// caps and global LRU eviction weigh the full allocation.
+#[doc(hidden)]
+pub struct ReplayingAccountedSlot<V, K> {
+    shared: SharedAllocation<ReplayingMemoEntry<Arc<Accounted<V>>, K>>,
+    payload_bytes: usize,
+}
+
+impl<V, K> ReplayingAccountedSlot<V, K> {
+    pub fn new(entry: Arc<ReplayingMemoEntry<Arc<Accounted<V>>, K>>) -> Self {
+        let payload_bytes =
+            usize::try_from(entry.value().allocation_charge().bytes()).unwrap_or(usize::MAX);
+        Self {
+            shared: SharedAllocation::new(entry),
+            payload_bytes,
+        }
+    }
+
+    pub fn arc(&self) -> &Arc<ReplayingMemoEntry<Arc<Accounted<V>>, K>> {
+        self.shared.arc()
+    }
+}
+
+impl<V, K> RetainedBytes for ReplayingAccountedSlot<V, K> {
+    fn retained_bytes(&self) -> usize {
+        if self.shared.arc().value().allocation_charge().is_charged() {
+            self.shared.retained_bytes()
+        } else {
+            usize::MAX
+        }
+    }
+
+    fn eviction_bytes(&self) -> usize {
+        self.shared
+            .eviction_bytes()
+            .saturating_add(self.payload_bytes)
+    }
+
+    fn reclaimable_bytes_as_resident(
+        &self,
+        entry_charge: u64,
+        backing: u64,
+        already_selected_shared: usize,
+        owner_accounted: &Arc<std::sync::atomic::AtomicU64>,
+    ) -> Option<(u64, bool)> {
+        self.shared.reclaimable_bytes_as_resident(
+            entry_charge,
+            backing,
+            already_selected_shared,
+            owner_accounted,
+        )
+    }
+
+    fn residency_charge(&self) -> Option<&brokk_bifrost_core::retention_budget::AllocationCharge> {
+        self.shared.residency_charge()
+    }
+}
+
+impl<V: Send + Sync + 'static, K: Send + Sync + 'static> SharedValue
+    for ReplayingAccountedSlot<V, K>
+{
+    type Shared = ReplayingMemoEntry<Arc<Accounted<V>>, K>;
+
+    fn shared(&self) -> &Arc<Self::Shared> {
+        self.shared.arc()
+    }
+
+    fn rewrap(shared: Arc<Self::Shared>) -> Self {
+        Self::new(shared)
+    }
+}
+
+/// Region value for a `ReplayingMemoEntry<Arc<V>, K>` where `V: SelfCharged`
+/// owns its own payload charge (e.g. `StatementFactRows` with
+/// `LazyRetentionCharge`), while the entry owns its own wrapper + receipt
+/// charge. Mirrors [`ReplayingAccountedSlot`] without changing `Arc<V>` return
+/// types.
+#[doc(hidden)]
+pub struct ReplayingSelfChargedSlot<V: SelfCharged, K> {
+    shared: SharedAllocation<ReplayingMemoEntry<Arc<V>, K>>,
+    payload_bytes: usize,
+}
+
+impl<V: SelfCharged, K> ReplayingSelfChargedSlot<V, K> {
+    pub fn new(entry: Arc<ReplayingMemoEntry<Arc<V>, K>>) -> Self {
+        let payload_bytes =
+            usize::try_from(entry.value().allocation_charge().bytes()).unwrap_or(usize::MAX);
+        Self {
+            shared: SharedAllocation::new(entry),
+            payload_bytes,
+        }
+    }
+
+    pub fn arc(&self) -> &Arc<ReplayingMemoEntry<Arc<V>, K>> {
+        self.shared.arc()
+    }
+}
+
+impl<V: SelfCharged, K> RetainedBytes for ReplayingSelfChargedSlot<V, K> {
+    fn retained_bytes(&self) -> usize {
+        if self.shared.arc().value().allocation_charge().is_charged() {
+            self.shared.retained_bytes()
+        } else {
+            usize::MAX
+        }
+    }
+
+    fn eviction_bytes(&self) -> usize {
+        self.shared
+            .eviction_bytes()
+            .saturating_add(self.payload_bytes)
+    }
+
+    fn reclaimable_bytes_as_resident(
+        &self,
+        entry_charge: u64,
+        backing: u64,
+        already_selected_shared: usize,
+        owner_accounted: &Arc<std::sync::atomic::AtomicU64>,
+    ) -> Option<(u64, bool)> {
+        self.shared.reclaimable_bytes_as_resident(
+            entry_charge,
+            backing,
+            already_selected_shared,
+            owner_accounted,
+        )
+    }
+
+    fn residency_charge(&self) -> Option<&brokk_bifrost_core::retention_budget::AllocationCharge> {
+        self.shared.residency_charge()
+    }
+}
+
+impl<V: SelfCharged + Send + Sync + 'static, K: Send + Sync + 'static> SharedValue
+    for ReplayingSelfChargedSlot<V, K>
+{
+    type Shared = ReplayingMemoEntry<Arc<V>, K>;
+
+    fn shared(&self) -> &Arc<Self::Shared> {
+        self.shared.arc()
+    }
+
+    fn rewrap(shared: Arc<Self::Shared>) -> Self {
+        Self::new(shared)
+    }
+}
+
+// These regions belong to warm analyzer caches and may be read by later requests.
+fn retainable_process_entry<V, K>(entry: &ReplayingMemoEntry<V, K>) -> bool {
+    let retainable = entry
+        .retainable_in(brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Process);
+    if !retainable {
+        brokk_bifrost_core::profile_count!("memo.not_retained.process", 1);
+    }
+    retainable
+}
+
+#[doc(hidden)]
+pub fn charge_and_insert_replaying_self_charged_entry<K, V>(
+    budget: &RetentionBudget,
+    region: &BudgetRegion<K, ReplayingSelfChargedSlot<V, crate::analyzer::ReadKey>>,
+    key: K,
+    mut entry: ReplayingMemoEntry<Arc<V>, crate::analyzer::ReadKey>,
+) -> Arc<ReplayingMemoEntry<Arc<V>, crate::analyzer::ReadKey>>
+where
+    K: Clone + Eq + Hash + Send + Sync + RetainedBytes + 'static,
+    V: SelfCharged + Send + Sync + 'static,
+{
+    if !retainable_process_entry(&entry) {
+        return Arc::new(entry);
+    }
+    if entry.value().allocation_charge().is_charged() {
+        entry.charge_allocated(budget, allocated_read_key_bytes);
+    }
+    let entry = Arc::new(entry);
+    if entry.allocation_charge().is_charged() && entry.value().allocation_charge().is_charged() {
+        drop(region.insert_shared(key, ReplayingSelfChargedSlot::new(Arc::clone(&entry))));
+    }
+    entry
+}
+
+/// Charge a `ReplayingMemoEntry` using allocated storage and insert it into a
+/// `BudgetRegion` as a revivable `SharedAllocation`, leaving uncharged
+/// (refused) entries request-local.
+#[doc(hidden)]
+pub fn charge_and_insert_replaying_entry<K, V>(
+    budget: &RetentionBudget,
+    region: &BudgetRegion<K, SharedAllocation<ReplayingMemoEntry<V, crate::analyzer::ReadKey>>>,
+    key: K,
+    mut entry: ReplayingMemoEntry<V, crate::analyzer::ReadKey>,
+) -> Arc<ReplayingMemoEntry<V, crate::analyzer::ReadKey>>
+where
+    K: Clone + Eq + Hash + Send + Sync + RetainedBytes + 'static,
+    V: Send + Sync + 'static,
+{
+    if !retainable_process_entry(&entry) {
+        return Arc::new(entry);
+    }
+    entry.charge_allocated(budget, allocated_read_key_bytes);
+    let entry = Arc::new(entry);
+    if entry.allocation_charge().is_charged() {
+        drop(region.insert_shared(key, SharedAllocation::new(Arc::clone(&entry))));
+    }
+    entry
+}
+
+/// Charge a `ReplayingMemoEntry<Arc<Accounted<V>>, ReadKey>`'s own wrapper and
+/// receipt bytes (the `Accounted<V>` already owns the payload charge) and
+/// insert it into a `BudgetRegion` using [`ReplayingAccountedSlot`].
+#[doc(hidden)]
+pub fn charge_and_insert_replaying_accounted_entry<K, V>(
+    budget: &RetentionBudget,
+    region: &BudgetRegion<K, ReplayingAccountedSlot<V, crate::analyzer::ReadKey>>,
+    key: K,
+    mut entry: ReplayingMemoEntry<Arc<Accounted<V>>, crate::analyzer::ReadKey>,
+) -> Arc<ReplayingMemoEntry<Arc<Accounted<V>>, crate::analyzer::ReadKey>>
+where
+    K: Clone + Eq + Hash + Send + Sync + RetainedBytes + 'static,
+    V: Send + Sync + 'static,
+{
+    if !retainable_process_entry(&entry) {
+        return Arc::new(entry);
+    }
+    if entry.value().allocation_charge().is_charged() {
+        entry.charge_allocated(budget, allocated_read_key_bytes);
+    }
+    let entry = Arc::new(entry);
+    if entry.allocation_charge().is_charged() && entry.value().allocation_charge().is_charged() {
+        drop(region.insert_shared(key, ReplayingAccountedSlot::new(Arc::clone(&entry))));
+    }
+    entry
+}
+
+type ReplayingEntryRegion<K, V> =
+    BudgetRegion<BudgetedKey<K>, SharedAllocation<ReplayingMemoEntry<V, crate::analyzer::ReadKey>>>;
+
+/// Replaying memo backed by a budgeted `BudgetRegion` storing
+/// `SharedAllocation<ReplayingMemoEntry<V, ReadKey>>`.
+#[doc(hidden)]
+pub struct BudgetedReplayingCache<K, V> {
+    budget: RetentionBudget,
+    region: ReplayingEntryRegion<K, V>,
+    memo: ReplayingMemo<ReplayingEntryRegion<K, V>>,
+    weigh_key: Arc<dyn Fn(&K) -> usize + Send + Sync>,
+}
+
+impl<K, V> Clone for BudgetedReplayingCache<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            budget: self.budget.clone(),
+            region: self.region.clone(),
+            memo: self.memo.clone(),
+            weigh_key: Arc::clone(&self.weigh_key),
+        }
+    }
+}
+
+impl<K, V> BudgetedReplayingCache<K, V>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    V: Send + Sync + 'static,
+{
+    pub fn with_byte_cap(
+        budget: &RetentionBudget,
+        name: &'static str,
+        byte_cap: u64,
+        weigh_key: impl Fn(&K) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        let region = budget.region_with_byte_cap(name, byte_cap);
+        Self {
+            budget: budget.clone(),
+            region: region.clone(),
+            memo: ReplayingMemo::new(region),
+            weigh_key: Arc::new(weigh_key),
+        }
+    }
+
+    pub fn with_entry_cap(
+        budget: &RetentionBudget,
+        name: &'static str,
+        entry_cap: Option<usize>,
+        weigh_key: impl Fn(&K) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        let region = budget.region(name, entry_cap);
+        Self {
+            budget: budget.clone(),
+            region: region.clone(),
+            memo: ReplayingMemo::new(region),
+            weigh_key: Arc::new(weigh_key),
+        }
+    }
+
+    pub fn budget(&self) -> &RetentionBudget {
+        &self.budget
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn region(
+        &self,
+    ) -> &BudgetRegion<
+        BudgetedKey<K>,
+        SharedAllocation<ReplayingMemoEntry<V, crate::analyzer::ReadKey>>,
+    > {
+        &self.region
+    }
+
+    pub fn invalidate_all(&self) {
+        self.memo.invalidate_all();
+    }
+
+    pub fn read<A: MemoAttribution<Key = crate::analyzer::ReadKey>, E>(
+        &self,
+        attribution: &MemoCapability<A>,
+        read: impl FnOnce(
+            &BudgetRegion<
+                BudgetedKey<K>,
+                SharedAllocation<ReplayingMemoEntry<V, crate::analyzer::ReadKey>>,
+            >,
+            &MemoReadCapture<'_, A>,
+        ) -> Result<Arc<ReplayingMemoEntry<V, crate::analyzer::ReadKey>>, E>,
+    ) -> Result<ReplayedMemoValue<V, crate::analyzer::ReadKey>, E> {
+        self.memo.read(attribution, read)
+    }
+
+    pub fn get_entry(
+        region: &BudgetRegion<
+            BudgetedKey<K>,
+            SharedAllocation<ReplayingMemoEntry<V, crate::analyzer::ReadKey>>,
+        >,
+        key: &K,
+    ) -> Option<Arc<ReplayingMemoEntry<V, crate::analyzer::ReadKey>>> {
+        let lookup = BudgetedKey::lookup(key.clone());
+        region
+            .get(&lookup)
+            .or_else(|| region.revive(&lookup))
+            .map(|hit| Arc::clone(hit.arc()))
+    }
+
+    pub fn retain_entry(
+        &self,
+        region: &BudgetRegion<
+            BudgetedKey<K>,
+            SharedAllocation<ReplayingMemoEntry<V, crate::analyzer::ReadKey>>,
+        >,
+        key: K,
+        entry: ReplayingMemoEntry<V, crate::analyzer::ReadKey>,
+    ) -> Arc<ReplayingMemoEntry<V, crate::analyzer::ReadKey>> {
+        let key_bytes = (self.weigh_key)(&key);
+        charge_and_insert_replaying_entry(
+            &self.budget,
+            region,
+            BudgetedKey::new(key, key_bytes),
+            entry,
+        )
+    }
+}
+
+/// Replaying memo for values whose payload is charged on `Accounted`.
+#[doc(hidden)]
+pub type BudgetedReplayingAccountedCache<K, V> = BudgetedReplayingSelfChargedCache<K, Accounted<V>>;
+
+/// Replaying cache for a value that owns its payload charge.
+#[doc(hidden)]
+pub struct BudgetedReplayingSelfChargedCache<K, V: SelfCharged> {
+    budget: RetentionBudget,
+    region: BudgetRegion<BudgetedKey<K>, ReplayingSelfChargedSlot<V, crate::analyzer::ReadKey>>,
+    memo: ReplayingMemo<
+        BudgetRegion<BudgetedKey<K>, ReplayingSelfChargedSlot<V, crate::analyzer::ReadKey>>,
+    >,
+    weigh_key: Arc<dyn Fn(&K) -> usize + Send + Sync>,
+}
+
+impl<K, V: SelfCharged> Clone for BudgetedReplayingSelfChargedCache<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            budget: self.budget.clone(),
+            region: self.region.clone(),
+            memo: self.memo.clone(),
+            weigh_key: Arc::clone(&self.weigh_key),
+        }
+    }
+}
+
+impl<K, V> BudgetedReplayingSelfChargedCache<K, V>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    V: SelfCharged + Send + Sync + 'static,
+{
+    pub fn with_byte_cap(
+        budget: &RetentionBudget,
+        name: &'static str,
+        byte_cap: u64,
+        weigh_key: impl Fn(&K) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        let region = budget.region_with_byte_cap(name, byte_cap);
+        Self {
+            budget: budget.clone(),
+            region: region.clone(),
+            memo: ReplayingMemo::new(region),
+            weigh_key: Arc::new(weigh_key),
+        }
+    }
+
+    pub fn with_entry_cap(
+        budget: &RetentionBudget,
+        name: &'static str,
+        entry_cap: Option<usize>,
+        weigh_key: impl Fn(&K) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        let region = budget.region(name, entry_cap);
+        Self {
+            budget: budget.clone(),
+            region: region.clone(),
+            memo: ReplayingMemo::new(region),
+            weigh_key: Arc::new(weigh_key),
+        }
+    }
+
+    pub fn budget(&self) -> &RetentionBudget {
+        &self.budget
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn region(
+        &self,
+    ) -> &BudgetRegion<BudgetedKey<K>, ReplayingSelfChargedSlot<V, crate::analyzer::ReadKey>> {
+        &self.region
+    }
+
+    pub fn invalidate_all(&self) {
+        self.memo.invalidate_all();
+    }
+
+    pub fn read<A: MemoAttribution<Key = crate::analyzer::ReadKey>, E>(
+        &self,
+        attribution: &MemoCapability<A>,
+        read: impl FnOnce(
+            &BudgetRegion<BudgetedKey<K>, ReplayingSelfChargedSlot<V, crate::analyzer::ReadKey>>,
+            &MemoReadCapture<'_, A>,
+        )
+            -> Result<Arc<ReplayingMemoEntry<Arc<V>, crate::analyzer::ReadKey>>, E>,
+    ) -> Result<ReplayedMemoValue<Arc<V>, crate::analyzer::ReadKey>, E> {
+        self.memo.read(attribution, read)
+    }
+
+    /// Check for a live entry without recording reads or filling the cache.
+    pub fn contains_live(&self, key: &K) -> bool {
+        self.region.get(&BudgetedKey::lookup(key.clone())).is_some()
+    }
+
+    /// Replay a retained hit without entering an attribution boundary on a miss.
+    pub fn get<A: MemoAttribution<Key = crate::analyzer::ReadKey>>(
+        &self,
+        key: &K,
+        attribution: impl FnOnce() -> MemoCapability<A>,
+    ) -> Option<ReplayedMemoValue<Arc<V>, crate::analyzer::ReadKey>> {
+        let entry = Self::get_entry(&self.region, key)?;
+        Some(
+            self.memo
+                .read(&attribution(), |_, _| {
+                    Ok::<_, std::convert::Infallible>(entry)
+                })
+                .expect("replaying an existing entry is infallible"),
+        )
+    }
+
+    pub fn get_entry(
+        region: &BudgetRegion<
+            BudgetedKey<K>,
+            ReplayingSelfChargedSlot<V, crate::analyzer::ReadKey>,
+        >,
+        key: &K,
+    ) -> Option<Arc<ReplayingMemoEntry<Arc<V>, crate::analyzer::ReadKey>>> {
+        let lookup = BudgetedKey::lookup(key.clone());
+        region
+            .get(&lookup)
+            .or_else(|| region.revive(&lookup))
+            .map(|hit| Arc::clone(hit.arc()))
+    }
+
+    pub fn retain_entry(
+        &self,
+        region: &BudgetRegion<
+            BudgetedKey<K>,
+            ReplayingSelfChargedSlot<V, crate::analyzer::ReadKey>,
+        >,
+        key: K,
+        entry: ReplayingMemoEntry<Arc<V>, crate::analyzer::ReadKey>,
+    ) -> Arc<ReplayingMemoEntry<Arc<V>, crate::analyzer::ReadKey>> {
+        let key_bytes = (self.weigh_key)(&key);
+        charge_and_insert_replaying_self_charged_entry(
+            &self.budget,
+            region,
+            BudgetedKey::new(key, key_bytes),
+            entry,
+        )
+    }
+}
+
+type SelfChargedAdmitter<T> = Arc<dyn Fn(&T, &RetentionBudget) -> bool + Send + Sync>;
+
+/// Single-key budgeted cell for a `SelfCharged` value (such as one holding a
+/// `LazyRetentionCharge`) that returns `Arc<T>` directly without changing
+/// external trait signatures.
+#[doc(hidden)]
+pub struct BudgetedSelfChargedCell<T: SelfCharged> {
+    budget: RetentionBudget,
+    region: BudgetRegion<BudgetedCellKey, SharedAllocation<T>>,
+    charge: SelfChargedAdmitter<T>,
+    wave: TransientWave<Arc<T>>,
+}
+
+impl<T: SelfCharged> std::fmt::Debug for BudgetedSelfChargedCell<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BudgetedSelfChargedCell")
+            .field("budget_owner_id", &self.budget.owner_id())
+            .finish()
+    }
+}
+
+impl<T: SelfCharged + Send + Sync + 'static> BudgetedSelfChargedCell<T> {
+    pub fn new(
+        budget: &RetentionBudget,
+        name: &'static str,
+        charge: impl Fn(&T, &RetentionBudget) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            budget: budget.clone(),
+            region: budget.region(name, None),
+            charge: Arc::new(charge),
+            wave: TransientWave::new(),
+        }
+    }
+
+    pub fn get(&self) -> Option<Arc<T>> {
+        self.region
+            .get(&BudgetedCellKey)
+            .or_else(|| self.region.revive(&BudgetedCellKey))
+            .map(|hit| Arc::clone(hit.arc()))
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.get().is_some()
+    }
+
+    pub fn invalidate_all(&self) {
+        self.region.invalidate_all();
+    }
+
+    fn charge_and_retain(&self, value: T) -> Arc<T> {
+        let value = Arc::new(value);
+        if (self.charge)(&value, &self.budget) && value.allocation_charge().is_charged() {
+            drop(
+                self.region
+                    .insert_shared(BudgetedCellKey, SharedAllocation::new(Arc::clone(&value))),
+            );
+        }
+        value
+    }
+}
+
+#[doc(hidden)]
+pub fn complete_budgeted_self_charged_cell_pool<T: SelfCharged + Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedSelfChargedCell<T>,
+    build_parallel: impl FnOnce() -> T,
+    build_serial: impl FnOnce() -> T,
+) -> Arc<T> {
+    if let Some(hit) = cell.get() {
+        return hit;
+    }
+    let built_here = std::sync::atomic::AtomicBool::new(false);
+    let wave = cell.wave.join();
+    let result = wave.get_or_try_build_wave(
+        || {
+            built_here.store(true, std::sync::atomic::Ordering::Relaxed);
+            let (attempt, receipt) = capture_query_cache_build(analyzer, || {
+                complete_query_cache_fill(analyzer, build_parallel)
+            });
+            match attempt {
+                Ok(value) => Ok(cell.charge_and_retain(value)),
+                Err(value) => Err(FailedQueryCacheBuild {
+                    value: Arc::new(value),
+                    receipt,
+                }),
+            }
+        },
+        || {
+            built_here.store(true, std::sync::atomic::Ordering::Relaxed);
+            let (attempt, receipt) = capture_query_cache_build(analyzer, || {
+                complete_query_cache_fill(analyzer, build_serial)
+            });
+            match attempt {
+                Ok(value) => Ok(cell.charge_and_retain(value)),
+                Err(value) => Err(FailedQueryCacheBuild {
+                    value: Arc::new(value),
+                    receipt,
+                }),
+            }
+        },
+    );
+    cell.wave.finish(&wave);
+    match result {
+        Ok(value) => Arc::clone(value.as_ref()),
+        Err(failure) => replay_failed_query_cache_build(
+            failure,
+            built_here.load(std::sync::atomic::Ordering::Relaxed),
+        ),
+    }
+}
+
+struct FailedOptionalSelfChargedBuild<T> {
+    value: Option<Arc<T>>,
+    receipt: QueryCacheBuildReceipt,
+}
+
+impl<T> CarriesReuseVerdict for FailedOptionalSelfChargedBuild<T> {
+    fn reuse_verdict(&self) -> ReuseVerdict {
+        self.receipt.reuse_verdict()
+    }
+}
+
+#[doc(hidden)]
+pub fn complete_budgeted_self_charged_cell_pool_while<T: SelfCharged + Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedSelfChargedCell<T>,
+    keep_going: &impl Fn() -> bool,
+    parallel: impl FnOnce() -> Option<T>,
+    serial: impl FnOnce() -> Option<T>,
+) -> Option<Arc<T>> {
+    if let Some(hit) = cell.get() {
+        return Some(hit);
+    }
+    let built_here = std::sync::atomic::AtomicBool::new(false);
+    let wave = cell.wave.join();
+    let result = wave.get_or_try_build_wave_while(
+        keep_going,
+        || {
+            built_here.store(true, std::sync::atomic::Ordering::Relaxed);
+            let (attempt, receipt) = capture_query_cache_build(analyzer, || {
+                complete_query_cache_fill(analyzer, parallel)
+            });
+            match attempt {
+                Ok(Some(value)) => Ok(cell.charge_and_retain(value)),
+                Ok(None) => Err(FailedOptionalSelfChargedBuild {
+                    value: None,
+                    receipt,
+                }),
+                Err(value) => Err(FailedOptionalSelfChargedBuild {
+                    value: value.map(Arc::new),
+                    receipt,
+                }),
+            }
+        },
+        || {
+            built_here.store(true, std::sync::atomic::Ordering::Relaxed);
+            let (attempt, receipt) =
+                capture_query_cache_build(analyzer, || complete_query_cache_fill(analyzer, serial));
+            match attempt {
+                Ok(Some(value)) => Ok(cell.charge_and_retain(value)),
+                Ok(None) => Err(FailedOptionalSelfChargedBuild {
+                    value: None,
+                    receipt,
+                }),
+                Err(value) => Err(FailedOptionalSelfChargedBuild {
+                    value: value.map(Arc::new),
+                    receipt,
+                }),
+            }
+        },
+    );
+    cell.wave.finish(&wave);
+    match result {
+        Ok(value) => value.map(|inner| Arc::clone(inner.as_ref())),
+        Err(failure) => {
+            if !built_here.load(std::sync::atomic::Ordering::Relaxed) {
+                failure.receipt.replay();
+            }
+            failure.value.as_ref().map(Arc::clone)
+        }
+    }
 }
 
 /// Completed values stay cached; only deterministic failed waves are shared.
@@ -678,17 +2552,25 @@ pub fn complete_query_cache_pool<T: Send + Sync + 'static>(
     build_parallel: impl FnOnce() -> T,
     build_serial: impl FnOnce() -> T,
 ) -> Arc<T> {
+    let built_here = std::sync::atomic::AtomicBool::new(false);
     memo.get_or_try_build_wave(
-        || shared_query_cache_fill(analyzer, build_parallel),
-        || shared_query_cache_fill(analyzer, build_serial),
+        || shared_query_cache_fill(analyzer, &built_here, build_parallel),
+        || shared_query_cache_fill(analyzer, &built_here, build_serial),
     )
-    .unwrap_or_else(|failure| replay_failed_query_cache_build(failure))
+    .unwrap_or_else(|failure| {
+        replay_failed_query_cache_build(
+            failure,
+            built_here.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    })
 }
 
 fn shared_optional_query_cache_fill<T>(
     analyzer: &dyn IAnalyzer,
+    built_here: &std::sync::atomic::AtomicBool,
     build: impl FnOnce() -> Option<T>,
 ) -> Result<T, QueryCacheBuildReceipt> {
+    built_here.store(true, std::sync::atomic::Ordering::Relaxed);
     let (attempt, receipt) =
         capture_query_cache_build(analyzer, || complete_query_cache_fill(analyzer, build));
     match attempt {
@@ -706,37 +2588,18 @@ pub fn complete_query_cache_pool_while<T: Send + Sync + 'static>(
     parallel: impl FnOnce() -> Option<T>,
     serial: impl FnOnce() -> Option<T>,
 ) -> Option<Arc<T>> {
+    let built_here = std::sync::atomic::AtomicBool::new(false);
     memo.get_or_try_build_wave_while(
         keep_going,
-        || shared_optional_query_cache_fill(analyzer, parallel),
-        || shared_optional_query_cache_fill(analyzer, serial),
+        || shared_optional_query_cache_fill(analyzer, &built_here, parallel),
+        || shared_optional_query_cache_fill(analyzer, &built_here, serial),
     )
     .unwrap_or_else(|failure| {
-        failure.replay();
+        if !built_here.load(std::sync::atomic::Ordering::Relaxed) {
+            failure.replay();
+        }
         None
     })
-}
-
-/// Preserve a store-only memo's pool-independent wait policy.
-#[doc(hidden)]
-pub fn complete_query_cache_pool_independent<T: Send + Sync + 'static>(
-    analyzer: &dyn IAnalyzer,
-    memo: &crate::analyzer::pool_memo::PoolSafeMemo<T>,
-    build: impl FnOnce() -> T,
-) -> Arc<T> {
-    memo.get_or_try_build_pool_independent_wave(|| shared_query_cache_fill(analyzer, build))
-        .unwrap_or_else(|failure| replay_failed_query_cache_build(failure))
-}
-
-/// The dedicated-pool variant preserves the caller's existing execution seam.
-#[doc(hidden)]
-pub fn complete_query_cache_on_dedicated_pool<T: Send + Sync + 'static>(
-    analyzer: &dyn IAnalyzer,
-    memo: &crate::analyzer::pool_memo::PoolSafeMemo<T>,
-    build: impl FnOnce() -> T + Send,
-) -> Arc<T> {
-    memo.get_or_try_build_on_dedicated_pool_wave(|| shared_query_cache_fill(analyzer, build))
-        .unwrap_or_else(|failure| replay_failed_query_cache_build(failure))
 }
 
 /// Values without retained failure evidence cannot replay an incomplete read
@@ -764,6 +2627,13 @@ pub fn replayable_query_cache_fill<T>(
     analyzer: &dyn IAnalyzer,
     build: impl FnOnce() -> T,
 ) -> Result<T, T> {
+    replayable_query_cache_fill_classified(analyzer, build).0
+}
+
+fn replayable_query_cache_fill_classified<T>(
+    analyzer: &dyn IAnalyzer,
+    build: impl FnOnce() -> T,
+) -> (Result<T, T>, bool) {
     let _fill = crate::analyzer::AnalyzerQueryScope::for_retained_fill(analyzer);
     let generation_before = analyzer.project().analysis_generation();
     let ((value, incompleteness), reads) =
@@ -773,6 +2643,7 @@ pub fn replayable_query_cache_fill<T>(
             let value = build();
             (value, scope.captured_read_incompleteness())
         });
+    let content_incomplete = walk_incomplete_reasons(&incompleteness);
     let mut incomplete = false;
     for reason in incompleteness {
         // A reason of an input the request pinned is forwarded as a
@@ -785,9 +2656,12 @@ pub fn replayable_query_cache_fill<T>(
     let cancelled = analyzer
         .active_query_cancellation()
         .is_some_and(|token| token.is_cancelled());
+    let channels = reads.channels();
+    let content_channels = walk_content_channels_admitted(channels);
+    let walk_admissible = content_incomplete && !snapshot_changed && !cancelled && content_channels;
     if incomplete
         || snapshot_changed
-        || reads.execution_dependences() > 0
+        || !retention_channels_admitted(reads.channels())
         || reads.reuse_refused()
         || cancelled
     {
@@ -806,12 +2680,23 @@ pub fn replayable_query_cache_fill<T>(
             && !cancelled
             && !reads.reuse_refused()
             && reads.execution_dependences() == reads.request_pinned_dependences();
-        if !request_pinned_only {
+        if !request_pinned_only
+            && (snapshot_changed
+                || cancelled
+                || reads.channels().has_unexplained_execution_dependence())
+        {
             crate::analyzer::i_analyzer::join_execution_dependence(analyzer);
+        } else if reads.reuse_refused() {
+            let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused);
+            analyzer.record_attributed_dependences(
+                crate::analyzer::ReadLedger::mark_refused_dependences,
+                1,
+            );
+            analyzer.join_reuse_verdict(verdict);
         }
-        Err(value)
+        (Err(value), walk_admissible)
     } else {
-        Ok(value)
+        (Ok(value), true)
     }
 }
 
@@ -907,31 +2792,130 @@ pub fn replayable_optional_query_cache_value<T>(
     }
 }
 
-/// Whole-workspace projections use the same 64 MiB ceiling as the field-slot
-/// cache: bound both the answer and its complete invalidation evidence.
-const REPLAYABLE_QUERY_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+/// Whole-workspace projections use a 64 MiB per-region byte ceiling within the
+/// owner's `RetentionBudget`: bound both the answer and its complete
+/// invalidation evidence.
+pub const REPLAYABLE_QUERY_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[doc(hidden)]
-pub type ReplayableQueryCache<K, T> = moka::sync::Cache<K, Arc<ReplayableQueryCacheValue<T>>>;
+pub struct ReplayableQueryCache<K, T> {
+    budget: RetentionBudget,
+    region: BudgetRegion<BudgetedKey<K>, SharedAllocation<Accounted<ReplayableQueryCacheValue<T>>>>,
+    weigh_key: Arc<dyn Fn(&K) -> usize + Send + Sync>,
+    weigh_value: Arc<dyn Fn(&T) -> usize + Send + Sync>,
+}
+
+impl<K, T> Clone for ReplayableQueryCache<K, T> {
+    fn clone(&self) -> Self {
+        Self {
+            budget: self.budget.clone(),
+            region: self.region.clone(),
+            weigh_key: Arc::clone(&self.weigh_key),
+            weigh_value: Arc::clone(&self.weigh_value),
+        }
+    }
+}
+
+impl<K, T> std::fmt::Debug for ReplayableQueryCache<K, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplayableQueryCache")
+            .field("budget_owner_id", &self.budget.owner_id())
+            .finish()
+    }
+}
+
+impl<K, T> ReplayableQueryCache<K, T>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
+    pub fn get(&self, key: &K) -> Option<Arc<Accounted<ReplayableQueryCacheValue<T>>>> {
+        let lookup = BudgetedKey::lookup(key.clone());
+        self.region
+            .get(&lookup)
+            .or_else(|| self.region.revive(&lookup))
+            .map(|hit| Arc::clone(hit.arc()))
+    }
+
+    pub fn run_pending_tasks(&self) {
+        self.budget.run_pending_tasks();
+    }
+
+    pub fn insert(
+        &self,
+        key: K,
+        entry: ReplayableQueryCacheValue<T>,
+    ) -> Arc<Accounted<ReplayableQueryCacheValue<T>>> {
+        let payload_bytes = budgeted_accounted_bytes::<ReplayableQueryCacheValue<T>>(
+            entry
+                .allocated_receipt_bytes()
+                .saturating_add(2 * std::mem::size_of::<usize>())
+                .saturating_add((self.weigh_value)(&entry.value)),
+        );
+        let accounted = Arc::new(Accounted::charged_with_bytes(
+            &self.budget,
+            entry,
+            payload_bytes,
+        ));
+        if accounted.allocation_charge().is_charged() {
+            let key_bytes = (self.weigh_key)(&key);
+            drop(self.region.insert_shared(
+                BudgetedKey::new(key, key_bytes),
+                SharedAllocation::new(Arc::clone(&accounted)),
+            ));
+        }
+        accounted
+    }
+
+    pub fn invalidate_all(&self) {
+        self.region.invalidate_all();
+    }
+
+    pub fn region(
+        &self,
+    ) -> &BudgetRegion<BudgetedKey<K>, SharedAllocation<Accounted<ReplayableQueryCacheValue<T>>>>
+    {
+        &self.region
+    }
+}
 
 #[doc(hidden)]
 pub fn build_replayable_query_cache<K, T>(
+    budget: &RetentionBudget,
+    name: &'static str,
     weigh: impl Fn(&T) -> usize + Send + Sync + 'static,
 ) -> ReplayableQueryCache<K, T>
 where
-    K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Send + Sync + 'static,
 {
-    brokk_bifrost_core::analyzer::weighted_cache::build_weighted_cache(
+    build_replayable_query_cache_with_cap(
+        budget,
+        name,
         REPLAYABLE_QUERY_CACHE_BYTES,
-        move |_: &K, entry: &Arc<ReplayableQueryCacheValue<T>>| {
-            let bytes = std::mem::size_of::<K>()
-                + std::mem::size_of::<ReplayableQueryCacheValue<T>>()
-                + entry.retained_receipt_bytes()
-                + weigh(&entry.value);
-            u32::try_from(bytes).unwrap_or(u32::MAX)
-        },
+        |_| std::mem::size_of::<K>(),
+        weigh,
     )
+}
+
+#[doc(hidden)]
+pub fn build_replayable_query_cache_with_cap<K, T>(
+    budget: &RetentionBudget,
+    name: &'static str,
+    byte_cap: u64,
+    weigh_key: impl Fn(&K) -> usize + Send + Sync + 'static,
+    weigh_value: impl Fn(&T) -> usize + Send + Sync + 'static,
+) -> ReplayableQueryCache<K, T>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
+    ReplayableQueryCache {
+        budget: budget.clone(),
+        region: budget.region_with_byte_cap(name, byte_cap),
+        weigh_key: Arc::new(weigh_key),
+        weigh_value: Arc::new(weigh_value),
+    }
 }
 
 /// Deadline-sensitive readers never wait behind another request's build.
@@ -941,21 +2925,17 @@ pub fn read_replayable_query_cache<K, T>(
     cache: &ReplayableQueryCache<K, T>,
     key: &K,
     build: impl FnOnce() -> Result<ReplayableQueryCacheValue<T>, ReplayableQueryCacheValue<T>>,
-) -> Arc<ReplayableQueryCacheValue<T>>
+) -> Arc<Accounted<ReplayableQueryCacheValue<T>>>
 where
-    K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Send + Sync + 'static,
 {
     if let Some(entry) = cache.get(key) {
         return entry;
     }
     match build() {
-        Ok(entry) => {
-            let entry = Arc::new(entry);
-            cache.insert(key.clone(), Arc::clone(&entry));
-            entry
-        }
-        Err(entry) => Arc::new(entry),
+        Ok(entry) => cache.insert(key.clone(), entry),
+        Err(entry) => Arc::new(Accounted::uncharged(entry)),
     }
 }
 
@@ -968,14 +2948,19 @@ pub type ReplayableDescendantMemo = ReplayableQueryCache<
 /// A descendant memo keyed by `K`: the index variant, or a language's richer
 /// key such as the variant and the model view.
 #[doc(hidden)]
-pub fn new_replayable_descendant_memo<K>() -> ReplayableQueryCache<
+pub fn new_replayable_descendant_memo<K>(
+    budget: &RetentionBudget,
+    name: &'static str,
+) -> ReplayableQueryCache<
     K,
     Option<brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex>,
 >
 where
-    K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + Sync + 'static,
 {
     build_replayable_query_cache(
+        budget,
+        name,
         |value: &Option<brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex>| {
             value
                 .as_ref()
@@ -1069,6 +3054,87 @@ pub fn complete_descendant_query(
     )
 }
 
+/// Read a descendant memo whose complete fill may be retained under one
+/// covering read instead of its own receipt (#14951, #19593).
+///
+/// A hit replays the retained receipt; a cold fill records live and is never
+/// replayed a second time by this function, so the filling request keeps
+/// exactly one recording of its reads. A complete fill whose receipt is over
+/// `MAX_REPLAYABLE_RECEIPT_BYTES` and refused for nothing else is retained
+/// with `cover`'s read in place of that receipt, so later requests reuse it
+/// instead of rebuilding the index. `cover` must name a fact whose answer
+/// digest is taken over the whole value: a consumer that replays the read is
+/// verified by recomputing that fact. `cover` returns `None` when it stops
+/// early, for example on the scope's cancellation; the fill is then not
+/// retained. A caller without a cover passes `None`. Every other refusal --
+/// an incomplete, unattributed, budgeted, request-pinned or cancelled fill,
+/// or a generation change while covering -- stays uncharged and unretained.
+#[doc(hidden)]
+pub fn read_covered_descendant_cache<K, T>(
+    analyzer: &dyn IAnalyzer,
+    scope: &brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope<'_>,
+    cache: &ReplayableQueryCache<K, Option<T>>,
+    key: &K,
+    build: impl FnOnce() -> Option<T>,
+    cover: Option<impl FnOnce(&T) -> Option<crate::analyzer::ReadKey>>,
+) -> Arc<Accounted<ReplayableQueryCacheValue<Option<T>>>>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
+    if let Some(entry) = cache.get(key) {
+        entry.receipt.replay();
+        return entry;
+    }
+    let generation = analyzer.project().analysis_generation();
+    match replayable_descendant_fill(analyzer, scope, build) {
+        Ok(entry) => cache.insert(key.clone(), entry),
+        Err(mut entry) => {
+            // This request already recorded the full receipt while it built;
+            // later hits replay only the covering read. The covering receipt
+            // is complete exactly when the full one is, so this request
+            // answers from the retained entry. Callers without a cover skip
+            // the receipt sizing.
+            let cover = cover.filter(|_| {
+                !scope.cancellation().is_cancelled() && entry.receipt.refused_only_by_receipt_size()
+            });
+            let covered = cover.is_some();
+            let read = cover.and_then(|cover| entry.value.as_ref().and_then(cover));
+            // Revalidate as the fill did: a generation change or a
+            // cancellation of the scope or of the enclosing request during
+            // the cover invalidates the index, which is then neither retained
+            // nor served.
+            let request_cancelled = analyzer
+                .active_query_cancellation()
+                .is_some_and(|cancellation| cancellation.is_cancelled());
+            let valid = analyzer.project().analysis_generation() == generation
+                && !scope.cancellation().is_cancelled()
+                && !request_cancelled;
+            if covered && !valid {
+                // The scope's own cancellation is reported by the caller. The
+                // enclosing request's keeps its typed cause even when the
+                // scope (a whole-workspace query) cannot be cancelled.
+                if request_cancelled {
+                    analyzer.record_query_incomplete(
+                        crate::analyzer::i_analyzer::QueryReadIncomplete::Cancelled,
+                    );
+                }
+                entry.value = None;
+            }
+            match read.filter(|_| valid) {
+                Some(read) => cache.insert(
+                    key.clone(),
+                    ReplayableQueryCacheValue {
+                        receipt: Arc::new(entry.receipt.covering(read)),
+                        value: entry.value,
+                    },
+                ),
+                None => Arc::new(Accounted::uncharged(entry)),
+            }
+        }
+    }
+}
+
 /// [`complete_descendant_query`] for a language whose whole-workspace index is
 /// certified by one workspace fact. A complete whole-workspace fill whose
 /// receipt is over the replay cap is retained with `cover`'s read in place of
@@ -1078,9 +3144,11 @@ pub fn complete_descendant_query(
 /// recomputing that fact. A provider without a cover passes `None`. `cover`
 /// returns `None` when it stops early, for
 /// example on the scope's cancellation; the fill is then not retained. Only
-/// the whole-workspace variant is covered; a
+/// the whole-workspace variant is covered here; a
 /// filtered answer also depends on the caller's file predicate, which no
-/// such digest covers.
+/// such digest covers. A language whose filtered variant has its own named
+/// whole-workspace fact calls [`read_covered_descendant_cache`] directly
+/// (#19593).
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn complete_covered_descendant_query<K>(
@@ -1112,73 +3180,23 @@ where
     let answer = if scope.cancellation().is_cancelled() {
         None
     } else {
-        let entry = if let Some(entry) = memo.get(&key) {
-            entry.receipt.replay();
-            entry
-        } else {
-            let generation = analyzer.project().analysis_generation();
-            match replayable_descendant_fill(analyzer, scope, &build) {
-                Ok(entry) => {
-                    let entry = Arc::new(entry);
-                    memo.insert(key, Arc::clone(&entry));
-                    entry
-                }
-                Err(mut entry) => {
-                    // This request already recorded the full receipt while it
-                    // built; later hits replay only the covering read. The
-                    // covering receipt is complete exactly when the full one
-                    // is, so this request answers from the retained entry.
-                    // Providers without a cover skip the receipt sizing.
-                    let cover = cover.filter(|_| {
-                        scope.variant()
-                            == brokk_bifrost_core::analyzer::capabilities::DescendantIndexVariant::WholeWorkspace
-                            && !scope.cancellation().is_cancelled()
-                            && entry.receipt.refused_only_by_receipt_size()
-                    });
-                    let covered = cover.is_some();
-                    let read = cover.and_then(|cover| entry.value.as_ref().and_then(cover));
-                    // Revalidate as the fill did: a generation change or a
-                    // cancellation of the scope or of the enclosing request
-                    // during the cover invalidates the index, which is then
-                    // neither retained nor served.
-                    let request_cancelled = analyzer
-                        .active_query_cancellation()
-                        .is_some_and(|cancellation| cancellation.is_cancelled());
-                    let valid = analyzer.project().analysis_generation() == generation
-                        && !scope.cancellation().is_cancelled()
-                        && !request_cancelled;
-                    if covered && !valid {
-                        // The scope's own cancellation is reported below. The
-                        // enclosing request's keeps its typed cause even when
-                        // the scope (a whole-workspace query) cannot be
-                        // cancelled.
-                        if request_cancelled {
-                            analyzer.record_query_incomplete(
-                                crate::analyzer::i_analyzer::QueryReadIncomplete::Cancelled,
-                            );
-                        }
-                        entry.value = None;
-                    }
-                    match read.filter(|_| valid) {
-                        Some(read) => {
-                            let covered = Arc::new(ReplayableQueryCacheValue {
-                                receipt: Arc::new(entry.receipt.covering(read)),
-                                value: entry.value,
-                            });
-                            memo.insert(key, Arc::clone(&covered));
-                            covered
-                        }
-                        None => Arc::new(entry),
-                    }
-                }
-            }
-        };
+        // The whole-workspace guard stays with this entry point: a provider
+        // that reaches the helper directly certifies its own filtered variant
+        // with that variant's own fact.
+        let cover = cover.filter(|_| {
+            scope.variant()
+                == brokk_bifrost_core::analyzer::capabilities::DescendantIndexVariant::WholeWorkspace
+        });
+        let entry = read_covered_descendant_cache(analyzer, scope, memo, &key, build, cover);
         // The receipt decides retention, not availability. A stopped class
         // contributes positive edges and an unbounded open candidate (#12288).
         // Operational fills serve this request and are never inserted above.
         entry.value.as_ref().and_then(|index| {
-            (entry.receipt.is_complete() || !index.open_candidates().is_empty())
-                .then(|| index.answer(code_unit))
+            let answer = index.answer(code_unit);
+            (entry.receipt.is_complete()
+                || !index.open_candidates().is_empty()
+                || (index.has_open_candidates() && !answer.is_complete()))
+            .then_some(answer)
         })
     };
     if scope.cancellation().is_cancelled() {
@@ -1249,24 +3267,48 @@ impl<'a> QueryCacheFill<'a> {
         self.is_operationally_complete() && !self.reads.reuse_refused()
     }
 
-    /// Complete apart from a reuse refusal: no cancellation, generation
-    /// change, execution dependence or content gap stopped the fill. A pure
-    /// refusal denies shared reuse but leaves the answer exact (#12820).
-    pub fn is_operationally_complete(&self) -> bool {
+    // Shared side-effect-free basis for both call-local predicates.
+    fn read_status(&self) -> (bool, bool, Result<(), crate::analyzer::QueryReadIncomplete>) {
         let snapshot_changed =
             self.analyzer.project().analysis_generation() != self.generation_before;
         let cancelled = self
             .analyzer
             .active_query_cancellation()
             .is_some_and(|token| token.is_cancelled());
-        if snapshot_changed || cancelled {
-            crate::analyzer::i_analyzer::join_execution_dependence(self.analyzer);
-        }
         let completion = self
             .scope
             .as_ref()
             .expect("fill scope stays open until drop")
             .read_completion();
+        (snapshot_changed, cancelled, completion)
+    }
+
+    /// Whether a replayable receipt can be attributed to this call.
+    /// Deterministic content gaps may still produce replayable answers.
+    pub fn is_replay_deterministic(&self) -> bool {
+        let (changed, cancelled, completion) = self.read_status();
+        !changed
+            && !cancelled
+            && self.reads.execution_dependences() == 0
+            && !completion
+                .as_ref()
+                .is_err_and(|reason| reason.is_execution_dependent())
+    }
+
+    /// Whether this call observed no operational or content gap.
+    pub fn is_read_complete(&self) -> bool {
+        let (changed, cancelled, completion) = self.read_status();
+        !changed && !cancelled && completion.is_ok() && self.reads.execution_dependences() == 0
+    }
+
+    /// Complete apart from a reuse refusal: no cancellation, generation
+    /// change, execution dependence or content gap stopped the fill. A pure
+    /// refusal denies shared reuse but leaves the answer exact (#12820).
+    pub fn is_operationally_complete(&self) -> bool {
+        let (snapshot_changed, cancelled, completion) = self.read_status();
+        if snapshot_changed || cancelled {
+            crate::analyzer::i_analyzer::join_execution_dependence(self.analyzer);
+        }
         if completion
             .as_ref()
             .is_err_and(|reason| !reason.is_execution_dependent())
@@ -1279,7 +3321,7 @@ impl<'a> QueryCacheFill<'a> {
         completion.is_ok()
             && !snapshot_changed
             && !cancelled
-            && self.reads.execution_dependences() == 0
+            && retention_channels_admitted(self.reads.channels())
     }
 }
 
@@ -1292,12 +3334,57 @@ impl Drop for QueryCacheFill<'_> {
     }
 }
 
-/// Share a fallible Moka build together with its typed read receipt.
-/// Content failures share their receipt. A caller whose initializer did not
-/// run never replays another request's execution failure: it builds once for
-/// itself. Moka does not retain errors. The builder decides admission
-/// (normally through complete_query_cache_fill), so success and failure may
-/// have different payload types, including weighted replay entries.
+/// Moka's fallible single flight, answering each caller only for its own
+/// execution. Moka hands the initializer's `Arc<E>` to every joined waiter and
+/// retains no error. A `Content` failure is a function of the inputs and is
+/// shared. After an execution-dependent failure, a caller that still owns its
+/// unused initializer was a waiter: it runs that initializer once for itself
+/// and publishes a success through the same cache. There is no retry around
+/// Moka. Every fallible direct Moka build goes through this one gate
+/// (#11997, #12058).
+#[doc(hidden)]
+pub fn caller_isolated_moka<K, V, E>(
+    cache: &moka::sync::Cache<K, V>,
+    key: &K,
+    build: impl FnOnce() -> Result<V, E>,
+) -> Result<V, Arc<E>>
+where
+    K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+    E: CarriesReuseVerdict + Send + Sync + 'static,
+{
+    // Owning the still-unused FnOnce proves this caller was a waiter.
+    let mut build = Some(build);
+    let result = cache.try_get_with_by_ref(key, || {
+        build
+            .take()
+            .expect("Moka runs this initializer at most once")()
+    });
+    match result {
+        Ok(value) => Ok(value),
+        Err(failure) => {
+            let Some(build) = build.take() else {
+                return Err(failure);
+            };
+            if crate::analyzer::pool_memo::shareable_wave_result::<(), _>(Err(Arc::clone(&failure)))
+                .is_ok()
+            {
+                return Err(failure);
+            }
+            // The same cache admission that guards Moka's ordinary success
+            // path also guards this caller's own value.
+            build()
+                .inspect(|value| cache.insert(key.clone(), value.clone()))
+                .map_err(Arc::new)
+        }
+    }
+}
+
+/// Share a fallible Moka build together with its typed read receipt through
+/// [`caller_isolated_moka`]. A failure's receipt is replayed with it. The
+/// builder decides admission (normally through complete_query_cache_fill), so
+/// success and failure may have different payload types, including weighted
+/// replay entries.
 #[doc(hidden)]
 pub fn query_cache_moka<K, V, E>(
     analyzer: &dyn IAnalyzer,
@@ -1310,59 +3397,27 @@ where
     V: Clone + Send + Sync + 'static,
     E: Send + Sync + 'static,
 {
-    // Owning the still-unused FnOnce proves this caller was a waiter. There
-    // is no retry around Moka: a foreign execution error consumes it once.
-    let mut build = Some(build);
-    let result = cache.try_get_with_by_ref(key, || {
-        let (attempt, receipt) = capture_query_cache_build(
-            analyzer,
-            build
-                .take()
-                .expect("Moka runs this initializer at most once"),
-        );
-        attempt.map_err(|value| FailedQueryCacheBuild {
-            value: Arc::new(value),
-            receipt,
-        })
-    });
-    match result {
-        Ok(value) => Ok(value),
-        Err(failure) => {
-            if build.is_some()
-                && crate::analyzer::pool_memo::shareable_wave_result::<(), _>(Err(Arc::clone(
-                    &failure,
-                )))
-                .is_err()
-            {
-                let (own, _) = capture_query_cache_build(
-                    analyzer,
-                    build.take().expect("a waiter still owns its initializer"),
-                );
-                return own
-                    .inspect(|value| {
-                        // The same builder admission that guards Moka's ordinary
-                        // success path also guards this caller's own value.
-                        cache.insert(key.clone(), value.clone());
-                    })
-                    .map_err(Arc::new);
-            }
-            failure.receipt.replay();
-            Err(Arc::clone(&failure.value))
+    let built_here = std::cell::Cell::new(false);
+    caller_isolated_moka(cache, key, || {
+        built_here.set(true);
+        let (attempt, receipt) = capture_query_cache_build(analyzer, build);
+        match attempt {
+            Ok(value) if retention_channels_admitted(receipt.channels) => Ok(value),
+            result => Err(FailedQueryCacheBuild {
+                value: Arc::new(result.map_err(Arc::new)),
+                receipt,
+            }),
         }
-    }
-}
-
-#[doc(hidden)]
-pub fn import_target_files_from_cache(
-    analyzer: &dyn IAnalyzer,
-    cache: &moka::sync::Cache<ProjectFile, Arc<HashSet<ProjectFile>>>,
-    file: &ProjectFile,
-    resolve: impl FnOnce() -> HashSet<ProjectFile>,
-) -> Arc<HashSet<ProjectFile>> {
-    query_cache_moka(analyzer, cache, file, || {
-        complete_query_cache_fill(analyzer, || Arc::new(resolve()))
     })
-    .unwrap_or_else(|value| Arc::clone(value.as_ref()))
+    .or_else(|failure| {
+        if !built_here.get() {
+            failure.receipt.replay();
+        }
+        match failure.value.as_ref() {
+            Ok(value) => Ok(value.clone()),
+            Err(error) => Err(Arc::clone(error)),
+        }
+    })
 }
 
 impl<T> CandidateState<T> {
@@ -1431,7 +3486,8 @@ pub fn serialized_json_len(value: &impl serde::Serialize) -> usize {
     }
 
     let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.0)
+    serde_json::to_writer(&mut counter as &mut dyn std::io::Write, value)
+        .map_or(usize::MAX, |()| counter.0)
 }
 
 #[doc(hidden)]
@@ -1529,7 +3585,7 @@ pub fn should_persist_code_unit(code_unit: &CodeUnit) -> bool {
 #[doc(hidden)]
 pub fn dependency_pack_warning(
     code: &str,
-    location: &Path,
+    relative_location: &Path,
     message: String,
 ) -> crate::analyzer::semantic_model::DependencyPackDiagnostic {
     crate::analyzer::semantic_model::DependencyPackDiagnostic::new(
@@ -1537,7 +3593,13 @@ pub fn dependency_pack_warning(
             severity: crate::analyzer::semantic_model::DependencyPackDiagnosticSeverity::Warning,
             code: code.to_owned(),
             dependency_id: None,
-            location: Some(location.display().to_string()),
+            // The diagnostic names the workspace file that refused, not the
+            // host checkout that happens to hold it. Render the caller's
+            // workspace-relative path with slash separators so the same
+            // workspace produces the same prose on every host.
+            location: Some(
+                brokk_bifrost_core::path_utils::workspace_relative_slash_path(relative_location),
+            ),
             message,
         },
     )
@@ -1873,18 +3935,16 @@ pub(crate) fn decorated_identifier_seeks(
 
 #[doc(hidden)]
 pub fn is_valid_rename_identifier(language: Language, name: &str) -> bool {
-    is_identifier_text(name) && !is_reserved_identifier(language, name)
-}
-
-fn is_identifier_text(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first == '_' || first.is_alphabetic()) && chars.all(|ch| ch == '_' || ch.is_alphanumeric())
+    brokk_bifrost_core::text_utils::is_bare_identifier(name, language)
+        && !is_reserved_identifier(language, name)
 }
 
 fn is_reserved_identifier(language: Language, name: &str) -> bool {
+    if crate::analyzer::languages::language_knowledge(language)
+        .is_some_and(|knowledge| knowledge.reserved_rename_identifier(name))
+    {
+        return true;
+    }
     let Some(parser_language) = super::parser_language_for(language) else {
         return false;
     };
@@ -2106,6 +4166,7 @@ pub fn external_index_incompleteness(
         ),
         std::iter::once((&diagnostic.code, &diagnostic.message)),
     )
+    .into_string()
     .into_boxed_str();
     match diagnostic.code.as_str() {
         "artifact.kind"
@@ -2115,57 +4176,832 @@ pub fn external_index_incompleteness(
         | "csharp.assembly_identity"
         | "csharp.metadata.export_omitted" => QueryReadIncomplete::ArtifactUnavailable(detail),
         "artifact.cancelled" => QueryReadIncomplete::Cancelled,
-        _ => QueryReadIncomplete::SemanticEvidenceUnavailable(detail),
+        _ => QueryReadIncomplete::SemanticEvidenceUnavailable(detail.into()),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_valid_rename_identifier, parent_fq_name_for_target};
+    /// #19593: only a complete fill refused for its receipt size alone may be
+    /// retained under a covering read. A cancelled, incomplete or unattributed
+    /// fill of the same size stays uncharged and is rebuilt.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19593: an oversized descendant receipt was refused and the index rebuilt per lookup"
+    )]
+    fn covered_descendant_cache_retains_only_complete_size_refused_fills() {
+        use crate::analyzer::semantic::StableDigest;
+        use crate::analyzer::{
+            AnalyzerQueryScope, FactSubject, IAnalyzer, IndexFamily, Language, LookupKind,
+            LookupQuestion, QueryReadIncomplete, ReadKey, TestProject, WorkspaceFactFamily,
+            capture_query_reads, workspace::EmptyAnalyzer,
+        };
+        use brokk_bifrost_core::analyzer::capabilities::{
+            DescendantIndexScope, DirectDescendantIndex,
+        };
+        use std::cell::Cell;
+        use std::sync::Arc;
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Rust)));
+        let _request = AnalyzerQueryScope::new(&analyzer);
+        let padding = ReadKey::Index {
+            family: IndexFamily::DefinitionExact,
+            key: vec![0; 2 << 20].into(),
+        };
+        let covering = ReadKey::lookup(
+            LookupKind::WorkspaceFact,
+            LookupQuestion::WorkspaceFact {
+                family: WorkspaceFactFamily::JsTsDescendants,
+                language: Language::Rust,
+                subject: FactSubject::Whole,
+            },
+            StableDigest::sha256(b"the whole index"),
+        );
+        let empty_index = || {
+            DirectDescendantIndex::from_indexed_nodes(Vec::new(), Default::default(), Vec::new())
+        };
+        // The filling request records its reads live; a retained entry answers
+        // from the covering read alone.
+        for (name, stop, retained) in [
+            ("complete", None, true),
+            (
+                "incomplete",
+                Some(QueryReadIncomplete::BudgetRefusal),
+                false,
+            ),
+            ("unattributed", None, false),
+            ("cancelled", None, false),
+        ] {
+            let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+            let scope = DescendantIndexScope::whole_workspace(&cancellation);
+            let budget = super::RetentionBudget::for_test_capacity(64 * 1024 * 1024);
+            let memo = super::new_replayable_descendant_memo(&budget, "test.descendants.covered");
+            let builds = Cell::new(0_usize);
+            let read = || {
+                let (entry, reads) = capture_query_reads(&analyzer, || {
+                    super::read_covered_descendant_cache(
+                        &analyzer,
+                        &scope,
+                        &memo,
+                        &scope.variant(),
+                        || {
+                            builds.set(builds.get() + 1);
+                            analyzer.record_read(padding.clone());
+                            match name {
+                                "incomplete" => analyzer.record_query_incomplete(
+                                    stop.clone().expect("the incomplete case names a reason"),
+                                ),
+                                "unattributed" => analyzer.record_unattributed_read(),
+                                "cancelled" => cancellation.cancel(),
+                                _ => {}
+                            }
+                            Some(empty_index())
+                        },
+                        Some(|_: &DirectDescendantIndex| Some(covering.clone())),
+                    )
+                });
+                (entry.value().is_some(), reads)
+            };
+            let (first_value, first_reads) = read();
+            // A scope cancelled during its own fill answers nothing.
+            let answered = name != "cancelled";
+            assert_eq!(first_value, answered, "{name}: the filling request");
+            assert!(
+                first_reads.keys().contains(&padding),
+                "{name}: the filling request records its reads"
+            );
+            let (second_value, second_reads) = read();
+            assert_eq!(second_value, answered, "{name}: the second request");
+            if retained {
+                assert_eq!(builds.get(), 1, "{name}: the covered fill was rebuilt");
+                assert_eq!(
+                    second_reads.keys(),
+                    vec![covering.clone()],
+                    "{name}: a hit records only the covering read"
+                );
+            } else {
+                assert_eq!(builds.get(), 2, "{name}: the fill must be rebuilt");
+                assert!(
+                    second_reads.keys().contains(&padding),
+                    "{name}: the rebuilt fill records its reads again"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#8560: generation changes and cancellation retire walk inventories"
+    )]
+    fn walk_slot_retires_on_generation_and_cancellation() {
+        use crate::analyzer::{
+            IAnalyzer, Language, QueryReadIncomplete, SemanticEvidenceUnavailableCause,
+            TestProject, workspace::EmptyAnalyzer,
+        };
+        use brokk_bifrost_core::cancellation::CancellationToken;
+        use std::cell::Cell;
+        use std::sync::{Arc, Mutex};
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Cpp)));
+        let slot = Mutex::new(super::ImportWalkSlot::Empty);
+        let token = CancellationToken::default();
+        let generation = Cell::new(1);
+        let calls = Cell::new(0);
+        let run = || {
+            super::import_walk_value(
+                &analyzer,
+                &slot,
+                &token,
+                || generation.get(),
+                || {
+                    calls.set(calls.get() + 1);
+                    analyzer.record_query_incomplete(
+                        QueryReadIncomplete::SemanticEvidenceUnavailable(
+                            SemanticEvidenceUnavailableCause::CppParseIncomplete("parse".into()),
+                        ),
+                    );
+                    (calls.get(), true)
+                },
+                |value| *value,
+            )
+        };
+        assert_eq!(run(), Some(1));
+        assert_eq!(run(), Some(1));
+        generation.set(2);
+        assert_eq!(run(), Some(2));
+        token.cancel();
+        assert_eq!(run(), None);
+        assert!(matches!(
+            *slot.lock().unwrap(),
+            super::ImportWalkSlot::Bypass
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#8560: mixed operational stops cannot enter the import walk slot"
+    )]
+    fn walk_admission_rejects_mixed_reasons() {
+        use crate::analyzer::{
+            QueryReadIncomplete as Reason, SemanticEvidenceUnavailableCause as Cause,
+        };
+        let cpp = Reason::SemanticEvidenceUnavailable(Cause::CppParseIncomplete("parse".into()));
+        assert!(super::walk_incomplete_reasons(std::slice::from_ref(&cpp)));
+        for other in [
+            Reason::SemanticEvidenceUnavailable("unexplained".into()),
+            Reason::Cancelled,
+            Reason::StoreFailure(crate::analyzer::store::StoreError::new("failed")),
+        ] {
+            assert!(!super::walk_incomplete_reasons(&[cpp.clone(), other]));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18181: execution-dependent warm memo fills must rebuild"
+    )]
+    fn warm_replaying_insert_helpers_rebuild_dependent_entries() {
+        use crate::analyzer::workspace_authority::{ReplayingMemoEntry, memo_attribution};
+        use crate::analyzer::{
+            AnalyzerQueryScope, IAnalyzer, Language, QueryReadIncomplete, TestProject,
+            workspace::EmptyAnalyzer,
+        };
+        use std::sync::Arc;
+        let root = tempfile::tempdir().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::CSharp)));
+        let _request = AnalyzerQueryScope::new(&analyzer);
+        let budget = super::RetentionBudget::for_test_capacity(65536);
+        let plain = budget.region("test.plain", None);
+        let accounted = budget.region("test.accounted", None);
+        let self_charged = budget.region("test.self_charged", None);
+        for pass in 0..2 {
+            assert!(plain.get(&1_u32).is_none());
+            let entry = ReplayingMemoEntry::capture(&memo_attribution(&analyzer), || {
+                analyzer.record_query_incomplete(QueryReadIncomplete::BudgetRefusal);
+                pass
+            });
+            assert_eq!(
+                *super::charge_and_insert_replaying_entry(&budget, &plain, 1, entry).value(),
+                pass
+            );
+            assert!(accounted.get(&1_u32).is_none());
+            let entry = ReplayingMemoEntry::capture(&memo_attribution(&analyzer), || {
+                analyzer.record_query_incomplete(QueryReadIncomplete::BudgetRefusal);
+                Arc::new(super::Accounted::charged_with_bytes(&budget, pass, 4))
+            });
+            assert_eq!(
+                ***super::charge_and_insert_replaying_accounted_entry(
+                    &budget, &accounted, 1, entry
+                )
+                .value(),
+                pass
+            );
+            assert!(self_charged.get(&1_u32).is_none());
+            let entry = ReplayingMemoEntry::capture(&memo_attribution(&analyzer), || {
+                analyzer.record_query_incomplete(QueryReadIncomplete::BudgetRefusal);
+                Arc::new(super::Accounted::charged_with_bytes(&budget, pass, 4))
+            });
+            assert_eq!(
+                ***super::charge_and_insert_replaying_self_charged_entry(
+                    &budget,
+                    &self_charged,
+                    1,
+                    entry
+                )
+                .value(),
+                pass
+            );
+        }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16931: a stopped cache fill must not become content on a later request"
+    )]
+    fn stopped_replayable_fill_reexecutes_without_widening_budget() {
+        use crate::analyzer::{
+            AnalyzerQueryScope, IAnalyzer, Language, QueryReadIncomplete, TestProject,
+            workspace::EmptyAnalyzer,
+        };
+        use brokk_bifrost_core::analyzer::carried_context::{self, EvaluationExecution};
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        use std::sync::Arc;
+        let root = tempfile::tempdir().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::CSharp)));
+        let cell = super::QueryCacheCell::new();
+        let budget = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        for _ in 0..2 {
+            let _request = AnalyzerQueryScope::new(&analyzer);
+            let evaluation = Arc::new(EvaluationExecution::default());
+            let _evaluation = evaluation.install();
+            let built = std::cell::Cell::new(false);
+            let (value, receipt) = super::capture_query_cache_build(&analyzer, || {
+                super::replayable_query_cache_cell(&analyzer, &cell, || {
+                    built.set(true);
+                    carried_context::join_evaluation_verdict(budget);
+                    42
+                })
+            });
+            assert_eq!(value, 42);
+            assert!(built.get(), "the current request must execute its fill");
+            assert_eq!(evaluation.verdict(), budget);
+            assert!(receipt.channels.observed_verdicts().any(|v| v == budget));
+            assert!(
+                !receipt
+                    .channels
+                    .observed_verdicts()
+                    .any(|v| v == ReuseVerdict::ExecutionDependent(ExecutionCause::Other))
+            );
+        }
+
+        let complete_cell = super::QueryCacheCell::new();
+        for _ in 0..2 {
+            let _request = AnalyzerQueryScope::new(&analyzer);
+            let evaluation = Arc::new(EvaluationExecution::default());
+            let _evaluation = evaluation.install();
+            let built = std::cell::Cell::new(false);
+            let (value, receipt) = super::capture_query_cache_build(&analyzer, || {
+                super::complete_query_cache_cell(&analyzer, &complete_cell, || {
+                    built.set(true);
+                    analyzer.record_query_incomplete(QueryReadIncomplete::BudgetRefusal);
+                    43
+                })
+            });
+            assert_eq!(value, 43);
+            assert!(built.get(), "the stopped complete fill must re-execute");
+            assert_eq!(evaluation.verdict(), budget);
+            assert!(receipt.channels.budget_dependences > 0);
+            assert_eq!(
+                receipt.channels.execution_dependences,
+                receipt.channels.budget_dependences
+            );
+            assert!(receipt.channels.observed_verdicts().any(|v| v == budget));
+            assert!(
+                !receipt
+                    .channels
+                    .observed_verdicts()
+                    .any(|v| v == ReuseVerdict::ExecutionDependent(ExecutionCause::Other))
+            );
+        }
+        for budgeted in [false, true] {
+            for admitted in [false, true] {
+                let _request = AnalyzerQueryScope::new(&analyzer);
+                let evaluation = Arc::new(EvaluationExecution::default());
+                let _evaluation = evaluation.install();
+                let retention = super::RetentionBudget::for_test_capacity(8192);
+                let cell = if budgeted {
+                    super::QueryCacheCell::new_budgeted(&retention, "r2-regression", |_: &u32| 4)
+                } else {
+                    super::QueryCacheCell::new()
+                };
+                let (value, receipt) = super::capture_query_cache_build(&analyzer, || {
+                    if admitted {
+                        super::admitted_query_cache_cell(&analyzer, &cell, || {
+                            carried_context::mark_budget_refusal();
+                            Ok::<_, ()>(44)
+                        })
+                        .unwrap()
+                    } else {
+                        super::complete_query_cache_cell(&analyzer, &cell, || {
+                            carried_context::mark_budget_refusal();
+                            44
+                        })
+                    }
+                });
+                assert_eq!(value, 44);
+                assert_eq!(
+                    receipt.channels.execution_dependences, 1,
+                    "budgeted={budgeted} admitted={admitted}"
+                );
+                assert_eq!(receipt.channels.budget_dependences, 1);
+                assert_eq!(evaluation.verdict(), budget);
+            }
+        }
+        {
+            let _request = AnalyzerQueryScope::new(&analyzer);
+            let evaluation = Arc::new(EvaluationExecution::default());
+            let _evaluation = evaluation.install();
+            let memo = crate::analyzer::pool_memo::PoolSafeMemo::new();
+            let (value, receipt) = super::capture_query_cache_build(&analyzer, || {
+                super::complete_query_cache_pool(
+                    &analyzer,
+                    &memo,
+                    || {
+                        carried_context::mark_budget_refusal();
+                        45
+                    },
+                    || panic!("serial duplicate should not run"),
+                )
+            });
+            assert_eq!(*value, 45);
+            assert_eq!(receipt.channels.execution_dependences, 1);
+            assert_eq!(receipt.channels.budget_dependences, 1);
+            assert_eq!(evaluation.verdict(), budget);
+        }
+    }
+
+    #[test]
+    fn replayable_cell_does_not_retain_generation_movement() {
+        use crate::analyzer::{
+            AnalyzerQueryScope, Language, Project, ProjectFile, TestProject,
+            workspace::EmptyAnalyzer,
+        };
+        use std::{
+            collections::BTreeSet,
+            io,
+            path::Path,
+            sync::{
+                Arc,
+                atomic::{AtomicU64, Ordering},
+            },
+        };
+
+        struct MovingProject(TestProject, AtomicU64);
+        impl Project for MovingProject {
+            fn root(&self) -> &Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                self.0.all_files()
+            }
+            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.0.file_by_rel_path(path)
+            }
+            fn analysis_generation(&self) -> u64 {
+                self.1.load(Ordering::Relaxed)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let project = Arc::new(MovingProject(
+            TestProject::new(root.path(), Language::CSharp),
+            AtomicU64::new(0),
+        ));
+        let analyzer = EmptyAnalyzer::new(project.clone());
+        let cell = super::QueryCacheCell::new();
+        let _request = AnalyzerQueryScope::new(&analyzer);
+        assert_eq!(
+            super::replayable_query_cache_cell(&analyzer, &cell, || {
+                project.1.fetch_add(1, Ordering::Relaxed);
+                1
+            }),
+            1
+        );
+        assert!(cell.get().is_none());
+        assert_eq!(
+            super::replayable_query_cache_cell(&analyzer, &cell, || 2),
+            2
+        );
+        assert_eq!(
+            super::replayable_query_cache_cell(&analyzer, &cell, || panic!(
+                "stable result retained"
+            )),
+            2
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16931: cache admission must use the fill verdict, not the parent verdict"
+    )]
+    fn cache_fill_admission_respects_verdict_and_request_scope() {
+        use crate::analyzer::{
+            AnalyzerQueryScope, Language, TestProject, workspace::EmptyAnalyzer,
+        };
+        use brokk_bifrost_core::analyzer::carried_context::{self, EvaluationExecution};
+        use brokk_bifrost_core::analyzer::reuse_verdict::{
+            CapBinding, ExecutionCause, ReuseVerdict, SelectionEvidence, admit,
+        };
+        use std::sync::Arc;
+        let root = tempfile::tempdir().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::CSharp)));
+        for (verdict, shared, request) in [
+            (ReuseVerdict::Content, true, true),
+            (
+                ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned),
+                false,
+                true,
+            ),
+            (
+                ReuseVerdict::ExecutionDependent(ExecutionCause::ConfiguredCap),
+                false,
+                false,
+            ),
+            (
+                ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal),
+                false,
+                false,
+            ),
+            (
+                ReuseVerdict::ExecutionDependent(ExecutionCause::Other),
+                false,
+                false,
+            ),
+        ] {
+            let _request = AnalyzerQueryScope::new(&analyzer);
+            let evaluation = Arc::new(EvaluationExecution::default());
+            let _evaluation = evaluation.install();
+            let (_, receipt) = super::capture_query_cache_build(&analyzer, || {
+                carried_context::join_evaluation_verdict(verdict)
+            });
+            assert_eq!(
+                super::retention_channels_admitted(receipt.channels),
+                shared,
+                "{verdict:?}"
+            );
+            assert_eq!(receipt.request_memo_admissible(), request, "{verdict:?}");
+        }
+        for cause in [ExecutionCause::ConfiguredCap, ExecutionCause::BudgetRefusal] {
+            let _request = AnalyzerQueryScope::new(&analyzer);
+            let evaluation = Arc::new(EvaluationExecution::default());
+            let _evaluation = evaluation.install();
+            let verdict = ReuseVerdict::ExecutionDependent(cause);
+            let (result, receipt) = super::capture_query_cache_build(&analyzer, || {
+                super::replayable_query_cache_fill(&analyzer, || {
+                    carried_context::join_evaluation_verdict(verdict);
+                    42
+                })
+            });
+            assert_eq!(result, Err(42), "carried-only {cause:?} cannot be retained");
+            assert_eq!(evaluation.verdict(), verdict);
+            assert!(
+                !receipt
+                    .channels
+                    .observed_verdicts()
+                    .any(|v| v == ReuseVerdict::ExecutionDependent(ExecutionCause::Other))
+            );
+        }
+        let cap = ReuseVerdict::ExecutionDependent(ExecutionCause::ConfiguredCap);
+        assert!(
+            admit(
+                CapBinding::Unbound,
+                (),
+                cap,
+                ReuseVerdict::Content,
+                SelectionEvidence::NotApplicable
+            )
+            .is_none()
+        );
+        assert!(
+            admit(
+                CapBinding::RecordedGrant,
+                (),
+                cap,
+                ReuseVerdict::Content,
+                SelectionEvidence::NotApplicable
+            )
+            .is_some()
+        );
+        let _request = AnalyzerQueryScope::new(&analyzer);
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        carried_context::join_evaluation_verdict(ReuseVerdict::ExecutionDependent(
+            ExecutionCause::Other,
+        ));
+        let cell = super::QueryCacheCell::new();
+        let mut builds = 0;
+        for _ in 0..2 {
+            assert_eq!(
+                super::replayable_query_cache_cell(&analyzer, &cell, || {
+                    builds += 1;
+                    42
+                }),
+                42
+            );
+        }
+        assert_eq!(
+            builds, 1,
+            "a content fill must survive an unrelated parent verdict"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: current-query cache builds must capture and replay carried verdicts"
+    )]
+    fn current_query_cache_build_captures_carried_verdict() {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer, QueryReadIncomplete};
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{
+            CarriesReuseVerdict, ExecutionCause, ReuseVerdict,
+        };
+        let analyzer = MultiAnalyzer::default();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let budget = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        let (_, outer) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            let (_, receipt) = super::capture_current_query_cache_build(|| {
+                carried_context::join_evaluation_verdict(budget)
+            });
+            assert_eq!(receipt.reuse_verdict(), budget);
+            assert!(receipt.has_execution_dependences());
+            assert!(!receipt.request_memo_admissible());
+        });
+        assert_eq!(outer.reuse_verdict(), budget);
+        assert!(
+            outer
+                .incomplete_reasons()
+                .contains(&QueryReadIncomplete::BudgetRefusal)
+        );
+        assert_eq!(scope.read_completion(), Ok(()));
+        outer.replay(&analyzer);
+        assert_eq!(
+            scope.read_completion(),
+            Err(QueryReadIncomplete::BudgetRefusal)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: cache receipt replay must surface a carried budget stop in ordinary completion"
+    )]
+    fn carried_cache_budget_replay_completes_query() {
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer, QueryReadIncomplete};
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let analyzer = MultiAnalyzer::default();
+        let (_, receipt) = super::capture_query_cache_build(&analyzer, || {
+            carried_context::join_evaluation_verdict(ReuseVerdict::ExecutionDependent(
+                ExecutionCause::BudgetRefusal,
+            ));
+        });
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        receipt.replay();
+        assert_eq!(
+            scope.read_completion(),
+            Err(QueryReadIncomplete::BudgetRefusal)
+        );
+    }
+
+    /// A budget proof stop reports `Budget` but joins reuse as `Other`: its
+    /// producers include wall-clock deadlines, which a rerun need not repeat.
+    /// Beside a typed budget refusal it must not lower the verdict to
+    /// `BudgetRefusal` or add a second budget dependence, and both reasons stay
+    /// incomplete.
+    #[test]
+    fn budget_proof_stop_joins_other_beside_budget_refusal() {
+        use crate::analyzer::{
+            AnalyzerQueryScope, IAnalyzer, Language, QueryReadIncomplete, TestProject,
+            workspace::EmptyAnalyzer,
+        };
+        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+        use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{
+            CarriesReuseVerdict, ExecutionCause, ReuseVerdict,
+        };
+        use std::sync::Arc;
+        let root = tempfile::tempdir().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::CSharp)));
+        let deadline = QueryReadIncomplete::ProofStopped {
+            stop: ProofStop::Budget("syntax_preparation_deadline"),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
+        };
+        assert_eq!(
+            deadline.execution_cause(),
+            Some(DerivationExecutionCause::Budget)
+        );
+        let _request = AnalyzerQueryScope::new(&analyzer);
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        let ((), receipt) = super::capture_query_cache_build(&analyzer, || {
+            analyzer.record_query_incomplete(deadline.clone());
+            analyzer.record_query_incomplete(QueryReadIncomplete::BudgetRefusal);
+        });
+        let other = ReuseVerdict::ExecutionDependent(ExecutionCause::Other);
+        assert_eq!(evaluation.verdict(), other);
+        assert_eq!(receipt.reuse_verdict(), other);
+        assert_eq!(receipt.channels.execution_dependences, 2);
+        assert_eq!(receipt.channels.budget_dependences, 1);
+        assert!(receipt.reasons.contains(&deadline), "{:?}", receipt.reasons);
+        assert!(
+            receipt
+                .reasons
+                .contains(&QueryReadIncomplete::BudgetRefusal),
+            "{:?}",
+            receipt.reasons
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16912: carried request-pinned verdict must block cross-request retention without inventing incompleteness"
+    )]
+    fn carried_request_pinned_cache_receipt_admission() {
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{
+            CarriesReuseVerdict, ExecutionCause, ReuseVerdict,
+        };
+        let analyzer = MultiAnalyzer::default();
+        let pinned = ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned);
+        let (_, receipt) = super::capture_query_cache_build(&analyzer, || {
+            carried_context::join_evaluation_verdict(pinned)
+        });
+        assert_eq!(receipt.reuse_verdict(), pinned);
+        assert!(receipt.has_execution_dependences());
+        assert!(!receipt.has_unpinned_execution_dependences());
+        assert!(receipt.request_memo_admissible());
+        assert!(receipt.reasons.is_empty());
+        assert!(!receipt.channels.is_bounded());
+    }
+
+    use super::{dependency_pack_warning, is_valid_rename_identifier, parent_fq_name_for_target};
     use crate::analyzer::fq_name::{FqName, SegmentKind, segment_interner};
     use crate::analyzer::{CodeUnit, CodeUnitType, Language, ProjectFile};
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    fn dependency_pack_warning_renders_a_workspace_relative_slash_location() {
+        let diagnostic = dependency_pack_warning(
+            "python.toolchain.requires_python",
+            &std::path::Path::new("configs").join("pyproject.toml"),
+            "requires-python \"<3.12\" declares no provable inclusive lower bound".to_owned(),
+        );
+        assert_eq!(
+            diagnostic.location.as_deref(),
+            Some("configs/pyproject.toml"),
+        );
+    }
+
+    /// Announces, once, that a caller matched the live Moka initializer wave.
+    struct Joined {
+        signal: std::sync::mpsc::Sender<()>,
+        announced: std::sync::atomic::AtomicBool,
+    }
+
+    /// A Moka key whose equality probe proves a caller joined the live wave.
+    #[derive(Clone)]
+    struct Key {
+        value: u8,
+        joined: Option<std::sync::Arc<Joined>>,
+    }
+    impl std::hash::Hash for Key {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.value.hash(state);
+        }
+    }
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            if self.value != other.value {
+                return false;
+            }
+            // While the leader is blocked the value cache is empty. Moka
+            // 0.12's only equal stored key is in its initializer waiter map
+            // (try_init_or_read -> try_insert_waiter). This proves each
+            // caller found the live wave, without sleeps or scheduler luck.
+            for probe in [&self.joined, &other.joined].into_iter().flatten() {
+                if !probe
+                    .announced
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    probe.signal.send(()).expect("announce an actual waiter");
+                }
+            }
+            true
+        }
+    }
+    impl Eq for Key {}
+
+    #[test]
+    #[hardwon("#16931: waiters must not receive an execution-dependent successful fill")]
+    fn moka_waiter_rebuilds_after_refused_success() {
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer};
+        use brokk_bifrost_core::analyzer::carried_context::{self, EvaluationExecution};
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, mpsc};
+        let analyzer = Arc::new(MultiAnalyzer::default());
+        let cache = Arc::new(moka::sync::Cache::new(16));
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let (joined_tx, joined_rx) = mpsc::channel();
+        let leader_analyzer = analyzer.clone();
+        let leader_cache = cache.clone();
+        let leader = std::thread::spawn(move || {
+            let _scope = AnalyzerQueryScope::new(leader_analyzer.as_ref());
+            let evaluation = Arc::new(EvaluationExecution::default());
+            let _evaluation = evaluation.install();
+            let (result, receipt) =
+                super::capture_query_cache_build(leader_analyzer.as_ref(), || {
+                    super::query_cache_moka(
+                        leader_analyzer.as_ref(),
+                        &leader_cache,
+                        &Key {
+                            value: 2,
+                            joined: None,
+                        },
+                        || {
+                            carried_context::mark_budget_refusal();
+                            started_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                            Ok::<_, ()>(41)
+                        },
+                    )
+                });
+            (result, receipt, evaluation.verdict())
+        });
+        started_rx.recv().unwrap();
+        let follower_analyzer = analyzer.clone();
+        let follower_cache = cache.clone();
+        let follower = std::thread::spawn(move || {
+            let _scope = AnalyzerQueryScope::new(follower_analyzer.as_ref());
+            let evaluation = Arc::new(EvaluationExecution::default());
+            let _evaluation = evaluation.install();
+            let (result, receipt) =
+                super::capture_query_cache_build(follower_analyzer.as_ref(), || {
+                    super::query_cache_moka(
+                        follower_analyzer.as_ref(),
+                        &follower_cache,
+                        &Key {
+                            value: 2,
+                            joined: Some(Arc::new(Joined {
+                                signal: joined_tx,
+                                announced: AtomicBool::new(false),
+                            })),
+                        },
+                        || {
+                            carried_context::mark_budget_refusal();
+                            Ok::<_, ()>(42)
+                        },
+                    )
+                });
+            (result, receipt, evaluation.verdict())
+        });
+        joined_rx.recv().unwrap();
+        release_tx.send(()).unwrap();
+        for (expected, thread) in [(41, leader), (42, follower)] {
+            let (result, receipt, verdict) = thread.join().unwrap();
+            assert_eq!(result.unwrap(), expected);
+            assert_eq!(receipt.channels.execution_dependences, 1);
+            assert_eq!(receipt.channels.budget_dependences, 1);
+            assert_eq!(
+                verdict,
+                ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+            );
+            assert!(
+                !receipt
+                    .channels
+                    .observed_verdicts()
+                    .any(|v| v == ReuseVerdict::ExecutionDependent(ExecutionCause::Other))
+            );
+        }
+    }
+
+    #[test]
     #[hardwon("#11997: Moka shared an initializer's execution failure with healthy waiters")]
     fn moka_waiters_share_content_errors_but_compute_after_foreign_execution_errors() {
         use crate::analyzer::{AnalyzerQueryScope, IAnalyzer, MultiAnalyzer, QueryReadIncomplete};
-        use std::hash::{Hash, Hasher};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, mpsc};
-
-        struct Joined {
-            signal: mpsc::Sender<()>,
-            announced: AtomicBool,
-        }
-        #[derive(Clone)]
-        struct Key {
-            value: u8,
-            joined: Option<Arc<Joined>>,
-        }
-        impl Hash for Key {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                self.value.hash(state);
-            }
-        }
-        impl PartialEq for Key {
-            fn eq(&self, other: &Self) -> bool {
-                if self.value != other.value {
-                    return false;
-                }
-                // While the leader is blocked the value cache is empty. Moka
-                // 0.12's only equal stored key is in its initializer waiter map
-                // (try_init_or_read -> try_insert_waiter). This proves each
-                // caller found the live wave, without sleeps or scheduler luck.
-                for probe in [&self.joined, &other.joined].into_iter().flatten() {
-                    if !probe.announced.swap(true, Ordering::SeqCst) {
-                        probe.signal.send(()).expect("announce an actual waiter");
-                    }
-                }
-                true
-            }
-        }
-        impl Eq for Key {}
 
         const FOLLOWERS: usize = 4;
         for verdict in [
@@ -2275,6 +5111,94 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    #[hardwon("#12058: C# validate_decisions handed a leader's StoreError to joined waiters")]
+    fn moka_waiters_answer_for_themselves_after_a_foreign_store_failure() {
+        use crate::analyzer::store::StoreError;
+        use brokk_bifrost_core::analyzer::store_error::StoreErrorKind;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        const FOLLOWERS: usize = 4;
+        for kind in [
+            StoreErrorKind::Busy,
+            StoreErrorKind::SqliteInterrupted,
+            StoreErrorKind::Cancelled,
+            StoreErrorKind::Corrupt,
+        ] {
+            let cache = Arc::new(moka::sync::Cache::<Key, u64>::new(16));
+            let rebuilds = Arc::new(AtomicUsize::new(0));
+            let (started_tx, started_rx) = mpsc::sync_channel(0);
+            let (release_tx, release_rx) = mpsc::sync_channel(0);
+            let (joined_tx, joined_rx) = mpsc::channel();
+            let leader_cache = cache.clone();
+            let leader = std::thread::spawn(move || {
+                super::caller_isolated_moka(
+                    &leader_cache,
+                    &Key {
+                        value: 1,
+                        joined: None,
+                    },
+                    || {
+                        started_tx.send(()).expect("leader is initializing");
+                        release_rx.recv().expect("all followers found the wave");
+                        let mut error = StoreError::new("the leader's own connection failed");
+                        error.kind = kind;
+                        Err::<u64, _>(error)
+                    },
+                )
+            });
+            started_rx.recv().expect("wait for the real initializer");
+            let followers = (0..FOLLOWERS)
+                .map(|_| {
+                    let cache = cache.clone();
+                    let rebuilds = rebuilds.clone();
+                    let joined = Arc::new(Joined {
+                        signal: joined_tx.clone(),
+                        announced: AtomicBool::new(false),
+                    });
+                    std::thread::spawn(move || {
+                        super::caller_isolated_moka(
+                            &cache,
+                            &Key {
+                                value: 1,
+                                joined: Some(joined),
+                            },
+                            || {
+                                rebuilds.fetch_add(1, Ordering::SeqCst);
+                                Ok::<u64, StoreError>(0)
+                            },
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            for _ in 0..FOLLOWERS {
+                joined_rx
+                    .recv()
+                    .expect("each follower matched the live waiter key");
+            }
+            release_tx.send(()).expect("release the failed wave");
+            let leader = leader.join().expect("leader completed");
+            assert_eq!(leader.map_err(|error| error.kind), Err(kind));
+            for follower in followers {
+                assert_eq!(
+                    follower.join().expect("follower completed"),
+                    Ok(0),
+                    "{kind:?}"
+                );
+            }
+            assert_eq!(rebuilds.load(Ordering::SeqCst), FOLLOWERS, "{kind:?}");
+            assert_eq!(
+                cache.get(&Key {
+                    value: 1,
+                    joined: None,
+                }),
+                Some(0),
+                "a follower's own success is admitted"
+            );
         }
     }
 
@@ -2506,6 +5430,123 @@ mod tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#18518: reuse refusal must not become an operational failure"
+    )]
+    fn replayable_fill_distinguishes_reuse_refusal_from_stops() {
+        use crate::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        use crate::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop;
+        use std::sync::Arc;
+        let root = tempfile::tempdir().unwrap();
+        let delegate = crate::analyzer::packs_document::tests::CatalogWorkspace {
+            project: Arc::new(crate::analyzer::TestProject::new(
+                root.path(),
+                crate::analyzer::Language::Java,
+            )),
+            language: crate::analyzer::Language::Java,
+            index: None,
+            definitions: Vec::new(),
+            complete_symbol_index: false,
+        };
+        let analyzer = crate::analyzer::MultiAnalyzer::new(std::collections::BTreeMap::from([(
+            crate::analyzer::Language::Java,
+            crate::analyzer::multi_analyzer::AnalyzerDelegate::new(delegate),
+        )]));
+        for (inject_refusal, reason, expected) in [
+            (true, None, ExecutionCause::ReuseRefused),
+            (
+                true,
+                Some(QueryReadIncomplete::Cancelled),
+                ExecutionCause::Other,
+            ),
+            (
+                false,
+                Some(QueryReadIncomplete::Cancelled),
+                ExecutionCause::Other,
+            ),
+            (
+                true,
+                Some(QueryReadIncomplete::StoreFailure(
+                    brokk_bifrost_store_api::error::StoreError::new("store failed"),
+                )),
+                ExecutionCause::Other,
+            ),
+            (
+                false,
+                Some(QueryReadIncomplete::StoreFailure(
+                    brokk_bifrost_store_api::error::StoreError::new("store failed"),
+                )),
+                ExecutionCause::Other,
+            ),
+            (
+                true,
+                Some(QueryReadIncomplete::BudgetRefusal),
+                ExecutionCause::ReuseRefused,
+            ),
+            (
+                false,
+                Some(QueryReadIncomplete::BudgetRefusal),
+                ExecutionCause::BudgetRefusal,
+            ),
+            (
+                true,
+                Some(QueryReadIncomplete::ProofStopped {
+                    stop: ProofStop::Budget("test budget"),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
+                }),
+                ExecutionCause::Other,
+            ),
+        ] {
+            let expected_reason = reason.clone();
+            let ((value, reasons), reads) = crate::analyzer::i_analyzer::capture_query_reads(
+                &analyzer,
+                || {
+                    let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+                    let value = super::replayable_query_cache_fill(&analyzer, || {
+                        if inject_refusal {
+                            assert!(carried_context::refuse_read_reuse());
+                        }
+                        if let Some(reason) = reason {
+                            crate::analyzer::i_analyzer::record_query_incomplete_on_current_contexts(reason);
+                        }
+                        42
+                    });
+                    (value, scope.captured_read_incompleteness())
+                },
+            );
+            assert_eq!(value, Err(42));
+            if inject_refusal {
+                assert!(reads.reuse_refused());
+            }
+            assert_eq!(
+                reads.ambient_verdict(),
+                ReuseVerdict::ExecutionDependent(expected),
+                "{reasons:?} channels={:?}",
+                reads.channels()
+            );
+            if let Some(reason) = expected_reason {
+                assert!(
+                    reasons
+                        .iter()
+                        .any(|actual| actual.base_cause() == reason.base_cause()),
+                    "{reasons:?}"
+                );
+                if matches!(reason, QueryReadIncomplete::BudgetRefusal) {
+                    assert!(
+                        reads
+                            .channels()
+                            .has_verdict_cause(ExecutionCause::BudgetRefusal)
+                    );
+                }
+            } else {
+                assert!(reasons.is_empty(), "{reasons:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#11145: replayable fills must reject operational proof stops under advisory capture"
     )]
     fn replayable_fill_rejects_operational_proof_stops() {
@@ -2526,8 +5567,8 @@ mod tests {
                 super::replayable_query_cache_fill(&analyzer, || {
                     crate::analyzer::i_analyzer::record_query_incomplete_on_current_contexts(
                         QueryReadIncomplete::ProofStopped {
-                            reason: "test_stop",
-                            cause: Some(cause),
+                            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable, cause),
+                            scope: QueryReadIncomplete::GLOBAL_STOP,
                         },
                     );
                     17
@@ -2542,18 +5583,19 @@ mod tests {
         "#12288: JS/TS replayed invalid descendant values after store failure or snapshot change"
     )]
     fn descendant_fill_rejects_invalid_values_before_any_consumer_replays() {
+        use crate::analyzer::QueryReadIncomplete;
         use crate::analyzer::read_ledger::DerivationExecutionCause;
-        use crate::analyzer::{OverlayProject, QueryReadIncomplete, TestProject};
+        use crate::analyzer::store_support::test_support::operation_fixture_support::MutableGenerationProject;
         use brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope;
         use brokk_bifrost_store_api::error::StoreError;
         use std::sync::Arc;
 
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("model.ts"), "class Base {}\n").unwrap();
-        let project = Arc::new(OverlayProject::new(Arc::new(TestProject::new(
+        let project = Arc::new(MutableGenerationProject::new(
             root.path(),
             Language::TypeScript,
-        ))));
+        ));
         let analyzer = crate::analyzer::workspace::EmptyAnalyzer::new(project.clone());
         let cancellation = crate::CancellationToken::new();
         let scope = DescendantIndexScope::whole_workspace(&cancellation);
@@ -2583,7 +5625,7 @@ mod tests {
         }
 
         let changed = super::replayable_descendant_fill(&analyzer, &scope, || {
-            assert!(project.set(root.path().join("model.ts"), "class Changed {}\n".into()));
+            project.advance();
             Some(2)
         })
         .unwrap_err();
@@ -2599,8 +5641,8 @@ mod tests {
             let stopped = super::replayable_descendant_fill(&analyzer, &scope, || {
                 crate::analyzer::i_analyzer::record_query_incomplete_on_current_contexts(
                     QueryReadIncomplete::ProofStopped {
-                        reason: "test_stop",
-                        cause: Some(cause),
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable, cause),
+                        scope: QueryReadIncomplete::GLOBAL_STOP,
                     },
                 );
                 Some(3)
@@ -2619,8 +5661,8 @@ mod tests {
             let partial = super::replayable_descendant_fill(&analyzer, &scope, || {
                 crate::analyzer::i_analyzer::record_query_incomplete_on_current_contexts(
                     QueryReadIncomplete::ProofStopped {
-                        reason: "test_stop",
-                        cause,
+                        stop: match cause { Some(cause) => brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable, cause), None => brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable.as_str()) },
+                        scope: QueryReadIncomplete::GLOBAL_STOP,
                     },
                 );
                 Some(4)
@@ -2752,6 +5794,10 @@ mod tests {
         )];
         assert!(receipt.retained_bytes() > super::MAX_REPLAYABLE_RECEIPT_BYTES);
         assert!(!replayable_receipt_admitted(&receipt));
+        assert!(
+            !receipt
+                .replayable_within_cap_labeled("python.selected_summary", || "oversized".into())
+        );
         assert_eq!(
             receipt.reasons.len(),
             1,
@@ -3215,5 +6261,797 @@ mod tests {
         assert!(!is_valid_rename_identifier(Language::Cpp, "namespace"));
         assert!(!is_valid_rename_identifier(Language::Python, "def"));
         assert!(!is_valid_rename_identifier(Language::Rust, "fn"));
+    }
+
+    #[test]
+    #[hardwon(
+        "#19002: rename validation rejected valid Unicode and accepted invalid identifier characters"
+    )]
+    fn rename_identifier_validation_uses_bare_language_spellings() {
+        for (language, accepted, rejected) in [
+            (Language::Go, "变量", "cafe\u{301}"),
+            (Language::Java, "café", "\u{2118}"),
+            (Language::CSharp, "café", "x\u{b7}"),
+            (Language::Kotlin, "café", "cafe\u{301}"),
+            (Language::Scala, "café", "cafe\u{301}"),
+            (Language::JavaScript, "café", "x\u{2e2f}"),
+            (Language::TypeScript, "café", "x\u{2e2f}"),
+            (Language::Python, "café", "cafe\u{301}"),
+            (Language::Rust, "café", "cafe\u{301}"),
+            (Language::Cpp, "café", "cafe\u{301}"),
+            (Language::Php, "变量", "$x"),
+            (Language::Ruby, "变量", "@x"),
+        ] {
+            assert!(
+                is_valid_rename_identifier(language, accepted),
+                "{language:?} {accepted:?}"
+            );
+            assert!(
+                !is_valid_rename_identifier(language, rejected),
+                "{language:?} {rejected:?}"
+            );
+        }
+        assert!(is_valid_rename_identifier(Language::Go, "café"));
+        // Uniform equivalence safety: no format or control characters (join
+        // controls, identifier ignorables) and NFC (NFKC for Python) in every
+        // language, so a new spelling cannot equal an existing name after a
+        // compiler drops or normalizes characters.
+        for language in [
+            Language::Rust,
+            Language::Java,
+            Language::CSharp,
+            Language::JavaScript,
+            Language::TypeScript,
+        ] {
+            for name in ["a\u{200c}b", "a\u{200d}b", "a\u{ad}b"] {
+                assert!(
+                    !is_valid_rename_identifier(language, name),
+                    "{language:?} {name:?}"
+                );
+            }
+        }
+        for language in [
+            Language::CSharp,
+            Language::Java,
+            Language::Go,
+            Language::Rust,
+            Language::Python,
+            Language::JavaScript,
+            Language::Kotlin,
+        ] {
+            assert!(
+                !is_valid_rename_identifier(language, "cafe\u{301}"),
+                "{language:?}"
+            );
+        }
+        for language in [
+            Language::Go,
+            Language::Java,
+            Language::CSharp,
+            Language::Rust,
+            Language::Python,
+        ] {
+            assert!(is_valid_rename_identifier(language, "变量"), "{language:?}");
+        }
+        // tree-sitter-java's identifier token uses XID, unlike Java itself.
+        assert!(!is_valid_rename_identifier(Language::Java, "\u{37a}"));
+        assert!(!is_valid_rename_identifier(Language::Go, "\u{37a}"));
+        assert!(!is_valid_rename_identifier(Language::CSharp, "a\u{ad}"));
+        assert!(!is_valid_rename_identifier(Language::Kotlin, "\u{2160}"));
+        assert!(!is_valid_rename_identifier(Language::Scala, "a\u{660}"));
+        assert!(!is_valid_rename_identifier(Language::Php, "a\u{a0}"));
+        assert!(!is_valid_rename_identifier(Language::Ruby, "a\u{a0}"));
+        assert!(!is_valid_rename_identifier(Language::Python, "x\u{37a}"));
+        assert!(!is_valid_rename_identifier(Language::Rust, "x\u{37a}"));
+        for language in [Language::JavaScript, Language::TypeScript] {
+            for name in ["$x", "x$"] {
+                assert!(
+                    is_valid_rename_identifier(language, name),
+                    "{language:?} {name:?}"
+                );
+            }
+            // ID_Start but not selected by the shared identifier scanner.
+            assert!(!is_valid_rename_identifier(language, "\u{37a}"));
+        }
+        // Java permits `$`, but the shared identifier scanner does not select
+        // it, so a renamed `$x` could not be selected again.
+        assert!(!is_valid_rename_identifier(Language::Java, "$x"));
+        for (language, name) in [
+            (Language::Php, "$x"),
+            (Language::Ruby, "@x"),
+            (Language::Ruby, "@@x"),
+            (Language::Ruby, "$x"),
+            (Language::Ruby, "x?"),
+            (Language::Ruby, "x!"),
+            (Language::JavaScript, "#x"),
+            (Language::TypeScript, "#x"),
+            (Language::Rust, "r#fn"),
+            (Language::CSharp, "@class"),
+            (Language::Kotlin, "`when`"),
+            (Language::Scala, "`type`"),
+        ] {
+            assert!(
+                !is_valid_rename_identifier(language, name),
+                "{language:?} {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn budgeted_query_cache_cell_evicts_and_falls_back_on_refusal() {
+        use super::{QueryCacheCell, complete_query_cache_cell};
+        use crate::analyzer::workspace::EmptyAnalyzer;
+        use crate::analyzer::{Language, TestProject};
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(std::sync::Arc::new(TestProject::new(
+            root.path(),
+            Language::Rust,
+        )));
+
+        let budget = RetentionBudget::for_test_capacity(8_192);
+        let cell =
+            QueryCacheCell::<Vec<u8>>::new_budgeted(&budget, "test.cell.bytes", |v| v.capacity());
+        let builds = AtomicUsize::new(0);
+        let first = complete_query_cache_cell(&analyzer, &cell, || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            vec![7u8; 2_048]
+        });
+        assert_eq!(first.len(), 2_048);
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(budget.accounted_bytes() >= 2_048);
+
+        let second = complete_query_cache_cell(&analyzer, &cell, || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            vec![9u8; 2_048]
+        });
+        assert_eq!(second, first);
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        cell.invalidate();
+        budget.run_pending_tasks();
+        assert_eq!(budget.accounted_bytes(), 0);
+
+        // Zero-capacity budget refuses retention and returns a request-local fallback.
+        let zero_budget = RetentionBudget::retain_nothing();
+        let refused_cell =
+            QueryCacheCell::<Vec<u8>>::new_budgeted(&zero_budget, "test.cell.refused", |v| {
+                v.capacity()
+            });
+        let a = complete_query_cache_cell(&analyzer, &refused_cell, || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            vec![1u8; 128]
+        });
+        let b = complete_query_cache_cell(&analyzer, &refused_cell, || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            vec![2u8; 128]
+        });
+        assert_eq!(a[0], 1);
+        assert_eq!(b[0], 2);
+        assert_eq!(builds.load(Ordering::SeqCst), 3);
+        assert_eq!(zero_budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    fn dedicated_replayable_cell_recomputes_after_eviction() {
+        use super::{BudgetedArcCell, replayable_budgeted_arc_cell_on_dedicated_pool};
+        use crate::analyzer::workspace::EmptyAnalyzer;
+        use crate::analyzer::{
+            AnalyzerQueryScope, IAnalyzer, Language, QueryReadIncomplete, TestProject,
+        };
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(std::sync::Arc::new(TestProject::new(
+            root.path(),
+            Language::CSharp,
+        )));
+        let budget = RetentionBudget::for_test_capacity(16_384);
+        let cell = BudgetedArcCell::new_replayable(&budget, "19398.eviction", |_| 0);
+        let builds = AtomicUsize::new(0);
+        let observe = || {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let answer = replayable_budgeted_arc_cell_on_dedicated_pool(&analyzer, &cell, || {
+                builds.fetch_add(1, Ordering::Relaxed);
+                analyzer.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                    "stable gap".into(),
+                ));
+                42
+            });
+            (*answer.value(), scope.captured_read_incompleteness())
+        };
+        let first = observe();
+        assert_eq!(observe(), first);
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+        cell.region.evict_all_for_test();
+        budget.run_pending_tasks();
+        assert_eq!(observe(), first);
+        assert!(!first.1.is_empty());
+        assert_eq!(builds.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn budgeted_arc_cell_keeps_charge_while_external_arc_survives_and_resets_on_drop() {
+        use super::{BudgetedArcCell, complete_budgeted_arc_cell_pool};
+        use crate::analyzer::workspace::EmptyAnalyzer;
+        use crate::analyzer::{Language, TestProject};
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(std::sync::Arc::new(TestProject::new(
+            root.path(),
+            Language::Rust,
+        )));
+        let budget = RetentionBudget::for_test_capacity(16_384);
+        let cell = BudgetedArcCell::<Vec<u8>>::new(&budget, "test.arc_cell", |v| v.capacity());
+
+        let held = complete_budgeted_arc_cell_pool(
+            &analyzer,
+            &cell,
+            || vec![3u8; 4_096],
+            || vec![3u8; 4_096],
+        );
+        let resident_bytes = budget.accounted_bytes();
+        assert!(resident_bytes >= 4_096);
+
+        // Eviction while external Arc survives keeps payload charged and revivable.
+        cell.region.evict_all_for_test();
+        assert!(budget.accounted_bytes() >= 4_096);
+        let revived = cell.get().expect("held Arc revives");
+        assert!(std::sync::Arc::ptr_eq(&held, &revived));
+        drop(revived);
+
+        cell.invalidate_all();
+        budget.run_pending_tasks();
+        assert!(budget.accounted_bytes() >= 4_096);
+        drop(held);
+        drop(cell);
+        budget.run_pending_tasks();
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    fn replayable_query_cache_charges_budget_and_enforces_byte_cap() {
+        use super::{
+            build_replayable_query_cache_with_cap, read_replayable_query_cache,
+            replayable_query_cache_value,
+        };
+        use crate::analyzer::workspace::EmptyAnalyzer;
+        use crate::analyzer::{Language, TestProject};
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(std::sync::Arc::new(TestProject::new(
+            root.path(),
+            Language::Rust,
+        )));
+        let budget = RetentionBudget::for_test_capacity(64 * 1024);
+        let cache = build_replayable_query_cache_with_cap::<u64, Vec<u8>>(
+            &budget,
+            "test.replayable.capped",
+            8 * 1024,
+            |_| std::mem::size_of::<u64>(),
+            |v| v.capacity(),
+        );
+
+        let first = read_replayable_query_cache(&cache, &1, || {
+            replayable_query_cache_value(&analyzer, || vec![1u8; 4_096])
+        });
+        assert!(budget.accounted_bytes() >= 4_096);
+        drop(first);
+
+        // Second 4 KiB entry forces byte-cap eviction of the first.
+        let second = read_replayable_query_cache(&cache, &2, || {
+            replayable_query_cache_value(&analyzer, || vec![2u8; 4_096])
+        });
+        budget.run_pending_tasks();
+        assert!(cache.get(&1).is_none());
+        assert!(cache.get(&2).is_some());
+        drop(second);
+
+        cache.invalidate_all();
+        drop(cache);
+        budget.run_pending_tasks();
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+}
+
+/// Shared workspace member-mutation memo machinery.
+pub mod mutation_memo {
+    use crate::analyzer::IAnalyzer;
+    use crate::analyzer::common::{QueryCacheBuildReceipt, capture_query_cache_build};
+    use crate::analyzer::i_analyzer::join_execution_dependence;
+    use brokk_bifrost_core::cancellation::CancellationToken;
+    use brokk_bifrost_core::domain_memo::{ReplayEntry, ReplayingRegion};
+    use brokk_bifrost_core::retention_budget::{BudgetedValue, RetainedBytes};
+
+    /// The selected source view and input epoch that own a mutation scan.
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+    pub struct MutationScopeKey {
+        scope: crate::analyzer::ReadKey,
+        epoch: u64,
+        generation: u64,
+        view: Option<brokk_bifrost_core::analyzer::project::ProjectViewStamp>,
+        view_owner: u64,
+    }
+
+    impl MutationScopeKey {
+        pub fn new(
+            analyzer: &dyn IAnalyzer,
+            scope: crate::analyzer::ReadKey,
+            epoch: u64,
+            generation: u64,
+        ) -> Self {
+            Self {
+                scope,
+                epoch,
+                generation,
+                view: analyzer.project().view_stamp(),
+                view_owner: analyzer.request_memo_owner_id(),
+            }
+        }
+
+        /// Remove request-owner identity from a key used across requests.
+        pub fn for_epoch(&self) -> Self {
+            let mut scope = self.clone();
+            scope.view_owner = 0;
+            scope
+        }
+
+        pub fn is_current(&self, analyzer: &dyn IAnalyzer, epoch: u64) -> bool {
+            self.epoch == epoch
+                && self.generation == analyzer.project().analysis_generation()
+                && self.view == analyzer.project().view_stamp()
+                && self.view_owner == analyzer.request_memo_owner_id()
+        }
+    }
+
+    impl RetainedBytes for MutationScopeKey {
+        fn retained_bytes(&self) -> usize {
+            std::mem::size_of::<Self>()
+                + self.scope.retained_bytes()
+                + self.view.as_ref().map_or(0, RetainedBytes::retained_bytes)
+        }
+    }
+
+    /// A JS/TS receipt charged once for all member projections that share it.
+    pub struct SharedPublished<T> {
+        pub value: T,
+        receipt:
+            std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<QueryCacheBuildReceipt>>,
+    }
+
+    impl<T> ReplayEntry for SharedPublished<T> {}
+
+    impl<T: RetainedBytes> RetainedBytes for SharedPublished<T> {
+        fn retained_bytes(&self) -> usize {
+            std::mem::size_of::<Self>()
+                + self
+                    .value
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<T>())
+        }
+    }
+
+    impl<T> SharedPublished<T> {
+        fn new(
+            value: T,
+            receipt: QueryCacheBuildReceipt,
+            budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        ) -> Self {
+            use brokk_bifrost_core::{
+                allocation_size::allocation_size, retention_budget::Accounted,
+            };
+            let bytes = receipt
+                .allocated_bytes()
+                .saturating_sub(std::mem::size_of::<QueryCacheBuildReceipt>())
+                + allocation_size(
+                    std::mem::size_of::<Accounted<QueryCacheBuildReceipt>>()
+                        + 2 * std::mem::size_of::<usize>(),
+                );
+            Self {
+                value,
+                receipt: std::sync::Arc::new(Accounted::charged_with_bytes(budget, receipt, bytes)),
+            }
+        }
+
+        fn uncached(value: T, receipt: QueryCacheBuildReceipt) -> Self {
+            Self {
+                value,
+                receipt: std::sync::Arc::new(
+                    brokk_bifrost_core::retention_budget::Accounted::uncharged(receipt),
+                ),
+            }
+        }
+
+        pub fn project<U>(&self, value: U) -> SharedPublished<U> {
+            SharedPublished {
+                value,
+                receipt: self.receipt.clone(),
+            }
+        }
+
+        pub fn replay(&self) {
+            self.receipt.replay();
+        }
+
+        pub fn has_workspace_file_inventory(&self) -> bool {
+            self.receipt.has_workspace_file_inventory()
+        }
+
+        fn is_receipt_charged(&self) -> bool {
+            use brokk_bifrost_core::retention_budget::SelfCharged;
+            self.receipt.allocation_charge().is_charged()
+        }
+
+        pub fn is_complete(&self) -> bool {
+            self.is_receipt_charged()
+                && self.receipt.is_complete()
+                && self.receipt.unattributed_reads() == 0
+        }
+    }
+
+    /// A fill's value, and whether later questions may reuse it. A value built on
+    /// a transient failure answers the question that built it and is not kept, so
+    /// the next question tries again.
+    pub struct Fill<T> {
+        pub value: T,
+        pub reusable: bool,
+    }
+
+    /// Why a fill produced nothing the region keeps.
+    enum Unpublished<T> {
+        Abandoned,
+        Unreusable(T),
+    }
+
+    fn publish_entry<K, T>(
+        region: &ReplayingRegion<K, T>,
+        key: K,
+        cancellation: &CancellationToken,
+        build: impl FnOnce() -> Result<T, Unpublished<T>>,
+        replay: impl FnOnce(&T),
+    ) -> Option<BudgetedValue<T>>
+    where
+        K: Eq + std::hash::Hash + Clone + Send + Sync + RetainedBytes + 'static,
+        T: ReplayEntry + Send + Sync + RetainedBytes + 'static,
+    {
+        match region.get_or_try_build(&key, cancellation, build, replay) {
+            Ok(entry) => entry,
+            Err(Unpublished::Abandoned) => None,
+            Err(Unpublished::Unreusable(entry)) => Some(BudgetedValue::request_only(entry)),
+        }
+    }
+
+    /// Publish a JS/TS scan only if its inventory was captured, charging its shared receipt once.
+    pub fn published_js<K, T>(
+        analyzer: &dyn IAnalyzer,
+        region: &ReplayingRegion<K, SharedPublished<T>>,
+        key: K,
+        generation: u64,
+        cancellation: &CancellationToken,
+        stopped: &dyn Fn() -> bool,
+        build: impl FnOnce() -> Option<Fill<T>>,
+    ) -> Option<BudgetedValue<SharedPublished<T>>>
+    where
+        K: Eq + std::hash::Hash + Clone + Send + Sync + RetainedBytes + 'static,
+        T: Send + Sync + RetainedBytes + 'static,
+    {
+        let budget = analyzer.snapshot_caches()?.retention_budget();
+        published(
+            analyzer,
+            region,
+            key,
+            generation,
+            cancellation,
+            stopped,
+            budget,
+            QueryCacheBuildReceipt::has_workspace_file_inventory,
+            build,
+        )
+    }
+
+    /// Publish a scan with a charged, shared receipt if its admission predicate holds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn published<K, T>(
+        analyzer: &dyn IAnalyzer,
+        region: &ReplayingRegion<K, SharedPublished<T>>,
+        key: K,
+        generation: u64,
+        cancellation: &CancellationToken,
+        stopped: &dyn Fn() -> bool,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        admit: impl FnOnce(&QueryCacheBuildReceipt) -> bool,
+        build: impl FnOnce() -> Option<Fill<T>>,
+    ) -> Option<BudgetedValue<SharedPublished<T>>>
+    where
+        K: Eq + std::hash::Hash + Clone + Send + Sync + RetainedBytes + 'static,
+        T: Send + Sync + RetainedBytes + 'static,
+    {
+        publish_entry(
+            region,
+            key,
+            cancellation,
+            || {
+                let (fill, receipt) = capture_query_cache_build(analyzer, build);
+                let fill = fill.ok_or(Unpublished::Abandoned)?;
+                if stopped() {
+                    return Err(Unpublished::Abandoned);
+                }
+                if analyzer.project().analysis_generation() != generation {
+                    join_execution_dependence(analyzer);
+                    return Err(Unpublished::Abandoned);
+                }
+                let reusable = fill.reusable
+                    && !receipt.has_execution_dependences()
+                    && receipt.unattributed_reads() == 0
+                    && admit(&receipt);
+                if !reusable {
+                    return Err(Unpublished::Unreusable(SharedPublished::uncached(
+                        fill.value, receipt,
+                    )));
+                }
+                let entry = SharedPublished::new(fill.value, receipt, budget);
+                if entry.is_receipt_charged() {
+                    Ok(entry)
+                } else {
+                    Err(Unpublished::Unreusable(entry))
+                }
+            },
+            |hit| hit.receipt.replay(),
+        )
+    }
+
+    /// A completed per-member answer retained within an input epoch.
+    #[derive(Clone, Eq, Hash, PartialEq)]
+    pub struct MemberKey {
+        owner: String,
+        member: String,
+    }
+
+    pub type MemberCache<V> = crate::analyzer::common::BudgetedKeyedCache<MemberKey, V>;
+
+    pub fn member_cache<V: Send + Sync + 'static>(
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        name: &'static str,
+    ) -> MemberCache<V> {
+        MemberCache::with_entry_cap(
+            budget,
+            name,
+            Some(4096),
+            |key| key.owner.capacity() + key.member.capacity(),
+            |_| 0,
+        )
+    }
+
+    /// Incomplete scans return None and are never retained across requests.
+    pub fn completed_member<V: Copy + Send + Sync + 'static>(
+        memo: &MemberCache<V>,
+        owner: &str,
+        member: &str,
+        scan: impl FnOnce() -> Option<V>,
+    ) -> Option<V> {
+        let key = MemberKey {
+            owner: owner.to_owned(),
+            member: member.to_owned(),
+        };
+        if let Some(answer) = memo.get(&key) {
+            Some(**answer)
+        } else {
+            scan().inspect(|&answer| {
+                memo.insert(key, answer);
+            })
+        }
+    }
+
+    /// Attribute a completed per-member answer on both a fill and a hit.
+    pub fn read_completed_member<V: Copy + Send + Sync + 'static>(
+        memo: &crate::analyzer::workspace_authority::WorkspaceAuthorityMemo<MemberCache<V>>,
+        analyzer: &dyn IAnalyzer,
+        owner: &str,
+        member: &str,
+        scan: impl FnOnce() -> Option<V>,
+        inputs: impl FnOnce(Option<V>) -> crate::analyzer::workspace_authority::AuthorityInputs<'static>,
+    ) -> Option<V> {
+        memo.read(
+            &crate::analyzer::workspace_authority::memo_attribution(analyzer),
+            |cache| completed_member(cache, owner, member, scan),
+            |answer| inputs(*answer),
+        )
+    }
+
+    /// Walk the selected inventory until the caller stops or a file decides the index.
+    /// The callback returns a value only when the walk has reached a terminal event.
+    pub fn walk_files<'a, F: 'a, T>(
+        files: impl IntoIterator<Item = &'a F>,
+        stopped: &dyn Fn() -> bool,
+        mut visit: impl FnMut(&'a F) -> std::ops::ControlFlow<T>,
+    ) -> Option<Option<T>> {
+        for file in files {
+            if stopped() {
+                return None;
+            }
+            if let std::ops::ControlFlow::Break(result) = visit(file) {
+                return Some(Some(result));
+            }
+        }
+        Some(None)
+    }
+
+    pub type EpochAnswerCache<K, T> =
+        crate::analyzer::common::BudgetedKeyedCache<K, SharedPublished<T>>;
+
+    pub fn epoch_answer_cache<K, T>(
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        name: &'static str,
+    ) -> crate::analyzer::common::BudgetedKeyedCache<K, SharedPublished<T>>
+    where
+        K: Clone + Eq + std::hash::Hash + Send + Sync + RetainedBytes + 'static,
+        T: Send + Sync + RetainedBytes + 'static,
+    {
+        crate::analyzer::common::BudgetedKeyedCache::with_entry_cap(
+            budget,
+            name,
+            Some(4096),
+            RetainedBytes::retained_bytes,
+            |value: &SharedPublished<T>| {
+                value
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<SharedPublished<T>>())
+            },
+        )
+    }
+
+    /// A capped completed-answer bundle for one selected analyzer and input epoch.
+    pub struct EpochAnswers<K, T> {
+        #[cfg(any(test, feature = "test-support"))]
+        hits: std::sync::atomic::AtomicUsize,
+        #[cfg(any(test, feature = "test-support"))]
+        bypasses: std::sync::atomic::AtomicUsize,
+        budget: brokk_bifrost_core::retention_budget::RetentionBudget,
+        state: std::sync::RwLock<(u64, std::sync::Arc<EpochAnswerCache<K, T>>)>,
+    }
+
+    impl<K, T> EpochAnswers<K, T>
+    where
+        K: Clone + Eq + std::hash::Hash + Send + Sync + RetainedBytes + 'static,
+        T: Send + Sync + RetainedBytes + 'static,
+    {
+        pub fn new(budget: &brokk_bifrost_core::retention_budget::RetentionBudget) -> Self {
+            let epoch = brokk_bifrost_core::analyzer::project::analyzer_input_epoch();
+            Self {
+                #[cfg(any(test, feature = "test-support"))]
+                hits: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(any(test, feature = "test-support"))]
+                bypasses: std::sync::atomic::AtomicUsize::new(0),
+                budget: budget.clone(),
+                state: std::sync::RwLock::new((
+                    epoch,
+                    std::sync::Arc::new(epoch_answer_cache(
+                        budget,
+                        "analysis.module_member_mutation",
+                    )),
+                )),
+            }
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn record_hit_for_test(&self) {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn record_bypass_for_test(&self) {
+            self.bypasses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn bypasses_for_test(&self) -> usize {
+            self.bypasses.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn hits_for_test(&self) -> usize {
+            self.hits.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        pub fn for_epoch(
+            &self,
+            epoch: u64,
+        ) -> std::sync::Arc<crate::analyzer::common::BudgetedKeyedCache<K, SharedPublished<T>>>
+        {
+            let state = self.state.read().expect("mutation epoch memo poisoned");
+            if state.0 == epoch {
+                return state.1.clone();
+            }
+            drop(state);
+            let mut state = self.state.write().expect("mutation epoch memo poisoned");
+            let current = brokk_bifrost_core::analyzer::project::analyzer_input_epoch();
+            if state.0 != current {
+                *state = (
+                    current,
+                    std::sync::Arc::new(epoch_answer_cache(
+                        &self.budget,
+                        "analysis.module_member_mutation",
+                    )),
+                );
+            }
+            state.1.clone()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use brokk_bifrost_core::retention_budget::{RetentionBudget, SelfCharged};
+        use std::sync::Arc;
+
+        #[test]
+        fn member_projections_charge_one_shared_scan_receipt() {
+            let budget = RetentionBudget::for_test_capacity(16 * 1024 * 1024);
+            let keys = (0..512)
+                .map(|index| crate::analyzer::ReadKey::PathAbsent {
+                    language: crate::analyzer::Language::JavaScript,
+                    rel_path: format!("workspace/source/{index:04}/{}", "member".repeat(12)).into(),
+                })
+                .collect::<Vec<_>>();
+            let receipt = QueryCacheBuildReceipt {
+                keys: Arc::from(keys),
+                reasons: Vec::new(),
+                completion: None,
+                channels: Default::default(),
+                runtime_cache_touched: false,
+            };
+            let index = SharedPublished::new(0u64, receipt, &budget);
+            let receipt_bytes = index.receipt.allocation_charge().bytes();
+            assert!(receipt_bytes > 16_384);
+            let after_receipt = budget.accounted_bytes();
+            assert_eq!(after_receipt, receipt_bytes);
+            let projections = [
+                index.project(1u64),
+                index.project(2u64),
+                index.project(3u64),
+            ];
+            assert!(
+                projections
+                    .iter()
+                    .all(|member| Arc::ptr_eq(&index.receipt, &member.receipt))
+            );
+            assert_eq!(
+                budget.accounted_bytes(),
+                after_receipt,
+                "projections share the charged receipt"
+            );
+            assert!(projections.iter().all(
+                |member| member.retained_bytes() == std::mem::size_of::<SharedPublished<u64>>()
+            ));
+            let epoch = EpochAnswers::<String, u64>::new(&budget);
+            let cache =
+                epoch.for_epoch(brokk_bifrost_core::analyzer::project::analyzer_input_epoch());
+            for (name, member) in ["one", "two", "three"].into_iter().zip(projections) {
+                drop(cache.insert(name.to_owned(), member));
+            }
+            assert_eq!(cache.region().stats().entries, 3);
+            assert!(
+                budget.accounted_bytes() - after_receipt < receipt_bytes,
+                "three member entries must not each pay for the receipt"
+            );
+            drop(index);
+            assert!(
+                budget.accounted_bytes() >= receipt_bytes,
+                "the shared receipt remains charged while its member entries survive"
+            );
+            drop(cache);
+            drop(epoch);
+            assert_eq!(
+                budget.accounted_bytes(),
+                0,
+                "the final owner releases the receipt charge"
+            );
+        }
     }
 }

@@ -237,11 +237,9 @@ pub fn attach_argument_role_with_derived_name<'tree>(
     argument: Node<'tree>,
     name_of: impl FnOnce(Node<'tree>) -> Option<Node<'tree>>,
 ) {
-    sink.argument_maybe_named(
-        argument,
-        name_of(argument),
-        is_spread_argument_node(argument),
-    );
+    let spread = is_spread_argument_node(argument);
+    let target = spread_operand(argument).unwrap_or(argument);
+    sink.argument_maybe_named(target, name_of(target), spread);
 }
 
 /// Attach decorator roles found under a grammar-specific declaration child.
@@ -266,10 +264,21 @@ pub fn attach_decorators_under<'tree>(
     }
 }
 
+/// The single expression carried by a named vararg, ignoring comment extras.
+pub fn spread_operand(node: Node<'_>) -> Option<Node<'_>> {
+    if !node.is_named() || node.kind() != "vararg" {
+        return None;
+    }
+    let mut children = named_children_iter(node).filter(|child| !child.is_extra());
+    let operand = children.next()?;
+    children.next().is_none().then_some(operand)
+}
+
 pub fn is_spread_argument_node(node: Node<'_>) -> bool {
     matches!(
         node.kind(),
-        "spread_element"
+        "parameter_pack_expansion"
+            | "spread_element"
             | "splat_argument"
             | "hash_splat_argument"
             | "list_splat"
@@ -278,10 +287,11 @@ pub fn is_spread_argument_node(node: Node<'_>) -> bool {
             | "spread_argument"
             | "variadic_argument"
             | "variadic_unpacking"
-    ) || (node.kind() == "argument"
-        && (0..node.named_child_count())
-            .filter_map(|index| node.named_child(index))
-            .any(|child| child.kind() == "variadic_unpacking"))
+    ) || (node.is_named() && node.kind() == "vararg")
+        || (node.kind() == "argument"
+            && (0..node.named_child_count())
+                .filter_map(|index| node.named_child(index))
+                .any(|child| child.kind() == "variadic_unpacking"))
 }
 
 pub fn attach_positional_argument_roles<'tree, F>(
@@ -336,15 +346,30 @@ pub fn qualified_chain_root<'tree>(
     token: Node<'tree>,
     chain: &[(&str, Option<&str>)],
 ) -> Option<Node<'tree>> {
+    let root = qualified_chain_top_with_scope(token, chain, || true)
+        .expect("an unmetered chain climb is never denied");
+    (root.id() != token.id()).then_some(root)
+}
+
+/// Climb a chain, charging each examined parent, including the final non-chain parent.
+/// Unlike `qualified_chain_root`, returns the token when no parent belongs to the chain.
+pub fn qualified_chain_top_with_scope<'tree>(
+    token: Node<'tree>,
+    chain: &[(&str, Option<&str>)],
+    mut scope_step: impl FnMut() -> bool,
+) -> Option<Node<'tree>> {
     let mut root = token;
     while let Some(parent) = root.parent() {
+        if !scope_step() {
+            return None;
+        }
         if chain.iter().any(|(kind, _)| *kind == parent.kind()) {
             root = parent;
         } else {
             break;
         }
     }
-    (root.id() != token.id()).then_some(root)
+    Some(root)
 }
 
 /// Climb from a named type or value token to the qualified chain it belongs
@@ -377,6 +402,17 @@ pub fn linear_chain_tokens<'tree>(
     chain: &[(&str, Option<&str>)],
     unwrap_kinds: &[&str],
 ) -> Vec<Node<'tree>> {
+    linear_chain_tokens_with_scope(root, chain, unwrap_kinds, || true)
+        .expect("an unmetered chain walk is never denied")
+}
+
+/// Collect chain tokens, charging once per chain node; malformed shapes yield an empty vector.
+pub fn linear_chain_tokens_with_scope<'tree>(
+    root: Node<'tree>,
+    chain: &[(&str, Option<&str>)],
+    unwrap_kinds: &[&str],
+    mut scope_step: impl FnMut() -> bool,
+) -> Option<Vec<Node<'tree>>> {
     let mut tokens = Vec::new();
     let mut current = root;
     loop {
@@ -384,8 +420,11 @@ pub fn linear_chain_tokens<'tree>(
             tokens.push(current);
             break;
         };
+        if !scope_step() {
+            return None;
+        }
         let Some(name) = chain_name_child(current, name_field) else {
-            return Vec::new();
+            return Some(Vec::new());
         };
         tokens.push(name);
         let mut scope = None;
@@ -398,7 +437,7 @@ pub fn linear_chain_tokens<'tree>(
         }
         drop(cursor);
         let Some(mut scope) = scope else {
-            return Vec::new();
+            return Some(Vec::new());
         };
         while unwrap_kinds.contains(&scope.kind()) {
             let mut cursor = scope.walk();
@@ -407,13 +446,13 @@ pub fn linear_chain_tokens<'tree>(
                 .find(|child| child.kind() != "type_arguments");
             match inner {
                 Some(inner) => scope = inner,
-                None => return Vec::new(),
+                None => return Some(Vec::new()),
             }
         }
         current = scope;
     }
     tokens.reverse();
-    tokens
+    Some(tokens)
 }
 
 /// The number of generic (type) arguments the source spells at `token`'s
@@ -474,6 +513,7 @@ pub enum CalleeSpineStep {
     ChildKind(&'static str),
     OnlyChild,
     FieldOrOnlyChild(&'static str),
+    Operand(for<'a> fn(Node<'a>) -> Option<Node<'a>>),
 }
 
 /// Follow only the callee's member/name/wrapper spine. Calls, subscripts,
@@ -485,11 +525,15 @@ pub fn terminal_callee_leaf(
 ) -> Option<Node<'_>> {
     loop {
         node = match if node.kind() == "parenthesized_expression" {
-            Some(CalleeSpineStep::OnlyChild)
+            match step(node.kind()) {
+                Some(step @ CalleeSpineStep::Operand(_)) => Some(step),
+                _ => Some(CalleeSpineStep::OnlyChild),
+            }
         } else {
             step(node.kind())
         }? {
             CalleeSpineStep::Name => return Some(node),
+            CalleeSpineStep::Operand(operand) => operand(node)?,
             CalleeSpineStep::Field(field) => {
                 crate::analyzer::tree_walk::last_named_field_child(node, field)?
             }
@@ -513,9 +557,31 @@ pub fn terminal_callee_leaf(
 /// Read direct grammar modifier tokens and modifier wrappers, excluding names,
 /// annotations and declaration bodies. Adapters select the declaration owner.
 pub fn declaration_modifier_words(node: Node<'_>, source: &str) -> Vec<String> {
+    try_declaration_modifier_words(node, source, &mut None).expect("unbounded modifier collection")
+}
+
+/// Collect modifier words after admitting each string and vector growth.
+pub fn try_declaration_modifier_words(
+    node: Node<'_>,
+    source: &str,
+    admission: &mut Option<&mut dyn super::admission::StructuralAdmission>,
+) -> Result<Vec<String>, crate::execution_memory_budget::MemoryBudgetExceeded> {
+    let mut words = Vec::new();
+    try_visit_declaration_modifier_words(node, source, |word| {
+        try_push_word(&mut words, word, admission)
+    })?;
+    Ok(words)
+}
+
+/// Visit modifier spellings without allocating a temporary word collection.
+pub fn try_visit_declaration_modifier_words<Error>(
+    node: Node<'_>,
+    source: &str,
+    mut visit: impl FnMut(&str) -> Result<(), Error>,
+) -> Result<(), Error> {
     use crate::analyzer::tree_walk::children_iter;
     let container = children_iter(node).find(|child| child.kind() == "modifiers");
-    let mut words = Vec::new();
+    let mut has_abstract = false;
     for child in children_iter(container.unwrap_or(node)) {
         let word = match child.kind() {
             "modifier" | "accessibility_modifier" => source.get(child.byte_range()),
@@ -525,7 +591,8 @@ pub fn declaration_modifier_words(node: Node<'_>, source: &str) -> Vec<String> {
                         token.kind(),
                         "ref" | "out" | "in" | "params" | "this" | "scoped" | "readonly"
                     ) {
-                        words.push(token.kind().to_owned());
+                        has_abstract |= token.kind() == "abstract";
+                        visit(token.kind())?;
                     }
                 }
                 None
@@ -540,13 +607,49 @@ pub fn declaration_modifier_words(node: Node<'_>, source: &str) -> Vec<String> {
             _ => None,
         };
         if let Some(word) = word {
-            words.push(word.to_owned());
+            has_abstract |= word == "abstract";
+            visit(word)?;
         }
     }
-    if node.kind() == "abstract_method_signature" && !words.iter().any(|word| word == "abstract") {
-        words.push("abstract".to_owned());
+    if node.kind() == "abstract_method_signature" && !has_abstract {
+        visit("abstract")?;
     }
-    words
+    Ok(())
+}
+
+/// Append a copied word after admitting both its bytes and the vector growth.
+pub fn try_push_word(
+    words: &mut Vec<String>,
+    word: &str,
+    admission: &mut Option<&mut dyn super::admission::StructuralAdmission>,
+) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+    if let Some(admission) = admission.as_mut() {
+        let admission = &mut **admission;
+        let bytes = super::admission::vec_bytes::<u8>(word.len())?;
+        admission.reserve(bytes)?;
+        let owned = word.to_owned();
+        match super::admission::try_push(words, owned, admission) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                admission.release(bytes);
+                Err(error)
+            }
+        }
+    } else {
+        words.push(word.to_owned());
+        Ok(())
+    }
+}
+
+/// Copy a small source-selected attribute value with prospective admission.
+pub fn try_attribute_word(
+    word: Option<&str>,
+    admission: &mut Option<&mut dyn super::admission::StructuralAdmission>,
+) -> Result<Option<String>, crate::execution_memory_budget::MemoryBudgetExceeded> {
+    if let (Some(admission), Some(word)) = (admission.as_mut(), word) {
+        super::admission::reserve_array::<u8>(word.len(), &mut **admission)?;
+    }
+    Ok(word.map(str::to_owned))
 }
 
 /// Attach all children of each selected grammar field in source order.

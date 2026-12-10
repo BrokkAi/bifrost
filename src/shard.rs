@@ -1,7 +1,7 @@
 use std::fmt::Display;
 use std::str::FromStr;
 
-pub(super) fn validate_shard<T>(index: T, count: T) -> Result<(), String>
+pub fn validate_shard<T>(index: T, count: T) -> Result<(), String>
 where
     T: Copy + Default + Display + PartialOrd,
 {
@@ -15,7 +15,7 @@ where
     Ok(())
 }
 
-pub(super) fn parse_shard<T: FromStr>(value: &str) -> Result<(T, T), String> {
+pub fn parse_shard<T: FromStr>(value: &str) -> Result<(T, T), String> {
     let (index, count) = value
         .split_once('/')
         .ok_or_else(|| format!("--shard expects K/N, got `{value}`"))?;

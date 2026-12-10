@@ -325,7 +325,7 @@ const fn item(name: &'static str, receiver: bool, arity: usize) -> RustDerivedTr
     }
 }
 
-/// The built-in derives, by name.
+/// The built-in derives, by name. Their expansion was checked on rustc 1.99.1.
 pub const RUST_BUILTIN_DERIVES: &[RustBuiltinDerive] = &[
     RustBuiltinDerive {
         name: "Clone",
@@ -670,9 +670,10 @@ pub struct RustStdConstructorFact {
     pub arity: usize,
 }
 
-/// `Ok(x)` and `Err(x)` construct a `Result` and `Some(x)` an `Option`. The
-/// constructed variant holds its argument; the transfer itself ships as a
-/// reviewed procedure summary on the constructor's canonical identity.
+/// `Ok(x)` and `Err(x)` construct a `Result`; `Some(x)` and `None` construct
+/// an `Option`. The one-argument variants hold their argument; that transfer
+/// ships as a reviewed procedure summary on the constructor's identity.
+/// `None` is a unit variant and is not callable.
 pub const RUST_STD_CONSTRUCTOR_FACTS: &[RustStdConstructorFact] = &[
     RustStdConstructorFact {
         name: "Ok",
@@ -688,6 +689,11 @@ pub const RUST_STD_CONSTRUCTOR_FACTS: &[RustStdConstructorFact] = &[
         name: "Some",
         constructs: "Option",
         arity: 1,
+    },
+    RustStdConstructorFact {
+        name: "None",
+        constructs: "Option",
+        arity: 0,
     },
 ];
 

@@ -5,7 +5,9 @@
 //! returned in the unproven usage tier so callers can treat them as
 //! inconclusive evidence instead of query failure.
 
-use brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec;
+use brokk_bifrost_core::analyzer::usages::parsed_tree::{
+    ParseSpec, UsageCandidateParse, parse_indexed_usage_candidate,
+};
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 
@@ -15,8 +17,6 @@ mod shared;
 use brokk_bifrost_analysis::analyzer::usages::traits::GraphUsageAnalyzer;
 
 use brokk_bifrost_core::analyzer::common::language_for_file;
-
-use brokk_bifrost_ruby::declarations::parse_ruby_tree;
 
 use brokk_bifrost_analysis::analyzer::usages::common::classify_recursive_hits;
 
@@ -70,7 +70,6 @@ use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
 
 use brokk_bifrost_core::hash::HashSet;
 
-use brokk_bifrost_core::text_utils::compute_line_starts;
 use brokk_bifrost_ruby::graph::RubyGraphSource;
 use brokk_bifrost_ruby::graph::extractor::RubyFileScan;
 use brokk_bifrost_ruby::graph::resolver::RubySemanticIndex;
@@ -267,6 +266,7 @@ impl RubyQueryResolver<'_> {
         let semantic = RubySemanticIndex::build(graph, ruby, &spec);
         let scan_files = scan_scope.candidate_files();
 
+        let mut failures = Vec::new();
         let mut hits = BTreeSet::new();
         let mut unproven_hits = BTreeSet::new();
         for file in scan_files {
@@ -276,15 +276,23 @@ impl RubyQueryResolver<'_> {
             if language_for_file(file) != Language::Ruby {
                 continue;
             }
-            let Some(source) = analyzer.indexed_source(file) else {
-                return GraphUsageOutcome::TerminalFailure(
-                    brokk_bifrost_core::analyzer::usages::model::UsageAnalysisDiagnostic::indexed_source_unavailable(std::slice::from_ref(file)),
-                );
+            let uncancelled = brokk_bifrost_core::cancellation::CancellationToken::new();
+            let cancellation = scan_scope.cancellation().unwrap_or(&uncancelled);
+            let language = tree_sitter_ruby::LANGUAGE.into();
+            let parsed = match parse_indexed_usage_candidate(
+                analyzer,
+                file,
+                "ruby:whole",
+                ParseSpec::whole(&language),
+                cancellation,
+            ) {
+                UsageCandidateParse::Parsed(parsed) => parsed,
+                UsageCandidateParse::Omitted(failure) => {
+                    failures.push(failure);
+                    continue;
+                }
+                UsageCandidateParse::Cancelled => break,
             };
-            let Some(tree) = parse_ruby_tree(&source) else {
-                continue;
-            };
-            let line_starts = compute_line_starts(&source);
             let Some(closure) = semantic.visible_files_from(file) else {
                 return GraphUsageOutcome::terminal_failure(
                     target.fq_name(),
@@ -301,14 +309,14 @@ impl RubyQueryResolver<'_> {
                     semantic: &semantic,
                     support,
                     file,
-                    source: &source,
-                    line_starts: &line_starts,
+                    source: parsed.source(),
+                    line_starts: parsed.line_starts(),
                     visible_files: closure.files,
                     spec: &spec,
                     hits: &mut file_hits,
                     unproven_hits: &mut unproven_hits,
                 };
-                scan.scan(tree.root_node());
+                scan.scan(parsed.tree().root_node());
             });
             if closure.partial {
                 // A file behind the unindexed require target can rebind any
@@ -328,23 +336,32 @@ impl RubyQueryResolver<'_> {
             .filter(|hit| hit.enclosing != spec.target)
             .collect();
 
+        failures.sort();
         let external_callsites =
             brokk_bifrost_core::analyzer::usages::common::external_usage_hit_count(&hits);
         if external_callsites > max_usages {
-            return GraphUsageOutcome::Resolved(FuzzyResult::TooManyCallsites {
-                short_name: spec.target.short_name().to_string(),
-                total_callsites: external_callsites,
-                limit: max_usages,
-                sample_hits: hits,
-            });
+            return GraphUsageOutcome::source_incomplete(
+                target,
+                FuzzyResult::TooManyCallsites {
+                    short_name: spec.target.short_name().to_string(),
+                    total_callsites: external_callsites,
+                    limit: max_usages,
+                    sample_hits: hits,
+                },
+                failures,
+            );
         }
 
-        GraphUsageOutcome::Resolved(FuzzyResult::success_with_unproven_limit(
-            spec.target.clone(),
-            hits,
-            unproven_hits,
-            scan_scope.max_unproven(),
-        ))
+        GraphUsageOutcome::source_incomplete(
+            target,
+            FuzzyResult::success_with_unproven_limit(
+                spec.target.clone(),
+                hits,
+                unproven_hits,
+                scan_scope.max_unproven(),
+            ),
+            failures,
+        )
     }
 }
 
@@ -456,10 +473,9 @@ mod tests {
         .len();
         assert_eq!(complete, callers.len(), "every caller must be provable");
 
-        // `cancel_after_checks_for_test` counts `is_cancelled()` calls, one per scanned
-        // file, so sweeping the count visits the window where the loop has proved some
-        // hits but not all. Scan order over the file set is unspecified, hence the sweep.
-        let partial = (1..=callers.len() + 2)
+        // Cancellation checks can occur inside candidate resolution as well as at
+        // file boundaries. Sweep until a partially completed scan is observed.
+        let partial = (1..=512)
             .find_map(|checks| {
                 let cancellation = CancellationToken::cancel_after_checks_for_test(checks);
                 let outcome = strategy.find_graph_usages(

@@ -119,6 +119,36 @@ pub fn scala_short_name_terminal_segment(short_name: &str) -> String {
         .unwrap_or_else(|| short_name.to_string())
 }
 
+/// The part of a Scala type spelling before its first `delimiters` character,
+/// such as `pkg.Foo` in `pkg.Foo[Bar]`. A backtick-quoted identifier is read
+/// as one token, so `` `A B`[Int] `` keeps `` `A B` `` instead of stopping at
+/// the space inside the quotes (#7026). An unterminated quote runs to the end
+/// of the text, as in [`symbol_path_segments`].
+///
+/// [`symbol_path_segments`]: brokk_bifrost_core::analyzer::symbol_path::symbol_path_segments
+pub fn scala_type_text_head<'a>(type_text: &'a str, delimiters: &[char]) -> &'a str {
+    let mut quoted = false;
+    for (index, ch) in type_text.char_indices() {
+        if ch == '`' {
+            quoted = !quoted;
+        } else if !quoted && delimiters.contains(&ch) {
+            return &type_text[..index];
+        }
+    }
+    type_text
+}
+
+/// Whether a type spelling names one path segment, such as `Foo[Int]`,
+/// `` `A.B` `` or the symbolic `::[Int]`, rather than a qualified path such as
+/// `Outer.Missing` or `` `A.B` . Missing ``. A qualified spelling names a
+/// member of its first segment, so a lookup keyed on that segment alone must
+/// not answer for it. The check looks for a `.` outside backticks before any
+/// type arguments, so spaces around the dot do not hide it.
+pub fn scala_type_is_single_segment(type_text: &str) -> bool {
+    let head = scala_type_text_head(type_text, &['[', '(', '{', '<']);
+    scala_type_text_head(head, &['.']).len() == head.len()
+}
+
 /// The bare type name a declaration is spelled with, `$` companion marker
 /// trimmed.
 pub fn scala_simple_type_name(unit: &CodeUnit) -> String {

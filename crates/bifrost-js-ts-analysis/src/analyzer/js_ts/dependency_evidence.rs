@@ -237,6 +237,10 @@ pub enum JsTsEvidenceDiagnosticKind {
     Malformed,
     Unsupported,
     MissingMember,
+    /// Index into this preparation's manifests; emitted for a manifest
+    /// missing a lock importer. Activation still reports this
+    /// as the same unresolved dependency-evidence gap.
+    MissingImporter(usize),
     Conflict,
     Unresolved,
     Limit,
@@ -260,6 +264,223 @@ pub struct JsTsEvidencePreparation {
     pub complete: bool,
     pub files_read: usize,
     pub bytes_read: usize,
+}
+
+/// Workspace-wide version evidence used only after a modeled field candidate
+/// and the core package-ownership proof have succeeded.
+pub(crate) struct WorkspaceNpmVersions {
+    versions: BTreeMap<String, BTreeSet<String>>,
+    unknown_versions: BTreeSet<String>,
+    conflicting_ranges: BTreeSet<String>,
+    unproven_importers: BTreeSet<String>,
+    complete: bool,
+    single_version_certified: bool,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for WorkspaceNpmVersions {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .versions
+                .iter()
+                .map(|(name, versions)| {
+                    name.capacity()
+                        + 64
+                        + versions
+                            .iter()
+                            .map(|version| version.capacity() + 64)
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+            + self
+                .unknown_versions
+                .iter()
+                .map(|name| name.capacity() + 64)
+                .sum::<usize>()
+            + self
+                .conflicting_ranges
+                .iter()
+                .map(|name| name.capacity() + 64)
+                .sum::<usize>()
+            + self
+                .unproven_importers
+                .iter()
+                .map(|name| name.capacity() + 64)
+                .sum::<usize>()
+    }
+}
+
+impl WorkspaceNpmVersions {
+    pub(crate) fn admits(&self, package: &str) -> bool {
+        let count = self.versions.get(package).map_or(0, BTreeSet::len);
+        self.complete
+            && !self.unknown_versions.contains(package)
+            && !self.unproven_importers.contains(package)
+            && count <= 1
+            && (!self.conflicting_ranges.contains(package)
+                || (count == 1 && self.single_version_certified))
+    }
+}
+
+pub(crate) fn workspace_npm_versions(
+    project: &dyn brokk_bifrost_core::analyzer::project::Project,
+) -> WorkspaceNpmVersions {
+    let mut result = WorkspaceNpmVersions {
+        versions: BTreeMap::new(),
+        unknown_versions: BTreeSet::new(),
+        conflicting_ranges: BTreeSet::new(),
+        unproven_importers: BTreeSet::new(),
+        complete: false,
+        single_version_certified: false,
+    };
+    let Ok(shared_listing) = project.all_files_with_omissions() else {
+        return result;
+    };
+    let (files, omissions, _) = shared_listing.into_parts();
+    if !omissions.is_empty() {
+        return result;
+    }
+    let limits = JsTsEvidenceLimits::default();
+    let mut snapshots = Vec::new();
+    let mut total = 0usize;
+    for file in files.iter().filter(|file| {
+        is_js_ts_dependency_input(file.rel_path())
+            && !file
+                .rel_path()
+                .components()
+                .any(|part| part.as_os_str() == "node_modules")
+    }) {
+        if snapshots.len() >= limits.max_files {
+            return result;
+        }
+        let Ok(Some(snapshot)) = project.read_source_snapshot_limited(file, limits.max_file_bytes)
+        else {
+            return result;
+        };
+        total = total.saturating_add(snapshot.source().len());
+        if total > limits.max_total_bytes
+            || git2::Oid::hash_object(git2::ObjectType::Blob, snapshot.source().as_bytes()).ok()
+                != Some(snapshot.oid())
+        {
+            return result;
+        }
+        snapshots.push((file, snapshot));
+    }
+    let has_lock = snapshots.iter().any(|(file, _)| {
+        file.rel_path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name != "package.json")
+    });
+    let inputs = snapshots
+        .iter()
+        .map(|(file, snapshot)| JsTsEvidenceInput {
+            path: file.rel_path(),
+            bytes: snapshot.source().as_bytes(),
+        })
+        .collect::<Vec<_>>();
+    let prepared = prepare_js_ts_dependency_evidence(&inputs, &limits, None);
+    let mut first_range = BTreeMap::<String, String>::new();
+    for manifest in &prepared.manifests {
+        for declaration in &manifest.declarations {
+            if let Some(previous) = first_range.get(&declaration.alias) {
+                if previous != &declaration.specifier {
+                    result.conflicting_ranges.insert(declaration.alias.clone());
+                }
+            } else {
+                first_range.insert(declaration.alias.clone(), declaration.specifier.clone());
+            }
+        }
+    }
+    for instance in &prepared.instances {
+        if let Some(version) = &instance.version {
+            result
+                .versions
+                .entry(instance.package.clone())
+                .or_default()
+                .insert(version.clone());
+        } else {
+            result.unknown_versions.insert(instance.package.clone());
+        }
+    }
+    // Classic Yarn has no importer table and therefore reports an Unresolved
+    // association gap even when its structured instance/version table is
+    // complete. That gap does not hide a locked version.
+    let classic_paths = prepared
+        .instances
+        .iter()
+        .filter(|instance| instance.format == "yarn-classic-1")
+        .map(|instance| &instance.evidence.path)
+        .collect::<BTreeSet<_>>();
+    let classic_ownership_gap = prepared.diagnostics.len() == 1
+        && prepared.diagnostics[0].kind == JsTsEvidenceDiagnosticKind::Unresolved
+        && classic_paths.contains(&prepared.diagnostics[0].path);
+    // A missing importer says nothing about that member's selected package.
+    // Accept its declaration only when the sole locked version satisfies the
+    // range, or the root's lock association proves the very same dist-tag.
+    let missing_importers = prepared
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| match diagnostic.kind {
+            JsTsEvidenceDiagnosticKind::MissingImporter(index) => Some(index),
+            _ => None,
+        })
+        .chain((0..prepared.manifests.len()).filter(|_| classic_ownership_gap));
+    for index in missing_importers {
+        // The bounded parser clears its rows on a limit failure.
+        let Some(manifest) = prepared.manifests.get(index) else {
+            return result;
+        };
+        for declaration in &manifest.declarations {
+            let versions = result.versions.get(&declaration.alias);
+            let version = versions
+                .filter(|versions| versions.len() == 1)
+                .and_then(|versions| versions.first());
+            let satisfied = version.is_some_and(|version| {
+                match NpmVersionRange::parse(&declaration.specifier) {
+                    Ok(range) => range.matches_exact(version).unwrap_or(false),
+                    Err(_) => prepared
+                        .manifests
+                        .iter()
+                        .find(|root| root.evidence.path == Path::new("package.json"))
+                        .is_some_and(|root| {
+                            prepared.associations.iter().any(|association| {
+                                association.owner_id == root.entity.id()
+                                    && association.alias == declaration.alias
+                                    && association.requirement == declaration.specifier
+                                    && prepared.instances.iter().any(|instance| {
+                                        instance.id == association.instance_id
+                                            && instance.version.as_ref() == Some(version)
+                                    })
+                            })
+                        }),
+                }
+            });
+            if !satisfied {
+                result.unproven_importers.insert(declaration.alias.clone());
+            }
+        }
+    }
+    result.complete = prepared.omitted_diagnostics == 0
+        && !prepared
+            .instances
+            .iter()
+            .any(|instance| instance.conditions.contains_key("unresolved_source"))
+        && !prepared
+            .diagnostics
+            .iter()
+            .any(|diagnostic| match diagnostic.kind {
+                JsTsEvidenceDiagnosticKind::Malformed
+                | JsTsEvidenceDiagnosticKind::Unsupported
+                | JsTsEvidenceDiagnosticKind::Limit
+                | JsTsEvidenceDiagnosticKind::Cancelled
+                | JsTsEvidenceDiagnosticKind::Conflict => true,
+                JsTsEvidenceDiagnosticKind::Unresolved => has_lock && !classic_ownership_gap,
+                JsTsEvidenceDiagnosticKind::MissingMember
+                | JsTsEvidenceDiagnosticKind::MissingImporter(_) => false,
+            });
+    result.single_version_certified = has_lock && result.complete;
+    result
 }
 
 impl JsTsEvidencePreparation {
@@ -1145,7 +1366,8 @@ fn prepare_npm_lock(
     let missing_importers: Vec<_> = out
         .manifests
         .iter()
-        .filter_map(|manifest| {
+        .enumerate()
+        .filter_map(|(index, manifest)| {
             let relative = manifest
                 .entity
                 .root
@@ -1153,12 +1375,12 @@ fn prepare_npm_lock(
                 .strip_prefix(lock_root)
                 .ok()?;
             let locator = relative.to_string_lossy().replace('\\', "/");
-            (!packages.contains_key(&locator)).then_some(locator)
+            (!packages.contains_key(&locator)).then_some((index, locator))
         })
         .collect();
-    for locator in missing_importers {
+    for (index, locator) in missing_importers {
         out.diagnose(
-            JsTsEvidenceDiagnosticKind::Unresolved,
+            JsTsEvidenceDiagnosticKind::MissingImporter(index),
             &document.path,
             format!("manifest {locator:?} has no npm package-table importer"),
         );
@@ -1456,7 +1678,8 @@ fn prepare_pnpm_lock(
     let missing_importers: Vec<_> = out
         .manifests
         .iter()
-        .filter_map(|manifest| {
+        .enumerate()
+        .filter_map(|(index, manifest)| {
             if !manifest
                 .declarations
                 .iter()
@@ -1475,12 +1698,12 @@ fn prepare_pnpm_lock(
             } else {
                 relative.to_string_lossy().replace('\\', "/")
             };
-            (!importers.contains_key(&importer)).then_some(importer)
+            (!importers.contains_key(&importer)).then_some((index, importer))
         })
         .collect();
-    for importer in missing_importers {
+    for (index, importer) in missing_importers {
         out.diagnose(
-            JsTsEvidenceDiagnosticKind::Unresolved,
+            JsTsEvidenceDiagnosticKind::MissingImporter(index),
             &document.path,
             format!(
                 "pnpm manifest {importer:?} has no lock importer for its authored requirements"
@@ -2211,7 +2434,8 @@ fn prepare_yarn_berry_lock(
     let members: Vec<_> = out
         .manifests
         .iter()
-        .filter_map(|manifest| {
+        .enumerate()
+        .filter_map(|(index, manifest)| {
             let root = manifest
                 .entity
                 .root
@@ -2224,24 +2448,29 @@ fn prepare_yarn_berry_lock(
                 root.to_string_lossy().replace('\\', "/")
             };
             let name = manifest.package.as_deref()?;
-            Some((manifest.entity.id(), format!("{name}@workspace:{path}")))
+            Some((
+                index,
+                manifest.entity.id(),
+                format!("{name}@workspace:{path}"),
+            ))
         })
         .collect();
     let unnamed: Vec<_> = out
         .manifests
         .iter()
-        .filter(|manifest| {
+        .enumerate()
+        .filter(|(_, manifest)| {
             manifest.package.is_none()
                 && manifest
                     .declarations
                     .iter()
                     .any(|declaration| declaration.category != JsTsDependencyCategory::Peer)
         })
-        .map(|manifest| manifest.evidence.path.clone())
+        .map(|(index, manifest)| (index, manifest.evidence.path.clone()))
         .collect();
-    for path in unnamed {
+    for (index, path) in unnamed {
         out.diagnose(
-            JsTsEvidenceDiagnosticKind::Unresolved,
+            JsTsEvidenceDiagnosticKind::MissingImporter(index),
             &document.path,
             format!(
                 "Yarn manifest {} has no package name establishing its workspace importer",
@@ -2249,7 +2478,7 @@ fn prepare_yarn_berry_lock(
             ),
         );
     }
-    for (owner_id, importer) in members {
+    for (index, owner_id, importer) in members {
         if resolutions
             .get(importer.as_str())
             .is_some_and(|(_, candidates)| candidates.len() > 1)
@@ -2260,7 +2489,7 @@ fn prepare_yarn_berry_lock(
         }
         let Some((entry, _)) = resolutions.get(importer.as_str()) else {
             out.diagnose(
-                JsTsEvidenceDiagnosticKind::Unresolved,
+                JsTsEvidenceDiagnosticKind::MissingImporter(index),
                 &document.path,
                 format!("no Yarn workspace resolution {importer}"),
             );
@@ -2373,17 +2602,6 @@ pub fn discover_js_ts_dependency_file_evidence(
     limits: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidenceLimits,
     cancellation: Option<&CancellationToken>,
 ) -> brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidence {
-    use brokk_bifrost_analysis::analyzer::semantic_model::DependencyCondition;
-
-    use brokk_bifrost_analysis::analyzer::semantic_model::DependencyEvidence;
-
-    use brokk_bifrost_analysis::analyzer::semantic_model::DependencyEvidenceGap;
-
-    use brokk_bifrost_analysis::analyzer::semantic_model::DependencyEvidenceGapKind;
-
-    use brokk_bifrost_analysis::analyzer::semantic_model::DependencyEvidenceKind;
-
-    use brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidence;
     let prepared = prepare_js_ts_dependency_evidence(
         inputs,
         &JsTsEvidenceLimits {
@@ -2395,6 +2613,65 @@ pub fn discover_js_ts_dependency_file_evidence(
         },
         cancellation,
     );
+    project_js_ts_dependency_evidence(prepared, limits)
+}
+
+/// Project an already acquired npm lock regardless of its configured basename.
+pub(super) fn discover_npm_lock_file_evidence(
+    input: JsTsEvidenceInput<'_>,
+    limits: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidenceLimits,
+    cancellation: Option<&CancellationToken>,
+) -> Result<brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidence, String> {
+    let preparation_limits = JsTsEvidenceLimits {
+        max_files: limits.max_files,
+        max_file_bytes: limits.max_file_bytes,
+        max_total_bytes: limits.max_total_bytes,
+        max_rows: limits.max_rows,
+        max_diagnostics: limits.max_rows.max(1),
+    };
+    let mut prepared = JsTsEvidencePreparation {
+        manifests: Vec::new(),
+        instances: Vec::new(),
+        associations: Vec::new(),
+        diagnostics: Vec::new(),
+        omitted_diagnostics: 0,
+        complete: true,
+        files_read: 0,
+        bytes_read: 0,
+    };
+    if limits.max_files == 0
+        || input.bytes.len() > limits.max_file_bytes
+        || input.bytes.len() > limits.max_total_bytes
+    {
+        prepared.diagnose(
+            JsTsEvidenceDiagnosticKind::Limit,
+            input.path,
+            "input file/total byte limit exceeded",
+        );
+    } else {
+        prepared.files_read = 1;
+        prepared.bytes_read = input.bytes.len();
+        // The caller already acquired npm JSON; use the JSON grammar regardless
+        // of the configured path's extension, retaining the real path for gaps.
+        let json_input = JsTsEvidenceInput {
+            path: Path::new("package-lock.json"),
+            bytes: input.bytes,
+        };
+        let mut document = decode_document(json_input, &preparation_limits)?;
+        document.path = input.path.to_path_buf();
+        prepare_npm_lock(&document, &mut prepared, cancellation);
+    }
+    Ok(project_js_ts_dependency_evidence(prepared, limits))
+}
+
+fn project_js_ts_dependency_evidence(
+    prepared: JsTsEvidencePreparation,
+    limits: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidenceLimits,
+) -> brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidence {
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        DependencyCondition, DependencyEvidence, DependencyEvidenceGap, DependencyEvidenceGapKind,
+        DependencyEvidenceKind, DependencyFileEvidence,
+    };
     let mut result = DependencyFileEvidence::default();
     let build_row = |package: String,
                      kind,
@@ -2599,7 +2876,10 @@ pub fn discover_js_ts_dependency_file_evidence(
             JsTsEvidenceDiagnosticKind::Unsupported => DependencyEvidenceGapKind::Unsupported,
             JsTsEvidenceDiagnosticKind::MissingMember => DependencyEvidenceGapKind::Missing,
             JsTsEvidenceDiagnosticKind::Conflict => DependencyEvidenceGapKind::Conflict,
-            JsTsEvidenceDiagnosticKind::Unresolved => DependencyEvidenceGapKind::Unresolved,
+            JsTsEvidenceDiagnosticKind::Unresolved
+            | JsTsEvidenceDiagnosticKind::MissingImporter(_) => {
+                DependencyEvidenceGapKind::Unresolved
+            }
             JsTsEvidenceDiagnosticKind::Limit => DependencyEvidenceGapKind::Limit,
             JsTsEvidenceDiagnosticKind::Cancelled => DependencyEvidenceGapKind::Cancelled,
         };
@@ -2656,6 +2936,110 @@ fn source_specifier(specifier: &str) -> Option<String> {
 mod tests {
 
     use crate::analyzer::js_ts::dependency_evidence::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#17730: unowned npm, Yarn or pnpm locked versions could borrow another version's model"
+    )]
+    fn workspace_version_inventory_checks_all_supported_lock_formats() {
+        let npm_one = r#"{"lockfileVersion":3,"packages":{"":{"name":"root","dependencies":{"express":"^4"}},"node_modules/express":{"version":"4.18.0"}}}"#;
+        let npm_two = r#"{"lockfileVersion":3,"packages":{"":{"name":"root","dependencies":{"express":"^4"}},"node_modules/express":{"version":"4.18.0"},"node_modules/other/node_modules/express":{"version":"5.0.0"}}}"#;
+        let yarn_one = "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile v1\n\nexpress@^4:\n  version \"4.18.0\"\n";
+        let yarn_two = "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile v1\n\nexpress@^4:\n  version \"4.18.0\"\n\nexpress@^5:\n  version \"5.0.0\"\n";
+        let pnpm_one = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      express:\n        specifier: ^4\n        version: 4.18.0\npackages:\n  express@4.18.0: {}\nsnapshots:\n  express@4.18.0: {}\n";
+        let pnpm_two = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      express:\n        specifier: ^4\n        version: 4.18.0\npackages:\n  express@4.18.0: {}\n  express@5.0.0: {}\nsnapshots:\n  express@4.18.0: {}\n  express@5.0.0: {}\n";
+        for (name, one, two) in [
+            ("package-lock.json", npm_one, npm_two),
+            ("yarn.lock", yarn_one, yarn_two),
+            ("pnpm-lock.yaml", pnpm_one, pnpm_two),
+        ] {
+            for (lock, count) in [(one, 1), (two, 2)] {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(
+                    dir.path().join("package.json"),
+                    r#"{"name":"root","dependencies":{"express":"^4"}}"#,
+                )
+                .unwrap();
+                std::fs::write(dir.path().join(name), lock).unwrap();
+                let project =
+                    brokk_bifrost_core::analyzer::project::FilesystemProject::new(dir.path())
+                        .unwrap();
+                let versions = workspace_npm_versions(&project);
+                assert_eq!(
+                    versions.versions.get("express").map_or(0, BTreeSet::len),
+                    count,
+                    "{name}"
+                );
+                assert_eq!(versions.admits("express"), count == 1, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#17730: workspace members with different locked versions selected one modeled package"
+    )]
+    fn workspace_version_inventory_refuses_two_member_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        for member in ["a", "b"] {
+            std::fs::create_dir_all(dir.path().join("packages").join(member)).unwrap();
+        }
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("packages/a/package.json"),
+            r#"{"name":"a","dependencies":{"express":"^4"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("packages/b/package.json"),
+            r#"{"name":"b","dependencies":{"express":"^5"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("package-lock.json"), r#"{"lockfileVersion":3,"packages":{"":{"name":"root"},"packages/a":{"name":"a","dependencies":{"express":"^4"}},"packages/b":{"name":"b","dependencies":{"express":"^5"}},"node_modules/express":{"version":"4.18.0"},"packages/b/node_modules/express":{"version":"5.0.0"}}}"#).unwrap();
+        let project =
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(dir.path()).unwrap();
+        let versions = workspace_npm_versions(&project);
+        assert_eq!(versions.versions.get("express").map_or(0, BTreeSet::len), 2);
+        assert!(!versions.admits("express"));
+    }
+
+    #[test]
+    #[hardwon("#17730: missing lock importers must not select incompatible workspace versions")]
+    fn workspace_version_inventory_checks_members_without_lock_importers() {
+        let npm = r#"{"lockfileVersion":3,"packages":{"":{"name":"root","dependencies":{"express":"^4"}},"node_modules/express":{"version":"4.18.0"}}}"#;
+        let yarn = "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile v1\n\nexpress@^4:\n  version \"4.18.0\"\n";
+        let pnpm = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      express:\n        specifier: ^4\n        version: 4.18.0\npackages:\n  express@4.18.0: {}\nsnapshots:\n  express@4.18.0: {}\n";
+        for (name, lock) in [
+            ("package-lock.json", npm),
+            ("yarn.lock", yarn),
+            ("pnpm-lock.yaml", pnpm),
+        ] {
+            for (range, expected) in [("^4", true), ("^5", false)] {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::create_dir_all(dir.path().join("packages/member")).unwrap();
+                std::fs::write(dir.path().join("package.json"), r#"{"name":"root","workspaces":["packages/*"],"dependencies":{"express":"^4"}}"#).unwrap();
+                std::fs::write(
+                    dir.path().join("packages/member/package.json"),
+                    format!(r#"{{"name":"member","dependencies":{{"express":"{range}"}}}}"#),
+                )
+                .unwrap();
+                std::fs::write(dir.path().join(name), lock).unwrap();
+                let project =
+                    brokk_bifrost_core::analyzer::project::FilesystemProject::new(dir.path())
+                        .unwrap();
+                assert_eq!(
+                    workspace_npm_versions(&project).admits("express"),
+                    expected,
+                    "{name} {range}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn manifest_requirements_do_not_become_installation_or_runtime_observations() {

@@ -71,6 +71,7 @@ impl StructuredQualityFindings {
                 input_complete,
                 analysis_complete,
                 retention_complete: omitted_findings == 0,
+                incomplete_reason: None,
             },
             truncation: QualityTruncation {
                 requested_max_findings,
@@ -165,6 +166,10 @@ pub struct QualityCompletion {
     pub input_complete: bool,
     pub analysis_complete: bool,
     pub retention_complete: bool,
+    /// Why `analysis_complete` is false when a read behind the analysis was
+    /// refused or failed (the summarize labels); absent otherwise (#12929).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<crate::searchtools::summaries::SummaryIncompleteReason>,
 }
 
 impl QualityCompletion {

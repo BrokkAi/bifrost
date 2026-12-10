@@ -37,13 +37,13 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
     ResolutionRootImportDemandFact, ResolutionRootImportDemandTarget,
     ResolutionRootImportDemandTargetFact, ResolutionRootImportFact, ResolutionRootImportKind,
     ResolutionRootImportKindFact, ResolutionRootImportSegmentFact, ResolutionRootReferenceFact,
-    ResolutionRootReferenceSegmentFact, ResolutionRouteGap, ResolutionScopeFact, ResolutionScopeId,
-    ResolutionScopeInheritance, ResolutionScopeKind, ResolutionSiteId, ResolutionSiteKind,
-    ResolutionSupertypeFact, ResolutionSupertypeKind, ResolutionTypeArgumentFact,
-    ResolutionTypeConstructorKind, ResolutionTypeProductionFact, ResolutionTypeRelationId,
-    ResolutionTypeSlotFact, ResolutionTypeSlotId, ResolutionTypeSlotRole,
-    ResolutionTypeTransferFact, ResolutionTypeTransferKind, ResolutionTypeTransferValueTransform,
-    ResolutionVisibilityEligibilityFact,
+    ResolutionRouteGap, ResolutionScopeFact, ResolutionScopeId, ResolutionScopeInheritance,
+    ResolutionScopeKind, ResolutionSiteId, ResolutionSiteKind, ResolutionSupertypeFact,
+    ResolutionSupertypeKind, ResolutionTypeArgumentFact, ResolutionTypeConstructorKind,
+    ResolutionTypeProductionFact, ResolutionTypeRelationId, ResolutionTypeSlotFact,
+    ResolutionTypeSlotId, ResolutionTypeSlotRole, ResolutionTypeTransferFact,
+    ResolutionTypeTransferKind, ResolutionTypeTransferValueTransform,
+    ResolutionVisibilityEligibilityFact, SameNameGlobDemands,
 };
 use brokk_bifrost_core::analyzer::rust_facts::{
     RustDeclarationPropertyFact, RustItemMacroSourcePosition,
@@ -74,11 +74,16 @@ use crate::imports::{RustProjectedImport, RustVisibility};
 use crate::lexical_scope::{RustCfgCondition, rust_cfg_condition};
 use crate::structural::{
     call_function_target, rust_block_last_statement, rust_block_tail_expression,
-    rust_occurrence_role, rust_receiver_operand,
+    rust_call_arguments, rust_occurrence_role, rust_receiver_operand,
 };
 
 #[cfg(test)]
 pub(super) fn extract_rust_resolution_facts(root: Node<'_>, source: &str) -> FileResolutionFacts {
+    extract_rust_resolution_output(root, source).facts
+}
+
+#[cfg(test)]
+pub(super) fn extract_rust_resolution_output(root: Node<'_>, source: &str) -> RustResolutionOutput {
     let item_macros = crate::declarations::rust_rules_item_macro_definitions(root, source);
     let item_macros_by_end = item_macros
         .iter()
@@ -132,7 +137,7 @@ pub(super) fn extract_rust_resolution_facts(root: Node<'_>, source: &str) -> Fil
             }
         },
     );
-    builder.finish().facts
+    builder.finish()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -156,6 +161,12 @@ enum RustItemAttributeBoundary {
     /// Bare item attributes that may be derive helpers. The item is kept and
     /// its binder stays open until the crate route proves the names unbound.
     ConditionalDeriveHelpers(Vec<String>),
+    /// One `ctor`/`dtor`-spelled attribute on a plain module-level function
+    /// (#15814). The spelling is not a proof that the attribute is the
+    /// `ctor` crate's: the item is kept, and its binder stays open on the
+    /// declaration site until the crate route proves the macro. No proof
+    /// exists yet, so the surface stays open.
+    StartupMacro,
     Transforming,
 }
 
@@ -172,12 +183,18 @@ struct PendingRuntimeValue {
     site: ResolutionSiteId,
     destination: RuntimeValueDestination,
     adjustments: Vec<RuntimeValueAdjustment>,
+    /// Whether every site this value's lowering creates belongs to an
+    /// iteration row and must be appended after the walk. Only
+    /// `prepare_iteration_item` sets it.
+    defer_sites: bool,
 }
 
 #[derive(Debug)]
 struct RuntimeValueAdjustment {
     site: ResolutionSiteId,
     kind: RuntimeValueAdjustmentKind,
+    /// The deferred entry this wrapper's site waits in, when the value defers.
+    deferred_site: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -209,6 +226,60 @@ enum RuntimeValueDestination {
     Argument(PendingArgument),
 }
 
+/// One call argument slot waiting for the value its operand expression
+/// produces, and the `&` layers written around that operand.
+#[derive(Clone, Copy, Debug)]
+struct PendingArgument {
+    argument: ResolutionTypeSlotId,
+    reference_layers: i8,
+}
+
+/// Where a deferred synthetic site takes its source occurrence from.
+/// Primary-source sites intern a fresh subspan only during `finish`, so
+/// authored `SourceOccurrenceId`s never shift and synthetic gaps never collide
+/// with an authored node's primary occurrence (such as a macro invocation's
+/// frontier).
+enum DeferredSiteOccurrence {
+    Resolved(SourceOccurrenceId),
+    Subspan {
+        start_byte: usize,
+        end_byte: usize,
+        provenance: SourceOccurrenceProvenance,
+    },
+}
+
+/// One synthetic site an iteration row needs. Its site and primary source
+/// occurrence are allocated after the whole AST walk, so neither authored
+/// site ordinals nor authored occurrence IDs move.
+struct DeferredIterationSite {
+    occurrence: DeferredSiteOccurrence,
+    kind: ResolutionSiteKind,
+    scope: ResolutionScopeId,
+    /// Slots whose frontier site is this entry's site. An entry usually owns
+    /// one slot; the unknown-input entry owns the literal's value and runtime
+    /// slots, which already share a site in the ordinary lowering.
+    slots: Vec<ResolutionTypeSlotId>,
+    /// Gaps this entry records at its site once the site exists.
+    gaps: Vec<ResolutionGapKind>,
+}
+
+/// One `[..].into_iter()` element row and, when a `.flatten()` wraps it, the
+/// iteration row that reads its element. `finish` drops both when a local
+/// binding could redirect the adapter to a workspace method.
+struct ArrayIntoIterChain {
+    scope: ResolutionScopeId,
+    /// The `SequenceLiteralIntoIter` row's target.
+    into_iter_output: ResolutionTypeSlotId,
+    /// The dependent `.flatten()` row's target.
+    flatten_output: Option<ResolutionTypeSlotId>,
+}
+
+/// The site a synthetic slot carries until `finish` allocates its real one.
+/// `finish` patches every use before any fact is consumed; a walk-time reader
+/// that resolves a slot's span sees this value, so the builder prefers a real
+/// site here and falls back to this sentinel only when the file has none yet.
+const DEFERRED_SITE_PLACEHOLDER: ResolutionSiteId = ResolutionSiteId::new(u32::MAX);
+
 /// One lowered ordinary parameter a callable-parameter row can name, with the
 /// declared type its value slot takes.
 #[derive(Clone, Copy, Debug)]
@@ -218,12 +289,33 @@ struct LoweredParameter {
     declared_type: Option<LoweredDeclaredType>,
 }
 
-/// One call argument slot waiting for the value its operand expression
-/// produces, and the `&` layers written around that operand.
-#[derive(Clone, Copy, Debug)]
-struct PendingArgument {
-    argument: ResolutionTypeSlotId,
-    reference_layers: i8,
+/// The iteration shape one `for` loop's iterable expression has.
+/// The owner type, adapter row, written layers and adapter calls a closure's
+/// standard iteration adapter supplies.
+type ClosureIterationAdapter<'tree> = (
+    ResolutionTypeSlotId,
+    ResolutionTypeTransferKind,
+    (i8, i8),
+    Vec<Node<'tree>>,
+);
+
+enum IterationSource<'tree> {
+    /// One expression whose own value the loop iterates, the adapter row that
+    /// reads it, and every adapter call the row depends on.
+    Value {
+        source: Node<'tree>,
+        kind: ResolutionTypeTransferKind,
+        adapters: Vec<Node<'tree>>,
+    },
+    /// A sequence literal's element expressions, the one adapter row a
+    /// wrapping chain applies to the element type they agree on, and the
+    /// adapter calls it depends on.
+    Literal {
+        elements: Vec<Node<'tree>>,
+        then: Option<ResolutionTypeTransferKind>,
+        via_into_iter: bool,
+        adapters: Vec<Node<'tree>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -240,6 +332,15 @@ struct InherentImplContext {
 struct RustMethodReceiverOwner {
     owner_type: ResolutionTypeSlotId,
     reference_indirection: i8,
+    self_parameter_reference_indirection: i8,
+}
+
+/// One standard `self` receiver binding, before its declared type is attached.
+struct LoweredSelfParameter {
+    declaration: ResolutionSiteId,
+    declared: ResolutionTypeSlotId,
+    reference_indirection: i8,
+    addressable: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -378,6 +479,53 @@ struct PendingPrimitiveSeed {
     )>,
 }
 
+/// One trait's implicit `Self` identity: what a default body's `self` receiver
+/// is bounded below by.
+///
+/// The identity is a synthetic reference to the trait's own name, which the walk
+/// never visits. It is minted only when a default method binds a standard `self`
+/// receiver, and at `finish`, so a trait that never needs it publishes nothing
+/// and no source site ordinal moves.
+struct TraitSelfIdentity<'source> {
+    occurrence: SourceOccurrenceId,
+    declaration: ResolutionSiteId,
+    /// Enclosing scope that declares the trait itself (not its type-body
+    /// scope), so a trait generic parameter with the same name as the trait
+    /// (`trait Service<Service>`) cannot shadow the synthetic trait reference.
+    scope: ResolutionScopeId,
+    name: &'source str,
+    /// Next supertype ordinal after any colon supertrait bounds on the trait.
+    next_supertype_ordinal: u32,
+    /// The `where Self:` and deferred higher-ranked colon supertrait bound
+    /// heads declared on the trait itself, keyed by the node whose identity
+    /// slot the ordinary walk publishes.
+    bound_heads: Vec<(usize, ResolutionScopeId)>,
+    /// True when the trait carries a non-lifetime `Self` or colon supertrait
+    /// bound that `self_bound_head` cannot represent (such as `Fn()`).
+    has_unsupported_bound: bool,
+}
+
+/// One trait default method that binds a standard `self` receiver.
+#[derive(Clone)]
+struct TraitDefaultReceiver {
+    trait_item: usize,
+    /// The method's own `where Self:` bound heads, collected under the scope
+    /// the ordinary walk will use for the signature.
+    bound_heads: Vec<(usize, ResolutionScopeId)>,
+    /// True when the method carries a `where Self:` bound that
+    /// `self_bound_head` cannot represent (such as `Fn()`).
+    has_unsupported_bound: bool,
+}
+
+/// One `where Self:` bound set waiting for the ordinary walk to lower its
+/// bound heads.
+struct DeferredSelfBoundUnion {
+    trait_item: usize,
+    output: ResolutionTypeSlotId,
+    bound_heads: Vec<(usize, ResolutionScopeId)>,
+    has_unsupported_bound: bool,
+}
+
 pub(crate) struct RustResolutionBuilder<'source> {
     source: &'source str,
     macro_type_prelude_allowed: bool,
@@ -408,6 +556,7 @@ pub(crate) struct RustResolutionBuilder<'source> {
     closure_literal_indices: HashMap<usize, usize>,
     consumed_subtrees: HashSet<usize>,
     pending_glob_imports: Vec<ResolutionSiteId>,
+    glob_shadow_scopes: HashSet<ResolutionScopeId>,
     conditional_imports: HashSet<ResolutionSiteId>,
     // Syntax primitive seeds are provisional until all hoisted binders and
     // imports in this blob have been collected. Literal seeds are never here.
@@ -425,10 +574,23 @@ pub(crate) struct RustResolutionBuilder<'source> {
     /// `Self::`-qualified lookup inside its body can mint the trait's lower
     /// bound without re-walking to the declaration.
     trait_self_bound_scopes: HashMap<usize, ResolutionScopeId>,
-    /// The lower bound each trait lends its `Self::` qualifiers, minted on
-    /// first use so a trait whose body writes no `Self::` path publishes
-    /// nothing extra.
+    /// The lower bound each trait lends its `Self::` qualifiers and its default
+    /// bodies' `self` receivers, minted on first use.
     trait_self_lower_bounds: HashMap<usize, ResolutionTypeSlotId>,
+    /// What each trait's default bodies' `self` receiver is bounded by.
+    trait_self_identities: HashMap<usize, TraitSelfIdentity<'source>>,
+    /// Deterministic source order of `trait_self_identities` keys for `finish`.
+    trait_self_identity_order: Vec<usize>,
+    /// The bounded receiver frontier of each trait whose default bodies bind a
+    /// standard `self` receiver. The slot sits on the first receiver's
+    /// declaration site, so it publishes no extra site.
+    trait_self_receiver_frontiers: HashMap<usize, ResolutionTypeSlotId>,
+    /// Traits whose receiver frontier still needs its `finish` joins.
+    gated_trait_self_receivers: Vec<(usize, ResolutionTypeSlotId)>,
+    /// Trait default methods waiting for their body to bind `self`.
+    trait_default_receivers: HashMap<ResolutionSiteId, TraitDefaultReceiver>,
+    /// Method-specific `Self` bound sets waiting for the ordinary walk.
+    deferred_self_bound_unions: Vec<DeferredSelfBoundUnion>,
     pending_runtime_values: HashMap<usize, Vec<PendingRuntimeValue>>,
     pending_receiver_slots: HashMap<usize, Vec<ResolutionTypeSlotId>>,
     /// Per `?` operand still to be lowered, the call-result slots its value
@@ -448,9 +610,34 @@ pub(crate) struct RustResolutionBuilder<'source> {
     /// `match_expression` node. It is queued where the `match` is entered,
     /// because the arms are entered after the scrutinee was lowered.
     match_scrutinees: HashMap<usize, ResolutionTypeSlotId>,
+    /// The element slot a `for` loop binds, waiting for the iteration source
+    /// expression to produce its value. The walk is pre-order, so the loop is
+    /// entered before the iterable is lowered.
+    /// The element slots a `for` loop's adapter calls gate, keyed by their
+    /// `call_expression` node: the call's `CallResult` slot exists only when
+    /// the walk reaches it, which is after the loop is entered.
+    pending_iteration_gates: HashMap<usize, Vec<ResolutionTypeSlotId>>,
+    /// The result slot and callee each lowered call wrote, keyed by the call
+    /// node: a closure adapter gate registers after its call has lowered.
+    call_result_slots: HashMap<usize, (ResolutionTypeSlotId, ResolutionSiteId)>,
+    /// The item slots a destructured tuple closure parameter projects, by
+    /// tuple pattern node. The binder walk reads them positionally.
+    tuple_pattern_components: HashMap<usize, Vec<ResolutionTypeSlotId>>,
+    /// Synthetic sites the iteration rows need, allocated only after the walk
+    /// completes so every authored site keeps its exact ordinal. Each entry
+    /// backs one site per listed slot.
+    deferred_iteration_sites: Vec<DeferredIterationSite>,
+    array_into_iter_chains: Vec<ArrayIntoIterChain>,
+    /// The first synthetic iteration site ordinal, recorded for the
+    /// ordinal-preservation test.
+    #[cfg(test)]
+    deferred_iteration_site_start: usize,
     /// Struct patterns whose field references an enclosing pattern's
     /// projection already lowered; the walk must not lower them again.
     lowered_struct_patterns: HashSet<usize>,
+    /// Tuple struct patterns whose constructor and positional projections an
+    /// enclosing pattern's binder walk already lowered.
+    lowered_tuple_struct_patterns: HashSet<usize>,
     /// A callable whose declared result is one of its own type parameters,
     /// waiting for its parameters: those declared as the same type parameter
     /// decide the result at each call.
@@ -508,6 +695,10 @@ pub(crate) struct RustResolutionOutput {
     pub(crate) declaration_sources: Vec<(ResolutionSiteId, SourceDeclarationId)>,
     pub(crate) impl_scopes: Vec<(SourceDeclarationId, ResolutionScopeId)>,
     pub(crate) declaration_properties: Vec<RustDeclarationPropertyFact>,
+    /// The first ordinal of the synthetic iteration sites, which are appended
+    /// after every authored site.
+    #[cfg(test)]
+    pub(crate) deferred_iteration_site_start: usize,
 }
 
 impl<'source> RustResolutionBuilder<'source> {
@@ -586,6 +777,7 @@ impl<'source> RustResolutionBuilder<'source> {
             closure_literal_indices: HashMap::new(),
             consumed_subtrees: HashSet::new(),
             pending_glob_imports: Vec::new(),
+            glob_shadow_scopes: HashSet::new(),
             conditional_imports: HashSet::new(),
             pending_primitive_seeds: Vec::new(),
             pending_primitive_nominal_slots: Vec::new(),
@@ -596,6 +788,12 @@ impl<'source> RustResolutionBuilder<'source> {
             self_type_frontiers: HashMap::new(),
             trait_self_bound_scopes: HashMap::new(),
             trait_self_lower_bounds: HashMap::new(),
+            trait_self_identities: HashMap::new(),
+            trait_self_identity_order: Vec::new(),
+            trait_self_receiver_frontiers: HashMap::new(),
+            gated_trait_self_receivers: Vec::new(),
+            trait_default_receivers: HashMap::new(),
+            deferred_self_bound_unions: Vec::new(),
             pending_runtime_values: HashMap::new(),
             pending_receiver_slots: HashMap::new(),
             pending_unwrapped_receiver_slots: HashMap::new(),
@@ -603,7 +801,15 @@ impl<'source> RustResolutionBuilder<'source> {
             pending_argument_slots: HashMap::new(),
             pending_expected_results: HashMap::new(),
             match_scrutinees: HashMap::new(),
+            pending_iteration_gates: HashMap::new(),
+            call_result_slots: HashMap::new(),
+            tuple_pattern_components: HashMap::new(),
+            deferred_iteration_sites: Vec::new(),
+            array_into_iter_chains: Vec::new(),
+            #[cfg(test)]
+            deferred_iteration_site_start: 0,
             lowered_struct_patterns: HashSet::new(),
+            lowered_tuple_struct_patterns: HashSet::new(),
             callable_result_heads: HashMap::new(),
             exits: Vec::new(),
             declaration_sites: HashMap::new(),
@@ -665,6 +871,25 @@ impl<'source> RustResolutionBuilder<'source> {
     }
 
     pub(crate) fn finish(mut self) -> RustResolutionOutput {
+        self.resolve_deferred_iteration_sites();
+        self.restrict_array_into_iter_chains();
+        // An adapter call the walk never lowered selected no member this
+        // fragment can read. The element row must fail closed, so its slot
+        // carries an unsupported-expression gap instead of a standard element.
+        let unlowered_gates = std::mem::take(&mut self.pending_iteration_gates);
+        for gates in unlowered_gates.into_values() {
+            for target in gates {
+                let site = self.facts.type_slots[target.index()].site;
+                assert_ne!(site, DEFERRED_SITE_PLACEHOLDER);
+                // One site can host several unlowered adapter calls; a single
+                // unsupported-expression gap states it once.
+                if !self.facts.gaps.iter().any(|gap| {
+                    gap.site == site && gap.kind == ResolutionGapKind::UnsupportedExpression
+                }) {
+                    self.add_semantic_gap_at_site(site, ResolutionGapKind::UnsupportedExpression);
+                }
+            }
+        }
         let rooted = self
             .facts
             .root_references
@@ -716,13 +941,111 @@ impl<'source> RustResolutionBuilder<'source> {
             self.callable_result_heads
         );
 
+        // Items are hoisted, so compute after the walk has seen the entire
+        // scope. Parent modules are never in a Rust bare-name lookup chain.
+        let mut lexically_shadowable = vec![false; self.facts.scopes.len()];
+        for scope in &self.facts.scopes {
+            let inherited = if matches!(
+                scope.kind,
+                ResolutionScopeKind::Package | ResolutionScopeKind::CompilationUnit
+            ) {
+                false
+            } else {
+                scope
+                    .parent
+                    .is_some_and(|parent| lexically_shadowable[parent.index()])
+            };
+            lexically_shadowable[scope.id.index()] =
+                inherited || self.glob_shadow_scopes.contains(&scope.id);
+        }
+        let names_by_site = self
+            .facts
+            .identifiers
+            .iter()
+            .map(|identifier| (identifier.site, identifier.name))
+            .collect::<HashMap<_, _>>();
+        let mut named_binders = self
+            .facts
+            .binders
+            .iter()
+            .filter_map(|binder| {
+                names_by_site
+                    .get(&binder.declaration)
+                    .map(|&name| (binder.scope, name))
+            })
+            .collect::<HashSet<_>>();
+        let named_imports = self
+            .facts
+            .root_import_kinds
+            .iter()
+            .filter(|kind| kind.kind == ResolutionRootImportKind::Named)
+            .map(|kind| kind.import_site)
+            .collect::<HashSet<_>>();
+        let import_scopes = self
+            .facts
+            .root_imports
+            .iter()
+            .map(|import| (import.site, import.root_scope))
+            .collect::<HashMap<_, _>>();
+        named_binders.extend(
+            self.facts
+                .root_import_demands
+                .iter()
+                .filter(|demand| named_imports.contains(&demand.import_site))
+                .map(|demand| (import_scopes[&demand.import_site], demand.name)),
+        );
+        named_binders.extend(
+            self.extern_crate_bindings
+                .iter()
+                .map(|&(scope, name, _)| (scope, name)),
+        );
+        let route_heads = self
+            .facts
+            .root_reference_segments
+            .iter()
+            .filter(|segment| segment.position == 0)
+            .map(|segment| (segment.reference, segment.name))
+            .collect::<HashMap<_, _>>();
+        self.facts.rust_root_lexical_shadows = self
+            .facts
+            .root_references
+            .iter()
+            .map(|root| {
+                let site = self.facts.sites[root.reference.index()];
+                let own_name = names_by_site.get(&root.reference).copied();
+                let route_head = route_heads.get(&root.reference).copied().or(own_name);
+                let mut scope = Some(site.scope);
+                let mut named_shadow = false;
+                while let Some(current) = scope {
+                    named_shadow |=
+                        route_head.is_some_and(|name| named_binders.contains(&(current, name)));
+                    let current = self.facts.scopes[current.index()];
+                    if matches!(
+                        current.kind,
+                        ResolutionScopeKind::Package | ResolutionScopeKind::CompilationUnit
+                    ) {
+                        break;
+                    }
+                    scope = current.parent;
+                }
+                brokk_bifrost_core::analyzer::resolution_facts::RustRootLexicalShadowFact {
+                    reference: root.reference,
+                    lexically_shadowable: lexically_shadowable[site.scope.index()]
+                        || named_shadow
+                        || own_name.is_none(),
+                }
+            })
+            .collect();
         self.resolve_primitive_seeds();
         self.lower_glob_import_demands();
         self.declare_open_member_surfaces();
+        self.finish_deferred_self_unions();
 
         validate_rust_resolution_facts(&self.facts);
         assert_eq!(self.site_occurrences.len(), self.facts.sites.len());
         RustResolutionOutput {
+            #[cfg(test)]
+            deferred_iteration_site_start: self.deferred_iteration_site_start,
             facts: self.facts,
             source_facts: self.source_collector.finish(),
             site_occurrences: self.site_occurrences,
@@ -973,7 +1296,25 @@ impl<'source> RustResolutionBuilder<'source> {
         macro_definition: Option<&RustRulesItemMacroDefinition>,
         macro_source_position: Option<RustItemMacroSourcePosition>,
     ) -> TreeWalkAction {
+        if node.kind() == "use_declaration"
+            && projected_imports.is_none_or(|imports| {
+                imports.is_empty() || imports.iter().any(|import| import.import.info.is_wildcard)
+            })
+        {
+            self.glob_shadow_scopes.insert(self.item_scope());
+        }
         if node.kind() == "macro_invocation" {
+            let parent = node.parent();
+            let item_position = parent.is_some_and(|parent| {
+                matches!(parent.kind(), "source_file" | "declaration_list" | "block")
+                    || (parent.kind() == "expression_statement"
+                        && parent.parent().is_some_and(|owner| {
+                            matches!(owner.kind(), "source_file" | "declaration_list" | "block")
+                        }))
+            });
+            if item_position {
+                self.glob_shadow_scopes.insert(self.item_scope());
+            }
             assert!(
                 macro_source_position.is_some(),
                 "every native macro invocation has a captured source position"
@@ -1050,50 +1391,27 @@ impl<'source> RustResolutionBuilder<'source> {
                     // instead, where the crate route closes it once every
                     // derive name proves to be the prelude's (#11325).
                     if rust_item_builtin_derives(node, self.source).is_none() {
-                        self.add_semantic_gap(node, ResolutionGapKind::GeneratedItemSurface);
+                        self.add_item_semantic_gap(node, ResolutionGapKind::GeneratedItemSurface);
                     }
+                }
+                RustItemAttributeBoundary::StartupMacro => {
+                    // The generated surface sits on the declaration site (see
+                    // `lower_function_declaration`), where the crate route can
+                    // close it once the attribute is proven. The attribute
+                    // head is lowered exactly as for any other attribute macro.
+                    self.lower_attribute_macro_references(node);
                 }
                 RustItemAttributeBoundary::Transforming => {
                     // Assume the attribute preserves authored bindings,
-                    // generics, defaults and fields. Expansion can add new
-                    // names, members and impls, so absence remains open.
-                    self.add_semantic_gap(node, ResolutionGapKind::GeneratedItemSurface);
+                    // generics, defaults and fields in the item's own scope:
+                    // E0255 rejects a duplicate there. Expansion can still add
+                    // new names, members and impls, and a name it adds in an
+                    // inner scope shadows the enclosing bindings of that name,
+                    // so absence remains open and a binding found outside the
+                    // item's scope does not close this surface.
+                    self.add_item_semantic_gap(node, ResolutionGapKind::GeneratedItemSurface);
                     self.lower_divan_bench_attribute_arguments(node);
-                    // Attribute heads name macros, independently of the
-                    // generated item surface. Keep their namespace separate
-                    // from a same-named ordinary function.
-                    for item in crate::syntax::outer_attributes(node) {
-                        let Some(attribute) = item.named_child(0) else {
-                            continue;
-                        };
-                        let Some(path) = attribute.named_child(0) else {
-                            continue;
-                        };
-                        if !rust_attribute_item_can_expand(item, self.source)
-                            || (path.kind() == "identifier"
-                                && matches!(
-                                    rust_node_text(path, self.source),
-                                    "cfg_attr" | "derive" | "macro_use"
-                                ))
-                        {
-                            continue;
-                        }
-                        if path.kind() == "identifier" {
-                            self.add_identifier(
-                                path,
-                                ResolutionSiteKind::MacroReference,
-                                ResolutionIdentifierRole::Reference,
-                                ResolutionNamespace::Macro,
-                                self.current_scope(),
-                            );
-                        } else {
-                            self.add_scoped_identifier(
-                                path,
-                                ResolutionSiteKind::MacroReference,
-                                ResolutionNamespace::Macro,
-                            );
-                        }
-                    }
+                    self.lower_attribute_macro_references(node);
                     // Keep the source declaration and authored items visible
                     // while retaining the local gap for generated names and
                     // member surfaces. Shared lookup discharges the name gap
@@ -1252,8 +1570,13 @@ impl<'source> RustResolutionBuilder<'source> {
         };
         if let Some(declaration) = nominal_declaration {
             if rust_item_builtin_derives(node, self.source).is_some() {
+                // A derive can add items beside the declaration it decorates,
+                // so the surface opens in the declaration's own scope. Only a
+                // binding that scope declares would be an E0255 duplicate; a
+                // name generated in an inner scope shadows enclosing bindings.
                 self.add_semantic_gap_at_site(declaration, ResolutionGapKind::GeneratedItemSurface);
             }
+            let declaring_scope = self.current_scope();
             let type_body = self.enter_type_body_scope(node, declaration);
             self.declaration_owners.push(declaration);
             let exit = self
@@ -1275,6 +1598,12 @@ impl<'source> RustResolutionBuilder<'source> {
                     site,
                     role: ResolutionTypeSlotRole::TargetTypeIdentity,
                 });
+                // `Self` in a signature denotes the implementing type, which
+                // this fragment does not know, so the shared frontier keeps the
+                // fail-closed hierarchy gap for those references. A default
+                // body's `self` receiver instead takes a bounded frontier of its
+                // own, minted on the first receiver and joined at `finish`; it
+                // never reads this slot.
                 self.facts.gaps.push(ResolutionGapFact::new(
                     site,
                     ResolutionGapKind::UnsupportedHierarchyTraversal,
@@ -1294,10 +1623,29 @@ impl<'source> RustResolutionBuilder<'source> {
                 );
                 assert!(
                     self.trait_self_bound_scopes
-                        .insert(node.id(), self.current_scope())
+                        .insert(node.id(), declaring_scope)
                         .is_none(),
                     "one Rust trait has one declaring scope"
                 );
+                if let Some(name) = spelled_name(node) {
+                    let (bound_heads, has_unsupported_bound) = self.deferred_self_bound_heads(node);
+                    let identity = TraitSelfIdentity {
+                        occurrence: self.site_occurrences[site.index()],
+                        declaration,
+                        scope: declaring_scope,
+                        name: rust_node_text(name, self.source).trim(),
+                        next_supertype_ordinal: 0,
+                        bound_heads,
+                        has_unsupported_bound,
+                    };
+                    assert!(
+                        self.trait_self_identities
+                            .insert(node.id(), identity)
+                            .is_none(),
+                        "one Rust trait has one Self identity"
+                    );
+                    self.trait_self_identity_order.push(node.id());
+                }
             }
             if let Some(parameters) = node.child_by_field_name("type_parameters") {
                 self.lower_generic_parameter_binders(
@@ -1310,7 +1658,13 @@ impl<'source> RustResolutionBuilder<'source> {
             if node.kind() == "trait_item"
                 && let Some(bounds) = node.child_by_field_name("bounds")
             {
-                self.lower_supertrait_bounds(declaration, bounds);
+                let (next_supertype_ordinal, deferred_heads, unsupported_supertrait) =
+                    self.lower_supertrait_bounds(declaration, bounds);
+                if let Some(identity) = self.trait_self_identities.get_mut(&node.id()) {
+                    identity.next_supertype_ordinal = next_supertype_ordinal;
+                    identity.bound_heads.extend(deferred_heads);
+                    identity.has_unsupported_bound |= unsupported_supertrait;
+                }
             }
             return TreeWalkAction::DescendWithExit;
         }
@@ -1490,7 +1844,11 @@ impl<'source> RustResolutionBuilder<'source> {
                 }
             }
             "match_expression" => self.lower_match_scrutinee(node),
-            "tuple_struct_pattern" => self.lower_tuple_pattern_constructor(node),
+            "tuple_struct_pattern" => {
+                if !self.lowered_tuple_struct_patterns.contains(&node.id()) {
+                    self.lower_tuple_pattern_constructor(node);
+                }
+            }
             "macro_definition" => {
                 self.lower_macro_definition(node, macro_definition);
                 return TreeWalkAction::Skip;
@@ -1675,7 +2033,15 @@ impl<'source> RustResolutionBuilder<'source> {
         kind: ResolutionSiteKind,
         scope: ResolutionScopeId,
     ) -> ResolutionSiteId {
-        let occurrence = if let Some(mut map) = self.embedded_identity.take() {
+        let occurrence = self.intern_site_occurrence(node);
+        self.add_site_for_occurrence(occurrence, kind, scope)
+    }
+
+    /// The source occurrence a site at `node` names, without allocating the
+    /// site itself. A site whose ordinal must not move is interned now and
+    /// appended after the walk.
+    fn intern_site_occurrence(&mut self, node: Node<'_>) -> SourceOccurrenceId {
+        if let Some(mut map) = self.embedded_identity.take() {
             // One tree, one map: the site of an item replay already declared
             // must be the occurrence replay interned for it, not a second one
             // over the same bytes.
@@ -1696,8 +2062,225 @@ impl<'source> RustResolutionBuilder<'source> {
             )
         } else {
             self.source_collector.intern_node(node)
+        }
+    }
+
+    /// Reserve one synthetic site, to be allocated at the end of the walk.
+    fn defer_iteration_site_with_kind(
+        &mut self,
+        node: Node<'_>,
+        kind: ResolutionSiteKind,
+        scope: ResolutionScopeId,
+        gaps: Vec<ResolutionGapKind>,
+    ) -> usize {
+        let occurrence = if self.embedded_identity.is_some() {
+            DeferredSiteOccurrence::Resolved(self.intern_site_occurrence(node))
+        } else if self.macro_fragment_nodes.contains(&node.id()) {
+            DeferredSiteOccurrence::Subspan {
+                start_byte: node.start_byte(),
+                end_byte: node.end_byte(),
+                provenance: SourceOccurrenceProvenance::Embedded,
+            }
+        } else {
+            DeferredSiteOccurrence::Subspan {
+                start_byte: node.start_byte(),
+                end_byte: node.end_byte(),
+                provenance: SourceOccurrenceProvenance::ExplicitSubspan,
+            }
         };
-        self.add_site_for_occurrence(occurrence, kind, scope)
+        self.deferred_iteration_sites.push(DeferredIterationSite {
+            occurrence,
+            kind,
+            scope,
+            slots: Vec::new(),
+            gaps,
+        });
+        self.deferred_iteration_sites.len() - 1
+    }
+
+    /// Reserve one synthetic site per slot, to be allocated at the end of the
+    /// walk. Each slot takes its own entry so two slots never share a
+    /// type-frontier identity.
+    fn defer_iteration_site(
+        &mut self,
+        node: Node<'_>,
+        scope: ResolutionScopeId,
+        slots: Vec<ResolutionTypeSlotId>,
+    ) {
+        for slot in slots {
+            let entry = self.defer_iteration_site_with_kind(
+                node,
+                ResolutionSiteKind::ConditionalExpression,
+                scope,
+                Vec::new(),
+            );
+            self.deferred_iteration_sites[entry].slots.push(slot);
+        }
+    }
+
+    /// Allocate a slot whose site an existing deferred entry supplies.
+    fn allocate_deferred_slot(
+        &mut self,
+        entry: usize,
+        role: ResolutionTypeSlotRole,
+    ) -> ResolutionTypeSlotId {
+        let slot = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
+            .expect("Rust resolution type-slot count exceeds u32");
+        self.facts.type_slots.push(ResolutionTypeSlotFact {
+            id: slot,
+            site: self.deferred_site_placeholder(),
+            role,
+        });
+        self.deferred_iteration_sites[entry].slots.push(slot);
+        slot
+    }
+
+    /// Append the synthetic sites the iteration rows reserved and point their
+    /// slots at them. Every authored site keeps the ordinal the walk gave it.
+    fn resolve_deferred_iteration_sites(&mut self) {
+        let deferred_start = self.facts.sites.len();
+        #[cfg(test)]
+        {
+            self.deferred_iteration_site_start = deferred_start;
+        }
+        let deferred = std::mem::take(&mut self.deferred_iteration_sites);
+        for entry in deferred {
+            let occurrence = match entry.occurrence {
+                DeferredSiteOccurrence::Resolved(occurrence) => occurrence,
+                DeferredSiteOccurrence::Subspan {
+                    start_byte,
+                    end_byte,
+                    provenance,
+                } => self
+                    .source_collector
+                    .intern_subspan_bytes(start_byte, end_byte, provenance),
+            };
+            let site = self.add_site_for_occurrence(occurrence, entry.kind, entry.scope);
+            for slot in entry.slots {
+                let current = self.facts.type_slots[slot.index()].site;
+                assert!(
+                    current == DEFERRED_SITE_PLACEHOLDER || current.index() < deferred_start,
+                    "an iteration slot keeps its walk-time site until the walk ends"
+                );
+                self.facts.type_slots[slot.index()].site = site;
+            }
+            for gap in entry.gaps {
+                self.add_semantic_gap_at_site(site, gap);
+            }
+        }
+    }
+
+    /// Drop the array `.into_iter()` element rows a local binding could
+    /// redirect. Rust resolves `[..].into_iter()` to the inherent array
+    /// implementation only while the prelude's `IntoIterator` (and `Iterator`
+    /// for `.flatten()`) is in scope and unshadowed: a same-module `trait
+    /// IntoIterator` or an import of one wins method resolution. A glob could
+    /// do the same, and the selection's glob routes check that separately.
+    /// Dropping the row leaves its element slot without a producer and records
+    /// an unsupported-expression gap, so the loop binder stays untyped.
+    fn restrict_array_into_iter_chains(&mut self) {
+        if self.array_into_iter_chains.is_empty() {
+            return;
+        }
+        let mut names_by_site = vec![None; self.facts.sites.len()];
+        for identifier in &self.facts.identifiers {
+            if matches!(
+                identifier.namespace,
+                ResolutionNamespace::Type | ResolutionNamespace::TypeOrValue
+            ) && identifier.role != ResolutionIdentifierRole::Reference
+            {
+                names_by_site[identifier.site.index()] = Some(identifier.name);
+            }
+        }
+        let mut shadowing = self
+            .extern_crate_bindings
+            .iter()
+            .map(|&(scope, name, _)| (scope, name))
+            .collect::<HashSet<_>>();
+        for binder in &self.facts.binders {
+            if let Some(name) = names_by_site[binder.declaration.index()] {
+                shadowing.insert((binder.scope, name));
+            }
+        }
+        for demand in &self.facts.root_import_demands {
+            if matches!(
+                demand.namespace,
+                ResolutionNamespace::Type | ResolutionNamespace::TypeOrValue
+            ) {
+                shadowing.insert((
+                    self.facts.sites[demand.import_site.index()].scope,
+                    demand.name,
+                ));
+            }
+        }
+        // An unexpanded item macro or unknown binder syntax can supply the
+        // same trait a glob can, so its scope cannot prove absence. Glob
+        // imports stay out of this set: the selection's glob routes prove what
+        // they can supply, and most intra-crate files re-export modules.
+        let open_scopes = self
+            .facts
+            .gaps
+            .iter()
+            .filter_map(|gap| {
+                matches!(
+                    gap.kind,
+                    ResolutionGapKind::UnexpandedItemMacro
+                        | ResolutionGapKind::UnsupportedScopeOrBinder
+                        | ResolutionGapKind::MalformedSyntax
+                )
+                .then_some(gap.site)
+            })
+            .map(|site| self.facts.sites[site.index()].scope)
+            .collect::<HashSet<_>>();
+        let into_iterator = self.intern_guarded("IntoIterator");
+        let iterator = self.intern_guarded("Iterator");
+        // `.flatten()` needs `Iterator` as well; a plain `into_iter()` needs
+        // only `IntoIterator`.
+        let shadowed = |scope: ResolutionScopeId, need_iterator: bool| {
+            let mut current = Some(scope);
+            while let Some(scope) = current {
+                if open_scopes.contains(&scope)
+                    || shadowing.contains(&(scope, into_iterator))
+                    || (need_iterator && shadowing.contains(&(scope, iterator)))
+                {
+                    return true;
+                }
+                let fact = self.facts.scopes[scope.index()];
+                if fact.inheritance == ResolutionScopeInheritance::Root || fact.parent.is_none() {
+                    break;
+                }
+                current = fact.parent;
+            }
+            false
+        };
+        let mut dropped_literal_outputs = HashSet::new();
+        let mut dropped_flatten_outputs = HashSet::new();
+        for chain in &self.array_into_iter_chains {
+            if !shadowed(chain.scope, chain.flatten_output.is_some()) {
+                continue;
+            }
+            dropped_literal_outputs.insert(chain.into_iter_output);
+            if let Some(output) = chain.flatten_output {
+                dropped_flatten_outputs.insert(output);
+            }
+        }
+        if dropped_literal_outputs.is_empty() {
+            return;
+        }
+        self.facts.type_transfers.retain(|row| {
+            !((row.kind == ResolutionTypeTransferKind::SequenceLiteralIntoIter
+                && dropped_literal_outputs.contains(&row.output))
+                || (row.kind == ResolutionTypeTransferKind::IterationElement
+                    && dropped_literal_outputs.contains(&row.input)))
+        });
+        for output in dropped_literal_outputs
+            .iter()
+            .chain(dropped_flatten_outputs.iter())
+        {
+            let site = self.facts.type_slots[output.index()].site;
+            self.add_semantic_gap_at_site(site, ResolutionGapKind::UnsupportedExpression);
+        }
+        self.array_into_iter_chains.clear();
     }
 
     fn add_site_for_occurrence(
@@ -2327,44 +2910,26 @@ impl<'source> RustResolutionBuilder<'source> {
         // to, which is how `Foo::member` reaches the trait `Foo` implements.
         // Withholding the route left `Self::member` with no continuation at
         // all, not with a narrower one.
-        self.facts
-            .root_references
-            .push(ResolutionRootReferenceFact {
-                reference,
-                root_scope,
-                anchor: if prefix.is_some() {
-                    ResolutionRootImportAnchor::Lexical
-                } else {
-                    anchor
-                },
-                prefix_reference: prefix.map(|(_, reference)| reference),
-                owner_continued: false,
-            });
+        let root = ResolutionRootReferenceFact {
+            reference,
+            root_scope,
+            anchor: if prefix.is_some() {
+                ResolutionRootImportAnchor::Lexical
+            } else {
+                anchor
+            },
+            prefix_reference: prefix.map(|(_, reference)| reference),
+            owner_continued: false,
+        };
         if let Some((prefix_node, _)) = prefix {
             let name = self.intern_guarded_node(prefix_node);
-            self.facts
-                .root_reference_segments
-                .push(ResolutionRootReferenceSegmentFact {
-                    reference,
-                    position: 0,
-                    name,
-                });
+            self.facts.push_root_reference(root, [name]);
         } else {
-            for (position, segment) in segments
+            let route = segments[..segments.len().saturating_sub(1)]
                 .iter()
-                .take(segments.len().saturating_sub(1))
-                .enumerate()
-            {
-                let name = self.intern_guarded_node(*segment);
-                self.facts
-                    .root_reference_segments
-                    .push(ResolutionRootReferenceSegmentFact {
-                        reference,
-                        position: u32::try_from(position)
-                            .expect("Rust root reference route length exceeds u32"),
-                        name,
-                    });
-            }
+                .map(|segment| self.intern_guarded_node(*segment))
+                .collect::<Vec<_>>();
+            self.facts.push_root_reference(root, route);
         }
     }
 
@@ -2469,15 +3034,6 @@ impl<'source> RustResolutionBuilder<'source> {
             if !keyword {
                 final_reference = Some(reference);
             }
-            self.facts
-                .root_references
-                .push(ResolutionRootReferenceFact {
-                    reference,
-                    root_scope,
-                    anchor,
-                    prefix_reference: None,
-                    owner_continued: false,
-                });
             // A named segment is looked up in the module the segments above it
             // reach. An anchor keyword names that module itself, so its own
             // step belongs in its route: the route ends where the occurrence
@@ -2487,17 +3043,20 @@ impl<'source> RustResolutionBuilder<'source> {
             } else {
                 &segments[..position]
             };
-            for (row, segment) in route.iter().enumerate() {
-                let name = self.intern_guarded_node(*segment);
-                self.facts
-                    .root_reference_segments
-                    .push(ResolutionRootReferenceSegmentFact {
-                        reference,
-                        position: u32::try_from(row)
-                            .expect("Rust root reference route length exceeds u32"),
-                        name,
-                    });
-            }
+            let route = route
+                .iter()
+                .map(|segment| self.intern_guarded_node(*segment))
+                .collect::<Vec<_>>();
+            self.facts.push_root_reference(
+                ResolutionRootReferenceFact {
+                    reference,
+                    root_scope,
+                    anchor,
+                    prefix_reference: None,
+                    owner_continued: false,
+                },
+                route,
+            );
         }
         final_reference
     }
@@ -2723,7 +3282,13 @@ impl<'source> RustResolutionBuilder<'source> {
         // receiver_subject. Each impl has its own nominal subject slot, so its
         // written pattern is available directly at the candidate's frontier.
         if let Some(arguments) = target.child_by_field_name("type_arguments") {
+            let type_arguments_start = self.facts.type_arguments.len();
             self.lower_type_application_arguments(arguments, subject);
+            // Within the impl body `self` has the target's written type, so
+            // `self`'s receiver frontier needs the same argument vector. The
+            // arguments are already lowered for the subject; lowering the
+            // syntax again would duplicate its sites and gaps.
+            self.copy_type_application_arguments(subject, receiver_subject, type_arguments_start);
         }
 
         let context = InherentImplContext {
@@ -2735,16 +3300,11 @@ impl<'source> RustResolutionBuilder<'source> {
             // `impl crate::m::Type` binds `self` as the nominal target. When
             // the target is a reference, `receiver_subject` is its nominal
             // member owner and the reference depth is carried separately.
-            supports_standard_self: matches!(
-                target.kind(),
-                "type_identifier"
-                    | "identifier"
-                    | "scoped_type_identifier"
-                    | "scoped_identifier"
-                    | "generic_type"
-            ) || rust_is_unmodelled_primitive_spelling(target, self.source)
+            // Projection subjects also publish the lexical binder, but its
+            // receiver_subject is the unsupported frontier created above.
+            supports_standard_self: rust_standard_self_subject_syntax(target, self.source)
                 || reference_member_owner
-                    .is_some_and(|owner| rust_has_nominal_type_head(owner, self.source)),
+                    .is_some_and(|owner| rust_standard_self_subject_syntax(owner, self.source)),
         };
         assert!(
             self.inherent_impls.insert(node.id(), context).is_none(),
@@ -3081,10 +3641,11 @@ impl<'source> RustResolutionBuilder<'source> {
                 },
             });
         if context.supports_standard_self
-            && node
-                .child_by_field_name("parameters")
-                .is_some_and(rust_has_standard_self_parameter)
+            && let Some(parameters) = node.child_by_field_name("parameters")
+            && rust_has_standard_self_parameter(parameters)
         {
+            let self_parameter_reference_indirection =
+                rust_self_parameter_reference_indirection(parameters);
             assert!(
                 self.inherent_method_owner_types
                     .insert(
@@ -3092,6 +3653,7 @@ impl<'source> RustResolutionBuilder<'source> {
                         RustMethodReceiverOwner {
                             owner_type: context.receiver_subject,
                             reference_indirection: context.receiver_reference_indirection,
+                            self_parameter_reference_indirection,
                         },
                     )
                     .is_none(),
@@ -3170,26 +3732,29 @@ impl<'source> RustResolutionBuilder<'source> {
 
     /// The body of a trait method that has one, lowered with the machinery an
     /// inherent method's body uses: one executable scope under the trait's
-    /// member scope, `self` bound to the trait's own abstract `Self` frontier,
-    /// and parameters and locals as usual. The receiver's type is that
-    /// frontier, which carries the trait's `UnsupportedHierarchyTraversal`
-    /// gap, so `self.member()` inside a default body stays honestly
-    /// unresolved while the `self` token itself has a binder.
+    /// member scope, `self` bound to a bounded `Self` frontier, and parameters
+    /// and locals as usual. The frontier is joined at `finish` from the trait
+    /// itself and from every `where Self:` bound the enclosing declaration
+    /// writes, so `self.member()` resolves the declaration the trait promises
+    /// while the implementing type, and with it runtime dispatch, stays open.
+    /// The receiver binding itself happens when the body walk reaches the
+    /// `self` parameter.
     fn lower_trait_default_method_body(&mut self, node: Node<'_>, declaration: ResolutionSiteId) {
-        if node
-            .child_by_field_name("parameters")
-            .is_some_and(rust_has_standard_self_parameter)
+        if let Some(parameters) = node.child_by_field_name("parameters")
+            && rust_has_standard_self_parameter(parameters)
         {
-            let owner_type = self
-                .enclosing_self_type_frontier(node)
-                .expect("a lowered trait declaration owns an abstract Self frontier");
+            let trait_item = self
+                .enclosing_trait_item_id(node)
+                .expect("a trait default method body is lowered inside its trait");
+            let (bound_heads, has_unsupported_bound) = self.deferred_self_bound_heads(node);
             assert!(
-                self.inherent_method_owner_types
+                self.trait_default_receivers
                     .insert(
                         declaration,
-                        RustMethodReceiverOwner {
-                            owner_type,
-                            reference_indirection: 0,
+                        TraitDefaultReceiver {
+                            trait_item,
+                            bound_heads,
+                            has_unsupported_bound,
                         },
                     )
                     .is_none(),
@@ -3607,43 +4172,91 @@ impl<'source> RustResolutionBuilder<'source> {
         } else {
             RustVisibility::Private
         };
-        for (position, (child, visibility_modifier)) in
-            crate::syntax::rust_positional_fields(node).enumerate()
-        {
-            let visibility = visibility_modifier
-                .map(|modifier| {
-                    crate::imports::rust_visibility_from_modifier(modifier, self.source)
-                })
-                .unwrap_or_else(|| default_visibility.clone());
-            let source_declaration = self.declaration_properties.ensure_positional_field(
-                child,
-                visibility.clone(),
-                &mut self.source_collector,
-            );
-            self.source_collector.mark_lexical_identifier(
-                source_declaration,
-                DeclarationKind::Field,
-                position.to_string(),
-            );
-            let name_occurrence = self
-                .source_collector
-                .declaration(source_declaration)
-                .name
-                .expect("positional field name anchor");
-            let declaration = self.add_site_for_occurrence(
-                name_occurrence,
-                ResolutionSiteKind::ValueDeclaration,
-                self.current_scope(),
-            );
-            let name = self.intern_guarded(&position.to_string());
-            self.facts.identifiers.push(PositionedIdentifierFact {
-                site: declaration,
-                name,
-                role: ResolutionIdentifierRole::Declaration,
-                namespace: ResolutionNamespace::Value,
-                qualifier: None,
-            });
-            self.publish_field_declaration(child, declaration, owner, Some(child), visibility);
+        let mut cursor = node.walk();
+        let mut pending_attributes = Vec::new();
+        let mut pending_visibility = None;
+        let mut position = 0usize;
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                let field_name = cursor.field_name();
+                if child.kind() == "attribute_item" {
+                    pending_attributes.push(child);
+                } else if child.kind() == "attributes" {
+                    let mut attr_cursor = child.walk();
+                    pending_attributes.extend(
+                        child
+                            .named_children(&mut attr_cursor)
+                            .filter(|item| item.kind() == "attribute_item"),
+                    );
+                } else if child.kind() == "visibility_modifier" {
+                    pending_visibility = Some(child);
+                } else if child.kind() == "," {
+                    pending_attributes.clear();
+                    pending_visibility = None;
+                } else if field_name == Some("type") {
+                    assert!(child.is_named());
+                    let field_attributes = std::mem::take(&mut pending_attributes);
+                    let visibility_modifier = pending_visibility.take();
+                    match rust_positional_field_cfg_activation(field_attributes, self.source) {
+                        crate::selected_context::RustSelectedActivation::Active => {}
+                        crate::selected_context::RustSelectedActivation::Inactive => {
+                            if !cursor.goto_next_sibling() {
+                                break;
+                            }
+                            continue;
+                        }
+                        crate::selected_context::RustSelectedActivation::Unknown => {
+                            self.add_local_gap(node, ResolutionGapKind::UnsupportedScopeOrBinder);
+                            return;
+                        }
+                    }
+                    let visibility = visibility_modifier
+                        .map(|modifier| {
+                            crate::imports::rust_visibility_from_modifier(modifier, self.source)
+                        })
+                        .unwrap_or_else(|| default_visibility.clone());
+                    let source_declaration = self.declaration_properties.ensure_positional_field(
+                        child,
+                        visibility.clone(),
+                        &mut self.source_collector,
+                    );
+                    self.source_collector.mark_lexical_identifier(
+                        source_declaration,
+                        DeclarationKind::Field,
+                        position.to_string(),
+                    );
+                    let name_occurrence = self
+                        .source_collector
+                        .declaration(source_declaration)
+                        .name
+                        .expect("positional field name anchor");
+                    let declaration = self.add_site_for_occurrence(
+                        name_occurrence,
+                        ResolutionSiteKind::ValueDeclaration,
+                        self.current_scope(),
+                    );
+                    let name = self.intern_guarded(&position.to_string());
+                    self.facts.identifiers.push(PositionedIdentifierFact {
+                        site: declaration,
+                        name,
+                        role: ResolutionIdentifierRole::Declaration,
+                        namespace: ResolutionNamespace::Value,
+                        qualifier: None,
+                    });
+                    self.publish_field_declaration(
+                        child,
+                        declaration,
+                        owner,
+                        Some(child),
+                        visibility,
+                    );
+                    position += 1;
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
         }
     }
 
@@ -3814,7 +4427,19 @@ impl<'source> RustResolutionBuilder<'source> {
                     continue;
                 }
                 if parameter.kind() == "self_parameter" {
-                    if let Some(receiver_owner) =
+                    if let Some(receiver) = self.trait_default_receivers.get(&declaration).cloned()
+                    {
+                        self.lower_trait_default_self_parameter(
+                            parameter,
+                            executable,
+                            body.start_byte(),
+                            body.end_byte(),
+                            declaration,
+                            receiver.trait_item,
+                            &receiver.bound_heads,
+                            receiver.has_unsupported_bound,
+                        );
+                    } else if let Some(receiver_owner) =
                         self.inherent_method_owner_types.get(&declaration).copied()
                     {
                         self.lower_standard_self_parameter(
@@ -4020,10 +4645,34 @@ impl<'source> RustResolutionBuilder<'source> {
         owner_type: ResolutionTypeSlotId,
         owner_reference_indirection: i8,
     ) {
+        let Some(lowered) = self.lower_self_parameter_binder(
+            parameter,
+            scope,
+            activation_start,
+            activation_end,
+            owner_reference_indirection,
+        ) else {
+            return;
+        };
+        self.publish_self_parameter_type(&lowered, owner_type);
+    }
+
+    /// Bind one standard `self` receiver and allocate its declared-value slot.
+    /// The owner frontier that types it is attached separately, because a trait
+    /// default body's bounded frontier can only be positioned after this
+    /// declaration site exists.
+    fn lower_self_parameter_binder(
+        &mut self,
+        parameter: Node<'_>,
+        scope: ResolutionScopeId,
+        activation_start: usize,
+        activation_end: usize,
+        owner_reference_indirection: i8,
+    ) -> Option<LoweredSelfParameter> {
         let Some(name) = rust_self_parameter_name(parameter) else {
             self.add_local_gap(parameter, ResolutionGapKind::MalformedSyntax);
             self.mark_syntax_subtree_consumed(parameter);
-            return;
+            return None;
         };
         let declaration = self.add_identifier(
             name,
@@ -4079,14 +4728,135 @@ impl<'source> RustResolutionBuilder<'source> {
                 _ => {}
             }
         }
+        Some(LoweredSelfParameter {
+            declaration,
+            declared,
+            reference_indirection,
+            addressable,
+        })
+    }
+
+    /// Attach one receiver's declared type to its owner frontier.
+    fn publish_self_parameter_type(
+        &mut self,
+        lowered: &LoweredSelfParameter,
+        owner_type: ResolutionTypeSlotId,
+    ) {
         self.facts.type_transfers.push(ResolutionTypeTransferFact {
             input: owner_type,
-            output: declared,
+            output: lowered.declared,
             kind: ResolutionTypeTransferKind::DeclaredType,
-            indirection_delta: reference_indirection,
-            reference_indirection_delta: reference_indirection,
-            value_transform: ResolutionTypeTransferValueTransform::ToRuntime { addressable },
+            indirection_delta: lowered.reference_indirection,
+            reference_indirection_delta: lowered.reference_indirection,
+            value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
+                addressable: lowered.addressable,
+            },
         });
+    }
+
+    /// Bind a trait default body's `self` receiver to the trait's bounded `Self`
+    /// frontier. The frontier sits on the receiver's own declaration site, so it
+    /// publishes no extra site, and it is joined to the trait at `finish`. A
+    /// method that narrows `Self` with its own `where Self:` bounds gets a
+    /// frontier of its own that adds those bounds, so one default method's
+    /// bounds cannot leak into a sibling's `Self`.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_trait_default_self_parameter(
+        &mut self,
+        parameter: Node<'_>,
+        scope: ResolutionScopeId,
+        activation_start: usize,
+        activation_end: usize,
+        declaration: ResolutionSiteId,
+        trait_item: usize,
+        method_bound_heads: &[(usize, ResolutionScopeId)],
+        method_has_unsupported_bound: bool,
+    ) {
+        let Some(lowered) =
+            self.lower_self_parameter_binder(parameter, scope, activation_start, activation_end, 0)
+        else {
+            return;
+        };
+        let trait_frontier =
+            match self.trait_self_receiver_frontier(trait_item, lowered.declaration) {
+                Some(frontier) => frontier,
+                // A trait whose own name could not be spelled has no lower bound;
+                // keep the receiver on the shared, honestly unsupported frontier.
+                None => {
+                    self.self_type_frontiers
+                        .get(&trait_item)
+                        .expect("a lowered trait owns an abstract Self frontier")
+                        .nominal
+                }
+            };
+        let owner_type = if method_bound_heads.is_empty() && !method_has_unsupported_bound {
+            trait_frontier
+        } else {
+            let frontier = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
+                .expect("Rust resolution type-slot count exceeds u32");
+            self.facts.type_slots.push(ResolutionTypeSlotFact {
+                id: frontier,
+                site: lowered.declaration,
+                role: ResolutionTypeSlotRole::TargetTypeIdentity,
+            });
+            self.push_type_union_transfer(trait_frontier, frontier);
+            self.deferred_self_bound_unions
+                .push(DeferredSelfBoundUnion {
+                    trait_item,
+                    output: frontier,
+                    bound_heads: method_bound_heads.to_vec(),
+                    has_unsupported_bound: method_has_unsupported_bound,
+                });
+            frontier
+        };
+        // The member-call lowering reads the receiver owner from this map, so
+        // the bounded frontier must be published before the body walk reaches
+        // `self.member()`.
+        assert!(
+            self.inherent_method_owner_types
+                .insert(
+                    declaration,
+                    RustMethodReceiverOwner {
+                        owner_type,
+                        reference_indirection: 0,
+                        self_parameter_reference_indirection: lowered.reference_indirection,
+                    },
+                )
+                .is_none(),
+            "one trait default method has one receiver frontier"
+        );
+        self.publish_self_parameter_type(&lowered, owner_type);
+    }
+
+    /// The bounded `Self` frontier a trait lends its default bodies' `self`
+    /// receivers, created on the first receiver. `None` when the trait's own
+    /// name has no lowering to bind.
+    fn trait_self_receiver_frontier(
+        &mut self,
+        trait_item: usize,
+        receiver_site: ResolutionSiteId,
+    ) -> Option<ResolutionTypeSlotId> {
+        if !self.trait_self_identities.contains_key(&trait_item) {
+            return None;
+        }
+        if let Some(&frontier) = self.trait_self_receiver_frontiers.get(&trait_item) {
+            return Some(frontier);
+        }
+        let frontier = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
+            .expect("Rust resolution type-slot count exceeds u32");
+        self.facts.type_slots.push(ResolutionTypeSlotFact {
+            id: frontier,
+            site: receiver_site,
+            role: ResolutionTypeSlotRole::TargetTypeIdentity,
+        });
+        assert!(
+            self.trait_self_receiver_frontiers
+                .insert(trait_item, frontier)
+                .is_none(),
+            "one Rust trait has one bounded Self receiver frontier"
+        );
+        self.gated_trait_self_receivers.push((trait_item, frontier));
+        Some(frontier)
     }
 
     /// Connect source declarations to their structured declared type. The
@@ -4542,6 +5312,9 @@ impl<'source> RustResolutionBuilder<'source> {
         let mut reference_indirection = 0i8;
         let mut frontier_gaps = Vec::new();
         loop {
+            if rust_type_identifier_is_inferred(node, self.source) {
+                return None;
+            }
             // Recovery inserts a missing or error node where a type belongs
             // (`foo::<>()` has a missing type argument). It has no spelling to
             // reference, so retain a local syntax gap and leave the caller's
@@ -4928,21 +5701,23 @@ impl<'source> RustResolutionBuilder<'source> {
         Some(output)
     }
 
-    /// The type a `Self::name` lookup inside a trait body is bounded below by.
+    /// The type a `Self` frontier or a `Self::name` lookup inside a trait body
+    /// is bounded below by.
     ///
     /// `Self` in a trait body denotes the implementing type, which this
-    /// fragment does not know, and the trait's shared abstract frontier says
-    /// exactly that: a `self` receiver there really does have an unknown type.
-    /// A `Self::name` path is not unknown in the same way. Rust resolves it
-    /// against the trait's own items and its supertraits, so the trait is the
-    /// lookup's lower bound, and giving it to the qualifier slot alone leaves
-    /// the frontier abstract for every other reader of it.
+    /// fragment does not know. Rust bounds it below by the trait itself: every
+    /// member the trait (or a supertrait) declares is a member of `Self`, while
+    /// which implementation answers stays unknown. A `Self::name` path is
+    /// resolved against the trait's own items and its supertraits directly, so
+    /// the trait is also its lookup's lower bound, and giving it to the
+    /// qualifier slot leaves the frontier abstract for every other reader.
     ///
     /// The bound is a Type reference positioned on the trait item and spelled
     /// with the trait's own name, bound in the scope that binds that name. The
     /// engine's `TargetTypeIdentity` projection turns that binding into the
-    /// trait's type object. It is minted on first use, so a trait whose body
-    /// writes no `Self::` path publishes nothing for it.
+    /// trait's type object. It is minted on first `Self::` use, or at `finish`
+    /// for a trait whose body writes none, so it never inserts a source site
+    /// ahead of the sites the ordinary walk numbers.
     fn enclosing_trait_self_lower_bound(&mut self, node: Node<'_>) -> Option<ResolutionTypeSlotId> {
         let mut ancestor = node.parent();
         let trait_item = loop {
@@ -4962,16 +5737,33 @@ impl<'source> RustResolutionBuilder<'source> {
                 _ => ancestor = current.parent(),
             }
         };
+        self.trait_self_lower_bound(trait_item)
+    }
+
+    /// One trait's `Self` lower bound, minting it on first request.
+    fn trait_self_lower_bound(&mut self, trait_item: Node<'_>) -> Option<ResolutionTypeSlotId> {
         if let Some(bound) = self.trait_self_lower_bounds.get(&trait_item.id()) {
             return Some(*bound);
         }
         let scope = *self.trait_self_bound_scopes.get(&trait_item.id())?;
-        let name = spelled_name(trait_item)?;
-        let interned = self.intern_name(name)?;
+        let name = self.intern_name(spelled_name(trait_item)?)?;
         let site = self.add_site(trait_item, ResolutionSiteKind::SyntheticReference, scope);
+        let owner = self.declaration_owners.last().copied();
+        Some(self.publish_trait_self_lower_bound(trait_item.id(), site, name, owner))
+    }
+
+    /// Publish one trait's lower bound at an already-created synthetic
+    /// reference site.
+    fn publish_trait_self_lower_bound(
+        &mut self,
+        trait_item: usize,
+        site: ResolutionSiteId,
+        name: ResolutionNameId,
+        owner: Option<ResolutionSiteId>,
+    ) -> ResolutionTypeSlotId {
         self.facts.identifiers.push(PositionedIdentifierFact {
             site,
-            name: interned,
+            name,
             role: ResolutionIdentifierRole::Reference,
             namespace: ResolutionNamespace::Type,
             qualifier: None,
@@ -4980,7 +5772,7 @@ impl<'source> RustResolutionBuilder<'source> {
             .reference_owners
             .push(ResolutionReferenceOwnerFact {
                 reference: site,
-                owner: self.declaration_owners.last().copied(),
+                owner,
             });
         let bound = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
             .expect("Rust resolution type-slot count exceeds u32");
@@ -4997,8 +5789,208 @@ impl<'source> RustResolutionBuilder<'source> {
         // Supertrait properties carry every inherited member lookup, including
         // callable members. Their traversal retains unresolved-edge evidence;
         // the bound itself no longer needs a synthetic traversal failure.
-        self.trait_self_lower_bounds.insert(trait_item.id(), bound);
-        Some(bound)
+        self.trait_self_lower_bounds.insert(trait_item, bound);
+        bound
+    }
+
+    /// The `where Self:` bound heads declared directly on `owner`, keyed by the
+    /// node whose identity slot the ordinary walk publishes for it, together
+    /// with whether any non-lifetime bound (such as `Fn()`) was rejected by
+    /// `self_bound_head` and must keep the receiver frontier open.
+    fn deferred_self_bound_heads(
+        &self,
+        owner: Node<'_>,
+    ) -> (Vec<(usize, ResolutionScopeId)>, bool) {
+        let scope = self.current_scope();
+        let mut heads = Vec::new();
+        let mut has_unsupported_bound = false;
+        let mut cursor = owner.walk();
+        for clause in owner.named_children(&mut cursor) {
+            if clause.kind() != "where_clause" {
+                continue;
+            }
+            let mut cursor = clause.walk();
+            for predicate in clause.named_children(&mut cursor) {
+                if predicate.kind() != "where_predicate"
+                    || !predicate
+                        .child_by_field_name("left")
+                        .is_some_and(|left| rust_where_predicate_left_is_self(left, self.source))
+                {
+                    continue;
+                }
+                let Some(bounds) = predicate.child_by_field_name("bounds") else {
+                    continue;
+                };
+                let mut cursor = bounds.walk();
+                for bound in bounds.named_children(&mut cursor) {
+                    if bound.is_extra()
+                        || matches!(
+                            bound.kind(),
+                            "lifetime" | "use_bounds" | "removed_trait_bound"
+                        )
+                    {
+                        continue;
+                    }
+                    if let Some(head) = self_bound_head(bound) {
+                        heads.push((head.id(), scope));
+                    } else {
+                        has_unsupported_bound = true;
+                    }
+                }
+            }
+        }
+        (heads, has_unsupported_bound)
+    }
+
+    /// Join one independently declared type surface into a `Self` frontier.
+    fn push_type_union_transfer(
+        &mut self,
+        input: ResolutionTypeSlotId,
+        output: ResolutionTypeSlotId,
+    ) {
+        self.facts.type_transfers.push(ResolutionTypeTransferFact {
+            input,
+            output,
+            kind: ResolutionTypeTransferKind::TypeUnion,
+            indirection_delta: 0,
+            reference_indirection_delta: 0,
+            value_transform: ResolutionTypeTransferValueTransform::Preserve,
+        });
+    }
+
+    /// Finish every deferred `Self` join now that the ordinary walk lowered
+    /// each `where Self:` and deferred higher-ranked supertrait bound head:
+    /// 1. Publish every trait's own deferred bounds as supertype edges on the
+    ///    trait declaration so both the trait's own default methods and any
+    ///    subtrait (`trait Child: Parent + B` where `trait Parent where Self: A`)
+    ///    inherit them through the shared hierarchy traversal without shifting
+    ///    pre-walk site ordinals.
+    /// 2. Join each gated trait's lower bound into its default-method receiver
+    ///    frontier, retaining `UnsupportedHierarchyTraversal` when any bound on
+    ///    the trait could not be represented.
+    /// 3. Join each default method's own `where Self:` bounds into that method's
+    ///    receiver frontier, retaining `UnsupportedHierarchyTraversal` when any
+    ///    method bound could not be represented.
+    fn finish_deferred_self_unions(&mut self) {
+        for trait_item in std::mem::take(&mut self.trait_self_identity_order) {
+            let Some((subtype, mut parent_ordinal, bound_heads, mut unsupported)) = self
+                .trait_self_identities
+                .get(&trait_item)
+                .filter(|identity| {
+                    !identity.bound_heads.is_empty() || identity.has_unsupported_bound
+                })
+                .map(|identity| {
+                    (
+                        identity.declaration,
+                        identity.next_supertype_ordinal,
+                        identity.bound_heads.clone(),
+                        identity.has_unsupported_bound,
+                    )
+                })
+            else {
+                continue;
+            };
+            for &(node, scope) in &bound_heads {
+                if let Some(&supertype_slot) = self.type_reference_identities.get(&(node, scope)) {
+                    self.facts.supertypes.push(ResolutionSupertypeFact {
+                        subtype,
+                        parent_ordinal,
+                        supertype_reference: self.facts.type_slots[supertype_slot.index()].site,
+                        supertype_slot,
+                        kind: ResolutionSupertypeKind::Interface,
+                    });
+                    parent_ordinal = parent_ordinal
+                        .checked_add(1)
+                        .expect("a Rust declaration's parent count fits u32");
+                } else {
+                    unsupported = true;
+                }
+            }
+            if unsupported {
+                if let Some(identity) = self.trait_self_identities.get_mut(&trait_item) {
+                    identity.has_unsupported_bound = true;
+                }
+                self.add_frontier_gaps(
+                    subtype,
+                    &[ResolutionGapKind::UnsupportedHierarchyTraversal],
+                );
+            }
+        }
+        for (trait_item, receiver_frontier) in std::mem::take(&mut self.gated_trait_self_receivers)
+        {
+            let Some(bound) = self.trait_self_lower_bound_for_trait(trait_item) else {
+                continue;
+            };
+            self.push_type_union_transfer(bound, receiver_frontier);
+            if self
+                .trait_self_identities
+                .get(&trait_item)
+                .is_some_and(|identity| identity.has_unsupported_bound)
+                && let Some(abstract_self) = self
+                    .self_type_frontiers
+                    .get(&trait_item)
+                    .map(|self_types| self_types.nominal)
+            {
+                self.push_type_union_transfer(abstract_self, receiver_frontier);
+            }
+        }
+        for deferred in std::mem::take(&mut self.deferred_self_bound_unions) {
+            let mut unsupported = deferred.has_unsupported_bound;
+            for &(node, scope) in &deferred.bound_heads {
+                if let Some(&identity) = self.type_reference_identities.get(&(node, scope)) {
+                    self.push_type_union_transfer(identity, deferred.output);
+                } else {
+                    unsupported = true;
+                }
+            }
+            if unsupported
+                && let Some(abstract_self) = self
+                    .self_type_frontiers
+                    .get(&deferred.trait_item)
+                    .map(|self_types| self_types.nominal)
+            {
+                self.push_type_union_transfer(abstract_self, deferred.output);
+            }
+        }
+    }
+
+    /// The lower bound of one trait, appended at `finish` when no `Self::` path
+    /// minted it during the walk.
+    fn trait_self_lower_bound_for_trait(
+        &mut self,
+        trait_item: usize,
+    ) -> Option<ResolutionTypeSlotId> {
+        if let Some(&bound) = self.trait_self_lower_bounds.get(&trait_item) {
+            return Some(bound);
+        }
+        let identity = self.trait_self_identities.get(&trait_item)?;
+        let occurrence = identity.occurrence;
+        let declaration = identity.declaration;
+        let scope = identity.scope;
+        let name = identity.name;
+        let site =
+            self.add_site_for_occurrence(occurrence, ResolutionSiteKind::SyntheticReference, scope);
+        let name = self.intern_guarded(name);
+        Some(self.publish_trait_self_lower_bound(trait_item, site, name, Some(declaration)))
+    }
+
+    /// The trait whose `Self` a node inside a trait default body means.
+    fn enclosing_trait_item_id(&self, node: Node<'_>) -> Option<usize> {
+        let mut ancestor = node.parent();
+        while let Some(current) = ancestor {
+            match current.kind() {
+                // Inside an impl, `Self` is the implemented type.
+                "impl_item" => return None,
+                "trait_item" => return Some(current.id()),
+                _ => ancestor = current.parent(),
+            }
+        }
+        // A macro fragment's tree ends at its own root; its `Self` is the
+        // invocation's owner.
+        match self.macro_fragment_self_owner {
+            Some(MacroFragmentSelfOwner::Trait { item, .. }) => Some(item),
+            _ => None,
+        }
     }
 
     fn enclosing_self_type_frontier(&self, node: Node<'_>) -> Option<ResolutionTypeSlotId> {
@@ -5310,16 +6302,49 @@ impl<'source> RustResolutionBuilder<'source> {
     /// gives any generic arguments their ordinary treatment. Lifetimes,
     /// `?Sized`, and higher-ranked bounds name no supertrait here and keep the
     /// walk's treatment.
-    fn lower_supertrait_bounds(&mut self, subtype: ResolutionSiteId, bounds: Node<'_>) {
+    /// Lower colon supertrait bounds on a trait declaration.
+    ///
+    /// Simple nominal and generic bounds keep their exact pre-walk lowering
+    /// order so dense site ordinals stay identical to existing persisted source
+    /// bridges. Higher-ranked bounds (`for<'a> Parent<'a>`) are deferred to
+    /// `finish_deferred_self_unions` so the ordinary walk allocates their sites
+    /// in the original order, while unsupported non-lifetime bounds (such as
+    /// `Fn()`) return `has_unsupported_bound = true` so the trait stays
+    /// fail-closed.
+    fn lower_supertrait_bounds(
+        &mut self,
+        subtype: ResolutionSiteId,
+        bounds: Node<'_>,
+    ) -> (u32, Vec<(usize, ResolutionScopeId)>, bool) {
+        let scope = self.current_scope();
         let mut cursor = bounds.walk();
         let bounds = bounds.named_children(&mut cursor).collect::<Vec<_>>();
+        let count =
+            u32::try_from(bounds.len()).expect("a Rust declaration's parent count fits u32");
+        let mut deferred_heads = Vec::new();
+        let mut has_unsupported_bound = false;
         for (parent_ordinal, bound) in bounds.into_iter().enumerate() {
+            if bound.is_extra() {
+                continue;
+            }
             let head = match bound.kind() {
                 "type_identifier" | "scoped_type_identifier" => bound,
                 "generic_type" => bound
                     .child_by_field_name("type")
                     .expect("generic bound has a head"),
-                _ => continue,
+                "higher_ranked_trait_bound" => {
+                    if let Some(head) = self_bound_head(bound) {
+                        deferred_heads.push((head.id(), scope));
+                    } else {
+                        has_unsupported_bound = true;
+                    }
+                    continue;
+                }
+                "lifetime" | "use_bounds" | "removed_trait_bound" => continue,
+                _ => {
+                    has_unsupported_bound = true;
+                    continue;
+                }
             };
             let Some(lowered) = self.lower_declared_type_identity(head) else {
                 continue;
@@ -5334,6 +6359,7 @@ impl<'source> RustResolutionBuilder<'source> {
                 kind: ResolutionSupertypeKind::Interface,
             });
         }
+        (count, deferred_heads, has_unsupported_bound)
     }
 
     /// Lower the argument list of a trait bound's generic head.
@@ -5399,10 +6425,279 @@ impl<'source> RustResolutionBuilder<'source> {
                 .named_children(&mut cursor)
                 .filter(|child| child.id() != name.id())
                 .collect::<Vec<_>>();
-            for child in children {
-                self.lower_return_type_children(child);
+            // Keep the baseline child walk first so every authored type
+            // reference keeps its exact site ordinal regardless of what type
+            // `Item = Ty` writes (`()`, primitives, generics, or unsupported
+            // wrappers).
+            for child in &children {
+                self.lower_return_type_children(*child);
+            }
+            // An iteration bound's `Item = Ty` is the element type a `for`
+            // loop over the bounded value binds. Whether the trait is a
+            // standard iteration trait is decided from its resolved identity at
+            // evaluation time, so a local trait named `IntoIterator` never
+            // supplies one. Any synthetic site `Ty` needs is deferred until
+            // `finish()` so later authored site ordinals never shift.
+            if rust_node_text(name, self.source) == "Item"
+                && children.len() == 1
+                && let Some(lowered) = self.lower_deferred_trait_bound_item_type(children[0])
+            {
+                self.facts.type_transfers.push(ResolutionTypeTransferFact {
+                    input: lowered.identity,
+                    output: bounded,
+                    kind: ResolutionTypeTransferKind::TraitBoundItem,
+                    indirection_delta: lowered.indirection,
+                    reference_indirection_delta: lowered.reference_indirection,
+                    value_transform: ResolutionTypeTransferValueTransform::Preserve,
+                });
             }
         }
+    }
+
+    /// Lower an `Item = Ty` associated-type binding after `lower_return_type_children`
+    /// has already walked `Ty`, without allocating any walk-time sites or gaps.
+    fn lower_deferred_trait_bound_item_type(
+        &mut self,
+        root: Node<'_>,
+    ) -> Option<LoweredDeclaredType> {
+        let (root_lowered, root_nested) = self.resolve_trait_bound_item_head(root, None)?;
+        let Some(root_generic) = root_nested else {
+            return Some(root_lowered);
+        };
+        if let Some(&identity) = self
+            .conditional_type_applications
+            .get(&(root_generic.id(), self.current_scope()))
+        {
+            return Some(LoweredDeclaredType {
+                identity,
+                indirection: root_lowered.indirection,
+                reference_indirection: root_lowered.reference_indirection,
+                head_name: None,
+            });
+        }
+        let context = RustWrittenTypeContext::enclosing(root_generic);
+        let mut pending = vec![(root_generic, root_lowered.identity)];
+        let mut nested_applications = Vec::new();
+        let mut complete = true;
+        while let Some((generic_node, application)) = pending.pop() {
+            let Some(arguments) = generic_node.child_by_field_name("type_arguments") else {
+                complete = false;
+                continue;
+            };
+            let mut cursor = arguments.walk();
+            let mut ordinal = 0_u32;
+            for argument in arguments
+                .children(&mut cursor)
+                .filter(|argument| argument.is_named() || argument.kind() == "_")
+            {
+                if argument.is_extra() || argument.kind() == "lifetime" {
+                    continue;
+                }
+                let argument_ordinal = ordinal;
+                ordinal = ordinal
+                    .checked_add(1)
+                    .expect("Rust generic type argument count exceeds u32");
+                let Some((lowered, nested)) =
+                    self.resolve_trait_bound_item_head(argument, Some(&context))
+                else {
+                    complete = false;
+                    continue;
+                };
+                if self
+                    .lowered_type_application_arguments
+                    .insert((application, argument_ordinal))
+                {
+                    self.facts.type_arguments.push(ResolutionTypeArgumentFact {
+                        application,
+                        ordinal: argument_ordinal,
+                        argument: lowered.identity,
+                        indirection_delta: lowered.indirection,
+                        reference_indirection_delta: lowered.reference_indirection,
+                    });
+                }
+                if let Some(nested) = nested {
+                    nested_applications.push((nested, lowered.identity));
+                    pending.push((nested, lowered.identity));
+                }
+            }
+        }
+        for (nested, nominal) in nested_applications {
+            self.deferred_conditional_type_application(nested, nominal, Vec::new());
+        }
+        let gaps = if complete {
+            Vec::new()
+        } else {
+            vec![ResolutionGapKind::UnsupportedTypeSyntax]
+        };
+        let identity =
+            self.deferred_conditional_type_application(root_generic, root_lowered.identity, gaps);
+        Some(LoweredDeclaredType {
+            identity,
+            indirection: root_lowered.indirection,
+            reference_indirection: root_lowered.reference_indirection,
+            head_name: None,
+        })
+    }
+
+    fn resolve_trait_bound_item_head<'tree>(
+        &mut self,
+        mut node: Node<'tree>,
+        type_argument_context: Option<&RustWrittenTypeContext<'_>>,
+    ) -> Option<(LoweredDeclaredType, Option<Node<'tree>>)> {
+        let mut indirection = 0i8;
+        let mut reference_indirection = 0i8;
+        loop {
+            if node.is_missing() || node.is_error() {
+                return None;
+            }
+            match node.kind() {
+                "reference_type" => {
+                    indirection = indirection.checked_add(1)?;
+                    reference_indirection = reference_indirection.checked_add(1)?;
+                    node = node.child_by_field_name("type")?;
+                }
+                "pointer_type" => {
+                    indirection = indirection.checked_add(1)?;
+                    node = node.child_by_field_name("type")?;
+                }
+                "tuple_type"
+                    if crate::type_syntax::rust_parenthesized_type_inner(node).is_some() =>
+                {
+                    node = crate::type_syntax::rust_parenthesized_type_inner(node)
+                        .expect("parenthesized type has an inner type");
+                }
+                _ => break,
+            }
+        }
+        if let Some(context) = type_argument_context
+            && (!rust_is_type_argument_syntax(node)
+                || rust_node_text(node, self.source) == "_"
+                || rust_generic_parameter_namespace_in(
+                    context.generic_parameter_lists.iter().copied(),
+                    node,
+                    self.source,
+                ) == Some(ResolutionNamespace::Value))
+        {
+            return None;
+        }
+        if matches!(
+            node.kind(),
+            "generic_type" | "generic_type_with_turbofish" | "generic_function"
+        ) {
+            node.child_by_field_name("type_arguments")?;
+            let head = node
+                .child_by_field_name("type")
+                .or_else(|| node.child_by_field_name("function"))?;
+            let identity = *self
+                .type_reference_identities
+                .get(&(head.id(), self.current_scope()))?;
+            return Some((
+                LoweredDeclaredType {
+                    identity,
+                    indirection,
+                    reference_indirection,
+                    head_name: None,
+                },
+                Some(node),
+            ));
+        }
+        if let Some(&identity) = self
+            .type_reference_identities
+            .get(&(node.id(), self.current_scope()))
+        {
+            let identity = if rust_type_reference_is_self(node, self.source)
+                && let Some(self_types) = self.enclosing_self_types(node)
+            {
+                indirection = indirection.checked_add(self_types.receiver_reference_indirection)?;
+                reference_indirection =
+                    reference_indirection.checked_add(self_types.receiver_reference_indirection)?;
+                if self_types.receiver != self_types.nominal {
+                    self_types.receiver
+                } else {
+                    identity
+                }
+            } else {
+                identity
+            };
+            return Some((
+                LoweredDeclaredType {
+                    identity,
+                    indirection,
+                    reference_indirection,
+                    head_name: None,
+                },
+                None,
+            ));
+        }
+        let intrinsic = if rust_is_unit_type(node) {
+            Some(("()", IntrinsicTypeKind::LanguageBuiltin))
+        } else {
+            rust_primitive_type_spelling(node, self.source)
+                .map(|spelling| (spelling, IntrinsicTypeKind::Primitive))
+        };
+        let (spelling, kind) = intrinsic?;
+        let entry = self.defer_iteration_site_with_kind(
+            node,
+            ResolutionSiteKind::TypeReference,
+            self.current_scope(),
+            Vec::new(),
+        );
+        let identity = self.add_intrinsic_type_seed(DEFERRED_SITE_PLACEHOLDER, spelling, kind);
+        self.deferred_iteration_sites[entry].slots.push(identity);
+        if kind == IntrinsicTypeKind::Primitive {
+            let name = self.intern_guarded(spelling);
+            self.pending_primitive_seeds.push(PendingPrimitiveSeed {
+                output: identity,
+                name,
+                owner: self.declaration_owners.last().copied(),
+                sequence: None,
+            });
+        }
+        Some((
+            LoweredDeclaredType {
+                identity,
+                indirection,
+                reference_indirection,
+                head_name: None,
+            },
+            None,
+        ))
+    }
+
+    fn deferred_conditional_type_application(
+        &mut self,
+        node: Node<'_>,
+        input: ResolutionTypeSlotId,
+        gaps: Vec<ResolutionGapKind>,
+    ) -> ResolutionTypeSlotId {
+        let key = (node.id(), self.current_scope());
+        if let Some(&output) = self.conditional_type_applications.get(&key) {
+            return output;
+        }
+        let entry = self.defer_iteration_site_with_kind(
+            node,
+            ResolutionSiteKind::TypeReference,
+            self.current_scope(),
+            gaps,
+        );
+        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
+            .expect("Rust type-slot count fits u32");
+        self.facts.type_slots.push(ResolutionTypeSlotFact {
+            id: output,
+            site: DEFERRED_SITE_PLACEHOLDER,
+            role: ResolutionTypeSlotRole::TargetTypeIdentity,
+        });
+        self.deferred_iteration_sites[entry].slots.push(output);
+        self.facts.type_transfers.push(ResolutionTypeTransferFact {
+            input,
+            output,
+            kind: ResolutionTypeTransferKind::ConditionalPayload,
+            indirection_delta: 0,
+            reference_indirection_delta: 0,
+            value_transform: ResolutionTypeTransferValueTransform::Preserve,
+        });
+        self.conditional_type_applications.insert(key, output);
+        output
     }
 
     /// Publish generic parameter declarations as positioned lexical binders.
@@ -5565,6 +6860,44 @@ impl<'source> RustResolutionBuilder<'source> {
         }
     }
 
+    /// Attribute heads name macros, independently of the generated item
+    /// surface. Keep their namespace separate from a same-named ordinary
+    /// function.
+    fn lower_attribute_macro_references(&mut self, node: Node<'_>) {
+        for item in crate::syntax::outer_attributes(node) {
+            let Some(attribute) = item.named_child(0) else {
+                continue;
+            };
+            let Some(path) = attribute.named_child(0) else {
+                continue;
+            };
+            if !rust_attribute_item_can_expand(item, self.source)
+                || (path.kind() == "identifier"
+                    && matches!(
+                        rust_node_text(path, self.source),
+                        "cfg_attr" | "derive" | "macro_use"
+                    ))
+            {
+                continue;
+            }
+            if path.kind() == "identifier" {
+                self.add_identifier(
+                    path,
+                    ResolutionSiteKind::MacroReference,
+                    ResolutionIdentifierRole::Reference,
+                    ResolutionNamespace::Macro,
+                    self.current_scope(),
+                );
+            } else {
+                self.add_scoped_identifier(
+                    path,
+                    ResolutionSiteKind::MacroReference,
+                    ResolutionNamespace::Macro,
+                );
+            }
+        }
+    }
+
     fn lower_function_declaration(&mut self, node: Node<'_>) -> Option<ResolutionSiteId> {
         let declaration = self.lower_item_declaration(
             node,
@@ -5572,6 +6905,9 @@ impl<'source> RustResolutionBuilder<'source> {
             ResolutionNamespace::Value,
             ResolutionBinderKind::Callable,
         )?;
+        if rust_item_is_startup_macro(node, self.source) {
+            self.add_semantic_gap_at_site(declaration, ResolutionGapKind::GeneratedItemSurface);
+        }
         // Signature references belong to the function too. Lexical parameter
         // and body scopes still enter at their existing points; ownership
         // begins before return types and survives through the full item walk.
@@ -6184,6 +7520,42 @@ impl<'source> RustResolutionBuilder<'source> {
         (complete, applications)
     }
 
+    /// Give `output` the application rows already written for `source`.
+    ///
+    /// An impl's written target and the `self` value inside it are one type.
+    /// The subject frontier records the target's argument vector; the receiver
+    /// frontier must record the same vector so a member read through `self`
+    /// can substitute the declaration's formals with the impl's actuals. The
+    /// rows are copied rather than re-lowered: re-lowering the same argument
+    /// syntax would add a second site and gap for every unsupported argument,
+    /// shifting every later native site ordinal.
+    fn copy_type_application_arguments(
+        &mut self,
+        source: ResolutionTypeSlotId,
+        output: ResolutionTypeSlotId,
+        start_index: usize,
+    ) {
+        if source == output {
+            return;
+        }
+        let copied = self.facts.type_arguments[start_index..]
+            .iter()
+            .filter(|argument| argument.application == source)
+            .copied()
+            .collect::<Vec<_>>();
+        for argument in copied {
+            if self
+                .lowered_type_application_arguments
+                .insert((output, argument.ordinal))
+            {
+                self.facts.type_arguments.push(ResolutionTypeArgumentFact {
+                    application: output,
+                    ..argument
+                });
+            }
+        }
+    }
+
     fn lower_module(&mut self, node: Node<'_>) -> Option<ResolutionSiteId> {
         let Some(declaration) = self.lower_item_declaration(
             node,
@@ -6489,14 +7861,17 @@ impl<'source> RustResolutionBuilder<'source> {
             self.lower_definition_less_macro_arguments(node)
         };
         if item_position {
-            // Like an unexpanded attribute (#5205), this expansion can add
-            // names but cannot shadow an existing binding. Its impls keep
-            // the member surfaces of scope-owned types open, independently
-            // of whether the argument grammar could be guessed.
+            // Like an unexpanded attribute (#5205), this expansion adds names
+            // to its own scope, where an existing binding would be an E0255
+            // duplicate. A name it adds in an inner scope shadows the enclosing
+            // bindings of that name, so a binding found outside this scope does
+            // not close the surface. Its impls keep the member surfaces of
+            // scope-owned types open, independently of whether the argument
+            // grammar could be guessed.
             let site = self.add_site(
                 node,
                 ResolutionSiteKind::UnsupportedExpression,
-                self.current_scope(),
+                self.item_scope(),
             );
             self.add_semantic_gap_at_site(site, ResolutionGapKind::GeneratedItemSurface);
             // Keep the member-only obligation on the argument tree. The
@@ -6650,11 +8025,16 @@ impl<'source> RustResolutionBuilder<'source> {
                 .type_slots
                 .iter()
                 .find(|fact| {
-                    fact.id != slot && fact.role == ResolutionTypeSlotRole::ExpressionValue && {
-                        let source = &self.facts.sites[fact.site.index()];
-                        source.start_byte == operand.start_byte()
-                            && source.end_byte == operand.end_byte()
-                    }
+                    // A synthetic slot whose site `finish` has not allocated
+                    // yet carries no authored span, so it is never the macro
+                    // operand this scan looks for.
+                    let Some(source) = self.facts.sites.get(fact.site.index()) else {
+                        return false;
+                    };
+                    fact.id != slot
+                        && fact.role == ResolutionTypeSlotRole::ExpressionValue
+                        && source.start_byte == operand.start_byte()
+                        && source.end_byte == operand.end_byte()
                 })
                 .map(|fact| fact.id)
             {
@@ -7456,7 +8836,9 @@ impl<'source> RustResolutionBuilder<'source> {
             .or_else(|| self.inline_module_macro_invocation_name(node))
             .and_then(|name| self.macro_definitions.get(name))
         else {
-            return crate::cfg::RustMacroDefinitionOutcome::Missing;
+            return crate::cfg::RustMacroDefinitionOutcome::Missing {
+                hazard_visible: false,
+            };
         };
         let candidates = definitions.iter().rev().filter(|definition| {
             if definition.visible_after > node.start_byte() {
@@ -7495,7 +8877,7 @@ impl<'source> RustResolutionBuilder<'source> {
         {
             (match self.visible_local_macro_definition(node) {
                 crate::cfg::RustMacroDefinitionOutcome::Resolved(definition) => Some(definition),
-                crate::cfg::RustMacroDefinitionOutcome::Missing => None,
+                crate::cfg::RustMacroDefinitionOutcome::Missing { .. } => None,
                 crate::cfg::RustMacroDefinitionOutcome::Ambiguous
                 | crate::cfg::RustMacroDefinitionOutcome::UnprovenActivation => return None,
             })
@@ -8159,29 +9541,23 @@ impl<'source> RustResolutionBuilder<'source> {
                         && !rust_path_anchor_keyword(prefix[0], self.source))
                     .then(|| prefix_sites.get(&prefix[0].id()).copied())
                     .flatten();
-                    self.facts
-                        .root_references
-                        .push(ResolutionRootReferenceFact {
+                    // An anchor denotes the module its own step reaches;
+                    // a named segment is an export of the preceding module.
+                    let route_end = position + usize::from(keyword);
+                    let route = prefix[..route_end]
+                        .iter()
+                        .map(|segment| self.intern_guarded_node(*segment))
+                        .collect::<Vec<_>>();
+                    self.facts.push_root_reference(
+                        ResolutionRootReferenceFact {
                             reference,
                             root_scope,
                             anchor,
                             prefix_reference,
                             owner_continued: false,
-                        });
-                    // An anchor denotes the module its own step reaches;
-                    // a named segment is an export of the preceding module.
-                    let route_end = position + usize::from(keyword);
-                    for (position, segment) in prefix[..route_end].iter().enumerate() {
-                        let name = self.intern_guarded_node(*segment);
-                        self.facts.root_reference_segments.push(
-                            ResolutionRootReferenceSegmentFact {
-                                reference,
-                                position: u32::try_from(position)
-                                    .expect("Rust import prefix fits u32"),
-                                name,
-                            },
-                        );
-                    }
+                        },
+                        route,
+                    );
                 }
             }
         }
@@ -8455,9 +9831,12 @@ impl<'source> RustResolutionBuilder<'source> {
                             reference,
                             owner: self.declaration_owners.last().copied(),
                         });
-                    self.facts
-                        .root_references
-                        .push(ResolutionRootReferenceFact {
+                    let route_names = route
+                        .iter()
+                        .map(|segment| self.intern_guarded(segment))
+                        .collect::<Vec<_>>();
+                    self.facts.push_root_reference(
+                        ResolutionRootReferenceFact {
                             reference,
                             root_scope: route_root_scope,
                             anchor: if import.info.is_global {
@@ -8467,7 +9846,9 @@ impl<'source> RustResolutionBuilder<'source> {
                             },
                             prefix_reference: None,
                             owner_continued: false,
-                        });
+                        },
+                        route_names,
+                    );
                     if let Some(local_name) = local_name {
                         self.facts.root_import_demand_targets.push(
                             ResolutionRootImportDemandTargetFact {
@@ -8475,17 +9856,6 @@ impl<'source> RustResolutionBuilder<'source> {
                                 namespace,
                                 name: local_name,
                                 target: ResolutionRootImportDemandTarget::NamedReference(reference),
-                            },
-                        );
-                    }
-                    for (position, segment) in route.iter().enumerate() {
-                        let name = self.intern_guarded(segment);
-                        self.facts.root_reference_segments.push(
-                            ResolutionRootReferenceSegmentFact {
-                                reference,
-                                position: u32::try_from(position)
-                                    .expect("Rust import route length fits u32"),
-                                name,
                             },
                         );
                     }
@@ -8551,8 +9921,7 @@ impl<'source> RustResolutionBuilder<'source> {
             .iter()
             .map(|reference| reference.reference)
             .collect::<HashSet<_>>();
-        let mut seen = HashSet::new();
-        let mut demands = Vec::new();
+        let mut candidates = SameNameGlobDemands::default();
         for import_site in &self.pending_glob_imports {
             let import_scope = self.facts.sites[import_site.index()].scope;
             for identifier in self
@@ -8563,10 +9932,8 @@ impl<'source> RustResolutionBuilder<'source> {
             {
                 let reference_site = self.facts.sites[identifier.site.index()];
                 let import = self.facts.sites[import_site.index()];
-                // Import syntax and rooted references resolve through their
-                // structured routes. Treating an import prefix as a glob's
-                // lexical demand would invent a Type binding that shadows
-                // the dependency crate the import itself names.
+                // Rooted references resolve through their structured routes;
+                // imports do not supply their own prefix lookup.
                 if reference_site.kind == ResolutionSiteKind::ImportDeclaration
                     || rooted_references.contains(&identifier.site)
                     || (import.start_byte <= reference_site.start_byte
@@ -8580,25 +9947,16 @@ impl<'source> RustResolutionBuilder<'source> {
                     identifier.namespace,
                     identifier.name,
                 )) && rust_scope_is_in_module(&self.facts.scopes, import_scope, scope)
-                    && seen.insert((*import_site, identifier.namespace, identifier.name))
                 {
-                    demands.push(ResolutionRootImportDemandFact {
+                    candidates.insert(ResolutionRootImportDemandFact {
                         import_site: *import_site,
                         namespace: identifier.namespace,
                         name: identifier.name,
                     });
-                    self.facts.root_import_demand_targets.push(
-                        ResolutionRootImportDemandTargetFact {
-                            import_site: *import_site,
-                            namespace: identifier.namespace,
-                            name: identifier.name,
-                            target: ResolutionRootImportDemandTarget::SameNameGlob,
-                        },
-                    );
                 }
             }
         }
-        self.facts.root_import_demands.extend(demands);
+        self.facts.extend_unique_same_name_glob_demands(candidates);
     }
 
     fn lower_let(&mut self, node: Node<'_>) {
@@ -8692,6 +10050,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     site: declaration,
                     destination: RuntimeValueDestination::Initializer { inferred },
                     adjustments: Vec::new(),
+                    defer_sites: false,
                 },
             );
         }
@@ -8708,6 +10067,7 @@ impl<'source> RustResolutionBuilder<'source> {
                 site,
                 destination: RuntimeValueDestination::Join { slot },
                 adjustments: Vec::new(),
+                defer_sites: false,
             },
         );
         slot
@@ -8802,8 +10162,25 @@ impl<'source> RustResolutionBuilder<'source> {
             match node.kind() {
                 "identifier" => inputs.entry(node.id()).or_default().push(adjusted),
                 "tuple_pattern" => {
-                    // A parenthesized pattern matches the value it wraps.
-                    if let Some(inner) = rust_parenthesized_pattern_inner(node) {
+                    let components = self.tuple_pattern_components.get(&node.id()).cloned();
+                    if let Some(components) = components {
+                        // A destructured tuple closure parameter takes one
+                        // element per position from the certified standard map
+                        // container the adapter borrows.
+                        let mut cursor = node.walk();
+                        let subpatterns = node
+                            .named_children(&mut cursor)
+                            .filter(|child| child.kind() != "remaining_field_pattern")
+                            .collect::<Vec<_>>();
+                        if subpatterns.len() == components.len() {
+                            stack.extend(
+                                subpatterns.into_iter().zip(components).map(
+                                    |(subpattern, component)| (subpattern, component, component),
+                                ),
+                            );
+                        }
+                    } else if let Some(inner) = rust_parenthesized_pattern_inner(node) {
+                        // A parenthesized pattern matches the value it wraps.
                         stack.push((inner, place, adjusted));
                     }
                 }
@@ -8867,6 +10244,15 @@ impl<'source> RustResolutionBuilder<'source> {
                         inputs.entry(name.id()).or_default().push(input);
                     }
                 }
+                "tuple_struct_pattern" => {
+                    for (subpattern, component) in self.lower_tuple_pattern_references(node) {
+                        let Some(component) = component else {
+                            continue;
+                        };
+                        let matched = self.binding_mode_slot(subpattern, component, adjusted);
+                        stack.push((subpattern, component, matched));
+                    }
+                }
                 _ => {}
             }
         }
@@ -8911,6 +10297,7 @@ impl<'source> RustResolutionBuilder<'source> {
                                 site,
                                 destination: RuntimeValueDestination::Join { slot: joined },
                                 adjustments: Vec::new(),
+                                defer_sites: false,
                             },
                             member,
                         );
@@ -8931,6 +10318,7 @@ impl<'source> RustResolutionBuilder<'source> {
                         inferred: Some(inferred),
                     },
                     adjustments: Vec::new(),
+                    defer_sites: false,
                 },
                 Some(input),
             );
@@ -9031,6 +10419,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     site: declaration,
                     destination: RuntimeValueDestination::Initializer { inferred: None },
                     adjustments: Vec::new(),
+                    defer_sites: false,
                 },
                 None,
             );
@@ -9071,6 +10460,7 @@ impl<'source> RustResolutionBuilder<'source> {
                             site: self.facts.type_slots[output.index()].site,
                             destination: RuntimeValueDestination::LocalWrite,
                             adjustments: Vec::new(),
+                            defer_sites: false,
                         };
                         self.connect_runtime_value(target, pending, None);
                     }
@@ -9085,6 +10475,7 @@ impl<'source> RustResolutionBuilder<'source> {
             site: target,
             destination: RuntimeValueDestination::LocalWrite,
             adjustments: Vec::new(),
+            defer_sites: false,
         };
         if node.kind() == "assignment_expression"
             && let Some(right) = node.child_by_field_name("right")
@@ -9102,20 +10493,31 @@ impl<'source> RustResolutionBuilder<'source> {
     fn runtime_value_adjustments(
         &mut self,
         wrappers: &[(Node<'_>, RuntimeValueAdjustmentKind)],
+        defer_sites: bool,
     ) -> Vec<RuntimeValueAdjustment> {
         wrappers
             .iter()
-            .map(|&(wrapper, kind)| RuntimeValueAdjustment {
-                site: self.add_site(
-                    wrapper,
-                    if wrapper.kind() == "call_expression" {
-                        ResolutionSiteKind::Call
-                    } else {
-                        ResolutionSiteKind::UnaryExpression
-                    },
-                    self.current_scope(),
-                ),
-                kind,
+            .map(|&(wrapper, kind)| {
+                let kind_site = if wrapper.kind() == "call_expression" {
+                    ResolutionSiteKind::Call
+                } else {
+                    ResolutionSiteKind::UnaryExpression
+                };
+                let scope = self.current_scope();
+                if defer_sites {
+                    let deferred_site =
+                        self.defer_iteration_site_with_kind(wrapper, kind_site, scope, Vec::new());
+                    return RuntimeValueAdjustment {
+                        site: self.deferred_site_placeholder(),
+                        kind,
+                        deferred_site: Some(deferred_site),
+                    };
+                }
+                RuntimeValueAdjustment {
+                    site: self.add_site(wrapper, kind_site, scope),
+                    kind,
+                    deferred_site: None,
+                }
             })
             .collect()
     }
@@ -9177,18 +10579,29 @@ impl<'source> RustResolutionBuilder<'source> {
                 if !needed {
                     continue;
                 }
-                let site = self.add_site(
-                    entry.node,
-                    ResolutionSiteKind::ConditionalExpression,
-                    self.current_scope(),
-                );
-                let slot = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                    .expect("Rust resolution type-slot count exceeds u32");
-                self.facts.type_slots.push(ResolutionTypeSlotFact {
-                    id: slot,
-                    site,
-                    role: ResolutionTypeSlotRole::ExpressionValue,
-                });
+                let slot = if pending.defer_sites {
+                    let entry = self.defer_iteration_site_with_kind(
+                        entry.node,
+                        ResolutionSiteKind::ConditionalExpression,
+                        self.current_scope(),
+                        Vec::new(),
+                    );
+                    self.allocate_deferred_slot(entry, ResolutionTypeSlotRole::ExpressionValue)
+                } else {
+                    let site = self.add_site(
+                        entry.node,
+                        ResolutionSiteKind::ConditionalExpression,
+                        self.current_scope(),
+                    );
+                    let slot = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
+                        .expect("Rust resolution type-slot count exceeds u32");
+                    self.facts.type_slots.push(ResolutionTypeSlotFact {
+                        id: slot,
+                        site,
+                        role: ResolutionTypeSlotRole::ExpressionValue,
+                    });
+                    slot
+                };
                 // A join computes a value; its operand observation consumes it.
                 // Keeping separate slots also preserves wrapper adjustments.
                 destinations.insert(index, slot);
@@ -9219,11 +10632,13 @@ impl<'source> RustResolutionBuilder<'source> {
                 };
                 self.facts.type_slots[slot.index()].site
             });
-            let adjustments = self.runtime_value_adjustments(&entry.adjustments);
+            let adjustments =
+                self.runtime_value_adjustments(&entry.adjustments, pending.defer_sites);
             let next = PendingRuntimeValue {
                 site,
                 destination,
                 adjustments,
+                defer_sites: pending.defer_sites,
             };
             match entry.kind {
                 RuntimeValueEntryKind::Binary(operator) => {
@@ -9232,18 +10647,30 @@ impl<'source> RustResolutionBuilder<'source> {
                         self.connect_runtime_value(entry.node, next, None);
                         continue;
                     };
-                    let binary_site = self.add_site(
-                        entry.node,
-                        ResolutionSiteKind::BinaryExpression,
-                        self.current_scope(),
-                    );
-                    let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                        .expect("Rust type-slot count exceeds u32");
-                    self.facts.type_slots.push(ResolutionTypeSlotFact {
-                        id: output,
-                        site: binary_site,
-                        role: ResolutionTypeSlotRole::ExpressionValue,
-                    });
+                    let output = if pending.defer_sites {
+                        let site = self.defer_iteration_site_with_kind(
+                            entry.node,
+                            ResolutionSiteKind::BinaryExpression,
+                            self.current_scope(),
+                            Vec::new(),
+                        );
+                        self.allocate_deferred_slot(site, ResolutionTypeSlotRole::ExpressionValue)
+                    } else {
+                        let binary_site = self.add_site(
+                            entry.node,
+                            ResolutionSiteKind::BinaryExpression,
+                            self.current_scope(),
+                        );
+                        let output =
+                            ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
+                                .expect("Rust type-slot count exceeds u32");
+                        self.facts.type_slots.push(ResolutionTypeSlotFact {
+                            id: output,
+                            site: binary_site,
+                            role: ResolutionTypeSlotRole::ExpressionValue,
+                        });
+                        output
+                    };
                     self.facts
                         .binary_operations
                         .push(ResolutionBinaryOperationFact {
@@ -9264,7 +10691,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     self.connect_runtime_value(entry.node, next, Some(output));
                 }
                 RuntimeValueEntryKind::LogicalBool => {
-                    let output = self.lower_logical_binary_bool(entry.node);
+                    let output = self.lower_logical_binary_bool(entry.node, pending.defer_sites);
                     self.connect_runtime_value(entry.node, next, Some(output));
                 }
                 RuntimeValueEntryKind::Producer => self
@@ -9286,19 +10713,34 @@ impl<'source> RustResolutionBuilder<'source> {
     /// primitive `bool` value slot. Rust does not overload `&&`/`||`, and their
     /// static type is always built-in `bool` even when an operand diverges or a
     /// local type shadows the name `bool`.
-    fn lower_logical_binary_bool(&mut self, node: Node<'_>) -> ResolutionTypeSlotId {
-        let binary_site = self.add_site(
-            node,
-            ResolutionSiteKind::BinaryExpression,
-            self.current_scope(),
-        );
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site: binary_site,
-            role: ResolutionTypeSlotRole::ExpressionValue,
-        });
+    fn lower_logical_binary_bool(
+        &mut self,
+        node: Node<'_>,
+        defer_sites: bool,
+    ) -> ResolutionTypeSlotId {
+        let output = if defer_sites {
+            let site = self.defer_iteration_site_with_kind(
+                node,
+                ResolutionSiteKind::BinaryExpression,
+                self.current_scope(),
+                Vec::new(),
+            );
+            self.allocate_deferred_slot(site, ResolutionTypeSlotRole::ExpressionValue)
+        } else {
+            let binary_site = self.add_site(
+                node,
+                ResolutionSiteKind::BinaryExpression,
+                self.current_scope(),
+            );
+            let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
+                .expect("Rust resolution type-slot count exceeds u32");
+            self.facts.type_slots.push(ResolutionTypeSlotFact {
+                id: output,
+                site: binary_site,
+                role: ResolutionTypeSlotRole::ExpressionValue,
+            });
+            output
+        };
         let name = self.intern_guarded("bool");
         self.facts.intrinsic_type_seeds.push(IntrinsicTypeSeedFact {
             output,
@@ -9307,6 +10749,20 @@ impl<'source> RustResolutionBuilder<'source> {
             indirection: 0,
         });
         output
+    }
+
+    /// Record the reason a runtime value has no producer, on the deferred
+    /// entry when the value belongs to an iteration source.
+    fn record_unknown_input_gap(
+        &mut self,
+        deferred_entry: Option<usize>,
+        site: ResolutionSiteId,
+        gap: ResolutionGapKind,
+    ) {
+        match deferred_entry {
+            Some(entry) => self.deferred_iteration_sites[entry].gaps.push(gap),
+            None => self.add_semantic_gap_at_site(site, gap),
+        }
     }
 
     fn discharge_pending_runtime_values(
@@ -9331,12 +10787,28 @@ impl<'source> RustResolutionBuilder<'source> {
     ) {
         let has_produced = produced.is_some();
         let mut input = produced.unwrap_or_else(|| {
-            let site = self.add_site(
-                node,
-                ResolutionSiteKind::UnsupportedExpression,
-                self.current_scope(),
-            );
-            assert_ne!(site, pending.site, "unknown input owns a separate gap site");
+            // The unknown input owns a site of its own. An iteration source
+            // defers it to `finish`, together with the gap that explains it.
+            let deferred_entry = pending.defer_sites.then(|| {
+                self.defer_iteration_site_with_kind(
+                    node,
+                    ResolutionSiteKind::UnsupportedExpression,
+                    self.current_scope(),
+                    Vec::new(),
+                )
+            });
+            let site = match deferred_entry {
+                Some(_) => self.deferred_site_placeholder(),
+                None => {
+                    let site = self.add_site(
+                        node,
+                        ResolutionSiteKind::UnsupportedExpression,
+                        self.current_scope(),
+                    );
+                    assert_ne!(site, pending.site, "unknown input owns a separate gap site");
+                    site
+                }
+            };
             let value = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
                 .expect("Rust resolution type-slot count exceeds u32");
             self.facts.type_slots.push(ResolutionTypeSlotFact {
@@ -9344,6 +10816,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 site,
                 role: ResolutionTypeSlotRole::ExpressionValue,
             });
+            if let Some(entry) = deferred_entry {
+                self.deferred_iteration_sites[entry].slots.push(value);
+            }
             match rust_literal_type(node, self.source) {
                 Some(RustLiteralType::Exact {
                     primitive,
@@ -9363,6 +10838,9 @@ impl<'source> RustResolutionBuilder<'source> {
                         site,
                         role: ResolutionTypeSlotRole::ExpressionValue,
                     });
+                    if let Some(entry) = deferred_entry {
+                        self.deferred_iteration_sites[entry].slots.push(runtime);
+                    }
                     self.facts.type_transfers.push(ResolutionTypeTransferFact {
                         input: value,
                         output: runtime,
@@ -9379,12 +10857,16 @@ impl<'source> RustResolutionBuilder<'source> {
                     });
                     return runtime;
                 }
-                Some(RustLiteralType::InferredNumeric) => self.add_semantic_gap_at_site(
+                Some(RustLiteralType::InferredNumeric) => {
+                    let gap = unsuffixed_numeric_literal(node, self.source)
+                        .unwrap_or(ResolutionGapKind::UnsupportedExpression);
+                    self.record_unknown_input_gap(deferred_entry, site, gap);
+                }
+                _ => self.record_unknown_input_gap(
+                    deferred_entry,
                     site,
-                    unsuffixed_numeric_literal(node, self.source)
-                        .unwrap_or(ResolutionGapKind::UnsupportedExpression),
+                    ResolutionGapKind::UnsupportedExpression,
                 ),
-                _ => self.add_semantic_gap_at_site(site, ResolutionGapKind::UnsupportedExpression),
             }
             value
         });
@@ -9418,6 +10900,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 site: adjustment.site,
                 role,
             });
+            if let Some(entry) = adjustment.deferred_site {
+                self.deferred_iteration_sites[entry].slots.push(output);
+            }
             self.facts.type_transfers.push(ResolutionTypeTransferFact {
                 input,
                 output,
@@ -9542,6 +11027,12 @@ impl<'source> RustResolutionBuilder<'source> {
         // and makes the closure's parameter list incomplete.
         let mut complete = !node.has_error();
         let mut binders = Vec::new();
+        // A closure passed to a supported standard iteration adapter takes its
+        // parameters from the adapter's element. The receiver is the enclosing
+        // impl's `self`, whose written type the impl context already lowered;
+        // whether that type is a certified standard container is decided from
+        // selected evidence at evaluation time.
+        let adapter = self.closure_iteration_adapter(node);
         if let Some(parameters) = node.child_by_field_name("parameters") {
             let mut cursor = parameters.walk();
             for parameter in parameters.children(&mut cursor) {
@@ -9557,7 +11048,7 @@ impl<'source> RustResolutionBuilder<'source> {
                 let pattern = parameter
                     .child_by_field_name("pattern")
                     .unwrap_or(parameter);
-                let declarations = self.lower_pattern_bindings(
+                let (declarations, bindings) = self.lower_pattern_binding_nodes(
                     pattern,
                     scope,
                     ResolutionBinderKind::Parameter,
@@ -9590,11 +11081,53 @@ impl<'source> RustResolutionBuilder<'source> {
                             );
                             (slot, false)
                         };
+                        if let Some((source, kind, deltas, adapters)) = adapter.clone()
+                            && !annotated
+                        {
+                            self.push_iteration_transfer(slot, source, kind, deltas);
+                            for gate in adapters {
+                                self.connect_iteration_gate(gate, slot);
+                            }
+                        }
                         binders.push(ResolutionClosureBinderFact {
                             declaration,
                             slot,
                             annotated,
                         });
+                    }
+                    ("tuple_pattern", _) if !parameter.has_error() && type_node.is_none() => {
+                        // A destructured tuple parameter takes one element per
+                        // position from a standard map container. Any other
+                        // tuple source, arity or binding shape keeps today's
+                        // fail-closed treatment.
+                        let Some((source, _, _, adapters)) =
+                            adapter.clone().filter(|(_, kind, _, _)| {
+                                *kind == ResolutionTypeTransferKind::IteratorReferenceItem
+                            })
+                        else {
+                            complete = false;
+                            continue;
+                        };
+                        let Some(components) =
+                            self.closure_tuple_components(pattern, &declarations, scope)
+                        else {
+                            complete = false;
+                            continue;
+                        };
+                        for (component, tuple_kind) in components.iter().copied().zip([
+                            ResolutionTypeTransferKind::IteratorTupleItemFirst,
+                            ResolutionTypeTransferKind::IteratorTupleItemSecond,
+                        ]) {
+                            self.push_iteration_transfer(component, source, tuple_kind, (0, 0));
+                            for gate in &adapters {
+                                self.connect_iteration_gate(*gate, component);
+                            }
+                        }
+                        self.tuple_pattern_components
+                            .insert(pattern.id(), components.clone());
+                        self.lower_pattern_binder_values(pattern, &bindings, components[0]);
+                        complete = false;
+                        continue;
                     }
                     _ => {
                         complete = false;
@@ -9638,6 +11171,166 @@ impl<'source> RustResolutionBuilder<'source> {
         {
             self.queue_closure_return(node, body);
         }
+    }
+
+    /// The element one standard adapter hands a closure parameter, and the
+    /// impl `self` it reads it from.
+    ///
+    /// Only the adapter's shape is decided here: the closure must be the `map`
+    /// value parameter or the `map_or` closure, and the chain's root must be
+    /// the enclosing method's `self`, whose written type the impl context
+    /// already lowered with its type arguments. Whether that type is a
+    /// certified standard container, and which of its arguments is the
+    /// element, is decided from selected evidence at evaluation time.
+    fn closure_iteration_adapter<'tree>(
+        &self,
+        node: Node<'tree>,
+    ) -> Option<ClosureIterationAdapter<'tree>> {
+        let arguments = node.parent()?;
+        if arguments.kind() != "arguments" {
+            return None;
+        }
+        let call = arguments.parent()?;
+        if call.kind() != "call_expression" {
+            return None;
+        }
+        let function = call.child_by_field_name("function")?;
+        if function.kind() != "field_expression" {
+            return None;
+        }
+        let name = function.child_by_field_name("field")?;
+        if name.kind() != "field_identifier" {
+            return None;
+        }
+        // A standard adapter's callable signature fixes both the parameter
+        // list and the actual argument list this row may interpret.
+        if !rust_callable_has_exactly_one_parameter(node) {
+            return None;
+        }
+        let mut cursor = arguments.walk();
+        let actuals = arguments
+            .named_children(&mut cursor)
+            .filter(|actual| !actual.is_extra())
+            .collect::<Vec<_>>();
+        let ordinal = actuals.iter().position(|actual| actual.id() == node.id())?;
+        let receiver = function.child_by_field_name("value")?;
+        let direct = ResolutionTypeTransferKind::IteratorOptionPayload;
+        let (root, kind, receiver_adapter) = match rust_node_text(name, self.source) {
+            "map" if ordinal == 0 && actuals.len() == 1 => {
+                self.closure_receiver_adapter(receiver, direct, true)?
+            }
+            // `Option::map_or` only exists on `Option` (direct or via
+            // `as_ref()`); `Iterator` has no standard `map_or`, so a
+            // `.iter().map_or(..)` call must not project the container element.
+            "map_or" if ordinal == 1 && actuals.len() == 2 => {
+                self.closure_receiver_adapter(receiver, direct, false)?
+            }
+            _ => return None,
+        };
+        // The adapter call itself is always a gate: a workspace `map`/`map_or`
+        // decides its own closure parameter.
+        let mut adapters = vec![call];
+        adapters.extend(receiver_adapter);
+        if root.kind() != "self" {
+            return None;
+        }
+        let receiver_is_value = receiver.kind() != "call_expression";
+        let owner = self
+            .declaration_owners
+            .last()
+            .and_then(|method| self.inherent_method_owner_types.get(method))?;
+        let self_reference_indirection = owner
+            .reference_indirection
+            .checked_add(owner.self_parameter_reference_indirection)?;
+        // `Option::map` and `Option::map_or` take `self` by value. A direct
+        // `self.map(..)` therefore only exists on a by-value receiver; a
+        // `self.as_ref().map(..)` borrows through `as_ref` and is handled by
+        // the reference payload row instead.
+        if receiver_is_value && self_reference_indirection != 0 {
+            return None;
+        }
+        // `IntoIterator::into_iter` reads the receiver by value, so both the
+        // impl target's reference layers and `&self` belong to the element;
+        // every other adapter names its own layers.
+        let deltas = if kind == ResolutionTypeTransferKind::IterationElement {
+            (self_reference_indirection, self_reference_indirection)
+        } else {
+            (0, 0)
+        };
+        Some((owner.owner_type, kind, deltas, adapters))
+    }
+
+    fn closure_receiver_adapter<'tree>(
+        &self,
+        receiver: Node<'tree>,
+        direct: ResolutionTypeTransferKind,
+        allow_iterator_adapters: bool,
+    ) -> Option<(Node<'tree>, ResolutionTypeTransferKind, Option<Node<'tree>>)> {
+        if receiver.kind() != "call_expression" {
+            return Some((receiver, direct, None));
+        }
+        if !rust_call_has_zero_arguments(receiver) {
+            return None;
+        }
+        let function = receiver.child_by_field_name("function")?;
+        if function.kind() != "field_expression" {
+            return None;
+        }
+        let name = function.child_by_field_name("field")?;
+        if name.kind() != "field_identifier" {
+            return None;
+        }
+        let root = function.child_by_field_name("value")?;
+        let call = Some(receiver);
+        match rust_node_text(name, self.source) {
+            "iter" if allow_iterator_adapters => Some((
+                root,
+                ResolutionTypeTransferKind::IteratorReferenceItem,
+                call,
+            )),
+            "into_iter" if allow_iterator_adapters => {
+                Some((root, ResolutionTypeTransferKind::IterationElement, call))
+            }
+            "as_ref" => Some((
+                root,
+                ResolutionTypeTransferKind::IteratorOptionRefPayload,
+                call,
+            )),
+            _ => None,
+        }
+    }
+
+    /// The two element slots a destructured tuple closure parameter projects.
+    /// Every element binder must be a plain identifier and the tuple must have
+    /// exactly two, so a mismatched arity or a nested pattern keeps its
+    /// existing fail-closed treatment.
+    fn closure_tuple_components(
+        &mut self,
+        pattern: Node<'_>,
+        declarations: &[ResolutionSiteId],
+        scope: ResolutionScopeId,
+    ) -> Option<Vec<ResolutionTypeSlotId>> {
+        let mut cursor = pattern.walk();
+        let elements = pattern
+            .named_children(&mut cursor)
+            .filter(|child| child.kind() != "remaining_field_pattern")
+            .collect::<Vec<_>>();
+        if elements.len() != 2 || declarations.len() != 2 {
+            return None;
+        }
+        if !elements
+            .iter()
+            .all(|element| element.kind() == "identifier")
+        {
+            return None;
+        }
+        let mut components = Vec::with_capacity(elements.len());
+        for element in elements {
+            let component = self.allocate_iteration_slot(self.deferred_site_placeholder());
+            self.defer_iteration_site(element, scope, vec![component]);
+            components.push(component);
+        }
+        Some(components)
     }
 
     /// Publish the literal row of a closure written as a call argument. A
@@ -9698,6 +11391,7 @@ impl<'source> RustResolutionBuilder<'source> {
                 site,
                 destination: RuntimeValueDestination::Return { slot },
                 adjustments: Vec::new(),
+                defer_sites: false,
             },
         );
     }
@@ -9735,19 +11429,357 @@ impl<'source> RustResolutionBuilder<'source> {
             return;
         };
         let scope = self.allocate_node_scope(node, ResolutionScopeKind::Block, body.end_byte());
+        let iteration = node
+            .child_by_field_name("value")
+            .and_then(|value| self.prepare_iteration_item(value));
         if let Some(pattern) = node.child_by_field_name("pattern") {
-            let declarations = self.lower_pattern_bindings(
+            let (declarations, bindings) = self.lower_pattern_binding_nodes(
                 pattern,
                 scope,
                 ResolutionBinderKind::Pattern,
                 body.start_byte(),
                 RustPatternBindingPosition::Irrefutable,
             );
-            self.lower_unknown_pattern_initializers(pattern, &declarations);
+            match iteration {
+                Some(item) => self.lower_pattern_binder_values(pattern, &bindings, item),
+                None => self.lower_unknown_pattern_initializers(pattern, &declarations),
+            }
         } else {
             self.add_local_gap(node, ResolutionGapKind::MalformedSyntax);
         }
         self.activate_scope(scope);
+    }
+
+    /// The element slot a `for` loop binds, and the iteration row that will
+    /// fill it once the source expression publishes its value.
+    ///
+    /// Only the shape is decided here, from Rust's own iteration syntax. An
+    /// adapter chain's root is the receiver the adapter borrows or consumes;
+    /// an array literal contributes its own elements, which are language
+    /// syntax rather than a standard-library identity. Whether the source
+    /// type is a certified standard iteration source is decided from selected
+    /// evidence at evaluation time, so a locally shadowed container or trait,
+    /// a custom `Iterator` implementation, or an unexpanded item macro leaves
+    /// the loop's binders untyped.
+    fn prepare_iteration_item(&mut self, value: Node<'_>) -> Option<ResolutionTypeSlotId> {
+        let source = self.iteration_source(value)?;
+        // The element and join slots are synthetic: their sites are appended
+        // after the walk so no authored site's ordinal moves.
+        let item = self.allocate_iteration_slot(self.deferred_site_placeholder());
+        let scope = self.current_scope();
+        match source {
+            IterationSource::Value {
+                source,
+                kind,
+                adapters,
+            } => {
+                // The source value reaches the element through the ordinary
+                // runtime-value graph. Routing it through `queue_runtime_value`
+                // lets a written borrow decompose into its `AddressOf` layer,
+                // which the reference expression itself never discharges.
+                let join = self.allocate_iteration_slot(self.deferred_site_placeholder());
+                self.defer_iteration_site(value, scope, vec![item, join]);
+                self.queue_runtime_value(
+                    source,
+                    PendingRuntimeValue {
+                        site: self.deferred_site_placeholder(),
+                        destination: RuntimeValueDestination::Join { slot: join },
+                        adjustments: Vec::new(),
+                        defer_sites: true,
+                    },
+                );
+                self.push_iteration_transfer(item, join, kind, (0, 0));
+                for adapter in adapters {
+                    self.connect_iteration_gate(adapter, item);
+                }
+            }
+            IterationSource::Literal {
+                elements,
+                then,
+                via_into_iter,
+                adapters,
+            } => {
+                // The elements' agreement is the literal's element type; one
+                // further adapter row reads that type when a chain wraps the
+                // literal.
+                let join = self.allocate_iteration_slot(self.deferred_site_placeholder());
+                let element = then.map(|kind| {
+                    let element = self.allocate_iteration_slot(self.deferred_site_placeholder());
+                    (element, kind)
+                });
+                let mut slots = vec![item, join];
+                slots.extend(element.map(|(element, _)| element));
+                self.defer_iteration_site(value, scope, slots);
+                for element_expression in elements {
+                    self.queue_runtime_value(
+                        element_expression,
+                        PendingRuntimeValue {
+                            site: self.deferred_site_placeholder(),
+                            destination: RuntimeValueDestination::Join { slot: join },
+                            adjustments: Vec::new(),
+                            defer_sites: true,
+                        },
+                    );
+                }
+                let literal_kind = if via_into_iter {
+                    ResolutionTypeTransferKind::SequenceLiteralIntoIter
+                } else {
+                    ResolutionTypeTransferKind::SequenceLiteralElement
+                };
+                match element {
+                    None => {
+                        // Iterating the literal directly binds its elements:
+                        // the join row already carries the agreement check.
+                        self.push_iteration_transfer(item, join, literal_kind, (0, 0));
+                    }
+                    Some((element, kind)) => {
+                        self.push_iteration_transfer(element, join, literal_kind, (0, 0));
+                        self.push_iteration_transfer(item, element, kind, (0, 0));
+                    }
+                }
+                for adapter in adapters {
+                    self.connect_iteration_gate(adapter, item);
+                }
+                if via_into_iter {
+                    let (into_iter_output, flatten_output) = match element {
+                        None => (item, None),
+                        Some((element, _)) => (element, Some(item)),
+                    };
+                    self.array_into_iter_chains.push(ArrayIntoIterChain {
+                        scope,
+                        into_iter_output,
+                        flatten_output,
+                    });
+                }
+            }
+        }
+        Some(item)
+    }
+
+    /// The site a deferred synthetic slot carries until `finish`. A real site
+    /// keeps walk-time span readers in bounds; the sentinel covers a file whose
+    /// first site is the synthetic one, where no real site exists yet.
+    fn deferred_site_placeholder(&self) -> ResolutionSiteId {
+        self.facts
+            .sites
+            .first()
+            .map_or(DEFERRED_SITE_PLACEHOLDER, |site| site.id)
+    }
+
+    fn allocate_iteration_slot(&mut self, site: ResolutionSiteId) -> ResolutionTypeSlotId {
+        let slot = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
+            .expect("Rust resolution type-slot count exceeds u32");
+        self.facts.type_slots.push(ResolutionTypeSlotFact {
+            id: slot,
+            site,
+            role: ResolutionTypeSlotRole::ExpressionValue,
+        });
+        slot
+    }
+
+    /// The elements of a non-repeat `[a, b, ...]` array literal.
+    fn array_literal_elements<'tree>(&self, array: Node<'tree>) -> Option<Vec<Node<'tree>>> {
+        if array.kind() != "array_expression" || rust_array_literal_repeats(array) {
+            return None;
+        }
+        let mut cursor = array.walk();
+        Some(
+            array
+                .named_children(&mut cursor)
+                .filter(|child| !child.is_extra())
+                .collect(),
+        )
+    }
+
+    /// Match a single zero-argument `.into_iter()` call on an array literal
+    /// without recursion so chained `.flatten()` calls stay O(1) stack depth.
+    fn array_literal_into_iter<'tree>(
+        &self,
+        call: Node<'tree>,
+    ) -> Option<(Vec<Node<'tree>>, Node<'tree>)> {
+        if call.kind() != "call_expression"
+            || !rust_call_has_zero_arguments(call)
+            || !self.rust_has_active_implicit_prelude(call)
+        {
+            return None;
+        }
+        let function = call.child_by_field_name("function")?;
+        if function.kind() != "field_expression" {
+            return None;
+        }
+        let name = function.child_by_field_name("field")?;
+        if name.kind() != "field_identifier" || rust_node_text(name, self.source) != "into_iter" {
+            return None;
+        }
+        let receiver = function.child_by_field_name("value")?;
+        let elements = self.array_literal_elements(receiver)?;
+        Some((elements, call))
+    }
+
+    /// The shape one iterable expression has for iteration.
+    fn iteration_source<'tree>(&self, value: Node<'tree>) -> Option<IterationSource<'tree>> {
+        if value.kind() == "array_expression" {
+            // A repeat literal `[value; N]` writes one element expression and
+            // a length; treating the length as a second element would type the
+            // loop binder from a count. It is not an iteration source here.
+            let elements = self.array_literal_elements(value)?;
+            return Some(IterationSource::Literal {
+                elements,
+                then: None,
+                via_into_iter: false,
+                adapters: Vec::new(),
+            });
+        }
+        if value.kind() == "call_expression" {
+            if !rust_call_has_zero_arguments(value) {
+                return None;
+            }
+            let function = value.child_by_field_name("function")?;
+            if function.kind() != "field_expression" {
+                return None;
+            }
+            let name = function.child_by_field_name("field")?;
+            if name.kind() != "field_identifier" {
+                return None;
+            }
+            let receiver = function.child_by_field_name("value")?;
+            let call = value;
+            return match rust_node_text(name, self.source) {
+                "iter" => Some(IterationSource::Value {
+                    source: receiver,
+                    kind: ResolutionTypeTransferKind::IteratorReferenceItem,
+                    adapters: vec![call],
+                }),
+                "into_iter" => {
+                    // An array literal's `into_iter` item is its element type,
+                    // with the layers the crate edition decides, only when the
+                    // implicit standard prelude is active (neither `#![no_core]`
+                    // nor `#[no_implicit_prelude]` on the file or an enclosing
+                    // module) and no workspace trait method is selected.
+                    if let Some((elements, into_iter_call)) = self.array_literal_into_iter(call) {
+                        return Some(IterationSource::Literal {
+                            elements,
+                            then: None,
+                            via_into_iter: true,
+                            adapters: vec![into_iter_call],
+                        });
+                    }
+                    Some(IterationSource::Value {
+                        source: receiver,
+                        kind: ResolutionTypeTransferKind::IterationElement,
+                        adapters: vec![call],
+                    })
+                }
+                // An array literal's `into_iter` item is its element type, so
+                // flattening the chain is that element type's own iteration
+                // item. Every other `flatten` chain would have to name an
+                // intermediate iterator type this fragment does not model.
+                "flatten" if self.rust_has_active_implicit_prelude(call) => {
+                    let (elements, into_iter_call) = self.array_literal_into_iter(receiver)?;
+                    Some(IterationSource::Literal {
+                        elements,
+                        then: Some(ResolutionTypeTransferKind::IterationElement),
+                        via_into_iter: true,
+                        adapters: vec![into_iter_call, call],
+                    })
+                }
+                _ => None,
+            };
+        }
+        Some(IterationSource::Value {
+            source: value,
+            kind: ResolutionTypeTransferKind::IterationElement,
+            adapters: Vec::new(),
+        })
+    }
+
+    /// Whether the file and every enclosing module keep an active implicit
+    /// standard prelude (`#[no_implicit_prelude]`, `#![no_implicit_prelude]`,
+    /// and `#![no_core]` all return `false`, as do malformed attribute lists).
+    fn rust_has_active_implicit_prelude(&self, node: Node<'_>) -> bool {
+        let mut ancestor = node.parent();
+        while let Some(parent) = ancestor {
+            if matches!(parent.kind(), "source_file" | "declaration_list")
+                && !crate::syntax::rust_implicit_prelude_contains_type(
+                    parent,
+                    self.source,
+                    "Option",
+                )
+            {
+                return false;
+            }
+            let Some(attributes) =
+                rust_effective_attributes(crate::syntax::outer_attributes(parent), self.source)
+            else {
+                return false;
+            };
+            if attributes.iter().any(|attribute| {
+                attribute.path.len() == 1
+                    && matches!(
+                        rust_node_text(attribute.path[0], self.source),
+                        "no_implicit_prelude" | "no_core"
+                    )
+            }) {
+                return false;
+            }
+            ancestor = parent.parent();
+        }
+        true
+    }
+
+    fn push_iteration_transfer(
+        &mut self,
+        output: ResolutionTypeSlotId,
+        input: ResolutionTypeSlotId,
+        kind: ResolutionTypeTransferKind,
+        (indirection_delta, reference_indirection_delta): (i8, i8),
+    ) {
+        self.facts.type_transfers.push(ResolutionTypeTransferFact {
+            input,
+            output,
+            kind,
+            indirection_delta,
+            reference_indirection_delta,
+            value_transform: ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
+        });
+    }
+
+    /// Record that `target`'s element depends on the adapter call at `call`.
+    ///
+    /// The gate's source is a slot of its own. When the walk lowers the call it
+    /// attaches the call's callee through a `TargetCallableResultType`
+    /// projection. A call that never lowers (an unresolvable member) leaves the
+    /// gate without a callee, and the shared evaluator fails the element
+    /// closed instead of certifying the receiver's standard element.
+    fn connect_iteration_gate(&mut self, call: Node<'_>, target: ResolutionTypeSlotId) {
+        // The gate reads the adapter call's own result frontier. A closure
+        // argument is entered after its call lowers; a `for` loop's chain is
+        // entered before, so those gates wait for the call. A call the walk
+        // never lowers selects no member this fragment can read, and `finish`
+        // fails its element closed instead.
+        if let Some(&(result, _callee)) = self.call_result_slots.get(&call.id()) {
+            self.push_iteration_gate(target, result);
+        } else {
+            self.pending_iteration_gates
+                .entry(call.id())
+                .or_default()
+                .push(target);
+        }
+    }
+
+    fn push_iteration_gate(
+        &mut self,
+        target: ResolutionTypeSlotId,
+        call_result: ResolutionTypeSlotId,
+    ) {
+        self.facts.type_transfers.push(ResolutionTypeTransferFact {
+            input: call_result,
+            output: target,
+            kind: ResolutionTypeTransferKind::IterationAdapterGate,
+            indirection_delta: 0,
+            reference_indirection_delta: 0,
+            value_transform: ResolutionTypeTransferValueTransform::ToNoValue,
+        });
     }
 
     fn enter_match_arm_scope(&mut self, node: Node<'_>) {
@@ -10137,8 +12169,11 @@ impl<'source> RustResolutionBuilder<'source> {
                     .call_expected_results
                     .push(ResolutionCallExpectedResultFact { call, value });
             }
-            match node.child_by_field_name("arguments") {
-                Some(arguments) if !rust_arguments_carry_attributes(arguments) => {
+            match node
+                .child_by_field_name("arguments")
+                .and_then(rust_call_arguments)
+            {
+                Some(arguments) => {
                     self.lower_call_arguments(arguments, call);
                 }
                 // A missing list is malformed, and an attribute on an argument
@@ -10346,6 +12381,10 @@ impl<'source> RustResolutionBuilder<'source> {
             output: result,
             kind: BindingProjectionKind::TargetCallableResultType,
         });
+        let iteration_gates = self.pending_iteration_gates.remove(&node.id());
+        for target in iteration_gates.unwrap_or_default() {
+            self.push_iteration_gate(target, result);
+        }
         let qualifier = self
             .facts
             .identifiers
@@ -10370,6 +12409,9 @@ impl<'source> RustResolutionBuilder<'source> {
             });
             output
         });
+        // An iteration adapter gate reads this call's result type through a
+        // projection of its own, so the call owns each gate slot as an extra
+        // result slot.
         self.facts.calls.push(ResolutionCallFact {
             call,
             callee,
@@ -10384,6 +12426,12 @@ impl<'source> RustResolutionBuilder<'source> {
                 site: call,
                 rule: ResolutionEngineRuleKind::ArgumentIndependentBinding,
             });
+        assert!(
+            self.call_result_slots
+                .insert(node.id(), (result, callee))
+                .is_none(),
+            "one Rust call owns one result slot"
+        );
         Some((call, result))
     }
 
@@ -10498,18 +12546,13 @@ impl<'source> RustResolutionBuilder<'source> {
     /// receiver path is. Any other expression has no produced type, so the
     /// slot is fed from a gap on the expression's own site: the argument is
     /// unknown while the call itself stays exactly represented.
-    fn lower_call_arguments(&mut self, arguments: Node<'_>, call: ResolutionSiteId) {
+    fn lower_call_arguments(&mut self, actuals: Vec<Node<'_>>, call: ResolutionSiteId) {
         self.facts
             .engine_rule_eligibilities
             .push(ResolutionEngineRuleEligibilityFact {
                 site: call,
                 rule: ResolutionEngineRuleKind::ArgumentCoercionFilter,
             });
-        let mut cursor = arguments.walk();
-        let actuals = arguments
-            .named_children(&mut cursor)
-            .filter(|argument| !argument.is_extra())
-            .collect::<Vec<_>>();
         for (ordinal, argument) in actuals.into_iter().enumerate() {
             let value = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
                 .expect("Rust resolution type-slot count exceeds u32");
@@ -10560,10 +12603,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     );
                 }
                 "match_expression" | "if_expression"
-                    if !operand.is_missing()
-                        && !operand.is_error()
-                        && !operand.has_error()
-                        && !rust_conditional_has_cfg_arm(operand, self.source) =>
+                    if !operand.is_missing() && !operand.is_error() && !operand.has_error() =>
                 {
                     self.queue_runtime_value(
                         operand,
@@ -10571,6 +12611,7 @@ impl<'source> RustResolutionBuilder<'source> {
                             site: call,
                             destination: RuntimeValueDestination::Argument(pending),
                             adjustments: Vec::new(),
+                            defer_sites: false,
                         },
                     );
                 }
@@ -10579,7 +12620,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     self.connect_argument(operand, pending, produced);
                 }
                 "binary_expression" if rust_is_logical_binary_expression(operand) => {
-                    let produced = self.lower_logical_binary_bool(operand);
+                    let produced = self.lower_logical_binary_bool(operand, false);
                     self.connect_argument(operand, pending, Some(produced));
                 }
                 _ => self.connect_argument(operand, pending, None),
@@ -10700,14 +12741,10 @@ impl<'source> RustResolutionBuilder<'source> {
         });
     }
 
-    fn lower_tuple_pattern_constructor(&mut self, node: Node<'_>) {
-        let mut path = node
-            .child_by_field_name("type")
-            .expect("tuple pattern has a constructor");
+    fn lower_tuple_pattern_constructor(&mut self, node: Node<'_>) -> Option<ResolutionSiteId> {
+        let mut path = node.child_by_field_name("type")?;
         while path.kind() == "generic_type" {
-            path = path
-                .child_by_field_name("type")
-                .expect("generic constructor has a head");
+            path = path.child_by_field_name("type")?;
         }
         let reference = match path.kind() {
             "identifier" | "type_identifier" => Some(self.add_identifier(
@@ -10733,6 +12770,143 @@ impl<'source> RustResolutionBuilder<'source> {
             // Payload constructors therefore need no runtime-value projection.
             self.add_type_reference_identity(path, reference);
         }
+        reference
+    }
+
+    /// Lower a tuple struct or tuple enum-variant pattern's constructor
+    /// reference and synthetic positional field lookups (`"0"`, `"1"`, ...).
+    ///
+    /// Positional lookups use `ResolutionSiteKind::SyntheticReference` so they
+    /// feed type flow without publishing cursor-visible spans or usage hits.
+    fn lower_tuple_pattern_references<'tree>(
+        &mut self,
+        node: Node<'tree>,
+    ) -> Vec<(Node<'tree>, Option<ResolutionTypeSlotId>)> {
+        assert!(
+            self.lowered_tuple_struct_patterns.insert(node.id()),
+            "one tuple struct pattern lowers its positional references once"
+        );
+        let constructor_reference = self.lower_tuple_pattern_constructor(node);
+        if node.is_missing() || node.is_error() || node.has_error() {
+            return Vec::new();
+        }
+        let Some(reference) = constructor_reference else {
+            return Vec::new();
+        };
+        let owner = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
+            .expect("Rust resolution type-slot count exceeds u32");
+        self.facts.type_slots.push(ResolutionTypeSlotFact {
+            id: owner,
+            site: reference,
+            role: ResolutionTypeSlotRole::TargetTypeIdentity,
+        });
+        self.facts.binding_projections.push(BindingProjectionFact {
+            reference,
+            output: owner,
+            kind: BindingProjectionKind::TargetMemberOwnerType,
+        });
+
+        let type_id = node.child_by_field_name("type").map(|ty| ty.id());
+        let mut cursor = node.walk();
+        let mut position = 0usize;
+        let mut fields = Vec::new();
+        for child in node.children(&mut cursor).filter(|child| {
+            !child.is_extra() && (child.is_named() || matches!(child.kind(), "_" | ".."))
+        }) {
+            if Some(child.id()) == type_id {
+                continue;
+            }
+            match child.kind() {
+                "attribute_item" | "inner_attribute_item" => {
+                    if rust_attributes_have_cfg(std::iter::once(child), self.source) {
+                        break;
+                    }
+                    continue;
+                }
+                "attributes" => {
+                    let mut attr_cursor = child.walk();
+                    let items: Vec<_> = child
+                        .named_children(&mut attr_cursor)
+                        .filter(|item| item.kind() == "attribute_item")
+                        .collect();
+                    if rust_attributes_have_cfg(items, self.source) {
+                        break;
+                    }
+                    continue;
+                }
+                "remaining_field_pattern" | ".." => {
+                    // Any element after `..` depends on total constructor arity;
+                    // stop projecting so trailing binders fail closed.
+                    break;
+                }
+                "_" => {
+                    position += 1;
+                    continue;
+                }
+                _ => {
+                    let projection =
+                        self.lower_positional_pattern_field_reference(child, position, owner);
+                    fields.push((child, Some(projection)));
+                    position += 1;
+                }
+            }
+        }
+        fields
+    }
+
+    fn lower_positional_pattern_field_reference(
+        &mut self,
+        subpattern: Node<'_>,
+        position: usize,
+        owner: ResolutionTypeSlotId,
+    ) -> ResolutionTypeSlotId {
+        let reference = self.add_site(
+            subpattern,
+            ResolutionSiteKind::SyntheticReference,
+            self.current_scope(),
+        );
+        let qualifier = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
+            .expect("Rust resolution type-slot count exceeds u32");
+        self.facts.type_slots.push(ResolutionTypeSlotFact {
+            id: qualifier,
+            site: reference,
+            role: ResolutionTypeSlotRole::Receiver,
+        });
+        let name = self.intern_guarded(&position.to_string());
+        self.facts.identifiers.push(PositionedIdentifierFact {
+            site: reference,
+            name,
+            role: ResolutionIdentifierRole::Reference,
+            namespace: ResolutionNamespace::Value,
+            qualifier: Some(qualifier),
+        });
+        self.facts
+            .reference_owners
+            .push(ResolutionReferenceOwnerFact {
+                reference,
+                owner: self.declaration_owners.last().copied(),
+            });
+        self.facts.type_transfers.push(ResolutionTypeTransferFact {
+            input: owner,
+            output: qualifier,
+            kind: ResolutionTypeTransferKind::Receiver,
+            indirection_delta: 0,
+            reference_indirection_delta: 0,
+            value_transform: ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
+        });
+        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
+            .expect("Rust resolution type-slot count exceeds u32");
+        self.facts.type_slots.push(ResolutionTypeSlotFact {
+            id: output,
+            site: reference,
+            role: ResolutionTypeSlotRole::ExpressionValue,
+        });
+        self.facts
+            .binding_projections
+            .push(BindingProjectionFact::target_declared_value_type(
+                reference, output,
+            ));
+        output
     }
 
     /// Lower a struct pattern's owner and field references. Return each
@@ -11138,6 +13312,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     site: reference,
                     destination: RuntimeValueDestination::Receiver { slot: qualifier },
                     adjustments: Vec::new(),
+                    defer_sites: false,
                 },
             );
             return;
@@ -11368,7 +13543,9 @@ impl<'source> RustResolutionBuilder<'source> {
     }
 
     fn lower_bare_type_reference(&mut self, node: Node<'_>) {
-        if self.handled_identifiers.contains(&node.id()) {
+        if rust_type_identifier_is_inferred(node, self.source)
+            || self.handled_identifiers.contains(&node.id())
+        {
             return;
         }
         if rust_occurrence_role(node) != Some(OccurrenceRole::TypeOperand)
@@ -11474,6 +13651,20 @@ impl<'source> RustResolutionBuilder<'source> {
         self.add_semantic_gap_at_site(site, kind);
     }
 
+    /// A gap an unexpanded item generator opens belongs to the scope the
+    /// generated items are declared in. A statement list that declares items
+    /// interposes that item scope above its locals' scope, and lookup enters
+    /// the item scope, so the generator's duplicate and shadowing rules are
+    /// those of the item scope, not of the enclosing statement locals.
+    fn add_item_semantic_gap(&mut self, node: Node<'_>, kind: ResolutionGapKind) {
+        let site = self.add_site(
+            node,
+            ResolutionSiteKind::UnsupportedExpression,
+            self.item_scope(),
+        );
+        self.add_semantic_gap_at_site(site, kind);
+    }
+
     fn add_semantic_gap_at_site(&mut self, site: ResolutionSiteId, kind: ResolutionGapKind) {
         self.facts.gaps.push(ResolutionGapFact::new(site, kind));
     }
@@ -11500,6 +13691,103 @@ impl<'source> RustResolutionBuilder<'source> {
             .reference_enumeration_gaps
             .push(ResolutionReferenceEnumerationGapFact { site, kind });
     }
+}
+
+/// Profile-independent cfg activation for one positional field's attributes.
+///
+/// Uses the existing structured cfg parser and evaluator so provably enabled
+/// predicates (`#[cfg(all())]`, `#[cfg(true)]`, `#[cfg(not(any()))]`) keep
+/// their positional indices, provably disabled predicates (`#[cfg(any())]`,
+/// `#[cfg(false)]`) are skipped without shifting active fields wrongly, and any
+/// target/feature-dependent, `cfg_attr`-wrapped `cfg`, or malformed attribute
+/// returns `Unknown` so the caller stops publishing uncertain later indices.
+fn rust_positional_field_cfg_activation<'tree>(
+    items: impl IntoIterator<Item = Node<'tree>>,
+    source: &str,
+) -> crate::selected_context::RustSelectedActivation {
+    use crate::selected_context::RustSelectedActivation;
+    use brokk_bifrost_core::analyzer::rust_facts::RustCfgInstruction;
+
+    let Some(effective) = rust_effective_attributes(items, source) else {
+        return RustSelectedActivation::Unknown;
+    };
+    let mut condition = RustCfgCondition::Always;
+    let mut has_uncertain_cfg = false;
+    for entry in effective {
+        if entry.path.len() != 1 || entry.path[0].kind() != "identifier" {
+            continue;
+        }
+        let raw_name = rust_node_text(entry.path[0], source).trim();
+        let name = raw_name.strip_prefix("r#").unwrap_or(raw_name);
+        match name {
+            "cfg" if !entry.from_cfg_attr => {
+                let Some(parsed) = entry.arguments.and_then(|arguments| {
+                    crate::lexical_scope::rust_cfg_argument_condition(arguments, source)
+                }) else {
+                    has_uncertain_cfg = true;
+                    continue;
+                };
+                condition = RustCfgCondition::conjunction([condition, parsed]);
+            }
+            "cfg" | "cfg_attr" => {
+                // `from_cfg_attr` means the inner `cfg` only applies when its
+                // outer `cfg_attr` predicate holds; raw `r#cfg_attr` was not
+                // unpacked by `rust_effective_attributes`. Keep evaluating any
+                // direct `cfg` attributes in case a sibling proves `Inactive`,
+                // otherwise leave this field `Unknown`.
+                has_uncertain_cfg = true;
+            }
+            _ => {}
+        }
+    }
+    let static_activation =
+        match crate::cfg::detached_activation(&std::collections::BTreeSet::new(), &condition) {
+            RustSelectedActivation::Active => RustSelectedActivation::Active,
+            RustSelectedActivation::Inactive => RustSelectedActivation::Inactive,
+            RustSelectedActivation::Unknown => {
+                if crate::cfg::is_unsatisfiable(&condition) {
+                    RustSelectedActivation::Inactive
+                } else {
+                    let mut negated = condition.instructions();
+                    negated.push(RustCfgInstruction::Not);
+                    if crate::cfg::is_unsatisfiable(&RustCfgCondition::Expression(
+                        negated.into_boxed_slice(),
+                    )) {
+                        RustSelectedActivation::Active
+                    } else {
+                        RustSelectedActivation::Unknown
+                    }
+                }
+            }
+        };
+    match static_activation {
+        RustSelectedActivation::Inactive => RustSelectedActivation::Inactive,
+        RustSelectedActivation::Active if !has_uncertain_cfg => RustSelectedActivation::Active,
+        _ => RustSelectedActivation::Unknown,
+    }
+}
+
+/// Whether any attribute item is malformed or activates conditionally via
+/// `cfg` / `cfg_attr` (including raw `r#cfg` / `r#cfg_attr` spellings).
+#[doc(hidden)]
+pub fn rust_attributes_have_cfg<'tree>(
+    items: impl IntoIterator<Item = Node<'tree>>,
+    source: &str,
+) -> bool {
+    let Some(effective) = rust_effective_attributes(items, source) else {
+        return true;
+    };
+    effective.iter().any(|entry| {
+        entry.path.len() == 1
+            && entry.path[0].kind() == "identifier"
+            && matches!(
+                {
+                    let name = rust_node_text(entry.path[0], source).trim();
+                    name.strip_prefix("r#").unwrap_or(name)
+                },
+                "cfg" | "cfg_attr"
+            )
+    })
 }
 
 /// Returns a node's name field only when it has an identifier spelling.
@@ -11638,8 +13926,13 @@ fn macro_transcriber_fragment_node<'tree>(
 /// the same question one level down.
 fn rust_qualified_path_root_is_generic_parameter(node: Node<'_>, source: &str) -> bool {
     let mut root = node;
-    while matches!(root.kind(), "scoped_type_identifier" | "scoped_identifier") {
-        let Some(path) = root.child_by_field_name("path") else {
+    loop {
+        let field = match root.kind() {
+            "scoped_type_identifier" | "scoped_identifier" => "path",
+            "generic_type" | "generic_type_with_turbofish" => "type",
+            _ => break,
+        };
+        let Some(path) = root.child_by_field_name(field) else {
             return false;
         };
         root = path;
@@ -11670,6 +13963,40 @@ fn rust_qualified_path_root_is_generic_parameter(node: Node<'_>, source: &str) -
 fn rust_type_reference_is_self(node: Node<'_>, source: &str) -> bool {
     matches!(node.kind(), "type_identifier" | "identifier")
         && strip_raw_identifier_prefix(rust_node_text(node, source).trim()) == "Self"
+}
+
+fn rust_where_predicate_left_is_self(mut node: Node<'_>, source: &str) -> bool {
+    loop {
+        if node.kind() == "higher_ranked_trait_bound" {
+            let Some(inner) = node.child_by_field_name("type") else {
+                return false;
+            };
+            node = inner;
+            continue;
+        }
+        if let Some(inner) = crate::type_syntax::rust_parenthesized_type_inner(node) {
+            node = inner;
+            continue;
+        }
+        break;
+    }
+    rust_type_reference_is_self(node, source)
+}
+
+/// The type node a `where Self: ...` bound contributes as a `Self` frontier
+/// input: the nominal or applied trait head the ordinary walk lowers. A
+/// lifetime, or any shape that names no trait surface, contributes nothing.
+fn self_bound_head<'tree>(bound: Node<'tree>) -> Option<Node<'tree>> {
+    let mut head = bound;
+    loop {
+        match head.kind() {
+            "generic_type" | "higher_ranked_trait_bound" => {
+                head = head.child_by_field_name("type")?;
+            }
+            "type_identifier" | "scoped_type_identifier" => return Some(head),
+            _ => return None,
+        }
+    }
 }
 
 /// Whether a parsed tree writes a path whose prefix is `Self`
@@ -11713,84 +14040,26 @@ fn rust_else_clause_body(alternative: Node<'_>) -> Node<'_> {
     }
 }
 
-/// Whether a conditional expression (`match` or `if`) contains any `#[cfg(...)]`
-/// (or malformed) attribute on a `match_arm` along its value-producing branches.
-/// Runtime-value joining does not evaluate arm-level `#[cfg]` activation, so
-/// arguments with cfg-gated arms stay gap-fed and fail closed.
-fn rust_conditional_has_cfg_arm(root: Node<'_>, source: &str) -> bool {
-    let mut stack = vec![root];
-    while let Some(raw) = stack.pop() {
-        let node = rust_receiver_operand(raw);
-        if node.kind() == "reference_expression" {
-            if let Some(operand) = rust_borrow_operand(node) {
-                stack.push(operand);
-            }
-            continue;
-        }
-        if let Some(operand) = rust_unwrap_operand(node, source) {
-            stack.push(operand);
-            continue;
-        }
-        match node.kind() {
-            "block" => {
-                if let Some(tail) = rust_block_tail_expression(node) {
-                    stack.push(tail);
-                }
-            }
-            "if_expression" => {
-                if let Some(consequence) = node.child_by_field_name("consequence") {
-                    stack.push(consequence);
-                }
-                if let Some(alternative) = node.child_by_field_name("alternative") {
-                    stack.push(rust_else_clause_body(alternative));
-                }
-            }
-            "binary_expression" if rust_binary_operator(node).is_some() => {
-                if let Some(left) = node.child_by_field_name("left") {
-                    stack.push(left);
-                }
-                if let Some(right) = node.child_by_field_name("right") {
-                    stack.push(right);
-                }
-            }
-            "match_expression" => {
-                if let Some(body) = node.child_by_field_name("body") {
-                    let mut cursor = body.walk();
-                    for child in body.named_children(&mut cursor) {
-                        if child.kind() != "match_arm" {
-                            continue;
-                        }
-                        let Some(effective) = rust_effective_attributes(
-                            crate::syntax::outer_attributes(child),
-                            source,
-                        ) else {
-                            return true;
-                        };
-                        if effective.iter().any(|entry| {
-                            entry.path.len() == 1
-                                && entry.path[0].kind() == "identifier"
-                                && matches!(
-                                    rust_node_text(entry.path[0], source)
-                                        .trim()
-                                        .strip_prefix("r#")
-                                        .unwrap_or_else(|| {
-                                            rust_node_text(entry.path[0], source).trim()
-                                        }),
-                                    "cfg" | "cfg_attr"
-                                )
-                        }) {
-                            return true;
-                        }
-                        if let Some(value) = child.child_by_field_name("value") {
-                            stack.push(value);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+/// Whether `node` carries a `#[cfg]` or `#[cfg_attr]` outer attribute, or
+/// attributes that do not parse. Runtime-value lowering does not evaluate
+/// activation, so a cfg-gated match arm or block-final statement becomes an
+/// Unknown entry and its join fails closed in every destination.
+fn rust_runtime_value_has_cfg_attributes(node: Node<'_>, source: &str) -> bool {
+    let Some(effective) = rust_effective_attributes(crate::syntax::outer_attributes(node), source)
+    else {
+        return true;
+    };
+    effective.iter().any(|entry| {
+        entry.path.len() == 1
+            && entry.path[0].kind() == "identifier"
+            && matches!(
+                rust_node_text(entry.path[0], source)
+                    .trim()
+                    .strip_prefix("r#")
+                    .unwrap_or_else(|| rust_node_text(entry.path[0], source).trim()),
+                "cfg" | "cfg_attr"
+            )
+    })
 }
 
 enum RuntimeValueEntryKind {
@@ -11932,20 +14201,33 @@ fn rust_runtime_value_entries<'tree>(
                         .named_children(&mut node.walk())
                         .any(|n| n.kind() == "label") =>
                 {
-                    if let Some(tail) = rust_block_tail_expression(node) {
-                        stack.push((tail, parent, adjustments, true));
-                        continue;
-                    }
-                    // No tail: the block's value is unit unless its last
-                    // statement exits the initializer.
-                    if let Some(last) = rust_block_last_statement(node)
-                        && last.kind() == "expression_statement"
-                        && last
-                            .named_children(&mut last.walk())
-                            .find(|child| !child.is_extra())
+                    let last = rust_block_last_statement(node);
+                    let last_expression = last
+                        .filter(|last| last.kind() == "expression_statement")
+                        .and_then(|last| {
+                            last.named_children(&mut last.walk())
+                                .find(|child| !child.is_extra())
+                        });
+                    // A cfg-gated last statement may be removed, so neither
+                    // its value nor its exit is known: the block stays an
+                    // Unknown entry.
+                    let cfg_gated_last = last
+                        .is_some_and(|last| rust_runtime_value_has_cfg_attributes(last, source))
+                        || last_expression.is_some_and(|expression| {
+                            rust_runtime_value_has_cfg_attributes(expression, source)
+                        });
+                    if !cfg_gated_last {
+                        if let Some(tail) = rust_block_tail_expression(node) {
+                            stack.push((tail, parent, adjustments, true));
+                            continue;
+                        }
+                        // No tail: the block's value is unit unless its last
+                        // statement exits the initializer.
+                        if last_expression
                             .is_some_and(|n| rust_branch_exits(n, initializer, source))
-                    {
-                        continue;
+                        {
+                            continue;
+                        }
                     }
                 }
                 "if_expression" => {
@@ -11962,8 +14244,14 @@ fn rust_runtime_value_entries<'tree>(
                             .named_children(&mut body.walk())
                             .filter(|n| n.kind() == "match_arm")
                         {
-                            children.push(arm.child_by_field_name("value").unwrap_or(arm));
+                            children.push(arm);
                         }
+                    }
+                }
+                "match_arm" if !rust_runtime_value_has_cfg_attributes(node, source) => {
+                    if let Some(value) = node.child_by_field_name("value") {
+                        stack.push((value, parent, adjustments, branch));
+                        continue;
                     }
                 }
                 "binary_expression" if rust_binary_operator(node).is_some() => {
@@ -11997,6 +14285,7 @@ fn rust_runtime_value_entries<'tree>(
             node.kind(),
             "call_expression"
                 | "field_expression"
+                | "self"
                 | "identifier"
                 | "scoped_identifier"
                 | "struct_expression"
@@ -12220,12 +14509,26 @@ fn rust_reference_impl_member_owner(mut node: Node<'_>) -> Option<Node<'_>> {
     saw_reference.then_some(node)
 }
 
+fn rust_standard_self_subject_syntax(node: Node<'_>, source: &str) -> bool {
+    matches!(
+        node.kind(),
+        "type_identifier"
+            | "identifier"
+            | "scoped_type_identifier"
+            | "scoped_identifier"
+            | "generic_type"
+    ) || rust_is_unmodelled_primitive_spelling(node, source)
+}
+
 // Grammar eligibility only; selected resolution establishes the head's identity.
 fn rust_has_nominal_type_head(mut node: Node<'_>, source: &str) -> bool {
     while node.kind() == "generic_type" {
         node = node
             .child_by_field_name("type")
             .expect("Rust generic_type has a type field");
+    }
+    if rust_projection_path_head(node).is_some() {
+        return false;
     }
     matches!(
         node.kind(),
@@ -12248,6 +14551,26 @@ fn rust_has_standard_self_parameter(parameters: Node<'_>) -> bool {
     parameters
         .named_children(&mut cursor)
         .any(|parameter| parameter.kind() == "self_parameter")
+}
+
+fn rust_self_parameter_reference_indirection(parameters: Node<'_>) -> i8 {
+    let mut cursor = parameters.walk();
+    let Some(self_param) = parameters
+        .named_children(&mut cursor)
+        .find(|parameter| parameter.kind() == "self_parameter")
+    else {
+        return 0;
+    };
+    let mut param_cursor = self_param.walk();
+    let mut layers: i8 = 0;
+    for child in self_param.children(&mut param_cursor) {
+        if child.kind() == "&" {
+            layers = layers
+                .checked_add(1)
+                .expect("Rust self parameter reference indirection fits i8");
+        }
+    }
+    layers
 }
 
 /// The number of ordinary (non-receiver) parameters a callable-parameter row
@@ -12346,21 +14669,39 @@ fn rust_receiver_form(parameters: Node<'_>) -> Option<ResolutionCallableReceiver
     )
 }
 
-/// Whether an argument list carries an attribute, which can remove the
-/// argument it annotates.
-fn rust_arguments_carry_attributes(arguments: Node<'_>) -> bool {
-    let mut cursor = arguments.walk();
-    arguments
-        .named_children(&mut cursor)
-        .any(|argument| crate::syntax::outer_attributes(argument).next().is_some())
-}
-
 fn rust_self_parameter_name(parameter: Node<'_>) -> Option<Node<'_>> {
     debug_assert_eq!(parameter.kind(), "self_parameter");
     let mut cursor = parameter.walk();
     parameter
         .children(&mut cursor)
         .find(|child| child.kind() == "self")
+}
+
+/// Whether a call expression writes no arguments and no arity-changing attribute.
+fn rust_call_has_zero_arguments(call: Node<'_>) -> bool {
+    let Some(arguments) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    rust_call_arguments(arguments).is_some_and(|arguments| arguments.is_empty())
+}
+
+/// Whether a closure expression writes exactly one parameter and no attribute.
+fn rust_callable_has_exactly_one_parameter(closure: Node<'_>) -> bool {
+    let Some(parameters) = closure.child_by_field_name("parameters") else {
+        return false;
+    };
+    let mut cursor = parameters.walk();
+    let declared = parameters
+        .children(&mut cursor)
+        .filter(|parameter| !parameter.is_extra() && !matches!(parameter.kind(), "|" | ","))
+        .count();
+    declared == 1
+}
+
+/// Whether an array literal uses the repeat form `[value; length]`.
+fn rust_array_literal_repeats(array: Node<'_>) -> bool {
+    let mut cursor = array.walk();
+    array.children(&mut cursor).any(|child| child.kind() == ";")
 }
 
 fn rust_is_unit_type(node: Node<'_>) -> bool {
@@ -12588,11 +14929,12 @@ fn rust_item_requires_parser_unit(kind: &str) -> bool {
 /// `path` contains the structured identifier nodes in source order. Attributes
 /// introduced by `cfg_attr` retain that fact so callers that need unconditional
 /// evidence can distinguish them from ordinary outer attributes.
-pub(crate) struct RustEffectiveItemAttribute<'tree> {
-    pub(crate) path: Vec<Node<'tree>>,
-    pub(crate) arguments: Option<Node<'tree>>,
+#[doc(hidden)]
+pub struct RustEffectiveItemAttribute<'tree> {
+    pub path: Vec<Node<'tree>>,
+    pub arguments: Option<Node<'tree>>,
     /// The attribute has `= value` input, which `arguments` does not hold.
-    pub(crate) has_value: bool,
+    pub has_value: bool,
     pub(crate) from_cfg_attr: bool,
 }
 
@@ -12610,79 +14952,98 @@ pub(crate) fn rust_item_effective_attributes<'tree>(
 /// Return the effective attributes authored by `attribute_items`, recursively
 /// expanding each `cfg_attr` payload with an explicit worklist. A malformed
 /// attribute shape returns `None`.
-pub(crate) fn rust_effective_attributes<'tree>(
+#[doc(hidden)]
+pub fn rust_effective_attributes<'tree>(
     attribute_items: impl IntoIterator<Item = Node<'tree>>,
     source: &str,
 ) -> Option<Vec<RustEffectiveItemAttribute<'tree>>> {
-    let mut pending = attribute_items
-        .into_iter()
-        .map(|attribute_item| {
-            let attribute = attribute_item.named_child(0)?;
-            let path = attribute.named_child(0)?;
-            let path = rust_path_segments(path)?;
-            (!path.is_empty()).then_some(RustEffectiveItemAttribute {
+    rust_effective_attributes_with_admission(attribute_items, source, None)
+        .expect("unbounded effective attributes")
+}
+
+fn attribute_push<T>(
+    values: &mut Vec<T>,
+    value: T,
+    admission: &mut Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
+) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+    if let Some(admission) = admission {
+        brokk_bifrost_core::analyzer::structural::admission::try_push(values, value, *admission)
+    } else {
+        values.push(value);
+        Ok(())
+    }
+}
+
+pub(crate) fn rust_effective_attributes_with_admission<'tree>(
+    attribute_items: impl IntoIterator<Item = Node<'tree>>,
+    source: &str,
+    mut admission: Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
+) -> Result<
+    Option<Vec<RustEffectiveItemAttribute<'tree>>>,
+    brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+> {
+    let mut pending = Vec::new();
+    for item in attribute_items {
+        let Some(attribute) = item.named_child(0) else {
+            return Ok(None);
+        };
+        let Some(path_node) = attribute.named_child(0) else {
+            return Ok(None);
+        };
+        let path = if let Some(owner) = &mut admission {
+            crate::graph_support::rust_path_segments_admitted(path_node, &mut **owner)?
+        } else {
+            rust_path_segments(path_node)
+        };
+        let Some(path) = path.filter(|path| !path.is_empty()) else {
+            return Ok(None);
+        };
+        attribute_push(
+            &mut pending,
+            RustEffectiveItemAttribute {
                 path,
                 arguments: attribute.child_by_field_name("arguments"),
                 has_value: attribute.child_by_field_name("value").is_some(),
                 from_cfg_attr: false,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
+            },
+            &mut admission,
+        )?;
+    }
     pending.reverse();
 
     let mut effective = Vec::new();
     while let Some(attribute) = pending.pop() {
         if attribute.path.len() == 1
             && attribute.path[0].kind() == "identifier"
-            && rust_node_text(attribute.path[0], source).trim() == "cfg_attr"
+            && strip_raw_identifier_prefix(rust_node_text(attribute.path[0], source).trim())
+                == "cfg_attr"
         {
-            let arguments = attribute.arguments?;
-            let mut inner = rust_cfg_attr_inner_attributes(arguments, source)?;
-            pending.extend(inner.drain(..).rev());
+            let Some(arguments) = attribute.arguments else {
+                return Ok(None);
+            };
+            let inner = if let Some(owner) = &mut admission {
+                rust_cfg_attr_inner_attributes_with_admission(
+                    arguments,
+                    source,
+                    Some(&mut **owner),
+                )?
+            } else {
+                rust_cfg_attr_inner_attributes_with_admission(arguments, source, None)?
+            };
+            let Some(inner) = inner else { return Ok(None) };
+            for attribute in inner.into_iter().rev() {
+                attribute_push(&mut pending, attribute, &mut admission)?;
+            }
         } else {
-            effective.push(attribute);
+            attribute_push(&mut effective, attribute, &mut admission)?;
         }
     }
-    Some(effective)
+    Ok(Some(effective))
 }
-
-/// Built-in attributes rustc resolves before path-based scope lookup.
-///
-/// A same-named import is an ambiguity error rather than a shadowing macro, and
-/// none of these attributes expands to code. `test`, `global_allocator` and
-/// `alloc_error_handler` are absent because they are prelude attribute macros
-/// that an import can shadow.
-pub(crate) const RUST_INERT_BUILTIN_ATTRIBUTES: &[&str] = &[
-    "allow",
-    "warn",
-    "deny",
-    "forbid",
-    "expect",
-    "doc",
-    "repr",
-    "deprecated",
-    "must_use",
-    "inline",
-    "cold",
-    "track_caller",
-    "target_feature",
-    "no_mangle",
-    "export_name",
-    "link_name",
-    "link",
-    "link_section",
-    "used",
-    "non_exhaustive",
-    "path",
-    "macro_export",
-    "automatically_derived",
-    "panic_handler",
-    "proc_macro",
-    "proc_macro_attribute",
-    "proc_macro_derive",
-    "ignore",
-    "should_panic",
-];
 
 /// Whether an `unsafe(...)` attribute wrapper contains a built-in codegen
 /// attribute rather than a procedural macro that can replace the item.
@@ -12701,79 +15062,219 @@ fn rust_unsafe_attribute_is_inert(arguments: Option<Node<'_>>, source: &str) -> 
 /// Top-level attribute meta elements, grouped by AST comma tokens. Nested
 /// token trees remain single children; source bytes never determine structure.
 pub(crate) fn rust_attribute_argument_groups(arguments: Node<'_>) -> Option<Vec<Vec<Node<'_>>>> {
+    rust_attribute_argument_groups_with_admission(arguments, None)
+        .expect("unbounded attribute argument grouping")
+}
+
+/// The caller owns every returned group and any scratch charges on refusal;
+/// use a scoped admission frame when the groups are temporary.
+pub(crate) fn rust_attribute_argument_groups_with_admission<'tree>(
+    arguments: Node<'tree>,
+    mut admission: Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
+) -> Result<
+    Option<Vec<Vec<Node<'tree>>>>,
+    brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+> {
+    fn push<T>(
+        values: &mut Vec<T>,
+        value: T,
+        admission: &mut Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+        if let Some(admission) = admission {
+            brokk_bifrost_core::analyzer::structural::admission::try_push(values, value, *admission)
+        } else {
+            values.push(value);
+            Ok(())
+        }
+    }
     if arguments.kind() != "token_tree" {
-        return None;
+        return Ok(None);
     }
     let mut cursor = arguments.walk();
-    let children = arguments
+    let mut children = arguments
         .children(&mut cursor)
         .filter(|child| !child.is_extra())
-        .collect::<Vec<_>>();
-    let [open, inner @ .., close] = children.as_slice() else {
-        return None;
-    };
-    if open.kind() != "(" || close.kind() != ")" {
-        return None;
+        .peekable();
+    if children.next().is_none_or(|open| open.kind() != "(") {
+        return Ok(None);
     }
+    let mut groups = Vec::new();
+    let mut group = Vec::new();
+    loop {
+        let Some(child) = children.next() else {
+            return Ok(None);
+        };
+        if children.peek().is_none() {
+            if child.kind() != ")" {
+                return Ok(None);
+            }
+            break;
+        }
+        if child.kind() == "," {
+            push(&mut groups, std::mem::take(&mut group), &mut admission)?;
+        } else {
+            push(&mut group, child, &mut admission)?;
+        }
+    }
+    if !group.is_empty() {
+        push(&mut groups, group, &mut admission)?;
+    }
+    Ok(Some(groups))
+}
 
-    let mut groups = inner
-        .split(|child| child.kind() == ",")
-        .map(<[Node]>::to_vec)
-        .collect::<Vec<_>>();
-    if groups.last().is_some_and(|group| group.is_empty()) {
-        groups.pop();
+#[cfg(test)]
+#[test]
+fn attribute_argument_group_admission_refuses_and_unwinds() {
+    use brokk_bifrost_core::analyzer::structural::admission::{
+        AdmissionFrame, StructuralAdmission,
+    };
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct Owner {
+        live: usize,
+        limit: usize,
     }
-    Some(groups)
+    impl StructuralAdmission for Owner {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.limit.saturating_sub(self.live) {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.limit,
+                });
+            }
+            self.live += bytes;
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+    let source = "#[cfg_attr(all(unix, not(windows)), inline, allow(dead_code))] fn f() {}";
+    let tree = crate::test_helpers::parse_rust(source);
+    let mut attribute = None;
+    brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(tree.root_node(), true, |node| {
+        if node.kind() == "attribute_item" {
+            attribute = Some(node);
+        }
+        brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+    });
+    let attribute = attribute.unwrap();
+    let arguments = attribute
+        .named_child(0)
+        .unwrap()
+        .child_by_field_name("arguments")
+        .unwrap();
+    let mut owner = Owner { live: 0, limit: 0 };
+    {
+        let mut frame = AdmissionFrame::new(&mut owner);
+        assert!(
+            rust_attribute_argument_groups_with_admission(arguments, Some(&mut frame)).is_err()
+        );
+    }
+    assert_eq!(owner.live, 0);
+    owner.limit = usize::MAX;
+    {
+        let mut frame = AdmissionFrame::new(&mut owner);
+        let groups = rust_attribute_argument_groups_with_admission(arguments, Some(&mut frame))
+            .unwrap()
+            .unwrap();
+        assert_eq!(groups.len(), 3);
+    }
+    assert_eq!(owner.live, 0);
 }
 
 /// Parse a `cfg_attr` token tree's comma-separated inner attribute groups.
 /// The predicate is structurally checked but left unevaluated; expansion is
 /// modeled conservatively for every possible configuration.
-fn rust_cfg_attr_inner_attributes<'tree>(
+#[doc(hidden)]
+pub fn rust_cfg_attr_inner_attributes<'tree>(
     arguments: Node<'tree>,
     source: &str,
 ) -> Option<Vec<RustEffectiveItemAttribute<'tree>>> {
-    let groups = rust_attribute_argument_groups(arguments)?;
+    rust_cfg_attr_inner_attributes_with_admission(arguments, source, None)
+        .expect("unbounded cfg_attr expansion")
+}
+
+fn rust_cfg_attr_inner_attributes_with_admission<'tree>(
+    arguments: Node<'tree>,
+    source: &str,
+    mut admission: Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
+) -> Result<
+    Option<Vec<RustEffectiveItemAttribute<'tree>>>,
+    brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+> {
+    let groups = if let Some(owner) = &mut admission {
+        rust_attribute_argument_groups_with_admission(arguments, Some(&mut **owner))?
+    } else {
+        rust_attribute_argument_groups_with_admission(arguments, None)?
+    };
+    let Some(groups) = groups else {
+        return Ok(None);
+    };
     if groups.len() < 2 || groups.iter().any(|group| group.is_empty()) {
-        return None;
+        return Ok(None);
     }
-
-    crate::lexical_scope::rust_cfg_predicate_condition(&groups[0], source)?;
-
-    groups
-        .into_iter()
-        .skip(1)
-        .map(|group| {
-            let first = group.first()?;
-            if first.kind() != "identifier" {
-                return None;
-            }
-            let mut path = vec![*first];
-            let mut index = 1;
-            while group.get(index).is_some_and(|child| child.kind() == "::") {
-                let segment = group.get(index + 1)?;
-                if segment.kind() != "identifier" {
-                    return None;
-                }
-                path.push(*segment);
-                index += 2;
-            }
-
-            let remaining = &group[index..];
-            let (arguments, has_value) = match remaining {
-                [] => (None, false),
-                [arguments] if arguments.kind() == "token_tree" => (Some(*arguments), false),
-                [equals, value @ ..] if equals.kind() == "=" && !value.is_empty() => (None, true),
-                _ => return None,
+    let condition = if let Some(owner) = &mut admission {
+        crate::lexical_scope::rust_cfg_predicate_condition_with_admission(
+            &groups[0],
+            source,
+            Some(&mut **owner),
+        )?
+    } else {
+        crate::lexical_scope::rust_cfg_predicate_condition_with_admission(&groups[0], source, None)?
+    };
+    if condition.is_none() {
+        return Ok(None);
+    }
+    drop(condition);
+    let mut result = Vec::new();
+    for group in groups.into_iter().skip(1) {
+        let Some(first) = group.first() else {
+            return Ok(None);
+        };
+        if first.kind() != "identifier" {
+            return Ok(None);
+        }
+        let mut path = Vec::new();
+        attribute_push(&mut path, *first, &mut admission)?;
+        let mut index = 1;
+        while group.get(index).is_some_and(|child| child.kind() == "::") {
+            let Some(segment) = group.get(index + 1) else {
+                return Ok(None);
             };
-            Some(RustEffectiveItemAttribute {
+            if segment.kind() != "identifier" {
+                return Ok(None);
+            }
+            attribute_push(&mut path, *segment, &mut admission)?;
+            index += 2;
+        }
+
+        let remaining = &group[index..];
+        let (arguments, has_value) = match remaining {
+            [] => (None, false),
+            [arguments] if arguments.kind() == "token_tree" => (Some(*arguments), false),
+            [equals, value @ ..] if equals.kind() == "=" && !value.is_empty() => (None, true),
+            _ => return Ok(None),
+        };
+        attribute_push(
+            &mut result,
+            RustEffectiveItemAttribute {
                 path,
                 arguments,
                 has_value,
                 from_cfg_attr: true,
-            })
-        })
-        .collect()
+            },
+            &mut admission,
+        )?;
+    }
+    Ok(Some(result))
 }
 
 /// Classify built-in attributes and registered derive helper attributes.
@@ -12784,6 +15285,7 @@ fn rust_cfg_attr_inner_attributes<'tree>(
 fn rust_item_attribute_boundary(node: Node<'_>, source: &str) -> RustItemAttributeBoundary {
     let mut boundary = RustItemAttributeBoundary::SourcePreserving;
     let mut conditional_helpers = Vec::new();
+    let mut startup_attributes = 0usize;
     let Some(attributes) = rust_item_effective_attributes(node, source) else {
         return RustItemAttributeBoundary::Transforming;
     };
@@ -12801,12 +15303,27 @@ fn rust_item_attribute_boundary(node: Node<'_>, source: &str) -> RustItemAttribu
             continue;
         }
         if rust_ctor_dtor_attribute_path(path, source) {
-            // The ctor/dtor crates arrange startup and shutdown calls around
-            // the attributed function. When their expansion is unavailable,
-            // the authored function remains the source callable for
-            // reachability queries; the decorator fact supplies the startup
-            // edge. Do not turn this known source-preserving contract into an
-            // unknown attribute-macro boundary.
+            // The spelling `ctor`/`dtor` does not say which macro this is: a
+            // Cargo `package =` rename, an `extern crate other as ctor`, an
+            // import or a local `ctor` module can all put another attribute
+            // macro under the name, and that macro may replace the item or
+            // emit declarations (#15814). So the spelling never preserves the
+            // item. A plain function with one argument-free startup attribute
+            // is a `StartupMacro`, whose surface the crate route may close
+            // once it proves the macro; every other shape is as unknown as any
+            // other attribute macro.
+            startup_attributes += 1;
+            if attribute.from_cfg_attr
+                || attribute.arguments.is_some()
+                || attribute.has_value
+                // Segment extraction drops a leading `::`, so read it from
+                // the path nodes themselves.
+                || path
+                    .last()
+                    .is_none_or(|last| crate::graph_support::rust_path_is_leading_absolute(*last))
+            {
+                return RustItemAttributeBoundary::Transforming;
+            }
             continue;
         }
         if path.len() != 1 || path[0].kind() != "identifier" {
@@ -12855,7 +15372,8 @@ fn rust_item_attribute_boundary(node: Node<'_>, source: &str) -> RustItemAttribu
             // exported nothing at all and `rocket_codegen::routes` was a name
             // no crate row carried. Test-harness controls (`ignore`,
             // `should_panic`) are inert too: they do not replace the body.
-            name if RUST_INERT_BUILTIN_ATTRIBUTES.contains(&name) => {}
+            name if crate::item_free::rust_builtin_attribute_effects(name)
+                .is_some_and(|effects| !effects.rewrites_tokens) => {}
             _ => {
                 if has_nonempty_derive && !rust_item_scope_binds(node, source, name) {
                     conditional_helpers.push(name.to_owned());
@@ -12866,6 +15384,19 @@ fn rust_item_attribute_boundary(node: Node<'_>, source: &str) -> RustItemAttribu
             }
         }
     }
+    if startup_attributes > 0 {
+        // Any other attribute that is not inert, even an additive one such as a
+        // stray `derive`, leaves the item as unknown as any attribute macro.
+        return if startup_attributes == 1
+            && conditional_helpers.is_empty()
+            && boundary == RustItemAttributeBoundary::SourcePreserving
+            && rust_item_is_plain_startup_function(node)
+        {
+            RustItemAttributeBoundary::StartupMacro
+        } else {
+            RustItemAttributeBoundary::Transforming
+        };
+    }
     if !conditional_helpers.is_empty() {
         conditional_helpers.sort_unstable();
         conditional_helpers.dedup();
@@ -12873,6 +15404,62 @@ fn rust_item_attribute_boundary(node: Node<'_>, source: &str) -> RustItemAttribu
     } else {
         boundary
     }
+}
+
+/// Whether the item has the one shape for which `ctor` 0.2.x provably keeps
+/// the authored function: `fn name() { .. }` or `unsafe fn name() { .. }`
+/// directly in a source file or a `mod` body, with inherited visibility.
+///
+/// The macro drops `async`, generics, parameters and the return type from the
+/// function it re-emits and validates only visibility, parameters and return
+/// type, so those shapes can compile with a changed function. The engine reads
+/// the `async` qualifier, so every one of them is outside this shape.
+fn rust_item_is_plain_startup_function(node: Node<'_>) -> bool {
+    if node.kind() != "function_item"
+        || node.child_by_field_name("type_parameters").is_some()
+        || node.child_by_field_name("return_type").is_some()
+        || node.child_by_field_name("body").is_none()
+    {
+        return false;
+    }
+    let Some(parameters) = node.child_by_field_name("parameters") else {
+        return false;
+    };
+    if parameters
+        .named_children(&mut parameters.walk())
+        .any(|child| !child.is_extra())
+    {
+        return false;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "visibility_modifier" | "where_clause" => return false,
+            "function_modifiers" => {
+                let mut modifiers = child.walk();
+                if child
+                    .children(&mut modifiers)
+                    .any(|modifier| !modifier.is_extra() && modifier.kind() != "unsafe")
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    crate::syntax::parent_outside_attributes(node).is_some_and(|parent| match parent.kind() {
+        "source_file" => true,
+        "declaration_list" => parent
+            .parent()
+            .is_some_and(|owner| owner.kind() == "mod_item"),
+        _ => false,
+    })
+}
+
+/// Whether this function is a `StartupMacro` item: its generated surface
+/// stays open on the declaration site.
+pub(crate) fn rust_item_is_startup_macro(node: Node<'_>, source: &str) -> bool {
+    rust_item_attribute_boundary(node, source) == RustItemAttributeBoundary::StartupMacro
 }
 
 /// Whether one source `attribute_item` or `inner_attribute_item` may expand to
@@ -12888,9 +15475,15 @@ pub fn rust_attribute_item_can_expand(attribute_item: Node<'_>, source: &str) ->
     else {
         return true;
     };
-    attributes
-        .iter()
-        .any(|attribute| !rust_effective_attribute_is_inert(attribute, source))
+    attributes.iter().any(|attribute| {
+        !rust_effective_attribute_is_inert(attribute, source)
+            // A conditional export expands to no code but changes which module
+            // scope can reach the definition. A plain `#[macro_export]` stays
+            // inert: `macro_exported` already records it.
+            || (attribute.from_cfg_attr
+                && matches!(attribute.path.as_slice(), [path]
+                    if crate::syntax::rust_attribute_path_is(*path, source, "macro_export")))
+    })
 }
 
 /// Whether one effective attribute provably expands to no code.
@@ -12899,7 +15492,8 @@ pub fn rust_attribute_item_can_expand(attribute_item: Node<'_>, source: &str) ->
 /// the inert `unsafe(...)` codegen wrapper are safe. Everything else,
 /// including `derive`, `macro_use`, the prelude attribute macros, scoped paths
 /// and unknown names, may expand to code.
-pub(crate) fn rust_effective_attribute_is_inert(
+#[doc(hidden)]
+pub fn rust_effective_attribute_is_inert(
     attribute: &RustEffectiveItemAttribute<'_>,
     source: &str,
 ) -> bool {
@@ -12912,10 +15506,9 @@ pub(crate) fn rust_effective_attribute_is_inert(
     }
     let name = strip_raw_identifier_prefix(rust_node_text(path[0], source).trim());
     match name {
-        "cfg" => true,
         "unsafe" => rust_unsafe_attribute_is_inert(attribute.arguments, source),
-        name if RUST_INERT_BUILTIN_ATTRIBUTES.contains(&name) => true,
-        _ => false,
+        name => crate::item_free::rust_builtin_attribute_effects(name)
+            .is_some_and(|effects| !effects.rewrites_tokens),
     }
 }
 
@@ -13055,11 +15648,16 @@ fn rust_item_scope_binds(node: Node<'_>, source: &str, name: &str) -> bool {
 /// The syntactic paths listed in this item's effective `derive(..)` attributes,
 /// including attributes expanded from `cfg_attr`.
 #[derive(Default)]
-struct RustItemDeriveFacts<'tree> {
-    paths: Vec<Vec<Node<'tree>>>,
+#[doc(hidden)]
+pub struct RustItemDeriveFacts<'tree> {
+    pub paths: Vec<Vec<Node<'tree>>>,
 }
 
-fn rust_item_derive_facts<'tree>(node: Node<'tree>, source: &str) -> RustItemDeriveFacts<'tree> {
+#[doc(hidden)]
+pub fn rust_item_derive_facts<'tree>(
+    node: Node<'tree>,
+    source: &str,
+) -> RustItemDeriveFacts<'tree> {
     let mut facts = RustItemDeriveFacts::default();
     let Some(attributes) = rust_item_effective_attributes(node, source) else {
         return facts;
@@ -13257,6 +15855,11 @@ fn rust_scope_is_in_module(
     }
 }
 
+// A named grammar node can still represent Rust's inferred-type placeholder.
+fn rust_type_identifier_is_inferred(node: Node<'_>, source: &str) -> bool {
+    node.kind() == "type_identifier" && rust_node_text(node, source) == "_"
+}
+
 fn validate_rust_resolution_facts(facts: &FileResolutionFacts) {
     assert!(!facts.scopes.is_empty());
     for (index, name) in facts.names.iter().enumerate() {
@@ -13434,6 +16037,8 @@ mod tests {
     use brokk_bifrost_core::analyzer::resolution_facts::ResolutionDeclaredTypeRelationKind;
     use std::collections::BTreeSet;
 
+    use super::extract_rust_resolution_output;
+
     use brokk_bifrost_core::analyzer::resolution_facts::{
         BindingProjectionKind, DeclarationTypeRole, FileResolutionFacts, IntrinsicTypeKind,
         ResolutionBinderKind, ResolutionCallableReceiverForm, ResolutionGapKind,
@@ -13446,7 +16051,10 @@ mod tests {
     use brokk_bifrost_core::analyzer::structural::resolution::HoistingClass;
     use tree_sitter::{Node, Parser};
 
-    use super::extract_rust_resolution_facts;
+    use super::{
+        RustItemAttributeBoundary, extract_rust_resolution_facts, rust_item_attribute_boundary,
+    };
+    use crate::declarations::rust_node_text;
 
     #[test]
     fn grammar_attribute_expansion_boundaries() {
@@ -13531,11 +16139,11 @@ enum Mode {
 fn run(item: Item, mode: Mode) {
     let (same | same) = item;
     let _ = same;
-    let (Mode::Structured { value: mixed } | Mode::Tuple(mixed)) = mode else {
+    let (Mode::Structured { value: mixed } | Mode::Tuple(.., mixed)) = mode else {
         return;
     };
     let _ = mixed;
-    let (Mode::Structured { value: multi } | Mode::Tuple(multi) | Mode::OtherTuple(multi)) = mode else {
+    let (Mode::Structured { value: multi } | Mode::Tuple(.., multi) | Mode::OtherTuple(.., multi)) = mode else {
         return;
     };
     let _ = multi;
@@ -13734,14 +16342,19 @@ fn run(input: (Item, Item), optional: Option<Item>, pairs: Vec<(Item, Item)>, na
                 .collect::<Vec<_>>();
             assert_eq!(producers.len(), 1, "one assignment producer for {name}");
             assert_eq!(producers[0].kind, ResolutionTypeTransferKind::Assignment);
-            if name == "field" {
-                // A struct pattern projects its binder from the field's
-                // declared value, so no unknown input is retained for it.
+            if matches!(
+                name,
+                "field" | "arm" | "conditional" | "repeated" | "chained" | "chained_second"
+            ) {
+                // Struct and tuple-struct patterns project their binders from
+                // the field's declared value, so no unknown input is retained.
                 let input = facts.type_slots[producers[0].input.index()];
-                assert_eq!(
-                    facts.sites[input.site.index()].kind,
+                let expected_kind = if name == "field" {
                     ResolutionSiteKind::MemberReference
-                );
+                } else {
+                    ResolutionSiteKind::SyntheticReference
+                };
+                assert_eq!(facts.sites[input.site.index()].kind, expected_kind);
                 assert!(facts.gaps.iter().all(|gap| gap.site != input.site));
                 assert_eq!(
                     facts
@@ -14588,6 +17201,103 @@ fn run(state: ParseState) { let _ = matches!(state, Start { .. }); }
                     && row.namespace == ResolutionNamespace::Type
                     && facts.names[row.name.index()].spelling == "Item"),
             "{facts:#?}"
+        );
+    }
+
+    #[test]
+    fn prelude_roots_record_hoisted_globs_and_item_macros_without_crossing_modules() {
+        let source = r#"
+mod a {
+    fn with_glob() { Vec::new(); use unknown::*; }
+    fn clean() { Vec::new(); }
+}
+mod b { fn with_macro() { item_macro!(); Vec::new(); } }
+mod c {
+    use unknown::*;
+    fn with_module_glob() { Vec::new(); }
+    mod child { fn clean_child() { Vec::new(); } }
+}
+"#;
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let facts = extract_rust_resolution_facts(tree.root_node(), source);
+        let mut roots = facts
+            .rust_root_lexical_shadows
+            .iter()
+            .filter_map(|fact| {
+                let identifier = facts
+                    .identifiers
+                    .iter()
+                    .find(|id| id.site == fact.reference)?;
+                (facts.names[identifier.name.index()].spelling == "Vec").then_some((
+                    facts.sites[fact.reference.index()].start_byte,
+                    fact.lexically_shadowable,
+                ))
+            })
+            .collect::<Vec<_>>();
+        roots.sort_unstable();
+        assert_eq!(
+            roots
+                .into_iter()
+                .map(|(_, shadow)| shadow)
+                .collect::<Vec<_>>(),
+            [true, false, true, true, false]
+        );
+    }
+
+    #[test]
+    fn prelude_roots_record_same_name_items_and_named_imports() {
+        let source = "mod a { struct Vec; fn f() { Vec::new(); } } mod b { use foreign::Vec; fn f() { Vec::new(); } }";
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let facts = extract_rust_resolution_facts(tree.root_node(), source);
+        let roots = facts
+            .rust_root_lexical_shadows
+            .iter()
+            .filter(|fact| {
+                facts.identifiers.iter().any(|id| {
+                    id.site == fact.reference
+                        && facts.names[id.name.index()].spelling == "Vec"
+                        && facts.sites[id.site.index()].kind == ResolutionSiteKind::TypeReference
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(roots.len(), 2);
+        assert!(roots.iter().all(|fact| fact.lexically_shadowable));
+    }
+
+    #[test]
+    fn qualified_roots_detect_standard_crate_aliases_and_modules() {
+        let source = "mod a { mod std {} fn f() { std::Thing::new(); } } mod b { use foo as std; fn f() { std::Thing::new(); } } mod c { extern crate foo as std; fn f() { std::Thing::new(); } }";
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let facts = extract_rust_resolution_facts(tree.root_node(), source);
+        let heads = facts
+            .root_reference_segments
+            .iter()
+            .filter(|segment| {
+                segment.position == 0 && facts.names[segment.name.index()].spelling == "std"
+            })
+            .map(|segment| segment.reference)
+            .collect::<std::collections::HashSet<_>>();
+        let roots = facts
+            .rust_root_lexical_shadows
+            .iter()
+            .filter(|fact| heads.contains(&fact.reference))
+            .collect::<Vec<_>>();
+        assert!(roots.len() >= 3, "{facts:#?}");
+        assert!(
+            roots.iter().all(|fact| fact.lexically_shadowable),
+            "{roots:?}"
         );
     }
 
@@ -16834,10 +19544,6 @@ impl<T> OptionalWriter<T> { fn some(value: T) -> Self { EitherWriter::A(value) }
             "#[unsafe(no_mangle)]",
             "#[unsafe(export_name = \"fixture_export\")]",
             "#[unsafe(link_section = \"fixture_section\")]",
-            "#[ctor]",
-            "#[ctor::ctor]",
-            "#[dtor]",
-            "#[dtor::dtor]",
         ] {
             let source = r#"
 fn target() {}
@@ -16881,6 +19587,161 @@ fn verifies_target() {
                     && identifier.namespace == ResolutionNamespace::Value
                     && facts.names[identifier.name.index()].spelling == "target"
             }));
+        }
+    }
+
+    fn startup_boundary_of(source: &str) -> RustItemAttributeBoundary {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .expect("set Rust grammar");
+        let tree = parser.parse(source, None).expect("parse startup fixture");
+        assert!(
+            !tree.root_node().has_error(),
+            "{source}: {}",
+            tree.root_node().to_sexp()
+        );
+        let mut pending = vec![tree.root_node()];
+        let mut found = None;
+        while let Some(node) = pending.pop() {
+            if crate::declarations::rust_node_can_carry_item_attributes(node.kind())
+                && node
+                    .child_by_field_name("name")
+                    .is_some_and(|name| rust_node_text(name, source) == "f")
+            {
+                assert!(found.is_none(), "{source}: more than one item named f");
+                found = Some(rust_item_attribute_boundary(node, source));
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.named_children(&mut cursor));
+        }
+        found.unwrap_or_else(|| panic!("{source}: no item named f"))
+    }
+
+    #[test]
+    fn startup_macro_opens_its_surface_on_the_declaration_site() {
+        let facts_of = |source: &str| {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_rust::LANGUAGE.into())
+                .expect("set Rust grammar");
+            let tree = parser.parse(source, None).expect("parse startup fixture");
+            extract_rust_resolution_facts(tree.root_node(), source)
+        };
+        // An eligible function keeps the gap on its declaration, which is the
+        // site a crate-route proof can close later, and no item-span gap.
+        let source = "fn target() {}\n#[ctor::ctor]\nfn startup() { target(); }\n";
+        let facts = facts_of(source);
+        let mut inventory = gap_inventory(&facts, source);
+        inventory.sort_by_key(|(spelling, _)| *spelling);
+        assert_eq!(
+            inventory,
+            vec![
+                ("startup", ResolutionGapKind::GeneratedItemSurface),
+                ("target", ResolutionGapKind::UnsupportedCallApplicability),
+            ]
+        );
+        // The authored body is walked in full: no reference goes unenumerated.
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "{:?}",
+            facts.reference_enumeration_gaps
+        );
+        // The attribute head is still a macro-namespace reference, as for any
+        // other attribute macro: nothing about the spelling is trusted.
+        assert!(
+            facts.identifiers.iter().any(|identifier| {
+                identifier.role == ResolutionIdentifierRole::Reference
+                    && identifier.namespace == ResolutionNamespace::Macro
+                    && facts.names[identifier.name.index()].spelling == "ctor"
+            }),
+            "{:?}",
+            facts.identifiers
+        );
+        // Any other shape is as open as an unknown attribute macro: the gap
+        // sits on an item-span site.
+        let source = "#[ctor::ctor]\nfn startup<T>() {}\n";
+        let facts = facts_of(source);
+        let inventory = gap_inventory(&facts, source);
+        assert!(
+            inventory.contains(&(
+                "fn startup<T>() {}",
+                ResolutionGapKind::GeneratedItemSurface
+            )),
+            "{inventory:?}"
+        );
+    }
+
+    #[test]
+    fn startup_macro_boundary_is_only_the_plain_function_shape() {
+        for source in [
+            "#[ctor] fn f() {}",
+            "#[ctor::ctor] fn f() {}",
+            "#[dtor] fn f() {}",
+            "#[dtor::dtor] fn f() {}",
+            "#[ctor] unsafe fn f() {}",
+            "#[ctor] #[allow(dead_code)] #[inline] fn f() {}",
+            "#[doc = \"x\"] #[rustfmt::skip] #[ctor] fn f() {}",
+            "mod m { #[ctor::ctor] fn f() {} }",
+            "mod m { mod n { #[dtor] unsafe fn f() { g(); } } }",
+        ] {
+            assert_eq!(
+                startup_boundary_of(source),
+                RustItemAttributeBoundary::StartupMacro,
+                "{source}"
+            );
+        }
+        for source in [
+            // The macro drops or rewrites these parts of the function it
+            // re-emits, so the authored function is not what compiles.
+            "#[ctor] async fn f() {}",
+            "#[ctor] const fn f() {}",
+            "#[ctor] pub fn f() {}",
+            "#[ctor] pub(crate) fn f() {}",
+            "#[ctor] fn f<T>() {}",
+            "#[ctor] fn f<'a>() {}",
+            "#[ctor] fn f() where u8: Copy {}",
+            "#[ctor] fn f(x: u8) {}",
+            "#[ctor] fn f() -> u8 { 0 }",
+            "#[ctor] extern \"C\" fn f() {}",
+            "#[ctor] unsafe extern \"C\" fn f() {}",
+            "#[ctor] async unsafe fn f() {}",
+            // Another attribute that is not inert, or a second startup one.
+            "#[ctor] #[other::attr] fn f() {}",
+            "#[other::attr] #[ctor] fn f() {}",
+            "#[ctor] #[unknown] fn f() {}",
+            "#[ctor] #[ctor] fn f() {}",
+            "#[ctor] #[dtor] fn f() {}",
+            "#[ctor::ctor] #[ctor] fn f() {}",
+            "#[dtor::dtor] #[ctor::ctor] fn f() {}",
+            // A leading `::`, arguments, a value, and `cfg_attr`.
+            "#[::ctor::ctor] fn f() {}",
+            "#[::ctor] fn f() {}",
+            "#[::dtor::dtor] fn f() {}",
+            "#[ctor(unsafe)] fn f() {}",
+            "#[ctor()] fn f() {}",
+            "#[ctor::ctor(anonymous)] fn f() {}",
+            "#[ctor = \"x\"] fn f() {}",
+            "#[cfg_attr(unix, ctor)] fn f() {}",
+            "#[cfg_attr(unix, ctor::ctor)] fn f() {}",
+            // Items other than a module-level function.
+            "#[ctor] static f: u8 = 0;",
+            "#[ctor] struct f;",
+            "struct S; impl S { #[ctor] fn f() {} }",
+            "trait T { #[ctor] fn f() {} }",
+            "fn outer() { #[ctor] fn f() {} }",
+            "mod m { fn outer() { #[ctor] fn f() {} } }",
+            // Spellings the recognizer does not accept stay unknown attributes.
+            "#[ctor::dtor] fn f() {}",
+            "#[dtor::ctor] fn f() {}",
+            "#[other::ctor] fn f() {}",
+            "#[a::ctor::ctor] fn f() {}",
+        ] {
+            assert_eq!(
+                startup_boundary_of(source),
+                RustItemAttributeBoundary::Transforming,
+                "{source}"
+            );
         }
     }
 
@@ -17565,21 +20426,18 @@ fn caller(value: Item) {}
             .collect::<Vec<_>>();
         assert_eq!(cfg_args.len(), 3);
         for cfg_arg in cfg_args {
-            let cfg_transfer = cfg_facts
-                .type_transfers
-                .iter()
-                .find(|transfer| transfer.output == cfg_arg.value)
-                .expect("cfg argument keeps explicit producer");
-            let cfg_input = cfg_facts.type_slots[cfg_transfer.input.index()];
-            assert_eq!(
-                cfg_facts.sites[cfg_input.site.index()].kind,
-                ResolutionSiteKind::UnsupportedExpression,
-                "match argument with #[cfg] arm (direct or beneath unwrap) must stay gap-fed: {}",
+            let call = cfg_facts.sites[cfg_arg.call.index()];
+            assert!(
+                cfg_facts.gaps.iter().any(|gap| {
+                    let site = cfg_facts.sites[gap.site.index()];
+                    gap.kind == ResolutionGapKind::UnsupportedExpression
+                        && site.start_byte >= call.start_byte
+                        && site.end_byte <= call.end_byte
+                        && source_text(&cfg_facts, cfg_source, gap.site).contains("=> b")
+                }),
+                "cfg-gated arm must remain gap-fed: {}",
                 source_text(&cfg_facts, cfg_source, cfg_arg.call)
             );
-            assert!(cfg_facts.gaps.iter().any(|gap| {
-                gap.site == cfg_input.site && gap.kind == ResolutionGapKind::UnsupportedExpression
-            }));
         }
     }
 
@@ -18176,6 +21034,699 @@ fn caller() -> usize { N }
     }
 
     #[test]
+    fn tuple_struct_pattern_projects_positional_fields_with_synthetic_references() {
+        let source = concat!(
+            "pub struct First;\n",
+            "pub struct Second;\n",
+            "pub struct Third;\n",
+            "pub struct Pair(pub First, pub Second);\n",
+            "pub struct Triple(pub First, pub Second, pub Third);\n",
+            "pub fn param_only(Pair(param_a, param_b): Pair) { let _ = (param_a, param_b); }\n",
+            "pub fn caller(pair: Pair, triple: Triple) {\n",
+            "    let Pair(a, b) = pair;\n",
+            "    let Pair(_, skipped_first) = pair;\n",
+            "    match pair {\n",
+            "        #[allow(unused)]\n",
+            "        Pair(arm_a, arm_b) => { let _ = (arm_a, arm_b); }\n",
+            "    }\n",
+            "    let Triple(head, .., tail) = triple;\n",
+            "    let Triple(t0, t1, ..) = triple;\n",
+            "    let _ = (a, b, skipped_first, head, tail, t0, t1);\n",
+            "}\n",
+        );
+        let tree = parse_rust_tree_for_test(source).expect("fixture parses");
+        assert!(!tree.root_node().has_error());
+        let facts = extract_rust_resolution_facts(tree.root_node(), source);
+
+        let mut synthetic = facts
+            .identifiers
+            .iter()
+            .filter(|identifier| {
+                identifier.role == ResolutionIdentifierRole::Reference
+                    && facts.sites[identifier.site.index()].kind
+                        == ResolutionSiteKind::SyntheticReference
+            })
+            .map(|identifier| {
+                (
+                    source_text(&facts, source, identifier.site),
+                    facts.names[identifier.name.index()].spelling.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        synthetic.sort_unstable();
+        assert_eq!(
+            synthetic,
+            [
+                ("a", "0"),
+                ("arm_a", "0"),
+                ("arm_b", "1"),
+                ("b", "1"),
+                ("head", "0"),
+                ("skipped_first", "1"),
+                ("t0", "0"),
+                ("t1", "1"),
+            ]
+        );
+        // `param_only` is outside `lower_pattern_binder_values` and must not emit unused synthetic refs.
+        assert!(
+            !synthetic
+                .iter()
+                .any(|(text, _)| *text == "param_a" || *text == "param_b")
+        );
+        // `tail` (after `..`) must fail closed.
+        assert!(!synthetic.iter().any(|(text, _)| *text == "tail"));
+
+        // Invalid syntax inside a tuple struct pattern (rustc rejects attributes on positional subpatterns)
+        // produces a parse error and must fail closed with zero synthetic projections.
+        let recovered = "pub struct Pair(pub u8, pub u16); pub fn f(p: Pair) { let Pair(#[allow(unused)] a, b) = p; let _ = (a, b); }\n";
+        let recovered_tree = parse_rust_tree_for_test(recovered).expect("recovered parses");
+        assert!(recovered_tree.root_node().has_error());
+        let recovered_facts = extract_rust_resolution_facts(recovered_tree.root_node(), recovered);
+        assert!(
+            recovered_facts.identifiers.iter().all(|identifier| {
+                recovered_facts.sites[identifier.site.index()].kind
+                    != ResolutionSiteKind::SyntheticReference
+            }),
+            "parse-errored tuple_struct_pattern must emit zero synthetic positional projections"
+        );
+
+        // Conditional positional fields (`#[cfg(...)]`):
+        // - Provably enabled (`#[cfg(all())]`) preserves its index and later fields.
+        // - Provably disabled (`#[cfg(any())]`) is skipped so active fields keep
+        //   their true runtime indices (`Second` becomes field `0`).
+        // - Uncertain (`#[cfg(feature = "extra")]`, `#[cfg_attr(..., cfg(...))]`)
+        //   stops publishing positional declarations and records
+        //   `UnsupportedScopeOrBinder` instead of guessing indices.
+        let cfg_source = concat!(
+            "pub struct First;\n",
+            "pub struct Second;\n",
+            "pub struct AlwaysPair(#[cfg(all())] pub First, pub Second);\n",
+            "pub struct DisabledPair(#[cfg(any())] pub First, pub Second);\n",
+            "pub struct FeaturePair(#[cfg(feature = \"extra\")] pub First, pub Second);\n",
+            "pub struct PrefixFeaturePair(pub First, #[cfg(feature = \"extra\")] pub Second, pub First);\n",
+            "pub struct CfgAttrPair(#[cfg_attr(feature = \"extra\", cfg(any()))] pub First, pub Second);\n",
+        );
+        let cfg_tree = parse_rust_tree_for_test(cfg_source).expect("cfg fixture parses");
+        assert!(!cfg_tree.root_node().has_error());
+        let cfg_facts = extract_rust_resolution_facts(cfg_tree.root_node(), cfg_source);
+        let positional_decls = |line_prefix: &str| {
+            let line_start = cfg_source.find(line_prefix).expect("struct line");
+            let line_end = cfg_source[line_start..]
+                .find('\n')
+                .map_or(cfg_source.len(), |offset| line_start + offset);
+            cfg_facts
+                .identifiers
+                .iter()
+                .filter(|ident| {
+                    ident.role == ResolutionIdentifierRole::Declaration
+                        && ident.namespace == ResolutionNamespace::Value
+                        && cfg_facts.sites[ident.site.index()].start_byte >= line_start
+                        && cfg_facts.sites[ident.site.index()].end_byte <= line_end
+                        && cfg_facts.names[ident.name.index()]
+                            .spelling
+                            .chars()
+                            .all(|ch| ch.is_ascii_digit())
+                })
+                .map(|ident| {
+                    let site = &cfg_facts.sites[ident.site.index()];
+                    (
+                        cfg_facts.names[ident.name.index()].spelling.as_str(),
+                        &cfg_source[line_start..site.start_byte],
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let always_decls = positional_decls("pub struct AlwaysPair");
+        assert_eq!(
+            always_decls
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>(),
+            ["0", "1"],
+            "AlwaysPair(#[cfg(all())] First, Second) must preserve both positional fields"
+        );
+        let disabled_decls = positional_decls("pub struct DisabledPair");
+        assert_eq!(
+            disabled_decls
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>(),
+            ["0"],
+            "DisabledPair(#[cfg(any())] First, Second) must skip the provably disabled field"
+        );
+        assert!(
+            disabled_decls[0].1.ends_with("pub Second"),
+            "DisabledPair field 0 must anchor on Second, not disabled First: {:?}",
+            disabled_decls[0]
+        );
+        assert!(
+            positional_decls("pub struct FeaturePair").is_empty(),
+            "FeaturePair must publish no shifted positional field declarations"
+        );
+        assert_eq!(
+            positional_decls("pub struct PrefixFeaturePair")
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>(),
+            ["0"],
+            "PrefixFeaturePair may publish only fields strictly preceding the uncertain #[cfg] field"
+        );
+        assert!(
+            positional_decls("pub struct CfgAttrPair").is_empty(),
+            "CfgAttrPair must publish no shifted positional field declarations"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16578: synthetic iteration sites shifted every later authored site ordinal in a file that used a for loop or a tuple adapter closure"
+    )]
+    fn synthetic_iteration_sites_never_move_an_authored_site_ordinal() {
+        // Every synthetic site an iteration row needs - the element and join
+        // slots, the runtime-value graph's joins, binary operations, logical
+        // reductions, borrow adjustments and unknown-input gaps - is appended
+        // after the whole walk. Every authored site therefore keeps the exact
+        // ordinal it had before the iteration rows existed.
+        let synthetic_kinds = [
+            ResolutionSiteKind::Call,
+            ResolutionSiteKind::UnaryExpression,
+            ResolutionSiteKind::ConditionalExpression,
+            ResolutionSiteKind::BinaryExpression,
+            ResolutionSiteKind::UnsupportedExpression,
+        ];
+        let cases = [
+            (
+                "fn caller(values: Vec<i32>) { let before = 1; for value in values { let inside = value; } let after = before + 1; }",
+                "let after",
+            ),
+            (
+                "fn caller(first: Option<i32>, second: Option<i32>) { let before = 1; for value in [&first, &second].into_iter().flatten() { let inside = value; } let after = before + 1; }",
+                "let after",
+            ),
+            (
+                "struct Caller; impl Caller { fn total(&self) -> usize { let before = 1; let mapped = self.iter().map(|(key, value)| key + value).count(); let after = before + mapped; after } }",
+                "let after",
+            ),
+        ];
+        for (source, later) in cases {
+            let tree = parse_rust_tree_for_test(source).expect("fixture parses");
+            assert!(!tree.root_node().has_error(), "{source}");
+            let output = extract_rust_resolution_output(tree.root_node(), source);
+            let facts = &output.facts;
+            let deferred_start = output.deferred_iteration_site_start;
+            assert!(
+                facts.sites.len() > deferred_start,
+                "the construct reserves at least one synthetic site: {source}"
+            );
+            // The synthetic block is a suffix: every entry has a span inside
+            // the iteration construct or its iterable operand.
+            let later_byte = source.find(later).expect("later statement");
+            let synthetic = &facts.sites[deferred_start..];
+            assert!(
+                synthetic.iter().all(|site| site.start_byte < later_byte),
+                "a synthetic site points past the walk: {:?}",
+                synthetic
+                    .iter()
+                    .map(|site| (site.kind, site.start_byte))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                synthetic
+                    .iter()
+                    .all(|site| synthetic_kinds.contains(&site.kind)),
+                "an iteration row allocated an authored-kind site: {:?}",
+                synthetic.iter().map(|site| site.kind).collect::<Vec<_>>()
+            );
+            // Every authored site of a later construct keeps an ordinal before
+            // the synthetic block, so its position relative to master is
+            // unchanged.
+            assert!(
+                facts
+                    .sites
+                    .iter()
+                    .filter(|site| site.start_byte >= later_byte)
+                    .all(|site| site.id.index() < deferred_start),
+                "a later authored site moved into the synthetic block: {source}"
+            );
+            // `finish` patched every placeholder.
+            assert!(
+                facts
+                    .type_slots
+                    .iter()
+                    .all(|slot| slot.site.index() < facts.sites.len()),
+                "a deferred site placeholder survived the walk: {source}"
+            );
+        }
+
+        // The shapes the review named, together, with a trailing authored
+        // function. Each iterable operand kind must defer its sites: a literal
+        // element, a written borrow, an `if`/`else` value, an unresolved call,
+        // and a tuple adapter closure.
+        let source = r#"
+struct Item;
+impl Item {
+    fn touch(&self) {}
+}
+fn first(item: Item) {
+    for x in [&item] {
+        x.touch();
+    }
+}
+fn second(items: Vec<Item>) {
+    for x in &items {
+        x.touch();
+    }
+}
+fn third(condition: bool, first: Item, second: Item) {
+    for x in if condition { first } else { second } {
+        x.touch();
+    }
+}
+fn fourth() {
+    for x in [unknown()] {
+        x.touch();
+    }
+}
+struct Caller;
+impl Caller {
+    fn total(&self) {
+        let _ = self.iter().map(|(key, value)| key.touch());
+    }
+}
+fn after(z: Item) {
+    z.touch();
+}
+"#;
+        let tree = parse_rust_tree_for_test(source).expect("fixture parses");
+        assert!(!tree.root_node().has_error(), "{source}");
+        let output = extract_rust_resolution_output(tree.root_node(), source);
+        let facts = &output.facts;
+        let deferred_start = output.deferred_iteration_site_start;
+        let after_byte = source.find("fn after").expect("trailing function");
+        assert!(
+            facts.sites.len() > deferred_start,
+            "the combined fixture reserves synthetic sites"
+        );
+        assert!(
+            facts.sites[deferred_start..]
+                .iter()
+                .all(|site| site.start_byte < after_byte),
+            "a synthetic site escaped the iteration constructs: {:?}",
+            facts.sites[deferred_start..]
+                .iter()
+                .map(|site| (site.kind, site.start_byte))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            facts
+                .sites
+                .iter()
+                .filter(|site| site.start_byte >= after_byte)
+                .all(|site| site.id.index() < deferred_start),
+            "the trailing function's sites moved into the synthetic block"
+        );
+        // The trailing `z.touch()` call site exists, below the synthetic
+        // block, so the check above is not vacuous.
+        let touch = source.find("z.touch()").expect("trailing call");
+        assert!(
+            facts
+                .sites
+                .iter()
+                .any(|site| site.kind == ResolutionSiteKind::Call
+                    && site.start_byte >= touch
+                    && site.start_byte < touch + "z.touch()".len()
+                    && site.id.index() < deferred_start),
+            "the trailing call keeps its authored ordinal: {:?}",
+            facts
+                .sites
+                .iter()
+                .map(|site| (site.kind, site.start_byte))
+                .collect::<Vec<_>>()
+        );
+        // No placeholder survives to a consumer.
+        assert!(
+            facts
+                .type_slots
+                .iter()
+                .all(|slot| slot.site.index() < facts.sites.len()),
+            "a deferred site placeholder survived the walk"
+        );
+
+        // Exact literal (`[1u8]`) and unsuffixed/unknown (`[1]`) iteration
+        // operands must attach BOTH their value/runtime slots and their gaps to
+        // their own deferred sites — never leaving them on the first authored
+        // site (site 0).
+        let literal_source = r#"
+struct Anchor;
+fn literals() {
+    for a in [1u8] { let _ = a; }
+    for b in [1] { let _ = b; }
+}
+"#;
+        let tree = parse_rust_tree_for_test(literal_source).expect("fixture parses");
+        assert!(!tree.root_node().has_error());
+        let output = extract_rust_resolution_output(tree.root_node(), literal_source);
+        let facts = &output.facts;
+        let deferred_start = output.deferred_iteration_site_start;
+        assert!(deferred_start > 0);
+        // Every exact-literal `u8` seed slot AND its runtime transfer output
+        // sit in the deferred suffix on the same deferred site.
+        let u8_seeds = facts
+            .intrinsic_type_seeds
+            .iter()
+            .filter(|seed| facts.name(seed.name) == "u8")
+            .collect::<Vec<_>>();
+        assert!(!u8_seeds.is_empty(), "expected primitive seed for [1u8]");
+        for seed in u8_seeds {
+            let value_site = facts.type_slots[seed.output.index()].site;
+            assert!(
+                value_site.index() >= deferred_start,
+                "seed slot stayed on authored site {:?}",
+                value_site
+            );
+            let runtime_outputs = facts
+                .type_transfers
+                .iter()
+                .filter(|t| t.input == seed.output)
+                .map(|t| t.output)
+                .collect::<Vec<_>>();
+            assert!(!runtime_outputs.is_empty());
+            for runtime in runtime_outputs {
+                assert_eq!(
+                    facts.type_slots[runtime.index()].site,
+                    value_site,
+                    "runtime literal slot detached from its deferred site"
+                );
+            }
+        }
+        // Every deferred gap on `[1]` shares its deferred site with a slot that
+        // feeds the join transfer.
+        let deferred_gaps = facts
+            .gaps
+            .iter()
+            .filter(|gap| gap.site.index() >= deferred_start)
+            .collect::<Vec<_>>();
+        assert!(
+            !deferred_gaps.is_empty(),
+            "expected deferred gap for unsuffixed [1]"
+        );
+        for gap in deferred_gaps {
+            assert!(
+                facts.type_slots.iter().any(|slot| slot.site == gap.site),
+                "deferred gap site {:?} has no attached slot",
+                gap.site
+            );
+        }
+
+        // `Iterator` has no standard `map_or`, so `self.iter().map_or(0, |x| ..)`
+        // must emit no iteration item transfer row.
+        let map_or_source = r#"
+struct Wrap;
+impl Wrap {
+    fn bad(&self) -> usize {
+        self.iter().map_or(0, |x| x.touch())
+    }
+}
+"#;
+        let tree = parse_rust_tree_for_test(map_or_source).expect("fixture parses");
+        assert!(!tree.root_node().has_error());
+        let facts = extract_rust_resolution_facts(tree.root_node(), map_or_source);
+        assert!(
+            facts
+                .type_transfers
+                .iter()
+                .all(|transfer| !transfer.kind.is_iteration_item()),
+            "iter().map_or(..) must not emit an iteration transfer row"
+        );
+
+        // An annotated parenthesized closure parameter `|(value): &Item|` must
+        // keep its declared type rather than being swallowed by the tuple
+        // adapter branch.
+        let annotated_paren_source = r#"
+struct Item;
+struct Wrap;
+impl Wrap {
+    fn keep_annotation(&self) {
+        let _ = self.iter().map(|(value): &Item| value);
+    }
+}
+"#;
+        let tree = parse_rust_tree_for_test(annotated_paren_source).expect("fixture parses");
+        assert!(!tree.root_node().has_error());
+        let facts = extract_rust_resolution_facts(tree.root_node(), annotated_paren_source);
+        let value_decl = facts
+            .identifiers
+            .iter()
+            .find(|id| {
+                facts.name(id.name) == "value" && id.role == ResolutionIdentifierRole::Declaration
+            })
+            .expect("value parameter declaration")
+            .site;
+        assert!(
+            facts.type_transfers.iter().any(|transfer| {
+                transfer.kind == ResolutionTypeTransferKind::DeclaredType
+                    && facts.type_slots[transfer.output.index()].site == value_decl
+            }),
+            "annotated parenthesized closure parameter must keep its DeclaredType transfer"
+        );
+
+        // Associated-type `Item = Ty` bindings (including `()`, primitives,
+        // references, generics, and unsupported wrappers) must allocate zero
+        // walk-time sites so every authored site ordinal matches the baseline
+        // `lower_return_type_children` walk identically.
+        let trait_bound_item_source = r#"
+struct Item;
+struct Arc<T>(T);
+impl Item {
+    fn touch(&self) {}
+}
+fn bound_unit(items: impl IntoIterator<Item = ()>) {
+    let _ = items;
+}
+fn bound_prim(items: impl IntoIterator<Item = u8>) {
+    let _ = items;
+}
+fn bound_ref<'a>(items: impl IntoIterator<Item = &'a Item>) {
+    let _ = items;
+}
+fn bound_generic<'a>(items: impl IntoIterator<Item = &'a Arc<Item>>) {
+    let _ = items;
+}
+fn bound_unsupported(items: impl IntoIterator<Item = [u8; 2]>) {
+    let _ = items;
+}
+fn after(z: Item) {
+    z.touch();
+}
+"#;
+        let trait_bound_other_source = trait_bound_item_source.replace("Item =", "Iter =");
+        let item_tree = parse_rust_tree_for_test(trait_bound_item_source).expect("fixture parses");
+        let other_tree =
+            parse_rust_tree_for_test(&trait_bound_other_source).expect("baseline fixture parses");
+        assert!(!item_tree.root_node().has_error());
+        assert!(!other_tree.root_node().has_error());
+        let item_output =
+            extract_rust_resolution_output(item_tree.root_node(), trait_bound_item_source);
+        let other_output =
+            extract_rust_resolution_output(other_tree.root_node(), &trait_bound_other_source);
+        let walk_sites = |output: &super::RustResolutionOutput| {
+            output.facts.sites[..output.deferred_iteration_site_start]
+                .iter()
+                .map(|site| (site.id, site.kind, site.start_byte, site.end_byte))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            walk_sites(&item_output),
+            walk_sites(&other_output),
+            "Item = Ty trait-bound lowering must not shift any authored site ordinal"
+        );
+        // Authored `SourceOccurrenceId`s must also remain identical — including
+        // for constructs that appear after an array-literal loop or `Item = ()`
+        // bound — so warm stores keep matching `source_rust_import_targets`.
+        let walk_occurrences = |output: &super::RustResolutionOutput| {
+            output.site_occurrences[..output.deferred_iteration_site_start].to_vec()
+        };
+        assert_eq!(
+            walk_occurrences(&item_output),
+            walk_occurrences(&other_output),
+            "Item = Ty trait-bound lowering must not shift any authored SourceOccurrenceId"
+        );
+        let later_import_source = r#"
+struct Item;
+fn before_import(item: Item) {
+    for x in [&item] {
+        let _ = x;
+    }
+}
+use crate::Item as LaterImport;
+"#;
+        let tree = parse_rust_tree_for_test(later_import_source).expect("fixture parses");
+        assert!(!tree.root_node().has_error());
+        let output = extract_rust_resolution_output(tree.root_node(), later_import_source);
+        let deferred_start = output.deferred_iteration_site_start;
+        assert!(output.facts.sites.len() > deferred_start);
+        let max_authored_occ = output.site_occurrences[..deferred_start]
+            .iter()
+            .map(|occ| occ.index())
+            .max()
+            .expect("authored occurrences exist");
+        assert!(
+            output.site_occurrences[deferred_start..]
+                .iter()
+                .all(|occ| occ.index() > max_authored_occ),
+            "every deferred iteration site must intern its SourceOccurrenceId after all authored occurrences"
+        );
+
+        // A macro invocation supplying a `for` iterable must keep its own
+        // primary occurrence distinct from the deferred `UnsupportedExpression`
+        // gap so `declarations.rs` never overwrites the macro frontier.
+        let macro_iter_source = r#"
+macro_rules! make_items {
+    () => { [1u8] };
+}
+fn caller() {
+    for x in make_items!() {
+        let _ = x;
+    }
+}
+"#;
+        let tree = parse_rust_tree_for_test(macro_iter_source).expect("fixture parses");
+        assert!(!tree.root_node().has_error());
+        let output = extract_rust_resolution_output(tree.root_node(), macro_iter_source);
+        let macro_start = macro_iter_source
+            .find("make_items!()")
+            .expect("macro invocation");
+        let deferred_start = output.deferred_iteration_site_start;
+        let authored_macro_occurrences = output
+            .facts
+            .sites
+            .iter()
+            .enumerate()
+            .filter(|(idx, site)| *idx < deferred_start && site.start_byte == macro_start)
+            .map(|(idx, _)| output.site_occurrences[idx])
+            .collect::<std::collections::HashSet<_>>();
+        assert!(
+            !authored_macro_occurrences.is_empty(),
+            "expected authored macro invocation site"
+        );
+        assert!(
+            output.site_occurrences[deferred_start..]
+                .iter()
+                .all(|occ| !authored_macro_occurrences.contains(occ)),
+            "deferred iteration gap must not share an occurrence ID with the authored macro frontier"
+        );
+        let after_byte = trait_bound_item_source
+            .find("fn after")
+            .expect("trailing function");
+        assert!(
+            item_output.facts.sites.len() > item_output.deferred_iteration_site_start,
+            "unit/primitive/generic Item = Ty bindings defer their synthetic sites"
+        );
+        assert!(
+            item_output.facts.sites[item_output.deferred_iteration_site_start..]
+                .iter()
+                .all(|site| site.kind == ResolutionSiteKind::TypeReference
+                    && site.start_byte < after_byte),
+            "every deferred trait-bound Item site stays in the deferred suffix"
+        );
+        assert_eq!(
+            item_output
+                .facts
+                .type_transfers
+                .iter()
+                .filter(|transfer| transfer.kind == ResolutionTypeTransferKind::TraitBoundItem)
+                .count(),
+            4,
+            "expected TraitBoundItem transfers for (), u8, &Item, and &Arc<Item>"
+        );
+
+        // `self.into_iter().map(|item| ...)` inside an `&self` method on
+        // `Vec<Item>` must include the `&self` borrow layer (`deltas = (1, 1)`),
+        // and a direct `self.map(...)` on `&self` must emit no Option payload
+        // transfer.
+        let borrowed_self_source = r#"
+struct Item;
+trait Ext {
+    fn borrowed_iter(&self);
+    fn owned_iter(self);
+    fn borrowed_map(&self);
+}
+impl Ext for Vec<Item> {
+    fn borrowed_iter(&self) {
+        let _ = self.into_iter().map(|item| item);
+    }
+    fn owned_iter(self) {
+        let _ = self.into_iter().map(|item| item);
+    }
+    fn borrowed_map(&self) {
+        let _ = self.map(|item| item);
+    }
+}
+"#;
+        let tree = parse_rust_tree_for_test(borrowed_self_source).expect("fixture parses");
+        assert!(!tree.root_node().has_error());
+        let facts = extract_rust_resolution_facts(tree.root_node(), borrowed_self_source);
+        let item_transfers = |fn_name: &str| {
+            let start = borrowed_self_source.rfind(fn_name).expect("fn start");
+            let end = borrowed_self_source[start..]
+                .find('}')
+                .map(|off| start + off)
+                .expect("fn end");
+            facts
+                .type_transfers
+                .iter()
+                .filter(|transfer| {
+                    transfer.kind.is_iteration_item()
+                        && transfer.kind != ResolutionTypeTransferKind::IterationAdapterGate
+                        && {
+                            let site =
+                                facts.sites[facts.type_slots[transfer.output.index()].site.index()];
+                            site.start_byte >= start && site.start_byte < end
+                        }
+                })
+                .map(|transfer| {
+                    (
+                        transfer.kind,
+                        transfer.indirection_delta,
+                        transfer.reference_indirection_delta,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            item_transfers("fn borrowed_iter"),
+            vec![(ResolutionTypeTransferKind::IterationElement, 1, 1)],
+            "&self.into_iter().map(..) must carry the &self borrow layer"
+        );
+        assert_eq!(
+            item_transfers("fn owned_iter"),
+            vec![(ResolutionTypeTransferKind::IterationElement, 0, 0)],
+            "self.into_iter().map(..) must keep 0 borrow layers"
+        );
+        assert!(
+            item_transfers("fn borrowed_map").is_empty(),
+            "&self.map(..) must not project a by-value Option::map payload"
+        );
+
+        // Chained `.flatten()` calls must not recurse in `iteration_source`.
+        let mut deep_flatten = String::from("fn deep(xs: Vec<i32>) { for x in xs");
+        for _ in 0..256 {
+            deep_flatten.push_str(".flatten()");
+        }
+        deep_flatten.push_str(" { let _ = x; } }");
+        let tree = parse_rust_tree_for_test(&deep_flatten).expect("deep flatten parses");
+        assert!(!tree.root_node().has_error());
+        let facts = extract_rust_resolution_facts(tree.root_node(), &deep_flatten);
+        assert!(
+            facts
+                .type_transfers
+                .iter()
+                .all(|transfer| !transfer.kind.is_iteration_item()),
+            "unsupported chained .flatten() must produce no iteration transfer"
+        );
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "e6531efe91f1: Closure and for-loop x binders get separate scopes, with the iterable and post-loop reference remaining in the outer scope."
     )]
@@ -18285,15 +21836,37 @@ fn caller(values: Vec<i32>) {
                 && &source[facts.sites[site.index()].start_byte..facts.sites[site.index()].end_byte]
                     == "i32"
         }));
+        // A `for` loop over a value whose type the fragment can name now types
+        // its binder from the source's iteration element, so the binder keeps
+        // no unknown-initializer gap. The closure binder stays contextually
+        // inferred, and its untyped body keeps its own gap.
         assert_eq!(
             gap_inventory(&facts, source),
             [
                 ("0", ResolutionGapKind::UnsuffixedIntegerLiteral),
                 ("|x| x", ResolutionGapKind::UnsupportedExpression),
                 ("x", ResolutionGapKind::InferredType),
-                ("x", ResolutionGapKind::UnsupportedExpression),
             ]
         );
+        let for_binder = facts
+            .declaration_type_slots
+            .iter()
+            .find(|slot| {
+                slot.role == DeclarationTypeRole::Value
+                    && facts.sites[facts.type_slots[slot.slot.index()].site.index()].start_byte
+                        == for_declaration
+            })
+            .expect("the for loop's binder owns a value slot");
+        assert!(facts.type_transfers.iter().any(|transfer| {
+            transfer.output == for_binder.slot
+                && transfer.kind == ResolutionTypeTransferKind::Initialization
+        }));
+        let iteration = facts
+            .type_transfers
+            .iter()
+            .find(|transfer| transfer.kind == ResolutionTypeTransferKind::IterationElement)
+            .expect("the loop reads one iteration element");
+        assert_ne!(iteration.output, for_binder.slot);
     }
 
     #[test]
@@ -18371,11 +21944,8 @@ fn caller(value: Option<i32>) -> i32 {
         assert_ne!(facts.sites[fallback.site.index()].scope, pattern_scope);
         assert_eq!(
             gap_inventory(&facts, source),
-            [
-                ("0", ResolutionGapKind::UnsuffixedIntegerLiteral),
-                ("Some(x) if x > 0", ResolutionGapKind::UnsupportedExpression),
-            ],
-            "the outer initializer and unmodeled pattern input stay explicit"
+            [("0", ResolutionGapKind::UnsuffixedIntegerLiteral)],
+            "the outer literal initializer stays explicit while Some(x) projects field 0"
         );
     }
 
@@ -18472,12 +22042,8 @@ fn caller(first: Option<i32>, second: Option<i32>) {
         );
         assert_eq!(
             gap_inventory(&facts, source),
-            [
-                ("0", ResolutionGapKind::UnsuffixedIntegerLiteral),
-                ("Some(x)", ResolutionGapKind::UnsupportedExpression),
-                ("Some(x)", ResolutionGapKind::UnsupportedExpression),
-            ],
-            "the outer initializer and unmodeled pattern inputs stay explicit"
+            [("0", ResolutionGapKind::UnsuffixedIntegerLiteral)],
+            "the outer literal initializer stays explicit while Some(x) projects field 0"
         );
     }
 
@@ -18690,8 +22256,8 @@ fn caller(x: Option<Option<i32>>, y: Option<Option<i32>>) {
                 .filter(|(_, kind)| *kind == ResolutionGapKind::UnsupportedExpression)
                 .map(|(spelling, _)| *spelling)
                 .collect::<Vec<_>>(),
-            ["Some(x)", "Some(y)", "Some(x)", "Some(y)"],
-            "each implicit pattern input remains unknown independently of its constructor path"
+            Vec::<&str>::new(),
+            "Some(x)/Some(y) project positional field 0 via SyntheticReference instead of UnsupportedExpression"
         );
         assert!(
             facts.reference_enumeration_gaps.is_empty(),
@@ -18752,8 +22318,8 @@ fn caller(value: Result<i32, i32>) -> i32 {
         }));
         assert_eq!(
             gap_inventory(&facts, source),
-            [("Ok(x) | Err(x)", ResolutionGapKind::UnsupportedExpression)],
-            "one semantic binder retains one unknown incoming value across its alternatives"
+            Vec::<(&str, ResolutionGapKind)>::new(),
+            "Ok(x) | Err(x) both project positional field 0 via SyntheticReference"
         );
     }
 
@@ -19359,9 +22925,9 @@ impl Service {
 
     /// A trait method with a default body is lowered like an inherent method:
     /// the body has its own scope under the trait's member scope, `self` is a
-    /// binder in it, and `Self` takes the trait's own abstract frontier. Before
-    /// this, the whole `function_item` was skipped as an unsupported member
-    /// scope, so no reference written in a default body existed at all.
+    /// binder in it, and `self`'s type is the trait's bounded receiver frontier.
+    /// Before this, the whole `function_item` was skipped as an unsupported
+    /// member scope, so no reference written in a default body existed at all.
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "098e4db4efc0: A trait default method body gets its own scope, local and self binders, helper references, and an abstract trait-Self receiver frontier."
@@ -19437,9 +23003,28 @@ trait Connection {
                 .any(|binder| binder.declaration == local && binder.scope == body),
             "{facts:#?}"
         );
-        // `self` is bound in the body and its declared value type is
-        // transferred from the trait's abstract Self frontier, which the trait
-        // declaration published with its hierarchy gap.
+        // `self` is bound in the body and its declared value type is transferred
+        // from the bounded receiver frontier, which sits on the receiver's own
+        // declaration site. The shared `Self` frontier a signature reads keeps
+        // its fail-closed hierarchy gap.
+        let abstract_frontier = facts
+            .type_slots
+            .iter()
+            .find(|slot| {
+                slot.role == ResolutionTypeSlotRole::TargetTypeIdentity
+                    && facts.gaps.iter().any(|gap| {
+                        gap.site == slot.site
+                            && gap.kind == ResolutionGapKind::UnsupportedHierarchyTraversal
+                    })
+            })
+            .expect("the trait owns its shared Self frontier");
+        assert!(
+            facts.gaps.iter().any(|gap| {
+                gap.site == abstract_frontier.site
+                    && gap.kind == ResolutionGapKind::UnsupportedHierarchyTraversal
+            }),
+            "a trait signature's Self keeps the abstract frontier: {facts:#?}"
+        );
         let receiver = site_of("self", ResolutionIdentifierRole::Declaration);
         assert!(
             facts
@@ -19463,11 +23048,23 @@ trait Connection {
             .input;
         let abstract_self_site = facts.type_slots[abstract_self.index()].site;
         assert!(
-            facts.gaps.iter().any(|gap| {
+            !facts.gaps.iter().any(|gap| {
                 gap.site == abstract_self_site
                     && gap.kind == ResolutionGapKind::UnsupportedHierarchyTraversal
             }),
-            "the trait's Self frontier keeps its hierarchy gap: {facts:#?}"
+            "the trait's Self frontier is bounded, not unsupported: {facts:#?}"
+        );
+        let bound = facts
+            .type_transfers
+            .iter()
+            .find(|candidate| {
+                candidate.output == abstract_self
+                    && candidate.kind == ResolutionTypeTransferKind::TypeUnion
+            })
+            .expect("the trait's own type object bounds the receiver frontier");
+        assert_eq!(
+            facts.sites[facts.type_slots[bound.input.index()].site.index()].kind,
+            ResolutionSiteKind::SyntheticReference
         );
         assert!(
             facts.identifiers.iter().any(|identifier| {
@@ -19475,6 +23072,71 @@ trait Connection {
                     && facts.names[identifier.name.index()].spelling == "Self"
             }),
             "{facts:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16578: S2 round-3 review: lowering higher-ranked colon supertraits pre-walk reordered dense site IDs relative to master"
+    )]
+    fn higher_ranked_colon_supertrait_preserves_master_site_allocation_order() {
+        let source = r#"
+trait Parent<'a> {}
+trait Other {}
+trait Child: for<'a> Parent<'a> + Other {}
+struct After;
+"#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .expect("load Rust grammar");
+        let tree = parser.parse(source, None).expect("parse HRTB supertrait");
+        assert!(!tree.root_node().has_error());
+        let facts = extract_rust_resolution_facts(tree.root_node(), source);
+        let sites: Vec<(usize, ResolutionSiteKind, &str)> = facts
+            .sites
+            .iter()
+            .map(|site| {
+                (
+                    site.id.index(),
+                    site.kind,
+                    &source[site.start_byte..site.end_byte],
+                )
+            })
+            .collect();
+        // Master's exact pre-walk site allocation order: `Other` is allocated
+        // pre-walk (id 6) before the ordinary walk visits `Parent` inside
+        // `for<'a> Parent<'a>` (id 7), leaving `struct After;` at id 8.
+        assert_eq!(
+            sites,
+            vec![
+                (0, ResolutionSiteKind::TypeDeclaration, "Parent"),
+                (1, ResolutionSiteKind::TypeReference, "trait Parent<'a> {}"),
+                (2, ResolutionSiteKind::TypeDeclaration, "Other"),
+                (3, ResolutionSiteKind::TypeReference, "trait Other {}"),
+                (4, ResolutionSiteKind::TypeDeclaration, "Child"),
+                (
+                    5,
+                    ResolutionSiteKind::TypeReference,
+                    "trait Child: for<'a> Parent<'a> + Other {}"
+                ),
+                (6, ResolutionSiteKind::TypeReference, "Other"),
+                (7, ResolutionSiteKind::TypeReference, "Parent"),
+                (8, ResolutionSiteKind::TypeDeclaration, "After"),
+            ],
+            "site allocation order shifted relative to master: {facts:#?}"
+        );
+        let child = ResolutionSiteId::new(4);
+        let supertype_refs: Vec<usize> = facts
+            .supertypes
+            .iter()
+            .filter(|edge| edge.subtype == child)
+            .map(|edge| edge.supertype_reference.index())
+            .collect();
+        assert_eq!(
+            supertype_refs,
+            vec![6, 7],
+            "Child must emit supertype edges for both Other (6) and deferred for<'a> Parent<'a> (7): {facts:#?}"
         );
     }
 

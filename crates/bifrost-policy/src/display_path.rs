@@ -4,232 +4,24 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
-use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
 use brokk_bifrost_analysis::analyzer::semantic::{IcfgEdgeKind, SemanticLocator};
-use brokk_bifrost_flow::dataflow::{SummaryWitness, SummaryWitnessStepKind};
-use brokk_bifrost_flow::taint::output_product::OutputWitnessRow;
-use serde::{Serialize, Serializer};
+use brokk_bifrost_flow_api::dataflow::witness::{SummaryWitness, SummaryWitnessStepKind};
+use brokk_bifrost_flow_lib::taint::output_product::OutputWitnessRow;
 
 use crate::finding::PolicySourceLocation;
 use crate::finding_identity::WitnessId;
-use crate::retained::{RetainedSize, retained_extra, retained_size_with_extras};
 
 const MAX_DISPLAY_PATH_ROWS: usize = 12;
-const MAX_DISPLAY_LABEL_BYTES: usize = 160;
-const TRUNCATED_LABEL_SUFFIX: &str = "...";
 
-pub(crate) fn serialize_workspace_relative_path<S>(
-    path: &WorkspaceRelativePath,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    serializer.serialize_str(path.as_str())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum TaintDisplayStepKind {
-    Source,
-    Propagation,
-    Call,
-    Return,
-    Sink,
-}
-
-impl TaintDisplayStepKind {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Source => "source",
-            Self::Propagation => "propagation",
-            Self::Call => "call",
-            Self::Return => "return",
-            Self::Sink => "sink",
-        }
-    }
-
-    const fn is_boundary(self) -> bool {
-        matches!(self, Self::Call | Self::Return)
-    }
-
-    const fn information_rank(self) -> u8 {
-        match self {
-            Self::Source | Self::Sink => 4,
-            Self::Call | Self::Return => 3,
-            Self::Propagation => 1,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-pub(crate) struct TaintDisplayStep {
-    kind: TaintDisplayStepKind,
-    location: PolicySourceLocation,
-    label: String,
-}
-
-impl TaintDisplayStep {
-    pub(crate) fn new(
-        kind: TaintDisplayStepKind,
-        location: PolicySourceLocation,
-        label: impl AsRef<str>,
-    ) -> Self {
-        Self {
-            kind,
-            location,
-            label: normalize_label(label.as_ref()),
-        }
-    }
-
-    pub(crate) const fn kind(&self) -> TaintDisplayStepKind {
-        self.kind
-    }
-
-    pub(crate) const fn location(&self) -> &PolicySourceLocation {
-        &self.location
-    }
-
-    pub(crate) fn label(&self) -> &str {
-        &self.label
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct TaintDisplayPath {
-    schema_version: u32,
-    representative_witness_id: WitnessId,
-    witness_ids: Vec<WitnessId>,
-    steps: Vec<TaintDisplayStep>,
-    canonical_incomplete: bool,
-    omitted_meaningful_steps: u64,
-    alternatives_truncated: bool,
-    omitted_alternative_paths_lower_bound: u64,
-    omitted_witnesses_lower_bound: u64,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct TaintDisplayPathCache(Option<Box<TaintDisplayPath>>);
-
-impl TaintDisplayPathCache {
-    pub(crate) fn get(&self) -> Option<&TaintDisplayPath> {
-        self.0.as_deref()
-    }
-
-    pub(crate) fn attach(&mut self, path: Option<TaintDisplayPath>) {
-        debug_assert!(self.0.is_none());
-        self.0 = path.map(Box::new);
-    }
-
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.0.is_none()
-    }
-}
-
-impl Serialize for TaintDisplayPathCache {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        match self.get() {
-            Some(path) => path.serialize(serializer),
-            None => serializer.serialize_none(),
-        }
-    }
-}
+#[cfg(test)]
+pub(crate) use brokk_bifrost_policy_api::TaintDisplayPathCache;
+pub(crate) use brokk_bifrost_policy_api::{
+    TaintDisplayPath, TaintDisplayStep, TaintDisplayStepKind,
+};
 
 #[cfg(test)]
 #[path = "display_path/wire_contract_tests.rs"]
 mod wire_contract_tests;
-
-impl PartialEq for TaintDisplayPathCache {
-    fn eq(&self, _other: &Self) -> bool {
-        // Presentation data does not participate in canonical finding equality.
-        true
-    }
-}
-
-impl RetainedSize for TaintDisplayStep {
-    fn retained_size(&self) -> usize {
-        retained_size_with_extras(
-            self,
-            [retained_extra(&self.location), self.label.capacity()],
-        )
-    }
-}
-
-impl RetainedSize for TaintDisplayPath {
-    fn retained_size(&self) -> usize {
-        retained_size_with_extras(
-            self,
-            [
-                retained_extra(&self.representative_witness_id),
-                retained_extra(&self.witness_ids),
-                retained_extra(&self.steps),
-            ],
-        )
-    }
-}
-
-impl TaintDisplayPath {
-    pub(crate) const SCHEMA_VERSION: u32 = 1;
-
-    pub(crate) const fn schema_version(&self) -> u32 {
-        self.schema_version
-    }
-
-    pub(crate) fn steps(&self) -> &[TaintDisplayStep] {
-        &self.steps
-    }
-
-    pub(crate) const fn witness_id(&self) -> &WitnessId {
-        &self.representative_witness_id
-    }
-
-    pub(crate) fn witness_ids(&self) -> &[WitnessId] {
-        &self.witness_ids
-    }
-
-    pub(crate) const fn canonical_incomplete(&self) -> bool {
-        self.canonical_incomplete
-    }
-
-    pub(crate) const fn omitted_meaningful_steps(&self) -> u64 {
-        self.omitted_meaningful_steps
-    }
-
-    pub(crate) const fn alternatives_truncated(&self) -> bool {
-        self.alternatives_truncated
-    }
-
-    pub(crate) const fn omitted_alternative_paths_lower_bound(&self) -> u64 {
-        self.omitted_alternative_paths_lower_bound
-    }
-
-    pub(crate) const fn omitted_witnesses_lower_bound(&self) -> u64 {
-        self.omitted_witnesses_lower_bound
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(
-        steps: Vec<TaintDisplayStep>,
-        canonical_incomplete: bool,
-        omitted_meaningful_steps: u64,
-    ) -> Self {
-        let witness_id = WitnessId::try_new("test", "display").unwrap();
-        Self {
-            schema_version: Self::SCHEMA_VERSION,
-            representative_witness_id: witness_id.clone(),
-            witness_ids: vec![witness_id],
-            steps,
-            canonical_incomplete,
-            omitted_meaningful_steps,
-            alternatives_truncated: false,
-            omitted_alternative_paths_lower_bound: 0,
-            omitted_witnesses_lower_bound: 0,
-        }
-    }
-}
 
 #[derive(Debug)]
 pub(crate) struct TaintDisplayCandidate {
@@ -497,29 +289,29 @@ fn project_display_rows(
     let raw_count = intermediate.len();
     let mut deduplicated = Vec::<RawDisplayStep>::new();
     for candidate in intermediate {
-        if !candidate.step.kind.is_boundary()
-            && (candidate.step.location == source.location
-                || candidate.step.location == sink.location)
+        if !candidate.step.kind().is_boundary()
+            && (candidate.step.location() == source.location()
+                || candidate.step.location() == sink.location())
         {
             continue;
         }
-        if !candidate.step.kind.is_boundary()
-            && (location_strictly_contains(&candidate.step.location, &source.location)
-                || location_strictly_contains(&candidate.step.location, &sink.location))
+        if !candidate.step.kind().is_boundary()
+            && (location_strictly_contains(candidate.step.location(), source.location())
+                || location_strictly_contains(candidate.step.location(), sink.location()))
         {
             continue;
         }
         if deduplicated.iter().any(|existing| {
-            existing.step.kind == candidate.step.kind
-                && existing.step.location == candidate.step.location
-                && existing.step.label == candidate.step.label
+            existing.step.kind() == candidate.step.kind()
+                && existing.step.location() == candidate.step.location()
+                && existing.step.label() == candidate.step.label()
         }) {
             continue;
         }
         if !candidate.informative
             && deduplicated
                 .iter()
-                .any(|existing| existing.step.location == candidate.step.location)
+                .any(|existing| existing.step.location() == candidate.step.location())
         {
             continue;
         }
@@ -530,15 +322,15 @@ fn project_display_rows(
         .iter()
         .enumerate()
         .map(|(index, candidate)| {
-            candidate.step.kind.is_boundary()
+            candidate.step.kind().is_boundary()
                 || !deduplicated.iter().enumerate().any(|(other_index, other)| {
                     index != other_index
                         && location_strictly_contains(
-                            &candidate.step.location,
-                            &other.step.location,
+                            candidate.step.location(),
+                            other.step.location(),
                         )
-                        && other.step.kind.information_rank()
-                            >= candidate.step.kind.information_rank()
+                        && other.step.kind().information_rank()
+                            >= candidate.step.kind().information_rank()
                 })
         })
         .collect::<Vec<_>>();
@@ -554,7 +346,7 @@ fn project_display_rows(
         let mut ranked = meaningful
             .iter()
             .enumerate()
-            .map(|(index, row)| (index, row.step.kind.information_rank()))
+            .map(|(index, row)| (index, row.step.kind().information_rank()))
             .collect::<Vec<_>>();
         ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
         ranked.truncate(intermediate_limit);
@@ -577,17 +369,12 @@ fn project_display_rows(
     steps.extend(meaningful.into_iter().map(|row| row.step));
     steps.push(sink);
     TaintDisplayCandidate {
-        path: TaintDisplayPath {
-            schema_version: TaintDisplayPath::SCHEMA_VERSION,
-            representative_witness_id: witness_id.clone(),
-            witness_ids: vec![witness_id],
+        path: TaintDisplayPath::new(
+            witness_id,
             steps,
             canonical_incomplete,
-            omitted_meaningful_steps: u64::try_from(omitted_meaningful_steps).unwrap_or(u64::MAX),
-            alternatives_truncated: false,
-            omitted_alternative_paths_lower_bound: 0,
-            omitted_witnesses_lower_bound: 0,
-        },
+            u64::try_from(omitted_meaningful_steps).unwrap_or(u64::MAX),
+        ),
         complete_anchors,
         informative_steps,
         removed_noise,
@@ -612,20 +399,18 @@ pub(crate) fn select_taint_display_path(
 ) -> Option<TaintDisplayPath> {
     let mut groups = HashMap::<Vec<TaintDisplayStep>, TaintDisplayGroup>::new();
     for candidate in candidates {
-        let signature = candidate.path.steps.clone();
+        let signature = candidate.path.steps().to_vec();
         match groups.entry(signature) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 let group = entry.get_mut();
-                group
-                    .witness_ids
-                    .push(candidate.path.representative_witness_id.clone());
+                group.witness_ids.push(candidate.path.witness_id().clone());
                 if compare_candidates(&candidate, &group.representative).is_gt() {
                     group.representative = candidate;
                 }
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(TaintDisplayGroup {
-                    witness_ids: vec![candidate.path.representative_witness_id.clone()],
+                    witness_ids: vec![candidate.path.witness_id().clone()],
                     representative: candidate,
                 });
             }
@@ -634,16 +419,15 @@ pub(crate) fn select_taint_display_path(
 
     let omitted_alternative_paths_lower_bound =
         u64::try_from(groups.len().saturating_sub(1)).unwrap_or(u64::MAX);
-    let mut selected = groups
+    let selected = groups
         .into_values()
         .max_by(|left, right| compare_candidates(&left.representative, &right.representative))?;
-    selected.witness_ids.sort();
-    selected.witness_ids.dedup();
     let mut path = selected.representative.path;
-    path.witness_ids = selected.witness_ids;
-    path.alternatives_truncated = omitted_witnesses_lower_bound > 0;
-    path.omitted_alternative_paths_lower_bound = omitted_alternative_paths_lower_bound;
-    path.omitted_witnesses_lower_bound = omitted_witnesses_lower_bound;
+    path.set_selection(
+        selected.witness_ids,
+        omitted_alternative_paths_lower_bound,
+        omitted_witnesses_lower_bound,
+    );
     Some(path)
 }
 
@@ -661,50 +445,16 @@ struct TaintDisplayGroup {
 fn compare_candidates(left: &TaintDisplayCandidate, right: &TaintDisplayCandidate) -> Ordering {
     left.complete_anchors
         .cmp(&right.complete_anchors)
-        .then_with(|| (!left.path.canonical_incomplete).cmp(&!right.path.canonical_incomplete))
+        .then_with(|| (!left.path.canonical_incomplete()).cmp(&!right.path.canonical_incomplete()))
         .then_with(|| left.informative_steps.cmp(&right.informative_steps))
         .then_with(|| right.removed_noise.cmp(&left.removed_noise))
         .then_with(|| {
             right
                 .path
-                .omitted_meaningful_steps
-                .cmp(&left.path.omitted_meaningful_steps)
+                .omitted_meaningful_steps()
+                .cmp(&left.path.omitted_meaningful_steps())
         })
-        .then_with(|| {
-            right
-                .path
-                .representative_witness_id
-                .cmp(&left.path.representative_witness_id)
-        })
-}
-
-fn normalize_label(label: &str) -> String {
-    let mut normalized = String::new();
-    let mut whitespace = false;
-    for character in label.trim().chars() {
-        if character.is_whitespace() {
-            whitespace = !normalized.is_empty();
-            continue;
-        }
-        if whitespace {
-            normalized.push(' ');
-            whitespace = false;
-        }
-        normalized.push(character);
-    }
-    if normalized.is_empty() {
-        normalized.push('-');
-    }
-    if normalized.len() <= MAX_DISPLAY_LABEL_BYTES {
-        return normalized;
-    }
-    let mut boundary = MAX_DISPLAY_LABEL_BYTES.saturating_sub(TRUNCATED_LABEL_SUFFIX.len());
-    while !normalized.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    normalized.truncate(boundary);
-    normalized.push_str(TRUNCATED_LABEL_SUFFIX);
-    normalized
+        .then_with(|| right.path.witness_id().cmp(left.path.witness_id()))
 }
 
 #[cfg(test)]
@@ -781,11 +531,9 @@ mod tests {
     fn selection_uses_quality_then_stable_canonical_identity() {
         let make =
             |id: &str, informative, removed_noise, canonical_incomplete| TaintDisplayCandidate {
-                path: TaintDisplayPath {
-                    schema_version: TaintDisplayPath::SCHEMA_VERSION,
-                    representative_witness_id: WitnessId::try_new("test", id).unwrap(),
-                    witness_ids: vec![WitnessId::try_new("test", id).unwrap()],
-                    steps: vec![
+                path: TaintDisplayPath::new(
+                    WitnessId::try_new("test", id).unwrap(),
+                    vec![
                         TaintDisplayStep::new(
                             TaintDisplayStepKind::Source,
                             location(0, 1),
@@ -794,11 +542,8 @@ mod tests {
                         TaintDisplayStep::new(TaintDisplayStepKind::Sink, location(2, 3), "sink()"),
                     ],
                     canonical_incomplete,
-                    omitted_meaningful_steps: 0,
-                    alternatives_truncated: false,
-                    omitted_alternative_paths_lower_bound: 0,
-                    omitted_witnesses_lower_bound: 0,
-                },
+                    0,
+                ),
                 complete_anchors: true,
                 informative_steps: informative,
                 removed_noise,
@@ -826,11 +571,9 @@ mod tests {
     #[test]
     fn selection_groups_identical_rows_and_keeps_honest_provenance() {
         let make = |id: &str, sink_start: u64| TaintDisplayCandidate {
-            path: TaintDisplayPath {
-                schema_version: TaintDisplayPath::SCHEMA_VERSION,
-                representative_witness_id: WitnessId::try_new("test", id).unwrap(),
-                witness_ids: vec![WitnessId::try_new("test", id).unwrap()],
-                steps: vec![
+            path: TaintDisplayPath::new(
+                WitnessId::try_new("test", id).unwrap(),
+                vec![
                     TaintDisplayStep::new(TaintDisplayStepKind::Source, location(0, 1), "source()"),
                     TaintDisplayStep::new(
                         TaintDisplayStepKind::Sink,
@@ -838,12 +581,9 @@ mod tests {
                         "sink()",
                     ),
                 ],
-                canonical_incomplete: false,
-                omitted_meaningful_steps: 0,
-                alternatives_truncated: false,
-                omitted_alternative_paths_lower_bound: 0,
-                omitted_witnesses_lower_bound: 0,
-            },
+                false,
+                0,
+            ),
             complete_anchors: true,
             informative_steps: 2,
             removed_noise: 0,
@@ -895,10 +635,15 @@ mod tests {
 
     #[test]
     fn labels_are_single_line_terminal_preserving_and_utf8_bounded() {
-        let label = normalize_label(&format!("  source\n\t\u{1b}{}  ", "é".repeat(100)));
+        let step = TaintDisplayStep::new(
+            TaintDisplayStepKind::Source,
+            location(0, 1),
+            format!("  source\n\t\u{1b}{}  ", "é".repeat(100)),
+        );
+        let label = step.label();
         assert!(label.starts_with("source \u{1b}"));
         assert!(!label.contains('\n'));
-        assert!(label.len() <= MAX_DISPLAY_LABEL_BYTES);
-        assert!(label.ends_with(TRUNCATED_LABEL_SUFFIX));
+        assert!(label.len() <= 160);
+        assert!(label.ends_with("..."));
     }
 }

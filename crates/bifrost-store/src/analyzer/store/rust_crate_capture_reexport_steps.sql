@@ -10,7 +10,7 @@ SELECT k.ordinal AS ordinal,r.summary_id IS NOT NULL AS hit,r.summary_id AS summ
  r.module_path AS module_path,r.bound_name AS bound_name,r.target_unit_key AS target_unit_key,
  r.target_module_path AS target_module_path,r.target_name AS target_name,
  (r.target_name='self' OR EXISTS(
-  SELECT 1 FROM rust_resolution_unit_summary_exports e
+  SELECT 1 FROM rust_resolution_unit_summary_exports_surface e
   WHERE e.summary_id=r.summary_id AND e.module_path=r.module_path
    AND e.namespace='type' AND e.name=r.bound_name
    AND e.target_unit_key=r.target_unit_key

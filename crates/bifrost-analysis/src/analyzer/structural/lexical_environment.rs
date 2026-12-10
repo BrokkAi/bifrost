@@ -296,6 +296,8 @@ pub enum EnvironmentIncompleteReason {
     /// names a local name whose target this layer cannot state. The row still
     /// exists; what it says about the target is nothing, not "no target".
     ImportTargetUnstructured,
+    /// Import facts could not be witnessed for this file.
+    ImportsUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,6 +339,12 @@ impl EnvironmentCompleteness {
                         | EnvironmentIncompleteReason::BindingRoleUnknown
                         | EnvironmentIncompleteReason::BoundedWorkLimit(_) => {
                             axis == EnvironmentAxis::BindingIntervals
+                        }
+                        EnvironmentIncompleteReason::ImportsUnavailable => {
+                            matches!(
+                                axis,
+                                EnvironmentAxis::ImportBinders | EnvironmentAxis::BindingIntervals
+                            )
                         }
                         EnvironmentIncompleteReason::ImportTargetUnstructured => {
                             axis == EnvironmentAxis::ImportBinders
@@ -427,6 +435,11 @@ impl EnvironmentFileResult {
             .map_or(&[][..], Vec::as_slice)
     }
 
+    pub fn imports_unavailable(&self) -> bool {
+        matches!(&self.completeness, EnvironmentCompleteness::Incomplete { reasons, .. }
+            if reasons.contains(&EnvironmentIncompleteReason::ImportsUnavailable))
+    }
+
     pub fn binding_intervals_cover_name(&self, name: &str, position_byte: usize) -> bool {
         self.completeness.covers(EnvironmentAxis::BindingIntervals)
             || (self.completeness.covers(EnvironmentAxis::Scopes)
@@ -471,6 +484,37 @@ impl EnvironmentFileResult {
             current = self.scope(index).parent_scope;
         }
         chain
+    }
+
+    /// Ancestry visible to an unqualified binding lookup.
+    pub fn lookup_ancestry(&self, scope: u32, namespace: Option<Namespace>) -> Vec<u32> {
+        let spec = self
+            .scopes
+            .first()
+            .and_then(|row| structural_spec_for(language_for_file(&row.file)));
+        let mut chain = Vec::new();
+        let mut current = Some(scope);
+        while let Some(index) = current {
+            let row = self.scope(index);
+            chain.push(index);
+            if row.anchor.kind().is_some_and(|kind| {
+                spec.is_some_and(|spec| spec.scope_stops_binding_lookup(kind, namespace))
+            }) {
+                break;
+            }
+            current = row.parent_scope;
+        }
+        chain
+    }
+
+    /// A visible wildcard can introduce an otherwise unknown binding.
+    pub(super) fn has_visible_wildcard_in(&self, position: usize, ancestry: &[u32]) -> bool {
+        self.bindings_named(WILDCARD_IMPORT_NAME)
+            .iter()
+            .any(|&index| {
+                let binding = &self.bindings[index];
+                binding.is_active_at(position) && ancestry.contains(&binding.declaring_scope)
+            })
     }
 }
 
@@ -518,8 +562,19 @@ pub fn environment_for_file(analyzer: &dyn IAnalyzer, file: &ProjectFile) -> Env
         .map(EnvironmentIncompleteReason::AxisUnsupported)
         .collect();
 
+    let tree = if support.is_supported(EnvironmentAxis::BindingIntervals) {
+        parse_tree_for_language(file, language, facts.source())
+    } else {
+        None
+    };
     let scopes = if support.is_supported(EnvironmentAxis::Scopes) {
-        scope_rows(spec, file, &facts)
+        scope_rows(
+            spec,
+            file,
+            &facts,
+            tree.as_ref().map(|tree| tree.root_node()),
+            &mut reasons,
+        )
     } else {
         Vec::new()
     };
@@ -528,7 +583,7 @@ pub fn environment_for_file(analyzer: &dyn IAnalyzer, file: &ProjectFile) -> Env
     let mut type_parameter_barriers = Vec::new();
     let mut unknown_binding_names = None;
     if support.is_supported(EnvironmentAxis::BindingIntervals) && !scopes.is_empty() {
-        match parse_tree_for_language(file, language, facts.source()) {
+        match &tree {
             Some(tree) => {
                 let (rows, barriers, unknown_names) =
                     binding_rows(spec, file, &facts, &scopes, tree.root_node(), &mut reasons);
@@ -604,7 +659,13 @@ fn completeness(
 /// ([`StructuralSpec::scope_formation`]), not this layer's: Ruby's `while`,
 /// `for` and `rescue` do not open variable scopes where Java's equivalents do.
 /// Python likewise keeps ordinary loop assignments in their enclosing scope.
-fn scope_rows(spec: &dyn StructuralSpec, file: &ProjectFile, facts: &FileFacts) -> Vec<ScopeRow> {
+fn scope_rows(
+    spec: &dyn StructuralSpec,
+    file: &ProjectFile,
+    facts: &FileFacts,
+    root: Option<tree_sitter::Node<'_>>,
+    reasons: &mut Vec<EnvironmentIncompleteReason>,
+) -> Vec<ScopeRow> {
     let content_identity = facts.source_identity();
     let source = facts.source();
     let mut rows = vec![ScopeRow {
@@ -628,6 +689,26 @@ fn scope_rows(spec: &dyn StructuralSpec, file: &ProjectFile, facts: &FileFacts) 
         let normalized = facts.node(node);
         if !spec.scope_formation(normalized.kind).opens_scope() {
             continue;
+        }
+        if spec.scope_formation_needs_syntax(normalized.kind) {
+            let syntax = root
+                .and_then(|root| {
+                    root.named_descendant_for_byte_range(
+                        normalized.range.start_byte,
+                        normalized.range.end_byte,
+                    )
+                })
+                .filter(|syntax| {
+                    syntax.start_byte() == normalized.range.start_byte
+                        && syntax.end_byte() == normalized.range.end_byte
+                });
+            let Some(syntax) = syntax else {
+                super::note_once(reasons, EnvironmentIncompleteReason::SyntaxUnavailable);
+                continue;
+            };
+            if !spec.scope_node_opens_scope(syntax, normalized.kind) {
+                continue;
+            }
         }
         let index = u32::try_from(rows.len()).expect("scope count fits in u32");
         scope_of_node[node as usize] = Some(index);
@@ -1111,13 +1192,41 @@ fn import_binder_rows(
     scopes: &[ScopeRow],
     reasons: &mut Vec<EnvironmentIncompleteReason>,
 ) -> Vec<BindingRow> {
-    let Some(provider) = analyzer.import_analysis_provider_for_file(file) else {
+    let Some(imports) = analyzer
+        .import_analysis_provider_for_file(file)
+        .and_then(|provider| provider.import_info_of_checked(token, file))
+    else {
+        // Unavailable import data depends on store and source availability,
+        // not on the file content, so the environment must not be reused.
+        let verdict = brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+            brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
+        );
+        analyzer.mark_execution_dependent(); // dual-write: verdict
+        analyzer.join_reuse_verdict(verdict);
+        // The reason and the verdict reach only the consumers that read the
+        // environment itself. A memo whose admission refuses captured read
+        // gaps needs the gap too, or it keeps a row derived while import
+        // facts were unavailable.
+        analyzer.record_query_incomplete(
+            crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                "import facts unavailable".into(),
+            ),
+        );
+        super::note_once(reasons, EnvironmentIncompleteReason::ImportsUnavailable);
         return Vec::new();
     };
-    let imports = provider.import_info_of(token, file);
     let wildcard_count = imports.iter().filter(|import| import.is_wildcard).count();
     let content_identity = facts.source_identity();
 
+    let requested = imports.iter().filter_map(|import| {
+        import_local_name(import).map(|_| {
+            import
+                .path
+                .as_ref()
+                .map_or(0, |path| path.declaration_start_byte)
+        })
+    });
+    let declarations = import_declaration_index(facts.nodes(), requested);
     let mut rows = Vec::new();
     for import in &imports {
         let Some(local_name) = import_local_name(import) else {
@@ -1135,7 +1244,7 @@ fn import_binder_rows(
             .map_or(0, |path| path.declaration_start_byte);
         let declaring_scope = import_scope(import, scopes);
         let scope = &scopes[declaring_scope as usize];
-        let declaration = import_declaration_fact(facts, declaration_start);
+        let declaration = declarations.get(&declaration_start).copied().flatten();
         let node = declaration.and_then(|declaration| {
             import_binder_node(facts, declaration, local_name, import.binder_span)
         });
@@ -1255,21 +1364,29 @@ fn import_scope(import: &ImportInfo, scopes: &[ScopeRow]) -> u32 {
         .map_or(0, |scope| scope.index)
 }
 
-/// The arena node of the import declaration that starts at
-/// `declaration_start`, which is both the subtree a binder token is looked for
-/// inside and the interval the adapter states an activation from.
-///
-/// `None` when the declaration is not a fact of this file, which is the case
-/// for an import whose parser recorded no structured path: the row then has no
-/// start byte to be found by.
-fn import_declaration_fact(facts: &FileFacts, declaration_start: usize) -> Option<u32> {
-    (0..facts.nodes().len())
-        .map(|node| u32::try_from(node).expect("facts arena node count fits in u32"))
-        .find(|&node| {
-            let normalized = facts.node(node);
-            normalized.kind == NormalizedKind::Import
-                && normalized.range.start_byte == declaration_start
-        })
+/// Find the first import declaration at each requested start byte. Missing
+/// declarations remain absent, including the zero anchor for an unstructured path.
+fn import_declaration_index(
+    nodes: &[super::facts::NormalizedNode],
+    starts: impl IntoIterator<Item = usize>,
+) -> HashMap<usize, Option<u32>> {
+    let mut declarations: HashMap<_, _> = starts.into_iter().map(|start| (start, None)).collect();
+    let mut remaining = declarations.len();
+    if remaining == 0 {
+        return declarations;
+    }
+    for (node, normalized) in nodes.iter().enumerate() {
+        if normalized.kind == NormalizedKind::Import
+            && let Some(slot @ None) = declarations.get_mut(&normalized.range.start_byte)
+        {
+            *slot = Some(u32::try_from(node).expect("facts arena node count fits in u32"));
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    declarations
 }
 
 /// The arena node of the token that spells an import's local name, so an
@@ -1442,16 +1559,29 @@ pub fn binding_of(
     position_byte: usize,
     namespace: Option<Namespace>,
 ) -> BindingOfOutcome {
+    binding_of_with_ancestry(env, name, position_byte, namespace).0
+}
+
+/// Return the lookup ancestry with the answer so callers can reuse it.
+pub(super) fn binding_of_with_ancestry(
+    env: &EnvironmentFileResult,
+    name: &str,
+    position_byte: usize,
+    namespace: Option<Namespace>,
+) -> (BindingOfOutcome, Option<Vec<u32>>) {
     if !env.completeness.covers(EnvironmentAxis::Scopes) {
-        return BindingOfOutcome::Incomplete(EnvironmentAxis::Scopes);
+        return (BindingOfOutcome::Incomplete(EnvironmentAxis::Scopes), None);
     }
     if !env.binding_intervals_cover_name(name, position_byte) {
-        return BindingOfOutcome::Incomplete(EnvironmentAxis::BindingIntervals);
+        return (
+            BindingOfOutcome::Incomplete(EnvironmentAxis::BindingIntervals),
+            None,
+        );
     }
     let Some(innermost) = env.innermost_scope(position_byte) else {
-        return BindingOfOutcome::NoBinding;
+        return (BindingOfOutcome::NoBinding, None);
     };
-    let ancestry = env.scope_ancestry(innermost);
+    let ancestry = env.lookup_ancestry(innermost, namespace);
 
     // Only bindings that spell this name can be in effect for it, and the
     // index knows which those are. The remaining predicates are the same ones
@@ -1486,7 +1616,7 @@ pub fn binding_of(
         })
         .collect();
     if candidates.is_empty() {
-        return BindingOfOutcome::NoBinding;
+        return (BindingOfOutcome::NoBinding, Some(ancestry));
     }
     // Alternative tokens of one or-pattern are one logical binder. Rank the
     // canonical row once, or a binding would appear to shadow itself.
@@ -1510,14 +1640,15 @@ pub fn binding_of(
         )
     });
     let winner = candidates[0];
-    if candidates.len() == 1 {
+    let outcome = if candidates.len() == 1 {
         BindingOfOutcome::Reached(winner)
     } else {
         BindingOfOutcome::Shadowed {
             winner,
             shadowed: candidates[1..].to_vec(),
         }
-    }
+    };
+    (outcome, Some(ancestry))
 }
 
 /// Resolve a reference position or a binder preceding its binding's activation.
@@ -1580,6 +1711,108 @@ mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
 
+    fn import_declaration_fact(facts: &FileFacts, declaration_start: usize) -> Option<u32> {
+        (0..facts.nodes().len())
+            .map(|node| u32::try_from(node).expect("facts arena node count fits in u32"))
+            .find(|&node| {
+                let normalized = facts.node(node);
+                normalized.kind == NormalizedKind::Import
+                    && normalized.range.start_byte == declaration_start
+            })
+    }
+
+    #[test]
+    fn indexed_import_declarations_match_linear_lookup() {
+        let spec = &brokk_bifrost_python::structural::PYTHON_STRUCTURAL_SPEC;
+        let grammar = tree_sitter_python::LANGUAGE.into();
+        let source = "import z\nfrom a import b, c\ndef f():\n    import d\n";
+        let facts = super::super::extract::extract_file_facts(spec, &grammar, source).unwrap();
+        let index = import_declaration_index(facts.nodes(), 0..=source.len());
+        assert!(index.values().filter(|value| value.is_some()).count() >= 3);
+        let mut nodes = facts.nodes().to_vec();
+        let imports: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, node)| (node.kind == NormalizedKind::Import).then_some(i))
+            .collect();
+        let start = nodes[imports[0]].range.start_byte;
+        nodes[imports[1]].range.start_byte = start;
+        assert_eq!(
+            import_declaration_index(&nodes, [start]).get(&start),
+            Some(&Some(imports[0] as u32))
+        );
+        for requested in [vec![start], vec![start, source.len() + 1], vec![]] {
+            let selected = import_declaration_index(facts.nodes(), requested.iter().copied());
+            for position in requested {
+                assert_eq!(
+                    selected[&position],
+                    import_declaration_fact(&facts, position)
+                );
+            }
+        }
+        // Include absent and unsorted positions, including zero for a missing path.
+        for position in (0..=source.len()).rev() {
+            assert_eq!(
+                index.get(&position).copied().flatten(),
+                import_declaration_fact(&facts, position)
+            );
+        }
+    }
+
+    #[test]
+    fn import_rows_preserve_missing_paths_and_scope_ties() {
+        let source = "import first\nimport second\nimport third\n";
+        let spec = &brokk_bifrost_python::structural::PYTHON_STRUCTURAL_SPEC;
+        let grammar = tree_sitter_python::LANGUAGE.into();
+        let facts = super::super::extract::extract_file_facts(spec, &grammar, source).unwrap();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&grammar).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(temp.path(), "example.py");
+        let mut analyzer = super::super::identity_routes::tests::MetadataAnalyzer::new(temp.path());
+        let mut cursor = tree.root_node().walk();
+        for node in tree.root_node().named_children(&mut cursor) {
+            analyzer
+                .imports
+                .extend(brokk_bifrost_python::imports::python_import_infos_from_node(node, source));
+        }
+        assert_eq!(analyzer.imports.len(), 3);
+        analyzer.imports.reverse();
+        analyzer.imports[1].path = None;
+        let mut reasons = vec![];
+        let mut scopes = scope_rows(spec, &file, &facts, Some(tree.root_node()), &mut reasons);
+        let mut nested = scopes[0].clone();
+        nested.index = 1;
+        nested.range.start_byte = 1;
+        scopes.push(nested.clone());
+        nested.index = 2;
+        scopes.push(nested);
+        let query = AnalyzerQueryScope::new(&analyzer);
+        let rows = import_binder_rows(
+            spec,
+            &analyzer,
+            query.token(),
+            &file,
+            &facts,
+            &scopes,
+            &mut reasons,
+        );
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["third", "second", "first"]
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.declaring_scope)
+                .collect::<Vec<_>>(),
+            [2, 0, 0]
+        );
+        assert!(reasons.contains(&EnvironmentIncompleteReason::ImportTargetUnstructured));
+        let first = import_declaration_fact(&facts, 0).unwrap();
+        assert_eq!(rows[1].range, facts.node(first).range);
+    }
+
     #[test]
     fn binding_work_limit_reasons_stay_bounded_across_many_stops() {
         use brokk_bifrost_core::analyzer::structural::spec::{BindingWorkBound, BindingWorkLimit};
@@ -1622,8 +1855,8 @@ mod tests {
                 .imports
                 .extend(brokk_bifrost_python::imports::python_import_infos_from_node(node, source));
         }
-        let scopes = scope_rows(spec, &file, &facts);
         let mut reasons = vec![];
+        let scopes = scope_rows(spec, &file, &facts, Some(tree.root_node()), &mut reasons);
         let (mut bindings, _, _) =
             binding_rows(spec, &file, &facts, &scopes, tree.root_node(), &mut reasons);
         let query = AnalyzerQueryScope::new(&analyzer);
@@ -1738,7 +1971,9 @@ mod tests {
                     raw_spelling: "x".into(),
                     decoded_spelling: None,
                     resolution_status: None,
+                    resolution_incompleteness: None,
                     target: OccurrenceTarget::None,
+                    forward_candidates: Vec::new(),
                     candidates: None,
                 };
                 let positional =

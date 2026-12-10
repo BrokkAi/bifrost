@@ -1,4 +1,6 @@
-fn line_start_offsets(content: &str) -> impl Iterator<Item = usize> + '_ {
+use crate::analyzer::Language;
+
+pub(crate) fn line_start_offsets(content: &str) -> impl Iterator<Item = usize> + '_ {
     let mut iter = content.char_indices().peekable();
     std::iter::once(0).chain(std::iter::from_fn(move || {
         loop {
@@ -22,6 +24,15 @@ fn line_start_offsets(content: &str) -> impl Iterator<Item = usize> + '_ {
 
 pub fn compute_line_starts(content: &str) -> Vec<usize> {
     line_start_offsets(content).collect()
+}
+
+/// Find a line without allocating an index, using the same mixed-line-ending
+/// rules as `compute_line_starts`.
+pub fn line_index_for_content_offset(content: &str, offset: usize) -> usize {
+    line_start_offsets(content)
+        .take_while(|start| *start <= offset)
+        .count()
+        .saturating_sub(1)
 }
 
 /// Refuse an index whose slots exceed the allowance before allocating them.
@@ -116,107 +127,259 @@ impl<'a> LineColumnCursor<'a> {
     }
 }
 
-/// Extract the alphanumeric/underscore identifier surrounding `offset` in
-/// `content`. Returns `None` if neither the byte at `offset` nor the byte
-/// immediately before it is part of an identifier.
-pub fn identifier_at_offset(content: &str, offset: usize) -> Option<&str> {
-    let (start, end) = identifier_span_at_offset(content, offset)?;
-    content.get(start..end)
+/// Whether a C++ identifier has a valid start and continuation characters.
+pub fn is_cpp_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|c| c == '_' || unicode_ident::is_xid_start(c))
+        && chars.all(|c| is_identifier_char(c, Language::Cpp))
 }
 
-fn identifier_start_before(bytes: &[u8], mut end: usize) -> usize {
-    while end > 0 && is_ident_byte(bytes[end - 1]) {
-        end -= 1;
-    }
-    end
+/// Language-independent identifier continuation, for contexts without a language.
+pub fn is_unicode_identifier_char(c: char) -> bool {
+    c == '_' || unicode_ident::is_xid_continue(c)
 }
 
-/// Like [`identifier_at_offset`] but returns the byte span `(start, end)`
-/// inside `content` instead of the slice.
-pub fn identifier_span_at_offset(content: &str, offset: usize) -> Option<(usize, usize)> {
-    let bytes = content.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut start = offset.min(bytes.len());
-    let mut end = offset.min(bytes.len());
+/// Whether `name` is a bare identifier spelling suitable for rename.
+///
+/// A name is accepted only when it is a valid identifier in the language
+/// specification, tokenizes as one identifier in the bundled grammar, is
+/// selected whole by [`is_identifier_char`] (so a renamed symbol can be
+/// selected again), and is free of identifier-equivalence hazards. That last
+/// rule is uniform across languages rather than per-language: no format or
+/// control character (Cf, Cc: join controls ZWNJ/ZWJ and Java/C# identifier
+/// ignorables, which some languages drop when comparing identifiers and rustc
+/// forbids) and NFC in every language (NFKC for Python), so a renamed spelling
+/// can never equal a different existing name after a compiler's
+/// normalization. This refuses a few rare valid spellings (JavaScript names
+/// with ZWNJ/ZWJ, non-NFC Java or Go names); refusing is fail-closed. Sigils
+/// and escaped spellings require target-aware edits and are refused.
+pub fn is_bare_identifier(name: &str, language: Language) -> bool {
+    use unicode_general_category::{GeneralCategory as G, get_general_category};
 
-    if start == bytes.len() && start > 0 && is_ident_byte(bytes[start - 1]) {
-        start -= 1;
-        end = start;
+    let normalized = match language {
+        Language::Python => unicode_normalization::is_nfkc(name),
+        _ => unicode_normalization::is_nfc(name),
+    };
+    if !normalized {
+        return false;
     }
-    if start >= bytes.len() || !is_ident_byte(bytes[start]) {
-        if start == 0 {
-            return None;
-        }
-        start -= 1;
-        end = start;
-        if !is_ident_byte(bytes[start]) {
-            return None;
-        }
-    }
-
-    start = identifier_start_before(bytes, start);
-    while end < bytes.len() && is_ident_byte(bytes[end]) {
-        end += 1;
-    }
-    if start == end {
-        return None;
-    }
-    Some((start, end))
-}
-
-/// Extract the identifier prefix that ends at `offset` (the byte position of
-/// the cursor). Walks backward while bytes match [`is_ident_byte`]; does NOT
-/// walk forward past the cursor.
-pub fn identifier_prefix_before_offset(content: &str, offset: usize) -> Option<&str> {
-    let bytes = content.as_bytes();
-    if offset > bytes.len() {
-        return None;
-    }
-    let end = offset;
-    let start = identifier_start_before(bytes, end);
-    if start == end {
-        return None;
-    }
-    content.get(start..end)
-}
-
-pub fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-/// Find the first occurrence of `needle` in `haystack` that is bounded on
-/// both sides by a non-identifier byte (or buffer edge).
-pub fn find_word(haystack: &str, needle: &str) -> Option<usize> {
-    let needle_bytes = needle.as_bytes();
-    let bytes = haystack.as_bytes();
-    let first_char = needle.chars().next()?;
-    if needle_bytes.len() > bytes.len() {
-        return None;
-    }
-    // A rejected candidate is retried from the next character, not the next
-    // byte: restarting mid code point would slice `haystack` off a char
-    // boundary, and stepping a whole needle would skip a candidate that
-    // overlaps the rejected one.
-    let step = first_char.len_utf8();
-    let mut start = 0;
-    while let Some(rel) = haystack[start..].find(needle) {
-        let candidate = start + rel;
-        let before_ok = candidate == 0 || !is_ident_byte(bytes[candidate - 1]);
-        let after_idx = candidate + needle_bytes.len();
-        let after_ok = after_idx >= bytes.len() || !is_ident_byte(bytes[after_idx]);
-        if before_ok && after_ok {
-            return Some(candidate);
-        }
-        debug_assert!(
-            haystack.is_char_boundary(candidate + step),
-            "needle {needle:?} matched at {candidate} of {haystack:?} but its first \
-             character does not end on a char boundary"
+    let classify = |c: char| {
+        let category = get_general_category(c);
+        let letter = matches!(
+            category,
+            G::UppercaseLetter
+                | G::LowercaseLetter
+                | G::TitlecaseLetter
+                | G::ModifierLetter
+                | G::OtherLetter
         );
-        start = candidate + step;
+        let number_letter = category == G::LetterNumber;
+        let digit = category == G::DecimalNumber;
+        let mark = matches!(category, G::NonspacingMark | G::SpacingMark);
+        let connector = category == G::ConnectorPunctuation;
+        let underscore = c == '_';
+        match language {
+            // Go specification: Source code representation and Identifiers.
+            // https://go.dev/ref/spec#Identifiers
+            // tree-sitter-go 0.25.0 grammar.js:860 uses XID.
+            Language::Go => (
+                (letter || underscore) && (underscore || unicode_ident::is_xid_start(c)),
+                (letter || underscore || digit) && unicode_ident::is_xid_continue(c),
+            ),
+            // JLS 3.8 and Character.isJavaIdentifierStart/Part.
+            // https://docs.oracle.com/javase/specs/jls/se21/html/jls-3.html#jls-3.8
+            Language::Java => {
+                let start = letter || number_letter || connector || category == G::CurrencySymbol;
+                // tree-sitter-java 0.23.5 grammar.js:1290 uses XID plus `$`
+                // (and U+00A2 in continuation).
+                (
+                    start && (underscore || c == '$' || unicode_ident::is_xid_start(c)),
+                    (start || digit || mark)
+                        && (c == '$' || c == '\u{a2}' || unicode_ident::is_xid_continue(c)),
+                )
+            }
+            // C# specification 6.4.3, Identifiers.
+            // https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/language-specification/lexical-structure#643-identifiers
+            Language::CSharp => {
+                let start = letter || number_letter || underscore;
+                // brokk-tree-sitter-c-sharp 0.23.9 grammar.js:2186 uses XID.
+                (
+                    start && (underscore || unicode_ident::is_xid_start(c)),
+                    (start || digit || mark || connector) && unicode_ident::is_xid_continue(c),
+                )
+            }
+            // Kotlin specification, syntax and grammar: Identifier.
+            // https://kotlinlang.org/spec/syntax-and-grammar.html#identifiers
+            // Scala 2.13 specification 1.1: Identifiers. Exclude `$`: the
+            // existing rename path does not establish that it is safe.
+            // https://www.scala-lang.org/files/archive/spec/2.13/01-lexical-syntax.html#identifiers
+            // Kotlin grammar.js:1682 restricts start to L or `_`.
+            Language::Kotlin => {
+                let start = letter || underscore;
+                (start, start || digit)
+            }
+            // Scala grammar.js:2683 admits ASCII digits only.
+            Language::Scala => {
+                let start = letter || number_letter || underscore;
+                (start, start || c.is_ascii_digit())
+            }
+            // ECMAScript 12.7 Identifier Names and Unicode 16 PropList.txt.
+            // https://tc39.es/ecma262/#sec-names-and-keywords
+            // brokk-tree-sitter-javascript 0.25.3 grammar.js:1190 and the
+            // TypeScript grammar's identifier token admit these characters.
+            // U+2E2F is the only Pattern_Syntax member in these categories;
+            // Pattern_White_Space has no members in them.
+            Language::JavaScript | Language::TypeScript => {
+                let other_start = matches!(c, '\u{1885}'..='\u{1886}' | '\u{2118}' | '\u{212e}' | '\u{309b}'..='\u{309c}');
+                let other_continue = matches!(c, '\u{b7}' | '\u{387}' | '\u{1369}'..='\u{1371}' | '\u{19da}' | '\u{200c}'..='\u{200d}' | '\u{30fb}' | '\u{ff65}');
+                let start = ((letter || number_letter) && c != '\u{2e2f}')
+                    || other_start
+                    || underscore
+                    || c == '$';
+                (start, start || digit || mark || connector || other_continue)
+            }
+            // PEP 3131; Rust Reference: Identifiers; C++23 [lex.name].
+            // https://peps.python.org/pep-3131/
+            // https://doc.rust-lang.org/reference/identifiers.html
+            // https://eel.is/c++draft/lex.name
+            // tree-sitter-python 0.25.0 grammar.js:1165, brokk-tree-sitter-rust
+            // 0.24.8 grammar.js:1767 and brokk-tree-sitter-cpp 0.24.8
+            // src/grammar.json use XID. None is the language-neutral fallback.
+            Language::Python | Language::Rust | Language::Cpp | Language::None => (
+                underscore || unicode_ident::is_xid_start(c),
+                is_identifier_char(c, language),
+            ),
+            // PHP lexical structure: labels use non-ASCII bytes as-is.
+            // https://www.php.net/manual/en/language.variables.basics.php
+            // brokk-tree-sitter-php 0.24.4 common/define-grammar.js:1679
+            // restricts non-ASCII to these BMP ranges.
+            Language::Php => {
+                let parser_non_ascii = matches!(c, '\u{80}'..='\u{9f}' | '\u{a1}'..='\u{200a}' | '\u{200c}'..='\u{205f}' | '\u{2061}'..='\u{fefe}' | '\u{ff00}'..='\u{ffff}');
+                let start = c.is_ascii_alphabetic() || underscore || parser_non_ascii;
+                (start, start || c.is_ascii_digit())
+            }
+            // Ruby syntax: identifiers and non-ASCII characters.
+            // https://docs.ruby-lang.org/en/master/syntax/assignment_rdoc.html
+            // tree-sitter-ruby 0.23.1 grammar.js:33-35 excludes JS whitespace.
+            Language::Ruby => {
+                let parser_space = matches!(c, '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}'..='\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}');
+                let start =
+                    c.is_ascii_alphabetic() || underscore || (!c.is_ascii() && !parser_space);
+                (start, start || c.is_ascii_digit())
+            }
+        }
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let equivalence_safe = |c: char| !matches!(get_general_category(c), G::Format | G::Control);
+    equivalence_safe(first)
+        && classify(first).0
+        && is_identifier_char(first, language)
+        && chars.all(|c| equivalence_safe(c) && classify(c).1 && is_identifier_char(c, language))
+}
+
+/// Classify an identifier continuation for the given language.
+pub fn is_identifier_char(c: char, language: Language) -> bool {
+    // U+2118 and U+212E are the only math or other symbols (Sm, So) in
+    // XID_Continue. Scala lexes every Sm and So character as an operator
+    // character, so `left\u{2118}right` is three tokens there.
+    if language == Language::Scala && matches!(c, '\u{2118}' | '\u{212E}') {
+        return false;
+    }
+    is_unicode_identifier_char(c)
+        || (language == Language::Ruby && c == '@')
+        // ECMAScript IdentifierPart also admits ZWNJ and ZWJ, which XID_Continue
+        // excludes.
+        || (matches!(language, Language::JavaScript | Language::TypeScript)
+            && matches!(c, '$' | '#' | '\u{200C}' | '\u{200D}'))
+}
+
+pub fn identifier_char_at(source: &str, i: usize, language: Language) -> Option<usize> {
+    let c = source.get(i..)?.chars().next()?;
+    is_identifier_char(c, language).then_some(c.len_utf8())
+}
+
+pub fn identifier_char_before(source: &str, i: usize, language: Language) -> Option<usize> {
+    let c = source.get(..i)?.chars().next_back()?;
+    is_identifier_char(c, language).then_some(c.len_utf8())
+}
+
+/// Whether the identifier run `[start, end)` in `source` is (or borders) a
+/// Rust raw identifier's `r#` escape prefix: `r#` sits immediately before
+/// `start` (the scan landed on the un-escaped tail, e.g. `type` inside
+/// `r#type`), or the run is the bare `r` immediately followed by `#` and
+/// further identifier characters (the scan landed on the `r`). `r#` is escape
+/// syntax, not part of the identifier (#1128), and it is not made of
+/// identifier characters, so the generic scan in [`identifier_bounds_at`] cannot
+/// see across it on its own.
+fn rust_raw_identifier_bounds(
+    source: &str,
+    start: usize,
+    end: usize,
+    language: Language,
+) -> Option<(usize, usize)> {
+    let bytes = source.as_bytes();
+    if start >= 2
+        && &bytes[start - 2..start] == b"r#"
+        && identifier_char_before(source, start - 2, language).is_none()
+    {
+        return Some((start - 2, end));
+    }
+    if end - start == 1
+        && bytes[start] == b'r'
+        && bytes.get(end) == Some(&b'#')
+        && identifier_char_at(source, end + 1, language).is_some()
+    {
+        let mut extended_end = end + 1;
+        while let Some(len) = identifier_char_at(source, extended_end, language) {
+            extended_end += len;
+        }
+        return Some((start, extended_end));
     }
     None
+}
+
+/// Return the identifier at a cursor. Offsets past EOF clamp to EOF, and offsets
+/// inside a UTF-8 character floor to its start. When no identifier character
+/// starts at the cursor, only the character immediately before it is tried, so
+/// a cursor after a trailing delimiter selects nothing. Rust raw identifiers
+/// include `r#`.
+pub fn identifier_bounds_at(
+    source: &str,
+    byte: usize,
+    language: Language,
+) -> Option<(usize, usize)> {
+    if source.is_empty() {
+        return None;
+    }
+    let mut idx = byte.min(source.len());
+    while !source.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    if identifier_char_at(source, idx, language).is_none()
+        && let Some(len) = identifier_char_before(source, idx, language)
+    {
+        idx -= len;
+    }
+    let len = identifier_char_at(source, idx, language)?;
+    let mut start = idx;
+    while let Some(len) = identifier_char_before(source, start, language) {
+        start -= len;
+    }
+    let mut end = idx + len;
+    while let Some(len) = identifier_char_at(source, end, language) {
+        end += len;
+    }
+    if language == Language::Rust
+        && let Some(extended) = rust_raw_identifier_bounds(source, start, end, language)
+    {
+        return Some(extended);
+    }
+    Some((start, end))
 }
 
 pub fn snippet_around_line(
@@ -458,10 +621,39 @@ fn render_virtual_requested_line(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        compute_line_starts, find_word, render_location_diagnostic, trimmed_snippet_around_line,
-    };
+    use super::{compute_line_starts, render_location_diagnostic, trimmed_snippet_around_line};
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#18547: identifier cursors truncated Unicode and raw identifiers")]
+    fn unicode_identifier_cursor_boundaries() {
+        use crate::analyzer::Language;
+        for offset in 0..=5 {
+            assert_eq!(
+                super::identifier_bounds_at("café", offset, Language::Rust),
+                Some((0, 5))
+            );
+        }
+        for offset in 0..=7 {
+            assert_eq!(
+                super::identifier_bounds_at("r#café", offset, Language::Rust),
+                Some((0, 7))
+            );
+        }
+        assert_eq!(
+            super::identifier_bounds_at("$café", 3, Language::JavaScript),
+            Some((0, 6))
+        );
+    }
+
+    #[test]
+    fn allocation_free_line_lookup_handles_mixed_endings() {
+        let source = "a\r\nb\rc\n";
+        let expected = [0, 0, 0, 1, 1, 2, 2, 3];
+        for (offset, line) in expected.into_iter().enumerate() {
+            assert_eq!(super::line_index_for_content_offset(source, offset), line);
+        }
+    }
 
     #[test]
     #[hardwon("#14199: distinct diagnostic sites repeatedly counted the same long-line prefix")]
@@ -475,19 +667,6 @@ mod tests {
         }
         assert_eq!(cursor.position(source.len() + 1), (1, 3 * 4096 + 1));
         assert_eq!(cursor.inspected_bytes, source.len());
-    }
-
-    #[test]
-    #[hardwon(
-        "cb3037430087: retrying a rejected UTF-8 word candidate advanced into the code point"
-    )]
-    fn find_word_retries_after_a_rejected_multi_byte_candidate() {
-        // The rejected candidate starts with a 4-byte character, so the retry
-        // point must be the next character, not the next byte.
-        assert_eq!(find_word("\u{1f600}a", "\u{1f600}"), None);
-        assert_eq!(find_word("a\u{1f600} \u{1f600}", "\u{1f600}"), Some(6));
-        // A candidate that overlaps a rejected one is still considered.
-        assert_eq!(find_word("za.a.a", "a.a"), Some(3));
     }
 
     #[test]
@@ -593,10 +772,9 @@ mod tests {
 #[cfg(test)]
 mod text_utils_properties {
     use super::{
-        compute_line_starts, compute_line_starts_bounded, find_line_index_for_offset, find_word,
-        identifier_at_offset, identifier_prefix_before_offset, identifier_span_at_offset,
-        is_ident_byte, line_column_for_offset, render_location_diagnostic, snippet_around_line,
-        trimmed_snippet_around_line, trimmed_snippet_around_range,
+        compute_line_starts, compute_line_starts_bounded, find_line_index_for_offset,
+        identifier_bounds_at, line_column_for_offset, render_location_diagnostic,
+        snippet_around_line, trimmed_snippet_around_line, trimmed_snippet_around_range,
     };
     use proptest::prelude::*;
 
@@ -646,10 +824,6 @@ mod text_utils_properties {
         "\u{4e16}",
         "\u{1f600}",
     ];
-
-    const ASCII_NEEDLES: &[&str] = &["a", "xyz", "foo_bar", "9", "_", "zz"];
-
-    const MULTI_BYTE_NEEDLES: &[&str] = &["\u{e9}", "\u{4e16}", "\u{1f600}", "\u{e9}a"];
 
     fn content() -> impl Strategy<Value = String> {
         prop_oneof![
@@ -886,119 +1060,14 @@ mod text_utils_properties {
 
         #[test]
         fn identifier_spans_are_bounded_char_boundary_slices(content in identifier_content()) {
-            let bytes = content.as_bytes();
-
             for offset in 0..=content.len() + 3 {
-                let Some((start, end)) = identifier_span_at_offset(&content, offset) else {
-                    continue;
-                };
-                prop_assert!(
-                    start < end && end <= content.len(),
-                    "span {start}..{end} out of bounds for {content:?}"
-                );
-                prop_assert!(
-                    content.is_char_boundary(start) && content.is_char_boundary(end),
-                    "span {start}..{end} is inside a code point of {content:?}"
-                );
-                let clamped = offset.min(content.len());
-                prop_assert!(
-                    start <= clamped && clamped <= end,
-                    "span {start}..{end} does not touch offset {clamped} of {content:?}"
-                );
-                prop_assert!(
-                    content[start..end].bytes().all(is_ident_byte),
-                    "span {start}..{end} of {content:?} holds a non-identifier byte"
-                );
-                prop_assert!(
-                    start == 0 || !is_ident_byte(bytes[start - 1]),
-                    "span {start}..{end} of {content:?} is not maximal to the left"
-                );
-                prop_assert!(
-                    end == content.len() || !is_ident_byte(bytes[end]),
-                    "span {start}..{end} of {content:?} is not maximal to the right"
-                );
-                prop_assert_eq!(
-                    identifier_at_offset(&content, offset),
-                    Some(&content[start..end]),
-                    "slice and span disagree at offset {} of {:?}",
-                    offset,
-                    content
-                );
+                for language in [crate::analyzer::Language::Rust, crate::analyzer::Language::JavaScript] {
+                    if let Some((start, end)) = identifier_bounds_at(&content, offset, language) {
+                        prop_assert!(start < end && end <= content.len());
+                        prop_assert!(content.is_char_boundary(start) && content.is_char_boundary(end));
+                    }
+                }
             }
-        }
-
-        #[test]
-        fn identifier_prefixes_end_at_the_cursor(content in identifier_content()) {
-            for offset in 0..=content.len() + 3 {
-                let Some(prefix) = identifier_prefix_before_offset(&content, offset) else {
-                    continue;
-                };
-                prop_assert!(offset <= content.len(), "prefix returned past end of file");
-                prop_assert!(
-                    content.is_char_boundary(offset),
-                    "prefix {prefix:?} reported for offset {offset} inside a code point"
-                );
-                prop_assert!(!prefix.is_empty(), "empty prefix at offset {offset}");
-                prop_assert!(
-                    prefix.bytes().all(is_ident_byte),
-                    "prefix {prefix:?} holds a non-identifier byte"
-                );
-                prop_assert!(
-                    content[..offset].ends_with(prefix),
-                    "prefix {prefix:?} does not end at offset {offset} of {content:?}"
-                );
-                let start = offset - prefix.len();
-                prop_assert!(
-                    start == 0 || !is_ident_byte(content.as_bytes()[start - 1]),
-                    "prefix {prefix:?} at offset {offset} of {content:?} is not maximal"
-                );
-            }
-        }
-
-        #[test]
-        fn find_word_matches_are_word_bounded(
-            haystack in identifier_content(),
-            needle in prop::sample::select(ASCII_NEEDLES.to_vec()),
-        ) {
-            let Some(index) = find_word(&haystack, needle) else {
-                return Ok(());
-            };
-            prop_assert!(
-                haystack.is_char_boundary(index),
-                "match at {index} is inside a code point of {haystack:?}"
-            );
-            prop_assert!(
-                haystack[index..].starts_with(needle),
-                "match at {index} of {haystack:?} is not {needle:?}"
-            );
-            let bytes = haystack.as_bytes();
-            prop_assert!(
-                index == 0 || !is_ident_byte(bytes[index - 1]),
-                "match at {index} of {haystack:?} runs into an identifier on the left"
-            );
-            let after = index + needle.len();
-            prop_assert!(
-                after >= bytes.len() || !is_ident_byte(bytes[after]),
-                "match at {index} of {haystack:?} runs into an identifier on the right"
-            );
-        }
-
-        #[test]
-        fn find_word_handles_multi_byte_needles(
-            haystack in identifier_content(),
-            needle in prop::sample::select(MULTI_BYTE_NEEDLES.to_vec()),
-        ) {
-            let Some(index) = find_word(&haystack, needle) else {
-                return Ok(());
-            };
-            prop_assert!(
-                haystack.is_char_boundary(index),
-                "match at {index} is inside a code point of {haystack:?}"
-            );
-            prop_assert!(
-                haystack[index..].starts_with(needle),
-                "match at {index} of {haystack:?} is not {needle:?}"
-            );
         }
 
         #[test]

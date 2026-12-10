@@ -6,18 +6,18 @@ mod rust_departing_wave2_root_tests {
 
     use brokk_bifrost_test_macros::hardwon;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::native_query_plan_tests::shared_support::{
+    use brokk_bifrost_store::analyzer::store::resolution_operation::tests::native_query_plan_tests::shared_support::{
         attach_rust_writer_stage, install_generated_views, registry,
     };
     fn unindexed_main_tables(
         conn: &rusqlite::Connection,
         sql: &str,
         tables: &std::collections::HashMap<i64, String>,
+        params: &[rusqlite::types::Value],
     ) -> Vec<String> {
         let mut bytecode = conn.prepare(&format!("EXPLAIN {sql}")).unwrap();
-        let args = vec![rusqlite::types::Value::Null; bytecode.parameter_count()];
         let ops: Vec<(i64, String, i64, i64, i64)> = bytecode
-            .query_map(rusqlite::params_from_iter(args), |row| {
+            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
@@ -80,11 +80,76 @@ mod rust_departing_wave2_root_tests {
         let operation = fixture.open_ready(&cancellation);
         let conn = operation.ready.inventory.connection();
         let registry = registry();
+        // This lazy provider comparison is registered by its compiled pin. Plan
+        // that exact query against both statistics states, including its two
+        // correlated child-count probes, before the general registry walk.
+        let obligation_queries: Vec<_> = registry
+            .statements
+            .iter()
+            .filter(|(name, _)| name == "rust_foreign_summary_obligations")
+            .collect();
+        assert_eq!(
+            obligation_queries.len(),
+            1,
+            "provider obligation query registration"
+        );
+        let sql = &obligation_queries[0].1;
+        for state in brokk_bifrost_core::cache_gc::PlannerStatisticsState::BOTH {
+            use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+            let plan_conn = store.conn.lock().unwrap();
+            state.install(&plan_conn);
+            let mut statement = plan_conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            assert_eq!(statement.parameter_count(), 2);
+            let plan = statement
+                .query_map([1_i64, 2], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            for seek in [
+                "rust_summary_inventory_seals USING INTEGER PRIMARY KEY",
+                "SEARCH gap USING INDEX sqlite_autoindex_rust_resolution_unit_summary_gaps_1 (summary_id=? AND gap_kind=?)",
+                "rust_summary_module_owner (summary_id=?)",
+                "SEARCH c USING PRIMARY KEY (summary_id=? AND owner_handle=?)",
+                "SEARCH container USING PRIMARY KEY (summary_id=?)",
+                "SEARCH n USING PRIMARY KEY (summary_id=? AND owner_handle=? AND namespace=? AND name=?)",
+                "rust_summary_alternatives_owner (summary_id=? AND owner_handle=? AND namespace=? AND name=?)",
+            ] {
+                assert_eq!(
+                    plan.iter().filter(|step| step.contains(seek)).count(),
+                    2,
+                    "{state}: expected one seek per publication for {seek}: {plan:#?}"
+                );
+            }
+            let materialized: Vec<_> = plan
+                .iter()
+                .filter(|step| step.starts_with("MATERIALIZE "))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                materialized,
+                ["MATERIALIZE old_rows", "MATERIALIZE new_rows"],
+                "{state}: unexpected materialization: {plan:#?}"
+            );
+            assert!(
+                plan.iter().all(|step| {
+                    !step.contains("AUTOMATIC")
+                        && (!step.starts_with("SCAN ")
+                            || ["SCAN CONSTANT ROW", "SCAN old_rows", "SCAN new_rows"]
+                                .contains(&step.as_str())
+                            || step.starts_with("SCAN evidence VIRTUAL TABLE")
+                            || step.starts_with("SCAN (subquery"))
+                }),
+                "{state}: automatic index or unexpected scan: {plan:#?}"
+            );
+        }
         for sql in [
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::imports::POINT,
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::imports::ENUMERATE,
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::imports::AT_SITE,
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::imports::TOKEN_SITE,
+            brokk_bifrost_store::analyzer::store::resolution_operation::imports::POINT,
+            brokk_bifrost_store::analyzer::store::resolution_operation::imports::ENUMERATE,
+            brokk_bifrost_store::analyzer::store::resolution_operation::imports::AT_SITE,
+            brokk_bifrost_store::analyzer::store::resolution_operation::imports::TOKEN_SITE,
         ] {
             assert!(
                 registry
@@ -96,14 +161,37 @@ mod rust_departing_wave2_root_tests {
         }
         assert!(
             registry.statements.iter().any(|(_, sql)| {
-                sql == brokk_bifrost_analysis::analyzer::store::unit_schedule::ORDER_SQL
+                sql == brokk_bifrost_store::analyzer::store::unit_schedule::ORDER_SQL
             }),
             "the component-wave ordering query must be planned"
         );
-        brokk_bifrost_analysis::analyzer::store::go_unit_summaries::register_go_summary_sql_functions(conn).unwrap();
+        // These shared constants must remain in the source registry as well as
+        // the named operator pins, so the generic plan sweep covers them.
+        for name in [
+            "rust_facade_glob_summary_file_current",
+            "rust_facade_glob_summary_module_files",
+            "rust_facade_glob_carrier_owners",
+        ] {
+            let pin =
+                brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned(
+                    name,
+                );
+            assert_eq!(
+                registry
+                    .statements
+                    .iter()
+                    .filter(|(_, sql)| sql == &pin.sql)
+                    .count(),
+                1,
+                "{name} must appear exactly once in the generic SQL registry"
+            );
+        }
+        brokk_bifrost_store::analyzer::store::go_unit_summaries::register_go_summary_sql_functions(
+            conn,
+        )
+        .unwrap();
         // The reader does not register the writer-only seal function, but the
         // source-fact seal UPDATE fires triggers that call it.
-        brokk_bifrost_core::cache_db::register_seal_validation(conn).unwrap();
         for schema in &registry.schemas {
             conn.execute_batch(schema).unwrap();
         }
@@ -251,6 +339,7 @@ mod rust_departing_wave2_root_tests {
                 conn,
                 "SELECT blob_oid FROM blobs NOT INDEXED WHERE blob_oid = ?1",
                 &tables,
+                &[rusqlite::types::Value::Null],
             )
             .iter()
             .any(|table| table == "blobs"),
@@ -321,7 +410,7 @@ mod rust_departing_wave2_root_tests {
             };
             let params = vec![rusqlite::types::Value::Null; statement.parameter_count()];
             let plan: Vec<String> = statement
-                .query_map(rusqlite::params_from_iter(params), |row| row.get(3))
+                .query_map(rusqlite::params_from_iter(params.iter()), |row| row.get(3))
                 .unwrap()
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
@@ -340,7 +429,7 @@ mod rust_departing_wave2_root_tests {
             .iter()
             .any(|binding| compact.contains(binding))
             {
-                for table in unindexed_main_tables(conn, &sql, &tables) {
+                for table in unindexed_main_tables(conn, &sql, &tables, &params) {
                     failures.push(format!(
                         "{name}: unindexed main table scan {table}: {plan:#?}"
                     ));
@@ -373,60 +462,162 @@ mod rust_departing_wave2_root_tests {
     }
 
     #[test]
-    #[hardwon("#12898: crate completion rescanned full TEMP relations on every propagation pass")]
-    fn rust_crate_completion_plans_in_both_statistics_states() {
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    #[hardwon("#19394: global carried summary admission must remain indexed after source close")]
+    fn carried_summary_queries_seek_in_both_statistics_states() {
+        use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
-        let registered = registry();
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
         for state in PlannerStatisticsState::BOTH {
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             let conn = store.conn.lock().unwrap();
-            brokk_bifrost_analysis::analyzer::store::rust_crates::derivation::prepare_tables(&conn)
-                .unwrap();
+            brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
             state.install(&conn);
+            let tables: std::collections::HashMap<i64, String> = conn
+                .prepare("SELECT rootpage,name FROM main.sqlite_schema WHERE type='table' AND rootpage>0")
+                .unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?)))
+                .unwrap().collect::<rusqlite::Result<_>>().unwrap();
             for name in [
-                "rust_binding_path_complete",
-                "rust_binding_import_complete",
-                "rust_crate_derivation_sql_cr_gaps_9",
+                "rust_unit_summaries::RETAINED_UNIT_SQL_LOCAL",
+                "rust_unit_summaries::RETAINED_UNIT_SQL_GLOBAL",
+                "rust_unit_summaries::STAGE_EXACT_CARRIED_SQL_LOCAL",
+                "rust_unit_summaries::STAGE_EXACT_CARRIED_SQL_GLOBAL",
             ] {
-                let (_, sql) = registered
-                    .statements
-                    .iter()
-                    .find(|(registered, _)| registered == name)
-                    .unwrap();
-                let plan = conn
-                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                    .unwrap()
-                    .query_map([], |row| row.get::<_, String>(3))
+                let query = pinned(name);
+                let sql = &query.sql;
+                let params = query.params;
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                let plan = stmt
+                    .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                        row.get::<_, String>(3)
+                    })
                     .unwrap()
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .unwrap();
-                if name == "rust_crate_derivation_sql_cr_gaps_9" {
+                eprintln!("{state} {name}: {plan:#?}");
+                let scans = unindexed_main_tables(&conn, sql, &tables, &params);
+                assert!(scans.is_empty(), "{state} {name}: {scans:?}: {plan:#?}");
+                assert!(
+                    plan.iter()
+                        .any(|line| line.contains("SEARCH candidate USING INTEGER PRIMARY KEY")),
+                    "{state} {name}: {plan:#?}"
+                );
+                if name.ends_with("GLOBAL") {
                     assert!(
-                        plan.iter().any(|row| row.contains(
-                            "cr_imports_source (module_path=? AND blob_id=? AND import_ordinal=?)"
-                        )),
-                        "{state}: {plan:?}"
-                    );
-                    assert!(
-                        plan.iter().any(|row| row.contains(
-                            "cr_exports_name (crate_key=? AND module_path=? AND name=?)"
-                        )),
-                        "{state}: {plan:?}"
+                        plan.iter()
+                            .any(|line| line.contains("SEARCH source USING INTEGER PRIMARY KEY")),
+                        "{state} {name}: {plan:#?}"
                     );
                 } else {
                     assert!(
-                        plan.iter().any(|row| row.starts_with("SCAN dirty")),
-                        "{state}: dirty completion driver: {plan:?}"
-                    );
-                    assert!(
-                        !plan
-                            .iter()
-                            .any(|row| row.starts_with("SCAN source")
-                                || row.starts_with("SCAN done")),
-                        "{state}: full completion input scan: {plan:?}"
+                        plan.iter()
+                            .any(|line| line.contains("SEARCH attachment USING")),
+                        "{state} {name}: {plan:#?}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#16287: facade freshness reads must seek selected member attachments")]
+    fn facade_attachment_reads_use_bounded_production_views() {
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        use brokk_bifrost_store::analyzer::store::{
+            fill_selected_rust_units,
+            planner_statistics::pinned_plans::{pinned, prepare_pin_context},
+        };
+        use rusqlite::types::Value;
+
+        // The writer can install sqlite_stat1; use real published summaries and
+        // production selected views, with unrelated files to expose whole-view work.
+        let fixture = RustRootResolutionOperationFixture::new_with_unrelated_crate_source_count(16);
+        let conn = fixture.store.conn.lock().unwrap();
+        fixture
+            .store
+            .select_writer_workspace_snapshots(&conn, &fixture.snapshots)
+            .unwrap();
+        prepare_pin_context(&conn);
+        fill_selected_rust_units(&conn).unwrap();
+
+        // Select a real placement with an exact selected attachment. Every
+        // statement below must actually return a current row for this member.
+        let (summary, path, module): (i64, String, String) = conn.query_row(
+            "SELECT member.summary_id, member.rel_path, placement.module_path
+             FROM temp.selected_rust_unit_summaries unit
+             CROSS JOIN main.resolution_unit_summary_members member USING(summary_id)
+             CROSS JOIN temp.rust_unit_summary_placements placement
+               ON placement.summary_id=member.summary_id AND placement.member_ordinal=member.member_ordinal
+             CROSS JOIN temp.selected_unit_member_blobs attachment
+               ON attachment.summary_id=member.summary_id AND attachment.member_ordinal=member.member_ordinal
+              AND attachment.blob_id=member.blob_id
+             LIMIT 1", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).expect("populated selected member and module placement");
+        let tables: std::collections::HashMap<i64, String> = conn
+            .prepare(
+                "SELECT rootpage, name FROM main.sqlite_schema WHERE type='table' AND rootpage>0",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut file = pinned("rust_facade_glob_summary_file_current");
+        file.params = vec![Value::Integer(summary), Value::Text(path.clone())];
+        let mut module_files = pinned("rust_facade_glob_summary_module_files");
+        module_files.params = vec![Value::Integer(summary), Value::Text(module)];
+        let mut owners = pinned("rust_facade_glob_carrier_owners");
+        owners.params = vec![Value::Text(path)];
+        let cases = [(file, 0), (module_files, 1), (owners, 1)];
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            for (query, current_column) in &cases {
+                let name = &query.name;
+                let sql = &query.sql;
+                let params = &query.params;
+                let current: Vec<bool> = conn
+                    .prepare(sql)
+                    .unwrap()
+                    .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                        row.get(*current_column)
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                assert!(
+                    current.iter().any(|current| *current),
+                    "{state} {name}: fixture must exercise a current attachment: {current:?}"
+                );
+                let plan: Vec<String> = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .unwrap()
+                    .query_map(rusqlite::params_from_iter(params.iter()), |row| row.get(3))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                assert!(
+                    !plan.iter().any(|step| step.contains("AUTOMATIC")
+                        || step.contains("MATERIALIZE selected_unit_member_blobs")),
+                    "{state} {name}: {plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .any(|step| step.starts_with("SEARCH members USING")
+                            && step.contains("summary_id=?")
+                            && step.contains("member_ordinal=?")),
+                    "{state} {name}: attachment must seek the full member key: {plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .any(|step| step.starts_with("SEARCH versions USING")
+                            && (step.contains("rel_path=?")
+                                || step.contains("INTEGER PRIMARY KEY"))),
+                    "{state} {name}: selected versions must use a keyed lookup: {plan:?}"
+                );
+                let scans = unindexed_main_tables(&conn, sql, &tables, params);
+                assert!(
+                    scans.is_empty(),
+                    "{state} {name}: unindexed main table scans {scans:?}: {plan:?}"
+                );
             }
         }
     }

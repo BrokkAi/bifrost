@@ -6,8 +6,10 @@ use brokk_bifrost_core::analyzer::model::ImportInfo;
 use crate::analyzer::jvm::external::JvmExternalDeclarations;
 use crate::analyzer::jvm::external::QueryGapRecorder;
 
+#[cfg(test)]
 use brokk_bifrost_core::analyzer::type_relations::TypeRelation;
 
+#[cfg(test)]
 use brokk_bifrost_core::analyzer::type_relations::TypeRelationKind;
 
 use brokk_bifrost_jvm::scala::graph::inverted::NameResolver as ScalaNameResolver;
@@ -25,6 +27,10 @@ use brokk_bifrost_jvm::realm::JvmExternalMemberIdentity;
 use brokk_bifrost_jvm::realm::JvmReceiverSemantics;
 
 use brokk_bifrost_analysis::analyzer::usages::member_family::MemberFacts;
+
+use brokk_bifrost_analysis::analyzer::usages::member_family::{
+    NominalFamilyRules, ScalaFamilyRules,
+};
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 
@@ -245,7 +251,7 @@ impl TypeHierarchyProvider for ScalaAnalyzer {
         self.lazy_hierarchy_index.read(
             &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
                     self,
                     memo,
                     || self.build_lazy_hierarchy_index(),
@@ -297,6 +303,41 @@ pub(crate) struct ScalaLazyHierarchyIndex {
 }
 
 impl ScalaLazyHierarchyIndex {
+    pub(super) fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::retention_budget::RetainedBytes;
+        fn named_map(map: &HashMap<String, Vec<CodeUnit>>) -> usize {
+            map.capacity()
+                .saturating_mul(2)
+                .saturating_mul(std::mem::size_of::<(String, Vec<CodeUnit>)>() + 1)
+                .saturating_add(
+                    map.iter()
+                        .map(|(name, units)| {
+                            name.capacity()
+                                .saturating_add(
+                                    units
+                                        .capacity()
+                                        .saturating_mul(std::mem::size_of::<CodeUnit>()),
+                                )
+                                .saturating_add(
+                                    units
+                                        .iter()
+                                        .map(CodeUnit::allocated_bytes)
+                                        .fold(0usize, usize::saturating_add),
+                                )
+                        })
+                        .fold(0usize, usize::saturating_add),
+                )
+        }
+        self.contexts.capacity().saturating_mul(2).saturating_mul(std::mem::size_of::<(CodeUnit, ScalaHierarchyOwnerContext)>() + 1)
+            .saturating_add(self.contexts.iter().map(|(unit, context)| unit.allocated_bytes()
+                .saturating_add(context.supertype_lookup_paths.capacity().saturating_mul(std::mem::size_of::<ScalaSupertypeLookupPath>()))
+                .saturating_add(context.supertype_lookup_paths.iter().map(RetainedBytes::retained_bytes).fold(0usize, usize::saturating_add))
+                .saturating_add(context.imports.capacity().saturating_mul(std::mem::size_of::<ImportInfo>()))
+                .saturating_add(context.imports.iter().map(RetainedBytes::retained_bytes).fold(0usize, usize::saturating_add))).fold(0usize, usize::saturating_add))
+            .saturating_add(named_map(&self.types_by_fq_name))
+            .saturating_add(named_map(&self.candidates_by_supertype_simple))
+    }
+
     /// The number of class declarations this pass indexed.
     fn class_candidate_count(&self) -> usize {
         self.class_candidate_count
@@ -453,27 +494,8 @@ impl ScalaAnalyzer {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn type_relations(&self, token: QueryToken<'_>) -> Arc<Vec<TypeRelation>> {
-        self.type_relations.read(
-            &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(self),
-            |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
-                    self,
-                    memo,
-                    || self.collect_type_relations(token),
-                )
-            },
-            |_| {
-                brokk_bifrost_analysis::analyzer::workspace_authority::AuthorityInputs::SourceOf(&[
-                    Language::Scala,
-                ])
-            },
-        )
-    }
-
-    #[allow(dead_code)]
-    fn collect_type_relations(&self, token: QueryToken<'_>) -> Vec<TypeRelation> {
+    #[cfg(test)]
+    fn type_relations(&self, token: QueryToken<'_>) -> Vec<TypeRelation> {
         let types = self.project_types();
         let traits = self.scala_trait_fqns();
         self.all_declarations()
@@ -706,7 +728,7 @@ impl ScalaAnalyzer {
         let index = self.lazy_hierarchy_index.read(
             &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
                     self,
                     memo,
                     || self.build_lazy_hierarchy_index(),
@@ -777,7 +799,7 @@ impl ScalaAnalyzer {
             }
             visited += context.supertype_lookup_paths.len();
             let landings = self.supertype_landings(token, &packs, models, template);
-            let Some(landings) = landings.as_ref() else {
+            let Some(landings) = (**landings).as_ref() else {
                 return ExternalMemberFamilyAnswer::incomplete(
                     ExternalMemberFamilyIncompleteReason::HierarchyFactsUnavailable,
                     visited,
@@ -869,78 +891,20 @@ impl ScalaAnalyzer {
             );
         };
 
-        let mut candidates = Vec::new();
-        for descendant in &descendants {
-            if cancellation
-                .is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_cancelled)
-            {
-                return ExternalMemberFamilyAnswer::stopped(
-                    ExternalMemberFamilyStatus::Cancelled,
-                    visited,
-                );
-            }
-            let children = analyzer.direct_children(descendant);
-            if children.len() > max_visits.saturating_sub(visited) {
-                return ExternalMemberFamilyAnswer::stopped(
-                    ExternalMemberFamilyStatus::BudgetExhausted,
-                    visited,
-                );
-            }
-            visited += children.len();
-            let mut matching = Vec::new();
-            for child in children {
-                if !child.is_function() || child.identifier() != identity.member() {
-                    continue;
-                }
-                let Some(facts) = MemberFacts::read(analyzer, &child) else {
-                    return ExternalMemberFamilyAnswer::incomplete(
-                        ExternalMemberFamilyIncompleteReason::MemberFactsUnavailable,
-                        visited,
-                    );
-                };
-                // `is_static` means "member of an `object`" in Scala, and an
-                // `object` extending a trait implements that trait's members,
-                // so only the universal exclusions apply here.
-                if facts.universal_exclusion().is_some() {
-                    continue;
-                }
-                let Some(arity) = facts.arity() else {
-                    return ExternalMemberFamilyAnswer::incomplete(
-                        ExternalMemberFamilyIncompleteReason::MemberFactsUnavailable,
-                        visited,
-                    );
-                };
-                if arity.accepts(identity.arity()) {
-                    matching.push(child);
-                }
-            }
-            match matching.as_slice() {
-                [] => {}
-                [only] => candidates.push(only.clone()),
-                [_, _, ..] => {
-                    return ExternalMemberFamilyAnswer::incomplete(
-                        ExternalMemberFamilyIncompleteReason::OverloadIdentityUnproven,
-                        visited,
-                    );
-                }
-            }
-        }
-        candidates.sort();
-        candidates.dedup();
-        ExternalMemberFamilyAnswer {
-            // A supertype nothing resolves may hide another overrider: keep the
-            // proven candidates as targets, but never claim the family
-            // complete, as the Java and Kotlin walks do (#10497).
-            status: if open {
-                ExternalMemberFamilyStatus::Incomplete(
-                    ExternalMemberFamilyIncompleteReason::ExternalRootUnresolved,
-                )
-            } else {
-                ExternalMemberFamilyStatus::Complete
-            },
-            candidates,
+        // `is_static` means "member of an `object`" in Scala, and an `object`
+        // extending a trait implements that trait's members, so the Scala
+        // family rule applies only the universal exclusions.
+        MemberFacts::external_descendant_family(
+            analyzer,
+            |facts| ScalaFamilyRules.exclusion(facts),
+            &descendants,
             visited,
-        }
+            open,
+            identity.member(),
+            identity.arity(),
+            max_visits,
+            cancellation,
+        )
     }
 
     /// Where every written supertype of `template` lands (#11162).
@@ -959,7 +923,7 @@ impl ScalaAnalyzer {
         packs: &crate::analyzer::jvm::external::ConsumedJvmModels,
         models: ScalaLandingModels,
         template: &CodeUnit,
-    ) -> Arc<ScalaSupertypeLandings> {
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ScalaSupertypeLandings>> {
         crate::analyzer::jvm::hierarchy::derived_read(
             &self.supertype_landings,
             self,
@@ -978,7 +942,7 @@ impl ScalaAnalyzer {
                         .flatten()
                         .map(ScalaSupertypeLanding::retained_bytes)
                         .sum::<usize>();
-                (Arc::new(landings), bytes)
+                (landings, bytes)
             },
         )
     }
@@ -1104,6 +1068,7 @@ impl ScalaAnalyzer {
         supertype
     }
 
+    #[cfg(test)]
     fn resolve_direct_ancestor_relations(
         &self,
         token: QueryToken<'_>,
@@ -1125,6 +1090,7 @@ impl ScalaAnalyzer {
             .collect()
     }
 
+    #[cfg(test)]
     fn relation_kind(
         &self,
         owner_is_trait: bool,
@@ -1146,6 +1112,7 @@ impl ScalaAnalyzer {
                 .unwrap_or_else(|| self.inner.is_scala_trait(code_unit))
     }
 
+    #[cfg(test)]
     fn scala_trait_fqns(&self) -> HashSet<String> {
         self.inner
             .scala_traits()
@@ -1295,6 +1262,7 @@ impl ScalaAnalyzer {
         crate::analyzer::jvm::native_hierarchy::with_native_query(
             self.tree_sitter_analyzer(),
             root,
+            &[Language::Java, Language::Kotlin, Language::Scala],
             &mut |owner, parents| self.normalize_native_parents(owner, parents),
             &mut |owner, parents| {
                 self.normalize_native_parents(owner, parents);
@@ -1320,7 +1288,7 @@ impl ScalaAnalyzer {
         owner: &CodeUnit,
         parents: &mut Vec<crate::analyzer::jvm::native_hierarchy::MappedParent>,
     ) {
-        use brokk_bifrost_analysis::analyzer::resolution::ClassifiedSupertypeKind;
+        use brokk_bifrost_resolution::resolution::ClassifiedSupertypeKind;
         let no_written_parent = parents
             .iter()
             .all(|parent| parent.kind == Some(ClassifiedSupertypeKind::ImplicitSuperclass));
@@ -1711,7 +1679,7 @@ class Shadow extends InputStream { override def close(): Unit = () }
                     None,
                     &via_alias,
                 );
-                let landings = landings.as_ref().as_ref().expect("landings available");
+                let landings = (**landings).as_ref().expect("landings available");
                 assert!(
                     landings.iter().any(
                         |landing| matches!(landing, ScalaSupertypeLanding::Unsettled(fqn) if fqn == "app.AliasBase")

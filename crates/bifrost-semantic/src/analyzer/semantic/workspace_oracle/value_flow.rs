@@ -217,7 +217,10 @@ use crate::analyzer::semantic::cfg_algorithms::CfgAlgorithmError;
 
 use crate::analyzer::semantic::cfg_algorithms::CfgAlgorithmRequest;
 
-use crate::analyzer::semantic::oracle::keyed_property_reads_container_element;
+use crate::analyzer::semantic::fresh_container::FreshExactContainers;
+use crate::analyzer::semantic::oracle::{
+    keyed_property_reads_container_element, member_read_carries_base_taint,
+};
 
 use crate::analyzer::semantic::AbstractLocation;
 
@@ -428,6 +431,8 @@ pub fn merge_gap_quality(
     })
 }
 
+#[cfg(test)]
+mod closed_call_accounting_tests;
 mod closed_containers;
 
 #[derive(Clone)]
@@ -1708,6 +1713,27 @@ pub fn value_flow_capabilities_are_open(procedure: &ProcedureHandle) -> bool {
             && !capabilities.is_available(SemanticCapability::Captures))
 }
 
+/// Whether the gap has the dischargeable call-target refinement shape that
+/// [`call_target_refinement_call`] resolves to a call. A caller that already
+/// indexes call sites by callee can resolve a `Value` subject itself.
+pub fn is_call_target_refinement_gap(gap: &crate::analyzer::semantic::SemanticGap) -> bool {
+    if gap.discharge == SemanticGapDischarge::DataDependency {
+        return false;
+    }
+    let refinement_shape = matches!(
+        gap.kind,
+        SemanticGapKind::Unknown | SemanticGapKind::Unproven
+    ) && matches!(
+        gap.capability,
+        SemanticCapability::Calls
+            | SemanticCapability::CallableReferences
+            | SemanticCapability::DynamicDispatch
+    );
+    refinement_shape
+        || gap.control_flow_discharge()
+            == crate::analyzer::semantic::SemanticGapDischarge::CallResolution
+}
+
 /// The call site a call-target refinement gap is scoped to, when the gap is
 /// of the dischargeable kind (#1952).
 ///
@@ -1727,22 +1753,7 @@ pub fn call_target_refinement_call(
     semantics: &crate::analyzer::semantic::ProcedureSemantics,
     gap: &crate::analyzer::semantic::SemanticGap,
 ) -> Option<crate::analyzer::semantic::CallSiteId> {
-    if gap.discharge == SemanticGapDischarge::DataDependency {
-        return None;
-    }
-    let refinement_shape = matches!(
-        gap.kind,
-        SemanticGapKind::Unknown | SemanticGapKind::Unproven
-    ) && matches!(
-        gap.capability,
-        SemanticCapability::Calls
-            | SemanticCapability::CallableReferences
-            | SemanticCapability::DynamicDispatch
-    );
-    if !refinement_shape
-        && gap.control_flow_discharge()
-            != crate::analyzer::semantic::SemanticGapDischarge::CallResolution
-    {
+    if !is_call_target_refinement_gap(gap) {
         return None;
     }
     match gap.subject {
@@ -2309,7 +2320,7 @@ fn location_value_reads(location: &MemoryLocationKind) -> usize {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[doc(hidden)]
 pub enum LoadOrigin {
     Unique(MemoryLocationId),
@@ -2363,7 +2374,7 @@ pub enum LoadOrigin {
     Ambiguous,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[doc(hidden)]
 pub struct SeparatedTransfer {
     source: ValueId,
@@ -2480,6 +2491,13 @@ enum CellRoot {
 }
 
 impl CellRoot {
+    fn cell_id(&self) -> Option<MemoryLocationId> {
+        match self {
+            Self::LexicalCell(id) | Self::Capture(id) => Some(*id),
+            _ => None,
+        }
+    }
+
     fn of(root: &AccessPathRootDraft) -> Self {
         match root {
             AccessPathRootDraft::Value(value) => Self::Value(*value),
@@ -2531,6 +2549,7 @@ struct PrefixCandidate {
 pub struct PrefixStores {
     /// An unenumerated store may reach any prefix in this procedure.
     incomplete: bool,
+    incomplete_cells: HashSet<MemoryLocationId>,
     cells: HashMap<CellRoot, usize>,
     nodes: Vec<PrefixStoreNode>,
     /// The index values of this procedure that are constants.
@@ -2545,6 +2564,10 @@ struct PrefixStoreNode {
 }
 
 impl PrefixStores {
+    fn cell_is_incomplete(&self, cell: MemoryLocationId) -> bool {
+        self.incomplete_cells.contains(&cell)
+    }
+
     fn cell_selector(
         &self,
         selector: &AccessSelectorDraft,
@@ -2574,7 +2597,8 @@ impl PrefixStores {
         }
     }
 
-    /// Every store to a strict prefix of the path `root` + `selectors`, where
+    /// Every store to a strict prefix, including a lexical root at depth zero,
+    /// of the path `root` + `selectors`, where
     /// `selectors` runs from the leaf toward the root, shortest prefix first.
     fn candidates(
         &self,
@@ -2582,7 +2606,9 @@ impl PrefixStores {
         selectors: &VecDeque<AccessSelectorDraft>,
         exact_integer: impl Fn(ValueId) -> Option<u128>,
     ) -> Vec<PrefixCandidate> {
-        if (self.cells.is_empty() && !self.incomplete) || selectors.len() < 2 {
+        if (self.cells.is_empty() && !self.incomplete && self.incomplete_cells.is_empty())
+            || selectors.is_empty()
+        {
             return Vec::new();
         }
         let path = selectors
@@ -2595,15 +2621,34 @@ impl PrefixStores {
 
     fn candidates_for_path(&self, root: CellRoot, path: &[CellSelector]) -> Vec<PrefixCandidate> {
         let mut candidates = Vec::new();
-        if self.incomplete && path.len() >= 2 {
+        if self.incomplete
+            && (!path.is_empty() && matches!(root, CellRoot::LexicalCell(_)) || path.len() >= 2)
+        {
             candidates.push(PrefixCandidate {
-                depth: 1,
+                depth: usize::from(!matches!(root, CellRoot::LexicalCell(_))),
+                followed: None,
+            });
+        }
+        if !path.is_empty()
+            && !(self.incomplete && matches!(root, CellRoot::LexicalCell(_)))
+            && root
+                .cell_id()
+                .is_some_and(|cell| self.cell_is_incomplete(cell))
+        {
+            candidates.push(PrefixCandidate {
+                depth: 0,
                 followed: None,
             });
         }
         let Some(mut node) = self.cells.get(&root).copied() else {
             return candidates;
         };
+        if matches!(root, CellRoot::LexicalCell(_)) && !path.is_empty() {
+            candidates.extend(self.nodes[node].stores.iter().map(|store| PrefixCandidate {
+                depth: 0,
+                followed: store.followed,
+            }));
+        }
         for depth in 1..path.len() {
             let Some(child) = self.nodes[node].children.get(&path[depth - 1].erased()) else {
                 break;
@@ -2661,6 +2706,371 @@ pub struct ProcedureValueFacts {
     whole_container_reads: HashSet<ValueId>,
 }
 
+/// Test-only access to the same resolver used by snapshot projection.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct ClosedCallSlotResolver<'a> {
+    procedure: &'a ProcedureHandle,
+    facts: ProcedureValueFacts,
+    bindings: BindingOriginIndex,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl<'a> ClosedCallSlotResolver<'a> {
+    pub fn new(
+        procedure: &'a ProcedureHandle,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        mut charge: impl FnMut(SemanticWork) -> Result<(), Interruption>,
+    ) -> Result<Self, Interruption> {
+        let handlers = HandlerBindings::derive(procedure, cancellation, &mut charge)?;
+        let facts = procedure_value_facts(
+            procedure,
+            handlers.binder_origins(),
+            &HashSet::new(),
+            cancellation,
+            &mut charge,
+        )?;
+        Ok(Self {
+            procedure,
+            facts,
+            bindings: BindingOriginIndex::from_semantics(procedure.semantics()),
+        })
+    }
+
+    pub fn slot(
+        &self,
+        receiver: ValueId,
+        allocation: crate::analyzer::semantic::AllocationId,
+        slot: u32,
+        limits: crate::analyzer::semantic::OracleLimits,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        charge: impl FnMut(SemanticWork) -> Result<(), Interruption>,
+    ) -> Result<Option<AbstractLocation>, Interruption> {
+        canonical_closed_call_slot(
+            self.procedure,
+            receiver,
+            allocation,
+            slot,
+            ValueOriginFacts {
+                load_origins: &self.facts.load_origins,
+                prefix_stores: &self.facts.prefix_stores,
+                binding_origins: Some(&self.bindings),
+            },
+            limits,
+            cancellation,
+            charge,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn canonical_closed_call_slot(
+    procedure: &ProcedureHandle,
+    receiver: ValueId,
+    allocation: crate::analyzer::semantic::AllocationId,
+    slot: u32,
+    origins: ValueOriginFacts<'_>,
+    limits: crate::analyzer::semantic::OracleLimits,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    charge: impl FnMut(SemanticWork) -> Result<(), Interruption>,
+) -> Result<Option<AbstractLocation>, Interruption> {
+    let semantics = procedure.semantics();
+    let Some(allocation_row) = semantics.allocation(allocation) else {
+        return Ok(None);
+    };
+    let Ok(virtual_id) = MemoryLocationId::try_from_index(semantics.memory_locations().len())
+    else {
+        return Ok(None);
+    };
+    let virtual_location = MemoryLocationKind::Index {
+        base: receiver,
+        index: None,
+        constant_index: Some(u128::from(slot)),
+        identity: crate::analyzer::semantic::IndexedLocationIdentity::Element,
+    };
+    let resolved = resolve_access_path(
+        virtual_id,
+        origins,
+        limits.access_path_length(),
+        cancellation,
+        |id| {
+            if id == virtual_id {
+                Some(&virtual_location)
+            } else {
+                semantics.memory_location(id).map(|row| &row.kind)
+            }
+        },
+        |value| exact_unsigned_integer_origin(semantics, origins.load_origins, value),
+        charge,
+    );
+    let draft = match resolved {
+        Ok(AccessPathResolution::Resolved(draft)) => draft,
+        Ok(AccessPathResolution::Interrupted(stop)) => return Err(stop),
+        Err(_) => return Ok(None),
+    };
+    let same_root = match &draft.root {
+        AccessPathRootDraft::Value(value) => *value == allocation_row.result,
+        AccessPathRootDraft::Allocation(id) => *id == allocation,
+        _ => false,
+    };
+    if !same_root
+        || draft.tail != AccessPathTail::Exact
+        || draft.opaque_prefix
+        || draft.original_cell.is_some()
+        || !matches!(draft.selectors.as_slice(), [AccessSelectorDraft::Index { constant: Some(index), .. }] if *index == u128::from(slot))
+    {
+        return Ok(None);
+    }
+    Ok(materialize_abstract_location(procedure, draft, limits)
+        .ok()
+        .and_then(|(location, summary)| {
+            (!summary && location.path().is_exact()).then_some(location)
+        }))
+}
+
+/// Query-local proof state for stamped indexed writes. The stamp attests one
+/// unconditional builtin store and its allocation's closed, unaliased and
+/// unescaped source lifetime. It does not establish dynamic singleton or
+/// connect the store's base to that allocation. The latter is checked for
+/// every store with the ordinary canonical access-path resolver; singleton
+/// depends only on the allocation site and this request's call context.
+#[derive(Default)]
+struct CertifiedIndexedWriteProofs {
+    cyclic: Option<Option<crate::analyzer::semantic::workspace_oracle::heap::CyclicRegions>>,
+    singleton: HashMap<crate::analyzer::semantic::AllocationId, bool>,
+}
+
+/// The returned snapshot owns one row per call and, for a bound call, each
+/// slot tuple and its location's selector slice. An unavailable binding keeps
+/// only its call row; discarded partial bindings contribute nothing.
+fn closed_call_slot_work(bound: Option<&[(u32, AbstractLocation)]>) -> SemanticWork {
+    let nested_entries = bound.map_or(1, |slots| {
+        slots.iter().fold(1usize, |count, (_, location)| {
+            count
+                .saturating_add(1)
+                .saturating_add(location.path().selectors().len())
+        })
+    });
+    SemanticWork {
+        nested_entries,
+        ..SemanticWork::default()
+    }
+}
+
+#[derive(Default)]
+struct ClosedCallSlotAdmissions {
+    retained: SemanticWork,
+}
+
+impl ClosedCallSlotAdmissions {
+    fn admit(
+        &mut self,
+        staged: &mut WorkStager,
+        bound: Option<&[(u32, AbstractLocation)]>,
+    ) -> Result<(), Interruption> {
+        let work = closed_call_slot_work(bound);
+        staged.admit(work)?;
+        self.retained = self.retained.saturating_add(work);
+        Ok(())
+    }
+
+    fn discard(&mut self, staged: &mut WorkStager) {
+        staged
+            .budget
+            .release_admission(std::mem::take(&mut self.retained));
+    }
+}
+
+impl CertifiedIndexedWriteProofs {
+    fn release(self, staged: &mut WorkStager) {
+        let entries = self.singleton.len();
+        drop(self);
+        staged.budget.release_admission(SemanticWork {
+            nested_entries: entries,
+            ..SemanticWork::default()
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn proves_strong_update(
+        &mut self,
+        procedure: &ProcedureHandle,
+        context: &OracleCallContext,
+        point: &ProgramPointHandle,
+        evidence: &EvidenceHandle,
+        cert: &crate::analyzer::semantic::CertifiedIndexedWrite,
+        target: &ValueFlowEndpoint,
+        origins: ValueOriginFacts<'_>,
+        limits: OracleLimits,
+        staged: &mut WorkStager,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<bool, StrongUpdateStop> {
+        use crate::analyzer::semantic::workspace_oracle::heap::{
+            InterruptionOrProvider, allocation_object_draft,
+        };
+        let Some(MemoryLocationKind::Index {
+            base,
+            constant_index: Some(index),
+            identity: crate::analyzer::semantic::IndexedLocationIdentity::Element,
+            ..
+        }) = procedure
+            .semantics()
+            .memory_location(cert.location())
+            .map(|row| &row.kind)
+        else {
+            return Ok(false);
+        };
+        if *index != u128::from(cert.index()) {
+            return Ok(false);
+        }
+        let canonical = canonical_closed_call_slot(
+            procedure,
+            *base,
+            cert.allocation(),
+            cert.index(),
+            origins,
+            limits,
+            cancellation,
+            |work| {
+                staged.charge_work(work);
+                Ok(())
+            },
+        )
+        .map_err(StrongUpdateStop::Interruption)?;
+        if !matches!((canonical.as_ref(), target), (Some(expected), ValueFlowEndpoint::Location(actual)) if expected == actual.as_ref())
+        {
+            return Ok(false);
+        }
+        if let Some(&singleton) = self.singleton.get(&cert.allocation()) {
+            return Ok(singleton);
+        }
+        let base = value_handle(procedure, *base).map_err(StrongUpdateStop::Provider)?;
+        let observation = crate::analyzer::semantic::ValueAtPoint::new(
+            base,
+            point.clone(),
+            crate::analyzer::semantic::ObservationPhase::BeforeEffects,
+            context.clone(),
+        )
+        .map_err(|error| {
+            StrongUpdateStop::Provider(internal_contract(
+                "invalid certified store observation",
+                error,
+            ))
+        })?;
+        let draft = allocation_object_draft(
+            procedure,
+            &observation,
+            cert.allocation(),
+            &[],
+            evidence.clone(),
+            &mut self.cyclic,
+            staged,
+            cancellation,
+        )
+        .map_err(|error| match error {
+            InterruptionOrProvider::Interruption(stop) => StrongUpdateStop::Interruption(stop),
+            InterruptionOrProvider::Provider(error) => StrongUpdateStop::Provider(error),
+        })?;
+        let singleton = draft.object.cardinality() == ObjectCardinality::Singleton
+            && draft.proof == ProofStatus::Proven
+            && draft.completeness == EvidenceCompleteness::Complete;
+        // This memo lives only for the point sweep. Admit only after the
+        // fallible proof completes, so a stopped proof leaves no memo charge.
+        staged
+            .admit(SemanticWork {
+                nested_entries: 1,
+                ..SemanticWork::default()
+            })
+            .map_err(StrongUpdateStop::Interruption)?;
+        self.singleton.insert(cert.allocation(), singleton);
+        Ok(singleton)
+    }
+}
+
+/// The member, element or property cell a store writes, and the stored value.
+///
+/// These are the stores a longer access path may continue through (see
+/// `prefix_stores`). The snapshot validator collects its redirect candidates
+/// with this same helper, so the two sides agree on which stores can redirect
+/// a path (#15950).
+#[doc(hidden)]
+pub fn member_store(
+    semantics: &crate::analyzer::semantic::ProcedureSemantics,
+    effect: &SemanticEffect,
+) -> Option<(MemoryLocationId, ValueId)> {
+    let SemanticEffect::MemoryStore {
+        location, value, ..
+    } = *effect
+    else {
+        return None;
+    };
+    matches!(
+        semantics.memory_location(location)?.kind,
+        MemoryLocationKind::Field { .. }
+            | MemoryLocationKind::Index { .. }
+            | MemoryLocationKind::Property { .. }
+    )
+    .then_some((location, value))
+}
+
+/// Stores that can redirect a longer path, including whole lexical cells.
+pub fn prefix_store_candidate(
+    semantics: &crate::analyzer::semantic::ProcedureSemantics,
+    effect: &SemanticEffect,
+) -> Option<(MemoryLocationId, ValueId)> {
+    member_store(semantics, effect).or_else(|| {
+        let SemanticEffect::MemoryStore {
+            location, value, ..
+        } = *effect
+        else {
+            return None;
+        };
+        matches!(
+            semantics.memory_location(location)?.kind,
+            MemoryLocationKind::LexicalCell { .. }
+        )
+        .then_some((location, value))
+    })
+}
+
+/// The bucket of the prefix-store trie a member, element or property cell
+/// falls in: the resolver's own `CellSelector` for the cell's last selector,
+/// with an index erased exactly as `PrefixStores` keys its trie children.
+///
+/// Two cells can satisfy `CellSelector::may_equal`, the test
+/// `PrefixStores::candidates` applies to every prefix selector, only when
+/// their buckets are equal. Index constants the resolver can prove, the path
+/// root and whether a store is followable only narrow that match, so a store
+/// in the read cell's bucket is a superset of the resolver's redirect
+/// candidates. The snapshot validator indexes stores by this key so it accepts
+/// every container a redirected path reaches (#15950).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RedirectCellKey(RedirectCellKeyKind);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RedirectCellKeyKind {
+    Member(CellSelector),
+    LexicalCell(MemoryLocationId),
+}
+
+impl RedirectCellKey {
+    pub(crate) fn lexical_cell(cell: MemoryLocationId) -> Self {
+        Self(RedirectCellKeyKind::LexicalCell(cell))
+    }
+}
+
+#[doc(hidden)]
+pub fn redirect_cell_key(kind: &MemoryLocationKind) -> Option<RedirectCellKey> {
+    selector_draft(kind).map(|selector| {
+        RedirectCellKey(RedirectCellKeyKind::Member(
+            PrefixStores::default()
+                .cell_selector(&selector, |_| None)
+                .erased(),
+        ))
+    })
+}
+
 #[doc(hidden)]
 pub fn is_go_assignment_conversion(
     semantics: &crate::analyzer::semantic::ProcedureSemantics,
@@ -2669,6 +3079,34 @@ pub fn is_go_assignment_conversion(
     semantics
         .value(target)
         .is_some_and(|value| value.kind.is_language_defined("go.assignment_conversion"))
+}
+
+/// The formal port defining the opposite endpoint of a parameter or receiver flow.
+#[doc(hidden)]
+pub fn formal_port_definition(
+    semantics: &crate::analyzer::semantic::ProcedureSemantics,
+    effect: &SemanticEffect,
+) -> Option<(ValueId, ProcedurePortKind)> {
+    let SemanticEffect::ValueFlow {
+        kind,
+        source,
+        target,
+    } = *effect
+    else {
+        return None;
+    };
+    let port_kind = |id| match (kind, semantics.value(id).map(|v| &v.kind)) {
+        (ValueFlowKind::Parameter, Some(SemanticValueKind::Parameter { ordinal, .. })) => {
+            Some(ProcedurePortKind::Parameter { ordinal: *ordinal })
+        }
+        (ValueFlowKind::Receiver, Some(SemanticValueKind::Receiver { .. })) => {
+            Some(ProcedurePortKind::Receiver)
+        }
+        _ => None,
+    };
+    port_kind(source)
+        .map(|kind| (target, kind))
+        .or_else(|| port_kind(target).map(|kind| (source, kind)))
 }
 
 /// The destinations whose copied contents this point's own events state.
@@ -2726,6 +3164,7 @@ pub fn procedure_value_facts(
     let mut member_stores = Vec::<(MemoryLocationId, ValueId, Option<MemoryLocationId>)>::new();
     let mut whole_container_reads = HashSet::new();
     let mut go_assignment_conversions = HashSet::new();
+    let mut aggregate_copy_sources = HashMap::new();
     let semantics = procedure.semantics();
     for point in semantics.points() {
         if cancellation.is_cancelled() {
@@ -2842,69 +3281,29 @@ pub fn procedure_value_facts(
                         },
                     ))
                 }
-                SemanticEffect::ValueFlow {
-                    kind: ValueFlowKind::Parameter,
-                    source,
-                    target,
+                ref effect @ SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::Parameter | ValueFlowKind::Receiver,
+                    ..
                 } => {
                     charge(SemanticWork {
                         values: 2,
                         nested_entries: 1,
                         ..SemanticWork::default()
                     })?;
-                    let source_kind = semantics.value(source).map(|value| &value.kind);
-                    let target_kind = semantics.value(target).map(|value| &value.kind);
-                    match (source_kind, target_kind) {
-                        (Some(SemanticValueKind::Parameter { ordinal, .. }), _) => Some((
-                            target,
-                            LoadOrigin::ProcedurePort(ProcedurePortKind::Parameter {
-                                ordinal: *ordinal,
-                            }),
-                        )),
-                        (_, Some(SemanticValueKind::Parameter { ordinal, .. })) => Some((
-                            source,
-                            LoadOrigin::ProcedurePort(ProcedurePortKind::Parameter {
-                                ordinal: *ordinal,
-                            }),
-                        )),
-                        _ => None,
-                    }
-                }
-                SemanticEffect::ValueFlow {
-                    kind: ValueFlowKind::Receiver,
-                    source,
-                    target,
-                } => {
-                    charge(SemanticWork {
-                        values: 2,
-                        nested_entries: 1,
-                        ..SemanticWork::default()
-                    })?;
-                    let source_is_receiver = semantics.value(source).is_some_and(|value| {
-                        matches!(value.kind, SemanticValueKind::Receiver { .. })
-                    });
-                    let target_is_receiver = semantics.value(target).is_some_and(|value| {
-                        matches!(value.kind, SemanticValueKind::Receiver { .. })
-                    });
-                    if source_is_receiver {
-                        Some((
-                            target,
-                            LoadOrigin::ProcedurePort(ProcedurePortKind::Receiver),
-                        ))
-                    } else if target_is_receiver {
-                        Some((
-                            source,
-                            LoadOrigin::ProcedurePort(ProcedurePortKind::Receiver),
-                        ))
-                    } else {
-                        None
-                    }
+                    formal_port_definition(semantics, effect)
+                        .map(|(target, kind)| (target, LoadOrigin::ProcedurePort(kind)))
                 }
                 SemanticEffect::ValueFlow {
                     kind: ValueFlowKind::Transfer(transfer),
                     source,
                     target,
                 } => {
+                    if transfer.kind == crate::analyzer::semantic::TransferKind::AggregateCopy {
+                        aggregate_copy_sources
+                            .entry(target)
+                            .and_modify(|source| *source = None)
+                            .or_insert(Some(source));
+                    }
                     charge(SemanticWork {
                         values: 2,
                         nested_entries: 1,
@@ -3001,15 +3400,7 @@ pub fn procedure_value_facts(
                     // for the cell a longer path continues through. Which of
                     // them can be followed is decided once every origin is
                     // known.
-                    if let SemanticEffect::MemoryStore { location, .. } = event.effect
-                        && let Some(row) = semantics.memory_location(location)
-                        && matches!(
-                            row.kind,
-                            MemoryLocationKind::Field { .. }
-                                | MemoryLocationKind::Index { .. }
-                                | MemoryLocationKind::Property { .. }
-                        )
-                    {
+                    if let Some((location, _)) = prefix_store_candidate(semantics, &event.effect) {
                         charge(SemanticWork {
                             memory_locations: 1,
                             nested_entries: 1,
@@ -3057,17 +3448,157 @@ pub fn procedure_value_facts(
             *origin = LoadOrigin::Ambiguous;
         }
     }
-    // A Go assignment conversion is structured data dependence without exact
-    // predicate or resource identity. Preserve that distinction in the
-    // published relation, but let container provenance walk back through the
-    // converted value. A direct store consumes the conversion result without
-    // another ordinary copy event, so retain the raw source as the event where
-    // the existing container-collapse machinery can publish the dependence.
-    // Only a uniquely defined, explicitly tagged conversion is transparent to
-    // this provenance walk; an ambiguous target remains closed here.
+    // An aggregate transfer separates storage but consumes the source as a
+    // whole at the copy event. Only a single definition of the destination
+    // permits that source read to be recovered. Treat the assignment and its
+    // immediately following transfer as one definition; every other producer
+    // of the destination, including an implicit call result, invalidates it.
+    if !aggregate_copy_sources.is_empty() {
+        let mut invalidate = |value: ValueId| {
+            if let Some(source) = aggregate_copy_sources.get_mut(&value) {
+                *source = None;
+            }
+        };
+        for &value in seeded.keys() {
+            if cancellation.is_cancelled() {
+                return Err(Interruption::Cancelled);
+            }
+            charge(SemanticWork {
+                values: 1,
+                ..SemanticWork::default()
+            })?;
+            invalidate(value);
+        }
+        for allocation in semantics.allocations() {
+            if cancellation.is_cancelled() {
+                return Err(Interruption::Cancelled);
+            }
+            charge(SemanticWork {
+                allocations: 1,
+                ..SemanticWork::default()
+            })?;
+            invalidate(allocation.result);
+        }
+        for call in semantics.call_sites() {
+            if cancellation.is_cancelled() {
+                return Err(Interruption::Cancelled);
+            }
+            charge(SemanticWork {
+                call_sites: 1,
+                ..SemanticWork::default()
+            })?;
+            for value in call.normal_result_values().chain(call.thrown) {
+                charge(SemanticWork {
+                    values: 1,
+                    ..SemanticWork::default()
+                })?;
+                invalidate(value);
+            }
+        }
+        for point in semantics.points() {
+            if cancellation.is_cancelled() {
+                return Err(Interruption::Cancelled);
+            }
+            charge(SemanticWork {
+                program_points: 1,
+                ..SemanticWork::default()
+            })?;
+            for (index, event) in point.events.iter().enumerate() {
+                if cancellation.is_cancelled() {
+                    return Err(Interruption::Cancelled);
+                }
+                charge(SemanticWork {
+                    events: 1,
+                    ..SemanticWork::default()
+                })?;
+                match event.effect {
+                    SemanticEffect::Assignment { target, value }
+                        if !refuted.contains(&(point.id, index))
+                            && assignment_transfer(&point.events, index, value, target)
+                                .is_some_and(|transfer| {
+                                    transfer.kind
+                                        == crate::analyzer::semantic::TransferKind::AggregateCopy
+                                }) => {}
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Transfer(transfer),
+                        target,
+                        ..
+                    } if transfer.kind
+                        == crate::analyzer::semantic::TransferKind::AggregateCopy =>
+                    {
+                        if refuted.contains(&(point.id, index)) {
+                            invalidate(target);
+                        }
+                    }
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Parameter | ValueFlowKind::Receiver,
+                        source,
+                        target,
+                    } => {
+                        invalidate(source);
+                        invalidate(target);
+                    }
+                    SemanticEffect::Assignment { target, .. }
+                    | SemanticEffect::ValueFlow { target, .. } => invalidate(target),
+                    SemanticEffect::MemoryLoad { result, .. }
+                    | SemanticEffect::CallableCreation { result, .. }
+                    | SemanticEffect::CallableReference { result, .. } => invalidate(result),
+                    SemanticEffect::Synchronization {
+                        payload:
+                            Some(crate::analyzer::semantic::SynchronizationPayload::Receive { result }),
+                        ..
+                    } => invalidate(result),
+                    SemanticEffect::AsyncResume {
+                        result: Some(result),
+                        ..
+                    } => invalidate(result),
+                    _ => {}
+                }
+            }
+        }
+        for value in semantics.values() {
+            if cancellation.is_cancelled() {
+                return Err(Interruption::Cancelled);
+            }
+            charge(SemanticWork {
+                values: 1,
+                ..SemanticWork::default()
+            })?;
+            if matches!(
+                value.kind,
+                SemanticValueKind::Parameter { .. }
+                    | SemanticValueKind::Receiver { .. }
+                    | SemanticValueKind::DefaultArgument { .. }
+            ) {
+                invalidate(value.id);
+            }
+        }
+    }
+
+    // A consumed Go assignment conversion and a uniquely defined aggregate
+    // copy both read their source as a whole. Propagate only the consumption,
+    // not object identity: a copy remains independent storage. The collapse
+    // is published at the source read, so it observes members at copy time.
+    // Only such a target starts or continues the walk. Seed it from the
+    // transfer targets rather than from every whole read, so a procedure
+    // without either kind of transfer does no work here.
+    let walks_back = |value: &ValueId| {
+        go_assignment_conversions.contains(value)
+            || aggregate_copy_sources
+                .get(value)
+                .is_some_and(Option::is_some)
+    };
     let mut pending = go_assignment_conversions
         .iter()
         .copied()
+        .chain(
+            aggregate_copy_sources
+                .iter()
+                .filter(|(target, source)| {
+                    source.is_some() && !go_assignment_conversions.contains(target)
+                })
+                .map(|(&target, _)| target),
+        )
         .filter(|target| whole_container_reads.contains(target))
         .collect::<Vec<_>>();
     while let Some(target) = pending.pop() {
@@ -3079,11 +3610,19 @@ pub fn procedure_value_facts(
             nested_entries: 1,
             ..SemanticWork::default()
         })?;
-        let Some(LoadOrigin::Value(source)) = origins.get(&target) else {
-            continue;
+        let source = if go_assignment_conversions.contains(&target) {
+            match origins.get(&target) {
+                Some(LoadOrigin::Value(source)) => Some(*source),
+                _ => None,
+            }
+        } else {
+            aggregate_copy_sources.get(&target).copied().flatten()
         };
-        if whole_container_reads.insert(*source) && go_assignment_conversions.contains(source) {
-            pending.push(*source);
+        if let Some(source) = source
+            && whole_container_reads.insert(source)
+            && walks_back(&source)
+        {
+            pending.push(source);
         }
     }
     let prefix_stores = prefix_stores(procedure, &origins, &member_stores, cancellation, charge)?;
@@ -3094,7 +3633,7 @@ pub fn procedure_value_facts(
     })
 }
 
-/// Index the member stores of one procedure by the cell they write, when some
+/// Index member stores and whole lexical-cell stores by the cell they write, when some
 /// access continues through a loaded value at all.
 ///
 /// A store is followable when the stored value names the object a path
@@ -3111,12 +3650,109 @@ fn prefix_stores(
     mut charge: impl FnMut(SemanticWork) -> Result<(), Interruption>,
 ) -> Result<PrefixStores, Interruption> {
     let mut stores = PrefixStores::default();
+    let semantics = procedure.semantics();
+    let mut lexical_cells = HashMap::<ValueId, Vec<MemoryLocationId>>::new();
+    for location in semantics.memory_locations() {
+        if cancellation.is_cancelled() {
+            return Err(Interruption::Cancelled);
+        }
+        charge(SemanticWork {
+            memory_locations: 1,
+            ..SemanticWork::default()
+        })?;
+        if let MemoryLocationKind::LexicalCell { binding } = location.kind {
+            lexical_cells.entry(binding).or_default().push(location.id);
+        }
+    }
+    if !lexical_cells.is_empty() {
+        // Every address-taken or captured cell has a potentially unindexed
+        // write. Find direct address creation without tracing address uses.
+        for point in semantics.points() {
+            for event in &point.events {
+                if cancellation.is_cancelled() {
+                    return Err(Interruption::Cancelled);
+                }
+                charge(SemanticWork {
+                    events: 1,
+                    ..SemanticWork::default()
+                })?;
+                let binding = match event.effect {
+                    SemanticEffect::Assignment { target, value }
+                        if semantics
+                            .value(target)
+                            .is_some_and(|row| row.kind == SemanticValueKind::Address) =>
+                    {
+                        Some(value)
+                    }
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::AddressOf,
+                        source,
+                        ..
+                    } => Some(source),
+                    SemanticEffect::ValueFlow { target, source, .. }
+                        if semantics
+                            .value(target)
+                            .is_some_and(|row| row.kind == SemanticValueKind::Address) =>
+                    {
+                        Some(source)
+                    }
+                    _ => None,
+                };
+                if let Some(cells) = binding.and_then(|binding| lexical_cells.get(&binding)) {
+                    for &cell in cells {
+                        if cancellation.is_cancelled() {
+                            return Err(Interruption::Cancelled);
+                        }
+                        charge(SemanticWork {
+                            memory_locations: 1,
+                            ..SemanticWork::default()
+                        })?;
+                        stores.incomplete_cells.insert(cell);
+                    }
+                }
+            }
+        }
+    }
+    for capture in semantics.captures() {
+        if cancellation.is_cancelled() {
+            return Err(Interruption::Cancelled);
+        }
+        charge(SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        })?;
+        match capture.captured {
+            CaptureSource::Location(location) => {
+                if matches!(
+                    semantics.memory_location(location).map(|row| &row.kind),
+                    Some(
+                        MemoryLocationKind::LexicalCell { .. } | MemoryLocationKind::Capture { .. }
+                    )
+                ) {
+                    stores.incomplete_cells.insert(location);
+                }
+            }
+            CaptureSource::Value(value) => {
+                if let Some(cells) = lexical_cells.get(&value) {
+                    for &cell in cells {
+                        if cancellation.is_cancelled() {
+                            return Err(Interruption::Cancelled);
+                        }
+                        charge(SemanticWork {
+                            memory_locations: 1,
+                            ..SemanticWork::default()
+                        })?;
+                        stores.incomplete_cells.insert(cell);
+                    }
+                }
+            }
+        }
+    }
     if member_stores.is_empty() {
         return Ok(stores);
     }
     // Index values that language lowering canonicalizes as constants.
     stores.constant_indexes = semantics_constant_indexes(procedure.semantics());
-    let semantics = procedure.semantics();
     let exact_integer = |value| exact_unsigned_integer_origin(semantics, origins, value);
     // Only a base that is itself a loaded value lets a path continue through a
     // cell; without one, no access has a strict-prefix cell.
@@ -3148,7 +3784,14 @@ fn prefix_stores(
             break;
         }
     }
-    if !continues_through_a_load {
+    if !continues_through_a_load
+        && !member_stores.iter().any(|&(location, _, _)| {
+            matches!(
+                semantics.memory_location(location).map(|row| &row.kind),
+                Some(MemoryLocationKind::LexicalCell { .. })
+            )
+        })
+    {
         return Ok(stores);
     }
     use brokk_bifrost_core::analyzer::language_knowledge::UnmarkedMemberStores;
@@ -3159,6 +3802,12 @@ fn prefix_stores(
         knowledge.unmarked_member_stores()
     });
     if unmarked_stores == UnmarkedMemberStores::Unindexed
+        && !member_stores.iter().any(|&(location, _, _)| {
+            matches!(
+                semantics.memory_location(location).map(|row| &row.kind),
+                Some(MemoryLocationKind::LexicalCell { .. })
+            )
+        })
         && !member_stores.iter().any(|&(location, _, _)| {
             matches!(
                 semantics
@@ -4329,7 +4978,7 @@ fn alternative_choice_plans<'location>(
         plans: &mut Vec<Vec<AlternativeChoice>>,
     ) {
         let path = cells.iter().rev().cloned().collect::<Vec<_>>();
-        let candidates = if path.len() < 2 {
+        let candidates = if path.is_empty() {
             Vec::new()
         } else {
             prefix_stores.candidates_for_path(root, &path)
@@ -4678,11 +5327,15 @@ fn indexed_container_endpoint(
 fn element_read_container_endpoint(
     procedure: &ProcedureHandle,
     memory: MemoryLocationId,
+    fresh: &FreshExactContainers,
     location: &AbstractLocation,
     base_tail: AccessPathTail,
     limits: crate::analyzer::semantic::OracleLimits,
 ) -> Result<Option<ValueFlowEndpoint>, SemanticProviderError> {
-    if !keyed_property_reads_container_element(procedure, memory) {
+    if fresh.read_is_fresh(procedure, memory) {
+        return Ok(None);
+    }
+    if !keyed_property_reads_container_element(procedure, memory, fresh) {
         return indexed_container_endpoint(location, base_tail, limits);
     }
     let Some(first_element) = location.path().selectors().iter().position(|selector| {
@@ -4725,7 +5378,7 @@ fn container_endpoint_at(
     Ok(ValueFlowEndpoint::Location(Box::new(container)))
 }
 
-/// The same location with every index selector replaced by the structured
+/// The same location with every element selector replaced by the structured
 /// wildcard.
 ///
 /// This is the cell an access whose subscript the analysis cannot prove reads
@@ -4737,22 +5390,39 @@ fn container_endpoint_at(
 /// store always publishes the wildcard cell and only an *unproven* load reads
 /// it, which keeps two constants apart while never letting an unprovable
 /// subscript be treated as precise.
-fn wildcard_index_endpoint(
+///
+/// An element selector is an index, or a `Property` in a language whose keyed
+/// properties are container elements: Python lowers `d['k']` to a Property
+/// cell and `d[key]` to a dynamic index. Both map to the same wildcard, so a
+/// computed-key read observes a literal-key store (#17345). Store and read
+/// share this rewrite, so nested paths such as `d['a']['b']` and
+/// `d[key]['b']` also meet.
+fn wildcard_element_endpoint(
+    procedure: &ProcedureHandle,
     location: &AbstractLocation,
     limits: crate::analyzer::semantic::OracleLimits,
 ) -> Result<Option<ValueFlowEndpoint>, SemanticProviderError> {
+    let keyed_elements = crate::analyzer::semantic::languages::language_knowledge(
+        procedure.artifact().key().language().language(),
+    )
+    .is_some_and(|support| support.keyed_property_reads_container_element());
+    let is_element = |selector: &AccessSelector| match selector {
+        AccessSelector::Index(_) => true,
+        AccessSelector::Property(_) => keyed_elements,
+        AccessSelector::Field(_) => false,
+    };
     let selectors = location.path().selectors();
-    if !selectors
-        .iter()
-        .any(|selector| matches!(selector, AccessSelector::Index(_)))
-    {
+    if !selectors.iter().any(is_element) {
         return Ok(None);
     }
     let wildcard = selectors
         .iter()
-        .map(|selector| match selector {
-            AccessSelector::Index(_) => AccessSelector::Index(IndexSelector::Any),
-            other => other.clone(),
+        .map(|selector| {
+            if is_element(selector) {
+                AccessSelector::Index(IndexSelector::Any)
+            } else {
+                selector.clone()
+            }
         })
         .collect::<Vec<_>>();
     let path = AccessPath::bounded(
@@ -4767,8 +5437,9 @@ fn wildcard_index_endpoint(
     Ok(Some(ValueFlowEndpoint::Location(Box::new(cell))))
 }
 
-/// The value the language lowering subscripted, for an index access or a
-/// keyed property access whose language treats it as a container element.
+/// The value the language lowering subscripted, for an index access, a keyed
+/// property access whose language treats it as a container element, or a named
+/// member access whose language reads members by key from the base object.
 ///
 /// The container endpoint above is rooted at the access path's *origin*, which
 /// the resolver walks back through assignments; this is the array expression as
@@ -4780,18 +5451,19 @@ fn wildcard_index_endpoint(
 fn element_read_base_value(
     procedure: &ProcedureHandle,
     location: MemoryLocationId,
+    fresh: &FreshExactContainers,
 ) -> Result<Option<ValueHandle>, SemanticProviderError> {
     let Some(row) = procedure.semantics().memory_location(location) else {
         return Ok(None);
     };
+    if !member_read_carries_base_taint(procedure, location, fresh) {
+        return Ok(None);
+    }
     let base = match row.kind {
-        MemoryLocationKind::Index { base, .. } => base,
-        MemoryLocationKind::Property { base, .. }
-            if keyed_property_reads_container_element(procedure, location) =>
-        {
-            base
-        }
-        _ => return Ok(None),
+        MemoryLocationKind::Index { base, .. }
+        | MemoryLocationKind::Property { base, .. }
+        | MemoryLocationKind::Field { base, .. } => base,
+        _ => unreachable!("only member, keyed and indexed loads carry base taint"),
     };
     value_handle(procedure, base).map(Some)
 }
@@ -4883,6 +5555,22 @@ impl ContainerElements {
 /// Whether `candidate` names something strictly inside `root` + `prefix`.
 fn selectors_extend(candidate: &[AccessSelector], prefix: &[AccessSelector]) -> bool {
     candidate.len() > prefix.len() && candidate.starts_with(prefix)
+}
+
+/// The one element selector an exact IR cell names on its container.
+fn exact_cell_selector(
+    procedure: &ProcedureHandle,
+    location: MemoryLocationId,
+) -> Option<AccessSelector> {
+    let row = procedure.semantics().memory_location(location)?;
+    match &row.kind {
+        MemoryLocationKind::Property { key, .. } => Some(AccessSelector::Property(key.clone())),
+        MemoryLocationKind::Index {
+            constant_index: Some(index),
+            ..
+        } => Some(AccessSelector::Index(IndexSelector::Constant(*index))),
+        _ => None,
+    }
 }
 
 /// Direct reads and writes of a capture slot share the exact port carrier
@@ -5119,19 +5807,28 @@ fn append_any_selector(selectors: &mut Vec<AccessSelectorDraft>, summarized: &mu
 }
 
 fn push_flow_relation(
+    staged: &mut WorkStager,
     drafts: &mut Vec<FlowRelationDraft>,
     retained_evidence: &mut usize,
     limits: crate::analyzer::semantic::OracleLimits,
     draft: FlowRelationDraft,
-) -> bool {
+) -> Result<bool, Interruption> {
     if drafts.len() >= limits.provenance_records()
         || retained_evidence.saturating_add(draft.evidence.len()) > limits.evidence_handles()
     {
-        return false;
+        return Ok(false);
     }
+    // A published relation is one retained nested entry, whether it is a
+    // primary event relation or one derived alongside it. Charging it in the
+    // one place that accepts a draft keeps the ledger equal to the relation
+    // arena every producer publishes into.
+    staged.admit(SemanticWork {
+        nested_entries: 1,
+        ..SemanticWork::default()
+    })?;
     *retained_evidence = retained_evidence.saturating_add(draft.evidence.len());
     drafts.push(draft);
-    true
+    Ok(true)
 }
 
 /// How a strong-update query stopped when it did not produce a verdict.
@@ -5139,6 +5836,28 @@ fn push_flow_relation(
 pub enum StrongUpdateStop {
     Interruption(Interruption),
     Provider(SemanticProviderError),
+}
+
+// Observe the relation projection before snapshot validation in integration tests.
+#[cfg(feature = "test-support")]
+type UnvalidatedFlowProjection = Option<(Vec<ValueFlowRelation>, CandidateCoverage)>;
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static UNVALIDATED_FLOW: std::cell::RefCell<Option<UnvalidatedFlowProjection>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn observe_unvalidated_flow<T>(
+    run: impl FnOnce() -> T,
+) -> (T, Vec<ValueFlowRelation>, CandidateCoverage) {
+    UNVALIDATED_FLOW.with(|slot| assert!(slot.borrow_mut().replace(None).is_none()));
+    let result = run();
+    let (relations, coverage) = UNVALIDATED_FLOW
+        .with(|slot| slot.borrow_mut().take().flatten())
+        .expect("projection reached snapshot validation");
+    (result, relations, coverage)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5155,6 +5874,8 @@ fn materialize_flow_snapshot(
     execution_dependent: bool,
     payload_projection: crate::analyzer::semantic::SelectedPayloadProjection,
     pattern_delta: crate::analyzer::semantic::SelectedPatternRelationDelta,
+    refuted_bindings: &HashSet<(ProgramPointId, usize)>,
+    handler_seeds: &HashMap<ValueId, LoadOrigin>,
 ) -> Result<ValueFlowSnapshot, SemanticProviderError> {
     let records = drafts
         .iter()
@@ -5207,6 +5928,12 @@ fn materialize_flow_snapshot(
             Ok(relation)
         })
         .collect::<Result<Vec<_>, SemanticProviderError>>()?;
+    #[cfg(feature = "test-support")]
+    UNVALIDATED_FLOW.with(|slot| {
+        if let Some(observation) = slot.borrow_mut().as_mut() {
+            *observation = Some((relations.clone(), coverage));
+        }
+    });
     ValueFlowSnapshot::with_selected_projections(
         procedure.clone(),
         context.clone(),
@@ -5219,6 +5946,8 @@ fn materialize_flow_snapshot(
         execution_dependent,
         payload_projection,
         pattern_delta,
+        refuted_bindings,
+        handler_seeds,
     )
     .map(|snapshot| snapshot.with_unproven_go_builtin_assumptions(unproven_go_builtin_assumptions))
     .map_err(|error| internal_contract("invalid value-flow snapshot", error))
@@ -5343,6 +6072,19 @@ pub struct BindingBuild {
     #[doc(hidden)]
     pub open: bool,
     #[doc(hidden)]
+    pub open_reasons: Vec<crate::analyzer::semantic::CallBindingPortIncomplete>,
+    #[doc(hidden)]
+    pub incomplete_formals: Option<Vec<ProcedurePortHandle>>,
+    #[doc(hidden)]
+    pub incomplete_actuals: Vec<ValueId>,
+    #[doc(hidden)]
+    pub in_argument_group: bool,
+    #[doc(hidden)]
+    pub open_result: Option<(
+        ValueId,
+        crate::analyzer::semantic::CallBindingPortIncomplete,
+    )>,
+    #[doc(hidden)]
     pub truncated: bool,
     #[doc(hidden)]
     pub has_unproven_relation: bool,
@@ -5359,9 +6101,42 @@ impl BindingBuild {
             retained_evidence: 0,
             retained_entries: 0,
             open,
+            open_reasons: if open {
+                vec![crate::analyzer::semantic::CallBindingPortIncomplete::OpenBinding]
+            } else {
+                Vec::new()
+            },
+            incomplete_formals: if open { None } else { Some(Vec::new()) },
+            incomplete_actuals: Vec::new(),
+            in_argument_group: false,
+            open_result: None,
             truncated: false,
             has_unproven_relation: false,
             gap_quality: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn mark_open(&mut self, reason: crate::analyzer::semantic::CallBindingPortIncomplete) {
+        self.incomplete_formals = None;
+        self.open = true;
+        if !self.open_reasons.contains(&reason) {
+            self.open_reasons.push(reason);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn mark_formal_open(
+        &mut self,
+        formal: ProcedurePortHandle,
+        reason: crate::analyzer::semantic::CallBindingPortIncomplete,
+    ) {
+        self.open = true;
+        if !self.open_reasons.contains(&reason) {
+            self.open_reasons.push(reason);
+        }
+        if let Some(formals) = &mut self.incomplete_formals {
+            formals.push(formal);
         }
     }
 
@@ -5395,10 +6170,26 @@ pub fn materialize_call_bindings(
     call: &crate::analyzer::semantic::CallSiteHandle,
     candidate: &DispatchCandidate,
     context: &OracleCallContext,
-    build: BindingBuild,
+    mut build: BindingBuild,
     coverage: CandidateCoverage,
     limits: crate::analyzer::semantic::OracleLimits,
 ) -> Result<CallBindings, SemanticProviderError> {
+    use crate::analyzer::semantic::CallBindingPortIncomplete;
+    if build.in_argument_group && build.open {
+        build.mark_open(CallBindingPortIncomplete::OpenBinding);
+    }
+    if coverage == CandidateCoverage::Truncated {
+        build.mark_open(CallBindingPortIncomplete::TruncatedBinding);
+    }
+    build.open_reasons.sort_unstable();
+    if let Some(formals) = &mut build.incomplete_formals {
+        let mut seen = HashSet::new();
+        formals.retain(|formal| seen.insert(formal.clone()));
+    }
+    let mut seen = HashSet::new();
+    build
+        .incomplete_actuals
+        .retain(|actual| seen.insert(*actual));
     let records = build
         .relations
         .iter()
@@ -5509,14 +6300,21 @@ pub fn materialize_call_bindings(
             }),
         })
         .collect::<Result<Vec<_>, SemanticProviderError>>()?;
-    CallBindings::new(
+    CallBindings::new_with_open_result(
         call.clone(),
         candidate,
         context.clone(),
         bindings,
         coverage,
+        build.open_result,
         limits,
     )
+    .map(|bindings| {
+        bindings
+            .with_open_reasons(build.open_reasons)
+            .with_incomplete_formals(build.incomplete_formals)
+            .with_incomplete_actuals(build.incomplete_actuals)
+    })
     .map_err(|error| internal_contract("invalid candidate-specific call bindings", error))
 }
 
@@ -5703,7 +6501,7 @@ pub trait RelationProjectionHost {
     ) -> Result<SemanticOutcome<RuntimeKeyedReadResult>, SemanticProviderError>;
 
     /// Whether no same-package declaration shadows a Go predeclared builtin
-    /// the lowering assumed. `false` keeps the procedure open.
+    /// function or type the lowering assumed. `false` keeps the procedure open.
     fn go_builtin_scope_absent(
         &self,
         procedure: &ProcedureHandle,
@@ -5819,7 +6617,7 @@ pub trait RelationProjectionHost {
         _receiver_class: &str,
         _request: &mut SemanticRequest<'_>,
     ) -> Result<
-        Option<Arc<crate::analyzer::semantic_model::CollectionFlowContract>>,
+        Option<Arc<brokk_bifrost_semantic_api::analyzer::semantic_model::CollectionFlowContract>>,
         SemanticProviderError,
     > {
         Ok(None)
@@ -5913,17 +6711,19 @@ pub struct GapSweep {
     pub(crate) store_bases: Option<LocalStoreBases>,
 }
 
-/// The query-time proof shared by snapshot projection and openness sweeps.
-/// The host owns the workspace read; its bounded lookup charges work and
-/// observes cancellation through the supplied stager and token.
-fn unproven_go_builtin_assumptions(
+/// The identifiers read with their universe meaning that are not proven free
+/// of a same-package declaration. The host owns the workspace read; its
+/// bounded lookup charges work and observes cancellation through the supplied
+/// stager and token.
+#[doc(hidden)]
+pub fn unproven_go_builtin_assumptions(
     host: &dyn RelationProjectionHost,
     procedure: &ProcedureHandle,
     limit: usize,
     staged: &mut WorkStager,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
-) -> Result<bool, Interruption> {
-    let mut open = false;
+) -> Result<Vec<crate::analyzer::semantic::GoPredeclaredBuiltin>, Interruption> {
+    let mut unproven = Vec::new();
     for builtin in procedure
         .artifact()
         .go_predeclared_builtin_assumptions()
@@ -5931,10 +6731,10 @@ fn unproven_go_builtin_assumptions(
         .copied()
     {
         if !host.go_builtin_scope_absent(procedure, builtin, limit, staged, cancellation)? {
-            open = true;
+            unproven.push(builtin);
         }
     }
-    Ok(open)
+    Ok(unproven)
 }
 
 /// Prove one logical obligation. Uniform abort closure uses the stored row;
@@ -5946,6 +6746,26 @@ pub fn logical_gap_is_discharged(
     request: &mut SemanticRequest<'_>,
     inert: &mut Option<InertDropGlueMemo>,
 ) -> Result<GapDischargeVerdict, SemanticProviderError> {
+    logical_gap_is_discharged_with(logical, procedure, request, |request| {
+        if logical.member.is_some() {
+            host.cleanup_member_discharged(logical.key(), procedure, request)
+        } else {
+            host.inert_drop_glue_discharged(logical.base, procedure, request, inert)
+        }
+    })
+}
+
+/// The shared logical-gap decision with a caller-supplied proof capability.
+/// Admission, implicit aborts and request-stop conversion remain one algorithm.
+#[doc(hidden)]
+pub fn logical_gap_is_discharged_with(
+    logical: crate::analyzer::semantic::LogicalGapRef<'_>,
+    procedure: &ProcedureHandle,
+    request: &mut SemanticRequest<'_>,
+    discharge: impl FnOnce(
+        &mut SemanticRequest<'_>,
+    ) -> Result<GapDischargeVerdict, SemanticProviderError>,
+) -> Result<GapDischargeVerdict, SemanticProviderError> {
     if logical.member.is_some() && procedure.semantics().logical_gap(logical.key()).is_none() {
         return Ok(GapDischargeVerdict::Undischarged);
     }
@@ -5956,10 +6776,8 @@ pub fn logical_gap_is_discharged(
         abort_paths_run_user_code(procedure.semantics()),
     ) {
         GapDischargeVerdict::Discharged
-    } else if logical.member.is_some() {
-        host.cleanup_member_discharged(logical.key(), procedure, request)?
     } else {
-        host.inert_drop_glue_discharged(logical.base, procedure, request, inert)?
+        discharge(request)?
     };
     Ok(
         if request.stop_observed()
@@ -6006,7 +6824,7 @@ pub fn sweep_procedure_gaps(
         staged,
         request.cancellation,
     ) {
-        Ok(open) => open,
+        Ok(unproven) => !unproven.is_empty(),
         Err(stop) => {
             interrupted = Some(stop);
             true
@@ -6297,6 +7115,8 @@ pub fn project_procedure_relations(
         ..SemanticWork::default()
     });
     let mut interrupted = None;
+    let (fresh, fresh_work) = FreshExactContainers::new(procedure);
+    staged.charge_work(fresh_work);
 
     let payload_outcome =
         host.selected_payload_projection(procedure, &mut staged.request(request.cancellation))?;
@@ -6476,6 +7296,7 @@ pub fn project_procedure_relations(
     // relation list lacks a relation, which the snapshot records for readers
     // that treat an Open snapshot's relations as complete.
     let mut untransported_return_member = false;
+    let mut recaptured_capture_slot = false;
     // #2444 slice 2: the member carriers this procedure named, and the
     // events that read a whole value some consumption passes on. The
     // collapse relations that join them are published after this pass,
@@ -6483,6 +7304,10 @@ pub fn project_procedure_relations(
     // event order while preceding it in execution order.
     let mut container_elements = ContainerElements::default();
     let mut container_reads: Vec<ContainerRead> = Vec::new();
+    // Neither host creates proof state when this procedure has no stamped
+    // stores. A table is allocated lazily only for a verified occurrence.
+    let has_certified_writes = !procedure.semantics().certified_indexed_writes().is_empty();
+    let mut certified_writes: Option<CertifiedIndexedWriteProofs> = None;
     // The point sweep and the container collapse run in their own frame. Their
     // locals are dead before the receiver resolution below calls into the
     // resolver, but a debug build would keep them under it (#11691).
@@ -6518,7 +7343,6 @@ pub fn project_procedure_relations(
                     let (proof, completeness) = evidence_quality(std::slice::from_ref(&evidence));
                     for row in &selected.relations {
                         if let Err(stop) = staged.admit(SemanticWork {
-                            nested_entries: 1,
                             evidence: 1,
                             ..SemanticWork::default()
                         }) {
@@ -6543,9 +7367,22 @@ pub fn project_procedure_relations(
                             memory_origin: None,
                             evidence: vec![evidence.clone()],
                         };
-                        if !push_flow_relation(&mut drafts, &mut retained_evidence, limits, draft) {
-                            truncated = true;
-                            break 'points;
+                        match push_flow_relation(
+                            &mut staged,
+                            &mut drafts,
+                            &mut retained_evidence,
+                            limits,
+                            draft,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                truncated = true;
+                                break 'points;
+                            }
+                            Err(stop) => {
+                                interrupted = Some(stop);
+                                break 'points;
+                            }
                         }
                     }
                     continue;
@@ -6554,7 +7391,6 @@ pub fn project_procedure_relations(
                     let evidence = evidence_handle(procedure, event.evidence)?;
                     let (proof, completeness) = evidence_quality(std::slice::from_ref(&evidence));
                     if let Err(stop) = staged.admit(SemanticWork {
-                        nested_entries: 1,
                         evidence: 1,
                         ..SemanticWork::default()
                     }) {
@@ -6579,9 +7415,22 @@ pub fn project_procedure_relations(
                         memory_origin: None,
                         evidence: vec![evidence],
                     };
-                    if !push_flow_relation(&mut drafts, &mut retained_evidence, limits, draft) {
-                        truncated = true;
-                        break 'points;
+                    match push_flow_relation(
+                        &mut staged,
+                        &mut drafts,
+                        &mut retained_evidence,
+                        limits,
+                        draft,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            truncated = true;
+                            break 'points;
+                        }
+                        Err(stop) => {
+                            interrupted = Some(stop);
+                            break 'points;
+                        }
                     }
                     continue;
                 }
@@ -6591,12 +7440,12 @@ pub fn project_procedure_relations(
                 let mut alternative_paths_truncated = false;
                 let mut backing_store_candidates = false;
                 let mut opaque_prefix = false;
+                let mut incomplete_whole_cell = false;
                 let relation_work = match &event.effect {
                     SemanticEffect::Assignment { .. } | SemanticEffect::ValueFlow { .. } => {
                         Some(SemanticWork {
                             values: 2,
                             evidence: 1,
-                            nested_entries: 1,
                             ..SemanticWork::default()
                         })
                     }
@@ -6611,7 +7460,6 @@ pub fn project_procedure_relations(
                         Some(SemanticWork {
                             values: 2,
                             evidence: 1,
-                            nested_entries: 1,
                             ..SemanticWork::default()
                         })
                     }
@@ -6619,7 +7467,6 @@ pub fn project_procedure_relations(
                         values: 1,
                         allocations: 1,
                         evidence: 1,
-                        nested_entries: 1,
                         ..SemanticWork::default()
                     }),
                     SemanticEffect::MemoryLoad { location, .. }
@@ -6703,6 +7550,14 @@ pub fn project_procedure_relations(
                             }
                         }
                         opaque_prefix = paths.iter().any(|path| path.opaque_prefix);
+                        incomplete_whole_cell =
+                            matches!(event.effect, SemanticEffect::MemoryLoad { .. })
+                                && paths.iter().any(|path| {
+                                    path.selectors.is_empty()
+                                        && CellRoot::of(&path.root).cell_id().is_some_and(|cell| {
+                                            prefix_stores.cell_is_incomplete(cell)
+                                        })
+                                });
                         let mut resolved = paths.remove(0);
                         if matches!(event.effect, SemanticEffect::MemoryLoad { .. })
                             && let Some(original) = resolved.original_cell.take()
@@ -6715,7 +7570,6 @@ pub fn project_procedure_relations(
                         let work = SemanticWork {
                             values: 1,
                             evidence: 1,
-                            nested_entries: 1,
                             ..SemanticWork::default()
                         };
                         access_path = Some(resolved);
@@ -6732,6 +7586,18 @@ pub fn project_procedure_relations(
                                 ..SemanticWork::default()
                             },
                             CaptureSource::Location(location) => {
+                                let row = procedure
+                                    .semantics()
+                                    .memory_location(location)
+                                    .ok_or_else(|| {
+                                        SemanticProviderError::internal(
+                                            "capture source has a stale location ID",
+                                        )
+                                    })?;
+                                if matches!(row.kind, MemoryLocationKind::Capture { .. }) {
+                                    recaptured_capture_slot = true;
+                                    continue;
+                                }
                                 let resolved = match resolve_access_path(
                                     location,
                                     origins,
@@ -6767,14 +7633,12 @@ pub fn project_procedure_relations(
                             procedures: 1,
                             captures: 1,
                             evidence: 1,
-                            nested_entries: 1,
                             ..SemanticWork::default()
                         }))
                     }
                     SemanticEffect::Throw { value: Some(_) } => Some(SemanticWork {
                         values: 1,
                         evidence: 1,
-                        nested_entries: 1,
                         ..SemanticWork::default()
                     }),
                     SemanticEffect::CallContinuation {
@@ -6784,7 +7648,6 @@ pub fn project_procedure_relations(
                         Some(SemanticWork {
                             values: 1,
                             evidence: 1,
-                            nested_entries: 1,
                             ..SemanticWork::default()
                         })
                     }
@@ -6859,6 +7722,12 @@ pub fn project_procedure_relations(
                 if opaque_prefix {
                     completeness = EvidenceCompleteness::Partial(
                         "a store to a prefix of the access path cannot be followed".into(),
+                    );
+                    open = true;
+                }
+                if incomplete_whole_cell {
+                    completeness = EvidenceCompleteness::Partial(
+                        "a captured or address-taken cell may have unindexed writes".into(),
                     );
                     open = true;
                 }
@@ -7084,7 +7953,7 @@ pub fn project_procedure_relations(
                     // origin; the container carries one it acquired at or
                     // before that origin, and is also what a store through
                     // an unprovable subscript marks.
-                    if let Some(base) = element_read_base_value(procedure, *memory)? {
+                    if let Some(base) = element_read_base_value(procedure, *memory, &fresh)? {
                         smashed.push(DerivedRelation {
                             kind: ValueFlowRelationKind::MemoryLoad,
                             memory_role: Some(MemoryRelationRole::Supplemental),
@@ -7099,6 +7968,7 @@ pub fn project_procedure_relations(
                         if let Some(container) = element_read_container_endpoint(
                             procedure,
                             *memory,
+                            &fresh,
                             &facts.location,
                             facts.base_tail,
                             limits,
@@ -7116,8 +7986,10 @@ pub fn project_procedure_relations(
                         // cell every store also writes. A proven-constant
                         // subscript does not, which is what keeps #2191's
                         // constant-index separation intact.
+                        let fresh_exact = fresh.read_is_fresh(procedure, *memory);
                         if facts.unproven_index
-                            && let Some(cell) = wildcard_index_endpoint(&facts.location, limits)?
+                            && !fresh_exact
+                            && let Some(cell) = wildcard_element_endpoint(procedure, &facts.location, limits)?
                         {
                             smashed.push(DerivedRelation {
                                 kind: ValueFlowRelationKind::MemoryLoad,
@@ -7202,13 +8074,20 @@ pub fn project_procedure_relations(
                             )),
                         });
                     }
+                    // A fresh exact container has no dynamic access anywhere
+                    // in the procedure, so no read can observe its wildcard or
+                    // container cells. Publishing those marks would only let a
+                    // summarized access to the same container see every entry.
+                    let fresh_exact = fresh.read_is_fresh(procedure, *memory);
                     for facts in std::iter::once(&primary).chain(alternatives.iter()) {
                         summary |= facts.summary;
                         exact_index |= facts.unproven_index;
                         // #2453, the write direction. Every element store also
                         // writes the wildcard cell, which is what an
                         // unprovable subscript later reads.
-                        if let Some(cell) = wildcard_index_endpoint(&facts.location, limits)? {
+                        if !fresh_exact
+                            && let Some(cell) = wildcard_element_endpoint(procedure, &facts.location, limits)?
+                        {
                             smashed.push(DerivedRelation {
                                 kind: ValueFlowRelationKind::MemoryStore,
                                 memory_role: Some(MemoryRelationRole::Supplemental),
@@ -7228,7 +8107,8 @@ pub fn project_procedure_relations(
                         // stands for whichever element was written: a later
                         // literal read must observe it, so a store whose path
                         // holds one at any depth marks the container too.
-                        if (facts.unproven_index || facts.through_aggregate_index)
+                        if !fresh_exact
+                            && (facts.unproven_index || facts.through_aggregate_index)
                             && let Some(container) =
                                 indexed_container_endpoint(&facts.location, facts.base_tail, limits)?
                         {
@@ -7392,20 +8272,41 @@ pub fn project_procedure_relations(
                     && let ValueFlowEndpoint::Location(stored_location) = &target
                     && stored_location.path().is_exact()
                 {
-                    let bases = store_bases
-                        .get_or_insert_with(|| LocalStoreBases::derive(procedure.semantics()));
-                    match host.store_holds_strong_update(
-                        procedure,
-                        context,
-                        &relation_point,
-                        event_index,
-                        *location,
-                        *value,
-                        bases,
-                        origins.binding_origins,
-                        &mut staged,
-                        request.cancellation,
-                    ) {
+                    let verdict = if let Some(cert) = has_certified_writes
+                        .then(|| procedure.semantics().certified_indexed_write(*location))
+                        .flatten()
+                    {
+                        certified_writes
+                            .get_or_insert_default()
+                            .proves_strong_update(
+                                procedure,
+                                context,
+                                &relation_point,
+                                &evidence,
+                                cert,
+                                &target,
+                                origins,
+                                limits,
+                                &mut staged,
+                                request.cancellation,
+                            )
+                    } else {
+                        let bases = store_bases
+                            .get_or_insert_with(|| LocalStoreBases::derive(procedure.semantics()));
+                        host.store_holds_strong_update(
+                            procedure,
+                            context,
+                            &relation_point,
+                            event_index,
+                            *location,
+                            *value,
+                            bases,
+                            origins.binding_origins,
+                            &mut staged,
+                            request.cancellation,
+                        )
+                    };
+                    match verdict {
                         Ok(strong) => strong,
                         Err(StrongUpdateStop::Provider(error)) => return Err(error),
                         Err(StrongUpdateStop::Interruption(stop)) => {
@@ -7523,9 +8424,22 @@ pub fn project_procedure_relations(
                     memory_origin,
                     evidence: vec![evidence.clone()],
                 };
-                if !push_flow_relation(&mut drafts, &mut retained_evidence, limits, draft) {
-                    truncated = true;
-                    break 'points;
+                match push_flow_relation(
+                    &mut staged,
+                    &mut drafts,
+                    &mut retained_evidence,
+                    limits,
+                    draft,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        truncated = true;
+                        break 'points;
+                    }
+                    Err(stop) => {
+                        interrupted = Some(stop);
+                        break 'points;
+                    }
                 }
                 // #2453: the smashed-container relations derived from this same
                 // access. They are published after the access they derive from
@@ -7574,9 +8488,22 @@ pub fn project_procedure_relations(
                         memory_origin,
                         evidence: vec![evidence.clone()],
                     };
-                    if !push_flow_relation(&mut drafts, &mut retained_evidence, limits, draft) {
-                        truncated = true;
-                        break 'points;
+                    match push_flow_relation(
+                        &mut staged,
+                        &mut drafts,
+                        &mut retained_evidence,
+                        limits,
+                        draft,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            truncated = true;
+                            break 'points;
+                        }
+                        Err(stop) => {
+                            interrupted = Some(stop);
+                            break 'points;
+                        }
                     }
                 }
                 if alternative_paths_truncated {
@@ -7608,14 +8535,21 @@ pub fn project_procedure_relations(
                 }
                 let mut visited_values = HashSet::new();
                 let mut choice_index = 0usize;
-                let (root, prefix, summarized, collapse_read) = match walk_value_origin(
+                let origin = walk_value_origin(
                     &load_origins,
                     read.value,
                     &mut visited_values,
                     exact_integer,
                     &[],
                     &mut choice_index,
-                ) {
+                );
+                let fresh_exact_read = match &origin {
+                    ValueOriginWalk::Load { location, .. } => {
+                        fresh.read_is_fresh(procedure, *location)
+                    }
+                    _ => false,
+                };
+                let (root, prefix, summarized, collapse_read) = match origin {
                     ValueOriginWalk::Root {
                         value,
                         offset,
@@ -7659,6 +8593,8 @@ pub fn project_procedure_relations(
                     ValueOriginWalk::Load { location, .. } => {
                         // The whole value was loaded out of memory, so the
                         // object it denotes is whatever that load names.
+                        let cell = location;
+                        let fresh_exact = fresh_exact_read;
                         match resolve_access_path(
                             location,
                             origins,
@@ -7679,13 +8615,24 @@ pub fn project_procedure_relations(
                             AccessPathResolution::Resolved(resolved) => {
                                 let (location, summary) =
                                     materialize_abstract_location(procedure, resolved, limits)?;
+                                // A fresh exact load names one element cell. Use
+                                // that cell's own selector as the collapse prefix
+                                // so strict descendants still project while
+                                // siblings and the whole container do not, even
+                                // when the resolver had to summarize the path.
+                                let (prefix, summary) = if fresh_exact {
+                                    match exact_cell_selector(procedure, cell) {
+                                        Some(selector) => (vec![selector], false),
+                                        None => (location.path().selectors().to_vec(), summary),
+                                    }
+                                } else {
+                                    (location.path().selectors().to_vec(), summary)
+                                };
                                 (
                                     location.path().root().clone(),
-                                    location.path().selectors().to_vec(),
+                                    prefix.clone(),
                                     summary,
-                                    Some(CollapseRead::Load(
-                                        location.path().selectors().to_vec().into_boxed_slice(),
-                                    )),
+                                    Some(CollapseRead::Load(prefix.into_boxed_slice())),
                                 )
                             }
                             AccessPathResolution::Interrupted(stop) => {
@@ -7763,7 +8710,12 @@ pub fn project_procedure_relations(
                     // A return projection needs producer-stated contents.
                     // Merely observing a field does not establish a stored
                     // payload to transport into a new return-port location.
-                    if (return_port.is_some() && !element.has_stored_contents)
+                    // A fresh exact read projects only descendant cells this
+                    // procedure actually wrote. An unstored descendant is an
+                    // observation of the element (for example its method), and
+                    // an index selector in its path cannot prove separation
+                    // from a sibling's store.
+                    if ((return_port.is_some() || fresh_exact_read) && !element.has_stored_contents)
                         || !(admitted_by_root || via_alternative)
                         || !selectors_extend(element.location.path().selectors(), &prefix)
                     {
@@ -7802,7 +8754,6 @@ pub fn project_procedure_relations(
                         values: 1,
                         memory_locations: 1 + usize::from(return_port.is_some()),
                         evidence: 1,
-                        nested_entries: 1,
                         ..SemanticWork::default()
                     }) {
                         interrupted = Some(stop);
@@ -7898,9 +8849,22 @@ pub fn project_procedure_relations(
                         memory_origin,
                         evidence: vec![read.evidence.clone()],
                     };
-                    if !push_flow_relation(&mut drafts, &mut retained_evidence, limits, draft) {
-                        truncated = true;
-                        break 'reads;
+                    match push_flow_relation(
+                        &mut staged,
+                        &mut drafts,
+                        &mut retained_evidence,
+                        limits,
+                        draft,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            truncated = true;
+                            break 'reads;
+                        }
+                        Err(stop) => {
+                            interrupted = Some(stop);
+                            break 'reads;
+                        }
                     }
                 }
             }
@@ -7908,6 +8872,11 @@ pub fn project_procedure_relations(
         Ok(())
     };
     sweep_points()?;
+    // The singleton table is request-local scratch, not part of the returned
+    // snapshot. Refunding it preserves the work and peak used by memo replay.
+    if let Some(certified_writes) = certified_writes {
+        certified_writes.release(&mut staged);
+    }
 
     let mut member_receivers = Vec::new();
     if interrupted.is_none() {
@@ -8056,13 +9025,6 @@ pub fn project_procedure_relations(
     // so every snapshot consumer observes the same call-side storage effects.
     'receivers: for receiver in &member_receivers {
         for transfer in receiver.transfers() {
-            if let Err(stop) = staged.admit(SemanticWork {
-                nested_entries: 1,
-                ..SemanticWork::default()
-            }) {
-                interrupted = Some(stop);
-                break 'receivers;
-            }
             let call = procedure
                 .semantics()
                 .call_site(receiver.call().id())
@@ -8085,9 +9047,22 @@ pub fn project_procedure_relations(
                 memory_origin: None,
                 evidence: vec![evidence_handle(procedure, call.evidence)?],
             };
-            if !push_flow_relation(&mut drafts, &mut retained_evidence, limits, draft) {
-                truncated = true;
-                break 'receivers;
+            match push_flow_relation(
+                &mut staged,
+                &mut drafts,
+                &mut retained_evidence,
+                limits,
+                draft,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    truncated = true;
+                    break 'receivers;
+                }
+                Err(stop) => {
+                    interrupted = Some(stop);
+                    break 'receivers;
+                }
             }
         }
     }
@@ -8130,15 +9105,128 @@ pub fn project_procedure_relations(
                 memory_origin: None,
                 evidence: vec![evidence_handle(procedure, call.evidence)?],
             };
-            if !push_flow_relation(&mut drafts, &mut retained_evidence, limits, draft) {
-                truncated = true;
-                drafts.truncate(cells_start);
-                collection_cells.clear();
-                break 'cells;
+            match push_flow_relation(
+                &mut staged,
+                &mut drafts,
+                &mut retained_evidence,
+                limits,
+                draft,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let dropped = drafts.len().saturating_sub(cells_start);
+                    if dropped > 0 {
+                        staged.budget.release_admission(SemanticWork {
+                            nested_entries: dropped,
+                            ..SemanticWork::default()
+                        });
+                    }
+                    drafts.truncate(cells_start);
+                    collection_cells.clear();
+                    truncated = true;
+                    break 'cells;
+                }
+                Err(stop) => {
+                    let dropped = drafts.len().saturating_sub(cells_start);
+                    if dropped > 0 {
+                        staged.budget.release_admission(SemanticWork {
+                            nested_entries: dropped,
+                            ..SemanticWork::default()
+                        });
+                    }
+                    drafts.truncate(cells_start);
+                    collection_cells.clear();
+                    interrupted = Some(stop);
+                    break 'cells;
+                }
             }
         }
     }
-    open |= untransported_return_member;
+    // Bind storage only; transfers themselves remain call-owned and are
+    // interpreted by each query under its policy. Reuse this projection's
+    // origin facts so ordinary indexed accesses and these slots agree.
+    let mut closed_call_slots = Vec::new();
+    let certified_calls = procedure.semantics().certified_calls();
+    if !certified_calls.is_empty() && interrupted.is_none() && !truncated {
+        use crate::analyzer::semantic::{
+            CallContinuationKind, ClosedCallInput, ClosedCallOutput, ClosedCallSlots,
+            closed_call_transfer,
+        };
+        let mut slot_admissions = ClosedCallSlotAdmissions::default();
+        for certificate in certified_calls {
+            let call = procedure
+                .semantics()
+                .call_site(certificate.call())
+                .expect("a validated certified call names a live call site");
+            let cert = certificate.transfer();
+            let transfer = closed_call_transfer(Some(cert), CallContinuationKind::Normal)
+                .expect("an exact certificate has a normal transfer");
+            let mut indices = transfer.overwritten_slots;
+            for edge in transfer.edges {
+                if let ClosedCallInput::ReceiverSlot(slot) = edge.from {
+                    indices.push(slot);
+                }
+                if let ClosedCallOutput::ReceiverSlot(slot) = edge.to {
+                    indices.push(slot);
+                }
+            }
+            indices.sort_unstable();
+            indices.dedup();
+            let mut bound = Vec::with_capacity(indices.len());
+            let mut available = true;
+            for index in indices {
+                let Some(receiver) = call.receiver else {
+                    available = false;
+                    break;
+                };
+                match canonical_closed_call_slot(
+                    procedure,
+                    receiver,
+                    cert.allocation(),
+                    index,
+                    origins,
+                    limits,
+                    request.cancellation,
+                    |work| {
+                        staged.charge_work(work);
+                        Ok(())
+                    },
+                ) {
+                    Ok(Some(location)) => bound.push((index, location)),
+                    Ok(None) => {
+                        available = false;
+                        break;
+                    }
+                    Err(stop) => {
+                        interrupted = Some(stop);
+                        available = false;
+                        break;
+                    }
+                }
+            }
+            if interrupted.is_some() {
+                closed_call_slots.clear();
+                slot_admissions.discard(&mut staged);
+                break;
+            }
+            // Every call retains a row, even when no slot could be bound.
+            // Drop the partial bindings before admission so only the row and
+            // slots actually retained by the snapshot consume its allowance.
+            let bound = available.then_some(bound);
+            if let Err(stop) = slot_admissions.admit(&mut staged, bound.as_deref()) {
+                interrupted = Some(stop);
+                closed_call_slots.clear();
+                slot_admissions.discard(&mut staged);
+                break;
+            }
+            let slots = match bound {
+                Some(bound) => ClosedCallSlots::Available(bound.into_boxed_slice()),
+                None => ClosedCallSlots::Unavailable,
+            };
+            closed_call_slots.push((call.id, slots));
+        }
+    }
+    open |= untransported_return_member || recaptured_capture_slot;
     let has_unproven_relation = drafts.iter().any(|draft| {
         !matches!(draft.payload.proof, ProofStatus::Proven)
             || !matches!(draft.payload.completeness, EvidenceCompleteness::Complete)
@@ -8156,7 +9244,7 @@ pub fn project_procedure_relations(
     } else {
         CandidateCoverage::Exhaustive
     };
-    let snapshot = materialize_flow_snapshot(
+    let mut snapshot = materialize_flow_snapshot(
         procedure,
         context,
         drafts,
@@ -8169,8 +9257,18 @@ pub fn project_procedure_relations(
         execution_dependent,
         payload_projection,
         pattern_delta,
-    )?
-    .with_untransported_return_member(untransported_return_member);
+        &refuted_bindings,
+        handler_bindings.binder_origins(),
+    )?;
+    if untransported_return_member {
+        snapshot = snapshot.with_omission_cause(crate::analyzer::semantic::oracle::value_flow::ValueFlowOmissionCause::UntransportedReturnMember);
+    }
+    if recaptured_capture_slot {
+        snapshot = snapshot.with_omission_cause(crate::analyzer::semantic::oracle::value_flow::ValueFlowOmissionCause::RecapturedCaptureSlot);
+    }
+    if !closed_call_slots.is_empty() {
+        snapshot = snapshot.with_closed_call_slots(closed_call_slots);
+    }
     *request.budget = staged.budget;
     Ok(publish_flow_outcome(
         snapshot,

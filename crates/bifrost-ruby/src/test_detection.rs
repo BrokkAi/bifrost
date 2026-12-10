@@ -14,16 +14,15 @@ use brokk_bifrost_core::analyzer::model::{
     TestAssertionAnalysis, TestAssertionSmell, TestAssertionWeights,
 };
 use brokk_bifrost_core::analyzer::test_assertions::{
-    TestAssertionSignal, append_test_assertion_findings, compact_assertion_excerpt,
+    CommonTestAssertionKind, classify_common_test_assertion,
 };
-use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, walk_named_tree_preorder};
+use brokk_bifrost_core::analyzer::test_detection::{
+    AssertionShape, TestCase, TestCaseMatch, TestSyntax, detect_test_assertion_smells,
+    tree_contains_tests,
+};
 use tree_sitter::Node;
 
-const TEST_ASSERTION_EXCERPT_MAX_LEN: usize = 180;
 const RSPEC_DESCRIPTION_MAX_LEN: usize = 180;
-const MIN_RUBY_ASSERTION_NODE_BUDGET: usize = 10_000;
-const MAX_RUBY_ASSERTION_NODE_BUDGET: usize = 1_000_000;
-const RUBY_ASSERTION_NODES_PER_CANDIDATE: usize = 100;
 
 const MINITEST_ASSERTION_METHODS: &[&str] = &[
     "assert",
@@ -72,31 +71,10 @@ const MINITEST_ASSERTION_METHODS: &[&str] = &[
 /// assertion-like text in comments and strings cannot classify a file as a
 /// test.
 pub fn ruby_contains_tests(root: Node<'_>, source: &str) -> bool {
-    let mut found = false;
-    walk_named_tree_preorder(root, true, |node| {
-        found = match node.kind() {
-            "method" => {
-                ruby_method_name(node, source).is_some_and(|name| name.starts_with("test_"))
-            }
-            "class" => ruby_test_superclass(node, source),
-            "call" => ruby_test_marker_call(node, source),
-            _ => false,
-        };
-        if found {
-            WalkControl::Break
-        } else {
-            WalkControl::Continue
-        }
-    });
-    found
+    tree_contains_tests(root, source, &RubyTestSyntax)
 }
 
-#[derive(Clone)]
-struct RubyTestCase<'tree> {
-    name: String,
-    body: Node<'tree>,
-    start_byte: usize,
-}
+struct RubyTestSyntax;
 
 pub fn detect_ruby_test_assertion_smells(
     file: &ProjectFile,
@@ -119,72 +97,64 @@ pub fn detect_ruby_test_assertion_smells_limited(
             truncated: false,
         };
     };
-    let mut findings = Vec::new();
-    let mut inspected_candidates = 0usize;
-    let mut remaining_nodes = ruby_assertion_node_budget(max_candidates);
-    let mut truncated = false;
-    walk_named_tree_preorder(tree.root_node(), true, |node| {
-        if remaining_nodes == 0 {
-            truncated = true;
-            return WalkControl::Break;
+    detect_test_assertion_smells(
+        file,
+        tree.root_node(),
+        source,
+        weights,
+        &RubyTestSyntax,
+        max_candidates,
+    )
+}
+
+impl TestSyntax for RubyTestSyntax {
+    fn test_case<'tree>(&self, node: Node<'tree>, source: &'tree str) -> TestCaseMatch<'tree> {
+        ruby_test_case(node, source).map_or(TestCaseMatch::NotTest, TestCaseMatch::Test)
+    }
+    fn is_test_evidence(&self, node: Node<'_>, source: &str) -> bool {
+        match node.kind() {
+            "method" => {
+                ruby_method_name(node, source).is_some_and(|name| name.starts_with("test_"))
+            }
+            "class" => ruby_test_superclass(node, source),
+            "call" => ruby_test_marker_call(node, source),
+            _ => false,
         }
-        remaining_nodes -= 1;
-        if let Some(test_case) = ruby_test_case(node, source) {
-            if inspected_candidates >= max_candidates {
-                truncated = true;
-                return WalkControl::Break;
-            }
-            let remaining = max_candidates - inspected_candidates;
-            let assertions = collect_ruby_assertions_limited(
-                test_case.body,
-                source,
-                weights,
-                remaining,
-                &mut remaining_nodes,
-            );
-            if assertions.truncated {
-                truncated = true;
-                return WalkControl::Break;
-            }
-            inspected_candidates += assertions.signals.len().max(1);
-            analyze_ruby_test_case(
-                file,
-                source,
-                test_case,
-                weights,
-                assertions.signals,
-                &mut findings,
-            );
-            if findings.len() > max_candidates {
-                findings.truncate(max_candidates);
-                truncated = true;
-            }
-            if truncated {
-                WalkControl::Break
-            } else {
-                WalkControl::SkipChildren
-            }
-        } else {
-            WalkControl::Continue
-        }
-    });
-    TestAssertionAnalysis {
-        findings,
-        inspected_candidates: Some(inspected_candidates),
-        truncated,
+    }
+    // Class, module and singleton-class bodies run when evaluation reaches
+    // them, so only method definitions and deferred callables are foreign.
+    fn is_foreign_scope(&self, node: Node<'_>, source: &str) -> bool {
+        matches!(node.kind(), "method" | "singleton_method") || ruby_deferred_callable(node, source)
+    }
+    fn assertion<'tree>(
+        &self,
+        node: Node<'tree>,
+        source: &str,
+        weights: &TestAssertionWeights,
+    ) -> Option<AssertionShape<'tree>> {
+        (node.kind() == "call")
+            .then(|| ruby_assertion_shape(node, source, weights))
+            .flatten()
+    }
+    fn is_constant_literal(&self, node: Node<'_>, _: &str) -> bool {
+        ruby_scalar_literal(node)
+    }
+    fn static_string_len(&self, node: Node<'_>, _: &str) -> Option<usize> {
+        ruby_static_string_content_node(node)
+            .map(|content| content.end_byte() - content.start_byte())
     }
 }
 
-fn ruby_test_case<'tree>(node: Node<'tree>, source: &'tree str) -> Option<RubyTestCase<'tree>> {
+fn ruby_test_case<'tree>(node: Node<'tree>, source: &'tree str) -> Option<TestCase<'tree>> {
     if node.kind() == "method" {
         let name = ruby_method_name(node, source)?;
         if !name.starts_with("test_") {
             return None;
         }
-        return Some(RubyTestCase {
+        return Some(TestCase {
             name: bounded_test_case_name(name),
             body: node.child_by_field_name("body").unwrap_or(node),
-            start_byte: node.start_byte(),
+            node,
         });
     }
     if node.kind() != "call" || call_receiver(node).is_some() {
@@ -200,112 +170,77 @@ fn ruby_test_case<'tree>(node: Node<'tree>, source: &'tree str) -> Option<RubyTe
         .map(|content| ruby_node_text(content, source))
         .filter(|description| !description.is_empty())
         .unwrap_or(method);
-    Some(RubyTestCase {
+    Some(TestCase {
         name: bounded_test_case_name(description),
         body: block.child_by_field_name("body").unwrap_or(block),
-        start_byte: node.start_byte(),
+        node,
     })
 }
 
-fn analyze_ruby_test_case(
-    file: &ProjectFile,
-    source: &str,
-    test_case: RubyTestCase<'_>,
-    weights: &TestAssertionWeights,
-    assertions: Vec<TestAssertionSignal>,
-    out: &mut Vec<TestAssertionSmell>,
-) {
-    let symbol = format!("{}::{}", file, test_case.name);
-    append_test_assertion_findings(
-        file,
-        symbol,
-        compact_assertion_excerpt(
-            ruby_node_text(test_case.body, source),
-            TEST_ASSERTION_EXCERPT_MAX_LEN,
-        ),
-        test_case.start_byte,
-        &assertions,
-        weights,
-        out,
-    );
-}
-
-struct RubyAssertionCollection {
-    signals: Vec<TestAssertionSignal>,
-    truncated: bool,
-}
-
-fn collect_ruby_assertions_limited(
-    body: Node<'_>,
+fn ruby_assertion_shape<'tree>(
+    call: Node<'tree>,
     source: &str,
     weights: &TestAssertionWeights,
-    max_assertions: usize,
-    remaining_nodes: &mut usize,
-) -> RubyAssertionCollection {
-    let mut assertions = Vec::new();
-    let mut truncated = false;
-    walk_named_tree_preorder(body, true, |node| {
-        if *remaining_nodes == 0 {
-            truncated = true;
-            return WalkControl::Break;
-        }
-        *remaining_nodes -= 1;
-        if node != body && ruby_test_case(node, source).is_some() {
-            return WalkControl::SkipChildren;
-        }
-        if matches!(node.kind(), "method" | "singleton_method")
-            || ruby_deferred_callable(node, source)
-        {
-            return WalkControl::SkipChildren;
-        }
-        if node.kind() != "call" {
-            return WalkControl::Continue;
-        }
-        if let Some(signal) = ruby_assertion_signal(node, source, weights) {
-            if assertions.len() >= max_assertions {
-                truncated = true;
-                return WalkControl::Break;
-            }
-            assertions.push(signal);
-            WalkControl::SkipChildren
-        } else {
-            WalkControl::Continue
-        }
-    });
-    RubyAssertionCollection {
-        signals: assertions,
-        truncated,
-    }
-}
-
-fn ruby_assertion_node_budget(max_candidates: usize) -> usize {
-    if max_candidates == usize::MAX {
-        return usize::MAX;
-    }
-    max_candidates
-        .saturating_mul(RUBY_ASSERTION_NODES_PER_CANDIDATE)
-        .clamp(
-            MIN_RUBY_ASSERTION_NODE_BUDGET,
-            MAX_RUBY_ASSERTION_NODE_BUDGET,
-        )
-}
-
-fn ruby_assertion_signal(
-    call: Node<'_>,
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> Option<TestAssertionSignal> {
-    if let Some(signal) = rspec_assertion_signal(call, source, weights) {
-        return Some(signal);
-    }
+) -> Option<AssertionShape<'tree>> {
     let method = call_method_name(call, source)?;
     let receiver = call_receiver(call);
-    if receiver.is_none_or(|receiver| receiver.kind() == "self")
+    if matches!(method, "to" | "not_to" | "to_not") {
+        let expectation = receiver?;
+        let actual = if expectation.kind() == "call"
+            && call_method_name(expectation, source) == Some("expect")
+            && call_receiver(expectation).is_none()
+        {
+            ruby_first_call_argument(expectation)
+        } else if ruby_is_bare_call_named(expectation, "is_expected", source) {
+            None
+        } else {
+            return None;
+        };
+        let matcher = ruby_first_call_argument(call)?;
+        let matcher_method = if matcher.kind() == "call" {
+            call_method_name(matcher, source)
+        } else if matcher.kind() == "identifier" {
+            Some(ruby_node_text(matcher, source))
+        } else {
+            None
+        };
+        let args = if matcher.kind() == "call" {
+            ruby_call_arguments(matcher)
+        } else {
+            Vec::new()
+        };
+        let builtin = matcher.kind() != "call" || call_receiver(matcher).is_none();
+        return Some(match matcher_method.filter(|_| builtin) {
+            Some("eq" | "eql" | "equal" | "be") if actual.is_some() && !args.is_empty() => {
+                AssertionShape::Comparison {
+                    left: actual.unwrap(),
+                    right: args[0],
+                    otherwise: CommonTestAssertionKind::Meaningful,
+                }
+            }
+            Some("be_nil") => ruby_scored_assertion(
+                CommonTestAssertionKind::NullnessOnly,
+                actual.into_iter().chain(args),
+                weights,
+            ),
+            Some("be_truthy" | "be_falsey")
+                if actual.is_some_and(|n| matches!(n.kind(), "true" | "false")) =>
+            {
+                ruby_scored_assertion(
+                    CommonTestAssertionKind::ConstantTruth,
+                    actual.into_iter().chain(args),
+                    weights,
+                )
+            }
+            _ => ruby_other_assertion(actual.into_iter().chain(args), weights),
+        });
+    }
+    let args = ruby_call_arguments(call);
+    let (left, right) = if receiver.is_none_or(|n| n.kind() == "self")
         && MINITEST_ASSERTION_METHODS.contains(&method)
     {
-        return Some(minitest_assertion_signal(call, method, source, weights));
-    }
-    if matches!(
+        (args.first().copied(), args.get(1).copied())
+    } else if matches!(
         method,
         "must_equal"
             | "wont_equal"
@@ -317,200 +252,81 @@ fn ruby_assertion_signal(
             | "must_throw"
     ) && receiver.is_some()
     {
-        return Some(minitest_expectation_signal(call, method, source, weights));
-    }
-    None
-}
-
-fn minitest_assertion_signal(
-    call: Node<'_>,
-    method: &str,
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> TestAssertionSignal {
-    let arguments = ruby_call_arguments(call);
-    let classification = minitest_classification(
-        method,
-        arguments.first().copied(),
-        arguments.get(1).copied(),
-        source,
-        weights,
-    )
-    .or_else(|| match method {
-        "assert" if arguments.first().is_some_and(|node| node.kind() == "true") => {
-            Some(("constant-truth", weights.constant_truth_weight, true, false))
-        }
-        "refute" if arguments.first().is_some_and(|node| node.kind() == "false") => {
-            Some(("constant-truth", weights.constant_truth_weight, true, false))
-        }
-        _ => None,
-    });
-    assertion_signal(call, source, classification, weights, arguments.into_iter())
-}
-
-fn minitest_expectation_signal(
-    call: Node<'_>,
-    method: &str,
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> TestAssertionSignal {
-    let receiver = call_receiver(call).expect("expectation method has receiver");
-    let arguments = ruby_call_arguments(call);
-    let classification = minitest_classification(
-        method,
-        Some(receiver),
-        arguments.first().copied(),
-        source,
-        weights,
-    );
-    assertion_signal(
-        call,
-        source,
-        classification,
-        weights,
-        std::iter::once(receiver).chain(arguments),
-    )
-}
-
-fn minitest_classification(
-    method: &str,
-    left: Option<Node<'_>>,
-    right: Option<Node<'_>>,
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> Option<(&'static str, i32, bool, bool)> {
-    match method {
+        (receiver, args.first().copied())
+    } else {
+        return None;
+    };
+    Some(match method {
         "assert_equal" | "refute_equal" | "assert_same" | "refute_same" | "must_equal"
-        | "wont_equal" | "must_same" | "wont_same" => left
-            .zip(right)
-            .map(|(left, right)| classify_ruby_equality(left, right, source, weights)),
-        "assert_nil" | "refute_nil" | "must_be_nil" | "wont_be_nil" => {
-            Some(("nullness-only", weights.nullness_only_weight, true, false))
+        | "wont_equal" | "must_same" | "wont_same"
+            if left.is_some() && right.is_some() =>
+        {
+            AssertionShape::Comparison {
+                left: left.unwrap(),
+                right: right.unwrap(),
+                otherwise: CommonTestAssertionKind::Meaningful,
+            }
         }
-        _ => None,
-    }
-}
-
-fn rspec_assertion_signal(
-    call: Node<'_>,
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> Option<TestAssertionSignal> {
-    if !matches!(call_method_name(call, source)?, "to" | "not_to" | "to_not") {
-        return None;
-    }
-    let expectation = call_receiver(call)?;
-    let actual = if expectation.kind() == "call"
-        && call_method_name(expectation, source) == Some("expect")
-        && call_receiver(expectation).is_none()
-    {
-        ruby_first_call_argument(expectation)
-    } else if ruby_is_bare_call_named(expectation, "is_expected", source) {
-        None
-    } else {
-        return None;
-    };
-    let matcher = ruby_first_call_argument(call)?;
-    let matcher_method = if matcher.kind() == "call" {
-        call_method_name(matcher, source)
-    } else if matcher.kind() == "identifier" {
-        Some(ruby_node_text(matcher, source))
-    } else {
-        None
-    };
-    let matcher_arguments = if matcher.kind() == "call" {
-        ruby_call_arguments(matcher)
-    } else {
-        Vec::new()
-    };
-    let built_in_matcher = matcher.kind() != "call" || call_receiver(matcher).is_none();
-    let classification = match matcher_method.filter(|_| built_in_matcher) {
-        Some("eq" | "eql" | "equal" | "be") => actual
-            .zip(matcher_arguments.first().copied())
-            .map(|(left, right)| classify_ruby_equality(left, right, source, weights)),
-        Some("be_nil") => Some(("nullness-only", weights.nullness_only_weight, true, false)),
-        Some("be_truthy" | "be_falsey") => actual.and_then(|node| {
-            matches!(node.kind(), "true" | "false").then_some((
-                "constant-truth",
-                weights.constant_truth_weight,
-                true,
-                false,
-            ))
-        }),
-        _ => None,
-    };
-    assertion_signal(
-        call,
-        source,
-        classification,
-        weights,
-        actual.into_iter().chain(matcher_arguments),
-    )
-    .into()
-}
-
-fn classify_ruby_equality(
-    left: Node<'_>,
-    right: Node<'_>,
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> (&'static str, i32, bool, bool) {
-    if ruby_node_text(left, source).trim() == ruby_node_text(right, source).trim() {
-        if ruby_scalar_literal(left) {
-            (
-                "constant-equality",
-                weights.constant_equality_weight,
-                false,
-                false,
-            )
-        } else {
-            (
-                "self-comparison",
-                weights.tautological_assertion_weight,
-                false,
-                false,
-            )
-        }
-    } else if ruby_scalar_literal(left) && ruby_scalar_literal(right) {
-        (
-            "constant-equality",
-            weights.constant_equality_weight,
-            false,
-            false,
-        )
-    } else {
-        ("meaningful-assertion", 0, false, true)
-    }
-}
-
-fn assertion_signal<'tree>(
-    call: Node<'tree>,
-    source: &str,
-    classification: Option<(&'static str, i32, bool, bool)>,
-    weights: &TestAssertionWeights,
-    mut literal_candidates: impl Iterator<Item = Node<'tree>>,
-) -> TestAssertionSignal {
-    let oversized_literal = literal_candidates.any(|node| oversized_ruby_string(node, weights));
-    let (mut kind, mut score, shallow, mut meaningful) =
-        classification.unwrap_or(("meaningful-assertion", 0, false, true));
-    let mut reasons: Vec<String> = (score > 0).then(|| kind.to_string()).into_iter().collect();
-    if oversized_literal {
-        score += weights.overspecified_literal_weight;
-        reasons.push("overspecified-literal".to_string());
-        kind = "overspecified-literal";
-        meaningful = false;
-    }
-    TestAssertionSignal {
-        kind: kind.to_string(),
-        score,
-        shallow,
-        meaningful,
-        reasons,
-        excerpt: compact_assertion_excerpt(
-            ruby_node_text(call, source),
-            TEST_ASSERTION_EXCERPT_MAX_LEN,
+        "assert_nil" | "refute_nil" | "must_be_nil" | "wont_be_nil" => ruby_scored_assertion(
+            CommonTestAssertionKind::NullnessOnly,
+            receiver.into_iter().chain(args),
+            weights,
         ),
-        start_byte: call.start_byte(),
+        "assert" if left.is_some_and(|n| n.kind() == "true") => ruby_scored_assertion(
+            CommonTestAssertionKind::ConstantTruth,
+            receiver.into_iter().chain(args),
+            weights,
+        ),
+        "refute" if left.is_some_and(|n| n.kind() == "false") => ruby_scored_assertion(
+            CommonTestAssertionKind::ConstantTruth,
+            receiver.into_iter().chain(args),
+            weights,
+        ),
+        _ => ruby_other_assertion(receiver.into_iter().chain(args), weights),
+    })
+}
+
+fn ruby_scored_assertion<'tree>(
+    kind: CommonTestAssertionKind,
+    mut nodes: impl Iterator<Item = Node<'tree>>,
+    weights: &TestAssertionWeights,
+) -> AssertionShape<'tree> {
+    if nodes.any(|node| oversized_ruby_string(node, weights)) {
+        let classification = classify_common_test_assertion(kind, weights);
+        let mut reasons = Vec::new();
+        if classification.score > 0 {
+            reasons.push(classification.kind.to_string());
+        }
+        reasons.push("overspecified-literal".to_string());
+        AssertionShape::Classified {
+            kind: "overspecified-literal".to_string(),
+            score: classification.score + weights.overspecified_literal_weight,
+            shallow: classification.shallow,
+            meaningful: false,
+            reasons,
+        }
+    } else {
+        AssertionShape::Common(kind)
+    }
+}
+
+fn ruby_other_assertion<'tree>(
+    nodes: impl Iterator<Item = Node<'tree>>,
+    weights: &TestAssertionWeights,
+) -> AssertionShape<'tree> {
+    if nodes
+        .into_iter()
+        .any(|node| oversized_ruby_string(node, weights))
+    {
+        AssertionShape::Classified {
+            kind: "overspecified-literal".to_string(),
+            score: weights.overspecified_literal_weight,
+            shallow: false,
+            meaningful: false,
+            reasons: vec!["overspecified-literal".to_string()],
+        }
+    } else {
+        AssertionShape::Common(CommonTestAssertionKind::Meaningful)
     }
 }
 
@@ -581,7 +397,7 @@ fn ruby_scalar_literal(node: Node<'_>) -> bool {
 fn oversized_ruby_string(node: Node<'_>, weights: &TestAssertionWeights) -> bool {
     ruby_static_string_content_node(node).is_some_and(|content| {
         content.end_byte().saturating_sub(content.start_byte())
-            > weights.large_literal_length_threshold.max(0) as usize
+            >= weights.large_literal_length_threshold.max(0) as usize
     })
 }
 

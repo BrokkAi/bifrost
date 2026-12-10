@@ -248,6 +248,8 @@ pub struct CallBindingRow {
 /// coverage each row repeats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallBindingReport {
+    /// Resident caller used only for query gap display.
+    pub enclosing_callable: Option<std::sync::Arc<str>>,
     pub file: ProjectFile,
     pub site_id: String,
     pub site_ast_id: String,
@@ -453,6 +455,7 @@ pub fn call_binding_report(
             })
             .collect();
         CallBindingReport {
+            enclosing_callable: None,
             file: file.clone(),
             site_id: site_id.clone(),
             site_ast_id: outcome.site_ast_id.clone(),
@@ -599,6 +602,60 @@ pub fn call_binding_report(
     let mut first_actual_binds_receiver =
         matches!(receiver, CallReceiverBinding::FirstPositionalActual);
     let mut receiver_actual_blocked_by_spread = false;
+    let first_spread = shape
+        .arguments
+        .iter()
+        .filter(|argument| argument.spread)
+        .min_by_key(|argument| argument.range.start_byte);
+    let first_named_spread_start = shape
+        .arguments
+        .iter()
+        .filter(|argument| {
+            argument.spread
+                && (argument.name.is_some()
+                    || shape.groups.iter().any(|group| {
+                        group.id == argument.group_id && group.kind == ArgumentListKind::Named
+                    }))
+        })
+        .map(|argument| argument.range.start_byte)
+        .min();
+    // A positional spread already at the positional rest formal cannot shift
+    // a later direct actual into a different formal, regardless of its width.
+    let spread_rest = first_spread.and_then(|spread| {
+        let spread_group = shape
+            .groups
+            .iter()
+            .find(|group| group.id == spread.group_id)?;
+        if spread_group.kind == ArgumentListKind::Named || spread.name.is_some() {
+            return None;
+        }
+        let before = shape
+            .arguments
+            .iter()
+            .filter(|argument| {
+                argument.range.start_byte < spread.range.start_byte
+                    && !argument.spread
+                    && argument.name.is_none()
+                    && shape.groups.iter().any(|group| {
+                        group.id == argument.group_id && group.kind != ArgumentListKind::Named
+                    })
+            })
+            .count();
+        let cursor = before.saturating_sub(usize::from(matches!(
+            receiver,
+            CallReceiverBinding::FirstPositionalActual
+        )));
+        let (index, slot) = slots.slot_for(None, Some(cursor), false)?;
+        if !slot.variadic.is_some_and(|kind| kind.accepts_positional())
+            || slots
+                .slots()
+                .iter()
+                .any(|(later, slot)| *later > index && slot.passing_mode.accepts_positional())
+        {
+            return None;
+        }
+        Some((index, slot))
+    });
     // The positional ordinal is a running count over the ordinary groups in
     // group order, which is exactly the `position` the production call-site
     // syntax assigns to `Role::Arg` targets.
@@ -653,7 +710,16 @@ pub fn call_binding_report(
                 }
                 continue;
             }
-            if !named && receiver_actual_blocked_by_spread {
+            if !named
+                && (receiver_actual_blocked_by_spread
+                    || (!argument.spread
+                        && first_spread.is_some_and(|spread| {
+                            spread.range.start_byte < argument.range.start_byte
+                        })
+                        && (spread_rest.is_none()
+                            || first_named_spread_start
+                                .is_some_and(|start| start < argument.range.start_byte))))
+            {
                 rows.push(CallBindingRow {
                     id: row_id(&site_id, RowAnchor::Argument(&argument.id)),
                     site_id: site_id.clone(),
@@ -684,7 +750,15 @@ pub fn call_binding_report(
                 position += 1;
                 Some(current)
             };
-            let slot = slots.slot_for(argument.name.as_deref(), ordinal, argument.spread);
+            let slot = if !named
+                && !argument.spread
+                && first_spread
+                    .is_some_and(|spread| spread.range.start_byte < argument.range.start_byte)
+            {
+                spread_rest
+            } else {
+                slots.slot_for(argument.name.as_deref(), ordinal, argument.spread)
+            };
             let (binding_kind, mapping, reason) = if argument.spread {
                 (
                     CallBindingKind::Spread,
@@ -1205,6 +1279,69 @@ mod tests {
         }];
         assert!(bind_semantic_call_arguments(&positional_spread, &formals).is_none());
         assert!(bind_semantic_call_arguments(&keyword_spread, &formals).is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18813: a spread makes a later structural positional binding uncertain"
+    )]
+    fn python_spread_prefix_does_not_bind_later_positional() {
+        let source = "def sink(first, second): pass\nsink(*xs, value)";
+        let grammar = tree_sitter_python::LANGUAGE.into();
+        let facts = extract_file_facts(
+            &brokk_bifrost_python::structural::PYTHON_STRUCTURAL_SPEC,
+            &grammar,
+            source,
+        )
+        .expect("Python structural facts");
+        let file = file("main.py");
+        let call_id =
+            crate::analyzer::usages::test_support::call_node_id(source, &facts, "sink(*xs, value)");
+        let shape = call_shape_for_call(&facts, &file, call_id, None).expect("call shape");
+        let report = call_binding_report(
+            &file,
+            &shape,
+            CallBindingTarget::Resolved {
+                unit: unit("sink"),
+                layout: layout(&["first", "second"]),
+                receiver: CallReceiverBinding::Absent,
+            },
+        );
+        assert_eq!(report.rows.len(), 2);
+        assert_eq!(report.rows[1].mapping, CallBindingMapping::Incomplete);
+        assert_eq!(report.rows[1].formal_index, None);
+
+        let mut rest_layout = layout(&["args"]);
+        rest_layout.slots[0].variadic = Some(FormalVariadicKind::Positional);
+        let rest_source = "def sink(*args): pass\nsink(*xs, value)";
+        let rest_facts = extract_file_facts(
+            &brokk_bifrost_python::structural::PYTHON_STRUCTURAL_SPEC,
+            &grammar,
+            rest_source,
+        )
+        .expect("Python structural facts");
+        let rest_call = crate::analyzer::usages::test_support::call_node_id(
+            rest_source,
+            &rest_facts,
+            "sink(*xs, value)",
+        );
+        let rest_shape =
+            call_shape_for_call(&rest_facts, &file, rest_call, None).expect("call shape");
+        let rest_report = call_binding_report(
+            &file,
+            &rest_shape,
+            CallBindingTarget::Resolved {
+                unit: unit("sink"),
+                layout: rest_layout,
+                receiver: CallReceiverBinding::Absent,
+            },
+        );
+        assert_eq!(rest_report.rows[1].mapping, CallBindingMapping::Exact);
+        assert_eq!(rest_report.rows[1].formal_index, Some(0));
+        assert_eq!(
+            rest_report.rows[1].binding_kind,
+            Some(CallBindingKind::Variadic)
+        );
     }
 
     /// An incomplete selected-native target still supplies candidate formal

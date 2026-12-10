@@ -52,6 +52,13 @@ impl<Provider> IcfgProvider for SnapshotReplayProvider<'_, '_, Provider>
 where
     Provider: IcfgProvider + ?Sized,
 {
+    fn begin_selected_operations(&self, cancellation: &crate::cancellation::CancellationToken) {
+        self.provider.begin_selected_operations(cancellation);
+    }
+    fn end_selected_operations(&self) {
+        self.provider.end_selected_operations();
+    }
+
     fn memo_attribution(&self) -> crate::analyzer::workspace_authority::OwnedMemoCapability {
         self.provider.memo_attribution()
     }
@@ -74,6 +81,15 @@ where
     ) -> Result<SemanticOutcome<CallTransferSet>, SemanticProviderError> {
         self.provider
             .call_transfers_in_context(caller, call, context, request)
+    }
+
+    fn receiver_passing(
+        &self,
+        call: &CallSiteHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticOutcome<crate::analyzer::semantic::ReceiverPassing>, SemanticProviderError>
+    {
+        self.provider.receiver_passing(call, request)
     }
 
     fn infeasible_control_edges(

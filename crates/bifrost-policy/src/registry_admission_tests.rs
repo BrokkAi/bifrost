@@ -464,7 +464,7 @@ fn direct_and_recursive_selections_preserve_both_authored_origins() {
         let origins: std::collections::HashSet<_> = loaded
             .endpoint_dependencies()
             .iter()
-            .flat_map(|dependency| &dependency.origins)
+            .flat_map(|dependency| dependency.origins())
             .filter_map(|origin| match origin {
                 EndpointOrigin::MatchDirectory { path, source }
                     if source.as_str() == "endpoints/root.rqlp" =>
@@ -627,7 +627,7 @@ fn terminal_only_endpoint_matches_publish_their_dependency() {
     let loaded = registry
         .register_policy_bytes("p.rqlp".into(), source.as_bytes())
         .unwrap();
-    assert!(loaded.endpoint_dependencies().iter().any(|dependency| dependency.origins.iter().any(|origin| matches!(origin,
+    assert!(loaded.endpoint_dependencies().iter().any(|dependency| dependency.origins().iter().any(|origin| matches!(origin,
         EndpointOrigin::ExactMatch { path, source } if source.as_str()=="shared.rqlp" && path.as_str()=="/analysis/automaton/terminal-expectations/final-use/on"))));
 }
 
@@ -659,7 +659,7 @@ fn shared_imported_match_endpoint_retains_each_document_origin() {
         let documents: std::collections::HashSet<_> = loaded
             .endpoint_dependencies()
             .iter()
-            .flat_map(|dependency| &dependency.origins)
+            .flat_map(|dependency| dependency.origins())
             .filter_map(|origin| match origin {
                 EndpointOrigin::EndpointSetFile { source, .. } => Some(source.as_str()),
                 _ => None,
@@ -955,4 +955,73 @@ fn endpoint_origin_ceiling_counts_imported_and_authored_references() {
             assert_eq!(registry.policies().len(), 0);
         }
     }
+}
+
+#[test]
+fn execution_root_is_not_a_source_and_binding_variants_have_distinct_hashes() {
+    let policy = |fields: &str, sources: &str| {
+        format!(
+            r#"(policy :id "test.execution" :name "Entry" :message "M" :severity warning
+        :analysis (analysis :type taint :mode may
+        :sources (endpoint-set :entries [{sources}])
+        :sinks (endpoint-set :entries [(sink :id output :display-name "Output" :categories [output] :selector (rql (call :callee (name "sink"))) :accepts [raw] :dangerous-operand (argument :index 0))])
+        :entry-points (endpoint-set :entries [(entry-point :id handler :selector (rql (function :name "handler")) {fields})])))"#
+        )
+    };
+    let source = r#"(source :id input :display-name "Input" :categories [input] :selector (rql (call :callee (name "source"))) :bind return-value :labels [raw])"#;
+    let mut roots = registry(PolicyRegistryLimits::default());
+    let root = roots
+        .register_policy_bytes("root.rqlp".into(), policy("", source).as_bytes())
+        .unwrap();
+    let spec = root.resolved_taint().unwrap();
+    assert_eq!(spec.execution_roots.len(), 1);
+    assert!(spec.entry_points.is_empty());
+    assert_eq!(spec.sources.len(), 1);
+    assert_eq!(root.endpoint_dependencies().len(), 2);
+    let root_hash = root.semantic_hash();
+    let second = r#"(entry-point :id another :selector (rql (function :name "another")))"#;
+    let first = r#"(entry-point :id handler :selector (rql (function :name "handler")))"#;
+    let root_text = policy("", source).replace(")) )", ")))");
+    let forward = root_text.replace(first, &format!("{first} {second}"));
+    let reverse = root_text.replace(first, &format!("{second} {first}"));
+    let mut forward_registry = registry(PolicyRegistryLimits::default());
+    let forward = forward_registry
+        .register_policy_bytes("forward.rqlp".into(), forward.as_bytes())
+        .unwrap();
+    let mut reverse_registry = registry(PolicyRegistryLimits::default());
+    let reverse = reverse_registry
+        .register_policy_bytes("reverse.rqlp".into(), reverse.as_bytes())
+        .unwrap();
+    assert_eq!(forward.resolved_taint().unwrap().execution_roots.len(), 2);
+    assert_eq!(forward.semantic_hash(), reverse.semantic_hash());
+    assert_eq!(
+        forward.to_canonical_semantic_json(),
+        reverse.to_canonical_semantic_json()
+    );
+    let mut parameters = registry(PolicyRegistryLimits::default());
+    let parameter = parameters
+        .register_policy_bytes(
+            "parameter.rqlp".into(),
+            policy(":parameter (argument :index 0) :labels [raw]", source).as_bytes(),
+        )
+        .unwrap();
+    assert!(
+        parameter
+            .resolved_taint()
+            .unwrap()
+            .execution_roots
+            .is_empty()
+    );
+    assert_eq!(parameter.resolved_taint().unwrap().entry_points.len(), 1);
+    assert_ne!(root_hash, parameter.semantic_hash());
+    assert_ne!(
+        root.to_canonical_semantic_json(),
+        parameter.to_canonical_semantic_json()
+    );
+    let mut empty = registry(PolicyRegistryLimits::default());
+    assert!(
+        empty
+            .register_policy_bytes("empty.rqlp".into(), policy("", "").as_bytes())
+            .is_err()
+    );
 }

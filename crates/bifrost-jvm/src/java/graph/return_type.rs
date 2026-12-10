@@ -161,10 +161,16 @@ fn cached_method_return_type(
                 return Ok::<_, std::convert::Infallible>(entry);
             }
             let entry = Arc::new(capture.build(compute));
-            cache
-                .lock()
-                .expect(poison_message)
-                .insert(cache_key, Arc::clone(&entry));
+            if entry
+                .retainable_in(brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run)
+            {
+                cache
+                    .lock()
+                    .expect(poison_message)
+                    .insert(cache_key, Arc::clone(&entry));
+            } else {
+                brokk_bifrost_core::profile_count!("memo.not_retained.run", 1);
+            }
             Ok(entry)
         })
         .expect("return type computation is infallible");
@@ -331,10 +337,16 @@ where
                 }
                 let entry =
                     Arc::new(capture.build(|| build_java_file_return_facts(ctx, token, file)));
-                cache
-                    .lock()
-                    .expect("java file return cache poisoned")
-                    .insert(file.clone(), Arc::clone(&entry));
+                if entry.retainable_in(
+                    brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run,
+                ) {
+                    cache
+                        .lock()
+                        .expect("java file return cache poisoned")
+                        .insert(file.clone(), Arc::clone(&entry));
+                } else {
+                    brokk_bifrost_core::profile_count!("memo.not_retained.run", 1);
+                }
                 Ok(entry)
             },
         )
@@ -961,11 +973,7 @@ fn visit_covering_method_declarations<'tree>(
         if node.kind() == "method_declaration" && !visit(node) {
             return;
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
 }
 
@@ -1015,11 +1023,7 @@ fn method_declaration_anonymous_return_type(
         if is_java_nested_return_scope(node) {
             continue;
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
     if return_types.is_empty() {
         ReceiverAnalysisOutcome::Unknown
@@ -1133,11 +1137,7 @@ class Sample {
                     java_type_name_from_node(type_node, source).expect("nominal type name"),
                 );
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
 
         assert_eq!(

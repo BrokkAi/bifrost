@@ -101,22 +101,7 @@ impl OwnedProcedureSpec {
     }
 
     fn retained_bytes(&self) -> usize {
-        let locator_bytes = allocation_size(self.locator.path().as_str().len())
-            .saturating_add(allocation_size(
-                self.locator
-                    .declaration()
-                    .segments()
-                    .len()
-                    .saturating_mul(std::mem::size_of::<DeclarationSegment>()),
-            ))
-            .saturating_add(
-                self.locator
-                    .declaration()
-                    .segments()
-                    .iter()
-                    .map(|segment| segment.name().map_or(0, |name| allocation_size(name.len())))
-                    .sum::<usize>(),
-            );
+        let locator_bytes = self.locator.retained_heap_bytes();
         let captures_bytes = allocation_size(
             self.captures
                 .len()
@@ -211,6 +196,7 @@ impl<'tree> RustFileSpecs<'_, 'tree> {
 pub(super) struct RetainedRustFileInputs {
     prepared: Arc<PreparedSyntaxTree>,
     operand_forest: EmbeddedSyntaxForest,
+    preparation_charge: brokk_bifrost_semantic::analyzer::semantic::ConstructionPeakSnapshot,
     plain_scope: RustPlainScopeProjection,
     facts: RustFileFacts,
     ownership: RustOwnershipFacts,
@@ -237,11 +223,12 @@ impl RetainedRustFileInputs {
         ownership: RustOwnershipFacts,
         exported_macro_definitions: ExportedMacroDefinitionData,
         procedure_targets: HashMap<usize, RustNestedProcedureTarget>,
-        structural_node_index: Option<StructuralNodeIndex>,
+        mut structural_node_index: Option<StructuralNodeIndex>,
         structural_identity_stop: Option<SemanticBudgetExceeded>,
         specs: Box<[OwnedProcedureSpec]>,
         inventory_work: SemanticWork,
         nested_entries_limit: usize,
+        preparation_charge: brokk_bifrost_semantic::analyzer::semantic::ConstructionPeakSnapshot,
         memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Option<Box<Self>> {
         let bytes = Self::estimate_bytes(
@@ -261,9 +248,13 @@ impl RetainedRustFileInputs {
             // All-or-nothing retention: drop the entire backing on refusal.
             return None;
         }
+        if let Some(index) = &mut structural_node_index {
+            index.release_construction_reservation();
+        }
         Some(Box::new(Self {
             prepared,
             operand_forest,
+            preparation_charge,
             plain_scope,
             facts,
             ownership,
@@ -276,6 +267,20 @@ impl RetainedRustFileInputs {
             nested_entries_limit,
             _charge: charge,
         }))
+    }
+
+    pub(super) fn reserve_canonical_preparation(
+        &self,
+        budget: &SemanticBudget,
+    ) -> Result<
+        brokk_bifrost_semantic::analyzer::semantic::ArtifactConstructionReservation,
+        brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+    > {
+        let charge = self.preparation_charge;
+        let mut reservation = budget.construction_tracker_only_reservation();
+        reservation.reserve(charge.relative_peak)?;
+        reservation.release(charge.relative_peak - charge.surviving_charge);
+        Ok(reservation)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -296,7 +301,11 @@ impl RetainedRustFileInputs {
             operand_forest
                 .trees()
                 .iter()
-                .map(|tree| prepared_syntax_retained_bytes(tree.root().byte_range().len()))
+                .map(|tree| {
+                    brokk_bifrost_rust::macro_matcher::rust_fragment_retained_bytes(
+                        tree.wrapped_bytes,
+                    )
+                })
                 .sum::<usize>(),
         );
         let targets_bytes = allocated_table_slot_bytes::<(usize, RustNestedProcedureTarget)>(

@@ -105,7 +105,19 @@ pub struct ReportTestAssertionSmellsResult {
     pub structured: StructuredQualityFindings,
 }
 
+crate::code_quality::impl_read_completed_quality_report!(ReportTestAssertionSmellsResult);
+
 pub fn report_test_assertion_smells(
+    analyzer: &dyn IAnalyzer,
+    params: ReportTestAssertionSmellsParams,
+) -> ReportTestAssertionSmellsResult {
+    crate::code_quality::with_read_completion(analyzer, || {
+        test_assertion_smells_report(analyzer, params)
+    })
+}
+
+/// The report before its scope's read completion is folded in.
+fn test_assertion_smells_report(
     analyzer: &dyn IAnalyzer,
     params: ReportTestAssertionSmellsParams,
 ) -> ReportTestAssertionSmellsResult {

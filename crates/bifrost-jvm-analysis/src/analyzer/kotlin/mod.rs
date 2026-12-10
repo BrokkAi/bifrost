@@ -65,6 +65,7 @@ pub(crate) mod types;
 pub use crate::analyzer::kotlin::scalar::kotlin_declared_scalar_types;
 pub use brokk_bifrost_jvm::kotlin::resolution::kotlin_declaration_has_annotation;
 
+use brokk_bifrost_analysis::analyzer::structural::identity::wrapper_content;
 #[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_analysis::delegate_inner_test_hook_methods;
 use brokk_bifrost_analysis::{
@@ -74,6 +75,7 @@ use brokk_bifrost_analysis::{
 };
 
 use brokk_bifrost_core::analyzer::model::Range;
+use brokk_bifrost_core::analyzer::tree_walk::first_named_child_matching;
 
 use brokk_bifrost_core::analyzer::query_batch::LimitedQueryRows;
 
@@ -93,6 +95,7 @@ use crate::analyzer::jvm::external::{LadderMisses, QueryGapRecorder};
 
 use crate::analyzer::jvm::external::jvm_external_qualified_name_exists;
 
+pub(crate) mod binary_operation;
 mod call_applicability;
 
 use brokk_bifrost_analysis::analyzer::languages::DeadCodeBulkEdges;
@@ -129,11 +132,7 @@ use brokk_bifrost_analysis::analyzer::languages::fqn_has_multiple_function_defin
 
 use brokk_bifrost_analysis::analyzer::languages::ready_preflight;
 
-use brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo;
-
 use brokk_bifrost_analysis::analyzer::usages::inverted_edges::UsageEdgesCache;
-
-use brokk_bifrost_analysis::analyzer::usages::inverted_edges::weight_usage_edges;
 
 use crate::analyzer::usages::kotlin_graph::KotlinUsageGraphStrategy;
 
@@ -142,10 +141,6 @@ use crate::analyzer::usages::kotlin_graph::build_inbound_kotlin_usage_edges_with
 use crate::analyzer::usages::kotlin_graph::build_kotlin_usage_edge_weights;
 
 use brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem;
-
-use brokk_bifrost_core::analyzer::weighted_cache::build_weighted_cache;
-
-use brokk_bifrost_core::analyzer::weighted_cache::weight_project_file_set;
 
 use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 
@@ -194,9 +189,8 @@ use brokk_bifrost_core::hash::HashMap;
 use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_jvm::kotlin::test_detection::detect_kotlin_test_assertion_smells;
 use brokk_bifrost_jvm::proof::JvmRetainedExternalIndex;
-use moka::sync::Cache;
 use std::collections::BTreeSet;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 
@@ -218,47 +212,37 @@ pub struct KotlinAnalyzer {
     selection_authority: Arc<crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority>,
     external_index: crate::analyzer::jvm::authority::JvmExternalIndexSlot,
     memo_budget: u64,
-    imported_code_units: crate::analyzer::jvm::hierarchy::DerivedMemo<
+    imported_code_units:
+        crate::analyzer::jvm::hierarchy::DerivedMemo<ProjectFile, HashSet<CodeUnit>>,
+    referencing_files: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
         ProjectFile,
-        brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>,
+        HashSet<ProjectFile>,
     >,
-    /// Import and hierarchy answers computed with the whole JVM source realm
-    /// in view. Kept apart from the Kotlin-only caches above because they
-    /// answer a strictly wider question: serving one for the other would
-    /// silently drop, or invent, cross-language results.
-    realm_imported_code_units: crate::analyzer::jvm::hierarchy::DerivedMemo<
-        ProjectFile,
-        brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>,
+    reverse_import_index: Arc<
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<
+            HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+        >,
     >,
-    referencing_files: Cache<ProjectFile, Arc<HashSet<ProjectFile>>>,
-    reverse_import_index: Arc<PoolSafeMemo<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>>>,
     /// Coarse import targets projected directly to files. Built before the
     /// parallel file-graph walk so that a large Kotlin workspace does not run
     /// one bounded definition query per import.
-    file_dependency_index: Arc<OnceLock<imports::KotlinFileDependencyIndex>>,
-    same_package_reference_index:
-        Arc<PoolSafeMemo<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>>>,
+    file_dependency_index: Arc<
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<
+            imports::KotlinFileDependencyIndex,
+        >,
+    >,
+    same_package_reference_index: Arc<
+        brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<
+            HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+        >,
+    >,
     top_level_declarations_by_package: Arc<
         brokk_bifrost_analysis::analyzer::WorkspaceAuthorityMemo<
-            brokk_bifrost_analysis::analyzer::common::QueryCacheCell<
-                Arc<workspace_facts::TopLevelInventory>,
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<
+                workspace_facts::TopLevelInventory,
             >,
         >,
     >,
-    direct_ancestors: crate::analyzer::jvm::hierarchy::AncestorMemo,
-    realm_direct_ancestors: crate::analyzer::jvm::hierarchy::AncestorMemo,
-    /// `PoolSafeMemo`, not `OnceLock`, for the same reason as the two sibling
-    /// index cells above: these whole-workspace builds are reached from rayon
-    /// workers during cold scans, and a blocking `get_or_init` parks every one
-    /// of them behind the single initializer for its full duration.
-    /// Keyed by [`DescendantIndexVariant`]: a request that excluded test files
-    /// gets an index that was never built over them (issue #1748). Two cells at
-    /// most, because the exclusion verdict is a pure function of the analyzer
-    /// and the file.
-    direct_descendant_index:
-        Arc<brokk_bifrost_analysis::analyzer::common::ReplayableDescendantMemo>,
-    realm_direct_descendant_index:
-        Arc<brokk_bifrost_analysis::analyzer::common::ReplayableDescendantMemo>,
     dead_code_usage_edges: UsageEdgesCache,
 }
 
@@ -273,7 +257,10 @@ impl KotlinAnalyzer {
     /// (#12745). Called for every generation, including one in which no file of
     /// this language changed.
     fn renew_external_index(&mut self) {
-        self.external_index = self.external_index.updated(self.memo_budget);
+        self.external_index = self.external_index.updated(
+            self.inner.analyzer_store().retention_budget(),
+            self.memo_budget,
+        );
     }
 
     pub(crate) fn read_capability(
@@ -307,10 +294,11 @@ impl KotlinAnalyzer {
 
     #[cfg(test)]
     pub(crate) fn relational_batch_reader_checkouts_for_test(&self) -> usize {
-        self.inner
-            .analyzer_store()
-            .relational_batch_counts_for_test()
-            .0
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            self.inner.analyzer_store().as_ref(),
+        )
+        .relational_batch_counts_for_test()
+        .0
     }
 
     #[cfg(test)]
@@ -389,29 +377,27 @@ impl KotlinAnalyzer {
                 verifications: inner.analyzer_store().toolchain_verifications(),
             },
         );
+        let budget = inner.analyzer_store().retention_budget().clone();
         Self {
             selection_authority,
             inner,
             jvm_config,
-            external_index: crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(memo_budget),
+            external_index: crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(&budget, memo_budget),
             memo_budget,
-            imported_code_units: crate::analyzer::jvm::hierarchy::derived_memo(memo_budget / 8),
-            realm_imported_code_units: crate::analyzer::jvm::hierarchy::derived_memo(
+            imported_code_units: crate::analyzer::jvm::hierarchy::derived_memo(&budget, "kotlin-imported-code-units", memo_budget / 8),
+            referencing_files: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                &budget,
+                "kotlin-referencing-files",
                 memo_budget / 8,
+                crate::analyzer::jvm::hierarchy::retained_referencing_file_bytes,
+                crate::analyzer::jvm::hierarchy::retained_referencing_file_set_bytes,
             ),
-            referencing_files: build_weighted_cache(memo_budget / 8, weight_project_file_set),
-            reverse_import_index: Arc::new(PoolSafeMemo::new()),
-            file_dependency_index: Arc::new(OnceLock::new()),
-            same_package_reference_index: Arc::new(PoolSafeMemo::new()),
+            reverse_import_index: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(&budget, "kotlin-reverse-imports", memo_budget / 16, crate::analyzer::jvm::hierarchy::retained_referencing_file_map_bytes)),
+            file_dependency_index: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(&budget, "kotlin-file-dependencies", memo_budget / 16, imports::KotlinFileDependencyIndex::retained_bytes)),
+            same_package_reference_index: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(&budget, "kotlin-same-package", memo_budget / 16, crate::analyzer::jvm::hierarchy::retained_referencing_file_map_bytes)),
             top_level_declarations_by_package: Arc::new(brokk_bifrost_analysis::analyzer::WorkspaceAuthorityMemo::new(
-                brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::KotlinTopLevelDeclarations, brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new())),
-            direct_ancestors: crate::analyzer::jvm::hierarchy::ancestor_memo(memo_budget / 16),
-            realm_direct_ancestors: crate::analyzer::jvm::hierarchy::ancestor_memo(
-                memo_budget / 16,
-            ),
-            direct_descendant_index: Arc::new(brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo()),
-            realm_direct_descendant_index: Arc::new(brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo()),
-            dead_code_usage_edges: build_weighted_cache(memo_budget / 8, weight_usage_edges),
+                brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::KotlinTopLevelDeclarations, brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(&budget, "kotlin-top-level-inventory", memo_budget / 16, workspace_facts::retained_top_level_inventory_bytes))),
+            dead_code_usage_edges: UsageEdgesCache::new(&budget, "kotlin.dead_code_usage_edges", memo_budget / 8),
         }
     }
 
@@ -478,7 +464,7 @@ impl KotlinAnalyzer {
         inputs.registration_current_for_owner(
             self,
             &self.external_index,
-            self.inner.analyzer_store(),
+            self.inner.analyzer_store().as_ref(),
         )
     }
 
@@ -490,7 +476,7 @@ impl KotlinAnalyzer {
             self,
             &self.external_index,
             &self.jvm_config,
-            self.inner.analyzer_store(),
+            self.inner.analyzer_store().as_ref(),
         )
     }
 
@@ -505,7 +491,7 @@ impl KotlinAnalyzer {
                 brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::KotlinExternalDeclarations,
             ),
             &self.jvm_config,
-            self.inner.analyzer_store(),
+            self.inner.analyzer_store().as_ref(),
         );
         crate::analyzer::jvm::external::QueryGapRecorder::new(self).whole_index(&acquisition.index);
         acquisition
@@ -520,7 +506,7 @@ impl KotlinAnalyzer {
                 brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::KotlinExternalDeclarations,
             ),
             &self.jvm_config,
-            self.inner.analyzer_store(),
+            self.inner.analyzer_store().as_ref(),
         );
         crate::analyzer::jvm::external::QueryGapRecorder::new(self).whole_index(&index);
         index
@@ -771,37 +757,17 @@ impl KotlinSource for KotlinAnalyzer {
         fn raw_supertypes_of(&self, code_unit: &CodeUnit) -> Vec<String>;
     }
 
-    fn resolved_ancestors_from_hydrated_facts(
-        &self,
-        token: QueryToken<'_>,
-        owner: &CodeUnit,
-        raw_supertypes: &[String],
-        imports: &[brokk_bifrost_core::analyzer::model::ImportInfo],
-        realm: Option<&brokk_bifrost_jvm::realm::JvmSourceRealm<'_>>,
-        type_by_fqn: &mut dyn FnMut(&str) -> Option<CodeUnit>,
-    ) -> Vec<CodeUnit> {
-        let cache = match realm {
-            Some(_) => &self.realm_direct_ancestors,
-            None => &self.direct_ancestors,
-        };
-        crate::analyzer::jvm::hierarchy::memoized_ancestors(cache, self, owner, || {
-            brokk_bifrost_jvm::kotlin::hierarchy::kotlin_resolve_ancestors_from_facts(
-                self,
-                token,
-                owner,
-                raw_supertypes,
-                imports,
-                realm,
-                type_by_fqn,
-            )
-        })
-    }
-
     /// Built once per analyzer generation: a star import has to widen to a
     /// whole package, and repeating that scan per file would be quadratic in
     /// workspace size.
     fn top_level_declarations_by_package(&self) -> Arc<HashMap<String, Arc<Vec<CodeUnit>>>> {
-        Arc::clone(&self.top_level_inventory().by_package)
+        Arc::new(
+            self.top_level_inventory()
+                .by_package
+                .iter()
+                .map(|(name, units)| (name.clone(), Arc::new((**units).clone())))
+                .collect(),
+        )
     }
 
     fn external_index_is_empty(&self) -> bool {
@@ -871,6 +837,14 @@ impl CodeUnitIndex for KotlinAnalyzer {
 
     delegate_inner_methods! {
         fn indexed_source(&self, file: &ProjectFile) -> Option<String>;
+        fn shared_usage_parse(
+            &self,
+            file: &ProjectFile,
+            source: std::borrow::Cow<'_, str>,
+            spec_id: &'static str,
+            spec: brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec<'_>,
+            cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        ) -> Result<Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>, brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure>;
     }
 
     delegate_inner_methods! {
@@ -922,6 +896,7 @@ impl CodeUnitIndex for KotlinAnalyzer {
 
     delegate_inner_methods! {
         fn declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit>;
+        fn declares(&self, file: &ProjectFile, unit: &CodeUnit) -> bool;
     }
 
     fn definitions(&self, fq_name: &str) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
@@ -1019,6 +994,17 @@ impl CodeUnitIndex for KotlinAnalyzer {
 }
 
 impl IAnalyzer for KotlinAnalyzer {
+    fn ensure_resolution_for_tool(
+        &self,
+        build: &brokk_bifrost_analysis::CancellationToken,
+        wait: &brokk_bifrost_analysis::CancellationToken,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        self.inner.ensure_resolution_for_tool(build, wait)
+    }
+
     fn file_declared_scalar_types(
         &self,
         _file: &ProjectFile,
@@ -1115,6 +1101,7 @@ impl IAnalyzer for KotlinAnalyzer {
     }
 
     delegate_inner_methods! {
+        fn workspace_scope_read_key(&self, languages: &[Language]) -> brokk_bifrost_analysis::analyzer::ReadKey;
         fn workspace_content_identities(
         &self,
     ) -> Option<brokk_bifrost_analysis::analyzer::content_identity::WorkspaceContentIdentities>;
@@ -1215,7 +1202,10 @@ impl IAnalyzer for KotlinAnalyzer {
             // generation: an edit anywhere can add, remove, or rename a
             // declaration that some other file's import resolves to.
             let mut updated = Self::from_inner(inner, self.memo_budget, self.jvm_config.clone());
-            updated.external_index = self.external_index.updated(self.memo_budget);
+            updated.external_index = self.external_index.updated(
+                self.inner.analyzer_store().retention_budget(),
+                self.memo_budget,
+            );
             (updated, effects.no_changes_or_unreported(changed_files))
         })
     }
@@ -1252,10 +1242,6 @@ impl IAnalyzer for KotlinAnalyzer {
         file: &ProjectFile,
     ) -> Option<Vec<brokk_bifrost_core::analyzer::model::ParseError>> {
         self.inner.parse_errors(file)
-    }
-
-    delegate_inner_methods! {
-        fn extract_call_receiver(&self, reference: &str) -> Option<String>;
     }
 
     delegate_inner_methods! {
@@ -1407,11 +1393,23 @@ pub(crate) fn native_kotlin_selected() -> bool {
 }
 
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for KotlinAnalyzer {
+    fn resolution_backfill_provider(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider,
+    > {
+        Some(&self.inner)
+    }
+
     fn set_pinned_jvm_workspace_snapshots(
         &mut self,
-        snapshots: Arc<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>,
+        snapshots: Option<Arc<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>>,
+        identities: Option<
+            Arc<brokk_bifrost_analysis::analyzer::content_identity::WorkspaceContentIdentities>,
+        >,
     ) {
-        self.inner.set_pinned_jvm_workspace_snapshots(snapshots);
+        self.inner
+            .set_pinned_jvm_workspace_snapshots(snapshots, identities);
     }
 
     fn analyzer(&self) -> &dyn IAnalyzer {
@@ -1594,7 +1592,91 @@ impl KotlinSupport {
     }
 }
 
+struct KotlinWorkspaceImportResolver<'a> {
+    kotlin: &'a KotlinAnalyzer,
+    realm: brokk_bifrost_jvm::realm::JvmSourceRealm<'a>,
+}
+
+impl brokk_bifrost_analysis::analyzer::languages::WorkspaceImportResolver
+    for KotlinWorkspaceImportResolver<'_>
+{
+    fn resolve(
+        &self,
+        token: QueryToken<'_>,
+        _file: &ProjectFile,
+        imports: &[brokk_bifrost_core::analyzer::model::ImportInfo],
+    ) -> brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedUnits {
+        brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedUnits {
+            units: brokk_bifrost_jvm::kotlin::imports::resolve_kotlin_import_infos(
+                self.kotlin,
+                token,
+                imports,
+                Some(&self.realm),
+            ),
+            gaps: Vec::new(),
+        }
+    }
+}
+
 impl LanguageSupport for KotlinSupport {
+    fn identity_trailing_comma_kinds(&self) -> &'static [&'static str] {
+        &["value_arguments"]
+    }
+
+    fn identity_keeps_child_wrapper(&self, node: tree_sitter::Node<'_>) -> Option<bool> {
+        if node.kind() != "call_expression" {
+            return Some(false);
+        }
+        Some(
+            wrapper_content(
+                first_named_child_matching(node, |child| !child.is_extra()),
+                self.identity_transparent_wrapper_kinds(),
+            )?
+            .is_some_and(|content| content.kind() == "navigation_expression"),
+        )
+    }
+
+    fn identity_literal_text_kinds(&self) -> &'static [&'static str] {
+        &[
+            "character_literal",
+            "character_escape_seq",
+            "unsigned_literal",
+            "string_literal",
+        ]
+    }
+
+    fn identity_literal_code_delimiters(&self) -> &'static [(&'static str, &'static str)] {
+        &[(
+            "interpolation_expression_start",
+            "interpolation_expression_end",
+        )]
+    }
+
+    fn binary_operation_type_provider(
+        &self,
+    ) -> Option<std::sync::Arc<dyn brokk_bifrost_analysis::analyzer::store::language_support::BinaryOperationTypeProvider>>{
+        Some(binary_operation::provider())
+    }
+    fn declaration_has_annotation(
+        &self,
+        declaration: tree_sitter::Node<'_>,
+        simple_name: &str,
+        source: &str,
+    ) -> bool {
+        kotlin_declaration_has_annotation(declaration, simple_name, source)
+    }
+
+    fn supports_light_adapter(&self) -> bool {
+        true
+    }
+
+    fn light_adapter(
+        &self,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter>>
+    {
+        Some(Box::new(self::adapter::KotlinAdapter))
+    }
+
     /// The member after `.` or `?.` in a navigation suffix names a member of
     /// the receiver's type, never a lexical binding, so `val stored =
     /// holder.stored` must not answer with the local being declared (#10020).
@@ -1675,79 +1757,32 @@ impl LanguageSupport for KotlinSupport {
 
     /// A Kotlin file can import a Java or Scala declaration from the same
     /// workspace, and only the workspace dispatcher can see both sides.
-    fn workspace_imported_code_units(
+    fn workspace_import_resolver<'a>(
         &self,
-        workspace: &brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer,
-        token: QueryToken<'_>,
-        file: &ProjectFile,
-    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>> {
+        workspace: &'a brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::languages::WorkspaceImportResolver + 'a>>
+    {
         let (kotlin, realm) = Self::kotlin_realm(workspace)?;
-        Some(kotlin.imported_code_units_in_realm(token, file, Some(&realm)))
-    }
-    /// A Kotlin class can extend a Java class or implement a Scala trait
-    /// declared in the same workspace; resolving that needs every JVM
-    /// delegate, which only the workspace dispatcher holds.
-    fn workspace_direct_ancestors(
-        &self,
-        workspace: &brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer,
-        token: QueryToken<'_>,
-        unit: &CodeUnit,
-    ) -> Option<Vec<CodeUnit>> {
-        let (kotlin, realm) = Self::kotlin_realm(workspace)?;
-        Some(kotlin.direct_ancestors_in_realm(token, unit, Some(&realm)))
-    }
-    fn workspace_direct_ancestors_within(
-        &self,
-        workspace: &brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer,
-        token: QueryToken<'_>,
-        unit: &CodeUnit,
-        scope: &brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope<'_>,
-    ) -> Option<Option<Vec<CodeUnit>>> {
-        let (kotlin, realm) = Self::kotlin_realm(workspace)?;
-        Some(
-            (!scope.cancellation().is_cancelled())
-                .then(|| kotlin.direct_ancestors_in_realm(token, unit, Some(&realm))),
-        )
+        Some(Box::new(KotlinWorkspaceImportResolver { kotlin, realm }))
     }
     fn workspace_additional_direct_descendants(
         &self,
         workspace: &brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer,
-        token: QueryToken<'_>,
+        _token: QueryToken<'_>,
         unit: &CodeUnit,
         scope: &brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope<'_>,
-    ) -> Option<HashSet<CodeUnit>> {
-        // Kotlin subclasses of a Java or Scala type are invisible to that
-        // language's own descendant index, which only walks its own
-        // declarations. Kotlin's realm-aware index does resolve across the
-        // realm, so folding it in is what makes `Api`'s Kotlin implementors
-        // show up.
-        //
-        // The reverse direction, Java and Scala subclasses of a Kotlin type,
-        // is still missing, and cannot be fixed here. Each language's
-        // descendant index is the inverse of its own ancestor resolution, and
-        // Java's and Scala's resolve a spelled supertype against their own
-        // declarations only; folding their indexes in for a Kotlin unit would
-        // fold in indexes that never saw the Kotlin declaration in the first
-        // place. Closing it means giving those two hierarchy resolvers the
-        // realm-aware existence predicate Kotlin's already has (`realm_type_exists`
-        // / `realm_type_by_fqn` in `kotlin/hierarchy.rs`), a change to those
-        // analyzers, not to this hook. Issue #1239 made usage resolution
-        // realm-aware in both directions; hierarchy resolution is a separate
-        // seam and remains one-directional.
-        if brokk_bifrost_core::analyzer::common::language_for_file(unit.source())
-            != Language::Kotlin
-            && let Some((kotlin, realm)) = Self::kotlin_realm(workspace)
+    ) -> Result<
+        brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer,
+        brokk_bifrost_core::analyzer::capabilities::Cancelled,
+    > {
+        if matches!(
+            brokk_bifrost_core::analyzer::common::language_for_file(unit.source()),
+            Language::Java | Language::Scala
+        ) && let Some((kotlin, _)) = Self::kotlin_realm(workspace)
         {
-            let answer = kotlin
-                .direct_descendants_in_realm(token, unit, Some(&realm), scope)
-                .ok()?;
-            if !answer.is_complete() {
-                brokk_bifrost_analysis::analyzer::record_descendant_query_failure(kotlin);
-                return None;
-            }
-            return Some(answer.edges.into_iter().collect());
+            return kotlin.kotlin_direct_descendants_within(unit, scope);
         }
-        Some(HashSet::default())
+        Ok(brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer::complete(Vec::new()))
     }
     fn default_definition_points(&self) -> Option<&'static dyn StructuralReceiverResolver> {
         self.structural_receiver()
@@ -1925,7 +1960,7 @@ impl LanguageSupport for KotlinSupport {
         _outcome: brokk_bifrost_core::analyzer::structural::resolution::CandidateOutcome,
     ) -> Option<brokk_bifrost_analysis::analyzer::languages::NativeMemberAttribution> {
         use brokk_bifrost_analysis::analyzer::languages::supertype_member_attribution;
-        use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::FactMemberRouteKind;
+        use brokk_bifrost_resolution::resolution::fact_resolution::FactMemberRouteKind;
 
         use brokk_bifrost_core::analyzer::structural::resolution::HierarchyRelation;
 
@@ -2088,9 +2123,8 @@ impl LanguageSupport for KotlinSupport {
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for KotlinSupport {
     fn precedence_rules(
         &self,
-    ) -> &'static dyn brokk_bifrost_analysis::analyzer::resolution::precedence::PrecedenceRules
-    {
-        use brokk_bifrost_analysis::analyzer::resolution::precedence;
+    ) -> &'static dyn brokk_bifrost_resolution::resolution::precedence::PrecedenceRules {
+        use brokk_bifrost_resolution::resolution::precedence;
         precedence::KOTLIN_PRECEDENCE_RULES
     }
 
@@ -2113,7 +2147,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for KotlinSup
         _files: &std::collections::BTreeSet<ProjectFile>,
         inputs: &mut std::collections::BTreeSet<ProjectFile>,
     ) -> std::io::Result<()> {
-        crate::analyzer::jvm::dependency_evidence::include_runtime_pins(project, inputs);
+        crate::analyzer::jvm::dependency_evidence::include_runtime_pins(project, inputs)?;
         Ok(())
     }
 
@@ -2135,10 +2169,10 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for KotlinSup
             &selected, limits,
         )
     }
-fn call_applicability_adapter(
+    fn type_in_call_position(
         &self,
-    ) -> Option<&'static dyn brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter>{
-        Some(&call_applicability::KOTLIN_CALL_APPLICABILITY_ADAPTER)
+    ) -> brokk_bifrost_resolution::resolution::language_hooks::TypeInCallPosition {
+        brokk_bifrost_resolution::resolution::language_hooks::TypeInCallPosition::Constructors
     }
 }
 
@@ -2195,6 +2229,16 @@ impl crate::analyzer::jvm::hierarchy::JvmDerivedAnalyzer for KotlinAnalyzer {
     }
 }
 
+impl brokk_bifrost_resolution::resolution::solver_language_hooks::SolverLanguageHooks
+    for KotlinSupport
+{
+    fn call_applicability_adapter(
+        &self,
+    ) -> Option<&'static dyn brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter>{
+        Some(&call_applicability::KOTLIN_CALL_APPLICABILITY_ADAPTER)
+    }
+}
+
 #[cfg(test)]
 mod dead_code_cache_tests {
 
@@ -2222,5 +2266,36 @@ mod dead_code_cache_tests {
             |analyzer| analyzer.update_all(),
             |analyzer| analyzer.clone_with_project(fixture.project_dyn()),
         );
+    }
+}
+
+#[cfg(test)]
+mod retention_cache_tests {
+    use super::*;
+
+    #[test]
+    fn referencing_file_cache_releases_its_charge_with_the_analyzer() {
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Kotlin)
+            .file("Example.kt", "class Example\n")
+            .build();
+        let analyzer = KotlinAnalyzer::new(project.project_arc());
+        let budget = analyzer.inner.analyzer_store().retention_budget().clone();
+        let baseline = budget.accounted_bytes();
+        let file = project.file("Example.kt");
+        let mut files = HashSet::default();
+        files.insert(file.clone());
+        let entry = analyzer.referencing_files.insert(file, files);
+        assert!(budget.accounted_bytes() > baseline);
+        analyzer.referencing_files.invalidate_all();
+        assert!(
+            budget.accounted_bytes() > baseline,
+            "the live value keeps its charge after eviction"
+        );
+        drop(analyzer);
+        budget.run_pending_tasks();
+        assert!(budget.accounted_bytes() > 0);
+        drop(entry);
+        budget.run_pending_tasks();
+        assert_eq!(budget.accounted_bytes(), 0);
     }
 }

@@ -12,20 +12,36 @@ exclude = ["tests/**"]
 [lib]
 name = "brokk_bifrost_runtime"
 
+[features]
+default = ["standalone-backends"]
+standalone-backends = ["dep:brokk-bifrost-flow", "dep:brokk-bifrost-policy", "dep:brokk-bifrost-rql"]
+
 [dependencies]
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.15.5" }
-brokk-bifrost-flow = { path = "../bifrost-flow", version = "=0.15.5" }
-brokk-bifrost-policy = { path = "../bifrost-policy", version = "=0.15.5" }
-brokk-bifrost-rql = { path = "../bifrost-rql", version = "=0.15.5" }
+brokk-bifrost-flow = { path = "../bifrost-flow", version = "=0.16.0", optional = true }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0" }
+brokk-bifrost-flow-lib = { path = "../bifrost-flow-lib", version = "=0.16.0" }
+brokk-bifrost-policy = { path = "../bifrost-policy", version = "=0.16.0", optional = true }
+brokk-bifrost-policy-api = { path = "../bifrost-policy-api", version = "=0.16.0" }
+brokk-bifrost-rql = { path = "../bifrost-rql", version = "=0.16.0", optional = true }
+brokk-bifrost-rql-api = { path = "../bifrost-rql-api", version = "=0.16.0" }
 # Supplies the link-time language support tables for standalone runtime hosts.
-brokk-bifrost-tools = { path = "../bifrost-tools", version = "=0.15.5" }
+brokk-bifrost-language-registry = { path = "../bifrost-language-registry", version = "=0.16.0" }
+# Defines the store seams (__brokk_bifrost_store_backend_v1 and the other
+# __brokk_bifrost_store_*_v1 symbols) that brokk-bifrost-resolution-api
+# references. Analysis no longer depends on the store (#16050), so without this
+# edge and the lib.rs anchor a host linking the runtime fails to link (#17738).
+brokk-bifrost-store = { path = "../bifrost-store", version = "=0.16.0" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 sha2 = "0.11"
 workspace-hack.workspace = true
 
 [dev-dependencies]
-brokk-bifrost-tools = { path = "../bifrost-tools", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-policy = { path = "../bifrost-policy", version = "=0.16.0" }
+brokk-bifrost-language-registry = { path = "../bifrost-language-registry", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-rql = { path = "../bifrost-rql", version = "=0.16.0" }
+brokk-bifrost-flow = { path = "../bifrost-flow", version = "=0.16.0" }
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
 serde_json = "1.0.145"
 # Used by tests/code_intelligence_runtime.rs through its #[path] include of the
@@ -38,3 +54,4 @@ git2 = { version = "0.20.2", default-features = false }
 
 [lints]
 workspace = true
+

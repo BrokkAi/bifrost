@@ -3,24 +3,26 @@ use super::graph_workers::run_analyzer_graph_stages;
 
 use super::graph_unit::{GraphUnitFile, GraphUnitRules, stage_unit_reference_edges};
 use crate::CancellationToken;
-use crate::analyzer::resolution::fact_resolution::SelectedFactOperationBlueprint;
+use crate::analyzer::operation::stage::{
+    GoDemandContext, GoForwardOperationContext, GoGraphFileContext, GoPackageStageUnit,
+    GraphStageOperation,
+};
 use crate::analyzer::resolution::local_identity::ResolutionIdentityTranslation;
-use crate::analyzer::resolution::worker_transport::WorkerAnswer;
 use crate::analyzer::resolution::*;
 use crate::analyzer::resolution::{FactReferenceEdgeBatch, NativeReferenceEdgeBatchProjector};
 use crate::analyzer::store::go_package_context::GoContextIdentity;
-use crate::analyzer::store::resolution_operation::go_demand::GoForwardOperationContext;
-use crate::analyzer::store::resolution_operation::go_named::{GoDemandContext, GoPackageStageUnit};
 use crate::analyzer::store::resolution_operation::graph_stage::{
-    GraphStageAdapter, GraphStageAdmission, GraphStageBatches, GraphStageGuard, GraphStageMetrics,
-    GraphStageResult, MAX_GRAPH_STAGE_READ_BATCH_SIZE,
+    GraphStageAdapter, GraphStageAdmission, GraphStageBatches, GraphStageGuard,
+    GraphStageHelperTables, GraphStageMetrics, GraphStageResult, MAX_GRAPH_STAGE_READ_BATCH_SIZE,
 };
 use crate::analyzer::store::resolution_operation::*;
+use crate::analyzer::store::worker_transport::WorkerAnswer;
 use crate::analyzer::store::*;
 use crate::analyzer::{CodeUnit, IAnalyzer};
 use crate::analyzer::{Language, ProjectFile};
 use crate::hash::HashSet;
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+use brokk_bifrost_resolution_api::resolution::snapshot_api::SelectedFactResolutionBlueprintApi;
 use brokk_bifrost_store_api::selection::SelectedResolutionUnavailable;
 use std::collections::BTreeMap;
 
@@ -97,11 +99,11 @@ impl GraphStageAdapter for GoGraphStageAdapter<'_> {
 
     type Unit = GoPackageStageUnit;
     type Payload = GoGraphPayload;
-    type HelperTables<'stage> = FileContextPeerMemoGuard<'stage>;
+    type HelperTables<'stage> = Box<dyn GraphStageHelperTables + 'stage>;
 
     fn units(
         &self,
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn GraphStageOperation<'_>,
         files: &[ProjectFile],
         cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOutcome<GraphStageAdmission<Self::Unit>>> {
@@ -197,19 +199,19 @@ impl GraphStageAdapter for GoGraphStageAdapter<'_> {
 
     fn helper_tables<'stage>(
         &self,
-        operation: &'stage SelectedResolutionOperation<'_, '_>,
+        operation: &'stage dyn GraphStageOperation<'_>,
         _unit: &Self::Unit,
     ) -> Result<Self::HelperTables<'stage>> {
-        Ok(operation.file_context_peer_memo_scope())
+        Ok(operation.file_context_graph_stage_tables())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_unit<'operation, 'store, 'input>(
+    fn run_unit<'operation, 'input>(
         &self,
-        operation: &'operation SelectedResolutionOperation<'store, 'input>,
+        operation: &'operation dyn GraphStageOperation<'input>,
         unit: &Self::Unit,
         files: &[ProjectFile],
-        _guard: &mut GraphStageGuard<'operation, 'store, Self::HelperTables<'operation>>,
+        _guard: &mut GraphStageGuard<'operation, Self::HelperTables<'operation>>,
         maximum_batch_size: usize,
         cancellation: &CancellationToken,
         context_metrics: &mut SelectedResolutionContextMetrics,
@@ -219,7 +221,7 @@ impl GraphStageAdapter for GoGraphStageAdapter<'_> {
         operation.initialize_go_base_profile(&self.base_profile);
         let mut rules = GoGraphUnitRules {
             prepare: |path: &str, cancellation: &CancellationToken| {
-                operation.go_file_import_context_with_role(
+                operation.go_graph_file_context(
                     unit.context_id,
                     path,
                     &unit.source_role,
@@ -331,7 +333,9 @@ pub trait GoGraphStageExt {
     ) -> Result<SelectedResolutionOperationOutcome<FactResolutionBatchSummary>>;
 }
 
-impl GoGraphStageExt for SelectedResolutionOperation<'_, '_> {
+impl<'input> GoGraphStageExt
+    for dyn crate::analyzer::operation::go::GoSelectedOperation<'input> + '_
+{
     /// Stage selected Go reference batches for the admitted caller files.
     ///
     /// Each file gets its own file-local package/import context, while the
@@ -416,6 +420,10 @@ impl GoGraphStageExt for SelectedResolutionOperation<'_, '_> {
         ) -> Result<GoPreparedImportContextOutcome>,
         stage: &mut GoReferenceEdgeBatchStager<'_>,
     ) -> Result<SelectedResolutionOperationOutcome<FactResolutionBatchSummary>> {
+        let mut prepare_file_context =
+            |path: &str, cancellation: &CancellationToken| -> Result<GoGraphFileContext> {
+                Ok(prepare_file_context(path, cancellation)?.into())
+            };
         assert!(
             (1..=MAX_REFERENCE_SEEDS_PER_BATCH).contains(&maximum_batch_size),
             "reference batch size must be in 1..={MAX_REFERENCE_SEEDS_PER_BATCH}"
@@ -454,7 +462,7 @@ struct GoGraphUnitRules<P> {
 
 impl<P> GraphUnitRules for GoGraphUnitRules<P>
 where
-    P: FnMut(&str, &CancellationToken) -> Result<GoPreparedImportContextOutcome>,
+    P: FnMut(&str, &CancellationToken) -> Result<GoGraphFileContext>,
 {
     fn storage_language(&self) -> &'static str {
         "go"
@@ -462,28 +470,25 @@ where
 
     fn prepare_file_context(
         &mut self,
-        _operation: &SelectedResolutionOperation<'_, '_>,
+        _operation: &dyn GraphStageOperation<'_>,
         path: &str,
         cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOutcome<Option<SelectedResolutionContextSet>>> {
         Ok(match (self.prepare)(path, cancellation)? {
-            GoPreparedImportContextOutcome::Ready(prepared) => {
-                let prepared = *prepared;
-                if let Some(demand) = self.demand.as_mut() {
-                    demand.merge(prepared.demand);
+            GoGraphFileContext::Ready { context, demand } => {
+                if let Some(existing) = self.demand.as_mut() {
+                    existing.merge(*demand);
                 } else {
-                    self.demand = Some(prepared.demand);
+                    self.demand = Some(*demand);
                 }
-                SelectedResolutionOperationOutcome::Native(Some(prepared.context))
+                SelectedResolutionOperationOutcome::Native(Some(*context))
             }
-            GoPreparedImportContextOutcome::Unavailable => {
-                SelectedResolutionOperationOutcome::Unavailable(
-                    SelectedResolutionUnavailable::GoContextUnavailable {
-                        persisted_relative_path: path.to_owned(),
-                    },
-                )
-            }
-            GoPreparedImportContextOutcome::Cancelled => {
+            GoGraphFileContext::Unavailable => SelectedResolutionOperationOutcome::Unavailable(
+                SelectedResolutionUnavailable::GoContextUnavailable {
+                    persisted_relative_path: path.to_owned(),
+                },
+            ),
+            GoGraphFileContext::Cancelled => {
                 SelectedResolutionOperationOutcome::Cancelled(cancelled_completion())
             }
         })
@@ -492,8 +497,8 @@ where
     #[allow(clippy::too_many_arguments)]
     fn stage_unit_batches(
         &self,
-        operation: &SelectedResolutionOperation<'_, '_>,
-        blueprint: &SelectedFactOperationBlueprint,
+        operation: &dyn GraphStageOperation<'_>,
+        blueprint: &dyn SelectedFactResolutionBlueprintApi,
         files: &[GraphUnitFile<'_>],
         _lexical: &dyn BatchResolutionFragmentSource,
         typed: &dyn SelectedTypedFactSource,
@@ -512,11 +517,8 @@ where
                 break;
             }
             let fragments = HashSet::from_iter([file.fragment]);
-            let lexical = operation
-                .ready()
-                .lexical_source()
-                .with_forward_reference_fragments(&fragments);
-            let observed_lexical = SeamProfiled::observing(&lexical);
+            let lexical = operation.forward_lexical_source(&fragments);
+            let observed_lexical = SeamProfiled::observing(&*lexical);
             let staged = operation.stage_go_reference_batches(
                 GoForwardOperationContext {
                     blueprint,
@@ -538,7 +540,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn stage_go_unit<P>(
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn GraphStageOperation<'_>,
     rules: &mut GoGraphUnitRules<P>,
     files: &[ProjectFile],
     maximum_batch_size: usize,
@@ -548,7 +550,7 @@ fn stage_go_unit<P>(
     stage: &mut GoReferenceEdgeBatchStager<'_>,
 ) -> Result<SelectedResolutionOperationOutcome<FactResolutionBatchSummary>>
 where
-    P: FnMut(&str, &CancellationToken) -> Result<GoPreparedImportContextOutcome>,
+    P: FnMut(&str, &CancellationToken) -> Result<GoGraphFileContext>,
 {
     stage_unit_reference_edges(
         operation,
@@ -560,7 +562,7 @@ where
         projector,
         |projector, definitions, session, unprojected| {
             super::graph_unit::project_native_graph_definitions(
-                operation.ready(),
+                operation,
                 projector,
                 definitions,
                 cancellation,
@@ -584,7 +586,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn stage_go_graph_projection(
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn GraphStageOperation<'_>,
     file: &ProjectFile,
     batch: &FactReferenceBatchAnswer,
     projected: &FactReferenceEdgeBatch,
@@ -649,4 +651,78 @@ fn stage_go_graph_projection(
     }
     stage(file, batch, projected, &projections)?;
     Ok(true)
+}
+
+impl GoGraphStageExt for dyn FullSelectedOperation<'_> + '_ {
+    #[allow(clippy::too_many_arguments)]
+    fn stage_go_reference_edge_batches_in_files(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        context_id: i64,
+        files: &HashSet<ProjectFile>,
+        maximum_batch_size: usize,
+        cancellation: &CancellationToken,
+        context_metrics: &mut SelectedResolutionContextMetrics,
+        stage: &mut GoReferenceEdgeBatchStager<'_>,
+    ) -> Result<SelectedResolutionOperationOutcome<FactResolutionBatchSummary>> {
+        (self as &dyn crate::analyzer::operation::go::GoSelectedOperation<'_>)
+            .stage_go_reference_edge_batches_in_files(
+                analyzer,
+                context_id,
+                files,
+                maximum_batch_size,
+                cancellation,
+                context_metrics,
+                stage,
+            )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn stage_go_graph_reference_edge_batches_in_files(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        base_profile: [u8; 32],
+        files: &HashSet<ProjectFile>,
+        maximum_batch_size: usize,
+        worker_count: usize,
+        cancellation: &CancellationToken,
+        context_metrics: &mut SelectedResolutionContextMetrics,
+        stage: &mut GoReferenceEdgeBatchStager<'_>,
+    ) -> Result<SelectedResolutionOperationOutcome<GraphStageResult>> {
+        (self as &dyn crate::analyzer::operation::go::GoSelectedOperation<'_>)
+            .stage_go_graph_reference_edge_batches_in_files(
+                analyzer,
+                base_profile,
+                files,
+                maximum_batch_size,
+                worker_count,
+                cancellation,
+                context_metrics,
+                stage,
+            )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn stage_go_reference_edge_batches_in_files_with_context(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        files: &HashSet<ProjectFile>,
+        maximum_batch_size: usize,
+        cancellation: &CancellationToken,
+        context_metrics: &mut SelectedResolutionContextMetrics,
+        prepare_file_context: impl FnMut(
+            &str,
+            &CancellationToken,
+        ) -> Result<GoPreparedImportContextOutcome>,
+        stage: &mut GoReferenceEdgeBatchStager<'_>,
+    ) -> Result<SelectedResolutionOperationOutcome<FactResolutionBatchSummary>> {
+        (self as &dyn crate::analyzer::operation::go::GoSelectedOperation<'_>)
+            .stage_go_reference_edge_batches_in_files_with_context(
+                analyzer,
+                files,
+                maximum_batch_size,
+                cancellation,
+                context_metrics,
+                prepare_file_context,
+                stage,
+            )
+    }
 }

@@ -56,6 +56,39 @@ pub fn js_ts_tree_sitter_language_for_file(
     }
 }
 
+/// Storage classifier retained for the analyzer's blob identity.
+pub fn mutation_storage_language(file: &ProjectFile, language: Language) -> &'static str {
+    match language {
+        Language::TypeScript if file.rel_path().extension().is_some_and(|ext| ext == "tsx") => {
+            "typescript:tsx"
+        }
+        Language::TypeScript => "typescript:ts",
+        Language::JavaScript
+            if LanguageDialect::for_path(language, file.rel_path())
+                == LanguageDialect::JavaScriptJsx =>
+        {
+            "javascript:jsx"
+        }
+        Language::JavaScript => "javascript",
+        _ => language.config_label(),
+    }
+}
+
+/// Parse a mutation document with the analyzer-selected grammar.
+pub fn parse_mutation_tree(source: &str, dialect: LanguageDialect) -> Option<tree_sitter::Tree> {
+    let grammar: TreeSitterLanguage = match dialect {
+        LanguageDialect::TypeScriptTsx | LanguageDialect::JavaScriptJsx => {
+            tree_sitter_typescript::LANGUAGE_TSX.into()
+        }
+        LanguageDialect::Standard(Language::TypeScript) => {
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+        }
+        LanguageDialect::Standard(Language::JavaScript) => tree_sitter_javascript::LANGUAGE.into(),
+        _ => return None,
+    };
+    parse_with_language(source, &grammar).ok()?
+}
+
 /// Whether `file` declares itself Flow source.
 ///
 /// Two signals, both Flow's own: the `.flow.js` filename, and the `@flow`

@@ -1,8 +1,10 @@
 use super::*;
+use brokk_bifrost_policy_api::MAX_INCONCLUSIVE_FILES;
 
 fn checked_run(completion: PolicyRunCompletion) -> Result<PolicyRun, PolicyRunError> {
     let loaded = loaded_match_policy();
     PolicyRun::try_new(
+        None,
         loaded.definition().metadata.id.clone(),
         loaded.semantic_hash(),
         PolicyAnalysisType::Match,
@@ -47,6 +49,7 @@ fn file_scope_reader_requires_a_canonical_bounded_set() {
     let completion = |scope| PolicyRunCompletion::Inconclusive {
         reasons: vec![PolicyIncompleteReason::PartialDiscovery],
         scope,
+        gap_sites: None,
     };
     assert!(checked_run(completion(scope)).is_ok());
     assert!(matches!(
@@ -101,6 +104,7 @@ fn scope_overflow_stays_visible_across_aggregation() {
     let run = checked_run(PolicyRunCompletion::Inconclusive {
         reasons: vec![PolicyIncompleteReason::PartialDiscovery],
         scope: combined,
+        gap_sites: None,
     })
     .unwrap();
     assert!(

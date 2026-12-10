@@ -36,20 +36,88 @@ impl Drop for TimedMcpSession {
 
 impl TimedMcpSession {
     fn spawn(workspace_root: &Path) -> Self {
+        let mut session = Self::spawn_unready(workspace_root);
+        session.wait_until_ready();
+        session
+    }
+
+    /// Spawn with a pre-settled private `$HOME` and wait for the workspace
+    /// build to finish before the first readiness probe.
+    ///
+    /// The ignore-input receipt records a directory proxy for `$HOME`, and a
+    /// home created at spawn is still inside the racy window, so the first
+    /// listings would each make a confirmation walk of their own. A readiness
+    /// probe also lists the workspace on its own thread, so polling during
+    /// `WorkspaceAnalyzer::build` adds collections that belong to the probe.
+    /// The wait covers both: the fixture's own directories settle in the same
+    /// pause.
+    fn spawn_after_build(workspace_root: &Path) -> Self {
         let cache_root = TempDir::new().expect("private cache root");
         let xdg_root = TempDir::new().expect("private xdg cache root");
-        let mut child = mcp_server_command(workspace_root, "searchtools", &[])
+        let ignore_home = common::ignore_home::IsolatedChildIgnoreHome::new();
+        // The Go commands the child runs build with their own HOME, and the
+        // telemetry check would create `$HOME/.config` on its first run. Pin
+        // that mode file before the pause so discovery does not move the home
+        // directory proxy.
+        let telemetry = ignore_home.home().join(".config/go/telemetry");
+        std::fs::create_dir_all(&telemetry).expect("create Go telemetry directory");
+        std::fs::write(telemetry.join("mode"), "off").expect("disable Go telemetry");
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+        let mut command = common::mcp_server::mcp_server_command(
+            common::mcp_server::mcp_server_binary(),
+            workspace_root,
+            "searchtools",
+            &[],
+            &[],
+        );
+        // `go env` and `go list` write their build cache below `$HOME` by
+        // default, which would move the ignore-input home proxy during
+        // discovery and make the after-observation confirm its listing again.
+        let go_cache = cache_root.path().join("go-build");
+        std::fs::create_dir_all(&go_cache).expect("create private Go cache");
+        command
+            .env("BIFROST_MCP_FILE_WATCHER", "off")
+            .env("BIFROST_TIMING", "1")
+            .env("BIFROST_CACHE_ROOT", cache_root.path())
+            .env("XDG_CACHE_HOME", xdg_root.path())
+            .env("GOCACHE", go_cache);
+        apply_test_request_budget(&mut command);
+        let child = ignore_home
+            .wrap(command)
+            .spawn()
+            .expect("spawn timed mcp server");
+        let mut session = Self::from_child(child, cache_root, xdg_root);
+        session.stderr.wait_for(
+            "END WorkspaceAnalyzer::build (",
+            std::time::Duration::from_secs(120),
+        );
+        session.wait_until_ready();
+        session
+    }
+
+    fn spawn_unready(workspace_root: &Path) -> Self {
+        let cache_root = TempDir::new().expect("private cache root");
+        let xdg_root = TempDir::new().expect("private xdg cache root");
+        let child = mcp_server_command(workspace_root, "searchtools", &[])
             .env("BIFROST_MCP_FILE_WATCHER", "off")
             .env("BIFROST_TIMING", "1")
             .env("BIFROST_CACHE_ROOT", cache_root.path())
             .env("XDG_CACHE_HOME", xdg_root.path())
             .spawn()
             .expect("spawn timed mcp server");
+        Self::from_child(child, cache_root, xdg_root)
+    }
+
+    fn from_child(
+        mut child: common::ignore_home::IsolatedChild,
+        cache_root: TempDir,
+        xdg_root: TempDir,
+    ) -> Self {
         let mut stdin = child.stdin.take().expect("stdin");
         let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
         let mut stderr = DrainedStderr::spawn(child.stderr.take().expect("stderr"));
         initialize_session(&mut stdin, &mut reader, &mut stderr);
-        let mut session = Self {
+        Self {
             child,
             stdin: Some(stdin),
             reader,
@@ -57,9 +125,7 @@ impl TimedMcpSession {
             next_id: 1,
             _cache_root: cache_root,
             _xdg_root: xdg_root,
-        };
-        session.wait_until_ready();
-        session
+        }
     }
 
     fn call(&mut self, name: &str, arguments: Value) -> Value {
@@ -377,7 +443,7 @@ fn t7_listing_function_sources_does_not_evict_retained_activation() {
         AnalyzerConfig::default(),
     )
     .expect("build manual persisted SearchToolsService");
-    let before_counts = activation_reuse_counts();
+    let before_counts = activation_reuse_counts(project.root());
     let policy_first = service
         .call_tool_value(
             "run_policy",
@@ -393,7 +459,7 @@ fn t7_listing_function_sources_does_not_evict_retained_activation() {
             json!({ "policy_files": ["policies/check.rqlp"], "evaluation_date": "2026-11-21" }),
         )
         .expect("in-process run_policy 2");
-    let after_counts = activation_reuse_counts();
+    let after_counts = activation_reuse_counts(project.root());
     assert_eq!(
         normalized_policy_result(&policy_first),
         normalized_policy_result(&policy_second),
@@ -862,4 +928,200 @@ fn t17_subset_tier2_promotion_does_not_hide_real_cargo_toml_change() {
             slices[4]
         );
     }
+}
+
+/// A root Go module plus `modules` loose standalone modules, each with its own
+/// `go.mod` and one tiny source file, and no `go.work`. Every manifest is its
+/// own discovery domain, which is the shape that repeated the whole-workspace
+/// observation.
+fn loose_go_module_project(modules: usize) -> common::BuiltInlineTestProject {
+    let mut project = InlineTestProject::new()
+        .file("go.mod", "module example.com/loose-root\n\ngo 1.23\n")
+        .file(
+            "main.go",
+            "package main\n\nfunc main() { _ = rootHelper() }\n\nfunc rootHelper() int { return 1 }\n",
+        );
+    for index in 0..modules {
+        project = project
+            .file(
+                format!("mods/case{index}/go.mod"),
+                format!("module example.com/loose-root/case{index}\n\ngo 1.23\n"),
+            )
+            .file(
+                format!("mods/case{index}/case.go"),
+                format!("package case{index}\n\nfunc Case{index}() int {{ return {index} }}\n"),
+            );
+    }
+    project.build()
+}
+
+struct TimingSpan<'a> {
+    label: &'a str,
+    begin: usize,
+    end: usize,
+}
+
+/// Pair every `BEGIN`/`END` label in `BIFROST_TIMING=1` output with line
+/// numbers instead of indentation, because a worker thread's thread-local
+/// profiling depth restarts at zero.
+fn timing_spans(stderr: &str) -> Vec<TimingSpan<'_>> {
+    let mut spans = Vec::new();
+    let mut open: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (index, line) in stderr.lines().enumerate() {
+        let Some(timing) = line.split("[bifrost-timing]").nth(1) else {
+            continue;
+        };
+        let timing = timing.trim();
+        if let Some(label) = timing.strip_prefix("BEGIN ") {
+            open.entry(label).or_default().push(index);
+        } else if let Some(rest) = timing.strip_prefix("END ") {
+            let label = rest.rsplit_once(" (").map_or(rest, |(label, _)| label);
+            if let Some(begin) = open.get_mut(label).and_then(Vec::pop) {
+                spans.push(TimingSpan {
+                    label,
+                    begin,
+                    end: index,
+                });
+            }
+        }
+    }
+    spans
+}
+
+/// How many `project::collect_workspace_files` spans open with `scope` as
+/// their innermost enclosing timing span. A concurrent `get_active_workspace`
+/// request issued while the workspace builds lists the workspace on its own
+/// thread; containment alone would count it inside the build.
+fn count_collects_in_scope(stderr: &str, scope: &str) -> usize {
+    let spans = timing_spans(stderr);
+    stderr
+        .lines()
+        .enumerate()
+        .filter(|(index, line)| {
+            let Some(timing) = line.split("[bifrost-timing]").nth(1) else {
+                return false;
+            };
+            if timing.trim() != "BEGIN project::collect_workspace_files" {
+                return false;
+            }
+            spans
+                .iter()
+                .filter(|span| span.begin < *index && *index < span.end)
+                .max_by_key(|span| span.begin)
+                .is_some_and(|span| span.label == scope)
+        })
+        .count()
+}
+
+/// The Go context identities the build published, in publication order.
+fn published_go_contexts(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            line.split_once("go.native_context published=")
+                .map(|(_, identity)| identity.trim().to_owned())
+        })
+        .collect()
+}
+
+#[test]
+#[hardwon("#17206: Go reconciliation re-listed the workspace once per discovery domain")]
+fn t18_go_reconciliation_observes_the_workspace_once_per_stage() {
+    let mut runs = Vec::new();
+    for modules in [3usize, 6] {
+        let project = loose_go_module_project(modules);
+        let mut session = TimedMcpSession::spawn_after_build(project.root());
+        let answer = session.call(
+            "get_definitions_by_location",
+            json!({"references": [{"path": "main.go", "line": 3, "column": 19}]}),
+        );
+        assert_eq!(
+            answer["result"]["isError"], false,
+            "K={modules}: definition lookup failed: {answer}"
+        );
+        let module_answer = session.call(
+            "get_definitions_by_location",
+            json!({"references": [{"path": "mods/case0/case.go", "line": 3, "column": 6}]}),
+        );
+        assert_eq!(
+            module_answer["result"]["isError"], false,
+            "K={modules}: loose module definition lookup failed: {module_answer}"
+        );
+        let stderr = session.finish_and_read_stderr();
+        let build_collects = count_collects_in_scope(&stderr, "WorkspaceAnalyzer::build");
+        let discover_collects = count_collects_in_scope(&stderr, "semantic_pack.discover[go]");
+        runs.push((
+            modules,
+            build_collects,
+            discover_collects,
+            published_go_contexts(&stderr),
+            answer["result"]["structuredContent"].clone(),
+            module_answer["result"]["structuredContent"].clone(),
+            stderr,
+        ));
+    }
+    // #17206 is about growth with the number of discovery domains: the build
+    // performs one before and one after observation, so a per-domain
+    // re-listing would make K=6 count far more than K=3. macOS performs one
+    // additional constant listing inside the build (observed at K=3 and K=6
+    // across five release-gate runs); it does not scale with K.
+    let build_counts = runs
+        .iter()
+        .map(|(modules, build_collects, ..)| (*modules, *build_collects))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        build_counts[0].1, build_counts[1].1,
+        "WorkspaceAnalyzer::build must not list the workspace once per discovery domain: \
+         K=3 vs K=6 counts {build_counts:?}"
+    );
+    for (modules, build_collects, discover_collects, published, answer, module_answer, stderr) in
+        &runs
+    {
+        assert!(
+            *build_collects <= 3,
+            "K={modules}: WorkspaceAnalyzer::build must list the workspace once before and once \
+             after its domain workers, plus at most one constant platform listing:\n{stderr}"
+        );
+        assert_eq!(
+            *discover_collects, 0,
+            "K={modules}: activation must consume the build discovery instead of reconciling again:\n{stderr}"
+        );
+        assert_eq!(
+            published.len(),
+            modules + 1,
+            "K={modules}: one published context per discovery domain:\n{stderr}"
+        );
+        assert_eq!(
+            published.iter().collect::<BTreeSet<_>>().len(),
+            modules + 1,
+            "K={modules}: the published contexts must be distinct:\n{stderr}"
+        );
+        let result = &answer["results"][0];
+        assert_eq!(result["status"], "resolved", "K={modules}: {answer}");
+        assert!(
+            result["definitions"]
+                .as_array()
+                .is_some_and(|definitions| definitions
+                    .iter()
+                    .any(|definition| definition["path"] == "main.go")),
+            "K={modules}: the root module's definition must still resolve: {answer}"
+        );
+        let module_result = &module_answer["results"][0];
+        assert_eq!(
+            module_result["status"], "resolved",
+            "K={modules}: {module_answer}"
+        );
+        assert!(
+            module_result["definitions"]
+                .as_array()
+                .is_some_and(|definitions| definitions
+                    .iter()
+                    .any(|definition| definition["path"] == "mods/case0/case.go")),
+            "K={modules}: the loose module's definition must still resolve: {module_answer}"
+        );
+    }
+    assert_eq!(
+        runs[0].4, runs[1].4,
+        "the root definition answer must not depend on the number of loose modules"
+    );
 }

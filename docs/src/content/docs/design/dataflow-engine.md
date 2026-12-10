@@ -240,10 +240,22 @@ without adding a frame to files that contain only definitions.
 Top-level definitions and the initializer are siblings under the file root.
 The initializer is not the lexical parent of a top-level function: making it
 one would incorrectly turn the function into a nested local function and change
-closure and `nonlocal` behavior. Module names are locals within the initializer.
-Sibling functions retain their structured proofs about module globals, such as
-an unchanged global initializer or a known global callable. This does not imply
-general flow of mutable global state between procedures. Analyses specific to
+closure and `nonlocal` behavior. Assignment-like module names use shared
+file-owned slots in both the initializer and functions, allowing the ICFG
+engine to carry writes and reads between procedures in the same file. A file
+with a non-ASCII identifier or an identifier, attribute name or plain string
+equal to `globals`, `vars`, `locals`, `exec`, `eval`, `__dict__` or `f_globals`
+does not use these slots and reports module access as incomplete. Computed
+names, frame objects reached other ways and C extensions can still reach a
+module namespace and are outside this model. Reflective attribute writes on
+imported modules, such as `setattr(m, "g", x)`, are not modeled as module-slot
+effects; they currently fail closed through unresolved call resolution. Dynamic
+namespace writes, wildcard rebinding, cross-module attribute values without an
+activated declaration or runtime-model proof, and unmodeled rebinding or
+unbinding also retain explicit gaps. Sibling functions retain structured
+proofs about unchanged globals and known global callables only while their
+binding evidence supports them; an assigned name cannot retain a unique
+definition or class proof merely from an earlier declaration. Analyses specific to
 function locals, such as uninitialized-local detection, keep their function and
 method scope.
 
@@ -429,9 +441,11 @@ A Java call through an interface or abstract method can still give a complete ty
 - each arm's formals accept the call's actuals;
 - every dispatch boundary is selection-only, meaning the bodiless family declaration or the open remainder that membership proved absent.
 
-Each arm stays an Unproven may-target. The certificate removes only the incompleteness that runtime selection causes. Declaration, binding, conversion, initialization, budget, and cancellation evidence still combine normally. Concrete expansion turned off (#2277) and a native, unresolved, or external arm keep the call open.
+A family with more than one executable arm keeps each arm an Unproven may-target. A family with exactly one executable arm and a complete census, with no external remainder, resolves runtime selection: its sole target becomes Proven at the owned capture seam, after the membership is sealed. The proof is withheld when a SAM-synthesized class could supply the called method: a Java lambda or method reference, Kotlin fun-interface conversion, or Scala function literal implements exactly one abstract method and declares no census member. That requires an abstract family root whose owner, class or interface, declares fewer than two differently named abstract members, or whose owner has a direct descendant that is not an executable family member declaring its own override of the called method. A concrete root with no abstract family input needs no such check. Every independent binding, conversion, arity, declaration, initialization, budget, cancellation, and outcome gap still combines normally. Concrete expansion turned off (#2277) and a native, unresolved, or external arm keep the call open.
 
 Only a consumer that analyzes every arm for one subject may use the certificate. The typestate problem opts in through `closes_analyzed_dispatch_families`. Its summary solve replaces the call's transfers with `analyzed_arms()`, so an arm's selection-only unproof neither adds `IncompleteAnalysis` nor counts as a coverage gap. The policy's close discharge treats the call as a release at the call site only when every arm hands the object to a formal whose close contract is discharged. One leaking arm leaves the others' releases standing as possible outcomes, so the mixed family keeps its possible leak. Bounded snapshot mode does not use the certificate yet and stays incomplete (#11297).
+
+A policy finding is `definite` when no uncertainty reason remains: the finding's analysis is complete, one path is both proven and complete, and no solver or relation uncertainty, and no undisclosed close contract, is left. That claim means a fully proven path on which the violation occurs; it does not claim that every path violates. A finding with any of those reasons, or one whose own certainty is inconclusive, stays `possible` and carries the reasons; a run-level gap that does not qualify the finding does not make it possible. Structural findings are definite when their candidate reason set is empty and the policy does not declare a possible ceiling. A policy declaration changes only finding certainty: `possible` with `policy_declared`, proven proof, and complete evidence is legal.
 
 A dispatched Java arm takes the argument conversions of the unique statically selected declaration. Java converts each argument to the compile-time declaration's formal type, and an override receives that value unchanged. The arm's binding therefore preserves reference identity whenever the static selection does.
 
@@ -536,6 +550,77 @@ supported constant-index reads from fully initialized local lists whose aliases
 never escape. The proof retains the ordinary heap transfers and overwrites;
 it does not infer an element class from the container class. Expanded
 initialization, deletion, escaped mutation, and custom indexing remain open.
+
+For a proven builtin container operation, the call site owns the transfer
+between its inputs, receiver slots and result. A policy can observe the
+receiver and arguments before mutation and the result on normal return.
+Each query applies its policy to these transfers, including transfers into
+receiver storage. A certified transfer can replace the scalar flows of a
+generic library summary when the resolver and the selected model identify
+the same callable at that occurrence. Projected fields, heap effects and
+caller-side evaluation gaps require their own evidence. Explicit policy
+sources, sinks, sanitizers, barriers and typestate events keep their ordinary
+observation points.
+
+Python list tracking assumes that a callee does not use Python 3.13's live
+`frame.f_locals` mapping to rewrite its caller's local variables. Explicit
+frame inspection in the function prevents this proof. The producer requires
+a function-local literal allocation and a bounded sequence of operations with
+known positions. An escaping receiver, a closure or comprehension that refers
+to it, or an uncertain binding or mutation keeps the call on its ordinary
+path. An operand can raise before the operation runs. Failure of the builtin
+operation itself leaves the receiver slots intact.
+
+For an unconditional constant-index write, the producer can certify that the
+store belongs to a particular unescaped local allocation. Both the file-local
+and workspace projectors verify that the ordinary access resolves to that
+exact slot and that the allocation is a singleton in the current context.
+Only then can the store replace the prior contents of that slot.
+
+The transfer representation describes operations on slots of an identified
+allocation. Another language can use the same slot-removal operation when,
+for example, its intrinsic removes a known element in place, shifts the
+remaining elements, and returns the removed value. Its producer must also
+prove the normal and exceptional behavior for that language.
+
+An exact element read of a container the procedure created as a builtin
+literal, and never let escape, names one cell. The `fresh_container` proof in
+`bifrost-semantic` walks the local's single definition to that allocation and
+requires every use of the chain's values, anywhere in the procedure, to be the
+base of an exact keyed or constant-index access. A plain local copy used only as
+such a base joins the chain, so a lowering's per-occurrence base temporary is
+not an alias; any other copy or use disqualifies. The proof is built once per
+projection and once per snapshot validation, so a literal with many entries
+costs one pass, and both sides build the same tables. For a proven read the
+engine omits the supplemental base-value relation, the keyed and indexed
+container endpoints, the wildcard load and the collapse of the container's
+sibling members into the read. The collapse still projects strict descendants
+of the read cell that the procedure actually wrote, so a returned `d['a']`
+keeps `d['a']['nested']`. The engine also does not publish the wildcard or
+container store marks, which no exact access can observe. A store that
+recomputes its own cell refuses the proof, because unresolved operator
+dispatch may rewrite the cell. Anything else keeps the ordinary relations:
+a dynamic key, a copy that has another use, a call receiver or argument, a
+capture, a return, a throw, a value store, an unsupported operation in the
+access block, a store that recomputes its own cell, and an allocation that is a
+call result, such as a user class instance. The language hook
+`fresh_exact_container_reads_carry_no_container_flow` gates the proof; Python
+opts in because its builtin dict and list literals have exact element cells.
+Python also vouches for use completeness with a syntactic guard on the
+literal's binding and every reference: only a direct exact-key subscript value
+is accepted, and nested scopes, tuple or dynamic keys and every other context
+reject the container. A store whose value derives from several cells is
+treated as self-dependent, so the container keeps its relations.
+
+Outside that proof, every element store also writes a wildcard cell: the same
+path with each element selector replaced by "any index". A read whose
+subscript is not proven, such as `d[key]`, reads that cell. A read at a proven
+constant or literal key does not, so two literal keys stay separate. An
+element selector is an index, and also a keyed property in a language whose
+`keyed_property_reads_container_element` hook is set. Python sets it, because
+it lowers `d['k']` to a keyed property and `d[key]` to a dynamic index. Without
+the shared wildcard, a computed-key read would miss a value stored under a
+literal key.
 
 Boolean flags can also preserve a local relationship between branch-specific
 assignments. The engine excludes a class on a flag's guard edge only when every
@@ -925,16 +1010,26 @@ semantic IR rows version. The rows version covers both the row encoding and the
 partial-flow derivation. Any change to the port vocabulary, the kill rules, or
 the fixpoint bumps it, so rows that the old derivation wrote stop validating. A
 blob whose rows are missing or carry an older epoch counts as a missing complete
-analysis, and the startup reconcile reparses and republishes it. Resolution
+analysis, and a semantic entry point ensures and republishes it. Resolution
 bundles follow the same rule.
 
-Only parse-time persistence writes rows. Native languages with file-local
-lowerers publish at parse time. Python and Scala lowerers read models, overlays,
-or dependencies outside the file, so they cannot publish until the producer
-epoch keys those inputs. Legacy engines do not publish. An overlay, or a blob
-without a current publication, is lowered on demand in memory. That lowering
-writes no IR or partial-flow rows. A query reads such a procedure's partial
-flows by running the same file-local fixpoint.
+Parsing does not write semantic IR rows (#16114). A parse publishes canonical
+source facts and the resolution bundle only, and semantic IR is persisted the
+first time a semantic consumer needs it. That publisher lowers the missing
+blobs of every language it evaluates outside the request deadline, commits
+bounded batches under the build lock, and treats any sealed terminal outcome
+(complete, budget-exhausted, unsupported, incomplete, error, or panic) at the
+active epoch as present, so a deterministically failing file is not retried on
+every request. Read-only and hosted-resident stores verify the same publication
+heads and fail closed with typed incompleteness instead of writing. Native
+languages with file-local lowerers publish this way. Python and Scala lowerers
+read models, overlays, or dependencies outside the file, so their epoch must key
+those inputs before they can publish. An overlay, or a blob whose ensure has not
+run in this process, is lowered on demand in memory; that lowering writes no IR
+or partial-flow rows. A query then reads such a procedure's partial flows by
+running the same file-local fixpoint. Because an IR producer upgrade moves the
+active epoch, cache collection reclaims superseded-epoch heads together with
+their blob payload charges.
 
 ### The search
 
@@ -1013,7 +1108,64 @@ the engine rule selects the ICFG engine, the run widens to the whole
 workspace. The whole-workspace mode binds every sink and is the reference for
 equivalence tests.
 
+### Shared rules and call boundaries
+
+The ICFG (`ValueFlowPlan`) and composition taint engines share caller content
+and storage origin walks, the call-storage sharing oracle, edge-kill and
+strong-update rules, and policy transform and sanitizer binding.
+
+Call-boundary projection remains separate by design. ICFG combines candidate,
+binding, origin and path evidence into concrete demanded location rules;
+composition keeps call port pairs, filters origins to proven-complete ones and
+substitutes members during demand search. Sharing projection would change demand,
+traversal and admission (#11608). The cross-engine oracle is
+`tests/suite_bench_policy/issue_11608_differential.rs`: it runs each fixture
+through both engines and records rows where they are expected to differ with
+the reason and, where one exists, the tracking issue.
+
 ### Completeness and reporting
+
+Composition does not transport static state between procedures. The census
+covers Static rows emitted by the lowerer. A searched procedure keeps the run
+incomplete unless every reference to its static
+location rows is proven to be a load used exclusively as one call's callee. This
+includes address-taking, stores, captures and static-rooted heap paths; it is
+procedure-wide, so an unrelated reference can make the run incomplete.
+When an access cannot be lowered to a Static row, the lowerer's semantic gap
+keeps the run open where its value is demanded; if the reader cannot be
+reached, an incomplete caller inventory can instead keep the run open.
+Path-relevant precision requires represented member reads and a certificate
+that the available value uses are complete. Static declarations are not
+classified here. Cross-file constants and function
+values may therefore cause incomplete runs until declaration classification
+is available. Some struct-literal keys are temporarily lowered as static
+references (#18318).
+
+The following table states the current language boundary for static coverage.
+The predicate is not a proof that an arbitrary runtime pointer is non-static:
+a callee can receive a static address from another procedure. Calls,
+parameters and captures must be followed to a searched procedure that names
+that address; an address stored by an unvisited initializer is not yet
+transported (#18453). Gaps and dispatch uncertainty remain independent reasons
+for an incomplete run.
+
+| Language | Global lowering and composition boundary |
+| --- | --- |
+| Go | Direct package reads and imported selectors use Static rows. Some address forms use rows or an Unsupported gap; an address passed from another procedure requires caller traversal. |
+| Rust | Same-file direct static reads use Static rows; some qualified reads or writes use semantic gaps. Reference and pointer paths require traversal to their origin. |
+| Python | Module globals can be temporaries without Static rows; forced composition is incomplete. |
+| JavaScript, TypeScript | Namespace imports can use Static rows; other module bindings can use gaps without rows. Forced composition is incomplete. |
+| Java | Known static fields can use Static rows, but inherited or unresolved fields may lack them. Forced composition is incomplete. |
+| Kotlin, Scala | Properties or singleton members can use receiver fields rather than Static rows. Forced composition is incomplete. |
+| C# | Known static members can use Static rows; nested or unresolved accesses may lack them. Forced composition is incomplete. |
+| PHP | Globals and static locals can use semantic gaps without Static rows. Forced composition is incomplete. |
+| Ruby | Global variables and constants can lack Static rows. Forced composition is incomplete. |
+| C/C++ | Global identifiers and static locals can lack Static rows. Forced composition is incomplete. |
+| Unknown language | Static lowering is not certified; forced composition is incomplete. |
+
+Only Go and Rust select composition in production. For all other languages,
+forced value or typestate composition records an incomplete StaticMemory
+boundary even when a searched procedure has no Static row.
 
 A composed finding is certain only when its path is proven and the search
 reached a fixed point. A finding that groups several origins of one source

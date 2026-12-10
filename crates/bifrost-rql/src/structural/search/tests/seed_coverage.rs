@@ -1,5 +1,356 @@
 use super::*;
+use brokk_bifrost_analysis::analyzer::structural::selected_host_languages::{
+    selected_host_languages, selected_host_languages_cancellable,
+    selected_host_languages_for_pinned_row, selected_host_languages_with_probe_for_test,
+    selected_host_languages_with_source_limit_for_test,
+};
+use brokk_bifrost_rql_api::structural::results::GAP_SITE_ITEM_CAP;
 use brokk_bifrost_test_macros::hardwon;
+
+#[test]
+fn selected_hosts_cover_native_languages_claimed_files_and_mixed_roots() {
+    let cases = [
+        ("Example.java", Language::Java),
+        ("main.go", Language::Go),
+        ("main.cc", Language::Cpp),
+        ("main.js", Language::JavaScript),
+        ("main.ts", Language::TypeScript),
+        ("main.py", Language::Python),
+        ("src/lib.rs", Language::Rust),
+        ("main.php", Language::Php),
+        ("main.scala", Language::Scala),
+        ("main.cs", Language::CSharp),
+        ("Gemfile", Language::Ruby),
+        ("main.kt", Language::Kotlin),
+    ];
+    let mut builder = InlineTestProject::new();
+    for (path, _) in cases {
+        builder = builder.file(
+            path,
+            if path == "main.cc" {
+                "#include \"parts.inc\"\n"
+            } else {
+                "\n"
+            },
+        );
+    }
+    let project = builder.file("parts.inc", "int f();\n").build();
+    let workspace = project
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    let analyzer = workspace.analyzer();
+    for (path, language) in cases {
+        let actual = selected_host_languages(analyzer, &[project.file(path)])
+            .unwrap_or_else(|| panic!("no host proof for {path}"));
+        assert!(actual.contains(&language), "{path}: {actual:?}");
+    }
+    assert_eq!(
+        selected_host_languages(analyzer, &[project.file("parts.inc")]),
+        Some(BTreeSet::from([Language::Cpp]))
+    );
+    assert_eq!(
+        selected_host_languages(
+            analyzer,
+            &[project.file("src/lib.rs"), project.file("main.py")]
+        ),
+        Some(BTreeSet::from([Language::Rust, Language::Python]))
+    );
+}
+
+#[test]
+fn selected_hosts_refuse_unindexed_templates_absent_and_changed_roots() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", "fn f() {}\n")
+        .file("src/ignored.inc", "int g();\n")
+        .file("view.erb", "<%= name %>")
+        .file("view.vue", "<script/>\n")
+        .file("view.svelte", "<script/>\n")
+        .file("view.razor", "<p/>\n")
+        .file("view.cshtml", "<p/>\n")
+        .build();
+    let workspace = project
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    let analyzer = workspace.analyzer();
+    for path in [
+        "src",
+        "missing.rs",
+        "src/ignored.inc",
+        "view.erb",
+        "view.vue",
+        "view.svelte",
+        "view.razor",
+        "view.cshtml",
+    ] {
+        assert_eq!(
+            selected_host_languages(analyzer, &[project.file(path)]),
+            None,
+            "{path}"
+        );
+    }
+    let file = project.file("src/lib.rs");
+    assert_eq!(
+        selected_host_languages(analyzer, std::slice::from_ref(&file)),
+        Some(BTreeSet::from([Language::Rust]))
+    );
+    std::fs::write(file.abs_path(), "fn changed() {}\n").unwrap();
+    assert_eq!(
+        selected_host_languages(analyzer, std::slice::from_ref(&file)),
+        None
+    );
+    std::fs::remove_file(file.abs_path()).unwrap();
+    assert_eq!(selected_host_languages(analyzer, &[file]), None);
+}
+
+#[test]
+fn selected_hosts_bound_live_replacement_and_pinned_rows_do_not_read_disk() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", "fn f() {}\n")
+        .build();
+    let workspace = project
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    let analyzer = workspace.analyzer();
+    let file = project.file("src/lib.rs");
+    let expected = Some(BTreeSet::from([Language::Rust]));
+    assert_eq!(
+        selected_host_languages_with_source_limit_for_test(
+            analyzer,
+            std::slice::from_ref(&file),
+            32,
+        ),
+        expected
+    );
+    let check_pinned = || {
+        let (answer, io) = brokk_bifrost_core::analyzer::project_reads::measure_project_io(|| {
+            selected_host_languages_for_pinned_row(analyzer, &file)
+        });
+        assert_eq!(answer, expected);
+        assert_eq!(io.source_reads, 0, "pinned H read current source: {io:?}");
+        assert_eq!(io.walks, 0, "pinned H walked the project: {io:?}");
+    };
+    check_pinned();
+    std::fs::write(file.abs_path(), "x".repeat(128)).unwrap();
+    assert_eq!(
+        selected_host_languages_with_source_limit_for_test(
+            analyzer,
+            std::slice::from_ref(&file),
+            32,
+        ),
+        None,
+        "an oversized replacement must be refused before allocation"
+    );
+    // This is intentionally a generation-only question: the caller supplies
+    // a producer row or replay receipt already pinned to the old generation.
+    check_pinned();
+}
+
+#[test]
+fn selected_hosts_stop_after_mid_batch_cancellation() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", "mod one; mod two; mod three;\n")
+        .file("src/one.rs", "fn one() {}\n")
+        .file("src/two.rs", "fn two() {}\n")
+        .file("src/three.rs", "fn three() {}\n")
+        .build();
+    let workspace = project
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    let selected = [
+        project.file("src/one.rs"),
+        project.file("src/two.rs"),
+        project.file("src/three.rs"),
+    ];
+    let cancellation = CancellationToken::new();
+    let snapshots = std::cell::RefCell::new(Vec::new());
+    let (answer, io) = brokk_bifrost_core::analyzer::project_reads::measure_project_io(|| {
+        selected_host_languages_with_probe_for_test(
+            workspace.analyzer(),
+            &selected,
+            &cancellation,
+            |file| {
+                snapshots.borrow_mut().push(file.clone());
+                cancellation.cancel();
+            },
+        )
+    });
+    assert_eq!(answer, None);
+    assert_eq!(*snapshots.borrow(), vec![selected[0].clone()]);
+    assert_eq!(io.source_reads, 1, "later selected files were read: {io:?}");
+
+    let timeout = CancellationToken::new().with_deadline(std::time::Instant::now());
+    let (answer, io) = brokk_bifrost_core::analyzer::project_reads::measure_project_io(|| {
+        selected_host_languages_cancellable(workspace.analyzer(), &selected, &timeout)
+    });
+    assert_eq!(answer, None);
+    assert!(timeout.is_timed_out());
+    assert_eq!(
+        io.source_reads, 0,
+        "expired certification read a file: {io:?}"
+    );
+}
+
+#[test]
+fn selected_hosts_preserve_raw_oid_for_lossily_decoded_source() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", "// placeholder\n")
+        .build();
+    let file = project.file("src/lib.rs");
+    std::fs::write(file.abs_path(), b"// non-utf8: \xff\nfn f() {}\n").unwrap();
+    let workspace = project
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    assert_eq!(
+        selected_host_languages(workspace.analyzer(), &[file]),
+        Some(BTreeSet::from([Language::Rust]))
+    );
+}
+
+#[test]
+fn selected_hosts_refuse_source_admission_and_unaccounted_inventory() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("good.py", "def good(): pass\n")
+        .file("refused.py", format!("{} = 1\n", "x".repeat(20_000)))
+        .build();
+    let workspace = project
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    let analyzer = workspace.analyzer();
+    assert_eq!(
+        selected_host_languages(analyzer, &[project.file("refused.py")]),
+        None
+    );
+    let good = project.file("good.py");
+    assert_eq!(
+        selected_host_languages(analyzer, std::slice::from_ref(&good)),
+        Some(BTreeSet::from([Language::Python]))
+    );
+    let WorkspaceAnalyzer::Multi(multi) = &workspace else {
+        panic!("fixture requires the Python delegate");
+    };
+    let python = multi.delegates().get(&Language::Python).unwrap().analyzer();
+    assert!(python.indexed_source_inventory_is_complete());
+    assert!(analyzer.indexed_source_inventory_is_complete());
+    analyzer
+        .test_hooks()
+        .mark_workspace_inventory_unaccounted_for_test();
+    assert!(
+        !python.indexed_source_inventory_is_complete(),
+        "delegate ignored injected inventory gap"
+    );
+    assert!(
+        !analyzer.indexed_source_inventory_is_complete(),
+        "workspace kept stale inventory evidence"
+    );
+    assert_eq!(selected_host_languages(analyzer, &[good]), None);
+}
+
+#[test]
+fn selected_hosts_follow_transitive_claim_removal() {
+    let project = InlineTestProject::with_language(Language::Cpp)
+        .file("main.cc", "#include \"first.inc\"\n")
+        .file("first.inc", "#include \"second.inc\"\n")
+        .file("second.inc", "int value();\n")
+        .build();
+    let workspace = project
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    let WorkspaceAnalyzer::Multi(multi) = &workspace else {
+        panic!("fixture requires the C++ delegate");
+    };
+    let cpp = multi.delegates().get(&Language::Cpp).unwrap().analyzer();
+    assert!(cpp.workspace_fact_indexes().iter().any(|index| {
+        index.fact_index_language() == Language::Cpp && index.claim_derivation_complete()
+    }));
+    assert_eq!(cpp.selected_claim_derivations_complete(), Some(true));
+    assert_eq!(
+        workspace.analyzer().selected_claim_derivations_complete(),
+        Some(true)
+    );
+    let second = project.file("second.inc");
+    assert_eq!(
+        selected_host_languages(workspace.analyzer(), std::slice::from_ref(&second)),
+        Some(BTreeSet::from([Language::Cpp]))
+    );
+    for receipt in [None, Some(false)] {
+        workspace
+            .analyzer()
+            .test_hooks()
+            .override_claim_receipt_for_test(Language::Cpp, receipt);
+        let indexes = cpp.workspace_fact_indexes();
+        match receipt {
+            None => assert!(
+                indexes.is_empty(),
+                "missing receipt injection left an index"
+            ),
+            Some(false) => assert!(
+                indexes.iter().any(|index| {
+                    index.fact_index_language() == Language::Cpp
+                        && !index.claim_derivation_complete()
+                }),
+                "incomplete receipt injection left the raw claim certificate complete"
+            ),
+            Some(true) => unreachable!(),
+        }
+        assert_eq!(
+            cpp.selected_claim_derivations_complete(),
+            receipt,
+            "delegate ignored injected claim receipt"
+        );
+        assert_eq!(
+            workspace.analyzer().selected_claim_derivations_complete(),
+            receipt,
+            "workspace kept stale claim evidence"
+        );
+        assert_eq!(
+            selected_host_languages(workspace.analyzer(), std::slice::from_ref(&second)),
+            None,
+            "missing or incomplete claim receipt must not prove host absence"
+        );
+    }
+    workspace
+        .analyzer()
+        .test_hooks()
+        .override_claim_receipt_for_test(Language::Cpp, Some(true));
+    assert_eq!(cpp.selected_claim_derivations_complete(), Some(true));
+    assert!(cpp.workspace_fact_indexes().iter().any(|index| {
+        index.fact_index_language() == Language::Cpp && index.claim_derivation_complete()
+    }));
+    assert_eq!(
+        workspace.analyzer().selected_claim_derivations_complete(),
+        Some(true)
+    );
+    assert_eq!(
+        selected_host_languages(workspace.analyzer(), std::slice::from_ref(&second)),
+        Some(BTreeSet::from([Language::Cpp]))
+    );
+    let first = project.file("first.inc");
+    std::fs::write(first.abs_path(), "int first();\n").unwrap();
+    let updated = workspace.update(&BTreeSet::from([first]));
+    assert_eq!(selected_host_languages(updated.analyzer(), &[second]), None);
+}
+
+#[test]
+fn selected_hosts_match_executor_jsx_and_tsx_language_routing() {
+    let project = InlineTestProject::new()
+        .file("view.jsx", "function target() { return <div />; }\n")
+        .file("view.tsx", "function target() { return <div />; }\n")
+        .build();
+    let workspace = project
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    let analyzer = workspace.analyzer();
+    for (path, language) in [
+        ("view.jsx", Language::JavaScript),
+        ("view.tsx", Language::TypeScript),
+    ] {
+        assert_eq!(
+            selected_host_languages(analyzer, &[project.file(path)]),
+            Some(BTreeSet::from([language]))
+        );
+    }
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    for (language, expected) in [("javascript", 1), ("typescript", 1), ("js-ts", 2)] {
+        let query = CodeQuery::from_sexp(&format!(
+            "(language {language} (function :name \"target\"))"
+        ))
+        .unwrap();
+        let result = execute_workspace(&workspace, &flow, &query);
+        assert_eq!(result.results.len(), expected, "{}", result.render_text());
+    }
+}
 
 #[test]
 #[hardwon("#15246: out-of-scope refusals and template gaps affect only the selected families")]
@@ -566,18 +917,14 @@ fn selected_domain_refused_source_emits_gap_and_keeps_other_files_except_rows() 
 }
 
 #[test]
-fn selected_unindexed_overlay_scans_buffer_with_content_keyed_reuse() {
+fn saved_python_edit_scans_current_source_with_content_keyed_reuse() {
     let temp = tempfile::tempdir().expect("temp dir");
     let root = temp.path().canonicalize().expect("canonical root");
     let good = ProjectFile::new(root.clone(), "good.py");
     good.write("def keep():\n    return 1\n")
         .expect("write initial source");
-    let overlay = Arc::new(OverlayProject::new(Arc::new(TestProject::new(
-        root,
-        Language::Python,
-    ))));
     let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
-        Arc::clone(&overlay) as Arc<dyn crate::analyzer::Project>,
+        Arc::new(TestProject::new(root, Language::Python)),
         AnalyzerConfig::default(),
     )
     .expect("workspace");
@@ -594,15 +941,17 @@ fn selected_unindexed_overlay_scans_buffer_with_content_keyed_reuse() {
         .inner()
         .acquire(python_provider, &CancellationToken::default());
 
-    // Replace good.py in the overlay with valid Python containing `target`
-    // without rebuilding the workspace (unindexed overlay). The selected seed
-    // must scan the live buffer rather than answering from stale postings,
-    // supply the row cleanly, and preserve content-keyed reuse (zero execution
-    // dependences, keyed by the overlay's blob OID).
+    // Replace good.py on disk with valid Python containing `target` and adopt
+    // the saved edit. The selected seed must scan the current source rather
+    // than answering from stale postings, supply the row cleanly, and preserve
+    // content-keyed reuse (zero execution dependences, keyed by the current
+    // blob OID).
     let updated_source = "def target():\n    return 2\n";
     let expected_oid =
         git2::Oid::hash_object(git2::ObjectType::Blob, updated_source.as_bytes()).expect("oid");
-    assert!(overlay.set(good.abs_path(), updated_source.to_owned()));
+    good.write(updated_source)
+        .expect("write the updated source");
+    let workspace = workspace.update(&std::collections::BTreeSet::from([good.clone()]));
 
     let target_query =
         CodeQuery::from_sexp("(language python (function :name \"target\"))").unwrap();
@@ -622,17 +971,17 @@ fn selected_unindexed_overlay_scans_buffer_with_content_keyed_reuse() {
     assert_eq!(
         scoped.rows.len(),
         1,
-        "selected unindexed overlay must scan the live buffer and supply the row: {scoped:#?}"
+        "selected unindexed live edit must scan the current source and supply the row: {scoped:#?}"
     );
     assert_eq!(
         code_query_completion(scoped.truncated, &scoped.diagnostics),
         CodeQueryCompletion::Complete,
-        "valid unindexed overlay scan must complete with no gap: {scoped:#?}"
+        "valid unindexed live-edit scan must complete with no gap: {scoped:#?}"
     );
     assert_eq!(
         ledger.execution_dependences(),
         0,
-        "readable unindexed overlay scan is content-determined and must preserve reuse"
+        "readable unindexed live-edit scan is content-determined and must preserve reuse"
     );
     assert!(
         ledger.keys().iter().any(|key| matches!(
@@ -640,7 +989,7 @@ fn selected_unindexed_overlay_scans_buffer_with_content_keyed_reuse() {
             crate::analyzer::ReadKey::File { rel_path, blob, .. }
                 if rel_path.as_ref() == "good.py" && *blob == expected_oid
         )),
-        "overlay scan must record ReadKey::File for the overlay's live blob OID: {:?}",
+        "the live-edit scan must record ReadKey::File for the current blob OID: {:?}",
         ledger.keys()
     );
 
@@ -1018,7 +1367,7 @@ fn selected_path_absent_in_ready_index_falls_back_to_scan_and_emits_gap() {
 #[brokk_bifrost_test_macros::hardwon(
     "#15312: minuend occurrence diagnostics hid unsupported subtrahend coverage"
 )]
-fn except_reports_missing_go_value_references_in_its_subtrahend() {
+fn except_reports_missing_go_declaration_names_in_its_subtrahend() {
     let project = InlineTestProject::with_language(Language::Go)
         .file(
             "p.go",
@@ -1027,7 +1376,7 @@ fn except_reports_missing_go_value_references_in_its_subtrahend() {
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
     let query = CodeQuery::from_sexp(
-        "(except (file-of (language go (occurrences))) (file-of (occurrences-in :role value_reference (language go (call)))))",
+        "(except (file-of (language go (occurrences))) (file-of (occurrences-in :role declaration_name (language go (call)))))",
     )
     .unwrap();
     let result = execute_workspace(
@@ -1079,15 +1428,16 @@ fn refused_except_under_cross_file_step_still_withholds_every_row() {
         assert_eq!(result.evidence.len(), expected, "{result:#?}");
         if expected == 1 {
             assert_eq!(result.evidence[0].file, project.file("lib.rs"));
-        } else {
-            assert!(
-                result.result.diagnostics.iter().any(|gap| {
-                    gap.code() == CodeQueryDiagnosticCode::SourceAdmissionRefused
-                        && gap.withheld_rows_path().is_none()
-                }),
-                "{result:#?}"
-            );
         }
+        // The reverse step reports the refusal even when the exclusion's
+        // own path scope proves it cannot remove the admitted declaration.
+        assert!(
+            result.result.diagnostics.iter().any(|gap| {
+                gap.code() == CodeQueryDiagnosticCode::SourceAdmissionRefused
+                    && gap.withheld_rows_path().is_none()
+            }),
+            "{result:#?}"
+        );
     }
 }
 
@@ -1143,7 +1493,7 @@ fn except_replays_occurrence_completeness_on_same_key_hit() {
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
     let query = CodeQuery::from_sexp(
-        "(except (file-of (language go (occurrences))) (file-of (occurrences-in (language go (call)))))",
+        "(except (file-of (language go (occurrences))) (file-of (occurrences-in :role declaration_name (language go (call)))))",
     )
     .unwrap();
     let result = execute_workspace(
@@ -1158,7 +1508,7 @@ fn except_replays_occurrence_completeness_on_same_key_hit() {
             result.diagnostics.iter().any(|diagnostic| {
                 diagnostic.branch() == [branch]
                     && diagnostic.code() == CodeQueryDiagnosticCode::OccurrenceRoleUnsupported
-                    && diagnostic.message().contains("value_reference")
+                    && diagnostic.message().contains("declaration_name")
             }),
             "{result:#?}"
         );
@@ -1208,8 +1558,8 @@ fn nested_except_keeps_each_subtrahend_gap_at_its_own_branch() {
     let query = CodeQuery::from_sexp(concat!(
         "(except (file-of (language go (occurrences))) ",
         "(except (file-of (language go (occurrences))) ",
-        "(file-of (occurrences-in (language go (call))))) ",
-        "(file-of (occurrences-in (language go (call)))))",
+        "(file-of (occurrences-in :role declaration_name (language go (call))))) ",
+        "(file-of (occurrences-in :role declaration_name (language go (call)))))",
     ))
     .unwrap();
     let result = execute_workspace(
@@ -1224,7 +1574,7 @@ fn nested_except_keeps_each_subtrahend_gap_at_its_own_branch() {
             result.diagnostics.iter().any(|diagnostic| {
                 diagnostic.branch() == branch
                     && diagnostic.code() == CodeQueryDiagnosticCode::OccurrenceRoleUnsupported
-                    && diagnostic.message().contains("value_reference")
+                    && diagnostic.message().contains("declaration_name")
             }),
             "{result:#?}"
         );
@@ -1286,7 +1636,7 @@ fn except_retry_repeats_occurrence_gaps_after_larger_scan_grant() {
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
     let mut query = CodeQuery::from_sexp(concat!(
-        "(except (file-of (occurrences-in :role value_reference (language go (call)))) ",
+        "(except (file-of (occurrences-in :role declaration_name (language go (call)))) ",
         "(file-of (language python (call))))",
     ))
     .unwrap();
@@ -1397,6 +1747,18 @@ fn except_inside_decl_tracks_cross_file_owner_gaps() {
             1
         );
         let result = execute(&query);
+        let (sites, _) = result.gap_sites.select(GAP_SITE_ITEM_CAP);
+        assert!(
+            sites.iter().any(|item| item.group == code
+                && matches!(
+                    &item.site, GapSite::Site { file, .. } if file.as_str() == model_path
+                )),
+            "missing origin {model_path}: {sites:#?}"
+        );
+        assert_eq!(
+            result.gap_sites.select(GAP_SITE_ITEM_CAP),
+            execute(&query).gap_sites.select(GAP_SITE_ITEM_CAP)
+        );
         assert_eq!(
             result.evidence.len(),
             expected,
@@ -1650,6 +2012,8 @@ fn content_keyed_python_rows_distinguish_native_path_aliases() {
                 later_range: range,
                 earlier_ordinal: 0,
                 later_ordinal: 1,
+                intervening_arms: Some(0),
+                run_start_ordinal: Some(0),
                 relation: "identical-bodies",
                 verdict: "matched",
                 reason: None,
@@ -1660,6 +2024,8 @@ fn content_keyed_python_rows_distinguish_native_path_aliases() {
         };
         let handler = super::super::failure_handler_state::FailureHandlerStateValue {
             row: super::super::results::CodeQueryFailureHandlerState {
+                selection: "other",
+                try_has_else: "not_applicable",
                 id: "same-handler".into(),
                 path: rendered,
                 language: "python",
@@ -1837,6 +2203,50 @@ fn except_keeps_proven_file_and_binding_differences() {
 }
 
 #[test]
+#[hardwon("#14077: nonlocal item-macro gaps were incorrectly restricted to the emitter file")]
+fn unread_item_macro_keeps_nonlocal_exclusion_open_across_files() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("emitter.rs", "emit_items! {}\n")
+        .file("caller.rs", "fn caller() {}\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let candidates = execute_code_query_detailed(
+        workspace.analyzer(),
+        &CodeQuery::from_sexp(r#"(language rust (function :name "caller"))"#).unwrap(),
+        CodeQueryExecutionLimits::default(),
+        None,
+    );
+    assert_eq!(candidates.evidence.len(), 1, "{candidates:#?}");
+    assert_eq!(candidates.evidence[0].file, project.file("caller.rs"));
+    let query = CodeQuery::from_sexp(
+        r#"(except
+             (language rust (function :name "caller"))
+             (language rust (inside-decl (function :name "hidden")
+                               (function :name "caller"))))"#,
+    )
+    .unwrap();
+    let result = execute_code_query_detailed(
+        workspace.analyzer(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+    );
+    assert!(
+        result.evidence.is_empty(),
+        "the function in caller.rs is not exhaustive under the nonlocal exclusion: {result:#?}"
+    );
+    assert!(
+        result.result.diagnostics.iter().any(|gap| {
+            gap.code() == CodeQueryDiagnosticCode::UnsupportedStructuralFeature
+                && gap.branch() == [1]
+                && gap.message().contains("emitter.rs")
+                && gap.withheld_rows_path().is_none()
+        }),
+        "{result:#?}"
+    );
+}
+
+#[test]
 #[hardwon(
     "#15246: language-rule seeds can read cross-file workspace state and must fail closed globally in Except"
 )]
@@ -1881,14 +2291,21 @@ fn except_language_rule_subtrahend_fails_closed_globally_on_refusal() {
 
 #[test]
 #[hardwon(
-    "#15246: an undecoded Rust byte string must withhold only its file for a file-local exclusion"
+    "#15246: an undecodable Rust string must withhold only its file for a file-local exclusion"
 )]
-fn except_string_values_withhold_the_byte_string_file() {
+fn except_string_values_withhold_the_undecodable_string_file() {
     let project = InlineTestProject::with_language(Language::Rust)
-        .file("clean.rs", r#"fn clean() { let url = "http://example.com"; }"#)
         .file(
-            "bytes.rs",
-            r#"fn dirty() { let url = "http://dirty.example"; let bytes = b"http://example.com"; }"#,
+            "clean.rs",
+            r#"fn clean() { let url = "http://example.com"; }"#,
+        )
+        .file(
+            "undecodable.rs",
+            concat!(
+                r#"fn dirty() { let url = "http://dirty.example"; let undecodable = "\"#,
+                "\u{1f4a9}",
+                r#""; }"#,
+            ),
         )
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
@@ -1908,13 +2325,13 @@ fn except_string_values_withhold_the_byte_string_file() {
         candidates
             .evidence
             .iter()
-            .any(|row| row.file == project.file("bytes.rs")),
+            .any(|row| row.file == project.file("undecodable.rs")),
         "{candidates:#?}"
     );
 
     let local = format!("(language rust {template})");
     let nonlocal = format!(r#"(language rust (inside-decl (function :name "dirty") {template}))"#);
-    for (exclusion, path) in [(&local, Some("bytes.rs")), (&nonlocal, None)] {
+    for (exclusion, path) in [(&local, Some("undecodable.rs")), (&nonlocal, None)] {
         let result = execute(exclusion);
         assert!(
             result.result.diagnostics.iter().any(|gap| {
@@ -1931,6 +2348,16 @@ fn except_string_values_withhold_the_byte_string_file() {
     assert_eq!(local.evidence[0].file, project.file("clean.rs"));
     let nonlocal = execute(&format!("(except {urls} {nonlocal})"));
     assert!(nonlocal.evidence.is_empty(), "{nonlocal:#?}");
+    assert!(nonlocal.gap_receipt.is_unknown(), "{nonlocal:#?}");
+    assert!(
+        nonlocal
+            .result
+            .diagnostics
+            .iter()
+            .filter(|d| d.impact() == CodeQueryDiagnosticImpact::Incomplete)
+            .all(|d| d.withheld_rows_path().is_none()),
+        "{nonlocal:#?}"
+    );
 }
 
 #[test]
@@ -2194,6 +2621,16 @@ fn except_binding_uses_preserves_complete_bindings_in_the_selected_file() {
         assert_eq!(rows, [("selected.py", "z")], "{result:#?}");
     }
     assert_eq!(selected.evidence.len(), 1, "{selected:#?}");
+    assert!(selected.gap_receipt.is_unknown(), "{selected:#?}");
+    assert!(
+        selected
+            .result
+            .diagnostics
+            .iter()
+            .filter(|d| d.impact() == CodeQueryDiagnosticImpact::Incomplete)
+            .all(|d| d.withheld_rows_path().is_none()),
+        "{selected:#?}"
+    );
 }
 
 #[test]
@@ -2357,6 +2794,7 @@ fn local_value_oracle_does_not_attribute_nonlocal_environment_gap() {
 
 #[test]
 #[hardwon("#15379: a partial binding inventory cannot match a known binding rejected by name")]
+#[hardwon("#6522: R10 pair #126 lost all rust/unused-variable findings")]
 fn except_keeps_bindings_rejected_by_an_invariant_rhs_predicate() {
     let project = InlineTestProject::with_language(Language::Rust)
         .file(
@@ -2643,9 +3081,21 @@ fn binding_seed_proof_has_whole_and_sliced_parity_with_file_refusal() {
         CodeQuery::from_sexp(r#"(except (bindings :name "param") (bindings :name "absent"))"#)
             .unwrap();
 
+    let local_query = CodeQuery::from_sexp("(language rust (function))").unwrap();
+    let local = plan_refused_source_gaps(analyzer, &local_query.plan, |_| true, None);
+    assert!(local.gap_receipt.file_paths().is_some_and(|paths| {
+        paths
+            .paths()
+            .iter()
+            .any(|path| path.as_str() == "src/refused.rs")
+    }));
     let refusals = plan_refused_source_gaps(analyzer, &query.plan, |_| true, None);
     assert!(!refusals.withholds_all_difference_rows);
     assert_eq!(refusals.paths, ["src/refused.rs"]);
+    assert_eq!(
+        refusals.gap_receipt,
+        GapReceipt::Gap(brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown)
+    );
     assert!(
         refusals
             .withheld_difference_paths
@@ -2713,6 +3163,10 @@ fn binding_seed_proof_has_whole_and_sliced_parity_with_file_refusal() {
     let refusals = plan_refused_source_gaps(analyzer, &global.plan, |_| true, None);
     assert_eq!(refusals.paths, ["src/refused.rs"]);
     assert!(refusals.withholds_all_difference_rows);
+    assert_eq!(
+        refusals.gap_receipt,
+        GapReceipt::Gap(brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown)
+    );
     let without_refusal = execute_code_query_unit(
         analyzer,
         &flow,
@@ -2802,7 +3256,7 @@ fn incomplete_except_cannot_change_the_union_projection_seen_by_filter() {
                 result.diagnostics.iter().any(|diagnostic| {
                     diagnostic.code() == CodeQueryDiagnosticCode::UnsupportedStructuralFeature
                         && diagnostic.branch() == [0, 1]
-                        && diagnostic.withheld_rows_path().is_none()
+                        && diagnostic.withheld_rows_path() == Some("case.py")
                 }),
                 "{result:#?}"
             );
@@ -2998,7 +3452,7 @@ fn incomplete_except_keeps_later_rows_in_monotonic_unions() {
 }
 
 #[test]
-#[hardwon("#15324: file-scoped withholding may block only the affected file's union keys")]
+#[hardwon("#15324+#17217: file-scoped withholding retains clean rows and gap attribution")]
 fn incomplete_except_blocks_only_the_file_with_recovered_syntax() {
     let project = InlineTestProject::with_language(Language::Python)
         .file("case.py", "def broken(x):\n    return x == @\n")
@@ -3038,6 +3492,25 @@ fn incomplete_except_blocks_only_the_file_with_recovered_syntax() {
     let scoped = execute(&format!("(except {both} {uncertain})"));
     assert_eq!(scoped.result.results.len(), 1, "{scoped:#?}");
     assert_eq!(scoped.evidence[0].file, project.file("clean.py"));
+    assert!(
+        scoped
+            .gap_receipt
+            .file_paths()
+            .is_some_and(|paths| { paths.paths().iter().any(|path| path.as_str() == "case.py") }),
+        "{scoped:#?}"
+    );
+    assert!(
+        scoped.result.diagnostics.iter().any(|d| {
+            d.code() == CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete
+                && d.withheld_rows_path() == Some("case.py")
+        }),
+        "{scoped:#?}"
+    );
+
+    // An incomplete left operand leaves unmapped withholding, which an
+    // enclosing union may apply to rows in any file.
+    let unmapped = execute(&format!("(except (union {both} {uncertain}) {uncertain})"));
+    assert!(unmapped.gap_receipt.is_unknown(), "{unmapped:#?}");
 
     let result = execute(&format!(
         "(union
@@ -3050,7 +3523,9 @@ fn incomplete_except_blocks_only_the_file_with_recovered_syntax() {
     ));
     assert!(
         result.result.diagnostics.iter().any(|d| {
-            d.code() == CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete && d.branch() == [0, 1]
+            d.code() == CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete
+                && d.branch() == [0, 1]
+                && d.withheld_rows_path() == Some("case.py")
         }),
         "{result:#?}"
     );
@@ -3135,6 +3610,8 @@ fn parallel_seed_union_profiles_the_selected_operator_and_keeps_arm_order() {
                 .profile
                 .as_ref()
                 .expect("execution profile")
+                .downcast_ref::<crate::structural::execution::profile::QueryExecutionProfile>()
+                .expect("engine execution profile")
                 .operators
                 .iter()
                 .any(|operator| operator.operator == expected_operator),
@@ -3484,6 +3961,174 @@ fn narrowed_leaf_rebases_capability_onto_the_consuming_subtrahend() {
 }
 
 #[test]
+#[hardwon("#6522: an Except operand's receipt-only gap cannot prove a row absent")]
+fn except_rejects_receipt_only_reachability_gap() {
+    use brokk_bifrost_rql_api::structural::results::{GapAttribution, GapReceipt};
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("lib.rs", "fn entry() { sink(); } fn sink() {}")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let query = CodeQuery::from_sexp(r#"(except (enclosing-decl (language rust (function :name "entry"))) (call-reachability :sources (language rust (function :name "missing")) :sinks (language rust (call :callee (name "sink")))))"#).unwrap();
+    let CodeQueryPlanSource::Set { branches, .. } = &query.plan.source else {
+        panic!("expected except");
+    };
+    let CodeQueryPlanSource::CallReachability(relation) = &branches[1].source else {
+        panic!("expected reachability");
+    };
+    let files = workspace.analyzer().analyzed_files();
+    let source_query = CodeQuery {
+        plan: relation.sources.clone(),
+        limit: usize::MAX,
+        ..query.clone()
+    };
+    let mixed: GapReceipt = serde_json::from_str(
+        r#"{"version":3,"receipt":{"gap":{"unknown_with_causes":{"codes":["environment","unclassified"]}}}}"#,
+    )
+    .unwrap();
+    for gap in [GapReceipt::Gap(GapAttribution::Unknown), mixed] {
+        let mut source = execute_call_reachability_source(
+            workspace.analyzer(),
+            &flow,
+            Some(&workspace),
+            &source_query,
+            Default::default(),
+            None,
+            CodeQueryExecutionScope::for_seed_files(&files, &files),
+        );
+        assert!(source.result.rows.is_empty() && source.result.diagnostics.is_empty());
+        assert_eq!(source.result.completion, CodeQueryCompletion::Complete);
+        source.result.gap_receipt = gap;
+        let mut operands = CallReachabilityOperands::default();
+        operands.insert_source(&relation.sources, source);
+        let scope = CodeQueryExecutionScope::for_seed_files(&files, &files)
+            .with_call_reachability_operands(std::sync::Arc::new(operands));
+        let result = execute_code_query_unit(
+            workspace.analyzer(),
+            &flow,
+            Some(&workspace),
+            &query,
+            Default::default(),
+            None,
+            scope,
+        );
+        assert!(
+            result.rows.is_empty(),
+            "receipt-only right gap must withhold the false absence: {result:#?}"
+        );
+        match &result.gap_receipt {
+            GapReceipt::Gap(GapAttribution::Unknown) => {}
+            GapReceipt::Gap(GapAttribution::UnknownWithCauses(causes)) => {
+                assert!(!causes.binding_proof_covers())
+            }
+            other => panic!("unaccounted reachability gap must stay unknown: {other:?}"),
+        }
+        assert!(matches!(
+            result.completion,
+            CodeQueryCompletion::Incomplete { .. }
+        ));
+    }
+}
+
+#[test]
+#[hardwon("#6522: receipt-only prepared source gaps cannot certify reachability absence")]
+fn prepared_reachability_source_keeps_receipt_only_gap() {
+    use brokk_bifrost_rql_api::structural::results::{GapAttribution, GapReceipt};
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("lib.rs", "fn entry() { sink(); } fn sink() {}")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let query = CodeQuery::from_sexp(r#"(call-reachability :sources (language rust (function :name "missing")) :sinks (language rust (call :callee (name "sink"))))"#).unwrap();
+    let CodeQueryPlanSource::CallReachability(relation) = &query.plan.source else {
+        panic!("expected reachability");
+    };
+    let files = workspace.analyzer().analyzed_files();
+    let source_query = CodeQuery {
+        plan: relation.sources.clone(),
+        limit: usize::MAX,
+        ..query.clone()
+    };
+    let mut prepared = execute_call_reachability_source(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &source_query,
+        Default::default(),
+        None,
+        CodeQueryExecutionScope::for_seed_files(&files, &files),
+    );
+    assert!(prepared.result.rows.is_empty());
+    assert!(prepared.result.diagnostics.is_empty());
+    assert_eq!(prepared.result.completion, CodeQueryCompletion::Complete);
+    prepared.result.gap_receipt = GapReceipt::Gap(GapAttribution::Unknown);
+    let mut operands = CallReachabilityOperands::default();
+    operands.insert_source(&relation.sources, prepared);
+    let scope = CodeQueryExecutionScope::for_seed_files(&files, &files)
+        .with_call_reachability_operands(std::sync::Arc::new(operands));
+    let result = execute_code_query_unit(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        Default::default(),
+        None,
+        scope,
+    );
+    assert!(result.rows.is_empty());
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert!(result.gap_receipt.is_unknown());
+}
+
+#[test]
+#[hardwon("#6522: a prepared reachability sink with a receipt-only gap cannot certify coverage")]
+fn prepared_reachability_sink_keeps_receipt_only_gap() {
+    use brokk_bifrost_rql_api::structural::results::{GapAttribution, GapReceipt};
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("lib.rs", "fn entry() { sink(); } fn sink() {}")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let query = CodeQuery::from_sexp(r#"(call-reachability :sources (language rust (function :name "entry")) :sinks (language rust (call :callee (name "sink"))))"#).unwrap();
+    let CodeQueryPlanSource::CallReachability(relation) = &query.plan.source else {
+        panic!("expected reachability");
+    };
+    let scope = CodeQueryExecutionScope::whole_workspace();
+    let sink_query = CodeQuery {
+        plan: relation.sinks.clone(),
+        ..query.clone()
+    };
+    let mut prepared = execute_call_reachability_sink(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &sink_query,
+        Default::default(),
+        None,
+        scope.clone(),
+    );
+    assert!(prepared.result.diagnostics.is_empty());
+    assert_eq!(prepared.result.completion, CodeQueryCompletion::Complete);
+    prepared.result.gap_receipt = GapReceipt::Gap(GapAttribution::Unknown);
+    let mut operands = CallReachabilityOperands::default();
+    operands.insert_sink(&relation.sinks, std::sync::Arc::new(prepared));
+    let result = execute_code_query_unit(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        Default::default(),
+        None,
+        scope.with_call_reachability_operands(std::sync::Arc::new(operands)),
+    );
+    assert!(result.gap_receipt.is_unknown());
+    assert!(matches!(
+        result.completion,
+        CodeQueryCompletion::Incomplete { .. }
+    ));
+}
+
+#[test]
 #[hardwon("#15315: a separately lowered sink must see its subtrahend's capability gap")]
 fn separately_lowered_sink_capability_uses_its_authored_path() {
     check_reachability_sink_capability(false);
@@ -3560,4 +4205,1355 @@ fn check_reachability_sink_capability(use_prepared: bool) {
         .collect::<Vec<_>>();
     assert_eq!(branches, [vec![1, 1]], "{result:#?}");
     assert!(result.rows.is_empty(), "{result:#?}");
+}
+
+#[test]
+fn recovered_seed_records_file_gap_before_diagnostic_presentation() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("broken.py", "def broken(x):\n    return x == @\n")
+        .file("other.py", "def other(x):\n    return x != @\n")
+        .file("clean.py", "def clean(x):\n    return x == 1\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp("(language python (comparison))").unwrap();
+    let product = execute_code_query_unit(
+        workspace.analyzer(),
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        Some(&workspace),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    let paths = product
+        .gap_receipt
+        .file_paths()
+        .unwrap_or_else(|| panic!("expected a local receipt: {product:#?}"));
+    assert_eq!(
+        paths
+            .paths()
+            .iter()
+            .map(|path| path.as_str())
+            .collect::<Vec<_>>(),
+        ["broken.py", "other.py"]
+    );
+    assert!(
+        !product.rows.is_empty(),
+        "the clean file still yields a row"
+    );
+    let nonlocal = CodeQuery::from_sexp("(enclosing-decl (language python (comparison)))").unwrap();
+    let widened = execute_code_query_unit(
+        workspace.analyzer(),
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        Some(&workspace),
+        &nonlocal,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    assert!(widened.gap_receipt.is_unknown());
+}
+
+#[test]
+fn new_role_capabilities_preserve_legacy_unions_in_mixed_languages() {
+    let project = InlineTestProject::new()
+        .file(
+            "main.py",
+            "if ready:\n    pass\nwhile ready:\n    pass\nfor item in items:\n    pass\n",
+        )
+        .file(
+            "main.php",
+            "<?php if ($ready) { echo 'ok'; } foreach ($items as $item) {} while ($ready) {}",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let query = CodeQuery::from_json(&serde_json::json!({
+        "languages": ["python", "php"],
+        "match": {"kind": ["if", "loop"], "test": {"name": "ready"}}
+    }))
+    .unwrap();
+    let result = execute_workspace(&workspace, &flow, &query);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.language() == "python" && d.message().contains("loop:test")),
+        "{result:#?}"
+    );
+    assert!(
+        result.results.iter().any(|r| matches!(&r.value, CodeQueryResultValue::StructuralMatch { value } if value.path == "main.py" && value.kind == "if")),
+        "{result:#?}"
+    );
+
+    let without_test = CodeQuery::from_json(&serde_json::json!({
+        "languages": ["php"],
+        "match": {"kind": "loop", "not": {"kind": "loop", "test": {}}}
+    }))
+    .unwrap();
+    let result = execute_workspace(&workspace, &flow, &without_test);
+    assert!(result.diagnostics.is_empty(), "{result:#?}");
+    assert_eq!(result.results.len(), 1, "{result:#?}");
+    assert!(matches!(
+        &result.results[0].value,
+        CodeQueryResultValue::StructuralMatch { value } if value.kind == "for_loop"
+    ));
+
+    let narrowed = CodeQuery::from_json(&serde_json::json!({
+        "languages": ["python"],
+        "match": {"kind": ["if", "loop"], "not_kind": "loop", "test": {"name": "ready"}}
+    }))
+    .unwrap();
+    let result = execute_workspace(&workspace, &flow, &narrowed);
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.message().contains("loop:test")),
+        "{result:#?}"
+    );
+    assert!(result.results.iter().any(|r| matches!(&r.value, CodeQueryResultValue::StructuralMatch { value } if value.path == "main.py" && value.kind == "if")), "{result:#?}");
+
+    let negated = CodeQuery::from_json(&serde_json::json!({
+        "languages": ["python"],
+        "match": {"kind": ["if", "loop"], "not": {
+            "kind": ["if", "loop"], "test": {"name": "missing"}
+        }}
+    }))
+    .unwrap();
+    let result = execute_workspace(&workspace, &flow, &negated);
+    assert!(result.results.iter().any(|r| matches!(&r.value, CodeQueryResultValue::StructuralMatch { value } if value.kind == "if")), "{result:#?}");
+    assert!(!result.results.iter().any(|r| matches!(&r.value, CodeQueryResultValue::StructuralMatch { value } if value.kind == "while_loop")), "{result:#?}");
+
+    // Kindless role predicates can occur in compiled IR even though the JSON
+    // decoder requires an owner kind for direct role fields.
+    for role in ["test", "binding"] {
+        let mut kindless = CodeQuery::from_json(
+            &serde_json::json!({"languages": ["python"], "match": {"text": {"regex": ".+"}}}),
+        )
+        .unwrap();
+        let CodeQueryPlanSource::Seed(seed) = &mut kindless.plan.source else {
+            unreachable!()
+        };
+        let mut child = crate::query::Pattern::default();
+        let constraint = Some(Box::new(crate::query::Pattern::default()));
+        if role == "test" {
+            child.test = constraint;
+        } else {
+            child.binding = constraint;
+        }
+        seed.root.not = Some(Box::new(child));
+        let result = execute_workspace(&workspace, &flow, &kindless);
+        let withheld_kind = if role == "test" {
+            "while_loop"
+        } else {
+            "for_loop"
+        };
+        assert!(!result.results.iter().any(|r| matches!(&r.value, CodeQueryResultValue::StructuralMatch { value } if value.kind == withheld_kind)), "{role}: {result:#?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.language() == "python" && d.message().contains(role)),
+            "{role}: {result:#?}"
+        );
+    }
+
+    let guarded = CodeQuery::from_json(&serde_json::json!({
+        "languages": ["python", "php"],
+        "match": {"kind": "if", "body": {"kind": "block"}}
+    }))
+    .unwrap();
+    let result = execute_workspace(&workspace, &flow, &guarded);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.language() == "python" && d.message().contains("if:body")),
+        "{result:#?}"
+    );
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.language() == "php" && d.message().contains("if:body")),
+        "{result:#?}"
+    );
+}
+#[test]
+#[hardwon("#16935: static admission checks non-output operands before disjoint dispatch")]
+fn static_capability_admission_checks_nested_set_operands_without_scanning() {
+    let project = InlineTestProject::new()
+        .file("main.js", "function f() { run(); }")
+        .file(
+            "Example.java",
+            "class Example { void f() { run(); } void run() {} }",
+        )
+        .file(
+            "Example.cs",
+            "class Example { void F() { Run(); } void Run() {} }",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let providers = analyzer.structural_fact_providers();
+    let before: Vec<_> = providers
+        .iter()
+        .map(|p| p.structural_extraction_count())
+        .collect();
+    let healthy = CodeQuery::from_sexp(
+        "(union (except (language javascript (call)) (language java (call))) (language csharp (call)))",
+    )
+    .unwrap();
+    assert!(static_capability_diagnostics_absent(
+        analyzer,
+        &healthy.plan
+    ));
+    let unsupported = CodeQuery::from_sexp(
+        "(except (language java (call)) (except (language javascript (call)) (language javascript (call :unsafe-context true))))",
+    )
+    .unwrap();
+    assert!(!static_capability_diagnostics_absent(
+        analyzer,
+        &unsupported.plan
+    ));
+    let after: Vec<_> = providers
+        .iter()
+        .map(|p| p.structural_extraction_count())
+        .collect();
+    assert_eq!(before, after, "admission must not extract seed facts");
+
+    for language in ["javascript", "java", "csharp"] {
+        let query = CodeQuery::from_sexp(&format!("(language {language} (call))")).unwrap();
+        assert!(static_capability_diagnostics_absent(analyzer, &query.plan));
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        assert_eq!(
+            result.completion(),
+            CodeQueryCompletion::Complete,
+            "{language}: {result:#?}"
+        );
+    }
+
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &unsupported,
+    );
+    assert!(
+        result.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code() == CodeQueryDiagnosticCode::UnsupportedStructuralFeature
+                && diagnostic.message().contains("unsafe-context")
+        }),
+        "{result:#?}"
+    );
+}
+
+#[test]
+#[hardwon("#16935: the grouped file-system-race bindings remain eligible for cheap admission")]
+fn static_capability_admission_accepts_grouped_file_system_race_binding_shapes() {
+    let project = InlineTestProject::with_language(Language::JavaScript)
+        .file("main.js", "function f() { return 0; }")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    for source in [
+        r#"(filter :where ((path_identity is-not-null))
+             (union
+               (resolved-call :resolves-to member.node.fs.javascript.exists-sync :proof declared
+                 (call-argument :formal-index 0
+                   (call-bindings (call-shape (language javascript (call :callee (name "existsSync")))))))
+               (resolved-call :resolves-to member.node.fs.javascript.stat-sync :proof declared
+                 (call-argument :formal-index 0
+                   (call-bindings (call-shape (language javascript (call :callee (name "statSync")))))))))"#,
+        r#"(filter :where ((path_identity is-not-null))
+             (resolved-call :resolves-to member.node.fs.javascript.open-sync :proof declared
+               (call-argument :formal-index 0
+                 (call-bindings (call-shape (language javascript (call :callee (name "openSync"))))))))"#,
+        "(language javascript (control-relations :relation [reaches] (procedure-of (call))))",
+        "(project :columns (source_id target_id) (language javascript (control-relations :relation [reaches] (procedure-of (call)))))",
+    ] {
+        let query = CodeQuery::from_sexp(source).unwrap();
+        assert!(
+            static_capability_diagnostics_absent(workspace.analyzer(), &query.plan),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn static_capability_admission_declines_unknown_sources_steps_and_providers() {
+    let project = InlineTestProject::with_language(Language::Java)
+        .file("Example.java", "class Example {}")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    for source in [
+        "(call)",
+        "(language javascript (call))",
+        "(except (language java (function)) (language javascript (function)))",
+        "(language java (branch-relations :relation [empty-arm] (if)))",
+    ] {
+        let query = CodeQuery::from_sexp(source).unwrap();
+        assert!(
+            !static_capability_diagnostics_absent(workspace.analyzer(), &query.plan),
+            "{source}"
+        );
+    }
+
+    // `uses` consumes a declaration, so obtain one through `enclosing-decl`.
+    let query = CodeQuery::from_sexp("(uses (enclosing-decl (language java (class))))").unwrap();
+    assert!(!static_capability_diagnostics_absent(
+        workspace.analyzer(),
+        &query.plan
+    ));
+
+    // Isolate the classifier decision from the other declined step: the
+    // helper classifies a plan without executing or validating it.
+    let uses = query
+        .plan
+        .steps
+        .iter()
+        .find(|step| matches!(step, QueryStep::Uses(_)))
+        .unwrap()
+        .clone();
+    let mut isolated = query.plan.clone();
+    isolated.steps.clear();
+    assert!(static_capability_diagnostics_absent(
+        workspace.analyzer(),
+        &isolated
+    ));
+    isolated.steps.push(uses);
+    assert!(!static_capability_diagnostics_absent(
+        workspace.analyzer(),
+        &isolated
+    ));
+}
+
+#[test]
+fn gap_site_tracks_cross_file_matched_owner_fact() {
+    let project = InlineTestProject::new()
+        .file("Cargo.toml", "[package]\nname = \"owner_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+        .file("src/lib.rs", "pub mod model; pub mod pricing;\n")
+        .file(
+            "src/model.rs",
+            "pub struct PriceCalculator { pub subtotal: Vec<i32> }\n",
+        )
+        .file(
+            "src/pricing.rs",
+            "use crate::model::PriceCalculator; impl PriceCalculator { pub fn total(&self) -> i32 { 0 } }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(
+        r#"(language rust (inside-decl (class :name "PriceCalculator" :has (declaration :name "subtotal" :string-value "x")) (method :name "total")))"#,
+    ).expect("query");
+    let result = execute_code_query_detailed(
+        workspace.analyzer(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+    );
+    let (sites, _) = result.gap_sites.select(GAP_SITE_ITEM_CAP);
+    assert!(sites.iter().any(|item| item.group == CodeQueryDiagnosticCode::UnsupportedStructuralFeature && matches!(&item.site, GapSite::Site { file, location: Some(_), .. } if file.as_str() == "src/model.rs")), "owner fact must be attributed to its own file: {sites:#?}; diagnostics: {:#?}", result.result.diagnostics);
+}
+
+#[test]
+#[hardwon(
+    "#13956: reverse call_sites_to omitted a refused caller file outside the seed where-scope"
+)]
+fn reverse_workspace_queries_report_refusals_outside_seed_scope() {
+    let lib = "pub fn helper() {}\npub fn admitted_caller() { helper(); }\n";
+    for refused in [true, false] {
+        let source = if refused {
+            format!("mod refused;\n{lib}")
+        } else {
+            lib.to_owned()
+        };
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname=\"refusal_proof\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+            )
+            .file("src/lib.rs", source);
+        let project = if refused {
+            project.file(
+                "src/refused.rs",
+                format!("pub fn {}() {{ crate::helper(); }}\n", "x".repeat(16_100)),
+            )
+        } else {
+            project
+        };
+        let project = project.build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        for op in ["call_sites_to", "references_of"] {
+            let query = CodeQuery::from_json(&json!({
+                "match":{"kind":"function","name":"helper"},
+                "where":["src/lib.rs"],
+                "steps":[{"op":"enclosing_decl"},{"op":op}],
+                "result_detail":"full"
+            }))
+            .unwrap();
+            let result = execute_workspace(&workspace, &flow, &query);
+            let rendered = serde_json::to_value(&result).unwrap().to_string();
+            assert!(!result.results.is_empty(), "{op}: {result:#?}");
+            if op == "call_sites_to" {
+                assert!(rendered.contains("admitted_caller"), "{result:#?}");
+            }
+            let gap = result.diagnostics.iter().find(|gap| {
+                gap.code() == CodeQueryDiagnosticCode::SourceAdmissionRefused
+                    && gap.message().contains("src/refused.rs")
+            });
+            assert_eq!(gap.is_some(), refused, "{op}: {result:#?}");
+            if refused {
+                assert!(
+                    matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+                    "{result:#?}"
+                );
+                let gaps =
+                    plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+                assert_eq!(gaps.diagnostics[0].withheld_rows_path, None);
+                assert!(
+                    plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| false, None)
+                        .paths
+                        .is_empty()
+                );
+            } else {
+                assert_eq!(
+                    result.completion(),
+                    CodeQueryCompletion::Complete,
+                    "{result:#?}"
+                );
+            }
+        }
+        let local = CodeQuery::from_json(&json!({
+            "match":{"kind":"function","name":"helper"},
+            "where":["src/lib.rs"],
+            "steps":[{"op":"enclosing_decl"}],
+            "result_detail":"full"
+        }))
+        .unwrap();
+        let result = execute_workspace(&workspace, &flow, &local);
+        assert!(!result.results.is_empty(), "{result:#?}");
+        assert_eq!(
+            result.completion(),
+            CodeQueryCompletion::Complete,
+            "{result:#?}"
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|gap| gap.code() != CodeQueryDiagnosticCode::SourceAdmissionRefused),
+            "{result:#?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#13971: Rust members omitted an impl block in a refused file and answered complete")]
+fn members_refusal_tracks_cross_file_children_capability() {
+    let rust = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"refusal_proof\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "mod refused;\npub struct Subject;\nimpl Subject { pub fn good(&self) {} }\n",
+        )
+        .file(
+            "src/refused.rs",
+            format!(
+                "impl crate::Subject {{ pub fn {}(&self) {{}} }}\n",
+                "x".repeat(20_000)
+            ),
+        )
+        .build();
+    let workspace = rust.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    assert!(
+        workspace
+            .analyzer()
+            .supports_cross_file_children(Language::Rust)
+    );
+    let query = CodeQuery::from_json(&json!({
+        "match":{"kind":"class","name":"Subject"}, "where":["src/lib.rs"],
+        "steps":[{"op":"enclosing_decl"},{"op":"members"}], "result_detail":"full"
+    }))
+    .unwrap();
+    let result = execute_workspace(&workspace, &flow, &query);
+    let rendered = serde_json::to_value(&result).unwrap().to_string();
+    assert!(rendered.contains("good"), "{result:#?}");
+    assert!(
+        matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+        "{result:#?}"
+    );
+    assert!(
+        result.diagnostics.iter().any(|gap| gap.code()
+            == CodeQueryDiagnosticCode::SourceAdmissionRefused
+            && gap.message().contains("src/refused.rs")),
+        "{result:#?}"
+    );
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+    assert_eq!(gaps.diagnostics[0].withheld_rows_path, None);
+
+    let java = InlineTestProject::with_language(Language::Java)
+        .file("Subject.java", "class Subject { void good() {} }")
+        .file(
+            "Refused.java",
+            format!("class Refused {{ void {}() {{}} }}", "x".repeat(20_000)),
+        )
+        .build();
+    let workspace = java.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "match":{"kind":"class","name":"Subject"}, "where":["Subject.java"],
+        "steps":[{"op":"enclosing_decl"},{"op":"members"}], "result_detail":"full"
+    }))
+    .unwrap();
+    let result = execute_workspace(&workspace, &flow, &query);
+    assert!(!result.results.is_empty(), "{result:#?}");
+    assert_eq!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:#?}"
+    );
+}
+
+#[test]
+fn python_call_relations_preserves_cross_file_members_refusal() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"refusal_proof\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "mod refused;\npub struct Subject;\nimpl Subject { pub fn good(&self) {} }\n",
+        )
+        .file(
+            "src/refused.rs",
+            format!(
+                "impl crate::Subject {{ pub fn {}(&self) {{}} }}\n",
+                "x".repeat(20_000)
+            ),
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let query = CodeQuery::from_json(&json!({
+        "match":{"kind":"class","name":"Subject"}, "where":["src/lib.rs"],
+        "steps":[{"op":"enclosing_decl"},{"op":"members"},{"op":"python_call_relations"}],
+        "result_detail":"full"
+    }))
+    .unwrap();
+    let result = execute_workspace(&workspace, &flow, &query);
+    assert!(!result.results.is_empty(), "{result:#?}");
+    assert!(
+        matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+        "{result:#?}"
+    );
+    assert!(
+        result.diagnostics.iter().any(|gap| gap.code()
+            == CodeQueryDiagnosticCode::SourceAdmissionRefused
+            && gap.message().contains("src/refused.rs")),
+        "{result:#?}"
+    );
+}
+
+#[test]
+fn members_preserves_subtypes_refusal_coverage() {
+    let project = InlineTestProject::with_language(Language::Java)
+        .file(
+            "Base.java",
+            "class Base {}\nclass Good extends Base { void good() {} }\n",
+        )
+        .file(
+            "Refused.java",
+            format!(
+                "class Refused extends Base {{ void {}() {{}} }}\n",
+                "x".repeat(20_000)
+            ),
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let query = CodeQuery::from_json(&json!({
+        "match":{"kind":"class","name":"Base"}, "where":["Base.java"],
+        "steps":[{"op":"enclosing_decl"},{"op":"subtypes"},{"op":"members"}],
+        "result_detail":"full"
+    }))
+    .unwrap();
+    let result = execute_workspace(&workspace, &flow, &query);
+    assert!(!result.results.is_empty(), "{result:#?}");
+    assert!(
+        matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+        "{result:#?}"
+    );
+    assert!(
+        result.diagnostics.iter().any(|gap| gap.code()
+            == CodeQueryDiagnosticCode::SourceAdmissionRefused
+            && gap.message().contains("Refused.java")),
+        "{result:#?}"
+    );
+}
+
+#[test]
+fn reverse_workspace_refusal_widens_ancestor_and_except_operand() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "src/lib.rs",
+            "pub fn helper() {}\npub fn caller() { helper(); }\n",
+        )
+        .file(
+            "src/refused.rs",
+            format!("pub fn {}() {{ crate::helper(); }}\n", "x".repeat(16_100)),
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let seed = json!({"match":{"kind":"function","name":"helper"},"where":["src/lib.rs"]});
+    let ancestor = CodeQuery::from_json(&json!({
+        "union":[seed.clone(),seed.clone()],
+        "steps":[{"op":"enclosing_decl"},{"op":"call_sites_to"}]
+    }))
+    .unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &ancestor.plan, |_| true, None);
+    assert_eq!(gaps.paths, ["src/refused.rs"]);
+    assert_eq!(gaps.diagnostics[0].withheld_rows_path, None);
+    let other_language = CodeQuery::from_json(&json!({
+        "languages":["python"],
+        "match":{"kind":"function","name":"helper"},
+        "where":["src/lib.rs"],
+        "steps":[{"op":"enclosing_decl"},{"op":"call_sites_to"}]
+    }))
+    .unwrap();
+    assert!(
+        plan_refused_source_gaps(workspace.analyzer(), &other_language.plan, |_| true, None)
+            .paths
+            .is_empty()
+    );
+    for (direction, depth, expected) in [
+        ("incoming", 1, true),
+        ("incoming", 0, false),
+        ("outgoing", 1, false),
+    ] {
+        let query = CodeQuery::from_json(&json!({
+            "match":{"kind":"function","name":"helper"},
+            "where":["src/lib.rs"],
+            "steps":[{"op":"procedure_of"},{"op":"guarded_paths","direction":direction,"depth":depth}]
+        })).unwrap();
+        let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+        assert_eq!(
+            !gaps.paths.is_empty(),
+            expected,
+            "{direction} {depth}: {gaps:#?}"
+        );
+    }
+    let reverse = json!({"match":{"kind":"function","name":"helper"},"where":["src/lib.rs"],"steps":[{"op":"enclosing_decl"},{"op":"call_sites_to"}]});
+    let difference = CodeQuery::from_json(&json!({"except":[reverse.clone(),reverse]})).unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &difference.plan, |_| true, None);
+    assert_eq!(gaps.paths, ["src/refused.rs"]);
+    assert!(gaps.withholds_all_difference_rows, "{gaps:#?}");
+}
+
+#[test]
+#[hardwon("#13956: a TypeScript reference seed can be reached from a refused JavaScript file")]
+fn reverse_workspace_refusals_include_seed_language_family() {
+    let project = InlineTestProject::new()
+        .file("src/main.ts", "export function helper() {}\n")
+        .file(
+            "src/refused.js",
+            format!("export function {}() {{ helper(); }}\n", "x".repeat(20_000)),
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let seed = json!({
+        "languages":["typescript"],
+        "match":{"kind":"function","name":"helper"},
+        "where":["src/main.ts"]
+    });
+    let query = CodeQuery::from_json(&json!({
+        "languages":["typescript"],
+        "match":{"kind":"function","name":"helper"},
+        "where":["src/main.ts"],
+        "steps":[{"op":"enclosing_decl"},{"op":"references_of"}]
+    }))
+    .unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+    assert_eq!(gaps.paths, ["src/refused.js"], "{gaps:#?}");
+    assert_eq!(gaps.diagnostics[0].withheld_rows_path, None);
+    assert!(
+        plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| false, None)
+            .paths
+            .is_empty()
+    );
+    let local = CodeQuery::from_json(&seed).unwrap();
+    assert!(
+        plan_refused_source_gaps(workspace.analyzer(), &local.plan, |_| true, None)
+            .paths
+            .is_empty()
+    );
+    // Without an incoming step, the seed's exact language list still wins,
+    // even if its path filter names a refused file in the same family.
+    let local_js_path = CodeQuery::from_json(&json!({
+        "languages":["typescript"],"match":{"kind":"function"},"where":["src/refused.js"]
+    }))
+    .unwrap();
+    assert!(
+        plan_refused_source_gaps(workspace.analyzer(), &local_js_path.plan, |_| true, None)
+            .paths
+            .is_empty()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#13956: a path-bearing hiding omission must widen a reverse step and fail closed")]
+fn reverse_workspace_hiding_omission_widens_and_fails_closed() {
+    use std::os::unix::fs::symlink;
+
+    let source = "pub fn helper() {}\npub fn caller() { helper(); }\n";
+    let outside = tempfile::tempdir().unwrap();
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", source)
+        .build();
+    symlink(outside.path(), project.root().join("docs-link")).unwrap();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "match":{"kind":"function","name":"helper"},
+        "where":["src/lib.rs"],
+        "steps":[{"op":"enclosing_decl"},{"op":"references_of"}]
+    }))
+    .unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+    assert!(
+        gaps.diagnostics.iter().any(|gap| {
+            gap.code == CodeQueryDiagnosticCode::SourceAdmissionRefused
+                && gap.message.contains("docs-link")
+        }),
+        "{gaps:#?}"
+    );
+    // A hiding omission covers every language and is not narrowed by the
+    // seed's path scope: it may hide a caller under the unentered directory.
+    let unadmitted = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| false, None);
+    assert!(
+        unadmitted.paths.iter().any(|path| path == "docs-link"),
+        "{unadmitted:#?}"
+    );
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    assert!(
+        matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+        "{result:#?}"
+    );
+    assert!(
+        result.diagnostics.iter().any(|gap| {
+            gap.code() == CodeQueryDiagnosticCode::SourceAdmissionRefused
+                && gap.message().contains("docs-link")
+        }),
+        "{result:#?}"
+    );
+
+    // The same reverse query over a complete listing stays complete.
+    let clean = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", source)
+        .build();
+    let clean_workspace = clean.workspace_analyzer(AnalyzerConfig::default());
+    let clean_result = execute_workspace(
+        &clean_workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    assert_eq!(
+        clean_result.completion(),
+        CodeQueryCompletion::Complete,
+        "{clean_result:#?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon(
+    "#17169: a path-bearing listing omission withheld only its own path for a cross-file except operand"
+)]
+fn hiding_omission_with_cross_file_except_operand_withholds_the_reached_row() {
+    use std::os::unix::fs::symlink;
+
+    let outside = tempfile::tempdir().unwrap();
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", "pub fn helper() {}\npub fn unrelated() {}\n")
+        .build();
+    symlink(outside.path(), project.root().join("docs-link")).unwrap();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+
+    // A hidden caller under `docs-link` could call `helper`; the callees step
+    // puts that row in the exclusion operand keyed in src/lib.rs, so the
+    // omission can change the outer difference outside its own path.
+    let cross_file = CodeQuery::from_sexp(
+        r#"(except
+            (enclosing-decl (language rust (function :name "helper")))
+            (callees (enclosing-decl (language rust (function :name "hidden_caller")))))"#,
+    )
+    .unwrap();
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &cross_file,
+    );
+    assert!(
+        matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+        "{result:#?}"
+    );
+    assert!(
+        result.results.is_empty(),
+        "the helper difference row must be withheld: {result:#?}"
+    );
+
+    // A nested, per-file exclusion operand still withholds only the hiding
+    // path, so the unrelated row survives even though the run is incomplete.
+    let per_file = CodeQuery::from_sexp(
+        r#"(except
+            (language rust (function :name "unrelated"))
+            (except
+                (language rust (function :name "excluded"))
+                (where "src/lib.rs" (language rust (function :name "helper")))))"#,
+    )
+    .unwrap();
+    let per_file_result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &per_file,
+    );
+    assert!(
+        matches!(
+            per_file_result.completion(),
+            CodeQueryCompletion::Incomplete { .. }
+        ),
+        "{per_file_result:#?}"
+    );
+    assert_eq!(
+        per_file_result.results.len(),
+        1,
+        "the unrelated row must survive a per-file nested exclusion: {per_file_result:#?}"
+    );
+
+    // The same plans over a complete listing stay complete and keep their
+    // rows.
+    let clean = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", "pub fn helper() {}\npub fn unrelated() {}\n")
+        .build();
+    let clean_workspace = clean.workspace_analyzer(AnalyzerConfig::default());
+    let clean_cross = execute_workspace(
+        &clean_workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &cross_file,
+    );
+    assert_eq!(
+        clean_cross.completion(),
+        CodeQueryCompletion::Complete,
+        "{clean_cross:#?}"
+    );
+    assert_eq!(clean_cross.results.len(), 1, "{clean_cross:#?}");
+    let clean_per_file = execute_workspace(
+        &clean_workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &per_file,
+    );
+    assert_eq!(
+        clean_per_file.completion(),
+        CodeQueryCompletion::Complete,
+        "{clean_per_file:#?}"
+    );
+    assert_eq!(clean_per_file.results.len(), 1, "{clean_per_file:#?}");
+}
+
+#[test]
+#[hardwon(
+    "#17169: a directory listing gap was attributed to its path although the listing supplied files under it"
+)]
+fn hiding_omission_with_supplied_descendant_is_unattributable_and_global() {
+    use brokk_bifrost_analysis::analyzer::FileSetProject;
+    use brokk_bifrost_core::analyzer::project::{
+        WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    };
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::write(root.join("pkg/kept.py"), "def helper():\n    pass\n").unwrap();
+    let project = FileSetProject::from_listing(
+        root.clone(),
+        [PathBuf::from("pkg/kept.py")],
+        vec![WorkspaceFileOmission {
+            link_target: None,
+            path: PathBuf::from("pkg"),
+            reason: WorkspaceFileOmissionReason::WalkError,
+            bounded: None,
+        }],
+    )
+    .with_live_sources_subset();
+    let workspace =
+        WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(project), AnalyzerConfig::default())
+            .unwrap();
+
+    // The listing supplied a file under `pkg`, so hidden descendants could
+    // have supplied rows keyed there: the gap names no withheld rows path.
+    let intrinsic = CodeQuery::from_source("(python-commented-out-code (comment))").unwrap();
+    let intrinsic_gaps =
+        plan_refused_source_gaps(workspace.analyzer(), &intrinsic.plan, |_| true, None);
+    assert_eq!(
+        intrinsic_gaps.paths,
+        ["pkg"],
+        "language-agnostic omission must remain: {intrinsic_gaps:#?}"
+    );
+
+    let value_local =
+        CodeQuery::from_sexp(r#"(language python (function :name "helper"))"#).unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &value_local.plan, |_| true, None);
+    assert_eq!(gaps.paths, ["pkg"], "{gaps:#?}");
+    assert!(
+        gaps.diagnostics.iter().any(|gap| {
+            gap.code == CodeQueryDiagnosticCode::SourceAdmissionRefused
+                && gap.message.contains("pkg")
+                && gap.withheld_rows_path.is_none()
+        }),
+        "{gaps:#?}"
+    );
+
+    // A per-file exclusion would otherwise withhold only `pkg`; because the
+    // omission is unattributable it must fail closed for every file.
+    let except = CodeQuery::from_sexp(
+        r#"(except
+            (language python (function :name "helper"))
+            (where "pkg/kept.py" (language python (function :name "other"))))"#,
+    )
+    .unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &except.plan, |_| true, None);
+    assert!(gaps.withholds_all_difference_rows, "{gaps:#?}");
+    assert!(
+        gaps.diagnostics.iter().any(|gap| {
+            gap.code == CodeQueryDiagnosticCode::SourceAdmissionRefused
+                && gap.message.contains("pkg")
+                && gap.withheld_rows_path.is_none()
+        }),
+        "{gaps:#?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[hardwon(
+    "#17352: an undecodable directory must refuse every seed language while file leaves remain language-specific"
+)]
+fn non_utf8_listing_omissions_refuse_only_covering_languages() {
+    use brokk_bifrost_core::analyzer::project::MultiRootProject;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::Arc;
+
+    for (name, directory, python_refused, java_refused) in [
+        (b"pkg\xff".as_slice(), true, true, true),
+        (b"x\xff.py", false, true, false),
+        (b"n\xff", false, false, false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let first = root.join("src");
+        let second = root.join("other");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(first.join("keep.py"), "def target():\n    pass\n").unwrap();
+        std::fs::write(first.join("Keep.java"), "class Keep {}\n").unwrap();
+        let path = first.join(std::ffi::OsStr::from_bytes(name));
+        if directory {
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("Hidden.java"), "class Hidden {}\n").unwrap();
+        } else {
+            std::fs::write(path, "").unwrap();
+        }
+        let project = MultiRootProject::new(vec![first, second]).unwrap();
+        let omissions =
+            brokk_bifrost_core::analyzer::project::Project::all_files_with_omissions(&project)
+                .unwrap()
+                .omissions()
+                .clone();
+        let omitted = omissions
+            .iter()
+            .find(|omission| omission.path.to_str().is_none())
+            .unwrap();
+        for (language, expected) in [
+            (Language::Python, python_refused),
+            (Language::Java, java_refused),
+        ] {
+            assert_eq!(
+                brokk_bifrost_analysis::analyzer::languages::omission_hides_source(
+                    language, omitted
+                ),
+                expected
+            );
+        }
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(project),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        for (query, expected) in [
+            (
+                r#"(language python (function :name "target"))"#,
+                python_refused,
+            ),
+            (
+                r#"(where "src/**" (language python (function :name "target")))"#,
+                python_refused,
+            ),
+            (r#"(language java (class :name "Keep"))"#, java_refused),
+        ] {
+            let query = CodeQuery::from_sexp(query).unwrap();
+            let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+            assert_eq!(
+                gaps.diagnostics
+                    .iter()
+                    .any(|gap| gap.code == CodeQueryDiagnosticCode::SourceAdmissionRefused),
+                expected,
+                "{name:?} {gaps:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon(
+    "#17169: an omitted build input was confined to its own path and dropped by a where scope"
+)]
+fn omitted_build_input_is_language_wide_and_unattributed() {
+    use brokk_bifrost_analysis::analyzer::FileSetProject;
+    use brokk_bifrost_core::analyzer::project::{
+        WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    };
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn helper() {}\n").unwrap();
+    // The Cargo manifest decides which Rust sources the crate holds, so its
+    // omission can change rows of `src/lib.rs` although it lies outside the
+    // query's `where` scope.
+    let project = FileSetProject::from_listing(
+        root.clone(),
+        [PathBuf::from("src/lib.rs")],
+        vec![WorkspaceFileOmission {
+            link_target: None,
+            path: PathBuf::from("Cargo.toml"),
+            reason: WorkspaceFileOmissionReason::NotSupplied,
+            bounded: None,
+        }],
+    )
+    .with_live_sources_subset();
+    let workspace =
+        WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(project), AnalyzerConfig::default())
+            .unwrap();
+
+    let scoped =
+        CodeQuery::from_sexp(r#"(where "src/**" (language rust (function :name "helper")))"#)
+            .unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &scoped.plan, |_| true, None);
+    assert!(
+        gaps.diagnostics.iter().any(|gap| {
+            gap.code == CodeQueryDiagnosticCode::SourceAdmissionRefused
+                && gap.message.contains("Cargo.toml")
+                && gap.withheld_rows_path.is_none()
+        }),
+        "{gaps:#?}"
+    );
+
+    // A per-file difference cannot confine the manifest to its own path.
+    let except = CodeQuery::from_sexp(
+        r#"(except
+            (language rust (function :name "helper"))
+            (where "src/lib.rs" (language rust (function :name "other"))))"#,
+    )
+    .unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &except.plan, |_| true, None);
+    assert!(gaps.withholds_all_difference_rows, "{gaps:#?}");
+
+    // A Python query is not affected by a Rust build input.
+    let python = CodeQuery::from_sexp(r#"(language python (function :name "helper"))"#).unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &python.plan, |_| true, None);
+    assert!(gaps.diagnostics.is_empty(), "{gaps:#?}");
+}
+
+#[test]
+#[hardwon("#13956: Python-only reverse traversal cannot widen a seed to a refused Rust file")]
+fn python_incoming_refusals_stay_in_python_domain() {
+    let rust_refusal = InlineTestProject::new()
+        .file("main.py", "import helper\n")
+        .file("helper.py", "value = 1\n")
+        .file(
+            "src/refused.rs",
+            format!("pub fn {}() {{}}\n", "x".repeat(20_000)),
+        )
+        .build();
+    let rust_workspace = rust_refusal.workspace_analyzer(AnalyzerConfig::default());
+    let rust_query = CodeQuery::from_json(&json!({
+        "match":{"kind":"import"}, "where":["main.py"],
+        "steps":[{"op":"python_import_cycles"}]
+    }))
+    .unwrap();
+    let gaps =
+        plan_refused_source_gaps(rust_workspace.analyzer(), &rust_query.plan, |_| true, None);
+    assert!(gaps.paths.is_empty(), "{gaps:#?}");
+    let result = execute_workspace(
+        &rust_workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &rust_query,
+    );
+    assert!(!result.results.is_empty(), "{result:#?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|gap| gap.code() != CodeQueryDiagnosticCode::SourceAdmissionRefused),
+        "{result:#?}"
+    );
+
+    let project = InlineTestProject::new()
+        .file("main.py", "import helper\n")
+        .file("helper.py", "value = 1\n")
+        .file(
+            "refused.py",
+            format!("def {}():\n    pass\n", "x".repeat(20_000)),
+        )
+        .file(
+            "src/refused.rs",
+            format!("pub fn {}() {{}}\n", "x".repeat(20_000)),
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let operand = json!({
+        "match":{"kind":"import"},
+        "where":["main.py"],
+        "steps":[{"op":"python_import_cycles"}]
+    });
+    let query = CodeQuery::from_json(&operand).unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+    assert_eq!(gaps.paths, ["refused.py"], "{gaps:#?}");
+    assert_eq!(gaps.diagnostics[0].withheld_rows_path, None);
+    let rust_only = plan_refused_source_gaps(
+        workspace.analyzer(),
+        &query.plan,
+        |path| path.ends_with(".rs"),
+        None,
+    );
+    assert!(rust_only.paths.is_empty(), "{rust_only:#?}");
+    let except =
+        CodeQuery::from_json(&json!({"except":[operand.clone(),operand.clone()]})).unwrap();
+    let rust_only = plan_refused_source_gaps(
+        workspace.analyzer(),
+        &except.plan,
+        |path| path.ends_with(".rs"),
+        None,
+    );
+    assert!(
+        rust_only.paths.is_empty() && !rust_only.withholds_all_difference_rows,
+        "{rust_only:#?}"
+    );
+    let both = CodeQuery::from_json(&json!({
+        "match":{"kind":"import"},"where":["main.py"],
+        "steps":[{"op":"python_import_cycles"},{"op":"enclosing_decl"},{"op":"references_of"}]
+    }))
+    .unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &both.plan, |_| true, None);
+    assert_eq!(gaps.paths, ["refused.py"], "{gaps:#?}");
+    let ancestor = CodeQuery::from_json(&json!({
+        "union":[operand.clone(),operand],
+        "steps":[{"op":"enclosing_decl"},{"op":"references_of"}]
+    }))
+    .unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &ancestor.plan, |_| true, None);
+    assert_eq!(gaps.paths, ["refused.py"], "{gaps:#?}");
+    let rust_seed = CodeQuery::from_json(&json!({
+        "languages":["rust"],"match":{"kind":"import"},"where":["main.py"],
+        "steps":[{"op":"python_import_cycles"}]
+    }))
+    .unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &rust_seed.plan, |_| true, None);
+    assert!(gaps.paths.is_empty(), "{gaps:#?}");
+}
+
+#[test]
+#[hardwon(
+    "#13970: a refusal beside an inactive cfg target caused a duplicate global caller inventory gap"
+)]
+fn inactive_cfg_target_with_refused_source_has_no_extra_inventory_gap() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname='inactive_refusal'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "src/lib.rs",
+            "#[cfg(not(test))] pub fn helper() {}\nmod refused;\n",
+        )
+        .file(
+            "src/refused.rs",
+            format!("pub fn {}() {{ crate::helper(); }}\n", "x".repeat(20_000)),
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let query = CodeQuery::from_json(&json!({
+        "match": {"kind": "function", "name": "helper"},
+        "where": ["src/lib.rs"],
+        "steps": [{"op": "enclosing_decl"}, {"op": "call_sites_to"}],
+        "result_detail": "full"
+    }))
+    .unwrap();
+    let result = execute_workspace(&workspace, &flow, &query);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code() == CodeQueryDiagnosticCode::SourceAdmissionRefused),
+        "{result:#?}"
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.message().contains("inactive") || d.message().contains("cfg")),
+        "the inactive target must be observed: {result:#?}"
+    );
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.message().contains("native incoming caller inventory")),
+        "planner-owned source refusal must not add a global inventory gap: {result:#?}"
+    );
+}
+
+#[test]
+#[hardwon("#17663: non-Python source refusal poisoned an intrinsic Python selector")]
+fn intrinsic_python_scope_excludes_unrelated_refusal() {
+    let fixture = InlineTestProject::new()
+        .file("main.py", "#if enabled:\n#    run_task()\nactive = True\n")
+        .file(
+            "src/refused.rs",
+            format!("pub fn {}() {{}}\n", "x".repeat(20_000)),
+        )
+        .build();
+    let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    let broad = CodeQuery::from_source("(comment)").unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &broad.plan, |_| true, None);
+    assert!(
+        gaps.paths.iter().any(|path| path.ends_with("refused.rs")),
+        "fixture must refuse Rust: {gaps:#?}"
+    );
+    let query = CodeQuery::from_source("(python-commented-out-code (comment))").unwrap();
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    assert!(
+        !result.results.is_empty(),
+        "Python production path must run: {result:#?}"
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|gap| gap.code() != CodeQueryDiagnosticCode::SourceAdmissionRefused),
+        "{result:#?}"
+    );
+}
+
+#[test]
+#[hardwon(
+    "#18221: Java forward and hierarchy resolvers checked on-demand imports before the same package"
+)]
+fn java_same_package_type_shadows_on_demand_import() {
+    for (import, expected) in [("import q.*;", "p"), ("import q.Foo;", "q")] {
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("p/User.java", format!("package p; {import} class User extends Foo {{ void run(Foo arg) {{ new Foo().m(); arg.m(); }} }}"))
+            .file("p/Foo.java", "package p; public class Foo { public void m() {} }")
+            .file("q/Foo.java", "package q; public class Foo { public void m() {} }")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        for (query, count) in [
+            (
+                json!({"languages":["java"],"match":{"kind":"class","name":"User"},"where":["p/User.java"],"steps":[{"op":"enclosing_decl"},{"op":"supertypes"}],"result_detail":"full"}),
+                1,
+            ),
+            (
+                json!({"languages":["java"],"where":["p/User.java"],"occurrences":{"role":["member_position"]},"steps":[{"op":"candidates_of"}],"result_detail":"full"}),
+                2,
+            ),
+        ] {
+            let result =
+                execute_workspace(&workspace, &flow, &CodeQuery::from_json(&query).unwrap());
+            assert_eq!(result.results.len(), count, "{}", result.render_text());
+            for item in &result.results {
+                let rendered = serde_json::to_value(item).unwrap().to_string();
+                assert!(
+                    rendered.contains(&format!("{expected}/Foo.java")),
+                    "{rendered}"
+                );
+            }
+        }
+        let selection = CodeQuery::from_json(&json!({"languages":["java"],"where":["p/User.java"],"occurrences":{"role":["member_position"]},"steps":[{"op":"member_selection"}],"result_detail":"full"})).unwrap();
+        let result = execute_workspace(&workspace, &flow, &selection);
+        assert_eq!(result.results.len(), 2, "{}", result.render_text());
+        for item in &result.results {
+            let CodeQueryResultValue::MemberSelection { value } = &item.value else {
+                panic!("unexpected row: {item:?}")
+            };
+            assert_eq!(value.outcome, "selected", "{value:?}");
+            assert_eq!(value.selected_count, 1, "{value:?}");
+        }
+    }
+}
+
+#[test]
+#[hardwon("#18221: Java on-demand ambiguity must count indexed bindings, not written imports")]
+fn java_wildcard_type_tier_counts_indexed_bindings() {
+    for (competing, hidden) in [(false, false), (true, false), (false, true)] {
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("p/User.java", "package p; import q.*; import r.*; class User extends Foo { void run(Foo arg) { new Foo().m(); arg.m(); } }")
+            .file("q/Foo.java", "package q; public class Foo { public void m() {} }")
+            .file("r/Other.java", "package r; public class Other {}")
+            .file("r/Foo.java", if competing { "package r; public class Foo { public void m() {} }" } else if hidden { "package r; class Foo { public void m() {} }" } else { "package r; class OtherFoo {}" })
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        let query = CodeQuery::from_json(&json!({"languages":["java"],"match":{"kind":"class","name":"User"},"where":["p/User.java"],"steps":[{"op":"enclosing_decl"},{"op":"supertypes"}],"result_detail":"full"})).unwrap();
+        let result = execute_workspace(&workspace, &flow, &query);
+        if competing {
+            assert_ne!(result.results.len(), 1, "{}", result.render_text());
+        } else {
+            assert_eq!(result.results.len(), 1, "{}", result.render_text());
+            assert!(
+                serde_json::to_value(&result.results[0])
+                    .unwrap()
+                    .to_string()
+                    .contains("q/Foo.java")
+            );
+        }
+        let query = CodeQuery::from_json(&json!({"languages":["java"],"where":["p/User.java"],"occurrences":{"role":["member_position"]},"steps":[{"op":"member_selection"}],"result_detail":"full"})).unwrap();
+        let selections = execute_workspace(&workspace, &flow, &query);
+        assert_eq!(selections.results.len(), 2, "{}", selections.render_text());
+        for item in &selections.results {
+            let CodeQueryResultValue::MemberSelection { value } = &item.value else {
+                panic!("unexpected selection: {item:?}")
+            };
+            assert_eq!(value.outcome == "selected", !competing, "{value:?}");
+        }
+    }
 }

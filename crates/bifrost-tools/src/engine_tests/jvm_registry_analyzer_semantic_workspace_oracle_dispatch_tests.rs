@@ -45,6 +45,86 @@ mod jvm_registry_tests {
     use brokk_bifrost_core::cancellation::CancellationToken;
 
     use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17136: local constructed-origin stops must reach the dispatch family capture"
+    )]
+    fn constructed_origin_stops_are_captured_by_family_receipt() {
+        brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::test_support::assert_constructed_origin_capture();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a separately captured pending query must remain compatible with its workspace oracle"
+    )]
+    fn pending_owner_dispatch_keeps_identity_and_pending_coverage() {
+        use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::test_support::first_call_in_artifact;
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerQueryScope,
+            semantic_model::{SemanticModelInput, SemanticModelOverlayStatus},
+        };
+        let source = "class PendingCalls { static int value() { return 1; } static int caller() { return PendingCalls.value(); } }";
+        let fixture =
+            AnalyzerFixture::new_for_language(Language::Java, &[("PendingCalls.java", source)]);
+        fixture.analyzer.request_semantic_model_activation();
+        assert!(
+            fixture
+                .analyzer
+                .current_semantic_model_activation_read()
+                .is_none()
+        );
+        let oracle = WorkspaceSemanticOracle::new(&fixture.analyzer);
+        let query_input = SemanticModelInput::capture(fixture.analyzer.analyzer());
+        assert!(oracle.semantic_model_input().same_input(&query_input));
+        let scope = AnalyzerQueryScope::with_semantic_model_input(
+            fixture.analyzer.analyzer(),
+            query_input.clone(),
+        );
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let file = ProjectFile::new(fixture.project_root(), "PendingCalls.java");
+        let artifact = fixture
+            .analyzer
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let call = first_call_in_artifact(&artifact);
+        let outcome = oracle
+            .resolve_call(&call, &mut SemanticRequest::new(&mut budget, &cancellation))
+            .expect("same-owner pending dispatch is not an invalid identity");
+        assert!(
+            outcome.available_value().is_some(),
+            "workspace-local dispatch remains available: {outcome:?}"
+        );
+        fixture
+            .analyzer
+            .analyzer()
+            .semantic_model_overlay_read()
+            .published();
+        assert!(
+            scope.read_completion().is_err(),
+            "Pending remains incomplete instead of becoming NoModels"
+        );
+        assert!(matches!(
+            query_input.activation_read().unwrap().status(),
+            SemanticModelOverlayStatus::Pending { .. }
+        ));
+        drop(scope);
+        fixture.analyzer.invalidate_dependency_pack_state(&[
+            brokk_bifrost_analysis::analyzer::DependencyPackEcosystem::Jvm,
+        ]);
+        let next = SemanticModelInput::capture(fixture.analyzer.analyzer());
+        assert!(
+            !oracle.semantic_model_input().same_input(&next),
+            "the oracle rejects compatibility with a different publication revision"
+        );
+    }
+
     #[cfg(test)]
     #[test]
     fn unresolved_canonical_callee_is_model_bindable_but_stays_open() {
@@ -106,6 +186,137 @@ mod jvm_registry_tests {
         assert!(unnamed.target_locator().is_none());
         assert!(unnamed.unmaterialized_external_target().is_none());
     }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17191: a proven import crossing does not name a Kotlin callable"
+    )]
+    fn kotlin_indexed_unnamed_external_dispatch_stays_open() {
+        use brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::DispatchResult;
+        use brokk_bifrost_analysis::analyzer::semantic::oracle::error::OracleContractError;
+        use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
+
+        let (fixture, call) = semantic_call_fixture_for_language(
+            Language::Kotlin,
+            "Caller.kt",
+            "import missing.*\nfun caller() { missingCall() }\n",
+        );
+        let oracle = WorkspaceSemanticOracle::new(&fixture.analyzer);
+        let mut budget = SemanticBudget::default();
+        let cancellation = CancellationToken::default();
+        let outcome = oracle
+            .resolve_prepared_call(
+                &call,
+                PreparedCallDispatch {
+                    lookup: CallDispatchLookup {
+                        status: Some(DefinitionLookupStatus::UnresolvableImportBoundary),
+                        boundary: Some(BoundaryStatus::ExternalIndexed),
+                        boundaries: vec![CallDispatchBoundaryKind::External {
+                            from_import_boundary: true,
+                            callee_text: None,
+                            normalized_static_owner: None,
+                            external_callee_identity: None,
+                        }],
+                        ..CallDispatchLookup::default()
+                    },
+                },
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap();
+        let SemanticOutcome::Unproven { partial: value, .. } = outcome else {
+            panic!("unnamed callable must remain unproven: {outcome:?}");
+        };
+        assert_eq!(value.coverage(), CandidateCoverage::Open);
+        assert!(value.candidates().is_empty());
+        assert!(!value.resolver_proved_no_callee());
+        let [boundary] = value.boundaries() else {
+            panic!("{value:?}")
+        };
+        assert!(matches!(
+            boundary.kind,
+            DispatchBoundaryKind::External(None)
+        ));
+        assert_eq!(boundary.proof, ProofStatus::Proven);
+        assert!(boundary.from_import_boundary);
+        assert!(boundary.target_locator().is_none());
+        assert!(matches!(
+            DispatchResult::new(
+                &call,
+                Vec::new(),
+                vec![boundary.clone()],
+                CandidateCoverage::Exhaustive,
+                OracleLimits::default(),
+            ),
+            Err(OracleContractError::InconsistentCoverage)
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17191: unnamed residual prevents exhaustive dispatch even with identity or another arm"
+    )]
+    fn unnamed_external_keeps_mixed_coverage_open_unless_truncated() {
+        use brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity;
+
+        let (_fixture, call) = semantic_call_fixture_for_language(
+            Language::Kotlin,
+            "Caller.kt",
+            "fun caller() { missingCall() }\n",
+        );
+        let unnamed = low_level_boundary(
+            &CallDispatchBoundaryKind::External {
+                from_import_boundary: true,
+                callee_text: None,
+                normalized_static_owner: None,
+                external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(
+                    Language::Kotlin,
+                    "external.Owner",
+                    "call",
+                )),
+            },
+            SemanticLanguage::Standard(Language::Kotlin),
+            None,
+            None,
+            &[],
+        );
+        assert!(matches!(unnamed.kind, DispatchBoundaryKind::External(None)));
+        assert!(unnamed.external_callee_identity.is_some());
+        let status = Some(DefinitionLookupStatus::UnresolvableImportBoundary);
+        // A named external arm is obtained from structured callee text and the call shape.
+        let semantic_call = call.procedure().semantics().call_site(call.id()).unwrap();
+        let named = low_level_boundary(
+            &CallDispatchBoundaryKind::External {
+                from_import_boundary: true,
+                callee_text: Some("external.Owner.call".into()),
+                normalized_static_owner: None,
+                external_callee_identity: None,
+            },
+            SemanticLanguage::Standard(Language::Kotlin),
+            Some(semantic_call),
+            None,
+            &[],
+        );
+        assert!(
+            matches!(named.kind, DispatchBoundaryKind::External(Some(_))),
+            "{named:?}"
+        );
+        let truncated = low_level_boundary(
+            &CallDispatchBoundaryKind::Truncated,
+            SemanticLanguage::Standard(Language::Kotlin),
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(
+            dispatch_coverage(status, &[unnamed.clone(), truncated]),
+            CandidateCoverage::Truncated
+        );
+        assert_eq!(
+            dispatch_coverage(status, &[named, unnamed]),
+            CandidateCoverage::Open
+        );
+        assert_eq!(dispatch_coverage(status, &[]), CandidateCoverage::Open);
+    }
+
     #[cfg(test)]
     #[test]
     fn kotlin_adapter_proven_local_callback_bypasses_source_rediscovery() {
@@ -126,7 +337,7 @@ mod jvm_registry_tests {
         let mut session = fixture
             .analyzer
             .semantic_oracle_provider()
-            .prepare_call_dispatch_session(artifact);
+            .prepare_call_dispatch_session_retained_across_calls(artifact);
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
         let outcome = session

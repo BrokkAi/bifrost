@@ -1,7 +1,7 @@
 use std::hash::Hash;
 use std::sync::Arc;
 
-use crate::analyzer::semantic::ids::MemoryLocationId;
+use crate::analyzer::semantic::ids::{CallSiteId, MemoryLocationId};
 
 use crate::analyzer::semantic::ids::SemanticDigestHasher;
 
@@ -36,6 +36,8 @@ use crate::analyzer::semantic::ir::ValueFlowKind;
 use crate::analyzer::semantic::ir::ValueHandle;
 
 use crate::analyzer::semantic::ir::ValueTransfer;
+
+use crate::analyzer::semantic::fresh_container::FreshExactContainers;
 
 use crate::analyzer::semantic::oracle::error::OracleContractError;
 
@@ -257,10 +259,14 @@ fn port_endpoint(endpoint: &ValueFlowEndpoint, expected: ProcedurePortKind) -> b
 /// Whether this exact load location denotes a keyed container element rather
 /// than an ordinary named member. Minting and validation share the language rule.
 #[doc(hidden)]
-pub fn keyed_property_reads_container_element(
+pub(crate) fn keyed_property_reads_container_element(
     procedure: &ProcedureHandle,
     location: MemoryLocationId,
+    fresh: &FreshExactContainers,
 ) -> bool {
+    if fresh.read_is_fresh(procedure, location) {
+        return false;
+    }
     matches!(
         procedure
             .semantics()
@@ -272,6 +278,38 @@ pub fn keyed_property_reads_container_element(
         procedure.artifact().key().language().language(),
     )
     .is_some_and(|support| support.keyed_property_reads_container_element())
+}
+
+/// Whether a load of `location` carries its base value's taint: an index
+/// read, a keyed element read, or a named member read in a language whose
+/// member reads are keyed reads of the base object (see
+/// `LanguageKnowledge::named_member_reads_carry_base_taint`). The producer
+/// mints the supplemental base-value relation for exactly these loads and the
+/// snapshot validator accepts it by the same rule.
+#[doc(hidden)]
+pub(crate) fn member_read_carries_base_taint(
+    procedure: &ProcedureHandle,
+    location: MemoryLocationId,
+    fresh: &FreshExactContainers,
+) -> bool {
+    match procedure
+        .semantics()
+        .memory_location(location)
+        .expect("memory load names a validated location")
+        .kind
+    {
+        MemoryLocationKind::Index { .. } => !fresh.read_is_fresh(procedure, location),
+        MemoryLocationKind::Property { .. } => {
+            keyed_property_reads_container_element(procedure, location, fresh)
+        }
+        MemoryLocationKind::Field { .. } => {
+            crate::analyzer::semantic::languages::language_knowledge(
+                procedure.artifact().key().language().language(),
+            )
+            .is_some_and(|support| support.named_member_reads_carry_base_taint())
+        }
+        _ => false,
+    }
 }
 
 /// Where one value's defining event took it from.
@@ -326,21 +364,73 @@ fn copy_definition(
     }
 }
 
+/// Producer facts used by the validator to derive the same value origins.
+struct DefinitionInputs<'a> {
+    refuted: &'a std::collections::HashSet<(ProgramPointId, usize)>,
+    seeds: &'a std::collections::HashMap<
+        ValueId,
+        crate::analyzer::semantic::workspace_oracle::value_flow::LoadOrigin,
+    >,
+}
+
 /// The resolved access chain behind each memory location this procedure names,
 /// derived once and asked about many times.
 struct MemoryAccessChains {
     origins: std::collections::HashMap<ValueId, ValueOrigin>,
+    /// The values stored into member, element or property cells, grouped by
+    /// the minting side's prefix-store bucket of the written cell.
+    redirect_stores: std::collections::HashMap<
+        crate::analyzer::semantic::workspace_oracle::value_flow::RedirectCellKey,
+        Vec<ValueId>,
+    >,
+    /// The values whose chain reaches an index once store redirects are
+    /// followed, derived on the first [`Self::is_indexed_through_stores`]
+    /// question the plain chain cannot answer.
+    index_reaching: Option<std::collections::HashSet<ValueId>>,
 }
 
 impl MemoryAccessChains {
     /// Read every value's defining copy or load off one pass over this
     /// procedure's events, the way the minting side derives the same map
     /// before it resolves any access path.
-    fn derive(procedure: &ProcedureHandle) -> Self {
+    fn derive(procedure: &ProcedureHandle, inputs: &DefinitionInputs<'_>) -> Self {
         let mut origins: std::collections::HashMap<ValueId, ValueOrigin> =
             std::collections::HashMap::new();
+        use crate::analyzer::semantic::workspace_oracle::value_flow::{
+            RedirectCellKey, prefix_store_candidate, redirect_cell_key,
+        };
+
+        for (&binder, origin) in inputs.seeds {
+            use crate::analyzer::semantic::workspace_oracle::value_flow::LoadOrigin;
+            let sources = match origin {
+                LoadOrigin::Value(source) => vec![*source],
+                LoadOrigin::Definitions(sources) => sources.to_vec(),
+                _ => unreachable!("handler seeds are copies"),
+            };
+            origins.insert(binder, ValueOrigin::Copies(sources));
+        }
+        let mut redirect_stores: std::collections::HashMap<_, Vec<ValueId>> =
+            std::collections::HashMap::new();
         for point in procedure.semantics().points() {
-            for event in &point.events {
+            for (index, event) in point.events.iter().enumerate() {
+                if inputs.refuted.contains(&(point.id, index)) {
+                    continue;
+                }
+                if let Some((location, value)) =
+                    prefix_store_candidate(procedure.semantics(), &event.effect)
+                {
+                    let row = procedure
+                        .semantics()
+                        .memory_location(location)
+                        .expect("a prefix store names a validated location");
+                    let cell = match row.kind {
+                        MemoryLocationKind::LexicalCell { .. } => {
+                            RedirectCellKey::lexical_cell(location)
+                        }
+                        _ => redirect_cell_key(&row.kind).expect("a member store has a selector"),
+                    };
+                    redirect_stores.entry(cell).or_default().push(value);
+                }
                 let defined =
                     if let Some((target, source)) = copy_definition(procedure, &event.effect) {
                         (target, ValueOrigin::Copies(vec![source]))
@@ -381,7 +471,11 @@ impl MemoryAccessChains {
                 }
             }
         }
-        Self { origins }
+        Self {
+            origins,
+            redirect_stores,
+            index_reaching: None,
+        }
     }
 
     /// Whether a memory access resolves through an index selector.
@@ -455,6 +549,163 @@ impl MemoryAccessChains {
         }
         false
     }
+
+    /// Whether a memory access resolves through an index selector once the
+    /// minting side's prefix-store redirects are taken into account (#15950).
+    ///
+    /// The access-path resolver may continue a path through a strict-prefix
+    /// cell that a store wrote: with `p = xs[0]; d["k"] = p; v = d["k"]`, the
+    /// read `v.attr` resolves to `xs[0].attr` as an alternative path, and that
+    /// path's index makes `xs` the container a supplemental relation names.
+    /// The chain walk of [`Self::is_indexed`] stops at `d["k"]`, which has no
+    /// index, so it would reject a relation the provider minted.
+    ///
+    /// A redirect replaces a strict-prefix cell of the path with a value stored
+    /// into it, so every location the chain reaches through the accessed
+    /// location's base may also continue at the values stored into a cell in
+    /// its prefix-store bucket (`redirect_cell_key`). That is a superset of the
+    /// resolver's own candidates, which also require the same root, proven
+    /// index constants and a followable store: those depend on host
+    /// refutations this layer does not have, so it accepts every relation the
+    /// provider can mint, and a chain with no index anywhere, through stores
+    /// or not, still answers `false`.
+    ///
+    /// The plain walk runs first, so every access `is_indexed` already accepts
+    /// costs and answers exactly what it did before. Otherwise the answer is
+    /// read from one reachability set derived for the whole procedure, which
+    /// is linear in its locations, values and stores however many accesses ask.
+    fn is_indexed_through_stores(
+        &mut self,
+        procedure: &ProcedureHandle,
+        location: crate::analyzer::semantic::MemoryLocationId,
+    ) -> bool {
+        use crate::analyzer::semantic::MemoryLocationKind;
+
+        if self.is_indexed(procedure, location) {
+            return true;
+        }
+        let base = match procedure
+            .semantics()
+            .memory_location(location)
+            .expect("a memory access names a validated location")
+            .kind
+        {
+            MemoryLocationKind::Field { base, .. }
+            | MemoryLocationKind::Property { base, .. }
+            | MemoryLocationKind::Dereference { address: base } => base,
+            MemoryLocationKind::Index { .. }
+            | MemoryLocationKind::Static { .. }
+            | MemoryLocationKind::LexicalCell { .. }
+            | MemoryLocationKind::Capture { .. } => return false,
+        };
+        let (origins, redirect_stores) = (&self.origins, &self.redirect_stores);
+        self.index_reaching
+            .get_or_insert_with(|| Self::index_reaching(procedure, origins, redirect_stores))
+            .contains(&base)
+    }
+
+    /// Every value whose chain reaches an index location, following copies,
+    /// defining loads, the bases of member, property and dereference
+    /// locations, and the values stored into a location's prefix-store
+    /// bucket. One backward search from the index locations over those edges
+    /// visits each location, value, bucket and edge once, so cyclic stores
+    /// (`a["k"] = b; b["k"] = a`) terminate.
+    fn index_reaching(
+        procedure: &ProcedureHandle,
+        origins: &std::collections::HashMap<ValueId, ValueOrigin>,
+        redirect_stores: &std::collections::HashMap<
+            crate::analyzer::semantic::workspace_oracle::value_flow::RedirectCellKey,
+            Vec<ValueId>,
+        >,
+    ) -> std::collections::HashSet<ValueId> {
+        use crate::analyzer::semantic::MemoryLocationKind;
+        use crate::analyzer::semantic::workspace_oracle::value_flow::{
+            RedirectCellKey, redirect_cell_key,
+        };
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum Node {
+            Value(ValueId),
+            Location(crate::analyzer::semantic::MemoryLocationId),
+            Cell(RedirectCellKey),
+        }
+        // `dependents[n]` holds every node whose chain continues at `n`.
+        let mut dependents: std::collections::HashMap<Node, Vec<Node>> =
+            std::collections::HashMap::new();
+        let mut reached = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        for (value, origin) in origins {
+            match origin {
+                ValueOrigin::Copies(sources) => {
+                    for source in sources {
+                        dependents
+                            .entry(Node::Value(*source))
+                            .or_default()
+                            .push(Node::Value(*value));
+                    }
+                }
+                ValueOrigin::Load(location) => dependents
+                    .entry(Node::Location(*location))
+                    .or_default()
+                    .push(Node::Value(*value)),
+                ValueOrigin::Ambiguous => {}
+            }
+        }
+        for (cell, stored) in redirect_stores {
+            for value in stored {
+                dependents
+                    .entry(Node::Value(*value))
+                    .or_default()
+                    .push(Node::Cell(cell.clone()));
+            }
+        }
+        for row in procedure.semantics().memory_locations() {
+            let location = Node::Location(row.id);
+            let base = match row.kind {
+                MemoryLocationKind::Index { .. } => {
+                    if reached.insert(location.clone()) {
+                        pending.push(location);
+                    }
+                    continue;
+                }
+                MemoryLocationKind::Field { base, .. }
+                | MemoryLocationKind::Property { base, .. }
+                | MemoryLocationKind::Dereference { address: base } => base,
+                MemoryLocationKind::LexicalCell { .. } => {
+                    dependents
+                        .entry(Node::Cell(RedirectCellKey::lexical_cell(row.id)))
+                        .or_default()
+                        .push(location);
+                    continue;
+                }
+                MemoryLocationKind::Static { .. } | MemoryLocationKind::Capture { .. } => continue,
+            };
+            dependents
+                .entry(Node::Value(base))
+                .or_default()
+                .push(location.clone());
+            if let Some(cell) = redirect_cell_key(&row.kind) {
+                dependents
+                    .entry(Node::Cell(cell))
+                    .or_default()
+                    .push(location);
+            }
+        }
+        while let Some(node) = pending.pop() {
+            for dependent in dependents.get(&node).into_iter().flatten() {
+                if reached.insert(dependent.clone()) {
+                    pending.push(dependent.clone());
+                }
+            }
+        }
+        reached
+            .into_iter()
+            .filter_map(|node| match node {
+                Node::Value(value) => Some(value),
+                Node::Location(_) | Node::Cell(_) => None,
+            })
+            .collect()
+    }
 }
 
 /// Whether a relation is the container collapse a whole-value read publishes
@@ -518,6 +769,7 @@ fn matches_backing_store_alternative(
     _offset: BackingStoreOffset,
     allocation: crate::analyzer::semantic::AllocationId,
     endpoint: &ValueFlowEndpoint,
+    inputs: &DefinitionInputs<'_>,
 ) -> bool {
     let ValueFlowEndpoint::Location(location) = endpoint else {
         return matches!(_offset, BackingStoreOffset::Zero)
@@ -529,17 +781,19 @@ fn matches_backing_store_alternative(
     ) {
         return location.path().selectors().is_empty();
     }
-    structured_value_origin_matches_root(procedure, source, location.path().root())
+    structured_value_origin_matches_root(procedure, source, location.path().root(), inputs)
 }
 
 /// Whether an access-path root is one of the structured identity origins of a
 /// value. Alternative backing rows may materialize their existing-backing arm
 /// at an allocation or formal root reached through earlier local/backing rows,
 /// so checking only the immediate source value would reject a valid snapshot.
+/// The formal-port step must stay identical to the producer's LoadOrigin derivation.
 fn structured_value_origin_matches_root(
     procedure: &ProcedureHandle,
     source: ValueId,
     expected: &AccessPathRoot,
+    inputs: &DefinitionInputs<'_>,
 ) -> bool {
     let mut pending = vec![source];
     let mut visited = std::collections::HashSet::new();
@@ -556,13 +810,34 @@ fn structured_value_origin_matches_root(
         if current_matches {
             return true;
         }
+        if let Some(origin) = inputs.seeds.get(&current) {
+            use crate::analyzer::semantic::workspace_oracle::value_flow::LoadOrigin;
+            match origin {
+                LoadOrigin::Value(source) => pending.push(*source),
+                LoadOrigin::Definitions(sources) => pending.extend(sources.iter().copied()),
+                _ => unreachable!("handler seeds are copies"),
+            }
+        }
         for point in procedure.semantics().points() {
-            for event in &point.events {
+            for (index, event) in point.events.iter().enumerate() {
+                if inputs.refuted.contains(&(point.id, index)) {
+                    continue;
+                }
                 if let Some((target, source)) = copy_definition(procedure, &event.effect) {
                     if target == current {
                         pending.push(source);
                     }
                     continue;
+                }
+                if let Some((target, kind)) =
+                    crate::analyzer::semantic::workspace_oracle::value_flow::formal_port_definition(
+                        procedure.semantics(),
+                        &event.effect,
+                    )
+                    && target == current
+                    && matches!(expected, AccessPathRoot::ProcedurePort(port) if port.procedure() == procedure && port.kind() == kind)
+                {
+                    return true;
                 }
                 match event.effect {
                     SemanticEffect::ValueFlow {
@@ -592,6 +867,8 @@ fn relation_matches_event(
     relation: &ValueFlowRelation,
     effect: &SemanticEffect,
     chains: &mut Option<MemoryAccessChains>,
+    fresh: &FreshExactContainers,
+    inputs: &DefinitionInputs<'_>,
 ) -> bool {
     match effect {
         SemanticEffect::Assignment { target, value } => {
@@ -627,6 +904,7 @@ fn relation_matches_event(
                     *offset,
                     *allocation,
                     &relation.source,
+                    inputs,
                 )
         }
         SemanticEffect::ValueFlow {
@@ -646,8 +924,8 @@ fn relation_matches_event(
         } => {
             relation.kind == ValueFlowRelationKind::OwnershipUnknown
                 && relation.transfer.is_none()
-                && value_endpoint(&relation.source, *source)
-                && value_endpoint(&relation.target, *target)
+                && runtime_value_endpoint(procedure, &relation.source, *source)
+                && runtime_value_endpoint(procedure, &relation.target, *target)
         }
         SemanticEffect::ValueFlow {
             kind: ValueFlowKind::ReferenceBoxing | ValueFlowKind::ReferenceUnboxing,
@@ -655,8 +933,8 @@ fn relation_matches_event(
             target,
         } => {
             relation.kind == ValueFlowRelationKind::LanguageDefined
-                && value_endpoint(&relation.source, *source)
-                && value_endpoint(&relation.target, *target)
+                && runtime_value_endpoint(procedure, &relation.source, *source)
+                && runtime_value_endpoint(procedure, &relation.target, *target)
         }
         SemanticEffect::ValueFlow {
             kind: ValueFlowKind::Parameter,
@@ -738,10 +1016,10 @@ fn relation_matches_event(
             (relation.kind == ValueFlowRelationKind::MemoryLoad
                 && (matches!(&relation.source, ValueFlowEndpoint::Location(_))
                     || direct_capture_port_matches(procedure, *location, &relation.source)
-                    || keyed_property_reads_container_element(procedure, *location)
+                    || member_read_carries_base_taint(procedure, *location, fresh)
                     || chains
-                        .get_or_insert_with(|| MemoryAccessChains::derive(procedure))
-                        .is_indexed(procedure, *location))
+                        .get_or_insert_with(|| MemoryAccessChains::derive(procedure, inputs))
+                        .is_indexed_through_stores(procedure, *location))
                 && value_endpoint(&relation.target, *result))
                 || is_container_collapse(relation, *result)
         }
@@ -753,8 +1031,8 @@ fn relation_matches_event(
                 && (matches!(&relation.target, ValueFlowEndpoint::Location(_))
                     || direct_capture_port_matches(procedure, *location, &relation.target)
                     || chains
-                        .get_or_insert_with(|| MemoryAccessChains::derive(procedure))
-                        .is_indexed(procedure, *location))
+                        .get_or_insert_with(|| MemoryAccessChains::derive(procedure, inputs))
+                        .is_indexed_through_stores(procedure, *location))
         }
         SemanticEffect::CaptureBind { capture } => {
             procedure.semantics().capture(*capture).is_some_and(|row| {
@@ -822,8 +1100,10 @@ fn relation_matches_event(
                 && procedure
                     .semantics()
                     .awaited_value(*suspend)
-                    .is_some_and(|awaited| value_endpoint(&relation.source, awaited))
-                && value_endpoint(&relation.target, *result)
+                    .is_some_and(|awaited| {
+                        runtime_value_endpoint(procedure, &relation.source, awaited)
+                    })
+                && runtime_value_endpoint(procedure, &relation.target, *result)
         }
         _ => false,
     }
@@ -1225,7 +1505,12 @@ impl ValueFlowRelation {
     /// Whether this dependency also establishes unchanged runtime class.
     /// Element-to-container dependence and language computations are not
     /// class identity. Retain them for value-flow, but not for class copying.
-    fn preserves_runtime_class(&self, chains: &mut Option<MemoryAccessChains>) -> bool {
+    fn preserves_runtime_class(
+        &self,
+        chains: &mut Option<MemoryAccessChains>,
+        fresh: &FreshExactContainers,
+        inputs: &DefinitionInputs<'_>,
+    ) -> bool {
         let point = self
             .point
             .procedure()
@@ -1269,19 +1554,38 @@ impl ValueFlowRelation {
                 }
                 // A keyed element's container/base dependence carries taint,
                 // never the container's runtime class into the stored value.
-                if keyed_property_reads_container_element(procedure, location)
+                if keyed_property_reads_container_element(procedure, location, fresh)
                     && self
                         .memory_origin()
                         .is_some_and(|origin| origin.role() == MemoryRelationRole::Supplemental)
                 {
                     return false;
                 }
+                // A container a prefix-store redirect reached (#15950) is a
+                // supplemental value or port endpoint, or a location truncated
+                // before its first index (`obj.items` for `obj.items[0].attr`),
+                // and the plain chain need not show that index. Like every
+                // container endpoint it carries taint, never class. A
+                // supplemental cell that keeps an index (the wildcard element
+                // cell) is an element and falls through.
+                if self
+                    .memory_origin()
+                    .is_some_and(|origin| origin.role() == MemoryRelationRole::Supplemental)
+                    && !matches!(endpoint, ValueFlowEndpoint::Location(location)
+                        if location.path().selectors().iter().any(|selector|
+                            matches!(selector, AccessSelector::Index(_))))
+                {
+                    return false;
+                }
                 // Indexed accesses also publish dependencies on the whole
-                // container. Only an element location transports its stored
-                // value's class; the container/base endpoint does not.
-                !chains
-                    .get_or_insert_with(|| MemoryAccessChains::derive(procedure))
-                    .is_indexed(procedure, location)
+                // container. An exact path is the cell for this particular
+                // origin, even when another origin crosses an index. A
+                // summarized path still needs the conservative chain check.
+                matches!(endpoint, ValueFlowEndpoint::Location(location)
+                    if location.path().is_exact())
+                    || !chains
+                        .get_or_insert_with(|| MemoryAccessChains::derive(procedure, inputs))
+                        .is_indexed(procedure, location)
                     || matches!(endpoint, ValueFlowEndpoint::Location(location)
                         if location.path().selectors().iter().any(|selector|
                             matches!(selector, AccessSelector::Index(_))))
@@ -1546,6 +1850,26 @@ impl CollectionCellBinding {
     }
 }
 
+// A consumer's retention lease is bookkeeping, not semantic identity.
+#[derive(Clone)]
+struct SnapshotRetentionPin(Option<Arc<dyn std::any::Any + Send + Sync>>);
+impl std::fmt::Debug for SnapshotRetentionPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SnapshotRetentionPin")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+impl PartialEq for SnapshotRetentionPin {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for SnapshotRetentionPin {}
+impl std::hash::Hash for SnapshotRetentionPin {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ValueFlowSnapshot {
     /// Query-time execution dependence; never persisted with partial flows.
@@ -1555,9 +1879,24 @@ pub struct ValueFlowSnapshot {
     backing: Arc<ValueFlowSnapshotBacking>,
     /// Only this selected root may discharge this exact additional gap.
     selected_entry_gap: Option<SemanticGapId>,
+    selected_entry_payload_gap: Option<SemanticGapId>,
     coverage: CandidateCoverage,
     /// The workspace proof could not discharge a lowered Go builtin assumption.
     unproven_go_builtin_assumptions: bool,
+    // Drop after every snapshot field so its backing stays charged until released.
+    retention_pin: SnapshotRetentionPin,
+}
+
+/// Storage bindings for a certified call. No data-flow edge is implied by
+/// this table; consumers compose the call's transfer with policy at query time.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ClosedCallSlots {
+    Available(Box<[(u32, AbstractLocation)]>),
+    Unavailable,
+    /// A query-local policy replacement selected ordinary model semantics.
+    PolicySuppressed {
+        binding_unavailable: bool,
+    },
 }
 
 /// Immutable query-time rows shared by plain and selected-root snapshots.
@@ -1565,6 +1904,13 @@ pub struct ValueFlowSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ValueFlowSnapshotBacking {
     relations: Box<[ValueFlowRelation]>,
+    refuted_bindings: Box<[(ProgramPointId, usize)]>,
+    handler_seeds: Box<
+        [(
+            ValueId,
+            crate::analyzer::semantic::workspace_oracle::value_flow::LoadOrigin,
+        )],
+    >,
     /// Gaps on this snapshot's procedure that a query-time discharge
     /// predicate proved do not apply, computed once while this snapshot was
     /// materialized (#2545).
@@ -1588,6 +1934,7 @@ struct ValueFlowSnapshotBacking {
     member_receivers: Box<[MemberReceiverFlow]>,
     /// Calls whose collection contract replaced their summary (#10989).
     collection_cells: Box<[CollectionCellBinding]>,
+    closed_call_slots: Box<[(CallSiteId, ClosedCallSlots)]>,
     payload_projection: super::SelectedPayloadProjection,
     pattern_delta: super::SelectedPatternRelationDelta,
 }
@@ -1598,25 +1945,33 @@ impl ValueFlowSnapshotBacking {
     #[doc(hidden)]
     fn has_same_content(&self, other: &Self) -> bool {
         let Self {
+            handler_seeds: l_handler_seeds,
+            refuted_bindings: l_refuted_bindings,
             relations: l_relations,
             discharged_gaps: l_discharged_gaps,
             member_receivers: l_member_receivers,
             collection_cells: l_collection_cells,
+            closed_call_slots: l_closed_call_slots,
             payload_projection: l_payload_projection,
             pattern_delta: l_pattern_delta,
             omission_causes: l_omission_causes,
         } = self;
         let Self {
+            handler_seeds: r_handler_seeds,
+            refuted_bindings: r_refuted_bindings,
             relations: r_relations,
             discharged_gaps: r_discharged_gaps,
             member_receivers: r_member_receivers,
             collection_cells: r_collection_cells,
+            closed_call_slots: r_closed_call_slots,
             payload_projection: r_payload_projection,
             pattern_delta: r_pattern_delta,
             omission_causes: r_omission_causes,
         } = other;
 
-        l_relations.len() == r_relations.len()
+        l_handler_seeds == r_handler_seeds
+            && l_refuted_bindings == r_refuted_bindings
+            && l_relations.len() == r_relations.len()
             && match (l_relations.first(), r_relations.first()) {
                 (None, None) => true,
                 (Some(l), Some(r)) => {
@@ -1632,6 +1987,7 @@ impl ValueFlowSnapshotBacking {
             && l_discharged_gaps == r_discharged_gaps
             && l_member_receivers == r_member_receivers
             && l_collection_cells == r_collection_cells
+            && l_closed_call_slots == r_closed_call_slots
             && l_payload_projection == r_payload_projection
             && l_pattern_delta == r_pattern_delta
             && l_omission_causes == r_omission_causes
@@ -1639,14 +1995,122 @@ impl ValueFlowSnapshotBacking {
 }
 
 impl ValueFlowSnapshotBacking {
+    /// Conservative allocated weight of this backing and its inline-owned
+    /// boxes. Shared semantic owners and nested location components are
+    /// visited separately by the artifact walker.
+    fn allocated_retained_upper_bound(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size as alloc;
+        let mut bytes =
+            alloc(std::mem::size_of::<Self>().saturating_add(2 * std::mem::size_of::<usize>()));
+        for size in [
+            std::mem::size_of_val(self.handler_seeds.as_ref()),
+            std::mem::size_of_val(self.refuted_bindings.as_ref()),
+            std::mem::size_of_val(self.relations.as_ref()),
+            std::mem::size_of_val(self.discharged_gaps.as_ref()),
+            std::mem::size_of_val(self.omission_causes.as_ref()),
+            std::mem::size_of_val(self.member_receivers.as_ref()),
+            std::mem::size_of_val(self.collection_cells.as_ref()),
+            std::mem::size_of_val(self.closed_call_slots.as_ref()),
+        ] {
+            bytes = bytes.saturating_add(alloc(size));
+        }
+        for (_, origin) in &self.handler_seeds {
+            if let crate::analyzer::semantic::workspace_oracle::value_flow::LoadOrigin::Definitions(values) = origin {
+                bytes = bytes.saturating_add(alloc(std::mem::size_of_val(values.as_ref())));
+            }
+        }
+        for (_, slots) in &self.closed_call_slots {
+            if let ClosedCallSlots::Available(slots) = slots {
+                bytes = bytes.saturating_add(alloc(std::mem::size_of_val(slots.as_ref())));
+            }
+        }
+        for relation in &self.relations {
+            bytes = bytes
+                .saturating_add(alloc(relation.proof.retained_heap_bytes()))
+                .saturating_add(alloc(relation.completeness.retained_heap_bytes()));
+        }
+        for receiver in &self.member_receivers {
+            bytes = bytes
+                .saturating_add(alloc(std::mem::size_of_val(receiver.storage.as_ref())))
+                .saturating_add(alloc(
+                    receiver
+                        .field_read
+                        .as_ref()
+                        .map_or(0, |read| std::mem::size_of_val(read.as_ref())),
+                ));
+        }
+        for binding in &self.collection_cells {
+            bytes = bytes.saturating_add(alloc(std::mem::size_of_val(binding.transfers.as_ref())));
+        }
+        let projection = &self.payload_projection;
+        bytes = bytes
+            .saturating_add(alloc(std::mem::size_of_val(
+                projection.replacements.as_ref(),
+            )))
+            .saturating_add(alloc(std::mem::size_of_val(
+                projection.limitations.as_ref(),
+            )));
+        for limitation in &projection.limitations {
+            bytes = bytes.saturating_add(alloc(limitation.len()));
+        }
+        for event in &projection.replacements {
+            bytes = bytes.saturating_add(alloc(std::mem::size_of_val(event.relations.as_ref())));
+            if let Some(path) = &event.constructor_path {
+                bytes = bytes.saturating_add(alloc(std::mem::size_of_val(path.as_ref())));
+                for step in path.iter() {
+                    let size = match step {
+                        crate::analyzer::semantic::PatternProjectionStep::Named(name) => name.len(),
+                        crate::analyzer::semantic::PatternProjectionStep::Variant {
+                            declaration,
+                        } => declaration.len(),
+                        crate::analyzer::semantic::PatternProjectionStep::Tuple(_)
+                        | crate::analyzer::semantic::PatternProjectionStep::Element => 0,
+                    };
+                    bytes = bytes.saturating_add(alloc(size));
+                }
+            }
+        }
+        let delta = &self.pattern_delta;
+        bytes = bytes
+            .saturating_add(alloc(std::mem::size_of_val(delta.entries.as_ref())))
+            .saturating_add(alloc(std::mem::size_of_val(delta.limitations.as_ref())));
+        for limitation in &delta.limitations {
+            bytes = bytes.saturating_add(alloc(limitation.len()));
+        }
+        for entry in &delta.entries {
+            for size in [
+                entry.field_id.len(),
+                entry.pack_digest.len(),
+                entry.record_id.len(),
+                entry.selected_constructor.len(),
+            ] {
+                bytes = bytes.saturating_add(alloc(size));
+            }
+        }
+        bytes
+    }
+
     fn retained_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
             .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(std::mem::size_of_val(self.handler_seeds.as_ref()))
+            .saturating_add(std::mem::size_of_val(self.refuted_bindings.as_ref()))
             .saturating_add(std::mem::size_of_val(self.relations.as_ref()))
             .saturating_add(std::mem::size_of_val(self.discharged_gaps.as_ref()))
             .saturating_add(std::mem::size_of_val(self.omission_causes.as_ref()))
             .saturating_add(std::mem::size_of_val(self.member_receivers.as_ref()))
             .saturating_add(std::mem::size_of_val(self.collection_cells.as_ref()));
+        bytes = bytes.saturating_add(std::mem::size_of_val(self.closed_call_slots.as_ref()));
+        for (_, origin) in &self.handler_seeds {
+            if let crate::analyzer::semantic::workspace_oracle::value_flow::LoadOrigin::Definitions(values) = origin {
+                bytes = bytes.saturating_add(std::mem::size_of_val(values.as_ref()));
+            }
+        }
+        for (_, slots) in &self.closed_call_slots {
+            if let ClosedCallSlots::Available(slots) = slots {
+                bytes = bytes.saturating_add(std::mem::size_of_val(slots.as_ref()));
+            }
+        }
         for relation in &self.relations {
             bytes = bytes
                 .saturating_add(relation.proof.retained_heap_bytes())
@@ -1694,25 +2158,35 @@ impl ValueFlowSnapshotBacking {
 }
 
 impl ValueFlowSnapshot {
+    #[doc(hidden)]
+    pub fn with_retention_pin(mut self, pin: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.retention_pin = SnapshotRetentionPin(Some(pin));
+        self
+    }
+
     /// Sufficient borrowed content correspondence; grants no admission authority.
     /// Executable handles retain their exact artifact and interpretation equality.
     #[doc(hidden)]
     pub fn has_same_content(&self, other: &Self) -> bool {
         let Self {
             execution_dependent: l_execution_dependent,
+            retention_pin: _,
             procedure: l_procedure,
             context: l_context,
             backing: l_backing,
             selected_entry_gap: l_selected_entry_gap,
+            selected_entry_payload_gap: l_selected_entry_payload_gap,
             coverage: l_coverage,
             unproven_go_builtin_assumptions: l_unproven_go_builtin_assumptions,
         } = self;
         let Self {
             execution_dependent: r_execution_dependent,
+            retention_pin: _,
             procedure: r_procedure,
             context: r_context,
             backing: r_backing,
             selected_entry_gap: r_selected_entry_gap,
+            selected_entry_payload_gap: r_selected_entry_payload_gap,
             coverage: r_coverage,
             unproven_go_builtin_assumptions: r_unproven_go_builtin_assumptions,
         } = other;
@@ -1722,6 +2196,7 @@ impl ValueFlowSnapshot {
             && l_context == r_context
             && l_backing.has_same_content(r_backing)
             && l_selected_entry_gap == r_selected_entry_gap
+            && l_selected_entry_payload_gap == r_selected_entry_payload_gap
             && l_coverage == r_coverage
             && l_unproven_go_builtin_assumptions == r_unproven_go_builtin_assumptions
     }
@@ -1730,6 +2205,8 @@ impl ValueFlowSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueFlowOmissionCause {
     UntransportedReturnMember,
+    /// A nested closure re-captures a capture slot that is not modelled.
+    RecapturedCaptureSlot,
 }
 
 impl ValueFlowSnapshot {
@@ -1756,6 +2233,13 @@ impl ValueFlowSnapshot {
             for transfer in binding.transfers() {
                 roots.push(RetainedNode::ValueFlowEndpoint(&transfer.source));
                 roots.push(RetainedNode::ValueFlowEndpoint(&transfer.target));
+            }
+        }
+        for (_, slots) in &self.backing.closed_call_slots {
+            if let ClosedCallSlots::Available(slots) = slots {
+                for (_, location) in slots {
+                    roots.push(RetainedNode::Location(location));
+                }
             }
         }
         for receiver in self.member_receivers() {
@@ -1869,6 +2353,8 @@ impl ValueFlowSnapshot {
             execution_dependent,
             payload_projection,
             Default::default(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
         )
     }
 
@@ -1885,6 +2371,11 @@ impl ValueFlowSnapshot {
         execution_dependent: bool,
         payload_projection: super::SelectedPayloadProjection,
         pattern_delta: super::SelectedPatternRelationDelta,
+        refuted_bindings: &std::collections::HashSet<(ProgramPointId, usize)>,
+        handler_seeds: &std::collections::HashMap<
+            ValueId,
+            crate::analyzer::semantic::workspace_oracle::value_flow::LoadOrigin,
+        >,
     ) -> Result<Self, OracleContractError> {
         if (!payload_projection.affected() && !payload_projection.replacements.is_empty())
             || payload_projection
@@ -1910,18 +2401,41 @@ impl ValueFlowSnapshot {
         }
         let mut metadata = Self {
             execution_dependent: execution_dependent || coverage == CandidateCoverage::Truncated,
+            retention_pin: SnapshotRetentionPin(None),
             procedure: procedure.clone(),
             context: context.clone(),
             backing: Arc::new(ValueFlowSnapshotBacking {
                 relations: Box::default(),
+                handler_seeds: {
+                    use crate::analyzer::semantic::workspace_oracle::value_flow::LoadOrigin;
+                    let mut values = handler_seeds
+                        .iter()
+                        .map(|(&binder, origin)| {
+                            assert!(
+                                matches!(origin, LoadOrigin::Value(_) | LoadOrigin::Definitions(_)),
+                                "handler seeds are copies"
+                            );
+                            (binder, origin.clone())
+                        })
+                        .collect::<Vec<_>>();
+                    values.sort_unstable_by_key(|(binder, _)| *binder);
+                    values.into_boxed_slice()
+                },
+                refuted_bindings: {
+                    let mut values = refuted_bindings.iter().copied().collect::<Vec<_>>();
+                    values.sort_unstable();
+                    values.into_boxed_slice()
+                },
                 omission_causes: Box::default(),
                 discharged_gaps: Box::default(),
                 member_receivers: Box::default(),
                 collection_cells: collection_cells.into_boxed_slice(),
+                closed_call_slots: Box::default(),
                 payload_projection,
                 pattern_delta,
             }),
             selected_entry_gap: None,
+            selected_entry_payload_gap: None,
             coverage,
             unproven_go_builtin_assumptions: !procedure
                 .artifact()
@@ -1941,6 +2455,11 @@ impl ValueFlowSnapshot {
         };
         let mut seen = std::collections::HashSet::new();
         let mut chains = None;
+        let inputs = DefinitionInputs {
+            refuted: refuted_bindings,
+            seeds: handler_seeds,
+        };
+        let (fresh, _) = FreshExactContainers::new(&procedure);
         let first = relations.first().map(|relation| &relation.id);
         for relation in &relations {
             require_same_procedure(relation.point.procedure(), &procedure)?;
@@ -2028,6 +2547,8 @@ impl ValueFlowSnapshot {
                                 relation,
                                 &event.effect,
                                 &mut chains,
+                                &fresh,
+                                &inputs,
                             )
                     }
                 },
@@ -2123,14 +2644,14 @@ impl ValueFlowSnapshot {
         self.unproven_go_builtin_assumptions
     }
 
-    /// Record that the projection left a stored member of a returned join out of
-    /// the relation list (#9766).
-    pub fn with_untransported_return_member(mut self, untransported: bool) -> Self {
-        Arc::make_mut(&mut self.backing).omission_causes = if untransported {
-            vec![ValueFlowOmissionCause::UntransportedReturnMember].into_boxed_slice()
-        } else {
-            Box::default()
-        };
+    /// Record a missing relation without discarding other omission causes.
+    pub fn with_omission_cause(mut self, cause: ValueFlowOmissionCause) -> Self {
+        let backing = Arc::make_mut(&mut self.backing);
+        if !backing.omission_causes.contains(&cause) {
+            let mut causes = backing.omission_causes.to_vec();
+            causes.push(cause);
+            backing.omission_causes = causes.into_boxed_slice();
+        }
         self
     }
 
@@ -2141,7 +2662,8 @@ impl ValueFlowSnapshot {
     /// Whether the relation list may lack a relation: a capacity cap, a budget
     /// stop or a cancellation cut it (Truncated coverage; an interrupted
     /// projection always publishes Truncated, #13837), or the projection left
-    /// out a stored member of a returned join (#9766). Open coverage alone
+    /// out a stored member of a returned join (#9766) or a re-captured
+    /// capture slot (#18979). Open coverage alone
     /// does not say this; it admits more candidates and still carries every
     /// relation the projection found.
     /// A consumer that treats the relations as complete must ask this, not
@@ -2201,15 +2723,38 @@ impl ValueFlowSnapshot {
         self.retained_artifacts(census);
     }
 
+    /// Visit a cache owner with allocator-rounded upper bounds for the
+    /// backing's separately allocated arrays and strings. Use with a bounded
+    /// census and retain this snapshot until that census and admission finish.
+    #[doc(hidden)]
+    pub fn retained_allocations_for_cache(
+        &self,
+        census: &mut impl crate::analyzer::semantic::service::ArtifactRetentionVisitor,
+    ) {
+        self.visit_retained_artifacts(census, true);
+    }
+
     #[doc(hidden)]
     pub fn retained_artifacts(
         &self,
         census: &mut impl crate::analyzer::semantic::service::ArtifactRetentionVisitor,
     ) {
+        self.visit_retained_artifacts(census, false);
+    }
+
+    fn visit_retained_artifacts(
+        &self,
+        census: &mut impl crate::analyzer::semantic::service::ArtifactRetentionVisitor,
+        allocated: bool,
+    ) {
         census.procedure(&self.procedure);
         census.context(&self.context);
         if !census.shared_allocation(Arc::as_ptr(&self.backing) as usize, || {
-            self.backing.retained_bytes()
+            if allocated {
+                self.backing.allocated_retained_upper_bound()
+            } else {
+                self.backing.retained_bytes()
+            }
         }) {
             return;
         }
@@ -2233,6 +2778,13 @@ impl ValueFlowSnapshot {
                 transfer.target.retained_artifacts(census);
             }
         }
+        for (_, slots) in &self.backing.closed_call_slots {
+            if let ClosedCallSlots::Available(slots) = slots {
+                for (_, location) in slots {
+                    location.visit_retained_allocations(census);
+                }
+            }
+        }
         for receiver in &self.backing.member_receivers {
             census.procedure(receiver.call.procedure());
             if let Some(read) = &receiver.field_read {
@@ -2248,6 +2800,82 @@ impl ValueFlowSnapshot {
         &self.procedure
     }
 
+    /// `None` is an ordinary call; unavailable bindings retain ordinary call
+    /// semantics, including uncertainty. An available empty list is known empty.
+    pub fn closed_call_slots(&self, call: CallSiteId) -> Option<&ClosedCallSlots> {
+        let rows = &self.backing.closed_call_slots;
+        rows.binary_search_by_key(&call, |(id, _)| *id)
+            .ok()
+            .map(|index| &rows[index].1)
+    }
+
+    /// Query-local refusal of selected exact call bindings. The ordinary
+    /// partial-flow producer then retains the unknown call and its effects.
+    pub fn with_unavailable_closed_calls(mut self, calls: &[CallSiteId]) -> Self {
+        let mut rows = self.backing.closed_call_slots.to_vec();
+        for call in calls {
+            match rows.binary_search_by_key(call, |(id, _)| *id) {
+                Ok(index) => {
+                    let slots = &mut rows[index].1;
+                    let binding_unavailable = match slots {
+                        ClosedCallSlots::Available(_) => false,
+                        ClosedCallSlots::Unavailable => true,
+                        ClosedCallSlots::PolicySuppressed {
+                            binding_unavailable,
+                        } => *binding_unavailable,
+                    };
+                    *slots = ClosedCallSlots::PolicySuppressed {
+                        binding_unavailable,
+                    };
+                }
+                Err(index) if self.procedure.semantics().certified_call(*call).is_some() => {
+                    rows.insert(
+                        index,
+                        (
+                            *call,
+                            ClosedCallSlots::PolicySuppressed {
+                                binding_unavailable: true,
+                            },
+                        ),
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+        Arc::make_mut(&mut self.backing).closed_call_slots = rows.into_boxed_slice();
+        self.execution_dependent = true;
+        self
+    }
+
+    pub(crate) fn with_closed_call_slots(
+        mut self,
+        slots: Vec<(CallSiteId, ClosedCallSlots)>,
+    ) -> Self {
+        debug_assert!(slots.windows(2).all(|rows| rows[0].0 < rows[1].0));
+        Arc::make_mut(&mut self.backing).closed_call_slots = slots.into_boxed_slice();
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_closed_call_slots_for_test(
+        mut self,
+        call: CallSiteId,
+        slots: ClosedCallSlots,
+    ) -> Self {
+        assert!(self.procedure.semantics().call_site(call).is_some());
+        let rows = &mut Arc::make_mut(&mut self.backing).closed_call_slots;
+        let mut updated = rows.to_vec();
+        if let Some((_, existing)) = updated.iter_mut().find(|(id, _)| *id == call) {
+            *existing = slots;
+        } else {
+            updated.push((call, slots));
+            updated.sort_by_key(|(id, _)| *id);
+        }
+        *rows = updated.into_boxed_slice();
+        self
+    }
+
     /// Exact immutable allocation identity, including empty row collections.
     #[doc(hidden)]
     pub fn shares_backing_with(&self, other: &Self) -> bool {
@@ -2256,6 +2884,101 @@ impl ValueFlowSnapshot {
 
     pub fn relations(&self) -> &[ValueFlowRelation] {
         &self.backing.relations
+    }
+
+    /// Bytes retained by the shared backing, including its allocation header.
+    /// Count this once per backing, independently of the relation arena.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn retained_backing_bytes(&self) -> usize {
+        self.backing.retained_bytes()
+    }
+
+    /// Populate synthetic backing rows for retention accounting tests only.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_retention_test_records(
+        self,
+        call: crate::analyzer::semantic::CallSiteHandle,
+    ) -> Self {
+        let row = call.procedure().semantics().call_site(call.id()).unwrap();
+        let endpoint =
+            ValueFlowEndpoint::for_value(call.procedure().value_handle(row.callee).unwrap());
+        self.with_retention_test_endpoint(call, endpoint)
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_retention_test_endpoint(
+        mut self,
+        call: crate::analyzer::semantic::CallSiteHandle,
+        endpoint: ValueFlowEndpoint,
+    ) -> Self {
+        let row = call.procedure().semantics().call_site(call.id()).unwrap();
+        let point = call.procedure().point_handle(row.point).unwrap();
+        let digest = StableDigest::from_array([7; 32]);
+        let backing = Arc::make_mut(&mut self.backing);
+        backing.discharged_gaps = vec![crate::analyzer::semantic::GapKey::Gap(
+            crate::analyzer::semantic::SemanticGapId::new(0),
+        )]
+        .into_boxed_slice();
+        backing.omission_causes =
+            vec![ValueFlowOmissionCause::UntransportedReturnMember].into_boxed_slice();
+        backing.member_receivers = vec![MemberReceiverFlow {
+            call: call.clone(),
+            preparation: None,
+            storage: vec![endpoint.clone()].into_boxed_slice(),
+            field_read: None,
+        }]
+        .into_boxed_slice();
+        backing.collection_cells = vec![CollectionCellBinding::new(
+            call,
+            vec![CollectionCellTransfer {
+                point: point.clone(),
+                event_index: 0,
+                source: endpoint.clone(),
+                target: endpoint.clone(),
+            }],
+        )]
+        .into_boxed_slice();
+        backing.payload_projection = super::SelectedPayloadProjection {
+            identity: Some(digest),
+            replacements: vec![super::SelectedPayloadEvent {
+                point: point.id(),
+                event: 0,
+                relations: vec![super::SelectedPayloadRelation {
+                    kind: ValueFlowRelationKind::Assignment,
+                    source: endpoint.clone(),
+                    target: endpoint.clone(),
+                }]
+                .into_boxed_slice(),
+                constructor_path: None,
+            }]
+            .into_boxed_slice(),
+            limitations: vec!["payload limitation".into()].into_boxed_slice(),
+        };
+        backing.pattern_delta = super::SelectedPatternRelationDelta {
+            identity: Some(digest),
+            entries: vec![super::AdmittedPatternRelation {
+                index: super::AdmittedPatternEventIndex {
+                    point: point.id(),
+                    placeholder_event: 1,
+                    candidate_ordinal: 0,
+                },
+                gap: crate::analyzer::semantic::SemanticGapId::new(0),
+                payload_gap: None,
+                source: endpoint.clone(),
+                target: endpoint,
+                receipt_digest: digest,
+                field_id: "field".into(),
+                pack_digest: "pack".into(),
+                record_id: "record".into(),
+                selected_constructor: "constructor".into(),
+            }]
+            .into_boxed_slice(),
+            limitations: vec!["pattern limitation".into()].into_boxed_slice(),
+        };
+        self
     }
 
     /// Structural owned arena bytes, counted once even after filtering rows.
@@ -2276,7 +2999,14 @@ impl ValueFlowSnapshot {
         let backing = Arc::make_mut(&mut self.backing);
         let mut relations = std::mem::take(&mut backing.relations).into_vec();
         let mut chains = None;
-        relations.retain(|relation| relation.preserves_runtime_class(&mut chains));
+        let (fresh, _) = FreshExactContainers::new(&self.procedure);
+        let refuted = backing.refuted_bindings.iter().copied().collect();
+        let seeds = backing.handler_seeds.iter().cloned().collect();
+        let inputs = DefinitionInputs {
+            refuted: &refuted,
+            seeds: &seeds,
+        };
+        relations.retain(|relation| relation.preserves_runtime_class(&mut chains, &fresh, &inputs));
         backing.relations = relations.into_boxed_slice();
         self
     }
@@ -2363,6 +3093,9 @@ impl ValueFlowSnapshot {
         }
         self.selected_entry_gap
             .is_some_and(|selected| gap == crate::analyzer::semantic::GapKey::Gap(selected))
+            || self
+                .selected_entry_payload_gap
+                .is_some_and(|selected| gap == crate::analyzer::semantic::GapKey::Gap(selected))
             || gap.is_discharged_by(|key| self.backing.discharged_gaps.contains(&key))
     }
 }
@@ -2376,6 +3109,7 @@ pub struct SelectedPatternEntry {
     observation: crate::analyzer::semantic::ValueAtPoint,
     candidate: u32,
     gap: SemanticGapId,
+    payload_gap: Option<SemanticGapId>,
     field: crate::analyzer::semantic::SourceSpan,
 }
 
@@ -2452,10 +3186,16 @@ impl SelectedPatternEntry {
             return Err(OracleContractError::InvalidRelationIdentity);
         }
         let gap_id = gap.id;
+        let payload_gap = super::pattern_projection::pattern_placeholder_payload_gap(
+            procedure,
+            projection.point,
+            projection.binder,
+        );
         Ok(Self {
             observation,
             candidate,
             gap: gap_id,
+            payload_gap,
             field,
         })
     }
@@ -2494,6 +3234,484 @@ impl SelectedPatternEntry {
         }
         let mut selected = base.clone();
         selected.selected_entry_gap = Some(self.gap);
+        selected.selected_entry_payload_gap = self.payload_gap;
         Ok(selected)
+    }
+}
+
+#[cfg(test)]
+mod store_redirect_tests {
+    use std::sync::Arc;
+
+    use brokk_bifrost_test_macros::hardwon;
+
+    use super::{MemoryAccessChains, relation_matches_event};
+    use crate::analyzer::semantic::fresh_container::FreshExactContainers;
+    use crate::analyzer::semantic::*;
+
+    #[test]
+    fn allocated_snapshot_backing_rounds_each_owned_limitation() {
+        use super::ValueFlowSnapshotBacking;
+        use brokk_bifrost_core::allocation_size::allocation_size;
+
+        let mut backing = ValueFlowSnapshotBacking {
+            relations: Box::default(),
+            refuted_bindings: Box::default(),
+            handler_seeds: Box::default(),
+            discharged_gaps: Box::default(),
+            omission_causes: Box::default(),
+            member_receivers: Box::default(),
+            collection_cells: Box::default(),
+            closed_call_slots: Box::default(),
+            payload_projection: Default::default(),
+            pattern_delta: Default::default(),
+        };
+        let empty = backing.allocated_retained_upper_bound();
+        backing.payload_projection.limitations = vec!["a".into(), "bc".into()].into_boxed_slice();
+        backing.pattern_delta.limitations = vec!["def".into()].into_boxed_slice();
+        let expected = allocation_size(2 * std::mem::size_of::<Box<str>>())
+            + allocation_size(std::mem::size_of::<Box<str>>())
+            + allocation_size(1)
+            + allocation_size(2)
+            + allocation_size(3);
+        assert_eq!(backing.allocated_retained_upper_bound() - empty, expected);
+        assert!(backing.allocated_retained_upper_bound() >= backing.retained_bytes());
+    }
+
+    const SOURCE: SourceMappingId = SourceMappingId::new(0);
+    const EVIDENCE: EvidenceId = EvidenceId::new(0);
+
+    fn anchor(start: u32) -> SourceAnchor {
+        SourceAnchor::new(
+            SourceSpan::new(
+                SourcePosition::new(start, 0, start),
+                SourcePosition::new(start + 1, 0, start + 1),
+            )
+            .unwrap(),
+            0,
+        )
+    }
+
+    fn value(id: u32, kind: SemanticValueKind) -> SemanticValue {
+        SemanticValue {
+            actual_borrow: Default::default(),
+            static_type_origin: None,
+            static_type_class: Default::default(),
+            id: ValueId::new(id),
+            kind,
+            source: SOURCE,
+            evidence: EVIDENCE,
+        }
+    }
+
+    fn local(id: u32) -> SemanticValue {
+        value(id, SemanticValueKind::Local)
+    }
+
+    fn location(id: u32, kind: MemoryLocationKind) -> MemoryLocation {
+        MemoryLocation {
+            value_copy: MemoryValueCopy::Reference,
+            id: MemoryLocationId::new(id),
+            kind,
+            source: SOURCE,
+            evidence: EVIDENCE,
+        }
+    }
+
+    fn property(id: u32, base: u32, key: &str) -> MemoryLocation {
+        location(
+            id,
+            MemoryLocationKind::Property {
+                base: ValueId::new(base),
+                key: key.into(),
+            },
+        )
+    }
+
+    fn load(location: u32, result: u32, kind: MemoryAccessKind) -> SemanticEffect {
+        SemanticEffect::MemoryLoad {
+            kind,
+            location: MemoryLocationId::new(location),
+            result: ValueId::new(result),
+        }
+    }
+
+    fn store(location: u32, value: u32) -> SemanticEffect {
+        SemanticEffect::MemoryStore {
+            kind: MemoryAccessKind::Property,
+            location: MemoryLocationId::new(location),
+            value: ValueId::new(value),
+        }
+    }
+
+    /// One Java-keyed procedure (a language whose properties are members, so
+    /// only the access chain can justify a container endpoint):
+    ///
+    /// ```text
+    /// elem = xs[i]; table.k = elem; bar = table.k; bar.attr      // redirected
+    /// other.attr                                               // no index
+    /// a = b.j; b = a.j; a.j = b; b.j = a; c = a.j; c.attr       // cyclic stores
+    /// ```
+    fn procedure_with_conflict(conflict: bool) -> ProcedureHandle {
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"store-redirect"),
+            WorkspaceRelativePath::try_from_path(std::path::Path::new("Redirect.java")).unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Java),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"store-redirect"),
+            },
+            AdapterSemanticsVersion::new("store-redirect", StableDigest::sha256(b"redirect"))
+                .unwrap(),
+            SemanticIrVersion::current(),
+            ConfigurationFingerprint::hash_bytes(b"store-redirect"),
+            DependencyFingerprint::hash_bytes(b"store-redirect"),
+        );
+        let declaration = DeclarationLocator::new(vec![
+            DeclarationSegment::named(DeclarationSegmentKind::File, "Redirect.java", anchor(0), 0)
+                .unwrap(),
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "run", anchor(1), 0)
+                .unwrap(),
+        ])
+        .unwrap();
+        let locator = SemanticLocator::new(
+            key.mount(),
+            key.path().clone(),
+            key.language(),
+            declaration,
+            SemanticRole::Procedure,
+            anchor(1),
+        );
+        let mut parts = ProcedureSemanticsParts::new(
+            ProcedureId::new(0),
+            locator.clone(),
+            ProcedureKind::Function,
+            SOURCE,
+            EVIDENCE,
+            ProcedureSemanticsParts::may_replace_properties(),
+        );
+        parts.source_mappings.push(SourceMapping {
+            id: SOURCE,
+            locator,
+            kind: SourceMappingKind::Exact,
+            ast_identity: None,
+        });
+        parts.evidence_rows.push(Evidence {
+            id: EVIDENCE,
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            sources: vec![SOURCE].into_boxed_slice(),
+        });
+        let parameter = |id, ordinal| {
+            value(
+                id,
+                SemanticValueKind::Parameter {
+                    ordinal,
+                    multiplicity: FormalMultiplicity::One,
+                    name: None,
+                    passing_mode: FormalParameterPassingMode::PositionalOrNamed,
+                },
+            )
+        };
+        // 0 xs, 1 i, 2 elem, 3 table, 4 bar, 5 bar.attr, 6 other, 7 other.attr,
+        // 8 a, 9 b, 10 c, 11 c.attr
+        parts.values.extend([
+            parameter(0, 0),
+            parameter(1, 1),
+            local(2),
+            local(3),
+            local(4),
+            local(5),
+            parameter(6, 2),
+            local(7),
+            local(8),
+            local(9),
+            local(10),
+            local(11),
+        ]);
+        parts.memory_locations.extend([
+            location(
+                0,
+                MemoryLocationKind::Index {
+                    base: ValueId::new(0),
+                    index: Some(ValueId::new(1)),
+                    constant_index: None,
+                    identity: IndexedLocationIdentity::Element,
+                },
+            ),
+            property(1, 3, "k"),
+            property(2, 4, "attr"),
+            property(3, 6, "attr"),
+            property(4, 8, "j"),
+            property(5, 9, "j"),
+            property(6, 10, "attr"),
+        ]);
+        let entry = ProgramPointId::new(0);
+        let normal_exit = ProgramPointId::new(1);
+        let exceptional_exit = ProgramPointId::new(2);
+        let event = |effect| SemanticEvent::new(effect, SOURCE, EVIDENCE);
+        parts.blocks.push(BasicBlock {
+            id: BlockId::new(0),
+            points: vec![entry, normal_exit, exceptional_exit].into_boxed_slice(),
+            source: SOURCE,
+            evidence: EVIDENCE,
+        });
+        parts.points.extend([
+            ProgramPoint {
+                id: entry,
+                block: BlockId::new(0),
+                events: vec![
+                    event(SemanticEffect::Entry),
+                    event(load(0, 2, MemoryAccessKind::Index)),
+                    event(store(1, 2)),
+                    event(load(1, 4, MemoryAccessKind::Property)),
+                    event(load(2, 5, MemoryAccessKind::Property)),
+                    event(load(3, 7, MemoryAccessKind::Property)),
+                    event(load(5, 8, MemoryAccessKind::Property)),
+                    event(load(4, 9, MemoryAccessKind::Property)),
+                    event(store(4, 9)),
+                    event(store(5, 8)),
+                    event(load(4, 10, MemoryAccessKind::Property)),
+                    event(load(6, 11, MemoryAccessKind::Property)),
+                ]
+                .into_boxed_slice(),
+                source: SOURCE,
+                evidence: EVIDENCE,
+            },
+            ProgramPoint {
+                id: normal_exit,
+                block: BlockId::new(0),
+                events: vec![event(SemanticEffect::NormalExit)].into_boxed_slice(),
+                source: SOURCE,
+                evidence: EVIDENCE,
+            },
+            ProgramPoint {
+                id: exceptional_exit,
+                block: BlockId::new(0),
+                events: vec![event(SemanticEffect::ExceptionalExit)].into_boxed_slice(),
+                source: SOURCE,
+                evidence: EVIDENCE,
+            },
+        ]);
+        if conflict {
+            let mut events = parts.points[0].events.to_vec();
+            events.push(event(SemanticEffect::Assignment {
+                target: ValueId::new(2),
+                value: ValueId::new(6),
+            }));
+            parts.points[0].events = events.into_boxed_slice();
+        }
+        parts.control_edges.extend([
+            ControlEdge {
+                source_point: entry,
+                target_point: normal_exit,
+                kind: ControlEdgeKind::Normal,
+                source: SOURCE,
+                evidence: EVIDENCE,
+            },
+            ControlEdge {
+                source_point: entry,
+                target_point: exceptional_exit,
+                kind: ControlEdgeKind::Exceptional,
+                source: SOURCE,
+                evidence: EVIDENCE,
+            },
+        ]);
+        let mut capabilities = SemanticCapabilities::builder();
+        for capability in [
+            SemanticCapability::Procedures,
+            SemanticCapability::EntryBoundary,
+            SemanticCapability::NormalExitBoundary,
+            SemanticCapability::ExceptionalExitBoundary,
+            SemanticCapability::BasicBlocks,
+            SemanticCapability::ProgramPoints,
+            SemanticCapability::NormalControlFlow,
+            SemanticCapability::ExceptionalControlFlow,
+            SemanticCapability::Values,
+            SemanticCapability::Assignments,
+            SemanticCapability::FieldMemory,
+            SemanticCapability::IndexMemory,
+        ] {
+            capabilities = capabilities.complete(capability);
+        }
+        Arc::new(
+            SemanticArtifact::try_new(key, capabilities.build(), vec![parts])
+                .expect("the synthetic procedure satisfies the semantic IR contract"),
+        )
+        .procedure_handle(ProcedureId::new(0))
+        .unwrap()
+    }
+
+    /// A value-to-value relation of `kind` riding entry event `event`.
+    fn relation(
+        procedure: &ProcedureHandle,
+        event: u32,
+        kind: ValueFlowRelationKind,
+        source: u32,
+        target: u32,
+    ) -> ValueFlowRelation {
+        let evidence = procedure.evidence_handle(EVIDENCE).unwrap();
+        let arena = OracleRelationArena::new(
+            OracleRelationOwner::ProcedureValueFlow {
+                procedure: procedure.clone(),
+                context: OracleCallContext::empty(),
+            },
+            vec![
+                OracleRelationRecord::new(
+                    OracleRelationKind::ValueFlow,
+                    [evidence],
+                    OracleLimits::default(),
+                )
+                .unwrap(),
+            ],
+            OracleLimits::default(),
+        )
+        .unwrap();
+        let endpoint =
+            |id| ValueFlowEndpoint::Value(procedure.value_handle(ValueId::new(id)).unwrap());
+        ValueFlowRelation::unsealed(
+            arena.handle(OracleRelationId::new(0)).unwrap(),
+            ValueFlowRelationPayload {
+                point: procedure.point_handle(ProgramPointId::new(0)).unwrap(),
+                event_index: event,
+                kind,
+                transfer: None,
+                source: endpoint(source),
+                target: endpoint(target),
+                collapse_read: None,
+                proof: ProofStatus::Proven,
+                completeness: EvidenceCompleteness::Complete,
+                strong_update: false,
+                direct_cell_overwrite: false,
+            },
+        )
+    }
+
+    fn matches(procedure: &ProcedureHandle, relation: &ValueFlowRelation) -> bool {
+        let point = procedure.semantics().point(ProgramPointId::new(0)).unwrap();
+        relation_matches_event(
+            procedure,
+            relation,
+            &point.events[relation.event_index as usize].effect,
+            &mut None,
+            &FreshExactContainers::new(procedure).0,
+            &super::DefinitionInputs {
+                refuted: &Default::default(),
+                seeds: &Default::default(),
+            },
+        )
+    }
+
+    #[test]
+    #[hardwon(
+        "#19040: refuted definitions must not make a producer origin ambiguous in the snapshot validator"
+    )]
+    fn refuted_definition_is_excluded_from_walk() {
+        let procedure = procedure_with_conflict(true);
+        let empty = std::collections::HashSet::new();
+        let refuted = std::collections::HashSet::from([(ProgramPointId::new(0), 12)]);
+        let seeds = Default::default();
+        let without = super::DefinitionInputs {
+            refuted: &empty,
+            seeds: &seeds,
+        };
+        let with = super::DefinitionInputs {
+            refuted: &refuted,
+            seeds: &seeds,
+        };
+        let mut without_refutation = MemoryAccessChains::derive(&procedure, &without);
+        let mut with_refutation = MemoryAccessChains::derive(&procedure, &with);
+        assert!(
+            !without_refutation.is_indexed_through_stores(&procedure, MemoryLocationId::new(2))
+        );
+        assert!(with_refutation.is_indexed_through_stores(&procedure, MemoryLocationId::new(2)));
+    }
+
+    #[test]
+    #[hardwon(
+        "#19040: validation must use the producer's implicit handler seed without rederiving handler bindings"
+    )]
+    fn explicit_handler_seed_supplies_indexed_origin() {
+        use crate::analyzer::semantic::workspace_oracle::value_flow::LoadOrigin;
+        let procedure = procedure_with_conflict(false);
+        let refuted = Default::default();
+        let empty = Default::default();
+        let seeds = std::collections::HashMap::from([(
+            ValueId::new(6),
+            LoadOrigin::Value(ValueId::new(2)),
+        )]);
+        let without = super::DefinitionInputs {
+            refuted: &refuted,
+            seeds: &empty,
+        };
+        let with = super::DefinitionInputs {
+            refuted: &refuted,
+            seeds: &seeds,
+        };
+        assert!(
+            !MemoryAccessChains::derive(&procedure, &without)
+                .is_indexed(&procedure, MemoryLocationId::new(3))
+        );
+        assert!(
+            MemoryAccessChains::derive(&procedure, &with)
+                .is_indexed(&procedure, MemoryLocationId::new(3))
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#15950: the validator rejected a container the resolver reached through a stored cell"
+    )]
+    fn store_redirects_justify_only_indexed_containers_and_terminate_on_cycles() {
+        let procedure = procedure_with_conflict(false);
+        let mut chains = MemoryAccessChains::derive(
+            &procedure,
+            &super::DefinitionInputs {
+                refuted: &Default::default(),
+                seeds: &Default::default(),
+            },
+        );
+        let bar_attr = MemoryLocationId::new(2);
+        assert!(
+            !chains.is_indexed(&procedure, bar_attr),
+            "the plain chain of bar.attr stops at table.k"
+        );
+        assert!(
+            chains.is_indexed_through_stores(&procedure, bar_attr),
+            "table.k holds xs[i], so bar.attr resolves through an index"
+        );
+        assert!(
+            !chains.is_indexed_through_stores(&procedure, MemoryLocationId::new(3)),
+            "other.attr reaches no index through any store"
+        );
+        assert!(
+            !chains.is_indexed_through_stores(&procedure, MemoryLocationId::new(6)),
+            "cyclic stores between a.j and b.j terminate and reach no index"
+        );
+        assert!(
+            !chains.is_indexed_through_stores(&procedure, MemoryLocationId::new(1)),
+            "a store into the accessed cell itself is not a redirect"
+        );
+
+        // The minted container relation of bar.attr (event 4) is accepted.
+        let container = relation(&procedure, 4, ValueFlowRelationKind::MemoryLoad, 0, 5);
+        assert!(matches(&procedure, &container));
+        // The same shape fails closed where no chain reaches an index: other.attr
+        // (event 5), the cyclic c.attr (event 11), a store into table.k (event 2)
+        // with a value target, and a store relation riding a load.
+        for (event, kind, source, target) in [
+            (5, ValueFlowRelationKind::MemoryLoad, 0, 7),
+            (11, ValueFlowRelationKind::MemoryLoad, 0, 11),
+            (2, ValueFlowRelationKind::MemoryStore, 2, 3),
+            (8, ValueFlowRelationKind::MemoryStore, 9, 8),
+            (4, ValueFlowRelationKind::MemoryStore, 0, 5),
+        ] {
+            assert!(
+                !matches(
+                    &procedure,
+                    &relation(&procedure, event, kind, source, target)
+                ),
+                "event {event} {kind:?} {source}->{target} must fail closed"
+            );
+        }
     }
 }

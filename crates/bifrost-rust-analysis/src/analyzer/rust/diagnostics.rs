@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use crate::analyzer::rust::crate_identity::RustOverlayCrates;
 
-use crate::analyzer::semantic_model::DependencyDiscoveryEvidence;
+use crate::analyzer::semantic_model::DependencyBoundaryEvidence;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
 
@@ -87,7 +87,7 @@ pub(crate) fn collect_rust_semantic_diagnostics(
 /// activation published, and what a Cargo discovery run retained.
 struct RetainedRustDependencies {
     overlay: Option<Arc<SemanticModelOverlay>>,
-    discovery: Option<Arc<DependencyDiscoveryEvidence>>,
+    discovery: Option<DependencyBoundaryEvidence>,
 }
 
 impl RetainedRustDependencies {
@@ -229,7 +229,10 @@ fn leaked_generic(value: T) {}
             .file("src/part.rs", "pub fn target() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
-        analyzer.analyzer_store().drop_rust_modules_table_for_test();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .drop_rust_modules_table_for_test();
         let scope =
             brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
         let report = report_for(&analyzer, "src/lib.rs");

@@ -10,7 +10,7 @@ use std::ops::ControlFlow;
 
 use crate::analyzer::rust::RustAnalyzer;
 
-use crate::analyzer::rust::selected_reverse::RustSelectedReverseOutcome;
+use crate::analyzer::rust::selected_reverse::{RustReverseStop, RustSelectedReverseOutcome};
 
 use crate::analyzer::rust::selected_reverse::RustSelectedReverseQueries;
 
@@ -20,7 +20,7 @@ use crate::analyzer::rust::selected_reverse::with_rust_selected_reverse_queries_
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
-use brokk_bifrost_analysis::analyzer::resolution::batch::MAX_REVERSE_TARGETS_PER_BATCH;
+use brokk_bifrost_resolution::resolution::batch::MAX_REVERSE_TARGETS_PER_BATCH;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::reverse_nomination::ReverseCandidateSet as RustReverseCandidateSet;
 
@@ -284,22 +284,39 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                 brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled => {
                     DIAGNOSTICS.cancelled(primary)
                 }
-                brokk_bifrost_rust::graph_support::RustCargoRouteError::Unavailable => DIAGNOSTICS
-                    .failure(
-                        primary,
-                        "native_store_error",
-                        "Rust route membership unavailable".to_string(),
-                    ),
+                brokk_bifrost_rust::graph_support::RustCargoRouteError::Unavailable => {
+                    if let Some(error) = read_incompleteness.store_error() {
+                        DIAGNOSTICS.failure(primary, "native_store_error", error.to_string())
+                    } else {
+                        GraphUsageOutcome::Resolved(FuzzyResult::Incomplete {
+                            hits_by_overload: Default::default(),
+                            unproven_by_overload: Default::default(),
+                            unproven_total_by_overload: Default::default(),
+                            diagnostics: vec![DIAGNOSTICS.diagnostic(
+                                primary,
+                                "rust_route_evidence_incomplete",
+                                "Rust route membership unavailable".to_string(),
+                            )],
+                        })
+                    }
+                }
             };
         }
         let outcome = with_rust_selected_reverse_queries_in_files(
             rust,
             scope.candidate_files(),
+            scope.explicit_candidate_files(),
             cancellation,
             |queries| {
                 let result = (|| {
                     let Some(candidate_sets) = sets_for(&mut *queries, &targets)? else {
-                        return Ok(None);
+                        return Ok(Err(if cancellation.is_cancelled() {
+                            RustReverseStop::Cancelled
+                        } else {
+                            RustReverseStop::Unavailable(
+                                "Rust reverse candidate sets unavailable".to_string(),
+                            )
+                        }));
                     };
                     let candidate_sets = candidate_sets.as_ref();
                     assert_eq!(
@@ -313,12 +330,12 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                     > = Vec::new();
                     let mut target_start = 0;
                     for target_batch in targets.chunks(MAX_REVERSE_TARGETS_PER_BATCH) {
-                        let Some(answers) = queries.inverse_for_candidates(
+                        let answers = match queries.inverse_for_candidates(
                             target_batch,
                             &candidate_sets[target_start..target_start + target_batch.len()],
-                        )?
-                        else {
-                            return Ok(None);
+                        )? {
+                            Ok(answers) => answers,
+                            Err(stop) => return Ok(Err(stop)),
                         };
                         assert_eq!(target_batch.len(), answers.len());
                         for (batch_offset, (target, answer)) in
@@ -330,7 +347,8 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                                     Some(l) => format!("{}:{l}", site.file),
                                     None => site.file.clone(),
                                 };
-                                advisories.push(DIAGNOSTICS.diagnostic(
+                                // Content: the same source and cfg keep the site inactive.
+                                advisories.push(DIAGNOSTICS.classified(
                                     target,
                                     "inactive_cfg_site",
                                     format!(
@@ -339,6 +357,7 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                                         loc,
                                         site.cfg_predicate
                                     ),
+                                    None,
                                 ));
                             }
                             if let EdgeCompleteness::Incomplete { reasons } = &answer.completeness {
@@ -349,40 +368,54 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                                             Some(l) => format!("{}:{l}", site.file),
                                             None => site.file.clone(),
                                         };
-                                        pending.diagnostics.push(DIAGNOSTICS.diagnostic(
+                                        pending.diagnostics.push(DIAGNOSTICS.classified(
                                             target,
-                                            "inactive_cfg_target",
+                                            reason.label(),
                                             format!(
                                                 "target {} is inactive under the selected Rust cfg (#[cfg({})] at {}); usages under that configuration were not enumerated",
                                                 target.fq_name(),
                                                 site.cfg_predicate,
                                                 loc
                                             ),
+                                            reason.execution_cause(),
+                                        ));
+                                    } else if matches!(reason, brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeIncompleteReason::RustUnownedReverseCaller) {
+                                        pending.diagnostics.push(DIAGNOSTICS.classified(
+                                            target,
+                                            reason.label(),
+                                            format!("a Rust reverse candidate file for {} is compiled by no selected crate, so its references were not enumerated", target.fq_name()),
+                                            reason.execution_cause(),
                                         ));
                                     } else {
                                         has_other_reason = true;
                                     }
                                 }
-                                if has_other_reason {
-                                    let frontier = candidate_sets[target_index].completion();
-                                    let reason = if frontier != &brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete {
+                                let frontier = candidate_sets[target_index].completion();
+                                if has_other_reason || frontier != &brokk_bifrost_resolution::resolution::ResolutionCompletion::Complete {
+                                    let reason = if frontier != &brokk_bifrost_resolution::resolution::ResolutionCompletion::Complete {
                                         format!("selected reference enumeration is incomplete: {reasons:?}; frontier: {}",
                                             brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::public_completion_details(frontier, |_| target.fq_name().to_string()))
                                     } else {
                                         format!("selected reference enumeration is incomplete: {reasons:?}")
                                     };
-                                    pending.diagnostics.push(DIAGNOSTICS.diagnostic(
+                                    let execution_cause = reasons
+                                        .iter()
+                                        .filter_map(|reason| reason.execution_cause())
+                                        .min()
+                                        .unwrap_or(brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Provider);
+                                    pending.diagnostics.push(DIAGNOSTICS.classified(
                                         target,
                                         if reasons.contains(
                                             &brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeIncompleteReason::TimeBudgetExceeded,
                                         ) {
                                             "time_budget"
-                                        } else if frontier != &brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete {
+                                        } else if frontier != &brokk_bifrost_resolution::resolution::ResolutionCompletion::Complete {
                                             "native_reverse_frontier_incomplete"
                                         } else {
                                             "native_reference_inventory_incomplete"
                                         },
                                         reason,
+                                        Some(execution_cause),
                                     ));
                                 }
                             }
@@ -394,7 +427,7 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                                     cancellation,
                                 )
                             {
-                                return Ok(None);
+                                return Ok(Err(RustReverseStop::Cancelled));
                             }
                             if (target.is_class() || target.is_field())
                                 && let Some(implementations) = rust
@@ -458,7 +491,15 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                             && a.reason_kind == b.reason_kind
                             && a.reason == b.reason
                     });
-                    Ok(projected.map(|result| (result, advisories)))
+                    Ok(projected.map(|result| (result, advisories)).ok_or_else(|| {
+                        if cancellation.is_cancelled() {
+                            RustReverseStop::Cancelled
+                        } else {
+                            RustReverseStop::Unavailable(
+                                "Rust usage projection unavailable".to_string(),
+                            )
+                        }
+                    }))
                 })();
                 #[cfg(test)]
                 {
@@ -467,8 +508,27 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                 result
             },
         );
+        let outcome = match outcome {
+            RustSelectedReverseOutcome::Ready(Ok(value)) => {
+                RustSelectedReverseOutcome::Ready(value)
+            }
+            RustSelectedReverseOutcome::Ready(Err(RustReverseStop::Cancelled)) => {
+                RustSelectedReverseOutcome::Cancelled
+            }
+            RustSelectedReverseOutcome::Ready(Err(RustReverseStop::Unavailable(reason))) => {
+                RustSelectedReverseOutcome::Unavailable(reason)
+            }
+            RustSelectedReverseOutcome::Cancelled => RustSelectedReverseOutcome::Cancelled,
+            RustSelectedReverseOutcome::Unavailable(reason) => {
+                RustSelectedReverseOutcome::Unavailable(reason)
+            }
+            RustSelectedReverseOutcome::Stale(reason) => RustSelectedReverseOutcome::Stale(reason),
+            RustSelectedReverseOutcome::StoreError(reason) => {
+                RustSelectedReverseOutcome::StoreError(reason)
+            }
+        };
         let (kind, reason) = match outcome {
-            RustSelectedReverseOutcome::Ready(Some((result, advisories))) => {
+            RustSelectedReverseOutcome::Ready((result, advisories)) => {
                 return GraphUsageOutcome::resolved_with_advisories(
                     with_route_evidence_gaps(
                         result,
@@ -477,13 +537,6 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                     ),
                     advisories,
                 );
-            }
-            RustSelectedReverseOutcome::Ready(None) => {
-                assert!(
-                    cancellation.is_cancelled(),
-                    "stopped native usage is not publishable"
-                );
-                return DIAGNOSTICS.cancelled(primary);
             }
             RustSelectedReverseOutcome::Cancelled => return DIAGNOSTICS.cancelled(primary),
             RustSelectedReverseOutcome::Stale(reason) => ("stale_selected_source", reason),
@@ -648,7 +701,8 @@ impl NativeUsageProjection for RustUsageProjection<'_, '_> {
                     let target = &self.targets[site.target_index];
                     let rel = brokk_bifrost_analysis::path_utils::rel_path_string(file);
                     let loc = format!("{rel}:{}", site.hit.line);
-                    self.advisories.push(DIAGNOSTICS.diagnostic(
+                    // Content: the same source and cfg keep the site inactive.
+                    self.advisories.push(DIAGNOSTICS.classified(
                         target,
                         "inactive_cfg_site",
                         format!(
@@ -657,6 +711,7 @@ impl NativeUsageProjection for RustUsageProjection<'_, '_> {
                             loc,
                             condition
                         ),
+                        None,
                     ));
                 }
                 return Ok(NativeUsageAdmission::Excluded);
@@ -795,9 +850,9 @@ mod tests {
         "9e0ebc694953: the usages path enumerated every candidate set in prepare and again in find"
     )]
     fn the_usages_path_enumerates_each_targets_candidate_set_once() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::candidate_set_enumerations_for_test;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::candidate_set_enumerations_for_test;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::reset_candidate_set_enumerations_for_test;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::reset_candidate_set_enumerations_for_test;
         let fixture = InlineTestProject::with_language(Language::Rust)
             .file("Cargo.toml", "[package]\nname = \"usage\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
             .file("src/lib.rs", "pub mod api;\nuse crate::api::{first, second};\npub fn caller() { first(); second(); }\n")
@@ -852,49 +907,6 @@ mod tests {
             panic!("both calls must resolve: {unprepared:?}");
         };
         assert_eq!(unprepared.all_hits().len(), 2, "{unprepared:?}");
-    }
-
-    /// The prepared sets are valid only under the generation they were
-    /// enumerated in. A live overlay project, unlike the frozen snapshots
-    /// requests use, can move between the prepare and find operations.
-    #[test]
-    #[should_panic(expected = "the project moved between the prepare and find operations")]
-    fn a_find_under_a_moved_generation_does_not_use_the_prepared_sets() {
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname = \"usage\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            )
-            .file(
-                "src/lib.rs",
-                "pub fn target() {}\npub fn caller() { target(); }\n",
-            )
-            .build();
-        let overlay = std::sync::Arc::new(
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn()),
-        );
-        let rust = RustAnalyzer::new(fixture.project_dyn()).clone_with_project(overlay.clone());
-        let target = rust
-            .declarations(&fixture.file("src/lib.rs"))
-            .into_iter()
-            .find(|unit| unit.identifier() == "target")
-            .unwrap();
-        let admitted = HashSet::from_iter([fixture.file("src/lib.rs")]);
-        let prepared = RustNativeUsageStrategy
-            .prepare_usage_query(
-                &rust,
-                std::slice::from_ref(&target),
-                &HashSet::default(),
-                &CancellationToken::new(),
-            )
-            .expect("native Rust candidate inventory");
-        assert!(overlay.set(fixture.file("notes.txt").abs_path(), "moved\n".to_owned()));
-        prepared.find_graph_usages(
-            &rust,
-            std::slice::from_ref(&target),
-            &UsageScanScope::new(&admitted),
-            10,
-        );
     }
 
     #[test]

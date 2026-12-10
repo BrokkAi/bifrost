@@ -51,11 +51,8 @@ use crate::analyzer::php::diagnostics::PHP_GLOBAL_NAMESPACE_OWNER;
 
 use crate::analyzer::php::diagnostics::PhpOverlayMember;
 
-use crate::analyzer::php::diagnostics::PhpOverlayType;
-
 use crate::analyzer::php::diagnostics::php_overlay_member;
-
-use crate::analyzer::php::diagnostics::php_overlay_type;
+use crate::analyzer::php::diagnostics::{PhpOverlayType, php_overlay_type};
 
 use crate::analyzer::php::PHP_GLOBAL_NAMESPACE;
 
@@ -75,7 +72,9 @@ use brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedE
 
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol;
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
-use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
+use brokk_bifrost_analysis::analyzer::semantic_model::overlay::{
+    SemanticModelNamespace, SemanticModelOverlay, SemanticModelOverlayDisposition,
+};
 
 use brokk_bifrost_core::analyzer::usages::local_inference::SymbolResolution;
 
@@ -153,6 +152,91 @@ use brokk_bifrost_php::graph_support::{
 };
 use brokk_bifrost_php::source_facts::{PhpFileSourceFacts, PhpSourceFactProvider};
 
+#[cfg(feature = "test-support")]
+mod source_lookup_fault {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static FAULT: Mutex<Option<(PathBuf, String, bool, usize)>> = Mutex::new(None);
+    pub(super) static OVERLAY: Mutex<Option<(PathBuf, String, bool, usize)>> = Mutex::new(None);
+}
+
+/// Inject an incomplete source-name read while retaining real PHP resolution and model lookup.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn with_incomplete_source_lookup<T>(
+    root: &std::path::Path,
+    fqn: &str,
+    operational: bool,
+    run: impl FnOnce() -> T,
+) -> (T, usize) {
+    let _test_lock = source_lookup_fault::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *source_lookup_fault::FAULT.lock().unwrap() = None;
+        }
+    }
+    {
+        let mut fault = source_lookup_fault::FAULT.lock().unwrap();
+        assert!(
+            fault.is_none(),
+            "only one injected PHP source lookup is active"
+        );
+        *fault = Some((root.to_path_buf(), fqn.to_owned(), operational, 0));
+    }
+    let reset = Reset;
+    let value = run();
+    let hits = source_lookup_fault::FAULT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .3;
+    drop(reset);
+    (value, hits)
+}
+
+/// Exercise a real model lookup whose catalog returns a conflict or open disposition.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn with_overlay_lookup_disposition<T>(
+    root: &std::path::Path,
+    fqn: &str,
+    open: bool,
+    run: impl FnOnce() -> T,
+) -> (T, usize) {
+    let _test_lock = source_lookup_fault::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *source_lookup_fault::OVERLAY.lock().unwrap() = None;
+        }
+    }
+    {
+        let mut fault = source_lookup_fault::OVERLAY.lock().unwrap();
+        assert!(
+            fault.is_none(),
+            "only one injected PHP overlay result is active"
+        );
+        *fault = Some((root.to_path_buf(), fqn.to_owned(), open, 0));
+    }
+    let reset = Reset;
+    let value = run();
+    let hits = source_lookup_fault::OVERLAY
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .3;
+    drop(reset);
+    (value, hits)
+}
+
 pub(crate) struct PhpDefinitionProvider<'a> {
     php: &'a PhpAnalyzer,
     session: &'a ResolutionSession,
@@ -199,16 +283,14 @@ impl BoundedDefinitionLookup for PhpDefinitionProvider<'_> {
     }
 
     fn fqn_direct_children(&self, fqn: &str) -> Vec<CodeUnit> {
-        let mut children = Vec::new();
-        for owner in self.fqn(fqn) {
-            children.extend(
+        brokk_bifrost_analysis::analyzer::usages::get_definition::fqn_direct_children(
+            self.fqn(fqn),
+            |owner| {
                 self.session
-                    .query_limited_rows(|limit| self.php.direct_children_limited(&owner, limit)),
-            );
-        }
-        sort_units(&mut children);
-        children.dedup();
-        children
+                    .query_limited_rows(|limit| self.php.direct_children_limited(owner, limit))
+            },
+            || self.session.observe_cancellation(),
+        )
     }
 
     fn package_exists(&self, package: &str) -> bool {
@@ -234,6 +316,96 @@ impl BoundedDefinitionLookup for PhpDefinitionProvider<'_> {
 pub(crate) struct PhpTypeLookupResolution {
     pub(crate) fqn: String,
     pub(crate) target_kind: TypeLookupTargetKind,
+}
+
+pub(crate) fn resolve_php_attribute_type(
+    analyzer: &dyn IAnalyzer,
+    php: &PhpAnalyzer,
+    source: &str,
+    attribute: Node<'_>,
+) -> brokk_bifrost_analysis::analyzer::i_analyzer::AttributeTypeResolution {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::{
+        AttributeTypeResolution as Answer, AttributeTypeStatus as Status,
+    };
+    if attribute.kind() != "attribute" || attribute.has_error() {
+        return Answer::gap(Status::Unsupported, "attribute syntax was recovered");
+    }
+    let Some(name) = attribute
+        .named_child(0)
+        .filter(|node| matches!(node.kind(), "name" | "qualified_name" | "relative_name"))
+    else {
+        return Answer::gap(Status::Unsupported, "attribute has no class name");
+    };
+    let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+    let support = PhpDefinitionProvider::new(php, &session);
+    let mut root = attribute;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let Some(ctx) =
+        php_file_context_from_tree_at(root, source, name.start_byte(), || session.scope_step())
+    else {
+        return Answer::gap(
+            Status::Incomplete,
+            "PHP attribute lookup context is unavailable",
+        );
+    };
+    let Some(fqn) = resolve_php_type_node(name, source, &ctx, || session.scope_step()) else {
+        return Answer::gap(
+            Status::Incomplete,
+            "PHP attribute name could not be resolved",
+        );
+    };
+    let overlay = analyzer.semantic_model_overlay_read().published();
+    let outcome = php_attribute_fqn_outcome(&support, overlay.as_deref(), Some(fqn.clone()), &fqn);
+    if session.is_stopped() {
+        return Answer::gap(Status::Incomplete, "PHP attribute lookup was interrupted");
+    }
+    match outcome.status {
+        DefinitionLookupStatus::Resolved => match outcome.definitions.as_slice() {
+            [unit] if unit.is_class() => Answer {
+                status: Status::Resolved,
+                fq_name: Some(unit.fq_name()),
+                source_declaration: Some(unit.clone()),
+                reason: None,
+            },
+            _ => Answer::gap(
+                Status::Incomplete,
+                "PHP attribute does not identify one class",
+            ),
+        },
+        DefinitionLookupStatus::Ambiguous => Answer::gap(
+            Status::Ambiguous,
+            "PHP attribute names multiple declarations",
+        ),
+        DefinitionLookupStatus::UnresolvableImportBoundary => {
+            if let Some(overlay) = overlay.as_deref()
+                && let PhpOverlayType::Indexed(id) = php_overlay_type(Some(overlay), &fqn)
+            {
+                let records = overlay.symbols_with_id_for(&id, "php").records;
+                if let [symbol] = records.as_slice()
+                    && symbol.kind == SemanticModelSymbolKind::Class
+                    && symbol.owner_id.is_none()
+                    && !symbol.provenance.ambiguous
+                {
+                    return Answer {
+                        status: Status::Resolved,
+                        fq_name: Some(symbol.qualified_name.clone()),
+                        source_declaration: None,
+                        reason: None,
+                    };
+                }
+            }
+            Answer::gap(
+                Status::Incomplete,
+                "PHP attribute has no proven class declaration",
+            )
+        }
+        _ => Answer::gap(
+            Status::Incomplete,
+            "PHP attribute has no proven class declaration",
+        ),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -373,7 +545,7 @@ fn php_expression_type_fqn(
             php, analyzer, support, node, source, enclosing, bindings, ctx, session,
         ),
         "function_call_expression" | "scoped_call_expression" => {
-            php_assignment_receiver_fqn(php, support, node, source, enclosing, ctx)
+            php_assignment_receiver_fqn(php, support, node, source, enclosing, ctx, session)
         }
         "scoped_property_access_expression" => {
             let (scope, name) = php_static_member_parts(node)?;
@@ -444,6 +616,7 @@ impl PhpCallEvidence {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_php(
     analyzer: &dyn IAnalyzer,
     support: &dyn BoundedDefinitionLookup,
@@ -452,6 +625,7 @@ pub(crate) fn resolve_php(
     tree: Option<&Tree>,
     site: &ResolvedReferenceSite,
     exact_token_focus: bool,
+    lookup_view: DefinitionLookupView,
 ) -> PhpDefinitionResolution {
     let mut call_evidence = PhpCallEvidence::default();
     let outcome = resolve_php_with_session(
@@ -464,6 +638,7 @@ pub(crate) fn resolve_php(
         None,
         Some(&mut call_evidence),
         exact_token_focus,
+        lookup_view,
     );
     PhpDefinitionResolution {
         outcome,
@@ -499,6 +674,7 @@ pub(crate) fn resolve_php_bounded(
         Some(&session),
         None,
         false,
+        DefinitionLookupView::Ordinary,
     );
     session.finish(outcome)
 }
@@ -514,6 +690,7 @@ fn resolve_php_with_session(
     session: Option<&ResolutionSession>,
     call_evidence: Option<&mut PhpCallEvidence>,
     exact_token_focus: bool,
+    lookup_view: DefinitionLookupView,
 ) -> DefinitionLookupOutcome {
     let Some(php) = resolve_analyzer::<PhpAnalyzer>(analyzer) else {
         return no_definition("php_analyzer_unavailable", "PHP analyzer is unavailable");
@@ -521,8 +698,15 @@ fn resolve_php_with_session(
     // The activated packs, read once for this reference. A workspace with no
     // active pack holds `None` here, which is what keeps every PHP boundary
     // outcome below byte-identical to the #2030 behavior.
-    let overlay = analyzer.semantic_model_overlay_read().published();
-    let overlay = overlay.as_deref();
+    let overlay_storage = std::cell::OnceCell::new();
+    let overlay = || {
+        overlay_storage
+            .get_or_init(|| analyzer.semantic_model_overlay_read().published())
+            .as_deref()
+    };
+    if lookup_view == DefinitionLookupView::Ordinary {
+        overlay();
+    }
     let Some(tree) = tree else {
         return no_definition("php_parse_failed", "PHP source could not be parsed");
     };
@@ -640,26 +824,69 @@ fn resolve_php_with_session(
             } else {
                 resolve_php_type(&raw, &ctx)
             };
-            let outcome = php_fqn_outcome(support, overlay, owner.clone(), &raw);
+            let attribute = type_node.parent().is_some_and(|parent| {
+                parent.kind() == "attribute" && parent.named_child(0) == Some(type_node)
+            });
+            if lookup_view == DefinitionLookupView::Ordinary {
+                let outcome = if attribute {
+                    php_attribute_fqn_outcome(support, overlay(), owner.clone(), &raw)
+                } else {
+                    php_fqn_outcome(support, overlay(), owner.clone(), &raw)
+                };
+                // `new Owner(...)` of a class only a pack publishes calls the
+                // constructor that pack declares. A relative scope (`new static`)
+                // names the class only at run time.
+                if outcome.status == DefinitionLookupStatus::UnresolvableImportBoundary
+                    && !relative_class_keyword
+                    && type_node.kind() != "relative_scope"
+                    && let Some(call_evidence) = call_evidence
+                    && let Some(owner) = owner.as_deref()
+                    && let Some(proof) = php_object_creation_arity(type_node).and_then(|arity| {
+                        php_overlay_constructor_call_proof(overlay(), owner, arity)
+                    })
+                {
+                    call_evidence.record_external_member(owner, PHP_CONSTRUCTOR);
+                    let canonical = proof.canonical_callee().to_owned();
+                    call_evidence.exact_external_call = Some(proof);
+                    return external_member_boundary_outcome(
+                        canonical.clone(),
+                        format!("`{canonical}` is declared by an activated PHP semantic pack"),
+                        None,
+                    );
+                }
+                return outcome;
+            }
+            let outcome = php_occurrence_fqn_outcome(
+                analyzer,
+                file,
+                support,
+                overlay,
+                owner.clone(),
+                &raw,
+                attribute,
+            );
             // `new Owner(...)` of a class only a pack publishes calls the
             // constructor that pack declares. A relative scope (`new static`)
             // names the class only at run time.
-            if outcome.status == DefinitionLookupStatus::UnresolvableImportBoundary
+            if (outcome.status == DefinitionLookupStatus::UnresolvableImportBoundary
+                || !outcome.modeled_definitions.is_empty())
                 && !relative_class_keyword
                 && type_node.kind() != "relative_scope"
                 && let Some(call_evidence) = call_evidence
                 && let Some(owner) = owner.as_deref()
                 && let Some(proof) = php_object_creation_arity(type_node)
-                    .and_then(|arity| php_overlay_constructor_call_proof(overlay, owner, arity))
+                    .and_then(|arity| php_overlay_constructor_call_proof(overlay(), owner, arity))
             {
                 call_evidence.record_external_member(owner, PHP_CONSTRUCTOR);
                 let canonical = proof.canonical_callee().to_owned();
                 call_evidence.exact_external_call = Some(proof);
-                return external_member_boundary_outcome(
-                    canonical.clone(),
-                    format!("`{canonical}` is declared by an activated PHP semantic pack"),
-                    None,
-                );
+                if outcome.modeled_definitions.is_empty() {
+                    return external_member_boundary_outcome(
+                        canonical.clone(),
+                        format!("`{canonical}` is declared by an activated PHP semantic pack"),
+                        None,
+                    );
+                }
             }
             outcome
         }
@@ -670,7 +897,7 @@ fn resolve_php_with_session(
             } else {
                 resolve_php_function(&raw, &ctx)
             };
-            php_callable_outcome(support, overlay, candidates, &raw, call_evidence)
+            php_callable_outcome(support, overlay(), candidates, &raw, call_evidence)
         }
         Some(PhpReferenceNode::Constant(name_node)) => {
             let raw = php_qualified_candidate_text_with_session(name_node, source, session);
@@ -679,7 +906,7 @@ fn resolve_php_with_session(
             } else {
                 resolve_php_constant(&raw, &ctx)
             };
-            php_callable_outcome(support, overlay, candidates, &raw, None)
+            php_callable_outcome(support, overlay(), candidates, &raw, None)
         }
         Some(PhpReferenceNode::StaticMember { scope, name, kind }) => {
             let member = php_node_text(name, source).trim_start_matches('$');
@@ -706,7 +933,7 @@ fn resolve_php_with_session(
                 php,
                 support,
                 PhpMemberResolution {
-                    overlay,
+                    overlay: overlay(),
                     owners: PhpReceiverOwners::nominal(owner.into_iter().collect()),
                     member,
                     access,
@@ -743,7 +970,7 @@ fn resolve_php_with_session(
                 php,
                 support,
                 PhpMemberResolution {
-                    overlay,
+                    overlay: overlay(),
                     owners,
                     member,
                     access: PhpMemberAccess::Instance,
@@ -985,6 +1212,15 @@ fn php_reference_node<'tree>(
         return None;
     }
     let node = php_qualified_reference_node(node, session)?;
+    let node = node
+        .parent()
+        .filter(|parent| {
+            parent.kind() == "relative_name"
+                && parent.parent().is_some_and(|attribute| {
+                    attribute.kind() == "attribute" && attribute.named_child(0) == Some(*parent)
+                })
+        })
+        .unwrap_or(node);
     if let Some(access) = php_static_property_access_for_name(node, session) {
         let (scope, name) = php_static_member_parts(access)?;
         return Some(PhpReferenceNode::StaticMember {
@@ -1026,13 +1262,16 @@ fn php_reference_node<'tree>(
                 kind: php_member_kind(node),
             })
         }
-        "name" | "qualified_name" | "relative_scope" => {
+        "name" | "qualified_name" | "relative_name" | "relative_scope" => {
             let parent = node.parent()?;
             match parent.kind() {
                 "object_creation_expression"
                 | "named_type"
                 | "base_clause"
                 | "class_interface_clause" => Some(PhpReferenceNode::Type(node)),
+                "attribute" if parent.named_child(0) == Some(node) => {
+                    Some(PhpReferenceNode::Type(node))
+                }
                 "function_call_expression"
                     if parent.child_by_field_name("function") == Some(node) =>
                 {
@@ -1169,7 +1408,7 @@ fn php_namespace_prefix_segment_owner<'tree>(node: Node<'tree>) -> Option<Node<'
     };
     namespace_name
         .parent()
-        .filter(|parent| parent.kind() == "qualified_name")
+        .filter(|parent| matches!(parent.kind(), "qualified_name" | "relative_name"))
 }
 
 fn php_qualified_reference_node<'tree>(
@@ -1217,6 +1456,37 @@ fn php_fqn_outcome(
     php_unindexed_fqn_outcome(support, &fqn, raw)
 }
 
+fn php_attribute_fqn_outcome(
+    support: &dyn BoundedDefinitionLookup,
+    overlay: Option<&SemanticModelOverlay>,
+    fqn: Option<String>,
+    raw: &str,
+) -> DefinitionLookupOutcome {
+    let Some(fqn) = fqn else {
+        return no_definition(
+            "no_indexed_definition",
+            format!("`{raw}` did not resolve to a PHP definition name"),
+        );
+    };
+    let candidates = php_fqn_candidates(support, &fqn)
+        .into_iter()
+        .filter(CodeUnit::is_class)
+        .collect::<Vec<_>>();
+    if candidates.len() > 1 {
+        let outcome =
+            ambiguous_candidates_outcome(candidates, "PHP attribute names multiple classes");
+        trace::record_selected_units(&outcome);
+        return outcome;
+    }
+    if !candidates.is_empty() {
+        return candidates_outcome(candidates);
+    }
+    if let Some(outcome) = php_overlay_type_boundary(overlay, &fqn) {
+        return outcome;
+    }
+    php_unindexed_fqn_outcome(support, &fqn, raw)
+}
+
 /// The boundary outcome an activated pack's *type* declaration supports, or
 /// `None` when no pack publishes the name.
 ///
@@ -1239,6 +1509,139 @@ fn php_overlay_type_boundary(
         format!("`{fqn}` is declared by an activated PHP semantic pack"),
         UnindexedClaim::resolved_external(fqn, ClaimSubjectRole::Type),
     ))
+}
+
+fn php_occurrence_fqn_outcome<'a>(
+    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] analyzer: &dyn IAnalyzer,
+    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] file: &ProjectFile,
+    support: &dyn BoundedDefinitionLookup,
+    overlay: impl Fn() -> Option<&'a SemanticModelOverlay>,
+    fqn: Option<String>,
+    raw: &str,
+    attribute: bool,
+) -> DefinitionLookupOutcome {
+    let Some(fqn) = fqn else {
+        return no_definition(
+            "no_indexed_definition",
+            format!("`{raw}` did not resolve to a PHP definition name"),
+        );
+    };
+    let candidates: Vec<_> = php_fqn_candidates(support, &fqn)
+        .into_iter()
+        .filter(|unit| unit.kind() == brokk_bifrost_core::analyzer::model::CodeUnitType::Class)
+        .collect();
+    #[cfg(feature = "test-support")]
+    {
+        let mut fault = source_lookup_fault::FAULT.lock().unwrap();
+        if let Some((root, name, operational, hits)) = fault.as_mut()
+            && root.as_path() == file.root()
+            && name == &fqn
+        {
+            *hits += 1;
+            use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+            analyzer.record_query_incomplete(if *operational {
+                QueryReadIncomplete::SemanticModelsPending
+            } else {
+                QueryReadIncomplete::SemanticEvidenceGap(
+                    "injected incomplete PHP source competitor".into(),
+                )
+            });
+        }
+    }
+    if !candidates.is_empty() {
+        return candidates_outcome(candidates);
+    }
+    // A type this workspace does not declare may still be one an activated
+    // pack publishes: `\PDO`, `\Redis`, `IntlDateFormatter`. Ask the packs
+    // before falling back to the undifferentiated boundary.
+    if let Some(outcome) = php_occurrence_overlay_type_boundary(file, overlay(), &fqn, attribute) {
+        return outcome;
+    }
+    php_unindexed_fqn_outcome(support, &fqn, raw)
+}
+
+/// The boundary outcome an activated pack's *type* declaration supports, or
+/// `None` when no pack publishes the name.
+///
+/// A pack that publishes a type is a complete answer for a type reference: the
+/// declaration exists and the trace can name it. There is no absence verdict
+/// here, because no PHP pack claims to publish every type PHP has.
+fn php_occurrence_overlay_type_boundary(
+    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] file: &ProjectFile,
+    overlay: Option<&SemanticModelOverlay>,
+    fqn: &str,
+    attribute: bool,
+) -> Option<DefinitionLookupOutcome> {
+    let overlay = overlay?;
+    let mut matched =
+        overlay.symbols_named_in_family(fqn, "php", SemanticModelNamespace::TypeOrModule);
+    matched.records.retain(|symbol| {
+        symbol.qualified_name == fqn
+            && (!attribute || symbol.kind == SemanticModelSymbolKind::Class)
+            && matches!(
+                symbol.kind,
+                SemanticModelSymbolKind::Class
+                    | SemanticModelSymbolKind::Interface
+                    | SemanticModelSymbolKind::Trait
+                    | SemanticModelSymbolKind::Enum
+            )
+    });
+    let matched = matched.for_language("php");
+    #[cfg(feature = "test-support")]
+    let mut matched = matched;
+    #[cfg(feature = "test-support")]
+    {
+        let mut fault = source_lookup_fault::OVERLAY.lock().unwrap();
+        if let Some((root, name, open, hits)) = fault.as_mut()
+            && root.as_path() == file.root()
+            && name == fqn
+        {
+            *hits += 1;
+            matched.disposition = if *open {
+                SemanticModelOverlayDisposition::Open(
+                    brokk_bifrost_analysis::analyzer::semantic_model::runtime::FamilyOpen::content(
+                        "injected open PHP model",
+                        &["php"],
+                    ),
+                )
+            } else {
+                SemanticModelOverlayDisposition::Conflict
+            };
+        }
+    }
+    let status = match matched.disposition {
+        SemanticModelOverlayDisposition::Empty => return None,
+        SemanticModelOverlayDisposition::Conflict => DefinitionLookupStatus::Ambiguous,
+        SemanticModelOverlayDisposition::Open(_) => DefinitionLookupStatus::Incomplete,
+        SemanticModelOverlayDisposition::Unique => {
+            let [symbol] = matched.records.as_slice() else {
+                return None;
+            };
+            if symbol.language != "php"
+                || symbol.qualified_name != fqn
+                || !symbol.kind.is_type_declaration()
+                || symbol.kind == SemanticModelSymbolKind::Module
+                || symbol.provenance.ambiguous
+            {
+                return None;
+            }
+            let mut outcome = boundary_unchecked(
+                format!("`{fqn}` is declared by an activated PHP semantic pack"),
+                UnindexedClaim::resolved_external(fqn, ClaimSubjectRole::Type),
+            );
+            outcome.status = DefinitionLookupStatus::Resolved;
+            outcome.diagnostics.clear();
+            outcome.modeled_definitions.push(Arc::clone(symbol));
+            trace::record_selected_modeled(&outcome);
+            return Some(outcome);
+        }
+    };
+    let message = format!("`{fqn}` has an undecided PHP model declaration");
+    Some(if status == DefinitionLookupStatus::Ambiguous {
+        ambiguous_without_candidates(message)
+    } else {
+        diagnostic_outcome(status, "php_modeled_type_undecided", message)
+    })
 }
 
 /// The boundary outcome an activated pack supports for one member of one
@@ -1464,8 +1867,15 @@ fn php_overlay_own_member(
         return None;
     };
     let owners = overlay.symbols_with_id_in_family(symbol.owner_id.as_deref()?, "php");
-    matches!(owners.records.as_slice(), [declaring] if declaring.qualified_name == owner)
-        .then(|| symbol.clone())
+    matches!(owners.records.as_slice(), [declaring] if
+        declaring.qualified_name == owner
+            || (owner != PHP_GLOBAL_NAMESPACE_OWNER
+                && brokk_bifrost_core::analyzer::model::declaration_name_folds_ascii_case(
+                    "php",
+                    brokk_bifrost_core::analyzer::model::DeclarationNameKind::Type,
+                )
+                && declaring.qualified_name.eq_ignore_ascii_case(owner)))
+    .then(|| symbol.clone())
 }
 
 /// The exact call proof for `new owner(...)` when an activated pack declares
@@ -2137,7 +2547,7 @@ fn php_canonical_source_bounded(
     php: &PhpAnalyzer,
     file: &ProjectFile,
     session: &ResolutionSession,
-) -> Option<Arc<PhpFileSourceFacts>> {
+) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<PhpFileSourceFacts>>> {
     if !session.summary_step() {
         return None;
     }
@@ -2401,6 +2811,13 @@ fn php_expression_type_fqn_bounded(
                     )?);
                 }
                 "scoped_call_expression" => {
+                    // `X::m(...)` evaluates to a Closure, not m's result; a
+                    // recovered parse has no reliable call shape.
+                    if expression.has_error()
+                        || crate::analyzer::php::semantic::is_first_class_callable(expression)
+                    {
+                        return None;
+                    }
                     let (scope, name) = php_static_member_parts(expression)?;
                     let owner = php_static_scope_fqn(
                         php,
@@ -2412,12 +2829,26 @@ fn php_expression_type_fqn_bounded(
                         Some(session),
                     )?;
                     let member = php_literal_member_name(name, source, session)?;
-                    values.push(php_declared_callable_return_type_fqn(
+                    let declared = php_declared_callable_return_type_fqn(
                         php,
                         support,
                         &format!("{owner}.{member}"),
                         Some(session),
-                    )?);
+                    );
+                    let modeled = || {
+                        if !matches!(
+                            scope.kind(),
+                            "name" | "qualified_name" | "fully_qualified_name" | "relative_name"
+                        ) {
+                            return None;
+                        }
+                        PhpAnalyzerFacts::new(php).modeled_static_factory_return(
+                            &owner,
+                            member,
+                            Some(session),
+                        )
+                    };
+                    values.push(declared.or_else(modeled)?);
                 }
                 "scoped_property_access_expression" => {
                     let (scope, name) = php_static_member_parts(expression)?;
@@ -2819,7 +3250,7 @@ fn php_instance_receiver_fqn(
             )
         }
         "function_call_expression" | "scoped_call_expression" => {
-            php_assignment_receiver_fqn(php, support, object, source, enclosing, ctx)
+            php_assignment_receiver_fqn(php, support, object, source, enclosing, ctx, session)
         }
         "scoped_property_access_expression" => php_expression_type_fqn(
             php, analyzer, support, object, source, enclosing, bindings, ctx, session,
@@ -3400,6 +3831,7 @@ fn php_assignment_receiver_fqn(
     source: &str,
     enclosing: &PhpEnclosingType,
     ctx: &FileContext,
+    session: Option<&ResolutionSession>,
 ) -> Option<String> {
     match right.kind() {
         "object_creation_expression" => php_object_creation_type_with_session(right, None)
@@ -3418,6 +3850,11 @@ fn php_assignment_receiver_fqn(
             )
         }
         "scoped_call_expression" => {
+            // `X::m(...)` evaluates to a Closure, not m's result; a recovered
+            // parse has no reliable call shape.
+            if right.has_error() || crate::analyzer::php::semantic::is_first_class_callable(right) {
+                return None;
+            }
             let (scope, name) = php_static_member_parts(right)?;
             let owner = php_static_scope_fqn(php, support, scope, source, ctx, enclosing, None)?;
             let method = php_node_text(name, source);
@@ -3425,6 +3862,16 @@ fn php_assignment_receiver_fqn(
                 return None;
             }
             php_declared_callable_return_type_fqn(php, support, &format!("{owner}.{method}"), None)
+                .or_else(|| {
+                    if !matches!(
+                        scope.kind(),
+                        "name" | "qualified_name" | "fully_qualified_name" | "relative_name"
+                    ) {
+                        return None;
+                    }
+                    PhpAnalyzerFacts::new(php)
+                        .modeled_static_factory_return(&owner, method, session)
+                })
         }
         _ => None,
     }
@@ -3671,6 +4118,7 @@ pub(crate) fn resolve_definition_dispatch<'a>(
             tree.as_ref(),
             site,
             context.exact_token_focus,
+            context.lookup_view,
         );
         evidence.external_callee_identity = resolution.external_callee_identity;
         let mut outcome = resolution.outcome;
@@ -3760,6 +4208,7 @@ mod tests {
             Some(&tree),
             &php_site(source, file, needle, text),
             false,
+            DefinitionLookupView::Ordinary,
         )
     }
 
@@ -4308,6 +4757,32 @@ class Service {
             ReceiverAnalysisBudget::default(),
             Some(&cancellation),
         );
+        assert!(matches!(outcome, BoundedResolution::Cancelled { .. }));
+    }
+
+    #[test]
+    #[hardwon("#20285: PHP fqn_direct_children ignored cancellation")]
+    fn fqn_direct_children_stops_on_cancellation() {
+        let source = "<?php namespace Demo; class ParentType { public function child(): void {} }";
+        let fixture = AnalyzerFixture::new_for_language(Language::Php, &[("Parent.php", source)]);
+        let php =
+            resolve_analyzer::<PhpAnalyzer>(fixture.analyzer.analyzer()).expect("PHP analyzer");
+
+        let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        let support = PhpDefinitionProvider::new(php, &session);
+        let expected = support.fqn_direct_children("Demo.ParentType");
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].identifier(), "child");
+
+        let cancellation = CancellationToken::cancel_after_checks_for_test(11);
+        let session =
+            ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&cancellation));
+        let support = PhpDefinitionProvider::new(php, &session);
+        let children = support.fqn_direct_children("Demo.ParentType");
+        let outcome = session.finish(children.clone());
+
+        assert!(cancellation.cancel_after_checks_tripped_for_test());
+        assert!(children.is_empty());
         assert!(matches!(outcome, BoundedResolution::Cancelled { .. }));
     }
 }

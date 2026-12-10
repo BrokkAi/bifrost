@@ -57,23 +57,31 @@ pub(super) fn macro_invocation_prefix_len(
     source_start: usize,
     input: &TokenCursor<'_>,
 ) -> Option<usize> {
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
+    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, try_walk_tree_preorder};
+    let mut result = None;
+    if try_walk_tree_preorder(root, true, |node| -> Result<WalkControl, ()> {
         if node.kind() == "macro_invocation" && node.start_byte() == expected_start {
-            let macro_path = node.child_by_field_name("macro")?;
+            let macro_path = node.child_by_field_name("macro").ok_or(())?;
             if macro_path.start_byte() == expected_start && !macro_path.has_error() {
                 let mut cursor = node.walk();
                 let parsed_group = node
                     .children(&mut cursor)
-                    .find(|child| child.kind() == "token_tree")?;
-                let group_start =
-                    source_start.checked_add(parsed_group.start_byte().checked_sub(prefix_len)?)?;
+                    .find(|child| child.kind() == "token_tree")
+                    .ok_or(())?;
+                let group_start = source_start
+                    .checked_add(
+                        parsed_group
+                            .start_byte()
+                            .checked_sub(prefix_len)
+                            .ok_or(())?,
+                    )
+                    .ok_or(())?;
                 if let Some(group) = input.tokens.iter().skip(input.index).find(|token| {
                     token.kind() == "token_tree"
                         && token.start_byte() == group_start
                         && token.has_balanced_delimiters()
                 }) {
-                    let group_len = group.end_byte().checked_sub(source_start)?;
+                    let group_len = group.end_byte().checked_sub(source_start).ok_or(())?;
                     let mut expression = node;
                     let mut parent = node.parent();
                     while let Some(ancestor) = parent {
@@ -84,39 +92,46 @@ pub(super) fn macro_invocation_prefix_len(
                         parent = ancestor.parent();
                     }
                     if expression.kind() == "expression_statement" {
-                        expression = expression.named_child(0)?;
+                        expression = expression.named_child(0).ok_or(())?;
                     }
                     if expression.start_byte() == expected_start
                         && expression.kind() != "macro_invocation"
                         && !has_errors_outside_macro_invocation(expression, expected_start)
                     {
-                        return Some(
-                            (expression.end_byte().checked_sub(prefix_len)?).max(group_len),
+                        result = Some(
+                            (expression.end_byte().checked_sub(prefix_len).ok_or(())?)
+                                .max(group_len),
                         );
+                        return Ok(WalkControl::Break);
                     }
-                    return Some(group_len);
+                    result = Some(group_len);
+                    return Ok(WalkControl::Break);
                 }
             }
         }
-        let mut cursor = node.walk();
-        pending.extend(node.children(&mut cursor));
+        Ok(WalkControl::Continue)
+    })
+    .is_err()
+    {
+        return None;
     }
-    None
+    result
 }
 
 fn has_errors_outside_macro_invocation(expression: Node<'_>, macro_start: usize) -> bool {
-    let mut pending = vec![expression];
-    while let Some(node) = pending.pop() {
+    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, walk_tree_preorder};
+    let mut found = false;
+    walk_tree_preorder(expression, true, |node| {
         if node.kind() == "macro_invocation" && node.start_byte() == macro_start {
-            continue;
+            return WalkControl::SkipChildren;
         }
         if node.is_error() || node.is_missing() {
-            return true;
+            found = true;
+            return WalkControl::Break;
         }
-        let mut cursor = node.walk();
-        pending.extend(node.children(&mut cursor));
-    }
-    false
+        WalkControl::Continue
+    });
+    found
 }
 
 struct MatchMachine<'facts, 'tree> {

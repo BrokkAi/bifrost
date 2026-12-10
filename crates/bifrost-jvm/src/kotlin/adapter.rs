@@ -74,9 +74,3 @@ fn kotlin_is_labeled_jump(node: Node<'_>) -> bool {
         .into_iter()
         .any(|child| child.kind() == "label")
 }
-
-/// The receiver spelled before the final `.` of a Kotlin call reference.
-pub fn kotlin_extract_call_receiver(reference: &str) -> Option<String> {
-    brokk_bifrost_core::analyzer::common::extract_call_reference_parts(reference, &["."])
-        .map(|(receiver, _)| receiver.to_string())
-}

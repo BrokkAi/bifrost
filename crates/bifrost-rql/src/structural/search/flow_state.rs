@@ -13,11 +13,11 @@
 //! the honest source, and it is what [`FlowStateCompleteness`] reports (#1480).
 
 #[cfg(test)]
-use super::super::flow_state::flow_state_for_file_with_snapshot;
+use super::super::flow_state::flow_state_for_file_with_semantic_model_input;
 use super::super::flow_state::{
-    FLOW_STATE_AXES, FileFlowState, FlowRelationRow, FlowStateAxis, FlowStateCompleteness,
-    FlowStateDerivation, FlowStateIncompleteReason, FlowStateRequest, NonreturnDiscoveryCache,
-    ProcedureArtifactMismatch, ProcedureArtifactOutcome, StateEventRow,
+    FLOW_STATE_AXES, FileFlowState, FlowRelationRow, FlowStateAxis, FlowStateAxisSet,
+    FlowStateCompleteness, FlowStateDerivation, FlowStateIncompleteReason, FlowStateRequest,
+    NonreturnDiscoveryCache, ProcedureArtifactMismatch, ProcedureArtifactOutcome, StateEventRow,
     flow_state_for_materialized_artifact_with_provider,
     flow_state_for_materialized_procedure_with_provider, flow_state_for_selected_property,
     outcome_for_procedure_artifact,
@@ -37,13 +37,14 @@ use crate::analyzer::semantic::{
     SemanticBudget, SemanticBudgetExceeded, SemanticCapability, SemanticOutcome,
     WorkspaceIcfgProvider,
 };
-use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
 use crate::analyzer::{IAnalyzer, Language, ProjectFile, WorkspaceAnalyzer};
 use crate::cancellation::CancellationToken;
 use crate::hash::HashMap;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_analysis::analyzer::workspace_authority::{CaptureScopedMemo, memo_attribution};
 use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
-use brokk_bifrost_flow::flow_state::{FlowStateOperation, FlowStateRequestMemos};
+use brokk_bifrost_flow_lib::flow_state::FlowStateOperation;
+use brokk_bifrost_flow_lib::flow_state::FlowStateRequestMemos;
 use brokk_bifrost_rql::{FlowRelationFilter, StateEventFilter};
 use std::sync::Arc;
 
@@ -54,8 +55,14 @@ const FLOW_RELATION_ID_DOMAIN: &[u8] = b"bifrost.code_query.flow_relation.v1";
 /// Per-request value memo of derived flow state. Every invocation reports its
 /// own completeness evidence; policy normalization deduplicates diagnostics.
 pub(super) struct FlowStateTraversalCache<'a> {
+    #[cfg(test)]
+    pub(super) requested_axes: Vec<FlowStateAxisSet>,
+    #[cfg(test)]
+    pub(super) derived_axes: Vec<FlowStateAxisSet>,
+    #[cfg(test)]
+    pub(super) force_full_for_test: bool,
     /// One immutable activation snapshot for every file this request derives.
-    active_semantic_model_snapshot: CaptureScopedMemo<Option<Arc<ActiveSemanticModelSnapshot>>>,
+    semantic_model_input: CaptureScopedMemo<SemanticModelInput>,
     /// The same snapshot identity carried into every memo key. `None` remains
     /// distinct from the hash of an activated but empty model set.
     active_model_set_hash: CaptureScopedMemo<Option<Arc<str>>>,
@@ -224,10 +231,47 @@ fn state_is_cross_owner_content(state: &FileFlowState) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FlowStateCacheScope {
     File,
+    /// The axes are the set the derivation computes
+    /// ([`FlowStateAxisSet::derived_for`]), so a state derived without
+    /// property reaching is never served to a request that needs it.
     Procedure(
         ProcedureId,
         crate::analyzer::semantic::ProcedureInterpretation,
+        FlowStateAxisSet,
     ),
+}
+
+impl FlowStateCacheScope {
+    fn procedure(procedure: &ProcedureHandle, requested: FlowStateAxisSet) -> Self {
+        Self::Procedure(
+            procedure.id(),
+            procedure.interpretation(),
+            requested.derived_for(),
+        )
+    }
+
+    /// The axes a derivation filed under this scope answers.
+    fn axes(self) -> FlowStateAxisSet {
+        match self {
+            Self::File => FlowStateAxisSet::ALL,
+            Self::Procedure(_, _, axes) => axes,
+        }
+    }
+
+    /// The scope of the complete derivation of the same procedure, whose
+    /// shared content also answers this scope's narrower request.
+    fn complete_superset(self) -> Option<Self> {
+        match self {
+            Self::Procedure(procedure, interpretation, axes) if axes != FlowStateAxisSet::ALL => {
+                Some(Self::Procedure(
+                    procedure,
+                    interpretation,
+                    FlowStateAxisSet::ALL,
+                ))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The parts of a semantic outcome that shape flow-state completeness.
@@ -344,9 +388,10 @@ impl Drop for SeedOperationLease<'_> {
     }
 }
 
+#[cfg(test)]
 impl Default for FlowStateTraversalCache<'_> {
     fn default() -> Self {
-        Self::new(None)
+        Self::new(SemanticModelInput::ModelFree)
     }
 }
 
@@ -376,19 +421,23 @@ fn record_flow_artifact_read(
 impl<'a> FlowStateTraversalCache<'a> {
     /// Start one request cache from the activation snapshot its other semantic
     /// row families use.
-    pub(super) fn new(
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
-    ) -> Self {
-        let active_model_set_hash = active_semantic_model_snapshot
-            .as_ref()
+    pub(super) fn new(semantic_model_input: SemanticModelInput) -> Self {
+        let active_model_set_hash = semantic_model_input
+            .snapshot()
             .map(|snapshot| Arc::<str>::from(snapshot.active_models().active_model_set_hash()));
         Self {
-            active_semantic_model_snapshot: CaptureScopedMemo::new(active_semantic_model_snapshot),
+            semantic_model_input: CaptureScopedMemo::new(semantic_model_input),
             active_model_set_hash: CaptureScopedMemo::new(active_model_set_hash),
             files: CaptureScopedMemo::default(),
             nonreturn_provider: None,
             nonreturn_discovery_cache: NonreturnDiscoveryCache::default(),
             reuse: ReuseVerdict::Content,
+            #[cfg(test)]
+            requested_axes: Vec::new(),
+            #[cfg(test)]
+            derived_axes: Vec::new(),
+            #[cfg(test)]
+            force_full_for_test: false,
         }
     }
 
@@ -449,11 +498,11 @@ impl<'a> FlowStateTraversalCache<'a> {
         {
             return cached;
         }
-        let derived = Arc::new(flow_state_for_file_with_snapshot(
+        let derived = Arc::new(flow_state_for_file_with_semantic_model_input(
             workspace,
             file,
             cancellation,
-            self.active_semantic_model_snapshot
+            self.semantic_model_input
                 .read(&memo_attribution(workspace.analyzer()), Clone::clone),
         ));
         self.files
@@ -512,6 +561,31 @@ impl<'a> FlowStateTraversalCache<'a> {
         procedure: &ProcedureHandle,
         cancellation: Option<&CancellationToken>,
     ) -> Arc<FileFlowState> {
+        self.for_materialized_procedure_axes(
+            workspace,
+            file,
+            outcome,
+            procedure,
+            FlowStateAxisSet::ALL,
+            cancellation,
+        )
+    }
+
+    /// [`Self::for_materialized_procedure`] for a caller that reads only
+    /// `axes`. A state derived for axes without a property axis skips property
+    /// reaching and is filed apart from the complete derivation, so it can
+    /// never answer a request that needs property axes.
+    pub(super) fn for_materialized_procedure_axes(
+        &mut self,
+        workspace: &'a WorkspaceAnalyzer,
+        file: &ProjectFile,
+        outcome: SemanticOutcome<Arc<SemanticArtifact>>,
+        procedure: &ProcedureHandle,
+        axes: FlowStateAxisSet,
+        cancellation: Option<&CancellationToken>,
+    ) -> Arc<FileFlowState> {
+        #[cfg(test)]
+        self.requested_axes.push(axes);
         // A rebind keeps the durable read key. Record it before lookup so
         // a cache hit also contributes the artifact dependency.
         record_flow_artifact_read(workspace, outcome.available_value().map(Arc::as_ref));
@@ -530,7 +604,7 @@ impl<'a> FlowStateTraversalCache<'a> {
             workspace.analyzer(),
             file,
             outcome,
-            FlowStateCacheScope::Procedure(procedure.id(), procedure.interpretation()),
+            FlowStateCacheScope::procedure(procedure, axes),
             cancellation,
             |outcome, request, provider| {
                 let mut budget = crate::analyzer::semantic::SemanticBudget::default();
@@ -563,9 +637,7 @@ impl<'a> FlowStateTraversalCache<'a> {
         let request = FlowStateRequest::new(
             &token,
             FlowStateRequestMemos::new(workspace.retention_budget()),
-        )
-        .with_active_semantic_model_snapshot(
-            self.active_semantic_model_snapshot
+            self.semantic_model_input
                 .read(&memo_attribution(workspace.analyzer()), Clone::clone),
         );
         let state = refusal.into_state(workspace, &request);
@@ -583,7 +655,9 @@ impl<'a> FlowStateTraversalCache<'a> {
         // The inherited stop belongs to this caller. The cached derivation
         // describes the rebound arena and remains reusable by clean callers.
         if inherited_execution_stop {
+            // The captures active here need not consume this cache's verdict.
             analyzer.mark_execution_dependent();
+            analyzer.join_reuse_verdict(EXECUTION_DEPENDENT);
             self.reuse.join_in(EXECUTION_DEPENDENT);
             if state.reuse_verdict().is_content() || !budget_reasons.is_empty() {
                 Arc::make_mut(&mut state).join_inherited_procedure_stop(budget_reasons);
@@ -662,7 +736,7 @@ impl<'a> FlowStateTraversalCache<'a> {
             }
         };
         let selected = procedure.artifact();
-        let scope = FlowStateCacheScope::Procedure(procedure.id(), procedure.interpretation());
+        let scope = FlowStateCacheScope::procedure(procedure, FlowStateAxisSet::ALL);
 
         // Anchor, then look the scope up. Attributed like every other access.
         let lookup = self.files.read_mut(&memo_attribution(analyzer), |files| {
@@ -716,10 +790,10 @@ impl<'a> FlowStateTraversalCache<'a> {
 
         let token = cancellation.cloned().unwrap_or_default();
         let snapshot = self
-            .active_semantic_model_snapshot
+            .semantic_model_input
             .read(&memo_attribution(analyzer), Clone::clone);
         let provider = self.nonreturn_provider.get_or_insert_with(|| {
-            WorkspaceIcfgProvider::with_active_semantic_model_snapshot(workspace, snapshot.clone())
+            WorkspaceIcfgProvider::with_semantic_model_input(workspace, snapshot.clone())
         });
         let discovery_cache = &self.nonreturn_discovery_cache;
 
@@ -754,10 +828,10 @@ impl<'a> FlowStateTraversalCache<'a> {
                 admission,
                 ..
             } = &mut lease;
-            operation
-                .as_mut()
-                .expect("leased operation")
-                .with_request(&token, |budget, request| {
+            operation.as_mut().expect("leased operation").with_request(
+                &token,
+                snapshot.clone(),
+                |budget, request| {
                     if *admission == SeedAdmission::Pending {
                         // Decided exactly once per native anchor. A partial
                         // native artifact is not prepaid.
@@ -778,12 +852,13 @@ impl<'a> FlowStateTraversalCache<'a> {
                     {
                         return SeedAttempt::ScopeRefused(exceeded);
                     }
-                    request.install_active_semantic_model_snapshot(snapshot);
+                    request.install_semantic_model_input(snapshot);
                     request.install_nonreturn_discovery_cache(discovery_cache);
                     let refusals_before = request.refusal_count();
                     let state = derive(derived_outcome, budget, request, provider);
                     SeedAttempt::Derived(state, request.refusal_count() > refusals_before)
-                })
+                },
+            )
         };
         match attempt {
             SeedAttempt::NativeRefused(exceeded) => {
@@ -839,13 +914,14 @@ impl<'a> FlowStateTraversalCache<'a> {
         let token = cancellation.cloned().unwrap_or_default();
         let mut request = FlowStateRequest::new(
             &token,
-            brokk_bifrost_flow::flow_state::FlowStateRequestMemos::new(
+            brokk_bifrost_flow_lib::flow_state::FlowStateRequestMemos::new(
                 workspace.retention_budget(),
             ),
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
         )
         .with_nonreturn_discovery_cache(&self.nonreturn_discovery_cache)
-        .with_active_semantic_model_snapshot(
-            self.active_semantic_model_snapshot
+        .with_semantic_model_input(
+            self.semantic_model_input
                 .read(&memo_attribution(workspace.analyzer()), Clone::clone),
         );
         let derived = Arc::new(flow_state_for_selected_property(
@@ -885,34 +961,49 @@ impl<'a> FlowStateTraversalCache<'a> {
         let key = self.file_key(analyzer, file, &outcome);
         if let Some(wanted) = artifact.as_ref()
             && let Some(cached) = self.files.read(&memo_attribution(analyzer), |files| {
-                files
-                    .get(&key)
-                    .and_then(|entry| entry.scopes.get(&scope))
+                let entry = files.get(&key)?;
+                entry
+                    .scopes
+                    .get(&scope)
                     .filter(|states| states.matches(wanted))
                     .and_then(|states| states.lookup(FlowStateOwner::PerMiss))
+                    .or_else(|| {
+                        // Only shared content of the complete derivation: a
+                        // stop it paid on property reaching is not this
+                        // request's stop.
+                        entry
+                            .scopes
+                            .get(&scope.complete_superset()?)
+                            .filter(|states| states.matches(wanted))
+                            .and_then(|states| states.content.clone())
+                    })
             })
         {
             return cached;
         }
         let token = cancellation.cloned().unwrap_or_default();
         let provider = self.nonreturn_provider.get_or_insert_with(|| {
-            WorkspaceIcfgProvider::with_active_semantic_model_snapshot(
+            WorkspaceIcfgProvider::with_semantic_model_input(
                 workspace,
-                self.active_semantic_model_snapshot
+                self.semantic_model_input
                     .read(&memo_attribution(analyzer), Clone::clone),
             )
         });
         let mut request = FlowStateRequest::new(
             &token,
-            brokk_bifrost_flow::flow_state::FlowStateRequestMemos::new(
+            brokk_bifrost_flow_lib::flow_state::FlowStateRequestMemos::new(
                 workspace.retention_budget(),
             ),
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
         )
+        .with_requested_axes(scope.axes())
         .with_nonreturn_discovery_cache(&self.nonreturn_discovery_cache)
-        .with_active_semantic_model_snapshot(
-            self.active_semantic_model_snapshot
+        .with_semantic_model_input(
+            self.semantic_model_input
                 .read(&memo_attribution(analyzer), Clone::clone),
         );
+        #[cfg(test)]
+        self.derived_axes.push(request.requested_axes());
         let derived = Arc::new(derive(outcome, &mut request, provider));
         if request.refusal_count() > 0 {
             brokk_bifrost_core::profiling::note_with(|| {
@@ -963,6 +1054,16 @@ impl<'a> FlowStateTraversalCache<'a> {
         generation: u64,
         diagnostics: &mut Vec<CodeQueryDiagnostic>,
     ) {
+        // A state derived without property reaching answers no property axis.
+        // Reporting it for a request that names one would hide the holes.
+        debug_assert!(
+            !(FlowStateAxisSet::of(axes).needs_property_reaching()
+                && completeness.reasons().iter().any(|reason| matches!(
+                    reason,
+                    FlowStateIncompleteReason::PropertyAxesNotDerived
+                ))),
+            "a derivation without property reaching was reported for property axes {axes:?}"
+        );
         let mut reported_budget = false;
         for reason in completeness.reasons() {
             if !axes.iter().any(|axis| reason.blocks(*axis)) {
@@ -983,7 +1084,9 @@ impl<'a> FlowStateTraversalCache<'a> {
                             .iter()
                             .filter(|other| {
                                 axes.iter().any(|axis| other.blocks(*axis))
-                                    && classify_reason(other).1 == detail
+                                    && std::mem::discriminant(*other)
+                                        == std::mem::discriminant(reason)
+                                    && classify_reason(other).2 == cause
                             })
                             .cloned()
                             .collect::<Vec<_>>(),
@@ -998,9 +1101,16 @@ impl<'a> FlowStateTraversalCache<'a> {
             } else {
                 std::borrow::Cow::Borrowed(detail)
             };
+            // `PropertyAxesNotDerived` records a request choice, not a hole in
+            // the artifact, so it is not listed as an uncovered axis.
             let uncovered = FLOW_STATE_AXES
                 .iter()
-                .filter(|axis| !completeness.covers(**axis))
+                .filter(|axis| {
+                    completeness.reasons().iter().any(|other| {
+                        !matches!(other, FlowStateIncompleteReason::PropertyAxesNotDerived)
+                            && other.blocks(**axis)
+                    })
+                })
                 .map(|axis| axis.label())
                 .collect::<Vec<_>>();
             let origin_paths = if let (None, Some(procedure)) = (cause, procedure) {
@@ -1013,6 +1123,7 @@ impl<'a> FlowStateTraversalCache<'a> {
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: match cause { Some(cause) => Incompleteness::Operational(cause), None => Incompleteness::Content },
@@ -1022,7 +1133,7 @@ impl<'a> FlowStateTraversalCache<'a> {
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: language.config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "{subject} has an incomplete flow-state derivation in generation {generation} ({detail}); uncovered axes: [{}]",
                     uncovered.join(", ")
                 ),
@@ -1144,6 +1255,11 @@ pub(super) fn classify_reason(
             "aliasing, capture, or ownership transfer leaves the binding's read/write state open",
             None,
         ),
+        PropertyAxesNotDerived => (
+            CodeQueryDiagnosticCode::FlowStateDerivationIncomplete,
+            "the request named no property axis, so property reaching was not derived",
+            None,
+        ),
         PropertyProviderUnavailable => (
             CodeQueryDiagnosticCode::FlowStateDerivationIncomplete,
             "the structured property-reaching provider was unavailable",
@@ -1172,6 +1288,11 @@ pub(super) fn classify_reason(
         ModeledControlProjectionIncomplete { .. } => (
             CodeQueryDiagnosticCode::FlowStateDerivationIncomplete,
             "an applicable modeled control projection could not be proved exactly",
+            None,
+        ),
+        GoPanicTerminatorUnproven => (
+            CodeQueryDiagnosticCode::FlowStateDerivationIncomplete,
+            "the Go panic terminator is not proven to refer to the predeclared builtin",
             None,
         ),
     }
@@ -1309,7 +1430,7 @@ impl FlowRelationValue {
         }
     }
 
-    fn completeness(&self) -> &FlowStateCompleteness {
+    pub(super) fn completeness(&self) -> &FlowStateCompleteness {
         match &self.selected_property {
             Some(proof) => &proof.completeness,
             None => &self.derivation().completeness,
@@ -1527,7 +1648,8 @@ fn state_event_projection(
 /// The value domain the `state_event.completeness` and
 /// `flow_relation.completeness` row fields publish, minted by
 /// [`axis_completeness_label`] (issue #2515).
-pub(super) const FLOW_STATE_COMPLETENESS_LABELS: &[&str] = &["complete", "partial"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::FLOW_STATE_COMPLETENESS_LABELS;
 
 /// `complete` exactly when the derivation answers *this row's own axis*;
 /// otherwise `partial`. A row whose family was fully enumerated is not made
@@ -1906,7 +2028,7 @@ func second(input int) int {
             );
         }
         let key = cache.file_key(analyzer, &fixture.file, &native);
-        let scope = FlowStateCacheScope::Procedure(handle.id(), handle.interpretation());
+        let scope = FlowStateCacheScope::procedure(handle, FlowStateAxisSet::ALL);
         cache.files.read(&memo_attribution(analyzer), |files| {
             let entry = &files[&key];
             assert!(Arc::ptr_eq(
@@ -2008,6 +2130,17 @@ func second(input int) int {
             unavailable
                 .completeness
                 .reasons()
+                .iter()
+                .any(|reason| matches!(
+                    reason,
+                    FlowStateIncompleteReason::SemanticAnalysisPartial { .. }
+                )),
+            "{unavailable:#?}"
+        );
+        assert!(
+            !unavailable
+                .completeness
+                .reasons()
                 .contains(&FlowStateIncompleteReason::NoSemanticProvider)
         );
         for outcome in [
@@ -2048,6 +2181,105 @@ func second(input int) int {
     /// One project, two analyzer allocations of the same durable file key. The
     /// second one gives distinct same-key artifact allocations: the shape of a
     /// separately admitted selected arena next to the native artifact.
+    /// A derivation made for a dominance-only request skips property reaching.
+    /// A later request in the same query that needs property axes must derive
+    /// its own state, and a narrower request may reuse the complete one.
+    #[test]
+    fn a_dominance_only_derivation_never_serves_a_property_request() {
+        use brokk_bifrost_flow_api::flow_state::{FlowSubject, StateEventClass};
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "lib.rs",
+                "struct S { a: i32 }\nfn f(s: &mut S) -> i32 { s.a = 1; s.a }\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let file = project.file("lib.rs");
+        let cancellation = CancellationToken::default();
+        let native = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .expect("Rust artifact materialization");
+        let artifact = native.available_value().unwrap();
+        let procedure = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .unwrap();
+        let loop_axes = FlowStateAxisSet::of(&[FlowStateAxis::DominanceRelation]);
+        let not_derived = |state: &FileFlowState| {
+            state.procedures[0]
+                .completeness
+                .reasons()
+                .contains(&FlowStateIncompleteReason::PropertyAxesNotDerived)
+        };
+
+        let mut cache = FlowStateTraversalCache::default();
+        let narrow = cache.for_materialized_procedure_axes(
+            &workspace,
+            &file,
+            native.clone(),
+            &procedure,
+            loop_axes,
+            None,
+        );
+        assert!(not_derived(&narrow));
+        let upgraded =
+            cache.for_materialized_procedure(&workspace, &file, native.clone(), &procedure, None);
+        let fresh = FlowStateTraversalCache::default().for_materialized_procedure(
+            &workspace,
+            &file,
+            native.clone(),
+            &procedure,
+            None,
+        );
+
+        assert!(!Arc::ptr_eq(&narrow, &upgraded));
+        assert!(!not_derived(&upgraded));
+        assert!(
+            upgraded.procedures[0]
+                .events
+                .iter()
+                .any(|event| event.event_class == StateEventClass::Read
+                    && matches!(event.subject, FlowSubject::Property { .. })),
+            "{:#?}",
+            upgraded.procedures[0].events
+        );
+        assert_eq!(upgraded.procedures[0].events, fresh.procedures[0].events);
+        assert_eq!(
+            upgraded.procedures[0].relations,
+            fresh.procedures[0].relations
+        );
+        assert_eq!(upgraded.completeness, fresh.completeness);
+        // The narrow state fails closed on every property axis and answers the
+        // other axes exactly as the complete derivation does.
+        for &axis in FLOW_STATE_AXES {
+            if FlowStateAxisSet::of(&[axis]).needs_property_reaching() {
+                assert!(!narrow.procedures[0].completeness.covers(axis), "{axis:?}");
+            } else {
+                assert_eq!(
+                    narrow.procedures[0].completeness.covers(axis),
+                    upgraded.procedures[0].completeness.covers(axis),
+                    "{axis:?}"
+                );
+            }
+        }
+
+        let mut complete_first = FlowStateTraversalCache::default();
+        let complete = complete_first.for_materialized_procedure(
+            &workspace,
+            &file,
+            native.clone(),
+            &procedure,
+            None,
+        );
+        let narrowed = complete_first.for_materialized_procedure_axes(
+            &workspace, &file, native, &procedure, loop_axes, None,
+        );
+        assert!(Arc::ptr_eq(&narrowed, &complete));
+    }
+
     struct SeedFixture {
         _project: BuiltInlineTestProject,
         workspace: WorkspaceAnalyzer,
@@ -2274,13 +2506,17 @@ func second(input int) int {
             fixture.workspace.retention_budget(),
         ));
         let token = CancellationToken::default();
-        operation.with_request(&token, |budget, _| {
-            let limits = budget.limits();
-            let spend = remaining(&limits, &native.work());
-            budget
-                .admit(spend)
-                .expect("priming spends within the allowance");
-        });
+        operation.with_request(
+            &token,
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
+            |budget, _| {
+                let limits = budget.limits();
+                let spend = remaining(&limits, &native.work());
+                budget
+                    .admit(spend)
+                    .expect("priming spends within the allowance");
+            },
+        );
         let key = cache.file_key(analyzer, &fixture.file, &fixture.native);
         cache.files.read_mut(&memo_attribution(analyzer), |files| {
             let entry = files.entry(key).or_default();

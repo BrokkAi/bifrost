@@ -108,92 +108,100 @@ pub static OSSF_CVE: BenchmarkSuite = BenchmarkSuite {
     // Every function parameter is a source, so the source table leaves
     // nothing out.
     source_gaps: &[],
-    categories: &[
-        // `document.write`, a response's `write`, `send` and `end`, jQuery's
-        // `html`, and `insertAdjacentHTML(position, html)`.
-        CategorySpec {
-            category: InjectionCategory::Xss,
-            coverage_gaps: NAMED_CALL_SINKS_ONLY,
-            sinks: &[
-                Sink::name("write", 0),
-                Sink::name("writeln", 0),
-                Sink::name("send", 0),
-                Sink::name("end", 0),
-                Sink::name("html", 0),
-                Sink::name("insertAdjacentHTML", 1),
-            ],
-        },
-        // `child_process`: the command string or file of every spawning call.
-        CategorySpec {
-            category: InjectionCategory::Cmdi,
-            coverage_gaps: NAMED_CALL_SINKS_ONLY,
-            sinks: &[
-                Sink::name("exec", 0),
-                Sink::name("execSync", 0),
-                Sink::name("execFile", 0),
-                Sink::name("execFileSync", 0),
-                Sink::name("spawn", 0),
-                Sink::name("spawnSync", 0),
-            ],
-        },
-        // `eval`, the `Function` constructor, and the `vm` module's runners.
-        // Every argument of `Function(p1, ..., body)` is spliced into the
-        // compiled source and the body is the last, so its first three
-        // positions are sinks; each needs the arity it names.
-        CategorySpec {
-            category: InjectionCategory::Codeinj,
-            coverage_gaps: NAMED_CALL_SINKS_ONLY,
-            sinks: &[
-                Sink::name("eval", 0),
-                Sink::name("Function", 0),
-                Sink::name("Function", 1),
-                Sink::name("Function", 2),
-                Sink::name("runInNewContext", 0),
-                Sink::name("runInThisContext", 0),
-                Sink::name("runInContext", 0),
-            ],
-        },
-        // The `fs` calls that open, read, write, list, test or remove a path, and
-        // Express's `res.sendFile`.
-        CategorySpec {
-            category: InjectionCategory::Pathtraver,
-            coverage_gaps: NAMED_CALL_SINKS_ONLY,
-            sinks: &[
-                Sink::name("readFile", 0),
-                Sink::name("readFileSync", 0),
-                Sink::name("createReadStream", 0),
-                Sink::name("writeFile", 0),
-                Sink::name("writeFileSync", 0),
-                Sink::name("createWriteStream", 0),
-                Sink::name("appendFile", 0),
-                Sink::name("appendFileSync", 0),
-                Sink::name("open", 0),
-                Sink::name("openSync", 0),
-                Sink::name("readdir", 0),
-                Sink::name("readdirSync", 0),
-                Sink::name("unlink", 0),
-                Sink::name("unlinkSync", 0),
-                Sink::name("stat", 0),
-                Sink::name("statSync", 0),
-                Sink::name("exists", 0),
-                Sink::name("existsSync", 0),
-                Sink::name("sendFile", 0),
-            ],
-        },
-        // Express's `res.redirect(url)`.
-        CategorySpec {
-            category: InjectionCategory::Redirect,
-            coverage_gaps: NAMED_CALL_SINKS_ONLY,
-            sinks: &[Sink::name("redirect", 0)],
-        },
-        // The `query(sql)` of the common SQL drivers.
-        CategorySpec {
-            category: InjectionCategory::Sqli,
-            coverage_gaps: NAMED_CALL_SINKS_ONLY,
-            sinks: &[Sink::name("query", 0)],
-        },
-    ],
+    // Every parameter is a source, so a function is rooted through its own
+    // parameters and needs no authored entry.
+    entry_points: &[],
+    categories: NODE_CALL_SINK_CATEGORIES,
 };
+
+/// The sink tables of the Node.js benchmarks: the OpenSSF CVE Benchmark and
+/// SecBench.js (`crate::secbench_js_benchmark`) select the same Node.js core
+/// and DOM calls.
+pub(crate) const NODE_CALL_SINK_CATEGORIES: &[CategorySpec] = &[
+    // `document.write`, a response's `write`, `send` and `end`, jQuery's
+    // `html`, and `insertAdjacentHTML(position, html)`.
+    CategorySpec {
+        category: InjectionCategory::Xss,
+        coverage_gaps: NAMED_CALL_SINKS_ONLY,
+        sinks: &[
+            Sink::name("write", 0),
+            Sink::name("writeln", 0),
+            Sink::name("send", 0),
+            Sink::name("end", 0),
+            Sink::name("html", 0),
+            Sink::name("insertAdjacentHTML", 1),
+        ],
+    },
+    // `child_process`: the command string or file of every spawning call.
+    CategorySpec {
+        category: InjectionCategory::Cmdi,
+        coverage_gaps: NAMED_CALL_SINKS_ONLY,
+        sinks: &[
+            Sink::name("exec", 0),
+            Sink::name("execSync", 0),
+            Sink::name("execFile", 0),
+            Sink::name("execFileSync", 0),
+            Sink::name("spawn", 0),
+            Sink::name("spawnSync", 0),
+        ],
+    },
+    // `eval`, the `Function` constructor, and the `vm` module's runners.
+    // Every argument of `Function(p1, ..., body)` is spliced into the
+    // compiled source and the body is the last, so its first three
+    // positions are sinks; each needs the arity it names.
+    CategorySpec {
+        category: InjectionCategory::Codeinj,
+        coverage_gaps: NAMED_CALL_SINKS_ONLY,
+        sinks: &[
+            Sink::name("eval", 0),
+            Sink::name("Function", 0),
+            Sink::name("Function", 1),
+            Sink::name("Function", 2),
+            Sink::name("runInNewContext", 0),
+            Sink::name("runInThisContext", 0),
+            Sink::name("runInContext", 0),
+        ],
+    },
+    // The `fs` calls that open, read, write, list, test or remove a path, and
+    // Express's `res.sendFile`.
+    CategorySpec {
+        category: InjectionCategory::Pathtraver,
+        coverage_gaps: NAMED_CALL_SINKS_ONLY,
+        sinks: &[
+            Sink::name("readFile", 0),
+            Sink::name("readFileSync", 0),
+            Sink::name("createReadStream", 0),
+            Sink::name("writeFile", 0),
+            Sink::name("writeFileSync", 0),
+            Sink::name("createWriteStream", 0),
+            Sink::name("appendFile", 0),
+            Sink::name("appendFileSync", 0),
+            Sink::name("open", 0),
+            Sink::name("openSync", 0),
+            Sink::name("readdir", 0),
+            Sink::name("readdirSync", 0),
+            Sink::name("unlink", 0),
+            Sink::name("unlinkSync", 0),
+            Sink::name("stat", 0),
+            Sink::name("statSync", 0),
+            Sink::name("exists", 0),
+            Sink::name("existsSync", 0),
+            Sink::name("sendFile", 0),
+        ],
+    },
+    // Express's `res.redirect(url)`.
+    CategorySpec {
+        category: InjectionCategory::Redirect,
+        coverage_gaps: NAMED_CALL_SINKS_ONLY,
+        sinks: &[Sink::name("redirect", 0)],
+    },
+    // The `query(sql)` of the common SQL drivers.
+    CategorySpec {
+        category: InjectionCategory::Sqli,
+        coverage_gaps: NAMED_CALL_SINKS_ONLY,
+        sinks: &[Sink::name("query", 0)],
+    },
+];
 
 /// The number of a `CWE-<n>` token (the suite writes both `CWE-079` and
 /// `CWE-79`).
@@ -234,13 +242,17 @@ pub struct Site {
     pub line: usize,
 }
 
-/// One CVE, as `CVEs/<id>.json` describes it.
+/// One CVE, as `CVEs/<id>.json` describes it. SecBench.js
+/// (`crate::secbench_js_benchmark`) reads its cases into the same shape: the
+/// case name in `cve`, and package versions in place of commits.
 #[derive(Debug, Clone)]
 pub struct CveCase {
     pub cve: String,
     pub repository: String,
     pub pre_commit: String,
-    pub post_commit: String,
+    /// The fixing commit or version; `None` when the case records no fix, so
+    /// a detection has no patched code to be judged on.
+    pub post_commit: Option<String>,
     pub weaknesses: Vec<Site>,
     pub cwes: Vec<String>,
     /// The scored categories the CWEs map to, deduplicated, in suite order.
@@ -304,7 +316,7 @@ pub fn parse_case(json: &str) -> Result<CveCase, String> {
         cve: file.cve,
         repository: file.repository,
         pre_commit: file.pre_patch.commit,
-        post_commit: file.post_patch.commit,
+        post_commit: Some(file.post_patch.commit),
         weaknesses: file
             .pre_patch
             .weaknesses
@@ -373,6 +385,9 @@ pub enum CaseStatus {
     Unavailable,
     /// The tool failed on a commit.
     Error,
+    /// The case is in scope but records no weakness location, so no alert
+    /// can be on target. Not analyzed.
+    NoGroundTruth,
 }
 
 /// The alerts one rule raised on each commit. For Bifrost a rule is one
@@ -456,6 +471,11 @@ pub struct CaseRecord {
     pub weakness_roots: Option<WeaknessRoots>,
     #[serde(default)]
     pub seconds: f64,
+    /// The case records a fix, but its tree was not fetched (the version
+    /// was never published, or was unpublished), so only the vulnerable
+    /// tree was analyzed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub post_unavailable: bool,
 }
 
 /// Whether a detection survives the patch.
@@ -474,6 +494,11 @@ pub enum PatchVerdict {
     /// dropped but a pre-patch run did not conclude, so its true count may
     /// exceed the post-patch one.
     Unknown,
+    /// The case records no fixed version, so the patch cannot be judged.
+    NoPatchedVersion,
+    /// The case records a fixed version, but its tree could not be obtained,
+    /// so the patch went untested.
+    PatchedVersionUnavailable,
 }
 
 /// Why a CVE in scope was not detected.
@@ -511,6 +536,7 @@ pub enum Verdict {
     OutOfScope,
     Unavailable,
     Error,
+    NoGroundTruth,
 }
 
 /// Apply upstream's scoring rule to one record.
@@ -527,6 +553,12 @@ pub fn verdict(case: &CveCase, record: &CaseRecord) -> Verdict {
         CaseStatus::OutOfScope => return Verdict::OutOfScope,
         CaseStatus::Unavailable => return Verdict::Unavailable,
         CaseStatus::Error => return Verdict::Error,
+        CaseStatus::NoGroundTruth => return Verdict::NoGroundTruth,
+    }
+    // Checked here too, not only by the runner, so that another tool's
+    // record of a case without a location scores the same way.
+    if case.weaknesses.is_empty() {
+        return Verdict::NoGroundTruth;
     }
     let targets: BTreeSet<&Site> = case.weaknesses.iter().collect();
     let on_target: Vec<&RuleAlerts> = record
@@ -535,6 +567,12 @@ pub fn verdict(case: &CveCase, record: &CaseRecord) -> Verdict {
         .filter(|rule| rule.pre.iter().any(|site| targets.contains(site)))
         .collect();
     if !on_target.is_empty() {
+        if case.post_commit.is_none() {
+            return Verdict::Detected(PatchVerdict::NoPatchedVersion);
+        }
+        if record.post_unavailable {
+            return Verdict::Detected(PatchVerdict::PatchedVersionUnavailable);
+        }
         // A may-analysis's findings are a lower bound, so a count that did
         // not drop is a still-reported patch whatever the post-patch run
         // reached; a count that dropped shows the fix only when that run
@@ -584,14 +622,16 @@ pub fn verdict(case: &CveCase, record: &CaseRecord) -> Verdict {
 
 /// Whether a resumed run may keep this record for `case`. A record made
 /// from other metadata, or whose run timed out or formed no verdict on either
-/// commit, is retried, as are errors and unavailable trees; the later line
-/// supersedes it when the file is scored.
+/// commit, is retried, as are errors and unavailable trees, the fixed tree
+/// included; the later line supersedes it when the file is scored.
 pub fn is_settled(case: &CveCase, record: &CaseRecord) -> bool {
     if record.metadata_sha256.as_deref() != Some(case.metadata_sha256.as_str()) {
         return false;
     }
     match record.status {
-        CaseStatus::OutOfScope => true,
+        CaseStatus::OutOfScope | CaseStatus::NoGroundTruth => true,
+        // A fixed tree fetched after this run is picked up by the next.
+        CaseStatus::Analyzed if record.post_unavailable => false,
         CaseStatus::Analyzed => record.rules.iter().all(|rule| {
             rule.pre_termination.is_none()
                 && rule.post_termination.is_none()
@@ -641,6 +681,8 @@ pub struct Tally {
     pub patch_recognized: usize,
     pub patch_still_reported: usize,
     pub patch_unknown: usize,
+    pub patch_no_fixed_version: usize,
+    pub patch_fixed_version_unavailable: usize,
     pub missed_no_alert: usize,
     pub missed_timed_out: usize,
     pub missed_run_failed: usize,
@@ -651,6 +693,7 @@ pub struct Tally {
     pub out_of_scope: usize,
     pub unavailable: usize,
     pub error: usize,
+    pub no_ground_truth: usize,
 }
 
 impl Tally {
@@ -663,6 +706,10 @@ impl Tally {
                     PatchVerdict::Recognized => self.patch_recognized += 1,
                     PatchVerdict::StillReported => self.patch_still_reported += 1,
                     PatchVerdict::Unknown => self.patch_unknown += 1,
+                    PatchVerdict::NoPatchedVersion => self.patch_no_fixed_version += 1,
+                    PatchVerdict::PatchedVersionUnavailable => {
+                        self.patch_fixed_version_unavailable += 1;
+                    }
                 }
             }
             Verdict::Missed(kind) => match kind {
@@ -677,6 +724,7 @@ impl Tally {
             Verdict::OutOfScope => self.out_of_scope += 1,
             Verdict::Unavailable => self.unavailable += 1,
             Verdict::Error => self.error += 1,
+            Verdict::NoGroundTruth => self.no_ground_truth += 1,
         }
     }
 }
@@ -870,17 +918,19 @@ pub fn codeql_records(jsonl: &str) -> Result<BTreeMap<String, CaseRecord>, Strin
             ));
         }
         let metadata_sha256 = Some(pre.metadata_sha256.clone());
+        let not_fetched = |side: &CodeqlLine| {
+            side.error
+                .as_deref()
+                .is_some_and(|error| error.contains("not fetched"))
+        };
+        // As in the Bifrost runner, a missing post-patch tree leaves the
+        // pre-patch detection standing and the patch unjudged.
+        let post_unavailable = pre.status == "success" && not_fetched(&post);
         let status = match (pre.status.as_str(), post.status.as_str()) {
             ("success", "success") => CaseStatus::Analyzed,
+            _ if post_unavailable => CaseStatus::Analyzed,
             ("unsupported", _) | (_, "unsupported") => CaseStatus::OutOfScope,
-            _ if [&pre, &post].iter().any(|side| {
-                side.error
-                    .as_deref()
-                    .is_some_and(|error| error.contains("not fetched"))
-            }) =>
-            {
-                CaseStatus::Unavailable
-            }
+            _ if not_fetched(&pre) || not_fetched(&post) => CaseStatus::Unavailable,
             _ => CaseStatus::Error,
         };
         let mut rules: BTreeMap<String, RuleAlerts> = BTreeMap::new();
@@ -915,6 +965,7 @@ pub fn codeql_records(jsonl: &str) -> Result<BTreeMap<String, CaseRecord>, Strin
                 rules: rules.into_values().collect(),
                 weakness_roots: None,
                 seconds: 0.0,
+                post_unavailable,
             },
         );
     }
@@ -927,10 +978,13 @@ pub fn codeql_records(jsonl: &str) -> Result<BTreeMap<String, CaseRecord>, Strin
 
 /// Configuration for one live run.
 pub struct RunConfig {
-    /// The benchmark checkout, holding `CVEs/`.
+    /// The suite whose policies the run renders: [`OSSF_CVE`] or
+    /// `crate::secbench_js_benchmark::SECBENCH_JS`.
+    pub suite: &'static BenchmarkSuite,
+    /// The benchmark checkout, holding the case metadata.
     pub benchmark_root: PathBuf,
-    /// The fetched trees: `<trees>/<CVE>/pre` and `<trees>/<CVE>/post`, each
-    /// with a `.fetched` marker naming its commit.
+    /// The fetched trees: `<trees>/<case>/pre` and `<trees>/<case>/post`,
+    /// each with a `.fetched` marker naming its commit or version.
     pub trees_root: PathBuf,
     pub call_modeling: UnmodeledCallBehavior,
     /// Wall-clock budget for each category's run on each commit.
@@ -951,7 +1005,8 @@ impl RunConfig {
 /// The marker the fetch step writes into a tree once its checkout is whole.
 const FETCHED_MARKER: &str = ".fetched";
 
-/// Analyze one CVE on both commits.
+/// Analyze one case on both commits, or on the vulnerable one alone when it
+/// records no fix.
 pub fn run_case(config: &RunConfig, case: &CveCase) -> CaseRecord {
     let started = Instant::now();
     let mut record = CaseRecord {
@@ -963,13 +1018,25 @@ pub fn run_case(config: &RunConfig, case: &CveCase) -> CaseRecord {
         rules: Vec::new(),
         weakness_roots: None,
         seconds: 0.0,
+        post_unavailable: false,
     };
     if case.categories.is_empty() {
         record.status = CaseStatus::OutOfScope;
         return record;
     }
+    if case.weaknesses.is_empty() {
+        record.status = CaseStatus::NoGroundTruth;
+        return record;
+    }
     let trees = config.trees_root.join(&case.cve);
-    for (side, commit) in [("pre", &case.pre_commit), ("post", &case.post_commit)] {
+    let sides = [
+        ("pre", Some(&case.pre_commit)),
+        ("post", case.post_commit.as_ref()),
+    ];
+    for (side, commit) in sides
+        .into_iter()
+        .filter_map(|(side, commit)| Some((side, commit?)))
+    {
         let marker = trees.join(side).join(FETCHED_MARKER);
         match fs::read_to_string(&marker) {
             Ok(fetched) if fetched.trim() == commit.as_str() => {}
@@ -981,6 +1048,12 @@ pub fn run_case(config: &RunConfig, case: &CveCase) -> CaseRecord {
                 ));
                 return record;
             }
+            // Without its fixed tree a case can still be detected; only
+            // its patch goes unjudged.
+            Err(_) if side == "post" => {
+                record.post_unavailable = true;
+                record.detail = Some("post tree not fetched".to_owned());
+            }
             Err(_) => {
                 record.status = CaseStatus::Unavailable;
                 record.detail = Some(format!("{side} tree not fetched"));
@@ -988,7 +1061,20 @@ pub fn run_case(config: &RunConfig, case: &CveCase) -> CaseRecord {
             }
         }
     }
-    match analyze_case(config, case, &trees) {
+    // A weakness file the vulnerable tree does not hold is wrong ground
+    // truth, not a miss.
+    if let Some(site) = case
+        .weaknesses
+        .iter()
+        .find(|site| !trees.join("pre").join(&site.file).is_file())
+    {
+        record.status = CaseStatus::Error;
+        record.detail = Some(format!("pre tree holds no weakness file {}", site.file));
+        return record;
+    }
+    let post_tree = trees.join("post");
+    let post_tree = (case.post_commit.is_some() && !record.post_unavailable).then_some(&*post_tree);
+    match analyze_case(config, case, &trees.join("pre"), post_tree) {
         Ok((rules, roots)) => {
             record.rules = rules;
             record.weakness_roots = Some(roots);
@@ -1002,10 +1088,12 @@ pub fn run_case(config: &RunConfig, case: &CveCase) -> CaseRecord {
     record
 }
 
+/// Analyze the pre tree and, when there is one, the post tree.
 fn analyze_case(
     config: &RunConfig,
     case: &CveCase,
-    trees: &Path,
+    pre_tree: &Path,
+    post_tree: Option<&Path>,
 ) -> Result<(Vec<RuleAlerts>, WeaknessRoots), String> {
     let mut rules: Vec<RuleAlerts> = case
         .categories
@@ -1024,8 +1112,11 @@ fn analyze_case(
     let options = PolicyEvaluationOptions::new(
         PolicyEvaluationDate::from_ymd(2026, 1, 1).expect("a fixed evaluation date"),
     );
-    for is_pre in [true, false] {
-        let root = trees.join(if is_pre { "pre" } else { "post" });
+    let sides = [(true, Some(pre_tree)), (false, post_tree)];
+    for (is_pre, root) in sides
+        .into_iter()
+        .filter_map(|(is_pre, root)| Some((is_pre, root?.to_path_buf())))
+    {
         let budget = RetentionBudget::new(AnalyzerConfig::default().retention_budget_bytes());
         let project = FilesystemProject::new(&root)
             .map_err(|error| format!("open {}: {error}", root.display()))?;
@@ -1045,10 +1136,10 @@ fn analyze_case(
             budget: &budget,
         };
         for (category, rule) in case.categories.iter().zip(rules.iter_mut()) {
-            let policy = build_policy(&OSSF_CVE, *category, config.call_modeling);
+            let policy = build_policy(config.suite, *category, config.call_modeling);
             let evaluation = evaluate_policy(
                 &run,
-                policy_id(&OSSF_CVE, *category, config.call_modeling),
+                policy_id(config.suite, *category, config.call_modeling),
                 &policy,
                 category.label(),
                 config.timeout,
@@ -1135,7 +1226,7 @@ mod tests {
             cve: "CVE-0000-0001".to_owned(),
             repository: String::new(),
             pre_commit: "a".to_owned(),
-            post_commit: "b".to_owned(),
+            post_commit: Some("b".to_owned()),
             weaknesses: vec![site("lib/index.js", 10)],
             cwes: vec!["CWE-078".to_owned()],
             categories: categories.to_vec(),
@@ -1153,6 +1244,7 @@ mod tests {
             rules,
             weakness_roots: roots,
             seconds: 0.0,
+            post_unavailable: false,
         }
     }
 
@@ -1348,6 +1440,10 @@ mod tests {
             "\n",
             r#"{"cve": "CVE-0000-0002", "side": "pre", "metadata_sha256": "m2", "status": "unsupported", "queries": []}"#,
             "\n",
+            r#"{"cve": "CVE-0000-0003", "side": "pre", "metadata_sha256": "m3", "status": "success", "queries": [], "alerts": [{"file": "lib/index.js", "line": 10, "rule": "js/command-line-injection"}]}"#,
+            "\n",
+            r#"{"cve": "CVE-0000-0003", "side": "post", "metadata_sha256": "m3", "status": "error", "error": "post tree not fetched"}"#,
+            "\n",
         );
         let records = codeql_records(jsonl).expect("the driver's lines parse");
         let mut read = case(&[]);
@@ -1363,5 +1459,12 @@ mod tests {
         );
         // Only one commit's line: no record, so `score` counts an error.
         assert!(!records.contains_key("CVE-0000-0002"));
+        // A post-patch tree that was not fetched leaves the detection, as
+        // the Bifrost runner does.
+        read.metadata_sha256 = "m3".to_owned();
+        assert_eq!(
+            verdict(&read, &records["CVE-0000-0003"]),
+            Verdict::Detected(PatchVerdict::PatchedVersionUnavailable)
+        );
     }
 }

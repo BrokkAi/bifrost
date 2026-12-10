@@ -15,6 +15,27 @@ use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
 use rustdoc_types::{Id, Item, ItemEnum, Visibility};
 
+pub(crate) fn model_scope(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    snapshot: Option<
+        std::sync::Arc<
+            brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot,
+        >,
+    >,
+) -> brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope<'_> {
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        SemanticModelActivationRead, SemanticModelOverlayStatus,
+    };
+    let status = if snapshot.is_some() {
+        SemanticModelOverlayStatus::Ready
+    } else {
+        SemanticModelOverlayStatus::NoModels
+    };
+    brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::with_semantic_model_activation_read(
+        analyzer, SemanticModelActivationRead::for_test(snapshot, status),
+    )
+}
+
 #[track_caller]
 pub(crate) fn project<R: AsRef<str>, C: AsRef<str>>(
     files: &[(R, C)],
@@ -87,6 +108,23 @@ pub(crate) fn certified_analyzer_with_config(
             &budget,
         )
         .expect("certified fixture workspace builds");
+    // The fixture materializes stored semantic IR directly. A cold parse
+    // persists canonical source and resolution only, so ensure the Rust IR the
+    // guarded readers expect, as the pre-deferral parse did implicitly.
+    let outcome = workspace
+        .ensure_semantic_ir_for_languages(
+            &[Language::Rust],
+            &CancellationToken::default(),
+            &CancellationToken::default(),
+        )
+        .expect("ensure fixture Rust semantic IR");
+    assert!(
+        matches!(
+            outcome,
+            brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)
+        ),
+        "{outcome:?}"
+    );
     let analyzer =
         brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
             workspace.analyzer(),
@@ -118,6 +156,16 @@ pub(crate) fn certified_project<R: AsRef<str>, C: AsRef<str>>(
         },
         analyzer,
     )
+}
+
+/// Select a fixture file without confusing dependency crates with the caller.
+#[track_caller]
+pub(crate) fn exact_analyzed_file(analyzer: &RustAnalyzer, path: &str) -> ProjectFile {
+    analyzer
+        .get_analyzed_files()
+        .into_iter()
+        .find(|file| file.rel_path() == std::path::Path::new(path))
+        .unwrap_or_else(|| panic!("{path} is analyzed"))
 }
 
 pub(crate) fn analyzed_file(analyzer: &RustAnalyzer, suffix: &str) -> ProjectFile {
@@ -193,6 +241,165 @@ pub(super) fn with_local_glob_demand_fault<T>(
     });
     let _reset = Reset;
     run()
+}
+
+thread_local! {
+    pub(super) static UNAVAILABLE_HIERARCHY_FACTS: std::cell::RefCell<Option<(ProjectFile, usize, usize)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn with_unavailable_hierarchy_facts<T>(
+    file: ProjectFile,
+    run: impl FnOnce() -> T,
+) -> (T, usize) {
+    with_unavailable_hierarchy_facts_after(file, 0, run)
+}
+
+pub(super) fn with_unavailable_hierarchy_facts_after<T>(
+    file: ProjectFile,
+    skip: usize,
+    run: impl FnOnce() -> T,
+) -> (T, usize) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            UNAVAILABLE_HIERARCHY_FACTS.with(|slot| {
+                slot.take();
+            });
+        }
+    }
+    UNAVAILABLE_HIERARCHY_FACTS.with(|slot| assert!(slot.replace(Some((file, 0, skip))).is_none()));
+    let _reset = Reset;
+    let value = run();
+    let hits = UNAVAILABLE_HIERARCHY_FACTS.with(|slot| slot.borrow().as_ref().unwrap().1);
+    (value, hits)
+}
+
+thread_local! {
+    pub(super) static CANCEL_HIERARCHY_FACTS: std::cell::RefCell<Option<(ProjectFile, usize)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn with_cancelled_hierarchy_facts<T>(
+    file: ProjectFile,
+    run: impl FnOnce() -> T,
+) -> (T, usize) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CANCEL_HIERARCHY_FACTS.with(|slot| {
+                slot.take();
+            });
+        }
+    }
+    CANCEL_HIERARCHY_FACTS.with(|slot| assert!(slot.replace(Some((file, 0))).is_none()));
+    let _reset = Reset;
+    let value = run();
+    let hits = CANCEL_HIERARCHY_FACTS.with(|slot| slot.borrow().as_ref().unwrap().1);
+    (value, hits)
+}
+
+/// How an injected inventory read fails.
+#[derive(Clone, Copy)]
+pub(super) enum InventoryFault {
+    /// A recorded store failure, which reaches the census as `Unavailable`.
+    Store,
+    Cancelled,
+}
+
+/// Where an injected failure lands: one inventory kind, or the per-declaration
+/// trait-spelling read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FaultSite {
+    Inventory(brokk_bifrost_analysis::analyzer::read_ledger::LookupKind),
+    TraitSpellings,
+}
+
+impl From<brokk_bifrost_analysis::analyzer::read_ledger::LookupKind> for FaultSite {
+    fn from(kind: brokk_bifrost_analysis::analyzer::read_ledger::LookupKind) -> Self {
+        Self::Inventory(kind)
+    }
+}
+
+/// Sites to fail, each after `skip` successful reads, with the number of reads
+/// of that site seen so far.
+type InventoryFaults = Vec<(FaultSite, InventoryFault, usize, usize)>;
+
+thread_local! {
+    pub(super) static INVENTORY_FAULT: std::cell::RefCell<InventoryFaults> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The injected failure for the next read at `site`, if any.
+pub(super) fn injected_fault(site: FaultSite) -> Option<InventoryFault> {
+    INVENTORY_FAULT.with(|slot| {
+        slot.borrow_mut()
+            .iter_mut()
+            .find(|(failing, ..)| *failing == site)
+            .and_then(|(_, fault, skip, hits)| {
+                *hits += 1;
+                (*hits > *skip).then_some(*fault)
+            })
+    })
+}
+
+/// Fail every read of one site; returns how many reads were seen.
+pub(super) fn with_inventory_fault<T>(
+    site: impl Into<FaultSite>,
+    fault: InventoryFault,
+    run: impl FnOnce() -> T,
+) -> (T, usize) {
+    let (value, hits) = with_inventory_faults(&[(site.into(), fault, 0)], run);
+    (value, hits[0])
+}
+
+/// Fail reads of several sites, each after `skip` successful reads; returns how
+/// many reads of each were seen.
+pub(super) fn with_inventory_faults<T>(
+    faults: &[(FaultSite, InventoryFault, usize)],
+    run: impl FnOnce() -> T,
+) -> (T, Vec<usize>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INVENTORY_FAULT.with(|slot| slot.take());
+        }
+    }
+    INVENTORY_FAULT.with(|slot| {
+        assert!(slot.borrow().is_empty());
+        *slot.borrow_mut() = faults
+            .iter()
+            .map(|&(site, fault, skip)| (site, fault, skip, 0))
+            .collect();
+    });
+    let _reset = Reset;
+    let value = run();
+    let hits = INVENTORY_FAULT.with(|slot| slot.borrow().iter().map(|fault| fault.3).collect());
+    (value, hits)
+}
+
+thread_local! {
+    pub(super) static UNAVAILABLE_MACRO_DECISIONS: std::cell::RefCell<Option<(ProjectFile, usize)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn with_unavailable_macro_decisions<T>(
+    file: ProjectFile,
+    run: impl FnOnce() -> T,
+) -> (T, usize) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            UNAVAILABLE_MACRO_DECISIONS.with(|slot| {
+                slot.take();
+            });
+        }
+    }
+    UNAVAILABLE_MACRO_DECISIONS.with(|slot| assert!(slot.replace(Some((file, 0))).is_none()));
+    let _reset = Reset;
+    let value = run();
+    let hits = UNAVAILABLE_MACRO_DECISIONS.with(|slot| slot.borrow().as_ref().unwrap().1);
+    (value, hits)
 }
 
 thread_local! {

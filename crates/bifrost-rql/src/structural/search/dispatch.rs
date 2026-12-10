@@ -192,19 +192,13 @@ impl DispatchTargetValue {
 /// labels are minted by the semantic seam's own outcome match rather than by a
 /// typed vocabulary, so the set is recorded here beside the field that carries
 /// it (issue #2515).
-pub(super) const DISPATCH_OUTCOME_LABELS: &[&str] = &[
-    "resolved",
-    "ambiguous",
-    "unknown",
-    "unsupported",
-    "unproven",
-    "exceeded_budget",
-    "cancelled",
-];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::DISPATCH_OUTCOME_LABELS;
 
 /// The value domain the `dispatch_target.dispatch` row field publishes, minted
 /// by [`DispatchSiteAnswer::dispatch_label`].
-pub(super) const DISPATCH_ARM_LABELS: &[&str] = &["proven_dispatch", "may_dispatch"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::DISPATCH_ARM_LABELS;
 
 /// One site's dispatch answer, already reduced to the row vocabulary.
 ///
@@ -238,9 +232,51 @@ pub(super) struct DispatchSiteAnswer {
     /// locator name nothing any content can address.
     pub(super) unnamed_boundaries: Vec<DispatchBoundaryClass>,
     pub(super) has_unnamed_external_import_boundary: bool,
+    pub(super) has_consulted_import_gap: bool,
+    /// The lookup stopped at the deterministic Python receiver-prefix bound.
+    /// The cause is content, but the answer is not a clean absence.
+    pub(super) has_receiver_prefix_bound: bool,
+    /// The dispatch stopped for an operational cause (snapshot, provider,
+    /// budget or cancellation), not for what the source contains. The
+    /// oracle publishes that stop as an unnamed `unresolved` boundary, which
+    /// is indistinguishable by class from the ordinary external residual an
+    /// authored summary may discharge, so the cause is kept here (#8971).
+    pub(super) has_operational_stop: bool,
+    /// Exact callee-token answer the first dispatch already resolved, when the
+    /// source projection retained exactly one observation for this site. A
+    /// consumer that can prove the same request/source/capture may use it
+    /// instead of resolving the callee token a second time.
+    pub(super) callee_binding:
+        Option<Box<brokk_bifrost_analysis::analyzer::usages::call_relations::CalleeTokenBinding>>,
+    /// Whether every retained dispatch boundary is a proven external target:
+    /// no truncated, unresolved or hierarchy-unenumerated boundary; every
+    /// boundary proven; every boundary that names no target external; and no
+    /// consulted import gap.
+    ///
+    /// The lookup status can leave `coverage` Open for an ordinary external
+    /// call whose workspace definition lookup found nothing. That is not a
+    /// possible missing callee, so a consumer may treat the arm set as the
+    /// whole answer when this holds even though coverage is Open. Unlike
+    /// `unnamed_boundaries`, the raw boundaries retain each proof, so this is
+    /// not re-derived from the lossy class projection.
+    pub(super) residual_proven_external: bool,
 }
 
 impl DispatchSiteAnswer {
+    /// A source span can correspond to several cleanup copies of one call.
+    pub(super) fn enclosing_callable(&self) -> Option<String> {
+        let mut callers = self
+            .call_contexts
+            .iter()
+            .map(|context| context.caller.as_ref());
+        let caller = callers.next()??;
+        (caller.is_callable() && callers.all(|candidate| candidate == Some(caller)))
+            .then(|| caller.fq_name().to_string())
+            .filter(|name| {
+                brokk_bifrost_rql_api::structural::results::valid_gap_site_callable(name)
+            })
+    }
+
     /// The answer for a site whose dispatch never ran to a published result.
     /// It states the typed reason and retains no arm.
     pub(super) fn interrupted(
@@ -262,6 +298,15 @@ impl DispatchSiteAnswer {
             // states no residual either; the interruption is the reason.
             unnamed_boundaries: Vec::new(),
             has_unnamed_external_import_boundary: false,
+            has_consulted_import_gap: false,
+            has_receiver_prefix_bound: false,
+            // An interruption is an operational stop: its empty boundary set
+            // must never discharge a residual.
+            has_operational_stop: true,
+            callee_binding: None,
+            // An interrupted dispatch published no boundary set at all, so it
+            // proves no external residual.
+            residual_proven_external: false,
         }
     }
 
@@ -281,6 +326,30 @@ impl DispatchSiteAnswer {
     }
 }
 
+/// Whether every retained boundary is a proven external target, so the
+/// visible arm set may be read as the whole dispatch answer without relying on
+/// the lookup status. Reads the raw boundaries, each with its own proof,
+/// rather than the lossy unnamed-boundary class projection.
+pub(super) fn residual_is_proven_external<'a>(
+    boundaries: impl IntoIterator<Item = &'a crate::analyzer::semantic::DispatchBoundary>,
+    has_consulted_import_gap: bool,
+) -> bool {
+    use crate::analyzer::semantic::DispatchBoundaryKind;
+    if has_consulted_import_gap {
+        return false;
+    }
+    boundaries.into_iter().all(|boundary| {
+        !matches!(
+            boundary.kind,
+            DispatchBoundaryKind::Truncated
+                | DispatchBoundaryKind::Unresolved
+                | DispatchBoundaryKind::HierarchyUnenumerated
+        ) && matches!(boundary.proof, ProofStatus::Proven)
+            && (boundary.kind.target_locator().is_some()
+                || matches!(boundary.kind, DispatchBoundaryKind::External(_)))
+    })
+}
+
 /// One dispatch arm: a materialized candidate, or a boundary that names a
 /// target the workspace does not materialize.
 #[derive(Debug, Clone)]
@@ -288,7 +357,8 @@ pub(super) struct DispatchArm {
     pub(super) call_context: usize,
     /// Exact source-backed target retained without pinning its artifact.
     pub(super) target_kind: Option<crate::analyzer::semantic::ProcedureKind>,
-    pub(super) target_procedure: Option<brokk_bifrost_flow::value_flow::DurableProcedureKey>,
+    pub(super) target_procedure:
+        Option<brokk_bifrost_analysis::analyzer::semantic::DurableProcedureKey>,
     /// The exact selected semantic locator. A local source procedure has no
     /// indexed CodeUnit, so its durable key and locator remain the typed join.
     pub(super) target_locator: Option<SemanticLocator>,
@@ -320,6 +390,12 @@ pub(super) struct DispatchArm {
     /// provenance path and carries no member identity at all.
     pub(super) unmaterialized_target: Option<UnmaterializedExternalTarget>,
     pub(super) proof: DispatchProof,
+    /// The oracle demoted a statically bound body because an open receiver
+    /// may dispatch to an override. An exact receiver proof may close it.
+    pub(super) override_demoted: bool,
+    /// The selected procedure is a static member. It has no dynamic receiver
+    /// dispatch, so open-receiver evidence cannot weaken its exact selection.
+    pub(super) static_member: bool,
     pub(super) completeness: DispatchCompleteness,
     pub(super) boundary_kind: Option<DispatchBoundaryClass>,
     pub(super) boundary_reason: Option<crate::analyzer::semantic::DispatchBoundaryPartialCause>,
@@ -379,7 +455,7 @@ impl From<&EvidenceCompleteness> for DispatchCompleteness {
 #[derive(Debug, Clone)]
 pub(super) struct DispatchCallContext {
     /// Exact semantic occurrence, including cleanup copies at one source span.
-    pub(super) call: Option<brokk_bifrost_flow::value_flow::DurableCallSiteKey>,
+    pub(super) call: Option<brokk_bifrost_flow_api::value_flow::model::DurableCallSiteKey>,
     /// Positive resolver proof that a call-shaped expression is a conversion.
     pub(super) proven_non_callable: bool,
     pub(super) residuals: Vec<crate::analyzer::semantic::DispatchBoundaryKind>,
@@ -417,6 +493,7 @@ pub(super) fn dispatch_expansions_for_input(
     range: Range,
     known_ast_id: Option<String>,
     targets: bool,
+    producer_unknown: Option<&mut bool>,
 ) -> Vec<PipelineExpansion> {
     let facts = coherent_trace_facts_for_file(traces, file);
     let Some((site_id, derived_ast_id)) = dispatch_site_identity(analyzer, file, range, facts)
@@ -437,6 +514,16 @@ pub(super) fn dispatch_expansions_for_input(
         enclosing: analyzer.enclosing_code_unit(file, &range),
         answer: Arc::new(answer),
     };
+    if targets && let Some(unknown) = producer_unknown {
+        *unknown |= !site.answer.coverage.is_exhaustive()
+            || !site.answer.unnamed_boundaries.is_empty()
+            || !site.answer.coverage_reasons.is_empty()
+            || site.answer.arms.iter().any(|arm| {
+                arm.proof != DispatchProof::Proven
+                    || arm.completeness != DispatchCompleteness::Complete
+                    || arm.boundary.is_some()
+            });
+    }
     if !targets {
         return vec![pipeline_expansion(PipelineValue::DispatchOutcome(
             Box::new(site),
@@ -445,6 +532,25 @@ pub(super) fn dispatch_expansions_for_input(
     if site.answer.has_unnamed_external_import_boundary {
         semantic.push_unnamed_external_boundary_diagnostic(file);
     }
+    if site.answer.has_consulted_import_gap {
+        semantic.push_consulted_import_gap_diagnostic(file);
+    }
+    if site.answer.has_receiver_prefix_bound {
+        semantic.push_dispatch_partial_diagnostic(
+            file,
+            "dispatch stopped at the deterministic Python receiver-prefix bound",
+        );
+    }
+    if site.answer.coverage == CandidateCoverage::Truncated {
+        semantic.push_truncated_dispatch_targets_diagnostic(file, incompleteness);
+    } else if site.answer.coverage == CandidateCoverage::Open
+        && site.answer.arms.is_empty()
+        && incompleteness.execution_cause().is_some()
+    {
+        semantic.push_interrupted_dispatch_targets_diagnostic(file, incompleteness);
+    }
+    // #18731: content Open residuals, whether empty or mixed, intentionally
+    // emit no diagnostic until whole/sliced projection parity is fixed.
     (0..site.answer.arms.len())
         .map(|ordinal| {
             pipeline_expansion(PipelineValue::DispatchTarget(Box::new(
@@ -523,16 +629,85 @@ pub(super) fn declaration_at_byte_range(
     range: std::ops::Range<usize>,
     file: &ProjectFile,
 ) -> Option<CodeUnit> {
-    let start = range.start;
-    let end = range.end;
-    let mut enclosing: Option<(usize, CodeUnit)> = None;
-    for unit in analyzer.get_declarations(file) {
+    declaration_at_byte_range_charged(analyzer, range, file, |_| {
+        Ok::<_, std::convert::Infallible>(())
+    })
+    .expect("infallible declaration selection")
+}
+
+/// Resolve one exact locator to exactly one declaration, with work admission.
+/// Enclosing-only or ambiguous ranges do not prove the lock identity.
+pub(super) fn declaration_at_locator_charged<F, E>(
+    analyzer: &dyn IAnalyzer,
+    locator: &SemanticLocator,
+    file: &ProjectFile,
+    declaration_names: &[crate::analyzer::languages::LockStorageDeclaration],
+    charge: F,
+) -> Result<Option<CodeUnit>, E>
+where
+    F: FnMut(usize) -> Result<(), E>,
+{
+    let span = locator.anchor().span();
+    let start = span.start_byte() as usize;
+    let end = span.end_byte() as usize;
+    let mut charge = charge;
+    charge(1)?;
+    charge(declaration_names.len())?;
+    let matching: Vec<_> = declaration_names
+        .iter()
+        .filter_map(|(name, declaration)| (*name == (start, end)).then_some(*declaration))
+        .collect();
+    let declarations = analyzer.get_declarations(file);
+    charge(declarations.len())?;
+    let mut selected = None;
+    for unit in declarations {
+        charge(1)?;
         if unit.is_synthetic() || unit.is_file_scope() {
             continue;
         }
-        for range in analyzer.ranges_of(&unit) {
+        let ranges = analyzer.ranges_of(&unit);
+        charge(ranges.len())?;
+        charge(matching.len())?;
+        if ranges
+            .iter()
+            .any(|range| matching.contains(&(range.start_byte, range.end_byte)))
+        {
+            match &selected {
+                Some(previous) if previous != &unit => return Ok(None),
+                None => selected = Some(unit),
+                _ => {}
+            }
+        }
+    }
+    Ok(selected)
+}
+
+fn declaration_at_byte_range_charged<F, E>(
+    analyzer: &dyn IAnalyzer,
+    range: std::ops::Range<usize>,
+    file: &ProjectFile,
+    mut charge: F,
+) -> Result<Option<CodeUnit>, E>
+where
+    F: FnMut(usize) -> Result<(), E>,
+{
+    charge(1)?;
+    let start = range.start;
+    let end = range.end;
+    let mut enclosing: Option<(usize, CodeUnit)> = None;
+    let declarations = analyzer.get_declarations(file);
+    charge(declarations.len())?;
+    for unit in declarations {
+        charge(1)?;
+        if unit.is_synthetic() || unit.is_file_scope() {
+            continue;
+        }
+        let ranges = analyzer.ranges_of(&unit);
+        charge(ranges.len())?;
+        for range in ranges {
+            charge(1)?;
             if range.start_byte == start && range.end_byte == end {
-                return Some(unit);
+                return Ok(Some(unit));
             }
             if range.start_byte > start || range.end_byte < end {
                 continue;
@@ -545,7 +720,7 @@ pub(super) fn declaration_at_byte_range(
             }
         }
     }
-    enclosing.map(|(_, unit)| unit)
+    Ok(enclosing.map(|(_, unit)| unit))
 }
 
 /// The semantic identity of one dispatch arm's target.
@@ -566,4 +741,70 @@ pub(super) fn target_identity(
     }
     semantic::push_locator_bytes(&mut digest, locator);
     digest.finish().to_string()
+}
+
+#[cfg(test)]
+mod residual_tests {
+    use super::residual_is_proven_external;
+    use crate::analyzer::semantic::{
+        DispatchBoundary, DispatchBoundaryKind, EvidenceCompleteness, ProofStatus,
+    };
+    use brokk_bifrost_test_macros::hardwon;
+
+    fn boundary(kind: DispatchBoundaryKind, proof: ProofStatus) -> DispatchBoundary {
+        DispatchBoundary {
+            kind,
+            executed_external_target: None,
+            from_import_boundary: false,
+            external_callee_identity: None,
+            exact_external_target: None,
+            unmaterialized_external_target: None,
+            proof,
+            completeness: EvidenceCompleteness::Complete,
+            partial_cause: None,
+            provenance: Box::new([]),
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#13611: an unproven unnamed external boundary could suppress the unclassified-return diagnostic"
+    )]
+    fn residual_is_proven_external_requires_every_boundary_proven() {
+        assert!(residual_is_proven_external(
+            [&boundary(
+                DispatchBoundaryKind::External(None),
+                ProofStatus::Proven
+            )],
+            false
+        ));
+        assert!(!residual_is_proven_external(
+            [&boundary(
+                DispatchBoundaryKind::External(None),
+                ProofStatus::Unproven("missing target identity".into())
+            )],
+            false
+        ));
+        assert!(!residual_is_proven_external(
+            [&boundary(
+                DispatchBoundaryKind::Unresolved,
+                ProofStatus::Proven
+            )],
+            false
+        ));
+        assert!(!residual_is_proven_external(
+            [&boundary(
+                DispatchBoundaryKind::Truncated,
+                ProofStatus::Proven
+            )],
+            false
+        ));
+        assert!(!residual_is_proven_external(
+            [&boundary(
+                DispatchBoundaryKind::External(None),
+                ProofStatus::Proven
+            )],
+            true
+        ));
+    }
 }

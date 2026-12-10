@@ -6,22 +6,22 @@ use brokk_bifrost_store_api::resolution::ResolutionCompletion;
 use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason;
 use brokk_bifrost_store_api::resolution::SemanticId;
 
-use crate::analyzer::store::{
-    AnalyzerStore, PersistBatchTargets, WorkspaceConfigurationInput, WorkspaceFileRow,
-};
 use crate::analyzer::store_support::rust_root_test_support::parsed_operation_state;
 use crate::analyzer::tree_sitter_analyzer::LanguageAdapter;
 use brokk_bifrost_core::analyzer::resolution_facts::FileResolutionFacts;
+use brokk_bifrost_store::analyzer::store::{
+    AnalyzerStore, PersistBatchTargets, WorkspaceConfigurationInput, WorkspaceFileRow,
+};
 use brokk_bifrost_store_api::snapshot::WorkspaceId;
 use git2::{ObjectType, Oid};
 
-use crate::analyzer::store::WorkspacePackageFileRow;
+use crate::analyzer::store_bridge::AnalyzerStoreEngineExt;
+use brokk_bifrost_store::analyzer::store::WorkspacePackageFileRow;
 #[cfg(test)]
 #[cfg(not(test))]
-use crate::analyzer::store::resolution_operation::nominal_reverse_rows::{
+use brokk_bifrost_store::analyzer::store::resolution_operation::nominal_reverse_rows::{
     NominalReverseCandidateOutcome, NominalReverseConfirmed,
 };
-use crate::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
 #[doc(hidden)]
 pub const JAVA_ROOT_CONSUMER_PATH: &str = "src/use/Use.java";
@@ -120,8 +120,9 @@ pub fn publish_shared_jvm_consumer<A: LanguageAdapter>(
         state,
     )
     .unwrap();
-    let (outcomes, _) =
-        store.persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION);
+    let (outcomes, _) = store
+        .persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION)
+        .unwrap();
     assert!(
         outcomes.iter().all(|outcome| outcome.error.is_none()),
         "{outcomes:?}"

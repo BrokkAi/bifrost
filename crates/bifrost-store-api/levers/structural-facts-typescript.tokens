@@ -1,0 +1,4 @@
+# Append structural facts format changes for this language here.
+17677-inside-iteration
+19257-jsts-wrapped-callee-spine
+19880-jsts-object-literal-element-coverage

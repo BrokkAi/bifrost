@@ -1,5 +1,80 @@
 // Keep the moved Go regression's original ancestor-relative fixture path.
+
+/// Tests that save an edit to disk and then want the warm analyzer to observe
+/// it must not take a request clone: a clone keeps the live snapshot it
+/// indexed, while a saved-disk workflow re-lists and re-derives the files.
+#[cfg(test)]
+pub(crate) trait SavedEditAnalyzer {
+    fn with_saved_edits(
+        &self,
+        project: std::sync::Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
+    ) -> Self;
+}
+
+#[cfg(test)]
+impl SavedEditAnalyzer for brokk_bifrost_rust_analysis::RustAnalyzer {
+    fn with_saved_edits(
+        &self,
+        _project: std::sync::Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
+    ) -> Self {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
+        self.update_all()
+    }
+}
+
+#[cfg(test)]
+impl SavedEditAnalyzer for brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer {
+    fn with_saved_edits(
+        &self,
+        _project: std::sync::Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
+    ) -> Self {
+        self.update_all()
+    }
+}
 use brokk_bifrost_go_analysis::persist_live_go_sources_for_test;
+
+fn ensure_test_analyzer_resolution(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+) {
+    let cancellation = brokk_bifrost_core::CancellationToken::new();
+    let outcome = analyzer
+        .ensure_resolution_for_tool(&cancellation, &cancellation)
+        .expect("test resolution");
+    assert!(
+        matches!(
+            outcome,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{outcome:?}"
+    );
+}
+
+fn build_resolution_workspace_for_test(
+    project: std::sync::Arc<dyn brokk_bifrost_analysis::analyzer::Project>,
+    config: brokk_bifrost_analysis::analyzer::AnalyzerConfig,
+    context: brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::AnalyzerStoreContext,
+) -> Result<
+    brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer,
+    brokk_bifrost_analysis::analyzer::store::StoreError,
+> {
+    use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+    let workspace =
+        brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer::build_with_store_context_for_test(
+            project, config, context,
+        )?;
+    let languages = workspace
+        .analyzer()
+        .languages()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let cancellation = brokk_bifrost_core::CancellationToken::new();
+    match workspace.ensure_resolution_for_languages(&languages, &cancellation, &cancellation)? {
+        ResolutionEnsureOutcome::Ready(_) => Ok(workspace),
+        outcome => Err(brokk_bifrost_analysis::analyzer::store::StoreError::new(
+            format!("resolution fixture was not ready: {outcome:?}"),
+        )),
+    }
+}
 
 // Re-execute discovery-sensitive goldens without changing this process's environment.
 fn run_with_empty_java_home(test: &str) -> bool {
@@ -20,22 +95,31 @@ fn run_with_empty_java_home(test: &str) -> bool {
     true
 }
 
+/// One concrete store as the engine-visible shared handle analysis holds.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn shared_store_for_test(
+    store: std::sync::Arc<brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore>,
+) -> std::sync::Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore> {
+    store
+}
+
 /// Request canonical replacement rather than adoption of a healthy source.
 fn repair_parsed_source<
     A: brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter,
 >(
-    store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+    store: &brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore,
     key: &brokk_bifrost_core::gitblob::BlobKey,
     adapter: &A,
     state: &brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState,
-) -> brokk_bifrost_analysis::analyzer::store::Result<()> {
+) -> brokk_bifrost_store::analyzer::store::Result<()> {
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
-    let prepared = brokk_bifrost_analysis::analyzer::store::AnalyzerStore::prepare_parsed_blob(
-        key,
-        store.current_generation(&key.lang)?,
-        adapter,
-        std::sync::Arc::new(state.clone()),
-    )?;
+    let prepared =
+        brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::prepare_parsed_blob(
+            key,
+            store.current_generation(&key.lang)?,
+            adapter,
+            std::sync::Arc::new(state.clone()),
+        )?;
     store.ensure_prepared_resolution_epochs(std::slice::from_ref(&prepared))?;
     store.repair_prepared_blob(prepared)
 }
@@ -49,24 +133,28 @@ mod declaration_candidates;
 mod declaration_inventory_bounds;
 mod declaration_limits;
 mod definition_index_inventory;
-mod derivation_identity_upgrade;
+mod escaped_identifier_rename;
 mod extern_crate_native_scope;
 mod go_native_graph;
-mod go_retained_receiver_oracle;
 mod hit_path_read_parity;
 mod ignore_membership;
-mod overlay_bounded_declarations;
 mod point_latency;
 mod program_point_selection;
+mod python_dependency_discovery_carry;
+mod retained_receiver_oracle;
 mod retained_source_queries;
 mod rust_crate_context;
 mod rust_crates;
 mod rust_derivation_replay;
+mod rust_derivation_verify;
 mod rust_manifest_update;
 mod rust_native_graph;
+mod rust_overlay_read_completion;
 mod rust_selected_shadow;
+mod rust_summary_legacy_read_gate;
 mod rust_topology_coordinate_census;
 mod rust_unit_summaries;
+mod scoped_selection_listing;
 mod site_context;
 mod tree_sitter_analyzer;
 mod workspace_analyzer_lifecycle;
@@ -106,8 +194,6 @@ mod language_table_workspace_graph;
 
 mod ruby_reference_edges;
 
-mod go_module_overlay;
-
 mod csharp_demand;
 mod csharp_imports;
 mod csharp_namespaces;
@@ -131,6 +217,7 @@ mod php_call_sites;
 mod cpp_extraction;
 
 mod cpp_semantic;
+mod go_analyzer_semantic_workspace_oracle_escape;
 mod python_analyzer_jvm_external;
 mod python_analyzer_semantic_icfg;
 mod python_analyzer_semantic_model_overlay;
@@ -214,6 +301,8 @@ mod rust_analyzer_store_resolution_operation_rust_reverse_rows_tests;
 mod rust_analyzer_store_resolution_operation_unit_summary_tests;
 
 mod rust_analyzer_store_resolution_producer_tests;
+mod rust_glob_sources_equivalence_tests;
+
 mod rust_import_provenance_tests;
 
 mod rust_analyzer_store_resolution_publication_tests;
@@ -447,7 +536,6 @@ mod jvm_registry_analyzer_structural_occurrence_rows_tests;
 mod jvm_registry_analyzer_structural_reference_edges_tests;
 mod jvm_registry_analyzer_usages_call_relations_tests;
 mod jvm_registry_analyzer_usages_get_definition_call_sites_tests;
-mod jvm_registry_analyzer_workspace_tests;
 
 pub(crate) mod jvm_generated_fixture;
 
@@ -459,3 +547,26 @@ mod structural_rows_dump;
 mod usage_answer_coverage;
 
 mod workspace_selection;
+
+mod rust_reverse_exports_summary_id_tests;
+
+#[cfg(test)]
+pub(crate) fn prepare_python_resolution(
+    workspace: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer,
+) {
+    let token = brokk_bifrost_analysis::CancellationToken::new();
+    let result = workspace
+        .ensure_resolution_for_languages(
+            &[brokk_bifrost_core::analyzer::Language::Python],
+            &token,
+            &token,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{result:?}"
+    );
+}

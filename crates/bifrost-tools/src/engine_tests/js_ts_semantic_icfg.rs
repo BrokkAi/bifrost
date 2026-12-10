@@ -966,6 +966,23 @@ mod js_ts_extraction_tests {
                 ),
             ],
         );
+        // This fixture bypasses the production semantic choke points, so it
+        // ensures the stored IR the oracle reads directly.
+        let ensure = fixture
+            .analyzer
+            .ensure_semantic_ir_for_languages(
+                &[brokk_bifrost_core::analyzer::model::Language::Rust],
+                &CancellationToken::default(),
+                &CancellationToken::default(),
+            )
+            .expect("ensure fixture semantic IR");
+        assert!(
+            matches!(
+                ensure,
+                brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)
+            ),
+            "{ensure:?}"
+        );
         let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
         let cancellation = CancellationToken::default();
         let mut setup = SemanticBudget::default();
@@ -1074,7 +1091,7 @@ mod js_ts_extraction_tests {
                 assert!(completion.captured_read_incompleteness().iter().any(|reason| matches!(
                     reason,
                     brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                        cause: Some(brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Budget),
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(_),
                         ..
                     }
                 )));
@@ -1281,6 +1298,7 @@ mod js_ts_extraction_tests {
         mismatched_boundary.boundaries = vec![CallBoundary {
             origin: other_call,
             dispatch: DispatchBoundary {
+                executed_external_target: None,
                 from_import_boundary: false,
                 kind: DispatchBoundaryKind::Unresolved,
                 external_callee_identity: None,

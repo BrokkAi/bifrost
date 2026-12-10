@@ -12,9 +12,9 @@ mod rust_departing_wave2_root_tests {
 
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::RustRootHalfScope;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::RustRootHalfScope;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperation;
 
     use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedRootPathHalf;
 
@@ -22,10 +22,10 @@ mod rust_departing_wave2_root_tests {
 
     use brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_privacy::read_selected_rust_declaration_authority_with_cancellation;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_privacy::read_selected_rust_declaration_authority_with_cancellation;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::rust_root_test_support::site_for_identifier as site_for_identifier;
-use std::path::Path;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::rust_root_test_support::site_for_identifier;
+    use std::path::Path;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::BindingNodeId;
 
@@ -192,7 +192,7 @@ use std::path::Path;
         let definition_site = persisted_target_source_site(&fixture);
         let lexical = operation.ready.lexical_source();
         let locate = |path, site, role| {
-            let brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome::Found(found) =
+            let brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome::Found(found) =
             lexical
                 .lookup_semantic_sites(
                     &SelectedSemanticLocator::new("rust", path, site, role),
@@ -311,7 +311,7 @@ use std::path::Path;
             ResolutionNamespace::Value,
         );
         let lexical = operation.ready.lexical_source();
-        let brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome::Found(found) =
+        let brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome::Found(found) =
         lexical
             .lookup_semantic_sites(
                 &SelectedSemanticLocator::new(
@@ -331,7 +331,7 @@ use std::path::Path;
         let reference = found[0].semantic();
         let definition = SemanticId::shared_name(SharedNameId::interned(0));
         let policy =
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_access::RustCrateAccessPolicy::new(Vec::new(), Vec::new(), SemanticId::for_test(b"shared-rust-access-candidate"));
+        brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_access::RustCrateAccessPolicy::new(Vec::new(), Vec::new(), SemanticId::for_test(b"shared-rust-access-candidate"));
         let source = operation.ready.typed_source();
         let mut access_rows = Vec::new();
         let mut collect = |rows: &[brokk_bifrost_analysis::analyzer::resolution::fact_source::DeclarationAccessRow]| {
@@ -506,11 +506,6 @@ use std::path::Path;
             .store
             .conn
             .execute_fixture(move |connection| {
-                connection
-                    .execute_batch(
-                        "DROP TRIGGER source_native_declaration_bridges_no_delete_after_seal",
-                    )
-                    .expect("allow missing-bridge fixture mutation");
                 connection.execute(
                     "DELETE FROM source_native_declaration_bridges
               WHERE blob_id = ?1 AND source_site = ?2",
@@ -559,12 +554,7 @@ use std::path::Path;
         fixture
             .store
             .conn
-            .execute(move |connection| {
-                connection
-                    .execute_batch(
-                        "DROP TRIGGER source_rust_declaration_properties_no_delete_after_seal",
-                    )
-                    .expect("allow missing-property fixture mutation");
+            .execute_fixture(move |connection| {
                 connection.execute(
                     "DELETE FROM source_rust_declaration_properties
               WHERE blob_id = ?1 AND declaration_id = ?2",
@@ -643,7 +633,7 @@ use std::path::Path;
         let operation = fixture.open_ready(&cancellation);
         let lexical = operation.ready.lexical_source();
         let locate = |site, role| {
-            let brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome::Found(found) =
+            let brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome::Found(found) =
             lexical
                 .lookup_semantic_sites(
                     &SelectedSemanticLocator::new("rust", RUST_ROOT_CONSUMER_PATH, site, role),
@@ -762,5 +752,133 @@ use std::path::Path;
             .unwrap();
         assert_eq!(sites, vec![expected]);
         eprintln!("B1 exact trait contract definition/kind/site={rows:?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#17380: decode_cfg panicked on malformed persisted cfg instead of StoreError::corrupt"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: the fixture reads a mount blob id to corrupt rows; not an answer"
+    )]
+    fn corrupt_persisted_rust_authority_jsonb_fails_closed() {
+        use brokk_bifrost_analysis::analyzer::resolution::fact_source::{
+            LoweredRustDeclarationAuthority, LoweredRustReferenceContext, SelectedTypedRow,
+        };
+        use brokk_bifrost_store::analyzer::store::sealed_families::Fixture;
+
+        let mut fixture = RustRootResolutionOperationFixture::new();
+        let (_, facts) = fixture.replace_persisted_consumer_source(
+            "pub(crate) fn target() {} pub fn caller() { target(); }",
+        );
+        let reference_site = site_for_identifier(
+            &facts,
+            "target",
+            ResolutionIdentifierRole::Reference,
+            ResolutionNamespace::Value,
+        );
+        let definition_site = site_for_identifier(
+            &facts,
+            "target",
+            ResolutionIdentifierRole::Declaration,
+            ResolutionNamespace::Value,
+        );
+        let cancellation = CancellationToken::new();
+        let operation = fixture.open_ready(&cancellation);
+        let lexical = operation.ready.lexical_source();
+        let locate = |site, role| {
+            let brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome::Found(found) = lexical
+                .lookup_semantic_sites(
+                    &SelectedSemanticLocator::new("rust", RUST_ROOT_CONSUMER_PATH, site, role),
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                ).unwrap() else { panic!("selected source site") };
+            assert_eq!(found.len(), 1);
+            found[0].semantic()
+        };
+        let reference = locate(reference_site, LoweredSemanticRole::Reference);
+        let definition = locate(definition_site, LoweredSemanticRole::Definition);
+        let typed = operation.ready.typed_source();
+        let read_reference = || {
+            let mut rows = Vec::new();
+            let result = typed.visit_rust_reference_context_pages(
+                TypedFactRequest::new(&[reference]),
+                &cancellation,
+                &mut FactPageVisitor::new(&mut |page: &[SelectedTypedRow<
+                    LoweredRustReferenceContext,
+                >]| {
+                    rows.extend_from_slice(page);
+                    Ok(true)
+                }),
+            );
+            (rows, result)
+        };
+        let read_definition = || {
+            let mut rows = Vec::new();
+            let result = typed.visit_rust_declaration_authority_pages(
+                TypedFactRequest::new(&[definition]),
+                &cancellation,
+                &mut FactPageVisitor::new(&mut |page: &[SelectedTypedRow<
+                    LoweredRustDeclarationAuthority,
+                >]| {
+                    rows.extend_from_slice(page);
+                    Ok(true)
+                }),
+            );
+            (rows, result)
+        };
+        let (rows, result) = read_reference();
+        assert!(result.unwrap().is_exhausted());
+        assert_eq!(rows.len(), 1);
+        let (rows, result) = read_definition();
+        assert!(result.unwrap().is_exhausted());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].row().visibility(), Some(&RustVisibility::Crate));
+
+        let blob_id: i64 = operation
+            .ready
+            .inventory
+            .connection()
+            .query_row(
+                "SELECT blob_id FROM temp.selected_resolution_mounts WHERE mount_ordinal=?1",
+                [reference.ordinal().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reference.ordinal(), definition.ordinal());
+        let update = |sql: &str, semantic: SemanticId, value: &str| {
+            let conn = fixture.store.conn.lock().unwrap();
+            let _fixture_writes = Fixture::new(&conn);
+            let count = conn
+                .execute(sql, params![value, blob_id, semantic.local_key().unwrap()])
+                .unwrap();
+            assert_eq!(count, 1);
+        };
+        let reference_sql = "UPDATE resolution_rust_reference_contexts SET cfg_condition=jsonb(?1) WHERE blob_id=?2 AND semantic_key=?3";
+        let cfg_sql = "UPDATE resolution_rust_declaration_authorities SET cfg_condition=jsonb(?1) WHERE blob_id=?2 AND semantic_key=?3";
+        let visibility_sql = "UPDATE resolution_rust_declaration_authorities SET visibility=jsonb(?1) WHERE blob_id=?2 AND semantic_key=?3";
+        for malformed in [r#"["bogus"]"#, r#"["atom",1]"#, r#"["always",1]"#] {
+            update(reference_sql, reference, malformed);
+            let (rows, result) = read_reference();
+            let error = result.expect_err("corrupt reference cfg");
+            assert!(error.is_corrupt(), "{malformed}: {error:?}");
+            assert!(rows.is_empty());
+        }
+        for malformed in [r#"["bogus"]"#, r#"["atom",1]"#, r#"["always",1]"#] {
+            update(cfg_sql, definition, malformed);
+            let (rows, result) = read_definition();
+            let error = result.expect_err("corrupt declaration cfg");
+            assert!(error.is_corrupt(), "{malformed}: {error:?}");
+            assert!(rows.is_empty());
+        }
+        update(cfg_sql, definition, r#"["always"]"#);
+        for malformed in [r#"["bogus"]"#, r#"["in",1]"#, r#"["crate",1]"#] {
+            update(visibility_sql, definition, malformed);
+            let (rows, result) = read_definition();
+            let error = result.expect_err("corrupt declaration visibility");
+            assert!(error.is_corrupt(), "{malformed}: {error:?}");
+            assert!(rows.is_empty());
+        }
     }
 }

@@ -47,11 +47,73 @@ use crate::java::declarations::{collect_type_identifiers, java_package_fq, parse
 use crate::java::import_split::{
     JavaImportInventory, JavaImportSplitGap, prove_java_single_type_import,
 };
-use crate::java::imports::{import_package, non_static_import_path, static_import_path};
+use crate::java::imports::{non_static_import_path, static_import_path};
 use crate::proof::JvmRetainedExternalIndex;
 
 /// The package whose types every Java file sees without importing them.
 const JAVA_IMPLICIT_IMPORT_PACKAGE: &str = "java.lang";
+
+/// Each callback may stop a tier even without a target (for example, a
+/// single-type import whose declaration is unavailable).
+#[derive(Clone, Copy)]
+pub(crate) enum JavaTypeTier {
+    Lexical,
+    SingleImport,
+    SamePackage,
+    OnDemand,
+    JavaLang,
+}
+
+pub(crate) fn resolve_java_type_tiers<T>(
+    mut resolve: impl FnMut(JavaTypeTier) -> Option<T>,
+) -> Option<T> {
+    use JavaTypeTier::*;
+    for tier in [Lexical, SingleImport, SamePackage, OnDemand, JavaLang] {
+        if let Some(result) = resolve(tier) {
+            return Some(result);
+        }
+    }
+    None
+}
+
+/// Exclude only a proven inaccessible top-level type. Missing or conflicting
+/// visibility facts keep the candidate in the tier.
+pub(crate) fn java_on_demand_type_accessible(
+    source: &dyn CodeUnitIndex,
+    importing_package: Option<&str>,
+    unit: &CodeUnit,
+) -> bool {
+    use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
+    if unit.declaration_segment_count() != 1
+        || importing_package.is_none_or(|p| p == unit.package_name())
+    {
+        return true;
+    }
+    let metadata = source.signature_metadata(unit);
+    if metadata.is_empty() {
+        return true;
+    }
+    !metadata.iter().all(|m| {
+        matches!(
+            m.callable_declared_visibility(),
+            Some(
+                DeclaredVisibility::PackagePrivate
+                    | DeclaredVisibility::Private
+                    | DeclaredVisibility::Protected
+            )
+        )
+    })
+}
+
+/// Visibility only distinguishes competing bindings; a lone indexed type
+/// retains the original answer without a metadata read.
+fn java_has_multiple_type_bindings<'a>(units: impl IntoIterator<Item = &'a CodeUnit>) -> bool {
+    let mut units = units.into_iter();
+    let Some(first) = units.next() else {
+        return false;
+    };
+    units.any(|unit| unit.fq() != first.fq())
+}
 
 /// The analyzer-resident products Java's language logic resolves through, on
 /// top of the three core capability traits it reads declarations, imports and
@@ -543,94 +605,125 @@ pub fn resolve_java_usage_type_components_in(
     let candidate = |segments: &[String]| java_usage_type_candidates_at(definitions, segments);
 
     let imports = source.import_info_of(token, file);
-    let mut explicit_routes = Vec::new();
-    for import in &imports {
-        let Some(import_path) = non_static_import_path(import) else {
-            continue;
-        };
-        if import.is_wildcard
-            || import.identifier.as_deref() != components.first().map(String::as_str)
-        {
-            continue;
-        }
-        let mut imported = import_path.segments.clone();
-        imported.extend_from_slice(&components[1..]);
-        if !explicit_routes.contains(&imported) {
-            explicit_routes.push(imported);
-        }
-    }
-    if !explicit_routes.is_empty() {
-        // Two written single-type imports that bind the same simple name stay
-        // ambiguous even if only one route currently has an indexed target.
-        if explicit_routes.len() != 1 {
-            return None;
-        }
-        return java_single_usage_type_candidate(candidate(&explicit_routes[0]));
-    }
+    resolve_java_type_tiers(|tier| match tier {
+        JavaTypeTier::SingleImport => {
+            let mut explicit_routes = Vec::new();
+            for import in &imports {
+                let Some(import_path) = non_static_import_path(import) else {
+                    continue;
+                };
+                if import.is_wildcard
+                    || import.identifier.as_deref() != components.first().map(String::as_str)
+                {
+                    continue;
+                }
+                let mut imported = import_path.segments.clone();
+                imported.extend_from_slice(&components[1..]);
+                if !explicit_routes.contains(&imported) {
+                    explicit_routes.push(imported);
+                }
+            }
+            if !explicit_routes.is_empty() {
+                // Two written single-type imports that bind the same simple name stay
+                // ambiguous even if only one route currently has an indexed target.
+                if explicit_routes.len() != 1 {
+                    return Some(None);
+                }
+                return Some(java_single_usage_type_candidate(candidate(
+                    &explicit_routes[0],
+                )));
+            }
 
-    if components.len() > 1 {
-        let qualified = candidate(components);
-        if !qualified.is_empty() {
-            return java_single_usage_type_candidate(qualified);
+            None
         }
-    }
+        JavaTypeTier::SamePackage => {
+            if components.len() > 1 {
+                let qualified = candidate(components);
+                if !qualified.is_empty() {
+                    return Some(java_single_usage_type_candidate(qualified));
+                }
+            }
 
-    let package_name = source
-        .cached_package_name(file)
-        .unwrap_or_else(|| Arc::from(""));
-    let package = java_package_fq(&package_name);
-    let interner = segment_interner();
-    let mut same_package = package;
-    for (ordinal, component) in components.iter().enumerate() {
-        let kind = if ordinal == 0 {
-            SegmentKind::Type
-        } else {
-            SegmentKind::Nested
-        };
-        same_package.push(interner.intern(component, kind));
-    }
-    let same_package_segments = same_package
-        .segments()
-        .iter()
-        .map(|&segment| interner.resolve(segment).0.to_owned())
-        .collect::<Vec<_>>();
-    let same_package = candidate(&same_package_segments);
-    if !same_package.is_empty() {
-        return java_single_usage_type_candidate(same_package);
-    }
+            let package_name = source
+                .cached_package_name(file)
+                .unwrap_or_else(|| Arc::from(""));
+            let package = java_package_fq(&package_name);
+            let interner = segment_interner();
+            let mut same_package = package;
+            for (ordinal, component) in components.iter().enumerate() {
+                let kind = if ordinal == 0 {
+                    SegmentKind::Type
+                } else {
+                    SegmentKind::Nested
+                };
+                same_package.push(interner.intern(component, kind));
+            }
+            let same_package_segments = same_package
+                .segments()
+                .iter()
+                .map(|&segment| interner.resolve(segment).0.to_owned())
+                .collect::<Vec<_>>();
+            let same_package = candidate(&same_package_segments);
+            if !same_package.is_empty() {
+                return Some(java_single_usage_type_candidate(same_package));
+            }
 
-    let mut wildcard_routes = Vec::new();
-    for import in &imports {
-        let Some(import_path) = non_static_import_path(import) else {
-            continue;
-        };
-        if !import.is_wildcard {
-            continue;
+            None
         }
-        let mut imported = import_path.segments.clone();
-        imported.extend_from_slice(components);
-        if !wildcard_routes.contains(&imported) {
-            wildcard_routes.push(imported);
+        JavaTypeTier::OnDemand => {
+            let mut wildcard_routes = Vec::new();
+            for import in &imports {
+                let Some(import_path) = non_static_import_path(import) else {
+                    continue;
+                };
+                if !import.is_wildcard {
+                    continue;
+                }
+                let mut imported = import_path.segments.clone();
+                imported.extend_from_slice(components);
+                if !wildcard_routes.contains(&imported) {
+                    wildcard_routes.push(imported);
+                }
+            }
+            let mut route_candidates = wildcard_routes
+                .iter()
+                .map(|route| candidate(route))
+                .collect::<Vec<_>>();
+            if java_has_multiple_type_bindings(route_candidates.iter().flatten()) {
+                let package = source.cached_package_name(file);
+                for candidates in &mut route_candidates {
+                    candidates.retain(|unit| {
+                        java_on_demand_type_accessible(source, package.as_deref(), unit)
+                    });
+                }
+            }
+            let mut wildcard_candidates = Vec::new();
+            for candidates in route_candidates {
+                if candidates.is_empty() {
+                    continue;
+                }
+                let Some(route_candidate) = java_single_usage_type_candidate(candidates) else {
+                    return Some(None);
+                };
+                if wildcard_candidates
+                    .iter()
+                    .any(|candidate: &CodeUnit| candidate.fq() != route_candidate.fq())
+                {
+                    return Some(None);
+                }
+                if !wildcard_candidates.contains(&route_candidate) {
+                    wildcard_candidates.push(route_candidate);
+                }
+            }
+            if wildcard_candidates.is_empty() {
+                None
+            } else {
+                Some(java_single_usage_type_candidate(wildcard_candidates))
+            }
         }
-    }
-    let mut wildcard_candidates = Vec::new();
-    for route in wildcard_routes {
-        let route_candidates = candidate(&route);
-        if route_candidates.is_empty() {
-            continue;
-        }
-        let route_candidate = java_single_usage_type_candidate(route_candidates)?;
-        if wildcard_candidates
-            .iter()
-            .any(|candidate: &CodeUnit| candidate.fq() != route_candidate.fq())
-        {
-            return None;
-        }
-        if !wildcard_candidates.contains(&route_candidate) {
-            wildcard_candidates.push(route_candidate);
-        }
-    }
-    java_single_usage_type_candidate(wildcard_candidates)
+        JavaTypeTier::Lexical | JavaTypeTier::JavaLang => None,
+    })
+    .flatten()
 }
 
 /// Read every declaration indexed under the terminal type identifier, then
@@ -822,6 +915,11 @@ pub fn resolve_java_usage_type_component_candidates_in(
             }
         }
     }
+    if java_has_multiple_type_bindings(&wildcard_candidates) {
+        let package = source.cached_package_name(file);
+        wildcard_candidates
+            .retain(|unit| java_on_demand_type_accessible(source, package.as_deref(), unit));
+    }
     if !wildcard_candidates.is_empty() {
         if wildcard_candidates.len() == 1 {
             // java.lang is an implicit peer in this tier. The source-only
@@ -960,85 +1058,104 @@ pub fn resolve_java_type_name_with(
     }
 
     let imports = source.import_info_of(token, file);
-    for import in &imports {
-        let Some(import_path) = non_static_import_path(import) else {
-            continue;
-        };
-        if import.is_wildcard {
-            continue;
-        }
-        let Some(imported_name) = import.identifier.as_deref() else {
-            continue;
-        };
-        // A matching single-type import constrains this name even when its
-        // declaration is outside the indexed workspace. The path's
-        // package-prefix splits decide which declaration it means: a proven
-        // split answers with its top-level type, and an unproven one keeps
-        // every reading as a peer (issue #1602) instead of promoting whichever
-        // declaration the rendered lookup listed first.
-        if normalized == imported_name {
-            let proof = prove_java_single_type_import(&import_path.segments, inventory);
-            source.trace_explicit_import_win(
-                file,
-                normalized,
-                proof.single_target().as_ref(),
-                &imports,
-            );
-            return proof.targets();
-        }
-        if let Some(rest) = normalized
-            .strip_prefix(imported_name)
-            .and_then(|rest| rest.strip_prefix('.'))
-        {
-            let nested_fqn = format!("{}.{rest}", import_path.render_segments("."));
-            let unit = inventory.classes_at(&nested_fqn).into_iter().next();
-            source.trace_explicit_import_win(file, normalized, unit.as_ref(), &imports);
-            return unit.into_iter().collect();
-        }
-    }
+    resolve_java_type_tiers(|tier| match tier {
+        JavaTypeTier::SingleImport => {
+            for import in &imports {
+                let Some(import_path) = non_static_import_path(import) else {
+                    continue;
+                };
+                if import.is_wildcard {
+                    continue;
+                }
+                let Some(imported_name) = import.identifier.as_deref() else {
+                    continue;
+                };
+                // A matching single-type import constrains this name even when its
+                // declaration is outside the indexed workspace. The path's
+                // package-prefix splits decide which declaration it means: a proven
+                // split answers with its top-level type, and an unproven one keeps
+                // every reading as a peer (issue #1602) instead of promoting whichever
+                // declaration the rendered lookup listed first.
+                if normalized == imported_name {
+                    let proof = prove_java_single_type_import(&import_path.segments, inventory);
+                    source.trace_explicit_import_win(
+                        file,
+                        normalized,
+                        proof.single_target().as_ref(),
+                        &imports,
+                    );
+                    return Some(proof.targets());
+                }
+                if let Some(rest) = normalized
+                    .strip_prefix(imported_name)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                {
+                    let nested_fqn = format!("{}.{rest}", import_path.render_segments("."));
+                    let unit = inventory.classes_at(&nested_fqn).into_iter().next();
+                    source.trace_explicit_import_win(file, normalized, unit.as_ref(), &imports);
+                    return Some(unit.into_iter().collect());
+                }
+            }
 
-    let mut wildcard_candidates: Vec<CodeUnit> = Vec::new();
-    for import in &imports {
-        let Some(import_path) = non_static_import_path(import) else {
-            continue;
-        };
-        if !import.is_wildcard {
-            continue;
+            None
         }
-        let fqn = format!("{}.{normalized}", import_path.render_segments("."));
-        if let Some(unit) = inventory.classes_at(&fqn).into_iter().next()
-            && !wildcard_candidates.contains(&unit)
-        {
-            wildcard_candidates.push(unit);
+        JavaTypeTier::SamePackage => {
+            let same_package_fqn = java_same_package_fqn(source, file, normalized);
+            let unit = inventory
+                .classes_at(&same_package_fqn)
+                .into_iter()
+                .next()
+                .or_else(|| {
+                    java_file_is_in_default_package(source, file)
+                        .then(|| inventory.classes_at(normalized).into_iter().next())
+                        .flatten()
+                });
+            if let Some(unit) = unit.as_ref() {
+                source.trace_type_name_tier(
+                    normalized,
+                    std::slice::from_ref(unit),
+                    PrecedenceTier::PackageOrModule,
+                );
+            }
+            unit.map(|unit| vec![unit])
         }
-    }
-    if !wildcard_candidates.is_empty() {
-        source.trace_type_name_tier(
-            normalized,
-            &wildcard_candidates,
-            PrecedenceTier::WildcardImport,
-        );
-        return wildcard_candidates;
-    }
+        JavaTypeTier::OnDemand => {
+            let mut routes = Vec::new();
+            for import in &imports {
+                let Some(import_path) = non_static_import_path(import) else {
+                    continue;
+                };
+                if !import.is_wildcard {
+                    continue;
+                }
+                let fqn = format!("{}.{normalized}", import_path.render_segments("."));
+                routes.push(inventory.classes_at(&fqn));
+            }
+            let tied = java_has_multiple_type_bindings(routes.iter().flatten());
+            let package = tied.then(|| source.cached_package_name(file)).flatten();
+            let mut wildcard_candidates: Vec<CodeUnit> = Vec::new();
+            for route in routes {
+                if let Some(unit) = route.into_iter().find(|unit| {
+                    !tied || java_on_demand_type_accessible(source, package.as_deref(), unit)
+                }) && !wildcard_candidates.contains(&unit)
+                {
+                    wildcard_candidates.push(unit);
+                }
+            }
+            if !wildcard_candidates.is_empty() {
+                source.trace_type_name_tier(
+                    normalized,
+                    &wildcard_candidates,
+                    PrecedenceTier::WildcardImport,
+                );
+                return Some(wildcard_candidates);
+            }
 
-    let same_package_fqn = java_same_package_fqn(source, file, normalized);
-    let unit = inventory
-        .classes_at(&same_package_fqn)
-        .into_iter()
-        .next()
-        .or_else(|| {
-            java_file_is_in_default_package(source, file)
-                .then(|| inventory.classes_at(normalized).into_iter().next())
-                .flatten()
-        });
-    if let Some(unit) = unit.as_ref() {
-        source.trace_type_name_tier(
-            normalized,
-            std::slice::from_ref(unit),
-            PrecedenceTier::PackageOrModule,
-        );
-    }
-    unit.into_iter().collect()
+            None
+        }
+        JavaTypeTier::Lexical | JavaTypeTier::JavaLang => None,
+    })
+    .unwrap_or_default()
 }
 
 /// Every fully-qualified name Java's type-name tiers could give `raw_name` at
@@ -1169,6 +1286,27 @@ pub fn java_source_class_by_fqn(
     result
 }
 
+/// Look up an on-demand source type within the caller's bounded definition
+/// realm, excluding only a proven inaccessible top-level declaration.
+pub fn java_source_on_demand_class_by_fqn(
+    source: &dyn JavaSource,
+    token: QueryToken<'_>,
+    importing_package: Option<&str>,
+    fqn: &str,
+) -> Option<CodeUnit> {
+    let mut result = None;
+    source.with_usage_definitions(token, &mut |definitions| {
+        result = definitions
+            .fqn(fqn)
+            .iter()
+            .find(|unit| {
+                unit.is_class() && java_on_demand_type_accessible(source, importing_package, unit)
+            })
+            .cloned();
+    });
+    result
+}
+
 /// A Java type name as the resolution ladder reads it: its identifier segments
 /// in order. `Map.Entry` is `["Map", "Entry"]`.
 ///
@@ -1290,8 +1428,8 @@ pub fn resolve_java_import_infos(
                 continue;
             }
             // The split proof decides which declaration the path means. Its
-            // first target is the legacy tier's one answer when no split is
-            // proven, and the exact top-level type when one is.
+            // first target uses the ordered inventory's representative when no
+            // split is proven, and the exact top-level type when one is.
             if let Some(code_unit) =
                 prove_java_single_type_import(&import_path.segments, inventory).single_target()
             {
@@ -1338,103 +1476,6 @@ pub fn resolve_java_import_infos(
     resolved
 }
 
-/// The uncached half of the analyzer's `relevant_imports_for`: which of a
-/// declaration's file-level imports its own source actually needs.
-pub fn compute_java_relevant_imports(
-    source: &dyn JavaSource,
-    token: QueryToken<'_>,
-    code_unit: &CodeUnit,
-) -> HashSet<String> {
-    let Some(unit_source) = source.get_source(code_unit, false) else {
-        return HashSet::default();
-    };
-
-    let all_imports = source.import_info_of(token, code_unit.source());
-    if all_imports.is_empty() {
-        return HashSet::default();
-    }
-
-    let type_identifiers = java_extract_type_identifiers(&unit_source);
-    if type_identifiers.is_empty() {
-        return HashSet::default();
-    }
-
-    let explicit_imports: Vec<_> = all_imports
-        .iter()
-        .filter(|import| !import.is_wildcard && import.identifier.is_some())
-        .collect();
-    let wildcard_imports: Vec<_> = all_imports
-        .iter()
-        .filter(|import| import.is_wildcard)
-        .collect();
-
-    let mut matched_imports = HashSet::default();
-    let mut resolved_identifiers = HashSet::default();
-
-    for import in explicit_imports {
-        let Some(identifier) = import.identifier.as_deref() else {
-            continue;
-        };
-
-        if type_identifiers.contains(identifier) {
-            matched_imports.insert(import.raw_snippet.clone());
-            resolved_identifiers.insert(identifier.to_string());
-        }
-    }
-
-    let mut unresolved_identifiers: HashSet<String> = type_identifiers
-        .into_iter()
-        .filter(|identifier| !resolved_identifiers.contains(identifier))
-        .collect();
-    if unresolved_identifiers.is_empty() {
-        return matched_imports;
-    }
-
-    let import_packages: HashSet<String> = all_imports.iter().filter_map(import_package).collect();
-
-    unresolved_identifiers.retain(|identifier| {
-        if !identifier.contains('.') {
-            return true;
-        }
-
-        import_packages
-            .iter()
-            .any(|package| identifier.starts_with(&format!("{package}.")))
-    });
-    if unresolved_identifiers.is_empty() {
-        return matched_imports;
-    }
-
-    let mut resolved_via_wildcard = HashSet::default();
-    for identifier in &unresolved_identifiers {
-        for import in &wildcard_imports {
-            let Some(package) = import_package(import) else {
-                continue;
-            };
-
-            let lookup_name = format!("{package}.{identifier}");
-            if source
-                .definitions(&lookup_name)
-                .any(|code_unit| code_unit.is_class())
-            {
-                matched_imports.insert(import.raw_snippet.clone());
-                resolved_via_wildcard.insert(identifier.clone());
-            }
-        }
-    }
-
-    let still_unresolved_simple = unresolved_identifiers
-        .iter()
-        .any(|identifier| !resolved_via_wildcard.contains(identifier) && !identifier.contains('.'));
-    if still_unresolved_simple {
-        for import in wildcard_imports {
-            matched_imports.insert(import.raw_snippet.clone());
-        }
-    }
-
-    matched_imports
-}
-
 pub fn java_could_import_file(
     source: &dyn JavaSource,
     source_file: &ProjectFile,
@@ -1478,14 +1519,31 @@ pub fn java_could_import_file_without_source(
 
     for import in imports {
         if let Some(path) = static_import_path(import) {
-            // A static import names a member (or `*`) past the type, so
-            // the target type's FQN must be a strict dotted prefix.
-            if path
-                .render_segments(".")
-                .strip_prefix(&target_type_fqn)
-                .is_some_and(|suffix| suffix.starts_with('.'))
-            {
+            let owner_len = path
+                .segments
+                .len()
+                .saturating_sub(usize::from(!import.is_wildcard));
+            let target_types = source
+                .get_declarations(target)
+                .into_iter()
+                .filter(|declaration| declaration.is_class())
+                .map(|declaration| declaration.fq_name())
+                .collect::<HashSet<_>>();
+            if target_types.is_empty() {
                 return true;
+            }
+            // Every structured owner prefix is a possible enclosing type.
+            // Keep the filename-based inference as a conservative fallback for
+            // declarations whose structure is unavailable.
+            let mut prefix = String::new();
+            for segment in &path.segments[..owner_len] {
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                prefix.push_str(segment);
+                if target_types.contains(&prefix) || prefix == target_type_fqn {
+                    return true;
+                }
             }
             continue;
         }
@@ -1720,6 +1778,7 @@ pub fn java_object_creation_enclosing_expression<'tree>(
         .into_iter()
         .filter(|child| {
             child.end_byte() <= type_node.start_byte()
+                && !child.is_extra()
                 && Some(child.id()) != arguments
                 && Some(child.id()) != type_arguments
                 && !matches!(child.kind(), "annotation" | "marker_annotation")

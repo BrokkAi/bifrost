@@ -154,7 +154,7 @@ pub(crate) fn build_java_file_cache_evidence(
     spec: &TargetSpec,
     return_caches: &OwnedReturnTypeCaches,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
-) -> brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceBuildOutcome{
+) -> brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceBuildOutcome {
     match build_java_file_usage_evidence(
         relational_session,
         analyzer,
@@ -166,8 +166,8 @@ pub(crate) fn build_java_file_cache_evidence(
         cancellation,
     ) {
         JavaFileEvidenceBuildOutcome::Complete(evidence) => {
-            brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceBuildOutcome::Complete(
-                brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaFileUsageEvidence::new(
+            brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceBuildOutcome::Complete(
+                brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::FileUsageEvidence::new(
                     evidence.hits,
                     evidence.unproven_hits,
                     evidence.raw_match_count,
@@ -175,40 +175,43 @@ pub(crate) fn build_java_file_cache_evidence(
             )
         }
         JavaFileEvidenceBuildOutcome::Omitted(reason) => {
-            brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceBuildOutcome::Omitted(
-                match reason {
-                    JavaFileEvidenceOmission::SourceRead => {
-                        brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceOmission::SourceRead
-                    }
-                    JavaFileEvidenceOmission::ParserSetup => {
-                        brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceOmission::ParserSetup
-                    }
-                    JavaFileEvidenceOmission::Parse => {
-                        brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceOmission::Parse
-                    }
-                    JavaFileEvidenceOmission::StoreProvider => {
-                        brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceOmission::StoreProvider
-                    }
-                    JavaFileEvidenceOmission::ClassRange => {
-                        brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceOmission::ClassRange
-                    }
-                    JavaFileEvidenceOmission::RelationalFrontier => {
-                        brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceOmission::RelationalFrontier
-                    }
-                    JavaFileEvidenceOmission::UnavailableCapability => {
-                        brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceOmission::UnavailableCapability
-                    }
-                },
+            brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceBuildOutcome::Omitted(
+                java_cache_omission(reason),
             )
         }
         JavaFileEvidenceBuildOutcome::Cancelled => {
-            brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceBuildOutcome::Cancelled
+            brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceBuildOutcome::Cancelled
         }
     }
 }
 
+pub(crate) fn java_cache_omission(
+    reason: JavaFileEvidenceOmission,
+) -> brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceOmission {
+    match reason {
+                    JavaFileEvidenceOmission::SourceRead => {
+                        brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceOmission::SourceRead
+                    }
+                    JavaFileEvidenceOmission::Parse => {
+                        brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceOmission::Parse
+                    }
+                    JavaFileEvidenceOmission::StoreProvider => {
+                        brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceOmission::StoreProvider
+                    }
+                    JavaFileEvidenceOmission::ClassRange => {
+                        brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceOmission::ClassRange
+                    }
+                    JavaFileEvidenceOmission::RelationalFrontier => {
+                        brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceOmission::RelationalFrontier
+                    }
+                    JavaFileEvidenceOmission::UnavailableCapability => {
+                        brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceOmission::UnavailableCapability
+                    }
+                }
+}
+
 pub(crate) fn merge_java_cached_file_evidence(
-    evidence: &brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaFileUsageEvidence,
+    evidence: &brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::FileUsageEvidence,
     usages: &mut UsageAccumulator,
 ) -> UsageFlow {
     usages.merge(
@@ -276,19 +279,52 @@ fn with_java_edge_resolver<'a, T>(
 /// Type targets only, for the same reason as the Kotlin direction: a member
 /// reference binds by the *target* language's member-lookup rules, and answering
 /// one language's member question with another's would be guessing.
+pub(crate) fn java_source_omission(
+    file: &ProjectFile,
+    reason: brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceOmission,
+) -> Option<brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure> {
+    use brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceOmission as O;
+    match reason {
+        O::SourceRead | O::StoreProvider | O::Parse => Some(
+            brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure::operational(
+                file.clone(),
+                format!("Java source acquisition: {reason:?}"),
+            ),
+        ),
+        _ => None,
+    }
+}
+
 pub(crate) fn scan_jvm_files_for_foreign_type(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
     candidate_files: &HashSet<ProjectFile>,
     target: &CodeUnit,
     usages: &mut UsageAccumulator,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    source_failures: &mut Vec<
+        brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure,
+    >,
 ) {
-    let Some(spec) =
-        scan_java_files_for_foreign_type(analyzer, token, candidate_files, target, usages)
-    else {
+    let Some(spec) = scan_java_files_for_foreign_type(
+        analyzer,
+        token,
+        candidate_files,
+        target,
+        usages,
+        cancellation,
+        source_failures,
+    ) else {
         return;
     };
-    scan_scala_files_for_java_target(analyzer, candidate_files, &spec, usages, None);
+    scan_scala_files_for_java_target(
+        analyzer,
+        candidate_files,
+        &spec,
+        usages,
+        cancellation,
+        source_failures,
+    );
 }
 
 /// Collect hits on a Kotlin or Scala *type* target from Java source only. A
@@ -304,18 +340,21 @@ pub(crate) fn scan_java_files_for_foreign_type(
     candidate_files: &HashSet<ProjectFile>,
     target: &CodeUnit,
     usages: &mut UsageAccumulator,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    source_failures: &mut Vec<
+        brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure,
+    >,
 ) -> Option<TargetSpec> {
     if usages.limit_reached() || !target.is_class() {
         return None;
     }
     let java = resolve_analyzer::<JavaAnalyzer>(analyzer)?;
-    let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
     let relational_session =
         brokk_bifrost_analysis::analyzer::relational_frontier::RelationalFrontierSession::new(
             analyzer,
-            &cancellation,
+            cancellation,
         );
-    let spec = TargetSpec::from_targets(java, std::slice::from_ref(target))?;
+    let spec = TargetSpec::from_target(java, target)?;
     let mut java_files: Vec<ProjectFile> = candidate_files
         .iter()
         .filter(|file| {
@@ -334,7 +373,7 @@ pub(crate) fn scan_java_files_for_foreign_type(
             file,
             &spec,
             &return_caches,
-            &cancellation,
+            cancellation,
         ) {
             JavaFileEvidenceBuildOutcome::Complete(evidence) => {
                 if merge_java_file_evidence(evidence, usages) == UsageFlow::LimitReached {
@@ -345,6 +384,10 @@ pub(crate) fn scan_java_files_for_foreign_type(
                 brokk_bifrost_core::profiling::note_with(|| {
                     format!("Java file evidence omitted for {:?}: {reason:?}", file)
                 });
+                if let Some(failure) = java_source_omission(file, java_cache_omission(reason)) {
+                    source_failures.push(failure);
+                    continue;
+                }
                 return None;
             }
             JavaFileEvidenceBuildOutcome::Cancelled => return None,
@@ -442,7 +485,10 @@ pub(crate) fn scan_scala_files_for_java_target(
     candidate_files: &HashSet<ProjectFile>,
     spec: &TargetSpec,
     usages: &mut UsageAccumulator,
-    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    source_failures: &mut Vec<
+        brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure,
+    >,
 ) -> bool {
     // A reached budget already decides the answer; scanning more files would
     // only grow a total nobody reads past the cap.
@@ -463,6 +509,7 @@ pub(crate) fn scan_scala_files_for_java_target(
         spec,
         usages,
         cancellation,
+        source_failures,
     )
 }
 
@@ -472,6 +519,7 @@ pub(crate) fn scan_scala_files_for_java_target(
 /// The walk's realm questions -- is this spelling a Java or Kotlin class? --
 /// go through the same frontier, so they batch in its barriers instead of
 /// costing one synchronous store read per candidate spelling.
+#[allow(clippy::too_many_arguments)]
 fn scan_scala_files_for_foreign_target(
     analyzer: &dyn IAnalyzer,
     scala: &crate::analyzer::ScalaAnalyzer,
@@ -479,7 +527,10 @@ fn scan_scala_files_for_foreign_target(
     candidate_files: &HashSet<ProjectFile>,
     spec: &TargetSpec,
     usages: &mut UsageAccumulator,
-    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    source_failures: &mut Vec<
+        brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure,
+    >,
 ) -> bool {
     use brokk_bifrost_analysis::analyzer::relational_frontier::RelationalItemFrontierOutcome;
 
@@ -525,8 +576,6 @@ fn scan_scala_files_for_foreign_target(
         .map(|file| (file, ScalaFileEligibility::All))
         .collect();
     files.sort_by(|(left, _), (right, _)| left.cmp(right));
-    let uncancelled = brokk_bifrost_core::cancellation::CancellationToken::new();
-    let cancellation = cancellation.unwrap_or(&uncancelled);
     let scan = match ScalaFrontierScan::seed(scala, analyzer, cancellation) {
         ScalaFrontierSeedOutcome::Ready(scan) => scan,
         ScalaFrontierSeedOutcome::Cancelled => return true,
@@ -539,9 +588,11 @@ fn scan_scala_files_for_foreign_target(
     };
     // The retired scanner's cheap gate: a file that spells neither the
     // member nor its owner cannot reference the target.
-    let prepared = prepare_scala_files(analyzer, scala, files, cancellation, |source| {
-        source.contains(member_name) || source.contains(owner_name)
-    });
+    let (prepared, failures) =
+        prepare_scala_files(analyzer, scala, files, cancellation, |source| {
+            source.contains(member_name) || source.contains(owner_name)
+        });
+    source_failures.extend(failures);
     let scan_files: Vec<ProjectFile> = prepared.iter().map(|file| file.file.clone()).collect();
     scan.prefetch_file_facts(&scan_files);
     let realm_languages = foreign_jvm_languages(analyzer);
@@ -1120,5 +1171,128 @@ mod return_cache_read_tests {
                 );
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod selected_view_admission_tests {
+    use crate::analyzer::JavaAnalyzer;
+    use crate::analyzer::usages::java_graph::*;
+    use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
+    use brokk_bifrost_core::analyzer::model::Language;
+    use brokk_bifrost_core::analyzer::usages::model::FuzzyResult;
+    use brokk_bifrost_core::analyzer::{CodeUnit, CodeUnitIndex};
+
+    const CONSUMER: &str = "class Consumer { Target value; }\n";
+
+    fn fixture() -> (BuiltInlineTestProject, JavaAnalyzer, CodeUnit) {
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Target.java", "class Target {}\n")
+            .file("Consumer.java", CONSUMER)
+            .build();
+        let analyzer = JavaAnalyzer::from_project(project.project().clone());
+        let target = analyzer
+            .get_definitions("Target")
+            .into_iter()
+            .find(CodeUnit::is_class)
+            .expect("target class");
+        (project, analyzer, target)
+    }
+
+    fn scan(
+        analyzer: &JavaAnalyzer,
+        target: &CodeUnit,
+        file: &ProjectFile,
+    ) -> JavaFileEvidenceBuildOutcome {
+        let spec = TargetSpec::from_target(analyzer, target).expect("target spec");
+        with_java_graph_source(analyzer, |graph| {
+            let caches = OwnedReturnTypeCaches::new(analyzer.read_capability());
+            extractor::scan_file_evidence(
+                analyzer,
+                graph.token,
+                &graph,
+                file,
+                &spec,
+                &caches.caches(),
+                &brokk_bifrost_core::cancellation::CancellationToken::new(),
+            )
+        })
+    }
+
+    #[test]
+    fn an_admitted_path_with_the_indexed_blob_completes() {
+        let (project, analyzer, target) = fixture();
+        let outcome = scan(&analyzer, &target, &project.file("Consumer.java"));
+        let JavaFileEvidenceBuildOutcome::Complete(evidence) = outcome else {
+            panic!("expected complete evidence: {outcome:?}");
+        };
+        assert!(!evidence.hits.is_empty(), "{evidence:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14869: a retained indexed source admitted a path the selected view no longer serves"
+    )]
+    fn a_stale_indexed_source_cannot_admit_a_refused_or_changed_path() {
+        let (project, analyzer, target) = fixture();
+        let consumer = project.file("Consumer.java");
+        assert!(analyzer.indexed_source(&consumer).is_some());
+
+        // The view serves different bytes than the generation indexed.
+        std::fs::write(consumer.abs_path(), "class Consumer { Target other; }\n")
+            .expect("rewrite consumer");
+        assert!(analyzer.indexed_source(&consumer).is_some());
+        assert!(matches!(
+            scan(&analyzer, &target, &consumer),
+            JavaFileEvidenceBuildOutcome::Omitted(JavaFileEvidenceOmission::SourceRead)
+        ));
+
+        // The view no longer serves the path at all.
+        std::fs::remove_file(consumer.abs_path()).expect("remove consumer");
+        assert!(analyzer.indexed_source(&consumer).is_some());
+        assert!(matches!(
+            scan(&analyzer, &target, &consumer),
+            JavaFileEvidenceBuildOutcome::Omitted(JavaFileEvidenceOmission::SourceRead)
+        ));
+    }
+
+    #[test]
+    fn an_admitted_path_the_generation_never_indexed_is_a_store_provider_omission() {
+        let (project, analyzer, target) = fixture();
+        let late = project.file("Late.java");
+        late.write(CONSUMER).expect("late file");
+        assert!(analyzer.indexed_blob_oid(&late).is_none());
+        assert!(matches!(
+            scan(&analyzer, &target, &late),
+            JavaFileEvidenceBuildOutcome::Omitted(JavaFileEvidenceOmission::StoreProvider)
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14869: a warm Java evidence hit published a path the selected view no longer admits"
+    )]
+    fn a_warm_evidence_hit_cannot_publish_a_path_the_view_refuses() {
+        let (project, analyzer, target) = fixture();
+        let candidates = analyzer
+            .get_analyzed_files()
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let scan_scope = UsageScanScope::new(&candidates);
+        let find = || {
+            JavaUsageGraphStrategy::new()
+                .find_graph_usages(&analyzer, std::slice::from_ref(&target), &scan_scope, 100)
+                .into_fuzzy_result()
+        };
+
+        let first = find();
+        assert!(matches!(first, FuzzyResult::Success { .. }), "{first:#?}");
+
+        std::fs::remove_file(project.file("Consumer.java").abs_path()).expect("remove consumer");
+        let second = find();
+        assert!(
+            !matches!(second, FuzzyResult::Success { .. }),
+            "a file the view refuses must not be answered from the warm entry: {second:#?}"
+        );
     }
 }

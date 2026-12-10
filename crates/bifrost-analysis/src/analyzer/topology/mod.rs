@@ -9,6 +9,8 @@
 //! declares, so every entity and every edge here names the build files that
 //! justify it, and a file whose owner no build file names is an explicit
 //! [`FileOwnershipState::Unknown`] row rather than a guess from its path.
+//! For Composer, the manifest establishes a project-scope dependency root:
+//! the nearest enclosing manifest scopes PHP files without a compiler unit.
 //!
 //! Three things live here:
 //!
@@ -30,6 +32,7 @@
 //! `crate::analyzer::jvm::topology`, the Cargo reader
 //! `crate::analyzer::rust::topology`).
 
+use crate::hash::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::analyzer::canonical_hash::{CanonicalHasher, lower_hex_string};
@@ -423,6 +426,7 @@ impl TopologySupport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceTopology {
     entities: Vec<TopologyEntity>,
+    entity_support: Vec<TopologySupport>,
     edges: Vec<TopologyEdge>,
     ownership: Vec<FileOwnership>,
     support: TopologySupport,
@@ -439,6 +443,7 @@ impl WorkspaceTopology {
         completeness: TopologyCompleteness,
     ) -> Self {
         Self {
+            entity_support: vec![support.clone(); entities.len()],
             entities,
             edges,
             ownership,
@@ -464,6 +469,7 @@ impl WorkspaceTopology {
     pub fn incomplete(support: TopologySupport) -> Self {
         Self {
             entities: Vec::new(),
+            entity_support: Vec::new(),
             edges: Vec::new(),
             ownership: Vec::new(),
             support,
@@ -485,17 +491,22 @@ impl WorkspaceTopology {
     /// workspace does not apply and is not passed here, so a Cargo workspace is
     /// not incomplete for lacking a pom. A workspace no provider applies to is
     /// incomplete: nothing was read.
+    /// Across providers, unknown rows yield to claims, identical claims collapse,
+    /// and distinct claims become ambiguous. A single provider's rows remain
+    /// unchanged. File order follows the first occurrence.
     pub fn fold<'a>(
         applied: impl IntoIterator<Item = (&'a TopologySupport, WorkspaceTopology)>,
     ) -> Self {
         let mut entities = Vec::new();
+        let mut entity_support = Vec::new();
         let mut edges = Vec::new();
-        let mut ownership = Vec::new();
+        let mut ownership_groups: Vec<Vec<(usize, FileOwnership)>> = Vec::new();
+        let mut ownership_index = HashMap::default();
         let mut support = TopologySupport::NONE;
         let mut completeness = TopologyCompleteness::Complete;
         let mut provider_failed = false;
         let mut any_applied = false;
-        for (provider_support, topology) in applied {
+        for (provider_index, (provider_support, topology)) in applied.into_iter().enumerate() {
             any_applied = true;
             completeness = completeness.meet(topology.completeness);
             provider_failed |= topology.provider_failed;
@@ -504,15 +515,72 @@ impl WorkspaceTopology {
                     support = support.supported(axis);
                 }
             }
+            entity_support.extend(std::iter::repeat_n(
+                provider_support.clone(),
+                topology.entities.len(),
+            ));
             entities.extend(topology.entities);
             edges.extend(topology.edges);
-            ownership.extend(topology.ownership);
+            for row in topology.ownership {
+                let index = *ownership_index.entry(row.file.clone()).or_insert_with(|| {
+                    ownership_groups.push(Vec::new());
+                    ownership_groups.len() - 1
+                });
+                ownership_groups[index].push((provider_index, row));
+            }
+        }
+        let mut ownership = Vec::new();
+        for group in ownership_groups {
+            if group.iter().all(|(provider, _)| *provider == group[0].0) {
+                ownership.extend(group.into_iter().map(|(_, row)| row));
+                continue;
+            }
+            let has_claim = group
+                .iter()
+                .any(|(_, row)| row.state != FileOwnershipState::Unknown);
+            let group: Vec<_> = group
+                .into_iter()
+                .filter(|(_, row)| !has_claim || row.state != FileOwnershipState::Unknown)
+                .collect();
+            if group.iter().all(|(provider, _)| *provider == group[0].0) {
+                ownership.extend(group.into_iter().map(|(_, row)| row));
+                continue;
+            }
+            if has_claim
+                && group.iter().all(|(_, row)| {
+                    matches!(
+                        row.state,
+                        FileOwnershipState::Unknown | FileOwnershipState::Unresolved
+                    )
+                })
+            {
+                ownership.push(FileOwnership::unowned(
+                    group[0].1.file.clone(),
+                    FileOwnershipState::Unresolved,
+                ));
+                continue;
+            }
+            let mut rows = Vec::new();
+            for (_, row) in group {
+                if !rows.contains(&row) {
+                    rows.push(row);
+                }
+            }
+            if rows.len() > 1 {
+                ownership.push(FileOwnership::unowned(
+                    rows[0].file.clone(),
+                    FileOwnershipState::Ambiguous,
+                ));
+            } else {
+                ownership.extend(rows);
+            }
         }
         if !any_applied {
             completeness = TopologyCompleteness::Incomplete;
         }
         Self {
             entities,
+            entity_support,
             edges,
             ownership,
             support,
@@ -523,6 +591,12 @@ impl WorkspaceTopology {
 
     pub fn entities(&self) -> &[TopologyEntity] {
         &self.entities
+    }
+
+    /// Axis support of the provider that emitted this entity. Unlike the
+    /// workspace union, this cannot borrow support from another ecosystem.
+    pub fn entity_support(&self, index: usize) -> &TopologySupport {
+        &self.entity_support[index]
     }
 
     pub fn edges(&self) -> &[TopologyEdge] {
@@ -587,6 +661,78 @@ impl WorkspaceTopology {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topology_fold_reconciles_provider_claims_per_file() {
+        let owned = |file: &str, target: &str| FileOwnership {
+            file: file.into(),
+            source_set: None,
+            target: Some(target.into()),
+            state: FileOwnershipState::Owned,
+        };
+        let first = WorkspaceTopology::new(
+            vec![],
+            vec![],
+            vec![
+                owned("overlap.php", "jvm"),
+                FileOwnership::unknown("unknown.php"),
+                FileOwnership::unowned("unresolved.php", FileOwnershipState::Unresolved),
+                owned("owned-unresolved.php", "jvm"),
+            ],
+            TopologySupport::NONE,
+            TopologyCompleteness::Complete,
+        );
+        let mut unresolved =
+            FileOwnership::unowned("unresolved.php", FileOwnershipState::Unresolved);
+        unresolved.target = Some("not-a-claim".into());
+        let second = WorkspaceTopology::new(
+            vec![],
+            vec![],
+            vec![
+                owned("overlap.php", "composer"),
+                owned("unknown.php", "composer"),
+                unresolved,
+                FileOwnership::unowned("owned-unresolved.php", FileOwnershipState::Unresolved),
+                owned("plain.php", "composer"),
+            ],
+            TopologySupport::NONE,
+            TopologyCompleteness::Complete,
+        );
+        let topology = WorkspaceTopology::fold([
+            (&TopologySupport::NONE, first),
+            (&TopologySupport::NONE, second),
+        ]);
+        assert_eq!(
+            topology.ownership_of(Path::new("overlap.php")).state,
+            FileOwnershipState::Ambiguous
+        );
+        assert_eq!(
+            topology
+                .ownership_of(Path::new("owned-unresolved.php"))
+                .state,
+            FileOwnershipState::Ambiguous
+        );
+        assert_eq!(
+            topology.ownership_of(Path::new("unresolved.php")).state,
+            FileOwnershipState::Unresolved
+        );
+        assert_eq!(
+            topology
+                .ownership_of(Path::new("unknown.php"))
+                .target
+                .as_deref(),
+            Some("composer")
+        );
+        assert_eq!(
+            topology
+                .ownership_of(Path::new("plain.php"))
+                .target
+                .as_deref(),
+            Some("composer")
+        );
+        assert_eq!(topology.completeness(), TopologyCompleteness::Complete);
+        assert!(!topology.provider_failed());
+    }
 
     /// A workspace with no build evidence answers incomplete, and a file it
     /// was never told about gets an explicit unknown-ownership row rather than

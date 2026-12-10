@@ -100,8 +100,6 @@ use std::sync::Arc;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
-
     use brokk_bifrost_core::analyzer::model::ParameterMetadata;
 
     use brokk_bifrost_core::analyzer::project::Project;
@@ -157,6 +155,224 @@ use std::sync::Arc;
                 )
         }));
     }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18664: trait dispatch gaps cannot invalidate a proven free call or close scoped calls"
+    )]
+    fn php_trait_free_and_scoped_dispatch_coverage() {
+        let source = r"<?php
+trait T {
+    function free_call() { \count([]); }
+    function bare_call() { count([]); }
+    function member_call() { $this->m(); }
+    function scoped_call() { static::m(); }
+}
+class C { use T; function m() {} }
+";
+        let fixture = AnalyzerFixture::new_for_language(Language::Php, &[("T.php", source)]);
+        let file = ProjectFile::new(fixture.project_root(), "T.php");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = fixture
+            .analyzer
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("PHP semantics")
+            .available_value()
+            .cloned()
+            .expect("artifact");
+        let calls = calls_in_source_order(&artifact);
+        assert_eq!(calls.len(), 4);
+        let mut session = fixture
+            .analyzer
+            .semantic_oracle_provider()
+            .prepare_call_dispatch_session_retained_across_calls(artifact);
+        for (call, expected) in calls.iter().zip([
+            CandidateCoverage::Exhaustive,
+            CandidateCoverage::Exhaustive,
+            CandidateCoverage::Open,
+            CandidateCoverage::Open,
+        ]) {
+            let outcome = session
+                .resolve_call(call, &mut SemanticRequest::new(&mut budget, &cancellation))
+                .expect("dispatch must not fail the provider");
+            let result = outcome.available_value().expect("dispatch result");
+            assert_eq!(result.coverage(), expected, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn php_trait_workspace_free_function_dispatch_coverage() {
+        use brokk_bifrost_analysis::analyzer::semantic::ProcedureKind;
+
+        let cases = [
+            (
+                "same",
+                "namespace App;",
+                "helper([])",
+                1,
+                CandidateCoverage::Exhaustive,
+            ),
+            (
+                "qualified",
+                "namespace App;",
+                "\\App\\helper([])",
+                1,
+                CandidateCoverage::Exhaustive,
+            ),
+            (
+                "imported",
+                "namespace Other; use function App\\helper;",
+                "helper([])",
+                1,
+                CandidateCoverage::Exhaustive,
+            ),
+            (
+                "duplicate",
+                "namespace App;",
+                "helper([])",
+                2,
+                CandidateCoverage::Exhaustive,
+            ),
+            (
+                "static",
+                "namespace App;",
+                "static::f()",
+                0,
+                CandidateCoverage::Open,
+            ),
+            (
+                "self",
+                "namespace App;",
+                "self::f()",
+                0,
+                CandidateCoverage::Open,
+            ),
+            (
+                "parent",
+                "namespace App;",
+                "parent::f()",
+                0,
+                CandidateCoverage::Open,
+            ),
+            (
+                "foo",
+                "namespace App;",
+                "Foo::f()",
+                1,
+                CandidateCoverage::Open,
+            ),
+            (
+                "member",
+                "namespace App;",
+                "$this->f()",
+                0,
+                CandidateCoverage::Open,
+            ),
+            (
+                "variable",
+                "namespace App;",
+                "$fn()",
+                0,
+                CandidateCoverage::Open,
+            ),
+            (
+                "array",
+                "namespace App;",
+                "[$this, 'f']()",
+                0,
+                CandidateCoverage::Open,
+            ),
+        ];
+        for (name, namespace, expr, count, expected) in cases {
+            for owner in ["trait", "class"] {
+                let body = format!(
+                    "<?php {namespace} {owner} T {{ function run($fn) {{ return {expr}; }} }}"
+                );
+                let duplicate = if name == "duplicate" {
+                    "<?php namespace App; if (!function_exists('App\\\\helper')) { function helper($x) { return $x; } }"
+                } else {
+                    "<?php"
+                };
+                let fixture = AnalyzerFixture::new_for_language(
+                    Language::Php,
+                    &[
+                        (
+                            "defs.php",
+                            "<?php namespace App; function helper($x) { return $x; } class Foo { static function f() {} }",
+                        ),
+                        ("more.php", duplicate),
+                        ("call.php", &body),
+                    ],
+                );
+                let file = ProjectFile::new(fixture.project_root(), "call.php");
+                let cancellation = CancellationToken::default();
+                let mut budget = SemanticBudget::default();
+                let artifact = fixture
+                    .analyzer
+                    .materialize_program_semantics(
+                        &file,
+                        &mut SemanticRequest::new(&mut budget, &cancellation),
+                    )
+                    .expect("PHP semantics")
+                    .available_value()
+                    .cloned()
+                    .expect("artifact");
+                let calls = calls_in_source_order(&artifact);
+                assert_eq!(calls.len(), 1, "{name} {owner}");
+                let mut session = fixture
+                    .analyzer
+                    .semantic_oracle_provider()
+                    .prepare_call_dispatch_session_for_one_call(artifact);
+                let outcome = session
+                    .resolve_call(
+                        &calls[0],
+                        &mut SemanticRequest::new(&mut budget, &cancellation),
+                    )
+                    .expect("dispatch");
+                let result = outcome.available_value().expect("dispatch result");
+                let expected_coverage = if name == "foo" && owner == "class" {
+                    CandidateCoverage::Exhaustive
+                } else {
+                    expected
+                };
+                assert_eq!(
+                    result.coverage(),
+                    expected_coverage,
+                    "{name} {owner}: {outcome:?}"
+                );
+                assert_eq!(
+                    result.candidates().len(),
+                    count,
+                    "{name} {owner}: {outcome:?}"
+                );
+                if expected_coverage == CandidateCoverage::Open {
+                    assert!(
+                        !result.boundaries().is_empty(),
+                        "{name} {owner}: {outcome:?}"
+                    );
+                }
+                for candidate in result.candidates() {
+                    assert!(
+                        matches!(candidate.proof(), ProofStatus::Proven),
+                        "{name} {owner}"
+                    );
+                    assert_eq!(
+                        candidate.target().semantics().kind(),
+                        if name == "foo" {
+                            ProcedureKind::Method
+                        } else {
+                            ProcedureKind::Function
+                        },
+                        "{name} {owner}"
+                    );
+                }
+            }
+        }
+    }
+
     fn semantic_call_handle() -> brokk_bifrost_analysis::analyzer::semantic::ir::CallSiteHandle {
         semantic_call_fixture().1
     }
@@ -187,6 +403,89 @@ use std::sync::Arc;
             ),
         )
     }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16371: exhaustive coverage rejects an unproven dispatch boundary but permits unproven workspace candidates"
+    )]
+    fn exhaustive_coverage_requires_proven_boundaries_not_proven_candidates() {
+        let (_fixture, call) = semantic_call_fixture();
+        let limits = OracleLimits::default();
+        let kind =
+            DispatchBoundaryKind::External(Some(call.procedure().semantics().locator().clone()));
+        for proven in [false, true] {
+            let proof = if proven {
+                ProofStatus::Proven
+            } else {
+                ProofStatus::Unproven("possible target".into())
+            };
+            let mut candidates = Vec::new();
+            let mut boundaries = vec![DispatchBoundary {
+                executed_external_target: None,
+                from_import_boundary: false,
+                kind: kind.clone(),
+                external_callee_identity: None,
+                exact_external_target: None,
+                unmaterialized_external_target: None,
+                proof,
+                completeness: EvidenceCompleteness::Partial("external body unavailable".into()),
+                partial_cause: None,
+                provenance: Box::default(),
+            }];
+            attach_dispatch_provenance(&call, &mut candidates, &mut boundaries, None, None, limits)
+                .unwrap();
+            let exhaustive = DispatchResult::new(
+                &call,
+                candidates,
+                boundaries.clone(),
+                CandidateCoverage::Exhaustive,
+                limits,
+            );
+            if proven {
+                assert!(exhaustive.is_ok());
+            } else {
+                assert!(matches!(
+                    exhaustive,
+                    Err(crate::analyzer::semantic::OracleContractError::InconsistentCoverage)
+                ));
+                assert!(
+                    DispatchResult::new(
+                        &call,
+                        Vec::new(),
+                        boundaries,
+                        CandidateCoverage::Open,
+                        limits
+                    )
+                    .is_ok()
+                );
+            }
+        }
+        let mut candidates = vec![
+            DispatchCandidate::new(
+                call.procedure().clone(),
+                ProofStatus::Unproven("possible workspace implementation".into()),
+                EvidenceCompleteness::Partial("virtual target".into()),
+                std::iter::empty(),
+                limits,
+            )
+            .unwrap(),
+        ];
+        let mut boundaries = Vec::new();
+        attach_dispatch_provenance(&call, &mut candidates, &mut boundaries, None, None, limits)
+            .unwrap();
+        let result = DispatchResult::new(
+            &call,
+            candidates,
+            boundaries,
+            CandidateCoverage::Exhaustive,
+            limits,
+        )
+        .expect("workspace may-candidates remain legal");
+        assert!(matches!(
+            result.candidates()[0].proof(),
+            ProofStatus::Unproven(_)
+        ));
+    }
+
     fn retained_boundary_work(call: &CallSiteHandle, boundary: DispatchBoundary) -> SemanticWork {
         let mut candidates = Vec::new();
         let mut boundaries = vec![boundary];
@@ -269,7 +568,7 @@ export function shadowed(raw) {
         let mut session = fixture
             .analyzer
             .semantic_oracle_provider()
-            .prepare_call_dispatch_session(artifact);
+            .prepare_call_dispatch_session_retained_across_calls(artifact);
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
         let outcome = session
@@ -317,7 +616,7 @@ export function shadowed(raw) {
         let mut session = fixture
             .analyzer
             .semantic_oracle_provider()
-            .prepare_call_dispatch_session(artifact);
+            .prepare_call_dispatch_session_retained_across_calls(artifact);
         let mut budget = SemanticBudget::default();
         for call in &calls {
             let outcome = session
@@ -365,7 +664,7 @@ export function shadowed(raw) {
         let mut session = fixture
             .analyzer
             .semantic_oracle_provider()
-            .prepare_call_dispatch_session(selected);
+            .prepare_call_dispatch_session_retained_across_calls(selected);
         let mut budget = SemanticBudget::default();
         let error = session
             .resolve_call(
@@ -387,18 +686,19 @@ export function shadowed(raw) {
     }
     #[test]
     fn prepared_dispatch_freezes_source_after_first_demand_but_new_session_revalidates() {
+        use std::collections::BTreeSet;
+
         let source = "function first() {}\nfunction second() {}\nexport function caller() { first(); second(); }\n";
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical root");
         let file = ProjectFile::new(&root, "call.ts");
         file.write(source).expect("write TypeScript fixture");
-        let base: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::TypeScript));
-        let overlay = Arc::new(OverlayProject::new(base));
-        assert!(overlay.set(file.abs_path(), source.to_owned()));
-        let project: Arc<dyn Project> = overlay.clone();
-        let workspace =
-            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
-                .expect("overlay workspace");
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::TypeScript));
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::clone(&project),
+            AnalyzerConfig::default(),
+        )
+        .expect("TypeScript workspace");
         let cancellation = CancellationToken::default();
         let mut materialization_budget = SemanticBudget::default();
         let artifact = workspace
@@ -406,10 +706,10 @@ export function shadowed(raw) {
                 &file,
                 &mut SemanticRequest::new(&mut materialization_budget, &cancellation),
             )
-            .expect("initial overlay materialization")
+            .expect("initial materialization")
             .available_value()
             .cloned()
-            .expect("initial overlay artifact");
+            .expect("initial artifact");
         let calls = calls_in_source_order(&artifact);
         assert_eq!(calls.len(), 2, "fixture has two call sites");
         let oracle = workspace.semantic_oracle_provider();
@@ -423,7 +723,8 @@ export function shadowed(raw) {
             .expect("second-call baseline before overlay mutation");
         let expected_second_shape = dispatch_target_shape(&expected_second);
 
-        let mut prepared = oracle.prepare_call_dispatch_session(Arc::clone(&artifact));
+        let mut prepared =
+            oracle.prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
         let mut prepared_budget = SemanticBudget::default();
         let first = prepared
             .resolve_call(
@@ -440,7 +741,8 @@ export function shadowed(raw) {
         let changed_source = source.replace("first(); second();", "first(); first(); ");
         assert_eq!(changed_source.len(), source.len());
         assert_ne!(changed_source, source);
-        assert!(overlay.set(file.abs_path(), changed_source));
+        file.write(&changed_source)
+            .expect("write changed caller source");
         let retained_second = prepared
             .resolve_call(
                 &calls[1],
@@ -452,14 +754,16 @@ export function shadowed(raw) {
             expected_second_shape
         );
 
-        let mut fresh = oracle.prepare_call_dispatch_session(artifact);
+        let updated = workspace.update(&BTreeSet::from([file.clone()]));
+        let oracle = updated.semantic_oracle_provider();
+        let mut fresh = oracle.prepare_call_dispatch_session_retained_across_calls(artifact);
         let mut fresh_budget = SemanticBudget::default();
         let error = fresh
             .resolve_call(
                 &calls[1],
                 &mut SemanticRequest::new(&mut fresh_budget, &cancellation),
             )
-            .expect_err("a new session revalidates the old handle against the new overlay");
+            .expect_err("a new session revalidates the old handle against the saved change");
         assert!(matches!(error, SemanticProviderError::InvalidIdentity(_)));
     }
     #[test]
@@ -527,7 +831,8 @@ export function shadowed(raw) {
         assert_eq!(calls.len(), 2, "fixture has two external calls");
         let oracle = fixture.analyzer.semantic_oracle_provider();
 
-        let mut calibration = oracle.prepare_call_dispatch_session(Arc::clone(&artifact));
+        let mut calibration =
+            oracle.prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
         let mut calibration_budget = SemanticBudget::default();
         calibration
             .resolve_call(
@@ -547,7 +852,8 @@ export function shadowed(raw) {
         let mut resident_limits = limits;
         resident_limits.nested_entries = retained_nested;
         let mut budget = SemanticBudget::new_child(resident_limits, &parent.scope_snapshot());
-        let mut prepared = oracle.prepare_call_dispatch_session(Arc::clone(&artifact));
+        let mut prepared =
+            oracle.prepare_call_dispatch_session_retained_across_calls(Arc::clone(&artifact));
         let first = prepared
             .resolve_call(
                 &calls[0],
@@ -590,7 +896,7 @@ export function shadowed(raw) {
         assert_eq!(work.source_bytes, 0);
         assert_eq!(budget.used().source_bytes, 2 * source.len());
 
-        let mut retaining = oracle.prepare_call_dispatch_session(artifact);
+        let mut retaining = oracle.prepare_call_dispatch_session_retained_across_calls(artifact);
         let mut retaining_budget = SemanticBudget::default();
         let first = retaining
             .resolve_call(
@@ -617,6 +923,66 @@ export function shadowed(raw) {
         assert_eq!(partial.coverage(), CandidateCoverage::Truncated);
         assert_eq!(work.source_bytes, 0);
         assert_eq!(retaining_budget.used().source_bytes, 2 * source.len());
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17736: summarized JS calls reparsed the same source for mutation authority"
+    )]
+    fn js_ts_dispatch_reuses_syntax_across_calls() {
+        let source = "export function caller(forge) { forge.pki.f(); forge.g(); }";
+        let fixture =
+            AnalyzerFixture::new_for_language(Language::JavaScript, &[("calls.js", source)]);
+        let file = ProjectFile::new(fixture.project_root(), "calls.js");
+        let cancellation = CancellationToken::default();
+        let artifact = fixture
+            .analyzer
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .expect("materialize caller")
+            .available_value()
+            .cloned()
+            .expect("caller artifact");
+        let calls = calls_in_source_order(&artifact);
+        assert_eq!(calls.len(), 2);
+        let _request =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(fixture.analyzer.analyzer());
+        for call in &calls {
+            fixture
+                .analyzer
+                .semantic_oracle_provider()
+                .resolve_call(
+                    call,
+                    &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                )
+                .expect("resolve call");
+        }
+        assert_eq!(brokk_bifrost_analysis::analyzer::usages::call_relations::dispatch_syntax_parses_for_test(), 1);
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17736: a supplied lookup lost its one-level mutation key"
+    )]
+    fn supplied_lookup_distinguishes_direct_and_nested_receivers() {
+        use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::test_support::supplied_js_ts_direct_receiver;
+        for (source, expected) in [
+            (
+                "import * as forge from 'node-forge'; export function run() { forge.f(); }",
+                true,
+            ),
+            (
+                "import * as forge from 'node-forge'; export function run() { forge.pki.f(); }",
+                false,
+            ),
+        ] {
+            let (fixture, call) = semantic_call_fixture_for("call.ts", source);
+            assert_eq!(
+                supplied_js_ts_direct_receiver(fixture.analyzer.analyzer(), &call),
+                expected,
+                "{source}"
+            );
+        }
     }
     /// #1599: a boundary outcome is only as complete as its refined external
     /// evidence. The direct named import proves an unmaterialized external
@@ -750,6 +1116,7 @@ export function shadowed(raw) {
         assert_eq!(compare_locator_fields(&early, &late), Ordering::Less);
 
         let boundary = |kind| DispatchBoundary {
+            executed_external_target: None,
             from_import_boundary: false,
             kind,
             external_callee_identity: None,
@@ -761,6 +1128,7 @@ export function shadowed(raw) {
             provenance: Box::new([]),
         };
         let identity_only = |owner| DispatchBoundary {
+            executed_external_target: None,
             from_import_boundary: false,
             kind: DispatchBoundaryKind::External(None),
             external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(
@@ -1170,6 +1538,7 @@ export function shadowed(raw) {
         let call = semantic_call_handle();
         let mut candidates = Vec::new();
         let mut boundaries = vec![DispatchBoundary {
+            executed_external_target: None,
             from_import_boundary: false,
             kind: DispatchBoundaryKind::Unresolved,
             external_callee_identity: None,
@@ -1403,6 +1772,7 @@ export function shadowed(raw) {
         let mut candidates = Vec::new();
         let mut boundaries = vec![
             DispatchBoundary {
+                executed_external_target: None,
                 from_import_boundary: false,
                 kind: DispatchBoundaryKind::Unresolved,
                 external_callee_identity: None,
@@ -1414,6 +1784,7 @@ export function shadowed(raw) {
                 provenance: Box::new([]),
             },
             DispatchBoundary {
+                executed_external_target: None,
                 from_import_boundary: false,
                 kind: DispatchBoundaryKind::Truncated,
                 external_callee_identity: None,
@@ -1456,6 +1827,7 @@ export function shadowed(raw) {
         let work = retained_boundary_work(
             &call,
             DispatchBoundary {
+                executed_external_target: None,
                 from_import_boundary: false,
                 kind: DispatchBoundaryKind::Unmaterialized(locator),
                 external_callee_identity: None,
@@ -1516,6 +1888,7 @@ export function shadowed(raw) {
         )
         .expect("exact external target");
         let boundary = DispatchBoundary {
+            executed_external_target: None,
             from_import_boundary: false,
             kind: DispatchBoundaryKind::Unmaterialized(locator),
             external_callee_identity: None,
@@ -1579,6 +1952,7 @@ export function shadowed(raw) {
         let work = retained_boundary_work(
             &call,
             DispatchBoundary {
+                executed_external_target: None,
                 from_import_boundary: false,
                 kind: DispatchBoundaryKind::External(Some(locator)),
                 external_callee_identity: None,
@@ -1613,6 +1987,7 @@ export function shadowed(raw) {
         let work = retained_boundary_work(
             &call,
             DispatchBoundary {
+                executed_external_target: None,
                 from_import_boundary: false,
                 kind: DispatchBoundaryKind::External(None),
                 external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(

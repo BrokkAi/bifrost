@@ -1,11 +1,12 @@
+pub use brokk_bifrost_rql_api::structural::host_reports::*;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use super::super::search::{CodeQueryResult, CodeQuerySemanticWork};
+use super::plan::{CodeQueryExplainBackend, CodeQueryPhysicalOperatorBackend};
 use super::plan::{
-    CodeQueryExplain, CodeQueryPhysicalOperator, PhysicalQueryNodeId, PhysicalQueryOperator,
-    PhysicalQueryPlan, PhysicalQueryPlanExplain,
+    PhysicalQueryNodeId, PhysicalQueryOperator, PhysicalQueryPlan, PhysicalQueryPlanExplain,
 };
 use super::scheduler::SchedulerRunProfile;
 use crate::hash::HashSet;
@@ -651,31 +652,15 @@ pub(crate) struct QueryOperatorProfile {
     pub(crate) result_cancelled: bool,
 }
 
-/// Stable, versioned result and observations from one profiled query execution.
-///
-/// The ordinary query result is nested unchanged. Every other field is an
-/// explicit projection so internal profiler evolution does not silently alter
-/// the supported serialized contract.
-#[derive(Debug, Serialize)]
-pub struct CodeQueryProfile {
-    pub format: &'static str,
-    pub result: CodeQueryResult,
-    pub explain: CodeQueryExplain,
-    pub timings_ns: CodeQueryProfileTimings,
-    /// Whole-request timings collected by an MCP transport. Core execution
-    /// leaves these values at zero.
-    pub request_timings_ns: CodeQueryProfileRequestTimings,
-    pub work: CodeQueryProfileWork,
-    pub cache_layers: Vec<CodeQueryProfileCacheLayer>,
-    pub access_path: CodeQueryAccessPathProfile,
-    pub scheduling: CodeQueryProfileScheduling,
-    pub operators: Vec<CodeQueryOperatorObservation>,
+pub(crate) trait CodeQueryProfileBackend: Sized {
+    fn from_internal(
+        query: &CodeQuery,
+        result: CodeQueryResult,
+        profile: QueryExecutionProfile,
+    ) -> Self;
 }
-
-impl CodeQueryProfile {
-    pub const FORMAT: &'static str = "bifrost_code_query_profile/v2";
-
-    pub(crate) fn from_internal(
+impl CodeQueryProfileBackend for CodeQueryProfile {
+    fn from_internal(
         query: &CodeQuery,
         result: CodeQueryResult,
         profile: QueryExecutionProfile,
@@ -712,50 +697,10 @@ impl CodeQueryProfile {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CodeQueryAccessPathProfile {
-    pub selected: String,
-    pub representation_version: u32,
-    pub estimated_provider_files: u64,
-    pub scoped_files: u64,
-    pub scoped_fact_nodes: u64,
-    pub admitted_fact_nodes: u64,
-    pub candidate_files: u64,
-    pub candidate_facts: u64,
-    pub selected_terms: Vec<CodeQueryAccessPathTermProfile>,
-    pub source_verification_required: bool,
-    pub cache_ready_lookups: u64,
-    pub materialized_files: u64,
-    pub materialized_fact_nodes: u64,
-    pub inspected_source_bytes: u64,
-    pub examined_fact_nodes: u64,
-    pub index_lookups: u64,
-    pub index_hits: u64,
-    pub index_misses: u64,
-    pub index_builds: u64,
-    pub index_waits: u64,
-    pub index_wait_ns: u64,
-    pub index_cancelled: u64,
-    pub index_unavailable: u64,
-    pub index_over_budget: u64,
-    pub scan_fallbacks: u64,
-    /// Lookups that fell back because an optional index build for the same content was already running.
-    pub index_build_in_flight_fallbacks: u64,
-    pub index_build_files: u64,
-    pub index_build_source_bytes: u64,
-    pub index_build_fact_nodes: u64,
-    pub index_build_facts_bytes: u64,
-    pub index_build_ns: u64,
-    pub retained_bytes: u64,
+pub(crate) trait CodeQueryAccessPathProfileBackend: Sized {
+    fn from_internal(profile: QueryAccessPathProfile) -> Self;
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CodeQueryAccessPathTermProfile {
-    pub label: String,
-    pub candidate_facts: u64,
-}
-
-impl CodeQueryAccessPathProfile {
+impl CodeQueryAccessPathProfileBackend for CodeQueryAccessPathProfile {
     fn from_internal(profile: QueryAccessPathProfile) -> Self {
         Self {
             selected: if profile.selected.is_empty() {
@@ -805,50 +750,10 @@ impl CodeQueryAccessPathProfile {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct CodeQueryProfileTimings {
-    pub planning: u64,
-    pub execution: u64,
-    pub rendering: u64,
-    pub total: u64,
+pub(crate) trait CodeQueryProfileWorkBackend: Sized {
+    fn from_internal(work: QueryOperatorWorkProfile) -> Self;
 }
-
-/// Whole-request timing collected by a transport around CodeQuery execution.
-///
-/// `workspace_ready` includes snapshot acquisition and any wait for a deferred
-/// workspace build. `preparation` covers the remaining request setup before
-/// input decoding. Core CodeQuery timings remain in `timings_ns`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct CodeQueryProfileRequestTimings {
-    /// Time from MCP request acceptance until analyzer execution starts.
-    pub transport_queue_wait: u64,
-    /// Time from MCP request acceptance until the deferred workspace is ready.
-    pub workspace_readiness_wait: u64,
-    /// Time spent waiting for an analyzer execution slot after workspace readiness.
-    pub analyzer_admission_wait: u64,
-    pub workspace_ready: u64,
-    pub preparation: u64,
-    pub input_decode: u64,
-    pub query_execution: u64,
-    pub rendering_serialization: u64,
-    pub total: u64,
-}
-
-/// Budget-accounted work. These counters can saturate at `u64::MAX`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct CodeQueryProfileWork {
-    pub scanned_files: u64,
-    pub scanned_source_bytes: u64,
-    pub fact_nodes: u64,
-    pub pipeline_rows: u64,
-    pub examined_references: u64,
-    pub provenance_steps: u64,
-    pub import_files_resolved: u64,
-    pub import_edges_resolved: u64,
-    pub semantic: CodeQuerySemanticWork,
-}
-
-impl CodeQueryProfileWork {
+impl CodeQueryProfileWorkBackend for CodeQueryProfileWork {
     fn from_internal(work: QueryOperatorWorkProfile) -> Self {
         Self {
             scanned_files: work.scanned_files,
@@ -864,40 +769,10 @@ impl CodeQueryProfileWork {
     }
 }
 
-/// Deterministically ordered, semantically named cache-layer observations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(tag = "layer", rename_all = "snake_case")]
-pub enum CodeQueryProfileCacheLayer {
-    SeedResult {
-        metrics: CodeQueryProfileCacheCounters,
-    },
-    SeedStructuralFacts {
-        metrics: CodeQueryStructuralFactsCacheCounters,
-    },
-    InboundReference {
-        metrics: CodeQueryProfileCacheCounters,
-    },
-    OutboundReference {
-        metrics: CodeQueryProfileCacheCounters,
-    },
-    IncomingCall {
-        metrics: CodeQueryProfileCacheCounters,
-    },
-    OutgoingCall {
-        metrics: CodeQueryProfileCacheCounters,
-    },
-    ImportForward {
-        metrics: CodeQueryProfileCacheCounters,
-    },
-    ImportReverse {
-        metrics: CodeQueryProfileCacheCounters,
-    },
-    DirectImportTopology {
-        metrics: CodeQueryDerivedLayerCacheCounters,
-    },
+pub(crate) trait CodeQueryProfileCacheLayerBackend: Sized {
+    fn from_internal(profile: QueryCacheProfile) -> Vec<Self>;
 }
-
-impl CodeQueryProfileCacheLayer {
+impl CodeQueryProfileCacheLayerBackend for CodeQueryProfileCacheLayer {
     fn from_internal(profile: QueryCacheProfile) -> Vec<Self> {
         vec![
             Self::SeedResult {
@@ -935,24 +810,10 @@ impl CodeQueryProfileCacheLayer {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct CodeQueryProfileCacheCounters {
-    pub kind: CodeQueryCacheMetricsKind,
-    pub lookups: u64,
-    pub hits: u64,
-    pub misses: u64,
-    pub builds: u64,
-    pub waits: u64,
-    pub wait_ns: u64,
-    pub complete_hits: u64,
-    pub incomplete_hits: u64,
-    pub complete_builds: u64,
-    pub incomplete_builds: u64,
-    pub unknown_outcomes: u64,
-    pub replayed_items: u64,
+pub(crate) trait CodeQueryProfileCacheCountersBackend: Sized {
+    fn from_internal(counters: QueryCacheLayerProfile) -> Self;
 }
-
-impl CodeQueryProfileCacheCounters {
+impl CodeQueryProfileCacheCountersBackend for CodeQueryProfileCacheCounters {
     fn from_internal(counters: QueryCacheLayerProfile) -> Self {
         Self {
             kind: CodeQueryCacheMetricsKind::CompleteValue,
@@ -972,32 +833,10 @@ impl CodeQueryProfileCacheCounters {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct CodeQueryDerivedLayerCacheCounters {
-    pub kind: CodeQueryCacheMetricsKind,
-    pub lookups: u64,
-    pub hits: u64,
-    pub misses: u64,
-    pub builds: u64,
-    pub waits: u64,
-    pub wait_ns: u64,
-    pub complete_hits: u64,
-    pub incomplete_hits: u64,
-    pub complete_builds: u64,
-    pub incomplete_builds: u64,
-    pub unknown_outcomes: u64,
-    pub replayed_items: u64,
-    pub cancelled: u64,
-    pub unavailable: u64,
-    pub over_budget: u64,
-    pub fallbacks: u64,
-    pub build_files: u64,
-    pub build_edges: u64,
-    pub build_ns: u64,
-    pub retained_bytes: u64,
+pub(crate) trait CodeQueryDerivedLayerCacheCountersBackend: Sized {
+    fn from_internal(counters: QueryDerivedLayerProfile) -> Self;
 }
-
-impl CodeQueryDerivedLayerCacheCounters {
+impl CodeQueryDerivedLayerCacheCountersBackend for CodeQueryDerivedLayerCacheCounters {
     fn from_internal(counters: QueryDerivedLayerProfile) -> Self {
         Self {
             kind: CodeQueryCacheMetricsKind::CompleteValue,
@@ -1025,34 +864,10 @@ impl CodeQueryDerivedLayerCacheCounters {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct CodeQueryStructuralFactsCacheCounters {
-    pub kind: CodeQueryCacheMetricsKind,
-    pub lookups: u64,
-    pub memory_hits: u64,
-    pub persisted_hydrations: u64,
-    pub extractions: u64,
-    pub unavailable: u64,
-    pub unknown_outcomes: u64,
-    pub replayed_files: u64,
+pub(crate) trait CodeQueryStructuralFactsCacheCountersBackend: Sized {
+    fn from_internal(counters: QuerySeedStructuralFactsCacheProfile) -> Self;
 }
-
-impl Default for CodeQueryStructuralFactsCacheCounters {
-    fn default() -> Self {
-        Self {
-            kind: CodeQueryCacheMetricsKind::StructuralFacts,
-            lookups: 0,
-            memory_hits: 0,
-            persisted_hydrations: 0,
-            extractions: 0,
-            unavailable: 0,
-            unknown_outcomes: 0,
-            replayed_files: 0,
-        }
-    }
-}
-
-impl CodeQueryStructuralFactsCacheCounters {
+impl CodeQueryStructuralFactsCacheCountersBackend for CodeQueryStructuralFactsCacheCounters {
     fn from_internal(counters: QuerySeedStructuralFactsCacheProfile) -> Self {
         Self {
             kind: CodeQueryCacheMetricsKind::StructuralFacts,
@@ -1067,37 +882,10 @@ impl CodeQueryStructuralFactsCacheCounters {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CodeQueryCacheMetricsKind {
-    #[default]
-    CompleteValue,
-    StructuralFacts,
+pub(crate) trait CodeQueryBoundedDispatchProfileBackend: Sized {
+    fn from_internal(profile: SchedulerRunProfile) -> Self;
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CodeQueryProfileScheduling {
-    pub peak_concurrency: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bounded_dispatch: Option<CodeQueryBoundedDispatchProfile>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct CodeQueryBoundedDispatchProfile {
-    pub worker_limit: usize,
-    pub workers_spawned: usize,
-    pub tasks_enqueued: usize,
-    pub tasks_started: usize,
-    pub tasks_completed: usize,
-    pub tasks_observed_cancelled_before_start: usize,
-    pub queue_wait_ns: u64,
-    pub budget_wait_ns: u64,
-    pub coordinator_wait_ns: u64,
-    pub dispatch_overhead_ns: u64,
-    pub peak_concurrency: usize,
-}
-
-impl CodeQueryBoundedDispatchProfile {
+impl CodeQueryBoundedDispatchProfileBackend for CodeQueryBoundedDispatchProfile {
     fn from_internal(profile: SchedulerRunProfile) -> Self {
         Self {
             worker_limit: profile.worker_limit,
@@ -1115,28 +903,10 @@ impl CodeQueryBoundedDispatchProfile {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CodeQueryOperatorObservation {
-    pub node: u32,
-    pub branch: Vec<usize>,
-    pub operator: CodeQueryPhysicalOperator,
-    pub disposition: CodeQueryOperatorDisposition,
-    pub timings_ns: CodeQueryOperatorTimings,
-    pub input_rows: usize,
-    pub rows_visited: usize,
-    pub relation_expansions: usize,
-    pub rows_discarded: Option<usize>,
-    pub output_rows: usize,
-    pub temporary_capacity_bytes_lower_bound: u64,
-    pub work: CodeQueryProfileWork,
-    pub cache_layers: Vec<CodeQueryProfileCacheLayer>,
-    pub terminations: Vec<CodeQueryOperatorTermination>,
-    pub operator_truncated: bool,
-    pub result_truncated: bool,
-    pub result_cancelled: bool,
+pub(crate) trait CodeQueryOperatorObservationBackend: Sized {
+    fn from_internal(observation: QueryOperatorProfile) -> Self;
 }
-
-impl CodeQueryOperatorObservation {
+impl CodeQueryOperatorObservationBackend for CodeQueryOperatorObservation {
     fn from_internal(observation: QueryOperatorProfile) -> Self {
         Self {
             node: observation.node.get(),
@@ -1171,26 +941,11 @@ impl CodeQueryOperatorObservation {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct CodeQueryOperatorTimings {
-    pub elapsed: u64,
-    pub total: u64,
-    pub dependency_execution: u64,
-    pub dependency_wait: u64,
-    pub merge: u64,
-    pub scheduling_overhead: u64,
+pub(crate) trait CodeQueryOperatorDispositionBackend: Sized {
+    fn from_internal(disposition: QueryOperatorDisposition) -> Self;
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CodeQueryOperatorDisposition {
-    Completed,
-    Skipped,
-    Cancelled,
-}
-
-impl CodeQueryOperatorDisposition {
-    const fn from_internal(disposition: QueryOperatorDisposition) -> Self {
+impl CodeQueryOperatorDispositionBackend for CodeQueryOperatorDisposition {
+    fn from_internal(disposition: QueryOperatorDisposition) -> Self {
         match disposition {
             QueryOperatorDisposition::Completed => Self::Completed,
             QueryOperatorDisposition::Skipped => Self::Skipped,
@@ -1199,26 +954,11 @@ impl CodeQueryOperatorDisposition {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CodeQueryOperatorTermination {
-    CancellationBeforeWork,
-    CancellationDuringWork,
-    DependencyCancelled,
-    DependencyPipelineHalted,
-    EmptyOperand,
-    TerminalCap,
-    ResultLimit,
-    ExecutionBudget,
-    PipelineBudget,
-    ImportGraphBudget,
-    AnalysisLimit,
-    UnsupportedAnalysis,
-    AnalysisIncomplete,
+pub(crate) trait CodeQueryOperatorTerminationBackend: Sized {
+    fn from_internal(termination: QueryOperatorTermination) -> Self;
 }
-
-impl CodeQueryOperatorTermination {
-    const fn from_internal(termination: QueryOperatorTermination) -> Self {
+impl CodeQueryOperatorTerminationBackend for CodeQueryOperatorTermination {
+    fn from_internal(termination: QueryOperatorTermination) -> Self {
         match termination {
             QueryOperatorTermination::CancellationBeforeWork => Self::CancellationBeforeWork,
             QueryOperatorTermination::CancellationDuringWork => Self::CancellationDuringWork,

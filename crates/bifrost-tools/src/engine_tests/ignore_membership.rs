@@ -6,7 +6,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     CatalogOptions, DependencyPackLimits, SemanticModelActivationRequest,
     SemanticModelRuntimeLimits, SemanticPackCatalog,
 };
-use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
     TreeSitterAnalyzer, full_update_count_for_test, membership_scan_count_for_test,
     store_context_from_store,
@@ -114,6 +114,15 @@ fn rendered(analyzer: &dyn IAnalyzer) -> String {
         },
     ))
     .unwrap()
+}
+
+fn rendered_model_free(analyzer: &dyn IAnalyzer) -> String {
+    let _scope =
+        brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::with_semantic_model_input(
+            analyzer,
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
+        );
+    rendered(analyzer)
 }
 
 #[test]
@@ -336,9 +345,12 @@ fn ignore_membership_unreported_additions_and_removals_stay_incremental() {
     current = updated;
     assert_delta_covers_two_paths(&events, true);
     assert_eq!(full_update_count_for_test(&fixture.root), rebuilds);
+    // `current` selected a catalog source before updating without an activation
+    // context, so its overlay stays Pending until re-activated (#14377); compare
+    // indexed workspace symbols directly under ModelFree.
     assert_eq!(
-        rendered(current.analyzer()),
-        rendered(fixture.fresh().analyzer())
+        rendered_model_free(current.analyzer()),
+        rendered_model_free(fixture.fresh().analyzer())
     );
     // A folded removal reaches the certified delta like a folded addition.
     std::fs::remove_file(fixture.root.join("added.py")).unwrap();
@@ -368,13 +380,13 @@ fn ignore_membership_unreported_additions_and_removals_stay_incremental() {
     .unwrap();
     current = current.update(&fixture.changes(&["keep.py"]));
     assert_eq!(full_update_count_for_test(&fixture.root), rebuilds);
-    assert!(!rendered(current.analyzer()).contains("sneaky"));
+    assert!(!rendered_model_free(current.analyzer()).contains("sneaky"));
     std::fs::remove_file(fixture.root.join("ignored_new.py")).unwrap();
     current = current.update(&fixture.changes(&["keep.py"]));
     assert_eq!(full_update_count_for_test(&fixture.root), rebuilds);
     assert_eq!(
-        rendered(current.analyzer()),
-        rendered(fixture.fresh().analyzer())
+        rendered_model_free(current.analyzer()),
+        rendered_model_free(fixture.fresh().analyzer())
     );
 }
 
@@ -422,11 +434,14 @@ fn ignore_membership_named_ignored_configuration_input_still_updates() {
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
 fn rust_configuration_rows(workspace: &WorkspaceAnalyzer) -> Vec<String> {
-    let conn = workspace
-        .store()
-        .expect("the workspace has a store")
-        .read_conn()
-        .unwrap();
+    let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace
+            .store()
+            .expect("the workspace has a store")
+            .as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     conn.prepare(
         "SELECT v.rel_path || ': ' || CAST(s.source_bytes AS TEXT) \
          FROM workspace_file_versions v \
@@ -666,6 +681,11 @@ fn ignore_membership_large_workspace_point_updates_do_not_observe_full_selection
 fn ignore_membership_point_changes_from_another_generation_require_full_observation() {
     let fixture = Fixture::new();
     let original = fixture.build();
+    let independent = fixture.build();
+    assert_eq!(
+        rendered(original.analyzer()),
+        rendered(independent.analyzer())
+    );
     let walks = fixture.cache.walk_count();
     std::fs::write(fixture.root.join("Added.java"), "class BranchAdded {}\n").unwrap();
     let other = original.update(&fixture.changes(&["Added.java"]));
@@ -676,7 +696,7 @@ fn ignore_membership_point_changes_from_another_generation_require_full_observat
         "def latest_branch():\n    pass\n",
     )
     .unwrap();
-    let updated = original.update(&fixture.changes(&["keep.py"]));
+    let updated = independent.update(&fixture.changes(&["keep.py"]));
     assert_eq!(
         rendered(updated.analyzer()),
         rendered(fixture.fresh().analyzer())
@@ -810,8 +830,8 @@ fn ignore_membership_polluted_store_converges_on_update_and_restart() {
     let db = database.path().join("store.sqlite");
     let build = || {
         let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(fixture.root()).unwrap());
-        let store = AnalyzerStore::open_persistent(&db).unwrap();
-        let context = store_context_from_store(project.as_ref(), store, false);
+        let store = ConcreteAnalyzerStore::open_persistent(&db).unwrap();
+        let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
         TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
             project,
             JavaAdapter,
@@ -823,7 +843,11 @@ fn ignore_membership_polluted_store_converges_on_update_and_restart() {
     };
     let mut current = build();
     let active_right_versions = |analyzer: &TreeSitterAnalyzer<JavaAdapter>| {
-        analyzer.analyzer_store().conn.execute(|connection| {
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .conn
+        .execute(|connection| {
             connection
                 .query_row(
                     "SELECT count(*) FROM workspace_file_versions

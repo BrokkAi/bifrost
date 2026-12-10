@@ -17,7 +17,7 @@
 //! [`brokk_bifrost_core::analyzer::CodeUnitIndex`] plus the memoized per-file
 //! products Python resolves through. `analyzer/python/` in
 //! `brokk-bifrost-python-analysis` keeps the shim: the `PythonAnalyzer` struct and its
-//! six moka caches and two `OnceLock`s, the accessors that implement those two
+//! budgeted query caches, the accessors that implement those two
 //! traits, the `PythonAdapter` forwarding shell, the SPI block, and the
 //! downcasts that produce the arguments.
 
@@ -25,6 +25,8 @@ pub mod adapter;
 pub mod bindings;
 pub mod clones;
 pub mod declarations;
+mod definitely_evaluated;
+pub use definitely_evaluated::python_definitely_evaluated;
 pub mod diagnostics;
 pub mod distribution;
 pub mod exception_identity;
@@ -38,6 +40,7 @@ pub mod queries;
 mod regex;
 pub use regex::{decode_python_fstring_literal_segments, decode_python_string_value};
 mod resolution;
+pub use resolution::python_curated_exports;
 pub mod runtime_values;
 pub mod source_facts;
 mod source_properties;

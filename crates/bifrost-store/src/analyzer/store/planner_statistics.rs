@@ -488,7 +488,8 @@ pub mod pinned_plans {
     /// therefore observations, not a chunk size. 6 is the smallest batch the
     /// `laravel/framework` profile issued (arity one goes down the point path
     /// instead) and 542 is the largest single statement in it, the one that
-    /// took 58.7 s without planner statistics; the rest space the range.
+    /// took 58.7 s without planner statistics; 2 and 4 are the small batches
+    /// `prefetch_definitions` issues per file (#20137); the rest space the range.
     ///
     /// A ladder is worth pinning even though the SQL text is the same at every
     /// rung, because the bundled SQLite is built with `SQLITE_ENABLE_STAT4`
@@ -496,7 +497,7 @@ pub mod pinned_plans {
     /// re-prepares a statement using its bound parameter values. The bound
     /// payload is an input to planning, so "the pin plans the same statement"
     /// is not by itself "the pin plans production's statement".
-    pub const DEFINITION_CANDIDATE_ARITY_LADDER: [usize; 5] = [6, 16, 64, 256, 542];
+    pub const DEFINITION_CANDIDATE_ARITY_LADDER: [usize; 7] = [2, 4, 6, 16, 64, 256, 542];
 
     /// One `[request_index, prefix, tail, normalized, anchored]` row per
     /// request, shaped exactly as
@@ -505,7 +506,12 @@ pub mod pinned_plans {
     /// Prefixes and tails vary per row because STAT4 plans from the bound
     /// values: a payload repeating one package name would describe a batch
     /// production does not issue.
-    fn definition_request_payload(arity: usize, anchor_only: bool) -> String {
+    fn definition_request_payload(
+        arity: usize,
+        anchored: bool,
+        normalized: bool,
+        anchor_only: bool,
+    ) -> String {
         let rows = (0..arity)
             .map(|index| {
                 (
@@ -516,13 +522,53 @@ pub mod pinned_plans {
                     } else {
                         format!("Widget{index}")
                     },
-                    0,
-                    1,
+                    i64::from(normalized),
+                    i64::from(anchored),
                 )
             })
             .collect::<Vec<_>>();
         serde_json::to_string(&rows).expect("definition request payload serializes")
     }
+
+    /// The six batch component statements: pin-name stem, anchored, tail match.
+    /// `{stem}_{arity}` names the batch pin at each ladder rung and the point
+    /// twin is `point_` plus the stem without `batch_`.
+    pub(in crate::analyzer::store) const DEFINITION_COMPONENT_PIN_VARIANTS: [(
+        &str,
+        bool,
+        RenderedTailMatch,
+    ); 6] = [
+        (
+            "batch_component_definition_candidate",
+            true,
+            RenderedTailMatch::Exact,
+        ),
+        (
+            "batch_component_definition_candidate_normalized_stored",
+            true,
+            RenderedTailMatch::NormalizedStored,
+        ),
+        (
+            "batch_component_definition_candidate_normalized_exact",
+            true,
+            RenderedTailMatch::NormalizedExact,
+        ),
+        (
+            "batch_stable_component_definition_candidate",
+            false,
+            RenderedTailMatch::Exact,
+        ),
+        (
+            "batch_stable_component_definition_candidate_normalized_stored",
+            false,
+            RenderedTailMatch::NormalizedStored,
+        ),
+        (
+            "batch_stable_component_definition_candidate_normalized_exact",
+            false,
+            RenderedTailMatch::NormalizedExact,
+        ),
+    ];
 
     fn text(value: &str) -> Value {
         Value::Text(value.to_string())
@@ -534,6 +580,17 @@ pub mod pinned_plans {
 
     fn digest(value: u8) -> Value {
         Value::Blob(vec![value; 32])
+    }
+
+    fn structural_identity(language: crate::analyzer::Language) -> (Value, Value) {
+        let identity =
+            brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(language);
+        (
+            integer(identity.facts_version),
+            identity
+                .witness
+                .map_or(Value::Null, |witness| Value::Blob(witness.to_vec())),
+        )
     }
 
     /// One pinned query: the SQL an EXPLAIN QUERY PLAN test in this crate
@@ -665,6 +722,10 @@ pub mod pinned_plans {
     /// does not even prepare, so the dump would report a preparation error
     /// instead of a plan.
     pub fn prepare_pin_context(conn: &Connection) {
+        conn.execute_batch(super::super::REQUESTED_PARSED_BLOBS_DDL)
+            .expect("requested parsed blobs");
+        conn.execute_batch(super::super::REQUESTED_ANALYSIS_PROJECTIONS_DDL)
+            .expect("requested projections");
         conn.execute_batch(
             super::super::resolution_selection::SELECTED_RESOLUTION_INPUT_SCHEMA_SQL,
         )
@@ -699,7 +760,7 @@ pub mod pinned_plans {
         // Keep the registry self-contained for ephemeral planner-pin stores,
         // preserving the production mount table's WITHOUT ROWID key layout.
         conn.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS unit_summary_order(ordinal INTEGER PRIMARY KEY, unit_id INTEGER NOT NULL UNIQUE, unit_key BLOB UNIQUE) STRICT;
+            "CREATE TEMP TABLE IF NOT EXISTS unit_summary_order(ordinal INTEGER PRIMARY KEY, unit_id INTEGER NOT NULL UNIQUE, unit_key BLOB UNIQUE, publication_available INTEGER NOT NULL DEFAULT 1 CHECK(publication_available IN (0, 1)), published_summary_id INTEGER, publication_epoch INTEGER NOT NULL DEFAULT 0) STRICT;
              CREATE TEMP TABLE IF NOT EXISTS selected_resolution_overlay_masks(storage_language TEXT NOT NULL, persisted_relative_path TEXT NOT NULL, intent TEXT NOT NULL DEFAULT 'replacement', masked_file_version_id INTEGER, masked_blob_oid TEXT, masked_projection_digest BLOB, expected_transient_replacement_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(storage_language,persisted_relative_path)) WITHOUT ROWID;
              CREATE TEMP TABLE IF NOT EXISTS selected_resolution_mounts(
                 mount_ordinal INTEGER PRIMARY KEY,
@@ -973,8 +1034,40 @@ pub mod pinned_plans {
     /// The language-wide absence inventory is a broad stream, not a selective
     /// question; its plan can legitimately scan the complete selected realm.
     pub fn semantic_catalog_pins() -> Vec<(PinnedQuery, &'static str)> {
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements as q;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements as q;
         vec![
+            (
+                pin(
+                    "jvm_catalog_projection_types_durable",
+                    super::super::jvm_inventory::CATALOG_TYPES,
+                    vec![text("durable"), integer(1)],
+                ),
+                "catalog_declaration_types_shard",
+            ),
+            (
+                pin(
+                    "jvm_catalog_projection_types_session",
+                    super::super::jvm_inventory::CATALOG_TYPES,
+                    vec![text("session"), integer(1)],
+                ),
+                "catalog_declaration_types_shard",
+            ),
+            (
+                pin(
+                    "jvm_catalog_projection_members_durable",
+                    super::super::jvm_inventory::CATALOG_MEMBERS,
+                    vec![text("durable"), integer(1)],
+                ),
+                "catalog_declaration_members_shard",
+            ),
+            (
+                pin(
+                    "jvm_catalog_projection_members_session",
+                    super::super::jvm_inventory::CATALOG_MEMBERS,
+                    vec![text("session"), integer(1)],
+                ),
+                "catalog_declaration_members_shard",
+            ),
             (
                 pin(
                     "semantic_source_type_paths",
@@ -1051,6 +1144,28 @@ pub mod pinned_plans {
                     vec![text("rust"), text("name17"), integer(0)],
                 ),
                 "catalog_procedure_summaries_absence",
+            ),
+            (
+                pin(
+                    "semantic_lock_acquire_presence",
+                    q::LOCK_ACQUIRE_PRESENCE,
+                    vec![text("durable"), integer(1), text("rust")],
+                ),
+                "catalog_lock_acquire_members_shard_family",
+            ),
+            (
+                pin(
+                    "semantic_lock_acquire_families",
+                    q::LOCK_ACQUIRE_FAMILIES,
+                    vec![
+                        text("durable"),
+                        integer(1),
+                        text("rust"),
+                        text("lock"),
+                        integer(1),
+                    ],
+                ),
+                "catalog_lock_acquire_members_shard_family",
             ),
             (
                 pin(
@@ -1263,11 +1378,853 @@ pub mod pinned_plans {
                 text("module3/src/main0"),
             ],
         )];
+        queries.push(pin(
+            "native_demanded_site_identities",
+            super::super::rust_inmem_solver::digest_and_spool::NATIVE_DEMANDED_SITE_IDENTITIES_SQL,
+            vec![text("[[1,2]]")],
+        ));
+        queries.push(pin(
+            "native_catalog_shared_ids",
+            super::super::rust_inmem_solver::loader::NATIVE_CATALOG_SHARED_IDS_SQL,
+            vec![text("[1]")],
+        ));
+        queries.push(pin(
+            "native_constructor_exhaustiveness",
+            super::super::rust_inmem_solver::loader::NATIVE_CONSTRUCTOR_EXHAUSTIVENESS_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "native_constructor_fields",
+            super::super::rust_inmem_solver::loader::NATIVE_CONSTRUCTOR_FIELDS_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "native_constructor_facts",
+            super::super::rust_inmem_solver::loader::NATIVE_CONSTRUCTOR_FACTS_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_macro_declaration_cfg",
+            super::super::rust_inmem_solver::macro_inputs::NATIVE_MACRO_DECLARATION_CFG_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_macro_module_names",
+            super::super::rust_inmem_solver::macro_inputs::NATIVE_MACRO_MODULE_NAMES_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_macro_item_syntax",
+            super::super::rust_inmem_solver::macro_inputs::NATIVE_MACRO_ITEM_SYNTAX_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_macro_invocation_name",
+            super::super::rust_inmem_solver::macro_inputs::NATIVE_MACRO_INVOCATION_NAME_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "native_macro_contexts",
+            super::super::rust_inmem_solver::macro_inputs::NATIVE_MACRO_CONTEXTS_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_gap_blob_identities",
+            super::super::rust_inmem_solver::loader::NATIVE_GAP_BLOB_IDENTITIES_SQL,
+            vec![text("{\"blob\":1}")],
+        ));
+        queries.push(pin(
+            "native_witness_blob_identity",
+            super::super::rust_inmem_solver::input::NATIVE_WITNESS_BLOB_IDENTITY_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_impl_declarations",
+            super::super::rust_inmem_solver::loader::NATIVE_IMPL_DECLARATIONS_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_impl_sources",
+            super::super::rust_inmem_solver::loader::NATIVE_IMPL_SOURCES_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_macro_blocked_contexts",
+            super::super::rust_inmem_solver::macro_inputs::NATIVE_MACRO_BLOCKED_CONTEXTS_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_macro_include_edges",
+            super::super::rust_inmem_solver::macro_inputs::NATIVE_MACRO_INCLUDE_EDGES_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_macro_context_items",
+            super::super::rust_inmem_solver::macro_inputs::NATIVE_MACRO_CONTEXT_ITEMS_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_macro_gap_reasons",
+            super::super::rust_inmem_solver::macro_inputs::NATIVE_MACRO_GAP_REASONS_SQL,
+            vec![text("[1]"), integer(1)],
+        ));
+        queries.push(pin(
+            "native_macro_expansions",
+            super::super::rust_inmem_solver::macro_inputs::NATIVE_MACRO_EXPANSIONS_SQL,
+            vec![text("[1]")],
+        ));
+        queries.push(pin(
+            "native_loader_module_resolution_scope",
+            super::super::rust_inmem_solver::loader::NATIVE_MODULE_RESOLUTION_SCOPE_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "native_loader_declaration_export_sites",
+            super::super::rust_inmem_solver::loader::NATIVE_DECLARATION_EXPORT_SITES_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_loader_additional_definition_namespaces",
+            super::super::rust_inmem_solver::loader::NATIVE_ADDITIONAL_DEFINITION_NAMESPACES_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_macro_unlowered_declarations",
+            super::super::rust_inmem_solver::macro_inputs::NATIVE_UNLOWERED_DECLARATIONS_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_macro_unlowered_bridges",
+            super::super::rust_inmem_solver::macro_inputs::NATIVE_UNLOWERED_BRIDGES_SQL,
+            vec![text("[1]")],
+        ));
+        queries.push(pin(
+            "native_loader_member_extent",
+            super::super::rust_inmem_solver::loader::NATIVE_MEMBER_EXTENT_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "native_loader_module_scopes",
+            super::super::rust_inmem_solver::loader::NATIVE_MODULE_SCOPES_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_loader_impl_segments",
+            super::super::rust_inmem_solver::loader::NATIVE_IMPL_SEGMENTS_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_loader_unbridged_enum_variants",
+            super::super::rust_inmem_solver::loader::NATIVE_UNBRIDGED_ENUM_VARIANTS_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_loader_module_inventory",
+            super::super::rust_inmem_solver::loader::NATIVE_MODULE_INVENTORY_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "native_loader_shared_identity",
+            super::super::rust_inmem_solver::loader::NATIVE_SHARED_IDENTITY_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_loader_extern_alias_imports",
+            super::super::rust_inmem_solver::loader::NATIVE_EXTERN_ALIAS_IMPORTS_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_loader_member_imports",
+            super::super::rust_inmem_solver::loader::NATIVE_MEMBER_IMPORTS_SQL,
+            vec![integer(1), integer(0), integer(1024)],
+        ));
+        queries.push(pin(
+            "native_loader_import_module_first_segment",
+            super::super::rust_inmem_solver::loader::NATIVE_IMPORT_MODULE_FIRST_SEGMENT_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        {
+            use super::super::rust_crates::derivation::foreign_capture::{
+                Reader, direct_capture_sql,
+            };
+            for (name, reader, kind, path, namespace, item) in [
+                (
+                    "native_foreign_authority_alternatives",
+                    Reader::AuthorityAlternatives,
+                    "name",
+                    "crate",
+                    "type",
+                    "Item1",
+                ),
+                (
+                    "native_foreign_authority_blockers",
+                    Reader::AuthorityBlockers,
+                    "module",
+                    "crate",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_crate_name",
+                    Reader::CrateName,
+                    "unit",
+                    "",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_bindings",
+                    Reader::BindingForeign,
+                    "module",
+                    "crate",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_surface_bindings",
+                    Reader::SurfaceBindings,
+                    "module",
+                    "crate",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_surface_inventories",
+                    Reader::SurfaceInventories,
+                    "module",
+                    "crate",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_binding_macro",
+                    Reader::BindingMacro,
+                    "module",
+                    "crate",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_binding_root",
+                    Reader::BindingRoot,
+                    "module",
+                    "crate",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_unproven",
+                    Reader::Unproven,
+                    "rankless",
+                    "crate",
+                    "type",
+                    "Item1",
+                ),
+                (
+                    "native_foreign_surface_aliases",
+                    Reader::SurfaceAliases,
+                    "module",
+                    "crate",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_surface_lookup_aliases",
+                    Reader::SurfaceLookupAliases,
+                    "name",
+                    "crate",
+                    "type",
+                    "Item1",
+                ),
+                (
+                    "native_foreign_open",
+                    Reader::BindingOpen,
+                    "module",
+                    "crate",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_explicit_names",
+                    Reader::ExplicitNames,
+                    "name",
+                    "crate",
+                    "type",
+                    "Item1",
+                ),
+                (
+                    "native_foreign_conflict",
+                    Reader::ForeignConflict,
+                    "subject",
+                    "crate",
+                    "type",
+                    "",
+                ),
+                (
+                    "native_foreign_uncertain",
+                    Reader::Uncertain,
+                    "subject",
+                    "crate",
+                    "type",
+                    "",
+                ),
+                (
+                    "native_foreign_ambiguity",
+                    Reader::Ambiguity,
+                    "subject",
+                    "crate",
+                    "type",
+                    "",
+                ),
+                (
+                    "native_foreign_pending",
+                    Reader::Pending,
+                    "module",
+                    "crate",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_gap_names",
+                    Reader::GapNames,
+                    "subject",
+                    "crate",
+                    "type",
+                    "",
+                ),
+                (
+                    "native_foreign_impl_declaration_groups",
+                    Reader::ImplDeclarationGroups,
+                    "name",
+                    "crate",
+                    "type",
+                    "Item1",
+                ),
+                (
+                    "native_foreign_containers",
+                    Reader::Containers,
+                    "unit",
+                    "",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_reexport_steps",
+                    Reader::ReexportSteps,
+                    "unit",
+                    "",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_glob_steps",
+                    Reader::GlobSteps,
+                    "unit",
+                    "",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_canonical_declarations",
+                    Reader::CanonicalDeclarations,
+                    "name",
+                    "crate",
+                    "type",
+                    "Item1",
+                ),
+                (
+                    "native_foreign_macro_use",
+                    Reader::MacroUse,
+                    "unit",
+                    "",
+                    "",
+                    "",
+                ),
+                (
+                    "native_foreign_surface_lookup",
+                    Reader::SurfaceLookup,
+                    "name",
+                    "crate",
+                    "type",
+                    "Item1",
+                ),
+                (
+                    "native_foreign_surface_globs",
+                    Reader::SurfaceGlobs,
+                    "module",
+                    "crate",
+                    "",
+                    "",
+                ),
+            ] {
+                let unit = "00".repeat(32);
+                let keys = if reader == Reader::ImplDeclarationGroups {
+                    serde_json::json!([[unit, path, item]]).to_string()
+                } else {
+                    serde_json::json!([[unit, kind, path, namespace, item]]).to_string()
+                };
+                let selected = serde_json::json!([["00".repeat(32), 1]]).to_string();
+                queries.push(pin(
+                    name,
+                    direct_capture_sql(reader),
+                    vec![
+                        text(&keys),
+                        text(
+                            super::super::rust_crates::derivation::shared_capture_surface()
+                                .as_str(),
+                        ),
+                        text(&selected),
+                    ],
+                ));
+            }
+        }
+        queries.push(pin(
+            "native_loader_source_declarations",
+            super::super::rust_inmem_solver::loader::NATIVE_SOURCE_DECLARATIONS_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_loader_enum_containers",
+            super::super::rust_inmem_solver::loader::NATIVE_ENUM_CONTAINERS_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "native_loader_enum_scope_census",
+            super::super::rust_inmem_solver::loader::NATIVE_ENUM_SCOPE_CENSUS_SQL,
+            vec![
+                integer(1),
+                integer(1),
+                Value::Blob(super::super::surface_relations::surface_list_digest("rust").to_vec()),
+            ],
+        ));
+        queries.push(pin(
+            "native_loader_bridged_enum_variants",
+            super::super::rust_inmem_solver::loader::NATIVE_BRIDGED_ENUM_VARIANTS_SQL,
+            vec![integer(1)],
+        ));
+        for (name, sql) in super::super::rust_inmem_solver::loader::planner_main_blob_inputs() {
+            queries.push(pin(
+                format!("native_main_blob_{}", name.trim_start_matches("main.")),
+                sql,
+                vec![integer(1)],
+            ));
+        }
+        {
+            let key = "00".repeat(32);
+            let selected = serde_json::json!([[key, 1]]).to_string();
+            let params = vec![
+                text(&selected),
+                text(&"0".repeat(64)),
+                integer(0),
+                integer(127),
+                Value::Blob(
+                    super::super::rust_unit_summaries::rust_unit_summary_derivation_identity()
+                        .to_vec(),
+                ),
+            ];
+            queries.push(pin(
+                "native_publication_check",
+                super::super::rust_crates::derivation::CHECK_SELECTED_PUBLICATIONS_SQL,
+                params.clone(),
+            ));
+            queries.push(pin(
+                "native_publication_selections",
+                super::super::rust_crates::derivation::PUBLISHED_SELECTIONS_SQL,
+                params,
+            ));
+        }
+        queries.push(pin(
+            "native_publication_content_witness",
+            concat!(
+                "SELECT ",
+                super::super::rust_unit_summaries::selected_content_publication_sql!("?1", "?2")
+            ),
+            vec![integer(1), Value::Blob(vec![0; 32])],
+        ));
+        queries.push(pin(
+            "native_publication_unchanged_consumed_provider",
+            super::super::rust_crates::SQL_RUST_UNCHANGED_CONSUMED_PROVIDER,
+            vec![
+                integer(2),
+                Value::Blob(vec![0; 32]),
+                integer(2),
+                Value::Blob(vec![1; 32]),
+            ],
+        ));
+        {
+            let workspace = "0".repeat(64);
+            let unit = "00".repeat(32);
+            let carried = serde_json::json!([[unit, 1, 1]]).to_string();
+            let selected = serde_json::json!(["00".repeat(32)]).to_string();
+            queries.push(pin(
+                "native_publication_selected_identities",
+                super::super::rust_crates::derivation::SELECTED_SUMMARY_IDENTITIES_SQL,
+                vec![
+                    text(&workspace),
+                    integer(0),
+                    integer(127),
+                    Value::Blob(
+                        super::super::rust_unit_summaries::rust_unit_summary_derivation_identity()
+                            .to_vec(),
+                    ),
+                    text(&carried),
+                ],
+            ));
+            queries.push(pin(
+                "native_publication_crosswalk",
+                super::super::rust_crates::derivation::NATIVE_CROSSWALK_SQL,
+                vec![text(&workspace), integer(0), integer(127), text(&selected)],
+            ));
+        }
+        queries.push(pin(
+            "go_unit_stage_test_edges",
+            super::super::go_unit_summaries::STAGE_TEST_EDGES_SQL,
+            vec![],
+        ));
+        queries.push(pin(
+            "go_unit_tested_package",
+            super::super::go_unit_summaries::TESTED_PACKAGE_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "rust_head_summary_repair",
+            super::super::resolution_publication::rust_head_needs_summaries_sql(),
+            vec![text(&"a".repeat(64)), integer(0), integer(1)],
+        ));
+        queries.push(pin(
+            "rust_replaced_blob_head_attempts",
+            super::super::source_publication::INVALIDATE_RUST_HEAD_ATTEMPTS_SQL,
+            vec![text("[\"1111111111111111111111111111111111111111\"]")],
+        ));
+        queries.push(pin(
+            "rust_withdrawn_summary_head_attempts",
+            super::super::unit_summaries::INVALIDATE_WITHDRAWN_RUST_HEADS_SQL,
+            vec![
+                text("1111111111111111111111111111111111111111"),
+                Value::Blob(Vec::new()),
+            ],
+        ));
+        queries.push(pin(
+            "rust_unread_macro_provenance",
+            super::super::source_facts::rust::RUST_UNREAD_MACRO_PROVENANCE_SQL,
+            vec![integer(1), text("[0,1]")],
+        ));
+        queries.push(pin(
+            "semantic_identities_by_digest",
+            super::super::resolution_prepare::authority_rows::SEMANTICS_FOR_IDENTITIES_SQL,
+            vec![
+                integer(1),
+                text(&format!(
+                    r#"["{}","{}","{}"]"#,
+                    "00".repeat(32),
+                    "01".repeat(32),
+                    "02".repeat(32)
+                )),
+            ],
+        ));
+        queries.push(pin(
+            "d2_missing_source",
+            super::super::MISSING_SOURCE_PUBLICATION_SQL,
+            vec![integer(1), Value::Null],
+        ));
+        queries.push(pin(
+            "d2_required_source_projections",
+            super::super::REQUIRED_EXISTING_SOURCE_PROJECTIONS_SQL,
+            vec![integer(1), Value::Null],
+        ));
+        queries.push(pin(
+            "d2_missing_resolution",
+            super::super::MISSING_RESOLUTION_PUBLICATION_SQL,
+            vec![text("epoch"), text("java"), integer(1), Value::Null],
+        ));
+        queries.push(pin(
+            "d2_missing_projection_resolution",
+            super::super::MISSING_EXISTING_PROJECTION_RESOLUTION_SQL,
+            vec![text("epoch"), text("java"), integer(1), Value::Null],
+        ));
+        queries.push(pin(
+            "d2_missing_admitted_resolution",
+            super::super::MISSING_ADMITTED_RESOLUTION_PUBLICATION_SQL,
+            vec![text("epoch"), text("java"), integer(1), Value::Null],
+        ));
+        queries.push(pin(
+            "d2_missing_admitted_projection_resolution",
+            super::super::MISSING_ADMITTED_PROJECTION_RESOLUTION_SQL,
+            vec![text("epoch"), text("java"), integer(1), Value::Null],
+        ));
+        queries.push(pin(
+            "d2_effective_resolution_payload",
+            brokk_bifrost_core::cache_gc::EFFECTIVE_RESOLUTION_PAYLOAD_BYTES_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "d2_retired_resolution_cost",
+            super::super::derived_publication::RETIRED_RESOLUTION_COST_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "d2_payload_cost_by_id",
+            super::super::persisted_blob_payload_cost_by_id_sql(),
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "d2_current_source_format",
+            super::super::CURRENT_SOURCE_FORMAT_SQL,
+            vec![integer(1), integer(1), Value::Null],
+        ));
+        queries.push(pin(
+            "d2_stored_blob_cost",
+            super::super::stored_blob_cascade_costs_sql(1),
+            vec![text(OID), text("java"), Value::Blob(vec![])],
+        ));
+        queries.push(pin(
+            "d2_update_resolution_cost",
+            super::super::derived_publication::UPDATE_RESOLUTION_PAYLOAD_COST_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        // The per-blob walk uses one JSON batch and the fingerprint read binds
+        // each producer epoch. Keep their production SQL and binds in this registry.
+        queries.push(pin(
+            "rust_walk_surface_ordinals",
+            super::super::rust_crates::walk_evidence::surface_ordinals_sql(),
+            vec![text("[[1,[[7,3],[7,5]]]]"), digest(0)],
+        ));
+        queries.push(pin(
+            "admitted_surface_fingerprint",
+            super::super::surface_relations::admitted_surface_fingerprint_sql(),
+            vec![
+                integer(1),
+                digest(0),
+                text(super::super::resolution::resolution_bundle_epoch(
+                    crate::analyzer::Language::Go,
+                )),
+                text(super::super::resolution::resolution_bundle_epoch(
+                    crate::analyzer::Language::Python,
+                )),
+                text(super::super::resolution::resolution_bundle_epoch(
+                    crate::analyzer::Language::Rust,
+                )),
+            ],
+        ));
+        // Short and full production chunks have different placeholder counts.
+        // Preserve both shapes, with distinct OIDs and their real bindings.
+        let route_key = brokk_bifrost_core::gitblob::BlobKey::unvaried(git2::Oid::zero(), "rust");
+        for arity in [4, 400] {
+            let route_oids = (0..arity).map(|i| format!("{i:040x}")).collect::<Vec<_>>();
+            let (placeholders, params) = super::super::rust_fact_oid_query_parameters(
+                &route_key,
+                super::super::GenerationId::BOOTSTRAP,
+                &route_oids,
+            );
+            for (name, sql) in ["scopes", "routes", "gates", "macros"]
+                .into_iter()
+                .zip(super::super::rust_module_route_fact_queries(&placeholders))
+            {
+                queries.push(pin(
+                    format!("rust_route_{name}_{arity}"),
+                    sql,
+                    params.clone(),
+                ));
+            }
+        }
+        for (name, sql) in [
+            (
+                "js_ts_source_arena",
+                super::super::source_facts::js_ts::JS_TS_ARENA_SQL,
+            ),
+            (
+                "php_source_arena",
+                super::super::source_facts::php::PHP_ARENA_SQL,
+            ),
+            (
+                "python_source_arena",
+                super::super::source_facts::python::PYTHON_ARENA_SQL,
+            ),
+            (
+                "ruby_source_arena",
+                super::super::source_facts::ruby::RUBY_ARENA_SQL,
+            ),
+            (
+                "java_source_arena",
+                super::super::source_facts::java::JAVA_ARENA_SQL,
+            ),
+            (
+                "scala_source_arena",
+                super::super::source_facts::scala::SCALA_ARENA_SQL,
+            ),
+        ] {
+            queries.push(pin(name, sql, vec![integer(1)]));
+        }
+        use super::super::rust_unit_summaries::declared_inputs::{
+            SELECTED_PLACED_PUBLICATIONS_SQL, SELECTED_PROBE_INPUTS_SQL,
+        };
         queries.extend([
+            pin(
+                "rust_currentness_probe_inputs",
+                SELECTED_PROBE_INPUTS_SQL.as_str(),
+                vec![
+                    text("[\"1111111111111111111111111111111111111111\"]"),
+                    integer(1),
+                    digest(1),
+                    structural_identity(crate::analyzer::Language::Rust).0,
+                    text(super::super::resolution::resolution_bundle_epoch(
+                        crate::analyzer::Language::Rust,
+                    )),
+                    structural_identity(crate::analyzer::Language::Rust).1,
+                ],
+            ),
+            pin(
+                "rust_currentness_placed_publications",
+                SELECTED_PLACED_PUBLICATIONS_SQL.as_str(),
+                vec![text("[1,2]")],
+            ),
+        ]);
+        for (name, sql) in [
+            (
+                "rust_root_source_terminals",
+                super::super::rust_placement_root_routes::SOURCE_TERMINALS,
+            ),
+            (
+                "rust_root_source_scopes",
+                super::super::rust_placement_root_routes::SOURCE_SCOPES,
+            ),
+            (
+                "rust_root_source_segments",
+                super::super::rust_placement_root_routes::SOURCE_SEGMENTS,
+            ),
+            (
+                "rust_root_source_invocations",
+                super::super::rust_placement_root_routes::SOURCE_INVOCATIONS,
+            ),
+        ] {
+            let params = if name == "rust_root_source_terminals" {
+                vec![integer(1), digest(1)]
+            } else {
+                vec![integer(1)]
+            };
+            queries.push(pin(name, sql, params));
+        }
+        queries.push(pin(
+            "python_unknown_name_reads",
+            super::super::resolution_selection::PYTHON_UNKNOWN_NAME_READS_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "rust_route_fact_published",
+            super::super::resolution_selection::rust_fact_blob_published_sql(),
+            vec![
+                text("1111111111111111111111111111111111111111"),
+                structural_identity(crate::analyzer::Language::Rust).0,
+                structural_identity(crate::analyzer::Language::Rust).1,
+            ],
+        ));
+        queries.push(pin(
+            "rust_route_inner_attributes",
+            super::super::resolution_selection::rust_inner_attributes_sql(),
+            vec![
+                text("1111111111111111111111111111111111111111"),
+                structural_identity(crate::analyzer::Language::Rust).0,
+                structural_identity(crate::analyzer::Language::Rust).1,
+            ],
+        ));
+        queries.push(pin(
+            "rust_reference_import_root",
+            super::super::selected_read::queries::rust::RUST_REFERENCE_IMPORT_ROOT_SQL,
+            vec![integer(0), integer(1), text("cipher"), integer(1)],
+        ));
+        queries.push(pin(
+            "rust_reference_declares_local_name",
+            super::super::selected_read::queries::rust::RUST_REFERENCE_DECLARES_LOCAL_NAME_SQL,
+            vec![
+                integer(1),
+                text("crate::inner"),
+                text("Shared"),
+                text("type"),
+                integer(3),
+                text("src/lib.rs"),
+            ],
+        ));
+        queries.push(pin(
+            "rust_trait_import_aliases",
+            super::super::RUST_TRAIT_IMPORT_ALIASES_SQL,
+            vec![integer(1), text("Trait")],
+        ));
+        queries.push(pin(
+            "rust_reference_glob_sources",
+            super::super::selected_read::queries::rust::RUST_REFERENCE_GLOB_SOURCES_SQL,
+            vec![
+                integer(1),
+                text("crate::inner"),
+                digest(1),
+                integer(0),
+                integer(7),
+                text("src/lib.rs"),
+            ],
+        ));
+        queries.push(pin(
+            "selected_rust_unit_closure",
+            super::super::resolution_selection::SELECTED_RUST_UNIT_CLOSURE_SQL,
+            vec![digest(1)],
+        ));
+        queries.push(pin(
+            "go_base_profile_digest",
+            super::super::go_package_context::BASE_PROFILE_DIGEST_SQL,
+            vec![
+                text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                integer(1),
+                digest(1),
+            ],
+        ));
+        queries.extend([
+            pin(
+                "jvm_inventory_provider_exists",
+                super::super::jvm_inventory::PROVIDER_EXISTS,
+                vec![text("provider")],
+            ),
+            pin(
+                "jvm_inventory_members",
+                super::super::jvm_inventory::MEMBERS,
+                vec![text(r#"["provider"]"#)],
+            ),
+            pin(
+                "rust_hierarchy_declarations",
+                super::super::source_facts::rust::RUST_HIERARCHY_DECLARATIONS_SQL,
+                vec![integer(1)],
+            ),
+            pin(
+                "rust_hierarchy_impl_spans",
+                super::super::source_facts::rust::RUST_HIERARCHY_IMPL_SPANS_SQL,
+                vec![integer(1)],
+            ),
             pin(
                 "rust_unit_summary_binding_provenance_read",
                 super::super::rust_unit_summaries::staged_binding_provenance_read_sql(),
+                vec![digest(0)],
+            ),
+            pin(
+                "rust_unit_summary_closure_modules",
+                super::super::rust_unit_summaries::staged_closure_modules_sql(),
                 vec![integer(1), digest(0)],
+            ),
+            pin(
+                "rust_unit_summary_glob_inputs",
+                super::super::rust_unit_summaries::staged_glob_inputs_sql(),
+                vec![integer(1), digest(0), digest(0)],
+            ),
+            pin(
+                "rust_placement_root_placements_by_path",
+                super::super::rust_placement_root_routes::placements_by_path_sql(),
+                vec![integer(1), text(&"a".repeat(64)), integer(0), integer(1), digest(0), text("src/lib.rs")],
+            ),
+            pin(
+                "rust_placement_root_globs",
+                super::super::rust_placement_root_routes::GLOBS.as_str(),
+                vec![integer(1), text("crate::api"), digest(0)],
+            ),
+            pin(
+                "rust_placement_root_exports_and_imports",
+                super::super::rust_placement_root_routes::EXPORTS_AND_IMPORTS.as_str(),
+                vec![integer(1), text("crate::api"), digest(0), text("Item"), text("type"), digest(1)],
             ),
             pin(
                 "rust_placement_root_alternatives",
@@ -1289,6 +2246,31 @@ pub mod pinned_plans {
                     integer(1),
                     digest(2),
                 ],
+            ),
+            pin(
+                "rust_unit_summaries::RETAINED_UNIT_SQL_LOCAL",
+                super::super::rust_unit_summaries::RETAINED_UNIT_SQL_LOCAL,
+                vec![integer(1), text(&"a".repeat(64)), integer(0), integer(1), digest(1), Value::Null, digest(2)],
+            ),
+            pin(
+                "rust_unit_summaries::RETAINED_UNIT_SQL_GLOBAL",
+                super::super::rust_unit_summaries::RETAINED_UNIT_SQL_GLOBAL,
+                vec![integer(1), text(&"a".repeat(64)), integer(0), integer(1), digest(1), integer(1), digest(2)],
+            ),
+            pin(
+                "rust_unit_summaries::STAGE_EXACT_CARRIED_SQL_LOCAL",
+                super::super::rust_unit_summaries::STAGE_EXACT_CARRIED_SQL_LOCAL,
+                vec![integer(1), text(&"a".repeat(64)), integer(0), integer(1), integer(1), digest(1), Value::Null, digest(2)],
+            ),
+            pin(
+                "rust_unit_summaries::STAGE_EXACT_CARRIED_SQL_GLOBAL",
+                super::super::rust_unit_summaries::STAGE_EXACT_CARRIED_SQL_GLOBAL,
+                vec![integer(1), text(&"a".repeat(64)), integer(0), integer(1), integer(1), digest(1), integer(1), digest(2)],
+            ),
+            pin(
+                "rust_summary_relink_manifests",
+                super::super::rust_crates::SQL_RELINK_SUMMARY_MANIFESTS,
+                vec![text(&"a".repeat(64)), integer(0), integer(3)],
             ),
             pin(
                 "rust_summary_stage_discovery_roster",
@@ -1324,6 +2306,21 @@ pub mod pinned_plans {
                 "rust_local_glob_name_routes",
                 super::super::resolution_operation::rust_crate_context::LOCAL_GLOB_NAME_ROUTES,
                 vec![text("src/lib.rs"), integer(0), text(r#"["crate","exports"]"#)],
+            ),
+            pin(
+                "rust_facade_glob_summary_file_current",
+                super::super::resolution_operation::rust_crate_context::FACADE_GLOB_SUMMARY_FILE_CURRENT_SQL,
+                vec![integer(1), text("src/lib.rs")],
+            ),
+            pin(
+                "rust_facade_glob_summary_module_files",
+                super::super::resolution_operation::rust_crate_context::FACADE_GLOB_SUMMARY_MODULE_FILES_SQL,
+                vec![integer(1), text("crate")],
+            ),
+            pin(
+                "rust_facade_glob_carrier_owners",
+                super::super::resolution_operation::rust_crate_context::FACADE_GLOB_CARRIER_OWNERS_SQL,
+                vec![text("src/lib.rs")],
             ),
             pin(
                 "rust_local_glob_direct_file_unit_keys",
@@ -1604,8 +2601,7 @@ pub mod pinned_plans {
         ));
         queries.push(pin(
             "go_interval_resolution_operation_go_reverse_rows_go_reverse_dot_export_rows_sql",
-            super::super::resolution_operation::go_reverse_rows::GO_REVERSE_DOT_EXPORT_ROWS_SQL
-                .as_str(),
+            super::super::resolution_operation::go_reverse_rows::go_reverse_dot_export_rows_sql(),
             vec![
                 integer(1),
                 integer(1),
@@ -1625,8 +2621,8 @@ pub mod pinned_plans {
         ));
         queries.push(pin(
             "go_interval_resolution_operation_go_reverse_rows_go_reverse_inventory_complete_sql",
-            super::super::resolution_operation::go_reverse_rows::GO_REVERSE_INVENTORY_COMPLETE_SQL
-                .as_str(),
+            super::super::resolution_operation::go_reverse_rows::go_reverse_inventory_complete_sql(
+            ),
             vec![
                 integer(1),
                 integer(1),
@@ -1719,6 +2715,56 @@ pub mod pinned_plans {
             super::super::go_unit_summaries::STAGE_UNITS_SQL,
             vec![integer(1)],
         ));
+        for (name, sql, parameters) in [
+            (
+                "go_summary_readiness_units",
+                super::super::go_unit_summaries::READINESS_UNITS_SQL,
+                vec![
+                    text(&"7".repeat(64)),
+                    text("go"),
+                    integer(1),
+                    integer(1),
+                    integer(1),
+                ],
+            ),
+            (
+                "go_summary_readiness_members",
+                super::super::go_unit_summaries::READINESS_MEMBERS_SQL,
+                vec![
+                    text(&"7".repeat(64)),
+                    text("go"),
+                    integer(1),
+                    integer(1),
+                    integer(1),
+                    integer(1),
+                    text("go"),
+                    integer(1),
+                ],
+            ),
+            (
+                "go_summary_readiness_imports",
+                super::super::go_unit_summaries::READINESS_IMPORTS_SQL,
+                vec![integer(1), text("go")],
+            ),
+            (
+                "go_summary_readiness_versions",
+                super::super::go_unit_summaries::READINESS_VERSIONS_SQL,
+                vec![text(&"7".repeat(64)), integer(1), digest(3), integer(1)],
+            ),
+            (
+                "go_summary_readiness_providers",
+                super::super::go_unit_summaries::READINESS_PROVIDERS_SQL,
+                vec![
+                    text(&"7".repeat(64)),
+                    text("go"),
+                    integer(1),
+                    integer(1),
+                    integer(1),
+                ],
+            ),
+        ] {
+            queries.push(pin(name, sql, parameters));
+        }
         queries.push(pin(
             "go_interval_go_unit_summaries_unit_members_sql",
             super::super::go_unit_summaries::UNIT_MEMBERS_SQL,
@@ -1733,6 +2779,14 @@ pub mod pinned_plans {
             "go_interval_go_unit_summaries_unit_exports_sql",
             super::super::go_unit_summaries::UNIT_EXPORTS_SQL,
             vec![integer(1), integer(1), integer(1), integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "go_alias_target_sites_seed",
+            super::super::surface_relations::relation_seed_query_sql(
+                super::super::surface_relations::GO_RELATIONS,
+                "surface_go_alias_target_sites",
+            ),
+            vec![integer(1)],
         ));
         queries.push(pin(
             "go_interval_go_unit_summaries_unit_alias_exports_sql",
@@ -1929,8 +2983,17 @@ pub mod pinned_plans {
         ]);
         queries.extend([
             pin("python_environment_snapshot_inputs", super::super::python_unit_summaries::SNAPSHOT_INPUTS_SQL, vec![text(&"e".repeat(64)),integer(0),integer(1),text(&serde_json::to_string(&brokk_bifrost_python::declarations::PYTHON_CONFIGURATION_INPUT_NAMES).unwrap())]),
+            pin("python_ready_has_files", super::super::python_unit_summaries::READY_HAS_FILES_SQL, vec![text("workspace"), integer(1), integer(1)]),
+            pin("python_ready_has_live_summary", super::super::python_unit_summaries::READY_HAS_LIVE_SUMMARY_SQL, vec![text("workspace"), integer(1), Value::Blob(vec![0; 32]), integer(1), Value::Blob(vec![0; 32])]),
+            pin("python_ready_members", super::super::python_unit_summaries::READY_MEMBERS_SQL, vec![integer(1)]),
+            pin("python_ready_reads", super::super::python_unit_summaries::READY_READS_SQL, vec![integer(1)]),
+            pin("python_ready_extensions", super::super::python_unit_summaries::READY_EXTENSIONS_SQL, vec![integer(1), Value::Blob(super::super::surface_relations::list_digest(super::super::surface_relations::PYTHON_RELATIONS).to_vec())]),
+            pin("python_binding_identity", super::super::python_binding_rows::PYTHON_BINDING_IDENTITY_SQL, vec![integer(1)]),
             pin("python_import_module_operand", super::super::python_binding_rows::IMPORT_MODULE_OPERAND_SQL, vec![integer(1),integer(1)]),
-            pin("python_environment_source_rows", super::super::python_binding_rows::ENVIRONMENT_SOURCE_SQL, vec![text(&"e".repeat(64)),integer(0),integer(1),integer(super::super::python_binding_rows::NATIVE_SOURCE_FORMAT)]),
+            pin("python_environment_source_rows", super::super::python_binding_rows::ENVIRONMENT_SOURCE_SQL, {
+                let (marker, witness) = structural_identity(crate::analyzer::Language::Python);
+                vec![text(&"e".repeat(64)), integer(0), integer(1), integer(super::super::python_binding_rows::NATIVE_SOURCE_FORMAT), marker, witness]
+            }),
             pin("python_owner_member_operations", super::super::python_member_rows::OWNER_OPERATIONS_SQL, vec![integer(super::super::python_binding_rows::NATIVE_SOURCE_FORMAT),text("missing"),integer(1)]),
             pin("python_direct_member_writes", super::super::python_member_rows::DIRECT_MEMBER_WRITES_SQL, vec![integer(super::super::python_binding_rows::NATIVE_SOURCE_FORMAT),text("missing"),integer(1),integer(super::super::resolution_prepare::resolution_rows::code(brokk_bifrost_core::analyzer::resolution_facts::ALL_BINDING_PROJECTION_KINDS,brokk_bifrost_core::analyzer::resolution_facts::BindingProjectionKind::TargetCallableResultType))]),
             pin("python_builtin_namespace_closed", super::super::python_member_rows::BUILTIN_NAMESPACE_CLOSED_SQL, vec![integer(1),integer(1),integer(2),integer(-1)]),
@@ -2050,8 +3113,8 @@ pub mod pinned_plans {
         ));
         queries.push(pin(
             "go_reverse_inventory_complete",
-            super::super::resolution_operation::go_reverse_rows::GO_REVERSE_INVENTORY_COMPLETE_SQL
-                .as_str(),
+            super::super::resolution_operation::go_reverse_rows::go_reverse_inventory_complete_sql(
+            ),
             vec![
                 integer(1),
                 integer(1),
@@ -2074,8 +3137,8 @@ pub mod pinned_plans {
         ));
         queries.push(pin(
             "go_reverse_summary_export_rows",
-            super::super::resolution_operation::go_reverse_rows::GO_REVERSE_SUMMARY_EXPORT_ROWS_SQL
-                .as_str(),
+            super::super::resolution_operation::go_reverse_rows::go_reverse_summary_export_rows_sql(
+            ),
             vec![
                 integer(1),
                 text("[[1,\"type\"]]"),
@@ -2138,8 +3201,7 @@ pub mod pinned_plans {
         ));
         queries.push(pin(
             "go_reverse_dot_export_rows",
-            super::super::resolution_operation::go_reverse_rows::GO_REVERSE_DOT_EXPORT_ROWS_SQL
-                .as_str(),
+            super::super::resolution_operation::go_reverse_rows::go_reverse_dot_export_rows_sql(),
             vec![
                 integer(1),
                 integer(1),
@@ -2216,6 +3278,13 @@ pub mod pinned_plans {
                     params,
                 ));
             }
+            let mut params = vec![text("dep"), text("[1]")];
+            params.extend_from_slice(&languages);
+            queries.push(pin(
+                format!("jvm_named_package_member_presence_{language_set}"),
+                jvm_context::jvm_named_package_member_presence_sql(),
+                params,
+            ));
             let mut params = vec![text("dep")];
             params.extend_from_slice(&languages);
             queries.push(pin(
@@ -2420,24 +3489,14 @@ pub mod pinned_plans {
                 vec![integer(1), integer(7)],
             ),
             pin(
+                "python_runtime_environment_source_scope",
+                crate::analyzer::store::python_runtime::PYTHON_RUNTIME_ENVIRONMENT_SOURCE_SCOPE_SQL,
+                vec![integer(7), integer(1)],
+            ),
+            pin(
                 "python_runtime_declared_environment",
                 crate::analyzer::store::python_runtime::PYTHON_RUNTIME_DECLARED_ENVIRONMENT_SQL,
                 vec![integer(1), integer(7)],
-            ),
-            pin(
-                "python_runtime_declared_roots",
-                crate::analyzer::store::python_runtime::PYTHON_RUNTIME_DECLARED_ROOTS_SQL,
-                vec![integer(1)],
-            ),
-            pin(
-                "python_runtime_declared_inputs",
-                crate::analyzer::store::python_runtime::PYTHON_RUNTIME_DECLARED_INPUTS_SQL,
-                vec![integer(1)],
-            ),
-            pin(
-                "python_runtime_declared_extras",
-                crate::analyzer::store::python_runtime::PYTHON_RUNTIME_DECLARED_EXTRAS_SQL,
-                vec![integer(1)],
             ),
         ]);
         for arity in [0, 1, 64, 256] {
@@ -2595,6 +3654,35 @@ pub mod pinned_plans {
             vec![Value::Null; 10],
         ));
         queries.push(pin(
+            "rust_inventory_occurrences",
+            super::super::rust_inventory::OCCURRENCES,
+            vec![text("Clone")],
+        ));
+        queries.push(pin(
+            "rust_inventory_aliases",
+            super::super::rust_inventory::ALIASES,
+            vec![text("Clone")],
+        ));
+        queries.push(pin(
+            "rust_inventory_imports",
+            super::super::rust_inventory::IMPORTS,
+            vec![text("Clone")],
+        ));
+        queries.push(pin(
+            "rust_inventory_unresolved",
+            super::super::rust_inventory::UNRESOLVED,
+            vec![text("Deref")],
+        ));
+        queries.push(pin(
+            "rust_direct_importers_for_member",
+            super::super::rust_unit_summaries::DIRECT_IMPORTERS_FOR_MEMBER_SQL,
+            vec![
+                text(OID),
+                text("src/lib.rs"),
+                text(r#"[["Item","crate::Item"]]"#),
+            ],
+        ));
+        queries.push(pin(
             "rust_inventory_readiness",
             super::super::rust_inventory::readiness_sql(),
             vec![Value::Blob(
@@ -2638,8 +3726,33 @@ pub mod pinned_plans {
                                 producer,
                             ]
                         }
+                    } else if matches!(
+                        name,
+                        "rust_crate_selected_units_at_path"
+                            | "rust_crate_selected_detached_at_path"
+                    ) {
+                        // The detached-root selection looks up each candidate
+                        // path in the selected publication.
+                        vec![
+                            text(&"a".repeat(64)),
+                            integer(0),
+                            text("src/lib.rs"),
+                            Value::Blob(super::super::rust_crates::derivation_identity().to_vec()),
+                        ]
+                    } else if name == "rust_detached_uncertain_cargo_claim" {
+                        vec![text("src/lib.rs"), text("src/lib.rs")]
                     } else if name == "rust_binding_seed_paths" {
                         vec![text("2021")]
+                    } else if name == "rust_global_summary_candidates" {
+                        vec![
+                            Value::Blob(vec![0x11; 32]),
+                            Value::Blob(
+                                super::super::rust_unit_summaries::rust_unit_summary_derivation_identity()
+                                    .to_vec(),
+                            ),
+                        ]
+                    } else if name == "rust_global_summary_frontiers" {
+                        vec![integer(1), Value::Blob(vec![0x11; 32])]
                     } else if name == "rust_barrier_stage_frontiers" {
                         vec![
                             text(&"a".repeat(64)),
@@ -2683,6 +3796,16 @@ pub mod pinned_plans {
                         vec![Value::Blob(
                             super::super::rust_crates::derivation_identity().to_vec(),
                         )]
+                    } else if name == "rust_point_imported_macro_definition" {
+                        vec![text("src/lib.rs"), integer(100), text("foo")]
+                    } else if name == "rust_point_unresolved_trait_impl_files" {
+                        vec![
+                            text("Unbound"),
+                            Value::Blob(
+                                super::super::rust_unit_summaries::rust_unit_summary_derivation_identity()
+                                    .to_vec(),
+                            ),
+                        ]
                     } else if matches!(
                         name,
                         "rust_declaration_named_mounts" | "rust_declaration_named_gaps"
@@ -2725,6 +3848,21 @@ pub mod pinned_plans {
                 Value::Integer(2),
                 text("detached"),
             ],
+        ));
+        queries.push(pin(
+            "rust_roster_failure_scopes",
+            super::super::RUST_ROSTER_FAILURE_SCOPES_SQL,
+            vec![
+                text(&"0".repeat(64)),
+                integer(0),
+                integer(1),
+                Value::Blob(vec![0; 32]),
+            ],
+        ));
+        queries.push(pin(
+            "rust_detached_failure_scopes",
+            crate::analyzer::store::rust_crates::DETACHED_FAILURE_SCOPES_SQL,
+            vec![text("[1,64]"), text("[1]")],
         ));
         queries.push(pin(
             "rust_manifest_binding_open",
@@ -2777,14 +3915,14 @@ pub mod pinned_plans {
         }
         queries.push(pin(
             "rust_crate_module_walk",
-            crate::analyzer::store::rust_crates::MODULE_WALK_SQL,
-            vec![text("app/src/lib.rs"), text("[\"test\"]"), text("[]")],
+            crate::analyzer::store::rust_crates::MODULE_WALK_SQL.as_str(),
+            vec![text("app/src/lib.rs"), text("[\"test\"]")],
         ));
         queries.extend([
             pin(
                 "rust_own_trait_endpoint_name",
-                super::super::rust_unit_summaries::OWN_TRAIT_ENDPOINT_NAME_SQL,
-                vec![integer(1), text("crate"), text("Census")],
+                super::super::rust_unit_summaries::staged_own_trait_endpoint_name_sql(),
+                vec![digest(0), text("crate"), text("Census")],
             ),
             pin(
                 "rust_foreign_trait_endpoint_name",
@@ -2831,6 +3969,21 @@ pub mod pinned_plans {
                 Value::Integer(1),
             ],
         ));
+        queries.push(pin(
+            "rust_drop_inventory_answer",
+            include_str!("rust_drop_inventory_answer.sql"),
+            vec![digest(0)],
+        ));
+        queries.push(pin(
+            "rust_drop_inventory_question",
+            include_str!("rust_drop_inventory_question.sql"),
+            vec![
+                text("src/lib.rs"),
+                text("0000000000000000000000000000000000000000"),
+                integer(0),
+                integer(1),
+            ],
+        ));
         // The publication compare reads the persisted rows by their key prefix
         // (workspace, generation, input_digest); the staged side is a parameter.
         queries.push(pin(
@@ -2846,18 +3999,13 @@ pub mod pinned_plans {
         ));
         queries.push(pin(
             "rust_crate_item_macro_decisions",
-            crate::analyzer::store::rust_crates::ITEM_MACRO_DECISIONS_SQL,
+            crate::analyzer::store::rust_crates::ITEM_MACRO_DECISIONS_SQL.as_str(),
             vec![text("[]"), text("[]"), text("[]")],
-        ));
-        queries.push(pin(
-            "rust_crate_collect_unbound",
-            crate::analyzer::store::rust_crates::DELETE_UNBOUND_TOPOLOGIES_SQL,
-            vec![],
         ));
         // The textual-macro module walk, pinned with a real `rel_path` rather
         // than NULL: these are the statements the index
-        // `rust_crate_containers_rel_path` exists for, and what a plan pin has
-        // to show about them is that the path is sought and not scanned.
+        // the summary placement indexes support, and what a plan pin has to
+        // show is that the path is sought and not scanned.
         use crate::analyzer::store::resolution_operation::rust_crate_context as macro_walk;
         queries.extend([
             pin(
@@ -2868,7 +4016,12 @@ pub mod pinned_plans {
             pin(
                 "rust_macro_walk_child_module_files",
                 macro_walk::MACRO_WALK_CHILD_MODULE_FILES,
-                vec![text("app/src/lib.rs"), text("child")],
+                vec![
+                    text("app/src/lib.rs"),
+                    text("child"),
+                    Value::Null,
+                    Value::Integer(1),
+                ],
             ),
             pin(
                 "rust_macro_included_file",
@@ -2885,21 +4038,14 @@ pub mod pinned_plans {
                 macro_walk::MACRO_HOST_FILES,
                 vec![text("app/src/generated.rs")],
             ),
-            // The re-export seed's per-blob import scan (#14219): a case E store ran
-            // the LEFT JOIN form 1387 times, each materializing the segment view.
-            pin(
-                "rust_seed_import_targets",
-                crate::analyzer::store::rust_crates::derivation::SEED_TARGETS_SQL,
-                vec![integer(1), text("[]")],
-            ),
-            pin(
-                "rust_seed_import_segments",
-                crate::analyzer::store::rust_crates::derivation::SEED_SEGMENTS_SQL,
-                vec![integer(1), text("[]")],
-            ),
         ]);
         use crate::analyzer::store::resolution_operation::rust_reverse_rows as reverse;
         queries.extend([
+            pin(
+                "rust_reverse_member_owner_site",
+                reverse::MEMBER_OWNER_SITE_SQL,
+                vec![integer(1), integer(1)],
+            ),
             pin(
                 "rust_reverse_definition_blob",
                 crate::analyzer::store::selected_definition::SELECTED_DEFINITION_BLOB_SQL,
@@ -2927,7 +4073,7 @@ pub mod pinned_plans {
             ),
             pin(
                 "rust_reverse_trusted_field_reference",
-                reverse::FIELD_REFERENCE_PROVENANCE_SQL,
+                reverse::MEMBER_REFERENCE_PROVENANCE_SQL,
                 vec![
                     text("src/lib.rs"),
                     integer(7),
@@ -2945,12 +4091,31 @@ pub mod pinned_plans {
                     integer(i64::from(super::super::source_facts::provenance_code(
                         brokk_bifrost_core::analyzer::source_facts::SourceOccurrenceProvenance::PrimaryNode,
                     ))),
+                    integer(super::super::resolution_prepare::resolution_rows::namespace_code(
+                        brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Callable,
+                    )),
                 ],
             ),
+            pin("rust_inactive_macro_site", reverse::inactive::MACRO_SITE_SQL, vec![integer(1),integer(10),text("[]")]),
+            pin("rust_inactive_qualified_route", reverse::inactive::QUALIFIED_ROUTE_SQL, vec![integer(1),integer(2),integer(0)]),
+            pin("rust_inactive_active_own_module", reverse::inactive::ACTIVE_OWN_MODULE_SQL, vec![integer(1),text("crate::other"),integer(2)]),
+            pin("rust_inactive_local_shadow", reverse::inactive::LOCAL_SHADOW_SQL, vec![integer(1),integer(2)]),
+            pin("rust_inactive_paths", reverse::inactive::INACTIVE_PATHS_SQL, vec![text("[\"src/win.rs\"]")]),
+            pin("rust_inactive_extern_dependency", reverse::inactive::EXTERN_DEPENDENCY_SQL, vec![integer(1),text("other"),integer(2),text("crate")]),
+            pin("rust_inactive_presence", reverse::inactive::presence_sql(), vec![]),
+            pin("rust_inactive_candidates", reverse::inactive::candidates_sql(), vec![integer(1), text("[]"), text("[\"target\"]")]),
+            pin("rust_inactive_ancestors", reverse::inactive::ANCESTORS_SQL, vec![integer(1), text("src/win.rs"), rusqlite::types::Value::Blob(vec![0; 32])]),
+            pin("rust_inactive_sites", reverse::inactive::SITES_SQL, vec![integer(1), text("[\"target\"]")]),
+            pin("rust_inactive_shadow", reverse::inactive::SHADOW_SQL, vec![integer(1), text("target"), integer(10), integer(2),integer(1),integer(2)]),
             pin(
                 "rust_reverse_site_cfg",
                 reverse::SITE_CFG_SQL,
                 vec![text("src/lib.rs"), integer(7)],
+            ),
+            pin(
+                "rust_macro_textual_hazards",
+                super::super::resolution_operation::rust_textual_macro::HAZARDS_SQL,
+                vec![integer(1)],
             ),
             pin(
                 "rust_reverse_macro_textual_closure",
@@ -2962,7 +4127,39 @@ pub mod pinned_plans {
                     integer(1),
                     integer(super::super::source_facts::rust_items::RUST_MACRO_FACTS_VERSION),
                     integer(super::super::source_facts::rust_items::RUST_MACRO_CONTEXTS_VERSION),
+                    text("[\"forward_to_deserialize_any\",\"concat\",\"file\",\"vec\"]"),
+                    integer(1),
                 ],
+            ),
+            pin(
+                "rust_reverse_macro_frontier_bindings",
+                reverse::MACRO_FRONTIER_BINDINGS_SQL,
+                vec![integer(1), integer(1), integer(7), integer(0)],
+            ),
+            pin(
+                "rust_reverse_macro_frontier_declarations",
+                reverse::MACRO_FRONTIER_DECLARATIONS_SQL,
+                vec![integer(1), integer(7), text("[\"target\"]")],
+            ),
+            pin(
+                "rust_reverse_macro_dependency_identity",
+                reverse::MACRO_FRONTIER_DEPENDENCY_IDENTITY_SQL,
+                vec![
+                    integer(1),
+                    text("proptest"),
+                    text("[\"1.11.0\"]"),
+                    text("4b45fcc2344c680f5025fe57779faef368840d0bd1f42f216291f0dc4ace4744"),
+                ],
+            ),
+            pin(
+                "rust_reverse_macro_crate_named_definition",
+                reverse::MACRO_FRONTIER_CRATE_NAMED_DEFINITION_SQL,
+                vec![integer(1), text("file")],
+            ),
+            pin(
+                "rust_reverse_macro_crate_unnamed_definition",
+                reverse::MACRO_FRONTIER_CRATE_UNNAMED_DEFINITION_SQL,
+                vec![integer(1)],
             ),
             pin(
                 "rust_reverse_call_arity",
@@ -3146,7 +4343,13 @@ pub mod pinned_plans {
                             brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnsupportedCallApplicability,
                         ),
                     )),
+                    integer(0), integer(0), integer(0), text("[]"),
                 ],
+            ),
+            pin(
+                "rust_reverse_gap_candidate_mounts",
+                reverse::GAP_CANDIDATE_MOUNTS_SQL,
+                vec![integer(1)],
             ),
             pin(
                 "rust_reverse_initial_gap_locators",
@@ -3184,6 +4387,7 @@ pub mod pinned_plans {
                     integer(super::super::resolution_prepare::resolution_rows::site_kind_code(
                         brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::MemberReference,
                     )),
+                    text("[]"),
                 ],
             ),
             pin(
@@ -3192,16 +4396,24 @@ pub mod pinned_plans {
                 vec![integer(1), integer(1)],
             ),
         ]);
+        // Pin both admitted and unrestricted bindings of the same statement.
+        let mut broad_gap_params = queries
+            .iter()
+            .find(|query| query.name == "rust_reverse_gap_candidate_sites")
+            .expect("restricted Rust reverse gap pin")
+            .params
+            .clone();
+        broad_gap_params[2] = integer(0);
+        broad_gap_params[3] = text("[]");
+        queries.push(pin(
+            "rust_reverse_gap_candidate_sites_broad",
+            reverse::GAP_CANDIDATE_SITES_SQL,
+            broad_gap_params,
+        ));
         queries.extend([
             pin("rust_reverse_exports", include_str!("rust_reverse_exports.sql"), vec![integer(1), integer(0), text("src/lib.rs")]),
             pin("rust_blob_placement_activity", crate::analyzer::store::resolution_operation::rust_crate_access::BLOB_PLACEMENT_ACTIVITY, vec![text("[1,2,3]")]),
-            pin("rust_crate_imports_binder", "SELECT * FROM rust_crate_imports WHERE topology_id = ?1 AND module_path = ?2 AND blob_id = ?3 AND binder_scope = ?4 AND bound_name = ?5", vec![integer(1), text("crate"), integer(1), integer(0), text("X")]),
-            pin("rust_crate_imports_target", "SELECT * FROM rust_crate_imports WHERE target_crate_key = ?1 AND target_module_path = ?2 AND target_name = ?3", vec![digest(0), text("crate"), text("X")]),
-            pin("rust_crate_exports_declaration", "SELECT * FROM rust_crate_exports WHERE declaration_blob_id = ?1 AND declaration_site = ?2", vec![integer(1), integer(0)]),
-            pin("rust_crate_glob_reexport_routes_target", "SELECT * FROM rust_crate_glob_reexport_routes WHERE target_crate_key = ?1 AND target_module_path = ?2", vec![digest(0), text("crate")]),
-            pin("rust_crate_reexport_routes_target", "SELECT * FROM rust_crate_reexport_routes WHERE target_crate_key = ?1 AND target_module_path = ?2 AND target_name = ?3", vec![digest(0), text("crate"), text("X")]),
-            pin("selected_rust_crates", "SELECT * FROM selected_rust_crates WHERE crate_key = ?1", vec![digest(0)]),
-            pin("selected_rust_crate_containers", "SELECT * FROM selected_rust_crate_containers WHERE topology_id = ?1 AND container_path = ?2", vec![integer(1), text("crate")]),
+            pin("rust_route_unit_summary_referrer", "SELECT 1 FROM rust_package_route_unit_inputs WHERE summary_id = ?1 LIMIT 1", vec![integer(1)]),
         ]);
 
         // Milestone 6's checkpoint (lane PK). The path read is a primary-key
@@ -3275,6 +4487,30 @@ pub mod pinned_plans {
                 "resolution_root_terminal_paths",
                 rows::RESOLUTION_ROOT_TERMINAL_PATHS_SQL,
                 vec![integer(1), integer(1)],
+            ),
+            pin(
+                "resolution_generated_item_enclosing_binding",
+                crate::analyzer::store::resolution_prepare::typed_rows::GENERATED_ITEM_ENCLOSING_BINDING_SQL,
+                vec![integer(1), integer(1000), text("[500]" )],
+            ),
+            pin(
+                "resolution_generated_item_qualified_segment",
+                crate::analyzer::store::resolution_prepare::typed_rows::GENERATED_ITEM_QUALIFIED_SEGMENT_SQL,
+                vec![integer(1), integer(1000)],
+            ),
+            pin(
+                "resolution_generated_item_ancestry",
+                crate::analyzer::store::resolution_prepare::typed_rows::GENERATED_ITEM_ANCESTRY_SQL,
+                vec![integer(1), integer(1000), integer(
+                    crate::analyzer::store::resolution_prepare::resolution_rows::code(
+                        brokk_bifrost_core::analyzer::structural::resolution::ALL_RESOLUTION_COMPLETION_REASON_KINDS,
+                        brokk_bifrost_core::analyzer::structural::resolution::ResolutionCompletionReasonKind::UnsupportedSemantic,
+                    )), text(&serde_json::to_string(&[
+                        brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnexpandedItemMacro,
+                        brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnsupportedHierarchyTraversal,
+                        brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnsupportedPlacementBoundary,
+                    ].map(|kind| crate::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
+                        crate::analyzer::resolution::LoweringGapOrigin::Extracted(kind)))).expect("origins serialize"))],
             ),
             pin(
                 "resolution_sites_by_key",
@@ -3440,7 +4676,16 @@ pub mod pinned_plans {
         queries.push(pin(
             "structural_fact_manifest",
             structural_fact_manifest_sql(),
-            vec![text(OID), text("java"), Value::Blob(Vec::new()), integer(1)],
+            {
+                let (marker, witness) = structural_identity(crate::analyzer::Language::Java);
+                vec![
+                    text(OID),
+                    text("java"),
+                    Value::Blob(Vec::new()),
+                    marker,
+                    witness,
+                ]
+            },
         ));
 
         let langs = vec!["rust".to_string(), "python".to_string()];
@@ -3470,7 +4715,7 @@ pub mod pinned_plans {
                 Some(vec![vec!["owner".to_string(), "run".to_string()]]),
             ),
         ] {
-            let (sql, literals) = cpp_search_owner_name_rows_sql(&langs, required.as_deref(), 0);
+            let (sql, literals) = cpp_search_owner_name_rows_sql(&langs, required.as_deref());
             let params = langs
                 .iter()
                 .chain(literals.iter())
@@ -3497,6 +4742,37 @@ pub mod pinned_plans {
                     ]
                 })
                 .collect(),
+        ));
+        let membership_params = || -> Vec<Value> {
+            (0..membership_keys)
+                .flat_map(|key| {
+                    [
+                        text(&format!("{key:040x}")),
+                        text("rust"),
+                        Value::Blob(Vec::new()),
+                    ]
+                })
+                .collect()
+        };
+        {
+            let (joins, condition) =
+                super::super::structural_recovered_publication_parts(membership_keys);
+            queries.push(pin(
+                "structural_recovered_publication",
+                parsed_blob_keys_sql(membership_keys, &joins, &condition),
+                {
+                    let mut params = membership_params();
+                    let (marker, witness) = structural_identity(crate::analyzer::Language::Rust);
+                    params.push(marker);
+                    params.push(witness);
+                    params
+                },
+            ));
+        }
+        queries.push(pin(
+            "structural_recovered_region_blobs",
+            super::super::recovered_regions_blobs_sql(membership_keys),
+            membership_params(),
         ));
 
         let chunk = ["a".to_string(), "b".to_string()];
@@ -3674,7 +4950,8 @@ pub mod pinned_plans {
                 integer(2),
                 text("pkg/1/main.go"),
                 integer(1),
-                integer(super::super::source_facts::SOURCE_FACTS_VERSION),
+                structural_identity(crate::analyzer::Language::Go).0,
+                structural_identity(crate::analyzer::Language::Go).1,
             ],
         ));
         queries.push(pin(
@@ -3684,7 +4961,7 @@ pub mod pinned_plans {
                 text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
                 integer(1),
                 integer(1),
-                integer(1),
+                digest(1),
             ],
         ));
         queries.push(pin(
@@ -3711,6 +4988,16 @@ pub mod pinned_plans {
             ],
         ));
 
+        queries.push(pin(
+            "selected_source_admission_refusals",
+            super::super::workspace_inputs::SOURCE_ADMISSION_REFUSALS_SQL,
+            vec![
+                text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                text("rust"),
+                integer(1),
+                integer(1),
+            ],
+        ));
         queries.push(pin(
             "selected_dependency_file_evidence",
             super::super::dependency_file_evidence::READ_ROWS_SQL,
@@ -3874,6 +5161,29 @@ pub mod pinned_plans {
                 integer(1),
                 text("native"),
                 integer(0),
+            ],
+        ));
+        for (name, sql) in [
+            (
+                "rust_obsolete_authorities_probe",
+                super::super::resolution::obsolete_rust_authorities_probe_sql(),
+            ),
+            (
+                "rust_obsolete_authorities_retire",
+                super::super::resolution::retire_obsolete_rust_authorities_sql(),
+            ),
+        ] {
+            queries.push(pin(name, sql, vec![text("epoch")]));
+        }
+        queries.push(pin(
+            "csharp_extent_retained_mark_members",
+            super::super::csharp_compilation::extent::RETAINED_MARK_MEMBERS_SQL,
+            vec![
+                text(&"a".repeat(64)),
+                integer(1),
+                integer(1),
+                integer(1),
+                text("native"),
             ],
         ));
         queries.push(pin(
@@ -4180,6 +5490,8 @@ pub mod pinned_plans {
             vec![text(OID), text("python"), Value::Blob(Vec::new())],
         ));
 
+        // Class-set payload pin names remain stable across the JSONB fold;
+        // their SQL now seeks the owning parent and traverses json_each.
         for (name, sql, params) in [
             (
                 "class_set_field_slot_index",
@@ -4379,16 +5691,6 @@ pub mod pinned_plans {
             vec![],
         ));
         queries.push(pin(
-            "point_component_definition_candidate_exact",
-            point_component_definition_candidate_sql(true, RenderedTailMatch::Exact, MEMBERSHIP),
-            vec![text("java"), integer(0), text("pkg"), text("Widget")],
-        ));
-        queries.push(pin(
-            "point_component_definition_candidate_stable",
-            point_component_definition_candidate_sql(false, RenderedTailMatch::Exact, MEMBERSHIP),
-            vec![text("java"), integer(0), text("pkg.Widget")],
-        ));
-        queries.push(pin(
             "point_anchor_only_definition_candidate",
             point_anchor_only_definition_candidate_sql(MEMBERSHIP),
             vec![text("java"), integer(0), text("pkg")],
@@ -4407,41 +5709,43 @@ pub mod pinned_plans {
             batch_anchor_only_definition_candidate_sql(MEMBERSHIP),
             vec![text("[[0,\"pkg\",\"\",0,1]]"), text("java"), integer(0)],
         ));
+        for (stem, anchored, tail_match) in DEFINITION_COMPONENT_PIN_VARIANTS {
+            let normalized = tail_match != RenderedTailMatch::Exact;
+            for arity in DEFINITION_CANDIDATE_ARITY_LADDER {
+                queries.push(pin(
+                    format!("{stem}_{arity}"),
+                    batch_component_definition_candidate_sql(anchored, tail_match, MEMBERSHIP),
+                    vec![
+                        text(&definition_request_payload(
+                            arity, anchored, normalized, false,
+                        )),
+                        text("java"),
+                        integer(0),
+                    ],
+                ));
+            }
+        }
         for arity in DEFINITION_CANDIDATE_ARITY_LADDER {
-            queries.push(pin(
-                format!("batch_component_definition_candidate_{arity}"),
-                batch_component_definition_candidate_sql(
-                    true,
-                    RenderedTailMatch::Exact,
-                    MEMBERSHIP,
-                ),
-                vec![
-                    text(&definition_request_payload(arity, false)),
-                    text("java"),
-                    integer(0),
-                ],
-            ));
-            queries.push(pin(
-                format!("batch_stable_component_definition_candidate_{arity}"),
-                batch_component_definition_candidate_sql(
-                    false,
-                    RenderedTailMatch::Exact,
-                    MEMBERSHIP,
-                ),
-                vec![
-                    text(&definition_request_payload(arity, false)),
-                    text("java"),
-                    integer(0),
-                ],
-            ));
             queries.push(pin(
                 format!("batch_anchor_only_definition_candidate_{arity}"),
                 batch_anchor_only_definition_candidate_sql(MEMBERSHIP),
                 vec![
-                    text(&definition_request_payload(arity, true)),
+                    text(&definition_request_payload(arity, true, false, true)),
                     text("java"),
                     integer(0),
                 ],
+            ));
+        }
+        for (stem, anchored, tail_match) in DEFINITION_COMPONENT_PIN_VARIANTS {
+            let mut params = vec![text("java"), integer(0)];
+            if anchored {
+                params.push(text("pkg"));
+            }
+            params.push(text("Widget"));
+            queries.push(pin(
+                format!("point_{}", stem.strip_prefix("batch_").expect("batch stem")),
+                point_component_definition_candidate_sql(anchored, tail_match, MEMBERSHIP),
+                params,
             ));
         }
         queries.push(pin(
@@ -4504,6 +5808,11 @@ pub mod pinned_plans {
             "mounted_declaration_scan_with_primary_ranges",
             mounted_declaration_sql_with_primary_ranges(),
             vec![text("csharp")],
+        ));
+        queries.push(pin(
+            "declaration_candidates_by_identifiers",
+            super::super::declaration_candidates_by_identifiers_sql(),
+            vec![text("java"), text(r#"["Foo","Bar"]"#)],
         ));
         queries.push(pin(
             "identifier_prefix_candidate",
@@ -4915,7 +6224,7 @@ pub mod pinned_plans {
         // the rows of a real Go store.
         queries.push(pin(
             "unit_summary_live_version",
-            super::super::go_unit_summaries::GO_LIVE_SUMMARY_SQL.as_str(),
+            super::super::go_unit_summaries::go_live_summary_sql(),
             vec![
                 text(&"7".repeat(64)),
                 text("go"),
@@ -5052,7 +6361,7 @@ pub mod pinned_plans {
         ));
         queries.push(pin(
             "python_unit_summary_live_version",
-            super::super::python_unit_summaries::LIVE.as_str(),
+            super::super::python_unit_summaries::live_summary_sql(),
             vec![
                 text(&"7".repeat(64)),
                 text("python"),
@@ -5146,6 +6455,24 @@ pub mod pinned_plans {
                 ),
                 vec![integer(1), digest(0)],
             ));
+            queries.push(pin(
+                "rust_unit_binding_authority_alternative_targets",
+                summaries::staged_binding_authority_alternative_targets_sql(),
+                vec![integer(1), digest(0)],
+            ));
+            let mut decision_statements = summaries::staged_inventory_decision_statements();
+            for name in [
+                "rust_unit_inventory_mirror",
+                "rust_unit_inventory_mirror_rank",
+                "rust_unit_inventory_decision_ids",
+                "rust_unit_inventory_decisions",
+            ] {
+                queries.push(pin(
+                    name,
+                    decision_statements.remove(0),
+                    vec![integer(1), digest(0)],
+                ));
+            }
             let alternatives_sql = summaries::staged_binding_authority_alternatives_sql();
             queries.push(pin(
                 "rust_unit_binding_authority_alternatives",
@@ -5159,9 +6486,11 @@ pub mod pinned_plans {
             ));
         }
         queries.push(pin(
-            "rust_crate_named_reexport_targets",
-            super::super::rust_unit_summaries::NAMED_REEXPORT_TARGETS_SQL,
-            vec![integer(1), text("crate"), text("type"), text("selected")],
+            "rust_native_reexport_seed",
+            super::super::rust_crates::derivation::NATIVE_REEXPORT_SEED_SQL,
+            vec![text(
+                "[\"0101010101010101010101010101010101010101010101010101010101010101\"]",
+            )],
         ));
         queries.push(pin(
             "rust_unit_summary_gaps",
@@ -5239,6 +6568,20 @@ pub mod pinned_plans {
             vec![text(OID), text("go"), Value::Blob(Vec::new())],
         ));
         queries.push(pin(
+            "surface_rust_spelling_edit_import_owners",
+            super::super::surface_relations::spelling_edit_relation_sql(
+                "surface_rust_import_owners",
+            ),
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "surface_rust_spelling_edit_lexical_owners",
+            super::super::surface_relations::spelling_edit_relation_sql(
+                "surface_rust_lexical_owners",
+            ),
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
             "surface_rust_lexical_owners",
             include_str!("surface_rust_lexical_owners.sql"),
             vec![integer(1)],
@@ -5256,6 +6599,30 @@ pub mod pinned_plans {
             ),
             vec![integer(1)],
         ));
+        queries.push(pin(
+            "surface_rust_impl_owners",
+            super::super::surface_relations::relation_materialized_sql(
+                super::super::surface_relations::RUST_RELATIONS,
+                "surface_rust_impl_owners",
+            ),
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "surface_rust_import_owners",
+            include_str!("surface_rust_import_owners.sql"),
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "surface_rust_expansion_owners",
+            include_str!("surface_rust_expansion_owners.sql"),
+            vec![integer(1)],
+        ));
+        for entry in super::super::surface_relations::surface_owner_plan_pins() {
+            let mut params = Vec::with_capacity(1 + entry.width);
+            params.push(integer(1));
+            params.extend((1..=entry.width as i64).map(integer));
+            queries.push(pin(entry.name, entry.sql, params));
+        }
         use super::super::rust_unit_summaries::structural_output;
         queries.push(pin(
             "rust_macro_invocations",
@@ -5281,6 +6648,85 @@ pub mod pinned_plans {
                 sql,
                 vec![integer(1)],
             ));
+        }
+        {
+            use super::super::rust_placement_root_routes as root_routes;
+            let surface = Value::Blob(root_routes::RUST_SURFACE_LIST.to_vec());
+            queries.extend([
+                pin(
+                    "rust_root_route_placements",
+                    root_routes::placements_sql(),
+                    vec![
+                        integer(1),
+                        text(&"0".repeat(64)),
+                        integer(0),
+                        integer(1),
+                        surface.clone(),
+                    ],
+                ),
+                pin(
+                    "rust_root_route_preload_names",
+                    root_routes::PRELOAD_NAMES,
+                    vec![integer(1)],
+                ),
+                pin(
+                    "rust_root_route_preload_alternatives",
+                    root_routes::PRELOAD_ALTERNATIVES,
+                    vec![integer(1)],
+                ),
+                pin(
+                    "rust_root_route_preload_direct",
+                    root_routes::PRELOAD_DIRECT.as_str(),
+                    vec![integer(1), surface.clone(), digest(1)],
+                ),
+                pin(
+                    "rust_root_route_preload_globs",
+                    root_routes::PRELOAD_GLOBS.as_str(),
+                    vec![integer(1), surface.clone()],
+                ),
+                pin(
+                    "rust_root_route_preload_parents",
+                    root_routes::PRELOAD_PARENTS,
+                    vec![integer(1)],
+                ),
+                pin(
+                    "rust_root_route_preload_strong_type_names",
+                    root_routes::PRELOAD_STRONG_TYPE_NAMES,
+                    vec![integer(1)],
+                ),
+                pin(
+                    "rust_root_route_preload_containers",
+                    root_routes::PRELOAD_CONTAINERS,
+                    vec![integer(1)],
+                ),
+                pin(
+                    "rust_root_route_gap_any",
+                    root_routes::GAP,
+                    vec![
+                        integer(1),
+                        text("crate"),
+                        text("x"),
+                        Value::Null,
+                        Value::Null,
+                    ],
+                ),
+                pin(
+                    "rust_root_route_gap_source",
+                    root_routes::GAP,
+                    vec![
+                        integer(1),
+                        text("crate"),
+                        text("x"),
+                        integer(12),
+                        integer(5),
+                    ],
+                ),
+                pin(
+                    "rust_root_route_externs",
+                    root_routes::EXTERNS.as_str(),
+                    vec![integer(1), text("crate"), surface, text("dep")],
+                ),
+            ]);
         }
         queries
     }
@@ -5495,44 +6941,96 @@ pub mod tests {
                  SELECT summary_id,'',member_ordinal,0 FROM resolution_unit_summary_members;
                  INSERT INTO resolution_unit_summary_placements VALUES (1,'crate::also',1,0);
                  INSERT INTO source_rust_module_scopes(blob_id,ordinal,declaration_id,module_name,imports_macros)
-                 SELECT id,0,NULL,'root',0 FROM blobs;
+                 SELECT id,0,NULL,'',1 FROM blobs;
                  INSERT INTO source_rust_declaration_properties
-                   (blob_id,declaration_id,visibility,cfg_condition,declaration_kind,nearest_declaration_boundary,
+                   (blob_id,declaration_id,visibility,cfg_condition,declaration_kind,macro_exported,trait_impl_member,has_impl_or_trait_ancestor,nearest_declaration_boundary,
                     derive_helper_attributes,builtin_derives)
-                 SELECT id,declaration,'public','atom windows',CASE declaration WHEN 3 THEN 5 ELSE 1 END,0,
+                 SELECT id,declaration,'public','atom windows',CASE declaration WHEN 3 THEN 5 ELSE 1 END,0,0,0,0,
                         CASE declaration WHEN 1 THEN jsonb('[\"helper_a\",\"helper_b\"]') END,
                         CASE declaration WHEN 2 THEN jsonb('[\"Clone\",\"Debug\"]') END
                  FROM blobs CROSS JOIN (SELECT 1 AS declaration UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 5);
-                 INSERT INTO source_fact_manifests
-                   (blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,
-                    node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state,native_bridge_count)
-                 SELECT id,1,0,0,4,0,0,0,0,1,0,'building',4 FROM blobs;
-                 INSERT INTO source_native_declaration_bridges
-                 SELECT blob_id,declaration_id,declaration_id FROM source_rust_declaration_properties;
-                 INSERT INTO resolution_rust_declaration_authorities
-                   (blob_id,semantic_key,source_site,declaration,module_context,module_declaration,cfg_condition)
-                 SELECT blob_id,declaration_id,declaration_id,declaration_id,0,NULL,jsonb('[]')
-                 FROM source_rust_declaration_properties;
                  INSERT INTO source_rust_macro_inputs
                    (blob_id,invocation_occurrence_id,start_byte,source,native_gap_site,native_scope,invocation_start_byte,cfg_condition)
-                 SELECT id,0,0,'m!()',4,0,0,'atom windows' FROM blobs;",
+                 SELECT id,0,0,'m!()',4,0,0,'atom windows' FROM blobs;
+                 INSERT INTO source_rust_macro_input_tokens
+                   (blob_id,invocation_occurrence_id,ordinal,source_occurrence_id,parent_ordinal,syntax_kind,start_byte,end_byte)
+                 SELECT id,0,0,0,NULL,'token_tree',0,4 FROM blobs;",
             ).unwrap();
             conn.execute(
                 "UPDATE resolution_unit_summaries SET derivation_identity=?1 WHERE summary_id<=4",
                 [crate::analyzer::store::rust_unit_summaries::rust_unit_summary_derivation_identity().as_slice()],
             ).unwrap();
+            let identity =
+                brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                    crate::analyzer::Language::Rust,
+                );
+            let producer_epoch = super::super::super::resolution::resolution_bundle_epoch(
+                crate::analyzer::Language::Rust,
+            );
+            conn.execute(
+                "INSERT INTO resolution_producer_epochs(lang,producer_epoch) VALUES ('rust',?1)",
+                [producer_epoch],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE resolution_unit_summaries SET producer_epoch=?1",
+                [producer_epoch],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO source_fact_manifests
+                   (blob_id,facts_version,structural_format_identity,source_bytes,occurrence_count,declaration_count,declaration_unit_count,
+                    node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state,native_bridge_count)
+                 SELECT id,?1,?2,4,0,4,0,0,0,0,1,0,'building',4 FROM blobs",
+                rusqlite::params![
+                    identity.facts_version,
+                    identity.witness.as_ref().map(|w| w.as_slice())
+                ],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,source_facts_version) SELECT id,'rust',0,'',0,0,0,0,0,0,0,0,1,?1 FROM blobs",[identity.facts_version]).unwrap();
+            conn.execute_batch("INSERT INTO source_declarations(blob_id,declaration_id,occurrence_id,name_occurrence_id,start_byte,end_byte,start_line,end_line,name_start_byte,name_end_byte,name_start_line,name_end_line,provenance)
+                SELECT blob_id,declaration_id,declaration_id,declaration_id,0,4,1,1,0,1,1,1,0 FROM source_rust_declaration_properties;
+                INSERT INTO source_native_declaration_bridges
+                SELECT blob_id,declaration_id,declaration_id FROM source_rust_declaration_properties;
+                INSERT INTO resolution_rust_declaration_authorities
+                  (blob_id,semantic_key,source_site,declaration,module_context,module_declaration,cfg_condition)
+                SELECT blob_id,declaration_id,declaration_id,declaration_id,0,NULL,jsonb('[]')
+                FROM source_rust_declaration_properties;
+                INSERT INTO source_rust_manifests(blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,macro_contexts_version,census_version,impl_count,boundary_count,arguments_version) SELECT id,1,0,0,4,0,2,6,14,1,1,1,1,0,0,1 FROM blobs;
+                INSERT INTO source_rust_module_inventory(blob_id,ordinal,parent_scope_ordinal,declaration_id,module_name) SELECT id,0,0,NULL,'' FROM blobs;
+                INSERT INTO source_rust_module_declarations(body_provenance,blob_id,declaration_id,module_name,body_occurrence_id,path_attribute,macro_use,test_gated,body_start_byte,body_end_byte) SELECT NULL,id,3,'external',NULL,NULL,0,0,NULL,NULL FROM blobs;
+                INSERT INTO source_rust_item_syntax(blob_id,occurrence_id,has_error) SELECT id,0,0 FROM blobs;
+                INSERT INTO source_rust_item_contexts(blob_id,occurrence_id,ordinal,parent_occurrence_id,owner_declaration_id,context_kind,start_byte,end_byte,provenance) SELECT id,0,0,NULL,NULL,0,0,4,0 FROM blobs;
+                UPDATE source_fact_manifests SET publication_state='complete';").unwrap();
+            conn.execute("INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,expected_semantic_site_count,logical_rows,payload_bytes,publication_state) SELECT id,'rust','rust',?1,zeroblob(32),0,1,0,'complete' FROM blobs",[producer_epoch]).unwrap();
             conn.execute_batch(
-                "INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES ('rust','test');
-                 INSERT INTO resolution_unit_summary_versions
+                "INSERT INTO resolution_unit_summary_versions
                    (workspace_id,lang,generation,unit_key,valid_from,summary_id)
                  SELECT printf('%064d',0),'rust',0,unit_key,1,summary_id
                  FROM resolution_unit_summaries WHERE summary_id<=4;
                  INSERT INTO rust_resolution_unit_summary_versions
-                   (workspace_id,lang,generation,unit_key,valid_from,summary_id,topology_id)
-                 SELECT workspace_id,lang,generation,unit_key,valid_from,summary_id,summary_id
+                   (workspace_id,lang,generation,unit_key,valid_from,summary_id)
+                 SELECT workspace_id,lang,generation,unit_key,valid_from,summary_id
                  FROM resolution_unit_summary_versions;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rust_summary_coordinate_families
+                 SELECT summary_id,'placement_impl',?1 FROM resolution_unit_summaries WHERE summary_id<=4",
+                [list_digest(RUST_RELATIONS).as_slice()],
             ).unwrap();
             crate::analyzer::store::fill_selected_rust_units(conn).unwrap();
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM temp.selected_rust_unit_summaries",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+                4,
+                "the selected summaries must match the active producer"
+            );
             // Model a missing context in the selected snapshot after roster fill.
             assert_eq!(
                 conn.execute(
@@ -5554,9 +7052,10 @@ pub mod tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO surface_sets
-                 SELECT id,id,0,1,NULL,'test',1,?1,zeroblob(32) FROM blobs",
-                [list_digest(RUST_RELATIONS).as_slice()],
+                "INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,go_source_version,producer_epoch,publication_witness,list_digest,fingerprint)
+                 SELECT blobs.id,blobs.id,blobs.generation,?1,NULL,?2,meta.publication_witness,?3,zeroblob(32)
+                 FROM blobs JOIN blob_meta AS meta ON meta.blob_id=blobs.id",
+                rusqlite::params![identity.facts_version,producer_epoch,list_digest(RUST_RELATIONS).as_slice()],
             )
             .unwrap();
             conn.execute_batch(
@@ -5564,6 +7063,26 @@ pub mod tests {
                  PRAGMA foreign_keys=ON;",
             )
             .unwrap();
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM temp.surface_dense WHERE id_space=7",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+                64,
+                "all selected source publications must admit their scope coordinates"
+            );
+        }
+
+        /// The statement's `WITH mount_ctx` prefix and its UNION ALL arms.
+        fn split_arms() -> (&'static str, Vec<&'static str>) {
+            let (body, _) = DERIVE_HELPER_CONDITIONS
+                .rsplit_once(" ORDER BY 1, 2, 3, 4, 5")
+                .unwrap();
+            let (with_mount_ctx, _) = body.split_once("\nSELECT ").unwrap();
+            let arms = &body[with_mount_ctx.len() + 1..];
+            (with_mount_ctx, arms.split("\n UNION ALL\n").collect())
         }
 
         fn explain(conn: &Connection, sql: &str, bindings: &[Value]) -> Vec<String> {
@@ -5577,13 +7096,19 @@ pub mod tests {
             .unwrap()
         }
 
+        /// The macro-input arm probes the mount's small `mount_ctx` result by
+        /// mount ordinal through a transient index. It is built once from that
+        /// result, not from a stored table.
+        const MOUNT_CTX_INDEX: &str = "SEARCH x USING AUTOMATIC COVERING INDEX (mount_ordinal=?)";
+
         fn assert_bounded_plan(state: PlannerStatisticsState, plan: &[String], allow_order: bool) {
             for detail in plan {
                 assert!(
-                    !detail.contains("AUTOMATIC")
-                        && !detail.contains("MATERIALIZE")
+                    (!detail.contains("AUTOMATIC") || detail == MOUNT_CTX_INDEX)
+                        && (!detail.contains("MATERIALIZE") || detail == "MATERIALIZE mount_ctx")
                         && (!detail.contains("USE TEMP B-TREE")
-                            || (allow_order && detail == "USE TEMP B-TREE FOR ORDER BY")),
+                            || (allow_order && detail == "USE TEMP B-TREE FOR ORDER BY")
+                            || detail == "USE TEMP B-TREE FOR DISTINCT"),
                     "{state}: {plan:#?}"
                 );
                 if let Some(scan) = detail.strip_prefix("SCAN ") {
@@ -5603,10 +7128,7 @@ pub mod tests {
             let conn = store.conn.lock().unwrap();
             seed(&conn);
 
-            let (arms, _) = DERIVE_HELPER_CONDITIONS
-                .rsplit_once(" ORDER BY 1, 2, 3, 4, 5")
-                .unwrap();
-            let arms: Vec<_> = arms.split("\n UNION ALL\n").collect();
+            let (with_mount_ctx, arms) = split_arms();
             let exact_gap = "SEARCH gap USING PRIMARY KEY (blob_id=? AND reason=?)";
             let macro_frontier = "source_rust_macro_inputs_conditional_frontier";
             let expected: [&[&str]; 8] = [
@@ -5639,7 +7161,9 @@ pub mod tests {
                         "{state}, {payload}: {compound:#?}"
                     );
                     for (index, (arm, seeks)) in arms.iter().zip(expected).enumerate() {
-                        let plan = explain(&conn, arm, &bindings);
+                        // Arm 3 reads the statement's mount_ctx CTE.
+                        let arm = format!("{with_mount_ctx}\n{arm}");
+                        let plan = explain(&conn, &arm, &bindings);
                         assert_bounded_plan(state, &plan, false);
                         for seek in seeks {
                             assert!(
@@ -5653,10 +7177,58 @@ pub mod tests {
                                 plan.iter().filter(|row| row.contains(
                                     "resolution_unit_summary_members_path (rel_path=? AND summary_id=?)"
                                 )).count(),
-                                2, "{state}, branch {index}: {plan:#?}"
+                                if index == 3 { 1 } else { 2 },
+                                "{state}, branch {index}: {plan:#?}"
                             );
                         }
                     }
+                }
+            }
+        }
+
+        #[test]
+        #[hardwon(
+            "#16147: derive-helper union arm re-scanned all selected summaries per macro-input row"
+        )]
+        fn derive_helper_macro_input_arm_scans_selected_summaries_once() {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            seed(&conn);
+
+            for state in PlannerStatisticsState::BOTH {
+                state.install(&conn);
+                for payload in [
+                    "[[1,null]]",
+                    "[[1,null],[2,null],[3,null],[4,null],[5,null]]",
+                ] {
+                    let (with_mount_ctx, arms) = split_arms();
+                    let arm = format!("{with_mount_ctx}\n{}", arms[3]);
+                    let plan = explain(&conn, &arm, &bindings(payload));
+                    // The only scan of the selected summaries builds the
+                    // mount's memberships once (mount_ctx). The per-input
+                    // EXISTS probes read that small result.
+                    let scans = plan
+                        .iter()
+                        .filter(|row| row.starts_with("SCAN selected"))
+                        .count();
+                    assert_eq!(scans, 1, "{state}, {payload}: {plan:#?}");
+                    // The CTE builds memberships only for mounts that have a
+                    // qualifying input, so it seeks the frontier too.
+                    assert_eq!(
+                        plan.iter()
+                            .filter(|row| row.starts_with("SEARCH input")
+                                && row.contains("source_rust_macro_inputs_conditional_frontier"))
+                            .count(),
+                        2,
+                        "{state}, {payload}: {plan:#?}"
+                    );
+                    assert_eq!(
+                        plan.iter()
+                            .filter(|row| row.as_str() == "MATERIALIZE mount_ctx")
+                            .count(),
+                        1,
+                        "{state}, {payload}: {plan:#?}"
+                    );
                 }
             }
         }
@@ -5742,7 +7314,12 @@ pub mod tests {
                         context.database_name.map(str::to_owned),
                         table_name.to_owned(),
                         column_name.to_owned(),
-                        context.accessor.map(str::to_owned),
+                        // The mount_ctx CTE reads the same columns the legacy
+                        // correlated subqueries read, under the CTE's name.
+                        context
+                            .accessor
+                            .filter(|accessor| *accessor != "mount_ctx")
+                            .map(str::to_owned),
                     ));
                 }
                 Authorization::Allow
@@ -6023,6 +7600,85 @@ pub mod tests {
 
     #[cfg(test)]
     #[test]
+    fn native_reexport_seed_seeks_schedule_and_exports() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            let plan = explain_pin(&conn, &pinned("rust_native_reexport_seed"));
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("SEARCH live USING PRIMARY KEY")),
+                "{state}: {plan:?}"
+            );
+            assert!(
+                plan.iter().any(|line| line.contains(
+                    "SEARCH export USING INDEX rust_resolution_unit_summary_exports_surface_point"
+                ) && line.contains("summary_id=?")),
+                "{state}: {plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .all(|line| !line.contains("AUTOMATIC") && !line.starts_with("SCAN export")),
+                "{state}: {plan:?}"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn deferred_publication_readiness_seeks_persisted_rows() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            for name in [
+                "d2_missing_source",
+                "d2_required_source_projections",
+                "d2_missing_resolution",
+                "d2_missing_projection_resolution",
+                "d2_missing_admitted_resolution",
+                "d2_missing_admitted_projection_resolution",
+                "d2_effective_resolution_payload",
+                "d2_current_source_format",
+                "d2_retired_resolution_cost",
+                "d2_payload_cost_by_id",
+                "d2_stored_blob_cost",
+                "persisted_blob_mutation_cost_fallback",
+                "d2_update_resolution_cost",
+            ] {
+                let plan = explain_pin(&conn, &pinned(name));
+                assert!(
+                    plan.iter().all(|line| !line.contains("AUTOMATIC")
+                        && (!line.starts_with("SCAN ")
+                            || line == "SCAN CONSTANT ROW"
+                            || ((name == "d2_stored_blob_cost"
+                                || name == "persisted_blob_mutation_cost_fallback"
+                                || name == "d2_payload_cost_by_id")
+                                && line.starts_with("SCAN (subquery-"))
+                            || ((name == "persisted_blob_mutation_cost_fallback"
+                                || name == "d2_payload_cost_by_id")
+                                && line.starts_with("SCAN json_each VIRTUAL TABLE"))
+                            || line.starts_with("SCAN requested")
+                            || line.starts_with("SCAN projection"))),
+                    "{state} {name}: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|line| line.contains("SEARCH ")
+                        && (line.contains("blob")
+                            || line.contains("meta")
+                            || line.contains("source_fact_manifests")
+                            || line.contains("resolution_fragment_interiors"))),
+                    "{state} {name}: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
     #[hardwon("#13072: structural import lookups joined all providers to all summary imports")]
     fn python_structural_imports_seek_selected_rows_before_provider_join() {
         for state in PlannerStatisticsState::BOTH {
@@ -6082,6 +7738,58 @@ pub mod tests {
 
     #[cfg(test)]
     #[test]
+    fn rust_global_summary_discovery_seeks_the_unit_and_summary_indexes() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        prepare_pin_context(&conn);
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let candidates = explain_pin(&conn, &pinned("rust_global_summary_candidates"));
+            assert!(
+                candidates.iter().any(|step| {
+                    step.starts_with("SEARCH main.resolution_unit_summaries")
+                        && step.contains("resolution_unit_summaries_unit")
+                        && step.contains("unit_key=?")
+                }),
+                "{state}: newest summaries must seek the unit-key index: {candidates:#?}"
+            );
+            assert!(
+                candidates
+                    .iter()
+                    .any(|step| step.starts_with("MATERIALIZE recent")),
+                "{state}: the recency slice must materialize before filtering: {candidates:#?}"
+            );
+            assert!(
+                candidates.iter().all(|step| {
+                    !step.contains("AUTOMATIC")
+                        && !step.starts_with("SCAN main.resolution_unit_summaries")
+                        && !step.starts_with("SCAN candidate")
+                }),
+                "{state}: summary discovery must not scan or build an automatic index: {candidates:#?}"
+            );
+            let route_referrers = explain_pin(&conn, &pinned("rust_route_unit_summary_referrer"));
+            assert!(
+                route_referrers.iter().any(|step| {
+                    step.starts_with("SEARCH")
+                        && step.contains("rust_route_unit_summary")
+                        && step.contains("summary_id=?")
+                }),
+                "{state}: route referrers must seek the summary index: {route_referrers:#?}"
+            );
+            let frontiers = explain_pin(&conn, &pinned("rust_global_summary_frontiers"));
+            assert!(
+                frontiers.iter().any(|step| {
+                    step.starts_with("SEARCH")
+                        && step.contains("rust_content_frontiers_summary")
+                        && step.contains("summary_id=?")
+                }),
+                "{state}: candidate frontiers must seek the summary index: {frontiers:#?}"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
     #[hardwon("#15449: a file-local glob query must use the summary member path index")]
     fn rust_local_glob_routes_seek_the_member_path() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
@@ -6134,6 +7842,100 @@ pub mod tests {
     }
 
     #[cfg(test)]
+    #[test]
+    fn rust_placement_gap_readers_seek_summary_keys_in_both_statistics_states() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let _fixture = super::super::sealed_families::Fixture::new(&conn);
+        prepare_pin_context(&conn);
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+            INSERT INTO rust_resolution_unit_summary_gaps(summary_id,gap_kind,subject,detail)
+            VALUES(1,'unplaced_module','crate::child',jsonb_object('path','src/lib.rs'));",
+        )
+        .unwrap();
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            for name in [
+                "rust_declaration_placements_for_file",
+                "rust_declaration_named_gaps",
+            ] {
+                let plan = explain_pin(&conn, &pinned(name));
+                assert!(
+                    plan.iter().any(|step| step.starts_with("SEARCH gap ")),
+                    "{state:?} {name}: {plan:#?}"
+                );
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|step| step.contains("AUTOMATIC") || step.starts_with("SCAN gap")),
+                    "{state:?} {name}: {plan:#?}"
+                );
+            }
+        }
+
+        // Ordinary declaration scans select workspace files without opening a
+        // resolution operation or its request-local mount table.
+        conn.execute_batch("DROP TABLE temp.selected_resolution_mounts")
+            .unwrap();
+        let query = pinned("rust_declaration_placements_for_file");
+        let mut statement = conn.prepare(&query.sql).unwrap();
+        let mut rows = statement
+            .query(rusqlite::params_from_iter(query.params.iter()))
+            .unwrap();
+        rows.next().unwrap();
+        drop(rows);
+
+        // A scope ordinal is meaningful only for the surface that published
+        // it. A changed inactive file must not turn an unknown placement into
+        // a complete absence, even if its new surface reuses that ordinal.
+        conn.execute_batch(
+            "DELETE FROM rust_resolution_unit_summary_gaps;
+             INSERT INTO selected_workspace_revisions VALUES(printf('%064d',0),'rust',0,1);
+             INSERT INTO selected_rust_roster_bindings VALUES(zeroblob(32),1,NULL);
+             INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(1,printf('%040d',0),'rust',0);
+             INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from)
+               VALUES(1,printf('%064d',0),'rust',0,'src/lib.rs',printf('%040d',0),printf('%064d',0),1);
+             INSERT INTO resolution_unit_summary_input_files VALUES(1,0,'src/lib.rs','inactive_source','fingerprint',zeroblob(32));
+             INSERT INTO rust_resolution_unit_summary_inactive_placements VALUES(1,0,'crate::m',0,'declared',7,-1);
+             INSERT INTO rust_summary_coordinate_families VALUES(1,'placement_impl',zeroblob(32));
+             INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,producer_epoch,publication_witness,list_digest,fingerprint)
+               VALUES(1,1,0,1,'test',1,zeroblob(32),unhex(printf('%064x',1)));
+             INSERT INTO surface_ids VALUES(1,7,1,7);",
+        )
+        .unwrap();
+        super::super::selected_summary_write(
+            super::super::SelectedSummaryWriteTarget::Now(&conn),
+            super::super::SelectedSummaryWrite::InsertPlacementFixture,
+            None,
+            false,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rust_crate_reconciliations(workspace_id,generation,revision,derivation_identity) VALUES(printf('%064d',0),0,1,?1)",
+            [super::super::rust_crates::derivation_identity().as_slice()],
+        )
+        .unwrap();
+        let gap = |statement: &mut rusqlite::Statement<'_>| {
+            statement
+                .query_row(rusqlite::params_from_iter(query.params.iter()), |row| {
+                    row.get::<_, bool>(5)
+                })
+                .unwrap()
+        };
+        assert!(gap(&mut statement), "changed surface must remain unknown");
+        conn.execute(
+            "UPDATE surface_sets SET fingerprint=zeroblob(32) WHERE set_id=1",
+            [],
+        )
+        .unwrap();
+        assert!(!gap(&mut statement), "verified non-root scope is excluded");
+        conn.execute("UPDATE surface_ids SET dense_id=0 WHERE set_id=1", [])
+            .unwrap();
+        assert!(gap(&mut statement), "verified root scope remains unknown");
+    }
+
+    #[cfg(test)]
     const RUST_OPEN_INVENTORY_QUERIES: [&str; 2] = [
         "rust_published_open_inventory",
         "rust_point_unknown_import_inventory",
@@ -6171,8 +7973,7 @@ pub mod tests {
                     "{state:?} {name}: {plan:#?}"
                 );
                 assert!(
-                    gap_seeks.iter().all(|step| step.strip_suffix(" LEFT-JOIN").unwrap_or(step)
-                        == "SEARCH gap USING PRIMARY KEY (summary_id=? AND gap_kind=? AND subject=?)"),
+                    gap_seeks.iter().all(|step| step.contains("sqlite_autoindex_rust_resolution_unit_summary_gaps_1 (summary_id=? AND gap_kind=? AND subject=?)")),
                     "{state:?} {name}: {plan:#?}"
                 );
                 assert!(
@@ -6376,7 +8177,8 @@ pub mod tests {
                 // intermediates are intentional; persistent relations still seek.
                 let bounded_gap_step = |line: &str| {
                     query.name == "rust_interface_gaps"
-                        && (matches!(line, "SCAN e" | "SCAN s")
+                        // p is the canonical projection of the same already-seeked summary.
+                        && (matches!(line, "SCAN e" | "SCAN s" | "SCAN p")
                             || line.starts_with("SCAN (subquery-")
                             || line.starts_with("SEARCH e USING AUTOMATIC ")
                             || line.starts_with("SEARCH s USING AUTOMATIC "))
@@ -6936,10 +8738,16 @@ pub mod tests {
                     && row.contains("storage_language=? AND persisted_relative_path=?")),
                 "{state:?}: {plan:?}"
             );
-            for table in ["site", "context", "arena", "gap", "reason"] {
+            for (table, key) in [
+                ("site", "PRIMARY KEY"),
+                ("context", "PRIMARY KEY"),
+                ("arena", "INTEGER PRIMARY KEY"),
+                ("gap", "PRIMARY KEY"),
+                ("reason", "PRIMARY KEY"),
+            ] {
                 assert!(
                     plan.iter()
-                        .any(|row| row.contains(&format!("SEARCH {table} USING PRIMARY KEY"))),
+                        .any(|row| row.contains(&format!("SEARCH {table} USING {key}"))),
                     "{state:?} {table}: {plan:?}"
                 );
             }
@@ -7544,6 +9352,43 @@ pub mod tests {
 
     #[cfg(test)]
     #[test]
+    #[hardwon("#16193: semantic identity batches scanned the whole blob catalog per key")]
+    fn semantic_identity_batch_seeks_and_preserves_positions() {
+        use crate::analyzer::store::resolution_prepare::authority_rows::SEMANTICS_FOR_IDENTITIES_SQL;
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+            conn.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO resolution_semantic_catalog(blob_id,local_key,identity_digest) VALUES(1,7,zeroblob(32)),(2,8,zeroblob(32)); INSERT INTO resolution_semantic_catalog(blob_id,local_key,shared_identity) VALUES(1,9,123)").unwrap();
+            state.install(&conn);
+            let plan = explain_pin(&conn, &pinned("semantic_identities_by_digest"));
+            assert!(
+                plan.iter().any(|row| (row.contains("SEARCH c USING INDEX")
+                    || row.contains("SEARCH c USING COVERING INDEX"))
+                    && row.contains("(blob_id=? AND identity_digest=?)")),
+                "{state}: {plan:?}"
+            );
+            assert!(
+                plan.iter().all(|row| !row.contains("SCAN resolution_")),
+                "{state}: {plan:?}"
+            );
+            let zero = "00".repeat(32);
+            let missing = "01".repeat(32);
+            let batch = format!(r#"["{zero}","{missing}","{zero}",null]"#);
+            let mut stmt = conn.prepare(SEMANTICS_FOR_IDENTITIES_SQL).unwrap();
+            let rows = stmt
+                .query_map(rusqlite::params![1, batch], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(rows, vec![(0, 7), (2, 7)], "{state}");
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
     fn ordinary_authority_queries_bind_and_seek_in_both_statistics_states() {
         use crate::analyzer::store::resolution_prepare::{
             authority_rows, rust_authority, typed_rows,
@@ -7651,6 +9496,22 @@ pub mod tests {
             }),
             "missing staged binding owner plan"
         );
+        for name in [
+            "rust_facade_glob_summary_file_current",
+            "rust_facade_glob_summary_module_files",
+            "rust_facade_glob_carrier_owners",
+            "rust_unit_summaries::RETAINED_UNIT_SQL_LOCAL",
+            "rust_unit_summaries::RETAINED_UNIT_SQL_GLOBAL",
+            "rust_unit_summaries::STAGE_EXACT_CARRIED_SQL_LOCAL",
+            "rust_unit_summaries::STAGE_EXACT_CARRIED_SQL_GLOBAL",
+        ] {
+            assert!(
+                plans
+                    .iter()
+                    .any(|query| query.pin == name && !query.plan.is_empty()),
+                "missing readonly selected-view replay for {name}"
+            );
+        }
     }
 
     #[cfg(test)]
@@ -7798,18 +9659,32 @@ pub mod tests {
         let revision = 65;
         let short = [1_u8; 32];
         let long = [64_u8; 32];
-        conn.execute_batch(
-            "WITH RECURSIVE revisions(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM revisions WHERE n<65)
+        {
+            let _scope = super::super::sealed_families::Scope::new(
+                &conn,
+                super::super::sealed_families::Owner::UnitSummary,
+            );
+            conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<65)
+             INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable)
+             SELECT n,'detached','fixture','2021','std',jsonb('[]'),1,0 FROM ids;
+             WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<65)
+             INSERT INTO rust_resolution_unit_summary_gaps SELECT n,'unknown_activation','fixture',jsonb('{}') FROM ids;
+             PRAGMA foreign_keys=ON;
+             WITH RECURSIVE revisions(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM revisions WHERE n<65)
              INSERT INTO workspace_revisions(workspace_id, lang, generation, revision)
              SELECT printf('%064d', 0), 'rust', 0, n FROM revisions;
              INSERT INTO rust_unit_manifest_binding_receipts
-             VALUES(printf('%064d', 0), 'rust', 0, 65, 'detached', zeroblob(32));",
+             VALUES(printf('%064d', 0), 'rust', 0, 65, 'detached', zeroblob(32), 1);",
         ).unwrap();
+        }
+        super::super::insert_selected_rust_placement_fixture(&conn, 1).unwrap();
         let mut insert = conn
             .prepare(
                 "INSERT INTO rust_unit_manifest_bindings
-             (workspace_id, generation, unit_key, valid_from, valid_until)
-             VALUES(?1, 0, ?2, ?3, ?4)",
+             (workspace_id, generation, unit_key, valid_from, valid_until, eligible)
+             VALUES(?1, 0, ?2, ?3, ?4, 1)",
             )
             .unwrap();
         insert
@@ -7840,6 +9715,36 @@ pub mod tests {
                 "rust_manifest_binding_open",
                 "SEARCH rust_unit_manifest_bindings USING INDEX rust_unit_manifest_bindings_open (workspace_id=? AND generation=?)",
                 &["SCAN ", "AUTOMATIC", "TEMP B-TREE"],
+            );
+            let failures = explain_pin(&conn, &pinned("rust_roster_failure_scopes"));
+            assert!(
+                failures
+                    .iter()
+                    .any(|step| step.starts_with("SEARCH receipt USING PRIMARY KEY")),
+                "{state}: {failures:?}"
+            );
+            let detached = explain_pin(&conn, &pinned("rust_detached_failure_scopes"));
+            assert!(
+                detached
+                    .iter()
+                    .any(|step| step.contains("SEARCH context USING INTEGER PRIMARY KEY")),
+                "{state}: {detached:?}"
+            );
+            assert!(
+                detached.iter().all(|step| !step.contains("AUTOMATIC")),
+                "{state}: {detached:?}"
+            );
+            assert!(
+                failures
+                    .iter()
+                    .any(|step| step.starts_with("SEARCH failure USING COVERING INDEX sqlite_autoindex_rust_unit_manifest_binding_receipt_failures_1")),
+                "{state}: {failures:?}"
+            );
+            assert!(
+                failures
+                    .iter()
+                    .all(|step| !step.contains("AUTOMATIC") && !step.starts_with("SCAN ")),
+                "{state}: {failures:?}"
             );
             let carry = explain_pin(&conn, &pinned("rust_crate_later_publication"));
             for seek in [
@@ -7938,10 +9843,11 @@ pub mod tests {
             eprintln!("Rust receiver impl Targets {state}: {plan:?}");
             for required in [
                 "SEARCH owner_mount USING PRIMARY KEY (mount_ordinal=?)",
-                "resolution_unit_summary_members_blob (blob_id=?)",
-                "rust_resolution_unit_summary_exports_declaration (summary_id=? AND declaration_member_ordinal=? AND declaration_site=? AND namespace=?)",
-                "rust_resolution_unit_summary_trait_endpoints_target (target_unit_key=? AND target_module_path=? AND target_identity_id=?)",
-                "SEARCH trait USING PRIMARY KEY (summary_id=? AND member_ordinal=? AND owner_module_path=? AND source_relation_key=? AND endpoint_role=?)",
+                "resolution_unit_summary_members_path (rel_path=? AND summary_id=?)",
+                "selected_rust_unit_summaries_workspace (workspace_id=? AND generation=?)",
+                "rust_resolution_unit_summary_exports_surface_declaration (summary_id=? AND declaration_member_ordinal=? AND declaration_site_surface_ordinal=? AND namespace=?)",
+                "rust_resolution_unit_summary_trait_endpoints_surface_target (target_unit_key=? AND target_module_path=? AND target_identity_id=?)",
+                "SEARCH trait USING PRIMARY KEY (summary_id=? AND member_ordinal=? AND owner_module_path=? AND relation_surface_ordinal=? AND endpoint_role=?)",
             ] {
                 assert!(
                     plan.iter().any(|row| row.contains(required)),
@@ -7971,8 +9877,10 @@ pub mod tests {
                     "rust_deferred_inherent_subjects",
                     &[
                         "SEARCH member_mount USING PRIMARY KEY (mount_ordinal=?)",
+                        "selected_rust_unit_summaries_workspace (workspace_id=? AND generation=?)",
+                        "resolution_unit_summary_members_path (rel_path=? AND summary_id=?)",
                         "source_rust_item_body_children_fk_declaration_id (declaration_id=? AND blob_id=?)",
-                        "rust_summary_inherent_declaration",
+                        "rust_summary_inherent_surface_declaration",
                         "resolution_rust_declaration_authorities_source_site (blob_id=? AND source_site=?)",
                     ][..],
                 ),
@@ -7980,7 +9888,8 @@ pub mod tests {
                     "rust_deferred_receiver_census",
                     &[
                         "SEARCH owner_mount USING PRIMARY KEY (mount_ordinal=?)",
-                        "resolution_unit_summary_members_blob",
+                        "resolution_unit_summary_members_path (rel_path=? AND summary_id=?)",
+                        "selected_rust_unit_summaries_workspace (workspace_id=? AND generation=?)",
                     ][..],
                 ),
             ] {
@@ -8165,6 +10074,190 @@ pub mod tests {
                     "{state} {name} must not {forbidden}: {plan:?}"
                 );
             }
+        }
+    }
+
+    #[cfg(test)]
+    /// The generated-item discharge seeks each binder kind by the end the
+    /// reference's lookup already fixes.
+    ///
+    /// The statement used to discover every binder of the fragment by the two
+    /// start-lead columns and then ask which scope it belonged to. No index
+    /// leads with those columns, so every call fell back to a start-node range
+    /// or a primary-key scan of the blob's paths. The caller runs the statement
+    /// once per gap reason, so a module with many imports and many resolved
+    /// references paid the import count once per reason. The shape below seeks
+    /// the found targets through `resolution_paths_reverse` and the root-import
+    /// binders through `resolution_paths_root_terminal`, reads the reference's
+    /// own leads by `start_node`, and never reads a path outside those keys.
+    /// The unrelated imports and declarations below are what the old shape
+    /// visited and the new one must not.
+    #[test]
+    #[hardwon("#16663: a generated-item discharge scanned every import path per reason")]
+    fn generated_item_binding_scope_seeks_the_binder_ends_in_both_statistics_states() {
+        let store = AnalyzerStore::open_ephemeral().expect("open store");
+        let conn = store.conn.lock().expect("store mutex");
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+        conn.execute_batch("PRAGMA foreign_keys=OFF;")
+            .expect("fixture rows do not publish fragments");
+        // One blob: the gap scope head (10) continues to its enclosing head (1),
+        // the reference site (1000) carries lookup 777, and target 500 is
+        // declared beside the generated item by a same-scope binder of 777.
+        conn.execute_batch(
+            "INSERT INTO resolution_node_catalog(blob_id,local_key,identity_digest,source_scope,kind) VALUES
+               (1,1,randomblob(32),0,0),(1,10,randomblob(32),7,0),
+               (1,500,randomblob(32),NULL,1),(1,1000,randomblob(32),NULL,1);",
+        )
+        .expect("the gap chain's nodes");
+        conn.execute_batch(
+            "INSERT INTO resolution_paths(blob_id,path,start_node,start_lead_scoped,end_node,end_lead_scoped,body)
+               VALUES(1,1,10,0,1,0,jsonb('[[],null,[],null,[],null,[],null,[],[],[]]'));
+             INSERT INTO resolution_paths(blob_id,path,start_node,start_lead_scoped,end_node,end_lead_identity,end_lead_scoped,body)
+               VALUES(1,2,1000,0,10,777,0,jsonb('[[],null,[],null,[],null,[],null,[],[],[]]'));
+             INSERT INTO resolution_paths(blob_id,path,start_node,start_lead_identity,start_lead_scoped,end_node,end_lead_scoped,body)
+               VALUES(1,3,10,777,0,500,0,jsonb('[[],null,[],null,[],null,[],null,[],[],[]]'));
+             INSERT INTO resolution_paths(blob_id,path,start_node,start_lead_identity,start_lead_scoped,end_node,end_lead_identity,end_lead_scoped,root_terminal,body,end_fixed_key,end_open_tail)
+               VALUES(1,4,10,777,0,-1,800,0,777,jsonb('[[],null,[],null,[0,0,0,-777],null,[],null,[[0,0,0]],[],[]]'),'[0,0,0,-777]',0);",
+        )
+        .expect("the gap chain, its reference and its same-scope binders");
+        // Known fallback sinks are distinguishable from unknown or real
+        // continuation edges even when all start at the same scope head.
+        let macro_origin = crate::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
+            crate::analyzer::resolution::LoweringGapOrigin::Extracted(
+                brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnexpandedItemMacro,
+            ),
+        );
+        conn.execute(
+            "INSERT INTO resolution_gap_reasons(blob_id,reason,site,origin) VALUES(1,9000,9,?1)",
+            [macro_origin],
+        )
+        .unwrap();
+        conn.execute_batch("INSERT INTO resolution_node_catalog(blob_id,local_key,identity_digest,source_scope,kind) VALUES
+            (1,20,randomblob(32),NULL,1),(1,30,randomblob(32),NULL,1),
+            (1,40,randomblob(32),NULL,0),(1,50,randomblob(32),NULL,1);
+          INSERT INTO resolution_paths(blob_id,path,start_node,start_lead_scoped,end_node,end_lead_scoped,body) VALUES
+            (1,501001,10,0,20,0,jsonb('[[],null,[],null,[],null,[],null,[],[],[[3,9000]]]')),
+            (1,501002,10,0,30,0,jsonb('[[],null,[],null,[],null,[],null,[],[],[[3,9001]]]')),
+            (1,501003,10,0,40,0,jsonb('[[],null,[],null,[],null,[],null,[],[],[[3,9000]]]')),
+            (1,501004,10,0,50,0,jsonb('[[],null,[],null,[],null,[],null,[],[],[[3,9000]]]')),
+            (1,501005,50,0,1,0,jsonb('[[],null,[],null,[],null,[],null,[],[],[]]'));").unwrap();
+        // Unrelated imports and declarations of the same fragment. They are
+        // realistic in shape (a name-bearing start lead and a root-terminal or
+        // declaration end) and numerous enough that a whole-blob read costs
+        // thousands of rows per reason.
+        let mut import = conn
+            .prepare(
+                "INSERT INTO resolution_paths(blob_id,path,start_node,start_lead_identity,start_lead_scoped,end_node,end_lead_identity,end_lead_scoped,root_terminal,body,end_fixed_key,end_open_tail)
+                 VALUES(1,?1,10,?2,0,-1,?3,0,?2,jsonb('[[],null,[],null,[0,0,0,-1],null,[],null,[[0,0,0]],[],[]]'),?4,0)",
+            )
+            .expect("prepare unrelated imports");
+        let mut declaration = conn
+            .prepare(
+                "INSERT INTO resolution_paths(blob_id,path,start_node,start_lead_identity,start_lead_scoped,end_node,end_lead_scoped,body)
+                 VALUES(1,?1,10,?2,0,?3,0,jsonb('[[],null,[],null,[],null,[],null,[],[],[]]'))",
+            )
+            .expect("prepare unrelated declarations");
+        for key in 0..1024_i64 {
+            let identity = 100_000 + key;
+            import
+                .execute(rusqlite::params![
+                    10 + key,
+                    identity,
+                    900_000 + key,
+                    format!("[0,0,0,-{identity}]")
+                ])
+                .expect("unrelated import");
+            declaration
+                .execute(rusqlite::params![
+                    100_000 + key,
+                    200_000 + key,
+                    300_000 + key
+                ])
+                .expect("unrelated declaration");
+        }
+        drop(import);
+        drop(declaration);
+
+        let query = pinned("resolution_generated_item_enclosing_binding");
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let plan = explain_pin(&conn, &query);
+            for required in [
+                "SEARCH resolution_paths USING INDEX resolution_paths_forward (blob_id=? AND start_node=?)",
+                "SEARCH path USING INDEX resolution_paths_reverse (blob_id=? AND end_node=?)",
+                "SEARCH path USING INDEX resolution_paths_root_terminal (blob_id=? AND root_terminal=?)",
+            ] {
+                assert!(
+                    plan.iter().any(|detail| detail.contains(required)),
+                    "{state}: the binder ends must be sought, not scanned: missing {required}: {plan:#?}"
+                );
+            }
+            let ancestry = explain_pin(&conn, &pinned("resolution_generated_item_ancestry"));
+            let qualified = explain_pin(
+                &conn,
+                &pinned("resolution_generated_item_qualified_segment"),
+            );
+            for required in [
+                "SEARCH site USING PRIMARY KEY",
+                "resolution_root_route_segments_reference",
+            ] {
+                assert!(
+                    qualified.iter().any(|detail| detail.contains(required)),
+                    "{state}: qualified segment lookup must use {required}: {qualified:#?}"
+                );
+            }
+            assert!(
+                ancestry
+                    .iter()
+                    .any(|detail| detail.contains("resolution_paths_forward")),
+                "{state}: the ancestry must use the forward index: {ancestry:#?}"
+            );
+            let ancestry_query = pinned("resolution_generated_item_ancestry");
+            let mut statement = conn.prepare(&ancestry_query.sql).unwrap();
+            let rows = statement
+                .query_map(
+                    rusqlite::params_from_iter(ancestry_query.params.iter()),
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, bool>(5)?,
+                        ))
+                    },
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            for (destination, expected) in [(20, true), (30, false), (40, false), (50, false)] {
+                assert!(
+                    rows.contains(&(10, Some(destination), expected)),
+                    "{state}: fallback classification for {destination}: {rows:?}"
+                );
+            }
+            for detail in &plan {
+                assert!(
+                    !detail.contains("start_node>?"),
+                    "{state}: a start-node range reads the whole fragment: {detail:?}, {plan:#?}"
+                );
+                assert!(
+                    !detail.starts_with("SCAN path")
+                        && !detail.contains("SCAN resolution_paths")
+                        && !detail.contains("SEARCH resolution_paths USING PRIMARY KEY"),
+                    "{state}: the binder read must not scan the paths table: {detail:?}, {plan:#?}"
+                );
+                assert!(
+                    !detail.contains("AUTOMATIC"),
+                    "{state}: no automatic index: {detail:?}, {plan:#?}"
+                );
+            }
+            let answer = conn
+                .query_row(
+                    &query.sql,
+                    rusqlite::params_from_iter(query.params.iter()),
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("the discharge decision executes");
+            assert_eq!(answer, 0, "{state}: the candidate is a declaration");
         }
     }
 
@@ -8533,6 +10626,95 @@ pub mod tests {
         }
     }
 
+    #[test]
+    #[hardwon("#19175: catalog-first JVM package lookups fanned out across unrelated files")]
+    fn jvm_package_first_preserves_ordered_rows() {
+        let store = AnalyzerStore::open_ephemeral().expect("open store");
+        let conn = store.conn.lock().expect("store mutex");
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+        prepare_pin_context(&conn);
+        conn.execute_batch("PRAGMA foreign_keys=OFF;
+            INSERT INTO resolution_semantic_catalog(blob_id,local_key,shared_identity) VALUES
+                (1,1,10),(1,2,20),(2,1,10),(3,1,10),(4,1,10),(5,1,10),(6,1,10);
+            INSERT INTO resolution_package_members(blob_id,token_key,definition_key,domain_key,source_site,root_scope_key,namespace,lookup_key) VALUES
+                (1,1,1,1,0,0,'type',1),(1,2,2,1,0,0,'type',1),(1,3,3,1,0,0,'type',2),
+                (2,1,1,1,0,0,'type',1),(3,1,1,1,0,0,'type',1),(4,1,1,1,0,0,'type',1),
+                (5,1,1,1,0,0,'type',1),(6,1,1,1,0,0,'type',1);
+            INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,file_version_id,storage_language,semantic_language) VALUES
+                (1,1,101,'java','java'),(2,2,102,'kotlin','kotlin'),(3,3,103,'java','java'),
+                (4,4,NULL,'kotlin','kotlin'),(6,6,106,'java','java');
+            INSERT INTO selected_resolution_scope_mounts VALUES (1),(2),(4),(6);
+            INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from)
+                SELECT n,printf('%064d',0),'java',0,printf('src/%d.java',n),printf('%040d',n),printf('%064d',0),1
+                FROM (SELECT 101 AS n UNION ALL SELECT 102 UNION ALL SELECT 103 UNION ALL SELECT 105 UNION ALL SELECT 106);
+            INSERT INTO workspace_file_package_rows(file_version_id,package_name) VALUES
+                (101,'dep'),(102,'dep'),(103,'dep'),(105,'dep'),(106,'other');
+            INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete)
+                VALUES (4,'kotlin',0,'dep',0,0,0,0,0,0,0,0,1);").unwrap();
+        let old = r#"SELECT mounted.mount_ordinal, mounted.file_version_id
+            FROM json_each(?2) AS requested
+            CROSS JOIN main.resolution_semantic_catalog AS lookup ON lookup.shared_identity=requested.value
+            CROSS JOIN main.resolution_package_members AS member INDEXED BY resolution_package_members_lookup
+              ON member.blob_id=lookup.blob_id AND member.lookup_key=lookup.local_key
+            CROSS JOIN temp.selected_resolution_mounts AS mounted INDEXED BY selected_resolution_mounts_blob_ordinal
+              ON mounted.blob_id=member.blob_id
+            CROSS JOIN temp.selected_resolution_scope_mounts AS scope ON scope.mount_ordinal=mounted.mount_ordinal
+            WHERE mounted.semantic_language IN (?3,?4,?5)
+              AND (EXISTS (SELECT 1 FROM main.workspace_file_package_rows AS package
+                    WHERE package.file_version_id=mounted.file_version_id AND package.package_name=?1)
+                OR (mounted.file_version_id IS NULL AND EXISTS (SELECT 1 FROM main.blob_meta AS meta
+                    WHERE meta.blob_id=mounted.blob_id AND meta.content_package=?1 AND meta.is_complete=1)))"#;
+        let new =
+            super::super::resolution_operation::jvm_context::jvm_named_package_member_targets_sql();
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            for (package, names, langs) in [
+                (
+                    "dep",
+                    "[20,10,10]",
+                    [Some("java"), Some("kotlin"), Some("scala")],
+                ),
+                ("dep", "[10]", [Some("java"), None, None]),
+                ("empty", "[10]", [Some("java"), Some("kotlin"), None]),
+                ("other", "[10]", [Some("java"), None, None]),
+            ] {
+                let read = |sql: &str| {
+                    conn.prepare(sql)
+                        .unwrap()
+                        .query_map(
+                            rusqlite::params![package, names, langs[0], langs[1], langs[2]],
+                            |row| Ok((row.get::<_, u32>(0)?, row.get::<_, Option<i64>>(1)?)),
+                        )
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap()
+                };
+                let normalize = |mut rows: Vec<(u32, Option<i64>)>| {
+                    rows.sort_unstable_by_key(|&(ordinal, version)| {
+                        (version.is_none(), version, ordinal)
+                    });
+                    rows.dedup();
+                    rows
+                };
+                let expected = normalize(read(old));
+                assert_eq!(
+                    normalize(read(&new)),
+                    expected,
+                    "{state}: {package} {names}"
+                );
+                let presence = super::super::resolution_operation::jvm_context::jvm_named_package_member_presence_sql();
+                assert_eq!(
+                    !read(&presence).is_empty(),
+                    !expected.is_empty(),
+                    "{state}: presence {package} {names}"
+                );
+                if package == "dep" && names == "[20,10,10]" {
+                    assert_eq!(expected, vec![(1, Some(101)), (2, Some(102)), (4, None)]);
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     #[test]
     #[hardwon(
@@ -8572,13 +10754,48 @@ pub mod tests {
             state.install(&conn);
             for query in pinned_queries()
                 .into_iter()
+                .filter(|query| query.name.starts_with("jvm_named_package_member_presence_"))
+            {
+                let plan = explain_pin(&conn, &query);
+                assert!(
+                    plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+                    "{state} {}: {plan:?}",
+                    query.name
+                );
+                assert_eq!(
+                    plan.iter()
+                        .filter(|step| step.contains("SEARCH mounted USING")
+                            && step.contains("file_version_id=?"))
+                        .count(),
+                    2,
+                    "{state} {}: {plan:?}",
+                    query.name
+                );
+            }
+            for query in pinned_queries()
+                .into_iter()
                 .filter(|query| query.name.starts_with("jvm_named_package_member_targets_"))
             {
                 let plan = explain_pin(&conn, &query);
+                assert!(
+                    plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+                    "{state} {}: targets query sorts: {plan:?}",
+                    query.name
+                );
+                assert_eq!(
+                    plan.iter()
+                        .filter(|step| step.contains("SEARCH mounted USING")
+                            && step.contains("file_version_id=?"))
+                        .count(),
+                    2,
+                    "{state} {}: {plan:?}",
+                    query.name
+                );
                 for seek in [
-                    "SEARCH lookup USING COVERING INDEX resolution_semantic_catalog_shared_identity (shared_identity=?)",
-                    "SEARCH member USING COVERING INDEX resolution_package_members_lookup (blob_id=? AND lookup_key=?)",
-                    "SEARCH mounted USING INDEX selected_resolution_mounts_blob_ordinal (blob_id=?)",
+                    "idx_workspace_file_package_rows_name (package_name=?)",
+                    "file_version_id=?)",
+                    "resolution_package_members_lookup (blob_id=? AND lookup_key=?)",
+                    "blob_id=? AND shared_identity=?)",
                 ] {
                     assert!(
                         plan.iter().any(|step| step.contains(seek)),
@@ -8586,7 +10803,7 @@ pub mod tests {
                         query.name
                     );
                 }
-                for forbidden in ["SCAN lookup", "SCAN member", "AUTOMATIC", "TEMP B-TREE"] {
+                for forbidden in ["SCAN lookup", "SCAN member", "AUTOMATIC"] {
                     assert!(
                         plan.iter().all(|step| !step.contains(forbidden)),
                         "{state} {}: {forbidden}: {plan:?}",
@@ -8695,6 +10912,7 @@ pub mod tests {
     fn selected_macro_input_reads_seek_blob_and_invocation_in_both_statistics_states() {
         let store = AnalyzerStore::open_ephemeral().expect("open store");
         let conn = store.conn.lock().expect("store mutex");
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
         conn.execute_batch("PRAGMA foreign_keys=OFF;
             WITH RECURSIVE blobs(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM blobs WHERE n<64),
             invocations(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM invocations WHERE n<8)
@@ -8706,6 +10924,33 @@ pub mod tests {
             FROM source_rust_macro_inputs CROSS JOIN ordinals;").unwrap();
         for state in PlannerStatisticsState::BOTH {
             state.install(&conn);
+            let hazards = explain_pin(&conn, &pinned("rust_macro_textual_hazards"));
+            assert!(
+                hazards
+                    .iter()
+                    .any(|row| row.contains("SEARCH earlier") && row.contains("blob_id=?")),
+                "{state}: blob-keyed expansions: {hazards:?}"
+            );
+            assert_eq!(
+                hazards
+                    .iter()
+                    .filter(|row| row.contains("SEARCH boundary") && row.contains("blob_id=?"))
+                    .count(),
+                1,
+                "{state}: one blob-keyed boundary read: {hazards:?}"
+            );
+            for forbidden in [
+                "SCAN earlier",
+                "SCAN context",
+                "SCAN import",
+                "SCAN boundary",
+                "AUTOMATIC",
+            ] {
+                assert!(
+                    hazards.iter().all(|row| !row.contains(forbidden)),
+                    "{state}: {forbidden}: {hazards:?}"
+                );
+            }
             for name in [
                 "rust_macro_input_exists",
                 "rust_macro_invocation_input",
@@ -8743,8 +10988,11 @@ pub mod tests {
         let conn = store.conn.lock().expect("store mutex");
         let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
         conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        // ANALYZE correctly prefers scanning a one-row rowid table. Include
+        // unrelated blobs so both planner states exercise the selected seek.
         conn.execute(
-            "INSERT INTO source_occurrence_arenas VALUES(1,jsonb('[[0,1,1,1,0]]'))",
+            "INSERT INTO source_occurrence_arenas(blob_id, spans)
+             VALUES(1,jsonb('[[0,1,1,1,0]]')), (2,jsonb('[]')), (3,jsonb('[]'))",
             [],
         )
         .unwrap();
@@ -8754,7 +11002,7 @@ pub mod tests {
             let plan = explain_pin(&conn, &pinned("selected_macro_occurrence_lines"));
             assert!(
                 plan.iter()
-                    .any(|row| row.contains("SEARCH arena USING PRIMARY KEY (blob_id=?)")),
+                    .any(|row| row.contains("SEARCH arena USING INTEGER PRIMARY KEY (rowid=?)")),
                 "{state}: the arena lookup must use its blob primary key: {plan:?}"
             );
             assert!(
@@ -8771,7 +11019,7 @@ pub mod tests {
 
     #[cfg(test)]
     #[test]
-    fn type_productions_preserve_length_constraints_and_use_output_seeks() {
+    fn type_productions_preserve_length_tokens_and_use_output_seeks() {
         let store = AnalyzerStore::open_ephemeral().expect("open store");
         let conn = store.conn.lock().expect("store mutex");
         let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
@@ -8779,22 +11027,6 @@ pub mod tests {
             WITH RECURSIVE slots(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM slots WHERE n<256)
             INSERT INTO resolution_type_productions(blob_id,output_slot,element_slot,constructor,length_token)
             SELECT 1,n,n+256,3,NULL FROM slots;").unwrap();
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_type_productions VALUES(1,1000,1001,4,NULL)",
-                []
-            )
-            .is_err(),
-            "array length is required"
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_type_productions VALUES(1,1000,1001,3,'4')",
-                []
-            )
-            .is_err(),
-            "slice cannot carry an array length"
-        );
         conn.execute(
             "INSERT INTO resolution_type_productions VALUES(1,1000,1001,4,'0x04')",
             [],
@@ -8826,10 +11058,10 @@ pub mod tests {
             // One seek per way a footprint can meet a changed bucket, down to
             // the exact name.
             for probe in [
-                "(reader_id=? AND family=? AND module_any=?)",
-                "(reader_id=? AND family=? AND module_any=? AND module_path=?)",
-                "(reader_id=? AND family=? AND module_any=? AND module_path=? AND name_any=?)",
-                "(reader_id=? AND family=? AND module_any=? AND module_path=? AND name_any=? AND name=?)",
+                "(reader_set_id=? AND family=? AND module_any=?)",
+                "(reader_set_id=? AND family=? AND module_any=? AND module_path=?)",
+                "(reader_set_id=? AND family=? AND module_any=? AND module_path=? AND name_any=?)",
+                "(reader_set_id=? AND family=? AND module_any=? AND module_path=? AND name_any=? AND name=?)",
             ] {
                 assert!(
                     plan.iter()
@@ -8854,13 +11086,13 @@ pub mod tests {
         let check = |conn: &Connection| {
             let plan = explain_pin(conn, &pinned("rust_frontier_changed_footprints"));
             for seek in [
-                "SEARCH r USING INTEGER PRIMARY KEY (rowid=?)",
-                "SEARCH f USING PRIMARY KEY (reader_id=?) LEFT-JOIN",
+                "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)",
+                "SEARCH f USING PRIMARY KEY (reader_set_id=?) LEFT-JOIN",
             ] {
                 assert!(plan.iter().any(|row| row == seek), "{seek}: {plan:?}");
             }
             assert!(
-                plan.iter().all(|row| !row.starts_with("SCAN r")
+                plan.iter().all(|row| !row.starts_with("SCAN s")
                     && !row.starts_with("SCAN f")
                     && !row.contains("TEMP B-TREE")
                     && !row.contains("AUTOMATIC")),
@@ -8877,28 +11109,29 @@ pub mod tests {
         let conn = store.conn.lock().unwrap();
         conn.execute_batch(
             "BEGIN;
-             INSERT INTO rust_crate_topologies(
-                 topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,
-                 edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state
-             ) VALUES(1,zeroblob(32),zeroblob(32),'fixture','lib','consumer',
-                      '2021','std',jsonb('[]'),1,zeroblob(32),'complete');
+             INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state)
+             VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'fixture',zeroblob(32),1,zeroblob(32),'complete');
              INSERT INTO rust_content_frontiers(
-                 frontier_id,workspace_id,generation,consumer_unit,topology_id,
-                 raw_input,content_key,derivation_identity,captured_identities_digest,
+                 frontier_id,workspace_id,generation,consumer_unit,summary_id,attested,
+                 raw_input,content_key,derivation_identity,captured_identities_digest,publication_context,
                  provider_count,reader_count,key_count,footprint_count
-             ) VALUES(1,lower(hex(zeroblob(32))),0,zeroblob(32),1,
-                      zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),500,500,500,500);
+             ) VALUES(1,lower(hex(zeroblob(32))),0,zeroblob(32),1,1,
+                      zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),500,500,500,500);
              WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<500)
              INSERT INTO rust_frontier_providers(
                  provider_id,frontier_id,provider_unit,captured_publication_digest,availability,read_kind
              ) SELECT id,1,CAST(printf('%032d',id) AS BLOB),zeroblob(32),'present','closure_bindings' FROM ids;
-             INSERT INTO rust_frontier_readers(
-                 reader_id,provider_id,reader,expected_digest,key_count,footprint_complete,keys
-             ) SELECT provider_id,provider_id,'rust_crate_containers_all',zeroblob(32),1,1,
+             INSERT INTO rust_frontier_reader_sets(
+                 reader_set_id,key_set_digest,key_count,footprint_complete,footprint_digest,keys
+             ) SELECT provider_id,CAST(printf('%032d',provider_id) AS BLOB),1,1,zeroblob(32),
                     jsonb_array(jsonb_array('module',lower(hex(provider_unit)),'crate'))
                FROM rust_frontier_providers;
-             INSERT INTO rust_frontier_footprints_v2
-             SELECT reader_id,'containers',0,'crate',1,'' FROM rust_frontier_readers;
+             INSERT INTO rust_frontier_readers_v2(
+                 reader_id,provider_id,reader,reader_set_id,expected_digest
+             ) SELECT provider_id,provider_id,'rust_crate_containers_all',provider_id,zeroblob(32)
+               FROM rust_frontier_providers;
+             INSERT INTO rust_frontier_footprints_v3
+             SELECT reader_set_id,'containers',0,'crate',1,'' FROM rust_frontier_reader_sets;
              COMMIT;
              ANALYZE;",
         ).unwrap();
@@ -8913,7 +11146,7 @@ pub mod tests {
             let conn = store.conn.lock().unwrap();
             state.install(&conn);
             let plan = explain_pin(&conn, &pinned("rust_frontier_validate_footprints"));
-            let seek = "SEARCH x USING PRIMARY KEY (reader_id=? AND family=? AND module_any=? AND module_path=? AND name_any=? AND name=?)";
+            let seek = "SEARCH x USING PRIMARY KEY (reader_set_id=? AND family=? AND module_any=? AND module_path=? AND name_any=? AND name=?)";
             assert!(plan.iter().any(|row| row == seek), "{state}: {plan:?}");
             assert!(
                 plan.iter().all(|row| !row.starts_with("SCAN x")
@@ -9009,7 +11242,7 @@ pub mod tests {
             assert!(
                 membership.iter().any(|row| {
                     row.contains(
-                        "SEARCH certificate USING PRIMARY KEY (provider_unit=? AND old_digest=? AND topology_id=?)",
+                        "SEARCH certificate USING PRIMARY KEY (provider_unit=? AND old_digest=? AND summary_id=?)",
                     )
                 }),
                 "{state}: membership must seek staged family certificates by primary key: {membership:?}"
@@ -9028,6 +11261,165 @@ pub mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[hardwon("#18440: glob point fallback scanned imports across the whole summary")]
+    fn rust_placement_glob_fallback_seeks_placed_member() {
+        fn assert_plan(conn: &Connection, state: &str) {
+            let plan = explain_pin(conn, &pinned("rust_placement_root_globs"));
+            eprintln!("{state}: {plan:?}");
+            let placement = plan
+                .iter()
+                .position(|row| {
+                    row.contains("SEARCH p USING PRIMARY KEY (summary_id=? AND container_path=?)")
+                })
+                .expect("placement seek");
+            let route = plan
+                .iter()
+                .position(|row| {
+                    row.contains(
+                        "SEARCH route USING PRIMARY KEY (summary_id=? AND member_ordinal=?)",
+                    )
+                })
+                .expect("route seek");
+            assert!(placement < route, "{state}: {plan:?}");
+            assert!(
+                !plan.iter().any(|row| row.contains("glob_imports_target")),
+                "{state}: {plan:?}"
+            );
+        }
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            assert_plan(&conn, &state.to_string());
+        }
+        let store = AnalyzerStore::open_ephemeral().expect("open store");
+        let conn = store.conn.lock().expect("store mutex");
+        prepare_pin_context(&conn);
+        conn.execute_batch("ANALYZE;
+            DELETE FROM sqlite_stat1 WHERE idx='rust_resolution_unit_summary_glob_imports_target';
+            INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES
+            ('rust_resolution_unit_summary_glob_imports','rust_resolution_unit_summary_glob_imports_target','1000000 1 1 1 1');
+            ANALYZE sqlite_schema;").unwrap();
+        assert_plan(&conn, "adversarial statistics");
+    }
+
+    #[test]
+    #[hardwon("#18412: placement point fallback scanned effective bindings without statistics")]
+    fn rust_placement_point_fallback_seeks_effective_binding() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            let plan = explain_pin(&conn, &pinned("rust_placement_root_exports_and_imports"));
+            assert!(plan.iter().any(|row| row.contains("SEARCH effective USING INDEX rust_resolution_unit_summary_effective_bindings_module_name (summary_id=? AND module_path=? AND name=? AND namespace=?)")), "{state}: {plan:?}");
+        }
+    }
+
+    #[test]
+    fn rust_placement_point_fallback_plans_on_populated_routes() {
+        use rusqlite::{params_from_iter, types::Value};
+
+        let store = AnalyzerStore::open_ephemeral().expect("open store");
+        let conn = store.conn.lock().expect("store mutex");
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+        prepare_pin_context(&conn);
+        conn.execute_batch(r#"
+            PRAGMA foreign_keys=OFF;
+            CREATE TEMP TABLE fixture_members(summary_id INTEGER, member INTEGER, blob INTEGER);
+            INSERT INTO fixture_members
+            WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM s WHERE n<4),
+                           m(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM m WHERE n<63)
+            SELECT s.n,m.n,s.n*1000+m.n+1 FROM s,m;
+            CREATE TEMP TABLE fixture_routes(n INTEGER);
+            INSERT INTO fixture_routes WITH RECURSIVE n(x) AS
+                (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<15) SELECT x FROM n;
+            INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role)
+                SELECT summary_id,member,blob,printf('src/%d.rs',blob),'declared' FROM fixture_members;
+            INSERT INTO resolution_unit_summary_placements
+                SELECT summary_id,CASE member%4 WHEN 0 THEN 'crate::api' ELSE printf('crate::m%d',member%4) END,member,0
+                FROM fixture_members;
+            INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,go_source_version,producer_epoch,publication_witness,list_digest,fingerprint)
+                SELECT blob,blob,0,1,NULL,'test',1,zeroblob(32),zeroblob(32) FROM fixture_members;
+            INSERT INTO surface_ids SELECT blob,7,0,0 FROM fixture_members;
+            INSERT INTO source_rust_module_scopes
+                SELECT blob,0,NULL,NULL,'crate',0,0 FROM fixture_members;
+            INSERT INTO rust_resolution_unit_summary_glob_imports(summary_id,member_ordinal,source_import_id,route_ordinal,module_path,binder_scope,target_unit_key,dependency_ordinal,target_module_path)
+                SELECT summary_id,member,n,0,CASE n WHEN 0 THEN 'crate::api' ELSE printf('crate::m%d',n%3+1) END,0,zeroblob(32),NULL,printf('target%d_%d',member,n)
+                FROM fixture_members,fixture_routes;
+            INSERT INTO rust_resolution_unit_summary_glob_reexport_routes(summary_id,module_path,target_unit_key,target_module_path,visibility)
+                VALUES(1,'crate::api',zeroblob(32),'reexport','public');
+            INSERT INTO rust_resolution_unit_summary_import_routes(summary_id,member_ordinal,import_id,route_ordinal,module_path,binder_scope,namespace,bound_name,target_unit_key,dependency_ordinal,target_module_path,target_name)
+                SELECT summary_id,member,n,0,CASE n WHEN 0 THEN 'crate::api' ELSE printf('crate::m%d',n%3+1) END,0,'type',CASE n WHEN 0 THEN 'Item' ELSE printf('Item%d',n) END,zeroblob(32),NULL,printf('target%d_%d',member,n),'Item'
+                FROM fixture_members,fixture_routes;
+            INSERT INTO rust_resolution_unit_summary_effective_bindings(summary_id,member_ordinal,module_path,binder_scope,name,namespace,visibility_kind,visibility_crate_root,visibility_module_path,target_unit_key,target_identity_id,target_module_path,target_name,route_provenance_ordinal,source_import_id,source_import_ordinal)
+                SELECT summary_id,member_ordinal,module_path,binder_scope,bound_name,namespace,'public',NULL,NULL,target_unit_key,1,target_module_path,target_name,member_ordinal*16+import_id,import_id,0
+                FROM rust_resolution_unit_summary_import_routes;
+            ANALYZE;
+        "#).unwrap();
+        let stat4: i64 = conn.query_row("SELECT count(*) FROM sqlite_stat4 WHERE tbl='rust_resolution_unit_summary_glob_imports'", [], |row| row.get(0)).unwrap();
+        assert!(stat4 > 0, "full ANALYZE must sample populated routes");
+        let glob = pinned("rust_placement_root_globs");
+        let exports = pinned("rust_placement_root_exports_and_imports");
+        let rows = |sql: &str, params: &[Value]| {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let columns = stmt.column_count();
+            stmt.query_map(params_from_iter(params.iter()), |row| {
+                (0..columns)
+                    .map(|i| row.get::<_, Value>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let check = |state: &str| {
+            let plan = explain_pin(&conn, &glob);
+            let placement = plan
+                .iter()
+                .position(|r| {
+                    r.contains("SEARCH p USING PRIMARY KEY (summary_id=? AND container_path=?)")
+                })
+                .expect("placement seek");
+            let route = plan
+                .iter()
+                .position(|r| {
+                    r.contains("SEARCH route USING PRIMARY KEY (summary_id=? AND member_ordinal=?)")
+                })
+                .expect("route seek");
+            eprintln!("{state} globs: {plan:?}");
+            assert!(
+                placement < route && !plan.iter().any(|r| r.contains("glob_imports_target")),
+                "{state}: {plan:?}"
+            );
+            let plan = explain_pin(&conn, &exports);
+            eprintln!("{state} exports: {plan:?}");
+            // Additional equality constraints after the required four-column prefix are allowed.
+            assert!(plan.iter().any(|r| {
+                r.strip_prefix("SEARCH effective USING INDEX rust_resolution_unit_summary_effective_bindings_module_name (summary_id=? AND module_path=? AND name=? AND namespace=?")
+                    .is_some_and(|rest| rest.starts_with(')') || rest.starts_with(" AND "))
+            }), "{state}: {plan:?}");
+            let glob_rows = rows(&glob.sql, &glob.params);
+            assert_eq!(glob_rows.len(), 17, "{state}");
+            let old = glob.sql.replace(
+                "CROSS JOIN rust_resolution_unit_summary_glob_imports route",
+                "JOIN rust_resolution_unit_summary_glob_imports route",
+            );
+            assert_eq!(glob_rows, rows(&old, &glob.params), "{state}");
+            assert_eq!(rows(&exports.sql, &exports.params).len(), 16, "{state}");
+        };
+        check("full ANALYZE with stat4");
+        conn.execute_batch(
+            "DELETE FROM sqlite_stat1; DELETE FROM sqlite_stat4; ANALYZE sqlite_schema;",
+        )
+        .unwrap();
+        check("no statistics");
+        brokk_bifrost_core::cache_gc::refresh_planner_statistics(&conn).expect("shared refresh");
+        check("shared refresh");
     }
 
     #[test]
@@ -9061,7 +11453,7 @@ pub mod tests {
                 );
                 assert!(
                     !plan.iter().any(|row| row.contains("USING PRIMARY KEY")
-                        || row.contains("SCAN rust_resolution_unit_summary_effective_bindings")
+                        || row.starts_with("SCAN ")
                         || row.contains("AUTOMATIC")),
                     "{state} {name}: {plan:?}"
                 );
@@ -9082,7 +11474,7 @@ pub mod tests {
              INSERT INTO resolution_unit_summary_placements(summary_id,container_path,member_ordinal)
              SELECT summary_id,CASE member_ordinal WHEN 1 THEN '' ELSE 'crate::m'||member_ordinal END,
                     member_ordinal FROM resolution_unit_summary_members;
-             INSERT INTO rust_resolution_unit_summary_placement_attributes(
+             INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(
                  summary_id,container_path,member_ordinal,placement,source_kind)
              SELECT summary_id,container_path,member_ordinal,
                     CASE member_ordinal WHEN 1 THEN 'root' ELSE 'mod_declaration' END,'declared'
@@ -9163,15 +11555,29 @@ pub mod tests {
     #[cfg(test)]
     const LEGACY_OWN_TRAIT_ENDPOINT_NAME_SQL: &str =
         "SELECT identity_id, declaration_member_ordinal
-        FROM main.rust_resolution_unit_summary_exports
+        FROM main.rust_resolution_unit_summary_exports_surface
         WHERE summary_id = ?1 AND module_path = ?2 AND namespace = 'type'
           AND name = ?3 AND origin = 'declaration'
         ORDER BY identity_id LIMIT 1";
 
+    #[cfg(test)]
+    fn legacy_own_trait_endpoint_pin() -> super::pinned_plans::PinnedQuery {
+        use rusqlite::types::Value;
+        super::pinned_plans::PinnedQuery {
+            name: "legacy_own_trait_endpoint_name".into(),
+            sql: super::super::rust_unit_summaries::OWN_TRAIT_ENDPOINT_NAME_SQL.into(),
+            params: vec![
+                Value::Integer(1),
+                Value::Text("crate".into()),
+                Value::Text("Census".into()),
+            ],
+        }
+    }
+
     #[test]
     #[hardwon("#15455: own trait endpoint tie-break varied with planner statistics")]
     fn own_trait_endpoint_tie_break_is_identical_across_statistics_states() {
-        let query = pinned("rust_own_trait_endpoint_name");
+        let query = legacy_own_trait_endpoint_pin();
         let mut observed = Vec::new();
 
         for state in PlannerStatisticsState::BOTH {
@@ -9180,17 +11586,17 @@ pub mod tests {
             let _fixture = super::super::sealed_families::Fixture::new(&conn);
             conn.execute_batch(
                 "PRAGMA foreign_keys=OFF;
-                 INSERT INTO rust_resolution_unit_summary_exports(
+                 INSERT INTO rust_resolution_unit_summary_exports_surface(
                      summary_id,module_path,namespace,name,identity_id,visibility,origin,
-                     declaration_member_ordinal,declaration_site)
+                     declaration_member_ordinal,declaration_site_surface_ordinal)
                  VALUES (1,'crate','type','Census',1,'private','declaration',1,2),
                         (1,'crate','type','Census',1,'public','declaration',0,1);
                  WITH RECURSIVE names(n) AS (
                      VALUES (1) UNION ALL SELECT n+1 FROM names WHERE n<64
                  )
-                 INSERT INTO rust_resolution_unit_summary_exports(
+                 INSERT INTO rust_resolution_unit_summary_exports_surface(
                      summary_id,module_path,namespace,name,identity_id,visibility,origin,
-                     declaration_member_ordinal,declaration_site)
+                     declaration_member_ordinal,declaration_site_surface_ordinal)
                  SELECT 1,'crate','type','Other'||n,n+1,'private','declaration',0,n+2
                  FROM names;",
             )
@@ -9200,7 +11606,7 @@ pub mod tests {
                 // The corpus capture has no export-table statistics. Analyze this
                 // fixture's name distribution so both planner statistics states
                 // exercise distinct export-table statistics on the same tie.
-                conn.execute_batch("ANALYZE main.rust_resolution_unit_summary_exports")
+                conn.execute_batch("ANALYZE main.rust_resolution_unit_summary_exports_surface")
                     .unwrap();
             }
 
@@ -9295,6 +11701,7 @@ INSERT INTO resolution_unit_summaries(
     summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,
     derivation_identity,complete,output_digest,publication_state)
 VALUES (1,'rust','rust_crate',zeroblob(32),zeroblob(32),'fixture',zeroblob(32),1,zeroblob(32),'complete');
+INSERT INTO analysis_epochs(lang,epoch,generation) VALUES('rust','fixture',1);
 INSERT INTO blobs(id,blob_oid,lang,generation)
 VALUES (1,printf('%040x',1),'rust',1),(2,printf('%040x',2),'rust',1);
 INSERT INTO workspace_file_versions(
@@ -9305,15 +11712,15 @@ INSERT INTO selected_workspace_revisions VALUES ('w','rust',1,1);
 INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role)
 VALUES (1,0,1,'one.rs','source'),(1,1,2,'two.rs','source');
 INSERT INTO resolution_identities(id,identity_digest) VALUES (1,zeroblob(32));
-INSERT INTO rust_resolution_unit_summary_exports(
+INSERT INTO rust_resolution_unit_summary_exports_surface(
     summary_id,module_path,namespace,name,identity_id,visibility,origin,
-    declaration_member_ordinal,declaration_site)
+    declaration_member_ordinal,declaration_site_surface_ordinal)
 VALUES (1,'crate','type','Census',1,'private','declaration',1,2),
        (1,'crate','type','Census',1,'public','declaration',0,1),
        (1,'crate','type','Unique',1,'private','declaration',1,2);
-INSERT INTO rust_resolution_unit_summary_trait_endpoints(
-    summary_id,member_ordinal,owner_module_path,source_relation_key,endpoint_role,
-    endpoint_state,impl_site,impl_declaration_id,target_unit_key,target_module_path,target_identity_id)
+INSERT INTO rust_resolution_unit_summary_trait_endpoints_surface(
+    summary_id,member_ordinal,owner_module_path,relation_surface_ordinal,endpoint_role,
+    endpoint_state,impl_site_surface_ordinal,impl_declaration_surface_ordinal,target_unit_key,target_module_path,target_identity_id)
 VALUES (1,0,'crate',1,'subject','resolved',1,1,zeroblob(32),'crate',1),
        (1,0,'crate',1,'trait','resolved',1,1,zeroblob(32),'crate',1);
 INSERT INTO resolution_rust_declaration_authorities(
@@ -9322,9 +11729,9 @@ VALUES (1,1,1,1,0,jsonb('[]')),(2,1,2,1,0,jsonb('[]'));
 INSERT INTO source_rust_declaration_properties(
     blob_id,declaration_id,visibility,cfg_condition,declaration_kind)
 VALUES (1,1,'private','[]',0),(2,1,'private','[]',1);
-INSERT INTO source_rust_impl_items(blob_id,declaration_id,context_occurrence_id,
+INSERT INTO source_rust_items(item_kind,blob_id,declaration_id,context_occurrence_id,
                                    trait_type_occurrence_id,target_type_occurrence_id)
-VALUES (1,1,1,1,1),(1,2,2,1,2);
+VALUES ('impl',1,1,1,1,1),('impl',1,2,2,1,2);
 INSERT INTO source_rust_type_segments(
     start_byte,end_byte,provenance,blob_id,type_occurrence_id,ordinal,occurrence_id,name)
 VALUES (0,1,0,1,1,0,1,'Census'),(0,1,0,1,2,0,1,'Census');
@@ -9341,22 +11748,17 @@ INSERT INTO $stage.exports(
     declaration_blob_id,declaration_site,declaration_kind,target_occurrences)
 VALUES (zeroblob(32),1,'crate','type','Census','declaration','private',1,1,'struct',1),
        (zeroblob(32),2,'crate','type','Census','declaration','private',1,1,'struct',1);
-INSERT INTO cr_identity VALUES (zeroblob(32));
-INSERT INTO cr_members VALUES ('crate',1,0,'one.rs','module',NULL,0,200),
-                              ('crate::two',2,0,'two.rs','module',NULL,0,200);
-INSERT INTO cr_binding_owners(owner,crate_key,module_path,blob_id,binder_scope)
-VALUES (1,zeroblob(32),'crate',0,0),(2,zeroblob(32),'crate',0,-1),(3,zeroblob(32),'',0,-1);
-INSERT INTO cr_binding_imports VALUES (1,1,'crate',1,0,'Census','Census','private',NULL,0,0),
-                                      (1,2,'crate',1,1,NULL,NULL,'private',NULL,0,0);
-INSERT INTO cr_binding_targets VALUES
-    (1,'type','Census',zeroblob(32),'crate','Census',1,1,'declaration','private',NULL);
-INSERT INTO cr_source_imports VALUES (1,1,'crate',0,'Census','Census',0,'private',NULL,0,0),
-                                     (1,2,'crate',0,NULL,NULL,1,'public',NULL,0,0);
-INSERT INTO cr_binding_destinations VALUES (1,1,'crate',1,0);
-INSERT INTO cr_binding_nodes VALUES (1,1,'type','Census'),(2,1,'value','Census');
-INSERT INTO cr_binding_unproven VALUES (1),(2);
                 "#,
             )).unwrap();
+            let digest = super::super::surface_relations::surface_list_digest("rust");
+            conn.execute(
+                "INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,go_source_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES(1,1,1,1,NULL,'fixture',1,?1,zeroblob(32)),
+                                                (2,2,1,1,NULL,'fixture',1,?1,zeroblob(32))",
+                [digest],
+            )
+            .unwrap();
+            conn.execute_batch("INSERT INTO surface_ids VALUES(1,0,1,1),(1,2,1,1),(2,0,2,2);")
+                .unwrap();
             super::super::insert_selected_rust_census_fixture(&conn).unwrap();
             state.install(&conn);
 
@@ -9364,29 +11766,15 @@ INSERT INTO cr_binding_unproven VALUES (1),(2);
                 "rust_own_trait_endpoint_name",
                 "rust_foreign_trait_endpoint_name",
                 "rust_staged_declaration_identity",
-                "rust_crate_trait_impl_sources",
                 "rust_copy_absence",
                 "rust_drop_inventory_answer",
-                "rust_binding_seed_paths",
-                "rust_crate_derivation_sql_cr_gaps_9",
             ] {
-                let query = pinned(name);
-                let publications: &[&str] = match name {
-                    "rust_binding_seed_paths" => &[
-                        "SELECT * FROM cr_binding_paths ORDER BY blob_id,import_ordinal,module_path,position,owner",
-                        "SELECT * FROM cr_binding_path_next ORDER BY rowid",
-                        "SELECT * FROM cr_binding_delta_next ORDER BY rowid",
-                        "SELECT * FROM cr_binding_path_dirty ORDER BY blob_id,import_ordinal,module_path,position",
-                        "SELECT * FROM cr_binding_import_dirty ORDER BY blob_id,import_ordinal,module_path",
-                    ],
-                    "rust_crate_derivation_sql_cr_gaps_9" => {
-                        &["SELECT * FROM cr_gaps ORDER BY rowid"]
-                    }
-                    "rust_crate_trait_impl_sources" => {
-                        &["SELECT * FROM cr_impl_sources ORDER BY blob_id,relation_key,module_path"]
-                    }
-                    _ => &[],
+                let query = if name == "rust_own_trait_endpoint_name" {
+                    legacy_own_trait_endpoint_pin()
+                } else {
+                    pinned(name)
                 };
+                let publications: &[&str] = &[];
                 let optimized = observe(&conn, &query.sql, &query.params, publications);
                 let legacy = match name {
                     "rust_own_trait_endpoint_name" => LEGACY_OWN_TRAIT_ENDPOINT_NAME_SQL.to_owned(),
@@ -9397,36 +11785,6 @@ INSERT INTO cr_binding_unproven VALUES (1),(2);
                         .sql
                         .replace(" INDEXED BY rust_summary_stage_exports_endpoint", "")
                         .replace("CROSS JOIN", "JOIN"),
-                    "rust_crate_trait_impl_sources" => {
-                        let (_, insert) = query
-                            .sql
-                            .split_once("\nINSERT INTO cr_impl_sources")
-                            .unwrap();
-                        let placement = insert
-                            .split_once("\nWHERE subject.impl_start_byte")
-                            .unwrap()
-                            .1;
-                        let (selected, _) = insert
-                            .split_once("\nLEFT JOIN resolution_rust_reference_contexts")
-                            .unwrap();
-                        let old = selected
-                            .replace(
-                                "declaration.declaration_id",
-                                r#"(SELECT CASE WHEN count(DISTINCT item.declaration_id) = 1
-                    THEN min(item.declaration_id) END
-        FROM resolution_rust_reference_contexts AS context
-        CROSS JOIN source_rust_type_segments AS segment
-          ON segment.blob_id=context.blob_id AND segment.occurrence_id=context.source_occurrence
-        CROSS JOIN source_rust_impl_items AS item
-          ON item.blob_id=segment.blob_id
-         AND item.target_type_occurrence_id=segment.type_occurrence_id
-        WHERE context.blob_id=subject.blob_id AND context.semantic_key=subject.impl_site)"#,
-                            )
-                            .replace(" AS subject NOT INDEXED", " AS subject");
-                        format!(
-                            "INSERT INTO cr_impl_sources{old}\nWHERE subject.impl_start_byte{placement}"
-                        )
-                    }
                     "rust_copy_absence" => query.sql.replace(
                         "    INDEXED BY resolution_rust_declaration_authorities_source_site\n",
                         "",
@@ -9446,35 +11804,6 @@ INSERT INTO cr_binding_unproven VALUES (1),(2);
                             "JOIN source_declaration_units du",
                         )
                         .replace("CROSS JOIN code_units cu", "JOIN code_units cu"),
-                    "rust_binding_seed_paths" => {
-                        conn.execute_batch(r#"
-DROP TRIGGER temp.cr_binding_new_path;
-CREATE TEMP TRIGGER IF NOT EXISTS cr_binding_new_path AFTER INSERT ON cr_binding_paths BEGIN
- INSERT INTO cr_binding_delta_next
- SELECT target.* FROM cr_binding_imports source
- CROSS JOIN cr_binding_targets target ON target.owner=NEW.owner
- WHERE source.blob_id=NEW.blob_id AND source.import_ordinal=NEW.import_ordinal
- AND source.module_path=NEW.module_path AND source.segments=NEW.position
- AND (source.is_glob=1 OR source.imported_name=target.name) ON CONFLICT(owner,namespace,name,target_crate_key,target_module_path,target_name)
- DO UPDATE SET declaration_blob_id=excluded.declaration_blob_id,declaration_site=excluded.declaration_site,
- origin=excluded.origin,visibility=excluded.visibility,restricted_module_path=excluded.restricted_module_path;
-END;
-                        "#).unwrap();
-                        query.sql.clone()
-                    }
-                    "rust_crate_derivation_sql_cr_gaps_9" => {
-                        let ddl: String = conn.query_row(
-                            "SELECT sql FROM temp.sqlite_schema WHERE name='cr_binding_unproven_imports'",
-                            [], |row| row.get(0),
-                        ).unwrap();
-                        conn.execute_batch(&format!(
-                            "DROP VIEW temp.cr_binding_unproven_imports; {}",
-                            ddl.replace("CREATE VIEW", "CREATE TEMP VIEW")
-                                .replace(" INDEXED BY cr_binding_nodes_owner_name", ""),
-                        ))
-                        .unwrap();
-                        query.sql.clone()
-                    }
                     _ => unreachable!(),
                 };
                 let original = observe(&conn, &legacy, &query.params, publications);
@@ -9533,33 +11862,18 @@ END;
             for (name, access, keys) in [
                 (
                     "rust_own_trait_endpoint_name",
-                    "rust_summary_decl_export_endpoint",
-                    "(summary_id=? AND module_path=? AND namespace=? AND name=?)",
+                    "rust_summary_stage_exports_endpoint",
+                    "(unit_key=? AND module_path=? AND namespace=? AND name=?)",
                 ),
                 (
                     "rust_foreign_trait_endpoint_name",
-                    "rust_summary_decl_export_endpoint",
+                    "rust_summary_decl_export_surface_endpoint",
                     "(summary_id=? AND module_path=? AND namespace=? AND name=?)",
-                ),
-                (
-                    "rust_binding_seed_paths",
-                    "cr_binding_targets_name",
-                    "(owner=? AND name=?)",
                 ),
                 (
                     "rust_staged_declaration_identity",
                     "rust_summary_stage_exports_endpoint",
                     "(unit_key=? AND module_path=? AND namespace=? AND name=?)",
-                ),
-                (
-                    "rust_crate_derivation_sql_cr_gaps_9",
-                    "cr_binding_nodes_owner_name",
-                    "(owner=? AND name=?)",
-                ),
-                (
-                    "rust_crate_trait_impl_sources",
-                    "SEARCH segment USING PRIMARY KEY",
-                    "(blob_id=? AND type_occurrence_id=?)",
                 ),
                 (
                     "rust_drop_inventory_answer",
@@ -9573,6 +11887,33 @@ END;
                 ),
             ] {
                 let plan = plan_rows(&conn, &pinned(name)).unwrap();
+                if matches!(name, "rust_drop_inventory_answer" | "rust_copy_absence") {
+                    for (alias, keys) in [
+                        (
+                            "name",
+                            &["(summary_id=? AND name=?)", "(name=? AND summary_id=?)"][..],
+                        ),
+                        (
+                            "dependency",
+                            &["(summary_id=? AND dependency_ordinal=?)"][..],
+                        ),
+                    ] {
+                        let steps = plan
+                            .iter()
+                            .filter(|step| {
+                                step.starts_with(&format!("SEARCH {alias} "))
+                                    || step.starts_with(&format!("SCAN {alias}"))
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(steps.len(), 1, "{state} {name}: {plan:#?}");
+                        assert!(
+                            steps[0].starts_with(&format!("SEARCH {alias} "))
+                                && keys.iter().any(|keys| steps[0].contains(keys))
+                                && !steps[0].contains("AUTOMATIC"),
+                            "{state} {name}: {plan:#?}"
+                        );
+                    }
+                }
                 assert!(
                     plan.iter().any(|step| step.starts_with("SEARCH ")
                         && step.contains(access)
@@ -9604,93 +11945,7 @@ END;
                         "{state} {name}: {plan:#?}"
                     );
                 }
-                if name == "rust_crate_trait_impl_sources" {
-                    assert!(
-                        plan.iter().any(|step| step.starts_with("SEARCH has_trait ")
-                            && step.contains("USING PRIMARY KEY")
-                            && step.contains("(blob_id=?)")),
-                        "{state} {name}: {plan:#?}"
-                    );
-                    assert!(
-                        !plan.iter().any(|step| step.starts_with("SCAN has_trait")
-                            || (step.starts_with("SEARCH has_trait ")
-                                && step.contains("AUTOMATIC"))),
-                        "{state} {name}: {plan:#?}"
-                    );
-                }
             }
-        }
-    }
-
-    #[test]
-    #[hardwon("#15455: trait endpoint placement visited impl items in trait-free files")]
-    fn rust_trait_endpoint_sources_skip_inherent_only_members() {
-        use rusqlite::StatementStatus;
-
-        for state in PlannerStatisticsState::BOTH {
-            let store = AnalyzerStore::open_ephemeral().unwrap();
-            let conn = store.conn.lock().unwrap();
-            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
-            prepare_pin_context(&conn);
-            conn.execute_batch(
-                "PRAGMA foreign_keys=OFF;
-                 INSERT INTO cr_members
-                 VALUES ('crate::traits',1,0,'traits.rs','module',NULL,0,200),
-                        ('crate::inherent',2,0,'inherent.rs','module',NULL,0,200);
-                 INSERT INTO resolution_trait_implementations
-                 VALUES (1,1,'subject',0,NULL,'Census',1,0,1),
-                        (1,1,'trait',0,NULL,'Marker',1,0,1);
-                 INSERT INTO resolution_rust_reference_contexts(
-                     blob_id,semantic_key,source_site,source_occurrence,module_context,cfg_condition)
-                 VALUES (1,1,1,17,0,jsonb('[]'));
-                 INSERT INTO source_rust_impl_items(
-                     blob_id,declaration_id,context_occurrence_id,
-                     trait_type_occurrence_id,target_type_occurrence_id)
-                 VALUES (1,1,1,1,1), (2,0,0,NULL,0);
-                 INSERT INTO source_rust_type_segments(
-                     start_byte,end_byte,provenance,blob_id,type_occurrence_id,ordinal,
-                     occurrence_id,name)
-                 VALUES (0,1,0,1,1,0,17,'Census'), (0,1,0,2,0,0,0,'Inherent');",
-            ).unwrap();
-            // Keep one inherent row in each source table initially so the
-            // selected blob range ends at the same key boundary in both runs.
-            state.install(&conn);
-
-            let query = pinned("rust_crate_trait_impl_sources");
-            let mut statement = conn.prepare(&query.sql).unwrap();
-            assert_eq!(statement.execute([]).unwrap(), 1);
-            let baseline = statement.reset_status(StatementStatus::VmStep);
-            assert!(baseline > 0);
-            conn.execute_batch(
-                "DELETE FROM cr_impl_sources;
-                 WITH RECURSIVE n(value) AS (
-                     VALUES (1) UNION ALL SELECT value+1 FROM n WHERE value<4095
-                 )
-                 INSERT INTO source_rust_impl_items(
-                     blob_id,declaration_id,context_occurrence_id,target_type_occurrence_id)
-                 SELECT 2,value,value,value FROM n;
-                 INSERT INTO source_rust_type_segments(
-                     start_byte,end_byte,provenance,blob_id,type_occurrence_id,ordinal,
-                     occurrence_id,name)
-                 SELECT 0,1,0,2,target_type_occurrence_id,0,context_occurrence_id,'Inherent'
-                 FROM source_rust_impl_items WHERE blob_id=2 AND target_type_occurrence_id>0;",
-            )
-            .unwrap();
-            assert_eq!(statement.execute([]).unwrap(), 1);
-            assert_eq!(
-                statement.get_status(StatementStatus::VmStep),
-                baseline,
-                "{state}: unrelated inherent items must add no trait census work",
-            );
-            assert_eq!(
-                conn.query_row(
-                    "SELECT impl_declaration_id FROM cr_impl_sources",
-                    [],
-                    |row| row.get::<_, i64>(0)
-                )
-                .unwrap(),
-                1,
-            );
         }
     }
 
@@ -9714,7 +11969,7 @@ END;
                      summary_id,container_path,member_ordinal)
                  SELECT summary_id,'crate::m'||member_ordinal,member_ordinal
                  FROM resolution_unit_summary_members;
-                 INSERT INTO rust_resolution_unit_summary_placement_attributes(
+                 INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(
                      summary_id,container_path,member_ordinal,placement,source_kind)
                  SELECT summary_id,container_path,member_ordinal,'mod_declaration','declared'
                  FROM resolution_unit_summary_placements;
@@ -9800,6 +12055,228 @@ END;
         }
     }
 
+    /// `n` unknown_activation subjects. Each has one discovery row and one exporter row
+    /// carrying two evidence elements, so the inventory mirror holds two elements per
+    /// subject and the decision table two rows per subject.
+    #[cfg(test)]
+    fn populate_inventory_activation_gaps(conn: &Connection, n: i64) {
+        use super::super::rust_unit_summaries::staged;
+
+        conn.execute_batch(&staged::sql(&format!(
+            "PRAGMA foreign_keys=OFF;
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{n})
+             INSERT INTO $stage.discovery_gaps(unit_key,row_ordinal,gap_kind,subject,detail)
+             SELECT zeroblob(32),x,'unknown_activation','crate::s'||x,
+                    json_object('evidence',json_array(json_object('i',x,'k',0))) FROM n;
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{n})
+             INSERT INTO $stage.gaps(unit_key,row_ordinal,gap_kind,subject,detail,inventory_detail)
+             SELECT zeroblob(32),x,'unknown_activation','crate::s'||x,
+                    json_object('evidence',json_array(
+                        json_object('i',x,'k',1),json_object('i',x,'k',2))),NULL FROM n;
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{n})
+             INSERT INTO $stage.binding_inventory_decisions(
+                 unit_key,row_ordinal,gap_id,gap_kind,subject,module_path,equal_ordinal,
+                 source_unit_key,source_module_path,reason,boundary,detail)
+             SELECT zeroblob(32),2*x+k,2*x+k,'unknown_activation','crate::s'||x,'crate',0,
+                    zeroblob(32),'crate','UnknownActivation','workspace_local',
+                    json_object('i',x,'k',k)
+             FROM n,(SELECT 1 AS k UNION ALL SELECT 2);"
+        )))
+        .expect("populate inventory activation gaps");
+    }
+
+    #[test]
+    #[hardwon(
+        "#15549: the exporter probe of inventory_gaps range-scanned the unit's gap PK once per gap"
+    )]
+    fn rust_inventory_decisions_probe_exporter_gaps_by_subject() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+            let _staging = prepare_staged_writer_replay(&conn).expect("Rust writer staging");
+            populate_inventory_activation_gaps(&conn, 64);
+            state.install(&conn);
+            let name = "rust_unit_inventory_mirror";
+            let plan = explain_pin(&conn, &pinned(name));
+            eprintln!("{state} {name}: {plan:#?}");
+            for alias in ["exporter", "discovery", "first"] {
+                let probes = plan
+                    .iter()
+                    .filter(|row| row.contains(&format!("SEARCH {alias} ")))
+                    .collect::<Vec<_>>();
+                assert!(
+                    !probes.is_empty(),
+                    "{state} {name}: no {alias} probe: {plan:#?}"
+                );
+                assert!(
+                    probes.iter().all(|row| row.contains("rust_summary_stage_")
+                        && row.contains("_gaps_subject")
+                        && row.contains("gap_kind=? AND subject=?")),
+                    "{state} {name}: every {alias} probe must seek the (gap_kind, subject) index: {plan:#?}"
+                );
+            }
+            let name = "rust_unit_inventory_mirror_rank";
+            let plan = explain_pin(&conn, &pinned(name));
+            eprintln!("{state} {name}: {plan:#?}");
+            assert!(
+                !plan.iter().any(|row| row.contains("TEMP B-TREE")),
+                "{state} {name}: ranking must read the mirror in key order without a sort: {plan:#?}"
+            );
+            let name = "rust_unit_inventory_decision_ids";
+            let plan = explain_pin(&conn, &pinned(name));
+            eprintln!("{state} {name}: {plan:#?}");
+            assert!(
+                plan.iter()
+                    .any(|row| row.contains("SEARCH m USING PRIMARY KEY")
+                        && row
+                            .contains("unit_key=? AND gap_kind=? AND subject=? AND detail=? AND equal_ordinal=?")),
+                "{state} {name}: each decision must seek its mirror element by text and rank: {plan:#?}"
+            );
+            assert!(
+                !plan.iter().any(|row| row.contains("CORRELATED")),
+                "{state} {name}: no per-pair walk over identical elements: {plan:#?}"
+            );
+            assert!(
+                !plan.iter().any(|row| row.contains("AUTOMATIC")),
+                "{state} {name}: unexpected automatic index: {plan:#?}"
+            );
+
+            let name = "rust_unit_inventory_decisions";
+            let plan = explain_pin(&conn, &pinned(name));
+            eprintln!("{state} {name}: {plan:#?}");
+            assert!(
+                plan.iter()
+                    .any(|row| row
+                        .contains("SEARCH ids USING PRIMARY KEY (unit_key=? AND gap_id=?)")),
+                "{state} {name}: each decision must seek its id by gap id: {plan:#?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#15549: inventory decisions cost grew quadratically in the unit's activation gaps")]
+    fn rust_inventory_decisions_scale_linearly_in_activation_gaps() {
+        use super::super::rust_unit_summaries::staged_inventory_decision_statements;
+        use rusqlite::StatementStatus::{FullscanStep, VmStep};
+
+        for state in PlannerStatisticsState::BOTH {
+            let cost = |n: i64| -> (i64, i64) {
+                let store = AnalyzerStore::open_ephemeral().expect("open store");
+                let conn = store.conn.lock().expect("store mutex");
+                let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+                let _staging = prepare_staged_writer_replay(&conn).expect("Rust writer staging");
+                populate_inventory_activation_gaps(&conn, n);
+                state.install(&conn);
+                let (mut steps, mut scans) = (0, 0);
+                for statement in staged_inventory_decision_statements() {
+                    let mut statement = conn.prepare(&statement).expect("prepare decisions");
+                    let bound = if statement.parameter_count() == 0 {
+                        statement.execute([])
+                    } else {
+                        statement.execute(rusqlite::params![1_i64, vec![0_u8; 32]])
+                    };
+                    bound.expect("run decisions");
+                    steps += i64::from(statement.get_status(VmStep));
+                    scans += i64::from(statement.get_status(FullscanStep));
+                }
+                // Each decision stores the mirror element its detail came from.
+                let (stored, paired): (i64, i64) = conn
+                    .query_row(
+                        "SELECT count(*),
+                                coalesce(sum(mirror_element_ordinal=json_extract(detail,'$.k')-1),0)
+                         FROM main.rust_summary_inventory_decisions",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .expect("count decisions");
+                assert_eq!(
+                    (stored, paired),
+                    (2 * n, 2 * n),
+                    "{state}: stored decisions"
+                );
+                (steps, scans)
+            };
+            let (small_steps, small_scans) = cost(64);
+            let (large_steps, large_scans) = cost(256);
+            eprintln!(
+                "{state}: 64 gaps {small_steps} steps {small_scans} scans; 256 gaps {large_steps} steps {large_scans} scans"
+            );
+            // Four times the gaps costs about four times the steps. A probe that
+            // scans the unit's gap rows once per gap costs sixteen times.
+            assert!(
+                large_steps < small_steps * 6,
+                "{state}: decision cost is not linear in gaps: {small_steps} steps at 64, {large_steps} at 256"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#15549: n identical evidence elements made inventory decision numbering cubic in n")]
+    fn rust_inventory_decisions_scale_linearly_in_identical_evidence() {
+        use super::super::rust_unit_summaries::{staged, staged_inventory_decision_statements};
+        use rusqlite::StatementStatus::VmStep;
+
+        for state in PlannerStatisticsState::BOTH {
+            let steps = |n: i64| -> i64 {
+                let store = AnalyzerStore::open_ephemeral().expect("open store");
+                let conn = store.conn.lock().expect("store mutex");
+                let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+                let _staging = prepare_staged_writer_replay(&conn).expect("Rust writer staging");
+                // One gap whose evidence repeats one element n times, as an ambiguous
+                // glob recorded for n placements does, and n stage decisions with it.
+                conn.execute_batch(&staged::sql(&format!(
+                    "PRAGMA foreign_keys=OFF;
+                     WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{n})
+                     INSERT INTO $stage.gaps(unit_key,row_ordinal,gap_kind,subject,detail,inventory_detail)
+                     SELECT zeroblob(32),1,'open_export_inventory','crate::dup',
+                            json_object('evidence',json_group_array(json_object('i',1))),NULL FROM n;
+                     WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{n})
+                     INSERT INTO $stage.binding_inventory_decisions(
+                         unit_key,row_ordinal,gap_id,gap_kind,subject,module_path,equal_ordinal,
+                         source_unit_key,source_module_path,reason,boundary,detail)
+                     SELECT zeroblob(32),x,x,'open_export_inventory','crate::dup','crate',x-1,
+                            zeroblob(32),'crate','OpenBoundary','workspace_local',
+                            json_object('i',1) FROM n;"
+                )))
+                .expect("populate identical evidence");
+                state.install(&conn);
+                let mut steps = 0;
+                for statement in staged_inventory_decision_statements() {
+                    let mut statement = conn.prepare(&statement).expect("prepare decisions");
+                    let bound = if statement.parameter_count() == 0 {
+                        statement.execute([])
+                    } else {
+                        statement.execute(rusqlite::params![1_i64, vec![0_u8; 32]])
+                    };
+                    bound.expect("run decisions");
+                    steps += i64::from(statement.get_status(VmStep));
+                }
+                // The k-th decision takes the k-th equal element.
+                let (stored, paired): (i64, i64) = conn
+                    .query_row(
+                        "SELECT count(*), coalesce(sum(mirror_element_ordinal=
+                            (SELECT count(*) FROM main.rust_summary_inventory_decisions earlier
+                             WHERE earlier.decision_id<d.decision_id)),0)
+                         FROM main.rust_summary_inventory_decisions d",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .expect("count decisions");
+                assert_eq!((stored, paired), (n, n), "{state}: stored decisions");
+                steps
+            };
+            let (small, large) = (steps(32), steps(128));
+            eprintln!("{state}: 32 identical {small} steps; 128 identical {large} steps");
+            // Four times the elements costs about four times the steps; a quadratic
+            // walk costs sixteen times and a cubic one sixty-four.
+            assert!(
+                large < small * 6,
+                "{state}: decision cost is not linear in identical evidence: {small} steps at 32, {large} at 128"
+            );
+        }
+    }
+
     #[test]
     #[hardwon("#12849: alternatives scanned all topology rows and unit placements per binding")]
     fn rust_binding_authority_alternatives_seek_handles_and_blobs() {
@@ -9810,17 +12287,8 @@ END;
             let _staging = prepare_staged_writer_replay(&conn).expect("Rust writer staging");
             populate_rust_binding_authority_pin(&conn);
             state.install(&conn);
-            let accesses = &[
+            let target_accesses = &[
                 ("alt", "(unit_key=?)"),
-                ("rust_summary_stage_binding_alternatives", "(unit_key=?)"),
-                (
-                    "handles",
-                    "(module_path=? AND rel_path=? AND scope_identity=?)",
-                ),
-                (
-                    "provider_handles",
-                    "(module_path=? AND rel_path=? AND scope_identity=?)",
-                ),
                 (
                     "members",
                     "resolution_unit_summary_members_blob (blob_id=? AND summary_id=?)",
@@ -9839,6 +12307,28 @@ END;
                     "rust_summary_stage_exports_endpoint (unit_key=? AND module_path=? AND namespace=? AND name=?)",
                 ),
             ];
+            let name = "rust_unit_binding_authority_alternative_targets";
+            let plan = explain_pin(&conn, &pinned(name));
+            eprintln!("{state} {name}: {plan:#?}");
+            assert_rust_binding_authority_seeks(state, name, &plan, target_accesses);
+            // The output rows read the resolved targets by their whole key and
+            // never re-resolve a member per row.
+            let accesses = &[
+                ("alt", "(unit_key=?)"),
+                ("rust_summary_stage_binding_alternatives", "(unit_key=?)"),
+                (
+                    "handles",
+                    "(module_path=? AND rel_path=? AND scope_identity=?)",
+                ),
+                (
+                    "provider_handles",
+                    "(module_path=? AND rel_path=? AND scope_identity=?)",
+                ),
+                (
+                    "target",
+                    "PRIMARY KEY (unit_key=? AND declaration_blob_id=? AND target_module_path=? AND is_direct=? AND namespace=? AND target_name=? AND declaration_site=?)",
+                ),
+            ];
             for name in [
                 "rust_unit_binding_authority_alternatives",
                 "rust_unit_binding_authority_alternatives_validation",
@@ -9846,7 +12336,20 @@ END;
                 let plan = explain_pin(&conn, &pinned(name));
                 eprintln!("{state} {name}: {plan:#?}");
                 assert_rust_binding_authority_seeks(state, name, &plan, accesses);
+                for table in ["members", "placed", "placement", "naming", "exports"] {
+                    assert!(
+                        !plan
+                            .iter()
+                            .any(|row| row.split_ascii_whitespace().nth(1) == Some(table)),
+                        "{state} {name}: member resolution must not run per output row ({table}): {plan:#?}"
+                    );
+                }
             }
+            conn.execute(
+                &super::super::rust_unit_summaries::staged_binding_authority_alternative_targets_sql(),
+                rusqlite::params![1, &[0u8; 32]],
+            )
+            .unwrap();
             let sql =
                 super::super::rust_unit_summaries::staged_binding_authority_alternatives_sql();
             let rows = conn
@@ -9877,9 +12380,174 @@ END;
         }
     }
 
+    /// Seven kinds of local target, each repeated by `bulk` alternatives that share
+    /// it, every alternative counted `occurrences` times.
+    #[cfg(test)]
+    fn populate_rust_binding_targets(conn: &Connection, bulk: i64, occurrences: i64) {
+        use super::super::rust_unit_summaries::staged;
+
+        conn.execute_batch(&staged::sql(&format!(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role)
+             VALUES (1,1,1,'src/one.rs','declared'),
+                    (1,5,2,'src/z.rs','declared'), (1,9,2,'src/a.rs','declared'),
+                    (1,11,3,'src/x.rs','declared'), (1,12,3,'src/y.rs','declared'),
+                    (1,13,4,'src/four.rs','declared');
+             INSERT INTO resolution_unit_summary_placements(summary_id,container_path,member_ordinal)
+             VALUES (1,'crate::m1',1), (1,'crate::m2',5), (1,'crate::m2',9),
+                    (1,'crate::x',11), (1,'crate::y',12), (1,'crate::elsewhere',13);
+             INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(
+                 summary_id,container_path,member_ordinal,placement,source_kind)
+             SELECT summary_id,container_path,member_ordinal,'mod_declaration','declared'
+             FROM resolution_unit_summary_placements;
+             INSERT INTO temp.rust_unit_summary_owner_handles(
+                 owner_id,owner_handle,member_ordinal,module_path,rel_path,scope_identity,native_scope)
+             VALUES(1,0,1,'crate','src/one.rs',x'',0);
+             INSERT INTO $stage.exports(
+                 unit_key,row_ordinal,module_path,namespace,name,origin,target_crate_key,
+                 target_module_path,declaration_blob_id,declaration_site)
+             VALUES (zeroblob(32),1,'crate::a','type','T3','reexport',zeroblob(32),'crate::x',3,0),
+                    (zeroblob(32),2,'crate::a','type','T3','reexport',zeroblob(32),'crate::y',3,1);
+             WITH RECURSIVE
+               kind(label,blob,target_module,origin,site,target_name) AS (VALUES
+                 ('direct',1,'crate::m1','declaration',0,'T1'),
+                 ('first_by_path',2,'crate::m2','declaration',0,'T2'),
+                 ('export_x',3,'crate::a','import',0,'T3'),
+                 ('export_y',3,'crate::a','import',1,'T3'),
+                 ('unplaced',4,'crate::m4','declaration',0,'T4'),
+                 ('no_member',5,'crate::m5','declaration',0,'T5'),
+                 ('generated',1,'crate::m1','declaration',NULL,'T1'),
+                 ('no_export',3,'crate::none','import',0,'T3')),
+               n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i+1<{bulk})
+             INSERT INTO $stage.binding_alternatives(
+                 unit_key,row_ordinal,module_path,rel_path,scope_identity,namespace,name,
+                 target_crate_key,target_module_path,target_name,origin,declaration_blob_id,
+                 declaration_site,visibility,provider_crate_key,provider_module_path,
+                 provider_rel_path,provider_scope_identity,target_occurrences)
+             SELECT zeroblob(32),row_number() OVER (),'crate','src/one.rs',x'','type',label||'/'||i,
+                    zeroblob(32),target_module,target_name,origin,blob,site,'public',
+                    zeroblob(32),'crate','',x'',{occurrences}
+             FROM kind CROSS JOIN n;"
+        )))
+        .expect("populate Rust binding target fixture");
+    }
+
+    #[test]
+    #[hardwon("#15549: binding_alternatives re-ran a correlated member subquery per output row")]
+    fn rust_binding_alternatives_resolve_each_target_once() {
+        use super::super::rust_unit_summaries as summaries;
+
+        let bulk = 20;
+        let mut validation_steps = Vec::new();
+        for occurrences in [1_i64, 8] {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+            let _staging = prepare_staged_writer_replay(&conn).expect("Rust writer staging");
+            populate_rust_binding_targets(&conn, bulk, occurrences);
+            let key = [0u8; 32];
+            let mut targets = conn
+                .prepare(&summaries::staged_binding_authority_alternative_targets_sql())
+                .unwrap();
+            let distinct = targets.execute(rusqlite::params![1, key]).unwrap();
+            assert_eq!(distinct, 7, "x{occurrences}: distinct targets");
+            let target_steps = targets.get_status(rusqlite::StatementStatus::VmStep);
+            drop(targets);
+
+            // The values the correlated form produced, per kind of target: the
+            // first member by (rel_path, member_ordinal), and 0 matches where no
+            // member exists.
+            let alternatives_sql = summaries::staged_binding_authority_alternatives_sql();
+            let rows = conn
+                .prepare(&format!(
+                    "SELECT substr(name,1,instr(name,'/')-1), target_form, target_member_ordinal,
+                            target_member_matches, count(*)
+                     FROM ({alternatives_sql}) GROUP BY 1,2,3,4 ORDER BY 1"
+                ))
+                .unwrap()
+                .query_map(rusqlite::params![1, key], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let per_kind = bulk * occurrences;
+            let expected = [
+                ("direct", "local_site", Some(1), Some(1)),
+                ("export_x", "local_site", Some(11), Some(1)),
+                ("export_y", "local_site", Some(12), Some(1)),
+                ("first_by_path", "local_site", Some(9), Some(1)),
+                ("generated", "local_generated", Some(1), Some(1)),
+                ("no_export", "local_site", Some(11), Some(1)),
+                ("no_member", "local_site", None, Some(0)),
+                ("unplaced", "local_site", Some(13), Some(1)),
+            ]
+            .map(|(kind, form, ordinal, matches)| {
+                (kind.to_owned(), form.to_owned(), ordinal, matches, per_kind)
+            });
+            assert_eq!(rows, expected, "x{occurrences}");
+
+            let mut validation = conn
+                .prepare(
+                    &summaries::staged_binding_authority_alternatives_validation_sql(
+                        &alternatives_sql,
+                    ),
+                )
+                .unwrap();
+            let offenders = validation
+                .query_map(rusqlite::params![1, key], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                offenders.len() as i64,
+                per_kind,
+                "x{occurrences}: only the target without a member is rejected: {offenders:?}"
+            );
+            assert!(
+                offenders
+                    .iter()
+                    .all(|row| row.contains("no_member") && row.ends_with(",0]")),
+                "x{occurrences}: {offenders:?}"
+            );
+            let steps = validation.get_status(rusqlite::StatementStatus::VmStep);
+            let sorts = validation.get_status(rusqlite::StatementStatus::Sort);
+            eprintln!(
+                "x{occurrences}: targets={target_steps} validation steps={steps} sorts={sorts}"
+            );
+            // Resolving a member once per output row sorted once per row.
+            assert!(
+                sorts <= 4,
+                "x{occurrences}: validation sorted {sorts} times for {} output rows",
+                8 * per_kind
+            );
+            validation_steps.push((occurrences, steps, target_steps));
+        }
+        // Eight times the output rows over the same seven distinct targets: resolution
+        // cost is unchanged and the rest grows by the rows alone.
+        let ((_, steps_1, targets_1), (_, steps_8, targets_8)) =
+            (validation_steps[0], validation_steps[1]);
+        assert_eq!(
+            targets_1, targets_8,
+            "resolution cost depends on distinct targets only"
+        );
+        let added_rows = (7 * 8 * bulk) as i32;
+        assert!(
+            (steps_8 - steps_1) / added_rows <= 200,
+            "each added output row cost {} VM steps: {validation_steps:?}",
+            (steps_8 - steps_1) / added_rows
+        );
+    }
+
     #[test]
     #[hardwon("a58713c2fe9f: the provenance planner pin covered only the oracle's topology SQL")]
-    fn rust_binding_provenance_read_seeks_routes_members_and_targets() {
+    fn rust_binding_provenance_read_seeks_routes_and_targets() {
         use super::super::rust_unit_summaries::staged;
 
         for state in PlannerStatisticsState::BOTH {
@@ -9904,7 +12572,7 @@ END;
                      summary_id,container_path,member_ordinal)
                  SELECT summary_id,'crate::m'||member_ordinal,member_ordinal
                  FROM resolution_unit_summary_members;
-                 INSERT INTO rust_resolution_unit_summary_placement_attributes(
+                 INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(
                      summary_id,container_path,member_ordinal,placement,source_kind)
                  SELECT summary_id,container_path,member_ordinal,'mod_declaration','declared'
                  FROM resolution_unit_summary_placements;
@@ -9932,38 +12600,76 @@ END;
                         member_ordinal,'crate::m'||member_ordinal,blob_id,0,'type','Item',
                         member_ordinal%3,zeroblob(32),'crate::dep',blob_id,0,'Item',
                         zeroblob(32),'crate::dep','Item'
-                 FROM resolution_unit_summary_members;",
+                 FROM resolution_unit_summary_members;
+                 INSERT INTO $stage.sources(unit_key,row_ordinal,module_path,blob_id,scope_ordinal,rel_path,placement,parent_path)
+                 SELECT CASE summary_id WHEN 1 THEN zeroblob(32)
+                            ELSE CAST(printf('%032d',summary_id) AS BLOB) END,
+                        member_ordinal,'crate::m'||member_ordinal,blob_id,0,rel_path,'mod_declaration','crate'
+                 FROM resolution_unit_summary_members;
+                 INSERT INTO $stage.globs(unit_key,row_ordinal,module_path,blob_id,import_ordinal,binder_scope,target_crate_key,target_module_path)
+                 SELECT unit_key,row_ordinal,module_path,blob_id,row_ordinal%3,0,zeroblob(32),'crate::dep'
+                 FROM $stage.sources;
+                 INSERT INTO source_rust_module_scopes(blob_id,ordinal,module_name,imports_macros,resolution_scope)
+                 SELECT blob_id,0,'',0,0 FROM resolution_unit_summary_members;
+                 INSERT INTO source_rust_declaration_properties(blob_id,declaration_id,visibility,cfg_condition)
+                 SELECT blob_id,0,'public','always' FROM resolution_unit_summary_members;
+                 INSERT INTO source_rust_module_declarations(blob_id,declaration_id,module_name,macro_use,test_gated)
+                 SELECT blob_id,0,'m'||member_ordinal,0,0 FROM resolution_unit_summary_members;",
             ))
             .unwrap_or_else(|error| panic!("{state}: populate provenance fixture: {error}"));
             state.install(&conn);
             let name = "rust_unit_summary_binding_provenance_read";
             let plan = explain_pin(&conn, &pinned(name));
             eprintln!("{state} {name}: {plan:#?}");
-            // SQLite flattens both views. "target" backs targets, and "a"
-            // supplies the placement's module/member key to the remaining joins.
             assert_rust_binding_authority_seeks(
                 state,
                 name,
                 &plan,
                 &[
                     ("routes", "(unit_key=?)"),
-                    (
-                        "members",
-                        "resolution_unit_summary_members_blob (blob_id=? AND summary_id=?)",
-                    ),
                     ("target", "(blob_id=? AND ordinal=?)"),
-                    ("a", "(summary_id=? AND module_path=? AND member_ordinal=?)"),
-                    (
-                        "p",
-                        "(summary_id=? AND container_path=? AND member_ordinal=?)",
-                    ),
-                    ("c", "(summary_id=? AND container_path=?)"),
-                    (
-                        "unplaced",
-                        "(summary_id=? AND container_path=? AND member_ordinal=?)",
-                    ),
                 ],
             );
+            for (name, accesses) in [
+                (
+                    "rust_unit_summary_closure_modules",
+                    &[
+                        ("declaration", "(blob_id=?)"),
+                        ("property", "(blob_id=? AND declaration_id=?)"),
+                    ][..],
+                ),
+                (
+                    "rust_unit_summary_glob_inputs",
+                    &[
+                        ("globs", "(unit_key=?)"),
+                        ("target", "(blob_id=?)"),
+                        ("route_target", "(blob_id=? AND ordinal=?)"),
+                        ("scope", "(blob_id=? AND ordinal=?)"),
+                    ][..],
+                ),
+            ] {
+                let plan = explain_pin(&conn, &pinned(name));
+                eprintln!("{state} {name}: {plan:#?}");
+                assert_rust_binding_authority_seeks(state, name, &plan, accesses);
+                // SQLite scans the materialized candidates for this unit, but
+                // every persistent/staging input is sought by its unit or blob
+                // key. No unbounded source table scan or automatic index is OK.
+                for seek in [
+                    "SEARCH source USING PRIMARY KEY (unit_key=?)",
+                    "SEARCH rust_summary_staging.rust_summary_stage_container_sources USING PRIMARY KEY (unit_key=?)",
+                ] {
+                    assert!(
+                        plan.iter().any(|row| row.contains(seek)),
+                        "{state} {name}: missing {seek}: {plan:#?}"
+                    );
+                }
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|row| row.starts_with("SCAN rust_summary_staging.")),
+                    "{state} {name}: unbounded staged table scan: {plan:#?}"
+                );
+            }
         }
     }
 
@@ -9988,7 +12694,7 @@ END;
                     "WITH RECURSIVE names(n) AS (
                        VALUES(1) UNION ALL SELECT n+1 FROM names WHERE n<128
                      )
-                     INSERT INTO rust_resolution_unit_summary_exports(
+                     INSERT INTO rust_resolution_unit_summary_exports_surface(
                        summary_id,module_path,namespace,name,identity_id,visibility,origin,
                        target_unit_key,alias_identity_id,target_module_path,target_name)
                      SELECT ?1,'crate::api','type','alias_'||n,1,'public','reexport',
@@ -10000,7 +12706,7 @@ END;
                     "WITH RECURSIVE names(n) AS (
                        VALUES(1) UNION ALL SELECT n+1 FROM names WHERE n<128
                      )
-                     INSERT INTO rust_resolution_unit_summary_exports(
+                     INSERT INTO rust_resolution_unit_summary_exports_surface(
                        summary_id,module_path,namespace,name,identity_id,visibility,origin,
                        declaration_kind)
                      SELECT ?1,'crate::api','type','local_'||n,1,'public','declaration','struct'
@@ -10062,135 +12768,6 @@ END;
                 )),
                 "{state}: alias rows must seek target coordinates in the selected summary: {plan:?}"
             );
-        }
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn rust_named_reexport_targets_seek_populated_binders_in_both_statistics_states() {
-        use rusqlite::{params, params_from_iter};
-
-        for state in PlannerStatisticsState::BOTH {
-            let store = AnalyzerStore::open_ephemeral().expect("open store");
-            let conn = store.conn.lock().expect("store mutex");
-            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
-            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
-            let pin = pinned("rust_crate_named_reexport_targets");
-            conn.execute_batch(
-                "INSERT INTO rust_crate_topologies VALUES(
-                   1,zeroblob(32),zeroblob(32),'test','lib','sample','2021','std',
-                   jsonb('[\"test\"]'),1,zeroblob(32),'complete',0,1,'global','');
-                 INSERT INTO rust_crate_containers VALUES(1,'crate','module','root');",
-            )
-            .unwrap();
-            for blob_id in 1..=16 {
-                conn.execute(
-                    "INSERT INTO rust_crate_container_sources
-                     VALUES(1,'crate',?1,0,?2,'declared',NULL,NULL)",
-                    params![blob_id, format!("src/lib_{blob_id}.rs")],
-                )
-                .unwrap();
-                conn.execute(
-                    "INSERT INTO source_rust_module_scopes
-                     (blob_id,ordinal,parent_ordinal,declaration_id,module_name,imports_macros,resolution_scope)
-                     VALUES(?1,0,NULL,NULL,'crate',0,0)",
-                    [blob_id],
-                )
-                .unwrap();
-                conn.execute(
-                    "INSERT INTO source_rust_import_contexts
-                     (declaration_start_byte,declaration_end_byte,blob_id,declaration_occurrence_id,
-                      owner_module,owner_scope_occurrence_id,visibility,cfg_condition,native_scope,
-                      owner_scope_start_byte,owner_scope_end_byte)
-                     VALUES(0,0,?1,0,'crate',0,'public','always',0,0,0)",
-                    [blob_id],
-                )
-                .unwrap();
-                conn.execute(
-                    "INSERT INTO source_imports
-                     (blob_id,import_id,statement,is_wildcard,is_global,identifier,path_kind,
-                      declaration_occurrence_id,declaration_start_byte,declaration_end_byte)
-                     VALUES(?1,0,'use crate::dep::Target;',0,0,'Target','namespace',0,0,0)",
-                    [blob_id],
-                )
-                .unwrap();
-                for ordinal in 0..64 {
-                    let bound_name = if blob_id == 1 && ordinal == 0 {
-                        "selected".to_owned()
-                    } else {
-                        format!("decoy_{blob_id}_{ordinal}")
-                    };
-                    conn.execute(
-                        "INSERT INTO rust_import_targets
-                         (blob_id,lang,ordinal,source_import_id,source_context_occurrence_id,
-                          module_path,bound_name,imported_name,is_glob,visibility,cfg_condition,
-                          is_extern_crate,is_macro_use,leading_absolute)
-                         VALUES(?1,'rust',?2,0,0,'crate',?3,NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
-                        params![blob_id, ordinal, bound_name],
-                    )
-                    .unwrap();
-                    conn.execute(
-                        "INSERT INTO rust_crate_imports
-                         VALUES(1,'crate','type',?1,?2,?3,0,zeroblob(32),'crate::dep','Target')",
-                        params![bound_name, blob_id, ordinal],
-                    )
-                    .unwrap();
-                }
-            }
-
-            state.install(&conn);
-            let plan = explain_pin(&conn, &pin);
-            for expected in [
-                "SEARCH target USING PRIMARY KEY (blob_id=? AND ordinal=?)",
-                "SEARCH member USING PRIMARY KEY (topology_id=? AND container_path=? AND blob_id=?)",
-                "SEARCH scope USING PRIMARY KEY (blob_id=? AND ordinal=?)",
-            ] {
-                assert!(
-                    plan.iter().any(|row| row.contains(expected)),
-                    "{state} {expected}: {plan:?}"
-                );
-            }
-            assert!(
-                plan.iter().all(|row| {
-                    ![
-                        "SCAN imports",
-                        "SCAN target",
-                        "SCAN source",
-                        "SCAN context",
-                        "SCAN member",
-                        "SCAN scope",
-                        "AUTOMATIC",
-                    ]
-                    .iter()
-                    .any(|forbidden| row.contains(forbidden))
-                }),
-                "{state} named reexport target lookup must seek populated source rows: {plan:?}"
-            );
-            // Both the primary key and binder index bound work to this
-            // topology/module frame; their remaining columns differ.
-            assert!(
-                plan.iter().any(|row| {
-                    row.starts_with("SEARCH imports USING")
-                        && row.contains("(topology_id=? AND module_path=?")
-                }),
-                "{state}: imports must seek the selected topology and module: {plan:?}"
-            );
-            let targets = conn
-                .prepare(&pin.sql)
-                .unwrap()
-                .query_map(params_from_iter(&pin.params), |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap();
-            assert_eq!(targets.len(), 1, "{state}: selected binder only");
-            assert_eq!(targets[0].1, "crate::dep");
-            assert_eq!(targets[0].2, "Target");
         }
     }
 
@@ -10382,6 +12959,255 @@ END;
     }
 
     #[cfg(test)]
+    #[test]
+    #[hardwon("#16491: Go alias projection scanned workspace rows for every typed request")]
+    fn go_alias_member_declarations_drive_from_requested_heads() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            for arity in [1, 256] {
+                let mut query = pinned("go_alias_member_declarations");
+                query.params[0] = rusqlite::types::Value::Text(
+                    serde_json::to_string(&(0..arity).map(|key| [0, key]).collect::<Vec<_>>())
+                        .unwrap(),
+                );
+                let plan = explain_pin(&conn, &query);
+                for alias in [
+                    "seed_mount",
+                    "child",
+                    "wrapper",
+                    "element",
+                    "sibling",
+                    "alias_type",
+                ] {
+                    assert!(
+                        plan.iter()
+                            .any(|row| row.starts_with(&format!("SEARCH {alias} "))),
+                        "{state:?} arity={arity}: {alias} must use its keys: {plan:?}"
+                    );
+                }
+                for member in ["member", "alias_member"] {
+                    let seek = format!(
+                        "SEARCH {member} USING INDEX resolution_package_members_definition (blob_id=? AND definition_key=?)"
+                    );
+                    assert!(
+                        plan.iter().any(|row| row.contains(&seek)),
+                        "{state:?} arity={arity}: {member} must seek the requested definition: {plan:?}"
+                    );
+                }
+                assert!(
+                    plan.iter().any(|row| row.starts_with("SCAN head")),
+                    "{state:?} arity={arity}: projection must consume requested heads: {plan:?}"
+                );
+                for alias in [
+                    "seed_mount",
+                    "child",
+                    "wrapper",
+                    "element",
+                    "sibling",
+                    "alias_type",
+                    "alias_member",
+                    "alias",
+                    "literal",
+                ] {
+                    assert!(
+                        !plan
+                            .iter()
+                            .any(|row| row.starts_with(&format!("SCAN {alias} "))),
+                        "{state:?} arity={arity}: unexpected {alias} scan: {plan:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #16579: the typed alias projection must not rescan the workspace alias
+    /// or package-member tables, and its transfer edge must use the
+    /// `(blob_id, target_slot)` index rather than the primary-key blob prefix.
+    /// The `literal_type` join stays unpinned so SQLite can reach the transfer
+    /// through `alias_type.slot` in both planner-statistics states; pinning it
+    /// makes the statistics-free plan fall back to the blob prefix and re-walk
+    /// every transfer of the alias blob.
+    #[cfg(test)]
+    #[test]
+    #[hardwon(
+        "#16579: the Go alias member-pairs plan scanned every alias and type transfer instead of using resolution_type_transfers_target"
+    )]
+    fn go_alias_member_declarations_index_the_transfer_edge() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            for arity in [1, 256] {
+                let mut query = pinned("go_alias_member_declarations");
+                query.params[0] = rusqlite::types::Value::Text(
+                    serde_json::to_string(&(0..arity).map(|key| [0, key]).collect::<Vec<_>>())
+                        .unwrap(),
+                );
+                let plan = explain_pin(&conn, &query);
+                for alias in ["alias", "alias_member", "member"] {
+                    assert!(
+                        !plan
+                            .iter()
+                            .any(|row| row.starts_with(&format!("SCAN {alias} "))),
+                        "{state:?} arity={arity}: unexpected {alias} scan: {plan:?}"
+                    );
+                }
+                let transfer = plan
+                    .iter()
+                    .position(|row| row.starts_with("SEARCH transfer "))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{state:?} arity={arity}: the transfer edge must be sought, not \
+                             scanned per alias: {plan:?}"
+                        )
+                    });
+                assert!(
+                    plan[transfer].contains("resolution_type_transfers_target"),
+                    "{state:?} arity={arity}: the transfer edge must use \
+                     resolution_type_transfers_target: {plan:?}"
+                );
+                assert!(
+                    plan[transfer].contains("target_slot=?"),
+                    "{state:?} arity={arity}: the transfer seek must constrain target_slot: {plan:?}"
+                );
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|row| row.starts_with("SEARCH transfer USING PRIMARY KEY")),
+                    "{state:?} arity={arity}: the transfer edge must not fall back to the \
+                     primary-key blob prefix: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[hardwon("#16491: hierarchy alias readers scanned all file members per alias head")]
+    fn go_hierarchy_alias_pairs_seek_spelling_and_member_lookup() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            for name in [
+                "go_unprojected_interface_method",
+                "go_method_interface_owners",
+                "go_interface_owner_for_method",
+                "go_hierarchy_method_identity",
+            ] {
+                let plan = explain_pin(&conn, &pinned(name));
+                for required in [
+                    "SEARCH alias_identity USING COVERING INDEX resolution_identities_spelling (spelling=?)",
+                    "SEARCH alias_lookup USING COVERING INDEX resolution_semantic_catalog_shared_identity (shared_identity=? AND blob_id=?)",
+                    "SEARCH alias_member USING INDEX resolution_package_members_lookup (blob_id=? AND lookup_key=?)",
+                ] {
+                    assert!(
+                        plan.iter().any(|row| row.contains(required)),
+                        "{state:?} {name}: expected {required}: {plan:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn relocated_language_read_plans_use_populated_keys() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.conn.execute_fixture(|conn| {
+            prepare_pin_context(conn);
+            let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(crate::analyzer::Language::Rust);
+            conn.execute_batch("PRAGMA foreign_keys=OFF;
+                INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(1,'1111111111111111111111111111111111111111','rust',0),(2,'2222222222222222222222222222222222222222','python',0);").unwrap();
+            conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,source_facts_version) VALUES(1,'rust',0,'',0,0,0,0,0,0,0,0,1,?1)", [identity.facts_version]).unwrap();
+            conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,structural_format_identity,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(1,?1,?2,0,0,0,0,0,0,0,1,0,'building')", rusqlite::params![identity.facts_version, identity.witness.as_ref().map(|w| w.as_slice())]).unwrap();
+            conn.execute_batch("INSERT INTO source_rust_manifests VALUES(1,1,0,0,0,0,2,3,0,1,1,1,1,0,0,1);
+                INSERT INTO source_rust_item_contexts VALUES(1,0,0,NULL,NULL,0,0,0,0,NULL);
+                INSERT INTO source_rust_module_scopes VALUES(1,0,NULL,NULL,'',1,NULL);
+                INSERT INTO source_rust_module_inventory VALUES(1,0,0,NULL,'');
+                INSERT INTO source_rust_inner_attributes VALUES(1,0,'cfg','[]');
+                UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=1;
+                INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state) VALUES(1,'python','python_environment',zeroblob(32),zeroblob(32),'plan',zeroblob(32),1,'building');
+                UPDATE resolution_unit_summaries SET output_digest=zeroblob(32),publication_state='complete' WHERE summary_id=1;
+                INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,0,2,'main.py','source');
+                INSERT INTO temp.selected_resolution_mounts(mount_ordinal,blob_id,storage_language,persisted_relative_path) VALUES(0,2,'python','main.py');
+                INSERT INTO python_member_sites(blob_id,site,scope,start_byte,end_byte) VALUES(2,0,0,0,4);
+                INSERT INTO python_member_operations(id,blob_id,site,name_site,form,effect,name_kind) VALUES(1,2,0,0,0,0,1);
+                INSERT INTO python_member_operation_names VALUES(1,0,'prefix');
+            ").unwrap();
+            let digest = vec![1u8;32];
+            let workspace = "a".repeat(64);
+            conn.execute("INSERT INTO go_context_selections VALUES(1,?1,'go',1,?2,'','',?2,?2)",rusqlite::params![workspace,digest]).unwrap();
+            conn.execute("INSERT INTO go_context_publications(selection_id,workspace_id,lang,generation,valid_from,input_digest,publication_digest,complete,gaps) VALUES(1,?1,'go',1,1,?2,?2,1,jsonb('[]'))",rusqlite::params![workspace,digest]).unwrap();
+            conn.execute("INSERT INTO temp.selected_rust_unit_closure VALUES(?1,?1,1,?2,1)",rusqlite::params![digest,workspace]).unwrap();
+            for state in PlannerStatisticsState::BOTH {
+                state.install(conn);
+                for name in ["python_unknown_name_reads", "rust_route_fact_published", "rust_route_inner_attributes", "selected_rust_unit_closure", "go_base_profile_digest", "go_native_prior_heads"] {
+                    let query = pinned(name);
+                    let plan = explain_pin(conn, &query);
+                    assert!(plan.iter().any(|step| step.starts_with("SEARCH")), "{state} {name}: {plan:?}");
+                    assert!(!plan.iter().any(|step| step.contains("AUTOMATIC") || (step.starts_with("SCAN ") && !step.starts_with("SCAN CONSTANT ROW"))), "{state} {name}: {plan:?}");
+                    if name == "rust_route_fact_published" {
+                        assert!(plan.iter().any(|step| step.starts_with("SEARCH format EXISTS USING PRIMARY KEY")), "{state} {name}: format witness must use a primary-key seek: {plan:?}");
+                    }
+                    let mut statement = conn.prepare(&query.sql).unwrap();
+                    let mut rows = statement.query(rusqlite::params_from_iter(&query.params)).unwrap();
+                    let row = rows.next().unwrap().unwrap();
+                    match name {
+                        "rust_route_fact_published" => assert!(row.get::<_,bool>(0).unwrap(), "{state}: publication witness"),
+                        "python_unknown_name_reads" => assert_eq!(row.get::<_,String>(0).unwrap(), "main.py", "{state}"),
+                        "rust_route_inner_attributes" => assert_eq!(row.get::<_,String>(0).unwrap(), "cfg", "{state}"),
+                        _ => assert_eq!(row.get::<_,Vec<u8>>(0).unwrap(), digest, "{state} {name}"),
+                    }
+                    assert!(rows.next().unwrap().is_none(), "{state} {name}: exactly one selected row");
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[hardwon("#15927: source arena reads lacked production query plan pins")]
+    fn source_arena_reads_seek_primary_keys() {
+        let store = AnalyzerStore::open_ephemeral().expect("open planner store");
+        let conn = store.conn.lock().expect("store mutex");
+        prepare_pin_context(&conn);
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            for (name, table) in [
+                ("js_ts_source_arena", "source_js_ts_arenas"),
+                ("php_source_arena", "source_php_arenas"),
+                ("python_source_arena", "source_python_arenas"),
+                ("ruby_source_arena", "source_ruby_arenas"),
+                ("java_source_arena", "source_java_arenas"),
+                ("scala_source_arena", "source_scala_arenas"),
+            ] {
+                let query = pinned(name);
+                let plan = explain_pin(&conn, &query);
+                assert!(
+                    plan.iter()
+                        .any(|step| step.contains(&format!("SEARCH {table} "))
+                            && step.contains("PRIMARY KEY")),
+                    "{state} {name} must seek the arena primary key: {plan:?}"
+                );
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|step| step.starts_with(&format!("SCAN {table}"))
+                            || step.contains("AUTOMATIC")
+                            || step.contains("TEMP B-TREE")),
+                    "{state} {name} must not scan the arena or create temporary indexes: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
     /// Every registered pinned query prepares and plans in both statistics
     /// states.
     ///
@@ -10410,6 +13236,32 @@ END;
             }
             for query in pinned_queries() {
                 let plan = explain_pin(&conn, &query);
+                if query.name == "rust_inactive_paths" {
+                    assert!(
+                        plan.iter().any(|line| line.contains("SEARCH input USING")
+                            && line.contains("resolution_unit_summary_input_files_path")
+                            && line.contains("rel_path=?")),
+                        "{state:?}: candidate paths must seek the input path index: {plan:?}"
+                    );
+                    assert!(
+                        plan.iter().any(|line| line.contains("SEARCH gap USING")
+                            && line.contains("summary_id=?")),
+                        "{state:?}: gaps must seek touched summaries: {plan:?}"
+                    );
+                    assert!(
+                        !plan.iter().any(|line| line.contains("SCAN gap")),
+                        "{state:?}: no workspace-wide gap scans: {plan:?}"
+                    );
+                }
+
+                if query.name.starts_with("rust_root_source_") {
+                    assert!(
+                        plan.iter()
+                            .all(|step| !step.starts_with("SCAN ") && !step.contains("AUTOMATIC")),
+                        "{state} {} must seek per-blob source inputs: {plan:?}",
+                        query.name
+                    );
+                }
                 if query.name == "rust_barrier_direct_dependents"
                     || query.name == "rust_barrier_prepared_dependents"
                     || query.name.starts_with("rust_barrier_consumed_readers_")
@@ -10460,30 +13312,15 @@ END;
                         "{state} unit-summary candidate lookup must use a keyed search: {plan:?}"
                     );
                 }
-                if matches!(
-                    query.name.as_str(),
-                    "rust_seed_import_targets" | "rust_seed_import_segments"
-                ) {
-                    // Per-blob statements: seek by blob, never materialize the segment
-                    // view and never scan the import rows of the whole store.
-                    assert!(
-                        plan.iter().all(|step| {
-                            !step.contains("MATERIALIZE")
-                                && !(step.starts_with("SCAN")
-                                    && (step.contains("rust_import_targets")
-                                        || step.contains("source_imports")
-                                        || step.contains("source_import_segments")))
-                        }),
-                        "{state} seed import scan must seek by blob, not materialize or scan: {plan:?}"
-                    );
-                }
                 if query.name == "rust_historical_summaries_covered" {
-                    // Historical recovery reads the revision's selected crates by
-                    // key and probes each publication by key; it scans no table.
+                    // Historical recovery certifies the revision's roster from
+                    // exact receipt and binding seeks, then probes admitted
+                    // summaries by unit; it scans no table.
                     assert!(
-                        plan.iter().any(|step| step
-                            .starts_with("SEARCH crates USING PRIMARY KEY (workspace_id=? AND lang=? AND generation=?")),
-                        "{state} historical coverage must seek the selected crates: {plan:?}"
+                        plan.iter()
+                            .any(|step| step.contains("rust_unit_manifest_bindings")
+                                && (step.starts_with("SEARCH") || step.contains("USING INDEX"))),
+                        "{state} historical coverage must seek the bindings: {plan:?}"
                     );
                     assert!(
                         plan.iter()
@@ -10503,6 +13340,20 @@ END;
                     assert!(
                         plan.iter().all(|step| !step.starts_with("SCAN consumed")),
                         "{state} consumed-unit validation must not scan recorded units: {plan:?}"
+                    );
+                    // An absence read is a writer marker only when it matches a
+                    // workspace dependency row (#20076): one point seek on the
+                    // UNIQUE(summary_id, dependency_unit_key) key per read.
+                    assert!(
+                        plan.iter()
+                            .any(|step| step.starts_with("SEARCH marker USING")
+                                && step.contains("(summary_id=? AND dependency_unit_key=?)")),
+                        "{state} the absence marker probe must seek the dependency key: {plan:?}"
+                    );
+                    assert!(
+                        plan.iter().all(|step| !step.starts_with("SCAN marker")
+                            && !(step.contains(" marker ") && step.contains("AUTOMATIC"))),
+                        "{state} the absence marker probe must not scan or build an index: {plan:?}"
                     );
                 }
                 if query.name == "unit_summary_other_candidates" {
@@ -10556,6 +13407,72 @@ END;
                                 && !step.starts_with("SCAN selected_unit_member_paths")
                         }),
                         "{state} {} must use bounded keyed translation seeks: {plan:?}",
+                        query.name
+                    );
+                }
+                if matches!(
+                    query.name.as_str(),
+                    "rust_inventory_unresolved" | "rust_direct_importers_for_member"
+                ) {
+                    for seek in [
+                        "idx_workspace_file_versions_blob_root",
+                        "selected_rust_unit_summaries_workspace (workspace_id=? AND generation=?)",
+                        "resolution_unit_summary_members_path (rel_path=? AND summary_id=?)",
+                    ] {
+                        assert!(
+                            plan.iter()
+                                .any(|step| step.starts_with("SEARCH ") && step.contains(seek)),
+                            "{state} {} must seek {seek}: {plan:?}",
+                            query.name
+                        );
+                    }
+                    assert!(
+                        plan.iter().all(|step| !step.contains("AUTOMATIC")
+                            && (!step.starts_with("SCAN ")
+                                || (query.name == "rust_direct_importers_for_member"
+                                    && (step == "SCAN names"
+                                        || step == "SCAN segment"
+                                        || step.starts_with("SCAN name VIRTUAL TABLE"))))),
+                        "{state} {} must seek from demand keys: {plan:?}",
+                        query.name
+                    );
+                }
+                if query.name == "rust_point_unresolved_trait_impl_files" {
+                    for index in [
+                        "rust_resolution_unit_summary_trait_endpoints_surface_unresolved",
+                        "resolution_rust_structural_trait_impls_spelling",
+                        "idx_workspace_file_versions_snapshot_kind",
+                        "idx_workspace_file_versions_blob_root",
+                        "selected_rust_unit_summaries_workspace (workspace_id=? AND generation=?)",
+                        "resolution_unit_summary_members_path (rel_path=? AND summary_id=?)",
+                    ] {
+                        assert!(
+                            plan.iter()
+                                .any(|step| step.starts_with("SEARCH ") && step.contains(index)),
+                            "{state}: Rust impl inventory must seek {index}: {plan:?}"
+                        );
+                    }
+                    assert!(
+                        plan.iter()
+                            .all(|step| !step.starts_with("SCAN ") && !step.contains("AUTOMATIC")),
+                        "{state}: Rust impl inventory must use keyed seeks: {plan:?}"
+                    );
+                }
+                if matches!(
+                    query.name.as_str(),
+                    "rust_published_export"
+                        | "rust_reverse_exports"
+                        | "rust_copy_absence"
+                        | "rust_copy_absence_question"
+                        | "rust_drop_inventory_answer"
+                        | "rust_drop_inventory_question"
+                        | "rust_receiver_impl_targets"
+                        | "rust_deferred_receiver_census"
+                        | "rust_deferred_inherent_subjects"
+                ) {
+                    assert!(
+                        plan.iter().all(|step| !step.contains("AUTOMATIC")),
+                        "{state} {} must use explicit indexes: {plan:?}",
                         query.name
                     );
                 }
@@ -10734,28 +13651,6 @@ END;
                         "{state} Cargo-route lookup must not scan unbounded base rows or create indexes: {plan:?}"
                     );
                 }
-                if query.name == "rust_unit_summary_development_capability" {
-                    assert!(
-                        plan.iter().any(|detail| {
-                            detail.contains("SEARCH topologies USING INTEGER PRIMARY KEY")
-                        }),
-                        "{state} Rust target capability lookup must seek its topology: {plan:?}"
-                    );
-                    assert!(
-                        plan.iter()
-                            .any(|detail| { detail.contains("rust_crate_versions_topology") }),
-                        "{state} Rust target capability lookup must seek the topology version: {plan:?}"
-                    );
-                    assert!(
-                        plan.iter().all(|detail| {
-                            !detail.contains("SCAN topologies")
-                                && !detail.contains("SCAN versions")
-                                && !detail.contains("AUTOMATIC")
-                                && !detail.contains("TEMP B-TREE")
-                        }),
-                        "{state} Rust target capability lookup must stay indexed: {plan:?}"
-                    );
-                }
                 if RUST_MACRO_WALK_QUERIES.contains(&query.name.as_str()) {
                     // A query reads its source path through the selected mount, or
                     // through the selected file version of the persisted path when
@@ -10763,7 +13658,8 @@ END;
                     assert!(
                         plan.iter().any(|detail| detail
                             .contains("sqlite_autoindex_selected_resolution_mounts_2")
-                            || detail.contains("idx_workspace_file_versions_snapshot_kind")),
+                            || detail.contains("idx_workspace_file_versions_snapshot_kind")
+                            || detail.contains("sqlite_autoindex_workspace_file_versions_1 (workspace_id=? AND lang=? AND generation=? AND input_kind=? AND rel_path=?)")),
                         "{state} {} must seek its selected source path: {plan:?}",
                         query.name
                     );
@@ -10846,6 +13742,136 @@ END;
                     );
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[hardwon(
+        "#15352: a LEFT JOIN materialized every Rust import segment instead of seeking the selected import"
+    )]
+    fn rust_reference_import_root_seeks_import_segments_under_both_statistics_states() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            let plan = explain_pin(&conn, &pinned("rust_reference_import_root"));
+            eprintln!("{state}: {plan:#?}");
+            assert!(
+                !plan.iter().any(|detail| detail
+                    .contains("MATERIALIZE source_rust_import_module_segments")
+                    || detail.starts_with("SCAN target")
+                    || detail.contains("AUTOMATIC")),
+                "{state}: import segments must not materialize, scan targets, or use automatic indexes: {plan:#?}"
+            );
+            assert!(
+                plan.iter().any(
+                    |detail| detail.starts_with("SEARCH target USING PRIMARY KEY")
+                        && detail.contains("blob_id=? AND ordinal=?")
+                ),
+                "{state}: import target must be sought by key: {plan:#?}"
+            );
+            assert!(
+                plan.iter().any(
+                    |detail| detail.starts_with("SEARCH segment USING PRIMARY KEY")
+                        && detail.contains("blob_id=? AND import_id=? AND ordinal=?")
+                ),
+                "{state}: first import segment must be sought by key: {plan:#?}"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn rust_reference_declares_local_name_seeks_summary_rows_under_both_statistics_states() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            let plan = explain_pin(&conn, &pinned("rust_reference_declares_local_name"));
+            eprintln!("{state}: {plan:#?}");
+            for seek in [
+                "SEARCH item USING COVERING INDEX rust_summary_decl_export_surface_endpoint (summary_id=? AND module_path=? AND namespace=? AND name=?)",
+                "SEARCH bound USING COVERING INDEX rust_resolution_unit_summary_effective_bindings_module_name (summary_id=? AND module_path=? AND name=? AND namespace=?)",
+                "SEARCH route USING COVERING INDEX rust_resolution_unit_summary_import_routes_module_scope (summary_id=? AND module_path=?)",
+            ] {
+                assert!(
+                    plan.iter().any(|step| step == seek),
+                    "{state} missing {seek:?}: {plan:#?}"
+                );
+            }
+            assert!(
+                !plan.iter().any(
+                    |step| (step.starts_with("SCAN ") && step != "SCAN CONSTANT ROW")
+                        || step.contains("AUTOMATIC")
+                        || step.contains("CO-ROUTINE")
+                        || step.contains("MATERIALIZE")
+                        || step.contains("TEMP B-TREE")
+                ),
+                "{state}: {plan:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_trait_import_aliases_seek_blob_with_both_statistics_states() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            let plan = explain_pin(&conn, &pinned("rust_trait_import_aliases"));
+            eprintln!("{state}: {plan:#?}");
+            assert!(
+                plan.iter()
+                    .any(|step| step.starts_with("SEARCH target USING PRIMARY KEY")
+                        && step.contains("blob_id=?")),
+                "{state}: {plan:#?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|step| step.contains("MATERIALIZE source_rust_import_targets")),
+                "{state}: {plan:#?}"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[hardwon(
+        "#15957: the glob sources read left-joined the import-target view, so each statement materialized and scanned every import target in the store"
+    )]
+    fn rust_reference_glob_sources_seek_import_targets_by_key_under_both_statistics_states() {
+        // Plan both states before asserting, so a failure reports both.
+        let plans = PlannerStatisticsState::BOTH.map(|state| {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            let plan = explain_pin(&conn, &pinned("rust_reference_glob_sources"));
+            eprintln!("{state}: {plan:#?}");
+            (state, plan)
+        });
+        for (state, plan) in plans {
+            assert!(
+                !plan.iter().any(
+                    |step| step.contains("MATERIALIZE source_rust_import_targets")
+                        || step.contains("idx_rust_import_targets_module")
+                        || step.starts_with("SCAN target")
+                        || step.contains("AUTOMATIC COVERING INDEX (blob_id=? AND ordinal=?)")
+                        || step.contains("BLOOM FILTER ON import")
+                ),
+                "{state}: the import-target view must not be materialized or scanned: {plan:#?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|step| step.starts_with("SEARCH target USING PRIMARY KEY")
+                        && step.contains("blob_id=? AND ordinal=?")),
+                "{state}: import targets must be sought by key: {plan:#?}"
+            );
         }
     }
 
@@ -11155,7 +14181,7 @@ END;
                     && step.contains("workspace_id=? AND lang=? AND generation=?")
                     && (step.contains("idx_workspace_file_versions_snapshot_") || step.contains("sqlite_autoindex_workspace_file_versions_"))),
                     "{state} membership must seek its snapshot prefix: {plan:#?}");
-                assert!(plan.iter().any(|step| step.starts_with("SEARCH retained USING PRIMARY KEY (content_oid=?)")),
+                assert!(plan.iter().any(|step| step.starts_with("SEARCH retained USING INDEX sqlite_autoindex_workspace_input_sources_1 (content_oid=?)")),
                     "{state} configuration bytes must seek their content primary key: {plan:#?}");
                 assert!(plan.iter().all(|step| !step.contains("AUTOMATIC")
                     && !["v", "retained", "workspace_file_versions", "workspace_input_sources"].iter().any(|table| step == &format!("SCAN {table}") || step.starts_with(&format!("SCAN {table} ")))),
@@ -11185,12 +14211,11 @@ END;
             // empty and the pins would plan over no persistent facts. Spaces:
             // slot=0, import=1, source marker=3, export=4.
             let python_list_digest = super::super::surface_relations::list_digest(super::super::surface_relations::PYTHON_RELATIONS);
+            let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(crate::analyzer::Language::Python);
+            let producer_epoch = super::super::resolution::resolution_bundle_epoch(crate::analyzer::Language::Python);
+            conn.execute("INSERT INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python',?1)",[producer_epoch]).unwrap();
             for blob in 1..=16 {
                 conn.execute("INSERT INTO python_binding_source VALUES(?1,?2,0,0)",rusqlite::params![blob,super::super::python_binding_rows::NATIVE_SOURCE_FORMAT]).unwrap();
-                conn.execute("INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES(?1,?1,0,1,'plan',?1,?2,zeroblob(32))",rusqlite::params![blob,python_list_digest.as_slice()]).unwrap();
-                for (space, dense_id) in [(0, 0), (1, 0), (3, blob), (4, 0)] {
-                    conn.execute("INSERT INTO surface_ids VALUES(?1,?2,?3,0)",rusqlite::params![blob,space,dense_id]).unwrap();
-                }
                 let path=format!("file{blob}.py");
                 let oid = format!("{blob:040x}");
                 conn.execute("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(?1,?2,'python',0)",rusqlite::params![blob,oid]).unwrap();
@@ -11198,6 +14223,18 @@ END;
                 conn.execute("INSERT INTO resolution_binding_slots VALUES(?1,0,0,'known',0)",[blob]).unwrap();
                 conn.execute("INSERT INTO python_binding_imports VALUES(?1,0,2,0,1,NULL,jsonb('[\"module\"]'))",[blob]).unwrap();
                 conn.execute("INSERT INTO python_binding_export_operations VALUES(?1,0,0,1,jsonb('[\"known\"]'))",[blob]).unwrap();
+
+                // Environment admission reads the same complete source publication
+                // witness as production before it can visit the child arms.
+                conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,source_facts_version,python_source_version) VALUES(?1,'python',0,'',0,0,0,0,0,0,0,0,1,?2,1)",rusqlite::params![blob,identity.facts_version]).unwrap();
+                conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,structural_format_identity,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,?2,?3,0,0,0,0,0,0,0,1,0,'building')",rusqlite::params![blob,identity.facts_version,identity.witness.as_ref().map(|w| w.as_slice())]).unwrap();
+                conn.execute("INSERT INTO source_language_manifests(family,blob_id,facts_version,logical_rows,payload_bytes) VALUES(6,?1,1,1,0)",[blob]).unwrap();
+                conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1",[blob]).unwrap();
+                conn.execute("INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,expected_semantic_site_count,logical_rows,payload_bytes,publication_state) VALUES(?1,'python','python',?2,zeroblob(32),256,1,0,'complete')",rusqlite::params![blob,producer_epoch]).unwrap();
+                conn.execute("INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,producer_epoch,publication_witness,list_digest,fingerprint) SELECT ?1,?1,0,?2,?3,publication_witness,?4,zeroblob(32) FROM blob_meta WHERE blob_id=?1",rusqlite::params![blob,identity.facts_version,producer_epoch,python_list_digest.as_slice()]).unwrap();
+                for (space, dense_id) in [(0, 0), (1, 0), (3, blob), (4, 0)] {
+                    conn.execute("INSERT INTO surface_ids VALUES(?1,?2,?3,0)",rusqlite::params![blob,space,dense_id]).unwrap();
+                }
 
                 conn.execute("INSERT INTO temp.selected_resolution_mounts(mount_ordinal,blob_id,storage_language,persisted_relative_path) VALUES(?1,?1,'python',?2)",rusqlite::params![blob,path]).unwrap();
                 conn.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,?1,?1,?2,'source')",rusqlite::params![blob,path]).unwrap();
@@ -11211,9 +14248,21 @@ END;
                 16,
                 "the summary header and selected revision must translate every source member",
             );
+            for view in ["surface_python_slots", "surface_python_imports", "surface_python_source", "surface_python_exports"] {
+                let count: i64 = conn.query_row(&format!("SELECT count(*) FROM temp.{view}"), [], |row| row.get(0)).unwrap();
+                assert_eq!(count, 16, "{view} must retain each current publication");
+            }
             let mut environment_plans = Vec::new();
             for state in PlannerStatisticsState::BOTH {
                 state.install(conn);
+                for name in ["python_ready_members", "python_ready_reads", "python_ready_extensions"] {
+                    let query = pinned(name);
+                    let plan = explain_pin(conn, &query);
+                    assert!(plan.iter().all(|step| !step.starts_with("SCAN ") && !step.contains("AUTOMATIC")), "{state} {name}: {plan:#?}");
+                }
+                let identity_query = pinned("python_binding_identity");
+                let identity_plan = explain_pin(conn, &identity_query);
+                assert!(identity_plan.iter().all(|step| !step.starts_with("SCAN ") && !step.contains("AUTOMATIC")), "{state}: {identity_plan:#?}");
                 let query = pinned("python_environment_source_rows");
                 let plan = explain_pin(conn, &query);
                 eprintln!("{state} {}: {plan:#?}", query.name);
@@ -11322,7 +14371,7 @@ END;
                 }
                 // Scans of materialized selected/inputs and json_each are bounded query inputs.
                 // Exclude TEMP B-TREE: ORDER BY over the UNION ALL legitimately sorts.
-                assert!(plan.iter().all(|step| !step.contains("AUTOMATIC") && !["f","b","i","o","slots","e","workspace_file_versions","blobs"].iter().any(|alias| step == &format!("SCAN {alias}") || step.starts_with(&format!("SCAN {alias} "))) && !step.starts_with("SCAN python_binding_")), "{state} retained source reads must not scan base tables or build automatic indexes: {plan:#?}");
+                assert!(plan.iter().all(|step| !step.contains("AUTOMATIC") && !step.starts_with("MATERIALIZE source_fact_readiness") && !["f","b","i","o","slots","e","meta","workspace_file_versions","blobs"].iter().any(|alias| step == &format!("SCAN {alias}") || step.starts_with(&format!("SCAN {alias} "))) && !step.starts_with("SCAN python_binding_")), "{state} retained source reads must not scan base tables, materialize readiness or build automatic indexes: {plan:#?}");
             }
         });
     }
@@ -11409,6 +14458,9 @@ END;
         // Publication/epoch FKs do not affect the selected-version reader.
         conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
         let workspace = "a".repeat(64);
+        let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+            crate::analyzer::Language::Go,
+        );
         for id in 1..=256_i64 {
             let oid = format!("{id:040x}");
             conn.execute(
@@ -11416,9 +14468,9 @@ END;
                 params![id, oid],
             )
             .unwrap();
-            conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,go_source_version) VALUES(?1,'go',0,'main',0,0,0,0,0,0,0,0,?2,1)",params![id,id!=6]).unwrap();
-            conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,?2,0,0,0,0,0,0,0,1,0,'building')",params![id,super::super::source_facts::SOURCE_FACTS_VERSION]).unwrap();
-            conn.execute("INSERT INTO source_go_manifests(blob_id,facts_version,logical_rows,payload_bytes,membership_digest) VALUES(?1,1,1,0,?2)",params![id,(id!=5).then_some(if id==3 {[3_u8;32]} else {[1_u8;32]})]).unwrap();
+            conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,go_source_version,source_facts_version) VALUES(?1,'go',0,'main',0,0,0,0,0,0,0,0,?2,1,?3)",params![id,id!=6,identity.facts_version]).unwrap();
+            conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,structural_format_identity,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,?2,?3,0,0,0,0,0,0,0,1,0,'building')",params![id,identity.facts_version,identity.witness.as_ref().map(|w| w.as_slice())]).unwrap();
+            conn.execute("INSERT INTO source_language_manifests(blob_id,family,facts_version,logical_rows,payload_bytes,membership_digest,has_build_constraints,build_selection_facts_version) VALUES(?1,2,1,1,0,?2,0,0)",params![id,(id!=5).then_some(if id==3 {[3_u8;32]} else {[1_u8;32]})]).unwrap();
             if id != 6 {
                 conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1",[id]).unwrap();
             }
@@ -11494,7 +14546,8 @@ END;
                         revision,
                         path,
                         context,
-                        super::super::source_facts::SOURCE_FACTS_VERSION
+                        identity.facts_version,
+                        identity.witness.as_ref().map(|w| w.as_slice())
                     ],
                     |row| row.get(0),
                 )
@@ -11784,6 +14837,53 @@ END;
     }
 
     #[test]
+    fn rust_explicit_names_capture_seeks_full_alternative_key() {
+        let store = AnalyzerStore::open_ephemeral().expect("open store");
+        let conn = store.conn.lock().expect("store mutex");
+        prepare_pin_context(&conn);
+        let query = pinned_queries()
+            .into_iter()
+            .find(|query| query.name == "native_foreign_explicit_names")
+            .expect("explicit names capture registered");
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let plan = explain_pin(&conn, &query);
+            assert!(
+                plan.iter().any(|line| line.contains(
+                    "rust_summary_alternatives_owner (summary_id=? AND owner_handle=? AND namespace=? AND name=?)"
+                )),
+                "{state}: explicit names must seek the full alternative key: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_summary_readiness_queries_seek_summary_rows_in_both_statistics_states() {
+        let store = AnalyzerStore::open_ephemeral().expect("open Go planner store");
+        let conn = store.conn.lock().expect("store mutex");
+        prepare_pin_context(&conn);
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let queries = pinned_queries()
+                .into_iter()
+                .filter(|query| query.name.starts_with("go_summary_readiness_"))
+                .collect::<Vec<_>>();
+            assert_eq!(queries.len(), 5);
+            for query in queries {
+                let plan = explain_pin(&conn, &query);
+                assert!(!plan.is_empty(), "{state} {}", query.name);
+                assert!(
+                    !plan.iter().any(|line| line
+                        .starts_with("SCAN resolution_unit_summary_versions")
+                        || line.starts_with("SCAN resolution_unit_summary_members")),
+                    "{state} {}: {plan:?}",
+                    query.name
+                );
+            }
+        }
+    }
+
+    #[test]
     fn go_interval_readers_join_selected_versions_with_indexes() {
         let store = AnalyzerStore::open_ephemeral().expect("open Go planner store");
         let conn = store.conn.lock().expect("store mutex");
@@ -11982,7 +15082,7 @@ END;
                 let Some(table) = table else { continue };
                 if matches!(
                     table.as_str(),
-                    "csharp_file_version_decisions"
+                    "workspace_file_versions"
                         | "csharp_source_condition_symbols"
                         | "csharp_undecided_chains"
                 ) {
@@ -12018,7 +15118,7 @@ END;
         assert!(
             opened_variant_tables
                 == [
-                    "csharp_file_version_decisions",
+                    "workspace_file_versions",
                     "csharp_source_condition_symbols",
                     "csharp_undecided_chains"
                 ]
@@ -12307,156 +15407,6 @@ END;
 
     #[cfg(test)]
     #[test]
-    #[hardwon("#14654: migrated cascade indexes need current planner statistics")]
-    fn migration_refreshes_provisional_index_statistics_before_two_warm_reopens() {
-        use brokk_bifrost_core::cache_db::sql_profile::{
-            ListenerEvent, attach_listener, subscribe_test_statements,
-        };
-        use std::sync::{Arc, Mutex};
-
-        let _guard = statistics_env_lock()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cache.db");
-        let old = crate::cache_db::test_connection_through_migration(531);
-        old.execute_batch(
-            "INSERT INTO blobs(id,blob_oid,lang) VALUES(1,printf('%040x',1),'rust');
-             INSERT INTO resolution_fragment_interiors(
-                blob_id,lang,semantic_language,producer_epoch,interior_digest,
-                expected_semantic_site_count,logical_rows,payload_bytes,publication_state
-             ) VALUES(1,'rust','rust','migration-test',zeroblob(32),0,1,0,'building');
-             INSERT INTO resolution_path_endpoint_headers(
-                blob_id,direction,identity_id,symbol_fixed_count,open_tail
-             ) VALUES(1,'forward',NULL,0,0);
-             CREATE INDEX resolution_path_endpoint_headers_blob
-                ON resolution_path_endpoint_headers(blob_id);
-             INSERT INTO rust_crate_topologies(
-                topology_id,topology_digest,crate_key,producer_epoch,target_kind,
-                crate_name,edition,prelude,cfg_atoms,inventory_complete,publication_state
-             ) VALUES(1,zeroblob(32),zeroblob(32),'migration-test','lib','demo',
-                      '2021','std',jsonb('[]'),0,'building');
-             INSERT INTO rust_crate_gaps
-                VALUES(1,'unresolved_import','demo',jsonb('{}'));
-             ANALYZE;
-             UPDATE sqlite_stat1 SET stat='9000 9000'
-                WHERE idx='resolution_path_endpoint_headers_blob';
-             UPDATE sqlite_stat1 SET stat='50000 50000 50000 1'
-                WHERE tbl='rust_crate_gaps';",
-        )
-        .unwrap();
-        old.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
-            .unwrap();
-
-        let read_index_statistics = |conn: &Connection| {
-            let mut statement = conn
-                .prepare(
-                    "SELECT stat FROM sqlite_stat1
-                     WHERE idx='resolution_path_endpoint_headers_blob' ORDER BY stat",
-                )
-                .unwrap();
-            statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-        };
-        {
-            let legacy = Connection::open(&path).unwrap();
-            assert_eq!(read_index_statistics(&legacy), ["9000 9000"]);
-            assert_eq!(
-                legacy
-                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                    .unwrap(),
-                531,
-            );
-        }
-
-        // The first open upgrades the file. Both later opens exercise the
-        // writer's normal capture and targeted check against the settled store.
-        for open in 0..3 {
-            let open_analyzes = Arc::new(Mutex::new(Vec::new()));
-            let recorded = Arc::clone(&open_analyzes);
-            // This subscription observes all statements on the opening thread,
-            // including those on the writer before it is moved to its actor.
-            let open_trace = subscribe_test_statements(
-                &old,
-                Arc::new(move |sql| {
-                    if sql.starts_with("ANALYZE") {
-                        recorded.lock().unwrap().push(sql.to_owned());
-                    }
-                }),
-            );
-            let store = AnalyzerStore::open_persistent(&path).unwrap();
-            drop(open_trace);
-            {
-                let observed = open_analyzes.lock().unwrap();
-                if open == 0 {
-                    assert!(
-                        observed.iter().any(|sql| {
-                            sql.trim_end_matches(';')
-                                == "ANALYZE resolution_path_endpoint_headers_blob"
-                        }),
-                        "migration must analyze the cascade index: {observed:?}"
-                    );
-                } else {
-                    assert!(observed.is_empty(), "warm open {open}: {observed:?}");
-                }
-            }
-            assert!(
-                !store.conn.repaired_planner_statistics_on_open(),
-                "open {open}"
-            );
-            assert_eq!(
-                store.conn.execute(move |conn| read_index_statistics(conn)),
-                ["1 1"]
-            );
-            let analyzes = Arc::new(Mutex::new(Vec::new()));
-            let recorded = Arc::clone(&analyzes);
-            let _listener = store.conn.execute(move |conn| {
-                let version = conn
-                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                    .unwrap();
-                assert!(version >= 533, "open {open}: schema version {version}");
-                let mut optimize = conn.prepare("PRAGMA optimize(0x10013)").unwrap();
-                assert!(
-                    optimize
-                        .query_map([], |row| row.get::<_, String>(0))
-                        .unwrap()
-                        .any(|sql| sql.unwrap() == "ANALYZE \"main\".\"rust_crate_gaps\""),
-                    "open {open}: fixture must enter retained-table validation",
-                );
-                attach_listener(
-                    conn,
-                    Arc::new(move |event| {
-                        if let ListenerEvent::Statement { sql: Some(sql), .. } = event
-                            && sql.starts_with("ANALYZE")
-                        {
-                            recorded.lock().unwrap().push(sql.to_owned());
-                        }
-                    }),
-                )
-            });
-            assert!(
-                store
-                    .refresh_planner_statistics_if_stale()
-                    .unwrap()
-                    .is_none()
-            );
-            let analyzes = analyzes.lock().unwrap();
-            // The migrating open may reload the writer's planner state once
-            // if its pre-configuration data version did not survive setup.
-            // The index statistics must come from the migration itself.
-            assert!(
-                analyzes.is_empty()
-                    || (open == 0 && analyzes.as_slice() == ["ANALYZE sqlite_schema;"]),
-                "open {open}: {analyzes:?}"
-            );
-        }
-    }
-
-    #[cfg(test)]
-    #[test]
     #[hardwon("3a6d7f8f6938: retained reports left plans stale after other statistics loads")]
     #[expect(
         clippy::disallowed_methods,
@@ -12482,7 +15432,7 @@ END;
         external
             .execute_batch(
                 "PRAGMA foreign_keys=OFF;
-                 INSERT INTO rust_crate_gaps VALUES (1, 'unresolved_import', 'fixture', jsonb('{}'));
+                 INSERT INTO resolution_unit_summary_gaps(summary_id,gap_kind,subject,detail) VALUES (1, 'unresolved_import', 'fixture', jsonb('{}'));
                  BEGIN IMMEDIATE;",
             )
             .unwrap();
@@ -12511,28 +15461,26 @@ END;
         let prime_reader = || {
             let reader = store.read_conn().unwrap();
             reader
-                .query_row("SELECT count(*) FROM rust_crate_gaps", [], |row| {
-                    row.get::<_, i64>(0)
-                })
+                .query_row(
+                    "SELECT count(*) FROM resolution_unit_summary_gaps",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
                 .unwrap();
         };
         prime_reader();
         assert_eq!(store.readers.idle_len(), 1);
         external
             .execute_batch(
-                "ANALYZE rust_crate_gaps;
+                "ANALYZE resolution_unit_summary_gaps;
                  UPDATE sqlite_stat1 SET stat='50000 50000 50000 1'
-                   WHERE tbl='rust_crate_gaps';",
+                   WHERE tbl='resolution_unit_summary_gaps';",
             )
             .unwrap();
         // The writer loaded this table before it had statistics. The on-disk
         // rows now make the table eligible for retention.
-        assert!(
-            store
-                .refresh_planner_statistics_if_stale()
-                .unwrap()
-                .is_none()
-        );
+        let refreshed = store.refresh_planner_statistics_if_stale().unwrap();
+        assert!(refreshed.is_none(), "unexpected refresh: {refreshed:?}");
         assert_eq!(store.readers.idle_len(), 0);
 
         let reports_gap = || {
@@ -12541,7 +15489,7 @@ END;
                 report
                     .query_map([], |row| row.get::<_, String>(0))
                     .unwrap()
-                    .any(|sql| sql.unwrap() == "ANALYZE \"main\".\"rust_crate_gaps\"")
+                    .any(|sql| sql.unwrap() == "ANALYZE \"main\".\"resolution_unit_summary_gaps\"")
             })
         };
         assert!(
@@ -12572,14 +15520,14 @@ END;
         let statistics = || {
             let stat: String = external
                 .query_row(
-                    "SELECT stat FROM sqlite_stat1 WHERE tbl='rust_crate_gaps'",
+                    "SELECT stat FROM sqlite_stat1 WHERE tbl='resolution_unit_summary_gaps'",
                     [],
                     |row| row.get(0),
                 )
                 .unwrap();
             let sample: Vec<u8> = external
                 .query_row(
-                    "SELECT sample FROM sqlite_stat4 WHERE tbl='rust_crate_gaps'",
+                    "SELECT sample FROM sqlite_stat4 WHERE tbl='resolution_unit_summary_gaps'",
                     [],
                     |row| row.get(0),
                 )
@@ -12590,10 +15538,10 @@ END;
         external
             .execute_batch(
                 "BEGIN IMMEDIATE;
-                 UPDATE rust_crate_gaps SET subject='changed sample';
-                 ANALYZE rust_crate_gaps;
+                 UPDATE resolution_unit_summary_gaps SET subject='changed sample';
+                 ANALYZE resolution_unit_summary_gaps;
                  UPDATE sqlite_stat1 SET stat='50000 50000 50000 1'
-                   WHERE tbl='rust_crate_gaps';
+                   WHERE tbl='resolution_unit_summary_gaps';
                  COMMIT;",
             )
             .unwrap();
@@ -12651,9 +15599,11 @@ END;
         let prime_sibling = || {
             let reader = sibling.read_conn().unwrap();
             reader
-                .query_row("SELECT count(*) FROM rust_crate_gaps", [], |row| {
-                    row.get::<_, i64>(0)
-                })
+                .query_row(
+                    "SELECT count(*) FROM resolution_unit_summary_gaps",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
                 .unwrap();
         };
         prime_sibling();
@@ -12859,6 +15809,92 @@ mod rust_crate_row_plans {
     use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
 
     #[test]
+    fn rust_reverse_root_routes_seek_target_and_revision_selection() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        store
+            .select_writer_workspace_snapshots(&conn, &Default::default())
+            .unwrap();
+        super::pinned_plans::prepare_pin_context(&conn);
+        let query = pinned("rust_reverse_root_references");
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let plan = explain_pin(&conn, &query);
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("rust_placement_root_routes_target")
+                        && line.contains("target_unit_key=?")
+                        && line.contains("target_module_path=?")
+                        && line.contains("target_name=?")),
+                "{state}: {plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("rust_placement_root_routes_target")
+                        && line.contains("authority_digest>?")),
+                "{state}: next digest must seek past the previous bucket: {plan:?}"
+            );
+            assert!(
+                plan.iter().any(|line| line.starts_with("SEARCH route ")
+                    && line.contains("authority_digest=?")
+                    && line.contains("summary_id=?")
+                    && line.contains("rel_path=?")
+                    && line.contains("blob_id=?")),
+                "{state}: selected endpoint range must seek a product: {plan:?}"
+            );
+            assert!(
+                plan.iter().any(|line| line.starts_with("SEARCH selection ")
+                    && line.contains("rust_placement_root_route_selections_digest")
+                    && line.contains("product_digest=?")
+                    && line.contains("workspace_id=?")),
+                "{state}: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|line| line.starts_with("SCAN selection")
+                    || line.starts_with("SCAN route")
+                    || (line.contains("AUTOMATIC")
+                        && (line.contains(" selection ") || line.contains(" route ")))),
+                "{state}: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_root_route_publisher_seeks_changed_placement_by_path() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        store
+            .select_writer_workspace_snapshots(&conn, &Default::default())
+            .unwrap();
+        super::pinned_plans::prepare_pin_context(&conn);
+        let query = pinned("rust_placement_root_placements_by_path");
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let plan = explain_pin(&conn, &query);
+            assert!(
+                plan.iter().any(|line| line.starts_with("SEARCH member ")
+                    && line.contains("resolution_unit_summary_members_path")
+                    && line.contains("rel_path=?")),
+                "{state}: member path seek: {plan:?}"
+            );
+            assert!(
+                plan.iter().any(|line| line.starts_with("SEARCH placement ")
+                    && line.contains("resolution_unit_summary_placements_member")
+                    && line.contains("summary_id=?")
+                    && line.contains("member_ordinal=?")),
+                "{state}: member placement seek: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|line| line.starts_with("SCAN member")
+                    || line.starts_with("SCAN placement")
+                    || (line.contains("AUTOMATIC")
+                        && (line.contains(" member ") || line.contains(" placement ")))),
+                "{state}: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#13926: reverse claim reads visited every workspace sharing a path"
     )]
@@ -12877,7 +15913,7 @@ mod rust_crate_row_plans {
         conn.execute("INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,rel_path,blob_oid,input_kind,valid_from,file_present) VALUES(1,?1,'rust',0,'p000/Cargo.toml',?2,'configuration',1,1)",rusqlite::params![workspace,"b".repeat(40)]).unwrap();
         conn.execute("INSERT INTO rust_package_route_versions(route_set_id,workspace_id,generation,manifest_path,manifest_file_version_id,valid_from,derivation_identity,input_digest,output_digest) VALUES(1,?1,0,'p000/Cargo.toml',1,1,?2,?3,?3)",rusqlite::params![workspace,producer,vec![9_u8;32]]).unwrap();
         conn.execute("INSERT INTO rust_package_route_input_versions(input_set_id,workspace_id,generation,manifest_path,manifest_file_version_id,valid_from,derivation_identity,input_digest) SELECT route_set_id,workspace_id,generation,manifest_path,manifest_file_version_id,valid_from,derivation_identity,input_digest FROM rust_package_route_versions WHERE route_set_id=1", []).unwrap();
-        conn.execute("INSERT INTO rust_package_route_unit_inputs(unit_input_id,input_set_id,workspace_id,generation,unit_key,configuration_digest,walk_input_digest,input_kind) VALUES(1,1,?1,0,?2,zeroblob(32),zeroblob(32),'unavailable')",rusqlite::params![workspace,vec![7_u8;32]]).unwrap();
+        conn.execute("INSERT INTO rust_package_route_unit_inputs(unit_input_id,input_set_id,workspace_id,generation,unit_key,configuration_digest,walk_input_digest) VALUES(1,1,?1,0,?2,zeroblob(32),zeroblob(32))",rusqlite::params![workspace,vec![7_u8;32]]).unwrap();
         conn.execute(
             "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'rust',0,10)",
             [&workspace],
@@ -12891,7 +15927,7 @@ mod rust_crate_row_plans {
             conn.execute("INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,rel_path,blob_oid,input_kind,valid_from,file_present) VALUES(?1,?2,'rust',0,?3,?4,'configuration',1,1)",rusqlite::params![id,workspace,manifest,"b".repeat(40)]).unwrap();
             conn.execute("INSERT INTO rust_package_route_versions(route_set_id,workspace_id,generation,manifest_path,manifest_file_version_id,valid_from,derivation_identity,input_digest,output_digest) VALUES(?1,?2,0,?3,?1,1,?4,?5,?5)",rusqlite::params![id,workspace,manifest,producer,vec![9_u8;32]]).unwrap();
             conn.execute("INSERT INTO rust_package_route_input_versions(input_set_id,workspace_id,generation,manifest_path,manifest_file_version_id,valid_from,derivation_identity,input_digest) SELECT route_set_id,workspace_id,generation,manifest_path,manifest_file_version_id,valid_from,derivation_identity,input_digest FROM rust_package_route_versions WHERE route_set_id=?1", [id]).unwrap();
-            conn.execute("INSERT INTO rust_package_route_unit_inputs(unit_input_id,input_set_id,workspace_id,generation,unit_key,configuration_digest,walk_input_digest,input_kind) VALUES(?1,?1,?2,0,?3,zeroblob(32),zeroblob(32),'unavailable')",rusqlite::params![id,workspace,key]).unwrap();
+            conn.execute("INSERT INTO rust_package_route_unit_inputs(unit_input_id,input_set_id,workspace_id,generation,unit_key,configuration_digest,walk_input_digest) VALUES(?1,?1,?2,0,?3,zeroblob(32),zeroblob(32))",rusqlite::params![id,workspace,key]).unwrap();
         }
         conn.execute("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<4095) INSERT INTO rust_workspace_claimed_paths(workspace_id,generation,unit_key,rel_path,derivation_identity,valid_from) SELECT ?1,0,CASE WHEN i%64=0 THEN ?2 ELSE unhex(printf('%064x',i%64)) END,CASE i WHEN 0 THEN 'probe/shared.rs' ELSE printf('unrelated/p%04d.rs',i) END,?3,10 FROM n",rusqlite::params![workspace,vec![7_u8;32],producer]).unwrap();
         // Populate many owners and historical tuples, so a one-unit seek does
@@ -12943,8 +15979,8 @@ mod rust_crate_row_plans {
                     conn.execute(
                         "INSERT INTO rust_package_route_unit_inputs(
                             unit_input_id,input_set_id,workspace_id,generation,unit_key,
-                            configuration_digest,walk_input_digest,input_kind)
-                         VALUES(?1,?1,?2,?3,zeroblob(32),zeroblob(32),zeroblob(32),'unavailable')",
+                            configuration_digest,walk_input_digest)
+                         VALUES(?1,?1,?2,?3,zeroblob(32),zeroblob(32),zeroblob(32))",
                         rusqlite::params![route, scope, generation],
                     )
                     .unwrap();
@@ -13015,80 +16051,6 @@ mod rust_crate_row_plans {
         }
     }
 
-    #[cfg(test)]
-    #[test]
-    fn rust_crate_reverse_and_selected_queries_use_indexes() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
-        let conn = store.conn.lock().unwrap();
-        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
-        conn.execute_batch(
-            "INSERT INTO blobs(blob_oid, lang, generation) VALUES(
-                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'rust', 0);
-             INSERT INTO rust_crate_topologies VALUES(1, zeroblob(32), zeroblob(32),
-                 'test', 'lib', 'sample', '2021', 'std', jsonb('[\"test\"]'), 1, zeroblob(32), 'complete', 0, 1, 'global', '');
-             INSERT INTO rust_crate_containers VALUES(1, 'crate', 'module', 'root');
-             INSERT INTO rust_crate_container_members SELECT 1, 'crate', id FROM blobs;
-             INSERT INTO rust_crate_container_sources SELECT 1, 'crate', id, 0, 'src/lib.rs', 'declared', NULL, NULL FROM blobs;
-             INSERT INTO rust_crate_exports(topology_id, module_path, namespace, name,
-                 origin, visibility, restricted_module_path, declaration_blob_id,
-                 declaration_site, target_crate_key, target_module_path, target_name,
-                 owner_crate_key)
-             SELECT 1, 'crate', 'type', 'X', 'declaration',
-                 'public', NULL, id, 0, zeroblob(32), 'crate', 'X',
-                 zeroblob(32) FROM blobs;
-             INSERT INTO rust_crate_imports VALUES(1, 'crate', 'type', 'X', 1, 0, 0,
-                 zeroblob(32), 'crate', 'X');
-             INSERT INTO rust_crate_reexport_routes VALUES(1, 'crate', 'X', zeroblob(32),
-                 'crate', 'X', 'public', NULL);
-             INSERT INTO rust_crate_glob_reexport_routes VALUES(1, 'crate', zeroblob(32), 'crate', 'public', NULL);",
-        ).unwrap();
-        conn.execute_batch(
-            "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064d', 0), 'rust', 0, 1);
-             INSERT INTO workspace_file_versions(workspace_id, lang, generation, rel_path,
-                 blob_oid, projection_digest, valid_from)
-             VALUES(printf('%064d', 0), 'rust', 0, 'src/lib.rs',
-                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', printf('%064d', 0), 1);
-             INSERT INTO rust_crate_versions VALUES(printf('%064d', 0), 'rust', 0,
-                 zeroblob(32), 1, NULL, NULL, 1);
-             INSERT INTO selected_workspace_revisions VALUES(printf('%064d', 0), 'rust', 0, 1);",
-        )
-        .unwrap();
-        for state in PlannerStatisticsState::BOTH {
-            state.install(&conn);
-            for (name, index) in [
-                ("rust_crate_imports_target", "rust_crate_imports_target"),
-                (
-                    "rust_crate_glob_reexport_routes_target",
-                    "rust_crate_glob_reexport_routes_target",
-                ),
-                ("rust_crate_imports_binder", "blob_id=? AND binder_scope=?"),
-                (
-                    "rust_crate_exports_declaration",
-                    "rust_crate_exports_declaration",
-                ),
-                (
-                    "rust_crate_reexport_routes_target",
-                    "rust_crate_reexport_routes_target",
-                ),
-                ("selected_rust_crates", "rust_crate_topologies_crate_key"),
-                (
-                    "selected_rust_crate_containers",
-                    "SEARCH modules USING PRIMARY KEY",
-                ),
-            ] {
-                let plan = explain_pin(&conn, &pinned(name));
-                assert!(
-                    plan.iter().any(|row| row.contains(index)),
-                    "{state:?} {name}: {plan:?}"
-                );
-                assert!(
-                    !plan.iter().any(|row| row.contains("AUTOMATIC")),
-                    "{state:?} {name}: {plan:?}"
-                );
-            }
-        }
-    }
-
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#15449: retained glob readers need keyed gap probes in populated stores"
@@ -13106,25 +16068,17 @@ mod rust_crate_row_plans {
             crate::analyzer::store::rust_unit_summaries::rust_unit_summary_derivation_identity();
         // Seed provider summary (summary_id=1) with many conditional_binding rows across
         // modules so planner statistics represent a real multi-module crate, plus consumer
-        // topology (topology_id=2) with a cross-crate glob edge to provider.
+        // summary with a cross-crate glob edge to provider.
         conn.execute_batch(
             "INSERT INTO blobs(id, blob_oid, lang, generation) VALUES
                  (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'rust', 0),
                  (2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'rust', 0);
-             INSERT INTO rust_crate_topologies VALUES
-                 (1, x'0101010101010101010101010101010101010101010101010101010101010101', x'1111111111111111111111111111111111111111111111111111111111111111', 'test', 'lib', 'provider', '2021', 'std', jsonb('[]'), 1, zeroblob(32), 'complete', 0, 1, 'global', ''),
-                 (2, x'0202020202020202020202020202020202020202020202020202020202020202', x'2222222222222222222222222222222222222222222222222222222222222222', 'test', 'lib', 'consumer', '2021', 'std', jsonb('[]'), 1, zeroblob(32), 'complete', 0, 1, 'global', '');
-             INSERT INTO rust_crate_containers VALUES
-                 (1, 'crate', 'module', 'root'),
-                 (2, 'crate', 'module', 'root');
-             INSERT INTO rust_crate_container_members VALUES (1, 'crate', 1), (2, 'crate', 2);
-             INSERT INTO rust_crate_container_sources VALUES
-                 (1, 'crate', 1, 0, 'provider/src/lib.rs', 'declared', NULL, NULL),
-                 (2, 'crate', 2, 0, 'consumer/src/lib.rs', 'declared', NULL, NULL);
-             INSERT INTO rust_crate_glob_imports(topology_id, module_path, blob_id, binder_scope, import_ordinal, target_crate_key, target_module_path)
-             VALUES (2, 'crate', 2, 0, 0, x'0101010101010101010101010101010101010101010101010101010101010101', 'crate');
              INSERT OR REPLACE INTO resolution_producer_epochs(lang, producer_epoch) VALUES('rust', 'test');
-             INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(printf('%064d', 0), 'rust', 0, 1);",
+             INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(printf('%064d', 0), 'rust', 0, 1);
+             INSERT INTO workspace_file_versions
+                 (workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from)
+             VALUES (printf('%064d',0),'rust',0,'provider/src/lib.rs','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',printf('%064d',1),1),
+                    (printf('%064d',0),'rust',0,'consumer/src/lib.rs','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',printf('%064d',2),1);",
         )
         .unwrap();
         conn.execute(
@@ -13170,15 +16124,19 @@ mod rust_crate_row_plans {
              VALUES
                  (printf('%064d', 0), 'rust', 0, x'0101010101010101010101010101010101010101010101010101010101010101', zeroblob(32), 1, NULL, 1),
                  (printf('%064d', 0), 'rust', 0, x'0202020202020202020202020202020202020202020202020202020202020202', zeroblob(32), 1, NULL, 2);
-             INSERT INTO rust_resolution_unit_summary_versions(workspace_id, lang, generation, unit_key, profile_digest, valid_from, summary_id, manifest_file_version_id, topology_id)
+             INSERT INTO rust_resolution_unit_summary_versions(workspace_id, lang, generation, unit_key, profile_digest, valid_from, summary_id, manifest_file_version_id)
              VALUES
-                 (printf('%064d', 0), 'rust', 0, x'0101010101010101010101010101010101010101010101010101010101010101', zeroblob(32), 1, 1, NULL, 1),
-                 (printf('%064d', 0), 'rust', 0, x'0202020202020202020202020202020202020202020202020202020202020202', zeroblob(32), 1, 2, NULL, 2);
+                 (printf('%064d', 0), 'rust', 0, x'0101010101010101010101010101010101010101010101010101010101010101', zeroblob(32), 1, 1, NULL),
+                 (printf('%064d', 0), 'rust', 0, x'0202020202020202020202020202020202020202020202020202020202020202', zeroblob(32), 1, 2, NULL);
              INSERT INTO selected_workspace_revisions VALUES(printf('%064d', 0), 'rust', 0, 1);
              INSERT INTO selected_resolution_mounts(mount_ordinal, blob_id, storage_language, semantic_language, persisted_relative_path)
              VALUES (1, 1, 'rust', 'rust', 'provider/src/lib.rs'), (2, 2, 'rust', 'rust', 'consumer/src/lib.rs');",
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO rust_summary_coordinate_families VALUES(1,'placement_impl',?1),(2,'placement_impl',?1)",
+            [super::super::surface_relations::surface_list_digest("rust")],
+        ).unwrap();
         crate::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         let selected_count: i64 = conn
             .query_row(
@@ -13193,6 +16151,17 @@ mod rust_crate_row_plans {
         );
         conn.execute_batch(SELECTED_MODULE_PLACEMENTS_FILL_SQL)
             .unwrap();
+        conn.execute_batch(
+            "INSERT INTO rust_resolution_unit_summary_binding_owners
+             (summary_id,owner_handle,module_path,kind,member_ordinal,native_scope,closed)
+             VALUES(1,0,'crate','local',0,7,0);
+             INSERT INTO rust_resolution_unit_summary_binding_blockers
+             (summary_id,owner_handle,namespace,name,reason,boundary,evidence_unit_key,
+              evidence_module_path,evidence_kind,blocker_ordinal,evidence_form,evidence_member_ordinal,evidence_import_ordinal)
+             VALUES(1,0,'type','','UnsupportedImportTarget','workspace_local',
+              zeroblob(32),'crate','import',0,'local',0,0);",
+        ).unwrap();
+        let binding_pin = pinned("rust_point_binding_inventory");
         let gaps_pin = pinned("rust_unit_summary_gaps");
         let inv_pin = pinned("rust_published_open_inventory");
         let glob_queries = [
@@ -13202,13 +16171,58 @@ mod rust_crate_row_plans {
                 true,
             ),
             (pinned("rust_consulted_unit_reads_paths"), false),
+            (pinned("rust_prelude_open_owner"), true),
+            (pinned("rust_prelude_direct_glob"), true),
+            (pinned("rust_prelude_unselected_glob"), true),
+            (pinned("rust_prelude_local_external_glob"), true),
         ];
         for state in PlannerStatisticsState::BOTH {
             state.install(&conn);
+            let binding_plan = explain_pin(&conn, &binding_pin);
+            assert!(
+                binding_plan
+                    .iter()
+                    .any(|row| row.contains("SEARCH blocker USING PRIMARY KEY")
+                        && row.contains("summary_id=?")
+                        && row.contains("owner_handle=?")
+                        && row.contains("namespace=?")
+                        && row.contains("name=?")),
+                "{state}: scoped import blockers must seek their full binding key: {binding_plan:?}"
+            );
+            assert!(
+                !binding_plan
+                    .iter()
+                    .any(|row| row.contains("AUTOMATIC") || row.starts_with("SCAN blocker")),
+                "{state}: scoped import blockers must not scan or build indexes: {binding_plan:?}"
+            );
+            let refusal_marker = "INSERT INTO temp.selected_rust_unverified_summaries\n";
+            let refusal = crate::analyzer::store::rust_selected_units_fill_sql()
+                .split_once(refusal_marker)
+                .unwrap()
+                .1
+                .split_once(';')
+                .unwrap()
+                .0;
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {refusal_marker}{refusal}"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                plan.iter().any(|step| {
+                    step.starts_with("SEARCH versions USING") && step.contains("rel_path=?")
+                }) && plan.iter().all(|step| {
+                    !step.contains("AUTOMATIC")
+                        && (!step.starts_with("SCAN ") || step.starts_with("SCAN unit "))
+                }),
+                "{state} attachment refusal must seek versioned members by path: {plan:?}"
+            );
             let gaps_plan = explain_pin(&conn, &gaps_pin);
             assert!(
                 gaps_plan.iter().any(|row| {
-                    row.contains("SEARCH gap USING PRIMARY KEY")
+                    row.contains("SEARCH gap USING INDEX sqlite_autoindex_rust_resolution_unit_summary_gaps_1")
                         && row.contains("summary_id=?")
                         && row.contains("gap_kind=?")
                         && row.contains("subject>?")
@@ -13218,7 +16232,7 @@ mod rust_crate_row_plans {
             );
             assert!(
                 gaps_plan.iter().any(|row| {
-                    row.contains("SEARCH gap USING PRIMARY KEY")
+                    row.contains("SEARCH gap USING INDEX sqlite_autoindex_rust_resolution_unit_summary_gaps_1")
                         && row.contains("summary_id=?")
                         && row.contains("gap_kind=?")
                         && row.contains("subject=?")
@@ -13272,6 +16286,49 @@ mod rust_crate_row_plans {
                 );
             }
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn source_admission_refusals_seek_the_snapshot_prefix_amid_unrelated_refusals() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.conn.execute(|conn| {
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            for workspace in ["a".repeat(64), "b".repeat(64)] {
+                for lang in ["rust", "python"] {
+                    for ordinal in 1..=16 {
+                        conn.execute(
+                            "INSERT INTO workspace_source_refusals(workspace_id,lang,generation,rel_path,blob_oid,reason,valid_from)
+                             VALUES(?1,?2,1,?3,?4,jsonb('{\"kind\":\"too_large\"}'),1)",
+                            rusqlite::params![workspace, lang, format!("src/f{ordinal}.rs"), format!("{ordinal:040x}")],
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            let query = pinned("selected_source_admission_refusals");
+            for state in PlannerStatisticsState::BOTH {
+                state.install(conn);
+                let plan = explain_pin(conn, &query);
+                let mut statement = conn.prepare(&query.sql).unwrap();
+                let rows = statement
+                    .query_map(rusqlite::params_from_iter(&query.params), |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(rows.len(), 16, "{state}: only the pinned snapshot's refusals qualify: {rows:?}");
+                assert!(
+                    plan.iter().any(|step| step.starts_with("SEARCH")
+                        && step.contains("workspace_source_refusals")
+                        && step.contains("workspace_id=? AND lang=? AND generation=?")),
+                    "{state} refusals must seek the snapshot prefix: {plan:#?}"
+                );
+                assert!(
+                    plan.iter().all(|step| !step.starts_with("SCAN") && !step.contains("AUTOMATIC")),
+                    "{state} refusals must not scan or build automatic indexes: {plan:#?}"
+                );
+            }
+        });
     }
 }
 

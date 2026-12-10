@@ -1,21 +1,29 @@
-//! Key-precise container cells for closed local containers (#10989).
+//! Key- and position-precise container cells for closed local containers
+//! (#10989).
 //!
 //! A container created in this procedure by an argument-free constructor,
 //! whose every other use is the receiver of a call with a complete pack
-//! collection-flow contract, is fully described by those contracts. Each Keyed
-//! contract transfer that names one entry by a constant key then becomes a
-//! store into, or a load from, that key's `Property` cell on the container's
-//! allocation, published at the call's normal continuation. The plan then
-//! drops the call's summary transfers into and out of the receiver there,
-//! which would collapse every entry back onto the container object.
+//! collection-flow contract, is fully described by those contracts. Each
+//! contract transfer that names one entry of the container then becomes a
+//! store into, or a load from, a cell on the container's allocation,
+//! published at the call's normal continuation. The plan then drops the
+//! call's summary transfers into and out of the receiver there, which would
+//! collapse every entry back onto the container object.
+//!
+//! A Keyed container (a map) names an entry by a constant key, and each key
+//! is its own `Property` cell. A Sequence container (a list) names an element
+//! by position, and insertions and removals shift later positions. Its calls
+//! are simulated in program order: every inserted or replacing element gets a
+//! fresh insertion ordinal, which is its `Index` cell, and the simulation keeps the
+//! ordinal at each position. Ordinals are never reused, so no store needs to
+//! kill another.
 //!
 //! The proof fails closed: any other reference to the container, a call
 //! without a contract, a contract with a callback, a used result the contract
-//! does not write, a transfer this binder does not understand, or a key that
-//! is not a constant leaves every call on that container to its summary.
-//!
-//! This is the Milestone 0 prototype of the shared closed-container proof:
-//! it handles Keyed entry values with constant string keys only.
+//! does not write, a transfer this binder does not understand, a key or
+//! position that is not a constant, or a sequence whose contents differ
+//! between the paths that reach one of its calls leaves every call on that
+//! container to its summary.
 
 use super::*;
 
@@ -23,15 +31,18 @@ use brokk_bifrost_core::hash::HashSet;
 
 use crate::analyzer::semantic::ir::AllocationKind;
 use crate::analyzer::semantic::ir::CallContinuationKind;
+use crate::analyzer::semantic::{CallSiteHandle, CallSiteId, ProgramPointId, SemanticCallSite};
 use crate::analyzer::semantic::{CollectionCellBinding, CollectionCellTransfer};
-use crate::analyzer::semantic_model::CollectionFlowContract;
-use crate::analyzer::semantic_model::csmi::{
-    CsmiCollectionFlowTransfer, CsmiInputBoundaryRoot, CsmiOutputBoundaryRoot, CsmiProjection,
-    CsmiProjectionStep,
+use brokk_bifrost_semantic_api::analyzer::semantic_model::CollectionFlowContract;
+use brokk_bifrost_semantic_api::analyzer::semantic_model::csmi::{
+    CsmiCollectionFlowBoundaryRoot, CsmiCollectionFlowIndex, CsmiCollectionFlowSequenceEffect,
+    CsmiCollectionFlowShape, CsmiCollectionFlowTransfer, CsmiInputBoundaryRoot,
+    CsmiOutputBoundaryRoot, CsmiProjection, CsmiProjectionStep,
 };
 
 /// Bind every closed local container of `procedure` whose calls all carry a
-/// complete Keyed contract. Calls on other containers are left alone.
+/// complete Keyed or Sequence contract. Calls on other containers are left
+/// alone.
 pub(super) fn closed_container_cells(
     host: &dyn RelationProjectionHost,
     procedure: &ProcedureHandle,
@@ -82,6 +93,7 @@ pub(super) fn closed_container_cells(
         if escapes(semantics, &aliases, constructor.id, &receiver_calls) {
             continue;
         }
+        let constructor_id = constructor.id;
         let constructor = procedure
             .call_site_handle(constructor.id)
             .expect("a projected call exists");
@@ -98,20 +110,39 @@ pub(super) fn closed_container_cells(
             };
             contracts.push((call, handle, contract));
         }
-        // The cells hold entry values only. An entry's key is observable
-        // only through a contract that reads `entry-key` (a key view, an
-        // entry iteration), so writes to it may be dropped exactly when no
-        // call on this container reads one.
-        if contracts
-            .iter()
-            .any(|(_, _, contract)| reads_entry_keys(contract))
-        {
+        // Every contract must describe the same kind of container. A
+        // contract that names neither shape for its receiver describes
+        // something this binder does not model.
+        let Some(kind) = container_kind(contracts.iter().map(|(_, _, contract)| &**contract))
+        else {
             continue;
-        }
+        };
+        let cells = match kind {
+            ContainerKind::Keyed => {
+                // The cells hold entry values only. An entry's key is
+                // observable only through a contract that reads `entry-key`
+                // (a key view, an entry iteration), so writes to it may be
+                // dropped exactly when no call on this container reads one.
+                if contracts
+                    .iter()
+                    .any(|(_, _, contract)| reads_entry_keys(contract))
+                {
+                    continue;
+                }
+                CellResolver::Keyed { knowledge }
+            }
+            ContainerKind::Sequence => {
+                let Some(positions) = simulate_sequence(semantics, constructor_id, &contracts)
+                else {
+                    continue;
+                };
+                CellResolver::Sequence { positions }
+            }
+        };
         let mut calls = Vec::with_capacity(contracts.len());
         for (call, handle, contract) in contracts {
             let Some(transfers) =
-                bind_keyed_transfers(procedure, call, allocation.id, &contract, knowledge, limits)?
+                bind_transfers(procedure, call, allocation.id, &contract, &cells, limits)?
             else {
                 continue 'allocations;
             };
@@ -120,6 +151,333 @@ pub(super) fn closed_container_cells(
         bindings.extend(calls);
     }
     Ok(bindings)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContainerKind {
+    Keyed,
+    Sequence,
+}
+
+/// The kind every contract's input receiver root declares, or `None` when
+/// one declares no receiver shape, another shape, or a different kind.
+fn container_kind<'a>(
+    contracts: impl Iterator<Item = &'a CollectionFlowContract>,
+) -> Option<ContainerKind> {
+    let mut kinds = contracts.map(|contract| {
+        let receiver = contract.payload.roots.iter().find(|root| {
+            matches!(
+                root.root,
+                CsmiCollectionFlowBoundaryRoot::Input(CsmiInputBoundaryRoot::Receiver(_))
+            )
+        })?;
+        match receiver.shape {
+            CsmiCollectionFlowShape::Keyed { .. } if contract.payload.sequence_effect.is_none() => {
+                Some(ContainerKind::Keyed)
+            }
+            CsmiCollectionFlowShape::Sequence { .. } => Some(ContainerKind::Sequence),
+            _ => None,
+        }
+    });
+    let first = kinds.next()??;
+    kinds.all(|kind| kind == Some(first)).then_some(first)
+}
+
+/// The most modeled calls one closed sequence container may have and still be
+/// simulated position by position.
+const MAX_SEQUENCE_CALLS: usize = 64;
+
+/// The positions of a sequence container as each of its calls sees them: for
+/// each call, the insertion ordinals at positions 0, 1, ... before the call,
+/// and after it. `None` when any call's positions are not one fixed list.
+///
+/// The simulation is a forward data-flow pass over the procedure's control
+/// flow. Every point holds the list that reaches it, and two different lists
+/// meeting at a join, as a loop that inserts would make them, are unknown.
+/// The allocation must not be in a cycle, so one invocation of the procedure
+/// creates at most one object at this site and every alias holds that object.
+///
+/// Every point retains its own list, so a container with more than
+/// [`MAX_SEQUENCE_CALLS`] modeled calls is not simulated: each call adds at
+/// most one position, which bounds the retained state by the point count
+/// times that limit.
+fn simulate_sequence(
+    semantics: &crate::analyzer::semantic::ProcedureSemantics,
+    constructor: CallSiteId,
+    contracts: &[(
+        &SemanticCallSite,
+        CallSiteHandle,
+        Arc<CollectionFlowContract>,
+    )],
+) -> Option<HashMap<CallSiteId, SequencePositions>> {
+    #[derive(Clone, PartialEq, Eq)]
+    enum Contents {
+        /// No path to this point has run the constructor.
+        Absent,
+        Known(Vec<u32>),
+        Unknown,
+    }
+    fn join(left: &Contents, right: &Contents) -> Contents {
+        match (left, right) {
+            // Every alias has no other definition, so a path that has not
+            // run the constructor reaches no call on the object.
+            (Contents::Absent, other) | (other, Contents::Absent) => other.clone(),
+            (Contents::Known(left), Contents::Known(right)) if left == right => {
+                Contents::Known(left.clone())
+            }
+            _ => Contents::Unknown,
+        }
+    }
+    if contracts.len() > MAX_SEQUENCE_CALLS {
+        return None;
+    }
+    let constructor_point = semantics.call_site(constructor)?.point;
+    if reaches(semantics, constructor_point, constructor_point) {
+        return None;
+    }
+    // Each call that inserts or replaces gets its own ordinal: its index among the
+    // container's calls. A call reached twice with different contents is
+    // unknown, so no ordinal is inserted twice.
+    let calls = contracts
+        .iter()
+        .enumerate()
+        .map(|(ordinal, (call, _, contract))| {
+            let ordinal = u32::try_from(ordinal).expect("a call ordinal fits u32");
+            (call.id, (*call, ordinal, contract.payload.sequence_effect))
+        })
+        .collect::<HashMap<_, _>>();
+    let mut before: HashMap<CallSiteId, Contents> = HashMap::new();
+    let mut reaching: HashMap<ProgramPointId, Contents> =
+        HashMap::from_iter([(semantics.entry_point(), Contents::Absent)]);
+    let mut worklist = VecDeque::from([semantics.entry_point()]);
+    while let Some(point_id) = worklist.pop_front() {
+        let mut contents = reaching[&point_id].clone();
+        let point = semantics.point(point_id)?;
+        for event in &point.events {
+            let SemanticEffect::CallContinuation { call_site, kind } = &event.effect else {
+                continue;
+            };
+            match (calls.get(call_site), kind) {
+                (None, CallContinuationKind::Normal) if *call_site == constructor => {
+                    contents = Contents::Known(Vec::new());
+                }
+                (Some((call, ordinal, effect)), CallContinuationKind::Normal) => {
+                    let seen = before.entry(*call_site).or_insert(Contents::Absent);
+                    *seen = join(seen, &contents);
+                    contents = match &contents {
+                        Contents::Known(positions) => {
+                            match apply_sequence_effect(
+                                semantics, call, *ordinal, *effect, positions,
+                            ) {
+                                Some(after) => Contents::Known(after),
+                                None => Contents::Unknown,
+                            }
+                        }
+                        _ => Contents::Unknown,
+                    };
+                }
+                // A call that failed may have changed the list or not.
+                (Some(_), _) => contents = Contents::Unknown,
+                _ => {}
+            }
+        }
+        for (_, edge) in semantics.successor_edges(point_id) {
+            let previous = reaching.get(&edge.target_point);
+            let joined =
+                previous.map_or_else(|| contents.clone(), |previous| join(previous, &contents));
+            if previous != Some(&joined) {
+                reaching.insert(edge.target_point, joined);
+                worklist.push_back(edge.target_point);
+            }
+        }
+    }
+    let mut positions = HashMap::with_capacity(calls.len());
+    for (call_site, (call, ordinal, effect)) in &calls {
+        let Some(Contents::Known(before)) = before.get(call_site) else {
+            return None;
+        };
+        let after = apply_sequence_effect(semantics, call, *ordinal, *effect, before)?;
+        positions.insert(
+            *call_site,
+            SequencePositions {
+                before: before.clone(),
+                after,
+            },
+        );
+    }
+    Some(positions)
+}
+
+/// The insertion ordinals at each position before and after one call.
+struct SequencePositions {
+    before: Vec<u32>,
+    after: Vec<u32>,
+}
+
+/// The positions after `call` applies `effect` to `before`, or `None` when
+/// a position is not a constant or is out of range, where the call throws.
+fn apply_sequence_effect(
+    semantics: &crate::analyzer::semantic::ProcedureSemantics,
+    call: &SemanticCallSite,
+    ordinal: u32,
+    effect: Option<CsmiCollectionFlowSequenceEffect>,
+    before: &[u32],
+) -> Option<Vec<u32>> {
+    let mut after = before.to_vec();
+    match effect {
+        None => {}
+        Some(CsmiCollectionFlowSequenceEffect::Insert {
+            index: CsmiCollectionFlowIndex::Last,
+        }) => after.push(ordinal),
+        Some(CsmiCollectionFlowSequenceEffect::Insert {
+            index: CsmiCollectionFlowIndex::Parameter { position },
+        }) => {
+            let index = constant_position(semantics, call, position)?;
+            if index > after.len() {
+                return None;
+            }
+            after.insert(index, ordinal);
+        }
+        Some(CsmiCollectionFlowSequenceEffect::Remove {
+            index: CsmiCollectionFlowIndex::Parameter { position },
+        }) => {
+            let index = constant_position(semantics, call, position)?;
+            if index >= after.len() {
+                return None;
+            }
+            after.remove(index);
+        }
+        Some(CsmiCollectionFlowSequenceEffect::Replace {
+            index: CsmiCollectionFlowIndex::Parameter { position },
+        }) => {
+            // The new element gets its own ordinal, so the old element's
+            // contents stay behind in its cell without a kill.
+            let index = constant_position(semantics, call, position)?;
+            *after.get_mut(index)? = ordinal;
+        }
+        // Validation refuses every other effect.
+        Some(_) => return None,
+    }
+    Some(after)
+}
+
+/// Whether `target` is reachable from `start` along one or more edges.
+fn reaches(
+    semantics: &crate::analyzer::semantic::ProcedureSemantics,
+    start: ProgramPointId,
+    target: ProgramPointId,
+) -> bool {
+    let mut seen = HashSet::default();
+    let mut stack = semantics
+        .successor_edges(start)
+        .map(|(_, edge)| edge.target_point)
+        .collect::<Vec<_>>();
+    while let Some(point) = stack.pop() {
+        if point == target {
+            return true;
+        }
+        if seen.insert(point) {
+            stack.extend(
+                semantics
+                    .successor_edges(point)
+                    .map(|(_, edge)| edge.target_point),
+            );
+        }
+    }
+    false
+}
+
+/// The value of the integer argument at `position` of `call`.
+fn constant_position(
+    semantics: &crate::analyzer::semantic::ProcedureSemantics,
+    call: &SemanticCallSite,
+    position: u32,
+) -> Option<usize> {
+    let crate::analyzer::semantic::RuntimeArgument::Bound { argument, .. } = call.runtime_argument(
+        position as usize,
+        crate::analyzer::semantic::default_positional_width,
+    ) else {
+        return None;
+    };
+    match semantics.value(argument.value)?.kind {
+        SemanticValueKind::UnsignedInteger(value) => usize::try_from(value).ok(),
+        _ => None,
+    }
+}
+
+/// How a container's projections name its cells.
+enum CellResolver<'a> {
+    /// Each constant key of `entry{key: parameter n} . entry-value` is a
+    /// `Property` cell.
+    Keyed {
+        knowledge: &'a dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge,
+    },
+    /// Each insertion ordinal is an `Index` cell, found through the positions
+    /// each call sees.
+    Sequence {
+        positions: HashMap<CallSiteId, SequencePositions>,
+    },
+}
+
+impl CellResolver<'_> {
+    /// The cells a receiver projection of `call` names, or `None` when the
+    /// projection is not one this binder understands or its key or position
+    /// is not a constant. `output` selects the receiver after the call.
+    fn cells(
+        &self,
+        semantics: &crate::analyzer::semantic::ProcedureSemantics,
+        call: &SemanticCallSite,
+        projection: &CsmiProjection,
+        output: bool,
+    ) -> Option<Vec<AccessSelectorDraft>> {
+        match self {
+            Self::Keyed { knowledge } => {
+                let key_position = entry_value_key(projection)?;
+                let crate::analyzer::semantic::RuntimeArgument::Bound { argument, .. } = call
+                    .runtime_argument(
+                        key_position as usize,
+                        crate::analyzer::semantic::default_positional_width,
+                    )
+                else {
+                    return None;
+                };
+                let key = constant_string(semantics, argument.value, *knowledge)?;
+                Some(vec![AccessSelectorDraft::Property(key)])
+            }
+            Self::Sequence { positions } => {
+                let [step] = projection.steps.as_slice() else {
+                    return None;
+                };
+                if step.kind != "element" {
+                    return None;
+                }
+                let positions = positions.get(&call.id)?;
+                let positions = if output {
+                    &positions.after
+                } else {
+                    &positions.before
+                };
+                let ordinals = match step.index_selector()? {
+                    CsmiCollectionFlowIndex::All => positions.clone(),
+                    CsmiCollectionFlowIndex::Parameter { position } => {
+                        vec![*positions.get(constant_position(semantics, call, position)?)?]
+                    }
+                    CsmiCollectionFlowIndex::Last if output => vec![*positions.last()?],
+                    CsmiCollectionFlowIndex::Last => return None,
+                };
+                Some(
+                    ordinals
+                        .into_iter()
+                        .map(|ordinal| AccessSelectorDraft::Index {
+                            value: None,
+                            constant: Some(u128::from(ordinal)),
+                            identity: crate::analyzer::semantic::IndexedLocationIdentity::Element,
+                        })
+                        .collect(),
+                )
+            }
+        }
+    }
 }
 
 /// The values that hold the allocation: its result and every value an
@@ -249,14 +607,14 @@ fn value_is_used(
     })
 }
 
-/// The cell stores and loads one call's Keyed contract describes, or `None`
-/// when any transfer names something other than one constant key's value.
-fn bind_keyed_transfers(
+/// The cell stores and loads one call's contract describes, or `None` when
+/// any transfer names something other than cells `cells` resolves.
+fn bind_transfers(
     procedure: &ProcedureHandle,
-    call: &crate::analyzer::semantic::SemanticCallSite,
+    call: &SemanticCallSite,
     allocation: crate::analyzer::semantic::AllocationId,
     contract: &CollectionFlowContract,
-    knowledge: &dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge,
+    cells: &CellResolver<'_>,
     limits: crate::analyzer::semantic::OracleLimits,
 ) -> Result<Option<Vec<CollectionCellTransfer>>, SemanticProviderError> {
     // The plan drops the summary's receiver transfers for a bound call, so
@@ -299,26 +657,29 @@ fn bind_keyed_transfers(
         return Ok(None);
     };
     let event_index = u32::try_from(event_index).expect("an event index fits u32");
-    let cell = |key_position: u32| -> Result<Option<ValueFlowEndpoint>, SemanticProviderError> {
-        let Some(argument) = call.arguments.get(key_position as usize) else {
+    let locations = |projection: &CsmiProjection,
+                     output: bool|
+     -> Result<Option<Vec<ValueFlowEndpoint>>, SemanticProviderError> {
+        let Some(selectors) = cells.cells(procedure.semantics(), call, projection, output) else {
             return Ok(None);
         };
-        let Some(key) = constant_string(procedure.semantics(), argument.value, knowledge) else {
-            return Ok(None);
-        };
-        let (location, summary) = materialize_abstract_location(
-            procedure,
-            AccessPathDraft {
-                original_cell: None,
-                root: AccessPathRootDraft::Allocation(allocation),
-                selectors: vec![AccessSelectorDraft::Property(key)],
-                tail: AccessPathTail::Exact,
-                opaque_prefix: false,
-            },
-            limits,
-        )?;
-        assert!(!summary, "a one-selector allocation path is exact");
-        Ok(Some(ValueFlowEndpoint::Location(Box::new(location))))
+        let mut locations = Vec::with_capacity(selectors.len());
+        for selector in selectors {
+            let (location, summary) = materialize_abstract_location(
+                procedure,
+                AccessPathDraft {
+                    original_cell: None,
+                    root: AccessPathRootDraft::Allocation(allocation),
+                    selectors: vec![selector],
+                    tail: AccessPathTail::Exact,
+                    opaque_prefix: false,
+                },
+                limits,
+            )?;
+            assert!(!summary, "a one-selector allocation path is exact");
+            locations.push(ValueFlowEndpoint::Location(Box::new(location)));
+        }
+        Ok(Some(locations))
     };
     let mut transfers = Vec::new();
     for transfer in &contract.payload.transfers {
@@ -326,62 +687,62 @@ fn bind_keyed_transfers(
             // The container proof checked that no call reads entry keys.
             continue;
         }
-        let (source, target) = match (
+        match (
             &transfer.source.root,
             transfer.source.projection.as_ref(),
             &transfer.destination.root,
             transfer.destination.projection.as_ref(),
         ) {
-            // value -> receiver.entry{key: parameter n}.entry-value
+            // value -> receiver . <cell>
             (
                 CsmiInputBoundaryRoot::Parameter(parameter),
                 None,
                 CsmiOutputBoundaryRoot::Receiver(_),
                 Some(projection),
             ) => {
-                let Some(key) = entry_value_key(projection) else {
-                    return Ok(None);
-                };
-                let Some(value) = call.arguments.get(parameter.position as usize) else {
-                    return Ok(None);
-                };
-                let Some(cell) = cell(key)? else {
-                    return Ok(None);
-                };
-                (
-                    ValueFlowEndpoint::for_value(value_handle(procedure, value.value)?),
-                    cell,
+                let crate::analyzer::semantic::RuntimeArgument::Bound {
+                    argument: value, ..
+                } = call.runtime_argument(
+                    parameter.position as usize,
+                    crate::analyzer::semantic::default_positional_width,
                 )
+                else {
+                    return Ok(None);
+                };
+                let Some(targets) = locations(projection, true)? else {
+                    return Ok(None);
+                };
+                let source = ValueFlowEndpoint::for_value(value_handle(procedure, value.value)?);
+                transfers.extend(targets.into_iter().map(|target| CollectionCellTransfer {
+                    point: point.clone(),
+                    event_index,
+                    source: source.clone(),
+                    target,
+                }));
             }
-            // receiver.entry{key: parameter n}.entry-value -> result
+            // receiver . <cell> -> result
             (
                 CsmiInputBoundaryRoot::Receiver(_),
                 Some(projection),
                 CsmiOutputBoundaryRoot::Result(result),
                 None,
             ) if result.position == 0 => {
-                let Some(key) = entry_value_key(projection) else {
-                    return Ok(None);
-                };
                 let Some(value) = call.result else {
                     return Ok(None);
                 };
-                let Some(cell) = cell(key)? else {
+                let Some(sources) = locations(projection, false)? else {
                     return Ok(None);
                 };
-                (
-                    cell,
-                    ValueFlowEndpoint::for_value(value_handle(procedure, value)?),
-                )
+                let target = ValueFlowEndpoint::for_value(value_handle(procedure, value)?);
+                transfers.extend(sources.into_iter().map(|source| CollectionCellTransfer {
+                    point: point.clone(),
+                    event_index,
+                    source,
+                    target: target.clone(),
+                }));
             }
             _ => return Ok(None),
-        };
-        transfers.push(CollectionCellTransfer {
-            point: point.clone(),
-            event_index,
-            source,
-            target,
-        });
+        }
     }
     Ok(Some(transfers))
 }

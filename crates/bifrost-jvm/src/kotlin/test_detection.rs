@@ -36,8 +36,9 @@ use crate::kotlin::syntax::{
 };
 use brokk_bifrost_core::analyzer::common::node_source_text as node_text;
 use brokk_bifrost_core::analyzer::model::{TestAssertionSmell, TestAssertionWeights};
-use brokk_bifrost_core::analyzer::test_assertions::{
-    TestAssertionSignal, append_test_assertion_findings, compact_assertion_excerpt,
+use brokk_bifrost_core::analyzer::test_assertions::CommonTestAssertionKind as Common;
+use brokk_bifrost_core::analyzer::test_detection::{
+    self, AssertionShape, TestCase, TestCaseMatch, TestSyntax,
 };
 use brokk_bifrost_core::analyzer::tree_walk::{first_named_child_of_kind, named_children};
 use brokk_bifrost_core::analyzer::{CodeUnitIndex, Language, ProjectFile, test_paths};
@@ -100,26 +101,9 @@ const KOTLIN_CONSTANT_LITERAL_KINDS: &[&str] = &[
     "unsigned_literal",
 ];
 
-const KIND_JUNIT: &str = "junit-assertion";
-const KIND_MOCK_VERIFICATION: &str = "mock-verification";
-const KIND_MEANINGFUL: &str = "meaningful-assertion";
-const KIND_CONSTANT_TRUTH: &str = "constant-truth";
-const KIND_CONSTANT_EQUALITY: &str = "constant-equality";
-const KIND_SELF_COMPARISON: &str = "self-comparison";
-const KIND_NULLNESS_ONLY: &str = "nullness-only";
-const KIND_OVERSPECIFIED_LITERAL: &str = "overspecified-literal";
-
-const TEST_ASSERTION_EXCERPT_MAX_LEN: usize = 180;
-
 /// Whether a Kotlin file contains any recognized test-framework evidence.
 pub fn kotlin_contains_tests(root: Node<'_>, source: &str) -> bool {
-    crate::test_detection::contains_test_node(root, |node| match node.kind() {
-        "annotation" => kotlin_test_annotation(node, source),
-        kind if KOTLIN_CLASS_LIKE_KINDS.contains(&kind) => kotlin_test_spec_supertype(node, source),
-        "call_expression" => kotlin_test_dsl_call(node, source),
-        "infix_expression" => kotlin_test_should_block(node, source),
-        _ => false,
-    })
+    test_detection::tree_contains_tests(root, source, &KotlinSyntax { analyzer: None })
 }
 
 /// Test evidence used only for a directly changed file. Kotlin compiler box
@@ -183,12 +167,179 @@ fn kotlin_test_should_block(node: Node<'_>, source: &str) -> bool {
         && right.kind() == "lambda_literal"
 }
 
-/// One test-case body discovered by [`collect_kotlin_test_cases`], together
-/// with the line span used to look up its enclosing declaration.
-struct KotlinTestCase<'tree> {
-    body: Node<'tree>,
-    start_row: usize,
-    end_row: usize,
+struct KotlinSyntax<'a> {
+    analyzer: Option<&'a dyn CodeUnitIndex>,
+}
+
+impl TestSyntax for KotlinSyntax<'_> {
+    fn test_case<'tree>(&self, node: Node<'tree>, source: &'tree str) -> TestCaseMatch<'tree> {
+        let body = match node.kind() {
+            "function_declaration" if kotlin_function_is_junit_test(node, source) => {
+                kotlin_function_body_node(node)
+            }
+            "call_expression" if kotlin_test_dsl_call(node, source) => {
+                kotlin_call_trailing_lambda_body(node)
+            }
+            _ => None,
+        };
+        match body {
+            Some(body) => TestCaseMatch::Test(TestCase {
+                name: String::new(),
+                node,
+                body,
+            }),
+            None => TestCaseMatch::NotTest,
+        }
+    }
+
+    fn is_test_evidence(&self, node: Node<'_>, source: &str) -> bool {
+        match node.kind() {
+            "annotation" => kotlin_test_annotation(node, source),
+            kind if KOTLIN_CLASS_LIKE_KINDS.contains(&kind) => {
+                kotlin_test_spec_supertype(node, source)
+            }
+            "call_expression" => kotlin_test_dsl_call(node, source),
+            "infix_expression" => kotlin_test_should_block(node, source),
+            _ => false,
+        }
+    }
+
+    // String literals are not foreign: interpolated expressions run as part
+    // of the test, and plain string contents hold no call nodes.
+    fn is_foreign_scope(&self, node: Node<'_>, _: &str) -> bool {
+        matches!(
+            node.kind(),
+            "function_declaration" | "class_declaration" | "object_declaration"
+        )
+    }
+
+    fn assertion<'tree>(
+        &self,
+        node: Node<'tree>,
+        source: &str,
+        weights: &TestAssertionWeights,
+    ) -> Option<AssertionShape<'tree>> {
+        if node.kind() == "infix_expression" {
+            let children = named_children(node);
+            let [left, operator, right] = children.as_slice() else {
+                return None;
+            };
+            if operator.kind() == "simple_identifier"
+                && KOTEST_SHOULD_INFIX.contains(&kotlin_identifier_text(*operator, source))
+            {
+                // A negative matcher only excludes a value, so it pins no
+                // expected output to over-specify; constant and identical
+                // operands still fix its result.
+                if kotlin_identifier_text(*operator, source).starts_with("shouldNot") {
+                    let shape = test_detection::comparison_assertion_shape(
+                        *left,
+                        *right,
+                        Common::Meaningful,
+                        source,
+                        weights,
+                        self,
+                    );
+                    return Some(match shape {
+                        AssertionShape::Classified { .. } => {
+                            AssertionShape::Common(Common::Meaningful)
+                        }
+                        shape => shape,
+                    });
+                }
+                return Some(AssertionShape::ExpectedComparison {
+                    actual: *left,
+                    expected: *right,
+                    otherwise: Common::Meaningful,
+                });
+            }
+            return None;
+        }
+        if node.kind() != "call_expression" {
+            return None;
+        }
+        let callee = kotlin_callee(node)?;
+        if callee.kind() != "simple_identifier" {
+            return None;
+        }
+        let name = kotlin_identifier_text(callee, source);
+        let args = kotlin_call_argument_exprs(node);
+        if KOTLIN_TEST_ASSERTION_CALLS.contains(&name) {
+            // Positional operands are named only by convention, so both are
+            // checked; named arguments are resolved by label first.
+            if matches!(name, "assertEquals" | "assertSame")
+                && let Some((expected, actual)) = kotlin_equality_operands(node, source)
+            {
+                let shape = test_detection::comparison_assertion_shape(
+                    expected,
+                    actual,
+                    Common::Meaningful,
+                    source,
+                    weights,
+                    self,
+                );
+                if !matches!(shape, AssertionShape::Common(Common::Meaningful)) {
+                    return Some(shape);
+                }
+            }
+            if matches!(name, "assertTrue" | "assertFalse")
+                && args.last().is_some_and(|arg| {
+                    (name == "assertTrue" && node_text(*arg, source) == "true")
+                        || (name == "assertFalse" && node_text(*arg, source) == "false")
+                })
+            {
+                return Some(AssertionShape::Common(Common::ConstantTruth));
+            }
+            if KOTLIN_SHALLOW_ASSERTION_CALLS.contains(&name) && args.len() <= 2 {
+                return Some(AssertionShape::Common(Common::NullnessOnly));
+            }
+            return Some(AssertionShape::Classified {
+                kind: "junit-assertion".into(),
+                score: 0,
+                shallow: KOTLIN_SHALLOW_ASSERTION_CALLS.contains(&name),
+                meaningful: !KOTLIN_SHALLOW_ASSERTION_CALLS.contains(&name),
+                reasons: vec!["meaningful-assertion".into()],
+            });
+        }
+        let kind = if KOTLIN_MOCK_VERIFY_CALLS.contains(&name) {
+            "mock-verification"
+        } else if KOTLIN_THROW_ASSERTION_CALLS.contains(&name) {
+            "junit-assertion"
+        } else {
+            return None;
+        };
+        Some(AssertionShape::Classified {
+            kind: kind.into(),
+            score: 0,
+            shallow: false,
+            meaningful: true,
+            reasons: vec!["meaningful-assertion".into()],
+        })
+    }
+
+    fn is_constant_literal(&self, node: Node<'_>, _: &str) -> bool {
+        is_constant_kotlin_expression(node)
+    }
+
+    fn static_string_len(&self, node: Node<'_>, source: &str) -> Option<usize> {
+        // A raw string has three-quote delimiters on each side.
+        (node.kind() == "string_literal" && is_constant_kotlin_expression(node)).then(|| {
+            let text = node_text(node, source);
+            let delimiters = if text.starts_with("\"\"\"") { 6 } else { 2 };
+            text.len().saturating_sub(delimiters)
+        })
+    }
+
+    fn symbol(&self, file: &ProjectFile, case: &TestCase<'_>) -> String {
+        self.analyzer
+            .and_then(|a| {
+                a.enclosing_code_unit(
+                    file,
+                    &brokk_bifrost_core::analyzer::tree_walk::node_range(case.node),
+                )
+            })
+            .map(|cu| cu.fq_name())
+            .unwrap_or_else(|| rel_path_string(file))
+    }
 }
 
 pub fn detect_kotlin_test_assertion_smells(
@@ -200,13 +351,17 @@ pub fn detect_kotlin_test_assertion_smells(
     let Some(tree) = parse_kotlin_tree_for_tests(source) else {
         return Vec::new();
     };
-    let mut cases = Vec::new();
-    collect_kotlin_test_cases(tree.root_node(), source, &mut cases);
-
-    let mut findings = Vec::new();
-    for case in cases {
-        analyze_kotlin_test_case(analyzer, file, source, case, weights, &mut findings);
-    }
+    let mut findings = test_detection::detect_test_assertion_smells(
+        file,
+        tree.root_node(),
+        source,
+        weights,
+        &KotlinSyntax {
+            analyzer: Some(analyzer),
+        },
+        usize::MAX,
+    )
+    .findings;
     findings.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
@@ -219,277 +374,15 @@ pub fn detect_kotlin_test_assertion_smells(
 fn parse_kotlin_tree_for_tests(source: &str) -> Option<tree_sitter::Tree> {
     crate::kotlin::language::parse_tree(source)
 }
-
-fn collect_kotlin_test_cases<'tree>(
-    root: Node<'tree>,
-    source: &str,
-    out: &mut Vec<KotlinTestCase<'tree>>,
-) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        match node.kind() {
-            "function_declaration" if kotlin_function_is_junit_test(node, source) => {
-                if let Some(body) = kotlin_function_body_node(node) {
-                    out.push(KotlinTestCase {
-                        body,
-                        start_row: node.start_position().row,
-                        end_row: node.end_position().row,
-                    });
-                }
-            }
-            "call_expression" if kotlin_test_dsl_call(node, source) => {
-                if let Some(body) = kotlin_call_trailing_lambda_body(node) {
-                    out.push(KotlinTestCase {
-                        body,
-                        start_row: node.start_position().row,
-                        end_row: node.end_position().row,
-                    });
-                }
-            }
-            _ => {}
-        }
-        stack.extend(named_children(node));
-    }
-}
-
 fn kotlin_function_is_junit_test(function: Node<'_>, source: &str) -> bool {
     KOTLIN_TEST_ANNOTATIONS
         .iter()
         .any(|name| kotlin_declaration_has_annotation(function, name, source))
 }
-
 fn kotlin_function_body_node(function: Node<'_>) -> Option<Node<'_>> {
     named_children(function)
         .into_iter()
         .find(|child| child.kind() == "function_body")
-}
-
-fn analyze_kotlin_test_case(
-    analyzer: &dyn CodeUnitIndex,
-    file: &ProjectFile,
-    source: &str,
-    case: KotlinTestCase<'_>,
-    weights: &TestAssertionWeights,
-    out: &mut Vec<TestAssertionSmell>,
-) {
-    let mut calls = Vec::new();
-    collect_nodes_by_kind(case.body, "call_expression", &mut calls);
-    let mut infixes = Vec::new();
-    collect_nodes_by_kind(case.body, "infix_expression", &mut infixes);
-
-    let enclosing = analyzer
-        .enclosing_code_unit_for_lines(file, case.start_row, case.end_row)
-        .map(|cu| cu.fq_name())
-        .unwrap_or_else(|| rel_path_string(file));
-
-    let mut assertions: Vec<KotlinAssertionSignal> = calls
-        .into_iter()
-        .filter_map(|call| kotlin_call_assertion_signal(call, source, weights))
-        .collect();
-    assertions.extend(
-        infixes
-            .into_iter()
-            .filter_map(|infix| kotlin_infix_assertion_signal(infix, source, weights)),
-    );
-
-    let assertions: Vec<_> = assertions
-        .into_iter()
-        .map(|assertion| TestAssertionSignal {
-            kind: assertion.kind,
-            score: assertion.score,
-            shallow: assertion.shallow,
-            meaningful: false,
-            reasons: vec![assertion.reason],
-            excerpt: assertion.excerpt,
-            start_byte: assertion.start_byte,
-        })
-        .collect();
-    append_test_assertion_findings(
-        file,
-        enclosing,
-        compact_assertion_excerpt(node_text(case.body, source), TEST_ASSERTION_EXCERPT_MAX_LEN),
-        case.body.start_byte(),
-        &assertions,
-        weights,
-        out,
-    );
-}
-
-#[derive(Clone)]
-struct KotlinAssertionSignal {
-    kind: String,
-    score: i32,
-    shallow: bool,
-    reason: String,
-    excerpt: String,
-    start_byte: usize,
-}
-
-fn kotlin_call_assertion_signal(
-    call: Node<'_>,
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> Option<KotlinAssertionSignal> {
-    let callee = kotlin_callee(call)?;
-    if callee.kind() != "simple_identifier" {
-        return None;
-    }
-    let name = kotlin_identifier_text(callee, source);
-    let text = compact_assertion_excerpt(node_text(call, source), TEST_ASSERTION_EXCERPT_MAX_LEN);
-
-    if KOTLIN_TEST_ASSERTION_CALLS.contains(&name) {
-        return Some(classify_kotlin_junit_assertion(
-            call, name, source, &text, weights,
-        ));
-    }
-    if KOTLIN_MOCK_VERIFY_CALLS.contains(&name) {
-        return Some(KotlinAssertionSignal {
-            kind: KIND_MOCK_VERIFICATION.to_string(),
-            score: 0,
-            shallow: false,
-            reason: KIND_MEANINGFUL.to_string(),
-            excerpt: text,
-            start_byte: call.start_byte(),
-        });
-    }
-    if KOTLIN_THROW_ASSERTION_CALLS.contains(&name) {
-        return Some(KotlinAssertionSignal {
-            kind: KIND_JUNIT.to_string(),
-            score: 0,
-            shallow: false,
-            reason: KIND_MEANINGFUL.to_string(),
-            excerpt: text,
-            start_byte: call.start_byte(),
-        });
-    }
-    None
-}
-
-fn classify_kotlin_junit_assertion(
-    call: Node<'_>,
-    name: &str,
-    source: &str,
-    text: &str,
-    weights: &TestAssertionWeights,
-) -> KotlinAssertionSignal {
-    let args = kotlin_call_argument_exprs(call);
-    let mut score = 0;
-    let mut reason = KIND_MEANINGFUL.to_string();
-    let mut kind = KIND_JUNIT.to_string();
-    let shallow = KOTLIN_SHALLOW_ASSERTION_CALLS.contains(&name);
-
-    // kotlin.test/JUnit5 put the condition first and an optional message
-    // last; JUnit4 puts the message first. Taking the *last* argument
-    // handles JUnit4's `assertTrue(message, condition)` correctly and, for
-    // the far more common single-argument `assertTrue(condition)` call,
-    // is the condition either way.
-    if (name == "assertTrue" || name == "assertFalse")
-        && let Some(arg) = args.last()
-    {
-        let text_of_arg = node_text(*arg, source).trim();
-        let constant_truth = (name == "assertTrue" && text_of_arg == "true")
-            || (name == "assertFalse" && text_of_arg == "false");
-        if constant_truth {
-            score += weights.constant_truth_weight;
-            reason = KIND_CONSTANT_TRUTH.to_string();
-            kind = KIND_CONSTANT_TRUTH.to_string();
-        }
-    }
-
-    if (name == "assertEquals" || name == "assertSame") && args.len() >= 2 {
-        let expected = args[0];
-        let actual = args[1];
-        if is_constant_kotlin_expression(expected) && is_constant_kotlin_expression(actual) {
-            score += weights.constant_equality_weight;
-            reason = KIND_CONSTANT_EQUALITY.to_string();
-            kind = KIND_CONSTANT_EQUALITY.to_string();
-        } else if same_kotlin_expression(expected, actual, source) {
-            score += weights.tautological_assertion_weight;
-            reason = KIND_SELF_COMPARISON.to_string();
-            kind = KIND_SELF_COMPARISON.to_string();
-        }
-    }
-
-    if (name == "assertNull" || name == "assertNotNull") && args.len() <= 2 {
-        score += weights.nullness_only_weight;
-        reason = KIND_NULLNESS_ONLY.to_string();
-        kind = KIND_NULLNESS_ONLY.to_string();
-    }
-
-    if contains_overspecified_kotlin_literal(&args, source, weights) {
-        score += weights.overspecified_literal_weight;
-        reason = KIND_OVERSPECIFIED_LITERAL.to_string();
-        kind = KIND_OVERSPECIFIED_LITERAL.to_string();
-    }
-
-    KotlinAssertionSignal {
-        kind,
-        score,
-        shallow,
-        reason,
-        excerpt: text.to_string(),
-        start_byte: call.start_byte(),
-    }
-}
-
-fn kotlin_infix_assertion_signal(
-    infix: Node<'_>,
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> Option<KotlinAssertionSignal> {
-    let children = named_children(infix);
-    let [left, operator, right] = children.as_slice() else {
-        return None;
-    };
-    if operator.kind() != "simple_identifier" {
-        return None;
-    }
-    let name = kotlin_identifier_text(*operator, source);
-    if !KOTEST_SHOULD_INFIX.contains(&name) {
-        return None;
-    }
-    let text = compact_assertion_excerpt(node_text(infix, source), TEST_ASSERTION_EXCERPT_MAX_LEN);
-
-    let (mut kind, mut score) = if same_kotlin_expression(*left, *right, source) {
-        if is_constant_kotlin_expression(*right) {
-            (KIND_CONSTANT_EQUALITY, weights.constant_equality_weight)
-        } else {
-            (KIND_SELF_COMPARISON, weights.tautological_assertion_weight)
-        }
-    } else if is_constant_kotlin_expression(*left) && is_constant_kotlin_expression(*right) {
-        (KIND_CONSTANT_EQUALITY, weights.constant_equality_weight)
-    } else {
-        (KIND_MEANINGFUL, 0)
-    };
-
-    if is_overspecified_kotlin_literal(*left, source, weights)
-        || is_overspecified_kotlin_literal(*right, source, weights)
-    {
-        score += weights.overspecified_literal_weight;
-        kind = KIND_OVERSPECIFIED_LITERAL;
-    }
-
-    Some(KotlinAssertionSignal {
-        kind: kind.to_string(),
-        score,
-        shallow: false,
-        reason: kind.to_string(),
-        excerpt: text,
-        start_byte: infix.start_byte(),
-    })
-}
-
-/// Nodes of `kind` anywhere in `root`'s subtree (root included), walked
-/// iteratively rather than recursively so a deeply nested test body cannot
-/// blow the stack.
-fn collect_nodes_by_kind<'tree>(root: Node<'tree>, kind: &str, out: &mut Vec<Node<'tree>>) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.kind() == kind {
-            out.push(node);
-        }
-        stack.extend(named_children(node));
-    }
 }
 
 fn kotlin_call_argument_exprs(call: Node<'_>) -> Vec<Node<'_>> {
@@ -501,6 +394,38 @@ fn kotlin_call_argument_exprs(call: Node<'_>) -> Vec<Node<'_>> {
         .filter(|child| child.kind() == "value_argument")
         .filter_map(kotlin_value_argument_expr)
         .collect()
+}
+
+/// The `expected` and `actual` arguments of a kotlin.test equality call:
+/// labeled arguments by their label (`assertEquals(message = m, actual = a,
+/// expected = e)`), otherwise the leading positional arguments in order.
+fn kotlin_equality_operands<'tree>(
+    call: Node<'tree>,
+    source: &str,
+) -> Option<(Node<'tree>, Node<'tree>)> {
+    let value_arguments = kotlin_value_arguments(call)?;
+    let (mut expected, mut actual, mut positional) = (None, None, Vec::new());
+    for argument in named_children(value_arguments)
+        .into_iter()
+        .filter(|child| child.kind() == "value_argument")
+    {
+        let value = kotlin_value_argument_expr(argument)?;
+        match named_children(argument).first() {
+            Some(label) if kotlin_named_argument_label(argument, *label) => {
+                match kotlin_identifier_text(*label, source) {
+                    "expected" => expected = Some(value),
+                    "actual" => actual = Some(value),
+                    _ => {}
+                }
+            }
+            _ => positional.push(value),
+        }
+    }
+    let mut positional = positional.into_iter();
+    Some((
+        expected.or_else(|| positional.next())?,
+        actual.or_else(|| positional.next())?,
+    ))
 }
 
 /// The value expression a `value_argument` carries, skipping the label of a
@@ -521,28 +446,6 @@ fn is_constant_kotlin_expression(node: Node<'_>) -> bool {
         }),
         kind => KOTLIN_CONSTANT_LITERAL_KINDS.contains(&kind),
     }
-}
-
-fn same_kotlin_expression(left: Node<'_>, right: Node<'_>, source: &str) -> bool {
-    crate::same_expression_text(left, right, source)
-}
-
-fn contains_overspecified_kotlin_literal(
-    args: &[Node<'_>],
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> bool {
-    args.iter()
-        .any(|arg| is_overspecified_kotlin_literal(*arg, source, weights))
-}
-
-fn is_overspecified_kotlin_literal(
-    node: Node<'_>,
-    source: &str,
-    weights: &TestAssertionWeights,
-) -> bool {
-    let threshold = weights.large_literal_length_threshold.max(0) as usize;
-    crate::is_overspecified_string_literal(node, source, threshold)
 }
 
 #[cfg(test)]

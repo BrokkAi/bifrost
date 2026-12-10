@@ -11,6 +11,8 @@ use brokk_bifrost_analysis::analyzer::usages::get_type::candidates_outcome;
 
 use brokk_bifrost_analysis::analyzer::usages::get_type::candidates_outcome_with_target_kind;
 
+use brokk_bifrost_analysis::analyzer::usages::get_type::diagnostic_outcome;
+
 use brokk_bifrost_analysis::analyzer::usages::get_type::no_type;
 
 use brokk_bifrost_analysis::analyzer::usages::get_type::semantic_model_lookup_type;
@@ -54,13 +56,15 @@ use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_js_ts::providers::JsTsSource;
 use brokk_bifrost_js_ts::scope_source::is_core_binding_scope;
-use brokk_bifrost_js_ts::syntax::{JsTsImportBinder, pattern_binder_identifiers};
+use brokk_bifrost_js_ts::syntax::{
+    JsTsImportBinder, pattern_binder_identifiers, reads_uninitialized_enclosing_binder,
+};
 use brokk_bifrost_js_ts::ts_owners::{
     jsts_identifier_candidates_unfiltered, node_text_matches, ts_function_return_property_owners,
     ts_namespace_import_member_candidates, ts_receiver_owner_candidates_at_byte,
     ts_resolve_type_text_to_property_owners,
 };
-use brokk_bifrost_js_ts::type_text::{jsts_type_space_candidates, ts_type_annotation_text};
+use brokk_bifrost_js_ts::type_text::{jsts_strict_type_space_candidates, ts_type_annotation_text};
 use tree_sitter::{Node, Tree};
 
 /// Bounded JS/TS type resolution: the same resolver, with every definition-index
@@ -249,7 +253,7 @@ fn resolve_js_ts_type(
         return type_reference_outcome(type_name.to_string(), candidates);
     }
 
-    if let Some(type_node) = declaration_type_node_for_reference(node, source, site) {
+    if let Some(type_node) = declaration_type_node_for_reference(node, site) {
         return resolve_declared_type_text(
             analyzer,
             host,
@@ -278,20 +282,40 @@ fn resolve_js_ts_type(
             true,
         );
         let mut owners = Vec::new();
+        let mut unexamined = Vec::new();
         for candidate in candidates {
-            owners.extend(ts_function_return_property_owners(
-                host, support, &candidate, 0,
-            ));
+            // A candidate whose body could not be examined reports the gap on
+            // the request and contributes no owner; the candidates that did
+            // resolve keep their answer with the request marked incomplete.
+            match ts_function_return_property_owners(host, support, &candidate, 0) {
+                Ok(found) => owners.extend(found),
+                Err(gap) => {
+                    analyzer.record_query_incomplete(gap);
+                    unexamined.push(candidate);
+                }
+            }
         }
         if !owners.is_empty() {
             return candidates_outcome(type_lookup_name(&owners, &callee_name), owners);
+        }
+        if !unexamined.is_empty() {
+            // The declared return type of an unexamined factory is structural;
+            // it cannot stand in for the body the selected view did not supply.
+            return diagnostic_outcome(
+                TypeLookupStatus::Incomplete,
+                "analysis_incomplete",
+                format!(
+                    "the return owners of `{callee_name}` could not be examined: {} candidate source(s) were unavailable",
+                    unexamined.len()
+                ),
+            );
         }
     }
 
     if let Some(receiver) = selected_member_receiver(expression, source, site)
         .or_else(|| call_member_receiver(expression, source, site))
     {
-        let owners = ts_receiver_owner_candidates_at_byte(
+        let owners = match ts_receiver_owner_candidates_at_byte(
             host,
             support,
             file,
@@ -301,7 +325,22 @@ fn resolve_js_ts_type(
             aliases,
             receiver,
             site.focus_start_byte,
-        );
+        ) {
+            Ok(owners) => owners,
+            Err(gap) => {
+                // The receiver's owner turns on a source the selected view did
+                // not supply. The local annotation below is structural and must
+                // not certify an exact owner in its place.
+                analyzer.record_query_incomplete(gap);
+                return diagnostic_outcome(
+                    TypeLookupStatus::Incomplete,
+                    "analysis_incomplete",
+                    format!(
+                        "the owner of `{receiver}` could not be examined: a required source was unavailable"
+                    ),
+                );
+            }
+        };
         if owners.is_empty()
             && let Some(type_node) = local_binding_type_node_before(
                 tree.root_node(),
@@ -490,7 +529,7 @@ fn identifier_candidates(
         value_position,
     );
     if !value_position {
-        candidates = jsts_type_space_candidates(host, candidates);
+        candidates = jsts_strict_type_space_candidates(host, candidates);
     }
     candidates
 }
@@ -554,31 +593,48 @@ fn is_callable_declaration_name(node: Node<'_>) -> bool {
 
 fn declaration_type_node_for_reference<'tree>(
     mut node: Node<'tree>,
-    source: &str,
-    _site: &ResolvedReferenceSite,
+    site: &ResolvedReferenceSite,
 ) -> Option<Node<'tree>> {
-    let name = _site.text.split('.').next().unwrap_or(_site.text.as_str());
+    // Compare binders with the selected range directly: the walk below is
+    // already the focus node's ancestor chain, so no search from the root.
+    let spans_site = |binder: Node<'_>| {
+        binder.start_byte() == site.range.start_byte && binder.end_byte() == site.range.end_byte
+    };
     loop {
-        match node.kind() {
-            "required_parameter" | "optional_parameter" | "formal_parameter"
-                if declaration_name_matches(node, source, name) =>
-            {
-                return node.child_by_field_name("type");
+        // The annotation types the selection only when the selection is the
+        // declaration's whole binder: its `name` or `pattern` node, or the
+        // identifier a rest pattern binds (`...args: Args`). A binder inside a
+        // destructuring pattern has a component type, not the annotation, and a
+        // same-spelled use in an initializer or default value is not a binder;
+        // both fall through to the general lookups below.
+        let is_binding = ["name", "pattern"].into_iter().any(|field| {
+            node.child_by_field_name(field).is_some_and(|binder| {
+                spans_site(binder)
+                    || (binder.kind() == "rest_pattern" && {
+                        // Skip extras such as comments (`.../* c */ args`).
+                        let mut cursor = binder.walk();
+                        binder
+                            .named_children(&mut cursor)
+                            .find(|operand| !operand.is_extra())
+                            .is_some_and(spans_site)
+                    })
+            })
+        });
+        if is_binding {
+            match node.kind() {
+                "required_parameter"
+                | "optional_parameter"
+                | "formal_parameter"
+                | "variable_declarator"
+                | "public_field_definition"
+                | "property_signature" => {
+                    return node.child_by_field_name("type");
+                }
+                "function_declaration" | "method_definition" | "method_signature" => {
+                    return node.child_by_field_name("return_type");
+                }
+                _ => {}
             }
-            "variable_declarator" if declaration_name_matches(node, source, name) => {
-                return node.child_by_field_name("type");
-            }
-            "public_field_definition" | "property_signature"
-                if declaration_name_matches(node, source, name) =>
-            {
-                return node.child_by_field_name("type");
-            }
-            "function_declaration" | "method_definition" | "method_signature"
-                if declaration_name_matches(node, source, name) =>
-            {
-                return node.child_by_field_name("return_type");
-            }
-            _ => {}
         }
         if matches!(node.kind(), "program" | "statement_block") {
             return None;
@@ -594,6 +650,9 @@ fn local_binding_type_node_before<'tree>(
     before_byte: usize,
 ) -> Option<Node<'tree>> {
     let focus = smallest_named_node_covering(root, before_byte, before_byte)?;
+    if reads_uninitialized_enclosing_binder(focus, source, name) {
+        return None;
+    }
     let ancestor_ids = ancestor_ids(focus);
     let mut cursor = Some(focus);
     while let Some(scope) = cursor.and_then(nearest_binding_scope) {
@@ -1070,7 +1129,11 @@ fn qualified_imported_type_candidates(
     let binding = imports.binding(namespace)?;
     let candidates = ts_namespace_import_member_candidates(
         host, support, file, binding, aliases, type_name, false,
-    )?;
+    )
+    .unwrap_or_else(|gap| {
+        host.record_read_gap(gap);
+        Some(Vec::new())
+    })?;
     (!candidates.is_empty()).then_some((type_name.clone(), candidates))
 }
 
@@ -1167,6 +1230,56 @@ fn type_lookup_name(candidates: &[CodeUnit], fallback: &str) -> String {
 mod quicksilver_grammar_tests {
     use brokk_bifrost_core::analyzer::{CodeUnit, CodeUnitIndex};
     use brokk_bifrost_js_ts::type_text::{jsts_type_space_candidates, jsts_value_space_candidates};
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#7227: only whole binders take the annotation; initializer, default-value and destructured names do not"
+    )]
+    fn field_initializer_does_not_use_field_annotation() {
+        use super::*;
+        use brokk_bifrost_core::analyzer::Range;
+        let field = "class C { a: FieldType = a?.b }";
+        let rest = "type Args = [string]; function f(.../* c */ args: Args) {}";
+        let default = "const { x = x }: T = value;";
+        let other = "class C { a: FieldType = other }";
+        for (source, start, expected) in [
+            (field, field.find("a?.b").unwrap(), None),
+            (field, field.find("a:").unwrap(), Some(": FieldType")),
+            (rest, rest.find("args").unwrap(), Some(": Args")),
+            (default, default.rfind('x').unwrap(), None),
+            (default, default.find('x').unwrap(), None),
+            (other, other.find("other").unwrap(), None),
+        ] {
+            let tree = brokk_bifrost_js_ts::test_support::parse_typescript(source);
+            let end = start
+                + if source == rest {
+                    "args".len()
+                } else if source == other {
+                    "other".len()
+                } else {
+                    1
+                };
+            let site = ResolvedReferenceSite {
+                path: "test.ts".into(),
+                text: source[start..end].into(),
+                range: Range {
+                    start_byte: start,
+                    end_byte: end,
+                    start_line: 1,
+                    end_line: 1,
+                },
+                focus_start_byte: start,
+                focus_end_byte: end,
+            };
+            let node = smallest_named_node_covering(tree.root_node(), start, end).unwrap();
+            assert_eq!(
+                declaration_type_node_for_reference(node, &site).map(|ty| &source[ty.byte_range()]),
+                expected,
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn merged_type_and_value_declarations_keep_their_spaces() {
@@ -1187,5 +1300,185 @@ mod quicksilver_grammar_tests {
         assert!(values.iter().all(CodeUnit::is_field), "{values:?}");
         assert!(types[0].is_class(), "{types:?}");
         assert_ne!(values[0], types[0]);
+    }
+}
+
+#[cfg(test)]
+mod source_acquisition_tests {
+    use super::*;
+    use crate::analyzer::js_ts::refusing_project::refusing_typescript_project;
+    use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::AnalyzerDefinitionLookup;
+    use brokk_bifrost_core::analyzer::CodeUnitIndex;
+    use brokk_bifrost_core::analyzer::model::Range;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#17757: a use inside a binding's own initializer or default resolved to that binding's declared type"
+    )]
+    fn binding_initializer_reads_are_unknown_until_initialized() {
+        let cases = [
+            ("function f(x: T = MARKx) {}", None),
+            ("function f() { const x: T = MARKx; }", None),
+            ("function f() { let x: T = foo(MARKx); }", None),
+            ("function f() { var x: T = MARKx; }", Some("T")),
+            (
+                "class U {} function f(x: U) { var x: T = new T(); var x: T = MARKx; }",
+                Some("T"),
+            ),
+            (
+                "class U {} function f() { const x: U = new U(); { const x: T = MARKx; } }",
+                None,
+            ),
+            ("function f(a: T, b = MARKa) {}", Some("T")),
+            (
+                "const x = class { static { const x: T = new T(); MARKx; } };",
+                Some("T"),
+            ),
+            (
+                "class U {} const x: U = class { static { for (let x: T = new T(); ; ) { MARKx; break; } } } as unknown as U;",
+                Some("T"),
+            ),
+            (
+                "function f(v: any) { const { a = MARKb, b }: {a: T; b: T} = v; }",
+                None,
+            ),
+            (
+                "function f(v: any) { const { a: { c } = MARKc }: {a: {c: T}} = v; }",
+                None,
+            ),
+            ("function f() { const x: T = new T(); MARKx; }", Some("T")),
+            ("function f() { const x: T = () => MARKx; }", Some("T")),
+            (
+                "function f(v: any) { const { a = MARKa }: {a: T} = v; }",
+                None,
+            ),
+            (
+                "function f(v: any) { const { a, b = MARKa }: {a: T; b: T} = v; }",
+                Some("T"),
+            ),
+            ("function f(v: any) { const { a }: {a: T} = MARKa; }", None),
+            (
+                "function f(v: any) { const { MARKa }: {a: T} = v; }",
+                Some("T"),
+            ),
+            ("function f() { const x: T = MARKx.m(); }", None),
+            ("function f(x: T = MARKx.m()) {}", None),
+            (
+                "function f() { const x: T = new T(); MARKx.m(); }",
+                Some("T"),
+            ),
+            (
+                "function f() { const x: T = new T(); () => MARKx.m(); }",
+                Some("T"),
+            ),
+        ];
+        for (case, expected) in cases {
+            let marked = format!("class T {{ m() {{}} }} {case}");
+            let start = marked.find("MARK").unwrap();
+            let source = marked.replacen("MARK", "", 1);
+            let (_dir, file, analyzer) = crate::test_typescript_project(&source);
+            let tree = brokk_bifrost_js_ts::test_support::parse_typescript(&source);
+            let name = &source[start..start + 1];
+            let site = ResolvedReferenceSite {
+                path: "src/app.ts".into(),
+                text: name.into(),
+                range: Range {
+                    start_byte: start,
+                    end_byte: start + 1,
+                    start_line: 0,
+                    end_line: 0,
+                },
+                focus_start_byte: start,
+                focus_end_byte: start + 1,
+            };
+            let definitions = AnalyzerDefinitionLookup::new(&analyzer, Language::TypeScript);
+            let outcome = resolve_js_ts_type(
+                &analyzer,
+                &definitions,
+                &file,
+                Language::TypeScript,
+                &source,
+                Some(&tree),
+                &site,
+            );
+            if let Some(expected) = expected {
+                assert_eq!(
+                    outcome.status,
+                    TypeLookupStatus::Resolved,
+                    "{case}: {outcome:?}"
+                );
+                assert_eq!(outcome.types[0].fqn, expected, "{case}: {outcome:?}");
+            } else {
+                assert_eq!(
+                    outcome.status,
+                    TypeLookupStatus::NoType,
+                    "{case}: {outcome:?}"
+                );
+                assert!(
+                    outcome
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.kind == "no_explicit_type"),
+                    "{case}: {outcome:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14923: a factory type was certified from its annotation after the body could not be read"
+    )]
+    fn factory_call_type_is_incomplete_when_the_body_source_is_unavailable() {
+        let source = "class Annotated { work() {} }\nclass Body { work() {} }\nfunction make(): Annotated { return new Body(); }\nconst r = make();\n";
+        let (_temp, project, analyzer) =
+            refusing_typescript_project(&[("src/app.ts", source)], &["src/app.ts"]);
+        let file = ProjectFile::new(analyzer.project().root().to_path_buf(), "src/app.ts");
+        let tree = brokk_bifrost_js_ts::test_support::parse_typescript(source);
+        let start = source.find("make();").expect("call site");
+        let site = ResolvedReferenceSite {
+            path: "src/app.ts".to_string(),
+            text: "make".to_string(),
+            range: Range {
+                start_byte: start,
+                end_byte: start + "make".len(),
+                start_line: 3,
+                end_line: 3,
+            },
+            focus_start_byte: start,
+            focus_end_byte: start + "make".len(),
+        };
+        let definitions = AnalyzerDefinitionLookup::new(&analyzer, Language::TypeScript);
+        let resolve = || {
+            resolve_js_ts_type(
+                &analyzer,
+                &definitions,
+                &file,
+                Language::TypeScript,
+                source,
+                Some(&tree),
+                &site,
+            )
+        };
+
+        // Control: with the body readable both the annotation (`Annotated`) and
+        // body-derived (`Body`) owners are observed (yielding `Ambiguous`, not
+        // `Incomplete`).
+        let control = resolve();
+        assert_eq!(control.status, TypeLookupStatus::Ambiguous, "{control:?}");
+        assert_eq!(control.types[0].definitions.len(), 2, "{control:?}");
+
+        project.arm(true);
+        let outcome = resolve();
+        assert_eq!(outcome.status, TypeLookupStatus::Incomplete, "{outcome:?}");
+        assert!(outcome.types.is_empty(), "{outcome:?}");
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.kind == "analysis_incomplete"),
+            "{outcome:?}"
+        );
     }
 }

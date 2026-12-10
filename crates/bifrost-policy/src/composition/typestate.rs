@@ -143,10 +143,10 @@ fn resolve_subjects(
         universe.validate_role_and_taint(&identity, EndpointRole::Source, false)?;
         let expected_binding =
             policy_port_to_endpoint_binding(&typestate_seed_binding_to_port(&entry.subject));
-        if dependency.model.binding != expected_binding {
+        if dependency.model().binding != expected_binding {
             return Err(CompositionError::EndpointHashCollision { identity });
         }
-        identities.push(dependency.identity.clone());
+        identities.push(dependency.identity().clone());
     }
     for set in &set.include_matches {
         let selected = universe.select_match_set(set, EndpointRole::Source, false, manifests)?;
@@ -173,11 +173,11 @@ fn resolve_subjects(
                 .expect("selected endpoint remains in immutable universe");
             Ok(ResolvedTypestateSubject::new(
                 identity.clone(),
-                dependency.selector_path.clone(),
-                endpoint_binding_to_typestate(&dependency.model.binding)?,
-                dependency.semantic_hash,
-                dependency.analysis_projection_hash,
-                dependency.origins.clone(),
+                dependency.selector_path().clone(),
+                endpoint_binding_to_typestate(&dependency.model().binding)?,
+                dependency.semantic_hash(),
+                dependency.analysis_projection_hash(),
+                dependency.origins().to_vec(),
             ))
         })
         .collect::<Result<_, CompositionError>>()?;
@@ -1063,16 +1063,16 @@ fn merge_typestate_manifests(
     manifests: impl IntoIterator<Item = ResolvedMatchDirectoryManifest>,
 ) -> Result<Vec<ResolvedMatchDirectoryManifest>, CompositionError> {
     let mut manifests: Vec<_> = manifests.into_iter().collect();
-    manifests.sort_by(|left, right| left.path.cmp(&right.path));
+    manifests.sort_by(|left, right| left.path().cmp(right.path()));
     let mut result: Vec<ResolvedMatchDirectoryManifest> = Vec::new();
     for manifest in manifests {
         if let Some(existing) = result.last()
-            && existing.path == manifest.path
+            && existing.path() == manifest.path()
         {
-            if existing.semantic_hash != manifest.semantic_hash {
+            if existing.semantic_hash() != manifest.semantic_hash() {
                 return Err(CompositionError::LoadedModel(format!(
                     "match manifest path {} resolves to conflicting hashes",
-                    manifest.path
+                    manifest.path()
                 )));
             }
             continue;
@@ -1231,7 +1231,7 @@ mod tests {
                 .spec
                 .endpoint_dependencies
                 .iter()
-                .any(|dependency| dependency.identity == endpoints[0])
+                .any(|dependency| dependency.identity() == &endpoints[0])
         );
     }
 

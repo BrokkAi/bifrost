@@ -701,6 +701,45 @@ where
 pub type FrontierAnswers =
     Arc<HashMap<RelationalDefinitionQuestion, Arc<RelationalDefinitionValue>>>;
 
+/// Allocator-aware retained-byte estimate of one shared [`FrontierAnswers`] map.
+#[doc(hidden)]
+pub fn estimated_frontier_answers_retained_bytes(answers: &FrontierAnswers) -> usize {
+    use brokk_bifrost_core::allocation_size::allocation_size;
+    use brokk_bifrost_core::retention_budget::RetainedBytes;
+    type Entry = (RelationalDefinitionQuestion, Arc<RelationalDefinitionValue>);
+    let map_shell = allocation_size(
+        std::mem::size_of::<HashMap<RelationalDefinitionQuestion, Arc<RelationalDefinitionValue>>>(
+        ) + 2 * std::mem::size_of::<usize>(),
+    );
+    let table = if answers.capacity() == 0 {
+        0
+    } else {
+        allocation_size(
+            answers
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Entry>() + 1),
+        )
+    };
+    let entries: usize = answers
+        .iter()
+        .map(|(question, value)| {
+            question
+                .retained_bytes()
+                .saturating_sub(std::mem::size_of::<RelationalDefinitionQuestion>())
+                .saturating_add(allocation_size(
+                    std::mem::size_of::<RelationalDefinitionValue>()
+                        + 2 * std::mem::size_of::<usize>(),
+                ))
+                .saturating_add(
+                    value
+                        .retained_bytes()
+                        .saturating_sub(std::mem::size_of::<RelationalDefinitionValue>()),
+                )
+        })
+        .fold(0usize, usize::saturating_add);
+    map_shell.saturating_add(table).saturating_add(entries)
+}
+
 #[doc(hidden)]
 pub struct RelationalFrontierSession<'a> {
     analyzer: &'a dyn IAnalyzer,

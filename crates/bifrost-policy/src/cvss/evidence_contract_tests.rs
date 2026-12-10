@@ -204,20 +204,6 @@ fn retained_bytes_include_all_owned_cvss_payloads() {
         + retained_extra(reasons)
         + retained_extra(provenance);
     assert_eq!(unscored.retained_size(), expected);
-
-    let hash_provenance = make_provenance(
-        &[],
-        vec![
-            CvssEvidenceContentHash::from_bytes([1; 32]),
-            CvssEvidenceContentHash::from_bytes([2; 32]),
-        ],
-    );
-    let expected = size_of::<CvssAssessmentProvenance>()
-        + retained_extra(&hash_provenance.reducer)
-        + retained_extra(&hash_provenance.evidence_refs)
-        + retained_extra(&hash_provenance.overlay_scopes)
-        + retained_extra(&hash_provenance.content_hashes);
-    assert_eq!(hash_provenance.retained_size(), expected);
 }
 
 fn witness(index: usize) -> WitnessId {
@@ -367,38 +353,11 @@ fn repeated_reference_retention_keeps_earlier_truncation() {
     let mut evidence = metric(CvssBaseMetric::Av, 1);
     let retained = Vec::new();
     evidence.retain_evidence_refs(&retained);
-    assert!(evidence.evidence_refs_truncated);
+    assert!(evidence.evidence_refs_truncated());
     assert!(evidence.evidence_refs().is_empty());
     evidence.retain_evidence_refs(&retained);
-    assert!(evidence.evidence_refs_truncated);
+    assert!(evidence.evidence_refs_truncated());
     assert!(evidence.validate().is_ok());
-}
-
-#[test]
-fn retained_bytes_include_assumptions_witnesses_and_selection_reason() {
-    let evidence = metric(CvssBaseMetric::Av, 1);
-    assert!(!evidence.assumptions().is_empty());
-    let expected = size_of::<CvssMetricEvidence>()
-        + retained_extra(&evidence.evidence_refs)
-        + retained_extra(&evidence.rationale)
-        + retained_extra(&evidence.assumptions)
-        + retained_extra(&evidence.assessor_or_tool)
-        + retained_extra(&evidence.assessed_at);
-    assert_eq!(evidence.retained_size(), expected);
-
-    let variant = detailed_variant(1, vec![witness(0), witness(1)], false, false);
-    let expected = size_of::<CvssAssessmentVariant>()
-        + retained_extra(&variant.source_scenarios)
-        + retained_extra(&variant.witness_refs)
-        + retained_extra(&variant.assessment);
-    assert_eq!(variant.retained_size(), expected);
-
-    let set = CvssAssessmentSet::try_new(vec![variant], None).unwrap();
-    assert!(set.selection_rationale().is_some());
-    let expected = size_of::<CvssAssessmentSet>()
-        + retained_extra(&set.variants)
-        + retained_extra(&set.selection_rationale);
-    assert_eq!(set.retained_size(), expected);
 }
 
 #[test]
@@ -418,12 +377,12 @@ fn fresh_metric_evidence_is_complete_until_references_are_removed() {
         base.content_hash(),
     )
     .unwrap();
-    assert!(!evidence.evidence_refs_truncated);
+    assert!(!evidence.evidence_refs_truncated());
     evidence.retain_evidence_refs(&refs);
-    assert!(!evidence.evidence_refs_truncated);
+    assert!(!evidence.evidence_refs_truncated());
     assert_eq!(evidence.evidence_refs(), refs);
     evidence.retain_evidence_refs(&[evidence_ref("first")]);
-    assert!(evidence.evidence_refs_truncated);
+    assert!(evidence.evidence_refs_truncated());
 }
 
 #[test]

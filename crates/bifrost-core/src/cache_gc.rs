@@ -29,13 +29,12 @@ mod reclaim;
 #[path = "cache_gc_roots.rs"]
 mod roots;
 
-pub use reclaim::{
-    QUERY_STALE_REFERRER_ROWS, drain_retired_blob_referrers, stale_blob_reference_guards,
-    tombstone_unbound_rust_topologies,
-};
+pub use reclaim::stale_blob_reference_guards;
 
 #[cfg(any(test, feature = "test-support"))]
-pub use reclaim::{after_batch_commit_for_test, after_mark_commit_for_test};
+pub use reclaim::{
+    after_batch_commit_for_test, after_mark_commit_for_test, reclaim_marked_headers_for_test,
+};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use roots::{GcRootPhaseForTest, gc_root_phases_for_test, gc_root_setup_sql_for_test};
@@ -64,32 +63,42 @@ pub const RUST_CARGO_BOUND_EVIDENCE_FAMILY: &str = "bifrost.cargo-config-bound.v
 pub const DELETE_UNBOUND_SUMMARIES_SQL: &str = "DELETE FROM resolution_unit_summaries
      WHERE publication_state <> 'reclaiming'
        AND NOT EXISTS (SELECT 1 FROM resolution_unit_summary_versions AS versions
-                       WHERE versions.summary_id = resolution_unit_summaries.summary_id)";
+                       WHERE versions.summary_id = resolution_unit_summaries.summary_id)
+       AND NOT EXISTS (SELECT 1 FROM rust_package_route_unit_inputs AS inputs
+                       WHERE inputs.summary_id = resolution_unit_summaries.summary_id)";
 
-// Crate versions, summary versions, and retained package input intervals
-// bind topologies. The witness FK keeps a topology alive independently of
-// the package output interval. The bounded collector uses this predicate to
-// tombstone unbound headers before draining their payload.
-pub const DELETE_UNBOUND_TOPOLOGIES_SQL: &str =
-    "DELETE FROM rust_crate_topologies WHERE publication_state <> 'reclaiming' AND NOT EXISTS (
-         SELECT 1 FROM rust_crate_versions AS versions
-         WHERE versions.topology_id = rust_crate_topologies.topology_id)
-       AND NOT EXISTS (
-         SELECT 1 FROM rust_resolution_unit_summary_versions AS summary_versions
-         WHERE summary_versions.topology_id = rust_crate_topologies.topology_id)
-       AND NOT EXISTS (
-         SELECT 1 FROM rust_package_route_unit_inputs AS inputs
-         WHERE inputs.topology_id = rust_crate_topologies.topology_id)";
+// A retained product can use a carried replacement blob while its summary's
+// member still names the original blob. Deleting that member cascades summary
+// facts without deleting the carried product or revoking its certificate.
+// Keep the original until all selections of its summary have been pruned.
+macro_rules! rust_selected_summary_member_guard {
+    () => {
+        " AND NOT EXISTS (
+           SELECT 1 FROM resolution_unit_summary_members AS member
+             INDEXED BY resolution_unit_summary_members_blob
+           CROSS JOIN rust_placement_root_route_selections AS selection
+             INDEXED BY rust_placement_root_route_selections_product
+             ON selection.summary_id=member.summary_id
+           WHERE member.blob_id=blobs.id)
+         AND NOT EXISTS (
+           SELECT 1 FROM resolution_unit_summary_members AS member
+             INDEXED BY resolution_unit_summary_members_blob
+           CROSS JOIN rust_package_route_unit_inputs AS input
+             INDEXED BY rust_route_unit_summary ON input.summary_id=member.summary_id
+           WHERE member.blob_id=blobs.id)"
+    };
+}
 
-const DELETE_ANALYZER_CANDIDATE_SQL: &str = "DELETE FROM blobs
+const RUST_SELECTED_SUMMARY_MEMBER_GUARD: &str = rust_selected_summary_member_guard!();
+
+const DELETE_ANALYZER_CANDIDATE_SQL: &str = concat!("DELETE FROM blobs
      WHERE blob_oid = ?1 AND lang = ?2 AND generation = ?3 AND parse_variant = ?4
        AND NOT EXISTS (
          SELECT 1
          FROM workspace_file_versions AS versions
            INDEXED BY idx_workspace_file_versions_blob_root
-         LEFT JOIN csharp_file_version_decisions AS decisions ON decisions.file_version_id = versions.file_version_id
          WHERE versions.input_kind = 'source' AND versions.blob_oid = ?1
-           AND blobs.parse_variant = COALESCE(decisions.decision_digest, x'')
+           AND blobs.parse_variant = COALESCE(versions.decision_digest, x'')
            AND versions.lang = ?2
            AND versions.generation = ?3
        )
@@ -97,7 +106,9 @@ const DELETE_ANALYZER_CANDIDATE_SQL: &str = "DELETE FROM blobs
          SELECT 1 FROM workspace_resolution_content_roots AS roots
          WHERE roots.blob_id = blobs.id
        )
-       AND NOT EXISTS (SELECT 1 FROM temp.gc_roots roots WHERE roots.kind='blobs' AND roots.row_id = blobs.id)";
+       AND NOT EXISTS (SELECT 1 FROM temp.gc_roots roots WHERE roots.kind='blobs' AND roots.row_id = blobs.id)",
+    rust_selected_summary_member_guard!()
+);
 
 // Deterministic test rendezvous after the real candidate snapshot and before
 // its deletion transaction. The hook belongs only to its collector test thread.
@@ -108,6 +119,8 @@ thread_local! {
     static AFTER_RESOLUTION_ROOT_CANDIDATE_SNAPSHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     #[cfg(test)]
     static AFTER_BACKGROUND_BLOB_DELETE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static AFTER_RUST_ROOT_SWEEP_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Scoped rendezvous for testing publication between the real GC snapshot and deletion.
@@ -169,18 +182,37 @@ static MIN_INTERVAL_SECS: AtomicI64 = AtomicI64::new(GC_MIN_INTERVAL_SECS);
 ///
 /// The holder also writes a [`BuildLockHolder`] record beside the lock, so a
 /// process that waits can say who it is waiting for (issue #13147).
+/// Explicit unlocks are needed because a forked child can retain duplicate
+/// descriptors until exec, keeping their open file descriptions alive.
 #[doc(hidden)]
 pub struct AnalyzerCacheBuildLock {
     /// The holder mark file, open with the exclusive lock that makes this
     /// process's record current, or `None` when the record could not be
     /// written and marked.
     ///
-    /// The declaration order is load-bearing: fields drop in order, so this
-    /// file closes, withdrawing the record, before `_file` closes and releases
-    /// the build lock. A waiter therefore never sees a current record from a
-    /// process that has already released the lock.
+    /// The mark is unlocked before the build lock, withdrawing the record
+    /// before a waiter can acquire the build lock.
     _holder_mark: Option<File>,
     _file: File,
+    db_path: PathBuf,
+}
+
+fn unlock_file(file: &File, path: &Path) {
+    if let Err(error) = file.unlock() {
+        eprintln!("bifrost: could not unlock {}: {error}", path.display());
+    }
+}
+
+impl Drop for AnalyzerCacheBuildLock {
+    fn drop(&mut self) {
+        if let Some(mark) = &self._holder_mark {
+            unlock_file(mark, &build_lock_holder_mark_path(&self.db_path));
+        }
+        unlock_file(
+            &self._file,
+            &analyzer_sidecar_path(&self.db_path, crate::cache_db::INITIAL_BUILD_LOCK_SUFFIX),
+        );
+    }
 }
 
 /// How long the wait below sleeps between attempts on a held lock.
@@ -301,13 +333,54 @@ impl BuildLockHolder {
         match mark.try_lock_shared() {
             // Only a holder's exclusive mark refuses a shared probe.
             Err(std::fs::TryLockError::WouldBlock) => {}
-            // Nobody marks the record current. Dropping `mark` releases the
-            // probe at once.
-            Ok(()) | Err(std::fs::TryLockError::Error(_)) => return None,
+            Ok(()) => {
+                unlock_file(&mark, &build_lock_holder_mark_path(db_path));
+                return None;
+            }
+            Err(std::fs::TryLockError::Error(_)) => return None,
         }
         let bytes = std::fs::read(build_lock_holder_path(db_path)).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
+}
+
+/// What the build lock's holder record says, for a diagnostic caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct BuildLockHolderRecord {
+    pub pid: u32,
+    pub host: String,
+    pub purpose: String,
+    pub started_unix_ms: u64,
+    pub bifrost_version: String,
+}
+
+/// The record a live holder marks current for `db_path`, or `None` when no
+/// holder marks one current, the record cannot be read, or the holder predates
+/// the record. Display only: the OS file lock alone decides who holds the lock.
+#[doc(hidden)]
+pub fn build_lock_holder_record(db_path: &Path) -> Option<BuildLockHolderRecord> {
+    BuildLockHolder::read(db_path).map(|holder| BuildLockHolderRecord {
+        pid: holder.pid,
+        host: holder.host,
+        purpose: holder.purpose,
+        started_unix_ms: holder.started_unix_ms,
+        bifrost_version: holder.bifrost_version,
+    })
+}
+
+/// Take the build lock for a collection, recording who the holder record names
+/// when it is refused.
+fn acquire_build_lock_recorded(
+    collection: Collection,
+    db_path: &Path,
+    stop: impl FnOnce(Option<BuildLockHolderRecord>) -> GcCoreStop,
+) -> Result<Option<AnalyzerCacheBuildLock>, String> {
+    let lock = collection.acquire_build_lock(db_path)?;
+    if lock.is_none() {
+        record_core_stop(stop(build_lock_holder_record(db_path)));
+    }
+    Ok(lock)
 }
 
 /// The one description of a wait for the build lock. The stderr notices, the
@@ -409,18 +482,64 @@ pub fn acquire_file_lock_cancellable(
     cancellation: Option<&crate::CancellationToken>,
     describe_wait: impl Fn() -> String,
 ) -> Result<Option<File>, String> {
-    let started = std::time::Instant::now();
-    // Entered on the first attempt that has to wait, updated when the
-    // holder changes, and dropped with this function, so the phase
-    // describes exactly the wait.
-    let mut phase: Option<(crate::cancellation::PhaseGuard, String)> = None;
-    let mut next_holder_check = Duration::ZERO;
-    let mut next_notice = BUILD_LOCK_FIRST_NOTICE;
-    let mut noticed = false;
-    let mut contended = false;
+    let mut wait = FileLockWait::new();
+    let result = poll_file_lock(
+        file,
+        lock_path,
+        lock_name,
+        cancellation,
+        describe_wait,
+        &mut wait,
+    )?;
+    if result.is_some() {
+        wait.report_acquired(lock_path, lock_name);
+    }
+    Ok(result)
+}
+
+struct FileLockWait {
+    started: std::time::Instant,
+    phase: Option<(crate::cancellation::PhaseGuard, String)>,
+    next_holder_check: Duration,
+    next_notice: Duration,
+    noticed: bool,
+    contended: bool,
+}
+
+impl FileLockWait {
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            phase: None,
+            next_holder_check: Duration::ZERO,
+            next_notice: BUILD_LOCK_FIRST_NOTICE,
+            noticed: false,
+            contended: false,
+        }
+    }
+
+    fn report_acquired(&self, lock_path: &Path, lock_name: &str) {
+        if self.noticed {
+            eprintln!(
+                "bifrost: took the {lock_name} at {} after waiting {}",
+                lock_path.display(),
+                display_duration(self.started.elapsed())
+            );
+        }
+    }
+}
+
+fn poll_file_lock(
+    file: File,
+    lock_path: &Path,
+    lock_name: &str,
+    cancellation: Option<&crate::CancellationToken>,
+    describe_wait: impl Fn() -> String,
+    wait: &mut FileLockWait,
+) -> Result<Option<File>, String> {
     loop {
         #[cfg(test)]
-        if contended {
+        if wait.contended {
             let retry = BEFORE_FILE_LOCK_RETRY.with(|hook| hook.borrow_mut().take());
             if let Some(retry) = retry {
                 retry();
@@ -431,20 +550,15 @@ pub fn acquire_file_lock_cancellable(
                 // The request can be cancelled after our last check and before
                 // this successful syscall. Free initial acquisitions still let
                 // callers perform their established cancelled-pass cleanup.
-                if contended && cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+                if wait.contended
+                    && cancellation.is_some_and(crate::CancellationToken::is_cancelled)
+                {
+                    unlock_file(&file, lock_path);
                     return Ok(None);
-                }
-                let waited = started.elapsed();
-                if noticed {
-                    eprintln!(
-                        "bifrost: took the {lock_name} at {} after waiting {}",
-                        lock_path.display(),
-                        display_duration(waited)
-                    );
                 }
                 return Ok(Some(file));
             }
-            Err(std::fs::TryLockError::WouldBlock) => contended = true,
+            Err(std::fs::TryLockError::WouldBlock) => wait.contended = true,
             Err(std::fs::TryLockError::Error(error)) => {
                 return Err(format!(
                     "failed to acquire {lock_name} {}: {error}",
@@ -452,34 +566,35 @@ pub fn acquire_file_lock_cancellable(
                 ));
             }
         }
-        let waited = started.elapsed();
+        let waited = wait.started.elapsed();
         if let Some(cancellation) = cancellation {
             if cancellation.is_cancelled() {
                 return Ok(None);
             }
-            if waited >= next_holder_check {
+            if waited >= wait.next_holder_check {
                 let description = describe_wait();
-                match &mut phase {
+                match &mut wait.phase {
                     Some((_, current)) if *current == description => {}
                     Some((guard, current)) => {
                         guard.update(description.clone());
                         *current = description;
                     }
                     None => {
-                        phase = Some((cancellation.enter_phase(description.clone()), description));
+                        wait.phase =
+                            Some((cancellation.enter_phase(description.clone()), description));
                     }
                 }
-                next_holder_check = waited + BUILD_LOCK_HOLDER_CHECK_INTERVAL;
+                wait.next_holder_check = waited + BUILD_LOCK_HOLDER_CHECK_INTERVAL;
             }
         }
-        if waited >= next_notice {
+        if waited >= wait.next_notice {
             eprintln!(
                 "bifrost: {}; this process has waited {}",
                 describe_wait(),
                 display_duration(waited)
             );
-            noticed = true;
-            next_notice = waited + BUILD_LOCK_NOTICE_INTERVAL;
+            wait.noticed = true;
+            wait.next_notice = waited + BUILD_LOCK_NOTICE_INTERVAL;
         }
         std::thread::sleep(BUILD_LOCK_POLL_INTERVAL);
         // Once we have waited, cancellation wins even when the holder releases
@@ -619,24 +734,50 @@ impl AnalyzerCacheBuildLock {
     ) -> Result<Self, String> {
         let work = ForegroundStoreWork::for_store(analyzer_cache_registry_key(db_path)?);
         let _foreground = work.register();
-        let (file, lock_path) = open_build_lock_file(db_path)?;
-        let started = std::time::Instant::now();
+        let mut wait = FileLockWait::new();
+        let started = wait.started;
         let waiting_since = unix_millis_now();
-        let outcome = acquire_file_lock_cancellable(
-            file,
-            &lock_path,
-            "analyzer cache build lock",
-            cancellation,
-            || describe_build_lock_wait(&lock_path, db_path, waiting_since),
-        );
-        report_build_lock_wait(&lock_path, started.elapsed());
-        match outcome? {
-            Some(file) => Ok(Self::holding(file, db_path, purpose)),
-            None => Err(format!(
-                "{}; this request was cancelled after waiting {}",
-                describe_build_lock_wait(&lock_path, db_path, waiting_since),
-                display_duration(started.elapsed())
-            )),
+        loop {
+            let (file, lock_path) = open_build_lock_file(db_path)?;
+            #[cfg(test)]
+            run_after_build_lock_open();
+            let outcome = poll_file_lock(
+                file,
+                &lock_path,
+                "analyzer cache build lock",
+                cancellation,
+                || describe_build_lock_wait(&lock_path, db_path, waiting_since),
+                &mut wait,
+            )?;
+            match outcome {
+                Some(file) => {
+                    let unlinked = cache_db::held_lock_file_was_unlinked(&file, &lock_path);
+                    if !matches!(unlinked, Ok(false)) {
+                        unlock_file(&file, &lock_path);
+                        unlinked?;
+                    } else {
+                        wait.report_acquired(&lock_path, "analyzer cache build lock");
+                        report_build_lock_wait(&lock_path, started.elapsed());
+                        return Ok(Self::holding(file, db_path, purpose));
+                    }
+                }
+                None => {
+                    report_build_lock_wait(&lock_path, started.elapsed());
+                    return Err(format!(
+                        "{}; this request was cancelled after waiting {}",
+                        describe_build_lock_wait(&lock_path, db_path, waiting_since),
+                        display_duration(started.elapsed())
+                    ));
+                }
+            }
+            if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+                report_build_lock_wait(&lock_path, started.elapsed());
+                return Err(format!(
+                    "{}; this request was cancelled after waiting {}",
+                    describe_build_lock_wait(&lock_path, db_path, waiting_since),
+                    display_duration(started.elapsed())
+                ));
+            }
         }
     }
 
@@ -647,14 +788,28 @@ impl AnalyzerCacheBuildLock {
     /// the lock would put the collection in front of the next request that
     /// needs it, which is the convoy the claim above exists to avoid.
     pub fn try_acquire(db_path: &Path, purpose: &str) -> Result<Option<Self>, String> {
-        let (file, lock_path) = open_build_lock_file(db_path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self::holding(file, db_path, purpose))),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => Err(format!(
-                "failed to acquire workspace analyzer build lock {}: {error}",
-                lock_path.display()
-            )),
+        loop {
+            let (file, lock_path) = open_build_lock_file(db_path)?;
+            #[cfg(test)]
+            run_after_build_lock_open();
+            match file.try_lock() {
+                Ok(()) => {
+                    let unlinked = cache_db::held_lock_file_was_unlinked(&file, &lock_path);
+                    if !matches!(unlinked, Ok(false)) {
+                        unlock_file(&file, &lock_path);
+                        unlinked?;
+                        continue;
+                    }
+                    return Ok(Some(Self::holding(file, db_path, purpose)));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(format!(
+                        "failed to acquire workspace analyzer build lock {}: {error}",
+                        lock_path.display()
+                    ));
+                }
+            }
         }
     }
 
@@ -680,6 +835,7 @@ impl AnalyzerCacheBuildLock {
         Self {
             _holder_mark: holder_mark,
             _file: file,
+            db_path: db_path.to_path_buf(),
         }
     }
 }
@@ -722,12 +878,27 @@ fn report_build_lock_wait(lock_path: &Path, waited: Duration) {
     });
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_BUILD_LOCK_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_after_build_lock_open() {
+    let hook = AFTER_BUILD_LOCK_OPEN.with(|hook| hook.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Open the sidecar file the build lock is taken on, reporting its path.
 ///
 /// Keep the established sidecar name so processes running older Bifrost builds
 /// coordinate on the same OS lock during an upgrade.
 fn open_build_lock_file(db_path: &Path) -> Result<(File, PathBuf), String> {
     let lock_path = analyzer_sidecar_path(db_path, crate::cache_db::INITIAL_BUILD_LOCK_SUFFIX);
+    crate::cache_db::reject_lock_file_aliases(&lock_path, "workspace analyzer build lock")?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -841,11 +1012,13 @@ impl GcBlobDeferrals {
                 "SELECT COALESCE(blob.cascade_logical_rows, 1 + {PARSED_BLOB_HEADER_ROWS_SQL}
                             + COALESCE(source.logical_rows, 0)
                             + COALESCE(fragment.logical_rows, 0)
-                            + COALESCE(ir.logical_rows, 0)) + {placement_rows},
+                            + COALESCE(ir.logical_rows, 0)
+                            + (SELECT COUNT(*) FROM module_member_mutation_facts WHERE blob_id = blob.id)) + {placement_rows},
                         COALESCE(blob.cascade_payload_bytes, parsed.payload_bytes,
                             COALESCE(source.payload_bytes, 0)
                             + COALESCE(fragment.payload_bytes, 0)
-                            + COALESCE(ir.payload_bytes, 0)) + {placement_bytes}
+                            + COALESCE(ir.payload_bytes, 0)
+                            + COALESCE((SELECT SUM(payload_bytes) FROM module_member_mutation_facts WHERE blob_id = blob.id), 0)) + {placement_bytes}
                  FROM blobs AS blob
                  LEFT JOIN blob_meta AS meta ON meta.blob_id = blob.id
                  LEFT JOIN blob_payload_costs AS parsed ON parsed.blob_id = blob.id
@@ -1004,8 +1177,10 @@ pub fn maybe_gc_with_store_sweep(
     // reachability graph of whichever repository happens to open it first.
     // Evaluation and fleet operators that provide such a cache can disable
     // opportunistic collection while retaining the explicit force-GC API.
+    let _core_stop_scope = OpportunisticStopScope::begin();
     if !automatic_gc_enabled(std::env::var_os("BIFROST_CACHE_GC").as_deref()) {
         let conn = Collection::Opportunistic.open(db_path)?;
+        record_core_stop(GcCoreStop::AutomaticGcDisabled);
         return Ok(GcOutcome::skipped(total_blob_count_conn(&conn)?));
     }
     let (outcome, deferrals) = run_gc(
@@ -1124,6 +1299,7 @@ impl From<rusqlite::Error> for ForceGcError {
     fn from(error: rusqlite::Error) -> Self {
         match error.sqlite_error_code() {
             Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                note_sqlite_busy(&error);
                 Self::Busy
             }
             _ => Self::Failed(format!("cache GC SQLite error: {error}")),
@@ -1155,7 +1331,10 @@ fn run_gc(
     let claim = match collection {
         Collection::Opportunistic => match claim_gc(&mut conn, db_path, collection) {
             Ok(Some(claim)) => claim,
-            Ok(None) | Err(ForceGcError::Busy) => return skipped(&conn),
+            Ok(None) | Err(ForceGcError::Busy) => {
+                record_unattributed_busy(GcBusyPhase::Claim);
+                return skipped(&conn);
+            }
             Err(error) => return Err(error),
         },
         Collection::Forced(wait) => wait_for_gc_claim(&mut conn, db_path, collection, wait)?,
@@ -1170,6 +1349,7 @@ fn run_gc(
         Ok(true) => {
             release_gc_claim(&claim, &mut conn, 0, cleanup_cancel)?;
             eprintln!("Bifrost cache GC skipped: repository uses a network-backed promisor remote");
+            record_core_stop(GcCoreStop::NetworkPromisorRemote);
             return skipped(&conn);
         }
         Ok(false) => sweep_with_claim(&mut conn, &claim, repo, workspace_root, sweep_store),
@@ -1180,6 +1360,7 @@ fn run_gc(
     match sweep {
         Ok((outcome, deferrals, yielded)) => {
             if yielded {
+                record_unattributed_busy(GcBusyPhase::Sweep);
                 release_gc_claim(
                     &claim,
                     &mut conn,
@@ -1200,6 +1381,7 @@ fn run_gc(
             Ok((outcome, deferrals))
         }
         Err(ForceGcError::Busy) => {
+            record_unattributed_busy(GcBusyPhase::Sweep);
             let next_claim = if claim.attempt == GcAttempt::Retry {
                 cache_db::now_unix_seconds()
             } else {
@@ -1380,12 +1562,7 @@ fn planner_statistics_tables(conn: &Connection) -> rusqlite::Result<Vec<String>>
 // counts while blob counts hold steady. These tables refresh at index build,
 // at the full-refresh blob bound, or when a current index lacks statistics.
 // A production reader inventory keeps new SQL sites visible for plan review.
-const RETAIN_TARGETED_STATISTICS: &[&str] = &[
-    "resolution_unit_summary_gaps",
-    "rust_crate_gaps",
-    "rust_resolution_unit_summary_gaps",
-    "semantic_ir_partial_flows",
-];
+const RETAIN_TARGETED_STATISTICS: &[&str] = &["resolution_unit_summary_gaps"];
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -1752,8 +1929,18 @@ fn sweep_with_claim(
         Err(reclaim::ReclaimFailure {
             cause: ForceGcError::Busy,
             changed,
+            stale_worklist,
         }) if changed > 0 => {
+            record_reclaim_busy(changed, stale_worklist);
             return interrupted_reclaim(conn, claim, changed);
+        }
+        Err(reclaim::ReclaimFailure {
+            cause: ForceGcError::Busy,
+            changed,
+            stale_worklist,
+        }) => {
+            record_reclaim_busy(changed, stale_worklist);
+            return Err(ForceGcError::Busy);
         }
         Err(failure) => return Err(failure.cause),
     };
@@ -1784,9 +1971,14 @@ fn sweep_with_claim(
         Collection::Forced(_) => None,
     };
     if foreground.as_ref().is_some_and(|work| work.active()) {
+        record_core_stop(GcCoreStop::ForegroundActiveBeforeBuildLock);
         return interrupted_reclaim(conn, claim, reclaimed);
     }
-    let Some(build_lock) = claim.collection.acquire_build_lock(&claim.db_path)? else {
+    let Some(build_lock) =
+        acquire_build_lock_recorded(claim.collection, &claim.db_path, |holder| {
+            GcCoreStop::BuildLockBusy { holder }
+        })?
+    else {
         return interrupted_reclaim(conn, claim, reclaimed);
     };
 
@@ -1806,10 +1998,18 @@ fn sweep_with_claim(
         }
     });
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if foreground.as_ref().is_some_and(|work| work.active())
-        || !gc_claim_matches(&tx, &claim.db_path, claim.lease())?
-    {
+    if foreground.as_ref().is_some_and(|work| work.active()) {
         drop(tx);
+        record_core_stop(GcCoreStop::ForegroundActiveAfterCandidateSnapshot);
+        return interrupted_reclaim(conn, claim, reclaimed);
+    }
+    let claim_check = check_gc_claim(&tx, &claim.db_path, claim.lease())?;
+    if !claim_check.matches() {
+        drop(tx);
+        record_core_stop(GcCoreStop::ClaimMismatch {
+            expected: claim_check.expected,
+            actual: claim_check.actual,
+        });
         return interrupted_reclaim(conn, claim, reclaimed);
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -1846,9 +2046,6 @@ fn sweep_with_claim(
             .into_iter()
             .collect::<Vec<_>>()
     };
-    // #4994: orphan topologies retain blobs through non-cascading FKs in
-    // rust_crate_container_members/container_sources. Sweep summaries first,
-    // then topologies, before collecting the blobs they no longer reference.
     roots::materialize(&tx)?;
     let mut analyzer_dropped = reclaimed;
     let mut blob_deferrals = GcBlobDeferrals::default();
@@ -1881,7 +2078,14 @@ fn sweep_with_claim(
                 Err(error) => return Err(error),
             }
         }
-        yielded |= foreground.active();
+        if yielded {
+            if last_core_gc_stop().is_none() {
+                record_core_stop(GcCoreStop::BackgroundBlobsBusy);
+            }
+        } else if foreground.active() {
+            yielded = true;
+            record_core_stop(GcCoreStop::ForegroundActiveAfterBackgroundBlobs);
+        }
     }
     if !yielded {
         // Preserve the old vacuum boundary. Stale-generation transactions
@@ -1892,14 +2096,26 @@ fn sweep_with_claim(
             Err(ForceGcError::Busy) => true,
             Err(error) => return Err(error),
         };
-        yielded |= foreground.as_ref().is_some_and(|work| work.active());
+        if yielded {
+            if last_core_gc_stop().is_none() {
+                record_core_stop(GcCoreStop::ActiveSweepBusy);
+            }
+        } else if foreground.as_ref().is_some_and(|work| work.active()) {
+            yielded = true;
+            record_core_stop(GcCoreStop::ForegroundActiveAfterActiveSweep);
+        }
     }
     if !yielded {
         // Active statistics maintenance can create the SQLite statistics tables.
         // Certify the new cookie once before admitting stale blob chunks.
         let lease = claim.lease().recertify(conn, &claim.db_path)?;
         yielded = sweep_store(claim.attempt, lease)? == GcCompletion::Yielded;
-        yielded |= foreground.as_ref().is_some_and(|work| work.active());
+        if yielded {
+            record_core_stop(GcCoreStop::StoreSweepYielded);
+        } else if foreground.as_ref().is_some_and(|work| work.active()) {
+            yielded = true;
+            record_core_stop(GcCoreStop::ForegroundActiveAfterStoreSweep);
+        }
         if !yielded && matches!(claim.collection, Collection::Forced(_)) {
             let tx = active_maintenance_write(conn, claim, None)?;
             cache_db::drain_free_pages(&tx)?;
@@ -1910,7 +2126,20 @@ fn sweep_with_claim(
     // candidate too expensive. Recheck deferrals after our own deletes or
     // commits from another connection, which includes the stale sweep.
     if !yielded && blob_deferrals.oversized > 0 {
-        yielded = analyzer_dropped > 0 || data_version(conn)? != root_version;
+        // Keep the short circuit: a pass that dropped rows never reads the
+        // data version here.
+        let data_version_changed = if analyzer_dropped > 0 {
+            None
+        } else {
+            Some(data_version(conn)? != root_version)
+        };
+        yielded = analyzer_dropped > 0 || data_version_changed == Some(true);
+        if yielded {
+            record_core_stop(GcCoreStop::DeferredBlobRecheck {
+                analyzer_dropped,
+                data_version_changed,
+            });
+        }
     }
 
     // Keep the claim through version-store removal. Completion must be the
@@ -1979,44 +2208,286 @@ fn collection_schema_cookie(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row("PRAGMA main.schema_version", [], |row| row.get(0))
 }
 
-/// Verify ownership inside the SQLite write reservation. ANALYZE can change
-/// the cookie by creating statistics tables, so recertify the shape before
-/// refusing a changed cookie.
+/// What one claim check read, so a caller can name a mismatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct GcClaimCheck {
+    /// The timestamp this lease requires.
+    pub expected: i64,
+    /// The timestamp `cache_state` currently holds.
+    pub actual: i64,
+}
+
+impl GcClaimCheck {
+    #[doc(hidden)]
+    pub fn matches(&self) -> bool {
+        self.expected == self.actual
+    }
+}
+
+/// Verify ownership inside the SQLite write reservation and report both
+/// timestamps. ANALYZE can change the cookie by creating statistics tables, so
+/// recertify the shape before refusing a changed cookie.
+#[doc(hidden)]
+pub fn check_gc_claim(
+    conn: &Connection,
+    path: &Path,
+    lease: GcLease,
+) -> Result<GcClaimCheck, ForceGcError> {
+    lease.recertify(conn, path)?;
+    Ok(GcClaimCheck {
+        expected: lease.until,
+        actual: gc_claim_timestamp(conn)?,
+    })
+}
+
+/// Verify ownership inside the SQLite write reservation.
 #[doc(hidden)]
 pub fn gc_claim_matches(
     conn: &Connection,
     path: &Path,
     lease: GcLease,
 ) -> Result<bool, ForceGcError> {
-    lease.recertify(conn, path)?;
-    Ok(gc_claim_timestamp(conn)? == lease.until)
+    check_gc_claim(conn, path, lease).map(|check| check.matches())
 }
 
 fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row("PRAGMA main.data_version", [], |row| row.get(0))
 }
 
-/// Try an opportunistic write admission without holding up the writer's queue.
+/// The SQLite result codes that refused an opportunistic write reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
-pub fn try_background_write(
+pub struct SqliteBusyCodes {
+    pub code: rusqlite::ErrorCode,
+    pub extended_code: Option<i32>,
+}
+
+/// The busy or locked codes of `error`, or `None` for any other failure.
+fn sqlite_busy_codes(error: &rusqlite::Error) -> Option<SqliteBusyCodes> {
+    let code = error.sqlite_error_code()?;
+    if !matches!(
+        code,
+        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+    ) {
+        return None;
+    }
+    Some(SqliteBusyCodes {
+        code,
+        extended_code: error.sqlite_extended_error_code(),
+    })
+}
+
+/// Try an opportunistic write admission without holding up the writer's queue,
+/// and report the SQLite codes when the reservation was refused.
+#[doc(hidden)]
+pub fn try_background_write_checked(
     conn: &mut Connection,
-) -> rusqlite::Result<Option<rusqlite::Transaction<'_>>> {
+) -> rusqlite::Result<std::result::Result<rusqlite::Transaction<'_>, SqliteBusyCodes>> {
     let timeout = conn.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))?;
     conn.busy_timeout(Duration::ZERO)?;
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
     conn.busy_timeout(Duration::from_millis(timeout))?;
     match tx {
-        Ok(tx) => Ok(Some(tx)),
-        Err(error)
-            if matches!(
-                error.sqlite_error_code(),
-                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
+        Ok(tx) => Ok(Ok(tx)),
+        Err(error) => match sqlite_busy_codes(&error) {
+            Some(busy) => Ok(Err(busy)),
+            None => Err(error),
+        },
     }
+}
+
+/// Why the last opportunistic collection on this thread stopped short of a
+/// complete pass. Diagnostic only: it names the branch that declined and the
+/// values that branch had already read, and it changes nothing else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum GcCoreStop {
+    /// `BIFROST_CACHE_GC` disabled automatic collection.
+    AutomaticGcDisabled,
+    /// The pass skipped or yielded as busy at a site that records no more
+    /// specific stop. `busy` holds the codes of the last SQLite busy error
+    /// this pass converted, if any.
+    UnattributedBusy {
+        phase: GcBusyPhase,
+        busy: Option<SqliteBusyCodes>,
+    },
+    /// Another collection's claim is still live.
+    ClaimHeld { claim_until: i64, now: i64 },
+    /// Nothing made collection due.
+    ClaimNotDue,
+    /// The claim transaction could not take the SQLite write lock.
+    ClaimSqliteBusy { busy: SqliteBusyCodes },
+    /// The repository uses a network-backed promisor remote.
+    NetworkPromisorRemote,
+    /// Version-store reclamation refused to continue.
+    ReclaimBusy {
+        changed: usize,
+        stale_worklist: bool,
+        /// The specific stop reclamation recorded before it refused, such as
+        /// a busy build lock with its holder, or `None` if it recorded none.
+        cause: Option<Box<GcCoreStop>>,
+    },
+    /// Reclamation's snapshot no longer matches the database.
+    ReclaimStaleWorklist { expected: i64 },
+    /// Reclamation could not take the analyzer cache build lock.
+    ReclaimBuildLockBusy {
+        holder: Option<BuildLockHolderRecord>,
+    },
+    /// Reclamation's write reservation was refused by SQLite.
+    ReclaimSqliteBusy { busy: SqliteBusyCodes },
+    /// Foreground store work was active during reclamation.
+    ReclaimForegroundActive,
+    /// Reclamation's write reservation found another collection's claim.
+    ReclaimClaimMismatch { expected: i64, actual: i64 },
+    /// Reclamation's discovery query was interrupted by foreground work.
+    ReclaimDiscoveryInterrupted,
+    /// Foreground store work was active before the build lock was taken.
+    ForegroundActiveBeforeBuildLock,
+    /// The analyzer cache build lock was held by someone.
+    BuildLockBusy {
+        holder: Option<BuildLockHolderRecord>,
+    },
+    /// Foreground store work was active after the candidate snapshot.
+    ForegroundActiveAfterCandidateSnapshot,
+    /// Another collection replaced this claim after the candidate snapshot.
+    ClaimMismatch { expected: i64, actual: i64 },
+    /// Foreground store work was active before a background blob was costed.
+    BackgroundBlobForegroundActive,
+    /// The database changed between the root snapshot and a background blob.
+    BackgroundBlobDataVersionChanged { expected: i64, observed: i64 },
+    /// The build lock was held while a background blob was collected.
+    BackgroundBlobBuildLockBusy {
+        holder: Option<BuildLockHolderRecord>,
+    },
+    /// SQLite refused the write reservation for a background blob.
+    BackgroundBlobSqliteBusy { busy: SqliteBusyCodes },
+    /// Another collection replaced this claim while a background blob was
+    /// being collected.
+    BackgroundBlobClaimMismatch { expected: i64, actual: i64 },
+    /// Foreground store work became active inside a background blob's
+    /// write reservation.
+    BackgroundBlobForegroundActiveInTransaction,
+    /// Foreground store work became active after the background blobs.
+    ForegroundActiveAfterBackgroundBlobs,
+    /// Foreground store work was active before an active-sweep reservation.
+    ActiveMaintenanceForegroundActive,
+    /// Foreground store work became active inside an active-sweep reservation.
+    ActiveMaintenanceForegroundActiveInTransaction,
+    /// SQLite refused an active-sweep write reservation.
+    ActiveMaintenanceSqliteBusy { busy: SqliteBusyCodes },
+    /// Another collection replaced this claim inside an active-sweep
+    /// write reservation.
+    ActiveMaintenanceClaimMismatch { expected: i64, actual: i64 },
+    /// Foreground store work became active after the active sweep.
+    ForegroundActiveAfterActiveSweep,
+    /// A background blob refused as busy without recording a more specific
+    /// stop, such as SQLite contention on a statement after its reservation.
+    BackgroundBlobsBusy,
+    /// The active sweep refused as busy without recording a more specific
+    /// stop, such as SQLite contention on a statement after its reservation.
+    ActiveSweepBusy,
+    /// Foreground store work became active after the store's stale sweep
+    /// completed.
+    ForegroundActiveAfterStoreSweep,
+    /// The store's stale-generation sweep yielded. The store records which of
+    /// its steps declined and why.
+    StoreSweepYielded,
+    /// A deferred oversized blob may have changed cost.
+    DeferredBlobRecheck {
+        analyzer_dropped: usize,
+        /// `None` when the pass dropped rows and never read the data version.
+        data_version_changed: Option<bool>,
+    },
+    /// SQLite refused the reservation that records a completed collection.
+    RecordCompletedCollectionSqliteBusy { busy: SqliteBusyCodes },
+    /// Another collection replaced this claim before it could be recorded.
+    RecordCompletedCollectionClaimMismatch { expected: i64, actual: i64 },
+}
+
+thread_local! {
+    static LAST_CORE_STOP: std::cell::RefCell<Option<GcCoreStop>> =
+        const { std::cell::RefCell::new(None) };
+    static RECORDING_CORE_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_SQLITE_BUSY: std::cell::Cell<Option<SqliteBusyCodes>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Where a busy refusal without a specific recorded stop ended the pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum GcBusyPhase {
+    /// Taking the collection claim.
+    Claim,
+    /// Anywhere in the sweep after the claim.
+    Sweep,
+}
+
+fn note_sqlite_busy(error: &rusqlite::Error) {
+    if RECORDING_CORE_STOP.with(std::cell::Cell::get) {
+        LAST_SQLITE_BUSY.with(|last| last.set(sqlite_busy_codes(error)));
+    }
+}
+
+/// The catch-all where a busy refusal ends an opportunistic pass: keep any
+/// specific stop already recorded, otherwise record that the pass was busy.
+fn record_unattributed_busy(phase: GcBusyPhase) {
+    if last_core_gc_stop().is_some() {
+        return;
+    }
+    let busy = LAST_SQLITE_BUSY.with(std::cell::Cell::get);
+    record_core_stop(GcCoreStop::UnattributedBusy { phase, busy });
+}
+
+/// Records stops only inside an opportunistic collection. Forced collection
+/// shares the claim and reclamation code, and must not replace the stop of
+/// the last opportunistic pass that [`last_core_gc_stop`] reports.
+struct OpportunisticStopScope;
+
+impl OpportunisticStopScope {
+    fn begin() -> Self {
+        LAST_CORE_STOP.with(|slot| *slot.borrow_mut() = None);
+        LAST_SQLITE_BUSY.with(|last| last.set(None));
+        RECORDING_CORE_STOP.with(|recording| recording.set(true));
+        Self
+    }
+}
+
+impl Drop for OpportunisticStopScope {
+    fn drop(&mut self) {
+        RECORDING_CORE_STOP.with(|recording| recording.set(false));
+    }
+}
+
+pub(super) fn record_core_stop(stop: GcCoreStop) {
+    if RECORDING_CORE_STOP.with(std::cell::Cell::get) {
+        LAST_CORE_STOP.with(|slot| *slot.borrow_mut() = Some(stop));
+    }
+}
+
+/// Wrap the specific stop reclamation recorded, so its holder or SQLite codes
+/// survive the summary of how much reclamation changed before it refused.
+fn record_reclaim_busy(changed: usize, stale_worklist: bool) {
+    if !RECORDING_CORE_STOP.with(std::cell::Cell::get) {
+        return;
+    }
+    LAST_CORE_STOP.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let cause = slot.take().map(Box::new);
+        *slot = Some(GcCoreStop::ReclaimBusy {
+            changed,
+            stale_worklist,
+            cause,
+        });
+    });
+}
+
+/// Why the last opportunistic collection on this thread stopped short of a
+/// complete pass, for a test or a diagnostic caller to print. Cleared when
+/// [`maybe_gc_with_store_sweep`] starts.
+#[doc(hidden)]
+pub fn last_core_gc_stop() -> Option<GcCoreStop> {
+    LAST_CORE_STOP.with(|slot| slot.borrow().clone())
 }
 
 fn collect_background_blob(
@@ -2029,9 +2500,15 @@ fn collect_background_blob(
     deferrals: &mut GcBlobDeferrals,
 ) -> Result<usize, ForceGcError> {
     if foreground.active() {
+        record_core_stop(GcCoreStop::BackgroundBlobForegroundActive);
         return Err(ForceGcError::Busy);
     }
-    if data_version(conn)? != root_version {
+    let observed_version = data_version(conn)?;
+    if observed_version != root_version {
+        record_core_stop(GcCoreStop::BackgroundBlobDataVersionChanged {
+            expected: root_version,
+            observed: observed_version,
+        });
         return Err(ForceGcError::Busy);
     }
     // Cost and preliminary liveness need no writer reservation. Recheck the
@@ -2043,18 +2520,40 @@ fn collect_background_blob(
     if !deferrals.admit(conn, blob_id, rows)? {
         return Ok(0);
     }
-    let Some(_build_lock) = claim.collection.acquire_build_lock(&claim.db_path)? else {
+    let Some(_build_lock) =
+        acquire_build_lock_recorded(claim.collection, &claim.db_path, |holder| {
+            GcCoreStop::BackgroundBlobBuildLockBusy { holder }
+        })?
+    else {
         return Err(ForceGcError::Busy);
     };
-    let Some(tx) = try_background_write(conn)? else {
-        return Err(ForceGcError::Busy);
+    let tx = match try_background_write_checked(conn)? {
+        Ok(tx) => tx,
+        Err(busy) => {
+            record_core_stop(GcCoreStop::BackgroundBlobSqliteBusy { busy });
+            return Err(ForceGcError::Busy);
+        }
     };
     // An external commit can create a root that is absent from the snapshot.
     // The collector's own blob deletions can only remove roots.
-    if foreground.active()
-        || data_version(&tx)? != root_version
-        || !gc_claim_matches(&tx, &claim.db_path, claim.lease())?
-    {
+    if foreground.active() {
+        record_core_stop(GcCoreStop::BackgroundBlobForegroundActiveInTransaction);
+        return Err(ForceGcError::Busy);
+    }
+    let observed_version = data_version(&tx)?;
+    if observed_version != root_version {
+        record_core_stop(GcCoreStop::BackgroundBlobDataVersionChanged {
+            expected: root_version,
+            observed: observed_version,
+        });
+        return Err(ForceGcError::Busy);
+    }
+    let claim_check = check_gc_claim(&tx, &claim.db_path, claim.lease())?;
+    if !claim_check.matches() {
+        record_core_stop(GcCoreStop::BackgroundBlobClaimMismatch {
+            expected: claim_check.expected,
+            actual: claim_check.actual,
+        });
         return Err(ForceGcError::Busy);
     }
     let dropped = delete_analyzer_candidate(&tx, key, generation)?;
@@ -2110,18 +2609,426 @@ fn delete_unreachable_ruby_signature_files(
     Ok(dropped)
 }
 
-// Check the persisted revision roots under the same SQLite write reservation
-// as deletion. A publisher commits its seals and certificate atomically.
-const DEAD_RUST_ROOT_AUTHORITY: &str = "NOT EXISTS (
+// A selection is rooted by a certificate in its revision interval, not by a
+// publication with the product's digest. A product can be shared across
+// revisions and workspaces, each with a different whole-roster digest.
+const DEAD_RUST_ROOT_SELECTION: &str = "NOT EXISTS (
      SELECT 1 FROM rust_placement_root_route_publications publication
-     INDEXED BY rust_placement_root_route_publications_authority
-     WHERE publication.authority_digest=rust_placement_root_route_seals.authority_digest)";
+     LEFT JOIN workspace_revision_incarnations incarnation
+       USING(workspace_id,lang,generation,revision)
+     WHERE publication.workspace_id=rust_placement_root_route_selections.workspace_id
+       AND publication.lang=rust_placement_root_route_selections.lang
+       AND publication.generation=rust_placement_root_route_selections.generation
+       AND publication.revision>=rust_placement_root_route_selections.valid_from
+       AND (rust_placement_root_route_selections.valid_until IS NULL
+            OR publication.revision<rust_placement_root_route_selections.valid_until)
+       AND publication.incarnation=COALESCE(incarnation.incarnation,0))";
 
+const DEAD_RUST_ROOT_AUTHORITY: &str = "NOT EXISTS (
+     SELECT 1 FROM rust_placement_root_route_selections selection
+       INDEXED BY rust_placement_root_route_selections_product
+     WHERE selection.summary_id=rust_placement_root_route_seals.summary_id
+       AND selection.rel_path=rust_placement_root_route_seals.rel_path
+       AND selection.blob_id=rust_placement_root_route_seals.blob_id
+       AND selection.product_digest=rust_placement_root_route_seals.authority_digest)";
+
+// Both deletes must run under the same SQLite write reservation as their
+// liveness checks. A publisher commits the product, selection and certificate
+// atomically; a concurrent publication cannot slip between these statements.
 pub(crate) fn prune_dead_rust_root_authorities(conn: &Connection) -> rusqlite::Result<usize> {
-    conn.execute(
+    let selections = conn.execute(
+        &format!(
+            "DELETE FROM rust_placement_root_route_selections WHERE {DEAD_RUST_ROOT_SELECTION}"
+        ),
+        [],
+    )?;
+    let seals = conn.execute(
         &format!("DELETE FROM rust_placement_root_route_seals WHERE {DEAD_RUST_ROOT_AUTHORITY}"),
         [],
+    )?;
+    Ok(selections + seals)
+}
+
+/// Candidate heads one reclamation statement inspects. A head can cascade
+/// hundreds of child rows and hundreds of MiB, so the batch is bounded by the
+/// logical rows and payload bytes it deletes, not by a parent-row count.
+const SEMANTIC_IR_RECLAIM_CANDIDATE_LIMIT: i64 = 256;
+
+/// Payload bytes one reclamation batch deletes. The collection's existing row
+/// budget (10,000 logical rows) bounds the same batch independently; always
+/// admitting one head keeps an oversized blob making progress.
+const SEMANTIC_IR_RECLAIM_PAYLOAD_BUDGET: i64 = 16 * 1024 * 1024;
+
+fn has_old_epoch_semantic_ir(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM semantic_ir_publications AS publications
+           JOIN semantic_ir_producer_epochs AS epochs ON epochs.lang = publications.lang
+           WHERE publications.producer_epoch <> epochs.producer_epoch)",
+        [],
+        |row| row.get(0),
     )
+}
+
+/// Reclaim semantic IR heads written under a superseded producer epoch.
+///
+/// The active epoch is per storage language. A language with no
+/// `semantic_ir_producer_epochs` row is left alone: this process cannot say
+/// which epoch is current for it. Each reclamation batch runs under the
+/// analyzer cache build lock, so it is serialized with an ensure publication,
+/// and decrements the blob's payload cost by the deleted head's bytes.
+fn reclaim_old_epoch_semantic_ir(
+    conn: &mut Connection,
+    claim: &GcClaim,
+    foreground: Option<&ForegroundStoreWork>,
+) -> Result<usize, ForceGcError> {
+    if !has_old_epoch_semantic_ir(conn)? {
+        return Ok(0);
+    }
+    let mut total = 0usize;
+    // Monotonic PK cursor: a batch never re-scans the live active-epoch prefix
+    // it already walked, so each writer transaction reads at most
+    // `SEMANTIC_IR_RECLAIM_CANDIDATE_LIMIT` semantic IR rows.
+    let mut after_blob_id = i64::MIN;
+    loop {
+        // Yield before taking the next batch's build lock: an opportunistic
+        // collection must never sit in front of a foreground writer.
+        if foreground.is_some_and(ForegroundStoreWork::active) {
+            return Err(ForceGcError::Busy);
+        }
+        let Some(_build_lock) =
+            acquire_build_lock_recorded(claim.collection, &claim.db_path, |holder| {
+                GcCoreStop::BuildLockBusy { holder }
+            })?
+        else {
+            return Err(ForceGcError::Busy);
+        };
+        let tx = active_maintenance_write(conn, claim, foreground)?;
+        let (deleted, next_cursor, has_more) = reclaim_old_epoch_semantic_ir_batch(
+            &tx,
+            after_blob_id,
+            SEMANTIC_IR_RECLAIM_CANDIDATE_LIMIT,
+            reclaim::ROW_BUDGET,
+            SEMANTIC_IR_RECLAIM_PAYLOAD_BUDGET,
+        )?;
+        tx.commit()?;
+        total = total.saturating_add(deleted);
+        after_blob_id = next_cursor;
+        if !has_more {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Delete one bounded prefix of superseded IR heads past `after_blob_id`. The
+/// head owns procedures, candidate-macro rows and footprint coverage by
+/// cascading foreign keys, so one delete per blob replaces the whole product.
+///
+/// The window is at most `candidate_limit` rows in `blob_id` order and never
+/// starts again from the table's beginning while a live active-epoch prefix
+/// sits ahead of stale heads. A stale head that would exceed `row_budget` or
+/// `payload_budget` is left un-deleted and `next_cursor` stops before it, so the
+/// next batch starts exactly at that blob. The first stale head in a batch is
+/// always admitted so an oversized blob makes progress.
+///
+/// Returns `(deleted_heads, next_cursor, has_more)`.
+fn reclaim_old_epoch_semantic_ir_batch(
+    tx: &rusqlite::Transaction<'_>,
+    after_blob_id: i64,
+    candidate_limit: i64,
+    row_budget: usize,
+    payload_budget: i64,
+) -> rusqlite::Result<(usize, i64, bool)> {
+    let window = {
+        let mut statement = tx.prepare(
+            "SELECT publications.blob_id, publications.producer_epoch,
+                    epochs.producer_epoch, publications.logical_rows,
+                    publications.payload_bytes
+             FROM semantic_ir_publications AS publications
+             LEFT JOIN semantic_ir_producer_epochs AS epochs
+               ON epochs.lang = publications.lang
+             WHERE publications.blob_id > ?1
+             ORDER BY publications.blob_id
+             LIMIT ?2",
+        )?;
+        statement
+            .query_map(rusqlite::params![after_blob_id, candidate_limit], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if window.is_empty() {
+        return Ok((0, after_blob_id, false));
+    }
+    let mut candidates = Vec::new();
+    let mut next_cursor = after_blob_id;
+    let mut stopped_for_budget = false;
+    let mut logical_rows = 0usize;
+    let mut payload_bytes = 0i64;
+    for (blob_id, producer_epoch, active_epoch, row_rows, row_bytes) in &window {
+        let stale = active_epoch
+            .as_deref()
+            .is_some_and(|active| active != producer_epoch);
+        if !stale {
+            next_cursor = *blob_id;
+            continue;
+        }
+        let rows_after = logical_rows.saturating_add((*row_rows).max(1) as usize);
+        let bytes_after = payload_bytes.saturating_add(*row_bytes);
+        // Always admit the first stale head of this batch so an oversized
+        // blob makes progress, but stop before a later one that would exceed
+        // a budget: the next batch must start at this un-deleted blob.
+        if !candidates.is_empty() && (rows_after > row_budget || bytes_after > payload_budget) {
+            stopped_for_budget = true;
+            break;
+        }
+        logical_rows = rows_after;
+        payload_bytes = bytes_after;
+        candidates.push((*blob_id, *row_bytes));
+        next_cursor = *blob_id;
+    }
+    {
+        let mut delete =
+            tx.prepare_cached("DELETE FROM semantic_ir_publications WHERE blob_id = ?1")?;
+        let mut cost = tx.prepare_cached(
+            "UPDATE blob_payload_costs
+             SET payload_bytes = MAX(0, payload_bytes - ?2)
+             WHERE blob_id = ?1",
+        )?;
+        let mut cascade = tx.prepare_cached(
+            "UPDATE blobs
+             SET cascade_logical_rows = NULL, cascade_payload_bytes = NULL
+             WHERE id = ?1",
+        )?;
+        for (blob_id, row_bytes) in &candidates {
+            delete.execute([blob_id])?;
+            cost.execute(rusqlite::params![blob_id, row_bytes])?;
+            cascade.execute([blob_id])?;
+        }
+    }
+    let has_more = stopped_for_budget || window.len() == candidate_limit as usize;
+    Ok((candidates.len(), next_cursor, has_more))
+}
+
+// Preserve dependent C# and Rust accounting until its owners withdraw it.
+const OLD_RESOLUTION_ELIGIBLE: &str = "
+    FROM resolution_fragment_interiors AS interiors
+    JOIN resolution_producer_epochs AS epochs ON epochs.lang=interiors.lang
+    WHERE interiors.producer_epoch<>epochs.producer_epoch
+      AND NOT EXISTS(SELECT 1 FROM csharp_using_publications p WHERE p.blob_id=interiors.blob_id)
+      AND NOT EXISTS(SELECT 1 FROM csharp_global_using_extent e WHERE e.blob_id=interiors.blob_id)
+      AND NOT EXISTS(SELECT 1 FROM rust_placement_root_route_seals s WHERE s.blob_id=interiors.blob_id)
+      AND NOT EXISTS(SELECT 1 FROM resolution_unit_summary_members m
+        JOIN resolution_unit_summary_versions v ON v.summary_id=m.summary_id
+        WHERE m.blob_id=interiors.blob_id)
+      AND NOT EXISTS(SELECT 1 FROM resolution_unit_summary_members m
+        JOIN rust_placement_root_route_selections s ON s.summary_id=m.summary_id
+        WHERE m.blob_id=interiors.blob_id)
+      AND NOT EXISTS(SELECT 1 FROM resolution_unit_summary_members m
+        JOIN rust_package_route_unit_inputs i ON i.summary_id=m.summary_id
+        WHERE m.blob_id=interiors.blob_id)";
+
+const RESOLUTION_RECLAIM_SCAN_LIMIT: i64 = 1024;
+
+// No epoch index is maintained for resolution interiors: bounded PK windows
+// yield to foreground work and take no build lock until a stale head is found.
+fn find_next_old_epoch_resolution(
+    conn: &Connection,
+    mut from: i64,
+    scan_limit: i64,
+    foreground: Option<&ForegroundStoreWork>,
+) -> Result<Option<i64>, ForceGcError> {
+    assert!(scan_limit > 0);
+    let sql = format!(
+        "WITH window AS MATERIALIZED (SELECT blob_id FROM resolution_fragment_interiors WHERE blob_id>=?1 ORDER BY blob_id LIMIT ?2) SELECT MIN(CASE WHEN EXISTS(SELECT 1 {OLD_RESOLUTION_ELIGIBLE} AND interiors.blob_id=window.blob_id) THEN window.blob_id END),MAX(window.blob_id),COUNT(*) FROM window"
+    );
+    loop {
+        if foreground.is_some_and(ForegroundStoreWork::active) {
+            return Err(ForceGcError::Busy);
+        }
+        let (first, last, count): (Option<i64>, Option<i64>, i64) = conn
+            .prepare_cached(&sql)?
+            .query_row(rusqlite::params![from, scan_limit], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        if let Some(first) = first {
+            return Ok(Some(first));
+        }
+        if count < scan_limit {
+            return Ok(None);
+        }
+        let Some(next) = last.and_then(|id| id.checked_add(1)) else {
+            return Ok(None);
+        };
+        from = next;
+    }
+}
+
+fn reclaim_old_epoch_resolution(
+    conn: &mut Connection,
+    claim: &GcClaim,
+    foreground: Option<&ForegroundStoreWork>,
+) -> Result<usize, ForceGcError> {
+    let mut total = 0usize;
+    let mut from = i64::MIN;
+    while let Some(first) =
+        find_next_old_epoch_resolution(conn, from, RESOLUTION_RECLAIM_SCAN_LIMIT, foreground)?
+    {
+        if foreground.is_some_and(ForegroundStoreWork::active) {
+            return Err(ForceGcError::Busy);
+        }
+        let Some(_build_lock) =
+            acquire_build_lock_recorded(claim.collection, &claim.db_path, |holder| {
+                GcCoreStop::BuildLockBusy { holder }
+            })?
+        else {
+            return Err(ForceGcError::Busy);
+        };
+        let tx = active_maintenance_write(conn, claim, foreground)?;
+        let (deleted, next, more) = reclaim_old_epoch_resolution_batch(
+            &tx,
+            first,
+            SEMANTIC_IR_RECLAIM_CANDIDATE_LIMIT,
+            reclaim::ROW_BUDGET,
+            SEMANTIC_IR_RECLAIM_PAYLOAD_BUDGET,
+        )?;
+        tx.commit()?;
+        total = total.saturating_add(deleted);
+        if !more {
+            break;
+        }
+        let Some(next) = next.checked_add(1) else {
+            break;
+        };
+        from = next;
+    }
+    Ok(total)
+}
+
+/// Physical payload attributable to a sealed resolution interior. Visibility
+/// projected from canonical source is already charged to the source rows.
+#[doc(hidden)]
+pub const EFFECTIVE_RESOLUTION_PAYLOAD_BYTES_SQL: &str = "SELECT COALESCE((
+ SELECT MAX(0, interior.payload_bytes - CASE
+   WHEN meta.declaration_visibility_version IS NOT NULL THEN
+     COALESCE((SELECT SUM(length(CAST(property.visibility AS BLOB)))
+       FROM resolution_semantic_sites AS site
+       JOIN source_native_declaration_bridges AS native
+         ON native.blob_id = site.blob_id AND native.source_site = site.source_site
+       JOIN source_declaration_visibilities AS property
+         ON property.blob_id = native.blob_id AND property.declaration_id = native.declaration_id
+       JOIN source_declaration_visibility_readiness AS readiness
+         ON readiness.blob_id = site.blob_id AND readiness.available = 1
+       WHERE site.blob_id = interior.blob_id AND site.semantic_role = 'definition'), 0)
+   ELSE 0 END)
+ FROM resolution_fragment_interiors AS interior
+ LEFT JOIN blob_meta AS meta ON meta.blob_id = interior.blob_id
+ WHERE interior.blob_id = ?1 AND interior.publication_state = 'complete'
+), 0)";
+
+#[doc(hidden)]
+pub fn effective_resolution_payload_bytes_tx(
+    tx: &rusqlite::Transaction<'_>,
+    blob_id: i64,
+) -> rusqlite::Result<i64> {
+    tx.prepare_cached(EFFECTIVE_RESOLUTION_PAYLOAD_BYTES_SQL)?
+        .query_row([blob_id], |row| row.get(0))
+}
+
+fn reclaim_old_epoch_resolution_batch(
+    tx: &rusqlite::Transaction<'_>,
+    from: i64,
+    candidate_limit: i64,
+    row_budget: usize,
+    byte_budget: i64,
+) -> rusqlite::Result<(usize, i64, bool)> {
+    let rows = {
+        let sql = format!(
+            "WITH window AS MATERIALIZED (SELECT blob_id,semantic_language,logical_rows,payload_bytes FROM resolution_fragment_interiors WHERE blob_id>=?1 ORDER BY blob_id LIMIT ?2) SELECT window.blob_id,window.semantic_language,window.logical_rows,window.payload_bytes,EXISTS(SELECT 1 {OLD_RESOLUTION_ELIGIBLE} AND interiors.blob_id=window.blob_id) FROM window ORDER BY window.blob_id"
+        );
+        let mut statement = tx.prepare(&sql)?;
+        statement
+            .query_map(rusqlite::params![from, candidate_limit], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, bool>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut cursor = from;
+    let mut deleted = 0usize;
+    let mut logical = 0usize;
+    let mut bytes = 0i64;
+    let mut stopped = false;
+    let mut surface = tx.prepare_cached("DELETE FROM surface_sets WHERE blob_id=?1")?;
+    let mut python = if rows
+        .iter()
+        .any(|(_, language, _, _, eligible)| *eligible && language == "python")
+    {
+        [
+            "DELETE FROM python_binding_source WHERE blob_id=?1",
+            "DELETE FROM python_import_module_operands WHERE blob_id=?1",
+            "DELETE FROM python_package_path_extensions WHERE blob_id=?1",
+            "DELETE FROM resolution_binding_observations WHERE blob_id=?1",
+            "DELETE FROM resolution_binding_directives WHERE blob_id=?1",
+            "DELETE FROM resolution_binding_scopes WHERE blob_id=?1",
+        ]
+        .into_iter()
+        .map(|sql| tx.prepare_cached(sql))
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let mut interior =
+        tx.prepare_cached("DELETE FROM resolution_fragment_interiors WHERE blob_id=?1")?;
+    let mut cost = tx.prepare_cached(
+        "UPDATE blob_payload_costs SET payload_bytes=MAX(0,payload_bytes-?2) WHERE blob_id=?1",
+    )?;
+    let mut cascade = tx.prepare_cached(
+        "UPDATE blobs SET cascade_logical_rows=NULL,cascade_payload_bytes=NULL WHERE id=?1",
+    )?;
+    for (blob, language, row_count, payload, eligible) in &rows {
+        if !eligible {
+            cursor = *blob;
+            continue;
+        }
+        let next_rows = logical.saturating_add((*row_count).max(1) as usize);
+        let next_bytes = bytes.saturating_add(*payload);
+        if deleted > 0 && (next_rows > row_budget || next_bytes > byte_budget) {
+            stopped = true;
+            break;
+        }
+        let effective_payload = effective_resolution_payload_bytes_tx(tx, *blob)?;
+        surface.execute([blob])?;
+        if language == "python" {
+            for statement in &mut python {
+                statement.execute([blob])?;
+            }
+        }
+        interior.execute([blob])?;
+        cost.execute(rusqlite::params![blob, effective_payload])?;
+        cascade.execute([blob])?;
+        cursor = *blob;
+        logical = next_rows;
+        bytes = next_bytes;
+        deleted += 1;
+    }
+    Ok((
+        deleted,
+        cursor,
+        stopped || rows.len() == candidate_limit as usize,
+    ))
 }
 
 /// Sweep unreferenced placement products, return freed pages and refresh planner
@@ -2132,16 +3039,27 @@ fn maintain_active_sweep(
     foreground: Option<&ForegroundStoreWork>,
     analyzer_dropped: usize,
 ) -> Result<(), ForceGcError> {
+    let analyzer_dropped =
+        analyzer_dropped.saturating_add(reclaim_old_epoch_semantic_ir(conn, claim, foreground)?);
     if conn
         .prepare(&format!(
-            "SELECT 1 FROM rust_placement_root_route_seals WHERE {DEAD_RUST_ROOT_AUTHORITY} LIMIT 1"
+            "SELECT 1 FROM rust_placement_root_route_selections WHERE {DEAD_RUST_ROOT_SELECTION}
+             UNION ALL SELECT 1 FROM rust_placement_root_route_seals WHERE {DEAD_RUST_ROOT_AUTHORITY} LIMIT 1"
         ))?
         .exists([])?
     {
+        #[cfg(test)]
+        AFTER_RUST_ROOT_SWEEP_PROBE.with(|hook| {
+            if let Some(publish) = hook.borrow_mut().take() {
+                publish();
+            }
+        });
         let tx = active_maintenance_write(conn, claim, foreground)?;
         prune_dead_rust_root_authorities(&tx)?;
         tx.commit()?;
     }
+    let analyzer_dropped =
+        analyzer_dropped.saturating_add(reclaim_old_epoch_resolution(conn, claim, foreground)?);
     let free: i64 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
     if free > 0 {
         let tx = active_maintenance_write(conn, claim, foreground)?;
@@ -2209,15 +3127,29 @@ fn active_maintenance_write<'a>(
     foreground: Option<&ForegroundStoreWork>,
 ) -> Result<rusqlite::Transaction<'a>, ForceGcError> {
     if foreground.is_some_and(ForegroundStoreWork::active) {
+        record_core_stop(GcCoreStop::ActiveMaintenanceForegroundActive);
         return Err(ForceGcError::Busy);
     }
     let tx = match claim.collection {
         Collection::Forced(_) => conn.transaction_with_behavior(TransactionBehavior::Immediate)?,
-        Collection::Opportunistic => try_background_write(conn)?.ok_or(ForceGcError::Busy)?,
+        Collection::Opportunistic => match try_background_write_checked(conn)? {
+            Ok(tx) => tx,
+            Err(busy) => {
+                record_core_stop(GcCoreStop::ActiveMaintenanceSqliteBusy { busy });
+                return Err(ForceGcError::Busy);
+            }
+        },
     };
-    if foreground.is_some_and(ForegroundStoreWork::active)
-        || !gc_claim_matches(&tx, &claim.db_path, claim.lease())?
-    {
+    if foreground.is_some_and(ForegroundStoreWork::active) {
+        record_core_stop(GcCoreStop::ActiveMaintenanceForegroundActiveInTransaction);
+        return Err(ForceGcError::Busy);
+    }
+    let claim_check = check_gc_claim(&tx, &claim.db_path, claim.lease())?;
+    if !claim_check.matches() {
+        record_core_stop(GcCoreStop::ActiveMaintenanceClaimMismatch {
+            expected: claim_check.expected,
+            actual: claim_check.actual,
+        });
         return Err(ForceGcError::Busy);
     }
     Ok(tx)
@@ -2227,8 +3159,21 @@ fn record_completed_collection(
     conn: &mut Connection,
     claim: &GcClaim,
 ) -> Result<i64, ForceGcError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !gc_claim_matches(&tx, &claim.db_path, claim.lease())? {
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(tx) => tx,
+        Err(error) => {
+            if let Some(busy) = sqlite_busy_codes(&error) {
+                record_core_stop(GcCoreStop::RecordCompletedCollectionSqliteBusy { busy });
+            }
+            return Err(error.into());
+        }
+    };
+    let claim_check = check_gc_claim(&tx, &claim.db_path, claim.lease())?;
+    if !claim_check.matches() {
+        record_core_stop(GcCoreStop::RecordCompletedCollectionClaimMismatch {
+            expected: claim_check.expected,
+            actual: claim_check.actual,
+        });
         return Err(ForceGcError::Busy);
     }
     let total = sqlite_blob_count(&tx)?;
@@ -2381,20 +3326,30 @@ fn ignored_workspace_file_oids(
         .normalize();
     let files = crate::analyzer::project::collect_workspace_files(workspace_root)
         .map_err(|err| format!("walking workspace {}: {err}", workspace_root.display()))?;
+    // Stat and hash beneath the one scheduling root the listing used, so a
+    // link swapped after listing cannot make this pass read outside it.
+    let checkout = crate::contained_read::ContainedRoot::open(workspace_root)
+        .map_err(|err| format!("opening workspace {}: {err}", workspace_root.display()))?;
     let mut out = std::collections::HashSet::new();
     for file in files {
         let abs = file.abs_path();
-        let Ok(rel) = abs.strip_prefix(&workdir) else {
-            continue;
+        let ignored = match abs.strip_prefix(&workdir) {
+            Ok(rel) => repo.is_path_ignored(rel).unwrap_or(false),
+            // An unmappable ignore key must not drop a possibly live object:
+            // keep the conservative decision and hash the file.
+            Err(_) => true,
         };
-        if !repo.is_path_ignored(rel).unwrap_or(false) {
+        if !ignored {
             continue;
         }
         // The analyzer identifies a working file by hashing its raw bytes
         // (`Liveness::oids_for_files`), so the retained identity must be the
-        // same raw-byte hash.
-        if let Ok(Some(oid)) = crate::gitblob::working_tree_file_oid(&abs) {
-            out.insert(oid.to_string());
+        // same raw-byte hash. This pass is best-effort: a refusal, a missing
+        // or unstable file, a non-regular file and a live store are skips,
+        // unlike the destructive tracked/untracked pass, whose errors abort.
+        if let Ok(Some(resolution)) = crate::gitblob::hash_working_file(&checkout, file.rel_path())
+        {
+            out.insert(resolution.oid.to_string());
         }
     }
     Ok(out)
@@ -2459,7 +3414,15 @@ fn claim_gc(
     collection: Collection,
 ) -> Result<Option<GcClaim>, ForceGcError> {
     let now = cache_db::now_unix_seconds();
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(tx) => tx,
+        Err(error) => {
+            if let Some(busy) = sqlite_busy_codes(&error) {
+                record_core_stop(GcCoreStop::ClaimSqliteBusy { busy });
+            }
+            return Err(error.into());
+        }
+    };
     let claim_until = gc_claim_timestamp(&tx)?;
     let db_path = analyzer_cache_registry_key(db_path)?;
     let recovered = (claim_until > 0)
@@ -2467,6 +3430,7 @@ fn claim_gc(
         .flatten();
     if claim_until > now && recovered.is_none() {
         tx.commit()?;
+        record_core_stop(GcCoreStop::ClaimHeld { claim_until, now });
         return Ok(None);
     }
     let attempt = match recovered {
@@ -2486,6 +3450,7 @@ fn claim_gc(
         if recovered.is_some() {
             remove_gc_claim_release(&db_path, claim_until);
         }
+        record_core_stop(GcCoreStop::ClaimNotDue);
         return Ok(None);
     }
     cache_db::validate_collection_schema(&tx, &db_path)?;
@@ -2544,16 +3509,9 @@ fn reclaimable_versions_tx(
     let (reclaiming, closed): (bool, bool) = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM resolution_unit_summaries
                          INDEXED BY resolution_unit_summaries_reclaiming
-                       WHERE publication_state = 'reclaiming')
-             OR EXISTS(SELECT 1 FROM rust_crate_topologies
-                         INDEXED BY rust_crate_topologies_reclaiming
-                       WHERE publication_state = 'reclaiming')
-             OR EXISTS(SELECT 1 FROM rust_frontier_footprints),
+                       WHERE publication_state = 'reclaiming'),
                 EXISTS(SELECT 1 FROM resolution_unit_summary_versions
                          INDEXED BY resolution_unit_summary_versions_closed
-                       WHERE valid_until IS NOT NULL)
-             OR EXISTS(SELECT 1 FROM rust_crate_versions
-                         INDEXED BY rust_crate_versions_closed
                        WHERE valid_until IS NOT NULL)",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -2591,11 +3549,7 @@ fn reclaimable_versions_tx(
                                    AND r.revision >= v.valid_from AND r.revision < v.valid_until))"
         )
     };
-    let sql = format!(
-        "SELECT {} OR {}",
-        unselected("resolution_unit_summary_versions"),
-        unselected("rust_crate_versions")
-    );
+    let sql = format!("SELECT {}", unselected("resolution_unit_summary_versions"));
     Ok(tx.query_row(&sql, [], |row| row.get(0))?)
 }
 
@@ -2857,6 +3811,582 @@ mod tests {
     use super::*;
 
     #[test]
+    fn busy_without_a_specific_stop_records_an_unattributed_reason() {
+        let busy = || {
+            ForceGcError::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            ))
+        };
+        let _scope = OpportunisticStopScope::begin();
+        assert!(matches!(busy(), ForceGcError::Busy));
+        record_unattributed_busy(GcBusyPhase::Sweep);
+        assert_eq!(
+            last_core_gc_stop(),
+            Some(GcCoreStop::UnattributedBusy {
+                phase: GcBusyPhase::Sweep,
+                busy: Some(SqliteBusyCodes {
+                    code: rusqlite::ErrorCode::DatabaseBusy,
+                    extended_code: Some(rusqlite::ffi::SQLITE_BUSY),
+                }),
+            })
+        );
+        // A specific stop recorded first is kept.
+        let _scope = OpportunisticStopScope::begin();
+        record_core_stop(GcCoreStop::ClaimNotDue);
+        record_unattributed_busy(GcBusyPhase::Claim);
+        assert_eq!(last_core_gc_stop(), Some(GcCoreStop::ClaimNotDue));
+    }
+
+    #[test]
+    #[hardwon(
+        "#18214: a forked child's inherited build-lock fd kept the flock after the guard dropped"
+    )]
+    fn inherited_descriptors_do_not_keep_build_lock_or_holder_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.sqlite");
+        let guard = AnalyzerCacheBuildLock::acquire(&db, "original").unwrap();
+        let inherited_lock = guard._file.try_clone().unwrap();
+        let inherited_mark = guard._holder_mark.as_ref().unwrap().try_clone().unwrap();
+        drop(guard);
+        assert!(BuildLockHolder::read(&db).is_none());
+        let next = AnalyzerCacheBuildLock::try_acquire(&db, "next").unwrap();
+        assert!(next.is_some(), "inherited descriptor kept the build lock");
+        drop((inherited_lock, inherited_mark, next));
+    }
+
+    #[test]
+    fn resolution_reclamation_classifies_non_cascading_foreign_keys() {
+        use std::collections::HashSet;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../migrations/cache/current-schema.sql"))
+            .unwrap();
+        let tables = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let mut edges = Vec::new();
+        for table in tables {
+            let quoted = table.replace('"', "\"\"");
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA foreign_key_list(\"{quoted}\")"))
+                .unwrap();
+            for row in stmt
+                .query_map([], |r| Ok((r.get::<_, String>(2)?, r.get::<_, String>(6)?)))
+                .unwrap()
+            {
+                let (parent, deletion) = row.unwrap();
+                edges.push((table.clone(), parent, deletion));
+            }
+        }
+        let closure = |root: &str| {
+            let mut result = HashSet::from([root.to_owned()]);
+            loop {
+                let before = result.len();
+                for (child, parent, deletion) in &edges {
+                    if deletion == "CASCADE" && result.contains(parent) {
+                        result.insert(child.clone());
+                    }
+                }
+                if result.len() == before {
+                    break;
+                }
+            }
+            result
+        };
+        let resolution = closure("resolution_fragment_interiors");
+        let python = closure("python_binding_source");
+        let external = edges
+            .iter()
+            .filter(|(child, parent, deletion)| {
+                resolution.contains(parent)
+                    && deletion != "CASCADE"
+                    && !resolution.contains(child)
+                    && !python.contains(child)
+            })
+            .map(|(child, parent, _)| (child.as_str(), parent.as_str()))
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            external,
+            HashSet::from([("csharp_global_using_extent", "resolution_root_imports")])
+        );
+        let dual_owned = edges
+            .iter()
+            .filter(|(child, parent, deletion)| {
+                resolution.contains(child)
+                    && !resolution.contains(parent)
+                    && parent != "blobs"
+                    && deletion == "CASCADE"
+            })
+            .map(|(child, _, _)| child.as_str())
+            .collect::<HashSet<_>>();
+        assert_eq!(dual_owned, HashSet::from(["resolution_binding_slots"]));
+    }
+
+    #[test]
+    #[hardwon("#3737: a workspace blob root must not retain superseded resolution interiors")]
+    fn old_resolution_reclaims_python_native_rows_on_current_schema() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../migrations/cache/current-schema.sql"))
+            .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;
+            INSERT INTO blobs(id,blob_oid,lang,generation,cascade_logical_rows,cascade_payload_bytes) VALUES(1,'1111111111111111111111111111111111111111','python',0,50,50);
+            INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(printf('%064x',1),'python',0,1);
+            INSERT INTO workspace_resolution_content_roots(workspace_id,lang,generation,revision,blob_id) VALUES(printf('%064x',1),'python',0,1,1);
+            INSERT INTO resolution_producer_epochs VALUES('python','active');
+            INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,logical_rows,payload_bytes,publication_state,expected_semantic_site_count) VALUES(1,'python','python','old',zeroblob(32),2,30,'building',0);
+            INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete) VALUES(1,'python',0,'',0,0,0,0,0,0,0,0,0);
+            INSERT INTO blob_payload_costs VALUES(1,100);
+            INSERT INTO python_binding_source(blob_id,format,export_curated,export_wildcard) VALUES(1,1,0,0);
+            INSERT INTO resolution_binding_scopes(blob_id,scope,parent_scope) VALUES(1,0,NULL);
+            UPDATE resolution_fragment_interiors SET publication_state='complete' WHERE blob_id=1;").unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            reclaim_old_epoch_resolution_batch(&tx, 0, 256, 10000, 16000000).unwrap(),
+            (1, 1, false)
+        );
+        tx.commit().unwrap();
+        for table in [
+            "python_binding_source",
+            "resolution_binding_scopes",
+            "resolution_fragment_interiors",
+        ] {
+            assert_eq!(
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0,
+                "{table}"
+            );
+        }
+        assert_eq!(
+            conn.query_row(
+                "SELECT payload_bytes FROM blob_payload_costs WHERE blob_id=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            70
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM blobs WHERE id=1", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM workspace_resolution_content_roots WHERE blob_id=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert!(conn.query_row("SELECT cascade_logical_rows IS NULL AND cascade_payload_bytes IS NULL FROM blobs WHERE id=1", [], |r| r.get::<_, bool>(0)).unwrap());
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    #[hardwon("#3737: stale interiors must not silently truncate complete Rust topologies")]
+    fn old_resolution_preserves_route_pinned_summary_until_input_is_removed() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../migrations/cache/current-schema.sql"))
+            .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;
+            INSERT INTO blobs(id,blob_oid,lang,generation,cascade_logical_rows,cascade_payload_bytes) VALUES(1,'1111111111111111111111111111111111111111','rust',0,50,50);
+            INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete) VALUES(1,'rust',0,'',0,0,0,0,0,0,0,0,0);
+            INSERT INTO blob_payload_costs VALUES(1,100);
+            INSERT INTO resolution_producer_epochs VALUES('rust','active');
+            INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,logical_rows,payload_bytes,publication_state,expected_semantic_site_count) VALUES(1,'rust','rust','old',zeroblob(32),2,30,'building',0);
+            UPDATE resolution_fragment_interiors SET publication_state='complete' WHERE blob_id=1;
+            INSERT INTO workspace_revisions VALUES(printf('%064x',1),'rust',0,1,0);
+            INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,rel_path,blob_oid,input_kind,valid_from,file_present) VALUES(1,printf('%064x',1),'rust',0,'Cargo.toml',printf('%040x',1),'configuration',1,1);
+            INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'old',zeroblob(32),1,zeroblob(32),'complete');
+            INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,0,1,'lib.rs','declared');
+            INSERT INTO rust_package_route_input_versions(input_set_id,workspace_id,generation,manifest_path,manifest_file_version_id,derivation_identity,valid_from,input_digest) VALUES(1,printf('%064x',1),0,'Cargo.toml',1,zeroblob(32),1,zeroblob(32));
+            INSERT INTO rust_package_route_unit_inputs(input_set_id,workspace_id,generation,unit_key,configuration_digest,summary_id) VALUES(1,printf('%064x',1),0,zeroblob(32),zeroblob(32),1);").unwrap();
+
+        assert_eq!(
+            find_next_old_epoch_resolution(&conn, 0, 256, None).unwrap(),
+            None
+        );
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            reclaim_old_epoch_resolution_batch(&tx, 0, 256, 10000, 16000000)
+                .unwrap()
+                .0,
+            0
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM resolution_fragment_interiors WHERE blob_id=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+
+        conn.execute(
+            "DELETE FROM rust_package_route_unit_inputs WHERE summary_id=1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            find_next_old_epoch_resolution(&conn, 0, 256, None).unwrap(),
+            Some(1)
+        );
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            reclaim_old_epoch_resolution_batch(&tx, 1, 256, 10000, 16000000)
+                .unwrap()
+                .0,
+            1
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM resolution_fragment_interiors WHERE blob_id=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT payload_bytes FROM blob_payload_costs WHERE blob_id=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            70
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    #[hardwon("#3737: reclaiming resolution must not subtract source-backed projected visibility")]
+    fn old_resolution_batches_obey_budgets_and_preserve_pinned_and_current() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE blobs(id INTEGER PRIMARY KEY,cascade_logical_rows INTEGER,cascade_payload_bytes INTEGER);
+          CREATE TABLE blob_payload_costs(blob_id INTEGER PRIMARY KEY,payload_bytes INTEGER);
+          CREATE TABLE resolution_fragment_interiors(blob_id INTEGER PRIMARY KEY,lang TEXT,semantic_language TEXT,producer_epoch TEXT,logical_rows INTEGER,payload_bytes INTEGER,publication_state TEXT DEFAULT 'complete');
+          CREATE TABLE blob_meta(blob_id INTEGER PRIMARY KEY,declaration_visibility_version INTEGER);
+          CREATE TABLE resolution_semantic_sites(blob_id INTEGER,source_site INTEGER,semantic_role TEXT);
+          CREATE TABLE source_native_declaration_bridges(blob_id INTEGER,source_site INTEGER,declaration_id INTEGER);
+          CREATE TABLE source_declaration_visibilities(blob_id INTEGER,declaration_id INTEGER,visibility TEXT);
+          CREATE TABLE source_declaration_visibility_readiness(blob_id INTEGER,available INTEGER);
+          CREATE TABLE resolution_producer_epochs(lang TEXT PRIMARY KEY,producer_epoch TEXT);
+          CREATE TABLE workspace_resolution_content_roots(blob_id INTEGER);
+          CREATE TABLE csharp_using_publications(blob_id INTEGER);
+          CREATE TABLE csharp_global_using_extent(blob_id INTEGER);
+          CREATE TABLE rust_placement_root_route_seals(blob_id INTEGER);
+          CREATE TABLE resolution_unit_summary_members(blob_id INTEGER,summary_id INTEGER);
+          CREATE TABLE resolution_unit_summary_versions(summary_id INTEGER);
+          CREATE TABLE rust_placement_root_route_selections(summary_id INTEGER);
+          CREATE TABLE rust_package_route_unit_inputs(summary_id INTEGER);
+          CREATE TABLE surface_sets(blob_id INTEGER);
+          INSERT INTO blobs VALUES(1,9,9),(2,9,9),(3,9,9),(4,9,9),(5,9,9);
+          INSERT INTO blob_payload_costs VALUES(1,100),(2,100),(3,100),(4,100),(5,100);
+          INSERT INTO resolution_producer_epochs VALUES('java','new');
+          INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,logical_rows,payload_bytes) VALUES(1,'java','java','old',6000,40),(2,'java','java','old',6000,30),(3,'java','java','new',1,20),(4,'go','go','old',1,20),(5,'java','java','old',1,20);
+          INSERT INTO blob_meta VALUES(1,1);
+          INSERT INTO resolution_semantic_sites VALUES(1,5,'definition');
+          INSERT INTO source_native_declaration_bridges VALUES(1,5,7);
+          INSERT INTO source_declaration_visibilities VALUES(1,7,'public');
+          INSERT INTO source_declaration_visibility_readiness VALUES(1,1);
+          INSERT INTO rust_placement_root_route_seals VALUES(5);").unwrap();
+        let work =
+            ForegroundStoreWork::for_store(std::env::temp_dir().join("d2-resolution-locator-busy"));
+        let guard = work.register();
+        assert!(matches!(
+            find_next_old_epoch_resolution(
+                &Connection::open_in_memory().unwrap(),
+                i64::MIN,
+                2,
+                Some(&work)
+            ),
+            Err(ForceGcError::Busy)
+        ));
+        drop(guard);
+        assert_eq!(
+            find_next_old_epoch_resolution(&conn, i64::MIN, 2, None).unwrap(),
+            Some(1)
+        );
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            reclaim_old_epoch_resolution_batch(&tx, 0, 256, 10000, 16000000).unwrap(),
+            (1, 1, true)
+        );
+        assert_eq!(
+            reclaim_old_epoch_resolution_batch(&tx, 2, 256, 10000, 16000000).unwrap(),
+            (1, 5, false)
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            find_next_old_epoch_resolution(&conn, i64::MIN, 2, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT payload_bytes FROM blob_payload_costs WHERE blob_id=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            66
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM resolution_fragment_interiors",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            3
+        );
+        assert!(conn.query_row("SELECT cascade_logical_rows IS NULL AND cascade_payload_bytes IS NULL FROM blobs WHERE id=1", [], |r| r.get::<_, bool>(0)).unwrap());
+        conn.execute_batch("INSERT INTO blobs VALUES(6,1,1),(7,1,1),(8,1,1),(9,1,1); INSERT INTO blob_payload_costs VALUES(6,20000000),(7,20000000),(8,30000000),(9,100); INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,logical_rows,payload_bytes) VALUES(6,'java','java','old',1,10000000),(7,'java','java','old',1,10000000),(8,'java','java','old',1,20000000),(9,'java','java','old',1,1);").unwrap();
+        assert_eq!(
+            find_next_old_epoch_resolution(&conn, i64::MIN, 2, None).unwrap(),
+            Some(6),
+            "active, no-epoch and pinned heads span multiple windows"
+        );
+        let tx = conn.transaction().unwrap();
+        for (after, expected) in [
+            (5, (1, 6, true)),
+            (6, (1, 7, true)),
+            (7, (1, 8, true)),
+            (8, (1, 9, false)),
+        ] {
+            assert_eq!(
+                reclaim_old_epoch_resolution_batch(&tx, after + 1, 256, 10000, 16000000).unwrap(),
+                expected
+            );
+        }
+        tx.commit().unwrap();
+        conn.execute_batch("INSERT INTO blobs VALUES(10,1,1); INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,logical_rows,payload_bytes) VALUES(10,'java','java','old',1,1); INSERT INTO csharp_using_publications VALUES(10);").unwrap();
+        assert!(
+            find_next_old_epoch_resolution(&conn, i64::MIN, 2, None)
+                .unwrap()
+                .is_none(),
+            "an unwithdrawn publication must stay pinned"
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM resolution_fragment_interiors WHERE blob_id=10",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        conn.execute(
+            "INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,logical_rows,payload_bytes) VALUES(?1,'java','java','old',1,1)",
+            [i64::MIN],
+        )
+        .unwrap();
+        assert_eq!(
+            find_next_old_epoch_resolution(&conn, i64::MIN, 2, None).unwrap(),
+            Some(i64::MIN)
+        );
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            reclaim_old_epoch_resolution_batch(&tx, i64::MIN, 256, 10000, 16000000)
+                .unwrap()
+                .0,
+            1
+        );
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn cache_gc_reclaims_old_epoch_semantic_ir_and_updates_blob_accounting() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE blobs(
+               id INTEGER PRIMARY KEY,
+               cascade_logical_rows INTEGER,
+               cascade_payload_bytes INTEGER);
+             CREATE TABLE blob_payload_costs(
+               blob_id INTEGER PRIMARY KEY,
+               payload_bytes INTEGER NOT NULL);
+             CREATE TABLE semantic_ir_publications(
+               blob_id INTEGER PRIMARY KEY,
+               lang TEXT NOT NULL,
+               producer_epoch TEXT NOT NULL,
+               logical_rows INTEGER NOT NULL,
+               payload_bytes INTEGER NOT NULL);
+             CREATE TABLE semantic_ir_producer_epochs(
+               lang TEXT PRIMARY KEY,
+               producer_epoch TEXT NOT NULL);
+             INSERT INTO blobs VALUES(1,5,50),(2,7,70),(3,9,90),(4,11,110),
+                                     (5,13,130),(6,15,150);
+             INSERT INTO blob_payload_costs VALUES(1,100),(2,200),(3,300),(4,50),(5,10),(6,20);
+             INSERT INTO semantic_ir_publications VALUES(1,'rust','old',6000,40);
+             INSERT INTO semantic_ir_publications VALUES(2,'rust','active',1,0);
+             -- go has no active epoch row, so its heads are left alone.
+             INSERT INTO semantic_ir_publications VALUES(3,'go','stale',1,150);
+             INSERT INTO semantic_ir_publications VALUES(4,'cpp','stale',1,25);
+             -- The cost is clamped at zero rather than going negative.
+             INSERT INTO semantic_ir_publications VALUES(5,'rust','old',6000,500);
+             -- One oversized head is admitted alone so it makes progress.
+             INSERT INTO semantic_ir_publications VALUES(6,'rust','old',1,20000000);
+             INSERT INTO semantic_ir_producer_epochs VALUES('rust','active');",
+        )
+        .unwrap();
+        // The logical-row budget stops before the second 6,000-row head; the
+        // cursor parks immediately before that un-deleted stale blob.
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            reclaim_old_epoch_semantic_ir_batch(
+                &tx,
+                i64::MIN,
+                SEMANTIC_IR_RECLAIM_CANDIDATE_LIMIT,
+                reclaim::ROW_BUDGET,
+                SEMANTIC_IR_RECLAIM_PAYLOAD_BUDGET,
+            )
+            .unwrap(),
+            (1, 4, true)
+        );
+        tx.commit().unwrap();
+        // The payload budget stops before the oversized head.
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            reclaim_old_epoch_semantic_ir_batch(
+                &tx,
+                4,
+                SEMANTIC_IR_RECLAIM_CANDIDATE_LIMIT,
+                reclaim::ROW_BUDGET,
+                SEMANTIC_IR_RECLAIM_PAYLOAD_BUDGET,
+            )
+            .unwrap(),
+            (1, 5, true)
+        );
+        tx.commit().unwrap();
+        // The oversized head is admitted alone, and then the reclaim is done.
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            reclaim_old_epoch_semantic_ir_batch(
+                &tx,
+                5,
+                SEMANTIC_IR_RECLAIM_CANDIDATE_LIMIT,
+                reclaim::ROW_BUDGET,
+                SEMANTIC_IR_RECLAIM_PAYLOAD_BUDGET,
+            )
+            .unwrap(),
+            (1, 6, false)
+        );
+        tx.commit().unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            reclaim_old_epoch_semantic_ir_batch(
+                &tx,
+                6,
+                SEMANTIC_IR_RECLAIM_CANDIDATE_LIMIT,
+                reclaim::ROW_BUDGET,
+                SEMANTIC_IR_RECLAIM_PAYLOAD_BUDGET,
+            )
+            .unwrap(),
+            (0, 6, false)
+        );
+        tx.commit().unwrap();
+
+        let publications: Vec<i64> = conn
+            .prepare("SELECT blob_id FROM semantic_ir_publications ORDER BY blob_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(publications, [2, 3, 4]);
+        let costs: Vec<(i64, i64)> = conn
+            .prepare("SELECT blob_id, payload_bytes FROM blob_payload_costs ORDER BY blob_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            costs,
+            [(1, 60), (2, 200), (3, 300), (4, 50), (5, 0), (6, 0)]
+        );
+        let cascades: Vec<(i64, Option<i64>, Option<i64>)> = conn
+            .prepare(
+                "SELECT id, cascade_logical_rows, cascade_payload_bytes
+                 FROM blobs ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            cascades,
+            [
+                (1, None, None),
+                (2, Some(7), Some(70)),
+                (3, Some(9), Some(90)),
+                (4, Some(11), Some(110)),
+                (5, None, None),
+                (6, None, None),
+            ]
+        );
+
+        // With a one-row candidate limit the cursor still advances through
+        // the remaining live or epoch-less heads instead of rescanning from
+        // the start; none of them is stale, so nothing is deleted.
+        for (after, expected_cursor) in [(1, 2), (2, 3), (3, 4)] {
+            let tx = conn.transaction().unwrap();
+            assert_eq!(
+                reclaim_old_epoch_semantic_ir_batch(
+                    &tx,
+                    after,
+                    1,
+                    reclaim::ROW_BUDGET,
+                    SEMANTIC_IR_RECLAIM_PAYLOAD_BUDGET,
+                )
+                .unwrap(),
+                (0, expected_cursor, true)
+            );
+            tx.commit().unwrap();
+        }
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            reclaim_old_epoch_semantic_ir_batch(
+                &tx,
+                4,
+                1,
+                reclaim::ROW_BUDGET,
+                SEMANTIC_IR_RECLAIM_PAYLOAD_BUDGET,
+            )
+            .unwrap(),
+            (0, 4, false)
+        );
+        tx.commit().unwrap();
+    }
+
+    #[test]
     fn planner_statistics_bounds_blob_drift_and_refreshes_stale_tables() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -2947,6 +4477,95 @@ mod tests {
     }
 
     #[test]
+    fn cache_gc_semantic_ir_reclaim_cursor_advances_past_a_live_prefix() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE blobs(
+               id INTEGER PRIMARY KEY,
+               cascade_logical_rows INTEGER,
+               cascade_payload_bytes INTEGER);
+             CREATE TABLE blob_payload_costs(
+               blob_id INTEGER PRIMARY KEY,
+               payload_bytes INTEGER NOT NULL);
+             CREATE TABLE semantic_ir_publications(
+               blob_id INTEGER PRIMARY KEY,
+               lang TEXT NOT NULL,
+               producer_epoch TEXT NOT NULL,
+               logical_rows INTEGER NOT NULL,
+               payload_bytes INTEGER NOT NULL);
+             CREATE TABLE semantic_ir_producer_epochs(
+               lang TEXT PRIMARY KEY,
+               producer_epoch TEXT NOT NULL);
+             INSERT INTO blobs VALUES(1,1,1),(2,2,2),(3,3,3),(4,4,4);
+             INSERT INTO blob_payload_costs VALUES(1,10),(2,20),(3,30),(4,70);
+             INSERT INTO semantic_ir_publications VALUES(1,'rust','active',1,1);
+             INSERT INTO semantic_ir_publications VALUES(2,'rust','active',1,1);
+             INSERT INTO semantic_ir_publications VALUES(3,'rust','active',1,1);
+             INSERT INTO semantic_ir_publications VALUES(4,'rust','old',1,20);
+             INSERT INTO semantic_ir_producer_epochs VALUES('rust','active');",
+        )
+        .unwrap();
+        // A live prefix longer than the candidate limit: each batch scans at
+        // most two rows and advances the cursor instead of re-reading blobs
+        // 1 and 2.
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            reclaim_old_epoch_semantic_ir_batch(
+                &tx,
+                i64::MIN,
+                2,
+                reclaim::ROW_BUDGET,
+                SEMANTIC_IR_RECLAIM_PAYLOAD_BUDGET,
+            )
+            .unwrap(),
+            (0, 2, true)
+        );
+        tx.commit().unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            reclaim_old_epoch_semantic_ir_batch(
+                &tx,
+                2,
+                2,
+                reclaim::ROW_BUDGET,
+                SEMANTIC_IR_RECLAIM_PAYLOAD_BUDGET,
+            )
+            .unwrap(),
+            (1, 4, true)
+        );
+        tx.commit().unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            reclaim_old_epoch_semantic_ir_batch(
+                &tx,
+                4,
+                2,
+                reclaim::ROW_BUDGET,
+                SEMANTIC_IR_RECLAIM_PAYLOAD_BUDGET,
+            )
+            .unwrap(),
+            (0, 4, false)
+        );
+        tx.commit().unwrap();
+        let publications: Vec<i64> = conn
+            .prepare("SELECT blob_id FROM semantic_ir_publications ORDER BY blob_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(publications, [1, 2, 3]);
+        let cost: i64 = conn
+            .query_row(
+                "SELECT payload_bytes FROM blob_payload_costs WHERE blob_id = 4",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cost, 50);
+    }
+
+    #[test]
     #[hardwon("fea49716e9a2: reopening a store re-analyzed unchanged WITHOUT ROWID tables")]
     fn planner_statistics_skip_repeated_analysis_and_keep_both_refresh_paths() {
         use crate::cache_db::sql_profile::{ListenerEvent, attach_listener};
@@ -3016,8 +4635,8 @@ mod tests {
         );
         assert!(take_analyzes().is_empty());
 
-        let table = "rust_resolution_unit_summary_gaps";
-        for missing_index in [Some("rust_resolution_unit_summary_gaps_value"), None] {
+        let table = "resolution_unit_summary_gaps";
+        for missing_index in [Some("resolution_unit_summary_gaps_value"), None] {
             conn.execute(
                 "DELETE FROM main.sqlite_stat1 WHERE tbl=?1 AND (?2 IS NULL OR idx=?2)",
                 rusqlite::params![table, missing_index],
@@ -3033,7 +4652,7 @@ mod tests {
 
         conn.execute_batch(
             "INSERT INTO blobs SELECT printf('%040d', id)
-             FROM rust_resolution_unit_summary_gaps WHERE id BETWEEN 101 AND 126;",
+             FROM resolution_unit_summary_gaps WHERE id BETWEEN 101 AND 126;",
         )
         .unwrap();
         let refresh = refresh_planner_statistics_if_stale(&conn).unwrap().unwrap();
@@ -3336,6 +4955,221 @@ mod tests {
         db_path
     }
 
+    fn root_route_fixture(conn: &Connection) {
+        conn.execute_batch(
+            "INSERT INTO blobs(id,blob_oid,lang) VALUES(1,printf('%040x',1),'rust');
+             INSERT INTO resolution_unit_summaries(
+               summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,
+               derivation_identity,complete,output_digest,publication_state)
+             VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'test',
+                    zeroblob(32),1,zeroblob(32),'complete');
+             INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES
+               (printf('%064x',1),'rust',0,3),
+               (printf('%064x',2),'rust',0,1),
+               (printf('%064x',4),'rust',0,2),
+               (printf('%064x',5),'rust',0,1);
+             INSERT INTO rust_placement_root_route_publications
+             SELECT workspace_id,lang,generation,revision,
+                    incarnation + (workspace_id=printf('%064x',5)),
+                    zeroblob(32),CAST(printf('%032d',9) AS BLOB),1
+             FROM workspace_revision_incarnations
+             WHERE workspace_id IN (printf('%064x',1),printf('%064x',2),printf('%064x',5));
+             INSERT INTO rust_placement_root_route_seals
+             VALUES(1,'src/lib.rs',1,zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,0,0,128),
+                   (1,'src/lib.rs',1,CAST(printf('%032d',1) AS BLOB),zeroblob(32),zeroblob(32),zeroblob(32),1,0,0,128),
+                   (1,'src/lib.rs',1,CAST(printf('%032d',2) AS BLOB),zeroblob(32),zeroblob(32),zeroblob(32),1,0,0,128);
+             INSERT INTO rust_placement_root_route_selections
+                 (workspace_id,lang,generation,unit_key,rel_path,valid_from,valid_until,summary_id,blob_id,product_digest)
+             VALUES(printf('%064x',1),'rust',0,zeroblob(32),'src/lib.rs',1,4,1,1,zeroblob(32)),
+                   (printf('%064x',2),'rust',0,zeroblob(32),'src/lib.rs',1,NULL,1,1,zeroblob(32)),
+                   (printf('%064x',3),'rust',0,zeroblob(32),'src/lib.rs',1,NULL,1,1,zeroblob(32)),
+                   (printf('%064x',5),'rust',0,zeroblob(32),'src/lib.rs',1,NULL,1,1,CAST(printf('%032d',2) AS BLOB));
+             INSERT INTO rust_placement_root_route_witnesses
+                 (summary_id,rel_path,blob_id,product_digest,consulted_unit_key,state)
+             VALUES(1,'src/lib.rs',1,zeroblob(32),zeroblob(32),'absent'),
+                   (1,'src/lib.rs',1,CAST(printf('%032d',1) AS BLOB),zeroblob(32),'absent'),
+                   (1,'src/lib.rs',1,CAST(printf('%032d',2) AS BLOB),zeroblob(32),'absent');",
+        )
+        .unwrap();
+    }
+
+    fn publish_root_route_during_sweep(db: &Path) {
+        let mut conn = cache_db::open_unified_connection(db).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(
+            "INSERT INTO rust_placement_root_route_selections
+                 (workspace_id,lang,generation,unit_key,rel_path,valid_from,summary_id,blob_id,product_digest)
+             VALUES(printf('%064x',4),'rust',0,zeroblob(32),'src/lib.rs',2,1,1,CAST(printf('%032d',1) AS BLOB));
+             INSERT INTO rust_placement_root_route_publications
+             SELECT workspace_id,lang,generation,revision,incarnation,zeroblob(32),CAST(printf('%032d',9) AS BLOB),1
+             FROM workspace_revision_incarnations WHERE workspace_id=printf('%064x',4);",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn route_lifecycle_counts(conn: &Connection) -> (i64, i64, i64, i64) {
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM rust_placement_root_route_publications),
+                    (SELECT count(*) FROM rust_placement_root_route_selections),
+                    (SELECT count(*) FROM rust_placement_root_route_seals),
+                    (SELECT count(*) FROM rust_placement_root_route_witnesses)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    #[hardwon(
+        "#17076: GC must retain products selected by revision intervals, not publication digests"
+    )]
+    fn root_route_sweep_preserves_concurrent_and_shared_selections_until_last_root() {
+        // Exercise both the Git sweep's active maintenance and the forced
+        // no-Git path. Publish a formerly unselected product after the former's
+        // read probe (or inside the latter's pre-maintenance callback).
+        for active in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let db = temp.path().join("cache.db");
+            let conn = cache_db::open_unified_connection(&db).unwrap();
+            root_route_fixture(&conn);
+            let mut gc = Collection::Forced(cache_db::BUSY_TIMEOUT)
+                .open(&db)
+                .unwrap();
+            let sweep = |gc: &mut Connection, publish: bool| {
+                let mut claim = claim_gc(gc, &db, Collection::Forced(cache_db::BUSY_TIMEOUT))
+                    .unwrap()
+                    .unwrap();
+                if active {
+                    claim.collection = Collection::Opportunistic;
+                    if publish {
+                        let writer_db = db.clone();
+                        AFTER_RUST_ROOT_SWEEP_PROBE.with(|hook| {
+                            *hook.borrow_mut() = Some(Box::new(move || {
+                                publish_root_route_during_sweep(&writer_db)
+                            }));
+                        });
+                    }
+                    maintain_active_sweep(gc, &claim, None, 0).unwrap();
+                    release_gc_claim(&claim, gc, 0, None).unwrap();
+                } else {
+                    force_sweep_without_git(gc, &claim, |_, _| {
+                        if publish {
+                            publish_root_route_during_sweep(&db);
+                        }
+                        Ok(GcCompletion::Complete)
+                    })
+                    .unwrap();
+                }
+            };
+
+            sweep(&mut gc, true);
+            assert_eq!(
+                route_lifecycle_counts(&conn),
+                (4, 3, 2, 2),
+                "active={active}"
+            );
+            // Revision 1 of workspace 1 is already absent; its interval still
+            // covers retained revision 3, and its product is shared with 2.
+            conn.execute(
+                "DELETE FROM workspace_revisions WHERE workspace_id=printf('%064x',1)",
+                [],
+            )
+            .unwrap();
+            sweep(&mut gc, false);
+            assert_eq!(
+                route_lifecycle_counts(&conn),
+                (3, 2, 2, 2),
+                "active={active}"
+            );
+            conn.execute(
+                "DELETE FROM workspace_revisions WHERE workspace_id=printf('%064x',2)",
+                [],
+            )
+            .unwrap();
+            sweep(&mut gc, false);
+            assert_eq!(
+                route_lifecycle_counts(&conn),
+                (2, 1, 1, 1),
+                "active={active}"
+            );
+            conn.execute(
+                "DELETE FROM workspace_revisions WHERE workspace_id=printf('%064x',4)",
+                [],
+            )
+            .unwrap();
+            sweep(&mut gc, false);
+            assert_eq!(
+                route_lifecycle_counts(&conn),
+                (1, 0, 0, 0),
+                "active={active}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#17076: a carried product must retain its summary's original member blob")]
+    fn selected_root_route_keeps_original_summary_member_blob() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        cache_db::configure_connection(&mut conn).unwrap();
+        cache_db::migrate(&mut conn).unwrap();
+        root_route_fixture(&conn);
+        conn.execute_batch(
+            "INSERT INTO blobs(id,blob_oid,lang) VALUES(2,printf('%040x',2),'rust');
+             INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role)
+             VALUES(1,0,2,'src/lib.rs','source');",
+        )
+        .unwrap();
+        let original = BlobKey {
+            oid: Oid::from_str("0000000000000000000000000000000000000002").unwrap(),
+            lang: "rust".into(),
+            variant: ParseVariant::Empty,
+        };
+        let stale_guards = stale_blob_reference_guards(&conn).unwrap();
+        let stale_eligible = |conn: &Connection| {
+            conn.query_row(
+                &format!("SELECT count(*) FROM blobs WHERE id=2 {stale_guards}"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        roots::materialize(&conn).unwrap();
+        assert_eq!(analyzer_candidate_id(&conn, &original, 0).unwrap(), None);
+        assert_eq!(stale_eligible(&conn), 0);
+        let tx = conn.transaction().unwrap();
+        assert_eq!(delete_analyzer_candidate(&tx, &original, 0).unwrap(), 0);
+        tx.commit().unwrap();
+        assert_eq!(route_lifecycle_counts(&conn).0, 3);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM resolution_unit_summary_members",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+
+        conn.execute("DELETE FROM rust_placement_root_route_selections", [])
+            .unwrap();
+        roots::materialize(&conn).unwrap();
+        assert_eq!(analyzer_candidate_id(&conn, &original, 0).unwrap(), Some(2));
+        assert_eq!(stale_eligible(&conn), 1);
+        let tx = conn.transaction().unwrap();
+        assert_eq!(delete_analyzer_candidate(&tx, &original, 0).unwrap(), 1);
+        tx.commit().unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM resolution_unit_summary_members",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+
     fn gc_claim_until(db_path: &Path) -> i64 {
         Connection::open(db_path)
             .unwrap()
@@ -3530,9 +5364,7 @@ mod tests {
     }
 
     #[test]
-    #[hardwon(
-        "#14669: repeated ClassSet probes can defer a blob until a shared cascade shrinks it"
-    )]
+    #[hardwon("#14669: a shared ClassSet cascade can make a deferred blob cheap enough to collect")]
     fn active_collection_retries_a_blob_made_cheap_by_a_shared_cascade() {
         let _tuning = set_tuning_for_test(0, GC_MIN_INTERVAL_SECS);
         let temp = tempfile::tempdir().unwrap();
@@ -3571,15 +5403,14 @@ mod tests {
                    VALUES(0) UNION ALL SELECT id + 1 FROM ids WHERE id < 99
                  ) INSERT INTO class_set_summary_facts
                    SELECT 1, id, 'zero', 'none', NULL, NULL, NULL, 0 FROM ids;
-                 INSERT INTO class_set_summary_exits VALUES (1, 0, 'normal', 98, 1),
-                                                           (1, 1, 'normal', 99, 1);
-                 INSERT INTO class_set_summary_reached VALUES (1, 0, 0, 99, 1);
+                 UPDATE class_set_summaries SET exits_jsonb=jsonb('[[0,\"normal\",98,1],[1,\"normal\",99,1]]'), reached_jsonb=jsonb('[[0,0,99,1]]');
+                 UPDATE class_set_summaries SET exits_jsonb_bytes=length(exits_jsonb), reached_jsonb_bytes=length(reached_jsonb);
                  WITH RECURSIVE ids(id) AS (
                    VALUES(1) UNION ALL SELECT id + 1 FROM ids WHERE id < 700
                  ) INSERT INTO class_set_summary_reads(summary_id, read_ordinal, key_digest, kind, digest)
                    SELECT 1, id, CAST(printf('%032x', id) AS BLOB), 'models', zeroblob(32) FROM ids;
                  WITH RECURSIVE ids(id) AS (
-                   VALUES(1) UNION ALL SELECT id + 1 FROM ids WHERE id < 700
+                   VALUES(1) UNION ALL SELECT id + 1 FROM ids WHERE id < 1300
                  ) INSERT INTO rust_exports(blob_id, lang, ordinal, source_path)
                    SELECT 1, 'rust', id, printf('old-%d', id) FROM ids;",
             )
@@ -3599,7 +5430,7 @@ mod tests {
             .unwrap()
         };
         let (first, deferrals) = collect(GcAttempt::Initial);
-        assert_eq!((deferrals.oversized, deferrals.estimated_rows), (1, 2_105));
+        assert_eq!((deferrals.oversized, deferrals.estimated_rows), (1, 2_106));
         assert_eq!(first.analyzer_dropped, 1);
         assert_eq!(first.total_blobs_after, 1);
         assert_ne!(gc_claim_until(&db), 0);
@@ -3773,63 +5604,6 @@ mod tests {
         assert_eq!(outcome.analyzer_dropped, 0);
         assert_eq!(deferrals.oversized, 1);
         assert_eq!(deferrals.estimated_rows, 5_251);
-    }
-
-    #[test]
-    #[hardwon("#14669: semantic IR self-FKs can repeatedly traverse ports and cleanup nodes")]
-    fn background_collection_defers_repeated_semantic_ir_probes() {
-        let _tuning = set_tuning_for_test(0, GC_MIN_INTERVAL_SECS);
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let repo = gitblob::test_repo::init_repo(&root);
-        let db = gitblob::cache_db_path(&root);
-        let writer = cache_db::open_unified_connection(&db).unwrap();
-        writer
-            .execute_batch(
-                "INSERT INTO blobs(id, blob_oid, lang) VALUES (1, printf('%040x', 1), 'rust');
-                 INSERT INTO semantic_ir_publications(
-                   blob_id, lang, producer_epoch, content_digest, source_bytes, outcome,
-                   procedure_count, logical_rows, payload_bytes, go_predeclared_builtins,
-                   publication_state
-                 ) VALUES(1, 'rust', 'fixture', zeroblob(32), 0, 0, 1, 95, 0, jsonb('[]'), 'complete');
-                 INSERT INTO semantic_ir_procedures
-                   VALUES(1, 0, 0, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-                 INSERT INTO candidate_macro_semantic_ir_procedures SELECT * FROM semantic_ir_procedures;
-                 WITH RECURSIVE ids(id) AS (
-                   VALUES(1) UNION ALL SELECT id + 1 FROM ids WHERE id < 20
-                 ) INSERT INTO semantic_ir_ports(blob_id, procedure, port, kind, root)
-                   SELECT 1, 0, id, CASE WHEN id = 1 THEN 0 ELSE 10 END,
-                          CASE WHEN id <> 1 THEN 1 END FROM ids;
-                 INSERT INTO candidate_macro_semantic_ir_ports(blob_id, procedure, port, kind, root)
-                   SELECT blob_id, procedure, port, kind, root FROM semantic_ir_ports;
-                 INSERT INTO semantic_ir_cleanup_nodes(blob_id, procedure, node, parent)
-                   SELECT blob_id, procedure, port, root FROM semantic_ir_ports;
-                 INSERT INTO candidate_macro_semantic_ir_cleanup_nodes(blob_id, procedure, node, parent)
-                   SELECT blob_id, procedure, node, parent FROM semantic_ir_cleanup_nodes;
-                 INSERT INTO semantic_ir_points VALUES (1, 0, 0, 0, 0, 0), (1, 0, 1, 0, 0, 0);
-                 INSERT INTO candidate_macro_semantic_ir_points SELECT * FROM semantic_ir_points;
-                 WITH RECURSIVE ids(id) AS (
-                   VALUES(0) UNION ALL SELECT id + 1 FROM ids WHERE id < 3
-                 ) INSERT INTO semantic_ir_cleanup_anchors(
-                   blob_id, procedure, anchor, point, head, stop, destination, destination_kind,
-                   edge_kind, drop_offset, scope_end_offset, incomplete_offset,
-                   pointer_invalidation_offset, purpose
-                 ) SELECT 1, 0, id, 0, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0 FROM ids;
-                 INSERT INTO candidate_macro_semantic_ir_cleanup_anchors SELECT * FROM semantic_ir_cleanup_anchors;",
-            )
-            .unwrap();
-        let (outcome, deferrals) = run_gc(
-            &db,
-            &repo,
-            &root,
-            Collection::Opportunistic,
-            None,
-            |_, _| Ok(GcCompletion::Complete),
-        )
-        .unwrap();
-        assert!(outcome.ran);
-        assert_eq!(outcome.analyzer_dropped, 0);
-        assert_eq!((deferrals.oversized, deferrals.estimated_rows), (1, 1_872));
     }
 
     #[test]
@@ -4458,13 +6232,11 @@ mod tests {
              )
              INSERT INTO workspace_file_versions(
                 file_version_id, workspace_id, lang, generation, rel_path,
-                blob_oid, projection_digest, valid_from
+                blob_oid, projection_digest, valid_from, decision_digest, assignment_digest
              )
              SELECT id, printf('%064x', 1), 'csharp', 0, printf('src/%d.cs', id),
-                    printf('%040x', 1), printf('%064x', 1), 1 FROM ids;
-             INSERT INTO csharp_file_version_decisions
-             SELECT file_version_id, CAST(printf('%032x', 1) AS BLOB), zeroblob(32)
-             FROM workspace_file_versions;",
+                    printf('%040x', 1), printf('%064x', 1), 1,
+                    CAST(printf('%032x', 1) AS BLOB), zeroblob(32) FROM ids;",
         )
         .unwrap();
         roots::materialize(&conn).unwrap();
@@ -5109,6 +6881,138 @@ mod tests {
             .unwrap();
         next.try_lock()
             .expect("the cancelled acquired file must be released");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14407: symlinked build locks must fail instead of retrying forever")]
+    fn build_lock_rejects_symlink_for_all_acquisition_methods() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("cache.db");
+        let target = temp.path().join("target.lock");
+        std::fs::write(&target, b"").unwrap();
+        let path = analyzer_sidecar_path(&db, crate::cache_db::INITIAL_BUILD_LOCK_SUFFIX);
+        symlink(&target, &path).unwrap();
+        for method in 0..3 {
+            let db = db.clone();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let result = match method {
+                    0 => AnalyzerCacheBuildLock::acquire(&db, "test").map(|_| ()),
+                    1 => AnalyzerCacheBuildLock::acquire_cancellable(
+                        &db,
+                        "test",
+                        &crate::CancellationToken::new(),
+                    )
+                    .map(|_| ()),
+                    _ => AnalyzerCacheBuildLock::try_acquire(&db, "test").map(|_| ()),
+                };
+                sender.send(result).unwrap();
+            });
+            let error = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("symlinked build lock acquisition must not spin")
+                .expect_err("symlinked build lock must be rejected");
+            assert!(error.contains("symlink"), "{error}");
+            assert!(error.contains(path.to_str().unwrap()), "{error}");
+            thread.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14407: PR #17637 build lock waiters must reopen a retired inode")]
+    fn build_lock_waiter_reopens_retired_inode() {
+        for renamed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let db = temp.path().join("cache.db");
+            let held = AnalyzerCacheBuildLock::acquire(&db, "old holder").unwrap();
+            let path = analyzer_sidecar_path(&db, crate::cache_db::INITIAL_BUILD_LOCK_SUFFIX);
+            let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let waiter_db = db.clone();
+            let token = crate::CancellationToken::new();
+            let waiter_token = token.clone();
+            let waiter = std::thread::spawn(move || {
+                AFTER_BUILD_LOCK_OPEN.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        opened_tx.send(()).unwrap();
+                        resume_rx.recv().unwrap();
+                    }))
+                });
+                let lock = AnalyzerCacheBuildLock::acquire_cancellable(
+                    &waiter_db,
+                    "waiter",
+                    &waiter_token,
+                )
+                .unwrap();
+                done_tx.send(()).unwrap();
+                drop(lock);
+            });
+            opened_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if renamed {
+                std::fs::rename(&path, temp.path().join(".nfs-retired")).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let new_holder = AnalyzerCacheBuildLock::acquire(&db, "new holder").unwrap();
+            drop(held);
+            resume_tx.send(()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while token.phase().is_none() {
+                assert!(
+                    done_rx.try_recv().is_err(),
+                    "waiter acquired the unlinked inode"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "waiter did not contend on the new lock"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(done_rx.try_recv().is_err());
+            drop(new_holder);
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            waiter.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14407: PR #17637 opportunistic build locks must reopen a retired inode")]
+    fn try_build_lock_reopens_retired_inode() {
+        for renamed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let db = temp.path().join("cache.db");
+            let path = analyzer_sidecar_path(&db, crate::cache_db::INITIAL_BUILD_LOCK_SUFFIX);
+            let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let hook_held = held.clone();
+            let hook_db = db.clone();
+            AFTER_BUILD_LOCK_OPEN.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if renamed {
+                        std::fs::rename(&path, path.with_extension("nfs-retired")).unwrap();
+                    } else {
+                        std::fs::remove_file(path).unwrap();
+                    }
+                    *hook_held.borrow_mut() =
+                        Some(AnalyzerCacheBuildLock::acquire(&hook_db, "new holder").unwrap());
+                }))
+            });
+            assert!(
+                AnalyzerCacheBuildLock::try_acquire(&db, "try waiter")
+                    .unwrap()
+                    .is_none()
+            );
+            drop(held);
+            assert!(
+                AnalyzerCacheBuildLock::try_acquire(&db, "next")
+                    .unwrap()
+                    .is_some()
+            );
+        }
     }
 
     /// A budgeted caller waits for a held build lock until the holder releases
@@ -6087,6 +7991,7 @@ mod tests {
             .unwrap();
             conn.execute_batch("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(2,'6666666666666666666666666666666666666666','csharp',1);
                 INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064d',0),'csharp',1,1);
+                INSERT INTO workspace_heads VALUES(printf('%064d',0),'csharp',1,1);
                 INSERT INTO csharp_compilation_sets(set_id,workspace_id,lang,generation,derivation_identity,input_digest,output_digest,gaps)
                 VALUES(1,printf('%064d',0),'csharp',1,zeroblob(32),zeroblob(32),zeroblob(32),jsonb('[]'));
                 INSERT INTO csharp_compilations(compilation_id,set_id,project_path,references_complete,transitive_flow,global_usings_complete,internals_visible_to_complete,global_usings,internals_visible_to)
@@ -6163,9 +8068,7 @@ mod tests {
             .unwrap();
         assert!(
             details.iter().any(|detail| {
-                detail.contains(
-                    "SEARCH versions USING COVERING INDEX idx_workspace_file_versions_blob_root",
-                )
+                detail.contains("SEARCH versions USING INDEX idx_workspace_file_versions_blob_root")
             }),
             "retained-revision roots must be point-probed by blob identity: {details:?}"
         );
@@ -6283,6 +8186,60 @@ mod tests {
             .unwrap(),
             1,
             "closed file-version intervals still root retained revisions"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14723: the ignored-file keep pass read outside its scheduling root")]
+    fn ignored_workspace_file_oids_observe_containment_and_keep_unmappable() {
+        use git2::ObjectType;
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo_root = temp.path().join("repo");
+        std::fs::create_dir(&repo_root).unwrap();
+        let repo = Repository::init(&repo_root).unwrap();
+        std::fs::write(repo_root.join(".gitignore"), "*.gen\n").unwrap();
+        let nested = repo_root.join("app");
+        std::fs::create_dir(&nested).unwrap();
+        // An ignored regular file: hashed beneath the scheduling root and kept.
+        std::fs::write(nested.join("kept.gen"), "kept\n").unwrap();
+        // An ignored alias that escapes the scheduling root: refused, not kept.
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret\n").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret.txt"), nested.join("escape.gen"))
+            .unwrap();
+        // An ignored alias reaching a Git-workdir sibling outside the nested
+        // scheduling root: refused too.
+        std::fs::write(repo_root.join("sibling.txt"), "sibling\n").unwrap();
+        std::os::unix::fs::symlink("../sibling.txt", nested.join("sibling.gen")).unwrap();
+
+        let oid = |bytes: &[u8]| {
+            Oid::hash_object(ObjectType::Blob, bytes)
+                .unwrap()
+                .to_string()
+        };
+        let oids = ignored_workspace_file_oids(&repo, &nested).unwrap();
+        assert!(oids.contains(&oid(b"kept\n")), "{oids:?}");
+        assert!(
+            !oids.contains(&oid(b"secret\n")),
+            "an escaping ignored alias never keeps outside bytes"
+        );
+        assert!(
+            !oids.contains(&oid(b"sibling\n")),
+            "an alias reaching a workdir sibling outside the scheduling root is refused"
+        );
+
+        // An unmappable ignore key keeps conservatively: a scheduling root
+        // outside the repository cannot be stripped, so its files are hashed
+        // and kept rather than dropped.
+        let external = temp.path().join("external");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::write(external.join("loose.gen"), "loose\n").unwrap();
+        let oids = ignored_workspace_file_oids(&repo, &external).unwrap();
+        assert!(
+            oids.contains(&oid(b"loose\n")),
+            "an unmappable ignore key keeps conservatively: {oids:?}"
         );
     }
 }

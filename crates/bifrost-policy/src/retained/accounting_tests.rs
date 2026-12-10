@@ -1,4 +1,5 @@
 use super::*;
+use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
 
 #[test]
 fn string_charges_spare_capacity_at_byte_boundary() {

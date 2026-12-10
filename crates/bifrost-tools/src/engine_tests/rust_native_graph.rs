@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::engine_tests::SavedEditAnalyzer;
 
     use brokk_bifrost_analysis::CodeUnitIndex;
     use brokk_bifrost_analysis::analyzer::languages::NativeWorkspaceGraphProvider;
@@ -34,6 +35,20 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
     use std::cell::Cell;
 
+    /// Write each edited absolute path's bytes into the fixture and return a
+    /// fresh certified project over the saved workspace.
+    fn saved_project_with_edits(
+        root: &std::path::Path,
+        edits: &[(&std::path::Path, &str)],
+    ) -> std::sync::Arc<dyn brokk_bifrost_core::analyzer::project::Project> {
+        for (path, content) in edits {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("fixture parent directory");
+            }
+            std::fs::write(path, content).expect("write edited fixture file");
+        }
+        crate::inline_project::certified_project_at(root)
+    }
     #[test]
     fn rust_crate_root_checks_use_selected_membership() {
         let fixture = InlineTestProject::with_language(Language::Rust)
@@ -48,7 +63,9 @@ mod tests {
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
         let _scope =
             brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
-        let store = analyzer.analyzer_store();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        );
         store.reset_parsed_blob_point_contains_queries_for_test();
         for _ in 0..8 {
             for path in ["src/lib.rs", "src/a.rs", "src/b.rs"] {
@@ -243,7 +260,7 @@ mod tests {
             ..Default::default()
         };
         let rust = RustAnalyzer::new_with_config(fixture.project_dyn(), config);
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::graph_stage::graph_stage_worker_items_for_test;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::graph_stage::graph_stage_worker_items_for_test;
         let worker_items_before = graph_stage_worker_items_for_test();
         let (graph, reads) =
             brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(&rust, || {
@@ -640,7 +657,10 @@ mod tests {
             published.edges
         );
 
-        rust.analyzer_store().delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            rust.analyzer_store().as_ref(),
+        )
+        .delete_rust_facts_for_test("rust");
         assert_eq!(
             rust.rust_files_without_facts()
                 .expect("live-blob probe")
@@ -731,8 +751,10 @@ mod tests {
             .live_path_snapshot()
             .oid_for_path(&dropped)
             .expect("the unpublished file has a live blob identity");
-        rust.analyzer_store()
-            .drop_rust_route_witness_for_blob_for_test("rust", dropped_oid);
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            rust.analyzer_store().as_ref(),
+        )
+        .drop_rust_route_witness_for_blob_for_test("rust", dropped_oid);
         assert_eq!(
             rust.rust_files_without_facts()
                 .expect("live-blob probe")
@@ -858,7 +880,7 @@ mod tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn traced_store_sql(
-        store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+        store: &brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore,
         probe: impl FnOnce(),
     ) -> TracedSqlCost {
         let guard = {
@@ -915,7 +937,9 @@ mod tests {
             // what is measured is the steady-state cost of one more preflight.
             assert!(provider.input_failure(&rust, &named).is_none());
             assert!(provider.input_failure(&rust, &analyzable).is_none());
-            let store = rust.analyzer_store();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                rust.analyzer_store().as_ref(),
+            );
             rooted.push((
                 size,
                 traced_store_sql(store, || {
@@ -1301,14 +1325,13 @@ mod tests {
             .file("src/caller.rs", "pub fn caller() {}\n")
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
-        let overlay = std::sync::Arc::new(
-            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn()),
-        );
-        assert!(overlay.set(
-            fixture.file("src/caller.rs").abs_path(),
-            "pub fn caller() { crate::api::target(); }\ninclude!(\"generated.rs\");\n".to_string()
+        let rust = disk.with_saved_edits(saved_project_with_edits(
+            fixture.root(),
+            &[(
+                &fixture.file("src/caller.rs").abs_path(),
+                "pub fn caller() { crate::api::target(); }\ninclude!(\"generated.rs\");\n",
+            )],
         ));
-        let rust = disk.clone_with_project(std::sync::Arc::new(overlay.snapshot()));
         assert!(!rust.declarations(&fixture.file("src/caller.rs")).is_empty());
         let files = [fixture.file("src/caller.rs")];
         let (complete, rooted) = graph(
@@ -1651,9 +1674,9 @@ mod tests {
     /// crates would also carry a smaller context.
     #[test]
     fn workspace_graph_context_is_bounded_by_one_crate() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::reset_rust_context_bridge_peak_for_test;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::reset_rust_context_bridge_peak_for_test;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::rust_context_bridge_peak_for_test;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::rust_context_bridge_peak_for_test;
         let measurements = [2usize, 8].map(|crates| {
             let consumers = crates - 1;
             let members = (0..consumers)

@@ -1,0 +1,79 @@
+{
+  "schema_version": 21,
+  "pack_id": "test.typescript.issue-17730",
+  "version": "0.1.0",
+  "producer": {
+    "name": "bifrost-test-fixture",
+    "version": "1.0.0"
+  },
+  "language": "typescript",
+  "ecosystem": "npm",
+  "compatibility": {
+    "toolchains": []
+  },
+  "provenance": {
+    "source": "Test-only TypeScript request model",
+    "revision": "#17730"
+  },
+  "license": "NOASSERTION",
+  "completeness": "complete",
+  "safety": {
+    "generated_code_only": false,
+    "review_required": false
+  },
+  "shards": [
+    {
+      "id": "affected",
+      "activation": [
+        {
+          "targets": [],
+          "configurations": [],
+          "package": {
+            "name": "express",
+            "version": "*"
+          }
+        }
+      ],
+      "payload": {
+        "kind": "declaration_facts",
+        "types": [
+          {
+            "id": "type.test.request",
+            "name": "Request",
+            "type_kind": "interface",
+            "visibility": "public",
+            "is_abstract": false,
+            "is_sealed": false,
+            "has_explicit_type_terms": false,
+            "type_parameters": [],
+            "type_parameter_constraints": [],
+            "embedded_types": [],
+            "hierarchy": [],
+            "aliases": [],
+            "extension_surfaces": [],
+            "locator": {
+              "kind": "artifact",
+              "path": "index.js",
+              "symbol": "Request"
+            }
+          }
+        ],
+        "members": [
+          {
+            "id": "member.test.request.body",
+            "owner": "type.test.request",
+            "name": "body",
+            "member_kind": "field",
+            "visibility": "public",
+            "is_static": false,
+            "locator": {
+              "kind": "artifact",
+              "path": "index.d.ts",
+              "symbol": "Request.body"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

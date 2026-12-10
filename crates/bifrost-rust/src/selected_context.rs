@@ -7,31 +7,30 @@
 //! same input shape with an OID computed from their transient bytes.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use brokk_bifrost_core::analyzer::resolution_facts::{
-    FileResolutionFacts, ResolutionIdentifierRole, ResolutionNameId, ResolutionNamespace,
-    ResolutionRootImportAnchor, ResolutionScopeId, ResolutionSiteId,
+    FileResolutionFacts, ResolutionNamespace, ResolutionRootImportAnchor, ResolutionScopeId,
+    ResolutionSiteId,
 };
 use brokk_bifrost_core::analyzer::rust_facts::{
-    RustCfgCondition, RustImportTargetFact, RustIncludeHostBindingFact, RustModuleRouteFacts,
-    RustUsageFacts, RustVisibility,
+    RustCfgCondition, RustIncludeHostBindingFact, RustModuleRouteFacts, RustUsageFacts,
+    RustVisibility,
 };
 use brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId;
-use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
 use brokk_bifrost_core::hash::HashMap as CargoHashMap;
 use brokk_bifrost_core::path_utils::workspace_relative_slash_path;
-use git2::{ObjectType, Oid};
+use git2::Oid;
 
 use crate::cargo_config::RustCargoConfiguration;
 use crate::cargo_manifest::RustCargoManifestDocument;
 use crate::cargo_routes::{
     AUTO_TARGET_MAX_DEPTH, CargoBuildScriptPathState, RustCargoTargetKind, auto_cargo_target_kind,
-    cargo_auto_target_enabled, cargo_build_script_path_state, cargo_dependency_directory_with,
-    cargo_dependency_table_kinds, cargo_dependency_value, cargo_library_autodiscovery_enabled,
+    cargo_auto_target_enabled, cargo_build_script_path_state, cargo_dependency_table_kinds,
+    cargo_dependency_value, cargo_library_autodiscovery_enabled,
     cargo_manifest_has_explicit_target, cargo_workspace_manifest_directory,
-    inferred_cargo_target_paths, normalize_crate_name,
+    inferred_cargo_target_name, inferred_cargo_target_paths, normalize_crate_name,
 };
 
 mod broad_discovery;
@@ -39,16 +38,26 @@ mod crate_inventory;
 mod target_discovery;
 pub use broad_discovery::{
     ManifestPartialScope, rust_broad_target_discovery_completeness,
+    rust_broad_target_discovery_completeness_with_workspace_failures,
+    rust_broad_target_discovery_completeness_with_workspace_failures_and_check,
     rust_directory_omission_affects_cargo, rust_listing_failures_affect_cargo,
     rust_manifest_partial_scope,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use crate_inventory::rust_crate_targets_with_legacy_dependencies;
 pub use crate_inventory::{
-    DevDependencyCycleEdgeDropped, RustCrateDependency, RustCrateTarget, RustFeatureActivation,
-    RustTargetConfiguration, merge_rust_configuration_atoms, rust_crate_targets,
-    rust_target_configuration,
+    DevDependencyCycleEdgeDropped, ReachingClosureFailure, RustCrateDependency, RustCrateTarget,
+    RustExternNameGap, RustExternNameGapReason, RustFeatureActivation,
+    RustSelectedWorkspaceFailures, RustTargetConfiguration, RustTargetConfigurationWorkspace,
+    merge_rust_configuration_atoms, rust_crate_targets, rust_crate_targets_with_workspace_failures,
+    rust_crate_targets_with_workspace_failures_and_check, rust_target_configuration,
+    rust_target_configuration_directory,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use crate_inventory::{
+    rust_crate_targets_with_legacy_dependencies,
+    rust_crate_targets_with_legacy_dependencies_and_check,
+    rust_target_configuration_before_preparation,
+};
+pub use target_discovery::cargo_manifest_documents;
 
 pub fn cargo_dependency_tables_with_kind(
     manifest: &RustCargoManifestDocument,
@@ -86,6 +95,43 @@ pub fn cargo_dependency_tables_with_kind(
     tables
 }
 
+/// Validate one dependency declaration the way Cargo's manifest schema does
+/// for the keys Bifrost reads. Member tables are checked when a manifest is
+/// mounted; an inherited `[workspace.dependencies]` entry is checked where it
+/// is consumed.
+pub(crate) fn validate_dependency_entry(name: &str, value: &toml::Value) -> Result<(), String> {
+    if !value.is_str() && !value.is_table() {
+        return Err(format!("unsupported dependency entry {name}: {value:?}"));
+    }
+    if let Some(table) = value.as_table() {
+        for key in [
+            "workspace",
+            "optional",
+            "default-features",
+            "default_features",
+        ] {
+            if table.get(key).is_some_and(|value| !value.is_bool()) {
+                return Err(format!("dependency {name} has invalid {key}: {value:?}"));
+            }
+        }
+        if table.get("features").is_some_and(|features| {
+            features
+                .as_array()
+                .is_none_or(|features| features.iter().any(|feature| !feature.is_str()))
+        }) {
+            return Err(format!("dependency {name} has invalid features: {value:?}"));
+        }
+        for key in [
+            "path", "package", "version", "git", "registry", "branch", "tag", "rev",
+        ] {
+            if table.get(key).is_some_and(|value| !value.is_str()) {
+                return Err(format!("dependency {name} has invalid {key}: {value:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_dependency_tables(manifest: &RustCargoManifestDocument) -> Result<(), String> {
     let mut tables = Vec::new();
     for name in ["dependencies", "dev-dependencies", "build-dependencies"] {
@@ -111,41 +157,14 @@ fn validate_dependency_tables(manifest: &RustCargoManifestDocument) -> Result<()
             .as_table()
             .ok_or_else(|| format!("{name} must be a table"))?;
         for (name, value) in table {
-            if !value.is_str() && !value.is_table() {
-                return Err(format!("unsupported dependency entry {name}: {value:?}"));
-            }
-            if let Some(table) = value.as_table() {
-                for key in [
-                    "workspace",
-                    "optional",
-                    "default-features",
-                    "default_features",
-                ] {
-                    if table.get(key).is_some_and(|value| !value.is_bool()) {
-                        return Err(format!("dependency {name} has invalid {key}: {value:?}"));
-                    }
-                }
-                if table.get("features").is_some_and(|features| {
-                    features
-                        .as_array()
-                        .is_none_or(|features| features.iter().any(|feature| !feature.is_str()))
-                }) {
-                    return Err(format!("dependency {name} has invalid features: {value:?}"));
-                }
-                for key in [
-                    "path", "package", "version", "git", "registry", "branch", "tag", "rev",
-                ] {
-                    if table.get(key).is_some_and(|value| !value.is_str()) {
-                        return Err(format!("dependency {name} has invalid {key}: {value:?}"));
-                    }
-                }
-            }
+            validate_dependency_entry(name, value)?;
         }
     }
     Ok(())
 }
 
-pub const RUST_CARGO_MANIFEST_FACT_VERSION: u16 = 7;
+// Version 8 keeps each explicit Cargo target's exact declared name.
+pub const RUST_CARGO_MANIFEST_FACT_VERSION: u16 = 8;
 
 /// One cooperatively bounded unit while compiling selected Rust topology.
 ///
@@ -154,10 +173,6 @@ pub const RUST_CARGO_MANIFEST_FACT_VERSION: u16 = 7;
 /// session that owns the complete request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RustSelectedContextWork {
-    /// Profile-independent index construction. Callers use this event to poll
-    /// cancellation, but it does not consume the established profile-overlay
-    /// scope budget.
-    PreparationNode,
     ScopeNode,
 }
 
@@ -210,6 +225,9 @@ pub struct RustCargoAutomaticTargetFacts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RustCargoTargetFact {
     pub kind: RustCallerTargetKind,
+    /// Cargo's exact target name: the declared `name` for an explicit target,
+    /// never normalized. Cargo requires exact-name uniqueness per kind.
+    pub name: String,
     pub candidate_paths: Box<[PathBuf]>,
     pub test_profile_enabled: bool,
 }
@@ -222,12 +240,6 @@ pub enum RustCargoEdition {
     Rust2024,
 }
 
-impl RustCargoEdition {
-    fn uses_uniform_paths(self) -> bool {
-        self != Self::Rust2015
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RustCargoPackageEdition {
     Explicit(RustCargoEdition),
@@ -238,6 +250,10 @@ pub enum RustCargoPackageEdition {
 pub struct RustCargoDependencyFact {
     pub manifest_name: String,
     pub exposed_name: String,
+    /// `[dependencies.key] package = "..."` is present, so the KEY is the
+    /// effective extern name. `package_name` alone is always Some for a
+    /// resolved dependency and cannot distinguish a rename.
+    pub renamed: bool,
     pub package_name: Option<String>,
     pub workspace_inherited: bool,
     pub target_predicate: Option<String>,
@@ -270,7 +286,7 @@ impl RustCargoDependencyFact {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RustCargoDependencyKind {
     Normal,
     Development,
@@ -421,11 +437,12 @@ impl RustCargoManifestFacts {
                     .and_then(|table| table.get("workspace"))
                     .and_then(toml::Value::as_bool)
                     == Some(true);
-                let package_name = value
+                let package_rename = value
                     .as_table()
                     .and_then(|dependency| dependency.get("package"))
-                    .and_then(toml::Value::as_str)
-                    .unwrap_or(exposed_name);
+                    .and_then(toml::Value::as_str);
+                let renamed = package_rename.is_some();
+                let package_name = package_rename.unwrap_or(exposed_name);
                 let relative_path = value
                     .as_table()
                     .and_then(|dependency| dependency.get("path"))
@@ -434,6 +451,7 @@ impl RustCargoManifestFacts {
                 dependencies.push(RustCargoDependencyFact {
                     target_predicate: predicate.map(str::to_string),
                     manifest_name: exposed_name.clone(),
+                    renamed,
                     exposed_name: normalize_crate_name(exposed_name),
                     package_name: (!workspace_inherited).then(|| package_name.to_string()),
                     workspace_inherited,
@@ -514,6 +532,22 @@ fn cargo_explicit_target_facts(
                 target_configuration_gaps.push(format!("{table_name}[{index}] is not a table"));
                 continue;
             };
+            // Cargo requires `name` on every explicit target, whatever its
+            // path. Retaining one without a name would invent an identity.
+            let name = match target.get("name") {
+                Some(toml::Value::String(name)) => Some(name.clone()),
+                Some(_) => {
+                    target_configuration_gaps
+                        .push(format!("{table_name}[{index}].name is not a string"));
+                    None
+                }
+                None => {
+                    target_configuration_gaps.push(format!(
+                        "{table_name}[{index}] has no name; Cargo rejects this target"
+                    ));
+                    None
+                }
+            };
             let candidate_paths = match target.get("path") {
                 Some(toml::Value::String(path)) => vec![PathBuf::from(path)],
                 Some(_) => {
@@ -521,8 +555,8 @@ fn cargo_explicit_target_facts(
                         .push(format!("{table_name}[{index}].path is not a string"));
                     Vec::new()
                 }
-                None => match target.get("name") {
-                    Some(toml::Value::String(name)) => {
+                None => match &name {
+                    Some(name) => {
                         let inferred = inferred_cargo_target_paths(cargo_kind, name, package_name);
                         if inferred.is_empty() {
                             target_configuration_gaps.push(format!(
@@ -531,13 +565,11 @@ fn cargo_explicit_target_facts(
                         }
                         inferred
                     }
-                    Some(_) | None => {
-                        target_configuration_gaps.push(format!(
-                            "{table_name}[{index}] has neither a string path nor a string name"
-                        ));
-                        Vec::new()
-                    }
+                    None => Vec::new(),
                 },
+            };
+            let Some(name) = name else {
+                continue;
             };
             if candidate_paths.is_empty() {
                 continue;
@@ -557,12 +589,126 @@ fn cargo_explicit_target_facts(
             };
             facts.push(RustCargoTargetFact {
                 kind,
+                name,
                 candidate_paths: candidate_paths.into_boxed_slice(),
                 test_profile_enabled,
             });
         }
     }
     facts
+}
+
+/// Cargo's lexical target-path identity: `.` components are dropped and `..`
+/// is retained. Joined under one package directory, two spellings match only
+/// when Cargo's inferred-target suppression sees the same path.
+///
+/// This deliberately does not use the resolved candidate root: Cargo compares
+/// the declared spelling with `..` unresolved, so `../<package>/src/bin/foo.rs`
+/// and `src/bin/foo.rs` stay two targets even though both resolve to one file,
+/// while a `./` spelling suppresses the inferred target.
+fn lexical_cargo_target_path(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .collect()
+}
+
+/// Explicit target identities that can suppress an inferred target: exact
+/// names and lexically spelled candidate paths, grouped by target kind. Built
+/// once per package so each inferred root costs two membership lookups instead
+/// of a scan over every explicit target.
+pub(super) struct ExplicitTargetIdentities {
+    names: BTreeMap<RustCallerTargetKind, BTreeSet<String>>,
+    lexical_paths: BTreeMap<RustCallerTargetKind, BTreeSet<PathBuf>>,
+}
+
+impl ExplicitTargetIdentities {
+    pub(super) fn new(package: &RustCargoPackageFact) -> Self {
+        let mut names = BTreeMap::<RustCallerTargetKind, BTreeSet<String>>::new();
+        let mut lexical_paths = BTreeMap::<RustCallerTargetKind, BTreeSet<PathBuf>>::new();
+        for target in &package.explicit_targets {
+            names
+                .entry(target.kind)
+                .or_default()
+                .insert(target.name.clone());
+            for candidate in &target.candidate_paths {
+                lexical_paths
+                    .entry(target.kind)
+                    .or_default()
+                    .insert(lexical_cargo_target_path(candidate));
+            }
+        }
+        Self {
+            names,
+            lexical_paths,
+        }
+    }
+
+    /// Whether an explicit target of `kind` has this exact name or this
+    /// lexically spelled candidate path, either of which makes Cargo drop an
+    /// inferred target.
+    fn suppresses(
+        &self,
+        kind: RustCallerTargetKind,
+        inferred_name: &str,
+        inferred_root: &Path,
+    ) -> bool {
+        self.names
+            .get(&kind)
+            .is_some_and(|names| names.contains(inferred_name))
+            || self
+                .lexical_paths
+                .get(&kind)
+                .is_some_and(|paths| paths.contains(inferred_root))
+    }
+}
+
+/// The selected target kind behind one auto-discovered Cargo target kind.
+fn automatic_caller_target_kind(kind: RustCargoTargetKind) -> RustCallerTargetKind {
+    match kind {
+        RustCargoTargetKind::Library => {
+            unreachable!("Cargo's automatic non-library target classifier cannot return a library")
+        }
+        RustCargoTargetKind::Binary => RustCallerTargetKind::Binary,
+        RustCargoTargetKind::Example => RustCallerTargetKind::Example,
+        RustCargoTargetKind::Test => RustCallerTargetKind::Test,
+        RustCargoTargetKind::Bench => RustCallerTargetKind::Bench,
+        RustCargoTargetKind::Build => {
+            unreachable!("Cargo's automatic target classifier cannot return a build script")
+        }
+    }
+}
+
+/// Cargo's inferred target at `relative_root`, when the package's `auto*`
+/// flags and edition enable that kind and no explicit target suppresses it.
+///
+/// This is the one predicate behind the automatic profile loop, the crate
+/// inventory and duplicate-name reporting. `autobins = false`, an edition-2015
+/// explicit target, or an explicit target with the same exact name or lexical
+/// path all leave the root without an inferred target.
+fn enabled_inferred_cargo_target(
+    package: &RustCargoPackageFact,
+    explicit_targets: &ExplicitTargetIdentities,
+    edition: RustCargoEdition,
+    relative_root: &Path,
+) -> Option<(RustCargoTargetKind, String)> {
+    let automatic = &package.automatic_targets;
+    let has_explicit_target = automatic.has_explicit_target;
+    let cargo_kind = auto_cargo_target_kind(
+        relative_root,
+        cargo_automatic_target_enabled(automatic.binaries, edition, has_explicit_target),
+        cargo_automatic_target_enabled(automatic.examples, edition, has_explicit_target),
+        cargo_automatic_target_enabled(automatic.tests, edition, has_explicit_target),
+        cargo_automatic_target_enabled(automatic.benches, edition, has_explicit_target),
+    )?;
+    let name = inferred_cargo_target_name(cargo_kind, relative_root, &package.package_name)?;
+    if explicit_targets.suppresses(
+        automatic_caller_target_kind(cargo_kind),
+        &name,
+        relative_root,
+    ) {
+        return None;
+    }
+    Some((cargo_kind, name))
 }
 
 fn cargo_build_script_fact(
@@ -634,6 +780,7 @@ impl RustSelectedManifestMount {
         relative_path: impl Into<PathBuf>,
         document: RustCargoManifestDocument,
     ) -> Result<Self, String> {
+        document.validate_workspace_dependencies()?;
         let content_oid = document.content_oid();
         Ok(Self {
             relative_path: relative_path.into(),
@@ -675,65 +822,12 @@ pub struct RustSelectedTopologySourceMount {
 
 /// Immutable, canonical Rust topology inputs shared by one or more profiles.
 ///
-/// The source mounts are converted to the legacy source shape and their
-/// profile-independent module/include route indexes are compiled once. Profile
-/// builders borrow those stable indexes instead of rebuilding source topology
-/// for every Cargo target. The default resolution facts are intentionally
-/// empty: the topology builder only needs imports and Rust usage facts, while
-/// common root authorities remain operation-owned.
+/// Source and manifest mounts are validated and indexed by path for profile
+/// discovery. Default resolution facts remain empty for topology inputs.
 pub struct RustSelectedTopologyInput {
     sources: BTreeMap<PathBuf, RustSelectedSourceMount>,
     manifests: BTreeMap<PathBuf, RustSelectedManifestMount>,
-    manifests_by_directory: BTreeMap<PathBuf, PathBuf>,
-    source_topologies: BTreeMap<PathBuf, RustSelectedPreparedSource>,
-    content_identity: Box<[u8]>,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RustSelectedPreparedActivation {
-    condition: RustCfgCondition,
-    gap_start: Option<usize>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RustSelectedPreparedRoute {
-    scope: usize,
-    declaration_start: usize,
-    declaration_end: usize,
-    candidates_for_root: Box<[PathBuf]>,
-    candidates_for_file: Box<[PathBuf]>,
-    activation: Box<[RustSelectedPreparedActivation]>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RustSelectedPreparedInclude {
-    target: Option<PathBuf>,
-    scope: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RustSelectedPreparedImport {
-    route: (Box<[String]>, ResolutionRootImportAnchor),
-    profile_work: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RustSelectedPreparedSource {
-    scope_segments: Box<[Box<[String]>]>,
-    scope_activations: Box<[Box<[RustSelectedPreparedActivation]>]>,
-    scope_is_inline: Box<[bool]>,
-    scopes_by_body: ScopesByBody,
-    module_activations: Box<[Box<[RustSelectedPreparedActivation]>]>,
-    module_declaring_segments: Box<[Option<Box<[String]>>]>,
-    module_declaring_work: Box<[usize]>,
-    module_visibilities: Box<[RustVisibility]>,
-    module_scope_index_work: usize,
-    routes: Box<[RustSelectedPreparedRoute]>,
-    includes: Box<[RustSelectedPreparedInclude]>,
-    imports: Box<[RustSelectedPreparedImport]>,
-}
-
-type ScopesByBody = HashMap<(usize, usize), Vec<(usize, Box<[String]>)>>;
 
 impl RustSelectedTopologyInput {
     pub fn source_count(&self) -> usize {
@@ -816,51 +910,30 @@ pub fn prepare_rust_selected_topology_input_with_progress(
     else {
         return Ok(RustSelectedBuildOutcome::Stopped);
     };
-    let RustSelectedBuildOutcome::Ready(manifests_by_directory) =
-        selected_manifest_directories(&manifests, progress)
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    let RustSelectedBuildOutcome::Ready(content_identity) =
-        selected_content_identity_bytes(&sources, &manifests, progress)?
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    let RustSelectedBuildOutcome::Ready(source_topologies) =
-        prepare_rust_selected_source_topologies(&sources, progress)?
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
+    for path in sources.keys().chain(manifests.keys()) {
+        if !progress(RustSelectedContextWork::ScopeNode) {
+            return Ok(RustSelectedBuildOutcome::Stopped);
+        }
+        validate_selected_identity_path(path)?;
+    }
     Ok(RustSelectedBuildOutcome::Ready(RustSelectedTopologyInput {
         sources,
         manifests,
-        manifests_by_directory,
-        source_topologies,
-        content_identity,
     }))
 }
 
-fn selected_content_identity_bytes(
-    sources: &BTreeMap<PathBuf, RustSelectedSourceMount>,
-    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> Result<RustSelectedBuildOutcome<Box<[u8]>>, String> {
-    let mut bytes = Vec::new();
-    for (path, mount) in sources {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        append_path_identity(&mut bytes, path)?;
-        bytes.extend_from_slice(mount.content_oid.as_bytes());
+fn validate_selected_identity_path(path: &Path) -> Result<(), String> {
+    for component in path.components() {
+        let Component::Normal(component) = component else {
+            return Err(format!(
+                "selected identity path is not normalized: {path:?}"
+            ));
+        };
+        component
+            .to_str()
+            .ok_or_else(|| format!("selected identity path is not UTF-8: {path:?}"))?;
     }
-    for (path, mount) in manifests {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        append_path_identity(&mut bytes, path)?;
-        bytes.extend_from_slice(mount.content_oid.as_bytes());
-    }
-    Ok(RustSelectedBuildOutcome::Ready(bytes.into_boxed_slice()))
+    Ok(())
 }
 
 fn validate_selected_manifest_facts(
@@ -879,404 +952,6 @@ fn validate_selected_manifest_facts(
         }
     }
     Ok(RustSelectedBuildOutcome::Ready(()))
-}
-
-fn selected_manifest_directories(
-    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> RustSelectedBuildOutcome<BTreeMap<PathBuf, PathBuf>> {
-    let mut manifests_by_directory = BTreeMap::new();
-    for path in manifests.keys() {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return RustSelectedBuildOutcome::Stopped;
-        }
-        manifests_by_directory.insert(
-            path.parent().unwrap_or(Path::new("")).to_path_buf(),
-            path.clone(),
-        );
-    }
-    RustSelectedBuildOutcome::Ready(manifests_by_directory)
-}
-
-fn prepare_rust_selected_source_topologies(
-    sources: &BTreeMap<PathBuf, RustSelectedSourceMount>,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> Result<RustSelectedBuildOutcome<BTreeMap<PathBuf, RustSelectedPreparedSource>>, String> {
-    let mut source_topologies = BTreeMap::new();
-    for (path, source) in sources {
-        let RustSelectedBuildOutcome::Ready(topology) =
-            prepare_rust_selected_source_topology(source, progress)?
-        else {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        };
-        source_topologies.insert(path.clone(), topology);
-    }
-    Ok(RustSelectedBuildOutcome::Ready(source_topologies))
-}
-
-fn prepare_rust_selected_source_topology(
-    source: &RustSelectedSourceMount,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> Result<RustSelectedBuildOutcome<RustSelectedPreparedSource>, String> {
-    let facts = &source.facts.module_routes;
-    let progress =
-        &mut |_work: RustSelectedContextWork| progress(RustSelectedContextWork::PreparationNode);
-    let mut scope_segments: Vec<Box<[String]>> = Vec::with_capacity(facts.scopes.len());
-    for (index, scope) in facts.scopes.iter().enumerate() {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        let mut segments = Vec::new();
-        if let Some(parent) = scope.parent {
-            assert!(parent < index, "Rust module scopes are pre-order");
-            facts
-                .scopes
-                .get(parent)
-                .expect("Rust module scope parent exists");
-            for segment in &scope_segments[parent] {
-                if !progress(RustSelectedContextWork::ScopeNode) {
-                    return Ok(RustSelectedBuildOutcome::Stopped);
-                }
-                segments.push(segment.clone());
-            }
-        }
-        if !scope.module_name.is_empty() {
-            segments.push(scope.module_name.clone());
-        }
-        scope_segments.push(segments.into_boxed_slice());
-    }
-
-    let mut inline_modules_by_body = HashMap::new();
-    for module in source
-        .facts
-        .modules
-        .iter()
-        .filter(|module| module.is_inline)
-    {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        inline_modules_by_body
-            .entry((module.start_byte, module.end_byte))
-            .or_insert(module);
-    }
-    let mut route_scopes_by_declaration = HashMap::new();
-    for (index, route) in facts.routes.iter().enumerate() {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        route_scopes_by_declaration
-            .entry((route.declaration_start, route.declaration_end))
-            .or_insert((index, route.scope));
-    }
-    let mut scope_indices_by_body = HashMap::new();
-    for (index, scope) in facts.scopes.iter().enumerate() {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        scope_indices_by_body
-            .entry((scope.body_start, scope.body_end))
-            .or_insert(index);
-    }
-    let mut scope_module_conditions = Vec::with_capacity(facts.scopes.len());
-    let mut scope_is_inline = Vec::with_capacity(facts.scopes.len());
-    for scope in &facts.scopes {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        let module = inline_modules_by_body.get(&(scope.body_start, scope.body_end));
-        scope_is_inline.push(module.is_some());
-        scope_module_conditions.push(
-            module
-                .map(|module| RustSelectedPreparedActivation {
-                    condition: module.cfg_condition.clone(),
-                    gap_start: Some(module.start_byte),
-                })
-                .unwrap_or(RustSelectedPreparedActivation {
-                    condition: RustCfgCondition::Always,
-                    gap_start: None,
-                }),
-        );
-    }
-
-    let mut scope_activations: Vec<Box<[RustSelectedPreparedActivation]>> =
-        Vec::with_capacity(facts.scopes.len());
-    for (index, scope) in facts.scopes.iter().enumerate() {
-        let mut chain = Vec::new();
-        if let Some(parent) = scope.parent {
-            assert!(parent < index, "Rust module scopes are pre-order");
-            for activation in &scope_activations[parent] {
-                if !progress(RustSelectedContextWork::ScopeNode) {
-                    return Ok(RustSelectedBuildOutcome::Stopped);
-                }
-                chain.push(activation.clone());
-            }
-        }
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        chain.push(scope_module_conditions[index].clone());
-        scope_activations.push(chain.into_boxed_slice());
-    }
-
-    let mut scopes_by_body = HashMap::new();
-    for (index, scope) in facts.scopes.iter().enumerate() {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        let mut segments = Vec::new();
-        for segment in &scope_segments[index] {
-            if !progress(RustSelectedContextWork::ScopeNode) {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            segments.push(segment.clone());
-        }
-        scopes_by_body
-            .entry((scope.body_start, scope.body_end))
-            .or_insert_with(Vec::new)
-            .push((index, segments.into_boxed_slice()));
-    }
-
-    let mut module_activations = Vec::with_capacity(source.facts.modules.len());
-    let mut module_declaring_segments = Vec::with_capacity(source.facts.modules.len());
-    let mut module_declaring_work = Vec::with_capacity(source.facts.modules.len());
-    for module in &source.facts.modules {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        let scope = if module.is_inline {
-            scope_indices_by_body
-                .get(&(module.start_byte, module.end_byte))
-                .copied()
-        } else {
-            route_scopes_by_declaration
-                .get(&(module.start_byte, module.end_byte))
-                .map(|(_, scope)| *scope)
-        };
-        let mut activation = vec![RustSelectedPreparedActivation {
-            condition: module.cfg_condition.clone(),
-            gap_start: Some(module.start_byte),
-        }];
-        let declaring_scope = if module.is_inline {
-            scope.map(|scope| facts.scopes[scope].parent.unwrap_or(scope))
-        } else {
-            scope
-        };
-        assert!(
-            module.module_name.is_empty() || declaring_scope.is_some(),
-            "every non-root Rust module has one structured declaring scope: {module:?}"
-        );
-        if let Some(scope) = scope {
-            for inherited in &scope_activations[scope] {
-                if !progress(RustSelectedContextWork::ScopeNode) {
-                    return Ok(RustSelectedBuildOutcome::Stopped);
-                }
-                activation.push(inherited.clone());
-            }
-        }
-        module_activations.push(activation.into_boxed_slice());
-        let declaring_segments = if let Some(scope) = declaring_scope {
-            let mut declaring_segments = Vec::new();
-            for segment in &scope_segments[scope] {
-                if !progress(RustSelectedContextWork::ScopeNode) {
-                    return Ok(RustSelectedBuildOutcome::Stopped);
-                }
-                declaring_segments.push(segment.clone());
-            }
-            Some(declaring_segments.into_boxed_slice())
-        } else {
-            None
-        };
-        module_declaring_segments.push(declaring_segments);
-        module_declaring_work
-            .push(declaring_scope.map_or(0, |scope| scope_activations[scope].len()));
-    }
-
-    let mut routes = Vec::with_capacity(facts.routes.len());
-    for (route_index, route) in facts.routes.iter().enumerate() {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        assert!(
-            route.scope < facts.scopes.len(),
-            "Rust module route has no structured scope: {route:?}"
-        );
-        let mut activation = vec![RustSelectedPreparedActivation {
-            condition: route.cfg_condition.clone(),
-            gap_start: Some(route.declaration_start),
-        }];
-        for inherited in &scope_activations[route.scope] {
-            if !progress(RustSelectedContextWork::ScopeNode) {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            activation.push(inherited.clone());
-        }
-        let RustSelectedBuildOutcome::Ready(candidates_for_root) =
-            module_candidates(source.relative_path.as_path(), facts, true, route, progress)
-        else {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        };
-        let RustSelectedBuildOutcome::Ready(candidates_for_file) = module_candidates(
-            source.relative_path.as_path(),
-            facts,
-            false,
-            route,
-            progress,
-        ) else {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        };
-        assert_eq!(route_index, routes.len());
-        routes.push(RustSelectedPreparedRoute {
-            scope: route.scope,
-            declaration_start: route.declaration_start,
-            declaration_end: route.declaration_end,
-            candidates_for_root: candidates_for_root.into_boxed_slice(),
-            candidates_for_file: candidates_for_file.into_boxed_slice(),
-            activation: activation.into_boxed_slice(),
-        });
-    }
-
-    let mut includes = Vec::with_capacity(source.facts.include_edges.len());
-    for edge in &source.facts.include_edges {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        let target = normalize_selected_path(
-            source.relative_path.parent().unwrap_or(Path::new("")),
-            Path::new(&edge.relative_path),
-        );
-        let RustSelectedBuildOutcome::Ready(scope) =
-            selected_inline_scope_at_byte_with_progress(facts, edge.include_start, progress)
-        else {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        };
-        includes.push(RustSelectedPreparedInclude { target, scope });
-    }
-
-    let mut imports = Vec::with_capacity(source.facts.import_targets.len());
-    for target in &source.facts.import_targets {
-        let mut profile_work = 0_usize;
-        let RustSelectedBuildOutcome::Ready(route) =
-            selected_import_route_segments_with_progress(target, &mut |work| {
-                profile_work = profile_work
-                    .checked_add(1)
-                    .expect("selected Rust import preparation work fits usize");
-                progress(work)
-            })
-        else {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        };
-        imports.push(RustSelectedPreparedImport {
-            route,
-            profile_work,
-        });
-    }
-
-    let mut module_visibilities = Vec::with_capacity(source.facts.modules.len());
-    for module in &source.facts.modules {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        let visibility = if module.is_inline {
-            scope_indices_by_body
-                .get(&(module.start_byte, module.end_byte))
-                .map(|scope_index| facts.scopes[*scope_index].visibility.clone())
-                .unwrap_or(RustVisibility::Private)
-        } else {
-            route_scopes_by_declaration
-                .get(&(module.start_byte, module.end_byte))
-                .map(|(route_index, _)| facts.routes[*route_index].visibility.clone())
-                .unwrap_or(RustVisibility::Private)
-        };
-        module_visibilities.push(visibility);
-    }
-    let module_scope_index_work = facts.scopes.iter().fold(0_usize, |work, scope| {
-        let ancestry_work = scope.parent.map_or(0, |parent| {
-            1_usize
-                .checked_add(scope_segments[parent].len())
-                .expect("selected Rust scope-index ancestry work fits usize")
-        });
-        work.checked_add(1)
-            .and_then(|work| work.checked_add(ancestry_work))
-            .and_then(|work| work.checked_add(usize::from(!scope.module_name.is_empty())))
-            .expect("selected Rust module scope-index work fits usize")
-    });
-
-    Ok(RustSelectedBuildOutcome::Ready(
-        RustSelectedPreparedSource {
-            scope_segments: scope_segments.into_boxed_slice(),
-            scope_activations: scope_activations.into_boxed_slice(),
-            scope_is_inline: scope_is_inline.into_boxed_slice(),
-            scopes_by_body,
-            module_activations: module_activations.into_boxed_slice(),
-            module_declaring_segments: module_declaring_segments.into_boxed_slice(),
-            module_declaring_work: module_declaring_work.into_boxed_slice(),
-            module_visibilities: module_visibilities.into_boxed_slice(),
-            module_scope_index_work,
-            routes: routes.into_boxed_slice(),
-            includes: includes.into_boxed_slice(),
-            imports: imports.into_boxed_slice(),
-        },
-    ))
-}
-
-fn selected_prepared_scope_activation_with_progress(
-    conditions: &[RustSelectedPreparedActivation],
-    profile: &RustCallerTargetProfile,
-    file: &Path,
-    gaps: &mut BTreeSet<RustSelectedContextGap>,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> RustSelectedBuildOutcome<RustSelectedActivation> {
-    if !(0..conditions.len()).all(|_| progress(RustSelectedContextWork::ScopeNode)) {
-        return RustSelectedBuildOutcome::Stopped;
-    }
-    let mut activation = RustSelectedActivation::Active;
-    for condition in conditions {
-        let current = profile.activation(&condition.condition);
-        if current == RustSelectedActivation::Unknown
-            && let Some(start_byte) = condition.gap_start
-        {
-            gaps.insert(RustSelectedContextGap::UnknownActivation {
-                file: file.to_path_buf(),
-                start_byte,
-            });
-        }
-        activation = combine_selected_activation(activation, current);
-        if activation == RustSelectedActivation::Inactive {
-            return RustSelectedBuildOutcome::Ready(activation);
-        }
-    }
-    RustSelectedBuildOutcome::Ready(activation)
-}
-
-fn selected_prepared_module_activation_with_progress(
-    conditions: &[RustSelectedPreparedActivation],
-    profile: &RustCallerTargetProfile,
-    file: &Path,
-    gaps: &mut BTreeSet<RustSelectedContextGap>,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> RustSelectedBuildOutcome<RustSelectedActivation> {
-    let Some((own, inherited)) = conditions.split_first() else {
-        return RustSelectedBuildOutcome::Ready(RustSelectedActivation::Active);
-    };
-    let own_activation = profile.activation(&own.condition);
-    if own_activation == RustSelectedActivation::Unknown {
-        gaps.insert(RustSelectedContextGap::UnknownActivation {
-            file: file.to_path_buf(),
-            start_byte: own
-                .gap_start
-                .expect("a Rust module activation has its declaration start"),
-        });
-    }
-    let RustSelectedBuildOutcome::Ready(inherited_activation) =
-        selected_prepared_scope_activation_with_progress(inherited, profile, file, gaps, progress)
-    else {
-        return RustSelectedBuildOutcome::Stopped;
-    };
-    RustSelectedBuildOutcome::Ready(combine_selected_activation(
-        own_activation,
-        inherited_activation,
-    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1312,11 +987,6 @@ pub enum RustSelectedActivation {
     Active,
     Inactive,
     Unknown,
-}
-
-pub enum RustSelectedLibraryContextOutcome {
-    Ready(Box<RustSelectedContext>),
-    Unavailable,
 }
 
 impl RustCallerTargetProfile {
@@ -1418,13 +1088,51 @@ pub fn rust_selected_workspace_profiles_from_paths(
     })
 }
 
+/// Group each selected source under every ancestor directory at most
+/// `AUTO_TARGET_MAX_DEPTH` levels above it. Only these roots can be automatic
+/// Cargo targets, so a package's candidate scan visits its own bounded group
+/// instead of every source below its directory.
+fn target_directory_sources<'a>(
+    source_paths: impl IntoIterator<Item = &'a Path>,
+    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
+) -> Option<HashMap<&'a Path, Vec<&'a Path>>> {
+    let mut sources = HashMap::<&Path, Vec<&Path>>::new();
+    for source in source_paths {
+        if !progress(RustSelectedContextWork::ScopeNode) {
+            return None;
+        }
+        let mut directory = source.parent();
+        for _ in 0..AUTO_TARGET_MAX_DEPTH {
+            if !progress(RustSelectedContextWork::ScopeNode) {
+                return None;
+            }
+            let Some(candidate) = directory else {
+                break;
+            };
+            sources.entry(candidate).or_default().push(source);
+            directory = candidate.parent();
+        }
+    }
+    Some(sources)
+}
+
 fn rust_workspace_profiles_from_paths_with_progress(
     source_paths_for_check: &BTreeSet<&Path>,
     manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
     progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
 ) -> Result<RustSelectedBuildOutcome<RustSelectedWorkspaceProfiles>, String> {
     let mut source_paths = BTreeSet::new();
-    let mut sources_by_target_directory = HashMap::<&Path, Vec<&Path>>::new();
+    for &source in source_paths_for_check {
+        if !progress(RustSelectedContextWork::ScopeNode) {
+            return Ok(RustSelectedBuildOutcome::Stopped);
+        }
+        source_paths.insert(source);
+    }
+    let Some(sources_by_target_directory) =
+        target_directory_sources(source_paths_for_check.iter().copied(), progress)
+    else {
+        return Ok(RustSelectedBuildOutcome::Stopped);
+    };
     let reasons = target_discovery::target_discovery_reasons(
         manifests,
         source_paths_for_check,
@@ -1434,26 +1142,15 @@ fn rust_workspace_profiles_from_paths_with_progress(
     // The inventory is complete exactly when nothing names a gap, so every
     // way to leave it incomplete has to say why.
     let mut incomplete_reasons = reasons.into_values().flatten().collect::<BTreeSet<_>>();
-    for &source in source_paths_for_check {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        source_paths.insert(source);
-        let mut directory = source.parent();
-        for _ in 0..AUTO_TARGET_MAX_DEPTH {
-            if !progress(RustSelectedContextWork::ScopeNode) {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            let Some(candidate) = directory else {
-                break;
-            };
-            sources_by_target_directory
-                .entry(candidate)
-                .or_default()
-                .push(source);
-            directory = candidate.parent();
-        }
-    }
+    let Some(invalid_target_reasons) = target_discovery::invalid_cargo_target_gaps(
+        manifests,
+        source_paths_for_check,
+        &sources_by_target_directory,
+        progress,
+    ) else {
+        return Ok(RustSelectedBuildOutcome::Stopped);
+    };
+    incomplete_reasons.extend(invalid_target_reasons.into_values().flatten());
 
     let mut profiles = Vec::new();
     let mut unavailable_roots = Vec::new();
@@ -1478,7 +1175,6 @@ fn rust_workspace_profiles_from_paths_with_progress(
         else {
             return Ok(RustSelectedBuildOutcome::Stopped);
         };
-        let automatic = &package.automatic_targets;
         if cargo_library_target_enabled(package) {
             add_selected_target_profiles(
                 &mut profiles,
@@ -1526,23 +1222,7 @@ fn rust_workspace_profiles_from_paths_with_progress(
                 },
             );
         }
-        let auto_bins = cargo_automatic_target_enabled(
-            automatic.binaries,
-            edition,
-            automatic.has_explicit_target,
-        );
-        let auto_examples = cargo_automatic_target_enabled(
-            automatic.examples,
-            edition,
-            automatic.has_explicit_target,
-        );
-        let auto_tests =
-            cargo_automatic_target_enabled(automatic.tests, edition, automatic.has_explicit_target);
-        let auto_benches = cargo_automatic_target_enabled(
-            automatic.benches,
-            edition,
-            automatic.has_explicit_target,
-        );
+        let explicit_targets = ExplicitTargetIdentities::new(package);
         for source in sources_by_target_directory
             .get(directory)
             .into_iter()
@@ -1554,32 +1234,18 @@ fn rust_workspace_profiles_from_paths_with_progress(
             let target_root = source
                 .strip_prefix(directory)
                 .expect("target-directory grouping keeps sources below the directory");
-            let kind = auto_cargo_target_kind(
-                target_root,
-                auto_bins,
-                auto_examples,
-                auto_tests,
-                auto_benches,
-            );
-            let Some(kind) = kind else {
+            // Cargo's auto flags, edition and explicit suppression decide
+            // whether this root is an inferred target at all. Do it here so
+            // no phantom profile is ever created.
+            let Some((cargo_kind, _)) =
+                enabled_inferred_cargo_target(package, &explicit_targets, edition, target_root)
+            else {
                 continue;
-            };
-            let kind = match kind {
-                RustCargoTargetKind::Library => unreachable!(
-                    "Cargo's automatic non-library target classifier cannot return a library"
-                ),
-                RustCargoTargetKind::Binary => RustCallerTargetKind::Binary,
-                RustCargoTargetKind::Example => RustCallerTargetKind::Example,
-                RustCargoTargetKind::Test => RustCallerTargetKind::Test,
-                RustCargoTargetKind::Bench => RustCallerTargetKind::Bench,
-                RustCargoTargetKind::Build => {
-                    unreachable!("Cargo's automatic target classifier cannot return a build script")
-                }
             };
             add_default_workspace_profiles(
                 &mut profiles,
                 &manifest.relative_path,
-                kind,
+                automatic_caller_target_kind(cargo_kind),
                 target_root.to_path_buf(),
                 true,
             );
@@ -1646,6 +1312,41 @@ struct TargetCandidate<'a> {
     test_profile_enabled: bool,
 }
 
+/// One target candidate resolved from its manifest directory, in the two forms
+/// profile discovery and the crate inventory need. `package_root` is the
+/// manifest-relative normalized root that profiles store.
+///
+/// Both sites must use this resolution: a candidate can leave the package
+/// lexically and come back by name (`path = "../pkg/tools/cli.rs"` in
+/// `pkg/Cargo.toml`), which normalizes to `pkg/tools/cli.rs` from the manifest
+/// directory but not from an empty base.
+enum TargetCandidateRoot {
+    Available {
+        workspace_root: PathBuf,
+        package_root: PathBuf,
+    },
+    OutsideWorkspace,
+    OutsidePackage {
+        workspace_root: PathBuf,
+    },
+}
+
+fn resolve_target_candidate_root(directory: &Path, candidate: &Path) -> TargetCandidateRoot {
+    match normalize_selected_path(directory, candidate) {
+        None => TargetCandidateRoot::OutsideWorkspace,
+        Some(workspace_root) => match workspace_root.strip_prefix(directory) {
+            Ok(package_root) => {
+                let package_root = package_root.to_path_buf();
+                TargetCandidateRoot::Available {
+                    workspace_root,
+                    package_root,
+                }
+            }
+            Err(_) => TargetCandidateRoot::OutsidePackage { workspace_root },
+        },
+    }
+}
+
 fn add_selected_target_profiles(
     profiles: &mut Vec<RustCallerTargetProfile>,
     unavailable_roots: &mut Vec<RustUnavailableTargetRoot>,
@@ -1654,35 +1355,40 @@ fn add_selected_target_profiles(
     candidate: TargetCandidate<'_>,
 ) {
     let directory = manifest_path.parent().unwrap_or(Path::new(""));
-    let target_root = normalize_selected_path(directory, candidate.path);
-    let reason = match &target_root {
-        None => Some(RustTargetRootUnavailableReason::OutsideWorkspace),
-        Some(root) if !root.starts_with(directory) => {
-            Some(RustTargetRootUnavailableReason::OutsidePackageUnsupported)
-        }
-        Some(_) => None,
-    };
-    if let Some(reason) = reason {
-        unavailable_roots.push(RustUnavailableTargetRoot {
-            manifest_path: manifest_path.to_path_buf(),
-            target_kind: candidate.kind,
-            declared_root: candidate.path.to_path_buf(),
-            normalized_root: target_root,
-            reason,
-        });
-        return;
-    }
-    let target_root = target_root.expect("available target root is normalized");
-    let profile_target_root = target_root
-        .strip_prefix(directory)
-        .expect("available target is in package");
+    let (workspace_root, package_root) =
+        match resolve_target_candidate_root(directory, candidate.path) {
+            TargetCandidateRoot::Available {
+                workspace_root,
+                package_root,
+            } => (workspace_root, package_root),
+            TargetCandidateRoot::OutsideWorkspace => {
+                unavailable_roots.push(RustUnavailableTargetRoot {
+                    manifest_path: manifest_path.to_path_buf(),
+                    target_kind: candidate.kind,
+                    declared_root: candidate.path.to_path_buf(),
+                    normalized_root: None,
+                    reason: RustTargetRootUnavailableReason::OutsideWorkspace,
+                });
+                return;
+            }
+            TargetCandidateRoot::OutsidePackage { workspace_root } => {
+                unavailable_roots.push(RustUnavailableTargetRoot {
+                    manifest_path: manifest_path.to_path_buf(),
+                    target_kind: candidate.kind,
+                    declared_root: candidate.path.to_path_buf(),
+                    normalized_root: Some(workspace_root),
+                    reason: RustTargetRootUnavailableReason::OutsidePackageUnsupported,
+                });
+                return;
+            }
+        };
     // Absent optional autodiscovery candidates are not targets; required absent roots have discovery reasons.
-    if source_paths.contains(target_root.as_path()) {
+    if source_paths.contains(workspace_root.as_path()) {
         add_default_workspace_profiles(
             profiles,
             manifest_path,
             candidate.kind,
-            profile_target_root.to_path_buf(),
+            package_root,
             candidate.test_profile_enabled,
         );
     }
@@ -1732,202 +1438,6 @@ fn default_workspace_profile(
         features: BTreeSet::new(),
         test,
     }
-}
-
-pub fn build_rust_selected_library_context_for_caller(
-    source_mounts: &[RustSelectedTopologySourceMount],
-    manifest_mounts: &[RustSelectedManifestMount],
-    caller: &Path,
-) -> Result<RustSelectedLibraryContextOutcome, String> {
-    with_always_live_progress(|progress| {
-        build_rust_selected_library_context_for_caller_with_progress(
-            source_mounts,
-            manifest_mounts,
-            caller,
-            progress,
-        )
-    })
-}
-
-pub fn build_rust_selected_library_context_for_caller_with_progress(
-    source_mounts: &[RustSelectedTopologySourceMount],
-    manifest_mounts: &[RustSelectedManifestMount],
-    caller: &Path,
-    mut progress: impl FnMut(RustSelectedContextWork) -> bool,
-) -> Result<RustSelectedBuildOutcome<RustSelectedLibraryContextOutcome>, String> {
-    let RustSelectedBuildOutcome::Ready(manifests) = unique_mounts(
-        manifest_mounts.iter().cloned(),
-        |mount| &mount.relative_path,
-        "manifest",
-        &mut progress,
-    )?
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    let mut candidates = Vec::new();
-    for manifest in manifests.values() {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        if let Some(package) = manifest.facts.package.as_ref() {
-            if !cargo_library_target_enabled(package) {
-                continue;
-            }
-            let directory = manifest.relative_path.parent().unwrap_or(Path::new(""));
-            if caller.starts_with(directory) {
-                candidates.push((
-                    directory.components().count(),
-                    manifest.relative_path.clone(),
-                    package.library_path.clone(),
-                ));
-            }
-        }
-    }
-    candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-    let Some((depth, manifest_path, target_root)) = candidates.first().cloned() else {
-        return build_rust_detached_caller_context_with_progress(
-            source_mounts,
-            manifest_mounts,
-            &manifests,
-            caller,
-            &mut progress,
-        );
-    };
-    if candidates
-        .get(1)
-        .is_some_and(|candidate| candidate.0 == depth)
-    {
-        return Ok(RustSelectedBuildOutcome::Ready(
-            RustSelectedLibraryContextOutcome::Unavailable,
-        ));
-    }
-    let caller_root = normalize_selected_path(
-        manifest_path.parent().unwrap_or(Path::new("")),
-        &target_root,
-    )
-    .ok_or_else(|| "caller library root escapes selected inventory".to_string())?;
-    let profile = RustCallerTargetProfile {
-        manifest_path,
-        target_kind: RustCallerTargetKind::Library,
-        target_root,
-        target_triple: "selected-library-unspecified".to_string(),
-        cfg_atoms: crate::cfg::default_cfg_atoms(),
-        features: BTreeSet::new(),
-        test: false,
-    };
-    let RustSelectedBuildOutcome::Ready(context) =
-        build_rust_selected_topology_context_with_progress(
-            source_mounts.iter().cloned(),
-            manifest_mounts.iter().cloned(),
-            profile,
-            &mut progress,
-        )?
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    let mut owns_caller = false;
-    for membership in &context.target_memberships {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        if membership.crate_root == caller_root && membership.file == caller {
-            owns_caller = true;
-            break;
-        }
-    }
-    if !owns_caller {
-        return build_rust_detached_caller_context_with_progress(
-            source_mounts,
-            manifest_mounts,
-            &manifests,
-            caller,
-            &mut progress,
-        );
-    }
-    Ok(RustSelectedBuildOutcome::Ready(
-        RustSelectedLibraryContextOutcome::Ready(Box::new(context)),
-    ))
-}
-
-/// Build the selected context for a detached Rust file: a source file that no
-/// Cargo target owns, either because no manifest encloses it or because no
-/// target of the enclosing package reaches it.
-///
-/// The file is its own single-file crate root. It has no dependency crates, and
-/// every route that leaves it is recorded as a detached-profile gap, so callers
-/// report the file's own contents exactly and report everything outside it as
-/// incomplete rather than as absent.
-fn build_rust_detached_caller_context_with_progress(
-    source_mounts: &[RustSelectedTopologySourceMount],
-    manifest_mounts: &[RustSelectedManifestMount],
-    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
-    caller: &Path,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> Result<RustSelectedBuildOutcome<RustSelectedLibraryContextOutcome>, String> {
-    if !source_mounts
-        .iter()
-        .any(|mount| mount.relative_path == caller)
-    {
-        return Ok(RustSelectedBuildOutcome::Ready(
-            RustSelectedLibraryContextOutcome::Unavailable,
-        ));
-    }
-    let mut enclosing: Option<(usize, &Path)> = None;
-    for path in manifests.keys() {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        let directory = path.parent().unwrap_or(Path::new(""));
-        if !caller.starts_with(directory) {
-            continue;
-        }
-        let depth = directory.components().count();
-        if enclosing.is_none_or(|(selected, _)| depth > selected) {
-            enclosing = Some((depth, path.as_path()));
-        }
-    }
-    let profile = detached_profile_for_source(enclosing.map(|(_, path)| path), caller)?;
-    let RustSelectedBuildOutcome::Ready(context) =
-        build_rust_selected_topology_context_with_progress(
-            source_mounts.iter().cloned(),
-            manifest_mounts.iter().cloned(),
-            profile,
-            progress,
-        )?
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    Ok(RustSelectedBuildOutcome::Ready(
-        RustSelectedLibraryContextOutcome::Ready(Box::new(context)),
-    ))
-}
-
-/// The `Detached` profile of one source no Cargo target reaches: the file is
-/// its own single-file crate root, rooted at the nearest enclosing manifest
-/// when there is one and at the workspace root when there is none.
-fn detached_profile_for_source(
-    enclosing_manifest: Option<&Path>,
-    source: &Path,
-) -> Result<RustCallerTargetProfile, String> {
-    let (manifest_path, target_root) = match enclosing_manifest {
-        Some(path) => {
-            let directory = path.parent().unwrap_or(Path::new(""));
-            let target_root = source.strip_prefix(directory).map_err(|error| {
-                format!("detached Rust source escapes its enclosing manifest: {error}")
-            })?;
-            (path.to_path_buf(), target_root.to_path_buf())
-        }
-        None => (PathBuf::new(), source.to_path_buf()),
-    };
-    Ok(RustCallerTargetProfile {
-        manifest_path,
-        target_kind: RustCallerTargetKind::Detached,
-        target_root,
-        target_triple: "selected-detached-unspecified".to_string(),
-        cfg_atoms: crate::cfg::default_cfg_atoms(),
-        features: BTreeSet::new(),
-        test: true,
-    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2223,1061 +1733,6 @@ pub struct RustSelectedContext {
     pub gaps: BTreeSet<RustSelectedContextGap>,
 }
 
-pub fn build_rust_selected_context(
-    source_mounts: impl IntoIterator<Item = RustSelectedSourceMount>,
-    manifest_mounts: impl IntoIterator<Item = RustSelectedManifestMount>,
-    profile: RustCallerTargetProfile,
-) -> Result<RustSelectedContext, String> {
-    let mut build = with_always_live_progress(|progress| {
-        build_rust_selected_context_with_progress(source_mounts, manifest_mounts, profile, progress)
-    })?;
-    let dependency_edges = build
-        .context
-        .dependency_edges
-        .iter()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    build.context.root_bridges = selected_root_bridges(
-        &build.sources,
-        &build.context.file_root_memberships,
-        &build.context.target_memberships,
-        &dependency_edges,
-        &build.context.module_edges,
-        &build.context.root_routes,
-    );
-    Ok(build.context)
-}
-
-struct RustSelectedContextBuild {
-    context: RustSelectedContext,
-    sources: BTreeMap<PathBuf, RustSelectedSourceMount>,
-}
-
-fn build_rust_selected_context_with_progress(
-    source_mounts: impl IntoIterator<Item = RustSelectedSourceMount>,
-    manifest_mounts: impl IntoIterator<Item = RustSelectedManifestMount>,
-    profile: RustCallerTargetProfile,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> Result<RustSelectedBuildOutcome<RustSelectedContextBuild>, String> {
-    let RustSelectedBuildOutcome::Ready(sources) = unique_mounts(
-        source_mounts,
-        |mount| &mount.relative_path,
-        "source",
-        progress,
-    )?
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    let RustSelectedBuildOutcome::Ready(manifests) = unique_mounts(
-        manifest_mounts,
-        |mount| &mount.relative_path,
-        "manifest",
-        progress,
-    )?
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    let RustSelectedBuildOutcome::Ready(()) =
-        validate_selected_manifest_facts(&manifests, progress)?
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    if !manifests.contains_key(&profile.manifest_path) {
-        return Err(format!(
-            "caller manifest is absent from selected inventory: {:?}",
-            profile.manifest_path
-        ));
-    }
-    let RustSelectedBuildOutcome::Ready(content_identity) =
-        selected_content_identity_bytes(&sources, &manifests, progress)?
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    let RustSelectedBuildOutcome::Ready(manifests_by_directory) =
-        selected_manifest_directories(&manifests, progress)
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    let RustSelectedBuildOutcome::Ready(source_topologies) =
-        prepare_rust_selected_source_topologies(&sources, progress)?
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    let RustSelectedBuildOutcome::Ready(context) =
-        build_rust_selected_context_from_maps_with_progress(
-            &sources,
-            &manifests,
-            &manifests_by_directory,
-            profile,
-            progress,
-            &source_topologies,
-            &content_identity,
-        )?
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    Ok(RustSelectedBuildOutcome::Ready(RustSelectedContextBuild {
-        context,
-        sources,
-    }))
-}
-
-fn build_rust_selected_context_from_maps_with_progress(
-    sources: &BTreeMap<PathBuf, RustSelectedSourceMount>,
-    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
-    manifests_by_directory: &BTreeMap<PathBuf, PathBuf>,
-    profile: RustCallerTargetProfile,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-    source_topologies: &BTreeMap<PathBuf, RustSelectedPreparedSource>,
-    content_identity: &[u8],
-) -> Result<RustSelectedBuildOutcome<RustSelectedContext>, String> {
-    let RustSelectedBuildOutcome::Ready(identity) =
-        selected_context_identity(content_identity, &profile, progress)?
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    let mut gaps = BTreeSet::new();
-    let mut roots = BTreeSet::new();
-    let mut pending_roots = VecDeque::new();
-    let mut dependency_edges = BTreeSet::new();
-    let mut external_dependencies: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
-    let cargo_manifests = manifests
-        .values()
-        .map(|manifest| {
-            (
-                manifest
-                    .relative_path
-                    .parent()
-                    .unwrap_or(Path::new(""))
-                    .to_path_buf(),
-                manifest.document.clone(),
-            )
-        })
-        .collect::<CargoHashMap<_, _>>();
-    let caller_directory = profile.manifest_path.parent().unwrap_or(Path::new(""));
-    let caller_root = normalize_selected_path(caller_directory, &profile.target_root)
-        .ok_or_else(|| "caller target root escapes selected inventory".to_string())?;
-    let mut detached_editions = BTreeMap::new();
-    if profile.target_kind == RustCallerTargetKind::Detached {
-        assert!(
-            sources.contains_key(&caller_root),
-            "a detached selected Rust caller root is a mounted source: {caller_root:?}"
-        );
-        // This builder receives only successfully acquired manifest mounts and
-        // has no channel for failed acquisitions, so an enclosing manifest that
-        // failed to acquire reads here as no manifest. No production code calls
-        // the selected builders; the persisted reconciliation, which does, passes
-        // its real acquisition failures. #12950 tracks removing this builder or
-        // giving it the failure channel.
-        let RustSelectedBuildOutcome::Ready(edition) =
-            rust_detached_edition(&caller_root, manifests, &BTreeMap::new(), progress)?
-        else {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        };
-        roots.insert(caller_root.clone());
-        detached_editions.insert(caller_root.clone(), edition);
-    } else if sources.contains_key(&caller_root) {
-        let RustSelectedBuildOutcome::Ready(edition) =
-            effective_cargo_edition(&profile.manifest_path, manifests, progress)?
-        else {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        };
-        roots.insert(caller_root.clone());
-        pending_roots.push_back((profile.manifest_path.clone(), caller_root.clone(), edition));
-        let package = manifests[&profile.manifest_path]
-            .facts
-            .package
-            .as_ref()
-            .expect("a selected Cargo target has package facts");
-        if let Some(library_root) = same_package_library_root(&profile, package, sources) {
-            roots.insert(library_root.clone());
-            dependency_edges.insert(RustSelectedDependencyEdge {
-                source_crate_root: caller_root.clone(),
-                exposed_name: package.library_name.clone(),
-                target_crate_root: library_root.clone(),
-            });
-            pending_roots.push_back((profile.manifest_path.clone(), library_root, edition));
-        }
-    }
-
-    let mut visited_manifests = BTreeSet::new();
-    let mut crate_editions = detached_editions;
-    while let Some((manifest_path, source_crate_root, source_edition)) = pending_roots.pop_front() {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        if !visited_manifests.insert((manifest_path.clone(), source_crate_root.clone())) {
-            continue;
-        }
-        let manifest = &manifests[&manifest_path];
-        let directory = manifest_path.parent().unwrap_or(Path::new(""));
-        for dependency in &manifest.facts.dependencies {
-            if !progress(RustSelectedContextWork::ScopeNode) {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            let available = if source_crate_root == caller_root {
-                dependency_available(dependency.kind, profile.target_kind, profile.test)
-            } else {
-                dependency.kind == RustCargoDependencyKind::Normal
-            };
-            if !available {
-                continue;
-            }
-            let raw_dependency = dependency.source_value(&manifest.document);
-            // A selected profile is a host profile with no Cargo
-            // configuration input; configured patches reach the persisted
-            // crate rows through `rust_crate_targets`.
-            let Some(dependency_directory) = cargo_dependency_directory_with(
-                Path::new(""),
-                directory,
-                &manifest.document,
-                &dependency.manifest_name,
-                raw_dependency,
-                &cargo_manifests,
-                &RustCargoConfiguration::default(),
-                &mut normalize_selected_path,
-            ) else {
-                if let Some(relative_path) = dependency.relative_path.as_deref()
-                    && normalize_selected_path(directory, relative_path).is_none()
-                {
-                    gaps.insert(RustSelectedContextGap::InvalidMountedPath {
-                        path: relative_path.to_path_buf(),
-                    });
-                } else {
-                    external_dependencies
-                        .entry(source_crate_root.clone())
-                        .or_default()
-                        .insert(dependency.exposed_name.clone());
-                }
-                continue;
-            };
-            let Some(dependency_manifest_path) = manifests_by_directory.get(&dependency_directory)
-            else {
-                external_dependencies
-                    .entry(source_crate_root.clone())
-                    .or_default()
-                    .insert(dependency.exposed_name.clone());
-                continue;
-            };
-            let dependency_manifest = &manifests[dependency_manifest_path];
-            let Some(package) = dependency_manifest.facts.package.as_ref() else {
-                external_dependencies
-                    .entry(source_crate_root.clone())
-                    .or_default()
-                    .insert(dependency.exposed_name.clone());
-                continue;
-            };
-            let RustSelectedBuildOutcome::Ready(dependency_edition) =
-                effective_cargo_edition(&dependency_manifest.relative_path, manifests, progress)?
-            else {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            };
-            if !cargo_library_target_enabled(package) {
-                external_dependencies
-                    .entry(source_crate_root.clone())
-                    .or_default()
-                    .insert(dependency.exposed_name.clone());
-                continue;
-            }
-            let effective_package_name = cargo_dependency_value(
-                Path::new(""),
-                directory,
-                &manifest.document,
-                &dependency.manifest_name,
-                raw_dependency,
-                &cargo_manifests,
-            )
-            .and_then(|(value, _)| value.get("package").and_then(toml::Value::as_str))
-            .unwrap_or(&dependency.manifest_name);
-            if package.package_name != effective_package_name {
-                external_dependencies
-                    .entry(source_crate_root.clone())
-                    .or_default()
-                    .insert(dependency.exposed_name.clone());
-                continue;
-            }
-            let Some(root) = normalize_selected_path(&dependency_directory, &package.library_path)
-            else {
-                gaps.insert(RustSelectedContextGap::InvalidMountedPath {
-                    path: package.library_path.clone(),
-                });
-                continue;
-            };
-            if sources.contains_key(&root) {
-                roots.insert(root.clone());
-                dependency_edges.insert(RustSelectedDependencyEdge {
-                    source_crate_root: source_crate_root.clone(),
-                    exposed_name: dependency.exposed_name.clone(),
-                    target_crate_root: root.clone(),
-                });
-                pending_roots.push_back((
-                    dependency_manifest.relative_path.clone(),
-                    root,
-                    dependency_edition,
-                ));
-            } else {
-                external_dependencies
-                    .entry(source_crate_root.clone())
-                    .or_default()
-                    .insert(dependency.exposed_name.clone());
-            }
-        }
-        crate_editions.insert(source_crate_root, source_edition);
-    }
-
-    let mut reachable_files = BTreeSet::new();
-    let mut target_memberships = BTreeSet::new();
-    let mut file_root_memberships = BTreeSet::new();
-    let mut module_edges = Vec::new();
-    let mut include_splices = Vec::new();
-    let mut pending_files: VecDeque<(_, _, _, _, Vec<PathBuf>, Vec<PathBuf>)> = VecDeque::new();
-    for root in &roots {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        pending_files.push_back((
-            root.clone(),
-            root.clone(),
-            crate_editions[root],
-            Vec::<String>::new(),
-            vec![root.clone()],
-            vec![root.clone()],
-        ));
-    }
-    while let Some((
-        crate_root,
-        file,
-        edition,
-        module_segments,
-        module_ancestry,
-        include_ancestry,
-    )) = pending_files.pop_front()
-    {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        let membership = RustSelectedTargetMembership {
-            crate_root: crate_root.clone(),
-            file: file.clone(),
-            edition,
-            module_segments: module_segments.clone().into_boxed_slice(),
-        };
-        if !target_memberships.insert(membership.clone()) {
-            continue;
-        }
-        file_root_memberships.insert(membership);
-        reachable_files.insert(file.clone());
-        let source_facts = &sources[&file].facts;
-        let facts = &source_facts.module_routes;
-        for scope_index in 1..facts.scopes.len() {
-            if !progress(RustSelectedContextWork::ScopeNode) {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            let scope = &facts.scopes[scope_index];
-            if !source_topologies[file.as_path()].scope_is_inline[scope_index] {
-                continue;
-            }
-            let scope_activation = selected_prepared_scope_activation_with_progress(
-                &source_topologies[file.as_path()].scope_activations[scope_index],
-                &profile,
-                &file,
-                &mut gaps,
-                progress,
-            );
-            let RustSelectedBuildOutcome::Ready(scope_activation) = scope_activation else {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            };
-            if scope_activation != RustSelectedActivation::Active {
-                continue;
-            }
-            if !(0..source_topologies[file.as_path()].scope_activations[scope_index].len())
-                .all(|_| progress(RustSelectedContextWork::ScopeNode))
-            {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            let scope_segments =
-                source_topologies[file.as_path()].scope_segments[scope_index].to_vec();
-            let mut module_path = module_segments.clone();
-            module_path.extend(scope_segments.iter().cloned());
-            target_memberships.insert(RustSelectedTargetMembership {
-                crate_root: crate_root.clone(),
-                file: file.clone(),
-                edition,
-                module_segments: module_path.clone().into_boxed_slice(),
-            });
-            let mut declaring_module_path = module_segments.clone();
-            if let Some((_, parent)) = scope_segments.split_last() {
-                declaring_module_path.extend(parent.iter().cloned());
-            }
-            module_edges.push(RustSelectedModuleEdge {
-                crate_root: crate_root.clone(),
-                declaring_file: file.clone(),
-                target_file: file.clone(),
-                declaration: scope.declaration,
-                declaring_module_segments: declaring_module_path.into_boxed_slice(),
-                module_segments: module_path.into_boxed_slice(),
-                visibility: scope.visibility.clone(),
-                imports_macros: scope.imports_macros,
-            });
-        }
-        let RustSelectedBuildOutcome::Ready(routes) = resolved_module_routes_from_prepared(
-            &file,
-            facts,
-            &source_topologies[file.as_path()],
-            &profile,
-            &mut gaps,
-            progress,
-        ) else {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        };
-        for (route_index, route) in routes {
-            if !(0..facts.scopes.len()).all(|_| progress(RustSelectedContextWork::ScopeNode)) {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            let candidates = if file == crate_root {
-                source_topologies[file.as_path()].routes[route_index]
-                    .candidates_for_root
-                    .as_ref()
-            } else {
-                source_topologies[file.as_path()].routes[route_index]
-                    .candidates_for_file
-                    .as_ref()
-            };
-            for target in candidates {
-                if !progress(RustSelectedContextWork::ScopeNode) {
-                    return Ok(RustSelectedBuildOutcome::Stopped);
-                }
-                if !sources.contains_key(target) {
-                    continue;
-                }
-                let mut target_module_segments = module_segments.clone();
-                if !(0..source_topologies[file.as_path()].scope_activations[route.scope].len())
-                    .all(|_| progress(RustSelectedContextWork::ScopeNode))
-                {
-                    return Ok(RustSelectedBuildOutcome::Stopped);
-                }
-                let inline_module_segments =
-                    &source_topologies[file.as_path()].scope_segments[route.scope];
-                target_module_segments.extend(inline_module_segments.iter().cloned());
-                target_module_segments.push(route.module_name.clone());
-                let mut declaring_module_segments = module_segments.clone();
-                declaring_module_segments.extend(inline_module_segments.iter().cloned());
-                module_edges.push(RustSelectedModuleEdge {
-                    crate_root: crate_root.clone(),
-                    declaring_file: file.clone(),
-                    target_file: target.clone(),
-                    declaration: Some(route.declaration),
-                    declaring_module_segments: declaring_module_segments.into_boxed_slice(),
-                    module_segments: target_module_segments.clone().into_boxed_slice(),
-                    visibility: route.visibility.clone(),
-                    imports_macros: route.imports_macros,
-                });
-                if module_ancestry.contains(target) {
-                    gaps.insert(RustSelectedContextGap::CyclicModuleRoute {
-                        file: file.clone(),
-                        start_byte: route.declaration_start,
-                    });
-                    continue;
-                }
-                let mut target_ancestry = module_ancestry.clone();
-                target_ancestry.push(target.clone());
-                pending_files.push_back((
-                    crate_root.clone(),
-                    target.clone(),
-                    edition,
-                    target_module_segments,
-                    target_ancestry,
-                    vec![target.clone()],
-                ));
-            }
-        }
-        for (include_index, edge) in source_facts.include_edges.iter().enumerate() {
-            if !progress(RustSelectedContextWork::ScopeNode) {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            let scope = source_topologies[file.as_path()].includes[include_index].scope;
-            let activation_outcome = selected_prepared_scope_activation_with_progress(
-                &source_topologies[file.as_path()].scope_activations[scope],
-                &profile,
-                &file,
-                &mut gaps,
-                progress,
-            );
-            let RustSelectedBuildOutcome::Ready(activation) = activation_outcome else {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            };
-            if activation != RustSelectedActivation::Active {
-                continue;
-            }
-            let target = source_topologies[file.as_path()].includes[include_index]
-                .target
-                .as_ref();
-            let Some(target) = target else {
-                gaps.insert(RustSelectedContextGap::InvalidMountedPath {
-                    path: PathBuf::from(&edge.relative_path),
-                });
-                continue;
-            };
-            if !sources.contains_key(target) {
-                // The missing expansion can introduce any binding in the host
-                // scope, so an empty route inventory cannot prove absence.
-                gaps.insert(RustSelectedContextGap::UnsupportedMacroGeneratedModule {
-                    file: file.clone(),
-                    start_byte: edge.include_start,
-                });
-                continue;
-            }
-            if !(0..source_topologies[file.as_path()].scope_activations[scope].len())
-                .all(|_| progress(RustSelectedContextWork::ScopeNode))
-            {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            let scope_segments = &source_topologies[file.as_path()].scope_segments[scope];
-            if include_ancestry.contains(target) {
-                gaps.insert(RustSelectedContextGap::CyclicInclude {
-                    file: file.clone(),
-                    include_start: edge.include_start,
-                });
-                continue;
-            }
-            include_splices.push(RustSelectedIncludeSplice {
-                host_file: file.clone(),
-                included_file: target.clone(),
-                host_module: module_segments
-                    .iter()
-                    .cloned()
-                    .chain(scope_segments.iter().cloned())
-                    .collect::<Vec<_>>()
-                    .join("."),
-                include_start: edge.include_start,
-                host_bindings: edge.host_bindings.clone().into_boxed_slice(),
-            });
-            let mut target_module_segments = module_segments.clone();
-            target_module_segments.extend(scope_segments.iter().cloned());
-            let target_membership = RustSelectedTargetMembership {
-                crate_root: crate_root.clone(),
-                file: target.clone(),
-                edition,
-                module_segments: target_module_segments.into_boxed_slice(),
-            };
-            if !target_memberships.contains(&target_membership) {
-                let mut target_ancestry = include_ancestry.clone();
-                target_ancestry.push(target.clone());
-                let mut target_module_ancestry = module_ancestry.clone();
-                target_module_ancestry.push(target.clone());
-                pending_files.push_back((
-                    crate_root.clone(),
-                    target.to_path_buf(),
-                    edition,
-                    target_membership.module_segments.into_vec(),
-                    target_module_ancestry,
-                    target_ancestry,
-                ));
-            }
-        }
-    }
-
-    // The route reducers below only ask for memberships owned by the current
-    // file. Keep the BTreeSet as the canonical public inventory, but index its
-    // already-sorted entries by file so each reducer does not rescan every
-    // membership for every reachable file.
-    let mut file_root_memberships_by_file: HashMap<&Path, Vec<&RustSelectedTargetMembership>> =
-        HashMap::new();
-    for membership in &file_root_memberships {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        file_root_memberships_by_file
-            .entry(membership.file.as_path())
-            .or_default()
-            .push(membership);
-    }
-
-    let mut module_activations = Vec::new();
-    let mut root_routes = Vec::new();
-    let mut macro_visibility = Vec::new();
-    for file in &reachable_files {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        let source_mount = &sources[file];
-        let facts = &source_mount.facts;
-        if !(0..source_topologies[file.as_path()].module_scope_index_work)
-            .all(|_| progress(RustSelectedContextWork::ScopeNode))
-        {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        let module_scopes_by_body = &source_topologies[file.as_path()].scopes_by_body;
-        for (module_index, module) in facts.modules.iter().enumerate() {
-            if !progress(RustSelectedContextWork::ScopeNode) {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            let activation_outcome = selected_prepared_module_activation_with_progress(
-                &source_topologies[file.as_path()].module_activations[module_index],
-                &profile,
-                file,
-                &mut gaps,
-                progress,
-            );
-            let RustSelectedBuildOutcome::Ready(activation) = activation_outcome else {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            };
-            if activation == RustSelectedActivation::Unknown {
-                gaps.insert(RustSelectedContextGap::UnknownActivation {
-                    file: file.clone(),
-                    start_byte: module.start_byte,
-                });
-            }
-            module_activations.push(RustSelectedModuleActivation {
-                file: file.clone(),
-                module_name: module.module_name.clone(),
-                start_byte: module.start_byte,
-                end_byte: module.end_byte,
-                activation,
-            });
-            if activation != RustSelectedActivation::Inactive && !module.module_name.is_empty() {
-                let visibility =
-                    &source_topologies[file.as_path()].module_visibilities[module_index];
-                if !(0..source_topologies[file.as_path()].module_declaring_work[module_index])
-                    .all(|_| progress(RustSelectedContextWork::ScopeNode))
-                {
-                    return Ok(RustSelectedBuildOutcome::Stopped);
-                }
-                let declaring_module_segments = source_topologies[file.as_path()]
-                    .module_declaring_segments[module_index]
-                    .as_deref()
-                    .expect("every active non-root Rust module has one structured declaring scope");
-                let local_module_name = module
-                    .module_name
-                    .rsplit('.')
-                    .next()
-                    .expect("a non-root Rust module has a local name")
-                    .to_string();
-                if let Some(file_memberships) = file_root_memberships_by_file.get(file.as_path()) {
-                    for membership in file_memberships {
-                        let mut owner_module_segments = Vec::new();
-                        for segment in &membership.module_segments {
-                            if !progress(RustSelectedContextWork::ScopeNode) {
-                                return Ok(RustSelectedBuildOutcome::Stopped);
-                            }
-                            owner_module_segments.push(segment.clone());
-                        }
-                        for segment in declaring_module_segments {
-                            if !progress(RustSelectedContextWork::ScopeNode) {
-                                return Ok(RustSelectedBuildOutcome::Stopped);
-                            }
-                            owner_module_segments.push(segment.clone());
-                        }
-                        root_routes.push(RustSelectedRootRoute {
-                            file: file.clone(),
-                            owner_module_segments: owner_module_segments.into_boxed_slice(),
-                            owner_resolution_scope: None,
-                            route: local_module_name.clone(),
-                            route_segments: None,
-                            source_import_ordinal: None,
-                            anchor: ResolutionRootImportAnchor::Lexical,
-                            local_name: Some(local_module_name.clone()),
-                            target_name: Some(local_module_name.clone()),
-                            kind: RustSelectedRootRouteKind::Module,
-                            visibility: visibility.clone(),
-                            declaration: if module.is_inline {
-                                module_scopes_by_body
-                                    .get(&(module.start_byte, module.end_byte))
-                                    .and_then(|scopes| {
-                                        assert!(
-                                            scopes.len() <= 1,
-                                            "one inline Rust module body has one selected scope"
-                                        );
-                                        scopes.first().and_then(|(scope_index, _)| {
-                                            facts.module_routes.scopes[*scope_index].declaration
-                                        })
-                                    })
-                            } else {
-                                facts
-                                    .module_routes
-                                    .routes
-                                    .iter()
-                                    .find(|route| {
-                                        route.declaration_start == module.start_byte
-                                            && route.declaration_end == module.end_byte
-                                    })
-                                    .map(|route| route.declaration)
-                            },
-                        });
-                    }
-                }
-            }
-        }
-        for (import_index, import) in facts.import_targets.iter().enumerate() {
-            if !progress(RustSelectedContextWork::ScopeNode) {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            match profile.activation(&import.cfg_condition) {
-                RustSelectedActivation::Inactive => continue,
-                RustSelectedActivation::Unknown => {
-                    gaps.insert(RustSelectedContextGap::UnknownActivation {
-                        file: file.clone(),
-                        start_byte: import.owner_start,
-                    });
-                    continue;
-                }
-                RustSelectedActivation::Active => {}
-            }
-            // An import no `mod` encloses is owned by the file's own root
-            // module scope, and must not be joined to it by bytes: the two
-            // projections measure a file-scope extent differently.
-            // `RustImportContextFact` defines the file-root owner extent as
-            // the complete canonical source bytes, while the root module
-            // scope's body is the parse root occurrence, and tree-sitter
-            // starts `source_file` at the first token. In a file that opens
-            // with a blank line the two differ by the leading trivia, the byte
-            // join found nothing, and every module-level `use` in that file
-            // was dropped -- with its root route, its bridge, and every
-            // reference that arrives through it, forward and reverse alike.
-            // An inline module owner is the same interned body occurrence on
-            // both sides, so those still join exactly.
-            let owner = if import.owner_module.is_empty() {
-                Some((0, &source_topologies[file.as_path()].scope_segments[0]))
-            } else {
-                let owner_scopes = module_scopes_by_body
-                    .get(&(import.owner_start, import.owner_end))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                assert!(
-                    owner_scopes.len() <= 1,
-                    "one Rust module-level import has at most one structured owner scope: import={import:?}, scopes={owner_scopes:?}"
-                );
-                owner_scopes
-                    .first()
-                    .map(|(index, segments)| (*index, segments))
-            };
-            let Some((owner_scope_index, local_owner_segments)) = owner else {
-                continue;
-            };
-            let owner_resolution_scope = if import.local_extent.is_some() {
-                import.native_scope
-            } else {
-                facts.module_routes.scopes[owner_scope_index].resolution_scope
-            };
-            let Some(owner_resolution_scope) = owner_resolution_scope else {
-                continue;
-            };
-            let reexport = !matches!(
-                import.visibility,
-                RustVisibility::Private | RustVisibility::SelfModule
-            );
-            let prepared_import = &source_topologies[file.as_path()].imports[import_index];
-            if !(0..prepared_import.profile_work)
-                .all(|_| progress(RustSelectedContextWork::ScopeNode))
-            {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            let (route_segments, anchor) = &prepared_import.route;
-            if let Some(file_memberships) = file_root_memberships_by_file.get(file.as_path()) {
-                for root in file_memberships {
-                    let mut owner_module_segments = Vec::new();
-                    for segment in &root.module_segments {
-                        if !progress(RustSelectedContextWork::ScopeNode) {
-                            return Ok(RustSelectedBuildOutcome::Stopped);
-                        }
-                        owner_module_segments.push(segment.clone());
-                    }
-                    for segment in local_owner_segments.iter() {
-                        if !progress(RustSelectedContextWork::ScopeNode) {
-                            return Ok(RustSelectedBuildOutcome::Stopped);
-                        }
-                        owner_module_segments.push(segment.clone());
-                    }
-                    root_routes.push(RustSelectedRootRoute {
-                        file: file.clone(),
-                        owner_module_segments: owner_module_segments.into_boxed_slice(),
-                        owner_resolution_scope: Some(owner_resolution_scope),
-                        route: import.module_path.join("::"),
-                        route_segments: Some(route_segments.clone()),
-                        source_import_ordinal: Some(import_index),
-                        anchor: *anchor,
-                        local_name: import.bound_name.clone(),
-                        target_name: import.imported_name.clone(),
-                        kind: if import.is_extern_crate {
-                            RustSelectedRootRouteKind::ExternCrate
-                        } else if Some(owner_resolution_scope)
-                            != facts.module_routes.scopes[owner_scope_index].resolution_scope
-                        {
-                            if import.is_glob {
-                                RustSelectedRootRouteKind::LocalGlobUse
-                            } else {
-                                RustSelectedRootRouteKind::LocalNamedUse
-                            }
-                        } else {
-                            match (import.is_glob, reexport) {
-                                (false, false) => RustSelectedRootRouteKind::NamedUse,
-                                (true, false) => RustSelectedRootRouteKind::GlobUse,
-                                (false, true) => RustSelectedRootRouteKind::NamedReexport,
-                                (true, true) => RustSelectedRootRouteKind::GlobReexport,
-                            }
-                        },
-                        visibility: import.visibility.clone(),
-                        declaration: None,
-                    });
-                }
-            }
-        }
-        for definition in &facts.module_routes.item_macros {
-            if !progress(RustSelectedContextWork::ScopeNode) {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            macro_visibility.push(RustSelectedMacroVisibility {
-                file: file.clone(),
-                declaration: definition.declaration,
-                name: definition.name.clone(),
-                visible_after: definition.visible_after,
-                scope_start: definition.scope_start,
-                scope_end: definition.scope_end,
-                exported: definition.exported,
-            });
-            if definition.exported {
-                root_routes.push(RustSelectedRootRoute {
-                    file: file.clone(),
-                    owner_module_segments: Box::new([]),
-                    owner_resolution_scope: Some(ResolutionScopeId::new(0)),
-                    route: definition.name.clone(),
-                    route_segments: None,
-                    source_import_ordinal: None,
-                    anchor: ResolutionRootImportAnchor::Lexical,
-                    local_name: Some(definition.name.clone()),
-                    target_name: Some(definition.name.clone()),
-                    kind: RustSelectedRootRouteKind::ExportedMacro,
-                    visibility: RustVisibility::Public,
-                    declaration: Some(definition.declaration),
-                });
-            }
-        }
-    }
-    module_edges.sort_by(|left, right| {
-        left.crate_root
-            .cmp(&right.crate_root)
-            .then_with(|| left.declaring_file.cmp(&right.declaring_file))
-            .then_with(|| left.target_file.cmp(&right.target_file))
-            .then_with(|| left.declaration.cmp(&right.declaration))
-    });
-    module_activations.sort_by(|left, right| {
-        left.file
-            .cmp(&right.file)
-            .then_with(|| left.start_byte.cmp(&right.start_byte))
-    });
-    // Root extern aliases enter the crate's extern prelude. Included roots
-    // also share aliases declared in their host module, regardless of the
-    // physical file that supplied the declaration.
-    let extern_routes = root_routes
-        .iter()
-        .filter(|route| route.kind == RustSelectedRootRouteKind::ExternCrate)
-        .cloned()
-        .collect::<Vec<_>>();
-    for route in extern_routes {
-        let owners = target_memberships
-            .iter()
-            .filter(|membership| {
-                membership.file == route.file
-                    && membership.module_segments == route.owner_module_segments
-            })
-            .collect::<Vec<_>>();
-        for target in &target_memberships {
-            if !progress(RustSelectedContextWork::ScopeNode) {
-                return Ok(RustSelectedBuildOutcome::Stopped);
-            }
-            if owners.iter().any(|owner| {
-                owner.crate_root == target.crate_root
-                    && (owner.module_segments.is_empty()
-                        || owner.module_segments == target.module_segments)
-            }) && (target.file != route.file
-                || target.module_segments != route.owner_module_segments)
-            {
-                let mut alias = route.clone();
-                alias.file = target.file.clone();
-                alias.owner_module_segments = target.module_segments.clone();
-                alias.owner_resolution_scope = None;
-                alias.source_import_ordinal = None;
-                root_routes.push(alias);
-            }
-        }
-    }
-    root_routes.sort_by(|left, right| {
-        left.file
-            .cmp(&right.file)
-            .then_with(|| left.owner_module_segments.cmp(&right.owner_module_segments))
-            .then_with(|| left.route.cmp(&right.route))
-            .then_with(|| left.anchor.cmp(&right.anchor))
-            .then_with(|| left.kind.cmp(&right.kind))
-            .then_with(|| left.source_import_ordinal.cmp(&right.source_import_ordinal))
-    });
-    // Every Rust crate reaches the standard library through the implicit
-    // extern prelude. Bifrost never mounts its source, so treat the three
-    // standard crate names as declared-but-unindexed for every selected crate
-    // root alongside the registry and git dependencies collected above.
-    for crate_root in crate_editions.keys() {
-        for exposed_name in ["alloc", "core", "std"] {
-            external_dependencies
-                .entry(crate_root.clone())
-                .or_default()
-                .insert(exposed_name.to_string());
-        }
-    }
-    // A root route names its first segment inside one file and module. Only the
-    // memberships that own that exact file and module say which crate declared
-    // the name, so index the canonical membership inventory once and keep the
-    // boundary scan linear in memberships plus routes.
-    let mut crate_roots_by_file_module: HashMap<(&Path, &[String]), Vec<&Path>> = HashMap::new();
-    for membership in &target_memberships {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        crate_roots_by_file_module
-            .entry((membership.file.as_path(), &membership.module_segments))
-            .or_default()
-            .push(membership.crate_root.as_path());
-    }
-    for route in &root_routes {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        let external_name = match route.kind {
-            RustSelectedRootRouteKind::ExternCrate => route.target_name.as_deref(),
-            RustSelectedRootRouteKind::NamedUse
-            | RustSelectedRootRouteKind::GlobUse
-            | RustSelectedRootRouteKind::LocalNamedUse
-            | RustSelectedRootRouteKind::LocalGlobUse
-            | RustSelectedRootRouteKind::NamedReexport
-            | RustSelectedRootRouteKind::GlobReexport => route
-                .route_segments
-                .as_deref()
-                .and_then(|segments| segments.first())
-                .map(String::as_str),
-            RustSelectedRootRouteKind::Module | RustSelectedRootRouteKind::ExportedMacro => None,
-        };
-        let Some(external_name) = external_name else {
-            continue;
-        };
-        let Some(crate_roots) =
-            crate_roots_by_file_module.get(&(route.file.as_path(), &*route.owner_module_segments))
-        else {
-            continue;
-        };
-        for crate_root in crate_roots {
-            if external_dependencies
-                .get(*crate_root)
-                .is_some_and(|exposed_names| exposed_names.contains(external_name))
-            {
-                gaps.insert(RustSelectedContextGap::ExternalDependency {
-                    source_crate_root: crate_root.to_path_buf(),
-                    exposed_name: external_name.to_string(),
-                });
-            }
-        }
-    }
-    macro_visibility.sort_by(|left, right| {
-        left.file
-            .cmp(&right.file)
-            .then_with(|| left.visible_after.cmp(&right.visible_after))
-    });
-    include_splices.sort_by(|left, right| {
-        left.host_file
-            .cmp(&right.host_file)
-            .then_with(|| left.include_start.cmp(&right.include_start))
-    });
-    let context = RustSelectedContext {
-        profile,
-        identity,
-        target_roots: roots,
-        file_root_memberships,
-        target_memberships,
-        reachable_files,
-        dependency_edges: dependency_edges
-            .into_iter()
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
-        module_edges: module_edges.into_boxed_slice(),
-        module_activations: module_activations.into_boxed_slice(),
-        root_routes: root_routes.into_boxed_slice(),
-        root_bridges: Box::new([]),
-        macro_visibility: macro_visibility.into_boxed_slice(),
-        include_splices: include_splices.into_boxed_slice(),
-        gaps,
-    };
-    Ok(RustSelectedBuildOutcome::Ready(context))
-}
-
-/// Build every selected Rust topology fact that does not depend on common
-/// root-path rows.
-///
-/// A selected operation compiles `root_bridges` afterward from its exact
-/// mounted import/export path halves. Keeping that authority out of this input
-/// prevents operation-time reconstruction of `FileResolutionFacts`.
-pub fn build_rust_selected_topology_context(
-    source_mounts: impl IntoIterator<Item = RustSelectedTopologySourceMount>,
-    manifest_mounts: impl IntoIterator<Item = RustSelectedManifestMount>,
-    profile: RustCallerTargetProfile,
-) -> Result<RustSelectedContext, String> {
-    with_always_live_progress(|progress| {
-        build_rust_selected_topology_context_with_progress(
-            source_mounts,
-            manifest_mounts,
-            profile,
-            progress,
-        )
-    })
-}
-
-pub fn build_rust_selected_topology_context_with_progress(
-    source_mounts: impl IntoIterator<Item = RustSelectedTopologySourceMount>,
-    manifest_mounts: impl IntoIterator<Item = RustSelectedManifestMount>,
-    profile: RustCallerTargetProfile,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> Result<RustSelectedBuildOutcome<RustSelectedContext>, String> {
-    let RustSelectedBuildOutcome::Ready(input) =
-        prepare_rust_selected_topology_input_with_progress(
-            source_mounts,
-            manifest_mounts,
-            progress,
-        )?
-    else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    build_rust_selected_topology_context_from_prepared_with_progress(&input, profile, progress)
-}
-
-pub fn build_rust_selected_topology_context_from_prepared(
-    input: &RustSelectedTopologyInput,
-    profile: RustCallerTargetProfile,
-) -> Result<RustSelectedContext, String> {
-    with_always_live_progress(|progress| {
-        build_rust_selected_topology_context_from_prepared_with_progress(input, profile, progress)
-    })
-}
-
-pub fn build_rust_selected_topology_context_from_prepared_with_progress(
-    input: &RustSelectedTopologyInput,
-    profile: RustCallerTargetProfile,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> Result<RustSelectedBuildOutcome<RustSelectedContext>, String> {
-    let outcome = build_rust_selected_context_from_maps_with_progress(
-        &input.sources,
-        &input.manifests,
-        &input.manifests_by_directory,
-        profile,
-        progress,
-        &input.source_topologies,
-        &input.content_identity,
-    )?;
-    let RustSelectedBuildOutcome::Ready(context) = outcome else {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    };
-    assert!(
-        context.root_bridges.is_empty(),
-        "topology-only Rust inputs cannot synthesize common root bridges"
-    );
-    Ok(RustSelectedBuildOutcome::Ready(context))
-}
-
 /// Resolve a detached file's edition from the acquired enclosing Cargo view.
 /// Failed acquisitions must remain in `unavailable_manifests`: absence from the
 /// successful mount map alone cannot distinguish missing bytes from no manifest.
@@ -3517,538 +1972,6 @@ fn cargo_package_is_excluded_from_selected_workspace(
     ))
 }
 
-fn selected_root_bridges(
-    sources: &BTreeMap<PathBuf, RustSelectedSourceMount>,
-    file_root_memberships: &BTreeSet<RustSelectedTargetMembership>,
-    memberships: &BTreeSet<RustSelectedTargetMembership>,
-    dependency_edges: &BTreeSet<RustSelectedDependencyEdge>,
-    module_edges: &[RustSelectedModuleEdge],
-    root_routes: &[RustSelectedRootRoute],
-) -> Box<[RustSelectedRootBridge]> {
-    let mut bridges = BTreeSet::new();
-    let resolver = RustSelectedRouteResolver {
-        sources,
-        file_root_memberships,
-        memberships,
-        dependency_edges,
-        module_edges,
-        root_routes,
-    };
-    for route in root_routes.iter().filter(|route| {
-        matches!(
-            route.kind,
-            RustSelectedRootRouteKind::NamedUse
-                | RustSelectedRootRouteKind::GlobUse
-                | RustSelectedRootRouteKind::LocalNamedUse
-                | RustSelectedRootRouteKind::LocalGlobUse
-        )
-    }) {
-        let Some(source) = sources.get(&route.file) else {
-            continue;
-        };
-        for (import_site, route_names) in selected_structured_imports(source, route) {
-            for membership in memberships.iter().filter(|membership| {
-                membership.file == route.file
-                    && membership.module_segments == route.owner_module_segments
-            }) {
-                let route_name_refs = route_names.iter().map(String::as_str).collect::<Vec<_>>();
-                let targets = selected_import_targets(
-                    source,
-                    membership,
-                    sources,
-                    memberships,
-                    dependency_edges,
-                    root_routes,
-                    &route_name_refs,
-                );
-                for demand in source
-                    .resolution_facts
-                    .root_import_demands
-                    .iter()
-                    .filter(|demand| demand.import_site == import_site)
-                {
-                    let demand_name = resolution_name(&source.resolution_facts, demand.name);
-                    let (source_name, target_name) = match route.kind {
-                        RustSelectedRootRouteKind::NamedUse
-                        | RustSelectedRootRouteKind::LocalNamedUse
-                            if route.local_name.as_deref() == Some(demand_name) =>
-                        {
-                            let Some(target_name) = route.target_name.as_deref() else {
-                                continue;
-                            };
-                            (demand_name, target_name)
-                        }
-                        RustSelectedRootRouteKind::GlobUse
-                        | RustSelectedRootRouteKind::LocalGlobUse => (demand_name, demand_name),
-                        _ => continue,
-                    };
-                    let exports = resolver.export_targets(
-                        membership,
-                        &targets,
-                        target_name,
-                        demand.namespace,
-                    );
-                    for export in exports {
-                        bridges.insert(RustSelectedRootBridge {
-                            source_file: route.file.clone(),
-                            source_import_site: import_site,
-                            source_import_ordinal: route
-                                .source_import_ordinal
-                                .expect("a selected import bridge has an import declaration"),
-                            source_root_scope: route
-                                .owner_resolution_scope
-                                .expect("a structured import has a source scope"),
-                            anchor: route.anchor,
-                            target_file: export.file,
-                            target_root_scope: export.root_scope,
-                            route: route_names.clone(),
-                            source_name: source_name.to_string(),
-                            target_name: export.name,
-                            namespace: demand.namespace,
-                            declaration_authority: None,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    bridges.into_iter().collect::<Vec<_>>().into_boxed_slice()
-}
-
-fn selected_import_route_segments_with_progress(
-    target: &RustImportTargetFact,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> RustSelectedBuildOutcome<(Box<[String]>, ResolutionRootImportAnchor)> {
-    if !progress(RustSelectedContextWork::ScopeNode) {
-        return RustSelectedBuildOutcome::Stopped;
-    }
-    let mut route = Vec::with_capacity(target.module_path.len());
-    for segment in &target.module_path {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return RustSelectedBuildOutcome::Stopped;
-        }
-        route.push(strip_raw_identifier_prefix(segment).to_string());
-    }
-    let anchor = if target.leading_absolute {
-        ResolutionRootImportAnchor::Absolute
-    } else {
-        ResolutionRootImportAnchor::Lexical
-    };
-    RustSelectedBuildOutcome::Ready((route.into_boxed_slice(), anchor))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct RustSelectedImportTarget {
-    crate_root: PathBuf,
-    module_segments: Box<[String]>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct RustSelectedExportTarget {
-    file: PathBuf,
-    root_scope: ResolutionScopeId,
-    name: String,
-}
-
-struct RustSelectedRouteResolver<'a> {
-    sources: &'a BTreeMap<PathBuf, RustSelectedSourceMount>,
-    file_root_memberships: &'a BTreeSet<RustSelectedTargetMembership>,
-    memberships: &'a BTreeSet<RustSelectedTargetMembership>,
-    dependency_edges: &'a BTreeSet<RustSelectedDependencyEdge>,
-    module_edges: &'a [RustSelectedModuleEdge],
-    root_routes: &'a [RustSelectedRootRoute],
-}
-
-fn selected_structured_imports(
-    source: &RustSelectedSourceMount,
-    route: &RustSelectedRootRoute,
-) -> Vec<(ResolutionSiteId, Box<[String]>)> {
-    source
-        .resolution_facts
-        .root_imports
-        .iter()
-        .filter_map(|import| {
-            if Some(import.root_scope) != route.owner_resolution_scope {
-                return None;
-            }
-            let mut segments = source
-                .resolution_facts
-                .root_import_segments
-                .iter()
-                .filter(|segment| segment.import_site == import.site)
-                .collect::<Vec<_>>();
-            segments.sort_unstable_by_key(|segment| segment.position);
-            if segments.is_empty() {
-                return None;
-            }
-            let route_names = segments
-                .iter()
-                .map(|segment| resolution_name(&source.resolution_facts, segment.name).to_string())
-                .collect::<Vec<_>>();
-            (route_names.join("::") == route.route)
-                .then(|| (import.site, route_names.into_boxed_slice()))
-        })
-        .collect()
-}
-
-impl RustSelectedRouteResolver<'_> {
-    fn export_targets(
-        &self,
-        requester: &RustSelectedTargetMembership,
-        initial_targets: &[RustSelectedImportTarget],
-        target_name: &str,
-        namespace: ResolutionNamespace,
-    ) -> BTreeSet<RustSelectedExportTarget> {
-        let mut exports = BTreeSet::new();
-        let mut pending = VecDeque::new();
-        for target in initial_targets {
-            if selected_module_route_is_visible(
-                self.module_edges,
-                &target.crate_root,
-                &requester.crate_root,
-                &requester.module_segments,
-                &target.module_segments,
-            ) {
-                pending.push_back((requester.clone(), target.clone(), target_name.to_string()));
-            }
-        }
-
-        let mut visited = BTreeSet::new();
-        while let Some((requester, target, requested_name)) = pending.pop_front() {
-            for target_membership in self.memberships.iter().filter(|membership| {
-                membership.crate_root == target.crate_root
-                    && membership.module_segments == target.module_segments
-            }) {
-                if !visited.insert((
-                    requester.crate_root.clone(),
-                    requester.module_segments.clone(),
-                    target_membership.crate_root.clone(),
-                    target_membership.module_segments.clone(),
-                    target_membership.file.clone(),
-                    requested_name.clone(),
-                    namespace,
-                )) {
-                    continue;
-                }
-                let target_source = &self.sources[&target_membership.file];
-                for export in target_source
-                    .resolution_facts
-                    .root_exports
-                    .iter()
-                    .filter(|export| export.namespace == namespace)
-                {
-                    let Some(local_module_segments) = selected_resolution_scope_segments(
-                        &target_source.facts.module_routes,
-                        export.root_scope,
-                    ) else {
-                        continue;
-                    };
-                    if !selected_export_attaches_to_membership(
-                        self.file_root_memberships,
-                        target_membership,
-                        &local_module_segments,
-                    ) {
-                        continue;
-                    }
-                    let identifier = target_source
-                        .resolution_facts
-                        .identifiers
-                        .iter()
-                        .find(|identifier| {
-                            identifier.site == export.declaration
-                                && identifier.role == ResolutionIdentifierRole::Declaration
-                        })
-                        .expect("selected Rust root export names one declaration identifier");
-                    assert!(
-                        identifier.namespace == namespace
-                            || target_source
-                                .resolution_facts
-                                .additional_definition_namespaces
-                                .iter()
-                                .any(|additional| {
-                                    additional.declaration == export.declaration
-                                        && additional.namespace == namespace
-                                }),
-                        "selected Rust root export namespace must be primary or additional: export={export:?}, identifier={identifier:?}"
-                    );
-                    let exported_name =
-                        resolution_name(&target_source.resolution_facts, identifier.name);
-                    if exported_name == requested_name {
-                        exports.insert(RustSelectedExportTarget {
-                            file: target_membership.file.clone(),
-                            root_scope: export.root_scope,
-                            name: exported_name.to_string(),
-                        });
-                    }
-                }
-
-                for route in self.root_routes.iter().filter(|route| {
-                    route.file == target_membership.file
-                        && route.owner_module_segments == target_membership.module_segments
-                        && route.kind == RustSelectedRootRouteKind::NamedReexport
-                        && route.local_name.as_deref() == Some(requested_name.as_str())
-                        && rust_module_visibility_reaches(
-                            &route.visibility,
-                            requester.crate_root == target_membership.crate_root,
-                            &requester.module_segments,
-                            &target_membership.module_segments,
-                        )
-                }) {
-                    let Some(forwarded_name) = route.target_name.as_deref() else {
-                        continue;
-                    };
-                    for (import_site, route_names) in
-                        selected_structured_imports(target_source, route)
-                    {
-                        if !target_source
-                            .resolution_facts
-                            .root_import_demands
-                            .iter()
-                            .any(|demand| {
-                                demand.import_site == import_site
-                                    && demand.namespace == namespace
-                                    && resolution_name(&target_source.resolution_facts, demand.name)
-                                        == requested_name
-                            })
-                        {
-                            continue;
-                        }
-                        let route_name_refs =
-                            route_names.iter().map(String::as_str).collect::<Vec<_>>();
-                        for forwarded_target in selected_import_targets(
-                            target_source,
-                            target_membership,
-                            self.sources,
-                            self.memberships,
-                            self.dependency_edges,
-                            self.root_routes,
-                            &route_name_refs,
-                        ) {
-                            if selected_module_route_is_visible(
-                                self.module_edges,
-                                &forwarded_target.crate_root,
-                                &target_membership.crate_root,
-                                &target_membership.module_segments,
-                                &forwarded_target.module_segments,
-                            ) {
-                                pending.push_back((
-                                    target_membership.clone(),
-                                    forwarded_target,
-                                    forwarded_name.to_string(),
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                for route in self.root_routes.iter().filter(|route| {
-                    route.file == target_membership.file
-                        && route.owner_module_segments == target_membership.module_segments
-                        && route.kind == RustSelectedRootRouteKind::GlobReexport
-                        && rust_module_visibility_reaches(
-                            &route.visibility,
-                            requester.crate_root == target_membership.crate_root,
-                            &requester.module_segments,
-                            &target_membership.module_segments,
-                        )
-                }) {
-                    let Some(route_segments) = route.route_segments.as_deref() else {
-                        continue;
-                    };
-                    let route_name_refs = route_segments
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>();
-                    for forwarded_target in selected_import_targets(
-                        target_source,
-                        target_membership,
-                        self.sources,
-                        self.memberships,
-                        self.dependency_edges,
-                        self.root_routes,
-                        &route_name_refs,
-                    ) {
-                        if selected_module_route_is_visible(
-                            self.module_edges,
-                            &forwarded_target.crate_root,
-                            &target_membership.crate_root,
-                            &target_membership.module_segments,
-                            &forwarded_target.module_segments,
-                        ) {
-                            pending.push_back((
-                                target_membership.clone(),
-                                forwarded_target,
-                                requested_name.clone(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        exports
-    }
-}
-
-fn selected_import_targets(
-    source_mount: &RustSelectedSourceMount,
-    source: &RustSelectedTargetMembership,
-    sources: &BTreeMap<PathBuf, RustSelectedSourceMount>,
-    memberships: &BTreeSet<RustSelectedTargetMembership>,
-    dependency_edges: &BTreeSet<RustSelectedDependencyEdge>,
-    root_routes: &[RustSelectedRootRoute],
-    route: &[&str],
-) -> Vec<RustSelectedImportTarget> {
-    let Some(first) = route.first().copied() else {
-        return Vec::new();
-    };
-    if matches!(first, "crate" | "self" | "super") {
-        return resolve_same_crate_module(&source.module_segments, route)
-            .map(|module_segments| {
-                vec![RustSelectedImportTarget {
-                    crate_root: source.crate_root.clone(),
-                    module_segments,
-                }]
-            })
-            .unwrap_or_default();
-    }
-    let extern_crate_names = root_routes
-        .iter()
-        .filter(|root_route| {
-            root_route.file == source.file
-                && root_route.owner_module_segments == source.module_segments
-                && root_route.kind == RustSelectedRootRouteKind::ExternCrate
-                && root_route.local_name.as_deref() == Some(first)
-        })
-        .filter_map(|root_route| root_route.target_name.as_deref())
-        .collect::<BTreeSet<_>>();
-    let dependency_name = if extern_crate_names.len() == 1 {
-        extern_crate_names.first().copied()
-    } else if extern_crate_names.is_empty() && source.edition.uses_uniform_paths() {
-        Some(first)
-    } else {
-        None
-    };
-    let dependencies = dependency_name
-        .into_iter()
-        .flat_map(|dependency_name| {
-            dependency_edges.iter().filter(move |dependency| {
-                dependency.source_crate_root == source.crate_root
-                    && dependency.exposed_name == dependency_name
-            })
-        })
-        .map(|dependency| RustSelectedImportTarget {
-            crate_root: dependency.target_crate_root.clone(),
-            module_segments: route[1..]
-                .iter()
-                .map(|segment| (*segment).to_string())
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        })
-        .collect::<Vec<_>>();
-    let mut module_segments = if source.edition.uses_uniform_paths() {
-        source.module_segments.to_vec()
-    } else {
-        Vec::new()
-    };
-    module_segments.extend(route.iter().map(|segment| (*segment).to_string()));
-    let binding_mount = if source.edition.uses_uniform_paths() {
-        source_mount
-    } else {
-        let Some(root) = memberships.iter().find(|membership| {
-            membership.crate_root == source.crate_root && membership.module_segments.is_empty()
-        }) else {
-            return Vec::new();
-        };
-        &sources[&root.file]
-    };
-    if rust_root_has_type_binding(&binding_mount.resolution_facts, first) {
-        if memberships.iter().any(|membership| {
-            membership.crate_root == source.crate_root
-                && membership.module_segments.as_ref() == module_segments
-        }) {
-            return vec![RustSelectedImportTarget {
-                crate_root: source.crate_root.clone(),
-                module_segments: module_segments.into_boxed_slice(),
-            }];
-        }
-        return Vec::new();
-    }
-    if source.edition.uses_uniform_paths() || !dependencies.is_empty() {
-        dependencies
-    } else {
-        Vec::new()
-    }
-}
-
-fn rust_root_has_type_binding(facts: &FileResolutionFacts, spelling: &str) -> bool {
-    facts.identifiers.iter().any(|identifier| {
-        identifier.role == ResolutionIdentifierRole::Declaration
-            && identifier.namespace == ResolutionNamespace::Type
-            && facts.sites[identifier.site.index()].scope == ResolutionScopeId::new(0)
-            && resolution_name(facts, identifier.name) == spelling
-    }) || facts.root_import_demands.iter().any(|demand| {
-        demand.namespace == ResolutionNamespace::Type
-            && resolution_name(facts, demand.name) == spelling
-    })
-}
-
-fn resolve_same_crate_module(source_module: &[String], route: &[&str]) -> Option<Box<[String]>> {
-    let mut module_segments = match route.first().copied()? {
-        "crate" => Vec::new(),
-        "self" | "super" => source_module.to_vec(),
-        _ => return None,
-    };
-    let mut position = 0;
-    while route
-        .get(position)
-        .is_some_and(|segment| matches!(*segment, "self" | "super"))
-    {
-        if route[position] == "super" {
-            module_segments.pop()?;
-        }
-        position += 1;
-    }
-    if route[0] == "crate" {
-        position = 1;
-    }
-    module_segments.extend(
-        route[position..]
-            .iter()
-            .map(|segment| (*segment).to_string()),
-    );
-    Some(module_segments.into_boxed_slice())
-}
-
-fn selected_module_route_is_visible(
-    module_edges: &[RustSelectedModuleEdge],
-    target_crate_root: &Path,
-    source_crate_root: &Path,
-    source_module: &[String],
-    target_module: &[String],
-) -> bool {
-    (1..=target_module.len()).all(|length| {
-        module_edges.iter().any(|edge| {
-            edge.crate_root == target_crate_root
-                && edge.module_segments.as_ref() == &target_module[..length]
-                && rust_module_visibility_reaches(
-                    &edge.visibility,
-                    target_crate_root == source_crate_root,
-                    source_module,
-                    &edge.declaring_module_segments,
-                )
-        })
-    })
-}
-
-fn rust_module_visibility_reaches(
-    visibility: &RustVisibility,
-    same_crate: bool,
-    source_module: &[String],
-    declaring_module: &[String],
-) -> bool {
-    rust_declaration_visibility_reaches(visibility, same_crate, source_module, declaring_module)
-}
-
 /// Apply terminal Rust item visibility after module-route visibility has been
 /// checked.  A public module path does not make a private terminal item
 /// public, and restricted item visibility never crosses a crate boundary.
@@ -4104,37 +2027,6 @@ fn resolve_visibility_scope(declaring_module: &[String], path: &[String]) -> Opt
     Some(scope.into_boxed_slice())
 }
 
-fn resolution_name(facts: &FileResolutionFacts, name: ResolutionNameId) -> &str {
-    facts.name(name)
-}
-
-fn selected_resolution_scope_segments(
-    facts: &RustModuleRouteFacts,
-    resolution_scope: ResolutionScopeId,
-) -> Option<Box<[String]>> {
-    facts
-        .scopes
-        .iter()
-        .position(|scope| scope.resolution_scope == Some(resolution_scope))
-        .map(|scope| rust_selected_module_scope_segments(facts, scope))
-}
-
-fn selected_export_attaches_to_membership(
-    file_root_memberships: &BTreeSet<RustSelectedTargetMembership>,
-    target: &RustSelectedTargetMembership,
-    local_module_segments: &[String],
-) -> bool {
-    file_root_memberships.iter().any(|root| {
-        root.crate_root == target.crate_root
-            && root.file == target.file
-            && root.edition == target.edition
-            && target.module_segments.len()
-                == root.module_segments.len() + local_module_segments.len()
-            && target.module_segments.starts_with(&root.module_segments)
-            && &target.module_segments[root.module_segments.len()..] == local_module_segments
-    })
-}
-
 fn unique_mounts<T>(
     mounts: impl IntoIterator<Item = T>,
     path_of: impl Fn(&T) -> &PathBuf,
@@ -4159,21 +2051,6 @@ fn unique_mounts<T>(
     Ok(RustSelectedBuildOutcome::Ready(by_path))
 }
 
-fn same_package_library_root(
-    profile: &RustCallerTargetProfile,
-    package: &RustCargoPackageFact,
-    sources: &BTreeMap<PathBuf, RustSelectedSourceMount>,
-) -> Option<PathBuf> {
-    if !has_same_package_library_dependency(profile.target_kind, package) {
-        return None;
-    }
-    let directory = profile.manifest_path.parent().unwrap_or(Path::new(""));
-    // This source-only builder can mount only available roots. Persisted target
-    // discovery retains the dependency even when its root is unavailable.
-    let root = normalize_selected_path(directory, &package.library_path)?;
-    (root.starts_with(directory) && sources.contains_key(&root)).then_some(root)
-}
-
 fn has_same_package_library_dependency(
     target_kind: RustCallerTargetKind,
     package: &RustCargoPackageFact,
@@ -4186,7 +2063,7 @@ fn has_same_package_library_dependency(
     ) && cargo_library_target_enabled(package)
 }
 
-fn dependency_available(
+pub(crate) fn dependency_available(
     kind: RustCargoDependencyKind,
     target: RustCallerTargetKind,
     test: bool,
@@ -4210,256 +2087,38 @@ fn dependency_available(
     }
 }
 
-fn selected_context_identity(
-    content_identity: &[u8],
-    profile: &RustCallerTargetProfile,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> Result<RustSelectedBuildOutcome<Oid>, String> {
-    if !progress(RustSelectedContextWork::ScopeNode) {
-        return Ok(RustSelectedBuildOutcome::Stopped);
-    }
-    let mut bytes = Vec::new();
-    append_path_identity(&mut bytes, &profile.manifest_path)?;
-    bytes.push(profile.target_kind as u8);
-    append_path_identity(&mut bytes, &profile.target_root)?;
-    append_identity_text(&mut bytes, &profile.target_triple);
-    for atom in &profile.cfg_atoms {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        append_identity_text(&mut bytes, atom);
-    }
-    bytes.push(0xff);
-    for feature in &profile.features {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return Ok(RustSelectedBuildOutcome::Stopped);
-        }
-        append_identity_text(&mut bytes, feature);
-    }
-    bytes.push(u8::from(profile.test));
-    bytes.extend_from_slice(content_identity);
-    Oid::hash_object(ObjectType::Blob, &bytes)
-        .map(RustSelectedBuildOutcome::Ready)
-        .map_err(|error| error.to_string())
-}
-
-fn append_path_identity(bytes: &mut Vec<u8>, path: &Path) -> Result<(), String> {
-    for component in path.components() {
-        let Component::Normal(component) = component else {
-            return Err(format!(
-                "selected identity path is not normalized: {path:?}"
-            ));
-        };
-        let component = component
-            .to_str()
-            .ok_or_else(|| format!("selected identity path is not UTF-8: {path:?}"))?;
-        append_identity_text(bytes, component);
-    }
-    bytes.push(0xfe);
-    Ok(())
-}
-
-fn append_identity_text(bytes: &mut Vec<u8>, value: &str) {
-    let length = u64::try_from(value.len()).expect("selected identity text length fits u64");
-    bytes.extend_from_slice(&length.to_le_bytes());
-    bytes.extend_from_slice(value.as_bytes());
-}
-
-fn resolved_module_routes_from_prepared<'a>(
-    file: &Path,
-    route_facts: &'a RustModuleRouteFacts,
-    prepared: &'a RustSelectedPreparedSource,
-    profile: &RustCallerTargetProfile,
-    gaps: &mut BTreeSet<RustSelectedContextGap>,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> RustSelectedBuildOutcome<
-    Vec<(
-        usize,
-        &'a brokk_bifrost_core::analyzer::rust_facts::RustModuleRouteFact,
-    )>,
-> {
-    let mut routes = Vec::new();
-    for (route_index, prepared_route) in prepared.routes.iter().enumerate() {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return RustSelectedBuildOutcome::Stopped;
-        }
-        let route = &route_facts.routes[route_index];
-        assert_eq!(
-            route.declaration_start, prepared_route.declaration_start,
-            "prepared Rust module route changed"
-        );
-        assert_eq!(
-            route.declaration_end, prepared_route.declaration_end,
-            "prepared Rust module route changed"
-        );
-        if !route.gates.is_empty() {
-            gaps.insert(RustSelectedContextGap::UnsupportedMacroGeneratedModule {
-                file: file.to_path_buf(),
-                start_byte: route.declaration_start,
-            });
-            continue;
-        }
-        let (own, inherited) = prepared_route
-            .activation
-            .split_first()
-            .expect("prepared Rust route has an own activation condition");
-        match profile.activation(&own.condition) {
-            RustSelectedActivation::Inactive => continue,
-            RustSelectedActivation::Unknown => {
-                gaps.insert(RustSelectedContextGap::UnknownActivation {
-                    file: file.to_path_buf(),
-                    start_byte: own
-                        .gap_start
-                        .expect("a Rust route activation has its declaration start"),
-                });
-            }
-            RustSelectedActivation::Active => {}
-        }
-        let RustSelectedBuildOutcome::Ready(inherited_activation) =
-            selected_prepared_scope_activation_with_progress(
-                inherited, profile, file, gaps, progress,
-            )
-        else {
-            return RustSelectedBuildOutcome::Stopped;
-        };
-        if inherited_activation != RustSelectedActivation::Inactive {
-            routes.push((route_index, route));
-        }
-    }
-    RustSelectedBuildOutcome::Ready(routes)
-}
-
-fn selected_inline_scope_at_byte_with_progress(
-    route_facts: &RustModuleRouteFacts,
-    byte: usize,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> RustSelectedBuildOutcome<usize> {
-    let mut selected = 0;
-    for (index, scope) in route_facts.scopes.iter().enumerate() {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return RustSelectedBuildOutcome::Stopped;
-        }
-        if scope.body_start <= byte
-            && byte < scope.body_end
-            && route_facts.scopes[selected].body_start <= scope.body_start
-        {
-            selected = index;
-        }
-    }
-    RustSelectedBuildOutcome::Ready(selected)
-}
-
-fn combine_selected_activation(
-    left: RustSelectedActivation,
-    right: RustSelectedActivation,
-) -> RustSelectedActivation {
-    match (left, right) {
-        (RustSelectedActivation::Inactive, _) | (_, RustSelectedActivation::Inactive) => {
-            RustSelectedActivation::Inactive
-        }
-        (RustSelectedActivation::Unknown, _) | (_, RustSelectedActivation::Unknown) => {
-            RustSelectedActivation::Unknown
-        }
-        (RustSelectedActivation::Active, RustSelectedActivation::Active) => {
-            RustSelectedActivation::Active
-        }
-    }
-}
-
-fn module_candidates(
-    file: &Path,
-    facts: &RustModuleRouteFacts,
-    is_crate_root: bool,
-    route: &brokk_bifrost_core::analyzer::rust_facts::RustModuleRouteFact,
-    progress: &mut impl FnMut(RustSelectedContextWork) -> bool,
-) -> RustSelectedBuildOutcome<Vec<PathBuf>> {
-    let parent = file.parent().unwrap_or(Path::new(""));
-    let stem = file
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or_default();
-    let base = if is_crate_root || stem == "mod" {
-        parent.to_path_buf()
-    } else {
-        parent.join(stem)
-    };
-    #[derive(Clone)]
-    struct ScopeDirectories {
-        module: Option<PathBuf>,
-        attribute: Option<PathBuf>,
-    }
-    let mut scopes = Vec::with_capacity(facts.scopes.len());
-    for scope in &facts.scopes {
-        if !progress(RustSelectedContextWork::ScopeNode) {
-            return RustSelectedBuildOutcome::Stopped;
-        }
-        let directories = match scope.parent {
-            None => ScopeDirectories {
-                module: Some(base.clone()),
-                attribute: Some(parent.to_path_buf()),
-            },
-            Some(parent_index) => {
-                assert!(
-                    parent_index < scopes.len(),
-                    "Rust module scopes are pre-order"
-                );
-                let enclosing: &ScopeDirectories = &scopes[parent_index];
-                let directory = match scope.path_attribute.as_deref() {
-                    Some(attribute) => enclosing
-                        .attribute
-                        .as_deref()
-                        .and_then(|base| normalize_selected_path(base, Path::new(attribute))),
-                    None => enclosing
-                        .module
-                        .as_ref()
-                        .map(|base| base.join(&scope.module_name)),
-                };
-                ScopeDirectories {
-                    module: directory.clone(),
-                    attribute: directory,
-                }
-            }
-        };
-        scopes.push(directories);
-    }
-    assert!(route.scope < scopes.len(), "Rust module route has no scope");
-    let scope = &scopes[route.scope];
-    if let Some(attribute) = route.path_attribute.as_deref() {
-        return RustSelectedBuildOutcome::Ready(
-            scope
-                .attribute
-                .as_deref()
-                .and_then(|base| normalize_selected_path(base, Path::new(attribute)))
-                .into_iter()
-                .collect(),
-        );
-    }
-    let Some(scoped_base) = scope.module.as_ref() else {
-        return RustSelectedBuildOutcome::Ready(Vec::new());
-    };
-    RustSelectedBuildOutcome::Ready(
-        [
-            scoped_base.join(&route.module_name).with_extension("rs"),
-            scoped_base.join(&route.module_name).join("mod.rs"),
-        ]
-        .into_iter()
-        .filter_map(|path| normalize_selected_path(Path::new(""), &path))
-        .collect(),
-    )
-}
-
 pub fn normalize_selected_path(base: &Path, path: &Path) -> Option<PathBuf> {
     brokk_bifrost_core::path_utils::normalize_relative_path_from(base, path)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
-
     use brokk_bifrost_test_macros::hardwon;
 
     use super::*;
     use crate::resolution_spike_fixture::M6A_RUST_WORKSPACE_FILES;
+
+    // Contract coverage for existing validation, not a discovered defect.
+    #[test]
+    fn selected_identity_rejects_non_normalized_path() {
+        let path = Path::new("../source.rs");
+        assert_eq!(
+            validate_selected_identity_path(path).unwrap_err(),
+            format!("selected identity path is not normalized: {path:?}")
+        );
+    }
+
+    // Contract coverage for existing validation, not a discovered defect.
+    #[cfg(unix)]
+    #[test]
+    fn selected_identity_rejects_non_utf8_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"source\xff.rs"));
+        assert_eq!(
+            validate_selected_identity_path(path).unwrap_err(),
+            format!("selected identity path is not UTF-8: {path:?}")
+        );
+    }
 
     fn rust_files_below(root: &Path, relative: &Path, files: &mut Vec<PathBuf>) {
         let mut pending = vec![root.join(relative)];
@@ -4509,7 +2168,7 @@ mod tests {
         );
         RustSelectedSourceMount {
             relative_path,
-            content_oid: Oid::hash_object(ObjectType::Blob, source.as_bytes())
+            content_oid: Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
                 .expect("hash selected source"),
             facts: parsed.rust_usage_facts,
             resolution_facts: parsed.resolution_facts,
@@ -4681,58 +2340,6 @@ mod tests {
     }
 
     #[test]
-    fn grammar_module_path_attribute_directories() {
-        let root = std::env::current_dir().unwrap();
-        let file = Path::new("src").join("outer.rs");
-        for (source, attribute, directory) in [
-            (
-                "#[path = \"alt\"] pub mod inline { pub mod child; }",
-                Some("alt"),
-                Path::new("src").join("alt"),
-            ),
-            (
-                "pub mod inline { pub mod child; }",
-                None,
-                Path::new("src").join("outer").join("inline"),
-            ),
-        ] {
-            let tree = crate::lexical_scope::parse_rust_tree_with(
-                &crate::lexical_scope::RustLexicalCaches::new(
-                    &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
-                ),
-                source,
-            )
-            .unwrap();
-            assert!(!tree.root_node().has_error());
-            let mount = source_mount_from_tree(&root, file.clone(), source, &tree);
-            let facts = &mount.facts.module_routes;
-            let inline = facts
-                .scopes
-                .iter()
-                .find(|scope| scope.module_name == "inline")
-                .unwrap();
-            assert_eq!(inline.path_attribute.as_deref(), attribute);
-            let route = facts
-                .routes
-                .iter()
-                .find(|route| route.module_name == "child")
-                .unwrap();
-            let RustSelectedBuildOutcome::Ready(paths) =
-                module_candidates(&file, facts, false, route, &mut |_| true)
-            else {
-                panic!("uncancelled path selection completes");
-            };
-            assert_eq!(
-                paths.into_iter().collect::<std::collections::BTreeSet<_>>(),
-                std::collections::BTreeSet::from([
-                    directory.join("child.rs"),
-                    directory.join("child").join("mod.rs")
-                ])
-            );
-        }
-    }
-
-    #[test]
     #[hardwon("#2767: declaration visibility must use the exact declaring module and crate")]
     fn declaration_visibility_uses_exact_declaring_module_and_crate() {
         let declaring = ["outer".to_string(), "inner".to_string()];
@@ -4790,31 +2397,31 @@ mod tests {
             &foreign,
             &declaring,
         ));
-        assert!(rust_module_visibility_reaches(
+        assert!(rust_declaration_visibility_reaches(
             &RustVisibility::SelfModule,
             true,
             &descendant,
             &declaring,
         ));
-        assert!(!rust_module_visibility_reaches(
+        assert!(!rust_declaration_visibility_reaches(
             &RustVisibility::Private,
             true,
             &sibling,
             &declaring,
         ));
-        assert!(rust_module_visibility_reaches(
+        assert!(rust_declaration_visibility_reaches(
             &RustVisibility::SuperModule,
             true,
             &sibling,
             &declaring,
         ));
-        assert!(rust_module_visibility_reaches(
+        assert!(rust_declaration_visibility_reaches(
             &RustVisibility::InPath(vec!["crate".into(), "outer".into()]),
             true,
             &descendant,
             &declaring,
         ));
-        assert!(!rust_module_visibility_reaches(
+        assert!(!rust_declaration_visibility_reaches(
             &RustVisibility::Crate,
             false,
             &foreign,
@@ -4858,53 +2465,6 @@ mod tests {
         (sources, manifests)
     }
 
-    fn profile(left: bool, test: bool) -> RustCallerTargetProfile {
-        RustCallerTargetProfile {
-            manifest_path: PathBuf::from("app/Cargo.toml"),
-            target_kind: RustCallerTargetKind::Binary,
-            target_root: PathBuf::from("src/main.rs"),
-            target_triple: "x86_64-unknown-linux-gnu".to_string(),
-            cfg_atoms: BTreeSet::from(["target_os = \"linux\"".to_string()]),
-            features: left.then(|| "left".to_string()).into_iter().collect(),
-            test,
-        }
-    }
-
-    fn same_crate_inputs() -> (Vec<RustSelectedSourceMount>, Vec<RustSelectedManifestMount>) {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "Cargo.toml",
-                "[workspace]\nmembers = [\"app\"]\n[workspace.package]\nedition = \"2024\"\n",
-            ),
-            (
-                "app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
-            ),
-            ("app/src/lib.rs", "pub(crate) mod parent;\nmod outsider;\n"),
-            ("app/src/parent.rs", "pub(super) mod child;\n"),
-            (
-                "app/src/parent/child.rs",
-                "pub struct Item { pub value: () }\n",
-            ),
-            (
-                "app/src/outsider.rs",
-                concat!(
-                    "pub(self) mod own;\n",
-                    "use crate::parent::child::Item as CrateItem;\n",
-                    "use super::parent::child::Item as SuperItem;\n",
-                    "use self::own::Own as SelfItem;\n",
-                    "pub(self) use self::own::Own as SelfPublicItem;\n",
-                    "use own::Own as RelativeItem;\n",
-                ),
-            ),
-            (
-                "app/src/outsider/own.rs",
-                "pub struct Own { pub value: () }\n",
-            ),
-        ];
-        inputs_from_files(FILES)
-    }
-
     fn topology_sources(
         sources: Vec<RustSelectedSourceMount>,
     ) -> Vec<RustSelectedTopologySourceMount> {
@@ -4934,7 +2494,12 @@ mod tests {
     #[hardwon("754457cd8054: detached cfg predicates must match compiled host values")]
     fn detached_cfg_target_values_follow_the_compiled_host() {
         use brokk_bifrost_core::analyzer::rust_facts::RustCfgInstruction;
-        let profile = detached_profile_for_source(None, Path::new("scratch.rs")).unwrap();
+        let profile = default_workspace_profile(
+            Path::new(""),
+            RustCallerTargetKind::Detached,
+            PathBuf::from("scratch.rs"),
+            true,
+        );
         for (key, value) in [
             ("target_os", std::env::consts::OS),
             ("target_arch", std::env::consts::ARCH),
@@ -5119,174 +2684,6 @@ mod tests {
     }
 
     #[test]
-    fn module_route_cycles_close_with_a_structured_gap() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"cycle\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "#[path = \"a.rs\"] pub mod a;\n"),
-            ("src/a.rs", "#[path = \"b.rs\"] pub mod b;\n"),
-            ("src/b.rs", "#[path = \"a.rs\"] pub mod a_again;\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let context = build_rust_selected_context(sources, manifests, profile)
-            .expect("close a cyclic path-routed module graph");
-
-        assert_eq!(
-            context.reachable_files,
-            BTreeSet::from([
-                PathBuf::from("src/a.rs"),
-                PathBuf::from("src/b.rs"),
-                PathBuf::from("src/lib.rs"),
-            ])
-        );
-        assert!(context.gaps.iter().any(|gap| {
-            matches!(
-                gap,
-                RustSelectedContextGap::CyclicModuleRoute {
-                    file,
-                    start_byte: _
-                } if file == Path::new("src/b.rs")
-            )
-        }));
-        assert_eq!(context.target_memberships.len(), 3);
-    }
-
-    #[test]
-    fn include_cycles_close_with_a_structured_gap() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"include-cycle\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "include!(\"shared.rs\");\n"),
-            ("src/shared.rs", "include!(\"lib.rs\");\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let context = build_rust_selected_context(sources, manifests, profile)
-            .expect("close a cyclic include graph");
-
-        assert_eq!(
-            context.reachable_files,
-            BTreeSet::from([PathBuf::from("src/lib.rs"), PathBuf::from("src/shared.rs")])
-        );
-        assert_eq!(context.include_splices.len(), 1);
-        assert!(context.gaps.iter().any(|gap| {
-            matches!(
-                gap,
-                RustSelectedContextGap::CyclicInclude {
-                    file,
-                    include_start: _
-                } if file == Path::new("src/shared.rs")
-            )
-        }));
-    }
-
-    #[test]
-    fn shared_include_fan_in_replays_nested_includes_per_host_module() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"include-fan-in\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
-            ("src/a.rs", "include!(\"shared.rs\");\n"),
-            ("src/b.rs", "include!(\"shared.rs\");\n"),
-            ("src/shared.rs", "include!(\"leaf.rs\");\n"),
-            ("src/leaf.rs", "pub fn leaf() {}\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let context = build_rust_selected_context(sources, manifests, profile)
-            .expect("replay a shared nested include for each host module");
-
-        assert!(
-            context.gaps.is_empty(),
-            "unexpected gaps: {:?}",
-            context.gaps
-        );
-        assert_eq!(context.reachable_files.len(), 5);
-        assert_eq!(context.target_memberships.len(), 7);
-        assert_eq!(context.include_splices.len(), 4);
-        assert_eq!(
-            context
-                .include_splices
-                .iter()
-                .map(|splice| (splice.host_file.as_path(), splice.included_file.as_path()))
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from([
-                (Path::new("src/a.rs"), Path::new("src/shared.rs")),
-                (Path::new("src/b.rs"), Path::new("src/shared.rs")),
-                (Path::new("src/shared.rs"), Path::new("src/leaf.rs")),
-            ])
-        );
-        assert_eq!(
-            context
-                .include_splices
-                .iter()
-                .filter(|splice| splice.included_file == Path::new("src/leaf.rs"))
-                .count(),
-            2
-        );
-    }
-
-    #[test]
-    #[hardwon(
-        "bcc6609e373a: An include nested in an inline module inherits that module's selected membership and scope."
-    )]
-    fn include_inside_inline_module_inherits_the_inline_membership() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"inline-include\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            (
-                "src/lib.rs",
-                "pub mod outer { include!(\"shared.rs\"); }\n#[cfg(not(test))] mod inactive { include!(\"disabled.rs\"); }\n",
-            ),
-            ("src/shared.rs", "include!(\"leaf.rs\");\n"),
-            ("src/leaf.rs", "pub fn included_target() {}\n"),
-            ("src/disabled.rs", "pub fn disabled_target() {}\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let context = build_rust_selected_context(sources, manifests, profile)
-            .expect("build an inline include route");
-
-        assert!(context.reachable_files.contains(Path::new("src/shared.rs")));
-        assert!(
-            !context
-                .reachable_files
-                .contains(Path::new("src/disabled.rs"))
-        );
-        assert!(context.target_memberships.iter().any(|membership| {
-            membership.file == Path::new("src/shared.rs")
-                && membership.module_segments.as_ref() == ["outer"]
-        }));
-        assert!(context.target_memberships.iter().any(|membership| {
-            membership.file == Path::new("src/leaf.rs")
-                && membership.module_segments.as_ref() == ["outer"]
-        }));
-        assert!(context.include_splices.iter().any(|splice| {
-            splice.host_file == Path::new("src/lib.rs")
-                && splice.included_file == Path::new("src/shared.rs")
-                && splice.host_module == "outer"
-        }));
-        assert!(context.include_splices.iter().any(|splice| {
-            splice.host_file == Path::new("src/shared.rs")
-                && splice.included_file == Path::new("src/leaf.rs")
-                && splice.host_module == "outer"
-        }));
-    }
-
-    #[test]
     fn selected_workspace_profile_progress_stops_atomically_and_retries_exactly() {
         const FILES: &[(&str, &str)] = &[
             (
@@ -5339,530 +2736,14 @@ mod tests {
     }
 
     #[test]
-    fn topology_build_progress_stops_atomically_and_retries_exactly() {
-        let (sources, manifests) = same_crate_inputs();
-        let topology_sources = topology_sources(sources);
-        let mut work = 0_usize;
-        let RustSelectedBuildOutcome::Ready(expected) =
-            build_rust_selected_topology_context_with_progress(
-                topology_sources.clone(),
-                manifests.clone(),
-                same_crate_profile(),
-                &mut |_| {
-                    work += 1;
-                    true
-                },
-            )
-            .expect("build a measured selected Rust topology")
-        else {
-            panic!("an always-live measured topology build must complete")
-        };
-        assert!(work > 1);
-
-        let mut remaining = work - 1;
-        let stopped = build_rust_selected_topology_context_with_progress(
-            topology_sources.clone(),
-            manifests.clone(),
-            same_crate_profile(),
-            &mut |_| {
-                if remaining == 0 {
-                    false
-                } else {
-                    remaining -= 1;
-                    true
-                }
-            },
-        )
-        .expect("stop one unit before selected Rust topology completion");
-        assert_eq!(stopped, RustSelectedBuildOutcome::Stopped);
-
-        let retried =
-            build_rust_selected_topology_context(topology_sources, manifests, same_crate_profile())
-                .expect("retry the selected Rust topology from fresh inputs");
-        assert_eq!(retried, expected);
-    }
-
-    #[test]
-    fn caller_profile_identity_is_stable_across_a_b_a_and_gates_tests() {
-        let (sources, manifests) = fixture_inputs();
-        let left =
-            build_rust_selected_context(sources.clone(), manifests.clone(), profile(true, false))
-                .expect("build left profile");
-        let right_test =
-            build_rust_selected_context(sources.clone(), manifests.clone(), profile(false, true))
-                .expect("build right test profile");
-        let left_again = build_rust_selected_context(sources, manifests, profile(true, false))
-            .expect("rebuild left profile");
-
-        assert_eq!(left.identity, left_again.identity);
-        assert_eq!(left, left_again);
-        assert_ne!(left.identity, right_test.identity);
-        assert!(
-            right_test
-                .reachable_files
-                .contains(Path::new("app/src/tests.rs"))
-        );
-        let unknown_right = right_test
-            .module_activations
-            .iter()
-            .filter(|module| {
-                module.file == Path::new("app/src/main.rs")
-                    && module.module_name == "selected"
-                    && module.activation == RustSelectedActivation::Unknown
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(unknown_right.len(), 2);
-        for module in unknown_right {
-            assert!(
-                right_test
-                    .gaps
-                    .contains(&RustSelectedContextGap::UnknownActivation {
-                        file: module.file.clone(),
-                        start_byte: module.start_byte,
-                    },)
-            );
-        }
-    }
-
-    #[test]
-    fn prepared_topology_matches_owning_profiles_and_input_permutations() {
-        let (sources, manifests) = fixture_inputs();
-        let topology_sources = topology_sources(sources);
-        let prepared =
-            prepare_rust_selected_topology_input(topology_sources.clone(), manifests.clone())
-                .expect("prepare selected Rust topology input");
-        let permuted = prepare_rust_selected_topology_input(
-            topology_sources.iter().cloned().rev(),
-            manifests.iter().cloned().rev(),
-        )
-        .expect("prepare permuted selected Rust topology input");
-
-        for profile in [profile(true, false), profile(false, true)] {
-            let owning = build_rust_selected_topology_context(
-                topology_sources.clone(),
-                manifests.clone(),
-                profile.clone(),
-            )
-            .expect("build owning selected Rust topology");
-            let expected =
-                build_rust_selected_topology_context_from_prepared(&prepared, profile.clone())
-                    .expect("build prepared selected Rust topology");
-            let permuted_context =
-                build_rust_selected_topology_context_from_prepared(&permuted, profile)
-                    .expect("build permuted prepared selected Rust topology");
-            assert_eq!(owning, expected);
-            assert_eq!(expected, permuted_context);
-        }
-    }
-
-    #[test]
-    fn unknown_cfg_is_incomplete_instead_of_inactive() {
-        let (mut sources, manifests) = fixture_inputs();
-        let main = sources
-            .iter_mut()
-            .find(|mount| mount.relative_path == Path::new("app/src/main.rs"))
-            .expect("app main mount");
-        let selected = main
-            .facts
-            .modules
-            .iter_mut()
-            .find(|module| module.module_name == "selected")
-            .expect("selected module");
-        selected.cfg_condition = RustCfgCondition::Unknown;
-        let selected_start = selected.start_byte;
-
-        let context = build_rust_selected_context(sources, manifests, profile(true, false))
-            .expect("build incomplete selected context");
-        assert!(
-            context
-                .gaps
-                .contains(&RustSelectedContextGap::UnknownActivation {
-                    file: PathBuf::from("app/src/main.rs"),
-                    start_byte: selected_start,
-                })
-        );
-    }
-
-    #[test]
-    #[hardwon(
-        "7bef2103a255: Parsed feature-gated source remains possible membership while only its uncertain module route is marked incomplete."
-    )]
-    fn feature_gated_module_is_owned_with_a_route_local_activation_gap() {
-        let (sources, manifests) = inputs_from_files(&[
-            (
-                "Cargo.toml",
-                concat!(
-                    "[package]\n",
-                    "name = \"app\"\n",
-                    "version = \"0.1.0\"\n",
-                    "edition = \"2024\"\n",
-                    "\n",
-                    "[features]\n",
-                    "gated = []\n",
-                ),
-            ),
-            (
-                "src/lib.rs",
-                "#[cfg(feature = \"gated\")]\nmod gated;\nmod always;\n",
-            ),
-            ("src/gated.rs", "pub fn gated() {}\n"),
-            ("src/always.rs", "pub fn always() {}\n"),
-        ]);
-        let gated_start = sources
-            .iter()
-            .find(|source| source.relative_path == Path::new("src/lib.rs"))
-            .expect("library source facts")
-            .facts
-            .module_routes
-            .routes
-            .iter()
-            .find(|route| route.module_name == "gated")
-            .expect("feature-gated module route")
-            .declaration_start;
-        let inventory =
-            rust_selected_workspace_profiles(&topology_sources(sources.clone()), &manifests)
-                .expect("feature declarations do not make target enumeration incomplete");
-        assert!(inventory.target_inventory_complete);
-        let profile = inventory
-            .profiles
-            .iter()
-            .find(|profile| profile.target_kind == RustCallerTargetKind::Library && !profile.test)
-            .expect("normal library profile");
-        let context = build_rust_selected_context(sources, manifests, profile.clone())
-            .expect("build a feature-uncertain target context");
-
-        assert_eq!(
-            context.gaps,
-            BTreeSet::from([RustSelectedContextGap::UnknownActivation {
-                file: PathBuf::from("src/lib.rs"),
-                start_byte: gated_start,
-            }]),
-        );
-        for target in [Path::new("src/gated.rs"), Path::new("src/always.rs")] {
-            assert!(
-                context
-                    .target_memberships
-                    .iter()
-                    .any(|membership| membership.file == target),
-                "possible module route must retain ownership for {target:?}",
-            );
-            assert!(
-                context
-                    .module_edges
-                    .iter()
-                    .any(|edge| edge.target_file == target),
-                "possible module route must retain its structured edge for {target:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn selected_inventory_not_live_existence_decides_module_and_include_reachability() {
-        let (mut sources, manifests) = fixture_inputs();
-        sources.retain(|mount| {
-            mount.relative_path != Path::new("engine/src/model.rs")
-                && mount.relative_path != Path::new("app/src/included.rs")
-        });
-
-        let context = build_rust_selected_context(sources, manifests, profile(true, false))
-            .expect("build inventory-limited context");
-        assert!(
-            !context
-                .reachable_files
-                .contains(Path::new("engine/src/model.rs"))
-        );
-        assert!(
-            !context
-                .reachable_files
-                .contains(Path::new("app/src/included.rs"))
-        );
-        assert!(
-            context
-                .module_edges
-                .iter()
-                .all(|edge| { edge.target_file != Path::new("engine/src/model.rs") })
-        );
-        assert!(context.include_splices.is_empty());
-        assert!(context.gaps.iter().any(|gap| matches!(
-            gap,
-            RustSelectedContextGap::UnsupportedMacroGeneratedModule { file, .. }
-                if file == Path::new("app/src/main.rs")
-        )));
-    }
-
-    #[test]
-    fn dependency_module_bridge_requires_every_crossed_module_to_be_public() {
-        let (mut sources, manifests) = fixture_inputs();
-        let engine = sources
-            .iter_mut()
-            .find(|mount| mount.relative_path == Path::new("engine/src/lib.rs"))
-            .expect("engine root mount");
-        let model = engine
-            .facts
-            .module_routes
-            .routes
-            .iter_mut()
-            .find(|route| route.module_name == "model")
-            .expect("engine model route");
-        model.visibility = RustVisibility::Private;
-
-        let context = build_rust_selected_context(sources, manifests, profile(true, false))
-            .expect("build selected context with private dependency module");
-        assert!(
-            context
-                .root_bridges
-                .iter()
-                .all(|bridge| bridge.source_name != "DirectWidget")
-        );
-        assert!(context.root_bridges.iter().any(|bridge| {
-            bridge.source_name == "direct_value"
-                && bridge.target_file == Path::new("engine/src/lib.rs")
-        }));
-        assert!(context.root_bridges.iter().any(|bridge| {
-            bridge.source_name == "WidgetAlias"
-                && bridge.target_file == Path::new("engine/src/model.rs")
-                && bridge.namespace == ResolutionNamespace::Type
-        }));
-    }
-
-    #[test]
-    fn named_reexport_cycles_fail_closed() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "app/Cargo.toml",
-                concat!(
-                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-                    "[dependencies]\nengine = { path = \"../engine\" }\n",
-                ),
-            ),
-            (
-                "engine/Cargo.toml",
-                "[package]\nname = \"engine\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("app/src/main.rs", "use engine::PublicItem as Item;\n"),
-            (
-                "engine/src/lib.rs",
-                "mod left;\nmod right;\npub use left::Item as PublicItem;\n",
-            ),
-            ("engine/src/left.rs", "pub use crate::right::Item;\n"),
-            ("engine/src/right.rs", "pub use crate::left::Item;\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let context = build_rust_selected_context(sources, manifests, profile(false, false))
-            .expect("build cyclic named-reexport context");
-        assert!(context.root_bridges.is_empty());
-    }
-
-    #[test]
-    fn rust_2015_dependency_needs_an_explicit_extern_crate_route() {
-        let (sources, mut manifests) = fixture_inputs();
-        manifests
-            .iter_mut()
-            .find(|mount| mount.relative_path == Path::new("app/Cargo.toml"))
-            .and_then(|mount| mount.facts.package.as_mut())
-            .expect("app package facts")
-            .edition = RustCargoPackageEdition::Explicit(RustCargoEdition::Rust2015);
-
-        let context = build_rust_selected_context(sources, manifests, profile(true, false))
-            .expect("build Rust 2015 dependency context");
-        assert!(context.root_bridges.is_empty());
-    }
-
-    #[test]
-    fn rust_2015_unprefixed_use_starts_at_the_selected_crate_root() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-            ),
-            ("app/src/lib.rs", "mod root_item;\nmod consumer;\n"),
-            (
-                "app/src/root_item.rs",
-                "pub struct Item { pub value: () }\n",
-            ),
-            ("app/src/consumer.rs", "use root_item::Item as RootItem;\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let context = build_rust_selected_context(sources, manifests, same_crate_profile())
-            .expect("build Rust 2015 selected context");
-        let bridges = context
-            .root_bridges
-            .iter()
-            .filter(|bridge| bridge.source_name == "RootItem")
-            .collect::<Vec<_>>();
-        assert_eq!(bridges.len(), 1);
-        assert!(bridges.iter().all(|bridge| {
-            bridge.source_file == Path::new("app/src/consumer.rs")
-                && bridge.target_file == Path::new("app/src/root_item.rs")
-                && bridge.route.as_ref() == ["root_item"]
-                && bridge.namespace == ResolutionNamespace::Type
-        }));
-    }
-
-    #[test]
-    fn modern_local_module_shadows_a_same_named_dependency() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "app/Cargo.toml",
-                concat!(
-                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-                    "edition = \"2024\"\n",
-                    "[dependencies]\nengine = { path = \"../engine\" }\n",
-                ),
-            ),
-            (
-                "engine/Cargo.toml",
-                "[package]\nname = \"engine\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            (
-                "app/src/lib.rs",
-                "mod engine;\nuse engine::Item as SelectedItem;\n",
-            ),
-            ("app/src/engine.rs", "pub struct Item { pub value: () }\n"),
-            ("engine/src/lib.rs", "pub struct Item { pub value: () }\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let context = build_rust_selected_context(sources, manifests, same_crate_profile())
-            .expect("build local-shadow selected context");
-        let bridges = context
-            .root_bridges
-            .iter()
-            .filter(|bridge| bridge.source_name == "SelectedItem")
-            .collect::<Vec<_>>();
-        assert_eq!(bridges.len(), 1);
-        assert!(bridges.iter().all(|bridge| {
-            bridge.target_file == Path::new("app/src/engine.rs")
-                && bridge.namespace == ResolutionNamespace::Type
-        }));
-    }
-
-    #[test]
-    fn modern_absolute_route_bypasses_a_same_named_local_module() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "app/Cargo.toml",
-                concat!(
-                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-                    "edition = \"2024\"\n",
-                    "[dependencies]\nengine = { path = \"../engine\" }\n",
-                ),
-            ),
-            (
-                "engine/Cargo.toml",
-                "[package]\nname = \"engine\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            (
-                "app/src/lib.rs",
-                "mod engine;\nuse ::engine::Item as ExternalItem;\n",
-            ),
-            ("app/src/engine.rs", "pub struct Item;\n"),
-            ("engine/src/lib.rs", "pub struct Item;\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let context = build_rust_selected_topology_context(
-            topology_sources(sources),
-            manifests,
-            same_crate_profile(),
-        )
-        .expect("build modern absolute selected context");
-        assert!(context.root_routes.iter().any(|route| {
-            route.route == "engine"
-                && route.anchor == ResolutionRootImportAnchor::Absolute
-                && route.local_name.as_deref() == Some("ExternalItem")
-        }));
-        assert!(
-            context.target_memberships.iter().any(|membership| {
-                membership.crate_root == Path::new("app/src/lib.rs")
-                    && membership.file == Path::new("app/src/lib.rs")
-                    && membership.module_segments.is_empty()
-            }),
-            "the consumer crate root remains in the selected topology"
-        );
-    }
-
-    #[test]
-    fn canonical_import_segments_survive_prior_local_and_later_alias_or_glob() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            (
-                "app/src/lib.rs",
-                "mod local;\nmod later;\nfn local_scope() { use crate::local::Only; }\nuse crate::later::{Target as Alias, *};\n",
-            ),
-            ("app/src/local.rs", "pub struct Only;\n"),
-            ("app/src/later.rs", "pub struct Target;\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let targets = &sources[0].facts.import_targets;
-        let local_index = targets
-            .iter()
-            .position(|target| target.imported_name.as_deref() == Some("Only"))
-            .expect("local import fact");
-        let alias_index = targets
-            .iter()
-            .position(|target| target.bound_name.as_deref() == Some("Alias"))
-            .expect("aliased import fact");
-        let glob_index = targets
-            .iter()
-            .position(|target| target.is_glob)
-            .expect("glob import fact");
-        assert!(local_index < alias_index);
-        assert!(local_index < glob_index);
-
-        let mut progress = |_| true;
-        assert_eq!(
-            selected_import_route_segments_with_progress(&targets[alias_index], &mut progress),
-            RustSelectedBuildOutcome::Ready((
-                vec!["crate".to_string(), "later".to_string()].into_boxed_slice(),
-                ResolutionRootImportAnchor::Lexical,
-            ))
-        );
-        assert_eq!(
-            selected_import_route_segments_with_progress(&targets[glob_index], &mut progress),
-            RustSelectedBuildOutcome::Ready((
-                vec!["crate".to_string(), "later".to_string()].into_boxed_slice(),
-                ResolutionRootImportAnchor::Lexical,
-            ))
-        );
-
-        let context = build_rust_selected_context(sources, manifests, same_crate_profile())
-            .expect("build selected context from canonical import facts");
-        assert!(context.root_routes.iter().any(|route| {
-            route.local_name.as_deref() == Some("Alias") && route.route == "crate::later"
-        }));
-        assert!(context.root_routes.iter().any(|route| {
-            route.kind == RustSelectedRootRouteKind::GlobUse && route.route == "crate::later"
-        }));
-    }
-
-    #[test]
-    fn workspace_inherited_edition_accepts_nonvirtual_workspace_root() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "Cargo.toml",
-                "[workspace]\nmembers = []\n\n[workspace.package]\nedition = \"2024\"\n\n[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
-            ),
-            ("src/lib.rs", "pub fn root() {}\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        profile.target_root = PathBuf::from("src/lib.rs");
-        let context = build_rust_selected_context(sources, manifests, profile)
-            .expect("resolve an edition inherited by a nonvirtual workspace root");
-
-        assert!(context.target_memberships.iter().any(|membership| {
-            membership.crate_root == Path::new("src/lib.rs")
-                && membership.edition == RustCargoEdition::Rust2024
-        }));
-    }
-
-    #[test]
     #[hardwon("#5172: undecidable operands overrode decisive cfg conjunctions and disjunctions")]
     fn detached_cfg_defaults_prove_refute_and_preserve_unknown_atoms() {
-        let profile = detached_profile_for_source(None, Path::new("scratch.rs")).unwrap();
+        let profile = default_workspace_profile(
+            Path::new(""),
+            RustCallerTargetKind::Detached,
+            PathBuf::from("scratch.rs"),
+            true,
+        );
         for (predicate, expected) in [
             ("test", RustSelectedActivation::Active),
             ("not(test)", RustSelectedActivation::Inactive),
@@ -5921,94 +2802,6 @@ mod tests {
                 "unconfigured condition {condition:?}",
             );
         }
-    }
-
-    #[test]
-    fn library_caller_profile_is_derived_only_for_an_unconditional_nearest_package() {
-        let (sources, manifests) = same_crate_inputs();
-        let mut topology_sources = topology_sources(sources);
-        let outcome = build_rust_selected_library_context_for_caller(
-            &topology_sources,
-            &manifests,
-            Path::new("app/src/parent.rs"),
-        )
-        .expect("derive selected library caller context");
-        let RustSelectedLibraryContextOutcome::Ready(context) = outcome else {
-            panic!("an unconditional library member must have a selected caller context")
-        };
-        assert!(context.target_memberships.iter().any(|membership| {
-            membership.crate_root == Path::new("app/src/lib.rs")
-                && membership.file == Path::new("app/src/parent.rs")
-        }));
-
-        topology_sources[0].facts.modules[0].cfg_condition =
-            RustCfgCondition::Atom("feature = \"unknown\"".to_string());
-        let RustSelectedLibraryContextOutcome::Ready(context) =
-            build_rust_selected_library_context_for_caller(
-                &topology_sources,
-                &manifests,
-                Path::new("app/src/parent.rs"),
-            )
-            .expect("retain a cfg-dependent selected library caller context")
-        else {
-            panic!("an unknown module activation remains a possible library route")
-        };
-        assert!(context.gaps.iter().any(|gap| matches!(
-            gap,
-            RustSelectedContextGap::UnknownActivation { file, .. }
-                if file == Path::new("app/src/lib.rs")
-        )));
-        assert!(matches!(
-            build_rust_selected_library_context_for_caller(
-                &topology_sources,
-                &manifests,
-                Path::new("app/src/bin/tool.rs"),
-            )
-            .expect("reject a non-library caller"),
-            RustSelectedLibraryContextOutcome::Unavailable
-        ));
-    }
-
-    #[test]
-    fn a_package_source_no_target_reaches_resolves_as_a_detached_crate_root() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "Cargo.toml",
-                "[workspace]\nmembers = [\"app\"]\n[workspace.package]\nedition = \"2021\"\n",
-            ),
-            (
-                "app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
-            ),
-            ("app/src/lib.rs", "pub struct Root;\n"),
-            ("app/src/orphan.rs", "pub struct Orphan;\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let topology = topology_sources(sources);
-        let outcome = build_rust_selected_library_context_for_caller(
-            &topology,
-            &manifests,
-            Path::new("app/src/orphan.rs"),
-        )
-        .expect("derive a detached selected caller context");
-        let RustSelectedLibraryContextOutcome::Ready(context) = outcome else {
-            panic!("a package source that no Cargo target reaches is a detached crate root")
-        };
-        assert_eq!(
-            context.target_roots,
-            BTreeSet::from([PathBuf::from("app/src/orphan.rs")])
-        );
-        assert!(context.target_memberships.iter().any(|membership| {
-            membership.crate_root == Path::new("app/src/orphan.rs")
-                && membership.file == Path::new("app/src/orphan.rs")
-                && membership.edition == RustCargoEdition::Rust2021
-        }));
-        assert!(context.dependency_edges.is_empty());
-        assert!(
-            !context
-                .reachable_files
-                .contains(Path::new("app/src/lib.rs"))
-        );
     }
 
     #[test]
@@ -6147,85 +2940,6 @@ mod tests {
                 .all(|profile| { profile.manifest_path != Path::new("vendor/app/Cargo.toml") }),
             "excluded package must not inherit the workspace's edition: {inventory:#?}"
         );
-    }
-
-    #[test]
-    fn duplicate_package_names_stay_in_their_own_workspace_scope() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "Cargo.toml",
-                concat!(
-                    "[workspace]\n",
-                    "members = [\"crates/app\"]\n",
-                    "[workspace.package]\n",
-                    "edition = \"2024\"\n",
-                ),
-            ),
-            (
-                "crates/app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
-            ),
-            ("crates/app/src/lib.rs", "pub fn member() {}\n"),
-            (
-                "vendor/Cargo.toml",
-                "[workspace]\nmembers = [\"app\"]\n[workspace.package]\nedition = \"2015\"\n",
-            ),
-            (
-                "vendor/app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
-            ),
-            ("vendor/app/src/lib.rs", "pub fn vendored() {}\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let inventory =
-            rust_selected_workspace_profiles(&topology_sources(sources.clone()), &manifests)
-                .expect("enumerate workspace profiles");
-        assert!(inventory.target_inventory_complete);
-
-        for (manifest_path, root, edition) in [
-            (
-                "crates/app/Cargo.toml",
-                "crates/app/src/lib.rs",
-                RustCargoEdition::Rust2024,
-            ),
-            (
-                "vendor/app/Cargo.toml",
-                "vendor/app/src/lib.rs",
-                RustCargoEdition::Rust2015,
-            ),
-        ] {
-            let profile = inventory
-                .profiles
-                .iter()
-                .find(|profile| {
-                    profile.manifest_path == Path::new(manifest_path)
-                        && profile.target_kind == RustCallerTargetKind::Library
-                        && !profile.test
-                })
-                .unwrap_or_else(|| panic!("library profile for {manifest_path}"));
-            let context =
-                build_rust_selected_context(sources.clone(), manifests.clone(), profile.clone())
-                    .unwrap_or_else(|error| {
-                        panic!("build selected context for {manifest_path}: {error}")
-                    });
-            let files = context
-                .target_memberships
-                .iter()
-                .map(|membership| membership.file.as_path())
-                .collect::<BTreeSet<_>>();
-            assert_eq!(files, [Path::new(root)].into());
-            // Two packages named `app` are two crates. The member inherits the
-            // workspace edition; the nested workspace supplies its own and is never
-            // merged into the member's crate.
-            assert!(
-                context
-                    .target_memberships
-                    .iter()
-                    .all(|membership| membership.edition == edition),
-                "{manifest_path}: {:?}",
-                context.target_memberships
-            );
-        }
     }
 
     #[test]
@@ -6383,46 +3097,10 @@ mod tests {
         .expect("parse disabled automatic library target");
         let disabled_package = disabled.facts.package.as_ref().expect("package facts");
         assert!(!cargo_library_target_enabled(disabled_package));
-
-        // Cargo profiles decide target_os from the compiled host, so the
-        // fixture names the host OS to stay active on every CI platform.
-        let host_lib = format!(
-            "#[cfg(target_os = \"{}\")]\nmod host;\n",
-            std::env::consts::OS
-        );
-        let (sources, manifests) = inputs_from_files(&[
-            FILES[0],
-            ("src/lib.rs", host_lib.as_str()),
-            ("src/host.rs", "pub fn platform() {}\n"),
-        ]);
-        let inventory =
-            rust_selected_workspace_profiles(&topology_sources(sources.clone()), &manifests)
-                .expect("retain an unknown target-cfg route boundary");
-        assert!(inventory.target_inventory_complete);
-        let profile = inventory
-            .profiles
-            .iter()
-            .find(|profile| profile.target_kind == RustCallerTargetKind::Library && !profile.test)
-            .expect("normal library profile");
-        let context = build_rust_selected_context(sources, manifests, profile.clone())
-            .expect("build context with an unknown target-cfg route");
-        assert!(
-            !context
-                .gaps
-                .iter()
-                .any(|gap| matches!(gap, RustSelectedContextGap::UnknownActivation { .. })),
-            "host target_os is decided for Cargo profiles"
-        );
-        assert!(
-            context
-                .target_memberships
-                .iter()
-                .any(|membership| { membership.file == Path::new("src/host.rs") })
-        );
     }
 
     #[test]
-    fn selected_workspace_profiles_cover_bifrost_shaped_manifest_and_every_source() {
+    fn selected_workspace_profiles_cover_bifrost_shaped_manifest() {
         const FILES: &[(&str, &str)] = &[
             (
                 "Cargo.toml",
@@ -6550,29 +3228,11 @@ mod tests {
             )),
             "an explicit binary with test = false has no test profile"
         );
-
-        let mut owned_sources = BTreeSet::new();
-        for profile in &inventory.profiles {
-            let context =
-                build_rust_selected_context(sources.clone(), manifests.clone(), profile.clone())
-                    .expect("build an enumerated selected Cargo profile");
-            owned_sources.extend(
-                context
-                    .target_memberships
-                    .iter()
-                    .map(|membership| membership.file.clone()),
-            );
-        }
-        let all_sources = sources
-            .iter()
-            .map(|source| source.relative_path.clone())
-            .collect::<BTreeSet<_>>();
-        assert_eq!(owned_sources, all_sources);
     }
 
     #[test]
     #[ignore = "operator-only real Bifrost target inventory proof"]
-    fn current_bifrost_package_target_inventory_matches_cargo_and_owns_every_source() {
+    fn current_bifrost_package_target_inventory_matches_cargo() {
         let (sources, manifests) = current_bifrost_package_inputs();
         let prepared = prepare_rust_selected_topology_input(
             topology_sources(sources.clone()),
@@ -6610,31 +3270,10 @@ mod tests {
             profile.target_kind == RustCallerTargetKind::Library && profile.test
         }));
 
-        let mut owned_sources = BTreeSet::new();
-        for profile in &inventory.profiles {
-            let context =
-                build_rust_selected_topology_context_from_prepared(&prepared, profile.clone())
-                    .unwrap_or_else(|error| panic!("build {profile:?}: {error}"));
-            owned_sources.extend(
-                context
-                    .target_memberships
-                    .iter()
-                    .map(|membership| membership.file.clone()),
-            );
-        }
-        let all_sources = sources
-            .iter()
-            .map(|source| source.relative_path.clone())
-            .collect::<BTreeSet<_>>();
-        let unowned_sources = all_sources
-            .difference(&owned_sources)
-            .cloned()
-            .collect::<Vec<_>>();
         eprintln!(
-            "current Bifrost selected target inventory: complete={}, binaries={binary_count}, integration_tests={integration_test_count}, test_profiles={test_profile_count}, unowned_sources={unowned_sources:?}",
+            "current Bifrost selected target inventory: complete={}, binaries={binary_count}, integration_tests={integration_test_count}, test_profiles={test_profile_count}",
             inventory.target_inventory_complete,
         );
-        assert!(unowned_sources.is_empty());
     }
 
     #[test]
@@ -6697,41 +3336,6 @@ mod tests {
             }),
             "the member's src/lib.rs is its library whatever else the manifest declares"
         );
-
-        let app_profile = inventory
-            .profiles
-            .iter()
-            .find(|profile| {
-                profile.manifest_path == Path::new("app/Cargo.toml")
-                    && profile.target_kind == RustCallerTargetKind::Library
-                    && !profile.test
-            })
-            .expect("the explicitly declared app library profile");
-        let app_context =
-            build_rust_selected_context(sources, manifests.clone(), app_profile.clone())
-                .expect("build the app profile");
-        assert!(
-            !app_context.dependency_edges.is_empty(),
-            "the member's implicit library is a path dependency target of app"
-        );
-
-        // `member/src/lib.rs` is the member package's library root, so a caller
-        // context selected on it is that library's, not a detached crate root's.
-        let RustSelectedLibraryContextOutcome::Ready(member_context) =
-            build_rust_selected_library_context_for_caller(
-                &topology_sources,
-                &manifests,
-                Path::new("member/src/lib.rs"),
-            )
-            .expect("select a caller library context")
-        else {
-            panic!("the member library root selects its own library context")
-        };
-        assert_eq!(
-            member_context.target_roots,
-            BTreeSet::from([PathBuf::from("member/src/lib.rs")])
-        );
-        assert!(member_context.dependency_edges.is_empty());
     }
 
     #[test]
@@ -6807,836 +3411,6 @@ mod tests {
     }
 
     #[test]
-    fn external_module_nested_in_inline_scope_preserves_qualified_route() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"inline-external\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            (
-                "src/lib.rs",
-                "mod inline { pub mod leaf; }\nuse crate::inline::leaf::target as imported;\n",
-            ),
-            ("src/inline/leaf.rs", "pub fn target() {}\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let context = build_rust_selected_context(sources, manifests, profile)
-            .expect("build an external module nested in an inline scope");
-
-        assert!(context.target_memberships.iter().any(|membership| {
-            membership.file == Path::new("src/inline/leaf.rs")
-                && membership.module_segments.as_ref() == ["inline", "leaf"]
-        }));
-        assert!(context.module_edges.iter().any(|edge| {
-            edge.target_file == Path::new("src/inline/leaf.rs")
-                && edge.declaring_module_segments.as_ref() == ["inline"]
-                && edge.module_segments.as_ref() == ["inline", "leaf"]
-        }));
-        assert!(context.root_bridges.iter().any(|bridge| {
-            bridge.source_name == "imported"
-                && bridge.target_file == Path::new("src/inline/leaf.rs")
-                && bridge.route.as_ref() == ["crate", "inline", "leaf"]
-                && bridge.target_name == "target"
-        }));
-    }
-
-    #[test]
-    fn inline_module_visibility_is_structured_and_parent_cfg_excludes_descendants() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"inline-gates\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            (
-                "src/lib.rs",
-                "#[cfg(not(test))] pub mod inactive { pub mod leaf; }\npub(super) mod restricted { pub mod child; }\nmod consumer;\n",
-            ),
-            ("src/inactive/leaf.rs", "pub fn target() {}\n"),
-            ("src/restricted/child.rs", "pub fn target() {}\n"),
-            (
-                "src/consumer.rs",
-                "use crate::restricted::child::target as restricted_target;\n",
-            ),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let context = build_rust_selected_context(sources, manifests, profile)
-            .expect("build inline visibility and cfg context");
-
-        assert!(
-            context
-                .reachable_files
-                .contains(Path::new("src/restricted/child.rs"))
-        );
-        assert!(
-            !context
-                .reachable_files
-                .contains(Path::new("src/inactive/leaf.rs"))
-        );
-        assert!(context.module_edges.iter().any(|edge| {
-            edge.module_segments.as_ref() == ["restricted"]
-                && edge.visibility == RustVisibility::SuperModule
-        }));
-        assert!(context.module_edges.iter().any(|edge| {
-            edge.module_segments.as_ref() == ["restricted", "child"]
-                && edge.visibility == RustVisibility::Public
-        }));
-        assert!(context.root_routes.iter().any(|route| {
-            route.kind == RustSelectedRootRouteKind::Module
-                && route.route == "restricted"
-                && route.visibility == RustVisibility::SuperModule
-        }));
-        assert!(context.module_activations.iter().any(|activation| {
-            activation.module_name == "inactive"
-                && activation.activation == RustSelectedActivation::Inactive
-        }));
-        assert!(context.module_activations.iter().any(|activation| {
-            activation.module_name == "inactive.leaf"
-                && activation.activation == RustSelectedActivation::Inactive
-        }));
-        assert!(
-            !context
-                .target_memberships
-                .iter()
-                .any(|membership| membership.module_segments.as_ref() == ["inactive", "leaf"])
-        );
-    }
-
-    #[test]
-    fn a_declared_include_macro_does_not_mount_its_literal_argument() {
-        let (sources, manifests) = inputs_from_files(&[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"include-shadow\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            (
-                "src/lib.rs",
-                "macro_rules! include { ($p:literal) => {}; } include!(\"missing.rs\");",
-            ),
-        ]);
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let context = build_rust_selected_context(sources, manifests, profile)
-            .expect("declared include macro");
-        assert!(context.include_splices.is_empty());
-        assert!(context.gaps.is_empty(), "{:?}", context.gaps);
-    }
-
-    #[test]
-    fn absent_include_records_an_active_host_scope_gap() {
-        let (sources, manifests) = inputs_from_files(&[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"include-gap\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            (
-                "src/lib.rs",
-                "pub mod api { include!(\"generated.rs\"); }\n#[cfg(not(test))] mod inactive { include!(\"disabled.rs\"); }\n",
-            ),
-        ]);
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let context = build_rust_selected_context(sources, manifests, profile)
-            .expect("build context with an absent expansion");
-
-        assert!(context.include_splices.is_empty());
-        assert_eq!(
-            context.gaps,
-            BTreeSet::from([RustSelectedContextGap::UnsupportedMacroGeneratedModule {
-                file: PathBuf::from("src/lib.rs"),
-                start_byte: 14,
-            }])
-        );
-    }
-
-    #[test]
-    fn integration_target_imports_its_same_package_library() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod covered;\n"),
-            ("src/covered.rs", "pub fn direct() {}\n"),
-            (
-                "tests/service.rs",
-                "use fixture::covered::direct;\n#[test]\nfn service() { direct(); }\n",
-            ),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let profile = RustCallerTargetProfile {
-            manifest_path: PathBuf::from("Cargo.toml"),
-            target_kind: RustCallerTargetKind::Test,
-            target_root: PathBuf::from("tests/service.rs"),
-            target_triple: "selected-workspace-unspecified".to_string(),
-            cfg_atoms: BTreeSet::new(),
-            features: BTreeSet::new(),
-            test: true,
-        };
-        let context = build_rust_selected_context(sources, manifests, profile)
-            .expect("build integration target context");
-
-        assert_eq!(
-            context.dependency_edges.as_ref(),
-            [RustSelectedDependencyEdge {
-                source_crate_root: PathBuf::from("tests/service.rs"),
-                exposed_name: "fixture".to_string(),
-                target_crate_root: PathBuf::from("src/lib.rs"),
-            }]
-        );
-        assert!(context.root_bridges.iter().any(|bridge| {
-            bridge.source_file == Path::new("tests/service.rs")
-                && bridge.target_file == Path::new("src/covered.rs")
-                && bridge.route.as_ref() == ["fixture", "covered"]
-                && bridge.source_name == "direct"
-                && bridge.target_name == "direct"
-                && bridge.namespace == ResolutionNamespace::Value
-        }));
-        assert!(
-            context.gaps.is_empty(),
-            "unexpected gaps: {:?}",
-            context.gaps
-        );
-    }
-
-    #[test]
-    #[hardwon("#4460: an inherited renamed workspace dependency lost its backend crate route")]
-    fn inherited_renamed_workspace_dependency_routes_nested_backend_types() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "Cargo.toml",
-                "[workspace]\nmembers = [\"app\", \"candle-core\"]\nresolver = \"2\"\n[workspace.dependencies]\ncandle = { package = \"candle-core\", path = \"candle-core\" }\n",
-            ),
-            (
-                "app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncandle = { workspace = true }\n",
-            ),
-            (
-                "candle-core/Cargo.toml",
-                "[package]\nname = \"candle-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-            ),
-            (
-                "app/src/lib.rs",
-                "use candle::npy::NpzTensors;\npub fn caller(_: NpzTensors) {}\n",
-            ),
-            ("candle-core/src/lib.rs", "pub mod npy;\n"),
-            ("candle-core/src/npy.rs", "pub struct NpzTensors;\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let topology_sources = topology_sources(sources.clone());
-        let inventory = rust_selected_workspace_profiles(&topology_sources, &manifests)
-            .expect("enumerate inherited dependency targets");
-        let profile = inventory
-            .profiles
-            .iter()
-            .find(|profile| {
-                profile.manifest_path == Path::new("app/Cargo.toml")
-                    && profile.target_kind == RustCallerTargetKind::Library
-                    && !profile.test
-            })
-            .expect("app library profile");
-        let context = build_rust_selected_context(sources, manifests, profile.clone())
-            .expect("build inherited alias context");
-
-        assert!(
-            context
-                .dependency_edges
-                .contains(&RustSelectedDependencyEdge {
-                    source_crate_root: PathBuf::from("app/src/lib.rs"),
-                    exposed_name: "candle".to_string(),
-                    target_crate_root: PathBuf::from("candle-core/src/lib.rs"),
-                }),
-            "dependency_edges={:?}, gaps={:?}",
-            context.dependency_edges,
-            context.gaps,
-        );
-        assert!(
-            !context.gaps.iter().any(|gap| matches!(
-                gap,
-                RustSelectedContextGap::ExternalDependency { exposed_name, .. }
-                    if exposed_name == "candle"
-            )),
-            "the inherited workspace alias is indexed: {:?}",
-            context.gaps,
-        );
-        assert!(
-            context.root_bridges.iter().any(|bridge| {
-                bridge.source_file == Path::new("app/src/lib.rs")
-                    && bridge.target_file == Path::new("candle-core/src/npy.rs")
-                    && bridge.route.as_ref() == ["candle", "npy"]
-                    && bridge.source_name == "NpzTensors"
-                    && bridge.target_name == "NpzTensors"
-            }),
-            "root_bridges={:?}",
-            context.root_bridges,
-        );
-    }
-
-    #[test]
-    fn external_dependencies_and_standard_crates_remain_explicit_boundaries() {
-        let (sources, manifests) = inputs_from_files(&[
-            (
-                "Cargo.toml",
-                concat!(
-                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-                    "[dependencies]\nserde = \"1\"\n",
-                ),
-            ),
-            (
-                "src/lib.rs",
-                concat!(
-                    "use serde::Serialize;\n",
-                    "use std::path::Path;\n",
-                    "use core::fmt::Debug;\n",
-                    "use alloc::vec::Vec;\n",
-                ),
-            ),
-        ]);
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let context = build_rust_selected_context(sources, manifests, profile)
-            .expect("build external-boundary context");
-
-        assert_eq!(
-            context.gaps,
-            ["alloc", "core", "serde", "std"]
-                .into_iter()
-                .map(|exposed_name| RustSelectedContextGap::ExternalDependency {
-                    source_crate_root: PathBuf::from("src/lib.rs"),
-                    exposed_name: exposed_name.to_string(),
-                })
-                .collect()
-        );
-    }
-
-    #[test]
-    fn crates_io_patch_redirects_a_dependency_to_selected_source() {
-        let (sources, manifests) = inputs_from_files(&[
-            (
-                "Cargo.toml",
-                concat!(
-                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-                    "[dependencies]\nserde = \"1\"\n",
-                    "[patch.crates-io]\nserde = { path = \"patched-serde\" }\n",
-                ),
-            ),
-            (
-                "patched-serde/Cargo.toml",
-                "[package]\nname = \"serde\"\nversion = \"1.2.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "use serde::Serialize;\n"),
-            ("patched-serde/src/lib.rs", "pub trait Serialize {}\n"),
-        ]);
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let context = build_rust_selected_context(sources, manifests, profile)
-            .expect("build patched-dependency context");
-
-        assert!(
-            context
-                .dependency_edges
-                .contains(&RustSelectedDependencyEdge {
-                    source_crate_root: PathBuf::from("src/lib.rs"),
-                    exposed_name: "serde".to_string(),
-                    target_crate_root: PathBuf::from("patched-serde/src/lib.rs"),
-                }),
-            "dependency_edges={:?}, gaps={:?}",
-            context.dependency_edges,
-            context.gaps,
-        );
-        assert!(!context.gaps.iter().any(|gap| matches!(
-            gap,
-            RustSelectedContextGap::ExternalDependency { exposed_name, .. }
-                if exposed_name == "serde"
-        )));
-    }
-
-    #[test]
-    fn example_normal_profile_admits_development_dependencies() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dev-dependencies]\ndev-helper = { path = \"dev-helper\" }\n",
-            ),
-            ("src/lib.rs", "pub fn library() {}\n"),
-            (
-                "examples/demo.rs",
-                "use dev_helper::Helper;\nfn main() { let _ = Helper; }\n",
-            ),
-            (
-                "dev-helper/Cargo.toml",
-                "[package]\nname = \"dev-helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("dev-helper/src/lib.rs", "pub struct Helper;\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let profile = RustCallerTargetProfile {
-            manifest_path: PathBuf::from("Cargo.toml"),
-            target_kind: RustCallerTargetKind::Example,
-            target_root: PathBuf::from("examples/demo.rs"),
-            target_triple: "selected-workspace-unspecified".to_string(),
-            cfg_atoms: BTreeSet::new(),
-            features: BTreeSet::new(),
-            test: false,
-        };
-        let context = build_rust_selected_context(sources, manifests, profile)
-            .expect("build a normal example target context");
-
-        assert!(
-            context
-                .dependency_edges
-                .contains(&RustSelectedDependencyEdge {
-                    source_crate_root: PathBuf::from("examples/demo.rs"),
-                    exposed_name: "dev_helper".to_string(),
-                    target_crate_root: PathBuf::from("dev-helper/src/lib.rs"),
-                })
-        );
-        assert!(context.root_bridges.iter().any(|bridge| {
-            bridge.source_file == Path::new("examples/demo.rs")
-                && bridge.target_file == Path::new("dev-helper/src/lib.rs")
-                && bridge.source_name == "Helper"
-                && bridge.target_name == "Helper"
-                && bridge.namespace == ResolutionNamespace::Type
-        }));
-    }
-
-    #[test]
-    fn prepared_topology_input_and_profile_build_stop_atomically() {
-        let (sources, manifests) = same_crate_inputs();
-        let topology_sources = topology_sources(sources);
-        let mut preparation_work = 0_usize;
-        let RustSelectedBuildOutcome::Ready(prepared) =
-            prepare_rust_selected_topology_input_with_progress(
-                topology_sources.clone(),
-                manifests.clone(),
-                &mut |_| {
-                    preparation_work += 1;
-                    true
-                },
-            )
-            .expect("prepare a measured selected Rust topology input")
-        else {
-            panic!("an always-live topology input preparation must complete")
-        };
-        assert!(preparation_work > 1);
-
-        let mut profile_work = 0_usize;
-        let RustSelectedBuildOutcome::Ready(expected) =
-            build_rust_selected_topology_context_from_prepared_with_progress(
-                &prepared,
-                same_crate_profile(),
-                &mut |_| {
-                    profile_work += 1;
-                    true
-                },
-            )
-            .expect("build a measured prepared selected Rust topology")
-        else {
-            panic!("an always-live prepared topology build must complete")
-        };
-        assert!(profile_work > 1);
-
-        let mut remaining = profile_work - 1;
-        let stopped = build_rust_selected_topology_context_from_prepared_with_progress(
-            &prepared,
-            same_crate_profile(),
-            &mut |_| {
-                if remaining == 0 {
-                    false
-                } else {
-                    remaining -= 1;
-                    true
-                }
-            },
-        )
-        .expect("stop one unit before prepared selected Rust topology completion");
-        assert_eq!(stopped, RustSelectedBuildOutcome::Stopped);
-
-        let retried =
-            build_rust_selected_topology_context_from_prepared(&prepared, same_crate_profile())
-                .expect("retry the prepared selected Rust topology");
-        assert_eq!(retried, expected);
-    }
-
-    #[test]
-    fn many_inline_scopes_and_imports_cancel_and_retry_exactly() {
-        const MODULE_COUNT: usize = 12;
-        const IMPORTS_PER_MODULE: usize = 4;
-
-        let mut source = String::new();
-        for module in 0..MODULE_COUNT {
-            writeln!(&mut source, "pub mod module_{module} {{").expect("write module start");
-            writeln!(&mut source, "    pub struct Item;").expect("write module item");
-            for import in 0..IMPORTS_PER_MODULE {
-                let target = (module + import + 1) % MODULE_COUNT;
-                writeln!(
-                    &mut source,
-                    "    use crate::module_{target}::Item as Alias_{module}_{import};"
-                )
-                .expect("write module import");
-            }
-            writeln!(&mut source, "}}").expect("write module end");
-        }
-        let files = [
-            (
-                "Cargo.toml",
-                "[package]\nname = \"many-inline-imports\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", source.as_str()),
-        ];
-        let (sources, manifests) = inputs_from_files(&files);
-        let topology_sources = topology_sources(sources);
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let mut work = 0_usize;
-        let RustSelectedBuildOutcome::Ready(expected) =
-            build_rust_selected_topology_context_with_progress(
-                topology_sources.clone(),
-                manifests.clone(),
-                profile,
-                &mut |_| {
-                    work += 1;
-                    true
-                },
-            )
-            .expect("build a measured many-scope selected Rust topology")
-        else {
-            panic!("an always-live measured topology build must complete")
-        };
-        assert!(work > MODULE_COUNT + MODULE_COUNT * IMPORTS_PER_MODULE);
-
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let mut remaining = work - 1;
-        let stopped = build_rust_selected_topology_context_with_progress(
-            topology_sources.clone(),
-            manifests.clone(),
-            profile,
-            &mut |_| {
-                if remaining == 0 {
-                    false
-                } else {
-                    remaining -= 1;
-                    true
-                }
-            },
-        )
-        .expect("stop a many-scope selected Rust topology one unit before completion");
-        assert_eq!(stopped, RustSelectedBuildOutcome::Stopped);
-
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let retried = build_rust_selected_topology_context(topology_sources, manifests, profile)
-            .expect("retry a many-scope selected Rust topology from fresh inputs");
-        assert_eq!(retried, expected);
-    }
-
-    #[test]
-    fn per_file_membership_index_preserves_context_and_bounds_route_work() {
-        const FILE_COUNT: usize = 24;
-        let mut root = String::new();
-        let mut owned_files = vec![(
-            "Cargo.toml".to_string(),
-            "[package]\nname = \"membership-index\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"
-                .to_string(),
-        )];
-        for index in 0..FILE_COUNT {
-            writeln!(&mut root, "pub mod module_{index};").expect("write root module");
-            let next = (index + 1) % FILE_COUNT;
-            owned_files.push((
-                format!("src/module_{index}.rs"),
-                format!(
-                    "pub mod inline_{index} {{ pub struct Item; }}\nuse crate::module_{next}::inline_{next}::Item as Alias_{index};\n"
-                ),
-            ));
-        }
-        owned_files.push(("src/lib.rs".to_string(), root));
-        let files = owned_files
-            .iter()
-            .map(|(path, source)| (path.as_str(), source.as_str()))
-            .collect::<Vec<_>>();
-        let (sources, manifests) = inputs_from_files(&files);
-        let topology_sources = topology_sources(sources.clone());
-        let mut profile = same_crate_profile();
-        profile.manifest_path = PathBuf::from("Cargo.toml");
-        let mut work = 0_usize;
-        let RustSelectedBuildOutcome::Ready(measured) =
-            build_rust_selected_topology_context_with_progress(
-                topology_sources.clone(),
-                manifests.clone(),
-                profile.clone(),
-                &mut |_| {
-                    work += 1;
-                    true
-                },
-            )
-            .expect("build indexed membership topology")
-        else {
-            panic!("an always-live indexed membership topology must complete")
-        };
-        assert!(
-            work < FILE_COUNT * FILE_COUNT * 4,
-            "membership route work unexpectedly grew: {work}"
-        );
-
-        let expected = build_rust_selected_topology_context(
-            topology_sources.clone(),
-            manifests.clone(),
-            profile.clone(),
-        )
-        .expect("rebuild indexed membership topology");
-        assert_eq!(measured, expected);
-        let permuted = build_rust_selected_topology_context(
-            topology_sources.into_iter().rev(),
-            manifests.into_iter().rev(),
-            profile,
-        )
-        .expect("build indexed membership topology from permuted inputs");
-        assert_eq!(expected, permuted);
-    }
-
-    #[test]
-    fn consumer_and_reexport_globs_forward_a_demand_through_a_private_module() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "app/Cargo.toml",
-                concat!(
-                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-                    "[dependencies]\nengine = { path = \"../engine\" }\n",
-                ),
-            ),
-            (
-                "engine/Cargo.toml",
-                "[package]\nname = \"engine\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            (
-                "app/src/main.rs",
-                "use engine::*;\nfn caller(_: Item) { imported(); imported_macro!(); }\n",
-            ),
-            ("engine/src/lib.rs", "mod r#hidden;\npub use r#hidden::*;\n"),
-            (
-                "engine/src/hidden.rs",
-                "pub struct Item;\npub fn imported() {}\n#[macro_export]\nmacro_rules! imported_macro { () => {}; }\n",
-            ),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let context = build_rust_selected_context(sources, manifests, profile(false, false))
-            .expect("build glob-reexport context");
-        assert!(context.root_routes.iter().any(|route| {
-            route.kind == RustSelectedRootRouteKind::GlobReexport
-                && route.route_segments.as_deref() == Some(&["hidden".to_string()][..])
-        }));
-        let bridges = context.root_bridges.iter().collect::<Vec<_>>();
-        assert_eq!(bridges.len(), 3);
-        assert!(bridges.iter().all(|bridge| {
-            bridge.target_file == Path::new("engine/src/hidden.rs")
-                && bridge.source_name == bridge.target_name
-        }));
-        assert!(bridges.iter().any(|bridge| {
-            bridge.target_name == "Item" && bridge.namespace == ResolutionNamespace::Type
-        }));
-        assert!(bridges.iter().any(|bridge| {
-            bridge.target_name == "imported" && bridge.namespace == ResolutionNamespace::Value
-        }));
-        assert!(bridges.iter().any(|bridge| {
-            bridge.target_name == "imported_macro" && bridge.namespace == ResolutionNamespace::Macro
-        }));
-    }
-
-    #[test]
-    fn aliased_extern_crate_selects_the_path_dependency_in_each_edition() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "app/Cargo.toml",
-                concat!(
-                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-                    "[dependencies]\nengine = { path = \"../engine\" }\n",
-                ),
-            ),
-            (
-                "engine/Cargo.toml",
-                "[package]\nname = \"engine\"\nversion = \"0.1.0\"\n",
-            ),
-            (
-                "app/src/lib.rs",
-                "extern crate engine as dependency;\nuse dependency::Item as Imported;\n",
-            ),
-            ("engine/src/lib.rs", "pub struct Item { pub value: () }\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        for edition in [RustCargoEdition::Rust2015, RustCargoEdition::Rust2024] {
-            let mut manifests = manifests.clone();
-            manifests
-                .iter_mut()
-                .find(|manifest| manifest.relative_path == Path::new("app/Cargo.toml"))
-                .and_then(|manifest| manifest.facts.package.as_mut())
-                .expect("app package facts")
-                .edition = RustCargoPackageEdition::Explicit(edition);
-            let context =
-                build_rust_selected_context(sources.clone(), manifests, same_crate_profile())
-                    .expect("build extern-crate context");
-            assert!(context.root_routes.iter().any(|route| {
-                route.kind == RustSelectedRootRouteKind::ExternCrate
-                    && route.local_name.as_deref() == Some("dependency")
-                    && route.target_name.as_deref() == Some("engine")
-            }));
-            let bridges = context
-                .root_bridges
-                .iter()
-                .filter(|bridge| bridge.source_name == "Imported")
-                .collect::<Vec<_>>();
-            assert_eq!(bridges.len(), 1);
-            assert!(bridges.iter().all(|bridge| {
-                bridge.target_file == Path::new("engine/src/lib.rs")
-                    && bridge.target_name == "Item"
-                    && bridge.namespace == ResolutionNamespace::Type
-            }));
-        }
-    }
-
-    #[test]
-    fn same_crate_routes_honor_structured_anchors_and_module_visibility() {
-        let (sources, manifests) = same_crate_inputs();
-        let context =
-            build_rust_selected_context(sources.clone(), manifests.clone(), same_crate_profile())
-                .expect("build same-crate selected context");
-
-        for (source_name, route, target_file) in [
-            (
-                "CrateItem",
-                &["crate", "parent", "child"][..],
-                "app/src/parent/child.rs",
-            ),
-            (
-                "SuperItem",
-                &["super", "parent", "child"][..],
-                "app/src/parent/child.rs",
-            ),
-            ("SelfItem", &["self", "own"][..], "app/src/outsider/own.rs"),
-            (
-                "SelfPublicItem",
-                &["self", "own"][..],
-                "app/src/outsider/own.rs",
-            ),
-            ("RelativeItem", &["own"][..], "app/src/outsider/own.rs"),
-        ] {
-            let bridges = context
-                .root_bridges
-                .iter()
-                .filter(|bridge| bridge.source_name == source_name)
-                .collect::<Vec<_>>();
-            assert_eq!(bridges.len(), 1, "bridges for {source_name}");
-            assert!(bridges.iter().all(|bridge| {
-                bridge.source_file == Path::new("app/src/outsider.rs")
-                    && bridge.target_file == Path::new(target_file)
-                    && bridge.namespace == ResolutionNamespace::Type
-                    && bridge
-                        .route
-                        .iter()
-                        .map(String::as_str)
-                        .eq(route.iter().copied())
-            }));
-        }
-
-        let mut private_sources = sources;
-        let parent = private_sources
-            .iter_mut()
-            .find(|mount| mount.relative_path == Path::new("app/src/parent.rs"))
-            .expect("parent source mount");
-        parent
-            .facts
-            .module_routes
-            .routes
-            .iter_mut()
-            .find(|route| route.module_name == "child")
-            .expect("child module route")
-            .visibility = RustVisibility::Private;
-        let private_context =
-            build_rust_selected_context(private_sources, manifests, same_crate_profile())
-                .expect("build context with sibling-private child module");
-        assert!(
-            private_context.root_bridges.iter().all(|bridge| {
-                !matches!(bridge.source_name.as_str(), "CrateItem" | "SuperItem")
-            })
-        );
-        assert!(
-            private_context
-                .root_bridges
-                .iter()
-                .any(|bridge| bridge.source_name == "SelfItem")
-        );
-        assert!(
-            private_context
-                .root_bridges
-                .iter()
-                .any(|bridge| bridge.source_name == "RelativeItem")
-        );
-    }
-
-    #[test]
-    fn rust_2015_absolute_route_starts_at_the_selected_crate_root() {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2015\"\n",
-            ),
-            (
-                "app/src/lib.rs",
-                "mod root_model;\nuse ::root_model::Item as AbsoluteItem;\n",
-            ),
-            ("app/src/root_model.rs", "pub struct Item;\n"),
-        ];
-        let (sources, manifests) = inputs_from_files(FILES);
-        let context = build_rust_selected_topology_context(
-            topology_sources(sources),
-            manifests,
-            same_crate_profile(),
-        )
-        .expect("build Rust 2015 absolute selected context");
-        assert!(context.root_routes.iter().any(|route| {
-            route.route == "root_model"
-                && route.anchor == ResolutionRootImportAnchor::Absolute
-                && route.local_name.as_deref() == Some("AbsoluteItem")
-        }));
-        assert!(
-            context.target_memberships.iter().any(|membership| {
-                membership.crate_root == Path::new("app/src/lib.rs")
-                    && membership.file == Path::new("app/src/lib.rs")
-                    && membership.module_segments.is_empty()
-            }),
-            "the consumer crate root remains in the selected topology"
-        );
-    }
-
-    #[test]
-    fn transient_manifest_bytes_change_identity_without_a_manifest_read() {
-        let (sources, mut manifests) = fixture_inputs();
-        let clean =
-            build_rust_selected_context(sources.clone(), manifests.clone(), profile(true, false))
-                .expect("build clean context");
-        let dirty_source = M6A_RUST_WORKSPACE_FILES
-            .iter()
-            .find(|(path, _)| *path == "app/Cargo.toml")
-            .map(|(_, source)| format!("{source}\n# transient overlay\n"))
-            .expect("app manifest fixture");
-        let dirty = RustSelectedManifestMount::from_source("app/Cargo.toml", &dirty_source)
-            .expect("parse transient manifest facts");
-        *manifests
-            .iter_mut()
-            .find(|mount| mount.relative_path == Path::new("app/Cargo.toml"))
-            .expect("app manifest mount") = dirty;
-
-        let transient = build_rust_selected_context(sources, manifests, profile(true, false))
-            .expect("build transient context");
-        assert_ne!(clean.identity, transient.identity);
-        assert_eq!(clean.target_roots, transient.target_roots);
-        assert_eq!(clean.module_edges, transient.module_edges);
-    }
-
-    #[test]
     fn every_selected_manifest_must_use_the_current_fact_version() {
         let (sources, mut manifests) = fixture_inputs();
         let stale = manifests
@@ -7645,8 +3419,9 @@ mod tests {
             .expect("engine manifest mount");
         stale.facts.version = RUST_CARGO_MANIFEST_FACT_VERSION - 1;
 
-        let error = build_rust_selected_context(sources, manifests, profile(true, false))
-            .expect_err("stale dependency manifest facts must fail context construction");
+        let error = prepare_rust_selected_topology_input(topology_sources(sources), manifests)
+            .err()
+            .expect("stale dependency manifest facts must fail input preparation");
         assert!(error.contains("engine/Cargo.toml"), "{error}");
     }
 }

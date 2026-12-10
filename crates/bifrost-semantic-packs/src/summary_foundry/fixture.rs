@@ -621,6 +621,7 @@ fn pack_source(
             deferred_yields: None,
             conditional_type_refinements: None,
             callable_values: None,
+            macro_effects: None,
         }],
     };
     let mut rendered =

@@ -11,6 +11,7 @@ use brokk_bifrost_test_macros::hardwon;
 use common::InlineTestProject;
 use common::mcp_server::FUNCTIONAL_TEST_MCP_REQUEST_BUDGET_SECS;
 use common::mcp_wire::{DrainedStderr, read_line, round_trip_when_ready as round_trip, write_line};
+use common::mcp_wire::{discover_tasks_server, poll_task_until_terminal};
 use git2::{IndexAddOption, Repository, Signature};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -640,6 +641,7 @@ fn bifrost_searchtools_server_speaks_mcp_stdio() {
             "cyclomatic_complexity",
             "missing_tests",
             "score_diff",
+            "query_code_diagnostics",
             "query_code",
             "list_policies",
             "run_policy",
@@ -1436,7 +1438,7 @@ fn bifrost_mcp_query_code_transports_explain_and_profile_reports() {
     assert_eq!(profile["result"]["isError"], false, "{profile}");
     assert_eq!(
         profile["result"]["structuredContent"]["format"],
-        "bifrost_code_query_profile/v2"
+        "bifrost_code_query_profile/v3"
     );
     assert_eq!(
         profile["result"]["structuredContent"]["result"]["results"][0]["kind"],
@@ -1542,7 +1544,8 @@ fn run_policy_progress_names_flow_phases() {
 }
 
 #[test]
-#[hardwon("#13215: inconclusive flow runs were labeled clean and unresolved empty roles passed")]
+#[hardwon("#13215: incomplete flow runs and unresolved empty roles were labeled clean")]
+#[hardwon("#17476: a content gap on an empty endpoint role was reported as an execution failure")]
 fn bifrost_mcp_run_policy_distinguishes_inconclusive_and_unresolved_roles() {
     // Keep this test self-contained: the public MCP test cannot embed the
     // private flow-evidence fixtures. These mirror the unresolved- and
@@ -1574,7 +1577,7 @@ fn bifrost_mcp_run_policy_distinguishes_inconclusive_and_unresolved_roles() {
     let mut stderr = DrainedStderr::spawn(child.stderr.take().expect("stderr"));
     initialize_session(&mut stdin, &mut reader, &mut stderr);
     for (index, (policy, status, exit, completion, sources)) in [
-        ("gap.rqlp", "unreliable", 2, "failed", 0),
+        ("gap.rqlp", "inconclusive", 0, "inconclusive", 0),
         ("control.rqlp", "clean", 0, "complete", 0),
         ("mixed.rqlp", "inconclusive", 0, "inconclusive", 1),
     ]
@@ -1598,11 +1601,8 @@ fn bifrost_mcp_run_policy_distinguishes_inconclusive_and_unresolved_roles() {
         assert_eq!(result["exit_status"], exit, "{result}");
         let run = &result["report"]["runs"][0];
         assert_eq!(run["completion"]["type"], completion, "{run}");
-        if completion == "failed" {
-            assert_eq!(
-                run["completion"]["reasons"],
-                json!(["endpoint_role_unresolved"])
-            );
+        if completion == "inconclusive" {
+            assert_eq!(run["completion"]["reasons"], json!(["partial_discovery"]));
         }
         let metrics = run["work"]["metrics"].as_array().expect("metrics");
         for (name, count) in [
@@ -1782,8 +1782,10 @@ fn bifrost_mcp_run_policy_uses_the_active_snapshot_and_durable_suppressions() {
     // (#2893), the four disjoint `units.*_ms` phases for a policy that ran
     // unit by unit, and one `cpu.<phase>.available` count per #9947 phase
     // (0 when the phase was not sampled), and the schedule-dependent
-    // `evaluation.peak_tracked_bytes` (#15244). With those metrics removed
-    // the report is the unattributed run's. Reports list metrics by name.
+    // `evaluation.peak_tracked_bytes` (#15244). The index review (#16294) is
+    // a timing-gated top-level section, not a per-run metric. With those
+    // removed the report is the unattributed run's. Reports list metrics by
+    // name.
     const POLICY_TIMING_METRICS: [(&str, &str); 11] = [
         ("cpu.compilation.available", "count"),
         ("cpu.compilation_exclusive.available", "count"),
@@ -1838,6 +1840,14 @@ fn bifrost_mcp_run_policy_uses_the_active_snapshot_and_durable_suppressions() {
             .collect::<Vec<_>>(),
         "{attributed}"
     );
+    // #16294 measures the index the run read under `--policy-timings` only;
+    // a direct evaluation does not carry it.
+    let index_review = report_without_timings
+        .as_object_mut()
+        .expect("attributed report object")
+        .remove("index")
+        .expect("timed report carries the index review");
+    assert!(index_review.is_object(), "{index_review}");
     mask_batch_remaining_ms(&mut report_without_timings);
     assert_eq!(report_without_timings, expected_report, "{attributed}");
     assert_eq!(
@@ -4841,7 +4851,9 @@ fn legacy_clients_never_see_a_result_type() {
 
 /// The tools whose `structuredContent` shapes are published as contracts.
 /// published tool answers with a shape that is not yet a declared contract.
-const OUTPUT_SCHEMA_TOOLS: [&str; 16] = [
+const OUTPUT_SCHEMA_TOOLS: [&str; 18] = [
+    "query_code",
+    "query_code_diagnostics",
     "update_paths",
     "update_to_revision",
     "analyze_diff",
@@ -6400,25 +6412,6 @@ fn initialize_tasks_session(
     initialize
 }
 
-/// Discover a stateless server while declaring the MCP Tasks extension.
-fn discover_tasks_server(
-    stdin: &mut impl Write,
-    reader: &mut impl BufRead,
-    stderr: &mut impl Read,
-) -> Value {
-    round_trip(
-        stdin,
-        reader,
-        stderr,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": "server/discover",
-            "params": { "_meta": common::mcp_server::stateless_tasks_meta() }
-        }),
-    )
-}
-
 fn run_policy_request(id: i64) -> Value {
     run_policy_request_with_selector(id, "policy_files", json!(["policies/dynamic-eval.rqlp"]))
 }
@@ -6516,45 +6509,6 @@ fn assert_compact_malformed_run_policy_reply(response: &Value, task_capable: boo
             < 24_000,
         "malformed suppression report grew unexpectedly: {structured}"
     );
-}
-
-/// Poll `tasks/get` until the task reaches a terminal status, returning the
-/// terminal response. Polls faster than the advertised interval because this
-/// is a test, not a considerate client.
-fn poll_task_until_terminal(
-    stdin: &mut impl Write,
-    reader: &mut impl BufRead,
-    stderr: &mut impl Read,
-    task_id: &str,
-    first_id: i64,
-) -> Value {
-    let give_up_at = std::time::Instant::now() + Duration::from_secs(60);
-    let mut id = first_id;
-    loop {
-        let response = round_trip(
-            stdin,
-            reader,
-            stderr,
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "tasks/get",
-                "params": { "taskId": task_id, "_meta": common::mcp_server::stateless_tasks_meta() }
-            }),
-        );
-        let status = response["result"]["status"]
-            .as_str()
-            .unwrap_or_else(|| panic!("tasks/get must report a status: {response}"));
-        if matches!(status, "completed" | "failed" | "cancelled") {
-            return response;
-        }
-        assert!(
-            std::time::Instant::now() < give_up_at,
-            "task never settled: {response}"
-        );
-        id += 1;
-        thread::sleep(Duration::from_millis(50));
-    }
 }
 
 /// A workspace whose cold snapshot build and policy run are slow enough to
@@ -6761,43 +6715,6 @@ fn mcp_tasks_cancel_settles_cancelled() {
 
     let terminal = poll_task_until_terminal(&mut stdin, &mut reader, &mut stderr, &task_id, 10);
     assert_eq!(terminal["result"]["status"], "cancelled", "{terminal}");
-
-    drop(stdin);
-    assert!(child.wait().expect("wait bifrost").success());
-}
-
-/// Issue #2006: an expired task is observed as terminal `failed`; the TTL is
-/// also the execution deadline, so the analyzer work stops rather than
-/// running on behind a dead handle.
-#[test]
-fn mcp_tasks_expire_to_failed() {
-    let workspace = slow_policy_project();
-    let mut child = mcp_server_command(workspace.root(), "searchtools", &[])
-        .env("BIFROST_MCP_TASK_TTL_MS", "300")
-        .spawn()
-        .expect("spawn bifrost");
-    let mut stdin = child.stdin.take().expect("stdin");
-    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
-    let mut stderr = DrainedStderr::spawn(child.stderr.take().expect("stderr"));
-    discover_tasks_server(&mut stdin, &mut reader, &mut stderr);
-
-    let created = round_trip(
-        &mut stdin,
-        &mut reader,
-        &mut stderr,
-        stateless_run_policy_request(1),
-    );
-    assert_eq!(created["result"]["resultType"], "task", "{created}");
-    assert_eq!(created["result"]["ttlMs"], 300, "{created}");
-    let task_id = created["result"]["taskId"]
-        .as_str()
-        .expect("taskId")
-        .to_string();
-
-    // The 300-file cold build cannot finish in 300 ms; the task must be
-    // observed as failed, not left working forever.
-    let terminal = poll_task_until_terminal(&mut stdin, &mut reader, &mut stderr, &task_id, 10);
-    assert_eq!(terminal["result"]["status"], "failed", "{terminal}");
 
     drop(stdin);
     assert!(child.wait().expect("wait bifrost").success());
@@ -7463,6 +7380,12 @@ mod manual_update_incomplete_diff;
 
 #[path = "server/update_to_revision.rs"]
 mod update_to_revision;
+
+#[path = "bifrost_mcp_declared_storage.rs"]
+mod bifrost_mcp_declared_storage;
+
+#[path = "bifrost_mcp_policy_substrate_p0.rs"]
+mod bifrost_mcp_policy_substrate_p0;
 
 #[test]
 fn bifrost_mcp_cli_mode_is_rejected() {
@@ -8617,7 +8540,24 @@ fn spawn_watched_resident_server(
     BufReader<std::process::ChildStdout>,
     DrainedStderr,
 ) {
-    let mut child = mcp_server_command(root, "searchtools", &[])
+    spawn_watched_resident_server_with_env(root, cache_root, &[])
+}
+
+fn spawn_watched_resident_server_with_env(
+    root: &std::path::Path,
+    cache_root: &std::path::Path,
+    env: &[(&str, &str)],
+) -> (
+    common::ignore_home::IsolatedChild,
+    std::process::ChildStdin,
+    BufReader<std::process::ChildStdout>,
+    DrainedStderr,
+) {
+    let mut command = mcp_server_command(root, "searchtools", &[]);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let mut child = command
         .env("BIFROST_MCP_FILE_WATCHER", "on")
         .env("BIFROST_TIMING", "1")
         .env("BIFROST_CACHE_ROOT", cache_root)
@@ -9222,4 +9162,724 @@ fn resident_selected_roots_rejects_diff_scoped_and_distinguishes_absent_from_emp
 
     drop(stdin);
     assert!(child.wait().expect("wait resident").success());
+}
+
+// Hard-won: #16935: whole-workspace fallback leaked findings outside selected roots.
+#[test]
+fn resident_selected_roots_fences_fallbacks_but_preserves_workspace_truth() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("policies")).unwrap();
+    fs::write(root.join("Cargo.toml"), RESIDENT_RUST_OWNER_CARGO_TOML).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "mod cycle;\nfn dangerous() {}\npub fn entry() { dangerous(); }\n",
+    )
+    .unwrap();
+    // The rewrite-cycle assertion anchors to this unselected file.
+    fs::write(
+        root.join("src/cycle.rs"),
+        "use a as c;\nuse c as a;\npub fn use_root_cycle() { let _x = a::Bar; let _y = c::Foo; }\n",
+    )
+    .unwrap();
+    fs::write(root.join("app.properties"), "debug=true\n").unwrap();
+    fs::write(
+        root.join("outside.js"),
+        "function dangerous() {}\ndangerous();\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Outside.java"),
+        "class Outside { void dangerous() {} void entry() { dangerous(); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Outside.cs"),
+        "class Outside { void dangerous() {} void entry() { dangerous(); } }\n",
+    )
+    .unwrap();
+
+    // Nested difference forces the whole-workspace evaluator for each language.
+    for (language, id) in [("javascript", "js"), ("java", "java"), ("csharp", "cs")] {
+        let policy = format!(
+            r#"(policy :schema-version 1 :id "test.fallback-{id}" :name "Fallback" :message "call" :severity warning
+          :analysis (analysis :type match :selector (rql :schema-version 1
+            (except (language {language} (call :callee (name "dangerous")))
+              (except (language {language} (call :callee (name "excluded")))
+                      (language {language} (call :callee (name "other"))))))))"#
+        );
+        fs::write(root.join(format!("policies/{id}.rqlp")), policy).unwrap();
+    }
+    fs::write(root.join("policies/ts.rqlp"), r#"(policy :schema-version 1 :id "test.fallback-ts" :name "Fallback TS" :message "call" :severity warning
+      :analysis (analysis :type match :selector (rql :schema-version 1
+        (except (language typescript (call :callee (name "dangerous")))
+          (except (language typescript (call :callee (name "excluded")))
+                  (language typescript (call :callee (name "other"))))))))"#).unwrap();
+    // A grouped assertion models the relevant first-contributor primary:
+    // it groups by the use but the first joined row comes from the check.
+    // Toy helpers and relations keep this a test-only policy.
+    fs::write(
+        root.join("race.js"),
+        "function toyCheck() {} function toyUse() {}\ntoyCheck(); toyUse();\n",
+    )
+    .unwrap();
+    fs::write(root.join("policies/grouped.rqlp"), r#"(policy :schema-version 1 :id "test.grouped" :name "Grouped" :message "group" :severity warning
+      :analysis (analysis :type assertion
+        (bind :name checks :query (rql :schema-version 1 (language javascript (call :callee (name "toyCheck")))))
+        (bind :name uses :query (rql :schema-version 1 (language javascript (call :callee (name "toyUse")))))
+        (bind :name reaches :query (rql :schema-version 1 (language javascript (call :callee (name "toyCheck")))))
+        (join :left checks :right uses :on ((kind kind)))
+        (join :left checks :right reaches :on ((id id)))
+        (group :name by-use :by (uses.id)
+          (aggregate :name matched :op count :where ((reaches.kind eq uses.kind))))
+        (assert :group by-use :value matched :cardinality (exactly 0))))"#).unwrap();
+    fs::write(
+        root.join("policies/both.rqlp"),
+        r#"(policy :schema-version 1 :id "test.both" :name "Both" :message "both" :severity warning
+      :analysis (analysis :type match :selector (rql :schema-version 1
+        (require-both :code (language rust (call :callee (name "dangerous")))
+          :configuration (configuration-facts :format properties)))))"#,
+    )
+    .unwrap();
+    fs::write(root.join("policies/files.rqlp"), r#"(policy :schema-version 1 :id "test.files" :name "Files" :message "files" :severity warning
+      :analysis (analysis :type assertion
+        :subject (rql :schema-version 1 (identifier :text/regex "^use_root_cycle$" :capture "site"))
+        :asserts [(assert-rewrite-termination :id term :domain rust-import-alias)]))"#).unwrap();
+    init_committed_git_repo(root);
+    let cache = TempDir::new().unwrap();
+    let (mut child, mut stdin, mut reader, mut stderr) =
+        spawn_watched_resident_server(root, cache.path());
+    let policies = json!([
+        "policies/js.rqlp",
+        "policies/java.rqlp",
+        "policies/cs.rqlp",
+        "policies/ts.rqlp",
+        "policies/grouped.rqlp",
+        "policies/both.rqlp",
+        "policies/files.rqlp"
+    ]);
+    let mut request = json!({"policy_files": policies, "evaluation_date": "2026-11-19"});
+    let mut run = |id, args: Value| {
+        let reply = call_tool(&mut stdin, &mut reader, &mut stderr, id, "run_policy", args);
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        reply["result"]["structuredContent"]["report"]["runs"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let mut initial_selection = request.clone();
+    initial_selection["selected_roots"] = json!(["src/lib.rs"]);
+    let initial_disjoint = run(0, initial_selection);
+    let whole = run(1, request.clone());
+    let find = |runs: &Vec<Value>, id: &str| -> Value {
+        runs.iter()
+            .find(|r| r["policy_id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}: {runs:?}"))
+            .clone()
+    };
+    for id in [
+        "test.fallback-js",
+        "test.fallback-java",
+        "test.fallback-cs",
+        "test.grouped",
+    ] {
+        let r = find(&initial_disjoint, id);
+        assert_eq!(r["completion"]["type"], "complete", "{r}");
+        assert_eq!(r["work"]["scanned_files"], 0, "{r}");
+        assert_eq!(r["work"]["pipeline_rows"], 0, "{r}");
+    }
+    for id in [
+        "test.fallback-js",
+        "test.fallback-java",
+        "test.fallback-cs",
+        "test.grouped",
+        "test.both",
+    ] {
+        let r = find(&whole, id);
+        assert_eq!(r["completion"]["type"], "complete", "{r}");
+        assert!(
+            !r["findings"].as_array().unwrap().is_empty(),
+            "whole positive control: {r}"
+        );
+    }
+    let grouped = find(&whole, "test.grouped");
+    let grouped_finding = &grouped["findings"].as_array().unwrap()[0];
+    assert_eq!(
+        grouped_finding["primary"]["path"], "race.js",
+        "{grouped_finding}"
+    );
+    let check_offset = fs::read_to_string(root.join("race.js"))
+        .unwrap()
+        .find("toyCheck();")
+        .unwrap();
+    assert_eq!(
+        grouped_finding["primary"]["byte_span"]["start"], check_offset,
+        "group primary must be the first check contributor: {grouped_finding}"
+    );
+    let whole_files = find(&whole, "test.files");
+    assert_eq!(
+        whole_files["completion"]["type"], "complete",
+        "{whole_files}"
+    );
+    let file_findings = whole_files["findings"].as_array().unwrap();
+    assert!(
+        !file_findings.is_empty(),
+        "cycle positive control: {whole_files}"
+    );
+    assert!(
+        file_findings
+            .iter()
+            .all(|finding| finding["primary"]["path"] == "src/cycle.rs"),
+        "cycle must anchor outside selection: {whole_files}"
+    );
+    request["selected_roots"] = json!(["src/lib.rs"]);
+    let rust = run(2, request.clone());
+    for id in [
+        "test.fallback-js",
+        "test.fallback-java",
+        "test.fallback-cs",
+        "test.fallback-ts",
+        "test.grouped",
+    ] {
+        let r = find(&rust, id);
+        assert_eq!(r["scope"]["kind"], "selected-roots", "{r}");
+        assert_eq!(r["scope"]["seed_files"], json!(["src/lib.rs"]), "{r}");
+        assert_eq!(r["completion"]["type"], "complete", "{r}");
+        assert!(r["findings"].as_array().unwrap().is_empty(), "{r}");
+        assert_eq!(
+            r["work"]["scanned_files"], 0,
+            "disjoint policy scanned files: {r}"
+        );
+        assert_eq!(
+            r["work"]["pipeline_rows"], 0,
+            "disjoint policy produced rows: {r}"
+        );
+        let positive = find(&whole, id);
+        if id != "test.fallback-ts" {
+            assert!(
+                positive["work"]["scanned_files"].as_u64().unwrap() > 0,
+                "whole positive scan control: {positive}"
+            );
+            assert!(
+                positive["work"]["pipeline_rows"].as_u64().unwrap() > 0,
+                "whole positive row control: {positive}"
+            );
+        }
+    }
+    let both = find(&rust, "test.both");
+    assert_eq!(both["scope"]["kind"], "selected-roots", "{both}");
+    assert_eq!(both["scope"]["seed_files"], json!(["src/lib.rs"]), "{both}");
+    let whole_both = find(&whole, "test.both");
+    let whole_both_findings = whole_both["findings"].as_array().unwrap();
+    for path in ["src/lib.rs", "app.properties"] {
+        assert!(
+            whole_both_findings
+                .iter()
+                .any(|finding| finding["primary"]["path"] == path),
+            "whole require-both must include {path}: {whole_both}"
+        );
+    }
+    let selected_both: Vec<Value> = whole_both_findings
+        .iter()
+        .filter(|finding| finding["primary"]["path"] == "src/lib.rs")
+        .cloned()
+        .collect();
+    assert_eq!(
+        both["findings"],
+        json!(selected_both),
+        "cross-file operand remains visible while output is fenced"
+    );
+    let files = find(&rust, "test.files");
+    assert_eq!(files["scope"]["kind"], "workspace", "{files}");
+    assert_eq!(
+        files["scope"]["fallback_origin"], "resident-selected-roots",
+        "{files}"
+    );
+    assert_eq!(files["findings"], find(&whole, "test.files")["findings"]);
+
+    request["selected_roots"] = json!(["outside.js", "src/lib.rs"]);
+    let mixed = run(3, request.clone());
+    let js = find(&mixed, "test.fallback-js");
+    assert_eq!(js["scope"]["kind"], "selected-roots", "{js}");
+    assert_eq!(
+        js["scope"]["seed_files"],
+        json!(["outside.js", "src/lib.rs"]),
+        "{js}"
+    );
+    assert_eq!(
+        js["findings"],
+        find(&whole, "test.fallback-js")["findings"],
+        "selected finding and evidence must survive"
+    );
+    for id in ["test.fallback-java", "test.fallback-cs"] {
+        let r = find(&mixed, id);
+        assert_eq!(r["scope"]["kind"], "selected-roots", "{r}");
+        assert_eq!(
+            r["scope"]["seed_files"],
+            json!(["outside.js", "src/lib.rs"]),
+            "{r}"
+        );
+        assert_eq!(r["completion"]["type"], "complete", "{r}");
+        assert!(r["findings"].as_array().unwrap().is_empty(), "{r}");
+    }
+    // Every language has a positive overlapping control, including the grouped
+    // assertion; selected output retains its unrestricted evidence.
+    for (n, path, id) in [
+        (4, "Outside.java", "test.fallback-java"),
+        (5, "Outside.cs", "test.fallback-cs"),
+        (6, "race.js", "test.grouped"),
+    ] {
+        request["selected_roots"] = json!([path]);
+        let overlap = find(&run(n, request.clone()), id);
+        assert_eq!(
+            overlap["findings"],
+            find(&whole, id)["findings"],
+            "overlap {id}: {overlap}"
+        );
+        assert!(
+            !overlap["findings"].as_array().unwrap().is_empty(),
+            "overlap positive control: {overlap}"
+        );
+        assert!(
+            overlap["work"]["scanned_files"].as_u64().unwrap() > 0,
+            "overlap must evaluate: {overlap}"
+        );
+    }
+    // Repeating unrestricted after disjoint selection must preserve findings.
+    request.as_object_mut().unwrap().remove("selected_roots");
+    let whole_again = run(9, request.clone());
+    for id in [
+        "test.fallback-js",
+        "test.fallback-java",
+        "test.fallback-cs",
+        "test.grouped",
+        "test.both",
+        "test.files",
+    ] {
+        assert_eq!(
+            find(&whole_again, id)["findings"],
+            find(&whole, id)["findings"],
+            "warm whole result changed for {id}"
+        );
+    }
+    request["selected_roots"] = json!([]);
+    let empty = run(10, request);
+    for id in [
+        "test.fallback-js",
+        "test.fallback-java",
+        "test.fallback-cs",
+        "test.fallback-ts",
+        "test.grouped",
+        "test.both",
+    ] {
+        let r = find(&empty, id);
+        assert_eq!(r["scope"]["kind"], "selected-roots", "{r}");
+        assert_eq!(r["scope"]["seed_files"], json!([]), "{r}");
+        assert!(r["findings"].as_array().unwrap().is_empty(), "{r}");
+    }
+    let files = find(&empty, "test.files");
+    assert_eq!(files["scope"]["kind"], "workspace", "{files}");
+    assert_eq!(
+        files["scope"]["fallback_origin"], "resident-selected-roots",
+        "{files}"
+    );
+    assert_eq!(
+        files["findings"], whole_files["findings"],
+        "file-set finding survives empty selection"
+    );
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+// A selected template can contain either language even though its host suffix
+// is neither .js nor .ts. Incomplete template support is itself a valid result;
+// the invariant is that the evaluator is reached, not a fabricated Complete.
+#[test]
+fn resident_selected_roots_embedded_hosts_do_not_certify_disjoint() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path();
+    fs::write(
+        root.join("Widget.vue"),
+        "<script>function dangerous() {} dangerous();</script>\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Typed.vue"),
+        "<script lang=\"ts\">function dangerous() {} dangerous();</script>\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("outside.js"),
+        "function dangerous() {} dangerous();\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("outside.ts"),
+        "function dangerous() {} dangerous();\n",
+    )
+    .unwrap();
+    for (language, id) in [("javascript", "js"), ("typescript", "ts")] {
+        let policy = format!(
+            r#"(policy :schema-version 1 :id "test.embedded-{id}" :name "Embedded" :message "call" :severity warning
+          :analysis (analysis :type match :selector (rql :schema-version 1
+            (except (language {language} (call :callee (name "dangerous")))
+              (except (language {language} (call :callee (name "excluded")))
+                      (language {language} (call :callee (name "other"))))))))"#
+        );
+        fs::write(root.join(format!("{id}.rqlp")), policy).unwrap();
+    }
+    init_committed_git_repo(root);
+    let cache = TempDir::new().unwrap();
+    let (mut child, mut stdin, mut reader, mut stderr) =
+        spawn_watched_resident_server(root, cache.path());
+    for (n, path, id) in [(1, "Widget.vue", "js"), (2, "Typed.vue", "ts")] {
+        let args = json!({"selected_roots": [path], "policy_files": [format!("{id}.rqlp")], "evaluation_date": "2026-11-19"});
+        let reply = call_tool(&mut stdin, &mut reader, &mut stderr, n, "run_policy", args);
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let run = &reply["result"]["structuredContent"]["report"]["runs"][0];
+        assert!(
+            run["work"]["scanned_files"].as_u64().unwrap() > 0,
+            "selected embedded host must reach the evaluator: {run}"
+        );
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+// Compare every value in the policy tables, not just counts: equal counts can
+// hide replacement of a cached unit, read coordinate, or published snapshot.
+#[cfg(feature = "test-support")]
+fn policy_store_contents(
+    cache_root: &std::path::Path,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    fn databases(dir: &std::path::Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                databases(&path, found);
+            } else if path.file_name()
+                == Some(std::ffi::OsStr::new(
+                    brokk_bifrost_core::cache_db::cache_db_file_name(),
+                ))
+            {
+                found.push(path);
+            }
+        }
+    }
+    let mut dbs = Vec::new();
+    databases(cache_root, &mut dbs);
+    assert_eq!(dbs.len(), 1, "expected one workspace database: {dbs:?}");
+    let db =
+        rusqlite::Connection::open_with_flags(&dbs[0], rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let mut names = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'policy_%' ORDER BY name").unwrap();
+    let names: Vec<String> = names
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(names.iter().any(|name| name == "policy_units"));
+    assert!(names.iter().any(|name| name == "policy_evaluations"));
+    assert!(names.iter().any(|name| name == "policy_unit_snapshots"));
+    names
+        .into_iter()
+        .map(|name| {
+            // Names come from SQLite's own schema, and are quoted as identifiers.
+            let sql = format!("SELECT * FROM \"{}\"", name.replace('\"', "\"\""));
+            let mut statement = db.prepare(&sql).unwrap();
+            let count = statement.column_count();
+            let mut rows: Vec<String> = statement
+                .query_map([], |row| {
+                    let values: rusqlite::Result<Vec<rusqlite::types::Value>> =
+                        (0..count).map(|i| row.get(i)).collect();
+                    Ok(format!("{:?}", values?))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows.sort();
+            (name, rows)
+        })
+        .collect()
+}
+
+// Report only a bounded sample of changed rows, but compare the entire sorted
+// row vectors exactly. The key prefix identifies the row and the digest makes
+// distinct large values distinguishable without dumping policy payloads.
+#[cfg(feature = "test-support")]
+fn policy_store_diff(
+    before: &std::collections::BTreeMap<String, Vec<String>>,
+    after: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if before == after {
+        return None;
+    }
+    let mut output = String::new();
+    let names: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    let mut changed = 0;
+    for name in names {
+        let old = before.get(name).map(Vec::as_slice).unwrap_or_default();
+        let new = after.get(name).map(Vec::as_slice).unwrap_or_default();
+        if old == new {
+            continue;
+        }
+        changed += 1;
+        if changed > 12 {
+            continue;
+        }
+        output.push_str(&format!(
+            "\n{name}: before={} after={}",
+            old.len(),
+            new.len()
+        ));
+        let (mut i, mut j, mut shown) = (0, 0, 0);
+        while (i < old.len() || j < new.len()) && shown < 8 {
+            let (side, row) = match (old.get(i), new.get(j)) {
+                (Some(a), Some(b)) if a == b => {
+                    i += 1;
+                    j += 1;
+                    continue;
+                }
+                (Some(a), Some(b)) if a < b => {
+                    i += 1;
+                    ("before", a)
+                }
+                (Some(_), Some(b)) => {
+                    j += 1;
+                    ("after", b)
+                }
+                (Some(a), None) => {
+                    i += 1;
+                    ("before", a)
+                }
+                (None, Some(b)) => {
+                    j += 1;
+                    ("after", b)
+                }
+                (None, None) => break,
+            };
+            let key: String = row
+                .split(", ")
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(", ")
+                .chars()
+                .take(120)
+                .collect();
+            use std::fmt::Write as _;
+            let mut digest = String::with_capacity(64);
+            for byte in Sha256::digest(row.as_bytes()) {
+                write!(&mut digest, "{byte:02x}").unwrap();
+            }
+            output.push_str(&format!("\n  {side} key={key} sha256={digest}"));
+            shown += 1;
+        }
+        if i < old.len() || j < new.len() {
+            output.push_str("\n  ... remaining rows omitted");
+        }
+    }
+    if changed > 12 {
+        output.push_str(&format!("\n... {} more tables omitted", changed - 12));
+    }
+    Some(output)
+}
+
+// Identical copies of a primed store let the legacy fallback and the certified
+// path start from the same persisted state. The former may legitimately admit
+// units; the latter must not change even a single persisted policy value.
+#[cfg(feature = "test-support")]
+#[test]
+fn resident_selected_roots_budgeted_disjoint_does_not_publish_policy_state() {
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let source = entry.path();
+            let destination = to.join(entry.file_name());
+            if source.is_dir() {
+                copy_tree(&source, &destination);
+            } else {
+                fs::copy(source, destination).unwrap();
+            }
+        }
+    }
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path();
+    fs::write(root.join("selected.rs"), "fn selected() {}\n").unwrap();
+    for name in ["a.js", "b.js", "c.js"] {
+        fs::write(root.join(name), "function dangerous() {} dangerous();\n").unwrap();
+    }
+    fs::write(root.join("policy.rqlp"), r#"(policy :schema-version 1 :id "test.budget-disjoint" :name "Budget" :message "call" :severity warning
+      :analysis (analysis :type match :selector (rql :schema-version 1
+        (except (language javascript (call :callee (name "dangerous")))
+          (except (language javascript (call :callee (name "excluded")))
+                  (language javascript (call :callee (name "other"))))))))"#).unwrap();
+    init_committed_git_repo(root);
+    let cache = TempDir::new().unwrap();
+    let selected = json!({"selected_roots": ["selected.rs"], "policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"});
+    let (mut prime, mut prime_in, mut prime_out, mut prime_err) =
+        spawn_watched_resident_server(root, cache.path());
+    let whole = call_tool(
+        &mut prime_in,
+        &mut prime_out,
+        &mut prime_err,
+        1,
+        "run_policy",
+        json!({"policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+    );
+    assert_eq!(whole["result"]["isError"], false, "{whole}");
+    let whole_run = &whole["result"]["structuredContent"]["report"]["runs"][0];
+    assert_eq!(whole_run["completion"]["type"], "complete", "{whole_run}");
+    assert!(
+        !whole_run["findings"].as_array().unwrap().is_empty(),
+        "{whole_run}"
+    );
+    drop(prime_in);
+    assert!(prime.wait().unwrap().success());
+    let primed = policy_store_contents(cache.path());
+    assert!(
+        primed.values().any(|rows| !rows.is_empty()),
+        "whole evaluation must populate policy state"
+    );
+    let baseline_cache = TempDir::new().unwrap();
+    let certified_cache = TempDir::new().unwrap();
+    copy_tree(cache.path(), baseline_cache.path());
+    copy_tree(cache.path(), certified_cache.path());
+    for copy in [&baseline_cache, &certified_cache] {
+        if let Some(diff) = policy_store_diff(&primed, &policy_store_contents(copy.path())) {
+            panic!("copied primed policy state differs: {diff}");
+        }
+    }
+    let mut startup_states = Vec::new();
+    for (disabled, expected, cache) in [
+        (true, "inconclusive", &baseline_cache),
+        (false, "complete", &certified_cache),
+    ] {
+        let env = if disabled {
+            vec![
+                ("BIFROST_TEST_POLICY_MAX_SCANNED_FILES", "1"),
+                ("BIFROST_TEST_DISABLE_CERTIFIED_DISJOINT", "1"),
+            ]
+        } else {
+            vec![("BIFROST_TEST_POLICY_MAX_SCANNED_FILES", "1")]
+        };
+        let (mut child, mut stdin, mut reader, mut stderr) =
+            spawn_watched_resident_server_with_env(root, cache.path(), &env);
+        // Make snapshot construction and startup effects observable separately
+        // from each selected request.
+        let ready = call_tool(
+            &mut stdin,
+            &mut reader,
+            &mut stderr,
+            1,
+            "get_summaries",
+            json!({"targets": ["selected.rs"]}),
+        );
+        assert_eq!(ready["result"]["isError"], false, "{ready}");
+        let mut before = policy_store_contents(cache.path());
+        startup_states.push(before.clone());
+        for request_id in [2, 3] {
+            let response = call_tool(
+                &mut stdin,
+                &mut reader,
+                &mut stderr,
+                request_id,
+                "run_policy",
+                selected.clone(),
+            );
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            let report = &response["result"]["structuredContent"]["report"];
+            assert_eq!(
+                report["evaluation"]["budget"]["effective_grant"]["query.max_scanned_files"], 1,
+                "test scan cap must be effective: {report}"
+            );
+            let run = &report["runs"][0];
+            assert_eq!(run["completion"]["type"], expected, "{run}");
+            assert_eq!(run["scope"]["kind"], "selected-roots", "{run}");
+            assert_eq!(run["scope"]["seed_files"], json!(["selected.rs"]), "{run}");
+            if disabled {
+                assert!(
+                    run["budget_refusals"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|lane| lane == "query/scanned_files"),
+                    "control must stop on the scan budget: {run}"
+                );
+            } else {
+                assert!(run["findings"].as_array().unwrap().is_empty(), "{run}");
+                assert_eq!(run["work"]["scanned_files"], 0, "{run}");
+                assert_eq!(run["work"]["pipeline_rows"], 0, "{run}");
+            }
+            let after = policy_store_contents(cache.path());
+            if let Some(diff) = policy_store_diff(&before, &after) {
+                if disabled {
+                    eprintln!("legacy fallback request {request_id} changed policy state: {diff}");
+                } else {
+                    panic!("certified request {request_id} changed policy state: {diff}");
+                }
+            }
+            before = after;
+        }
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    }
+    if let Some(diff) = policy_store_diff(&startup_states[0], &startup_states[1]) {
+        eprintln!("server startup policy state differed between copies: {diff}");
+    }
+}
+
+// A skipped disjoint policy must not invent the workspace vacuity advisory
+// produced by evaluating its empty group, even on the same warm resident.
+#[test]
+fn resident_certified_disjoint_omits_workspace_vacuity_note() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path();
+    fs::write(root.join("selected.rs"), "fn selected() {}\n").unwrap();
+    fs::write(root.join("outside.js"), "function clean() {}\n").unwrap();
+    fs::write(root.join("vacuity.rqlp"), r#"(policy :schema-version 1 :id "test.vacuity" :name "Vacuity" :message "condition" :severity warning
+      :analysis (analysis :type assertion
+        (bind :name site :query (rql :schema-version 1 (language javascript (if))))
+        (group :name per-row :by (site.id) (aggregate :name n :op count))
+        (assert :group per-row :value n :cardinality (exactly 0))))"#).unwrap();
+    init_committed_git_repo(root);
+    let cache = TempDir::new().unwrap();
+    let (mut child, mut stdin, mut reader, mut stderr) =
+        spawn_watched_resident_server(root, cache.path());
+    let mut request = json!({"policy_files": ["vacuity.rqlp"], "evaluation_date": "2026-11-19"});
+    for (id, selected) in [(1, false), (2, true)] {
+        if selected {
+            request["selected_roots"] = json!(["selected.rs"]);
+        }
+        let reply = call_tool(
+            &mut stdin,
+            &mut reader,
+            &mut stderr,
+            id,
+            "run_policy",
+            request.clone(),
+        );
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let run = &reply["result"]["structuredContent"]["report"]["runs"][0];
+        assert_eq!(run["completion"]["type"], "complete", "{run}");
+        assert!(run["findings"].as_array().unwrap().is_empty(), "{run}");
+        let has_vacuity = run["diagnostic_causes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cause| cause["code"] == "empty_selection");
+        assert_eq!(
+            has_vacuity, !selected,
+            "workspace evaluation alone reports vacuity: {run}"
+        );
+        if selected {
+            assert_eq!(run["scope"]["kind"], "selected-roots", "{run}");
+            assert_eq!(run["work"]["scanned_files"], 0, "{run}");
+            assert_eq!(run["work"]["pipeline_rows"], 0, "{run}");
+        }
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }

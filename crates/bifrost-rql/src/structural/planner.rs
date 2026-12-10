@@ -240,6 +240,7 @@ pub(crate) fn comparison_chain_role_demands<'a>(
     for (pattern, opaque) in std::iter::once((&seed.root, false))
         .chain(seed.inside.iter().map(|pattern| (pattern, false)))
         .chain(seed.inside_decl.iter().map(|pattern| (pattern, false)))
+        .chain(seed.inside_iteration.iter().map(|pattern| (pattern, false)))
         .chain(seed.not_inside.iter().map(|pattern| (pattern, true)))
     {
         if !step() {

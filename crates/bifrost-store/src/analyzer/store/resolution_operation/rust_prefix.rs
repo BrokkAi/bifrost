@@ -140,6 +140,7 @@ impl RustQualifiedPrefixResolution {
                 ResolutionIncompleteReason::OpenBoundary {
                     semantic,
                     status: BoundaryStatus::WorkspaceLocal,
+                    ..
                 } if identities.named_reason(*semantic).is_some_and(|(name, _)| {
                     name == super::rust_crate_context::ROOT_ROUTE_COVERAGE_UNAVAILABLE
                 }) =>
@@ -425,6 +426,7 @@ mod route_ownership_tests {
         let cause = |semantic| ResolutionIncompleteReason::OpenBoundary {
             semantic,
             status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+            provenance: None,
         };
         let completion = ResolutionCompletion::incomplete([cause(direct), cause(ancestor)]);
         let identities = SelectedContextIdentities::new();

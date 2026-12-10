@@ -8,11 +8,11 @@ mod php_tests {
 
     use brokk_bifrost_php_analysis::analyzer::php::source_storage::PhpSourceStorage;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::StoreError;
+    use brokk_bifrost_store::analyzer::store::StoreError;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
@@ -51,7 +51,7 @@ function make(?PackageAlias $value): Child { return new Child(); }
         let oid = oid_for(SOURCE.as_bytes());
         let path = fixture.root().join("php-source.db");
         {
-            let store = AnalyzerStore::open_persistent(&path).unwrap();
+            let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
             store
                 .write_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "php"),
@@ -61,15 +61,16 @@ function make(?PackageAlias $value): Child { return new Child(); }
                 .unwrap();
             store
             .conn
-            .execute(move |conn| {
+            .execute_fixture(move |conn| {
                 let mut statement = conn.prepare(
                     "SELECT imports.alias, imports.identifier
-                       FROM source_php_aliases AS aliases
+                       FROM source_php_arenas AS arena,
+                            json_each(arena.payload_jsonb, '$[1]') AS aliases
                        JOIN source_imports AS imports
-                         ON imports.blob_id = aliases.blob_id
-                        AND imports.import_id = aliases.source_import_id
-                      WHERE aliases.blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = 'php')
-                      ORDER BY aliases.alias_id",
+                         ON imports.blob_id = arena.blob_id
+                        AND imports.import_id = json_extract(aliases.value, '$[0]')
+                      WHERE arena.blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = 'php')
+                      ORDER BY aliases.key",
                 )?;
                 let rows = statement
                     .query_map([oid.to_string()], |row| {
@@ -96,9 +97,9 @@ function make(?PackageAlias $value): Child { return new Child(); }
             .unwrap();
         }
         std::fs::remove_file(file.abs_path()).unwrap();
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let generation = store.current_generation("php").unwrap();
-        let (first, mounted) = brokk_bifrost_analysis::analyzer::store::source_facts::assert_source_facts_match_across_mounts(
+        let (first, mounted) = brokk_bifrost_store::analyzer::store::source_facts::assert_source_facts_match_across_mounts(
         &store,
         generation,
         &file,
@@ -129,20 +130,22 @@ function make(?PackageAlias $value): Child { return new Child(); }
                 .flatten()
                 .all(|unit| unit.source() == &second)
         );
-        brokk_bifrost_analysis::analyzer::store::source_facts::assert_source_read_cancellation_retries(|cancellation| {
-        store.php_source_facts(oid, generation, &PhpAdapter, &file, cancellation)
-    });
+        brokk_bifrost_store::analyzer::store::source_facts::assert_source_read_cancellation_retries(
+            |cancellation| {
+                store.php_source_facts(oid, generation, &PhpAdapter, &file, cancellation)
+            },
+        );
     }
 
     #[test]
-    fn php_source_publication_rejects_invalid_context_and_sealed_mutation() {
+    fn php_source_publication_rejects_invalid_context() {
         let fixture = InlineTestProject::with_language(Language::Php)
             .file("types.php", SOURCE)
             .build();
         let file = fixture.file("types.php");
         let state = parse_state(&PhpAdapter, &file);
         let oid = oid_for(SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("php").unwrap();
         store
             .write_parsed_blob(
@@ -151,30 +154,60 @@ function make(?PackageAlias $value): Child { return new Child(); }
                 &state,
             )
             .unwrap();
-        store
-        .conn
-        .execute_fixture(|conn| {
-            assert!(
-                conn.execute("UPDATE source_php_contexts SET namespace = namespace", [])
-                    .is_err()
-            );
-            assert!(
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.conn.execute(|conn| {
                 conn.execute(
-                    "UPDATE source_php_manifests SET payload_bytes = payload_bytes",
-                    []
+                    "UPDATE source_language_manifests SET payload_bytes = payload_bytes WHERE family=5",
+                    [],
                 )
-                .is_err()
+            })
+        }));
+        assert!(rejected.is_err());
+        assert!(
+            store
+                .php_source_facts(oid, generation, &PhpAdapter, &file, &|| true)
+                .unwrap()
+                .is_some()
+        );
+        // A link outside the context arena, an unknown tag and a malformed
+        // payload each fail closed rather than reach a reader.
+        for corruption in [
+            "jsonb_set(payload_jsonb, '$[2][0][2]', 99)",
+            "jsonb_set(payload_jsonb, '$[2][0][1]', 99)",
+            "jsonb_set(payload_jsonb, '$[2][0][6]', 1)",
+            "jsonb_set(payload_jsonb, '$[0]', jsonb('{}'))",
+            "jsonb('[]')",
+        ] {
+            store
+                .conn
+                .execute_fixture(move |conn| {
+                    conn.execute_batch(&format!(
+                        "UPDATE source_php_arenas SET payload_jsonb = {corruption};"
+                    ))?;
+                    Ok::<_, StoreError>(())
+                })
+                .unwrap();
+            assert!(
+                store
+                    .php_source_facts(oid, generation, &PhpAdapter, &file, &|| true)
+                    .is_err(),
+                "corrupt arena was accepted: {corruption}"
             );
-            conn.execute_batch(
-                "DROP TRIGGER source_php_declarations_no_update_after_seal;",
-            )?;
-            assert!(conn.execute(
-                "UPDATE source_php_declarations SET context_id = (SELECT MAX(context_id) + 1 FROM source_php_contexts)",
-                [],
-            ).is_err());
-            Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
-        })
-        .unwrap();
+            store
+                .conn
+                .execute_fixture(|conn| {
+                    conn.execute("DELETE FROM blobs", [])?;
+                    Ok::<_, StoreError>(())
+                })
+                .unwrap();
+            store
+                .write_parsed_blob(
+                    &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "php"),
+                    &PhpAdapter,
+                    &state,
+                )
+                .unwrap();
+        }
         assert!(
             store
                 .php_source_facts(oid, generation, &PhpAdapter, &file, &|| true)
@@ -191,7 +224,7 @@ function make(?PackageAlias $value): Child { return new Child(); }
         let file = fixture.file("types.php");
         let state = parse_state(&PhpAdapter, &file);
         let oid = oid_for(SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("php").unwrap();
         store
             .write_parsed_blob(
@@ -202,7 +235,7 @@ function make(?PackageAlias $value): Child { return new Child(); }
             .unwrap();
         store
         .conn
-        .execute(|conn| {
+        .execute_fixture(|conn| {
             conn.execute_batch("DROP TRIGGER source_fact_manifests_no_reopen; UPDATE source_fact_manifests SET publication_state = 'building';")?;
             Ok::<_, StoreError>(())
         })
@@ -226,7 +259,7 @@ function make(?PackageAlias $value): Child { return new Child(); }
         let populated_state = parse_state(&PhpAdapter, &populated_file);
         let empty_oid = oid_for(empty_state.source.as_bytes());
         let populated_oid = oid_for(SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("php").unwrap();
         store
             .write_parsed_blob(
@@ -263,25 +296,21 @@ function make(?PackageAlias $value): Child { return new Child(); }
         store
             .conn
             .execute_fixture(|conn| {
-                let writes: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM source_php_writes", [], |row| {
-                        row.get(0)
-                    })?;
+                let writes: i64 = conn.query_row(
+                    "SELECT SUM(json_array_length(payload_jsonb, '$[3]')) FROM source_php_arenas",
+                    [],
+                    |row| row.get(0),
+                )?;
                 assert!(writes > 0);
                 conn.execute("DELETE FROM blobs", [])?;
-                for table in [
-                    "source_php_writes",
-                    "source_php_declarations",
-                    "source_php_aliases",
-                    "source_php_manifests",
-                ] {
+                for table in ["source_php_arenas", "source_php_manifests"] {
                     let count: i64 =
                         conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
                             row.get(0)
                         })?;
                     assert_eq!(count, 0, "blob deletion must cascade {table}");
                 }
-                Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
             })
             .unwrap();
     }
@@ -293,7 +322,7 @@ function make(?PackageAlias $value): Child { return new Child(); }
             .build();
         let file = fixture.file("types.php");
         let state = parse_state(&PhpAdapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("php").unwrap();
         let oid = oid_for(SOURCE.as_bytes());
         store
@@ -313,7 +342,7 @@ function make(?PackageAlias $value): Child { return new Child(); }
                 )
                 .unwrap();
         }
-        brokk_bifrost_analysis::analyzer::store::source_facts::assert_source_lookup_plan(
+        brokk_bifrost_store::analyzer::store::source_facts::assert_source_lookup_plan(
             &store,
             |conn| {
                 conn.prepare(&format!(
@@ -325,8 +354,9 @@ function make(?PackageAlias $value): Child { return new Child(); }
                     rusqlite::params![
                         oid.to_string(),
                         generation.get(),
-                        1,
-                        brokk_bifrost_analysis::analyzer::store::source_facts::SOURCE_FACTS_VERSION
+                        brokk_bifrost_core::analyzer::php_facts::PHP_SOURCE_FACTS_VERSION,
+                        brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Php).facts_version,
+                            brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Php).witness.as_ref().map(|w| w.as_slice())
                     ],
                     |row| row.get::<_, String>(3),
                 )
@@ -351,7 +381,7 @@ function make(?PackageAlias $value): Child { return new Child(); }
         let file = fixture.file("empty.php");
         let mut state = parse_state(&PhpAdapter, &file);
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("php").unwrap();
         let facts = state.source_facts.as_mut().unwrap().php.take().unwrap();
         assert!(
@@ -380,15 +410,24 @@ function make(?PackageAlias $value): Child { return new Child(); }
                 .declarations
                 .is_empty()
         );
-        store.conn.execute_fixture(|conn| {
-        conn.execute("UPDATE blob_meta SET is_complete = 0", [])?;
-        assert!(conn.execute("UPDATE blob_meta SET php_source_version = NULL", []).is_err());
-        conn.execute("UPDATE blob_meta SET is_complete = 1", [])?;
-        conn.execute_batch("DROP TRIGGER source_php_manifests_no_delete_after_seal; DELETE FROM source_php_manifests;")?;
-        let available: i64 = conn.query_row("SELECT available FROM source_fact_readiness", [], |row| row.get(0))?;
-        assert_eq!(available, 0);
-        Ok::<_, StoreError>(())
-    }).unwrap();
+        store
+            .conn
+            .execute_fixture(|conn| {
+                conn.execute("UPDATE blob_meta SET is_complete = 0", [])?;
+                assert!(
+                    conn.execute("UPDATE blob_meta SET php_source_version = NULL", [])
+                        .is_err()
+                );
+                conn.execute("UPDATE blob_meta SET is_complete = 1", [])?;
+                conn.execute_batch("DELETE FROM source_language_manifests WHERE family=5;")?;
+                let available: i64 =
+                    conn.query_row("SELECT available FROM source_fact_readiness", [], |row| {
+                        row.get(0)
+                    })?;
+                assert_eq!(available, 0);
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
         assert!(
             store
                 .php_source_facts(oid, generation, &PhpAdapter, &file, &|| true)
@@ -417,7 +456,7 @@ function make(?PackageAlias $value): Child { return new Child(); }
         let file = fixture.file("types.php");
         let state = parse_state(&PhpAdapter, &file);
         let oid = oid_for(SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("php").unwrap();
         store
             .write_parsed_blob(
@@ -426,12 +465,11 @@ function make(?PackageAlias $value): Child { return new Child(); }
                 &state,
             )
             .unwrap();
-        brokk_bifrost_analysis::analyzer::store::source_facts::assert_reader_rejects_tampering(
+        brokk_bifrost_store::analyzer::store::source_facts::assert_reader_rejects_tampering(
             || {
                 store.conn.execute_fixture(|conn| {
                     conn.execute_batch(
-                        "DROP TRIGGER source_php_manifests_no_update_after_seal;
-                     UPDATE source_php_manifests SET payload_bytes = payload_bytes + 1;",
+                        "UPDATE source_language_manifests SET payload_bytes = payload_bytes + 1 WHERE family=5;",
                     )?;
                     Ok::<_, StoreError>(())
                 })
@@ -453,7 +491,7 @@ function make(?PackageAlias $value): Child { return new Child(); }
         facts.declarations.remove(0);
         let expected = facts.clone();
         assert!(expected.declarations[0].declaration.get() > 0);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("php").unwrap();
         let oid = oid_for(SOURCE.as_bytes());
         store
@@ -512,7 +550,7 @@ use ;
         assert_eq!(state.imports.len(), source_facts.imports.len());
         assert_eq!(state.imports.len(), source_facts.generic_imports.len());
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         // Pre-fix this panicked in `ImportRows::from_imports`: the producer
         // overwrote the generic list with a second interpretation that skipped
         // the phantom clause and the nested `use`.

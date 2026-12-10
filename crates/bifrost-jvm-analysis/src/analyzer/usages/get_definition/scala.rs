@@ -46,6 +46,46 @@ pub(crate) struct ScalaDefinitionState {
     pub(crate) scala_lookup_cache: ScalaLookupCache,
 }
 
+impl brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLanguageState
+    for ScalaDefinitionState
+{
+    fn retention_bytes(&self) -> Option<usize> {
+        Some(brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(self))
+    }
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for ScalaDefinitionState {
+    /// Conservative: charge complete shared immutable imports per context.
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + brokk_bifrost_core::hash::allocated_table_slot_bytes::<(
+                ProjectFile,
+                ScalaDefinitionContext,
+            )>(self.scala_contexts.capacity())
+            + self
+                .scala_contexts
+                .iter()
+                .map(|(file, context)| {
+                    file.retained_bytes()
+                        + context.file.retained_bytes()
+                        + context.package.retained_bytes()
+                        + context.imports.as_ref().retained_bytes()
+                        + 4 * std::mem::size_of::<usize>()
+                })
+                .sum::<usize>()
+            + brokk_bifrost_core::hash::allocated_table_slot_bytes::<(
+                ProjectFile,
+                ScalaPackageContextIndex,
+            )>(self.scala_package_contexts.capacity())
+            + self
+                .scala_package_contexts
+                .iter()
+                .map(|(file, context)| file.retained_bytes() + context.retained_bytes())
+                .sum::<usize>()
+            + self.scala_lookup_cache.retained_bytes()
+    }
+}
+
 impl ScalaDefinitionState {
     pub(crate) fn scala_context(
         &mut self,
@@ -365,9 +405,16 @@ fn scala_lookup_value<V: Clone>(
                     return Ok::<_, std::convert::Infallible>(value);
                 }
                 let value = Arc::new(capture.build(build));
-                Ok(Arc::clone(
-                    rows.borrow_mut().entry(owner.clone()).or_insert(value),
-                ))
+                if value.retainable_in(
+                    brokk_bifrost_core::analyzer::reuse_verdict::MemoRetentionScope::Run,
+                ) {
+                    Ok(Arc::clone(
+                        rows.borrow_mut().entry(owner.clone()).or_insert(value),
+                    ))
+                } else {
+                    brokk_bifrost_core::profile_count!("memo.not_retained.run", 1);
+                    Ok(value)
+                }
             },
         )
         .expect("infallible Scala lookup projection");
@@ -382,6 +429,32 @@ pub(crate) struct ScalaLookupCache {
     direct_children_builds: Cell<usize>,
     #[cfg(test)]
     direct_ancestor_builds: Cell<usize>,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for ScalaLookupCache {
+    fn retained_bytes(&self) -> usize {
+        let key_bytes = |key: &OpaqueReadReceipt| key.retained_bytes();
+        std::mem::size_of::<Self>()
+            + self.direct_children_by_owner.account(|memo| {
+                let values = memo.borrow();
+                brokk_bifrost_core::hash::allocated_table_slot_bytes::<(CodeUnit, Arc<ReplayingMemoEntry<Vec<CodeUnit>, OpaqueReadReceipt>>)>(values.capacity())
+                    + values.iter().map(|(owner, entry)| owner.retained_bytes() + entry.retained_bytes(key_bytes) + entry.value().retained_bytes() + 2 * std::mem::size_of::<usize>()).sum::<usize>()
+            })
+            + self.direct_ancestors_by_owner.account(|memo| {
+                let values = memo.borrow();
+                brokk_bifrost_core::hash::allocated_table_slot_bytes::<(CodeUnit, Arc<ReplayingMemoEntry<ScalaDirectAncestorResolution, OpaqueReadReceipt>>)>(values.capacity())
+                    + values.iter().map(|(owner, entry)| {
+                        let value_bytes = match entry.value() {
+                            ScalaDirectAncestorResolution::Resolved(values) | ScalaDirectAncestorResolution::Incomplete(values) => values.retained_bytes(),
+                            ScalaDirectAncestorResolution::Ambiguous { resolved, tied } => resolved.retained_bytes() + match tied {
+                                brokk_bifrost_jvm::scala::graph::namespace::ScalaTiedSupertypes::Named(values) => values.retained_bytes(),
+                                brokk_bifrost_jvm::scala::graph::namespace::ScalaTiedSupertypes::Unnamed => 0,
+                            },
+                        };
+                        owner.retained_bytes() + entry.retained_bytes(key_bytes) + value_bytes + 2 * std::mem::size_of::<usize>()
+                    }).sum::<usize>()
+            })
+    }
 }
 
 impl ScalaLookupCache {
@@ -12795,7 +12868,7 @@ fn scala_existing_package_type_fqn(
 
 fn scala_package_type_fqn(package: &str, type_text: &str) -> Option<String> {
     let simple = scala_simple_name(type_text);
-    if simple.is_empty() || simple.contains('.') {
+    if simple.is_empty() || !brokk_bifrost_jvm::scala::scala_type_is_single_segment(type_text) {
         return None;
     }
     if package.is_empty() {
@@ -13582,7 +13655,7 @@ fn scala_enclosing_type_fqn(
     reference_byte: usize,
 ) -> Option<String> {
     let simple = scala_simple_name(type_text);
-    if simple.is_empty() || simple.contains('.') {
+    if simple.is_empty() || !brokk_bifrost_jvm::scala::scala_type_is_single_segment(type_text) {
         return None;
     }
     let owner = scala_enclosing_class(ctx.analyzer, ctx.support, ctx.file, reference_byte)?;
@@ -13676,11 +13749,7 @@ fn scala_type_annotation_has_explicit_import(
 }
 
 fn scala_type_base_text(type_text: &str) -> Option<&str> {
-    let base = type_text
-        .split(['[', '<'])
-        .next()
-        .unwrap_or(type_text)
-        .trim();
+    let base = brokk_bifrost_jvm::scala::scala_type_text_head(type_text, &['[', '<']).trim();
     (!base.is_empty() && base != type_text.trim()).then_some(base)
 }
 
@@ -14034,6 +14103,17 @@ fn scala_seed_active_path(
     }
 }
 
+// A locally shadowed bare term is not a speculative object or type name.
+fn scala_is_local_term(
+    source: &str,
+    value: Node<'_>,
+    bindings: &LocalInferenceEngine<ScalaLocalBinding>,
+) -> bool {
+    let value = brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression(value);
+    matches!(value.kind(), "identifier" | "operator_identifier")
+        && bindings.is_shadowed(scala_node_text(value, source).trim())
+}
+
 fn scala_refresh_assignment(
     ctx: ScalaLookupCtx<'_>,
     token: QueryToken<'_>,
@@ -14057,7 +14137,9 @@ fn scala_refresh_assignment(
     }
     let declaration_owner =
         precise_scala_binding(bindings, name).and_then(|binding| binding.declaration_owner);
-    let receiver_type = scala_constructed_type(ctx, token, right, resolver)
+    let receiver_type = (!scala_is_local_term(ctx.source, right, bindings))
+        .then(|| scala_constructed_type(ctx, token, right, resolver))
+        .flatten()
         .or_else(|| {
             scala_call_result_type(
                 ctx,
@@ -14161,10 +14243,17 @@ fn scala_seed_value_definition(
     cutoff_start: usize,
     bindings: &mut LocalInferenceEngine<ScalaLocalBinding>,
 ) {
+    let local_term = node
+        .child_by_field_name("value")
+        .filter(|value| value.end_byte() <= cutoff_start)
+        .is_some_and(|value| scala_is_local_term(ctx.source, value, bindings));
     let exact_stable_owner = node
         .child_by_field_name("type")
         .is_none()
         .then(|| {
+            if local_term {
+                return None;
+            }
             node.child_by_field_name("value")
                 .filter(|value| value.end_byte() <= cutoff_start)
                 .and_then(|value| scala_exact_stable_value_owner(ctx, resolver, value))
@@ -14190,6 +14279,7 @@ fn scala_seed_value_definition(
         .or_else(|| {
             node.child_by_field_name("value")
                 .filter(|value| value.end_byte() <= cutoff_start)
+                .filter(|_| !local_term)
                 .and_then(|value| scala_constructed_type(ctx, token, value, resolver))
                 .or_else(|| {
                     node.child_by_field_name("value")
@@ -14211,8 +14301,10 @@ fn scala_seed_value_definition(
                         })
                 })
                 .or_else(|| {
-                    scala_constructor_type_text(scala_node_text(node, ctx.source)).and_then(
-                        |type_text| {
+                    (!local_term)
+                        .then(|| scala_constructor_type_text(scala_node_text(node, ctx.source)))
+                        .flatten()
+                        .and_then(|type_text| {
                             scala_resolve_visible_type_annotation(
                                 ctx,
                                 token,
@@ -14220,8 +14312,7 @@ fn scala_seed_value_definition(
                                 type_text,
                                 node.start_byte(),
                             )
-                        },
-                    )
+                        })
                 })
         });
     let Some(pattern) = node.child_by_field_name("pattern") else {
@@ -14642,10 +14733,7 @@ fn scala_workspace_package_exists(support: &dyn BoundedDefinitionLookup, package
 }
 
 fn scala_simple_name(name: &str) -> &str {
-    name.split(['[', '(', '{', '.', ' ', '<'])
-        .next()
-        .unwrap_or(name)
-        .trim()
+    brokk_bifrost_jvm::scala::scala_type_text_head(name, &['[', '(', '{', '.', ' ', '<']).trim()
 }
 
 use brokk_bifrost_analysis::analyzer::usages::get_definition::call_sites::CallSignatureContext;
@@ -15324,6 +15412,32 @@ object JdbcCalls {
 
 #[cfg(test)]
 mod batch_context_tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#7026: a backtick type name was cut at its space")]
+    fn scala_quoted_type_dot_keeps_package_fqn() {
+        assert_eq!(
+            super::scala_package_type_fqn("sample", "`A.B`[Int]"),
+            Some("sample.`A.B`".to_string())
+        );
+        assert_eq!(super::scala_type_base_text("`A[B`[Int]"), Some("`A[B`"));
+        // A qualified spelling is not a type of this package, quoted or not.
+        assert_eq!(
+            super::scala_package_type_fqn("sample", "`A.B`.Missing"),
+            None
+        );
+        assert_eq!(
+            super::scala_package_type_fqn("sample", "Outer.Missing[Int]"),
+            None
+        );
+        assert_eq!(
+            super::scala_package_type_fqn("sample", "`A.B` . Missing"),
+            None
+        );
+        assert_eq!(
+            super::scala_package_type_fqn("sample", "::[Int]"),
+            Some("sample.::".to_string())
+        );
+    }
     use brokk_bifrost_analysis::analyzer::usages::get_definition::test_support::resolve_definition_requests;
 
     use crate::analyzer::usages::get_definition::scala::*;

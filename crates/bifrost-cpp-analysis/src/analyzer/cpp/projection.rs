@@ -73,6 +73,58 @@ pub(crate) struct CppCReading {
 }
 
 impl CppCReading {
+    pub(super) fn allocated_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let mut bytes = self.declarations.iter().fold(0usize, |bytes, unit| {
+            bytes
+                .saturating_add(unit.allocated_bytes())
+                .saturating_add(128)
+        });
+        for units in [&self.top_level_declarations, &self.c_only, &self.cpp_only] {
+            bytes = bytes.saturating_add(allocation_size(
+                units
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<CodeUnit>()),
+            ));
+            for unit in units {
+                bytes = bytes.saturating_add(unit.allocated_bytes());
+            }
+        }
+        bytes = bytes.saturating_add(allocation_size(
+            self.ranges
+                .capacity()
+                .saturating_mul(2 * std::mem::size_of::<(CodeUnit, Vec<Range>)>() + 1),
+        ));
+        for (unit, ranges) in &self.ranges {
+            bytes = bytes
+                .saturating_add(unit.allocated_bytes())
+                .saturating_add(allocation_size(
+                    ranges
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Range>()),
+                ));
+        }
+        for map in [&self.children, &self.site_equivalents] {
+            bytes = bytes
+                .saturating_add(allocation_size(map.capacity().saturating_mul(
+                    2 * std::mem::size_of::<(CodeUnit, Vec<CodeUnit>)>() + 1,
+                )));
+            for (unit, values) in map {
+                bytes =
+                    bytes
+                        .saturating_add(unit.allocated_bytes())
+                        .saturating_add(allocation_size(
+                            values
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<CodeUnit>()),
+                        ));
+                for value in values {
+                    bytes = bytes.saturating_add(value.allocated_bytes());
+                }
+            }
+        }
+        bytes
+    }
     fn build(c_state: &FileState, cpp_state: &FileState) -> Self {
         let c_only: Vec<CodeUnit> = c_state
             .declarations
@@ -190,26 +242,52 @@ impl CppAnalyzer {
     /// path. A translation unit never has a second reading -- its own
     /// extension settles its dialect -- so it is refused without touching the
     /// store.
-    pub(crate) fn c_reading(&self, file: &ProjectFile) -> Option<Arc<CppCReading>> {
+    pub(crate) fn c_reading(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<CppCReading>>> {
         if imports::is_cpp_translation_unit(file) {
             return None;
         }
         self.c_readings_by_file.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::query_cache_moka(self, memo, file, || {
-                    brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
-                        self,
-                        || {
-                            let c_state = self
-                                .inner
-                                .projection_file_state(file, CPP_C_STORAGE_LANGUAGE_KEY)?;
-                            let cpp_state = self.inner.fetch_file_state(file)?;
-                            Some(Arc::new(CppCReading::build(&c_state, &cpp_state)))
-                        },
+                use brokk_bifrost_core::retention_budget::SelfCharged;
+                if let Some(hit) = memo.get(file) {
+                    return (**hit).clone();
+                }
+                let result = brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
+                    self,
+                    || {
+                        let c_state = self
+                            .inner
+                            .projection_file_state(file, CPP_C_STORAGE_LANGUAGE_KEY)?;
+                        let cpp_state = self.inner.fetch_file_state(file)?;
+                        Some(CppCReading::build(&c_state, &cpp_state))
+                    },
+                );
+                let (reading, complete) = match result {
+                    Ok(value) => (value, true),
+                    Err(value) => (value, false),
+                };
+                let reading = reading.map(|value| {
+                    let bytes = value.allocated_bytes().saturating_add(128);
+                    Arc::new(
+                        brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                            memo.budget(),
+                            value,
+                            bytes,
+                        ),
                     )
-                })
-                .unwrap_or_else(|value| (*value).clone())
+                });
+                if complete
+                    && reading
+                        .as_ref()
+                        .is_none_or(|value| value.allocation_charge().is_charged())
+                {
+                    memo.insert(file.clone(), reading.clone());
+                }
+                reading
             },
             |_| AuthorityInputs::SourceOf(&[Language::Cpp]),
         )
@@ -274,7 +352,7 @@ impl CppAnalyzer {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Option<Arc<CppCReading>> {
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<CppCReading>>> {
         if is_c_source_file(file)
             || matches!(
                 self.header_language_attribution(token, file),

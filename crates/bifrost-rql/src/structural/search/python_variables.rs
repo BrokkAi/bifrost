@@ -4,6 +4,7 @@
 //! resolved `(scope, name)` pair shared by those tokens, so this projection
 //! derives that identity from the parsed file for the lifetime of one query.
 
+use super::local_value::{FileLocalValueOracle, LocalValueAnswer, LocalValueProjection};
 use super::python_rule_facts::{PythonRuleFactValue, SourceLines, make_row, named_children};
 use super::*;
 use crate::analyzer::semantic::LengthDelimitedDigest;
@@ -101,26 +102,6 @@ pub(super) struct PythonVariableIndex {
     groups: Vec<Arc<PythonVariableFacts>>,
     nodes: HashMap<(usize, usize), usize>,
     by_name: HashMap<String, Vec<usize>>,
-}
-
-#[derive(Debug, Clone)]
-enum PythonLocalValueAnswer {
-    Unknown,
-    Known(Vec<u32>),
-}
-
-#[derive(Debug, Default)]
-pub(super) struct PythonLocalValueOracle {
-    answers: HashMap<(usize, usize), PythonLocalValueAnswer>,
-}
-
-impl super::super::matcher::LocalValueOracle for PythonLocalValueOracle {
-    fn lookup(&self, range: Range) -> Option<&[u32]> {
-        match self.answers.get(&(range.start_byte, range.end_byte))? {
-            PythonLocalValueAnswer::Unknown => None,
-            PythonLocalValueAnswer::Known(targets) => Some(targets),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -427,7 +408,7 @@ pub(super) fn file_local_value_oracle(
     facts: &super::super::facts::FileFacts,
     attribute_file: bool,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
-) -> Option<PythonLocalValueOracle> {
+) -> Option<FileLocalValueOracle> {
     let environment = environment_cache.environment_for(analyzer, file);
     let required = &[EnvironmentAxis::Scopes, EnvironmentAxis::BindingIntervals];
     if attribute_file {
@@ -451,16 +432,8 @@ pub(super) fn local_value_oracle(
     index: &PythonVariableIndex,
     facts: &super::super::facts::FileFacts,
     dynamic_scope_calls: &[Range],
-) -> PythonLocalValueOracle {
-    let mut expression_nodes = HashMap::<(usize, usize), Vec<u32>>::new();
-    for (index, node) in facts.nodes().iter().enumerate() {
-        expression_nodes
-            .entry((node.range.start_byte, node.range.end_byte))
-            .or_default()
-            .push(u32::try_from(index).expect("normalized node ids fit in u32"));
-    }
-
-    let mut oracle = PythonLocalValueOracle::default();
+) -> FileLocalValueOracle {
+    let mut projection = LocalValueProjection::new(facts);
     for variable in index.groups() {
         for usage in &variable.uses {
             if usage.access != "read" {
@@ -468,34 +441,31 @@ pub(super) fn local_value_oracle(
             }
             let key = (usage.start_byte, usage.end_byte);
             let answer = if !variable.complete || usage.nested_scope {
-                PythonLocalValueAnswer::Unknown
+                LocalValueAnswer::Unknown
             } else if variable.scope_kind != "function"
                 || variable.is_global
                 || variable.is_nonlocal
             {
-                PythonLocalValueAnswer::Known(Vec::new())
+                LocalValueAnswer::Known(Vec::new())
             } else {
                 match variable.initializer_for_read(usage, dynamic_scope_calls) {
-                    Ok(value) => match expression_nodes.get(&value).map(Vec::as_slice) {
-                        Some([target]) => PythonLocalValueAnswer::Known(vec![*target]),
-                        _ => PythonLocalValueAnswer::Unknown,
-                    },
+                    Ok(value) => projection.answer(Some(value)),
                     Err(
                         PythonInitializerFailure::NotAssignment
                         | PythonInitializerFailure::AfterUse,
-                    ) => PythonLocalValueAnswer::Known(Vec::new()),
+                    ) => LocalValueAnswer::Known(Vec::new()),
                     Err(PythonInitializerFailure::AugmentedWrite)
                         if variable.definitions.len() == 1 =>
                     {
-                        PythonLocalValueAnswer::Known(Vec::new())
+                        LocalValueAnswer::Known(Vec::new())
                     }
-                    Err(_) => PythonLocalValueAnswer::Unknown,
+                    Err(_) => LocalValueAnswer::Unknown,
                 }
             };
-            oracle.answers.insert(key, answer);
+            projection.insert_answer(key, answer);
         }
     }
-    oracle
+    projection.finish()
 }
 
 fn scope_kind(node: Node<'_>) -> Option<LexicalScopeKind> {
@@ -1409,6 +1379,217 @@ fn annotated_assignment(node: Node<'_>) -> bool {
     annotated_assignment_node(node).is_some()
 }
 
+struct TypingProof<'a, 'tree> {
+    environment: &'a EnvironmentFileResult,
+    scopes: &'a [LexicalScope<'tree>],
+    scope_by_node: &'a HashMap<usize, usize>,
+    locals: &'a [HashSet<String>],
+    non_import_bindings: HashSet<(usize, &'a str)>,
+    redirected_imports: HashMap<(usize, &'a str), Vec<&'a ResolvedDefinition<'tree>>>,
+    root: Node<'tree>,
+    source: &'a str,
+    typing_mutations:
+        std::cell::OnceCell<brokk_bifrost_python::runtime_values::PythonModuleMutationFacts>,
+    extensions_mutations:
+        std::cell::OnceCell<brokk_bifrost_python::runtime_values::PythonModuleMutationFacts>,
+}
+
+impl TypingProof<'_, '_> {
+    fn module_member_unchanged(&self, module: &str, member: &str) -> bool {
+        let cell = if module == "typing" {
+            &self.typing_mutations
+        } else {
+            &self.extensions_mutations
+        };
+        let facts = cell.get_or_init(|| {
+            brokk_bifrost_python::runtime_values::python_module_mutation_facts(
+                self.root,
+                self.source,
+                module,
+                module,
+                100_000,
+            )
+        });
+        facts.end.is_none() && !facts.named.contains(member)
+    }
+}
+
+fn typing_binding(
+    expression: Node<'_>,
+    member: &str,
+    source: &str,
+    proof: &TypingProof<'_, '_>,
+) -> bool {
+    let environment = proof.environment;
+    use crate::analyzer::structural::lexical_environment::{BindingOfOutcome, binding_of};
+    use crate::analyzer::structural::resolution::BindingKind;
+    let Some(expression) = super::python_rule_facts::unwrap_parenthesized(expression) else {
+        return false;
+    };
+    let (identifier, namespace) = match expression.kind() {
+        "identifier" => (expression, false),
+        "attribute" => {
+            let Some((object, attribute)) = expression
+                .child_by_field_name("object")
+                .zip(expression.child_by_field_name("attribute"))
+            else {
+                return false;
+            };
+            if object.kind() != "identifier"
+                || super::python_rule_facts::node_text(source, attribute) != Some(member)
+            {
+                return false;
+            }
+            (object, true)
+        }
+        _ => return false,
+    };
+    let Some(name) = super::python_rule_facts::node_text(source, identifier) else {
+        return false;
+    };
+    let index = match binding_of(environment, name, identifier.start_byte(), None) {
+        BindingOfOutcome::Reached(index) | BindingOfOutcome::Shadowed { winner: index, .. } => {
+            index
+        }
+        _ => return false,
+    };
+    let selected = &environment.bindings[index];
+    let matches_import = |binding: &BindingRow| {
+        binding.kind == BindingKind::ImportBinder
+            && binding.import.as_ref().is_some_and(|import| {
+                !import.wildcard
+                    && match import.target_segments.as_slice() {
+                        [module] if namespace => {
+                            matches!(module.as_str(), "typing" | "typing_extensions")
+                        }
+                        [module, target] if !namespace => {
+                            matches!(module.as_str(), "typing" | "typing_extensions")
+                                && target == member
+                        }
+                        _ => false,
+                    }
+                    && import
+                        .target_segments
+                        .first()
+                        .is_some_and(|module| proof.module_member_unchanged(module, member))
+            })
+    };
+    if !matches_import(selected) {
+        return false;
+    }
+    // Positive-only proof: every possible binder in the selected scope must
+    // have the same typing meaning, including binders on alternate paths.
+    let raw_scope = effective_scope(identifier, proof.scopes, proof.scope_by_node);
+    let Some((scope, _, _)) = resolved_scope(name, raw_scope, proof.scopes, proof.locals) else {
+        return false;
+    };
+    let selected_scope = environment.scope(selected.declaring_scope);
+    let immediate = proof.scopes[raw_scope].node;
+    // Python does not close over an enclosing class namespace.
+    if selected_scope.anchor.kind()
+        == Some(brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind::Class)
+        && (selected_scope.range.start_byte != immediate.start_byte()
+            || selected_scope.range.end_byte != immediate.end_byte())
+    {
+        return false;
+    }
+    !proof.scopes[scope].write_inventory_open
+        && selected.range.end_byte <= identifier.start_byte()
+        && !proof.non_import_bindings.contains(&(scope, name))
+        && proof
+            .redirected_imports
+            .get(&(scope, name))
+            .is_none_or(|definitions| {
+                definitions.iter().all(|definition| {
+                    environment
+                        .bindings_named(name)
+                        .iter()
+                        .map(|index| &environment.bindings[*index])
+                        .any(|binding| {
+                            binding.range.start_byte == definition.node.start_byte()
+                                && binding.range.end_byte == definition.node.end_byte()
+                                && matches_import(binding)
+                        })
+                })
+            })
+        && environment
+            .bindings_named(name)
+            .iter()
+            .map(|index| &environment.bindings[*index])
+            .filter(|binding| binding.declaring_scope == selected.declaring_scope)
+            .all(matches_import)
+}
+
+fn is_abstract_like_callable(
+    function: Node<'_>,
+    source: &str,
+    proof: &TypingProof<'_, '_>,
+) -> bool {
+    if super::python_rule_facts::is_abstract_method(function, source)
+        || super::python_rule_facts::python_definition_decorators(function)
+            .into_iter()
+            .filter_map(brokk_bifrost_python::syntax::decorator_callee)
+            .any(|callee| typing_binding(callee, "overload", source, proof))
+    {
+        return true;
+    }
+    let declaration = function
+        .parent()
+        .filter(|parent| parent.kind() == "decorated_definition")
+        .unwrap_or(function);
+    if declaration
+        .parent()
+        .filter(|body| body.kind() == "block")
+        .and_then(|body| body.parent())
+        .filter(|node| node.kind() == "class_definition")
+        .and_then(|class| class.child_by_field_name("superclasses"))
+        .is_some_and(|bases| {
+            named_children(bases).into_iter().any(|base| {
+                let Some(base) = super::python_rule_facts::unwrap_parenthesized(base) else {
+                    return false;
+                };
+                let base = if base.kind() == "subscript" {
+                    let Some(value) = base
+                        .child_by_field_name("value")
+                        .and_then(super::python_rule_facts::unwrap_parenthesized)
+                    else {
+                        return false;
+                    };
+                    value
+                } else {
+                    base
+                };
+                typing_binding(base, "Protocol", source, proof)
+            })
+        })
+    {
+        return true;
+    }
+    let Some(body) = function.child_by_field_name("body") else {
+        return false;
+    };
+    let statements = named_children(body)
+        .into_iter()
+        .filter(|node| node.kind() != "comment")
+        .collect::<Vec<_>>();
+    let ellipsis = |node: Node<'_>| {
+        node.kind() == "expression_statement"
+            && node
+                .named_child(0)
+                .and_then(super::python_rule_facts::unwrap_parenthesized)
+                .is_some_and(|expr| expr.kind() == "ellipsis")
+    };
+    let docstring = super::python_rule_facts::python_first_docstring_expression(function)
+        .ok()
+        .flatten()
+        .is_some_and(|expr| super::python_rule_facts::python_docstring_literal(expr, source));
+    match statements.as_slice() {
+        [one] => docstring || ellipsis(*one),
+        [_, second] => docstring && ellipsis(*second),
+        _ => false,
+    }
+}
+
 fn pytest_module_aliases(environment: &EnvironmentFileResult) -> HashSet<String> {
     environment
         .bindings
@@ -2018,6 +2199,32 @@ pub(super) fn derive(
         });
     }
 
+    let mut redirected_imports = HashMap::<(usize, &str), Vec<&ResolvedDefinition<'_>>>::new();
+    for definition in &resolved_definitions {
+        if definition.kind == "import" && (definition.is_global || definition.is_nonlocal) {
+            redirected_imports
+                .entry((definition.scope, &definition.name))
+                .or_default()
+                .push(definition);
+        }
+    }
+    let typing_proof = TypingProof {
+        environment,
+        scopes: &scopes,
+        scope_by_node: &scope_by_node,
+        locals: &locals,
+        root,
+        source,
+        redirected_imports,
+        typing_mutations: std::cell::OnceCell::new(),
+        extensions_mutations: std::cell::OnceCell::new(),
+        non_import_bindings: resolved_definitions
+            .iter()
+            .filter(|definition| definition.kind != "import")
+            .map(|definition| (definition.scope, definition.name.as_str()))
+            .collect(),
+    };
+    let mut abstract_by_function = HashMap::new();
     let mut variables = Vec::<MutableVariable>::new();
     let mut group_by_key = HashMap::<(usize, String), usize>::new();
     let mut group_of_definition_node = HashMap::<usize, usize>::new();
@@ -2062,8 +2269,11 @@ pub(super) fn derive(
         ) && declaration.is_some_and(|declaration| {
             !super::python_rule_facts::python_definition_decorators(declaration).is_empty()
         });
-        let is_abstract = function
-            .is_some_and(|function| super::python_rule_facts::is_abstract_method(function, source));
+        let is_abstract = function.is_some_and(|function| {
+            *abstract_by_function
+                .entry(function.id())
+                .or_insert_with(|| is_abstract_like_callable(function, source, &typing_proof))
+        });
         let is_pytest_fixture = (definition.kind == "function_declaration")
             .then_some(declaration)
             .flatten()

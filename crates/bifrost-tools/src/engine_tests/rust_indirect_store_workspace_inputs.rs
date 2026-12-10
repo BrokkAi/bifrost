@@ -6,17 +6,17 @@ mod rust_indirect_table_tests {
 
     use git2::Oid;
 
-    use brokk_bifrost_analysis::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
+    use brokk_bifrost_store::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceId;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow;
+    use brokk_bifrost_store::analyzer::store::WorkspaceFileRow;
 
     #[test]
     fn configuration_and_source_publish_atomically_without_replacing_unchanged_source() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("rust", "shared-input-test")
             .unwrap();

@@ -142,3 +142,125 @@ fn compile_configurations_agree_on_forward_and_defined_type_evidence() {
         );
     }
 }
+
+const INCLUDE_SOURCE: &str = "#include \"types.hpp\"\nType* value;\n";
+const INCLUDE_DATABASE: &str = r#"[{"directory":".","file":"src/main.cpp","arguments":["clang++","-I","inc","-c","src/main.cpp"]}]"#;
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14869: the include closure read headers from the live disk instead of the selected view"
+)]
+fn include_closure_parses_the_selected_views_header_bytes() {
+    use brokk_bifrost_core::analyzer::project::Project;
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().canonicalize().expect("canonical root");
+    for (path, source) in [
+        ("src/main.cpp", INCLUDE_SOURCE),
+        ("compile_commands.json", INCLUDE_DATABASE),
+        // The first header does not declare `Type`; the second does.
+        ("src/types.hpp", "struct Other {};\n"),
+    ] {
+        ProjectFile::new(root.clone(), path)
+            .write(source)
+            .expect("fixture file");
+    }
+    let analyzer = CppAnalyzer::new(
+        Arc::new(TestProject::new(root.clone(), Language::Cpp)) as Arc<dyn Project>
+    );
+    let file = ProjectFile::new(root.clone(), "src/main.cpp");
+
+    let disk = collect_cpp_semantic_diagnostics(&analyzer, &file, INCLUDE_SOURCE);
+    assert_eq!(1, disk.diagnostics().len(), "{:#?}", disk.outcomes());
+
+    ProjectFile::new(root.clone(), "src/types.hpp")
+        .write("struct Type {};\n")
+        .expect("edited header");
+    let analyzer = CppAnalyzer::new(
+        Arc::new(TestProject::new(root.clone(), Language::Cpp)) as Arc<dyn Project>
+    );
+    let selected = collect_cpp_semantic_diagnostics(&analyzer, &file, INCLUDE_SOURCE);
+    assert!(
+        selected.diagnostics().is_empty(),
+        "{:#?}",
+        selected.outcomes()
+    );
+    assert_eq!(
+        SemanticDiagnosticReportStatus::Complete,
+        selected.status(),
+        "{:#?}",
+        selected.outcomes()
+    );
+}
+
+#[test]
+fn an_include_with_no_candidate_header_stays_external_declared_unindexed() {
+    let (_temp, analyzer, file) = analyzer_fixture(&[
+        ("src/main.cpp", INCLUDE_SOURCE),
+        ("compile_commands.json", INCLUDE_DATABASE),
+    ]);
+    let report = collect_cpp_semantic_diagnostics(&analyzer, &file, INCLUDE_SOURCE);
+
+    assert!(
+        has_incomplete_reason(&report, |reason| {
+            matches!(
+            reason,
+            SemanticDiagnosticIncompleteReason::MissingDependencyDiscovery {
+                boundary: brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus::ExternalDeclaredUnindexed
+            }
+        )
+        }),
+        "{:#?}",
+        report.outcomes()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14869: a refused competing include candidate was dropped as not-a-file and the other header proved the closure"
+)]
+fn a_refused_competing_header_candidate_stops_the_closure_proof() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().join("workspace");
+    std::fs::create_dir_all(root.join("inc")).expect("include root");
+    let root = root.canonicalize().expect("canonical root");
+    let outside = temp.path().canonicalize().expect("outside").join("outside");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::write(outside.join("types.hpp"), "struct Type {};\n").expect("outside header");
+    for (path, source) in [
+        ("src/main.cpp", INCLUDE_SOURCE),
+        ("compile_commands.json", INCLUDE_DATABASE),
+        ("src/types.hpp", "struct Type {};\n"),
+    ] {
+        ProjectFile::new(root.clone(), path)
+            .write(source)
+            .expect("fixture file");
+    }
+    // The competing candidate is a symlink leaving the workspace. The project
+    // refuses it, so it cannot count as absent and leave `src/types.hpp` alone.
+    std::os::unix::fs::symlink(outside.join("types.hpp"), root.join("inc/types.hpp"))
+        .expect("refused candidate");
+    let analyzer = CppAnalyzer::from_project(TestProject::new(root.clone(), Language::Cpp));
+    let file = ProjectFile::new(root, "src/main.cpp");
+
+    let report = collect_cpp_semantic_diagnostics(&analyzer, &file, INCLUDE_SOURCE);
+
+    assert!(report.diagnostics().is_empty(), "{:#?}", report.outcomes());
+    assert_eq!(
+        SemanticDiagnosticReportStatus::Incomplete,
+        report.status(),
+        "{:#?}",
+        report.outcomes()
+    );
+    assert!(
+        has_incomplete_reason(&report, |reason| matches!(
+            reason,
+            SemanticDiagnosticIncompleteReason::CanonicalFactsUnavailable { detail }
+                if detail.contains("inc/types.hpp") && detail.contains("Refused")
+        )),
+        "{:#?}",
+        report.outcomes()
+    );
+}

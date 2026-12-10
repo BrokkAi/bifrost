@@ -9,6 +9,8 @@ use brokk_bifrost_analysis::analyzer::resolution::{
 use brokk_bifrost_analysis::analyzer::semantic_model::python_runtime_bases::{
     MAX_PYTHON_HIERARCHY_VISITS, PythonRuntimeClaimBudget, runtime_bases,
 };
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::PythonSelectedOperation;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::PythonSelectedOperationExt;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
     LocatedSemantic, PythonClassHierarchy, PythonHierarchyOwner, PythonHierarchyRead,
     SelectedResolutionOperationOutcome,
@@ -30,7 +32,17 @@ use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
 
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
 
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol;
+use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
+use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::{
+    PythonModelBasesAnswer, PythonModelBasesBudget, PythonModelBasesGap,
+    python_member_surface_exact, python_model_direct_bases_with_budget,
+};
+use brokk_bifrost_analysis::analyzer::semantic_model::runtime::ResolvedActiveSemanticModels;
 use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonAncestryBasis;
+use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonModelAncestor;
+use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonModelAncestryAnswer;
+use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonModelAncestryProvider;
 
 use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonBaseFact;
 
@@ -69,6 +81,37 @@ use std::sync::Arc;
 
 pub(crate) const MAX_PYTHON_C3_WORK: usize = 65_536;
 const MAX_PYTHON_MEMBER_VISITS: usize = 32_768;
+
+/// Charge one MRO level's declarations against the member-visit budget.
+/// Shared by the single-parent override walk and the full-MRO override walk.
+pub(crate) fn charge_python_member_visits(visits: &mut usize, declarations: usize) -> bool {
+    *visits = visits.saturating_add(declarations);
+    brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
+        *visits,
+        python_member_visit_limit(),
+    )
+    .try_allow(0)
+    .is_ok()
+}
+
+fn python_member_visit_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = PYTHON_MEMBER_VISIT_LIMIT.with(|limit| limit.get()) {
+        return limit;
+    }
+    MAX_PYTHON_MEMBER_VISITS
+}
+
+#[cfg(test)]
+thread_local! {
+    static PYTHON_MEMBER_VISIT_LIMIT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_python_member_visit_limit_for_test(limit: Option<usize>) {
+    PYTHON_MEMBER_VISIT_LIMIT.with(|slot| slot.set(limit));
+}
 const PYTHON_OBJECT_ROOT: &str = "builtins.object";
 
 /// Accounting for the model claim reads of one hierarchy request. Everything
@@ -76,18 +119,28 @@ const PYTHON_OBJECT_ROOT: &str = "builtins.object";
 struct ClaimBudget<'a> {
     visits: usize,
     session: &'a ResolutionSession,
-    retained_claims: HashSet<(*const ActiveSemanticModelShard, *const TypeFact)>,
+    retained_claims: HashMap<(*const ActiveSemanticModelShard, *const TypeFact), usize>,
 }
 
 impl PythonRuntimeClaimBudget for ClaimBudget<'_> {
+    fn cancellation(&self) -> Option<&CancellationToken> {
+        self.session.cancellation()
+    }
     fn charge(&mut self, visits: usize, work: usize) -> Result<(), PythonHierarchyReason> {
         ClaimBudget::charge(self, visits, work)
     }
-    fn has_claim(&self, key: (*const ActiveSemanticModelShard, *const TypeFact)) -> bool {
-        self.retained_claims.contains(&key)
+    fn claim_index(
+        &self,
+        key: (*const ActiveSemanticModelShard, *const TypeFact),
+    ) -> Option<usize> {
+        self.retained_claims.get(&key).copied()
     }
-    fn mark_claim(&mut self, key: (*const ActiveSemanticModelShard, *const TypeFact)) {
-        self.retained_claims.insert(key);
+    fn mark_claim(
+        &mut self,
+        key: (*const ActiveSemanticModelShard, *const TypeFact),
+        index: usize,
+    ) {
+        self.retained_claims.insert(key, index);
     }
 }
 
@@ -119,29 +172,30 @@ fn session_reason(session: &ResolutionSession) -> PythonHierarchyReason {
 /// Why the selected native hierarchy request produced no hierarchy.
 fn operational_hierarchy_stop() -> QueryReadIncomplete {
     QueryReadIncomplete::ProofStopped {
-        reason: "python_hierarchy_request_stopped",
-        cause: Some(
-            brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider,
-        ),
+        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::PythonHierarchyRequestStopped),
+        scope: QueryReadIncomplete::GLOBAL_STOP,
     }
 }
 
 fn hierarchy_stop_reason(
     stop: &brokk_bifrost_analysis::analyzer::resolution::HierarchyStop,
 ) -> QueryReadIncomplete {
-    use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
     use brokk_bifrost_analysis::analyzer::resolution::HierarchyStop;
     match stop {
         HierarchyStop::Unavailable { .. } | HierarchyStop::Provider(_) => {
             operational_hierarchy_stop()
         }
         HierarchyStop::Cancelled(_) => QueryReadIncomplete::ProofStopped {
-            reason: "python_hierarchy_request_stopped",
-            cause: Some(DerivationExecutionCause::Cancelled),
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                "python_hierarchy_request_stopped",
+            ),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
         },
         HierarchyStop::Cyclic(_) => QueryReadIncomplete::ProofStopped {
-            reason: "resolution_cyclic_expansion",
-            cause: None,
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                "resolution_cyclic_expansion",
+            ),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
         },
         HierarchyStop::Deterministic(reason) => {
             assert!(
@@ -149,8 +203,10 @@ fn hierarchy_stop_reason(
                     .contains(reason)
             );
             QueryReadIncomplete::ProofStopped {
-                reason,
-                cause: None,
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                    reason,
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             }
         }
     }
@@ -180,10 +236,7 @@ impl PythonAnalyzer {
     /// Entries in this epoch's direct-ancestor memo, across model views.
     #[cfg(any(test, feature = "test-support"))]
     pub fn direct_ancestor_memo_entries_for_test(&self) -> u64 {
-        self.memos().direct_ancestors.account(|memo| {
-            memo.run_pending_tasks();
-            usize::try_from(memo.entry_count()).expect("entry count fits usize")
-        }) as u64
+        self.memos().direct_ancestors.region().stats().entries as u64
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -191,8 +244,8 @@ impl PythonAnalyzer {
         self.memos().direct_descendant_index.read(
             &memo_attribution(self),
             |(memo, _)| {
-                memo.run_pending_tasks();
-                memo.entry_count()
+                memo.region().run_pending_tasks();
+                memo.region().stats().entries as u64
             },
             |_| super::AuthorityInputs::Unnamed,
         )
@@ -247,7 +300,7 @@ impl PythonAnalyzer {
         cancellation: &CancellationToken,
         session: &ResolutionSession,
         demand: impl FnOnce(
-            &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+            &mut dyn PythonSelectedOperation<'_>,
             &brokk_bifrost_analysis::analyzer::store::python_unit_summaries::PythonSelectedEnvironment,
             brokk_bifrost_analysis::analyzer::resolution::SemanticId,
             &ResolutionSession,
@@ -255,25 +308,23 @@ impl PythonAnalyzer {
             BoundedResolution<SelectedResolutionOperationOutcome<PythonClassHierarchy>>,
         >,
     ) -> NativeHierarchy {
-        let definition =
-            match request
-                .operation
-                .selected_hierarchy_definition(class, cancellation, session)
-            {
-                Ok(LocatedSemantic::Found(definition)) => definition,
-                Ok(LocatedSemantic::Missing) => {
-                    return NativeHierarchy::Unavailable(PythonHierarchyReason::UnresolvedBase);
-                }
-                Ok(LocatedSemantic::Cancelled) => {
-                    return NativeHierarchy::Stopped(PythonHierarchyReason::Cancelled);
-                }
-                Err(error) => {
-                    self.record_query_failure(error);
-                    return NativeHierarchy::Stopped(PythonHierarchyReason::UnresolvedBase);
-                }
-            };
+        let definition = match (&*request.operation as &dyn PythonSelectedOperation<'_>)
+            .selected_hierarchy_definition(class, cancellation, session)
+        {
+            Ok(LocatedSemantic::Found(definition)) => definition,
+            Ok(LocatedSemantic::Missing) => {
+                return NativeHierarchy::Unavailable(PythonHierarchyReason::UnresolvedBase);
+            }
+            Ok(LocatedSemantic::Cancelled) => {
+                return NativeHierarchy::Stopped(PythonHierarchyReason::Cancelled);
+            }
+            Err(error) => {
+                self.record_query_failure(error);
+                return NativeHierarchy::Stopped(PythonHierarchyReason::UnresolvedBase);
+            }
+        };
         match demand(
-            &mut request.operation,
+            &mut *request.operation as &mut dyn PythonSelectedOperation<'_>,
             &request.environment,
             definition,
             session,
@@ -425,42 +476,36 @@ fn edge_verdict(
     }
 }
 
+#[derive(Clone, Copy)]
+enum DecoratorPolicy {
+    Strict,
+    DeclarationBases,
+    DeclarationOverride,
+}
+
 impl PythonClassHierarchyProvider for PythonAnalyzer {
     fn class_hierarchy(
         &self,
         class: &CodeUnit,
         cancellation: Option<&CancellationToken>,
     ) -> PythonClassHierarchyAnswer {
-        let uncancelled = CancellationToken::default();
-        let cancellation = cancellation.unwrap_or(&uncancelled);
-        let stopped = |outcome, reason| {
-            PythonClassHierarchyAnswer::stopped(
-                outcome,
-                reason,
-                Vec::new(),
-                PythonAncestryBasis::default(),
-            )
-        };
-        if !class.is_class() {
-            return stopped(
-                PythonHierarchyOutcome::Unsupported,
-                PythonHierarchyReason::NotClass,
-            );
-        }
-        if class.is_synthetic() {
-            return stopped(
-                PythonHierarchyOutcome::Incomplete,
-                PythonHierarchyReason::ExternalBase,
-            );
-        }
-        let session = Self::hierarchy_session(cancellation);
-        let hierarchy = match self.native_class_hierarchy(class, cancellation, &session) {
-            NativeHierarchy::Ready(hierarchy) => hierarchy,
-            NativeHierarchy::Unavailable(reason) | NativeHierarchy::Stopped(reason) => {
-                return stopped(PythonHierarchyOutcome::Incomplete, reason);
-            }
-        };
-        self.answer_from_native(class, &hierarchy, cancellation, &session)
+        class_hierarchy_with_ownership(self, class, cancellation).0
+    }
+
+    fn declaration_base_hierarchy(
+        &self,
+        class: &CodeUnit,
+        cancellation: Option<&CancellationToken>,
+    ) -> PythonClassHierarchyAnswer {
+        class_hierarchy_with_policy(self, class, cancellation, DecoratorPolicy::DeclarationBases).0
+    }
+
+    fn declaration_method_override(
+        &self,
+        method: &CodeUnit,
+        cancellation: Option<&CancellationToken>,
+    ) -> PythonOverrideAnswer {
+        self.method_override_with_policy(method, cancellation, DecoratorPolicy::DeclarationOverride)
     }
 
     fn mro_members(
@@ -476,6 +521,17 @@ impl PythonClassHierarchyProvider for PythonAnalyzer {
         method: &CodeUnit,
         cancellation: Option<&CancellationToken>,
     ) -> PythonOverrideAnswer {
+        self.method_override_with_policy(method, cancellation, DecoratorPolicy::Strict)
+    }
+}
+
+impl PythonAnalyzer {
+    fn method_override_with_policy(
+        &self,
+        method: &CodeUnit,
+        cancellation: Option<&CancellationToken>,
+        policy: DecoratorPolicy,
+    ) -> PythonOverrideAnswer {
         let owner = self.parent_of(method).filter(CodeUnit::is_class);
         if !method.is_function() || owner.is_none() {
             return PythonOverrideAnswer::stopped(
@@ -486,7 +542,7 @@ impl PythonClassHierarchyProvider for PythonAnalyzer {
             );
         }
         let owner = owner.expect("class owner checked");
-        let hierarchy = self.class_hierarchy(&owner, cancellation);
+        let hierarchy = class_hierarchy_with_policy(self, &owner, cancellation, policy).0;
         let stopped = |outcome, reason| {
             PythonOverrideAnswer::stopped(
                 outcome,
@@ -526,14 +582,7 @@ impl PythonClassHierarchyProvider for PythonAnalyzer {
                 );
             };
             let declarations = self.direct_children_in_source_order(mro_owner);
-            visits = visits.saturating_add(declarations.len());
-            if brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
-                visits,
-                MAX_PYTHON_MEMBER_VISITS,
-            )
-            .try_allow(0)
-            .is_err()
-            {
+            if !charge_python_member_visits(&mut visits, declarations.len()) {
                 return stopped(
                     PythonOverrideOutcome::Incomplete,
                     Some(PythonHierarchyReason::VisitLimit),
@@ -625,11 +674,78 @@ impl PythonAnalyzer {
             // A stable projection stop does not certify a failed source read.
             // Record this failure here so direct bases and full MRO agree.
             self.record_hierarchy_stop(QueryReadIncomplete::ProofStopped {
-                reason: "python_hierarchy_base_facts_unavailable",
-                cause: Some(cause),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::PythonHierarchyBaseFactsUnavailable, cause),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             });
         }
         spellings
+    }
+
+    // Only decorator forms that cannot pass a replacement class positionally
+    // are eligible for the declaration-only root waiver.
+    fn declaration_decorators_safe(
+        &self,
+        class: &CodeUnit,
+        session: &ResolutionSession,
+    ) -> Option<bool> {
+        let prepared = session
+            .query(|| {
+                crate::analyzer::python::type_flow::current_indexed_prepared(self, class.source())
+            })
+            .flatten()?;
+        let node = crate::analyzer::python::type_flow::class_node_for_unit_in_session(
+            self, &prepared, class, session,
+        )?;
+        let Some(decorated) = node.parent().filter(|n| n.kind() == "decorated_definition") else {
+            return Some(true);
+        };
+        for decorator in brokk_bifrost_core::analyzer::tree_walk::named_children_iter(decorated)
+            .filter(|n| n.kind() == "decorator")
+        {
+            if !session.scope_step() {
+                return None;
+            }
+            if decorator.has_error() || decorator.is_missing() {
+                return Some(false);
+            }
+            let mut expressions =
+                brokk_bifrost_core::analyzer::tree_walk::named_children_iter(decorator)
+                    .filter(|n| !n.is_extra());
+            let expression = expressions.next()?;
+            if expressions.next().is_some() {
+                return Some(false);
+            }
+            if matches!(expression.kind(), "identifier" | "attribute") {
+                continue;
+            }
+            if expression.kind() != "call" {
+                return Some(false);
+            }
+            let function = expression.child_by_field_name("function")?;
+            if !matches!(function.kind(), "identifier" | "attribute") {
+                return Some(false);
+            }
+            let arguments = expression.child_by_field_name("arguments")?;
+            if arguments.kind() != "argument_list" {
+                return Some(false);
+            }
+            for argument in brokk_bifrost_core::analyzer::tree_walk::named_children_iter(arguments)
+                .filter(|n| !n.is_extra())
+            {
+                if !session.scope_step() {
+                    return None;
+                }
+                if argument.kind() != "keyword_argument" {
+                    return Some(false);
+                }
+                // Reject cls even though dataclass makes it positional-only.
+                let name = argument.child_by_field_name("name")?;
+                if name.utf8_text(prepared.source().as_bytes()).ok()? == "cls" {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
     }
 
     /// Whether the class statement declares PEP 695 type parameters. Such a class
@@ -660,6 +776,7 @@ impl PythonAnalyzer {
         hierarchy: &PythonClassHierarchy,
         cancellation: &CancellationToken,
         session: &ResolutionSession,
+        policy: DecoratorPolicy,
     ) -> PythonClassHierarchyAnswer {
         let projection = &hierarchy.projection;
         let mut basis = PythonAncestryBasis::default();
@@ -697,7 +814,7 @@ impl PythonAnalyzer {
         let mut budget = ClaimBudget {
             visits: 0,
             session,
-            retained_claims: HashSet::default(),
+            retained_claims: HashMap::default(),
         };
         let mut failure = None;
         let mut identities = HashMap::default();
@@ -846,7 +963,33 @@ impl PythonAnalyzer {
             // preserve members; the class header then names no class.
             // Unsupported hierarchy traversal (a call, subscript or splat base)
             // is evidence on the node; it has no edge to carry it.
-            if hierarchy.decorated.contains(&node.owner)
+            // Decorator admission is resolved lexically by the store's member
+            // pass against MEMBER_PRESERVING_CLASS_DECORATORS; an unadmitted
+            // decorator already leaves this node's completion incomplete.
+            // The source tree is read only for a decorated root, never for an
+            // undecorated class or in Strict mode.
+            let replaced_decorator = hierarchy.decorated.contains(&node.owner)
+                && !hierarchy.base_preserving.contains(&node.owner)
+                && match policy {
+                    DecoratorPolicy::Strict => true,
+                    DecoratorPolicy::DeclarationBases | DecoratorPolicy::DeclarationOverride => {
+                        node.owner != projection.root
+                            || match self.declaration_decorators_safe(class, session) {
+                                Some(safe) => !safe,
+                                // A stopped session reports its own stop, not an
+                                // unsupported decorator.
+                                None if session.is_stopped() => {
+                                    failure = Some((
+                                        PythonHierarchyOutcome::Incomplete,
+                                        session_reason(session),
+                                    ));
+                                    break;
+                                }
+                                None => true,
+                            }
+                    }
+                };
+            if replaced_decorator
                 || !node.inventory_complete
                 || node.completion != ResolutionCompletion::Complete
             {
@@ -1138,14 +1281,7 @@ impl PythonAnalyzer {
                 break;
             };
             let declarations = self.direct_children_in_source_order(owner);
-            visits = visits.saturating_add(declarations.len());
-            if brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
-                visits,
-                MAX_PYTHON_MEMBER_VISITS,
-            )
-            .try_allow(0)
-            .is_err()
-            {
+            if !charge_python_member_visits(&mut visits, declarations.len()) {
                 answer.outcome = PythonHierarchyOutcome::Incomplete;
                 answer.reason = Some(PythonHierarchyReason::VisitLimit);
                 break;
@@ -1362,8 +1498,8 @@ impl PythonAnalyzer {
     fn record_hierarchy_stop(&self, reason: QueryReadIncomplete) {
         debug_assert!(
             match reason.base_cause() {
-                QueryReadIncomplete::ProofStopped { cause, .. } =>
-                    cause.is_some() || reason.stable_replay_reason().is_some(),
+                QueryReadIncomplete::ProofStopped { stop, .. } =>
+                    stop.cause().is_some() || reason.stable_replay_reason().is_some(),
                 _ => false,
             },
             "hierarchy stop must have a classified cause: {reason:?}"
@@ -1387,11 +1523,25 @@ impl PythonAnalyzer {
             return DirectAncestors::default();
         }
         let session = Self::hierarchy_session(cancellation);
+        let answer = self.direct_ancestors_in_session(request, code_unit, cancellation, &session);
+        // The session's stops mark the ambient capture; its verdict joins the
+        // same capture explicitly.
+        brokk_bifrost_analysis::analyzer::i_analyzer::join_session_verdict(self, &session);
+        answer
+    }
+
+    fn direct_ancestors_in_session(
+        &self,
+        request: &mut PythonNativeRequest<'_>,
+        code_unit: &CodeUnit,
+        cancellation: &CancellationToken,
+        session: &ResolutionSession,
+    ) -> DirectAncestors {
         let hierarchy = match self.hierarchy_in(
             request,
             code_unit,
             cancellation,
-            &session,
+            session,
             |operation, environment, definition, session| {
                 operation.python_direct_bases(environment, definition, session)
             },
@@ -1402,7 +1552,7 @@ impl PythonAnalyzer {
                 return self.stopped_ancestors(operational_hierarchy_stop());
             }
         };
-        self.ancestors_of(code_unit, &hierarchy, &session)
+        self.ancestors_of(code_unit, &hierarchy, session)
     }
 
     /// The class's own bases from a direct-bases hierarchy. Unavailable source
@@ -1452,7 +1602,12 @@ impl PythonAnalyzer {
                     .contains(&(root.owner, edge.ordinal)) => {}
                 [] => unread(&mut answer),
                 // A decorated base may have been replaced by the decorator.
-                [target] if hierarchy.decorated.contains(target) => unread(&mut answer),
+                [target]
+                    if hierarchy.decorated.contains(target)
+                        && !hierarchy.base_preserving.contains(target) =>
+                {
+                    unread(&mut answer)
+                }
                 [target]
                     if edge.transfer == ResolutionCompletion::Complete
                         && edge.residual == ResolutionCompletion::Complete =>
@@ -1499,7 +1654,8 @@ impl PythonAnalyzer {
         // statement's own bases are readable whatever the decorator returns.
         // For a decorated class the node evidence therefore opens this answer
         // only when some written operand has no edge; a use of the decorated
-        // NAME as a base is checked on the edge above.
+        // NAME as a base is checked on the edge above. Parent writes are
+        // independent of decoration and can open a node without any edge.
         let covered = root
             .edges
             .iter()
@@ -1517,7 +1673,8 @@ impl PythonAnalyzer {
             || root.completion != ResolutionCompletion::Complete;
         if node_open
             && names.is_empty()
-            && !hierarchy.decorated.contains(&root.owner)
+            && (!hierarchy.decorated.contains(&root.owner)
+                || hierarchy.parent_write_open.contains(&root.owner))
             && !root
                 .edges
                 .iter()
@@ -1569,11 +1726,10 @@ impl TypeHierarchyProvider for PythonAnalyzer {
                 },
             });
         };
-        match request.operation.with_python_direct_bases(
-            &request.environment,
-            &cancellation,
-            |read| run(&mut PythonHierarchyQuery { python: self, read }),
-        ) {
+        match (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
+            .with_python_direct_bases(&request.environment, &cancellation, |read| {
+                run(&mut PythonHierarchyQuery { python: self, read })
+            }) {
             Ok(SelectedResolutionOperationOutcome::Native(())) => {}
             // The walk's reads were taken against a selection that is no
             // longer current, or the request was cancelled: nothing it
@@ -1586,8 +1742,10 @@ impl TypeHierarchyProvider for PythonAnalyzer {
                 | SelectedResolutionOperationOutcome::Unavailable(_),
             ) => {
                 self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                    reason: "python_hierarchy_request_stopped",
-                    cause: Some(brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Snapshot),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Snapshot(
+                        "python_hierarchy_request_stopped",
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 });
             }
             Err(error) => self.record_query_failure(error),
@@ -1602,7 +1760,7 @@ impl TypeHierarchyProvider for PythonAnalyzer {
         else {
             return self.native_direct_ancestors(code_unit).to_answer();
         };
-        let ancestors = super::read_memo(
+        let ancestors = super::cache::read_budgeted_memo(
             self,
             &memos.direct_ancestors,
             (
@@ -1661,7 +1819,10 @@ impl TypeHierarchyProvider for PythonAnalyzer {
                 self,
                 scope,
                 code_unit,
-                &brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo(),
+                &brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo(
+                    self.inner.analyzer_store().retention_budget(),
+                    "python.direct_descendant_index",
+                ),
                 || build_direct_descendant_index(self, self, scope),
                 |_| {},
             );
@@ -1697,6 +1858,312 @@ impl TypeHierarchyProvider for PythonAnalyzer {
     }
 }
 
+impl PythonModelAncestryProvider for PythonAnalyzer {
+    fn model_ancestry(
+        &self,
+        class: &SemanticModelSymbol,
+        cancellation: Option<&CancellationToken>,
+        snapshot: &brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot,
+    ) -> PythonModelAncestryAnswer {
+        let uncancelled = CancellationToken::default();
+        let cancellation = cancellation.unwrap_or(&uncancelled);
+        // A stopped request is Cancelled whether or not a model snapshot is
+        // available; snapshot availability must not change the outcome.
+        if cancellation.is_cancelled() {
+            return PythonModelAncestryAnswer::stopped(
+                PythonHierarchyOutcome::Incomplete,
+                PythonHierarchyReason::Cancelled,
+            );
+        }
+        // The caller passes the workspace-selected, query-pinned snapshot. A
+        // composite analyzer publishes the workspace models itself, so a
+        // delegate must never fall back to its own private publication.
+        let Some(overlay) = snapshot.semantic_model_overlay() else {
+            return PythonModelAncestryAnswer::unsupported();
+        };
+        let active = snapshot.active_models();
+        python_model_ancestry(overlay.as_ref(), active.as_ref(), class, cancellation)
+    }
+}
+
+/// The owner lookup's answer about the caller's class identity.
+#[derive(Debug)]
+enum AdmittedOwner {
+    /// The snapshot admits the same class under the caller's id and name.
+    Admitted(Box<SemanticModelSymbol>),
+    /// A resolved lookup that names a different class.
+    Stale,
+    /// The lookup names competing classes for the same id.
+    Ambiguous,
+    /// The lookup names no comparable class at all.
+    Unresolved,
+    /// The lookup itself was cancelled.
+    Cancelled,
+    /// The lookup's catalog is open for a non-cancellation reason.
+    Open(brokk_bifrost_analysis::analyzer::semantic_model::FamilyOpen),
+}
+
+/// The class the acquired overlay admits under the caller symbol's id and
+/// qualified name, preserving why the lookup could not decide.
+fn admitted_model_class(
+    overlay: &SemanticModelOverlay,
+    class: &SemanticModelSymbol,
+) -> AdmittedOwner {
+    admit_owner(
+        class,
+        overlay.symbols_with_id_in_family(&class.id, "python"),
+    )
+}
+
+fn admit_owner(
+    class: &SemanticModelSymbol,
+    matched: brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayMatch<
+        SemanticModelSymbol,
+    >,
+) -> AdmittedOwner {
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayDisposition;
+    match matched.disposition {
+        SemanticModelOverlayDisposition::Open(open) => {
+            if open.is_cancellation() {
+                AdmittedOwner::Cancelled
+            } else {
+                AdmittedOwner::Open(open)
+            }
+        }
+        SemanticModelOverlayDisposition::Unique => {
+            let had_class = matched.records.iter().any(|record| {
+                record.language == "python"
+                    && record.kind
+                        == brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind::Class
+            });
+            let mut candidates = matched
+                .records
+                .into_iter()
+                .filter(|record| {
+                    record.language == "python"
+                        && record.kind
+                            == brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind::Class
+                        && !record.provenance.ambiguous
+                        && record.qualified_name == class.qualified_name
+                })
+                .collect::<Vec<_>>();
+            candidates.sort_by(|left, right| left.id.cmp(&right.id));
+            candidates.dedup_by(|left, right| left.id == right.id);
+            let [record] = candidates.as_slice() else {
+                return if had_class {
+                    AdmittedOwner::Stale
+                } else {
+                    AdmittedOwner::Unresolved
+                };
+            };
+            AdmittedOwner::Admitted(Box::new(record.as_ref().clone()))
+        }
+        SemanticModelOverlayDisposition::Conflict => AdmittedOwner::Ambiguous,
+        SemanticModelOverlayDisposition::Empty => AdmittedOwner::Unresolved,
+    }
+}
+
+/// The one model ancestry walk: `python_model_direct_bases` supplies every
+/// owner's complete ordered direct bases and the shared `PYTHON_C3` cursor
+/// linearizes them. Nothing here re-reads model facts or invents an order.
+fn python_model_ancestry(
+    overlay: &SemanticModelOverlay,
+    active: &ResolvedActiveSemanticModels,
+    class: &SemanticModelSymbol,
+    cancellation: &CancellationToken,
+) -> PythonModelAncestryAnswer {
+    // Every fact this walk reads must come from the one acquired snapshot. The
+    // caller's symbol may predate it (a pack refresh, or a locator that read an
+    // older overlay), so seed the walk with the class the snapshot admits
+    // under the same id and qualified name; anything else is a stale owner.
+    let resolved = match admitted_model_class(overlay, class) {
+        AdmittedOwner::Admitted(resolved) => resolved,
+        AdmittedOwner::Stale => {
+            return PythonModelAncestryAnswer::stopped(
+                PythonHierarchyOutcome::Incomplete,
+                PythonHierarchyReason::StaleOwner,
+            );
+        }
+        AdmittedOwner::Ambiguous => {
+            return PythonModelAncestryAnswer::stopped(
+                PythonHierarchyOutcome::Incomplete,
+                PythonHierarchyReason::AmbiguousOwner,
+            );
+        }
+        AdmittedOwner::Unresolved => {
+            return PythonModelAncestryAnswer::stopped(
+                PythonHierarchyOutcome::Incomplete,
+                PythonHierarchyReason::UnresolvedBase,
+            );
+        }
+        AdmittedOwner::Cancelled => {
+            return PythonModelAncestryAnswer::stopped(
+                PythonHierarchyOutcome::Incomplete,
+                PythonHierarchyReason::Cancelled,
+            );
+        }
+        AdmittedOwner::Open(open) => {
+            return PythonModelAncestryAnswer::stopped(
+                PythonHierarchyOutcome::Incomplete,
+                PythonHierarchyReason::ModelCatalogOpen(open),
+            );
+        }
+    };
+    let class: &SemanticModelSymbol = &resolved;
+
+    use std::collections::HashMap;
+
+    struct Source<'a> {
+        overlay: &'a SemanticModelOverlay,
+        active: &'a ResolvedActiveSemanticModels,
+        cancellation: &'a CancellationToken,
+        budget: PythonModelBasesBudget<'a>,
+        symbols: HashMap<String, SemanticModelSymbol>,
+        bases: HashMap<String, Option<Vec<String>>>,
+        gap: Option<PythonHierarchyReason>,
+        cancelled: bool,
+    }
+
+    impl brokk_bifrost_resolution::resolution::SupertypeSource<String> for Source<'_> {
+        fn bases(&mut self, id: &String) -> Option<Vec<String>> {
+            if let Some(cached) = self.bases.get(id) {
+                return cached.clone();
+            }
+            if self.cancelled || self.cancellation.is_cancelled() {
+                self.cancelled = true;
+                return None;
+            }
+            let Some(symbol) = self.symbols.get(id).cloned() else {
+                self.gap = Some(PythonHierarchyReason::UnresolvedBase);
+                self.bases.insert(id.clone(), None);
+                return None;
+            };
+            // Every class read shares one evidence budget, so the ancestry
+            // visit limit covers the whole MRO and not one class at a time.
+            match python_model_direct_bases_with_budget(
+                self.overlay,
+                self.active,
+                &symbol,
+                &mut self.budget,
+            ) {
+                PythonModelBasesAnswer::Agreed(bases) => {
+                    let ids = bases.iter().map(|base| base.id.clone()).collect::<Vec<_>>();
+                    for base in bases {
+                        self.symbols.entry(base.id.clone()).or_insert(base);
+                    }
+                    self.bases.insert(id.clone(), Some(ids.clone()));
+                    Some(ids)
+                }
+                PythonModelBasesAnswer::Unproven(gap) => {
+                    self.gap = Some(gap_from_model_bases(gap));
+                    self.bases.insert(id.clone(), None);
+                    None
+                }
+                PythonModelBasesAnswer::Cancelled => {
+                    self.cancelled = true;
+                    None
+                }
+            }
+        }
+    }
+
+    let mut symbols = HashMap::new();
+    symbols.insert(class.id.clone(), class.clone());
+    let mut source = Source {
+        overlay,
+        active,
+        cancellation,
+        budget: PythonModelBasesBudget::new(cancellation),
+        symbols,
+        bases: HashMap::new(),
+        gap: None,
+        cancelled: false,
+    };
+    let order = match brokk_bifrost_resolution::solver_operation::python_model_c3(
+        &class.id,
+        &mut source,
+        MAX_PYTHON_C3_WORK,
+    ) {
+        Ok(order) => {
+            // The shared cursor can finish its merge after the last base read,
+            // so a cancellation that arrived during the reads would otherwise
+            // publish a Complete ancestry for a cancelled request.
+            if source.cancelled || cancellation.is_cancelled() {
+                return PythonModelAncestryAnswer::stopped(
+                    PythonHierarchyOutcome::Incomplete,
+                    PythonHierarchyReason::Cancelled,
+                );
+            }
+            order
+        }
+        Err(failure) => {
+            if source.cancelled || cancellation.is_cancelled() {
+                return PythonModelAncestryAnswer::stopped(
+                    PythonHierarchyOutcome::Incomplete,
+                    PythonHierarchyReason::Cancelled,
+                );
+            }
+            use brokk_bifrost_resolution::resolution::LinearizationFailure;
+            let reason = match failure {
+                LinearizationFailure::UnknownBases => {
+                    source.gap.unwrap_or(PythonHierarchyReason::UnresolvedBase)
+                }
+                LinearizationFailure::Cyclic => PythonHierarchyReason::CyclicBases,
+                LinearizationFailure::Inconsistent => {
+                    PythonHierarchyReason::InconsistentLinearization
+                }
+                LinearizationFailure::Exhausted => PythonHierarchyReason::VisitLimit,
+            };
+            return PythonModelAncestryAnswer::stopped(PythonHierarchyOutcome::Incomplete, reason);
+        }
+    };
+    let mut ancestors = Vec::with_capacity(order.len());
+    for id in order {
+        let Some(symbol) = source.symbols.get(&id) else {
+            return PythonModelAncestryAnswer::stopped(
+                PythonHierarchyOutcome::Incomplete,
+                PythonHierarchyReason::UnresolvedBase,
+            );
+        };
+        let member_surface_exact =
+            python_member_surface_exact(symbol) && overlay.joined_member_inventory_complete(symbol);
+        ancestors.push(PythonModelAncestor {
+            member_surface_exact,
+            symbol: symbol.clone(),
+        });
+    }
+    if cancellation.is_cancelled() {
+        return PythonModelAncestryAnswer::stopped(
+            PythonHierarchyOutcome::Incomplete,
+            PythonHierarchyReason::Cancelled,
+        );
+    }
+    PythonModelAncestryAnswer::complete(ancestors)
+}
+
+fn gap_from_model_bases(gap: PythonModelBasesGap) -> PythonHierarchyReason {
+    use PythonModelBasesGap as Gap;
+    match gap {
+        Gap::NoSelectedOwner => PythonHierarchyReason::MissingRuntimeBases,
+        Gap::OwnerNotClass => PythonHierarchyReason::NotClass,
+        Gap::AmbiguousOwner => PythonHierarchyReason::AmbiguousOwner,
+        Gap::ModelCatalogOpen(open) => PythonHierarchyReason::ModelCatalogOpen(open),
+        Gap::ConflictingBases => PythonHierarchyReason::ConflictingRuntimeBases,
+        Gap::UnresolvedBase => PythonHierarchyReason::UnresolvedBase,
+        Gap::NonClassBase => PythonHierarchyReason::NonClassBase,
+        Gap::UnsupportedBaseExpression => PythonHierarchyReason::UnsupportedBaseExpression,
+        Gap::DuplicateBase => PythonHierarchyReason::DuplicateBase,
+        Gap::MissingBaseOrdinal | Gap::DuplicateBaseOrdinal => {
+            PythonHierarchyReason::InconsistentLinearization
+        }
+        Gap::MissingRootClaim | Gap::MissingBaseInventory => {
+            PythonHierarchyReason::MissingRuntimeBases
+        }
+        Gap::VisitLimit => PythonHierarchyReason::VisitLimit,
+        Gap::Cancelled => PythonHierarchyReason::Cancelled,
+    }
+}
+
 #[cfg(test)]
 mod secondary_stop_tests {
     use super::*;
@@ -1704,7 +2171,6 @@ mod secondary_stop_tests {
     use brokk_bifrost_analysis::analyzer::common::{
         read_replayable_query_cache, replayable_descendant_fill,
     };
-    use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
     use brokk_bifrost_analysis::analyzer::resolution::HierarchyStop;
     use brokk_bifrost_core::analyzer::CodeUnitIndex;
     use brokk_bifrost_core::analyzer::capabilities::build_direct_descendant_index_from_candidates;
@@ -1746,6 +2212,7 @@ mod secondary_stop_tests {
         hierarchy.projection.stop =
             Some(HierarchyStop::Deterministic("resolution_cyclic_expansion"));
         let scope = DescendantIndexScope::whole_workspace(&cancellation);
+        #[allow(clippy::result_large_err)]
         let read = |session: &ResolutionSession| {
             let _request = AnalyzerQueryScope::capturing_read_incompleteness(&python);
             let models =
@@ -1786,8 +2253,8 @@ mod secondary_stop_tests {
                         .expect("stopped index stays available")
                         .answer(base);
                     let reasons = entry.incomplete_reasons().to_vec();
-                    memo.run_pending_tasks();
-                    (answer, reasons, memo.entry_count())
+                    memo.region().run_pending_tasks();
+                    (answer, reasons, memo.region().stats().entries)
                 },
                 |_| super::super::AuthorityInputs::Unnamed,
             )
@@ -1802,8 +2269,10 @@ mod secondary_stop_tests {
             reasons.iter().any(|reason| matches!(
                 reason.base_cause(),
                 QueryReadIncomplete::ProofStopped {
-                    reason: "python_hierarchy_base_facts_unavailable",
-                    cause: Some(DerivationExecutionCause::Budget),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                        "python_hierarchy_base_facts_unavailable"
+                    ),
+                    ..
                 }
             )),
             "{reasons:?}"
@@ -1851,7 +2320,23 @@ mod memo_generation_tests {
             .find(|unit| unit.short_name() == "Base")
             .unwrap();
 
+        // A live analyzer keys its memos on the process-wide epoch. Other
+        // tests may advance it too, so whether this read's entry is still
+        // held cannot be counted; but after this advance the bundle must be
+        // a newer one, and empty, since nothing else fills this analyzer.
         let first = format!("{:?}", python.get_direct_descendants(&base));
+        assert!(first.contains("Child"), "{first}");
+        let filled = python.memos().generation;
+        advance_analyzer_input_epoch();
+        assert!(
+            python.memos().generation > filled,
+            "an in-place input change retires the live analyzer's bundle"
+        );
+        assert_eq!(python.descendant_memo_entries_for_test(), 0);
+
+        // Exact counts need an epoch no other test moves (#17437).
+        python.isolate_input_epoch_for_test();
+        assert_eq!(format!("{:?}", python.get_direct_descendants(&base)), first);
         assert_eq!(python.descendant_memo_entries_for_test(), 1);
         let _ = python.get_direct_descendants(&base);
         assert_eq!(
@@ -1862,7 +2347,7 @@ mod memo_generation_tests {
 
         // What a runtime provider install, a model publication or a withdrawn
         // source does on a live analyzer (#14817).
-        advance_analyzer_input_epoch();
+        python.advance_isolated_input_epoch_for_test();
         assert_eq!(
             python.descendant_memo_entries_for_test(),
             0,
@@ -1878,12 +2363,12 @@ mod crosswalk_reuse_tests {
     use super::*;
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::hierarchy_crosswalk_builds_for_test;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
     use brokk_bifrost_analysis::analyzer::{
         AnalyzerQueryScope, WorkspaceAnalyzer, capture_query_reads,
     };
+    use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::hierarchy_crosswalk_builds_for_test;
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
@@ -1903,13 +2388,18 @@ mod crosswalk_reuse_tests {
             .build();
         let directory = tempfile::tempdir().unwrap();
         let store = AnalyzerStore::open_persistent(&directory.path().join("workspace.db")).unwrap();
-        let context = store_context_from_store(fixture.project_dyn().as_ref(), store, false);
+        let context = store_context_from_store(
+            fixture.project_dyn().as_ref(),
+            std::sync::Arc::new(store),
+            false,
+        );
         let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
             fixture.project_dyn(),
             Default::default(),
             context,
         )
         .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
         let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
         let mut classes = python
             .get_all_declarations()
@@ -1945,10 +2435,84 @@ mod crosswalk_reuse_tests {
     }
 }
 
+/// The hierarchy answer plus the decorated workspace classes that are not
+/// base-preserving. Native graph builders must not walk through those bases.
+pub(crate) fn class_hierarchy_with_ownership(
+    python: &PythonAnalyzer,
+    class: &CodeUnit,
+    cancellation: Option<&CancellationToken>,
+) -> (
+    PythonClassHierarchyAnswer,
+    std::collections::HashSet<CodeUnit>,
+) {
+    class_hierarchy_with_policy(python, class, cancellation, DecoratorPolicy::Strict)
+}
+
+fn class_hierarchy_with_policy(
+    python: &PythonAnalyzer,
+    class: &CodeUnit,
+    cancellation: Option<&CancellationToken>,
+    policy: DecoratorPolicy,
+) -> (
+    PythonClassHierarchyAnswer,
+    std::collections::HashSet<CodeUnit>,
+) {
+    let uncancelled = CancellationToken::default();
+    let cancellation = cancellation.unwrap_or(&uncancelled);
+    let stopped = |outcome: PythonHierarchyOutcome, reason: PythonHierarchyReason| {
+        (
+            PythonClassHierarchyAnswer::stopped(
+                outcome,
+                reason,
+                Vec::new(),
+                PythonAncestryBasis::default(),
+            ),
+            std::collections::HashSet::default(),
+        )
+    };
+    if !class.is_class() {
+        return stopped(
+            PythonHierarchyOutcome::Unsupported,
+            PythonHierarchyReason::NotClass,
+        );
+    }
+    if class.is_synthetic() {
+        return stopped(
+            PythonHierarchyOutcome::Incomplete,
+            PythonHierarchyReason::ExternalBase,
+        );
+    }
+    let session = PythonAnalyzer::hierarchy_session(cancellation);
+    let hierarchy = python.native_class_hierarchy(class, cancellation, &session);
+    let answer = match hierarchy {
+        NativeHierarchy::Ready(hierarchy) => {
+            let replaced = hierarchy
+                .decorated
+                .iter()
+                .filter(|owner| !hierarchy.base_preserving.contains(*owner))
+                .filter_map(|owner| match hierarchy.owner(*owner) {
+                    PythonHierarchyOwner::Source(unit) => Some(unit.clone()),
+                    _ => None,
+                })
+                .collect();
+            (
+                python.answer_from_native(class, &hierarchy, cancellation, &session, policy),
+                replaced,
+            )
+        }
+        NativeHierarchy::Unavailable(reason) | NativeHierarchy::Stopped(reason) => {
+            stopped(PythonHierarchyOutcome::Incomplete, reason)
+        }
+    };
+    // The session's stops mark the ambient capture; its verdict joins the same
+    // capture explicitly.
+    brokk_bifrost_analysis::analyzer::i_analyzer::join_session_verdict(python, &session);
+    answer
+}
+
 #[cfg(test)]
 mod decorated_class_scale_tests {
     use super::*;
-    use brokk_bifrost_analysis::analyzer::store::python_binding_rows::full_reads_on_this_thread_for_test;
     use brokk_bifrost_core::analyzer::CodeUnitIndex;
     use brokk_bifrost_core::analyzer::project::TestProject;
     use brokk_bifrost_test_macros::hardwon;
@@ -1978,6 +2542,7 @@ mod decorated_class_scale_tests {
             .into_iter()
             .find(|unit| unit.short_name() == "Base")
             .expect("fixture declares Base");
+        use brokk_bifrost_store::analyzer::store::python_binding_rows::full_reads_on_this_thread_for_test;
         let before = full_reads_on_this_thread_for_test();
         let answer = python.get_direct_descendants(&base);
         let reads = full_reads_on_this_thread_for_test() - before;
@@ -2005,91 +2570,35 @@ mod decorated_class_scale_tests {
 }
 
 #[cfg(test)]
-mod overlay_clone_tests {
+mod edited_source_tests {
     use super::*;
     use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
     use brokk_bifrost_analysis::analyzer::resolve_analyzer;
     use brokk_bifrost_core::analyzer::CodeUnitIndex;
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
+    use std::collections::BTreeSet;
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#14951: an overlay clone shared the disk analyzer's descendant memo and answered the disk edges"
+        "#14951: a live edit kept the descendant index of the previous generation"
     )]
-    fn an_overlay_clone_does_not_reuse_the_disk_hierarchy() {
+    fn a_live_edit_does_not_reuse_the_previous_hierarchy() {
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
             .file(
                 "model.py",
                 "class Base:\n    pass\n\n\nclass Other:\n    pass\n\n\nclass Child(Base):\n    pass\n",
             )
             .build();
-        let disk =
+        let workspace =
             WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
                 .unwrap();
-        let answer = |workspace: &WorkspaceAnalyzer, class: &str| {
+        let answer = |workspace: &WorkspaceAnalyzer| {
+            crate::prepare_python_workspace_for_test(workspace);
             let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
-            let unit = python
+            let base = python
                 .get_all_declarations()
                 .into_iter()
-                .find(|unit| unit.short_name() == class)
+                .find(|unit| unit.short_name() == "Base")
                 .unwrap();
-            let answer = python.get_direct_descendants(&unit);
-            let mut edges: Vec<_> = answer
-                .edges
-                .iter()
-                .map(|unit| unit.short_name().to_owned())
-                .collect();
-            edges.sort();
-            (answer.is_complete(), edges)
-        };
-        let disk_answer = (true, vec!["Child".to_owned()]);
-        assert_eq!(answer(&disk, "Base"), disk_answer);
-
-        // The overlay moves Child under Other. The clone's own source view is
-        // not the disk's, so it must not answer the disk's complete edge.
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        assert!(overlay.set(
-            fixture.file("model.py").abs_path(),
-            "class Base:\n    pass\n\n\nclass Other:\n    pass\n\n\nclass Child(Other):\n    pass\n"
-                .to_owned(),
-        ));
-        let clone = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        assert_ne!(
-            answer(&clone, "Base"),
-            disk_answer,
-            "the overlay clone answered the disk analyzer's descendant edge"
-        );
-        assert_eq!(
-            answer(&disk, "Base"),
-            disk_answer,
-            "the disk analyzer keeps its own answer"
-        );
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#14951: a live overlay edit kept the descendant index of the previous generation"
-    )]
-    fn a_live_overlay_edit_does_not_reuse_the_previous_hierarchy() {
-        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
-            .file(
-                "model.py",
-                "class Base:\n    pass\n\n\nclass Other:\n    pass\n\n\nclass Child(Base):\n    pass\n",
-            )
-            .build();
-        let live = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
-            Arc::clone(&live) as Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
-            Default::default(),
-        )
-        .unwrap();
-        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
-        let base = python
-            .get_all_declarations()
-            .into_iter()
-            .find(|unit| unit.short_name() == "Base")
-            .unwrap();
-        let answer = || {
             let answer = python.get_direct_descendants(&base);
             let edges: Vec<_> = answer
                 .edges
@@ -2099,22 +2608,1030 @@ mod overlay_clone_tests {
             (answer.is_complete(), edges)
         };
         let before = (true, vec!["Child".to_owned()]);
-        assert_eq!(answer(), before);
-        let generation = live.analysis_generation();
-        assert!(live.set(
-            fixture.file("model.py").abs_path(),
-            "class Base:\n    pass\n\n\nclass Other:\n    pass\n\n\nclass Child(Other):\n    pass\n"
-                .to_owned(),
-        ));
+        assert_eq!(answer(&workspace), before);
+        let file = fixture.file("model.py");
+        file.write("class Base:\n    pass\n\n\nclass Other:\n    pass\n\n\nclass Child(Other):\n    pass\n")
+            .unwrap();
+        let updated = workspace.update(&BTreeSet::from([file]));
         assert_ne!(
-            live.analysis_generation(),
-            generation,
-            "the edit advances the generation"
-        );
-        assert_ne!(
-            answer(),
+            answer(&updated),
             before,
             "the edited analyzer answered the previous generation's edge"
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15717: declaration hierarchy must track decorator and base edits"
+    )]
+    fn declaration_scope_incremental_matches_fresh() {
+        let initial =
+            "from dataclasses import dataclass\nclass Base: pass\nclass Acme(Base): pass\n";
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("model.py", initial)
+            .build();
+        let mut workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        let answer = |workspace: &WorkspaceAnalyzer| {
+            crate::prepare_python_workspace_for_test(workspace);
+            let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+            let class = python.definitions("model.Acme").next().unwrap();
+            let hierarchy = python.declaration_base_hierarchy(&class, None);
+            (hierarchy.outcome, hierarchy.reason, hierarchy.mro)
+        };
+        let _ = answer(&workspace);
+        for source in [
+            "from dataclasses import dataclass\nclass Base: pass\n@dataclass\nclass Acme(Base): pass\n",
+            "from dataclasses import dataclass\nclass Other: pass\n@dataclass\nclass Acme(Other): pass\n",
+            initial,
+        ] {
+            let file = fixture.file("model.py");
+            file.write(source).unwrap();
+            workspace = workspace.update(&BTreeSet::from([file]));
+            let fresh = WorkspaceAnalyzer::build_ephemeral_footgun(
+                fixture.project_dyn(),
+                Default::default(),
+            )
+            .unwrap();
+            assert_eq!(answer(&workspace), answer(&fresh), "{source}");
+        }
+    }
+
+    #[cfg(test)]
+    mod final_decorator_tests {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonHierarchyOutcome;
+        use brokk_bifrost_core::analyzer::project::TestProject;
+        use brokk_bifrost_test_macros::hardwon;
+
+        fn hierarchy_outcome(source: &str) -> PythonHierarchyOutcome {
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::write(temp.path().join("model.py"), source).unwrap();
+            let python =
+                PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+            let cancellation = CancellationToken::new();
+            let _ = python.prepare_native_environment_for_test(&cancellation);
+            let class = python
+                .definitions("model.Acme")
+                .next()
+                .expect("model.Acme is indexed");
+            python.class_hierarchy(&class, Some(&cancellation)).outcome
+        }
+
+        #[test]
+        #[hardwon("#15717: admitted decorators left declaration hierarchy and override open")]
+        fn declaration_hierarchy_distinguishes_runtime_and_decorated_ancestors() {
+            use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonOverrideOutcome;
+            for (source, expected) in [
+                (
+                    "from dataclasses import dataclass\n@dataclass\nclass Acme:\n    def f(self): pass\n",
+                    PythonHierarchyOutcome::Complete,
+                ),
+                (
+                    "from dataclasses import dataclass\n@dataclass()\nclass Acme:\n    def f(self): pass\n",
+                    PythonHierarchyOutcome::Complete,
+                ),
+                (
+                    "from dataclasses import dataclass\n@dataclass(slots=True)\nclass Acme:\n    def f(self): pass\n",
+                    PythonHierarchyOutcome::Complete,
+                ),
+                (
+                    "from dataclasses import dataclass\ndef dataclass(c): return c\n@dataclass\nclass Acme:\n    def f(self): pass\n",
+                    PythonHierarchyOutcome::Unsupported,
+                ),
+                (
+                    "@wrap\nclass Acme:\n    def f(self): pass\n",
+                    PythonHierarchyOutcome::Unsupported,
+                ),
+                (
+                    "@custom_dec\nclass Acme:\n    def f(self): pass\n",
+                    PythonHierarchyOutcome::Unsupported,
+                ),
+                (
+                    "from dataclasses import dataclass\n@dataclass\nclass Acme(metaclass=Meta):\n    def f(self): pass\n",
+                    PythonHierarchyOutcome::Unsupported,
+                ),
+                (
+                    "from dataclasses import dataclass\n@dataclass\nclass Acme:\n    def f(self): pass\nAcme.__bases__ = (object,)\n",
+                    PythonHierarchyOutcome::Unsupported,
+                ),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                std::fs::write(temp.path().join("model.py"), source).unwrap();
+                let python =
+                    PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+                let cancellation = CancellationToken::new();
+                let _ = python.prepare_native_environment_for_test(&cancellation);
+                let class = python.definitions("model.Acme").next().unwrap();
+                let answer = python.declaration_base_hierarchy(&class, None);
+                assert_eq!(answer.outcome, expected, "{source}: {answer:?}");
+                if expected == PythonHierarchyOutcome::Complete {
+                    assert_ne!(
+                        python.class_hierarchy(&class, None).outcome,
+                        PythonHierarchyOutcome::Complete
+                    );
+                    assert_ne!(
+                        python.mro_members(&class, None).outcome,
+                        PythonHierarchyOutcome::Complete
+                    );
+                    let method = python
+                        .direct_children_in_source_order(&class)
+                        .into_iter()
+                        .find(CodeUnit::is_function)
+                        .unwrap();
+                    assert_eq!(
+                        python.declaration_method_override(&method, None).outcome,
+                        PythonOverrideOutcome::NoOverride
+                    );
+                    assert_ne!(
+                        python.method_override(&method, None).outcome,
+                        PythonOverrideOutcome::NoOverride
+                    );
+                }
+            }
+        }
+
+        #[test]
+        #[hardwon("#16647: @final from typing was treated as an unsupported decorator")]
+        fn typing_final_keeps_the_class_hierarchy() {
+            let outcome = hierarchy_outcome(
+                "from typing import final\n\n@final\nclass Acme:\n    def put(self, value):\n        pass\n",
+            );
+            assert_eq!(outcome, PythonHierarchyOutcome::Complete);
+        }
+
+        #[test]
+        #[hardwon("#16647: @final from typing_extensions was treated as an unsupported decorator")]
+        fn typing_extensions_final_keeps_the_class_hierarchy() {
+            let outcome = hierarchy_outcome(
+                "import typing_extensions\n\n@typing_extensions.final\nclass Acme:\n    def put(self, value):\n        pass\n",
+            );
+            assert_eq!(outcome, PythonHierarchyOutcome::Complete);
+        }
+
+        #[test]
+        #[hardwon("#16647: an aliased @final import was treated as an unsupported decorator")]
+        fn aliased_final_keeps_the_class_hierarchy() {
+            let outcome = hierarchy_outcome(
+                "from typing import final as f\n\n@f\nclass Acme:\n    def put(self, value):\n        pass\n",
+            );
+            assert_eq!(outcome, PythonHierarchyOutcome::Complete);
+        }
+
+        #[test]
+        #[hardwon("#16647: expectedFailure is a bare class decorator, not a factory")]
+        fn expected_failure_bare_preserves_bases_and_call_does_not() {
+            let bare = hierarchy_outcome(
+                "import unittest\n\n\nclass Base:\n    pass\n\n\n@unittest.expectedFailure\nclass Acme(Base):\n    pass\n",
+            );
+            assert_eq!(bare, PythonHierarchyOutcome::Unsupported);
+            let called = hierarchy_outcome(
+                "import unittest\n\n\nclass Base:\n    pass\n\n\n@unittest.expectedFailure()\nclass Acme(Base):\n    pass\n",
+            );
+            assert_eq!(called, PythonHierarchyOutcome::Unsupported);
+        }
+
+        #[test]
+        #[hardwon(
+            "#15717: a budget stop inside the declaration decorator check was reported as an unsupported base"
+        )]
+        fn declaration_decorator_check_reports_budget_stop() {
+            let source = "from dataclasses import dataclass\n\n\nclass Base:\n    pass\n\n\n@dataclass(frozen=True, slots=True)\nclass Acme(Base):\n    pass\n";
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::write(temp.path().join("model.py"), source).unwrap();
+            let python =
+                PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+            let cancellation = CancellationToken::new();
+            let _ = python.prepare_native_environment_for_test(&cancellation);
+            let class = python
+                .definitions("model.Acme")
+                .next()
+                .expect("model.Acme is indexed");
+            // Every budget that lets the native hierarchy finish must either
+            // complete the declaration answer or stop with the session's reason.
+            let mut answered = 0usize;
+            for work in 0..4096 {
+                let session = ResolutionSession::bounded_with_total_work(
+                    INTERACTIVE_TYPE_LOOKUP_BUDGET,
+                    work,
+                    None,
+                );
+                let NativeHierarchy::Ready(hierarchy) =
+                    python.native_class_hierarchy(&class, &cancellation, &session)
+                else {
+                    continue;
+                };
+                answered += 1;
+                let answer = python.answer_from_native(
+                    &class,
+                    &hierarchy,
+                    &cancellation,
+                    &session,
+                    DecoratorPolicy::DeclarationBases,
+                );
+                if answer.outcome == PythonHierarchyOutcome::Complete {
+                    assert!(answered > 1, "no budget stopped the projection");
+                    return;
+                }
+                assert_ne!(
+                    answer.outcome,
+                    PythonHierarchyOutcome::Unsupported,
+                    "budget {work}: {:?}",
+                    answer.reason
+                );
+            }
+            panic!("no budget completed the declaration hierarchy");
+        }
+
+        #[test]
+        #[hardwon("#16647: a tiny hierarchy budget must stay incomplete, not complete")]
+        fn tiny_hierarchy_budget_stays_incomplete() {
+            let source = "from dataclasses import dataclass\n\n\nclass Base:\n    pass\n\n\n@dataclass\nclass Acme(Base):\n    pass\n";
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::write(temp.path().join("model.py"), source).unwrap();
+            let python =
+                PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+            let cancellation = CancellationToken::new();
+            let _ = python.prepare_native_environment_for_test(&cancellation);
+            let class = python
+                .definitions("model.Acme")
+                .next()
+                .expect("model.Acme is indexed");
+            let session = ResolutionSession::bounded_with_total_work(
+                INTERACTIVE_TYPE_LOOKUP_BUDGET,
+                100,
+                None,
+            );
+            match python.native_class_hierarchy(&class, &cancellation, &session) {
+                NativeHierarchy::Stopped(PythonHierarchyReason::VisitLimit) => {}
+                other => panic!(
+                    "tiny budget must stop the decorated hierarchy with a visit limit, got {}",
+                    match other {
+                        NativeHierarchy::Ready(_) => "ready",
+                        NativeHierarchy::Unavailable(_) => "unavailable",
+                        NativeHierarchy::Stopped(_) => "a different stop",
+                    }
+                ),
+            }
+        }
+
+        #[test]
+        #[hardwon("#16647: one mutation query per hierarchy request, not one per decorated class")]
+        fn hierarchy_reuses_one_mutation_query_for_decorated_classes() {
+            use brokk_bifrost_store::analyzer::store::resolution_operation::take_python_mutation_query_count_for_test;
+            let source = "from typing import final\n\n\n@final\nclass Base:\n    pass\n\n\n@final\nclass Acme(Base):\n    pass\n";
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::write(temp.path().join("model.py"), source).unwrap();
+            let python =
+                PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+            let cancellation = CancellationToken::new();
+            let _ = python.prepare_native_environment_for_test(&cancellation);
+            let class = python
+                .definitions("model.Acme")
+                .next()
+                .expect("model.Acme is indexed");
+            let _ = take_python_mutation_query_count_for_test();
+            let _ = python.class_hierarchy(&class, Some(&cancellation));
+            assert_eq!(
+                take_python_mutation_query_count_for_test(),
+                1,
+                "two decorated classes in one hierarchy must share one mutation query"
+            );
+        }
+
+        #[test]
+        #[hardwon("#16882: direct ancestors admit proven base-preserving decorators")]
+        fn direct_ancestors_resolve_decorator_identities() {
+            use brokk_bifrost_store::analyzer::store::resolution_operation::take_decorator_identity_count_for_test;
+            let source = "from typing import final\n\nclass Plain: pass\n\n@final\nclass Base:\n    pass\n\n\n@final\nclass Acme(Base):\n    pass\n";
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::write(temp.path().join("model.py"), source).unwrap();
+            let python =
+                PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+            let cancellation = CancellationToken::new();
+            let _ = python.prepare_native_environment_for_test(&cancellation);
+            let class = python
+                .definitions("model.Acme")
+                .next()
+                .expect("model.Acme is indexed");
+            let plain = python
+                .definitions("model.Plain")
+                .next()
+                .expect("Plain is indexed");
+            let base = python
+                .definitions("model.Base")
+                .next()
+                .expect("Base is indexed");
+            let _ = take_decorator_identity_count_for_test();
+            let _ = python.get_direct_ancestors(&plain);
+            assert_eq!(take_decorator_identity_count_for_test(), 0);
+            // The root's own decorators cannot change the bases its header
+            // names, so a direct read proves only decorated base targets.
+            let _ = python.get_direct_ancestors(&base);
+            assert_eq!(take_decorator_identity_count_for_test(), 0);
+            let _ = python.get_direct_ancestors(&class);
+            assert!(
+                take_decorator_identity_count_for_test() > 0,
+                "decorated classes require an identity proof"
+            );
+            let _ = take_decorator_identity_count_for_test();
+            let answer = python.class_hierarchy(&class, Some(&cancellation));
+            assert!(
+                take_decorator_identity_count_for_test() > 0,
+                "the full hierarchy path must compute base_preserving"
+            );
+            assert_eq!(answer.outcome, PythonHierarchyOutcome::Complete);
+        }
+
+        #[test]
+        fn applied_forms_follow_the_shared_list() {
+            use brokk_bifrost_python::intrinsics::MEMBER_PRESERVING_CLASS_DECORATORS;
+            for entry in MEMBER_PRESERVING_CLASS_DECORATORS {
+                for call_form in [false, true] {
+                    let arguments = match entry.member {
+                        "skipIf" | "skipUnless" => "(True, \"r\")",
+                        "skip" | "expectedFailure" => "(\"r\")",
+                        _ => "()",
+                    };
+                    let decorator = if call_form {
+                        format!("@{}.{}{arguments}", entry.module, entry.member)
+                    } else {
+                        format!("@{}.{}", entry.module, entry.member)
+                    };
+                    let source = format!(
+                        "import {module}\n\n\nclass Base:\n    pass\n\n\n{decorator}\nclass Acme(Base):\n    pass\n",
+                        module = entry.module,
+                    );
+                    let expected =
+                        (if call_form { entry.call } else { entry.bare }) && entry.preserves_bases;
+                    let outcome = hierarchy_outcome(&source);
+                    assert_eq!(
+                        outcome,
+                        if expected {
+                            PythonHierarchyOutcome::Complete
+                        } else {
+                            PythonHierarchyOutcome::Unsupported
+                        },
+                        "{}.{} call={call_form}",
+                        entry.module,
+                        entry.member
+                    );
+                }
+            }
+        }
+
+        #[test]
+        #[hardwon("#16647: a dataclass with a workspace base keeps its base chain")]
+        fn dataclass_stays_unsupported_in_the_hierarchy() {
+            let outcome = hierarchy_outcome(
+                "from dataclasses import dataclass\n\n\nclass Base:\n    pass\n\n\n@dataclass\nclass Acme(Base):\n    value: int\n",
+            );
+            assert_eq!(outcome, PythonHierarchyOutcome::Unsupported);
+        }
+
+        #[test]
+        #[hardwon("#16647: dataclass slots returns a new class with the same bases")]
+        fn dataclass_slots_stays_unsupported_in_the_hierarchy() {
+            let outcome = hierarchy_outcome(
+                "from dataclasses import dataclass\n\n\nclass Base:\n    pass\n\n\n@dataclass(slots=True)\nclass Acme(Base):\n    value: int\n",
+            );
+            assert_eq!(outcome, PythonHierarchyOutcome::Unsupported);
+        }
+
+        #[test]
+        #[hardwon("#16647: a local function named dataclass must not be admitted")]
+        fn local_dataclass_stays_unsupported() {
+            let outcome = hierarchy_outcome(
+                "def dataclass(value):\n    return value\n\n\nclass Base:\n    pass\n\n\n@dataclass\nclass Acme(Base):\n    pass\n",
+            );
+            assert_eq!(outcome, PythonHierarchyOutcome::Unsupported);
+        }
+
+        #[test]
+        #[hardwon("#16647: a local final must shadow an earlier typing.final import")]
+        fn shadowed_final_stays_unsupported() {
+            let outcome = hierarchy_outcome(
+                "from typing import final\n\n\ndef final(value):\n    return object\n\n\n@final\nclass Acme:\n    def put(self, value):\n        pass\n",
+            );
+            assert_eq!(outcome, PythonHierarchyOutcome::Unsupported);
+        }
+
+        #[test]
+        #[hardwon("#16647: a local function named final must not be treated as typing.final")]
+        fn local_final_stays_unsupported() {
+            let outcome = hierarchy_outcome(
+                "def final(value):\n    return value\n\n\n@final\nclass Acme:\n    def put(self, value):\n        pass\n",
+            );
+            assert_eq!(outcome, PythonHierarchyOutcome::Unsupported);
+        }
+    }
+}
+
+#[cfg(test)]
+mod python_model_ancestry_tests {
+    use super::*;
+
+    /// Every shared ancestry gap has a stable Python analysis reason; a new gap
+    /// must be classified here rather than silently becoming a generic open.
+    #[test]
+    fn model_base_gaps_map_to_python_hierarchy_reasons() {
+        use PythonModelBasesGap as Gap;
+        let open = brokk_bifrost_analysis::analyzer::semantic_model::FamilyOpen::jvm("test");
+        let cases = [
+            (
+                Gap::ModelCatalogOpen(open),
+                PythonHierarchyReason::ModelCatalogOpen(open),
+            ),
+            (
+                Gap::NoSelectedOwner,
+                PythonHierarchyReason::MissingRuntimeBases,
+            ),
+            (Gap::OwnerNotClass, PythonHierarchyReason::NotClass),
+            (Gap::AmbiguousOwner, PythonHierarchyReason::AmbiguousOwner),
+            (
+                Gap::ConflictingBases,
+                PythonHierarchyReason::ConflictingRuntimeBases,
+            ),
+            (Gap::UnresolvedBase, PythonHierarchyReason::UnresolvedBase),
+            (Gap::NonClassBase, PythonHierarchyReason::NonClassBase),
+            (
+                Gap::UnsupportedBaseExpression,
+                PythonHierarchyReason::UnsupportedBaseExpression,
+            ),
+            (Gap::DuplicateBase, PythonHierarchyReason::DuplicateBase),
+            (
+                Gap::MissingBaseOrdinal,
+                PythonHierarchyReason::InconsistentLinearization,
+            ),
+            (
+                Gap::DuplicateBaseOrdinal,
+                PythonHierarchyReason::InconsistentLinearization,
+            ),
+            (
+                Gap::MissingRootClaim,
+                PythonHierarchyReason::MissingRuntimeBases,
+            ),
+            (Gap::VisitLimit, PythonHierarchyReason::VisitLimit),
+        ];
+        for (gap, expected) in cases {
+            assert_eq!(gap_from_model_bases(gap), expected, "{}", gap.label());
+        }
+    }
+
+    /// A cancellation that arrives after the last base read must not publish a
+    /// Complete ancestry. The check count is calibrated to the last read-phase
+    /// check: without the success-arm check, this token never trips and the
+    /// cursor reports Complete.
+    #[test]
+    fn a_cancelled_request_never_publishes_complete_ancestry() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::test_support::{
+            python_class, python_declaration_pack, python_declared_ref, python_extends,
+            python_model_hierarchy_fixture,
+        };
+        use serde_json::json;
+        let object_id = "type.object";
+        let pack = python_declaration_pack(
+            "fixture.python.cancel-boundary",
+            "partial",
+            vec![
+                python_class(
+                    "pkg.A",
+                    "type.a",
+                    json!([python_extends(python_declared_ref("type.b"), Some(0))]),
+                    true,
+                ),
+                python_class(
+                    "pkg.B",
+                    "type.b",
+                    json!([python_extends(python_declared_ref(object_id), Some(0))]),
+                    true,
+                ),
+                python_class("builtins.object", object_id, json!([]), false),
+            ],
+            None,
+        );
+        let (active, overlay, _directory) = python_model_hierarchy_fixture(vec![pack]);
+        let matched = overlay.symbols_with_id_in_family("type.a", "python");
+        let a = matched.records[0].as_ref().clone();
+        let token = CancellationToken::cancel_after_checks_for_test(25);
+        let answer = python_model_ancestry(&overlay, &active, &a, &token);
+        assert!(
+            token.cancel_after_checks_tripped_for_test(),
+            "the calibrated token must trip at the success-arm check"
+        );
+        assert_eq!(answer.outcome, PythonHierarchyOutcome::Incomplete);
+        assert_eq!(answer.reason, Some(PythonHierarchyReason::Cancelled));
+    }
+
+    #[test]
+    fn a_class_and_an_unproven_function_under_one_name_stay_open() {
+        use brokk_bifrost_analysis::analyzer::languages::neutral_fixture::language_rules_fixture;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::PythonModelBasesAnswer;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::PythonModelBasesGap;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::python_model_direct_bases;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::test_support::{
+            python_class, python_declaration_pack_with_members, python_extends,
+            python_function_member, python_model_hierarchy_fixture, python_module,
+        };
+        use serde_json::json;
+        let _support = language_rules_fixture(&PythonSupport);
+        let module = python_module("pkg", "type.pkg");
+        let function = python_function_member(&module, "Base", None);
+        let pack = python_declaration_pack_with_members(
+            "fixture.python.conflicting-base",
+            "partial",
+            vec![
+                module,
+                python_class("pkg.Base", "type.b", json!([]), false),
+                python_class(
+                    "pkg.Child",
+                    "type.a",
+                    json!([python_extends(
+                        json!({"kind": "named", "name": "pkg.Base", "arguments": [], "nullable": false}),
+                        Some(0)
+                    )]),
+                    true,
+                ),
+                python_class("builtins.object", "type.object", json!([]), false),
+            ],
+            vec![function],
+            None,
+        );
+        let (active, overlay, _directory) = python_model_hierarchy_fixture(vec![pack]);
+        let matched = overlay.symbols_with_id_in_family("type.a", "python");
+        let owner = matched.records[0].as_ref().clone();
+        match python_model_direct_bases(&overlay, &active, &owner, &CancellationToken::new()) {
+            PythonModelBasesAnswer::Unproven(PythonModelBasesGap::UnresolvedBase) => {}
+            other => panic!("a named base without binding evidence must stay open: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_paired_construction_function_is_still_a_named_spelling() {
+        use brokk_bifrost_analysis::analyzer::languages::neutral_fixture::language_rules_fixture;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::PythonModelBasesAnswer;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::python_model_direct_bases;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::test_support::{
+            python_class, python_declaration_pack_with_members,
+            python_declared_ref, python_extends, python_function_member,
+            python_model_hierarchy_fixture, python_module,
+        };
+        use serde_json::json;
+        let _support = language_rules_fixture(&PythonSupport);
+        let module = python_module("pkg", "type.pkg");
+        let function = python_function_member(&module, "Base", Some(python_declared_ref("type.b")));
+        let pack = python_declaration_pack_with_members(
+            "fixture.python.paired-base",
+            "partial",
+            vec![
+                module,
+                python_class("pkg.Base", "type.b", json!([]), false),
+                python_class(
+                    "pkg.Child",
+                    "type.a",
+                    json!([python_extends(
+                        json!({"kind": "named", "name": "pkg.Base", "arguments": [], "nullable": false}),
+                        Some(0)
+                    )]),
+                    true,
+                ),
+                python_class("builtins.object", "type.object", json!([]), false),
+            ],
+            vec![function],
+            None,
+        );
+        let (active, overlay, _directory) = python_model_hierarchy_fixture(vec![pack]);
+        let matched = overlay.symbols_with_id_in_family("type.a", "python");
+        let owner = matched.records[0].as_ref().clone();
+        // Even a proven class/function pairing does not resolve a named base:
+        // only a Declared identity does, so the dotted spelling stays open.
+        match python_model_direct_bases(&overlay, &active, &owner, &CancellationToken::new()) {
+            PythonModelBasesAnswer::Unproven(PythonModelBasesGap::UnresolvedBase) => {}
+            other => panic!("a named base stays open without a Declared identity: {other:?}"),
+        }
+    }
+
+    /// A bare base spelling cannot be proven by qualifying it in the declaring
+    /// module: an imported name can resolve elsewhere. The whole ancestry stays
+    /// open, and the valid sibling base is not dropped to certify an MRO.
+    #[test]
+    fn a_bare_base_name_leaves_the_ancestry_open() {
+        use brokk_bifrost_analysis::analyzer::languages::neutral_fixture::language_rules_fixture;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::PythonModelBasesAnswer;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::PythonModelBasesGap;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::python_model_direct_bases;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::test_support::{
+            python_class, python_declaration_pack, python_declared_ref, python_extends,
+            python_model_hierarchy_fixture,
+        };
+        use serde_json::json;
+        let _support = language_rules_fixture(&PythonSupport);
+        let mut child = python_class(
+            "pkg.Child",
+            "type.a",
+            json!([
+                python_extends(python_declared_ref("type.b"), Some(0)),
+                python_extends(
+                    json!({"kind": "named", "name": "Base", "arguments": [], "nullable": false}),
+                    Some(1)
+                ),
+            ]),
+            true,
+        );
+        // The hook would otherwise qualify the bare name in this module.
+        child["locator"]["path"] = json!("pkg.pyi");
+        let pack = python_declaration_pack(
+            "fixture.python.bare-open",
+            "partial",
+            vec![
+                child,
+                python_class("pkg.B", "type.b", json!([]), false),
+                python_class("pkg.Base", "type.c", json!([]), false),
+                python_class("builtins.object", "type.object", json!([]), false),
+            ],
+            None,
+        );
+        let (active, overlay, _directory) = python_model_hierarchy_fixture(vec![pack]);
+        let matched = overlay.symbols_with_id_in_family("type.a", "python");
+        let owner = matched.records[0].as_ref().clone();
+        match python_model_direct_bases(&overlay, &active, &owner, &CancellationToken::new()) {
+            PythonModelBasesAnswer::Unproven(PythonModelBasesGap::UnresolvedBase) => {}
+            other => panic!("the bare base must keep the whole ancestry open: {other:?}"),
+        }
+    }
+
+    /// A nearer class can carry `callable_surface_complete` and still declare
+    /// a field named like the inherited method. With no non-callable attribute
+    /// claim, its member surface is not exact, so the walk must not publish it
+    /// as a proven shadowing boundary.
+    #[test]
+    fn a_nearer_class_with_an_unknown_field_surface_keeps_the_ancestor_open() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::test_support::{
+            python_class, python_declaration_pack_with_members, python_extends,
+            python_function_member, python_model_hierarchy_fixture,
+        };
+        use serde_json::json;
+        let base = python_class("pkg.Base", "type.b", json!([]), true);
+        let child = python_class(
+            "pkg.Child",
+            "type.a",
+            json!([python_extends(
+                json!({"kind": "declared", "id": "type.b", "arguments": [], "nullable": false}),
+                Some(0)
+            )]),
+            true,
+        );
+        let mut field = python_function_member(&child, "bind", None);
+        field["member_kind"] = json!("field");
+        let mut method = python_function_member(&base, "bind", None);
+        method["member_kind"] = json!("method");
+        let pack = python_declaration_pack_with_members(
+            "fixture.python.field-shadow",
+            "partial",
+            vec![
+                child,
+                base,
+                python_class("builtins.object", "type.object", json!([]), false),
+            ],
+            vec![field, method],
+            None,
+        );
+        let (active, overlay, _directory) = python_model_hierarchy_fixture(vec![pack]);
+        let matched = overlay.symbols_with_id_in_family("type.a", "python");
+        let owner = matched.records[0].as_ref().clone();
+        let answer = python_model_ancestry(&overlay, &active, &owner, &CancellationToken::new());
+        assert_eq!(answer.outcome, PythonHierarchyOutcome::Complete);
+        let ancestor = answer
+            .order
+            .iter()
+            .find(|ancestor| ancestor.symbol.id == "type.a")
+            .expect("the owner is first in its own MRO");
+        assert!(
+            !ancestor.member_surface_exact,
+            "a callable claim does not cover the field inventory"
+        );
+    }
+
+    /// The walk must seed itself from the snapshot it acquired, never from the
+    /// caller's older symbol, even when the class id survives a pack refresh.
+    #[test]
+    fn a_stale_owner_symbol_never_completes() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::test_support::{
+            python_class, python_declaration_pack, python_extends, python_model_hierarchy_fixture,
+        };
+        use serde_json::json;
+        let (active_old, overlay_old, _directory_old) = python_model_hierarchy_fixture(vec![
+            python_declaration_pack(
+                "fixture.python.stale-old",
+                "complete",
+                vec![
+                    python_class(
+                        "pkg.A",
+                        "type.a",
+                        json!([python_extends(
+                            json!({"kind": "declared", "id": "type.b", "arguments": [], "nullable": false}),
+                            Some(0)
+                        )]),
+                        false,
+                    ),
+                    python_class("pkg.B", "type.b", json!([]), false),
+                    python_class("builtins.object", "type.object", json!([]), false),
+                ],
+                None,
+            ),
+        ]);
+        let old = overlay_old
+            .symbols_with_id_in_family("type.a", "python")
+            .records[0]
+            .as_ref()
+            .clone();
+        // The refresh keeps the id but the admitted class is a different type.
+        let (active_new, overlay_new, _directory_new) =
+            python_model_hierarchy_fixture(vec![python_declaration_pack(
+                "fixture.python.stale-new",
+                "complete",
+                vec![
+                    python_class("pkg.A2", "type.a", json!([]), false),
+                    python_class("builtins.object", "type.object", json!([]), false),
+                ],
+                None,
+            )]);
+        let answer =
+            python_model_ancestry(&overlay_new, &active_new, &old, &CancellationToken::new());
+        assert_eq!(answer.outcome, PythonHierarchyOutcome::Incomplete);
+        assert_eq!(answer.reason, Some(PythonHierarchyReason::StaleOwner));
+        // Keep both fixtures alive through the walk.
+        let _ = (&active_old, &active_new);
+    }
+
+    /// Snapshot availability must not decide whether a stopped request reports
+    /// Cancelled.
+    #[test]
+    fn a_pre_cancelled_request_reports_cancelled() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::test_support::{
+            python_class, python_declaration_pack, python_model_hierarchy_fixture,
+        };
+        use brokk_bifrost_core::analyzer::project::TestProject;
+        use serde_json::json;
+        use std::sync::Arc;
+        let (active, overlay, _directory) =
+            python_model_hierarchy_fixture(vec![python_declaration_pack(
+                "fixture.python.precancelled",
+                "complete",
+                vec![
+                    python_class("pkg.A", "type.a", json!([]), false),
+                    python_class("builtins.object", "type.object", json!([]), false),
+                ],
+                None,
+            )]);
+        let snapshot =
+            ActiveSemanticModelSnapshot::for_test_with_active_models(active, Arc::new(overlay));
+        let owner = snapshot
+            .semantic_model_overlay()
+            .expect("the fixture publishes an overlay")
+            .symbols_with_id_in_family("type.a", "python")
+            .records[0]
+            .as_ref()
+            .clone();
+        let root = tempfile::tempdir().expect("temporary project root");
+        let analyzer = PythonAnalyzer::new(Arc::new(TestProject::new(
+            root.path().to_path_buf(),
+            Language::Python,
+        )));
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let answer = analyzer.model_ancestry(&owner, Some(&cancellation), snapshot.as_ref());
+        assert_eq!(answer.outcome, PythonHierarchyOutcome::Incomplete);
+        assert_eq!(answer.reason, Some(PythonHierarchyReason::Cancelled));
+    }
+
+    #[test]
+    fn a_cancelled_owner_lookup_stays_cancelled() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::FamilyOpen;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayDisposition;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayMatch;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::class;
+        let owner = class("pkg.A", "python");
+        let matched = SemanticModelOverlayMatch {
+            disposition: SemanticModelOverlayDisposition::Open(FamilyOpen::jvm_cancelled()),
+            records: Vec::new(),
+        };
+        assert!(matches!(
+            admit_owner(&owner, matched),
+            AdmittedOwner::Cancelled
+        ));
+    }
+
+    #[test]
+    fn an_open_owner_lookup_keeps_its_catalog_cause() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::FamilyOpen;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayDisposition;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayMatch;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::class;
+        let owner = class("pkg.A", "python");
+        let open = FamilyOpen::jvm("catalog read failed");
+        let matched = SemanticModelOverlayMatch {
+            disposition: SemanticModelOverlayDisposition::Open(open),
+            records: Vec::new(),
+        };
+        match admit_owner(&owner, matched) {
+            AdmittedOwner::Open(open) => assert!(!open.is_cancellation()),
+            other => panic!("an open owner lookup must keep its cause: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_conflicting_owner_lookup_is_ambiguous() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayDisposition;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayMatch;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::class;
+        use std::sync::Arc;
+        let owner = class("pkg.A", "python");
+        let mut first = owner.clone();
+        first.id = "type.a1".to_owned();
+        let mut second = owner.clone();
+        second.id = "type.a2".to_owned();
+        let matched = SemanticModelOverlayMatch {
+            disposition: SemanticModelOverlayDisposition::Conflict,
+            records: vec![Arc::new(first), Arc::new(second)],
+        };
+        assert!(matches!(
+            admit_owner(&owner, matched),
+            AdmittedOwner::Ambiguous
+        ));
+    }
+
+    #[test]
+    fn an_empty_owner_lookup_is_unresolved_not_stale() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayDisposition;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayMatch;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::class;
+        let owner = class("pkg.A", "python");
+        let matched = SemanticModelOverlayMatch {
+            disposition: SemanticModelOverlayDisposition::Empty,
+            records: Vec::new(),
+        };
+        assert!(matches!(
+            admit_owner(&owner, matched),
+            AdmittedOwner::Unresolved
+        ));
+    }
+
+    #[test]
+    fn a_different_admitted_class_is_stale() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayDisposition;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayMatch;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::class;
+        use std::sync::Arc;
+        let owner = class("pkg.A", "python");
+        let mut other = class("pkg.B", "python");
+        other.id = owner.id.clone();
+        let matched = SemanticModelOverlayMatch {
+            disposition: SemanticModelOverlayDisposition::Unique,
+            records: vec![Arc::new(other)],
+        };
+        assert!(matches!(admit_owner(&owner, matched), AdmittedOwner::Stale));
+    }
+
+    /// The #16490 socket-shaped fixture is a Partial pack: the per-owner
+    /// callable claim proves its declared bases, but no claim covers the nearer
+    /// class's attribute (field and instance attribute) inventory, so no
+    /// ancestor can prove a member absent or shadowed. The locator reports
+    /// Partial; the single network-bind acceptance moves to #16711.
+    #[test]
+    fn the_socket_shaped_fixture_has_no_exact_member_surface_yet() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::test_support::{
+            python_class, python_declaration_pack, python_declared_ref, python_extends,
+            python_model_hierarchy_fixture,
+        };
+        use serde_json::json;
+        let socket = python_class(
+            "socket.socket",
+            "type.socket",
+            json!([python_extends(
+                python_declared_ref("type.raw-socket"),
+                Some(0)
+            )]),
+            true,
+        );
+        let raw = python_class(
+            "_socket.socket",
+            "type.raw-socket",
+            json!([python_extends(python_declared_ref("type.object"), Some(0))]),
+            true,
+        );
+        let pack = python_declaration_pack(
+            "fixture.python.socket-shape-partial",
+            "partial",
+            vec![
+                socket,
+                raw,
+                python_class("builtins.object", "type.object", json!([]), false),
+            ],
+            None,
+        );
+        let (active, overlay, _directory) = python_model_hierarchy_fixture(vec![pack]);
+        let matched = overlay.symbols_with_id_in_family("type.socket", "python");
+        let owner = matched.records[0].as_ref().clone();
+        let answer = python_model_ancestry(&overlay, &active, &owner, &CancellationToken::new());
+        assert_eq!(answer.outcome, PythonHierarchyOutcome::Complete);
+        assert_eq!(
+            answer
+                .order
+                .iter()
+                .map(|ancestor| ancestor.symbol.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["type.socket", "type.raw-socket", "type.object"]
+        );
+        assert!(
+            answer
+                .order
+                .iter()
+                .all(|ancestor| !ancestor.member_surface_exact),
+            "a Partial pack has no exact attribute inventory"
+        );
+    }
+
+    /// The production host publishes packs on the composite analyzer, not on
+    /// the language delegate. The provider must resolve the owner and bases
+    /// against the workspace-selected snapshot the caller passes, never the
+    /// delegate's private one.
+    #[test]
+    fn a_composite_published_snapshot_reaches_the_language_provider() {
+        use brokk_bifrost_analysis::analyzer::MultiAnalyzer;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::AnalyzerDelegate;
+        use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::python_model_hierarchy::test_support::{
+            python_class, python_declaration_pack, python_extends, python_model_hierarchy_fixture,
+        };
+        use brokk_bifrost_core::analyzer::project::TestProject;
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        let (active, overlay, _directory) = python_model_hierarchy_fixture(vec![
+            python_declaration_pack(
+                "fixture.python.composite-snapshot",
+                "complete",
+                vec![
+                    python_class(
+                        "pkg.A",
+                        "type.a",
+                        json!([python_extends(
+                            json!({"kind": "declared", "id": "type.b", "arguments": [], "nullable": false}),
+                            Some(0)
+                        )]),
+                        false,
+                    ),
+                    python_class("pkg.B", "type.b", json!([]), false),
+                    python_class("builtins.object", "type.object", json!([]), false),
+                ],
+                None,
+            ),
+        ]);
+        let owner = overlay
+            .symbols_with_id_in_family("type.a", "python")
+            .records[0]
+            .as_ref()
+            .clone();
+        let root = tempfile::tempdir().expect("temporary project root");
+        let delegate = PythonAnalyzer::new(Arc::new(TestProject::new(
+            root.path().to_path_buf(),
+            Language::Python,
+        )));
+        let multi = MultiAnalyzer::new(BTreeMap::from([(
+            Language::Python,
+            AnalyzerDelegate::new(delegate),
+        )]));
+        // The host publishes on the composite only; the delegate owns none.
+        let snapshot =
+            ActiveSemanticModelSnapshot::for_test_with_active_models(active, Arc::new(overlay));
+        multi
+            .snapshot_caches
+            .publish_semantic_model_snapshot_for_test(&snapshot);
+        let workspace = multi
+            .active_semantic_model_snapshot()
+            .expect("the composite publication");
+        let provider = multi
+            .python_model_ancestry_provider()
+            .expect("the Python delegate supplies ancestry");
+        let answer = provider.model_ancestry(&owner, None, workspace.as_ref());
+        assert_eq!(answer.outcome, PythonHierarchyOutcome::Complete);
+    }
+
+    #[test]
+    fn incomplete_ancestry_answers_carry_their_reason() {
+        let answer = PythonModelAncestryAnswer::stopped(
+            PythonHierarchyOutcome::Incomplete,
+            PythonHierarchyReason::CyclicBases,
+        );
+        assert_eq!(answer.outcome, PythonHierarchyOutcome::Incomplete);
+        assert_eq!(answer.reason, Some(PythonHierarchyReason::CyclicBases));
+        assert!(answer.order.is_empty());
+        assert!(matches!(
+            PythonModelAncestryAnswer::unsupported().outcome,
+            PythonHierarchyOutcome::Unsupported
+        ));
     }
 }

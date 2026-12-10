@@ -1,6 +1,6 @@
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
-use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
-pub use brokk_bifrost_semantic::analyzer::semantic::read_ledger::*;
+use brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest;
+pub use brokk_bifrost_semantic_api::analyzer::semantic::read_ledger::*;
 const READ_SET_DOMAIN: &[u8] = b"bifrost-read-ledger:set:v1";
 /// The digest of one complete read set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -36,7 +36,7 @@ pub fn read_set_digest(keys: &[ReadKey]) -> ReadSetDigest {
 }
 
 /// Retain the canonical root used for identity without keeping a capture DAG.
-/// The work count includes key visits and sort comparisons; callers charge it
+/// The work count includes key visits and a deterministic sort allowance; callers charge it
 /// to their existing request budget. Ownership avoids a second key clone.
 #[doc(hidden)]
 pub fn retained_read_set(
@@ -48,13 +48,15 @@ pub fn retained_read_set(
 }
 
 fn canonicalize_read_keys(keys: &mut Vec<ReadKey>) -> usize {
-    // Gathering is charged by the ledger's existing traversal. This counts
-    // deduplication and hashing plus actual canonical sort comparisons.
-    let mut work = keys.len().saturating_mul(2);
-    keys.sort_by(|left, right| {
-        work = work.saturating_add(1);
-        left.cmp(right)
-    });
+    // Gathering is charged by the ledger's existing traversal. Charge two
+    // visits per key and a cardinality-based sorting allowance, independent of
+    // the hash iteration order and the sort implementation's comparisons.
+    let n = keys.len();
+    let sort_levels = usize::BITS - n.saturating_sub(1).leading_zeros();
+    let work = n
+        .saturating_mul(2)
+        .saturating_add(n.saturating_mul(sort_levels as usize));
+    keys.sort();
     keys.dedup();
     work
 }
@@ -70,4 +72,28 @@ fn canonical_read_set_digest(sorted: &[ReadKey]) -> ReadSetDigest {
         key.push_canonical(&mut hasher);
     }
     ReadSetDigest::from_digest(StableDigest::from_array(hasher.finish()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17606: hash iteration order changed retained read-set budget work"
+    )]
+    fn retained_work_is_independent_of_key_order() {
+        let keys: Vec<_> = (0..16)
+            .map(|i| ReadKey::Models(StableDigest::from_array([i; 32])))
+            .collect();
+        let mut shuffled = keys.clone();
+        shuffled.rotate_left(5);
+        shuffled.swap(1, 12);
+        let (first, digest, work) = retained_read_set(keys);
+        let (second, other_digest, other_work) = retained_read_set(shuffled);
+        assert_eq!(first, second);
+        assert_eq!(digest, other_digest);
+        assert_eq!(work, other_work);
+        assert!(work > 0);
+    }
 }

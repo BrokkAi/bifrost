@@ -1,82 +1,22 @@
 //! Keyed Go receiver anchors shared by point and reverse resolution.
+use crate::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction;
+pub use brokk_bifrost_resolution::operation::go::{
+    GoReceiverAnchorMember, GoReceiverAnchorRole, GoReceiverAnchorTypes,
+    GoReceiverReferenceBinding, GoReceiverTypeAnchor,
+};
 
 use super::*;
 use crate::analyzer::resolution::{ResolutionSlotValue, ResolutionTypeRef};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[doc(hidden)]
-pub enum GoReceiverAnchorRole {
-    FieldType,
-    BindingValue,
-    BindingParameter,
-    CallableResult,
-}
-
-impl GoReceiverAnchorRole {
-    const fn persisted(self) -> i64 {
-        match self {
-            Self::FieldType | Self::BindingValue => 0,
-            Self::BindingParameter => 1,
-            // The callable's first result: DeclarationTypeRole::CallableFirstResult,
-            // the enum's last index in ALL_DECLARATION_TYPE_ROLES.
-            Self::CallableResult => 5,
-        }
+const fn persisted_role(role: GoReceiverAnchorRole) -> i64 {
+    match role {
+        GoReceiverAnchorRole::FieldType | GoReceiverAnchorRole::BindingValue => 0,
+        GoReceiverAnchorRole::BindingParameter => 1,
+        // The callable's first result: DeclarationTypeRole::CallableFirstResult,
+        // the enum's last index in ALL_DECLARATION_TYPE_ROLES.
+        GoReceiverAnchorRole::CallableResult => 5,
     }
 }
-
-/// A selected Go field or concrete callable whose declared type anchors a
-/// receiver. The declaration is already selected in its owning blob; callers
-/// can share the following keyed declared-type/member reads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct GoReceiverTypeAnchor {
-    #[doc(hidden)]
-    pub mount: SelectedResolutionMountOrdinal,
-    #[doc(hidden)]
-    pub definition: SemanticId,
-    #[doc(hidden)]
-    pub role: GoReceiverAnchorRole,
-    #[doc(hidden)]
-    pub member_name: String,
-}
-
-impl GoReceiverTypeAnchor {
-    #[doc(hidden)]
-    pub fn field_type(member: SemanticId, member_name: String) -> Self {
-        let mount = SelectedResolutionMountOrdinal::new(
-            member
-                .ordinal()
-                .expect("a selected Go member has a mount ordinal"),
-        );
-        Self {
-            mount,
-            definition: member,
-            role: GoReceiverAnchorRole::FieldType,
-            member_name,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[doc(hidden)]
-pub struct GoReceiverReferenceBinding {
-    #[doc(hidden)]
-    pub reference: SemanticId,
-    #[doc(hidden)]
-    pub definition: SemanticId,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct GoReceiverAnchorTypes {
-    #[doc(hidden)]
-    pub receiver_type: ResolutionTypeRef,
-    #[doc(hidden)]
-    pub reference_bindings: Box<[GoReceiverReferenceBinding]>,
-    #[doc(hidden)]
-    pub typed_slots: Box<[(SemanticId, ResolutionSlotValue)]>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct GoReceiverAnchorTypesReadKey {
     context_id: i64,
@@ -153,19 +93,6 @@ impl Drop for GoPointReceiverAnchorStats {
             });
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum GoReceiverAnchorMember {
-    Known {
-        receiver_type: ResolutionTypeRef,
-        member: SemanticId,
-        member_result_type: Option<ResolutionTypeRef>,
-        reference_bindings: Box<[GoReceiverReferenceBinding]>,
-        typed_slots: Box<[(SemanticId, ResolutionSlotValue)]>,
-    },
-    Unknown,
 }
 
 pub(crate) static GO_POINT_NULL_RECEIVER_FRONTIER: std::sync::LazyLock<String> =
@@ -1092,6 +1019,22 @@ impl SelectedResolutionOperation<'_, '_> {
         focus_end_byte: usize,
         cancellation: &CancellationToken,
     ) -> Result<Option<SemanticId>> {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            use std::sync::atomic::Ordering;
+            self.ready
+                .store
+                .go_receiver_slot_read_attempts
+                .fetch_add(1, Ordering::SeqCst);
+            if self
+                .ready
+                .store
+                .go_receiver_slot_read_failure
+                .swap(false, Ordering::SeqCst)
+            {
+                return Err(StoreError::new("injected Go receiver slot read failure"));
+            }
+        }
         if cancellation.is_cancelled() {
             return Ok(None);
         }
@@ -1532,7 +1475,7 @@ impl SelectedResolutionOperation<'_, '_> {
             source_role,
             anchor.mount.get(),
             i64::from(anchor_key),
-            anchor.role.persisted()
+            persisted_role(anchor.role)
         ])?;
         let mut types = Vec::new();
         let mut reference_bindings = Vec::new();
@@ -1639,91 +1582,10 @@ impl SelectedResolutionOperation<'_, '_> {
     }
 }
 
-/// A language decision, not an inventory or analysis gap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum GoMemberRejectionCause {
-    ReceiverNotAddressable,
-}
-
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct GoStaticMemberRejection {
-    pub target: SemanticId,
-    pub kind: brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind,
-    pub owners: Box<[SemanticId]>,
-    pub cause: GoMemberRejectionCause,
-}
-
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct GoStaticMemberCandidate {
-    pub definition: SemanticId,
-    pub kind: brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind,
-    pub promotion_depth: usize,
-    pub signature: Option<crate::analyzer::resolution::LoweredCallableSignatureProperty>,
-    pub signature_types: Vec<crate::analyzer::resolution::TypedFrontierState>,
-    pub signature_types_complete: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum GoStaticMembership {
-    Present,
-    Excluded,
-    Open,
-}
-
-/// Query-local source member evidence. Completion retains ordinary selector
-/// diagnostics; search_completion separates inventory from receiver eligibility.
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct GoStaticTypeMember {
-    pub candidates: Vec<GoStaticMemberCandidate>,
-    pub rejected: Vec<GoStaticMemberRejection>,
-    pub completion: ResolutionCompletion,
-    pub search_completion: ResolutionCompletion,
-    pub intrinsic_types: Vec<crate::analyzer::resolution::FactIntrinsicTypeDescriptor>,
-    pub receiver_is_interface: bool,
-}
-
-/// A member decides method-set membership only after all shallower paths close.
-/// Both selector projection and interface satisfaction use this same decision.
-pub(crate) fn go_member_membership(
-    members: impl IntoIterator<
-        Item = brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind,
-    >,
-    rejected: impl IntoIterator<Item = GoMemberRejectionCause>,
-    search_completion: &ResolutionCompletion,
-) -> GoStaticMembership {
-    use brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind;
-    if search_completion != &ResolutionCompletion::Complete {
-        return GoStaticMembership::Open;
-    }
-    let mut members = members.into_iter();
-    match (members.next(), members.next()) {
-        (Some(ResolutionMemberKind::Method), None) => GoStaticMembership::Present,
-        (Some(ResolutionMemberKind::Field), None) => GoStaticMembership::Excluded,
-        (None, None)
-            if rejected.into_iter().all(|cause| match cause {
-                GoMemberRejectionCause::ReceiverNotAddressable => true,
-            }) =>
-        {
-            GoStaticMembership::Excluded
-        }
-        _ => GoStaticMembership::Open,
-    }
-}
-
-impl GoStaticTypeMember {
-    pub fn membership(&self) -> GoStaticMembership {
-        go_member_membership(
-            self.candidates.iter().map(|member| member.kind),
-            self.rejected.iter().map(|rejection| rejection.cause),
-            &self.search_completion,
-        )
-    }
-}
+pub use crate::analyzer::resolution::go_static_members::{
+    GoMemberRejectionCause, GoStaticMemberCandidate, GoStaticMemberRejection, GoStaticMembership,
+    GoStaticTypeMember,
+};
 
 impl SelectedResolutionOperation<'_, '_> {
     /// Intern the callable lookup in the same selected identity table used by
@@ -1765,8 +1627,8 @@ impl SelectedResolutionOperation<'_, '_> {
             }
         };
         let blueprint = match self.ready.collect_blueprint(context, cancellation)? {
-            SelectedFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
-            SelectedFactOperationBlueprintConstruction::Cancelled { .. } => {
+            ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
+            ConcreteFactOperationBlueprintConstruction::Cancelled { .. } => {
                 return Ok(BoundedResolution::Cancelled {
                     work: session.finish(()).work(),
                 });

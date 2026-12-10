@@ -50,7 +50,10 @@ pub mod qualified_paths;
 pub mod reference_edges;
 pub mod rewrite_paths;
 #[doc(hidden)]
+pub mod selected_host_languages;
+#[doc(hidden)]
 pub mod selected_inverse;
+pub mod syntax_access;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;

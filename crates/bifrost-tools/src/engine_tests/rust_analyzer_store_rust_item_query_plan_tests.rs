@@ -14,13 +14,13 @@ mod rust_item_query_plan_tests {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use rusqlite::params_from_iter;
 
@@ -64,19 +64,19 @@ wrap! { pub mod embedded { pub struct Embedded; } }
     }
 
     fn explain(connection: &Connection, case: &QueryPlanCase) -> Vec<String> {
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::plan_rows_for_sql(
-        connection,
-        case.sql,
-        &case.parameters,
-    )
-    .unwrap_or_else(|error| panic!("{} query plan failed: {error}", case.name))
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::plan_rows_for_sql(
+            connection,
+            case.sql,
+            &case.parameters,
+        )
+        .unwrap_or_else(|error| panic!("{} query plan failed: {error}", case.name))
     }
 
     #[expect(
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
-    fn reader_explain(store: &AnalyzerStore, case: &QueryPlanCase) -> Vec<String> {
+    fn reader_explain(store: &ConcreteAnalyzerStore, case: &QueryPlanCase) -> Vec<String> {
         let connection = store
             .read_conn()
             .unwrap_or_else(|error| panic!("{} reader checkout failed: {error}", case.name));
@@ -89,16 +89,7 @@ wrap! { pub mod embedded { pub struct Embedded; } }
             // view definition and the outer production query.  These are all
             // blob-scoped relations; only the tiny language/epoch metadata
             // relations are intentionally outside this bounded witness set.
-            for alias in [
-                "keys",
-                "meta",
-                "source",
-                "module",
-                "scope",
-                "inventory",
-                "manifest",
-                "item",
-            ] {
+            for alias in ["keys", "meta", "source", "scope", "inventory", "manifest"] {
                 assert!(
                     plan.iter().any(|detail| {
                         detail.contains(&format!("SEARCH {alias}"))
@@ -119,6 +110,19 @@ wrap! { pub mod embedded { pub struct Embedded; } }
                 );
             }
             assert!(
+                plan.iter().any(|detail| {
+                    detail.contains("SEARCH source_rust_manifests USING INTEGER PRIMARY KEY")
+                }),
+                "{} lacks a bounded Rust manifest rowid lookup: {plan:?}",
+                case.name
+            );
+            assert!(
+                plan.iter()
+                    .all(|detail| !detail.contains("SCAN source_rust_manifests")),
+                "{} scans Rust manifests: {plan:?}",
+                case.name
+            );
+            assert!(
                 plan.iter()
                     .all(|detail| !detail.contains("AUTOMATIC") && !detail.contains("TEMP B-TREE")),
                 "{} uses an unexpected witness planner fallback: {plan:?}",
@@ -127,12 +131,23 @@ wrap! { pub mod embedded { pub struct Embedded; } }
             return;
         };
 
+        let searched_relation = match relation {
+            "source_rust_alias_items"
+            | "source_rust_callable_items"
+            | "source_rust_impl_items"
+            | "source_rust_trait_items"
+            | "source_rust_value_items" => "source_rust_items",
+            _ => relation,
+        };
         let search = plan.iter().find(|detail| {
-            detail.contains(&format!("SEARCH {relation}")) && detail.contains("blob_id")
+            detail.contains(&format!("SEARCH {searched_relation}"))
+                && detail.contains("blob_id")
+                && (searched_relation != "source_rust_items"
+                    || detail.contains("USING PRIMARY KEY (blob_id=?"))
         });
         assert!(
             search.is_some(),
-            "{} lacks a blob-first seek for {relation}: {plan:?}",
+            "{} lacks a blob-first primary-key seek for {searched_relation}: {plan:?}",
             case.name
         );
         if relation == "owner" {
@@ -154,8 +169,8 @@ wrap! { pub mod embedded { pub struct Embedded; } }
         }
         assert!(
             plan.iter()
-                .all(|detail| !detail.contains(&format!("SCAN {relation}"))),
-            "{} scans {relation}: {plan:?}",
+                .all(|detail| !detail.contains(&format!("SCAN {searched_relation}"))),
+            "{} scans {searched_relation}: {plan:?}",
             case.name
         );
         assert!(
@@ -189,7 +204,7 @@ wrap! { pub mod embedded { pub struct Embedded; } }
             name: "publication witness",
             sql: "SELECT keys.blob_id, item.logical_rows, item.payload_bytes,
                          item.macro_facts_version, module.root_occurrence_id,
-                         item.type_forms_version, item.macro_contexts_version
+                         item.type_forms_version, item.macro_contexts_version, census.arguments_version
                     FROM rust_published_fact_blobs AS keys
                     JOIN source_fact_manifests AS manifest
                       ON manifest.blob_id = keys.blob_id
@@ -197,19 +212,23 @@ wrap! { pub mod embedded { pub struct Embedded; } }
                       ON item.blob_id = keys.blob_id
                     JOIN source_rust_module_manifests AS module
                       ON module.blob_id = keys.blob_id
-                   WHERE keys.blob_oid = ?1 AND keys.lang = 'rust'
+                    JOIN source_rust_impl_census_files AS census
+                      ON census.blob_id = keys.blob_id
+                   WHERE keys.blob_oid = ?1 AND keys.lang = 'rust' AND keys.parse_variant = x''
                      AND keys.generation = ?2
                      AND manifest.publication_state = 'complete'
                      AND manifest.facts_version = ?3
-                     AND item.facts_version = ?4",
+                     AND item.facts_version = ?4
+                     AND manifest.structural_format_identity IS ?5",
             blob_relation: None,
             parameters: vec![
                 Value::Text(oid.to_owned()),
                 Value::Integer(generation),
-                Value::Integer(brokk_bifrost_analysis::analyzer::store::source_facts::SOURCE_FACTS_VERSION),
+                Value::Integer(brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Rust).facts_version),
                 Value::Integer(
-                    brokk_bifrost_analysis::analyzer::store::source_facts::rust_items::RUST_ITEM_SOURCE_FACTS_VERSION,
+                    brokk_bifrost_store::analyzer::store::source_facts::rust_items::RUST_ITEM_SOURCE_FACTS_VERSION,
                 ),
+                brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Rust).witness.map_or(Value::Null, |w| Value::Blob(w.to_vec())),
             ],
         },
         QueryPlanCase {
@@ -415,7 +434,7 @@ wrap! { pub mod embedded { pub struct Embedded; } }
         },
         QueryPlanCase {
             name: "hierarchy declaration bridges",
-            sql: brokk_bifrost_analysis::analyzer::store::source_facts::SOURCE_DECLARATION_UNITS_SQL,
+            sql: brokk_bifrost_store::analyzer::store::source_facts::SOURCE_DECLARATION_UNITS_SQL,
             blob_relation: Some("source_declaration_units"),
             parameters: blob(),
         },
@@ -479,7 +498,7 @@ wrap! { pub mod embedded { pub struct Embedded; } }
             project = project.file(format!("src/plan_{index}.rs"), source.clone());
         }
         let fixture = project.build();
-        let store = AnalyzerStore::open_ephemeral().expect("Rust item plan store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("Rust item plan store");
         let mut oids = Vec::new();
         for (index, source) in sources.iter().enumerate() {
             let path = format!("src/plan_{index}.rs");

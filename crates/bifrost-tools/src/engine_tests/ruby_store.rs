@@ -4,7 +4,7 @@ mod ruby_extraction_tests {
     use rusqlite::params;
 
     use brokk_bifrost_analysis::analyzer::store::{
-        AnalyzerStore, bool_to_i64, code_unit_kind_to_i64,
+        ConcreteAnalyzerStore, bool_to_i64, code_unit_kind_to_i64,
     };
 
     use std::sync::Arc;
@@ -13,19 +13,19 @@ mod ruby_extraction_tests {
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_analysis::analyzer::store::MAX_LIMITED_QUERY_AGGREGATE_BYTES;
+    use brokk_bifrost_store::analyzer::store::MAX_LIMITED_QUERY_AGGREGATE_BYTES;
 
     use brokk_bifrost_core::analyzer::model::MAX_SIGNATURE_METADATA_COLUMN_BYTES;
 
     use brokk_bifrost_core::analyzer::model::ParameterMetadata;
 
-    use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+    use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
 
-    use brokk_bifrost_analysis::analyzer::store::SIGNATURE_LABEL_ELISION;
+    use brokk_bifrost_store::analyzer::store::SIGNATURE_LABEL_ELISION;
 
     use brokk_bifrost_core::analyzer::model::SignatureMetadata;
 
-    use brokk_bifrost_analysis::analyzer::store::signature_metadata_for_unit_sql;
+    use brokk_bifrost_store::analyzer::store::signature_metadata_for_unit_sql;
 
     use brokk_bifrost_core::test_support::write_file;
 
@@ -49,13 +49,13 @@ mod ruby_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::store::test_support::assert_signature_metadata_round_trips;
 
-    use brokk_bifrost_analysis::analyzer::store::test_support::fully_populated_signature_metadata;
+    use brokk_bifrost_store::analyzer::store::test_support::fully_populated_signature_metadata;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
-    use brokk_bifrost_analysis::analyzer::store::test_support::replace_test_metadata_bridges;
+    use brokk_bifrost_store::analyzer::store::test_support::replace_test_metadata_bridges;
 
     #[test]
     fn signature_metadata_columns_round_trip_through_every_reader() {
@@ -91,7 +91,10 @@ mod ruby_extraction_tests {
             )
             .build();
         let file = fixture.file("factory.rb");
-        let source = file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let mut state = parse_state(&RubyAdapter, &file);
         let target = state
             .signature_metadata
@@ -118,13 +121,13 @@ mod ruby_extraction_tests {
             .signature_metadata_signature_ordinals
             .insert(target.clone(), vec![1, 1]);
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("ruby", "unpaired-first-signature")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
                 generation,
                 &RubyAdapter,
@@ -177,13 +180,13 @@ mod ruby_extraction_tests {
             .signature_metadata_signature_ordinals
             .insert(target, vec![usize::MAX; metadata_len]);
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("ruby", "invalid-signature-metadata-pair")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
                 generation,
                 &RubyAdapter,
@@ -221,13 +224,13 @@ mod ruby_extraction_tests {
             .signature_metadata_signature_ordinals
             .insert(target.clone(), vec![0; metadata.len()]);
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("ruby", "unbounded-signature-metadata")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
                 generation,
                 &RubyAdapter,
@@ -320,7 +323,10 @@ mod ruby_extraction_tests {
             "factory.rb",
             "class Factory\n  def make(value)\n    value\n  end\nend\n",
         );
-        let source = file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let oid = oid_for(source.as_bytes());
         let mut state = parse_state(&RubyAdapter, &file);
         let target = state
@@ -341,26 +347,28 @@ mod ruby_extraction_tests {
             .signature_metadata_signature_ordinals
             .insert(target, vec![0]);
         let state = Arc::new(state);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("ruby", "oversized-signature-metadata-write-v1")
             .unwrap();
 
-        let prepared = AnalyzerStore::prepare_parsed_blob(
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
             generation,
             &RubyAdapter,
             Arc::clone(&state),
         )
         .expect("preparation encodes columns without enforcing the cap");
-        let (outcomes, _) = store.persist_prepared_blobs(
-            vec![prepared],
-            PersistBatchTargets {
-                max_blobs: usize::MAX,
-                max_rows: usize::MAX,
-                max_payload_bytes: usize::MAX,
-            },
-        );
+        let (outcomes, _) = store
+            .persist_prepared_blobs(
+                vec![prepared],
+                PersistBatchTargets {
+                    max_blobs: usize::MAX,
+                    max_rows: usize::MAX,
+                    max_payload_bytes: usize::MAX,
+                },
+            )
+            .unwrap();
         let prepared_error = outcomes[0]
             .error
             .as_ref()
@@ -373,7 +381,7 @@ mod ruby_extraction_tests {
 
         let write_error = store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
                 generation,
                 &RubyAdapter,
@@ -409,7 +417,10 @@ mod ruby_extraction_tests {
             "factory.rb",
             "class Factory\n  def make(value)\n    value\n  end\nend\n",
         );
-        let source = file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let oid = oid_for(source.as_bytes());
         let mut state = parse_state(&RubyAdapter, &file);
         let target = state
@@ -437,14 +448,14 @@ mod ruby_extraction_tests {
             .signature_metadata_signature_ordinals
             .insert(target, vec![0]);
         let state = Arc::new(state);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("ruby", "clamped-signature-label-write-v1")
             .unwrap();
 
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
                 generation,
                 &RubyAdapter,
@@ -550,7 +561,7 @@ mod ruby_extraction_tests {
             &CppAdapter,
             "cpp",
             &cpp_file,
-            "unit_cpp_class_templates",
+            "unit_cpp_class_template_arenas",
         );
     }
     #[test]
@@ -583,9 +594,13 @@ mod ruby_extraction_tests {
             &python_file,
         );
 
-        let source = python_file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(python_file.root(), python_file.rel_path())
+                .unwrap(),
+        )
+        .unwrap();
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
@@ -651,7 +666,10 @@ mod ruby_extraction_tests {
             "provenance.rb",
             "class Widget\n  attr_accessor :name\n  attr_reader label.to_sym\n  def base; end\n  alias_method :aliased, :base\nend\n",
         );
-        let source = file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let oid = oid_for(source.as_bytes());
         let state = parse_state(&RubyAdapter, &file);
 
@@ -693,13 +711,13 @@ mod ruby_extraction_tests {
             }
         }
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("ruby", "materialization-round-trip-v1")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
                 generation,
                 &RubyAdapter,

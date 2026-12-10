@@ -379,6 +379,7 @@ fn activation_request(language: &dyn FixtureLanguage) -> SemanticModelActivation
         bifrost_version: Version::parse(env!("CARGO_PKG_VERSION"))
             .expect("the package version is semver"),
         evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
             language: language.language().to_owned(),
             ecosystem: language.ecosystem().to_owned(),
             package: Some(CatalogCoordinate {

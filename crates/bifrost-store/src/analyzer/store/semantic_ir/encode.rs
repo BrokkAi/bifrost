@@ -1,8 +1,11 @@
 //! Lowered procedures to row vectors, one vector of cells per table.
 
-use crate::analyzer::semantic::CallTargetDispatch;
+use std::borrow::Cow;
 
-use brokk_bifrost_core::cancellation::CancellationToken;
+use crate::analyzer::semantic::CallTargetDispatch;
+use std::collections::BTreeMap;
+
+use brokk_bifrost_core::cancellation::{CancellationToken, is_cancelled_at_checkpoint};
 use rusqlite::types::{Value, ValueRef};
 
 use super::Table;
@@ -17,12 +20,15 @@ use super::codes::{
     TransferOperationTag, ValueFlowKindTag, ValueKindTag,
 };
 use crate::analyzer::semantic::partial_flow::fixpoint::ProcedurePartialFlows;
-use crate::analyzer::semantic::partial_flow::ports::{HeapSelector, PartialFlowPort};
+use crate::analyzer::semantic::partial_flow::ports::{
+    CallSlotPhase, HeapSelector, PartialFlowPort,
+};
 use crate::analyzer::semantic::{
     AllocationKind, ArgumentDomain, BackingStoreOffset, CallArgumentExpansion,
     CallControlDisposition, CallControlKind, CallableReferenceKind, CallableTarget,
-    CallableTargetResolution, CaptureMode, CaptureSource, ContentIdentity, ControlContinuation,
-    DeclarationLocator, DeclarationSegmentKind, DropBehavior, EvidenceCompleteness, FootprintClass,
+    CallableTargetResolution, CaptureMode, CaptureSource, ClosedCallBuiltin,
+    ClosedCallTransferForm, ContentIdentity, ControlContinuation, DeclarationLocator,
+    DeclarationSegmentKind, DropBehavior, EvidenceCompleteness, FootprintClass,
     FootprintDisposition, FormalMultiplicity, GuardArm, GuardPredicate, LengthDelimitedDigest,
     MemoryLocationKind, MemoryValueCopy, PatternProjectionStatus, PatternProjectionStep,
     PointerAccessWidth, PointerByteOffset, PointerInvalidationTarget, PointerOriginKind,
@@ -40,6 +46,11 @@ pub(super) struct EncodedRows {
     cells: [Vec<Value>; Table::COUNT],
     /// The payload estimate per table.
     payload_bytes: [usize; Table::COUNT],
+    /// Sparse certificate rows, present only for certified procedures.
+    pub(super) certificates: BTreeMap<u32, Vec<Vec<u32>>>,
+    /// Counts of compacted rows, retained for the test census.
+    #[cfg(any(test, feature = "test-support"))]
+    released_rows: [usize; Table::COUNT],
 }
 
 impl Default for EncodedRows {
@@ -47,6 +58,9 @@ impl Default for EncodedRows {
         Self {
             cells: std::array::from_fn(|_| Vec::new()),
             payload_bytes: [0; Table::COUNT],
+            certificates: BTreeMap::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            released_rows: [0; Table::COUNT],
         }
     }
 }
@@ -78,16 +92,20 @@ impl EncodedRows {
         &self.cells[table as usize]
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn rows(&self, table: Table) -> usize {
-        self.cells[table as usize].len() / table.spec().columns.len()
+        self.released_rows[table as usize]
+            + self.cells[table as usize].len() / table.spec().columns.len()
     }
 
-    pub(super) fn row_count(&self) -> usize {
-        Table::ALL.iter().map(|table| self.rows(*table)).sum()
-    }
-
-    pub(super) fn payload_bytes(&self) -> usize {
-        self.payload_bytes.iter().sum()
+    /// Release the backing allocation after a place has been compacted.
+    pub(super) fn release(&mut self, table: Table) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.released_rows[table as usize] +=
+                self.cells[table as usize].len() / table.spec().columns.len();
+        }
+        self.cells[table as usize] = Vec::new();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -98,6 +116,12 @@ impl EncodedRows {
 
 enum RowSink<'a> {
     Rows(Box<EncodedRows>),
+    Staging {
+        rows: Box<EncodedRows>,
+        cancellation: &'a CancellationToken,
+        steps_until_poll: u16,
+        cancelled: bool,
+    },
     FlowInputs {
         file_anchor: SourceAnchor,
         complete: bool,
@@ -111,11 +135,11 @@ enum RowSink<'a> {
 
 impl RowSink<'_> {
     fn push(&mut self, table: Table, row: Vec<Value>) {
-        if self.fingerprint_should_stop() {
+        if self.should_stop() {
             return;
         }
         match self {
-            Self::Rows(rows) => rows.push(table, row),
+            Self::Rows(rows) | Self::Staging { rows, .. } => rows.push(table, row),
             Self::FlowInputs {
                 digest, scratch, ..
             } => {
@@ -129,17 +153,44 @@ impl RowSink<'_> {
         }
     }
 
+    fn certificate(&mut self, procedure: u32, words: Vec<u32>) {
+        if self.should_stop() {
+            return;
+        }
+        match self {
+            Self::Rows(rows) | Self::Staging { rows, .. } => {
+                rows.certificates.entry(procedure).or_default().push(words)
+            }
+            Self::FlowInputs {
+                digest, scratch, ..
+            } => {
+                scratch.clear();
+                scratch.extend_from_slice(b"sparse-certificate-v1");
+                for word in words {
+                    scratch.extend_from_slice(&word.to_le_bytes());
+                }
+                digest.push(scratch);
+            }
+        }
+    }
+
     // Poll both row emission and traversal. A row family can visit many
     // candidates without emitting a row, for example call-control coverage.
-    fn fingerprint_should_stop(&mut self) -> bool {
-        let Self::FlowInputs {
-            cancellation,
-            steps_until_poll,
-            cancelled,
-            ..
-        } = self
-        else {
-            return false;
+    fn should_stop(&mut self) -> bool {
+        let (cancellation, steps_until_poll, cancelled) = match self {
+            Self::Rows(_) => return false,
+            Self::Staging {
+                cancellation,
+                steps_until_poll,
+                cancelled,
+                ..
+            }
+            | Self::FlowInputs {
+                cancellation,
+                steps_until_poll,
+                cancelled,
+                ..
+            } => (cancellation, steps_until_poll, cancelled),
         };
         if !*cancelled {
             if *steps_until_poll == 0 {
@@ -185,9 +236,14 @@ pub(in crate::analyzer::store) fn flow_input_digest(
         texts: HashMap::default(),
         declarations: HashMap::default(),
         locators: HashMap::default(),
-        scope: Some((locator.mount(), locator.path(), locator.language())),
+        scope: Some((
+            locator.mount(),
+            Cow::Borrowed(locator.path()),
+            locator.language(),
+        )),
         content,
         next_group: 0,
+        refuse_contradictions: false,
     };
     encoder.procedure(procedure);
     let RowSink::FlowInputs {
@@ -223,25 +279,17 @@ pub(super) fn encode<'a>(
         locators: HashMap::default(),
         scope: parts.first().map(|procedure| {
             let locator = &procedure.locator;
-            (locator.mount(), locator.path(), locator.language())
+            (
+                locator.mount(),
+                Cow::Borrowed(locator.path()),
+                locator.language(),
+            )
         }),
         content,
         next_group: 0,
+        refuse_contradictions: false,
     };
-    for (index, procedure) in parts.iter().enumerate() {
-        assert_eq!(
-            procedure.id.index(),
-            index,
-            "semantic IR procedure {index} carries id {}",
-            procedure.id
-        );
-        assert!(
-            procedure.source_range_holes.is_empty(),
-            "query-time source ownership holes cannot be persisted as IR rows: {:?}",
-            procedure.source_range_holes,
-        );
-        encoder.procedure(procedure);
-    }
+    encode_procedures(&mut encoder, parts);
     if let Some(flows) = partial_flows {
         assert_eq!(
             flows.len(),
@@ -256,16 +304,150 @@ pub(super) fn encode<'a>(
             );
         }
     }
-    let mut builtins = parts
+    let builtins = parts
         .iter()
-        .flat_map(|procedure| procedure.go_predeclared_builtin_assumptions.iter())
-        .map(|builtin| builtin.name())
-        .collect::<Vec<_>>();
-    builtins.sort_unstable();
-    builtins.dedup();
+        .flat_map(|procedure| procedure.go_predeclared_builtin_assumptions.iter());
     Encoded {
         rows: encoder.rows.into_rows(),
-        go_predeclared_builtins: serde_json::to_string(&builtins).expect("builtin names serialize"),
+        go_predeclared_builtins: super::builtin_names(builtins),
+    }
+}
+
+fn encode_procedures<'a>(encoder: &mut Encoder<'a>, parts: &'a [ProcedureSemanticsParts]) {
+    for (index, procedure) in parts.iter().enumerate() {
+        if encoder.rows.should_stop() {
+            return;
+        }
+        assert_eq!(
+            procedure.id.index(),
+            index,
+            "semantic IR procedure {index} carries id {}",
+            procedure.id
+        );
+        assert!(
+            procedure.source_range_holes.is_empty(),
+            "query-time source ownership holes cannot be persisted as IR rows: {:?}",
+            procedure.source_range_holes,
+        );
+        encoder.procedure(procedure);
+    }
+}
+
+/// Row encoder retained between base IR emission and partial-flow emission.
+pub(super) struct StagedRows {
+    encoder: Encoder<'static>,
+    base: super::stored::CompactedBase,
+}
+
+pub(super) fn stage_rows(
+    parts: &[ProcedureSemanticsParts],
+    content: ContentIdentity,
+    cancellation: &CancellationToken,
+) -> Option<StagedRows> {
+    let mut encoder = Encoder {
+        rows: RowSink::Staging {
+            rows: Box::default(),
+            cancellation,
+            steps_until_poll: 0,
+            cancelled: false,
+        },
+        texts: HashMap::default(),
+        declarations: HashMap::default(),
+        locators: HashMap::default(),
+        scope: parts.first().map(|p| {
+            (
+                p.locator.mount(),
+                Cow::Borrowed(p.locator.path()),
+                p.locator.language(),
+            )
+        }),
+        content,
+        next_group: 0,
+        refuse_contradictions: true,
+    };
+    for procedure in parts {
+        if !super::validate_footprint_coverage(procedure, || encoder.rows.should_stop()) {
+            return None;
+        }
+    }
+    encode_procedures(&mut encoder, parts);
+    if cancellation.is_cancelled() {
+        return None;
+    }
+    let Encoder {
+        rows,
+        texts,
+        declarations,
+        locators,
+        scope,
+        content,
+        next_group,
+        refuse_contradictions,
+    } = encoder;
+    let RowSink::Staging { mut rows, .. } = rows else {
+        unreachable!("staged encoder retains rows")
+    };
+    if cancellation.is_cancelled() {
+        return None;
+    }
+    let base = super::stored::compact_base(&mut rows, cancellation)?;
+    if cancellation.is_cancelled() {
+        return None;
+    }
+    let mut owned_texts = HashMap::default();
+    for (index, (key, id)) in texts.into_iter().enumerate() {
+        if is_cancelled_at_checkpoint(Some(cancellation), index) {
+            return None;
+        }
+        owned_texts.insert(Cow::Owned(key.into_owned()), id);
+    }
+    let mut owned_declarations = HashMap::default();
+    for (index, ((key, flag), id)) in declarations.into_iter().enumerate() {
+        if is_cancelled_at_checkpoint(Some(cancellation), index) {
+            return None;
+        }
+        owned_declarations.insert((Cow::Owned(key.into_owned()), flag), id);
+    }
+    if cancellation.is_cancelled() {
+        return None;
+    }
+    Some(StagedRows {
+        encoder: Encoder {
+            rows: RowSink::Rows(rows),
+            texts: owned_texts,
+            declarations: owned_declarations,
+            locators,
+            scope: scope
+                .map(|(mount, path, language)| (mount, Cow::Owned(path.into_owned()), language)),
+            content,
+            next_group,
+            refuse_contradictions,
+        },
+        base,
+    })
+}
+
+impl StagedRows {
+    pub(super) fn finish<'a>(
+        self,
+        artifact: &crate::analyzer::semantic::SemanticArtifact,
+        flows: &'a [ProcedurePartialFlows],
+    ) -> (EncodedRows, super::stored::CompactedBase) {
+        assert_eq!(
+            flows.len(),
+            artifact.slot_count(),
+            "partial flows are given for every procedure"
+        );
+        // The owned interning keys can be shortened to the flow borrow lifetime.
+        let mut encoder: Encoder<'a> = self.encoder;
+        for (index, procedure_flows) in flows.iter().enumerate() {
+            encoder.partial_flows(
+                u32::try_from(index).expect("a procedure index fits u32"),
+                procedure_flows,
+                artifact.procedures()[index].gaps(),
+            );
+        }
+        (encoder.rows.into_rows(), self.base)
     }
 }
 
@@ -277,43 +459,95 @@ pub(super) fn encode_candidates(
     EncodedRows,
     Vec<(u32, crate::analyzer::semantic::CandidateRecord)>,
 ) {
+    encode_candidates_inner(parts, content, None).expect("uncancelled candidate encoder")
+}
+
+pub(super) fn stage_candidates(
+    parts: &[ProcedureSemanticsParts],
+    content: ContentIdentity,
+    cancellation: &CancellationToken,
+) -> Option<(
+    EncodedRows,
+    Vec<(u32, crate::analyzer::semantic::CandidateRecord)>,
+)> {
+    encode_candidates_inner(parts, content, Some(cancellation))
+}
+
+fn encode_candidates_inner<'a>(
+    parts: &'a [ProcedureSemanticsParts],
+    content: ContentIdentity,
+    cancellation: Option<&'a CancellationToken>,
+) -> Option<(
+    EncodedRows,
+    Vec<(u32, crate::analyzer::semantic::CandidateRecord)>,
+)> {
     let mut encoder = Encoder {
-        rows: RowSink::Rows(Box::default()),
+        rows: match cancellation {
+            Some(cancellation) => RowSink::Staging {
+                rows: Box::default(),
+                cancellation,
+                steps_until_poll: 0,
+                cancelled: false,
+            },
+            None => RowSink::Rows(Box::default()),
+        },
         texts: HashMap::default(),
         declarations: HashMap::default(),
         locators: HashMap::default(),
-        scope: parts
-            .first()
-            .map(|p| (p.locator.mount(), p.locator.path(), p.locator.language())),
+        scope: parts.first().map(|p| {
+            (
+                p.locator.mount(),
+                Cow::Borrowed(p.locator.path()),
+                p.locator.language(),
+            )
+        }),
         content,
         next_group: 0,
+        refuse_contradictions: false,
     };
     let mut candidates = Vec::new();
     for procedure in parts {
+        if encoder.rows.should_stop() {
+            return None;
+        }
         if let Some((alternate, records)) = procedure.candidate_macro_alternate_parts() {
             encoder.procedure(alternate);
-            candidates.extend(records.iter().map(|record| (alternate.id.get(), *record)));
+            for record in records {
+                if encoder.rows.should_stop() {
+                    return None;
+                }
+                candidates.push((alternate.id.get(), *record));
+            }
         }
     }
-    (encoder.rows.into_rows(), candidates)
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return None;
+    }
+    let rows = match encoder.rows {
+        RowSink::Rows(rows) | RowSink::Staging { rows, .. } => *rows,
+        RowSink::FlowInputs { .. } => unreachable!("candidate encoder retains rows"),
+    };
+    Some((rows, candidates))
 }
 
 struct Encoder<'a> {
     rows: RowSink<'a>,
-    texts: HashMap<&'a str, i64>,
-    declarations: HashMap<(&'a DeclarationLocator, bool), i64>,
+    texts: HashMap<Cow<'a, str>, i64>,
+    declarations: HashMap<(Cow<'a, DeclarationLocator>, bool), i64>,
     locators: HashMap<(Option<i64>, i64, SemanticRole, SourceAnchor), i64>,
     /// The artifact's mount, path and language. Every stored locator shares
     /// the mount and language; a locator stores its path only when it is not
     /// this one.
     scope: Option<(
         WorkspaceMountId,
-        &'a WorkspaceRelativePath,
+        Cow<'a, WorkspaceRelativePath>,
         SemanticLanguage,
     )>,
     content: ContentIdentity,
     /// The next callable target group of the current procedure.
     next_group: i64,
+    /// Refuse contradictory ownership only in published base rows.
+    refuse_contradictions: bool,
 }
 
 fn integer(value: impl Into<u32>) -> Value {
@@ -342,6 +576,24 @@ fn decimal(value: impl ToString) -> Value {
 
 fn json_ids(ids: impl Iterator<Item = i64>) -> Value {
     Value::Text(serde_json::to_string(&ids.collect::<Vec<_>>()).expect("integer array serializes"))
+}
+
+fn residual_conversion_sites(sites: &[crate::analyzer::semantic::ResidualConversionSite]) -> Value {
+    use crate::analyzer::semantic::ResidualConversionKind;
+    let rows: Vec<_> = sites
+        .iter()
+        .map(|site| {
+            [
+                site.start,
+                site.end,
+                match site.kind {
+                    ResidualConversionKind::Write => 1,
+                    ResidualConversionKind::Call => 2,
+                },
+            ]
+        })
+        .collect();
+    Value::Text(serde_json::to_string(&rows).expect("conversion sites serialize"))
 }
 
 fn anchor(anchor: SourceAnchor) -> [Value; 7] {
@@ -390,7 +642,7 @@ impl<'a> Encoder<'a> {
             return *id;
         }
         let id = i64::try_from(self.texts.len()).expect("text count fits i64");
-        self.texts.insert(text, id);
+        self.texts.insert(Cow::Borrowed(text), id);
         self.rows
             .push(Table::Texts, vec![some(id), Value::Text(text.to_owned())]);
         id
@@ -405,14 +657,14 @@ impl<'a> Encoder<'a> {
             RowSink::FlowInputs { file_anchor, .. } if same_path => Some(*file_anchor),
             _ => None,
         };
-        let key = (declaration, file_anchor.is_some());
+        let key = (Cow::Borrowed(declaration), file_anchor.is_some());
         if let Some(id) = self.declarations.get(&key) {
             return *id;
         }
         let id = i64::try_from(self.declarations.len()).expect("declaration count fits i64");
         self.declarations.insert(key, id);
         for (ordinal, segment) in declaration.segments().iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return id;
             }
             let name = self.optional_text(segment.name());
@@ -449,13 +701,15 @@ impl<'a> Encoder<'a> {
     fn locator(&mut self, locator: &'a SemanticLocator) -> i64 {
         let (mount, path, language) = self
             .scope
+            .as_ref()
             .expect("a locator belongs to a procedure, so the scope is known");
         assert!(
-            locator.mount() == mount && locator.language() == language,
+            locator.mount() == *mount && locator.language() == *language,
             "semantic IR rows store locators without mount or language, but {locator:?} \
              is outside the artifact's mount {mount} ({language:?})"
         );
-        let locator_path = (locator.path() != path).then(|| self.text(locator.path().as_str()));
+        let different_path = locator.path() != path.as_ref();
+        let locator_path = different_path.then(|| self.text(locator.path().as_str()));
         let declaration = self.declaration(locator.declaration(), locator_path.is_none());
         let key = (locator_path, declaration, locator.role(), locator.anchor());
         if let Some(id) = self.locators.get(&key) {
@@ -483,7 +737,7 @@ impl<'a> Encoder<'a> {
         let group = self.next_group;
         self.next_group += 1;
         for (ordinal, target) in candidates.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return Value::Null;
             }
             let (local_procedure, locator, artifact_identity) = match target {
@@ -563,7 +817,7 @@ impl<'a> Encoder<'a> {
         );
         if let Some(classes) = &procedure.declared_result_classes {
             for (ordinal, class) in classes.iter().enumerate() {
-                if self.rows.fingerprint_should_stop() {
+                if self.rows.should_stop() {
                     return;
                 }
                 self.rows.push(
@@ -577,12 +831,56 @@ impl<'a> Encoder<'a> {
         macro_rules! emit_families {
             ($($family:ident),* $(,)?) => {
                 $(
-                    if self.rows.fingerprint_should_stop() {
+                    if self.rows.should_stop() {
                         return;
                     }
                     self.$family(procedure);
                 )*
             };
+        }
+        // The ordinary procedure has no extension and visits no per-call
+        // certificate slots. Calls precede indexed writes, each sorted by ID.
+        for certified in procedure.certified_calls() {
+            if self.rows.should_stop() {
+                return;
+            }
+            let certificate = certified.transfer();
+            let builtin = match certificate.builtin() {
+                ClosedCallBuiltin::PythonListAppend => 0,
+                ClosedCallBuiltin::PythonListPop => 1,
+            };
+            let words = match certificate.form() {
+                ClosedCallTransferForm::StoreArgument { slot } => vec![
+                    0,
+                    certified.call().get(),
+                    slot,
+                    certificate.allocation().get(),
+                    builtin,
+                ],
+                ClosedCallTransferForm::RemoveSlot { slot, len } => vec![
+                    1,
+                    certified.call().get(),
+                    slot,
+                    len,
+                    certificate.allocation().get(),
+                    builtin,
+                ],
+            };
+            self.rows.certificate(id, words);
+        }
+        for certificate in procedure.certified_indexed_writes() {
+            if self.rows.should_stop() {
+                return;
+            }
+            self.rows.certificate(
+                id,
+                vec![
+                    2,
+                    certificate.location().get(),
+                    certificate.index(),
+                    certificate.allocation().get(),
+                ],
+            );
         }
         emit_families!(
             values,
@@ -610,7 +908,13 @@ impl<'a> Encoder<'a> {
 
     fn footprint_coverage(&mut self, procedure: &ProcedureSemanticsParts) {
         let coverage = &procedure.footprint_coverage;
-        let (boundary_disposition, boundary_reason) = match coverage.boundary {
+        let boundary =
+            if self.refuse_contradictions && super::has_contradictory_footprint_rows(procedure) {
+                Err(crate::analyzer::semantic::FootprintRefusal::ContradictoryOwnership)
+            } else {
+                coverage.boundary
+            };
+        let (boundary_disposition, boundary_reason) = match boundary {
             Ok(()) => (1, Value::Null),
             Err(reason) => (3, some(reason.code())),
         };
@@ -621,10 +925,15 @@ impl<'a> Encoder<'a> {
                 some(i64::from(coverage.contract_version)),
                 some(boundary_disposition),
                 boundary_reason,
+                residual_conversion_sites(if matches!(boundary, Err(crate::analyzer::semantic::FootprintRefusal::DeferredCallResultConversion)) {
+                    &coverage.residual_conversions
+                } else {
+                    &[]
+                }),
             ],
         );
         for class in FootprintClass::ALL {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             let disposition = coverage.classes[(class.code() - 1) as usize];
@@ -644,7 +953,7 @@ impl<'a> Encoder<'a> {
             );
         }
         for obligation in &coverage.call_target_obligations {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             let impacts = SemanticGapImpact::ALL
@@ -683,6 +992,7 @@ impl<'a> Encoder<'a> {
                 some(admission),
                 admission_reason,
                 some(coverage.call_target_obligations.len() as i64),
+                residual_conversion_sites(&coverage.residual_conversions),
             ],
         );
         let kinds = [
@@ -696,13 +1006,13 @@ impl<'a> Encoder<'a> {
             CallControlKind::ImplicitAccess,
         ];
         for (index, kind) in kinds.into_iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             let mut disposition = 2;
             let mut reason = Some(3_i64); // No source branch of this class.
             for branch in &coverage.branches {
-                if self.rows.fingerprint_should_stop() {
+                if self.rows.should_stop() {
                     return;
                 }
                 if branch.kind != kind {
@@ -735,7 +1045,7 @@ impl<'a> Encoder<'a> {
             );
         }
         for obligation in &coverage.call_target_obligations {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             let impacts = SemanticGapImpact::ALL
@@ -757,7 +1067,7 @@ impl<'a> Encoder<'a> {
     fn values(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (index, value) in procedure.values.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             assert_eq!(value.id.index(), index, "procedure {id} value {index}");
@@ -872,7 +1182,7 @@ impl<'a> Encoder<'a> {
     fn allocations(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (index, allocation) in procedure.allocations.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             assert_eq!(
@@ -903,7 +1213,7 @@ impl<'a> Encoder<'a> {
     fn memory_locations(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (index, location) in procedure.memory_locations.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             assert_eq!(
@@ -992,7 +1302,7 @@ impl<'a> Encoder<'a> {
     fn captures(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (index, capture) in procedure.captures.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             assert_eq!(capture.id.index(), index, "procedure {id} capture {index}");
@@ -1028,7 +1338,7 @@ impl<'a> Encoder<'a> {
     fn call_sites(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (index, call) in procedure.call_sites.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             assert_eq!(call.id.index(), index, "procedure {id} call site {index}");
@@ -1103,11 +1413,13 @@ impl<'a> Encoder<'a> {
                 ],
             );
             for (ordinal, argument) in call.arguments.iter().enumerate() {
-                if self.rows.fingerprint_should_stop() {
+                if self.rows.should_stop() {
                     return;
                 }
                 let [domain, domain_text] = match &argument.expansion {
-                    CallArgumentExpansion::Unclassified => [Value::Null, Value::Null],
+                    CallArgumentExpansion::Unclassified | CallArgumentExpansion::LastFormal => {
+                        [Value::Null, Value::Null]
+                    }
                     CallArgumentExpansion::Direct(domain)
                     | CallArgumentExpansion::Spread(domain) => self.domain(domain),
                 };
@@ -1132,7 +1444,7 @@ impl<'a> Encoder<'a> {
     fn source_mappings(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (index, mapping) in procedure.source_mappings.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             assert_eq!(
@@ -1165,7 +1477,7 @@ impl<'a> Encoder<'a> {
     fn sites(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (ordinal, entry) in procedure.statement_entries.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             self.rows.push(
@@ -1180,6 +1492,9 @@ impl<'a> Encoder<'a> {
             );
         }
         for (ordinal, site) in procedure.program_point_sources.iter().enumerate() {
+            if self.rows.should_stop() {
+                return;
+            }
             self.rows.push(
                 Table::ProgramPointSources,
                 vec![
@@ -1192,7 +1507,7 @@ impl<'a> Encoder<'a> {
             );
         }
         for (ordinal, site) in procedure.loop_sites.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             self.rows.push(
@@ -1212,7 +1527,7 @@ impl<'a> Encoder<'a> {
     fn evidence(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (index, evidence) in procedure.evidence_rows.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             assert_eq!(
@@ -1251,7 +1566,7 @@ impl<'a> Encoder<'a> {
     fn gaps(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (index, gap) in procedure.gaps.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             assert_eq!(gap.id.index(), index, "procedure {id} gap {index}");
@@ -1331,7 +1646,7 @@ impl<'a> Encoder<'a> {
     fn blocks_and_points(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (index, block) in procedure.blocks.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             assert_eq!(block.id.index(), index, "procedure {id} block {index}");
@@ -1347,7 +1662,7 @@ impl<'a> Encoder<'a> {
             );
         }
         for (index, point) in procedure.points.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             assert_eq!(point.id.index(), index, "procedure {id} point {index}");
@@ -1362,7 +1677,7 @@ impl<'a> Encoder<'a> {
                 ],
             );
             for (ordinal, event) in point.events.iter().enumerate() {
-                if self.rows.fingerprint_should_stop() {
+                if self.rows.should_stop() {
                     return;
                 }
                 let key = [
@@ -1696,7 +2011,7 @@ impl<'a> Encoder<'a> {
     fn control_edges(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (ordinal, edge) in procedure.control_edges.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             self.rows.push(
@@ -1717,7 +2032,7 @@ impl<'a> Encoder<'a> {
     fn guard_facts(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (index, guard) in procedure.guard_facts.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             assert_eq!(guard.id.index(), index, "procedure {id} guard {index}");
@@ -1819,7 +2134,7 @@ impl<'a> Encoder<'a> {
     fn switch_facts(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (index, switch) in procedure.switch_facts.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             assert_eq!(switch.id.index(), index, "procedure {id} switch {index}");
@@ -1849,7 +2164,7 @@ impl<'a> Encoder<'a> {
                 ],
             );
             for (ordinal, case) in switch.cases.iter().enumerate() {
-                if self.rows.fingerprint_should_stop() {
+                if self.rows.should_stop() {
                     return;
                 }
                 self.rows.push(
@@ -1871,7 +2186,7 @@ impl<'a> Encoder<'a> {
     fn lifecycle(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (ordinal, drop) in procedure.drops.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             let [place_kind, place_locator, place_location] = self.place(&drop.place);
@@ -1897,7 +2212,7 @@ impl<'a> Encoder<'a> {
             );
         }
         for (ordinal, move_out) in procedure.move_outs.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             let [place_kind, place_locator, place_location] = self.place(&move_out.place);
@@ -1919,7 +2234,7 @@ impl<'a> Encoder<'a> {
             );
         }
         for (ordinal, end) in procedure.scope_ends.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             let [place_kind, place_locator, place_location] = self.place(&end.place);
@@ -1959,7 +2274,7 @@ impl<'a> Encoder<'a> {
     fn pointers(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for (index, origin) in procedure.pointer_origins.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             assert_eq!(
@@ -1994,7 +2309,7 @@ impl<'a> Encoder<'a> {
             );
         }
         for (ordinal, alias) in procedure.pointer_aliases.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             let [exact, value, minimum, maximum] = match alias.byte_offset {
@@ -2029,7 +2344,7 @@ impl<'a> Encoder<'a> {
             );
         }
         for (ordinal, access) in procedure.pointer_accesses.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             let [exact, value, multiplier] = match access.width {
@@ -2057,7 +2372,7 @@ impl<'a> Encoder<'a> {
             );
         }
         for (ordinal, invalidation) in procedure.pointer_invalidations.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             let [value, origin] = match invalidation.target {
@@ -2081,7 +2396,7 @@ impl<'a> Encoder<'a> {
             );
         }
         for (ordinal, fact) in procedure.incomplete_facts.iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             let [place_kind, place_locator, place_location, value, origin] = match &fact.subject {
@@ -2139,7 +2454,7 @@ impl<'a> Encoder<'a> {
     fn receiver_type_facts(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for fact in &procedure.receiver_type_facts {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             let member = self.text(&fact.member);
@@ -2163,7 +2478,7 @@ impl<'a> Encoder<'a> {
     fn guarded_pattern_projections(&mut self, procedure: &'a ProcedureSemanticsParts) {
         let id = procedure.id.get();
         for candidate in &procedure.guarded_pattern_projections {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             self.rows.push(
@@ -2184,7 +2499,7 @@ impl<'a> Encoder<'a> {
                 ],
             );
             for (step_index, step) in candidate.path.iter().enumerate() {
-                if self.rows.fingerprint_should_stop() {
+                if self.rows.should_stop() {
                     return;
                 }
                 let (kind, tuple_ordinal, named_text) = match step {
@@ -2328,6 +2643,16 @@ impl<'a> Encoder<'a> {
                 let [_, b, root, selectors, tail] = nothing();
                 [integer(call.get()), b, root, selectors, tail]
             }
+            PartialFlowPort::CallReceiverSlot { call, slot, phase } => [
+                integer(call.get()),
+                integer(*slot),
+                Value::Integer(match phase {
+                    CallSlotPhase::Before => 0,
+                    CallSlotPhase::After => 1,
+                }),
+                Value::Null,
+                Value::Null,
+            ],
             PartialFlowPort::CallArgument { call, ordinal } => {
                 let [_, _, root, selectors, tail] = nothing();
                 [
@@ -2427,7 +2752,7 @@ impl<'a> Encoder<'a> {
         };
         let chains = &procedure.cleanup_chains;
         for (n, node) in chains.nodes().iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             self.rows.push(
@@ -2440,7 +2765,7 @@ impl<'a> Encoder<'a> {
                 ],
             );
             for (ordinal, entry) in node.actions.iter().enumerate() {
-                if self.rows.fingerprint_should_stop() {
+                if self.rows.should_stop() {
                     return;
                 }
                 let (kind, place, behavior, source, evidence) = match &entry.action {
@@ -2493,7 +2818,7 @@ impl<'a> Encoder<'a> {
                 );
             }
             for (ordinal, owner) in node.owners.iter().enumerate() {
-                if self.rows.fingerprint_should_stop() {
+                if self.rows.should_stop() {
                     return;
                 }
                 let [pk, pl, pm] = self.place(&owner.place);
@@ -2546,13 +2871,13 @@ impl<'a> Encoder<'a> {
             }
         }
         for (p, projection) in chains.projections().iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             self.rows
                 .push(Table::CleanupProjections, vec![integer(id), index(p)]);
             for (ordinal, cursor) in projection.iter().enumerate() {
-                if self.rows.fingerprint_should_stop() {
+                if self.rows.should_stop() {
                     return;
                 }
                 self.rows.push(
@@ -2568,7 +2893,7 @@ impl<'a> Encoder<'a> {
             }
         }
         for (a, anchor) in chains.anchors().iter().enumerate() {
-            if self.rows.fingerprint_should_stop() {
+            if self.rows.should_stop() {
                 return;
             }
             self.rows.push(

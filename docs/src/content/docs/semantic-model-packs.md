@@ -521,7 +521,7 @@ rules failed closed, so production emitted neither rule.
 ## Version and extension rules
 
 Every source pack must contain a `schema_version` this build supports: `2`
-through `22`, `26` through `32`, `35`, `37` through `41`, or `43` through `46`. All gaps are unsupported.
+through `22`, `26` through `32`, `35`, `37` through `41`, or `43` through `51`. All gaps are unsupported.
 The field is mandatory: omitted, zero, and unsupported versions
 fail instead of falling back. Every object rejects unknown fields, and every
 variant is explicitly tagged. A schema addition takes a new version number and
@@ -547,7 +547,7 @@ path against the bound authoritative declaration. An unbound target or a failed
 check refuses that transfer with a typed diagnostic naming the pack and record;
 the rest of the pack applies. Pack repositories should test activation against
 the pinned standard-library pack in CI before release. Aggregate-to-all-fields propagation is rejected; select each intended
-field explicitly. See [endpoint paths](./reference/semantic-packs/#endpoint-paths-schemas-35-and-37)
+field explicitly. See [endpoint paths](/reference/semantic-packs/#endpoint-paths-schemas-35-and-37)
 for the JSON steps and `Result::Ok` payload examples.
 
 Schema `32` carries optional structured `alias_target` facts over each alias's
@@ -870,7 +870,9 @@ package-private declarations remain available to the legacy same-package
 resolver but are not exported as reusable public API facts. Dependency entries
 and assemblies remain external and are never added to `Project::all_files()`.
 
-Declaration identity deliberately excludes origin. Equivalent Java source and
+For these Java and C# producers, declaration identity deliberately excludes
+origin. See the [cross-pack type ID rule](/reference/semantic-packs/#declaration-facts)
+for authored declarations. Equivalent Java source and
 class declarations receive the same IDs, as do equivalent C# declarations
 from another copy of the same semantic API. Source paths, JAR entries, assembly
 metadata tokens, parameter names, and artifact digests do not participate in
@@ -1042,8 +1044,7 @@ implementation, version, `platform`, `standard_library_root`,
 `.bifrost/packs.json` can bind a source tree to installed wheels through
 `python_runtime_environments`, so Bifrost can verify the installed files
 against the original wheel archives without running Python. The
-[reference](/reference/semantic-packs/) describes that field. The separately
-distributed `bifrost-lsp` server documents its own initialization options.
+[reference](/reference/semantic-packs/) describes that field.
 
 Every host, including the CLI policy runner, `--query-file` and the MCP
 server, also reads the workspace's bundles without configuration. Each

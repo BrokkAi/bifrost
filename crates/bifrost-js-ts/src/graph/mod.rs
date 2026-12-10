@@ -128,9 +128,28 @@ pub fn scan_js_ts_target_usages(
     target: &CodeUnit,
     scan_scope: &UsageScanScope<'_>,
     language: Language,
-) -> CandidateUsageHits {
+) -> (CandidateUsageHits, bool) {
+    let mut global_coverage_gap = false;
+    let mut current = Some(target.clone());
+    let mut visited = HashSet::default();
+    while let Some(unit) = current {
+        assert!(
+            visited.insert(unit.clone()),
+            "JS/TS declaration parent cycle: {unit:?}"
+        );
+        if source::global_usage_may_be_missing(host, &unit) {
+            global_coverage_gap = true;
+            host.record_read_gap(
+                brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    "JS/TS global declaration usages may be missing".into(),
+                ),
+            );
+            break;
+        }
+        current = analyzer.parent_of(&unit);
+    }
     let (seeds, exported_local_property) = target_seeds(host, analyzer, index, target, language);
-    let scan_hits = if seeds.is_empty() {
+    let scan = if seeds.is_empty() {
         let mut scan_files: HashSet<ProjectFile> =
             scan_scope.candidate_files().iter().cloned().collect();
         if scan_scope.allows(target.source()) {
@@ -178,15 +197,23 @@ pub fn scan_js_ts_target_usages(
     // Proven hits were classified after recording while syntax was available.
     // An unproven self site is still excluded: it proves neither recursion
     // nor a field-initializer read.
-    let (hits, unproven_hits): (BTreeSet<UsageHit>, BTreeSet<UsageHit>) = scan_hits
+    let (hits, unproven_hits): (BTreeSet<UsageHit>, BTreeSet<UsageHit>) = scan
+        .hits
         .into_iter()
         .filter(|hit| hit.proof == UsageProof::Proven || &hit.enclosing != target)
         .partition(|hit| hit.proof == UsageProof::Proven);
 
-    CandidateUsageHits {
-        hits,
-        unproven_hits,
-    }
+    // A scan file whose selected source could not be acquired is a coverage
+    // contribution of this candidate even when no hit survives: the caller
+    // unions it into an incomplete result instead of reading "no usage".
+    (
+        CandidateUsageHits {
+            hits,
+            unproven_hits,
+            source_failures: scan.source_failures,
+        },
+        global_coverage_gap,
+    )
 }
 
 pub fn js_ts_target_candidate_files(

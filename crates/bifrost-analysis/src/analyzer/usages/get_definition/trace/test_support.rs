@@ -42,6 +42,14 @@ impl BoundaryFixture {
         let config = config(project.root());
         let file = project.file(relative_path);
         let workspace = project.workspace_analyzer(config);
+        let cancellation = crate::CancellationToken::new();
+        let outcome = workspace
+            .ensure_resolution_for_languages(&[language], &cancellation, &cancellation)
+            .expect("traced definition fixture resolution");
+        assert!(
+            matches!(outcome, crate::analyzer::ResolutionEnsureOutcome::Ready(_)),
+            "{outcome:?}"
+        );
         Self {
             _project: project,
             workspace,

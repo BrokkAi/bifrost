@@ -1126,8 +1126,8 @@ fn casts_derive_their_result_from_the_operand_after_the_check() {
 }
 
 #[test]
-#[hardwon("#6523: a conditional-and or conditional-or result had no flow from either operand")]
-fn short_circuit_result_takes_a_flow_from_each_way_out() {
+#[hardwon("#17532: short-circuit boolean results inherited operand taint")]
+fn short_circuit_results_do_not_take_operand_flows() {
     let source = r#"class Fixture {
   void run(boolean first, boolean second, boolean third) {
     boolean pair = first && second;
@@ -1137,50 +1137,26 @@ fn short_circuit_result_takes_a_flow_from_each_way_out() {
 "#;
     let artifact = java_semantics(source);
     let run = method(&artifact, "run");
-    // The left operand decides the short-circuit way out, the right operand
-    // the other one.
-    assert!(has_flow(
-        run,
-        source,
-        ValueFlowKind::LanguageDefined,
-        "first",
-        "first && second"
-    ));
-    assert!(has_flow(
-        run,
-        source,
-        ValueFlowKind::LanguageDefined,
-        "second",
-        "first && second"
-    ));
-    // A nested left operand is lowered as control flow and has no value of
-    // its own, so its leaves feed the result and the nested node does not.
-    let chain = "(first && second) || third";
-    assert!(has_flow(
-        run,
-        source,
-        ValueFlowKind::LanguageDefined,
-        "first",
-        chain
-    ));
-    assert!(has_flow(
-        run,
-        source,
-        ValueFlowKind::LanguageDefined,
-        "second",
-        chain
-    ));
-    assert!(has_flow(
-        run,
-        source,
-        ValueFlowKind::LanguageDefined,
-        "third",
-        chain
-    ));
+    for result in ["first && second", "(first && second) || third"] {
+        for operand in ["first", "second", "third"] {
+            assert!(!has_flow(
+                run,
+                source,
+                ValueFlowKind::LanguageDefined,
+                operand,
+                result
+            ));
+        }
+    }
     assert!(
-        value_flows(run, source, ValueFlowKind::LanguageDefined)
+        run.control_edges()
             .iter()
-            .all(|(from, _)| from != "first && second" && from != "(first && second)")
+            .any(|edge| edge.kind == ControlEdgeKind::ConditionalTrue)
+    );
+    assert!(
+        run.control_edges()
+            .iter()
+            .any(|edge| edge.kind == ControlEdgeKind::ConditionalFalse)
     );
 }
 
@@ -1302,8 +1278,8 @@ fn missing_yield_gap_remains_only_when_a_rule_or_group_can_fall_off_its_end() {
 }
 
 #[test]
-#[hardwon("#6523+#7369: instanceof results and visible pattern values need source flows")]
-fn instanceof_derives_its_result_and_establishes_visible_pattern_bindings() {
+#[hardwon("#7369: instanceof visible pattern values need source flows")]
+fn instanceof_establishes_visible_pattern_bindings_without_result_flow() {
     let source = r#"class Fixture {
   void run(Object value) {
     boolean plain = value instanceof String;
@@ -1321,7 +1297,7 @@ fn instanceof_derives_its_result_and_establishes_visible_pattern_bindings() {
         "value instanceof String text",
         "value instanceof String shown",
     ] {
-        assert!(has_flow(
+        assert!(!has_flow(
             run,
             source,
             ValueFlowKind::LanguageDefined,
@@ -1779,5 +1755,55 @@ fn implicit_resource_closes_have_distinct_locators_per_completion_route_and_shar
     assert_eq!(
         reached_closes("secondOpen()"),
         ["AutoCloseable first = firstOpen()", "existing"]
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon("#20286: Java formal-parameter emission ignored cancellation")]
+fn formal_parameter_emission_honors_cancellation() {
+    use brokk_bifrost_core::analyzer::model::LanguageDialect;
+    use brokk_bifrost_core::analyzer::prepared_syntax::{
+        PreparedSourceOrigin, PreparedSyntaxSource,
+    };
+    use std::sync::Arc;
+    let params = (0..20)
+        .map(|i| format!("int p{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source: Arc<str> = format!("class C {{ static void f({params}) {{}} }}").into();
+    let file = ProjectFile::new(std::env::temp_dir(), "C.java");
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_java::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(source.as_ref(), None).unwrap();
+    let prepared = PreparedSyntaxTree::new(
+        PreparedSyntaxSource::Exact(Arc::clone(&source)),
+        tree,
+        brokk_bifrost_core::text_utils::compute_line_starts(&source),
+        LanguageDialect::for_path(Language::Java, file.rel_path()),
+        PreparedSourceOrigin::Disk,
+    );
+    let lower = |token: &CancellationToken| {
+        JavaSemanticLowerer
+            .lower(
+                &file,
+                &prepared,
+                &SemanticBudget::default(),
+                token,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+            )
+            .unwrap()
+    };
+    assert!(matches!(
+        lower(&CancellationToken::default()),
+        SemanticOutcome::Complete { .. }
+    ));
+    assert!(
+        (1..10000).any(
+            |checks| matches!(lower(&CancellationToken::cancel_after_checks_for_test(checks)),
+        SemanticOutcome::Cancelled { work, .. } if (5..15).contains(&work.values))
+        ),
+        "cancellation must stop after some but before all 20 formal values are emitted"
     );
 }

@@ -41,10 +41,9 @@
 //! unsupported flow, cancellation, and an exhausted budget all land there
 //! rather than in `failed`.
 
-use std::sync::Arc;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 
 use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
-use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
 use brokk_bifrost_analysis::analyzer::store::cache_budget::RetainedHeap;
 
 use crate::budget::PolicyBudget;
@@ -56,10 +55,11 @@ use crate::finding::{
 };
 use crate::resolved::{LoadedPolicy, ResolvedEndpointIdentity, ResolvedTaintPolicySpec};
 use crate::taint_policy::{
-    CandidateBinding, CandidateBoundary, CandidatePass, CandidateSite, CandidateSolve,
-    project_candidate_witness, solve_flow_candidate,
+    CandidateBinding, CandidateBoundary, CandidateBoundaryKind, CandidatePass, CandidateSite,
+    CandidateSolve, project_candidate_witness, solve_flow_candidate,
 };
 
+use super::model::ExplanationLimitsExt;
 use super::model::{
     ExplainError, ExplanationBudgetLimit, ExplanationLimits, ExplanationNodeKind,
     ExplanationOutcome, ExplanationPosition, ExplanationQuestion, ExplanationSubject,
@@ -71,30 +71,7 @@ use super::why_flow::{
 };
 use super::why_not::ExplanationCandidate;
 
-/// One explicit flow or taint candidate: where the tracked value should enter
-/// and where it should be observed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FlowExplanationCandidate {
-    source: ExplanationCandidate,
-    observation: ExplanationCandidate,
-}
-
-impl FlowExplanationCandidate {
-    /// `source` is the origin (flow) or source (taint) position, and
-    /// `observation` the observation (flow) or sink (taint) position.
-    pub const fn new(source: ExplanationCandidate, observation: ExplanationCandidate) -> Self {
-        Self {
-            source,
-            observation,
-        }
-    }
-    pub const fn source(&self) -> &ExplanationCandidate {
-        &self.source
-    }
-    pub const fn observation(&self) -> &ExplanationCandidate {
-        &self.observation
-    }
-}
+pub use brokk_bifrost_policy_api::FlowExplanationCandidate;
 
 /// The two families' own words for the same stages.
 struct Vocabulary {
@@ -175,6 +152,10 @@ pub fn explain_flow_candidate(
                       needs a workspace analyzer"
                 .to_owned(),
         })?;
+    // A direct caller has not passed the host's choke point. This is an
+    // idempotent verify for a host-owned workspace and fails closed when the
+    // view cannot provide the rows the solver reads.
+    super::host::ensure_explanation_semantic_ir(workspace, None, context.cancellation)?;
     if limits.max_prefix_executions() == 0 {
         return Err(ExplainError::BudgetExhausted {
             limit: ExplanationBudgetLimit::PrefixExecutions,
@@ -182,7 +163,7 @@ pub fn explain_flow_candidate(
     }
     // One model publication for the whole question: both passes, and the
     // projection of a reached candidate, read this exact snapshot.
-    let snapshot = context.analyzer.active_semantic_model_snapshot();
+    let snapshot = SemanticModelInput::capture(context.analyzer);
     let _question_scope = super::value_flow_question_scope(context.analyzer, snapshot.clone())?;
     // Pointer identities remain valid because the admitted products stay
     // owned by the two solves until this question finishes. A refusal is
@@ -386,11 +367,7 @@ fn decided_by(stages: &[RawNode]) -> Option<&RawNode> {
 }
 
 fn position(candidate: &ExplanationCandidate) -> ExplanationPosition {
-    ExplanationPosition {
-        path: candidate.path().as_str().to_owned(),
-        byte_start: candidate.byte_start(),
-        byte_end: candidate.byte_end(),
-    }
+    ExplanationPosition::from_candidate(candidate)
 }
 
 /// One typed limit as an `unknown` coverage obligation.
@@ -500,6 +477,20 @@ fn binding_stage(
 /// Whether a compiled analysis region binds both sites, which is where a flow
 /// between them can exist at all.
 fn region_stage(pass: &CandidatePass) -> RawNode {
+    if let Some(boundary) = pass
+        .selection_gaps
+        .iter()
+        .find(|boundary| boundary.kind == CandidateBoundaryKind::DisconnectedFallback)
+    {
+        return RawNode::new(
+            ExplanationNodeKind::Derivation,
+            ExplanationOutcome::Unknown,
+            "analysis_region",
+        )
+        .with_expected("a compiled analysis region contains both endpoint sites")
+        .with_actual(boundary.detail.clone())
+        .with_reasons(boundary.reasons.clone());
+    }
     if pass.store_channel_search {
         return RawNode::new(
             ExplanationNodeKind::Derivation,
@@ -566,7 +557,7 @@ fn propagation_stage(
     solve: &CandidateSolve,
     vocabulary: &Vocabulary,
     budget: &PolicyBudget,
-    snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    snapshot: SemanticModelInput,
 ) -> Result<RawNode, ExplainError> {
     let expected = format!(
         "the solver reaches the {} from the {} without passing a {}",
@@ -576,7 +567,7 @@ fn propagation_stage(
         let mut run_budget = *budget;
         let run = DefaultPolicyEvaluator::new()
             .with_taint(&pass.evaluator)
-            .with_active_semantic_model_snapshot(snapshot)
+            .with_semantic_model_input(snapshot)
             .evaluate(policy, context, &mut run_budget)
             .map_err(|error| ExplainError::PolicyUnavailable {
                 message: format!("the reached candidate could not be projected: {error:?}"),
@@ -827,7 +818,7 @@ fn attribution_stage(
     vocabulary: &Vocabulary,
     budget: &PolicyBudget,
     limits: &ExplanationLimits,
-    snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    snapshot: SemanticModelInput,
     input_retention: Option<&mut RetainedHeap>,
 ) -> Result<RawNode, ExplainError> {
     let authored_solve = authored
@@ -975,7 +966,22 @@ fn attribution_stage(
         .iter()
         .chain(relaxed_solve.boundaries.iter())
         .collect::<Vec<_>>();
-    let correspondence = authored.collective_kill_dependence(&relaxed);
+    let receipt_budget = std::cell::Cell::new(false);
+    let correspondence = authored.collective_kill_dependence(&relaxed, &receipt_budget);
+    if receipt_budget.get() {
+        // Only a receipt actually consulted by the correspondence proof can
+        // make this answer execution-dependent. Unused optional receipts do
+        // not prevent reuse of an otherwise complete explanation. The explicit
+        // verdict joins the open capture beside the ambient marks.
+        let verdict =
+            brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                brokk_bifrost_analysis::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal,
+            );
+        // dual-write: verdict
+        workspace.analyzer().mark_execution_dependent();
+        workspace.analyzer().record_budget_dependences(1);
+        workspace.analyzer().join_reuse_verdict(verdict);
+    }
     let attributed = correspondence.is_ok();
     if attributed {
         // These are members of the collectively blocking set. The proof does
@@ -1022,7 +1028,10 @@ fn attribution_stage(
     );
     if !attributed {
         let mut reasons = vec![PolicyIncompleteReason::CapabilityIncomplete];
-        if authored_solve.input_retention_refused() || relaxed_solve.input_retention_refused() {
+        if receipt_budget.get()
+            || authored_solve.input_retention_refused()
+            || relaxed_solve.input_retention_refused()
+        {
             reasons.push(PolicyIncompleteReason::ReportRetentionBudget);
         }
         reasons.extend(boundary_reasons(boundaries.iter().copied()));

@@ -39,7 +39,7 @@ use brokk_bifrost_js_ts::syntax::compute_import_binder as compute_jsts_import_bi
 
 #[derive(Clone)]
 pub(crate) struct JsTsDefinitionContext {
-    pub(crate) imports: JsTsImportBinder,
+    pub(crate) imports: Arc<JsTsImportBinder>,
     pub(crate) aliases: Arc<AliasResolver>,
     pub(crate) syntax_index: Arc<JsTsReceiverSyntaxIndex>,
     /// This file's module-member write evidence, shared by every reference the
@@ -52,6 +52,47 @@ pub(crate) struct JsTsDefinitionContext {
 #[derive(Default)]
 pub(crate) struct JsTsDefinitionState {
     js_ts_contexts: HashMap<(ProjectFile, Language), JsTsDefinitionContext>,
+    lexical_indices: HashMap<(ProjectFile, Language), Arc<JsTsLexicalBindingIndex>>,
+}
+
+impl brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLanguageState
+    for JsTsDefinitionState
+{
+    fn retention_bytes(&self) -> Option<usize> {
+        Some(brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(self))
+    }
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for JsTsDefinitionState {
+    /// Conservative shared syntax charges. The alias resolver is the analyzer's
+    /// own long-lived owner, borrowed by the batch; count only this Arc handle.
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + brokk_bifrost_core::hash::allocated_table_slot_bytes::<(
+                (ProjectFile, Language),
+                Arc<JsTsLexicalBindingIndex>,
+            )>(self.lexical_indices.capacity())
+            + self
+                .lexical_indices
+                .iter()
+                .map(|((file, _), index)| file.retained_bytes() + index.retained_bytes())
+                .sum::<usize>()
+            + brokk_bifrost_core::hash::allocated_table_slot_bytes::<(
+                (ProjectFile, Language),
+                JsTsDefinitionContext,
+            )>(self.js_ts_contexts.capacity())
+            + self
+                .js_ts_contexts
+                .iter()
+                .map(|((file, _), context)| {
+                    file.retained_bytes()
+                        + context.imports.retained_bytes()
+                        + context.syntax_index.retained_bytes()
+                        + context.module_member_writes.retained_bytes()
+                        + 4 * std::mem::size_of::<usize>()
+                })
+                .sum::<usize>()
+    }
 }
 
 impl JsTsDefinitionState {
@@ -74,7 +115,7 @@ impl JsTsDefinitionState {
                     build_js_ts_receiver_syntax_index(tree.root_node(), source, None)
                         .expect("uncancelled JS/TS syntax index build");
                 JsTsDefinitionContext {
-                    imports: compute_jsts_import_binder(source, tree),
+                    imports: Arc::new(compute_jsts_import_binder(source, tree)),
                     aliases: Arc::clone(host.alias_resolver()),
                     syntax_index,
                     module_member_writes: Arc::default(),
@@ -117,6 +158,7 @@ use brokk_bifrost_js_ts::syntax::direct_property_definitions;
 use brokk_bifrost_js_ts::syntax::is_declaration_identifier;
 use brokk_bifrost_js_ts::syntax::is_explicit_object_literal_key;
 use brokk_bifrost_js_ts::syntax::is_export_alias_identifier;
+use brokk_bifrost_js_ts::syntax::is_export_specifier_name_identifier;
 use brokk_bifrost_js_ts::syntax::is_known_js_ts_global;
 use brokk_bifrost_js_ts::syntax::js_program_is_external_module;
 use brokk_bifrost_js_ts::syntax::js_ts_is_var_scope_kind;
@@ -216,16 +258,19 @@ use brokk_bifrost_js_ts::ts_owners::ts_simple_call_reference_name;
 /// rest of the JS/TS language logic, so the usage graph can call it without
 /// importing the definition route. The route imports it back, the mirror of what
 /// `js_ts/syntax.rs` already is (issue: the js_ts crate extraction, Js-1b).
-use brokk_bifrost_js_ts::ts_owners::ts_unwrap_expression;
+use brokk_bifrost_js_ts::ts_owners::visit_local_receiver_binding_writes;
 /// The receiver-owner / type-text cluster this route drives now lives beside the
 /// rest of the JS/TS language logic, so the usage graph can call it without
 /// importing the definition route. The route imports it back, the mirror of what
 /// `js_ts/syntax.rs` already is (issue: the js_ts crate extraction, Js-1b).
-use brokk_bifrost_js_ts::ts_owners::visit_local_receiver_binding_writes;
+use brokk_bifrost_js_ts::ts_owners::{ts_unwrap_expression, ts_wrapper_operand};
 use brokk_bifrost_js_ts::type_text::jsts_type_space_candidates;
 use brokk_bifrost_js_ts::type_text::jsts_unit_is_type_only;
 use brokk_bifrost_js_ts::type_text::jsts_value_space_candidates;
 use brokk_bifrost_js_ts::type_text::ts_type_annotation_text;
+use brokk_bifrost_js_ts::type_text::{
+    jsts_strict_type_space_candidates, jsts_strict_value_space_candidates,
+};
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete;
 
@@ -389,7 +434,11 @@ fn inherited_member_candidates(
     let mut hierarchy = JsTsMemberHierarchy::default();
     let mut seen = HashSet::default();
     seen.insert(receiver.clone());
-    let mut level = provider.get_direct_ancestors(receiver).definite().to_vec();
+    let answer = provider.get_direct_ancestors(receiver);
+    if !answer.is_complete() {
+        return Vec::new();
+    }
+    let mut level = answer.definite().to_vec();
     let mut depth = 0usize;
     let mut visited = 0usize;
     let mut candidates = Vec::new();
@@ -462,7 +511,11 @@ fn inherited_member_candidates(
                 continue;
             }
 
-            for next in provider.get_direct_ancestors(&owner).definite().to_vec() {
+            let answer = provider.get_direct_ancestors(&owner);
+            if !answer.is_complete() {
+                return Vec::new();
+            }
+            for next in answer.definite().iter().cloned() {
                 hierarchy
                     .parents
                     .entry(next.clone())
@@ -517,6 +570,28 @@ fn js_ts_alias_preference(unit: &CodeUnit) -> (usize, String) {
     (fq_name.matches('.').count(), fq_name)
 }
 
+/// The call whose callee is `identifier`, either directly or through only the
+/// wrappers `ts_unwrap_expression` removes (parentheses and TS `as`,
+/// `satisfies` and type assertions). Call lowering unwraps the same wrappers,
+/// so both see one call position. A sequence `(0, f)()`, a non-null `f!()` and
+/// `new` are not admitted.
+pub(crate) fn wrapped_call_callee(identifier: Node<'_>) -> Option<Node<'_>> {
+    let mut effective = identifier;
+    while let Some(parent) = effective.parent() {
+        if parent.kind() == "call_expression" {
+            let callee = parent.child_by_field_name("function")?;
+            return (callee.id() == effective.id() && ordinary_call_arguments(parent).is_some())
+                .then_some(parent);
+        }
+        // One step per level keeps deep wrapper chains linear.
+        if ts_wrapper_operand(parent).is_none_or(|operand| operand.id() != effective.id()) {
+            return None;
+        }
+        effective = parent;
+    }
+    None
+}
+
 /// Exact external callable selected by one direct named import: a static
 /// `import { f } from 'm'` or a CommonJS `const { f } = require('m')`.
 ///
@@ -532,19 +607,52 @@ pub(crate) fn exact_direct_named_import_call(
     site: &ResolvedReferenceSite,
     imports: &JsTsImportBinder,
 ) -> Option<ExactExternalCallProof> {
+    exact_direct_named_import_call_impl(source, tree, site, imports, None)
+}
+
+pub(crate) fn exact_direct_named_import_call_with_index(
+    source: &str,
+    tree: &Tree,
+    site: &ResolvedReferenceSite,
+    imports: &JsTsImportBinder,
+    lexical_bindings: &JsTsLexicalBindingIndex,
+) -> Option<ExactExternalCallProof> {
+    exact_direct_named_import_call_impl(source, tree, site, imports, Some(lexical_bindings))
+}
+
+fn ordinary_call_arguments(call: Node<'_>) -> Option<Node<'_>> {
+    call.child_by_field_name("arguments")
+        .filter(|arguments| arguments.kind() == "arguments")
+}
+
+fn ordinary_call_parameter_count(call: Node<'_>) -> Option<u32> {
+    let arguments = ordinary_call_arguments(call)?;
+    let mut count = 0u32;
+    for argument in arguments
+        .named_children(&mut arguments.walk())
+        .filter(|child| !child.is_extra())
+    {
+        if argument.kind() == "spread_element" {
+            return None;
+        }
+        count = count.checked_add(1)?;
+    }
+    Some(count)
+}
+
+fn exact_direct_named_import_call_impl(
+    source: &str,
+    tree: &Tree,
+    site: &ResolvedReferenceSite,
+    imports: &JsTsImportBinder,
+    lexical_bindings: Option<&JsTsLexicalBindingIndex>,
+) -> Option<ExactExternalCallProof> {
     let root = tree.root_node();
     let callee = smallest_named_node_covering(root, site.focus_start_byte, site.focus_end_byte)?;
     if callee.kind() != "identifier" {
         return None;
     }
-    let call = callee.parent()?;
-    if call.kind() != "call_expression"
-        || call
-            .child_by_field_name("function")
-            .is_none_or(|function| function.id() != callee.id())
-    {
-        return None;
-    }
+    let call = wrapped_call_callee(callee)?;
 
     let local_name = source.get(callee.byte_range())?;
     // The one binding in force for the name: a static import, or the CommonJS
@@ -556,7 +664,14 @@ pub(crate) fn exact_direct_named_import_call(
     let imported_name = binding.imported_name.as_deref()?;
     let module = js_ts_module_identity(&binding.module_specifier)?;
 
-    let lexical_bindings = JsTsLexicalBindingIndex::build(root, source);
+    let owned_bindings;
+    let lexical_bindings = match lexical_bindings {
+        Some(bindings) => bindings,
+        None => {
+            owned_bindings = JsTsLexicalBindingIndex::build(root, source);
+            &owned_bindings
+        }
+    };
     if !lexical_bindings.is_program_binding_at(local_name, callee.start_byte(), root)
         || lexical_bindings.is_program_binding_reassigned(local_name, root)
     {
@@ -565,16 +680,18 @@ pub(crate) fn exact_direct_named_import_call(
     let binding_ranges =
         lexical_bindings.binding_identifier_ranges_at(local_name, callee.start_byte());
     if binding_ranges.len() != 1
-        || !jsts_binding_range_belongs_to_import(root, source, binding_ranges[0])
+        || !jsts_binding_range_belongs_to_import(
+            root,
+            source,
+            binding_ranges[0],
+            callee,
+            lexical_bindings,
+        )
     {
         return None;
     }
 
-    let arguments = call.child_by_field_name("arguments")?;
-    let parameter_count = {
-        let mut cursor = arguments.walk();
-        u32::try_from(arguments.named_children(&mut cursor).count()).ok()?
-    };
+    let parameter_count = ordinary_call_parameter_count(call)?;
     Some(ExactExternalCallProof::js_ts_direct_named_import(
         module.specifier,
         imported_name,
@@ -632,6 +749,12 @@ impl ModeledExternalCall {
     }
 }
 
+struct ModeledNamespaceSource<'a> {
+    host: &'a dyn JsTsSource,
+    file: &'a ProjectFile,
+    aliases: &'a AliasResolver,
+}
+
 /// Resolve a JS/TS external call solely from structured source and activated
 /// declaration facts. Each chained rung uses the previous callable's declared
 /// return type; no rendered call or type name is re-parsed (#2862).
@@ -641,9 +764,18 @@ pub(crate) fn exact_modeled_external_call(
     source: &str,
     tree: &Tree,
     site: &ResolvedReferenceSite,
+    batch: &JsTsDefinitionContext,
+    file: &ProjectFile,
 ) -> Option<ExactExternalCallProof> {
+    let host = resolve_js_ts_source(analyzer, language)?;
+    let namespace_source = ModeledNamespaceSource {
+        host,
+        file,
+        aliases: &batch.aliases,
+    };
     let overlay = analyzer.semantic_model_overlay_read().published()?;
     let lexical = JsTsLexicalBindingIndex::build(tree.root_node(), source);
+    let imports = &batch.imports;
     modeled_external_call_at_site(
         overlay.as_ref(),
         language,
@@ -651,10 +783,14 @@ pub(crate) fn exact_modeled_external_call(
         tree.root_node(),
         site,
         &lexical,
+        imports,
+        &batch.module_member_writes,
+        &namespace_source,
     )
     .map(|call| call.proof())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn modeled_external_call_at_site(
     overlay: &SemanticModelOverlay,
     language: Language,
@@ -662,10 +798,33 @@ fn modeled_external_call_at_site(
     root: Node<'_>,
     site: &ResolvedReferenceSite,
     lexical: &JsTsLexicalBindingIndex,
+    imports: &JsTsImportBinder,
+    writes: &brokk_bifrost_js_ts::syntax::JsTsModuleMemberWriteMemo,
+    namespace_source: &ModeledNamespaceSource<'_>,
 ) -> Option<ModeledExternalCall> {
     let focused = smallest_named_node_covering(root, site.focus_start_byte, site.focus_end_byte)?;
     let call = enclosing_callee_call(focused)?;
-    modeled_external_call_expression(overlay, language, source, call, lexical, 8)
+    let function = call.child_by_field_name("function")?;
+    if let Some((receiver, property)) = jsts_dotted_access_parts(function)
+        && matches!(
+            receiver.kind(),
+            "member_expression" | "subscript_expression"
+        )
+        && focused.id() != property.id()
+    {
+        return None;
+    }
+    modeled_external_call_expression(
+        overlay,
+        language,
+        source,
+        call,
+        lexical,
+        imports,
+        writes,
+        namespace_source,
+        8,
+    )
 }
 
 fn enclosing_callee_call(mut node: Node<'_>) -> Option<Node<'_>> {
@@ -682,26 +841,53 @@ fn enclosing_callee_call(mut node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
+fn modeled_global_is_lexically_bound(
+    callee: Node<'_>,
+    source: &str,
+    language: Language,
+    lexical: &JsTsLexicalBindingIndex,
+) -> bool {
+    callee.kind() == "identifier"
+        && simple_reference_name(callee, source, language).is_some_and(|name| {
+            !lexical
+                .binding_identifier_ranges_at(name, callee.start_byte())
+                .is_empty()
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn modeled_external_call_expression(
     overlay: &SemanticModelOverlay,
     language: Language,
     source: &str,
     call: Node<'_>,
     lexical: &JsTsLexicalBindingIndex,
+    imports: &JsTsImportBinder,
+    writes: &brokk_bifrost_js_ts::syntax::JsTsModuleMemberWriteMemo,
+    namespace_source: &ModeledNamespaceSource<'_>,
     remaining: usize,
 ) -> Option<ModeledExternalCall> {
     let remaining = remaining.checked_sub(1)?;
     let function = call.child_by_field_name("function")?;
     if function.kind() == "identifier" {
+        if let Some(extracted) = modeled_destructured_require_call(
+            overlay,
+            language,
+            source,
+            call,
+            function,
+            lexical,
+            imports,
+            writes,
+            namespace_source,
+        ) {
+            return Some(extracted);
+        }
         return modeled_global_call_expression(overlay, language, source, call, function, lexical);
     }
     let (receiver, member_node) = jsts_dotted_access_parts(function)?;
     let member = simple_reference_name(member_node, source, language)?;
-    let arguments = call.child_by_field_name("arguments")?;
-    let parameter_count = {
-        let mut cursor = arguments.walk();
-        u32::try_from(arguments.named_children(&mut cursor).count()).ok()?
-    };
+    let parameter_count = ordinary_call_parameter_count(call)?;
 
     let owner = if receiver.kind() == "identifier" {
         let receiver_name = simple_reference_name(receiver, source, language)?;
@@ -715,11 +901,31 @@ fn modeled_external_call_expression(
         exact_modeled_type_named(overlay, language, receiver_name)?
     } else if receiver.kind() == "call_expression" {
         let inner = modeled_external_call_expression(
-            overlay, language, source, receiver, lexical, remaining,
+            overlay,
+            language,
+            source,
+            receiver,
+            lexical,
+            imports,
+            writes,
+            namespace_source,
+            remaining,
         )?;
         callable_declared_return_owner(overlay, language, &inner.callable)?
     } else {
-        return None;
+        if function.kind() != "member_expression" || member_node.kind() != "property_identifier" {
+            return None;
+        }
+        modeled_namespace_receiver(
+            overlay,
+            language,
+            source,
+            receiver,
+            lexical,
+            imports,
+            writes,
+            namespace_source,
+        )?
     };
 
     let matched = overlay.callable_for_target(SemanticModelCallableKey::new(
@@ -736,6 +942,361 @@ fn modeled_external_call_expression(
         parameter_count,
         receiver: ModeledExternalReceiver::BoundMember,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modeled_destructured_require_call(
+    overlay: &SemanticModelOverlay,
+    language: Language,
+    source: &str,
+    call: Node<'_>,
+    callee: Node<'_>,
+    lexical: &JsTsLexicalBindingIndex,
+    imports: &JsTsImportBinder,
+    writes: &brokk_bifrost_js_ts::syntax::JsTsModuleMemberWriteMemo,
+    namespace_source: &ModeledNamespaceSource<'_>,
+) -> Option<ModeledExternalCall> {
+    let mut root = call;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let (module, property, member) =
+        destructured_require_binding(root, source, language, callee, lexical, namespace_source)?;
+    let module = js_ts_module_identity(&module)?;
+    if writes
+        .writes(root, source, module.specifier, lexical, imports)
+        .mutation(&property)
+        .is_some()
+        || writes
+            .nested_writes(root, source, module.specifier, lexical, imports)
+            .mutation(&property)
+            .is_some()
+    {
+        return None;
+    }
+    let module_owner = exact_modeled_type_named(overlay, language, module.specifier)?;
+    let owner = modeled_namespace_field(overlay, language, &module_owner, &property)?;
+    let parameter_count = ordinary_call_parameter_count(call)?;
+    let matched = overlay.callable_for_target(SemanticModelCallableKey::new(
+        language.config_label(),
+        &owner.qualified_name,
+        &member,
+        false,
+        parameter_count,
+    ));
+    let callable = matched.unique()?;
+    Some(ModeledExternalCall {
+        owner,
+        callable,
+        parameter_count,
+        receiver: ModeledExternalReceiver::GlobalObject,
+    })
+}
+
+fn destructured_require_binding(
+    root: Node<'_>,
+    source: &str,
+    language: Language,
+    callee: Node<'_>,
+    lexical: &JsTsLexicalBindingIndex,
+    namespace_source: &ModeledNamespaceSource<'_>,
+) -> Option<(String, String, String)> {
+    let name = simple_reference_name(callee, source, language)?;
+    if !lexical.is_program_binding_at(name, callee.start_byte(), root)
+        || lexical.is_program_binding_reassigned(name, root)
+    {
+        return None;
+    }
+    let ranges = lexical.binding_identifier_ranges_at(name, callee.start_byte());
+    let [range] = ranges.as_slice() else {
+        return None;
+    };
+    let mut node = smallest_named_node_covering(root, range.start_byte, range.end_byte)?;
+    let binder = node;
+    while node.kind() != "variable_declarator" {
+        node = node.parent()?;
+    }
+    if !brokk_bifrost_js_ts::syntax::exact_commonjs_binding(root, source, lexical, binder, callee) {
+        return None;
+    }
+    let (module, property, member) =
+        brokk_bifrost_js_ts::imports::commonjs_require_property_destructure(
+            node,
+            source,
+            range.start_byte..range.end_byte,
+        )?;
+    let require = node
+        .child_by_field_name("value")?
+        .child_by_field_name("object")?
+        .child_by_field_name("function")?;
+    if !lexical
+        .binding_identifier_ranges_at("require", require.start_byte())
+        .is_empty()
+        || !modeled_namespace_is_external(namespace_source, language, &module)
+    {
+        return None;
+    }
+    Some((module, property, member))
+}
+
+pub(crate) fn destructured_require_lexical_site(
+    analyzer: &dyn IAnalyzer,
+    context: &mut DefinitionBatchContext<'_, '_>,
+    file: &ProjectFile,
+    language: Language,
+    source: &str,
+    tree: Option<&Tree>,
+    site: ResolvedReferenceSite,
+) -> std::ops::ControlFlow<DefinitionResolution, ResolvedReferenceSite> {
+    let Some(tree) = tree else {
+        return std::ops::ControlFlow::Continue(site);
+    };
+    let root = tree.root_node();
+    let Some(callee) =
+        smallest_named_node_covering(root, site.focus_start_byte, site.focus_end_byte)
+    else {
+        return std::ops::ControlFlow::Continue(site);
+    };
+    if callee.kind() != "identifier" {
+        return std::ops::ControlFlow::Continue(site);
+    }
+    let Some(call) = parent_if_field(callee, "call_expression", "function") else {
+        return std::ops::ControlFlow::Continue(site);
+    };
+    let lexical = context
+        .language_state::<JsTsDefinitionState>()
+        .lexical_indices
+        .entry((file.clone(), language))
+        .or_insert_with(|| Arc::new(JsTsLexicalBindingIndex::build(root, source)))
+        .clone();
+    let Some(host) = resolve_js_ts_source(analyzer, language) else {
+        return std::ops::ControlFlow::Continue(site);
+    };
+    let namespace_source = ModeledNamespaceSource {
+        host,
+        file,
+        aliases: host.alias_resolver(),
+    };
+    if destructured_require_binding(root, source, language, callee, &lexical, &namespace_source)
+        .is_none()
+    {
+        return std::ops::ControlFlow::Continue(site);
+    }
+    let Some(overlay) = analyzer.semantic_model_overlay_read().published() else {
+        return std::ops::ControlFlow::Continue(site);
+    };
+    let batch = context
+        .language_state::<JsTsDefinitionState>()
+        .js_ts_context(host, file, language, source, tree);
+    let Some(modeled) = modeled_destructured_require_call(
+        overlay.as_ref(),
+        language,
+        source,
+        call,
+        callee,
+        &lexical,
+        &batch.imports,
+        &batch.module_member_writes,
+        &ModeledNamespaceSource {
+            host,
+            file,
+            aliases: host.alias_resolver(),
+        },
+    ) else {
+        return std::ops::ControlFlow::Continue(site);
+    };
+    let proof = modeled.proof();
+    let reference = format!("{}.{}", modeled.owner.qualified_name, modeled.callable.name);
+    let mut outcome = boundary_unchecked(
+        format!("\x60{reference}\x60 resolves through an active JS/TS declaration-model field"),
+        UnindexedClaim::resolved_external(reference.clone(), ClaimSubjectRole::Member),
+    );
+    let mut site = site;
+    site.text = reference;
+    outcome.reference = Some(site);
+    let evidence = CallEvidence {
+        call_application: proof.call_application(),
+        dispatch_extensibility: proof.dispatch_extensibility(),
+        exact_external_call: Some(proof),
+        ..CallEvidence::default()
+    };
+    std::ops::ControlFlow::Break(DefinitionResolution {
+        outcome,
+        evidence,
+        call_binding_discharge_digests: Vec::new(),
+    })
+}
+
+/// Follow explicit model field facts, never a locator or a dotted spelling.
+pub(crate) fn modeled_namespace_field(
+    overlay: &SemanticModelOverlay,
+    language: Language,
+    owner: &SemanticModelSymbol,
+    name: &str,
+) -> Option<Arc<SemanticModelSymbol>> {
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        SemanticModelCompleteness, SemanticModelSymbolKind,
+    };
+    let matched = overlay.members_named_for(&owner.id, name, language.config_label());
+    if matched.disposition != SemanticModelOverlayDisposition::Unique {
+        return None;
+    }
+    let [field] = matched.records.as_slice() else {
+        return None;
+    };
+    if field.kind != SemanticModelSymbolKind::Field
+        || field.owner_id.as_deref() != Some(&owner.id)
+        || field.provenance.ambiguous
+        || field.provenance.completeness != SemanticModelCompleteness::Complete
+    {
+        return None;
+    }
+    let TypeRef::Declared {
+        id,
+        arguments,
+        nullable: false,
+    } = field.value_type.as_ref()?
+    else {
+        return None;
+    };
+    if !arguments.is_empty() {
+        return None;
+    }
+    let target = overlay.symbols_with_id_for(id, language.config_label());
+    if target.disposition != SemanticModelOverlayDisposition::Unique {
+        return None;
+    }
+    let [target] = target.records.as_slice() else {
+        return None;
+    };
+    if target.kind != SemanticModelSymbolKind::Module
+        || target.provenance.ambiguous
+        || target.provenance.completeness != SemanticModelCompleteness::Complete
+    {
+        return None;
+    }
+    // Downstream proofs are keyed by owner name. A second same-named type
+    // makes that representation ambiguous even when this field selected an ID.
+    let named = overlay
+        .symbols_named_in_family(
+            &target.qualified_name,
+            language.config_label(),
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelNamespace::TypeOrModule,
+        )
+        .for_language(language.config_label());
+    if named.disposition != SemanticModelOverlayDisposition::Unique {
+        return None;
+    }
+    let [unique] = named.records.as_slice() else {
+        return None;
+    };
+    (unique.id == target.id && unique.qualified_name == target.qualified_name)
+        .then(|| target.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modeled_namespace_receiver(
+    overlay: &SemanticModelOverlay,
+    language: Language,
+    source: &str,
+    mut node: Node<'_>,
+    lexical: &JsTsLexicalBindingIndex,
+    imports: &JsTsImportBinder,
+    writes: &brokk_bifrost_js_ts::syntax::JsTsModuleMemberWriteMemo,
+    namespace_source: &ModeledNamespaceSource<'_>,
+) -> Option<Arc<SemanticModelSymbol>> {
+    let mut segments = Vec::new();
+    while node.kind() == "member_expression" {
+        let (object, property) = jsts_dotted_access_parts(node)?;
+        if property.kind() != "property_identifier" {
+            return None;
+        }
+        segments.push(simple_reference_name(property, source, language)?);
+        if segments.len() > 8 {
+            return None;
+        }
+        node = object;
+    }
+    if node.kind() != "identifier" || segments.is_empty() {
+        return None;
+    }
+    let name = simple_reference_name(node, source, language)?;
+    let mut root = node;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    if !lexical.is_program_binding_at(name, node.start_byte(), root)
+        || lexical.is_program_binding_reassigned(name, root)
+    {
+        return None;
+    }
+    let event = brokk_bifrost_js_ts::syntax::exact_import_event_at(root, source, imports, node)?;
+    if !matches!(
+        event.binding.kind,
+        ImportKind::Namespace | ImportKind::Default | ImportKind::CommonJsRequire
+    ) {
+        return None;
+    }
+    if !brokk_bifrost_js_ts::syntax::is_runtime_namespace_import(root, source, event, lexical) {
+        return None;
+    }
+    if !event.is_static
+        && !brokk_bifrost_js_ts::syntax::exact_commonjs_import_event(
+            root, source, lexical, event, node,
+        )
+    {
+        return None;
+    }
+    let module = js_ts_module_identity(&event.binding.module_specifier)?;
+    if !modeled_namespace_is_external(namespace_source, language, &event.binding.module_specifier) {
+        return None;
+    }
+    segments.reverse();
+    if writes
+        .writes(root, source, module.specifier, lexical, imports)
+        .mutation(segments[0])
+        .is_some()
+        || writes
+            .nested_writes(root, source, module.specifier, lexical, imports)
+            .mutation(segments[0])
+            .is_some()
+    {
+        return None;
+    }
+    let mut owner = exact_modeled_type_named(overlay, language, module.specifier)?;
+    if owner.kind
+        != brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind::Module
+        || owner.provenance.completeness
+            != brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCompleteness::Complete
+    {
+        return None;
+    }
+    for segment in segments {
+        owner = modeled_namespace_field(overlay, language, &owner, segment)?;
+    }
+    Some(owner)
+}
+
+fn modeled_namespace_is_external(
+    namespace_source: &ModeledNamespaceSource<'_>,
+    language: Language,
+    module: &str,
+) -> bool {
+    let (targets, complete) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::observe_thread_read_completeness(|| {
+            brokk_bifrost_js_ts::imports::resolve_js_ts_binder_module(
+                namespace_source.host.project(),
+                namespace_source.file,
+                module,
+                language,
+                Some(namespace_source.aliases),
+            )
+        });
+    complete
+        && matches!(
+            targets,
+            brokk_bifrost_js_ts::imports::JsTsModuleResolution::External
+        )
 }
 
 /// Resolve one receiverless callee against the modeled global object.
@@ -756,18 +1317,11 @@ fn modeled_global_call_expression(
     lexical: &JsTsLexicalBindingIndex,
 ) -> Option<ModeledExternalCall> {
     let member = simple_reference_name(callee, source, language)?;
-    if !lexical
-        .binding_identifier_ranges_at(member, callee.start_byte())
-        .is_empty()
-    {
+    if modeled_global_is_lexically_bound(callee, source, language, lexical) {
         return None;
     }
     let owner = exact_modeled_type_named(overlay, language, JSTS_GLOBAL_OBJECT_NAME)?;
-    let arguments = call.child_by_field_name("arguments")?;
-    let parameter_count = {
-        let mut cursor = arguments.walk();
-        u32::try_from(arguments.named_children(&mut cursor).count()).ok()?
-    };
+    let parameter_count = ordinary_call_parameter_count(call)?;
     let matched = overlay.callable_for_target(SemanticModelCallableKey::new(
         language.config_label(),
         &owner.qualified_name,
@@ -841,17 +1395,25 @@ fn callable_declared_return_owner(
 /// the destructuring pattern of a direct CommonJS `require` declarator. The
 /// import binder records `const { f } = require('m')` as a named import of
 /// `f` from `m`, so both forms name one module export (#11365).
-fn jsts_binding_range_belongs_to_import(root: Node<'_>, source: &str, range: Range) -> bool {
+fn jsts_binding_range_belongs_to_import(
+    root: Node<'_>,
+    source: &str,
+    range: Range,
+    use_site: Node<'_>,
+    lexical: &JsTsLexicalBindingIndex,
+) -> bool {
     let Some(mut node) = smallest_named_node_covering(root, range.start_byte, range.end_byte)
     else {
         return false;
     };
+    let binder = node;
     loop {
         if node.kind() == "import_statement" {
             return true;
         }
         if node.kind() == "variable_declarator" {
-            return node.child_by_field_name("name").is_some_and(|name| {
+            return brokk_bifrost_js_ts::syntax::exact_commonjs_binding(root, source, lexical, binder, use_site)
+                && node.child_by_field_name("name").is_some_and(|name| {
                 name.kind() == "object_pattern"
                     && name.start_byte() <= range.start_byte
                     && range.end_byte <= name.end_byte()
@@ -870,6 +1432,7 @@ fn jsts_binding_range_belongs_to_import(root: Node<'_>, source: &str, range: Ran
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_js_ts(
     analyzer: &dyn IAnalyzer,
     context: &mut DefinitionBatchContext<'_, '_>,
@@ -878,6 +1441,7 @@ pub(crate) fn resolve_js_ts(
     source: &str,
     tree: Option<&Tree>,
     site: &ResolvedReferenceSite,
+    cancellation: Option<&CancellationToken>,
 ) -> DefinitionLookupOutcome {
     let Some(tree) = tree else {
         return no_definition("jsts_parse_failed", "JS/TS source could not be parsed");
@@ -898,101 +1462,259 @@ pub(crate) fn resolve_js_ts(
         .js_ts_context(host, file, language, source, tree);
     let support = context.bounded_support();
     let value_position = jsts_reference_is_value_position(tree, site);
-    let imports = &batch.imports;
+    let imports = batch.imports.as_ref();
     let aliases = batch.aliases.as_ref();
-    let lexical_bindings = JsTsLexicalBindingIndex::build(tree.root_node(), source);
+    let lexical_bindings = imports
+        .lexical_bindings()
+        .expect("source binder carries its lexical index");
     let focused =
         smallest_named_node_covering(tree.root_node(), site.focus_start_byte, site.focus_end_byte);
-    let structured_reference =
-        focused.and_then(|node| jsts_static_member_reference_at_focus(node, source, language));
-    let reference = structured_reference
-        .as_deref()
-        .unwrap_or(site.text.as_str());
-
-    if focused.is_some_and(|node| {
-        jsts_is_commonjs_host_export_assignment_object(node, source)
-            && jsts_visible_receiver_binding_scope(
+    // The forwarded name of an export clause may name either a value or a type
+    // declaration, unlike an ordinary reference in the same byte position.
+    let export_specifier_name = focused.is_some_and(is_export_specifier_name_identifier);
+    // A proven package import takes only the package-scoped model path.
+    let mut workspace_import = false;
+    if language == Language::TypeScript
+        && let Some(member) = focused.and_then(|node| {
+            node.parent().filter(|member| {
+                member.kind() == "member_expression"
+                    && member
+                        .child_by_field_name("property")
+                        .is_some_and(|property| property.id() == node.id())
+            })
+        })
+        && let Some((_, field, package, imported)) =
+            brokk_bifrost_js_ts::ts_owners::ts_imported_parameter_field(
                 tree.root_node(),
                 source,
-                "module",
-                site.focus_start_byte,
+                member,
+                imports,
+                lexical_bindings,
             )
-            .is_none()
-    }) {
-        return no_definition(
-            "commonjs_host_binding",
-            "the CommonJS `module` host binding is provided by the runtime and has no workspace definition",
-        );
-    }
-
-    if let Some(targets) = focused.and_then(|node| {
-        JsTsReceiverFactProvider::new_with_batch_data(
-            host,
-            support,
-            language,
-            file,
-            source,
-            tree.root_node(),
-            imports.clone(),
-            Arc::clone(&batch.aliases),
-            Arc::clone(&batch.syntax_index),
-        )
-        .resolve_jsx_attribute_targets(node, ReceiverAnalysisBudget::default())
-    }) {
-        return if targets.is_empty() {
-            no_definition(
-                "unresolved_jsx_attribute_owner",
-                format!("the JSX component's `{reference}` prop owner could not be proven"),
-            )
-        } else {
-            js_ts_candidates_outcome(analyzer, targets)
-        };
-    }
-
-    if language == Language::TypeScript {
-        let contextual_members = ts_contextual_object_literal_key_candidates(
-            analyzer, host, support, file, source, tree, site, imports, aliases,
-        );
-        if !contextual_members.is_empty() {
-            return js_ts_candidates_outcome(analyzer, contextual_members);
+    {
+        use brokk_bifrost_js_ts::tsconfig::NpmModuleOwnership;
+        // Only a proved candidate can require the workspace-wide npm proof.
+        // Generic JS/TS navigation otherwise returns workspace declarations or
+        // boundaries; this function is the only producer of model identities
+        // for a parameter field, and the shared boundary fallback excludes JS/TS.
+        match modeled_parameter_candidate_gate(ts_modeled_parameter_field(
+            analyzer, field, &package, &imported,
+        )) {
+            ModeledParameterCandidate::Probe(candidate) => {
+                match aliases.npm_module_ownership(file, &package, language, cancellation) {
+                    NpmModuleOwnership::External => {
+                        let versions =
+                            crate::analyzer::js_ts::providers::npm_version_inventory(host);
+                        let types =
+                            brokk_bifrost_js_ts::tsconfig::definitely_typed_package(&package);
+                        if versions.admits(&package) && versions.admits(&types) {
+                            return candidate;
+                        }
+                        return no_definition(
+                            "npm_version_ambiguous",
+                            "workspace npm version ownership could not be proven",
+                        );
+                    }
+                    NpmModuleOwnership::Cancelled => {
+                        return cancelled("ambient module scan was cancelled");
+                    }
+                    NpmModuleOwnership::Unknown => {
+                        return no_definition(
+                            "npm_module_ownership_unknown",
+                            "npm import may resolve to workspace code",
+                        );
+                    }
+                    NpmModuleOwnership::Workspace => workspace_import = true,
+                }
+            }
+            ModeledParameterCandidate::Propagate(outcome) => return outcome,
+            ModeledParameterCandidate::NoCandidate => {}
         }
     }
+    let outcome = (|| {
+        let structured_reference =
+            focused.and_then(|node| jsts_static_member_reference_at_focus(node, source, language));
+        let reference = structured_reference
+            .as_deref()
+            .unwrap_or(site.text.as_str());
 
-    if focused.is_some_and(is_export_alias_identifier) {
-        return no_definition(
-            DECLARATION_OR_IMPORT_SITE_DIAGNOSTIC_KIND,
-            "JS/TS export aliases declare outward bindings and do not reference indexed definitions",
-        );
-    }
-    // An import specifier and an `export ... from` specifier name something in
-    // the module the statement points at, not something bound in this file, so
-    // they are answered from the module specifier before the declaration-site
-    // terminals below claim them (#1648).
-    if let Some((module, target)) =
-        focused.and_then(|node| jsts_module_specifier_site(node, source))
-    {
-        return match target {
-            JsTsSpecifierTarget::Exported(name) => resolve_js_ts_module_binding(
-                file,
+        if focused.is_some_and(|node| {
+            jsts_is_commonjs_host_export_assignment_object(node, source)
+                && jsts_visible_receiver_binding_scope(
+                    tree.root_node(),
+                    source,
+                    "module",
+                    site.focus_start_byte,
+                )
+                .is_none()
+        }) {
+            return no_definition(
+                "commonjs_host_binding",
+                "the CommonJS `module` host binding is provided by the runtime and has no workspace definition",
+            );
+        }
+
+        if let Some(targets) = focused.and_then(|node| {
+            JsTsReceiverFactProvider::new_with_batch_data(
+                host,
+                support,
                 language,
-                &module,
-                name,
+                file,
+                source,
+                tree.root_node(),
+                imports.clone(),
+                Arc::clone(&batch.aliases),
+                Arc::clone(&batch.syntax_index),
+            )
+            .resolve_jsx_attribute_targets(node, ReceiverAnalysisBudget::default())
+        }) {
+            if targets.incomplete {
+                let mut outcome = js_ts_candidates_outcome(analyzer, targets.targets);
+                outcome.status = DefinitionLookupStatus::Incomplete;
+                outcome.diagnostics.push(DefinitionLookupDiagnostic {
+                    kind: "incomplete_jsx_member".to_string(),
+                    message: "JSX attribute has possible receiver members".to_string(),
+                    claim: None,
+                });
+                return outcome;
+            }
+            return if targets.is_empty() {
+                no_definition(
+                    "unresolved_jsx_attribute_owner",
+                    format!("the JSX component's `{reference}` prop owner could not be proven"),
+                )
+            } else {
+                js_ts_candidates_outcome(analyzer, targets.targets)
+            };
+        }
+
+        if language == Language::TypeScript {
+            let (contextual_members, incomplete) = ts_contextual_object_literal_key_candidates(
+                analyzer, host, support, file, source, tree, site, imports, aliases,
+            );
+            if incomplete {
+                let mut outcome = js_ts_candidates_outcome(analyzer, contextual_members);
+                outcome.status = DefinitionLookupStatus::Incomplete;
+                outcome.diagnostics.push(DefinitionLookupDiagnostic {
+                    kind: "incomplete_contextual_member".to_string(),
+                    message: "contextual property has possible receiver members".to_string(),
+                    claim: None,
+                });
+                return outcome;
+            }
+            if !contextual_members.is_empty() {
+                return js_ts_candidates_outcome(analyzer, contextual_members);
+            }
+        }
+
+        if focused.is_some_and(is_export_alias_identifier) {
+            return no_definition(
+                DECLARATION_OR_IMPORT_SITE_DIAGNOSTIC_KIND,
+                "JS/TS export aliases declare outward bindings and do not reference indexed definitions",
+            );
+        }
+        // An import specifier and an `export ... from` specifier name something in
+        // the module the statement points at, not something bound in this file, so
+        // they are answered from the module specifier before the declaration-site
+        // terminals below claim them (#1648).
+        if let Some((module, target)) =
+            focused.and_then(|node| jsts_module_specifier_site(node, source))
+        {
+            return match target {
+                JsTsSpecifierTarget::Exported(name) => resolve_js_ts_specifier_binding(
+                    file,
+                    language,
+                    &module,
+                    name,
+                    analyzer,
+                    host,
+                    support,
+                    Some(aliases),
+                    value_position,
+                ),
+                JsTsSpecifierTarget::Module => resolve_js_ts_module_as_namespace(
+                    analyzer,
+                    file,
+                    language,
+                    &module,
+                    Some(aliases),
+                ),
+            };
+        }
+        // A renamed destructuring key is a property read on the destructured value,
+        // so it is answered before the declaration terminal below claims the whole
+        // `pair_pattern` (#2039).
+        if let Some((candidates, incomplete)) = focused.and_then(|node| {
+            jsts_destructured_property_key_candidates(
                 analyzer,
                 host,
                 support,
-                Some(aliases),
-                value_position,
-            ),
-            JsTsSpecifierTarget::Module => {
-                resolve_js_ts_module_as_namespace(analyzer, file, language, &module, Some(aliases))
+                file,
+                language,
+                source,
+                tree,
+                imports,
+                aliases,
+                lexical_bindings,
+                &batch,
+                node,
+            )
+        }) {
+            if incomplete {
+                let mut outcome = js_ts_candidates_outcome(analyzer, candidates);
+                outcome.status = DefinitionLookupStatus::Incomplete;
+                outcome.diagnostics.push(DefinitionLookupDiagnostic {
+                    kind: "incomplete_destructured_member".to_string(),
+                    message: "destructured property has possible receiver members".to_string(),
+                    claim: None,
+                });
+                return outcome;
             }
-        };
-    }
-    // A renamed destructuring key is a property read on the destructured value,
-    // so it is answered before the declaration terminal below claims the whole
-    // `pair_pattern` (#2039).
-    if let Some((candidates, incomplete)) = focused.and_then(|node| {
-        jsts_destructured_property_key_candidates(
+            if !candidates.is_empty() {
+                return js_ts_candidates_outcome(analyzer, candidates);
+            }
+        }
+        if focused.is_some_and(|node| {
+            is_declaration_identifier(node) || is_explicit_object_literal_key(node)
+        }) {
+            return no_definition(
+                "declaration_site",
+                "JS/TS declaration and explicit object-key names do not reference indexed definitions",
+            );
+        }
+        if value_position
+            && !reference.contains(['.', ':'])
+            && jsts_visible_receiver_binding_scope(
+                tree.root_node(),
+                source,
+                reference,
+                site.focus_start_byte,
+            )
+            .is_some_and(|scope| {
+                scope.start_byte != tree.root_node().start_byte()
+                    || scope.end_byte != tree.root_node().end_byte()
+            })
+        {
+            return no_definition(
+                "local_binding",
+                format!("`{reference}` is a local JS/TS binding, which is not indexed"),
+            );
+        }
+        if language == Language::TypeScript
+            && !reference.contains(['.', ':'])
+            && let Some(candidates) = focused.and_then(|node| {
+                ts_enclosing_enum_initializer_member_candidates(
+                    analyzer, support, file, source, node, site, reference,
+                )
+            })
+            && !candidates.is_empty()
+        {
+            return js_ts_candidates_outcome(analyzer, candidates);
+        }
+
+        // Calls and constructions have expression receivers rather than dotted
+        // identifier qualifiers. Resolve their exact owners from the AST.
+        if let Some(members) = jsts_expression_receiver_members(
             analyzer,
             host,
             support,
@@ -1000,126 +1722,91 @@ pub(crate) fn resolve_js_ts(
             language,
             source,
             tree,
+            site,
             imports,
             aliases,
-            &lexical_bindings,
-            &batch,
-            node,
-        )
-    }) {
-        if incomplete {
-            let mut outcome = js_ts_candidates_outcome(analyzer, candidates);
-            outcome.status = DefinitionLookupStatus::Incomplete;
-            outcome.diagnostics.push(DefinitionLookupDiagnostic {
-                kind: "incomplete_destructured_member".to_string(),
-                message: "destructured property has possible receiver members".to_string(),
-                claim: None,
+            lexical_bindings,
+        ) {
+            return jsts_local_dotted_outcome(analyzer, reference, members);
+        }
+
+        let modeled_call = focused.and_then(enclosing_callee_call);
+        let bound_bare_call = modeled_call
+            .and_then(|call| call.child_by_field_name("function"))
+            .is_some_and(|callee| {
+                modeled_global_is_lexically_bound(callee, source, language, lexical_bindings)
+                    && destructured_require_binding(
+                        tree.root_node(),
+                        source,
+                        language,
+                        callee,
+                        lexical_bindings,
+                        &ModeledNamespaceSource {
+                            host,
+                            file,
+                            aliases,
+                        },
+                    )
+                    .is_none()
             });
+        if (focused.is_none() || modeled_call.is_some())
+            && !bound_bare_call
+            && let Some(overlay) = analyzer.semantic_model_overlay_read().published()
+            && let Some(modeled) = modeled_external_call_at_site(
+                overlay.as_ref(),
+                language,
+                source,
+                tree.root_node(),
+                site,
+                lexical_bindings,
+                imports,
+                &batch.module_member_writes,
+                &ModeledNamespaceSource {
+                    host,
+                    file,
+                    aliases,
+                },
+            )
+        {
+            let reference = format!("{}.{}", modeled.owner.qualified_name, modeled.callable.name);
+            trace::record_named_boundary_with_target(
+                reference.clone(),
+                modeled.callable.id.clone(),
+            );
+            return boundary_unchecked(
+                format!(
+                    "`{reference}` resolves through an active JS/TS declaration-model return type"
+                ),
+                UnindexedClaim::resolved_external(reference, ClaimSubjectRole::Member),
+            );
+        }
+
+        // #3427: a member read off an external module object answers from this
+        // file's own write before any import route answers from the module, because
+        // the write replaced the value the reference reads.
+        if let Some(outcome) = focused.and_then(|node| {
+            jsts_replaced_external_module_member(
+                analyzer,
+                host,
+                support,
+                file,
+                language,
+                source,
+                tree.root_node(),
+                site,
+                imports,
+                aliases,
+                &batch.module_member_writes,
+                lexical_bindings,
+                node,
+                reference,
+                value_position,
+            )
+        }) {
             return outcome;
         }
-        if !candidates.is_empty() {
-            return js_ts_candidates_outcome(analyzer, candidates);
-        }
-    }
-    if focused
-        .is_some_and(|node| is_declaration_identifier(node) || is_explicit_object_literal_key(node))
-    {
-        return no_definition(
-            "declaration_site",
-            "JS/TS declaration and explicit object-key names do not reference indexed definitions",
-        );
-    }
-    if !reference.contains(['.', ':'])
-        && jsts_visible_receiver_binding_scope(
-            tree.root_node(),
-            source,
-            reference,
-            site.focus_start_byte,
-        )
-        .is_some_and(|scope| {
-            scope.start_byte != tree.root_node().start_byte()
-                || scope.end_byte != tree.root_node().end_byte()
-        })
-    {
-        return no_definition(
-            "local_binding",
-            format!("`{reference}` is a local JS/TS binding, which is not indexed"),
-        );
-    }
-    if language == Language::TypeScript
-        && !reference.contains(['.', ':'])
-        && let Some(candidates) = focused.and_then(|node| {
-            ts_enclosing_enum_initializer_member_candidates(
-                analyzer, support, file, source, node, site, reference,
-            )
-        })
-        && !candidates.is_empty()
-    {
-        return js_ts_candidates_outcome(analyzer, candidates);
-    }
 
-    // Calls and constructions have expression receivers rather than dotted
-    // identifier qualifiers. Resolve their exact owners from the AST.
-    if let Some(members) = jsts_expression_receiver_members(
-        analyzer,
-        host,
-        support,
-        file,
-        language,
-        source,
-        tree,
-        site,
-        imports,
-        aliases,
-        &lexical_bindings,
-    ) {
-        return jsts_local_dotted_outcome(analyzer, reference, members);
-    }
-
-    if let Some(overlay) = analyzer.semantic_model_overlay_read().published()
-        && let Some(modeled) = modeled_external_call_at_site(
-            overlay.as_ref(),
-            language,
-            source,
-            tree.root_node(),
-            site,
-            &lexical_bindings,
-        )
-    {
-        let reference = format!("{}.{}", modeled.owner.qualified_name, modeled.callable.name);
-        trace::record_named_boundary_with_target(reference.clone(), modeled.callable.id.clone());
-        return boundary_unchecked(
-            format!("`{reference}` resolves through an active JS/TS declaration-model return type"),
-            UnindexedClaim::resolved_external(reference, ClaimSubjectRole::Member),
-        );
-    }
-
-    // #3427: a member read off an external module object answers from this
-    // file's own write before any import route answers from the module, because
-    // the write replaced the value the reference reads.
-    if let Some(outcome) = focused.and_then(|node| {
-        jsts_replaced_external_module_member(
-            analyzer,
-            host,
-            support,
-            file,
-            language,
-            source,
-            tree.root_node(),
-            site,
-            imports,
-            aliases,
-            &batch.module_member_writes,
-            &lexical_bindings,
-            node,
-            reference,
-            value_position,
-        )
-    }) {
-        return outcome;
-    }
-
-    if let Some(member_expression) =
+        if let Some(member_expression) =
         focused.and_then(|focus| jsts_import_member_expression_at_focus(focus, source))
         && let JsTsImportedMemberChainResolution::Exact(chain) =
             resolve_import_member_chain(member_expression, source)
@@ -1129,284 +1816,336 @@ pub(crate) fn resolve_js_ts(
         && !matches!(
             imports.binding_at(chain.root_name(source), chain.root.start_byte()),
             JsTsImportBindingResolution::Ambiguous
-        )
-    {
-        let binding = match imports.binding_at(chain.root_name(source), chain.root.start_byte()) {
-            JsTsImportBindingResolution::Exact(binding) => binding,
-            JsTsImportBindingResolution::Ambiguous
-            | JsTsImportBindingResolution::Shadowed
-            | JsTsImportBindingResolution::Reassigned
-            | JsTsImportBindingResolution::Truncated
-            | JsTsImportBindingResolution::Inactive
-            | JsTsImportBindingResolution::Incomplete
-            | JsTsImportBindingResolution::Unresolved => {
-                return no_definition(
-                    "unproven_import_binding",
-                    format!(
-                        "`{}` is not one exact active JS/TS import binding at this reference",
-                        chain.root_name(source)
-                    ),
-                );
-            }
-        };
-        match resolve_js_ts_imported_member_chain(
-            host,
-            support,
-            language,
-            file,
-            &binding.binding,
-            &chain,
-            Some(aliases),
-            value_position,
-            ReceiverAnalysisBudget::default(),
         ) {
-            ReceiverAnalysisOutcome::Precise(endpoints) => {
-                let candidates = endpoints
-                    .into_iter()
-                    .map(|endpoint| endpoint.declaration)
-                    .collect();
-                return js_ts_candidates_outcome(analyzer, candidates);
-            }
-            ReceiverAnalysisOutcome::Ambiguous(endpoints) if !endpoints.is_empty() => {
-                let candidates = endpoints
-                    .into_iter()
-                    .map(|endpoint| endpoint.declaration)
-                    .collect();
-                return js_ts_candidates_outcome(analyzer, candidates);
-            }
-            ReceiverAnalysisOutcome::Incomplete { candidates } => {
-                let mut outcome = js_ts_candidates_outcome(
-                    analyzer,
-                    candidates
-                        .into_iter()
-                        .map(|endpoint| endpoint.declaration)
-                        .collect(),
-                );
-                outcome.status = DefinitionLookupStatus::Incomplete;
-                outcome.diagnostics.push(DefinitionLookupDiagnostic {
-                    kind: "incomplete_import_member_chain".to_string(),
-                    message: format!("`{reference}` has possible imported member targets"),
-                    claim: None,
-                });
-                return outcome;
-            }
-            ReceiverAnalysisOutcome::Ambiguous(_)
-            | ReceiverAnalysisOutcome::Unknown
-            | ReceiverAnalysisOutcome::Unsupported { .. }
-            | ReceiverAnalysisOutcome::ExceededBudget { .. } => {
-                return no_definition(
-                    "unresolved_import_member_chain",
-                    format!(
-                        "`{reference}` did not resolve through one complete imported member chain"
-                    ),
-                );
-            }
-        }
-    }
-
-    if let Some((qualifier, name)) = reference.split_once('.') {
-        let visible_bindings = jsts_all_visible_import_bindings(
-            imports,
-            &lexical_bindings,
-            tree.root_node(),
-            qualifier,
-            site.focus_start_byte,
-        );
-        let namespace_outcomes = visible_bindings
-            .iter()
-            .filter(|binding| {
-                matches!(
-                    binding.kind,
-                    ImportKind::Namespace | ImportKind::CommonJsRequire
-                )
-            })
-            .map(|binding| {
-                resolve_js_ts_module_binding(
-                    file,
-                    language,
-                    &binding.module_specifier,
-                    name,
-                    analyzer,
-                    host,
-                    support,
-                    Some(aliases),
-                    value_position,
-                )
-            })
-            .collect::<Vec<_>>();
-        if let Some(outcome) = merge_js_ts_binding_outcomes(
-            analyzer,
-            reference,
-            namespace_outcomes,
-            imports.was_truncated(qualifier),
-        ) {
-            return outcome;
-        }
-        let imported_receiver_binding = !visible_bindings.is_empty()
-            && imports
-                .resolvable_direct_bindings_for(qualifier)
-                .next()
-                .is_some();
-        let receiver_candidates = if imported_receiver_binding {
-            resolve_js_ts_direct_import_candidates(
+            let binding = match imports.binding_at(chain.root_name(source), chain.root.start_byte())
+            {
+                JsTsImportBindingResolution::Exact(binding) => binding,
+                JsTsImportBindingResolution::Ambiguous
+                | JsTsImportBindingResolution::Shadowed
+                | JsTsImportBindingResolution::Reassigned
+                | JsTsImportBindingResolution::Truncated
+                | JsTsImportBindingResolution::Inactive
+                | JsTsImportBindingResolution::Incomplete
+                | JsTsImportBindingResolution::Unresolved => {
+                    return no_definition(
+                        "unproven_import_binding",
+                        format!(
+                            "`{}` is not one exact active JS/TS import binding at this reference",
+                            chain.root_name(source)
+                        ),
+                    );
+                }
+            };
+            match resolve_js_ts_imported_member_chain(
                 host,
                 support,
                 language,
                 file,
-                imports,
-                qualifier,
+                &binding.binding,
+                &chain,
                 Some(aliases),
                 value_position,
-            )
-            .unwrap_or_default()
-        } else {
-            let mut same_file = support.file_identifier(file, qualifier);
-            if value_position {
-                same_file = jsts_value_space_candidates(host, same_file);
-            } else {
-                same_file = jsts_type_space_candidates(host, same_file);
+                ReceiverAnalysisBudget::default(),
+            ) {
+                ReceiverAnalysisOutcome::Precise(endpoints) => {
+                    let candidates = endpoints
+                        .into_iter()
+                        .map(|endpoint| endpoint.declaration)
+                        .collect();
+                    return js_ts_candidates_outcome(analyzer, candidates);
+                }
+                ReceiverAnalysisOutcome::Ambiguous(endpoints) if !endpoints.is_empty() => {
+                    let candidates = endpoints
+                        .into_iter()
+                        .map(|endpoint| endpoint.declaration)
+                        .collect();
+                    return js_ts_candidates_outcome(analyzer, candidates);
+                }
+                ReceiverAnalysisOutcome::Incomplete { candidates } => {
+                    let mut outcome = js_ts_candidates_outcome(
+                        analyzer,
+                        candidates
+                            .into_iter()
+                            .map(|endpoint| endpoint.declaration)
+                            .collect(),
+                    );
+                    outcome.status = DefinitionLookupStatus::Incomplete;
+                    outcome.diagnostics.push(DefinitionLookupDiagnostic {
+                        kind: "incomplete_import_member_chain".to_string(),
+                        message: format!("`{reference}` has possible imported member targets"),
+                        claim: None,
+                    });
+                    return outcome;
+                }
+                ReceiverAnalysisOutcome::Ambiguous(_)
+                | ReceiverAnalysisOutcome::Unknown
+                | ReceiverAnalysisOutcome::Unsupported { .. }
+                | ReceiverAnalysisOutcome::Stopped { .. }
+                | ReceiverAnalysisOutcome::ExceededBudget { .. } => {
+                    return no_definition(
+                        "unresolved_import_member_chain",
+                        format!(
+                            "`{reference}` did not resolve through one complete imported member chain"
+                        ),
+                    );
+                }
             }
-            same_file
-        };
-        let dotted_lookup = JstsDottedLookup {
-            analyzer,
-            host,
-            support,
-            file,
-            root: tree.root_node(),
-            source,
-            reference,
-            receiver: qualifier,
-            value_position,
-            before_byte: site.range.start_byte,
-        };
-        if language == Language::TypeScript
-            && context.navigation_operation == Some(NavigationOperation::Definition)
-            && !imported_receiver_binding
-        {
-            let declared_receivers = ts_local_annotation_receiver_owners(
-                &dotted_lookup,
+        }
+
+        if let Some((qualifier, name)) = reference.split_once('.') {
+            let visible_bindings = jsts_all_visible_import_bindings(
                 imports,
-                aliases,
-                &lexical_bindings,
+                lexical_bindings,
+                tree.root_node(),
+                qualifier,
                 site.focus_start_byte,
             );
-            let mut declared_finds = JsTsMemberFinds::default();
-            let declared_members = ts_member_candidates(
+            let namespace_outcomes = visible_bindings
+                .iter()
+                .filter(|binding| {
+                    matches!(
+                        binding.kind,
+                        ImportKind::Namespace | ImportKind::CommonJsRequire
+                    )
+                })
+                .map(|binding| {
+                    resolve_js_ts_module_binding(
+                        file,
+                        language,
+                        &binding.module_specifier,
+                        name,
+                        analyzer,
+                        host,
+                        support,
+                        Some(aliases),
+                        value_position,
+                    )
+                })
+                .collect::<Vec<_>>();
+            if let Some(outcome) = merge_js_ts_binding_outcomes(
+                analyzer,
+                reference,
+                namespace_outcomes,
+                imports.was_truncated(qualifier),
+            ) {
+                return outcome;
+            }
+            let imported_receiver_binding = !visible_bindings.is_empty()
+                && imports
+                    .resolvable_direct_bindings_for(qualifier)
+                    .next()
+                    .is_some();
+            let receiver_candidates = if imported_receiver_binding {
+                resolve_js_ts_direct_import_candidates(
+                    host,
+                    support,
+                    language,
+                    file,
+                    imports,
+                    qualifier,
+                    Some(aliases),
+                    value_position,
+                )
+                .unwrap_or_else(|gap| {
+                    host.record_read_gap(gap);
+                    Some(Vec::new())
+                })
+                .unwrap_or_default()
+            } else {
+                let mut same_file = support.file_identifier(file, qualifier);
+                if value_position {
+                    same_file = jsts_strict_value_space_candidates(host, same_file);
+                } else {
+                    same_file = jsts_strict_type_space_candidates(host, same_file);
+                }
+                same_file
+            };
+            let dotted_lookup = JstsDottedLookup {
                 analyzer,
                 host,
                 support,
-                declared_receivers,
-                name,
+                file,
+                root: tree.root_node(),
+                source,
+                reference,
+                receiver: qualifier,
                 value_position,
-                &mut declared_finds,
-            );
-            if !declared_members.is_empty() {
-                declared_finds.stage();
-                return js_ts_candidates_outcome(analyzer, declared_members);
-            }
-        }
-        let lexical_receiver_candidates = if imported_receiver_binding {
-            Vec::new()
-        } else {
-            jsts_lexically_bound_receiver_candidates(
-                dotted_lookup,
-                &lexical_bindings,
-                &receiver_candidates,
-            )
-        };
-        // One accumulator per candidate set, staged at the return that reports
-        // that exact set (#1477). The JavaScript fallback below goes through the
-        // shared `jsts_member_candidates`, whose per-receiver split is not
-        // recoverable from its flattened result, so those candidates stay
-        // unattributed rather than attributed to a guess.
-        let mut generic_finds = JsTsMemberFinds::default();
-        let generic_member_candidates =
-            if language == Language::JavaScript && imported_receiver_binding {
-                jsts_file_scoped_member_candidates(
+                before_byte: site.range.start_byte,
+            };
+            if language == Language::TypeScript
+                && context.navigation_operation == Some(NavigationOperation::Definition)
+                && !imported_receiver_binding
+            {
+                let declared_receivers = ts_local_annotation_receiver_owners(
+                    &dotted_lookup,
+                    imports,
+                    aliases,
+                    lexical_bindings,
+                    site.focus_start_byte,
+                );
+                let mut declared_finds = JsTsMemberFinds::default();
+                let declared_members = ts_member_candidates(
                     analyzer,
                     host,
                     support,
-                    receiver_candidates,
+                    declared_receivers,
                     name,
                     value_position,
-                    &mut generic_finds,
+                    &mut declared_finds,
+                );
+                if !declared_members.is_empty() {
+                    declared_finds.stage();
+                    return js_ts_candidates_outcome(analyzer, declared_members);
+                }
+            }
+            let lexical_receiver_candidates = if imported_receiver_binding {
+                Vec::new()
+            } else {
+                jsts_lexically_bound_receiver_candidates(
+                    dotted_lookup,
+                    lexical_bindings,
+                    &receiver_candidates,
                 )
-            } else if language == Language::TypeScript && imported_receiver_binding {
+            };
+            // One accumulator per candidate set, staged at the return that reports
+            // that exact set (#1477). The JavaScript fallback below goes through the
+            // shared `jsts_member_candidates`, whose per-receiver split is not
+            // recoverable from its flattened result, so those candidates stay
+            // unattributed rather than attributed to a guess.
+            let mut generic_finds = JsTsMemberFinds::default();
+            let generic_member_candidates =
+                if language == Language::JavaScript && imported_receiver_binding {
+                    jsts_file_scoped_member_candidates(
+                        analyzer,
+                        host,
+                        support,
+                        receiver_candidates,
+                        name,
+                        value_position,
+                        &mut generic_finds,
+                    )
+                } else if language == Language::TypeScript && imported_receiver_binding {
+                    ts_member_candidates(
+                        analyzer,
+                        host,
+                        support,
+                        receiver_candidates,
+                        name,
+                        value_position,
+                        &mut generic_finds,
+                    )
+                } else if language == Language::JavaScript {
+                    jsts_member_candidates(host, support, receiver_candidates, name, value_position)
+                } else {
+                    Vec::new()
+                };
+            if !imported_receiver_binding
+                && let Some(local_candidates) = focused.and_then(|node| {
+                    jsts_exact_local_dotted_candidates(
+                        dotted_lookup,
+                        lexical_bindings,
+                        node,
+                        &generic_member_candidates,
+                    )
+                })
+            {
+                return jsts_local_dotted_outcome(analyzer, reference, local_candidates);
+            }
+            let mut lexical_finds = JsTsMemberFinds::default();
+            let lexical_member_candidates = if language == Language::TypeScript {
                 ts_member_candidates(
                     analyzer,
                     host,
                     support,
-                    receiver_candidates,
+                    lexical_receiver_candidates,
                     name,
                     value_position,
-                    &mut generic_finds,
+                    &mut lexical_finds,
                 )
-            } else if language == Language::JavaScript {
-                jsts_member_candidates(host, support, receiver_candidates, name, value_position)
             } else {
-                Vec::new()
-            };
-        if !imported_receiver_binding
-            && let Some(local_candidates) = focused.and_then(|node| {
-                jsts_exact_local_dotted_candidates(
-                    dotted_lookup,
-                    &lexical_bindings,
-                    node,
-                    &generic_member_candidates,
+                jsts_member_candidates(
+                    host,
+                    support,
+                    lexical_receiver_candidates,
+                    name,
+                    value_position,
                 )
-            })
-        {
-            return jsts_local_dotted_outcome(analyzer, reference, local_candidates);
-        }
-        let mut lexical_finds = JsTsMemberFinds::default();
-        let lexical_member_candidates = if language == Language::TypeScript {
-            ts_member_candidates(
-                analyzer,
-                host,
-                support,
-                lexical_receiver_candidates,
-                name,
-                value_position,
-                &mut lexical_finds,
-            )
-        } else {
-            jsts_member_candidates(
-                host,
-                support,
-                lexical_receiver_candidates,
-                name,
-                value_position,
-            )
-        };
-        if !lexical_member_candidates.is_empty() {
-            lexical_finds.stage();
-            return js_ts_candidates_outcome(analyzer, lexical_member_candidates);
-        }
-        if imported_receiver_binding && !generic_member_candidates.is_empty() {
-            generic_finds.stage();
-            return js_ts_candidates_outcome(analyzer, generic_member_candidates);
-        }
-        match jsts_receiver_provider_member_candidates(
-            host, support, file, language, source, tree, site, name, &batch,
-        ) {
-            ReceiverAnalysisOutcome::Precise(candidates) if !candidates.is_empty() => {
-                // The receiver-fact provider proves the value shape but
-                // intentionally returns only target declarations. Re-run the
-                // TypeScript owner lookup when it can name the declared
-                // receiver so member tracing records the same direct or
-                // inherited owner and route as the ordinary resolver path.
-                if language == Language::TypeScript {
-                    let receiver_owners = ts_local_receiver_owner_candidates(
-                        host, support, file, source, tree, site, imports, aliases, qualifier,
-                    );
-                    let receiver_owners = if receiver_owners.is_empty() {
-                        ts_parameter_annotation_receiver_owners(
-                            host, support, file, source, tree, site, imports, aliases, qualifier,
-                        )
+            };
+            if !lexical_member_candidates.is_empty() {
+                lexical_finds.stage();
+                return js_ts_candidates_outcome(analyzer, lexical_member_candidates);
+            }
+            if imported_receiver_binding && !generic_member_candidates.is_empty() {
+                generic_finds.stage();
+                return js_ts_candidates_outcome(analyzer, generic_member_candidates);
+            }
+            match jsts_receiver_provider_member_candidates(
+                host, support, file, language, source, tree, site, name, &batch,
+            ) {
+                ReceiverAnalysisOutcome::Precise(candidates) if !candidates.is_empty() => {
+                    // The receiver-fact provider proves the value shape but
+                    // intentionally returns only target declarations. Re-run the
+                    // TypeScript owner lookup when it can name the declared
+                    // receiver so member tracing records the same direct or
+                    // inherited owner and route as the ordinary resolver path.
+                    if language == Language::TypeScript {
+                        let receiver_owners = ts_receiver_owners_or_annotation(
+                            analyzer, host, support, file, source, tree, site, imports, aliases,
+                            qualifier,
+                        );
+                        let mut provider_finds = JsTsMemberFinds::default();
+                        let attributed = ts_member_candidates(
+                            analyzer,
+                            host,
+                            support,
+                            receiver_owners,
+                            name,
+                            value_position,
+                            &mut provider_finds,
+                        );
+                        if !attributed.is_empty() {
+                            provider_finds.stage();
+                            return js_ts_candidates_outcome(analyzer, attributed);
+                        }
+                    }
+                    let candidates = if language == Language::TypeScript {
+                        if value_position {
+                            jsts_strict_value_space_candidates(host, candidates)
+                        } else {
+                            jsts_strict_type_space_candidates(host, candidates)
+                        }
                     } else {
-                        receiver_owners
+                        jsts_strict_value_space_candidates(host, candidates)
                     };
+                    if !candidates.is_empty()
+                        && !imported_receiver_binding
+                        && let Some(local_candidates) = focused.and_then(|node| {
+                            jsts_exact_local_dotted_candidates(
+                                dotted_lookup,
+                                lexical_bindings,
+                                node,
+                                &candidates,
+                            )
+                        })
+                    {
+                        return jsts_local_dotted_outcome(analyzer, reference, local_candidates);
+                    }
+                    if !candidates.is_empty() {
+                        return js_ts_candidates_outcome(analyzer, candidates);
+                    }
+                }
+                ReceiverAnalysisOutcome::Ambiguous(candidates)
+                    if language == Language::TypeScript && !candidates.is_empty() =>
+                {
+                    // An ambiguous provider result can still be enriched when
+                    // the receiver's structured annotation is itself precise.
+                    // Structured owner recovery rejects ambiguous/open
+                    // annotations, so an unresolved arm keeps the existing
+                    // no-definition outcome.
+                    let receiver_owners = ts_receiver_owners_or_annotation(
+                        analyzer, host, support, file, source, tree, site, imports, aliases,
+                        qualifier,
+                    );
                     let mut provider_finds = JsTsMemberFinds::default();
                     let attributed = ts_member_candidates(
                         analyzer,
@@ -1421,88 +2160,36 @@ pub(crate) fn resolve_js_ts(
                         provider_finds.stage();
                         return js_ts_candidates_outcome(analyzer, attributed);
                     }
+                    return no_definition(
+                        "receiver_analysis_not_precise",
+                        format!("`{reference}` did not resolve to a precise JS/TS receiver"),
+                    );
                 }
-                let candidates = if language == Language::TypeScript {
-                    if value_position {
-                        jsts_value_space_candidates(host, candidates)
-                    } else {
-                        jsts_type_space_candidates(host, candidates)
-                    }
-                } else {
-                    jsts_value_space_candidates(host, candidates)
-                };
-                if !imported_receiver_binding
-                    && let Some(local_candidates) = focused.and_then(|node| {
-                        jsts_exact_local_dotted_candidates(
-                            dotted_lookup,
-                            &lexical_bindings,
-                            node,
-                            &candidates,
+                ReceiverAnalysisOutcome::Incomplete { candidates } => {
+                    let mut outcome = js_ts_candidates_outcome(analyzer, candidates);
+                    outcome.status = DefinitionLookupStatus::Incomplete;
+                    outcome.diagnostics.push(DefinitionLookupDiagnostic {
+                        kind: "incomplete_receiver_member".to_string(),
+                        message: format!("`{reference}` has possible receiver members"),
+                        claim: None,
+                    });
+                    return outcome;
+                }
+                ReceiverAnalysisOutcome::Ambiguous(_)
+                | ReceiverAnalysisOutcome::Unsupported { .. }
+                | ReceiverAnalysisOutcome::Stopped { .. }
+                | ReceiverAnalysisOutcome::ExceededBudget { .. } => {
+                    return no_definition(
+                        "receiver_analysis_not_precise",
+                        format!("`{reference}` did not resolve to a precise JS/TS receiver"),
+                    );
+                }
+                ReceiverAnalysisOutcome::Unknown
+                    if language == Language::TypeScript
+                        && jsts_enclosing_function_scope(
+                            tree.root_node(),
+                            site.focus_start_byte,
                         )
-                    })
-                {
-                    return jsts_local_dotted_outcome(analyzer, reference, local_candidates);
-                }
-                return js_ts_candidates_outcome(analyzer, candidates);
-            }
-            ReceiverAnalysisOutcome::Ambiguous(candidates)
-                if language == Language::TypeScript && !candidates.is_empty() =>
-            {
-                // An ambiguous provider result can still be enriched when
-                // the receiver's structured annotation is itself precise.
-                // Structured owner recovery rejects ambiguous/open
-                // annotations, so an unresolved arm keeps the existing
-                // no-definition outcome.
-                let receiver_owners = ts_local_receiver_owner_candidates(
-                    host, support, file, source, tree, site, imports, aliases, qualifier,
-                );
-                let receiver_owners = if receiver_owners.is_empty() {
-                    ts_parameter_annotation_receiver_owners(
-                        host, support, file, source, tree, site, imports, aliases, qualifier,
-                    )
-                } else {
-                    receiver_owners
-                };
-                let mut provider_finds = JsTsMemberFinds::default();
-                let attributed = ts_member_candidates(
-                    analyzer,
-                    host,
-                    support,
-                    receiver_owners,
-                    name,
-                    value_position,
-                    &mut provider_finds,
-                );
-                if !attributed.is_empty() {
-                    provider_finds.stage();
-                    return js_ts_candidates_outcome(analyzer, attributed);
-                }
-                return no_definition(
-                    "receiver_analysis_not_precise",
-                    format!("`{reference}` did not resolve to a precise JS/TS receiver"),
-                );
-            }
-            ReceiverAnalysisOutcome::Incomplete { candidates } => {
-                let mut outcome = js_ts_candidates_outcome(analyzer, candidates);
-                outcome.status = DefinitionLookupStatus::Incomplete;
-                outcome.diagnostics.push(DefinitionLookupDiagnostic {
-                    kind: "incomplete_receiver_member".to_string(),
-                    message: format!("`{reference}` has possible receiver members"),
-                    claim: None,
-                });
-                return outcome;
-            }
-            ReceiverAnalysisOutcome::Ambiguous(_)
-            | ReceiverAnalysisOutcome::Unsupported { .. }
-            | ReceiverAnalysisOutcome::ExceededBudget { .. } => {
-                return no_definition(
-                    "receiver_analysis_not_precise",
-                    format!("`{reference}` did not resolve to a precise JS/TS receiver"),
-                );
-            }
-            ReceiverAnalysisOutcome::Unknown
-                if language == Language::TypeScript
-                    && jsts_enclosing_function_scope(tree.root_node(), site.focus_start_byte)
                         .is_some_and(|scope| {
                             ts_binding_is_assigned_before(
                                 scope,
@@ -1511,295 +2198,331 @@ pub(crate) fn resolve_js_ts(
                                 site.focus_start_byte,
                             )
                         }) =>
-            {
-                // The shared receiver provider observed an unknown value in
-                // this binding's write history. Do not let owner-candidate
-                // fallbacks erase that typed uncertainty and resurrect the
-                // receiver's annotation as an exact nominal owner (#2495).
-                return no_definition(
-                    "receiver_analysis_not_precise",
-                    format!("`{reference}` did not resolve to a precise JS/TS receiver"),
-                );
-            }
-            ReceiverAnalysisOutcome::Precise(_) | ReceiverAnalysisOutcome::Unknown => {}
-        }
-        let new_receiver_candidates = jsts_local_new_receiver_owner_candidates(
-            analyzer,
-            host,
-            support,
-            file,
-            language,
-            source,
-            tree.root_node(),
-            imports,
-            aliases,
-            qualifier,
-            site.range.start_byte,
-            0,
-        );
-        let mut new_receiver_finds = JsTsMemberFinds::default();
-        let new_receiver_member_candidates = if language == Language::TypeScript {
-            ts_member_candidates(
-                analyzer,
-                host,
-                support,
-                new_receiver_candidates,
-                name,
-                value_position,
-                &mut new_receiver_finds,
-            )
-        } else {
-            jsts_member_candidates(host, support, new_receiver_candidates, name, value_position)
-        };
-        if !new_receiver_member_candidates.is_empty() {
-            new_receiver_finds.stage();
-            return js_ts_candidates_outcome(analyzer, new_receiver_member_candidates);
-        }
-        if language == Language::TypeScript {
-            let inferred_receivers = ts_local_receiver_owner_candidates(
-                host, support, file, source, tree, site, imports, aliases, qualifier,
-            );
-            let mut inferred_finds = JsTsMemberFinds::default();
-            let inferred_member_candidates = ts_member_candidates(
-                analyzer,
-                host,
-                support,
-                inferred_receivers,
-                name,
-                value_position,
-                &mut inferred_finds,
-            );
-            if !inferred_member_candidates.is_empty() {
-                inferred_finds.stage();
-                return js_ts_candidates_outcome(analyzer, inferred_member_candidates);
-            }
-            let inferred_receivers = ts_local_receiver_owner_candidates(
-                host, support, file, source, tree, site, imports, aliases, qualifier,
-            );
-            let mut inferred_finds = JsTsMemberFinds::default();
-            let inferred_member_candidates = jsts_file_scoped_member_candidates(
-                analyzer,
-                host,
-                support,
-                inferred_receivers,
-                name,
-                value_position,
-                &mut inferred_finds,
-            );
-            if !inferred_member_candidates.is_empty() {
-                inferred_finds.stage();
-                return js_ts_candidates_outcome(analyzer, inferred_member_candidates);
-            }
-            if let Some(receiver_type) = ts_global_object_receiver_type(qualifier) {
-                let global_receivers = support
-                    .fqn(receiver_type)
-                    .into_iter()
-                    .filter(|unit| jsts_unit_is_type_only(host, unit))
-                    .collect();
-                let mut global_finds = JsTsMemberFinds::default();
-                let global_member_candidates = ts_member_candidates(
-                    analyzer,
-                    host,
-                    support,
-                    global_receivers,
-                    name,
-                    value_position,
-                    &mut global_finds,
-                );
-                if !global_member_candidates.is_empty() {
-                    global_finds.stage();
-                    return js_ts_candidates_outcome(analyzer, global_member_candidates);
-                }
-            }
-        }
-        if language == Language::TypeScript {
-            let exact_global = ts_exact_global_dotted_candidates(
-                analyzer,
-                host,
-                support,
-                reference,
-                value_position,
-            );
-            if !exact_global.is_empty() {
-                return js_ts_candidates_outcome(analyzer, exact_global);
-            }
-            if let Some(target) =
-                analyzer
-                    .semantic_model_overlay_read()
-                    .published()
-                    .and_then(|model| {
-                        model
-                            .typescript_global_member_target(qualifier, name)
-                            .map(|symbol| symbol.id.clone())
-                    })
-            {
-                if !support.file_identifier(file, qualifier).is_empty() {
+                {
+                    // The shared receiver provider observed an unknown value in
+                    // this binding's write history. Do not let owner-candidate
+                    // fallbacks erase that typed uncertainty and resurrect the
+                    // receiver's annotation as an exact nominal owner (#2495).
                     return no_definition(
-                        "workspace_internal",
-                        format!("`{reference}` is declared in this workspace"),
+                        "receiver_analysis_not_precise",
+                        format!("`{reference}` did not resolve to a precise JS/TS receiver"),
                     );
                 }
-                // gated upstream: the structured file-identifier check above
-                // proved that the receiver is not declared in this workspace.
-                trace::record_named_boundary_with_target(reference.to_owned(), target);
-                return boundary_unchecked(
-                    format!(
-                        "`{reference}` resolves to an active TypeScript declaration-model member"
-                    ),
-                    UnindexedClaim::resolved_external(reference, ClaimSubjectRole::Member),
-                );
+                ReceiverAnalysisOutcome::Precise(_) | ReceiverAnalysisOutcome::Unknown => {}
             }
-        } else {
-            let exact_project = jsts_exact_dotted_candidates(
+            let new_receiver_candidates = jsts_local_new_receiver_owner_candidates(
                 analyzer,
                 host,
                 support,
                 file,
-                reference,
-                value_position,
+                language,
+                source,
+                tree.root_node(),
+                imports,
+                aliases,
+                qualifier,
+                site.range.start_byte,
+                0,
             );
-            if !exact_project.is_empty() {
-                return js_ts_candidates_outcome(analyzer, exact_project);
+            let mut new_receiver_finds = JsTsMemberFinds::default();
+            let new_receiver_member_candidates = if language == Language::TypeScript {
+                ts_member_candidates(
+                    analyzer,
+                    host,
+                    support,
+                    new_receiver_candidates,
+                    name,
+                    value_position,
+                    &mut new_receiver_finds,
+                )
+            } else {
+                jsts_member_candidates(host, support, new_receiver_candidates, name, value_position)
+            };
+            if !new_receiver_member_candidates.is_empty() {
+                new_receiver_finds.stage();
+                return js_ts_candidates_outcome(analyzer, new_receiver_member_candidates);
+            }
+            if language == Language::TypeScript {
+                let inferred_receivers = ts_recorded_owners(
+                    analyzer,
+                    ts_local_receiver_owner_candidates(
+                        host, support, file, source, tree, site, imports, aliases, qualifier,
+                    ),
+                );
+                let mut inferred_finds = JsTsMemberFinds::default();
+                let inferred_member_candidates = ts_member_candidates(
+                    analyzer,
+                    host,
+                    support,
+                    inferred_receivers,
+                    name,
+                    value_position,
+                    &mut inferred_finds,
+                );
+                if !inferred_member_candidates.is_empty() {
+                    inferred_finds.stage();
+                    return js_ts_candidates_outcome(analyzer, inferred_member_candidates);
+                }
+                let inferred_receivers = ts_recorded_owners(
+                    analyzer,
+                    ts_local_receiver_owner_candidates(
+                        host, support, file, source, tree, site, imports, aliases, qualifier,
+                    ),
+                );
+                let mut inferred_finds = JsTsMemberFinds::default();
+                let inferred_member_candidates = jsts_file_scoped_member_candidates(
+                    analyzer,
+                    host,
+                    support,
+                    inferred_receivers,
+                    name,
+                    value_position,
+                    &mut inferred_finds,
+                );
+                if !inferred_member_candidates.is_empty() {
+                    inferred_finds.stage();
+                    return js_ts_candidates_outcome(analyzer, inferred_member_candidates);
+                }
+                if let Some(receiver_type) = ts_global_object_receiver_type(qualifier) {
+                    let global_receivers = support
+                        .fqn(receiver_type)
+                        .into_iter()
+                        .filter(|unit| jsts_unit_is_type_only(host, unit))
+                        .collect();
+                    let mut global_finds = JsTsMemberFinds::default();
+                    let global_member_candidates = ts_member_candidates(
+                        analyzer,
+                        host,
+                        support,
+                        global_receivers,
+                        name,
+                        value_position,
+                        &mut global_finds,
+                    );
+                    if !global_member_candidates.is_empty() {
+                        global_finds.stage();
+                        return js_ts_candidates_outcome(analyzer, global_member_candidates);
+                    }
+                }
+            }
+            if language == Language::TypeScript {
+                let exact_global = ts_exact_global_dotted_candidates(
+                    analyzer,
+                    host,
+                    support,
+                    reference,
+                    value_position,
+                );
+                if !exact_global.is_empty() {
+                    return js_ts_candidates_outcome(analyzer, exact_global);
+                }
+                if let Some(target) =
+                    analyzer
+                        .semantic_model_overlay_read()
+                        .published()
+                        .and_then(|model| {
+                            model
+                                .typescript_global_member_target(qualifier, name)
+                                .map(|symbol| symbol.id.clone())
+                        })
+                {
+                    if !support.file_identifier(file, qualifier).is_empty() {
+                        return no_definition(
+                            "workspace_internal",
+                            format!("`{reference}` is declared in this workspace"),
+                        );
+                    }
+                    // gated upstream: the structured file-identifier check above
+                    // proved that the receiver is not declared in this workspace.
+                    trace::record_named_boundary_with_target(reference.to_owned(), target);
+                    return boundary_unchecked(
+                        format!(
+                            "`{reference}` resolves to an active TypeScript declaration-model member"
+                        ),
+                        UnindexedClaim::resolved_external(reference, ClaimSubjectRole::Member),
+                    );
+                }
+            } else {
+                let exact_project = jsts_exact_dotted_candidates(
+                    analyzer,
+                    host,
+                    support,
+                    file,
+                    reference,
+                    value_position,
+                );
+                if !exact_project.is_empty() {
+                    return js_ts_candidates_outcome(analyzer, exact_project);
+                }
+            }
+            return no_definition(
+                "no_indexed_definition",
+                format!("`{reference}` did not resolve to an indexed JS/TS definition"),
+            );
+        }
+
+        if let Some(outcome) = resolve_js_ts_visible_module_bindings(
+            jsts_visible_import_bindings(
+                imports,
+                lexical_bindings,
+                tree.root_node(),
+                reference,
+                site.focus_start_byte,
+            ),
+            imports.was_truncated(reference),
+            file,
+            language,
+            reference,
+            analyzer,
+            host,
+            support,
+            Some(aliases),
+            value_position,
+            export_specifier_name,
+        ) {
+            return outcome;
+        }
+        if let Some(outcome) = resolve_js_ts_visible_namespace_bindings(
+            jsts_all_visible_import_bindings(
+                imports,
+                lexical_bindings,
+                tree.root_node(),
+                reference,
+                site.focus_start_byte,
+            )
+            .into_iter()
+            .filter(|binding| binding.kind == ImportKind::Namespace)
+            .collect(),
+            imports.was_truncated(reference),
+            file,
+            language,
+            reference,
+            analyzer,
+            Some(aliases),
+        ) {
+            return outcome;
+        }
+
+        let same_file_candidates = support.file_identifier(file, reference);
+        let mut same_file: Vec<_> = same_file_candidates
+            .iter()
+            .filter(|candidate| jsts_candidate_is_bare_declaration(file, reference, candidate))
+            .cloned()
+            .collect();
+        let binding_ranges =
+            lexical_bindings.binding_identifier_ranges_at(reference, site.focus_start_byte);
+        // TypeScript keeps value and type declarations in separate namespaces. A
+        // visible `const Widget` must narrow a value-position `Widget`, but it must
+        // not hide an `interface Widget` or `type Widget` at an annotation site.
+        // The lexical binding index records value binders, so apply its declaration
+        // range filter only in the value namespace (#2114).
+        if value_position && !binding_ranges.is_empty() {
+            same_file.retain(|candidate| {
+                analyzer.ranges(candidate).iter().any(|declaration_range| {
+                    binding_ranges.iter().any(|binding_range| {
+                        declaration_range.start_byte <= binding_range.start_byte
+                            && binding_range.end_byte <= declaration_range.end_byte
+                    })
+                })
+            });
+        }
+        if same_file.is_empty() && binding_ranges.is_empty() && language == Language::JavaScript {
+            same_file =
+                jsts_exact_browser_global_bare_candidates(host, support, reference, value_position);
+        }
+        // An export clause name forwards a local binding and may name either
+        // declaration space, so prefer the requested one without dropping the
+        // other; an ordinary reference must still bind its own space.
+        if export_specifier_name {
+            same_file = if value_position {
+                jsts_value_space_candidates(host, same_file)
+            } else {
+                jsts_type_space_candidates(host, same_file)
+            };
+        } else if value_position {
+            same_file = jsts_strict_value_space_candidates(host, same_file);
+        } else {
+            same_file = jsts_strict_type_space_candidates(host, same_file);
+        }
+        if !same_file.is_empty() {
+            return js_ts_candidates_outcome(analyzer, same_file);
+        }
+        if value_position && !binding_ranges.is_empty() {
+            // The binding index PROVED this name bound, so what is left is which
+            // binder it named. A binder in a scope narrower than the program is a
+            // local that no analyzer publishes as a CodeUnit -- a `catch` clause's
+            // exception binder is the shape the earlier `local_binding` guard does
+            // not model, because `jsts_scope_contains_binding_before` recognizes
+            // only parameter and declarator binders -- so the answer is the
+            // adjudicated local, not a gap (#2154). A program-scope binder that no
+            // indexed declaration covers in the requested namespace is a real
+            // index gap and keeps the generic kind.
+            if !lexical_bindings.is_program_binding_at(
+                reference,
+                site.focus_start_byte,
+                tree.root_node(),
+            ) {
+                return no_definition(
+                    LOCAL_VARIABLE_REFERENCE_DIAGNOSTIC_KIND,
+                    format!("`{reference}` binds to a local JS/TS binder, which is not indexed"),
+                );
+            }
+            return no_definition(
+                "no_indexed_definition",
+                format!(
+                    "the lexical binding for `{reference}` is not indexed in the requested namespace"
+                ),
+            );
+        }
+
+        // Last resort for a bare name, symmetric with the dotted one above (#1787).
+        // Script declarations contribute to the global scope. TypeScript modules
+        // can see those globals too; JavaScript retains its existing script-only
+        // lookup. Value bindings already answered above, while value-only lexical
+        // bindings cannot shadow a type-space lookup.
+        if language == Language::TypeScript
+            || !js_program_is_external_module(tree.root_node(), source)
+        {
+            let mut script_global =
+                jsts_script_global_bare_candidates(analyzer, host, support, reference);
+            if export_specifier_name {
+                script_global = if value_position {
+                    jsts_value_space_candidates(host, script_global)
+                } else {
+                    jsts_type_space_candidates(host, script_global)
+                };
+            } else if value_position {
+                script_global = jsts_strict_value_space_candidates(host, script_global);
+            } else {
+                script_global = jsts_strict_type_space_candidates(host, script_global);
+            }
+            if !script_global.is_empty() {
+                return js_ts_candidates_outcome(analyzer, script_global);
             }
         }
-        return no_definition(
-            "no_indexed_definition",
-            format!("`{reference}` did not resolve to an indexed JS/TS definition"),
-        );
-    }
 
-    if let Some(outcome) = resolve_js_ts_visible_module_bindings(
-        jsts_visible_import_bindings(
-            imports,
-            &lexical_bindings,
-            tree.root_node(),
-            reference,
-            site.focus_start_byte,
-        ),
-        imports.was_truncated(reference),
-        file,
-        language,
-        reference,
-        analyzer,
-        host,
-        support,
-        Some(aliases),
-        value_position,
-    ) {
-        return outcome;
-    }
-    if let Some(outcome) = resolve_js_ts_visible_namespace_bindings(
-        jsts_all_visible_import_bindings(
-            imports,
-            &lexical_bindings,
-            tree.root_node(),
-            reference,
-            site.focus_start_byte,
-        )
-        .into_iter()
-        .filter(|binding| binding.kind == ImportKind::Namespace)
-        .collect(),
-        imports.was_truncated(reference),
-        file,
-        language,
-        reference,
-        analyzer,
-        Some(aliases),
-    ) {
-        return outcome;
-    }
-
-    let same_file_candidates = support.file_identifier(file, reference);
-    let mut same_file: Vec<_> = same_file_candidates
-        .iter()
-        .filter(|candidate| jsts_candidate_is_bare_declaration(file, reference, candidate))
-        .cloned()
-        .collect();
-    let binding_ranges =
-        lexical_bindings.binding_identifier_ranges_at(reference, site.focus_start_byte);
-    // TypeScript keeps value and type declarations in separate namespaces. A
-    // visible `const Widget` must narrow a value-position `Widget`, but it must
-    // not hide an `interface Widget` or `type Widget` at an annotation site.
-    // The lexical binding index records value binders, so apply its declaration
-    // range filter only in the value namespace (#2114).
-    if value_position && !binding_ranges.is_empty() {
-        same_file.retain(|candidate| {
-            analyzer.ranges(candidate).iter().any(|declaration_range| {
-                binding_ranges.iter().any(|binding_range| {
-                    declaration_range.start_byte <= binding_range.start_byte
-                        && binding_range.end_byte <= declaration_range.end_byte
-                })
-            })
-        });
-    }
-    if same_file.is_empty() && binding_ranges.is_empty() && language == Language::JavaScript {
-        same_file =
-            jsts_exact_browser_global_bare_candidates(host, support, reference, value_position);
-    }
-    if value_position {
-        same_file = jsts_value_space_candidates(host, same_file);
-    } else {
-        same_file = jsts_type_space_candidates(host, same_file);
-    }
-    if !same_file.is_empty() {
-        return js_ts_candidates_outcome(analyzer, same_file);
-    }
-    if !binding_ranges.is_empty() {
-        // The binding index PROVED this name bound, so what is left is which
-        // binder it named. A binder in a scope narrower than the program is a
-        // local that no analyzer publishes as a CodeUnit -- a `catch` clause's
-        // exception binder is the shape the earlier `local_binding` guard does
-        // not model, because `jsts_scope_contains_binding_before` recognizes
-        // only parameter and declarator binders -- so the answer is the
-        // adjudicated local, not a gap (#2154). A program-scope binder that no
-        // indexed declaration covers in the requested namespace is a real
-        // index gap and keeps the generic kind.
-        if !lexical_bindings.is_program_binding_at(
-            reference,
-            site.focus_start_byte,
-            tree.root_node(),
-        ) {
+        if is_known_js_ts_global(reference) {
             return no_definition(
-                LOCAL_VARIABLE_REFERENCE_DIAGNOSTIC_KIND,
-                format!("`{reference}` binds to a local JS/TS binder, which is not indexed"),
+                PREDECLARED_SYMBOL_REFERENCE_DIAGNOSTIC_KIND,
+                format!("`{reference}` is provided by the JS/TS language or runtime host"),
             );
         }
-        return no_definition(
+
+        no_definition(
             "no_indexed_definition",
-            format!(
-                "the lexical binding for `{reference}` is not indexed in the requested namespace"
-            ),
-        );
+            format!("`{reference}` did not resolve to an indexed JS/TS definition"),
+        )
+    })();
+    // A workspace-bound import may use ordinary navigation, but a generic
+    // external-model fallback cannot answer that workspace binding.
+    if workspace_import && !outcome.modeled_definitions.is_empty() {
+        no_definition(
+            "workspace_module_external_model",
+            "workspace import cannot select an external model",
+        )
+    } else {
+        outcome
     }
-
-    // Last resort for a bare name, symmetric with the dotted one above (#1787).
-    // Script files share one global scope -- Angular concatenates `src/*.js` at
-    // build time, so `src/ng/parse.js` calls the `isNumber` that
-    // `src/Angular.js` declares without importing it -- while a module's
-    // top-level binding is file-private. So both sides must be scripts, which
-    // is the same `js_program_is_external_module` question the dotted route
-    // asks of its receiver. A name the binding index proves bound never
-    // reaches here: the `binding_ranges` branch above answers every one of
-    // them, whether the binder is local or at the program scope.
-    if !js_program_is_external_module(tree.root_node(), source) {
-        let script_global =
-            jsts_script_global_bare_candidates(analyzer, host, support, reference, value_position);
-        if !script_global.is_empty() {
-            return js_ts_candidates_outcome(analyzer, script_global);
-        }
-    }
-
-    if is_known_js_ts_global(reference) {
-        return no_definition(
-            PREDECLARED_SYMBOL_REFERENCE_DIAGNOSTIC_KIND,
-            format!("`{reference}` is provided by the JS/TS language or runtime host"),
-        );
-    }
-
-    no_definition(
-        "no_indexed_definition",
-        format!("`{reference}` did not resolve to an indexed JS/TS definition"),
-    )
 }
 
 fn ts_enclosing_enum_initializer_member_candidates(
@@ -1857,6 +2580,9 @@ fn ts_enclosing_enum_initializer_member_candidates(
 /// scripts that both declare the name really are two contenders, and the shared
 /// outcome machinery calls that Ambiguous (#1811).
 ///
+/// Declaration-space narrowing happens at the caller, which knows whether the
+/// bare name is an ordinary reference or an export clause's forwarded name.
+///
 /// The JS/TS indexer gives each program-scope script binding a bare qualified
 /// name. Module fields keep a file-scoped identity and fail the script gate
 /// below.
@@ -1865,9 +2591,8 @@ fn jsts_script_global_bare_candidates(
     host: &dyn JsTsSource,
     support: &dyn BoundedDefinitionLookup,
     reference: &str,
-    value_position: bool,
 ) -> Vec<CodeUnit> {
-    let candidates = support
+    support
         .fqn(reference)
         .into_iter()
         .filter(|candidate| {
@@ -1875,12 +2600,7 @@ fn jsts_script_global_bare_candidates(
                 host, candidate, reference,
             )
         })
-        .collect();
-    if value_position {
-        jsts_value_space_candidates(host, candidates)
-    } else {
-        jsts_type_space_candidates(host, candidates)
-    }
+        .collect()
 }
 
 /// Whether `candidate` is a program-scope binding of `name` in a script file.
@@ -1904,22 +2624,40 @@ fn resolve_js_ts_visible_module_bindings(
     support: &dyn BoundedDefinitionLookup,
     aliases: Option<&AliasResolver>,
     value_position: bool,
+    export_specifier_name: bool,
 ) -> Option<DefinitionLookupOutcome> {
     let outcomes = bindings
         .into_iter()
         .map(|binding| {
             let exported_name = js_ts_direct_import_export_name(binding, reference);
-            resolve_js_ts_module_binding(
-                file,
-                language,
-                &binding.module_specifier,
-                exported_name,
-                analyzer,
-                host,
-                support,
-                aliases,
-                value_position,
-            )
+            // An export clause name may resolve a type-only binding that a
+            // value-position import would otherwise reject, so use the same
+            // non-strict specifier route as an import/export-from token.
+            if export_specifier_name {
+                resolve_js_ts_specifier_binding(
+                    file,
+                    language,
+                    &binding.module_specifier,
+                    exported_name,
+                    analyzer,
+                    host,
+                    support,
+                    aliases,
+                    value_position,
+                )
+            } else {
+                resolve_js_ts_module_binding(
+                    file,
+                    language,
+                    &binding.module_specifier,
+                    exported_name,
+                    analyzer,
+                    host,
+                    support,
+                    aliases,
+                    value_position,
+                )
+            }
         })
         .collect::<Vec<_>>();
     merge_js_ts_binding_outcomes(analyzer, reference, outcomes, bindings_truncated)
@@ -1960,21 +2698,56 @@ fn resolve_js_ts_module_as_namespace(
     module: &str,
     aliases: Option<&AliasResolver>,
 ) -> DefinitionLookupOutcome {
-    let files = brokk_bifrost_js_ts::imports::resolve_js_ts_module_specifier(
-        file, module, language, aliases,
-    );
-    if files.is_empty() {
-        return gated_boundary(
-            || !is_bare_js_ts_specifier(module),
-            format!("`{module}` is a package import outside this partial workspace analysis"),
-            UnindexedClaim::external_boundary(module, ClaimSubjectRole::Module),
-            "no_indexed_definition",
-            format!("`{module}` could not be resolved to a workspace JS/TS file"),
-        );
-    }
+    use brokk_bifrost_js_ts::imports::{
+        JsTsModuleResolution, resolve_js_ts_binder_module, unanalyzed_import_target_gap,
+        unresolved_import_gap,
+    };
+    let files =
+        match resolve_js_ts_binder_module(analyzer.project(), file, module, language, aliases) {
+            JsTsModuleResolution::Resolved(files) => files,
+            JsTsModuleResolution::External => {
+                return boundary_unchecked(
+                    format!(
+                        "`{module}` is a package import outside this partial workspace analysis"
+                    ),
+                    UnindexedClaim::external_boundary(module, ClaimSubjectRole::Module),
+                );
+            }
+            JsTsModuleResolution::InventoryUnavailable => {
+                analyzer.record_query_incomplete(
+                    brokk_bifrost_js_ts::imports::import_inventory_unavailable(),
+                );
+                let mut outcome = no_definition(
+                    "import_inventory_unavailable",
+                    "JS/TS import target inventory unavailable",
+                );
+                outcome.status = DefinitionLookupStatus::Incomplete;
+                return outcome;
+            }
+            JsTsModuleResolution::Unanalyzed(target) => {
+                analyzer
+                    .record_query_incomplete(unanalyzed_import_target_gap(file, module, &target));
+                let mut outcome = no_definition(
+                    "unanalyzed_import_target",
+                    format!("`{module}` addresses unanalyzed file {target}"),
+                );
+                outcome.status = DefinitionLookupStatus::Incomplete;
+                return outcome;
+            }
+            JsTsModuleResolution::Unresolved => {
+                analyzer.record_query_incomplete(unresolved_import_gap(file, module));
+                let mut outcome = no_definition(
+                    "unresolved_import",
+                    format!("`{module}` could not be resolved from {file}"),
+                );
+                outcome.status = DefinitionLookupStatus::Incomplete;
+                return outcome;
+            }
+        };
 
     let mut candidates = files
         .into_iter()
+        .filter(|file| matches!(file.language(), Language::JavaScript | Language::TypeScript))
         .map(CodeUnit::file_scope)
         .collect::<Vec<_>>();
     sort_units(&mut candidates);
@@ -1988,7 +2761,13 @@ fn merge_js_ts_binding_outcomes(
     mut outcomes: Vec<DefinitionLookupOutcome>,
     bindings_truncated: bool,
 ) -> Option<DefinitionLookupOutcome> {
-    if outcomes.is_empty() {
+    outcomes.retain(|outcome| {
+        !outcome
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "wrong_space_import")
+    });
+    if outcomes.is_empty() && !bindings_truncated {
         return None;
     }
     if outcomes.len() == 1 && !bindings_truncated {
@@ -2179,26 +2958,29 @@ fn ts_contextual_object_literal_key_candidates(
     site: &ResolvedReferenceSite,
     imports: &JsTsImportBinder,
     aliases: &AliasResolver,
-) -> Vec<CodeUnit> {
+) -> (Vec<CodeUnit>, bool) {
     let Some(node) =
         smallest_named_node_covering(tree.root_node(), site.focus_start_byte, site.focus_end_byte)
     else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some((property, object, name)) = ts_object_literal_property_at_key(node, source) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     if !(property.start_byte() <= site.focus_start_byte
         && site.focus_end_byte <= property.end_byte())
     {
-        return Vec::new();
+        return (Vec::new(), false);
     }
+    let scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(
+        analyzer,
+    );
     let owners =
         ts_contextual_object_literal_owners(host, support, file, source, imports, aliases, object);
     let mut finds = JsTsMemberFinds::default();
     let members = ts_member_candidates(analyzer, host, support, owners, &name, true, &mut finds);
     finds.stage();
-    members
+    (members, scope.captured_read_incompleteness_count() != 0)
 }
 
 fn ts_object_literal_property_at_key<'tree>(
@@ -2310,41 +3092,191 @@ fn resolve_js_ts_module_binding(
     aliases: Option<&AliasResolver>,
     value_position: bool,
 ) -> DefinitionLookupOutcome {
-    let files = brokk_bifrost_js_ts::imports::resolve_js_ts_module_specifier(
-        file, module, language, aliases,
-    );
-    if files.is_empty() {
-        // Only a bare specifier (`react`, `lodash`) is a confident external
-        // package boundary. A relative/absolute specifier (`./`, `../`, `/`)
-        // that resolves to no file is an in-workspace path that did not land —
-        // a typo or a not-yet-indexed sibling — never a confident cross-workspace
-        // claim (#1158): treat the relative shape as workspace-internal so the
-        // gate yields `no_definition` instead of `boundary`.
-        return gated_boundary(
-            || !is_bare_js_ts_specifier(module),
-            format!("`{module}` is a package import outside this partial workspace analysis"),
-            UnindexedClaim::external_boundary(module, ClaimSubjectRole::Module),
-            "no_indexed_definition",
-            format!("`{module}` could not be resolved to a workspace JS/TS file"),
-        );
-    }
-
-    let candidates = resolve_js_ts_module_binding_candidates(
-        host,
-        support,
-        language,
+    let mut outcome = resolve_js_ts_specifier_binding(
         file,
+        language,
         module,
         exported_name,
+        analyzer,
+        host,
+        support,
         aliases,
         value_position,
     );
+    if outcome.definitions.is_empty() {
+        return outcome;
+    }
+    let candidates = std::mem::take(&mut outcome.definitions);
+    let candidates = if value_position {
+        jsts_strict_value_space_candidates(host, candidates)
+    } else {
+        jsts_strict_type_space_candidates(host, candidates)
+    };
+    // A partial answer keeps its status and diagnostics: only the
+    // wrong-space definitions leave it, and an emptied partial answer stays
+    // incomplete rather than claiming the binding is in the other space. A
+    // complete answer (one definition or an ambiguity) is rebuilt from the
+    // right-space definitions alone.
+    if !matches!(
+        outcome.status,
+        DefinitionLookupStatus::Resolved | DefinitionLookupStatus::Ambiguous
+    ) {
+        outcome.definitions = candidates;
+        return outcome;
+    }
+    if candidates.is_empty() {
+        return no_definition(
+            "wrong_space_import",
+            format!("`{exported_name}` does not bind the requested declaration space"),
+        );
+    }
+    js_ts_candidates_outcome(analyzer, candidates)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_js_ts_specifier_binding(
+    file: &ProjectFile,
+    language: Language,
+    module: &str,
+    exported_name: &str,
+    analyzer: &dyn IAnalyzer,
+    host: &dyn JsTsSource,
+    support: &dyn BoundedDefinitionLookup,
+    aliases: Option<&AliasResolver>,
+    value_position: bool,
+) -> DefinitionLookupOutcome {
+    use brokk_bifrost_js_ts::imports::{
+        JsTsModuleResolution, resolve_js_ts_binder_module, unanalyzed_import_target_gap,
+        unresolved_import_gap,
+    };
+    let files =
+        match resolve_js_ts_binder_module(analyzer.project(), file, module, language, aliases) {
+            JsTsModuleResolution::Resolved(files) => files,
+            JsTsModuleResolution::External => {
+                return boundary_unchecked(
+                    format!(
+                        "`{module}` is a package import outside this partial workspace analysis"
+                    ),
+                    UnindexedClaim::external_boundary(module, ClaimSubjectRole::Module),
+                );
+            }
+            JsTsModuleResolution::InventoryUnavailable => {
+                analyzer.record_query_incomplete(
+                    brokk_bifrost_js_ts::imports::import_inventory_unavailable(),
+                );
+                let mut outcome = no_definition(
+                    "import_inventory_unavailable",
+                    "JS/TS import target inventory unavailable",
+                );
+                outcome.status = DefinitionLookupStatus::Incomplete;
+                return outcome;
+            }
+            JsTsModuleResolution::Unanalyzed(target) => {
+                analyzer
+                    .record_query_incomplete(unanalyzed_import_target_gap(file, module, &target));
+                let mut outcome = no_definition(
+                    "unanalyzed_import_target",
+                    format!("`{module}` addresses unanalyzed file {target}"),
+                );
+                outcome.status = DefinitionLookupStatus::Incomplete;
+                return outcome;
+            }
+            JsTsModuleResolution::Unresolved => {
+                analyzer.record_query_incomplete(unresolved_import_gap(file, module));
+                let mut outcome = no_definition(
+                    "unresolved_import",
+                    format!("`{module}` could not be resolved from {file}"),
+                );
+                outcome.status = DefinitionLookupStatus::Incomplete;
+                return outcome;
+            }
+        };
+    let binding = brokk_bifrost_js_ts::imports::resolve_js_ts_module_binding_from_files(
+        host,
+        support,
+        language,
+        &files,
+        exported_name,
+        value_position,
+    );
+    let diagnostic = match &binding {
+        brokk_bifrost_js_ts::imports::JsTsBindingResolution::CrossLanguage(_) => (
+            "cross_language_import_target",
+            format!("`{module}` is not present in the local export index"),
+        ),
+        brokk_bifrost_js_ts::imports::JsTsBindingResolution::InventoryUnavailable => (
+            "import_inventory_unavailable",
+            "JS/TS import target inventory unavailable".to_owned(),
+        ),
+        _ => (
+            "import_target_unavailable",
+            format!("`{module}` could not be resolved"),
+        ),
+    };
+    let candidates = match binding.into_result(file, module) {
+        Ok(candidates) => candidates,
+        Err(gap) => {
+            analyzer.record_query_incomplete(gap);
+            let mut outcome = no_definition(diagnostic.0, diagnostic.1);
+            outcome.status = DefinitionLookupStatus::Incomplete;
+            return outcome;
+        }
+    };
     if candidates.is_empty() {
         if let Some((reexport_file, external_module)) = cached_jsts_index(analyzer, language, None)
             .and_then(|index| index.unresolved_reexport_boundary(&files, exported_name))
         {
-            // gated upstream: `unresolved_reexport_boundary` only returns Some for
-            // a re-export chain that terminates outside the indexed workspace.
+            match resolve_js_ts_binder_module(
+                analyzer.project(),
+                &reexport_file,
+                &external_module,
+                language,
+                aliases,
+            ) {
+                JsTsModuleResolution::Unresolved => {
+                    analyzer.record_query_incomplete(unresolved_import_gap(
+                        &reexport_file,
+                        &external_module,
+                    ));
+                    let mut outcome = no_definition(
+                        "unresolved_import",
+                        format!("`{external_module}` could not be resolved from {reexport_file}"),
+                    );
+                    outcome.status = DefinitionLookupStatus::Incomplete;
+                    return outcome;
+                }
+                JsTsModuleResolution::Unanalyzed(target) => {
+                    analyzer.record_query_incomplete(unanalyzed_import_target_gap(
+                        &reexport_file,
+                        &external_module,
+                        &target,
+                    ));
+                    let mut outcome = no_definition(
+                        "unanalyzed_import_target",
+                        format!("`{external_module}` addresses unanalyzed file {target}"),
+                    );
+                    outcome.status = DefinitionLookupStatus::Incomplete;
+                    return outcome;
+                }
+                JsTsModuleResolution::InventoryUnavailable => {
+                    analyzer.record_query_incomplete(
+                        brokk_bifrost_js_ts::imports::import_inventory_unavailable(),
+                    );
+                    let mut outcome = no_definition(
+                        "import_inventory_unavailable",
+                        "JS/TS import target inventory unavailable",
+                    );
+                    outcome.status = DefinitionLookupStatus::Incomplete;
+                    return outcome;
+                }
+                JsTsModuleResolution::Resolved(_) => {
+                    return no_definition(
+                        "no_indexed_definition",
+                        format!("`{exported_name}` is not indexed in `{external_module}`"),
+                    );
+                }
+                JsTsModuleResolution::External => {}
+            }
             return boundary_unchecked(
                 format!(
                     "`{exported_name}` is re-exported by `{}` from `{external_module}`, which is outside the indexed workspace",
@@ -2376,9 +3308,9 @@ fn jsts_file_scoped_dotted_candidates(
         .filter(|unit| unit.source() == file)
         .collect();
     if value_position {
-        candidates = jsts_value_space_candidates(host, candidates);
+        candidates = jsts_strict_value_space_candidates(host, candidates);
     } else {
-        candidates = jsts_type_space_candidates(host, candidates);
+        candidates = jsts_strict_type_space_candidates(host, candidates);
     }
     candidates
 }
@@ -2503,15 +3435,34 @@ fn jsts_replaced_external_module_member(
     }
     let mut mutation = None;
     for binding in &bindings {
-        if !brokk_bifrost_js_ts::imports::resolve_js_ts_module_specifier(
+        match brokk_bifrost_js_ts::imports::resolve_js_ts_binder_module(
+            host.project(),
             file,
             &binding.module_specifier,
             language,
             Some(aliases),
-        )
-        .is_empty()
-        {
-            return None;
+        ) {
+            brokk_bifrost_js_ts::imports::JsTsModuleResolution::Resolved(_) => return None,
+            brokk_bifrost_js_ts::imports::JsTsModuleResolution::External => {}
+            brokk_bifrost_js_ts::imports::JsTsModuleResolution::InventoryUnavailable => {
+                host.record_read_gap(brokk_bifrost_js_ts::imports::import_inventory_unavailable());
+                return None;
+            }
+            brokk_bifrost_js_ts::imports::JsTsModuleResolution::Unanalyzed(target) => {
+                host.record_read_gap(brokk_bifrost_js_ts::imports::unanalyzed_import_target_gap(
+                    file,
+                    &binding.module_specifier,
+                    &target,
+                ));
+                return None;
+            }
+            brokk_bifrost_js_ts::imports::JsTsModuleResolution::Unresolved => {
+                host.record_read_gap(brokk_bifrost_js_ts::imports::unresolved_import_gap(
+                    file,
+                    &binding.module_specifier,
+                ));
+                return None;
+            }
         }
         mutation = mutation.or_else(|| {
             module_member_writes
@@ -2522,7 +3473,7 @@ fn jsts_replaced_external_module_member(
                     lexical_bindings,
                     imports,
                 )
-                .mutation(member)
+                .mutation_at(member, root, site.focus_start_byte)
                 .map(|mutation| (binding.module_specifier.clone(), mutation))
         });
     }
@@ -2584,6 +3535,13 @@ fn jsts_exact_local_dotted_candidates(
     focused: Node<'_>,
     hinted_candidates: &[CodeUnit],
 ) -> Option<JstsLocalDottedCandidates> {
+    if lexical_bindings.may_have_undecodable_binding_at(ctx.receiver, ctx.before_byte) {
+        ctx.analyzer
+            .record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                "undecodable lexical binding".into(),
+            ));
+        return None;
+    }
     let binding_scope = lexical_bindings.binding_scope_at(ctx.receiver, ctx.before_byte);
     let (reference_receiver, property) =
         jsts_focused_reference_receiver_property(focused, ctx.source)?;
@@ -2732,9 +3690,9 @@ fn record_property_evidence_completeness(
     let detail = format!("property reaching for `{reference}`").into_boxed_str();
     let reason = if evidence.is_some_and(PropertySourceQueryResult::properties_execution_dependent)
     {
-        QueryReadIncomplete::SemanticEvidenceUnavailable(detail)
+        QueryReadIncomplete::SemanticEvidenceUnavailable(detail.into())
     } else {
-        QueryReadIncomplete::SemanticEvidenceGap(detail)
+        QueryReadIncomplete::SemanticEvidenceGap(detail.into())
     };
     analyzer.record_query_incomplete(reason);
 }
@@ -3022,9 +3980,9 @@ fn jsts_exact_dotted_candidates(
         candidates.retain(|unit| jsts_dotted_receiver_has_global_identity(host, unit, qualifier));
     }
     if value_position {
-        candidates = jsts_value_space_candidates(host, candidates);
+        candidates = jsts_strict_value_space_candidates(host, candidates);
     } else {
-        candidates = jsts_type_space_candidates(host, candidates);
+        candidates = jsts_strict_type_space_candidates(host, candidates);
     }
     candidates
 }
@@ -3062,29 +4020,16 @@ fn ts_exact_global_dotted_candidates(
     let mut candidates = support
         .fqn(reference)
         .into_iter()
-        .filter(|candidate| ts_unit_is_global_declaration(host, candidate))
+        .filter(|candidate| {
+            brokk_bifrost_js_ts::graph::source::code_unit_is_global_declaration(host, candidate)
+        })
         .collect();
     if value_position {
-        candidates = jsts_value_space_candidates(host, candidates);
+        candidates = jsts_strict_value_space_candidates(host, candidates);
     } else {
-        candidates = jsts_type_space_candidates(host, candidates);
+        candidates = jsts_strict_type_space_candidates(host, candidates);
     }
     candidates
-}
-
-fn ts_unit_is_global_declaration(host: &dyn JsTsSource, unit: &CodeUnit) -> bool {
-    let Some(facts) = host.source_facts(unit.source()) else {
-        return false;
-    };
-    let declarations = declaration_ids_for_unit(&facts, unit);
-    if !facts.facts.file_is_esm {
-        return !declarations.is_empty();
-    }
-    facts
-        .facts
-        .declarations
-        .iter()
-        .any(|declaration| declarations.contains(&declaration.declaration) && declaration.is_global)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3429,6 +4374,7 @@ fn jsts_expression_receiver_members(
     };
     let object = member_expr.child_by_field_name("object")?;
     let (_, member) = static_member_property(member_expr, source)?;
+    let mut expansion_incomplete = false;
     let (receiver_candidates, incomplete) = match object.kind() {
         "new_expression" => {
             let constructor = object.child_by_field_name("constructor")?;
@@ -3448,9 +4394,13 @@ fn jsts_expression_receiver_members(
                     Some(aliases),
                     true,
                 )
+                .unwrap_or_else(|gap| {
+                    host.record_read_gap(gap);
+                    Some(Vec::new())
+                })
                 .unwrap_or_default(),
             );
-            (jsts_value_space_candidates(host, candidates), false)
+            (jsts_strict_value_space_candidates(host, candidates), false)
         }
         "call_expression" => {
             let function = object.child_by_field_name("function")?;
@@ -3474,10 +4424,17 @@ fn jsts_expression_receiver_members(
                 function,
                 &[],
             )?;
-            (
-                ts_expand_call_return_property_owners(host, support, local.candidates, 0),
-                local.incomplete,
-            )
+            // A factory whose body could not be examined supplies no owners and
+            // makes the whole expansion incomplete: the gap goes to the request
+            // and survives the empty-members return below.
+            match ts_expand_call_return_property_owners(host, support, local.candidates, 0) {
+                Ok(owners) => (owners, local.incomplete),
+                Err(gap) => {
+                    analyzer.record_query_incomplete(gap);
+                    expansion_incomplete = true;
+                    (Vec::new(), true)
+                }
+            }
         }
         _ => return None,
     };
@@ -3496,7 +4453,13 @@ fn jsts_expression_receiver_members(
         jsts_member_candidates(host, support, receiver_candidates, &member, true)
     };
     if members.is_empty() {
-        return None;
+        // An empty answer after a failed factory expansion is not "nothing
+        // resolves": it carries the incompleteness instead of falling through
+        // to routes that would read the missing evidence as absence.
+        return expansion_incomplete.then_some(JstsLocalDottedCandidates {
+            candidates: members,
+            incomplete,
+        });
     }
     finds.stage();
     Some(JstsLocalDottedCandidates {
@@ -3529,7 +4492,7 @@ fn jsts_receiver_provider_member_candidates(
         file,
         source,
         tree.root_node(),
-        batch.imports.clone(),
+        batch.imports.as_ref().clone(),
         Arc::clone(&batch.aliases),
         Arc::clone(&batch.syntax_index),
     );
@@ -3588,7 +4551,7 @@ fn jsts_destructured_property_key_candidates(
         file,
         source,
         tree.root_node(),
-        batch.imports.clone(),
+        batch.imports.as_ref().clone(),
         Arc::clone(&batch.aliases),
         Arc::clone(&batch.syntax_index),
     );
@@ -3599,10 +4562,8 @@ fn jsts_destructured_property_key_candidates(
     // binding and its type, and a summarized call.
     let value = match destructured {
         JsTsDestructuringSource::Element(iterable) => {
-            return Some((
-                provider.resolve_iterable_element_member_targets(iterable, member, budget),
-                false,
-            ));
+            let result = provider.resolve_iterable_element_member_targets(iterable, member, budget);
+            return Some((result.targets, result.incomplete));
         }
         JsTsDestructuringSource::Value(value) => value,
     };
@@ -3610,6 +4571,7 @@ fn jsts_destructured_property_key_candidates(
         match provider.resolve_member_targets(value, member, key.start_byte(), budget) {
             ReceiverAnalysisOutcome::Precise(targets) => (targets, false),
             ReceiverAnalysisOutcome::Incomplete { candidates } => (candidates, true),
+            ReceiverAnalysisOutcome::Stopped { .. } => (Vec::new(), true),
             ReceiverAnalysisOutcome::Ambiguous(_)
             | ReceiverAnalysisOutcome::Unknown
             | ReceiverAnalysisOutcome::Unsupported { .. }
@@ -3665,7 +4627,12 @@ fn jsts_destructured_property_key_candidates(
             member,
             Some(aliases),
             true,
-        );
+        )
+        .into_result(file, &specifier)
+        .unwrap_or_else(|gap| {
+            host.record_read_gap(gap);
+            Vec::new()
+        });
     }
     if candidates.is_empty() && language == Language::TypeScript {
         candidates = ts_call_type_argument_member_candidates(
@@ -3693,6 +4660,10 @@ fn jsts_destructured_property_key_candidates(
                 Some(aliases),
                 true,
             )
+            .unwrap_or_else(|gap| {
+                host.record_read_gap(gap);
+                Some(Vec::new())
+            })
             .unwrap_or_default()
         } else {
             // A same-file receiver must be the binding this reference actually
@@ -3805,7 +4776,12 @@ fn ts_call_type_argument_member_candidates(
             member,
             Some(aliases),
             true,
-        );
+        )
+        .into_result(file, &binding.module_specifier)
+        .unwrap_or_else(|gap| {
+            host.record_read_gap(gap);
+            Vec::new()
+        });
     }
     let owners = ts_resolve_type_text_to_property_owners(
         host,
@@ -4063,9 +5039,13 @@ fn ts_call_direct_object_argument_index_with_member(
     member: &str,
 ) -> Option<usize> {
     let arguments = call.child_by_field_name("arguments")?;
+    if arguments.kind() != "arguments" {
+        return None;
+    }
     let mut cursor = arguments.walk();
     arguments
         .named_children(&mut cursor)
+        .filter(|child| !child.is_extra())
         .enumerate()
         .find_map(|(index, argument)| {
             let object = ts_direct_object_literal_value(argument)?;
@@ -4099,7 +5079,7 @@ fn ts_call_preserves_argument_shape(
     let Some(function) = call.child_by_field_name("function") else {
         return false;
     };
-    ts_call_expression_callees(
+    match ts_call_expression_callees(
         host,
         support,
         file,
@@ -4110,9 +5090,16 @@ fn ts_call_preserves_argument_shape(
         function,
         0,
         &TsReceiverResolution::default(),
-    )
-    .into_iter()
-    .any(|callee| ts_function_preserves_parameter_shape(analyzer, &callee, argument_index))
+    ) {
+        Ok(callees) => callees
+            .into_iter()
+            .any(|callee| ts_function_preserves_parameter_shape(analyzer, &callee, argument_index)),
+        // A callee that could not be resolved proves no preserved shape.
+        Err(gap) => {
+            analyzer.record_query_incomplete(gap);
+            false
+        }
+    }
 }
 
 /// Keep this source-time body/parameter analysis live: it proves whether a
@@ -4152,7 +5139,7 @@ fn ts_local_receiver_owner_candidates(
     imports: &JsTsImportBinder,
     aliases: &AliasResolver,
     receiver: &str,
-) -> Vec<CodeUnit> {
+) -> Result<Vec<CodeUnit>, QueryReadIncomplete> {
     ts_receiver_owner_candidates_at_byte(
         host,
         support,
@@ -4164,6 +5151,51 @@ fn ts_local_receiver_owner_candidates(
         receiver,
         site.focus_start_byte,
     )
+}
+
+/// The owners of a failed local owner search: none, with the gap recorded on
+/// the request. The annotation-only fallbacks must not run in its place, so a
+/// caller that has them takes the `Err` arm of
+/// [`ts_receiver_owners_or_annotation`] instead of this helper.
+fn ts_recorded_owners(
+    analyzer: &dyn IAnalyzer,
+    owners: Result<Vec<CodeUnit>, QueryReadIncomplete>,
+) -> Vec<CodeUnit> {
+    owners.unwrap_or_else(|gap| {
+        analyzer.record_query_incomplete(gap);
+        Vec::new()
+    })
+}
+
+/// Local receiver owners, falling back to the parameter annotation only when the
+/// local search found none. A search that failed on an unreadable source
+/// withholds the fallback: the annotation is structural, and the body evidence
+/// that decides the nominal owner could not be examined.
+#[allow(clippy::too_many_arguments)]
+fn ts_receiver_owners_or_annotation(
+    analyzer: &dyn IAnalyzer,
+    host: &dyn JsTsSource,
+    support: &dyn BoundedDefinitionLookup,
+    file: &ProjectFile,
+    source: &str,
+    tree: &Tree,
+    site: &ResolvedReferenceSite,
+    imports: &JsTsImportBinder,
+    aliases: &AliasResolver,
+    receiver: &str,
+) -> Vec<CodeUnit> {
+    match ts_local_receiver_owner_candidates(
+        host, support, file, source, tree, site, imports, aliases, receiver,
+    ) {
+        Ok(owners) if owners.is_empty() => ts_parameter_annotation_receiver_owners(
+            host, support, file, source, tree, site, imports, aliases, receiver,
+        ),
+        Ok(owners) => owners,
+        Err(gap) => {
+            analyzer.record_query_incomplete(gap);
+            Vec::new()
+        }
+    }
 }
 
 /// Exact dispatch follows runtime value evidence, but an explicit TypeScript
@@ -4219,6 +5251,139 @@ fn ts_local_annotation_receiver_owners(
     sort_units(&mut owners);
     owners.dedup();
     owners
+}
+
+// Selector evidence is checked on each declaring shard, not its matched activation row.
+enum ModeledParameterCandidate {
+    Probe(DefinitionLookupOutcome),
+    Propagate(DefinitionLookupOutcome),
+    NoCandidate,
+}
+
+fn modeled_parameter_candidate_gate(outcome: DefinitionLookupOutcome) -> ModeledParameterCandidate {
+    match outcome.status {
+        DefinitionLookupStatus::Resolved => ModeledParameterCandidate::Probe(outcome),
+        DefinitionLookupStatus::Cancelled | DefinitionLookupStatus::Incomplete => {
+            ModeledParameterCandidate::Propagate(outcome)
+        }
+        _ => ModeledParameterCandidate::NoCandidate,
+    }
+}
+
+fn ts_modeled_parameter_field(
+    analyzer: &dyn IAnalyzer,
+    field: &str,
+    package: &str,
+    imported: &str,
+) -> DefinitionLookupOutcome {
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        MemberKind, SemanticModelSymbolKind, TypeKind, Visibility,
+    };
+    let fail = || {
+        no_definition(
+            "unresolved_modeled_parameter_field",
+            "the parameter field's modeled declaration could not be proven",
+        )
+    };
+    let mut open = None;
+    let mut resolve = || -> Option<_> {
+        let overlay = analyzer.semantic_model_overlay_read().published()?;
+        let active = overlay.active_models()?;
+        let records = active.all_type_records_named(imported);
+        if let Some(reason) = records.open_for_language("typescript") {
+            open = Some(reason);
+            return None;
+        }
+        let owners: Vec<_> = records
+            .rows
+            .filter(|owner| {
+                owner.shard.manifest.language == "typescript"
+                    && owner.shard.manifest.ecosystem == "npm"
+                    && owner.record.name == imported
+                    && matches!(
+                        owner.record.type_kind,
+                        TypeKind::Class | TypeKind::Interface
+                    )
+                    && !owner.shard.selectors.is_empty()
+                    && owner.shard.selectors.iter().all(|selector| {
+                        selector.package.as_ref().is_some_and(|p| p.name == package)
+                    })
+            })
+            .collect();
+        let [owner] = owners.as_slice() else {
+            return None;
+        };
+        // The selector-to-export contract applies to authored shards only.
+        if owner.shard.manifest.extraction.is_some()
+            || matches!(
+                owner.shard.source_kind.as_str(),
+                "generated" | "workspace_produced"
+            )
+        {
+            return None;
+        }
+        if owner.record.visibility != Visibility::Public
+            || !owner
+                .shard
+                .guard_proves_applicable(owner.record.guard.as_ref())
+        {
+            return None;
+        }
+        let members =
+            match brokk_bifrost_analysis::analyzer::store::active_models::owner_provider_members(
+                active, owner,
+            ) {
+                Ok(members) => members,
+                Err(reason) => {
+                    open = Some(reason);
+                    return None;
+                }
+            };
+        let fields: Vec<_> = members
+            .iter()
+            .filter(|member| member.name == field)
+            .collect();
+        let [member] = fields.as_slice() else {
+            return None;
+        };
+        if !matches!(member.member_kind, MemberKind::Field | MemberKind::Property)
+            || member.is_static
+            || member.visibility != Visibility::Public
+            || !owner.shard.guard_proves_applicable(member.guard.as_ref())
+        {
+            return None;
+        }
+        let symbol = overlay.symbols_with_id(&member.id).unique()?;
+        if symbol.owner_id.as_deref() != Some(owner.record.id.as_str())
+            || symbol.provenance.pack_digest != owner.shard.manifest.semantic_sha256
+            || symbol.provenance.ambiguous
+            || !matches!(
+                symbol.kind,
+                SemanticModelSymbolKind::Field | SemanticModelSymbolKind::Property
+            )
+        {
+            return None;
+        }
+        let mut outcome = candidates_outcome(Vec::new());
+        outcome.status = DefinitionLookupStatus::Resolved;
+        outcome.diagnostics.clear();
+        outcome.modeled_definitions.push(symbol);
+        Some(outcome)
+    };
+    match resolve() {
+        Some(outcome) => outcome,
+        None => match open {
+            Some(reason) if reason.is_cancellation() => {
+                cancelled("modeled declaration read was cancelled")
+            }
+            Some(reason) => diagnostic_outcome(
+                DefinitionLookupStatus::Incomplete,
+                "modeled_parameter_field_open",
+                format!("modeled declaration read was incomplete: {reason:?}"),
+            ),
+            None => fail(),
+        },
+    }
 }
 
 /// Resolve a parameter receiver's annotation directly from its structured AST
@@ -4482,15 +5647,20 @@ fn jsts_local_receiver_value_owner_candidates(
                 )
             })
             .unwrap_or_default(),
-        "call_expression" => value
-            .child_by_field_name("function")
-            .map(|function| {
-                let callees = jsts_call_expression_callees(
-                    host, support, file, language, source, imports, aliases, function,
-                );
-                ts_expand_call_return_property_owners(host, support, callees, depth + 1)
-            })
-            .unwrap_or_default(),
+        "call_expression" => {
+            // An absent call child has no owners; a failed expansion has
+            // unexamined ones and reports the gap on the request.
+            let Some(function) = value.child_by_field_name("function") else {
+                return Vec::new();
+            };
+            let callees = jsts_call_expression_callees(
+                host, support, file, language, source, imports, aliases, function,
+            );
+            ts_recorded_owners(
+                analyzer,
+                ts_expand_call_return_property_owners(host, support, callees, depth + 1),
+            )
+        }
         "identifier" | "type_identifier" => source
             .get(value.start_byte()..value.end_byte())
             .map(str::trim)
@@ -4555,6 +5725,14 @@ fn jsts_reference_is_type_position(mut node: Node<'_>) -> bool {
     loop {
         match node.kind() {
             "type_identifier"
+                if node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "type_query") =>
+            {
+                return false;
+            }
+            "type_query" => return false,
+            "type_identifier"
             | "predefined_type"
             | "type_annotation"
             | "type_arguments"
@@ -4584,10 +5762,6 @@ fn jsts_reference_is_type_position(mut node: Node<'_>) -> bool {
         };
         node = parent;
     }
-}
-
-fn is_bare_js_ts_specifier(module: &str) -> bool {
-    !module.starts_with("./") && !module.starts_with("../") && !module.starts_with('/')
 }
 
 pub(crate) fn jsts_call_reference_candidate(node: Node<'_>) -> bool {
@@ -4628,7 +5802,7 @@ pub(crate) fn resolve_definition_dispatch<'a>(
     tree: &Option<tree_sitter::Tree>,
     site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
     _operation: Option<brokk_bifrost_analysis::navigation::NavigationOperation>,
-    _cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
     _go_session: Option<
         &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
     >,
@@ -4647,14 +5821,15 @@ pub(crate) fn resolve_definition_dispatch<'a>(
             source,
             tree.as_ref(),
             site,
+            cancellation,
         );
         if outcome.status == DefinitionLookupStatus::UnresolvableImportBoundary
             && let Some(proof) = tree.as_ref().and_then(|tree| {
-                let imports = &context
+                let batch = context
                     .language_state::<JsTsDefinitionState>()
                     .js_ts_contexts
-                    .get(&(request.file.clone(), language))?
-                    .imports;
+                    .get(&(request.file.clone(), language))?;
+                let imports = &batch.imports;
                 js_ts::exact_direct_named_import_call(source.as_ref(), tree, site, imports).or_else(
                     || {
                         js_ts::exact_modeled_external_call(
@@ -4663,6 +5838,8 @@ pub(crate) fn resolve_definition_dispatch<'a>(
                             source.as_ref(),
                             tree,
                             site,
+                            batch,
+                            &request.file,
                         )
                     },
                 )
@@ -4697,6 +5874,38 @@ mod tests {
     use brokk_bifrost_js_ts::syntax::slice;
     use brokk_bifrost_js_ts::test_support::parse_javascript;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#17730: incomplete or cancelled model reads fell through to generic navigation")]
+    fn modeled_parameter_candidate_propagates_incomplete_and_cancellation() {
+        use super::{
+            DefinitionLookupStatus, ModeledParameterCandidate, diagnostic_outcome,
+            modeled_parameter_candidate_gate,
+        };
+        for status in [
+            DefinitionLookupStatus::Incomplete,
+            DefinitionLookupStatus::Cancelled,
+        ] {
+            let outcome =
+                diagnostic_outcome(status, "model_read_stopped", "the model read stopped");
+            let diagnostics = outcome.diagnostics.clone();
+            let ModeledParameterCandidate::Propagate(actual) =
+                modeled_parameter_candidate_gate(outcome)
+            else {
+                panic!("{status:?} must propagate");
+            };
+            assert_eq!(actual.status, status);
+            assert_eq!(actual.diagnostics, diagnostics);
+        }
+        assert!(matches!(
+            modeled_parameter_candidate_gate(diagnostic_outcome(
+                DefinitionLookupStatus::NoDefinition,
+                "no_model",
+                "no model"
+            )),
+            ModeledParameterCandidate::NoCandidate
+        ));
+    }
 
     #[test]
     #[hardwon("#2445: deterministic property gaps were mistaken for execution failure")]
@@ -4879,5 +6088,72 @@ mod tests {
             Some(expected_scope)
         );
         assert_eq!(jsts_nearest_var_scope(declaration), Some(expected_scope));
+    }
+}
+
+#[cfg(test)]
+mod source_acquisition_tests {
+    use super::*;
+    use crate::analyzer::js_ts::refusing_project::refusing_typescript_project;
+    use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::AnalyzerDefinitionLookup;
+    use brokk_bifrost_core::analyzer::CodeUnitIndex;
+    use brokk_bifrost_core::analyzer::model::Range;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#14923: a receiver owner was certified from its annotation after the body that decides it could not be read"
+    )]
+    fn receiver_owner_is_withheld_when_a_body_source_is_unavailable() {
+        let source = "class Annotated { work() {} }\nfunction make(): Annotated { return new Annotated(); }\nfunction run(r: Annotated) {\n  r = make();\n  r.work();\n}\n";
+        let (_temp, project, analyzer) =
+            refusing_typescript_project(&[("src/app.ts", source)], &["src/app.ts"]);
+        let file = ProjectFile::new(analyzer.project().root().to_path_buf(), "src/app.ts");
+        let tree = brokk_bifrost_js_ts::test_support::parse_typescript(source);
+        let focus = source.find("r.work").expect("receiver use") + "r.".len();
+        let site = ResolvedReferenceSite {
+            path: "src/app.ts".to_string(),
+            text: "work".to_string(),
+            range: Range {
+                start_byte: focus,
+                end_byte: focus + "work".len(),
+                start_line: 4,
+                end_line: 4,
+            },
+            focus_start_byte: focus,
+            focus_end_byte: focus + "work".len(),
+        };
+        let imports = brokk_bifrost_js_ts::syntax::compute_import_binder(source, &tree);
+        let host = resolve_js_ts_source(&analyzer, Language::TypeScript).expect("TypeScript host");
+        let aliases = host.alias_resolver().as_ref();
+        let definitions = AnalyzerDefinitionLookup::new(&analyzer, Language::TypeScript);
+        let owners = || {
+            ts_receiver_owners_or_annotation(
+                &analyzer,
+                host,
+                &definitions,
+                &file,
+                source,
+                &tree,
+                &site,
+                &imports,
+                aliases,
+                "r",
+            )
+        };
+
+        // Control: with the body readable the write resolves to `Annotated`.
+        assert!(
+            owners()
+                .iter()
+                .any(|owner| owner.identifier() == "Annotated"),
+            "{:?}",
+            owners()
+        );
+
+        // The body cannot be read: neither the write nor the parameter
+        // annotation may name an owner.
+        project.arm(true);
+        assert!(owners().is_empty(), "{:?}", owners());
     }
 }

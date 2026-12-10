@@ -40,15 +40,53 @@ impl QueryResult {
     }
 }
 
-/// A dependency digest exists only for an exhaustive answer. Refused answers
-/// remain available to their current caller, with all diagnostic evidence.
+/// An exhaustive answer or an answer incomplete only for deterministic content
+/// refusals can be replayed. The latter is not an exhaustiveness witness.
 #[doc(hidden)]
 pub fn reusable_usage_answer_digest(
     query: &QueryResult,
     overload: &CodeUnit,
 ) -> Option<StableDigest> {
-    query.complete_answer(overload)?;
-    Some(usage_answer_digest(query, overload))
+    if query.complete_answer(overload).is_none() {
+        use crate::analyzer::selected_source_gaps::RefusedSourceClass;
+        let FuzzyResult::Incomplete {
+            diagnostics,
+            unproven_by_overload,
+            unproven_total_by_overload,
+            ..
+        } = &query.result
+        else {
+            return None;
+        };
+        if query.refused_sources.is_empty()
+            || query
+                .refused_sources
+                .iter()
+                .any(|s| !matches!(s.class, RefusedSourceClass::Content(_)))
+            || query.completion != UsageQueryCompletion::Complete
+            || query.candidate_files_truncated
+            || query.candidate_files_budget_exhausted
+            || query.source_bytes_truncated
+            || query.source_byte_refusal.is_some()
+            || !query.unavailable_sources.is_empty()
+            || query.graph_failure.is_some()
+            || diagnostics.iter().any(|d| {
+                d.strategy != "source_admission" || d.reason_kind != "source_admission_refused"
+            })
+            || unproven_total_by_overload
+                .get(overload)
+                .copied()
+                .unwrap_or_default()
+                > unproven_by_overload.get(overload).map_or(0, BTreeSet::len)
+        {
+            return None;
+        }
+    }
+    if query.refused_sources.is_empty() {
+        Some(usage_answer_digest(query, overload))
+    } else {
+        Some(content_refused_usage_answer_digest(query, overload))
+    }
 }
 
 /// Canonical usage dependency for one overload. Execution coverage and native
@@ -60,6 +98,7 @@ pub fn usage_answer_digest(query: &QueryResult, overload: &CodeUnit) -> StableDi
         candidate_files_budget_exhausted,
         source_byte_refusal,
         unavailable_sources,
+        refused_sources,
         completion,
         candidate_files,
         candidate_files_truncated,
@@ -110,6 +149,13 @@ pub fn usage_answer_digest(query: &QueryResult, overload: &CodeUnit) -> StableDi
                 "unavailable_sources",
                 unavailable_sources.iter(),
             );
+            for source in refused_sources {
+                hasher.field("refused_path", source.path.as_bytes());
+                hasher.field("refused_class", &[source.class.identity_tag()]);
+                if let Some(blob) = source.blob {
+                    hasher.field("refused_blob", blob.as_bytes());
+                }
+            }
             hash_paths(&mut hasher, "candidate_files", candidate_files.iter());
             hasher.field(
                 "candidate_files_truncated",
@@ -211,14 +257,68 @@ pub fn usage_answer_digest(query: &QueryResult, overload: &CodeUnit) -> StableDi
             hash_hits(&mut hasher, "sample_hits", Some(sample_hits));
         }
     }
-    if !advisory_diagnostics.is_empty() {
-        let mut advisories = advisory_diagnostics.iter().collect::<Vec<_>>();
+    hash_advisories(&mut hasher, advisory_diagnostics);
+    StableDigest::from_array(hasher.finish())
+}
+
+/// A reusable content-refused answer hashes the same per-overload evidence as
+/// a complete answer, then binds each refused path, class and blob.
+fn content_refused_usage_answer_digest(query: &QueryResult, overload: &CodeUnit) -> StableDigest {
+    let FuzzyResult::Incomplete {
+        hits_by_overload,
+        unproven_by_overload,
+        unproven_total_by_overload,
+        ..
+    } = &query.result
+    else {
+        unreachable!("content-only answer was checked before hashing")
+    };
+    let mut hasher = CanonicalHasher::new(b"bifrost-read-ledger:usage-answer:v2");
+    hasher.field("overload", overload.declaration_id().as_str().as_bytes());
+    hasher.value(b"complete");
+    hasher.field(
+        "proof_authority",
+        match query.proof_authority {
+            UsageProofAuthority::Legacy => b"legacy",
+            UsageProofAuthority::Native => b"native",
+        },
+    );
+    hasher.value(b"success");
+    hash_hits(&mut hasher, "proven", hits_by_overload.get(overload));
+    hash_hits(&mut hasher, "unproven", unproven_by_overload.get(overload));
+    hasher.field(
+        "unproven_total",
+        &(unproven_total_by_overload
+            .get(overload)
+            .copied()
+            .unwrap_or_default() as u64)
+            .to_be_bytes(),
+    );
+    hash_advisories(&mut hasher, &query.advisory_diagnostics);
+    let mut sources = query.refused_sources.iter().collect::<Vec<_>>();
+    sources.sort_by(|a, b| (&a.path, a.class, a.blob).cmp(&(&b.path, b.class, b.blob)));
+    for source in sources {
+        hasher.field("refused_path", source.path.as_bytes());
+        hasher.field("refused_class", &[source.class.identity_tag()]);
+        hasher.field(
+            "refused_blob",
+            source
+                .blob
+                .expect("content refusal carries its blob")
+                .as_bytes(),
+        );
+    }
+    StableDigest::from_array(hasher.finish())
+}
+
+fn hash_advisories(hasher: &mut CanonicalHasher, diagnostics: &[UsageAnalysisDiagnostic]) {
+    if !diagnostics.is_empty() {
+        let mut advisories = diagnostics.iter().collect::<Vec<_>>();
         advisories.sort_by_key(|d| (&d.fq_name, &d.strategy, &d.reason_kind, &d.reason));
         hasher.sequence("advisory_diagnostics", &advisories, |h, d| {
             hash_diagnostic(h, d)
         });
     }
-    StableDigest::from_array(hasher.finish())
 }
 
 fn hash_paths<'a>(
@@ -239,11 +339,21 @@ fn hash_diagnostic(hasher: &mut CanonicalHasher, diagnostic: &UsageAnalysisDiagn
         strategy,
         reason_kind,
         reason,
+        callsite_cap,
+        // Determined by `reason_kind`; hashing it would move the digest.
+        execution_cause: _,
     } = diagnostic;
     hasher.field("fq_name", fq_name.as_bytes());
     hasher.field("strategy", strategy.as_bytes());
     hasher.field("reason_kind", reason_kind.as_bytes());
     hasher.field("reason", reason.as_bytes());
+    if let Some(cap) = callsite_cap {
+        hasher.field(
+            "callsite_total",
+            &(cap.total_callsites as u64).to_be_bytes(),
+        );
+        hasher.field("callsite_limit", &(cap.limit as u64).to_be_bytes());
+    }
 }
 
 fn hash_hits(hasher: &mut CanonicalHasher, name: &str, hits: Option<&BTreeSet<UsageHit>>) {

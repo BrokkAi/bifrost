@@ -284,7 +284,7 @@ fn is_connection_expr(expr: &syn::Expr, locals: &std::collections::BTreeSet<Stri
 const SQL_IDENTIFIER: &str = r#"(?:\w+|"(?:[^"]|"")*"|`(?:[^`]|``)*`|'(?:[^']|'')*'|\[[^\]]+\])"#;
 const SQL_COMMENT: &str = r"(?:--[^\r\n]*|/\*(?s:.*?)\*/)";
 
-fn sql_identifier_name(identifier: &str) -> String {
+pub(super) fn sql_identifier_name(identifier: &str) -> String {
     let unquoted = match identifier.as_bytes()[0] {
         b'"' => identifier[1..identifier.len() - 1].replace("\"\"", "\""),
         b'`' => identifier[1..identifier.len() - 1].replace("``", "`"),
@@ -301,6 +301,86 @@ fn sql_identifier_tokens(sql: &str) -> impl Iterator<Item = &str> {
         .get_or_init(|| Regex::new(&format!("{SQL_COMMENT}|({SQL_IDENTIFIER}|;)")).unwrap())
         .captures_iter(sql)
         .filter_map(|token| token.get(1).map(|identifier| identifier.as_str()))
+}
+
+/// Whole CHECK expressions, tokenized with the same quoted-identifier and
+/// comment rules as the schema-mutation scan. Quoted strings keep parentheses
+/// and CHECK-looking text from becoming syntax.
+pub(super) fn sql_check_expressions(sql: &str) -> Vec<Vec<String>> {
+    static TOKENS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let tokens: Vec<_> = TOKENS
+        .get_or_init(|| {
+            Regex::new(&format!("{SQL_COMMENT}|({SQL_IDENTIFIER}|<=|>=|<>|!=|\\S)")).unwrap()
+        })
+        .captures_iter(sql)
+        .filter_map(|token| token.get(1).map(|value| value.as_str()))
+        .collect();
+    let mut checks = Vec::new();
+    let mut at = 0;
+    while at + 1 < tokens.len() {
+        if !tokens[at].eq_ignore_ascii_case("CHECK") || tokens[at + 1] != "(" {
+            at += 1;
+            continue;
+        }
+        let start = at + 2;
+        let mut depth = 1;
+        at = start;
+        while at < tokens.len() && depth > 0 {
+            match tokens[at] {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => {}
+            }
+            at += 1;
+        }
+        assert_eq!(depth, 0, "SQLite accepted an unbalanced CHECK: {sql}");
+        checks.push(
+            tokens[start..at - 1]
+                .iter()
+                .map(|token| (*token).to_owned())
+                .collect(),
+        );
+    }
+    checks
+}
+
+pub(super) fn sql_strip_outer_parentheses(mut tokens: &[String]) -> &[String] {
+    while tokens.first().is_some_and(|token| token == "(")
+        && tokens.last().is_some_and(|token| token == ")")
+    {
+        let mut depth = 0;
+        let closes_at_end = tokens.iter().enumerate().all(|(index, token)| {
+            match token.as_str() {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => {}
+            }
+            depth != 0 || index + 1 == tokens.len()
+        });
+        if !closes_at_end {
+            break;
+        }
+        tokens = &tokens[1..tokens.len() - 1];
+    }
+    tokens
+}
+
+pub(super) fn sql_split_top_level<'a>(
+    tokens: &'a [String],
+    operator: &str,
+) -> Option<(&'a [String], &'a [String])> {
+    let mut depth = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        match token.as_str() {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ if depth == 0 && token.eq_ignore_ascii_case(operator) => {
+                return Some((&tokens[..index], &tokens[index + 1..]));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 impl Literals {
@@ -575,13 +655,6 @@ impl<'ast> Visit<'ast> for Literals {
 
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
         let key = self.call_key(&path.path);
-        // The semantic IR codec obtains relation names from this enum and
-        // interpolates them into SQL. Count uses of the whole family as well
-        // as the individual variant. This is conservative: row accounting
-        // and candidate-table loops also use the family.
-        if matches!(key.as_str(), "Table::PartialFlows" | "Table::ALL") {
-            self.note_planner_reader("semantic_ir_partial_flows".to_owned());
-        }
         if !key.is_empty() {
             self.in_current_fn().calls.insert(key);
         }
@@ -929,10 +1002,35 @@ fn no_inventory_connection_is_handed_to_a_mutating_off_inventory_function() {
     // (guarded by `selected_workspace_revisions`), and the caller runs it on
     // the selection connection right before its own TEMP schema batch, which
     // is the fenced mutation of that same connection.
-    const REVIEWED_HANDOFFS: &[(&str, &str)] = &[(
-        "bifrost-store/src/analyzer/store/resolution_selection.rs",
-        "ensure_revisioned_workspace_views",
-    )];
+    // #16766: these selected source reads hold source_fact_read_lease, which
+    // fences an owned stage boundary or borrows the already-open transaction.
+    // Their shared helpers open a deferred transaction only on autocommit.
+    const REVIEWED_HANDOFFS: &[(&str, &str)] = &[
+        (
+            "bifrost-store/src/analyzer/store/resolution_selection.rs",
+            "ensure_revisioned_workspace_views",
+        ),
+        (
+            "bifrost-store/src/analyzer/store/resolution_selection.rs",
+            "read_rust_usage_facts",
+        ),
+        (
+            "bifrost-store/src/analyzer/store/resolution_operation.rs",
+            "with_source_read_snapshot",
+        ),
+        (
+            "bifrost-store/src/analyzer/store/resolution_operation.rs",
+            "read_rust_module_walk_facts_with_progress",
+        ),
+        (
+            "bifrost-store/src/analyzer/store/resolution_operation.rs",
+            "read_rust_usage_facts_with_session",
+        ),
+        (
+            "bifrost-store/src/analyzer/store/resolution_operation/rust_reads.rs",
+            "AnalyzerStore::rust_module_route_facts_on_connection",
+        ),
+    ];
     let mut offenders = Vec::new();
     for (caller, callee) in &census.handoffs {
         if REVIEWED_HANDOFFS

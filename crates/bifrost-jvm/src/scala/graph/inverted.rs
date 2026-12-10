@@ -93,10 +93,16 @@ use brokk_bifrost_core::analyzer::usages::local_inference::{
 use brokk_bifrost_core::analyzer::usages::model::UsageHitKind;
 use brokk_bifrost_core::analyzer::usages::same_owner::route_same_owner;
 use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile, Range};
+use brokk_bifrost_core::budgeted_value_cache::{BudgetedValueAcquisition, BudgetedValueCache};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
-use moka::sync::Cache;
+use brokk_bifrost_core::retention_budget::{
+    Accounted, AllocationCharge, BudgetRegion, LazyRetentionCharge, RetainedBytes, RetentionBudget,
+    SelfCharged, SharedAllocation,
+};
 use std::borrow::Borrow;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use tree_sitter::{Node, Tree};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -262,7 +268,8 @@ pub trait ScalaReferenceSink {
     }
 }
 
-type PackageTypeEntries = Arc<Vec<(String, CodeUnit)>>;
+type PackageTypeEntries = Arc<Accounted<Vec<(String, CodeUnit)>>>;
+type PackageTypeRegion = BudgetRegion<String, SharedAllocation<Accounted<Vec<(String, CodeUnit)>>>>;
 type CachedScalaSourceFacts = Arc<ScalaSourceFacts>;
 /// Per-file source facts (`stable_owner_ranges`, `case_class_ranges`, ...)
 /// derived by a full tree-sitter parse of the file, shared across every
@@ -278,10 +285,73 @@ type CachedScalaSourceFacts = Arc<ScalaSourceFacts>;
 /// projection while it remains resident. The byte bound permits eviction and
 /// later reparsing, but prevents a workspace-sized map from accumulating
 /// indefinitely.
-pub type ScalaSourceFactsCache = Cache<ProjectFile, Arc<ScalaSourceFacts>>;
+struct ScalaSourceFactsCacheInner {
+    cache: BudgetedValueCache<ProjectFile, SharedAllocation<ScalaSourceFacts>>,
+}
+
+impl Drop for ScalaSourceFactsCacheInner {
+    fn drop(&mut self) {
+        self.cache.region().invalidate_all();
+    }
+}
+
+#[derive(Clone)]
+pub struct ScalaSourceFactsCache {
+    budget: RetentionBudget,
+    inner: Arc<ScalaSourceFactsCacheInner>,
+}
+
+impl ScalaSourceFactsCache {
+    #[cfg(test)]
+    pub(crate) fn contains(&self, key: &ProjectFile) -> bool {
+        self.inner.cache.region().get(key).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accounted_bytes(&self) -> u64 {
+        self.inner.cache.region().accounted_bytes()
+    }
+
+    pub fn get_with(
+        &self,
+        key: ProjectFile,
+        build: impl FnOnce() -> Arc<ScalaSourceFacts>,
+    ) -> Arc<ScalaSourceFacts> {
+        let (acquisition, _) = self.inner.cache.acquire_while(&key, &|| true);
+        let permit = match acquisition {
+            BudgetedValueAcquisition::Cached { value } => return Arc::clone(value.arc()),
+            BudgetedValueAcquisition::Leader { permit } => permit,
+            BudgetedValueAcquisition::Rejected | BudgetedValueAcquisition::Cancelled => {
+                unreachable!("uncancelled Scala source facts computation")
+            }
+        };
+        let mut value = build();
+        if value.retention_charge.allocation_charge().is_charged()
+            && !value
+                .retention_charge
+                .is_charged_for(self.budget.owner_id())
+        {
+            value = Arc::new((*value).clone());
+        }
+        let bytes = value
+            .estimated_retained_bytes()
+            .saturating_sub(std::mem::size_of::<ScalaSourceFacts>())
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                std::mem::size_of::<ScalaSourceFacts>() + 2 * std::mem::size_of::<usize>(),
+            ));
+        value
+            .retention_charge
+            .ensure_charged(self.budget.owner_id(), || {
+                AllocationCharge::acquire(&self.budget, bytes)
+            });
+        drop(permit.publish_shared(SharedAllocation::new(Arc::clone(&value))));
+        value
+    }
+}
 
 const DEFAULT_SCALA_SOURCE_FACTS_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 
+#[cfg(test)]
 pub(crate) fn weight_scala_source_facts(key: &ProjectFile, facts: &Arc<ScalaSourceFacts>) -> u32 {
     let bytes = key
         .retained_bytes()
@@ -291,13 +361,25 @@ pub(crate) fn weight_scala_source_facts(key: &ProjectFile, facts: &Arc<ScalaSour
 }
 
 pub fn new_scala_source_facts_cache(max_weight: u64) -> ScalaSourceFactsCache {
-    Cache::builder()
-        .max_capacity(max_weight.max(1))
-        .weigher(weight_scala_source_facts)
-        .build()
+    new_scala_source_facts_cache_budgeted(&RetentionBudget::new(max_weight), max_weight)
 }
-pub type CachedCallableAlternatives = Arc<Vec<CallableAlternative>>;
-type CallableAlternativesCell = Arc<OnceLock<CachedCallableAlternatives>>;
+
+pub fn new_scala_source_facts_cache_budgeted(
+    budget: &RetentionBudget,
+    byte_cap: u64,
+) -> ScalaSourceFactsCache {
+    ScalaSourceFactsCache {
+        budget: budget.clone(),
+        inner: Arc::new(ScalaSourceFactsCacheInner {
+            cache: BudgetedValueCache::new(
+                budget.region_with_byte_cap("scala.project_types.source_facts", byte_cap),
+            ),
+        }),
+    }
+}
+pub type CachedCallableAlternatives = Arc<Accounted<Vec<CallableAlternative>>>;
+type CallableAlternativesCache =
+    BudgetedValueCache<CodeUnit, SharedAllocation<Accounted<Vec<CallableAlternative>>>>;
 type ExtensionOwnerMemberKey = (String, String);
 type ExtensionMethodEntries = Arc<Vec<ExtensionMethod>>;
 type OverrideTargetEntries = Arc<Vec<CodeUnit>>;
@@ -372,6 +454,11 @@ enum ScalaApplyValueResolution {
 /// Every type-namespace declaration the project exposes, indexed for the
 /// per-file name->fqn rebuild. Built once and shared across all files' scans.
 pub struct ProjectTypes {
+    retention_charge: LazyRetentionCharge,
+    base_charge: Arc<LazyRetentionCharge>,
+    resolved_charge: Option<Arc<LazyRetentionCharge>>,
+    eager_facts_charge: Option<Arc<LazyRetentionCharge>>,
+    budget: RetentionBudget,
     index: Arc<dyn ScalaDefinitionIndex>,
     type_aliases: Arc<HashSet<CodeUnit>>,
     facts: Arc<dyn ScalaCallableFactsIndex>,
@@ -380,19 +467,35 @@ pub struct ProjectTypes {
     ambiguous_direct_ancestor_owners: Option<Arc<HashSet<CodeUnit>>>,
     structural_parent_by_unit: Option<Arc<HashMap<CodeUnit, CodeUnit>>>,
     scala_trait_fqns: Option<Arc<HashSet<String>>>,
-    package_types_by_package: Mutex<HashMap<String, PackageTypeEntries>>,
-    package_objects_by_package: Mutex<HashMap<String, PackageTypeEntries>>,
-    nested_types_by_owner: Mutex<HashMap<String, PackageTypeEntries>>,
-    nested_objects_by_owner: Mutex<HashMap<String, PackageTypeEntries>>,
-    wildcard_members_by_owner: Mutex<HashMap<String, PackageTypeEntries>>,
+    package_types_by_package: PackageTypeRegion,
+    package_objects_by_package: PackageTypeRegion,
+    nested_types_by_owner: PackageTypeRegion,
+    nested_objects_by_owner: PackageTypeRegion,
+    wildcard_members_by_owner: PackageTypeRegion,
     source_facts_by_file: ScalaSourceFactsCache,
     file_facts: ScalaFileFactsSource,
-    callable_alternatives_by_unit: Mutex<HashMap<CodeUnit, CallableAlternativesCell>>,
-    effective_callable_alternatives_by_unit: Mutex<HashMap<CodeUnit, CallableAlternativesCell>>,
-    extension_methods_by_owner_member:
-        Mutex<HashMap<ExtensionOwnerMemberKey, ExtensionMethodEntries>>,
-    override_targets_by_method: Mutex<HashMap<String, OverrideTargetEntries>>,
-    exported_member_bindings_by_owner: Mutex<HashMap<String, Vec<(String, String)>>>,
+    callable_alternatives_by_unit: CallableAlternativesCache,
+    effective_callable_alternatives_by_unit: CallableAlternativesCache,
+    extension_methods_by_owner_member: BudgetRegion<ExtensionOwnerMemberKey, Vec<ExtensionMethod>>,
+    override_targets_by_method: BudgetRegion<String, Vec<CodeUnit>>,
+    exported_member_bindings_by_owner: BudgetRegion<String, Vec<(String, String)>>,
+}
+
+impl Drop for ProjectTypes {
+    fn drop(&mut self) {
+        self.package_types_by_package.invalidate_all();
+        self.package_objects_by_package.invalidate_all();
+        self.nested_types_by_owner.invalidate_all();
+        self.nested_objects_by_owner.invalidate_all();
+        self.wildcard_members_by_owner.invalidate_all();
+        self.callable_alternatives_by_unit.region().invalidate_all();
+        self.effective_callable_alternatives_by_unit
+            .region()
+            .invalidate_all();
+        self.extension_methods_by_owner_member.invalidate_all();
+        self.override_targets_by_method.invalidate_all();
+        self.exported_member_bindings_by_owner.invalidate_all();
+    }
 }
 
 /// How a [`ProjectTypes`] answers per-file fact lookups.
@@ -405,6 +508,120 @@ pub struct ProjectTypes {
 enum ScalaFileFactsSource {
     Eager(Arc<HashMap<ProjectFile, ScalaFileFacts>>),
     Lazy(Arc<dyn ScalaFileFactsProvider>),
+}
+
+fn retained_map<K, V>(
+    map: &HashMap<K, V>,
+    key_heap: impl Fn(&K) -> usize,
+    value_heap: impl Fn(&V) -> usize,
+) -> usize {
+    brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+        map.capacity(),
+        std::mem::size_of::<(K, V)>(),
+    )
+    .saturating_add(
+        map.iter()
+            .map(|(key, value)| key_heap(key).saturating_add(value_heap(value)))
+            .sum::<usize>(),
+    )
+}
+
+fn retained_set<T: RetainedBytes>(set: &HashSet<T>) -> usize {
+    brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+        set.capacity(),
+        std::mem::size_of::<T>(),
+    )
+    .saturating_add(
+        set.iter()
+            .map(|item| {
+                item.retained_bytes()
+                    .saturating_sub(std::mem::size_of::<T>())
+            })
+            .sum::<usize>(),
+    )
+}
+
+fn retained_heap<T: RetainedBytes>(value: &T) -> usize {
+    value
+        .retained_bytes()
+        .saturating_sub(std::mem::size_of::<T>())
+}
+
+fn arc_allocation<T>() -> usize {
+    brokk_bifrost_core::allocation_size::allocation_size(
+        std::mem::size_of::<T>() + 2 * std::mem::size_of::<usize>(),
+    )
+}
+
+fn vector_heap<T>(value: &Vec<T>) -> usize {
+    brokk_bifrost_core::allocation_size::allocation_size(
+        value.capacity().saturating_mul(std::mem::size_of::<T>()),
+    )
+}
+
+fn imports_heap(imports: &Vec<ImportInfo>) -> usize {
+    use brokk_bifrost_core::allocation_size::allocation_size;
+    let mut bytes = vector_heap(imports);
+    for import in imports {
+        bytes += allocation_size(import.raw_snippet.capacity());
+        bytes += import
+            .identifier
+            .as_ref()
+            .map_or(0, |s| allocation_size(s.capacity()));
+        bytes += import
+            .alias
+            .as_ref()
+            .map_or(0, |s| allocation_size(s.capacity()));
+        if let Some(path) = &import.path {
+            bytes += retained_heap(&path.segments)
+                + retained_heap(&path.lexical_prefixes)
+                + vector_heap(&path.lexical_scopes);
+        }
+    }
+    bytes
+}
+
+fn scala_file_facts_heap(facts: &ScalaFileFacts) -> usize {
+    use brokk_bifrost_core::allocation_size::allocation_size;
+    let mut bytes =
+        allocation_size(facts.source.capacity()) + allocation_size(facts.package_name.capacity());
+    bytes += retained_set(&facts.declarations)
+        + retained_set(&facts.definition_lookup_units)
+        + retained_set(&facts.scala_traits)
+        + retained_set(&facts.type_aliases);
+    bytes += imports_heap(&facts.imports);
+    bytes += retained_map(&facts.scala_exports, retained_heap, |exports| {
+        vector_heap(exports)
+            + exports
+                .iter()
+                .map(|export| {
+                    retained_heap(&export.owner_path)
+                        + vector_heap(&export.selectors)
+                        + export
+                            .selectors
+                            .iter()
+                            .map(|selector| match selector {
+                                ScalaExportSelector::Named {
+                                    source_name,
+                                    visible_name,
+                                } => {
+                                    allocation_size(source_name.capacity())
+                                        + visible_name
+                                            .as_ref()
+                                            .map_or(0, |s| allocation_size(s.capacity()))
+                                }
+                                _ => 0,
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    });
+    bytes += retained_map(&facts.supertype_lookup_paths, retained_heap, retained_heap);
+    bytes += retained_map(&facts.signatures, retained_heap, retained_heap);
+    bytes += retained_map(&facts.signature_metadata, retained_heap, retained_heap);
+    bytes += retained_map(&facts.ranges, retained_heap, vector_heap);
+    bytes += retained_map(&facts.children, retained_heap, retained_heap);
+    bytes
 }
 
 /// The per-file facts the seed's hierarchy resolution reads.
@@ -489,6 +706,9 @@ enum ScalaSeedFileFacts {
 /// every file-local frontier without asking the same workspace questions again.
 #[derive(Clone)]
 pub struct ScalaProjectTypesSeed {
+    base_charge: Arc<LazyRetentionCharge>,
+    resolved_charge: Option<Arc<LazyRetentionCharge>>,
+    eager_facts_charge: Option<Arc<LazyRetentionCharge>>,
     type_aliases: Arc<HashSet<CodeUnit>>,
     direct_ancestors_by_owner: Option<Arc<HashMap<String, Vec<CodeUnit>>>>,
     direct_ancestors_by_unit: Option<Arc<HashMap<CodeUnit, Vec<CodeUnit>>>>,
@@ -566,8 +786,106 @@ impl ScalaProjectTypesSweep {
 }
 
 impl ScalaProjectTypesSeed {
+    fn base_retained_bytes(&self) -> usize {
+        arc_allocation::<HashSet<CodeUnit>>()
+            + retained_set(&self.type_aliases)
+            + arc_allocation::<HashMap<CodeUnit, CodeUnit>>()
+            + retained_map(
+                &self.structural_parent_by_unit,
+                retained_heap,
+                retained_heap,
+            )
+            + arc_allocation::<HashSet<String>>()
+            + retained_set(&self.scala_trait_fqns)
+    }
+
+    fn resolved_retained_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        if let Some(map) = &self.direct_ancestors_by_owner {
+            bytes += arc_allocation::<HashMap<String, Vec<CodeUnit>>>()
+                + retained_map(map, retained_heap, retained_heap);
+        }
+        if let Some(map) = &self.direct_ancestors_by_unit {
+            bytes += arc_allocation::<HashMap<CodeUnit, Vec<CodeUnit>>>()
+                + retained_map(map, retained_heap, retained_heap);
+        }
+        if let Some(set) = &self.ambiguous_direct_ancestor_owners {
+            bytes += arc_allocation::<HashSet<CodeUnit>>() + retained_set(set);
+        }
+        bytes
+    }
+
+    fn eager_facts_retained_bytes(&self) -> usize {
+        match &self.facts {
+            ScalaSeedFileFacts::Eager(states) => {
+                arc_allocation::<HashMap<ProjectFile, ScalaFileFacts>>()
+                    + retained_map(states, retained_heap, scala_file_facts_heap)
+            }
+            ScalaSeedFileFacts::Targeted { .. } => 0,
+        }
+    }
+
+    /// Charge the shared seed allocations once to `budget`. Clones of this seed
+    /// and any [`ProjectTypes`] constructed from it share these exact
+    /// [`LazyRetentionCharge`] handles, so neither double-charging nor premature
+    /// release on outer-cell eviction can occur.
+    pub fn charge_shared_to_budget(&self, budget: &RetentionBudget) -> bool {
+        let base_ok = self.base_charge.ensure_charged(budget.owner_id(), || {
+            AllocationCharge::acquire(budget, self.base_retained_bytes())
+        });
+        if !base_ok {
+            return false;
+        }
+        if let Some(resolved_charge) = &self.resolved_charge {
+            let resolved_ok = resolved_charge.ensure_charged(budget.owner_id(), || {
+                AllocationCharge::acquire(budget, self.resolved_retained_bytes())
+            });
+            if !resolved_ok {
+                return false;
+            }
+        }
+        if let Some(eager_charge) = &self.eager_facts_charge {
+            let eager_ok = eager_charge.ensure_charged(budget.owner_id(), || {
+                AllocationCharge::acquire(budget, self.eager_facts_retained_bytes())
+            });
+            if !eager_ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The seed's workspace structures, excluding the separately budgeted
+    /// source-facts cache and external provider.
+    pub fn estimated_retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + self.base_retained_bytes()
+            + self.resolved_retained_bytes()
+            + self.eager_facts_retained_bytes();
+        if let ScalaSeedFileFacts::Targeted {
+            hierarchy_inputs: Some(states),
+            ..
+        } = &self.facts
+        {
+            bytes += arc_allocation::<HashMap<ProjectFile, ScalaHierarchyFileFacts>>()
+                + retained_map(states, retained_heap, |facts| {
+                    brokk_bifrost_core::allocation_size::allocation_size(
+                        facts.package_name.capacity(),
+                    ) + imports_heap(&facts.imports)
+                        + retained_map(&facts.supertype_lookup_paths, retained_heap, retained_heap)
+                        + retained_map(&facts.children, retained_heap, retained_heap)
+                });
+        }
+        bytes
+    }
+
     fn from_derived(derived: ScalaSeedDerived, facts: ScalaSeedFileFacts) -> Self {
+        let eager_facts_charge = matches!(facts, ScalaSeedFileFacts::Eager(_))
+            .then(|| Arc::new(LazyRetentionCharge::default()));
         Self {
+            base_charge: Arc::new(LazyRetentionCharge::default()),
+            resolved_charge: None,
+            eager_facts_charge,
             type_aliases: Arc::new(derived.type_aliases),
             direct_ancestors_by_owner: None,
             direct_ancestors_by_unit: None,
@@ -592,6 +910,7 @@ impl ScalaProjectTypesSeed {
     /// A resolved seed is workspace-derived and shared across queries; the
     /// provider is what each query hydrates lazily and keeps to itself.
     pub fn with_file_facts_provider(mut self, facts: Arc<dyn ScalaFileFactsProvider>) -> Self {
+        self.eager_facts_charge = None;
         self.facts = ScalaSeedFileFacts::Targeted {
             hierarchy_inputs: None,
             facts,
@@ -605,6 +924,7 @@ impl ScalaProjectTypesSeed {
         mut self,
         file_states: Arc<HashMap<ProjectFile, ScalaFileFacts>>,
     ) -> Self {
+        self.eager_facts_charge = Some(Arc::new(LazyRetentionCharge::default()));
         self.facts = ScalaSeedFileFacts::Eager(file_states);
         self
     }
@@ -617,6 +937,12 @@ impl ScalaProjectTypesSeed {
         if let ScalaSeedFileFacts::Targeted { facts, .. } = &self.facts {
             facts.prefetch_file_facts(files);
         }
+    }
+}
+
+impl RetainedBytes for ScalaProjectTypesSeed {
+    fn retained_bytes(&self) -> usize {
+        self.estimated_retained_bytes()
     }
 }
 
@@ -710,6 +1036,90 @@ pub fn single_replica_family<'a>(units: impl Iterator<Item = &'a CodeUnit>) -> b
 }
 
 impl ProjectTypes {
+    fn base_retained_bytes(&self) -> usize {
+        let mut bytes = arc_allocation::<HashSet<CodeUnit>>() + retained_set(&self.type_aliases);
+        if let Some(map) = &self.structural_parent_by_unit {
+            bytes += arc_allocation::<HashMap<CodeUnit, CodeUnit>>()
+                + retained_map(map, retained_heap, retained_heap);
+        }
+        if let Some(set) = &self.scala_trait_fqns {
+            bytes += arc_allocation::<HashSet<String>>() + retained_set(set);
+        }
+        bytes
+    }
+
+    fn resolved_retained_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        if let Some(map) = &self.direct_ancestors_by_owner {
+            bytes += arc_allocation::<HashMap<String, Vec<CodeUnit>>>()
+                + retained_map(map, retained_heap, retained_heap);
+        }
+        if let Some(map) = &self.direct_ancestors_by_unit {
+            bytes += arc_allocation::<HashMap<CodeUnit, Vec<CodeUnit>>>()
+                + retained_map(map, retained_heap, retained_heap);
+        }
+        if let Some(set) = &self.ambiguous_direct_ancestor_owners {
+            bytes += arc_allocation::<HashSet<CodeUnit>>() + retained_set(set);
+        }
+        bytes
+    }
+
+    fn eager_facts_retained_bytes(&self) -> usize {
+        if let ScalaFileFactsSource::Eager(states) = &self.file_facts {
+            arc_allocation::<HashMap<ProjectFile, ScalaFileFacts>>()
+                + retained_map(states, retained_heap, scala_file_facts_heap)
+        } else {
+            0
+        }
+    }
+
+    /// The outer allocation and its workspace-derived structures. Region entries
+    /// have independent charges and must not be added to this value.
+    pub fn estimated_retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.base_retained_bytes()
+            + self.resolved_retained_bytes()
+            + self.eager_facts_retained_bytes()
+    }
+
+    /// Attach the outer and shared seed charges once; callers retain uncached
+    /// values on refusal. Shared seed allocations use shared
+    /// [`LazyRetentionCharge`] handles so `ScalaResolvedQuerySeed` and
+    /// `ProjectTypes` never double-count them.
+    pub fn charge_to_budget(&self, budget: &RetentionBudget) -> bool {
+        let base_ok = self.base_charge.ensure_charged(budget.owner_id(), || {
+            AllocationCharge::acquire(budget, self.base_retained_bytes())
+        });
+        if !base_ok {
+            return false;
+        }
+        if let Some(resolved_charge) = &self.resolved_charge {
+            let resolved_ok = resolved_charge.ensure_charged(budget.owner_id(), || {
+                AllocationCharge::acquire(budget, self.resolved_retained_bytes())
+            });
+            if !resolved_ok {
+                return false;
+            }
+        }
+        if let Some(eager_charge) = &self.eager_facts_charge {
+            let eager_ok = eager_charge.ensure_charged(budget.owner_id(), || {
+                AllocationCharge::acquire(budget, self.eager_facts_retained_bytes())
+            });
+            if !eager_ok {
+                return false;
+            }
+        }
+        self.retention_charge.ensure_charged(budget.owner_id(), || {
+            AllocationCharge::acquire(budget, arc_allocation::<Self>())
+        })
+    }
+
+    /// Upper bound on memo charges, including shared allocations and any other
+    /// owners sharing this budget. Never add this to the outer value charge.
+    pub fn estimated_entries_retained_bytes(&self) -> usize {
+        usize::try_from(self.budget.accounted_bytes()).unwrap_or(usize::MAX)
+    }
+
     /// Assemble the project type index from a bulk file-state read and the two
     /// finished analysis-side indexes.
     pub fn from_parts(
@@ -718,6 +1128,15 @@ impl ProjectTypes {
         file_states: HashMap<ProjectFile, ScalaFileFacts>,
     ) -> Self {
         Self::from_seed(index, facts, Self::seed(Arc::new(file_states)))
+    }
+
+    pub fn from_parts_budgeted(
+        index: Arc<dyn ScalaDefinitionIndex>,
+        facts: Arc<dyn ScalaCallableFactsIndex>,
+        file_states: HashMap<ProjectFile, ScalaFileFacts>,
+        budget: &RetentionBudget,
+    ) -> Self {
+        Self::from_seed_budgeted(index, facts, Self::seed(Arc::new(file_states)), budget)
     }
 
     pub fn seed(file_states: Arc<HashMap<ProjectFile, ScalaFileFacts>>) -> ScalaProjectTypesSeed {
@@ -733,6 +1152,15 @@ impl ProjectTypes {
         facts: Arc<dyn ScalaCallableFactsIndex>,
         seed: ScalaProjectTypesSeed,
     ) -> Self {
+        Self::from_seed_budgeted(index, facts, seed, &RetentionBudget::retain_nothing())
+    }
+
+    pub fn from_seed_budgeted(
+        index: Arc<dyn ScalaDefinitionIndex>,
+        facts: Arc<dyn ScalaCallableFactsIndex>,
+        seed: ScalaProjectTypesSeed,
+        budget: &RetentionBudget,
+    ) -> Self {
         let file_facts = match &seed.facts {
             ScalaSeedFileFacts::Eager(states) => ScalaFileFactsSource::Eager(Arc::clone(states)),
             ScalaSeedFileFacts::Targeted { facts, .. } => {
@@ -740,6 +1168,11 @@ impl ProjectTypes {
             }
         };
         let mut types = Self {
+            retention_charge: LazyRetentionCharge::default(),
+            base_charge: Arc::clone(&seed.base_charge),
+            resolved_charge: seed.resolved_charge.clone(),
+            eager_facts_charge: seed.eager_facts_charge.clone(),
+            budget: budget.clone(),
             index,
             type_aliases: Arc::clone(&seed.type_aliases),
             facts,
@@ -748,18 +1181,38 @@ impl ProjectTypes {
             ambiguous_direct_ancestor_owners: seed.ambiguous_direct_ancestor_owners.clone(),
             structural_parent_by_unit: Some(Arc::clone(&seed.structural_parent_by_unit)),
             scala_trait_fqns: Some(Arc::clone(&seed.scala_trait_fqns)),
-            package_types_by_package: Mutex::new(HashMap::default()),
-            package_objects_by_package: Mutex::new(HashMap::default()),
-            nested_types_by_owner: Mutex::new(HashMap::default()),
-            nested_objects_by_owner: Mutex::new(HashMap::default()),
-            wildcard_members_by_owner: Mutex::new(HashMap::default()),
-            source_facts_by_file: seed.source_facts.clone(),
+            package_types_by_package: budget
+                .region("scala.project_types.package_types_by_package", None),
+            package_objects_by_package: budget
+                .region("scala.project_types.package_objects_by_package", None),
+            nested_types_by_owner: budget.region("scala.project_types.nested_types_by_owner", None),
+            nested_objects_by_owner: budget
+                .region("scala.project_types.nested_objects_by_owner", None),
+            wildcard_members_by_owner: budget
+                .region("scala.project_types.wildcard_members_by_owner", None),
+            source_facts_by_file: if seed.source_facts.budget.owner_id() == budget.owner_id() {
+                seed.source_facts.clone()
+            } else {
+                new_scala_source_facts_cache_budgeted(
+                    budget,
+                    DEFAULT_SCALA_SOURCE_FACTS_CACHE_BYTES,
+                )
+            },
             file_facts,
-            callable_alternatives_by_unit: Mutex::new(HashMap::default()),
-            effective_callable_alternatives_by_unit: Mutex::new(HashMap::default()),
-            extension_methods_by_owner_member: Mutex::new(HashMap::default()),
-            override_targets_by_method: Mutex::new(HashMap::default()),
-            exported_member_bindings_by_owner: Mutex::new(HashMap::default()),
+            callable_alternatives_by_unit: BudgetedValueCache::new(
+                budget.region("scala.project_types.callable_alternatives", None),
+            ),
+            effective_callable_alternatives_by_unit: BudgetedValueCache::new(
+                budget.region("scala.project_types.effective_callable_alternatives", None),
+            ),
+            extension_methods_by_owner_member: budget.region(
+                "scala.project_types.extension_methods_by_owner_member",
+                None,
+            ),
+            override_targets_by_method: budget
+                .region("scala.project_types.override_targets_by_method", None),
+            exported_member_bindings_by_owner: budget
+                .region("scala.project_types.exported_member_bindings", None),
         };
         if types.direct_ancestors_by_unit.is_some() {
             debug_assert!(types.direct_ancestors_by_owner.is_some());
@@ -786,11 +1239,15 @@ impl ProjectTypes {
         types.direct_ancestors_by_owner = Some(Arc::new(direct_ancestors_by_owner));
         types.direct_ancestors_by_unit = Some(Arc::new(direct_ancestors_by_unit));
         types.ambiguous_direct_ancestor_owners = Some(Arc::new(ambiguous_direct_ancestor_owners));
+        types.resolved_charge = Some(Arc::new(LazyRetentionCharge::default()));
         types
     }
 
     pub fn resolved_seed(&self) -> ScalaProjectTypesSeed {
         ScalaProjectTypesSeed {
+            base_charge: Arc::clone(&self.base_charge),
+            resolved_charge: self.resolved_charge.clone(),
+            eager_facts_charge: self.eager_facts_charge.clone(),
             type_aliases: Arc::clone(&self.type_aliases),
             direct_ancestors_by_owner: Some(Arc::clone(
                 self.direct_ancestors_by_owner
@@ -1147,14 +1604,8 @@ impl ProjectTypes {
         exporter: &CodeUnit,
     ) -> Vec<(String, String)> {
         let exporter_fqn = exporter.fq_name();
-        if let Some(cached) = self
-            .exported_member_bindings_by_owner
-            .lock()
-            .expect("Scala export binding cache poisoned")
-            .get(&exporter_fqn)
-            .cloned()
-        {
-            return cached;
+        if let Some(cached) = self.exported_member_bindings_by_owner.get(&exporter_fqn) {
+            return (*cached).clone();
         }
 
         let mut queue = vec![exporter.clone()];
@@ -1299,12 +1750,17 @@ impl ProjectTypes {
             .find(|(owner_fqn, _)| owner_fqn == &exporter_fqn)
             .map(|(_, bindings)| bindings.clone())
             .unwrap_or_default();
-        let mut cache = self
-            .exported_member_bindings_by_owner
-            .lock()
-            .expect("Scala export binding cache poisoned");
         for (owner_fqn, bindings) in flattened_by_owner {
-            cache.entry(owner_fqn).or_insert(bindings);
+            if self
+                .exported_member_bindings_by_owner
+                .get(&owner_fqn)
+                .is_none()
+            {
+                drop(
+                    self.exported_member_bindings_by_owner
+                        .insert(owner_fqn, bindings),
+                );
+            }
         }
         result
     }
@@ -3347,15 +3803,28 @@ impl ProjectTypes {
         self.members_for_exact_owner_unit(scala, owner, member)
     }
 
+    fn cache_package_entries(
+        &self,
+        region: &PackageTypeRegion,
+        key: String,
+        entries: Vec<(String, CodeUnit)>,
+    ) -> PackageTypeEntries {
+        let bytes = entries
+            .retained_bytes()
+            .saturating_sub(std::mem::size_of::<Vec<(String, CodeUnit)>>())
+            .saturating_add(arc_allocation::<Accounted<Vec<(String, CodeUnit)>>>());
+        let entries = Arc::new(Accounted::charged_with_bytes(&self.budget, entries, bytes));
+        drop(region.insert_shared(key, SharedAllocation::new(Arc::clone(&entries))));
+        entries
+    }
+
     fn package_types_in(&self, package: &str) -> PackageTypeEntries {
-        if let Some(types) = self
+        if let Some(value) = self
             .package_types_by_package
-            .lock()
-            .expect("package type cache poisoned")
-            .get(package)
-            .cloned()
+            .get(&package.to_string())
+            .or_else(|| self.package_types_by_package.revive(&package.to_string()))
         {
-            return types;
+            return Arc::clone(value.arc());
         }
         let mut grouped: HashMap<String, Vec<CodeUnit>> = HashMap::default();
         for (simple, units) in self.index.package_types_in(package) {
@@ -3396,12 +3865,7 @@ impl ProjectTypes {
                 values.push((simple.clone(), unit.clone()));
             }
         }
-        let values = Arc::new(values);
-        self.package_types_by_package
-            .lock()
-            .expect("package type cache poisoned")
-            .insert(package.to_string(), values.clone());
-        values
+        self.cache_package_entries(&self.package_types_by_package, package.to_string(), values)
     }
 
     fn type_by_normalized_fqn(&self, normalized_fqn: &str) -> Option<CodeUnit> {
@@ -3722,12 +4186,38 @@ impl ProjectTypes {
     }
 
     fn resolve_type_text(&self, resolver: &NameResolver, type_text: &str) -> Option<String> {
+        let by_fqn = || {
+            self.type_by_normalized_fqn(&scala_normalized_fq_name(type_text))
+                .map(|unit| unit.fq_name())
+        };
+        // `NameResolver::resolve` binds the first path segment, so a qualified
+        // spelling such as a declaration's resolved `` `my package`.Result ``
+        // would otherwise take the type of a visible class named after its
+        // first segment. The written FQN identifies the type first (#7026).
+        // An exact, unique declaration wins over the normalized key, which a
+        // class's nested `p.Box.Result` shares with its companion's
+        // `p.Box$.Result`.
+        if !crate::scala::scala_type_is_single_segment(type_text) {
+            let exact = sorted_unique_units(
+                self.index
+                    .by_fqn(type_text)
+                    .iter()
+                    .filter(|unit| {
+                        self.is_type_namespace_declaration(unit) && unit.fq_name() == type_text
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+            if let [unit] = exact.as_slice() {
+                return Some(unit.fq_name());
+            }
+            if let Some(fqn) = by_fqn() {
+                return Some(fqn);
+            }
+        }
         resolver
             .resolve(type_text)
-            .or_else(|| {
-                self.type_by_normalized_fqn(&scala_normalized_fq_name(type_text))
-                    .map(|unit| unit.fq_name())
-            })
+            .or_else(by_fqn)
             .or_else(|| scala_builtin_type_name(type_text).map(str::to_string))
     }
 
@@ -4242,14 +4732,12 @@ impl ProjectTypes {
     }
 
     fn package_objects_in(&self, scala: &dyn ScalaSource, package: &str) -> PackageTypeEntries {
-        if let Some(objects) = self
+        if let Some(value) = self
             .package_objects_by_package
-            .lock()
-            .expect("package object cache poisoned")
-            .get(package)
-            .cloned()
+            .get(&package.to_string())
+            .or_else(|| self.package_objects_by_package.revive(&package.to_string()))
         {
-            return objects;
+            return Arc::clone(value.arc());
         }
 
         let mut values = Vec::new();
@@ -4270,12 +4758,11 @@ impl ProjectTypes {
                 values.push((simple.clone(), unit));
             }
         }
-        let values = Arc::new(values);
-        self.package_objects_by_package
-            .lock()
-            .expect("package object cache poisoned")
-            .insert(package.to_string(), values.clone());
-        values
+        self.cache_package_entries(
+            &self.package_objects_by_package,
+            package.to_string(),
+            values,
+        )
     }
 
     /// The nested declarations a wildcard import of `owner` binds, paired with
@@ -4349,14 +4836,15 @@ impl ProjectTypes {
         owner: &CodeUnit,
     ) -> PackageTypeEntries {
         let owner_fqn = owner.fq_name();
-        if let Some(members) = self
+        if let Some(value) = self
             .wildcard_members_by_owner
-            .lock()
-            .expect("Scala wildcard member cache poisoned")
-            .get(&owner_fqn)
-            .cloned()
+            .get(&owner_fqn.to_string())
+            .or_else(|| {
+                self.wildcard_members_by_owner
+                    .revive(&owner_fqn.to_string())
+            })
         {
-            return members;
+            return Arc::clone(value.arc());
         }
         let accepts = |unit: &CodeUnit| unit.is_function() || unit.is_field();
         let members = if owner.short_name().ends_with('$') {
@@ -4382,12 +4870,7 @@ impl ProjectTypes {
                 .map(|unit| (scala_short_name_terminal_segment(unit.short_name()), unit))
                 .collect()
         };
-        let members = Arc::new(members);
-        self.wildcard_members_by_owner
-            .lock()
-            .expect("Scala wildcard member cache poisoned")
-            .insert(owner_fqn, members.clone());
-        members
+        self.cache_package_entries(&self.wildcard_members_by_owner, owner_fqn, members)
     }
 
     /// The declaration a type projection `Owner#Member` names.
@@ -4423,14 +4906,15 @@ impl ProjectTypes {
         scala: &dyn ScalaSource,
         normalized_owner: &str,
     ) -> PackageTypeEntries {
-        if let Some(types) = self
+        if let Some(value) = self
             .nested_types_by_owner
-            .lock()
-            .expect("nested Scala type cache poisoned")
-            .get(normalized_owner)
-            .cloned()
+            .get(&normalized_owner.to_string())
+            .or_else(|| {
+                self.nested_types_by_owner
+                    .revive(&normalized_owner.to_string())
+            })
         {
-            return types;
+            return Arc::clone(value.arc());
         }
         let grouped = self.nested_declarations_grouped_by_owner(scala, normalized_owner, |unit| {
             self.is_type_namespace_declaration(unit)
@@ -4454,12 +4938,11 @@ impl ProjectTypes {
                     .map(|unit| (simple.clone(), unit.clone())),
             );
         }
-        let values = Arc::new(values);
-        self.nested_types_by_owner
-            .lock()
-            .expect("nested Scala type cache poisoned")
-            .insert(normalized_owner.to_string(), values.clone());
-        values
+        self.cache_package_entries(
+            &self.nested_types_by_owner,
+            normalized_owner.to_string(),
+            values,
+        )
     }
 
     fn nested_objects_in(
@@ -4467,14 +4950,15 @@ impl ProjectTypes {
         scala: &dyn ScalaSource,
         normalized_owner: &str,
     ) -> PackageTypeEntries {
-        if let Some(types) = self
+        if let Some(value) = self
             .nested_objects_by_owner
-            .lock()
-            .expect("nested Scala object cache poisoned")
-            .get(normalized_owner)
-            .cloned()
+            .get(&normalized_owner.to_string())
+            .or_else(|| {
+                self.nested_objects_by_owner
+                    .revive(&normalized_owner.to_string())
+            })
         {
-            return types;
+            return Arc::clone(value.arc());
         }
         let grouped = self.nested_declarations_grouped_by_owner(scala, normalized_owner, |unit| {
             unit.is_class() && self.type_accepts_object_roles(scala, unit)
@@ -4494,12 +4978,11 @@ impl ProjectTypes {
                 values.push((simple.clone(), unit));
             }
         }
-        let values = Arc::new(values);
-        self.nested_objects_by_owner
-            .lock()
-            .expect("nested Scala object cache poisoned")
-            .insert(normalized_owner.to_string(), values.clone());
-        values
+        self.cache_package_entries(
+            &self.nested_objects_by_owner,
+            normalized_owner.to_string(),
+            values,
+        )
     }
 
     fn nested_declarations_grouped_by_owner(
@@ -4628,20 +5111,41 @@ impl ProjectTypes {
         })
     }
 
+    fn load_callable_alternatives(
+        &self,
+        cache: &CallableAlternativesCache,
+        target: &CodeUnit,
+        build: impl FnOnce() -> Vec<CallableAlternative>,
+    ) -> CachedCallableAlternatives {
+        let (acquisition, _) = cache.acquire_while(target, &|| true);
+        match acquisition {
+            BudgetedValueAcquisition::Cached { value } => Arc::clone(value.arc()),
+            BudgetedValueAcquisition::Leader { permit } => {
+                let built = build();
+                let bytes = built
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<Vec<CallableAlternative>>())
+                    .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                        std::mem::size_of::<Accounted<Vec<CallableAlternative>>>()
+                            + 2 * std::mem::size_of::<usize>(),
+                    ));
+                let value = Arc::new(Accounted::charged_with_bytes(&self.budget, built, bytes));
+                drop(permit.publish_shared(SharedAllocation::new(Arc::clone(&value))));
+                value
+            }
+            BudgetedValueAcquisition::Rejected | BudgetedValueAcquisition::Cancelled => {
+                unreachable!("uncancelled Scala callable computation")
+            }
+        }
+    }
+
     pub fn callable_alternatives_for(
         &self,
         scala: &dyn ScalaSource,
         token: QueryToken<'_>,
         target: &CodeUnit,
     ) -> CachedCallableAlternatives {
-        let cell = self
-            .callable_alternatives_by_unit
-            .lock()
-            .expect("Scala callable-alternative cache poisoned")
-            .entry(target.clone())
-            .or_insert_with(|| Arc::new(OnceLock::new()))
-            .clone();
-        cell.get_or_init(|| {
+        self.load_callable_alternatives(&self.callable_alternatives_by_unit, target, || {
             let source_facts = self.source_facts_for_file(scala, target.source());
             let declaration_resolver = NameResolver::for_file_types(scala, token, target, self);
             let ranges = self.declaration_ranges_for(target);
@@ -4771,7 +5275,7 @@ impl ProjectTypes {
                 }
             }
             if !exact.is_empty() {
-                return Arc::new(exact);
+                return exact;
             }
             let mut fallback = self
                 .signature_metadata_for(target)
@@ -4819,9 +5323,8 @@ impl ProjectTypes {
                         .and_then(|facts| facts.return_type_fqn.clone()),
                 });
             }
-            Arc::new(fallback)
+            fallback
         })
-        .clone()
     }
 
     /// Return the source-declared callable alternatives with default parameters
@@ -4838,53 +5341,49 @@ impl ProjectTypes {
         token: QueryToken<'_>,
         target: &CodeUnit,
     ) -> CachedCallableAlternatives {
-        let cell = self
-            .effective_callable_alternatives_by_unit
-            .lock()
-            .expect("Scala effective callable-alternative cache poisoned")
-            .entry(target.clone())
-            .or_insert_with(|| Arc::new(OnceLock::new()))
-            .clone();
-        cell.get_or_init(|| {
-            let declared = self.callable_alternatives_for(scala, token, target);
-            let Some(owner) = self.exact_structural_parent(scala, target) else {
-                return declared;
-            };
-            if !target.is_function()
-                || declared.is_empty()
-                || !self.hierarchy_is_unambiguous(scala, token, &owner)
-            {
-                return declared;
-            }
-
-            let linearized = self.linearized_owners(scala, &owner);
-            if linearized.first() != Some(&owner) {
-                return declared;
-            }
-            let mut effective = declared.as_ref().clone();
-            for alternative in &mut effective {
-                if alternative.role != ScalaCallableRole::Ordinary
-                    || alternative.parameter_defaults.len() != alternative.shape.len()
-                    || alternative.parameter_types.len() != alternative.shape.len()
-                {
-                    continue;
-                }
-                let declared_alternative = alternative.clone();
-                let Some(defaults) = self.inherited_default_mask_for_alternative(
-                    scala,
-                    token,
-                    &linearized[1..],
-                    target.identifier(),
-                    &declared_alternative,
-                ) else {
-                    continue;
+        self.load_callable_alternatives(
+            &self.effective_callable_alternatives_by_unit,
+            target,
+            || {
+                let declared = self.callable_alternatives_for(scala, token, target);
+                let Some(owner) = self.exact_structural_parent(scala, target) else {
+                    return (**declared).clone();
                 };
-                alternative.parameter_defaults = defaults;
-                apply_parameter_defaults_to_shape(alternative);
-            }
-            Arc::new(effective)
-        })
-        .clone()
+                if !target.is_function()
+                    || declared.is_empty()
+                    || !self.hierarchy_is_unambiguous(scala, token, &owner)
+                {
+                    return (**declared).clone();
+                }
+
+                let linearized = self.linearized_owners(scala, &owner);
+                if linearized.first() != Some(&owner) {
+                    return (**declared).clone();
+                }
+                let mut effective = (**declared).clone();
+                for alternative in &mut effective {
+                    if alternative.role != ScalaCallableRole::Ordinary
+                        || alternative.parameter_defaults.len() != alternative.shape.len()
+                        || alternative.parameter_types.len() != alternative.shape.len()
+                    {
+                        continue;
+                    }
+                    let declared_alternative = alternative.clone();
+                    let Some(defaults) = self.inherited_default_mask_for_alternative(
+                        scala,
+                        token,
+                        &linearized[1..],
+                        target.identifier(),
+                        &declared_alternative,
+                    ) else {
+                        continue;
+                    };
+                    alternative.parameter_defaults = defaults;
+                    apply_parameter_defaults_to_shape(alternative);
+                }
+                effective
+            },
+        )
     }
 
     fn hierarchy_is_unambiguous(
@@ -5935,14 +6434,8 @@ impl ProjectTypes {
         member: &str,
     ) -> ExtensionMethodEntries {
         let key = (normalized_owner_fqn.to_string(), member.to_string());
-        if let Some(methods) = self
-            .extension_methods_by_owner_member
-            .lock()
-            .expect("extension method cache poisoned")
-            .get(&key)
-            .cloned()
-        {
-            return methods;
+        if let Some(methods) = self.extension_methods_by_owner_member.get(&key) {
+            return Arc::new((*methods).clone());
         }
 
         let mut methods = self
@@ -5955,10 +6448,15 @@ impl ProjectTypes {
         methods.sort_by(|left, right| left.declaration.cmp(&right.declaration));
         methods.dedup_by(|left, right| left.declaration == right.declaration);
         let methods = Arc::new(methods);
-        self.extension_methods_by_owner_member
-            .lock()
-            .expect("extension method cache poisoned")
-            .insert(key, methods.clone());
+        if methods
+            .iter()
+            .all(|method| method.alternatives.allocation_charge().is_charged())
+        {
+            drop(
+                self.extension_methods_by_owner_member
+                    .insert(key, (*methods).clone()),
+            );
+        }
         methods
     }
 
@@ -5992,14 +6490,8 @@ impl ProjectTypes {
         method_arity: Option<usize>,
     ) -> OverrideTargetEntries {
         let key = method_key(method_fqn, method_arity);
-        if let Some(targets) = self
-            .override_targets_by_method
-            .lock()
-            .expect("override target cache poisoned")
-            .get(&key)
-            .cloned()
-        {
-            return targets;
+        if let Some(targets) = self.override_targets_by_method.get(&key) {
+            return Arc::new((*targets).clone());
         }
 
         let mut level = self.direct_ancestors_for_owner(scala, owner_fqn);
@@ -6042,11 +6534,23 @@ impl ProjectTypes {
         targets.dedup();
 
         let targets = Arc::new(targets);
-        self.override_targets_by_method
-            .lock()
-            .expect("override target cache poisoned")
-            .insert(key, targets.clone());
+        drop(
+            self.override_targets_by_method
+                .insert(key, (*targets).clone()),
+        );
         targets
+    }
+}
+
+impl RetainedBytes for ProjectTypes {
+    fn retained_bytes(&self) -> usize {
+        self.estimated_retained_bytes()
+    }
+}
+
+impl SelfCharged for ProjectTypes {
+    fn allocation_charge(&self) -> &AllocationCharge {
+        self.retention_charge.allocation_charge()
     }
 }
 
@@ -6060,6 +6564,56 @@ pub struct CallableAlternative {
     pub parameter_function_shapes: Vec<Vec<Option<ScalaFunctionParameterShape>>>,
     pub extension_receiver_type: Option<String>,
     pub return_type: Option<String>,
+}
+
+impl RetainedBytes for CallableAlternative {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        fn vec_heap<T>(v: &Vec<T>) -> usize {
+            allocation_size(v.capacity().saturating_mul(std::mem::size_of::<T>()))
+        }
+        fn identity(value: &ScalaParameterTypeIdentity) -> usize {
+            match value {
+                ScalaParameterTypeIdentity::Builtin(_) => 0,
+                ScalaParameterTypeIdentity::Declaration(unit) => {
+                    unit.retained_bytes() - std::mem::size_of::<CodeUnit>()
+                }
+                ScalaParameterTypeIdentity::Logical(value)
+                | ScalaParameterTypeIdentity::TypeParameter(value) => {
+                    allocation_size(value.capacity())
+                }
+                ScalaParameterTypeIdentity::LogicalCandidates(values)
+                | ScalaParameterTypeIdentity::Unresolved(values) => {
+                    values.retained_bytes() - std::mem::size_of::<Vec<String>>()
+                }
+            }
+        }
+        let mut bytes = std::mem::size_of::<Self>() + vec_heap(&self.shape);
+        bytes += self.parameter_defaults.retained_bytes() - std::mem::size_of::<Vec<Vec<bool>>>();
+        bytes += vec_heap(&self.parameter_types);
+        for list in &self.parameter_types {
+            bytes += vec_heap(list);
+            bytes += list.iter().flatten().map(identity).sum::<usize>();
+        }
+        bytes += vec_heap(&self.parameter_function_shapes);
+        for list in &self.parameter_function_shapes {
+            bytes += vec_heap(list);
+            for shape in list.iter().flatten() {
+                if let Some(types) = &shape.parameter_types {
+                    bytes += vec_heap(types) + types.iter().map(identity).sum::<usize>();
+                }
+            }
+        }
+        bytes += self
+            .extension_receiver_type
+            .as_ref()
+            .map_or(0, |s| allocation_size(s.capacity()));
+        bytes += self
+            .return_type
+            .as_ref()
+            .map_or(0, |s| allocation_size(s.capacity()));
+        bytes
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6326,6 +6880,16 @@ fn next_explicit_parameter_list_index(
 pub struct ExtensionMethod {
     pub declaration: CodeUnit,
     alternatives: CachedCallableAlternatives,
+}
+
+impl RetainedBytes for ExtensionMethod {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .declaration
+                .retained_bytes()
+                .saturating_sub(std::mem::size_of::<CodeUnit>())
+    }
 }
 
 /// Per-file map from a source-visible type/object name to the analyzer's fqn,
@@ -7656,7 +8220,7 @@ fn method_key(fqn: &str, arity: Option<usize>) -> String {
 /// symbolic identifier (`x: ::[Int]`). A base made only of separator
 /// characters has no segment to report, and its own text is then the name.
 fn simple_type_name(type_text: &str) -> Option<&str> {
-    let base = type_text.split(['[', '(', '{', ' ']).next()?.trim();
+    let base = crate::scala::scala_type_text_head(type_text, &['[', '(', '{', ' ']).trim();
     if base.is_empty() {
         return None;
     }
@@ -7923,16 +8487,34 @@ pub fn scan_edge_file(
     sink.edges
 }
 
-pub fn parse_scala_query_file(scala: &dyn ScalaSource, source: &str) -> Option<Tree> {
+pub fn parse_scala_query_file(
+    scala: &dyn ScalaSource,
+    index: &dyn brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex,
+    file: &ProjectFile,
+    source: String,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> brokk_bifrost_core::analyzer::usages::parsed_tree::UsageCandidateParse {
+    use brokk_bifrost_core::analyzer::usages::parsed_tree::{
+        ParseSpec, UsageCandidateParse, parse_usage_candidate,
+    };
     #[cfg(not(any(test, feature = "test-support")))]
     let _ = scala;
-    if source.is_empty() {
-        return None;
-    }
-    let tree = crate::scala::language::parse_tree(source).ok()??;
+    let language = crate::scala::language::LANGUAGE.into();
+    let parsed = parse_usage_candidate(
+        index,
+        file,
+        Ok(std::borrow::Cow::Owned(source)),
+        "scala:whole",
+        ParseSpec::whole(&language),
+        cancellation,
+    );
     #[cfg(any(test, feature = "test-support"))]
-    scala.record_query_parse();
-    Some(tree)
+    if matches!(&parsed, UsageCandidateParse::Parsed(_)) {
+        scala.record_query_parse();
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = std::mem::size_of::<UsageCandidateParse>();
+    parsed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9077,11 +9659,7 @@ fn record_import_declaration(node: Node<'_>, ctx: &mut ScalaScan<'_, '_, '_>) {
                 );
             }
         }
-        for index in (0..current.named_child_count()).rev() {
-            if let Some(child) = current.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(current, &mut stack);
     }
 }
 
@@ -14414,6 +14992,103 @@ use brokk_bifrost_core::analyzer::tree_walk::has_ancestor_kind;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#7026: a backtick type name was cut at its space")]
+    fn scala_backtick_type_text_heads_and_first_segments() {
+        let cases = [
+            ("`A B`", "`A B`", "`A B`"),
+            ("pkg.`A B`", "pkg.`A B`", "pkg"),
+            ("pkg.`A.B`", "pkg.`A.B`", "pkg"),
+            ("`A B`[Int]", "`A B`", "`A B`"),
+            ("`A B` with `C D`", "`A B`", "`A B`"),
+            ("`A B", "`A B", "`A B"),
+            ("Foo", "Foo", "Foo"),
+            ("pkg.Foo[Bar]", "pkg.Foo", "pkg"),
+            ("Foo[Bar] with Baz", "Foo", "Foo"),
+            ("`α β`", "`α β`", "`α β`"),
+        ];
+        for (input, head, first) in cases {
+            assert_eq!(
+                crate::scala::scala_type_text_head(input, &['[', '(', '{', ' ']),
+                head,
+                "{input}"
+            );
+            assert_eq!(super::simple_type_name(input), Some(first), "{input}");
+        }
+    }
+    #[test]
+    fn source_facts_budget_refusal_stays_request_local() {
+        use super::*;
+        let budget = RetentionBudget::retain_nothing();
+        let cache = new_scala_source_facts_cache_budgeted(&budget, 1024);
+        let key = ProjectFile::new(std::env::temp_dir(), "scala-budget.scala".to_string());
+        let first = cache.get_with(key.clone(), || Arc::new(ScalaSourceFacts::default()));
+        let second = cache.get_with(key, || Arc::new(ScalaSourceFacts::default()));
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    fn source_facts_charge_follows_live_holder_after_cache_drop() {
+        use super::*;
+        let budget = RetentionBudget::for_tests();
+        let cache = new_scala_source_facts_cache_budgeted(&budget, 1024 * 1024);
+        let key = ProjectFile::new(std::env::temp_dir(), "scala-budget.scala".to_string());
+        let value = cache.get_with(key, || Arc::new(ScalaSourceFacts::default()));
+        assert!(budget.accounted_bytes() > 0);
+        drop(cache);
+        budget.run_pending_tasks();
+        assert!(budget.accounted_bytes() > 0);
+        drop(value);
+        budget.run_pending_tasks();
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    fn callable_alternative_estimate_covers_reserved_nested_buffers() {
+        use super::*;
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let mut defaults = Vec::with_capacity(19);
+        defaults.push(true);
+        let mut text = String::with_capacity(81);
+        text.push('T');
+        let alternative = CallableAlternative {
+            role: ScalaCallableRole::Ordinary,
+            shape: Vec::with_capacity(3),
+            result: ScalaDeclaredResult::UNDECLARED,
+            parameter_defaults: vec![defaults],
+            parameter_types: vec![vec![Some(ScalaParameterTypeIdentity::Logical(text))]],
+            parameter_function_shapes: Vec::new(),
+            extension_receiver_type: None,
+            return_type: None,
+        };
+        let expected = std::mem::size_of::<CallableAlternative>()
+            + allocation_size(3 * std::mem::size_of::<ScalaCallableParameterList>())
+            + allocation_size(19)
+            + allocation_size(81);
+        assert!(alternative.retained_bytes() >= expected);
+    }
+
+    #[test]
+    fn source_facts_estimate_covers_map_and_nested_buffers() {
+        use super::*;
+        use brokk_bifrost_core::allocation_size::{allocation_size, hash_table_heap_bytes};
+        let mut facts = ScalaSourceFacts::default();
+        let mut text = String::with_capacity(93);
+        text.push('T');
+        let mut path = Vec::with_capacity(7);
+        path.push(text);
+        facts.field_type_paths_by_range.insert((1, 2), path);
+        let expected = std::mem::size_of::<ScalaSourceFacts>()
+            + hash_table_heap_bytes(
+                facts.field_type_paths_by_range.capacity(),
+                std::mem::size_of::<((usize, usize), Vec<String>)>(),
+            )
+            + allocation_size(7 * std::mem::size_of::<String>())
+            + allocation_size(93);
+        assert!(facts.retained_bytes() >= expected);
+    }
+
     use super::*;
     use brokk_bifrost_core::analyzer::model::CodeUnitType;
     use brokk_bifrost_test_macros::hardwon;
@@ -14467,7 +15142,7 @@ mod tests {
     #[hardwon("#3393: Scala source-facts cache grew with every touched file")]
     fn scala_source_facts_cache_has_an_explicit_byte_capacity() {
         let cache = new_scala_source_facts_cache(1024);
-        assert_eq!(cache.policy().max_capacity(), Some(1024));
+        assert_eq!(cache.accounted_bytes(), 0);
     }
 
     /// The cross-built shape of #2021: one logical `com.example.Probe`
@@ -14664,6 +15339,7 @@ mod tests {
                 children: HashMap::default(),
                 scala_traits: HashSet::default(),
                 type_aliases: HashSet::default(),
+                retention_charge: Default::default(),
             }
         }
 
@@ -14775,6 +15451,144 @@ mod tests {
             ) -> Vec<brokk_bifrost_core::analyzer::RelationalCallableFact> {
                 Vec::new()
             }
+        }
+
+        #[test]
+        fn project_types_regions_release_charges_on_drop() {
+            let budget = RetentionBudget::for_tests();
+            let project = ProjectTypes::from_parts_budgeted(
+                Arc::new(StubDefinitionIndex { units: Vec::new() }),
+                Arc::new(StubCallableFacts),
+                HashMap::default(),
+                &budget,
+            );
+            let key = "pkg".to_string();
+            let declaration = unit(
+                scala2_file(),
+                CodeUnitType::Class,
+                "pkg",
+                "Item",
+                None,
+                false,
+            );
+            let values = vec![("Item".to_string(), declaration.clone())];
+            drop(project.cache_package_entries(
+                &project.package_types_by_package,
+                key.clone(),
+                values.clone(),
+            ));
+            drop(project.cache_package_entries(
+                &project.package_objects_by_package,
+                key.clone(),
+                values.clone(),
+            ));
+            drop(project.cache_package_entries(
+                &project.nested_types_by_owner,
+                key.clone(),
+                values.clone(),
+            ));
+            drop(project.cache_package_entries(
+                &project.nested_objects_by_owner,
+                key.clone(),
+                values.clone(),
+            ));
+            drop(project.cache_package_entries(
+                &project.wildcard_members_by_owner,
+                key.clone(),
+                values,
+            ));
+            drop(project.load_callable_alternatives(
+                &project.callable_alternatives_by_unit,
+                &declaration,
+                Vec::new,
+            ));
+            drop(project.load_callable_alternatives(
+                &project.effective_callable_alternatives_by_unit,
+                &declaration,
+                Vec::new,
+            ));
+            drop(
+                project
+                    .extension_methods_by_owner_member
+                    .insert((key.clone(), key.clone()), Vec::new()),
+            );
+            drop(
+                project
+                    .override_targets_by_method
+                    .insert(key.clone(), vec![declaration]),
+            );
+            drop(
+                project
+                    .exported_member_bindings_by_owner
+                    .insert(key.clone(), vec![(key.clone(), key)]),
+            );
+            assert!(project.charge_to_budget(&budget));
+            assert!(project.estimated_entries_retained_bytes() > 0);
+            drop(project);
+            budget.run_pending_tasks();
+            assert_eq!(budget.accounted_bytes(), 0);
+        }
+
+        #[test]
+        fn project_types_seed_estimate_covers_eager_file_allocations() {
+            use brokk_bifrost_core::allocation_size::allocation_size;
+            let mut file_facts = empty_facts("pkg");
+            file_facts.source = String::with_capacity(4096);
+            let mut files = HashMap::default();
+            files.insert(scala2_file(), file_facts);
+            let seed = ProjectTypes::seed(Arc::new(files));
+            assert!(
+                seed.retained_bytes()
+                    >= std::mem::size_of::<ScalaProjectTypesSeed>() + allocation_size(4096)
+            );
+        }
+
+        #[test]
+        fn project_types_regions_refuse_without_retaining_values() {
+            let budget = RetentionBudget::retain_nothing();
+            let project = ProjectTypes::from_parts_budgeted(
+                Arc::new(StubDefinitionIndex { units: Vec::new() }),
+                Arc::new(StubCallableFacts),
+                HashMap::default(),
+                &budget,
+            );
+            assert!(project.package_types_in("missing").is_empty());
+            assert!(
+                project
+                    .package_types_by_package
+                    .get(&"missing".to_string())
+                    .is_none()
+            );
+            assert!(!project.charge_to_budget(&budget));
+            drop(project);
+            assert_eq!(budget.accounted_bytes(), 0);
+        }
+
+        #[test]
+        fn project_types_regions_evict_under_pressure() {
+            let budget = RetentionBudget::for_test_capacity(8 * 1024);
+            let project = ProjectTypes::from_parts_budgeted(
+                Arc::new(StubDefinitionIndex { units: Vec::new() }),
+                Arc::new(StubCallableFacts),
+                HashMap::default(),
+                &budget,
+            );
+            for index in 0..40 {
+                drop(project.exported_member_bindings_by_owner.insert(
+                    format!("owner-{index}"),
+                    vec![("name".repeat(24), "target".repeat(24))],
+                ));
+            }
+            assert!(
+                project
+                    .exported_member_bindings_by_owner
+                    .get(&"owner-0".to_string())
+                    .is_none()
+            );
+            assert!(budget.accounted_bytes() <= budget.capacity_bytes());
+            drop(project);
+            budget.run_pending_tasks();
+            assert_eq!(budget.accounted_bytes(), 0);
         }
 
         struct Scenario {

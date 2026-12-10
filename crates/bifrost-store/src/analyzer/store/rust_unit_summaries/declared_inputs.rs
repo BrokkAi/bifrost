@@ -7,6 +7,7 @@ use super::*;
 use brokk_bifrost_rust::cargo_routes::{rust_case_fold_key, rust_omission_path_key};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::analyzer::store) struct WalkState {
@@ -25,13 +26,28 @@ pub(in crate::analyzer::store) struct Declaration {
 }
 
 impl Declaration {
-    fn staged(conn: &Connection, key: &[u8; 32], topology: i64) -> Result<Self> {
+    fn staged(conn: &Connection, key: &[u8; 32]) -> Result<Self> {
         let state = state(conn, key)?;
         let probes = conn.prepare_cached(
             "SELECT probe_key,walk FROM temp.rust_summary_probe_inputs WHERE unit_key=?1 ORDER BY probe_key",
         )?.query_map([key.as_slice()], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let placed = topology_placed(conn, topology)?;
+        let recorded: bool = conn
+            .prepare_cached(
+                "SELECT placements_recorded FROM temp.rust_summary_walk_inputs WHERE unit_key=?1",
+            )?
+            .query_row([key.as_slice()], |row| row.get(0))?;
+        if !recorded {
+            return Err(StoreError::stale_resolution(
+                "Rust worker did not stage its placement witness",
+            ));
+        }
+        let placed = conn
+            .prepare_cached(
+                "SELECT rel_path,blob_id FROM temp.rust_summary_placed_inputs WHERE unit_key=?1",
+            )?
+            .query_map([key.as_slice()], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
             state,
             probes,
@@ -40,24 +56,57 @@ impl Declaration {
     }
 }
 
-pub(in crate::analyzer::store) fn topology_placed(
+/// Read the active and inactive source witnesses of an admitted summary.
+/// An inactive input without an available selected blob cannot certify the
+/// original placement set, so callers must treat it as unavailable.
+pub(in crate::analyzer::store) fn summary_placed(
     conn: &Connection,
-    topology: i64,
-) -> Result<BTreeSet<(String, i64)>> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT rel_path,blob_id FROM rust_crate_container_sources WHERE topology_id=?1
-             UNION SELECT rel_path,blob_id FROM rust_crate_inactive_placements
-             WHERE topology_id=?1 AND blob_id IS NOT NULL",
-        )?
-        .query_map([topology], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?)
+    snapshot: &WorkspaceSnapshotId,
+    summary: i64,
+) -> Result<Option<BTreeSet<(String, i64)>>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT member.rel_path,member.blob_id
+         FROM main.resolution_unit_summary_members member
+         JOIN main.resolution_unit_summary_placements placement
+           USING(summary_id,member_ordinal)
+         WHERE member.summary_id=?1
+         UNION
+         SELECT input.rel_path,blob.id
+         FROM main.rust_resolution_unit_summary_inactive_placements placement
+         JOIN main.resolution_unit_summary_input_files input
+           ON input.summary_id=placement.summary_id AND input.input_ordinal=placement.input_file_ordinal
+         LEFT JOIN main.workspace_file_versions selected
+           ON selected.workspace_id=?2 AND selected.lang='rust' AND selected.generation=?3
+          AND selected.rel_path=input.rel_path AND selected.input_kind='source'
+          AND selected.valid_from<=?4 AND (selected.valid_until IS NULL OR ?4<selected.valid_until)
+          AND COALESCE(selected.file_present,1)=1
+         LEFT JOIN main.blobs blob ON blob.blob_oid=selected.blob_oid AND blob.lang='rust'
+          AND blob.generation=selected.generation AND blob.parse_variant=x''
+         WHERE placement.summary_id=?1",
+    )?;
+    let mut rows = statement.query(params![
+        summary,
+        snapshot.workspace_id.as_str(),
+        snapshot.generation.get(),
+        snapshot.revision,
+    ])?;
+    let mut placed = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let Some(blob) = row.get::<_, Option<i64>>(1)? else {
+            return Ok(None);
+        };
+        placed.insert((row.get(0)?, blob));
+    }
+    Ok(Some(placed))
 }
 
 pub(in crate::analyzer::store) fn prepare(conn: &Connection) -> Result<()> {
     conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS rust_summary_walk_inputs(
         unit_key BLOB PRIMARY KEY,forced INTEGER NOT NULL,walk_unbounded INTEGER NOT NULL,
-        depth_capped INTEGER NOT NULL) WITHOUT ROWID;
+        depth_capped INTEGER NOT NULL,placements_recorded INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+        CREATE TEMP TABLE IF NOT EXISTS rust_summary_placed_inputs(
+        unit_key BLOB NOT NULL,rel_path TEXT NOT NULL,blob_id INTEGER NOT NULL,
+        PRIMARY KEY(unit_key,rel_path,blob_id)) WITHOUT ROWID;
         CREATE TEMP TABLE IF NOT EXISTS rust_summary_probe_inputs(
         unit_key BLOB NOT NULL,probe_key TEXT NOT NULL,walk INTEGER NOT NULL,PRIMARY KEY(unit_key,probe_key)) WITHOUT ROWID;
         CREATE TEMP TABLE IF NOT EXISTS rust_summary_selected_folded(
@@ -87,6 +136,7 @@ pub(super) fn clear(conn: &Connection) -> Result<()> {
         DELETE FROM temp.rust_summary_host_inputs;
         DELETE FROM temp.rust_summary_expected_reads;
         DELETE FROM temp.rust_summary_walk_inputs;
+        DELETE FROM temp.rust_summary_placed_inputs;
         DELETE FROM temp.rust_summary_probe_inputs;
         DELETE FROM temp.rust_summary_selected_folded;",
     )?;
@@ -100,7 +150,7 @@ pub(in crate::analyzer::store) fn stage(
     probes: Probes,
 ) -> Result<()> {
     conn.prepare_cached(
-        "INSERT OR REPLACE INTO temp.rust_summary_walk_inputs VALUES(?1,?2,?3,?4)",
+        "INSERT OR REPLACE INTO temp.rust_summary_walk_inputs(unit_key,forced,walk_unbounded,depth_capped) VALUES(?1,?2,?3,?4)",
     )?
     .execute(params![
         key.as_slice(),
@@ -116,6 +166,30 @@ pub(in crate::analyzer::store) fn stage(
         conn.prepare_cached("INSERT INTO temp.rust_summary_probe_inputs VALUES(?1,?2,?3)")?
             .execute(params![key.as_slice(), probe, walk])?;
     }
+    Ok(())
+}
+
+/// Hand the producing walk's exact active and inactive source set to the
+/// summary writer, including an explicit marker for an empty set.
+pub(in crate::analyzer::store) fn stage_placed(
+    conn: &Connection,
+    key: &[u8; 32],
+    placed: &BTreeSet<(String, i64)>,
+) -> Result<()> {
+    conn.prepare_cached("DELETE FROM temp.rust_summary_placed_inputs WHERE unit_key=?1")?
+        .execute([key.as_slice()])?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO temp.rust_summary_placed_inputs(unit_key,rel_path,blob_id) VALUES(?1,?2,?3)",
+    )?;
+    for (path, blob) in placed {
+        insert.execute(params![key.as_slice(), path, blob])?;
+    }
+    let updated = conn
+        .prepare_cached(
+            "UPDATE temp.rust_summary_walk_inputs SET placements_recorded=1 WHERE unit_key=?1",
+        )?
+        .execute([key.as_slice()])?;
+    assert_eq!(updated, 1, "placement handoff needs a staged walk");
     Ok(())
 }
 
@@ -230,6 +304,7 @@ fn collect_reads(
     inputs: &SnapshotInputs,
     host: [u8; 32],
     mut hits: impl FnMut(&str) -> Result<Vec<(String, String, Option<i64>)>>,
+    mut publication_state: impl FnMut(i64) -> Result<Option<String>>,
 ) -> Result<(Vec<UnitRead>, Vec<ProbeFile>)> {
     let Declaration {
         state,
@@ -260,10 +335,7 @@ fn collect_reads(
             });
         }
         for (path, oid, blob) in hits {
-            let published = blob
-                .map(|id| super::super::rust_crates::source_fact_publication(conn, id))
-                .transpose()?
-                .flatten();
+            let published = blob.map(&mut publication_state).transpose()?.flatten();
             let publication = match (blob, published.as_deref()) {
                 (_, Some(value)) => CandidatePublication::Published(value),
                 (Some(_), None) => CandidatePublication::ManifestMissing,
@@ -307,7 +379,7 @@ fn collect_reads(
         let path: String = row.get(0)?;
         let oid: String = row.get(1)?;
         let variant: Vec<u8> = row.get(2)?;
-        let state = super::super::rust_crates::source_fact_publication(conn, row.get(3)?)?;
+        let state = publication_state(row.get(3)?)?;
         publication.publication(&path, &oid, &variant, state.as_deref());
     }
     record("rust-source-fact-publication", publication.finish());
@@ -368,9 +440,8 @@ fn collect_staged_reads(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
     key: &[u8; 32],
-    topology: i64,
 ) -> Result<(Vec<UnitRead>, Vec<ProbeFile>)> {
-    let declaration = Declaration::staged(conn, key, topology)?;
+    let declaration = Declaration::staged(conn, key)?;
     let inputs = cached_snapshot_inputs(conn, snapshot)?;
     let directory: String = conn
         .prepare_cached(
@@ -383,13 +454,21 @@ fn collect_staged_reads(
          LEFT JOIN blobs ON blobs.blob_oid=selected.oid AND blobs.lang='rust' AND blobs.generation=?2 AND blobs.parse_variant=x''
          WHERE selected.fold_key=?1 ORDER BY selected.rel_path",
     )?;
-    collect_reads(conn, key, &declaration, &inputs, host, |probe| {
-        Ok(hits_statement
-            .query_map(params![probe, snapshot.generation.get()], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?)
-    })
+    collect_reads(
+        conn,
+        key,
+        &declaration,
+        &inputs,
+        host,
+        |probe| {
+            Ok(hits_statement
+                .query_map(params![probe, snapshot.generation.get()], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        },
+        |blob| super::super::rust_crates::source_fact_publication(conn, blob),
+    )
 }
 
 pub(in crate::analyzer::store) struct SelectedDeclarations<'a> {
@@ -429,6 +508,165 @@ impl<'a> SelectedDeclarations<'a> {
     }
 }
 
+pub(in crate::analyzer::store) static SELECTED_PROBE_INPUTS_SQL: LazyLock<String> = LazyLock::new(
+    || {
+        let admission = super::super::surface_relations::admitted_surface_identity_sql(
+            super::super::surface_relations::RUST_BATCH_SOURCE_HEADER,
+            "blob.id",
+            "?5",
+            "?6",
+        );
+        format!("SELECT requested.value, blob.id, manifest.publication_state, surface.fingerprint,
+       CASE WHEN blob.id IS NOT NULL AND surface.fingerprint IS NULL THEN
+         (EXISTS({admission}) OR EXISTS(SELECT 1 FROM source_fact_manifests any_manifest WHERE any_manifest.blob_id=blob.id)) ELSE 0 END
+     FROM json_each(?1) requested
+     LEFT JOIN blobs blob ON blob.blob_oid=requested.value AND blob.lang='rust'
+       AND blob.generation=?2 AND blob.parse_variant=x''
+     LEFT JOIN source_fact_manifests manifest ON manifest.blob_id=blob.id
+       AND manifest.facts_version=?4 AND manifest.structural_format_identity IS ?6
+     LEFT JOIN surface_sets surface ON surface.blob_id=blob.id AND surface.list_digest=?3
+       AND surface.generation=blob.generation AND surface.source_facts_version=?4
+       AND surface.go_source_version IS NULL AND surface.producer_epoch=?5
+       AND surface.publication_witness=(SELECT publication_witness FROM blob_meta WHERE blob_id=blob.id)
+       AND EXISTS({admission})")
+    },
+);
+
+pub(in crate::analyzer::store) static SELECTED_PLACED_PUBLICATIONS_SQL: LazyLock<String> =
+    LazyLock::new(|| {
+        let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+            crate::analyzer::Language::Rust,
+        );
+        let witness = identity
+            .witness
+            .map(|w| {
+                format!(
+                    "x'{}'",
+                    brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&w)
+                )
+            })
+            .unwrap_or_else(|| "NULL".to_owned());
+        format!(
+            "SELECT requested.value, manifest.publication_state FROM json_each(?1) requested
+     LEFT JOIN source_fact_manifests manifest ON manifest.blob_id=requested.value
+       AND manifest.facts_version={} AND manifest.structural_format_identity IS {witness}",
+            identity.facts_version
+        )
+    });
+
+struct ProbeInput {
+    blob: Option<i64>,
+    fingerprint: Option<Vec<u8>>,
+    admitted: bool,
+}
+
+pub(super) fn selected_folded_paths(
+    conn: &Connection,
+    mut check_cancel: impl FnMut() -> Result<()>,
+) -> Result<BTreeMap<String, Vec<(String, String)>>> {
+    let mut statement = conn.prepare_cached(super::currentness::SELECTED_SOURCE_PATHS_SQL)?;
+    let mut rows = statement.query([])?;
+    let mut folded: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        check_cancel()?;
+        let path: String = row.get(0)?;
+        folded
+            .entry(rust_case_fold_key(&path))
+            .or_default()
+            .push((path, row.get(1)?));
+    }
+    Ok(folded)
+}
+
+/// Inputs for one visited unit, read in the walk's existing transaction.
+/// The maps never outlive that unit's read or authorize a later selection.
+pub(in crate::analyzer::store) struct SelectedProbeInputs {
+    probes: HashMap<String, ProbeInput>,
+    publications: HashMap<i64, Option<String>>,
+}
+
+impl SelectedProbeInputs {
+    pub(super) fn load(
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        declaration: &Declaration,
+        folded_paths: Option<&BTreeMap<String, Vec<(String, String)>>>,
+        mut check_cancel: impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        let placed: BTreeSet<i64> = declaration.placed.iter().map(|(_, blob)| *blob).collect();
+        let oids: BTreeSet<&str> = declaration
+            .probes
+            .keys()
+            .filter_map(|fold| folded_paths?.get(fold))
+            .flatten()
+            .map(|(_, oid)| oid.as_str())
+            .collect();
+        let mut probes = HashMap::new();
+        let mut publications = HashMap::new();
+        if !oids.is_empty() {
+            let encoded = serde_json::to_string(&oids).expect("OIDs serialize");
+            let list = super::super::surface_relations::surface_list_digest("rust");
+            let mut statement = conn.prepare_cached(&SELECTED_PROBE_INPUTS_SQL)?;
+            let mut rows = statement.query(params![
+                encoded,
+                snapshot.generation.get(),
+                list.as_slice(),
+                brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                    crate::analyzer::Language::Rust
+                )
+                .facts_version,
+                super::super::resolution::resolution_bundle_epoch(crate::analyzer::Language::Rust),
+                brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                    crate::analyzer::Language::Rust
+                )
+                .witness
+                .as_ref()
+                .map(|w| w.as_slice()),
+            ])?;
+            while let Some(row) = rows.next()? {
+                check_cancel()?;
+                let oid: String = row.get(0)?;
+                let blob: Option<i64> = row.get(1)?;
+                if let Some(blob) = blob {
+                    publications.insert(blob, row.get(2)?);
+                }
+                probes.insert(
+                    oid,
+                    ProbeInput {
+                        blob,
+                        fingerprint: row.get(3)?,
+                        admitted: row.get(4)?,
+                    },
+                );
+            }
+        }
+        if !placed.is_empty() {
+            let encoded = serde_json::to_string(&placed).expect("blob IDs serialize");
+            let mut statement = conn.prepare_cached(&SELECTED_PLACED_PUBLICATIONS_SQL)?;
+            let mut rows = statement.query([encoded])?;
+            while let Some(row) = rows.next()? {
+                check_cancel()?;
+                publications.insert(row.get(0)?, row.get(1)?);
+            }
+        }
+        Ok(Self {
+            probes,
+            publications,
+        })
+    }
+
+    fn publication(&self, conn: &Connection, blob: i64) -> Result<Option<String>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if super::super::rust_crates::missing_fact_publication_is_forced() {
+            return Ok(None);
+        }
+        match self.publications.get(&blob) {
+            Some(publication) => Ok(publication.clone()),
+            None => super::super::rust_crates::source_fact_publication(conn, blob),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::analyzer::store) fn collect_selected_reads(
     conn: &Connection,
@@ -438,27 +676,51 @@ pub(in crate::analyzer::store) fn collect_selected_reads(
     selection: &SelectedDeclarations<'_>,
     directory: &str,
     files: &mut Vec<UnitInputFile>,
+    batch: Option<&SelectedProbeInputs>,
 ) -> Result<Option<Vec<UnitRead>>> {
     let host = selected_host_digest(conn, snapshot, directory)?;
     let mut selected_blob = conn.prepare_cached(
         "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust' AND generation=?2 AND parse_variant=x''",
     )?;
-    let (reads, probes) =
-        collect_reads(conn, key, declaration, &selection.inputs, host, |probe| {
+    let (reads, probes) = collect_reads(
+        conn,
+        key,
+        declaration,
+        &selection.inputs,
+        host,
+        |probe| {
             selection
                 .folded
                 .get(probe)
                 .into_iter()
                 .flatten()
                 .map(|&(path, oid)| {
-                    let blob = selected_blob
-                        .query_row(params![oid, snapshot.generation.get()], |row| row.get(0))
-                        .optional()?;
+                    let blob = match batch.and_then(|batch| batch.probes.get(oid)) {
+                        Some(input) => input.blob,
+                        None => selected_blob
+                            .query_row(params![oid, snapshot.generation.get()], |row| row.get(0))
+                            .optional()?,
+                    };
                     Ok((path.to_owned(), oid.to_owned(), blob))
                 })
                 .collect()
-        })?;
+        },
+        |blob| match batch {
+            Some(batch) => batch.publication(conn, blob),
+            None => super::super::rust_crates::source_fact_publication(conn, blob),
+        },
+    )?;
     let complete = collect_probe_files(conn, probes, files, |conn, blob, oid| {
+        if let Some(input) = batch.and_then(|batch| batch.probes.get(oid))
+            && input.blob == Some(blob)
+        {
+            if let Some(fingerprint) = &input.fingerprint {
+                return Ok(Some(MemberInput::Surface(digest_from_row(
+                    fingerprint.clone(),
+                )?)));
+            }
+            return Ok((!input.admitted).then(|| MemberInput::NoFactsOid(oid.to_owned())));
+        }
         super::super::unit_summaries::member_input_selected(conn, "rust", blob, oid)
     })?;
     Ok(complete.map(|()| reads))
@@ -639,6 +901,26 @@ fn selected_host_digest(
     Ok(fold_host_cfg(configuration))
 }
 
+const HYDRATE_UNITS_SQL: &str = "SELECT units.crate_key,rust_version.summary_id,
+                    walk.forced,walk.walk_unbounded,walk.depth_capped,
+                    features.unit_key IS NOT NULL
+             FROM temp.rust_unit_summary_units units
+             LEFT JOIN temp.rust_unit_summary_scheduler_slots slot ON slot.crate_key=units.crate_key
+             LEFT JOIN main.resolution_unit_summary_versions version ON version.unit_key=units.crate_key
+               AND version.workspace_id=?1 AND version.lang='rust' AND version.generation=?2
+               AND version.profile_digest=zeroblob(32)
+               AND version.valid_from<=?3 AND (version.valid_until IS NULL OR ?3<version.valid_until)
+             LEFT JOIN main.rust_resolution_unit_summary_versions rust_version
+               ON rust_version.workspace_id=version.workspace_id AND rust_version.lang=version.lang
+               AND rust_version.generation=version.generation AND rust_version.unit_key=version.unit_key
+               AND rust_version.profile_digest=version.profile_digest
+               AND rust_version.valid_from=version.valid_from AND rust_version.summary_id=version.summary_id
+               AND (slot.crate_key IS NULL OR slot.summary_id=rust_version.summary_id)
+             LEFT JOIN main.rust_resolution_unit_summary_walk_state walk
+               ON walk.summary_id=rust_version.summary_id
+             LEFT JOIN temp.rust_discovery_features features ON features.unit_key=units.crate_key
+             WHERE units.pending=0 AND units.selected_unit_id IS NOT NULL ORDER BY units.unit_id";
+
 /// Retained recipes are admissible only for an owner the scoped topology pass
 /// proved unchanged, with unchanged sources, candidate selection, publications
 /// and feature projection. Manifest/configuration edits schedule a full walk.
@@ -649,33 +931,7 @@ pub(in crate::analyzer::store) fn hydrate(
 ) -> Result<Vec<[u8; 32]>> {
     select_paths(conn, snapshot)?;
     let units = conn
-        .prepare_cached(
-                "SELECT units.crate_key,units.topology_id,
-                    COALESCE(rust_version.summary_id, frontier.summary_id),
-                    walk.forced,walk.walk_unbounded,walk.depth_capped,
-                    features.unit_key IS NOT NULL
-             FROM temp.rust_unit_summary_units units
-             LEFT JOIN main.resolution_unit_summary_versions version ON version.unit_key=units.crate_key
-               AND version.workspace_id=?1 AND version.lang='rust' AND version.generation=?2
-               AND version.profile_digest=zeroblob(32)
-               AND version.valid_from<=?3 AND (version.valid_until IS NULL OR ?3<version.valid_until)
-             LEFT JOIN main.rust_resolution_unit_summary_versions rust_version
-               ON rust_version.workspace_id=version.workspace_id AND rust_version.lang=version.lang
-               AND rust_version.generation=version.generation AND rust_version.unit_key=version.unit_key
-               AND rust_version.profile_digest=version.profile_digest
-               AND rust_version.valid_from=version.valid_from AND rust_version.summary_id=version.summary_id
-               AND rust_version.topology_id=units.topology_id
-             LEFT JOIN main.rust_content_frontiers frontier
-               ON rust_version.summary_id IS NULL
-               AND frontier.workspace_id=?1 AND frontier.generation=?2
-               AND frontier.consumer_unit=units.crate_key
-               AND frontier.topology_id=units.topology_id
-               AND frontier.summary_id IS NOT NULL
-             LEFT JOIN main.rust_resolution_unit_summary_walk_state walk
-               ON walk.summary_id=COALESCE(rust_version.summary_id, frontier.summary_id)
-             LEFT JOIN temp.rust_discovery_features features ON features.unit_key=units.crate_key
-             WHERE units.pending=0 AND units.topology_id IS NOT NULL ORDER BY units.unit_id",
-        )?
+        .prepare_cached(HYDRATE_UNITS_SQL)?
         .query_map(
             params![
                 snapshot.workspace_id.as_str(),
@@ -685,18 +941,17 @@ pub(in crate::analyzer::store) fn hydrate(
             |row| {
                 Ok((
                     row.get::<_, [u8; 32]>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<bool>>(2)?,
                     row.get::<_, Option<bool>>(3)?,
                     row.get::<_, Option<bool>>(4)?,
-                    row.get::<_, Option<bool>>(5)?,
-                    row.get::<_, bool>(6)?,
+                    row.get::<_, bool>(5)?,
                 ))
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut unknown = Vec::new();
-    for (key, topology, summary, forced, unbounded, capped, has_features) in units {
+    for (key, summary, forced, unbounded, capped, has_features) in units {
         let (Some(summary), Some(forced), Some(unbounded), Some(capped), true) =
             (summary, forced, unbounded, capped, has_features)
         else {
@@ -722,6 +977,10 @@ pub(in crate::analyzer::store) fn hydrate(
         let probes=conn.prepare_cached("SELECT rel_path FROM resolution_unit_summary_input_files WHERE summary_id=?1 AND source_role='path_probe' ORDER BY rel_path")?
             .query_map([summary],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter().map(|path|(rust_case_fold_key(&path), true)).collect();
+        let Some(placed) = summary_placed(conn, snapshot, summary)? else {
+            unknown.push(key);
+            continue;
+        };
         stage(
             conn,
             &key,
@@ -732,7 +991,8 @@ pub(in crate::analyzer::store) fn hydrate(
             },
             probes,
         )?;
-        let (current, probes) = collect_staged_reads(conn, snapshot, &key, topology)?;
+        stage_placed(conn, &key, &placed)?;
+        let (current, probes) = collect_staged_reads(conn, snapshot, &key)?;
         materialize_probe_files(conn, probes, &mut Vec::new())?;
         let mut same = true;
         for read in &current {
@@ -746,6 +1006,8 @@ pub(in crate::analyzer::store) fn hydrate(
             .query_row(params![summary,key.as_slice(),read_key("rust-feature-projection",Some(&lower_hex_string(&key))).as_slice()],|row|row.get::<_,bool>(0))?;
         if !same {
             conn.prepare_cached("DELETE FROM temp.rust_summary_walk_inputs WHERE unit_key=?1")?
+                .execute([key.as_slice()])?;
+            conn.prepare_cached("DELETE FROM temp.rust_summary_placed_inputs WHERE unit_key=?1")?
                 .execute([key.as_slice()])?;
             unknown.push(key);
         } else {
@@ -773,9 +1035,8 @@ pub(in crate::analyzer::store) fn note_worker_reads(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
     key: &[u8; 32],
-    topology: i64,
 ) -> Result<()> {
-    let (reads, _) = collect_staged_reads(conn, snapshot, key, topology)?;
+    let (reads, _) = collect_staged_reads(conn, snapshot, key)?;
     note_reads(conn, key, &reads)
 }
 
@@ -783,10 +1044,9 @@ pub(in crate::analyzer::store) fn reads(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
     key: &[u8; 32],
-    topology: i64,
     files: &mut Vec<UnitInputFile>,
 ) -> Result<Vec<UnitRead>> {
-    let (reads, probes) = collect_staged_reads(conn, snapshot, key, topology)?;
+    let (reads, probes) = collect_staged_reads(conn, snapshot, key)?;
     let count: i64 = conn
         .prepare_cached("SELECT count(*) FROM temp.rust_summary_expected_reads WHERE unit_key=?1")?
         .query_row([key.as_slice()], |row| row.get(0))?;
@@ -807,4 +1067,337 @@ pub(in crate::analyzer::store) fn reads(
     }
     materialize_probe_files(conn, probes, files)?;
     Ok(reads)
+}
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use crate::analyzer::store::{GenerationId, WorkspaceId};
+
+    #[test]
+    fn hydration_does_not_fall_back_from_an_unavailable_scheduler_slot() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TABLE rust_unit_summary_units(crate_key BLOB,selected_unit_id INTEGER,pending INTEGER,unit_id INTEGER);
+             CREATE TEMP TABLE rust_unit_summary_scheduler_slots(crate_key BLOB,summary_id INTEGER);
+             CREATE TEMP TABLE rust_discovery_features(unit_key BLOB);
+             CREATE TABLE resolution_unit_summary_versions(workspace_id TEXT,lang TEXT,generation INTEGER,unit_key BLOB,profile_digest BLOB,valid_from INTEGER,valid_until INTEGER,summary_id INTEGER);
+             CREATE TABLE rust_resolution_unit_summary_versions(workspace_id TEXT,lang TEXT,generation INTEGER,unit_key BLOB,profile_digest BLOB,valid_from INTEGER,summary_id INTEGER);
+             CREATE TABLE rust_resolution_unit_summary_walk_state(summary_id INTEGER,forced INTEGER,walk_unbounded INTEGER,depth_capped INTEGER);
+             INSERT INTO rust_unit_summary_units VALUES(zeroblob(32),7,0,1);
+             INSERT INTO rust_discovery_features VALUES(zeroblob(32));
+             INSERT INTO resolution_unit_summary_versions VALUES('w','rust',1,zeroblob(32),zeroblob(32),1,NULL,42);
+             INSERT INTO rust_resolution_unit_summary_versions VALUES('w','rust',1,zeroblob(32),zeroblob(32),1,42);
+             INSERT INTO rust_resolution_unit_summary_walk_state VALUES(42,0,0,0);",
+        )
+        .unwrap();
+        let selected = || {
+            conn.query_row(HYDRATE_UNITS_SQL, params!["w", 1, 1], |row| {
+                row.get::<_, Option<i64>>(1)
+            })
+            .unwrap()
+        };
+        assert_eq!(selected(), Some(42));
+        conn.execute(
+            "INSERT INTO rust_unit_summary_scheduler_slots VALUES(zeroblob(32),NULL)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(selected(), None);
+        conn.execute(
+            "UPDATE rust_unit_summary_scheduler_slots SET summary_id=42",
+            [],
+        )
+        .unwrap();
+        assert_eq!(selected(), Some(42));
+        conn.execute(
+            "UPDATE rust_unit_summary_scheduler_slots SET summary_id=43",
+            [],
+        )
+        .unwrap();
+        assert_eq!(selected(), None);
+    }
+
+    #[test]
+    fn restaging_a_walk_replaces_its_placement_handoff_even_when_empty() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        prepare(&conn).unwrap();
+        let key = [7; 32];
+        let state = WalkState {
+            forced: false,
+            unbounded: false,
+            capped: false,
+        };
+        stage(&conn, &key, state, Probes::new()).unwrap();
+        assert!(
+            Declaration::staged(&conn, &key).is_err(),
+            "an unstaged placement witness must not fall back to topology"
+        );
+        let first = BTreeSet::from([("one.rs".to_owned(), 1)]);
+        stage_placed(&conn, &key, &first).unwrap();
+        assert_eq!(Declaration::staged(&conn, &key).unwrap().placed, first);
+        stage(&conn, &key, state, Probes::new()).unwrap();
+        stage_placed(&conn, &key, &BTreeSet::new()).unwrap();
+        assert!(Declaration::staged(&conn, &key).unwrap().placed.is_empty());
+    }
+
+    #[test]
+    fn batched_declared_reads_match_point_reads_for_empty_duplicate_and_missing_inputs() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let _fixture = super::super::super::sealed_families::Fixture::new(&conn);
+        let present = "1".repeat(40);
+        let with_surface = "2".repeat(40);
+        let missing = "3".repeat(40);
+        conn.execute(
+            "INSERT INTO blobs(id,blob_oid,lang) VALUES(1,?1,'rust'),(2,?2,'rust')",
+            params![present, with_surface],
+        )
+        .unwrap();
+        let surface_list = super::super::super::surface_relations::surface_list_digest("rust");
+        conn.execute("INSERT INTO surface_sets(blob_id,generation,source_facts_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES(2,0,1,'test',1,?1,?2)", params![surface_list.as_slice(), [7u8; 32].as_slice()]).unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("test".into()),
+            lang: "rust".into(),
+            generation: GenerationId::from_persisted(0),
+            revision: 0,
+        };
+        let key = [9u8; 32];
+        let paths = vec![
+            ("a.rs".into(), present.clone()),
+            ("b.rs".into(), present.clone()),
+            ("c.rs".into(), with_surface.clone()),
+            ("missing-blob.rs".into(), missing.clone()),
+        ];
+        let mut batch = SelectedProbeInputs {
+            probes: HashMap::new(),
+            publications: HashMap::new(),
+        };
+        let encoded =
+            serde_json::to_string(&[&present, &present, &with_surface, &missing]).unwrap();
+        let mut statement = conn.prepare_cached(&SELECTED_PROBE_INPUTS_SQL).unwrap();
+        let rows = statement
+            .query_map(
+                params![
+                    encoded,
+                    0,
+                    surface_list.as_slice(),
+                    brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                        crate::analyzer::Language::Rust
+                    )
+                    .facts_version,
+                    super::super::super::resolution::resolution_bundle_epoch(
+                        crate::analyzer::Language::Rust
+                    ),
+                    brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                        crate::analyzer::Language::Rust
+                    )
+                    .witness
+                    .as_ref()
+                    .map(|w| w.as_slice())
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<Vec<u8>>>(3)?,
+                        row.get::<_, bool>(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        for row in rows {
+            let (oid, blob, publication, fingerprint, admitted) = row.unwrap();
+            if let Some(blob) = blob {
+                batch.publications.insert(blob, publication);
+            }
+            batch.probes.insert(
+                oid,
+                ProbeInput {
+                    blob,
+                    fingerprint,
+                    admitted,
+                },
+            );
+        }
+        drop(statement);
+        for (name, probes, selected_paths, placed) in [
+            ("empty", vec![], vec![], BTreeSet::new()),
+            (
+                "duplicates and missing",
+                vec!["a.rs", "b.rs", "c.rs", "missing-blob.rs", "absent.rs"],
+                paths.clone(),
+                BTreeSet::from([("a.rs".to_owned(), 1), ("c.rs".to_owned(), 2)]),
+            ),
+        ] {
+            let declaration = Declaration {
+                state: WalkState {
+                    forced: false,
+                    unbounded: false,
+                    capped: false,
+                },
+                probes: probes
+                    .into_iter()
+                    .map(|path| (path.to_owned(), true))
+                    .collect(),
+                placed,
+            };
+            let selection = SelectedDeclarations::new(
+                snapshot_inputs_with_retained([1; 32], None),
+                &selected_paths,
+            );
+            let run = |batch| {
+                let mut files = Vec::new();
+                let result = collect_selected_reads(
+                    &conn,
+                    &snapshot,
+                    &key,
+                    &declaration,
+                    &selection,
+                    ".",
+                    &mut files,
+                    batch,
+                )
+                .unwrap();
+                (result, files)
+            };
+            let point = run(None);
+            let batched = run(Some(&batch));
+            assert_eq!(batched, point, "{name}");
+            if name == "duplicates and missing" {
+                assert!(
+                    point
+                        .1
+                        .iter()
+                        .any(|file| matches!(&file.value, InputFileValue::Absent))
+                );
+                assert!(point.1.iter().any(
+                    |file| matches!(&file.value, InputFileValue::NoFactsOid(oid) if oid == &missing)
+                ));
+                assert!(point.1.iter().any(
+                    |file| matches!(&file.value, InputFileValue::NoFactsOid(oid) if oid == &with_surface)
+                ));
+            }
+        }
+
+        // A missing surface with admitted source facts refuses currentness;
+        // it must not turn into the no-facts OID case. These TEMP fixtures
+        // exercise the same admission query used by the production reader.
+        conn.execute_batch(
+            "CREATE TEMP TABLE blob_meta(blob_id INTEGER, is_complete INTEGER, publication_witness INTEGER, source_facts_version INTEGER);
+             CREATE TEMP TABLE source_fact_manifests(blob_id INTEGER, facts_version INTEGER, publication_state TEXT, structural_format_identity BLOB);
+             CREATE TEMP TABLE source_fact_readiness(blob_id INTEGER, available INTEGER);
+             INSERT INTO temp.source_fact_readiness VALUES(1,1);
+             CREATE TEMP TABLE resolution_fragment_interiors(blob_id INTEGER, producer_epoch TEXT, publication_state TEXT);
+             CREATE TEMP TABLE resolution_producer_epochs(lang TEXT, producer_epoch TEXT);",
+        ).unwrap();
+        let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+            crate::analyzer::Language::Rust,
+        );
+        let version = identity.facts_version;
+        conn.execute("INSERT INTO temp.blob_meta VALUES(1,1,1,?1)", [version])
+            .unwrap();
+        let epoch = super::super::super::resolution::resolution_bundle_epoch(
+            crate::analyzer::Language::Rust,
+        );
+        conn.execute(
+            "INSERT INTO temp.source_fact_manifests VALUES(1,?1,'complete',?2)",
+            params![version, identity.witness.as_ref().map(|w| w.as_slice())],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO temp.resolution_fragment_interiors VALUES(1,?1,'complete')",
+            [epoch],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO temp.resolution_producer_epochs VALUES('rust',?1)",
+            [epoch],
+        )
+        .unwrap();
+        let encoded = serde_json::to_string(&[&present]).unwrap();
+        let (publication, admitted): (Option<String>, bool) = conn
+            .query_row(
+                &SELECTED_PROBE_INPUTS_SQL,
+                params![
+                    encoded,
+                    0,
+                    surface_list.as_slice(),
+                    version,
+                    epoch,
+                    identity.witness.as_ref().map(|w| w.as_slice())
+                ],
+                |row| Ok((row.get(2)?, row.get(4)?)),
+            )
+            .unwrap();
+        assert!(
+            admitted,
+            "fixture must have admitted facts and no surface set"
+        );
+        conn.execute(
+            "UPDATE temp.source_fact_manifests SET structural_format_identity=?1 WHERE blob_id=1",
+            [if identity.witness.is_some() {
+                None
+            } else {
+                Some(vec![0_u8; 32])
+            }],
+        )
+        .unwrap();
+        let (mismatched_publication, mismatched_admitted): (Option<String>, bool) = conn
+            .query_row(
+                &SELECTED_PROBE_INPUTS_SQL,
+                params![
+                    serde_json::to_string(&[&present]).unwrap(),
+                    0,
+                    surface_list.as_slice(),
+                    version,
+                    epoch,
+                    identity.witness.as_ref().map(|w| w.as_slice())
+                ],
+                |row| Ok((row.get(2)?, row.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(mismatched_publication, None);
+        assert!(
+            mismatched_admitted,
+            "a different witness must block the no-facts fallback"
+        );
+        conn.execute(
+            "UPDATE temp.source_fact_manifests SET structural_format_identity=?1 WHERE blob_id=1",
+            [identity.witness.as_ref().map(|w| w.as_slice())],
+        )
+        .unwrap();
+        batch.publications.insert(1, publication);
+        batch.probes.get_mut(&present).unwrap().admitted = admitted;
+        let declaration = Declaration {
+            state: WalkState {
+                forced: false,
+                unbounded: false,
+                capped: false,
+            },
+            probes: [("a.rs".to_owned(), true)].into(),
+            placed: BTreeSet::new(),
+        };
+        let selection =
+            SelectedDeclarations::new(snapshot_inputs_with_retained([1; 32], None), &paths);
+        let run = |batch| {
+            let mut files = Vec::new();
+            let reads = collect_selected_reads(
+                &conn,
+                &snapshot,
+                &key,
+                &declaration,
+                &selection,
+                ".",
+                &mut files,
+                batch,
+            )
+            .unwrap();
+            (reads, files)
+        };
+        let point = run(None);
+        assert_eq!(point.0, None);
+        assert_eq!(run(Some(&batch)), point);
+    }
 }

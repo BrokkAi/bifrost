@@ -7,7 +7,7 @@ These tutorials start from recognizable source code and show the same query in [
 
 Each page builds from a broad structural query to narrower filters and exclusions. [Import Traversal](/code-query-tutorials/import-traversal/) covers direct project-file edges, [Typed Set Composition](/code-query-tutorials/set-composition/) combines those edges with union, intersection, and subtraction, [Reference Traversal](/code-query-tutorials/reference-traversal/) follows exact indexed declarations to source sites and semantic users, and [Receiver Traversal](/code-query-tutorials/receiver-traversal/) exercises bounded values and exact members through the shared adapter-neutral contract. Every language cookbook also executes `supertypes`, `subtypes`, `members`, and `owner`, with bounded and transitive hierarchy examples distributed across the suite. The receiver cookbook does not claim whole-program points-to, general alias, control-flow, taint, or data-flow reasoning.
 
-Hierarchy recipes return only declarations indexed by the fixture's analyzer. Real projects may expose usages of library types whose declarations are not indexed; those library declarations remain outside the query result until library indexing can be targeted explicitly.
+Hierarchy recipes return only declarations indexed by the fixture's analyzer. Real projects may expose usages of library types whose declarations are not indexed; modeled library types may appear as modeled external occurrence targets without source declarations.
 
 [Library Integration](/code-query-tutorials/library-integration/) is the odd one out: instead of teaching more query vocabulary, it runs one canonical query through the Rust and Python libraries and shows how an embedder reads the result's completeness signals.
 

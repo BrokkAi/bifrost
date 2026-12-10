@@ -8,10 +8,19 @@ use brokk_bifrost_core::analyzer::{CodeUnit, CodeUnitIndex, Language};
 use brokk_bifrost_core::hash::HashMap;
 use std::sync::Arc;
 
-pub(super) struct TopLevelInventory {
-    pub(super) by_package: Arc<HashMap<String, Arc<Vec<CodeUnit>>>>,
+pub(crate) struct TopLevelInventory {
+    pub(crate) by_package: HashMap<String, Arc<Vec<CodeUnit>>>,
     digest: StableDigest,
     complete: bool,
+}
+
+pub(super) fn retained_top_level_inventory_bytes(inventory: &TopLevelInventory) -> usize {
+    inventory.by_package.capacity().saturating_mul(2).saturating_mul(std::mem::size_of::<(String, Arc<Vec<CodeUnit>>)>() + 1)
+        .saturating_add(inventory.by_package.iter().map(|(name, units)| {
+            name.capacity().saturating_add(2 * std::mem::size_of::<usize>())
+                .saturating_add(units.capacity().saturating_mul(std::mem::size_of::<CodeUnit>()))
+                .saturating_add(units.iter().map(|unit| usize::try_from(brokk_bifrost_analysis::analyzer::cache_weight::estimate_code_unit(unit)).unwrap_or(usize::MAX)).fold(0usize, usize::saturating_add))
+        }).fold(0usize, usize::saturating_add))
 }
 
 fn build_top_level_inventory(kotlin: &KotlinAnalyzer) -> TopLevelInventory {
@@ -45,18 +54,20 @@ fn build_top_level_inventory(kotlin: &KotlinAnalyzer) -> TopLevelInventory {
     // Retain only the existing declaration inventory and a scalar certificate.
     // Failed builds return only their current answer; the shared cell stays empty.
     TopLevelInventory {
-        by_package: Arc::new(by_package),
+        by_package,
         digest: hash.finish(),
         complete: scope.read_completion().is_ok(),
     }
 }
 
 impl KotlinAnalyzer {
-    pub(super) fn top_level_inventory(&self) -> Arc<TopLevelInventory> {
+    pub(crate) fn top_level_inventory(
+        &self,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<TopLevelInventory>> {
         self.top_level_declarations_by_package.read(
             &memo_attribution(self),
             |cell| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
                     self,
                     cell,
                     || build_top_level_inventory(self),
@@ -100,7 +111,6 @@ mod tests {
     use brokk_bifrost_core::analyzer::capabilities::{
         ImportAnalysisProvider, TypeHierarchyProvider,
     };
-    use brokk_bifrost_core::analyzer::query_token::QueryScope;
 
     fn fixture() -> crate::inline_project::BuiltInlineTestProject {
         InlineTestProject::with_language(Language::Kotlin)
@@ -192,6 +202,7 @@ mod tests {
     fn warm_kotlin_reference_dependency_and_descendant_indexes_name_the_source_realm() {
         let project = fixture();
         let kotlin = KotlinAnalyzer::new(project.project_arc());
+        brokk_bifrost_analysis::test_support::ensure_analyzer_resolution(&kotlin);
         let file = project.file("lib/Base.kt");
         let owner = kotlin
             .all_declarations()
@@ -256,36 +267,6 @@ mod tests {
                 .any(|key| matches!(key, ReadKey::Scope { .. })),
             "{reads:?}"
         );
-        let scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(&kotlin);
-        let realm = crate::analyzer::jvm::realm_builder::jvm_source_realm(&kotlin);
-        // Exercise the separately owned realm descendant cell as well.
-        let descendant_scope =
-            brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope::whole_workspace(
-                &cancellation,
-            );
-        let realm_read = || {
-            assert!(
-                kotlin
-                    .direct_descendants_in_realm(
-                        scope.token(),
-                        &owner,
-                        Some(&realm),
-                        &descendant_scope
-                    )
-                    .expect("uncancelled realm query")
-                    .is_complete()
-            );
-        };
-        realm_read();
-        let (_, reads) = capture_query_reads(&kotlin, realm_read);
-        assert_eq!(reads.unattributed_reads(), 0, "{reads:?}");
-        assert!(
-            reads
-                .keys()
-                .iter()
-                .any(|key| matches!(key, ReadKey::Scope { .. })),
-            "{reads:?}"
-        );
     }
 }
 
@@ -336,11 +317,7 @@ mod external_receipt_budget_tests {
             .file("App.kt", "class App {}")
             .file("pom.xml", "<project/>")
             .build();
-        let config = brokk_bifrost_analysis::analyzer::AnalyzerConfig {
-            retention_budget_bytes: Some(4 * (8)),
-            ..Default::default()
-        };
-        let analyzer = KotlinAnalyzer::new_with_config(project.project_arc(), config);
+        let analyzer = KotlinAnalyzer::new(project.project_arc());
         crate::analyzer::jvm::authority::assert_receipt_loss_refuses_live_index(
             &analyzer,
             &analyzer.external_index,
@@ -348,5 +325,14 @@ mod external_receipt_budget_tests {
                 analyzer.external_declaration_index();
             },
         );
+        let tiny = KotlinAnalyzer::new_with_config(
+            project.project_arc(),
+            brokk_bifrost_analysis::analyzer::AnalyzerConfig {
+                retention_budget_bytes: Some(4 * 8),
+                ..Default::default()
+            },
+        );
+        let _ = tiny.external_declaration_index();
+        assert!(!tiny.external_index.is_built());
     }
 }

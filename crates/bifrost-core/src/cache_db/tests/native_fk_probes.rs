@@ -3,6 +3,17 @@
 use super::*;
 use std::collections::BTreeMap;
 
+const RUST_WALK_EVIDENCE_TABLES: &[&str] = &[
+    "rust_resolution_unit_summary_dependencies",
+    "rust_resolution_unit_summary_dropped_edges",
+    "rust_resolution_unit_summary_path_question_results",
+    "rust_resolution_unit_summary_path_questions",
+    "rust_resolution_unit_summary_walk_occurrences",
+    "rust_resolution_unit_summary_walk_receipts",
+    "rust_resolution_unit_summary_walk_rows",
+    "rust_resolution_unit_summary_walk_scopes",
+];
+
 fn string_column(conn: &Connection, sql: &str, parameter: &str) -> Vec<String> {
     conn.prepare(sql)
         .unwrap()
@@ -13,7 +24,6 @@ fn string_column(conn: &Connection, sql: &str, parameter: &str) -> Vec<String> {
 }
 
 #[hardwon("#6218: temporal input foreign keys lacked bounded child probes")]
-#[hardwon("#10552: topology GC scanned every crate path probe")]
 #[test]
 fn native_foreign_keys_have_selective_or_unique_bounded_child_probes() {
     let conn = open_in_memory_cache();
@@ -73,28 +83,13 @@ fn native_foreign_keys_have_selective_or_unique_bounded_child_probes() {
               OR name = 'python_import_module_operands'
               OR name IN ('python_module_registry_writes', 'python_unit_summary_spellings', 'python_package_path_extensions')
               OR name LIKE 'go_context_%' OR name LIKE 'go_package_%'
-              OR name = 'semantic_ir_call_sites' OR name IN ('csharp_compilation_symbols','csharp_undecided_chains')
+              OR name IN ('csharp_compilation_symbols','csharp_undecided_chains')
               OR name IN ('csharp_using_publications','csharp_compilation_members','csharp_global_using_extent',
                           'csharp_compilation_using_coverage')
-              OR name = 'rust_crate_path_probes') AND ?1 = ''",
+              ) AND ?1 = ''",
         "",
     );
     tables.extend(RUST_WALK_EVIDENCE_TABLES.iter().map(ToString::to_string));
-    assert_eq!(
-        string_column(
-            &conn,
-            "SELECT \"from\" || ':' || \"table\" || '.' || \"to\"
-             FROM pragma_foreign_key_list(?1)
-             WHERE \"from\" IN ('receiver_place_locator', 'receiver_place_location')
-             ORDER BY \"from\"",
-            "semantic_ir_call_sites",
-        ),
-        [
-            "receiver_place_location:semantic_ir_memory_locations.location",
-            "receiver_place_locator:semantic_ir_locators.locator",
-        ],
-        "both receiver place variants must have an enforced parent relation",
-    );
     assert!(
         tables
             .iter()
@@ -205,29 +200,6 @@ fn native_foreign_keys_have_selective_or_unique_bounded_child_probes() {
                         keys.iter().any(|key| key.starts_with(columns)),
                         "{table} FK {id} child columns {columns:?} lack an index prefix in {keys:?}",
                     );
-                }
-                if table == "rust_crate_path_probes" {
-                    let plan = conn
-                        .prepare(
-                            "EXPLAIN QUERY PLAN DELETE FROM rust_crate_topologies WHERE topology_id = ?1",
-                        )
-                        .unwrap()
-                        .query_map([1_i64], |row| row.get::<_, String>(3))
-                        .unwrap()
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                        .unwrap();
-                    assert!(
-                        plan.iter()
-                            .any(|line| line.contains("SEARCH rust_crate_path_probes")),
-                        "{state}: {plan:?}"
-                    );
-                    assert!(
-                        !plan
-                            .iter()
-                            .any(|line| line.contains("SCAN rust_crate_path_probes")),
-                        "{state}: {plan:?}"
-                    );
-                    continue;
                 }
                 if walk_evidence
                     || matches!(
@@ -407,66 +379,4 @@ fn native_and_source_blob_deletion_scales_subquadratically_and_rolls_back() {
         }
         conn.execute_batch("ANALYZE").unwrap();
     }
-}
-
-#[test]
-fn python_reverse_input_migration_preserves_populated_import_events() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=ON;
-        CREATE TABLE blobs(id INTEGER PRIMARY KEY);
-        CREATE TABLE resolution_sites(blob_id INTEGER,site INTEGER,PRIMARY KEY(blob_id,site));
-        CREATE TABLE python_unit_summary_imports(summary_id INTEGER,target_container TEXT,requested_name TEXT,form TEXT,member_ordinal INTEGER,import_site INTEGER);
-        INSERT INTO blobs VALUES(1);
-        INSERT INTO resolution_sites VALUES(1,1),(1,2);").unwrap();
-    conn.execute_batch(include_str!(
-        "../../../migrations/cache/0199-temporal-binding-inputs.sql"
-    ))
-    .unwrap();
-    conn.execute_batch(
-        "INSERT INTO resolution_binding_scopes VALUES(1,0,NULL);
-        INSERT INTO resolution_binding_slots VALUES(1,1,0,'alias',0);
-        INSERT INTO resolution_binding_events VALUES(1,0,1,1,5,1,NULL,0,0,1,0);
-        INSERT INTO python_binding_source VALUES(1,3);
-        INSERT INTO python_binding_imports VALUES(1,2,1,0,1,0);",
-    )
-    .unwrap();
-    conn.execute_batch(include_str!(
-        "../../../migrations/cache/0200-python-reverse-inputs.sql"
-    ))
-    .unwrap();
-    let source: Option<i64> = conn
-        .query_row(
-            "SELECT source_reference FROM resolution_binding_events WHERE blob_id=1 AND event=0",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(source, None);
-    let event: i64 = conn
-        .query_row(
-            "SELECT binding_event FROM python_binding_imports WHERE blob_id=1 AND import_site=2",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(event, 0);
-    conn.execute(
-        "UPDATE resolution_binding_events SET source_reference=2 WHERE blob_id=1 AND event=0",
-        [],
-    )
-    .unwrap();
-    assert!(
-        conn.execute(
-            "UPDATE resolution_binding_events SET source_reference=3 WHERE blob_id=1 AND event=0",
-            []
-        )
-        .is_err()
-    );
-    assert_eq!(
-        conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .unwrap(),
-        0
-    );
 }

@@ -5,14 +5,13 @@ use std::thread::ThreadId;
 
 use crate::CancellationToken;
 use crate::analyzer::i_analyzer::{capture_query_reads, replay_query_reads};
+use crate::analyzer::operation::stage::GraphStageOperation;
 use crate::analyzer::resolution::FactResolutionBatchSummary;
 use crate::analyzer::resolution::local_identity::ResolutionIdentityTranslation;
-use crate::analyzer::resolution::worker_transport::WorkerAnswer;
-use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+use crate::analyzer::semantic_model::SemanticModelInput;
+use crate::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 use crate::analyzer::store::resolution_operation::graph_stage::*;
-use crate::analyzer::store::resolution_operation::{
-    SelectedResolutionContextMetrics, SelectedResolutionOperation,
-};
+use crate::analyzer::store::worker_transport::WorkerAnswer;
 use crate::analyzer::{AnalyzerQueryScope, IAnalyzer, ProjectFile, ReadAttribution, ReadLedger};
 use brokk_bifrost_store_api::error::Result;
 use brokk_bifrost_store_api::selection::SelectedResolutionOperationOutcome;
@@ -22,8 +21,7 @@ use brokk_bifrost_store_api::selection::SelectedResolutionOperationOutcome;
 /// existing query memos and read-failure/tier recorders remain active too.
 struct WorkerAnalyzerState {
     owner: ThreadId,
-    snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
-    overlay: crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead,
+    input: SemanticModelInput,
 }
 
 struct AnalyzerGraphAdapter<'a, A> {
@@ -56,7 +54,7 @@ impl<A: GraphStageAdapter> GraphStageAdapter for AnalyzerGraphAdapter<'_, A> {
 
     fn units(
         &self,
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn GraphStageOperation<'_>,
         files: &[ProjectFile],
         cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOutcome<GraphStageAdmission<Self::Unit>>> {
@@ -65,19 +63,19 @@ impl<A: GraphStageAdapter> GraphStageAdapter for AnalyzerGraphAdapter<'_, A> {
 
     fn helper_tables<'stage>(
         &self,
-        operation: &'stage SelectedResolutionOperation<'_, '_>,
+        operation: &'stage dyn GraphStageOperation<'_>,
         unit: &Self::Unit,
     ) -> Result<Self::HelperTables<'stage>> {
         self.adapter.helper_tables(operation, unit)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_unit<'operation, 'store, 'input>(
+    fn run_unit<'operation, 'input>(
         &self,
-        operation: &'operation SelectedResolutionOperation<'store, 'input>,
+        operation: &'operation dyn GraphStageOperation<'input>,
         unit: &Self::Unit,
         files: &[ProjectFile],
-        guard: &mut GraphStageGuard<'operation, 'store, Self::HelperTables<'operation>>,
+        guard: &mut GraphStageGuard<'operation, Self::HelperTables<'operation>>,
         maximum_batch_size: usize,
         cancellation: &CancellationToken,
         context_metrics: &mut SelectedResolutionContextMetrics,
@@ -100,16 +98,8 @@ impl<A: GraphStageAdapter> GraphStageAdapter for AnalyzerGraphAdapter<'_, A> {
             && state.owner != std::thread::current().id()
         {
             let _cancellation = AnalyzerQueryScope::with_cancellation(self.analyzer, cancellation);
-            let _snapshot = AnalyzerQueryScope::with_active_semantic_model_snapshot(
-                self.analyzer,
-                state.snapshot.clone(),
-            );
-            // An explicit overlay can be newer than the snapshot override;
-            // install the owner's effective overlay last to retain precedence.
-            let _overlay = AnalyzerQueryScope::with_frozen_semantic_model_overlay(
-                self.analyzer,
-                state.overlay.clone(),
-            );
+            let _models =
+                AnalyzerQueryScope::with_semantic_model_input(self.analyzer, state.input.clone());
             let (outcome, reads) = capture_query_reads(self.analyzer, work);
             (outcome?, Some(reads))
         } else {
@@ -138,7 +128,7 @@ impl<A: GraphStageAdapter> GraphStageAdapter for AnalyzerGraphAdapter<'_, A> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_analyzer_graph_stages<A: GraphStageAdapter>(
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn GraphStageOperation<'_>,
     analyzer: &dyn IAnalyzer,
     adapter: &A,
     files: &[ProjectFile],
@@ -153,8 +143,7 @@ pub(crate) fn run_analyzer_graph_stages<A: GraphStageAdapter>(
     let _attribution = ReadAttribution::for_request().install();
     let worker_state = (worker_count > 1).then(|| WorkerAnalyzerState {
         owner: std::thread::current().id(),
-        snapshot: analyzer.active_semantic_model_snapshot(),
-        overlay: analyzer.semantic_model_overlay_read(),
+        input: SemanticModelInput::capture(analyzer),
     });
     run_graph_stages(
         operation,
@@ -182,11 +171,10 @@ mod tests {
     use super::*;
     use crate::analyzer::read_ledger::ReadKey;
     use crate::analyzer::semantic::ids::StableDigest;
-    use crate::analyzer::store::AnalyzerStore;
-    use crate::analyzer::store::resolution_operation::{
+    use crate::analyzer::{Language, MultiAnalyzer, TestProject};
+    use brokk_bifrost_store::analyzer::store::resolution_operation::{
         SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
     };
-    use crate::analyzer::{Language, MultiAnalyzer, TestProject};
     use brokk_bifrost_store_api::snapshot::{WorkspaceId, WorkspaceSnapshots};
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::mpsc;
@@ -207,7 +195,7 @@ mod tests {
 
         fn units(
             &self,
-            _: &SelectedResolutionOperation<'_, '_>,
+            _: &dyn GraphStageOperation<'_>,
             _: &[ProjectFile],
             _: &CancellationToken,
         ) -> Result<SelectedResolutionOperationOutcome<GraphStageAdmission<()>>> {
@@ -222,20 +210,16 @@ mod tests {
             ))
         }
 
-        fn helper_tables(
-            &self,
-            _: &SelectedResolutionOperation<'_, '_>,
-            _: &(),
-        ) -> Result<Helpers> {
+        fn helper_tables(&self, _: &dyn GraphStageOperation<'_>, _: &()) -> Result<Helpers> {
             unreachable!("empty admission has no units")
         }
 
-        fn run_unit<'operation, 'store, 'input>(
+        fn run_unit<'operation, 'input>(
             &self,
-            _: &'operation SelectedResolutionOperation<'store, 'input>,
+            _: &'operation dyn GraphStageOperation<'input>,
             _: &(),
             _: &[ProjectFile],
-            _: &mut GraphStageGuard<'operation, 'store, Helpers>,
+            _: &mut GraphStageGuard<'operation, Helpers>,
             _: usize,
             _: &CancellationToken,
             _: &mut SelectedResolutionContextMetrics,
@@ -282,7 +266,9 @@ mod tests {
                     });
                     let root = tempfile::tempdir().unwrap();
                     let project = TestProject::new(root.path(), Language::Rust);
-                    let store = AnalyzerStore::open_ephemeral().unwrap();
+                    let store =
+                        brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral()
+                            .unwrap();
                     let workspace = WorkspaceId("graph-owner-attribution".into());
                     let snapshots = WorkspaceSnapshots::default();
                     let cancellation = CancellationToken::default();
@@ -300,7 +286,7 @@ mod tests {
                         panic!("empty selected operation must be ready");
                     };
                     let result = run_analyzer_graph_stages(
-                        &operation,
+                        &*operation,
                         analyzer,
                         &ReplayAdapter {
                             analyzer,

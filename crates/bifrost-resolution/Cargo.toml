@@ -1,0 +1,64 @@
+[package]
+name = "brokk-bifrost-resolution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = true
+exclude = ["tests/**"]
+rust-version.workspace = true
+description = "Storage-independent resolution engine shared by brokk-bifrost-store and brokk-bifrost-analysis"
+readme = "README.md"
+
+[lib]
+name = "brokk_bifrost_resolution"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+randomized-hash = ["brokk-bifrost-core/randomized-hash"]
+test-support = [
+    "brokk-bifrost-resolution-api/test-support",
+    "brokk-bifrost-core/test-support",
+    "brokk-bifrost-jvm/test-support",
+    "brokk-bifrost-rust/test-support",
+    "brokk-bifrost-store-api/test-support",
+    "dep:tree-sitter-go",
+    "dep:tree-sitter-java",
+    "dep:tree-sitter-rust",
+]
+
+[dependencies]
+brokk-bifrost-resolution-api = { path = "../bifrost-resolution-api", version = "=0.16.0" }
+brokk-bifrost-semantic-model = { path = "../bifrost-semantic-model", version = "=0.16.0" }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0" }
+brokk-bifrost-semantic = { path = "../bifrost-semantic", version = "=0.16.0" }
+brokk-bifrost-go = { path = "../bifrost-go", version = "=0.16.0" }
+brokk-bifrost-jvm = { path = "../bifrost-jvm", version = "=0.16.0" }
+brokk-bifrost-python = { path = "../bifrost-python", version = "=0.16.0" }
+brokk-bifrost-rust = { path = "../bifrost-rust", version = "=0.16.0" }
+brokk-bifrost-store-api.workspace = true
+serde_json = "1.0.145"
+tempfile = "3.23.0"
+tree-sitter = "0.25.10"
+tree-sitter-go = { version = "0.25.0", optional = true }
+tree-sitter-java = { version = "0.23.5", optional = true }
+tree-sitter-rust = { package = "brokk-tree-sitter-rust", version = "=0.24.8", optional = true }
+workspace-hack.workspace = true
+
+[dev-dependencies]
+brokk-bifrost-resolution-api = { path = "../bifrost-resolution-api", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-store-api = { workspace = true, features = ["test-support"] }
+brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
+proptest = "1.11"
+tree-sitter-go = "0.25.0"
+tree-sitter-java = "0.23.5"
+tree-sitter-rust = { package = "brokk-tree-sitter-rust", version = "=0.24.8" }
+brokk-bifrost-jvm = { path = "../bifrost-jvm", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-rust = { path = "../bifrost-rust", version = "=0.16.0", features = ["test-support"] }

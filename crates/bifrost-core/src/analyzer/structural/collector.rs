@@ -14,7 +14,7 @@ use super::spec::{
     PendingRoleTarget, PendingRoleTargetKind, RoleSink, RoleSinkParts, RoleSinkStop, StructuralSpec,
 };
 use crate::analyzer::source_facts::PrimarySourceFactCollector;
-use crate::analyzer::tree_walk::{ParentIndex, collect_parse_errors, node_range};
+use crate::analyzer::tree_walk::{ParentIndex, node_range};
 use crate::cancellation::CancellationToken;
 use crate::compact_graph::CompactRowsBuilder;
 use crate::hash::HashMap;
@@ -24,6 +24,46 @@ use tree_sitter::Node;
 pub enum StructuralFactCollectorStop {
     Exceeded,
     Cancelled,
+    IndexOverflow,
+    MissingPreprocessor,
+    Memory(crate::execution_memory_budget::MemoryBudgetExceeded),
+}
+
+fn structural_fact_id(index: usize) -> Result<u32, StructuralFactCollectorStop> {
+    // The row also stores an exclusive subtree end, so even the next count
+    // (not just this row's index) must be representable.
+    let count = index
+        .checked_add(1)
+        .and_then(|count| u32::try_from(count).ok())
+        .ok_or(StructuralFactCollectorStop::IndexOverflow)?;
+    Ok(count - 1)
+}
+
+fn push_admitted<T>(
+    admission: &mut Option<&mut dyn super::admission::StructuralAdmission>,
+    values: &mut Vec<T>,
+    value: T,
+) -> Result<(), StructuralFactCollectorStop> {
+    if let Some(admission) = admission {
+        super::admission::try_push(values, value, *admission)
+            .map_err(StructuralFactCollectorStop::Memory)
+    } else {
+        values.push(value);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn structural_fact_id_leaves_room_for_exclusive_subtree_end() {
+    assert!(matches!(
+        structural_fact_id(u32::MAX as usize - 1),
+        Ok(value) if value == u32::MAX - 1
+    ));
+    assert!(matches!(
+        structural_fact_id(u32::MAX as usize),
+        Err(StructuralFactCollectorStop::IndexOverflow)
+    ));
 }
 
 enum PendingOccurrenceTarget {
@@ -41,6 +81,7 @@ struct PendingOccurrence {
 pub struct StructuralFactCollector<'a, 'tree> {
     spec: &'a dyn StructuralSpec,
     hooks: Option<&'a dyn super::spec::StructuralFileHooks<'tree>>,
+    preprocessor: Option<&'a dyn crate::analyzer::prepared_syntax::SourcePreprocessor>,
     source: &'a str,
     context: &'a CallSiteContext,
     /// AST parents for the tree being walked.
@@ -61,6 +102,7 @@ pub struct StructuralFactCollector<'a, 'tree> {
     pending_occurrence_roles: Vec<PendingOccurrence>,
     coverage: Vec<(u32, Role, RoleCoverage, Option<Span>)>,
     role_count: usize,
+    admission: Option<&'a mut dyn super::admission::StructuralAdmission>,
 }
 
 impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
@@ -75,6 +117,7 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
         Self {
             spec,
             hooks: None,
+            preprocessor: None,
             source,
             context,
             parents,
@@ -87,7 +130,18 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
             pending_occurrence_roles: Vec::new(),
             coverage: Vec::new(),
             role_count: 0,
+            admission: None,
         }
+    }
+
+    /// Attach a construction owner, which must outlive this collector and its
+    /// assembled rows. The supplied parent index must initially be empty.
+    pub fn with_admission(
+        mut self,
+        admission: &'a mut dyn super::admission::StructuralAdmission,
+    ) -> Self {
+        self.admission = Some(admission);
+        self
     }
 
     pub fn with_file_hooks(
@@ -96,6 +150,26 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
     ) -> Self {
         self.hooks = hooks;
         self
+    }
+
+    /// Reuse the source-local preprocessing already held by a prepared tree.
+    pub fn with_preprocessor(
+        mut self,
+        preprocessor: Option<&'a dyn crate::analyzer::prepared_syntax::SourcePreprocessor>,
+    ) -> Self {
+        self.preprocessor = preprocessor;
+        self
+    }
+
+    fn check_preprocessor(&self) -> Result<(), StructuralFactCollectorStop> {
+        if self.admission.is_some()
+            && self.spec.requires_preprocessor()
+            && self.preprocessor.is_none()
+        {
+            Err(StructuralFactCollectorStop::MissingPreprocessor)
+        } else {
+            Ok(())
+        }
     }
 
     /// Normalize an ordinary parser event with the language-owned kind table
@@ -107,7 +181,13 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
         kinds: &super::spec::CompiledKinds,
         source_facts: &mut PrimarySourceFactCollector<'_>,
     ) -> Result<Option<u32>, StructuralFactCollectorStop> {
-        self.record_children(node);
+        if let Some(admission) = &mut self.admission {
+            self.parents
+                .try_record_children(node, *admission)
+                .map_err(StructuralFactCollectorStop::Memory)?;
+        } else {
+            self.record_children(node);
+        }
         let spec = self.spec;
         let Some(kind) = node
             .is_named()
@@ -128,7 +208,8 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
         let fact_id = self.enter(node, kind, enclosing, source_facts)?;
         let mut sink = self.role_sink(source_facts);
         spec.extract(node, kind, &mut sink);
-        self.accept_roles(fact_id, sink.into_parts())?;
+        let parts = sink.into_parts();
+        self.accept_roles(fact_id, parts)?;
         Ok(Some(fact_id))
     }
 
@@ -143,7 +224,12 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
         kinds: &super::spec::CompiledKinds,
         source_facts: &mut PrimarySourceFactCollector<'_>,
     ) -> Result<(), StructuralFactCollectorStop> {
-        let mut stack = vec![(root, enclosing)];
+        if self.is_cancelled() {
+            return Err(StructuralFactCollectorStop::Cancelled);
+        }
+        self.check_preprocessor()?;
+        let mut stack = Vec::new();
+        push_admitted(&mut self.admission, &mut stack, (root, enclosing))?;
         while let Some((node, enclosing)) = stack.pop() {
             if self.is_cancelled() {
                 return Err(StructuralFactCollectorStop::Cancelled);
@@ -151,16 +237,31 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
             let parent = self.enter_syntax(node, enclosing, kinds, source_facts)?;
             if let Some(children) = forest.children(node.id()) {
                 for child in children.rev() {
-                    self.record_embedded_parent(child, node);
-                    stack.push((child, parent));
+                    if let Some(admission) = &mut self.admission {
+                        self.parents
+                            .try_record_parent(child, node, *admission)
+                            .map_err(StructuralFactCollectorStop::Memory)?;
+                    } else {
+                        self.record_embedded_parent(child, node);
+                    }
+                    push_admitted(&mut self.admission, &mut stack, (child, parent))?;
                 }
             } else {
-                crate::analyzer::tree_walk::push_named_children_reversed_as(
-                    node,
-                    &mut stack,
-                    |child| (child, parent),
-                );
+                let first = stack.len();
+                for child in crate::analyzer::tree_walk::named_children_iter(node) {
+                    push_admitted(&mut self.admission, &mut stack, (child, parent))?;
+                }
+                stack[first..].reverse();
             }
+        }
+        let stack_bytes = crate::allocation_size::conservative_heap_bytes(
+            stack
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Node<'tree>, Option<u32>)>()),
+        );
+        drop(stack);
+        if let Some(admission) = &mut self.admission {
+            admission.release(stack_bytes);
         }
         Ok(())
     }
@@ -225,9 +326,19 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
             range
         );
 
-        let fact_id = u32::try_from(self.nodes.len())
-            .expect("structural fact ids must fit in a u32 before allocation");
-        let occurrence = source_facts.intern_node(node);
+        let fact_id = structural_fact_id(self.nodes.len())?;
+        let occurrence = if let Some(admission) = &mut self.admission {
+            source_facts
+                .try_intern_node_with_admission(
+                    node,
+                    crate::analyzer::source_facts::SourceOccurrenceProvenance::PrimaryNode,
+                    *admission,
+                )
+                .map_err(StructuralFactCollectorStop::Memory)?
+        } else {
+            source_facts.try_intern_node(node)
+        }
+        .ok_or(StructuralFactCollectorStop::IndexOverflow)?;
         let boolean_value = if normalized_kind == NormalizedKind::BooleanLiteral {
             let value = self.spec.boolean_literal_value(node);
             assert!(
@@ -257,15 +368,33 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
             .then(|| self.spec.async_callable_value(node))
             .flatten();
         let string_value = if normalized_kind == NormalizedKind::StringLiteral {
-            let value = self.spec.string_literal_value(node, self.source);
+            let value = self
+                .spec
+                .try_string_literal_value(
+                    node,
+                    self.source,
+                    self.admission
+                        .as_mut()
+                        .map(|a| &mut **a as &mut dyn super::admission::StructuralAdmission),
+                )
+                .map_err(StructuralFactCollectorStop::Memory)?;
             let requires_string_value = self.spec.supports_string_literal_value()
                 && matches!(node.kind(), "string_literal" | "raw_string_literal");
+            let value_may_be_absent = if value.is_none() && requires_string_value {
+                self.spec
+                    .try_string_literal_value_may_be_absent(
+                        node,
+                        self.source,
+                        self.admission
+                            .as_mut()
+                            .map(|a| &mut **a as &mut dyn super::admission::StructuralAdmission),
+                    )
+                    .map_err(StructuralFactCollectorStop::Memory)?
+            } else {
+                false
+            };
             assert!(
-                value.is_some()
-                    || !requires_string_value
-                    || self
-                        .spec
-                        .string_literal_value_may_be_absent(node, self.source),
+                value.is_some() || !requires_string_value || value_may_be_absent,
                 "{} structural adapter declares string-literal value support but grammar node {} has no exact value",
                 self.spec.language().config_label(),
                 node.grammar_name()
@@ -277,12 +406,32 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
         let assignment_shape = (normalized_kind == NormalizedKind::Assignment)
             .then(|| self.spec.assignment_shape(node))
             .flatten();
-        let integer_literal_value = (normalized_kind == NormalizedKind::NumericLiteral)
-            .then(|| self.spec.integer_literal_value(node, self.source))
-            .flatten();
-        let duplicate_key = (normalized_kind == NormalizedKind::ObjectProperty)
-            .then(|| self.spec.duplicate_dictionary_key(node, self.source))
-            .flatten();
+        let integer_literal_value = if normalized_kind == NormalizedKind::NumericLiteral {
+            self.spec
+                .try_integer_literal_value(
+                    node,
+                    self.source,
+                    self.admission.as_mut().map(|owner| {
+                        &mut **owner as &mut dyn super::admission::StructuralAdmission
+                    }),
+                )
+                .map_err(StructuralFactCollectorStop::Memory)?
+        } else {
+            None
+        };
+        let duplicate_key = if normalized_kind == NormalizedKind::ObjectProperty {
+            self.spec
+                .try_duplicate_dictionary_key(
+                    node,
+                    self.source,
+                    self.admission.as_mut().map(|owner| {
+                        &mut **owner as &mut dyn super::admission::StructuralAdmission
+                    }),
+                )
+                .map_err(StructuralFactCollectorStop::Memory)?
+        } else {
+            None
+        };
         let (call_site, unsafe_context) = if normalized_kind.satisfies(NormalizedKind::Call) {
             let mut work = 0usize;
             // Keep the reserved node admission available after the syntax walk.
@@ -300,11 +449,17 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
                 }
                 Ok(())
             };
+            let admission = self
+                .admission
+                .as_mut()
+                .map(|owner| &mut **owner as &mut dyn super::admission::StructuralAdmission);
             let provenance = match self.hooks {
-                Some(hooks) => hooks.callee_provenance(node, self.source, &mut charge)?,
+                Some(hooks) => {
+                    hooks.callee_provenance(node, self.source, &mut charge, admission)?
+                }
                 None => self
                     .spec
-                    .callee_provenance(node, self.source, &mut charge)?,
+                    .callee_provenance(node, self.source, &mut charge, admission)?,
             };
             let unsafe_context = self.spec.unsafe_context_value(node, &mut charge)?;
             self.max_work_items -= work;
@@ -337,145 +492,298 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
                 normalized_kind
             );
         }
-        self.node_ranges.push(Span {
-            start_byte: range.start_byte,
-            end_byte: range.end_byte,
-        });
-        self.nodes.push(NormalizedNode {
-            kind: normalized_kind,
-            secondary_kind,
-            occurrence,
-            boolean_value,
-            parenthesized,
-            assignment_shape,
-            integer_literal_value,
-            duplicate_key,
-            is_async,
-            unsafe_context,
-            declaration_attributes: self.spec.declaration_attributes(node, self.source),
-            string_value,
-            construct: self
-                .spec
-                .generator_construct_with_context(node, normalized_kind, self.source, self.context)
-                .map(str::to_owned),
-            parent: enclosing_normalized_id,
-            name: None,
-            extra_names: Vec::new(),
-            subtree_end: fact_id + 1,
-            call_site,
-        });
-        self.pending_roles.push(Vec::new());
+        push_admitted(
+            &mut self.admission,
+            &mut self.node_ranges,
+            Span {
+                start_byte: range.start_byte,
+                end_byte: range.end_byte,
+            },
+        )?;
+        let construct = self.spec.generator_construct_with_context(
+            node,
+            normalized_kind,
+            self.source,
+            self.context,
+        );
+        if let (Some(admission), Some(construct)) = (&mut self.admission, construct) {
+            super::admission::reserve_array::<u8>(construct.len(), *admission)
+                .map_err(StructuralFactCollectorStop::Memory)?;
+        }
+        let declaration_attributes = self
+            .spec
+            .declaration_attributes(
+                node,
+                self.source,
+                self.admission
+                    .as_mut()
+                    .map(|a| &mut **a as &mut dyn super::admission::StructuralAdmission),
+            )
+            .map_err(StructuralFactCollectorStop::Memory)?;
+        push_admitted(
+            &mut self.admission,
+            &mut self.nodes,
+            NormalizedNode {
+                kind: normalized_kind,
+                secondary_kind,
+                occurrence,
+                boolean_value,
+                parenthesized,
+                assignment_shape,
+                integer_literal_value,
+                duplicate_key,
+                is_async,
+                unsafe_context,
+                declaration_attributes,
+                string_value,
+                construct: construct.map(str::to_owned),
+                parent: enclosing_normalized_id,
+                name: None,
+                extra_names: Vec::new(),
+                subtree_end: fact_id + 1,
+                call_site,
+            },
+        )?;
+        push_admitted(&mut self.admission, &mut self.pending_roles, Vec::new())?;
+        let previous = if let Some(admission) = &mut self.admission {
+            super::admission::try_insert(&mut self.fact_by_ast_node, node.id(), fact_id, *admission)
+                .map_err(StructuralFactCollectorStop::Memory)?
+        } else {
+            self.fact_by_ast_node.insert(node.id(), fact_id)
+        };
         assert!(
-            self.fact_by_ast_node.insert(node.id(), fact_id).is_none(),
+            previous.is_none(),
             "one AST node must produce at most one normalized fact"
         );
 
-        let embedded_facts =
+        let (embedded_facts, embedded_construct_bytes) = {
+            let mut sink = super::spec::EmbeddedLeafSink::new(
+                self.admission
+                    .as_deref_mut()
+                    .map(|admission| admission as &mut dyn super::admission::StructuralAdmission),
+            );
             self.spec
-                .embedded_leaf_facts(node, normalized_kind, self.source, self.cancellation);
-        if self.is_cancelled() {
-            return Err(StructuralFactCollectorStop::Cancelled);
-        }
-        let embedded_base = u32::try_from(self.nodes.len())
-            .expect("embedded structural fact ids must fit in a u32 before allocation");
-        for (embedded_index, embedded) in embedded_facts.iter().enumerate() {
-            debug_assert!(
-                self.spec.emits_kind(embedded.kind),
-                "{} emits unlisted embedded structural kind {:?}",
-                self.spec.language().config_label(),
-                embedded.kind
-            );
-            assert!(
-                range.start_byte <= embedded.range.start_byte
-                    && embedded.range.end_byte <= range.end_byte,
-                "embedded fact range {:?} must be contained by anchor {:?}",
-                embedded.range,
-                range
-            );
-            assert!(
-                self.source.is_char_boundary(embedded.range.start_byte)
-                    && self.source.is_char_boundary(embedded.range.end_byte),
-                "embedded fact range {:?} must use UTF-8 boundaries",
-                embedded.range
-            );
-            if let Some(parent) = embedded.parent {
-                assert!(
-                    parent < embedded_index,
-                    "embedded fact {embedded_index} must refer to an earlier local parent {parent}"
+                .embedded_leaf_facts(
+                    node,
+                    normalized_kind,
+                    self.source,
+                    self.cancellation,
+                    &mut sink,
+                )
+                .map_err(StructuralFactCollectorStop::Memory)?;
+            sink.finish_with_charges()
+        };
+        let embedded_result = (|| -> Result<(), StructuralFactCollectorStop> {
+            if self.is_cancelled() {
+                return Err(StructuralFactCollectorStop::Cancelled);
+            }
+            let embedded_base = u32::try_from(self.nodes.len())
+                .map_err(|_| StructuralFactCollectorStop::IndexOverflow)?;
+            for (embedded_index, embedded) in embedded_facts.iter().enumerate() {
+                debug_assert!(
+                    self.spec.emits_kind(embedded.kind),
+                    "{} emits unlisted embedded structural kind {:?}",
+                    self.spec.language().config_label(),
+                    embedded.kind
                 );
-                let parent_fact = &embedded_facts[parent];
                 assert!(
-                    parent_fact.range.start_byte <= embedded.range.start_byte
-                        && embedded.range.end_byte <= parent_fact.range.end_byte,
-                    "embedded fact range {:?} must be contained by embedded parent {:?}",
+                    range.start_byte <= embedded.range.start_byte
+                        && embedded.range.end_byte <= range.end_byte,
+                    "embedded fact range {:?} must be contained by anchor {:?}",
                     embedded.range,
-                    parent_fact.range
+                    range
                 );
+                assert!(
+                    self.source.is_char_boundary(embedded.range.start_byte)
+                        && self.source.is_char_boundary(embedded.range.end_byte),
+                    "embedded fact range {:?} must use UTF-8 boundaries",
+                    embedded.range
+                );
+                if let Some(parent) = embedded.parent {
+                    assert!(
+                        parent < embedded_index,
+                        "embedded fact {embedded_index} must refer to an earlier local parent {parent}"
+                    );
+                    let parent_fact = &embedded_facts[parent];
+                    assert!(
+                        parent_fact.range.start_byte <= embedded.range.start_byte
+                            && embedded.range.end_byte <= parent_fact.range.end_byte,
+                        "embedded fact range {:?} must be contained by embedded parent {:?}",
+                        embedded.range,
+                        parent_fact.range
+                    );
+                }
+                self.admit()?;
+                let embedded_id = structural_fact_id(self.nodes.len())?;
+                let occurrence = if let Some(admission) = &mut self.admission {
+                    source_facts
+                        .try_intern_range_with_admission(
+                            embedded.range,
+                            crate::analyzer::source_facts::SourceOccurrenceProvenance::Embedded,
+                            *admission,
+                        )
+                        .map_err(StructuralFactCollectorStop::Memory)?
+                } else {
+                    source_facts.try_intern_embedded(embedded.range)
+                }
+                .ok_or(StructuralFactCollectorStop::IndexOverflow)?;
+                if let (Some(admission), Some(construct)) =
+                    (&mut self.admission, &embedded.construct)
+                {
+                    super::admission::reserve_array::<u8>(construct.len(), *admission)
+                        .map_err(StructuralFactCollectorStop::Memory)?;
+                }
+                push_admitted(
+                    &mut self.admission,
+                    &mut self.node_ranges,
+                    Span {
+                        start_byte: embedded.range.start_byte,
+                        end_byte: embedded.range.end_byte,
+                    },
+                )?;
+                push_admitted(
+                    &mut self.admission,
+                    &mut self.nodes,
+                    NormalizedNode {
+                        kind: embedded.kind,
+                        secondary_kind: None,
+                        occurrence,
+                        boolean_value: None,
+                        parenthesized: None,
+                        assignment_shape: None,
+                        integer_literal_value: None,
+                        duplicate_key: None,
+                        is_async: None,
+                        unsafe_context: None,
+                        declaration_attributes: None,
+                        string_value: None,
+                        construct: embedded.construct.clone(),
+                        parent: Some(match embedded.parent {
+                            Some(parent) => embedded_base
+                                .checked_add(
+                                    u32::try_from(parent)
+                                        .map_err(|_| StructuralFactCollectorStop::IndexOverflow)?,
+                                )
+                                .ok_or(StructuralFactCollectorStop::IndexOverflow)?,
+                            None => fact_id,
+                        }),
+                        name: None,
+                        extra_names: Vec::new(),
+                        subtree_end: embedded_id + 1,
+                        call_site: None,
+                    },
+                )?;
+                push_admitted(&mut self.admission, &mut self.pending_roles, Vec::new())?;
+                if let Some(role) = embedded.occurrence_role {
+                    push_admitted(
+                        &mut self.admission,
+                        &mut self.pending_occurrence_roles,
+                        PendingOccurrence {
+                            target: PendingOccurrenceTarget::Fact(embedded_id),
+                            role,
+                        },
+                    )?;
+                }
             }
-            self.admit()?;
-            let embedded_id = u32::try_from(self.nodes.len())
-                .expect("embedded structural fact ids must fit in a u32 before allocation");
-            let occurrence = source_facts.intern_embedded(embedded.range);
-            self.node_ranges.push(Span {
-                start_byte: embedded.range.start_byte,
-                end_byte: embedded.range.end_byte,
-            });
-            self.nodes.push(NormalizedNode {
-                kind: embedded.kind,
-                secondary_kind: None,
-                occurrence,
-                boolean_value: None,
-                parenthesized: None,
-                assignment_shape: None,
-                integer_literal_value: None,
-                duplicate_key: None,
-                is_async: None,
-                unsafe_context: None,
-                declaration_attributes: None,
-                string_value: None,
-                construct: embedded.construct.clone(),
-                parent: Some(
-                    embedded
-                        .parent
-                        .map_or(fact_id, |parent| embedded_base + parent as u32),
-                ),
-                name: None,
-                extra_names: Vec::new(),
-                subtree_end: embedded_id + 1,
-                call_site: None,
-            });
-            self.pending_roles.push(Vec::new());
-            if let Some(role) = embedded.occurrence_role {
-                self.pending_occurrence_roles.push(PendingOccurrence {
-                    target: PendingOccurrenceTarget::Fact(embedded_id),
-                    role,
-                });
+            for (embedded_index, embedded) in embedded_facts.iter().enumerate().rev() {
+                let embedded_id = embedded_base
+                    .checked_add(
+                        u32::try_from(embedded_index)
+                            .map_err(|_| StructuralFactCollectorStop::IndexOverflow)?,
+                    )
+                    .ok_or(StructuralFactCollectorStop::IndexOverflow)?;
+                let parent_id = match embedded.parent {
+                    Some(parent) => embedded_base
+                        .checked_add(
+                            u32::try_from(parent)
+                                .map_err(|_| StructuralFactCollectorStop::IndexOverflow)?,
+                        )
+                        .ok_or(StructuralFactCollectorStop::IndexOverflow)?,
+                    None => fact_id,
+                };
+                self.nodes[parent_id as usize].subtree_end = self.nodes[parent_id as usize]
+                    .subtree_end
+                    .max(self.nodes[embedded_id as usize].subtree_end);
             }
+            Ok(())
+        })();
+        let embedded_bytes = crate::allocation_size::conservative_heap_bytes(
+            embedded_facts
+                .capacity()
+                .saturating_mul(std::mem::size_of::<super::spec::EmbeddedLeafFact>()),
+        );
+        drop(embedded_facts);
+        if let Some(admission) = &mut self.admission {
+            admission.release(embedded_bytes);
+            admission.release(embedded_construct_bytes);
         }
-        for (embedded_index, embedded) in embedded_facts.iter().enumerate().rev() {
-            let embedded_id = embedded_base + embedded_index as u32;
-            let parent_id = embedded
-                .parent
-                .map_or(fact_id, |parent| embedded_base + parent as u32);
-            self.nodes[parent_id as usize].subtree_end = self.nodes[parent_id as usize]
-                .subtree_end
-                .max(self.nodes[embedded_id as usize].subtree_end);
+        embedded_result?;
+        let spec = self.spec;
+        let mut sink = self.role_sink(source_facts);
+        if normalized_kind.satisfies(NormalizedKind::Loop) && !node.has_error() {
+            sink.loop_roles(spec, node);
         }
+        let (_, _, roles, _, _, stop) = sink.into_parts();
+        match stop {
+            Some(RoleSinkStop::Exceeded) => return Err(StructuralFactCollectorStop::Exceeded),
+            Some(RoleSinkStop::Cancelled) => return Err(StructuralFactCollectorStop::Cancelled),
+            Some(RoleSinkStop::IndexOverflow) => {
+                return Err(StructuralFactCollectorStop::IndexOverflow);
+            }
+            Some(RoleSinkStop::Memory(error)) => {
+                return Err(StructuralFactCollectorStop::Memory(error));
+            }
+            None => {}
+        }
+        self.role_count = self.role_count.saturating_add(roles.len());
+        self.extend_pending_roles(fact_id, roles)?;
+
         Ok(fact_id)
+    }
+
+    fn extend_pending_roles(
+        &mut self,
+        fact_id: u32,
+        roles: Vec<PendingRoleTarget>,
+    ) -> Result<(), StructuralFactCollectorStop> {
+        let pending = &mut self.pending_roles[fact_id as usize];
+        if pending.is_empty() {
+            let previous = std::mem::replace(pending, roles);
+            if let Some(admission) = &mut self.admission {
+                let bytes = super::admission::vec_bytes::<PendingRoleTarget>(previous.capacity())
+                    .map_err(StructuralFactCollectorStop::Memory)?;
+                drop(previous);
+                admission.release(bytes);
+            }
+            return Ok(());
+        }
+        if let Some(admission) = &mut self.admission {
+            let bytes = super::admission::vec_bytes::<PendingRoleTarget>(roles.capacity())
+                .map_err(StructuralFactCollectorStop::Memory)?;
+            if !roles.is_empty() {
+                super::admission::reserve_vec(pending, roles.len(), *admission)
+                    .map_err(StructuralFactCollectorStop::Memory)?;
+            }
+            pending.extend(roles);
+            admission.release(bytes);
+        } else {
+            pending.extend(roles);
+        }
+        Ok(())
     }
 
     /// Create the temporary role sink for the fact most recently admitted.
     /// Role edges share the node admission budget and are checked before each
     /// role allocation by the sink.
     pub fn role_sink<'borrow, 'source>(
-        &'borrow self,
+        &'borrow mut self,
         source_facts: &'borrow mut PrimarySourceFactCollector<'source>,
     ) -> RoleSink<'borrow>
     where
         'a: 'borrow,
         'tree: 'borrow,
     {
-        RoleSink::new(
+        let sink = RoleSink::new(
             self.source,
             source_facts,
             self.max_work_items
@@ -483,7 +791,12 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
             self.cancellation,
             &self.parents,
         )
-        .with_call_site_context(self.context)
+        .with_call_site_context(self.context);
+        if let Some(admission) = &mut self.admission {
+            sink.with_admission(*admission)
+        } else {
+            sink
+        }
     }
 
     /// Record `node`'s visible children in the walk's parent index.
@@ -520,6 +833,12 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
         match stop {
             Some(RoleSinkStop::Exceeded) => return Err(StructuralFactCollectorStop::Exceeded),
             Some(RoleSinkStop::Cancelled) => return Err(StructuralFactCollectorStop::Cancelled),
+            Some(RoleSinkStop::IndexOverflow) => {
+                return Err(StructuralFactCollectorStop::IndexOverflow);
+            }
+            Some(RoleSinkStop::Memory(error)) => {
+                return Err(StructuralFactCollectorStop::Memory(error));
+            }
             None => {}
         }
         let fact = &mut self.nodes[fact_id as usize];
@@ -530,9 +849,16 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
             self.nodes.len().saturating_add(self.role_count) <= self.max_work_items,
             "role admission must remain within the combined structural budget"
         );
-        self.pending_roles[fact_id as usize] = roles;
+        self.extend_pending_roles(fact_id, roles)?;
         let kind = self.nodes[fact_id as usize].kind;
         let coverage_start = self.coverage.len();
+        let coverage_bytes = crate::allocation_size::conservative_heap_bytes(
+            coverage.capacity().saturating_mul(std::mem::size_of::<(
+                Role,
+                RoleCoverage,
+                Option<Span>,
+            )>()),
+        );
         for (role, outcome, container) in coverage {
             debug_assert!(role.valid_for(kind));
             debug_assert!(self.spec.certified_role_kinds(role).contains(&kind));
@@ -541,7 +867,14 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
                     .iter()
                     .any(|&(owner, existing, _, _)| owner == fact_id && existing == role)
             );
-            self.coverage.push((fact_id, role, outcome, container));
+            push_admitted(
+                &mut self.admission,
+                &mut self.coverage,
+                (fact_id, role, outcome, container),
+            )?;
+        }
+        if let Some(admission) = &mut self.admission {
+            admission.release(coverage_bytes);
         }
         for &role in COVERAGE_ROLES {
             debug_assert_eq!(
@@ -555,15 +888,24 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
                 kind
             );
         }
-        self.pending_occurrence_roles
-            .extend(
-                occurrence_roles
-                    .into_iter()
-                    .map(|pending| PendingOccurrence {
-                        target: PendingOccurrenceTarget::AstNode(pending.target_node),
-                        role: pending.role,
-                    }),
-            );
+        let occurrence_bytes = crate::allocation_size::conservative_heap_bytes(
+            occurrence_roles
+                .capacity()
+                .saturating_mul(std::mem::size_of::<super::spec::PendingOccurrenceRole>()),
+        );
+        for pending in occurrence_roles {
+            push_admitted(
+                &mut self.admission,
+                &mut self.pending_occurrence_roles,
+                PendingOccurrence {
+                    target: PendingOccurrenceTarget::AstNode(pending.target_node),
+                    role: pending.role,
+                },
+            )?;
+        }
+        if let Some(admission) = &mut self.admission {
+            admission.release(occurrence_bytes);
+        }
         Ok(())
     }
 
@@ -573,30 +915,42 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
     /// `root` is the root of the tree the walk visited. Recovered regions are
     /// read from the tree rather than from the walk's events because an
     /// `ERROR` region is exactly where the walk may have admitted no fact.
-    pub fn finish(self, root: Node<'_>) -> Result<StructuralFactRows, StructuralFactCollectorStop> {
+    pub fn finish(
+        mut self,
+        root: Node<'_>,
+    ) -> Result<StructuralFactRows, StructuralFactCollectorStop> {
         if self.is_cancelled() {
             return Err(StructuralFactCollectorStop::Cancelled);
         }
-        let mut parse_errors = Vec::new();
-        collect_parse_errors(root, &mut parse_errors);
-        let recovered_regions = parse_errors
-            .into_iter()
-            .map(|error| {
+        self.check_preprocessor()?;
+        let mut recovered_regions = Vec::new();
+        crate::analyzer::tree_walk::try_walk_tree_preorder(root, true, |node| {
+            use crate::analyzer::tree_walk::WalkControl;
+            if !node.has_error() {
+                return Ok(WalkControl::SkipChildren);
+            }
+            if node.is_error() || node.is_missing() {
+                let span = Span {
+                    start_byte: node.start_byte(),
+                    end_byte: node.end_byte().max(node.start_byte()),
+                };
                 assert!(
-                    error.range.end_byte <= self.source.len(),
+                    span.end_byte <= self.source.len(),
                     "recovered region {:?} ends past the {}-byte source",
-                    error.range,
+                    span,
                     self.source.len()
                 );
-                Span {
-                    start_byte: error.range.start_byte,
-                    end_byte: error.range.end_byte,
+                push_admitted(&mut self.admission, &mut recovered_regions, span)?;
+                if node.is_error() {
+                    return Ok(WalkControl::SkipChildren);
                 }
-            })
-            .collect();
+            }
+            Ok(WalkControl::Continue)
+        })?;
         let StructuralFactCollector {
             spec,
             source,
+            preprocessor,
             mut nodes,
             node_ranges,
             fact_by_ast_node,
@@ -605,8 +959,15 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
             mut coverage,
             role_count,
             cancellation,
+            mut admission,
+            parents,
             ..
         } = self;
+        let parent_bytes = parents.admitted_heap_bytes();
+        drop(parents);
+        if let Some(admission) = &mut admission {
+            admission.release(parent_bytes);
+        }
         for fact_id in (0..nodes.len()).rev() {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 return Err(StructuralFactCollectorStop::Cancelled);
@@ -618,10 +979,27 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
             }
         }
 
-        if coverage.iter().any(|entry| entry.3.is_some())
-            && let Some(preprocessor) = spec.preprocess(source)
+        let fallback_preprocessor = if admission.is_none()
+            && preprocessor.is_none()
+            && coverage.iter().any(|entry| entry.3.is_some())
         {
-            let regions = preprocessor.conditional_regions(source);
+            spec.preprocess(source)
+        } else {
+            None
+        };
+        if coverage.iter().any(|entry| entry.3.is_some())
+            && let Some(preprocessor) = preprocessor.or(fallback_preprocessor.as_deref())
+        {
+            let mut frame = admission
+                .as_mut()
+                .map(|a| super::admission::AdmissionFrame::new(&mut **a));
+            let regions = if let Some(frame) = &mut frame {
+                preprocessor
+                    .try_conditional_regions(source, frame)
+                    .map_err(StructuralFactCollectorStop::Memory)?
+            } else {
+                preprocessor.conditional_regions(source)
+            };
             // Activation uses source text alone; unknown symbols remain uncertain.
             // A later configuration can only decide more regions, so this
             // persisted gap can only err toward incomplete.
@@ -633,30 +1011,79 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
                 }
             }
         }
-        let mut coverage: Vec<_> = coverage
-            .into_iter()
-            .map(|(owner, role, outcome, _)| (owner, role, outcome))
-            .collect();
+        let old_coverage_bytes = crate::allocation_size::conservative_heap_bytes(
+            coverage.capacity().saturating_mul(std::mem::size_of::<(
+                u32,
+                Role,
+                RoleCoverage,
+                Option<Span>,
+            )>()),
+        );
+        let mut compact_coverage = Vec::new();
+        for (owner, role, outcome, _) in coverage {
+            push_admitted(
+                &mut admission,
+                &mut compact_coverage,
+                (owner, role, outcome),
+            )?;
+        }
+        if let Some(admission) = &mut admission {
+            admission.release(old_coverage_bytes);
+        }
+        let mut coverage = compact_coverage;
         coverage.sort_unstable_by_key(|&(owner, role, _)| (owner, role));
         // Span targets can refer to expressions parsed in an embedded forest.
         // Nodes are in preorder, so the first exact match is the outermost.
-        let mut span_targets: HashMap<(usize, usize), Option<u32>> = pending_roles
-            .iter()
-            .flatten()
-            .filter_map(|pending| match pending.target {
-                PendingRoleTargetKind::Span(span) => Some(((span.start_byte, span.end_byte), None)),
-                PendingRoleTargetKind::Node(_) => None,
-            })
-            .collect();
-        if !span_targets.is_empty() {
-            for (id, range) in node_ranges.iter().enumerate() {
-                if let Some(target) = span_targets.get_mut(&(range.start_byte, range.end_byte)) {
-                    target.get_or_insert(u32::try_from(id).expect("structural fact ids fit u32"));
+        let mut span_targets: HashMap<(usize, usize), Option<u32>> = HashMap::default();
+        for pending in pending_roles.iter().flatten() {
+            if let PendingRoleTargetKind::Span(span) = pending.target {
+                let key = (span.start_byte, span.end_byte);
+                if let Some(admission) = &mut admission {
+                    super::admission::try_insert(&mut span_targets, key, None, *admission)
+                        .map_err(StructuralFactCollectorStop::Memory)?;
+                } else {
+                    span_targets.insert(key, None);
                 }
             }
         }
+        if !span_targets.is_empty() {
+            for (id, range) in node_ranges.iter().enumerate() {
+                if let Some(target) = span_targets.get_mut(&(range.start_byte, range.end_byte)) {
+                    target.get_or_insert(
+                        u32::try_from(id)
+                            .map_err(|_| StructuralFactCollectorStop::IndexOverflow)?,
+                    );
+                }
+            }
+        }
+        if let Some(admission) = &mut admission {
+            let rows = nodes.len().checked_add(1).ok_or({
+                StructuralFactCollectorStop::Memory(
+                    crate::execution_memory_budget::MemoryBudgetExceeded {
+                        scope: crate::execution_memory_budget::MemoryBudgetScope::Request,
+                        attempted_bytes: usize::MAX,
+                        live_bytes: 0,
+                        capacity_bytes: usize::MAX,
+                    },
+                )
+            })?;
+            super::admission::reserve_array::<u32>(rows, *admission)
+                .map_err(StructuralFactCollectorStop::Memory)?;
+            super::admission::reserve_array::<RoleTarget>(role_count, *admission)
+                .map_err(StructuralFactCollectorStop::Memory)?;
+        }
+        let pending_roles_bytes = crate::allocation_size::conservative_heap_bytes(
+            pending_roles
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Vec<PendingRoleTarget>>()),
+        );
         let mut roles = CompactRowsBuilder::with_capacity(nodes.len(), role_count);
         for (owner, pending) in pending_roles.into_iter().enumerate() {
+            let pending_bytes = crate::allocation_size::conservative_heap_bytes(
+                pending
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<PendingRoleTarget>()),
+            );
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 return Err(StructuralFactCollectorStop::Cancelled);
             }
@@ -683,16 +1110,38 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
                         .last()
                         .is_some_and(|target| target.node.is_none())
                     && let Ok(index) = coverage.binary_search_by_key(
-                        &(owner as u32, pending.role),
+                        &(
+                            u32::try_from(owner)
+                                .map_err(|_| StructuralFactCollectorStop::IndexOverflow)?,
+                            pending.role,
+                        ),
                         |&(covered_owner, covered_role, _)| (covered_owner, covered_role),
                     )
                 {
                     coverage[index].2.add_gap(RoleCoverageGap::MissingTarget);
                 }
             }
+            if let Some(admission) = &mut admission {
+                admission.release(pending_bytes);
+            }
             roles.finish_row();
         }
+        if let Some(admission) = &mut admission {
+            admission.release(pending_roles_bytes);
+        }
 
+        if let Some(admission) = &mut admission {
+            super::admission::reserve_array::<(u32, OccurrenceRole)>(
+                pending_occurrence_roles.len(),
+                *admission,
+            )
+            .map_err(StructuralFactCollectorStop::Memory)?;
+        }
+        let pending_occurrence_bytes = crate::allocation_size::conservative_heap_bytes(
+            pending_occurrence_roles
+                .capacity()
+                .saturating_mul(std::mem::size_of::<PendingOccurrence>()),
+        );
         let mut occurrence_roles = Vec::with_capacity(pending_occurrence_roles.len());
         for pending in pending_occurrence_roles {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -714,6 +1163,9 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
                 occurrence_roles.push((node, pending.role));
             }
         }
+        if let Some(admission) = &mut admission {
+            admission.release(pending_occurrence_bytes);
+        }
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Err(StructuralFactCollectorStop::Cancelled);
         }
@@ -722,11 +1174,27 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Err(StructuralFactCollectorStop::Cancelled);
         }
+        if let Some(admission) = &mut admission {
+            let rows = nodes.len().checked_add(1).ok_or({
+                StructuralFactCollectorStop::Memory(
+                    crate::execution_memory_budget::MemoryBudgetExceeded {
+                        scope: crate::execution_memory_budget::MemoryBudgetScope::Request,
+                        attempted_bytes: usize::MAX,
+                        live_bytes: 0,
+                        capacity_bytes: usize::MAX,
+                    },
+                )
+            })?;
+            super::admission::reserve_array::<u32>(rows, *admission)
+                .map_err(StructuralFactCollectorStop::Memory)?;
+            super::admission::reserve_array::<OccurrenceRole>(occurrence_roles.len(), *admission)
+                .map_err(StructuralFactCollectorStop::Memory)?;
+        }
         let mut occurrence_rows =
             CompactRowsBuilder::with_capacity(nodes.len(), occurrence_roles.len());
         let mut next = 0usize;
-        let node_count = u32::try_from(nodes.len())
-            .expect("structural fact ids must fit in a u32 before finalization");
+        let node_count =
+            u32::try_from(nodes.len()).map_err(|_| StructuralFactCollectorStop::IndexOverflow)?;
         for fact_id in 0..node_count {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 return Err(StructuralFactCollectorStop::Cancelled);

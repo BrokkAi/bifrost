@@ -3,8 +3,36 @@ use brokk_bifrost_semantic::analyzer::semantic::inventory::{
 };
 
 use crate::analyzer::kotlin::semantic::syntax::*;
+use brokk_bifrost_jvm::kotlin::declarations::{KotlinClassLikeKind, kotlin_class_like_kind};
 
 use crate::analyzer::kotlin::semantic::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::analyzer::kotlin::semantic) enum CaptureGapReason {
+    RelayedLocal,
+    RelayedFormal,
+    ImplicitIt,
+    ClassScope,
+    DestructuredBinder,
+    OutsideBody,
+}
+
+impl CaptureGapReason {
+    pub(in crate::analyzer::kotlin::semantic) fn detail(self) -> &'static str {
+        match self {
+            Self::RelayedLocal => {
+                "a nested Kotlin closure reads a local outside its direct lexical parent"
+            }
+            Self::RelayedFormal => "Kotlin relayed formal capture is unsupported",
+            Self::ImplicitIt => "Kotlin implicit it binding is not resolved",
+            Self::ClassScope => {
+                "a Kotlin closure in a class initializer reads a constructor parameter or class member"
+            }
+            Self::DestructuredBinder => "Kotlin destructured formal capture is unsupported",
+            Self::OutsideBody => "Kotlin formal capture occurs outside the callable body",
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(in crate::analyzer::kotlin::semantic) struct ProcedureSpec<'tree> {
@@ -20,7 +48,10 @@ pub(in crate::analyzer::kotlin::semantic) struct ProcedureSpec<'tree> {
     pub(in crate::analyzer::kotlin::semantic) captures_receiver: bool,
     pub(in crate::analyzer::kotlin::semantic) captures: Box<[LexicalCaptureSpec<'tree>]>,
     pub(in crate::analyzer::kotlin::semantic) shared_bindings: Box<[(&'tree str, usize)]>,
-    pub(in crate::analyzer::kotlin::semantic) ancestor_capture_gap: bool,
+    pub(in crate::analyzer::kotlin::semantic) ancestor_capture_gaps: Box<[CaptureGapReason]>,
+    /// A name this procedure reads may be a capture or a local whose block
+    /// scope the syntax does not decide.
+    pub(in crate::analyzer::kotlin::semantic) capture_scope_gap: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -30,6 +61,7 @@ pub(in crate::analyzer::kotlin::semantic) struct LexicalCaptureSpec<'tree> {
     pub(in crate::analyzer::kotlin::semantic) reference: Node<'tree>,
     pub(in crate::analyzer::kotlin::semantic) mutable: bool,
     pub(in crate::analyzer::kotlin::semantic) delegated: bool,
+    pub(in crate::analyzer::kotlin::semantic) formal: bool,
 }
 
 /// What a procedure executes, already classified by the inventory so control
@@ -93,6 +125,7 @@ pub(in crate::analyzer::kotlin::semantic) struct LexicalCaptureSource {
     pub(in crate::analyzer::kotlin::semantic) name: Box<str>,
     pub(in crate::analyzer::kotlin::semantic) declaration_start: usize,
     pub(in crate::analyzer::kotlin::semantic) mutable: bool,
+    pub(in crate::analyzer::kotlin::semantic) formal: bool,
 }
 
 pub(in crate::analyzer::kotlin::semantic) type ProcedureEnumeration<'tree> =
@@ -174,7 +207,8 @@ pub(in crate::analyzer::kotlin::semantic) fn enumerate_procedures<'tree>(
                     captures_receiver,
                     captures: Box::new([]),
                     shared_bindings: Box::new([]),
-                    ancestor_capture_gap: false,
+                    ancestor_capture_gaps: Box::new([]),
+                    capture_scope_gap: false,
                 });
                 child_parent = Some(identity.id);
                 child_path = identity.declaration_path;
@@ -206,8 +240,14 @@ pub(in crate::analyzer::kotlin::semantic) fn enumerate_procedures<'tree>(
     Ok(inventory.complete(specs))
 }
 
-/// Inventory locals captured by a directly nested callable. A mutable local
-/// needs one shared cell in its owner and a capture location in the child.
+/// A lambda literal without explicit parameters may bind an implicit `it`.
+fn lambda_without_parameters(node: Node<'_>) -> bool {
+    node.kind() == "lambda_literal" && child_of_kind(node, "lambda_parameters").is_none()
+}
+
+/// Inventory locals and formals captured by a directly nested callable. A
+/// mutable local needs one shared cell in its owner and a capture location in
+/// the child.
 fn populate_lexical_capture_specs<'tree>(
     specs: &mut [ProcedureSpec<'tree>],
     source: &'tree str,
@@ -223,20 +263,73 @@ fn populate_lexical_capture_specs<'tree>(
         scope_end: usize,
         mutable: bool,
         delegated: bool,
+        formal: bool,
+        unsupported: bool,
     }
 
+    // `bindings` holds every binder whose block scope the syntax decides;
+    // `undecided` holds the name and start of each binder whose scope it does
+    // not.
     let mut bindings = vec![Vec::<ParentBinding<'tree>>::new(); specs.len()];
+    let mut undecided = vec![Vec::<(&'tree str, usize)>::new(); specs.len()];
     for spec in specs.iter() {
         let mut found = Vec::new();
-        try_walk_named_tree_preorder(spec.body.scan_root(), true, |node| {
+        let mut unscoped = Vec::new();
+        if let Some(slots) =
+            formal_parameter_slots_for_owner_with_nodes(Language::Kotlin, spec.callable, source)
+        {
+            for (slot, node) in slots {
+                if slot.receiver {
+                    continue;
+                }
+                // The shared Kotlin extractor currently yields a separate slot per
+                // leaf of a destructuring lambda parameter. Its syntax still
+                // identifies the multi-variable declaration as one binder.
+                let mut enclosing = node.parent();
+                let mut destructured = false;
+                while let Some(parent) = enclosing {
+                    if parent.id() == spec.callable.id() {
+                        break;
+                    }
+                    if parent.kind() == "multi_variable_declaration" {
+                        destructured = true;
+                        break;
+                    }
+                    enclosing = parent.parent();
+                }
+                let unsupported = slot.names.len() != 1 || destructured;
+                for name in &slot.names {
+                    let name_node = if node.kind() == "simple_identifier" {
+                        Some(node)
+                    } else {
+                        child_of_kind(node, "simple_identifier")
+                    }
+                    .filter(|identifier| node_text(source, *identifier) == Some(name.as_str()));
+                    if let Some(name_node) = name_node {
+                        found.push(ParentBinding {
+                            name: node_text(source, name_node).expect("formal name source"),
+                            declaration_start: node.start_byte(),
+                            visible_from: spec.body.scan_root().start_byte(),
+                            scope_start: spec.body.scan_root().start_byte(),
+                            scope_end: spec.body.scan_root().end_byte(),
+                            mutable: false,
+                            delegated: false,
+                            formal: true,
+                            unsupported,
+                        });
+                    }
+                }
+            }
+        }
+        try_walk_named_tree_preorder_with_parent(spec.body.scan_root(), true, |node, parent| {
             charge_kotlin_inventory_prepass(inventory, cancellation)?;
             if node.id() != spec.body.scan_root().id() && is_kotlin_nested_execution_boundary(node)
             {
                 return Ok(WalkControl::SkipChildren);
             }
             if node.kind() == "variable_declaration" {
-                let property = node
-                    .parent()
+                let property = parent
+                    .get()
                     .filter(|parent| parent.kind() == "property_declaration");
                 let visible_from = property.map_or(node.end_byte(), |parent| parent.end_byte());
                 let mutable = property
@@ -246,10 +339,11 @@ fn populate_lexical_capture_specs<'tree>(
                 let delegated = property
                     .is_some_and(|property| property_delegate_expression(property).is_some());
                 for name_node in binding_names(node) {
-                    if let Some(name) = node_text(source, name_node)
-                        && let Some((scope_start, scope_end)) = kotlin_local_scope(name_node)
-                    {
-                        found.push(ParentBinding {
+                    let Some(name) = node_text(source, name_node) else {
+                        continue;
+                    };
+                    match kotlin_local_scope(name_node) {
+                        Some((scope_start, scope_end)) => found.push(ParentBinding {
                             name,
                             declaration_start: name_node.start_byte(),
                             visible_from,
@@ -257,112 +351,305 @@ fn populate_lexical_capture_specs<'tree>(
                             scope_end,
                             mutable,
                             delegated,
-                        });
+                            formal: false,
+                            unsupported: false,
+                        }),
+                        None => unscoped.push((name, name_node.start_byte())),
                     }
                 }
             } else if node.kind() == "catch_block"
                 && let Some(name_node) = child_of_kind(node, "simple_identifier")
                 && let Some(name) = node_text(source, name_node)
-                && let Some((scope_start, scope_end)) = kotlin_local_scope(name_node)
             {
-                found.push(ParentBinding {
-                    name,
-                    declaration_start: name_node.start_byte(),
-                    visible_from: name_node.end_byte(),
-                    scope_start,
-                    scope_end,
-                    mutable: false,
-                    delegated: false,
-                });
+                match kotlin_local_scope(name_node) {
+                    Some((scope_start, scope_end)) => found.push(ParentBinding {
+                        name,
+                        declaration_start: name_node.start_byte(),
+                        visible_from: name_node.end_byte(),
+                        scope_start,
+                        scope_end,
+                        mutable: false,
+                        delegated: false,
+                        formal: false,
+                        unsupported: false,
+                    }),
+                    None => unscoped.push((name, name_node.start_byte())),
+                }
             }
             Ok(WalkControl::Continue)
         })?;
         bindings[spec.id.index()] = found;
+        undecided[spec.id.index()] = unscoped;
     }
 
     let mut captures = vec![Vec::<LexicalCaptureSpec<'tree>>::new(); specs.len()];
-    let mut ancestor_capture_gaps = vec![false; specs.len()];
+    let mut ancestor_capture_gaps = vec![Vec::<CaptureGapReason>::new(); specs.len()];
+    let mut capture_scope_gaps = vec![false; specs.len()];
     let mut transitive_shared = vec![Vec::new(); specs.len()];
+    let mut class_scope_names = HashMap::<usize, (HashSet<String>, HashSet<String>)>::default();
+    let mut class_scopes = vec![None; specs.len()];
+    for spec in specs.iter() {
+        if !matches!(
+            spec.kind,
+            ProcedureKind::Lambda | ProcedureKind::Initializer
+        ) {
+            continue;
+        }
+        let mut syntax_parent = spec.callable.parent();
+        let mut via_body = false;
+        while let Some(node) = syntax_parent {
+            charge_kotlin_inventory_prepass(inventory, cancellation)?;
+            if spec
+                .lexical_parent
+                .is_some_and(|parent| node.id() == specs[parent.index()].callable.id())
+                || matches!(
+                    node.kind(),
+                    "function_declaration"
+                        | "anonymous_function"
+                        | "getter"
+                        | "setter"
+                        | "secondary_constructor"
+                )
+            {
+                break;
+            }
+            if matches!(
+                node.kind(),
+                "class_declaration" | "object_literal" | "object_declaration" | "companion_object"
+            ) {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    class_scope_names.entry(node.id())
+                {
+                    let mut constructor_names = HashSet::default();
+                    let mut property_names = HashSet::default();
+                    if node.kind() == "class_declaration"
+                        && let Some(ctor) = child_of_kind(node, "primary_constructor")
+                        && let Some(slots) = formal_parameter_slots_for_owner_with_nodes(
+                            Language::Kotlin,
+                            ctor,
+                            source,
+                        )
+                    {
+                        for (slot, _) in slots {
+                            if !slot.receiver {
+                                constructor_names.extend(slot.names);
+                            }
+                        }
+                    }
+                    if let Some(body) = child_of_kind(node, "class_body")
+                        .or_else(|| child_of_kind(node, "enum_class_body"))
+                    {
+                        for property in named_children(body) {
+                            charge_kotlin_inventory_prepass(inventory, cancellation)?;
+                            if property.kind() == "property_declaration"
+                                && let Some(binding) = binding_node(property)
+                            {
+                                for name in binding_names(binding) {
+                                    if let Some(name) = node_text(source, name) {
+                                        property_names.insert(name.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    entry.insert((constructor_names, property_names));
+                }
+                class_scopes[spec.id.index()] = Some((node.id(), via_body));
+                break;
+            }
+            via_body = matches!(node.kind(), "class_body" | "enum_class_body");
+            syntax_parent = node.parent();
+        }
+    }
     for child in specs.iter() {
         let Some(parent) = child.lexical_parent else {
             continue;
         };
-        let mut child_bindings = HashSet::<Box<str>>::default();
+        // A parameter is in effect over the whole callable, so its name hides
+        // an enclosing binding at every reference in the body.
+        let mut parameters = HashSet::<&'tree str>::default();
         try_walk_named_tree_preorder(child.callable, true, |node| {
             charge_kotlin_inventory_prepass(inventory, cancellation)?;
             if node.id() == child.body.scan_root().id() {
                 return Ok(WalkControl::SkipChildren);
             }
-            if matches!(
-                node.kind(),
-                "parameter" | "class_parameter" | "parameter_with_optional_type"
-            ) && let Some(name) =
-                child_of_kind(node, "simple_identifier").and_then(|name| node_text(source, name))
-            {
-                child_bindings.insert(name.into());
-            }
-            Ok(WalkControl::Continue)
-        })?;
-        try_walk_named_tree_preorder(child.body.scan_root(), true, |node| {
-            charge_kotlin_inventory_prepass(inventory, cancellation)?;
-            if node.id() != child.body.scan_root().id() && is_kotlin_nested_execution_boundary(node)
-            {
+            if node.id() != child.callable.id() && is_kotlin_nested_execution_boundary(node) {
                 return Ok(WalkControl::SkipChildren);
             }
-            if matches!(
-                node.kind(),
-                "variable_declaration" | "multi_variable_declaration"
-            ) {
-                for name in binding_names(node) {
-                    if let Some(text) = node_text(source, name) {
-                        child_bindings.insert(text.into());
+            match node.kind() {
+                "parameter" | "class_parameter" | "parameter_with_optional_type" => {
+                    if let Some(name) = child_of_kind(node, "simple_identifier")
+                        .and_then(|name| node_text(source, name))
+                    {
+                        parameters.insert(name);
                     }
                 }
+                // `{ a, (b, c) -> .. }` binds through variable declarations.
+                "lambda_parameters" => {
+                    for declaration in named_children(node) {
+                        for name in binding_names(declaration) {
+                            if let Some(name) = node_text(source, name) {
+                                parameters.insert(name);
+                            }
+                        }
+                    }
+                    return Ok(WalkControl::SkipChildren);
+                }
+                _ => {}
             }
             Ok(WalkControl::Continue)
         })?;
 
-        let mut first_references = HashMap::<Box<str>, Node<'tree>>::default();
-        try_walk_named_tree_preorder(child.body.scan_root(), true, |node| {
+        // A body local hides an enclosing binding only where it is in effect,
+        // decided by the same position and block scope the lowering resolves
+        // the reference with. A local declared later, or in a block that does
+        // not enclose the reference, leaves the reference a capture.
+        let mut locals = HashMap::<&'tree str, Vec<ParentBinding<'tree>>>::default();
+        for binding in &bindings[child.id.index()] {
+            locals.entry(binding.name).or_default().push(*binding);
+        }
+        let unscoped_locals = &undecided[child.id.index()];
+        // A binder's own name token is a declaration, not a read.
+        let binders = bindings[child.id.index()]
+            .iter()
+            .map(|binding| binding.declaration_start)
+            .chain(unscoped_locals.iter().map(|&(_, start)| start))
+            .collect::<HashSet<_>>();
+        let mut first_references = HashMap::<&'tree str, Node<'tree>>::default();
+        try_walk_named_tree_preorder_with_parent(child.body.scan_root(), true, |node, parent| {
             charge_kotlin_inventory_prepass(inventory, cancellation)?;
             if node.id() != child.body.scan_root().id() && is_kotlin_nested_execution_boundary(node)
             {
                 return Ok(WalkControl::SkipChildren);
             }
+            // A member selector (`obj.x`), a named-argument label (`f(x = 1)`)
+            // and an infix operator (`a to b`, always an `infix fun`) name no
+            // local, so none is a read of one.
+            let names_no_local = parent.get().is_some_and(|parent| {
+                parent.kind() == "navigation_suffix"
+                    || (parent.kind() == "infix_expression"
+                        && parent
+                            .named_child(1)
+                            .is_some_and(|operator| operator.id() == node.id()))
+                    || (parent.kind() == "value_argument"
+                        && value_argument_parts(parent)
+                            .and_then(|argument| argument.keyword)
+                            .is_some_and(|keyword| keyword.id() == node.id()))
+            });
             if node.kind() == "simple_identifier"
+                && !names_no_local
+                && !binders.contains(&node.start_byte())
                 && let Some(name) = node_text(source, node)
-                && !child_bindings.contains(name)
+                && !parameters.contains(name)
+                && !locals.get(name).is_some_and(|locals| {
+                    brokk_bifrost_analysis::analyzer::common::visible_local_binding(
+                        locals,
+                        node.start_byte(),
+                        |binding| (binding.visible_from, binding.scope_start, binding.scope_end),
+                        |_, (_, scope_start, scope_end)| scope_end - scope_start,
+                    )
+                    .is_some()
+                })
             {
-                first_references.entry(name.into()).or_insert(node);
+                first_references.entry(name).or_insert(node);
             }
             Ok(WalkControl::Continue)
         })?;
 
         for (name, reference) in first_references {
-            let mut ancestor = Some(parent);
+            let mut level = child.id;
             let mut resolved = None;
-            while let Some(owner) = ancestor {
+            loop {
+                if class_scopes[level.index()].is_some_and(|(id, via_body)| {
+                    let (constructor_names, property_names) = &class_scope_names[&id];
+                    constructor_names.contains(name) || via_body && property_names.contains(name)
+                }) {
+                    ancestor_capture_gaps[child.id.index()].push(CaptureGapReason::ClassScope);
+                    break;
+                }
+                let Some(owner) = specs[level.index()].lexical_parent else {
+                    break;
+                };
+                // An enclosing binder of this name whose scope is undecided may
+                // be the binding this name reads, so neither a farther binding
+                // nor the absence of one proves what the read is.
+                if undecided[owner.index()]
+                    .iter()
+                    .any(|&(binder, _)| binder == name)
+                {
+                    capture_scope_gaps[child.id.index()] = true;
+                }
+                let owner_spec = &specs[owner.index()];
+                if owner_spec.callable.start_byte() <= child.callable.start_byte()
+                    && child.callable.end_byte() <= owner_spec.callable.end_byte()
+                    && (matches!(owner_spec.body, ProcedureBody::Empty(_))
+                        || !(owner_spec.body.scan_root().start_byte()
+                            <= child.callable.start_byte()
+                            && child.callable.end_byte() <= owner_spec.body.scan_root().end_byte()))
+                    && bindings[owner.index()]
+                        .iter()
+                        .any(|binding| binding.formal && binding.name == name)
+                {
+                    ancestor_capture_gaps[owner.index()].push(CaptureGapReason::OutsideBody);
+                    ancestor_capture_gaps[child.id.index()].push(CaptureGapReason::OutsideBody);
+                    break;
+                }
                 if let Some(binding) = bindings[owner.index()]
                     .iter()
                     .filter(|binding| {
-                        binding.name == name.as_ref()
+                        binding.name == name
                             && binding.visible_from <= child.callable.start_byte()
                             && binding.scope_start <= child.callable.start_byte()
                             && child.callable.start_byte() < binding.scope_end
                     })
-                    .min_by_key(|binding| binding.scope_end - binding.scope_start)
+                    .min_by_key(|binding| {
+                        (
+                            binding.scope_end - binding.scope_start,
+                            std::cmp::Reverse(binding.visible_from),
+                        )
+                    })
                 {
                     resolved = Some((owner, *binding));
                     break;
                 }
-                ancestor = specs[owner.index()].lexical_parent;
+                if name == "it" && lambda_without_parameters(owner_spec.callable) {
+                    ancestor_capture_gaps[child.id.index()].push(CaptureGapReason::ImplicitIt);
+                }
+                level = owner;
             }
             let Some((owner, binding)) = resolved else {
                 continue;
             };
-            if owner != parent {
-                ancestor_capture_gaps[owner.index()] = true;
-                ancestor_capture_gaps[child.id.index()] = true;
+            // A body local of this name whose scope is undecided may hide the
+            // reference; the capture stays and the answer is marked open.
+            if unscoped_locals.iter().any(|&(binder, _)| binder == name) {
+                capture_scope_gaps[child.id.index()] = true;
+            }
+            if binding.unsupported
+                || owner != parent
+                || (name == "it" && lambda_without_parameters(child.callable))
+            {
+                let reasons = [
+                    (binding.unsupported, CaptureGapReason::DestructuredBinder),
+                    (
+                        name == "it" && lambda_without_parameters(child.callable),
+                        CaptureGapReason::ImplicitIt,
+                    ),
+                    (
+                        owner != parent && binding.formal,
+                        CaptureGapReason::RelayedFormal,
+                    ),
+                    (
+                        owner != parent && !binding.formal,
+                        CaptureGapReason::RelayedLocal,
+                    ),
+                ];
+                for (applies, reason) in reasons {
+                    if applies {
+                        ancestor_capture_gaps[owner.index()].push(reason);
+                        ancestor_capture_gaps[child.id.index()].push(reason);
+                    }
+                }
                 if binding.mutable {
                     transitive_shared[owner.index()]
                         .push((binding.name, binding.declaration_start));
@@ -375,6 +662,7 @@ fn populate_lexical_capture_specs<'tree>(
                 reference,
                 mutable: binding.mutable,
                 delegated: binding.delegated,
+                formal: binding.formal,
             });
         }
         captures[child.id.index()].sort_by_key(|capture| capture.declaration_start);
@@ -389,15 +677,21 @@ fn populate_lexical_capture_specs<'tree>(
             }
         }
     }
-    for (spec, ((captures, mut shared), gap)) in specs
-        .iter_mut()
-        .zip(captures.into_iter().zip(shared).zip(ancestor_capture_gaps))
-    {
+    for (spec, (((captures, mut shared), mut ancestor_gaps), scope_gap)) in specs.iter_mut().zip(
+        captures
+            .into_iter()
+            .zip(shared)
+            .zip(ancestor_capture_gaps)
+            .zip(capture_scope_gaps),
+    ) {
         shared.sort_unstable_by_key(|(_, declaration_start)| *declaration_start);
         shared.dedup_by_key(|(_, declaration_start)| *declaration_start);
         spec.captures = captures.into_boxed_slice();
         spec.shared_bindings = shared.into_boxed_slice();
-        spec.ancestor_capture_gap = gap;
+        ancestor_gaps.sort_unstable();
+        ancestor_gaps.dedup();
+        spec.ancestor_capture_gaps = ancestor_gaps.into_boxed_slice();
+        spec.capture_scope_gap = scope_gap;
     }
     Ok(())
 }
@@ -570,7 +864,11 @@ fn callable_shape<'tree>(
             dispatch_extensibility: dispatch_extensibility(node, kind, is_static),
             call_boundary: ProcedureCallBoundary::Direct,
             receiver_binding: Default::default(),
-            construction_return: Default::default(),
+            construction_return: if kind == ProcedureKind::Constructor {
+                brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::PreservesAllocation
+            } else {
+                brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::MayReplaceAllocation
+            },
         },
         is_suspend,
         delegated,
@@ -592,6 +890,9 @@ fn lambda_body(node: Node<'_>) -> ProcedureBody<'_> {
 }
 
 /// Kotlin inverts Java's default: classes and members are final unless opened.
+///
+/// Compiler plugins that open annotated classes (all-open, kotlin-spring) are
+/// not modeled; certifying their build configuration is #17480.
 fn dispatch_extensibility(
     node: Node<'_>,
     kind: ProcedureKind,
@@ -608,34 +909,63 @@ fn dispatch_extensibility(
     {
         return DispatchExtensibility::Closed;
     }
-    if has_modifier(node, "private") || has_modifier(node, "final") {
+    // An accessor's own `private` (`private set`) rules out overriding even
+    // when the property itself is visible and overridable.
+    if kind == ProcedureKind::Accessor && has_modifier(node, "private") {
         return DispatchExtensibility::Closed;
     }
-    if has_modifier(node, "open")
-        || has_modifier(node, "abstract")
-        || has_modifier(node, "override")
-    {
-        return DispatchExtensibility::Open;
-    }
-    // An accessor is overridable exactly when the property that owns it is, and
-    // the property's own modifiers sit on the enclosing declaration.
-    let owner = if kind == ProcedureKind::Accessor {
+    // Accessors otherwise inherit the property's declaration modifiers.
+    let member = if kind == ProcedureKind::Accessor {
         accessor_property(node).unwrap_or(node)
     } else {
         node
     };
-    if owner.id() != node.id()
-        && (has_modifier(owner, "open")
-            || has_modifier(owner, "abstract")
-            || has_modifier(owner, "override"))
-    {
+    // An enum entry body is a distinct, final owner, even though the nearest
+    // class declaration is the enum class itself.
+    let mut parent = member.parent();
+    let mut owner = None;
+    while let Some(current) = parent {
+        if matches!(
+            current.kind(),
+            "enum_entry"
+                | "class_declaration"
+                | "object_declaration"
+                | "companion_object"
+                | "object_literal"
+        ) {
+            owner = Some(current);
+            break;
+        }
+        if current.kind() == "source_file" {
+            break;
+        }
+        parent = current.parent();
+    }
+    if has_modifier(member, "expect") || owner.is_some_and(|o| has_modifier(o, "expect")) {
         return DispatchExtensibility::Open;
     }
-    enclosing_type_declaration(node)
-        .filter(|declaration| type_admits_overrides(*declaration))
-        .map_or(DispatchExtensibility::Closed, |_| {
-            DispatchExtensibility::Open
-        })
+    if has_modifier(member, "private") || has_modifier(member, "final") {
+        return DispatchExtensibility::Closed;
+    }
+    if let Some(owner) = owner {
+        let owner_kind = kotlin_class_like_kind(owner);
+        if owner_kind == Some(KotlinClassLikeKind::Interface) {
+            return DispatchExtensibility::Open;
+        }
+        if has_modifier(member, "open") || has_modifier(member, "abstract") {
+            return DispatchExtensibility::Open;
+        }
+        if has_modifier(member, "override") {
+            // An enum entry body may override its enum class's override again.
+            return if type_admits_overrides(owner) || owner_kind == Some(KotlinClassLikeKind::Enum)
+            {
+                DispatchExtensibility::Open
+            } else {
+                DispatchExtensibility::Closed
+            };
+        }
+    }
+    DispatchExtensibility::Closed
 }
 
 fn callable_name(source: &str, node: Node<'_>, kind: ProcedureKind) -> Option<Box<str>> {

@@ -209,7 +209,7 @@ impl<'tree> ScalaAdaptationCatalog<'tree> {
                 complete = false;
                 break;
             }
-            if scala_occurrence_role(node) == Some(OccurrenceRole::Binder) {
+            if scala_occurrence_role(node, source) == Some(OccurrenceRole::Binder) {
                 let scope = scala_scope_for(node, root);
                 let Some(activation) =
                     SCALA_STRUCTURAL_SPEC.binding_activation(node, node_range(scope))

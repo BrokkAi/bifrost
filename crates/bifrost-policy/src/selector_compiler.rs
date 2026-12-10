@@ -1,3 +1,4 @@
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_analysis::analyzer::store::cache_budget::RetainedHeap;
 use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
 use std::collections::{HashMap, HashSet};
@@ -37,38 +38,77 @@ use brokk_bifrost_analysis::analyzer::{
     Language, ProjectFile, Range, ReadKey, ReadLedger, WorkspaceAnalyzer,
 };
 use brokk_bifrost_analysis::path_utils::rel_path_string;
-use brokk_bifrost_rql::PlanWidenDetail;
-use brokk_bifrost_rql::structural::search::{
-    CodeQueryExecutionScope, CodeQueryRowFamilySession, CodeQuerySemanticReceipt,
-    DetailedCodeQueryDecoratedParameterEvidence, DetailedCodeQueryDomain,
-    DetailedCodeQueryEvidence, DetailedSelectorResult as DetailedCodeQueryResult,
-    SelectedPatternSourceEvidence, SelectorCallBindingFacts as CodeQueryCallBinding,
-    UnitExecutionResult, UnitRowItemTerminal,
+use brokk_bifrost_rql_api::engine::wrappers::{
     execute_code_query_selector_rows as execute_code_query_detailed_eager_index_workspace_with_semantic_receipt,
     execute_code_query_selector_rows_with_row_family_session as execute_code_query_detailed_eager_index_workspace_with_semantic_receipt_and_row_family_session,
     execute_code_query_selector_unit, merge_unit_rows_in_scope, plan_refused_source_gaps,
-    plan_seed_files,
 };
-use brokk_bifrost_rql::structural::search::{
-    SelectorQueryResult as CodeQueryResult, SelectorResultItem as CodeQueryResultItem,
-    SelectorResultValue as CodeQueryResultValue,
+use brokk_bifrost_rql_api::query::partition::{PlanPartitioning, PlanWidenDetail};
+use brokk_bifrost_rql_api::query::{
+    CallArgumentSelector, CallInputSelector, CodeQuery, CodeQueryPlan, CodeQueryPlanSource,
+    QueryStep, ResolvedCallProof,
 };
-use brokk_bifrost_rql::structural::{
+use brokk_bifrost_rql_api::structural::DetailedCodeQueryDomain;
+use brokk_bifrost_rql_api::structural::results::{
     CodeQueryCompletion, CodeQueryDiagnosticCode, CodeQueryDiagnosticImpact,
     CodeQueryExecutionLimits, CodeQueryExecutionWork, CodeQuerySemanticCompleteness,
     CodeQuerySemanticEvidence, CodeQuerySemanticLimits, CodeQuerySemanticProof,
-    CodeQuerySemanticRowLimits, CodeQuerySemanticWork,
+    CodeQuerySemanticReceipt, CodeQuerySemanticRowLimits, CodeQuerySemanticWork,
+    DetailedCodeQueryDecoratedParameterEvidence, DetailedCodeQueryEvidence, Incompleteness,
+    SelectedPatternSourceEvidence, SelectorCallBindingFacts as CodeQueryCallBinding,
+    SelectorQueryResult as CodeQueryResult, SelectorResultItem as CodeQueryResultItem,
+    SelectorResultValue as CodeQueryResultValue,
 };
-use brokk_bifrost_rql::{
-    CallArgumentSelector, CallInputSelector, CodeQuery, CodeQueryPlan, CodeQueryPlanSource,
-    PlanPartitioning, QueryStep, ResolvedCallProof,
-};
+use brokk_bifrost_rql_api::structural::search::detailed_result::DetailedSelectorResult as DetailedCodeQueryResult;
+use brokk_bifrost_rql_api::structural::search::row_family_session::CodeQueryRowFamilySession;
+use brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope;
+use brokk_bifrost_rql_api::structural::search::unit_limits::plan_seed_files;
+use brokk_bifrost_rql_api::structural::search::unit_results::UnitExecutionResult;
+use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItemTerminal;
+
+// Stored-IR reuse refusal does not invalidate an artifact from an overlay.
+fn artifact_reads_admitted(reads: &ReadLedger) -> bool {
+    reads.unattributed_reads() == 0 && !reads.channels().has_execution_evidence()
+}
+
+// Extra observations are ordered after the original diagnostics so they can
+// never crowd the failure details out of the bounded representation.
+fn bounded_taint_selector_message(
+    path: &str,
+    completion: &CodeQueryCompletion,
+    diagnostics: &[String],
+    row_account: &str,
+    observations: &[String],
+) -> String {
+    if observations.is_empty() {
+        return brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+            format_args!(
+                "selector `{path}` discovery is {completion:?}; only individually usable rows were retained: {diagnostics:?}{row_account}"
+            ),
+            format_args!(
+                "selector `{path}` discovery is {completion:?}; only individually usable rows were retained{row_account}"
+            ),
+            diagnostics.iter(),
+        ).into_string();
+    }
+    let items = diagnostics.iter().chain(observations).collect::<Vec<_>>();
+    brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+        format_args!(
+            "selector `{path}` discovery is {completion:?}; only individually usable rows were retained: {diagnostics:?}{row_account}; model identity observations: {observations:?}"
+        ),
+        format_args!(
+            "selector `{path}` discovery is {completion:?}; only individually usable rows were retained{row_account}"
+        ),
+        items,
+    ).into_string()
+}
 
 #[derive(Debug)]
 pub(super) enum PolicySelectorSessionError {
     Incomplete {
         completion: CodeQueryCompletion,
         detail: String,
+        incompleteness: Option<brokk_bifrost_rql_api::structural::results::Incompleteness>,
         /// The execution dependence the stop itself is. `Content` when the
         /// cause that stopped the selector reported its own dependence where
         /// it happened, which every stop but the session's own result-limit
@@ -82,6 +122,48 @@ pub(super) enum PolicySelectorSessionError {
     /// no units. Not a failure: the reason says which step refused, and the
     /// answer is the compile this session was avoiding.
     Widen(WidenReason),
+}
+
+pub(super) fn semantic_provider_session_error(
+    error: SemanticProviderError,
+) -> PolicySelectorSessionError {
+    if let Some(cause) = error.execution_cause() {
+        let code = if cause
+            == brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Budget
+        {
+            CodeQueryDiagnosticCode::SemanticBudgetExhausted
+        } else {
+            CodeQueryDiagnosticCode::SemanticProviderFailed
+        };
+        PolicySelectorSessionError::Incomplete {
+            incompleteness: Some(
+                brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(cause),
+            ),
+            completion: incomplete_code_query_completion(code),
+            detail: error.to_string(),
+            reuse: error.reuse_verdict(),
+        }
+    } else {
+        PolicySelectorSessionError::Provider(error.to_string())
+    }
+}
+
+/// Classify only typed resource refusals; unavailable facts and provider
+/// failures do not establish that optional proof work exhausted a budget.
+pub(super) fn optional_proof_error_is_budget(error: &PolicySelectorSessionError) -> bool {
+    match error {
+        PolicySelectorSessionError::Incomplete {
+            reuse, completion, ..
+        } => {
+            matches!(
+                reuse,
+                ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+            ) || matches!(completion, CodeQueryCompletion::Incomplete { codes } if codes.iter().any(|code| matches!(code, CodeQueryDiagnosticCode::SemanticBudgetExhausted | CodeQueryDiagnosticCode::ExecutionBudgetExhausted)))
+        }
+        PolicySelectorSessionError::Unavailable(_)
+        | PolicySelectorSessionError::Provider(_)
+        | PolicySelectorSessionError::Widen(_) => false,
+    }
 }
 
 impl CarriesReuseVerdict for PolicySelectorSessionError {
@@ -112,7 +194,7 @@ impl fmt::Display for PolicySelectorSessionError {
 pub(super) struct PolicySelectedSite {
     /// Certified matched-value source roots, retained by the exact query row.
     pub(super) selected_source_entries:
-        Option<Box<[Arc<brokk_bifrost_flow::value_flow::SelectedSourceEntryView>]>>,
+        Option<Box<[Arc<brokk_bifrost_flow_lib::value_flow::SelectedSourceEntryView>]>>,
     pub(super) file: ProjectFile,
     pub(super) span: ByteRange<usize>,
     pub(super) proof: ProofStatus,
@@ -351,7 +433,9 @@ pub(crate) mod candidate_enumeration {
     use super::*;
     use brokk_bifrost_analysis::analyzer::Language;
     use brokk_bifrost_analysis::analyzer::structural::kinds::NormalizedKind;
-    use brokk_bifrost_rql::{CallIdentity, Pattern, StringPredicate};
+    use brokk_bifrost_rql_api::query::CallIdentity;
+    use brokk_bifrost_rql_api::query::Pattern;
+    use brokk_bifrost_rql_api::query::StringPredicate;
 
     pub(crate) struct WhitelistedCallSelector {
         pub(crate) target_fqn: String,
@@ -381,6 +465,7 @@ pub(crate) mod candidate_enumeration {
                 || seed.languages != [Language::Java]
                 || seed.inside.is_some()
                 || seed.inside_decl.is_some()
+                || seed.inside_iteration.is_some()
                 || seed.not_inside.is_some()
             {
                 return None;
@@ -402,7 +487,8 @@ pub(crate) mod candidate_enumeration {
             // text is parsed or inspected here.
             let mut structural_query = query.clone();
             structural_query.plan.steps.clear();
-            structural_query.result_detail = brokk_bifrost_rql::CodeQueryResultDetail::Full;
+            structural_query.result_detail =
+                brokk_bifrost_rql_api::query::CodeQueryResultDetail::Full;
             let mut expected_query = structural_query.clone();
             let CodeQueryPlanSource::Seed(expected_seed) = &mut expected_query.plan.source else {
                 unreachable!();
@@ -532,6 +618,7 @@ pub(crate) mod candidate_enumeration {
                 .any(|outcome| matches!(outcome, CandidateOutcome::Undecided { .. }))
             {
                 return Err(PolicySelectorSessionError::Incomplete {
+                    incompleteness: None,
                     reuse: ReuseVerdict::Content,
                     completion: CodeQueryCompletion::Incomplete {
                         codes: vec![CodeQueryDiagnosticCode::SemanticProviderFailed],
@@ -555,6 +642,7 @@ pub(crate) mod candidate_enumeration {
                             format_args!("selector candidates are undecided"),
                             items.iter(),
                         )
+                        .into_string()
                     },
                 });
             }
@@ -577,7 +665,7 @@ pub(crate) mod candidate_enumeration {
                 .any(|diagnostic| {
                     matches!(
                         diagnostic.incompleteness,
-                        brokk_bifrost_rql::Incompleteness::Operational(_)
+                        brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(_)
                     ) || matches!(
                         diagnostic.code,
                         CodeQueryDiagnosticCode::CallShapeCoverageIncomplete
@@ -591,6 +679,13 @@ pub(crate) mod candidate_enumeration {
         detail: String,
     ) -> PolicySelectorSessionError {
         PolicySelectorSessionError::Incomplete {
+            incompleteness: result
+                .result
+                .diagnostics
+                .semantic()
+                .iter()
+                .flat_map(|diagnostic| diagnostic.incompleteness_inventory())
+                .find(|incompleteness| incompleteness.execution_cause().is_some()),
             reuse: ReuseVerdict::Content,
             completion: if matches!(result.result.completion(), CodeQueryCompletion::Complete) {
                 CodeQueryCompletion::Incomplete {
@@ -603,7 +698,8 @@ pub(crate) mod candidate_enumeration {
                 format_args!("{detail}: {:?}", result.result.diagnostics),
                 format_args!("{detail}"),
                 result.result.diagnostics.semantic().iter(),
-            ),
+            )
+            .into_string(),
         }
     }
 
@@ -875,10 +971,10 @@ pub(crate) mod candidate_enumeration {
         ) -> Result<
             (
                 DetailedCodeQueryResult,
-                brokk_bifrost_rql::structural::search::CallBindingReadReceipts,
+                brokk_bifrost_rql_api::structural::search::call_binding_receipts::CallBindingReadReceipts,
             ),
             PolicySelectorSessionError,
-        > {
+        >{
             let request = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(
                 session.workspace.analyzer(),
             );
@@ -901,7 +997,7 @@ pub(crate) mod candidate_enumeration {
                 self.structural_plan
             );
             let receipts =
-                brokk_bifrost_rql::structural::search::CallBindingReadReceipts::default();
+                brokk_bifrost_rql_api::structural::search::call_binding_receipts::CallBindingReadReceipts::default();
             let scope = scope.with_call_binding_receipts(receipts.clone());
             let (detailed, semantic_receipt) = session.execute_selector_query_core(query, scope)?;
             session.charge_query_semantic_work(detailed.work.semantic, semantic_receipt)?;
@@ -1050,7 +1146,7 @@ pub(crate) mod candidate_enumeration {
             }
             let anchor_bytes = ranges_by_file.iter().fold(0usize, |bytes, (file, ranges)| {
                 bytes.saturating_add(
-                    brokk_bifrost_rql::structural::search::OwnedCallAnchors::allocation_upper_bound(
+                    brokk_bifrost_rql_api::structural::search::owned_calls::OwnedCallAnchors::allocation_upper_bound(
                         file,
                         ranges.len(),
                     ),
@@ -1078,7 +1174,7 @@ pub(crate) mod candidate_enumeration {
                 .map(|(file, ranges)| {
                     (
                         file,
-                        brokk_bifrost_rql::structural::search::CallAnchorInventory::new(
+                        brokk_bifrost_rql_api::structural::search::owned_calls::CallAnchorInventory::new(
                             file.clone(),
                             ranges,
                         ),
@@ -1096,7 +1192,7 @@ pub(crate) mod candidate_enumeration {
             let mut isolation_budgeted_work = batch.budgeted_work.clone();
             for (candidate, batch_outcome) in self.candidates.iter().zip(&batch_outcomes) {
                 let receipts =
-                    brokk_bifrost_rql::structural::search::CallBindingReadReceipts::default();
+                    brokk_bifrost_rql_api::structural::search::call_binding_receipts::CallBindingReadReceipts::default();
                 let anchors = std::sync::Arc::new(
                     anchor_inventories[&candidate.file].owned(vec![candidate.span.clone()]),
                 );
@@ -1107,11 +1203,13 @@ pub(crate) mod candidate_enumeration {
                     .with_isolated_call_binding_receipts(receipts.clone());
                 // These are executions of one logical selector, not new
                 // selector entries with renewed structural allowances.
-                let Some(limits) = brokk_bifrost_rql::structural::search::remaining_unit_limits(
-                    session.remaining_query_limits()?,
-                    &isolation_work,
-                    &isolation_budgeted_work,
-                ) else {
+                let Some(limits) =
+                    brokk_bifrost_rql_api::structural::search::unit_limits::remaining_unit_limits(
+                        session.remaining_query_limits()?,
+                        &isolation_work,
+                        &isolation_budgeted_work,
+                    )
+                else {
                     return Err(whole_selector(
                         &batch,
                         "candidate isolation exhausted selector structural allowance".into(),
@@ -1227,6 +1325,7 @@ pub(crate) mod candidate_enumeration {
                         session.workspace.analyzer().mark_execution_dependent();
                         session.workspace.analyzer().record_budget_dependences(1);
                         return Err(PolicySelectorSessionError::Incomplete {
+                            incompleteness: None,
                             reuse: ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal),
                             completion: CodeQueryCompletion::Incomplete {
                                 codes: vec![CodeQueryDiagnosticCode::ResultLimitReached],
@@ -1429,6 +1528,43 @@ fn query_call_binding_proof(plan: &CodeQueryPlan) -> Option<&'static str> {
     }
 }
 
+// Only this exact executed pipeline carries the selected declaration and
+// receiver proof unchanged to the final written-argument binding. Set arms,
+// projections and other steps need a row-local receipt instead.
+fn executed_workspace_call_argument_proof(plan: &CodeQueryPlan) -> bool {
+    if !matches!(&plan.source, CodeQueryPlanSource::Seed(_)) {
+        return false;
+    }
+    matches!(plan.steps.as_slice(), [
+        QueryStep::CallShape,
+        QueryStep::CallBindings,
+        QueryStep::ResolvedCall(filter),
+        QueryStep::CallArgument(CallArgumentSelector::FormalIndex(_) | CallArgumentSelector::FormalName(_)),
+    ] if filter.proof == ResolvedCallProof::Exact
+        && filter.resolves_to.is_resolved_workspace_declaration()
+        && filter.receiver_type.is_some()
+        && filter.identities_are_resolved())
+}
+
+#[derive(Clone, Copy, Default)]
+struct TaintBindingProof {
+    existing: Option<&'static str>,
+    executed_workspace_argument: bool,
+}
+
+fn certified_workspace_argument_row(
+    item: &CodeQueryResultItem,
+    evidence: &DetailedCodeQueryEvidence,
+) -> bool {
+    evidence.byte_span.is_some()
+        && !matches!(evidence.domain, DetailedCodeQueryDomain::File)
+        && matches!(&item.value, CodeQueryResultValue::CallBinding { value }
+            if !value.terminal && value.binding_kind != Some("receiver")
+                && value.mapping == "exact" && value.coverage == "exhaustive"
+                && value.argument_id.is_some() && value.actual_index.is_some()
+                && value.formal_index.is_some() && value.formal_layout_id.is_some())
+}
+
 fn admits_existing_incomplete_call_bindings(
     result: &CodeQueryResult,
     declared_call: bool,
@@ -1452,6 +1588,73 @@ fn admits_existing_incomplete_call_bindings(
             )
         });
     declared_call_complete || workspace_exact_positive
+}
+
+/// Discharging a dispatch-only incomplete selector requires the independent
+/// producer proof as well as the established policy row and plan predicate.
+fn admits_certified_incomplete_call_bindings(
+    result: &CodeQueryResult,
+    declared_call: bool,
+    workspace_exact_call: bool,
+    dispatch_events_verified: bool,
+) -> bool {
+    dispatch_events_verified
+        && result.diagnostics.semantic().iter().all(|diagnostic| {
+            diagnostic.code == CodeQueryDiagnosticCode::CallBindingDispatchPartial
+        })
+        && admits_existing_incomplete_call_bindings(result, declared_call, workspace_exact_call)
+}
+
+/// Whether an incomplete selector kept only gaps that are content-only, so a
+/// policy kind that opted in may keep the sites it selected instead of
+/// refusing the run.
+///
+/// The predicate reads producer-typed fields, never message text: the
+/// completion, truncation, each incomplete diagnostic's own [`Incompleteness`],
+/// invalid plans, and the undecided-call-site inventory. Operational stops
+/// (budgets, providers, reads, cancellation), configured caps, invalid plans,
+/// truncation, and any lost undecided site remain whole-selector refusals.
+fn retains_content_gapped_sites(result: &CodeQueryResult) -> bool {
+    if result.truncated
+        || !matches!(
+            result.completion(),
+            CodeQueryCompletion::Incomplete { .. } | CodeQueryCompletion::ProvenSubset { .. }
+        )
+    {
+        return false;
+    }
+    let diagnostics = result.diagnostics.semantic();
+    diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.impact == CodeQueryDiagnosticImpact::Incomplete)
+        && diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.impact != CodeQueryDiagnosticImpact::Invalid)
+        && diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.impact == CodeQueryDiagnosticImpact::Incomplete)
+            .all(|diagnostic| {
+                diagnostic.incompleteness == Incompleteness::Content
+                    && diagnostic
+                        .incompleteness_inventory()
+                        .all(|cause| cause == Incompleteness::Content)
+            })
+        && diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.undecided_call_sites.lost_sites)
+}
+
+/// Whether a retained content-gapped query's own call-binding row proves its
+/// site exactly, for `resolved_call_filter_matches`' exact-selector arm.
+///
+/// The query's declaration proof already validated the row's mapping and
+/// coverage. The row keeps a proven, complete site only when the selector fact
+/// itself is exact and dispatch resolved exhaustively; anything less is a
+/// possible site from incomplete discovery.
+fn content_gapped_call_binding_row_is_exact(value: &CodeQueryCallBinding) -> bool {
+    value.selector_exact
+        && value.dispatch_outcome == "resolved"
+        && value.dispatch_coverage == "exhaustive"
 }
 
 impl From<DetailedCodeQueryDecoratedParameterEvidence> for PolicyDecoratedParameterSelection {
@@ -1586,9 +1789,9 @@ pub(super) enum ReceiverBindingApplicability {
 
 /// A policy-only capability supplied solely for matched-value SOURCE selection.
 pub(super) struct MatchedValueSourceAdmission {
-    pub(super) scope: Option<Arc<brokk_bifrost_flow::value_flow::ValueFlowRetentionScope>>,
-    pub(super) models:
-        Option<Arc<brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot>>,
+    pub(super) scope:
+        Option<Arc<brokk_bifrost_flow_api::value_flow::retention::ValueFlowRetentionScope>>,
+    pub(super) models: SemanticModelInput,
 }
 
 // Only positive selected-source roles request this factory. Missing or closed
@@ -1596,28 +1799,31 @@ pub(super) struct MatchedValueSourceAdmission {
 // budget dependence. Neither is a snapshot-deterministic content gap.
 fn selected_source_factory(
     analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
-    scope: Option<&Arc<brokk_bifrost_flow::value_flow::ValueFlowRetentionScope>>,
+    scope: Option<&Arc<brokk_bifrost_flow_api::value_flow::retention::ValueFlowRetentionScope>>,
 ) -> Result<
-    Arc<brokk_bifrost_flow::value_flow::SelectedSourceEntryViews>,
-    brokk_bifrost_rql::Incompleteness,
+    Arc<brokk_bifrost_flow_lib::value_flow::SelectedSourceEntryViews>,
+    brokk_bifrost_rql_api::structural::results::Incompleteness,
 > {
-    use brokk_bifrost_flow::value_flow::{
-        SelectedSourceEntryRetentionError, SelectedSourceEntryViews,
-    };
+    use brokk_bifrost_flow_api::value_flow::selected_entry::SelectedSourceEntryRetentionError;
+    use brokk_bifrost_flow_lib::value_flow::SelectedSourceEntryViews;
     let Some(scope) = scope else {
         analyzer.mark_execution_dependent();
-        return Err(brokk_bifrost_rql::Incompleteness::Operational(
-            brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
-        ));
+        return Err(
+            brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Provider,
+            ),
+        );
     };
     match SelectedSourceEntryViews::for_request(Arc::clone(scope)) {
         Ok(factory) => Ok(factory),
         Err(SelectedSourceEntryRetentionError::Capacity) if !scope.is_closed() => {
             analyzer.mark_execution_dependent();
             analyzer.record_budget_dependences(1);
-            Err(brokk_bifrost_rql::Incompleteness::Operational(
-                brokk_bifrost_rql::DiagnosticExecutionCause::Budget,
-            ))
+            Err(
+                brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                    brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget,
+                ),
+            )
         }
         Err(
             SelectedSourceEntryRetentionError::Capacity
@@ -1626,25 +1832,41 @@ fn selected_source_factory(
             // Option-returning funding can race request closure. A closed scope
             // cannot establish that capacity, rather than closure, refused it.
             analyzer.mark_execution_dependent();
-            Err(brokk_bifrost_rql::Incompleteness::Operational(
-                brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
-            ))
+            Err(
+                brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                    brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Provider,
+                ),
+            )
         }
     }
 }
 
 struct SourceRowCertification {
-    entries: Box<[Arc<brokk_bifrost_flow::value_flow::SelectedSourceEntryView>]>,
+    entries: Box<[Arc<brokk_bifrost_flow_lib::value_flow::SelectedSourceEntryView>]>,
     incomplete: bool,
-    incompleteness: Option<brokk_bifrost_rql::Incompleteness>,
+    incompleteness: Option<brokk_bifrost_rql_api::structural::results::Incompleteness>,
 }
 
 struct PolicySelectorQueryResult {
+    gap_sites: Option<
+        Arc<
+            brokk_bifrost_rql_api::structural::results::GapSiteAccumulator<CodeQueryDiagnosticCode>,
+        >,
+    >,
     result: CodeQueryResult,
+    gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt,
+    terminal_events_verified: bool,
+    dispatch_events_verified: bool,
     evidence: Vec<DetailedCodeQueryEvidence>,
     artifact_charge: Option<SemanticArtifactLeaseCharge>,
     retained_incomplete_result_contracts: bool,
     retained_incomplete_taint_rows: bool,
+    /// The query's content-only gaps were retained for a policy kind that
+    /// opted into [`PolicySelectorSession::with_content_gap_retention`], and no
+    /// established exemption already admitted it.
+    retained_incomplete_content_gap_sites: bool,
+    /// Proof from the resolved query actually executed for this result.
+    executed_workspace_argument_proof: bool,
     source_certifications: HashMap<usize, SourceRowCertification>,
 }
 
@@ -1736,7 +1958,7 @@ fn file_scoped_gap_files(result: &CodeQueryResult) -> Option<HashSet<&str>> {
 fn usable_taint_row(
     item: &CodeQueryResultItem,
     evidence: &DetailedCodeQueryEvidence,
-    query_binding_proof: Option<&str>,
+    query_binding_proof: TaintBindingProof,
     certification: Option<&SourceRowCertification>,
 ) -> bool {
     if let Some(certification) = certification {
@@ -1750,8 +1972,13 @@ fn usable_taint_row(
     match &item.value {
         CodeQueryResultValue::CallBinding { value } => {
             let located_source_binding = incomplete_source_call_binding(value);
+            let executed_workspace_argument = query_binding_proof.executed_workspace_argument
+                && certified_workspace_argument_row(item, evidence);
             let exact_site = value.formal_layout_id.is_some()
-                && value.selector_proof.or(query_binding_proof).is_some()
+                && value
+                    .selector_proof
+                    .or(query_binding_proof.existing)
+                    .is_some()
                 && (value.semantic_target_id.is_some()
                     || value.model_callable_id.is_some()
                     // A resolver-owned external call can have no materialized
@@ -1776,7 +2003,7 @@ fn usable_taint_row(
                     && value.actual_index.is_some()
                     && value.formal_index.is_some()
                     && value.formal_layout_id.is_some()
-                    && (exact_site || located_source_binding)
+                    && (exact_site || located_source_binding || executed_workspace_argument)
             }
         }
         CodeQueryResultValue::DecoratedParameter { value } => {
@@ -1851,7 +2078,7 @@ impl<'a> TaintRowRetentionScope<'a> {
 fn retained_taint_row(
     item: &CodeQueryResultItem,
     evidence: &DetailedCodeQueryEvidence,
-    query_binding_proof: Option<&str>,
+    query_binding_proof: TaintBindingProof,
     scope: &TaintRowRetentionScope<'_>,
     certification: Option<&SourceRowCertification>,
 ) -> Option<TaintRowRetention> {
@@ -1881,7 +2108,7 @@ fn retained_taint_row(
 /// withheld because their identity needs resolution, by row kind.
 fn taint_row_disposition(
     detailed: &PolicySelectorQueryResult,
-    query_binding_proof: Option<&str>,
+    query_binding_proof: TaintBindingProof,
 ) -> (usize, std::collections::BTreeMap<String, usize>) {
     let mut possible = 0;
     let mut withheld = std::collections::BTreeMap::new();
@@ -1930,7 +2157,7 @@ fn incomplete_source_call_binding(value: &CodeQueryCallBinding) -> bool {
 fn retains_taint_rows(
     result: &CodeQueryResult,
     evidence: &[DetailedCodeQueryEvidence],
-    query_binding_proof: Option<&str>,
+    query_binding_proof: TaintBindingProof,
     certifications: &HashMap<usize, SourceRowCertification>,
 ) -> bool {
     let scope = TaintRowRetentionScope::for_result(result);
@@ -2267,38 +2494,360 @@ impl PolicySelectedCallBinding {
     }
 }
 
-/// A taint endpoint selector whose discovery did not finish. The path says
-/// which endpoint role the gap belongs to, so the compiler can tell a gap
-/// that could hide a flow from one that cannot.
+/// One producer cause and its native, budgeted call-site evidence. An empty
+/// or lossy site set is not proof that the cause is localized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SelectorIncompleteCause {
+    pub(super) code: CodeQueryDiagnosticCode,
+    pub(super) incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness,
+    /// Final row attribution, certified only for a top-level terminal call filter.
+    pub(super) terminal_withheld_rows_path: Option<Arc<str>>,
+    pub(super) undecided_call_sites: brokk_bifrost_rql_api::structural::results::UndecidedCallSites,
+}
+
+/// Request-owned charge shared by every copy of retained selector metadata.
+#[derive(Clone)]
+pub(super) struct SelectorMetadataReservation(
+    Arc<brokk_bifrost_core::execution_memory_budget::MemoryReservation>,
+);
+
+impl std::fmt::Debug for SelectorMetadataReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let _ = &self.0;
+        f.write_str("SelectorMetadataReservation")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaintSelectorEffect {
+    FindingReducing,
+    FlowRemoving,
+}
+
+/// A taint endpoint selector whose discovery did not finish.
 #[derive(Debug, Clone)]
 pub(super) struct IncompleteTaintSelector {
+    pub(super) effect: TaintSelectorEffect,
     pub(super) path: crate::definition::PolicySelectorPath,
     pub(super) message: String,
+    /// Original producer messages, before policy diagnostic rendering.
+    pub(super) original_diagnostic_messages: Arc<[String]>,
+    /// Retains the optional metadata charge until the last gap clone drops.
+    pub(super) metadata_reservation: Option<SelectorMetadataReservation>,
+    /// Display-only producer sample; shared by copies of the same execution.
+    pub(super) gap_sites: Option<
+        Arc<
+            brokk_bifrost_rql_api::structural::results::GapSiteAccumulator<CodeQueryDiagnosticCode>,
+        >,
+    >,
     /// The code and source site of each query diagnostic that left discovery
     /// open, in the order the query reported them. Empty for a selector that
     /// could not be applied at all.
     pub(super) discovery: Vec<(CodeQueryDiagnosticCode, Option<DiscoverySite>)>,
-    pub(super) refusal_subjects: Vec<brokk_bifrost_rql::structural::CodeQueryRelatedSource>,
+    pub(super) refusal_subjects:
+        Vec<brokk_bifrost_rql_api::structural::results::CodeQueryRelatedSource>,
     pub(super) has_non_utf8_refusal: bool,
     pub(super) refusal_reason: String,
     /// The query stopped at a configured result cap, including when its own
     /// limit diagnostic was suppressed by another incomplete diagnostic.
     pub(super) truncated: bool,
+    /// A selected row was discarded outside the native witness inventory.
+    pub(super) has_unattributed_withheld_rows: bool,
+    /// Per-diagnostic native evidence, shared with its original memory charges.
+    pub(super) typed_causes: Arc<[SelectorIncompleteCause]>,
     /// Producer provenance, kept independently of rendered diagnostic caps.
-    pub(super) incompleteness: Vec<brokk_bifrost_rql::Incompleteness>,
+    pub(super) incompleteness: Vec<brokk_bifrost_rql_api::structural::results::Incompleteness>,
 }
 
-// Subject evidence never changes selector-gap identity or routing.
+// Equality must include evidence: callers use it to discard duplicate gaps.
 impl PartialEq for IncompleteTaintSelector {
     fn eq(&self, other: &Self) -> bool {
-        self.path == other.path
+        self.effect == other.effect
+            && self.path == other.path
             && self.message == other.message
+            && self.original_diagnostic_messages == other.original_diagnostic_messages
             && self.discovery == other.discovery
             && self.truncated == other.truncated
+            && self.has_unattributed_withheld_rows == other.has_unattributed_withheld_rows
             && self.incompleteness == other.incompleteness
+            && self.refusal_subjects == other.refusal_subjects
+            && self.has_non_utf8_refusal == other.has_non_utf8_refusal
+            && self.refusal_reason == other.refusal_reason
+            && self.typed_causes == other.typed_causes
     }
 }
 impl Eq for IncompleteTaintSelector {}
+
+/// Certify only a rejection produced by the final, top-level authored call
+/// filter. A later operator may project the withheld rows to other callers.
+fn terminal_call_filter_path<'a>(
+    plan: &brokk_bifrost_rql_api::query::CodeQueryPlan,
+    diagnostic: &'a brokk_bifrost_rql_api::structural::results::CodeQueryDiagnostic,
+) -> Option<&'a str> {
+    use brokk_bifrost_rql_api::query::{CodeQueryPlanSource, QueryStep};
+    if !matches!(plan.source, CodeQueryPlanSource::Seed(_)) || !diagnostic.branch.is_empty() {
+        return None;
+    }
+    let index = plan.steps.len().checked_sub(1)?;
+    let step = &plan.steps[index];
+    if !matches!(
+        step,
+        QueryStep::CallArgument(_) | QueryStep::ResolvedCall(_)
+    ) || diagnostic.step_index != Some(index)
+        || diagnostic.step_op.as_deref() != Some(step.label())
+    {
+        return None;
+    }
+    diagnostic.withheld_rows_path.as_deref()
+}
+
+struct RetainedSelectorMetadata {
+    causes: Arc<[SelectorIncompleteCause]>,
+    messages: Arc<[String]>,
+    reservation: SelectorMetadataReservation,
+}
+
+/// Optional owner-localization metadata must not stop selected-row binding.
+fn try_retain_selector_metadata(
+    memory: &Arc<ExecutionMemoryBudget>,
+    plan: &brokk_bifrost_rql_api::query::CodeQueryPlan,
+    diagnostics: &[brokk_bifrost_rql_api::structural::results::CodeQueryDiagnostic],
+    row_account: String,
+) -> Option<RetainedSelectorMetadata> {
+    let causes = diagnostics
+        .iter()
+        .filter(|d| d.impact == CodeQueryDiagnosticImpact::Incomplete);
+    let cause_count = causes
+        .clone()
+        .map(|d| d.incompleteness_inventory().count())
+        .sum::<usize>();
+    let attribution_bytes = diagnostics.iter().fold(0usize, |bytes, d| {
+        bytes.saturating_add(d.withheld_rows_path.as_ref().map_or(0, |path| {
+            path.len().saturating_add(2 * std::mem::size_of::<usize>())
+        }))
+    });
+    let message_bytes = diagnostics.iter().fold(row_account.capacity(), |bytes, d| {
+        bytes.saturating_add(d.message.len())
+    });
+    let work = SemanticWork {
+        owned_text_bytes: message_bytes
+            .saturating_add(attribution_bytes)
+            .saturating_add(
+                diagnostics
+                    .len()
+                    .saturating_add(1)
+                    .saturating_mul(2 * std::mem::size_of::<String>()),
+            )
+            .saturating_add(
+                cause_count
+                    .saturating_mul(2)
+                    .saturating_mul(std::mem::size_of::<SelectorIncompleteCause>())
+                    .saturating_add(2 * std::mem::size_of::<usize>()),
+            ),
+        ..SemanticWork::default()
+    };
+    // Account for both shared slices and their ownership guard, including
+    // transient Vec-to-Arc copies. Refusal leaves the query's semantic budget
+    // untouched and the underlying selected rows remain usable.
+    let reservation = memory
+        .try_reserve(work.owned_text_bytes.saturating_add(
+            std::mem::size_of::<brokk_bifrost_core::execution_memory_budget::MemoryReservation>()
+                + 4 * std::mem::size_of::<usize>(),
+        ))
+        .ok()?;
+    let mut typed_causes = Vec::with_capacity(cause_count);
+    for d in causes {
+        for (index, incompleteness) in d.incompleteness_inventory().enumerate() {
+            typed_causes.push(SelectorIncompleteCause {
+                code: d.code,
+                incompleteness,
+                terminal_withheld_rows_path: if index == 0 {
+                    terminal_call_filter_path(plan, d).map(Arc::from)
+                } else {
+                    None
+                },
+                undecided_call_sites: if index == 0 {
+                    d.undecided_call_sites.clone()
+                } else {
+                    Default::default()
+                },
+            });
+        }
+    }
+    let mut messages = Vec::with_capacity(diagnostics.len() + 1);
+    messages.extend(diagnostics.iter().map(|d| d.message.as_str().to_owned()));
+    messages.push(row_account);
+    Some(RetainedSelectorMetadata {
+        causes: typed_causes.into(),
+        messages: messages.into(),
+        reservation: SelectorMetadataReservation(Arc::new(reservation)),
+    })
+}
+
+/// Fingerprint selector evidence without formatting its live budget reservations.
+/// Sequence lengths and option tags keep distinct inventories unambiguous.
+#[cfg(test)]
+pub(super) fn selector_gap_inventory_digest(
+    gaps: &[IncompleteTaintSelector],
+    workspace_root: &std::path::Path,
+    memory: &Arc<ExecutionMemoryBudget>,
+) -> Option<StableDigest> {
+    selector_gap_inventory_digest_with_budget_refusal(gaps, workspace_root, memory, &mut false)
+}
+
+/// A missing or nonportable witness is distinct from a refused memory grant.
+pub(super) fn selector_gap_inventory_digest_with_budget_refusal(
+    gaps: &[IncompleteTaintSelector],
+    workspace_root: &std::path::Path,
+    memory: &Arc<ExecutionMemoryBudget>,
+    budget_refused: &mut bool,
+) -> Option<StableDigest> {
+    use brokk_bifrost_analysis::analyzer::semantic::ids::LengthDelimitedDigest;
+    use brokk_bifrost_rql_api::structural::results::{DiagnosticExecutionCause, Incompleteness};
+
+    fn number(d: &mut LengthDelimitedDigest, n: usize) {
+        d.push(&(n as u64).to_le_bytes());
+    }
+    fn optional(d: &mut LengthDelimitedDigest, value: Option<&[u8]>) {
+        match value {
+            Some(value) => {
+                d.push(&[1]);
+                d.push(value);
+            }
+            None => d.push(&[0]),
+        }
+    }
+    fn cause(d: &mut LengthDelimitedDigest, value: Incompleteness) {
+        let tag = match value {
+            Incompleteness::Content => 0,
+            Incompleteness::ConfiguredCap => 1,
+            Incompleteness::Operational(DiagnosticExecutionCause::Cancelled) => 2,
+            Incompleteness::Operational(DiagnosticExecutionCause::Budget) => 3,
+            Incompleteness::Operational(DiagnosticExecutionCause::Snapshot) => 4,
+            Incompleteness::Operational(DiagnosticExecutionCause::Provider) => 5,
+        };
+        d.push(&[tag]);
+    }
+    let mut d = LengthDelimitedDigest::new(b"bifrost.policy.selector-gap-inventory.v1");
+    number(&mut d, gaps.len());
+    for gap in gaps {
+        d.push(&[match gap.effect {
+            TaintSelectorEffect::FindingReducing => 0,
+            TaintSelectorEffect::FlowRemoving => 1,
+        }]);
+        d.push(gap.path.as_str().as_bytes());
+        number(&mut d, gap.original_diagnostic_messages.len());
+        if gap.original_diagnostic_messages.is_empty() {
+            // Synthetic gaps have no rendered query diagnostic in their message.
+            d.push(gap.message.as_bytes());
+        } else {
+            for message in gap.original_diagnostic_messages.iter() {
+                d.push(message.as_bytes());
+            }
+        }
+        number(&mut d, gap.discovery.len());
+        for (code, site) in &gap.discovery {
+            d.push(code.as_str().as_bytes());
+            match site {
+                None => d.push(&[0]),
+                Some((path, line)) => {
+                    d.push(&[1]);
+                    d.push(path.as_bytes());
+                    match line {
+                        Some(line) => {
+                            d.push(&[1]);
+                            number(&mut d, *line);
+                        }
+                        None => d.push(&[0]),
+                    }
+                }
+            }
+        }
+        number(&mut d, gap.refusal_subjects.len());
+        for subject in &gap.refusal_subjects {
+            let source = &subject.source;
+            d.push(source.path.as_bytes());
+            d.push(subject.label.as_bytes());
+            for n in [
+                source.start_byte,
+                source.end_byte,
+                source.range.start_line,
+                source.range.start_column,
+                source.range.end_line,
+                source.range.end_column,
+            ] {
+                number(&mut d, n);
+            }
+        }
+        d.push(&[u8::from(gap.has_non_utf8_refusal)]);
+        d.push(gap.refusal_reason.as_bytes());
+        d.push(&[u8::from(gap.truncated)]);
+        d.push(&[u8::from(gap.has_unattributed_withheld_rows)]);
+        number(&mut d, gap.incompleteness.len());
+        for item in &gap.incompleteness {
+            cause(&mut d, *item);
+        }
+        number(&mut d, gap.typed_causes.len());
+        for item in gap.typed_causes.iter() {
+            d.push(item.code.as_str().as_bytes());
+            cause(&mut d, item.incompleteness);
+            optional(
+                &mut d,
+                item.terminal_withheld_rows_path
+                    .as_deref()
+                    .map(str::as_bytes),
+            );
+            let witnesses = &item.undecided_call_sites;
+            d.push(&[u8::from(witnesses.lost_sites)]);
+            number(&mut d, witnesses.sites().len());
+            for site in witnesses.sites().iter() {
+                // A portable relative path is unique only inside the active
+                // project mount. Never collapse an unverified second mount.
+                if site.file.root() != workspace_root {
+                    return None;
+                }
+                let source_identity = site.source_identity.as_ref()?;
+                site.file.rel_path().to_str()?;
+                if item
+                    .terminal_withheld_rows_path
+                    .as_deref()
+                    .is_some_and(|path| std::path::Path::new(path) != site.file.rel_path())
+                {
+                    return None;
+                }
+                let _path_reservation = match memory.try_reserve(
+                    site.file
+                        .rel_path()
+                        .as_os_str()
+                        .len()
+                        .saturating_mul(4)
+                        .saturating_add(128),
+                ) {
+                    Ok(reservation) => reservation,
+                    Err(_) => {
+                        *budget_refused = true;
+                        return None;
+                    }
+                };
+                let path = brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath::try_from_path(site.file.rel_path()).ok()?;
+                d.push(path.as_str().as_bytes());
+                d.push(source_identity.as_bytes());
+                number(&mut d, site.call_range.0);
+                number(&mut d, site.call_range.1);
+                match site.actual_range {
+                    Some((start, end)) => {
+                        d.push(&[1]);
+                        number(&mut d, start);
+                        number(&mut d, end);
+                    }
+                    None => d.push(&[0]),
+                }
+                optional(&mut d, site.actual_id.as_deref().map(str::as_bytes));
+            }
+        }
+    }
+    Some(d.finish())
+}
 
 impl IncompleteTaintSelector {
     /// Whether the analysis engine failed while this selector ran. Such a
@@ -2337,12 +2886,14 @@ pub(super) struct PolicySelectorSession<'a> {
     refusal_subject_limit: Option<usize>,
     session_id: u64,
     #[cfg(all(test, feature = "test-support"))]
-    binding_candidate_probe: brokk_bifrost_rql::structural::search::CallBindingCandidateProbe,
+    binding_candidate_probe:
+        brokk_bifrost_rql_api::structural::search::test_hooks::CallBindingCandidateProbe,
     workspace: &'a WorkspaceAnalyzer,
-    flow_state: brokk_bifrost_rql::SemanticFlowResources,
+    flow_state: brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
     analysis: &'static str,
     query_limits: CodeQueryExecutionLimits,
-    root_allotment: brokk_bifrost_rql::CodeQueryRootAllotment,
+    root_allotment:
+        brokk_bifrost_rql_api::structural::search::root_allotment::CodeQueryRootAllotment,
     max_selector_results: usize,
     cancellation: &'a CancellationToken,
     /// Which files every selector this session runs enumerates seeds over.
@@ -2355,6 +2906,8 @@ pub(super) struct PolicySelectorSession<'a> {
     /// finding in an unedited file change.
     execution_scope: CodeQueryExecutionScope<'a>,
     memory_budget: Arc<ExecutionMemoryBudget>,
+    #[cfg(test)]
+    metadata_budget_override: Option<Arc<ExecutionMemoryBudget>>,
     /// Exact Rust call-target outcomes shared by selector scans in this
     /// compilation. The cache is bounded by the files and call sites the
     /// compilation actually queries and is dropped with the session.
@@ -2429,6 +2982,15 @@ pub(super) struct PolicySelectorSession<'a> {
     // guard/use projection remained incomplete. Typestate carries this query-
     // level fact into its final completion even when no row can seed a subject.
     retained_incomplete_result_contract_selectors: usize,
+    /// Whether this session's kind keeps the sites of an incomplete selector
+    /// whose gaps are content-only instead of refusing the whole run.
+    retain_content_gaps: bool,
+    /// The selectors whose content-only gaps this compile retained, in the
+    /// order their queries ran. The kind that opted in turns each into its own
+    /// run-level gap after it has classified the selector's role.
+    retained_incomplete_content_gap_selectors: Vec<String>,
+    #[cfg(test)]
+    inject_unknown_selector_gap: bool,
     incomplete_taint_selectors: Vec<IncompleteTaintSelector>,
     incomplete_selector_observations: Vec<IncompleteSelectorObservation>,
     /// Complete identity-only occurrence and environment rows shared across
@@ -2444,6 +3006,20 @@ impl<'a> PolicySelectorSession<'a> {
         self
     }
 
+    /// Keep the sites of incomplete selectors whose gaps are content-only.
+    ///
+    /// Only a policy kind whose findings can attribute that uncertainty to its
+    /// own evidence opts in; every other kind keeps refusing.
+    pub(super) fn with_content_gap_retention(mut self) -> Self {
+        self.retain_content_gaps = true;
+        self
+    }
+
+    /// The selectors whose content-only gaps this compile retained.
+    pub(super) fn take_retained_incomplete_content_gap_selectors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.retained_incomplete_content_gap_selectors)
+    }
+
     /// `execution_scope` is which files every selector of this session
     /// enumerates seeds over. A per-seed selector unit passes its one seed
     /// file; everything else passes
@@ -2451,7 +3027,9 @@ impl<'a> PolicySelectorSession<'a> {
     /// as it always has.
     pub(super) fn new(
         workspace: &'a WorkspaceAnalyzer,
-        flow_state: impl Into<brokk_bifrost_rql::SemanticFlowResources> + Clone,
+        flow_state: impl Into<
+            brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
+        > + Clone,
         analysis: &'static str,
         query_limits: CodeQueryExecutionLimits,
         max_selector_results: usize,
@@ -2476,10 +3054,19 @@ impl<'a> PolicySelectorSession<'a> {
         let materialized_files_limit = query_limits
             .semantic
             .max_materialized_files
-            .max(workspace.project_file_count());
-        let call_target_outcomes =
-            CallTargetOutcomeCache::for_policy_compilation(workspace.analyzer());
+            .max(workspace.budget_sizing_project_file_count());
         let memory_budget = crate::evaluator::policy_memory_budget(query_limits.max_pipeline_bytes);
+        // Keep optional copies outside selector peak baselines, but charge
+        // them to the same request total. Request-pressure eviction can release
+        // this separate child's charges even during selector scoped peaks.
+        let optional_target_budget = ExecutionMemoryBudget::new(
+            memory_budget.local_capacity_bytes(),
+            memory_budget.shared().cloned(),
+        );
+        let call_target_outcomes = CallTargetOutcomeCache::for_policy_compilation(
+            workspace.analyzer(),
+            optional_target_budget,
+        );
         Self {
             #[cfg(all(test, feature = "test-support"))]
             binding_candidate_probe: Default::default(),
@@ -2488,7 +3075,7 @@ impl<'a> PolicySelectorSession<'a> {
             flow_state: flow_state.clone(),
             analysis,
             query_limits,
-            root_allotment: brokk_bifrost_rql::CodeQueryRootAllotment::from_execution_limits(
+            root_allotment: brokk_bifrost_rql_api::structural::search::root_allotment::CodeQueryRootAllotment::from_execution_limits(
                 &query_limits,
             ),
             max_selector_results,
@@ -2497,7 +3084,9 @@ impl<'a> PolicySelectorSession<'a> {
             execution_scope: execution_scope
                 .with_execution_memory_budget(Arc::clone(&memory_budget))
                 .with_depth_bound_status(false),
-            memory_budget,
+            memory_budget: memory_budget.clone(),
+            #[cfg(test)]
+            metadata_budget_override: None,
             call_target_outcomes,
             units: None,
             semantic_budget: SemanticBudget::new(semantic_resident_limits(query_limits.semantic))
@@ -2507,8 +3096,9 @@ impl<'a> PolicySelectorSession<'a> {
             artifacts: HashMap::new(),
             semantic_stop_seen: false,
             budget_refusals: Vec::new(),
-            artifact_leases: SemanticArtifactLeaseSet::new(
+            artifact_leases: SemanticArtifactLeaseSet::new_with_memory_budget(
                 query_limits.semantic.max_retained_bytes,
+                memory_budget.clone(),
             ),
             materialized_files_limit,
             retired_program_points: 0,
@@ -2530,6 +3120,10 @@ impl<'a> PolicySelectorSession<'a> {
             execution_reuse: ReuseVerdict::Content,
             result_contract_artifact_leases: 0,
             retained_incomplete_result_contract_selectors: 0,
+            retain_content_gaps: false,
+            retained_incomplete_content_gap_selectors: Vec::new(),
+            #[cfg(test)]
+            inject_unknown_selector_gap: false,
             incomplete_taint_selectors: Vec::new(),
             incomplete_selector_observations: Vec::new(),
             row_family_session: CodeQueryRowFamilySession::default(),
@@ -2570,6 +3164,10 @@ impl<'a> PolicySelectorSession<'a> {
                 .push(format!("semantic/{}", refusal.exceeded.dimension().label()));
         }
         if self.semantic_execution_budget.work().exhausted {
+            let verdict =
+                brokk_bifrost_core::analyzer::carried_context::record_owned_budget_refusal();
+            self.workspace.analyzer().join_reuse_verdict(verdict);
+            self.execution_reuse.join_in(verdict);
             self.budget_refusals
                 .push("semantic/materialized_files".to_string());
         }
@@ -2713,7 +3311,7 @@ impl<'a> PolicySelectorSession<'a> {
         } else {
             self.execute_selector_query(&query)?
         };
-        let (selected, artifact_charge) = self.selected_sites(selector, detailed)?;
+        let (selected, artifact_charge) = self.selected_sites(selector, detailed, &mut false)?;
         if let Some(artifact_charge) = artifact_charge {
             self.apply_artifact_charge(
                 Ok(artifact_charge),
@@ -2726,15 +3324,17 @@ impl<'a> PolicySelectorSession<'a> {
     pub(super) fn select_taint(
         &mut self,
         selector: &ResolvedPolicySelector,
+        effect: TaintSelectorEffect,
     ) -> Result<Vec<PolicySelectedSite>, PolicySelectorSessionError> {
         let query = self.selector_query(selector)?;
         let scope = self.execution_scope.clone();
-        self.select_taint_in(selector, &query, scope, None)
+        self.select_taint_in(selector, &query, scope, effect, None)
     }
 
     pub(super) fn select_taint_source(
         &mut self,
         selector: &ResolvedPolicySelector,
+        effect: TaintSelectorEffect,
         admission: &MatchedValueSourceAdmission,
     ) -> Result<Vec<PolicySelectedSite>, PolicySelectorSessionError> {
         let query = self.selector_query(selector)?;
@@ -2742,6 +3342,7 @@ impl<'a> PolicySelectorSession<'a> {
             selector,
             &query,
             self.execution_scope.clone(),
+            effect,
             Some(admission),
         )
     }
@@ -2749,6 +3350,7 @@ impl<'a> PolicySelectorSession<'a> {
     pub(super) fn select_taint_source_in_file(
         &mut self,
         selector: &ResolvedPolicySelector,
+        effect: TaintSelectorEffect,
         file: &ProjectFile,
         workspace_files: &[ProjectFile],
         admission: &MatchedValueSourceAdmission,
@@ -2758,6 +3360,7 @@ impl<'a> PolicySelectorSession<'a> {
             selector,
             &query,
             CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(file), workspace_files),
+            effect,
             Some(admission),
         )
     }
@@ -2769,17 +3372,21 @@ impl<'a> PolicySelectorSession<'a> {
     pub(super) fn select_taint_sliced(
         &mut self,
         selector: &ResolvedPolicySelector,
+        effect: TaintSelectorEffect,
         files: &[ProjectFile],
     ) -> Result<(Vec<PolicySelectedSite>, Option<WidenReason>), PolicySelectorSessionError> {
         let query = self.selector_query(selector)?;
         if let Some(widen) = query_slicing_widen_reason(&query) {
-            return Ok((self.select_taint(selector)?, Some(widen.reason)));
+            return Ok((self.select_taint(selector, effect)?, Some(widen.reason)));
         }
         // The whole-workspace enumeration is what seed diagnostics still walk;
         // the slice narrows only which files seed.
         let workspace_files = self.workspace.analyzer().analyzed_files();
         let scope = CodeQueryExecutionScope::for_seed_files(files, &workspace_files);
-        Ok((self.select_taint_in(selector, &query, scope, None)?, None))
+        Ok((
+            self.select_taint_in(selector, &query, scope, effect, None)?,
+            None,
+        ))
     }
 
     /// Select one taint endpoint selector with its seed enumeration narrowed
@@ -2789,6 +3396,7 @@ impl<'a> PolicySelectorSession<'a> {
     pub(super) fn select_taint_in_file(
         &mut self,
         selector: &ResolvedPolicySelector,
+        effect: TaintSelectorEffect,
         file: &ProjectFile,
         workspace_files: &[ProjectFile],
     ) -> Result<Vec<PolicySelectedSite>, PolicySelectorSessionError> {
@@ -2797,6 +3405,7 @@ impl<'a> PolicySelectorSession<'a> {
             selector,
             &query,
             CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(file), workspace_files),
+            effect,
             None,
         )
     }
@@ -2807,16 +3416,16 @@ impl<'a> PolicySelectorSession<'a> {
     pub(super) fn select_taint_in_procedure(
         &mut self,
         selector: &ResolvedPolicySelector,
+        effect: TaintSelectorEffect,
         file: &ProjectFile,
         workspace_files: &[ProjectFile],
         procedure: &ProcedureHandle,
     ) -> Result<Vec<PolicySelectedSite>, PolicySelectorSessionError> {
-        use brokk_bifrost_rql::structural::search::{
-            OwnedCallAnchors, conditional_selector_is_site_local,
-        };
+        use brokk_bifrost_rql_api::structural::search::owned_calls::OwnedCallAnchors;
+        use brokk_bifrost_rql_api::structural::search::owned_calls::conditional_selector_is_site_local;
         let query = self.selector_query(selector)?;
         if !conditional_selector_is_site_local(&query.plan) {
-            return self.select_taint_in_file(selector, file, workspace_files);
+            return self.select_taint_in_file(selector, effect, file, workspace_files);
         }
         let artifact = self.materialize(file)?;
         if artifact.key() != procedure.artifact().key() {
@@ -2858,7 +3467,7 @@ impl<'a> PolicySelectorSession<'a> {
         });
         if !has_exact_ownership {
             // Unsupported/inexact ownership never proves that a site is foreign.
-            return self.select_taint_in_file(selector, file, workspace_files);
+            return self.select_taint_in_file(selector, effect, file, workspace_files);
         }
         let procedures = artifact
             .procedures()
@@ -2926,6 +3535,7 @@ impl<'a> PolicySelectorSession<'a> {
             &query,
             CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(file), workspace_files)
                 .with_owned_call_anchors(owned),
+            effect,
             None,
         );
         self.semantic_budget.release_admission(scope_work);
@@ -2937,11 +3547,13 @@ impl<'a> PolicySelectorSession<'a> {
         selector: &ResolvedPolicySelector,
         query: &CodeQuery,
         scope: CodeQueryExecutionScope<'_>,
+        effect: TaintSelectorEffect,
         source_admission: Option<&MatchedValueSourceAdmission>,
     ) -> Result<Vec<PolicySelectedSite>, PolicySelectorSessionError> {
         let _cpu = crate::phase_cpu::Scope::new(crate::phase_cpu::Phase::Selector);
         // Missing model declarations limit this endpoint alone. Never execute
         // an unresolved query, including an unresolved sanitizer selector.
+        let first_new_gap = self.incomplete_taint_selectors.len();
         let mut bound_query = query.clone();
         if let Err(error) = crate::locator::resolve_query_locators(
             &mut bound_query,
@@ -2951,12 +3563,42 @@ impl<'a> PolicySelectorSession<'a> {
             if !crate::locator::is_qualified_locator_code(error.diagnostic.code) {
                 return Err(PolicySelectorSessionError::Provider(error.to_string()));
             }
-            self.record_unavailable_taint_selector(selector, &error);
+            self.record_unavailable_taint_selector(selector, effect, &error);
             return Ok(Vec::new());
         }
         let mut detailed =
             self.execute_taint_selector_query(&bound_query, scope, source_admission)?;
-        let completion = detailed.result.completion();
+        #[cfg(test)]
+        if self.inject_unknown_selector_gap {
+            detailed.gap_receipt = brokk_bifrost_rql_api::structural::results::GapReceipt::Gap(
+                brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown,
+            );
+            detailed.terminal_events_verified = false;
+            detailed.dispatch_events_verified = false;
+        }
+        // Discard the same whole-query advisories as the normal policy path while
+        // retaining original step attribution until the terminal proof is made.
+        detailed
+            .result
+            .diagnostics
+            .semantic_mut()
+            .retain(|diagnostic| {
+                !matches!(
+                    diagnostic.code,
+                    CodeQueryDiagnosticCode::StepProducedNoRows
+                        | CodeQueryDiagnosticCode::KindExcludedName
+                        | CodeQueryDiagnosticCode::WherePatternMatchedNoFiles
+                )
+            });
+        let raw_completion = detailed.result.completion();
+        let receipt_only_gap = matches!(
+            raw_completion,
+            CodeQueryCompletion::Complete | CodeQueryCompletion::ProvenSubset { .. }
+        ) && matches!(
+            detailed.gap_receipt,
+            brokk_bifrost_rql_api::structural::results::GapReceipt::Gap(_)
+        );
+        let completion = detailed.gap_receipt.effective_completion(raw_completion);
         // Opt-in profiling only: measure query completeness without changing
         // selector answers, receipts, logical work or persisted unit products.
         brokk_bifrost_analysis::profiling::note_with(|| {
@@ -2971,6 +3613,7 @@ impl<'a> PolicySelectorSession<'a> {
             CodeQueryCompletion::Cancelled | CodeQueryCompletion::Invalid { .. }
         ) {
             return Err(PolicySelectorSessionError::Incomplete {
+                incompleteness: None,
                 reuse: ReuseVerdict::Content,
                 completion,
                 detail: format!(
@@ -2986,11 +3629,13 @@ impl<'a> PolicySelectorSession<'a> {
             .as_query()
             .is_some_and(|(_, query)| query_guarantees_workspace_exact_call_proof(&query.plan));
         if !matches!(completion, CodeQueryCompletion::Complete)
-            && !admits_existing_incomplete_call_bindings(
-                &detailed.result,
-                declared_call,
-                workspace_exact_call,
-            )
+            && (receipt_only_gap
+                || !admits_certified_incomplete_call_bindings(
+                    &detailed.result,
+                    declared_call,
+                    workspace_exact_call,
+                    detailed.dispatch_events_verified,
+                ))
         {
             // Query execution deduplicated these diagnostics before subjects
             // existed. Recreate that same set before summarizing so extra
@@ -3045,6 +3690,10 @@ impl<'a> PolicySelectorSession<'a> {
             let query_binding_proof = selector
                 .as_query()
                 .and_then(|(_, query)| query_call_binding_proof(&query.plan));
+            let query_binding_proof = TaintBindingProof {
+                existing: query_binding_proof,
+                executed_workspace_argument: detailed.executed_workspace_argument_proof,
+            };
             let (possible, withheld) = taint_row_disposition(&detailed, query_binding_proof);
             brokk_bifrost_analysis::profiling::note_with(|| {
                 format!(
@@ -3059,32 +3708,116 @@ impl<'a> PolicySelectorSession<'a> {
             let row_account = if possible == 0 && withheld.is_empty() {
                 String::new()
             } else {
-                format!(
-                    "; {possible} syntax-identity rows retained as possible endpoints, {} rows withheld because their identity needs resolution: {withheld:?}",
+                use std::fmt::Write as _;
+                let mut account = format!(
+                    "; {possible} syntax-identity rows retained as possible endpoints, {} rows withheld because their identity needs resolution: {{",
                     withheld.values().sum::<usize>()
-                )
+                );
+                for (index, (kind, count)) in withheld.iter().enumerate() {
+                    if index > 0 {
+                        account.push_str(", ");
+                    }
+                    write!(&mut account, "{kind:?}: {count}").expect("writing to a string");
+                }
+                account.push('}');
+                account
             };
+            // The call-binding diagnostic does not currently retain proof of
+            // selected providers. Never infer an attribution from active packs.
+            let message = bounded_taint_selector_message(
+                selector.path.as_ref(),
+                &completion,
+                &diagnostics,
+                &row_account,
+                &[],
+            );
+            // Optional localization evidence is never allowed to stop the
+            // underlying selector or discard its individually usable rows.
+            #[cfg(test)]
+            let metadata_memory = self
+                .metadata_budget_override
+                .as_ref()
+                .unwrap_or(&self.memory_budget);
+            #[cfg(not(test))]
+            let metadata_memory = &self.memory_budget;
+            let metadata = try_retain_selector_metadata(
+                metadata_memory,
+                &bound_query.plan,
+                detailed.result.diagnostics.semantic(),
+                row_account,
+            );
+            let metadata_refused = metadata.is_none();
+            let (typed_causes, original_diagnostic_messages, metadata_reservation) = match metadata
+            {
+                Some(RetainedSelectorMetadata {
+                    causes,
+                    messages,
+                    reservation,
+                }) => (causes, messages, Some(reservation)),
+                None => (Default::default(), Default::default(), None),
+            };
+            if metadata_refused {
+                self.record_optional_proof_budget_refusal();
+                if !self
+                    .budget_refusals
+                    .iter()
+                    .any(|lane| lane == "query/pipeline_bytes")
+                {
+                    self.budget_refusals.push("query/pipeline_bytes".to_owned());
+                }
+            }
             self.incomplete_taint_selectors
                 .push(IncompleteTaintSelector {
+                    effect,
+                    has_unattributed_withheld_rows: metadata_refused || receipt_only_gap || !detailed.terminal_events_verified,
+                    typed_causes,
+                    original_diagnostic_messages,
+                    metadata_reservation,
+                    gap_sites: detailed.gap_sites.clone(),
                     path: selector.path.clone(),
-                    message: brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
-                        format_args!(
-                            "selector `{}` discovery is {:?}; only individually usable rows were retained: {:?}{}",
-                            selector.path, completion, diagnostics, row_account
-                        ),
-                        format_args!(
-                            "selector `{}` discovery is {:?}; only individually usable rows were retained{}",
-                            selector.path, completion, row_account
-                        ),
-                        diagnostics.iter(),
-                    ),
+                    message,
                     discovery,
-                    refusal_subjects: detailed.result.diagnostics.semantic().iter()
+                    refusal_subjects: detailed
+                        .result
+                        .diagnostics
+                        .semantic()
+                        .iter()
                         .filter(|diagnostic| crate::evaluator::is_call_binding_refusal(diagnostic))
-                        .flat_map(crate::evaluator::refusal_subjects).collect(),
-                    refusal_reason: detailed.result.diagnostics.semantic().iter().filter(|d| crate::evaluator::is_call_binding_refusal(d)).filter_map(|d| d.message.split_once('\n').map(|(_, reason)| reason.to_owned())).min().unwrap_or_default(),
-                    has_non_utf8_refusal: detailed.result.diagnostics.semantic().iter().filter(|d| crate::evaluator::is_call_binding_refusal(d)).any(|d| d.has_non_utf8_refusal),
-                    incompleteness: detailed.result.diagnostics.semantic().iter().filter(|d| d.impact == CodeQueryDiagnosticImpact::Incomplete).map(|d| d.incompleteness).collect(),
+                        .flat_map(crate::evaluator::refusal_subjects)
+                        .collect(),
+                    refusal_reason: detailed
+                        .result
+                        .diagnostics
+                        .semantic()
+                        .iter()
+                        .filter(|d| crate::evaluator::is_call_binding_refusal(d))
+                        .filter_map(|d| {
+                            d.message
+                                .split_once('\n')
+                                .map(|(_, reason)| reason.to_owned())
+                        })
+                        .min()
+                        .unwrap_or_default(),
+                    has_non_utf8_refusal: detailed
+                        .result
+                        .diagnostics
+                        .semantic()
+                        .iter()
+                        .filter(|d| crate::evaluator::is_call_binding_refusal(d))
+                        .any(|d| d.has_non_utf8_refusal),
+                    incompleteness: detailed
+                        .result
+                        .diagnostics
+                        .semantic()
+                        .iter()
+                        .filter(|d| d.impact == CodeQueryDiagnosticImpact::Incomplete)
+                        .flat_map(|d| d.incompleteness_inventory())
+                        .chain(metadata_refused.then_some(
+                            brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                                brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget,
+                            ),
+                        ))
+                        .collect(),
                     truncated: detailed.result.truncated,
                 });
             self.incomplete_selector_observations
@@ -3103,6 +3836,12 @@ impl<'a> PolicySelectorSession<'a> {
             {
                 self.incomplete_taint_selectors
                     .push(IncompleteTaintSelector {
+                        effect,
+                        has_unattributed_withheld_rows: false,
+                        typed_causes: Default::default(),
+                        original_diagnostic_messages: Default::default(),
+                        metadata_reservation: None,
+                        gap_sites: None,
                         path: selector.path.clone(),
                         message: format!(
                             "selector `{}` has an unavailable selected source entry at {}:{:?}",
@@ -3134,7 +3873,17 @@ impl<'a> PolicySelectorSession<'a> {
                     });
             }
         }
-        let (selected, artifact_charge) = self.selected_sites(selector, detailed)?;
+        brokk_bifrost_rql_api::structural::results::CodeQueryDiagnostic::strip_step_attribution(
+            detailed.result.diagnostics.semantic_mut(),
+        );
+        let mut discarded = false;
+        let (selected, artifact_charge) =
+            self.selected_sites(selector, detailed, &mut discarded)?;
+        if discarded {
+            for gap in &mut self.incomplete_taint_selectors[first_new_gap..] {
+                gap.has_unattributed_withheld_rows = true;
+            }
+        }
         if let Some(artifact_charge) = artifact_charge {
             self.apply_artifact_charge(Ok(artifact_charge), "taint selector continuation")?;
         }
@@ -3144,9 +3893,16 @@ impl<'a> PolicySelectorSession<'a> {
     fn record_unavailable_taint_selector(
         &mut self,
         selector: &ResolvedPolicySelector,
+        effect: TaintSelectorEffect,
         error: &crate::source::PolicySourceError,
     ) {
         let gap = IncompleteTaintSelector {
+            effect,
+            has_unattributed_withheld_rows: false,
+            typed_causes: Default::default(),
+            original_diagnostic_messages: Default::default(),
+            metadata_reservation: None,
+            gap_sites: None,
             path: selector.path.clone(),
             message: format!(
                 "selector `{}` could not be applied: {}: {}",
@@ -3156,7 +3912,9 @@ impl<'a> PolicySelectorSession<'a> {
             has_non_utf8_refusal: false,
             refusal_reason: String::new(),
             discovery: Vec::new(),
-            incompleteness: vec![brokk_bifrost_rql::Incompleteness::Content],
+            incompleteness: vec![
+                brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
+            ],
             truncated: false,
         };
         if !self.incomplete_taint_selectors.contains(&gap) {
@@ -3185,7 +3943,12 @@ impl<'a> PolicySelectorSession<'a> {
     /// producer named one, otherwise the whole workspace.
     pub(super) fn record_provider_failure_gaps<'p>(
         &mut self,
-        sides: impl IntoIterator<Item = &'p crate::definition::PolicySelectorPath>,
+        sides: impl IntoIterator<
+            Item = (
+                &'p crate::definition::PolicySelectorPath,
+                TaintSelectorEffect,
+            ),
+        >,
     ) {
         let origins: Vec<IncompleteTaintSelector> = self
             .incomplete_taint_selectors
@@ -3196,12 +3959,18 @@ impl<'a> PolicySelectorSession<'a> {
         if origins.is_empty() {
             return;
         }
-        for side in sides {
+        for (side, effect) in sides {
             if origins.iter().any(|origin| &origin.path == side) {
                 continue;
             }
             for origin in &origins {
                 let hidden = IncompleteTaintSelector {
+                    effect,
+                    has_unattributed_withheld_rows: origin.has_unattributed_withheld_rows,
+                    typed_causes: origin.typed_causes.clone(),
+                    original_diagnostic_messages: origin.original_diagnostic_messages.clone(),
+                    metadata_reservation: origin.metadata_reservation.clone(),
+                    gap_sites: origin.gap_sites.clone(),
                     path: side.clone(),
                     message: format!(
                         "selector `{side}` may be hidden by a provider failure seen while \
@@ -3212,7 +3981,7 @@ impl<'a> PolicySelectorSession<'a> {
                     refusal_subjects: origin.refusal_subjects.clone(),
                     has_non_utf8_refusal: origin.has_non_utf8_refusal,
                     refusal_reason: origin.refusal_reason.clone(),
-                    truncated: false,
+                    truncated: origin.truncated,
                     incompleteness: origin.incompleteness.clone(),
                 };
                 if !self.incomplete_taint_selectors.contains(&hidden) {
@@ -3233,6 +4002,10 @@ impl<'a> PolicySelectorSession<'a> {
     pub(super) fn record_taint_binding_gaps(
         &mut self,
         policy: &LoadedPolicy,
+        effects: &std::collections::HashMap<
+            crate::definition::PolicySelectorPath,
+            TaintSelectorEffect,
+        >,
     ) -> Result<(), PolicySelectorSessionError> {
         for selector in policy.resolved_selectors() {
             let (_, query) = selector.as_query().expect("endpoint is an RQL query");
@@ -3245,7 +4018,10 @@ impl<'a> PolicySelectorSession<'a> {
                 if !crate::locator::is_qualified_locator_code(error.diagnostic.code) {
                     return Err(PolicySelectorSessionError::Provider(error.to_string()));
                 }
-                self.record_unavailable_taint_selector(selector, &error);
+                let effect = *effects
+                    .get(&selector.path)
+                    .expect("resolved taint selector has an effect");
+                self.record_unavailable_taint_selector(selector, effect, &error);
             }
         }
         Ok(())
@@ -3257,6 +4033,32 @@ impl<'a> PolicySelectorSession<'a> {
     /// [`Self::join_execution_reuse`].
     pub(super) fn take_execution_reuse(&mut self) -> ReuseVerdict {
         std::mem::take(&mut self.execution_reuse)
+    }
+
+    /// Optional proof work refused resources; preserve selected results while
+    /// making the unproven scope and reuse decision execution dependent.
+    pub(super) fn record_optional_proof_budget_refusal(&mut self) {
+        let analyzer = self.workspace.analyzer();
+        analyzer.mark_execution_dependent();
+        analyzer.record_budget_dependences(1);
+        analyzer.refuse_read_reuse();
+        self.execution_reuse
+            .join_in(ReuseVerdict::ExecutionDependent(
+                ExecutionCause::BudgetRefusal,
+            ));
+        if !self
+            .budget_refusals
+            .iter()
+            .any(|lane| lane == "policy/optional_proof")
+        {
+            self.budget_refusals
+                .push("policy/optional_proof".to_owned());
+        }
+    }
+
+    pub(super) fn optional_proof_budget_exhausted(&self) -> bool {
+        self.semantic_budget.first_refusal().is_some()
+            || self.semantic_execution_budget.work().exhausted
     }
 
     pub(super) fn join_execution_reuse(&mut self, reuse: ReuseVerdict) {
@@ -3278,6 +4080,20 @@ impl<'a> PolicySelectorSession<'a> {
             std::mem::take(&mut self.incomplete_taint_selectors),
             std::mem::take(&mut self.incomplete_selector_observations),
         )
+    }
+
+    /// Restore a temporarily borrowed gap inventory together with its paired
+    /// observations. The borrower must not execute selectors while it is out.
+    pub(super) fn restore_incomplete_taint_selector_observations(
+        &mut self,
+        gaps: Vec<IncompleteTaintSelector>,
+        observations: Vec<IncompleteSelectorObservation>,
+    ) {
+        assert!(self.incomplete_taint_selectors.is_empty());
+        assert!(self.incomplete_selector_observations.is_empty());
+        assert_eq!(gaps.len(), observations.len());
+        self.incomplete_taint_selectors = gaps;
+        self.incomplete_selector_observations = observations;
     }
 
     /// Keep the first `len` incomplete-selector notes, so a caller that binds
@@ -3351,13 +4167,52 @@ impl<'a> PolicySelectorSession<'a> {
         if self.units.is_some() {
             return self.select_sliced(selector, &query, &go_method_value_specs);
         }
-        let detailed = self.execute_selector_query_with_artifact_continuation(&query)?;
+        let scope = self.execution_scope.clone();
+        self.select_for_binding_with_scope(selector, receiver_binding, scope)
+    }
+
+    pub(super) fn select_for_binding_in_scope(
+        &mut self,
+        selector: &ResolvedPolicySelector,
+        receiver_binding: bool,
+        scope: CodeQueryExecutionScope<'_>,
+    ) -> Result<Vec<PolicySelectedSite>, PolicySelectorSessionError> {
+        assert!(
+            self.units.is_none(),
+            "scoped subjects cannot use selector units"
+        );
+        self.select_for_binding_with_scope(selector, receiver_binding, scope)
+    }
+
+    fn select_for_binding_with_scope(
+        &mut self,
+        selector: &ResolvedPolicySelector,
+        receiver_binding: bool,
+        scope: CodeQueryExecutionScope<'_>,
+    ) -> Result<Vec<PolicySelectedSite>, PolicySelectorSessionError> {
+        let query = self.selector_query(selector)?;
+        let go_method_value_specs = if receiver_binding {
+            GoBoundMethodValueSeedSpec::from_query(&query)
+        } else {
+            Vec::new()
+        };
+        let detailed =
+            self.execute_selector_query_with_artifact_continuation_in_scope(&query, scope.clone())?;
         let retained_incomplete_result_contracts = detailed.retained_incomplete_result_contracts;
-        let (mut selected, artifact_charge) = self.selected_sites(selector, detailed)?;
+        let retained_incomplete_content_gaps = detailed.retained_incomplete_content_gap_sites;
+        let (mut selected, artifact_charge) =
+            self.selected_sites(selector, detailed, &mut false)?;
         if retained_incomplete_result_contracts {
             self.retained_incomplete_result_contract_selectors = self
                 .retained_incomplete_result_contract_selectors
                 .saturating_add(1);
+        }
+        // A selector unit is never published for an incomplete execution, so
+        // the sliced path cannot reach this retention: it widens, and the whole
+        // compile this call serves is the one that records the gap.
+        if retained_incomplete_content_gaps {
+            self.retained_incomplete_content_gap_selectors
+                .push(selector.path.to_string());
         }
         #[cfg(any(test, feature = "test-support"))]
         let promoted_artifacts = artifact_charge
@@ -3374,7 +4229,7 @@ impl<'a> PolicySelectorSession<'a> {
                 .saturating_add(self.artifact_leases.len().saturating_sub(retained_before));
         }
         if !go_method_value_specs.is_empty() {
-            let candidate_files = match self.execution_scope.seed_files() {
+            let candidate_files = match scope.seed_files() {
                 Some(seed_files) => plan_seed_files(&query.plan, seed_files),
                 None => {
                     let workspace_files = self.workspace.analyzer().analyzed_files();
@@ -3405,6 +4260,7 @@ impl<'a> PolicySelectorSession<'a> {
                 self.workspace.analyzer().mark_execution_dependent();
                 self.workspace.analyzer().record_budget_dependences(1);
                 return Err(PolicySelectorSessionError::Incomplete {
+                    incompleteness: None,
                     reuse: ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal),
                     completion: CodeQueryCompletion::Incomplete {
                         codes: vec![CodeQueryDiagnosticCode::ResultLimitReached],
@@ -3619,6 +4475,7 @@ impl<'a> PolicySelectorSession<'a> {
         if self.cancellation.is_cancelled() {
             self.workspace.analyzer().mark_execution_dependent();
             return Err(PolicySelectorSessionError::Incomplete {
+                incompleteness: None,
                 reuse: ReuseVerdict::ExecutionDependent(ExecutionCause::Other),
                 completion: CodeQueryCompletion::Cancelled,
                 detail: format!("selector `{}` was cancelled", selector.path),
@@ -3627,13 +4484,13 @@ impl<'a> PolicySelectorSession<'a> {
         // Bounded like every selector refusal detail: whole items within the
         // report's prose limit, with exact omitted counts beyond it. The items
         // format lazily, so many refusals cost no workspace-sized string.
-        struct Gap<'a>(&'a brokk_bifrost_rql::structural::CodeQueryDiagnostic);
+        struct Gap<'a>(&'a brokk_bifrost_rql_api::structural::results::CodeQueryDiagnostic);
         impl std::fmt::Debug for Gap<'_> {
             fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 write!(formatter, "{}: {}", self.0.code.as_str(), self.0.message)
             }
         }
-        struct Gaps<'a>(&'a [brokk_bifrost_rql::structural::CodeQueryDiagnostic]);
+        struct Gaps<'a>(&'a [brokk_bifrost_rql_api::structural::results::CodeQueryDiagnostic]);
         impl std::fmt::Display for Gaps<'_> {
             fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 for (index, gap) in self.0.iter().enumerate() {
@@ -3646,13 +4503,20 @@ impl<'a> PolicySelectorSession<'a> {
             }
         }
         Err(PolicySelectorSessionError::Incomplete {
+            incompleteness: gaps
+                .iter()
+                .flat_map(|diagnostic| diagnostic.incompleteness_inventory())
+                .find(|incompleteness| incompleteness.execution_cause().is_some()),
             reuse: ReuseVerdict::Content,
-            completion: brokk_bifrost_rql::structural::code_query_completion(false, &gaps),
+            completion: brokk_bifrost_rql_api::structural::results::code_query_completion(
+                false, &gaps,
+            ),
             detail: brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
                 format_args!("`{}` ({})", selector.path, Gaps(&gaps)),
                 format_args!("`{}`", selector.path),
                 gaps.iter().map(Gap),
-            ),
+            )
+            .into_string(),
         })
     }
 
@@ -3765,7 +4629,7 @@ impl<'a> PolicySelectorSession<'a> {
         file: &ProjectFile,
         query_limits: CodeQueryExecutionLimits,
     ) -> (
-        Box<brokk_bifrost_rql::structural::SelectorUnitExecution>,
+        Box<brokk_bifrost_rql_api::structural::search::unit_results::SelectorUnitExecution>,
         Option<Vec<ReadKey>>,
         std::time::Duration,
     ) {
@@ -3792,14 +4656,22 @@ impl<'a> PolicySelectorSession<'a> {
                     &self.semantic_budget,
                     &self.semantic_execution_budget,
                     artifact_leases,
-                    CodeQueryExecutionScope::for_seed_files(
-                        std::slice::from_ref(file),
-                        &units.workspace_files,
-                    )
-                    .with_execution_memory_budget(Arc::clone(&self.memory_budget))
-                    .with_refusal_subject_limit(self.refusal_subject_limit)
-                    .with_depth_bound_status(false)
-                    .with_optional_shared_call_target_outcomes(self.call_target_outcomes.as_ref()),
+                    {
+                        let scope = CodeQueryExecutionScope::for_seed_files(
+                            std::slice::from_ref(file),
+                            &units.workspace_files,
+                        )
+                        .with_execution_memory_budget(Arc::clone(&self.memory_budget))
+                        .with_refusal_subject_limit(self.refusal_subject_limit)
+                        .with_depth_bound_status(false)
+                        .with_optional_shared_call_target_outcomes(
+                            self.call_target_outcomes.as_ref(),
+                        );
+                        #[cfg(all(test, feature = "test-support"))]
+                        let scope = scope
+                            .with_binding_candidate_probe(self.binding_candidate_probe.clone());
+                        scope
+                    },
                 ));
                 let verdict = executed.detailed.reuse;
                 (executed, verdict)
@@ -3850,7 +4722,9 @@ impl<'a> PolicySelectorSession<'a> {
         semantic_before: brokk_bifrost_analysis::analyzer::semantic::SemanticBudgetReplaySnapshot,
         refusals_before: usize,
         execution_before: brokk_bifrost_analysis::analyzer::semantic::SemanticExecutionWork,
-        executed: Box<brokk_bifrost_rql::structural::SelectorUnitExecution>,
+        executed: Box<
+            brokk_bifrost_rql_api::structural::search::unit_results::SelectorUnitExecution,
+        >,
         mut reads: Option<Vec<ReadKey>>,
         elapsed: std::time::Duration,
     ) -> Result<SelectorUnitRun, PolicySelectorSessionError> {
@@ -3859,7 +4733,7 @@ impl<'a> PolicySelectorSession<'a> {
         let mut rows = executed.unit;
         let semantic_receipt = detailed.take_semantic_receipt();
         detailed.strip_step_attribution();
-        brokk_bifrost_rql::structural::CodeQueryDiagnostic::strip_step_attribution(
+        brokk_bifrost_rql_api::structural::results::CodeQueryDiagnostic::strip_step_attribution(
             &mut rows.diagnostics,
         );
         self.record_query_budget_refusals(detailed.result.diagnostics.semantic());
@@ -3892,13 +4766,20 @@ impl<'a> PolicySelectorSession<'a> {
             self.selected_sites(
                 selector,
                 PolicySelectorQueryResult {
+                    gap_sites: None,
+                    gap_receipt: detailed.gap_receipt,
+                    terminal_events_verified: false,
+                    dispatch_events_verified: false,
                     result: detailed.result,
                     evidence: detailed.evidence,
                     artifact_charge,
                     retained_incomplete_result_contracts: false,
                     retained_incomplete_taint_rows: false,
+                    retained_incomplete_content_gap_sites: false,
+                    executed_workspace_argument_proof: false,
                     source_certifications: HashMap::new(),
                 },
+                &mut false,
             )?
         };
         rows.release_selector_detail_charge();
@@ -4029,6 +4910,7 @@ impl<'a> PolicySelectorSession<'a> {
         self.require_execution_budget("go bound method value selector")?;
         if !outcome.is_complete() {
             return Err(PolicySelectorSessionError::Incomplete {
+                incompleteness: None,
                 reuse: ReuseVerdict::Content,
                 completion: CodeQueryCompletion::Incomplete {
                     codes: vec![CodeQueryDiagnosticCode::SemanticAnalysisPartial],
@@ -4156,8 +5038,8 @@ impl<'a> PolicySelectorSession<'a> {
         }
         if product.rows.memory_reservation.is_none() {
             product.rows.memory_reservation = Some(
-                super::unit_execution::reserve_unit_rows(
-                    &product.rows.rows,
+                super::unit_execution::reserve_unit_rows_with_receipt(
+                    &product.rows,
                     self.memory_budget.clone(),
                 )
                 .map_err(PolicySelectorSessionError::Widen)?,
@@ -4308,7 +5190,11 @@ impl<'a> PolicySelectorSession<'a> {
         };
         let _request =
             brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(self.workspace.analyzer());
-        let _models = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(self.workspace.analyzer(), self.workspace.analyzer().active_semantic_model_snapshot());
+        let _models =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+                self.workspace.analyzer(),
+                SemanticModelInput::capture(self.workspace.analyzer()),
+            );
         // All nested scopes inherit this OuterRequest, the selected-snapshot
         // sharing point of #10979, across enumeration, batch and isolation.
         let enumeration = CompleteStructuralCandidateEnumeration::enumerate_in_scope(
@@ -4334,6 +5220,7 @@ impl<'a> PolicySelectorSession<'a> {
                 }
             };
             PolicySelectorSessionError::Incomplete {
+                incompleteness: None,
                 completion,
                 detail,
                 reuse: ReuseVerdict::Content,
@@ -4370,13 +5257,20 @@ impl<'a> PolicySelectorSession<'a> {
         let (sites, charge) = self.selected_sites(
             selector,
             PolicySelectorQueryResult {
+                gap_sites: None,
+                gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
+                terminal_events_verified: false,
+                dispatch_events_verified: false,
                 result,
                 evidence,
                 artifact_charge: None,
                 retained_incomplete_result_contracts: false,
                 retained_incomplete_taint_rows: false,
+                retained_incomplete_content_gap_sites: false,
+                executed_workspace_argument_proof: false,
                 source_certifications: HashMap::new(),
             },
+            &mut false,
         )?;
         assert!(charge.is_none());
         Ok(sites)
@@ -4384,7 +5278,7 @@ impl<'a> PolicySelectorSession<'a> {
 
     fn execute_selector_query_core(
         &mut self,
-        query: &brokk_bifrost_rql::CodeQuery,
+        query: &brokk_bifrost_rql_api::query::CodeQuery,
         scope: CodeQueryExecutionScope<'_>,
     ) -> Result<
         (DetailedCodeQueryResult, Option<CodeQuerySemanticReceipt>),
@@ -4403,6 +5297,19 @@ impl<'a> PolicySelectorSession<'a> {
         (DetailedCodeQueryResult, Option<CodeQuerySemanticReceipt>),
         PolicySelectorSessionError,
     > {
+        self.execute_selector_query_with_limits_attribution(query, scope, query_limits, false)
+    }
+
+    fn execute_selector_query_with_limits_attribution(
+        &mut self,
+        query: &CodeQuery,
+        scope: CodeQueryExecutionScope<'_>,
+        query_limits: CodeQueryExecutionLimits,
+        keep_attribution: bool,
+    ) -> Result<
+        (DetailedCodeQueryResult, Option<CodeQuerySemanticReceipt>),
+        PolicySelectorSessionError,
+    > {
         self.selector_scans = self.selector_scans.saturating_add(1);
         #[cfg(all(test, feature = "test-support"))]
         let scope = scope.with_binding_candidate_probe(self.binding_candidate_probe.clone());
@@ -4417,11 +5324,13 @@ impl<'a> PolicySelectorSession<'a> {
             &self.semantic_budget,
             &self.semantic_execution_budget,
             artifact_leases,
-            scope.with_execution_memory_budget(Arc::clone(&self.memory_budget)).with_refusal_subject_limit(self.refusal_subject_limit).with_depth_bound_status(false).with_optional_shared_call_target_outcomes(self.call_target_outcomes.as_ref()),
+            scope.clone().with_execution_memory_budget(Arc::clone(&self.memory_budget)).with_refusal_subject_limit(scope.refusal_subject_limit().or(self.refusal_subject_limit)).with_depth_bound_status(false).with_optional_shared_call_target_outcomes(self.call_target_outcomes.as_ref()),
             &mut self.row_family_session,
         );
         let semantic_receipt = detailed.take_semantic_receipt();
-        detailed.strip_step_attribution();
+        if !keep_attribution {
+            detailed.strip_step_attribution();
+        }
         self.record_query_budget_refusals(detailed.result.diagnostics.semantic());
         self.query_work = self.query_work.saturating_add(detailed.work);
         self.execution_reuse.join_in(detailed.reuse);
@@ -4431,29 +5340,55 @@ impl<'a> PolicySelectorSession<'a> {
     #[cfg(test)]
     fn execute_selector_query(
         &mut self,
-        query: &brokk_bifrost_rql::CodeQuery,
+        query: &brokk_bifrost_rql_api::query::CodeQuery,
     ) -> Result<PolicySelectorQueryResult, PolicySelectorSessionError> {
         let scope = self.execution_scope.clone();
         let (detailed, semantic_receipt) = self.execute_selector_query_core(query, scope)?;
         self.charge_query_semantic_work(detailed.work.semantic, semantic_receipt)?;
         Ok(PolicySelectorQueryResult {
+            gap_sites: None,
+            gap_receipt: detailed.gap_receipt,
+            terminal_events_verified: false,
+            dispatch_events_verified: false,
             result: detailed.result,
             evidence: detailed.evidence,
             artifact_charge: None,
             retained_incomplete_result_contracts: false,
             retained_incomplete_taint_rows: false,
+            retained_incomplete_content_gap_sites: false,
+            executed_workspace_argument_proof: false,
             source_certifications: HashMap::new(),
         })
     }
 
+    #[cfg(test)]
     fn execute_selector_query_with_artifact_continuation(
         &mut self,
-        query: &brokk_bifrost_rql::CodeQuery,
+        query: &brokk_bifrost_rql_api::query::CodeQuery,
     ) -> Result<PolicySelectorQueryResult, PolicySelectorSessionError> {
         let scope = self.execution_scope.clone();
+        self.execute_selector_query_with_artifact_continuation_in_scope(query, scope)
+    }
+
+    fn execute_selector_query_with_artifact_continuation_in_scope(
+        &mut self,
+        query: &brokk_bifrost_rql_api::query::CodeQuery,
+        scope: CodeQueryExecutionScope<'_>,
+    ) -> Result<PolicySelectorQueryResult, PolicySelectorSessionError> {
         let (detailed, semantic_receipt) = self.execute_selector_query_core(query, scope)?;
         let retain_result_contract_subset =
             retains_independently_proven_result_contracts(&detailed.result, &detailed.evidence);
+        // A kind opts in per session. The established admissions keep their own
+        // behavior: a query one of them already admits is not reclassified as a
+        // content-gap retention, so its rows and reasons do not move.
+        let retain_content_gap = self.retain_content_gaps
+            && !retain_result_contract_subset
+            && !admits_existing_incomplete_call_bindings(
+                &detailed.result,
+                query_guarantees_declared_call_proof(&query.plan),
+                query_guarantees_workspace_exact_call_proof(&query.plan),
+            )
+            && retains_content_gapped_sites(&detailed.result);
         let artifact_charge = self.charge_query_semantic_work_with_artifact_continuation(
             detailed.work.semantic,
             semantic_receipt,
@@ -4461,11 +5396,17 @@ impl<'a> PolicySelectorSession<'a> {
                 || retain_result_contract_subset,
         )?;
         Ok(PolicySelectorQueryResult {
+            gap_sites: None,
+            gap_receipt: detailed.gap_receipt,
+            terminal_events_verified: false,
+            dispatch_events_verified: false,
             result: detailed.result,
             evidence: detailed.evidence,
             artifact_charge,
             retained_incomplete_result_contracts: retain_result_contract_subset,
             retained_incomplete_taint_rows: false,
+            retained_incomplete_content_gap_sites: retain_content_gap,
+            executed_workspace_argument_proof: false,
             source_certifications: HashMap::new(),
         })
     }
@@ -4479,7 +5420,7 @@ impl<'a> PolicySelectorSession<'a> {
         file: &ProjectFile,
         proof: Arc<brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::SelectedPatternObservation>,
     ) -> Result<SourceRowCertification, PolicySelectorSessionError> {
-        use brokk_bifrost_flow::dataflow::SemanticInputStatus;
+        use brokk_bifrost_flow_api::dataflow::input::SemanticInputStatus;
         let views =
             match selected_source_factory(self.workspace.analyzer(), admission.scope.as_ref()) {
                 Ok(views) => views,
@@ -4527,8 +5468,9 @@ impl<'a> PolicySelectorSession<'a> {
         };
         self.require_execution_budget("selected source entry certification")?;
         let incompleteness = entries.is_empty().then(|| {
-            use brokk_bifrost_flow::value_flow::SelectedSourceEntryRetentionError;
-            use brokk_bifrost_rql::{DiagnosticExecutionCause, Incompleteness};
+            use brokk_bifrost_flow_api::value_flow::selected_entry::SelectedSourceEntryRetentionError;
+            use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause;
+use brokk_bifrost_rql_api::structural::results::Incompleteness;
             // An untyped semantic refusal cannot prove a capacity or content cause.
             Incompleteness::Operational(match retention_error {
                 Some(SelectedSourceEntryRetentionError::Capacity) => {
@@ -4548,11 +5490,13 @@ impl<'a> PolicySelectorSession<'a> {
 
     fn execute_taint_selector_query(
         &mut self,
-        query: &brokk_bifrost_rql::CodeQuery,
+        query: &brokk_bifrost_rql_api::query::CodeQuery,
         scope: CodeQueryExecutionScope<'_>,
         source_admission: Option<&MatchedValueSourceAdmission>,
     ) -> Result<PolicySelectorQueryResult, PolicySelectorSessionError> {
-        let (detailed, semantic_receipt) = self.execute_selector_query_core(query, scope)?;
+        let limits = self.remaining_query_limits()?;
+        let (detailed, semantic_receipt) =
+            self.execute_selector_query_with_limits_attribution(query, scope, limits, true)?;
         // The query child extends the exact parent execution snapshot it saw.
         // Settle its scalar/execution charge before certification spends parent
         // work. Selected-source proof retention must also precede a new window.
@@ -4591,27 +5535,61 @@ impl<'a> PolicySelectorSession<'a> {
                     SelectedPatternSourceEvidence::Conflict => SourceRowCertification {
                         entries: Box::default(),
                         incomplete: true,
-                        incompleteness: Some(brokk_bifrost_rql::Incompleteness::Content),
+                        incompleteness: Some(
+                            brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
+                        ),
                     },
                 };
                 source_certifications.insert(evidence.result_index, certification);
             }
         }
+        // These independent producer proofs attest different event classes.
+        // Neither can substitute for the other when discharging a gap.
+        let dispatch_events_verified = detailed.dispatch_event_certificate.is_some();
+        use brokk_bifrost_rql_api::structural::results::Incompleteness;
+        let diagnostics = detailed.result.diagnostics.semantic();
+        let terminal_events_verified = detailed.terminal_event_certificate.is_some()
+            && diagnostics
+                .iter()
+                .any(|d| d.impact == CodeQueryDiagnosticImpact::Incomplete)
+            && diagnostics
+                .iter()
+                .filter(|d| d.impact == CodeQueryDiagnosticImpact::Incomplete)
+                .all(|d| {
+                    d.code == CodeQueryDiagnosticCode::CallBindingSelectorRejected
+                        && d.incompleteness_inventory()
+                            .all(|cause| cause == Incompleteness::Content)
+                        && d.cause_codes.is_empty()
+                        && d.exhausted_roots.is_empty()
+                        && !d.undecided_call_sites.lost_sites
+                        && terminal_call_filter_path(&query.plan, d).is_some()
+                });
+        let executed_workspace_argument_proof = executed_workspace_call_argument_proof(&query.plan);
         let retain_rows = retains_taint_rows(
             &detailed.result,
             &detailed.evidence,
-            query_call_binding_proof(&query.plan),
+            TaintBindingProof {
+                existing: query_call_binding_proof(&query.plan),
+                executed_workspace_argument: executed_workspace_argument_proof,
+            },
             &source_certifications,
         );
         let artifact_charge = artifact_charge.filter(|_| {
             matches!(detailed.result.completion(), CodeQueryCompletion::Complete) || retain_rows
         });
         Ok(PolicySelectorQueryResult {
+            gap_sites: (detailed.gap_sites.total_observations() != 0)
+                .then(|| Arc::new(detailed.gap_sites)),
+            gap_receipt: detailed.gap_receipt,
+            terminal_events_verified,
+            dispatch_events_verified,
             result: detailed.result,
             evidence: detailed.evidence,
             artifact_charge,
             retained_incomplete_result_contracts: false,
             retained_incomplete_taint_rows: false,
+            retained_incomplete_content_gap_sites: false,
+            executed_workspace_argument_proof,
             source_certifications,
         })
     }
@@ -4620,12 +5598,15 @@ impl<'a> PolicySelectorSession<'a> {
         &self,
         selector: &ResolvedPolicySelector,
         detailed: PolicySelectorQueryResult,
+        discarded: &mut bool,
     ) -> Result<
         (Vec<PolicySelectedSite>, Option<SemanticArtifactLeaseCharge>),
         PolicySelectorSessionError,
     > {
         let result_contract_subset = detailed.retained_incomplete_result_contracts;
         let taint_subset = detailed.retained_incomplete_taint_rows;
+        let content_gap_subset = detailed.retained_incomplete_content_gap_sites;
+        let executed_workspace_argument_proof = detailed.executed_workspace_argument_proof;
         let declared_call = selector
             .as_query()
             .is_some_and(|(_, query)| query_guarantees_declared_call_proof(&query.plan));
@@ -4643,6 +5624,7 @@ impl<'a> PolicySelectorSession<'a> {
             )
             && !result_contract_subset
             && !taint_subset
+            && !content_gap_subset
         {
             let diagnostics = detailed
                 .result
@@ -4653,21 +5635,39 @@ impl<'a> PolicySelectorSession<'a> {
                 .collect::<Vec<_>>()
                 .join("; ");
             return Err(PolicySelectorSessionError::Incomplete {
+                incompleteness: detailed
+                    .result
+                    .diagnostics
+                    .semantic()
+                    .iter()
+                    .flat_map(|diagnostic| diagnostic.incompleteness_inventory())
+                    .find(|incompleteness| incompleteness.execution_cause().is_some()),
                 reuse: ReuseVerdict::Content,
                 completion: detailed.result.completion(),
                 detail: format!("`{}` ({diagnostics})", selector.path),
             });
         }
+        let retention_proof = TaintBindingProof {
+            existing: query_binding_proof,
+            executed_workspace_argument: executed_workspace_argument_proof,
+        };
         let retention = TaintRowRetentionScope::for_result(&detailed.result);
+        let dropped = std::cell::Cell::new(false);
         let selected = detailed
             .evidence
             .into_iter()
-            .filter(|evidence| !matches!(evidence.domain, DetailedCodeQueryDomain::File))
+            .filter(|evidence| {
+                let keep = !matches!(evidence.domain, DetailedCodeQueryDomain::File);
+                if !keep { dropped.set(true); }
+                keep
+            })
             .filter(|evidence| {
                 let certification = detailed.source_certifications.get(&evidence.result_index);
-                (!taint_subset && certification.is_none()) || detailed.result.results.get(evidence.result_index).is_some_and(|item| {
-                    retained_taint_row(item, evidence, query_binding_proof, &retention, certification).is_some()
-                    })
+                let keep = (!taint_subset && certification.is_none()) || detailed.result.results.get(evidence.result_index).is_some_and(|item| {
+                    retained_taint_row(item, evidence, retention_proof, &retention, certification).is_some()
+                });
+                if !keep { dropped.set(true); }
+                keep
             })
             .map(|evidence| {
                 let item = detailed
@@ -4688,9 +5688,13 @@ impl<'a> PolicySelectorSession<'a> {
                     // applicable reviewed result contract. It is not an
                     // ordinary call selection and must never fall through to
                     // indexed-result or receiver binding.
+                    dropped.set(true);
                     return Ok(None);
                 }
-                let row_retention = retained_taint_row(item, &evidence, query_binding_proof, &retention, detailed.source_certifications.get(&evidence.result_index));
+                let row_retention = retained_taint_row(item, &evidence, retention_proof, &retention, detailed.source_certifications.get(&evidence.result_index));
+                let certified_workspace_row = executed_workspace_argument_proof && certified_workspace_argument_row(item, &evidence);
+                let workspace_exact_call = workspace_exact_call || certified_workspace_row;
+                let query_binding_proof = if certified_workspace_row { Some("resolved_workspace") } else { query_binding_proof };
                 let decorated_parameter = match (
                     &item.value,
                     evidence.decorated_parameter.as_ref(),
@@ -4767,6 +5771,24 @@ impl<'a> PolicySelectorSession<'a> {
                 // the unrelated file's recovery cannot weaken that identity.
                 let (proof, completeness) = if taint_subset
                     && row_retention == Some(TaintRowRetention::PossibleAst)
+                {
+                    (
+                        ProofStatus::Unproven("selector discovery was incomplete".into()),
+                        EvidenceCompleteness::Partial("selector discovery was incomplete".into()),
+                    )
+                } else {
+                    (proof, completeness)
+                };
+                // A retained content-gapped query keeps a call-binding row as a
+                // proven, complete site only when the row's own selector fact
+                // is exact and its dispatch resolved exhaustively. The query's
+                // declaration proof validates every surviving row's mapping and
+                // coverage, but it does not make a doubted selector exact: the
+                // query-level upgrade above would otherwise turn a row the
+                // gap touched into a definite site.
+                let (proof, completeness) = if content_gap_subset
+                    && matches!(&item.value, CodeQueryResultValue::CallBinding { value }
+                        if !content_gapped_call_binding_row_is_exact(value))
                 {
                     (
                         ProofStatus::Unproven("selector discovery was incomplete".into()),
@@ -5013,6 +6035,7 @@ impl<'a> PolicySelectorSession<'a> {
             .into_iter()
             .flatten()
             .collect();
+        *discarded = dropped.get();
         Ok((selected, detailed.artifact_charge))
     }
 
@@ -5070,15 +6093,7 @@ impl<'a> PolicySelectorSession<'a> {
             .workspace
             .selected_procedure_handle(base, &mut self.semantic_request())
             .map_err(|error| PolicySelectorSessionError::Unavailable(error.to_string()))?;
-        if let Some((completion, detail)) =
-            semantic_outcome_failure(&outcome, "procedure selection")
-        {
-            return Err(PolicySelectorSessionError::Incomplete {
-                completion,
-                detail,
-                reuse: ReuseVerdict::Content,
-            });
-        }
+        self.require_uninterrupted(&outcome, "procedure selection")?;
         match outcome {
             SemanticOutcome::Complete {
                 value:
@@ -5121,10 +6136,7 @@ impl<'a> PolicySelectorSession<'a> {
             .with_artifact_collector(&collector);
             run(&mut request)
         };
-        match outcome {
-            Ok(outcome) => Ok(outcome),
-            Err(error) => Err(PolicySelectorSessionError::Provider(error.to_string())),
-        }
+        outcome.map_err(semantic_provider_session_error)
     }
 
     /// Run one typestate continuation operation in one bounded lease window.
@@ -5340,6 +6352,10 @@ impl<'a> PolicySelectorSession<'a> {
         &self.semantic_execution_budget
     }
 
+    pub(super) fn memory_budget(&self) -> &Arc<ExecutionMemoryBudget> {
+        &self.memory_budget
+    }
+
     pub(super) fn semantic_budget_mut(&mut self) -> &mut SemanticBudget {
         &mut self.semantic_budget
     }
@@ -5440,7 +6456,7 @@ impl<'a> PolicySelectorSession<'a> {
         let Some(reads) = entry
             .reads
             .as_ref()
-            .filter(|reads| reads.unattributed_reads() == 0 && reads.execution_dependences() == 0)
+            .filter(|reads| artifact_reads_admitted(reads))
         else {
             return false;
         };
@@ -5464,6 +6480,7 @@ impl<'a> PolicySelectorSession<'a> {
         self.require_execution_budget("program semantics materialization")?;
         if !continuation.outcome().is_complete() {
             return Err(PolicySelectorSessionError::Incomplete {
+                incompleteness: None,
                 reuse: ReuseVerdict::Content,
                 completion: CodeQueryCompletion::Incomplete {
                     codes: vec![CodeQueryDiagnosticCode::SemanticAnalysisPartial],
@@ -5513,7 +6530,10 @@ impl<'a> PolicySelectorSession<'a> {
         let max_retained_bytes = self.artifact_leases.max_retained_bytes();
         std::mem::replace(
             &mut self.artifact_leases,
-            SemanticArtifactLeaseSet::new(max_retained_bytes),
+            SemanticArtifactLeaseSet::new_with_memory_budget(
+                max_retained_bytes,
+                self.memory_budget.clone(),
+            ),
         )
     }
 
@@ -5532,7 +6552,7 @@ impl<'a> PolicySelectorSession<'a> {
             let mut request = self.semantic_request();
             workspace
                 .materialize_program_semantics(file, &mut request)
-                .map_err(|error| PolicySelectorSessionError::Provider(error.to_string()))
+                .map_err(semantic_provider_session_error)
         });
         let outcome = outcome?;
         self.require_uninterrupted(&outcome, "program semantics materialization")?;
@@ -5557,12 +6577,92 @@ impl<'a> PolicySelectorSession<'a> {
         Ok(artifact)
     }
 
+    /// Obtain a producer-certified complete artifact for exact owner mapping.
+    /// A remembered endpoint handle alone is not a complete outcome receipt.
+    /// Requery the producer on such a hit, and replace it only when the fresh
+    /// complete artifact has the identical key and attributed, reusable reads.
+    pub(super) fn materialize_verified_complete(
+        &mut self,
+        file: &ProjectFile,
+        budget_denied: &mut bool,
+    ) -> Option<Arc<SemanticArtifact>> {
+        if self.semantic_stop_seen
+            || self.semantic_budget.first_refusal().is_some()
+            || self.semantic_execution_budget.work().exhausted
+            || self.cancellation.is_cancelled()
+        {
+            return None;
+        }
+        let had_entry = self.artifacts.contains_key(file);
+        let was_exhausted = self.optional_proof_budget_exhausted();
+        let remembered = match self.materialize(file) {
+            Ok(artifact) => artifact,
+            Err(error) => {
+                *budget_denied |= optional_proof_error_is_budget(&error)
+                    || (!was_exhausted && self.optional_proof_budget_exhausted());
+                return None;
+            }
+        };
+        if self.admits_rowless_complete(remembered.key()) {
+            return Some(remembered);
+        }
+        // A newly materialized partial result is already the producer's
+        // answer; a retry cannot turn it into evidence for this operation.
+        if !had_entry {
+            return None;
+        }
+        let workspace = self.workspace;
+        let (outcome, reads) = capture_query_reads(workspace.analyzer(), || {
+            let mut request = self.semantic_request();
+            workspace.materialize_program_semantics(file, &mut request)
+        });
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                *budget_denied |= !was_exhausted && self.optional_proof_budget_exhausted();
+                return None;
+            }
+        };
+        if matches!(&outcome, SemanticOutcome::ExceededBudget { .. }) {
+            *budget_denied = true;
+            return None;
+        }
+        self.require_uninterrupted(&outcome, "verified call-owner materialization")
+            .ok()?;
+        if self
+            .require_execution_budget("verified call-owner materialization")
+            .is_err()
+        {
+            *budget_denied |= !was_exhausted && self.optional_proof_budget_exhausted();
+            return None;
+        }
+        if !outcome.is_complete() || !artifact_reads_admitted(&reads) {
+            return None;
+        }
+        let verified = outcome.available_value()?.clone();
+        if verified.key() != remembered.key() || verified.candidate_evidence().is_some() {
+            return None;
+        }
+        self.artifacts.insert(
+            file.clone(),
+            MaterializedArtifact {
+                complete_key: Some(verified.key().clone()),
+                artifact: Arc::clone(&verified),
+                reads: Some(reads),
+            },
+        );
+        self.admits_rowless_complete(verified.key())
+            .then_some(verified)
+    }
+
     pub(super) fn require_execution_budget(
         &self,
         operation: &str,
     ) -> Result<(), PolicySelectorSessionError> {
         semantic_execution_budget_failure(&self.semantic_execution_budget, operation)
-            .map_or(Ok(()), |detail| Err(semantic_budget_error(detail)))
+            .map_or(Ok(()), |detail| {
+                Err(semantic_execution_budget_error(detail))
+            })
     }
 
     pub(super) fn require_uninterrupted<T>(
@@ -5570,8 +6670,14 @@ impl<'a> PolicySelectorSession<'a> {
         outcome: &brokk_bifrost_analysis::analyzer::semantic::SemanticOutcome<T>,
         operation: &str,
     ) -> Result<(), PolicySelectorSessionError> {
+        if self.semantic_execution_budget.work().exhausted {
+            let reuse =
+                brokk_bifrost_core::analyzer::carried_context::record_owned_budget_refusal();
+            self.workspace.analyzer().join_reuse_verdict(reuse);
+        }
         semantic_outcome_failure(outcome, operation).map_or(Ok(()), |(completion, detail)| {
             Err(PolicySelectorSessionError::Incomplete {
+                incompleteness: None,
                 completion,
                 detail,
                 reuse: ReuseVerdict::Content,
@@ -5581,7 +6687,7 @@ impl<'a> PolicySelectorSession<'a> {
 
     fn record_query_budget_refusals(
         &mut self,
-        diagnostics: &[brokk_bifrost_rql::structural::CodeQueryDiagnostic],
+        diagnostics: &[brokk_bifrost_rql_api::structural::results::CodeQueryDiagnostic],
     ) {
         for diagnostic in diagnostics {
             self.budget_refusals.extend(
@@ -5858,6 +6964,7 @@ impl<'a> PolicySelectorSession<'a> {
         // one query's materialized rows. It is not shared across entries;
         // retention remains per-query by construction.
         Ok(CodeQueryExecutionLimits {
+            receiver_budget: self.query_limits.receiver_budget,
             max_scanned_files: self.query_limits.max_scanned_files,
             max_scanned_source_bytes: self.query_limits.max_scanned_source_bytes,
             max_fact_nodes: self.query_limits.max_fact_nodes,
@@ -5866,6 +6973,7 @@ impl<'a> PolicySelectorSession<'a> {
             max_call_scanned_source_bytes: self.query_limits.max_call_scanned_source_bytes,
             max_pipeline_rows: self.query_limits.max_pipeline_rows,
             max_pipeline_bytes: self.query_limits.max_pipeline_bytes,
+            max_rendered_output_bytes: None,
             semantic,
             typestate: self.query_limits.typestate,
             value_flow: self.query_limits.value_flow,
@@ -5959,11 +7067,17 @@ impl<'a> PolicySelectorSession<'a> {
             .semantic_budget
             .check_child_charge(semantic_work, &semantic_charge)
             .is_err()
-            || !self
-                .semantic_execution_budget
-                .can_replay_charge(&execution_before, &execution_charge)
         {
             return Err(semantic_budget_error(format!(
+                "{} selectors exhausted the shared semantic materialization budget",
+                self.analysis
+            )));
+        }
+        if !self
+            .semantic_execution_budget
+            .can_replay_charge(&execution_before, &execution_charge)
+        {
+            return Err(semantic_execution_budget_error(format!(
                 "{} selectors exhausted the shared semantic materialization budget",
                 self.analysis
             )));
@@ -6072,15 +7186,15 @@ fn lane(value: usize) -> u64 {
 
 #[derive(Clone)]
 struct GoBoundMethodValueSeedSpec {
-    callee_name: brokk_bifrost_rql::query::StringPredicate,
-    arity: Option<brokk_bifrost_rql::query::ArityConstraint>,
-    where_globs: brokk_bifrost_rql::query::QueryPathScope,
+    callee_name: brokk_bifrost_rql_api::query::StringPredicate,
+    arity: Option<brokk_bifrost_rql_api::query::ArityConstraint>,
+    where_globs: brokk_bifrost_rql_api::query::QueryPathScope,
     emit_call_shape: bool,
 }
 
 impl GoBoundMethodValueSeedSpec {
     fn from_query(query: &CodeQuery) -> Vec<Self> {
-        use brokk_bifrost_rql::query::SetOperator;
+        use brokk_bifrost_rql_api::query::SetOperator;
 
         let outer_call_shape = match query.plan.steps.as_slice() {
             [] => false,
@@ -6116,7 +7230,7 @@ impl GoBoundMethodValueSeedSpec {
     }
 
     fn from_seed(
-        seed: &brokk_bifrost_rql::query::CodeQuerySeed,
+        seed: &brokk_bifrost_rql_api::query::CodeQuerySeed,
         emit_call_shape: bool,
     ) -> Option<Self> {
         use brokk_bifrost_core::analyzer::Language;
@@ -6125,7 +7239,10 @@ impl GoBoundMethodValueSeedSpec {
         if !seed.languages.is_empty() && !seed.languages.contains(&Language::Go) {
             return None;
         }
-        if seed.inside_decl.is_some() || seed.not_inside.is_some() {
+        if seed.inside_decl.is_some()
+            || seed.inside_iteration.is_some()
+            || seed.not_inside.is_some()
+        {
             return None;
         }
         if let Some(inside) = &seed.inside
@@ -6134,7 +7251,7 @@ impl GoBoundMethodValueSeedSpec {
             return None;
         }
 
-        let brokk_bifrost_rql::query::Pattern {
+        let brokk_bifrost_rql_api::query::Pattern {
             kinds,
             not_kinds,
             name: None,
@@ -6184,6 +7301,7 @@ impl GoBoundMethodValueSeedSpec {
             label: None,
             binding: None,
             initializer_of: None,
+            block: None,
             indices,
             dimensions,
             parameters,
@@ -6247,10 +7365,10 @@ impl GoBoundMethodValueSeedSpec {
     }
 }
 
-fn pattern_is_unconstrained_callable(pattern: &brokk_bifrost_rql::query::Pattern) -> bool {
+fn pattern_is_unconstrained_callable(pattern: &brokk_bifrost_rql_api::query::Pattern) -> bool {
     use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
 
-    let brokk_bifrost_rql::query::Pattern {
+    let brokk_bifrost_rql_api::query::Pattern {
         kinds,
         not_kinds,
         name: None,
@@ -6300,6 +7418,7 @@ fn pattern_is_unconstrained_callable(pattern: &brokk_bifrost_rql::query::Pattern
         label: None,
         binding: None,
         initializer_of: None,
+        block: None,
         indices,
         dimensions,
         parameters,
@@ -6352,11 +7471,11 @@ fn pattern_is_unconstrained_callable(pattern: &brokk_bifrost_rql::query::Pattern
 }
 
 fn pattern_callee_name_only(
-    pattern: &brokk_bifrost_rql::query::Pattern,
-) -> Option<&brokk_bifrost_rql::query::StringPredicate> {
+    pattern: &brokk_bifrost_rql_api::query::Pattern,
+) -> Option<&brokk_bifrost_rql_api::query::StringPredicate> {
     use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
 
-    let brokk_bifrost_rql::query::Pattern {
+    let brokk_bifrost_rql_api::query::Pattern {
         kinds,
         not_kinds,
         name: Some(callee_name),
@@ -6406,6 +7525,7 @@ fn pattern_callee_name_only(
         label: None,
         binding: None,
         initializer_of: None,
+        block: None,
         indices,
         dimensions,
         parameters,
@@ -6617,7 +7737,7 @@ impl<'a> SelectorUnits<'a> {
         incremental: &'a PolicyIncrementalContext<'a>,
         budget: &'a crate::budget::PolicyBudget,
         workspace: &WorkspaceAnalyzer,
-        flow: &brokk_bifrost_flow::FlowWorkspaceState,
+        flow: &brokk_bifrost_flow_lib::engine::FlowWorkspaceState,
     ) -> Self {
         let workspace_files = workspace.analyzer().analyzed_files();
         let files_by_rel = workspace_files
@@ -6655,7 +7775,9 @@ impl<'a> SelectorUnits<'a> {
         if matches!(query.plan.source, CodeQueryPlanSource::Set { .. })
             && (PlanPartitioning::classify(&query.plan) != PlanPartitioning::BySeedUnion
                 || query.validate_row_kinds().ok()
-                    != Some(vec![brokk_bifrost_rql::QueryValueKind::StructuralMatch]))
+                    != Some(vec![
+                        brokk_bifrost_rql_api::query::QueryValueKind::StructuralMatch,
+                    ]))
         {
             self.attempt
                 .set_widen_detail(Some(PlanWidenDetail::TypestateSetSource));
@@ -6848,7 +7970,23 @@ pub(super) struct SelectorUnitOutcome {
 
 fn semantic_budget_error(detail: impl Into<String>) -> PolicySelectorSessionError {
     PolicySelectorSessionError::Incomplete {
+        incompleteness: None,
         reuse: ReuseVerdict::Content,
+        completion: incomplete_code_query_completion(
+            CodeQueryDiagnosticCode::SemanticBudgetExhausted,
+        ),
+        detail: detail.into(),
+    }
+}
+
+// Execution-budget preflight does not charge the ledger, and an already
+// exhausted ledger may have been marked in an earlier capture. Mark this
+// capture and carry the verdict along with the error.
+fn semantic_execution_budget_error(detail: impl Into<String>) -> PolicySelectorSessionError {
+    let reuse = brokk_bifrost_core::analyzer::carried_context::record_owned_budget_refusal();
+    PolicySelectorSessionError::Incomplete {
+        incompleteness: None,
+        reuse,
         completion: incomplete_code_query_completion(
             CodeQueryDiagnosticCode::SemanticBudgetExhausted,
         ),
@@ -6954,6 +8092,7 @@ pub(super) fn selected_site_quality(
         semantic_binding_quality(semantic)
     } else {
         match &item.value {
+            CodeQueryResultValue::Pair { .. } => unreachable!("policy joins are rejected before selector compilation"),
             CodeQueryResultValue::DependencyEvidence { value } => (
                 ProofStatus::Proven,
                 if value.complete {
@@ -7174,6 +8313,66 @@ pub(super) fn selected_site_quality(
                     EvidenceCompleteness::Complete
                 },
             ),
+            CodeQueryResultValue::ContractCase { value } => (
+                if matches!(
+                    value.exit.raise_certainty,
+                    Some(
+                        brokk_bifrost_rql_api::structural::results::GuardedPathRaiseCertainty::ConditionalAssertion
+                            | brokk_bifrost_rql_api::structural::results::GuardedPathRaiseCertainty::ConditionalDebugAssertion
+                    )
+                ) || value.exit.cfg_gate.is_some()
+                {
+                    ProofStatus::Unproven(
+                        "contract case targets a conditional or cfg-gated raise whose trigger condition is not proven".into(),
+                    )
+                } else {
+                    match value.feasibility {
+                        brokk_bifrost_rql_api::structural::results::GuardedPathFeasibility::ConstantProven => {
+                            ProofStatus::Proven
+                        }
+                        brokk_bifrost_rql_api::structural::results::GuardedPathFeasibility::RepresentedCfgPath => {
+                            ProofStatus::Unproven(
+                                "contract case proves represented control-flow only; guard conjunction feasibility is not SMT-decided".into(),
+                            )
+                        }
+                    }
+                },
+                if value.complete {
+                    EvidenceCompleteness::Complete
+                } else {
+                    EvidenceCompleteness::Partial("contract case has incomplete evidence".into())
+                },
+            ),
+            CodeQueryResultValue::GuardedPath { value } => (
+                if matches!(
+                    value.event.raise_certainty,
+                    Some(
+                        brokk_bifrost_rql_api::structural::results::GuardedPathRaiseCertainty::ConditionalAssertion
+                            | brokk_bifrost_rql_api::structural::results::GuardedPathRaiseCertainty::ConditionalDebugAssertion
+                    )
+                ) || value.event.cfg_gate.is_some()
+                {
+                    ProofStatus::Unproven(
+                        "guarded path targets a conditional or cfg-gated raise whose trigger condition is not proven".into(),
+                    )
+                } else {
+                    match value.feasibility {
+                        brokk_bifrost_rql_api::structural::results::GuardedPathFeasibility::ConstantProven => {
+                            ProofStatus::Proven
+                        }
+                        brokk_bifrost_rql_api::structural::results::GuardedPathFeasibility::RepresentedCfgPath => {
+                            ProofStatus::Unproven(
+                                "guarded path proves represented control-flow only; guard conjunction feasibility is not SMT-decided".into(),
+                            )
+                        }
+                    }
+                },
+                if value.complete {
+                    EvidenceCompleteness::Complete
+                } else {
+                    EvidenceCompleteness::Partial("guarded path has incomplete evidence".into())
+                },
+            ),
             CodeQueryResultValue::LoopRelation { value } => (
                 ProofStatus::Proven,
                 if value.verdict == "open" {
@@ -7182,7 +8381,7 @@ pub(super) fn selected_site_quality(
                             format_args!("loop relation is open: {:?}", value.reasons),
                             format_args!("loop relation is open"),
                             value.reasons.iter(),
-                        ).into(),
+                        ).into_string().into(),
                     )
                 } else {
                     EvidenceCompleteness::Complete
@@ -7233,6 +8432,14 @@ pub(super) fn selected_site_quality(
             // A guard row carries the IR evidence of the decision it records,
             // so an unproven or partial lowering makes the selector's evidence
             // unproven or partial rather than silently clean (#2443).
+            CodeQueryResultValue::LockHeld { value } => (
+                ProofStatus::Proven,
+                if value.completeness == "complete" {
+                    EvidenceCompleteness::Complete
+                } else {
+                    EvidenceCompleteness::Partial("lock held evidence is incomplete".into())
+                },
+            ),
             CodeQueryResultValue::Guard { value } => (
                 proof_from_label(value.proof),
                 if value.completeness == "complete" {
@@ -7710,6 +8917,7 @@ pub(super) fn selected_site_quality(
                 },
             ),
             CodeQueryResultValue::StructuralMatch { .. }
+            | CodeQueryResultValue::Directive { .. }
             | CodeQueryResultValue::CppExpression { .. }
             | CodeQueryResultValue::Declaration { .. }
             | CodeQueryResultValue::File { .. }
@@ -7881,8 +9089,512 @@ pub(super) fn parameter_name_matches(name: &str, expected: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    mod workspace_argument_proof;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17818: verdict-only evidence passed policy artifact reuse gates"
+    )]
+    fn artifact_read_gate_rejects_verdict_only_and_keeps_reuse_refusal() {
+        let clean = ReadLedger::new();
+        assert!(artifact_reads_admitted(&clean));
+        clean.refuse_read_reuse();
+        assert!(artifact_reads_admitted(&clean));
+        let capped = ReadLedger::new();
+        capped.join_verdict(ReuseVerdict::ExecutionDependent(
+            ExecutionCause::ConfiguredCap,
+        ));
+        assert_eq!(capped.execution_dependences(), 0);
+        assert!(!capped.reuse_refused());
+        assert!(!artifact_reads_admitted(&capped));
+    }
+
+    #[test]
+    fn guarded_path_quality_separates_feasibility_and_completeness() {
+        for feasibility in ["constant_proven", "represented_cfg_path"] {
+            for complete in [true, false] {
+                let row = serde_json::from_value(serde_json::json!({
+                    "path_id": "test-path",
+                    "direction": "outgoing", "depth": 0,
+                    "procedure": {"file": "test.rs", "name": "entry"},
+                    "entry": {"file": "test.rs", "name": "entry"},
+                    "event": {"kind": "call", "file": "test.rs", "operands": []},
+                    "guards": [], "calls": [], "prior": [], "held": [], "loops": [], "open": [],
+                    "continuation": {"kind": "raise", "complete": true},
+                    "feasibility": feasibility, "complete": complete
+                }))
+                .unwrap();
+                let item = CodeQueryResultItem {
+                    value: CodeQueryResultValue::GuardedPath {
+                        value: Box::new(row),
+                    },
+                    provenance: Vec::new(),
+                    provenance_truncated: false,
+                    row_projection: Vec::new(),
+                };
+                let (proof, completeness) = selected_site_quality(&item);
+                match feasibility {
+                    "constant_proven" => assert!(matches!(proof, ProofStatus::Proven)),
+                    _ => assert!(matches!(proof, ProofStatus::Unproven(_))),
+                }
+                if complete {
+                    assert!(matches!(completeness, EvidenceCompleteness::Complete));
+                } else {
+                    assert!(matches!(completeness, EvidenceCompleteness::Partial(_)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_path_quality_marks_conditional_and_cfg_gated_raises_unproven() {
+        let cases = [
+            (Some("conditional_assertion"), None, false),
+            (
+                Some("conditional_debug_assertion"),
+                Some("debug_assertions"),
+                false,
+            ),
+            (None, Some("debug_assertions"), false),
+            (Some("unconditional_on_entry"), None, true),
+        ];
+        for (raise_certainty, cfg_gate, expect_proven) in cases {
+            let row = serde_json::from_value(serde_json::json!({
+                "path_id": "test-raise",
+                "direction": "outgoing", "depth": 0,
+                "procedure": {"file": "test.rs", "name": "entry"},
+                "entry": {"file": "test.rs", "name": "entry"},
+                "event": {
+                    "kind": "raise",
+                    "file": "test.rs",
+                    "operands": [],
+                    "raise_certainty": raise_certainty,
+                    "cfg_gate": cfg_gate
+                },
+                "guards": [], "calls": [], "prior": [], "held": [], "loops": [], "open": [],
+                "continuation": {"kind": "fallthrough", "complete": true},
+                "feasibility": "constant_proven", "complete": true
+            }))
+            .unwrap();
+            let item = CodeQueryResultItem {
+                value: CodeQueryResultValue::GuardedPath {
+                    value: Box::new(row),
+                },
+                provenance: Vec::new(),
+                provenance_truncated: false,
+                row_projection: Vec::new(),
+            };
+            let (proof, completeness) = selected_site_quality(&item);
+            assert_eq!(
+                matches!(proof, ProofStatus::Proven),
+                expect_proven,
+                "raise_certainty={raise_certainty:?}, cfg_gate={cfg_gate:?}: {proof:?}"
+            );
+            assert!(matches!(completeness, EvidenceCompleteness::Complete));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15808: selector compilation order changed narrowed binding evidence"
+    )]
+    fn rust_candidate_scoping_is_independent_of_policy_selector_order() {
+        use brokk_bifrost_core::execution_memory_budget::RequestMemoryBudget;
+        let broad = r#"(sink :id broad :display-name "broad" :categories [test.sink]
+            :selector (rql :schema-version 1 (language rust
+                (call-bindings (call-shape (call)))))
+            :dangerous-operand receiver :accepts [untrusted])"#;
+        let narrow = r#"(sink :id narrow :display-name "narrow" :categories [test.sink]
+            :selector (rql :schema-version 1 (language rust
+                (resolved-call :resolves-to "selector_order.Sink.target" :proof exact
+                    (call-bindings (call-shape (call))))))
+            :dangerous-operand receiver :accepts [untrusted])"#;
+        let policy_source = |entries: String| {
+            format!(
+                r#"(policy :schema-version 1
+            :id test.selector-order :name "Selector order" :message "test" :severity warning
+            :analysis (analysis :type taint :mode may
+                :sources (endpoint-set :entries [
+                    (source :id text :display-name "text" :categories [test.input]
+                        :selector (rql :schema-version 1 (language rust (string_literal)))
+                        :bind matched-value :labels [untrusted])])
+                :sinks (endpoint-set :entries [{entries}])))"#
+            )
+        };
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("Cargo.toml", "[package]\nname = \"selector_order\"\nversion = \"0.0.0\"\nedition = \"2021\"\n")
+            .file("src/lib.rs", "pub struct Sink; impl Sink { pub fn target(&self) {} pub fn other(&self) {} }\npub fn run() { let known = Sink; known.target(); known.other(); let mut sink = Sink; sink = Sink; sink.target(); let bytes = [7_u8; 19]; let _: Missing = bytes.into(); bytes.into().expect(\"conversion\"); }\n")
+            .file("broad-first.rqlp", policy_source(format!("{broad}\n{narrow}")))
+            .file("narrow-first.rqlp", policy_source(format!("{narrow}\n{broad}")))
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let file = project.file("src/lib.rs");
+        let facts = workspace
+            .analyzer()
+            .structural_fact_providers()
+            .into_iter()
+            .find_map(|provider| provider.structural_facts(&file))
+            .unwrap();
+        let source = workspace.analyzer().indexed_source(&file).unwrap();
+        let call = facts
+            .nodes()
+            .iter()
+            .find(|node| &source[node.range.start_byte..node.range.end_byte] == "sink.target()")
+            .unwrap();
+        assert!(
+            call.call_site
+                .as_ref()
+                .unwrap()
+                .callee_name_fixed_by_method_syntax
+        );
+        assert!(call.call_site.as_ref().unwrap().callee_provenance.as_ref().is_some_and(|fact|
+            fact.provenance == brokk_bifrost_core::analyzer::structural::callable::CalleeProvenance::Unknown
+        ), "the retained candidate must run provenance refinement");
+        for text in ["known.target()", "known.other()"] {
+            let call = facts
+                .nodes()
+                .iter()
+                .find(|node| &source[node.range.start_byte..node.range.end_byte] == text)
+                .unwrap();
+            assert!(call.call_site.as_ref().unwrap().callee_provenance.as_ref().is_some_and(|fact|
+                fact.provenance == brokk_bifrost_core::analyzer::structural::callable::CalleeProvenance::Declared
+            ), "{text} must bypass refinement");
+        }
+        let mut tight_capacity = None;
+        let mut default_narrow_answer = None;
+        for tight in [false, true] {
+            let mut narrow_peak = 0usize;
+            let mut observed = std::collections::BTreeMap::<_, Vec<_>>::new();
+            for (path, order) in [
+                ("broad-first.rqlp", ["broad", "narrow"]),
+                ("narrow-first.rqlp", ["narrow", "broad"]),
+            ] {
+                let catalogs = Arc::new(
+                    crate::catalog::TaintCatalogRegistry::new_without_workspace(Default::default()),
+                );
+                let mut registry = crate::registry::PolicyRegistry::new_for_workspace(
+                    project.root().to_path_buf(),
+                    catalogs,
+                    Default::default(),
+                )
+                .unwrap();
+                let policy = registry
+                    .load_policy_path_with_analyzer(path, workspace.analyzer())
+                    .unwrap();
+                let store = std::sync::Mutex::new(crate::units::InMemoryPolicyUnitStore::new());
+                let store: &std::sync::Mutex<dyn crate::units::PolicyUnitStore> = &store;
+                let changed =
+                    brokk_bifrost_analysis::analyzer::ChangedFacts::between(&workspace, &workspace);
+                let snapshot = crate::units::workspace_snapshot(&workspace).unwrap();
+                let incremental = PolicyIncrementalContext::new(
+                    store,
+                    &workspace,
+                    &changed,
+                    crate::units::WorkspaceUnitInputs::of(&workspace, None, None),
+                    crate::units::IncrementalBaseState::Evaluated,
+                    crate::units::UnitSnapshots::of(snapshot),
+                );
+                let budget = PolicyBudget::default();
+                let query_limits = budget.query_limits();
+                let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+                let units = SelectorUnits::new(policy, &incremental, &budget, &workspace, &flow);
+                let cancellation = CancellationToken::default();
+                let _request =
+                    brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+                let request_memory = RequestMemoryBudget::new(query_limits.max_pipeline_bytes);
+                let _memory_scope =
+                    crate::evaluator::PolicyMemoryScope::install(ExecutionMemoryBudget::new(
+                        query_limits.max_pipeline_bytes,
+                        Some(request_memory.clone()),
+                    ));
+                let session = PolicySelectorSession::new(
+                    &workspace,
+                    &flow,
+                    "test",
+                    query_limits,
+                    64,
+                    &cancellation,
+                    CodeQueryExecutionScope::whole_workspace(),
+                );
+                assert!(session.call_target_outcomes.is_some());
+                for name in order {
+                    let sink = policy
+                        .resolved_taint()
+                        .unwrap()
+                        .sinks
+                        .iter()
+                        .find(|sink| sink.definition.display_name == name)
+                        .unwrap();
+                    let selector = policy
+                        .resolved_selectors()
+                        .iter()
+                        .find(|selector| selector.path == sink.definition.selector_path)
+                        .unwrap();
+                    let query = session.selector_query(selector).unwrap();
+                    // Use the compiler's own unit execution and receipt projection;
+                    // no selector-specific capture is installed by the test.
+                    #[cfg(feature = "test-support")]
+                    let before = session.binding_candidate_count_for_test();
+                    // Always measure this cache: it is compiled into the lib
+                    // test build through the analysis dev-dependency's
+                    // `test-support` feature. Leaving it out under default
+                    // features would calibrate the tight budget without the
+                    // optional request charge it is meant to evict.
+                    let retained_cache = session
+                        .call_target_outcomes
+                        .as_ref()
+                        .unwrap()
+                        .retained_bytes_for_test();
+                    // Leave less than the narrow peak free at the request level
+                    // when broad batches are resident. The required query must
+                    // evict them even while its policy scoped peak is active.
+                    let _tight_peak = (tight && name == "narrow")
+                        .then(|| session.memory_budget.begin_scope_peak());
+                    let _other_required = if tight && name == "narrow" {
+                        assert_eq!(session.memory_budget.local_live_bytes(), 0);
+                        let headroom = if retained_cache > 0 {
+                            let required_peak = tight_capacity.unwrap() - 1024;
+                            required_peak - (retained_cache / 2).min(required_peak / 2)
+                        } else {
+                            tight_capacity.unwrap()
+                        };
+                        let reservation = session
+                            .memory_budget
+                            .try_reserve(
+                                session.memory_budget.local_capacity_bytes()
+                                    - retained_cache
+                                    - headroom,
+                            )
+                            .expect("required setup leaves the optional cache resident");
+                        assert_eq!(
+                            session
+                                .call_target_outcomes
+                                .as_ref()
+                                .unwrap()
+                                .retained_bytes_for_test(),
+                            retained_cache
+                        );
+                        Some(reservation)
+                    } else {
+                        None
+                    };
+                    let (executed, reads, _) = session.run_selector_unit_query(
+                        &units,
+                        selector,
+                        &query,
+                        &project.file("src/lib.rs"),
+                        query_limits,
+                    );
+                    if tight && name == "narrow" && retained_cache > 0 {
+                        assert_eq!(
+                            session
+                                .call_target_outcomes
+                                .as_ref()
+                                .unwrap()
+                                .retained_bytes_for_test(),
+                            0,
+                            "narrow required allocations must evict the broad request cache"
+                        );
+                    }
+                    if tight && name == "broad" {
+                        assert!(
+                            session
+                                .call_target_outcomes
+                                .as_ref()
+                                .unwrap()
+                                .retained_bytes_for_test()
+                                > 0,
+                            "the broad control must actually retain optional outcomes"
+                        );
+                    }
+                    #[cfg(feature = "test-support")]
+                    if !tight || name == "narrow" {
+                        assert_eq!(
+                            session.binding_candidate_count_for_test() - before,
+                            if name == "broad" && !tight { 6 } else { 2 },
+                            "bound candidates for {name}"
+                        );
+                    }
+                    if name == "broad" && !tight {
+                        assert!(
+                            executed.unit.diagnostics.iter().any(|diagnostic| matches!(
+                                diagnostic.incompleteness,
+                                brokk_bifrost_rql::Incompleteness::Operational(
+                                    brokk_bifrost_rql::DiagnosticExecutionCause::Provider
+                                )
+                            )),
+                            "the broad control must exercise a provider refusal"
+                        );
+                    }
+                    if name == "narrow" {
+                        assert_eq!(
+                            executed.unit.rows.len(),
+                            2,
+                            "tight budget must preserve both narrow answers"
+                        );
+                        assert!(
+                            !executed.unit.diagnostics.iter().any(|diagnostic| matches!(
+                                diagnostic.incompleteness,
+                                brokk_bifrost_rql::Incompleteness::Operational(
+                                    brokk_bifrost_rql::DiagnosticExecutionCause::Budget
+                                )
+                            )),
+                            "narrow selector lost required headroom"
+                        );
+                        narrow_peak =
+                            narrow_peak.max(executed.unit.budgeted_work.peak_tracked_bytes);
+                        assert!(
+                            reads.is_some(),
+                            "the narrowed selector must retain a read projection"
+                        );
+                    }
+                    let mut reads = reads;
+                    if let Some(reads) = &mut reads {
+                        reads.sort();
+                    }
+                    {
+                        let mut causes = executed
+                            .unit
+                            .diagnostics
+                            .iter()
+                            .map(|diagnostic| {
+                                format!("{:?}:{:?}", diagnostic.code, diagnostic.incompleteness)
+                            })
+                            .collect::<Vec<_>>();
+                        causes.sort();
+                        causes.dedup();
+                        observed.entry(name).or_default().push((
+                            executed.unit.rows.len(),
+                            format!("{:?}", executed.unit.diagnostics),
+                            format!("{:?}", executed.unit.completion),
+                            causes,
+                            reads,
+                        ));
+                    }
+                }
+            }
+            let narrow = &observed["narrow"][0];
+            let answer = (narrow.0, narrow.2.clone());
+            if tight {
+                assert_eq!(
+                    Some(answer),
+                    default_narrow_answer,
+                    "tight retention must not change the narrow answer/completion"
+                );
+            } else {
+                default_narrow_answer = Some(answer);
+                assert!(narrow_peak > 0);
+                tight_capacity = Some(narrow_peak.saturating_add(1024));
+                assert!(
+                    tight_capacity.unwrap()
+                        < PolicyBudget::default().query_limits().max_pipeline_bytes
+                );
+            }
+            for (name, snapshots) in observed {
+                assert_eq!(snapshots.len(), 2);
+                if !tight || name == "narrow" {
+                    assert_eq!(snapshots[0], snapshots[1], "selector {name}, tight={tight}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15808: fallback policy pipeline and optional cache escaped their shared cap"
+    )]
+    fn fallback_policy_budget_shares_cap_and_evicts_cache() {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"fallback_budget\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub fn f(_: i32) {} pub fn run() { f(1); f(2); }\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cap = 16 * 1024 * 1024;
+        let limits = CodeQueryExecutionLimits {
+            max_pipeline_bytes: cap,
+            ..CodeQueryExecutionLimits::default()
+        };
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let cancellation = CancellationToken::default();
+        let session = PolicySelectorSession::new(
+            &workspace,
+            &flow,
+            "test",
+            limits,
+            64,
+            &cancellation,
+            CodeQueryExecutionScope::whole_workspace(),
+        );
+        let request = session
+            .memory_budget
+            .shared()
+            .expect("fallback has a request parent");
+        let cache = session.call_target_outcomes.as_ref().expect("shared cache");
+        let query =
+            CodeQuery::from_sexp("(language rust (call-bindings (call-shape (call))))").unwrap();
+        let result = brokk_bifrost_rql::structural::search::execute_code_query_detailed_eager_index_workspace_in_scope(
+            &workspace, &flow, &query, limits, None,
+            CodeQueryExecutionScope::whole_workspace()
+                .with_execution_memory_budget(Arc::clone(&session.memory_budget))
+                .with_optional_shared_call_target_outcomes(Some(cache)),
+        );
+        assert_eq!(result.result.results.len(), 2);
+        drop(result);
+        let retained = cache.retained_bytes_for_test();
+        assert!(retained > 0 && request.live_bytes() >= retained);
+        assert!(request.peak_bytes() <= cap);
+        let _peak = session.memory_budget.begin_scope_peak();
+        let reservation = session
+            .memory_budget
+            .try_reserve(cap)
+            .expect("pipeline pressure evicts cache");
+        assert_eq!(cache.retained_bytes_for_test(), 0);
+        assert_eq!(request.live_bytes(), cap);
+        assert!(request.peak_bytes() <= cap);
+        drop(reservation);
+        assert_eq!(request.live_bytes(), 0);
+        let supplied = brokk_bifrost_core::execution_memory_budget::RequestMemoryBudget::new(cap);
+        let budget = crate::evaluator::policy_execution_budget(cap, Some(&supplied));
+        assert!(Arc::ptr_eq(budget.shared().unwrap(), &supplied));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16490: many model observations hid the original selector failure and exceeded the diagnostic limit"
+    )]
+    fn model_observations_respect_taint_diagnostic_limit() {
+        let path = "/analysis/sinks/entries/socket-bind/selector";
+        let completion = CodeQueryCompletion::Incomplete {
+            codes: vec![CodeQueryDiagnosticCode::SemanticAnalysisPartial],
+        };
+        let failure = "app.py:9: call_bindings retained an incomplete callee lookup".to_owned();
+        let observations = (0..100)
+            .map(|id| format!("provider-{id}: different ID {}", "x".repeat(120)))
+            .collect::<Vec<_>>();
+        let message = bounded_taint_selector_message(
+            path,
+            &completion,
+            std::slice::from_ref(&failure),
+            "",
+            &observations,
+        );
+        assert!(message.len() <= brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        assert!(message.contains(path), "{message}");
+        assert!(message.contains("Incomplete"), "{message}");
+        assert!(message.contains(&failure), "{message}");
+        assert!(message.contains("total_items=101"), "{message}");
+        assert!(message.contains("omitted_items="), "{message}");
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -7910,9 +9622,11 @@ mod tests {
         let (missing, reads) = observe(None);
         assert!(matches!(
             missing,
-            Err(brokk_bifrost_rql::Incompleteness::Operational(
-                brokk_bifrost_rql::DiagnosticExecutionCause::Provider
-            ))
+            Err(
+                brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                    brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Provider
+                )
+            )
         ));
         assert!(reads.execution_dependences > 0);
         assert_eq!(reads.budget_dependences, 0);
@@ -7923,9 +9637,11 @@ mod tests {
         let (refused, reads) = observe(Some(&capped));
         assert!(matches!(
             refused,
-            Err(brokk_bifrost_rql::Incompleteness::Operational(
-                brokk_bifrost_rql::DiagnosticExecutionCause::Budget
-            ))
+            Err(
+                brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                    brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget
+                )
+            )
         ));
         assert!(reads.budget_dependences > 0);
         assert_eq!(reads.execution_dependences, reads.budget_dependences);
@@ -7949,9 +9665,11 @@ mod tests {
         let (closed, reads) = observe(Some(&scope));
         assert!(matches!(
             closed,
-            Err(brokk_bifrost_rql::Incompleteness::Operational(
-                brokk_bifrost_rql::DiagnosticExecutionCause::Provider
-            ))
+            Err(
+                brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                    brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Provider
+                )
+            )
         ));
         assert!(reads.execution_dependences > 0);
         assert_eq!(reads.budget_dependences, 0);
@@ -8049,9 +9767,9 @@ mod tests {
         }
         let first = &inventory.candidates()[0];
         let isolated_receipts =
-            brokk_bifrost_rql::structural::search::CallBindingReadReceipts::default();
+            brokk_bifrost_rql_api::structural::search::call_binding_receipts::CallBindingReadReceipts::default();
         let anchors = std::sync::Arc::new(
-            brokk_bifrost_rql::structural::search::OwnedCallAnchors::new(
+            brokk_bifrost_rql_api::structural::search::owned_calls::OwnedCallAnchors::new(
                 first.file.clone(),
                 vec![first.span.clone()],
                 inventory
@@ -8219,7 +9937,7 @@ mod tests {
         acquire_active_semantic_models, compile_source,
     };
     use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language, WorkspaceAnalyzer};
-    use brokk_bifrost_rql::structural::CodeQuery;
+    use brokk_bifrost_rql_api::query::CodeQuery;
     use brokk_bifrost_test_macros::hardwon;
 
     const EXACT_EXTERNAL_RECEIVER_MODEL: &str = r#"{
@@ -8423,11 +10141,12 @@ mod tests {
         );
     }
 
-    #[test]
-    #[hardwon("#10985: isolation exhausted file budgets and discarded recovered binding rows")]
-    #[hardwon("#14413: host JDK discovery required shards outside the fixture's activated pack")]
-    fn candidate_isolation_keeps_the_complete_sibling_selected() {
-        use super::candidate_enumeration::{CandidateOutcome, CandidateReason};
+    /// A test-only JDK pack whose `test.Api.open(int,int)` is declared and whose
+    /// `String` callable inventory is deliberately incomplete, so a
+    /// `String.open(..)` call is an undecided candidate for a certified
+    /// `test.Api.open` subject selector.
+    pub(crate) fn candidate_isolation_pack()
+    -> brokk_bifrost_analysis::analyzer::semantic_model::CompiledSemanticModelPack {
         // Test-only declarations, derived from the small receiver fixture in
         // this module. The Api surface is closed; String's callable inventory
         // deliberately remains unavailable.
@@ -8476,31 +10195,20 @@ mod tests {
         ]);
         model["shards"][0]["payload"]["types"] = serde_json::json!([api, object, string]);
         model["shards"][0]["payload"]["members"] = serde_json::json!([open]);
-        let pack = compile_source(
+        compile_source(
             SourceFormat::Json,
             &serde_json::to_vec(&model).unwrap(),
             &CompilerOptions::default(),
         )
-        .unwrap_or_else(|diagnostics| panic!("test declarations: {diagnostics:?}"));
-        let mut project = InlineTestProject::with_language(Language::Java)
-            .file(
-                "Known.java",
-                format!(
-                    "class Known {{ void run() {{ {} }} }}",
-                    "test.Api.open(1, 2);".repeat(64)
-                ),
-            )
-            .file(
-                "Unknown.java",
-                "class Unknown { void run() { String.open(1, 2); } }",
-            );
-        for index in 0..64 {
-            project = project.file(
-                format!("Unrelated{index}.java"),
-                format!("class Unrelated{index} {{}}"),
-            );
-        }
-        let project = project.build();
+        .unwrap_or_else(|diagnostics| panic!("test declarations: {diagnostics:?}"))
+    }
+
+    /// The workspace over `project` with only `candidate_isolation_pack` as its
+    /// JVM inventory.
+    pub(crate) fn candidate_isolation_workspace(
+        project: &BuiltInlineTestProject,
+    ) -> WorkspaceAnalyzer {
+        let pack = candidate_isolation_pack();
         // This fixture supplies its entire JVM inventory through the test pack.
         // A discovered host JDK would require additional, unactivated shards.
         let workspace = project.workspace_analyzer(AnalyzerConfig {
@@ -8527,6 +10235,7 @@ mod tests {
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "java".into(),
                     ecosystem: "jdk".into(),
                     package: None,
@@ -8546,6 +10255,34 @@ mod tests {
             matches!(activation, SemanticModelRuntimeOutcome::Ready { .. }),
             "{activation:?}"
         );
+        workspace
+    }
+
+    #[test]
+    #[hardwon("#10985: isolation exhausted file budgets and discarded recovered binding rows")]
+    #[hardwon("#14413: host JDK discovery required shards outside the fixture's activated pack")]
+    fn candidate_isolation_keeps_the_complete_sibling_selected() {
+        use super::candidate_enumeration::{CandidateOutcome, CandidateReason};
+        let mut project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "Known.java",
+                format!(
+                    "class Known {{ void run() {{ {} }} }}",
+                    "test.Api.open(1, 2);".repeat(64)
+                ),
+            )
+            .file(
+                "Unknown.java",
+                "class Unknown { void run() { String.open(1, 2); } }",
+            );
+        for index in 0..64 {
+            project = project.file(
+                format!("Unrelated{index}.java"),
+                format!("class Unrelated{index} {{}}"),
+            );
+        }
+        let project = project.build();
+        let workspace = candidate_isolation_workspace(&project);
         let _request =
             brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
         let cancellation = CancellationToken::default();
@@ -8583,7 +10320,7 @@ mod tests {
         // counters. Initialization and model activation are outside samples.
         if std::env::var_os("BIFROST_MEASURE_CANDIDATE_ISOLATION").is_some() {
             use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
-                begin_production_selected_sql_trace, finish_production_selected_sql_trace,
+                begin_production_general_sql_trace, finish_production_general_sql_trace,
             };
             for complete in [false, true] {
                 for classify in [false, true] {
@@ -8604,7 +10341,11 @@ mod tests {
                         scope,
                     );
                     let store = workspace.store().unwrap();
-                    begin_production_selected_sql_trace(store);
+                    let _trace_scope = begin_production_general_sql_trace(
+                        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                            store.as_ref(),
+                        ),
+                    );
                     let started = brokk_bifrost_analysis::profiling::thread_cpu_time();
                     if classify {
                         let result = measured
@@ -8626,7 +10367,11 @@ mod tests {
                     }
                     let cpu = brokk_bifrost_analysis::profiling::thread_cpu_time()
                         .saturating_sub(started);
-                    let sql = finish_production_selected_sql_trace(store);
+                    let sql = finish_production_general_sql_trace(
+                        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                            store.as_ref(),
+                        ),
+                    );
                     eprintln!(
                         "M1_COST complete={complete} classify={classify} cpu_seconds={:.6} selected_reader_sql={} scans={} work={:?}",
                         cpu.as_secs_f64(),
@@ -8639,15 +10384,19 @@ mod tests {
         }
         let default = default_session.execute_selector_query(&query).unwrap();
         use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
-            begin_production_selected_sql_trace, finish_production_selected_sql_trace,
+            begin_production_general_sql_trace, finish_production_general_sql_trace,
         };
         let store = workspace.store().expect("fixture workspace store");
-        begin_production_selected_sql_trace(store);
+        let _trace_scope = begin_production_general_sql_trace(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()),
+        );
         let classified = session
             .classify_selector_candidates(&query)
             .unwrap_or_else(|error| panic!("classification: {error:?}"))
             .expect("whitelisted");
-        let selected_sql = finish_production_selected_sql_trace(store);
+        let selected_sql = finish_production_general_sql_trace(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()),
+        );
         eprintln!(
             "candidate isolation selected-reader SQL: statements={}, decoded_rows={}",
             selected_sql.statement_count(),
@@ -8967,6 +10716,70 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#10480: a materialized-file refusal must make an output capture non-reusable")]
+    fn materialized_file_refusal_cannot_publish_unit_reads() {
+        let project = InlineTestProject::with_language(Language::Go)
+            .file("first.go", "package subject\nfunc first() {}\n")
+            .file("second.go", "package subject\nfunc second() {}\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let mut limits = PolicyBudget::default().query_limits();
+        limits.semantic.max_materialized_files = 1;
+        let cancellation = CancellationToken::default();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let mut session = PolicySelectorSession::new(
+            &workspace,
+            &flow,
+            "test",
+            limits,
+            64,
+            &cancellation,
+            CodeQueryExecutionScope::whole_workspace(),
+        );
+        assert!(workspace.project_file_count() > limits.semantic.max_materialized_files);
+        let allowance = session.materialized_files_limit;
+        let (result, reads, _, _) = crate::unit_execution::recompute_unit_judged(
+            workspace.analyzer(),
+            Some(&cancellation),
+            || "test output".to_owned(),
+            || {
+                // A replayed selector reports anonymous materializations. A
+                // later real file must fail once those charges fill the cap.
+                assert!(
+                    session
+                        .execution_budget()
+                        .charge_external_query_work(allowance, 0)
+                );
+                let result = session.materialize(&ProjectFile::new(project.root(), "first.go"));
+                (result, ReuseVerdict::Content)
+            },
+        );
+        assert!(session.execution_budget().work().exhausted);
+        assert!(result.is_err(), "the file materialization must hit the cap");
+        // unit_execution.rs:1493-1500 reaches reuse.publish only with Some reads.
+        assert!(
+            reads.is_none(),
+            "a stopped unit must have no publishable receipt"
+        );
+        let (_, reads, _, _) = crate::unit_execution::recompute_unit_judged(
+            workspace.analyzer(),
+            Some(&cancellation),
+            || "later output".to_owned(),
+            || {
+                assert!(session.require_execution_budget("later output").is_err());
+                ((), ReuseVerdict::Content)
+            },
+        );
+        assert!(
+            reads.is_none(),
+            "an earlier refusal must taint the current receipt"
+        );
+    }
+
+    #[test]
     #[hardwon("#8386: a cached selector artifact lost its original materialization reads")]
     fn cached_materialization_replays_its_receipt_to_sites_and_partitions() {
         use brokk_bifrost_analysis::analyzer::i_analyzer::{
@@ -9030,20 +10843,20 @@ mod tests {
             &cancellation,
             CodeQueryExecutionScope::whole_workspace(),
         );
-        unobserved.remember_artifact(file, Arc::clone(&cold));
+        unobserved.remember_artifact(file.clone(), Arc::clone(&cold));
         assert!(!unobserved.admits_rowless_complete(cold.key()));
 
-        use brokk_bifrost_analysis::analyzer::{OverlayProject, Project};
-        let overlay = Arc::new(OverlayProject::new(project.project_dyn()));
-        assert!(overlay.set(
-            project.root().join("subject.go"),
-            "package subject\n\nfunc subject() {}\nfunc second() {}\nfunc third() {}\n// revised\n"
-                .to_owned(),
-        ));
-        let snapshot: Arc<dyn Project> = Arc::new(overlay.snapshot());
-        let overlay_workspace = workspace.clone_with_project(snapshot);
-        let mut overlay_session = PolicySelectorSession::new(
-            &overlay_workspace,
+        project
+            .file("subject.go")
+            .write(
+                "package subject\n\nfunc subject() {}\nfunc second() {}\nfunc third() {}\n// revised\n",
+            )
+            .expect("write the revised subject");
+        // A saved edit advances the workspace generation through `update`, so
+        // the artifact key carries the revised content identity.
+        let revised_workspace = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
+        let mut revised_session = PolicySelectorSession::new(
+            &revised_workspace,
             &flow_state,
             "test",
             PolicyBudget::default().query_limits(),
@@ -9051,11 +10864,11 @@ mod tests {
             &cancellation,
             CodeQueryExecutionScope::whole_workspace(),
         );
-        let overlay_artifact = overlay_session
+        let revised_artifact = revised_session
             .materialize(&ProjectFile::new(project.root(), "subject.go"))
             .unwrap();
-        assert_ne!(cold.key(), overlay_artifact.key());
-        assert!(!session.admits_rowless_complete(overlay_artifact.key()));
+        assert_ne!(cold.key(), revised_artifact.key());
+        assert!(!session.admits_rowless_complete(revised_artifact.key()));
 
         cancellation.cancel();
         assert!(!session.admits_rowless_complete(cold.key()));
@@ -9092,7 +10905,7 @@ mod tests {
             CodeQueryExecutionScope::whole_workspace(),
         );
         let retained = limited
-            .select_taint(&selector)
+            .select_taint(&selector, TaintSelectorEffect::FindingReducing)
             .expect("a located positive row survives incomplete enumeration");
         assert_eq!(retained.len(), 1);
         assert_eq!(limited.take_incomplete_taint_selectors().len(), 1);
@@ -9106,8 +10919,914 @@ mod tests {
             &cancellation,
             CodeQueryExecutionScope::whole_workspace(),
         );
-        assert_eq!(complete.select_taint(&selector).unwrap().len(), 2);
+        assert_eq!(
+            complete
+                .select_taint(&selector, TaintSelectorEffect::FindingReducing)
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(complete.take_incomplete_taint_selectors().is_empty());
+    }
+
+    #[test]
+    fn dispatch_discharge_requires_independent_assurance_and_existing_predicate() {
+        use brokk_bifrost_rql_api::structural::results::{Incompleteness, incomplete_diagnostic};
+        let diagnostic = |code| {
+            incomplete_diagnostic(
+                code,
+                Incompleteness::Content,
+                "workspace",
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed("fixture"),
+                Vec::new(),
+            )
+        };
+        let mut result = CodeQueryResult {
+            results: Vec::new(),
+            truncated: false,
+            depth_bound_status: None,
+            session_subset: None,
+            diagnostics: vec![diagnostic(
+                CodeQueryDiagnosticCode::CallBindingDispatchPartial,
+            )]
+            .into(),
+        };
+        assert!(admits_certified_incomplete_call_bindings(
+            &result, true, false, true
+        ));
+        assert!(!admits_certified_incomplete_call_bindings(
+            &result, true, false, false
+        ));
+        assert!(!admits_certified_incomplete_call_bindings(
+            &result, false, false, true
+        ));
+        result.truncated = true;
+        assert!(!admits_certified_incomplete_call_bindings(
+            &result, true, false, true
+        ));
+        result.truncated = false;
+        result.diagnostics.semantic_mut().push(diagnostic(
+            CodeQueryDiagnosticCode::CallBindingSelectorRejected,
+        ));
+        assert!(!admits_certified_incomplete_call_bindings(
+            &result, true, false, true
+        ));
+    }
+
+    #[test]
+    fn workspace_exact_positive_does_not_discharge_real_partial_binding() {
+        use brokk_bifrost_rql_api::query::{
+            CallIdentity, ResolvedCallIdentity, ResolvedCallIdentityKind,
+        };
+
+        // The known call retains an exact workspace binding. The independent
+        // dynamic call has no materialized target and produces a real partial
+        // actual/formal binding gap in the same query.
+        let source = "def take(wanted):\n    pass\ntake(1)\ndef run(target):\n    target(11, 22)\n";
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("sample.py", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let file = project.file("sample.py");
+        let target_id = workspace
+            .analyzer()
+            .get_declarations(&file)
+            .iter()
+            .find(|unit| unit.identifier() == "take")
+            .expect("workspace target")
+            .declaration_id()
+            .to_string();
+        let mut query = CodeQuery::from_source(
+            r#"(call-argument :formal-name "wanted" (resolved-call :resolves-to "take" :proof exact (call-bindings (call-shape (language python (call))))))"#,
+        ).unwrap();
+        let filter = query
+            .plan
+            .steps
+            .iter_mut()
+            .find_map(|step| match step {
+                QueryStep::ResolvedCall(filter) => Some(filter),
+                _ => None,
+            })
+            .expect("workspace-exact step");
+        let CallIdentity::Qualified { resolved, .. } = &mut filter.resolves_to else {
+            panic!("expected workspace locator");
+        };
+        *resolved = Some(ResolvedCallIdentity {
+            kind: ResolvedCallIdentityKind::WorkspaceDeclaration,
+            identity: target_id,
+            callable_name: Some("take".to_owned()),
+        });
+        assert!(query_guarantees_workspace_exact_call_proof(&query.plan));
+        let cancellation = CancellationToken::default();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let make_session = || {
+            PolicySelectorSession::new(
+                &workspace,
+                &flow,
+                "taint",
+                PolicyBudget::default().query_limits(),
+                64,
+                &cancellation,
+                CodeQueryExecutionScope::whole_workspace(),
+            )
+        };
+        let mut probe = make_session();
+        let limits = probe.remaining_query_limits().unwrap();
+        let (mut detailed, _) = probe
+            .execute_selector_query_with_limits_attribution(
+                &query,
+                CodeQueryExecutionScope::whole_workspace(),
+                limits,
+                true,
+            )
+            .expect("execute selector");
+        assert!(!detailed.result.results.is_empty(), "{detailed:#?}");
+        assert!(
+            detailed
+                .result
+                .diagnostics
+                .semantic()
+                .iter()
+                .any(|d| d.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial),
+            "{detailed:#?}"
+        );
+        assert!(
+            detailed.dispatch_event_certificate.is_none(),
+            "{detailed:#?}"
+        );
+        // Exercise the policy gate against the genuine diagnostic and positive
+        // row even if a caller mistakenly supplied an assurance flag.
+        detailed
+            .result
+            .diagnostics
+            .semantic_mut()
+            .retain(|d| d.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial);
+        assert!(admits_existing_incomplete_call_bindings(
+            &detailed.result,
+            false,
+            true
+        ));
+        assert!(!admits_certified_incomplete_call_bindings(
+            &detailed.result,
+            false,
+            true,
+            true
+        ));
+        let selector = ResolvedPolicySelector::try_new(
+            PolicySelectorPath::new("/analysis/sources/entries/input/selector").unwrap(),
+            SchemaVersionResolution {
+                version: u32::try_from(query.schema_version).unwrap(),
+                origin: SchemaVersionOrigin::Explicit,
+            },
+            query,
+            SelectorOrigin::Document {
+                source: PolicySourceIdentity::new("test.rqlp"),
+            },
+        )
+        .unwrap();
+        let mut session = make_session();
+        let selected = session
+            .select_taint(&selector, TaintSelectorEffect::FindingReducing)
+            .expect("taint selection");
+        assert!(
+            !selected.is_empty(),
+            "the workspace-exact positive remains usable"
+        );
+        assert!(
+            selected.iter().any(|site| site.file == file
+                && site.span.start < source.find("target(11, 22)").unwrap()),
+            "the retained positive belongs to the known workspace call"
+        );
+        let gaps = session.take_incomplete_taint_selectors();
+        assert!(
+            gaps.iter().any(|gap| gap
+                .typed_causes
+                .iter()
+                .any(|cause| cause.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial)),
+            "{gaps:#?}"
+        );
+        assert!(
+            gaps.iter().any(|gap| gap.has_unattributed_withheld_rows),
+            "{gaps:#?}"
+        );
+    }
+
+    #[test]
+    fn terminal_call_attribution_rejects_a_later_filter() {
+        let project = InlineTestProject::with_language(Language::Python)
+            .file(
+                "sample.py",
+                "def take(wanted):\n    pass\ntake(1)\ndef run(target):\n    target(11, 22)\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let direct = r#"(call-argument :formal-name "wanted" (call-bindings (call-shape (language python (call)))))"#;
+        let downstream = format!("(call-argument :formal-index 0 {direct})");
+        for (text, terminal) in [(direct, true), (downstream.as_str(), false)] {
+            let query = CodeQuery::from_source(text).expect("valid selector");
+            let mut session = PolicySelectorSession::new(
+                &workspace,
+                &flow,
+                "taint",
+                PolicyBudget::default().query_limits(),
+                64,
+                &cancellation,
+                CodeQueryExecutionScope::whole_workspace(),
+            );
+            let limits = session.remaining_query_limits().unwrap();
+            let (result, _) = session
+                .execute_selector_query_with_limits_attribution(
+                    &query,
+                    CodeQueryExecutionScope::whole_workspace(),
+                    limits,
+                    true,
+                )
+                .unwrap();
+            assert!(
+                result.terminal_event_certificate.is_none(),
+                "the independent binding gap prevents an exhaustive rejection certificate"
+            );
+            let diagnostic = result
+                .result
+                .diagnostics
+                .semantic()
+                .iter()
+                .find(|d| d.code == CodeQueryDiagnosticCode::CallBindingSelectorRejected)
+                .expect("native rejection witness");
+            assert!(!diagnostic.undecided_call_sites.sites().is_empty());
+            assert_eq!(
+                terminal_call_filter_path(&query.plan, diagnostic),
+                terminal.then_some("sample.py")
+            );
+
+            let selector = resolved_selector(text, "/analysis/sources/entries/input/selector");
+            let mut policy_session = PolicySelectorSession::new(
+                &workspace,
+                &flow,
+                "taint",
+                PolicyBudget::default().query_limits(),
+                64,
+                &cancellation,
+                CodeQueryExecutionScope::whole_workspace(),
+            );
+            let selected = policy_session
+                .select_taint(&selector, TaintSelectorEffect::FindingReducing)
+                .expect("taint selection");
+            if terminal {
+                assert!(
+                    !selected.is_empty(),
+                    "the exact positive row remains usable"
+                );
+            }
+            let gaps = policy_session.take_incomplete_taint_selectors();
+            // The unresolved target also reports an independent binding gap.
+            // Its rejection witness remains useful, but cannot own all gaps.
+            assert!(
+                gaps.iter().any(|gap| {
+                    gap.has_unattributed_withheld_rows
+                        && gap.typed_causes.iter().any(|cause| {
+                            cause.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial
+                        })
+                        && gap.typed_causes.iter().any(|cause| {
+                            cause.code == CodeQueryDiagnosticCode::CallBindingSelectorRejected
+                                && !cause.undecided_call_sites.sites().is_empty()
+                        })
+                }),
+                "the independent binding gap must keep ownership unknown: {gaps:?}"
+            );
+            let cause = gaps
+                .iter()
+                .flat_map(|gap| gap.typed_causes.iter())
+                .find(|cause| {
+                    cause.code == CodeQueryDiagnosticCode::CallBindingSelectorRejected
+                        && !cause.undecided_call_sites.sites().is_empty()
+                })
+                .expect("policy retains the native rejection");
+            assert_eq!(
+                cause.terminal_withheld_rows_path.as_deref(),
+                terminal.then_some("sample.py")
+            );
+        }
+    }
+
+    #[test]
+    fn certified_terminal_rejection_reaches_taint_selector() {
+        use brokk_bifrost_rql_api::query::{
+            CallIdentity, ResolvedCallIdentity, ResolvedCallIdentityKind, ResolvedCallReceiverType,
+        };
+
+        // Same real workspace free-function and unrelated receiver as the RQL
+        // execution-boundary control. No certificate is constructed by the test.
+        let source =
+            "struct Owner;\nfn target(value: i32) { let _ = value; }\nfn run() { target(11); }\n";
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let file = project.file("src/lib.rs");
+        let declarations = workspace.analyzer().get_declarations(&file);
+        let identity = |name: &str| {
+            declarations
+                .iter()
+                .find(|unit| unit.identifier() == name)
+                .unwrap_or_else(|| panic!("missing workspace declaration {name}"))
+                .declaration_id()
+                .to_string()
+        };
+        let mut query = CodeQuery::from_source(
+            r#"(resolved-call :resolves-to "target" :proof exact :receiver-type "Owner" (call-bindings (call-shape (language rust (call :callee (name "target"))))))"#,
+        ).unwrap();
+        let QueryStep::ResolvedCall(filter) = query.plan.steps.last_mut().unwrap() else {
+            panic!("expected terminal resolved-call");
+        };
+        let bind_workspace = |identity: &mut CallIdentity, stable: String, name: &str| {
+            let CallIdentity::Qualified { resolved, .. } = identity else {
+                panic!("expected qualified workspace locator");
+            };
+            *resolved = Some(ResolvedCallIdentity {
+                kind: ResolvedCallIdentityKind::WorkspaceDeclaration,
+                identity: stable,
+                callable_name: Some(name.to_owned()),
+            });
+        };
+        bind_workspace(&mut filter.resolves_to, identity("target"), "target");
+        let Some(ResolvedCallReceiverType::Exact(receiver)) = &mut filter.receiver_type else {
+            panic!("expected exact receiver locator");
+        };
+        bind_workspace(receiver, identity("Owner"), "Owner");
+
+        let cancellation = CancellationToken::default();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let make_session = || {
+            PolicySelectorSession::new(
+                &workspace,
+                &flow,
+                "taint",
+                PolicyBudget::default().query_limits(),
+                64,
+                &cancellation,
+                CodeQueryExecutionScope::whole_workspace(),
+            )
+        };
+        let mut probe = make_session();
+        let limits = probe.remaining_query_limits().unwrap();
+        let (detailed, _) = probe
+            .execute_selector_query_with_limits_attribution(
+                &query,
+                CodeQueryExecutionScope::whole_workspace(),
+                limits,
+                true,
+            )
+            .expect("execute the real selector");
+        assert!(
+            detailed.terminal_event_certificate.is_some(),
+            "{detailed:#?}"
+        );
+        let selector = ResolvedPolicySelector::try_new(
+            PolicySelectorPath::new("/analysis/sources/entries/input/selector").unwrap(),
+            SchemaVersionResolution {
+                version: u32::try_from(query.schema_version).unwrap(),
+                origin: SchemaVersionOrigin::Explicit,
+            },
+            query,
+            SelectorOrigin::Document {
+                source: PolicySourceIdentity::new("test.rqlp"),
+            },
+        )
+        .unwrap();
+        let mut session = make_session();
+        assert!(
+            session
+                .select_taint(&selector, TaintSelectorEffect::FindingReducing)
+                .expect("taint selection")
+                .is_empty()
+        );
+        let gaps = session.take_incomplete_taint_selectors();
+        assert_eq!(gaps.len(), 1, "{gaps:#?}");
+        let gap = &gaps[0];
+        assert!(!gap.has_unattributed_withheld_rows, "{gap:#?}");
+        assert!(!gap.truncated);
+        assert_eq!(gap.typed_causes.len(), 1, "{gap:#?}");
+        let cause = &gap.typed_causes[0];
+        assert_eq!(
+            cause.code,
+            CodeQueryDiagnosticCode::CallBindingSelectorRejected
+        );
+        assert_eq!(
+            cause.terminal_withheld_rows_path.as_deref(),
+            Some("src/lib.rs")
+        );
+        assert!(!cause.undecided_call_sites.lost_sites);
+        let sites = cause.undecided_call_sites.sites();
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        let site = sites.first().unwrap();
+        let start = source.find("target(11)").unwrap();
+        assert_eq!(site.file, file);
+        assert_eq!(site.call_range, (start, start + "target(11)".len()));
+        assert!(site.source_identity.is_some());
+    }
+
+    #[test]
+    fn independent_unknown_does_not_erase_native_witness_or_selected_rows() {
+        let project = InlineTestProject::with_language(Language::Python)
+            .file(
+                "sample.py",
+                "def take(wanted):\n    pass\ntake(1)\ndef run(target):\n    target(11, 22)\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let cancellation = CancellationToken::default();
+        let selector = resolved_selector(
+            r#"(call-argument :formal-name "wanted" (call-bindings (call-shape (language python (call)))))"#,
+            "/analysis/sources/entries/input/selector",
+        );
+        let make_session = || {
+            PolicySelectorSession::new(
+                &workspace,
+                &flow,
+                "taint",
+                PolicyBudget::default().query_limits(),
+                64,
+                &cancellation,
+                CodeQueryExecutionScope::whole_workspace(),
+            )
+        };
+        let mut baseline = make_session();
+        let selected = baseline
+            .select_taint(&selector, TaintSelectorEffect::FindingReducing)
+            .expect("baseline");
+        assert!(!selected.is_empty());
+        let mut injected = make_session();
+        injected.inject_unknown_selector_gap = true;
+        let retained = injected
+            .select_taint(&selector, TaintSelectorEffect::FindingReducing)
+            .expect("positive rows survive");
+        assert_eq!(
+            retained
+                .iter()
+                .map(|site| (&site.file, &site.span))
+                .collect::<Vec<_>>(),
+            selected
+                .iter()
+                .map(|site| (&site.file, &site.span))
+                .collect::<Vec<_>>()
+        );
+        let gaps = injected.take_incomplete_taint_selectors();
+        assert!(gaps.iter().any(|gap| {
+            gap.has_unattributed_withheld_rows
+                && gap
+                    .typed_causes
+                    .iter()
+                    .any(|cause| !cause.undecided_call_sites.sites().is_empty())
+        }));
+    }
+
+    #[test]
+    fn receipt_only_unknown_retains_selected_rows_and_opens_gap() {
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("sample.py", "def take(wanted):\n    pass\ntake(1)\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let cancellation = CancellationToken::default();
+        let selector = resolved_selector(
+            r#"(call-argument :formal-name "wanted" (call-bindings (call-shape (language python (call)))))"#,
+            "/analysis/sources/entries/input/selector",
+        );
+        let make_session = || {
+            PolicySelectorSession::new(
+                &workspace,
+                &flow,
+                "taint",
+                PolicyBudget::default().query_limits(),
+                64,
+                &cancellation,
+                CodeQueryExecutionScope::whole_workspace(),
+            )
+        };
+        let mut baseline = make_session();
+        let selected = baseline
+            .select_taint(&selector, TaintSelectorEffect::FindingReducing)
+            .expect("baseline");
+        assert!(!selected.is_empty());
+        assert!(baseline.take_incomplete_taint_selectors().is_empty());
+        let mut injected = make_session();
+        injected.inject_unknown_selector_gap = true;
+        let retained = injected
+            .select_taint(&selector, TaintSelectorEffect::FindingReducing)
+            .expect("independent rows survive");
+        assert_eq!(
+            retained
+                .iter()
+                .map(|site| (&site.file, &site.span))
+                .collect::<Vec<_>>(),
+            selected
+                .iter()
+                .map(|site| (&site.file, &site.span))
+                .collect::<Vec<_>>()
+        );
+        let gaps = injected.take_incomplete_taint_selectors();
+        assert!(gaps.iter().any(|gap| gap.has_unattributed_withheld_rows));
+    }
+
+    #[test]
+    fn optional_metadata_budget_denial_keeps_usable_taint_rows() {
+        use brokk_bifrost_rql_api::structural::results::{
+            DiagnosticExecutionCause, Incompleteness,
+        };
+        let source = "def take(wanted):\n    pass\ntake(1)\ndef run(target):\n    target(11, 22)\n";
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("sample.py", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let cancellation = CancellationToken::default();
+        let selector = resolved_selector(
+            r#"(call-argument :formal-name "wanted" (call-bindings (call-shape (language python (call)))))"#,
+            "/analysis/sources/entries/input/selector",
+        );
+        let make_session = || {
+            PolicySelectorSession::new(
+                &workspace,
+                &flow,
+                "taint",
+                PolicyBudget::default().query_limits(),
+                64,
+                &cancellation,
+                CodeQueryExecutionScope::whole_workspace(),
+            )
+        };
+        let mut baseline = make_session();
+        let expected = baseline
+            .select_taint(&selector, TaintSelectorEffect::FindingReducing)
+            .expect("baseline selected rows");
+        assert!(
+            !expected.is_empty(),
+            "fixture needs an individually usable row"
+        );
+        let mut limited = make_session();
+        limited.metadata_budget_override = Some(ExecutionMemoryBudget::new(0, None));
+        let selected = limited
+            .select_taint(&selector, TaintSelectorEffect::FindingReducing)
+            .expect("metadata denial must not stop selection");
+        assert_eq!(selected.len(), expected.len());
+        assert_eq!(
+            selected
+                .iter()
+                .map(|s| (&s.file, &s.span))
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|s| (&s.file, &s.span))
+                .collect::<Vec<_>>()
+        );
+        let gaps = limited.take_incomplete_taint_selectors();
+        let gap = gaps
+            .iter()
+            .find(|g| g.has_unattributed_withheld_rows)
+            .expect("denial must leave an unknown gap");
+        assert!(gap.typed_causes.is_empty());
+        assert!(gap.incompleteness.contains(&Incompleteness::Operational(
+            DiagnosticExecutionCause::Budget
+        )));
+        assert!(!limited.take_execution_reuse().is_content());
+        assert!(
+            limited.semantic_budget.first_refusal().is_none(),
+            "optional metadata must not poison the semantic budget"
+        );
+        assert!(
+            limited
+                .budget_refusals
+                .iter()
+                .any(|lane| lane == "query/pipeline_bytes")
+        );
+        limited.record_optional_proof_budget_refusal();
+        limited.record_optional_proof_budget_refusal();
+        assert_eq!(
+            limited
+                .budget_refusals
+                .iter()
+                .filter(|lane| *lane == "policy/optional_proof")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn policy_withheld_selected_row_is_recorded_separately_from_native_witness() {
+        let source = "def take(wanted):\n    pass\ntake(1)\ndef run(target):\n    target(11, 22)\n";
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("sample.py", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let cancellation = CancellationToken::default();
+        let selector = resolved_selector(
+            r#"(call-argument :formal-name "wanted" (call-bindings (call-shape (language python (call)))))"#,
+            "/analysis/sources/entries/input/selector",
+        );
+        let query = selector.as_query().unwrap().1;
+        let mut session = PolicySelectorSession::new(
+            &workspace,
+            &flow,
+            "taint",
+            PolicyBudget::default().query_limits(),
+            64,
+            &cancellation,
+            CodeQueryExecutionScope::whole_workspace(),
+        );
+        let mut detailed = session
+            .execute_taint_selector_query(query, CodeQueryExecutionScope::whole_workspace(), None)
+            .expect("selector query");
+        let witness = detailed
+            .result
+            .diagnostics
+            .semantic()
+            .iter()
+            .find(|d| d.code == CodeQueryDiagnosticCode::CallBindingSelectorRejected)
+            .expect("native rejection")
+            .undecided_call_sites
+            .sites()
+            .first()
+            .expect("witness")
+            .call_range;
+        assert_eq!(witness.0, source.find("target(11, 22)").unwrap());
+        let selected = detailed
+            .evidence
+            .iter()
+            .find(|e| {
+                e.byte_span
+                    .as_ref()
+                    .is_some_and(|span| span.start < witness.0)
+                    && matches!(
+                        detailed.result.results[e.result_index].value,
+                        CodeQueryResultValue::CallBinding { .. }
+                    )
+            })
+            .expect("selected row belongs to a different owner")
+            .result_index;
+        let CodeQueryResultValue::CallBinding { value } =
+            &mut detailed.result.results[selected].value
+        else {
+            unreachable!()
+        };
+        value.formal_layout_id = None;
+        detailed.retained_incomplete_taint_rows = true;
+        let mut discarded = false;
+        let (sites, _) = session
+            .selected_sites(&selector, detailed, &mut discarded)
+            .expect("selection");
+        assert!(
+            discarded,
+            "the unbindable selected row must remain an independent unknown"
+        );
+        assert!(sites.is_empty(), "the modified row is withheld");
+    }
+
+    #[test]
+    fn selector_gap_digest_ignores_live_witness_budget() {
+        use brokk_bifrost_core::execution_memory_budget::{
+            ExecutionMemoryBudget, MemoryReservation,
+        };
+        use brokk_bifrost_rql_api::structural::results::{
+            Incompleteness, UndecidedCallSite, UndecidedCallSites,
+        };
+        let file = brokk_bifrost_analysis::analyzer::ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+            "main.rs",
+        );
+        let site = UndecidedCallSite {
+            file,
+            source_identity: Some(
+                brokk_bifrost_analysis::analyzer::semantic::ContentIdentity::hash_bytes(b"source"),
+            ),
+            call_range: (1, 8),
+            actual_range: Some((3, 4)),
+            actual_id: Some("actual".into()),
+        };
+        let make = |budget: Arc<ExecutionMemoryBudget>, site: &UndecidedCallSite| {
+            let sites = UndecidedCallSites::freeze(
+                std::collections::BTreeSet::from([site.clone()]),
+                false,
+                MemoryReservation::new(budget.clone()),
+                budget,
+            );
+            IncompleteTaintSelector {
+                effect: TaintSelectorEffect::FindingReducing,
+                path: resolved_selector(
+                    "(language rust (call))",
+                    "/analysis/sources/entries/a/selector",
+                )
+                .path,
+                message: "incomplete".into(),
+                original_diagnostic_messages: Default::default(),
+                metadata_reservation: None,
+                gap_sites: None,
+                discovery: vec![],
+                refusal_subjects: vec![],
+                has_non_utf8_refusal: false,
+                refusal_reason: String::new(),
+                truncated: false,
+                incompleteness: vec![Incompleteness::Content],
+                has_unattributed_withheld_rows: false,
+                typed_causes: vec![SelectorIncompleteCause {
+                    code: CodeQueryDiagnosticCode::CallBindingSelectorRejected,
+                    incompleteness: Incompleteness::Content,
+                    terminal_withheld_rows_path: None,
+                    undecided_call_sites: sites,
+                }]
+                .into(),
+            }
+        };
+        let digest_memory = ExecutionMemoryBudget::unlimited();
+        let a = ExecutionMemoryBudget::unlimited();
+        let b = ExecutionMemoryBudget::unlimited();
+        let _extra = b.try_reserve(128).unwrap();
+        let first = make(a, &site);
+        let mut second = make(b, &site);
+        assert_eq!(format!("{first:?}"), format!("{second:?}"));
+        assert_eq!(
+            selector_gap_inventory_digest(
+                std::slice::from_ref(&first),
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            ),
+            selector_gap_inventory_digest(
+                std::slice::from_ref(&second),
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            )
+        );
+        assert!(
+            selector_gap_inventory_digest(
+                std::slice::from_ref(&first),
+                &brokk_bifrost_core::test_support::absolute_test_root("wrong-root"),
+                &digest_memory
+            )
+            .is_none()
+        );
+        assert!(
+            selector_gap_inventory_digest(
+                std::slice::from_ref(&first),
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            )
+            .is_some()
+        );
+        let no_memory = ExecutionMemoryBudget::new(0, None);
+        let mut budget_refused = false;
+        assert!(
+            selector_gap_inventory_digest_with_budget_refusal(
+                std::slice::from_ref(&first),
+                &brokk_bifrost_core::test_support::absolute_test_root("wrong-root"),
+                &no_memory,
+                &mut budget_refused,
+            )
+            .is_none()
+        );
+        assert!(!budget_refused, "a foreign mount is not a budget refusal");
+        let mut mismatch = first.clone();
+        Arc::make_mut(&mut mismatch.typed_causes)[0].terminal_withheld_rows_path =
+            Some(Arc::from("elsewhere.py"));
+        assert!(
+            selector_gap_inventory_digest_with_budget_refusal(
+                &[mismatch],
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &no_memory,
+                &mut budget_refused,
+            )
+            .is_none()
+        );
+        assert!(
+            !budget_refused,
+            "an attribution mismatch is not a budget refusal"
+        );
+        assert!(
+            selector_gap_inventory_digest_with_budget_refusal(
+                std::slice::from_ref(&first),
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &no_memory,
+                &mut budget_refused,
+            )
+            .is_none()
+        );
+        assert!(
+            budget_refused,
+            "a denied path reservation is a budget refusal"
+        );
+        let mut invalid_site = site.clone();
+        invalid_site.file = brokk_bifrost_analysis::analyzer::ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+            "bad:name.rs",
+        );
+        let invalid = make(ExecutionMemoryBudget::unlimited(), &invalid_site);
+        assert!(
+            selector_gap_inventory_digest(
+                &[invalid],
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            )
+            .is_none()
+        );
+        let mut moved_site = site.clone();
+        moved_site.file = brokk_bifrost_analysis::analyzer::ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("other-checkout"),
+            "main.rs",
+        );
+        let moved = make(ExecutionMemoryBudget::unlimited(), &moved_site);
+        assert_eq!(
+            selector_gap_inventory_digest(
+                std::slice::from_ref(&first),
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            ),
+            selector_gap_inventory_digest(
+                &[moved],
+                &brokk_bifrost_core::test_support::absolute_test_root("other-checkout"),
+                &digest_memory
+            )
+        );
+        let mut different_site = site.clone();
+        different_site.call_range.0 += 1;
+        let different = make(ExecutionMemoryBudget::unlimited(), &different_site);
+        assert_ne!(
+            selector_gap_inventory_digest(
+                std::slice::from_ref(&first),
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            ),
+            selector_gap_inventory_digest(
+                &[different],
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            )
+        );
+        different_site = site.clone();
+        different_site.source_identity = Some(
+            brokk_bifrost_analysis::analyzer::semantic::ContentIdentity::hash_bytes(b"different"),
+        );
+        let different = make(ExecutionMemoryBudget::unlimited(), &different_site);
+        assert_ne!(
+            selector_gap_inventory_digest(
+                std::slice::from_ref(&first),
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            ),
+            selector_gap_inventory_digest(
+                &[different],
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            )
+        );
+        Arc::make_mut(&mut second.typed_causes)[0]
+            .undecided_call_sites
+            .lost_sites = true;
+        assert_ne!(
+            selector_gap_inventory_digest(
+                std::slice::from_ref(&first),
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            ),
+            selector_gap_inventory_digest(
+                std::slice::from_ref(&second),
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            )
+        );
+        Arc::make_mut(&mut second.typed_causes)[0]
+            .undecided_call_sites
+            .lost_sites = false;
+        second.has_unattributed_withheld_rows = true;
+        assert_ne!(first, second);
+        assert_ne!(
+            selector_gap_inventory_digest(
+                std::slice::from_ref(&first),
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            ),
+            selector_gap_inventory_digest(
+                std::slice::from_ref(&second),
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            )
+        );
+        second.has_unattributed_withheld_rows = false;
+        second.truncated = true;
+        assert_ne!(
+            selector_gap_inventory_digest(
+                &[first],
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            ),
+            selector_gap_inventory_digest(
+                &[second],
+                &brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                &digest_memory
+            )
+        );
     }
 
     #[test]
@@ -9169,11 +11888,26 @@ mod tests {
                 CodeQueryExecutionScope::whole_workspace(),
             );
             let retained = capped
-                .select_taint(&selector)
+                .select_taint(&selector, TaintSelectorEffect::FindingReducing)
                 .unwrap_or_else(|error| panic!("{form}: {error:?}"));
             let gaps = capped.take_incomplete_taint_selectors();
             assert_eq!(gaps.len(), 1, "{form}: {gaps:#?}");
             assert!(gaps[0].truncated, "{form}: {gaps:#?}");
+            // Equality is used by gap merging: a loss flag must never be
+            // erased just because the presentation and routing are equal.
+            let mut with_loss = gaps[0].clone();
+            let mut causes = with_loss.typed_causes.to_vec();
+            let mut lost_sites =
+                brokk_bifrost_rql_api::structural::results::UndecidedCallSites::default();
+            lost_sites.lost_sites = true;
+            causes.push(SelectorIncompleteCause {
+                code: CodeQueryDiagnosticCode::CallBindingSelectorRejected,
+                incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
+                terminal_withheld_rows_path: None,
+                undecided_call_sites: lost_sites,
+            });
+            with_loss.typed_causes = causes.into();
+            assert_ne!(gaps[0], with_loss);
             if syntax_row {
                 assert!(
                     gaps[0].message.contains("syntax-identity rows retained"),
@@ -9186,7 +11920,12 @@ mod tests {
                     .execute_selector_query_core(&query, CodeQueryExecutionScope::whole_workspace())
                     .expect("capped selector query");
                 assert!(
-                    retains_taint_rows(&detailed.result, &detailed.evidence, None, &HashMap::new()),
+                    retains_taint_rows(
+                        &detailed.result,
+                        &detailed.evidence,
+                        TaintBindingProof::default(),
+                        &HashMap::new()
+                    ),
                     "{form}: syntax rows of an incomplete query are retained"
                 );
                 assert_eq!(retained.len(), 1, "{form}: {gaps:#?}");
@@ -9213,9 +11952,7 @@ mod tests {
         "f3fffc13b78d: an operational proof stop recorded by the sink phase in an enclosing scope made every later source selector incomplete"
     )]
     fn source_selector_is_not_made_incomplete_by_an_enclosing_proof_stop() {
-        use brokk_bifrost_analysis::analyzer::{
-            AnalyzerQueryScope, QueryReadIncomplete, read_ledger::DerivationExecutionCause,
-        };
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
         let project = InlineTestProject::with_language(Language::Rust)
             .file(
                 "src/lib.rs",
@@ -9237,8 +11974,8 @@ mod tests {
         workspace
             .analyzer()
             .record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                reason: "resolution_unsupported_semantic",
-                cause: Some(DerivationExecutionCause::Provider),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionUnsupportedSemantic),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             });
         let mut session = PolicySelectorSession::new(
             &workspace,
@@ -9249,7 +11986,9 @@ mod tests {
             &cancellation,
             CodeQueryExecutionScope::whole_workspace(),
         );
-        let selected = session.select_taint(&selector).expect("source selector");
+        let selected = session
+            .select_taint(&selector, TaintSelectorEffect::FindingReducing)
+            .expect("source selector");
         let gaps = session.take_incomplete_taint_selectors();
         assert!(gaps.is_empty(), "{gaps:#?}");
         assert_eq!(selected.len(), 2);
@@ -9271,7 +12010,7 @@ mod tests {
         let cancellation = CancellationToken::default();
         let query = CodeQuery::from_sexp("(language go (function))").unwrap();
         let limits = PolicyBudget::default().query_limits();
-        let rows = brokk_bifrost_rql::structural::search::execute_code_query_unit_only_in_scope(
+        let rows = brokk_bifrost_rql_api::engine::wrappers::execute_code_query_unit_only_in_scope(
             workspace.analyzer(),
             &flow,
             Some(&workspace),
@@ -9402,9 +12141,9 @@ mod tests {
                 suffix
             };
             let mut union = query.clone();
-            union.plan = brokk_bifrost_rql::CodeQueryPlan {
-                source: brokk_bifrost_rql::CodeQueryPlanSource::Set {
-                    op: brokk_bifrost_rql::SetOperator::Union,
+            union.plan = brokk_bifrost_rql_api::query::CodeQueryPlan {
+                source: brokk_bifrost_rql_api::query::CodeQueryPlanSource::Set {
+                    op: brokk_bifrost_rql_api::query::SetOperator::Union,
                     branches: vec![left, right],
                 },
                 steps: suffix,
@@ -9481,7 +12220,7 @@ mod tests {
         let mut units = Vec::new();
         for name in ["src/a.rs", "src/b.rs"] {
             let seed = project.file(name);
-            let unit = brokk_bifrost_rql::structural::search::execute_code_query_unit(
+            let unit = brokk_bifrost_rql_api::engine::wrappers::execute_code_query_unit(
                 workspace.analyzer(),
                 &brokk_bifrost_flow::FlowWorkspaceState::default(),
                 Some(&workspace),
@@ -9627,6 +12366,25 @@ mod tests {
     }
 
     #[test]
+    fn bound_method_value_seed_rejects_iteration_constraint() {
+        let ordinary = resolved_selector(
+            r#"(language go (call-shape (call :callee (name "Close"))))"#,
+            "/analysis/events/close",
+        );
+        let constrained = resolved_selector(
+            r#"(language go (call-shape (inside-iteration (loop) (call :callee (name "Close")))))"#,
+            "/analysis/events/close",
+        );
+        assert_eq!(
+            GoBoundMethodValueSeedSpec::from_query(ordinary.as_query().unwrap().1).len(),
+            1
+        );
+        assert!(
+            GoBoundMethodValueSeedSpec::from_query(constrained.as_query().unwrap().1).is_empty()
+        );
+    }
+
+    #[test]
     #[hardwon("#10143: method-value sites past the selector result cap fail closed")]
     fn bound_method_value_sites_respect_the_selector_result_cap() {
         let project = InlineTestProject::with_language(Language::Go)
@@ -9718,7 +12476,7 @@ func b() { r := OpenRes(); f := r.Close; f() }
         );
 
         let selected = session
-            .select_taint(&selector)
+            .select_taint(&selector, TaintSelectorEffect::FindingReducing)
             .expect("an exact zero-argument call binding is a usable source site");
 
         assert_eq!(selected.len(), 1);
@@ -9796,18 +12554,33 @@ func b() { r := OpenRes(); f := r.Close; f() }
         assert_eq!(value.argument_id, None);
         assert_eq!(value.actual_index, None);
         assert_eq!(value.formal_index, None);
-        assert!(usable_taint_row(&item, evidence, None, None));
+        assert!(usable_taint_row(
+            &item,
+            evidence,
+            TaintBindingProof::default(),
+            None
+        ));
 
         if let CodeQueryResultValue::CallBinding { value } = &mut item.value {
             value.mapping = "incomplete";
         }
-        assert!(!usable_taint_row(&item, evidence, None, None));
+        assert!(!usable_taint_row(
+            &item,
+            evidence,
+            TaintBindingProof::default(),
+            None
+        ));
         if let CodeQueryResultValue::CallBinding { value } = &mut item.value {
             value.mapping = "exact";
             value.formal_layout_id = None;
             value.selector_proof = None;
         }
-        assert!(!usable_taint_row(&item, evidence, None, None));
+        assert!(!usable_taint_row(
+            &item,
+            evidence,
+            TaintBindingProof::default(),
+            None
+        ));
     }
 
     #[test]
@@ -9865,10 +12638,15 @@ func b() { r := OpenRes(); f := r.Close; f() }
             value.mapping = "exact";
             value.formal_layout_id = None;
             value.selector_proof = None;
-            assert!(!usable_taint_row(&item, evidence, None, None));
+            assert!(!usable_taint_row(
+                &item,
+                evidence,
+                TaintBindingProof::default(),
+                None
+            ));
             let expected = (evidence.file != app).then_some(TaintRowRetention::IndividuallyUsable);
             assert_eq!(
-                retained_taint_row(&item, evidence, None, &scope, None),
+                retained_taint_row(&item, evidence, TaintBindingProof::default(), &scope, None),
                 expected
             );
             let CodeQueryResultValue::CallBinding { value } = &mut item.value else {
@@ -9878,9 +12656,14 @@ func b() { r := OpenRes(); f := r.Close; f() }
             value.selector_proof = Some("authored_summary");
             value.semantic_target_id = Some("target".into());
             value.model_callable_id = Some("callable".into());
-            assert!(usable_taint_row(&item, evidence, None, None));
+            assert!(usable_taint_row(
+                &item,
+                evidence,
+                TaintBindingProof::default(),
+                None
+            ));
             assert_eq!(
-                retained_taint_row(&item, evidence, None, &scope, None),
+                retained_taint_row(&item, evidence, TaintBindingProof::default(), &scope, None),
                 Some(TaintRowRetention::IndividuallyUsable)
             );
             compared += 1;
@@ -10043,6 +12826,7 @@ func inspect(item resource, callback callbacks, unknown unknownpkg.Resource) {
                     .parse()
                     .expect("crate version is semver"),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "go".to_owned(),
                     ecosystem: "go".to_owned(),
                     package: None,

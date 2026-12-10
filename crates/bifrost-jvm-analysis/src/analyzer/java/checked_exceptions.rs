@@ -51,9 +51,9 @@ use brokk_bifrost_analysis::analyzer::semantic::ProcedureSemantics;
 
 use brokk_bifrost_analysis::analyzer::semantic::ProgramPoint;
 
-use brokk_bifrost_analysis::analyzer::semantic::SourceMappingKind;
+use brokk_bifrost_analysis::analyzer::semantic::ProgramPointId;
 
-use brokk_bifrost_analysis::analyzer::semantic::type_flow::source_span_for_node;
+use brokk_bifrost_analysis::analyzer::semantic::exact_dispatcher_node;
 
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 
@@ -103,36 +103,57 @@ pub(crate) fn uncaught_edges_of_total_handlers(
     syntax: &PreparedSyntaxTree,
     semantics: &ProcedureSemantics,
 ) -> Vec<ControlEdgeId> {
-    let root = syntax.tree().root_node();
     let mut source = None;
     let mut infeasible = Vec::new();
     for (point, uncaught) in handler_dispatcher_candidates(semantics) {
-        let Some(mapping) = semantics.source_mapping(point.source) else {
+        let Some(statement) = try_dispatcher_statement(semantics, syntax, point.id) else {
             continue;
         };
-        if mapping.kind != SourceMappingKind::Exact {
-            continue;
-        }
-        let span = mapping.locator.anchor().span();
-        let Some(statement) = root
-            .named_descendant_for_byte_range(span.start_byte() as usize, span.end_byte() as usize)
-        else {
-            continue;
-        };
-        if source_span_for_node(statement) != span
-            || !matches!(
-                statement.kind(),
-                "try_statement" | "try_with_resources_statement"
-            )
-        {
-            continue;
-        }
         if catches_every_throwable(analyzer, file, syntax, &mut source, statement) {
             infeasible.push(uncaught);
         }
     }
     infeasible.sort_unstable();
     infeasible
+}
+
+/// Whether the handlers of `dispatcher` catch every exception, for the
+/// guarded-path analysis.
+///
+/// A catch clause for `java.lang.Throwable`, alone or as a multi-catch
+/// alternative, receives every exception a `try` body can throw; a clause for
+/// `Exception` does not, because an `Error` passes it. A filtered or repeated
+/// dispatcher shape, or a catch type that does not provably resolve, answers
+/// `false`.
+pub(crate) fn dispatcher_handlers_are_exhaustive(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    syntax: &PreparedSyntaxTree,
+    semantics: &ProcedureSemantics,
+    dispatcher: ProgramPointId,
+) -> bool {
+    let Some(statement) = try_dispatcher_statement(semantics, syntax, dispatcher) else {
+        return false;
+    };
+    if statement.has_error() {
+        return false;
+    }
+    let mut source = None;
+    catches_every_throwable(analyzer, file, syntax, &mut source, statement)
+}
+
+/// The exact `try` statement whose handler dispatcher is `dispatcher`.
+fn try_dispatcher_statement<'tree>(
+    semantics: &ProcedureSemantics,
+    syntax: &'tree PreparedSyntaxTree,
+    dispatcher: ProgramPointId,
+) -> Option<Node<'tree>> {
+    let statement = exact_dispatcher_node(semantics, syntax, dispatcher)?;
+    matches!(
+        statement.kind(),
+        "try_statement" | "try_with_resources_statement"
+    )
+    .then_some(statement)
 }
 
 /// Whether one catch clause of the `try` statement `statement` names

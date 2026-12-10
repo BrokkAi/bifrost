@@ -6,6 +6,7 @@ use crate::analyzer::resolution::{
     FactReadOutcome, LoweredPackageMember, SelectedPackageBridgeDescriptor,
     visit_selected_root_export_half_pages,
 };
+use crate::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction;
 
 /// Exact source facts for one selected request, independent of batch layout.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -318,7 +319,7 @@ impl ReadySelectedResolution<'_, '_> {
         memo: Option<&ContextBlueprintMemo>,
         register: impl FnOnce(&SelectedFactOperationBlueprint) -> Result<ContextRegistrationOutcome>,
     ) -> Result<Option<SelectedFactOperationBlueprint>> {
-        let SelectedFactOperationBlueprintConstruction::Ready(blueprint) =
+        let ConcreteFactOperationBlueprintConstruction::Ready(blueprint) =
             self.collect_blueprint_with_projection_memo(context, memo, cancellation, session)?
         else {
             return Ok(None);

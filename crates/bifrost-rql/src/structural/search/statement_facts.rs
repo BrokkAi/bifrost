@@ -133,7 +133,7 @@ fn report_nested_loop_incomplete(
 ) {
     let code = CodeQueryDiagnosticCode::LoopRelationDerivationIncomplete;
     let language = seed.language.config_label();
-    let message = format!(
+    let message = brokk_bifrost_core::bounded_prose!(
         "nested-loops-with-same-variable: loop relation evidence is incomplete ({reason:?})"
     );
     if diagnostics.iter().any(|diagnostic| {
@@ -148,6 +148,7 @@ fn report_nested_loop_incomplete(
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness: match cause {

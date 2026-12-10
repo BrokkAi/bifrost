@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod jvm_extraction_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
@@ -9,23 +9,23 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceId;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::selected_publication::rust_root_test_support::counted_logical_store_rows as counted_logical_store_rows;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::selected_publication::rust_root_test_support::counted_logical_store_rows as counted_logical_store_rows;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid;
 
     use brokk_bifrost_analysis::analyzer::store::js_ts_resolution_producer_support::parsed_fixture_state;
 
-    use brokk_bifrost_analysis::analyzer::store::persisted_blob_mutation_cost_fallback_sql;
+    use brokk_bifrost_store::analyzer::store::persisted_blob_mutation_cost_fallback_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::persisted_blob_mutation_cost_fallback_statement;
+    use brokk_bifrost_store::analyzer::store::persisted_blob_mutation_cost_fallback_statement;
 
     use brokk_bifrost_analysis::analyzer::store_bridge::parsed_blob::prepare_parsed_blob;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::selected_publication::rust_root_test_support::ready as ready;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::selected_publication::rust_root_test_support::ready as ready;
 
     #[cfg(test)]
     #[test]
@@ -45,7 +45,7 @@ mod jvm_extraction_tests {
                     format!("public void f{signature}({parameters}) {{}}\n")
                 })
                 .collect::<String>();
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             let source = format!("class Owner {{\n{methods}}}\n");
             let generation = store
                 .ensure_language_epoch_value("java", "publication-test-v1")
@@ -102,7 +102,7 @@ mod jvm_extraction_tests {
                 [blob_id], |row| row.get(0),
             ).unwrap();
             assert_eq!(manifest_count, expected.len());
-            let pin = brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned("resolution_callable_parameter_owner_by_definition");
+            let pin = brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned("resolution_callable_parameter_owner_by_definition");
             let mut keyed = conn.prepare(&pin.sql).unwrap();
             for &(parameter, signature) in &expected {
                 let actual: i64 = keyed.query_row(params![blob_id,parameter], |row| row.get(0)).unwrap();
@@ -126,7 +126,8 @@ mod jvm_extraction_tests {
                 }
                 // Even a matching forged count cannot replace exact body correspondence.
                 tx.execute("UPDATE resolution_fragment_interiors SET expected_callable_parameter_owner_count=(SELECT count(*) FROM resolution_callable_parameter_owners WHERE blob_id=?1) WHERE blob_id=?1", [blob_id]).unwrap();
-                let error = tx.execute("UPDATE resolution_fragment_interiors SET publication_state='complete' WHERE blob_id=?1", [blob_id]).unwrap_err();
+                let error = brokk_bifrost_core::cache_db::seal_validation::validate_resolution_fragment_seal(&tx, blob_id).unwrap_err();
+                assert_eq!(error.kind(), brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Corrupt);
                 assert!(error.to_string().contains("resolution callable parameter ownership is inconsistent"), "{damage}: {error}");
                 tx.rollback().unwrap();
             }

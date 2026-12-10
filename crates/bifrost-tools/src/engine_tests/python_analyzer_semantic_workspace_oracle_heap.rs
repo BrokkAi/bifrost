@@ -17,6 +17,7 @@ mod python_extraction_tests {
     fn escape_proof_shares_only_paid_caller_source() {
         let source = "def inspect(value):\n    pass\n\ndef caller():\n    items = [1]\n    inspect(items)\n    inspect(items)\n    items[0] = 2\n";
         let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("calls.py", source)]);
+        crate::engine_tests::prepare_python_resolution(&fixture.analyzer);
         let file = ProjectFile::new(fixture.project_root(), "calls.py");
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();

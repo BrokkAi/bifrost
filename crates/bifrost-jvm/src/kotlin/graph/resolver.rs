@@ -107,46 +107,10 @@ pub struct TargetSpec {
     /// The name a reference must spell.
     pub member_name: String,
     /// Arities the target accepts, or `None` for a non-callable.
-    ///
-    /// A set rather than one value because Kotlin overloads collapse into a
-    /// single indexed identity carrying several signatures, so "the target's
-    /// arity" is genuinely plural.
     pub callable_arities: Option<HashSet<CallableArity>>,
 }
 
 impl TargetSpec {
-    pub fn from_targets(
-        graph: &KotlinGraphSource<'_>,
-        token: QueryToken<'_>,
-        targets: &[CodeUnit],
-    ) -> Option<Self> {
-        // Kotlin overloads collapse into one indexed identity: two functions
-        // with the same fully-qualified name become a single `CodeUnit` carrying
-        // several signatures. So the overload set a caller passes describes one
-        // declaration, and the first entry is enough to identify it — but a
-        // caller may still pass several distinct units (duplicate source copies
-        // of one fully-qualified name), and every one of their arities counts.
-        let mut spec = Self::from_target(graph, token, targets.first()?)?;
-        if let Some(arities) = spec.callable_arities.as_mut() {
-            for extra in targets.iter().skip(1) {
-                if extra.fq_name() == spec.fq_name {
-                    // An empty set means at least one candidate has unknown
-                    // arity, so no known overload can narrow the result.
-                    if arities.is_empty() {
-                        break;
-                    }
-                    let extra_arities = kotlin_callable_arities(graph, extra);
-                    if extra_arities.is_empty() {
-                        arities.clear();
-                        break;
-                    }
-                    arities.extend(extra_arities);
-                }
-            }
-        }
-        Some(spec)
-    }
-
     pub fn from_target(
         graph: &KotlinGraphSource<'_>,
         token: QueryToken<'_>,
@@ -1049,6 +1013,20 @@ impl<'a> KotlinNameResolver<'a> {
 
         lookup(components).map_or(KotlinTypeName::Unresolved, |unit| {
             KotlinTypeName::Resolved(unit.fq_name())
+        })
+    }
+
+    pub fn explicit_import_competes(&self, target: &TargetSpec) -> bool {
+        if self.graph.imports.is_none() {
+            return true;
+        }
+        self.facts.imports.iter().any(|import| {
+            !import.is_wildcard
+                && import.local_name() == Some(target.member_name.as_str())
+                && import.path.as_ref().is_none_or(|path| {
+                    let target_segments = Self::unit_components(&target.target);
+                    path.segments != target_segments
+                })
         })
     }
 

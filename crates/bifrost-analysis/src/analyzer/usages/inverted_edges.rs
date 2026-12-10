@@ -38,10 +38,9 @@ use brokk_bifrost_core::analyzer::usages::inverted_edges::{TerminalCatalog, term
 
 use crate::analyzer::common::declaration_language_for_file;
 use crate::analyzer::tree_sitter_analyzer::{FileState, enclosing_code_unit_order};
-use crate::analyzer::usages::parsed_tree::{ParseSpec, ParsedTreeFile, parse_tree_sitter_source};
+use crate::analyzer::usages::parsed_tree::{ParseSpec, ParsedTreeHandle, parse_tree_sitter_source};
 use crate::analyzer::{AnalyzerQueryScope, CodeUnit, IAnalyzer, ProjectFile, QueryScope, Range};
 use crate::hash::{HashMap, HashSet};
-use moka::sync::Cache;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::mem::size_of;
@@ -176,7 +175,72 @@ impl<Output> UsageEdgeBuildResult<Output> {
 /// analyzer instance, so the key only needs the canonical target FQNs; the
 /// analyzer instance supplies the generation and language domain.
 #[doc(hidden)]
-pub type UsageEdgesCache = Cache<Arc<[String]>, Arc<UsageEdges>>;
+#[derive(Clone)]
+pub struct UsageEdgesCache {
+    budget: brokk_bifrost_core::retention_budget::RetentionBudget,
+    region: brokk_bifrost_core::retention_budget::BudgetRegion<
+        crate::analyzer::common::BudgetedKey<Arc<[String]>>,
+        brokk_bifrost_core::retention_budget::SharedAllocation<UsageEdges>,
+    >,
+}
+
+impl UsageEdgesCache {
+    pub fn new(
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        name: &'static str,
+        byte_cap: u64,
+    ) -> Self {
+        Self {
+            budget: budget.clone(),
+            region: budget.region_with_byte_cap(name, byte_cap),
+        }
+    }
+
+    pub fn get(&self, key: &Arc<[String]>) -> Option<Arc<UsageEdges>> {
+        let lookup = crate::analyzer::common::BudgetedKey::lookup(Arc::clone(key));
+        self.region
+            .get(&lookup)
+            .or_else(|| self.region.revive(&lookup))
+            .map(|hit| Arc::clone(hit.arc()))
+    }
+
+    pub fn insert(&self, key: Arc<[String]>, edges: Arc<UsageEdges>) {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::retention_budget::{SelfCharged, SharedAllocation};
+        let key_bytes = allocation_size(
+            key.len()
+                .saturating_mul(size_of::<String>())
+                .saturating_add(2 * size_of::<usize>()),
+        )
+        .saturating_add(
+            key.iter()
+                .map(|target| allocation_size(target.capacity()))
+                .sum::<usize>(),
+        );
+        let payload_bytes = allocation_size(size_of::<UsageEdges>() + 2 * size_of::<usize>())
+            .saturating_add(weight_usage_edge_contents(0, &edges) as usize);
+        if edges.charge_to_budget(&self.budget, payload_bytes)
+            && edges.allocation_charge().is_charged()
+        {
+            drop(self.region.insert_shared(
+                crate::analyzer::common::BudgetedKey::new(key, key_bytes),
+                SharedAllocation::new(edges),
+            ));
+        }
+    }
+
+    pub fn invalidate_all(&self) {
+        self.region.invalidate_all();
+    }
+
+    pub fn run_pending_tasks(&self) {
+        self.region.run_pending_tasks();
+    }
+
+    pub fn entry_count(&self) -> u64 {
+        self.region.stats().entries as u64
+    }
+}
 
 pub(crate) fn sorted_usage_edge_targets(targets: &HashSet<String>) -> Arc<[String]> {
     let mut targets = targets.iter().cloned().collect::<Vec<_>>();
@@ -184,18 +248,7 @@ pub(crate) fn sorted_usage_edge_targets(targets: &HashSet<String>) -> Arc<[Strin
     targets.into()
 }
 
-#[doc(hidden)]
-pub fn weight_usage_edges(key: &Arc<[String]>, edges: &Arc<UsageEdges>) -> u32 {
-    let key_bytes = size_of::<Arc<[String]>>()
-        + key
-            .iter()
-            .map(|target| size_of::<String>() + target.len())
-            .sum::<usize>();
-    weight_usage_edge_contents(key_bytes, edges)
-}
-
-#[doc(hidden)]
-pub fn weight_usage_edge_contents(key_bytes: usize, edges: &UsageEdges) -> u32 {
+fn weight_usage_edge_contents(key_bytes: usize, edges: &UsageEdges) -> u32 {
     let edge_bytes = edges
         .edges
         .iter()
@@ -654,7 +707,7 @@ pub fn collect_file_edges<K, S>(
     analyzer: &dyn IAnalyzer,
     file: &ProjectFile,
     nodes: &HashSet<K>,
-    parsed: &ParsedTreeFile,
+    parsed: &dyn ParsedTreeHandle,
     scan: S,
 ) -> PerFileEdges<K>
 where
@@ -668,7 +721,7 @@ where
 pub(crate) fn collect_file_edges_with_declarations<K, S>(
     file: &ProjectFile,
     nodes: &HashSet<K>,
-    parsed: &ParsedTreeFile,
+    parsed: &dyn ParsedTreeHandle,
     declarations: FileDeclarations<K>,
     scan: S,
 ) -> PerFileEdges<K>
@@ -689,7 +742,7 @@ where
 pub fn collect_file_edges_with_domain<K, S>(
     file: &ProjectFile,
     domain: EdgeNodeDomain<'_, K>,
-    parsed: &ParsedTreeFile,
+    parsed: &dyn ParsedTreeHandle,
     declarations: FileDeclarations<K>,
     scan: S,
 ) -> PerFileEdges<K>
@@ -723,9 +776,9 @@ where
     };
     let input = FileEdgeScanInput::new(
         brokk_bifrost_core::analyzer::usages::inverted_edges::FileEdgeSyntax {
-            tree: &parsed.tree,
-            source: parsed.source.as_str(),
-            line_starts: &parsed.line_starts,
+            tree: parsed.tree(),
+            source: parsed.source(),
+            line_starts: parsed.line_starts(),
         },
         knowledge,
         callers,
@@ -972,6 +1025,7 @@ fn cap_edge_sites<K: NodeKey>(
         unproven_sites_complete,
         unresolved_relative_imports: BTreeMap::new(),
         incomplete_inventory: None,
+        retention_charge: Default::default(),
     }
 }
 
@@ -1574,10 +1628,8 @@ mod tests {
     }
 
     fn usage_edges_cache() -> UsageEdgesCache {
-        Cache::builder()
-            .max_capacity(1024 * 1024)
-            .weigher(weight_usage_edges)
-            .build()
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+        UsageEdgesCache::new(&budget, "test.usage_edges", 1024 * 1024)
     }
 
     fn cached_edges_fixture() -> UsageEdges {

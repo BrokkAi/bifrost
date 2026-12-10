@@ -1,6 +1,6 @@
 {
   "name": "@brokk/bifrost-agent",
-  "version": "0.15.5",
+  "version": "0.16.0",
   "description": "Bifrost code intelligence tools for Pi",
   "keywords": [
     "pi-package",
@@ -49,7 +49,7 @@
     "test:packed": "node test/packed-install.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.29.0"
+    "@modelcontextprotocol/sdk": "1.32.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

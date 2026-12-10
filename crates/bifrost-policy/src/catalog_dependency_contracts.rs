@@ -59,8 +59,16 @@ fn source_identity_preserves_final_newline() {
 #[test]
 fn selection_exclusions_are_unique_and_deterministic() {
     let catalog = BuiltInPolicyCatalog::without_rules();
-    let a = BuiltInPolicySelectionRecord::new(&catalog, &[], &["z".into(), "a".into(), "z".into()]);
-    let b = BuiltInPolicySelectionRecord::new(&catalog, &[], &["a".into(), "z".into()]);
+    let a = BuiltInPolicySelectionRecord::new(
+        &catalog,
+        &[] as &[crate::builtin::SelectedBuiltInPolicy<'_>],
+        &["z".into(), "a".into(), "z".into()],
+    );
+    let b = BuiltInPolicySelectionRecord::new(
+        &catalog,
+        &[] as &[crate::builtin::SelectedBuiltInPolicy<'_>],
+        &["a".into(), "z".into()],
+    );
     assert_eq!(a, b);
 }
 

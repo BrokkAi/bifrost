@@ -2,8 +2,8 @@
 use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
 use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
 use brokk_bifrost_analysis::analyzer::store::{
-    AnalyzerStore, GenerationId, derived_publication_test_support::source_publications, epoch,
-    test_support::parse_state,
+    ConcreteAnalyzerStore, GenerationId, derived_publication_test_support::source_publications,
+    epoch, test_support::parse_state,
 };
 use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store;
@@ -176,7 +176,7 @@ fn plain_extern_crate_routes_upgrade_healthy_prior_source_and_survive_reopen() {
     let cache = tempfile::TempDir::new().unwrap();
     let database = cache.path().join("cache.sqlite");
     let adapter = RustAdapter::for_tests();
-    let store = AnalyzerStore::open_persistent(&database).unwrap();
+    let store = ConcreteAnalyzerStore::open_persistent(&database).unwrap();
     let prior_generation = store
         .ensure_language_epoch_value(
             "rust",
@@ -239,12 +239,9 @@ fn plain_extern_crate_routes_upgrade_healthy_prior_source_and_survive_reopen() {
     let mut upgraded_generation = None;
     let mut upgraded_publications = None;
     for _ in 0..2 {
-        let store = Arc::new(AnalyzerStore::open_persistent(&database).unwrap());
-        let context = store_context_from_shared_store(
-            fixture.project_dyn().as_ref(),
-            Arc::clone(&store),
-            false,
-        );
+        let store = Arc::new(ConcreteAnalyzerStore::open_persistent(&database).unwrap());
+        let context =
+            store_context_from_shared_store(fixture.project_dyn().as_ref(), store.clone(), false);
         // Ordinary startup, with unchanged paths and bytes, must notice the
         // source epoch and replace the prior generation before deriving routes.
         let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
@@ -358,7 +355,7 @@ fn extern_crate_to_use_edit_reopens_a_dependent_value_binding() {
     reason = "#12820: physical Source cache inspection only; must not produce answers"
 )]
 fn persisted_extern_scopes(
-    store: &AnalyzerStore,
+    store: &ConcreteAnalyzerStore,
     key: &BlobKey,
     generation: GenerationId,
 ) -> Vec<(Option<i64>, Option<i64>)> {
@@ -393,18 +390,18 @@ mod inventory_roots {
     use brokk_bifrost_analysis::analyzer::resolution::{
         ResolutionCompletion, ResolutionIncompleteReason,
     };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-        SelectedResolutionContextMetrics, SelectedResolutionLocated,
-        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
-        SelectedResolutionOperationOutcome, SelectedRustCallerReferenceOutcome,
-    };
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     use brokk_bifrost_core::analyzer::resolution_facts::{
         ResolutionIdentifierRole, ResolutionSiteFact, ResolutionSiteKind,
     };
     use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
     use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
     use brokk_bifrost_core::cancellation::CancellationToken;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::{
+        SelectedResolutionContextMetrics, SelectedResolutionLocated,
+        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+        SelectedResolutionOperationOutcome, SelectedRustCallerReferenceOutcome,
+    };
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     use std::path::Path;
 
     #[derive(Debug)]
@@ -487,9 +484,10 @@ mod inventory_roots {
         let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
         let project = fixture.project_dyn();
         let cancellation = CancellationToken::default();
-        let SelectedResolutionOperationOpenOutcome::Ready(mut operation) = workspace
-            .store()
-            .unwrap()
+        let SelectedResolutionOperationOpenOutcome::Ready(mut operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
             .open_selected_resolution_operation(
                 SelectedResolutionOperationInput::new(
                     project.as_ref(),
@@ -1213,10 +1211,10 @@ mod inventory_roots {
         let cache = tempfile::tempdir().unwrap();
         let db_path = cache.path().join("pre-migration-macro-use.sqlite");
         let build = || {
-            let store = Arc::new(AnalyzerStore::open_persistent(&db_path).unwrap());
+            let store = Arc::new(ConcreteAnalyzerStore::open_persistent(&db_path).unwrap());
             let context = store_context_from_shared_store(
                 fixture.project_dyn().as_ref(),
-                Arc::clone(&store),
+                store.clone(),
                 false,
             );
             let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
@@ -1273,31 +1271,20 @@ mod inventory_roots {
         // so reopening re-derives against the NULL row without republishing source facts.
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
-            let trigger_sql: String = conn
-                .query_row(
-                    "SELECT sql FROM sqlite_master
-                     WHERE type = 'trigger'
-                       AND name = 'source_rust_import_contexts_no_update_after_seal'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
+            let _fixture =
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
             conn.execute_batch(
                 "PRAGMA foreign_keys = ON;
-                 DROP TRIGGER source_rust_import_contexts_no_update_after_seal;
                  UPDATE source_rust_import_contexts
                  SET macro_use_scope = NULL, macro_use_names = NULL;
                  DELETE FROM resolution_unit_summary_versions;
                  DELETE FROM rust_resolution_unit_summary_versions;
                  DELETE FROM rust_package_route_unit_inputs;
-                 DELETE FROM rust_crate_versions;
                  DELETE FROM rust_crate_reconciliations;
                  DELETE FROM resolution_unit_summaries;
-                 DELETE FROM rust_crate_topologies;
                  DELETE FROM surface_sets;",
             )
             .unwrap();
-            conn.execute_batch(&trigger_sql).unwrap();
         }
 
         let (_store, reopened) = build();
@@ -1589,14 +1576,15 @@ edition = \"2024\"\n";
             }
             let project = builder.build();
             let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-            let store = analyzer.store().expect("fixture builds a store");
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store().expect("fixture builds a store").as_ref(),
+            );
             let conn = store.conn.lock().expect("fixture store lock");
-            brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn)
-                .unwrap();
-            brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
+            brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+            brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
                 &conn,
             );
-            brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+            brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(
                 &conn,
             )
             .unwrap();
@@ -1605,15 +1593,14 @@ edition = \"2024\"\n";
                 [],
             )
             .unwrap();
-            brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
-            let (topology, summary_id, blob): (i64, i64, i64) = conn
+            brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+            let (summary_id, blob): (i64, i64) = conn
                 .query_row(
-                    "SELECT c.topology_id, u.summary_id, c.blob_id
-                     FROM selected_rust_crate_containers c
-                     JOIN selected_rust_unit_summaries u ON u.topology_id=c.topology_id
-                     WHERE c.container_path='crate' AND c.rel_path='src/lib.rs'",
+                    "SELECT c.summary_id, c.blob_id
+                     FROM selected_rust_summary_placements c
+                     WHERE c.module_path='crate' AND c.rel_path='src/lib.rs'",
                     [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .unwrap();
             conn.execute(
@@ -1622,7 +1609,7 @@ edition = \"2024\"\n";
             )
             .unwrap();
             conn.execute_batch(
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL,
+                brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL,
             )
             .unwrap();
             let gap_subjects: Vec<String> = conn
@@ -1650,15 +1637,15 @@ edition = \"2024\"\n";
             for module in ["crate", "crate::inner"] {
                 let helper_scope_open = conn
                     .prepare(
-                        brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::UNINDEXED_SCOPE,
+                        brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::UNINDEXED_SCOPE,
                     )
                     .unwrap()
                     .exists(rusqlite::params![
-                        topology,
+                        summary_id,
                         module,
                         "macro",
                         "helper_attr",
-                        topology,
+                        summary_id,
                         module
                     ])
                     .unwrap();

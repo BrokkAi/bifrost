@@ -116,7 +116,11 @@ fn omitted_configuration_and_compile_roots_refuse_certification() {
             std::os::unix::fs::symlink(target.path(), &destination).unwrap();
         }
         let request = initial.clone_with_project(fixture.project_dyn());
-        let connection = initial.inner.analyzer_store().read_conn().unwrap();
+        let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            initial.inner.analyzer_store().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
         assert_eq!(
             request.certify_selected_configuration(
                 Language::CSharp,
@@ -140,7 +144,11 @@ fn selected_configuration_certifies_cold_and_hot() {
     let (_fixture, analyzer) = fixture();
     let snapshot = analyzer.inner.selected_workspace_snapshots()["csharp"].clone();
     let identity = *analyzer.compilation_input_digest().unwrap().as_bytes();
-    let connection = analyzer.inner.analyzer_store().read_conn().unwrap();
+    let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.inner.analyzer_store().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     for _ in 0..2 {
         let (certificate, reads) =
             brokk_bifrost_analysis::analyzer::capture_query_reads(&analyzer, || {
@@ -201,7 +209,11 @@ fn configuration_symlink_refuses_certification_with_identical_inputs() {
         "the omission must refuse certification even when all retained bytes still match"
     );
     assert!(request.workspace_content_identity().is_some());
-    let connection = initial.inner.analyzer_store().read_conn().unwrap();
+    let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        initial.inner.analyzer_store().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     for _ in 0..2 {
         let (certificate, reads) =
             brokk_bifrost_analysis::analyzer::capture_query_reads(&request, || {
@@ -250,7 +262,11 @@ fn omitted_explicit_non_cs_compile_item_refuses_certification() {
         )
         .unwrap();
         let request = initial.clone_with_project(fixture.project_dyn());
-        let connection = initial.inner.analyzer_store().read_conn().unwrap();
+        let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            initial.inner.analyzer_store().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
         let certificate = request.certify_selected_configuration(
             Language::CSharp,
             &snapshot,
@@ -293,7 +309,11 @@ fn stale_selected_configuration_is_uncertified() {
     let snapshot = analyzer.inner.selected_workspace_snapshots()["csharp"].clone();
     let mut stale = *analyzer.compilation_input_digest().unwrap().as_bytes();
     stale[0] ^= 1;
-    let connection = analyzer.inner.analyzer_store().read_conn().unwrap();
+    let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.inner.analyzer_store().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     assert_eq!(
         IAnalyzer::certify_selected_configuration(
             &analyzer,
@@ -320,7 +340,11 @@ fn oversized_configuration_cannot_certify() {
         .write("x".repeat(2 * 1024 * 1024 + 1))
         .unwrap();
     let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
-    let connection = analyzer.inner.analyzer_store().read_conn().unwrap();
+    let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.inner.analyzer_store().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     let (certificate, reads) =
         brokk_bifrost_analysis::analyzer::capture_query_reads(&analyzer, || {
             IAnalyzer::certify_selected_configuration(
@@ -341,12 +365,15 @@ fn oversized_configuration_cannot_certify() {
     clippy::disallowed_methods,
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
-fn unsaved_configuration_overlay_refuses_reuse() {
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
+fn changed_configuration_refuses_reuse() {
     let (fixture, initial) = fixture();
     let snapshot = initial.inner.selected_workspace_snapshots()["csharp"].clone();
     let identity = *initial.compilation_input_digest().unwrap().as_bytes();
-    let connection = initial.inner.analyzer_store().read_conn().unwrap();
+    let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        initial.inner.analyzer_store().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     assert_eq!(
         IAnalyzer::certify_selected_configuration(
             &initial,
@@ -357,12 +384,11 @@ fn unsaved_configuration_overlay_refuses_reuse() {
         ),
         ConfigurationCertificate::Certified,
     );
-    let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-    assert!(overlay.set(
-        fixture.file("App.csproj").abs_path(),
-        "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup /></Project>".to_owned(),
-    ));
-    let request = initial.clone_with_project(Arc::new(overlay.snapshot()));
+    fixture
+        .file("App.csproj")
+        .write("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup /></Project>")
+        .expect("change the project file on disk");
+    let request = initial.clone_with_project(fixture.project_dyn());
     let (certificate, reads) =
         brokk_bifrost_analysis::analyzer::capture_query_reads(&request, || {
             IAnalyzer::certify_selected_configuration(
@@ -391,7 +417,11 @@ fn absent_configuration_becoming_present_changes_identity() {
     let snapshot = updated.inner.selected_workspace_snapshots()["csharp"].clone();
     let new_identity = *updated.compilation_input_digest().unwrap().as_bytes();
     assert_ne!(old_identity, new_identity);
-    let connection = updated.inner.analyzer_store().read_conn().unwrap();
+    let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        updated.inner.analyzer_store().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     assert_eq!(
         IAnalyzer::certify_selected_configuration(
             &updated,
@@ -557,7 +587,11 @@ fn hidden_directory_opens_membership_without_changing_configuration() {
                 "positive visibility must retain membership authority: {:?}",
                 reads.keys()
             );
-            let connection = analyzer.inner.analyzer_store().read_conn().unwrap();
+            let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.inner.analyzer_store().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             assert_eq!(
                 analyzer.certify_selected_configuration(
                     Language::CSharp,

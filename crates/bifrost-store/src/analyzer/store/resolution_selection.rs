@@ -3,14 +3,25 @@
 //! This module owns only the exact mount inventory. Fact-family readers and
 //! transient replacement lowering are later Milestone 5 tranches.
 
+use brokk_bifrost_core::analyzer::carried_context::{
+    SelectedAdmissionCounter, record_selected_admission_work,
+};
+
+#[cfg(test)]
+use super::WorkspaceFileRow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use git2::Oid;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
+
+use brokk_bifrost_core::retention_budget::{Accounted, BudgetRegion, SharedAllocation};
+use brokk_bifrost_rust::cargo_config::acquired::{
+    RustCargoConfigRead, SharedRustCargoConfigReads, charged_rust_cargo_config_reads,
+};
 
 use brokk_bifrost_core::analyzer::canonical_hash::{
     CanonicalHasher, lower_hex_string, parse_lower_sha256,
@@ -24,6 +35,10 @@ use crate::analyzer::resolution::{
 
 use crate::hash::{HashMap, HashSet};
 
+type PythonModuleSites = super::selected_read_memo::RequestReadCache<
+    i64,
+    Option<brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId>,
+>;
 type PythonReceiverRows = super::selected_read_memo::RequestReadCache<(i64, u32), Vec<(u32, u32)>>;
 type SelectedUnitReadMemo = super::selected_read_memo::ExactReadMemo<
     (
@@ -61,10 +76,8 @@ use super::rust_unit_summaries::{
 };
 
 use super::{
-    AnalyzerStore, GenerationId, PathSymbolRow, ReaderGuard, Result, StoreError,
-    WorkspaceAnchorRow, WorkspaceFileRow, WorkspaceId, WorkspacePackageEdgeRow,
-    WorkspacePackageFileRow, WorkspaceSnapshotId, WorkspaceSnapshots,
-    ensure_revisioned_workspace_views, selected_workspace_file_projection_digest,
+    AnalyzerStore, ReaderGuard, Result, StoreError, WorkspaceId, WorkspaceSnapshotId,
+    WorkspaceSnapshots, ensure_revisioned_workspace_views,
 };
 
 use crate::analyzer::Language;
@@ -439,119 +452,25 @@ pub fn selected_content_mount_status_sql() -> &'static str {
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SelectedResolutionLanguage {
-    #[doc(hidden)]
-    pub storage_language: String,
-    semantic_language: Language,
-    expected_producer_epoch: &'static str,
+pub use brokk_bifrost_resolution::operation::selection::{
+    SelectedResolutionContentMountRequest, SelectedResolutionLanguage,
+};
+trait ContentMountStoreExt {
+    fn validate_publication(
+        &self,
+        conn: &Connection,
+        owner: &WorkspaceSnapshotId,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<StagedSelection>>;
+    fn overlay_authority_columns(&self) -> (i64, Option<&[u8; 32]>);
+    fn matches_published_rust_source(
+        &self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        cancellation: &CancellationToken,
+    ) -> Result<bool>;
 }
-
-impl SelectedResolutionLanguage {
-    #[doc(hidden)]
-    pub fn new(storage_language: impl Into<String>, semantic_language: Language) -> Self {
-        let storage_language = storage_language.into();
-        assert!(
-            !storage_language.is_empty(),
-            "selected resolution storage language must not be empty"
-        );
-        assert_ne!(
-            semantic_language,
-            Language::None,
-            "selected resolution semantic language must be analyzable"
-        );
-        Self {
-            storage_language,
-            semantic_language,
-            expected_producer_epoch: resolution_bundle_epoch(semantic_language),
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn with_epoch(
-        storage_language: impl Into<String>,
-        semantic_language: Language,
-        expected_producer_epoch: &'static str,
-    ) -> Self {
-        let mut language = Self::new(storage_language, semantic_language);
-        language.expected_producer_epoch = expected_producer_epoch;
-        language
-    }
-
-    #[doc(hidden)]
-    pub fn storage_language(&self) -> &str {
-        &self.storage_language
-    }
-
-    #[doc(hidden)]
-    pub const fn semantic_language(&self) -> Language {
-        self.semantic_language
-    }
-}
-
-/// A persisted resolution interior mounted for an exact content OID while a
-/// selected overlay replaces the workspace revision's path. The projection
-/// digest is derived from structured workspace rows at construction time;
-/// callers cannot supply an opaque digest or fragment identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SelectedResolutionContentMountRequest {
-    #[doc(hidden)]
-    pub publication: super::resolution_publication::ResolutionContentWitness,
-    storage_language: String,
-    generation: GenerationId,
-    file: WorkspaceFileRow,
-    projection_digest: [u8; 32],
-    #[doc(hidden)]
-    pub overlay_authority: Option<SelectedResolutionOverlayAuthority>,
-}
-
-impl SelectedResolutionContentMountRequest {
-    #[doc(hidden)]
-    pub fn publication(&self) -> &super::resolution_publication::ResolutionContentWitness {
-        &self.publication
-    }
-
-    fn publication_digest(&self) -> [u8; 32] {
-        let witness = &self.publication;
-        let owner = witness.owner();
-        let mut hash = CanonicalHasher::new(b"bifrost-content-mount-publication:v1");
-        hash.field("workspace", owner.workspace_id.as_str().as_bytes());
-        hash.field("language", owner.lang.as_bytes());
-        hash.field("generation", &owner.generation.get().to_be_bytes());
-        hash.field("revision", &owner.revision.to_be_bytes());
-        hash.field("blob_id", &witness.blob_id().to_be_bytes());
-        hash.field("blob_oid", witness.blob_oid().as_bytes());
-        if witness.key.variant != super::ParseVariant::Empty {
-            hash.field("parse_variant", witness.key.variant.as_bytes());
-        }
-        hash.field("manifest", &witness.manifest_digest());
-        hash.field("producer", witness.producer_epoch().as_bytes());
-        hash.field("logical_rows", &witness.logical_rows().to_be_bytes());
-        hash.field("payload_bytes", &witness.payload_bytes().to_be_bytes());
-        let super::resolution_publication::ResolutionContentInput::Parsed {
-            semantic_language, ..
-        } = witness.input()
-        else {
-            unreachable!("ordinary content constructor accepts only parsed witnesses")
-        };
-        for (index, count) in witness.manifest_counts().values().iter().enumerate() {
-            super::resolution::hash_manifest_count(
-                &mut hash,
-                "count",
-                *semantic_language,
-                index,
-                *count,
-            );
-        }
-        hash.field(
-            "semantic_language",
-            semantic_language.config_label().as_bytes(),
-        );
-        hash.finish()
-    }
-
+impl ContentMountStoreExt for SelectedResolutionContentMountRequest {
     fn validate_publication(
         &self,
         conn: &Connection,
@@ -565,11 +484,11 @@ impl SelectedResolutionContentMountRequest {
         if cancellation.is_cancelled() {
             return Ok(Some(StagedSelection::Cancelled));
         }
-        let witness = &self.publication;
+        let witness = self.publication();
         if witness.owner() != owner {
             return Ok(Some(StagedSelection::Stale(
                 SelectedResolutionStale::WorkspaceRevision {
-                    storage_language: self.storage_language.clone(),
+                    storage_language: self.storage_language().to_owned(),
                 },
             )));
         }
@@ -641,23 +560,23 @@ impl SelectedResolutionContentMountRequest {
                 [witness.blob_id()], |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
             let unavailable = if !blob_exists {
                 Some(SelectedResolutionUnavailable::MissingBlob {
-                    storage_language: self.storage_language.clone(),
-                    persisted_relative_path: self.file.rel_path.clone(),
+                    storage_language: self.storage_language().to_owned(),
+                    persisted_relative_path: self.file().rel_path.clone(),
                 })
             } else if state.is_none() {
                 Some(SelectedResolutionUnavailable::MissingInterior {
-                    storage_language: self.storage_language.clone(),
-                    persisted_relative_path: self.file.rel_path.clone(),
+                    storage_language: self.storage_language().to_owned(),
+                    persisted_relative_path: self.file().rel_path.clone(),
                 })
             } else if state.as_deref() != Some("complete") {
                 Some(SelectedResolutionUnavailable::IncompleteInterior {
-                    storage_language: self.storage_language.clone(),
-                    persisted_relative_path: self.file.rel_path.clone(),
+                    storage_language: self.storage_language().to_owned(),
+                    persisted_relative_path: self.file().rel_path.clone(),
                 })
             } else if !parsed_ready {
                 Some(SelectedResolutionUnavailable::IncompleteParsedBlob {
-                    storage_language: self.storage_language.clone(),
-                    persisted_relative_path: self.file.rel_path.clone(),
+                    storage_language: self.storage_language().to_owned(),
+                    persisted_relative_path: self.file().rel_path.clone(),
                 })
             } else {
                 None
@@ -684,13 +603,12 @@ impl SelectedResolutionContentMountRequest {
         } else {
             Ok(Some(StagedSelection::Unavailable(
                 SelectedResolutionUnavailable::InteriorOwnershipMismatch {
-                    storage_language: self.storage_language.clone(),
-                    persisted_relative_path: self.file.rel_path.clone(),
+                    storage_language: self.storage_language().to_owned(),
+                    persisted_relative_path: self.file().rel_path.clone(),
                 },
             )))
         }
     }
-
     fn overlay_authority_columns(&self) -> (i64, Option<&[u8; 32]>) {
         match &self.overlay_authority {
             None => (0, None),
@@ -702,174 +620,6 @@ impl SelectedResolutionContentMountRequest {
             }) => (2, Some(base_content_digest)),
         }
     }
-
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn new(
-        publication: super::resolution_publication::ResolutionContentWitness,
-        file: WorkspaceFileRow,
-        path_symbols: Vec<PathSymbolRow>,
-        package_files: Vec<WorkspacePackageFileRow>,
-        package_edges: Vec<WorkspacePackageEdgeRow>,
-        anchors: Vec<WorkspaceAnchorRow>,
-    ) -> Self {
-        use super::resolution_publication::ResolutionContentInput;
-        let ResolutionContentInput::Parsed {
-            key,
-            semantic_language,
-        } = publication.input()
-        else {
-            panic!("ordinary content mounts require published parsed content");
-        };
-        assert_eq!(
-            key.oid, file.blob_oid,
-            "parsed publication input has the mounted source OID"
-        );
-        assert_eq!(
-            publication.blob_oid(),
-            file.blob_oid,
-            "published blob owns the mounted source OID"
-        );
-        assert!(
-            publication.producer_epoch() == resolution_bundle_epoch(*semantic_language)
-                || (*semantic_language == Language::CSharp
-                    && publication.producer_epoch()
-                        == super::resolution::csharp_trial_bundle_epoch()),
-            "parsed publication has a current code-owned semantic producer"
-        );
-        let storage_language = publication.owner().lang.clone();
-        let generation = publication.owner().generation;
-        assert!(
-            !storage_language.is_empty(),
-            "a content mount needs a storage language"
-        );
-        assert!(
-            !file.rel_path.is_empty(),
-            "a content mount needs a persisted relative path"
-        );
-        let mut path_symbol_keys = BTreeSet::new();
-        for row in &path_symbols {
-            assert_eq!(
-                row.rel_path, file.rel_path,
-                "content mount path-symbol row belongs to a foreign path"
-            );
-            assert_eq!(
-                row.blob_oid, file.blob_oid,
-                "content mount path-symbol OID does not match the file OID"
-            );
-            assert!(
-                path_symbol_keys.insert((row.exact_fqn.as_str(), row.kind)),
-                "content mount path-symbol natural key repeats"
-            );
-        }
-        let mut package_file_keys = BTreeSet::new();
-        for row in &package_files {
-            assert_eq!(
-                row.rel_path, file.rel_path,
-                "content mount package-file row belongs to a foreign path"
-            );
-            assert!(
-                package_file_keys.insert(row.package_name.as_str()),
-                "content mount package-file natural key repeats"
-            );
-        }
-        let mut edge_keys = BTreeSet::new();
-        for row in &package_edges {
-            assert_eq!(
-                row.rel_path, file.rel_path,
-                "content mount package-edge row belongs to a foreign path"
-            );
-            assert_ne!(
-                row.parent_package_name, row.child_package_name,
-                "content mount package edge cannot be self-referential"
-            );
-            assert!(
-                edge_keys.insert((
-                    row.parent_package_name.as_str(),
-                    row.child_package_name.as_str(),
-                )),
-                "content mount package-edge natural key repeats"
-            );
-        }
-        let mut anchor_keys = BTreeSet::new();
-        for row in &anchors {
-            assert_eq!(
-                row.rel_path, file.rel_path,
-                "content mount anchor row belongs to a foreign path"
-            );
-            assert!(
-                anchor_keys.insert(row.anchor),
-                "content mount anchor natural key repeats"
-            );
-        }
-        let projection_digest = selected_workspace_file_projection_digest(
-            &file,
-            &path_symbols,
-            &package_files,
-            &package_edges,
-            &anchors,
-        );
-        Self {
-            publication,
-            storage_language,
-            generation,
-            file,
-            projection_digest,
-            overlay_authority: None,
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn with_live_overlay_content_digest(self, content_digest: [u8; 32]) -> Self {
-        self.with_overlay_authority(SelectedResolutionOverlayAuthority::LiveOverlay {
-            content_digest,
-        })
-    }
-
-    #[doc(hidden)]
-    pub fn with_counterfactual_base_content_digest(self, base_content_digest: [u8; 32]) -> Self {
-        self.with_overlay_authority(SelectedResolutionOverlayAuthority::Counterfactual {
-            base_content_digest,
-        })
-    }
-
-    fn with_overlay_authority(mut self, authority: SelectedResolutionOverlayAuthority) -> Self {
-        assert!(
-            self.overlay_authority.replace(authority).is_none(),
-            "a content mount cannot have two overlay authorities"
-        );
-        self
-    }
-
-    pub(crate) fn storage_language(&self) -> &str {
-        &self.storage_language
-    }
-
-    pub(crate) const fn generation(&self) -> GenerationId {
-        self.generation
-    }
-
-    #[doc(hidden)]
-    pub fn persisted_relative_path(&self) -> &str {
-        &self.file.rel_path
-    }
-
-    #[doc(hidden)]
-    pub const fn blob_oid(&self) -> Oid {
-        self.file.blob_oid
-    }
-
-    pub(crate) const fn projection_digest(&self) -> [u8; 32] {
-        self.projection_digest
-    }
-
-    #[doc(hidden)]
-    pub fn overlay_authority(&self) -> Option<&SelectedResolutionOverlayAuthority> {
-        self.overlay_authority.as_ref()
-    }
-
-    /// Use the persisted mount when a validated Rust editor buffer supplies
-    /// the same source that the selected revision already publishes.
     fn matches_published_rust_source(
         &self,
         conn: &Connection,
@@ -880,8 +630,8 @@ impl SelectedResolutionContentMountRequest {
         if !matches!(
             self.overlay_authority(),
             Some(SelectedResolutionOverlayAuthority::LiveOverlay { .. })
-        ) || self.publication.owner() != snapshot
-            || !matches!(&self.publication.input, ResolutionContentInput::Parsed { key, semantic_language: Language::Rust } if key.variant.as_bytes().is_empty())
+        ) || self.publication().owner() != snapshot
+            || !matches!(&self.publication().input, ResolutionContentInput::Parsed { key, semantic_language: Language::Rust } if key.variant.as_bytes().is_empty())
         {
             return Ok(false);
         }
@@ -911,7 +661,6 @@ impl SelectedResolutionContentMountRequest {
                 .is_none())
     }
 }
-
 // Native resolution observes more than the materialized Rust unit selection:
 // fragments, mounts and lazy publications still require a database-wide witness.
 // Do not substitute the narrower workspace-selection epoch here (#13416).
@@ -991,75 +740,6 @@ impl SelectedResolutionOverlayMaskState {
 
     pub(crate) const fn expected_transient_replacement_count(&self) -> u32 {
         self.expected_transient_replacement_count
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SelectedResolutionLanguageState {
-    storage_language: String,
-    semantic_language: Language,
-    workspace_id: String,
-    #[doc(hidden)]
-    pub generation: i64,
-    #[doc(hidden)]
-    pub revision: i64,
-    #[doc(hidden)]
-    pub expected_base_mount_count: usize,
-    #[doc(hidden)]
-    pub masked_base_mount_count: usize,
-    #[doc(hidden)]
-    pub expected_unmasked_mount_count: usize,
-}
-
-impl SelectedResolutionLanguageState {
-    pub(crate) fn storage_language(&self) -> &str {
-        &self.storage_language
-    }
-
-    #[doc(hidden)]
-    pub const fn semantic_language(&self) -> Language {
-        self.semantic_language
-    }
-
-    /// The exact workspace snapshot this language is selected at.
-    #[doc(hidden)]
-    pub fn snapshot_id(&self) -> super::WorkspaceSnapshotId {
-        super::WorkspaceSnapshotId {
-            workspace_id: super::WorkspaceId(self.workspace_id.clone()),
-            lang: self.storage_language.clone(),
-            generation: super::GenerationId::from_persisted(self.generation),
-            revision: self.revision,
-        }
-    }
-
-    pub(crate) fn workspace_id(&self) -> &str {
-        &self.workspace_id
-    }
-
-    #[doc(hidden)]
-    pub const fn generation(&self) -> i64 {
-        self.generation
-    }
-
-    #[doc(hidden)]
-    pub const fn revision(&self) -> i64 {
-        self.revision
-    }
-
-    #[doc(hidden)]
-    pub const fn expected_base_mount_count(&self) -> usize {
-        self.expected_base_mount_count
-    }
-
-    #[doc(hidden)]
-    pub const fn masked_base_mount_count(&self) -> usize {
-        self.masked_base_mount_count
-    }
-
-    #[doc(hidden)]
-    pub const fn expected_unmasked_mount_count(&self) -> usize {
-        self.expected_unmasked_mount_count
     }
 }
 
@@ -1367,7 +1047,8 @@ impl SelectedResolutionMountRecord {
 }
 
 pub use brokk_bifrost_store_api::selection::{
-    MissingDefinitionReason, SelectedResolutionFallbackReason, SelectedResolutionOverlayAuthority,
+    MissingDefinitionReason, SelectedContentComparison, SelectedResolutionFallbackReason,
+    SelectedResolutionLanguageState, SelectedResolutionOverlayAuthority,
     SelectedResolutionOverlayIntent, SelectedResolutionOverlayMask,
     SelectedResolutionRevalidationOutcome, SelectedResolutionStale, SelectedResolutionUnavailable,
 };
@@ -1436,31 +1117,17 @@ fn next_stage_request_identity() -> u64 {
     .expect("selected stage request identity space exhausted")
 }
 
-/// Source-content evidence for one overlay or stage host, kept in replay recipes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SelectedContentComparison {
-    pub path: Option<String>,
-    pub main_oid: Option<String>,
-    pub selected_oid: Option<String>,
-    pub removed: bool,
-}
-
-impl SelectedContentComparison {
-    fn recorded_sql_input(&self) -> (Option<&str>, Option<&str>, bool) {
-        (
-            self.path.as_deref(),
-            self.selected_oid.as_deref().filter(|_| self.unchanged()),
-            self.removed,
-        )
-    }
-
-    pub fn unchanged(&self) -> bool {
-        !self.removed
-            && self.path.is_some()
-            && self.main_oid.as_ref().is_some_and(|oid| {
-                self.selected_oid.as_ref() == Some(oid) && Oid::from_str(oid).is_ok()
-            })
-    }
+fn recorded_sql_input(
+    comparison: &SelectedContentComparison,
+) -> (Option<&str>, Option<&str>, bool) {
+    (
+        comparison.path.as_deref(),
+        comparison
+            .selected_oid
+            .as_deref()
+            .filter(|_| comparison.unchanged()),
+        comparison.removed,
+    )
 }
 
 const REPLAY_ADMISSION_MEMO_ENTRY_CAP: usize = 256;
@@ -1470,16 +1137,14 @@ type ReplayAdmissionInput = (Option<String>, Option<String>, bool);
 type ReplayAdmissionKey = Vec<ReplayAdmissionInput>;
 
 // The read snapshot pins Main. The other orthogonal primitive epochs fence
-// TEMP DDL, savepoint rollbacks, accounted transactions, stage pauses,
-// captured overlay inputs, and row mutations (including mutations that leave
-// stage_content_epoch unchanged).
+// TEMP DDL, savepoint rollbacks, accounted transactions, stage pauses, and row
+// mutations (including mutations that leave stage_content_epoch unchanged).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ReplayAdmissionFence {
     temp_ddl_epoch: u64,
     temp_rollback_epoch: u64,
     temp_tx_commits: u64,
     stage_pause_epoch: u64,
-    overlay_input_epoch: u64,
     binding_transaction_epoch: u64,
     read_snapshot_epoch: u64,
     staged_read_epoch: (u64, u64),
@@ -1571,13 +1236,34 @@ struct DeclaredRustRouteRecipe {
     configuration_content: Vec<SelectedContentComparison>,
 }
 
+struct RustConfigReadsEntry {
+    operation: OperationLocalMemoEpoch,
+    snapshot_epochs: (u64, u64),
+    set: i64,
+    region: BudgetRegion<i64, SharedAllocation<Accounted<Vec<RustCargoConfigRead>>>>,
+    reads: Weak<Accounted<Vec<RustCargoConfigRead>>>,
+}
+
 #[doc(hidden)]
 pub struct SelectedResolutionMountInventory<'store> {
     store_identity: usize,
+    pub(super) textual_hazards: OnceCell<
+        BudgetRegion<
+            i64,
+            SharedAllocation<Accounted<super::resolution_operation::TextualHazardIndex>>,
+        >,
+    >,
+    rust_reason_coordinates:
+        RefCell<super::resolution_operation::rust_reason_identity::BlobCoordinates>,
     #[doc(hidden)]
     conn: ReaderGuard<'store>,
     pub(in crate::analyzer::store) retained_macro_frontier:
         RefCell<Option<Box<super::resolution_operation::RetainedMacroFrontier>>>,
+    /// Per-selection cache of body-only macro publication surface equality for
+    /// transient `(base_blob_id, new_blob_id)` pairs. Keyed by immutable blob
+    /// IDs within this open snapshot so repeated macro invocations in one
+    /// overlaid file do not rehydrate either blob.
+    pub(in crate::analyzer::store) macro_surface_equality: RefCell<HashMap<(i64, i64), bool>>,
     pub(in crate::analyzer::store) macro_reader_checkin: Cell<MacroReaderCheckin>,
     #[doc(hidden)]
     pub retained: Option<RetainedResolutionSelection>,
@@ -1595,14 +1281,18 @@ pub struct SelectedResolutionMountInventory<'store> {
     stage_request_identity: u64,
     /// Valid only while the same derivation-read transaction remains bound.
     derivation_binding: RefCell<Option<super::reader_binding::ReaderBinding>>,
+    /// Language-owned configuration preparation, valid only in one continuous
+    /// derivation-read fence. The owner accounts its request-local backing.
+    rust_configuration_preparation:
+        RefCell<Option<(super::reader_binding::ReaderBinding, Box<dyn std::any::Any>)>>,
     rust_membership_memo: RefCell<Option<RustMembershipMemo>>,
+    rust_config_reads: RefCell<Option<RustConfigReadsEntry>>,
     /// The opening request's cancellation. Reader binding revalidates the
     /// selection after unrelated Main commits, and that reread must stop
     /// when the request does.
     cancellation: CancellationToken,
     /// Construction proof is request-local and never participates in retained entry identity.
     declared_rust_route_recipe: RefCell<Option<DeclaredRustRouteRecipe>>,
-    project_overlay_oids: RefCell<Vec<(String, Option<String>)>>,
     replay_admission_memo: RefCell<ReplayAdmissionMemo>,
     #[cfg(test)]
     replay_admission_stats: RefCell<ReplayAdmissionMemoStats>,
@@ -1638,8 +1328,6 @@ pub struct SelectedResolutionMountInventory<'store> {
     /// Monotonic count of TEMP savepoint rollbacks (explicit rollback, error,
     /// failed commit, or unwind in `SavepointRollback::drop`).
     temp_rollback_epoch: Cell<u64>,
-    /// Monotonic count of `capture_project_overlay_oids` updates.
-    overlay_input_epoch: Cell<u64>,
     /// Which mounts the request may currently bind into, as a value.
     ///
     /// Written by the scope relation's two writers and read by
@@ -1680,7 +1368,7 @@ pub struct SelectedResolutionMountInventory<'store> {
     pub(super) forward_candidate_rows: RefCell<
         super::selected_read_memo::ExactReadMemo<
             super::resolution_lexical::ForwardCandidateReadKey,
-            Vec<Vec<super::resolution_lexical::OfferedCandidateRow>>,
+            std::rc::Rc<Vec<Vec<super::resolution_lexical::OfferedCandidateRow>>>,
         >,
     >,
     /// Exact closed-reason pages at one stage read epoch. Every stage writer
@@ -1695,6 +1383,7 @@ pub struct SelectedResolutionMountInventory<'store> {
         >,
     >,
     pub(super) python_receiver_rows: RefCell<PythonReceiverRows>,
+    pub(super) python_module_sites: RefCell<PythonModuleSites>,
     pub(super) python_unit_metadata:
         RefCell<super::selected_read_memo::RequestReadCache<i64, (Vec<u8>, String)>>,
     /// Complete header-read answers demanded by this query, never retained
@@ -1763,6 +1452,11 @@ pub struct SelectedResolutionMountInventory<'store> {
     /// (`begin/end/pause/resume_stage_read`, scope/gap-candidate writes, and
     /// pure-DML capability transactions).
     non_ddl_boundary_depth: Cell<u32>,
+    /// Lazily attached per-connection authorizer observer auditing
+    /// context-publication actions and non-DDL capability savepoints without
+    /// installing any authorizer on connections that never publish or stage
+    /// guarded savepoints (#15495).
+    authorizer: OnceCell<Arc<super::connection_authorizer::InventoryAuthorizerObserver>>,
     /// Whether this request has ensured the optional generic-formals stage
     /// family exists on its connection.
     generic_formals_schema_ready: Cell<bool>,
@@ -1801,6 +1495,266 @@ pub fn take_selection_open_counts_for_test() -> (usize, usize) {
 #[doc(hidden)]
 pub fn set_force_macro_reader_close_for_test(force: bool) {
     FORCE_MACRO_READER_CLOSE_FOR_TEST.with(|value| value.set(force));
+}
+
+/// The SQL form of `RustMacroUseForm::of_inner_attributes` (#15837), the one
+/// definition of whether a module file's root makes it a `macro_use` module.
+/// `{blob}` is a SQL expression for the file's `blobs.id`. The result is the
+/// `RustMacroUseForm` code: 2 for `#![macro_use]`, 1 for a `cfg_attr` whose
+/// top-level arguments carry `macro_use` or a nested `cfg_attr`, else 0.
+pub(super) const RUST_ROOT_MACRO_USE_FORM_SQL: &str = "COALESCE((SELECT MAX(CASE WHEN root_attribute.name = 'macro_use' THEN 2 WHEN root_attribute.name = 'cfg_attr' AND EXISTS (SELECT 1 FROM json_each(root_attribute.arguments) AS argument WHERE argument.value IN ('macro_use', 'cfg_attr')) THEN 1 ELSE 0 END) FROM source_rust_inner_attributes AS root_attribute WHERE root_attribute.blob_id = {blob}), 0)";
+
+/// `RUST_ROOT_MACRO_USE_FORM_SQL` for the blob-id expression `blob`.
+pub(super) fn root_macro_use_form_sql(blob: &str) -> String {
+    RUST_ROOT_MACRO_USE_FORM_SQL.replace("{blob}", blob)
+}
+
+/// Expand every `@root_macro_use_form(<blob expression>)` marker of a SQL
+/// template with `root_macro_use_form_sql`. The expression has no parentheses.
+pub(super) fn expand_root_macro_use_form(template: &str) -> String {
+    const MARKER: &str = "@root_macro_use_form(";
+    let mut expanded = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find(MARKER) {
+        expanded.push_str(&rest[..start]);
+        let after = &rest[start + MARKER.len()..];
+        let end = after
+            .find(')')
+            .expect("a root_macro_use_form marker is closed");
+        expanded.push_str(&root_macro_use_form_sql(&after[..end]));
+        rest = &after[end + 1..];
+    }
+    expanded.push_str(rest);
+    expanded
+}
+
+#[cfg(test)]
+mod root_macro_use_form_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::rust_facts::{
+        RustInnerAttributeSourceFact, RustMacroUseForm,
+    };
+
+    /// The Rust classifier and its SQL form are the two readings of one
+    /// predicate; they must agree on every shape of root inner attribute.
+    #[test]
+    fn sql_form_agrees_with_the_rust_classifier() {
+        let attribute = |name: &str, arguments: &[&str]| RustInnerAttributeSourceFact {
+            name: name.to_string(),
+            arguments: arguments.iter().map(ToString::to_string).collect(),
+        };
+        let cases = [
+            vec![],
+            vec![attribute("macro_use", &[])],
+            vec![attribute("no_std", &[])],
+            vec![attribute("cfg_attr", &["docsrs", "feature", "\"x\""])],
+            vec![attribute("cfg_attr", &["unix", "macro_use"])],
+            vec![attribute("cfg_attr", &["a", "cfg_attr"])],
+            vec![
+                attribute("cfg_attr", &["a", "macro_use"]),
+                attribute("macro_use", &[]),
+            ],
+            vec![
+                attribute("no_std", &[]),
+                attribute("cfg_attr", &["a", "macro_use"]),
+            ],
+        ];
+        let conn = rusqlite::Connection::open_in_memory().expect("memory database");
+        conn.execute_batch(
+            "CREATE TABLE source_rust_inner_attributes(blob_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, PRIMARY KEY(blob_id, ordinal))",
+        )
+        .expect("schema");
+        for (blob, attributes) in cases.iter().enumerate() {
+            for (ordinal, attribute) in attributes.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO source_rust_inner_attributes VALUES(?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        blob as i64,
+                        ordinal as i64,
+                        attribute.name,
+                        serde_json::to_string(&attribute.arguments).expect("arguments")
+                    ],
+                )
+                .expect("insert");
+            }
+        }
+        let sql = format!("SELECT {}", root_macro_use_form_sql("?1"));
+        for (blob, attributes) in cases.iter().enumerate() {
+            let code: i64 = conn
+                .query_row(&sql, [blob as i64], |row| row.get(0))
+                .expect("form");
+            assert_eq!(
+                RustMacroUseForm::from_code(code),
+                Some(RustMacroUseForm::of_inner_attributes(attributes)),
+                "{attributes:?}"
+            );
+        }
+    }
+}
+
+pub(super) const PYTHON_UNKNOWN_NAME_READS_SQL: &str = "SELECT mounts.persisted_relative_path,site.start_byte,site.end_byte,op.name_kind,
+                (SELECT json_group_array(spelling) FROM python_member_operation_names names WHERE names.operation=op.id)
+         FROM temp.selected_resolution_mounts mounts
+         JOIN resolution_unit_summary_members member ON member.summary_id=?1
+          AND member.rel_path=mounts.persisted_relative_path
+         JOIN temp.selected_unit_member_paths selected_member
+          ON selected_member.summary_id=member.summary_id
+         AND selected_member.member_ordinal=member.member_ordinal
+         AND selected_member.mount_blob_id=mounts.blob_id
+         JOIN python_member_operations op ON op.blob_id=mounts.blob_id AND op.effect=0 AND op.name_kind<>0
+         JOIN python_member_sites site ON site.blob_id=op.blob_id AND site.site=op.site
+         WHERE mounts.storage_language='python'
+         ORDER BY mounts.persisted_relative_path,op.site";
+pub(super) fn rust_fact_blob_published_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        let admitted = super::rust_fact_format_admission_sql("keys.blob_id", "?2", "?3");
+        format!("SELECT EXISTS(SELECT 1 FROM rust_published_fact_blobs keys WHERE keys.blob_oid=?1 AND keys.lang='rust' AND keys.parse_variant=x'' AND keys.generation=COALESCE((SELECT generation FROM analysis_epochs WHERE lang=keys.lang),0) AND {admitted})")
+    })
+}
+pub(super) fn rust_inner_attributes_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        let admitted = super::rust_fact_format_admission_sql("keys.blob_id", "?2", "?3");
+        format!("SELECT attributes.name, attributes.arguments FROM rust_published_fact_blobs keys LEFT JOIN source_rust_inner_attributes attributes ON attributes.blob_id=keys.blob_id WHERE keys.blob_oid=?1 AND keys.lang='rust' AND keys.parse_variant=x'' AND keys.generation=COALESCE((SELECT generation FROM analysis_epochs WHERE lang=keys.lang),0) AND {admitted} ORDER BY attributes.ordinal")
+    })
+}
+pub(super) const SELECTED_RUST_UNIT_CLOSURE_SQL: &str =
+    "SELECT unit_key FROM temp.selected_rust_unit_closure WHERE root_unit_key=?1 ORDER BY unit_key";
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#12820: relocated existing unmigrated reads; preserve read attribution in this interface-only slice"
+)]
+impl SelectedResolutionMountInventory<'_> {
+    pub fn python_unknown_name_reads(
+        &self,
+        summary_id: i64,
+    ) -> super::Result<Vec<brokk_bifrost_store_api::python_unit_summaries::PythonUnknownNameRead>>
+    {
+        let mut query = self
+            .connection()
+            .prepare_cached(PYTHON_UNKNOWN_NAME_READS_SQL)?;
+        let rows = query
+            .query_map([summary_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, usize>(1)?,
+                    row.get::<_, usize>(2)?,
+                    row.get::<_, u8>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(
+                |(persisted_relative_path, start_byte, end_byte, name_kind, names)| {
+                    Ok(
+                        brokk_bifrost_store_api::python_unit_summaries::PythonUnknownNameRead {
+                            persisted_relative_path,
+                            start_byte,
+                            end_byte,
+                            name_kind,
+                            names: serde_json::from_str(&names).map_err(|error| {
+                                super::StoreError::corrupt(format!(
+                                    "invalid dynamic member names: {error}"
+                                ))
+                            })?,
+                        },
+                    )
+                },
+            )
+            .collect()
+    }
+    pub fn rust_fact_blob_published(&self, oid: Oid) -> super::Result<bool> {
+        let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+            Language::Rust,
+        );
+        Ok(self
+            .connection()
+            .prepare_cached(rust_fact_blob_published_sql())?
+            .query_row(
+                params![
+                    oid.to_string(),
+                    identity.facts_version,
+                    identity.witness.as_ref().map(|w| w.as_slice())
+                ],
+                |row| row.get(0),
+            )?)
+    }
+    /// The root occurrence's syntax bit comes from tree-sitter's whole file.
+    /// Missing publication or missing syntax evidence is unavailable, not clean.
+    pub fn rust_root_has_parse_error(&self, oid: Oid) -> super::Result<Option<bool>> {
+        static SQL: OnceLock<String> = OnceLock::new();
+        let sql = SQL.get_or_init(|| {
+            let admitted = super::rust_fact_format_admission_sql("published.blob_id", "?2", "?3");
+            format!("SELECT syntax.has_error FROM blobs AS blob JOIN source_rust_module_manifests AS root ON root.blob_id=blob.id JOIN source_rust_item_syntax AS syntax ON syntax.blob_id=root.blob_id AND syntax.occurrence_id=root.root_occurrence_id WHERE blob.blob_oid=?1 AND blob.lang='rust' AND blob.parse_variant=x'' AND EXISTS(SELECT 1 FROM rust_published_fact_blobs published WHERE published.blob_id=blob.id AND published.generation=COALESCE((SELECT generation FROM analysis_epochs WHERE lang=published.lang),0) AND {admitted})")
+        });
+        let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+            Language::Rust,
+        );
+        self.connection()
+            .query_row(
+                sql,
+                params![
+                    oid.to_string(),
+                    identity.facts_version,
+                    identity.witness.as_ref().map(|w| w.as_slice())
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(super::StoreError::from)
+    }
+    pub fn rust_inner_attributes(&self, oid: Oid) -> super::Result<Vec<(String, String)>> {
+        let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+            Language::Rust,
+        );
+        let mut statement = self
+            .connection()
+            .prepare_cached(rust_inner_attributes_sql())?;
+        let mut rows = statement.query(params![
+            oid.to_string(),
+            identity.facts_version,
+            identity.witness.as_ref().map(|w| w.as_slice())
+        ])?;
+        let Some(row) = rows.next()? else {
+            return Err(super::StoreError::missing_required_source_facts(format!(
+                "Rust inner attributes publication unavailable for {oid}"
+            )));
+        };
+        let mut attributes = Vec::new();
+        if let Some(name) = row.get::<_, Option<String>>(0)? {
+            attributes.push((name, row.get(1)?));
+        }
+        while let Some(row) = rows.next()? {
+            attributes.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(attributes)
+    }
+    pub fn read_rust_usage_facts(
+        &self,
+        key: &brokk_bifrost_core::gitblob::BlobKey,
+    ) -> super::Result<brokk_bifrost_core::analyzer::rust_facts::RustUsageFacts> {
+        let _snapshot = self.source_fact_read_lease()?;
+        super::read_rust_usage_facts(self.connection(), key)
+    }
+    pub fn selected_rust_unit_closure(
+        &self,
+        root_unit_key: &[u8; 32],
+    ) -> super::Result<Vec<[u8; 32]>> {
+        let rows = self
+            .connection()
+            .prepare_cached(SELECTED_RUST_UNIT_CLOSURE_SQL)?
+            .query_map([root_unit_key.as_slice()], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|row| {
+                row.try_into()
+                    .map_err(|_| super::StoreError::corrupt("invalid selected unit digest width"))
+            })
+            .collect()
+    }
 }
 
 impl SelectedResolutionMountInventory<'_> {
@@ -1856,6 +1810,15 @@ pub struct SelectedResolutionReadStamp {
     /// (reuse, revalidation, binding) fails once it is set.
     #[doc(hidden)]
     pub rolled_back: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct OperationLocalMemoEpoch {
+    pub(super) stage_request_identity: u64,
+    pub(super) temp_ddl_epoch: u64,
+    pub(super) temp_rollback_epoch: u64,
+    pub(super) stage_retraction_epoch: u64,
+    pub(super) stage_pause_epoch: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1924,8 +1887,8 @@ impl RetainedResolutionSelectionKey {
         for language in &self.languages {
             rows.push(json!([
                 2,
-                language.storage_language,
-                language.semantic_language.config_label(),
+                language.storage_language(),
+                language.semantic_language().config_label(),
                 null,
                 null,
                 null,
@@ -1951,11 +1914,11 @@ impl RetainedResolutionSelectionKey {
             let (kind, digest) = mount.overlay_authority_columns();
             rows.push(json!([
                 4,
-                mount.storage_language,
-                mount.generation.get(),
-                mount.file.rel_path,
-                mount.file.blob_oid.to_string(),
-                lower_hex_string(&mount.projection_digest),
+                mount.storage_language(),
+                mount.generation().get(),
+                mount.file().rel_path,
+                mount.file().blob_oid.to_string(),
+                lower_hex_string(&mount.projection_digest()),
                 kind,
                 digest.map(lower_hex_string),
                 lower_hex_string(&mount.publication_digest())
@@ -2166,15 +2129,33 @@ struct SchemaLoan {
     stage: (u64, u64),
 }
 
+pub(super) const RUST_CLOSURE_SCOPE_MOUNTS: &str =
+    "INSERT INTO temp.selected_resolution_scope_mounts(mount_ordinal)
+ SELECT * FROM (
+SELECT DISTINCT mount.mount_ordinal
+ FROM selected_rust_unit_closure AS closure
+ CROSS JOIN selected_rust_unit_members AS member ON member.summary_id=closure.summary_id
+ CROSS JOIN temp.selected_resolution_mounts AS mount
+  ON mount.storage_language='rust' AND mount.persisted_relative_path=member.rel_path
+ WHERE closure.root_unit_key IN (SELECT unhex(value) FROM json_each(?1))
+) WHERE true ON CONFLICT DO NOTHING";
+
+const RUST_UNPLACEABLE_SCOPE_MOUNTS: &str =
+    "INSERT INTO temp.selected_resolution_scope_mounts(mount_ordinal)
+ SELECT * FROM (
+SELECT mount_ordinal FROM temp.selected_resolution_mounts
+ WHERE storage_language <> 'rust' OR file_version_id IS NULL
+) WHERE true ON CONFLICT DO NOTHING";
+
 /// Content-compared TEMP schema proof valid across pure-read transaction
 /// boundaries and scope/gap-candidate/context-publication DML writes,
 /// invalidated by every TEMP DDL, savepoint rollback, non-context accounted
-/// transaction, overlay capture, arbitrary temp write, or error/unwind fence.
+/// transaction, arbitrary temp write, or error/unwind fence.
 /// Key for scope-independent selected reads and derivation receipts.
 pub(crate) type SelectionStableReadEpoch = (
     u64,
     u64,
-    (u64, u64, u64, u64),
+    (u64, u64, u64),
     [u8; 32],
     super::schema_lease::SchemaLease,
     SelectedResolutionReadStamp,
@@ -2227,7 +2208,6 @@ pub(crate) struct SelectionMutationPrimitives {
     pub(crate) stage_direct_write_epoch: u64,
     pub(crate) stage_scope_writes: u64,
     pub(crate) stage_gap_candidate_writes: u64,
-    pub(crate) overlay_input_epoch: u64,
     pub(crate) binding_transaction_epoch: u64,
 }
 
@@ -2311,6 +2291,22 @@ pub struct DerivationReadLease<'a, 'store> {
     inventory: &'a SelectedResolutionMountInventory<'store>,
 }
 
+pub(super) struct SourceFactReadLease<'a, 'store> {
+    inventory: &'a SelectedResolutionMountInventory<'store>,
+    _stage: Option<DerivationReadLease<'a, 'store>>,
+    restore_pause: bool,
+}
+
+impl Drop for SourceFactReadLease<'_, '_> {
+    fn drop(&mut self) {
+        if self.restore_pause
+            && let Err(error) = self.inventory.pause_stage_read()
+        {
+            eprintln!("analyzer store could not restore the paused source read: {error}");
+        }
+    }
+}
+
 impl Drop for DerivationReadLease<'_, '_> {
     #[expect(
         clippy::disallowed_methods,
@@ -2376,7 +2372,7 @@ impl SelectedResolutionMountInventory<'_> {
         snapshot: &WorkspaceSnapshotId,
     ) -> Result<RustSelectedUnitsPublication> {
         self.read_rust_membership(snapshot, |conn, memo| match memo {
-            Some(memo) => memo.publication(conn, snapshot),
+            Some(memo) => memo.publication_in_pinned_read(conn, snapshot),
             None => rust_selected_units_known(conn, snapshot),
         })
     }
@@ -2387,7 +2383,7 @@ impl SelectedResolutionMountInventory<'_> {
         path: &str,
     ) -> Result<RustSelectedUnitsPublication> {
         self.read_rust_membership(snapshot, |conn, memo| match memo {
-            Some(memo) => memo.publication_for_path(conn, snapshot, path),
+            Some(memo) => memo.publication_for_path_in_pinned_read(conn, snapshot, path),
             None => rust_selected_units_known_for_path(conn, snapshot, path),
         })
     }
@@ -2406,13 +2402,14 @@ impl SelectedResolutionMountInventory<'_> {
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    fn read_rust_membership<T>(
+    pub(super) fn read_rust_membership<T>(
         &self,
         snapshot: &WorkspaceSnapshotId,
         read: impl FnOnce(&Connection, Option<&mut RustMembershipAnswers>) -> Result<T>,
     ) -> Result<T> {
         self.observe_lost_read_snapshot();
         let conn = self.connection();
+
         // The derivation kinds cover these reads with RecomputeOnCurrency.
         // Direct callers still owe any raw SQL events to their active capture.
         if brokk_bifrost_core::attribution::captures_unattributed_statements() {
@@ -2439,7 +2436,6 @@ impl SelectedResolutionMountInventory<'_> {
             temp_rollback_epoch: self.temp_rollback_epoch.get(),
             temp_tx_commits: self.temp_tx_commits.get(),
             stage_pause_epoch: self.stage_pause_epoch.get(),
-            overlay_input_epoch: self.overlay_input_epoch.get(),
             binding_transaction_epoch: self.binding_transaction_epoch.get(),
             read_snapshot_epoch: self.read_snapshot_epoch.get(),
             staged_read_epoch: self.staged_read_epoch(),
@@ -2459,6 +2455,9 @@ impl SelectedResolutionMountInventory<'_> {
                 answers: RustMembershipAnswers::default(),
             });
         }
+        debug_assert!(slot.as_ref().is_some_and(|memo| memo.fence == fence
+            && memo.snapshot == *snapshot
+            && memo.selected_rows_generation == selected_rows_generation));
         let result = read(conn, slot.as_mut().map(|memo| &mut memo.answers));
         drop(slot);
         self.observe_lost_read_snapshot();
@@ -2511,6 +2510,36 @@ impl SelectedResolutionMountInventory<'_> {
         Ok(Some(DerivationReadLease { inventory: self }))
     }
 
+    /// Borrow the current transaction, or use the inventory's fenced stage
+    /// boundary while a source admission and its child reads are in progress.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: transaction-state check for a fenced source read"
+    )]
+    pub(super) fn source_fact_read_lease(&self) -> Result<SourceFactReadLease<'_, '_>> {
+        let mut restore_pause = false;
+        let stage = if self.connection().is_autocommit() {
+            if self.stage_read.get() && self.stage_paused.get() {
+                self.resume_stage_read()?;
+                restore_pause = true;
+                None
+            } else if self.stage_read.get() {
+                return Err(StoreError::new(
+                    "selected source read lost its stage transaction",
+                ));
+            } else {
+                self.derivation_read()?
+            }
+        } else {
+            None
+        };
+        Ok(SourceFactReadLease {
+            inventory: self,
+            _stage: stage,
+            restore_pause,
+        })
+    }
+
     pub(super) fn stage_read_active(&self) -> bool {
         self.stage_read.get()
     }
@@ -2532,7 +2561,8 @@ impl SelectedResolutionMountInventory<'_> {
         self.observe_lost_read_snapshot();
         self.stage_read.get()
             && !self.connection().is_autocommit()
-            && binding.matches_read_state(
+            && super::reader_binding::minter().matches_read_state(
+                binding,
                 self.stage_request_identity,
                 self.binding_transaction_epoch.get(),
                 self.read_snapshot_epoch.get(),
@@ -2552,7 +2582,7 @@ impl SelectedResolutionMountInventory<'_> {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn schema_still_bound(&self, binding: &super::reader_binding::ReaderBinding) -> bool {
-        let Some(lease) = binding.schema_lease() else {
+        let Some(lease) = super::reader_binding::minter().schema_lease(binding) else {
             return false;
         };
         if let Some(loan) = self.schema_loan.get()
@@ -2561,7 +2591,11 @@ impl SelectedResolutionMountInventory<'_> {
         {
             return true;
         }
-        if !binding.matches_schema(self.connection(), self.conn.cache_budget) {
+        if !super::reader_binding::binding_matches_schema(
+            binding,
+            self.connection(),
+            self.conn.cache_budget,
+        ) {
             return false;
         }
         if !self.in_schema_or_boundary_fence() {
@@ -2622,9 +2656,21 @@ impl SelectedResolutionMountInventory<'_> {
             stage_direct_write_epoch: self.stage_direct_write_epoch.get(),
             stage_scope_writes: self.stage_scope_writes.get(),
             stage_gap_candidate_writes: self.stage_gap_candidate_writes.get(),
-            overlay_input_epoch: self.overlay_input_epoch.get(),
             binding_transaction_epoch: self.binding_transaction_epoch.get(),
         }
+    }
+
+    /// One selected mount set on this reader. A normalization performed
+    /// inside an arbitrary mutation fence must start fresh on every access.
+    /// Normalization holds the mutable borrow through its JSON walk and SQL
+    /// row decoding; neither path re-enters this accessor or a mutation fence.
+    pub(super) fn rust_reason_coordinates(
+        &self,
+    ) -> &RefCell<super::resolution_operation::rust_reason_identity::BlobCoordinates> {
+        if self.temp_ddl_depth.get() != 0 {
+            *self.rust_reason_coordinates.borrow_mut() = Default::default();
+        }
+        &self.rust_reason_coordinates
     }
 
     /// Fence a schema mutation. Hold the result across the whole mutation,
@@ -2644,6 +2690,10 @@ impl SelectedResolutionMountInventory<'_> {
     fn begin_schema_mutation_inner(&self, may_mutate_schema: bool) -> SchemaMutation<'_, '_> {
         self.schema_loan.set(None);
         if may_mutate_schema {
+            *self.rust_reason_coordinates.borrow_mut() = Default::default();
+            if let Some(observer) = self.authorizer.get() {
+                observer.enter_accounted_ddl();
+            }
             self.temp_ddl_depth.set(self.temp_ddl_depth.get() + 1);
             self.advance_temp_ddl_epoch();
         } else {
@@ -2657,9 +2707,15 @@ impl SelectedResolutionMountInventory<'_> {
     }
 
     fn end_schema_mutation(&self, may_mutate_schema: bool) {
+        if may_mutate_schema {
+            *self.rust_reason_coordinates.borrow_mut() = Default::default();
+        }
         self.schema_loan.set(None);
         if may_mutate_schema {
             self.temp_ddl_depth.set(self.temp_ddl_depth.get() - 1);
+            if let Some(observer) = self.authorizer.get() {
+                observer.exit_accounted_ddl();
+            }
             self.advance_temp_ddl_epoch();
         } else {
             self.non_ddl_boundary_depth
@@ -2702,15 +2758,6 @@ impl SelectedResolutionMountInventory<'_> {
         );
     }
 
-    fn advance_overlay_input_epoch(&self) {
-        self.overlay_input_epoch.set(
-            self.overlay_input_epoch
-                .get()
-                .checked_add(1)
-                .expect("overlay input epoch exhausted"),
-        );
-    }
-
     pub(super) fn note_stage_retraction(&self) {
         self.stage_retraction_epoch.set(
             self.stage_retraction_epoch
@@ -2732,35 +2779,6 @@ impl SelectedResolutionMountInventory<'_> {
     ) -> Result<T> {
         let _mutation = self.begin_schema_mutation();
         write(self.connection())
-    }
-
-    /// Overlay buffers need not have parsed mounts yet (configuration and new
-    /// source files). Capture every pinned OID as an input; the one comparison
-    /// inventory below applies each consumer's path classifier.
-    pub fn capture_project_overlay_oids(
-        &self,
-        project: &dyn crate::analyzer::Project,
-    ) -> Result<()> {
-        let pinned = project.capture_source_overlays().map_err(|error| {
-            StoreError::new(format!("capture overlay content identities: {error}"))
-        })?;
-        let mut inputs = Vec::new();
-        if let Some(content) = pinned.content() {
-            for (file, _) in content.entries() {
-                inputs.push((
-                    brokk_bifrost_core::path_utils::workspace_relative_slash_path(file.rel_path()),
-                    pinned
-                        .source_snapshot(file)
-                        .map(|source| source.oid().to_string()),
-                ));
-            }
-        }
-        *self.project_overlay_oids.borrow_mut() = inputs;
-        *self.derivation_binding.borrow_mut() = None;
-        *self.declared_rust_route_recipe.borrow_mut() = None;
-        self.advance_binding_transaction_epoch();
-        self.advance_overlay_input_epoch();
-        Ok(())
     }
 
     fn configuration_content_comparisons(
@@ -2846,7 +2864,6 @@ impl SelectedResolutionMountInventory<'_> {
             temp_rollback_epoch: self.temp_rollback_epoch.get(),
             temp_tx_commits: self.temp_tx_commits.get(),
             stage_pause_epoch: self.stage_pause_epoch.get(),
-            overlay_input_epoch: self.overlay_input_epoch.get(),
             binding_transaction_epoch: self.binding_transaction_epoch.get(),
             read_snapshot_epoch: self.read_snapshot_epoch.get(),
             staged_read_epoch: self.staged_read_epoch(),
@@ -2857,7 +2874,7 @@ impl SelectedResolutionMountInventory<'_> {
             let mut key: ReplayAdmissionKey = recorded
                 .iter()
                 .map(|input| {
-                    let (path, oid, removed) = input.recorded_sql_input();
+                    let (path, oid, removed) = recorded_sql_input(input);
                     (path.map(str::to_owned), oid.map(str::to_owned), removed)
                 })
                 .collect();
@@ -2946,6 +2963,10 @@ impl SelectedResolutionMountInventory<'_> {
              UNION SELECT persisted_relative_path,blob_oid,0 FROM temp.selected_resolution_content_mounts WHERE storage_language='rust'"
         );
         brokk_bifrost_core::profile_count!("probe.replay_admission", 1);
+        brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+            brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements,
+            1,
+        );
         let has_stage: bool = self.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE name='selected_resolution_stage_producers' AND type='table')", [], |row| row.get(0))?;
         if has_stage {
@@ -2964,30 +2985,31 @@ impl SelectedResolutionMountInventory<'_> {
               AND (base.valid_until IS NULL OR selected.revision<base.valid_until)
              ORDER BY inputs.path,base.blob_oid,inputs.selected_oid,inputs.removed",
         );
-        let overlays = self.project_overlay_oids.borrow();
-        let mut inputs = overlays
-            .iter()
-            .map(|(path, oid)| (Some(path.as_str()), oid.as_deref(), false))
-            .collect::<Vec<_>>();
         // Validate the union, even when a producer header disappears without a
         // content-epoch change. Recorded OIDs are compared with Main again;
         // an unknown or previously invalid OID never acquires authority here.
-        inputs.extend(
-            recorded
-                .iter()
-                .map(SelectedContentComparison::recorded_sql_input),
-        );
-        let parameters = serde_json::to_string(&inputs).expect("overlay OID parameters serialize");
+        let inputs = recorded.iter().map(recorded_sql_input).collect::<Vec<_>>();
+        let parameters = serde_json::to_string(&inputs).expect("recorded OID parameters serialize");
         let mut statement = self.connection().prepare_cached(&sql)?;
-        let rows = statement.query_map([parameters], |row| {
-            Ok(SelectedContentComparison {
+        brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+            brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements,
+            1,
+        );
+        let mut rows = statement.query([parameters])?;
+        let mut comparisons = Vec::new();
+        while let Some(row) = rows.next()? {
+            brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+                brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::ComparisonRows,
+                1,
+            );
+            comparisons.push(SelectedContentComparison {
                 path: row.get(0)?,
                 main_oid: row.get(1)?,
                 selected_oid: row.get(2)?,
                 removed: row.get(3)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            });
+        }
+        Ok(comparisons)
     }
 
     /// Re-evaluated on capture and replay; classification belongs to Rust.
@@ -3009,7 +3031,8 @@ impl SelectedResolutionMountInventory<'_> {
         let Some(recipe) = slot.as_mut() else {
             return false;
         };
-        if !binding.matches_configuration_route_recipe(
+        if !super::reader_binding::minter().matches_configuration_route_recipe(
+            binding,
             recipe.routing,
             recipe.selection,
             recipe.scope,
@@ -3041,7 +3064,8 @@ impl SelectedResolutionMountInventory<'_> {
             .borrow()
             .as_ref()
             .is_some_and(|recipe| {
-                binding.matches_declared_route_recipe(
+                super::reader_binding::minter().matches_declared_route_recipe(
+                    binding,
                     recipe.routing,
                     recipe.selection,
                     recipe.scope,
@@ -3068,7 +3092,9 @@ impl SelectedResolutionMountInventory<'_> {
             return Ok(binding.clone());
         }
         *memo = None;
+        self.rust_configuration_preparation.borrow_mut().take();
         self.rust_membership_memo.borrow_mut().take();
+        self.rust_config_reads.borrow_mut().take();
         #[cfg(any(test, feature = "test-support"))]
         DERIVATION_BINDING_COMPUTES.with(|count| count.set(count.get() + 1));
         let binding = self.reader_binding()?;
@@ -3077,6 +3103,60 @@ impl SelectedResolutionMountInventory<'_> {
         }
         Ok(binding)
     }
+
+    /// Borrow Rust's configuration preparation only under the current read
+    /// fence. No partially initialized value may be installed by the caller.
+    fn with_rust_configuration_preparation<T: 'static, R>(
+        &self,
+        expected: &super::reader_binding::ReaderBinding,
+        f: impl FnOnce(&mut Option<T>) -> R,
+    ) -> Result<R> {
+        let binding = self.derivation_reader_binding()?;
+        if &binding != expected || !self.derivation_read_still_bound(&binding) {
+            return Err(StoreError::new("Rust configuration read fence unavailable"));
+        }
+        let mut slot = self.rust_configuration_preparation.borrow_mut();
+        if slot.as_ref().is_none_or(|(old, _)| old != &binding) {
+            *slot = Some((binding, Box::new(None::<T>)));
+        }
+        let value = slot
+            .as_mut()
+            .and_then(|(_, value)| value.downcast_mut::<Option<T>>())
+            .expect("one Rust configuration preparation type per fence");
+        Ok(f(value))
+    }
+
+    /// Erased adapter over the same fence-bound preparation slot.
+    #[doc(hidden)]
+    pub fn with_rust_configuration_preparation_slot(
+        &self,
+        init: fn() -> Box<dyn std::any::Any>,
+        visit: &mut dyn FnMut(&mut dyn std::any::Any),
+    ) -> Result<()> {
+        let binding = self.derivation_reader_binding()?;
+        let mut value = self
+            .with_rust_configuration_preparation::<Box<dyn std::any::Any>, _>(&binding, |slot| {
+                slot.take()
+            })?
+            .unwrap_or_else(init);
+        // Acquisitions and callbacks can end the read or re-enter this slot.
+        // Never hold its RefCell borrow while evaluating them.
+        visit(value.as_mut());
+        if !self.derivation_read_still_bound(&binding) {
+            return Err(StoreError::new("Rust configuration read fence changed"));
+        }
+        self.with_rust_configuration_preparation::<Box<dyn std::any::Any>, _>(&binding, |slot| {
+            // A nested visit may have installed a newer preparation.
+            if slot.is_none() {
+                *slot = Some(value);
+            }
+        })?;
+        if !self.derivation_read_still_bound(&binding) {
+            return Err(StoreError::new("Rust configuration read fence changed"));
+        }
+        Ok(())
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn semantic_site_memo_counts_for_test(&self) -> (usize, usize) {
@@ -3215,18 +3295,18 @@ impl SelectedResolutionMountInventory<'_> {
             let mut result = Vec::new();
             while let Some(row) = rows.next()? {
                 let label: String = row.get(1)?;
-                result.push(SelectedResolutionLanguageState {
-                    storage_language: row.get(0)?,
-                    semantic_language: Language::from_config_label(&label).ok_or_else(|| {
+                result.push(SelectedResolutionLanguageState::new(
+                    row.get(0)?,
+                    Language::from_config_label(&label).ok_or_else(|| {
                         StoreError::corrupt(format!("unknown selected language {label:?}"))
                     })?,
-                    workspace_id: row.get(2)?,
-                    generation: row.get(3)?,
-                    revision: row.get(4)?,
-                    expected_base_mount_count: row.get(5)?,
-                    masked_base_mount_count: row.get(6)?,
-                    expected_unmasked_mount_count: row.get(7)?,
-                });
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ));
             }
             assert!(self.requested_languages.set(result).is_ok());
         }
@@ -3347,6 +3427,8 @@ impl SelectedResolutionMountInventory<'_> {
     /// unwinding. `ForwardCrateScope`'s `Drop` is the caller.
     #[doc(hidden)]
     pub fn reset_scope_mounts(&self) -> Result<()> {
+        brokk_bifrost_core::profile_count!("selected.inventory.scope_resets", 1);
+        record_selected_admission_work(SelectedAdmissionCounter::ScopeResets, 1);
         self.advance_binding_transaction_epoch();
         self.with_owned_scope_write(|conn| {
             conn.execute_batch(RESET_SELECTED_RESOLUTION_SCOPE_SQL)?;
@@ -3444,6 +3526,13 @@ impl SelectedResolutionMountInventory<'_> {
         &self,
         write: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
+        // This public escape hatch may change any selected authority relation.
+        brokk_bifrost_core::profile_count!("selected.inventory.generic_temp_writes", 1);
+        record_selected_admission_work(SelectedAdmissionCounter::GenericTempWrites, 1);
+        if self.inventory_revalidation_memo.take().is_some() {
+            brokk_bifrost_core::profile_count!("selected.inventory.certificate_invalidations", 1);
+            record_selected_admission_work(SelectedAdmissionCounter::CertificateInvalidations, 1);
+        }
         self.with_owned_temp_write_inner(write, true)
     }
 
@@ -3460,11 +3549,7 @@ impl SelectedResolutionMountInventory<'_> {
         // summary rows used by the point-gap read. Fence even a failed write.
         let _mutation = self.begin_schema_mutation_inner(may_mutate_schema);
         self.advance_binding_transaction_epoch();
-        // This escape hatch may write the scope relation directly.
         *self.path_endpoint_header_memo.borrow_mut() = Default::default();
-        self.inventory_revalidation_memo.set(None);
-        // Invalidate even if an arbitrary writer returns an error after a
-        // partial write.
         self.stage_direct_write_epoch.set(
             self.stage_direct_write_epoch
                 .get()
@@ -3490,8 +3575,38 @@ impl SelectedResolutionMountInventory<'_> {
         Ok(value)
     }
 
-    /// Scope writes still fence all direct-write memos. Only a successful
-    /// write to that relation can be excluded from the staged-content check.
+    /// Change only the binding scope, never selected mounts, masks, content or
+    /// language authority. All binding/stage/schema fences still advance before
+    /// any statement can fail. A successful scope ABA cannot revive a receipt.
+    pub(super) fn narrow_scope_mounts(&self, crate_keys: &[[u8; 32]]) -> Result<()> {
+        assert!(
+            !crate_keys.is_empty(),
+            "narrowing requires a selected crate"
+        );
+        brokk_bifrost_core::profile_count!("selected.inventory.scope_narrows", 1);
+        record_selected_admission_work(SelectedAdmissionCounter::ScopeNarrows, 1);
+        self.with_owned_scope_write(|conn| {
+            let keys = serde_json::to_string(
+                &crate_keys
+                    .iter()
+                    .map(|key| super::resolution_lexical::hex_digest(*key))
+                    .collect::<Vec<_>>(),
+            )
+            .expect("crate key strings are JSON serializable");
+            conn.execute("DELETE FROM temp.selected_resolution_scope_mounts", [])?;
+            conn.prepare_cached(RUST_CLOSURE_SCOPE_MOUNTS)?
+                .execute([&keys])?;
+            conn.prepare_cached(RUST_UNPLACEABLE_SCOPE_MOUNTS)?
+                .execute([])?;
+            Ok(())
+        })?;
+        self.note_scope_narrowed(crate_keys);
+        Ok(())
+    }
+
+    /// Scope writes still fence all direct-write memos without invalidating the
+    /// inventory revalidation certificate. Only a successful write to that
+    /// relation can be excluded from the staged-content check.
     pub(super) fn with_owned_scope_write<T>(
         &self,
         write: impl FnOnce(&Connection) -> Result<T>,
@@ -3552,8 +3667,15 @@ impl SelectedResolutionMountInventory<'_> {
         self.retained().rolled_back.set(true);
     }
 
+    /// No stage use or content, and no direct temp write other than reverse
+    /// gap-candidate scratch rows. Those rows live in
+    /// `temp.selected_rust_reverse_gap_sites`, which a macro front neither
+    /// reads, captures nor restores, so they cannot make a front non-pristine.
+    /// Every other direct write (including scope writes) still does.
     pub(super) fn macro_stage_is_pristine(&self) -> bool {
-        !self.stage_request_used.get() && self.stage_has_no_content()
+        !self.stage_request_used.get()
+            && self.stage_content_epoch.get() == 0
+            && self.stage_direct_write_epoch.get() == self.stage_gap_candidate_writes.get()
     }
 
     pub(super) fn note_restored_macro_stage(&self, cap: &MacroFrontierStagingCap<'_, '_>) {
@@ -3750,14 +3872,38 @@ impl SelectedResolutionMountInventory<'_> {
     ///
     /// Context publication only inserts into pre-existing request-private context
     /// tables (`temp.selected_resolution_contexts` and
-    /// `temp.selected_resolution_context_paths`), so a clean commit preserves
-    /// `selection_schema_loan`; any rollback, error, unwind, or unexpected schema
-    /// change still invalidates `selection_schema_loan`.
+    /// `temp.selected_resolution_context_paths`). A scoped SQLite authorizer
+    /// observer audits every prepared statement and compiled trigger body inside
+    /// the savepoint with zero extra SQL statements or decoded rows (#15495).
+    /// A clean commit preserves `selection_schema_loan` and credits
+    /// `context_publication_tx_commits` and `committed_request_changes`; any
+    /// trigger invocation, non-context write, DDL, rollback, error, unwind, or
+    /// fence invalidates `selection_schema_loan`, advances `temp_ddl_epoch`,
+    /// clears `operation_change_stamp`, withholds the
+    /// `context_publication_tx_commits` credit, and leaves row changes
+    /// unaccounted so trigger side-effects cannot hide behind
+    /// `account_committed_request_changes`.
     pub(super) fn with_context_publication_transaction<T>(
         &self,
         write: impl FnOnce(&Connection) -> Result<SelectedResolutionTempTransaction<T>>,
     ) -> Result<T> {
         self.with_accounted_temp_transaction(write, false, AccountedTempTxKind::ContextPublication)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn ensure_authorizer(
+        &self,
+    ) -> Result<&Arc<super::connection_authorizer::InventoryAuthorizerObserver>> {
+        if let Some(observer) = self.authorizer.get() {
+            return Ok(observer);
+        }
+        let observer = super::connection_authorizer::ensure_inventory_observer(self.connection())?;
+        observer.sync_accounted_ddl_depth(self.temp_ddl_depth.get() as usize);
+        let _ = self.authorizer.set(observer);
+        Ok(self.authorizer.get().expect("authorizer just initialized"))
     }
 
     #[expect(
@@ -3770,7 +3916,34 @@ impl SelectedResolutionMountInventory<'_> {
         may_mutate_schema: bool,
         kind: AccountedTempTxKind,
     ) -> Result<T> {
+        let is_context_pub = kind == AccountedTempTxKind::ContextPublication;
+        let is_guarded_capability = !may_mutate_schema && !is_context_pub;
+        let pre_fenced = is_context_pub
+            && (self.in_schema_or_boundary_fence()
+                || self.stage_paused.get()
+                || self.stage_transaction_lost.get()
+                || self.retained().rolled_back.get()
+                || self
+                    .selection_schema_loan
+                    .get()
+                    .is_some_and(|loan| !loan.capture.selection_memo_safe()));
+        // Lazily attach the per-connection observer only when this connection
+        // actually performs a context publication or a guarded non-DDL
+        // capability savepoint (#15495). Connections that never publish or
+        // stage guarded savepoints install no authorizer at all.
+        let observer = if is_context_pub || is_guarded_capability {
+            Some(self.ensure_authorizer()?)
+        } else {
+            None
+        };
+        let _observer_mode = match observer {
+            Some(observer) if is_context_pub => Some(observer.enter_context_publication()),
+            Some(observer) if is_guarded_capability => Some(observer.enter_capability_savepoint()),
+            _ => None,
+        };
         let temp_ddl_before = self.temp_ddl_epoch.get();
+        let temp_rollback_before = self.temp_rollback_epoch.get();
+        let temp_tx_commits_before = self.temp_tx_commits.get();
         let fixed_ddl_before = self.fixed_optional_ddl_epochs.get();
         let _mutation = self.begin_schema_mutation_inner(may_mutate_schema);
         let before = self.connection().total_changes();
@@ -3783,7 +3956,60 @@ impl SelectedResolutionMountInventory<'_> {
             lost: false,
         };
         let transaction = TempWrite::begin(self.connection())?;
-        let outcome = match write(self.connection()) {
+        // For ContextPublication and non-DDL capability savepoints, collect
+        // every distinct SQL string executed inside `write` so even cached or
+        // pre-prepared statements (which SQLite executes without re-preparing
+        // unless the schema changed) are dry-run audited against the live
+        // schema before commit, without expiring cached statements or
+        // retaining any cross-call SQL cache (#15495).
+        let audited_sqls = (is_context_pub || is_guarded_capability)
+            .then(|| Arc::new(std::sync::Mutex::new(Vec::<String>::new())));
+        let saw_unnamed_stmt = (is_context_pub || is_guarded_capability)
+            .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let outcome = {
+            let _stmt_listener = if let (Some(observer), Some(collected), Some(unnamed)) =
+                (observer, &audited_sqls, &saw_unnamed_stmt)
+            {
+                let observer = Arc::clone(observer);
+                let collected = Arc::clone(collected);
+                let unnamed = Arc::clone(unnamed);
+                Some(
+                    brokk_bifrost_core::cache_db::sql_profile::attach_statement_listener(
+                        self.connection(),
+                        Arc::new(move |event| {
+                            if let brokk_bifrost_core::cache_db::sql_profile::ListenerEvent::Statement {
+                                sql,
+                                ..
+                            } = event
+                            {
+                                // Accounted fixed-optional DDL inside a capability
+                                // savepoint runs inside `begin_schema_mutation()`.
+                                if is_guarded_capability && observer.in_accounted_ddl() {
+                                    return;
+                                }
+                                match sql {
+                                    Some(sql) => {
+                                        let mut list = collected
+                                            .lock()
+                                            .expect("guarded savepoint statement list poisoned");
+                                        if !list.iter().any(|existing| existing == sql) {
+                                            list.push(sql.to_owned());
+                                        }
+                                    }
+                                    None => {
+                                        unnamed.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }),
+                    ),
+                )
+            } else {
+                None
+            };
+            write(self.connection())
+        };
+        let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
                 rollback_guard.lost = self.connection().is_autocommit();
@@ -3797,13 +4023,99 @@ impl SelectedResolutionMountInventory<'_> {
         };
         match outcome {
             SelectedResolutionTempTransaction::Commit(value) => {
+                let mut reaudit_failed = saw_unnamed_stmt
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                if let (Some(observer), Some(collected)) = (observer, &audited_sqls) {
+                    let pending = std::mem::take(
+                        &mut *collected
+                            .lock()
+                            .expect("guarded savepoint statement list poisoned"),
+                    );
+                    if is_context_pub
+                        && !reaudit_failed
+                        && !observer.saw_untrusted_context_action()
+                        && !pending.is_empty()
+                    {
+                        let _reaudit_mode = observer.enter_context_reaudit();
+                        for sql in pending {
+                            let calls_before = observer.context_authorizer_calls();
+                            match self.connection().prepare(&sql) {
+                                Ok(_stmt) => {
+                                    if observer.context_authorizer_calls() == calls_before {
+                                        // Comment-only or empty SQL (such as a trigger
+                                        // trace line) cannot be certified as a safe
+                                        // statement; fail closed.
+                                        reaudit_failed = true;
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    reaudit_failed = true;
+                                    break;
+                                }
+                            }
+                            if observer.saw_untrusted_context_action() {
+                                break;
+                            }
+                        }
+                    } else if is_guarded_capability
+                        && !reaudit_failed
+                        && !observer.saw_unaccounted_capability_ddl()
+                        && !pending.is_empty()
+                    {
+                        let _reaudit_mode = observer.enter_capability_reaudit();
+                        for sql in pending {
+                            let calls_before = observer.capability_authorizer_calls();
+                            match self.connection().prepare(&sql) {
+                                Ok(_stmt) => {
+                                    if observer.capability_authorizer_calls() == calls_before {
+                                        reaudit_failed = true;
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    reaudit_failed = true;
+                                    break;
+                                }
+                            }
+                            if observer.saw_unaccounted_capability_ddl() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let schema_changed = self.retained().committed_schema_changes.get()
+                    != rollback_guard.committed_before;
                 let commit = transaction.commit();
                 self.observe_lost_read_snapshot();
                 rollback_guard.lost = commit.is_err();
-                let schema_changed = self.retained().committed_schema_changes.get()
-                    != rollback_guard.committed_before;
-                if commit.is_err() || schema_changed {
+                let unaccounted_temp_ddl = is_guarded_capability
+                    && (reaudit_failed
+                        || observer.is_some_and(|obs| obs.saw_unaccounted_capability_ddl()));
+                let context_publication_trusted = if is_context_pub {
+                    !pre_fenced
+                        && !reaudit_failed
+                        && !observer.is_some_and(|obs| obs.saw_untrusted_context_action())
+                        && !schema_changed
+                        && self.temp_ddl_epoch.get() == temp_ddl_before
+                        && self.temp_rollback_epoch.get() == temp_rollback_before
+                        && self.temp_tx_commits.get() == temp_tx_commits_before
+                        && commit.is_ok()
+                        && !self.stage_transaction_lost.get()
+                        && !self.retained().rolled_back.get()
+                } else {
+                    true
+                };
+                if commit.is_err()
+                    || schema_changed
+                    || unaccounted_temp_ddl
+                    || !context_publication_trusted
+                {
                     self.advance_temp_ddl_epoch();
+                    if unaccounted_temp_ddl || !context_publication_trusted {
+                        self.clear_operation_change_stamp();
+                    }
                     // When a non-DDL capability transaction commits cleanly and
                     // every DDL epoch inside the savepoint came strictly from
                     // the closed fixed-optional family initializers, credit the
@@ -3812,6 +4124,8 @@ impl SelectedResolutionMountInventory<'_> {
                     // capsule staging for an unrelated schema mutation.
                     let only_fixed_optional_ddl = commit.is_ok()
                         && !may_mutate_schema
+                        && !unaccounted_temp_ddl
+                        && kind != AccountedTempTxKind::ContextPublication
                         && self.temp_ddl_epoch.get().wrapping_sub(temp_ddl_before)
                             == self
                                 .fixed_optional_ddl_epochs
@@ -3854,20 +4168,26 @@ impl SelectedResolutionMountInventory<'_> {
                         );
                     }
                     AccountedTempTxKind::ContextPublication => {
-                        self.context_publication_tx_commits.set(
-                            self.context_publication_tx_commits
-                                .get()
-                                .checked_add(1)
-                                .expect("context publication transaction commit count exhausted"),
-                        );
+                        if context_publication_trusted {
+                            self.context_publication_tx_commits.set(
+                                self.context_publication_tx_commits
+                                    .get()
+                                    .checked_add(1)
+                                    .expect(
+                                        "context publication transaction commit count exhausted",
+                                    ),
+                            );
+                        }
                     }
                 }
-                let changed = self
-                    .connection()
-                    .total_changes()
-                    .checked_sub(before)
-                    .expect("a transaction cannot lower total changes");
-                self.account_committed_request_changes(changed);
+                if context_publication_trusted {
+                    let changed = self
+                        .connection()
+                        .total_changes()
+                        .checked_sub(before)
+                        .expect("a transaction cannot lower total changes");
+                    self.account_committed_request_changes(changed);
+                }
                 Ok(value)
             }
             SelectedResolutionTempTransaction::Rollback(value) => {
@@ -3965,10 +4285,111 @@ impl SelectedResolutionMountInventory<'_> {
             .map(|mount| mount.ordinal())
     }
 
+    pub(crate) fn pooled_reader_serial(&self) -> u64 {
+        self.conn.pooled_reader_serial()
+    }
+
     #[doc(hidden)]
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn pooled_reader_serial_for_test(&self) -> Option<u64> {
         self.conn.pooled_reader_serial_for_test()
+    }
+
+    /// Stage content epoch excluding authorized `DeriveHelperClosureCap` commits.
+    pub(super) fn non_derive_helper_content_epoch(&self) -> u64 {
+        self.stage_content_epoch
+            .get()
+            .saturating_sub(self.stage_derive_helper_commits.get())
+    }
+
+    /// Canonical digest of this inventory's captured project overlay OIDs.
+    /// Unsaved-buffer overlay capture is deleted, so the set is always empty;
+    /// the digest remains part of the Rust request-memo identity.
+    pub(super) fn overlay_oids_digest(&self) -> [u8; 32] {
+        let mut hash = CanonicalHasher::new(b"bifrost-selected-overlay-oids:v1");
+        hash.field("count", &0u64.to_be_bytes());
+        hash.finish()
+    }
+
+    /// Returns `Ok(None)` when this inventory's TEMP state is clean for a
+    /// request-scoped modeled-import memo (composed purely from orthogonal
+    /// mutation primitives plus connection-level ground truth), or
+    /// `Ok(Some(reason))` identifying why admission/reuse must fail closed.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    pub(super) fn clean_macro_request_scope_reject_reason(&self) -> Result<Option<&'static str>> {
+        let _classifier = brokk_bifrost_core::attribution::classifier_statements();
+        self.observe_lost_read_snapshot();
+        if self.stage_paused.get() {
+            return Ok(Some("stage_paused"));
+        }
+        if self.stage_read.get() {
+            return Ok(Some("stage_read_active"));
+        }
+        if self.stage_transaction_lost.get() {
+            return Ok(Some("stage_transaction_lost"));
+        }
+        if self.stage_pause_epoch.get() != 0 {
+            return Ok(Some("stage_paused_previously"));
+        }
+        if self.temp_ddl_epoch.get() != self.fixed_optional_ddl_epochs.get()
+            || self.temp_ddl_depth.get() != 0
+            || self.non_ddl_boundary_depth.get() != 0
+        {
+            return Ok(Some("temp_ddl_or_boundary"));
+        }
+        if self.temp_rollback_epoch.get() != 0 {
+            return Ok(Some("temp_savepoint_rollback"));
+        }
+        if self.stage_retraction_epoch.get() != 0 {
+            return Ok(Some("stage_retraction"));
+        }
+        // Clean `publish_context_paths` commits (`with_context_publication_transaction`,
+        // private to `analyzer::store` and writing only freshly minted request-private
+        // rows in `selected_resolution_contexts` / `selected_resolution_context_paths`)
+        // are allowed when no rollback, DDL, or scratch-table trigger occurred.
+        if self.temp_tx_commits.get()
+            != self.macro_frontier_tx_commits.get()
+                + self.derive_helper_tx_commits.get()
+                + self.context_publication_tx_commits.get()
+        {
+            return Ok(Some("external_temp_transaction"));
+        }
+        if self.stage_content_epoch.get()
+            != self.stage_macro_frontier_commits.get() + self.stage_derive_helper_commits.get()
+        {
+            return Ok(Some("external_stage_content_commit"));
+        }
+        if self.stage_direct_write_epoch.get() != self.stage_scope_writes.get() {
+            return Ok(Some("direct_temp_write"));
+        }
+        if self.scope_identity() != scope_identity_of(&[]) {
+            return Ok(Some("narrowed_scope"));
+        }
+        let stamp = self.retained().current_stamp(self.connection())?;
+        if stamp.rolled_back {
+            return Ok(Some("rolled_back"));
+        }
+        let baseline = self.retained().stamp;
+        if stamp.main_data_version != baseline.main_data_version {
+            return Ok(Some("main_publication_changed"));
+        }
+        if stamp.main_schema_version != baseline.main_schema_version {
+            return Ok(Some("main_schema_changed"));
+        }
+        if stamp.unowned_changes != baseline.unowned_changes {
+            return Ok(Some("unowned_temp_write"));
+        }
+        if stamp.temp_schema_version != baseline.temp_schema_version {
+            return Ok(Some("temp_schema_changed"));
+        }
+        let capture = self.current_selection_schema_capture(&stamp)?;
+        if !capture.selection_memo_safe() {
+            return Ok(Some("unsafe_temp_schema"));
+        }
+        Ok(None)
     }
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn idle_reader_serials_for_test(&self) -> Vec<u64> {
@@ -4037,7 +4458,6 @@ impl SelectedResolutionMountInventory<'_> {
             (
                 self.temp_ddl_epoch.get(),
                 self.temp_rollback_epoch.get(),
-                self.overlay_input_epoch.get(),
                 self.temp_tx_commits
                     .get()
                     .saturating_sub(self.context_publication_tx_commits.get()),
@@ -4066,10 +4486,8 @@ impl SelectedResolutionMountInventory<'_> {
         {
             return Ok(loan.capture);
         }
-        let capture = super::schema_lease::SchemaLease::capture_with_full_temp(
-            self.connection(),
-            self.conn.cache_budget,
-        )?;
+        let capture =
+            super::schema_lease::capture_with_full_temp(self.connection(), self.conn.cache_budget)?;
         if !self.in_schema_or_boundary_fence() && !stamp.rolled_back {
             self.selection_schema_loan.set(Some(SelectionSchemaLoan {
                 capture,
@@ -4098,6 +4516,122 @@ impl SelectedResolutionMountInventory<'_> {
         self.store_identity
     }
 
+    /// Pure in-memory epoch snapshot (zero SQLite statements) identifying this
+    /// open selected operation and its local TEMP/overlay mutation state for
+    /// same-operation fast-path memo lookups. Returns `None` while inside an
+    /// open schema/boundary fence or when the stage transaction is paused/lost.
+    pub(super) fn operation_local_memo_epoch(&self) -> Option<OperationLocalMemoEpoch> {
+        if self.in_schema_or_boundary_fence()
+            || self.stage_paused.get()
+            || self.stage_transaction_lost.get()
+        {
+            return None;
+        }
+        Some(OperationLocalMemoEpoch {
+            stage_request_identity: self.stage_request_identity,
+            temp_ddl_epoch: self.temp_ddl_epoch.get(),
+            temp_rollback_epoch: self.temp_rollback_epoch.get(),
+            stage_retraction_epoch: self.stage_retraction_epoch.get(),
+            stage_pause_epoch: self.stage_pause_epoch.get(),
+        })
+    }
+
+    /// Share acquired read rows only under an already-active selected read.
+    /// No binding is opened or revalidated for an unfenced caller.
+    pub(super) fn shared_rust_config_reads(
+        &self,
+        set: i64,
+        load: impl FnOnce() -> Result<Vec<RustCargoConfigRead>>,
+    ) -> Result<Option<SharedRustCargoConfigReads>> {
+        self.observe_lost_read_snapshot();
+        // Raw captures must observe the underlying SQL even when a cached
+        // answer exists. Scoped derivations cover it with RecomputeOnCurrency.
+        if brokk_bifrost_core::attribution::captures_unattributed_statements() {
+            return Ok(None);
+        }
+        let Some(operation) = self.operation_local_memo_epoch().filter(|_| {
+            self.stage_read_active()
+                && !self.is_autocommit()
+                && self.retained().interior_certificates.main_is_readonly
+                && !self.cancellation.is_cancelled()
+        }) else {
+            self.rust_config_reads.borrow_mut().take();
+            return Ok(None);
+        };
+        let snapshot_epochs = self.read_snapshot_epochs();
+        {
+            let slot = self.rust_config_reads.borrow();
+            if let Some(entry) = slot.as_ref().filter(|entry| {
+                entry.operation == operation
+                    && entry.snapshot_epochs == snapshot_epochs
+                    && entry.set == set
+            }) {
+                if let Some(resident) = entry.region.get(&set) {
+                    return Ok(Some(resident.arc().clone()));
+                }
+                // A configuration can outlive eviction or refused admission.
+                // Reuse its allocation and offer it to the region again.
+                if let Some(reads) = entry.reads.upgrade() {
+                    drop(
+                        entry
+                            .region
+                            .insert(set, SharedAllocation::new(reads.clone())),
+                    );
+                    return Ok(Some(reads));
+                }
+            }
+        }
+        self.rust_config_reads.borrow_mut().take();
+        let reads = charged_rust_cargo_config_reads(self.retention_budget(), load()?);
+        // A successful read normally cannot end the transaction, but do not
+        // retain its result if SQLite lost it while executing the statement.
+        if !self.is_autocommit()
+            && self.operation_local_memo_epoch() == Some(operation)
+            && self.read_snapshot_epochs() == snapshot_epochs
+            && !self.cancellation.is_cancelled()
+        {
+            let region = self
+                .retention_budget()
+                .region("store.rust-config-reads", Some(1));
+            drop(region.insert(set, SharedAllocation::new(reads.clone())));
+            *self.rust_config_reads.borrow_mut() = Some(RustConfigReadsEntry {
+                operation,
+                snapshot_epochs,
+                set,
+                region,
+                reads: Arc::downgrade(&reads),
+            });
+        }
+        Ok(Some(reads))
+    }
+
+    #[cfg(test)]
+    pub(super) fn rust_config_reads_for_test(&self) -> Option<SharedRustCargoConfigReads> {
+        self.rust_config_reads
+            .borrow()
+            .as_ref()
+            .and_then(|entry| entry.reads.upgrade())
+    }
+
+    #[cfg(test)]
+    pub(super) fn rust_config_reads_resident_for_test(&self) -> bool {
+        self.rust_config_reads
+            .borrow()
+            .as_ref()
+            .is_some_and(|entry| entry.region.get(&entry.set).is_some())
+    }
+
+    pub(super) fn read_snapshot_epochs(&self) -> (u64, u64) {
+        (
+            self.binding_transaction_epoch.get(),
+            self.read_snapshot_epoch.get(),
+        )
+    }
+
+    pub(super) fn is_autocommit(&self) -> bool {
+        self.conn.is_autocommit()
+    }
+
     #[doc(hidden)]
     pub fn fingerprint(&self) -> [u8; 32] {
         self.retained
@@ -4116,9 +4650,30 @@ impl SelectedResolutionMountInventory<'_> {
             .expected_transient_replacement_count
     }
 
+    /// The pinned reader. Outside the store, production code reads through the
+    /// typed methods on this inventory; only tests may reach the connection.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn counted_connection(&self) -> super::CountedConnection<'_> {
+        super::CountedConnection {
+            conn: &self.conn,
+            failures: self.conn.selected_failure_counter,
+        }
+    }
+
+    /// Whether the pinned reader holds no open read transaction.
+    #[doc(hidden)]
+    pub fn reader_is_autocommit(&self) -> bool {
+        self.conn.is_autocommit()
     }
 
     #[doc(hidden)]
@@ -4528,6 +5083,12 @@ impl SelectedResolutionMountInventory<'_> {
         Ok(())
     }
 
+    pub(super) fn retention_budget(
+        &self,
+    ) -> &brokk_bifrost_core::retention_budget::RetentionBudget {
+        &self.conn.cache_budget.owner
+    }
+
     pub(super) fn crate_access_memo(
         &self,
     ) -> &RefCell<Option<super::resolution_operation::rust_crate_access::CrateAccessMemo>> {
@@ -4556,6 +5117,7 @@ impl SelectedResolutionMountInventory<'_> {
     }
 
     pub(super) fn begin_operation_reads(&mut self) {
+        *self.rust_reason_coordinates.get_mut() = Default::default();
         assert!(self.operation_change_stamp.is_none());
         self.operation_change_stamp = Some(Cell::new(None));
     }
@@ -4565,7 +5127,9 @@ impl SelectedResolutionMountInventory<'_> {
     }
 
     fn clear_operation_memos(&self) {
+        self.rust_configuration_preparation.borrow_mut().take();
         self.rust_membership_memo.borrow_mut().take();
+        self.rust_config_reads.borrow_mut().take();
         self.replay_admission_memo.borrow_mut().clear();
         *self.stage_family_occupancy.borrow_mut() = Default::default();
         if let Some(memo) = &self.operation_change_stamp {
@@ -4630,6 +5194,7 @@ impl SelectedResolutionMountInventory<'_> {
 
     fn advance_read_snapshot_epoch(&self) {
         self.rust_membership_memo.borrow_mut().take();
+        self.rust_config_reads.borrow_mut().take();
         self.read_snapshot_epoch.set(
             self.read_snapshot_epoch
                 .get()
@@ -4640,6 +5205,7 @@ impl SelectedResolutionMountInventory<'_> {
 
     fn advance_binding_transaction_epoch(&self) {
         self.rust_membership_memo.borrow_mut().take();
+        self.rust_config_reads.borrow_mut().take();
         self.binding_transaction_epoch.set(
             self.binding_transaction_epoch
                 .get()
@@ -4677,14 +5243,8 @@ impl SelectedResolutionMountInventory<'_> {
             if !current {
                 return Ok(None);
             }
-            // A captured editor buffer may match the publication byte for byte.
             // TEMP overlay rows still require a different reader authority.
-            let overlay_free = !has_overlay_inputs
-                && (self.project_overlay_oids.borrow().is_empty()
-                    || self
-                        .selected_content_comparisons(&[], |_| true)?
-                        .iter()
-                        .all(SelectedContentComparison::unchanged));
+            let overlay_free = !has_overlay_inputs;
             let main_only = overlay_free && self.has_unstaged_workspace_scope();
             let published_rust_summary = main_only
                 || (overlay_free
@@ -4723,7 +5283,7 @@ impl SelectedResolutionMountInventory<'_> {
                 return Ok(None);
             }
             Ok(Some(ReaderBindingAuthority::RustTopologyCoverage {
-                reusable: !has_overlay_inputs && self.project_overlay_oids.borrow().is_empty(),
+                reusable: !has_overlay_inputs,
             }))
         })
     }
@@ -4778,10 +5338,8 @@ impl SelectedResolutionMountInventory<'_> {
         let stage_pause_epoch_before = self.stage_pause_epoch.get();
         let binding_transaction_epoch_before = self.binding_transaction_epoch.get();
         let staged_read_epoch_before = self.staged_read_epoch();
-        let capture = super::schema_lease::SchemaLease::capture_with_full_temp(
-            self.connection(),
-            self.conn.cache_budget,
-        )?;
+        let capture =
+            super::schema_lease::capture_with_full_temp(self.connection(), self.conn.cache_budget)?;
         let schema = capture.lease;
         if stamp != self.retained().stamp {
             self.advance_read_snapshot_epoch();
@@ -4792,13 +5350,14 @@ impl SelectedResolutionMountInventory<'_> {
         let Some(authority) = prove(stamp, has_overlay_inputs)? else {
             return Ok(ReaderBinding::unestablished());
         };
-        let binding = ReaderBinding::from_lease(
+        let binding = super::reader_binding::minter().from_lease(
             self.stage_request_identity,
             self.binding_transaction_epoch.get(),
             self.read_snapshot_epoch.get(),
             self.retained().routing_digest,
             self.fingerprint(),
-            stamp,
+            stamp.main_data_version,
+            stamp.unowned_changes,
             schema,
             self.connection().total_changes(),
             self.scope_identity(),
@@ -4855,6 +5414,10 @@ impl SelectedResolutionMountInventory<'_> {
     )]
     pub(super) fn publication_data_version(&self) -> Result<Option<i64>> {
         publication_data_version_on(self.connection())
+    }
+
+    pub(super) fn baseline_main_data_version(&self) -> i64 {
+        self.retained().stamp.main_data_version
     }
 
     /// The exact selected mount inventory, re-read after Main drifted.
@@ -4923,6 +5486,8 @@ impl SelectedResolutionMountInventory<'_> {
             return Ok(SelectedResolutionRevalidationOutcome::Cancelled);
         }
         if current == self.retained().stamp {
+            brokk_bifrost_core::profile_count!("selected.inventory.original_stamp_hits", 1);
+            record_selected_admission_work(SelectedAdmissionCounter::OriginalStampHits, 1);
             self.retention_authorized.set(true);
             return Ok(SelectedResolutionRevalidationOutcome::Current);
         }
@@ -4935,6 +5500,8 @@ impl SelectedResolutionMountInventory<'_> {
         }
 
         if self.inventory_revalidation_memo.get() == Some(current) {
+            brokk_bifrost_core::profile_count!("selected.inventory.certified_stamp_hits", 1);
+            record_selected_admission_work(SelectedAdmissionCounter::CertifiedStampHits, 1);
             // Stage admissions above still belong to this finish. Only the
             // unchanged mount-inventory read is reused. Do not authorize
             // cross-request reader retention against the original stamp.
@@ -4944,6 +5511,8 @@ impl SelectedResolutionMountInventory<'_> {
         // Drift is exceptional. Re-read only after the constant-size stamp
         // changed so typed authority failures remain visible to callers.
         let expected_fingerprint = self.fingerprint();
+        brokk_bifrost_core::profile_count!("selected.inventory.full_revalidations", 1);
+        record_selected_admission_work(SelectedAdmissionCounter::FullRevalidations, 1);
         let result = super::resolution::with_resolution_read_progress_handler(
             self.connection(),
             cancellation,
@@ -4961,7 +5530,12 @@ impl SelectedResolutionMountInventory<'_> {
         }
         match staged {
             StagedSelection::Ready(staged) if staged.fingerprint == expected_fingerprint => {
-                self.inventory_revalidation_memo.set(Some(current));
+                if self
+                    .current_selection_schema_capture(&current)?
+                    .selection_memo_safe()
+                {
+                    self.inventory_revalidation_memo.set(Some(current));
+                }
                 Ok(SelectedResolutionRevalidationOutcome::Current)
             }
             StagedSelection::Ready(_) | StagedSelection::Unavailable(_) => {
@@ -4989,6 +5563,17 @@ pub(super) fn publication_data_version_on(conn: &Connection) -> Result<Option<i6
 
 impl Drop for SelectedResolutionMountInventory<'_> {
     fn drop(&mut self) {
+        struct PoolReturnReset<'a>(
+            &'a OnceCell<Arc<super::connection_authorizer::InventoryAuthorizerObserver>>,
+        );
+        impl Drop for PoolReturnReset<'_> {
+            fn drop(&mut self) {
+                if let Some(observer) = self.0.get() {
+                    observer.reset_for_pool_return();
+                }
+            }
+        }
+        let _pool_return_reset = PoolReturnReset(&self.authorizer);
         // Handback probes and TEMP cleanup happen after the selected answer has
         // been computed. They cannot be inputs to a pending statement family.
         let _handback = brokk_bifrost_core::attribution::capture_frame_active()
@@ -5559,8 +6144,16 @@ impl AnalyzerStore {
                     let mount_rebaser = MountRebaser::for_persisted_mount_count(
                         retained.ready.persisted_mount_count,
                     );
+                    let authorizer = OnceCell::new();
+                    if let Some(existing) =
+                        super::connection_authorizer::existing_inventory_observer(&conn)
+                    {
+                        let _ = authorizer.set(existing);
+                    }
                     return Ok(SelectedResolutionMountInventoryOutcome::Ready(Box::new(
                         SelectedResolutionMountInventory {
+                            textual_hazards: OnceCell::new(),
+                            rust_reason_coordinates: RefCell::default(),
                             store_identity: self as *const _ as usize,
                             retained: Some(retained),
                             requested_mounts: RequestedResolutionMountRows::default(),
@@ -5573,10 +6166,11 @@ impl AnalyzerStore {
                             stage_request_used: Cell::new(false),
                             stage_request_identity: next_stage_request_identity(),
                             derivation_binding: RefCell::new(None),
+                            rust_config_reads: RefCell::new(None),
+                            rust_configuration_preparation: RefCell::new(None),
                             rust_membership_memo: RefCell::new(None),
                             cancellation: cancellation.clone(),
                             declared_rust_route_recipe: RefCell::new(None),
-                            project_overlay_oids: RefCell::new(Vec::new()),
                             replay_admission_memo: RefCell::default(),
                             #[cfg(test)]
                             replay_admission_stats: RefCell::default(),
@@ -5593,7 +6187,6 @@ impl AnalyzerStore {
                             derive_helper_tx_commits: Cell::new(0),
                             context_publication_tx_commits: Cell::new(0),
                             temp_rollback_epoch: Cell::new(0),
-                            overlay_input_epoch: Cell::new(0),
                             scope_identity: Cell::new(scope_identity_of(&[])),
                             crate_access: RefCell::default(),
                             authority_validations: RefCell::default(),
@@ -5609,6 +6202,7 @@ impl AnalyzerStore {
                             closed_reason_reads: RefCell::default(),
                             identity_recipe_memo: RefCell::default(),
                             python_receiver_rows: RefCell::default(),
+                            python_module_sites: RefCell::default(),
                             python_unit_metadata: RefCell::default(),
                             path_endpoint_header_memo: RefCell::default(),
                             inventory_revalidation_memo: Cell::new(None),
@@ -5630,6 +6224,7 @@ impl AnalyzerStore {
                             fixed_optional_ddl_epochs: Cell::new(0),
                             temp_ddl_depth: Cell::new(0),
                             non_ddl_boundary_depth: Cell::new(0),
+                            authorizer,
                             generic_formals_schema_ready: Cell::new(false),
                             generic_formal_defaults_schema_ready: Cell::new(false),
                             reverse_candidate_keys_schema_ready: Cell::new(false),
@@ -5637,6 +6232,7 @@ impl AnalyzerStore {
                                 self.resolution_shared_name_cache().clone(),
                             ),
                             retained_macro_frontier: RefCell::new(conn.take_macro_frontier()),
+                            macro_surface_equality: RefCell::new(HashMap::default()),
                             macro_reader_checkin: Cell::new(MacroReaderCheckin::Keep),
                             conn,
                         },
@@ -5831,8 +6427,16 @@ impl AnalyzerStore {
                     let (fresh, reused) = cell.get();
                     cell.set((fresh + 1, reused));
                 });
+                let authorizer = OnceCell::new();
+                if let Some(existing) =
+                    super::connection_authorizer::existing_inventory_observer(&conn)
+                {
+                    let _ = authorizer.set(existing);
+                }
                 Ok(SelectedResolutionMountInventoryOutcome::Ready(Box::new(
                     SelectedResolutionMountInventory {
+                        textual_hazards: OnceCell::new(),
+                        rust_reason_coordinates: RefCell::default(),
                         store_identity: self as *const _ as usize,
                         retained: Some(retained),
                         requested_mounts: RequestedResolutionMountRows::default(),
@@ -5845,10 +6449,11 @@ impl AnalyzerStore {
                         stage_request_used: Cell::new(false),
                         stage_request_identity: next_stage_request_identity(),
                         derivation_binding: RefCell::new(None),
+                        rust_config_reads: RefCell::new(None),
+                        rust_configuration_preparation: RefCell::new(None),
                         rust_membership_memo: RefCell::new(None),
                         cancellation: cancellation.clone(),
                         declared_rust_route_recipe: RefCell::new(None),
-                        project_overlay_oids: RefCell::new(Vec::new()),
                         replay_admission_memo: RefCell::default(),
                         #[cfg(test)]
                         replay_admission_stats: RefCell::default(),
@@ -5865,7 +6470,6 @@ impl AnalyzerStore {
                         derive_helper_tx_commits: Cell::new(0),
                         context_publication_tx_commits: Cell::new(0),
                         temp_rollback_epoch: Cell::new(0),
-                        overlay_input_epoch: Cell::new(0),
                         scope_identity: Cell::new(scope_identity_of(&[])),
                         crate_access: RefCell::default(),
                         authority_validations: RefCell::default(),
@@ -5881,6 +6485,7 @@ impl AnalyzerStore {
                         closed_reason_reads: RefCell::default(),
                         identity_recipe_memo: RefCell::default(),
                         python_receiver_rows: RefCell::default(),
+                            python_module_sites: RefCell::default(),
                         python_unit_metadata: RefCell::default(),
                         path_endpoint_header_memo: RefCell::default(),
                         inventory_revalidation_memo: Cell::new(None),
@@ -5902,6 +6507,7 @@ impl AnalyzerStore {
                         fixed_optional_ddl_epochs: Cell::new(0),
                         temp_ddl_depth: Cell::new(0),
                         non_ddl_boundary_depth: Cell::new(0),
+                        authorizer,
                         generic_formals_schema_ready: Cell::new(false),
                         generic_formal_defaults_schema_ready: Cell::new(false),
                         reverse_candidate_keys_schema_ready: Cell::new(false),
@@ -5909,6 +6515,7 @@ impl AnalyzerStore {
                             self.resolution_shared_name_cache().clone(),
                         ),
                         retained_macro_frontier: RefCell::new(conn.take_macro_frontier()),
+                        macro_surface_equality: RefCell::new(HashMap::default()),
                         macro_reader_checkin: Cell::new(MacroReaderCheckin::Keep),
                         conn,
                     },
@@ -6011,7 +6618,8 @@ pub fn validate_selection_input(
         if snapshot.lang != language.storage_language {
             return Err(StoreError::new(format!(
                 "selected snapshot key {:?} carries language {:?}",
-                language.storage_language, snapshot.lang
+                language.storage_language(),
+                snapshot.lang
             )));
         }
         selected_snapshots.insert(language.storage_language.clone(), snapshot.clone());
@@ -6141,7 +6749,9 @@ pub fn insert_selection_input(
             ])?;
         }
     }
-    super::fill_selected_rust_units(tx)?;
+    if snapshots.values().any(|snapshot| snapshot.lang == "rust") {
+        super::fill_selected_rust_units(tx)?;
+    }
     {
         let mut insert = tx.prepare_cached(
             "INSERT INTO temp.selected_resolution_languages(
@@ -6153,9 +6763,9 @@ pub fn insert_selection_input(
                 return Ok(false);
             }
             insert.execute(params![
-                language.storage_language,
-                language.semantic_language.config_label(),
-                language.expected_producer_epoch,
+                language.storage_language(),
+                language.semantic_language().config_label(),
+                language.expected_producer_epoch(),
             ])?;
         }
     }
@@ -6255,18 +6865,18 @@ fn read_selected_inventory(
                 mask.storage_language == authority.storage_language && mask.masked_base.is_some()
             })
             .count();
-        language_states.push(SelectedResolutionLanguageState {
-            storage_language: authority.storage_language.clone(),
-            semantic_language: authority.semantic_language,
-            workspace_id: authority.workspace_id.clone(),
-            generation: authority.generation,
-            revision: authority.revision,
-            expected_base_mount_count: unmasked
+        language_states.push(SelectedResolutionLanguageState::new(
+            authority.storage_language.clone(),
+            authority.semantic_language,
+            authority.workspace_id.clone(),
+            authority.generation,
+            authority.revision,
+            unmasked
                 .checked_add(masked)
                 .ok_or_else(|| StoreError::new("selected resolution base mount count overflow"))?,
-            masked_base_mount_count: masked,
-            expected_unmasked_mount_count: unmasked,
-        });
+            masked,
+            unmasked,
+        ));
     }
     if let Some(non_ready) = read_selected_content_mounts(
         conn,
@@ -6866,7 +7476,7 @@ pub fn persist_selected_inventory(
                 return Ok(false);
             }
             update.execute(params![
-                language.storage_language,
+                language.storage_language(),
                 usize_to_i64(language.expected_base_mount_count)?,
                 usize_to_i64(language.masked_base_mount_count)?,
                 usize_to_i64(language.expected_unmasked_mount_count)?,
@@ -6967,7 +7577,7 @@ pub fn persist_selected_inventory(
     if staged
         .languages
         .iter()
-        .any(|language| language.storage_language == "csharp")
+        .any(|language| language.storage_language() == "csharp")
         && !super::csharp_compilation::extent::stage(tx, cancellation, budget)?
     {
         return Ok(false);
@@ -6993,12 +7603,12 @@ fn selection_fingerprint(
         if cancellation.is_cancelled() {
             return None;
         }
-        hasher.field("storage_language", language.storage_language.as_bytes());
+        hasher.field("storage_language", language.storage_language().as_bytes());
         hasher.field(
             "semantic_language",
-            language.semantic_language.config_label().as_bytes(),
+            language.semantic_language().config_label().as_bytes(),
         );
-        hasher.field("workspace_id", language.workspace_id.as_bytes());
+        hasher.field("workspace_id", language.workspace_id().as_bytes());
         hasher.field("generation", &language.generation.to_be_bytes());
         hasher.field("revision", &language.revision.to_be_bytes());
         hasher.field(
@@ -7063,7 +7673,7 @@ fn selection_fingerprint(
         hasher.field("relative_path", mount.persisted_relative_path.as_bytes());
         hasher.field("blob_id", &mount.blob_id.to_be_bytes());
         hasher.field("blob_oid", mount.blob_oid.as_bytes());
-        hasher.field("projection_digest", &mount.projection_digest);
+        hasher.field("projection_digest", &mount.projection_digest());
         hasher.field("interior_digest", &mount.interior_digest);
         hasher.field("producer_epoch", mount.producer_epoch.as_bytes());
         for (index, &count) in mount.manifest_counts.values().iter().enumerate() {
@@ -7167,19 +7777,119 @@ pub mod tests {
         );
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: test-only statement profiling on the fixture connection; it records no answer read"
+    )]
+    #[test]
+    fn rust_overlay_delta_is_lazy_and_selection_local() {
+        use brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture_in_language(
+            AnalyzerStore::open_ephemeral().unwrap(),
+            Language::Rust,
+        );
+        let rust = &snapshots["rust"];
+        let ws = workspace.0.clone();
+        let generation = rust.generation.0;
+        let revision = rust.revision;
+        store.conn.execute_fixture(move |conn| {
+            let blob_id: i64 = conn.query_row("SELECT id FROM blobs WHERE lang='rust'", [], |row| row.get(0)).unwrap();
+            conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,1,0,0,0,0,0,0,0,1,0,'building')", [blob_id]).unwrap();
+            conn.execute("INSERT INTO source_rust_manifests(blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,macro_contexts_version,census_version,impl_count,boundary_count,arguments_version) VALUES(?1,1,0,0,0,0,2,4,0,1,1,1,1,0,0,1)", [blob_id] ).unwrap();
+            conn.execute("INSERT INTO source_rust_module_scopes(blob_id,ordinal,module_name,imports_macros) VALUES(?1,0,'',1)", [blob_id]).unwrap();
+            conn.execute("INSERT INTO source_rust_module_inventory(blob_id,ordinal,parent_scope_ordinal,module_name) VALUES(?1,0,0,'')", [blob_id]).unwrap();
+            conn.execute("INSERT INTO source_rust_item_syntax(blob_id,occurrence_id,has_error) VALUES(?1,0,0)", [blob_id]).unwrap();
+            conn.execute("INSERT INTO source_rust_item_contexts(blob_id,occurrence_id,ordinal,context_kind,start_byte,end_byte,provenance) VALUES(?1,0,0,0,0,0,0)", [blob_id]).unwrap();
+            conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [blob_id]).unwrap();
+            conn.execute(
+                "INSERT INTO rust_crate_reconciliations(workspace_id,generation,revision,derivation_identity) VALUES(?1,?2,?3,?4)",
+                params![ws, generation, revision, super::super::rust_crates::derivation_identity().as_slice()],
+            ).unwrap();
+        });
+        let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+        let open = |masks: &[SelectedResolutionOverlayMask]| match store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                masks,
+                &CancellationToken::new(),
+            )
+            .unwrap()
+        {
+            SelectedResolutionMountInventoryOutcome::Ready(selection) => selection,
+            SelectedResolutionMountInventoryOutcome::Unavailable(reason) => {
+                panic!("unavailable {reason:?}, masks={masks:?}")
+            }
+            SelectedResolutionMountInventoryOutcome::Stale(reason) => {
+                panic!("stale {reason:?}, masks={masks:?}")
+            }
+            SelectedResolutionMountInventoryOutcome::Cancelled => panic!("cancelled"),
+        };
+        let clean = open(&[]);
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let observed = std::sync::Arc::clone(&count);
+        let _guard = subscribe_test_statements(
+            clean.connection(),
+            std::sync::Arc::new(move |_| {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        assert!(clean.rust_overlay_placement_delta().unwrap().is_none());
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        assert!(clean.rust_overlay_delta.get().is_none());
+        drop(_guard);
+        drop(clean);
+
+        let first = open(&[SelectedResolutionOverlayMask::removal(
+            "rust",
+            "fixture.rust",
+        )]);
+        let first_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let observed = std::sync::Arc::clone(&first_count);
+        let guard = subscribe_test_statements(
+            first.connection(),
+            std::sync::Arc::new(move |_| {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        let delta = first
+            .rust_overlay_placement_delta()
+            .unwrap()
+            .expect("selected removal delta");
+        let fill_count = first_count.load(Ordering::Relaxed);
+        assert!(fill_count > 0);
+        let again = first
+            .rust_overlay_placement_delta()
+            .unwrap()
+            .expect("cached delta");
+        assert!(std::ptr::eq(delta, again));
+        assert_eq!(first_count.load(Ordering::Relaxed), fill_count);
+        assert!(first.rust_overlay_delta.get().is_some());
+        drop(guard);
+        drop(first);
+        let second = open(&[]);
+        assert!(second.rust_overlay_delta.get().is_none());
+        assert!(second.rust_overlay_placement_delta().unwrap().is_none());
+        assert!(second.rust_overlay_delta.get().is_none());
+    }
+
     #[test]
     #[hardwon("#13329: replay callers classify the same comparison rows with different predicates")]
     fn replay_admission_empty_key_filters_the_ordered_sql_rows_per_caller() {
-        use brokk_bifrost_core::analyzer::project::{OverlayProject, TestProject};
-
         let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
         let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
-        let root = tempfile::tempdir().unwrap();
-        let project = OverlayProject::new(Arc::new(TestProject::new(root.path(), Language::Rust)));
-        for path in ["z.rs", "Cargo.toml", "a.rs"] {
-            assert!(project.set(root.path().join(path), path.to_owned()));
-        }
-        selection.capture_project_overlay_oids(&project).unwrap();
+        selection
+            .with_owned_temp_write(|connection| {
+                connection.execute_batch(
+                    "INSERT INTO temp.selected_resolution_overlay_masks(storage_language,persisted_relative_path,intent)
+                     VALUES('rust','a.rs','removal'),('rust','z.rs','removal'),('rust','Cargo.toml','removal')",
+                )?;
+                Ok(())
+            })
+            .unwrap();
         assert!(selection.retained().interior_certificates.main_is_readonly);
         selection.begin_stage_read().unwrap();
 
@@ -7213,10 +7923,15 @@ pub mod tests {
         );
         assert_replay_admission_stats(&selection, 1, 2, 0, 0);
 
-        let before = selection.binding_transaction_epoch.get();
-        assert!(project.clear(&root.path().join("Cargo.toml")));
-        selection.capture_project_overlay_oids(&project).unwrap();
-        assert_ne!(selection.binding_transaction_epoch.get(), before);
+        selection
+            .with_owned_temp_write(|connection| {
+                connection.execute(
+                    "DELETE FROM temp.selected_resolution_overlay_masks WHERE persisted_relative_path='Cargo.toml'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(
             selection
                 .selected_content_comparisons(&[], |_| true)
@@ -7413,7 +8128,6 @@ pub mod tests {
         assert_eq!(fence.temp_rollback_epoch, next.temp_rollback_epoch);
         assert_eq!(fence.temp_tx_commits, next.temp_tx_commits);
         assert_eq!(fence.stage_pause_epoch, next.stage_pause_epoch);
-        assert_eq!(fence.overlay_input_epoch, next.overlay_input_epoch);
         assert_eq!(fence.staged_read_epoch, next.staged_read_epoch);
         assert_ne!(fence.total_changes, next.total_changes);
         assert_replay_admission_stats(&selection, 3, 0, 0, 0);
@@ -7526,15 +8240,18 @@ pub mod tests {
     #[test]
     #[hardwon("#13329: refusing cached rows at either cap leaves the same SQL answer")]
     fn replay_admission_refusal_preserves_rows_and_shares_the_entry_budget() {
-        use brokk_bifrost_core::analyzer::project::{OverlayProject, TestProject};
-
         let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
         let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
-        let root = tempfile::tempdir().unwrap();
-        let project = OverlayProject::new(Arc::new(TestProject::new(root.path(), Language::Rust)));
-        assert!(project.set(root.path().join("a.rs"), "fn main() {}".into()));
-        selection.capture_project_overlay_oids(&project).unwrap();
         selection.begin_stage_read().unwrap();
+        selection
+            .with_owned_temp_write(|connection| {
+                connection.execute(
+                    "INSERT INTO temp.selected_resolution_overlay_masks(storage_language,persisted_relative_path,intent) VALUES('rust','a.rs','removal')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         {
             let mut memo = selection.replay_admission_memo.borrow_mut();
             memo.byte_cap = 1;
@@ -7586,6 +8303,148 @@ pub mod tests {
         assert_replay_admission_stats(&selection, 5, 1, 0, 4);
         selection.end_stage_read().unwrap();
         assert_eq!(selection.replay_admission_memo.borrow().used_bytes, 0);
+    }
+
+    #[test]
+    fn selected_read_memo_identity_tracks_reader_rebinding_and_retry() {
+        use brokk_bifrost_resolution::inventory::SelectedMountInventory;
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let cancellation = CancellationToken::new();
+        let open = || {
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+                .open_selected_resolution_mount_inventory(
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("fixture has selected inventory");
+            };
+            selection
+        };
+        let selection = open();
+        selection.begin_stage_read().unwrap();
+        let before = selection
+            .selected_read_memo_identity()
+            .unwrap()
+            .expect("pinned reader");
+        assert_eq!(
+            before,
+            selection
+                .selected_read_memo_identity()
+                .unwrap()
+                .expect("pinned reader")
+        );
+        selection.advance_binding_transaction_epoch();
+        let rebound = selection
+            .selected_read_memo_identity()
+            .unwrap()
+            .expect("pinned reader");
+        assert_ne!(before, rebound);
+        assert!(before.same_reader_snapshot(rebound));
+        selection.advance_read_snapshot_epoch();
+        let snapshot = selection
+            .selected_read_memo_identity()
+            .unwrap()
+            .expect("pinned reader");
+        assert_ne!(rebound, snapshot);
+        assert!(!rebound.same_reader_snapshot(snapshot));
+        selection.note_scope_narrowed(&[[1; 32]]);
+        let scoped = selection
+            .selected_read_memo_identity()
+            .unwrap()
+            .expect("pinned reader");
+        assert_ne!(snapshot, scoped);
+        assert!(snapshot.same_reader_snapshot(scoped));
+        selection.note_stage_content_commit();
+        let content = selection
+            .selected_read_memo_identity()
+            .unwrap()
+            .expect("pinned reader");
+        assert_ne!(scoped, content);
+        selection
+            .stage_direct_write_epoch
+            .set(selection.stage_direct_write_epoch.get() + 1);
+        let written = selection
+            .selected_read_memo_identity()
+            .unwrap()
+            .expect("pinned reader");
+        assert_ne!(content, written);
+        selection.end_stage_read().unwrap();
+        drop(selection);
+        let retry = open();
+        retry.begin_stage_read().unwrap();
+        assert_ne!(
+            before,
+            retry
+                .selected_read_memo_identity()
+                .unwrap()
+                .expect("fresh pinned reader"),
+            "a pooled/reopened reader has a distinct owner-minted authority"
+        );
+        retry.end_stage_read().unwrap();
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: deliberate rollback exercises reader continuity, not an answer read"
+    )]
+    fn owner_memo_identity_pins_current_publication_and_observes_rollback() {
+        use brokk_bifrost_resolution::inventory::SelectedMountInventory;
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let cancellation = CancellationToken::new();
+        let open = || {
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+                .open_selected_resolution_mount_inventory(
+                    &workspace,
+                    &snapshots,
+                    &[SelectedResolutionLanguage::new("go", Language::Go)],
+                    &[],
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("fixture has selected inventory");
+            };
+            selection
+        };
+        let selection = open();
+        store.advance_data_version_for_test();
+        selection.begin_stage_read().unwrap();
+        let pinned = selection
+            .selected_read_memo_identity()
+            .unwrap()
+            .expect("unrelated publication leaves selected authority current");
+        assert_eq!(
+            Some(pinned),
+            selection.selected_read_memo_identity().unwrap()
+        );
+        assert!(matches!(
+            selection.revalidate(&cancellation).unwrap(),
+            SelectedResolutionRevalidationOutcome::Current
+        ));
+        selection.connection().execute_batch("ROLLBACK").unwrap();
+        // Do NOT call observe_lost_read_snapshot first: mint/hit validation
+        // itself must notice the real SQLite continuity loss.
+        assert!(selection.selected_read_memo_identity().unwrap().is_none());
+        selection.end_stage_read().unwrap();
+        drop(selection);
+        let retry = open();
+        retry.begin_stage_read().unwrap();
+        let rebound = retry
+            .selected_read_memo_identity()
+            .unwrap()
+            .expect("fresh acquisition pins the same selected authority");
+        assert_ne!(
+            pinned, rebound,
+            "pooled reader reacquisition cannot reuse the old entry"
+        );
+        retry.end_stage_read().unwrap();
     }
 
     #[test]
@@ -7672,18 +8531,18 @@ pub mod tests {
             panic!("existing {language:?} interior must admit as selected content");
         };
         let witness = receipt.witness().clone();
-        let content = SelectedResolutionContentMountRequest {
-            publication: witness.clone(),
-            storage_language: storage_language.to_owned(),
-            generation: owner.generation,
-            file: WorkspaceFileRow {
+        let content = SelectedResolutionContentMountRequest::new(
+            witness.clone(),
+            WorkspaceFileRow {
                 rel_path: fixture_path,
                 blob_oid: key.oid,
                 decision: None,
             },
-            projection_digest: [0; 32],
-            overlay_authority: None,
-        };
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
         let mut old_content = CanonicalHasher::new(b"bifrost-content-mount-publication:v1");
         old_content.field("workspace", owner.workspace_id.as_str().as_bytes());
         old_content.field("language", owner.lang.as_bytes());
@@ -7743,7 +8602,7 @@ pub mod tests {
         old.field("relative_path", mount.persisted_relative_path.as_bytes());
         old.field("blob_id", &mount.blob_id.to_be_bytes());
         old.field("blob_oid", mount.blob_oid.as_bytes());
-        old.field("projection_digest", &mount.projection_digest);
+        old.field("projection_digest", &mount.projection_digest());
         old.field("interior_digest", &mount.interior_digest);
         old.field("producer_epoch", mount.producer_epoch.as_bytes());
         for (index, count) in mount.manifest_counts.values().iter().enumerate() {
@@ -7777,6 +8636,34 @@ pub mod tests {
         store: AnalyzerStore,
         language: Language,
     ) -> (AnalyzerStore, WorkspaceId, WorkspaceSnapshots) {
+        qualifier_completion_gap_fixture_with_source(store, language, false)
+    }
+
+    /// Add a complete Python source publication for readers that require it.
+    #[cfg(test)]
+    pub(crate) fn qualifier_completion_gap_fixture_with_source(
+        store: AnalyzerStore,
+        language: Language,
+        python_source: bool,
+    ) -> (AnalyzerStore, WorkspaceId, WorkspaceSnapshots) {
+        qualifier_completion_gap_fixture_with_source_identity(store, language, python_source, None)
+    }
+
+    #[cfg(test)]
+    fn qualifier_completion_gap_fixture_with_source_identity(
+        store: AnalyzerStore,
+        language: Language,
+        python_source: bool,
+        rust_identity: Option<
+            brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
+        >,
+    ) -> (AnalyzerStore, WorkspaceId, WorkspaceSnapshots) {
+        assert!(!python_source || language == Language::Python);
+        assert!(rust_identity.is_none() || language == Language::Rust);
+        let source_identity = python_source.then(|| {
+            brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(language)
+        });
+        let metadata_identity = source_identity.or(rust_identity);
         use super::super::resolution::{
             PreparedResolutionBundle, PreparedResolutionBundleRows, PreparedResolutionRow,
             PreparedResolutionValue, insert_prepared_bundle_tx,
@@ -7835,8 +8722,17 @@ pub mod tests {
         store.conn.execute(move |conn| {
             let tx = conn.transaction().unwrap();
             let blob_id = tx.query_row("SELECT id FROM blobs WHERE blob_oid=?1 AND lang=?2 AND parse_variant=x''", params![oid.to_string(), storage_language], |row| row.get::<_, i64>(0)).unwrap();
-            tx.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete) VALUES(?1,?2,0,'',0,0,0,0,0,0,0,0,1)", params![blob_id,storage_language]).unwrap();
-            assert!(insert_prepared_bundle_tx(&tx, blob_id, storage_language, &bundle, &CancellationToken::new()).unwrap());
+            tx.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,source_facts_version,python_source_version) VALUES(?1,?2,0,'',0,0,0,0,0,0,0,0,1,?3,?4)", params![blob_id,storage_language,metadata_identity.map(|identity| identity.facts_version),python_source.then_some(1)]).unwrap();
+            if let Some(identity) = source_identity {
+                let _owner = super::super::sealed_families::Scope::new(
+                    &tx, super::super::sealed_families::Owner::SourceFacts,
+                );
+                tx.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,structural_format_identity,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,?2,?3,0,0,0,0,0,0,0,1,0,'building')", params![blob_id,identity.facts_version,identity.witness.as_ref().map(|w| w.as_slice())]).unwrap();
+                tx.execute("INSERT INTO source_structural_facts(blob_id,nodes,roles,occurrence_roles,role_coverage) VALUES(?1,jsonb('[]'),jsonb('[]'),jsonb('[]'),jsonb('[]'))", [blob_id]).unwrap();
+                tx.execute("INSERT INTO source_language_manifests(family,blob_id,facts_version,logical_rows,payload_bytes) VALUES(6,?1,1,1,0)", [blob_id]).unwrap();
+                tx.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [blob_id]).unwrap();
+            }
+            assert!(insert_prepared_bundle_tx(&tx, blob_id, storage_language, &bundle, &mut Default::default(), &CancellationToken::new()).unwrap());
             tx.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,?2,?3,1)", params![writer_workspace, storage_language, generation.0]).unwrap();
             tx.execute("INSERT INTO workspace_heads(workspace_id,lang,generation,revision) VALUES(?1,?2,?3,1)", params![writer_workspace, storage_language, generation.0]).unwrap();
             tx.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,?2,?3,?4,?5,?6,1)", params![writer_workspace, storage_language, generation.0, fixture_path, oid.to_string(), "b".repeat(64)]).unwrap();
@@ -7852,6 +8748,158 @@ pub mod tests {
             },
         )]);
         (store, workspace_id, snapshots)
+    }
+
+    #[test]
+    #[hardwon("#16766: selected Rust reads admitted foreign structural witnesses")]
+    #[hardwon(
+        "#16766: module walk admission used different snapshots and called retired publications corrupt"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: the selected module-walk reader is not yet migrated to SelectedRead"
+    )]
+    fn rust_selected_reads_require_current_source_format() {
+        use brokk_bifrost_store_api::structural_vocabulary::structural_format_identity;
+        let identity = structural_format_identity(Language::Rust);
+        for case in ["current", "foreign", "malformed"] {
+            let foreign = case == "foreign";
+            let actual = if foreign {
+                let tag = brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity::TOKENIZED_MARKER;
+                let global = if identity.witness.is_some() {
+                    identity.facts_version - tag
+                } else {
+                    identity.facts_version
+                };
+                let witness = if identity.witness == Some([0x5a; 32]) {
+                    [0x5b; 32]
+                } else {
+                    [0x5a; 32]
+                };
+                brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity::new(
+                    global,
+                    Some(witness),
+                )
+            } else {
+                identity
+            };
+            let (store, workspace, snapshots) =
+                qualifier_completion_gap_fixture_with_source_identity(
+                    AnalyzerStore::open_ephemeral().unwrap(),
+                    Language::Rust,
+                    false,
+                    Some(actual),
+                );
+            let witness = actual.witness.map(|w| w.to_vec());
+            store.conn.execute_fixture(move |conn| {
+                let blob: i64 = conn.query_row("SELECT id FROM blobs WHERE lang='rust'", [], |row| row.get(0)).unwrap();
+                conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,structural_format_identity,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,?2,?3,0,0,0,0,0,0,0,1,0,'building')", params![blob, actual.facts_version, witness]).unwrap();
+                conn.execute("INSERT INTO source_rust_manifests(blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,macro_contexts_version,census_version,impl_count,boundary_count,arguments_version) VALUES(?1,1,0,0,0,0,2,4,0,1,1,1,1,0,0,1)", [blob] ).unwrap();
+                conn.execute("INSERT INTO source_rust_module_scopes(blob_id,ordinal,module_name,imports_macros) VALUES(?1,0,'',1)", [blob]).unwrap();
+                conn.execute("INSERT INTO source_rust_module_inventory(blob_id,ordinal,parent_scope_ordinal,module_name) VALUES(?1,0,0,'')", [blob]).unwrap();
+                conn.execute("INSERT INTO source_rust_item_syntax(blob_id,occurrence_id,has_error) VALUES(?1,0,0)", [blob]).unwrap();
+                conn.execute("INSERT INTO source_rust_item_contexts(blob_id,occurrence_id,ordinal,context_kind,start_byte,end_byte,provenance) VALUES(?1,0,0,0,0,0,0)", [blob]).unwrap();
+                conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [blob]).unwrap();
+            });
+            if case == "malformed" {
+                store.conn.execute_fixture(|conn| {
+                    conn.execute_batch("DROP TRIGGER source_fact_manifests_declared_fields_are_immutable; UPDATE source_fact_manifests SET structural_format_identity=x'01';").unwrap();
+                });
+            }
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+                .open_selected_resolution_mount_inventory(
+                    &workspace,
+                    &snapshots,
+                    &[SelectedResolutionLanguage::new("rust", Language::Rust)],
+                    &[],
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+            else {
+                panic!("fixture must produce selected inventory")
+            };
+            let oid = Oid::from_str("0000000000000000000000000000000000000001").unwrap();
+            assert_eq!(
+                selection.rust_fact_blob_published(oid).unwrap(),
+                case == "current"
+            );
+            assert_eq!(
+                selection.rust_root_has_parse_error(oid).unwrap(),
+                (case == "current").then_some(false)
+            );
+            let attributes = selection.rust_inner_attributes(oid);
+            if case == "current" {
+                assert!(attributes.unwrap().is_empty());
+            } else {
+                assert!(attributes.unwrap_err().is_missing_required_source_facts());
+            }
+            let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust");
+            assert!(selection.connection().is_autocommit());
+            let walk = super::super::read_rust_module_walk_facts_with_progress(
+                selection.connection(),
+                &key,
+                &mut |_| {
+                    assert!(!selection.connection().is_autocommit());
+                    Ok(())
+                },
+            );
+            assert!(selection.connection().is_autocommit());
+            match case {
+                "current" => {
+                    assert!(walk.is_ok());
+                    let transaction = selection.connection().unchecked_transaction().unwrap();
+                    assert!(
+                        super::super::read_rust_module_walk_facts_with_progress(
+                            &transaction,
+                            &key,
+                            &mut |_| {
+                                assert!(!transaction.is_autocommit());
+                                Ok(())
+                            },
+                        )
+                        .is_ok()
+                    );
+                    assert!(!transaction.is_autocommit());
+                    transaction.commit().unwrap();
+                    selection.begin_stage_read().unwrap();
+                    selection.pause_stage_read().unwrap();
+                    {
+                        let _lease = selection.source_fact_read_lease().unwrap();
+                        assert!(!selection.connection().is_autocommit());
+                    }
+                    assert!(selection.connection().is_autocommit());
+                    assert!(selection.stage_paused.get());
+                    selection.resume_stage_read().unwrap();
+                    selection.end_stage_read().unwrap();
+                    // A later epoch rotation retires the sealed publication;
+                    // it is unavailable, not corrupt.
+                    let key = key.clone();
+                    let error = store.conn.execute_fixture(move |conn| {
+                        conn.execute(
+                            "UPDATE analysis_epochs SET generation = generation + 1 WHERE lang = 'rust'",
+                            [],
+                        )
+                        .unwrap();
+                        super::super::read_rust_module_walk_facts_with_progress(
+                            conn,
+                            &key,
+                            &mut |_| Ok(()),
+                        )
+                        .expect_err("a retired publication must not be read")
+                    });
+                    assert!(error.is_missing_required_source_facts(), "{error}");
+                }
+                "foreign" => {
+                    let error = walk.expect_err("foreign module walk must be unavailable");
+                    assert!(error.is_missing_required_source_facts(), "{error}");
+                }
+                "malformed" => {
+                    let error = walk.expect_err("malformed format must be corrupt");
+                    assert!(error.is_corrupt(), "{error}");
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]
@@ -8332,6 +9380,73 @@ pub mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14266: harmless Main drift made every private scope reset rescan all mounts"
+    )]
+    fn scope_reset_after_main_drift_rejects_old_bindings() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture must open a selected inventory")
+        };
+        let meter =
+            Arc::new(brokk_bifrost_core::analyzer::carried_context::RustProducerMeter::new());
+        let _meter = meter.install();
+        store.advance_data_version_for_test();
+        assert!(matches!(
+            selection.revalidate(&cancellation).unwrap(),
+            SelectedResolutionRevalidationOutcome::Current
+        ));
+        selection.begin_stage_read().unwrap();
+        let original_scope = selection.scope_identity();
+        let original = selection.reader_binding().unwrap();
+        assert!(original.proves_main_selection());
+        assert!(selection.derivation_read_still_bound(&original));
+        for _ in 0..3 {
+            selection.narrow_scope_mounts(&[[1; 32]]).unwrap();
+            assert_ne!(selection.scope_identity(), original_scope);
+            assert!(!selection.derivation_read_still_bound(&original));
+            selection.reset_scope_mounts().unwrap();
+            assert_eq!(selection.scope_identity(), original_scope);
+            assert!(!selection.derivation_read_still_bound(&original));
+            assert_ne!(selection.reader_binding().unwrap(), original);
+            assert!(matches!(
+                selection.revalidate(&cancellation).unwrap(),
+                SelectedResolutionRevalidationOutcome::Current
+            ));
+        }
+        let scoped = meter.admission_performed();
+        assert_eq!(scoped.full_revalidations, 1);
+        assert_eq!(scoped.certificate_invalidations, 0);
+        assert_eq!(scoped.scope_narrows, 3);
+        assert_eq!(scoped.scope_resets, 3);
+        selection
+            .with_owned_temp_write(|conn| {
+                conn.execute_batch(RESET_SELECTED_RESOLUTION_SCOPE_SQL)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            selection.revalidate(&cancellation).unwrap(),
+            SelectedResolutionRevalidationOutcome::Current
+        ));
+        selection.end_stage_read().unwrap();
+        let admitted = meter.admission_performed();
+        assert_eq!(admitted.full_revalidations, 2);
+        assert_eq!(admitted.certificate_invalidations, 1);
+    }
+
+    #[test]
     fn reader_binding_tracks_reader_stage_and_transaction_lifetime() {
         use brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationRevision;
 
@@ -8380,7 +9495,7 @@ pub mod tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#15384: a request inventory can outlive its SQL snapshot and cannot suppress raw attribution"
+        "#15384+#11698: request inventory roster reuse cannot outlive its snapshot or suppress raw attribution"
     )]
     #[expect(
         clippy::disallowed_methods,
@@ -8400,7 +9515,7 @@ pub mod tests {
         struct Observer(AtomicU64);
         impl AttributionFrame for Observer {
             fn mark_unattributed(&self, sql: &str, _: Option<&'static str>, _: ConnectionTag) {
-                if sql.contains("FROM rust_crate_versions cv LEFT JOIN") {
+                if sql.contains("FROM temp.selected_rust_roster_bindings binding") {
                     self.0.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -8456,24 +9571,6 @@ pub mod tests {
                 ],
             )
             .unwrap();
-        writer
-            .execute(
-                "INSERT INTO rust_crate_topologies
-             (topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,edition,
-              prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state,
-              broad_complete,broad_partial_scope,workspace_root_dir)
-             SELECT 1, zeroblob(32), ?1, epoch,
-                    'lib','fixture','2021','std',jsonb('[]'),1,zeroblob(32),'complete',
-                    1,'manifest','src'
-             FROM analysis_epochs WHERE lang='rust'",
-                [unit],
-            )
-            .unwrap();
-        writer.execute(
-            "INSERT INTO rust_crate_versions(workspace_id,lang,generation,crate_key,valid_from,topology_id)
-             VALUES (?1,'rust',?2,?3,?4,1)",
-            params![workspace.0, snapshot.generation.0, unit, snapshot.revision],
-        ).unwrap();
         writer.execute(
             "INSERT INTO resolution_unit_summaries
              (summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,
@@ -8490,17 +9587,50 @@ pub mod tests {
         writer
             .execute(
                 "INSERT INTO rust_resolution_unit_summary_versions
-             (workspace_id,lang,generation,unit_key,valid_from,summary_id,topology_id)
-             VALUES (?1,'rust',?2,?3,?4,1,1)",
+             (workspace_id,lang,generation,unit_key,valid_from,summary_id)
+             VALUES (?1,'rust',?2,?3,?4,1)",
                 params![workspace.0, snapshot.generation.0, unit, snapshot.revision],
             )
             .unwrap();
         writer.execute(
             "INSERT INTO rust_resolution_unit_summary_contexts
-             (summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable,broad_complete)
-             VALUES (1,'lib','fixture','2021','std',jsonb('[]'),1,0,1)",
+             (summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable,broad_complete,broad_partial_scope,workspace_root_dir)
+             VALUES (1,'lib','fixture','2021','std',jsonb('[]'),1,0,1,'manifest','src')",
             [],
         ).unwrap();
+        for roster in ["cargo", "detached"] {
+            writer
+                .execute(
+                    "INSERT INTO rust_unit_manifest_binding_receipts
+                     (workspace_id,lang,generation,revision,roster,derivation_identity,discovery_complete)
+                     VALUES (?1,'rust',?2,?3,?4,?5,1)",
+                    params![
+                        workspace.0,
+                        snapshot.generation.0,
+                        snapshot.revision,
+                        roster,
+                        rust_unit_summary_derivation_identity().as_slice()
+                    ],
+                )
+                .unwrap();
+        }
+        writer
+            .execute(
+                "INSERT INTO rust_unit_manifest_bindings
+                 (workspace_id,lang,generation,unit_key,valid_from,eligible)
+                 VALUES (?1,'rust',?2,?3,?4,1)",
+                params![workspace.0, snapshot.generation.0, unit, snapshot.revision],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO rust_summary_coordinate_families VALUES (1,'placement_impl',?1)",
+                [
+                    crate::analyzer::store::surface_relations::surface_list_digest("rust")
+                        .as_slice(),
+                ],
+            )
+            .unwrap();
 
         let cancellation = CancellationToken::new();
         let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
@@ -8543,6 +9673,7 @@ pub mod tests {
                 assert_eq!(
                     *expected,
                     RustSelectedUnitsPublication::Published {
+                        discovery_complete: true,
                         partial: if partial && i % 2 == 0 {
                             vec![unit]
                         } else {
@@ -8562,6 +9693,51 @@ pub mod tests {
             assert_eq!(runs(), (uncached.0 + 1, uncached.1 + i32::from(partial)));
         };
 
+        let roster_runs = super::super::rust_roster_state_runs;
+        let ask_operation = |operation| match operation {
+            0 => {
+                selection.rust_selected_units_known(snapshot).unwrap();
+            }
+            1 => {
+                selection.rust_unit_availability(snapshot, &unit).unwrap();
+            }
+            2 => {
+                selection
+                    .rust_file_unit_availability(snapshot, "src/f0.rs")
+                    .unwrap();
+            }
+            3 => {
+                selection
+                    .rust_file_unit_availability_all(snapshot, "src/f0.rs")
+                    .unwrap();
+            }
+            4 => {
+                assert!(
+                    selection
+                        .rust_unit_inputs(snapshot, &[8; 32])
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            5 => {
+                selection
+                    .rust_name_unit_availability(snapshot, "fixture")
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        };
+        let all_six = || {
+            for operation in 0..6 {
+                ask_operation(operation);
+            }
+        };
+        let before_roster = roster_runs();
+        all_six();
+        assert!(
+            roster_runs() >= before_roster + 3,
+            "autocommit reads the roster for operations requiring it"
+        );
+
         let before = runs();
         ask(&paths[0]);
         ask(&paths[1]);
@@ -8579,10 +9755,31 @@ pub mod tests {
                 .unwrap()
                 .is_established()
         );
+        for operation in 0..6 {
+            *selection.rust_membership_memo.borrow_mut() = None;
+            let before_roster = roster_runs();
+            ask_operation(operation);
+            assert_eq!(
+                roster_runs(),
+                before_roster + 1,
+                "operation {operation} enters the pinned roster memo"
+            );
+        }
+        *selection.rust_membership_memo.borrow_mut() = None;
+        let before_roster = roster_runs();
+        all_six();
+        all_six();
+        assert_eq!(
+            roster_runs(),
+            before_roster + 1,
+            "all six share one verified roster in the pinned read"
+        );
+        *selection.rust_membership_memo.borrow_mut() = None;
         check_paths(false);
         assert_eq!(
             selection.rust_selected_units_known(snapshot).unwrap(),
             RustSelectedUnitsPublication::Published {
+                discovery_complete: true,
                 partial: Vec::new()
             },
         );
@@ -8590,6 +9787,13 @@ pub mod tests {
         let observer = Arc::new(Observer::default());
         {
             let _frame = enter_frame(observer.clone());
+            let before_roster = roster_runs();
+            all_six();
+            assert!(
+                roster_runs() >= before_roster + 3,
+                "unattributed capture reads live"
+            );
+            observer.0.store(0, Ordering::Relaxed);
             let before = runs();
             ask(&paths[0]);
             ask(&paths[1]);
@@ -8618,16 +9822,24 @@ pub mod tests {
             "UPDATE rust_resolution_unit_summary_contexts SET broad_complete=0 WHERE summary_id=1",
             [],
         ).unwrap();
+        let before_roster = roster_runs();
+        all_six();
+        assert!(
+            roster_runs() >= before_roster + 3,
+            "paused read observes the writer commit"
+        );
         let before = runs();
         assert_eq!(
             ask(&paths[0]),
             RustSelectedUnitsPublication::Published {
+                discovery_complete: true,
                 partial: vec![unit]
             }
         );
         assert_eq!(
             ask(&paths[1]),
             RustSelectedUnitsPublication::Published {
+                discovery_complete: true,
                 partial: Vec::new()
             }
         );
@@ -8646,6 +9858,30 @@ pub mod tests {
         assert!(selection.rust_selected_units_known(&other).is_err());
         assert!(selection.rust_membership_memo.borrow().is_none());
         check_paths(true);
+        struct ResetIdentity;
+        impl Drop for ResetIdentity {
+            fn drop(&mut self) {
+                super::super::rust_crates::set_derivation_identity(None);
+            }
+        }
+        let _reset_identity = ResetIdentity;
+        let before_roster = roster_runs();
+        super::super::rust_crates::set_derivation_identity(Some([0x91; 32]));
+        assert!(matches!(
+            selection.rust_selected_units_known(snapshot).unwrap(),
+            RustSelectedUnitsPublication::Unpublished(_)
+        ));
+        assert_eq!(
+            roster_runs(),
+            before_roster + 1,
+            "identity override requires a fresh roster check"
+        );
+        super::super::rust_crates::set_derivation_identity(None);
+        assert!(matches!(
+            selection.rust_selected_units_known(snapshot).unwrap(),
+            RustSelectedUnitsPublication::Published { .. }
+        ));
+        assert_eq!(roster_runs(), before_roster + 2);
         selection.end_stage_read().unwrap();
         assert!(selection.rust_membership_memo.borrow().is_none());
     }
@@ -8672,6 +9908,18 @@ pub mod tests {
         let _ = take_derivation_binding_computes_for_test();
         let first = selection.derivation_reader_binding().unwrap();
         assert!(first.is_established());
+        // Even if an obsolete slot survives a late cleanup, a new binding
+        // cannot observe its value.
+        *selection.rust_configuration_preparation.borrow_mut() = Some((
+            super::super::reader_binding::ReaderBinding::unestablished(),
+            Box::new(Some(7usize)),
+        ));
+        assert_eq!(
+            selection
+                .with_rust_configuration_preparation(&first, |value: &mut Option<usize>| *value)
+                .unwrap(),
+            None
+        );
         assert_eq!(take_derivation_binding_computes_for_test(), 1);
         assert_eq!(first, selection.derivation_reader_binding().unwrap());
         assert_eq!(take_derivation_binding_computes_for_test(), 0);
@@ -8686,6 +9934,92 @@ pub mod tests {
         let resumed = selection.derivation_reader_binding().unwrap();
         assert!(resumed.is_established());
         assert_ne!(first, resumed);
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    fn rust_configuration_slot_read_loss_refuses_outer_result_and_preserves_new_fence() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture must have a selected inventory");
+        };
+        selection.begin_stage_read().unwrap();
+        let first = selection.derivation_reader_binding().unwrap();
+        let mut outer_result = None;
+        let answer = selection
+            .with_rust_configuration_preparation_slot(|| Box::new(1usize), &mut |erased| {
+                *erased.downcast_mut::<usize>().unwrap() = 99;
+                selection.pause_stage_read().unwrap();
+                selection.resume_stage_read().unwrap();
+                let new_binding = selection.derivation_reader_binding().unwrap();
+                assert_ne!(first, new_binding);
+                selection
+                    .with_rust_configuration_preparation_slot(|| Box::new(2usize), &mut |nested| {
+                        *nested.downcast_mut::<usize>().unwrap() = 42
+                    })
+                    .unwrap();
+                outer_result = Some(99usize);
+            })
+            .map(|()| outer_result);
+        assert!(
+            answer.is_err(),
+            "an outer result from the invalidated fence must not be used"
+        );
+        let mut current = None;
+        selection
+            .with_rust_configuration_preparation_slot(|| Box::new(3usize), &mut |erased| {
+                current = Some(*erased.downcast_mut::<usize>().unwrap())
+            })
+            .unwrap();
+        assert_eq!(current, Some(42), "the new-fence nested value wins");
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    fn rust_configuration_slot_nested_visit_keeps_inner_preparation() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture must have a selected inventory");
+        };
+        selection.begin_stage_read().unwrap();
+        selection
+            .with_rust_configuration_preparation_slot(|| Box::new(1usize), &mut |_| {
+                selection
+                    .with_rust_configuration_preparation_slot(|| Box::new(2usize), &mut |nested| {
+                        *nested.downcast_mut::<usize>().unwrap() = 42
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+        let mut current = None;
+        selection
+            .with_rust_configuration_preparation_slot(|| Box::new(3usize), &mut |erased| {
+                current = Some(*erased.downcast_mut::<usize>().unwrap())
+            })
+            .unwrap();
+        assert_eq!(current, Some(42));
         selection.end_stage_read().unwrap();
     }
 
@@ -8912,7 +10246,7 @@ pub mod tests {
             _owner: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
             _revision: &dyn std::any::Any,
             _authority: &dyn std::any::Any,
-            _inventory: &SelectedResolutionMountInventory<'_>,
+            _inventory: &dyn brokk_bifrost_resolution::inventory::SelectedMountInventory,
         ) -> bool {
             true
         }
@@ -8932,7 +10266,7 @@ pub mod tests {
         }
         fn record_selected_derivation(
             &self,
-            _inventory: &SelectedResolutionMountInventory<'_>,
+            _inventory: &dyn brokk_bifrost_resolution::inventory::SelectedMountInventory,
             _kind: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
             _question: &brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationQuestion,
         ) {
@@ -9206,6 +10540,40 @@ pub mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#16325: test exercises mutation fences and their raw connection"
+    )]
+    fn rust_reason_coordinates_follow_mount_mutation_and_rollback() {
+        use super::super::resolution_operation::rust_reason_identity::normalize_blob_for_identity;
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+        selection.begin_operation_reads();
+        let conn = selection.connection();
+        let blob: i64 = conn.query_row("SELECT blob_id FROM temp.selected_resolution_mounts WHERE persisted_relative_path='fixture.go'", [], |r| r.get(0)).unwrap();
+        let coordinate = || {
+            normalize_blob_for_identity(conn, selection.rust_reason_coordinates(), blob, None)
+                .unwrap()
+                .to_json()
+        };
+        assert!(coordinate()["paths"].to_string().contains("fixture.go"));
+        selection
+            .with_schema_mutation(drop_selected_mount_guards_for_test)
+            .unwrap();
+        selection
+            .with_schema_mutation(|c| Ok(c.execute_batch("SAVEPOINT coordinates_probe")?))
+            .unwrap();
+        selection.with_owned_temp_write(|c| { c.execute("DELETE FROM temp.selected_resolution_mounts WHERE persisted_relative_path='fixture.go'", [])?; Ok(()) }).unwrap();
+        assert!(!coordinate()["paths"].to_string().contains("fixture.go"));
+        selection
+            .with_schema_mutation(|c| {
+                Ok(c.execute_batch("ROLLBACK TO coordinates_probe; RELEASE coordinates_probe")?)
+            })
+            .unwrap();
+        assert!(coordinate()["paths"].to_string().contains("fixture.go"));
+    }
+
+    #[test]
     fn selection_stable_memo_does_not_replay_across_generic_owned_temp_transaction_commit() {
         let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
         let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
@@ -9310,6 +10678,1541 @@ pub mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15495: with_context_publication_transaction must not conceal scratch-table trigger or in-tx DDL side-effects"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn context_publication_transaction_gates_scratch_trigger_and_ddl_side_effects() {
+        // Case A: pre-existing TEMP trigger on selected_resolution_contexts
+        // installed via with_schema_mutation mutates selected_resolution_mounts
+        // during with_context_publication_transaction, then is dropped.
+        // The transaction must NOT preserve selection_schema_loan, must NOT
+        // credit context_publication_tx_commits, and must NOT absorb the
+        // trigger's row changes into committed_request_changes.
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let services = CountingSelectionServices::default();
+            let warm_read = super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            );
+            let fresh_read = super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            );
+            assert!(
+                warm_read
+                    .mount_by_path(Language::Go, "fixture.go")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(selection.selection_schema_loan.get().is_some());
+
+            selection
+                .with_schema_mutation(|connection| {
+                    drop_selected_mount_guards_for_test(connection)?;
+                    connection.execute_batch(
+                        "CREATE TEMP TRIGGER probe_ctx_mutates_mounts
+                         AFTER INSERT ON selected_resolution_contexts
+                         BEGIN
+                           DELETE FROM selected_resolution_mounts;
+                         END;",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let context_id = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_contexts(context_id) VALUES(?1)",
+                        [context_id],
+                    )?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+
+            let prims = selection.mutation_primitives();
+            assert!(
+                selection.selection_schema_loan.get().is_none(),
+                "Case A: context publication with scratch trigger must not preserve selection_schema_loan"
+            );
+            assert_eq!(
+                prims.context_publication_tx_commits, 0,
+                "Case A: untrusted context publication must not credit context_publication_tx_commits"
+            );
+            assert_eq!(prims.temp_tx_commits, 1);
+            assert!(
+                selection.read_change_stamp().unwrap().unowned_changes > 0,
+                "Case A: untrusted context publication must not absorb trigger row changes into committed_request_changes"
+            );
+            assert!(
+                !selection
+                    .retained()
+                    .is_current(selection.connection())
+                    .unwrap(),
+                "Case A: poisoned retained selection must not report is_current"
+            );
+
+            // Even after dropping the trigger, stale memos must not replay.
+            selection
+                .with_schema_mutation(|connection| {
+                    connection.execute_batch("DROP TRIGGER temp.probe_ctx_mutates_mounts")?;
+                    Ok(())
+                })
+                .unwrap();
+            let warm_after = warm_read.mount_by_path(Language::Go, "fixture.go").unwrap();
+            let fresh_after = fresh_read
+                .mount_by_path(Language::Go, "fixture.go")
+                .unwrap();
+            assert!(fresh_after.is_none());
+            assert_eq!(
+                warm_after, fresh_after,
+                "Case A: stale selection-stable memo must not replay after trigger-mutated context publication"
+            );
+            selection.end_stage_read().unwrap();
+        }
+
+        // Case B: out-of-band TEMP trigger on selected_resolution_context_paths
+        // installed WITHOUT with_schema_mutation while begin_operation_reads()
+        // and selection_schema_loan are both warm.
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let services = CountingSelectionServices::default();
+            let warm_read = super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            );
+            let fresh_read = super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            );
+            assert!(
+                warm_read
+                    .mount_by_path(Language::Go, "fixture.go")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(selection.selection_schema_loan.get().is_some());
+
+            // Bypass with_schema_mutation so temp_ddl_epoch and the cached
+            // operation_change_stamp remain unchanged while temp.schema_version moves.
+            drop_selected_mount_guards_for_test(selection.connection()).unwrap();
+            selection
+                .connection()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER probe_ctx_paths_mutates_mounts
+                     AFTER INSERT ON selected_resolution_context_paths
+                     BEGIN
+                       DELETE FROM selected_resolution_mounts;
+                     END;",
+                )
+                .unwrap();
+
+            let context_id = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_contexts(context_id) VALUES(?1)",
+                        [context_id],
+                    )?;
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_context_paths(
+                             context_id, host_ordinal, path, start_node, end_node, body
+                         ) VALUES(?1, 0, 0, 1, 1, jsonb('[]'))",
+                        [context_id],
+                    )?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+
+            let prims = selection.mutation_primitives();
+            assert!(
+                selection.selection_schema_loan.get().is_none(),
+                "Case B: out-of-band scratch trigger must invalidate selection_schema_loan"
+            );
+            assert_eq!(
+                prims.context_publication_tx_commits, 0,
+                "Case B: out-of-band scratch trigger must block context_publication_tx_commits credit"
+            );
+            assert!(
+                selection.read_change_stamp().unwrap().unowned_changes > 0,
+                "Case B: out-of-band scratch trigger row changes must stay unowned"
+            );
+            assert!(
+                !selection
+                    .retained()
+                    .is_current(selection.connection())
+                    .unwrap(),
+                "Case B: poisoned retained selection must not report is_current"
+            );
+            let warm_after = warm_read.mount_by_path(Language::Go, "fixture.go").unwrap();
+            let fresh_after = fresh_read
+                .mount_by_path(Language::Go, "fixture.go")
+                .unwrap();
+            assert!(fresh_after.is_none());
+            assert_eq!(
+                warm_after, fresh_after,
+                "Case B: warm read must not replay stale memo after out-of-band trigger mutation"
+            );
+            selection.end_stage_read().unwrap();
+        }
+
+        // Case C: in-transaction CREATE TEMP TRIGGER + INSERT + DROP TRIGGER
+        // inside with_context_publication_transaction while selection_schema_loan
+        // and operation_change_stamp are warm and clean before entry.
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let services = CountingSelectionServices::default();
+            let warm_read = super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            );
+            let fresh_read = super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            );
+            assert!(
+                warm_read
+                    .mount_by_path(Language::Go, "fixture.go")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(selection.selection_schema_loan.get().is_some());
+
+            let ddl_before = selection.mutation_primitives().temp_ddl_epoch;
+            let context_id = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    drop_selected_mount_guards_for_test(connection)?;
+                    connection.execute_batch(
+                        "CREATE TEMP TRIGGER probe_in_tx_ctx_mutates_mounts
+                         AFTER INSERT ON selected_resolution_contexts
+                         BEGIN
+                           DELETE FROM selected_resolution_mounts;
+                         END;",
+                    )?;
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_contexts(context_id) VALUES(?1)",
+                        [context_id],
+                    )?;
+                    connection.execute_batch("DROP TRIGGER temp.probe_in_tx_ctx_mutates_mounts")?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+
+            let prims = selection.mutation_primitives();
+            assert!(
+                selection.selection_schema_loan.get().is_none(),
+                "Case C: in-transaction DDL must invalidate selection_schema_loan"
+            );
+            assert!(
+                prims.temp_ddl_epoch > ddl_before,
+                "Case C: in-transaction DDL must advance temp_ddl_epoch"
+            );
+            assert_eq!(
+                prims.context_publication_tx_commits, 0,
+                "Case C: in-transaction DDL must block context_publication_tx_commits credit"
+            );
+            assert!(
+                selection.read_change_stamp().unwrap().unowned_changes > 0,
+                "Case C: in-transaction trigger row changes must stay unowned"
+            );
+            assert!(
+                !selection
+                    .retained()
+                    .is_current(selection.connection())
+                    .unwrap(),
+                "Case C: poisoned retained selection must not report is_current"
+            );
+            let warm_after = warm_read.mount_by_path(Language::Go, "fixture.go").unwrap();
+            let fresh_after = fresh_read
+                .mount_by_path(Language::Go, "fixture.go")
+                .unwrap();
+            assert!(fresh_after.is_none());
+            assert_eq!(
+                warm_after, fresh_after,
+                "Case C: warm read must not replay stale memo after in-tx create/fire/drop trigger"
+            );
+            selection.end_stage_read().unwrap();
+        }
+
+        // Case D: warm selection_schema_loan + begin_operation_reads() followed
+        // by raw unaccounted TEMP DDL (CREATE TEMP TRIGGER) committed inside a
+        // macro-frontier capability savepoint must invalidate the warm loan and
+        // operation_change_stamp so subsequent reads see the active scratch
+        // trigger and refuse to seed or replay selection-stable memos.
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let services = CountingSelectionServices::default();
+            let warm_read = super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            );
+            let fresh_read = super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            );
+            assert!(
+                warm_read
+                    .mount_by_path(Language::Go, "fixture.go")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(selection.selection_schema_loan.get().is_some());
+            {
+                let mut macro_cap = selection.begin_macro_frontier_staging();
+                selection
+                    .with_macro_frontier_temp_transaction(&macro_cap, |connection| {
+                        drop_selected_mount_guards_for_test(connection)?;
+                        connection.execute_batch(
+                            "CREATE TEMP TRIGGER probe_cap_scope_mutates_mounts
+                             AFTER INSERT ON selected_resolution_scope_mounts
+                             BEGIN
+                               DELETE FROM selected_resolution_mounts;
+                             END;",
+                        )?;
+                        Ok(SelectedResolutionTempTransaction::Commit(()))
+                    })
+                    .unwrap();
+                macro_cap.commit_clean();
+            }
+            assert!(
+                selection.selection_schema_loan.get().is_none(),
+                "Case D: raw TEMP DDL inside capability savepoint must invalidate warm selection_schema_loan"
+            );
+            assert!(
+                selection.selection_stable_read_epoch().unwrap().is_none(),
+                "Case D: scratch trigger committed in capability savepoint must disable selection-stable memos"
+            );
+            assert!(
+                warm_read
+                    .mount_by_path(Language::Go, "fixture.go")
+                    .unwrap()
+                    .is_some()
+            );
+            selection.reset_scope_mounts().unwrap();
+            let warm_after = warm_read.mount_by_path(Language::Go, "fixture.go").unwrap();
+            let fresh_after = fresh_read
+                .mount_by_path(Language::Go, "fixture.go")
+                .unwrap();
+            assert!(fresh_after.is_none());
+            assert_eq!(
+                warm_after, fresh_after,
+                "Case D: warm read must not seed or replay memo while capability-created scratch trigger is active"
+            );
+            selection.end_stage_read().unwrap();
+        }
+
+        // Case E: cold selection_schema_loan (None) with warm operation_change_stamp
+        // followed by raw unaccounted TEMP DDL committed inside a macro-frontier
+        // capability savepoint must still advance temp_ddl_epoch and clear
+        // operation_change_stamp so subsequent reads see the active scratch
+        // trigger and refuse to seed or replay selection-stable memos (#15709).
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let _ = selection.read_change_stamp().unwrap();
+            assert!(
+                selection.selection_schema_loan.get().is_none(),
+                "Case E setup: selection_schema_loan must be cold"
+            );
+            assert!(
+                selection
+                    .operation_change_stamp
+                    .as_ref()
+                    .is_some_and(|memo| memo.get().is_some()),
+                "Case E setup: operation_change_stamp must be warm"
+            );
+            let ddl_before = selection.mutation_primitives().temp_ddl_epoch;
+            {
+                let mut macro_cap = selection.begin_macro_frontier_staging();
+                selection
+                    .with_macro_frontier_temp_transaction(&macro_cap, |connection| {
+                        drop_selected_mount_guards_for_test(connection)?;
+                        connection.execute_batch(
+                            "CREATE TEMP TRIGGER probe_cold_cap_scope_mutates_mounts
+                             AFTER INSERT ON selected_resolution_scope_mounts
+                             BEGIN
+                               DELETE FROM selected_resolution_mounts;
+                             END;",
+                        )?;
+                        Ok(SelectedResolutionTempTransaction::Commit(()))
+                    })
+                    .unwrap();
+                macro_cap.commit_clean();
+            }
+            assert!(
+                selection.mutation_primitives().temp_ddl_epoch > ddl_before,
+                "Case E: raw TEMP DDL inside cold capability savepoint must advance temp_ddl_epoch"
+            );
+            assert!(
+                selection
+                    .operation_change_stamp
+                    .as_ref()
+                    .is_some_and(|memo| memo.get().is_none()),
+                "Case E: raw TEMP DDL inside cold capability savepoint must clear operation_change_stamp"
+            );
+            assert!(
+                selection.selection_stable_read_epoch().unwrap().is_none(),
+                "Case E: scratch trigger committed in cold capability savepoint must disable selection-stable memos"
+            );
+            selection.end_stage_read().unwrap();
+        }
+
+        // Case F: TEMP DDL on an unrelated scratch table executed through the
+        // production schema-mutation boundary (`with_schema_mutation`, statically
+        // enforced by `schema_mutation_boundary_tests`) before entering
+        // `with_context_publication_transaction` while `selection_schema_loan` is
+        // warm invalidates `selection_schema_loan` and prevents subsequent
+        // selection-stable reads from replaying stale memos even after a clean
+        // context publication.
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let services = CountingSelectionServices::default();
+            let warm_read = super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            );
+            assert!(
+                warm_read
+                    .mount_by_path(Language::Go, "fixture.go")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(selection.selection_schema_loan.get().is_some());
+
+            selection
+                .with_schema_mutation(|connection| {
+                    connection.execute_batch(
+                        "CREATE TEMP TRIGGER probe_accounted_scope_trigger
+                         AFTER INSERT ON selected_resolution_scope_mounts
+                         BEGIN
+                           SELECT 1;
+                         END;",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            assert!(
+                selection.selection_schema_loan.get().is_none(),
+                "Case F: with_schema_mutation must invalidate selection_schema_loan"
+            );
+
+            // Even after a clean context publication that never touches
+            // selected_resolution_scope_mounts, selection-stable memos stay disabled.
+            let context_id = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_contexts(context_id) VALUES(?1)",
+                        [context_id],
+                    )?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+
+            assert!(
+                selection.selection_schema_loan.get().is_none(),
+                "Case F: clean context publication must not restore an invalidated selection_schema_loan"
+            );
+            assert!(
+                selection.selection_stable_read_epoch().unwrap().is_none(),
+                "Case F: scratch trigger on selected_resolution_scope_mounts must disable selection-stable memos"
+            );
+            selection.end_stage_read().unwrap();
+        }
+
+        // Case G: on a trigger-free connection (including when the observer is
+        // already installed from an earlier clean publication so MODE_IDLE skips
+        // inspection), a non-context write statement prepared and cached BEFORE
+        // entering with_context_publication_transaction and reused inside the
+        // publication closure must still be audited by the dry-run re-audit and
+        // rejected as untrusted (cannot conceal scratch/mount writes behind
+        // context_publication_tx_commits or account_committed_request_changes).
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let services = CountingSelectionServices::default();
+            // Warm the observer via an initial clean publication so the second
+            // publication exercises the warm-observer reuse path (no install expiry).
+            let warm_ctx = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_contexts(context_id) VALUES(?1)",
+                        [warm_ctx],
+                    )?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            assert_eq!(
+                selection
+                    .mutation_primitives()
+                    .context_publication_tx_commits,
+                1
+            );
+            let warm_read = super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            );
+            assert!(
+                warm_read
+                    .mount_by_path(Language::Go, "fixture.go")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(selection.selection_schema_loan.get().is_some());
+
+            // Pre-prepare and cache a non-context write in MODE_IDLE on a
+            // trigger-free connection with an already-installed observer.
+            const CACHED_SCOPE_WRITE: &str = "INSERT OR IGNORE INTO temp.selected_resolution_scope_mounts(mount_ordinal) VALUES(?1)";
+            {
+                let _stmt = selection
+                    .connection()
+                    .prepare_cached(CACHED_SCOPE_WRITE)
+                    .unwrap();
+            }
+
+            let context_id = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_contexts(context_id) VALUES(?1)",
+                        [context_id],
+                    )?;
+                    connection
+                        .prepare_cached(CACHED_SCOPE_WRITE)?
+                        .execute([999_999_i64])?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+
+            let prims = selection.mutation_primitives();
+            assert!(
+                selection.selection_schema_loan.get().is_none(),
+                "Case G: reused pre-prepared non-context write must invalidate selection_schema_loan"
+            );
+            assert_eq!(
+                prims.context_publication_tx_commits, 1,
+                "Case G: reused pre-prepared non-context write must block additional context_publication_tx_commits credit"
+            );
+            assert!(
+                selection.read_change_stamp().unwrap().unowned_changes > 0,
+                "Case G: reused pre-prepared non-context write must stay unowned"
+            );
+            selection.end_stage_read().unwrap();
+        }
+
+        // Case H: a TEMP DDL statement prepared in MODE_IDLE BEFORE entering a
+        // MacroFrontier capability savepoint (even when the observer was already
+        // installed so no install-time expiration fires) and executed inside the
+        // savepoint must still be caught at use time by dry-run re-audit,
+        // advance temp_ddl_epoch, invalidate selection_schema_loan, and prevent
+        // stale memo replay.
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            // Warm the observer via a clean capability savepoint so pre_prepared_ddl
+            // is prepared while the observer is already installed in MODE_IDLE.
+            {
+                let mut warm_cap = selection.begin_macro_frontier_staging();
+                selection
+                    .with_macro_frontier_temp_transaction(&warm_cap, |_connection| {
+                        Ok(SelectedResolutionTempTransaction::Commit(()))
+                    })
+                    .unwrap();
+                warm_cap.commit_clean();
+            }
+            let services = CountingSelectionServices::default();
+            let warm_read = super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            );
+            assert!(
+                warm_read
+                    .mount_by_path(Language::Go, "fixture.go")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(selection.selection_schema_loan.get().is_some());
+
+            let mut pre_prepared_ddl = selection
+                .connection()
+                .prepare(
+                    "CREATE TEMP TRIGGER probe_preprepared_cap_trigger
+                     AFTER INSERT ON selected_resolution_scope_mounts
+                     BEGIN
+                       SELECT 1;
+                     END;",
+                )
+                .unwrap();
+            let _ = selection.read_change_stamp().unwrap();
+
+            let ddl_before = selection.mutation_primitives().temp_ddl_epoch;
+            {
+                let mut macro_cap = selection.begin_macro_frontier_staging();
+                selection
+                    .with_macro_frontier_temp_transaction(&macro_cap, |_connection| {
+                        pre_prepared_ddl.execute([])?;
+                        Ok(SelectedResolutionTempTransaction::Commit(()))
+                    })
+                    .unwrap();
+                macro_cap.commit_clean();
+            }
+            drop(pre_prepared_ddl);
+
+            assert!(
+                selection.mutation_primitives().temp_ddl_epoch > ddl_before,
+                "Case H: pre-prepared TEMP DDL executed in capability savepoint must advance temp_ddl_epoch"
+            );
+            assert!(
+                selection.selection_schema_loan.get().is_none(),
+                "Case H: pre-prepared TEMP DDL executed in capability savepoint must invalidate selection_schema_loan"
+            );
+            assert!(
+                selection.selection_stable_read_epoch().unwrap().is_none(),
+                "Case H: pre-prepared TEMP trigger executed in capability savepoint must disable selection-stable memos"
+            );
+            selection.end_stage_read().unwrap();
+        }
+
+        // Case I: dry-run re-audit of unverified SQL must deny disallowed
+        // prepare-time PRAGMAs (such as `busy_timeout`) so re-auditing a
+        // 100 -> 200 -> 100 sequence never reapplies 200 to the connection.
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let original_timeout: i64 = selection
+                .connection()
+                .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                .unwrap();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.execute_batch(
+                        "PRAGMA busy_timeout = 100;
+                         PRAGMA busy_timeout = 200;
+                         PRAGMA busy_timeout = 100;",
+                    )?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            let timeout_after: i64 = selection
+                .connection()
+                .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                timeout_after, 100,
+                "Case I: dry-run SQL re-audit must not reapply PRAGMA busy_timeout = 200"
+            );
+            assert_eq!(
+                selection
+                    .mutation_primitives()
+                    .context_publication_tx_commits,
+                0,
+                "Case I: mutating PRAGMA inside context publication must remain untrusted"
+            );
+            selection
+                .connection()
+                .execute_batch(&format!("PRAGMA busy_timeout = {original_timeout};"))
+                .unwrap();
+            selection.end_stage_read().unwrap();
+        }
+
+        // Case J: a callback that rolls back to the wrapper's savepoint and
+        // then returns Commit discarded its context rows, while SQLite's
+        // change count still includes them; the publication must not be
+        // credited and must not preserve selection_schema_loan.
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let services = CountingSelectionServices::default();
+            let read = super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            );
+            assert!(
+                read.mount_by_path(Language::Go, "fixture.go")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(selection.selection_schema_loan.get().is_some());
+            let context_id = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_contexts(context_id) VALUES(?1)",
+                        [context_id],
+                    )?;
+                    connection.execute_batch(&format!("ROLLBACK TO {TEMP_WRITE_SAVEPOINT}"))?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            let rows: i64 = selection
+                .connection()
+                .query_row(
+                    "SELECT count(*) FROM temp.selected_resolution_contexts WHERE context_id = ?1",
+                    [context_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, 0, "Case J: the callback's rollback discarded the row");
+            assert_eq!(
+                selection
+                    .mutation_primitives()
+                    .context_publication_tx_commits,
+                0,
+                "Case J: a publication that rolled back inside its callback must not be credited"
+            );
+            assert!(
+                selection.selection_schema_loan.get().is_none(),
+                "Case J: a publication that rolled back inside its callback must drop selection_schema_loan"
+            );
+            selection.end_stage_read().unwrap();
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15495: clean context publication reuses warm selection_schema_loan with zero full scans"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn context_publication_transaction_clean_fast_path_preserves_loan_and_reuses_memo() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+        selection.begin_operation_reads();
+        let services = CountingSelectionServices::default();
+        let read = super::super::selected_read::SelectedRead::with_inventory(
+            &selection,
+            Some(&services),
+            Some(&services),
+            std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+        );
+        assert!(
+            read.mount_by_path(Language::Go, "fixture.go")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(services.captures.load(SeqCst), 1);
+        assert!(selection.selection_schema_loan.get().is_some());
+
+        // Read-only introspection PRAGMAs that take a table-name argument must
+        // not advance out_of_band_ddl_epoch or forfeit clean publication trust.
+        {
+            let mut stmt = selection
+                .connection()
+                .prepare("PRAGMA temp.table_info(selected_resolution_contexts)")
+                .unwrap();
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+            assert!(cols.count() > 0);
+        }
+
+        let _ = super::super::schema_lease::take_schema_scans_for_test();
+        struct SchemaSqlObserver(std::sync::Mutex<Vec<String>>);
+        impl brokk_bifrost_core::attribution::StatementObserver for SchemaSqlObserver {
+            fn statement(&self, sql: &str) {
+                self.0.lock().unwrap().push(sql.to_string());
+            }
+        }
+        let observer = std::sync::Arc::new(SchemaSqlObserver(std::sync::Mutex::new(Vec::new())));
+        let context_id = selection.mint_context_token().get();
+        {
+            let _obs = brokk_bifrost_core::attribution::observe_statements(observer.clone());
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_contexts(context_id) VALUES(?1)",
+                        [context_id],
+                    )?;
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_context_paths(
+                             context_id, host_ordinal, path, start_node, end_node, body
+                         ) VALUES(?1, 0, 0, 1, 1, jsonb('[]'))",
+                        [context_id],
+                    )?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+        }
+        let observed = observer.0.lock().unwrap();
+        let main_version_queries = observed
+            .iter()
+            .filter(|sql| sql.contains("main.schema_version"))
+            .count();
+        let temp_version_queries = observed
+            .iter()
+            .filter(|sql| sql.contains("temp.schema_version"))
+            .count();
+        let schema_table_queries = observed
+            .iter()
+            .filter(|sql| sql.contains("sqlite_schema"))
+            .count();
+        assert_eq!(
+            main_version_queries, 0,
+            "clean context publication must execute zero main.schema_version pragmas: {observed:?}"
+        );
+        assert_eq!(
+            schema_table_queries, 0,
+            "clean context publication must execute zero sqlite_schema scans: {observed:?}"
+        );
+        assert_eq!(
+            temp_version_queries, 0,
+            "clean context publication must execute zero temp.schema_version pragmas: {observed:?}"
+        );
+        assert_eq!(
+            observed.len(),
+            4,
+            "clean context publication must execute zero extra SQL statements beyond SAVEPOINT/INSERT/INSERT/RELEASE: {observed:?}"
+        );
+
+        assert_eq!(
+            super::super::schema_lease::take_schema_scans_for_test(),
+            0,
+            "clean context publication with warm selection_schema_loan must take zero full schema scans"
+        );
+        assert!(selection.selection_schema_loan.get().is_some());
+        let prims = selection.mutation_primitives();
+        assert_eq!(prims.temp_tx_commits, 1);
+        assert_eq!(prims.context_publication_tx_commits, 1);
+        assert_eq!(prims.temp_ddl_epoch, 0);
+        assert_eq!(selection.read_change_stamp().unwrap().unowned_changes, 0);
+        assert!(
+            selection
+                .retained()
+                .is_current(selection.connection())
+                .unwrap()
+        );
+        assert!(
+            read.mount_by_path(Language::Go, "fixture.go")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(services.captures.load(SeqCst), 1);
+        assert_eq!(services.replays.load(SeqCst), 1);
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15495: RAII observer mode guard restores observe-only mode after error or panic so later statements and PRAGMAs are never denied"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn observer_mode_restores_to_observe_only_after_error_and_panic() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+        selection.begin_operation_reads();
+        assert!(
+            selection.authorizer.get().is_none(),
+            "fresh inventory must not eagerly attach an authorizer before any guarded transaction"
+        );
+
+        // 1. Error inside with_context_publication_transaction restores MODE_IDLE.
+        let err: Result<()> = selection.with_context_publication_transaction(|_connection| {
+            Err(StoreError::new("synthetic context publication error"))
+        });
+        assert!(err.is_err());
+        let observer = selection
+            .authorizer
+            .get()
+            .expect("first context publication attaches observer");
+        assert!(
+            observer.is_observe_only(),
+            "error inside context publication must restore observe-only mode"
+        );
+        selection
+            .connection()
+            .execute_batch("PRAGMA busy_timeout = 150;")
+            .expect("PRAGMA busy_timeout must not be denied after context publication error");
+
+        // 2. Panic inside with_context_publication_transaction restores MODE_IDLE.
+        let panic_ctx = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = selection.with_context_publication_transaction::<()>(|_connection| {
+                panic!("synthetic context publication panic");
+            });
+        }));
+        assert!(panic_ctx.is_err());
+        assert!(
+            observer.is_observe_only(),
+            "panic inside context publication must restore observe-only mode"
+        );
+        selection
+            .connection()
+            .execute_batch("PRAGMA busy_timeout = 175;")
+            .expect("PRAGMA busy_timeout must not be denied after context publication panic");
+
+        // 3. Panic while in denying MODE_CONTEXT_REAUDIT restores MODE_IDLE.
+        let panic_reaudit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = observer.enter_context_reaudit();
+            assert!(!observer.is_observe_only());
+            assert!(
+                selection
+                    .connection()
+                    .prepare("PRAGMA busy_timeout = 999;")
+                    .is_err(),
+                "MODE_CONTEXT_REAUDIT must actively deny disallowed prepare-time PRAGMAs"
+            );
+            panic!("synthetic panic inside MODE_CONTEXT_REAUDIT");
+        }));
+        assert!(panic_reaudit.is_err());
+        assert!(
+            observer.is_observe_only(),
+            "panic inside MODE_CONTEXT_REAUDIT must restore observe-only mode"
+        );
+        selection
+            .connection()
+            .execute_batch("PRAGMA busy_timeout = 125;")
+            .expect("PRAGMA busy_timeout must not be denied after MODE_CONTEXT_REAUDIT panic");
+
+        // 4. Panic while in denying MODE_CAPABILITY_REAUDIT restores MODE_IDLE.
+        let panic_cap_reaudit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = observer.enter_capability_reaudit();
+            assert!(!observer.is_observe_only());
+            assert!(
+                selection
+                    .connection()
+                    .prepare("CREATE TEMP TABLE _deny_cap_probe(x INTEGER);")
+                    .is_err(),
+                "MODE_CAPABILITY_REAUDIT must actively deny disallowed DDL"
+            );
+            panic!("synthetic panic inside MODE_CAPABILITY_REAUDIT");
+        }));
+        assert!(panic_cap_reaudit.is_err());
+        assert!(
+            observer.is_observe_only(),
+            "panic inside MODE_CAPABILITY_REAUDIT must restore observe-only mode"
+        );
+
+        // 5. Panic inside MacroFrontier capability savepoint restores MODE_IDLE.
+        let panic_cap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let macro_cap = selection.begin_macro_frontier_staging();
+            let _ =
+                selection.with_macro_frontier_temp_transaction::<()>(&macro_cap, |_connection| {
+                    panic!("synthetic capability savepoint panic");
+                });
+        }));
+        assert!(panic_cap.is_err());
+        assert!(
+            observer.is_observe_only(),
+            "panic inside capability savepoint must restore observe-only mode"
+        );
+        let timeout: i64 = selection
+            .connection()
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, 125);
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15495: pooled reader connection carries no leftover observer mode or verdict state across inventory checkin and unrelated readers"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn pooled_connection_carries_no_leftover_observer_mode_or_verdict_state() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        // Force a dirty/untrusted context publication on the pooled reader, then
+        // drop the inventory so the physical connection returns to the pool.
+        let first_tag = {
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let tag =
+                brokk_bifrost_core::cache_db::sql_profile::connection_tag(selection.connection())
+                    .expect("pooled reader has connection tag");
+            let context_id = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_contexts(context_id) VALUES(?1)",
+                        [context_id],
+                    )?;
+                    connection.execute_batch("PRAGMA busy_timeout = 140;")?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            assert_eq!(
+                selection
+                    .mutation_primitives()
+                    .context_publication_tx_commits,
+                0
+            );
+            assert!(
+                selection
+                    .authorizer
+                    .get()
+                    .expect("observer attached")
+                    .saw_untrusted_context_action()
+            );
+            selection.end_stage_read().unwrap();
+            tag
+        };
+
+        // 1. An unrelated reader checking out from the active reader pool
+        //    reuses the exact physical connection, sees observe-only mode, and
+        //    can run normal PRAGMAs and TEMP operations without denial.
+        {
+            let reader = store.active_read_conn().unwrap();
+            let reader_tag = brokk_bifrost_core::cache_db::sql_profile::connection_tag(&reader);
+            assert_eq!(
+                reader_tag,
+                Some(first_tag),
+                "active reader pool must reuse the returned physical connection"
+            );
+            reader
+                .execute_batch(
+                    "PRAGMA busy_timeout = 160;
+                     CREATE TEMP TABLE IF NOT EXISTS _pool_reuse_probe(x INTEGER);
+                     INSERT INTO temp._pool_reuse_probe(x) VALUES(1);
+                     DROP TABLE temp._pool_reuse_probe;",
+                )
+                .expect("unrelated pooled reader must not be denied by leftover observer mode");
+        }
+
+        // 2. A fresh inventory on the same pooled connection starts clean with
+        //    no leftover mode or verdict flags, and clean context publication
+        //    commits as trusted.
+        {
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            assert_eq!(
+                brokk_bifrost_core::cache_db::sql_profile::connection_tag(selection.connection()),
+                Some(first_tag)
+            );
+            let observer = selection
+                .authorizer
+                .get()
+                .expect("reused connection retains its previously attached observer");
+            assert!(observer.is_observe_only());
+            assert!(!observer.saw_untrusted_context_action());
+            assert!(!observer.saw_unaccounted_capability_ddl());
+            let context_id = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_contexts(context_id) VALUES(?1)",
+                        [context_id],
+                    )?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            let prims = selection.mutation_primitives();
+            assert_eq!(
+                prims.context_publication_tx_commits, 1,
+                "fresh inventory on reused pooled connection must trust clean context publication"
+            );
+            assert_eq!(selection.read_change_stamp().unwrap().unowned_changes, 0);
+            selection.end_stage_read().unwrap();
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15495: non-publishing connections install no authorizer, first publication audits pre-prepared statements, and with_schema_mutation does not expire cached statements"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn lazy_observer_install_skips_non_publishing_connections_and_audits_first_publication() {
+        // 1. A connection that performs reads and `with_schema_mutation` without
+        //    ever entering a context publication or guarded capability savepoint
+        //    installs NO authorizer at all.
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let services = CountingSelectionServices::default();
+            let read = super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            );
+            assert!(
+                read.mount_by_path(Language::Go, "fixture.go")
+                    .unwrap()
+                    .is_some()
+            );
+            selection
+                .with_schema_mutation(|connection| {
+                    connection
+                        .execute_batch("CREATE TEMP TABLE IF NOT EXISTS _lazy_probe(x INTEGER);")?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                !super::super::connection_authorizer::has_inventory_observer(
+                    selection.connection()
+                ),
+                "non-publishing connection must not install an inventory authorizer"
+            );
+            assert!(selection.authorizer.get().is_none());
+
+            // Pre-prepare a disallowed non-context write BEFORE the connection's
+            // very first context publication, then execute it inside that first
+            // publication: the lazy install must fully audit it.
+            const CACHED_SCOPE_WRITE: &str = "INSERT OR IGNORE INTO temp.selected_resolution_scope_mounts(mount_ordinal) VALUES(?1)";
+            {
+                let _stmt = selection
+                    .connection()
+                    .prepare_cached(CACHED_SCOPE_WRITE)
+                    .unwrap();
+            }
+            assert!(
+                !super::super::connection_authorizer::has_inventory_observer(
+                    selection.connection()
+                ),
+                "preparing statements in idle mode must not install an observer"
+            );
+
+            let context_id = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_contexts(context_id) VALUES(?1)",
+                        [context_id],
+                    )?;
+                    connection
+                        .prepare_cached(CACHED_SCOPE_WRITE)?
+                        .execute([888_888_i64])?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+
+            assert!(
+                super::super::connection_authorizer::has_inventory_observer(selection.connection()),
+                "first context publication must lazily attach the observer"
+            );
+            assert!(
+                selection
+                    .authorizer
+                    .get()
+                    .expect("observer attached")
+                    .is_observe_only(),
+                "observer must return to MODE_IDLE after first publication"
+            );
+            assert_eq!(
+                selection
+                    .mutation_primitives()
+                    .context_publication_tx_commits,
+                0,
+                "first publication on a connection must fully audit pre-prepared statements"
+            );
+            assert!(selection.read_change_stamp().unwrap().unowned_changes > 0);
+            selection.end_stage_read().unwrap();
+        }
+
+        // 2. Even after an observer IS attached, repeated `with_schema_mutation`
+        //    running an idempotent `CREATE TEMP TABLE IF NOT EXISTS` (as in
+        //    `rust_reverse_rows`) must NOT expire cached prepared statements.
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let context_id = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.execute(
+                        "INSERT INTO temp.selected_resolution_contexts(context_id) VALUES(?1)",
+                        [context_id],
+                    )?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            assert!(super::super::connection_authorizer::has_inventory_observer(
+                selection.connection()
+            ));
+            // Create the table once, then warm a cached SELECT statement.
+            selection
+                .with_schema_mutation(|connection| {
+                    connection.execute_batch(
+                        "CREATE TEMP TABLE IF NOT EXISTS _idempotent_gap_probe(x INTEGER);",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            const CACHED_SELECT: &str = "SELECT count(*) FROM temp.selected_resolution_contexts";
+            let reprepares_before = {
+                let mut stmt = selection
+                    .connection()
+                    .prepare_cached(CACHED_SELECT)
+                    .unwrap();
+                let _: i64 = stmt.query_row([], |row| row.get(0)).unwrap();
+                stmt.get_status(rusqlite::StatementStatus::RePrepare)
+            };
+            // Run idempotent `with_schema_mutation` again (no schema change).
+            selection
+                .with_schema_mutation(|connection| {
+                    connection.execute_batch(
+                        "CREATE TEMP TABLE IF NOT EXISTS _idempotent_gap_probe(x INTEGER);",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let reprepares_after = {
+                let mut stmt = selection
+                    .connection()
+                    .prepare_cached(CACHED_SELECT)
+                    .unwrap();
+                let _: i64 = stmt.query_row([], |row| row.get(0)).unwrap();
+                stmt.get_status(rusqlite::StatementStatus::RePrepare)
+            };
+            assert_eq!(
+                reprepares_after, reprepares_before,
+                "idempotent with_schema_mutation must not expire cached prepared statements"
+            );
+            selection.end_stage_read().unwrap();
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15495: cached context-publication statement catches triggers created out of band or inside a guarded savepoint without end_schema_mutation expiry"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn cached_context_publication_statement_catches_trigger_created_out_of_band_and_in_capability_savepoint()
+     {
+        const INSERT_CTX: &str =
+            "INSERT INTO temp.selected_resolution_contexts(context_id) VALUES(?1)";
+
+        // 1. Cache INSERT_CTX via an initial clean publication (attaching the
+        //    observer), create a trigger on `selected_resolution_contexts` out
+        //    of band (bypassing with_schema_mutation), then run a second
+        //    publication reusing the cached statement: SQLite's SQLITE_SCHEMA
+        //    re-prepare + dry-run re-audit must catch the trigger.
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let ctx1 = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.prepare_cached(INSERT_CTX)?.execute([ctx1])?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            assert_eq!(
+                selection
+                    .mutation_primitives()
+                    .context_publication_tx_commits,
+                1
+            );
+            let (runs_before, reprepares_before) = {
+                let stmt = selection.connection().prepare_cached(INSERT_CTX).unwrap();
+                (
+                    stmt.get_status(rusqlite::StatementStatus::Run),
+                    stmt.get_status(rusqlite::StatementStatus::RePrepare),
+                )
+            };
+            assert!(
+                runs_before > 0,
+                "the initial publication ran the cached statement"
+            );
+
+            // Create trigger out of band while in MODE_IDLE.
+            selection
+                .connection()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER probe_cached_oob_ctx_trigger
+                     AFTER INSERT ON selected_resolution_contexts
+                     BEGIN
+                       INSERT OR IGNORE INTO selected_resolution_scope_mounts(mount_ordinal)
+                       VALUES(777777);
+                     END;",
+                )
+                .unwrap();
+
+            let ctx2 = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    let mut stmt = connection.prepare_cached(INSERT_CTX)?;
+                    assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), runs_before);
+                    stmt.execute([ctx2])?;
+                    assert!(
+                        stmt.get_status(rusqlite::StatementStatus::RePrepare) > reprepares_before
+                    );
+                    assert!(
+                        selection
+                            .authorizer
+                            .get()
+                            .unwrap()
+                            .saw_untrusted_context_action()
+                    );
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            assert_eq!(
+                selection
+                    .mutation_primitives()
+                    .context_publication_tx_commits,
+                1,
+                "out-of-band trigger on target table must be caught when reusing cached INSERT_CTX"
+            );
+            assert!(
+                selection.read_change_stamp().unwrap().unowned_changes > 0,
+                "trigger-induced side effect must remain unowned"
+            );
+            selection.end_stage_read().unwrap();
+        }
+
+        // 2. Same scenario with the trigger created inside a guarded capability
+        //    savepoint (`with_macro_frontier_temp_transaction`): both the
+        //    capability savepoint and the subsequent publication reusing the
+        //    cached statement must catch it.
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let ctx1 = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.prepare_cached(INSERT_CTX)?.execute([ctx1])?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            assert_eq!(
+                selection
+                    .mutation_primitives()
+                    .context_publication_tx_commits,
+                1
+            );
+            let (runs_before, reprepares_before) = {
+                let stmt = selection.connection().prepare_cached(INSERT_CTX).unwrap();
+                (
+                    stmt.get_status(rusqlite::StatementStatus::Run),
+                    stmt.get_status(rusqlite::StatementStatus::RePrepare),
+                )
+            };
+            assert!(
+                runs_before > 0,
+                "the initial publication ran the cached statement"
+            );
+
+            let ddl_before = selection.mutation_primitives().temp_ddl_epoch;
+            {
+                let mut macro_cap = selection.begin_macro_frontier_staging();
+                selection
+                    .with_macro_frontier_temp_transaction(&macro_cap, |connection| {
+                        connection.execute_batch(
+                            "CREATE TEMP TRIGGER probe_cached_cap_ctx_trigger
+                             AFTER INSERT ON selected_resolution_contexts
+                             BEGIN
+                               INSERT OR IGNORE INTO selected_resolution_scope_mounts(mount_ordinal)
+                               VALUES(777778);
+                             END;",
+                        )?;
+                        Ok(SelectedResolutionTempTransaction::Commit(()))
+                    })
+                    .unwrap();
+                macro_cap.commit_clean();
+            }
+            assert!(
+                selection.mutation_primitives().temp_ddl_epoch > ddl_before,
+                "guarded capability savepoint must catch trigger creation"
+            );
+
+            let ctx2 = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    let mut stmt = connection.prepare_cached(INSERT_CTX)?;
+                    assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), runs_before);
+                    stmt.execute([ctx2])?;
+                    assert!(
+                        stmt.get_status(rusqlite::StatementStatus::RePrepare) > reprepares_before
+                    );
+                    assert!(
+                        selection
+                            .authorizer
+                            .get()
+                            .unwrap()
+                            .saw_untrusted_context_action()
+                    );
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            assert_eq!(
+                selection
+                    .mutation_primitives()
+                    .context_publication_tx_commits,
+                1,
+                "subsequent publication reusing cached INSERT_CTX must catch trigger created in guarded savepoint"
+            );
+            assert!(selection.read_change_stamp().unwrap().unowned_changes > 0);
+            selection.end_stage_read().unwrap();
+        }
+
+        // A cached statement can also be re-prepared and executed in idle mode
+        // after the trigger is created. Its next execution needs the dry-run
+        // audit: there is no further schema change to trigger a re-prepare.
+        {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection.begin_operation_reads();
+            let ctx1 = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    connection.prepare_cached(INSERT_CTX)?.execute([ctx1])?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            selection
+                .connection()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER probe_cached_idle_ctx_trigger
+                     AFTER INSERT ON selected_resolution_contexts
+                     BEGIN
+                       INSERT OR IGNORE INTO selected_resolution_scope_mounts(mount_ordinal)
+                       VALUES(777779);
+                     END;",
+                )
+                .unwrap();
+            let idle_context = selection.mint_context_token().get();
+            let (runs_before, reprepares_before) = {
+                let mut stmt = selection.connection().prepare_cached(INSERT_CTX).unwrap();
+                let previous_reprepares = stmt.get_status(rusqlite::StatementStatus::RePrepare);
+                stmt.execute([idle_context]).unwrap();
+                let reprepares = stmt.get_status(rusqlite::StatementStatus::RePrepare);
+                assert!(reprepares > previous_reprepares);
+                (stmt.get_status(rusqlite::StatementStatus::Run), reprepares)
+            };
+            let context_id = selection.mint_context_token().get();
+            selection
+                .with_context_publication_transaction(|connection| {
+                    let mut stmt = connection.prepare_cached(INSERT_CTX)?;
+                    assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), runs_before);
+                    stmt.execute([context_id])?;
+                    assert_eq!(
+                        stmt.get_status(rusqlite::StatementStatus::RePrepare),
+                        reprepares_before
+                    );
+                    assert!(
+                        !selection
+                            .authorizer
+                            .get()
+                            .unwrap()
+                            .saw_untrusted_context_action()
+                    );
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            assert!(
+                selection
+                    .authorizer
+                    .get()
+                    .unwrap()
+                    .saw_untrusted_context_action()
+            );
+            assert_eq!(
+                selection
+                    .mutation_primitives()
+                    .context_publication_tx_commits,
+                1
+            );
+            selection.end_stage_read().unwrap();
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14266: scratch-table trigger on selected_resolution_scope_mounts bypassed inventory_revalidation_memo"
+    )]
+    fn inventory_revalidation_memo_does_not_replay_when_scratch_trigger_mutates_selected_rows() {
+        for narrow in [false, true] {
+            let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+            let cancellation = CancellationToken::new();
+            let selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+            selection
+                .with_schema_mutation(|connection| {
+                    connection.execute_batch(
+                        "CREATE TEMP TRIGGER probe_scope_mutates_languages
+                         AFTER DELETE ON selected_resolution_scope_mounts
+                         BEGIN
+                           DELETE FROM selected_resolution_languages;
+                         END;",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            store.advance_data_version_for_test();
+            assert!(matches!(
+                selection.revalidate(&cancellation).unwrap(),
+                SelectedResolutionRevalidationOutcome::Current
+            ));
+            if narrow {
+                selection.narrow_scope_mounts(&[[1; 32]]).unwrap();
+            } else {
+                selection.reset_scope_mounts().unwrap();
+            }
+            let outcome = selection.revalidate(&cancellation).unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    SelectedResolutionRevalidationOutcome::Stale(
+                        SelectedResolutionStale::MountInventoryChanged
+                    )
+                ),
+                "narrow={narrow}: scratch-table trigger mutating selected_resolution_languages must not replay stale inventory_revalidation_memo, got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
     fn selection_stable_memo_disables_caching_when_temp_view_shadows_main_table() {
         let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
         let selection = open_binding_currency_selection(&store, &workspace, &snapshots);
@@ -9359,13 +12262,16 @@ pub mod tests {
                 "SAVEPOINT bind_probe; CREATE TEMP VIEW bind_probe_view AS SELECT 1 AS x",
             )
             .unwrap();
-        let expected_capture = super::super::schema_lease::SchemaLease::capture_with_full_temp(
+        let expected_capture = super::super::schema_lease::capture_with_full_temp(
             selection.connection(),
             selection.conn.cache_budget,
         )
         .unwrap();
         let bound = selection.derivation_reader_binding().unwrap();
-        assert_eq!(bound.schema_lease(), Some(&expected_capture.lease));
+        assert_eq!(
+            super::super::reader_binding::minter().schema_lease(&bound),
+            Some(&expected_capture.lease)
+        );
         assert_eq!(
             selection.schema_loan.get().map(|loan| loan.lease),
             Some(expected_capture.lease)
@@ -9429,50 +12335,6 @@ pub mod tests {
         selection
             .with_schema_mutation(|connection| Ok(connection.execute_batch("RELEASE bind_probe")?))
             .unwrap();
-        selection.end_stage_read().unwrap();
-    }
-
-    #[test]
-    fn capture_project_overlay_oids_advances_selection_stable_read_epoch_and_retires_memo() {
-        use std::sync::atomic::Ordering::SeqCst;
-        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
-        let selection = open_binding_currency_selection(&store, &workspace, &snapshots);
-        let services = CountingSelectionServices::default();
-        let cache = std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default());
-        let read = super::super::selected_read::SelectedRead::with_inventory(
-            &selection,
-            Some(&services),
-            Some(&services),
-            cache,
-        );
-        let epoch_before = selection
-            .selection_stable_read_epoch()
-            .unwrap()
-            .expect("selection-stable epoch active before overlay capture");
-        let first = read.mount_by_path(Language::Go, "fixture.go").unwrap();
-        assert!(first.is_some());
-        assert_eq!(services.captures.load(SeqCst), 1);
-        assert_eq!(services.replays.load(SeqCst), 0);
-
-        let root = tempfile::tempdir().unwrap();
-        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
-        selection.capture_project_overlay_oids(&project).unwrap();
-        let epoch_after = selection
-            .selection_stable_read_epoch()
-            .unwrap()
-            .expect("selection-stable epoch active after overlay capture");
-        assert_ne!(
-            epoch_after, epoch_before,
-            "capture_project_overlay_oids must advance selection_stable_read_epoch when clearing derivation_binding"
-        );
-        let second = read.mount_by_path(Language::Go, "fixture.go").unwrap();
-        assert!(second.is_some());
-        assert_eq!(
-            services.captures.load(SeqCst),
-            2,
-            "warm selection-stable memo must miss rather than replay a receipt captured before capture_project_overlay_oids"
-        );
-        assert_eq!(services.replays.load(SeqCst), 0);
         selection.end_stage_read().unwrap();
     }
 
@@ -9647,7 +12509,6 @@ pub mod tests {
         assert_eq!(p0.stage_macro_frontier_commits, 0);
         assert_eq!(p0.stage_derive_helper_commits, 0);
         assert_eq!(p0.stage_retraction_epoch, 0);
-        assert_eq!(p0.overlay_input_epoch, 0);
 
         // 1. Stage pause/resume outside a stage read is a no-op; inside advances stage_pause_epoch only.
         selection.pause_stage_read().unwrap();
@@ -9662,15 +12523,7 @@ pub mod tests {
         selection.resume_stage_read().unwrap();
         assert_eq!(selection.mutation_primitives().stage_pause_epoch, 2);
 
-        // 2. Capture overlay inputs advances overlay_input_epoch without bumping temp_ddl_epoch.
-        let root = tempfile::tempdir().unwrap();
-        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
-        selection.capture_project_overlay_oids(&project).unwrap();
-        let p_overlay = selection.mutation_primitives();
-        assert_eq!(p_overlay.overlay_input_epoch, 1);
-        assert_eq!(p_overlay.temp_ddl_epoch, 0);
-
-        // 3. Direct owned scope and gap-candidate writes leave temp_ddl_epoch untouched.
+        // 2. Direct owned scope and gap-candidate writes leave temp_ddl_epoch untouched.
         selection.reset_scope_mounts().unwrap();
         selection
             .with_owned_gap_candidate_write(|_| Ok(()))
@@ -9681,7 +12534,7 @@ pub mod tests {
         assert_eq!(p_direct.stage_gap_candidate_writes, 1);
         assert_eq!(p_direct.temp_ddl_epoch, 0);
 
-        // 4. Context publication credits temp_tx_commits and context_publication_tx_commits only.
+        // 3. Context publication credits temp_tx_commits and context_publication_tx_commits only.
         selection
             .with_context_publication_transaction(|_| {
                 Ok(SelectedResolutionTempTransaction::Commit(()))
@@ -9695,7 +12548,7 @@ pub mod tests {
         assert_eq!(p_ctx.temp_ddl_epoch, 0);
         assert_eq!(p_ctx.temp_rollback_epoch, 0);
 
-        // 5. Savepoint rollback advances temp_rollback_epoch strictly in SavepointRollback::drop.
+        // 4. Savepoint rollback advances temp_rollback_epoch strictly in SavepointRollback::drop.
         selection
             .with_context_publication_transaction(|_| {
                 Ok(SelectedResolutionTempTransaction::Rollback(()))
@@ -9706,7 +12559,7 @@ pub mod tests {
         assert_eq!(p_rb.temp_tx_commits, 1);
         assert_eq!(p_rb.temp_ddl_epoch, 0);
 
-        // 6. Lazy fixed optional schema creation advances both temp_ddl_epoch and
+        // 5. Lazy fixed optional schema creation advances both temp_ddl_epoch and
         // fixed_optional_ddl_epochs equally, both standalone (+2) and inside a
         // cleanly committed macro-frontier savepoint (+3, incl. commit-time
         // DDL epoch); arbitrary with_schema_mutation advances temp_ddl_epoch only.
@@ -9740,7 +12593,7 @@ pub mod tests {
         assert_eq!(p_ddl.fixed_optional_ddl_epochs, 5);
         assert_eq!(p_ddl.temp_ddl_depth, 0);
 
-        // 7. Stage clear advances stage_retraction_epoch and generic temp_tx_commits.
+        // 6. Stage clear advances stage_retraction_epoch and generic temp_tx_commits.
         super::super::resolution_stage::SelectedResolutionStage::new(&selection)
             .clear_facts()
             .unwrap();
@@ -10036,6 +12889,219 @@ pub mod tests {
             selection.selection_stable_read_epoch().unwrap().is_none(),
             "post-prove scratch trigger must disable selection_stable_read_epoch instead of hitting a stale pre-prove capture"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn request_memo_clean_scope_rejects_schema_mutation_savepoint_rollback_pause_context_tx_raw_dml_and_triggers()
+     {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+
+        // 1. Pristine selection is clean; with_schema_mutation permanently rejects.
+        {
+            let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+            assert_eq!(
+                selection.clean_macro_request_scope_reject_reason().unwrap(),
+                None
+            );
+            selection.with_schema_mutation(|_| Ok(())).unwrap();
+            assert_eq!(
+                selection.clean_macro_request_scope_reject_reason().unwrap(),
+                Some("temp_ddl_or_boundary")
+            );
+        }
+
+        // 2. Standalone with_owned_temp_transaction (commit and rollback) rejects.
+        {
+            let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+            selection
+                .with_owned_temp_transaction(|_| Ok(SelectedResolutionTempTransaction::Commit(())))
+                .unwrap();
+            assert_eq!(
+                selection.clean_macro_request_scope_reject_reason().unwrap(),
+                Some("temp_ddl_or_boundary")
+            );
+        }
+
+        // 3. Context publication: clean Commit preserves clean scope (only writes
+        // request-private context tables, guarded against triggers by
+        // `FullTempSchemaCapture.has_scratch_trigger`), while Rollback or a trigger
+        // on `selected_resolution_contexts` rejects.
+        {
+            let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+            selection
+                .with_context_publication_transaction(|_| {
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            assert_eq!(
+                selection.clean_macro_request_scope_reject_reason().unwrap(),
+                None
+            );
+        }
+        {
+            let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+            selection
+                .with_context_publication_transaction(|_| {
+                    Ok(SelectedResolutionTempTransaction::Rollback(()))
+                })
+                .unwrap();
+            assert_eq!(
+                selection.clean_macro_request_scope_reject_reason().unwrap(),
+                Some("temp_savepoint_rollback")
+            );
+        }
+        {
+            let (ctx_store, ctx_workspace, ctx_snapshots) = qualifier_completion_gap_fixture();
+            let selection =
+                open_replay_admission_selection(&ctx_store, &ctx_workspace, &ctx_snapshots);
+            selection
+                .connection()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER t_ctx_side_effect AFTER INSERT ON selected_resolution_contexts BEGIN DELETE FROM selected_resolution_stage_paths; END;",
+                )
+                .unwrap();
+            selection
+                .with_context_publication_transaction(|_| {
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            assert!(
+                matches!(
+                    selection.clean_macro_request_scope_reject_reason().unwrap(),
+                    Some("temp_schema_changed" | "unsafe_temp_schema")
+                ),
+                "trigger on selected_resolution_contexts must reject clean macro request scope"
+            );
+        }
+
+        // 4. Finding A2 Variant 2a: direct inventory.connection() DML rejects via unowned_changes.
+        {
+            let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+            assert_eq!(
+                selection.clean_macro_request_scope_reject_reason().unwrap(),
+                None
+            );
+            selection
+                .connection()
+                .execute(
+                    "INSERT INTO temp.selected_resolution_overlay_masks(storage_language,persisted_relative_path,intent) VALUES('rust','raw.rs','removal')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(
+                selection.clean_macro_request_scope_reject_reason().unwrap(),
+                Some("unowned_temp_write")
+            );
+        }
+
+        // 5. Finding A2 Variant 2b: scratch-table TEMP trigger followed by balanced scope write rejects
+        // (and even a subsequent selection on the same connection still sees `unsafe_temp_schema`).
+        {
+            let (trigger_store, trigger_workspace, trigger_snapshots) =
+                qualifier_completion_gap_fixture();
+            let selection = open_replay_admission_selection(
+                &trigger_store,
+                &trigger_workspace,
+                &trigger_snapshots,
+            );
+            selection
+                .connection()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER t_scope_side_effect AFTER INSERT ON selected_resolution_scope_mounts BEGIN DELETE FROM selected_resolution_stage_paths; END;",
+                )
+                .unwrap();
+            selection.reset_scope_mounts().unwrap();
+            assert!(
+                matches!(
+                    selection.clean_macro_request_scope_reject_reason().unwrap(),
+                    Some("temp_schema_changed" | "unsafe_temp_schema")
+                ),
+                "scratch-table trigger must reject clean macro request scope"
+            );
+            drop(selection);
+            let reopened = open_replay_admission_selection(
+                &trigger_store,
+                &trigger_workspace,
+                &trigger_snapshots,
+            );
+            assert_eq!(
+                reopened.clean_macro_request_scope_reject_reason().unwrap(),
+                Some("unsafe_temp_schema"),
+                "reopened selection on connection carrying a scratch-table trigger must stay rejected"
+            );
+        }
+
+        // 6. Finding B1: unrelated with_owned_temp_transaction or note_stage_content_commit
+        // inside an open DeriveHelperClosureCap cannot be masked by commit_clean().
+        {
+            let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+            let mut derive_cap = selection.begin_derive_helper_closure();
+            selection.note_stage_content_commit();
+            derive_cap.commit_clean();
+            drop(derive_cap);
+            assert_eq!(
+                selection.clean_macro_request_scope_reject_reason().unwrap(),
+                Some("external_stage_content_commit")
+            );
+        }
+        {
+            let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+            let mut derive_cap = selection.begin_derive_helper_closure();
+            selection
+                .with_owned_temp_transaction(|_| Ok(SelectedResolutionTempTransaction::Commit(())))
+                .unwrap();
+            derive_cap.commit_clean();
+            drop(derive_cap);
+            assert_eq!(
+                selection.clean_macro_request_scope_reject_reason().unwrap(),
+                Some("temp_ddl_or_boundary")
+            );
+        }
+
+        // 7. Savepoint rollback inside authorized DeriveHelperClosureCap still fails closed.
+        {
+            let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+            let mut derive_cap = selection.begin_derive_helper_closure();
+            selection
+                .with_derive_helper_temp_transaction(&derive_cap, |_| {
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            selection.note_stage_content_commit_for_derive_helper(&derive_cap);
+            assert_eq!(
+                selection.clean_macro_request_scope_reject_reason().unwrap(),
+                None,
+                "authorized derive-helper commit must keep scope clean"
+            );
+            selection
+                .with_derive_helper_temp_transaction(&derive_cap, |_| {
+                    Ok(SelectedResolutionTempTransaction::Rollback(()))
+                })
+                .unwrap();
+            derive_cap.commit_clean();
+            drop(derive_cap);
+            assert_eq!(
+                selection.clean_macro_request_scope_reject_reason().unwrap(),
+                Some("temp_savepoint_rollback")
+            );
+        }
+
+        // 8. Stage pause/resume permanently rejects clean scope.
+        {
+            let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+            selection.begin_stage_read().unwrap();
+            selection.pause_stage_read().unwrap();
+            selection.resume_stage_read().unwrap();
+            selection.end_stage_read().unwrap();
+            assert_eq!(
+                selection.clean_macro_request_scope_reject_reason().unwrap(),
+                Some("stage_paused_previously")
+            );
+        }
     }
 
     #[test]
@@ -10524,6 +13590,529 @@ pub mod tests {
         })
     }
 
+    #[test]
+    #[hardwon("#19175: parallel same-key scans repeatedly reinstalled selections")]
+    fn concurrent_same_key_readers_reuse_second_wave() {
+        const W: usize = 8;
+        let (mut store, workspace, snapshots) =
+            qualifier_completion_gap_fixture_in(AnalyzerStore::open_ephemeral().unwrap());
+        store.active_readers.capacity = W;
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let barrier = std::sync::Barrier::new(W + 1);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..W)
+                .map(|_| {
+                    let (store, workspace, snapshots, languages, barrier) =
+                        (&store, &workspace, &snapshots, &languages, &barrier);
+                    scope.spawn(move || {
+                        let cancellation = CancellationToken::new();
+                        let open =
+                            || match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                store.open_selected_resolution_mount_inventory(
+                                    workspace,
+                                    snapshots,
+                                    languages,
+                                    &[],
+                                    &cancellation,
+                                )
+                            })) {
+                                Ok(Ok(SelectedResolutionMountInventoryOutcome::Ready(
+                                    selection,
+                                ))) => (Some(selection), None),
+                                Ok(Ok(SelectedResolutionMountInventoryOutcome::Unavailable(_))) => {
+                                    (None, Some("selection unavailable".to_owned()))
+                                }
+                                Ok(Ok(SelectedResolutionMountInventoryOutcome::Cancelled)) => {
+                                    (None, Some("selection cancelled".to_owned()))
+                                }
+                                Ok(Ok(SelectedResolutionMountInventoryOutcome::Stale(_))) => {
+                                    (None, Some("selection stale".to_owned()))
+                                }
+                                Ok(Err(error)) => {
+                                    (None, Some(format!("checkout error: {error:?}")))
+                                }
+                                Err(panic) => (None, Some(format!("checkout panicked: {panic:?}"))),
+                            };
+                        take_selection_open_counts_for_test();
+                        let (first, first_error) = open();
+                        let first_counts = take_selection_open_counts_for_test();
+                        barrier.wait();
+                        let first_drop =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(first)))
+                                .err()
+                                .map(|panic| format!("first drop panicked: {panic:?}"));
+                        barrier.wait();
+                        barrier.wait();
+                        let (second, second_error) = open();
+                        let second_counts = take_selection_open_counts_for_test();
+                        barrier.wait();
+                        let second_drop =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(second)))
+                                .err()
+                                .map(|panic| format!("second drop panicked: {panic:?}"));
+                        (
+                            first_counts,
+                            second_counts,
+                            [first_error, first_drop, second_error, second_drop],
+                        )
+                    })
+                })
+                .collect();
+            barrier.wait();
+            barrier.wait();
+            let before = store.workspace_selection_counts_for_test();
+            barrier.wait();
+            barrier.wait();
+            let after = store.workspace_selection_counts_for_test();
+            let counts: Vec<_> = handles
+                .into_iter()
+                .map(|h| h.join().expect("reader test worker panicked"))
+                .collect();
+            for (_, _, errors) in &counts {
+                assert!(
+                    errors.iter().all(Option::is_none),
+                    "reader worker errors: {errors:?}"
+                );
+            }
+            assert_eq!(after, before);
+            assert!(counts.iter().map(|c| c.0.0).sum::<usize>() <= W);
+            assert_eq!(counts.iter().map(|c| c.1.0).sum::<usize>(), 0);
+            assert_eq!(counts.iter().map(|c| c.1.1).sum::<usize>(), W);
+        });
+    }
+
+    #[test]
+    fn full_reader_pool_preserves_new_selection_key() {
+        let (mut store, workspace, snapshots) =
+            qualifier_completion_gap_fixture_in(AnalyzerStore::open_ephemeral().unwrap());
+        store.active_readers.capacity = 4;
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let cancellation = CancellationToken::new();
+        let open = |masks: &[SelectedResolutionOverlayMask]| {
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+                .open_selected_resolution_mount_inventory(
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    masks,
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("fixture needs selection")
+            };
+            selection
+        };
+        let same: Vec<_> = (0..4).map(|_| open(&[])).collect();
+        let serials: Vec<_> = same
+            .iter()
+            .map(|reader| reader.pooled_reader_serial())
+            .collect();
+        let mask = SelectedResolutionOverlayMask::removal("go", "different.go");
+        let different = open(std::slice::from_ref(&mask));
+        let different_serial = different.pooled_reader_serial();
+        for reader in same {
+            drop(reader);
+        }
+        assert_eq!(store.idle_resolution_reader_serials_for_test(), serials);
+        drop(different);
+        let idle = store.idle_resolution_reader_serials_for_test();
+        assert_eq!(idle.len(), 4);
+        assert_eq!(&idle[..3], &serials[1..]);
+        assert_eq!(idle[3], different_serial);
+        take_selection_open_counts_for_test();
+        let reused = open(std::slice::from_ref(&mask));
+        assert_eq!(reused.pooled_reader_serial(), different_serial);
+        assert_eq!(take_selection_open_counts_for_test(), (0, 1));
+    }
+
+    #[test]
+    fn selected_reader_key_eviction_and_copy_limit() {
+        let (mut store, workspace, snapshots) =
+            qualifier_completion_gap_fixture_in(AnalyzerStore::open_ephemeral().unwrap());
+        store.active_readers.capacity = 33;
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let cancellation = CancellationToken::new();
+        let open = |masks: &[SelectedResolutionOverlayMask]| {
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+                .open_selected_resolution_mount_inventory(
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    masks,
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("fixture needs selection")
+            };
+            selection
+        };
+        let readers: Vec<_> = (0..33).map(|_| open(&[])).collect();
+        let serials: Vec<_> = readers.iter().map(|r| r.pooled_reader_serial()).collect();
+        for reader in readers {
+            drop(reader);
+        }
+        let idle = store.idle_resolution_reader_serials_for_test();
+        assert_eq!(idle.len(), 32);
+        assert_eq!(idle, serials[1..]);
+        let mask_b = SelectedResolutionOverlayMask::removal("go", "b.go");
+        let mask_c = SelectedResolutionOverlayMask::removal("go", "c.go");
+        drop(open(std::slice::from_ref(&mask_b)));
+        drop(open(std::slice::from_ref(&mask_c)));
+        take_selection_open_counts_for_test();
+        drop(open(std::slice::from_ref(&mask_b)));
+        drop(open(std::slice::from_ref(&mask_c)));
+        assert_eq!(take_selection_open_counts_for_test(), (0, 2));
+        drop(open(&[]));
+        assert_eq!(take_selection_open_counts_for_test(), (1, 0));
+    }
+
+    #[test]
+    fn oversized_selected_duplicate_is_closed() {
+        let (mut store, workspace, snapshots) =
+            qualifier_completion_gap_fixture_in(AnalyzerStore::open_ephemeral().unwrap());
+        store.active_readers.capacity = 2;
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let cancellation = CancellationToken::new();
+        let open = || {
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+                .open_selected_resolution_mount_inventory(
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("fixture needs selection")
+            };
+            selection
+        };
+        let first = open();
+        let second = open();
+        let first_serial = first.pooled_reader_serial();
+        drop(first);
+        drop(second);
+        let (_, reader) = store.active_readers.acquire_retained_for_test();
+        let reader = reader.unwrap();
+        reader.conn.execute_batch("CREATE TEMP TABLE oversized_copy(payload BLOB); INSERT INTO oversized_copy VALUES(zeroblob(17000000));").unwrap();
+        assert!(!super::super::resolution_operation::macro_temp_within_cap(&reader.conn).unwrap());
+        store.active_readers.checkin(reader);
+        assert_eq!(
+            store.idle_resolution_reader_serials_for_test(),
+            vec![first_serial]
+        );
+    }
+
+    #[test]
+    fn selected_duplicate_revalidates_and_does_not_pin_wal() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("selected.db");
+        let (mut store, workspace, snapshots) =
+            qualifier_completion_gap_fixture_in(AnalyzerStore::open_persistent(&path).unwrap());
+        store.active_readers.capacity = 2;
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let cancellation = CancellationToken::new();
+        let open = || {
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+                .open_selected_resolution_mount_inventory(
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("fixture needs selection")
+            };
+            selection
+        };
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer
+            .execute_batch("CREATE TABLE duplicate_drift_probe(x)")
+            .unwrap();
+        let first = open();
+        let second = open();
+        let second_serial = second.pooled_reader_serial();
+        drop(first);
+        drop(second);
+        assert_eq!(store.idle_resolution_reader_serials_for_test().len(), 2);
+        writer
+            .execute_batch("INSERT INTO duplicate_drift_probe VALUES (1)")
+            .unwrap();
+        let checkpoint: (i64, i64, i64) = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(checkpoint, (0, 0, 0));
+        take_selection_open_counts_for_test();
+        let selected = open();
+        assert_eq!(selected.pooled_reader_serial(), second_serial);
+        assert_eq!(take_selection_open_counts_for_test(), (0, 1));
+        drop(selected);
+        let (_, reader) = store.active_readers.acquire_retained_for_test();
+        let reader = reader.unwrap();
+        assert_eq!(reader.serial, second_serial);
+        reader
+            .conn
+            .execute_batch("CREATE TEMP TABLE duplicate_tamper_probe(x)")
+            .unwrap();
+        store.active_readers.checkin(reader);
+        let selected = open();
+        assert_eq!(take_selection_open_counts_for_test(), (1, 0));
+        assert_eq!(selected.pooled_reader_serial(), second_serial);
+    }
+
+    #[test]
+    fn selected_duplicate_general_checkout_restores_qpsg() {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
+        let (mut store, workspace, snapshots) =
+            qualifier_completion_gap_fixture_in(AnalyzerStore::open_ephemeral().unwrap());
+        store.active_readers.capacity = 2;
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let cancellation = CancellationToken::new();
+        let open = || {
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+                .open_selected_resolution_mount_inventory(
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("fixture needs selection")
+            };
+            selection
+        };
+        let first = open();
+        let second = open();
+        let serial = first.pooled_reader_serial();
+        drop(first);
+        drop(second);
+        let previous = store.active_readers.state.lock().unwrap().idle[0]
+            .query_planner_stability_before_resolution
+            .unwrap();
+        let general = store.active_read_conn().unwrap();
+        assert_eq!(general.pooled_reader_serial(), serial);
+        assert_eq!(
+            general.db_config(SQLITE_DBCONFIG_ENABLE_QPSG).unwrap(),
+            previous
+        );
+    }
+
+    #[test]
+    #[hardwon("#8728: general checkouts dirtied retained resolution selections")]
+    fn general_checkout_protects_retained_resolution_readers() {
+        let (mut store, workspace, snapshots) =
+            qualifier_completion_gap_fixture_in(AnalyzerStore::open_ephemeral().unwrap());
+        store.active_readers.capacity = 2;
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let cancellation = CancellationToken::new();
+        let open = || {
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+                .open_selected_resolution_mount_inventory(
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("fixture needs a selection")
+            };
+            selection
+        };
+        take_selection_open_counts_for_test();
+        drop(open());
+        assert_eq!(take_selection_open_counts_for_test(), (1, 0));
+        let retained_serial = store.active_readers.state.lock().unwrap().idle[0].serial;
+
+        // Below capacity the general checkout opens a second reader.
+        let general = store.active_read_conn().unwrap();
+        assert_eq!(
+            store.active_readers.state.lock().unwrap().idle[0].serial,
+            retained_serial
+        );
+        drop(general);
+        drop(open());
+        assert_eq!(take_selection_open_counts_for_test(), (0, 1));
+
+        // The retained reader was returned most recently; prefer the other one.
+        let general = store.active_read_conn().unwrap();
+        let state = store.active_readers.state.lock().unwrap();
+        assert_eq!(state.idle.len(), 1);
+        assert_eq!(state.idle[0].serial, retained_serial);
+        drop(state);
+        drop(general);
+
+        // At capacity with only a retained idle reader, a general checkout
+        // must still succeed. Nested permits model the other busy reader.
+        let permit = store.active_readers.acquire_concurrency_permit();
+        // Remove the unretained idle reader while keeping the permit charged.
+        {
+            let mut state = store.active_readers.state.lock().unwrap();
+            state
+                .idle
+                .retain(|reader| reader.resolution_selection.is_some());
+        }
+        let general = store.active_read_conn().unwrap();
+        general.execute_batch("CREATE TEMP TABLE checkout_8728_probe(x); INSERT INTO checkout_8728_probe VALUES (1);").unwrap();
+        drop(general);
+        drop(permit);
+        drop(open());
+        assert_eq!(take_selection_open_counts_for_test(), (1, 0));
+    }
+
+    #[test]
+    #[hardwon("#8728: SQL tracing attached to a different retained selection")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: test observes raw selected-connection SQL tracing; the connection is the subject"
+    )]
+    fn selected_sql_trace_follows_older_retained_selection() {
+        use super::super::resolution_operation::selected_sql_trace::{
+            begin_production_selected_sql_trace, finish_production_selected_sql_trace,
+        };
+        let (mut store, workspace, snapshots) =
+            qualifier_completion_gap_fixture_in(AnalyzerStore::open_ephemeral().unwrap());
+        // Leave room for a third reader so a general checkout cannot happen
+        // to select the older retained connection at capacity.
+        store.active_readers.capacity = 3;
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let cancellation = CancellationToken::new();
+        let open = |masks: &[SelectedResolutionOverlayMask]| {
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+                .open_selected_resolution_mount_inventory(
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    masks,
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("fixture needs a selection")
+            };
+            selection
+        };
+        drop(open(&[]));
+        let mask = SelectedResolutionOverlayMask::removal("go", "other.go");
+        drop(open(std::slice::from_ref(&mask)));
+        assert_eq!(
+            store
+                .active_readers
+                .state
+                .lock()
+                .unwrap()
+                .idle
+                .iter()
+                .filter(|reader| reader.resolution_selection.is_some())
+                .count(),
+            2
+        );
+        let _trace_scope = begin_production_selected_sql_trace(&store);
+        let older = open(&[]);
+        older
+            .connection()
+            .query_row("SELECT 8728 AS older_selection_probe", [], |_| Ok(()))
+            .unwrap();
+        let cost = finish_production_selected_sql_trace(&store);
+        assert!(
+            cost.statements
+                .iter()
+                .any(|sql| sql.contains("older_selection_probe")),
+            "older selection SQL missing: {:?}",
+            cost.statements
+        );
+        drop(older);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _trace_scope = begin_production_selected_sql_trace(&store);
+            let _selection = open(&[]);
+            panic!("exercise trace cleanup");
+        }));
+        assert!(unwind.is_err());
+        let _trace_scope = begin_production_selected_sql_trace(&store);
+        let selection = open(&[]);
+        selection
+            .connection()
+            .execute_batch("SELECT 1 AS after_unwind_probe")
+            .unwrap();
+        let cost = finish_production_selected_sql_trace(&store);
+        assert!(
+            cost.statements
+                .iter()
+                .any(|sql| sql.contains("after_unwind_probe"))
+        );
+    }
+
+    #[test]
+    #[hardwon("#8728: a returned selected connection leaked unrelated SQL into its trace")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: test observes raw selected-connection SQL tracing; the connection is the subject"
+    )]
+    fn selected_sql_trace_stops_at_reader_checkin() {
+        use super::super::resolution_operation::selected_sql_trace::{
+            begin_production_selected_sql_trace, finish_production_selected_sql_trace,
+        };
+        let (mut store, workspace, snapshots) =
+            qualifier_completion_gap_fixture_in(AnalyzerStore::open_ephemeral().unwrap());
+        store.active_readers.capacity = 1;
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let cancellation = CancellationToken::new();
+        let _trace_scope = begin_production_selected_sql_trace(&store);
+        let SelectedResolutionMountInventoryOutcome::Ready(selected) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture needs a selection")
+        };
+        let tag = brokk_bifrost_core::cache_db::sql_profile::connection_tag(selected.connection());
+        selected
+            .connection()
+            .execute_batch("SELECT 8728 AS selected_checkout_probe")
+            .unwrap();
+        drop(selected);
+        let general = store.active_read_conn().unwrap();
+        assert_eq!(
+            tag,
+            brokk_bifrost_core::cache_db::sql_profile::connection_tag(&general)
+        );
+        general
+            .execute_batch("SELECT 8728 AS unrelated_general_probe")
+            .unwrap();
+        drop(general);
+        let cost = finish_production_selected_sql_trace(&store);
+        assert!(
+            cost.statements
+                .iter()
+                .any(|sql| sql.contains("selected_checkout_probe")),
+            "{:?}",
+            cost.statements
+        );
+        assert!(
+            !cost
+                .statements
+                .iter()
+                .any(|sql| sql.contains("unrelated_general_probe")),
+            "{:?}",
+            cost.statements
+        );
+    }
+
     #[cfg(test)]
     #[test]
     #[hardwon("#11275: a cancelled request kept waiting for a pooled reader")]
@@ -10585,20 +14174,19 @@ pub mod tests {
                      declaration_unit_count, node_count, role_count, occurrence_role_count,
                      logical_rows, payload_bytes, publication_state)
                  SELECT id,1,0,0,0,0,0,0,0,1,0,'building' FROM blobs WHERE lang='rust';
-                 INSERT INTO source_rust_module_manifests
-                 SELECT 0,id,1,0,0,0 FROM blobs WHERE lang='rust';
+                 INSERT INTO source_rust_manifests(
+                   blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,
+                   item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,
+                   macro_contexts_version,census_version,impl_count,boundary_count,arguments_version)
+                 SELECT id,1,0,0,0,0,2,4,0,1,1,1,1,0,0,1 FROM blobs WHERE lang='rust';
                  INSERT INTO source_rust_module_scopes
                  SELECT id,0,NULL,NULL,'',1,NULL FROM blobs WHERE lang='rust';
                  INSERT INTO source_rust_module_inventory
                  SELECT id,0,0,NULL,'' FROM blobs WHERE lang='rust';
-                 INSERT INTO source_rust_item_manifests
-                 SELECT id,2,4,0,1,1,1 FROM blobs WHERE lang='rust';
                  INSERT INTO source_rust_item_syntax
                  SELECT id,0,0 FROM blobs WHERE lang='rust';
                  INSERT INTO source_rust_item_contexts
                  SELECT id,0,0,NULL,NULL,0,0,0,0,NULL FROM blobs WHERE lang='rust';
-                 INSERT INTO source_rust_impl_census_files
-                 SELECT id,1,0,0,1 FROM blobs WHERE lang='rust';
                  UPDATE source_fact_manifests SET publication_state='complete';",
             )
             .unwrap();
@@ -10733,3 +14321,5 @@ pub mod tests {
         );
     }
 }
+
+pub use brokk_bifrost_resolution::operation::open::SelectedMountInventoryOpenOutcome;

@@ -18,15 +18,15 @@ mod rust_departing_root_tests {
 
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::rust_root_test_support::parsed_operation_source_state as parsed_operation_source_state;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::rust_root_test_support::parsed_operation_source_state;
 
     use crate::engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::rust_crate_resolution_context as rust_crate_resolution_context;
 
@@ -139,7 +139,7 @@ mod rust_departing_root_tests {
         // this mutation so freshness captures it rather than returning Stale.
         fixture.store.conn.execute(move |connection| {
             let _fixture =
-                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(connection);
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(connection);
             assert!(connection.execute(
             "UPDATE code_units SET in_declarations=0 WHERE blob_id=?1 AND in_declarations=1",
             [blob_id],

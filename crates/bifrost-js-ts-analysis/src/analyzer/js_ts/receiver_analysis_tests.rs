@@ -43,6 +43,189 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    #[hardwon(
+        "#18300: receiver memo hits dropped deterministic import gaps from later nested captures"
+    )]
+    fn receiver_memo_hit_replays_import_gap() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            AnalyzerQueryScope, QueryReadIncomplete,
+        };
+        use brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceGapKind;
+        let source = "import Missing from './absent'; export function run() { return new Missing().call(); }";
+        let (_temp, file, analyzer) = test_project(source);
+        let tree = parse(source);
+        let definitions = AnalyzerDefinitionLookup::new(&analyzer, Language::TypeScript);
+        let provider = JsTsReceiverFactProvider::new(
+            &analyzer,
+            &definitions,
+            Language::TypeScript,
+            &file,
+            source,
+            tree.root_node(),
+            compute_import_binder(source, &tree),
+        );
+        let receiver = receiver_node(
+            tree.root_node(),
+            source,
+            "new Missing().call",
+            "new Missing()",
+        );
+        let _outer = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let mut cold_channels = None;
+        let mut cold_gaps = None;
+        for iteration in 0..2 {
+            let inner = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let (result, reads) =
+                brokk_bifrost_analysis::analyzer::capture_query_reads(&analyzer, || {
+                    provider.resolve_member_targets_report(
+                        receiver,
+                        "call",
+                        receiver.start_byte(),
+                        ReceiverAnalysisBudget::default(),
+                    )
+                });
+            let channels = reads.channels();
+            if let Some(cold) = cold_channels {
+                assert_eq!(channels, cold, "warm ledger channels differ from cold fill");
+            } else {
+                cold_channels = Some(channels);
+            }
+            assert!(matches!(
+                result.outcome,
+                ReceiverAnalysisOutcome::Incomplete { .. }
+            ));
+            if iteration == 1 {
+                assert_eq!(
+                    result.work.charged_total(),
+                    0,
+                    "expected memo hit: {result:?}"
+                );
+            }
+            let gaps = inner.captured_read_incompleteness();
+            if let Some(cold) = &cold_gaps {
+                assert_eq!(&gaps, cold);
+            } else {
+                cold_gaps = Some(gaps.clone());
+            }
+            assert!(gaps.iter().any(|cause| matches!(cause.base_cause(), QueryReadIncomplete::SemanticEvidenceGap(gap) if gap.kind == SemanticEvidenceGapKind::UnresolvedImport)), "{gaps:?}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#18300: nested receiver receipts doubled additive ledger channels on hits")]
+    fn receiver_receipt_replays_completion_without_doubling_channels() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            IAnalyzer, capture_query_reads, record_persistence_refusals,
+        };
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer;
+        use brokk_bifrost_analysis::analyzer::workspace_authority::erased_read_capability;
+        use brokk_bifrost_core::analyzer::memo_attribution::ReplayingMemoEntry;
+        use std::sync::Arc;
+
+        let analyzer: Arc<dyn IAnalyzer> = Arc::new(MultiAnalyzer::default());
+        let capability = erased_read_capability(Arc::clone(&analyzer));
+        let mut completion = None;
+        let (entry, cold) = capture_query_reads(analyzer.as_ref(), || {
+            ReplayingMemoEntry::capture(&capability.memo_attribution(), || {
+                completion =
+                    super::super::providers::capture_receiver_memo(analyzer.as_ref(), &mut || {
+                        record_persistence_refusals(analyzer.as_ref(), 1);
+                        analyzer.mark_runtime_cache_touched();
+                    });
+            })
+        });
+        let completion = completion.unwrap();
+        assert!(completion.reusable());
+        let (_, warm) = capture_query_reads(analyzer.as_ref(), || {
+            entry.replay(&capability.memo_attribution());
+            completion.replay();
+        });
+        assert_eq!(cold.persistence_refusals(), 1);
+        assert_eq!(warm.channels(), cold.channels());
+        assert!(cold.runtime_cache_touched());
+        assert!(warm.runtime_cache_touched());
+    }
+
+    #[test]
+    #[hardwon("#18846: a receiver cache hit must replay the config question it used")]
+    fn receiver_cache_hit_replays_module_path_evidence() {
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerConfig, LookupQuestion, ReadKey, WorkspaceFactFamily, capture_query_reads,
+        };
+        use brokk_bifrost_analysis::inline_project::InlineTestProject;
+        let source = "import {Owner} from '@/owner'; const value = new Owner(); value.run();\n";
+        let project = InlineTestProject::new()
+            .file("src/app.ts", source)
+            .file("src/owner.ts", "export class Owner { run() {} }\n")
+            .file(
+                "tsconfig.json",
+                r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+            )
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let host = super::super::providers::resolve_js_ts_source(
+            workspace.analyzer(),
+            Language::TypeScript,
+        )
+        .unwrap();
+        let file = project.file("src/app.ts");
+        let tree = parse(source);
+        let definitions = AnalyzerDefinitionLookup::new(host.analyzer(), Language::TypeScript);
+        let provider = JsTsReceiverFactProvider::new(
+            host,
+            &definitions,
+            Language::TypeScript,
+            &file,
+            source,
+            tree.root_node(),
+            compute_import_binder(source, &tree),
+        );
+        let receiver = receiver_node(tree.root_node(), source, "value.run", "value");
+        let query = || {
+            provider.resolve_member_targets_report(
+                receiver,
+                "run",
+                receiver.start_byte(),
+                ReceiverAnalysisBudget::default(),
+            )
+        };
+        let (first, first_reads) = capture_query_reads(workspace.analyzer(), query);
+        let (second, second_reads) = capture_query_reads(workspace.analyzer(), query);
+        assert!(
+            matches!(&first.outcome, ReceiverAnalysisOutcome::Precise(targets) if targets.iter().any(|target| target.fq_name().ends_with("Owner.run"))),
+            "{first:?}"
+        );
+        assert!(first.work.charged_total() > 0, "{first:?}");
+        assert_eq!(
+            second.work.charged_total(),
+            0,
+            "expected receiver memo hit: {second:?}"
+        );
+        let first_keys = first_reads.keys();
+        let second_keys = second_reads.keys();
+        let config_keys = first_keys
+            .iter()
+            .filter(|key| {
+                matches!(
+                    key,
+                    ReadKey::Lookup {
+                        question: LookupQuestion::WorkspaceFact {
+                            family: WorkspaceFactFamily::JsTsModulePaths,
+                            ..
+                        },
+                        ..
+                    }
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(!config_keys.is_empty(), "{first_reads:?}");
+        assert!(
+            config_keys.iter().all(|key| second_keys.contains(key)),
+            "first={first_reads:?} second={second_reads:?}"
+        );
+    }
+
+    #[test]
     fn fanout_over_default_target_cap_is_ambiguous() {
         let source = r#"
 class A { run() {} }

@@ -14,6 +14,7 @@ use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
 
 use brokk_bifrost_core::analyzer::structural::kinds::Role;
 
+use brokk_bifrost_analysis::analyzer::SearchSymbolTestVerdict;
 use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 
 use brokk_bifrost_core::analyzer::query_token::QueryScope;
@@ -185,6 +186,13 @@ pub struct RenameTextEdit {
     pub end_line: usize,
     pub end_column: usize,
     pub new_text: String,
+}
+
+fn rust_language_support(
+    hook: &str,
+) -> &'static dyn brokk_bifrost_analysis::analyzer::languages::LanguageSupport {
+    brokk_bifrost_analysis::analyzer::languages::language_support_for_hook(Language::Rust, hook)
+        .expect("the Rust language support is registered")
 }
 
 /// The advertised MCP output schema describes the semantic-model overlay as an
@@ -473,7 +481,7 @@ pub(crate) fn search_symbols_with_cap(
     max_ranked_candidates: usize,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> SearchSymbolsResult {
-    let _query_scope = AnalyzerQueryScope::new(analyzer);
+    let _query_scope = AnalyzerQueryScope::with_optional_cancellation(analyzer, cancellation);
     let _scope = profiling::scope("searchtools::search_symbols");
     // Matched declarations and their FQNs come from file reads that may be
     // incomplete (a C# `#if` branch that was never parsed can hold other
@@ -498,6 +506,7 @@ pub(crate) fn search_symbols_with_cap(
     let filtered: Vec<_> = {
         let _scope = profiling::scope("searchtools::search_symbols.filter_ranged");
         let mut seen = HashSet::default();
+        let mut file_test_only_cache = HashMap::default();
         let mut filtered = Vec::new();
         let mut cpp_identity = CppIdentityRenderCache::default();
         for candidate in definitions.rows {
@@ -522,21 +531,34 @@ pub(crate) fn search_symbols_with_cap(
                 &rel_path_string(candidate.code_unit.source()),
                 language_for_file(candidate.code_unit.source()),
             );
-            let is_test = match (path_is_test, candidate.in_test_region) {
-                (true, _) => true,
-                (false, Some(verdict)) => verdict,
-                // Unknown status in a search that includes tests: the symbol
-                // is kept either way and the verdict only ranks it, so an
-                // unclassified file is ranked as production (#11385).
-                (false, None) if params.include_tests => false,
-                (false, None) => match analyzer.in_test_region(&candidate.code_unit) {
-                    Ok(verdict) => verdict,
-                    Err(reason) => {
-                        analyzer.record_query_incomplete(reason);
-                        complete = false;
-                        continue;
+            let is_test = match (path_is_test, candidate.test_verdict) {
+                (true, _) | (_, SearchSymbolTestVerdict::Test) => true,
+                (false, SearchSymbolTestVerdict::Production) => false,
+                // Unknown file-level status ranks as production when tests are included (#11385).
+                (false, _) if params.include_tests => false,
+                (false, SearchSymbolTestVerdict::LocalProductionNeedsFileCheck) => {
+                    match file_test_only_cache
+                        .entry(candidate.code_unit.source().clone())
+                        .or_insert_with(|| analyzer.file_is_test_only(candidate.code_unit.source()))
+                    {
+                        Ok(verdict) => *verdict,
+                        Err(reason) => {
+                            analyzer.record_query_incomplete(reason.clone());
+                            complete = false;
+                            continue;
+                        }
                     }
-                },
+                }
+                (false, SearchSymbolTestVerdict::Unknown) => {
+                    match analyzer.in_test_region(&candidate.code_unit) {
+                        Ok(verdict) => verdict,
+                        Err(reason) => {
+                            analyzer.record_query_incomplete(reason);
+                            complete = false;
+                            continue;
+                        }
+                    }
+                }
             };
             if !params.include_tests && is_test {
                 continue;
@@ -659,7 +681,7 @@ pub(crate) fn search_symbols_with_cap(
     let total_files = grouped.len();
     let limit_truncated = total_files > effective_limit || total_model_symbols > effective_limit;
     let mut file_entries: Vec<_> = grouped.into_iter().collect();
-    let mut history_unavailable = false;
+    let mut history_status = crate::relevance::HistoryRankingStatus::Complete;
     let git_tiers = if cancellation
         .is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_cancelled)
     {
@@ -677,9 +699,7 @@ pub(crate) fn search_symbols_with_cap(
         match git_ranking_status {
             crate::relevance::HistoryRankingStatus::Complete => {}
             crate::relevance::HistoryRankingStatus::Cancelled => complete = false,
-            crate::relevance::HistoryRankingStatus::HistoryUnavailable => {
-                history_unavailable = true;
-            }
+            status => history_status = status,
         }
         tiers
     };
@@ -703,6 +723,16 @@ pub(crate) fn search_symbols_with_cap(
     let files: Vec<SearchSymbolsFile> = {
         let _scope = profiling::scope("searchtools::search_symbols.render");
         let mut files = Vec::new();
+        if !cancellation
+            .is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_cancelled)
+        {
+            prefetch_display_symbols(
+                analyzer,
+                file_entries
+                    .iter()
+                    .flat_map(|(_, units)| units.iter().map(|candidate| &candidate.code_unit)),
+            );
+        }
         for (file, code_units) in file_entries {
             if cancellation
                 .is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_cancelled)
@@ -788,26 +818,13 @@ pub(crate) fn search_symbols_with_cap(
     let truncated = !complete || limit_truncated || model_inventory_open || read_gap.is_some();
     let mut note = search_symbols_note(
         !complete,
-        limit_truncated,
-        history_unavailable,
         files.len(),
         total_files,
+        model_symbols.len(),
+        total_model_symbols,
+        effective_limit,
+        history_status,
     );
-    if total_model_symbols > effective_limit {
-        let model_note = format!(
-            "Showing {} of {total_model_symbols} declarations from the active semantic-model overlay.",
-            model_symbols.len()
-        );
-        note = Some(match note {
-            Some(note) if total_files > effective_limit => format!("{note} {model_note}"),
-            _ => model_note,
-        });
-    } else if total_files == 0 && total_model_symbols != 0 {
-        note = Some(format!(
-            "No authored files matched; showing {} of {total_model_symbols} declarations from the active semantic-model overlay.",
-            model_symbols.len()
-        ));
-    }
     if model_inventory_open {
         let open_note = "The active semantic-model inventory was incomplete, so modeled declarations may be missing.";
         note = Some(match note {
@@ -816,12 +833,29 @@ pub(crate) fn search_symbols_with_cap(
         });
     }
     if let Some(reason) = read_gap {
-        let gap_note = format!(
-            "A matched source was read incompletely, so declarations may be missing or carry other qualified names: {reason:?}"
-        );
+        let gap_note = if matches!(
+            reason.base_cause(),
+            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticModelsPending
+        ) {
+            format!(
+                "Semantic models are still activating, so modeled declarations may be missing: {reason:?}"
+            )
+        } else {
+            format!(
+                "A matched source was read incompletely, so declarations may be missing or carry other qualified names: {reason:?}"
+            )
+        };
         note = Some(match note {
             Some(note) => format!("{note} {gap_note}"),
             None => gap_note,
+        });
+    }
+
+    if history_status == crate::relevance::HistoryRankingStatus::HistoryPartial {
+        let partial = "Commit-history relevance ranking used partial history because a boundary commit could not be diffed.";
+        note = Some(match note {
+            Some(note) => format!("{note} {partial}"),
+            None => partial.to_string(),
         });
     }
 
@@ -872,33 +906,78 @@ pub(crate) fn too_many_symbol_matches_note() -> String {
         .to_string()
 }
 
+/// The note for the authored-file and model-overlay parts of a `search_symbols` answer.
+/// The commit-history sentence is appended after whichever limit or model note applies, so
+/// no branch can drop it: a truncated subset was also chosen without recency weighting.
 pub(crate) fn search_symbols_note(
     cancelled: bool,
-    limit_truncated: bool,
-    history_unavailable: bool,
-    shown: usize,
-    total: usize,
+    shown_files: usize,
+    total_files: usize,
+    shown_models: usize,
+    total_model_symbols: usize,
+    effective_limit: usize,
+    history_status: crate::relevance::HistoryRankingStatus,
 ) -> Option<String> {
-    if cancelled {
+    let limit_truncated = total_files > effective_limit || total_model_symbols > effective_limit;
+    let mut note = if cancelled {
         Some(format!(
-            "Search was cancelled before all matching symbols could be examined. Results are partial; showing {shown} files observed before cancellation."
+            "Search was cancelled before all matching symbols could be examined. Results are partial; showing {shown_files} files observed before cancellation."
         ))
     } else if limit_truncated {
         Some(format!(
-            "Showing {shown} of {total} matching files. Raise `limit` or use a more specific identifier, qualified, or regex-like pattern to see the rest."
+            "Showing {shown_files} of {total_files} matching files. Raise `limit` or use a more specific identifier, qualified, or regex-like pattern to see the rest."
         ))
-    } else if total == 0 {
+    } else if total_files == 0 {
         Some(
             "No files matched. Try a broader identifier, a wildcard pattern such as `*Name*`, a qualified name, or a regex; if the symbol is itself a test (or lives under a test-tree path), set `include_tests` to true."
                 .to_string(),
         )
-    } else if history_unavailable {
-        Some(
-            "Commit-history relevance ranking was unavailable for this request; results are complete but ordered without recency weighting."
-                .to_string(),
-        )
     } else {
         None
+    };
+    if total_model_symbols > effective_limit {
+        let model_note = format!(
+            "Showing {shown_models} of {total_model_symbols} declarations from the active semantic-model overlay."
+        );
+        note = Some(match note {
+            Some(note) if total_files > effective_limit => format!("{note} {model_note}"),
+            _ => model_note,
+        });
+    } else if total_files == 0 && total_model_symbols != 0 {
+        note = Some(format!(
+            "No authored files matched; showing {shown_models} of {total_model_symbols} declarations from the active semantic-model overlay."
+        ));
+    }
+    // A cancelled search already says its results are partial, and an empty one has nothing
+    // to order.
+    if !cancelled
+        && total_files > 0
+        && let Some(history_note) = search_symbols_history_note(history_status)
+    {
+        note = Some(match note {
+            Some(note) => format!("{note} {history_note}"),
+            None => history_note.to_owned(),
+        });
+    }
+    note
+}
+
+/// The sentence a `search_symbols` answer carries when its files were ranked without the
+/// commit-history tier. Warming (issue #2327) and unavailable are worded apart so a caller
+/// knows whether repeating the request can help.
+fn search_symbols_history_note(
+    history_status: crate::relevance::HistoryRankingStatus,
+) -> Option<&'static str> {
+    match history_status {
+        crate::relevance::HistoryRankingStatus::HistoryWarming => Some(
+            "Commit-history relevance ranking is still loading in the background, so matching files were ranked without recency weighting.",
+        ),
+        crate::relevance::HistoryRankingStatus::HistoryUnavailable => Some(
+            "Commit-history relevance ranking was unavailable for this request, so matching files were ranked without recency weighting.",
+        ),
+        crate::relevance::HistoryRankingStatus::Complete
+        | crate::relevance::HistoryRankingStatus::HistoryPartial
+        | crate::relevance::HistoryRankingStatus::Cancelled => None,
     }
 }
 
@@ -1152,6 +1231,24 @@ fn get_navigation_by_location_with_cancellation(
         }];
     }
 
+    if let Err((reason, diagnostic)) =
+        crate::searchtools::definitions::ensure_definition_resolution(analyzer, cancellation)
+    {
+        return params
+            .references
+            .into_iter()
+            .map(|query| DefinitionLookupResult {
+                query,
+                operation,
+                status: crate::searchtools::definitions::preparation_status(reason).to_owned(),
+                completion: Completion::incomplete(reason),
+                reference: None,
+                definitions: Vec::new(),
+                diagnostics: vec![diagnostic.clone()],
+            })
+            .collect();
+    }
+
     let resolver = WorkspaceFileResolver::for_analyzer(analyzer);
     let mut pending = Vec::new();
     let mut results: Vec<Option<DefinitionLookupResult>> = vec![None; params.references.len()];
@@ -1162,7 +1259,7 @@ fn get_navigation_by_location_with_cancellation(
         {
             break;
         }
-        let pre_scope = AnalyzerQueryScope::independent_answer(analyzer, cancellation);
+        let pre_scope = AnalyzerQueryScope::with_optional_cancellation(analyzer, cancellation);
         let token = pre_scope.token();
         if query.path.starts_with("bifrost-model://")
             && let Some(overlay) = analyzer.semantic_model_overlay_read().published()
@@ -1311,6 +1408,17 @@ fn get_navigation_by_location_with_cancellation(
                     }],
                 });
             }
+            ResolvedFileInput::AnalyzerOwned(item) => {
+                results[index] = Some(DefinitionLookupResult {
+                    query,
+                    operation,
+                    status: "not_found".to_string(),
+                    completion: Completion::COMPLETE,
+                    reference: None,
+                    definitions: Vec::new(),
+                    diagnostics: vec![analyzer_owned_path_diagnostic(&item)],
+                });
+            }
             ResolvedFileInput::NotFound(path) => {
                 results[index] = Some(DefinitionLookupResult {
                     query,
@@ -1323,6 +1431,21 @@ fn get_navigation_by_location_with_cancellation(
                         claim: None,
                         kind: "path_not_found".to_string(),
                         message: format!("`{path}` does not resolve to a workspace file"),
+                    }],
+                });
+            }
+            ResolvedFileInput::Blocked { input, kind } => {
+                results[index] = Some(DefinitionLookupResult {
+                    query,
+                    operation,
+                    status: "not_found".to_string(),
+                    completion: Completion::COMPLETE,
+                    reference: None,
+                    definitions: Vec::new(),
+                    diagnostics: vec![DefinitionDiagnostic {
+                        claim: None,
+                        kind: blocked_input_kind(kind).to_string(),
+                        message: blocked_input_message(&input, kind),
                     }],
                 });
             }
@@ -1371,7 +1494,8 @@ fn get_navigation_by_location_with_cancellation(
             // Rendering reads the target's declaration data and source. Its
             // gap belongs to this lookup, together with any gap this lookup's
             // own resolution recorded.
-            let render_scope = AnalyzerQueryScope::independent_answer(analyzer, cancellation);
+            let render_scope =
+                AnalyzerQueryScope::with_optional_cancellation(analyzer, cancellation);
             let mut result = render_definition_lookup(
                 analyzer,
                 render_scope.token(),
@@ -1549,8 +1673,6 @@ fn unresolved_semantic_model_navigation(
 }
 
 pub fn get_type_by_location(analyzer: &dyn IAnalyzer, params: GetTypeParams) -> GetTypeResult {
-    let _scope = AnalyzerQueryScope::new(analyzer);
-
     let _scope = profiling::scope("searchtools::get_type_by_location");
 
     if params.references.len() > TYPE_LOOKUP_MAX_REFERENCES {
@@ -1575,12 +1697,32 @@ pub fn get_type_by_location(analyzer: &dyn IAnalyzer, params: GetTypeParams) -> 
         };
     }
 
+    if let Err(message) = crate::result_incomplete::ensure_resolution(analyzer, None) {
+        return GetTypeResult {
+            results: params
+                .references
+                .into_iter()
+                .map(|query| TypeLookupResult {
+                    query,
+                    status: "incomplete".to_owned(),
+                    reference: None,
+                    types: Vec::new(),
+                    diagnostics: vec![DefinitionDiagnostic {
+                        claim: None,
+                        kind: "analysis_incomplete".to_owned(),
+                        message: message.clone(),
+                    }],
+                })
+                .collect(),
+        };
+    }
+    let query_scope = AnalyzerQueryScope::new(analyzer);
     let resolver = WorkspaceFileResolver::for_analyzer(analyzer);
     let mut pending = Vec::new();
     let mut results: Vec<Option<TypeLookupResult>> = vec![None; params.references.len()];
 
     for (index, query) in params.references.into_iter().enumerate() {
-        let pre_scope = AnalyzerQueryScope::independent_answer(analyzer, None);
+        let pre_scope = AnalyzerQueryScope::new(analyzer);
         match resolver.resolve_literal(&query.path) {
             ResolvedFileInput::File(file) => {
                 pending.push((
@@ -1614,6 +1756,15 @@ pub fn get_type_by_location(analyzer: &dyn IAnalyzer, params: GetTypeParams) -> 
                     }],
                 });
             }
+            ResolvedFileInput::AnalyzerOwned(item) => {
+                results[index] = Some(TypeLookupResult {
+                    query,
+                    status: "not_found".to_string(),
+                    reference: None,
+                    types: Vec::new(),
+                    diagnostics: vec![analyzer_owned_path_diagnostic(&item)],
+                });
+            }
             ResolvedFileInput::NotFound(path) => {
                 results[index] = Some(TypeLookupResult {
                     query,
@@ -1624,6 +1775,19 @@ pub fn get_type_by_location(analyzer: &dyn IAnalyzer, params: GetTypeParams) -> 
                         claim: None,
                         kind: "path_not_found".to_string(),
                         message: format!("`{path}` does not resolve to a workspace file"),
+                    }],
+                });
+            }
+            ResolvedFileInput::Blocked { input, kind } => {
+                results[index] = Some(TypeLookupResult {
+                    query,
+                    status: "not_found".to_string(),
+                    reference: None,
+                    types: Vec::new(),
+                    diagnostics: vec![DefinitionDiagnostic {
+                        claim: None,
+                        kind: blocked_input_kind(kind).to_string(),
+                        message: blocked_input_message(&input, kind),
                     }],
                 });
             }
@@ -1646,7 +1810,7 @@ pub fn get_type_by_location(analyzer: &dyn IAnalyzer, params: GetTypeParams) -> 
     for ((index, pre_gap, query, request), (outcome, resolution_gap)) in
         pending.into_iter().zip(outcomes)
     {
-        let render_scope = AnalyzerQueryScope::independent_answer(analyzer, None);
+        let render_scope = AnalyzerQueryScope::new(analyzer);
         let mut result = render_type_lookup(
             analyzer,
             render_scope.token(),
@@ -1667,23 +1831,187 @@ pub fn get_type_by_location(analyzer: &dyn IAnalyzer, params: GetTypeParams) -> 
         results[index] = Some(result);
     }
 
-    GetTypeResult {
+    let mut result = GetTypeResult {
         results: results.into_iter().flatten().collect(),
-    }
+    };
+    // A read recorded outside the per-item scopes (the batch resolver) has no
+    // item to belong to, so it marks them all.
+    crate::searchtools::summaries::fold_root_read_gap(&mut result, &query_scope, None);
+    result
 }
+
+/// The diagnostic kind a type lookup carries once a read behind it failed. It
+/// is the one signal `get_type_by_location` has for that, so the dispatch
+/// tripwire reads it back to tell whether the result already says so.
+const ANALYSIS_INCOMPLETE_DIAGNOSTIC: &str = "analysis_incomplete";
 
 fn mark_type_read_incomplete(
     result: &mut TypeLookupResult,
     reason: brokk_bifrost_analysis::analyzer::QueryReadIncomplete,
 ) {
+    mark_type_lookup_incomplete(
+        result,
+        format!("structured evidence incomplete: {reason:?}"),
+    );
+}
+
+fn mark_type_lookup_incomplete(result: &mut TypeLookupResult, message: String) {
     if matches!(result.status.as_str(), "resolved" | "no_type" | "ambiguous") {
         result.status = "incomplete".to_owned();
     }
     result.diagnostics.push(DefinitionDiagnostic {
         claim: None,
-        kind: "analysis_incomplete".to_owned(),
-        message: format!("structured evidence incomplete: {reason:?}"),
+        kind: ANALYSIS_INCOMPLETE_DIAGNOSTIC.to_owned(),
+        message,
     });
+}
+
+impl crate::searchtools::summaries::ReadCompleted for GetTypeResult {
+    fn reports_complete(&self) -> bool {
+        !self.results.iter().any(|result| {
+            result.status == "incomplete"
+                || result
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.kind == ANALYSIS_INCOMPLETE_DIAGNOSTIC)
+        })
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        let notice = crate::searchtools::summaries::read_incomplete_notice(Some(reason));
+        for result in &mut self.results {
+            mark_type_lookup_incomplete(result, notice.clone());
+        }
+    }
+}
+
+impl crate::searchtools::summaries::ReadCompleted for GetDefinitionResult {
+    fn reports_complete(&self) -> bool {
+        self.results
+            .iter()
+            .all(|result| result.completion.is_complete())
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        for result in &mut self.results {
+            super::definitions::mark_lookup_read_incomplete(
+                &mut result.completion,
+                &mut result.diagnostics,
+                reason,
+            );
+        }
+    }
+}
+
+impl crate::searchtools::summaries::ReadCompleted for GetDeclarationResult {
+    fn reports_complete(&self) -> bool {
+        self.results
+            .iter()
+            .all(|result| result.completion.is_complete())
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        for result in &mut self.results {
+            super::definitions::mark_lookup_read_incomplete(
+                &mut result.completion,
+                &mut result.diagnostics,
+                reason,
+            );
+        }
+    }
+}
+
+impl crate::searchtools::summaries::ReadCompleted for SymbolLocationsResult {
+    fn reports_complete(&self) -> bool {
+        self.incomplete.is_empty()
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        self.incomplete.push(reason.into());
+    }
+}
+
+impl crate::searchtools::summaries::ReadCompleted for SymbolAncestorsResult {
+    fn reports_complete(&self) -> bool {
+        self.incomplete.is_empty() && self.ancestors.iter().all(|ancestors| ancestors.complete)
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        // One top-level entry is the shape the tool already uses for a gap
+        // that belongs to no single symbol.
+        self.incomplete.push(reason.into());
+    }
+}
+
+/// `truncated` is this tool's "the answer is partial" flag: it is also set by
+/// the result limit, which only makes the check weaker, never a false panic.
+impl crate::searchtools::summaries::ReadCompleted for SearchSymbolsResult {
+    fn reports_complete(&self) -> bool {
+        !self.truncated
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        let notice = crate::searchtools::summaries::read_incomplete_notice(Some(reason));
+        self.truncated = true;
+        self.note = Some(match self.note.take() {
+            Some(note) => format!("{note} {notice}"),
+            None => notice,
+        });
+    }
+}
+
+/// A rename that reports `ok` carries a complete edit set. A read gap
+/// replaces it with a failure that carries no edits: a partial rename is the
+/// worst false-complete answer.
+impl crate::searchtools::summaries::ReadCompleted for RenameSymbolResult {
+    fn reports_complete(&self) -> bool {
+        self.status == "ok"
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        let query = self.query.clone();
+        *self = rename_symbol_failure(
+            query,
+            "incomplete_analysis",
+            crate::searchtools::summaries::read_incomplete_notice(Some(reason)),
+        );
+    }
+}
+
+/// A location whose file is in the analyzer-owned namespace. The result status
+/// stays `not_found`: nothing in the namespace is workspace source.
+fn analyzer_owned_path_diagnostic(
+    item: &brokk_bifrost_analysis::path_utils::AnalyzerOwnedPathInput,
+) -> DefinitionDiagnostic {
+    DefinitionDiagnostic {
+        claim: None,
+        kind: "path_analyzer_owned".to_string(),
+        message: format!(
+            "`{}` is analyzer-owned ({}); it is not workspace source",
+            item.input, item.class
+        ),
+    }
 }
 
 pub fn rename_symbol(analyzer: &dyn IAnalyzer, params: RenameSymbolParams) -> RenameSymbolResult {
@@ -1703,11 +2031,22 @@ pub fn rename_symbol(analyzer: &dyn IAnalyzer, params: RenameSymbolParams) -> Re
                 ),
             );
         }
+        ResolvedFileInput::AnalyzerOwned(item) => {
+            let diagnostic = analyzer_owned_path_diagnostic(&item);
+            return rename_symbol_failure(params, "path_analyzer_owned", diagnostic.message);
+        }
         ResolvedFileInput::NotFound(path) => {
             return rename_symbol_failure(
                 params,
                 "path_not_found",
                 format!("`{path}` does not resolve to a workspace file"),
+            );
+        }
+        ResolvedFileInput::Blocked { input, kind } => {
+            return rename_symbol_failure(
+                params,
+                blocked_input_kind(kind),
+                blocked_input_message(&input, kind),
             );
         }
     };
@@ -1908,20 +2247,40 @@ fn attach_generated_member_provenance(
         .rsplit(['.', '#', ':'])
         .find(|part| !part.is_empty())
         .unwrap_or(target);
-    let named = overlay.symbols_named(member);
-    if named.records.is_empty() {
-        return;
-    }
-    for candidate in definitions
-        .iter_mut()
-        .filter(|candidate| candidate.semantic_model.is_none())
-    {
-        let Some(fqn) = candidate.fqn.as_deref() else {
-            continue;
-        };
-        if fqn == member || fqn.ends_with(&format!(".{member}")) {
+    let suffix = format!(".{member}");
+    // Keyed by language, not realm: sibling languages share a realm but the
+    // overlay can report a language-specific gap, so each language keeps its
+    // own completeness answer.
+    let mut lookups = std::collections::HashMap::new();
+    for candidate in definitions.iter_mut().filter(|candidate| {
+        candidate.semantic_model.is_none()
+            && candidate
+                .fqn
+                .as_deref()
+                .is_some_and(|fqn| fqn != member && !fqn.ends_with(&suffix))
+    }) {
+        let language =
+            brokk_bifrost_core::analyzer::model::Language::from_config_label(&candidate.language);
+        let named = lookups.entry(language).or_insert_with(|| match language {
+            Some(language) => overlay.symbols_named_in_family(
+                member,
+                language.config_label(),
+                SemanticModelNamespace::Unknown,
+            ),
+            None => overlay.symbols_named(member),
+        });
+        if matches!(
+            named.disposition,
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Open(
+                _
+            )
+        ) {
             continue;
         }
+        let fqn = candidate
+            .fqn
+            .as_deref()
+            .expect("eligible candidate has an FQN");
         let mut anchored = named.records.iter().filter(|record| {
             record.provenance.rule_id.is_some()
                 && matches!(
@@ -2124,8 +2483,9 @@ pub(crate) fn render_definition_lookup(
                 if !jvm_reference && matched.records.is_empty() && target.contains("::") {
                     let dotted_target = target.replace("::", ".");
                     if language_for_file(file) == Language::Rust {
-                        let crates = brokk_bifrost_rust_analysis::analyzer::rust::crate_identity::RustOverlayCrates::new(Some(&overlay));
-                        if let Some(symbol) = crates.referenceable_symbol(&dotted_target) {
+                        if let Some(symbol) = rust_language_support("overlay_referenceable_symbol")
+                            .overlay_referenceable_symbol(Some(&overlay), &dotted_target)
+                        {
                             matched.records.push(symbol);
                             matched.disposition = brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Unique;
                         }
@@ -2147,13 +2507,13 @@ pub(crate) fn render_definition_lookup(
                     );
                 }
                 if language_for_file(file) == Language::Rust {
+                    let rust = rust_language_support("is_generated_function");
                     matched
                         .records
-                        .retain(|symbol| !brokk_bifrost_rust_analysis::analyzer::rust::generated_model::is_generated_function(symbol));
+                        .retain(|symbol| !rust.is_generated_function(symbol));
                     if let Some(reference) = outcome.reference.as_ref() {
-                        match brokk_bifrost_rust_analysis::analyzer::rust::generated_model::resolve_generated_functions(
-                            analyzer, &overlay, file, reference,
-                        ) {
+                        match rust.resolve_generated_functions(analyzer, &overlay, file, reference)
+                        {
                             Ok(records) => matched.records.extend(records),
                             Err(error) => {
                                 status = "incomplete".to_owned();
@@ -2260,13 +2620,18 @@ pub(crate) fn render_definition_lookup(
                         brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Conflict
                     };
                 }
+                let probe_exact = language_for_file(file) != Language::Rust
+                    || matched.records.iter().all(|record| {
+                        rust_language_support("model_navigation_candidate_is_exact")
+                            .model_navigation_candidate_is_exact(analyzer, &overlay, record)
+                    });
                 match matched.disposition {
                     brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Unique => {
                         definitions.push(semantic_model_definition_candidate(
                             analyzer,
                             &matched.records[0],
                         ));
-                        status = "resolved".to_string();
+                        status = if probe_exact { "resolved" } else { "incomplete" }.to_string();
                     }
                     brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Conflict => {
                         let overload_set = matched.records.first().is_some_and(|first| {
@@ -2287,7 +2652,7 @@ pub(crate) fn render_definition_lookup(
                             definitions.extend(matched.records.iter().map(|record| {
                                 semantic_model_definition_candidate(analyzer, record)
                             }));
-                            status = "resolved".to_string();
+                            status = if probe_exact { "resolved" } else { "incomplete" }.to_string();
                         } else {
                             status = "ambiguous".to_string();
                             diagnostics.push(DefinitionDiagnostic {
@@ -2692,6 +3057,17 @@ pub fn get_symbol_ancestors(
     analyzer: &dyn IAnalyzer,
     params: SymbolLookupParams,
 ) -> SymbolAncestorsResult {
+    if let Err(message) = crate::result_incomplete::ensure_resolution(analyzer, None) {
+        return SymbolAncestorsResult {
+            incomplete: vec![crate::result_incomplete::ToolResultIncomplete {
+                reason: crate::result_incomplete::ToolResultIncompleteReason::AnalysisFailure,
+                detail: Some(message),
+            }],
+            ancestors: Vec::new(),
+            not_found: Vec::new(),
+            ambiguous: Vec::new(),
+        };
+    }
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
     let Some(provider) = analyzer.type_hierarchy_provider() else {
@@ -2992,6 +3368,11 @@ pub(crate) fn rank_search_symbol_candidates(
     code_units: Vec<(CodeUnit, Range, bool, bool)>,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> (Vec<RankedSearchCandidate>, bool) {
+    let mut folder = SimpleCaseFolder::default();
+    let queries: Vec<_> = patterns
+        .iter()
+        .map(|p| SearchQuery::new(p, &mut folder))
+        .collect();
     let mut ranked = Vec::new();
     let mut complete = true;
     for (code_unit, primary_range, is_test, is_type_alias) in code_units {
@@ -3006,7 +3387,14 @@ pub(crate) fn rank_search_symbol_candidates(
         // #3185), so no further classification happens here.
         ranked.push(RankedSearchCandidate {
             line: primary_range.start_line,
-            score: score_search_symbol_candidate(analyzer, patterns, &code_unit, is_test),
+            score: score_search_symbol_candidate(
+                analyzer,
+                patterns,
+                &queries,
+                &code_unit,
+                is_test,
+                &mut folder,
+            ),
             code_unit,
             primary_range,
             is_type_alias,
@@ -3016,18 +3404,22 @@ pub(crate) fn rank_search_symbol_candidates(
     (ranked, complete)
 }
 
-pub(crate) fn score_search_symbol_candidate(
+fn score_search_symbol_candidate(
     analyzer: &dyn IAnalyzer,
     patterns: &[String],
+    queries: &[SearchQuery],
     code_unit: &CodeUnit,
     is_test: bool,
+    folder: &mut SimpleCaseFolder,
 ) -> SymbolCandidateScore {
     let mut best_match = SymbolMatchScore {
         tier: 0,
         exact_patterns: 0,
     };
-    for pattern in patterns {
-        let match_score = score_symbol_match(pattern, code_unit);
+    let names = SearchNames::new(code_unit, folder);
+    let mut components = SearchComponents::default();
+    for query in queries {
+        let match_score = score_symbol_match(query, &names, &mut components, code_unit, folder);
         if match_score > best_match {
             best_match = match_score;
         }
@@ -3042,29 +3434,128 @@ pub(crate) fn score_search_symbol_candidate(
     }
 }
 
-pub(crate) fn score_symbol_match(pattern: &str, code_unit: &CodeUnit) -> SymbolMatchScore {
-    let normalized = pattern.trim();
+/// Maps each character to one representative of its Unicode simple case
+/// folding class, the rule the regex candidate matcher uses for
+/// case-insensitive search, so `\u{3a3}`, `\u{3c3}` and `\u{3c2}` fold alike.
+/// ASCII folds to lowercase. Non-ASCII folds are cached per instance, so keep
+/// one instance per request.
+#[derive(Default)]
+pub(crate) struct SimpleCaseFolder {
+    cache: HashMap<char, char>,
+}
+
+impl SimpleCaseFolder {
+    pub(crate) fn fold(&mut self, text: &str) -> String {
+        text.chars().map(|ch| self.fold_char(ch)).collect()
+    }
+
+    pub(crate) fn fold_char(&mut self, ch: char) -> char {
+        if ch.is_ascii() {
+            return ch.to_ascii_lowercase();
+        }
+        *self.cache.entry(ch).or_insert_with(|| {
+            use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
+            let mut class = ClassUnicode::new([ClassUnicodeRange::new(ch, ch)]);
+            class.case_fold_simple();
+            class
+                .iter()
+                .next()
+                .expect("nonempty fold class")
+                .start()
+                .to_ascii_lowercase()
+        })
+    }
+}
+
+struct SearchQuery {
+    raw: String,
+    kind: SearchPatternKind,
+    folded: String,
+    qualified: String,
+}
+
+impl SearchQuery {
+    fn new(pattern: &str, folder: &mut SimpleCaseFolder) -> Self {
+        let raw = pattern.trim();
+        let folded = folder.fold(raw);
+        let prefix_len = raw.len() - strip_global_qualifier(raw).len();
+        let qualified = normalize_symbol_name_for_search(&folded[prefix_len..]);
+        Self {
+            raw: raw.to_string(),
+            kind: classify_search_pattern(raw),
+            folded,
+            qualified,
+        }
+    }
+}
+
+struct SearchNames {
+    identifier: String,
+    short: String,
+    fq: String,
+    normalized_short: String,
+    normalized_fq: String,
+}
+
+impl SearchNames {
+    fn new(unit: &CodeUnit, folder: &mut SimpleCaseFolder) -> Self {
+        let identifier = folder.fold(unit.identifier());
+        let short_raw = unit.short_name();
+        let fq_raw = unit.fq_name();
+        let short = folder.fold(short_raw);
+        let fq = folder.fold(&fq_raw);
+        let normalized_short = normalize_symbol_name_for_search(&short);
+        let normalized_fq = normalize_symbol_name_for_search(&fq);
+        Self {
+            identifier,
+            short,
+            fq,
+            normalized_short,
+            normalized_fq,
+        }
+    }
+}
+
+/// Folded name components, built on first use: only literal identifier
+/// queries that miss the whole-name tiers read them.
+#[derive(Default)]
+struct SearchComponents(Option<Vec<String>>);
+
+impl SearchComponents {
+    fn get(&mut self, unit: &CodeUnit, folder: &mut SimpleCaseFolder) -> &[String] {
+        self.0.get_or_insert_with(|| {
+            let fq_raw = unit.fq_name();
+            [unit.short_name(), fq_raw.as_str()]
+                .into_iter()
+                .flat_map(symbol_components)
+                .map(|component| folder.fold(component))
+                .collect()
+        })
+    }
+}
+
+fn score_symbol_match(
+    pattern: &SearchQuery,
+    names: &SearchNames,
+    components: &mut SearchComponents,
+    unit: &CodeUnit,
+    folder: &mut SimpleCaseFolder,
+) -> SymbolMatchScore {
+    let normalized = pattern.raw.as_str();
     if normalized.is_empty() {
         return SymbolMatchScore {
             tier: 0,
             exact_patterns: 0,
         };
     }
-
-    let pattern_kind = classify_search_pattern(normalized);
-    let query = normalized.to_ascii_lowercase();
-    // `::ns::Widget` and `\App\Models\User` name the same declarations as their
-    // unrooted spellings; the matcher drops the qualifier the same way.
-    let qualified_query = normalize_symbol_name_for_search(strip_global_qualifier(normalized));
-    let identifier_raw = code_unit.identifier();
-    let short_name_raw = code_unit.short_name();
-    let fq_name_raw = code_unit.fq_name();
-    let identifier = identifier_raw.to_ascii_lowercase();
-    let short_name = short_name_raw.to_ascii_lowercase();
-    let fq_name = fq_name_raw.to_ascii_lowercase();
-    let normalized_short = normalize_symbol_name_for_search(code_unit.short_name());
-    let normalized_fq = normalize_symbol_name_for_search(&code_unit.fq_name());
-
+    let pattern_kind = pattern.kind;
+    let query = &pattern.folded;
+    let qualified_query = &pattern.qualified;
+    let identifier = &names.identifier;
+    let short_name = &names.short;
+    let fq_name = &names.fq;
+    let normalized_short = &names.normalized_short;
+    let normalized_fq = &names.normalized_fq;
     let tier = match pattern_kind {
         SearchPatternKind::LiteralIdentifier => {
             if query == identifier {
@@ -3073,17 +3564,21 @@ pub(crate) fn score_symbol_match(pattern: &str, code_unit: &CodeUnit) -> SymbolM
                 8
             } else if query == fq_name {
                 7
-            } else if contains_exact_symbol_component(short_name_raw, &query)
-                || contains_exact_symbol_component(&fq_name_raw, &query)
+            } else if components
+                .get(unit, folder)
+                .iter()
+                .any(|component| component == query)
             {
                 6
-            } else if contains_prefix_symbol_component(short_name_raw, &query)
-                || contains_prefix_symbol_component(&fq_name_raw, &query)
+            } else if components
+                .get(unit, folder)
+                .iter()
+                .any(|component| component.starts_with(query))
             {
                 5
-            } else if short_name.contains(&query) {
+            } else if short_name.contains(query) {
                 3
-            } else if fq_name.contains(&query) {
+            } else if fq_name.contains(query) {
                 2
             } else {
                 1
@@ -3092,17 +3587,17 @@ pub(crate) fn score_symbol_match(pattern: &str, code_unit: &CodeUnit) -> SymbolM
         SearchPatternKind::LiteralQualified => {
             if qualified_query == normalized_short || qualified_query == normalized_fq {
                 9
-            } else if normalized_short.starts_with(&qualified_query)
-                || normalized_fq.starts_with(&qualified_query)
+            } else if normalized_short.starts_with(qualified_query)
+                || normalized_fq.starts_with(qualified_query)
             {
                 7
-            } else if normalized_short.contains(&qualified_query)
-                || normalized_fq.contains(&qualified_query)
+            } else if normalized_short.contains(qualified_query)
+                || normalized_fq.contains(qualified_query)
             {
                 5
             } else if query == identifier {
                 3
-            } else if identifier.starts_with(&query) {
+            } else if identifier.starts_with(query) {
                 2
             } else {
                 1
@@ -3111,9 +3606,9 @@ pub(crate) fn score_symbol_match(pattern: &str, code_unit: &CodeUnit) -> SymbolM
         SearchPatternKind::RegexLike => {
             if normalized == ".*" {
                 1
-            } else if short_name.contains(&query)
-                || fq_name.contains(&query)
-                || identifier.contains(&query)
+            } else if short_name.contains(query)
+                || fq_name.contains(query)
+                || identifier.contains(query)
             {
                 2
             } else {
@@ -3132,35 +3627,26 @@ pub(crate) fn score_symbol_match(pattern: &str, code_unit: &CodeUnit) -> SymbolM
     }
 }
 
-pub(crate) fn contains_exact_symbol_component(haystack: &str, query: &str) -> bool {
-    symbol_components(haystack).any(|component| component == query)
-}
-
-pub(crate) fn contains_prefix_symbol_component(haystack: &str, query: &str) -> bool {
-    symbol_components(haystack).any(|component| component.starts_with(query))
-}
-
-pub(crate) fn symbol_components(haystack: &str) -> impl Iterator<Item = String> + '_ {
+fn symbol_components(haystack: &str) -> impl Iterator<Item = &str> {
     haystack
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .split(|ch: char| {
+            ch == '_' || !brokk_bifrost_core::text_utils::is_unicode_identifier_char(ch)
+        })
         .filter(|component| !component.is_empty())
-        .flat_map(split_camel_case_component)
-}
-
-pub(crate) fn split_camel_case_component(component: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let chars: Vec<_> = component.char_indices().collect();
-    for window in chars.windows(2) {
-        let (_, current) = window[0];
-        let (next_index, next) = window[1];
-        if current.is_ascii_lowercase() && next.is_ascii_uppercase() {
-            parts.push(component[start..next_index].to_ascii_lowercase());
-            start = next_index;
-        }
-    }
-    parts.push(component[start..].to_ascii_lowercase());
-    parts
+        .flat_map(|component| {
+            let mut starts = vec![0];
+            let chars: Vec<_> = component.char_indices().collect();
+            for window in chars.windows(2) {
+                if window[0].1.is_lowercase() && window[1].1.is_uppercase() {
+                    starts.push(window[1].0);
+                }
+            }
+            starts.push(component.len());
+            starts
+                .windows(2)
+                .map(|pair| &component[pair[0]..pair[1]])
+                .collect::<Vec<_>>()
+        })
 }
 
 pub(crate) fn search_symbol_source_quality_tier(file: &ProjectFile, is_test: bool) -> u8 {
@@ -3185,7 +3671,9 @@ pub(crate) fn search_symbol_path_tier(patterns: &[String], file: &ProjectFile) -
             if path.contains(&query) {
                 3
             } else if path
-                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .split(|ch: char| {
+                    ch == '_' || !brokk_bifrost_core::text_utils::is_unicode_identifier_char(ch)
+                })
                 .any(|component| !component.is_empty() && component.eq_ignore_ascii_case(&query))
             {
                 2
@@ -3419,10 +3907,6 @@ pub(crate) fn collect_ranked_names_by(
         .iter()
         .filter(|candidate| matches_kind(&candidate.code_unit))
         .collect();
-    prefetch_display_symbols(
-        analyzer,
-        candidates.iter().map(|candidate| &candidate.code_unit),
-    );
     // One pass over the file for every candidate's name range rather than a
     // root walk per candidate (see `name_ranges_for_declarations`).
     let display_lines: Vec<usize> = {
@@ -3516,4 +4000,289 @@ pub(crate) fn strip_params(symbols: Vec<String>) -> Vec<String> {
         .into_iter()
         .map(|symbol| strip_trailing_call_suffix(&symbol))
         .collect()
+}
+
+#[cfg(test)]
+mod read_completion_tests {
+    use super::*;
+    use crate::searchtools::summaries::{ReadCompleted, SummaryIncompleteReason};
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#15918: a rename whose request saw an incomplete read must not keep its edit set")]
+    fn an_incomplete_read_withdraws_the_rename_edits() {
+        let mut result = RenameSymbolResult {
+            query: RenameSymbolParams {
+                path: "src/lib.rs".to_owned(),
+                line: Some(1),
+                column: Some(8),
+                new_name: "renamed".to_owned(),
+            },
+            status: "ok".to_owned(),
+            target: Some(RenameSymbolTarget {
+                symbol: "demo.old".to_owned(),
+                kind: "function".to_owned(),
+                path: "src/lib.rs".to_owned(),
+            }),
+            old_name: Some("old".to_owned()),
+            edits: vec![RenameFileEdits {
+                path: "src/lib.rs".to_owned(),
+                edits: vec![RenameTextEdit {
+                    old_text: "old".to_owned(),
+                    start_line: 1,
+                    start_column: 8,
+                    end_line: 1,
+                    end_column: 11,
+                    new_text: "renamed".to_owned(),
+                }],
+            }],
+            diagnostics: Vec::new(),
+        };
+        assert!(result.reports_complete());
+        result.mark_read_incomplete(SummaryIncompleteReason::SemanticEvidenceUnavailable);
+        assert!(!result.reports_complete());
+        assert_eq!(result.status, "incomplete_analysis");
+        assert!(result.edits.is_empty());
+        assert!(result.target.is_none());
+    }
+}
+
+#[cfg(test)]
+mod search_symbols_note_tests {
+    use super::*;
+    use crate::relevance::HistoryRankingStatus;
+    use brokk_bifrost_test_macros::hardwon;
+
+    /// When only the model-overlay declarations exceed `limit`, the model note used to
+    /// replace the whole note, so an answer ranked without commit history did not say so.
+    #[test]
+    #[hardwon("#5321: the model-overlay limit note replaced the commit-history ranking sentence")]
+    fn model_overlay_limit_note_keeps_the_history_sentence() {
+        for (status, phrase) in [
+            (HistoryRankingStatus::HistoryWarming, "is still loading"),
+            (HistoryRankingStatus::HistoryUnavailable, "was unavailable"),
+        ] {
+            let note = search_symbols_note(false, 1, 1, 1, 3, 1, status).unwrap();
+            assert!(
+                note.contains(
+                    "Showing 1 of 3 declarations from the active semantic-model overlay."
+                ) && note.contains(phrase),
+                "{note}"
+            );
+        }
+        assert_eq!(
+            search_symbols_note(false, 1, 1, 1, 3, 1, HistoryRankingStatus::Complete).as_deref(),
+            Some("Showing 1 of 3 declarations from the active semantic-model overlay.")
+        );
+    }
+}
+
+#[cfg(test)]
+mod provenance_family_tests {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
+    use brokk_bifrost_analysis::analyzer::semantic_model::*;
+    use brokk_bifrost_analysis::inline_project::InlineTestProject;
+    use brokk_bifrost_core::analyzer::model::Language;
+    use brokk_bifrost_test_macros::hardwon;
+
+    const MODEL: &str = r#"
+schema_version: 2
+pack_id: bifrost.fixture.19800
+version: 1.0.0
+producer: { name: engine-test-fixture, version: 1.0.0 }
+language: scala
+ecosystem: maven
+compatibility: { bifrost: ">=0.8.21, <1.0.0", toolchains: [] }
+provenance: { source: "issue 19800 test", revision: fixture-1 }
+license: Apache-2.0
+completeness: partial
+safety: { generated_code_only: true, review_required: false }
+shards:
+  - id: copy
+    activation: [{}]
+    payload:
+      kind: generator_rules
+      rules:
+        - id: fixture-copy
+          trigger: { kind: language_construct, construct: scala_case_class }
+          captures:
+            - name: owner_id
+              binding: { source: { kind: enclosing_declaration }, projection: stable_id }
+              value_kind: stable_id
+              cardinality: one
+          emissions:
+            - kind: declaration
+              id: { op: concat, values: [{ op: capture, name: owner_id }, { op: literal, value: .copy }] }
+              name: { op: literal, value: copy }
+              anchor: { op: capture, name: owner_id }
+              declaration: { kind: member, owner: { op: capture, name: owner_id }, member_kind: method, visibility: public }
+"#;
+
+    fn candidate(language: &str, fqn: &str) -> DefinitionCandidate {
+        DefinitionCandidate {
+            name: "Owner".into(),
+            fqn: Some(fqn.into()),
+            path: "src/Owner.scala".into(),
+            start_line: 1,
+            start_column: None,
+            end_line: 1,
+            end_column: None,
+            kind: "class".into(),
+            signature: None,
+            language: language.into(),
+            canonical_selector: None,
+            occurrence_role: None,
+            semantic_model: None,
+            inside_unclosed_construct: None,
+        }
+    }
+
+    #[test]
+    #[hardwon("#19800: unrelated family records attached generated provenance to a same-FQN owner")]
+    fn generated_provenance_uses_candidate_family_and_skips_ineligible_members() {
+        let project = InlineTestProject::with_language(Language::Scala)
+            .file(
+                "src/Owner.scala",
+                "package example\ncase class Owner(value: String)\n",
+            )
+            .file(".bifrost/semantic-models/copy.yaml", MODEL)
+            .build();
+        let workspace =
+            project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let registration = register_workspace_semantic_models(
+            project.root(),
+            &catalog,
+            WorkspaceSemanticModelOptions::default(),
+        )
+        .unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            approximate_standard_libraries: Vec::new(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            evidence: {
+                let mut evidence = registration.evidence;
+                evidence.push(SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "scala".into(),
+                    ecosystem: "maven".into(),
+                    package: None,
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                });
+                evidence
+            },
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        let outcome = acquire_active_semantic_models(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &request,
+            &brokk_bifrost_core::cancellation::CancellationToken::new(),
+        );
+        assert!(
+            matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }),
+            "{outcome:?}"
+        );
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let overlay = workspace.analyzer().semantic_model_overlay().unwrap();
+        assert!(
+            !overlay.symbols_named("copy").records.is_empty(),
+            "generated Scala fixture must run"
+        );
+        let mut candidates = [
+            candidate("python", "example.Owner"),
+            candidate("kotlin", "example.Owner"),
+            candidate("unknown", "example.Owner"),
+        ];
+        attach_generated_member_provenance(&overlay, "copy", &mut candidates);
+        assert!(candidates[0].semantic_model.is_none(), "{candidates:?}");
+        assert!(
+            candidates[1].semantic_model.is_some(),
+            "{candidates:?}; named={:?}; scoped={:?}",
+            overlay.symbols_named("copy"),
+            overlay.symbols_named_in_family("copy", "kotlin", SemanticModelNamespace::Unknown)
+        );
+        assert!(candidates[2].semantic_model.is_some(), "{candidates:?}");
+        let mut ordinary = [candidate("scala", "example.Owner.copy")];
+        let (_, reads) = capture_query_reads(workspace.analyzer(), || {
+            attach_generated_member_provenance(&overlay, "copy", &mut ordinary)
+        });
+        assert!(reads.keys().is_empty(), "{:?}", reads.keys());
+        assert!(ordinary[0].semantic_model.is_none());
+    }
+
+    #[test]
+    #[hardwon("#19800: scoping generated provenance must retain non-JVM generator records")]
+    fn generated_provenance_keeps_own_non_jvm_family() {
+        let model = MODEL
+            .replace("language: scala", "language: rust")
+            .replace("ecosystem: maven", "ecosystem: cargo")
+            .replace(
+                "{ kind: language_construct, construct: scala_case_class }",
+                "{ kind: macro_invocation, name: unknown }",
+            );
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/lib.rs", "pub fn owner() { unknown!(); }\n")
+            .file(".bifrost/semantic-models/copy.yaml", model)
+            .build();
+        let workspace =
+            project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let registration = register_workspace_semantic_models(
+            project.root(),
+            &catalog,
+            WorkspaceSemanticModelOptions::default(),
+        )
+        .unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            approximate_standard_libraries: Vec::new(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            evidence: registration.evidence,
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        let outcome = acquire_active_semantic_models(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &request,
+            &brokk_bifrost_core::cancellation::CancellationToken::new(),
+        );
+        assert!(
+            matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }),
+            "{outcome:?}"
+        );
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let overlay = workspace.analyzer().semantic_model_overlay().unwrap();
+        let named =
+            overlay.symbols_named_in_family("copy", "rust", SemanticModelNamespace::Unknown);
+        let record = named
+            .records
+            .first()
+            .expect("Rust generator must produce a member");
+        let SemanticModelLocation::Authored(anchor) = &record.location else {
+            panic!("expected authored anchor: {record:?}")
+        };
+        let mut candidates = [candidate("rust", &anchor.symbol)];
+        attach_generated_member_provenance(&overlay, "copy", &mut candidates);
+        assert!(
+            candidates[0].semantic_model.is_some(),
+            "{candidates:?}, {named:?}"
+        );
+    }
 }

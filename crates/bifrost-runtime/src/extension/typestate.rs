@@ -23,7 +23,7 @@ use super::{
         validate_completion_boundaries,
     },
 };
-use brokk_bifrost_flow::typestate::{
+use brokk_bifrost_flow_lib::typestate::{
     MAX_TYPESTATE_FINDING_CANDIDATES, MAX_TYPESTATE_FINDING_REACHED_ROWS,
     MAX_TYPESTATE_FINDING_WITNESS_BYTES, MAX_TYPESTATE_FINDING_WITNESS_EXPANSIONS,
     MAX_TYPESTATE_WITNESS_EXPANSIONS, MAX_TYPESTATE_WITNESS_STEPS,

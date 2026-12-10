@@ -18,4 +18,17 @@ pub use brokk_bifrost_core::cache_gc::{
     set_tuning_for_test, total_blob_count_for_test,
 };
 
-pub use crate::analyzer::store::cache_gc::{force_gc_for_analyzer, maybe_gc_for_analyzer};
+pub fn force_gc_for_analyzer(
+    store: &(impl brokk_bifrost_resolution_api::store_api::AnalyzerStoreApi + ?Sized),
+    repo: &git2::Repository,
+    workspace_root: &std::path::Path,
+) -> Result<GcOutcome, ForceGcError> {
+    store.force_gc_for_analyzer(repo, workspace_root)
+}
+pub fn maybe_gc_for_analyzer(
+    store: &(impl brokk_bifrost_resolution_api::store_api::AnalyzerStoreApi + ?Sized),
+    repo: &git2::Repository,
+    workspace_root: &std::path::Path,
+) -> Result<GcOutcome, String> {
+    store.maybe_gc_for_analyzer(repo, workspace_root)
+}

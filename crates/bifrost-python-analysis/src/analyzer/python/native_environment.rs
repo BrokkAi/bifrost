@@ -15,6 +15,8 @@ use brokk_bifrost_analysis::analyzer::store::python_unit_summaries::{
 #[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_analysis::analyzer::store_bridge::PythonEnvironmentPublicationEngineExt;
 #[cfg(any(test, feature = "test-support"))]
+use brokk_bifrost_analysis::analyzer::store_jvm_python_api::AnalyzerStoreJvmPythonApi;
+#[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 #[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_core::analyzer::Language;
@@ -106,10 +108,11 @@ impl PythonNativeEnvironment {
     ) -> Result<PythonSummaryReceipt> {
         let mut snapshot = self.publication.snapshot.clone();
         snapshot.revision = revision;
-        self.publication.store.reconcile_python_environment(
+        AnalyzerStoreJvmPythonApi::reconcile_python_environment(
+            &self.publication.store,
             &snapshot,
             self.publication.profile.clone(),
-            python_environment_root(self.workspace_root.clone()),
+            Box::new(python_environment_root(self.workspace_root.clone())),
             cancellation,
         )
     }

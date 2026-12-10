@@ -25,22 +25,11 @@ impl crate::analyzer::store::AnalyzerStore {
     pub fn drop_rust_route_witness_for_blob_for_test(&self, lang: &str, blob_oid: git2::Oid) {
         let lang = lang.to_string();
         let blob_oid = blob_oid.to_string();
-        self.conn.execute(move |conn| {
-            // The seal guard is dropped and restored around the deliberate
-            // loss, as `delete_rust_facts_for_test` does, and foreign keys stay
-            // enabled: nothing references the inventory, so an intact database
-            // is still an intact database afterwards.
+        self.conn.execute_fixture(move |conn| {
+            // The test-only fixture scope permits the deliberate loss, and
+            // foreign keys stay enabled: nothing references the inventory, so
+            // an intact database is still an intact database afterwards.
             let tx = conn.transaction().expect("route witness loss transaction");
-            let guard = "source_rust_module_inventory_no_delete_after_seal";
-            let sql: String = tx
-                .query_row(
-                    "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1",
-                    [guard],
-                    |row| row.get(0),
-                )
-                .expect("module inventory deletion guard");
-            tx.execute_batch(&format!("DROP TRIGGER {guard}"))
-                .expect("allow deliberate route witness loss");
             let removed = tx
                 .execute(
                     "DELETE FROM source_rust_module_inventory WHERE blob_id IN (
@@ -49,8 +38,6 @@ impl crate::analyzer::store::AnalyzerStore {
                 )
                 .expect("remove one blob's module inventory rows");
             assert!(removed > 0, "the blob had a module inventory to lose");
-            tx.execute_batch(&sql)
-                .expect("restore module inventory deletion guard");
             tx.commit()
                 .expect("route witness loss preserves foreign keys");
         });

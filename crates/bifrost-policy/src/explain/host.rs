@@ -20,10 +20,11 @@
 //! policy, not a verdict about a workspace; the gating surfaces stay in the
 //! coordinator.
 
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use std::path::Path;
 use std::sync::Arc;
 
-use brokk_bifrost_rql::structural::identifier_typos::IdentifierTypoTable;
+use brokk_bifrost_rql_api::structural::identifier_typos::IdentifierTypoTable;
 
 use brokk_bifrost_analysis::CancellationToken;
 use brokk_bifrost_analysis::analyzer::packs_document::load_workspace_packs_config_at;
@@ -37,10 +38,10 @@ use brokk_bifrost_analysis::analyzer::{
 use crate::budget::{PolicyBatchBudget, PolicyBudget};
 use crate::catalog::{CatalogRegistryLimits, TaintCatalogRegistry};
 use crate::coordinator::{
-    PolicyEvaluationInput, activate_owned_policy_workspace, policy_budget_for_workspace,
+    PolicyEvaluationInput, activate_owned_policy_workspace, ensure_policy_semantic_ir,
+    policy_budget_for_workspace,
 };
 use crate::evaluator::{DefaultPolicyEvaluator, PolicyEvaluationContext, PolicyEvaluator};
-use crate::finding_identity::PolicyFindingId;
 use crate::registry::{PolicyRegistry, PolicyRegistryLimits};
 use crate::resolved::LoadedPolicy;
 use crate::taint_policy::ProductionTaintPolicyEvaluator;
@@ -49,23 +50,10 @@ use crate::typestate_policy::ProductionTypestatePolicyEvaluator;
 use super::model::{ExplainError, ExplanationGeneration, ExplanationLimits, PolicyExplanation};
 use super::near_miss::{NearMissCandidates, PolicyNearMissRanking, rank_near_misses};
 use super::why::explain_finding;
-use super::why_not::{ExplanationCandidate, explain_candidate};
-use super::why_not_flow::{FlowExplanationCandidate, explain_flow_candidate};
+use super::why_not::explain_candidate;
+use super::why_not_flow::explain_flow_candidate;
 
-/// Which question a host is asking about one policy.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExplanationTarget {
-    /// Why does this retained finding exist? The policy is evaluated once and
-    /// the finding is looked up in the resulting run.
-    Finding(PolicyFindingId),
-    /// Why is this candidate not reported? The policy is loaded but not
-    /// evaluated; only the bounded candidate-specific plan runs.
-    Candidate(ExplanationCandidate),
-    /// Why is this flow or taint candidate -- a source position and an
-    /// observation position -- not reported? Only the analysis regions that
-    /// bind both sites are compiled into a solve (issue 3686).
-    FlowCandidate(FlowExplanationCandidate),
-}
+pub use brokk_bifrost_policy_api::ExplanationTarget;
 
 /// Explain one policy against one workspace.
 ///
@@ -102,7 +90,7 @@ pub fn explain_policy_inputs(
     target: &ExplanationTarget,
     generation: Option<ExplanationGeneration>,
     workspace: Option<&WorkspaceAnalyzer>,
-    flow_state: Option<&brokk_bifrost_flow::FlowWorkspaceState>,
+    flow_state: Option<&brokk_bifrost_flow_lib::engine::FlowWorkspaceState>,
     cancellation: Option<&CancellationToken>,
     limits: &ExplanationLimits,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
@@ -136,7 +124,39 @@ pub fn explain_policy_inputs_with_semantic_models(
     generation: Option<ExplanationGeneration>,
     workspace: Option<&WorkspaceAnalyzer>,
     semantic_models: Option<SemanticModelActivationRead>,
-    flow_state: Option<&brokk_bifrost_flow::FlowWorkspaceState>,
+    flow_state: Option<&brokk_bifrost_flow_lib::engine::FlowWorkspaceState>,
+    cancellation: Option<&CancellationToken>,
+    limits: &ExplanationLimits,
+    retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
+) -> Result<PolicyExplanation, ExplainError> {
+    explain_policy_inputs_with_semantic_models_and_build_cancellation(
+        root,
+        policy_inputs,
+        target,
+        generation,
+        workspace,
+        semantic_models,
+        flow_state,
+        None,
+        cancellation,
+        limits,
+        retention_budget,
+    )
+}
+
+/// [`explain_policy_inputs_with_semantic_models`] with the host's build-phase
+/// cancellation token, so semantic IR preparation survives the request
+/// deadline and commits durably.
+#[allow(clippy::too_many_arguments)]
+pub fn explain_policy_inputs_with_semantic_models_and_build_cancellation(
+    root: &Path,
+    policy_inputs: &[PolicyEvaluationInput],
+    target: &ExplanationTarget,
+    generation: Option<ExplanationGeneration>,
+    workspace: Option<&WorkspaceAnalyzer>,
+    semantic_models: Option<SemanticModelActivationRead>,
+    flow_state: Option<&brokk_bifrost_flow_lib::engine::FlowWorkspaceState>,
+    semantic_ir_build_cancellation: Option<&CancellationToken>,
     cancellation: Option<&CancellationToken>,
     limits: &ExplanationLimits,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
@@ -148,11 +168,15 @@ pub fn explain_policy_inputs_with_semantic_models(
         workspace,
         semantic_models,
         flow_state,
+        semantic_ir_build_cancellation,
         cancellation,
         |policy, context, budget, activation| {
             explain_loaded_policy_under(
                 policy, context, target, generation, budget, limits, activation,
             )
+        },
+        |policy, analyzer, error| {
+            preparation_timeout_explanation(policy, analyzer, target, limits, error)
         },
         retention_budget,
         None,
@@ -178,10 +202,14 @@ pub fn explain_policy_inputs_with_host_activation_context(
         None,
         None,
         None,
+        None,
         |policy, context, budget, activation| {
             explain_loaded_policy_under(
                 policy, context, target, generation, budget, limits, activation,
             )
+        },
+        |policy, analyzer, error| {
+            preparation_timeout_explanation(policy, analyzer, target, limits, error)
         },
         retention_budget,
         Some(host),
@@ -207,12 +235,16 @@ pub fn rank_policy_near_misses_with_host_activation_context(
         None,
         None,
         None,
+        None,
         |policy, context, budget, activation| {
             let limits = limits.under_semantic_models(activation.status());
             Ok(
                 rank_near_misses(policy, context, candidates, budget, &limits)?
                     .answered_under(ExplanationGeneration::of(context.analyzer)),
             )
+        },
+        |policy, analyzer, _error| {
+            preparation_timeout_ranking(policy, analyzer, candidates, limits)
         },
         retention_budget,
         Some(host),
@@ -240,7 +272,7 @@ pub fn rank_policy_near_misses(
     candidates: &NearMissCandidates,
     generation: Option<ExplanationGeneration>,
     workspace: Option<&WorkspaceAnalyzer>,
-    flow_state: Option<&brokk_bifrost_flow::FlowWorkspaceState>,
+    flow_state: Option<&brokk_bifrost_flow_lib::engine::FlowWorkspaceState>,
     cancellation: Option<&CancellationToken>,
     limits: &ExplanationLimits,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
@@ -274,7 +306,38 @@ pub fn rank_policy_near_misses_with_semantic_models(
     generation: Option<ExplanationGeneration>,
     workspace: Option<&WorkspaceAnalyzer>,
     semantic_models: Option<SemanticModelActivationRead>,
-    flow_state: Option<&brokk_bifrost_flow::FlowWorkspaceState>,
+    flow_state: Option<&brokk_bifrost_flow_lib::engine::FlowWorkspaceState>,
+    cancellation: Option<&CancellationToken>,
+    limits: &ExplanationLimits,
+    retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
+) -> Result<PolicyNearMissRanking, ExplainError> {
+    rank_policy_near_misses_with_semantic_models_and_build_cancellation(
+        root,
+        policy_inputs,
+        candidates,
+        generation,
+        workspace,
+        semantic_models,
+        flow_state,
+        None,
+        cancellation,
+        limits,
+        retention_budget,
+    )
+}
+
+/// [`rank_policy_near_misses_with_semantic_models`] with the host's build-phase
+/// cancellation token.
+#[allow(clippy::too_many_arguments)]
+pub fn rank_policy_near_misses_with_semantic_models_and_build_cancellation(
+    root: &Path,
+    policy_inputs: &[PolicyEvaluationInput],
+    candidates: &NearMissCandidates,
+    generation: Option<ExplanationGeneration>,
+    workspace: Option<&WorkspaceAnalyzer>,
+    semantic_models: Option<SemanticModelActivationRead>,
+    flow_state: Option<&brokk_bifrost_flow_lib::engine::FlowWorkspaceState>,
+    semantic_ir_build_cancellation: Option<&CancellationToken>,
     cancellation: Option<&CancellationToken>,
     limits: &ExplanationLimits,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
@@ -286,6 +349,7 @@ pub fn rank_policy_near_misses_with_semantic_models(
         workspace,
         semantic_models,
         flow_state,
+        semantic_ir_build_cancellation,
         cancellation,
         |policy, context, budget, activation| {
             let limits = limits.under_semantic_models(activation.status());
@@ -294,9 +358,119 @@ pub fn rank_policy_near_misses_with_semantic_models(
                     .answered_under(ExplanationGeneration::of(context.analyzer)),
             )
         },
+        |policy, analyzer, _error| {
+            preparation_timeout_ranking(policy, analyzer, candidates, limits)
+        },
         retention_budget,
         None,
     )
+}
+
+fn preparation_timeout_explanation(
+    policy: &LoadedPolicy,
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    target: &ExplanationTarget,
+    limits: &ExplanationLimits,
+    preparation_error: ExplainError,
+) -> Result<PolicyExplanation, ExplainError> {
+    use super::model::{
+        ExplanationNodeKind, ExplanationOutcome, ExplanationPosition, ExplanationQuestion,
+        ExplanationSubject, RawNode, build_explanation,
+    };
+    let subject = match target {
+        ExplanationTarget::Finding(_) => return Err(preparation_error),
+        ExplanationTarget::Candidate(candidate) => ExplanationSubject::Candidate {
+            path: candidate.path().as_str().to_owned(),
+            byte_start: candidate.byte_start(),
+            byte_end: candidate.byte_end(),
+        },
+        ExplanationTarget::FlowCandidate(candidate) => ExplanationSubject::FlowCandidate {
+            source: ExplanationPosition::from_candidate(candidate.source()),
+            observation: ExplanationPosition::from_candidate(candidate.observation()),
+        },
+    };
+    let status =
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus::Unavailable {
+            reason: "the request timed out before workspace preparation completed".to_owned(),
+            budget: None,
+        };
+    let limits = limits.under_semantic_models(&status);
+    let root = RawNode::new(
+        ExplanationNodeKind::CoverageObligation,
+        ExplanationOutcome::Unknown,
+        "workspace_preparation",
+    )
+    .with_actual("the request timed out while preparing workspace resolution")
+    .with_reasons(vec![crate::PolicyIncompleteReason::DeadlineExceeded]);
+    Ok(build_explanation(
+        ExplanationQuestion::WhyNot,
+        policy.definition().metadata.id.clone(),
+        policy.semantic_hash(),
+        policy.definition().analysis.analysis_type(),
+        subject,
+        root,
+        &limits,
+    )?
+    .answered_under(ExplanationGeneration::of(analyzer)))
+}
+
+fn preparation_timeout_ranking(
+    policy: &LoadedPolicy,
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    candidates: &NearMissCandidates,
+    limits: &ExplanationLimits,
+) -> Result<PolicyNearMissRanking, ExplainError> {
+    use super::model::ExplanationBudgetLimit;
+    use super::near_miss::{NearMissEnumeration, NearMissTruncation};
+    if limits.max_near_miss_executions() == 0 {
+        return Err(ExplainError::BudgetExhausted {
+            limit: ExplanationBudgetLimit::NearMissExecutions,
+        });
+    }
+    if limits.max_near_miss_candidates() == 0 {
+        return Err(ExplainError::BudgetExhausted {
+            limit: ExplanationBudgetLimit::NearMissCandidates,
+        });
+    }
+    let enumeration = match candidates {
+        NearMissCandidates::Supplied(candidates) => NearMissEnumeration::Supplied {
+            supplied: u64::try_from(candidates.len()).unwrap_or(u64::MAX),
+        },
+        NearMissCandidates::PolicySeedSearch => NearMissEnumeration::PolicySeed {
+            scope: "workspace preparation timed out".to_owned(),
+            rows: 0,
+            exhaustive: false,
+        },
+    };
+    let mut truncation = NearMissTruncation::default();
+    truncation.omit_executions(1);
+    let status =
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus::Unavailable {
+            reason: "the request timed out before workspace preparation completed".to_owned(),
+            budget: None,
+        };
+    let bounded_limits = limits.under_semantic_models(&status);
+    let status = super::model::bounded_semantic_models(&bounded_limits, &mut |bytes| {
+        truncation.omit_text_bytes(bytes)
+    });
+    if super::model::status_bytes(&status) > limits.max_retained_bytes() {
+        return Err(ExplainError::BudgetExhausted {
+            limit: ExplanationBudgetLimit::RetainedBytes,
+        });
+    }
+    Ok(PolicyNearMissRanking::from_parts(
+        policy.definition().metadata.id.clone(),
+        policy.semantic_hash(),
+        policy.definition().analysis.analysis_type(),
+        enumeration,
+        Vec::new(),
+        0,
+        0,
+        Vec::new(),
+        truncation,
+        status,
+    )
+    .answered_under(ExplanationGeneration::of(analyzer)))
 }
 
 /// Resolve a root, register exactly one policy, obtain a workspace snapshot,
@@ -311,13 +485,19 @@ fn with_one_policy<T>(
     generation: Option<ExplanationGeneration>,
     workspace: Option<&WorkspaceAnalyzer>,
     semantic_models: Option<SemanticModelActivationRead>,
-    flow_state: Option<&brokk_bifrost_flow::FlowWorkspaceState>,
+    flow_state: Option<&brokk_bifrost_flow_lib::engine::FlowWorkspaceState>,
+    semantic_ir_build_cancellation: Option<&CancellationToken>,
     cancellation: Option<&CancellationToken>,
     answer: impl FnOnce(
         &LoadedPolicy,
         &PolicyEvaluationContext<'_>,
         &mut PolicyBudget,
         &SemanticModelActivationRead,
+    ) -> Result<T, ExplainError>,
+    on_preparation_timeout: impl FnOnce(
+        &LoadedPolicy,
+        &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+        ExplainError,
     ) -> Result<T, ExplainError>,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
     approval: Option<&Arc<brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext>>,
@@ -351,12 +531,7 @@ fn with_one_policy<T>(
                     AnalyzerConfig::default(),
                     retention_budget,
                 )
-                .map_err(|error| {
-                    unavailable(format!(
-                        "failed to build the analyzer workspace at {}: {error}",
-                        root.display()
-                    ))
-                })?,
+                .map_err(ExplainError::Store)?,
             )
         }
     };
@@ -367,6 +542,42 @@ fn with_one_policy<T>(
         workspace
             .bind_host_activation_context(Arc::clone(host))
             .map_err(unavailable)?;
+    }
+    // An explanation reads the same persisted semantic IR a policy run does,
+    // and it must be ensured before pack activation, the generation check, and
+    // the pinned value-flow question scope. A caller-owned pinned host view
+    // verifies instead of writing and fails closed when rows are missing.
+    if let Err(error) =
+        ensure_explanation_semantic_ir(workspace, semantic_ir_build_cancellation, cancellation)
+    {
+        if matches!(
+            error,
+            ExplainError::ResolutionCancelled
+                | ExplainError::ResolutionStillPreparing { .. }
+                | ExplainError::SemanticIrStillPreparing { .. }
+        ) && cancellation.is_some_and(CancellationToken::is_timed_out)
+        {
+            ExplanationGeneration::require_current(generation, workspace.analyzer())?;
+            let mut registry = open_registry(&root)?;
+            for input in policy_inputs {
+                let registered = match input {
+                    PolicyEvaluationInput::WorkspaceFile(path) => registry.load_policy_path(path),
+                    PolicyEvaluationInput::Embedded {
+                        identity, source, ..
+                    } => registry.register_policy_bytes(identity.clone(), source.as_bytes()),
+                };
+                if registered.is_err() {
+                    return Err(error);
+                }
+            }
+            let selected = registry.policies().len();
+            if selected != 1 {
+                return Err(ExplainError::AmbiguousPolicySelection { selected });
+            }
+            let policy = registry.policies().next().expect("one selected policy");
+            return on_preparation_timeout(policy, workspace.analyzer(), error);
+        }
+        return Err(error);
     }
     // This owner boundary covers explanations and near-miss questions. The
     // guard drops before `owned`, including on activation/selection errors.
@@ -391,16 +602,18 @@ fn with_one_policy<T>(
     let activation = match (semantic_models, owned.as_ref()) {
         (Some(read), _) => read,
         (None, Some(owned_workspace)) => {
-            owned_activation_read(&root, owned_workspace, semantic_cancellation)
+            owned_activation_read(&root, owned_workspace, semantic_cancellation)?
         }
-        (None, None) => SemanticModelActivationRead::capture(workspace.analyzer()),
+        (None, None) => super::activation_read_for_explanation(workspace.analyzer())?,
     };
     check_explanation_cancellation(cancellation)?;
     // Pin the captured publication for the whole question. A host publication
     // that races an explanation must not change the model set between its
     // prefix executions or finding re-evaluation.
-    let _question_scope =
-        super::value_flow_question_scope(workspace.analyzer(), activation.snapshot().cloned())?;
+    let _question_scope = super::value_flow_question_scope(
+        workspace.analyzer(),
+        SemanticModelInput::Activation(activation.clone()),
+    )?;
     // Normal evaluation resolves qualified policy locators only after the
     // analyzer and semantic publication are ready. Explanation must cross the
     // same loaded-policy boundary or an otherwise runnable policy can fail here
@@ -423,7 +636,7 @@ fn with_one_policy<T>(
         .expect("a registry holding one policy yields it");
     let owned_flow_state = flow_state
         .is_none()
-        .then(brokk_bifrost_flow::FlowWorkspaceState::new);
+        .then(brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new);
     let flow_state = flow_state
         .or(owned_flow_state.as_ref())
         .expect("every explanation owns reusable flow state");
@@ -457,32 +670,35 @@ fn owned_activation_read(
     root: &Path,
     owned_workspace: &WorkspaceAnalyzer,
     cancellation: &CancellationToken,
-) -> SemanticModelActivationRead {
-    let config = match load_workspace_packs_config_at(root) {
-        Ok(config) => config,
-        Err(error) => {
-            return SemanticModelActivationRead::reduce(SemanticModelActivationInput::SetupFailed(
-                SemanticModelSetupFailure::PacksDocument(&error),
-            ));
-        }
-    };
-    match activate_owned_policy_workspace(root, owned_workspace, config.as_ref(), cancellation) {
+) -> Result<SemanticModelActivationRead, ExplainError> {
+    let failure = match load_workspace_packs_config_at(root) {
         Err(error) => {
             SemanticModelActivationRead::reduce(SemanticModelActivationInput::SetupFailed(
-                SemanticModelSetupFailure::Activation(&error),
+                SemanticModelSetupFailure::PacksDocument(&error),
             ))
         }
-        Ok(None) => SemanticModelActivationRead::reduce(SemanticModelActivationInput::Runtime {
-            ecosystems: &[],
-            runtime: None,
-        }),
-        Ok(Some(activation)) => {
-            SemanticModelActivationRead::reduce(SemanticModelActivationInput::Runtime {
-                ecosystems: &activation.outcome.ecosystems,
-                runtime: activation.outcome.runtime.as_ref(),
-            })
-        }
-    }
+        Ok(config) => match activate_owned_policy_workspace(
+            root,
+            owned_workspace,
+            config.as_ref(),
+            cancellation,
+        ) {
+            Err(error) => {
+                SemanticModelActivationRead::reduce(SemanticModelActivationInput::SetupFailed(
+                    SemanticModelSetupFailure::Activation(&error),
+                ))
+            }
+            Ok(Some(activation)) => return Ok(activation.activation_read),
+            Ok(None) => return super::activation_read_for_explanation(owned_workspace.analyzer()),
+        },
+    };
+    owned_workspace.record_semantic_model_activation_failure(
+        failure
+            .status()
+            .cause()
+            .unwrap_or_else(|| "Semantic-model setup failed before activation.".to_owned()),
+    );
+    Ok(failure)
 }
 
 /// The catalog typo table an explanation reproduces. A policy that reads it,
@@ -564,7 +780,7 @@ pub fn explain_loaded_policy(
         generation,
         budget,
         limits,
-        &SemanticModelActivationRead::capture(context.analyzer),
+        &super::activation_read_for_explanation(context.analyzer)?,
     )
 }
 
@@ -579,20 +795,27 @@ fn explain_loaded_policy_under(
     limits: &ExplanationLimits,
     activation: &SemanticModelActivationRead,
 ) -> Result<PolicyExplanation, ExplainError> {
+    // This public reuse boundary may be called without `with_one_policy`'s
+    // choke point. The call is an idempotent verify after that path.
+    if let Some(workspace) = context.workspace {
+        ensure_explanation_semantic_ir(workspace, None, context.cancellation)?;
+    }
     ExplanationGeneration::require_current(generation, context.analyzer)?;
     let answered_under = ExplanationGeneration::of(context.analyzer);
-    let active_semantic_model_snapshot = activation.snapshot().cloned();
     let limits = limits.under_semantic_models(activation.status());
     let limits = &limits;
     // This public reuse boundary may be called without `with_one_policy`'s
     // host scope. Freeze one publication for every target so candidate prefix
     // executions and finding adapters cannot observe different model sets.
     let _question_scope = if context.workspace.is_some() {
-        super::value_flow_question_scope(context.analyzer, active_semantic_model_snapshot.clone())?
-    } else {
-        AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        super::value_flow_question_scope(
             context.analyzer,
-            active_semantic_model_snapshot.clone(),
+            SemanticModelInput::Activation(activation.clone()),
+        )?
+    } else {
+        AnalyzerQueryScope::with_semantic_model_activation_read(
+            context.analyzer,
+            activation.clone(),
         )
     };
     match target {
@@ -604,19 +827,19 @@ fn explain_loaded_policy_under(
                         context.flow_resources(),
                         std::iter::once(policy),
                         workspace,
-                        Ok(active_semantic_model_snapshot.clone()),
+                        Ok(SemanticModelInput::Activation(activation.clone())),
                         context.cancellation,
                         budget,
                     )
                 },
             );
-            let typestate = ProductionTypestatePolicyEvaluator::with_active_semantic_model_snapshot(
-                active_semantic_model_snapshot.clone(),
+            let typestate = ProductionTypestatePolicyEvaluator::with_semantic_model_input(
+                SemanticModelInput::Activation(activation.clone()),
             );
             let run = DefaultPolicyEvaluator::new()
                 .with_taint(&taint)
                 .with_typestate(&typestate)
-                .with_active_semantic_model_snapshot(active_semantic_model_snapshot)
+                .with_semantic_model_input(SemanticModelInput::Activation(activation.clone()))
                 .evaluate(policy, context, budget)
                 .map_err(|error| {
                     unavailable(format!("the policy could not be evaluated: {error:?}"))
@@ -645,6 +868,53 @@ fn explain_loaded_policy_under(
         }
     }
     .map(|explanation| explanation.answered_under(answered_under))
+}
+
+/// Ensure the persisted semantic IR one explanation reads, mapping the
+/// coordinator's typed readiness outcomes onto explanation errors.
+pub(super) fn ensure_explanation_semantic_ir(
+    workspace: &WorkspaceAnalyzer,
+    build_cancellation: Option<&CancellationToken>,
+    wait_cancellation: Option<&CancellationToken>,
+) -> Result<(), ExplainError> {
+    match ensure_policy_semantic_ir(workspace, build_cancellation, wait_cancellation) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if let Some(cause) = error.store_error() {
+                return Err(ExplainError::Store(cause.clone()));
+            }
+            if matches!(error.kind(),
+                brokk_bifrost_policy_api::PolicyCoordinatorErrorKind::SemanticIrStillPreparing { .. }
+                    | brokk_bifrost_policy_api::PolicyCoordinatorErrorKind::ResolutionStillPreparing { .. }
+                    | brokk_bifrost_policy_api::PolicyCoordinatorErrorKind::ResolutionCancelled)
+                && wait_cancellation.is_some_and(|token| token.is_cancelled() && !token.is_timed_out())
+            {
+                return Err(unavailable("policy explanation cancelled".to_string()));
+            }
+            match error.kind() {
+            brokk_bifrost_policy_api::PolicyCoordinatorErrorKind::SemanticIrStillPreparing {
+                completed,
+                total,
+            } => Err(ExplainError::SemanticIrStillPreparing { completed, total }),
+            brokk_bifrost_policy_api::PolicyCoordinatorErrorKind::SemanticIrNotPrepared {
+                missing_count,
+            } => Err(ExplainError::SemanticIrNotPrepared { missing_count }),
+            brokk_bifrost_policy_api::PolicyCoordinatorErrorKind::ResolutionStillPreparing {
+                completed,
+                total,
+            } => Err(ExplainError::ResolutionStillPreparing { completed, total }),
+            brokk_bifrost_policy_api::PolicyCoordinatorErrorKind::ResolutionNotPrepared {
+                missing_count,
+            } => Err(ExplainError::ResolutionNotPrepared { missing_count }),
+            brokk_bifrost_policy_api::PolicyCoordinatorErrorKind::ResolutionCancelled => {
+                Err(ExplainError::ResolutionCancelled)
+            }
+            _ => Err(unavailable(format!(
+                "failed to prepare semantic IR for the explanation: {error}"
+            ))),
+            }
+        }
+    }
 }
 
 fn open_registry(root: &Path) -> Result<PolicyRegistry, ExplainError> {

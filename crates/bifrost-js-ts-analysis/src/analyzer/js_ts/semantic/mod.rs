@@ -30,7 +30,9 @@ use brokk_bifrost_analysis::analyzer::semantic::structural_identity::StructuralN
 
 use brokk_bifrost_analysis::analyzer::semantic::*;
 
-use brokk_bifrost_analysis::analyzer::structural::facts::STRUCTURAL_FACTS_VERSION;
+use brokk_bifrost_analysis::analyzer::store::structural_vocabulary::{
+    StructuralFormatIdentity, structural_format_identity,
+};
 
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 
@@ -49,8 +51,9 @@ use brokk_bifrost_core::hash::HashMap;
 use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_js_ts::structural::{JAVASCRIPT_STRUCTURAL_SPEC, TYPESCRIPT_STRUCTURAL_SPEC};
 use brokk_bifrost_js_ts::syntax::{
-    JsTsImportBinder, JsTsLexicalBindingIndex, compute_import_binder, is_declaration_identifier,
-    pattern_binder_identifiers, static_member_receiver, ts_type_wrapper_operand,
+    JsTsImportBinder, JsTsLexicalBindingIndex, compute_import_binder, decoded_identifier,
+    is_js_ts_binding_name_kind, pattern_binder_identifiers, static_member_receiver,
+    ts_type_wrapper_operand, write_target_binder_identifiers,
 };
 use brokk_bifrost_js_ts::ts_owners::ts_unwrap_expression;
 
@@ -125,18 +128,25 @@ impl JsTsSemanticLowerer {
     }
 }
 
+// JavaScript previously had no structural-facts input. Preserve its exact
+// rollout fingerprint while rotating after a local or global format change.
+fn javascript_structural_dependency(format: StructuralFormatIdentity) -> DependencyFingerprint {
+    format.dependency_fingerprint_with_legacy(
+        b"bifrost.javascript-semantic.structural-facts-dependency.v1",
+        DependencyFingerprint::hash_bytes(b"no-intrafile-dependencies"),
+    )
+}
+
 impl ProgramSemanticsLowerer for JsTsSemanticLowerer {
     fn identity(&self) -> SemanticAdapterIdentity {
         let dependencies = match self.flavor {
             JsTsSemanticFlavor::JavaScript => {
-                DependencyFingerprint::hash_bytes(b"no-intrafile-dependencies")
+                javascript_structural_dependency(structural_format_identity(Language::JavaScript))
             }
-            JsTsSemanticFlavor::TypeScript => {
-                brokk_bifrost_analysis::analyzer::semantic::versioned_dependency_fingerprint(
+            JsTsSemanticFlavor::TypeScript => structural_format_identity(Language::TypeScript)
+                .dependency_fingerprint(
                     b"bifrost.typescript-semantic.structural-facts-dependency.v1",
-                    STRUCTURAL_FACTS_VERSION,
-                )
-            }
+                ),
         };
         SemanticAdapterIdentity {
             adapter: AdapterSemanticsVersion::hash_bytes(
@@ -198,6 +208,14 @@ impl ProgramSemanticsLowerer for JsTsSemanticLowerer {
         let JsTsProcedureInventory {
             mut specs,
             lexical_bindings,
+            require_unbound_write,
+            module_binding_is_unstable,
+            has_direct_eval,
+            has_with_statement,
+            name_inventory,
+            has_escaped_identifier,
+            unsafe_receiver_bindings,
+            unsafe_receiver_names,
             callable_bindings,
         } = procedure_inventory;
         if relay_receiver_capture_demand(&mut specs, cancellation).is_err() {
@@ -277,7 +295,13 @@ impl ProgramSemanticsLowerer for JsTsSemanticLowerer {
                     Language::JavaScript => &JAVASCRIPT_STRUCTURAL_SPEC,
                     _ => &TYPESCRIPT_STRUCTURAL_SPEC,
                 };
-            match StructuralNodeIndex::for_source(spec, prepared, max_work_items, cancellation)? {
+            match StructuralNodeIndex::for_source(
+                spec,
+                prepared,
+                max_work_items,
+                budget,
+                cancellation,
+            )? {
                 StructuralNodeIndexOutcome::Complete { index, work_items } => {
                     let work = SemanticWork {
                         nested_entries: work_items,
@@ -315,6 +339,8 @@ impl ProgramSemanticsLowerer for JsTsSemanticLowerer {
                 work: inventory_work,
             });
         }
+        let module_member_writes =
+            brokk_bifrost_js_ts::syntax::JsTsModuleMemberWriteMemo::default();
         let mut bound_capture_targets = HashSet::default();
         lower_procedure_batch(
             &specs,
@@ -330,6 +356,15 @@ impl ProgramSemanticsLowerer for JsTsSemanticLowerer {
                     &callable_bindings,
                     &imports,
                     &lexical_bindings,
+                    &name_inventory,
+                    require_unbound_write,
+                    module_binding_is_unstable,
+                    has_direct_eval,
+                    has_with_statement,
+                    has_escaped_identifier,
+                    &unsafe_receiver_bindings,
+                    &unsafe_receiver_names,
+                    &module_member_writes,
                     structural_node_index.as_ref(),
                     capture_binding_expected,
                     staged_budget,
@@ -371,9 +406,10 @@ fn js_ts_capabilities() -> SemanticCapabilities {
     builder.build()
 }
 
+mod constants;
 mod control;
 mod inventory;
-mod syntax;
+pub(super) mod syntax;
 #[cfg(test)]
 mod tests;
 mod values;
@@ -432,6 +468,8 @@ enum Work<'tree> {
         when_true: EdgeTarget,
         when_false: EdgeTarget,
         scope: ScopeFrameId,
+        true_target: Option<ValueId>,
+        false_target: Option<ValueId>,
     },
 }
 
@@ -442,6 +480,8 @@ impl<'tree> Work<'tree> {
         when_true: EdgeTarget,
         when_false: EdgeTarget,
         scope: ScopeFrameId,
+        true_target: Option<ValueId>,
+        false_target: Option<ValueId>,
     ) -> Self {
         Self::Condition {
             node,
@@ -449,6 +489,8 @@ impl<'tree> Work<'tree> {
             when_true,
             when_false,
             scope,
+            true_target,
+            false_target,
         }
     }
 }
@@ -473,17 +515,34 @@ struct LoweringContext<'tree, 'targets> {
     prepared: &'tree PreparedSyntaxTree,
     imports: &'targets JsTsImportBinder,
     lexical_bindings: &'targets JsTsLexicalBindingIndex,
+    name_inventory: &'targets constants::NameInventory,
     structural_node_index: Option<&'targets StructuralNodeIndex>,
     session: ProcedureLoweringSession<'targets>,
     expression_values: HashMap<usize, ValueId>,
     constant_index_values: HashMap<u64, ValueId>,
     parameters: HashMap<Box<str>, ValueId>,
+    formal_patterns: HashMap<usize, (Node<'tree>, Option<ValueId>)>,
+    formal_binders: HashSet<ValueId>,
+    formal_range: Option<(usize, usize)>,
     locals: HashMap<Box<str>, Vec<LocalBinding>>,
     receiver: Option<ValueId>,
     captured_receiver: Option<ValueId>,
     captured_bindings: HashMap<Range, ValueId>,
+    omitted_capture_inputs: HashMap<Range, ValueId>,
+    module_read_occurrences: HashSet<usize>,
+    parentless: bool,
+    module_body: bool,
+    module_member_writes: &'targets brokk_bifrost_js_ts::syntax::JsTsModuleMemberWriteMemo,
+    require_unbound_write: bool,
+    module_binding_is_unstable: bool,
+    has_direct_eval: bool,
+    has_with_statement: bool,
+    has_escaped_identifier: bool,
+    unsafe_receiver_bindings: &'targets std::collections::HashSet<Range>,
+    unsafe_receiver_names: &'targets std::collections::HashSet<String>,
     procedure_targets: &'targets HashMap<usize, NestedProcedureTarget>,
     callable_bindings: &'targets HashMap<Range, LexicalCallableTarget>,
+    direct_eval_scope: Option<Node<'tree>>,
     abruptness: HashMap<usize, bool>,
     cleanups: Vec<CleanupRegion<'tree>>,
     catch_binders: HashMap<ProgramPointId, ValueId>,
@@ -555,4 +614,58 @@ struct ArrayLocal {
     /// Start byte of the first whole-value consumption of this allocation
     /// root. See [`PlainObjectLocal::escapes_after`].
     escapes_after: Option<usize>,
+}
+
+#[cfg(test)]
+mod structural_dependency_tests {
+    use super::*;
+
+    #[test]
+    fn lowerers_use_their_semantic_languages_format() {
+        let expected = structural_format_identity(Language::TypeScript)
+            .dependency_fingerprint(b"bifrost.typescript-semantic.structural-facts-dependency.v1");
+        assert_eq!(
+            JsTsSemanticLowerer::typescript().identity().dependencies,
+            expected
+        );
+        assert_eq!(
+            JsTsSemanticLowerer::javascript().identity().dependencies,
+            javascript_structural_dependency(structural_format_identity(Language::JavaScript))
+        );
+    }
+
+    #[test]
+    fn javascript_preserves_rollout_baseline_and_rotates_on_format_change() {
+        use brokk_bifrost_analysis::analyzer::store::structural_vocabulary::structural_format_identity_from_tokens;
+        let make = |global, tokens| {
+            structural_format_identity_from_tokens(global, "javascript", tokens).unwrap()
+        };
+        let legacy = DependencyFingerprint::hash_bytes(b"no-intrafile-dependencies");
+        assert_eq!(javascript_structural_dependency(make(61, "")), legacy);
+        let a = javascript_structural_dependency(make(
+            61, "1-first
+",
+        ));
+        let b = javascript_structural_dependency(make(
+            61,
+            "2-second
+",
+        ));
+        assert_ne!(a, legacy);
+        assert_ne!(a, b);
+        assert_ne!(
+            a,
+            javascript_structural_dependency(make(
+                62, "1-first
+"
+            ))
+        );
+        assert_ne!(legacy, javascript_structural_dependency(make(62, "")));
+        let ts = structural_format_identity(Language::TypeScript)
+            .dependency_fingerprint(b"bifrost.typescript-semantic.structural-facts-dependency.v1");
+        assert_eq!(
+            JsTsSemanticLowerer::typescript().identity().dependencies,
+            ts
+        );
+    }
 }

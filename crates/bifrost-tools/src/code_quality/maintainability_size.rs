@@ -20,6 +20,8 @@ use brokk_bifrost_core::analyzer::common::language_for_target;
 
 use brokk_bifrost_core::analyzer::model::CodeUnit;
 
+use crate::searchtools::summaries::SummaryIncompleteReason;
+
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
 use brokk_bifrost_core::analyzer::model::Language;
@@ -533,9 +535,27 @@ pub struct ReportLongMethodAndGodObjectSmellsResult {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub ambiguous_paths: Vec<AmbiguousPathInput>,
+    /// Always serialized. `false` when any read behind the report failed or
+    /// was refused, so a declaration the walk could not see is not read as
+    /// one without a finding (#12929).
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<SummaryIncompleteReason>,
 }
 
+crate::code_quality::impl_read_completed_report!(ReportLongMethodAndGodObjectSmellsResult);
+
 pub fn report_long_method_and_god_object_smells(
+    analyzer: &dyn IAnalyzer,
+    params: ReportLongMethodAndGodObjectSmellsParams,
+) -> ReportLongMethodAndGodObjectSmellsResult {
+    crate::code_quality::with_read_completion(analyzer, || {
+        long_method_and_god_object_report(analyzer, params)
+    })
+}
+
+/// The report before its scope's read completion is folded in.
+fn long_method_and_god_object_report(
     analyzer: &dyn IAnalyzer,
     params: ReportLongMethodAndGodObjectSmellsParams,
 ) -> ReportLongMethodAndGodObjectSmellsResult {
@@ -654,6 +674,8 @@ pub fn report_long_method_and_god_object_smells(
             report: lines.build(),
             truncated: input_truncated,
             ambiguous_paths,
+            complete: true,
+            incomplete_reason: None,
         };
     }
     for smell in findings.iter().take(shown) {
@@ -688,6 +710,8 @@ pub fn report_long_method_and_god_object_smells(
         report: lines.build(),
         truncated: input_truncated,
         ambiguous_paths,
+        complete: true,
+        incomplete_reason: None,
     }
 }
 
@@ -1180,25 +1204,17 @@ mod tests {
     }
 
     #[test]
-    fn cyclomatic_report_keeps_overlay_functions_without_a_summary_projection() {
+    fn cyclomatic_report_keeps_functions_without_a_summary_projection() {
         use crate::code_quality::{
             ComputeCyclomaticComplexityParams, compute_cyclomatic_complexity,
         };
         use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
         use brokk_bifrost_core::analyzer::model::Language;
-        use brokk_bifrost_core::analyzer::project::{OverlayProject, Project};
-        use std::sync::Arc;
 
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
             .file("lib.rs", "fn branch() { if true {} }\n")
             .build();
-        let base = fixture.workspace_analyzer(AnalyzerConfig::default());
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        assert!(overlay.set(
-            fixture.root().join("lib.rs"),
-            "fn branch() { if true {} }\n".to_string()
-        ));
-        let analyzer = base.clone_with_project(overlay as Arc<dyn Project>);
+        let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
         let result = compute_cyclomatic_complexity(
             analyzer.analyzer(),
             ComputeCyclomaticComplexityParams {
@@ -1224,20 +1240,15 @@ mod tests {
     }
 
     #[test]
-    fn overlay_long_method_uses_method_threshold() {
+    fn long_method_uses_method_threshold() {
         use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
         use brokk_bifrost_core::analyzer::model::Language;
-        use brokk_bifrost_core::analyzer::project::{OverlayProject, Project};
-        use std::sync::Arc;
 
         let source = "fn tall() {\n let a = 1;\n let b = 2;\n let c = 3;\n}\n";
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
             .file("lib.rs", source)
             .build();
-        let base = fixture.workspace_analyzer(AnalyzerConfig::default());
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
-        assert!(overlay.set(fixture.root().join("lib.rs"), source.to_string()));
-        let analyzer = base.clone_with_project(overlay as Arc<dyn Project>);
+        let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
         let result = report_long_method_and_god_object_smells(
             analyzer.analyzer(),
             ReportLongMethodAndGodObjectSmellsParams {

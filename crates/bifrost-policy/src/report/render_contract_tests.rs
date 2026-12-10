@@ -18,11 +18,11 @@ fn canonical_report_rejects_future_schema_with_actual_version() {
     write_policy_json(&report, &mut bytes, usize::MAX).unwrap();
 
     let mut future = report;
-    future.schema_version = PolicyReportDocument::SCHEMA_VERSION + 1;
+    future.set_schema_version_for_test(PolicyReportDocument::SCHEMA_VERSION + 1);
     assert!(matches!(
         write_policy_json(&future, Vec::new(), usize::MAX),
         Err(PolicyRenderError::UnsupportedSchemaVersion { actual })
-            if actual == future.schema_version
+            if actual == future.schema_version()
     ));
 }
 

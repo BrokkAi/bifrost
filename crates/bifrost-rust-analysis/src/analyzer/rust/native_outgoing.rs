@@ -1,25 +1,31 @@
 //! Rust outgoing calls from one bounded selected native forward operation.
 
+use brokk_bifrost_analysis::analyzer::operation::{
+    RustSelectedOperation, RustSelectedOperationExt,
+};
 use brokk_bifrost_analysis::analyzer::usages::call_relations::{
     CallRelationCanonicalTarget, CallRelationCompletion, CallRelationReceiverDisposition,
     call_relation_completion_semantics, call_relation_diagnostic_semantics,
 };
 
 use crate::analyzer::rust::RustAnalyzer;
+use crate::analyzer::rust::native_points::{
+    RustIncompleteReasonClass, classify_rust_incomplete_reason,
+};
 use brokk_bifrost_analysis::analyzer::usages::call_relations::{
     CallRelationDiagnosticPayload, CallRelationFailure, LocatedCallRelationDiagnostic,
 };
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
-use brokk_bifrost_analysis::analyzer::resolution::batch::ResolutionBatchMetrics;
+use brokk_bifrost_resolution::resolution::batch::ResolutionBatchMetrics;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionIncompleteReason;
 use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
+use brokk_bifrost_resolution::resolution::model::ResolutionIncompleteReason;
 
-use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
+use brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator;
 
 use brokk_bifrost_analysis::analyzer::store::Result;
 
@@ -27,7 +33,7 @@ use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResol
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
@@ -249,24 +255,25 @@ fn outgoing_inner(
         let input = rust
             .selected_resolution_operation_input(snapshots.as_ref(), &languages, &masks)
             .with_content_mounts(content_mounts);
-        let operation = match rust
-            .inner
-            .analyzer_store()
-            .open_selected_resolution_operation(input, cancellation)?
-        {
-            SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
-            SelectedResolutionOperationOpenOutcome::Unavailable(reason) => {
-                return Ok(SelectedResolutionOperationOutcome::Unavailable(reason));
-            }
-            SelectedResolutionOperationOpenOutcome::Stale(reason) => {
-                return Ok(SelectedResolutionOperationOutcome::Stale(reason));
-            }
-            SelectedResolutionOperationOpenOutcome::Cancelled => {
-                return Ok(SelectedResolutionOperationOutcome::Cancelled(
-                    ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
-                ));
-            }
-        };
+        let operation: Box<dyn RustSelectedOperation<'_> + '_> =
+            match rust
+                .inner
+                .analyzer_store()
+                .open_selected_operation(input, cancellation)?
+            {
+                SelectedOperationOpenOutcome::Ready(operation) => operation,
+                SelectedOperationOpenOutcome::Unavailable(reason) => {
+                    return Ok(SelectedResolutionOperationOutcome::Unavailable(reason));
+                }
+                SelectedOperationOpenOutcome::Stale(reason) => {
+                    return Ok(SelectedResolutionOperationOutcome::Stale(reason));
+                }
+                SelectedOperationOpenOutcome::Cancelled => {
+                    return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                        ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
+                    ));
+                }
+            };
         let (caller_context, caller_crate_keys) =
             match operation.rust_context_for_file(caller.source().rel_path(), cancellation)? {
                 SelectedRustFileContextOutcome::Ready {
@@ -373,7 +380,9 @@ fn outgoing_inner(
                         blob_oid: selected_oid.expect("validated admitted source"), source: facts.source(), line_starts: facts.line_starts(),
                     })]);
                 let mut pending_diagnostics = Vec::new();
-                let mut pending_reasons = Vec::new();
+                let mut reasons = crate::analyzer::rust::native_call_projection::CallReasonPages::new(
+                    rust.analyzer_store().retention_budget(),
+                );
                 for (node_id, node) in facts.nodes().iter().enumerate() {
                     if !session.scope_step() || cancellation.is_cancelled() {
                         break;
@@ -483,15 +492,20 @@ fn outgoing_inner(
                     };
                     let external_leaf = matches!(answer.resolution.call_target_completion(),
                         ResolutionCompletion::Incomplete(reasons) if reasons.iter().all(|reason|
-                            matches!(reason, ResolutionIncompleteReason::OpenBoundary {
-                                status: BoundaryStatus::ExternalDeclaredUnindexed, ..
-                            }))
+                            matches!(classify_rust_incomplete_reason(reason, &[]),
+                                RustIncompleteReasonClass::ExternalBoundary(
+                                    BoundaryStatus::ExternalDeclaredUnindexed
+                                )))
                     ) && answer.definitions.is_empty();
                     if external_leaf {
                         result
                             .external_terminal_sites
                             .push((caller.source().clone(), shape.outcome.range));
-                        pending_reasons.extend(answer.call_target_reasons);
+                        if !reasons.intern(&answer.call_target_reasons, &mut |page| {
+                            queries.diagnostic_read_causes(page, &sources)
+                        })? {
+                            return Ok(result);
+                        }
                         pending_diagnostics.push((CallRelationDiagnostic::new(
                             CallRelationDiagnosticCode::ExternalBoundary,
                             CallRelationDiagnosticPayload::RustExternalTerminal
@@ -501,7 +515,11 @@ fn outgoing_inner(
                     } else if answer.resolution.call_target_completion()
                         != ResolutionCompletion::Complete
                     {
-                        pending_reasons.extend(answer.call_target_reasons);
+                        if !reasons.intern(&answer.call_target_reasons, &mut |page| {
+                            queries.diagnostic_read_causes(page, &sources)
+                        })? {
+                            return Ok(result);
+                        }
                         pending_diagnostics.push((diagnostic(
                             "native_call_resolution_incomplete",
                             CallRelationDiagnosticPayload::RustIncomplete {
@@ -642,15 +660,13 @@ fn outgoing_inner(
                         result.sites.truncate(site_start);
                     }
                 }
-                // Shared producer reasons are projected and source-rendered once
+                // Shared producer reasons are interned and source-rendered once
                 // for this caller scan, not once for every inheriting call.
-                let Some(read_causes) = queries.diagnostic_read_causes(&pending_reasons, &sources)? else {
+                if !reasons.finish_page(&mut |page| queries.diagnostic_read_causes(page, &sources))? {
                     return Ok(result);
-                };
-                let mut reads = brokk_bifrost_analysis::analyzer::usages::get_definition::CallReadPool::new(rust.analyzer_store().retention_budget());
-                for (semantic, read) in read_causes { reads.record_producer(semantic, Some(read)); }
+                }
                 for (diagnostic, completion) in pending_diagnostics {
-                    result.diagnostics.push(diagnostic.with_incomplete_reads(reads.completion_reads(&completion)));
+                    result.diagnostics.push(diagnostic.with_incomplete_reads(reasons.completion_reads(&completion)));
                 }
                 result.sites.sort_by(|a, b| {
                     (a.range.start_byte, &a.callee).cmp(&(b.range.start_byte, &b.callee))
@@ -774,7 +790,9 @@ mod tests {
     fn native_outgoing_named_dependency_gap_uses_only_admitted_source() {
         use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationProvider;
         use brokk_bifrost_core::analyzer::model::ProjectFile;
-        use brokk_bifrost_core::analyzer::project::{Project, ProjectFileSnapshot};
+        use brokk_bifrost_core::analyzer::project::{
+            ObservedWorkspaceFileListing, Project, ProjectFileSnapshot, SharedWorkspaceFileListing,
+        };
         use std::sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -785,6 +803,21 @@ mod tests {
             reads: AtomicUsize,
         }
         impl Project for CountDependencyReads {
+            fn all_files_with_ignore_observation_for(
+                &self,
+                additional: &std::collections::BTreeSet<ProjectFile>,
+            ) -> std::io::Result<ObservedWorkspaceFileListing> {
+                self.inner.all_files_with_ignore_observation_for(additional)
+            }
+            fn bind_listing(
+                &self,
+                listing: &SharedWorkspaceFileListing,
+            ) -> std::io::Result<ObservedWorkspaceFileListing> {
+                self.inner.bind_listing(listing)
+            }
+            fn listing_ignore_inputs_verified(&self, listing: &SharedWorkspaceFileListing) -> bool {
+                self.inner.listing_ignore_inputs_verified(listing)
+            }
             fn file_by_rel_path(&self, path: &std::path::Path) -> Option<ProjectFile> {
                 self.inner.file_by_rel_path(path)
             }
@@ -828,7 +861,7 @@ mod tests {
             .file("src/dependency.rs", "pub mod api { unknown!(); }")
             .build();
         let project = Arc::new(CountDependencyReads {
-            inner: fixture.project_dyn(),
+            inner: fixture.certified_project_dyn(),
             armed: AtomicBool::new(false),
             reads: AtomicUsize::new(0),
         });
@@ -848,6 +881,7 @@ mod tests {
             &rust,
             &caller,
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_files: 1,
                 max_source_bytes: caller_source.len(),
                 max_candidates: 32,
@@ -908,6 +942,7 @@ mod tests {
                 &rust,
                 &target,
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_files: 1,
                     max_source_bytes: caller_source.len(),
                     max_candidates: 32,
@@ -943,7 +978,7 @@ mod tests {
                     .expect("rechecks admitted");
                 let mut reasons = Vec::new();
                 for slot in answers {
-                    let brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::ReferenceResolution::Answered(answers) = slot else { panic!("recheck must execute") };
+                    let brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse::ReferenceResolution::Answered(answers) = slot else { panic!("recheck must execute") };
                     for answer in answers {
                         assert!(answer.resolution.binding().targets().is_empty());
                         assert_ne!(
@@ -976,6 +1011,7 @@ mod tests {
 
     fn limits() -> CallRelationLimits {
         CallRelationLimits {
+            receiver_budget: Default::default(),
             max_files: 1,
             max_source_bytes: 16_384,
             max_candidates: 16,
@@ -1031,6 +1067,7 @@ mod tests {
         for (grant, expected) in [
             (
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_files: 0,
                     ..limits()
                 },
@@ -1041,6 +1078,7 @@ mod tests {
             ),
             (
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_source_bytes: 0,
                     ..limits()
                 },
@@ -1052,6 +1090,7 @@ mod tests {
             ),
             (
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_candidates: 0,
                     ..limits()
                 },
@@ -1089,6 +1128,7 @@ mod tests {
             &rust,
             &caller,
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_source_bytes: 1,
                 ..limits()
             },
@@ -1125,6 +1165,7 @@ mod tests {
                 &rust,
                 &caller,
                 CallRelationLimits {
+                    receiver_budget: Default::default(),
                     max_candidates: cap,
                     ..limits()
                 },
@@ -1368,10 +1409,10 @@ mod tests {
 
     #[test]
     fn a_budget_stop_keeps_the_sites_finished_before_it_and_types_the_stop() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
         use brokk_bifrost_core::analyzer::usages::receiver_analysis::{
             ReceiverAnalysisWork, ReceiverBudgetLimit,
         };
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
         let (fixture, rust) = fixture();
         let caller = rust
             .declarations(&fixture.file("src/lib.rs"))

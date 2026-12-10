@@ -279,6 +279,9 @@ impl SelectedMacroFrontierReads for &dyn IAnalyzer {
         let receipt = receipt
             .downcast_ref::<MacroFrontReceipt>()
             .expect("macro frontier receipt belongs to the analyzer read ledger");
+        // The hash comes from the selected operation's model authority, which
+        // supplies declarations. Without an authority, other model reads fail
+        // this coverage check rather than inheriting a live snapshot's shape.
         receipt.active_model_set_hash.as_deref() == active_model_set_hash
             && receipt
                 .keys
@@ -286,10 +289,13 @@ impl SelectedMacroFrontierReads for &dyn IAnalyzer {
                 .all(|key| match macro_frontier_coverage(key) {
                     MacroFrontierCoverage::MainStore => true,
                     MacroFrontierCoverage::ModelSet => matches!(key, ReadKey::Models(hash)
-                    if *hash == super::i_analyzer::current_model_set_digest(active_model_set_hash)),
+                    if *hash == self.model_publication_digest(
+                        active_model_set_hash,
+                        active_model_set_hash.is_some(),
+                    )),
                     MacroFrontierCoverage::Uncovered => false,
                 })
-            && receipt.channels.explicit_verdict.is_content()
+            && !receipt.channels.has_noncontent_verdict()
             && receipt.channels.budget_dependences == 0
             && receipt.channels.execution_dependences == 0
             && receipt.channels.unattributed_reads == 0
@@ -495,7 +501,7 @@ impl SelectedAnalyzerServices for AnalyzerSelectedServices<'_> {
 
     fn record_selected_derivation(
         &self,
-        inventory: &super::store::resolution_selection::SelectedResolutionMountInventory<'_>,
+        inventory: &dyn super::inventory::SelectedMountInventory,
         kind: super::semantic::derivation::DerivationKindId,
         question: &super::semantic::derivation::DerivationQuestion,
     ) {
@@ -529,7 +535,7 @@ impl SelectedAnalyzerServices for AnalyzerSelectedServices<'_> {
         language: super::Language,
         snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
         input_identity: &[u8; 32],
-        connection: &rusqlite::Connection,
+        connection: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
     ) -> super::store::resolution_operation::ConfigurationCertificate {
         self.0
             .certify_selected_configuration(language, snapshot, input_identity, connection)
@@ -772,11 +778,19 @@ impl SelectedAnalyzerServices for AnalyzerSelectedServices<'_> {
         ));
     }
 
-    fn record_model_authority_read(&self, hash: &str) {
+    fn record_model_authority_read(&self, hash: &str, has_overlay: bool) {
         self.0
             .record_read(crate::analyzer::read_ledger::ReadKey::Models(
-                crate::analyzer::semantic::ids::StableDigest::sha256(hash),
+                self.0.model_publication_digest(Some(hash), has_overlay),
             ));
+    }
+
+    fn record_rust_deref_model_snapshot(
+        &self,
+        digest: crate::analyzer::semantic::ids::StableDigest,
+    ) {
+        self.0
+            .record_read(crate::analyzer::read_ledger::ReadKey::Models(digest));
     }
 
     fn record_absent_model_authority_read(
@@ -837,7 +851,7 @@ impl super::store::selected_read::SelectedReadRecording for AnalyzerSelectedServ
         owner: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
         revision: &dyn std::any::Any,
         authority: &dyn std::any::Any,
-        inventory: &super::store::resolution_selection::SelectedResolutionMountInventory<'_>,
+        inventory: &dyn super::inventory::SelectedMountInventory,
     ) -> bool {
         let Some(revision) = revision.downcast_ref::<super::store::reader_binding::ReaderBinding>()
         else {
@@ -862,27 +876,27 @@ impl super::store::selected_read::SelectedReadRecording for AnalyzerSelectedServ
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analyzer::store::StoreLanguageAdapter;
     use crate::analyzer::tree_sitter_analyzer::{LanguageAdapter, ParsedFile, TreeSitterAnalyzer};
     use crate::analyzer::{AnalyzerQueryScope, Language, Project, TestProject};
+    use brokk_bifrost_store::analyzer::store::StoreLanguageAdapter;
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::Arc;
 
     struct EmptyPythonAdapter;
 
     impl StoreLanguageAdapter for EmptyPythonAdapter {
-        fn parse_time_semantic_lowerer(
-            &self,
-        ) -> Option<crate::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-            None
-        }
-
         fn language(&self) -> Language {
             Language::Python
         }
     }
 
     impl LanguageAdapter for EmptyPythonAdapter {
+        fn parse_time_semantic_lowerer(
+            &self,
+        ) -> Option<crate::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+            None
+        }
+
         fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
             brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
                 literals: &[],
@@ -896,10 +910,6 @@ mod tests {
 
         fn file_extension(&self) -> &'static str {
             "py"
-        }
-
-        fn extract_call_receiver(&self, _reference: &str) -> Option<String> {
-            None
         }
 
         fn parse_file(
@@ -961,6 +971,52 @@ mod tests {
         crate::analyzer::i_analyzer::replay_query_reads(&analyzer, &outer);
         assert!(replayed.reuse_refused());
         assert!(!replayed.is_bounded());
+    }
+
+    #[test]
+    #[hardwon(
+        "#16852: selected overlay authority must not inherit an overlay-free snapshot's model digest"
+    )]
+    fn selected_overlay_authority_uses_its_own_publication_digest() {
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelOverlayStatus,
+            runtime::snapshot_without_overlay_fixture,
+        };
+        let temp = tempfile::tempdir().expect("temporary workspace");
+        let root = temp.path().canonicalize().expect("absolute workspace root");
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Python));
+        let _rules =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+        let analyzer = TreeSitterAnalyzer::new(project, EmptyPythonAdapter);
+        let snapshot = snapshot_without_overlay_fixture("selected-overlay-authority");
+        let hash = snapshot.active_models().active_model_set_hash();
+        let head = analyzer.model_snapshot_digest(Some(&snapshot));
+        let overlay_digest = analyzer.model_publication_digest(Some(hash), true);
+        assert_ne!(head, overlay_digest);
+        let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+            &analyzer,
+            SemanticModelActivationRead::for_test(
+                Some(Arc::clone(&snapshot)),
+                SemanticModelOverlayStatus::NoModels,
+            ),
+        );
+        let bridge = AnalyzerSelectedServices(&analyzer);
+        let service: &dyn SelectedAnalyzerServices = &bridge;
+        let analyzer_ref: &dyn IAnalyzer = &analyzer;
+        let (_, receipt) = analyzer_ref.capture(Some(hash), &mut || {
+            service.record_model_authority_read(hash, true);
+            Ok(SelectedResolutionStageOutcome::Ready)
+        });
+        let receipt_data = receipt.downcast_ref::<MacroFrontReceipt>().unwrap();
+        assert_eq!(receipt_data.keys, vec![ReadKey::Models(overlay_digest)]);
+        assert_ne!(receipt_data.keys, vec![ReadKey::Models(head)]);
+        assert!(analyzer_ref.receipt_is_reusable(receipt.as_ref(), Some(hash)));
+
+        let (_, wrong_receipt) = analyzer_ref.capture(Some(hash), &mut || {
+            service.record_model_authority_read(hash, false);
+            Ok(SelectedResolutionStageOutcome::Ready)
+        });
+        assert!(!analyzer_ref.receipt_is_reusable(wrong_receipt.as_ref(), Some(hash)));
     }
 
     #[test]
@@ -1104,7 +1160,7 @@ mod tests {
                 });
             receipt
         };
-        assert!(receipt.keys.is_empty());
+        assert!(receipt.materialize_keys().is_empty());
         assert!(receipt.channels.reuse_refused);
         assert_eq!(receipt.channels.unattributed_reads, 0);
         assert_eq!(receipt.channels.execution_dependences, 0);
@@ -1115,7 +1171,7 @@ mod tests {
                 AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&later_consumer));
             crate::analyzer::i_analyzer::replay_shared_query_read_receipt(
                 &analyzer,
-                &receipt.keys,
+                &receipt.materialize_keys(),
                 receipt.channels,
             );
         }

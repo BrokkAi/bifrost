@@ -1,5 +1,10 @@
 use super::*;
 use brokk_bifrost_analysis::CancellationToken;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus;
 use brokk_bifrost_analysis::analyzer::semantic_model::{
     CatalogOptions, CompilerOptions, SemanticModelActivationEvidence,
     SemanticModelActivationRequest, SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome,
@@ -159,6 +164,7 @@ fn activated_nonreturn_model_changes_flow_assertion_result() {
         approximate_standard_libraries: Vec::new(),
         bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
         evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
             language: "go".into(),
             ecosystem: "go".into(),
             package: None,
@@ -205,15 +211,27 @@ fn activated_nonreturn_model_changes_flow_assertion_result() {
         incremental: None,
         identifier_typos: None,
     };
+    crate::test_support::ensure_test_semantic_ir(&workspace);
     let cold = DefaultPolicyEvaluator::new()
+        .with_semantic_model_input(SemanticModelInput::ModelFree)
         .evaluate(policy, &context, &mut PolicyBudget::default())
         .unwrap();
     let close_match = DefaultPolicyEvaluator::new()
-        .with_active_semantic_model_snapshot(Some(crate::test_support::close_match_snapshot()))
+        .with_semantic_model_input(SemanticModelInput::Activation(
+            SemanticModelActivationRead::for_test(
+                Some(crate::test_support::close_match_snapshot()),
+                SemanticModelOverlayStatus::Ready,
+            ),
+        ))
         .evaluate(policy, &context, &mut PolicyBudget::default())
         .unwrap();
     let active = DefaultPolicyEvaluator::new()
-        .with_active_semantic_model_snapshot(Some(snapshot))
+        .with_semantic_model_input(SemanticModelInput::Activation(
+            SemanticModelActivationRead::for_test(
+                Some(snapshot),
+                SemanticModelOverlayStatus::Ready,
+            ),
+        ))
         .evaluate(policy, &context, &mut PolicyBudget::default())
         .unwrap();
     assert_eq!(cold.completion(), &PolicyRunCompletion::Complete);

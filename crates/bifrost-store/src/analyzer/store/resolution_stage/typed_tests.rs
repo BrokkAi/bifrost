@@ -165,7 +165,6 @@ fn stage_body_decoder_retains_raw_completion_and_independent_observation() {
     );
     for completion in [
         ResolutionCompletion::Complete,
-        ResolutionCompletion::Incomplete(vec![].into()),
         ResolutionCompletion::Incomplete(
             vec![
                 ResolutionIncompleteReason::CyclicPrefixDependency(reference),
@@ -210,6 +209,10 @@ fn stage_body_decoder_retains_raw_completion_and_independent_observation() {
         .unwrap();
         assert_eq!(actual, expected);
     }
+    assert_eq!(
+        codec::decode_completion(Some("[]")).unwrap_err().kind,
+        brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Corrupt
+    );
 }
 
 #[cfg(any(test, feature = "test-support"))]

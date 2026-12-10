@@ -68,7 +68,7 @@ Binary resolution order is:
 The launcher rejects other major or minor versions and rejects prereleases
 unless release metadata explicitly allows them. It never downloads an
 unpinned compatible fallback. Every packaged host adapter uses this shared
-selection for MCP, and the Claude Code LSP adapter uses the same result.
+selection for MCP.
 When compatibility mode starts a server and automatic installation is enabled,
 the launcher also starts a detached checksum-verified preparation of the exact
 preferred release. The current server continues using its selected compatible
@@ -174,7 +174,7 @@ pi install "$(pwd)"
 After `@brokk/bifrost-agent` is published to npm, install a pinned release with:
 
 ```bash
-pi install npm:@brokk/bifrost-agent@0.15.5
+pi install npm:@brokk/bifrost-agent@0.16.0
 ```
 
 Run `/bifrost` in Pi's interactive TUI to configure Bifrost for the current
@@ -329,11 +329,10 @@ The former `brokk@bifrost` coordinate inverted the project and owner names.
 Existing users must uninstall that plugin and remove its `bifrost` marketplace
 before adding this `brokk` marketplace and installing `bifrost@brokk`.
 
-Start a fresh Claude Code session after installing the plugin so its MCP and
-native LSP server configurations are loaded at startup. The built-in `LSP`
-tool handles position-based definition, references, hover, and diagnostics;
-Bifrost's MCP tools provide workspace search, summaries, structural queries,
-and policies.
+Start a fresh Claude Code session after installing the plugin so its MCP
+server configuration is loaded at startup. Bifrost's MCP tools provide
+workspace search, summaries, structural queries, policies, and location-based
+navigation.
 
 ## Claude Code Local Testing
 
@@ -343,12 +342,10 @@ From the repository root, start Claude Code with this package directory:
 BIFROST_BINARY_PATH="$(pwd)/target/debug/bifrost" claude --plugin-dir plugins/bifrost-agent
 ```
 
-Inspect `/plugin` to confirm the `bifrost` metadata and LSP server loaded, then
-inspect `/mcp` or ask Claude to call a lightweight analyzer operation such as
-`get_summaries` or `search_symbols`. Ask Claude to use only its built-in `LSP`
-tool on a unique declaration and reference in the active project, verifying
-definition, references, hover, and an automatic diagnostic after a temporary
-syntax error. Results must point into the active project, never the installed
+Inspect `/plugin` to confirm the `bifrost` metadata loaded, then inspect
+`/mcp` or ask Claude to call a lightweight analyzer operation such as
+`get_summaries` or `search_symbols` on a unique declaration in the active
+project. Results must point into the active project, never the installed
 plugin directory.
 
 To test the repository as a local Claude Code marketplace, run:
@@ -359,8 +356,8 @@ claude plugin install bifrost@brokk --scope local
 BIFROST_BINARY_PATH="$(pwd)/target/debug/bifrost" claude
 ```
 
-Start a fresh Claude Code session after installing the plugin so the MCP and
-LSP server configurations are loaded at startup. If LSP startup fails, inspect
+Start a fresh Claude Code session after installing the plugin so the MCP
+server configuration is loaded at startup. If MCP startup fails, inspect
 the `/plugin` Errors tab, restart with `claude --debug`, and run
 `plugins/bifrost-agent/bin/bifrost-launcher.mjs doctor` to verify the pinned
 binary.
@@ -511,6 +508,4 @@ where available, so users can install or remove Bifrost without hand-editing
 MCP configuration. Amp uses its direct server-map configuration because it has
 no matching host plugin manifest here.
 
-The MCP process created by this plugin is independent from the standalone
-language server used by the [VS Code extension](https://github.com/BrokkAi/bifrost-lsp).
 Each host starts its own stdio process and checks its own engine pack profile.

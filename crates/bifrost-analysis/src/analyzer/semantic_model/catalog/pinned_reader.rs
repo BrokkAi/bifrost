@@ -3,7 +3,7 @@ use super::*;
 use crate::analyzer::store::active_models::CatalogShardDatabase;
 use crate::analyzer::store::active_models::jvm_request_owns_payload;
 use crate::analyzer::store::model_catalog::CatalogPackSourceKind;
-use brokk_bifrost_semantic::analyzer::semantic_model::artifact::manifest_content_digest;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::artifact::manifest_content_digest;
 use rusqlite::types::Value;
 use std::sync::TryLockError;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -127,6 +127,8 @@ pub struct PinnedCatalogReader {
     cancellation: CancellationToken,
     pool_return: Option<PinnedReaderPoolReturn>,
     pub membership: Vec<PinnedCatalogRow>,
+    // Derived only from the pinned main transaction and validated file object.
+    durable_snapshot_fingerprint: Option<[u8; 32]>,
     /// Exact JMOD source aliases and whether the pinned catalog resolved them.
     pub jdk_aliases: Vec<(String, bool)>,
     _session_catalog: Arc<Mutex<Option<SessionSemanticCatalog>>>,
@@ -152,7 +154,7 @@ impl PinnedCatalogSource {
         descriptor: &CompiledShardDescriptor,
         session_pack: Option<&SessionPack>,
     ) -> Result<(), CatalogError> {
-        self.verifier.ensure_valid_shard(
+        self.verifier.ensure_shard_intact(
             ShardVerificationInput {
                 root: &self.root,
                 stored_in: if session_pack.is_some() {
@@ -207,6 +209,7 @@ impl PinnedCatalogSource {
         Ok(source)
 
             },
+            || shard_index_marker(connection, &manifest.content_sha256, &descriptor.shard_id),
             || {},
             |_| Ok(()),
         )?;
@@ -301,14 +304,35 @@ impl PinnedCatalogSource {
             .map_err(|error| CatalogError::sqlite("begin pinned catalog reader", error))?;
         // Both scalar subqueries must finish before any TEMP write. Even an
         // empty schema starts its WAL read transaction here.
-        let _: (i64, i64) = connection
+        let (_, _, catalog_id, epoch): (i64, i64, Option<String>, Option<i64>) = connection
             .query_row(
                 "SELECT (SELECT count(*) FROM main.catalog_packs),
-                    (SELECT count(*) FROM session.catalog_packs)",
+                    (SELECT count(*) FROM session.catalog_packs),
+                    (SELECT catalog_id FROM main.catalog_semantic_state WHERE singleton=1),
+                    (SELECT mutation_epoch FROM main.catalog_semantic_state WHERE singleton=1)",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .map_err(|error| CatalogError::sqlite("pin both semantic catalogs", error))?;
+        // This optional proof is read inside the already-pinned main WAL
+        // snapshot. Session has no transaction-bound epoch and is never
+        // certified by this value.
+        let durable_snapshot_fingerprint = validation
+            .durable_file_identity(&self.root.join("catalog.db"))
+            .and_then(|(volume, device, object)| {
+                let catalog_id = catalog_id.as_ref()?;
+                let epoch = epoch?;
+                let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+                    b"jvm-durable-catalog-snapshot-v1",
+                );
+                hash.field("catalog-instance", &self.instance_identity.to_be_bytes());
+                hash.field("volume", &volume.to_be_bytes());
+                hash.field("device", &device.to_be_bytes());
+                hash.field("object", &object.to_be_bytes());
+                hash.field("catalog-id", catalog_id.as_bytes());
+                hash.field("epoch", &epoch.to_be_bytes());
+                Some(hash.finish())
+            });
         // Preparation runs outside this transaction. Both pinned snapshots must
         // still have the validated schema before any membership is published.
         if !validation.schema_matches(&connection)? {
@@ -779,9 +803,12 @@ impl PinnedCatalogSource {
                                     admitted,
                                     descriptor,
                                     if session {
-                                        session_packs.iter().find(|p| {
-                                            p.manifest.content_sha256 == admitted.content_sha256
-                                        })
+                                        session_packs
+                                            .iter()
+                                            .find(|p| {
+                                                p.manifest.content_sha256 == admitted.content_sha256
+                                            })
+                                            .map(|p| &***p)
                                     } else {
                                         None
                                     },
@@ -845,6 +872,7 @@ impl PinnedCatalogSource {
                 .as_ref()
                 .map(|pool| (Arc::clone(pool), key, validation)),
             membership,
+            durable_snapshot_fingerprint,
             jdk_aliases,
             _session_catalog: Arc::clone(&self.session_catalog),
             _ephemeral_root: self._ephemeral_root.as_ref().map(Arc::clone),
@@ -853,6 +881,11 @@ impl PinnedCatalogSource {
 }
 
 impl PinnedCatalogReader {
+    #[doc(hidden)]
+    pub fn durable_snapshot_fingerprint(&self) -> Option<[u8; 32]> {
+        self.durable_snapshot_fingerprint
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(AtomicOrdering::Acquire)
     }
@@ -954,7 +987,7 @@ impl PinnedCatalogReader {
         )],
         cancellation: &CancellationToken,
     ) -> Result<brokk_bifrost_store_api::model_catalog::OwnedCatalogRows, PinnedReaderError> {
-        use brokk_bifrost_store::analyzer::store::model_catalog::{CatalogSqlParam, catalog_value};
+        use crate::analyzer::store::model_catalog::{CatalogSqlParam, catalog_value};
         let sql_values = bindings
             .iter()
             .map(|(_, value)| CatalogSqlParam(*value))
@@ -1132,11 +1165,32 @@ pub(super) struct PinnedReaderPool {
     idle: Mutex<HashMap<(PathBuf, PathBuf, u32), Vec<u64>>>,
 }
 impl PinnedReaderPool {
-    pub(super) fn new(budget: &crate::analyzer::store::cache_budget::StoreCacheBudget) -> Self {
-        Self {
-            region: budget.pinned_readers.clone(),
-            idle: Mutex::new(HashMap::new()),
+    pub(super) fn new(
+        budget: &brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget,
+    ) -> Option<Self> {
+        struct Slot(
+            brokk_bifrost_core::retention_budget::BudgetRegion<u64, super::PreparedPinnedReader>,
+        );
+        impl brokk_bifrost_resolution_api::cache_budget::OpaqueBudgetRegionSlot for Slot {
+            fn into_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+            fn region_stats(
+                &self,
+            ) -> (
+                &'static str,
+                brokk_bifrost_core::retention_budget::RegionStats,
+            ) {
+                (self.0.name(), self.0.stats())
+            }
         }
+        let slot = budget.get_or_init_pinned_readers(|| {
+            Slot(budget.owner().region("store.pinned-readers", Some(8)))
+        })?;
+        Some(Self {
+            region: slot.0.clone(),
+            idle: Mutex::new(HashMap::new()),
+        })
     }
 }
 
@@ -1162,6 +1216,37 @@ mod tests {
     thread_local! {
         pub(super) static BEFORE_PIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_fingerprint_tracks_the_pinned_main_epoch() {
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let source = catalog.unpooled_catalog_source();
+        let first = source
+            .pinned_jvm_reader(&[], CancellationToken::new())
+            .unwrap();
+        let same = source
+            .pinned_jvm_reader(&[], CancellationToken::new())
+            .unwrap();
+        let initial = first
+            .durable_snapshot_fingerprint()
+            .expect("stable main file identity");
+        assert_eq!(same.durable_snapshot_fingerprint(), Some(initial));
+        catalog.connection.lock().unwrap().execute(
+            "UPDATE catalog_semantic_state SET mutation_epoch=mutation_epoch+1 WHERE singleton=1", [],
+        ).unwrap();
+        let changed = source
+            .pinned_jvm_reader(&[], CancellationToken::new())
+            .unwrap();
+        assert_ne!(changed.durable_snapshot_fingerprint(), Some(initial));
+        assert_eq!(first.durable_snapshot_fingerprint(), Some(initial));
+        let other = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let other_reader = other
+            .unpooled_catalog_source()
+            .pinned_jvm_reader(&[], CancellationToken::new())
+            .unwrap();
+        assert_ne!(other_reader.durable_snapshot_fingerprint(), Some(initial));
     }
 
     #[test]
@@ -1214,7 +1299,7 @@ mod tests {
 
     fn pooled_source(catalog: &SemanticPackCatalog) -> PinnedCatalogSource {
         catalog.pinned_catalog_source(
-            &crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+            &brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
                 &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
             ),
         )
@@ -1385,7 +1470,7 @@ mod tests {
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
         let root = catalog.root().to_path_buf();
         let source = catalog.pinned_catalog_source(
-            &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
+            &brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
                 &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
             ),
         );
@@ -1405,7 +1490,7 @@ mod tests {
     fn owned_source_sees_later_session_installation() {
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
         let source = catalog.pinned_catalog_source(
-            &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
+            &brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
                 &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
             ),
         );

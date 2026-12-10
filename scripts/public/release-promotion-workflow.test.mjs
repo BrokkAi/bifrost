@@ -355,6 +355,9 @@ test("publisher dependency order and protected identities remain explicit", () =
       /^    needs: \[release-context, promote-qualification, publish-crate-core\]$/mu,
     );
   }
+  assert.match(jobBlock(release, "publish-crate-facade"), /needs: \[[^\]]*publish-crate-store/u);
+  assert.match(jobBlock(release, "publish-crate-resolution-api"), /needs: \[[^\]]*publish-crate-store-api/u);
+  assert.match(jobBlock(release, "publish-crate-resolution"), /needs: \[[^\]]*publish-crate-resolution-api/u);
   const analysisBlock = jobBlock(release, "publish-crate-analysis");
   const analysisNeeds = analysisBlock.match(/^    needs: \[([^\]]*)\]$/mu);
   assert.ok(analysisNeeds, "analysis crate must declare a dependency list");
@@ -363,28 +366,55 @@ test("publisher dependency order and protected identities remain explicit", () =
     "release-context",
     "promote-qualification",
     "publish-crate-core",
+    "publish-crate-resolution-api",
+    "publish-crate-resolution",
+    "publish-crate-store",
     ...languageCrates.map((language) => `publish-crate-${language}`),
   ]) {
     assert.equal(analysisDependencies.has(dependency), true, `analysis crate must wait for ${dependency}`);
   }
   const implementations = [
-    { name: "jvm-analysis", consumers: ["tools", "semantic-packs", "rql"] },
-    { name: "rust-analysis", consumers: ["tools", "rql", "semantic-packs", "policy"] },
-    { name: "go-analysis", consumers: ["tools", "rql", "semantic-packs"] },
-    { name: "csharp-analysis", consumers: ["tools", "semantic-packs", "rql"] },
-    { name: "php-analysis", consumers: ["tools", "rql", "semantic-packs"] },
-    { name: "cpp-analysis", consumers: ["tools", "rql"] },
-    { name: "python-analysis", consumers: ["tools", "semantic-packs", "rql"] },
-    { name: "js-ts-analysis", consumers: ["tools", "semantic-packs", "rql"] },
-    { name: "ruby-analysis", consumers: ["tools", "semantic-packs", "rql"] },
+    { name: "jvm-analysis", consumers: ["language-registry", "semantic-packs", "rql"] },
+    { name: "rust-analysis", consumers: ["language-registry", "rql", "semantic-packs", "policy"] },
+    { name: "go-analysis", consumers: ["language-registry", "rql", "semantic-packs"] },
+    { name: "csharp-analysis", consumers: ["language-registry", "semantic-packs", "rql"] },
+    { name: "php-analysis", consumers: ["language-registry", "rql", "semantic-packs"] },
+    { name: "cpp-analysis", consumers: ["language-registry", "rql"] },
+    { name: "python-analysis", consumers: ["language-registry", "semantic-packs", "rql"] },
+    { name: "js-ts-analysis", consumers: ["language-registry", "semantic-packs", "rql"] },
+    { name: "ruby-analysis", consumers: ["language-registry", "semantic-packs", "rql"] },
   ];
-  for (const sibling of ["flow", ...implementations.map(({ name }) => name)]) {
+  for (const sibling of implementations.map(({ name }) => name)) {
     assert.match(
       jobBlock(release, `publish-crate-${sibling}`),
       /^    needs: \[release-context, promote-qualification, publish-crate-analysis\]$/mu,
     );
   }
-  for (const [consumer, base] of [["tools", []], ["semantic-packs", ["publish-crate-policy", "publish-crate-flow", "publish-crate-tools"]], ["rql", ["publish-crate-flow", "publish-crate-tools"]]]) {
+  assert.match(
+    jobBlock(release, "publish-crate-rql-api"),
+    /^    needs: \[release-context, promote-qualification, publish-crate-core, publish-crate-analysis, publish-crate-flow-api, publish-crate-flow-lib\]$/mu,
+  );
+  assert.match(
+    jobBlock(release, "publish-crate-flow-api"),
+    /^    needs: \[release-context, promote-qualification, publish-crate-core, publish-crate-analysis\]$/mu,
+  );
+  assert.match(
+    jobBlock(release, "publish-crate-tools"),
+    /^    needs: \[publish-crate-store, publish-crate-language-registry, release-context, promote-qualification, publish-crate-analysis\]$/mu,
+  );
+  assert.match(
+    jobBlock(release, "publish-crate-flow-lib"),
+    /^    needs: \[release-context, promote-qualification, publish-crate-core, publish-crate-analysis, publish-crate-flow-api\]$/mu,
+  );
+  assert.match(
+    jobBlock(release, "publish-crate-flow"),
+    /^    needs: \[publish-crate-language-registry, release-context, promote-qualification, publish-crate-analysis, publish-crate-flow-api, publish-crate-flow-lib\]$/mu,
+  );
+  for (const [consumer, base] of [
+    ["language-registry", []],
+    ["semantic-packs", ["publish-crate-store", "publish-crate-language-registry", "publish-crate-policy", "publish-crate-flow", "publish-crate-tools"]],
+    ["rql", ["publish-crate-language-registry", "publish-crate-rql-api", "publish-crate-flow-api", "publish-crate-flow-lib", "publish-crate-flow", "publish-crate-tools"]],
+  ]) {
     const expected = ["release-context", "promote-qualification", ...base,
       ...implementations.filter(({ consumers }) => consumers.includes(consumer))
         .map(({ name }) => `publish-crate-${name}`)];
@@ -393,16 +423,20 @@ test("publisher dependency order and protected identities remain explicit", () =
     assert.deepEqual(needs[1].split(",").map((name) => name.trim()).sort(), expected.sort());
   }
   assert.match(
+    jobBlock(release, "publish-crate-policy-api"),
+    /^    needs: \[release-context, promote-qualification, publish-crate-core, publish-crate-analysis, publish-crate-flow-api, publish-crate-flow-lib, publish-crate-rql-api\]$/mu,
+  );
+  assert.match(
     jobBlock(release, "publish-crate-policy"),
-    /^    needs: \[release-context, promote-qualification, publish-crate-rql, publish-crate-tools, publish-crate-rust-analysis\]$/mu,
+    /^    needs: \[publish-crate-language-registry, release-context, promote-qualification, publish-crate-policy-api, publish-crate-flow-api, publish-crate-flow-lib, publish-crate-flow, publish-crate-rql-api, publish-crate-rql, publish-crate-tools, publish-crate-rust-analysis\]$/mu,
   );
   assert.match(
     jobBlock(release, "publish-crate-runtime"),
-    /^    needs: \[release-context, promote-qualification, publish-crate-policy\]$/mu,
+    /^    needs: \[publish-crate-language-registry, release-context, promote-qualification, publish-crate-policy\]$/mu,
   );
   assert.match(
     jobBlock(release, "publish-crate-mcp"),
-    /^    needs: \[release-context, promote-qualification, publish-crate-runtime, publish-crate-tools\]$/mu,
+    /^    needs: \[publish-crate-language-registry, release-context, promote-qualification, publish-crate-runtime, publish-crate-tools\]$/mu,
   );
   assert.doesNotMatch(
     release,
@@ -411,7 +445,7 @@ test("publisher dependency order and protected identities remain explicit", () =
   );
   assert.match(
     jobBlock(release, "publish-crate-facade"),
-    /^    needs: \[release-context, promote-qualification, publish-crate-mcp, publish-crate-semantic-packs, publish-crate-tools, publish-crate-rust-analysis, publish-crate-jvm-analysis\]$/mu,
+    /^    needs: \[publish-crate-store, publish-crate-language-registry, release-context, promote-qualification, publish-crate-mcp, publish-crate-semantic-packs, publish-crate-tools, publish-crate-rust-analysis, publish-crate-jvm-analysis\]$/mu,
   );
   assert.match(cratePublisher, /^      id-token:\s*write$/mu);
   assert.match(cratePublisher, /crates-io-auth-action/u);

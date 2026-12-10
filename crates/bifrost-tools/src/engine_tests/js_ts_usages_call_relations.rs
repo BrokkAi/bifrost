@@ -195,6 +195,9 @@ export function caller(): void { moduleFunction(); }
 
         for (language, path, source, calls) in cases {
             let fixture = AnalyzerFixture::new_for_language(language, &[(path, source)]);
+            if language == Language::Python {
+                crate::engine_tests::prepare_python_resolution(&fixture.analyzer);
+            }
             let analyzer = fixture.analyzer.analyzer();
             for (call, identifier, owner) in calls {
                 let scope = AnalyzerQueryScope::new(analyzer);
@@ -258,7 +261,10 @@ export function caller(): void { moduleFunction(); }
         ];
         let scope = AnalyzerQueryScope::new(fixture.analyzer.analyzer());
         let token = scope.token();
-        let mut session = CallRelationService::dispatch_session(file.clone(), Arc::clone(&source));
+        let mut session = CallRelationService::dispatch_session_retained_across_calls(
+            file.clone(),
+            Arc::clone(&source),
+        );
         assert_eq!(
             session.retained_bytes(),
             brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::prepared_syntax_retained_bytes(
@@ -329,7 +335,7 @@ export function caller(): void { moduleFunction(); }
         let token = scope.token();
         let cancellation = CancellationToken::default();
         let source_len = source.len();
-        let mut session = CallRelationService::dispatch_session(file, source);
+        let mut session = CallRelationService::dispatch_session_retained_across_calls(file, source);
 
         let first = session.dispatch_at_bounded(
             fixture.analyzer.analyzer(),

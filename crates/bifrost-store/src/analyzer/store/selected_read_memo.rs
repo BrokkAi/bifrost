@@ -37,6 +37,10 @@ impl ExactReadByteBudget {
         true
     }
 
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.used
+    }
+
     pub(crate) fn clear(&mut self) {
         self.used = 0;
     }
@@ -114,7 +118,6 @@ impl<K: Eq + Hash, V> ExactReadMemo<K, V> {
         Some(value)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn weighed_bytes(&self) -> usize {
         self.budget.used
     }
@@ -144,7 +147,6 @@ impl<K: Eq + Hash, V> ExactReadMemo<K, V> {
         self.entries.into_iter()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }

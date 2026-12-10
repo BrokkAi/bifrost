@@ -45,7 +45,9 @@ impl TaintQueryState {
             self.push_diagnostic(
                 CodeQueryDiagnosticCode::Cancelled,
                 Incompleteness::Operational(DerivationExecutionCause::Cancelled),
-                "taint finding projection was cancelled".to_owned(),
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "taint finding projection was cancelled",
+                ),
             );
             return Vec::new();
         }
@@ -53,7 +55,9 @@ impl TaintQueryState {
             self.push_diagnostic(
                 CodeQueryDiagnosticCode::UnresolvedTaintResultReference,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
-                format!("taint result reference `{taint_ref}` was not supplied by the host"),
+                brokk_bifrost_core::bounded_prose!(
+                    "taint result reference `{taint_ref}` was not supplied by the host"
+                ),
             );
             return Vec::new();
         };
@@ -62,7 +66,9 @@ impl TaintQueryState {
             self.push_diagnostic(
                 CodeQueryDiagnosticCode::UnresolvedTaintResultReference,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
-                format!("taint result reference `{taint_ref}` is not registered"),
+                brokk_bifrost_core::bounded_prose!(
+                    "taint result reference `{taint_ref}` is not registered"
+                ),
             );
             return Vec::new();
         };
@@ -144,7 +150,7 @@ impl TaintQueryState {
                 self.push_diagnostic(
                     CodeQueryDiagnosticCode::TaintProjectionFailed,
                     Incompleteness::Operational(DerivationExecutionCause::Provider),
-                    error.to_string(),
+                    brokk_bifrost_core::bounded_prose!("{error}"),
                 );
                 return Vec::new();
             }
@@ -153,13 +159,15 @@ impl TaintQueryState {
             self.push_diagnostic(
                 CodeQueryDiagnosticCode::Cancelled,
                 Incompleteness::Operational(DerivationExecutionCause::Cancelled),
-                "taint finding projection was cancelled".to_owned(),
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "taint finding projection was cancelled",
+                ),
             );
         }
         if projection.truncated {
             self.push_diagnostic(
                 CodeQueryDiagnosticCode::TaintFindingTruncated, Incompleteness::Operational(DerivationExecutionCause::Budget),
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "taint finding projection retained {} findings in {} bytes before reaching a query limit",
                     projection.findings.len(),
                     projection.retained_bytes,
@@ -285,7 +293,8 @@ impl TaintQueryState {
             self.push_diagnostic(
                 code,
                 Incompleteness::Operational(cause),
-                brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                brokk_bifrost_core::bounded_output::bounded_diagnostic_items_reserving(
+                    if code == CodeQueryDiagnosticCode::SemanticBudgetExhausted { brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE } else { 0 },
                     format_args!(
                     "the {} {effect} at {} anchors ({}{}); {consequence}",
                     lane.limit_name(),
@@ -328,7 +337,14 @@ impl TaintQueryState {
         self.push_diagnostic(
             code,
             super::context_error_incompleteness(&error),
-            error.to_string(),
+            brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(
+                if code == CodeQueryDiagnosticCode::SemanticBudgetExhausted {
+                    brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE
+                } else {
+                    0
+                },
+                format_args!("{error}"),
+            ),
         );
     }
 
@@ -336,7 +352,7 @@ impl TaintQueryState {
         &mut self,
         code: CodeQueryDiagnosticCode,
         incompleteness: Incompleteness,
-        message: String,
+        message: brokk_bifrost_core::bounded_output::BoundedProse,
     ) {
         self.diagnostics.push(incomplete_diagnostic(
             code,

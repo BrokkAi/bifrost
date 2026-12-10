@@ -3,8 +3,7 @@
 pub struct ReaderBinding(pub [u8; 32]);
 
 use brokk_bifrost_core::CancellationToken;
-use brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError;
-use brokk_bifrost_semantic::analyzer::semantic_model::dependency::JvmDependencyGap;
+use brokk_bifrost_semantic_api::analyzer::semantic_model::dependency::JvmDependencyGap;
 use std::error::Error;
 use std::fmt;
 
@@ -122,6 +121,52 @@ impl Error for CatalogRowError {
         }
     }
 }
+/// Errors at the storage-neutral catalog row boundary.
+#[derive(Debug)]
+pub enum CatalogReadError {
+    Cancelled,
+    Row {
+        operation: &'static str,
+        error: CatalogRowError,
+    },
+    Backend(Box<dyn Error + Send + Sync>),
+}
+
+impl CatalogReadError {
+    pub fn from_backend_error<E: Error + Send + Sync + 'static>(error: E) -> Self {
+        Self::Backend(Box::new(error))
+    }
+
+    pub fn downcast_backend_error<E: Error + Send + Sync + 'static>(self) -> Result<E, Self> {
+        match self {
+            Self::Backend(error) => match error.downcast::<E>() {
+                Ok(error) => Ok(*error),
+                Err(error) => Err(Self::Backend(error)),
+            },
+            other => Err(other),
+        }
+    }
+}
+
+impl fmt::Display for CatalogReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("catalog read cancelled"),
+            Self::Row { operation, error } => write!(f, "{operation}: {error}"),
+            Self::Backend(error) => write!(f, "catalog backend: {error}"),
+        }
+    }
+}
+impl Error for CatalogReadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Cancelled => None,
+            Self::Row { error, .. } => Some(error),
+            Self::Backend(error) => Some(error.as_ref()),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum CatalogValueError {
     InvalidType,
@@ -257,11 +302,7 @@ impl OwnedCatalogRows {
 /// Bindings use names because catalog questions are shared by both readers.
 pub trait CatalogRowReader: Send + Sync {
     /// Convert a SQL-free decoding failure at the backing-store boundary.
-    fn row_error(
-        &self,
-        operation: &'static str,
-        error: CatalogRowError,
-    ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError;
+    fn row_error(&self, operation: &'static str, error: CatalogRowError) -> CatalogReadError;
 
     /// Unknown dependency content admitted for this request, with closed causes.
     fn jvm_dependency_gaps(&self) -> &[JvmDependencyGap] {
@@ -273,7 +314,7 @@ pub trait CatalogRowReader: Send + Sync {
         statement: &str,
         bindings: &[(&str, CatalogParam<'_>)],
         cancellation: &CancellationToken,
-    ) -> Result<OwnedCatalogRows, CatalogError>;
+    ) -> Result<OwnedCatalogRows, CatalogReadError>;
 }
 
 static UNCANCELLED_QUESTION: std::sync::LazyLock<CancellationToken> =
@@ -285,7 +326,7 @@ impl dyn CatalogRowReader + '_ {
         statement: &str,
         bindings: &[(&str, CatalogParam<'_>)],
         mut read: impl FnMut(&OwnedCatalogRow<'_>) -> Result<T, CatalogRowError>,
-    ) -> Result<Vec<T>, CatalogError> {
+    ) -> Result<Vec<T>, CatalogReadError> {
         self.owned_rows(statement, bindings, &UNCANCELLED_QUESTION)?
             .iter()
             .map(|row| {
@@ -304,13 +345,13 @@ impl dyn CatalogRowReader + '_ {
         bindings: &[(&str, CatalogParam<'_>)],
         cancellation: Option<&CancellationToken>,
         mut visit: impl FnMut(&OwnedCatalogRow<'_>) -> Result<bool, CatalogRowError>,
-    ) -> Result<(), CatalogError> {
+    ) -> Result<(), CatalogReadError> {
         let rows = match self.owned_rows(
             statement,
             bindings,
             cancellation.unwrap_or(&UNCANCELLED_QUESTION),
         ) {
-            Err(CatalogError::Cancelled)
+            Err(CatalogReadError::Cancelled)
                 if cancellation.is_some_and(CancellationToken::is_cancelled) =>
             {
                 return Ok(());

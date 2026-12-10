@@ -1,16 +1,228 @@
 use super::*;
+use crate::analyzer::CodeUnitType;
+use brokk_bifrost_rql_api::structural::results::{UndecidedCallSite, UndecidedCallSites};
+use std::ops::ControlFlow;
 
 use crate::structural::execution::plan::StepOutputCap;
 
+use crate::analyzer::semantic::workspace_oracle::runtime_values::RuntimeReadCause;
 use crate::analyzer::semantic::{
     RuntimeKeyedReadEndpoint, RuntimeKeyedReadFilter, RuntimeKeyedReadKeyKind,
     RuntimeKeyedReadResult, SemanticOutcome,
 };
+use crate::query::QueryStepOp;
 use crate::query::ResolvedCallReceiverType;
 use crate::query::{
     AbsentMemberProofFilter, QueryRowLiteral, QueryRowPredicate, QueryRowPredicateOp,
     QueryRowPredicateOperand,
 };
+
+// A completed write footprint is backed by the recorded RuntimeRootWrite
+// authority, reverified against workspace membership and parsed files. Dynamic
+// keys and accessor hazards are syntax facts of the recorded artifact; an
+// incomplete syntax pass contributes an operational gap. The policy
+// substrate epoch covers producer semantics.
+fn runtime_read_requires_interruption(result: &RuntimeKeyedReadResult) -> bool {
+    result.causes.is_empty()
+        || !result.causes.iter().all(|cause| {
+            matches!(
+                cause,
+                RuntimeReadCause::CompletedWriteFootprint
+                    | RuntimeReadCause::DynamicKey
+                    | RuntimeReadCause::AccessorOrProxy
+            )
+        })
+}
+
+#[cfg(test)]
+mod runtime_read_interruption_tests {
+    use super::*;
+    use crate::analyzer::semantic::workspace_oracle::runtime_values::{
+        RuntimeReadGap, RuntimeReadLimitation,
+    };
+
+    #[test]
+    fn stale_enumeration_dominates_a_completed_footprint() {
+        let stale = RuntimeReadGap::Enumeration(
+            RuntimeReadCause::StaleEvidence,
+            RuntimeReadLimitation::StaleEvidence,
+        );
+        let result = RuntimeKeyedReadResult {
+            limitations: vec![
+                RuntimeReadLimitation::StaleEvidence,
+                RuntimeReadLimitation::MutationIncomplete,
+            ],
+            causes: vec![
+                RuntimeReadCause::StaleEvidence,
+                RuntimeReadCause::CompletedWriteFootprint,
+            ],
+            gaps: vec![stale, RuntimeReadGap::Footprint],
+            ..Default::default()
+        };
+        assert!(runtime_read_requires_interruption(&result));
+    }
+}
+
+fn method_names_proven_different(written: &str, target: &str) -> bool {
+    use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
+    let written = strip_raw_identifier_prefix(written);
+    let target = strip_raw_identifier_prefix(target);
+    written.is_ascii() && target.is_ascii() && written != target
+}
+
+pub(super) struct AttestedCallableName(String);
+
+// A decoded name is only a lookup hint. Only a declaration/model record
+// whose identity matches the target can supply exclusion authority. These
+// reads run in the selector's execution capture and must be replayed on reuse.
+pub(super) fn attested_callable_name(
+    analyzer: &dyn IAnalyzer,
+    identity: &crate::query::CallIdentity,
+) -> Option<AttestedCallableName> {
+    use crate::query::{CallIdentity, ResolvedCallIdentityKind};
+    let CallIdentity::Qualified {
+        resolved: Some(resolved),
+        ..
+    } = identity
+    else {
+        return None;
+    };
+    // Missing hints retain the original candidate set, including all non-Rust
+    // identities. A hint only seeds lookups; records still supply the proof.
+    let hint = resolved.callable_name.as_deref()?;
+    match resolved.kind {
+        ResolvedCallIdentityKind::WorkspaceDeclaration => {
+            let candidates = analyzer.lookup_candidates_by_identifier(hint);
+            let mut matched = candidates.iter().filter(|unit| {
+                unit.source().language() == Language::Rust
+                    && unit.kind() == CodeUnitType::Function
+                    && unit.declaration_id().as_str() == resolved.identity
+            });
+            let first = matched.next()?;
+            let name = first.identifier();
+            (!name.is_empty() && matched.all(|unit| unit.identifier() == name))
+                .then(|| AttestedCallableName(name.to_owned()))
+        }
+        ResolvedCallIdentityKind::ActiveSemanticModel
+        | ResolvedCallIdentityKind::PossibleSemanticModel => {
+            // Stop at the first attested member: each family check inspects
+            // the whole group, and resolved-call needs only one name.
+            let mut first = None;
+            visit_attested_model_callables(analyzer, resolved, "rust", |name, _| {
+                first = Some(AttestedCallableName(name.to_owned()));
+                ControlFlow::Break(())
+            });
+            first
+        }
+    }
+}
+
+/// Every attested family member's (name, qualified name), for selectors that
+/// must match any member of the family.
+pub(super) fn attested_model_callable_names(
+    analyzer: &dyn IAnalyzer,
+    resolved: &crate::query::ResolvedCallIdentity,
+    language: &str,
+) -> Vec<(String, String)> {
+    let mut names = Vec::new();
+    visit_attested_model_callables(analyzer, resolved, language, |name, qualified| {
+        names.push((name.to_owned(), qualified.to_owned()));
+        ControlFlow::Continue(())
+    });
+    names
+}
+
+/// Visit family members by identity until `visit` breaks; the name hint is
+/// only a lookup seed. Both family functions inspect the whole group and
+/// require one owner/name/call shape, so callers that need one member stop
+/// early.
+fn visit_attested_model_callables(
+    analyzer: &dyn IAnalyzer,
+    resolved: &crate::query::ResolvedCallIdentity,
+    language: &str,
+    mut visit: impl FnMut(&str, &str) -> ControlFlow<()>,
+) {
+    use crate::analyzer::semantic_model::overlay::member_is_callable;
+    use crate::query::ResolvedCallIdentityKind;
+    let Some(overlay) = analyzer.semantic_model_overlay() else {
+        return;
+    };
+    let mut candidates = overlay
+        .symbols_with_id_for(&resolved.identity, language)
+        .records;
+    if let Some(hint) = resolved.callable_name.as_deref() {
+        candidates.extend(overlay.symbols_named_for(hint, language).records);
+    }
+    let mut seen = HashSet::default();
+    for record in candidates {
+        if !seen.insert(record.id.clone())
+            || record.language != language
+            || record.name.is_empty()
+            || !member_is_callable(&record)
+        {
+            continue;
+        }
+        let family = match resolved.kind {
+            ResolvedCallIdentityKind::ActiveSemanticModel => {
+                overlay.callable_family_id_for_symbol(&record)
+            }
+            ResolvedCallIdentityKind::PossibleSemanticModel => {
+                overlay.callable_possible_family_id_for_symbol(&record)
+            }
+            ResolvedCallIdentityKind::WorkspaceDeclaration => continue,
+        };
+        if family.as_deref() == Some(resolved.identity.as_str())
+            && visit(&record.name, &record.qualified_name).is_break()
+        {
+            return;
+        }
+    }
+}
+
+fn method_call_proven_different(
+    outcome: &crate::analyzer::usages::call_shape::CallShapeOutcome,
+    target: Option<&AttestedCallableName>,
+) -> bool {
+    outcome.callee_name_fixed_by_method_syntax
+        && outcome
+            .callee_name
+            .as_deref()
+            .zip(target)
+            .is_some_and(|(written, target)| method_names_proven_different(written, &target.0))
+}
+
+fn report_call_target_prefetch_failure(
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    error: &dyn std::fmt::Display,
+) {
+    push_diagnostic_with(diagnostics, || {
+        CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
+            has_non_utf8_refusal: false,
+            refusal_sites: Default::default(),
+            call_relation_facts: None,
+            undecided_call_sites: Default::default(),
+            uses_omissions: Vec::new(),
+            incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
+                brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
+            ),
+            related: Vec::new(),
+            source: None,
+            code: CodeQueryDiagnosticCode::SemanticProviderFailed,
+            impact: CodeQueryDiagnosticImpact::Incomplete,
+            branch: Vec::new(),
+            language: "workspace",
+            message: brokk_bifrost_core::bounded_prose!("call-target prefetch failed: {error}"),
+            exhausted_roots: Vec::new(),
+            withheld_rows_path: None,
+            step_index: None,
+            step_op: None,
+            no_rows_reason: None,
+            cause_codes: Vec::new(),
+        })
+    });
+}
 
 pub(super) fn capture_anchor_matches(
     fact_match: &FactMatch,
@@ -73,7 +285,7 @@ impl PythonFactDiagnostics {
                         (
                             diagnostic.code,
                             diagnostic.language,
-                            diagnostic.message.clone(),
+                            diagnostic.message.as_str().to_owned(),
                             source.clone(),
                             diagnostic.withheld_rows_path.clone(),
                         )
@@ -102,7 +314,7 @@ impl PythonFactDiagnostics {
             start_byte: value.anchor.start_byte,
             end_byte: value.anchor.end_byte,
         };
-        let message = format!(
+        let message = brokk_bifrost_core::bounded_prose!(
             "{}: {}",
             value.row.relation,
             value
@@ -160,7 +372,7 @@ impl PythonFactDiagnostics {
                 value.incompleteness,
             ),
             "python",
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "Python class hierarchy is open: {}",
                 value.reason.unwrap_or("unspecified reason")
             ),
@@ -174,17 +386,29 @@ impl PythonFactDiagnostics {
         analyzer: &dyn IAnalyzer,
         (code, incompleteness): (CodeQueryDiagnosticCode, Incompleteness),
         language: &'static str,
-        message: String,
+        message: brokk_bifrost_core::bounded_output::BoundedProse,
         (source, withheld_rows_path): (CodeQuerySourceSpan, Option<String>),
         diagnostics: &mut Vec<CodeQueryDiagnostic>,
     ) {
         let site = (
             code,
             language,
-            message.clone(),
+            message.as_str().to_owned(),
             source.clone(),
             withheld_rows_path.clone(),
         );
+        if !self.sites.insert(site) {
+            return;
+        }
+        // A Python rule fact opts into this path only when its missing row
+        // remains anchored to the source file. Hierarchy facts stay global.
+        let _proof = (code == CodeQueryDiagnosticCode::SemanticAnalysisPartial
+            && incompleteness == Incompleteness::Content)
+            .then_some(withheld_rows_path.as_deref())
+            .flatten()
+            .map(|path| {
+                GapCapture::local_diagnostic_proof(code, WorkspaceRelativePath::new(path).ok())
+            });
         let diagnostic = super::QueryExecutionState::diagnostic(
             analyzer,
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
@@ -193,6 +417,7 @@ impl PythonFactDiagnostics {
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
+                undecided_call_sites: Default::default(),
                 uses_omissions: Vec::new(),
                 incompleteness,
                 related: Vec::new(),
@@ -211,9 +436,7 @@ impl PythonFactDiagnostics {
             }),
             incompleteness.execution_cause(),
         );
-        if self.sites.insert(site) {
-            diagnostics.push(diagnostic);
-        }
+        diagnostics.push(diagnostic);
     }
 }
 
@@ -318,6 +541,12 @@ fn semantic_artifact_window_file<'a>(
             _ => None,
         };
     }
+    if matches!(step, QueryStep::LocksHeldAt) {
+        return match value {
+            PipelineValue::CallSite(site) => Some(&site.0.file),
+            _ => None,
+        };
+    }
     match value {
         PipelineValue::Semantic(SemanticPipelineValue::ProcedureReference(reference)) => {
             return Some(&reference.file);
@@ -407,20 +636,38 @@ fn resolved_call_identity_matches(value: &CallBindingValue, identity: &CallIdent
 /// Every call a possible family identity selects is a possible match: the
 /// model may omit the overload the code calls (#10761).
 fn possible_family_match_diagnostic(
-    value: &CallBindingValue,
-    filter: &ResolvedCallFilter,
+    file: &ProjectFile,
+    identity: &CallIdentity,
+    operation: &str,
 ) -> CodeQueryDiagnostic {
-    let report = &value.site.report;
-    let path = rel_path_string(&report.file);
-    let CallIdentity::Qualified { value: locator, .. } = &filter.resolves_to else {
+    let path = rel_path_string(file);
+    GapCapture::record_gap_site(
+        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+        WorkspaceRelativePath::try_from_path(file.rel_path())
+            .ok()
+            .and_then(|path| {
+                GapSite::site(
+                    path,
+                    None,
+                    "Call selected through an uncertified possible overload family",
+                )
+            }),
+    );
+    let CallIdentity::Qualified { value: locator, .. } = identity else {
         unreachable!("a possible family identity is a resolved qualified locator")
     };
+    // This omitted overload selection concerns the call site itself.
+    let _proof = GapCapture::local_diagnostic_proof(
+        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+        WorkspaceRelativePath::try_from_path(file.rel_path()).ok(),
+    );
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-        origin_paths: DiagnosticOriginPaths::Global,
+        origin_paths: DiagnosticOriginPaths::single_file(file),
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
+        undecided_call_sites: Default::default(),
         uses_omissions: Vec::new(),
         incompleteness: Incompleteness::Content,
         related: Vec::new(),
@@ -428,12 +675,12 @@ fn possible_family_match_diagnostic(
         code: CodeQueryDiagnosticCode::SemanticAnalysisPartial,
         impact: CodeQueryDiagnosticImpact::Incomplete,
         branch: Vec::new(),
-        language: crate::analyzer::common::language_for_file(&report.file).config_label(),
-        message: format!(
-            "resolved_call {locator:?} selected a call in {path} through a possible overload family: no active model certifies the family complete"
+        language: crate::analyzer::common::language_for_file(file).config_label(),
+        message: brokk_bifrost_core::bounded_prose!(
+            "{operation} {locator:?} selected a call in {path} through a possible overload family: no active model certifies the family complete"
         ),
         exhausted_roots: Vec::new(),
-        withheld_rows_path: Some(path),
+        withheld_rows_path: attributed_rows_path(file),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
@@ -467,22 +714,17 @@ fn resolved_call_receiver_matches(
     }
 }
 
-fn resolved_call_receiver_is_resolved(receiver: &ResolvedCallReceiverType) -> bool {
-    match receiver {
-        ResolvedCallReceiverType::Exact(identity) => identity.effective_identity().is_some(),
-        ResolvedCallReceiverType::AssignableTo {
-            root,
-            resolved_identities,
-        } => root.effective_identity().is_some() && !resolved_identities.is_empty(),
-    }
-}
-
 /// Whether the call binds exactly, with exhaustive coverage, to a unique
-/// target whose identity differs from the one the filter selects: a proven
+/// target or receiver whose identity differs from the filter: a proven
 /// non-match rather than an unresolved candidate.
 fn resolved_call_proven_different(value: &CallBindingValue, filter: &ResolvedCallFilter) -> bool {
     filter.resolves_to.effective_identity().is_some()
-        && !resolved_call_identity_matches(value, &filter.resolves_to)
+        && (!resolved_call_identity_matches(value, &filter.resolves_to)
+            || (value.site.receiver_type_id.is_some()
+                && filter
+                    .receiver_type
+                    .as_ref()
+                    .is_some_and(|receiver| !resolved_call_receiver_matches(value, receiver))))
         && value.site.selector.exact
         && value.site.semantic_target_id.is_some()
         && value.site.report.coverage
@@ -536,21 +778,589 @@ fn resolved_call_filter_matches(value: &CallBindingValue, filter: &ResolvedCallF
     }
 }
 
+// Borrowed identity of one exact binding alternative. It joins equivalent
+// reports produced by separate union arms without joining unresolved or
+// differently selected targets at the same native call. File, range and
+// site_id name the call; the remaining IDs distinguish target, model, formal
+// layout and receiver alternatives. Counts and coverage fence distinct shape
+// realizations. Alias and provenance gates are checked on each default row.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DeclaredPositiveKey<'a> {
+    file: &'a ProjectFile,
+    source_identity: Option<crate::analyzer::semantic::ContentIdentity>,
+    range: (usize, usize),
+    site_id: &'a str,
+    target: Option<&'a str>,
+    declared_target: Option<&'a str>,
+    model: Option<&'a str>,
+    model_callable: Option<&'a str>,
+    layout: Option<&'a str>,
+    signature: Option<&'a str>,
+    pack: Option<&'a str>,
+    receiver: Option<&'a str>,
+    actual_count: usize,
+    bound_count: usize,
+    coverage: crate::analyzer::usages::call_binding::CallBindingCoverage,
+}
+
+impl<'a> DeclaredPositiveKey<'a> {
+    fn of(value: &'a CallBindingValue) -> Self {
+        let site = &value.site;
+        Self {
+            file: value.file(),
+            source_identity: site
+                .shape
+                .facts
+                .as_ref()
+                .map(|facts| facts.source_identity()),
+            range: (site.report.range.start_byte, site.report.range.end_byte),
+            site_id: &site.report.site_id,
+            target: site.semantic_target_id.as_deref(),
+            declared_target: site.declared_target_id.as_deref(),
+            model: site.model_id.as_deref(),
+            model_callable: site.model_callable_id.as_deref(),
+            layout: site.formal_layout_id.as_deref(),
+            signature: site.signature_id.as_deref(),
+            pack: site.pack_id.as_deref(),
+            receiver: site.receiver_type_id.as_deref(),
+            actual_count: site.report.actual_count,
+            bound_count: site.report.bound_count,
+            coverage: site.report.coverage,
+        }
+    }
+}
+
+// Deferred defaults own only the call and alternative identity. The grant is
+// held per entry and released before either dropping or publishing the gap.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct OwnedDeclaredPositiveKey {
+    file: ProjectFile,
+    source_identity: Option<crate::analyzer::semantic::ContentIdentity>,
+    range: (usize, usize),
+    site_id: String,
+    target: Option<String>,
+    declared_target: Option<String>,
+    model: Option<String>,
+    model_callable: Option<String>,
+    layout: Option<String>,
+    signature: Option<String>,
+    pack: Option<String>,
+    receiver: Option<String>,
+    actual_count: usize,
+    bound_count: usize,
+    coverage: crate::analyzer::usages::call_binding::CallBindingCoverage,
+}
+
+impl OwnedDeclaredPositiveKey {
+    fn bytes(key: DeclaredPositiveKey<'_>) -> usize {
+        let strings = [
+            Some(key.site_id),
+            key.target,
+            key.declared_target,
+            key.model,
+            key.model_callable,
+            key.layout,
+            key.signature,
+            key.pack,
+            key.receiver,
+        ];
+        std::mem::size_of::<Self>()
+            .saturating_add(std::mem::size_of::<MemoryReservation>())
+            .saturating_add(std::mem::size_of::<usize>())
+            .saturating_add(key.file.rel_path().as_os_str().len())
+            .saturating_add(key.file.root().as_os_str().len())
+            .saturating_add(strings.into_iter().flatten().map(str::len).sum::<usize>())
+    }
+    fn of(key: DeclaredPositiveKey<'_>) -> Self {
+        Self {
+            file: key.file.clone(),
+            source_identity: key.source_identity,
+            range: key.range,
+            site_id: key.site_id.to_owned(),
+            target: key.target.map(str::to_owned),
+            declared_target: key.declared_target.map(str::to_owned),
+            model: key.model.map(str::to_owned),
+            model_callable: key.model_callable.map(str::to_owned),
+            layout: key.layout.map(str::to_owned),
+            signature: key.signature.map(str::to_owned),
+            pack: key.pack.map(str::to_owned),
+            receiver: key.receiver.map(str::to_owned),
+            actual_count: key.actual_count,
+            bound_count: key.bound_count,
+            coverage: key.coverage,
+        }
+    }
+}
+
+// BTreeMap can compare its owned alternatives to a borrowed output key
+// without allocating or admitting a second copy of the strings.
+trait DeclaredKeyView {
+    fn view(&self) -> DeclaredPositiveKey<'_>;
+}
+impl DeclaredKeyView for DeclaredPositiveKey<'_> {
+    fn view(&self) -> DeclaredPositiveKey<'_> {
+        *self
+    }
+}
+impl DeclaredKeyView for OwnedDeclaredPositiveKey {
+    fn view(&self) -> DeclaredPositiveKey<'_> {
+        DeclaredPositiveKey {
+            file: &self.file,
+            source_identity: self.source_identity,
+            range: self.range,
+            site_id: &self.site_id,
+            target: self.target.as_deref(),
+            declared_target: self.declared_target.as_deref(),
+            model: self.model.as_deref(),
+            model_callable: self.model_callable.as_deref(),
+            layout: self.layout.as_deref(),
+            signature: self.signature.as_deref(),
+            pack: self.pack.as_deref(),
+            receiver: self.receiver.as_deref(),
+            actual_count: self.actual_count,
+            bound_count: self.bound_count,
+            coverage: self.coverage,
+        }
+    }
+}
+impl PartialEq for dyn DeclaredKeyView + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.view() == other.view()
+    }
+}
+impl Eq for dyn DeclaredKeyView + '_ {}
+impl PartialOrd for dyn DeclaredKeyView + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for dyn DeclaredKeyView + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.view().cmp(&other.view())
+    }
+}
+impl<'a> std::borrow::Borrow<dyn DeclaredKeyView + 'a> for OwnedDeclaredPositiveKey {
+    fn borrow(&self) -> &(dyn DeclaredKeyView + 'a) {
+        self
+    }
+}
+
+#[derive(Debug, Default)]
+struct GapDisplay {
+    location: Option<GapSiteLocation>,
+    conflict: bool,
+}
+impl GapDisplay {
+    /// Order-independent: known pieces win over absent ones, and two different
+    /// known callables leave the callable absent for good.
+    fn merge(&mut self, other: Option<GapSiteLocation>) {
+        let Some(other) = other else { return };
+        let current = self.location.get_or_insert(GapSiteLocation {
+            start_line: None,
+            end_line: None,
+            callable: None,
+        });
+        if current.start_line.is_none() {
+            current.start_line = other.start_line;
+            current.end_line = other.end_line;
+        }
+        if let Some(name) = other.callable {
+            match &current.callable {
+                Some(existing) if existing != &name => self.conflict = true,
+                Some(_) => {}
+                None => current.callable = Some(name),
+            }
+        }
+        if self.conflict {
+            current.callable = None;
+        }
+    }
+}
+// The registration owns the sole pool reference. Mandatory reservations can
+// evict it between these short pins, and a removed registration is never
+// recreated during this step. Optional reservations never call evictors.
+#[derive(Default)]
+struct GapDisplayPool {
+    attempted: bool,
+    registration: Option<
+        brokk_bifrost_core::execution_memory_budget::ReclaimableRegistration<GapDisplayOwner>,
+    >,
+}
+
+#[derive(Debug, Default)]
+struct GapDisplayOwner {
+    entries: std::sync::Mutex<BTreeMap<UndecidedCallSite, GapDisplayEntry>>,
+}
+
+#[derive(Debug)]
+struct GapDisplayEntry {
+    display: GapDisplay,
+    refused: bool,
+    _entry: brokk_bifrost_core::execution_memory_budget::ReclaimableMemoryReservation,
+    extra: Option<brokk_bifrost_core::execution_memory_budget::ReclaimableMemoryReservation>,
+}
+
+impl brokk_bifrost_core::execution_memory_budget::ReclaimableMemoryOwner for GapDisplayOwner {
+    fn evict(&self) -> bool {
+        // The registry drops the unpinned owner and its entry leases after
+        // this callback, leaving the step's registration permanently gone.
+        true
+    }
+}
+
+impl GapDisplayPool {
+    fn record(
+        &mut self,
+        budget: &Arc<ExecutionMemoryBudget>,
+        site: UndecidedCallSite,
+        location: Option<GapSiteLocation>,
+    ) {
+        let Some(location) = location else { return };
+        if !self.attempted {
+            self.attempted = true;
+            self.registration = budget
+                .try_register_reclaimable_owner(GapDisplayOwner::default)
+                .ok();
+        }
+        let Some(owner) = self
+            .registration
+            .as_ref()
+            .and_then(|registration| registration.pin())
+        else {
+            return;
+        };
+        let mut entries = owner
+            .entries
+            .lock()
+            .expect("gap display pool lock poisoned");
+        if let Some(entry) = entries.get_mut(&site) {
+            if entry.refused {
+                return;
+            }
+            if entry
+                .display
+                .location
+                .as_ref()
+                .and_then(|value| value.callable.as_ref())
+                .is_none()
+                && !entry.display.conflict
+                && let Some(name) = &location.callable
+            {
+                match budget.try_reserve_reclaimable_optional(
+                    brokk_bifrost_core::allocation_size::allocation_size(name.capacity()),
+                ) {
+                    Ok(reservation) => entry.extra = Some(reservation),
+                    Err(_) => {
+                        entry.refused = true;
+                        entry.display.location = None;
+                        return;
+                    }
+                }
+            }
+            entry.display.merge(Some(location));
+            return;
+        }
+        // Charge a conservative full B-tree node per entry, including the
+        // first node's unused slots and internal-node child pointers.
+        let node_bytes = 12 * std::mem::size_of::<(UndecidedCallSite, GapDisplayEntry)>()
+            + 16 * std::mem::size_of::<usize>();
+        let bytes = UndecidedCallSites::site_bytes(&site)
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                node_bytes,
+            ))
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                location.callable.as_ref().map_or(0, String::capacity),
+            ));
+        let Ok(reservation) = budget.try_reserve_reclaimable_optional(bytes) else {
+            return;
+        };
+        let mut display = GapDisplay::default();
+        display.merge(Some(location));
+        entries.insert(
+            site,
+            GapDisplayEntry {
+                display,
+                refused: false,
+                _entry: reservation,
+                extra: None,
+            },
+        );
+    }
+
+    fn location_for(&self, site: &UndecidedCallSite) -> Option<GapSiteLocation> {
+        let owner = self.registration.as_ref()?.pin()?;
+        let entries = owner
+            .entries
+            .lock()
+            .expect("gap display pool lock poisoned");
+        entries
+            .get(site)
+            .and_then(|entry| entry.display.location.clone())
+    }
+}
+
+type DeferredDeclaredDefaults = BTreeMap<OwnedDeclaredPositiveKey, MemoryReservation>;
+
+fn defer_declared_default(
+    deferred: &mut DeferredDeclaredDefaults,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+    key: DeclaredPositiveKey<'_>,
+) -> Result<(), MemoryBudgetExceeded> {
+    if deferred.contains_key(&key as &dyn DeclaredKeyView) {
+        return Ok(());
+    }
+    // Only charge the owned key and map entry. Normal witness admission
+    // charges a file diagnostic once, if this default remains undecided.
+    let bytes = OwnedDeclaredPositiveKey::bytes(key);
+    let mut grant = MemoryReservation::new(memory_budget.clone());
+    reserve_query_bytes(seed_cache, &mut grant, bytes)?;
+    deferred
+        .entry(OwnedDeclaredPositiveKey::of(key))
+        .or_insert(grant);
+    Ok(())
+}
+
+fn remove_deferred_positive(deferred: &mut DeferredDeclaredDefaults, key: &dyn DeclaredKeyView) {
+    // Removing drops both the key and its grant as soon as a row is admitted.
+    if key.view().source_identity.is_some() {
+        deferred.remove(key);
+    }
+}
+
+fn flush_deferred_defaults(
+    deferred: &mut DeferredDeclaredDefaults,
+    witnesses: &mut BTreeMap<ProjectFile, UndecidedWitnessBuilder>,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+    lost: &mut Option<MemoryBudgetExceeded>,
+    step: &QueryStep,
+) {
+    while let Some((key, grant)) = deferred.pop_first() {
+        let site = UndecidedCallSite {
+            file: key.file.clone(),
+            source_identity: key.source_identity,
+            call_range: key.range,
+            actual_range: None,
+            actual_id: None,
+        };
+        drop(key);
+        drop(grant);
+        retain_undecided_site(witnesses, memory_budget, seed_cache, lost, site, step);
+    }
+}
+
+/// A closed defaulted formal adds no written actual to a declared call with
+/// an eligible positive input. Without that positive, withholding the default
+/// would erase the call entirely.
+fn declared_defaulted_row_is_excluded(
+    proof: ResolvedCallProof,
+    row: &crate::analyzer::usages::call_binding::CallBindingRow,
+    coverage: crate::analyzer::usages::call_binding::CallBindingCoverage,
+    has_positive_row: bool,
+) -> bool {
+    use crate::analyzer::usages::call_binding::{
+        CallBindingCoverage, CallBindingKind, CallBindingMapping,
+    };
+    proof == ResolvedCallProof::Declared
+        && has_positive_row
+        && !row.terminal
+        && row.argument_id.is_none()
+        && row.binding_kind == Some(CallBindingKind::Defaulted)
+        && row.mapping == CallBindingMapping::Exact
+        && coverage == CallBindingCoverage::Exhaustive
+}
+
+// A positive from another input can only represent this row when this row's
+// own locator, receiver and model provenance satisfy the declared proof.
+fn declared_defaulted_context_is_eligible(
+    value: &CallBindingValue,
+    filter: &ResolvedCallFilter,
+) -> bool {
+    resolved_call_identity_matches(value, &filter.resolves_to)
+        && (filter.resolves_to.is_resolved_workspace_declaration()
+            || value.site.semantic_target_id.is_some())
+        && value.site.formal_layout_id.is_some()
+        && filter
+            .receiver_type
+            .as_ref()
+            .is_none_or(|receiver| resolved_call_receiver_matches(value, receiver))
+        && value.site.model_id.is_some()
+        && value.site.signature_id.is_some()
+        && value.site.pack_id.is_some()
+        && value
+            .site
+            .semantic_model_provenance
+            .as_ref()
+            .is_some_and(|p| !p.ambiguous)
+}
+
+fn declared_default_candidate(value: &CallBindingValue, filter: &ResolvedCallFilter) -> bool {
+    value.site.shape.facts.is_some()
+        && declared_defaulted_row_is_excluded(
+            filter.proof,
+            value.row(),
+            value.site.report.coverage,
+            true,
+        )
+        && declared_defaulted_context_is_eligible(value, filter)
+}
+
+/// Whether the actual/formal mapping and its call-site coverage are closed.
+fn call_argument_mapping_is_exhaustive(value: &CallBindingValue) -> bool {
+    value.row().mapping == crate::analyzer::usages::call_binding::CallBindingMapping::Exact
+        && value.site.report.coverage
+            == crate::analyzer::usages::call_binding::CallBindingCoverage::Exhaustive
+}
+
 /// Whether this row binds one written actual exactly at a site whose bindings
 /// are exhaustive, which is what `call-argument` selects among.
 fn call_argument_row_bound(value: &CallBindingValue) -> bool {
     let row = value.row();
-    matches!(
-        row.mapping,
-        crate::analyzer::usages::call_binding::CallBindingMapping::Exact
-    ) && matches!(
-        value.site.report.coverage,
-        crate::analyzer::usages::call_binding::CallBindingCoverage::Exhaustive
-    ) && !row.terminal
+    call_argument_mapping_is_exhaustive(value)
+        && !row.terminal
         && row.argument_id.is_some()
         && row.formal_index.is_some()
         && row.binding_kind
             != Some(crate::analyzer::usages::call_binding::CallBindingKind::Receiver)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SIBLING_ARGUMENT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_sibling_argument_scans() -> usize {
+    SIBLING_ARGUMENT_SCANS.with(|count| count.replace(0))
+}
+
+#[derive(Clone)]
+enum SiblingArgumentDecision {
+    Match,
+    NoMatch,
+    ContentUnknown,
+    ReadUnknown(Arc<CodeQueryRowFieldUnknownReason>),
+}
+
+fn sibling_site_read_cause(
+    reason: &CodeQueryRowFieldUnknownReason,
+) -> Option<DerivationExecutionCause> {
+    use results::{SiteValueNotAnalyzedReason as N, SiteValueUnknownReason as U};
+    match reason {
+        CodeQueryRowFieldUnknownReason::SiteValue(value) => match value.as_ref() {
+            // Structural site facts also use this typed content gap when a
+            // literal spelling is shadowable or its payload was not retained.
+            U::NotConstant
+            | U::ConstantPayloadUnavailable
+            | U::NotAnalyzed {
+                cause: N::Unsupported { .. },
+            } => None,
+            U::NotAnalyzed {
+                cause: N::Cancelled,
+            } => Some(DerivationExecutionCause::Cancelled),
+            U::NotAnalyzed {
+                cause: N::ExceededBudget { .. },
+            } => Some(DerivationExecutionCause::Budget),
+            U::NotAnalyzed {
+                cause: N::ProviderFailed { .. } | N::Unknown,
+            }
+            | U::NoSourceNode => Some(DerivationExecutionCause::Provider),
+        },
+        _ => Some(DerivationExecutionCause::Provider),
+    }
+}
+
+fn sibling_argument_decision(
+    analyzer: &dyn IAnalyzer,
+    input: &PipelineRow,
+    value: &CallBindingValue,
+    selector: &CallArgumentSelector,
+    predicates: &[QueryRowPredicate],
+    access: &mut PredicateSiteAccess<'_>,
+    reservation: &mut MemoryReservation,
+) -> Result<SiblingArgumentDecision, scalar_projection::SiteReadError> {
+    use crate::analyzer::usages::call_binding::{CallBindingCoverage, CallBindingMapping};
+    if value.site.report.coverage != CallBindingCoverage::Exhaustive {
+        return Ok(SiblingArgumentDecision::ContentUnknown);
+    }
+    #[cfg(test)]
+    SIBLING_ARGUMENT_SCANS.with(|count| count.set(count.get() + 1));
+    let mut matches = value
+        .site
+        .report
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| match selector {
+            CallArgumentSelector::FormalName(name) => row.formal_name.as_ref() == Some(name),
+            CallArgumentSelector::FormalIndex(index) => row.formal_index == Some(*index),
+            CallArgumentSelector::FormalAnnotationType(_) => false,
+        });
+    let Some((index, sibling)) = matches.next() else {
+        return Ok(SiblingArgumentDecision::ContentUnknown);
+    };
+    if matches.next().is_some() || sibling.terminal || sibling.mapping != CallBindingMapping::Exact
+    {
+        return Ok(SiblingArgumentDecision::ContentUnknown);
+    }
+    let Some(id) = sibling.argument_id.as_deref() else {
+        return Ok(SiblingArgumentDecision::ContentUnknown);
+    };
+    let Some(argument_index) = value
+        .site
+        .shape
+        .report
+        .arguments
+        .iter()
+        .position(|argument| argument.id == id)
+    else {
+        return Ok(SiblingArgumentDecision::ContentUnknown);
+    };
+    let mut sibling_value = value.clone();
+    sibling_value.index = index;
+    sibling_value.argument_index =
+        Some(u32::try_from(argument_index).expect("shape argument ordinals fit in u32"));
+    let sibling_row = PipelineRow {
+        call_path_evidence: None,
+        value: PipelineValue::CallBinding(Box::new(sibling_value)),
+        traces: Vec::new(),
+        provenance_truncated: false,
+        row_projection: Vec::new(),
+        tracked_bytes: input.tracked_bytes,
+    };
+    let site = predicate_site_value(analyzer, &sibling_row, "site.value", access, reservation)?;
+    if let Some(Err(error)) = &site {
+        let reason = error
+            .unknown_reason()
+            .expect("site.value failures carry typed reasons");
+        return if sibling_site_read_cause(&reason).is_some() {
+            Ok(SiblingArgumentDecision::ReadUnknown(Arc::new(reason)))
+        } else {
+            Ok(SiblingArgumentDecision::ContentUnknown)
+        };
+    }
+    if !matches!(site, Some(Ok(Some(_)))) {
+        return Ok(SiblingArgumentDecision::ContentUnknown);
+    }
+    let values = [site];
+    let prepared = PreparedPredicateSites {
+        fields: &["site.value"],
+        values: &values,
+    };
+    Ok(
+        match row_predicates_match_with_sites(
+            analyzer,
+            &sibling_row,
+            predicates,
+            Some(&prepared),
+            None,
+        ) {
+            Ok(RowPredicateMatch::Match) => SiblingArgumentDecision::Match,
+            Ok(RowPredicateMatch::NoMatch) => SiblingArgumentDecision::NoMatch,
+            Ok(RowPredicateMatch::Undecided(_)) | Err(_) => SiblingArgumentDecision::ContentUnknown,
+        },
+    )
 }
 
 fn call_argument_filter_matches(value: &CallBindingValue, selector: &CallArgumentSelector) -> bool {
@@ -576,12 +1386,30 @@ fn formal_annotation_undecided_diagnostic(
 ) -> CodeQueryDiagnostic {
     let report = &value.site.report;
     let path = rel_path_string(&report.file);
+    GapCapture::record_gap_site(
+        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+        WorkspaceRelativePath::try_from_path(report.file.rel_path())
+            .ok()
+            .and_then(|path| {
+                GapSite::site(
+                    path,
+                    None,
+                    "Formal parameter annotation could not be resolved",
+                )
+            }),
+    );
+    // The undecided actual is anchored at this call site.
+    let _proof = GapCapture::local_diagnostic_proof(
+        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+        WorkspaceRelativePath::try_from_path(report.file.rel_path()).ok(),
+    );
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-        origin_paths: DiagnosticOriginPaths::Global,
+        origin_paths: DiagnosticOriginPaths::single_file(&report.file),
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
+        undecided_call_sites: Default::default(),
         uses_omissions: Vec::new(),
         incompleteness: Incompleteness::Content,
         related: Vec::new(),
@@ -590,7 +1418,7 @@ fn formal_annotation_undecided_diagnostic(
         impact: CodeQueryDiagnosticImpact::Incomplete,
         branch: Vec::new(),
         language: crate::analyzer::common::language_for_file(&report.file).config_label(),
-        message: format!(
+        message: brokk_bifrost_core::bounded_prose!(
             "call_argument :formal-annotation-type {annotation_type:?} is undecided at a call in {path}: formal {} of {}: {reason}",
             value
                 .row()
@@ -602,7 +1430,7 @@ fn formal_annotation_undecided_diagnostic(
             ),
         ),
         exhausted_roots: Vec::new(),
-        withheld_rows_path: Some(path),
+        withheld_rows_path: attributed_rows_path(&report.file),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
@@ -617,12 +1445,24 @@ fn formal_annotation_undecided_diagnostic(
 fn formal_name_unrecorded_diagnostic(value: &CallBindingValue, name: &str) -> CodeQueryDiagnostic {
     let report = &value.site.report;
     let path = rel_path_string(&report.file);
+    GapCapture::record_gap_site(
+        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+        WorkspaceRelativePath::try_from_path(report.file.rel_path())
+            .ok()
+            .and_then(|path| GapSite::site(path, None, "Formal parameter name was not recorded")),
+    );
+    // The unknown formal name can withhold only this call-site row.
+    let _proof = GapCapture::local_diagnostic_proof(
+        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+        WorkspaceRelativePath::try_from_path(report.file.rel_path()).ok(),
+    );
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-        origin_paths: DiagnosticOriginPaths::Global,
+        origin_paths: DiagnosticOriginPaths::single_file(&report.file),
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
+        undecided_call_sites: Default::default(),
         uses_omissions: Vec::new(),
         incompleteness: Incompleteness::Content,
         related: Vec::new(),
@@ -631,7 +1471,7 @@ fn formal_name_unrecorded_diagnostic(value: &CallBindingValue, name: &str) -> Co
         impact: CodeQueryDiagnosticImpact::Incomplete,
         branch: Vec::new(),
         language: crate::analyzer::common::language_for_file(&report.file).config_label(),
-        message: format!(
+        message: brokk_bifrost_core::bounded_prose!(
             "call_argument :formal-name {name:?} is undecided at a call in {path}: formal {} of {} has no recorded parameter name (its declaring artifact publishes none); select it by :formal-index",
             value
                 .row()
@@ -645,12 +1485,363 @@ fn formal_name_unrecorded_diagnostic(value: &CallBindingValue, name: &str) -> Co
                 .unwrap_or("the resolved callee"),
         ),
         exhausted_roots: Vec::new(),
-        withheld_rows_path: Some(path),
+        withheld_rows_path: attributed_rows_path(&report.file),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
         cause_codes: Vec::new(),
     })
+}
+
+// Follow the repository's ordered-map accounting: one entry and one link,
+// plus owned paths and argument identities. Include per-file diagnostic copies.
+fn undecided_site_bytes(site: &UndecidedCallSite, step: &QueryStep, new_file: bool) -> usize {
+    let path = site.file.rel_path().as_os_str().len();
+    let native_file = path.saturating_add(site.file.root().as_os_str().len());
+    let link = std::mem::size_of::<usize>();
+    let file_slot = std::mem::size_of::<(ProjectFile, UndecidedWitnessBuilder)>() + link;
+    UndecidedCallSites::site_bytes(site).saturating_add(if new_file {
+        let diagnostic = call_binding_selector_undecided_diagnostic_value(&site.file, step);
+        file_slot
+            .saturating_add(native_file)
+            .saturating_add(UndecidedCallSites::allocation_overhead())
+            .saturating_add(retained_diagnostic_bytes(&diagnostic))
+    } else {
+        0
+    })
+}
+
+// Include the owned path copies and spare capacity absent from diagnostic_bytes.
+fn retained_diagnostic_bytes(diagnostic: &CodeQueryDiagnostic) -> usize {
+    let link = std::mem::size_of::<usize>();
+    let origin_bytes = match &diagnostic.origin_paths {
+        DiagnosticOriginPaths::Files(paths) => paths
+            .iter()
+            .map(|path| std::mem::size_of::<String>() + link + path.capacity())
+            .sum::<usize>(),
+        _ => 0,
+    };
+    memory_accounting::diagnostic_bytes(diagnostic)
+        .saturating_add(
+            diagnostic
+                .message
+                .capacity()
+                .saturating_sub(diagnostic.message.len()),
+        )
+        .saturating_add(origin_bytes)
+        .saturating_add(
+            diagnostic
+                .withheld_rows_path
+                .as_ref()
+                .map_or(0, String::capacity),
+        )
+}
+
+fn retain_charged_read_diagnostic(
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    mut diagnostic: CodeQueryDiagnostic,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+) -> Result<(), MemoryBudgetExceeded> {
+    let mut reservation = MemoryReservation::new(memory_budget.clone());
+    let bytes = retained_diagnostic_bytes(&diagnostic)
+        .saturating_add(UndecidedCallSites::allocation_overhead());
+    reserve_query_bytes(seed_cache, &mut reservation, bytes)?;
+    // The diagnostic's shared evidence carrier keeps the charge alive through
+    // diagnostic cloning and aggregation, even though this read has no sites.
+    diagnostic.undecided_call_sites = UndecidedCallSites::freeze_charged(
+        BTreeMap::new(),
+        false,
+        reservation,
+        memory_budget.clone(),
+    );
+    diagnostics.push(diagnostic);
+    Ok(())
+}
+
+struct UndecidedWitnessBuilder {
+    sites: BTreeMap<UndecidedCallSite, MemoryReservation>,
+    lost_sites: bool,
+    reservation: MemoryReservation,
+}
+
+#[cfg(test)]
+thread_local! {
+    // Exercise witness-only refusal without also starving the later row lane.
+    pub(super) static REFUSE_NEXT_WITNESS_CHARGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn retain_undecided_site(
+    by_file: &mut BTreeMap<ProjectFile, UndecidedWitnessBuilder>,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+    lost: &mut Option<MemoryBudgetExceeded>,
+    site: UndecidedCallSite,
+    step: &QueryStep,
+) {
+    let existing = by_file.get(&site.file);
+    if existing.is_some_and(|sites| sites.sites.contains_key(&site)) {
+        return;
+    }
+    let mut replaced_bytes = 0;
+    if let Some(sites) = existing
+        && sites.sites.len() == UndecidedCallSites::CAPACITY
+    {
+        let (last, grant) = sites
+            .sites
+            .last_key_value()
+            .expect("a full site set is nonempty");
+        if &site >= last {
+            by_file.get_mut(&site.file).expect("file exists").lost_sites = true;
+            return;
+        }
+        replaced_bytes = grant.bytes();
+    }
+    let bytes = undecided_site_bytes(&site, step, existing.is_none());
+    let mut new_reservation = MemoryReservation::new(memory_budget.clone());
+    let reservation = &mut new_reservation;
+    #[cfg(test)]
+    let refuse = REFUSE_NEXT_WITNESS_CHARGE.with(|flag| flag.replace(false));
+    #[cfg(test)]
+    let admission = if refuse {
+        ExecutionMemoryBudget::new(0, None)
+            .try_reserve(bytes.saturating_sub(replaced_bytes))
+            .map(drop)
+    } else {
+        reserve_query_bytes(
+            seed_cache,
+            reservation,
+            bytes.saturating_sub(replaced_bytes),
+        )
+    };
+    #[cfg(not(test))]
+    let admission = reserve_query_bytes(
+        seed_cache,
+        reservation,
+        bytes.saturating_sub(replaced_bytes),
+    );
+    if let Err(exceeded) = admission {
+        if let Some(sites) = by_file.get_mut(&site.file) {
+            sites.lost_sites = true;
+        }
+        if lost.is_none() {
+            *lost = Some(exceeded);
+        }
+        return;
+    }
+    let mut site_reservation = MemoryReservation::new(memory_budget.clone());
+    if let Some(builder) = by_file.get_mut(&site.file) {
+        if replaced_bytes > 0 {
+            builder.lost_sites = true;
+            let (_, mut old_grant) = builder.sites.pop_last().expect("replacement exists");
+            old_grant.transfer_to(replaced_bytes.min(bytes), &mut site_reservation);
+        }
+        new_reservation.take_into(&mut site_reservation);
+        builder.sites.insert(site, site_reservation);
+    } else {
+        let site_bytes = UndecidedCallSites::site_bytes(&site);
+        new_reservation.transfer_to(site_bytes, &mut site_reservation);
+        let mut sites = BTreeMap::new();
+        sites.insert(site.clone(), site_reservation);
+        by_file.insert(
+            site.file.clone(),
+            UndecidedWitnessBuilder {
+                sites,
+                lost_sites: false,
+                reservation: new_reservation,
+            },
+        );
+    }
+}
+
+// Written actuals come from the facts arena. An admitted candidate macro
+// instead supplies runtime actuals from the selected semantic realization;
+// those rows deliberately have no written position.
+fn terminal_actual_is_known(
+    coverage: brokk_bifrost_core::analyzer::structural::callable::CallShapeCoverage,
+    argument: &crate::analyzer::usages::call_shape::ArgumentRow,
+) -> bool {
+    argument.position.is_some()
+        || coverage
+            == brokk_bifrost_core::analyzer::structural::callable::CallShapeCoverage::AdmittedCandidateMacro
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_terminal_actuals(
+    by_file: &mut BTreeMap<ProjectFile, UndecidedWitnessBuilder>,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+    lost: &mut Option<MemoryBudgetExceeded>,
+    file: &ProjectFile,
+    source_identity: Option<crate::analyzer::semantic::ContentIdentity>,
+    call_range: (usize, usize),
+    coverage: brokk_bifrost_core::analyzer::structural::callable::CallShapeCoverage,
+    arguments: &[crate::analyzer::usages::call_shape::ArgumentRow],
+    step: &QueryStep,
+    location: impl Fn((usize, usize)) -> Option<GapSiteLocation>,
+    display_pool: &mut GapDisplayPool,
+) -> bool {
+    let mut found = false;
+    let mut all_known = true;
+    for actual in arguments {
+        if !terminal_actual_is_known(coverage, actual) {
+            all_known = false;
+            continue;
+        }
+        found = true;
+        let site = UndecidedCallSite {
+            source_identity,
+            file: file.clone(),
+            call_range,
+            actual_range: Some((actual.range.start_byte, actual.range.end_byte)),
+            actual_id: Some(actual.id.clone()),
+        };
+        retain_undecided_site(by_file, memory_budget, seed_cache, lost, site.clone(), step);
+        if by_file
+            .get(file)
+            .is_some_and(|builder| builder.sites.contains_key(&site))
+        {
+            display_pool.record(
+                memory_budget,
+                site,
+                location((actual.range.start_byte, actual.range.end_byte)),
+            );
+        }
+    }
+    found && all_known && coverage.is_exact()
+}
+
+fn call_binding_gap_location(
+    value: &CallBindingValue,
+    span: (usize, usize),
+) -> Option<GapSiteLocation> {
+    let callable = value
+        .site
+        .report
+        .enclosing_callable
+        .as_deref()
+        .map(str::to_owned);
+    let lines = value.site.shape.facts.as_deref().and_then(|facts| {
+        u32::try_from(facts.line_of_byte(span.0))
+            .ok()
+            .zip(u32::try_from(facts.line_of_byte(span.0.max(span.1.saturating_sub(1)))).ok())
+    });
+    GapSiteLocation::new(callable, lines)
+}
+
+fn record_undecided_call(
+    by_file: &mut BTreeMap<ProjectFile, UndecidedWitnessBuilder>,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+    lost: &mut Option<MemoryBudgetExceeded>,
+    value: &CallBindingValue,
+    step: &QueryStep,
+    display_pool: &mut GapDisplayPool,
+) {
+    let row = value.row();
+    let call = value.site.report.range;
+    let call_range = (call.start_byte, call.end_byte);
+    if matches!(step, QueryStep::CallArgument(_)) && row.terminal {
+        // A terminal has no actual/formal pair; the retained shape may still
+        // prove actuals whose formal selection is undecided.
+        let shape = &value.site.shape.report;
+        if record_terminal_actuals(
+            by_file,
+            memory_budget,
+            seed_cache,
+            lost,
+            value.file(),
+            value
+                .site
+                .shape
+                .facts
+                .as_ref()
+                .map(|facts| facts.source_identity()),
+            call_range,
+            shape.outcome.coverage,
+            &shape.arguments,
+            step,
+            |span| call_binding_gap_location(value, span),
+            display_pool,
+        ) {
+            return;
+        }
+        // Partial or empty shapes still require a call-level unknown.
+    }
+    let actual = !matches!(step, QueryStep::ResolvedCall(_));
+    let site = UndecidedCallSite {
+        source_identity: value
+            .site
+            .shape
+            .facts
+            .as_ref()
+            .map(|facts| facts.source_identity()),
+        file: value.file().clone(),
+        call_range,
+        actual_range: actual
+            .then_some(row.argument_id.as_ref())
+            .flatten()
+            .map(|_| (row.range.start_byte, row.range.end_byte)),
+        actual_id: if actual {
+            row.argument_id.clone()
+        } else {
+            None
+        },
+    };
+    let location = call_binding_gap_location(value, site.actual_range.unwrap_or(site.call_range));
+    retain_undecided_site(by_file, memory_budget, seed_cache, lost, site.clone(), step);
+    if by_file
+        .get(value.file())
+        .is_some_and(|builder| builder.sites.contains_key(&site))
+    {
+        display_pool.record(memory_budget, site, location);
+    }
+}
+
+#[cfg(test)]
+fn call_binding_selector_undecided_diagnostic(
+    file: &ProjectFile,
+    step: &QueryStep,
+) -> CodeQueryDiagnostic {
+    // Rejected candidates for this decision are rows of this call file.
+    let _proof = GapCapture::local_diagnostic_proof(
+        CodeQueryDiagnosticCode::CallBindingSelectorRejected,
+        WorkspaceRelativePath::try_from_path(file.rel_path()).ok(),
+    );
+    CodeQueryDiagnostic::new(call_binding_selector_undecided_diagnostic_value(file, step))
+}
+
+// Sizing a potential witness must not report a gap before it is admitted.
+fn call_binding_selector_undecided_diagnostic_value(
+    file: &ProjectFile,
+    step: &QueryStep,
+) -> CodeQueryDiagnostic {
+    CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::single_file(file),
+        ambiguity_sites: Vec::new(),
+        has_non_utf8_refusal: false,
+        refusal_sites: Default::default(),
+        call_relation_facts: None,
+        undecided_call_sites: Default::default(),
+        uses_omissions: Vec::new(),
+        incompleteness: Incompleteness::Content,
+        related: Vec::new(),
+        source: None,
+        code: CodeQueryDiagnosticCode::CallBindingSelectorRejected,
+        impact: CodeQueryDiagnosticImpact::Incomplete,
+        branch: Vec::new(),
+        language: "workspace",
+        message: brokk_bifrost_core::bounded_prose!(
+            "{} has witnessed call-binding candidates whose selection is undecided",
+            step.label()
+        ),
+        exhausted_roots: Vec::new(),
+        withheld_rows_path: attributed_rows_path(file),
+        step_index: None,
+        step_op: None,
+        no_rows_reason: None,
+        cause_codes: Vec::new(),
+    }
 }
 
 fn row_literal_matches(actual: CodeQueryRowScalarRef<'_>, literal: &QueryRowLiteral) -> bool {
@@ -680,6 +1871,18 @@ fn row_literal_matches(actual: CodeQueryRowScalarRef<'_>, literal: &QueryRowLite
         (CodeQueryRowScalarRef::Boolean(actual), QueryRowLiteral::Boolean(expected)) => {
             actual == *expected
         }
+        (
+            CodeQueryRowScalarRef::SiteValue(results::SiteConstantRef::Str(actual)),
+            QueryRowLiteral::String(expected),
+        ) => actual == expected,
+        (
+            CodeQueryRowScalarRef::SiteValue(results::SiteConstantRef::Bool(actual)),
+            QueryRowLiteral::Boolean(expected),
+        ) => actual == *expected,
+        (
+            CodeQueryRowScalarRef::SiteValue(results::SiteConstantRef::Null),
+            QueryRowLiteral::SiteNull,
+        ) => true,
         _ => false,
     }
 }
@@ -693,6 +1896,7 @@ fn row_regex_matches(actual: CodeQueryRowScalarRef<'_>, pattern: &str) -> bool {
         | CodeQueryRowScalarRef::IntegerList(_)
         | CodeQueryRowScalarRef::Integer(_)
         | CodeQueryRowScalarRef::Boolean(_)
+        | CodeQueryRowScalarRef::SiteValue(_)
         | CodeQueryRowScalarRef::ConstrainedEnum(_) => {
             unreachable!("regex row predicates are validated over string fields")
         }
@@ -709,8 +1913,26 @@ fn row_field_source<'a>(row: &'a PipelineRow, visible: &'a str) -> &'a str {
         .map_or(visible, |column| column.source.as_str())
 }
 
-pub(super) fn is_occurrence_target_field(field: &str) -> bool {
-    matches!(field, "target_id" | "target_kind" | "target_count")
+pub(super) use brokk_bifrost_rql_api::structural::search::is_occurrence_target_field;
+
+pub(super) fn occurrence_target_execution_cause(
+    row: &OccurrenceRow,
+) -> Option<DerivationExecutionCause> {
+    row.resolution_incompleteness
+        .as_ref()
+        .and_then(|gap| gap.execution_cause())
+        .or(match row.target {
+            OccurrenceTarget::Unresolved(DefinitionLookupStatus::Cancelled) => {
+                Some(DerivationExecutionCause::Cancelled)
+            }
+            OccurrenceTarget::Unresolved(DefinitionLookupStatus::ExceededBudget(_)) => {
+                Some(DerivationExecutionCause::Budget)
+            }
+            OccurrenceTarget::Unresolved(DefinitionLookupStatus::Unavailable) => {
+                Some(DerivationExecutionCause::Provider)
+            }
+            _ => None,
+        })
 }
 
 fn predicate_reads_occurrence_target(row: &PipelineRow, predicate: &QueryRowPredicate) -> bool {
@@ -722,12 +1944,86 @@ fn predicate_reads_occurrence_target(row: &PipelineRow, predicate: &QueryRowPred
         )
 }
 
+fn predicate_reads_recursion_bound(row: &PipelineRow, predicate: &QueryRowPredicate) -> bool {
+    let reads = |field: &str| {
+        super::join::key_leaf(row, field).is_some_and(|(leaf, source)| {
+            source == "self_recursion_bound" && matches!(leaf.value, PipelineValue::CallSite(_))
+        })
+    };
+    reads(&predicate.field)
+        || matches!(&predicate.operand, QueryRowPredicateOperand::Field(field) if reads(field))
+}
+
+fn predicate_reads_deferred_occurrence_target(
+    row: &PipelineRow,
+    predicate: &QueryRowPredicate,
+) -> bool {
+    let reads = |field: &str| {
+        super::join::key_leaf(row, field).is_some_and(|(leaf, source)| {
+            matches!(leaf.value, PipelineValue::Occurrence(_)) && is_occurrence_target_field(source)
+        })
+    };
+    predicate_reads_occurrence_target(row, predicate)
+        || reads(&predicate.field)
+        || matches!(&predicate.operand, QueryRowPredicateOperand::Field(field) if reads(field))
+}
+
+fn predicate_reads_site_value(row: &PipelineRow, predicate: &QueryRowPredicate) -> bool {
+    let reads = |field: &str| {
+        super::join::key_leaf(row, field).is_some_and(|(_, source)| source == "site.value")
+    };
+    reads(&predicate.field)
+        || matches!(&predicate.operand, QueryRowPredicateOperand::Field(field) if reads(field))
+}
+
+/// A false native conjunct rejects the row without preparing lazy fields.
+/// Deferred, unknown, and failed reads remain for the full evaluator.
+pub(super) fn native_conjunct_rejects_recursion_row(
+    analyzer: &dyn IAnalyzer,
+    row: &PipelineRow,
+    predicates: &[QueryRowPredicate],
+) -> bool {
+    predicates.iter().any(|predicate| {
+        !predicate_reads_recursion_bound(row, predicate)
+            && !predicate_reads_deferred_occurrence_target(row, predicate)
+            && !predicate_reads_site_value(row, predicate)
+            && matches!(
+                row_predicates_match(analyzer, row, std::slice::from_ref(predicate)),
+                Ok(RowPredicateMatch::NoMatch)
+            )
+    })
+}
+
+fn predicate_decides_undecided_target_kind(
+    row: &PipelineRow,
+    predicate: &QueryRowPredicate,
+) -> bool {
+    if row_field_source(row, &predicate.field) != "target_kind" {
+        return false;
+    }
+    match (predicate.op, &predicate.operand) {
+        (QueryRowPredicateOp::Eq | QueryRowPredicateOp::Ne, QueryRowPredicateOperand::Literal(QueryRowLiteral::ConstrainedEnum(value))) => {
+            matches!(value.as_str(), "none" | "unresolved")
+        }
+        (QueryRowPredicateOp::In, QueryRowPredicateOperand::Set(values)) => {
+            values.iter().any(|value| matches!(value, QueryRowLiteral::ConstrainedEnum(label) if label == "unresolved"))
+                || values.iter().all(|value| matches!(value, QueryRowLiteral::ConstrainedEnum(label) if label == "none"))
+        }
+        _ => false,
+    }
+}
+
 /// Resolve occurrence rows selected by one target-consuming pipeline step.
 /// Rows are grouped by file in first-seen order, and each file's surviving
 /// references go through one shared definition batch.
 fn resolve_pipeline_occurrence_targets(
     analyzer: &dyn IAnalyzer,
-    occurrence_cache: &mut OccurrenceTraversalCache,
+    (occurrence_cache, environment_cache): (
+        &mut OccurrenceTraversalCache,
+        &mut EnvironmentTraversalCache,
+    ),
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    reuse: &mut ReuseVerdict,
     rows: &mut [PipelineRow],
     selected: &[usize],
     cancellation: Option<&CancellationToken>,
@@ -752,6 +2048,36 @@ fn resolve_pipeline_occurrence_targets(
     }
 
     for (file, indexes) in groups {
+        if !indexes.iter().any(|&index| matches!(&rows[index].value, PipelineValue::Occurrence(value) if value.row.class == OccurrenceClass::Reference && matches!(value.row.target, OccurrenceTarget::NotDerived))) { continue; }
+        let language = crate::analyzer::common::language_for_file(&file);
+        let status = environment_cache.ensure_language_resolution(analyzer, language, cancellation);
+        match status {
+            super::environment::ResolutionEnsureStatus::Ready => {}
+            super::environment::ResolutionEnsureStatus::Cancelled => return false,
+            _ => {
+                environment_cache.report_resolution_unavailable(
+                    diagnostics,
+                    language,
+                    status,
+                    cancellation,
+                );
+                reuse.join_in(EXECUTION_DEPENDENT);
+                for index in indexes {
+                    let PipelineValue::Occurrence(value) = &mut rows[index].value else {
+                        unreachable!()
+                    };
+                    let row = Arc::make_mut(&mut value.row);
+                    if row.class == OccurrenceClass::Reference
+                        && matches!(row.target, OccurrenceTarget::NotDerived)
+                    {
+                        row.target =
+                            OccurrenceTarget::Unresolved(DefinitionLookupStatus::Unavailable);
+                    }
+                }
+                continue;
+            }
+        }
+
         let mut occurrence_rows = indexes
             .iter()
             .map(|&index| {
@@ -785,6 +2111,9 @@ pub(super) struct RowPredicateReason {
     field: String,
     sentinel: String,
     detail: String,
+    incompleteness: Incompleteness,
+    execution_cause: Option<DerivationExecutionCause>,
+    ambiguity: bool,
 }
 
 #[derive(Debug)]
@@ -870,26 +2199,276 @@ pub(super) fn binding_filter_invariant_decision(
     decision
 }
 
+/// Site values are prepared through the same admitted file window as joins
+/// and unit projection. Owned constants are charged until filter decisions
+/// have been prepared in input order.
+struct PredicateSiteAccess<'a> {
+    cache: &'a mut scalar_projection::SiteValueCache,
+    seed_cache: &'a mut SeedMemo,
+    cancellation: Option<&'a CancellationToken>,
+    acquisition: Option<scalar_projection::SiteAcquisition<'a>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static E1A_WINDOW_CLEANUP: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    static E1A_PRESSURE_STAGE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static SITE_FILTER_PATH_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SITE_FILTER_COLUMNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CALL_BINDINGS_SORT_HEADROOM: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_e1a_pressure_stage(stage: Option<&'static str>) {
+    E1A_PRESSURE_STAGE.with(|cell| cell.set(stage));
+}
+
+#[cfg(test)]
+pub(super) fn take_e1a_window_cleanup() -> (bool, bool) {
+    E1A_WINDOW_CLEANUP.with(|cell| cell.replace((false, false)))
+}
+
+#[cfg(test)]
+pub(super) fn e1a_pressure(
+    stage: &'static str,
+    budget: &Arc<ExecutionMemoryBudget>,
+) -> Option<MemoryReservation> {
+    E1A_PRESSURE_STAGE.with(|cell| {
+        (cell.get() == Some(stage)).then(|| {
+            let mut reservation = MemoryReservation::new(Arc::clone(budget));
+            let remaining = budget
+                .local_capacity_bytes()
+                .saturating_sub(budget.local_live_bytes());
+            reservation.reserve(remaining).expect("test pressure fits");
+            reservation
+        })
+    })
+}
+
+/// Leave only `headroom` request bytes free when the call-binding sort
+/// reserves its scratch, by holding the rest for the duration of that
+/// reservation. The refusal then goes through the production path.
+#[cfg(test)]
+pub(super) fn set_call_bindings_sort_headroom(headroom: Option<usize>) {
+    CALL_BINDINGS_SORT_HEADROOM.with(|cell| cell.set(headroom));
+}
+
+#[cfg(test)]
+pub(super) fn take_site_filter_path_checks() -> usize {
+    SITE_FILTER_PATH_CHECKS.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
+pub(super) fn take_site_filter_columns() -> usize {
+    SITE_FILTER_COLUMNS.with(|count| count.replace(0))
+}
+
+fn predicate_site_leaf<'a>(row: &'a PipelineRow, field: &'a str) -> Option<&'a PipelineRow> {
+    #[cfg(test)]
+    SITE_FILTER_PATH_CHECKS.with(|count| count.set(count.get() + 1));
+    let (leaf, source) = super::join::key_leaf(row, field)?;
+    (source == "site.value"
+        && matches!(
+            leaf.value,
+            PipelineValue::ExpressionSite(_)
+                | PipelineValue::CallArgument(_)
+                | PipelineValue::CallBinding(_)
+        ))
+    .then_some(leaf)
+}
+
+fn predicate_site_value(
+    analyzer: &dyn IAnalyzer,
+    row: &PipelineRow,
+    field: &str,
+    access: &mut PredicateSiteAccess<'_>,
+    reservation: &mut MemoryReservation,
+) -> Result<Option<PredicateSiteValue>, scalar_projection::SiteReadError> {
+    let Some(leaf) = predicate_site_leaf(row, field) else {
+        return Ok(None);
+    };
+    let value = access.cache.field_with_acquisition(
+        analyzer,
+        leaf,
+        access.seed_cache,
+        access.cancellation,
+        access.acquisition.as_mut(),
+        None,
+    )?;
+    let value = match value {
+        Ok(None) => Ok(None),
+        Ok(Some(CodeQueryRowScalarRef::SiteValue(value))) => {
+            let bytes = match value {
+                results::SiteConstantRef::Str(value) => value.len(),
+                results::SiteConstantRef::Int { magnitude, .. } => magnitude.len(),
+                results::SiteConstantRef::Bool(_) | results::SiteConstantRef::Null => 0,
+            };
+            reserve_query_bytes(access.seed_cache, reservation, bytes)?;
+            Ok(Some(value.to_owned()))
+        }
+        Ok(Some(_)) => unreachable!("site.value is a typed constant"),
+        Err(reason) => {
+            let bytes =
+                memory_accounting::row_field_unknown_reason_bytes(&reason) + "site.value".len();
+            reserve_query_bytes(access.seed_cache, reservation, bytes)?;
+            let domain = scalar_projection::PipelineScalarRow::new(analyzer, leaf).domain();
+            Err(CodeQueryRowFieldError::unknown(
+                domain,
+                "site.value",
+                reason,
+            ))
+        }
+    };
+    Ok(Some(value))
+}
+
+type PredicateSiteValue = Result<Option<results::SiteConstant>, CodeQueryRowFieldError>;
+
+struct PreparedPredicateSites<'a> {
+    fields: &'a [&'a str],
+    values: &'a [Option<PredicateSiteValue>],
+}
+
+#[cfg(test)]
+pub(super) fn predicate_with_site_budget_for_test(
+    analyzer: &dyn IAnalyzer,
+    row: &PipelineRow,
+    budget: Arc<ExecutionMemoryBudget>,
+) -> Result<Result<RowPredicateMatch, String>, scalar_projection::SiteReadError> {
+    let mut cache = scalar_projection::SiteValueCache::new(budget.clone());
+    let mut reservation = MemoryReservation::new(budget);
+    let mut seed_cache = SeedMemo::default();
+    let mut query_budget = CodeQueryExecutionBudget::default();
+    let mut diagnostics = Vec::new();
+    let mut profile = None;
+    let mut access = PredicateSiteAccess {
+        cache: &mut cache,
+        seed_cache: &mut seed_cache,
+        cancellation: None,
+        acquisition: Some(scalar_projection::SiteAcquisition {
+            budget: &mut query_budget,
+            scan_ledger: None,
+            limits: CodeQueryExecutionLimits::default(),
+            diagnostics: &mut diagnostics,
+            cache_profile: &mut profile,
+        }),
+    };
+    let value = predicate_site_value(analyzer, row, "site.value", &mut access, &mut reservation)?;
+    let values = [value];
+    let prepared = PreparedPredicateSites {
+        fields: &["site.value"],
+        values: &values,
+    };
+    Ok(row_predicates_match_with_sites(
+        analyzer,
+        row,
+        &[QueryRowPredicate {
+            field: "site.value".into(),
+            op: QueryRowPredicateOp::IsNotNull,
+            operand: QueryRowPredicateOperand::None,
+        }],
+        Some(&prepared),
+        None,
+    ))
+}
+
 pub(super) fn row_predicates_match(
     analyzer: &dyn IAnalyzer,
     row: &PipelineRow,
     predicates: &[QueryRowPredicate],
 ) -> Result<RowPredicateMatch, String> {
-    let public = scalar_projection::PipelineScalarRow::new(analyzer, row);
+    row_predicates_match_with_sites(analyzer, row, predicates, None, None)
+}
+
+fn row_predicates_match_with_sites(
+    analyzer: &dyn IAnalyzer,
+    row: &PipelineRow,
+    predicates: &[QueryRowPredicate],
+    sites: Option<&PreparedPredicateSites<'_>>,
+    sources: Option<&std::cell::RefCell<scalar_projection::ScalarSourceCache>>,
+) -> Result<RowPredicateMatch, String> {
+    let public = match sources {
+        Some(sources) => scalar_projection::PipelineScalarRow::with_sources(analyzer, row, sources),
+        None => scalar_projection::PipelineScalarRow::new(analyzer, row),
+    };
     let mut reasons = Vec::new();
+    let mut field_error = None;
     for (ordinal, predicate) in predicates.iter().enumerate() {
-        let left = public
-            .field(row_field_source(row, &predicate.field))
-            .map_err(|error| error.to_string())?;
+        if let PipelineValue::Occurrence(value) = &row.value
+            && value.row.target.is_undecided()
+            && predicate_reads_occurrence_target(row, predicate)
+            // The reported unresolved kind and the non-reference none kind
+            // decide these comparisons without certifying a target.
+            && !predicate_decides_undecided_target_kind(row, predicate)
+        {
+            reasons.push(RowPredicateReason {
+                ordinal,
+                field: predicate.field.clone(),
+                sentinel: occurrences::target_status_label(&value.row.target).to_owned(),
+                detail: if matches!(
+                    value.row.target,
+                    OccurrenceTarget::Unresolved(DefinitionLookupStatus::Ambiguous)
+                ) {
+                    "occurrence target is ambiguous"
+                } else {
+                    "occurrence target resolution is incomplete"
+                }
+                .to_owned(),
+                incompleteness: occurrence_target_execution_cause(&value.row)
+                    .map_or(Incompleteness::Content, Incompleteness::Operational),
+                execution_cause: occurrence_target_execution_cause(&value.row),
+                ambiguity: matches!(
+                    value.row.target,
+                    OccurrenceTarget::Unresolved(DefinitionLookupStatus::Ambiguous)
+                ),
+            });
+            continue;
+        }
+        let read_site = |field: &str| -> Result<Option<Option<&results::SiteConstant>>, String> {
+            let Some(sites) = sites else { return Ok(None) };
+            let Some(index) = sites.fields.iter().position(|name| *name == field) else {
+                return Ok(None);
+            };
+            match &sites.values[index] {
+                Some(Ok(value)) => Ok(Some(value.as_ref())),
+                Some(Err(error)) => Err(error.to_string()),
+                None => Ok(None),
+            }
+        };
+        let operands = || -> Result<_, String> {
+            let read = |field: &str| -> Result<Option<CodeQueryRowScalarRef<'_>>, String> {
+                match read_site(field)? {
+                    Some(value) => {
+                        Ok(value.map(|value| CodeQueryRowScalarRef::SiteValue(value.borrowed())))
+                    }
+                    None => public
+                        .field(row_field_source(row, field))
+                        .map_err(|error| error.to_string()),
+                }
+            };
+            let left = read(&predicate.field)?;
+            let right = match &predicate.operand {
+                QueryRowPredicateOperand::Field(field) => read(field)?,
+                _ => None,
+            };
+            Ok((left, right))
+        };
+        let (left, right) = match operands() {
+            Ok(operands) => operands,
+            Err(error) => {
+                // A later false conjunct still decides the whole predicate.
+                field_error.get_or_insert(error);
+                continue;
+            }
+        };
         // Resolve both operands through the projection before consulting metadata.
         let mut uncertain = Vec::new();
         let mut inspect = |visible: &str, actual: Option<CodeQueryRowScalarRef<'_>>| {
             let canonical = row_field_source(row, visible);
             if let Some(CodeQueryRowScalarRef::ConstrainedEnum(label)) = actual {
                 let domain = public
-                    .fields()
-                    .iter()
-                    .find(|field| field.name == canonical)
+                    .field_metadata(canonical)
                     .and_then(|field| field.value_domain)
                     .expect("enum fields declare a domain");
                 if domain.is_undecided(label) {
@@ -915,9 +2494,6 @@ pub(super) fn row_predicates_match(
             }),
             QueryRowPredicateOperand::Field(field) => {
                 let right_source = row_field_source(row, field);
-                let right = public
-                    .field(right_source)
-                    .map_err(|error| error.to_string())?;
                 inspect(field, right);
                 if left.is_none() || right.is_none() {
                     // A certified absence cannot satisfy a field comparison.
@@ -933,6 +2509,14 @@ pub(super) fn row_predicates_match(
         };
         if !uncertain.is_empty() && !explicit {
             for (field, visible, label, domain) in uncertain {
+                let incompleteness = super::join::key_leaf(row, &visible)
+                    .and_then(|(leaf, source)| match (&leaf.value, source) {
+                        (PipelineValue::CallSite(site), "self_recursion_bound") => {
+                            site.10.map(|(_, cause)| cause)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(Incompleteness::Content);
                 reasons.push(RowPredicateReason {
                     ordinal,
                     field,
@@ -940,6 +2524,9 @@ pub(super) fn row_predicates_match(
                     detail: format!(
                         "alias={visible:?}, domain={domain:?}, predicate={predicate:?}"
                     ),
+                    incompleteness,
+                    execution_cause: None,
+                    ambiguity: false,
                 });
             }
             continue;
@@ -983,45 +2570,41 @@ pub(super) fn row_predicates_match(
                 }
                 _ => unreachable!("predicate operand shape is validated before execution"),
             }),
-            (op, QueryRowPredicateOperand::Field(field)) => {
-                let right = public
-                    .field(row_field_source(row, field))
-                    .map_err(|error| error.to_string())?;
-                match (left, right) {
-                    (Some(left), Some(right)) => match op {
-                        QueryRowPredicateOp::Eq => left == right,
-                        QueryRowPredicateOp::Ne => left != right,
-                        QueryRowPredicateOp::Lt
-                        | QueryRowPredicateOp::Le
-                        | QueryRowPredicateOp::Gt
-                        | QueryRowPredicateOp::Ge => {
-                            let (
-                                CodeQueryRowScalarRef::Integer(left),
-                                CodeQueryRowScalarRef::Integer(right),
-                            ) = (left, right)
-                            else {
-                                unreachable!(
-                                    "ordered row field comparison is validated over integers"
-                                )
-                            };
-                            match op {
-                                QueryRowPredicateOp::Lt => left < right,
-                                QueryRowPredicateOp::Le => left <= right,
-                                QueryRowPredicateOp::Gt => left > right,
-                                QueryRowPredicateOp::Ge => left >= right,
-                                _ => unreachable!("ordered operator matched above"),
-                            }
+            (op, QueryRowPredicateOperand::Field(_)) => match (left, right) {
+                (Some(left), Some(right)) => match op {
+                    QueryRowPredicateOp::Eq => left == right,
+                    QueryRowPredicateOp::Ne => left != right,
+                    QueryRowPredicateOp::Lt
+                    | QueryRowPredicateOp::Le
+                    | QueryRowPredicateOp::Gt
+                    | QueryRowPredicateOp::Ge => {
+                        let (
+                            CodeQueryRowScalarRef::Integer(left),
+                            CodeQueryRowScalarRef::Integer(right),
+                        ) = (left, right)
+                        else {
+                            unreachable!("ordered row field comparison is validated over integers")
+                        };
+                        match op {
+                            QueryRowPredicateOp::Lt => left < right,
+                            QueryRowPredicateOp::Le => left <= right,
+                            QueryRowPredicateOp::Gt => left > right,
+                            QueryRowPredicateOp::Ge => left >= right,
+                            _ => unreachable!("ordered operator matched above"),
                         }
-                        _ => unreachable!("predicate operand shape is validated before execution"),
-                    },
-                    _ => false,
-                }
-            }
+                    }
+                    _ => unreachable!("predicate operand shape is validated before execution"),
+                },
+                _ => false,
+            },
             _ => unreachable!("predicate operator and operand are validated before execution"),
         };
         if !holds {
             return Ok(RowPredicateMatch::NoMatch);
         }
+    }
+    if let Some(error) = field_error {
+        return Err(error);
     }
     Ok(if reasons.is_empty() {
         RowPredicateMatch::Match
@@ -1045,7 +2628,9 @@ fn retain_row_local_step(
     memory_budget: &Arc<ExecutionMemoryBudget>,
     seed_cache: &mut SeedMemo,
 ) -> Result<PipelineRow, MemoryBudgetExceeded> {
-    if !row.traces.is_empty() {
+    // Pairs have no native provenance reference. Their operand traces already
+    // identify the contributing rows, so preserve those through local steps.
+    if !row.traces.is_empty() && !matches!(row.value, PipelineValue::Pair(_)) {
         let value = pipeline_trace_value(&row.value)
             .expect("every typed row domain has a detailed provenance value");
         let step = retain_trace_step(memory_budget, seed_cache, step, op_bytes, value, None)?;
@@ -1080,9 +2665,13 @@ pub(super) type ReachesStepDemand<'a> = (
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_plan_step(
     step: &QueryStep,
+    site_filter: bool,
+    recursion_demand: bool,
+    python_receiver_demand: PythonReceiverDemand,
+    call_binding_filter: Option<&ResolvedCallFilter>,
     token: QueryToken<'_>,
     derived_layer_request: Option<DerivedLayerRequest>,
-    diagnostic_relation_predicates: &[QueryRowPredicate],
+    diagnostic_relevance_predicates: &[QueryRowPredicate],
     final_in_authored_suffix: bool,
     rows: Vec<PipelineRow>,
     input_truncated: bool,
@@ -1106,6 +2695,73 @@ pub(super) fn apply_plan_step(
         .is_some_and(CancellationToken::is_cancelled)
     {
         return PlanExecution::cancelled();
+    }
+    if matches!(step, QueryStep::LeftOf | QueryStep::RightOf) {
+        let mut output = Vec::new();
+        let mut indexes = HashMap::default();
+        let mut reservation = MemoryReservation::new(state.memory_budget.clone());
+        let mut index_reservation = MemoryReservation::new(state.memory_budget.clone());
+        let cap = step_output_cap.resolve(limits.max_pipeline_rows);
+        let mut stopped = input_truncated;
+        let mut configured_cap = false;
+        for row in rows {
+            if state
+                .cancellation
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                push_cancelled_diagnostic(diagnostics);
+                if !final_in_authored_suffix {
+                    output.clear();
+                }
+                let mut result = PlanExecution::new(output, true, reservation);
+                result.release_discarded_rows();
+                result.mark_cancelled();
+                return result;
+            }
+            let PipelineValue::Pair(pair) = &row.value else {
+                unreachable!("the validated side selector receives paired rows");
+            };
+            let selected = if matches!(step, QueryStep::LeftOf) {
+                &pair.left
+            } else {
+                &pair.right
+            };
+            let new_row = output.len() >= cap && !indexes.contains_key(&selected.value.key());
+            if new_row && matches!(step_output_cap, StepOutputCap::Terminal(_)) {
+                configured_cap = true;
+                push_truncation_diagnostic(diagnostics, &state.budget, cap);
+                break;
+            }
+            if new_row || state.budget.pipeline_rows >= limits.max_pipeline_rows {
+                stopped = true;
+                // dual-write: state
+                state.mark_execution_dependent();
+                push_pipeline_budget_diagnostic(diagnostics, &state.budget);
+                break;
+            }
+            let selected = selected.clone();
+            if let Err(exceeded) = merge_pipeline_row_budgeted(
+                &mut output,
+                &mut indexes,
+                selected,
+                &mut reservation,
+                &mut index_reservation,
+                &mut state.seed_cache,
+            ) {
+                stopped = true;
+                // dual-write: state
+                state.mark_execution_dependent();
+                push_memory_budget_diagnostic(diagnostics, exceeded, step.label());
+                break;
+            }
+            state.budget.pipeline_rows = state.budget.pipeline_rows.saturating_add(1);
+        }
+        input_reservation.release_all();
+        let mut result = PlanExecution::new(output, stopped, reservation);
+        if configured_cap {
+            result.mark_configured_cap();
+        }
+        return result;
     }
     if matches!(step, QueryStep::CallSitesTo(_))
         && let Some(file) = state.call_cache.incoming_file.clone()
@@ -1216,10 +2872,30 @@ pub(super) fn apply_plan_step(
                 });
         }
     }
+    let script_modules = if matches!(step, QueryStep::PythonDocumentation) {
+        let mut context = super::python_import_cycles::PythonImportCycleContext {
+            analyzer: state.analyzer,
+            access_mode: state.access_mode,
+            budget: &mut state.budget,
+            access_failure: &mut state.access_failure,
+            limits,
+            cancellation: state.cancellation,
+            reuse: &mut state.reuse,
+        };
+        python_rule_facts::classify_script_modules(
+            &mut context,
+            &mut state.environment_cache,
+            &rows,
+            diagnostics,
+        )
+    } else {
+        HashMap::default()
+    };
     let mut use_snapshot_imports = false;
     let mut use_persisted_imports = false;
     let mut snapshot_lifecycle = None;
     let mut snapshot_relation_complete = true;
+    let mut import_relation_incomplete = false;
     let mut persisted_import_content = None;
     let mut persisted_import_adjacency = None;
     let mut persisted_imports_exhausted = false;
@@ -1450,6 +3126,7 @@ pub(super) fn apply_plan_step(
         }
 
         if use_snapshot_imports {
+            import_relation_incomplete = !snapshot_relation_complete;
             let topology = state
                 .direct_import_layer
                 .as_deref()
@@ -1462,7 +3139,8 @@ pub(super) fn apply_plan_step(
                         Some(topology.known_importer_count(file))
                     }
                     PipelineValue::File(file) => topology.import_count(file),
-                    PipelineValue::StructuralMatch(_)
+                    PipelineValue::Pair(_)
+                    | PipelineValue::StructuralMatch(_)
                     | PipelineValue::Declaration(_)
                     | PipelineValue::Semantic(_)
                     | PipelineValue::ReferenceSite(_)
@@ -1525,12 +3203,16 @@ pub(super) fn apply_plan_step(
                     | PipelineValue::FlowRelation(_)
                     | PipelineValue::ControlRelation(_)
                     | PipelineValue::BranchRelation(_)
+                    | PipelineValue::Directive(_)
                     | PipelineValue::CppExpression(_)
+                    | PipelineValue::ContractCase(_)
+                    | PipelineValue::GuardedPath(_)
                     | PipelineValue::LoopRelation(_)
                     | PipelineValue::FailureHandlerState(_)
                     | PipelineValue::StatementReachability(_)
                     | PipelineValue::PendingCleanupFlow(_)
                     | PipelineValue::Guard(_)
+                    | PipelineValue::LockHeld(_)
                     | PipelineValue::SourceSet(_)
                     | PipelineValue::BuildTarget(_)
                     | PipelineValue::TopologyEdge(_)
@@ -1576,7 +3258,8 @@ pub(super) fn apply_plan_step(
                             .iter()
                             .filter_map(|row| match &row.value {
                                 PipelineValue::File(file) => Some(graph.importer_count(file)),
-                                PipelineValue::StructuralMatch(_)
+                                PipelineValue::Pair(_)
+                                | PipelineValue::StructuralMatch(_)
                                 | PipelineValue::Declaration(_)
                                 | PipelineValue::Semantic(_)
                                 | PipelineValue::ReferenceSite(_)
@@ -1639,12 +3322,16 @@ pub(super) fn apply_plan_step(
                                 | PipelineValue::FlowRelation(_)
                                 | PipelineValue::ControlRelation(_)
                                 | PipelineValue::BranchRelation(_)
+                                | PipelineValue::Directive(_)
                                 | PipelineValue::CppExpression(_)
+                                | PipelineValue::ContractCase(_)
+                                | PipelineValue::GuardedPath(_)
                                 | PipelineValue::LoopRelation(_)
                                 | PipelineValue::FailureHandlerState(_)
                                 | PipelineValue::StatementReachability(_)
                                 | PipelineValue::PendingCleanupFlow(_)
                                 | PipelineValue::Guard(_)
+                                | PipelineValue::LockHeld(_)
                                 | PipelineValue::SourceSet(_)
                                 | PipelineValue::BuildTarget(_)
                                 | PipelineValue::TopologyEdge(_)
@@ -1681,6 +3368,7 @@ pub(super) fn apply_plan_step(
                     max_edges,
                     state.cancellation,
                 );
+                import_relation_incomplete = !graph.reverse_relation_complete();
                 state.budget.import_files_resolved = state
                     .budget
                     .import_files_resolved
@@ -1702,7 +3390,8 @@ pub(super) fn apply_plan_step(
                     .iter()
                     .filter_map(|row| match &row.value {
                         PipelineValue::File(file) => Some(file.clone()),
-                        PipelineValue::StructuralMatch(_)
+                        PipelineValue::Pair(_)
+                        | PipelineValue::StructuralMatch(_)
                         | PipelineValue::Declaration(_)
                         | PipelineValue::Semantic(_)
                         | PipelineValue::ReferenceSite(_)
@@ -1765,12 +3454,16 @@ pub(super) fn apply_plan_step(
                         | PipelineValue::FlowRelation(_)
                         | PipelineValue::ControlRelation(_)
                         | PipelineValue::BranchRelation(_)
+                        | PipelineValue::Directive(_)
                         | PipelineValue::CppExpression(_)
+                        | PipelineValue::ContractCase(_)
+                        | PipelineValue::GuardedPath(_)
                         | PipelineValue::LoopRelation(_)
                         | PipelineValue::FailureHandlerState(_)
                         | PipelineValue::StatementReachability(_)
                         | PipelineValue::PendingCleanupFlow(_)
                         | PipelineValue::Guard(_)
+                        | PipelineValue::LockHeld(_)
                         | PipelineValue::SourceSet(_)
                         | PipelineValue::BuildTarget(_)
                         | PipelineValue::TopologyEdge(_)
@@ -1823,6 +3516,7 @@ pub(super) fn apply_plan_step(
                     max_edges,
                     state.cancellation,
                 );
+                import_relation_incomplete = !graph.forward_relation_complete(&frontier);
                 state.budget.import_files_resolved = state
                     .budget
                     .import_files_resolved
@@ -1906,13 +3600,18 @@ pub(super) fn apply_plan_step(
         None
     };
     state.call_cache.refusal_subject_limit = state.scope.refusal_subject_limit;
+    let mut producer_unknown = false;
     let (mut rows, output_reservation, mut exhausted, mut step_truncated) = apply_pipeline_step(
         state.analyzer,
         token,
         state.workspace,
         state.access_mode,
         step,
-        diagnostic_relation_predicates,
+        site_filter,
+        recursion_demand,
+        python_receiver_demand,
+        call_binding_filter,
+        diagnostic_relevance_predicates,
         state.call_binding_identity_request,
         rows,
         &mut input_reservation,
@@ -1922,6 +3621,7 @@ pub(super) fn apply_plan_step(
         &mut state.call_cache,
         &mut state.occurrence_cache,
         &mut state.environment_cache,
+        &script_modules,
         &mut state.materialization_cache,
         &mut state.edge_cache,
         &mut state.flow_state_cache,
@@ -1944,6 +3644,7 @@ pub(super) fn apply_plan_step(
             &mut state.semantic
         },
         &mut state.budget,
+        &mut state.seed_scan_ledger,
         input_incomplete,
         state.scope.computes_depth_bound_status(),
         &mut state.depth_bound_status,
@@ -1961,6 +3662,9 @@ pub(super) fn apply_plan_step(
         reaches_demand,
         &state.memory_budget,
         &mut state.seed_cache,
+        state
+            .collect_consumed_coverage
+            .then_some(&mut producer_unknown),
     );
     if let Some(semantic) = &mut shape_context {
         diagnostics.extend(semantic.take_diagnostics());
@@ -1986,6 +3690,7 @@ pub(super) fn apply_plan_step(
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
+                undecided_call_sites: Default::default(),
                 uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
             related: Vec::new(),
@@ -1994,7 +3699,7 @@ pub(super) fn apply_plan_step(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: "workspace",
-            message: "workspace content changed during direct import relation replay; retry the query for a coherent snapshot".to_string(),
+            message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("workspace content changed during direct import relation replay; retry the query for a coherent snapshot"),
         exhausted_roots: Vec::new(),
             withheld_rows_path: None,
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
@@ -2046,6 +3751,14 @@ pub(super) fn apply_plan_step(
         return PlanExecution::halted_pipeline();
     }
     let mut execution = PlanExecution::new(rows, truncated, output_reservation);
+    if import_relation_incomplete {
+        execution.gap_receipt = execution.gap_receipt.union(GapReceipt::Gap(
+            brokk_bifrost_rql_api::GapAttribution::Unknown,
+        ));
+    }
+    if producer_unknown {
+        execution.consumed_coverage.mark_unknown();
+    }
     execution.release_discarded_rows();
     execution
 }
@@ -2060,10 +3773,12 @@ pub(super) fn fair_branch_limits(
     remaining_branches: usize,
 ) -> CodeQueryExecutionLimits {
     CodeQueryExecutionLimits {
+        receiver_budget: parent.receiver_budget,
         // Physical scan work is operational, outside content admission sharing.
         max_call_scanned_files: parent.max_call_scanned_files,
         max_call_scanned_source_bytes: parent.max_call_scanned_source_bytes,
         max_pipeline_bytes: parent.max_pipeline_bytes,
+        max_rendered_output_bytes: None,
         max_scanned_files: fair_cap(
             budget.scanned_files,
             parent.max_scanned_files,
@@ -2124,6 +3839,27 @@ pub(super) struct SetMergeMeasurement {
     pub(super) temporary_capacity_bytes_lower_bound: u64,
 }
 
+/// Join every operand's gap receipt and evidence, keeping file attribution.
+pub(super) fn union_branch_gaps(branches: &[PlanExecution]) -> (GapReceipt, GapEvidence) {
+    branches.iter().fold(
+        (GapReceipt::NoGap, GapEvidence::default()),
+        |(receipt, evidence), branch| {
+            let evidence = if matches!(
+                branch.gap_receipt,
+                GapReceipt::Gap(
+                    brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown
+                )
+            ) && !branch.gap_evidence.qualifying_file_overflow()
+            {
+                evidence.union(GapEvidence::unknown())
+            } else {
+                evidence.union(branch.gap_evidence.clone())
+            };
+            (receipt.union(branch.gap_receipt.clone()), evidence)
+        },
+    )
+}
+
 pub(super) fn combine_set_rows(
     op: SetOperator,
     mut branches: Vec<PlanExecution>,
@@ -2131,6 +3867,26 @@ pub(super) fn combine_set_rows(
     state: &mut QueryExecutionState<'_>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> (PlanExecution, Option<SetMergeMeasurement>) {
+    let mut consumed_coverage = consumed_coverage::ConsumedCoverage::default();
+    let mut gap_sites = GapSiteContributions::default();
+    for branch in &mut branches {
+        consumed_coverage.merge(std::mem::take(&mut branch.consumed_coverage));
+        gap_sites.merge(branch.gap_sites.clone());
+    }
+    let (gap_receipt, gap_evidence) = union_branch_gaps(&branches);
+    let gap_receipt = if op == SetOperator::Union {
+        gap_receipt
+    } else {
+        gap_receipt.forget_file_attribution()
+    };
+    let operands_complete = branches
+        .iter()
+        .all(|branch| matches!(branch.gap_receipt, GapReceipt::NoGap));
+    let gap_evidence = if op == SetOperator::Union {
+        gap_evidence
+    } else {
+        gap_evidence.forget_file_attribution()
+    };
     let input_rows = if measure {
         branches.iter().map(|branch| branch.rows.len()).sum()
     } else {
@@ -2216,8 +3972,16 @@ pub(super) fn combine_set_rows(
                                     slot @ None => *slot = Some(evidence),
                                 }
                             }
-                            row.traces.extend(contribution.traces);
-                            row.provenance_truncated |= contribution.provenance_truncated;
+                            if matches!(row.value, PipelineValue::Pair(_)) {
+                                render::merge_pipeline_provenance(
+                                    &mut row,
+                                    contribution.traces,
+                                    contribution.provenance_truncated,
+                                );
+                            } else {
+                                row.traces.extend(contribution.traces);
+                                row.provenance_truncated |= contribution.provenance_truncated;
+                            }
                         }
                         row.tracked_bytes = memory_accounting::compute_pipeline_row_tracked_bytes(
                             &row.value,
@@ -2286,8 +4050,161 @@ pub(super) fn combine_set_rows(
         temporary_capacity_bytes_lower_bound: index_capacity_bytes,
     });
     let mut execution = PlanExecution::new(output, merge.is_err(), rows_reservation);
+    execution.consumed_coverage = consumed_coverage;
+    execution.gap_receipt = execution.gap_receipt.union(gap_receipt);
+    execution.gap_evidence = gap_evidence;
+    execution.gap_sites = gap_sites;
+    debug_assert!(!matches!(execution.gap_receipt, GapReceipt::NoGap) || operands_complete);
     execution.release_discarded_rows();
     (execution, measurement)
+}
+
+// An insertion can split an existing full node. Two maximally sized B-tree
+// nodes per distinct entry conservatively cover both the new sibling and a
+// new root, including all inline slots and child pointers.
+fn btree_node_charge<K, V>(_: &BTreeMap<K, V>) -> usize {
+    let slots = 11_usize.saturating_mul(std::mem::size_of::<(K, V)>());
+    let children = 12_usize.saturating_mul(std::mem::size_of::<usize>());
+    slots
+        .saturating_add(children)
+        .saturating_add(4 * std::mem::size_of::<usize>())
+        .saturating_mul(2)
+}
+
+fn btree_set_node_charge<K>(_: &BTreeSet<K>) -> usize {
+    let slots = 11_usize.saturating_mul(std::mem::size_of::<K>());
+    let children = 12_usize.saturating_mul(std::mem::size_of::<usize>());
+    slots
+        .saturating_add(children)
+        .saturating_add(4 * std::mem::size_of::<usize>())
+        .saturating_mul(2)
+}
+
+// `HashMap` uses 4, 8, then powers of two buckets with one control byte
+// per bucket and an extra control group. Keep both old and new tables admitted
+// while rehashing, then release the old table's charge.
+fn map_table_bytes<K, V>(capacity: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    let buckets = if capacity <= 3 {
+        4
+    } else if capacity <= 7 {
+        8
+    } else {
+        capacity.saturating_mul(8) / 7
+    };
+    buckets
+        .saturating_mul(std::mem::size_of::<(K, V)>().saturating_add(1))
+        .saturating_add(16)
+}
+
+// `reserve` rounds to a power-of-two bucket count and keeps one eighth of
+// larger tables empty. Compute that capacity before allocating the table.
+fn map_final_capacity(entries: usize) -> usize {
+    match entries {
+        0 => 0,
+        1..=3 => 3,
+        4..=7 => 7,
+        n => {
+            let buckets = n
+                .saturating_add(n.saturating_add(6) / 7)
+                .checked_next_power_of_two()
+                .unwrap_or(usize::MAX);
+            buckets.saturating_sub(buckets / 8)
+        }
+    }
+}
+
+fn reserve_final_map<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    seed_cache: &mut SeedMemo,
+    reservation: &mut MemoryReservation,
+    entries: usize,
+    key_bytes: usize,
+) -> Result<(), MemoryBudgetExceeded> {
+    assert!(map.is_empty() && map.capacity() == 0);
+    let capacity = map_final_capacity(entries);
+    reserve_query_bytes(
+        seed_cache,
+        reservation,
+        map_table_bytes::<K, V>(capacity).saturating_add(key_bytes),
+    )?;
+    map.reserve(entries);
+    assert!(map.capacity() <= capacity, "unexpected hash table capacity");
+    Ok(())
+}
+
+fn reserve_map_insert<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    seed_cache: &mut SeedMemo,
+    reservation: &mut MemoryReservation,
+) -> Result<(), MemoryBudgetExceeded> {
+    if map.len() < map.capacity() {
+        return Ok(());
+    }
+    let old = map_table_bytes::<K, V>(map.capacity());
+    let next_capacity = match map.capacity() {
+        0 => 3,
+        3 => 7,
+        7 => 14,
+        n => n.saturating_mul(2),
+    };
+    let next = map_table_bytes::<K, V>(next_capacity);
+    reserve_query_bytes(seed_cache, reservation, next)?;
+    map.reserve(1);
+    assert!(
+        map.capacity() <= next_capacity,
+        "unexpected hash table growth"
+    );
+    reservation.release(old);
+    Ok(())
+}
+
+#[cfg(test)]
+mod final_map_reservation_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#9440: hash insertion order changed the batch reservation peak")]
+    fn final_map_is_fully_reserved_before_either_insertion_order() {
+        let files = [
+            ProjectFile::new(std::env::temp_dir(), "a.rs"),
+            ProjectFile::new(std::env::temp_dir(), "much-longer-name.rs"),
+            ProjectFile::new(std::env::temp_dir(), "nested/third.rs"),
+            ProjectFile::new(std::env::temp_dir(), "d.rs"),
+        ];
+        let run = |files: &[ProjectFile]| {
+            let budget = ExecutionMemoryBudget::unlimited();
+            let mut reservation = MemoryReservation::new(budget.clone());
+            let mut map = HashMap::<ProjectFile, usize>::default();
+            let key_bytes = files.iter().fold(0_usize, |bytes, file| {
+                bytes.saturating_add(file.retained_heap_bytes())
+            });
+            reserve_final_map(
+                &mut map,
+                &mut SeedMemo::default(),
+                &mut reservation,
+                files.len(),
+                key_bytes,
+            )
+            .unwrap();
+            let admitted = reservation.bytes();
+            for (index, file) in files.iter().enumerate() {
+                map.insert(file.clone(), index);
+                assert_eq!(reservation.bytes(), admitted);
+            }
+            assert_eq!(budget.local_peak_bytes(), admitted);
+            drop(map);
+            drop(reservation);
+            assert_eq!(budget.local_live_bytes(), 0);
+            admitted
+        };
+        let mut reversed = files.clone();
+        reversed.reverse();
+        assert_eq!(run(&files), run(&reversed));
+    }
 }
 
 pub(super) fn hash_capacity_bytes_lower_bound<K, V>(capacity: usize) -> u64 {
@@ -2325,6 +4242,7 @@ pub(super) fn invalid_plan_result(
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
+                undecided_call_sites: Default::default(),
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
                     brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
@@ -2335,7 +4253,7 @@ pub(super) fn invalid_plan_result(
                 impact: CodeQueryDiagnosticImpact::Invalid,
                 branch: Vec::new(),
                 language: "workspace",
-                message: error.to_string(),
+                message: brokk_bifrost_core::bounded_prose!("{}", error.to_string()),
                 exhausted_roots: Vec::new(),
                 withheld_rows_path: None,
                 step_index: None,
@@ -2348,17 +4266,133 @@ pub(super) fn invalid_plan_result(
     }
 }
 
-pub(super) fn query_plan_requires_semantic(plan: &CodeQueryPlan) -> bool {
+/// The result of a query that reads persisted semantic IR which this view
+/// cannot provide. It did not run, so it returns no rows and one incomplete
+/// provider diagnostic; callers that read completion see it as incomplete, not
+/// as a clean negative.
+pub(super) fn semantic_ir_unready_result(
+    session_subset: Option<SubsetCoverage>,
+    code: CodeQueryDiagnosticCode,
+    message: brokk_bifrost_core::bounded_output::BoundedProse,
+) -> CodeQueryResult {
+    CodeQueryResult {
+        results: Vec::new(),
+        truncated: false,
+        depth_bound_status: None,
+        session_subset,
+        diagnostics: normalize_query_diagnostics(vec![incomplete_diagnostic(
+            code,
+            Incompleteness::Operational(DiagnosticExecutionCause::Provider),
+            "workspace",
+            message,
+            Vec::new(),
+        )])
+        .into(),
+    }
+}
+
+/// Whether one step reads persisted semantic IR.
+///
+/// `semantic_facets()` is the schema-declared proof that a step reads IR, but
+/// it is not sufficient: seven no-facet steps read IR through a semantic
+/// service, and `call_sites_to` is the one incoming call direction without a
+/// `Dispatch` facet. A producer-side predicate must include all of them, or a
+/// query starting with one would run against missing rows.
+#[cfg(test)]
+pub(super) fn query_step_reads_persisted_semantic_ir(step: &QueryStep) -> bool {
+    !step.semantic_facets().is_empty()
+        || matches!(
+            step.op(),
+            QueryStepOp::CallShape
+                | QueryStepOp::CallSitesTo
+                | QueryStepOp::ReceiverTargets
+                | QueryStepOp::PointsTo
+                | QueryStepOp::MemberTargets
+                | QueryStepOp::ReceiverOutcome
+                | QueryStepOp::ReceiverEvidence
+        )
+}
+
+/// Whether a plan or any nested child plan reads persisted semantic IR.
+///
+/// `CallReachability` counts even when both child plans are structural: the
+/// relation itself asks the semantic call and dispatch services.
+#[cfg(test)]
+pub(super) fn query_plan_reads_persisted_semantic_ir(plan: &CodeQueryPlan) -> bool {
     let mut pending = vec![plan];
     while let Some(plan) = pending.pop() {
         if matches!(plan.source, CodeQueryPlanSource::CallReachability(_))
-            || plan.steps.iter().any(query_step_requires_semantic)
+            || plan
+                .steps
+                .iter()
+                .any(query_step_reads_persisted_semantic_ir)
         {
             return true;
         }
         pending.extend(plan.source.child_plans());
     }
     false
+}
+
+/// How broadly an IR-reading plan can reach languages.
+///
+/// The boolean predicate is deliberately conservative; only the language
+/// argument is narrowed, and only where the IR read is exactly bounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SemanticIrReadScope {
+    /// Facet steps, `CallReachability`, incoming call sites, and receiver
+    /// operations read IR for every language the plan selects.
+    EveryPlanLanguage,
+    /// `call_shape` creates a semantic context only for Rust candidate macros
+    /// and Go call shapes with one nested unwritten argument.
+    RustAndGo,
+    /// Only the Rust `language_rule` seed module reads IR.
+    RustOnly,
+}
+
+/// The narrowest language scope that still covers every IR read in `plan`.
+///
+/// `None` for a plan that reads no persisted IR. The value combines every
+/// reason present: a broad reason outranks `call_shape`, which outranks the
+/// Rust rule. The Rust rule is not part of the plan walk itself, so the caller
+/// passes it separately.
+pub(super) fn query_plan_semantic_ir_read_scope(
+    plan: &CodeQueryPlan,
+    uses_rust_language_rule: bool,
+) -> Option<SemanticIrReadScope> {
+    let mut broad = false;
+    let mut call_shape = false;
+    let mut pending = vec![plan];
+    while let Some(plan) = pending.pop() {
+        if matches!(plan.source, CodeQueryPlanSource::CallReachability(_)) {
+            broad = true;
+        }
+        for (index, step) in plan.steps.iter().enumerate() {
+            if !step.semantic_facets().is_empty() || plan.step_reads_self_recursion_bound(index) {
+                broad = true;
+            }
+            match step.op() {
+                QueryStepOp::CallSitesTo
+                | QueryStepOp::ReceiverTargets
+                | QueryStepOp::PointsTo
+                | QueryStepOp::MemberTargets
+                | QueryStepOp::ReceiverOutcome
+                | QueryStepOp::ReceiverEvidence => broad = true,
+                QueryStepOp::CallShape => call_shape = true,
+                _ => {}
+            }
+        }
+        pending.extend(plan.source.child_plans());
+    }
+    if broad {
+        Some(SemanticIrReadScope::EveryPlanLanguage)
+    } else if call_shape {
+        Some(SemanticIrReadScope::RustAndGo)
+    } else if uses_rust_language_rule {
+        Some(SemanticIrReadScope::RustOnly)
+    } else {
+        None
+    }
 }
 
 fn query_plan_has_step(
@@ -2368,6 +4402,59 @@ fn query_plan_has_step(
     let mut pending = vec![plan];
     while let Some(plan) = pending.pop() {
         if plan.steps.iter().any(&mut matches_step) {
+            return true;
+        }
+        pending.extend(plan.source.child_plans());
+    }
+    false
+}
+
+pub(super) fn query_plan_requires_resolution(plan: &CodeQueryPlan) -> bool {
+    fn source_needs_resolution(source: &CodeQueryPlanSource) -> bool {
+        match source {
+            CodeQueryPlanSource::Seed(seed) => match seed.root.language_rule {
+                Some(crate::query::LanguageRule::Rust(_)) => true,
+                Some(crate::query::LanguageRule::CSharp(rule)) => {
+                    rule == crate::query::CSharpRule::StaticArray
+                }
+                Some(crate::query::LanguageRule::Java(rule)) => matches!(
+                    rule,
+                    crate::query::JavaRule::NonFinalImmutableField
+                        | crate::query::JavaRule::InconsistentJavadocThrows
+                        | crate::query::JavaRule::UnknownJavadocParameter
+                        | crate::query::JavaRule::UndocumentedException
+                        | crate::query::JavaRule::UndocumentedFunction
+                        | crate::query::JavaRule::UndocumentedParameter
+                        | crate::query::JavaRule::UndocumentedReturnValue
+                        | crate::query::JavaRule::UndocumentedType
+                ),
+                Some(crate::query::LanguageRule::Cpp(_))
+                | Some(crate::query::LanguageRule::Js(_))
+                | None => false,
+            },
+            CodeQueryPlanSource::CallReachability(_)
+            | CodeQueryPlanSource::GenerationSites(_)
+            | CodeQueryPlanSource::Exports(_) => true,
+            CodeQueryPlanSource::Occurrences(_)
+            | CodeQueryPlanSource::Scopes(_)
+            | CodeQueryPlanSource::Bindings(_)
+            | CodeQueryPlanSource::Paths(_)
+            | CodeQueryPlanSource::ConfigurationFacts(_)
+            | CodeQueryPlanSource::DependencyEvidence(_)
+            | CodeQueryPlanSource::Set { .. }
+            | CodeQueryPlanSource::Correlate(_)
+            | CodeQueryPlanSource::RequireBoth(_)
+            | CodeQueryPlanSource::Join(_) => false,
+        }
+    }
+    let mut pending = vec![plan];
+    while let Some(plan) = pending.pop() {
+        if source_needs_resolution(&plan.source)
+            || plan
+                .steps
+                .iter()
+                .any(|step| step.op().requires_resolution())
+        {
             return true;
         }
         pending.extend(plan.source.child_plans());
@@ -2395,6 +4482,28 @@ pub(super) fn query_plan_uses_rust_language_rule(plan: &CodeQueryPlan) -> bool {
     false
 }
 
+pub(super) fn query_plan_requires_semantic(plan: &CodeQueryPlan) -> bool {
+    let mut pending = vec![plan];
+    while let Some(plan) = pending.pop() {
+        if matches!(plan.source, CodeQueryPlanSource::CallReachability(_))
+            || plan.steps.iter().enumerate().any(|(index, step)| {
+                query_step_requires_semantic(step) || plan.step_reads_self_recursion_bound(index)
+            })
+        {
+            return true;
+        }
+        pending.extend(plan.source.child_plans());
+    }
+    false
+}
+
+/// Whether a plan reads incoming call-site rows in any set branch.
+///
+/// This is the pre-A2 semantic-context predicate for call-site identity: it
+/// deliberately walks only set branches, so a `correlate`-nested
+/// `call_sites_to` does not force a semantic context. The ensure predicate
+/// (`query_plan_semantic_ir_read_scope`) still covers that plan, so its IR is
+/// prepared even though the context stays optional.
 pub(super) fn query_plan_has_call_site_rows(plan: &CodeQueryPlan) -> bool {
     let mut pending = vec![plan];
     while let Some(plan) = pending.pop() {
@@ -2502,7 +4611,8 @@ pub(super) fn python_absent_member_file<'files>(
             CodeQueryPlanSource::Set { .. }
             | CodeQueryPlanSource::CallReachability(_)
             | CodeQueryPlanSource::Correlate(_)
-            | CodeQueryPlanSource::RequireBoth(_) => {
+            | CodeQueryPlanSource::RequireBoth(_)
+            | CodeQueryPlanSource::Join(_) => {
                 pending.extend(
                     plan.source
                         .child_plans()
@@ -2640,6 +4750,7 @@ pub(super) fn query_analysis_context_error_result(
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
+                undecided_call_sites: Default::default(),
                 uses_omissions: Vec::new(),
                 incompleteness: super::context_error_incompleteness(&error),
                 related: Vec::new(),
@@ -2648,7 +4759,14 @@ pub(super) fn query_analysis_context_error_result(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: "workspace",
-                message: error.to_string(),
+                message: brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(
+                    if code == CodeQueryDiagnosticCode::SemanticBudgetExhausted {
+                        brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE
+                    } else {
+                        0
+                    },
+                    format_args!("{error}"),
+                ),
                 exhausted_roots: Vec::new(),
                 withheld_rows_path: None,
                 step_index: None,
@@ -2679,6 +4797,7 @@ pub(super) fn push_cancelled_diagnostic(diagnostics: &mut Vec<CodeQueryDiagnosti
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,
+            undecided_call_sites: Default::default(),
             uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
                 brokk_bifrost_rql::DiagnosticExecutionCause::Cancelled,
@@ -2689,7 +4808,9 @@ pub(super) fn push_cancelled_diagnostic(diagnostics: &mut Vec<CodeQueryDiagnosti
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: "workspace",
-            message: "query_code cancelled; any already-produced results are partial".to_string(),
+            message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                "query_code cancelled; any already-produced results are partial",
+            ),
             exhausted_roots: Vec::new(),
             withheld_rows_path: None,
             step_index: None,
@@ -2716,6 +4837,12 @@ fn push_diagnostic_with(
     diagnostics.push(produce());
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static RECURSION_PREPARATION_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static RECURSION_WINDOWS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_pipeline_step<'a>(
     analyzer: &'a dyn IAnalyzer,
@@ -2723,7 +4850,11 @@ fn apply_pipeline_step<'a>(
     workspace: Option<&'a WorkspaceAnalyzer>,
     access_mode: StructuralAccessMode,
     step: &QueryStep,
-    diagnostic_relation_predicates: &[QueryRowPredicate],
+    site_filter: bool,
+    recursion_demand: bool,
+    python_receiver_demand: PythonReceiverDemand,
+    call_binding_filter: Option<&ResolvedCallFilter>,
+    diagnostic_relevance_predicates: &[QueryRowPredicate],
     identity_request: call_binding::CallBindingIdentityRequest,
     rows: Vec<PipelineRow>,
     input_reservation: &mut MemoryReservation,
@@ -2733,6 +4864,7 @@ fn apply_pipeline_step<'a>(
     call_cache: &mut CallTraversalCache,
     occurrence_cache: &mut OccurrenceTraversalCache,
     environment_cache: &mut EnvironmentTraversalCache,
+    script_modules: &HashMap<ProjectFile, &'static str>,
     materialization_cache: &mut materialization::MaterializationTraversalCache,
     edge_cache: &mut EdgeTraversalCache,
     flow_state_cache: &mut FlowStateTraversalCache<'a>,
@@ -2768,6 +4900,7 @@ fn apply_pipeline_step<'a>(
     receiver_service_slot: &mut Option<ReceiverQueryService<'a>>,
     semantic: &mut Option<SemanticQueryContext<'_>>,
     budget: &mut CodeQueryExecutionBudget,
+    seed_scan_ledger: &mut SeedScanLedger,
     input_incomplete: bool,
     compute_depth_bound_status: bool,
     depth_bound_status: &mut Option<DepthBoundStatus>,
@@ -2785,8 +4918,229 @@ fn apply_pipeline_step<'a>(
     reaches_demand: Option<ReachesStepDemand<'_>>,
     memory_budget: &Arc<ExecutionMemoryBudget>,
     seed_cache: &mut SeedMemo,
+    producer_unknown: Option<&mut bool>,
 ) -> (Vec<PipelineRow>, MemoryReservation, bool, bool) {
     let mut rows = rows;
+    let recursion_fields: Vec<&str> = match step {
+        QueryStep::Filter(predicates) => predicates
+            .iter()
+            .flat_map(|predicate| {
+                std::iter::once(predicate.field.as_str()).chain(match &predicate.operand {
+                    QueryRowPredicateOperand::Field(field) => Some(field.as_str()),
+                    _ => None,
+                })
+            })
+            .collect(),
+        QueryStep::Project(columns) => columns
+            .iter()
+            .map(|column| column.source.as_str())
+            .collect(),
+        _ => Vec::new(),
+    };
+    if recursion_demand {
+        // Group only the demanded leaves, preserving input row order for output.
+        let mut demand_memory = MemoryReservation::new(memory_budget.clone());
+        let mut demands = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            #[cfg(test)]
+            RECURSION_PREPARATION_ROWS.with(|count| count.set(count.get() + 1));
+            if cancellation
+                .is_some_and(|token| token.is_cancelled() || token.soft_deadline_passed())
+            {
+                push_cancelled_diagnostic(diagnostics);
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), MemoryReservation::empty(), true, false);
+            }
+            if let QueryStep::Filter(predicates) = step
+                && native_conjunct_rejects_recursion_row(analyzer, row, predicates)
+            {
+                continue;
+            }
+            for (field_index, field) in recursion_fields.iter().enumerate() {
+                if cancellation
+                    .is_some_and(|token| token.is_cancelled() || token.soft_deadline_passed())
+                {
+                    push_cancelled_diagnostic(diagnostics);
+                    reuse.join_in(EXECUTION_DEPENDENT);
+                    return (Vec::new(), MemoryReservation::empty(), true, false);
+                }
+                let Some((leaf, source)) = super::join::key_leaf(row, field) else {
+                    continue;
+                };
+                let PipelineValue::CallSite(site) = &leaf.value else {
+                    continue;
+                };
+                if source != "self_recursion_bound" {
+                    continue;
+                }
+                if let Err(error) = reserve_query_bytes(
+                    seed_cache,
+                    &mut demand_memory,
+                    2 * std::mem::size_of::<(Option<&ProjectFile>, usize, usize)>(),
+                ) {
+                    push_memory_budget_diagnostic(diagnostics, error, "self_recursion_bound");
+                    reuse.join_in(EXECUTION_DEPENDENT);
+                    return (Vec::new(), MemoryReservation::empty(), true, false);
+                }
+                demands.push((Some(&site.0.file), index, field_index));
+            }
+        }
+        let order = match scalar_projection::group_site_items(
+            &demands,
+            |demand| demand.0,
+            memory_budget.clone(),
+            seed_cache,
+            cancellation,
+        ) {
+            Ok(order) => order,
+            Err(scalar_projection::SiteReadError::Cancelled) => {
+                push_cancelled_diagnostic(diagnostics);
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), MemoryReservation::empty(), true, false);
+            }
+            Err(scalar_projection::SiteReadError::Halted) => {
+                unreachable!("grouping does not acquire facts")
+            }
+            Err(scalar_projection::SiteReadError::Memory(error)) => {
+                push_memory_budget_diagnostic(diagnostics, error, "self_recursion_bound");
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), MemoryReservation::empty(), true, false);
+            }
+        };
+        if let Err(error) = reserve_query_bytes(
+            seed_cache,
+            &mut demand_memory,
+            demands
+                .len()
+                .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+        ) {
+            push_memory_budget_diagnostic(diagnostics, error, "self_recursion_bound");
+            reuse.join_in(EXECUTION_DEPENDENT);
+            return (Vec::new(), MemoryReservation::empty(), true, false);
+        }
+        let positions: Vec<_> = order
+            .indices
+            .iter()
+            .map(|&position| {
+                let (_, row, field) = demands[position];
+                (row, field)
+            })
+            .collect();
+        let demand_bytes = demands
+            .len()
+            .saturating_mul(2 * std::mem::size_of::<(Option<&ProjectFile>, usize, usize)>());
+        drop(order);
+        drop(demands);
+        demand_memory.release(demand_bytes);
+        let windowed = semantic
+            .as_ref()
+            .is_some_and(SemanticQueryContext::can_start_artifact_windows);
+        let mut active_file: Option<ProjectFile> = None;
+        let mut memory_stop = false;
+        let outcome = (|| -> Result<(), DiagnosticExecutionCause> {
+            for (index, field_index) in positions {
+                if cancellation
+                    .is_some_and(|token| token.is_cancelled() || token.soft_deadline_passed())
+                {
+                    return Err(DiagnosticExecutionCause::Cancelled);
+                }
+                let field = recursion_fields[field_index];
+                let site = match super::join::recursion_leaf_mut(
+                    &mut rows[index],
+                    field,
+                    memory_budget,
+                    seed_cache,
+                ) {
+                    Ok(Some(site)) => site,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        push_memory_budget_diagnostic(diagnostics, error, "self_recursion_bound");
+                        memory_stop = true;
+                        return Err(DiagnosticExecutionCause::Budget);
+                    }
+                };
+                if windowed && active_file.as_ref() != Some(&site.0.file) {
+                    if active_file.is_some() {
+                        let context = semantic.as_mut().expect("windowed recursion context");
+                        context.retain_artifact_window_dependencies();
+                        context.release_artifact_window();
+                        flow_state_cache.release_file_window();
+                        #[cfg(test)]
+                        RECURSION_WINDOWS.with(|events| events.borrow_mut().push(false));
+                    }
+                    semantic
+                        .as_mut()
+                        .expect("windowed recursion context")
+                        .start_artifact_window(site.0.file.clone());
+                    active_file = Some(site.0.file.clone());
+                    #[cfg(test)]
+                    RECURSION_WINDOWS.with(|events| events.borrow_mut().push(true));
+                }
+                if site.10.is_none() {
+                    if let Some(workspace) = workspace {
+                        super::self_recursion::prepare(
+                            analyzer,
+                            workspace,
+                            site,
+                            call_cache,
+                            flow_state_cache,
+                            semantic,
+                            budget,
+                            limits,
+                            cancellation,
+                            diagnostics,
+                            memory_budget,
+                        )?;
+                    } else {
+                        site.10 = Some((
+                            results::SelfRecursionBoundVerdict::Unknown,
+                            Incompleteness::Operational(DiagnosticExecutionCause::Provider),
+                        ));
+                    }
+                }
+                if matches!(
+                    site.10,
+                    Some((
+                        results::SelfRecursionBoundVerdict::Unknown,
+                        Incompleteness::Operational(_)
+                    ))
+                ) {
+                    // dual-write: reuse
+                    analyzer.mark_execution_dependent();
+                    reuse.join_in(EXECUTION_DEPENDENT);
+                }
+            }
+            Ok(())
+        })();
+        if active_file.is_some() {
+            let context = semantic.as_mut().expect("windowed recursion context");
+            if outcome.is_ok() {
+                context.retain_artifact_window_dependencies();
+            }
+            context.release_artifact_window();
+            flow_state_cache.release_file_window();
+            #[cfg(test)]
+            RECURSION_WINDOWS.with(|events| events.borrow_mut().push(false));
+        }
+        if let Err(cause) = outcome {
+            if cause == DiagnosticExecutionCause::Cancelled {
+                push_cancelled_diagnostic(diagnostics);
+            } else if !memory_stop {
+                diagnostics.push(incomplete_diagnostic(
+                    CodeQueryDiagnosticCode::SemanticBudgetExhausted,
+                    Incompleteness::Operational(DiagnosticExecutionCause::Budget),
+                    "workspace",
+                    brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(
+                        brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE,
+                        format_args!("self recursion bound evaluation exhausted its budget"),
+                    ),
+                    Vec::new(),
+                ));
+            }
+            reuse.join_in(EXECUTION_DEPENDENT);
+            return (Vec::new(), MemoryReservation::empty(), true, false);
+        }
+    }
     let target_rows = match step {
         QueryStep::OccurrenceTarget => rows
             .iter()
@@ -2834,7 +5188,9 @@ fn apply_pipeline_step<'a>(
     if !target_rows.is_empty()
         && !resolve_pipeline_occurrence_targets(
             analyzer,
-            occurrence_cache,
+            (occurrence_cache, environment_cache),
+            diagnostics,
+            reuse,
             &mut rows,
             &target_rows,
             cancellation,
@@ -2849,6 +5205,7 @@ fn apply_pipeline_step<'a>(
             apply_call_bindings_pipeline_step(
                 analyzer,
                 step,
+                call_binding_filter,
                 rows,
                 indexed_declarations,
                 call_cache,
@@ -2907,7 +5264,10 @@ fn apply_pipeline_step<'a>(
         workspace,
         access_mode,
         step,
-        diagnostic_relation_predicates,
+        site_filter,
+        python_receiver_demand,
+        call_binding_filter,
+        diagnostic_relevance_predicates,
         rows,
         input_reservation,
         import_graph,
@@ -2916,6 +5276,7 @@ fn apply_pipeline_step<'a>(
         call_cache,
         occurrence_cache,
         environment_cache,
+        script_modules,
         materialization_cache,
         edge_cache,
         flow_state_cache,
@@ -2934,6 +5295,7 @@ fn apply_pipeline_step<'a>(
         receiver_service_slot,
         semantic,
         budget,
+        seed_scan_ledger,
         input_incomplete,
         compute_depth_bound_status,
         depth_bound_status,
@@ -2951,6 +5313,7 @@ fn apply_pipeline_step<'a>(
         reaches_demand,
         memory_budget,
         seed_cache,
+        producer_unknown,
     )
 }
 
@@ -3041,11 +5404,101 @@ fn apply_identical_captures_pipeline_step(
     const MAX_OPEN_PAIR_REASONS: usize = 16;
     // The pair walk polls cancellation once per this many pairs.
     const PAIR_CANCELLATION_INTERVAL: usize = 256;
-    let open_pairs = |_seed: &SeedMatch, reason: &str| -> Vec<String> {
-        vec![format!("identical-captures: {reason}")]
-    };
-    let mut groups: Vec<(ProjectFile, Vec<usize>)> = Vec::new();
+    let open_pairs =
+        |_seed: &SeedMatch, reason: &str| -> String { format!("identical-captures: {reason}") };
+    let mut scratch = MemoryReservation::new(memory_budget.clone());
+    let mut group_reservation = MemoryReservation::new(memory_budget.clone());
+    let mut map_reservation = MemoryReservation::new(memory_budget.clone());
+    macro_rules! admit_group {
+        ($bytes:expr) => {
+            if let Err(exceeded) = reserve_query_bytes(seed_cache, &mut group_reservation, $bytes) {
+                push_memory_budget_diagnostic(diagnostics, exceeded, "identical_captures_scratch");
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), MemoryReservation::empty(), true, true);
+            }
+        };
+    }
+    macro_rules! admit_scratch {
+        ($bytes:expr) => {
+            if let Err(exceeded) = reserve_query_bytes(seed_cache, &mut scratch, $bytes) {
+                push_memory_budget_diagnostic(diagnostics, exceeded, "identical_captures_scratch");
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), MemoryReservation::empty(), true, true);
+            }
+        };
+    }
+    // Sort borrowed file references to count distinct files before admitting
+    // either owner, without charging the same file twice within either map.
+    let mut census_reservation = MemoryReservation::new(memory_budget.clone());
+    #[cfg(test)]
+    let _pressure = e1a_pressure("identical_captures_scratch", memory_budget);
+    if let Err(exceeded) = reserve_query_bytes(
+        seed_cache,
+        &mut census_reservation,
+        rows.len()
+            .saturating_mul(std::mem::size_of::<&ProjectFile>()),
+    ) {
+        push_memory_budget_diagnostic(diagnostics, exceeded, "identical_captures_scratch");
+        // dual-write: reuse
+        analyzer.mark_execution_dependent();
+        reuse.join_in(EXECUTION_DEPENDENT);
+        return (Vec::new(), MemoryReservation::empty(), true, true);
+    }
+    let mut files = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let PipelineValue::StructuralMatch(seed) = &row.value else {
+            unreachable!("identical-captures accepts structural matches")
+        };
+        files.push(&seed.file);
+    }
+    files.sort_unstable();
+    let (mut file_count, mut file_bytes) = (0_usize, 0_usize);
+    for group in files.chunk_by(|left, right| left == right) {
+        file_count = file_count.saturating_add(1);
+        // Equal file handles can retain differently sized allocations. The
+        // group will keep the first input handle, so admit the maximum rather
+        // than depending on which equal reference an unstable sort returns.
+        let retained = group
+            .iter()
+            .map(|file| file.retained_heap_bytes())
+            .max()
+            .unwrap_or(0);
+        file_bytes = file_bytes.saturating_add(retained);
+    }
+    drop(files);
+    drop(census_reservation);
+    {
+        #[cfg(test)]
+        let _pressure = e1a_pressure("identical_captures_groups", memory_budget);
+        admit_group!(
+            file_count
+                .saturating_mul(std::mem::size_of::<(ProjectFile, Vec<usize>)>())
+                .saturating_add(file_bytes)
+        );
+    }
+    let mut groups: Vec<(ProjectFile, Vec<usize>)> = Vec::with_capacity(file_count);
     let mut group_indices = HashMap::default();
+    #[cfg(test)]
+    let map_pressure = e1a_pressure("identical_captures_group_indices", memory_budget);
+    if let Err(exceeded) = reserve_final_map(
+        &mut group_indices,
+        seed_cache,
+        &mut map_reservation,
+        file_count,
+        file_bytes,
+    ) {
+        push_memory_budget_diagnostic(diagnostics, exceeded, "identical_captures_scratch");
+        // dual-write: reuse
+        analyzer.mark_execution_dependent();
+        reuse.join_in(EXECUTION_DEPENDENT);
+        return (Vec::new(), MemoryReservation::empty(), true, true);
+    }
+    #[cfg(test)]
+    drop(map_pressure);
     for (index, row) in rows.iter().enumerate() {
         let PipelineValue::StructuralMatch(seed) = &row.value else {
             unreachable!("identical-captures accepts structural matches")
@@ -3054,22 +5507,60 @@ fn apply_identical_captures_pipeline_step(
             groups.push((seed.file.clone(), Vec::new()));
             groups.len() - 1
         });
-        groups[group].1.push(index);
+        let indices = &mut groups[group].1;
+        if indices.len() == indices.capacity() {
+            let old = indices.capacity();
+            let next = old.saturating_mul(2).max(4);
+            admit_group!(next.saturating_mul(std::mem::size_of::<usize>()));
+            indices.reserve_exact(next - indices.len());
+            assert!(indices.capacity() <= next);
+            group_reservation.release(old.saturating_mul(std::mem::size_of::<usize>()));
+        }
+        indices.push(index);
+    }
+    {
+        #[cfg(test)]
+        let _pressure = e1a_pressure("identical_captures_decisions", memory_budget);
+        admit_scratch!(rows.len().saturating_mul(std::mem::size_of::<Decision>()));
     }
     let mut decisions = (0..rows.len()).map(|_| Decision::Drop).collect::<Vec<_>>();
-    for (_file, indices) in groups {
-        let indices = indices
-            .into_iter()
-            .filter(|&index| {
-                let PipelineValue::StructuralMatch(seed) = &rows[index].value else {
-                    unreachable!()
-                };
-                // A label bound only by some alternatives can be absent from a
-                // row. Such a row has no pair, so it is not identical whatever
-                // the syntax or language support would say: it stays dropped.
-                !captures(seed, left).is_empty() && !captures(seed, right).is_empty()
-            })
-            .collect::<Vec<_>>();
+    #[cfg(test)]
+    drop(_pressure);
+    for (file, indices) in groups {
+        let mut group_owner = MemoryReservation::new(memory_budget.clone());
+        let owned_bytes = file.retained_heap_bytes().saturating_add(
+            indices
+                .capacity()
+                .saturating_mul(std::mem::size_of::<usize>()),
+        );
+        group_reservation.transfer_to(owned_bytes, &mut group_owner);
+        let mut filtered_reservation = MemoryReservation::new(memory_budget.clone());
+        {
+            #[cfg(test)]
+            let _pressure = e1a_pressure("identical_captures_filtered_indices", memory_budget);
+            if let Err(exceeded) = reserve_query_bytes(
+                seed_cache,
+                &mut filtered_reservation,
+                indices.len().saturating_mul(std::mem::size_of::<usize>()),
+            ) {
+                push_memory_budget_diagnostic(diagnostics, exceeded, "identical_captures_scratch");
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), MemoryReservation::empty(), true, true);
+            }
+        }
+        let mut filtered_indices = Vec::with_capacity(indices.len());
+        filtered_indices.extend(indices.into_iter().filter(|&index| {
+            let PipelineValue::StructuralMatch(seed) = &rows[index].value else {
+                unreachable!()
+            };
+            // A label bound only by some alternatives can be absent from a
+            // row. Such a row has no pair, so it is not identical whatever
+            // the syntax or language support would say: it stays dropped.
+            !captures(seed, left).is_empty() && !captures(seed, right).is_empty()
+        }));
+        let indices = filtered_indices;
         if indices.is_empty() {
             continue;
         }
@@ -3081,7 +5572,10 @@ fn apply_identical_captures_pipeline_step(
                 let PipelineValue::StructuralMatch(seed) = &rows[index].value else {
                     unreachable!()
                 };
-                decisions[index] = Decision::Open(open_pairs(seed, "cancelled"));
+                let reason = open_pairs(seed, "cancelled");
+                admit_scratch!(std::mem::size_of::<String>().saturating_add(reason.capacity()));
+                let reasons = vec![reason];
+                decisions[index] = Decision::Open(reasons);
             }
             continue;
         }
@@ -3091,7 +5585,10 @@ fn apply_identical_captures_pipeline_step(
                 let PipelineValue::StructuralMatch(seed) = &rows[index].value else {
                     unreachable!()
                 };
-                decisions[index] = Decision::Open(open_pairs(seed, "unsupported_language"));
+                let reason = open_pairs(seed, "unsupported_language");
+                admit_scratch!(std::mem::size_of::<String>().saturating_add(reason.capacity()));
+                let reasons = vec![reason];
+                decisions[index] = Decision::Open(reasons);
             }
             continue;
         }
@@ -3110,6 +5607,9 @@ fn apply_identical_captures_pipeline_step(
         let syntax = match syntax {
             StructuralSyntaxLimitedOutcome::Available(value) => Ok(value.clone_prepared()),
             StructuralSyntaxLimitedOutcome::Exceeded { .. } => Err("source_limit"),
+            outcome @ StructuralSyntaxLimitedOutcome::Stopped(_) => {
+                Err(outcome.stop_reason().expect("stopped syntax has a reason"))
+            }
             StructuralSyntaxLimitedOutcome::Cancelled => Err("cancelled"),
             StructuralSyntaxLimitedOutcome::Unavailable => Err("syntax_unavailable"),
         };
@@ -3120,7 +5620,10 @@ fn apply_identical_captures_pipeline_step(
                     let PipelineValue::StructuralMatch(seed) = &rows[index].value else {
                         unreachable!()
                     };
-                    decisions[index] = Decision::Open(open_pairs(seed, reason));
+                    let reason = open_pairs(seed, reason);
+                    admit_scratch!(std::mem::size_of::<String>().saturating_add(reason.capacity()));
+                    let reasons = vec![reason];
+                    decisions[index] = Decision::Open(reasons);
                 }
                 continue;
             }
@@ -3140,7 +5643,10 @@ fn apply_identical_captures_pipeline_step(
                 let PipelineValue::StructuralMatch(seed) = &rows[index].value else {
                     unreachable!()
                 };
-                decisions[index] = Decision::Open(open_pairs(seed, "snapshot_mismatch"));
+                let reason = open_pairs(seed, "snapshot_mismatch");
+                admit_scratch!(std::mem::size_of::<String>().saturating_add(reason.capacity()));
+                let reasons = vec![reason];
+                decisions[index] = Decision::Open(reasons);
             }
             continue;
         };
@@ -3172,14 +5678,59 @@ fn apply_identical_captures_pipeline_step(
                 unreachable!()
             };
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                decisions[index] = Decision::Open(open_pairs(seed, "cancelled"));
+                let reason = open_pairs(seed, "cancelled");
+                admit_scratch!(std::mem::size_of::<String>().saturating_add(reason.capacity()));
+                let reasons = vec![reason];
+                decisions[index] = Decision::Open(reasons);
                 continue;
             }
             if seed.facts.source_identity() != actual {
-                decisions[index] = Decision::Open(open_pairs(seed, "snapshot_mismatch"));
+                let reason = open_pairs(seed, "snapshot_mismatch");
+                admit_scratch!(std::mem::size_of::<String>().saturating_add(reason.capacity()));
+                let reasons = vec![reason];
+                decisions[index] = Decision::Open(reasons);
                 continue;
             }
+            let mut open_reservation = MemoryReservation::new(memory_budget.clone());
             let mut open = Vec::new();
+            macro_rules! push_open {
+                ($message:expr) => {{
+                    let message = $message;
+                    if open.capacity() == 0 {
+                        if let Err(exceeded) = reserve_query_bytes(
+                            seed_cache,
+                            &mut open_reservation,
+                            (MAX_OPEN_PAIR_REASONS + 2)
+                                .saturating_mul(std::mem::size_of::<String>()),
+                        ) {
+                            push_memory_budget_diagnostic(
+                                diagnostics,
+                                exceeded,
+                                "identical_captures_scratch",
+                            );
+                            // dual-write: reuse
+                            analyzer.mark_execution_dependent();
+                            reuse.join_in(EXECUTION_DEPENDENT);
+                            return (Vec::new(), MemoryReservation::empty(), true, true);
+                        }
+                        open.reserve_exact(MAX_OPEN_PAIR_REASONS + 2);
+                    }
+                    if let Err(exceeded) =
+                        reserve_query_bytes(seed_cache, &mut open_reservation, message.capacity())
+                    {
+                        push_memory_budget_diagnostic(
+                            diagnostics,
+                            exceeded,
+                            "identical_captures_scratch",
+                        );
+                        // dual-write: reuse
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        return (Vec::new(), MemoryReservation::empty(), true, true);
+                    }
+                    open.push(message);
+                }};
+            }
             let mut open_count = 0usize;
             let mut identical = false;
             let mut cancelled = false;
@@ -3248,10 +5799,9 @@ fn apply_identical_captures_pipeline_step(
                     IdentityVerdict::Open(reason) => {
                         open_count += 1;
                         if open.len() < MAX_OPEN_PAIR_REASONS {
-                            open.push(format!(
-                                "{:?} vs {:?}: {:?}",
-                                left_range, right_range, reason
-                            ));
+                            let message =
+                                format!("{:?} vs {:?}: {:?}", left_range, right_range, reason);
+                            push_open!(message);
                         }
                     }
                 }
@@ -3259,27 +5809,37 @@ fn apply_identical_captures_pipeline_step(
             decisions[index] = if identical {
                 Decision::Keep
             } else if cancelled {
-                Decision::Open(open_pairs(seed, "cancelled"))
+                {
+                    let reason = open_pairs(seed, "cancelled");
+                    admit_scratch!(std::mem::size_of::<String>().saturating_add(reason.capacity()));
+                    let reasons = vec![reason];
+                    Decision::Open(reasons)
+                }
             } else if open.is_empty() && exhausted_after.is_none() {
                 Decision::Drop
             } else {
                 // Keep the reason list unchanged until the cap hides pairs.
                 if open_count > open.len() {
-                    open.push(format!(
+                    let message = format!(
                         "{open_count} open pairs total; {} not listed",
                         open_count - open.len()
-                    ));
+                    );
+                    push_open!(message);
                 }
                 if let Some(compared) = exhausted_after {
-                    open.push(format!(
+                    let message = format!(
                         "identical-captures: comparison budget exhausted after {compared} of {} pairs",
                         left_ranges.len().saturating_mul(right_ranges.len())
-                    ));
+                    );
+                    push_open!(message);
                 }
+                let owned_bytes = open_reservation.bytes();
+                open_reservation.transfer_to(owned_bytes, &mut scratch);
                 Decision::Open(open)
             };
         }
     }
+    drop(group_reservation);
     let mut output = Vec::new();
     let mut output_reservation = MemoryReservation::new(memory_budget.clone());
     let mut index_reservation = MemoryReservation::new(memory_budget.clone());
@@ -3293,7 +5853,10 @@ fn apply_identical_captures_pipeline_step(
             let PipelineValue::StructuralMatch(seed) = &row.value else {
                 unreachable!()
             };
-            Decision::Open(open_pairs(seed, "cancelled"))
+            let reason = open_pairs(seed, "cancelled");
+            admit_scratch!(std::mem::size_of::<String>().saturating_add(reason.capacity()));
+            let reasons = vec![reason];
+            Decision::Open(reasons)
         } else {
             decision
         };
@@ -3310,6 +5873,7 @@ fn apply_identical_captures_pipeline_step(
                         has_non_utf8_refusal: false,
                         refusal_sites: Default::default(),
                         call_relation_facts: None,
+                        undecided_call_sites: Default::default(),
                         uses_omissions: Vec::new(),
                         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
                         related: Vec::new(),
@@ -3386,6 +5950,7 @@ fn apply_identical_captures_pipeline_step(
 fn apply_call_bindings_pipeline_step(
     analyzer: &dyn IAnalyzer,
     step: &QueryStep,
+    call_binding_filter: Option<&ResolvedCallFilter>,
     rows: Vec<PipelineRow>,
     indexed_declarations: Option<&mut IndexedDeclarations>,
     call_cache: &mut CallTraversalCache,
@@ -3409,6 +5974,7 @@ fn apply_call_bindings_pipeline_step(
     let result = apply_call_bindings_pipeline_step_with_receipts(
         analyzer,
         step,
+        call_binding_filter,
         rows,
         indexed_declarations,
         call_cache,
@@ -3438,7 +6004,7 @@ fn apply_call_bindings_pipeline_step(
                     if diagnostic.impact == CodeQueryDiagnosticImpact::Incomplete
                         && matches!(diagnostic.incompleteness, Incompleteness::Content)
                     {
-                        analyzer.record_query_incomplete(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceGap(diagnostic.message.clone().into_boxed_str()));
+                        analyzer.record_query_incomplete(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceGap(diagnostic.message.clone().into_string().into_boxed_str().into()));
                     }
                 }
             });
@@ -3453,6 +6019,7 @@ fn apply_call_bindings_pipeline_step(
 fn apply_call_bindings_pipeline_step_with_receipts(
     analyzer: &dyn IAnalyzer,
     step: &QueryStep,
+    call_binding_filter: Option<&ResolvedCallFilter>,
     rows: Vec<PipelineRow>,
     indexed_declarations: Option<&mut IndexedDeclarations>,
     call_cache: &mut CallTraversalCache,
@@ -3477,36 +6044,188 @@ fn apply_call_bindings_pipeline_step_with_receipts(
     >,
 ) -> (Vec<PipelineRow>, MemoryReservation, bool, bool) {
     assert!(matches!(step, QueryStep::CallBindings));
-    let rows = if let Some(owned) = &call_cache.owned_call_anchors {
-        rows.into_iter()
-            .filter(|row| {
-                let PipelineValue::CallShape(value) = &row.value else {
-                    unreachable!("call_bindings accepts only call-shape rows")
-                };
-                owned.contains(&value.report.outcome.file, value.report.outcome.range)
-            })
-            .collect::<Vec<_>>()
-    } else {
-        rows
-    };
+    let mut rows = rows;
+    if let Some(owned) = &call_cache.owned_call_anchors {
+        rows.retain(|row| {
+            let PipelineValue::CallShape(value) = &row.value else {
+                unreachable!("call_bindings accepts only call-shape rows")
+            };
+            owned.contains(&value.report.outcome.file, value.report.outcome.range)
+        });
+    }
+    // Split-receipt callers keep their original candidates and capture behavior.
+    // Ordinary selectors exclude before prefetch so a noncandidate's native
+    // lookup cannot contribute an incomplete read to this selector.
+    if receipts.is_none()
+        && let Some(filter) = call_binding_filter
+    {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return (Vec::new(), MemoryReservation::empty(), true, false);
+        }
+        let target = attested_callable_name(analyzer, &filter.resolves_to);
+        rows.retain(|row| {
+            let PipelineValue::CallShape(value) = &row.value else {
+                unreachable!("call_bindings accepts only call-shape rows");
+            };
+            let outcome = &value.report.outcome;
+            let excluded = method_call_proven_different(outcome, target.as_ref());
+            if excluded && let Some(sink) = &call_cache.call_binding_receipts {
+                sink.reject(outcome.file.clone(), outcome.range);
+            }
+            !excluded
+        });
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return (Vec::new(), MemoryReservation::empty(), true, false);
+        }
+    }
     #[cfg(any(test, feature = "test-support"))]
     if let Some(probe) = &call_cache.binding_candidate_probe {
         probe.record(rows.len());
     }
 
-    // The preceding predicates already chose these call rows. Prefetch only
-    // their callee ranges; resolving the rest of each file discards that work.
-    if let Some(service) = semantic.as_ref() {
-        let candidates = rows.iter().filter_map(|row| {
+    // Stable grouping makes file-local admission independent of seed order.
+    #[cfg(test)]
+    let _sort_pressure = CALL_BINDINGS_SORT_HEADROOM
+        .with(std::cell::Cell::get)
+        .map(|headroom| {
+            let mut pressure = MemoryReservation::new(memory_budget.clone());
+            let free = memory_budget
+                .local_capacity_bytes()
+                .saturating_sub(memory_budget.local_live_bytes());
+            pressure
+                .reserve(free.saturating_sub(headroom))
+                .expect("test pressure fits the free bytes");
+            pressure
+        });
+    let mut sort_scratch = MemoryReservation::new(memory_budget.clone());
+    if let Err(exceeded) = reserve_query_bytes(
+        seed_cache,
+        &mut sort_scratch,
+        stable_sort_scratch_bytes(rows.len()),
+    ) {
+        push_memory_budget_diagnostic(diagnostics, exceeded, "call_bindings_sort");
+        // dual-write: reuse
+        analyzer.mark_execution_dependent();
+        reuse.join_in(EXECUTION_DEPENDENT);
+        return (Vec::new(), MemoryReservation::empty(), true, true);
+    }
+    stable_sort_with_reserved_scratch(&mut rows, &sort_scratch, |left, right| {
+        let (PipelineValue::CallShape(left), PipelineValue::CallShape(right)) =
+            (&left.value, &right.value)
+        else {
+            unreachable!("call_bindings accepts only call-shape rows")
+        };
+        compare_rel_path_strings(&left.report.outcome.file, &right.report.outcome.file)
+    });
+    drop(sort_scratch);
+
+    // Count files before building any hash table. Sorting references avoids
+    // depending on hash iteration order, without cloning file backing.
+    let (selected_count, selected_bytes) = if semantic.is_some() {
+        let mut file_census_reservation = MemoryReservation::new(memory_budget.clone());
+        if let Err(exceeded) = reserve_query_bytes(
+            seed_cache,
+            &mut file_census_reservation,
+            rows.len()
+                .saturating_mul(std::mem::size_of::<(&ProjectFile, bool)>()),
+        ) {
+            push_memory_budget_diagnostic(diagnostics, exceeded, "call_bindings_selection");
+            // dual-write: reuse
+            analyzer.mark_execution_dependent();
+            reuse.join_in(EXECUTION_DEPENDENT);
+            return (Vec::new(), MemoryReservation::empty(), true, true);
+        }
+        let mut file_census = Vec::with_capacity(rows.len());
+        for row in &rows {
             let PipelineValue::CallShape(value) = &row.value else {
                 unreachable!("call_bindings accepts only call-shape rows");
             };
-            value
-                .report
-                .outcome
-                .callee_range
-                .map(|range| (value.report.outcome.file.clone(), range))
-        });
+            file_census.push((
+                &value.report.outcome.file,
+                value.report.outcome.callee_range.is_some(),
+            ));
+        }
+        file_census.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        let (mut selected_count, mut selected_bytes) = (0_usize, 0_usize);
+        for group in file_census.chunk_by(|left, right| left.0 == right.0) {
+            let bytes = group[0].0.retained_heap_bytes();
+            if group.iter().any(|entry| entry.1) {
+                selected_count = selected_count.saturating_add(1);
+                selected_bytes = selected_bytes.saturating_add(bytes);
+            }
+        }
+        drop(file_census);
+        drop(file_census_reservation);
+        (selected_count, selected_bytes)
+    } else {
+        (0, 0)
+    };
+
+    // Conservative: each Arc-backed file key keeps a charge even while its
+    // backing may also be charged by an input row or another live map.
+    let mut selection_reservation = MemoryReservation::new(memory_budget.clone());
+    let mut selected_callees = HashMap::<ProjectFile, Vec<crate::analyzer::Range>>::default();
+    if semantic.is_some() {
+        #[cfg(test)]
+        let _pressure = e1a_pressure("call_bindings_selection", memory_budget);
+        if let Err(exceeded) = reserve_final_map(
+            &mut selected_callees,
+            seed_cache,
+            &mut selection_reservation,
+            selected_count,
+            selected_bytes,
+        ) {
+            push_memory_budget_diagnostic(diagnostics, exceeded, "call_bindings_selection");
+            // dual-write: reuse
+            analyzer.mark_execution_dependent();
+            reuse.join_in(EXECUTION_DEPENDENT);
+            return (Vec::new(), MemoryReservation::empty(), true, true);
+        }
+    }
+    if semantic.is_some() {
+        for row in &rows {
+            let PipelineValue::CallShape(value) = &row.value else {
+                unreachable!("call_bindings accepts only call-shape rows");
+            };
+            if let Some(range) = value.report.outcome.callee_range {
+                let file = &value.report.outcome.file;
+                selected_callees.entry(file.clone()).or_default();
+                let ranges = selected_callees.get_mut(file).expect("inserted file");
+                if ranges.len() == ranges.capacity() {
+                    let old = ranges.capacity();
+                    let next = old.saturating_mul(2).max(4);
+                    let item_bytes = std::mem::size_of::<crate::analyzer::Range>();
+                    if let Err(exceeded) = reserve_query_bytes(
+                        seed_cache,
+                        &mut selection_reservation,
+                        next.saturating_mul(item_bytes),
+                    ) {
+                        push_memory_budget_diagnostic(
+                            diagnostics,
+                            exceeded,
+                            "call_bindings_selection",
+                        );
+                        // dual-write: reuse
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        return (Vec::new(), MemoryReservation::empty(), true, true);
+                    }
+                    ranges.reserve_exact(next - ranges.len());
+                    assert!(ranges.capacity() <= next, "unexpected range buffer growth");
+                    selection_reservation.release(old.saturating_mul(item_bytes));
+                }
+                ranges.push(range);
+            }
+        }
+        for ranges in selected_callees.values_mut() {
+            ranges.sort_unstable();
+            ranges.dedup();
+        }
+    }
+    if let Some(service) = semantic.as_ref() {
+        let candidates = selected_callees
+            .iter()
+            .flat_map(|(file, ranges)| ranges.iter().map(|range| (file.clone(), *range)));
         if let Some(receipts) = receipts.as_deref_mut() {
             *receipts = call_cache
                 .bindings
@@ -3522,36 +6241,52 @@ fn apply_call_bindings_pipeline_step_with_receipts(
                 service.prefetch_call_bindings(memo, candidates)
             })
         {
-            push_diagnostic_with(diagnostics, || {
-                CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                    origin_paths: DiagnosticOriginPaths::Global,
-                    ambiguity_sites: Vec::new(),
-                    has_non_utf8_refusal: false,
-                    refusal_sites: Default::default(),
-                    call_relation_facts: None,
-                    uses_omissions: Vec::new(),
-                    incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
-                        brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
-                    ),
-                    related: Vec::new(),
-                    source: None,
-                    code: CodeQueryDiagnosticCode::SemanticProviderFailed,
-                    impact: CodeQueryDiagnosticImpact::Incomplete,
-                    branch: Vec::new(),
-                    language: "workspace",
-                    message: format!("call-target prefetch failed: {error}"),
-                    exhausted_roots: Vec::new(),
-                    withheld_rows_path: None,
-                    step_index: None,
-                    step_op: None,
-                    no_rows_reason: None,
-                    cause_codes: Vec::new(),
-                })
-            });
+            report_call_target_prefetch_failure(diagnostics, &error);
             return (Vec::new(), MemoryReservation::empty(), true, false);
         }
     }
 
+    let selected_batches = call_cache
+        .bindings
+        .read_mut(&memo_attribution(analyzer), |memo| {
+            let (batch_count, batch_bytes) = selected_callees.iter().fold(
+                (0_usize, 0_usize),
+                |(count, bytes), (file, ranges)| {
+                    if memo.selected_call_batch(file, ranges).is_some() {
+                        (
+                            count.saturating_add(1),
+                            bytes.saturating_add(file.retained_heap_bytes()),
+                        )
+                    } else {
+                        (count, bytes)
+                    }
+                },
+            );
+            let mut batches = HashMap::default();
+            reserve_final_map(
+                &mut batches,
+                seed_cache,
+                &mut selection_reservation,
+                batch_count,
+                batch_bytes,
+            )?;
+            for (file, ranges) in &selected_callees {
+                if let Some(batch) = memo.selected_call_batch(file, ranges) {
+                    batches.insert(file.clone(), batch);
+                }
+            }
+            Ok::<_, MemoryBudgetExceeded>(batches)
+        });
+    let selected_batches = match selected_batches {
+        Ok(batches) => batches,
+        Err(exceeded) => {
+            push_memory_budget_diagnostic(diagnostics, exceeded, "call_bindings_selection");
+            // dual-write: reuse
+            analyzer.mark_execution_dependent();
+            reuse.join_in(EXECUTION_DEPENDENT);
+            return (Vec::new(), MemoryReservation::empty(), true, true);
+        }
+    };
     let execute = || {
         let max_pipeline_rows = limits.max_pipeline_rows;
         let mut output = Vec::new();
@@ -3562,8 +6297,14 @@ fn apply_call_bindings_pipeline_step_with_receipts(
         let mut instrumentation = instrumentation;
         let mut indexed_declarations = indexed_declarations;
 
+        let mut skipped_reservation = MemoryReservation::new(memory_budget.clone());
+        let mut skipped_files = HashMap::default();
+        let mut truncated = false;
         let mut current_caller_file: Option<ProjectFile> = None;
         'rows: for row in rows {
+            let PipelineValue::CallShape(value) = &row.value else {
+                unreachable!("call_bindings accepts only call-shape rows");
+            };
             if !max_step_outputs.allows_next(output.len(), reuse, &mut exhausted) {
                 break;
             }
@@ -3571,9 +6312,6 @@ fn apply_call_bindings_pipeline_step_with_receipts(
                 return (output, output_reservation, true, false);
             }
 
-            let PipelineValue::CallShape(value) = &row.value else {
-                unreachable!("call_bindings accepts only call-shape rows");
-            };
             // Binding rows keep no artifact handle, so the previous caller
             // file's artifact is released before the next file loads.
             let caller_file = &value.report.outcome.file;
@@ -3599,6 +6337,7 @@ fn apply_call_bindings_pipeline_step_with_receipts(
                         has_non_utf8_refusal: false,
                         refusal_sites: Default::default(),
                         call_relation_facts: None,
+                        undecided_call_sites: Default::default(),
                         uses_omissions: Vec::new(),
                         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
                         related: Vec::new(),
@@ -3607,9 +6346,9 @@ fn apply_call_bindings_pipeline_step_with_receipts(
                         impact: CodeQueryDiagnosticImpact::Incomplete,
                         branch: Vec::new(),
                         language: "workspace",
-                        message:
-                            "call_bindings requires WorkspaceAnalyzer-backed dispatch services"
-                                .to_string(),
+                        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                            "call_bindings requires WorkspaceAnalyzer-backed dispatch services",
+                        ),
                         exhausted_roots: Vec::new(),
                         withheld_rows_path: None,
                         step_index: None,
@@ -3619,6 +6358,10 @@ fn apply_call_bindings_pipeline_step_with_receipts(
                     })
                 });
             }
+            if skipped_files.contains_key(caller_file) {
+                continue;
+            }
+            let admission_marker = semantic.as_ref().map(|s| s.call_binding_admission_marker());
             let indexed = indexed_declarations
                 .as_deref_mut()
                 .expect("semantic declaration index exists");
@@ -3631,6 +6374,7 @@ fn apply_call_bindings_pipeline_step_with_receipts(
                         semantic.as_mut(),
                         indexed,
                         memo,
+                        selected_batches.get(caller_file),
                         occurrence_cache,
                         environment_cache,
                         identity_request,
@@ -3641,6 +6385,7 @@ fn apply_call_bindings_pipeline_step_with_receipts(
                     )
                 });
 
+            let admission_marker = admission_marker.map(|proof| proof.finish());
             if let Some(instrumentation) = instrumentation.as_deref_mut() {
                 instrumentation.relation_expansions = instrumentation
                     .relation_expansions
@@ -3648,7 +6393,42 @@ fn apply_call_bindings_pipeline_step_with_receipts(
             }
             let row_exhausted = semantic
                 .as_ref()
-                .is_some_and(|service| service.work().budget_exhausted);
+                .is_some_and(|service| service.current_budget_exhausted());
+
+            if row_exhausted
+                && let (Some(service), Some(marker)) = (semantic.as_mut(), admission_marker)
+                && service.skip_oversized_call_binding_file(caller_file, marker)
+            {
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                if !skipped_files.contains_key(caller_file) {
+                    // Skips follow the stable sorted input rows, so the
+                    // sequence of admissions and table growth is deterministic.
+                    let charge = reserve_query_bytes(
+                        seed_cache,
+                        &mut skipped_reservation,
+                        caller_file.retained_heap_bytes(),
+                    )
+                    .and_then(|()| {
+                        reserve_map_insert(&mut skipped_files, seed_cache, &mut skipped_reservation)
+                    });
+                    if let Err(exceeded) = charge {
+                        push_memory_budget_diagnostic(
+                            diagnostics,
+                            exceeded,
+                            "call_bindings_skipped_files",
+                        );
+                        // dual-write: reuse
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        return (Vec::new(), MemoryReservation::empty(), true, true);
+                    }
+                    skipped_files.insert(caller_file.clone(), ());
+                }
+                truncated = true;
+                continue;
+            }
 
             for expansion in expansions {
                 if !expansion.budgeted
@@ -3737,7 +6517,12 @@ fn apply_call_bindings_pipeline_step_with_receipts(
                 u64::try_from(index_bytes).unwrap_or(u64::MAX);
         }
 
-        (output, output_reservation, exhausted, exhausted)
+        (
+            output,
+            output_reservation,
+            exhausted,
+            exhausted || truncated,
+        )
     };
     if let Some(receipts) = receipts {
         // Definition lookup is only the first part of binding construction.
@@ -3782,10 +6567,16 @@ fn file_of_pipeline_value(value: &PipelineValue) -> Option<&ProjectFile> {
         }
         PipelineValue::FailureHandlerState(value) => Some(&value.file),
         PipelineValue::BranchRelation(value) => Some(&value.file),
+        PipelineValue::Directive(value) => Some(&value.file),
         PipelineValue::CppExpression(value) => Some(&value.file),
         PipelineValue::LoopRelation(value) => Some(&value.file),
         PipelineValue::StatementReachability(value) => Some(&value.file),
         PipelineValue::PendingCleanupFlow(value) => Some(&value.file),
+        // Only a proven endpoint is a positive file. A terminal row (no
+        // endpoint) is either a conclusive exclusion or an incomplete read;
+        // its incompleteness is already reported by the keyed-read step, and
+        // projecting it would turn a non-input into a positive file match.
+        PipelineValue::RuntimeKeyedReadValue(value) => value.endpoint.as_ref().map(|_| &value.file),
         PipelineValue::StructuralMatch(seed) => Some(&seed.file),
         PipelineValue::Declaration(declaration) => Some(declaration.unit.source()),
         PipelineValue::AbsentMemberFinding(finding) => Some(finding.file()),
@@ -3854,6 +6645,24 @@ fn file_of_pipeline_value(value: &PipelineValue) -> Option<&ProjectFile> {
     }
 }
 
+fn close_external_callee_window(
+    memo: &mut crate::analyzer::usages::call_relations::CallBindingCache,
+    step: &QueryStep,
+    file: Option<&ProjectFile>,
+) {
+    match step {
+        QueryStep::ExactExternalCallee(Some(_)) => memo.release_targeted_external_session(),
+        QueryStep::ExactExternalCallee(None) => {}
+        _ => unreachable!("only external callee selectors open this window"),
+    }
+    // Both forms can open the file's scalar session: the untargeted form
+    // always, and the targeted form when a repeated call span falls back
+    // after its prefetched entry was consumed.
+    if let Some(file) = file {
+        memo.release_untargeted_external_session(file);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_pipeline_step_general<'a>(
     analyzer: &'a dyn IAnalyzer,
@@ -3861,7 +6670,10 @@ fn apply_pipeline_step_general<'a>(
     workspace: Option<&'a WorkspaceAnalyzer>,
     access_mode: StructuralAccessMode,
     step: &QueryStep,
-    diagnostic_relation_predicates: &[QueryRowPredicate],
+    site_filter: bool,
+    python_receiver_demand: PythonReceiverDemand,
+    call_binding_filter: Option<&ResolvedCallFilter>,
+    diagnostic_relevance_predicates: &[QueryRowPredicate],
     rows: Vec<PipelineRow>,
     input_reservation: &mut MemoryReservation,
     import_graph: Option<DirectImportAccess<'_>>,
@@ -3870,6 +6682,7 @@ fn apply_pipeline_step_general<'a>(
     call_cache: &mut CallTraversalCache,
     occurrence_cache: &mut OccurrenceTraversalCache,
     environment_cache: &mut EnvironmentTraversalCache,
+    script_modules: &HashMap<ProjectFile, &'static str>,
     materialization_cache: &mut materialization::MaterializationTraversalCache,
     edge_cache: &mut EdgeTraversalCache,
     flow_state_cache: &mut FlowStateTraversalCache<'a>,
@@ -3905,6 +6718,7 @@ fn apply_pipeline_step_general<'a>(
     receiver_service_slot: &mut Option<ReceiverQueryService<'a>>,
     semantic: &mut Option<SemanticQueryContext<'_>>,
     budget: &mut CodeQueryExecutionBudget,
+    seed_scan_ledger: &mut SeedScanLedger,
     input_incomplete: bool,
     compute_depth_bound_status: bool,
     depth_bound_status: &mut Option<DepthBoundStatus>,
@@ -3922,9 +6736,12 @@ fn apply_pipeline_step_general<'a>(
     reaches_demand: Option<ReachesStepDemand<'_>>,
     memory_budget: &Arc<ExecutionMemoryBudget>,
     seed_cache: &mut SeedMemo,
+    mut producer_unknown: Option<&mut bool>,
 ) -> (Vec<PipelineRow>, MemoryReservation, bool, bool) {
+    let mut guarded_path_sink = guarded_paths::DiagnosticSink::default();
     let max_pipeline_rows = limits.max_pipeline_rows;
     let mut python_fact_diagnostics = PythonFactDiagnostics::new(diagnostics);
+    let mut resolved_value_failed_languages = BTreeSet::new();
     let has_input_rows = !rows.is_empty();
     let dynamic_import_seed_files = (step == &QueryStep::ImportsOf).then(|| {
         let mut files = rows
@@ -3938,6 +6755,9 @@ fn apply_pipeline_step_general<'a>(
         files.dedup();
         files
     });
+    // Only consecutive seeds from the same file retain syntax and declaration indexes.
+    let mut directive_syntax_cache = None;
+    let mut directive_declaration_indexes = directives::DirectiveDeclarationIndexes::default();
     let mut output = Vec::new();
     let mut output_reservation = MemoryReservation::new(memory_budget.clone());
     let mut index_reservation = MemoryReservation::new(memory_budget.clone());
@@ -3967,8 +6787,12 @@ fn apply_pipeline_step_general<'a>(
     > = HashMap::default();
     let mut exhausted = false;
     let mut receiver_truncated = false;
-    let mut filter_witnessed_candidate = false;
-    let mut filter_selected_candidate = false;
+    let mut scratch_refused = false;
+    // Keep every witnessed undecided row, independently of selected rows in
+    // the same file. The carrier bounds distinct sites and records overflow.
+    let mut filter_undecided: BTreeMap<ProjectFile, UndecidedWitnessBuilder> = BTreeMap::new();
+    let mut display_pool = GapDisplayPool::default();
+    let mut witness_memory_loss = None;
     let receiver_service = if matches!(
         step,
         QueryStep::ReceiverTargets(_)
@@ -4002,6 +6826,7 @@ fn apply_pipeline_step_general<'a>(
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
+                    undecided_call_sites: Default::default(),
                     uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Content,
                     related: Vec::new(),
@@ -4010,7 +6835,7 @@ fn apply_pipeline_step_general<'a>(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "workspace",
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "{} requires WorkspaceAnalyzer-backed semantic services",
                         step.label()
                     ),
@@ -4030,11 +6855,7 @@ fn apply_pipeline_step_general<'a>(
     // identity to filter, so only a step that has rows needs the identity.
     if let QueryStep::ResolvedCall(filter) = step
         && has_input_rows
-        && (filter.resolves_to.effective_identity().is_none()
-            || filter
-                .receiver_type
-                .as_ref()
-                .is_some_and(|receiver| !resolved_call_receiver_is_resolved(receiver)))
+        && !filter.identities_are_resolved()
     {
         push_diagnostic_with(diagnostics, || {
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
@@ -4043,20 +6864,27 @@ fn apply_pipeline_step_general<'a>(
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
+                undecided_call_sites: Default::default(),
                 uses_omissions: Vec::new(),
-            incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
-            related: Vec::new(),
-            source: None,
-            code: CodeQueryDiagnosticCode::InvalidPlan,
-            impact: CodeQueryDiagnosticImpact::Invalid,
-            branch: Vec::new(),
-            language: "workspace",
-            message: "resolved_call contains a qualified locator or receiver family that was not resolved at a loaded-policy boundary"
-                .to_owned(),
-            exhausted_roots: Vec::new(),
-            withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
-        })
+                incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
+                    brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
+                ),
+                related: Vec::new(),
+                source: None,
+                code: CodeQueryDiagnosticCode::InvalidPlan,
+                impact: CodeQueryDiagnosticImpact::Invalid,
+                branch: Vec::new(),
+                language: "workspace",
+                message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "resolved_call contains a qualified locator or receiver family that was not resolved at a loaded-policy boundary",
+                ),
+                exhausted_roots: Vec::new(),
+                withheld_rows_path: None,
+                step_index: None,
+                step_op: None,
+                no_rows_reason: None,
+                cause_codes: Vec::new(),
+            })
         });
         return (Vec::new(), output_reservation, true, false);
     }
@@ -4071,6 +6899,7 @@ fn apply_pipeline_step_general<'a>(
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
+                undecided_call_sites: Default::default(),
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
                     brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
@@ -4081,8 +6910,9 @@ fn apply_pipeline_step_general<'a>(
                 impact: CodeQueryDiagnosticImpact::Invalid,
                 branch: Vec::new(),
                 language: "workspace",
-                message: "resolved_value requires a loaded-policy identity and exact proof"
-                    .to_owned(),
+                message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "resolved_value requires a loaded-policy identity and exact proof",
+                ),
                 exhausted_roots: Vec::new(),
                 withheld_rows_path: None,
                 step_index: None,
@@ -4105,6 +6935,10 @@ fn apply_pipeline_step_general<'a>(
         .as_ref()
         .is_some_and(SemanticQueryContext::can_start_artifact_windows);
     let window_call_effect_artifacts = matches!(step, QueryStep::CallEffects)
+        && semantic
+            .as_ref()
+            .is_some_and(SemanticQueryContext::can_start_artifact_windows);
+    let window_lock_artifacts = matches!(step, QueryStep::LocksHeldAt)
         && semantic
             .as_ref()
             .is_some_and(SemanticQueryContext::can_start_artifact_windows);
@@ -4155,22 +6989,61 @@ fn apply_pipeline_step_general<'a>(
     };
     let window_semantic_artifacts = window_procedure_artifacts
         || window_call_effect_artifacts
+        || window_lock_artifacts
         || window_result_contract_artifacts
         || window_result_subject_artifacts
         || window_decorated_parameter_artifacts;
     let mut rows = rows;
-    let input_order = window_procedure_artifacts.then(|| {
-        rows.iter()
-            .enumerate()
-            .map(|(index, row)| (row.value.key(), index))
-            .collect::<HashMap<_, _>>()
-    });
+    // Conservative: the Arc backing may also be charged by the live input
+    // row; after release this charge keeps it covered.
+    let mut order_reservation = MemoryReservation::new(memory_budget.clone());
+    let mut input_order = window_procedure_artifacts.then(HashMap::default);
+    if let Some(order) = &mut input_order {
+        // Every possible key comes from an input row. Reserving all row keys
+        // also covers duplicates without constructing a temporary key index.
+        let key_bytes = rows.iter().fold(0_usize, |bytes, row| {
+            bytes.saturating_add(
+                memory_accounting::pipeline_key_bytes(&row.value.key())
+                    .saturating_sub(std::mem::size_of::<(PipelineKey, usize)>() + 16),
+            )
+        });
+        #[cfg(test)]
+        let _pressure = e1a_pressure("pipeline_input_order", memory_budget);
+        if let Err(exceeded) = reserve_final_map(
+            order,
+            seed_cache,
+            &mut order_reservation,
+            rows.len(),
+            key_bytes,
+        ) {
+            push_memory_budget_diagnostic(diagnostics, exceeded, "pipeline_input_order");
+            // dual-write: reuse
+            analyzer.mark_execution_dependent();
+            reuse.join_in(EXECUTION_DEPENDENT);
+            return (Vec::new(), output_reservation, true, true);
+        }
+        for (index, row) in rows.iter().enumerate() {
+            order.insert(row.value.key(), index);
+        }
+    }
     let mut output_order: HashMap<PipelineKey, (usize, usize)> = HashMap::default();
-    #[derive(Default)]
     struct UndecidedPredicateSites {
         details: BTreeSet<String>,
         sites: BTreeSet<String>,
+        incompleteness: Incompleteness,
+        ambiguity_sites: BTreeSet<CodeQueryAmbiguitySite>,
     }
+    impl Default for UndecidedPredicateSites {
+        fn default() -> Self {
+            Self {
+                details: BTreeSet::new(),
+                sites: BTreeSet::new(),
+                incompleteness: Incompleteness::Content,
+                ambiguity_sites: BTreeSet::new(),
+            }
+        }
+    }
+    let mut undecided_reservation = MemoryReservation::new(memory_budget.clone());
     let mut undecided_predicate_sites: BTreeMap<_, UndecidedPredicateSites> = BTreeMap::new();
     let window_result_contract_candidates = matches!(step, QueryStep::ResultContractCalls);
     let window_native_cpp_dispatch = matches!(step, QueryStep::CallResultObligations);
@@ -4179,15 +7052,29 @@ fn apply_pipeline_step_general<'a>(
         || window_native_cpp_dispatch;
     let sort_artifact_rows = window_procedure_artifacts
         || window_call_effect_artifacts
+        || window_lock_artifacts
         || sort_result_contract_rows
         || window_result_subject_artifacts
         || window_decorated_parameter_artifacts;
     let release_effect_file_windows = window_procedure_artifacts
         || window_call_effect_artifacts
+        || window_lock_artifacts
         || sort_result_contract_rows
         || window_result_subject_artifacts;
     if sort_artifact_rows {
-        rows.sort_by(|left, right| {
+        let mut sort_scratch = MemoryReservation::new(memory_budget.clone());
+        if let Err(exceeded) = reserve_query_bytes(
+            seed_cache,
+            &mut sort_scratch,
+            stable_sort_scratch_bytes(rows.len()),
+        ) {
+            push_memory_budget_diagnostic(diagnostics, exceeded, "artifact_window_sort");
+            // dual-write: reuse
+            analyzer.mark_execution_dependent();
+            reuse.join_in(EXECUTION_DEPENDENT);
+            return (Vec::new(), output_reservation, true, true);
+        }
+        stable_sort_with_reserved_scratch(&mut rows, &sort_scratch, |left, right| {
             semantic_artifact_window_file(&left.value, step)
                 .cmp(&semantic_artifact_window_file(&right.value, step))
         });
@@ -4200,10 +7087,11 @@ fn apply_pipeline_step_general<'a>(
 
     let mut indexed_declarations = indexed_declarations;
     let mut call_depth_probe = CallDepthProbeInput::for_consumer(compute_depth_bound_status);
+    call_depth_probe.collect_filtered_uncertainty = producer_unknown.is_some();
     // Dropped upstream seeds can hide a shorter path or a frontier target's
     // bounded membership, even when this traversal itself finishes.
     call_depth_probe.undecided = input_incomplete;
-    if matches!(step, QueryStep::CallShape) {
+    let selected_python_callees = if matches!(step, QueryStep::CallShape) {
         call_cache
             .bindings
             .read_mut(&memo_attribution(analyzer), |memo| {
@@ -4217,8 +7105,13 @@ fn apply_pipeline_step_general<'a>(
                     memo,
                     cancellation,
                 )
-            });
-    }
+            })
+    } else {
+        HashMap::default()
+    };
+    let mut exact_external_targets = HashMap::default();
+    let mut prefetched_external_sites = HashSet::default();
+    let mut external_window_file = None;
     // Definition batches per file for this step's builtin rows (#14591).
     let mut builtin_definitions = matches!(step, QueryStep::PythonBuiltinIdentity).then(|| {
         python_rule_facts::PythonBuiltinDefinitions::for_rows(
@@ -4233,10 +7126,387 @@ fn apply_pipeline_step_general<'a>(
         )
     });
     let op_bytes = memory_accounting::query_step_heap_bytes(step);
+    #[cfg(any(test, feature = "test-support"))]
+    if matches!(step, QueryStep::CallShape) {
+        let probe = call_cache
+            .binding_candidate_probe
+            .as_ref()
+            .map(|probe| probe.target_lookup_counter());
+        call_cache
+            .bindings
+            .read_mut(&memo_attribution(analyzer), |memo| {
+                memo.set_target_lookup_probe_for_test(probe);
+            });
+    }
+    let isolated_rust_refinement = call_cache.call_binding_receipts.is_none();
+    let mut target_name = None;
+    let mut deferred_defaults = DeferredDeclaredDefaults::new();
+    let mut deferral_disabled = false;
+    // Evaluate site predicates in one admitted file window at a time, then
+    // consume their decisions in original input order (including output caps).
+    let filter_sources = std::cell::RefCell::new(scalar_projection::ScalarSourceCache::new(
+        memory_budget.clone(),
+    ));
+    let mut filter_decisions = if let QueryStep::Filter(predicates) = step {
+        if site_filter {
+            let mut values_reservation = MemoryReservation::new(memory_budget.clone());
+            let field_capacity = predicates.len().saturating_mul(2);
+            if let Err(error) = reserve_query_bytes(
+                seed_cache,
+                &mut values_reservation,
+                field_capacity.saturating_mul(std::mem::size_of::<&str>()),
+            ) {
+                push_memory_budget_diagnostic(diagnostics, error, "pipeline_step");
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), output_reservation, true, false);
+            }
+            let mut fields = Vec::<&str>::with_capacity(field_capacity);
+            for predicate in predicates {
+                for field in
+                    std::iter::once(predicate.field.as_str()).chain(match &predicate.operand {
+                        QueryRowPredicateOperand::Field(field) => Some(field.as_str()),
+                        _ => None,
+                    })
+                {
+                    if fields.contains(&field) {
+                        continue;
+                    }
+                    let mut is_site = false;
+                    for row in &rows {
+                        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                            return (Vec::new(), output_reservation, true, false);
+                        }
+                        if predicate_site_leaf(row, field).is_some() {
+                            is_site = true;
+                            break;
+                        }
+                    }
+                    if is_site {
+                        fields.push(field);
+                    }
+                }
+            }
+            #[cfg(test)]
+            SITE_FILTER_COLUMNS.with(|count| count.set(fields.len()));
+            let count = rows.len().saturating_mul(fields.len());
+            let bytes = count.saturating_mul(
+                std::mem::size_of::<Option<PredicateSiteValue>>()
+                    + std::mem::size_of::<(Option<&ProjectFile>, usize, usize)>(),
+            );
+            if let Err(error) = reserve_query_bytes(seed_cache, &mut values_reservation, bytes) {
+                push_memory_budget_diagnostic(diagnostics, error, "pipeline_step");
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), output_reservation, true, false);
+            }
+            let mut values = Vec::with_capacity(count);
+            values.resize_with(count, || None);
+            let mut demands = Vec::with_capacity(count);
+            for (index, row) in rows.iter().enumerate() {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return (Vec::new(), output_reservation, true, false);
+                }
+                for (field_index, field) in fields.iter().enumerate() {
+                    if let Some(leaf) = predicate_site_leaf(row, field) {
+                        demands.push((terminal_source_file(&leaf.value), index, field_index));
+                    }
+                }
+            }
+            let order = match scalar_projection::group_site_items(
+                &demands,
+                |demand| demand.0,
+                memory_budget.clone(),
+                seed_cache,
+                cancellation,
+            ) {
+                Ok(order) => order,
+                Err(scalar_projection::SiteReadError::Cancelled) => {
+                    return (Vec::new(), output_reservation, true, false);
+                }
+                Err(scalar_projection::SiteReadError::Halted) => {
+                    unreachable!("grouping does not acquire facts")
+                }
+                Err(scalar_projection::SiteReadError::Memory(error)) => {
+                    push_memory_budget_diagnostic(diagnostics, error, "pipeline_step");
+                    // dual-write: reuse
+                    analyzer.mark_execution_dependent();
+                    reuse.join_in(EXECUTION_DEPENDENT);
+                    return (Vec::new(), output_reservation, true, false);
+                }
+            };
+            let mut cache = scalar_projection::SiteValueCache::new(memory_budget.clone());
+            for &position in &order.indices {
+                let (_, index, field_index) = demands[position];
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return (Vec::new(), output_reservation, true, false);
+                }
+                let mut access = PredicateSiteAccess {
+                    cache: &mut cache,
+                    seed_cache,
+                    cancellation,
+                    acquisition: Some(scalar_projection::SiteAcquisition {
+                        budget,
+                        scan_ledger: Some(seed_scan_ledger),
+                        limits,
+                        diagnostics,
+                        cache_profile,
+                    }),
+                };
+                let value = match predicate_site_value(
+                    analyzer,
+                    &rows[index],
+                    fields[field_index],
+                    &mut access,
+                    &mut values_reservation,
+                ) {
+                    Ok(value) => value,
+                    Err(scalar_projection::SiteReadError::Cancelled) => {
+                        return (Vec::new(), output_reservation, true, false);
+                    }
+                    Err(scalar_projection::SiteReadError::Halted) => {
+                        // dual-write: reuse
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        return (Vec::new(), output_reservation, true, false);
+                    }
+                    Err(scalar_projection::SiteReadError::Memory(error)) => {
+                        push_memory_budget_diagnostic(diagnostics, error, "pipeline_step");
+                        // dual-write: reuse
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        return (Vec::new(), output_reservation, true, false);
+                    }
+                };
+                values[index * fields.len() + field_index] = value;
+            }
+            drop(cache);
+            drop(order);
+            drop(demands);
+            let mut reservation = MemoryReservation::new(memory_budget.clone());
+            let bytes = rows
+                .len()
+                .saturating_mul(std::mem::size_of::<Option<Result<RowPredicateMatch, String>>>());
+            #[cfg(test)]
+            let decision_pressure = e1a_pressure("pipeline_filter_decisions", memory_budget);
+            if let Err(error) = reserve_query_bytes(seed_cache, &mut reservation, bytes) {
+                push_memory_budget_diagnostic(diagnostics, error, "pipeline_filter_decisions");
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), output_reservation, true, true);
+            }
+            #[cfg(test)]
+            drop(decision_pressure);
+            let mut decisions = Vec::with_capacity(rows.len());
+            assert!(decisions.capacity() <= rows.len());
+            for (index, row) in rows.iter().enumerate() {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return (Vec::new(), output_reservation, true, false);
+                }
+                let prepared = PreparedPredicateSites {
+                    fields: &fields,
+                    values: &values[index * fields.len()..(index + 1) * fields.len()],
+                };
+                let decision = row_predicates_match_with_sites(
+                    analyzer,
+                    row,
+                    predicates,
+                    Some(&prepared),
+                    Some(&filter_sources),
+                );
+                let bytes = match &decision {
+                    Ok(RowPredicateMatch::Undecided(reasons)) => reasons
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<RowPredicateReason>())
+                        .saturating_add(reasons.iter().fold(0_usize, |bytes, reason| {
+                            bytes
+                                .saturating_add(reason.field.capacity())
+                                .saturating_add(reason.sentinel.capacity())
+                                .saturating_add(reason.detail.capacity())
+                        })),
+                    Err(message) => message.capacity(),
+                    _ => 0,
+                };
+                filter_sources.borrow_mut().clear();
+                if let Err(error) = reserve_query_bytes(seed_cache, &mut reservation, bytes) {
+                    push_memory_budget_diagnostic(diagnostics, error, "pipeline_filter_decisions");
+                    // dual-write: reuse
+                    analyzer.mark_execution_dependent();
+                    reuse.join_in(EXECUTION_DEPENDENT);
+                    return (Vec::new(), output_reservation, true, true);
+                }
+                decisions.push(Some(decision));
+            }
+            drop(values);
+            drop(values_reservation);
+            Some((decisions.into_iter(), reservation))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // Prepare each report once in file order, then apply the memo in input order.
+    let mut sibling_decisions: HashMap<
+        *const crate::analyzer::usages::call_binding::CallBindingReport,
+        (SiblingArgumentDecision, bool),
+    > = HashMap::default();
+    let mut sibling_decision_reservation = MemoryReservation::new(memory_budget.clone());
+    if let QueryStep::SiblingArgument {
+        selector,
+        predicates,
+    } = step
+    {
+        let order = match scalar_projection::group_site_items(
+            &rows,
+            |row| match &row.value {
+                PipelineValue::CallBinding(value) => Some(value.file()),
+                _ => None,
+            },
+            memory_budget.clone(),
+            seed_cache,
+            cancellation,
+        ) {
+            Ok(order) => order,
+            Err(scalar_projection::SiteReadError::Memory(error)) => {
+                push_memory_budget_diagnostic(diagnostics, error, "sibling_argument");
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), output_reservation, true, false);
+            }
+            Err(
+                scalar_projection::SiteReadError::Cancelled
+                | scalar_projection::SiteReadError::Halted,
+            ) => {
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), output_reservation, true, false);
+            }
+        };
+        let mut sibling_site_cache = scalar_projection::SiteValueCache::new(memory_budget.clone());
+        for &index in &order.indices {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return (Vec::new(), output_reservation, true, false);
+            }
+            let row = &rows[index];
+            let PipelineValue::CallBinding(value) = &row.value else {
+                continue;
+            };
+            let key = Arc::as_ptr(&value.site.report);
+            if sibling_decisions.contains_key(&key) {
+                continue;
+            }
+            // Charge each distinct report's full uniqueness and actual
+            // lookup scans exactly once, before carrying out the work.
+            let work = value
+                .site
+                .report
+                .rows
+                .len()
+                .saturating_add(value.site.shape.report.arguments.len());
+            let projected = local_value::project_work(*budget, work, 0);
+            if !local_value::work_fits(&projected, limits) {
+                push_budget_diagnostic(
+                    diagnostics,
+                    &projected,
+                    limits,
+                    Some(budget),
+                    "sibling_argument",
+                );
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), output_reservation, true, false);
+            }
+            if let Err(error) = reserve_query_bytes(
+                seed_cache,
+                &mut sibling_decision_reservation,
+                2 * std::mem::size_of::<(
+                    *const crate::analyzer::usages::call_binding::CallBindingReport,
+                    (SiblingArgumentDecision, bool),
+                )>(),
+            ) {
+                push_memory_budget_diagnostic(diagnostics, error, "sibling_argument");
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                return (Vec::new(), output_reservation, true, false);
+            }
+            budget.fact_nodes = projected.fact_nodes;
+            let mut reservation = MemoryReservation::new(memory_budget.clone());
+            let mut access = PredicateSiteAccess {
+                cache: &mut sibling_site_cache,
+                seed_cache,
+                cancellation,
+                acquisition: Some(scalar_projection::SiteAcquisition {
+                    budget,
+                    scan_ledger: Some(seed_scan_ledger),
+                    limits,
+                    diagnostics,
+                    cache_profile,
+                }),
+            };
+            let result = sibling_argument_decision(
+                analyzer,
+                row,
+                value,
+                selector,
+                predicates,
+                &mut access,
+                &mut reservation,
+            );
+            if let Ok(ref decision) = result {
+                if let SiblingArgumentDecision::ReadUnknown(reason) = decision {
+                    let bytes = memory_accounting::row_field_unknown_reason_bytes(reason)
+                        .saturating_add(2 * std::mem::size_of::<usize>());
+                    if let Err(error) =
+                        reserve_query_bytes(seed_cache, &mut sibling_decision_reservation, bytes)
+                    {
+                        push_memory_budget_diagnostic(diagnostics, error, "sibling_argument");
+                        // dual-write: reuse
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        return (Vec::new(), output_reservation, true, false);
+                    }
+                }
+                sibling_decisions.insert(key, (decision.clone(), false));
+            }
+            match result {
+                Ok(_) => {}
+                Err(scalar_projection::SiteReadError::Memory(error)) => {
+                    push_memory_budget_diagnostic(diagnostics, error, "sibling_argument");
+                    // dual-write: reuse
+                    analyzer.mark_execution_dependent();
+                    reuse.join_in(EXECUTION_DEPENDENT);
+                    return (Vec::new(), output_reservation, true, false);
+                }
+                Err(
+                    scalar_projection::SiteReadError::Cancelled
+                    | scalar_projection::SiteReadError::Halted,
+                ) => {
+                    // dual-write: reuse
+                    analyzer.mark_execution_dependent();
+                    reuse.join_in(EXECUTION_DEPENDENT);
+                    return (Vec::new(), output_reservation, true, false);
+                }
+            }
+        }
+    }
+    let mut family_demand = None;
     let mut rows = rows.into_iter();
     // The strongest absent-member tier is known only after equal findings
     // from every procedure root have merged below.
     let merge_absent_member_findings_before_filter = matches!(step, QueryStep::AbsentMember(_));
+    let resolved_value_scope =
+        matches!(step, QueryStep::ResolvedValue(_)).then(|| AnalyzerQueryScope::new(analyzer));
+    let mut resolved_value_context = resolved_value_scope
+        .as_ref()
+        .map(|scope| resolved_value::ValueIdentityStepContext::new(analyzer, scope.token()));
     'rows: while let Some(mut row) = rows.next() {
         if !merge_absent_member_findings_before_filter
             && !max_step_outputs.allows_next(output.len(), reuse, &mut exhausted)
@@ -4263,9 +7533,108 @@ fn apply_pipeline_step_general<'a>(
             if let Some(semantic) = semantic.as_mut() {
                 semantic.release_definition_operations();
             }
+            if matches!(step, QueryStep::ExactExternalCallee(_)) {
+                call_cache
+                    .bindings
+                    .read_mut(&memo_attribution(analyzer), |memo| {
+                        close_external_callee_window(memo, step, external_window_file.as_ref())
+                    });
+            }
             reuse.join_in(member_step.reuse);
             reuse.join_in(python_import_site_cache.reuse);
             return (output, output_reservation, true, receiver_truncated);
+        }
+        if matches!(step, QueryStep::ExactExternalCallee(_))
+            && let PipelineValue::CallShape(value) = &row.value
+        {
+            let outcome = &value.report.outcome;
+            let file = &outcome.file;
+            if external_window_file
+                .as_ref()
+                .is_some_and(|previous| previous != file)
+            {
+                call_cache
+                    .bindings
+                    .read_mut(&memo_attribution(analyzer), |memo| {
+                        close_external_callee_window(memo, step, external_window_file.as_ref())
+                    });
+                prefetched_external_sites.clear();
+                external_window_file = None;
+            }
+            if file.language() == Language::Rust && external_window_file.is_none() {
+                external_window_file = Some(file.clone());
+            }
+            if matches!(step, QueryStep::ExactExternalCallee(Some(_)))
+                && file.language() == Language::Rust
+                && !prefetched_external_sites.contains(&(file.clone(), outcome.range))
+            {
+                let count =
+                    crate::analyzer::usages::call_relations::MAX_CPP_DISPATCH_PREFETCH_SITES;
+                let mut spans = vec![outcome.range];
+                for next in rows.as_slice().iter().take(count.saturating_sub(1)) {
+                    let PipelineValue::CallShape(next) = &next.value else {
+                        break;
+                    };
+                    if next.report.outcome.file != *file {
+                        break;
+                    }
+                    spans.push(next.report.outcome.range);
+                }
+                spans.sort();
+                spans.dedup();
+                prefetched_external_sites.extend(spans.iter().map(|span| (file.clone(), *span)));
+                call_cache
+                    .bindings
+                    .read_mut(&memo_attribution(analyzer), |memo| {
+                        memo.prefetch_complete_external_dispatches(
+                            analyzer,
+                            file,
+                            &spans,
+                            cancellation,
+                        )
+                    });
+            }
+        }
+        // Only inspect rows that reached this step's limits and cancellation gate.
+        if matches!(step, QueryStep::CallShape)
+            && call_binding_filter.is_some()
+            && call_cache.call_binding_receipts.is_none()
+            && code_row_file(&row.value).language() == Language::Rust
+        {
+            let file = code_row_file(&row.value);
+            let facts = match &row.value {
+                PipelineValue::StructuralMatch(seed) => Arc::clone(&seed.facts),
+                _ => match receiver::receiver_facts_for_pipeline_row(
+                    analyzer,
+                    &row.traces,
+                    file,
+                    receiver_facts,
+                    budget,
+                    limits,
+                    cancellation,
+                    diagnostics,
+                    cache_profile,
+                ) {
+                    PipelineReceiverFacts::Available(facts, _) => facts,
+                    PipelineReceiverFacts::Unavailable => {
+                        release_input_row(row, input_reservation);
+                        continue;
+                    }
+                    PipelineReceiverFacts::Halted => {
+                        return (output, output_reservation, true, receiver_truncated);
+                    }
+                },
+            };
+            if let Some(outcome) = call_shape::facts_only_rust_outcome(&row, &facts) {
+                let target = target_name.get_or_insert_with(|| {
+                    call_binding_filter
+                        .and_then(|filter| attested_callable_name(analyzer, &filter.resolves_to))
+                });
+                if method_call_proven_different(&outcome, target.as_ref()) {
+                    release_input_row(row, input_reservation);
+                    continue;
+                }
+            }
         }
         let mut opened_result_contract_file = false;
         if sort_artifact_rows {
@@ -4361,53 +7730,185 @@ fn apply_pipeline_step_general<'a>(
         }
         if let QueryStep::Filter(predicates) = step {
             let withheld_rows_path = || {
-                if predicates
-                    .iter()
-                    .any(|predicate| predicate_reads_occurrence_target(&row, predicate))
+                if matches!(row.value, PipelineValue::Pair(_))
+                    || predicates
+                        .iter()
+                        .any(|predicate| predicate_reads_occurrence_target(&row, predicate))
                 {
                     return None;
                 }
                 super::attributed_rows_path(code_row_file(&row.value))
             };
-            match row_predicates_match(analyzer, &row, predicates) {
+            let decision = match &mut filter_decisions {
+                Some((decisions, _reservation)) => {
+                    filter_sources.borrow_mut().clear();
+                    decisions
+                        .next()
+                        .expect("one decision per row")
+                        .expect("prepared decision")
+                }
+                None => row_predicates_match_with_sites(
+                    analyzer,
+                    &row,
+                    predicates,
+                    None,
+                    Some(&filter_sources),
+                ),
+            };
+            match decision {
                 Ok(RowPredicateMatch::NoMatch) => {
                     release_input_row(row, input_reservation);
                     continue;
                 }
                 Ok(RowPredicateMatch::Match) => {}
                 Ok(RowPredicateMatch::Undecided(reasons)) => {
+                    // The admitted verdict filter can withhold an open pair.
+                    // Capture its owner before the per-file diagnostic groups
+                    // multiple rows and loses their identities.
+                    if GapCapture::identical_body_owners_enabled() {
+                        match &row.value {
+                            PipelineValue::BranchRelation(value)
+                                if value.row.relation == "identical_bodies"
+                                    && value.row.verdict == "open" =>
+                            {
+                                GapCapture::record_identical_body_owner(&value.row.owner_id);
+                            }
+                            _ => GapCapture::forget_identical_body_owners(),
+                        }
+                    }
                     let public = scalar_projection::PipelineScalarRow::new(analyzer, &row);
-                    let path = rel_path_string(code_row_file(&row.value));
-                    let Some(CodeQueryRowScalarRef::StableId(id)) = public
-                        .field("id")
-                        .expect("every typed row registers its identity")
-                    else {
-                        unreachable!("every typed row has a stable identity")
+                    let id = if matches!(row.value, PipelineValue::Pair(_)) {
+                        "paired row"
+                    } else if matches!(row.value, PipelineValue::CallSite(_)) {
+                        match public.field("site_id") {
+                            Ok(Some(CodeQueryRowScalarRef::StableId(id))) => id,
+                            _ => "call site",
+                        }
+                    } else {
+                        let Some(CodeQueryRowScalarRef::StableId(id)) = public
+                            .field("id")
+                            .expect("every native row registers its identity")
+                        else {
+                            unreachable!("every native row has a stable identity")
+                        };
+                        id
                     };
-                    let range = public.predicate_range().map(|range| {
-                        (
-                            range.start_line,
-                            range.start_column,
-                            range.end_line,
-                            range.end_column,
-                        )
-                    });
-                    let origin_path = attributed_rows_path(code_row_file(&row.value));
                     let withheld_rows_path = withheld_rows_path();
                     for reason in reasons {
-                        let group = undecided_predicate_sites
-                            .entry((
+                        let predicate = &predicates[reason.ordinal];
+                        let fields = std::iter::once(reason.field.as_str())
+                            .chain(match &predicate.operand {
+                                QueryRowPredicateOperand::Field(other) => {
+                                    Some(row_field_source(&row, other))
+                                }
+                                _ => None,
+                            })
+                            .chain(std::iter::once(row_field_source(&row, &predicate.field)));
+                        for field in fields {
+                            let location = public.predicate_location(field);
+                            let file = location.map(|(file, _)| file);
+                            let path =
+                                file.map_or_else(|| "workspace".to_string(), rel_path_string);
+                            let origin_path = file.and_then(attributed_rows_path);
+                            let range = location.and_then(|(_, range)| range).map(|range| {
+                                (
+                                    range.start_line,
+                                    range.start_column,
+                                    range.end_line,
+                                    range.end_column,
+                                )
+                            });
+                            let group_key = (
                                 reason.ordinal,
-                                reason.field,
-                                path.clone(),
+                                reason.field.clone(),
+                                path,
                                 withheld_rows_path.clone(),
-                                origin_path.clone(),
-                            ))
-                            .or_default();
-                        group.details.insert(reason.detail);
-                        group
-                            .sites
-                            .insert(format!("{id} at {range:?}, actual={:?}", reason.sentinel));
+                                origin_path,
+                                reason.execution_cause,
+                                reason.ambiguity,
+                            );
+                            let new_group = !undecided_predicate_sites.contains_key(&group_key);
+                            let group_bytes = if new_group {
+                                btree_node_charge(&undecided_predicate_sites)
+                                    .saturating_add(group_key.1.capacity())
+                                    .saturating_add(group_key.2.capacity())
+                                    .saturating_add(
+                                        group_key.3.as_ref().map_or(0, String::capacity),
+                                    )
+                                    .saturating_add(
+                                        group_key.4.as_ref().map_or(0, String::capacity),
+                                    )
+                            } else {
+                                0
+                            };
+                            #[cfg(test)]
+                            let _pressure = e1a_pressure("pipeline_predicate_sites", memory_budget);
+                            if let Err(exceeded) = reserve_query_bytes(
+                                seed_cache,
+                                &mut undecided_reservation,
+                                group_bytes,
+                            ) {
+                                push_memory_budget_diagnostic(
+                                    diagnostics,
+                                    exceeded,
+                                    "pipeline_predicate_sites",
+                                );
+                                // dual-write: reuse
+                                analyzer.mark_execution_dependent();
+                                reuse.join_in(EXECUTION_DEPENDENT);
+                                scratch_refused = true;
+                                break 'rows;
+                            }
+                            let group = undecided_predicate_sites.entry(group_key).or_default();
+                            if reason.ambiguity
+                                && let PipelineValue::Occurrence(value) = &row.value
+                            {
+                                group.ambiguity_sites.insert(CodeQueryAmbiguitySite {
+                                    path: rel_path_string(&value.row.file),
+                                    start_byte: Some(value.row.range.start_byte),
+                                    end_byte: Some(value.row.range.end_byte),
+                                    owner_fq_name: value
+                                        .row
+                                        .enclosing
+                                        .as_ref()
+                                        .map(|unit| unit.fq_name().to_string()),
+                                });
+                            }
+                            let site = format!("{id} at {range:?}, actual={:?}", reason.sentinel);
+                            let details_bytes = if group.details.contains(&reason.detail) {
+                                0
+                            } else {
+                                btree_set_node_charge(&group.details)
+                                    .saturating_add(reason.detail.len())
+                            };
+                            let site_bytes = if group.sites.contains(&site) {
+                                0
+                            } else {
+                                btree_set_node_charge(&group.sites).saturating_add(site.capacity())
+                            };
+                            if let Err(exceeded) = reserve_query_bytes(
+                                seed_cache,
+                                &mut undecided_reservation,
+                                details_bytes.saturating_add(site_bytes),
+                            ) {
+                                push_memory_budget_diagnostic(
+                                    diagnostics,
+                                    exceeded,
+                                    "pipeline_predicate_sites",
+                                );
+                                // dual-write: reuse
+                                analyzer.mark_execution_dependent();
+                                reuse.join_in(EXECUTION_DEPENDENT);
+                                scratch_refused = true;
+                                break 'rows;
+                            }
+                            group.details.insert(reason.detail.clone());
+                            group.incompleteness =
+                                group.incompleteness.combine(reason.incompleteness);
+                            group
+                                .sites
+                                .insert(format!("{id} at {range:?}, actual={:?}", reason.sentinel));
+                        }
                     }
                     release_input_row(row, input_reservation);
                     continue;
@@ -4423,6 +7924,7 @@ fn apply_pipeline_step_general<'a>(
                             has_non_utf8_refusal: false,
                             refusal_sites: Default::default(),
                             call_relation_facts: None,
+                            undecided_call_sites: Default::default(),
                             uses_omissions: Vec::new(),
                             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
                             related: Vec::new(),
@@ -4431,7 +7933,9 @@ fn apply_pipeline_step_general<'a>(
                             impact: CodeQueryDiagnosticImpact::Incomplete,
                             branch: Vec::new(),
                             language: "workspace",
-                            message: format!("filter could not read typed row evidence: {message}"),
+                            message: brokk_bifrost_core::bounded_prose!(
+                                "filter could not read typed row evidence: {message}"
+                            ),
                             exhausted_roots: Vec::new(),
                             withheld_rows_path: withheld_rows_path(),
                             step_index: None,
@@ -4455,6 +7959,7 @@ fn apply_pipeline_step_general<'a>(
                 break;
             }
             budget.pipeline_rows += 1;
+            filter_sources.borrow_mut().clear();
             match retain_row_local_step(
                 row,
                 step,
@@ -4519,7 +8024,7 @@ fn apply_pipeline_step_general<'a>(
                 let Some(loaded) = loaded else {
                     if semantic
                         .as_ref()
-                        .is_some_and(|context| context.work().budget_exhausted)
+                        .is_some_and(|context| context.current_budget_exhausted())
                     {
                         exhausted = true;
                         break;
@@ -4649,29 +8154,30 @@ fn apply_pipeline_step_general<'a>(
                 None => {
                     push_diagnostic_with(diagnostics, || {
                         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                        origin_paths: DiagnosticOriginPaths::Global,
-                        ambiguity_sites: Vec::new(),
-                        has_non_utf8_refusal: false,
-                        refusal_sites: Default::default(),
-                        call_relation_facts: None,
-                        uses_omissions: Vec::new(),
-                        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
-                        related: Vec::new(),
-                        source: None,
-                        code: CodeQueryDiagnosticCode::SemanticWorkspaceRequired,
-                        impact: CodeQueryDiagnosticImpact::Incomplete,
-                        branch: Vec::new(),
-                        language: "workspace",
-                        message:
-                            "keyed_read_value requires WorkspaceAnalyzer-backed semantic services"
-                                .to_owned(),
-                        exhausted_roots: Vec::new(),
-                        withheld_rows_path: None,
-                        step_index: None,
-                        step_op: None,
-                        no_rows_reason: None,
-                        cause_codes: Vec::new(),
-                    })
+                            origin_paths: DiagnosticOriginPaths::Global,
+                            ambiguity_sites: Vec::new(),
+                            has_non_utf8_refusal: false,
+                            refusal_sites: Default::default(),
+                            call_relation_facts: None,
+                            undecided_call_sites: Default::default(),
+                            uses_omissions: Vec::new(),
+                            incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+                            related: Vec::new(),
+                            source: None,
+                            code: CodeQueryDiagnosticCode::SemanticWorkspaceRequired,
+                            impact: CodeQueryDiagnosticImpact::Incomplete,
+                            branch: Vec::new(),
+                            language: "workspace",
+                            message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                                "keyed_read_value requires WorkspaceAnalyzer-backed semantic services",
+                            ),
+                            exhausted_roots: Vec::new(),
+                            withheld_rows_path: None,
+                            step_index: None,
+                            step_op: None,
+                            no_rows_reason: None,
+                            cause_codes: Vec::new(),
+                        })
                     });
                     (RuntimeKeyedReadResult::default(), true)
                 }
@@ -4680,7 +8186,10 @@ fn apply_pipeline_step_general<'a>(
                     {
                         Ok(outcome) => match outcome {
                             SemanticOutcome::Complete { value, .. } => (value, false),
-                            SemanticOutcome::Unproven { partial: value, .. } => (value, true),
+                            SemanticOutcome::Unproven { partial: value, .. } => {
+                                let interrupted = runtime_read_requires_interruption(&value);
+                                (value, interrupted)
+                            }
                             SemanticOutcome::Cancelled { partial, .. }
                             | SemanticOutcome::ExceededBudget { partial, .. } => {
                                 (partial.unwrap_or_default(), true)
@@ -4704,6 +8213,7 @@ fn apply_pipeline_step_general<'a>(
                                     has_non_utf8_refusal: false,
                                     refusal_sites: Default::default(),
                                     call_relation_facts: None,
+                                    undecided_call_sites: Default::default(),
                                     uses_omissions: Vec::new(),
                                     incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
                                         brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
@@ -4714,7 +8224,9 @@ fn apply_pipeline_step_general<'a>(
                                     impact: CodeQueryDiagnosticImpact::Incomplete,
                                     branch: Vec::new(),
                                     language: "workspace",
-                                    message: format!("runtime keyed-read analysis failed: {error}"),
+                                    message: brokk_bifrost_core::bounded_prose!(
+                                        "runtime keyed-read analysis failed: {error}"
+                                    ),
                                     exhausted_roots: Vec::new(),
                                     withheld_rows_path: None,
                                     step_index: None,
@@ -5074,9 +8586,55 @@ fn apply_pipeline_step_general<'a>(
                     Some(declaration.unit.terminal_name()),
                 )
             }
+            (PipelineValue::ContractCase(value), QueryStep::FileOf) => {
+                if let Some(file) = value.event_file() {
+                    if value.row.feasibility == GuardedPathFeasibility::RepresentedCfgPath {
+                        guarded_paths::push_once(
+                            diagnostics,
+                            &mut guarded_path_sink,
+                            incomplete_diagnostic(
+                                CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                                Incompleteness::Content,
+                                "workspace",
+                                brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                                    "file-of projected a contract-case row with represented_cfg_path feasibility (not SMT-decided), dropping its per-row feasibility field",
+                                ),
+                                Vec::new(),
+                            ),
+                        );
+                    }
+                    vec![pipeline_expansion(PipelineValue::File(file.clone()))]
+                } else {
+                    Vec::new()
+                }
+            }
+            (PipelineValue::GuardedPath(value), QueryStep::FileOf) => {
+                if let Some(file) = value.event_file() {
+                    if value.row.feasibility == GuardedPathFeasibility::RepresentedCfgPath {
+                        guarded_paths::push_once(
+                            diagnostics,
+                            &mut guarded_path_sink,
+                            incomplete_diagnostic(
+                                CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                                Incompleteness::Content,
+                                "workspace",
+                                brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                                    "file-of projected a guarded-path row with represented_cfg_path feasibility (not SMT-decided), dropping its per-row feasibility field",
+                                ),
+                                Vec::new(),
+                            ),
+                        );
+                    }
+                    vec![pipeline_expansion(PipelineValue::File(file.clone()))]
+                } else {
+                    Vec::new()
+                }
+            }
             (value, QueryStep::FileOf) if let Some(file) = file_of_pipeline_value(value) => {
                 vec![pipeline_expansion(PipelineValue::File(file.clone()))]
             }
+            // Terminal keyed-read rows carry no endpoint and project to no file.
+            (PipelineValue::RuntimeKeyedReadValue(_), QueryStep::FileOf) => Vec::new(),
             (PipelineValue::StructuralMatch(seed), QueryStep::ProcedureOf) => {
                 let declaration =
                     exact_callable_declaration_value(analyzer, seed, &mut enclosing_declarations);
@@ -5153,7 +8711,14 @@ fn apply_pipeline_step_general<'a>(
                                 crate::analyzer::usages::UsageProof::Proven => "proven",
                                 crate::analyzer::usages::UsageProof::Unproven => "unproven",
                             };
-                            edge.proof.label() == expected
+                            let matches = edge.proof.label() == expected;
+                            if !matches
+                                && edge.proof.label() != "proven"
+                                && let Some(unknown) = producer_unknown.as_deref_mut()
+                            {
+                                *unknown = true;
+                            }
+                            matches
                         }
                     })
                     .map(|edge| SemanticPipelineValue::Procedure(Box::new(edge.target)))
@@ -5280,9 +8845,29 @@ fn apply_pipeline_step_general<'a>(
                 .map(PipelineValue::Semantic)
                 .map(pipeline_expansion)
                 .collect(),
+            (PipelineValue::StructuralMatch(seed), QueryStep::RustMarkerImplsOf)
+                if crate::analyzer::common::language_for_file(&seed.file) != Language::Rust =>
+            {
+                // A non-Rust declaration has no Rust marker impls whichever
+                // owner it has, so its owner proof cannot withhold anything.
+                Vec::new()
+            }
             (PipelineValue::StructuralMatch(seed), QueryStep::RustMarkerImplsOf) => {
-                let declaration =
-                    enclosing_declaration_value(analyzer, seed, &mut enclosing_declarations).0;
+                let (declaration, owner_omitted) =
+                    enclosing_declaration_value(analyzer, seed, &mut enclosing_declarations);
+                // An omitted or tied owner (one file mounted as two modules)
+                // is unknown, not a declaration without marker impls.
+                if declaration.is_none()
+                    && let Some(incompleteness) = owner_omitted
+                {
+                    report_unproven_enclosing_owner(
+                        diagnostics,
+                        &mut guarded_path_sink,
+                        Language::Rust,
+                        "rust-marker-impls-of",
+                        incompleteness,
+                    );
+                }
                 match declaration {
                     Some(declaration) => rust_marker_impls::expansions(
                         analyzer,
@@ -5435,29 +9020,14 @@ fn apply_pipeline_step_general<'a>(
                     .map(pipeline_expansion)
                     .collect()
             }
-            (PipelineValue::StructuralMatch(seed), QueryStep::EnclosingDecl) => {
-                let (enclosing, projection_omitted) =
-                    enclosing_declaration_value(analyzer, seed, &mut enclosing_declarations);
-                if projection_omitted {
-                    record_semantic_omission(
-                        &mut semantic_omissions,
-                        &CodeUnit::file_scope(seed.file.clone()),
-                        "a real declaration in the seed file had no exact indexed range",
-                    );
-                    row_exhausted = true;
-                }
-                enclosing
-                    .map(PipelineValue::Declaration)
-                    .into_iter()
-                    .map(pipeline_expansion)
-                    .collect()
-            }
-            (PipelineValue::DispatchTarget(target), QueryStep::EnclosingDecl) => {
-                enclosing_declaration_for_range(
+            (value, QueryStep::EnclosingDecl)
+                if located_range_of_pipeline_value(value).is_some() =>
+            {
+                enclosing_declaration_of_located_row(
                     analyzer,
-                    &target.site.file,
-                    target.site.range,
+                    value,
                     &mut enclosing_declarations,
+                    diagnostics,
                 )
                 .map(PipelineValue::Declaration)
                 .into_iter()
@@ -5467,16 +9037,17 @@ fn apply_pipeline_step_general<'a>(
             (PipelineValue::File(file), QueryStep::ImportsOf) => {
                 let graph = import_graph.expect("import graph exists for import steps");
                 match graph.imports_of(file) {
-                    Some(imports) => imports
+                    ImportSourceRead::Complete(imports) => imports
                         .into_iter()
                         .map(PipelineValue::File)
                         .map(pipeline_expansion)
                         .collect(),
-                    None => {
+                    ImportSourceRead::Unsupported => {
                         unsupported_languages
                             .insert(crate::analyzer::common::language_for_file(file));
                         Vec::new()
                     }
+                    ImportSourceRead::Incomplete => Vec::new(),
                 }
             }
             (PipelineValue::StructuralMatch(seed), QueryStep::PythonUnsafeCyclicImport) => {
@@ -5601,6 +9172,7 @@ fn apply_pipeline_step_general<'a>(
                     max_pipeline_rows.saturating_sub(budget.pipeline_rows),
                     cancellation,
                     cache_profile,
+                    producer_unknown.as_deref_mut(),
                 );
                 row_exhausted = reference_exhausted;
                 expansions
@@ -5679,6 +9251,7 @@ fn apply_pipeline_step_general<'a>(
                     cancellation,
                     diagnostics,
                     cache_profile,
+                    producer_unknown.as_deref_mut(),
                 );
                 row_exhausted = reference_exhausted;
                 expansions
@@ -5728,10 +9301,17 @@ fn apply_pipeline_step_general<'a>(
                     diagnostics,
                     cache_profile,
                     semantic,
+                    producer_unknown.as_deref_mut(),
                 );
                 row_exhausted = call_exhausted;
                 expansions
             }
+            (PipelineValue::CallSite(site), QueryStep::LocksHeldAt) => locks::lock_held_expansions(
+                semantic
+                    .as_mut()
+                    .expect("lock query requires semantic workspace"),
+                site,
+            ),
             (PipelineValue::CallSite(site), QueryStep::CallInput(selector)) => {
                 // An unresolved (not external) target leaves the formals of
                 // written actuals unknown, so a formal selector over it cannot
@@ -5750,6 +9330,7 @@ fn apply_pipeline_step_general<'a>(
                         &site.0.callee,
                         "a retained call site's target is unresolved, so its formals are unknown",
                     );
+                    release_input_row(row, input_reservation);
                     continue;
                 }
                 if site
@@ -5759,23 +9340,33 @@ fn apply_pipeline_step_general<'a>(
                 {
                     push_diagnostic_with(diagnostics, || {
                         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                origin_paths: DiagnosticOriginPaths::Global,
-                ambiguity_sites: Vec::new(),
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-                        incompleteness: Incompleteness::Content,
-                        related: Vec::new(), source: None,
-                        code: CodeQueryDiagnosticCode::SemanticResultsOmitted,
-                        impact: CodeQueryDiagnosticImpact::Advisory,
-                        branch: Vec::new(),
-                        language: crate::analyzer::common::language_for_file(&site.0.file).config_label(),
-                        message: "call-input has no indexed declaration for an external or unresolved call target".to_string(),
-                        exhausted_roots: Vec::new(), withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
-                    })
+                            origin_paths: DiagnosticOriginPaths::Global,
+                            ambiguity_sites: Vec::new(),
+                            has_non_utf8_refusal: false,
+                            refusal_sites: Default::default(),
+                            call_relation_facts: None,
+                            undecided_call_sites: Default::default(),
+                            uses_omissions: Vec::new(),
+                            incompleteness: Incompleteness::Content,
+                            related: Vec::new(),
+                            source: None,
+                            code: CodeQueryDiagnosticCode::SemanticResultsOmitted,
+                            impact: CodeQueryDiagnosticImpact::Advisory,
+                            branch: Vec::new(),
+                            language: crate::analyzer::common::language_for_file(&site.0.file)
+                                .config_label(),
+                            message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                                "call-input has no indexed declaration for an external or unresolved call target",
+                            ),
+                            exhausted_roots: Vec::new(),
+                            withheld_rows_path: None,
+                            step_index: None,
+                            step_op: None,
+                            no_rows_reason: None,
+                            cause_codes: Vec::new(),
+                        })
                     });
+                    release_input_row(row, input_reservation);
                     continue;
                 }
                 // Rust outgoing sites (the only producer that attaches source
@@ -6101,6 +9692,8 @@ fn apply_pipeline_step_general<'a>(
                             Some(&seed.facts),
                             Some(seed.fact_match.node),
                             memo,
+                            selected_python_callees.get(&seed.file),
+                            isolated_rust_refinement,
                             receiver_facts,
                             budget,
                             limits,
@@ -6112,16 +9705,44 @@ fn apply_pipeline_step_general<'a>(
                         )
                     })
             }
-            (PipelineValue::CallShape(value), QueryStep::ExactExternalCallee) => call_cache
-                .bindings
-                .read_mut(&memo_attribution(analyzer), |memo| {
-                    call_shape::exact_external_callee_expansions(
-                        analyzer,
-                        memo,
-                        value,
-                        cancellation,
-                    )
-                }),
+            (PipelineValue::CallShape(value), QueryStep::ExactExternalCallee(target)) => {
+                let language = value.report.outcome.file.language();
+                let targets = target.as_ref().map(|target| {
+                    exact_external_targets.entry(language).or_insert_with(|| {
+                        call_shape::exact_external_callee_target_names(
+                            analyzer,
+                            target,
+                            language,
+                            cancellation,
+                        )
+                    })
+                });
+                let expansions =
+                    call_cache
+                        .bindings
+                        .read_mut(&memo_attribution(analyzer), |memo| {
+                            call_shape::exact_external_callee_expansions(
+                                analyzer,
+                                memo,
+                                value,
+                                targets.map(|names| &*names),
+                                target.as_ref(),
+                                cancellation,
+                            )
+                        });
+                if !expansions.is_empty()
+                    && target
+                        .as_ref()
+                        .is_some_and(CallIdentity::is_resolved_possible_semantic_model)
+                {
+                    diagnostics.push(possible_family_match_diagnostic(
+                        &value.report.outcome.file,
+                        target.as_ref().expect("possible family has target"),
+                        "exact_external_callee",
+                    ));
+                }
+                expansions
+            }
             (PipelineValue::Occurrence(value), QueryStep::CallShape) => call_cache
                 .bindings
                 .read_mut(&memo_attribution(analyzer), |memo| {
@@ -6134,6 +9755,8 @@ fn apply_pipeline_step_general<'a>(
                         None,
                         None,
                         memo,
+                        None,
+                        isolated_rust_refinement,
                         receiver_facts,
                         budget,
                         limits,
@@ -6229,18 +9852,26 @@ fn apply_pipeline_step_general<'a>(
                     seed,
                     &mut enclosing_declarations,
                     semantic.as_mut(),
+                    diagnostics,
+                    &mut guarded_path_sink,
                     cancellation,
                 )
                 .into_iter()
                 .filter(|expansion| match &expansion.value {
                     PipelineValue::DecoratedParameter(value) => {
-                        filter
+                        let keep = filter
                             .module
                             .as_deref()
                             .is_none_or(|module| value.row.module.as_deref() == Some(module))
                             && filter.imported_name.as_deref().is_none_or(|imported_name| {
                                 value.row.imported_name.as_deref() == Some(imported_name)
-                            })
+                            });
+                        if !keep && (value.row.completion != "complete" || value.row.coverage != "complete")
+                            && let Some(unknown) = producer_unknown.as_deref_mut()
+                        {
+                            *unknown = true;
+                        }
+                        keep
                             // An annotation whose type is unproven may be the
                             // requested one: keep its incomplete row so the
                             // selection stays incomplete instead of empty.
@@ -6264,7 +9895,7 @@ fn apply_pipeline_step_general<'a>(
                 }) && !diagnostics.iter().any(|diagnostic| {
                     diagnostic.code == CodeQueryDiagnosticCode::EnvironmentDerivationIncomplete
                         && diagnostic.language == seed.language.config_label()
-                        && diagnostic.message == "decorator_bindings retained one or more parameter rows whose decorator binding or parameter-port identity is incomplete"
+                        && diagnostic.message.as_str() == "decorator_bindings retained one or more parameter rows whose decorator binding or parameter-port identity is incomplete"
                 }) {
                     push_diagnostic_with(diagnostics, || CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                 origin_paths: DiagnosticOriginPaths::Global,
@@ -6272,6 +9903,7 @@ fn apply_pipeline_step_general<'a>(
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
+                undecided_call_sites: Default::default(),
                 uses_omissions: Vec::new(),
                         incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
                         related: Vec::new(),
@@ -6280,7 +9912,7 @@ fn apply_pipeline_step_general<'a>(
                         impact: CodeQueryDiagnosticImpact::Incomplete,
                         branch: Vec::new(),
                         language: seed.language.config_label(),
-                        message: "decorator_bindings retained one or more parameter rows whose decorator binding or parameter-port identity is incomplete".to_string(),
+                        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("decorator_bindings retained one or more parameter rows whose decorator binding or parameter-port identity is incomplete"),
                     exhausted_roots: Vec::new(),
                         withheld_rows_path: None,
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
@@ -6289,6 +9921,22 @@ fn apply_pipeline_step_general<'a>(
                 expansions
             }
             (PipelineValue::CallSite(site), QueryStep::CallShape) => {
+                if !presentation::caller_revision_matches(analyzer, &site.0.file, site.8) {
+                    diagnostics.push(incomplete_diagnostic(
+                        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                        Incompleteness::Content,
+                        "workspace",
+                        brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                            "call-shape caller source revision is unavailable or changed",
+                        ),
+                        Vec::new(),
+                    ));
+                    if let Some(unknown) = producer_unknown.as_deref_mut() {
+                        *unknown = true;
+                    }
+                    release_input_row(row, input_reservation);
+                    continue;
+                }
                 call_cache
                     .bindings
                     .read_mut(&memo_attribution(analyzer), |memo| {
@@ -6301,6 +9949,8 @@ fn apply_pipeline_step_general<'a>(
                             None,
                             None,
                             memo,
+                            None,
+                            isolated_rust_refinement,
                             receiver_facts,
                             budget,
                             limits,
@@ -6325,6 +9975,7 @@ fn apply_pipeline_step_general<'a>(
                 seed_range(seed),
                 None,
                 matches!(step, QueryStep::DispatchTargets),
+                producer_unknown.as_deref_mut(),
             ),
             (
                 PipelineValue::CallSite(site),
@@ -6339,6 +9990,7 @@ fn apply_pipeline_step_general<'a>(
                 site.0.range,
                 None,
                 matches!(step, QueryStep::DispatchTargets),
+                producer_unknown.as_deref_mut(),
             ),
             (
                 PipelineValue::ReferenceSite(site),
@@ -6353,6 +10005,7 @@ fn apply_pipeline_step_general<'a>(
                 site.range,
                 None,
                 matches!(step, QueryStep::DispatchTargets),
+                producer_unknown.as_deref_mut(),
             ),
             (
                 PipelineValue::Occurrence(value),
@@ -6367,12 +10020,14 @@ fn apply_pipeline_step_general<'a>(
                 value.row.range,
                 Some(value.row.ast_id()),
                 matches!(step, QueryStep::DispatchTargets),
+                producer_unknown.as_deref_mut(),
             ),
             (PipelineValue::Declaration(declaration), QueryStep::CallableSignature) => {
                 callable_signature::callable_signature_expansions_for_declaration(
                     analyzer,
                     environment_cache,
                     declaration,
+                    python_receiver_demand,
                     cancellation,
                     diagnostics,
                 )
@@ -6471,9 +10126,9 @@ fn apply_pipeline_step_general<'a>(
                                 }
                                 _ => CodeQueryDiagnosticCode::SemanticAnalysisPartial,
                             };
-                            let message = format!(
-                                "result_subject_uses: {}",
-                                row.reason.unwrap_or("receiver partition is incomplete")
+                            let message = brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(
+                                if code == CodeQueryDiagnosticCode::SemanticBudgetExhausted { brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE } else { 0 },
+                                format_args!("result_subject_uses: {}", row.reason.unwrap_or("receiver partition is incomplete")),
                             );
                             if !diagnostics.iter().any(|diagnostic| {
                                 diagnostic.code == code
@@ -6487,6 +10142,7 @@ fn apply_pipeline_step_general<'a>(
                                         has_non_utf8_refusal: false,
                                         refusal_sites: Default::default(),
                                         call_relation_facts: None,
+                                        undecided_call_sites: Default::default(),
                                         uses_omissions: Vec::new(),
                                         incompleteness: match row.outcome {
                                             CodeQueryResultSubjectOutcome::Cancelled => {
@@ -6684,7 +10340,7 @@ fn apply_pipeline_step_general<'a>(
             // count toward the step-level rejection (#11323).
             (PipelineValue::CallBinding(value), QueryStep::ResolvedCall(filter)) => {
                 let proven_different = resolved_call_proven_different(value, filter);
-                filter_witnessed_candidate |= match filter.proof {
+                let witnessed_candidate = match filter.proof {
                     ResolvedCallProof::Exact => !proven_different,
                     ResolvedCallProof::Declared => filter
                         .resolves_to
@@ -6699,9 +10355,12 @@ fn apply_pipeline_step_general<'a>(
                         }),
                 };
                 if resolved_call_filter_matches(value, filter) {
-                    filter_selected_candidate = true;
                     if filter.resolves_to.is_resolved_possible_semantic_model() {
-                        diagnostics.push(possible_family_match_diagnostic(value, filter));
+                        diagnostics.push(possible_family_match_diagnostic(
+                            &value.site.report.file,
+                            &filter.resolves_to,
+                            "resolved_call",
+                        ));
                     }
                     vec![pipeline_expansion(PipelineValue::CallBinding(
                         value.clone(),
@@ -6709,8 +10368,77 @@ fn apply_pipeline_step_general<'a>(
                 } else {
                     // A failed predicate alone is not a rejection proof. Retain
                     // only a unique complete target known to be different.
-                    if proven_different && let Some(sink) = &call_cache.call_binding_receipts {
-                        sink.reject(value.file().clone(), value.site.shape.report.outcome.range);
+                    if proven_different {
+                        if let Some(sink) = &call_cache.call_binding_receipts {
+                            sink.reject(
+                                value.file().clone(),
+                                value.site.shape.report.outcome.range,
+                            );
+                        }
+                    } else if witnessed_candidate {
+                        let candidate = declared_default_candidate(value, filter);
+                        let already_selected = candidate && output.last().is_some_and(|selected| {
+                            matches!(&selected.value, PipelineValue::CallBinding(selected)
+                                if DeclaredPositiveKey::of(selected) == DeclaredPositiveKey::of(value))
+                        });
+                        let defer = !already_selected
+                            && !deferral_disabled
+                            && candidate
+                            && match defer_declared_default(
+                                &mut deferred_defaults,
+                                memory_budget,
+                                seed_cache,
+                                DeclaredPositiveKey::of(value),
+                            ) {
+                                Ok(()) => {
+                                    let key = DeclaredPositiveKey::of(value);
+                                    let site = UndecidedCallSite {
+                                        file: key.file.clone(),
+                                        source_identity: key.source_identity,
+                                        call_range: key.range,
+                                        actual_range: None,
+                                        actual_id: None,
+                                    };
+                                    display_pool.record(
+                                        memory_budget,
+                                        site,
+                                        call_binding_gap_location(value, key.range),
+                                    );
+                                    true
+                                }
+                                Err(exceeded) => {
+                                    deferral_disabled = true;
+                                    flush_deferred_defaults(
+                                        &mut deferred_defaults,
+                                        &mut filter_undecided,
+                                        memory_budget,
+                                        seed_cache,
+                                        &mut witness_memory_loss,
+                                        step,
+                                    );
+                                    push_witness_memory_budget_diagnostic(
+                                        diagnostics,
+                                        exceeded,
+                                        "declared_default_defer",
+                                    );
+                                    analyzer.mark_execution_dependent();
+                                    reuse.join_in(ReuseVerdict::ExecutionDependent(
+                                        brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal,
+                                    ));
+                                    false
+                                }
+                            };
+                        if !already_selected && !defer {
+                            record_undecided_call(
+                                &mut filter_undecided,
+                                memory_budget,
+                                seed_cache,
+                                &mut witness_memory_loss,
+                                value,
+                                step,
+                                &mut display_pool,
+                            );
+                        }
                     }
                     Vec::new()
                 }
@@ -6721,8 +10449,18 @@ fn apply_pipeline_step_general<'a>(
                     annotation_type,
                 )),
             ) => {
-                filter_witnessed_candidate = true;
                 if !call_argument_row_bound(value) {
+                    if !call_argument_mapping_is_exhaustive(value) {
+                        record_undecided_call(
+                            &mut filter_undecided,
+                            memory_budget,
+                            seed_cache,
+                            &mut witness_memory_loss,
+                            value,
+                            step,
+                            &mut display_pool,
+                        );
+                    }
                     Vec::new()
                 } else {
                     let decided = match value.site.target.as_ref() {
@@ -6753,13 +10491,21 @@ fn apply_pipeline_step_general<'a>(
                     };
                     match decided {
                         decorator_binding::FormalAnnotationMatch::Carries => {
-                            filter_selected_candidate = true;
                             vec![pipeline_expansion(PipelineValue::CallBinding(
                                 value.clone(),
                             ))]
                         }
                         decorator_binding::FormalAnnotationMatch::Lacks => Vec::new(),
                         decorator_binding::FormalAnnotationMatch::Undecided(reason) => {
+                            record_undecided_call(
+                                &mut filter_undecided,
+                                memory_budget,
+                                seed_cache,
+                                &mut witness_memory_loss,
+                                value,
+                                step,
+                                &mut display_pool,
+                            );
                             diagnostics.push(formal_annotation_undecided_diagnostic(
                                 value,
                                 annotation_type,
@@ -6770,18 +10516,114 @@ fn apply_pipeline_step_general<'a>(
                     }
                 }
             }
+            (PipelineValue::CallBinding(value), QueryStep::SiblingArgument { .. }) => {
+                let key = Arc::as_ptr(&value.site.report);
+                let (decision, reported) = sibling_decisions
+                    .get_mut(&key)
+                    .expect("binding decision prepared");
+                let first_read = !*reported;
+                *reported = true;
+                let decision = Ok::<_, scalar_projection::SiteReadError>(decision.clone());
+                match decision {
+                    Ok(SiblingArgumentDecision::Match) => vec![pipeline_expansion(
+                        PipelineValue::CallBinding(value.clone()),
+                    )],
+                    Ok(SiblingArgumentDecision::NoMatch) => Vec::new(),
+                    Ok(SiblingArgumentDecision::ReadUnknown(reason)) => {
+                        let cause = sibling_site_read_cause(&reason)
+                            .expect("read unknown has an operational cause");
+                        // dual-write: reuse
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        if first_read {
+                            let mut diagnostic = super::incomplete_diagnostic(
+                                CodeQueryDiagnosticCode::SemanticResultsOmitted,
+                                Incompleteness::Operational(cause),
+                                "workspace",
+                                brokk_bifrost_core::bounded_prose!(
+                                    "sibling_argument could not read typed site.value evidence: {reason:?}"
+                                ),
+                                Vec::new(),
+                            );
+                            diagnostic.origin_paths =
+                                DiagnosticOriginPaths::single_file(value.file());
+                            diagnostic.withheld_rows_path = attributed_rows_path(value.file());
+                            if let Err(error) = retain_charged_read_diagnostic(
+                                diagnostics,
+                                diagnostic,
+                                memory_budget,
+                                seed_cache,
+                            ) {
+                                push_memory_budget_diagnostic(
+                                    diagnostics,
+                                    error,
+                                    "sibling_argument",
+                                );
+                                return (Vec::new(), output_reservation, true, false);
+                            }
+                        }
+                        Vec::new()
+                    }
+                    Ok(SiblingArgumentDecision::ContentUnknown) => {
+                        record_undecided_call(
+                            &mut filter_undecided,
+                            memory_budget,
+                            seed_cache,
+                            &mut witness_memory_loss,
+                            value,
+                            step,
+                            &mut display_pool,
+                        );
+                        Vec::new()
+                    }
+                    Err(scalar_projection::SiteReadError::Memory(error)) => {
+                        push_memory_budget_diagnostic(diagnostics, error, "sibling_argument");
+                        // dual-write: reuse
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        return (Vec::new(), output_reservation, true, false);
+                    }
+                    Err(
+                        scalar_projection::SiteReadError::Cancelled
+                        | scalar_projection::SiteReadError::Halted,
+                    ) => {
+                        // dual-write: reuse
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        return (Vec::new(), output_reservation, true, false);
+                    }
+                }
+            }
             (PipelineValue::CallBinding(value), QueryStep::CallArgument(selector)) => {
-                filter_witnessed_candidate = true;
                 if call_argument_filter_matches(value, selector) {
-                    filter_selected_candidate = true;
                     vec![pipeline_expansion(PipelineValue::CallBinding(
                         value.clone(),
                     ))]
                 } else {
+                    if !call_argument_mapping_is_exhaustive(value) {
+                        record_undecided_call(
+                            &mut filter_undecided,
+                            memory_budget,
+                            seed_cache,
+                            &mut witness_memory_loss,
+                            value,
+                            step,
+                            &mut display_pool,
+                        );
+                    }
                     if let CallArgumentSelector::FormalName(name) = selector
                         && call_argument_row_bound(value)
                         && value.row().formal_name.is_none()
                     {
+                        record_undecided_call(
+                            &mut filter_undecided,
+                            memory_budget,
+                            seed_cache,
+                            &mut witness_memory_loss,
+                            value,
+                            step,
+                            &mut display_pool,
+                        );
                         diagnostics.push(formal_name_unrecorded_diagnostic(value, name));
                     }
                     Vec::new()
@@ -6865,6 +10707,7 @@ fn apply_pipeline_step_general<'a>(
                     filter,
                     cancellation,
                     diagnostics,
+                    &mut resolved_value_failed_languages,
                 )
             }
             (PipelineValue::StructuralMatch(seed), QueryStep::ResolvedValue(filter)) => {
@@ -6872,9 +10715,13 @@ fn apply_pipeline_step_general<'a>(
                     analyzer,
                     environment_cache,
                     seed,
+                    resolved_value_context
+                        .as_mut()
+                        .expect("resolved value step has a context"),
                     filter,
                     cancellation,
                     diagnostics,
+                    &mut resolved_value_failed_languages,
                 )
             }
             (PipelineValue::File(file), QueryStep::OccurrencesIn(filter)) => {
@@ -6992,8 +10839,23 @@ fn apply_pipeline_step_general<'a>(
                             pipeline_expansion(PipelineValue::Declaration(declaration))
                         })
                         .collect(),
+                    OccurrenceTarget::Unresolved(_) if value.row.target.is_undecided() => {
+                        diagnostics.push(incomplete_diagnostic(
+                            CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                            occurrence_target_execution_cause(&value.row)
+                                .map_or(Incompleteness::Content, Incompleteness::Operational),
+                            "workspace",
+                            brokk_bifrost_core::bounded_prose!(
+                                "occurrence target resolution is {}",
+                                occurrences::target_status_label(&value.row.target)
+                            ),
+                            Vec::new(),
+                        ));
+                        Vec::new()
+                    }
                     OccurrenceTarget::None
                     | OccurrenceTarget::Lexical(_)
+                    | OccurrenceTarget::ModeledExternal(_)
                     | OccurrenceTarget::Unresolved(_) => Vec::new(),
                     // Unreachable in practice: a plan carrying this step
                     // derives targets. Stated rather than folded into the
@@ -7203,6 +11065,7 @@ fn apply_pipeline_step_general<'a>(
                     cancellation,
                     diagnostics,
                     &mut row_exhausted,
+                    producer_unknown.as_deref_mut(),
                 )
             }
             (PipelineValue::Occurrence(value), QueryStep::CandidateHierarchy) => {
@@ -7212,6 +11075,7 @@ fn apply_pipeline_step_general<'a>(
                     &value.row,
                     cancellation,
                     &mut row_exhausted,
+                    diagnostics,
                 )
             }
             (
@@ -7236,6 +11100,10 @@ fn apply_pipeline_step_general<'a>(
                     analyzer,
                     environment_cache,
                     declaration,
+                    script_modules
+                        .get(declaration.unit.source())
+                        .copied()
+                        .unwrap_or("unknown"),
                     cancellation,
                     diagnostics,
                 )
@@ -7302,6 +11170,14 @@ fn apply_pipeline_step_general<'a>(
             ),
             (PipelineValue::Declaration(declaration), QueryStep::PythonCallRelations) => {
                 let file = declaration.unit.source();
+                let demand = *family_demand.get_or_insert_with(|| {
+                    python_call_relations::family_demand(
+                        analyzer,
+                        declaration,
+                        &row,
+                        diagnostic_relevance_predicates,
+                    )
+                });
                 match receiver::receiver_facts_for_pipeline_row(
                     analyzer,
                     &row.traces,
@@ -7313,33 +11189,35 @@ fn apply_pipeline_step_general<'a>(
                     diagnostics,
                     cache_profile,
                 ) {
-                    PipelineReceiverFacts::Available(facts) => {
+                    PipelineReceiverFacts::Available(facts, _) => {
                         python_call_relations::expansions_for_declaration(
                             analyzer,
                             declaration,
                             &facts,
+                            demand,
                             semantic
                                 .as_mut()
                                 .expect("Python call relations require semantic dispatch"),
                             occurrence_cache,
+                            environment_cache,
                             cancellation,
                             diagnostics,
                         )
                     }
-                    PipelineReceiverFacts::Unavailable => {
-                        vec![python_call_relations::unavailable_fact(
-                            analyzer,
-                            declaration,
-                            "unsupported_call_shape",
-                        )]
-                    }
+                    PipelineReceiverFacts::Unavailable => python_call_relations::unavailable_facts(
+                        analyzer,
+                        declaration,
+                        "unsupported_call_shape",
+                        demand,
+                    ),
                     PipelineReceiverFacts::Halted => {
                         row_exhausted = true;
-                        vec![python_call_relations::unavailable_fact(
+                        python_call_relations::unavailable_facts(
                             analyzer,
                             declaration,
                             "visit_limit",
-                        )]
+                            demand,
+                        )
                     }
                 }
             }
@@ -7350,6 +11228,8 @@ fn apply_pipeline_step_general<'a>(
                     &value.row,
                     cancellation,
                     &mut row_exhausted,
+                    producer_unknown.as_deref_mut(),
+                    diagnostics,
                 )
             }
             (PipelineValue::Occurrence(value), QueryStep::OverloadSelection) => {
@@ -7359,6 +11239,7 @@ fn apply_pipeline_step_general<'a>(
                     &value.row,
                     cancellation,
                     &mut row_exhausted,
+                    diagnostics,
                 )
             }
             (PipelineValue::Occurrence(value), QueryStep::MemberSelection) => {
@@ -7368,6 +11249,7 @@ fn apply_pipeline_step_general<'a>(
                     &value.row,
                     cancellation,
                     &mut row_exhausted,
+                    diagnostics,
                 )
             }
             (PipelineValue::Declaration(declaration), QueryStep::EdgesOf(filter)) => {
@@ -7385,6 +11267,7 @@ fn apply_pipeline_step_general<'a>(
                     budget,
                     limits,
                     diagnostics,
+                    producer_unknown.as_deref_mut(),
                 )
             }
             (PipelineValue::Occurrence(value), QueryStep::EdgesFrom(filter)) => {
@@ -7403,6 +11286,7 @@ fn apply_pipeline_step_general<'a>(
                     limits,
                     diagnostics,
                     &mut row_exhausted,
+                    producer_unknown.as_deref_mut(),
                 )
             }
             (
@@ -7420,7 +11304,7 @@ fn apply_pipeline_step_general<'a>(
                     diagnostics,
                     cache_profile,
                 ) {
-                    receiver::PipelineReceiverFacts::Available(facts) => Some(facts),
+                    receiver::PipelineReceiverFacts::Available(facts, _) => Some(facts),
                     receiver::PipelineReceiverFacts::Unavailable => None,
                     receiver::PipelineReceiverFacts::Halted => {
                         row_exhausted = true;
@@ -7459,6 +11343,7 @@ fn apply_pipeline_step_general<'a>(
                     .as_mut()
                     .expect("semantic context exists for assignment relations"),
                 flow_state_cache,
+                environment_cache,
                 cancellation,
                 diagnostics,
                 procedure,
@@ -7502,7 +11387,7 @@ fn apply_pipeline_step_general<'a>(
                         CodeQueryDiagnosticCode::FlowStateDerivationIncomplete,
                         Incompleteness::Content,
                         crate::analyzer::common::language_for_file(file).config_label(),
-                        format!(
+                        brokk_bifrost_core::bounded_prose!(
                             "{}: state_events_of evaluates only a callable declaration's own procedures, or a class's constructors; it did not evaluate state events about declaration {} ({:?}) in other procedures",
                             rel_path_string(file),
                             declaration.unit.fq_name(),
@@ -7655,6 +11540,61 @@ fn apply_pipeline_step_general<'a>(
                     diagnostics,
                 )
             }
+            (PipelineValue::StructuralMatch(seed), QueryStep::DirectivesOf) => {
+                directives::expansions(
+                    analyzer,
+                    &seed.file,
+                    Some(seed.facts.node(seed.fact_match.node).range),
+                    cancellation,
+                    budget,
+                    limits,
+                    Some(&seed.facts),
+                    None,
+                    &mut directive_syntax_cache,
+                    &mut directive_declaration_indexes,
+                    receiver_facts,
+                    memory_budget,
+                    seed_cache,
+                    &mut row_exhausted,
+                    diagnostics,
+                )
+            }
+            (PipelineValue::Declaration(declaration), QueryStep::DirectivesOf) => {
+                directives::expansions(
+                    analyzer,
+                    declaration.unit.source(),
+                    Some(declaration.range),
+                    cancellation,
+                    budget,
+                    limits,
+                    None,
+                    Some(&declaration.unit),
+                    &mut directive_syntax_cache,
+                    &mut directive_declaration_indexes,
+                    receiver_facts,
+                    memory_budget,
+                    seed_cache,
+                    &mut row_exhausted,
+                    diagnostics,
+                )
+            }
+            (PipelineValue::File(file), QueryStep::DirectivesOf) => directives::expansions(
+                analyzer,
+                file,
+                None,
+                cancellation,
+                budget,
+                limits,
+                None,
+                None,
+                &mut directive_syntax_cache,
+                &mut directive_declaration_indexes,
+                receiver_facts,
+                memory_budget,
+                seed_cache,
+                &mut row_exhausted,
+                diagnostics,
+            ),
             (PipelineValue::StructuralMatch(seed), QueryStep::CppExpressions) => {
                 cpp_expressions::expansions_for_seed(analyzer, cpp_expression_cache, seed)
             }
@@ -7694,6 +11634,52 @@ fn apply_pipeline_step_general<'a>(
                     diagnostics,
                 )
             }
+            (seed, QueryStep::ContractCases { kind, depth }) => {
+                guarded_paths::contract_cases::execute_contract_cases(
+                    analyzer,
+                    token,
+                    workspace,
+                    semantic.as_mut(),
+                    flow_state_cache,
+                    budget,
+                    limits,
+                    cancellation,
+                    diagnostics,
+                    &mut guarded_path_sink,
+                    seed,
+                    *kind,
+                    *depth,
+                )
+                .into_iter()
+                .map(pipeline_expansion)
+                .collect()
+            }
+            (
+                seed,
+                QueryStep::GuardedPaths {
+                    direction,
+                    event,
+                    depth,
+                },
+            ) => guarded_paths::execute_guarded_paths(
+                analyzer,
+                token,
+                workspace,
+                semantic.as_mut(),
+                flow_state_cache,
+                budget,
+                limits,
+                cancellation,
+                diagnostics,
+                &mut guarded_path_sink,
+                seed,
+                *direction,
+                *event,
+                *depth,
+            )
+            .into_iter()
+            .map(pipeline_expansion)
+            .collect(),
             (
                 PipelineValue::Semantic(SemanticPipelineValue::Procedure(procedure)),
                 QueryStep::LoopRelations,
@@ -8117,14 +12103,18 @@ fn apply_pipeline_step_general<'a>(
             if value.row.completeness == "complete" {
                 continue;
             }
-            if !diagnostic_relation_predicates.is_empty() {
+            if !diagnostic_relevance_predicates.is_empty() {
                 let mut diagnostic_row = row.clone();
                 diagnostic_row.value = expansion.value.clone();
                 diagnostic_row.row_projection.clear();
                 // Metadata uses canonical fields. An unreadable predicate
                 // cannot establish irrelevance, so retain its obligation.
                 if matches!(
-                    row_predicates_match(analyzer, &diagnostic_row, diagnostic_relation_predicates),
+                    row_predicates_match(
+                        analyzer,
+                        &diagnostic_row,
+                        diagnostic_relevance_predicates
+                    ),
                     Ok(RowPredicateMatch::NoMatch)
                 ) {
                     continue;
@@ -8146,7 +12136,7 @@ fn apply_pipeline_step_general<'a>(
                 | QueryStep::ResultSubjectUses
         ) && semantic
             .as_ref()
-            .is_some_and(|service| service.work().budget_exhausted)
+            .is_some_and(|service| service.current_budget_exhausted())
         {
             row_exhausted = true;
         }
@@ -8259,10 +12249,47 @@ fn apply_pipeline_step_general<'a>(
             }
             if let Some(input_order) = &input_order {
                 let rank = (input_order[&original_key], expansion_index);
-                output_order
-                    .entry(expansion.value.key())
-                    .and_modify(|existing| *existing = (*existing).min(rank))
-                    .or_insert(rank);
+                // Insertions follow ordered input rows and their ordered
+                // expansion vectors; this map is never iterated to drive work.
+                let order_key = expansion.value.key();
+                if let Some(existing) = output_order.get_mut(&order_key) {
+                    *existing = (*existing).min(rank);
+                } else {
+                    let key_bytes = memory_accounting::pipeline_key_bytes(&order_key)
+                        .saturating_sub(std::mem::size_of::<(PipelineKey, usize)>() + 16);
+                    #[cfg(test)]
+                    let _pressure = e1a_pressure("pipeline_output_order", memory_budget);
+                    let charge = reserve_query_bytes(seed_cache, &mut order_reservation, key_bytes)
+                        .and_then(|()| {
+                            reserve_map_insert(
+                                &mut output_order,
+                                seed_cache,
+                                &mut order_reservation,
+                            )
+                        });
+                    if let Err(exceeded) = charge {
+                        push_memory_budget_diagnostic(
+                            diagnostics,
+                            exceeded,
+                            "pipeline_output_order",
+                        );
+                        // dual-write: reuse
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        #[cfg(test)]
+                        E1A_WINDOW_CLEANUP.with(|cell| {
+                            cell.set((
+                                semantic
+                                    .as_ref()
+                                    .is_some_and(|s| s.artifact_window_open_for_test()),
+                                false,
+                            ));
+                        });
+                        scratch_refused = true;
+                        break 'rows;
+                    }
+                    output_order.insert(order_key, rank);
+                }
             }
             let key = expansion.value.key();
             // Dispatch rows get their final root-specific key at insertion.
@@ -8299,23 +12326,32 @@ fn apply_pipeline_step_general<'a>(
                     ))
                     .saturating_add(memory_accounting::pipeline_key_bytes(&key));
             }
-            if let Err(exceeded) = retry_after_seed_eviction(seed_cache, || {
-                let live_bytes = memory_budget.local_live_bytes();
-                let capacity_bytes = memory_budget.local_capacity_bytes();
-                if estimated_delta > 0
-                    && live_bytes.saturating_add(estimated_delta) > capacity_bytes
-                {
-                    Err(MemoryBudgetExceeded {
+            let preflight = {
+                #[cfg(test)]
+                let _pressure = owner_pipeline_pressure(
+                    estimated_delta,
+                    OwnerPipelinePressureSite::Preflight,
+                    seed_cache,
+                );
+                retry_after_seed_eviction(seed_cache, || {
+                    let live_bytes = memory_budget.local_live_bytes();
+                    let capacity_bytes = memory_budget.local_capacity_bytes();
+                    if estimated_delta > 0
+                        && live_bytes.saturating_add(estimated_delta) > capacity_bytes
+                    {
+                        Err(MemoryBudgetExceeded {
                         scope:
                             brokk_bifrost_core::execution_memory_budget::MemoryBudgetScope::Policy,
                         attempted_bytes: estimated_delta,
                         live_bytes,
                         capacity_bytes,
                     })
-                } else {
-                    Ok(())
-                }
-            }) {
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            if let Err(exceeded) = preflight {
                 push_memory_budget_diagnostic(diagnostics, exceeded, "pipeline_step");
                 analyzer.mark_execution_dependent();
                 reuse.join_in(EXECUTION_DEPENDENT);
@@ -8376,22 +12412,49 @@ fn apply_pipeline_step_general<'a>(
                 row_exhausted = true;
                 break;
             }
-            if let Err(exceeded) = insert_pipeline_row_budgeted(
-                &mut output,
-                &mut indexes,
-                expansion.value,
-                traces,
-                row.provenance_truncated || trace_count < row.traces.len(),
-                &mut output_reservation,
-                &mut index_reservation,
-                seed_cache,
-            ) {
+            let admitted = {
+                #[cfg(test)]
+                let _pressure = if indexes.contains_key(&key) {
+                    None
+                } else {
+                    owner_pipeline_pressure(
+                        memory_accounting::compute_pipeline_row_tracked_bytes(
+                            &expansion.value,
+                            &traces,
+                            &[],
+                            None,
+                        )
+                        .saturating_add(memory_accounting::pipeline_key_bytes(&key)),
+                        OwnerPipelinePressureSite::Row,
+                        seed_cache,
+                    )
+                };
+                insert_pipeline_row_budgeted(
+                    &mut output,
+                    &mut indexes,
+                    expansion.value,
+                    traces,
+                    row.provenance_truncated || trace_count < row.traces.len(),
+                    &mut output_reservation,
+                    &mut index_reservation,
+                    seed_cache,
+                )
+            };
+            if let Err(exceeded) = admitted {
                 output_reservation.release(path_bytes);
                 push_memory_budget_diagnostic(diagnostics, exceeded, "pipeline_step");
                 analyzer.mark_execution_dependent();
                 reuse.join_in(EXECUTION_DEPENDENT);
                 row_exhausted = true;
                 break;
+            }
+            if !deferred_defaults.is_empty()
+                && let PipelineValue::CallBinding(selected) = &output[indexes[&key]].value
+            {
+                remove_deferred_positive(
+                    &mut deferred_defaults,
+                    &DeclaredPositiveKey::of(selected),
+                );
             }
             if let Some(evidence) = path_evidence {
                 let target = &mut output[indexes[&key]];
@@ -8434,7 +12497,7 @@ fn apply_pipeline_step_general<'a>(
     }
 
     if window_semantic_artifacts {
-        if artifact_window_has_policy_row {
+        if artifact_window_has_policy_row && !scratch_refused {
             semantic
                 .as_mut()
                 .expect("windowed semantic context exists")
@@ -8461,12 +12524,57 @@ fn apply_pipeline_step_general<'a>(
             .expect("procedure inventory has a semantic context")
             .finish_reference_inventory();
     }
-    if window_procedure_artifacts {
-        output.sort_by_key(|row| output_order[&row.value.key()]);
+    if scratch_refused {
+        #[cfg(test)]
+        E1A_WINDOW_CLEANUP.with(|cell| {
+            let (opened, _) = cell.get();
+            cell.set((
+                opened,
+                semantic
+                    .as_ref()
+                    .is_none_or(|s| !s.artifact_window_open_for_test()),
+            ));
+        });
+        return (Vec::new(), output_reservation, true, true);
+    }
+    // Fewer than two rows are already in order and need no rank or scratch.
+    if window_procedure_artifacts && output.len() >= 2 {
+        // Look each row's rank up once: a procedure row's key boxes and
+        // clones its reference, so keys must not be rebuilt per comparison.
+        let mut sort_scratch = MemoryReservation::new(memory_budget.clone());
+        if let Err(exceeded) = reserve_query_bytes(
+            seed_cache,
+            &mut sort_scratch,
+            stable_sort_scratch_bytes(output.len()).saturating_add(
+                output
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+            ),
+        ) {
+            push_memory_budget_diagnostic(diagnostics, exceeded, "artifact_output_order_sort");
+            // dual-write: reuse
+            analyzer.mark_execution_dependent();
+            reuse.join_in(EXECUTION_DEPENDENT);
+            return (Vec::new(), output_reservation, true, true);
+        }
+        let ranks = output
+            .iter()
+            .map(|row| output_order[&row.value.key()])
+            .collect::<Vec<_>>();
+        let order = reserved_stable_order(output.len(), &sort_scratch, |left, right| {
+            ranks[left].cmp(&ranks[right])
+        });
+        drop(ranks);
+        apply_order_in_place(&mut output, order);
     }
     for (
-        (ordinal, field, path, withheld_rows_path, origin_path),
-        UndecidedPredicateSites { details, sites },
+        (ordinal, field, path, withheld_rows_path, origin_path, execution_cause, ambiguity),
+        UndecidedPredicateSites {
+            details,
+            sites,
+            incompleteness,
+            ambiguity_sites,
+        },
     ) in undecided_predicate_sites
     {
         let items = details
@@ -8474,21 +12582,31 @@ fn apply_pipeline_step_general<'a>(
             .map(|item| item as &dyn std::fmt::Debug)
             .chain(sites.iter().map(|item| item as &dyn std::fmt::Debug))
             .collect::<Vec<_>>();
+        if incompleteness != Incompleteness::Content {
+            // dual-write: reuse
+            analyzer.mark_execution_dependent();
+            reuse.join_in(EXECUTION_DEPENDENT);
+        }
         push_diagnostic_with(diagnostics, || {
-            CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            let diagnostic = CodeQueryDiagnostic {
                 origin_paths: origin_path.as_deref().map_or(
                     DiagnosticOriginPaths::Global,
                     DiagnosticOriginPaths::single_portable_path,
                 ),
-                ambiguity_sites: Vec::new(),
+                ambiguity_sites: ambiguity_sites.iter().cloned().collect(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
+                undecided_call_sites: Default::default(),
                 uses_omissions: Vec::new(),
-                incompleteness: Incompleteness::Content,
+                incompleteness,
                 related: Vec::new(),
                 source: None,
-                code: CodeQueryDiagnosticCode::RowPredicateUndecided,
+                code: if ambiguity {
+                    CodeQueryDiagnosticCode::ReferenceTargetsAmbiguous
+                } else {
+                    CodeQueryDiagnosticCode::RowPredicateUndecided
+                },
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: "workspace",
@@ -8501,17 +12619,27 @@ fn apply_pipeline_step_general<'a>(
                         details.len(),
                         sites.len()
                     ),
-                    items.iter(),
+                    items,
                 ),
                 exhausted_roots: Vec::new(),
-                withheld_rows_path,
+                withheld_rows_path: withheld_rows_path.clone(),
                 step_index: None,
                 step_op: None,
                 no_rows_reason: None,
                 cause_codes: Vec::new(),
-            })
+            };
+            if incompleteness == Incompleteness::Content && !ambiguity && execution_cause.is_none()
+            {
+                CodeQueryDiagnostic::new_file_gap(diagnostic, withheld_rows_path.as_deref().and_then(|path| {
+                    brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath::try_from_path(std::path::Path::new(path)).ok()
+                }))
+            } else {
+                CodeQueryDiagnostic::new(diagnostic)
+            }
         });
     }
+
+    drop(undecided_reservation);
 
     if let QueryStep::AbsentMember(proof) = step {
         output.retain(|row| {
@@ -8519,7 +12647,13 @@ fn apply_pipeline_step_general<'a>(
                 unreachable!("absent_member emits only absent-member findings");
             };
             match proof {
-                AbsentMemberProofFilter::Proven => finding.proof.is_proven(),
+                AbsentMemberProofFilter::Proven => {
+                    let proven = finding.proof.is_proven();
+                    if !proven && let Some(unknown) = producer_unknown.as_deref_mut() {
+                        *unknown = true;
+                    }
+                    proven
+                }
                 AbsentMemberProofFilter::Conditional => !finding.proof.is_proven(),
                 AbsentMemberProofFilter::Any => true,
             }
@@ -8536,34 +12670,79 @@ fn apply_pipeline_step_general<'a>(
         }
     }
 
-    if filter_witnessed_candidate && !filter_selected_candidate {
+    // Reconcile only with rows that survived the actual output gates. On
+    // cancellation, unvisited defaults remain unmarked and therefore unknown.
+    if !deferred_defaults.is_empty() {
+        for selected in &output {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                break;
+            }
+            if let PipelineValue::CallBinding(value) = &selected.value {
+                let key = DeclaredPositiveKey::of(value);
+                remove_deferred_positive(&mut deferred_defaults, &key);
+            }
+        }
+    }
+    flush_deferred_defaults(
+        &mut deferred_defaults,
+        &mut filter_undecided,
+        memory_budget,
+        seed_cache,
+        &mut witness_memory_loss,
+        step,
+    );
+
+    for (file, sites) in filter_undecided {
+        for site in sites.sites.keys() {
+            GapCapture::record_gap_site(
+                CodeQueryDiagnosticCode::CallBindingSelectorRejected,
+                WorkspaceRelativePath::try_from_path(site.file.rel_path())
+                    .ok()
+                    .and_then(|path| {
+                        GapSite::site(
+                            path,
+                            display_pool.location_for(site),
+                            "Call-binding candidate selection is undecided",
+                        )
+                    }),
+            );
+        }
+        // This guard spans both the one audited emission and its actual push.
+        let proof = GapCapture::terminal_diagnostic_proof(
+            WorkspaceRelativePath::try_from_path(file.rel_path()).ok(),
+        );
         push_diagnostic_with(diagnostics, || {
-            CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                origin_paths: DiagnosticOriginPaths::Global,
-                ambiguity_sites: Vec::new(),
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-                incompleteness: Incompleteness::Content,
-                related: Vec::new(),
-                source: None,
-                code: CodeQueryDiagnosticCode::CallBindingSelectorRejected,
-                impact: CodeQueryDiagnosticImpact::Incomplete,
-                branch: Vec::new(),
-                language: "workspace",
-                message: format!(
-                    "{} rejected every witnessed call-binding candidate",
-                    step.label()
-                ),
-                exhausted_roots: Vec::new(),
-                withheld_rows_path: None,
-                step_index: None,
-                step_op: None,
-                no_rows_reason: None,
-                cause_codes: Vec::new(),
-            })
+            let mut diagnostic = CodeQueryDiagnostic::new(
+                call_binding_selector_undecided_diagnostic_value(&file, step),
+            );
+            diagnostic.undecided_call_sites = UndecidedCallSites::freeze_charged(
+                sites.sites,
+                sites.lost_sites,
+                sites.reservation,
+                memory_budget.clone(),
+            );
+            diagnostic
         });
+        proof.retained();
+    }
+
+    if let Some(exceeded) = witness_memory_loss {
+        reuse.join_in(ReuseVerdict::ExecutionDependent(
+            brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal,
+        ));
+        let mut diagnostic = super::incomplete_diagnostic(
+            CodeQueryDiagnosticCode::CallBindingSelectorRejected,
+            Incompleteness::Operational(DerivationExecutionCause::Budget),
+            "workspace",
+            brokk_bifrost_core::bounded_prose!(
+                "{} has undecided call-binding sites omitted by the query byte budget",
+                step.label()
+            ),
+            Vec::new(),
+        );
+        diagnostic.undecided_call_sites.lost_sites = true;
+        diagnostics.push(diagnostic);
+        push_witness_memory_budget_diagnostic(diagnostics, exceeded, "call_binding_witnesses");
     }
 
     if step == &QueryStep::ImportersOf
@@ -8580,6 +12759,7 @@ fn apply_pipeline_step_general<'a>(
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
+                undecided_call_sites: Default::default(),
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Content,
                 related: Vec::new(),
@@ -8588,7 +12768,7 @@ fn apply_pipeline_step_general<'a>(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: language.config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "{} does not provide structured import analysis; {} omitted its affected files",
                     language.config_label(),
                     step.label()
@@ -8620,6 +12800,7 @@ fn apply_pipeline_step_general<'a>(
                             has_non_utf8_refusal: false,
                             refusal_sites: Default::default(),
                             call_relation_facts: None,
+                            undecided_call_sites: Default::default(),
                             uses_omissions: Vec::new(),
                             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
                             related: Vec::new(),
@@ -8657,15 +12838,30 @@ fn apply_pipeline_step_general<'a>(
             }
         }
     }
+    if let QueryStep::ResolvedValue(filter) = step {
+        for language in resolved_value_failed_languages {
+            resolved_value::record_model_type_id_conflict(
+                analyzer,
+                language,
+                filter,
+                cancellation,
+                diagnostics,
+            );
+        }
+    }
     append_semantic_omission_diagnostics(diagnostics, step, semantic_omissions);
     // Each input owns its diagnostic. Shared step counts change with slicing.
     for (code, language, operation, reason, cause) in receiver_diagnostics {
         let message = if reason == RECEIVER_PIPELINE_OUTPUT_CAP_REASON {
-            format!("{operation} omitted receiver analysis inputs at the pipeline output cap")
+            brokk_bifrost_core::bounded_prose!(
+                "{operation} omitted receiver analysis inputs at the pipeline output cap"
+            )
         } else if code == CodeQueryDiagnosticCode::ReceiverAnalysisFailed {
-            format!("{operation} receiver analysis failed: {reason}")
+            brokk_bifrost_core::bounded_prose!("{operation} receiver analysis failed: {reason}")
         } else {
-            format!("{operation} receiver analysis is incomplete: {reason}")
+            brokk_bifrost_core::bounded_prose!(
+                "{operation} receiver analysis is incomplete: {reason}"
+            )
         };
         diagnostics.push(super::QueryExecutionState::diagnostic(
             analyzer,
@@ -8675,6 +12871,7 @@ fn apply_pipeline_step_general<'a>(
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
+                undecided_call_sites: Default::default(),
                 uses_omissions: Vec::new(),
                 incompleteness: match cause {
                     Some(cause) => brokk_bifrost_rql::Incompleteness::Operational(cause),
@@ -8700,6 +12897,11 @@ fn apply_pipeline_step_general<'a>(
     reuse.join_in(member_step.reuse);
     reuse.join_in(python_import_site_cache.reuse);
     diagnostics.extend(member_step.diagnostics());
+    if call_depth_probe.filtered_uncertainty
+        && let Some(unknown) = producer_unknown
+    {
+        *unknown = true;
+    }
     if let Some(instrumentation) = instrumentation {
         let index_bytes = indexes.capacity().saturating_mul(
             std::mem::size_of::<PipelineKey>().saturating_add(std::mem::size_of::<usize>()),
@@ -8745,6 +12947,13 @@ fn apply_pipeline_step_general<'a>(
             });
         }
         join_depth_bound_status(depth_bound_status, Some(status));
+    }
+    if matches!(step, QueryStep::ExactExternalCallee(_)) {
+        call_cache
+            .bindings
+            .read_mut(&memo_attribution(analyzer), |memo| {
+                close_external_callee_window(memo, step, external_window_file.as_ref())
+            });
     }
     drop(indexes);
     drop(index_reservation);
@@ -8869,10 +13078,1145 @@ fn rejects_an_unrelated_or_partial_alias() {
 }
 
 #[cfg(test)]
+mod declared_defaulted_witness_tests {
+    use super::*;
+    use crate::analyzer::usages::call_binding::{
+        CallBindingCoverage as Coverage, CallBindingKind as Kind, CallBindingMapping as Mapping,
+        CallBindingRow,
+    };
+
+    fn defaulted() -> CallBindingRow {
+        CallBindingRow {
+            id: "default".into(),
+            site_id: "site".into(),
+            group_id: None,
+            argument_id: None,
+            actual_index: None,
+            actual_name: None,
+            formal_index: Some(1),
+            formal_name: Some("optional".into()),
+            binding_kind: Some(Kind::Defaulted),
+            mapping: Mapping::Exact,
+            reason: None,
+            conversion: None,
+            conversion_reason: None,
+            range: crate::analyzer::Range {
+                start_byte: 1,
+                end_byte: 2,
+                start_line: 0,
+                end_line: 0,
+            },
+            terminal: false,
+        }
+    }
+
+    #[test]
+    fn default_first_cutoff_only_reconciles_actual_accepted_positive() {
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("workspace"),
+            "test.rs",
+        );
+        fn key<'a>(
+            file: &'a ProjectFile,
+            site_id: &'a str,
+            range: (usize, usize),
+        ) -> DeclaredPositiveKey<'a> {
+            DeclaredPositiveKey {
+                file,
+                source_identity: Some(crate::analyzer::semantic::ContentIdentity::hash_bytes(
+                    b"snapshot",
+                )),
+                range,
+                site_id,
+                target: Some("target"),
+                declared_target: None,
+                model: Some("model"),
+                model_callable: Some("member"),
+                layout: Some("layout"),
+                signature: Some("signature"),
+                pack: Some("pack"),
+                receiver: None,
+                actual_count: 1,
+                bound_count: 1,
+                coverage: Coverage::Exhaustive,
+            }
+        }
+        let a = key(&file, "A", (10, 20));
+        let b = key(&file, "B", (30, 40));
+        let step = QueryStep::CallArgument(CallArgumentSelector::FormalIndex(0));
+        let budget = ExecutionMemoryBudget::unlimited();
+        let mut seed_cache = SeedMemo::default();
+        let mut deferred = DeferredDeclaredDefaults::new();
+        // Run the same output gate as the step on default A, positive B and
+        // positive A. B fills the limit and A must never be marked positive.
+        let mut accepted_output = Vec::new();
+        let mut reuse = ReuseVerdict::Content;
+        let mut exhausted = false;
+        let cap = PipelineOutputLimit::Authored(1);
+        for (key, positive) in [(a, false), (b, true), (a, true)] {
+            if !cap.allows_next(accepted_output.len(), &mut reuse, &mut exhausted) {
+                break;
+            }
+            if positive {
+                accepted_output.push(key);
+            } else {
+                defer_declared_default(&mut deferred, &budget, &mut seed_cache, key).unwrap();
+            }
+        }
+        assert_eq!(accepted_output.len(), 1);
+        for positive in accepted_output {
+            remove_deferred_positive(&mut deferred, &positive);
+        }
+        let mut witnesses = BTreeMap::new();
+        let mut lost = None;
+        flush_deferred_defaults(
+            &mut deferred,
+            &mut witnesses,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            &step,
+        );
+        assert!(lost.is_none());
+        assert!(
+            witnesses[&file]
+                .sites
+                .keys()
+                .any(|site| site.call_range == (10, 20))
+        );
+        drop(witnesses);
+        assert_eq!(budget.local_live_bytes(), 0);
+
+        // When A is accepted, no empty result buffer or reservation survives.
+        defer_declared_default(&mut deferred, &budget, &mut seed_cache, a).unwrap();
+        remove_deferred_positive(&mut deferred, &a);
+        let mut witnesses = BTreeMap::new();
+        flush_deferred_defaults(
+            &mut deferred,
+            &mut witnesses,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            &step,
+        );
+        assert!(witnesses.is_empty());
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn deferred_default_preserves_snapshot_and_unknown_cannot_erase() {
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("workspace"),
+            "test.rs",
+        );
+        let source = crate::analyzer::semantic::ContentIdentity::hash_bytes(b"source-a");
+        let other_source = crate::analyzer::semantic::ContentIdentity::hash_bytes(b"source-b");
+        let key = DeclaredPositiveKey {
+            file: &file,
+            source_identity: Some(source),
+            range: (10, 20),
+            site_id: "same-site",
+            target: Some("target"),
+            declared_target: None,
+            model: Some("model"),
+            model_callable: Some("member"),
+            layout: Some("layout"),
+            signature: Some("signature"),
+            pack: Some("pack"),
+            receiver: None,
+            actual_count: 1,
+            bound_count: 1,
+            coverage: Coverage::Exhaustive,
+        };
+        let budget = ExecutionMemoryBudget::unlimited();
+        let mut seed = SeedMemo::default();
+        let mut pending = DeferredDeclaredDefaults::new();
+        defer_declared_default(&mut pending, &budget, &mut seed, key).unwrap();
+        assert_eq!(
+            budget.local_live_bytes(),
+            OwnedDeclaredPositiveKey::bytes(key)
+        );
+        let mut other = key;
+        other.source_identity = Some(other_source);
+        remove_deferred_positive(&mut pending, &other);
+        let mut unknown = key;
+        unknown.source_identity = None;
+        remove_deferred_positive(&mut pending, &unknown);
+        assert_eq!(
+            pending.len(),
+            1,
+            "other or missing snapshot cannot discharge the witness"
+        );
+        let step = QueryStep::CallArgument(CallArgumentSelector::FormalIndex(0));
+        let mut witnesses = BTreeMap::new();
+        let mut lost = None;
+        flush_deferred_defaults(
+            &mut pending,
+            &mut witnesses,
+            &budget,
+            &mut seed,
+            &mut lost,
+            &step,
+        );
+        assert!(lost.is_none());
+        assert!(
+            witnesses[&file]
+                .sites
+                .keys()
+                .any(|site| site.source_identity == Some(source))
+        );
+        drop(witnesses);
+        assert_eq!(budget.local_live_bytes(), 0);
+
+        // An absent snapshot is not an identity even when both sides lack it.
+        defer_declared_default(&mut pending, &budget, &mut seed, unknown).unwrap();
+        remove_deferred_positive(&mut pending, &unknown);
+        assert_eq!(pending.len(), 1);
+        let mut witnesses = BTreeMap::new();
+        flush_deferred_defaults(
+            &mut pending,
+            &mut witnesses,
+            &budget,
+            &mut seed,
+            &mut lost,
+            &step,
+        );
+        assert!(
+            witnesses[&file]
+                .sites
+                .keys()
+                .any(|site| site.source_identity.is_none())
+        );
+        drop(witnesses);
+        assert_eq!(budget.local_live_bytes(), 0);
+
+        defer_declared_default(&mut pending, &budget, &mut seed, key).unwrap();
+        remove_deferred_positive(&mut pending, &key);
+        assert!(pending.is_empty());
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn duplicate_deferral_and_failed_promotion_are_accounted() {
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("workspace"),
+            "test.rs",
+        );
+        let key = DeclaredPositiveKey {
+            file: &file,
+            source_identity: Some(crate::analyzer::semantic::ContentIdentity::hash_bytes(
+                b"snapshot",
+            )),
+            range: (10, 20),
+            site_id: "site",
+            target: Some("target"),
+            declared_target: None,
+            model: Some("model"),
+            model_callable: Some("member"),
+            layout: Some("layout"),
+            signature: Some("signature"),
+            pack: Some("pack"),
+            receiver: None,
+            actual_count: 1,
+            bound_count: 1,
+            coverage: Coverage::Exhaustive,
+        };
+        let step = QueryStep::CallArgument(CallArgumentSelector::FormalIndex(0));
+        let site = UndecidedCallSite {
+            source_identity: key.source_identity,
+            file: file.clone(),
+            call_range: key.range,
+            actual_range: None,
+            actual_id: None,
+        };
+        let witness_bytes = undecided_site_bytes(&site, &step, true);
+        let entry_bytes = OwnedDeclaredPositiveKey::bytes(key);
+        let single_entry_budget = ExecutionMemoryBudget::new(entry_bytes, None);
+        let mut single_entry = DeferredDeclaredDefaults::new();
+        let mut seed_cache = SeedMemo::default();
+        for _ in 0..2 {
+            defer_declared_default(
+                &mut single_entry,
+                &single_entry_budget,
+                &mut seed_cache,
+                key,
+            )
+            .expect("omitted formals from one binding alternative share one reservation");
+        }
+        assert_eq!(single_entry.len(), 1);
+        assert_eq!(single_entry_budget.local_live_bytes(), entry_bytes);
+        drop(single_entry);
+        assert_eq!(single_entry_budget.local_live_bytes(), 0);
+        assert!(witness_bytes > entry_bytes);
+        let budget = ExecutionMemoryBudget::new(entry_bytes, None);
+        let mut deferred = DeferredDeclaredDefaults::new();
+        defer_declared_default(&mut deferred, &budget, &mut seed_cache, key).unwrap();
+        let mut witnesses = BTreeMap::new();
+        let mut lost = None;
+        flush_deferred_defaults(
+            &mut deferred,
+            &mut witnesses,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            &step,
+        );
+        assert!(
+            lost.is_some(),
+            "failed final witness admission must report loss"
+        );
+        assert!(witnesses.is_empty());
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn same_file_defaults_share_diagnostic_and_accepted_positive_releases_grant() {
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("workspace"),
+            "test.rs",
+        );
+        let key = |site_id: &'static str, range| DeclaredPositiveKey {
+            file: &file,
+            source_identity: Some(crate::analyzer::semantic::ContentIdentity::hash_bytes(
+                b"snapshot",
+            )),
+            range,
+            site_id,
+            target: Some("target"),
+            declared_target: None,
+            model: Some("model"),
+            model_callable: Some("member"),
+            layout: Some("layout"),
+            signature: Some("signature"),
+            pack: Some("pack"),
+            receiver: None,
+            actual_count: 1,
+            bound_count: 1,
+            coverage: Coverage::Exhaustive,
+        };
+        let a = key("A", (10, 20));
+        let b = key("B", (30, 40));
+        let step = QueryStep::CallArgument(CallArgumentSelector::FormalIndex(0));
+        let site_a = UndecidedCallSite {
+            source_identity: a.source_identity,
+            file: file.clone(),
+            call_range: a.range,
+            actual_range: None,
+            actual_id: None,
+        };
+        let site_b = UndecidedCallSite {
+            source_identity: b.source_identity,
+            file: file.clone(),
+            call_range: b.range,
+            actual_range: None,
+            actual_id: None,
+        };
+        let first_witness = undecided_site_bytes(&site_a, &step, true);
+        let second_witness = undecided_site_bytes(&site_b, &step, false);
+        let a_bytes = OwnedDeclaredPositiveKey::bytes(a);
+        let b_bytes = OwnedDeclaredPositiveKey::bytes(b);
+        // This admits both deferred keys and one file diagnostic, with enough
+        // room to promote the first while the second key remains live.
+        let cap = (a_bytes + b_bytes)
+            .max(first_witness + b_bytes)
+            .max(first_witness + second_witness);
+        assert!(cap < a_bytes + b_bytes + 2 * first_witness);
+        let budget = ExecutionMemoryBudget::new(cap, None);
+        let mut seed = SeedMemo::default();
+        let mut pending = DeferredDeclaredDefaults::new();
+        defer_declared_default(&mut pending, &budget, &mut seed, a).unwrap();
+        defer_declared_default(&mut pending, &budget, &mut seed, b).unwrap();
+        assert_eq!(budget.local_live_bytes(), a_bytes + b_bytes);
+        let mut witnesses = BTreeMap::new();
+        let mut lost = None;
+        flush_deferred_defaults(
+            &mut pending,
+            &mut witnesses,
+            &budget,
+            &mut seed,
+            &mut lost,
+            &step,
+        );
+        assert!(lost.is_none());
+        assert_eq!(witnesses.len(), 1);
+        assert_eq!(witnesses[&file].sites.len(), 2);
+        drop(witnesses);
+        assert_eq!(budget.local_live_bytes(), 0);
+
+        defer_declared_default(&mut pending, &budget, &mut seed, a).unwrap();
+        defer_declared_default(&mut pending, &budget, &mut seed, b).unwrap();
+        remove_deferred_positive(&mut pending, &a);
+        assert_eq!(budget.local_live_bytes(), b_bytes);
+        assert!(pending.contains_key(&b as &dyn DeclaredKeyView));
+        remove_deferred_positive(&mut pending, &b);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn declared_excludes_only_closed_defaulted_non_actuals() {
+        let row = defaulted();
+        assert!(declared_defaulted_row_is_excluded(
+            ResolvedCallProof::Declared,
+            &row,
+            Coverage::Exhaustive,
+            true
+        ));
+        // No positive was emitted for a default-only call (or after a prior
+        // row filter removed it), even if the report itself is exhaustive.
+        assert!(!declared_defaulted_row_is_excluded(
+            ResolvedCallProof::Declared,
+            &row,
+            Coverage::Exhaustive,
+            false,
+        ));
+        assert!(!declared_defaulted_row_is_excluded(
+            ResolvedCallProof::Exact,
+            &row,
+            Coverage::Exhaustive,
+            true
+        ));
+        for coverage in [
+            Coverage::Partial,
+            Coverage::Incomplete,
+            Coverage::Unknown,
+            Coverage::Unsupported,
+        ] {
+            assert!(!declared_defaulted_row_is_excluded(
+                ResolvedCallProof::Declared,
+                &row,
+                coverage,
+                true
+            ));
+        }
+        for mapping in [
+            Mapping::Incomplete,
+            Mapping::Ambiguous,
+            Mapping::Unsupported,
+        ] {
+            let mut other = row.clone();
+            other.mapping = mapping;
+            assert!(!declared_defaulted_row_is_excluded(
+                ResolvedCallProof::Declared,
+                &other,
+                Coverage::Exhaustive,
+                true
+            ));
+        }
+        let mut terminal = row.clone();
+        terminal.terminal = true;
+        let mut actual = row.clone();
+        actual.argument_id = Some("actual".into());
+        let mut receiver = row.clone();
+        receiver.binding_kind = Some(Kind::Receiver);
+        let mut missing = row.clone();
+        missing.binding_kind = Some(Kind::MissingRequired);
+        let mut unknown = row.clone();
+        unknown.binding_kind = None;
+        for other in [terminal, actual, receiver, missing, unknown] {
+            assert!(!declared_defaulted_row_is_excluded(
+                ResolvedCallProof::Declared,
+                &other,
+                Coverage::Exhaustive,
+                true
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod selector_gap_capture_tests {
+    use super::*;
+    use brokk_bifrost_rql_api::structural::results::GapAttribution;
+
+    #[test]
+    fn duplicate_gap_display_combines_without_changing_witness_admission() {
+        let location =
+            |name: Option<&str>| GapSiteLocation::new(name.map(str::to_owned), Some((3, 3)));
+        for order in [[Some("a"), None, Some("b")], [Some("b"), Some("a"), None]] {
+            let mut display = GapDisplay::default();
+            for name in order {
+                display.merge(location(name));
+            }
+            assert_eq!(display.location.unwrap().callable, None);
+            assert!(display.conflict);
+        }
+        let mut display = GapDisplay::default();
+        display.merge(location(None));
+        display.merge(location(Some("a")));
+        assert_eq!(display.location.unwrap().callable.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn optional_pool_is_evicted_before_a_later_witness_is_refused() {
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+            "a.py",
+        );
+        let first = UndecidedCallSite {
+            file: file.clone(),
+            source_identity: None,
+            call_range: (1, 10),
+            actual_range: None,
+            actual_id: None,
+        };
+        let mut second = first.clone();
+        second.call_range = (11, 20);
+        let step = QueryStep::CallArgument(CallArgumentSelector::FormalName("wanted".into()));
+        let budget = ExecutionMemoryBudget::new(1_000_000, None);
+        let mut seed_cache = SeedMemo::default();
+        let mut sites = BTreeMap::new();
+        let mut lost = None;
+        let mut pool = GapDisplayPool::default();
+        retain_undecided_site(
+            &mut sites,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            first.clone(),
+            &step,
+        );
+        pool.record(
+            &budget,
+            first.clone(),
+            GapSiteLocation::new(Some("module.function".into()), Some((3, 3))),
+        );
+        assert!(pool.location_for(&first).is_some());
+        let second_charge = undecided_site_bytes(&second, &step, false);
+        let filler = budget.local_capacity_bytes() - budget.local_live_bytes() - second_charge + 1;
+        let hold = budget
+            .try_reserve(filler)
+            .expect("leave one byte too little for the next witness");
+        retain_undecided_site(
+            &mut sites,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            second.clone(),
+            &step,
+        );
+        assert!(lost.is_none());
+        assert!(sites[&file].sites.contains_key(&second));
+        assert!(
+            pool.location_for(&first).is_none(),
+            "mandatory admission evicts the pool"
+        );
+        pool.record(
+            &budget,
+            first.clone(),
+            GapSiteLocation::new(Some("again".into()), Some((3, 3))),
+        );
+        assert!(
+            pool.location_for(&first).is_none(),
+            "an evicted pool stays evicted for this step"
+        );
+        drop(sites);
+        drop(hold);
+        drop(pool);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn refused_optional_pool_does_not_omit_witness_or_report_a_gap() {
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+            "a.py",
+        );
+        let site = UndecidedCallSite {
+            file: file.clone(),
+            source_identity: None,
+            call_range: (1, 10),
+            actual_range: None,
+            actual_id: None,
+        };
+        let step = QueryStep::CallArgument(CallArgumentSelector::FormalName("wanted".into()));
+        let budget = ExecutionMemoryBudget::new(undecided_site_bytes(&site, &step, true), None);
+        let mut seed_cache = SeedMemo::default();
+        let mut sites = BTreeMap::new();
+        let mut lost = None;
+        let mut pool = GapDisplayPool::default();
+        let capture = GapCapture::enter(true);
+        retain_undecided_site(
+            &mut sites,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            site.clone(),
+            &step,
+        );
+        pool.record(
+            &budget,
+            site.clone(),
+            GapSiteLocation::new(Some("module.function".into()), Some((3, 3))),
+        );
+        assert!(sites[&file].sites.contains_key(&site));
+        assert!(!sites[&file].lost_sites && lost.is_none());
+        assert!(pool.location_for(&site).is_none());
+        assert_eq!(
+            GapCapture::current(&CodeQueryCompletion::Complete, false, &[]),
+            GapReceipt::NoGap
+        );
+        drop(capture);
+    }
+
+    #[test]
+    fn refused_duplicate_display_drops_the_whole_site() {
+        let site = UndecidedCallSite {
+            file: ProjectFile::new(
+                brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                "a.py",
+            ),
+            source_identity: None,
+            call_range: (1, 10),
+            actual_range: None,
+            actual_id: None,
+        };
+        let budget = ExecutionMemoryBudget::new(100_000, None);
+        let mut pool = GapDisplayPool::default();
+        pool.record(
+            &budget,
+            site.clone(),
+            GapSiteLocation::new(None, Some((3, 3))),
+        );
+        assert!(pool.location_for(&site).is_some());
+        let hold = budget
+            .try_reserve(budget.local_capacity_bytes() - budget.local_live_bytes())
+            .unwrap();
+        pool.record(
+            &budget,
+            site.clone(),
+            GapSiteLocation::new(Some("module.function".into()), Some((3, 3))),
+        );
+        assert!(pool.location_for(&site).is_none());
+        drop(hold);
+        pool.record(
+            &budget,
+            site.clone(),
+            GapSiteLocation::new(Some("module.function".into()), Some((3, 3))),
+        );
+        assert!(pool.location_for(&site).is_none());
+    }
+
+    #[test]
+    fn display_pool_merges_duplicate_callers_order_independently() {
+        let site = UndecidedCallSite {
+            file: ProjectFile::new(
+                brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                "a.py",
+            ),
+            source_identity: None,
+            call_range: (1, 10),
+            actual_range: None,
+            actual_id: None,
+        };
+        for names in [
+            [Some("first"), None, Some("second")],
+            [Some("second"), Some("first"), None],
+        ] {
+            let budget = ExecutionMemoryBudget::unlimited();
+            let mut pool = GapDisplayPool::default();
+            for name in names {
+                pool.record(
+                    &budget,
+                    site.clone(),
+                    GapSiteLocation::new(name.map(str::to_owned), Some((3, 3))),
+                );
+            }
+            let location = pool.location_for(&site).unwrap();
+            assert_eq!(location.callable, None);
+            assert_eq!((location.start_line, location.end_line), (Some(3), Some(3)));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17743: failed sibling reads must charge retained diagnostics"
+    )]
+    fn sibling_argument_read_diagnostics_respect_memory_budget() {
+        let budget = ExecutionMemoryBudget::new(4096, None);
+        let mut seed = SeedMemo::default();
+        let mut diagnostics = Vec::new();
+        let mut refused = false;
+        for index in 0..100 {
+            let file = ProjectFile::new("/fixture", format!("dir/{index:04}/long_source_name.py"));
+            let mut diagnostic = super::super::incomplete_diagnostic(
+                CodeQueryDiagnosticCode::SemanticResultsOmitted,
+                Incompleteness::Operational(DerivationExecutionCause::Provider),
+                "workspace",
+                brokk_bifrost_core::bounded_prose!(
+                    "sibling_argument could not read typed site.value evidence for {index}"
+                ),
+                Vec::new(),
+            );
+            diagnostic.origin_paths = DiagnosticOriginPaths::single_file(&file);
+            diagnostic.withheld_rows_path = attributed_rows_path(&file);
+            if let Err(error) =
+                retain_charged_read_diagnostic(&mut diagnostics, diagnostic, &budget, &mut seed)
+            {
+                push_memory_budget_diagnostic(&mut diagnostics, error, "sibling_argument");
+                refused = true;
+                break;
+            }
+            assert!(budget.local_live_bytes() <= budget.local_capacity_bytes());
+        }
+        assert!(refused && diagnostics.len() > 1, "{diagnostics:?}");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted)
+        );
+        let clone = diagnostics[0].clone();
+        let held = budget.local_live_bytes();
+        drop(diagnostics);
+        assert!(budget.local_live_bytes() > 0 && budget.local_live_bytes() < held);
+        drop(clone);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn witness_sizing_does_not_record_a_gap_but_emission_does() {
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+            "a/b.py",
+        );
+        let site = UndecidedCallSite {
+            file: file.clone(),
+            source_identity: None,
+            call_range: (1, 10),
+            actual_range: Some((3, 4)),
+            actual_id: Some("a".into()),
+        };
+        let step = QueryStep::CallArgument(CallArgumentSelector::FormalName("wanted".into()));
+        let _capture = GapCapture::enter(true);
+        assert!(undecided_site_bytes(&site, &step, true) > 0);
+        assert_eq!(
+            GapCapture::current(&CodeQueryCompletion::Complete, false, &[]),
+            GapReceipt::NoGap
+        );
+
+        let raw = call_binding_selector_undecided_diagnostic_value(&file, &step);
+        let first = call_binding_selector_undecided_diagnostic(&file, &step);
+        let second = call_binding_selector_undecided_diagnostic(&file, &step);
+        // Normalization must not change the value or capacities used by sizing.
+        assert_eq!(raw, first);
+        assert_eq!(raw.origin_paths, first.origin_paths);
+        assert_eq!(raw.message.capacity(), first.message.capacity());
+        assert_eq!(
+            raw.withheld_rows_path.as_ref().map(String::capacity),
+            first.withheld_rows_path.as_ref().map(String::capacity)
+        );
+        assert_eq!(
+            memory_accounting::diagnostic_bytes(&raw),
+            memory_accounting::diagnostic_bytes(&first)
+        );
+        let diagnostics = [first, second];
+        let completion = code_query_completion(false, &diagnostics);
+        assert!(matches!(
+            GapCapture::current(&completion, false, &diagnostics),
+            GapReceipt::Gap(GapAttribution::FilesWithCauses { files, .. })
+                if files.paths().len() == 1
+                    && files.paths().iter().any(|path| path.as_str() == "a/b.py")
+        ));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod selector_diagnostic_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    #[test]
+    fn undecided_selector_attribution_requires_a_portable_native_path() {
+        let step = QueryStep::CallArgument(CallArgumentSelector::FormalName("wanted".to_owned()));
+        for (path, expected) in [
+            (PathBuf::from("a/b.py"), Some("a/b.py")),
+            (PathBuf::from("a\\b.py"), None),
+            (
+                PathBuf::from(OsString::from_vec(b"a/\xff.py".to_vec())),
+                None,
+            ),
+        ] {
+            let file = ProjectFile::new(
+                brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                path,
+            );
+            let _capture = GapCapture::enter(true);
+            let diagnostic = call_binding_selector_undecided_diagnostic(&file, &step);
+            assert_eq!(diagnostic.withheld_rows_path.as_deref(), expected);
+            assert_eq!(
+                diagnostic.origin_paths,
+                expected.map_or(
+                    DiagnosticOriginPaths::Global,
+                    DiagnosticOriginPaths::single_portable_path,
+                )
+            );
+            let diagnostics = [diagnostic];
+            let completion = code_query_completion(false, &diagnostics);
+            let receipt = GapCapture::current(&completion, false, &diagnostics);
+            if expected.is_none() {
+                assert!(receipt.is_unknown(), "{receipt:?}");
+            } else {
+                assert!(matches!(
+                    receipt,
+                    GapReceipt::Gap(
+                        brokk_bifrost_rql_api::structural::results::GapAttribution::FilesWithCauses { .. }
+                    )
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod capture_anchor_tests {
     use super::*;
     use crate::structural::matcher::CaptureBinding;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn terminal_admitted_macro_uses_producer_actual_ids_without_written_positions() {
+        use crate::analyzer::usages::call_shape::ArgumentRow;
+        use brokk_bifrost_core::analyzer::structural::callable::CallShapeCoverage;
+        let argument = |id: &str, start, position| ArgumentRow {
+            id: id.into(),
+            group_id: "group".into(),
+            argument_index: start,
+            name: None,
+            spread: false,
+            node: None,
+            position,
+            range: crate::analyzer::Range {
+                start_byte: start,
+                end_byte: start + 1,
+                start_line: 0,
+                end_line: 0,
+            },
+        };
+        // These match call_shape_for_call's selected runtime candidate rows:
+        // producer IDs, semantic source ranges and no written positions.
+        let arguments = [
+            argument("actual-a", 11, None),
+            argument("actual-b", 22, None),
+        ];
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+            "macro.rs",
+        );
+        let source_identity =
+            crate::analyzer::semantic::ContentIdentity::hash_bytes(b"macro source");
+        let step = QueryStep::CallArgument(CallArgumentSelector::FormalIndex(0));
+        let budget = ExecutionMemoryBudget::unlimited();
+        let mut files = BTreeMap::new();
+        let mut seed_cache = SeedMemo::default();
+        let mut lost = None;
+        assert!(record_terminal_actuals(
+            &mut files,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            &file,
+            Some(source_identity),
+            (1, 30),
+            CallShapeCoverage::AdmittedCandidateMacro,
+            &arguments,
+            &step,
+            |_| None,
+            &mut GapDisplayPool::default()
+        ));
+        let sites = &files[&file].sites;
+        assert_eq!(sites.len(), 2);
+        for (id, start) in [("actual-a", 11), ("actual-b", 22)] {
+            assert!(
+                sites
+                    .keys()
+                    .any(|site| site.actual_id.as_deref() == Some(id)
+                        && site.actual_range == Some((start, start + 1))
+                        && site.source_identity == Some(source_identity))
+            );
+        }
+        assert!(lost.is_none());
+        let mut refused = BTreeMap::new();
+        assert!(!record_terminal_actuals(
+            &mut refused,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            &file,
+            None,
+            (1, 30),
+            CallShapeCoverage::CandidateMacroDerived,
+            &arguments,
+            &step,
+            |_| None,
+            &mut GapDisplayPool::default()
+        ));
+        assert!(refused.is_empty());
+        let written = [argument("written", 33, Some(0))];
+        assert!(record_terminal_actuals(
+            &mut refused,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            &file,
+            None,
+            (31, 40),
+            CallShapeCoverage::Exact,
+            &written,
+            &step,
+            |_| None,
+            &mut GapDisplayPool::default()
+        ));
+        assert_eq!(refused[&file].sites.len(), 1);
+        assert!(!record_terminal_actuals(
+            &mut BTreeMap::new(),
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            &file,
+            None,
+            (41, 50),
+            CallShapeCoverage::UnknownDynamic,
+            &[],
+            &step,
+            |_| None,
+            &mut GapDisplayPool::default()
+        ));
+    }
+
+    #[test]
+    fn frozen_witness_keeps_query_grant_until_last_diagnostic_clone() {
+        let budget = ExecutionMemoryBudget::unlimited();
+        let step = QueryStep::CallArgument(CallArgumentSelector::FormalName("wanted".into()));
+        let site = UndecidedCallSite {
+            source_identity: None,
+            file: ProjectFile::new(
+                brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                "source.py",
+            ),
+            call_range: (1, 10),
+            actual_range: Some((3, 4)),
+            actual_id: Some("a".into()),
+        };
+        let mut files = BTreeMap::new();
+        let mut lost = None;
+        retain_undecided_site(
+            &mut files,
+            &budget,
+            &mut SeedMemo::default(),
+            &mut lost,
+            site,
+            &step,
+        );
+        assert!(lost.is_none());
+        let (file, builder) = files.into_iter().next().unwrap();
+        let charged = builder.reservation.bytes()
+            + builder
+                .sites
+                .values()
+                .map(MemoryReservation::bytes)
+                .sum::<usize>();
+        assert!(charged > 0);
+        let mut diagnostic = call_binding_selector_undecided_diagnostic(&file, &step);
+        diagnostic.undecided_call_sites = UndecidedCallSites::freeze_charged(
+            builder.sites,
+            builder.lost_sites,
+            builder.reservation,
+            budget.clone(),
+        );
+        let replay = diagnostic.clone();
+        let normalized = normalize_query_diagnostics(vec![diagnostic.clone(), diagnostic]);
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(budget.local_live_bytes(), charged);
+        assert_eq!(normalized[0].undecided_call_sites.sites().len(), 1);
+        drop(normalized);
+        assert_eq!(budget.local_live_bytes(), charged);
+        assert_eq!(replay.undecided_call_sites.sites().len(), 1);
+        drop(replay);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn witness_admission_charges_diagnostic_once_per_file() {
+        let step = QueryStep::CallArgument(CallArgumentSelector::FormalName("wanted".into()));
+        let first = UndecidedCallSite {
+            source_identity: None,
+            file: ProjectFile::new(
+                brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                "first.py",
+            ),
+            call_range: (10, 18),
+            actual_range: Some((12, 13)),
+            actual_id: Some("actual-10".into()),
+        };
+        let mut second = first.clone();
+        second.call_range = (30, 38);
+        second.actual_range = Some((32, 33));
+        second.actual_id = Some("actual-30".into());
+        let path = first.file.rel_path().as_os_str().len();
+        let old_charge = std::mem::size_of::<UndecidedCallSite>()
+            + std::mem::size_of::<usize>()
+            + path
+            + first.actual_id.as_ref().unwrap().capacity()
+            + std::mem::size_of::<(ProjectFile, UndecidedCallSites)>()
+            + std::mem::size_of::<usize>()
+            + 4 * path;
+        let first_charge = undecided_site_bytes(&first, &step, true);
+        assert!(first_charge > old_charge);
+        let budget = ExecutionMemoryBudget::new(old_charge, None);
+        let mut seed_cache = SeedMemo::default();
+        let mut sites = BTreeMap::new();
+        let mut lost = None;
+        retain_undecided_site(
+            &mut sites,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            first.clone(),
+            &step,
+        );
+        assert!(lost.is_some());
+        assert!(sites.is_empty());
+        drop(budget);
+
+        let extra = undecided_site_bytes(&second, &step, false);
+        let budget = ExecutionMemoryBudget::new(first_charge + extra, None);
+        let mut lost = None;
+        retain_undecided_site(
+            &mut sites,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            first,
+            &step,
+        );
+        retain_undecided_site(
+            &mut sites,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            second,
+            &step,
+        );
+        assert!(lost.is_none());
+        assert_eq!(sites.values().next().unwrap().sites.len(), 2);
+        assert_eq!(
+            sites
+                .values()
+                .map(|builder| builder.reservation.bytes()
+                    + builder
+                        .sites
+                        .values()
+                        .map(MemoryReservation::bytes)
+                        .sum::<usize>())
+                .sum::<usize>(),
+            first_charge + extra
+        );
+    }
+
+    #[test]
+    #[hardwon("#15952: call witness admission must charge all files and signal loss")]
+    fn undecided_call_witness_admission_is_shared_across_files() {
+        let site = |path: &str, start| UndecidedCallSite {
+            source_identity: None,
+            file: ProjectFile::new(
+                brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                path,
+            ),
+            call_range: (start, start + 8),
+            actual_range: Some((start + 2, start + 3)),
+            actual_id: Some(format!("actual-{start}")),
+        };
+        let first = site("first.py", 10);
+        let same_file = site("first.py", 30);
+        let second_file = site("second.py", 50);
+        let step = QueryStep::CallArgument(CallArgumentSelector::FormalName("wanted".into()));
+        let cap = undecided_site_bytes(&first.clone(), &step, true);
+        let budget = ExecutionMemoryBudget::new(cap, None);
+
+        let mut seed_cache = SeedMemo::default();
+        let mut sites = BTreeMap::new();
+        let mut lost = None;
+
+        retain_undecided_site(
+            &mut sites,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            first.clone(),
+            &step,
+        );
+        assert!(lost.is_none(), "the first file fits exactly");
+        assert_eq!(
+            sites
+                .values()
+                .map(|builder| builder.reservation.bytes()
+                    + builder
+                        .sites
+                        .values()
+                        .map(MemoryReservation::bytes)
+                        .sum::<usize>())
+                .sum::<usize>(),
+            cap
+        );
+        retain_undecided_site(
+            &mut sites,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            first.clone(),
+            &step,
+        );
+        assert!(lost.is_none(), "a duplicate has no new byte charge");
+        assert_eq!(
+            sites
+                .values()
+                .map(|builder| builder.reservation.bytes()
+                    + builder
+                        .sites
+                        .values()
+                        .map(MemoryReservation::bytes)
+                        .sum::<usize>())
+                .sum::<usize>(),
+            cap
+        );
+        retain_undecided_site(
+            &mut sites,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            same_file,
+            &step,
+        );
+        assert!(lost.take().is_some(), "the denied witness must signal loss");
+        assert!(sites[&first.file].lost_sites);
+        assert_eq!(sites[&first.file].sites.len(), 1);
+        retain_undecided_site(
+            &mut sites,
+            &budget,
+            &mut seed_cache,
+            &mut lost,
+            second_file.clone(),
+            &step,
+        );
+        assert!(lost.is_some(), "a refused new file must signal global loss");
+        assert!(!sites.contains_key(&second_file.file));
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            sites
+                .values()
+                .map(|builder| builder.reservation.bytes()
+                    + builder
+                        .sites
+                        .values()
+                        .map(MemoryReservation::bytes)
+                        .sum::<usize>())
+                .sum::<usize>(),
+            cap,
+            "refusal must not retain an overshoot"
+        );
+        drop(sites);
+    }
 
     #[test]
     #[hardwon(
@@ -8921,5 +14265,112 @@ mod capture_anchor_tests {
         for row in anchored {
             assert!(Arc::ptr_eq(&row.captures, &matched.captures));
         }
+    }
+}
+
+#[cfg(test)]
+mod method_name_tests {
+    use super::method_names_proven_different;
+
+    #[test]
+    fn raw_identifiers_on_either_side_preserve_candidates() {
+        for (written, target, excluded) in [
+            ("try", "r#try", false),
+            ("r#try", "try", false),
+            ("r#try", "r#try", false),
+            ("m", "r#n", true),
+            ("r#m", "n", true),
+            ("é", "m", false),
+            ("m", "é", false),
+        ] {
+            assert_eq!(method_names_proven_different(written, target), excluded);
+        }
+    }
+}
+
+#[cfg(test)]
+mod semantic_ir_read_tests {
+    use super::{
+        SemanticIrReadScope, query_plan_reads_persisted_semantic_ir,
+        query_plan_semantic_ir_read_scope,
+    };
+    use crate::query::CodeQuery;
+
+    fn plan(json: serde_json::Value) -> crate::query::CodeQueryPlan {
+        CodeQuery::from_json(&json).expect("test plan decodes").plan
+    }
+
+    #[test]
+    fn audited_no_facet_readers_count_as_persisted_ir_reads() {
+        // Each of these steps has an empty `semantic_facets()` list, so the
+        // schema annotation alone would miss it. The predicate must not.
+        for steps in [
+            serde_json::json!([{"op": "enclosing_decl"}, {"op": "call_sites_to"}]),
+            serde_json::json!([{"op": "call_shape"}]),
+            serde_json::json!([{"op": "receiver_targets"}]),
+            serde_json::json!([{"op": "points_to"}]),
+        ] {
+            let plan = plan(serde_json::json!({
+                "match": {"kind": "call", "callee": {"name": "OpenRes"}},
+                "steps": steps,
+            }));
+            assert!(
+                query_plan_reads_persisted_semantic_ir(&plan),
+                "an audited no-facet IR reader must be in the plan predicate"
+            );
+        }
+    }
+
+    #[test]
+    fn a_facet_step_is_a_persisted_ir_read() {
+        let plan = plan(serde_json::json!({
+            "languages": ["go"],
+            "match": {"kind": "function", "name": "OpenRes"},
+            "steps": [{"op": "enclosing_decl"}, {"op": "call_sites_from"}],
+        }));
+        assert!(query_plan_reads_persisted_semantic_ir(&plan));
+        assert_eq!(
+            query_plan_semantic_ir_read_scope(&plan, false),
+            Some(SemanticIrReadScope::EveryPlanLanguage)
+        );
+    }
+
+    #[test]
+    fn pure_structural_queries_are_not_ir_reads() {
+        let json = serde_json::json!({
+            "languages": ["go"],
+            "match": {"kind": "function", "name": "OpenRes"},
+            "steps": [],
+        });
+        let plan = plan(json);
+        assert!(!query_plan_reads_persisted_semantic_ir(&plan));
+        assert_eq!(query_plan_semantic_ir_read_scope(&plan, false), None);
+    }
+
+    #[test]
+    fn call_shape_narrows_to_its_exact_producer_languages() {
+        let plan = plan(serde_json::json!({
+            "languages": ["python"],
+            "match": {"kind": "call", "callee": {"name": "run"}},
+            "steps": [{"op": "call_shape"}],
+        }));
+        assert_eq!(
+            query_plan_semantic_ir_read_scope(&plan, false),
+            Some(SemanticIrReadScope::RustAndGo)
+        );
+    }
+
+    #[test]
+    fn a_rust_language_rule_seed_reads_ir_without_a_facet() {
+        let plan = plan(serde_json::json!({
+            "languages": ["rust"],
+            "match": {"kind": "function", "name": "open_res"},
+            "steps": [],
+        }));
+        assert!(!query_plan_reads_persisted_semantic_ir(&plan));
+        assert_eq!(
+            query_plan_semantic_ir_read_scope(&plan, true),
+            Some(SemanticIrReadScope::RustOnly)
+        );
     }
 }

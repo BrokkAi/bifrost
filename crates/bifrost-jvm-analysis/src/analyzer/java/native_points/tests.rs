@@ -16,12 +16,22 @@ use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
-use brokk_bifrost_core::analyzer::project::Project;
-
 use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
 use brokk_bifrost_core::analyzer::model::Range;
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
 use std::sync::Arc;
+
+use brokk_bifrost_analysis::test_support::{
+    ensure_analyzer_resolution, ensure_workspace_resolution,
+};
+
+fn prepared_java_analyzer(
+    project: Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
+) -> JavaAnalyzer {
+    let analyzer = JavaAnalyzer::new(project);
+    ensure_analyzer_resolution(&analyzer);
+    analyzer
+}
 
 const CALLER: &str = "package use; import dep.Target; class Use { Target field; }";
 const CALLER_PATH: &str = "src/main/java/use/Use.java";
@@ -34,7 +44,7 @@ fn fixture() -> (BuiltInlineTestProject, JavaAnalyzer) {
         .file(PROVIDER_PATH, "package dep; public class Target {}")
         .file("src/main/java/decoy/Target.java", "package decoy; public class Target {}")
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     (fixture, analyzer)
 }
 
@@ -150,7 +160,7 @@ fn java_native_super_invocation_keeps_nonvirtual_dispatch_evidence() {
     let fixture = InlineTestProject::with_language(Language::Java)
         .file("SuperOverride.java", source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file("SuperOverride.java");
     let focus = source.rfind("value()").expect("super call");
     let resolved = native_evidence_at(&analyzer, &file, source, focus, "value".len());
@@ -180,7 +190,7 @@ fn java_native_call_adapter_retains_source_authority() {
     let fixture = InlineTestProject::with_language(Language::Java)
         .file("App.java", source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file("App.java");
     let focus = source.rfind("accept").expect("call name");
     let resolved = native_evidence_at(&analyzer, &file, source, focus, "accept".len());
@@ -214,7 +224,7 @@ fn java_native_point_resolves_qualified_static_call_across_same_package_files() 
         .file(library_path, library_source)
         .file(caller_path, caller_source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file(caller_path);
     let owner_focus = caller_source.find("JavaLibrary").expect("type qualifier");
     let owner = native_evidence_at(
@@ -262,7 +272,7 @@ class Leaf extends Middle {
     let project = InlineTestProject::with_language(Language::Java)
         .file("app/NestedScope.java", source)
         .build();
-    let analyzer = JavaAnalyzer::new(project.project_dyn());
+    let analyzer = prepared_java_analyzer(project.project_dyn());
     let file = project.file("app/NestedScope.java");
     let focus = source.rfind("Carried").expect("inherited nested type");
     let resolved = native_evidence_at(&analyzer, &file, source, focus, "Carried".len());
@@ -287,6 +297,7 @@ fn java_native_overload_selection_uses_strict_primitive_widening() {
         .file("App.java", source)
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    ensure_workspace_resolution(&workspace);
     let analyzer = workspace.analyzer();
     let file = project.file("App.java");
     let focus = source.rfind("choose").expect("call name");
@@ -377,6 +388,7 @@ fn java_native_call_adapter_proves_external_receiver_and_static_import_shapes() 
         ..AnalyzerConfig::default()
     };
     let workspace = project.workspace_analyzer(config);
+    ensure_workspace_resolution(&workspace);
     let analyzer = workspace.analyzer();
     let file = project.file("App.java");
 
@@ -433,8 +445,10 @@ fn java_native_operation_mounts_every_selected_jvm_snapshot() {
     let fixture = InlineTestProject::with_language(Language::Java)
         .file("src/main/java/use/Use.java", "package use; class Use {}")
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
-    let store = analyzer.inner.analyzer_store();
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.inner.analyzer_store().as_ref(),
+    );
     let workspace_id = analyzer.inner.workspace_id();
     for storage_language in ["kotlin", "scala"] {
         let generation = store
@@ -513,7 +527,7 @@ fn java_native_point_resolves_declared_method_when_runtime_hierarchy_is_open() {
     let fixture = InlineTestProject::with_language(Language::Java)
         .file(path, source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file(path);
     let start = source.find("send(1)").expect("call name");
     let site = ResolvedReferenceSite {
@@ -556,7 +570,7 @@ fn java_native_point_resolves_explicit_and_implicit_this_to_one_method() {
     let fixture = InlineTestProject::with_language(Language::Java)
         .file(path, source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file(path);
     let resolve_at = |start_byte| {
         let site = ResolvedReferenceSite {
@@ -607,7 +621,7 @@ fn java_native_point_excludes_comments_from_call_arguments() {
     let fixture = InlineTestProject::with_language(Language::Java)
         .file(path, source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file(path);
     let start_byte = source.rfind("newBuilder").unwrap();
     let site = ResolvedReferenceSite {
@@ -650,7 +664,7 @@ fn java_native_point_infers_var_receiver_from_factory_result() {
     let fixture = InlineTestProject::with_language(Language::Java)
         .file(path, source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file(path);
     let start = source.find("store.put").expect("instance call") + "store.".len();
     let site = ResolvedReferenceSite {
@@ -728,17 +742,15 @@ fn java_native_point_obeys_cancellation_and_budget() {
 }
 
 #[test]
-fn java_native_point_provider_overlay_withdraws_old_package_target() {
-    let (fixture, disk) = fixture();
-    let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-        fixture.project_dyn(),
-    ));
+fn java_native_point_provider_change_withdraws_old_package_target() {
+    let (fixture, _disk) = fixture();
     let provider = fixture.file(PROVIDER_PATH);
-    assert!(overlay.set(
-        provider.abs_path(),
-        "package moved; public class Target {}".into()
-    ));
-    let analyzer = disk.clone_with_project(Arc::new(overlay.snapshot()) as Arc<dyn Project>);
+    provider
+        .write("package moved; public class Target {}")
+        .expect("move the provider package on disk");
+    // The saved edit is a new session, not a request clone: a clone keeps the
+    // snapshot it indexed, so it would answer from the pre-move provider.
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     assert!(!analyzer.declarations(&provider).is_empty());
     let file = fixture.file(CALLER_PATH);
     let site = site(CALLER);
@@ -760,10 +772,6 @@ fn java_native_point_provider_overlay_withdraws_old_package_target() {
         "{outcome:?}"
     );
     assert!(outcome.definitions.is_empty(), "{outcome:?}");
-    assert_eq!(
-        std::fs::read_to_string(provider.abs_path()).unwrap(),
-        "package dep; public class Target {}"
-    );
 }
 
 #[test]
@@ -786,15 +794,12 @@ fn java_native_point_projects_local_and_parameter_ranges_from_selected_rows() {
         let fixture = InlineTestProject::with_language(Language::Java)
             .file(CALLER_PATH, source)
             .build();
-        let disk = JavaAnalyzer::new(fixture.project_dyn());
         let file = fixture.file(CALLER_PATH);
-        for selected in [source.to_owned(), format!("// unsaved\n{source}")] {
-            let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                fixture.project_dyn(),
-            ));
-            assert!(overlay.set(file.abs_path(), selected.clone()));
-            let analyzer =
-                disk.clone_with_project(Arc::new(overlay.snapshot()) as Arc<dyn Project>);
+        for selected in [source.to_owned(), format!("// edited\n{source}")] {
+            file.write(&selected).expect("write the selected source");
+            // A saved edit reaches the analyzer through a new session; a
+            // request clone would keep the snapshot it indexed before the save.
+            let analyzer = prepared_java_analyzer(fixture.project_dyn());
             assert!(!analyzer.declarations(&file).is_empty());
             let start_byte = selected.rfind("target").unwrap();
             let line = selected[..start_byte]
@@ -852,18 +857,14 @@ fn java_native_point_projects_local_and_parameter_ranges_from_selected_rows() {
             );
             assert!(lexical.declaration_range.start_byte <= lexical.name_range.start_byte);
             assert!(lexical.declaration_range.end_byte >= lexical.name_range.end_byte);
-            assert_eq!(std::fs::read_to_string(file.abs_path()).unwrap(), source);
         }
     }
 }
 
 #[test]
-fn java_native_point_withdraws_answer_when_overlay_changes_after_open() {
+fn java_native_point_withdraws_answer_when_provider_changes_after_open() {
     let (fixture, disk) = fixture();
-    let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-        fixture.project_dyn(),
-    ));
-    let analyzer = disk.clone_with_project(overlay.clone() as Arc<dyn Project>);
+    let analyzer = disk;
     let file = fixture.file(CALLER_PATH);
     let provider = fixture.file(PROVIDER_PATH);
     let site = site(CALLER);
@@ -878,10 +879,9 @@ fn java_native_point_withdraws_answer_when_overlay_changes_after_open() {
             cancellation: None,
         },
         || {
-            assert!(overlay.set(
-                provider.abs_path(),
-                "package moved; public class Target {}".into()
-            ));
+            provider
+                .write("package moved; public class Target {}")
+                .expect("move the provider package during the query");
         },
     ));
     assert_eq!(
@@ -914,7 +914,7 @@ fn java_native_type_retains_imported_nominal_and_primitive_results() {
             .file(CALLER_PATH, source)
             .file(PROVIDER_PATH, "package dep; public class Target {}")
             .build();
-        let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+        let analyzer = prepared_java_analyzer(fixture.project_dyn());
         let file = fixture.file(CALLER_PATH);
         let site = site(source);
         let result = resolve_java_type_bounded(
@@ -968,7 +968,7 @@ fn java_generic_field_type_does_not_use_go_positional_substitution() {
         .file("pom.xml", "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId><artifactId>generic-parity</artifactId><version>1</version></project>")
         .file(CALLER_PATH, source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file(CALLER_PATH);
     let site = site_at(CALLER_PATH, source, "box.value", "value");
     let result = resolve_java_type_bounded(
@@ -1067,7 +1067,7 @@ fn java_native_single_type_import_split_returns_both_readings() {
         )
         .file("bench/BenchTest.java", caller)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file("bench/BenchTest.java");
     let site = site_at(
         "bench/BenchTest.java",
@@ -1114,7 +1114,7 @@ fn java_native_mirrored_single_type_import_collapses_same_declaration_shape() {
         .file("src/test/java/android/bench/mod00000/Module00000.java", module)
         .file("src/main/java/bench/BenchTest.java", caller)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let path = "src/main/java/bench/BenchTest.java";
     let file = fixture.file(path);
     let site = site_at(path, caller, "new Module00000", "Module00000");
@@ -1159,7 +1159,7 @@ fn java_native_scoped_external_type_uses_ast_qualifier_boundary() {
         .file("app/Value.java", "package app; public class Value {}")
         .file("app/UseValue.java", source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let path = "app/UseValue.java";
     let file = fixture.file(path);
     let site = site_at(path, source, "Value value", "Value");
@@ -1209,7 +1209,7 @@ fn java_native_scoped_missing_type_in_workspace_package_is_not_external() {
         .file("app/Known.java", "package app; public class Known {}")
         .file("app/UseMissing.java", source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let path = "app/UseMissing.java";
     let file = fixture.file(path);
     let site = site_at(path, source, "Missing value", "Missing");
@@ -1247,7 +1247,7 @@ fn native_java_definition_at(
     let fixture = InlineTestProject::with_language(Language::Java)
         .file(path, source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file(path);
     let site = site_at(path, source, anchor, needle);
     complete(resolve_java_definition_bounded(
@@ -1345,6 +1345,7 @@ fn java_native_switch_enum_label_beats_same_named_imported_type() {
         )
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    ensure_workspace_resolution(&workspace);
     let analyzer = workspace.analyzer();
     let file = fixture.file(path);
     let site = site_at(path, source, "case FAST:", "FAST");
@@ -1463,7 +1464,7 @@ fn java_native_static_import_keeps_external_owner_authoritative() {
             registry,
         )
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture
         .file("butterknife-lint/src/test/java/butterknife/lint/InvalidR2UsageDetectorTest.java");
     let site = site_at(
@@ -1551,7 +1552,7 @@ fn java_native_inherited_member_query_keeps_the_selected_base_declaration() {
         )
         .file("src/main/java/app/UseChild.java", caller)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file("src/main/java/app/UseChild.java");
     let site = site_at(
         "src/main/java/app/UseChild.java",
@@ -1660,7 +1661,7 @@ fn java_native_point_resolves_nested_unqualified_same_class_calls() {
     let fixture = InlineTestProject::with_language(Language::Java)
         .file(path, source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file(path);
     let resolve_at = |needle: &str, method: &str| {
         let start_byte = source.rfind(needle).expect("call site");
@@ -1739,7 +1740,7 @@ fn java_native_nested_creation_actual_never_borrows_an_imported_type() {
             "package decoy; public class Input { public Input(byte[] bytes) {} }",
         )
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file("Use.java");
     let tree = brokk_bifrost_jvm::java::declarations::parse_tree(source)
         .expect("nested construction fixture parses");
@@ -1922,7 +1923,7 @@ fn java_census_g01_declaration_name_is_not_a_reference() {
     let fixture = InlineTestProject::with_language(Language::Java)
         .file("App.java", source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let answer = native_evidence_at(
         &analyzer,
         &fixture.file("App.java"),
@@ -1949,7 +1950,7 @@ fn java_census_g02_import_target_has_a_native_reference() {
         .file(CALLER_PATH, source.as_str())
         .file(PROVIDER_PATH, "package dep; public class Target {}")
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let answer = native_evidence_at(
         &analyzer,
         &fixture.file(CALLER_PATH),
@@ -1991,7 +1992,7 @@ fn java_census_g02_import_target_has_a_native_reference() {
     let fixture = InlineTestProject::with_language(Language::Java)
         .file("App.java", source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let answer = native_evidence_at(
         &analyzer,
         &fixture.file("App.java"),
@@ -2021,6 +2022,7 @@ fn java_native_static_accessor_aliases_preserve_incomplete_evidence() {
             .file(CALLER_PATH, source.as_str())
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        ensure_workspace_resolution(&workspace);
         let file = fixture.file(CALLER_PATH);
         let focus = source.rfind("getAnswer").expect("accessor call");
         let resolved = native_evidence_at(
@@ -2074,7 +2076,7 @@ fn java_native_type_prefix_obscures_package_only_after_complete_lookup() {
             "package Types; public class Nested { public Nested() {} }",
         )
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file("Use.java");
     let known = source.find("new Types.Nested()").expect("known creation");
     for (offset, name, expected) in [(4, "Types", "Types"), (10, "Nested", "Types.Nested.Nested")] {
@@ -2191,7 +2193,7 @@ fn java_native_prefix_export_uses_selected_answer_on_replay() {
             project = project.file(path, content);
         }
         let fixture = project.build();
-        let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+        let analyzer = prepared_java_analyzer(fixture.project_dyn());
         let file = fixture.file("Use.java");
         let creation = source.find("new ").unwrap();
         let prefix_at = creation + 4;
@@ -2318,7 +2320,7 @@ fn java_native_unindexed_wildcard_keeps_workspace_package_prefix_incomplete() {
             "package MissingTypes; public class Nested { public Nested() {} }",
         )
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let member = source.find("Nested").expect("member identifier");
     let answer = native_evidence_at(
         &analyzer,
@@ -2355,7 +2357,7 @@ fn java_native_binary_actuals_promote_together_and_string_decides_unknown_operan
     let fixture = InlineTestProject::with_language(Language::Java)
         .file("Use.java", source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file("Use.java");
     let _scope = AnalyzerQueryScope::new(&analyzer);
     let tree =
@@ -2480,10 +2482,10 @@ fn model_declared_class_inventory(
         SemanticModelActivationEvidence, SemanticModelActivationRequest,
         SemanticModelRuntimeLimits, SemanticPackCatalog,
     };
-    use brokk_bifrost_semantic::analyzer::semantic_model::compiler::{
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::{
         CompilerOptions, compile_source,
     };
-    use brokk_bifrost_semantic::analyzer::semantic_model::source::SourceFormat;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::source::SourceFormat;
 
     let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
     for &model in models {
@@ -2542,6 +2544,7 @@ fn model_declared_class_inventory(
         approximate_standard_libraries: Vec::new(),
         bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
         evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
             language: "java".into(),
             ecosystem: "jdk".into(),
             package: None,
@@ -2563,14 +2566,14 @@ fn model_declared_class_inventory(
 
 #[test]
 fn static_type_qualifier_boundary_requires_its_active_model_owner_identity() {
-    use brokk_bifrost_analysis::analyzer::resolution::{
-        ExternalMemberIdentity, ExternalOwnerIdentity, ResolutionCompletion,
-        ResolutionIncompleteReason, SemanticId,
-    };
     use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
         SemanticModelResolutionOutcome, resolve_active_semantic_models,
     };
     use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
+    use brokk_bifrost_resolution::resolution::{
+        ExternalMemberIdentity, ExternalOwnerIdentity, ResolutionCompletion,
+        ResolutionIncompleteReason, SemanticId,
+    };
     let (catalog, request) = model_declared_class_inventory(&["first", "second"]);
     let SemanticModelResolutionOutcome::Ready(active) =
         resolve_active_semantic_models(&catalog, &request, &CancellationToken::default())
@@ -2599,6 +2602,7 @@ fn static_type_qualifier_boundary_requires_its_active_model_owner_identity() {
         completion: ResolutionCompletion::incomplete([ResolutionIncompleteReason::OpenBoundary {
             semantic: boundary,
             status: BoundaryStatus::ExternalDeclaredUnindexed,
+            provenance: None,
         }]),
         // Exercise the path without shared members: FQN equality alone would
         // otherwise be the only check of the proof's inventory owner.
@@ -2613,7 +2617,12 @@ fn static_type_qualifier_boundary_requires_its_active_model_owner_identity() {
         .into_iter()
         .map(|owner| {
             ExactExternalCallProof::java_static_external_member("java.lang.Class", "forName", 1)
-                .with_external_member_identity(Some(ExternalMemberIdentity { owner, ordinal: 0 }))
+                .with_external_member_identity(Some(ExternalMemberIdentity {
+                    owner,
+                    ordinal: 0,
+                    hidden_owner_record_id: None,
+                    hidden_visible_lookup: None,
+                }))
         })
         .collect();
     let mut same_model = Vec::new();
@@ -2628,19 +2637,18 @@ fn static_type_qualifier_boundary_requires_its_active_model_owner_identity() {
 
 #[test]
 fn model_declared_value_receiver_keeps_its_owner_boundary() {
-    use brokk_bifrost_analysis::analyzer::resolution::{
-        ResolutionCompletion, ResolutionIncompleteReason,
-    };
     use brokk_bifrost_analysis::analyzer::semantic_model::{
         SemanticModelRuntimeOutcome, acquire_active_semantic_models,
     };
     use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
+    use brokk_bifrost_resolution::resolution::{ResolutionCompletion, ResolutionIncompleteReason};
     let source = "import java.lang.Class; class App { void run(Class raw) { raw.getResource(\"x\"); Class.forName(\"x\"); } }";
     let project = InlineTestProject::with_language(Language::Java)
         .file("App.java", source)
         .build();
     let workspace =
         project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    ensure_workspace_resolution(&workspace);
     let (catalog, request) = model_declared_class_inventory(&["value-receiver"]);
     let activation = acquire_active_semantic_models(
         workspace.analyzer(),
@@ -2730,6 +2738,7 @@ fn model_declared_value_receiver_keeps_its_owner_boundary() {
     let owner_reason = ResolutionIncompleteReason::OpenBoundary {
         semantic,
         status: BoundaryStatus::ExternalDeclaredUnindexed,
+        provenance: None,
     };
     assert!(
         matches!(completion, ResolutionCompletion::Incomplete(ref reasons) if reasons.iter().any(|reason| reason == &owner_reason))
@@ -2819,7 +2828,7 @@ fn java_native_carrier_frontier_preserves_type_variables_and_arrays() {
             "package java.io; public interface Serializable {}",
         )
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let file = fixture.file("p/Use.java");
     for (name, expected) in [
         (
@@ -2880,13 +2889,13 @@ fn java_native_batch_reuses_nested_points_and_keeps_sibling_contexts_separate() 
         native_point_operation_open_count_for_test,
         reset_native_point_operation_open_count_for_test,
     };
-    use brokk_bifrost_analysis::analyzer::resolution::seam_profile::{
-        jvm_context_build_count_for_test, reset_jvm_context_build_count_for_test,
-    };
     use brokk_bifrost_analysis::analyzer::usages::get_definition::{
         DefinitionLookupRequest, resolve_call_target_batch_with_source,
     };
     use brokk_bifrost_core::analyzer::query_token::QueryScope;
+    use brokk_bifrost_resolution::resolution::seam_profile::{
+        jvm_context_build_count_for_test, reset_jvm_context_build_count_for_test,
+    };
 
     // Exercise the production trial hook in an isolated process. Setting the
     // trial flag in this test process would affect unrelated parallel tests.
@@ -2917,7 +2926,7 @@ fn java_native_batch_reuses_nested_points_and_keeps_sibling_contexts_separate() 
         let fixture = InlineTestProject::with_language(Language::Java)
             .file(path, &source)
             .build();
-        let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+        let analyzer = prepared_java_analyzer(fixture.project_dyn());
         let _inventory = analyzer.external_declaration_index();
         let file = fixture.file(path);
         let tree =
@@ -3004,7 +3013,7 @@ fn java_native_nested_argument_uses_remaining_budget() {
     let fixture = InlineTestProject::with_language(Language::Java)
         .file(path, source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let _inventory = analyzer.external_declaration_index();
     let file = fixture.file(path);
     let tree = brokk_bifrost_jvm::java::declarations::parse_tree(source).unwrap();
@@ -3130,7 +3139,7 @@ fn java_native_nested_argument_budget_stop_keeps_outer_point_incomplete() {
     let fixture = InlineTestProject::with_language(Language::Java)
         .file(path, source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let _inventory = analyzer.external_declaration_index();
     let file = fixture.file(path);
     let tree = brokk_bifrost_jvm::java::declarations::parse_tree(source).unwrap();
@@ -3304,7 +3313,7 @@ fn java_native_batch_persisted_reads_keep_operation_ledgers() {
         .file(CALLER_PATH, CALLER)
         .file(PROVIDER_PATH, "package dep; public class Target {}")
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let _inventory = analyzer.external_declaration_index();
     let file = fixture.file(CALLER_PATH);
     let site = site(CALLER);
@@ -3405,15 +3414,23 @@ fn native_batch_hit_replays_fill_query_obligations() {
     // Direct construction has no host pack activation; the fixture also
     // explicitly disables workspace dependency-pack activation.
     let analyzer = crate::analyzer::ScalaAnalyzer::new_with_config(project, config);
+    ensure_analyzer_resolution(&analyzer);
+    {
+        let _pre_scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_outer_request(
+            &analyzer,
+            brokk_bifrost_analysis::analyzer::OuterRequest::new(),
+        );
+        assert!(
+            brokk_bifrost_analysis::analyzer::IAnalyzer::semantic_model_overlay(&analyzer)
+                .is_none()
+        );
+    }
+    let (_library_fixture, _provider) =
+        crate::native_resolution_test_support::scala_library_scope_fixture(&analyzer);
     let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_outer_request(
         &analyzer,
         brokk_bifrost_analysis::analyzer::OuterRequest::new(),
     );
-    assert!(
-        brokk_bifrost_analysis::analyzer::IAnalyzer::semantic_model_overlay(&analyzer).is_none()
-    );
-    let (_library_fixture, _provider) =
-        crate::native_resolution_test_support::scala_library_scope_fixture(&analyzer);
     let _inventory = analyzer.external_declaration_index();
     let inner = analyzer.tree_sitter_analyzer();
     let tree = brokk_bifrost_analysis::analyzer::usages::get_definition::parse_tree_for_language(
@@ -3518,6 +3535,7 @@ fn kotlin_unbound_call_keeps_default_gap_with_unindexed_supertype() {
     config.jvm.external_dependencies.gradle_cache_roots =
         vec![empty_repository.path().to_path_buf()];
     let analyzer = crate::analyzer::KotlinAnalyzer::new_with_config(fixture.project_dyn(), config);
+    ensure_analyzer_resolution(&analyzer);
     assert!(
         brokk_bifrost_analysis::analyzer::IAnalyzer::semantic_model_overlay(&analyzer).is_none()
     );
@@ -3627,6 +3645,7 @@ fn java_import_context_snapshot_certificate() {
             ..Default::default()
         },
     );
+    ensure_analyzer_resolution(&analyzer);
     let file = project.file(CALLER_PATH);
     let points = [
         source.find("Target first").unwrap(),
@@ -3689,7 +3708,11 @@ fn java_import_context_snapshot_certificate() {
     }
     // The region pays to the analyzer's own owner while the request lives and
     // is retired with it, even though this test still holds the memo handle.
-    let owner = analyzer.inner.analyzer_store().retention_budget().clone();
+    let owner = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.inner.analyzer_store().as_ref(),
+    )
+    .retention_budget()
+    .clone();
     assert_eq!(memo.entries.stats().entries, 1);
     let charged = owner.accounted_bytes();
     drop(scope);
@@ -3710,11 +3733,16 @@ fn domain_registries_use_each_analyzers_own_owner_and_spare_cross_request_region
                 format!("package {name}; class A {{}}"),
             )
             .build();
-        JavaAnalyzer::new(project.project_dyn())
+        prepared_java_analyzer(project.project_dyn())
     };
     let (first, second) = (build("one"), build("two"));
-    let owner_of =
-        |analyzer: &JavaAnalyzer| analyzer.inner.analyzer_store().retention_budget().clone();
+    let owner_of = |analyzer: &JavaAnalyzer| {
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.analyzer_store().as_ref(),
+        )
+        .retention_budget()
+        .clone()
+    };
     let (first_owner, second_owner) = (owner_of(&first), owner_of(&second));
     assert!(
         !first_owner.ptr_eq(&second_owner),
@@ -3785,7 +3813,7 @@ fn java_import_context_snapshot_keeps_traced_and_untraced_contexts_apart() {
             "package dep; public class Second {}",
         )
         .build();
-    let analyzer = JavaAnalyzer::new(project.project_dyn());
+    let analyzer = prepared_java_analyzer(project.project_dyn());
     let file = project.file(CALLER_PATH);
     let points = [
         source.find("Target first").unwrap(),
@@ -3864,17 +3892,17 @@ fn java_import_context_snapshot_keeps_traced_and_untraced_contexts_apart() {
 
 #[test]
 fn java_import_context_snapshot_operation_ordering() {
-    use brokk_bifrost_analysis::analyzer::native_points::open_native_point_operation;
-    use brokk_bifrost_analysis::analyzer::resolution::SharedNameInterner;
+    use brokk_bifrost_analysis::analyzer::native_points::open_native_point_operation_for_test;
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
         SelectedResolutionOperationOpenOutcome,
         jvm_context::{JvmContextReadProfile, JvmImportContextSnapshotRefusal},
     };
+    use brokk_bifrost_resolution::resolution::SharedNameInterner;
     let (_project, analyzer) = fixture();
     let cancellation = CancellationToken::new();
     let open = || {
         let SelectedResolutionOperationOpenOutcome::Ready(operation) =
-            open_native_point_operation(&analyzer.inner, &cancellation).unwrap()
+            open_native_point_operation_for_test(&analyzer.inner, &cancellation).unwrap()
         else {
             panic!("selected operation unavailable")
         };
@@ -3946,7 +3974,7 @@ fn java_import_context_snapshot_operation_ordering() {
 
 #[test]
 fn java_import_context_snapshot_refuses_persistently_interned_name() {
-    use brokk_bifrost_analysis::analyzer::native_points::open_native_point_operation;
+    use brokk_bifrost_analysis::analyzer::native_points::open_native_point_operation_for_test;
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
         SelectedResolutionOperationOpenOutcome, jvm_context::JvmImportContextSnapshotRefusal,
     };
@@ -3954,7 +3982,7 @@ fn java_import_context_snapshot_refuses_persistently_interned_name() {
     let cancellation = CancellationToken::new();
     let open = || {
         let SelectedResolutionOperationOpenOutcome::Ready(operation) =
-            open_native_point_operation(&analyzer.inner, &cancellation).unwrap()
+            open_native_point_operation_for_test(&analyzer.inner, &cancellation).unwrap()
         else {
             panic!("selected operation unavailable")
         };
@@ -3970,19 +3998,21 @@ fn java_import_context_snapshot_refuses_persistently_interned_name() {
         };
         (format!("{:?}", context.mounts), snapshot.unwrap())
     };
-    let digest = snapshot.minted_digest_for_test();
-    analyzer
-        .inner
-        .analyzer_store()
-        .conn
-        .execute(move |connection| {
-            connection
-                .execute(
-                    "INSERT INTO resolution_identities(identity_digest) VALUES (?1)",
-                    [digest.as_slice()],
-                )
-                .unwrap();
-        });
+    let digest = snapshot
+        .first_minted_digest()
+        .expect("fixture minted a shared name");
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.inner.analyzer_store().as_ref(),
+    )
+    .conn
+    .execute(move |connection| {
+        connection
+            .execute(
+                "INSERT INTO resolution_identities(identity_digest) VALUES (?1)",
+                [digest.as_slice()],
+            )
+            .unwrap();
+    });
     let operation = open();
     assert!(matches!(
         operation
@@ -4015,7 +4045,7 @@ fn java_native_batch_candidate_paths_keep_operation_ledgers() {
         .file(CALLER_PATH, CALLER)
         .file(PROVIDER_PATH, "package dep; public class Target {}")
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let _inventory = analyzer.external_declaration_index();
     let file = fixture.file(CALLER_PATH);
     let site = site(CALLER);
@@ -4256,7 +4286,7 @@ fn jvm_operation_lines_cover_every_request_range_exactly() {
     let fixture = InlineTestProject::with_language(Language::Java)
         .file(path, source)
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
     let _inventory = analyzer.external_declaration_index();
     let file = fixture.file(path);
     let tree = brokk_bifrost_analysis::analyzer::usages::get_definition::parse_tree_for_language(
@@ -4493,6 +4523,7 @@ fn scala_wildcard_import_calls() -> (
         .build();
     let (repository, config) = hermetic_empty_jvm_repository();
     let analyzer = crate::analyzer::ScalaAnalyzer::new_with_config(fixture.project_dyn(), config);
+    ensure_analyzer_resolution(&analyzer);
     let _inventory = analyzer.external_declaration_index();
     (repository, fixture, analyzer, path, source)
 }
@@ -4517,6 +4548,7 @@ fn kotlin_wildcard_import_calls() -> (
         .build();
     let (repository, config) = hermetic_empty_jvm_repository();
     let analyzer = crate::analyzer::KotlinAnalyzer::new_with_config(fixture.project_dyn(), config);
+    ensure_analyzer_resolution(&analyzer);
     let _inventory = analyzer.external_declaration_index();
     (repository, fixture, analyzer, path, source)
 }
@@ -4572,5 +4604,629 @@ fn kotlin_and_scala_points_share_point_reads_per_request() {
     assert!(
         kotlin_reads > 0,
         "the Kotlin request publishes the point reads its later points reuse"
+    );
+}
+
+#[test]
+fn java_constructor_missing_or_ambiguous_owner_never_selects_a_descriptor() {
+    for source in [
+        "package use; class Use { void f() { new Missing(); } }",
+        "package use; import a.Target; import b.Target; class Use { void f() { new Target(); } }",
+    ] {
+        let fixture = InlineTestProject::with_language(Language::Java)
+            .file("src/use/Use.java", source)
+            .file(
+                "src/a/Target.java",
+                "package a; public class Target { public Target() {} }",
+            )
+            .file(
+                "src/b/Target.java",
+                "package b; public class Target { public Target() {} }",
+            )
+            .build();
+        let analyzer = prepared_java_analyzer(fixture.project_dyn());
+        let file = fixture.file("src/use/Use.java");
+        let name = if source.contains("Missing") {
+            "Missing"
+        } else {
+            "Target"
+        };
+        let focus = source.rfind(name).unwrap();
+        let resolved = native_evidence_at(&analyzer, &file, source, focus, name.len());
+        assert!(
+            resolved.evidence.exact_external_call().is_none(),
+            "{source}: {resolved:?}"
+        );
+    }
+}
+
+#[test]
+fn java_constructor_pre_cancelled_query_never_returns_a_descriptor() {
+    let source = "package use; class Use { void f() { new Missing(); } }";
+    let fixture = InlineTestProject::with_language(Language::Java)
+        .file("src/use/Use.java", source)
+        .build();
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
+    let file = fixture.file("src/use/Use.java");
+    let tree = brokk_bifrost_jvm::java::declarations::parse_tree(source).unwrap();
+    let start = source.rfind("Missing").unwrap();
+    let reference = ResolvedReferenceSite {
+        path: file.to_string(),
+        text: "Missing".into(),
+        range: Range {
+            start_byte: start,
+            end_byte: start + 7,
+            start_line: 0,
+            end_line: 0,
+        },
+        focus_start_byte: start,
+        focus_end_byte: start + 7,
+    };
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let result = resolve_java_definition_with_evidence_bounded(
+        BoundedReceiverQuery {
+            analyzer: &analyzer,
+            file: &file,
+            source,
+            tree: Some(&tree),
+            site: &reference,
+            budget: ReceiverAnalysisBudget::default(),
+            cancellation: Some(&cancellation),
+        },
+        || {},
+    );
+    assert!(
+        matches!(result, BoundedResolution::Cancelled { .. }),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn native_anonymous_creation_keeps_redacted_jdk_owner_as_type_only() {
+    use crate::analyzer::jvm::external::{
+        TestClassAccess, TestClassFile, TestClassMethod, test_class_file_bytes_with_access,
+    };
+    use crate::analyzer::jvm::jmod_artifact::test_module_info_class_bytes;
+    use brokk_bifrost_core::analyzer::config::{
+        JvmSourceToolchainBinding, JvmStandardLibraryDiscoveryConfig,
+    };
+    use std::io::Write;
+
+    let directory = tempfile::tempdir().unwrap();
+    let home = brokk_bifrost_analysis::test_support::write_jdk_release(
+        &directory.path().join("jdk"),
+        "21.0.2",
+    );
+    std::fs::create_dir_all(home.join("jmods")).unwrap();
+    let mut zip =
+        zip::ZipWriter::new(std::fs::File::create(home.join("jmods/java.base.jmod")).unwrap());
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("classes/module-info.class", options)
+        .unwrap();
+    zip.write_all(&test_module_info_class_bytes(&["java/lang"], &[]))
+        .unwrap();
+    for (name, parent, flags, methods, method_flags) in [
+        ("Object", "", 0x21, vec![], vec![]),
+        ("Hidden", "java/lang/Object", 0x20, vec![], vec![]),
+        ("Runnable", "java/lang/Object", 0x601, vec![], vec![]),
+        (
+            "First",
+            "java/lang/Hidden",
+            0x21,
+            vec![TestClassMethod {
+                name: "<init>",
+                descriptor: "()V",
+                is_static: false,
+            }],
+            vec![0x1],
+        ),
+    ] {
+        let internal = format!("java/lang/{name}");
+        let class = TestClassFile {
+            internal_name: &internal,
+            super_internal_name: parent,
+            methods: &methods,
+            private_nested: false,
+        };
+        zip.start_file(format!("classes/{internal}.class"), options)
+            .unwrap();
+        zip.write_all(&test_class_file_bytes_with_access(
+            &class,
+            TestClassAccess {
+                class: flags,
+                methods: &method_flags,
+                interfaces: &[],
+            },
+        ))
+        .unwrap();
+    }
+    zip.finish().unwrap();
+    let source = "package client; class App { class Own {} void call(First outer) { new First(); new First() {}; new <String> First(); outer.new First(); outer.new First() {}; outer /* qualifier */ . new /* creation */ First() {}; (outer).new First() {}; new <String> First() {}; new Missing() {}; new Own() {}; class java {} new java.lang.Runnable() {}; } } class Generic<First> { void run() { new First() {}; } }";
+    let imported_source = "package client; import java.lang.First; class Imported { void call() { new First() {}; } }";
+    let project = InlineTestProject::with_language(Language::Java)
+        .file("src/App.java", source)
+        .file("src/Imported.java", imported_source)
+        .build();
+    let mut config = AnalyzerConfig::default();
+    config.jvm.standard_library_discovery = JvmStandardLibraryDiscoveryConfig {
+        source_toolchains: vec![JvmSourceToolchainBinding::new("src".into(), home)],
+        discover_java_home: false,
+        ..Default::default()
+    };
+    // Inline workspaces do not run the service's dependency activation. Mint
+    // the real selected JMOD pack before exercising the native point query.
+    let workspace = project.workspace_analyzer(config.clone());
+    ensure_workspace_resolution(&workspace);
+    let catalog =
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticPackCatalog::open_ephemeral(
+            brokk_bifrost_analysis::analyzer::semantic_model::CatalogOptions::default(),
+        )
+        .unwrap();
+    let request = brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRequest {
+        release_selection: Default::default(),
+        host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+        approximate_standard_libraries: Vec::new(),
+        bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+        evidence: Vec::new(), controls: Vec::new(), limits: Default::default(),
+    };
+    let cancellation = CancellationToken::new();
+    let activation = workspace.activate_dependency_packs(
+        &config,
+        &[brokk_bifrost_analysis::analyzer::workspace::DependencyPackEcosystem::Jvm],
+        brokk_bifrost_analysis::analyzer::workspace::DependencyPackWorkspaceContext {
+            catalog: &catalog,
+            persistence: None,
+            activation: &request,
+            limits: Default::default(),
+            cancellation: &cancellation,
+        },
+    );
+    assert!(matches!(activation.runtime,
+        Some(brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelRuntimeOutcome::Ready { .. })),
+        "real JMOD activation: {activation:?}");
+    let analyzer = workspace.analyzer();
+    let file = project.file("src/App.java");
+    let at = |text: &str| {
+        source.find(text).unwrap()
+            + text.find("First").unwrap_or_else(|| {
+                if text.contains("Missing") {
+                    text.find("Missing").unwrap()
+                } else {
+                    text.find("Own").unwrap()
+                }
+            })
+    };
+    let ordinary = native_evidence_at(analyzer, &file, source, at("new First();"), "First".len());
+    let proof = ordinary
+        .evidence
+        .exact_external_call()
+        .unwrap_or_else(|| panic!("ordinary redacted-owner constructor is selected: {ordinary:?}"));
+    assert_eq!(proof.canonical_callee(), "java.lang.First.<init>");
+    let anonymous =
+        native_evidence_at(analyzer, &file, source, at("new First() {}"), "First".len());
+    assert_eq!(
+        anonymous.outcome.status,
+        DefinitionLookupStatus::NoDefinition,
+        "an unproven implicit superclass retains the ordinary type miss: {anonymous:?}"
+    );
+    assert!(
+        anonymous.evidence.exact_external_call().is_none(),
+        "anonymous creation is a type reference: {anonymous:?}"
+    );
+    assert!(
+        anonymous.evidence.external_callee_identity().is_none(),
+        "anonymous creation must not publish constructor identity: {anonymous:?}"
+    );
+    assert!(
+        anonymous
+            .outcome
+            .diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.contains("First.<init>")),
+        "anonymous lookup must not claim a constructor: {anonymous:?}"
+    );
+    let imported_file = project.file("src/Imported.java");
+    let imported = native_evidence_at(
+        analyzer,
+        &imported_file,
+        imported_source,
+        imported_source.rfind("First").unwrap(),
+        "First".len(),
+    );
+    assert_eq!(
+        imported.outcome.status,
+        DefinitionLookupStatus::UnresolvableImportBoundary,
+        "an explicitly imported external superclass keeps the ordinary type boundary: {imported:?}"
+    );
+    assert!(imported.evidence.exact_external_call().is_none());
+    assert!(imported.evidence.external_callee_identity().is_none());
+    for qualified in [
+        "outer.new First() {}",
+        "outer /* qualifier */ . new /* creation */ First() {}",
+        "(outer).new First() {}",
+    ] {
+        let answer = native_evidence_at(analyzer, &file, source, at(qualified), "First".len());
+        assert_ne!(
+            answer
+                .outcome
+                .reference
+                .as_ref()
+                .map(|reference| reference.text.as_str()),
+            Some("java.lang.First"),
+            "a qualified anonymous superclass cannot bind the lexical JDK type: {qualified}: {answer:?}"
+        );
+        assert!(
+            answer
+                .outcome
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.kind != "java_anonymous_supertype_external_boundary"),
+            "qualified anonymous creation must not publish the lexical fallback boundary: {answer:?}"
+        );
+        assert!(
+            answer.evidence.exact_external_call().is_none(),
+            "qualified anonymous creation cannot select a constructor: {answer:?}"
+        );
+        assert!(
+            answer.evidence.external_callee_identity().is_none(),
+            "qualified anonymous creation cannot publish a constructor identity: {answer:?}"
+        );
+    }
+    let generic = native_evidence_at(
+        analyzer,
+        &file,
+        source,
+        at("new <String> First() {}"),
+        "First".len(),
+    );
+    assert!(
+        generic.evidence.exact_external_call().is_none(),
+        "anonymous creation has no constructor proof even with explicit type arguments: {generic:?}"
+    );
+    let missing = native_evidence_at(
+        analyzer,
+        &file,
+        source,
+        at("new Missing() {}"),
+        "Missing".len(),
+    );
+    assert_ne!(
+        missing.outcome.status,
+        DefinitionLookupStatus::UnresolvableImportBoundary,
+        "an unknown superclass must not acquire an external boundary: {missing:?}"
+    );
+    let qualified_start = source.find("new java.lang.Runnable()").unwrap() + "new java.lang.".len();
+    let bound_miss = native_evidence_at(analyzer, &file, source, qualified_start, "Runnable".len());
+    assert!(bound_miss.evidence.exact_external_call().is_none());
+    assert!(
+        bound_miss
+            .outcome
+            .reference
+            .as_ref()
+            .is_none_or(|reference| reference.text != "java.lang.Runnable"),
+        "a local class named java binds the prefix and its missing member stops lookup: {bound_miss:?}"
+    );
+    assert!(
+        bound_miss
+            .outcome
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.kind != "java_anonymous_supertype_external_boundary"),
+        "a bound-prefix miss must not reach the implicit-java.lang retry: {bound_miss:?}"
+    );
+    let shadowed = native_evidence_at(
+        analyzer,
+        &file,
+        source,
+        source.rfind("new First() {}").unwrap() + "new ".len(),
+        "First".len(),
+    );
+    assert_ne!(
+        shadowed.outcome.status,
+        DefinitionLookupStatus::UnresolvableImportBoundary,
+        "a shadowing type parameter cannot select the JDK owner: {shadowed:?}"
+    );
+    assert!(shadowed.evidence.exact_external_call().is_none());
+    let local = native_evidence_at(analyzer, &file, source, at("new Own() {}"), "Own".len());
+    assert!(
+        local
+            .outcome
+            .definitions
+            .iter()
+            .any(|definition| definition.identifier() == "Own"),
+        "a workspace superclass retains its selected type: {local:?}"
+    );
+    for text in ["new <String> First()", "outer.new First()"] {
+        let refused = native_evidence_at(analyzer, &file, source, at(text), "First".len());
+        assert!(
+            refused.evidence.exact_external_call().is_none(),
+            "unsupported explicit arguments or enclosing instance: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn anonymous_supertype_site_walk_stays_structured_and_observes_cancellation() {
+    let source = "class App { void call(Outer outer) { new First() {}; outer /* a */ . new /* b */ Qualified() {}; new <String> Generic() {}; unknown(); } }";
+    let project = InlineTestProject::with_language(Language::Java)
+        .file("App.java", source)
+        .build();
+    let analyzer = prepared_java_analyzer(project.project_dyn());
+    let file = project.file("App.java");
+    let tree = brokk_bifrost_jvm::java::declarations::parse_tree(source).unwrap();
+    let site = |name: &str| {
+        let start = source.find(name).unwrap();
+        ResolvedReferenceSite {
+            path: file.to_string(),
+            text: name.to_owned(),
+            range: Range {
+                start_byte: start,
+                end_byte: start + name.len(),
+                start_line: 0,
+                end_line: 0,
+            },
+            focus_start_byte: start,
+            focus_end_byte: start + name.len(),
+        }
+    };
+    let anonymous = site("First");
+    let unrelated = site("unknown");
+    let qualified = site("Qualified");
+    let generic = site("Generic");
+    let work = ReceiverAnalysisWork::default();
+    let query = BoundedReceiverQuery {
+        analyzer: &analyzer,
+        file: &file,
+        source,
+        tree: Some(&tree),
+        site: &anonymous,
+        budget: ReceiverAnalysisBudget::default(),
+        cancellation: None,
+    };
+    assert!(
+        java_native_anonymous_type_at_site(&query, &work)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        java_native_anonymous_type_at_site(
+            &BoundedReceiverQuery {
+                site: &unrelated,
+                ..query
+            },
+            &work
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        java_native_anonymous_type_at_site(
+            &BoundedReceiverQuery {
+                site: &qualified,
+                ..query
+            },
+            &work
+        )
+        .unwrap()
+        .is_none(),
+        "an enclosing qualifier excludes the lexical retry"
+    );
+    assert!(
+        java_native_anonymous_type_at_site(
+            &BoundedReceiverQuery {
+                site: &generic,
+                ..query
+            },
+            &work
+        )
+        .unwrap()
+        .is_some(),
+        "constructor type arguments do not change the superclass type query"
+    );
+    assert_cancellation_and_budget(query, |query, after_open| {
+        resolve_java_definition_with_evidence_bounded(query, after_open)
+    });
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        java_native_anonymous_type_at_site(
+            &BoundedReceiverQuery {
+                cancellation: Some(&cancelled),
+                ..query
+            },
+            &work
+        ),
+        Err(JavaNativePointStop::Cancelled(_))
+    ));
+}
+
+#[test]
+fn jvm_external_owner_hook_cache_hit_preserves_selected_read_ledger() {
+    use brokk_bifrost_analysis::analyzer::native_points::{
+        open_native_point_operation_with_services_for_test, selected_analyzer_services_for_test,
+    };
+    use brokk_bifrost_analysis::analyzer::resolution::SelectedSemanticLocator;
+    use brokk_bifrost_analysis::analyzer::resolution::batch::ResolutionBatchMetrics;
+    use brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedResolutionContextValidationOutcome;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
+    use brokk_bifrost_analysis::analyzer::{
+        AnalyzerConfig, AnalyzerQueryScope, WorkspaceAnalyzer, capture_query_reads,
+    };
+    use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::{
+        ConcreteFactOperationBlueprintConstruction, LocatedSemantic,
+        SelectedResolutionContextMetrics, SelectedResolutionOperationOpenOutcome,
+        jvm_context::JvmImportContext, jvm_demand::JvmForwardOperationContext,
+    };
+    let source = "package app\nimport probe.First\nimport probe.Other\nclass App { fun run() { First.abs(); Other.value(); First.max() } }";
+    use crate::analyzer::jvm::external::{TestClassFile, TestClassMethod, write_test_class_jar};
+    use brokk_bifrost_core::analyzer::config::{JvmDependencyDiscoveryMode, JvmExternalArtifact};
+    let jars = tempfile::tempdir().unwrap();
+    let jar = jars.path().join("probe.jar");
+    write_test_class_jar(
+        &jar,
+        &[
+            TestClassFile {
+                internal_name: "probe/First",
+                super_internal_name: "java/lang/Object",
+                methods: &[
+                    TestClassMethod {
+                        name: "abs",
+                        descriptor: "()V",
+                        is_static: true,
+                    },
+                    TestClassMethod {
+                        name: "max",
+                        descriptor: "()V",
+                        is_static: true,
+                    },
+                ],
+                private_nested: false,
+            },
+            TestClassFile {
+                internal_name: "probe/Other",
+                super_internal_name: "java/lang/Object",
+                methods: &[TestClassMethod {
+                    name: "value",
+                    descriptor: "()V",
+                    is_static: true,
+                }],
+                private_nested: false,
+            },
+        ],
+    );
+    let mut config = AnalyzerConfig::default();
+    config.jvm.external_dependencies.artifact_paths = vec![JvmExternalArtifact {
+        artifact_path: jar,
+        ..Default::default()
+    }];
+    config.jvm.dependency_discovery.mode = JvmDependencyDiscoveryMode::Disabled;
+    config.jvm.standard_library_discovery.discover_java_home = false;
+    let fixture = InlineTestProject::with_language(Language::Kotlin)
+        .file("src/main/kotlin/app/App.kt", source)
+        .build();
+    let run = |warm: bool| {
+        let project = fixture.project_dyn();
+        let context = ephemeral_store_context(project.as_ref()).unwrap();
+        let workspace =
+            WorkspaceAnalyzer::build_with_store_context_for_test(project, config.clone(), context)
+                .unwrap();
+        ensure_workspace_resolution(&workspace);
+        let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<
+            crate::analyzer::kotlin::KotlinAnalyzer,
+        >(workspace.analyzer())
+        .unwrap();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let _inventory = analyzer.external_declaration_index();
+        let cancellation = CancellationToken::new();
+        let services = selected_analyzer_services_for_test(analyzer);
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            open_native_point_operation_with_services_for_test(
+                analyzer.tree_sitter_analyzer_for_test(),
+                &services,
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("selected Java operation")
+        };
+        let lexical = operation.ready().lexical_source();
+        let typed = operation.ready().typed_source();
+        let path = "src/main/kotlin/app/App.kt";
+        let refs: Vec<_> = ["First.abs", "Other.value", "First.max"]
+            .into_iter()
+            .map(|name| {
+                let start = source.find(name).unwrap() + name.find('.').unwrap() + 1;
+                let end = source[start..].find('(').unwrap() + start;
+                let locator =
+                    SelectedSemanticLocator::for_reference_range("kotlin", path, start, end);
+                let LocatedSemantic::Found(reference) = operation
+                    .ready()
+                    .lookup_locator(&lexical, &locator, &cancellation)
+                    .unwrap()
+                else {
+                    panic!("selected reference {name}")
+                };
+                reference
+            })
+            .collect();
+        let JvmImportContext::Ready {
+            context,
+            scoped_gaps,
+            ..
+        } = operation
+            .jvm_import_context(Language::Kotlin, path, &cancellation)
+            .unwrap()
+        else {
+            panic!("JVM context")
+        };
+        let SelectedResolutionContextValidationOutcome::Ready(context) = operation
+            .prepare_context(*context, &cancellation, &SelectedResolutionContextMetrics)
+            .unwrap()
+        else {
+            panic!("context")
+        };
+        let ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
+            .ready()
+            .collect_blueprint(context, &cancellation)
+            .unwrap()
+        else {
+            panic!("blueprint")
+        };
+        operation
+            .ready()
+            .register_context(&blueprint, &cancellation)
+            .unwrap();
+        let session = ResolutionSession::unbounded();
+        operation.with_jvm_finalized_forward_operation_for_test(JvmForwardOperationContext { storage_language: "kotlin", blueprint: &blueprint, lexical: &lexical, typed: &typed, caller_path: path, import_gaps: &scoped_gaps, cancellation: &cancellation, session: &session }, |forward| {
+            forward.enable_owner_hook_trace_for_test();
+            let mut resolve = |index| {
+                let before_owner = forward.owner_hook_reads_for_test().len();
+                let before_scope = forward.scope_hook_reads_for_test().len();
+                let answer = forward.resolve_reference_with_metrics(refs[index], &mut ResolutionBatchMetrics::default())?;
+                Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>((answer, forward.owner_hook_reads_for_test()[before_owner..].to_vec(), forward.scope_hook_reads_for_test()[before_scope..].to_vec()))
+            };
+            let first = resolve(if warm { 0 } else { 1 })?;
+            let (second, ledger) = capture_query_reads(analyzer, || resolve(2));
+            let (answer, owners, scopes) = second?;
+            let targets = answer.binding().targets().iter().map(|&target| operation.ready().context_identities.external_member_identity(target).expect("external target identity")).collect::<Vec<_>>();
+            let completion = brokk_bifrost_store::analyzer::store::resolution_operation::native_units::selected_public_completion_details_for_test(operation.ready(), answer.completion(), &cancellation, &session)?;
+            Ok((first, (targets, completion, owners, scopes), ledger))
+        }).unwrap()
+    };
+    let (cold_warmup, (cold_targets, cold_completion, cold_owners, cold_scopes), cold_ledger) =
+        run(false);
+    let (warmup, (warm_targets, warm_completion, warm_owners, warm_scopes), warm_ledger) =
+        run(true);
+    let (_, previous_owners, previous_scopes) = warmup;
+    assert!(cold_warmup.1.iter().any(|(_, hit)| !hit));
+    assert!(cold_warmup.2.iter().any(|(_, hit)| !hit));
+    for (cold, warm, previous) in [
+        (cold_owners, warm_owners, previous_owners),
+        (cold_scopes, warm_scopes, previous_scopes),
+    ] {
+        assert!(cold.iter().any(|(_, hit)| !hit), "cold={cold:?}");
+        assert!(
+            warm.iter().any(|(keys, hit)| *hit
+                && previous
+                    .iter()
+                    .any(|(prior, _)| keys.iter().any(|key| prior.contains(key)))),
+            "warm={warm:?} previous={previous:?}"
+        );
+    }
+    assert!(!cold_targets.is_empty());
+    assert_eq!(cold_targets, warm_targets);
+    assert_eq!(cold_completion, warm_completion);
+    assert!(!cold_ledger.keys().is_empty());
+    assert_eq!(cold_ledger.keys(), warm_ledger.keys());
+    assert_eq!(
+        cold_ledger.unattributed_reads(),
+        warm_ledger.unattributed_reads()
+    );
+    assert_eq!(
+        cold_ledger.execution_dependences(),
+        warm_ledger.execution_dependences()
     );
 }

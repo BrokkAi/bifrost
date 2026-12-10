@@ -1,182 +1,150 @@
 use brokk_bifrost_core::analyzer::ProjectFile;
-use brokk_bifrost_core::analyzer::common::{collapse_whitespace, node_source_text as node_text};
+use brokk_bifrost_core::analyzer::common::node_source_text as node_text;
 use brokk_bifrost_core::analyzer::model::{TestAssertionSmell, TestAssertionWeights};
-use brokk_bifrost_core::analyzer::test_assertions::{
-    CommonTestAssertionKind, TestAssertionSignal, append_test_assertion_findings,
-    classify_common_test_assertion, is_common_assertion_literal, normalize_assertion_expression,
+use brokk_bifrost_core::analyzer::test_assertions::CommonTestAssertionKind as Kind;
+use brokk_bifrost_core::analyzer::test_detection::{
+    self, AssertionShape, TestCase, TestCaseMatch, TestSyntax,
 };
-use regex::Regex;
-use std::sync::LazyLock;
 use tree_sitter::Node;
 
-static CSHARP_TEST_METHOD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?s)(?:\[[^\]]*(?:Fact|Theory|Test|TestMethod)[^\]]*\]\s*)+[\w<>\[\],\s]+\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*\{(?P<body>.*?)\n\}"#,
-    )
-    .expect("valid regex")
-});
-static CSHARP_ASSERT_EQUALITY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"Assert\.(?:Equal|Same)\s*\((?P<left>[^,\n]+?)\s*,\s*(?P<right>[^,\n\)]+)"#)
-        .expect("valid regex")
-});
-static CSHARP_ASSERT_TRUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"Assert\.(?P<matcher>True|False|Null|NotNull)\s*\((?P<arg>[^,\n\)]+)"#)
-        .expect("valid regex")
-});
-static CSHARP_THROWS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"Assert\.Throws(?:Async)?<|Assert\.Throws(?:Async)?\s*\("#).expect("valid regex")
-});
-static CSHARP_VERIFY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\.\s*Verify\s*\("#).expect("valid regex"));
-
-#[derive(Clone)]
-struct CSharpAssertionSignal {
-    kind: String,
-    score: i32,
-    shallow: bool,
-    meaningful: bool,
-    reason: String,
-    excerpt: String,
-    start_byte: usize,
+struct CSharpSyntax;
+impl TestSyntax for CSharpSyntax {
+    fn test_case<'t>(&self, node: Node<'t>, source: &'t str) -> TestCaseMatch<'t> {
+        if !csharp_method_has_runnable_test_attribute(node, source) {
+            return TestCaseMatch::NotTest;
+        }
+        let (Some(name), Some(body)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("body"),
+        ) else {
+            return TestCaseMatch::NotTest;
+        };
+        TestCaseMatch::Test(TestCase {
+            name: node_text(name, source).to_string(),
+            node,
+            body,
+        })
+    }
+    fn is_test_evidence(&self, node: Node<'_>, source: &str) -> bool {
+        csharp_method_has_runnable_test_attribute(node, source)
+    }
+    // Lambdas, closures and string interpolations run during the test
+    // (iterator callbacks, immediately invoked closures), so only named
+    // declarations and plain literals are foreign.
+    fn is_foreign_scope(&self, node: Node<'_>, _: &str) -> bool {
+        matches!(
+            node.kind(),
+            "method_declaration"
+                | "local_function_statement"
+                | "class_declaration"
+                | "string_literal"
+        )
+    }
+    fn assertion<'t>(
+        &self,
+        node: Node<'t>,
+        source: &str,
+        _: &TestAssertionWeights,
+    ) -> Option<AssertionShape<'t>> {
+        if node.kind() != "invocation_expression" {
+            return None;
+        }
+        let function = node.child_by_field_name("function")?;
+        // A null-conditional mock verification, `mock?.Verify()`, calls the
+        // member through a conditional access.
+        if let Some(access) = crate::syntax::csharp_conditional_member_access(function) {
+            return (node_text(access.name, source) == "Verify")
+                .then_some(AssertionShape::Common(Kind::Meaningful));
+        }
+        if function.kind() != "member_access_expression" {
+            return None;
+        }
+        let receiver = function.child_by_field_name("expression")?;
+        let name_node = function.child_by_field_name("name")?;
+        let name = if name_node.kind() == "generic_name" {
+            node_text(name_node.named_child(0)?, source)
+        } else {
+            node_text(name_node, source)
+        };
+        if name == "Verify" {
+            return Some(AssertionShape::Common(Kind::Meaningful));
+        }
+        if !matches!(
+            receiver.kind(),
+            "identifier" | "member_access_expression" | "qualified_name" | "alias_qualified_name"
+        ) || final_identifier_text(receiver, source) != Some("Assert")
+        {
+            return None;
+        }
+        if matches!(name, "Throws" | "ThrowsAsync") {
+            return Some(AssertionShape::Common(Kind::Meaningful));
+        }
+        let arguments = node.child_by_field_name("arguments")?;
+        let mut cursor = arguments.walk();
+        let mut args = arguments
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "argument")
+            .filter_map(crate::structural::first_argument_value);
+        let left = args.next()?;
+        Some(match name {
+            "Equal" | "AreEqual" | "Same" => AssertionShape::Comparison {
+                left,
+                right: args.next()?,
+                otherwise: Kind::Meaningful,
+            },
+            "True" if node_text(left, source) == "true" => {
+                AssertionShape::Common(Kind::ConstantTruth)
+            }
+            "False" if node_text(left, source) == "false" => {
+                AssertionShape::Common(Kind::ConstantTruth)
+            }
+            "Null" | "NotNull" => AssertionShape::Common(Kind::NullnessOnly),
+            "True" | "False" => AssertionShape::Common(Kind::Meaningful),
+            _ => return None,
+        })
+    }
+    fn is_constant_literal(&self, node: Node<'_>, _: &str) -> bool {
+        // A signed number (`-1`) is as constant as its literal.
+        if brokk_bifrost_core::analyzer::tree_walk::is_signed_numeric_literal(
+            node,
+            "prefix_unary_expression",
+            |operand| matches!(operand.kind(), "integer_literal" | "real_literal"),
+        ) {
+            return true;
+        }
+        matches!(
+            node.kind(),
+            "integer_literal"
+                | "real_literal"
+                | "string_literal"
+                | "character_literal"
+                | "boolean_literal"
+                | "null_literal"
+        )
+    }
+    fn static_string_len(&self, _node: Node<'_>, _source: &str) -> Option<usize> {
+        None
+    }
 }
-
 pub fn detect_csharp_test_assertion_smells(
     file: &ProjectFile,
     source: &str,
     weights: &TestAssertionWeights,
 ) -> Vec<TestAssertionSmell> {
-    let mut findings = Vec::new();
-    for captures in CSHARP_TEST_METHOD_RE.captures_iter(source) {
-        let Some(name_match) = captures.name("name") else {
-            continue;
-        };
-        let Some(body_match) = captures.name("body") else {
-            continue;
-        };
-        analyze_csharp_test_case(
-            file,
-            name_match.as_str(),
-            body_match.as_str(),
-            body_match.start(),
-            weights,
-            &mut findings,
-        );
-    }
-    findings
-}
-
-fn analyze_csharp_test_case(
-    file: &ProjectFile,
-    name: &str,
-    body: &str,
-    start_byte: usize,
-    weights: &TestAssertionWeights,
-    out: &mut Vec<TestAssertionSmell>,
-) {
-    let symbol = format!("{}::{}", file, name);
-    let assertions: Vec<_> = collect_csharp_assertions(body, weights)
-        .into_iter()
-        .map(|assertion| TestAssertionSignal {
-            kind: assertion.kind,
-            score: assertion.score,
-            shallow: assertion.shallow,
-            meaningful: assertion.meaningful,
-            reasons: vec![assertion.reason],
-            excerpt: assertion.excerpt,
-            start_byte: start_byte + assertion.start_byte,
-        })
-        .collect();
-    append_test_assertion_findings(
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_c_sharp::LANGUAGE.into())
+        .expect("C# grammar");
+    let tree = parser.parse(source, None).expect("C# parse");
+    test_detection::detect_test_assertion_smells(
         file,
-        symbol,
-        collapse_whitespace(body),
-        start_byte,
-        &assertions,
+        tree.root_node(),
+        source,
         weights,
-        out,
-    );
-}
-
-fn collect_csharp_assertions(
-    body: &str,
-    weights: &TestAssertionWeights,
-) -> Vec<CSharpAssertionSignal> {
-    let mut assertions = Vec::new();
-
-    for captures in CSHARP_ASSERT_EQUALITY_RE.captures_iter(body) {
-        let whole = captures.get(0).expect("whole match");
-        let left = normalize_csharp_expr(captures.name("left").map(|m| m.as_str()).unwrap_or(""));
-        let right = normalize_csharp_expr(captures.name("right").map(|m| m.as_str()).unwrap_or(""));
-        let classification = if left == right {
-            classify_common_test_assertion(
-                if is_csharp_literal(&left) {
-                    CommonTestAssertionKind::ConstantEquality
-                } else {
-                    CommonTestAssertionKind::SelfComparison
-                },
-                weights,
-            )
-        } else {
-            classify_common_test_assertion(CommonTestAssertionKind::Meaningful, weights)
-        };
-        assertions.push(CSharpAssertionSignal {
-            kind: classification.kind.to_string(),
-            score: classification.score,
-            shallow: classification.shallow,
-            meaningful: classification.kind == "meaningful-assertion",
-            reason: classification.kind.to_string(),
-            excerpt: collapse_whitespace(whole.as_str()),
-            start_byte: whole.start(),
-        });
-    }
-
-    for captures in CSHARP_ASSERT_TRUTH_RE.captures_iter(body) {
-        let whole = captures.get(0).expect("whole match");
-        let matcher = captures.name("matcher").map(|m| m.as_str()).unwrap_or("");
-        let arg = normalize_csharp_expr(captures.name("arg").map(|m| m.as_str()).unwrap_or(""));
-        let kind = match matcher {
-            "True" if arg == "true" => CommonTestAssertionKind::ConstantTruth,
-            "False" if arg == "false" => CommonTestAssertionKind::ConstantTruth,
-            "Null" | "NotNull" => CommonTestAssertionKind::NullnessOnly,
-            _ => CommonTestAssertionKind::Meaningful,
-        };
-        let classification = classify_common_test_assertion(kind, weights);
-        assertions.push(CSharpAssertionSignal {
-            kind: classification.kind.to_string(),
-            score: classification.score,
-            shallow: classification.shallow,
-            meaningful: classification.score == 0,
-            reason: classification.kind.to_string(),
-            excerpt: collapse_whitespace(whole.as_str()),
-            start_byte: whole.start(),
-        });
-    }
-
-    for regex in [&*CSHARP_THROWS_RE, &*CSHARP_VERIFY_RE] {
-        for captures in regex.captures_iter(body) {
-            let whole = captures.get(0).expect("whole match");
-            assertions.push(CSharpAssertionSignal {
-                kind: "meaningful-assertion".to_string(),
-                score: 0,
-                shallow: false,
-                meaningful: true,
-                reason: "meaningful-assertion".to_string(),
-                excerpt: collapse_whitespace(whole.as_str()),
-                start_byte: whole.start(),
-            });
-        }
-    }
-
-    assertions
-}
-
-fn normalize_csharp_expr(expr: &str) -> String {
-    normalize_assertion_expression(expr.trim().trim_end_matches(';'))
-}
-
-fn is_csharp_literal(expr: &str) -> bool {
-    let trimmed = expr.trim();
-    is_common_assertion_literal(trimmed) || matches!(trimmed, "true" | "false" | "null")
+        &CSharpSyntax,
+        usize::MAX,
+    )
+    .findings
 }
 
 /// Whether this method declaration carries a runner-recognized test attribute.
@@ -251,11 +219,7 @@ fn final_identifier_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str>
                 last = Some(text);
             }
         }
-        for index in (0..current.named_child_count()).rev() {
-            if let Some(child) = current.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(current, &mut stack);
     }
     last
 }
@@ -338,4 +302,51 @@ fn csharp_issue701_arity_key_keeps_generic_owner_and_normalizes_constructor_memb
         crate::syntax::csharp_arity_preserving_full_name("global::Ns.Outer+Inner`1.#ctor"),
         "Ns.Outer.Inner`1.Inner"
     );
+}
+
+#[cfg(test)]
+mod issue7245_tests {
+    use super::*;
+    fn findings(source: &str) -> Vec<TestAssertionSmell> {
+        let file = ProjectFile::new(std::env::temp_dir(), "tests.csharp");
+        let weights = TestAssertionWeights::defaults();
+
+        detect_csharp_test_assertion_smells(&file, source, &weights)
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7245: assertion text in comments and strings was counted"
+    )]
+    fn ignores_assertions_in_comments_and_strings() {
+        let result = findings(
+            r#"class Suite { [Fact] void Case() { // Assert.Equal(1, 1)
+ string s = "Assert.Equal(1, 1)"; } }"#,
+        );
+        assert!(
+            result.iter().any(|f| f.assertion_kind == "no-assertions"),
+            "{result:?}"
+        );
+    }
+    #[test]
+    fn qualified_assert_receiver() {
+        let result = findings("class Suite { [Fact] void Case() { Xunit.Assert.Equal(1, 1); } }");
+        assert!(
+            result
+                .iter()
+                .any(|f| f.assertion_kind == "constant-equality"),
+            "{result:?}"
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7245: nested commas and parentheses truncated comparison operands"
+    )]
+    fn compares_complete_nested_operands() {
+        let result =
+            findings(r#"class Suite { [Fact] void Case() { Assert.Equal(F(a, b), F(a, b)); } }"#);
+        assert!(
+            result.iter().any(|f| f.assertion_kind == "self-comparison"),
+            "{result:?}"
+        );
+    }
 }

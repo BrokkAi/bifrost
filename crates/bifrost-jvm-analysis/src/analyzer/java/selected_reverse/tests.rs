@@ -118,6 +118,21 @@ fn analyzer_with_persisted_sources(
             "persist Java resolution facts for {file}"
         );
     }
+    let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+    let result =
+        brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer::ensure_resolution_for_tool(
+            &analyzer,
+            &cancellation,
+            &cancellation,
+        )
+        .expect("selected inverse fixture resolution");
+    assert!(
+        matches!(
+            result,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{result:?}"
+    );
     (fixture, analyzer)
 }
 
@@ -202,7 +217,10 @@ fn java_static_import_reverse_sites() {
         .edges
         .iter()
         .map(|edge| {
-            let source = edge.site.file.read_to_string().expect("read caller source");
+            let source = analyzer
+                .project()
+                .read_source(&edge.site.file)
+                .expect("read caller source");
             format!(
                 "{}:{}..{}: {}",
                 brokk_bifrost_core::path_utils::rel_path_string(&edge.site.file),
@@ -246,7 +264,10 @@ fn java_nested_owner_reverse_sites() {
         .edges
         .iter()
         .map(|edge| {
-            let source = edge.site.file.read_to_string().expect("read caller source");
+            let source = analyzer
+                .project()
+                .read_source(&edge.site.file)
+                .expect("read caller source");
             format!(
                 "{}:{}..{}: {}",
                 brokk_bifrost_core::path_utils::rel_path_string(&edge.site.file),
@@ -325,6 +346,7 @@ fn java_native_incoming_calls_equal_selected_call_rows_and_incumbent() {
         brokk_bifrost_core::analyzer::model::CodeUnitType::Function,
     );
     let limits = brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationLimits {
+        receiver_budget: Default::default(),
         max_files: 100,
         max_source_bytes: usize::MAX,
         max_candidates: 100,
@@ -515,15 +537,7 @@ fn java_native_incoming_calls_preserve_overload_identity() {
             "package model; class Overloads { int pick(int value) { return value; } int pick(String value) { return value.length(); } int use() { return pick(1) + pick(\"x\"); } }",
         )
         .build();
-    let analyzer = JavaAnalyzer::new(fixture.project_dyn());
-    for file in analyzer.get_analyzed_files() {
-        assert!(
-            analyzer
-                .inner
-                .write_live_file_to_store_for_test(&file)
-                .is_some()
-        );
-    }
+    let (fixture, analyzer) = analyzer_with_persisted_sources(fixture);
     let declarations = analyzer.declarations(&fixture.file("src/main/java/model/Overloads.java"));
     let overloads = declarations
         .iter()
@@ -539,6 +553,7 @@ fn java_native_incoming_calls_preserve_overload_identity() {
         "fixture must retain both overloads: {declarations:#?}"
     );
     let limits = brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationLimits {
+        receiver_budget: Default::default(),
         max_files: 20,
         max_source_bytes: usize::MAX,
         max_candidates: 20,
@@ -863,9 +878,10 @@ fn java_native_usage_sites_match_the_incumbent_on_shared_real_store_families() {
         let expected_import_only = import_sites
             .into_iter()
             .map(|(path, start, end, expected_text)| {
-                let source = fixture
-                    .file(path)
-                    .read_to_string()
+                let source_file = fixture.file(path);
+                let source = analyzer
+                    .project()
+                    .read_source(&source_file)
                     .expect("read import source for differential adjudication");
                 assert_eq!(&source[start..end], expected_text, "{path}: {start}..{end}");
                 (fixture.file(path).rel_path().to_path_buf(), start, end)
@@ -896,6 +912,7 @@ fn java_native_incoming_golden() {
     let file = "src/main/java/sample/Calls.java";
     let declarations = analyzer.declarations(&fixture.file(file));
     let limits = brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationLimits {
+        receiver_budget: Default::default(),
         max_files: 100,
         max_source_bytes: usize::MAX,
         max_candidates: 100,

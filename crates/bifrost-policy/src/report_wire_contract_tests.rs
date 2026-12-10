@@ -1,4 +1,5 @@
 use super::*;
+use crate::budget::PolicyBatchBudgetReplayCaps;
 use crate::definition::{
     DirectoryScope, EndpointId, GeneratedRelation, PolicyCategoryId, TaintEntryId,
 };
@@ -6,6 +7,9 @@ use crate::resolved::PolicyDependencyPath;
 use crate::retained::RetainedSize;
 use crate::test_support::load_match_policy;
 use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
+use brokk_bifrost_policy_api::{
+    EndpointAnalysisProjectionHash, EndpointSemanticHash, TaintCatalogHash,
+};
 use brokk_bifrost_test_macros::hardwon;
 use serde_json::Value;
 
@@ -30,6 +34,7 @@ fn report_from_loaded(
     diagnostics: Vec<PolicyReportDiagnostic>,
 ) -> Value {
     let run = PolicyRun::try_new(
+        None,
         loaded.definition().metadata.id.clone(),
         loaded.semantic_hash(),
         loaded.definition().analysis.analysis_type(),
@@ -63,6 +68,7 @@ fn report_json_serializes_run_and_root_diagnostic_omission_values() {
     )
     .unwrap();
     let run = PolicyRun::try_new(
+        None,
         loaded.definition().metadata.id.clone(),
         loaded.semantic_hash(),
         loaded.definition().analysis.analysis_type(),
@@ -122,7 +128,7 @@ fn catalog_endpoint_report_preserves_name_schema_and_receiver_binding() {
             },
             EndpointDefinitionSchemaResolution::CatalogDocument { schema_version: 1 },
             PolicySelectorPath::new("/analysis/selector").unwrap(),
-            ResolvedEndpointSelectorSchemas::Query(descriptor.policy_schema),
+            ResolvedEndpointSelectorSchemas::Query(descriptor.policy_schema()),
             ResolvedEndpointModel::new(
                 EndpointRole::Source,
                 "Catalog receiver".to_owned(),
@@ -137,7 +143,9 @@ fn catalog_endpoint_report_preserves_name_schema_and_receiver_binding() {
                 catalog: catalog.clone(),
             }],
         );
-        descriptor.endpoint_dependencies.push(dependency);
+        descriptor
+            .endpoint_dependencies_mut_for_test()
+            .push(dependency);
     });
     let endpoint = &json["rules"][0]["endpoint_dependencies"][0];
     assert_eq!(endpoint["identity"]["catalog"]["name"], "test.catalog");
@@ -168,7 +176,8 @@ fn directory_manifest_report_preserves_any_and_all_category_meaning() {
                 },
             ),
         ] {
-            descriptor.match_directory_manifests.push(
+            let policy_schema = descriptor.policy_schema();
+            descriptor.match_directory_manifests_mut_for_test().push(
                 ResolvedMatchDirectoryManifest::try_new(
                     PolicyDependencyPath::new(path).unwrap(),
                     WorkspaceRelativePath::new("src").unwrap(),
@@ -180,11 +189,9 @@ fn directory_manifest_report_preserves_any_and_all_category_meaning() {
                             endpoint_id: EndpointId::new("test.manifest-entry").unwrap(),
                         },
                         definition_schema: EndpointDefinitionSchemaResolution::PolicyDocument {
-                            resolution: descriptor.policy_schema,
+                            resolution: policy_schema,
                         },
-                        selector_schemas: ResolvedEndpointSelectorSchemas::Query(
-                            descriptor.policy_schema,
-                        ),
+                        selector_schemas: ResolvedEndpointSelectorSchemas::Query(policy_schema),
                         semantic_hash: EndpointSemanticHash::from_bytes([3; 32]),
                         analysis_projection_hash: EndpointAnalysisProjectionHash::from_bytes(
                             [if path == "/directory/any" { 4 } else { 5 }; 32],
@@ -236,21 +243,22 @@ fn directory_manifest_report_preserves_any_and_all_category_meaning() {
 #[test]
 fn endpoint_set_origin_and_generated_rule_fields_survive_report_serialization() {
     let json = report_with_descriptor(|descriptor| {
-        descriptor.message = PolicyMessageSpec::Generated {
+        descriptor.set_message_for_test(PolicyMessageSpec::Generated {
             relation: GeneratedRelation::CanReach,
-        };
-        descriptor.severity = PolicySeveritySpec::Unrated;
+        });
+        descriptor.set_severity_for_test(PolicySeveritySpec::Unrated);
+        let policy_schema = descriptor.policy_schema();
         descriptor
-            .endpoint_dependencies
+            .endpoint_dependencies_mut_for_test()
             .push(ResolvedEndpointDependency::new(
                 ResolvedEndpointIdentity::MatchEndpoint {
                     endpoint_id: EndpointId::new("test.file-endpoint").unwrap(),
                 },
                 EndpointDefinitionSchemaResolution::PolicyDocument {
-                    resolution: descriptor.policy_schema,
+                    resolution: policy_schema,
                 },
                 PolicySelectorPath::new("/analysis/selector").unwrap(),
-                ResolvedEndpointSelectorSchemas::Query(descriptor.policy_schema),
+                ResolvedEndpointSelectorSchemas::Query(policy_schema),
                 ResolvedEndpointModel::new(
                     EndpointRole::Source,
                     "File endpoint".to_owned(),
@@ -279,11 +287,12 @@ fn endpoint_set_origin_and_generated_rule_fields_survive_report_serialization() 
 fn descriptor_tags_count_toward_the_exact_policy_skeleton_byte_limit() {
     let loaded = load_match_policy(POLICY);
     let mut descriptor = PolicyRuleDescriptor::from_loaded(&loaded);
-    descriptor.tags = vec!["long-tag".repeat(256)];
+    *descriptor.tags_mut_for_test() = vec!["long-tag".repeat(256)];
     let mut without_tags = descriptor.clone();
-    without_tags.tags.clear();
+    without_tags.tags_mut_for_test().clear();
     assert!(descriptor.retained_size() >= without_tags.retained_size() + 256 * "long-tag".len());
     let run = PolicyRun::try_new(
+        None,
         loaded.definition().metadata.id.clone(),
         loaded.semantic_hash(),
         PolicyAnalysisType::Match,
@@ -322,35 +331,35 @@ fn descriptor_tags_count_toward_the_exact_policy_skeleton_byte_limit() {
 #[test]
 fn related_diagnostic_allocations_count_toward_the_report_byte_limit() {
     let source = crate::source::PolicySourceIdentity::new("policy.rqlp");
-    let make_diagnostic = || {
-        let mut diagnostic = PolicyReportDiagnostic::try_new(
+    let make_diagnostic = |related_message: Option<&str>| {
+        let related = related_message
+            .into_iter()
+            .map(|message| crate::source::PolicySourceRelatedDiagnostic {
+                source: source.clone(),
+                range: 2..4,
+                message: message.to_owned(),
+            })
+            .collect();
+        PolicyReportDiagnostic::try_new(
             PolicyReportDiagnosticCode::PolicyValidationFailed,
             PolicyDiagnosticSeverity::Error,
             "invalid policy",
             Some(source.clone()),
             None,
-            vec![crate::source::PolicySourceRelatedDiagnostic {
-                source: source.clone(),
-                range: 2..4,
-                message: "related detail".to_owned(),
-            }],
+            related,
             crate::RelatedLocationOmissions::Known(0),
         )
-        .unwrap();
-        diagnostic.related[0].message.reserve(4096);
-        diagnostic
+        .unwrap()
     };
-    let diagnostic = make_diagnostic();
-    let mut without_related = diagnostic.clone();
-    without_related.related.clear();
+    let long_message = "x".repeat(4096);
+    let diagnostic = make_diagnostic(Some(&long_message));
+    let without_related = make_diagnostic(None);
+    let compact = make_diagnostic(Some("x"));
     assert!(diagnostic.retained_size() > without_related.retained_size() + 4096);
-
-    let mut compact_related = diagnostic.related[0].clone();
-    compact_related.message.shrink_to_fit();
-    assert!(diagnostic.related[0].retained_size() >= compact_related.retained_size() + 4096);
+    assert_eq!(diagnostic.retained_size() - compact.retained_size(), 4095);
 
     let probe = PolicyReportBuilder::new(PolicyBatchBudget::default(), 0).unwrap();
-    let candidate = vec![make_diagnostic()];
+    let candidate = vec![make_diagnostic(Some(&long_message))];
     let bound = super::report_storage_size(
         &probe.evaluation,
         &probe.rules,
@@ -373,7 +382,9 @@ fn related_diagnostic_allocations_count_toward_the_report_byte_limit() {
             .build()
             .unwrap();
         let mut builder = PolicyReportBuilder::new(budget, 0).unwrap();
-        let outcome = builder.retain_report_diagnostic(make_diagnostic()).unwrap();
+        let outcome = builder
+            .retain_report_diagnostic(make_diagnostic(Some(&long_message)))
+            .unwrap();
         assert_eq!(outcome == PolicyRetentionOutcome::Retained, admitted);
         let report = builder.finish().unwrap();
         assert_eq!(report.diagnostics_truncated(), !admitted);
@@ -513,9 +524,9 @@ fn budget_telemetry_survives_diagnostic_family_folding() {
         PolicyDiagnostic, PolicyDiagnosticCode, PolicyDiagnosticImpact, PolicyDiagnosticSeverity,
         PolicyIncompleteReason, PolicyWorkReport, normalize_policy_diagnostics_bounded,
     };
-    use brokk_bifrost_rql::structural::{
-        CodeQueryDiagnosticCode, CodeQueryExhaustedCharge, CodeQueryExhaustedRoot,
-    };
+    use brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryExhaustedCharge;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryExhaustedRoot;
     let census = PolicySourceCensus {
         bytes: 60_000_000,
         files: 4000,
@@ -578,6 +589,7 @@ fn budget_telemetry_survives_diagnostic_family_folding() {
     let mut work = PolicyWorkReport::default();
     work.record_budget_refusal("policy/diagnostics");
     let run = PolicyRun::try_new(
+        None,
         loaded.definition().metadata.id.clone(),
         loaded.semantic_hash(),
         loaded.definition().analysis.analysis_type(),
@@ -718,6 +730,7 @@ fn mandatory_selected_roots_roster_refuses_batch_reservation_and_registration_wi
     // with zero truncation and serializes schema_version == SCHEMA_VERSION.
     let default_batch = PolicyBatchBudget::default();
     let run = PolicyRun::try_new(
+        None,
         loaded.definition().metadata.id.clone(),
         loaded.semantic_hash(),
         loaded.definition().analysis.analysis_type(),

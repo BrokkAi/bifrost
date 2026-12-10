@@ -9,13 +9,20 @@ CodeQueryExecutionMode = Literal["results", "explain", "profile"]
 MostRelevantFilesRankingModeValue = Literal[
     "cascade", "history_imports", "usage_graph", "usage_graph_exact"
 ]
-MostRelevantFilesIncompleteReasonValue = Literal["cancelled", "time_budget"]
+MostRelevantFilesIncompleteReasonValue = Literal[
+    "cancelled", "time_budget", "usage_graph_incomplete", "history_unavailable",
+    "usage_graph_incomplete_and_history_unavailable", "import_neighbourhood_incomplete",
+    "import_neighbourhood_incomplete_and_history_unavailable",
+    "history_partial", "usage_graph_incomplete_and_history_partial",
+    "import_neighbourhood_incomplete_and_history_partial",
+]
 SymbolSourcesIncompleteReasonValue = Literal["cancelled", "inside_unclosed_construct", "read_incomplete", "source_unavailable"]
 DefinitionLookupIncompleteReasonValue = Literal[
     "cancelled",
     "time_budget",
     "resolution_budget",
     "analysis_failure",
+    "semantic_models_pending",
     "structure_unavailable",
     "navigation_targets",
 ]
@@ -2175,6 +2182,9 @@ class CodeQueryOccurrenceTarget:
     """
 
     target_kind: str
+    id: str | None = None
+    fq_name: str | None = None
+    semantic_model: dict | None = None
     units: list[CodeQueryDeclaration] = field(default_factory=list)
     name: str | None = None
     kind: str | None = None
@@ -2186,6 +2196,9 @@ class CodeQueryOccurrenceTarget:
         range_data = data.get("range")
         return cls(
             target_kind=data["target_kind"],
+            id=data.get("id"),
+            fq_name=data.get("fq_name"),
+            semantic_model=data.get("semantic_model"),
             units=[
                 CodeQueryDeclaration.from_dict(item) for item in data.get("units", [])
             ],
@@ -2198,6 +2211,8 @@ class CodeQueryOccurrenceTarget:
     def render_text(self) -> list[str]:
         if self.target_kind == "resolved":
             return [f"-> {unit.fq_name} [{unit.kind}] {unit.path}" for unit in self.units]
+        if self.target_kind == "modeled_external":
+            return [f"-> {self.fq_name} [{self.kind}] (modeled external)"]
         if self.target_kind == "lexical":
             line = self.range.start_line if self.range else 0
             return [f"-> lexical binder `{self.name}` [{self.kind}] at line {line}"]
@@ -4266,6 +4281,7 @@ class CodeQueryNilnessOperation:
     fact: str
     origin: str
     proof: str
+    certainty: str
     coverage: str
     ast_id: str | None = None
     reason: str | None = None
@@ -4286,6 +4302,7 @@ class CodeQueryNilnessOperation:
             fact=data["fact"],
             origin=data["origin"],
             proof=data["proof"],
+            certainty=data["certainty"],
             coverage=data["coverage"],
             ast_id=data.get("ast_id"),
             reason=data.get("reason"),
@@ -4297,7 +4314,7 @@ class CodeQueryNilnessOperation:
         rendered = (
             f"{self.path}:{self.range.start_line}:{self.range.start_column} "
             f"[nilness operation; {self.use_kind}; {self.fact}; {self.proof}/"
-            f"{self.coverage}] origin {self.origin}"
+            f"{self.coverage}; {self.certainty}] origin {self.origin}"
         )
         if self.reason is not None:
             rendered += f", reason {self.reason}"
@@ -5700,6 +5717,7 @@ class CodeQueryDiagnosticCode(StrEnum):
     TYPESTATE_CAPABILITY_UNSUPPORTED = "typestate_capability_unsupported"
     TYPESTATE_ANALYSIS_PARTIAL = "typestate_analysis_partial"
     TYPESTATE_PROVIDER_FAILED = "typestate_provider_failed"
+    TYPESTATE_BINDING_PLAN_BUDGET_EXHAUSTED = "typestate_binding_plan_budget_exhausted"
     TYPESTATE_SOLVER_BUDGET_EXHAUSTED = "typestate_solver_budget_exhausted"
     TYPESTATE_FINDING_BUDGET_EXHAUSTED = "typestate_finding_budget_exhausted"
     TYPESTATE_WITNESS_TRUNCATED = "typestate_witness_truncated"
@@ -5753,7 +5771,9 @@ class CodeQueryDiagnosticCode(StrEnum):
     USES_INDEXED_SOURCE_UNAVAILABLE = "uses_indexed_source_unavailable"
     USES_TARGET_RANGE_UNAVAILABLE = "uses_target_range_unavailable"
     EXECUTION_BUDGET_EXHAUSTED = "execution_budget_exhausted"
+    RESOLUTION_BUDGET_EXHAUSTED = "resolution_budget_exhausted"
     PIPELINE_BUDGET_EXHAUSTED = "pipeline_budget_exhausted"
+    EXECUTION_MEMORY_BUDGET_EXHAUSTED = "execution_memory_budget_exhausted"
     IMPORT_GRAPH_BUDGET_EXHAUSTED = "import_graph_budget_exhausted"
     OCCURRENCE_ROLE_UNSUPPORTED = "occurrence_role_unsupported"
     OCCURRENCE_RESOLUTION_INCOMPLETE = "occurrence_resolution_incomplete"
@@ -5788,6 +5808,23 @@ class CodeQueryDiagnosticCode(StrEnum):
     CROSS_DOMAIN_CORRELATION_AMBIGUOUS = "cross_domain_correlation_ambiguous"
     RESULT_LIMIT_REACHED = "result_limit_reached"
     BROAD_QUERY = "broad_query"
+    DYNAMIC_IMPORT_TARGET = "dynamic_import_target"
+    MODEL_TYPE_ID_CONFLICT = "model_type_id_conflict"
+    PRESENTATION_ROWS_REFUSED = "presentation_rows_refused"
+    PRESENTATION_OWNER_UNAVAILABLE = "presentation_owner_unavailable"
+    STEP_PRODUCED_NO_ROWS = "step_produced_no_rows"
+    ENVIRONMENT_BOUNDED_WORK_LIMIT = "environment_bounded_work_limit"
+    PYTHON_HIERARCHY_DERIVATION_INCOMPLETE = "python_hierarchy_derivation_incomplete"
+    BRANCH_RELATION_DERIVATION_INCOMPLETE = "branch_relation_derivation_incomplete"
+    LOOP_RELATION_DERIVATION_INCOMPLETE = "loop_relation_derivation_incomplete"
+    FAILURE_HANDLER_DERIVATION_INCOMPLETE = "failure_handler_derivation_incomplete"
+    STATEMENT_REACHABILITY_DERIVATION_INCOMPLETE = "statement_reachability_derivation_incomplete"
+    PENDING_CLEANUP_FLOW_DERIVATION_INCOMPLETE = "pending_cleanup_flow_derivation_incomplete"
+    RESULT_OBLIGATION_DERIVATION_INCOMPLETE = "result_obligation_derivation_incomplete"
+    KIND_EXCLUDED_NAME = "kind_excluded_name"
+    WHERE_PATTERN_MATCHED_NO_FILES = "where_pattern_matched_no_files"
+    SEMANTIC_IR_STILL_PREPARING = "semantic_ir_still_preparing"
+    SEMANTIC_IR_NOT_PREPARED = "semantic_ir_not_prepared"
 
 
 class CodeQueryDiagnosticImpact(StrEnum):
@@ -5956,7 +5993,7 @@ class CodeQueryParsedQuery:
         source_kind = next(
             (
                 candidate
-                for candidate in ("match", "union", "intersect", "except")
+                for candidate in ("match", "union", "intersect", "except", "join")
                 if candidate in data
             ),
             data.get("source_kind"),
@@ -7891,6 +7928,17 @@ class SymbolSummariesResult:
     def from_dict(
         cls, data: dict, render_line_numbers: bool = True, rendered_text: str | None = None
     ) -> SymbolSummariesResult:
+        compact = (
+            SkimFilesResult.from_dict(data["compact_symbols"], render_line_numbers)
+            if data.get("compact_symbols") is not None
+            else None
+        )
+        complete = bool(data.get("complete", True))
+        reason = data.get("incomplete_reason")
+        if compact is not None:
+            complete = complete and compact.complete
+            if reason is None:
+                reason = compact.incomplete_reason
         return cls(
             summaries=[
                 SummaryBlock.from_dict(item, render_line_numbers)
@@ -7900,11 +7948,7 @@ class SymbolSummariesResult:
                 ContainerListing.from_dict(item, render_line_numbers)
                 for item in data.get("listings", [])
             ],
-            compact_symbols=(
-                SkimFilesResult.from_dict(data["compact_symbols"], render_line_numbers)
-                if data.get("compact_symbols") is not None
-                else None
-            ),
+            compact_symbols=compact,
             not_found=list(data["not_found"]),
             ambiguous=[
                 AmbiguousSymbol.from_dict(item) for item in data.get("ambiguous", [])
@@ -7913,8 +7957,8 @@ class SymbolSummariesResult:
             too_broad=[TooBroadScope.from_dict(item) for item in data.get("too_broad", [])],
             render_line_numbers=render_line_numbers,
             rendered_text=rendered_text,
-            complete=data.get("complete", True),
-            incomplete_reason=data.get("incomplete_reason"),
+            complete=complete,
+            incomplete_reason=reason,
         )
 
     @property
@@ -7925,24 +7969,35 @@ class SymbolSummariesResult:
 
     def render_text(self) -> str:
         if self.rendered_text is not None:
-            return self.rendered_text
-        blocks = [summary.render_text() for summary in self.summaries]
-        blocks.extend(listing.render_text() for listing in self.listings)
-        if self.compact_symbols is not None:
-            blocks.append(self.compact_symbols.render_text())
-        rendered = _render_symbol_result_sections(
-            blocks,
-            self.not_found,
-            [*self.ambiguous, *self.ambiguous_paths],
-            "No matching summaries found.",
-            [scope.render_text() for scope in self.too_broad],
-        )
+            rendered = self.rendered_text
+        else:
+            blocks = [summary.render_text() for summary in self.summaries]
+            blocks.extend(listing.render_text() for listing in self.listings)
+            if self.compact_symbols is not None:
+                blocks.append(_render_file_search_results(
+                    self.compact_symbols.rendered_text,
+                    self.compact_symbols.files,
+                    self.compact_symbols.truncated,
+                    self.compact_symbols.total_files,
+                    "No matching files found.",
+                ))
+            rendered = _render_symbol_result_sections(
+                blocks,
+                self.not_found,
+                [*self.ambiguous, *self.ambiguous_paths],
+                "No matching summaries found.",
+                [scope.render_text() for scope in self.too_broad],
+            )
         if self.complete:
+            return rendered
+        last_lines = rendered.rstrip().splitlines()[-1:]
+        if last_lines and last_lines[0].startswith("Incomplete:"):
             return rendered
         notices = {
             "cancelled": "summary lookup was cancelled before all selectors reached a verdict",
             "time_budget": "summary lookup exceeded its time budget",
             "structure_unavailable": "indexed syntax was unavailable",
+            "semantic_models_pending": "semantic models selected but not published",
             "semantic_evidence_unavailable": "structured semantic evidence was unavailable",
             "artifact_unavailable": "a required artifact was unavailable",
             "semantic_evidence_gap": "structured semantic evidence was incomplete",
@@ -8260,10 +8315,19 @@ class SkimFile:
 
 
 @dataclass(frozen=True)
+class ClassifyTestFilesResult:
+    classifications: dict[str, dict[str, Any]]
+    complete: bool
+    incomplete_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class SkimFilesResult:
     truncated: bool
     total_files: int
     files: list[SkimFile]
+    complete: bool
+    incomplete_reason: str | None = None
     render_line_numbers: bool = True
     rendered_text: str | None = None
 
@@ -8278,6 +8342,11 @@ class SkimFilesResult:
                 SkimFile.from_dict(item, render_line_numbers)
                 for item in data["files"]
             ],
+            # Current servers always send `complete`. A server that predates
+            # the field omits it; decode that as incomplete (fail closed) so
+            # the outline still decodes but is never reported complete.
+            complete=bool(data.get("complete", False)),
+            incomplete_reason=data.get("incomplete_reason"),
             render_line_numbers=render_line_numbers,
             rendered_text=rendered_text,
         )
@@ -8287,13 +8356,22 @@ class SkimFilesResult:
         return len(self.files)
 
     def render_text(self) -> str:
-        return _render_file_search_results(
+        rendered = _render_file_search_results(
             self.rendered_text,
             self.files,
             self.truncated,
             self.total_files,
             "No matching files found.",
         )
+        # A current server's rendered text already ends with its own
+        # `Incomplete:` line; text from a server that predates the field
+        # does not, so add the notice whenever it is missing.
+        if self.complete:
+            return rendered
+        last_lines = rendered.rstrip().splitlines()[-1:]
+        if last_lines and last_lines[0].startswith("Incomplete:"):
+            return rendered
+        return f"{rendered}\n\nIncomplete: {self.incomplete_reason or 'the answer was incomplete'}."
 
 
 @dataclass(frozen=True)
@@ -8352,7 +8430,7 @@ class MostRelevantFilesResult:
     def render_text(self) -> str:
         if self.rendered_text is not None:
             return self.rendered_text
-        if not self.files and not self.not_found and not self.duplicates:
+        if not self.files and not self.not_found and not self.duplicates and self.complete:
             return "No related files found."
 
         lines = [f"{file.path} [{file.test}]" for file in self.files]
@@ -8361,6 +8439,14 @@ class MostRelevantFilesResult:
         if self.duplicates:
             lines.append(f"Duplicate seeds: {', '.join(self.duplicates)}")
         if not self.complete:
+            partial_reasons = {
+                "history_partial": "commit-history ranking used partial history because a boundary commit could not be diffed",
+                "usage_graph_incomplete_and_history_partial": "the usage graph could not certify a complete edge inventory and commit-history ranking used partial history",
+                "import_neighbourhood_incomplete_and_history_partial": "the reverse-import neighbourhood could not be certified complete and commit-history ranking used partial history",
+            }
+            if self.incomplete_reason in partial_reasons:
+                lines.extend(["", f"Incomplete: {partial_reasons[self.incomplete_reason]}."])
+                return "\n".join(lines).lstrip("\n")
             reason = {
                 "time_budget": "the usage-graph ranking exceeded its time budget",
                 "cancelled": "the usage-graph ranking was cancelled",
@@ -9566,6 +9652,34 @@ def _ambiguous_paths(data: dict) -> list[AmbiguousPath]:
     return [AmbiguousPath.from_dict(item) for item in data.get("ambiguous_paths", [])]
 
 
+@dataclass(frozen=True)
+class AnalyzerOwnedPath:
+    """A path input in the analyzer-owned namespace.
+
+    The analyzer reserves git metadata, generated state (caches, pack
+    catalogs) and store files, so these paths are never read as workspace
+    source, whether or not they exist. ``class_name`` is the wire ``class``
+    value: ``git_metadata``, ``generated_state`` or ``store_file``.
+    """
+
+    input: str
+    class_name: str
+
+    @classmethod
+    def from_dict(cls, data: dict) -> AnalyzerOwnedPath:
+        return cls(input=data["input"], class_name=data["class"])
+
+    def render_text(self) -> str:
+        return f"{self.input}: analyzer-owned ({self.class_name})"
+
+
+def _analyzer_owned_paths(data: dict) -> list[AnalyzerOwnedPath]:
+    # Rust omits analyzer_owned_paths entirely when empty (skip_serializing_if).
+    return [
+        AnalyzerOwnedPath.from_dict(item) for item in data.get("analyzer_owned_paths", [])
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Workspace lifecycle
 # ---------------------------------------------------------------------------
@@ -9659,14 +9773,21 @@ class FileContent:
 class GetFileContentsResult:
     files: list[FileContent]
     not_found: list[str]
+    complete: bool
+    incomplete_reasons: list[str] = field(default_factory=list)
     ambiguous_paths: list[AmbiguousPath] = field(default_factory=list)
+    analyzer_owned_paths: list[AnalyzerOwnedPath] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict) -> GetFileContentsResult:
         return cls(
             files=[FileContent.from_dict(item) for item in data.get("files", [])],
             not_found=list(data.get("not_found", [])),
+            # Older servers omit completion; fail closed.
+            complete=bool(data.get("complete", False)),
+            incomplete_reasons=list(data.get("incomplete_reasons", [])),
             ambiguous_paths=_ambiguous_paths(data),
+            analyzer_owned_paths=_analyzer_owned_paths(data),
         )
 
     @property
@@ -9712,6 +9833,8 @@ class SearchFileContentsResult:
     truncated: bool
     invalid_patterns: list[str]
     ambiguous_paths: list[AmbiguousPath] = field(default_factory=list)
+    unmatched_paths: list[str] = field(default_factory=list)
+    analyzer_owned_paths: list[AnalyzerOwnedPath] = field(default_factory=list)
     incomplete_reasons: list[str] = field(default_factory=list)
 
     @classmethod
@@ -9723,6 +9846,8 @@ class SearchFileContentsResult:
             truncated=bool(data.get("truncated", False)),
             invalid_patterns=list(data.get("invalid_patterns", [])),
             ambiguous_paths=_ambiguous_paths(data),
+            unmatched_paths=list(data.get("unmatched_paths", [])),
+            analyzer_owned_paths=_analyzer_owned_paths(data),
             incomplete_reasons=list(data.get("incomplete_reasons", [])),
         )
 
@@ -9997,9 +10122,44 @@ _generated_subset = _generated_query_models.SubsetCoverage
 setattr(_generated_subset, "render_text", _legacy_query_models["SessionSubset"].render_text)
 SessionSubset = _generated_subset  # noqa: F811
 
+def _render_lock_held(row: CodeQueryLockHeld) -> str:
+    identity = row.lock.identity
+    root = identity.root
+    name = ".".join([root.name, *identity.path]) if root else "unknown identity"
+    rendered = (
+        f"{row.path}:{row.range.start_line}:{row.range.start_column} "
+        f"[lock held; {row.hold}; {row.mode}; {row.completeness}] {name}"
+    )
+    if identity.unknown_cause is not None:
+        rendered += f"; identity: {identity.unknown_cause}"
+    if row.cause is not None:
+        rendered += f"; cause: {row.cause.kind}"
+        if row.cause.detail is not None:
+            rendered += f" ({row.cause.detail})"
+    return rendered
+
+
+def _render_directive(row) -> str:
+    return (
+        f"{row.path}:{row.range.start_line}:{row.range.start_column} "
+        f"[directive; {row.scope}; {row.directive}]"
+    )
+
+
+setattr(_generated_query_models.CodeQueryDirective, "render_text", _render_directive)
+
+setattr(_generated_query_models.CodeQueryLockHeld, "render_text", _render_lock_held)
+
 _CODE_QUERY_RESULT_ITEM_TYPES = (
     _generated_query_models.CODE_QUERY_RESULT_ITEM_TYPES
 )
+
+
+def _render_pair(self) -> str:
+    return f"[pair] left=({self.left.render_text()}) right=({self.right.render_text()})"
+
+
+setattr(_generated_query_models.CodeQueryPair, "render_text", _render_pair)
 _result_item_type_iterator = iter(_CODE_QUERY_RESULT_ITEM_TYPES.values())
 CodeQueryResultItem = next(_result_item_type_iterator)
 for _result_item_type in _result_item_type_iterator:

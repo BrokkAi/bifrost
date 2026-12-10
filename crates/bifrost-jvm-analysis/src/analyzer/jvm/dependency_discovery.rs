@@ -34,10 +34,11 @@ use std::sync::Arc;
 pub(crate) trait DiscoveryInputs {
     fn files(&self) -> std::io::Result<Arc<BTreeSet<ProjectFile>>>;
     fn files_with_omissions(&self) -> std::io::Result<SharedWorkspaceFileListing> {
-        Ok((
+        Ok(SharedWorkspaceFileListing::new(
             self.files()?,
             Arc::new(vec![
                 brokk_bifrost_core::analyzer::project::WorkspaceFileOmission {
+                    link_target: None,
                     path: PathBuf::new(),
                     reason:
                         brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason::Unknown,
@@ -49,11 +50,38 @@ pub(crate) trait DiscoveryInputs {
     fn bounded_source(&self, file: &ProjectFile, max_bytes: usize) -> Option<String>;
 }
 
+/// Where a request's discovery reads the workspace listing from.
+#[derive(Clone)]
+pub(crate) enum ListingSource {
+    /// List the workspace afresh: the project's own listing for the first
+    /// read, and an authoritative one when the capture is validated.
+    Walk,
+    /// The listing that the Manual `update_paths` which built the request's
+    /// pinned generation enumerated from the disk. It describes the disk as of
+    /// the last `update_paths`, and every `update_paths` call re-lists the
+    /// workspace, so both reads of a request take this pair and nothing walks.
+    /// Never an empty set standing for "unknown": that is `Walk`.
+    Retained(SharedWorkspaceFileListing),
+}
+
 /// One decision point for build inventory scope. Bytes stay on the original
-/// view, preserving overlays; the original stamp still brackets selection.
+/// view; the original stamp still brackets selection.
 pub(crate) fn manifest_scope<'a>(
     project: &'a dyn Project,
     config: &brokk_bifrost_core::analyzer::config::JvmAnalyzerConfig,
+) -> LiveDiscoveryInputs<'a> {
+    manifest_scope_from(project, config, &ListingSource::Walk)
+}
+
+/// [`manifest_scope`] reading its listing from `listing`. The live project
+/// stays the scope's project, so the view stamp, every manifest read and every
+/// absence probe still observe the disk. A retained listing applies only to a
+/// project without a live build delegate or a missing revision: those keep
+/// their walks.
+pub(crate) fn manifest_scope_from<'a>(
+    project: &'a dyn Project,
+    config: &brokk_bifrost_core::analyzer::config::JvmAnalyzerConfig,
+    listing: &ListingSource,
 ) -> LiveDiscoveryInputs<'a> {
     use brokk_bifrost_core::analyzer::project::ProjectBuildAuthority;
     let authority = project.build_authority();
@@ -64,16 +92,21 @@ pub(crate) fn manifest_scope<'a>(
         }
         _ => None,
     };
+    let retained = match listing {
+        ListingSource::Retained(pair) if full.is_none() && !missing_revision => Some(pair.clone()),
+        _ => None,
+    };
     LiveDiscoveryInputs {
         project,
         full,
         missing_revision,
+        retained,
     }
 }
 
 #[derive(Clone, Copy)]
 struct ProjectBuildInputs<'a> {
-    project: &'a brokk_bifrost_core::analyzer::project::FilesystemProject,
+    project: &'a dyn Project,
     inventory: Option<&'a BTreeSet<ProjectFile>>,
 }
 
@@ -82,9 +115,17 @@ pub(crate) struct LiveDiscoveryInputs<'a> {
     pub(crate) project: &'a dyn Project,
     full: Option<ProjectBuildInputs<'a>>,
     pub(crate) missing_revision: bool,
+    /// The pinned generation's Manual listing, when this scope reads it.
+    retained: Option<SharedWorkspaceFileListing>,
 }
 
 impl LiveDiscoveryInputs<'_> {
+    /// Whether both listing reads come from the retained pair, so a file set
+    /// or omission comparison could only compare the pair with itself.
+    pub(crate) fn reads_retained_listing(&self) -> bool {
+        self.retained.is_some()
+    }
+
     pub(crate) fn uses_project_build(&self) -> bool {
         self.full.is_some()
     }
@@ -99,11 +140,16 @@ impl LiveDiscoveryInputs<'_> {
     }
 
     pub(crate) fn authoritative_listing(&self) -> std::io::Result<SharedWorkspaceFileListing> {
+        assert!(
+            self.retained.is_none(),
+            "a retained listing has no authoritative walk to compare with"
+        );
         self.capture_boundary(|| {
             if let Some(full) = self.full {
                 let listing =
-                    brokk_bifrost_core::analyzer::project::collect_workspace_files_with_omissions(
+                    brokk_bifrost_core::analyzer::project::collect_workspace_files_with_owned_paths(
                         full.project.root(),
+                        &full.project.analyzer_owned_paths(),
                     )?;
                 if full
                     .inventory
@@ -114,30 +160,16 @@ impl LiveDiscoveryInputs<'_> {
                         "live workspace inventory changed since this diff image was selected",
                     ));
                 }
-                Ok((
-                    self.include_overlay_files(Arc::new(listing.files)),
+                Ok(SharedWorkspaceFileListing::new(
+                    Arc::new(listing.files),
                     Arc::new(listing.omissions),
                 ))
             } else {
-                // Preserve subset omissions while checking its authoritative membership.
-                let files = self.project.authoritative_files()?;
-                Ok((Arc::new(files), self.project.all_files_with_omissions()?.1))
+                // One enumeration: subset projects keep their own omissions,
+                // and a filesystem walk's omissions are that walk's.
+                self.project.authoritative_files_with_omissions()
             }
         })
-    }
-
-    fn include_overlay_files(
-        &self,
-        mut files: Arc<BTreeSet<ProjectFile>>,
-    ) -> Arc<BTreeSet<ProjectFile>> {
-        if let Some(overlays) = self.project.overlay_content() {
-            for (file, _) in overlays.entries() {
-                if !files.contains(file) {
-                    Arc::make_mut(&mut files).insert(file.clone());
-                }
-            }
-        }
-        files
     }
 
     pub(crate) fn invalidate_listing(&self) {
@@ -151,26 +183,36 @@ impl LiveDiscoveryInputs<'_> {
 
 impl DiscoveryInputs for LiveDiscoveryInputs<'_> {
     fn files(&self) -> std::io::Result<Arc<BTreeSet<ProjectFile>>> {
-        self.files_with_omissions().map(|listing| listing.0)
+        self.files_with_omissions()
+            .map(|listing| Arc::clone(listing.files()))
     }
 
     fn files_with_omissions(&self) -> std::io::Result<SharedWorkspaceFileListing> {
+        if let Some(retained) = &self.retained {
+            // No project-read receipt is published for this listing, unlike a
+            // walk. That is sound because the selection's recorded lookup key
+            // re-asks the head's authority at replay and compares the answer
+            // digest, which folds every selected coordinate and omission; a
+            // selection that cannot be replayed is pinned to this request.
+            return Ok(retained.clone());
+        }
         self.capture_boundary(|| match self.full {
-            Some(full) => {
-                let (files, omissions) = full.project.all_files_with_omissions()?;
-                Ok((self.include_overlay_files(files), omissions))
-            }
+            Some(full) => full.project.all_files_with_omissions(),
             None => self.project.all_files_with_omissions(),
         })
     }
 
     fn bounded_source(&self, file: &ProjectFile, max_bytes: usize) -> Option<String> {
         self.capture_boundary(|| {
-            brokk_bifrost_analysis::analyzer::common::read_bounded_source(
-                self.project,
-                file,
-                max_bytes,
-            )
+            let provider = if self.uses_project_build() {
+                brokk_bifrost_analysis::analyzer::store::workspace_inputs::metadata_project(
+                    self.project,
+                    file.rel_path(),
+                )
+            } else {
+                self.project
+            };
+            brokk_bifrost_analysis::analyzer::common::read_bounded_source(provider, file, max_bytes)
         })
     }
 }
@@ -231,6 +273,9 @@ pub(crate) struct JvmDependencyDeclaration {
 
 #[derive(Debug, Default)]
 pub(crate) struct DiscoveredJvmDependencies {
+    pub(crate) sbt_scala_versions: Vec<String>,
+    pub(crate) sbt_version_manifest: Option<ProjectFile>,
+    pub(crate) sbt_scala_unknown: bool,
     pub(crate) artifact_paths: Vec<JvmExternalArtifact>,
     pub(crate) coordinates: Vec<JvmMavenCoordinate>,
     /// Declarations keyed by coordinate. A coordinate declared twice with
@@ -303,17 +348,119 @@ fn widest_scope(left: DependencyScope, right: DependencyScope) -> DependencyScop
 }
 
 pub(crate) fn discover_metadata(inputs: &dyn DiscoveryInputs) -> DiscoveredJvmDependencies {
-    let Ok(files) = inputs.files() else {
+    let Ok(shared_listing) = inputs.files_with_omissions() else {
         return DiscoveredJvmDependencies::default();
     };
+    let (files, omissions, _) = shared_listing.into_parts();
     let mut discovered = DiscoveredJvmDependencies::default();
     let mut poms = Vec::new();
+    let mut first_versioned_sbt = None;
+    let mut versioned_sbt_files = Vec::new();
+    let mut unresolved_settings_files = Vec::new();
+    let mut project_count = 0usize;
+    let mut unrecognized_project = false;
+    let mut covered_root_project = false;
+    let mut has_this_build_version = false;
     for file in files.iter() {
-        if is_maven_pom(file) {
+        if is_sbt_build(file) {
+            match inputs
+                .bounded_source(file, MAX_BUILD_METADATA_BYTES)
+                .and_then(|source| super::build_scripts::read_sbt_build(&source))
+            {
+                Some(build) => {
+                    let nested = file
+                        .rel_path()
+                        .parent()
+                        .is_some_and(|parent| !parent.as_os_str().is_empty());
+                    if nested {
+                        if !build.scala_versions.is_empty()
+                            || build.scala_version_unknown
+                            || build.cross_scala_versions
+                            || build.unrecognized_project
+                            || build.unresolved_settings
+                            || !build.unread.is_empty()
+                        {
+                            discovered.sbt_scala_unknown = true;
+                            discovered.partial_manifests.push(file.clone());
+                        }
+                        continue;
+                    }
+                    let root_version_in_build_sbt = file.rel_path() == Path::new("build.sbt")
+                        && build
+                            .scala_versions
+                            .iter()
+                            .any(|(_, scope)| *scope == super::build_scripts::SbtScalaScope::Root);
+                    if build.unresolved_settings || !build.unread.is_empty() {
+                        unresolved_settings_files.push(file.clone());
+                    }
+                    if build.scala_version_unknown || build.cross_scala_versions {
+                        discovered.sbt_scala_unknown = true;
+                        discovered.partial_manifests.push(file.clone());
+                    }
+                    if !build.scala_versions.is_empty() {
+                        if first_versioned_sbt.is_none() {
+                            first_versioned_sbt = Some(file.clone());
+                        }
+                        versioned_sbt_files.push(file.clone());
+                    }
+                    unrecognized_project |= build.unrecognized_project;
+                    project_count += build.projects.len();
+                    covered_root_project |= build.projects.iter().any(|project| {
+                        project.directory == "."
+                            && (project.has_scala_version || root_version_in_build_sbt)
+                    });
+                    for (version, scope) in build.scala_versions {
+                        has_this_build_version |=
+                            scope == super::build_scripts::SbtScalaScope::ThisBuild;
+                        discovered.sbt_scala_versions.push(version);
+                    }
+                }
+                None => {
+                    discovered.sbt_scala_unknown = true;
+                    discovered.partial_manifests.push(file.clone());
+                }
+            }
+        } else if is_maven_pom(file) {
             poms.push(file);
         } else if is_gradle_lockfile(file) {
             discover_gradle_lockfile(inputs, file, &mut discovered);
         }
+    }
+    if !versioned_sbt_files.is_empty() && omissions.iter().any(omission_could_hide_manifest) {
+        discovered.sbt_scala_unknown = true;
+        for file in versioned_sbt_files {
+            if !discovered.partial_manifests.contains(&file) {
+                discovered.partial_manifests.push(file);
+            }
+        }
+    }
+    if !unresolved_settings_files.is_empty() {
+        discovered.sbt_scala_unknown = true;
+        for file in unresolved_settings_files {
+            if !discovered.partial_manifests.contains(&file) {
+                discovered.partial_manifests.push(file);
+            }
+        }
+    }
+    discovered.sbt_version_manifest = first_versioned_sbt.clone();
+    let disagree = discovered.sbt_scala_versions.first().is_some_and(|first| {
+        discovered
+            .sbt_scala_versions
+            .iter()
+            .any(|version| version != first)
+    });
+    let uncovered_subproject = !has_this_build_version
+        && (unrecognized_project
+            || (project_count > 0 && !(project_count == 1 && covered_root_project)))
+        && first_versioned_sbt.is_some();
+    if uncovered_subproject {
+        discovered.sbt_scala_unknown = true;
+    }
+    if (disagree || uncovered_subproject)
+        && let Some(file) = first_versioned_sbt
+        && !discovered.partial_manifests.contains(&file)
+    {
+        discovered.partial_manifests.push(file);
     }
     discover_maven_poms(inputs, &poms, &mut discovered);
     deduplicate_discovered(&mut discovered);
@@ -351,9 +498,10 @@ impl MavenPlatformOverride {
 }
 
 pub(crate) fn maven_platform_override(inputs: &dyn DiscoveryInputs) -> MavenPlatformOverride {
-    let Ok((files, omissions)) = inputs.files_with_omissions() else {
+    let Ok(shared_listing) = inputs.files_with_omissions() else {
         return MavenPlatformOverride::Unknown;
     };
+    let (files, omissions, _) = shared_listing.into_parts();
     let mut unread = false;
     let visible = files.iter().filter(|file| is_maven_pom(file)).any(|file| {
         let project = inputs
@@ -430,8 +578,9 @@ fn configuration_overrides_platform(configuration: &XmlNode) -> bool {
 pub(crate) fn discover_build_tools(
     inputs: &dyn DiscoveryInputs,
     config: &JvmDependencyDiscoveryConfig,
+    host_root: &Path,
 ) -> DiscoveredJvmDependencies {
-    discover_build_tools_with_executor(inputs, config, &SystemDependencyCommandExecutor)
+    discover_build_tools_with_executor(inputs, config, host_root, &SystemDependencyCommandExecutor)
 }
 
 trait DependencyCommandExecutor {
@@ -535,6 +684,7 @@ fn run_dependency_process(
 fn discover_build_tools_with_executor(
     inputs: &dyn DiscoveryInputs,
     config: &JvmDependencyDiscoveryConfig,
+    host_root: &Path,
     executor: &dyn DependencyCommandExecutor,
 ) -> DiscoveredJvmDependencies {
     let Ok(files) = inputs.files() else {
@@ -546,7 +696,7 @@ fn discover_build_tools_with_executor(
         .maven_executable
         .clone()
         .unwrap_or_else(|| PathBuf::from("mvn"));
-    for root in maven_build_roots(inputs, &files) {
+    for root in maven_build_roots(inputs, &files, host_root) {
         brokk_bifrost_analysis::analyzer::dependency_support::report_external_discovery_read(
             brokk_bifrost_analysis::analyzer::semantic_model::ExternalDiscoveryRead::Unverifiable(
                 brokk_bifrost_analysis::analyzer::semantic_model::UnverifiableDiscoveryRead::ProcessOutput,
@@ -563,7 +713,7 @@ fn discover_build_tools_with_executor(
         .gradle_executable
         .clone()
         .unwrap_or_else(|| PathBuf::from("gradle"));
-    for root in gradle_build_roots(&files) {
+    for root in gradle_build_roots(&files, host_root) {
         brokk_bifrost_analysis::analyzer::dependency_support::report_external_discovery_read(
             brokk_bifrost_analysis::analyzer::semantic_model::ExternalDiscoveryRead::Unverifiable(
                 brokk_bifrost_analysis::analyzer::semantic_model::UnverifiableDiscoveryRead::ProcessOutput,
@@ -599,8 +749,10 @@ pub(crate) fn omission_could_hide_manifest(
         | Reason::WalkError
         | Reason::UnreadableSymlink
         | Reason::Unknown
+        | Reason::NotSelected
         | Reason::BoundedTree
-        | Reason::NonUtf8GitPath => true,
+        | Reason::NonUtf8GitPath
+        | Reason::NonUtf8Directory => true,
         Reason::Symlink
         | Reason::DanglingSymlink
         | Reason::NonRegular
@@ -609,11 +761,33 @@ pub(crate) fn omission_could_hide_manifest(
     }
 }
 
+/// Basenames watched and retained as JVM dependency inputs. Metadata
+/// discovery reads only the manifest subset, selected by `is_discovery_manifest`.
+pub(crate) const JVM_DEPENDENCY_INPUT_NAMES: &[&str] = &[
+    "build.sbt",
+    "pom.xml",
+    "settings.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "gradle.properties",
+    "gradle.lockfile",
+    "libs.versions.toml",
+    "gradle-wrapper.properties",
+];
+
 pub(crate) fn is_jvm_dependency_input(file: &ProjectFile) -> bool {
     is_jvm_dependency_input_path(file.rel_path())
 }
 
 pub(crate) fn is_jvm_dependency_input_path(path: &Path) -> bool {
+    // sbt treats project/ as a separate meta-build, not this build's settings.
+    if path.extension().is_some_and(|ext| ext == "sbt") {
+        return !path
+            .components()
+            .any(|component| matches!(component, Component::Normal(name) if name == "project"));
+    }
     // Forward-looking configuration keys: discovery does not read .mvn content yet.
     if let Some(index) = path.components().position(|c| c.as_os_str() == ".mvn") {
         let suffix: std::path::PathBuf = path.components().skip(index + 1).collect();
@@ -630,19 +804,7 @@ pub(crate) fn is_jvm_dependency_input_path(path: &Path) -> bool {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    if matches!(
-        file_name,
-        "pom.xml"
-            | "settings.xml"
-            | "build.gradle"
-            | "build.gradle.kts"
-            | "settings.gradle"
-            | "settings.gradle.kts"
-            | "gradle.properties"
-            | "gradle.lockfile"
-            | "libs.versions.toml"
-            | "gradle-wrapper.properties"
-    ) {
+    if JVM_DEPENDENCY_INPUT_NAMES.contains(&file_name) {
         return true;
     }
     let normalized_name = file_name.to_ascii_lowercase();
@@ -915,7 +1077,11 @@ fn add_tool_records(records: Vec<ToolArtifactRecord>, discovered: &mut Discovere
     }
 }
 
-fn maven_build_roots(inputs: &dyn DiscoveryInputs, files: &[ProjectFile]) -> Vec<PathBuf> {
+fn maven_build_roots(
+    inputs: &dyn DiscoveryInputs,
+    files: &[ProjectFile],
+    host_root: &Path,
+) -> Vec<PathBuf> {
     let poms: Vec<_> = files.iter().filter(|file| is_maven_pom(file)).collect();
     let mut module_poms = HashSet::default();
     for pom in &poms {
@@ -929,7 +1095,7 @@ fn maven_build_roots(inputs: &dyn DiscoveryInputs, files: &[ProjectFile]) -> Vec
             continue;
         };
         let properties = maven_project_properties(&project_node);
-        let pom_path = pom.abs_path();
+        let pom_path = host_root.join(pom.rel_path());
         let Some(parent) = pom_path.parent() else {
             continue;
         };
@@ -943,7 +1109,7 @@ fn maven_build_roots(inputs: &dyn DiscoveryInputs, files: &[ProjectFile]) -> Vec
     let mut roots: Vec<_> = poms
         .into_iter()
         .filter_map(|pom| {
-            let path = stable_path(pom.abs_path());
+            let path = stable_path(host_root.join(pom.rel_path()));
             (!module_poms.contains(&path)).then(|| path.parent().map(Path::to_path_buf))?
         })
         .collect();
@@ -952,7 +1118,7 @@ fn maven_build_roots(inputs: &dyn DiscoveryInputs, files: &[ProjectFile]) -> Vec
     roots
 }
 
-fn gradle_build_roots(files: &[ProjectFile]) -> Vec<PathBuf> {
+fn gradle_build_roots(files: &[ProjectFile], host_root: &Path) -> Vec<PathBuf> {
     let mut settings_roots: Vec<_> = files
         .iter()
         .filter(|file| {
@@ -960,7 +1126,7 @@ fn gradle_build_roots(files: &[ProjectFile]) -> Vec<PathBuf> {
                 .file_name()
                 .is_some_and(|name| name == "settings.gradle" || name == "settings.gradle.kts")
         })
-        .filter_map(|file| file.abs_path().parent().map(stable_path))
+        .filter_map(|file| host_root.join(file.rel_path()).parent().map(stable_path))
         .collect();
     settings_roots.sort();
     settings_roots.dedup();
@@ -971,7 +1137,7 @@ fn gradle_build_roots(files: &[ProjectFile]) -> Vec<PathBuf> {
             .file_name()
             .is_some_and(|name| name == "build.gradle" || name == "build.gradle.kts")
     }) {
-        let Some(root) = file.abs_path().parent().map(stable_path) else {
+        let Some(root) = host_root.join(file.rel_path()).parent().map(stable_path) else {
             continue;
         };
         if !settings_roots
@@ -1001,7 +1167,14 @@ pub(crate) fn is_maven_pom(file: &ProjectFile) -> bool {
 /// The workspace files metadata discovery reads, each through
 /// `DiscoveryInputs::bounded_source` with [`MAX_BUILD_METADATA_BYTES`].
 pub(crate) fn is_discovery_manifest(file: &ProjectFile) -> bool {
-    is_maven_pom(file) || is_gradle_lockfile(file)
+    is_sbt_build(file) || is_maven_pom(file) || is_gradle_lockfile(file)
+}
+
+fn is_sbt_build(file: &ProjectFile) -> bool {
+    file.rel_path()
+        .extension()
+        .is_some_and(|extension| extension == "sbt")
+        && is_jvm_dependency_input(file)
 }
 
 fn is_gradle_lockfile(file: &ProjectFile) -> bool {
@@ -1066,6 +1239,9 @@ fn deduplicate_dependencies(dependencies: &mut JvmExternalDependencies) {
         artifact_paths: std::mem::take(&mut dependencies.artifact_paths),
         coordinates: std::mem::take(&mut dependencies.coordinates),
         declarations: HashMap::default(),
+        sbt_scala_versions: Vec::new(),
+        sbt_version_manifest: None,
+        sbt_scala_unknown: false,
         partial_manifests: Vec::new(),
         unparsed_poms: Vec::new(),
     };
@@ -1092,6 +1268,85 @@ mod tests {
     use brokk_bifrost_core::analyzer::project::TestProject;
     use std::fs;
     use std::sync::Mutex;
+
+    #[test]
+    fn sbt_version_is_not_inferred_when_listing_could_hide_a_manifest() {
+        use brokk_bifrost_core::analyzer::project::{
+            WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        struct WithOmission<'a> {
+            inner: &'a dyn DiscoveryInputs,
+            omission: Option<WorkspaceFileOmission>,
+        }
+        impl DiscoveryInputs for WithOmission<'_> {
+            fn files(&self) -> std::io::Result<Arc<BTreeSet<ProjectFile>>> {
+                self.inner.files()
+            }
+            fn files_with_omissions(&self) -> std::io::Result<SharedWorkspaceFileListing> {
+                let listing = self.inner.files_with_omissions()?;
+                Ok(SharedWorkspaceFileListing::from_parts(
+                    Arc::clone(listing.files()),
+                    Arc::new(self.omission.clone().into_iter().collect()),
+                    Arc::clone(listing.aliases()),
+                ))
+            }
+            fn bounded_source(&self, file: &ProjectFile, max_bytes: usize) -> Option<String> {
+                self.inner.bounded_source(file, max_bytes)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("build.sbt"), "scalaVersion := \"2.13.16\"").unwrap();
+        fs::write(
+            root.path().join("version.sbt"),
+            "scalaVersion := \"2.13.16\"",
+        )
+        .unwrap();
+        let project = TestProject::new(root.path(), Language::Scala);
+        let config = Default::default();
+        let scope = manifest_scope(&project, &config);
+        let check = |path: Option<&str>, reason| {
+            let omission = path.map(|path| WorkspaceFileOmission {
+                link_target: None,
+                path: path.into(),
+                reason,
+                bounded: None,
+            });
+            discover_metadata(&WithOmission {
+                inner: &scope,
+                omission,
+            })
+        };
+        let complete = check(None, WorkspaceFileOmissionReason::Symlink);
+        assert_eq!(complete.sbt_scala_versions.len(), 2);
+        assert!(!complete.sbt_scala_unknown);
+        assert!(complete.partial_manifests.is_empty());
+        let irrelevant = check(Some("src/A.scala"), WorkspaceFileOmissionReason::Symlink);
+        assert!(!irrelevant.sbt_scala_unknown);
+        assert!(irrelevant.partial_manifests.is_empty());
+        for (path, reason) in [
+            ("hidden.sbt", WorkspaceFileOmissionReason::Symlink),
+            ("hidden", WorkspaceFileOmissionReason::SymlinkToDirectory),
+        ] {
+            let incomplete = check(Some(path), reason);
+            assert_eq!(incomplete.sbt_scala_versions.len(), 2);
+            assert!(incomplete.sbt_scala_unknown, "{path}");
+            for expected in ["build.sbt", "version.sbt"] {
+                assert!(
+                    incomplete
+                        .partial_manifests
+                        .iter()
+                        .any(|file| file.rel_path() == Path::new(expected)),
+                    "{path}: {incomplete:?}"
+                );
+            }
+        }
+        fs::remove_file(root.path().join("build.sbt")).unwrap();
+        fs::remove_file(root.path().join("version.sbt")).unwrap();
+        let no_sbt = check(Some("hidden.sbt"), WorkspaceFileOmissionReason::Symlink);
+        assert!(no_sbt.sbt_scala_versions.is_empty());
+        assert!(!no_sbt.sbt_scala_unknown);
+        assert!(no_sbt.partial_manifests.is_empty());
+    }
 
     #[test]
     fn java_dependency_discovery_rejects_cyclic_or_unknown_maven_properties() {
@@ -1147,7 +1402,28 @@ mod tests {
     #[test]
     fn java_dependency_discovery_identifies_refresh_inputs() {
         let root = tempfile::tempdir().unwrap();
+        for &name in JVM_DEPENDENCY_INPUT_NAMES {
+            let file = ProjectFile::new(root.path(), name);
+            assert!(is_jvm_dependency_input(&file), "{name}");
+        }
+        for name in [
+            "build.sbt",
+            "scala.sbt",
+            "module/version.sbt",
+            "pom.xml",
+            "gradle.lockfile",
+            "gradle/dependency-locks/runtime.lockfile",
+        ] {
+            let file = ProjectFile::new(root.path(), name);
+            assert!(is_discovery_manifest(&file), "{name}");
+            assert!(is_jvm_dependency_input(&file), "{name}");
+        }
         for (path, expected) in [
+            ("build.sbt", true),
+            ("scala.sbt", true),
+            ("module/version.sbt", true),
+            ("project/plugins.sbt", false),
+            ("module/project/plugins.sbt", false),
             ("pom.xml", true),
             ("module/build.gradle.kts", true),
             ("gradle/libs.versions.toml", true),
@@ -1594,6 +1870,7 @@ malformed
                     let discovered = discover_build_tools_with_executor(
                         &manifest_scope(&project, &Default::default()),
                         &config,
+                        project.root(),
                         &executor,
                     );
                     // A build tool's output is not replayable: later

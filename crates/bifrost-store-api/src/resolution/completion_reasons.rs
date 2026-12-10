@@ -2,20 +2,21 @@
 //!
 //! Most incomplete answers in a selected operation carry the same source-wide
 //! evidence.  A factored value keeps that immutable evidence in one `Arc` and
-//! stores only the answer-local additions and sparse removals.  Raw values are
-//! intentionally retained for the public one-sided constructor: their order
-//! and duplicate shape is observable by existing callers.
+//! stores only the answer-local additions and sparse removals.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
-use std::slice;
 use std::sync::Arc;
 
 use super::ResolutionIncompleteReason;
 
 type Reason = ResolutionIncompleteReason;
+
+// Below this size, storing a layer and its identity index costs more than
+// inlining its reasons. Larger layers number at most total input reasons / 33.
+const SHARED_LAYER_MIN_BASE: usize = 32;
 
 fn visit_with_poll<T, I, P, F>(values: I, cancelled: &mut P, mut visit: F) -> Option<()>
 where
@@ -69,23 +70,15 @@ fn reason_fingerprint(reason: Reason) -> u64 {
     hasher.finish()
 }
 
-fn fingerprint(reasons: &[Reason]) -> Fingerprint {
-    let mut fingerprint = Fingerprint::empty();
-    for &reason in reasons {
-        fingerprint.include(reason);
-    }
-    fingerprint
-}
-
 #[derive(Debug)]
 struct CanonicalReasonBase {
+    cancelled_index: Option<usize>,
     reasons: Box<[Reason]>,
     fingerprint: Fingerprint,
 }
 
 #[derive(Debug, Clone)]
 enum CompletionReasonsRepr {
-    Raw(Box<[Reason]>),
     Factored {
         base: Arc<CanonicalReasonBase>,
         excluded: Box<[usize]>,
@@ -93,44 +86,69 @@ enum CompletionReasonsRepr {
     },
 }
 
-/// Completion reasons with either their original public shape or factored
-/// operation-wide evidence plus small answer-local deltas.
-#[derive(Debug, Clone)]
+/// Canonical completion reasons with shared evidence and answer-local deltas.
+#[derive(Clone)]
 pub struct CompletionReasons(CompletionReasonsRepr);
 
-/// Mutable operation-local union over one shared completion base.
+impl std::fmt::Debug for CompletionReasons {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CompletionReasons")
+            .field(&self.iter().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Mutable operation-local union over shared completion bases.
+/// Cancelled mutations must be discarded.
 ///
-/// The builder keeps the common base in its original `Arc` and updates only
-/// sparse removals and additions. Callers must discard it when a cancellable
-/// mutation returns `None`; no partial state is ever published as a finished
-/// immutable value.
+/// Published views exclude at most half their base because dense exclusions
+/// are compacted. A new layer is thus at most twice the effective reasons a
+/// by-value union would visit. Folding is paid for by the pinned base lengths
+/// added since the last fold, bounding total work by a constant factor of
+/// by-value accumulation plus deltas on retained layers, and retained memory
+/// by the largest base and additions.
 #[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct CompletionReasonUnion {
+struct ReasonLayer {
     base: Arc<CanonicalReasonBase>,
     excluded: BTreeSet<usize>,
+}
+
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct CompletionReasonUnion {
+    layers: Vec<ReasonLayer>,
+    indices: HashMap<usize, usize>,
+    largest: usize,
+    pinned: usize,
     additions: BTreeSet<Reason>,
+    cancelled_present: bool,
+}
+
+impl std::fmt::Debug for CompletionReasonUnion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CompletionReasonUnion")
+            .field(&self.iter().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl CompletionReasonUnion {
-    /// Effective canonical view used at publication and test boundaries.
     #[doc(hidden)]
     pub fn iter(&self) -> impl Iterator<Item = &Reason> {
-        let mut base = self
-            .base
-            .reasons
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !self.excluded.contains(index))
-            .map(|(_, reason)| reason)
-            .peekable();
-        let mut additions = self.additions.iter().peekable();
-        std::iter::from_fn(move || match (base.peek(), additions.peek()) {
-            (Some(left), Some(right)) if left < right => base.next(),
-            (Some(_), Some(_)) => additions.next(),
-            (Some(_), None) => base.next(),
-            (None, _) => additions.next(),
-        })
+        let mut values = BTreeSet::new();
+        for layer in &self.layers {
+            values.extend(
+                layer
+                    .base
+                    .reasons
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !layer.excluded.contains(index))
+                    .map(|(_, reason)| reason),
+            );
+        }
+        values.extend(self.additions.iter());
+        values.into_iter()
     }
 
     #[doc(hidden)]
@@ -138,48 +156,16 @@ impl CompletionReasonUnion {
     where
         P: FnMut() -> bool + ?Sized,
     {
-        assert!(
-            shared.is_shared(),
-            "completion union requires a shared completion base"
-        );
-        let CompletionReasonsRepr::Factored {
-            base,
-            excluded,
-            additions,
-        } = &shared.0
-        else {
-            unreachable!("shared completion representation was not factored")
+        let mut result = Self {
+            layers: Vec::new(),
+            indices: HashMap::new(),
+            largest: 0,
+            pinned: 0,
+            additions: BTreeSet::new(),
+            cancelled_present: false,
         };
-        if cancelled() {
-            return None;
-        }
-        let mut retained_excluded = BTreeSet::new();
-        for &index in excluded.iter() {
-            if cancelled() {
-                return None;
-            }
-            assert!(
-                index < base.reasons.len(),
-                "shared completion exclusion must name its base"
-            );
-            retained_excluded.insert(index);
-        }
-        let mut retained_additions = BTreeSet::new();
-        for &reason in additions.iter() {
-            if cancelled() {
-                return None;
-            }
-            assert!(
-                base.reasons.binary_search(&reason).is_err(),
-                "shared completion addition must be outside its base"
-            );
-            retained_additions.insert(reason);
-        }
-        Some(Self {
-            base: base.clone(),
-            excluded: retained_excluded,
-            additions: retained_additions,
-        })
+        result.include_with_poll(shared, cancelled)?;
+        Some(result)
     }
 
     #[doc(hidden)]
@@ -194,39 +180,89 @@ impl CompletionReasonUnion {
         if cancelled() {
             return None;
         }
-        match &incoming.0 {
-            CompletionReasonsRepr::Factored {
-                base,
-                excluded,
-                additions,
-            } if Arc::ptr_eq(&self.base, base) => {
-                let mut intersection = BTreeSet::new();
-                for &index in self.excluded.iter() {
+        let CompletionReasonsRepr::Factored {
+            base,
+            excluded,
+            additions,
+        } = &incoming.0;
+        // Cancellation is queried after every ledger inclusion. Its position
+        // is recorded when the base is built, so shared views stay sparse.
+        self.cancelled_present |= base
+            .cancelled_index
+            .is_some_and(|i| excluded.binary_search(&i).is_err());
+        let key = Arc::as_ptr(base) as usize;
+        if let Some(&index) = self.indices.get(&key) {
+            let layer = &mut self.layers[index];
+            let mut intersection = BTreeSet::new();
+            if layer.excluded.len() <= excluded.len() {
+                for &position in &layer.excluded {
                     if cancelled() {
                         return None;
                     }
-                    if excluded.binary_search(&index).is_ok() {
-                        intersection.insert(index);
+                    if excluded.binary_search(&position).is_ok() {
+                        intersection.insert(position);
                     }
                 }
-                self.excluded = intersection;
-                // Only incoming sparse additions are visited; accumulated
-                // additions are never rebuilt on ordinary inclusion.
-                for &reason in additions.iter() {
+            } else {
+                for &position in excluded.iter() {
                     if cancelled() {
                         return None;
                     }
+                    if layer.excluded.contains(&position) {
+                        intersection.insert(position);
+                    }
+                }
+            }
+            layer.excluded = intersection;
+        } else if !self.layers.is_empty() && base.reasons.len() <= SHARED_LAYER_MIN_BASE {
+            for (index, &reason) in base.reasons.iter().enumerate() {
+                if cancelled() {
+                    return None;
+                }
+                if excluded.binary_search(&index).is_err() {
                     self.additions.insert(reason);
                 }
-                Some(())
             }
-            _ => {
-                for &reason in incoming.iter() {
-                    self.include_reason_with_poll(reason, cancelled)?;
+        } else {
+            let mut retained = BTreeSet::new();
+            for &position in excluded.iter() {
+                if cancelled() {
+                    return None;
                 }
-                Some(())
+                assert!(position < base.reasons.len());
+                retained.insert(position);
             }
+            if !self.layers.is_empty()
+                && base.reasons.len() > self.layers[self.largest].base.reasons.len()
+            {
+                self.pinned += self.layers[self.largest].base.reasons.len();
+                self.largest = self.layers.len();
+            } else if !self.layers.is_empty() {
+                self.pinned += base.reasons.len();
+            }
+            self.indices.insert(key, self.layers.len());
+            self.layers.push(ReasonLayer {
+                base: base.clone(),
+                excluded: retained,
+            });
         }
+        if self.pinned
+            > self.layers[self.largest]
+                .base
+                .reasons
+                .len()
+                .saturating_mul(2)
+        {
+            self.fold_layers_with_poll(cancelled)?;
+        }
+        for &reason in additions.iter() {
+            if cancelled() {
+                return None;
+            }
+            self.cancelled_present |= reason == Reason::Cancelled;
+            self.additions.insert(reason);
+        }
+        Some(())
     }
 
     #[doc(hidden)]
@@ -237,45 +273,124 @@ impl CompletionReasonUnion {
         if cancelled() {
             return None;
         }
-        match binary_search_with_poll(&self.base.reasons, &reason, cancelled)? {
-            Ok(index) => {
-                self.excluded.remove(&index);
-            }
-            Err(_) => {
-                self.additions.insert(reason);
+        self.cancelled_present |= reason == Reason::Cancelled;
+        // Probe only the largest shared base. Publication deduplicates reasons
+        // that are already present in another layer.
+        let layer = &mut self.layers[self.largest];
+        if let Ok(index) = binary_search_with_poll(&layer.base.reasons, &reason, cancelled)? {
+            layer.excluded.remove(&index);
+            return Some(());
+        }
+        self.additions.insert(reason);
+        Some(())
+    }
+
+    fn fold_into_with_poll<P>(
+        published: &mut ReasonLayer,
+        layers: Vec<ReasonLayer>,
+        additions: &mut BTreeSet<Reason>,
+        cancelled: &mut P,
+    ) -> Option<()>
+    where
+        P: FnMut() -> bool + ?Sized,
+    {
+        for layer in layers {
+            let use_search =
+                layer.base.reasons.len().saturating_mul(16) < published.base.reasons.len();
+            let mut position = 0;
+            for (index, &reason) in layer.base.reasons.iter().enumerate() {
+                if cancelled() {
+                    return None;
+                }
+                if layer.excluded.contains(&index) {
+                    continue;
+                }
+                if use_search {
+                    match binary_search_with_poll(&published.base.reasons, &reason, cancelled)? {
+                        Ok(index) => {
+                            published.excluded.remove(&index);
+                        }
+                        Err(_) => {
+                            additions.insert(reason);
+                        }
+                    }
+                } else {
+                    while position < published.base.reasons.len()
+                        && published.base.reasons[position] < reason
+                    {
+                        if cancelled() {
+                            return None;
+                        }
+                        position += 1;
+                    }
+                    if published.base.reasons.get(position) == Some(&reason) {
+                        published.excluded.remove(&position);
+                    } else {
+                        additions.insert(reason);
+                    }
+                }
             }
         }
         Some(())
     }
 
+    fn fold_layers_with_poll<P>(&mut self, cancelled: &mut P) -> Option<()>
+    where
+        P: FnMut() -> bool + ?Sized,
+    {
+        let mut published = self.layers.swap_remove(self.largest);
+        let layers = std::mem::take(&mut self.layers);
+        for layer in &layers {
+            if cancelled() {
+                return None;
+            }
+            self.indices.remove(&(Arc::as_ptr(&layer.base) as usize));
+        }
+        Self::fold_into_with_poll(&mut published, layers, &mut self.additions, cancelled)?;
+        self.indices
+            .insert(Arc::as_ptr(&published.base) as usize, 0);
+        self.layers.push(published);
+        self.largest = 0;
+        self.pinned = 0;
+        Some(())
+    }
+
     #[doc(hidden)]
-    pub fn finish_with_poll<P>(self, cancelled: &mut P) -> Option<CompletionReasons>
+    pub fn finish_with_poll<P>(mut self, cancelled: &mut P) -> Option<CompletionReasons>
     where
         P: FnMut() -> bool + ?Sized,
     {
         if cancelled() {
             return None;
         }
-        let mut excluded = Vec::with_capacity(self.excluded.len());
-        for index in self.excluded {
+        let mut published = self.layers.swap_remove(self.largest);
+        Self::fold_into_with_poll(&mut published, self.layers, &mut self.additions, cancelled)?;
+        let mut additions = Vec::new();
+        for reason in self.additions {
+            if cancelled() {
+                return None;
+            }
+            match binary_search_with_poll(&published.base.reasons, &reason, cancelled)? {
+                Ok(position) => {
+                    published.excluded.remove(&position);
+                }
+                Err(_) => additions.push(reason),
+            }
+        }
+        let mut excluded = Vec::with_capacity(published.excluded.len());
+        for index in published.excluded {
             if cancelled() {
                 return None;
             }
             excluded.push(index);
         }
-        let mut additions = Vec::with_capacity(self.additions.len());
-        for reason in self.additions {
-            if cancelled() {
-                return None;
-            }
-            additions.push(reason);
-        }
         Some(
-            CompletionReasons::from_validated_base_parts(
-                self.base,
+            CompletionReasons::from_validated_base_parts_with_poll(
+                published.base,
                 excluded.into_boxed_slice(),
                 additions.into_boxed_slice(),
-            )
+                cancelled,
+            )?
             .expect("a union of nonempty shared evidence remains nonempty"),
         )
     }
@@ -288,10 +403,20 @@ impl CompletionReasonUnion {
         if cancelled() {
             return None;
         }
-        match binary_search_with_poll(&self.base.reasons, reason, cancelled)? {
-            Ok(index) => Some(!self.excluded.contains(&index)),
-            Err(_) => Some(self.additions.contains(reason)),
+        if *reason == Reason::Cancelled {
+            return Some(self.cancelled_present);
         }
+        if self.additions.contains(reason) {
+            return Some(true);
+        }
+        for layer in &self.layers {
+            if let Ok(index) = binary_search_with_poll(&layer.base.reasons, reason, cancelled)?
+                && !layer.excluded.contains(&index)
+            {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     #[doc(hidden)]
@@ -302,25 +427,43 @@ impl CompletionReasonUnion {
         if cancelled() {
             return None;
         }
-        let mut excluded = BTreeSet::new();
-        visit_with_poll(self.excluded.iter().copied(), cancelled, |index| {
-            excluded.insert(index);
+        let mut result = Self {
+            layers: Vec::new(),
+            indices: HashMap::new(),
+            largest: self.largest,
+            pinned: self.pinned,
+            additions: BTreeSet::new(),
+            cancelled_present: self.cancelled_present,
+        };
+        for layer in &self.layers {
+            if cancelled() {
+                return None;
+            }
+            let mut excluded = BTreeSet::new();
+            visit_with_poll(layer.excluded.iter().copied(), cancelled, |i| {
+                excluded.insert(i);
+            })?;
+            result
+                .indices
+                .insert(Arc::as_ptr(&layer.base) as usize, result.layers.len());
+            result.layers.push(ReasonLayer {
+                base: layer.base.clone(),
+                excluded,
+            });
+        }
+        visit_with_poll(self.additions.iter().copied(), cancelled, |r| {
+            result.additions.insert(r);
         })?;
-        let mut additions = BTreeSet::new();
-        visit_with_poll(self.additions.iter().copied(), cancelled, |reason| {
-            additions.insert(reason);
-        })?;
-        Some(Self {
-            base: self.base.clone(),
-            excluded,
-            additions,
-        })
+        Some(result)
     }
 }
 
 impl From<Box<[ResolutionIncompleteReason]>> for CompletionReasons {
     fn from(reasons: Box<[ResolutionIncompleteReason]>) -> Self {
-        Self(CompletionReasonsRepr::Raw(reasons))
+        let mut reasons = reasons.into_vec();
+        reasons.sort_unstable();
+        reasons.dedup();
+        Self::from_canonical_box(reasons.into_boxed_slice())
     }
 }
 
@@ -350,62 +493,62 @@ impl CompletionReasons {
             !reasons.is_empty(),
             "incomplete resolution requires a reason"
         );
-        Some(Self::from_validated_canonical_box(reasons))
+        Self::from_canonical_box_with_poll(reasons, cancelled)
     }
 
+    /// Construct a shared base from strictly sorted, deduplicated reasons.
+    /// Positions used by `shared_without_positions` index this box.
     #[doc(hidden)]
-    pub fn canonical(reasons: Vec<Reason>) -> Self {
+    pub fn from_canonical_box(reasons: Box<[Reason]>) -> Self {
+        Self::from_canonical_box_with_poll(reasons, &mut || false)
+            .expect("the non-cancellable completion base cannot be cancelled")
+    }
+
+    /// [`Self::from_canonical_box`] that polls once per reason while it
+    /// fingerprints the new base, so a cancellable caller observes
+    /// cancellation throughout this linear pass.
+    #[doc(hidden)]
+    pub fn from_canonical_box_with_poll<P>(
+        reasons: Box<[Reason]>,
+        cancelled: &mut P,
+    ) -> Option<Self>
+    where
+        P: FnMut() -> bool + ?Sized,
+    {
         assert!(
             !reasons.is_empty(),
             "incomplete resolution requires a reason"
         );
-        reasons.into()
-    }
-
-    #[doc(hidden)]
-    pub fn from_validated_canonical_box(reasons: Box<[Reason]>) -> Self {
-        debug_assert!(!reasons.is_empty());
-        debug_assert!(reasons.windows(2).all(|pair| pair[0] < pair[1]));
-        Self(CompletionReasonsRepr::Raw(reasons))
-    }
-
-    /// One operation-wide evidence set, published directly as a shared base.
-    ///
-    /// The candidate gap box is the same set of reasons for every read in one
-    /// direction of one request, it is already canonical when its reader
-    /// builds it, and the request then combines it with a small per-reference
-    /// completion thousands of times. Publishing it as a base makes each of
-    /// those a merge of two sparse deltas over one `Arc`; the raw form makes
-    /// each one a copy, a sort and a set insertion of the whole box.
-    /// `to_shared_with_poll` would reach the same value through a `BTreeSet`
-    /// of every reason, which is the cost this constructor exists to avoid.
-    ///
-    /// `reasons` must be strictly sorted and deduplicated; the caller owns
-    /// that order, because the positions it passes to
-    /// [`Self::shared_without_positions`] index it.
-    #[doc(hidden)]
-    pub fn shared_from_canonical(reasons: Box<[Reason]>) -> Self {
-        assert!(
-            !reasons.is_empty(),
-            "incomplete resolution requires a reason"
-        );
-        debug_assert!(reasons.windows(2).all(|pair| pair[0] < pair[1]));
-        Self(CompletionReasonsRepr::Factored {
+        let mut base_fingerprint = Fingerprint::empty();
+        let mut cancelled_index = None;
+        for (index, &reason) in reasons.iter().enumerate() {
+            if cancelled() {
+                return None;
+            }
+            // Validate strict order inside the polled pass.
+            debug_assert!(index == 0 || reasons[index - 1] < reason);
+            base_fingerprint.include(reason);
+            if reason == Reason::Cancelled {
+                cancelled_index = Some(index);
+            }
+        }
+        Some(Self(CompletionReasonsRepr::Factored {
             base: Arc::new(CanonicalReasonBase {
-                fingerprint: fingerprint(&reasons),
+                fingerprint: base_fingerprint,
+                cancelled_index,
                 reasons,
             }),
             excluded: Box::new([]),
             additions: Box::new([]),
-        })
+        }))
     }
 
     /// The same shared base with a sparse set of its positions removed.
     ///
     /// `excluded` names positions of the base in strictly increasing order.
     /// `None` says every reason was removed, which is a complete answer. The
-    /// result keeps the base, so a union with any other value over that base
-    /// stays a merge of two sparse deltas rather than a set rebuild.
+    /// result keeps the base for sparse exclusions; dense exclusions publish
+    /// a compact base instead.
     ///
     /// This is for a reader that publishes one base and then hands out
     /// filtered views of it, so the value it is called on carries the whole
@@ -416,10 +559,7 @@ impl CompletionReasons {
             base,
             excluded: base_excluded,
             additions,
-        } = &self.0
-        else {
-            panic!("a filtered view requires a shared completion base")
-        };
+        } = &self.0;
         assert!(
             base_excluded.is_empty() && additions.is_empty(),
             "a filtered view requires the whole shared base, not a delta of it"
@@ -432,6 +572,19 @@ impl CompletionReasons {
         excluded: Box<[usize]>,
         additions: Box<[Reason]>,
     ) -> Option<Self> {
+        Self::from_validated_base_parts_with_poll(base, excluded, additions, &mut || false)
+            .expect("non-cancellable publication cannot be cancelled")
+    }
+
+    fn from_validated_base_parts_with_poll<P>(
+        base: Arc<CanonicalReasonBase>,
+        excluded: Box<[usize]>,
+        additions: Box<[Reason]>,
+        cancelled: &mut P,
+    ) -> Option<Option<Self>>
+    where
+        P: FnMut() -> bool + ?Sized,
+    {
         debug_assert!(
             excluded.windows(2).all(|pair| pair[0] < pair[1])
                 && excluded.iter().all(|&index| index < base.reasons.len())
@@ -441,72 +594,62 @@ impl CompletionReasons {
                     .all(|reason| base.reasons.binary_search(reason).is_err())
         );
         if base.reasons.len() == excluded.len() && additions.is_empty() {
-            return None;
+            return Some(None);
         }
-        Some(Self(CompletionReasonsRepr::Factored {
+        if excluded.len() > base.reasons.len() / 2 {
+            let mut survivors = Vec::with_capacity(base.reasons.len() - excluded.len());
+            let mut exclusions = excluded.iter().copied().peekable();
+            for (index, &reason) in base.reasons.iter().enumerate() {
+                if cancelled() {
+                    return None;
+                }
+                if exclusions.peek() == Some(&index) {
+                    exclusions.next();
+                } else {
+                    survivors.push(reason);
+                }
+            }
+            let mut merged = Vec::with_capacity(survivors.len() + additions.len());
+            let mut left = survivors.into_iter().peekable();
+            let mut right = additions.iter().copied().peekable();
+            let mut fingerprint = Fingerprint::empty();
+            let mut cancelled_index = None;
+            while left.peek().is_some() || right.peek().is_some() {
+                if cancelled() {
+                    return None;
+                }
+                let reason = match (left.peek(), right.peek()) {
+                    (Some(a), Some(b)) if a < b => left.next().unwrap(),
+                    (Some(_), None) => left.next().unwrap(),
+                    _ => right.next().unwrap(),
+                };
+                fingerprint.include(reason);
+                if reason == Reason::Cancelled {
+                    cancelled_index = Some(merged.len());
+                }
+                merged.push(reason);
+            }
+            return Some(Some(Self(CompletionReasonsRepr::Factored {
+                base: Arc::new(CanonicalReasonBase {
+                    reasons: merged.into_boxed_slice(),
+                    fingerprint,
+                    cancelled_index,
+                }),
+                excluded: Box::new([]),
+                additions: Box::new([]),
+            })));
+        }
+        Some(Some(Self(CompletionReasonsRepr::Factored {
             base,
             excluded,
             additions,
-        }))
+        })))
     }
 
-    #[doc(hidden)]
-    pub fn is_shared(&self) -> bool {
-        matches!(&self.0, CompletionReasonsRepr::Factored { .. })
-    }
-
-    /// Promote one canonical source-wide completion to a shared-base value.
-    ///
-    /// A factored value is already promoted and is only cooperatively cloned.
-    /// A raw value is canonicalized once while polling each source reason;
-    /// the resulting immutable base is then shared by every local union.
-    #[doc(hidden)]
-    pub fn to_shared_with_poll<P>(&self, cancelled: &mut P) -> Option<Self>
-    where
-        P: FnMut() -> bool + ?Sized,
-    {
-        match &self.0 {
-            CompletionReasonsRepr::Factored { .. } => self.clone_with_poll(cancelled),
-            CompletionReasonsRepr::Raw(reasons) => {
-                let mut canonical = BTreeSet::new();
-                for &reason in reasons.iter() {
-                    if cancelled() {
-                        return None;
-                    }
-                    canonical.insert(reason);
-                }
-                if canonical.is_empty() {
-                    return self.clone_with_poll(cancelled);
-                }
-                let mut canonical_reasons = Vec::with_capacity(canonical.len());
-                let mut base_fingerprint = Fingerprint::empty();
-                while let Some(reason) = canonical.pop_first() {
-                    if cancelled() {
-                        return None;
-                    }
-                    base_fingerprint.include(reason);
-                    canonical_reasons.push(reason);
-                }
-                let canonical_reasons = canonical_reasons.into_boxed_slice();
-                let base = Arc::new(CanonicalReasonBase {
-                    fingerprint: base_fingerprint,
-                    reasons: canonical_reasons,
-                });
-                Some(
-                    Self::from_validated_base_parts(base, Box::new([]), Box::new([]))
-                        .expect("canonical promotion retains nonempty evidence"),
-                )
-            }
-        }
-    }
-
-    /// Number of represented copy units in the cooperative clone path.  A raw
-    /// value retains its historical one-unit-per-reason charge; a factored
-    /// value charges its shared handle once and then its local deltas.
+    /// Number of represented copy units in the cooperative clone path.
     #[doc(hidden)]
     pub fn clone_work_len(&self) -> usize {
         match &self.0 {
-            CompletionReasonsRepr::Raw(reasons) => reasons.len(),
             CompletionReasonsRepr::Factored {
                 excluded,
                 additions,
@@ -516,24 +659,13 @@ impl CompletionReasons {
     }
 
     /// Return the commutative hash payload without materializing shared base
-    /// evidence.  Raw values poll once per represented reason; factored values
-    /// poll once for the shared handle and once per sparse delta.
+    /// evidence, polling once for the shared handle and once per sparse delta.
     #[doc(hidden)]
     pub fn fingerprint_with_poll<P>(&self, cancelled: &mut P) -> Option<(usize, u64, u64)>
     where
         P: FnMut() -> bool + ?Sized,
     {
         match &self.0 {
-            CompletionReasonsRepr::Raw(reasons) => {
-                let mut fingerprint = Fingerprint::empty();
-                for &reason in reasons.iter() {
-                    if cancelled() {
-                        return None;
-                    }
-                    fingerprint.include(reason);
-                }
-                Some((fingerprint.len, fingerprint.sum, fingerprint.xor))
-            }
             CompletionReasonsRepr::Factored {
                 base,
                 excluded,
@@ -562,9 +694,6 @@ impl CompletionReasons {
 
     pub fn iter(&self) -> CompletionReasonIter<'_> {
         match &self.0 {
-            CompletionReasonsRepr::Raw(reasons) => CompletionReasonIter {
-                repr: CompletionReasonIterRepr::Raw(reasons.iter()),
-            },
             CompletionReasonsRepr::Factored {
                 base,
                 excluded,
@@ -584,7 +713,6 @@ impl CompletionReasons {
 
     pub fn len(&self) -> usize {
         match &self.0 {
-            CompletionReasonsRepr::Raw(reasons) => reasons.len(),
             CompletionReasonsRepr::Factored {
                 base,
                 excluded,
@@ -599,7 +727,6 @@ impl CompletionReasons {
 
     pub fn get(&self, index: usize) -> Option<&ResolutionIncompleteReason> {
         match &self.0 {
-            CompletionReasonsRepr::Raw(reasons) => reasons.get(index),
             CompletionReasonsRepr::Factored {
                 base,
                 excluded,
@@ -611,7 +738,6 @@ impl CompletionReasons {
 
     pub fn contains(&self, reason: &ResolutionIncompleteReason) -> bool {
         match &self.0 {
-            CompletionReasonsRepr::Raw(reasons) => reasons.contains(reason),
             CompletionReasonsRepr::Factored {
                 base,
                 excluded,
@@ -625,12 +751,19 @@ impl CompletionReasons {
 
     pub fn into_vec(self) -> Vec<ResolutionIncompleteReason> {
         match self.0 {
-            CompletionReasonsRepr::Raw(reasons) => reasons.into_vec(),
             CompletionReasonsRepr::Factored {
                 base,
                 excluded,
                 additions,
             } => {
+                let base = if excluded.is_empty() && additions.is_empty() {
+                    match Arc::try_unwrap(base) {
+                        Ok(base) => return base.reasons.into_vec(),
+                        Err(base) => base,
+                    }
+                } else {
+                    base
+                };
                 let mut reasons =
                     Vec::with_capacity(base.reasons.len() - excluded.len() + additions.len());
                 let iterator = CompletionReasonIter {
@@ -657,16 +790,6 @@ impl CompletionReasons {
         P: FnMut() -> bool + ?Sized,
     {
         match &self.0 {
-            CompletionReasonsRepr::Raw(reasons) => {
-                if cancelled() {
-                    return None;
-                }
-                let mut copy = Vec::with_capacity(reasons.len());
-                visit_with_poll(reasons.iter().copied(), cancelled, |reason| {
-                    copy.push(reason);
-                })?;
-                Some(Self::from(copy))
-            }
             CompletionReasonsRepr::Factored {
                 base,
                 excluded,
@@ -678,8 +801,13 @@ impl CompletionReasons {
                 let excluded = copy_slice_with_poll(excluded, cancelled)?;
                 let additions = copy_slice_with_poll(additions, cancelled)?;
                 Some(
-                    Self::from_validated_base_parts(base.clone(), excluded, additions)
-                        .expect("cloning a nonempty factored completion preserves evidence"),
+                    Self::from_validated_base_parts_with_poll(
+                        base.clone(),
+                        excluded,
+                        additions,
+                        cancelled,
+                    )?
+                    .expect("cloning a nonempty factored completion preserves evidence"),
                 )
             }
         }
@@ -691,17 +819,6 @@ impl CompletionReasons {
         P: FnMut() -> bool + ?Sized,
     {
         match &self.0 {
-            CompletionReasonsRepr::Raw(reasons) => {
-                for &candidate in reasons.iter() {
-                    if cancelled() {
-                        return None;
-                    }
-                    if candidate == *reason {
-                        return Some(true);
-                    }
-                }
-                Some(false)
-            }
             CompletionReasonsRepr::Factored {
                 base,
                 excluded,
@@ -726,15 +843,6 @@ impl CompletionReasons {
         P: FnMut() -> bool + ?Sized,
     {
         match (&self.0, &other.0) {
-            (CompletionReasonsRepr::Raw(left), CompletionReasonsRepr::Raw(right)) => {
-                canonical_union_with_poll(left.iter().copied(), right.iter().copied(), cancelled)
-            }
-            (CompletionReasonsRepr::Factored { .. }, CompletionReasonsRepr::Raw(raw)) => {
-                factored_union_raw_with_poll(self, raw, cancelled)
-            }
-            (CompletionReasonsRepr::Raw(raw), CompletionReasonsRepr::Factored { .. }) => {
-                factored_union_raw_with_poll(other, raw, cancelled)
-            }
             (
                 CompletionReasonsRepr::Factored {
                     base: left_base,
@@ -774,15 +882,30 @@ impl CompletionReasons {
                     cancelled,
                 )?;
                 Some(
-                    Self::from_validated_base_parts(
+                    Self::from_validated_base_parts_with_poll(
                         left_base.clone(),
                         excluded.into_boxed_slice(),
                         additions,
-                    )
+                        cancelled,
+                    )?
                     .expect("a union of nonempty factored values is nonempty"),
                 )
             }
-            _ => canonical_union_with_poll(self.iter().copied(), other.iter().copied(), cancelled),
+            (
+                CompletionReasonsRepr::Factored { base: left, .. },
+                CompletionReasonsRepr::Factored { base: right, .. },
+            ) => {
+                let (larger, smaller) = if left.reasons.len() >= right.reasons.len() {
+                    (self, other)
+                } else {
+                    (other, self)
+                };
+                let mut union = CompletionReasonUnion::from_shared_with_poll(larger, cancelled)?;
+                for &reason in smaller.iter() {
+                    union.include_reason_with_poll(reason, cancelled)?;
+                }
+                union.finish_with_poll(cancelled)
+            }
         }
     }
 
@@ -810,22 +933,6 @@ impl CompletionReasons {
             removed.insert(reason);
         }
         match &self.0 {
-            CompletionReasonsRepr::Raw(current) => {
-                let mut filtered = Vec::with_capacity(current.len());
-                for &reason in current.iter() {
-                    if cancelled() {
-                        return None;
-                    }
-                    if !removed.contains(&reason) {
-                        filtered.push(reason);
-                    }
-                }
-                Some(if filtered.is_empty() {
-                    current.is_empty().then(|| Self::from(filtered))
-                } else {
-                    Some(Self::from(filtered))
-                })
-            }
             CompletionReasonsRepr::Factored {
                 base,
                 excluded: current_excluded,
@@ -834,16 +941,30 @@ impl CompletionReasons {
                 if cancelled() {
                     return None;
                 }
-                let mut excluded = copy_slice_with_poll(current_excluded, cancelled)?.into_vec();
-                for reason in removed.iter() {
+                let mut new_indices = Vec::new();
+                for reason in &removed {
                     if cancelled() {
                         return None;
                     }
-                    if let Ok(index) = binary_search_with_poll(&base.reasons, reason, cancelled)? {
-                        match binary_search_with_poll(&excluded, &index, cancelled)? {
-                            Ok(_) => {}
-                            Err(position) => excluded.insert(position, index),
+                    if let Ok(index) = base.reasons.binary_search(reason) {
+                        new_indices.push(index);
+                    }
+                }
+                let mut excluded = Vec::with_capacity(current_excluded.len() + new_indices.len());
+                let mut old = current_excluded.iter().copied().peekable();
+                let mut new = new_indices.into_iter().peekable();
+                while old.peek().is_some() || new.peek().is_some() {
+                    if cancelled() {
+                        return None;
+                    }
+                    match (old.peek(), new.peek()) {
+                        (Some(a), Some(b)) if a == b => {
+                            excluded.push(old.next().unwrap());
+                            new.next();
                         }
+                        (Some(a), Some(b)) if a < b => excluded.push(old.next().unwrap()),
+                        (Some(_), None) => excluded.push(old.next().unwrap()),
+                        _ => excluded.push(new.next().unwrap()),
                     }
                 }
                 let mut additions = Vec::with_capacity(current_additions.len());
@@ -855,11 +976,12 @@ impl CompletionReasons {
                         additions.push(reason);
                     }
                 }
-                Some(Self::from_validated_base_parts(
+                Self::from_validated_base_parts_with_poll(
                     base.clone(),
                     excluded.into_boxed_slice(),
                     additions.into_boxed_slice(),
-                ))
+                    cancelled,
+                )
             }
         }
     }
@@ -878,6 +1000,9 @@ impl CompletionReasons {
     where
         P: FnMut() -> bool + ?Sized,
     {
+        if cancelled() {
+            return None;
+        }
         match (&self.0, &other.0) {
             (
                 CompletionReasonsRepr::Factored {
@@ -891,9 +1016,6 @@ impl CompletionReasons {
                     additions: right_additions,
                 },
             ) if Arc::ptr_eq(left_base, right_base) => {
-                if cancelled() {
-                    return None;
-                }
                 if left_excluded.len() != right_excluded.len()
                     || left_additions.len() != right_additions.len()
                 {
@@ -976,6 +1098,9 @@ pub fn canonical_reasons_with_seed_and_poll<P>(
 where
     P: FnMut() -> bool + ?Sized,
 {
+    if cancelled() {
+        return None;
+    }
     for reason in incoming {
         if cancelled() {
             return None;
@@ -1005,87 +1130,12 @@ where
     canonical_reasons_with_seed_and_poll(BTreeSet::new(), left.into_iter().chain(right), cancelled)
 }
 
-fn canonical_union_with_poll<I, J, P>(
-    left: I,
-    right: J,
-    cancelled: &mut P,
-) -> Option<CompletionReasons>
-where
-    I: IntoIterator<Item = Reason>,
-    J: IntoIterator<Item = Reason>,
-    P: FnMut() -> bool + ?Sized,
-{
-    CompletionReasons::from_iter_with_poll(left.into_iter().chain(right), cancelled)
-}
-
-fn factored_union_raw_with_poll<P>(
-    factored: &CompletionReasons,
-    raw: &[Reason],
-    cancelled: &mut P,
-) -> Option<CompletionReasons>
-where
-    P: FnMut() -> bool + ?Sized,
-{
-    let CompletionReasonsRepr::Factored {
-        base,
-        excluded,
-        additions,
-    } = &factored.0
-    else {
-        unreachable!("factored union helper requires a factored value")
-    };
-    if raw.is_empty() {
-        return factored.clone_with_poll(cancelled);
-    }
-
-    let mut activated = BTreeSet::new();
-    let mut merged_additions = BTreeSet::new();
-    for &reason in additions.iter() {
-        if cancelled() {
-            return None;
-        }
-        merged_additions.insert(reason);
-    }
-    for &reason in raw {
-        if cancelled() {
-            return None;
-        }
-        match binary_search_with_poll(&base.reasons, &reason, cancelled)? {
-            Ok(index) => {
-                activated.insert(index);
-            }
-            Err(_) => {
-                merged_additions.insert(reason);
-            }
-        }
-    }
-    let mut merged_excluded = Vec::with_capacity(excluded.len());
-    for &index in excluded.iter() {
-        if cancelled() {
-            return None;
-        }
-        if !activated.contains(&index) {
-            merged_excluded.push(index);
-        }
-    }
-    let merged_additions = merged_additions.into_iter().collect::<Vec<_>>();
-    Some(
-        CompletionReasons::from_validated_base_parts(
-            base.clone(),
-            merged_excluded.into_boxed_slice(),
-            merged_additions.into_boxed_slice(),
-        )
-        .expect("a union with a nonempty factored value is nonempty"),
-    )
-}
-
 /// Iterator over the effective ordered reason sequence.
 pub struct CompletionReasonIter<'a> {
     repr: CompletionReasonIterRepr<'a>,
 }
 
 enum CompletionReasonIterRepr<'a> {
-    Raw(slice::Iter<'a, Reason>),
     Factored {
         base: &'a [Reason],
         excluded: &'a [usize],
@@ -1101,7 +1151,6 @@ impl<'a> Iterator for CompletionReasonIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.repr {
-            CompletionReasonIterRepr::Raw(reasons) => reasons.next(),
             CompletionReasonIterRepr::Factored {
                 base,
                 excluded,
@@ -1137,7 +1186,6 @@ impl<'a> Iterator for CompletionReasonIter<'a> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         let remaining = match &self.repr {
-            CompletionReasonIterRepr::Raw(reasons) => reasons.len(),
             CompletionReasonIterRepr::Factored {
                 base,
                 excluded,
@@ -1168,7 +1216,7 @@ impl<'a> IntoIterator for &'a CompletionReasons {
 
 impl PartialEq for CompletionReasons {
     fn eq(&self, other: &Self) -> bool {
-        self.same_factored_base_contents(other)
+        self.equal_by_shared_base(other)
             .unwrap_or_else(|| self.iter().eq(other.iter()))
     }
 }
@@ -1183,7 +1231,7 @@ impl PartialOrd for CompletionReasons {
 
 impl Ord for CompletionReasons {
     fn cmp(&self, other: &Self) -> Ordering {
-        if self.same_factored_base_contents(other) == Some(true) {
+        if self.equal_by_shared_base(other) == Some(true) {
             return Ordering::Equal;
         }
         self.iter().cmp(other.iter())
@@ -1191,7 +1239,12 @@ impl Ord for CompletionReasons {
 }
 
 impl CompletionReasons {
-    fn same_factored_base_contents(&self, other: &Self) -> Option<bool> {
+    #[doc(hidden)]
+    pub fn shares_base_with(&self, other: &Self) -> bool {
+        matches!((&self.0, &other.0), (CompletionReasonsRepr::Factored { base: left, .. }, CompletionReasonsRepr::Factored { base: right, .. }) if Arc::ptr_eq(left, right))
+    }
+
+    fn equal_by_shared_base(&self, other: &Self) -> Option<bool> {
         match (&self.0, &other.0) {
             (
                 CompletionReasonsRepr::Factored {
@@ -1215,10 +1268,6 @@ impl CompletionReasons {
 impl Hash for CompletionReasons {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let (len, sum, xor) = match &self.0 {
-            CompletionReasonsRepr::Raw(reasons) => {
-                let fingerprint = fingerprint(reasons);
-                (fingerprint.len, fingerprint.sum, fingerprint.xor)
-            }
             CompletionReasonsRepr::Factored {
                 base,
                 excluded,
@@ -1244,7 +1293,6 @@ impl CompletionReasons {
     #[doc(hidden)]
     pub fn charge_retained(&self, heap: &mut crate::cache_budget::RetainedHeap) {
         match &self.0 {
-            CompletionReasonsRepr::Raw(reasons) => heap.slice(reasons),
             CompletionReasonsRepr::Factored {
                 base,
                 excluded,
@@ -1262,6 +1310,12 @@ impl CompletionReasons {
 mod tests {
     use super::*;
 
+    #[test]
+    #[should_panic(expected = "incomplete resolution requires a reason")]
+    fn empty_reason_set_is_rejected() {
+        let _ = CompletionReasons::from(Vec::new());
+    }
+
     fn reason(name: &str) -> Reason {
         Reason::UnsupportedSemantic(super::super::SemanticId::for_test(name.as_bytes()))
     }
@@ -1274,8 +1328,8 @@ mod tests {
         let first = CompletionReasons::from(vec![a, b]);
         let second = CompletionReasons::from(vec![a]);
         let mut never_cancelled = || false;
-        let first = first.to_shared_with_poll(&mut never_cancelled).unwrap();
-        let second = second.to_shared_with_poll(&mut never_cancelled).unwrap();
+        let first = first.clone_with_poll(&mut never_cancelled).unwrap();
+        let second = second.clone_with_poll(&mut never_cancelled).unwrap();
         let second = second.union(&CompletionReasons::from(vec![b]));
         assert_eq!(first, second);
         let mut canonical = vec![a, b];
@@ -1308,7 +1362,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let base = CompletionReasons::from(base_values);
             let mut never_cancelled = || false;
-            let base = base.to_shared_with_poll(&mut never_cancelled).unwrap();
+            let base = base.clone_with_poll(&mut never_cancelled).unwrap();
             for additions_mask in 0_u8..8 {
                 let additions = reasons
                     .iter()
@@ -1317,7 +1371,11 @@ mod tests {
                         (additions_mask & (1 << index) != 0).then_some(reason)
                     })
                     .collect::<Vec<_>>();
-                let factored = base.union(&CompletionReasons::from(additions));
+                let factored = if additions.is_empty() {
+                    base.clone()
+                } else {
+                    base.union(&CompletionReasons::from(additions))
+                };
                 for removed_mask in 0_u8..8 {
                     let mut expected = reasons
                         .iter()
@@ -1343,6 +1401,319 @@ mod tests {
         }
     }
 
+    #[test]
+    fn union_cancellation_membership_tracks_sparse_views_and_direct_reasons() {
+        let cancelled = Reason::Cancelled;
+        let other = reason("cancellation-cache-other");
+        let base = CompletionReasons::from(vec![cancelled, other]);
+        let without = base.without_reasons([cancelled]).unwrap();
+        let mut union =
+            CompletionReasonUnion::from_shared_with_poll(&without, &mut || false).unwrap();
+        assert!(!union.contains_with_poll(&cancelled, &mut || false).unwrap());
+        union.include_with_poll(&base, &mut || false).unwrap();
+        assert!(union.contains_with_poll(&cancelled, &mut || false).unwrap());
+        let clone = union.clone_with_poll(&mut || false).unwrap();
+        assert!(clone.contains_with_poll(&cancelled, &mut || false).unwrap());
+        let mut direct =
+            CompletionReasonUnion::from_shared_with_poll(&without, &mut || false).unwrap();
+        direct
+            .include_reason_with_poll(cancelled, &mut || false)
+            .unwrap();
+        assert!(
+            direct
+                .contains_with_poll(&cancelled, &mut || false)
+                .unwrap()
+        );
+        assert!(
+            direct
+                .finish_with_poll(&mut || false)
+                .unwrap()
+                .contains(&cancelled)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#8380: duplicate local bases grew one layer per request")]
+    fn duplicate_local_bases_are_accumulated_by_value() {
+        let values = [reason("local-a"), reason("local-b"), reason("local-c")];
+        let first = CompletionReasons::from(vec![values[0]]);
+        let mut polls = 0;
+        let mut poll = || {
+            polls += 1;
+            false
+        };
+        let mut union = CompletionReasonUnion::from_shared_with_poll(&first, &mut poll).unwrap();
+        for index in 0..2000 {
+            let local = CompletionReasons::from(vec![values[index % values.len()]]);
+            union.include_with_poll(&local, &mut poll).unwrap();
+        }
+        assert_eq!(union.layers.len(), 1);
+        let result = union.finish_with_poll(&mut poll).unwrap();
+        assert_eq!(
+            result.iter().copied().collect::<BTreeSet<_>>(),
+            values.into_iter().collect()
+        );
+        assert!(polls < 2000 * 10, "{polls} polls");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#8380: repeated equal inventories pinned one base per request"
+    )]
+    fn duplicate_large_bases_fold_amortized() {
+        const N: usize = 200;
+        const M: usize = 100;
+        let values: Vec<_> = (0..M).map(|i| reason(&format!("fold-{i}"))).collect();
+        let first = CompletionReasons::from(values.clone());
+        let mut polls = 0;
+        let mut poll = || {
+            polls += 1;
+            false
+        };
+        let mut union = CompletionReasonUnion::from_shared_with_poll(&first, &mut poll).unwrap();
+        for _ in 0..N {
+            let incoming = CompletionReasons::from(values.clone());
+            union.include_with_poll(&incoming, &mut poll).unwrap();
+            assert!(union.layers.len() <= 3);
+        }
+        let result = union.finish_with_poll(&mut poll).unwrap();
+        assert_eq!(
+            result.iter().copied().collect::<BTreeSet<_>>(),
+            values.into_iter().collect()
+        );
+        assert!(polls < 10 * N * M, "{polls} polls");
+    }
+
+    #[test]
+    fn folding_layers_preserves_exclusions_and_cancellation() {
+        let values: Vec<_> = (0..150)
+            .map(|i| reason(&format!("fold-mixed-{i}")))
+            .collect();
+        let mut operands = Vec::new();
+        for offset in [0, 10, 20, 30] {
+            let mut base = values[offset..offset + 100].to_vec();
+            base.push(Reason::Cancelled);
+            let full = CompletionReasons::from(base);
+            operands.push(
+                full.without_reasons([values[offset], Reason::Cancelled])
+                    .unwrap(),
+            );
+        }
+        let mut union =
+            CompletionReasonUnion::from_shared_with_poll(&operands[0], &mut || false).unwrap();
+        for operand in &operands[1..] {
+            union.include_with_poll(operand, &mut || false).unwrap();
+        }
+        assert!(
+            !union
+                .contains_with_poll(&Reason::Cancelled, &mut || false)
+                .unwrap()
+        );
+        let mut clone = union.clone_with_poll(&mut || false).unwrap();
+        clone
+            .include_reason_with_poll(Reason::Cancelled, &mut || false)
+            .unwrap();
+        assert!(
+            clone
+                .contains_with_poll(&Reason::Cancelled, &mut || false)
+                .unwrap()
+        );
+        let expected: BTreeSet<_> = operands
+            .iter()
+            .flat_map(|value| value.iter().copied())
+            .collect();
+        let result = union.finish_with_poll(&mut || false).unwrap();
+        assert_eq!(result.iter().copied().collect::<BTreeSet<_>>(), expected);
+        assert!(
+            clone
+                .finish_with_poll(&mut || false)
+                .unwrap()
+                .contains(&Reason::Cancelled)
+        );
+    }
+
+    #[test]
+    fn distinct_singleton_union_has_linear_poll_cost() {
+        const N: usize = 1024;
+        let values: Vec<_> = (0..N)
+            .map(|i| CompletionReasons::from(vec![reason(&format!("singleton-{i}"))]))
+            .collect();
+        let mut polls = 0;
+        let mut poll = || {
+            polls += 1;
+            false
+        };
+        let mut union =
+            CompletionReasonUnion::from_shared_with_poll(&values[0], &mut poll).unwrap();
+        for value in &values[1..] {
+            union.include_with_poll(value, &mut poll).unwrap();
+        }
+        let result = union.finish_with_poll(&mut poll).unwrap();
+        assert_eq!(result.len(), N);
+        assert!(polls <= 10 * N, "{polls} polls for {N} atoms");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#8380: dense exclusions made repeated filters scan the original inventory"
+    )]
+    fn dense_filters_compact_but_sparse_views_share() {
+        const M: usize = 4096;
+        let values: Vec<_> = (0..M).map(|i| reason(&format!("dense-{i}"))).collect();
+        let base = CompletionReasons::from(values.clone());
+        let sparse = base.without_reasons([values[0]]).unwrap();
+        let CompletionReasonsRepr::Factored { base: original, .. } = &base.0;
+        let CompletionReasonsRepr::Factored {
+            base: sparse_base, ..
+        } = &sparse.0;
+        assert!(Arc::ptr_eq(original, sparse_base));
+        let mut polls = 0;
+        let mut poll = || {
+            polls += 1;
+            false
+        };
+        let mut current = base
+            .without_reasons_with_poll(values[64..].iter().copied(), &mut poll)
+            .unwrap()
+            .unwrap();
+        for &value in &values[1..61] {
+            current = current
+                .without_reasons_with_poll([value], &mut poll)
+                .unwrap()
+                .unwrap();
+        }
+        let expected = CompletionReasons::from(vec![values[0], values[61], values[62], values[63]]);
+        assert!(current.equals_with_poll(&expected, &mut poll).unwrap());
+        let joined = current.union_with_poll(&expected, &mut poll).unwrap();
+        let mut builder = CompletionReasonUnion::from_shared_with_poll(&joined, &mut poll).unwrap();
+        builder.include_with_poll(&expected, &mut poll).unwrap();
+        assert_eq!(builder.finish_with_poll(&mut poll).unwrap(), expected);
+        assert!(polls < 12 * M, "{polls} polls for {M} reasons");
+    }
+
+    #[test]
+    fn repeated_large_exclusions_have_linear_poll_cost() {
+        const M: usize = 4096;
+        let values: Vec<_> = (0..M).map(|i| reason(&format!("inventory-{i}"))).collect();
+        let base = CompletionReasons::from(values.clone());
+        let first = base
+            .without_reasons(values[M / 2..].iter().copied())
+            .unwrap();
+        let mut polls = 0;
+        let result = first
+            .without_reasons_with_poll(values[1..M / 2].iter().copied(), &mut || {
+                polls += 1;
+                false
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(result.contains(&values[0]));
+        assert!(polls <= 3 * M, "{polls} polls for {M} reasons");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#8380: alternating shared bases repeatedly scanned the old base"
+    )]
+    fn alternating_bases_have_linear_poll_cost() {
+        const N: usize = 2000;
+        const K: usize = 200;
+        let values: Vec<_> = (0..N).map(|i| reason(&format!("layer-{i}"))).collect();
+        let a = CompletionReasons::from(values.clone());
+        let mut larger = values.clone();
+        larger.push(reason("layer-extra"));
+        let b = CompletionReasons::from(larger.clone());
+        let _shared_b = b.clone();
+        let views: Vec<_> = values[..K]
+            .iter()
+            .map(|&r| a.without_reasons([r]).unwrap())
+            .collect();
+        let mut polls = 0;
+        let mut poll = || {
+            polls += 1;
+            false
+        };
+        let mut union = CompletionReasonUnion::from_shared_with_poll(&views[0], &mut poll).unwrap();
+        union.include_with_poll(&b, &mut poll).unwrap();
+        for view in &views {
+            union.include_with_poll(view, &mut poll).unwrap();
+        }
+        let result = union.finish_with_poll(&mut poll).unwrap();
+        assert_eq!(
+            result.iter().copied().collect::<BTreeSet<_>>(),
+            larger.into_iter().collect()
+        );
+        assert!(polls < 4 * N + 50 * K, "{polls} polls");
+    }
+
+    #[test]
+    fn different_base_union_retains_inventory_with_sparse_poll_cost() {
+        const M: usize = 1024;
+        const K: usize = 128;
+        let inventory = CompletionReasons::from(
+            (0..M)
+                .map(|i| reason(&format!("inventory-{i}")))
+                .collect::<Vec<_>>(),
+        );
+        let CompletionReasonsRepr::Factored { base, .. } = &inventory.0;
+        for reverse in [false, true] {
+            let mut polls = 0;
+            for i in 0..K {
+                let single = CompletionReasons::from(vec![reason(&format!("fresh-{i}"))]);
+                let (left, right) = if reverse {
+                    (&single, &inventory)
+                } else {
+                    (&inventory, &single)
+                };
+                let result = left
+                    .union_with_poll(right, &mut || {
+                        polls += 1;
+                        false
+                    })
+                    .unwrap();
+                let CompletionReasonsRepr::Factored {
+                    base: result_base, ..
+                } = &result.0;
+                assert!(Arc::ptr_eq(base, result_base));
+                assert_eq!(result.len(), M + 1);
+            }
+            assert!(
+                polls <= M + 20 * K,
+                "{polls} polls for {K} unions with {M} reasons"
+            );
+        }
+    }
+
+    #[test]
+    fn local_reason_then_shared_views_has_sparse_poll_cost() {
+        const M: usize = 1024;
+        const K: usize = 128;
+        let inventory: Vec<_> = (0..M).map(|i| reason(&format!("inventory-{i}"))).collect();
+        let base = CompletionReasons::from(inventory.clone());
+        let views: Vec<_> = (0..K)
+            .map(|i| base.without_reasons([inventory[i]]).unwrap())
+            .collect();
+        let local = reason("local-only");
+        let initial = CompletionReasons::from(vec![local]);
+        let mut polls = 0;
+        let mut poll = || {
+            polls += 1;
+            false
+        };
+        let mut union = CompletionReasonUnion::from_shared_with_poll(&initial, &mut poll).unwrap();
+        for view in &views {
+            union.include_with_poll(view, &mut poll).unwrap();
+        }
+        let result = union.finish_with_poll(&mut poll).unwrap();
+        assert_eq!(result.len(), M + 1);
+        assert!(result.contains(&local));
+        assert!(
+            polls <= M + 10 * K,
+            "{polls} polls for {K} views of {M} reasons"
+        );
+    }
+
     #[cfg(test)]
     #[test]
     fn mutable_union_exhaustive_small_set_laws() {
@@ -1352,7 +1723,7 @@ mod tests {
             reason("exhaustive-c"),
         ];
         let shared = CompletionReasons::from(reasons.to_vec())
-            .to_shared_with_poll(&mut || false)
+            .clone_with_poll(&mut || false)
             .unwrap();
         for left_removed in 0_u8..8 {
             let left =
@@ -1395,7 +1766,7 @@ mod tests {
                 .filter_map(|(index, &value)| (left_mask & (1 << index) != 0).then_some(value))
                 .collect::<Vec<_>>();
             let left = CompletionReasons::from(left_values)
-                .to_shared_with_poll(&mut || false)
+                .clone_with_poll(&mut || false)
                 .unwrap();
             for right_mask in 1_u8..8 {
                 let right_values = reasons
@@ -1404,7 +1775,7 @@ mod tests {
                     .filter_map(|(index, &value)| (right_mask & (1 << index) != 0).then_some(value))
                     .collect::<Vec<_>>();
                 let right = CompletionReasons::from(right_values)
-                    .to_shared_with_poll(&mut || false)
+                    .clone_with_poll(&mut || false)
                     .unwrap();
                 let mut union =
                     CompletionReasonUnion::from_shared_with_poll(&left, &mut || false).unwrap();
@@ -1437,7 +1808,7 @@ mod tests {
         let b = reason("transaction-b");
         let c = reason("transaction-c");
         let shared = CompletionReasons::from(vec![a, b])
-            .to_shared_with_poll(&mut || false)
+            .clone_with_poll(&mut || false)
             .unwrap();
         let mut builder =
             CompletionReasonUnion::from_shared_with_poll(&shared, &mut || false).unwrap();
@@ -1445,13 +1816,16 @@ mod tests {
         assert!(!builder.contains_with_poll(&c, &mut || false).unwrap());
         assert!(builder.contains_with_poll(&a, &mut || true).is_none());
 
-        let incoming = CompletionReasons::from(vec![c, c, a]);
+        let incoming = shared
+            .without_reasons([b])
+            .unwrap()
+            .union(&CompletionReasons::from(vec![c]));
         let mut polls = 0;
         assert!(
             builder
                 .include_with_poll(&incoming, &mut || {
                     polls += 1;
-                    polls >= 3
+                    polls >= 2
                 })
                 .is_none()
         );
@@ -1482,7 +1856,7 @@ mod tests {
             reason("extra"),
         ];
         let shared = CompletionReasons::from(universe[..3].to_vec())
-            .to_shared_with_poll(&mut || false)
+            .clone_with_poll(&mut || false)
             .unwrap();
         let mut values = Vec::new();
         for excluded in 0_u8..8 {
@@ -1514,7 +1888,7 @@ mod tests {
                 let combined = left.union(right);
                 let expected =
                     CompletionReasons::from(left_set.union(right_set).copied().collect::<Vec<_>>());
-                let alternate_base = expected.to_shared_with_poll(&mut || false).unwrap();
+                let alternate_base = expected.clone_with_poll(&mut || false).unwrap();
                 for equivalent in [&expected, &alternate_base] {
                     assert_eq!(&combined, equivalent);
                     assert_eq!(combined.cmp(equivalent), Ordering::Equal);
@@ -1531,7 +1905,7 @@ mod tests {
     #[test]
     fn empty_shared_deltas_still_observe_cancellation() {
         let shared = CompletionReasons::from(vec![reason("base")])
-            .to_shared_with_poll(&mut || false)
+            .clone_with_poll(&mut || false)
             .unwrap();
         assert!(shared.clone_with_poll(&mut || true).is_none());
         assert!(shared.union_with_poll(&shared, &mut || true).is_none());

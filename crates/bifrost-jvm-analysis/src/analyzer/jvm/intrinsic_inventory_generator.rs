@@ -10,21 +10,21 @@ use crate::analyzer::jvm::scala_artifact::ScalaSourceJarPackProducer;
 
 use brokk_bifrost_core::analyzer::model::Language;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProducerLimits;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::AuthoredPayload;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::Completeness;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactKind;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactKind;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::MemberKind;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::Visibility;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_artifact_while;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact_while;
 
 use brokk_bifrost_core::analyzer::model::CodeUnit;
 
@@ -37,7 +37,7 @@ use brokk_bifrost_jvm::kotlin::{
     imports::KOTLIN_DEFAULT_IMPORT_PACKAGES, mapped_types::KOTLIN_JAVA_MAPPINGS,
 };
 use brokk_bifrost_jvm::scala::scala_normalize_full_name;
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_source_set;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_source_set;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -111,6 +111,7 @@ fn generate_intrinsic_provider_inventories() {
             &limits,
             None,
             &mut diagnostics,
+            &mut false,
         )
         .unwrap();
         let (diagnostics, suppressed) = diagnostics.finish();

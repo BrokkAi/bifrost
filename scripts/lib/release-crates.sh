@@ -23,8 +23,12 @@ RELEASE_CRATES=(
   brokk-bifrost-python
   brokk-bifrost-ruby
   brokk-bifrost-rust
-  brokk-bifrost-semantic
+  brokk-bifrost-semantic-api
   brokk-bifrost-store-api
+  brokk-bifrost-semantic
+  brokk-bifrost-semantic-model
+  brokk-bifrost-resolution-api
+  brokk-bifrost-resolution
   brokk-bifrost-store
   brokk-bifrost-analysis
   brokk-bifrost-go-analysis
@@ -36,11 +40,16 @@ RELEASE_CRATES=(
   brokk-bifrost-python-analysis
   brokk-bifrost-ruby-analysis
   brokk-bifrost-js-ts-analysis
+  brokk-bifrost-language-registry
   brokk-bifrost-tools
+  brokk-bifrost-flow-api
+  brokk-bifrost-flow-lib
+  brokk-bifrost-rql-api
   brokk-bifrost-flow
   brokk-bifrost-rql
-  brokk-bifrost-semantic-packs
+  brokk-bifrost-policy-api
   brokk-bifrost-policy
+  brokk-bifrost-semantic-packs
   brokk-bifrost-runtime
   brokk-bifrost-mcp
   brokk-bifrost

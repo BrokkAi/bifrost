@@ -253,6 +253,7 @@ pub fn scan_scoped_file(
             browser_globals: file_prep.browser_globals,
             lexical_bindings: file_prep.lexical_bindings,
             type_shadow_scopes: vec![HashSet::default()],
+            private_names: None,
             input,
             edges: PerFileEdges::default(),
         };
@@ -268,6 +269,206 @@ struct ScopedImportBindings {
     namespace: HashMap<String, ProjectFile>,
 }
 
+#[derive(Default)]
+struct PrivateBinding {
+    members: Vec<PrivateMember>,
+}
+
+struct PrivateMember {
+    role: u8,
+    is_static: bool,
+    keys: Vec<UsageNodeKey>,
+    is_signature: bool,
+    is_implementation: bool,
+    no_runtime_brand: bool,
+    order: usize,
+}
+
+#[derive(Default)]
+struct PrivateClass {
+    names: HashMap<String, PrivateBinding>,
+    undecodable: Vec<UsageNodeKey>,
+    has_undecodable: bool,
+    all: Vec<UsageNodeKey>,
+}
+
+#[derive(Default)]
+struct PrivateFile {
+    names: HashMap<String, Vec<UsageNodeKey>>,
+    undecodable: Vec<UsageNodeKey>,
+    all: Vec<UsageNodeKey>,
+}
+
+struct PrivateNames {
+    file: Option<PrivateFile>,
+    member_keys: HashMap<usize, Vec<UsageNodeKey>>,
+    classes: HashMap<usize, PrivateClass>,
+}
+
+fn private_member_for_range(root: Node<'_>, start: usize, end: usize) -> Option<Node<'_>> {
+    let node = root.descendant_for_byte_range(start, end)?;
+    let node = if node.kind() == "private_property_identifier" {
+        node.parent()?
+    } else {
+        node
+    };
+    if node.parent()?.kind() != "class_body" {
+        return None;
+    }
+    let name = node
+        .child_by_field_name("name")
+        .or_else(|| node.child_by_field_name("property"))?;
+    if name.kind() != "private_property_identifier" {
+        return None;
+    }
+    let span = (start, end);
+    (span == (node.start_byte(), node.end_byte()) || span == (name.start_byte(), name.end_byte()))
+        .then_some(node)
+}
+
+fn private_name<'a>(node: Node<'_>, source: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+    let spelling = slice(node, source).strip_prefix('#')?;
+    crate::syntax::decoded_identifier(spelling)
+}
+
+impl PrivateNames {
+    fn new(input: &FileEdgeScanInput<'_, UsageNodeKey>) -> Self {
+        let mut member_keys: HashMap<usize, Vec<UsageNodeKey>> = HashMap::default();
+        for (start, end, key) in &input.declarations.enclosers {
+            let Some(unit) = input
+                .declarations
+                .enclosing_units
+                .get(&(*start, *end, key.clone()))
+            else {
+                continue;
+            };
+            if !(unit.is_field() || unit.is_function()) {
+                continue;
+            }
+            let Some(node) = private_member_for_range(input.root(), *start, *end) else {
+                continue;
+            };
+            member_keys.entry(node.id()).or_default().push(key.clone());
+        }
+        Self {
+            file: None,
+            member_keys,
+            classes: HashMap::default(),
+        }
+    }
+
+    fn file(&mut self, node: Node<'_>, source: &str) -> &PrivateFile {
+        if self.file.is_none() {
+            let mut root = node;
+            while let Some(parent) = root.parent() {
+                root = parent;
+            }
+            let mut file = PrivateFile::default();
+            let mut stack = vec![root];
+            while let Some(current) = stack.pop() {
+                if current.kind() == "class_body" {
+                    let class = self.class(current, source);
+                    file.all.extend(class.all.iter().cloned());
+                    file.undecodable.extend(class.undecodable.iter().cloned());
+                    for (name, binding) in &class.names {
+                        file.names.entry(name.clone()).or_default().extend(
+                            binding
+                                .members
+                                .iter()
+                                .flat_map(|member| member.keys.iter().cloned()),
+                        );
+                    }
+                }
+                let mut cursor = current.walk();
+                stack.extend(current.named_children(&mut cursor));
+            }
+            self.file = Some(file);
+        }
+        self.file.as_ref().expect("file index initialized")
+    }
+
+    fn class(&mut self, body: Node<'_>, source: &str) -> &PrivateClass {
+        self.classes.entry(body.id()).or_insert_with(|| {
+            let mut class = PrivateClass::default();
+            let mut ancestor = body.parent();
+            let mut ambient = false;
+            while let Some(node) = ancestor {
+                if node.kind() == "ambient_declaration" {
+                    ambient = true;
+                    break;
+                }
+                ancestor = node.parent();
+            }
+            let mut cursor = body.walk();
+            for (order, member) in body
+                .named_children(&mut cursor)
+                .filter(|node| !node.is_extra())
+                .enumerate()
+            {
+                let Some(name) = member
+                    .child_by_field_name("name")
+                    .or_else(|| member.child_by_field_name("property"))
+                else {
+                    continue;
+                };
+                if name.kind() != "private_property_identifier" {
+                    continue;
+                }
+                let keys = self
+                    .member_keys
+                    .get(&member.id())
+                    .cloned()
+                    .unwrap_or_default();
+                class.all.extend(keys.iter().cloned());
+                let Some(name) = private_name(name, source) else {
+                    class.has_undecodable = true;
+                    class.undecodable.extend(keys);
+                    continue;
+                };
+                let mut children = member.walk();
+                let kinds: Vec<_> = member.children(&mut children).map(|n| n.kind()).collect();
+                // The JavaScript grammar emits one `static get` token when a line
+                // break separates `get` from the name; it is both static and a getter.
+                let role = if kinds
+                    .iter()
+                    .any(|kind| matches!(*kind, "get" | "static get"))
+                {
+                    1
+                } else if kinds.contains(&"set") {
+                    2
+                } else {
+                    0
+                };
+                let is_static = crate::typescript::is_static_ts_member(member);
+                class
+                    .names
+                    .entry(name.into_owned())
+                    .or_default()
+                    .members
+                    .push(PrivateMember {
+                        role,
+                        is_static,
+                        keys,
+                        is_signature: crate::typescript::is_class_method_signature(member),
+                        is_implementation: member.kind() == "method_definition" && role == 0,
+                        no_runtime_brand: ambient
+                            || kinds.contains(&"declare")
+                            || kinds.contains(&"abstract")
+                            || !(crate::typescript::is_class_method_signature(member)
+                                || matches!(
+                                    member.kind(),
+                                    "public_field_definition" | "field_definition"
+                                )
+                                || (member.kind() == "method_definition"
+                                    && member.child_by_field_name("body").is_some())),
+                        order,
+                    });
+            }
+            class
+        })
+    }
+}
+
 struct ScopedTsScan<'a> {
     host: &'a dyn JsTsSource,
     file: &'a ProjectFile,
@@ -281,6 +482,7 @@ struct ScopedTsScan<'a> {
     browser_globals: HashMap<String, UsageNodeKey>,
     lexical_bindings: Option<JsTsLexicalBindingIndex>,
     type_shadow_scopes: Vec<HashSet<String>>,
+    private_names: Option<PrivateNames>,
     input: &'a FileEdgeScanInput<'a, UsageNodeKey>,
     edges: PerFileEdges<UsageNodeKey>,
 }
@@ -434,7 +636,10 @@ fn missing_relative_module(
     let candidate = ProjectFile::new(file.root(), file.parent().join(specifier));
     // Source changes start a new generation; non-source assets may retain a stale
     // reason until the next generation. Creation fails closed; deletion had no code edge.
-    let absent = !host.project().has_overlay(&candidate) && !candidate.exists();
+    let absent = matches!(
+        host.project().lookup_literal(candidate.rel_path()).1,
+        brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Absent
+    );
     (outside || absent)
         .then_some(())
         .filter(|_| {
@@ -442,6 +647,7 @@ fn missing_relative_module(
                 .into_iter()
                 .all(|language| {
                     crate::imports::resolve_js_ts_module_specifier(
+                        host.project(),
                         file,
                         specifier,
                         language,
@@ -1070,6 +1276,7 @@ fn scan_scoped_node_enter(
         "property_identifier" | "pair" => handle_scoped_contextual_object_key(node, ctx),
         "object" => handle_scoped_contextual_object_literal(node, ctx),
         "member_expression" => handle_scoped_member(node, ctx, locals),
+        "binary_expression" => handle_scoped_private_brand(node, ctx),
         "jsx_opening_element" | "jsx_self_closing_element" => {
             record_scoped_jsx_attributes(node, ctx)
         }
@@ -1408,23 +1615,141 @@ fn handle_member(node: Node<'_>, ctx: &mut TsScan<'_>, locals: &LocalInferenceEn
 }
 
 fn handle_contextual_object_key(node: Node<'_>, ctx: &mut TsScan<'_>) {
-    for target in contextual_object_literal_key_targets(&ctx.receiver_provider, node) {
-        ctx.record(
-            target.fq_name(),
-            crate::syntax::object_literal_property_key_node(node).unwrap_or(node),
-        );
+    let result = contextual_object_literal_key_targets(&ctx.receiver_provider, node);
+    let key = crate::syntax::object_literal_property_key_node(node).unwrap_or(node);
+    if result.incomplete {
+        ctx.edges
+            .record_unproven_name_at_node(ctx.input, slice(key, ctx.source), key);
+        for target in result.targets {
+            ctx.edges.record_unproven(
+                ctx.input,
+                target.fq_name(),
+                key.start_byte(),
+                key.end_byte(),
+            );
+        }
+    } else {
+        for target in result.targets {
+            ctx.record(target.fq_name(), key);
+        }
     }
 }
 
 fn contextual_object_literal_key_targets<'tree>(
     provider: &JsTsReceiverFactProvider<'tree, '_>,
     node: Node<'tree>,
-) -> Vec<CodeUnit> {
+) -> super::receiver_analysis::ReceiverMemberTargets {
     provider.resolve_contextual_object_literal_key_targets(node, ReceiverAnalysisBudget::default())
 }
 
 fn handle_contextual_object_literal(node: Node<'_>, ctx: &mut TsScan<'_>) {
     for_each_named_child(node, |child| handle_contextual_object_key(child, ctx));
+}
+
+fn handle_scoped_private_brand(node: Node<'_>, ctx: &mut ScopedTsScan<'_>) {
+    let (Some(left), Some(operator)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("operator"),
+    ) else {
+        return;
+    };
+    if left.kind() != "private_property_identifier" || operator.kind() != "in" {
+        return;
+    }
+    let private_names = ctx
+        .private_names
+        .get_or_insert_with(|| PrivateNames::new(ctx.input));
+    for (key, unproven) in private_brand_targets(private_names, left, ctx.source) {
+        if !unproven
+            && ctx
+                .input
+                .enclosing(left.start_byte(), left.end_byte())
+                .is_some()
+        {
+            ctx.edges.record_reference(ctx.input, key, left);
+        } else {
+            ctx.edges
+                .record_unproven(ctx.input, key, left.start_byte(), left.end_byte());
+        }
+    }
+}
+
+fn private_brand_targets(
+    private_names: &mut PrivateNames,
+    left: Node<'_>,
+    source: &str,
+) -> Vec<(UsageNodeKey, bool)> {
+    let name = private_name(left, source);
+    let mut result = Vec::new();
+    let mut uncertain = name.is_none();
+    let mut ancestor = left.parent();
+    while let Some(node) = ancestor {
+        ancestor = node.parent();
+        if node.kind() == "decorator" {
+            // Decorator attachment shapes vary. Conservatively consider the
+            // whole file unless a nested class already resolved the name.
+            let file = private_names.file(node, source);
+            if let Some(name) = name.as_deref() {
+                result.extend(file.undecodable.iter().cloned().map(|key| (key, true)));
+                if let Some(keys) = file.names.get(name) {
+                    result.extend(keys.iter().cloned().map(|key| (key, true)));
+                }
+            } else {
+                result.extend(file.all.iter().cloned().map(|key| (key, true)));
+            }
+            break;
+        }
+        if node.kind() != "class_body" {
+            continue;
+        }
+        let class = private_names.class(node, source);
+        if name.is_none() {
+            result.extend(class.all.iter().cloned().map(|key| (key, true)));
+            continue;
+        }
+        if class.has_undecodable {
+            uncertain = true;
+            result.extend(class.undecodable.iter().cloned().map(|key| (key, true)));
+        }
+        if let Some(binding) = class.names.get(name.as_deref().expect("name checked")) {
+            let signatures = binding
+                .members
+                .iter()
+                .filter(|member| member.is_signature)
+                .count();
+            let valid = if binding.members.iter().any(|member| member.no_runtime_brand) {
+                false
+            } else if signatures > 0 {
+                let last = binding.members.last().expect("signature present");
+                last.is_implementation
+                    && signatures + 1 == binding.members.len()
+                    && binding
+                        .members
+                        .iter()
+                        .all(|member| member.role == 0 && member.is_static == last.is_static)
+                    && binding
+                        .members
+                        .windows(2)
+                        .all(|pair| pair[0].order + 1 == pair[1].order)
+            } else {
+                binding.members.len() == 1
+                    || (binding.members.len() == 2
+                        && binding.members[0].role != 0
+                        && binding.members[1].role != 0
+                        && binding.members[0].role != binding.members[1].role
+                        && binding.members[0].is_static == binding.members[1].is_static)
+            };
+            result.extend(
+                binding
+                    .members
+                    .iter()
+                    .flat_map(|member| member.keys.iter().cloned())
+                    .map(|key| (key, !valid || uncertain)),
+            );
+            break;
+        }
+    }
+    result
 }
 
 fn handle_scoped_member(
@@ -1491,12 +1816,23 @@ fn handle_scoped_member(
 }
 
 fn handle_scoped_contextual_object_key(node: Node<'_>, ctx: &mut ScopedTsScan<'_>) {
-    for target in contextual_object_literal_key_targets(&ctx.receiver_provider, node) {
-        let key = crate::syntax::object_literal_property_key_node(node).unwrap_or(node);
-        ctx.record(
-            UsageNodeKey::new(target.source().clone(), target.fq_name()),
-            key,
-        );
+    let result = contextual_object_literal_key_targets(&ctx.receiver_provider, node);
+    let key = crate::syntax::object_literal_property_key_node(node).unwrap_or(node);
+    if result.incomplete {
+        ctx.edges
+            .record_unproven_name_at_node(ctx.input, slice(key, ctx.source), key);
+        for target in result.targets {
+            ctx.edges.record_unproven(
+                ctx.input,
+                UsageNodeKey::from_unit(&target),
+                key.start_byte(),
+                key.end_byte(),
+            );
+        }
+    } else {
+        for target in result.targets {
+            ctx.record(UsageNodeKey::from_unit(&target), key);
+        }
     }
 }
 
@@ -1614,6 +1950,7 @@ fn record_receiver_member_outcome<K: NodeKey>(
             true
         }
         ReceiverAnalysisOutcome::Unsupported { .. }
+        | ReceiverAnalysisOutcome::Stopped { .. }
         | ReceiverAnalysisOutcome::ExceededBudget { .. } => {
             edges.record_unproven_name_at_node(input, property_text, property);
             true
@@ -1655,27 +1992,46 @@ fn scoped_namespace_member_callee(
 fn record_jsx_attributes(node: Node<'_>, ctx: &mut TsScan<'_>) {
     let (provider, edges) = (&ctx.receiver_provider, &mut ctx.edges);
     let input = ctx.input;
-    for_each_jsx_attribute_target(node, provider, |target, name| {
-        edges.record_reference(input, target.fq_name(), name);
+    for_each_jsx_attribute_target(node, provider, |result, name| {
+        if result.incomplete {
+            edges.record_unproven_name_at_node(input, slice(name, input.source), name);
+        }
+        for target in result.targets {
+            if result.incomplete {
+                edges.record_unproven(input, target.fq_name(), name.start_byte(), name.end_byte());
+            } else {
+                edges.record_reference(input, target.fq_name(), name);
+            }
+        }
     });
 }
 
 fn record_scoped_jsx_attributes(node: Node<'_>, ctx: &mut ScopedTsScan<'_>) {
     let (provider, edges) = (&ctx.receiver_provider, &mut ctx.edges);
     let input = ctx.input;
-    for_each_jsx_attribute_target(node, provider, |target, name| {
-        edges.record_reference(
-            input,
-            UsageNodeKey::new(target.source().clone(), target.fq_name()),
-            name,
-        );
+    for_each_jsx_attribute_target(node, provider, |result, name| {
+        if result.incomplete {
+            edges.record_unproven_name_at_node(input, slice(name, input.source), name);
+        }
+        for target in result.targets {
+            if result.incomplete {
+                edges.record_unproven(
+                    input,
+                    UsageNodeKey::from_unit(&target),
+                    name.start_byte(),
+                    name.end_byte(),
+                );
+            } else {
+                edges.record_reference(input, UsageNodeKey::from_unit(&target), name);
+            }
+        }
     });
 }
 
 fn for_each_jsx_attribute_target<'tree>(
     node: Node<'tree>,
     provider: &JsTsReceiverFactProvider<'tree, '_>,
-    mut record: impl FnMut(CodeUnit, Node<'tree>),
+    mut record: impl FnMut(super::receiver_analysis::ReceiverMemberTargets, Node<'tree>),
 ) {
     let mut cursor = node.walk();
     for attribute in node
@@ -1690,9 +2046,7 @@ fn for_each_jsx_attribute_target<'tree>(
         else {
             continue;
         };
-        for target in targets {
-            record(target, name);
-        }
+        record(targets, name);
     }
 }
 
@@ -1774,6 +2128,332 @@ function use({ [COMPUTED]: [{ deep = DEFAULT } = FALLBACK], bound }, plain = DEF
         for read in ["COMPUTED", "DEFAULT", "FALLBACK"] {
             assert!(!locals.is_shadowed(read), "{read} must remain a read");
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19600: nested declarations were attributed to an enclosing private member"
+    )]
+    fn private_member_range_excludes_nested_declarations() {
+        let source = "class C { #m() { function unused() {} } #x; }";
+        for language in [
+            tree_sitter_javascript::LANGUAGE.into(),
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        ] {
+            let mut parser = Parser::new();
+            parser.set_language(&language).unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            let class = root.named_child(0).unwrap();
+            let body = class.child_by_field_name("body").unwrap();
+            let method = body.named_child(0).unwrap();
+            let name = method.child_by_field_name("name").unwrap();
+            let nested = method
+                .child_by_field_name("body")
+                .unwrap()
+                .named_child(0)
+                .unwrap();
+            let field = body.named_child(1).unwrap();
+            let field_name = field
+                .child_by_field_name("property")
+                .or_else(|| field.child_by_field_name("name"))
+                .unwrap();
+            for node in [method, name, field_name] {
+                assert!(
+                    private_member_for_range(root, node.start_byte(), node.end_byte()).is_some()
+                );
+            }
+            assert!(
+                private_member_for_range(root, nested.start_byte(), nested.end_byte()).is_none()
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19600: decorator ancestor incorrectly overrode a nearer private class environment"
+    )]
+    fn decorator_resolution_preserves_nearest_private_environment() {
+        for (language, typescript) in [
+            (tree_sitter_javascript::LANGUAGE.into(), false),
+            (tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), true),
+        ] {
+            for (source, expected_owner, unproven) in [
+                (
+                    "@dec(class C { #x; has(o) { return #x in o; } }) class Host { #x; } export class D { #x; }",
+                    "C",
+                    false,
+                ),
+                (
+                    "@dec(#x in {}, #x in {}) export class C { #x; } export class D { #x; }",
+                    "C,D",
+                    true,
+                ),
+                (
+                    "@dec(#x in {}) abstract class C { #x; } export class D { #x; }",
+                    "C,D",
+                    true,
+                ),
+            ] {
+                if source.contains("abstract class") && !typescript {
+                    continue;
+                }
+                let mut parser = Parser::new();
+                parser.set_language(&language).unwrap();
+                let tree = parser.parse(source, None).unwrap();
+                let file = ProjectFile::new(std::env::current_dir().unwrap(), "brand.js");
+                let mut names = PrivateNames {
+                    file: None,
+                    member_keys: HashMap::default(),
+                    classes: HashMap::default(),
+                };
+                let mut stack = vec![tree.root_node()];
+                let mut checks = Vec::new();
+                while let Some(node) = stack.pop() {
+                    if node.kind() == "binary_expression"
+                        && node
+                            .child_by_field_name("left")
+                            .is_some_and(|left| left.kind() == "private_property_identifier")
+                    {
+                        checks.push(node.child_by_field_name("left").unwrap());
+                    }
+                    if node.kind() == "class_body" {
+                        let owner = node
+                            .parent()
+                            .and_then(|parent| parent.child_by_field_name("name"))
+                            .unwrap();
+                        let owner = slice(owner, source);
+                        let mut cursor = node.walk();
+                        for member in node.named_children(&mut cursor) {
+                            let Some(name) = member
+                                .child_by_field_name("name")
+                                .or_else(|| member.child_by_field_name("property"))
+                            else {
+                                continue;
+                            };
+                            if name.kind() == "private_property_identifier" {
+                                names
+                                    .member_keys
+                                    .entry(member.id())
+                                    .or_default()
+                                    .push(UsageNodeKey::new(file.clone(), format!("{owner}.#x")));
+                            }
+                        }
+                    }
+                    let mut cursor = node.walk();
+                    stack.extend(node.named_children(&mut cursor));
+                }
+                assert!(!checks.is_empty(), "{source}");
+                for check in checks {
+                    let mut targets = private_brand_targets(&mut names, check, source);
+                    targets.sort_by_key(|(key, _)| format!("{key:?}"));
+                    assert_eq!(
+                        targets,
+                        expected_owner
+                            .split(',')
+                            .map(|owner| (
+                                UsageNodeKey::new(file.clone(), format!("{owner}.#x")),
+                                unproven
+                            ))
+                            .collect::<Vec<_>>(),
+                        "{source}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_private_overload(source: &str, expected: bool) {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let file = ProjectFile::new(std::env::current_dir().unwrap(), "brand.ts");
+        let mut names = PrivateNames {
+            file: None,
+            member_keys: HashMap::default(),
+            classes: HashMap::default(),
+        };
+        let mut stack = vec![tree.root_node()];
+        let mut checks = Vec::new();
+        let mut index = 0;
+        while let Some(node) = stack.pop() {
+            if node.kind() == "binary_expression"
+                && let Some(left) = node
+                    .child_by_field_name("left")
+                    .filter(|n| n.kind() == "private_property_identifier")
+            {
+                checks.push(left);
+            }
+            if node.kind() == "class_body" {
+                let mut cursor = node.walk();
+                for member in node.named_children(&mut cursor) {
+                    if member
+                        .child_by_field_name("name")
+                        .or_else(|| member.child_by_field_name("property"))
+                        .is_some_and(|n| n.kind() == "private_property_identifier")
+                    {
+                        names
+                            .member_keys
+                            .entry(member.id())
+                            .or_default()
+                            .push(UsageNodeKey::new(file.clone(), format!("key{index}")));
+                        index += 1;
+                    }
+                }
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        assert_eq!(checks.len(), 1, "{source}");
+        let targets = private_brand_targets(&mut names, checks[0], source);
+        assert!(!targets.is_empty(), "{source}");
+        assert!(
+            targets.iter().all(|(_, unproven)| *unproven == expected),
+            "{source}: {targets:?}"
+        );
+        assert_eq!(targets.len(), index, "all declared keys retained: {source}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19692: instance overload signatures obscured the runtime private brand"
+    )]
+    fn private_brand_instance_overload() {
+        check_private_overload(
+            "class C { #m(a: string): void; #m(a: number): void; #m(a: unknown) {} static has(o) { return #m in o; } }",
+            false,
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19692: static overload signatures obscured the runtime private brand"
+    )]
+    fn private_brand_static_overload() {
+        check_private_overload(
+            "class C { static #m(a: string): void; static #m(a: number): void; static #m(a: unknown) {} static has(o) { return #m in o; } }",
+            false,
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19692: a signature after its implementation falsely proved a private brand"
+    )]
+    fn private_brand_overload_signature_after_implementation() {
+        check_private_overload(
+            "class C { #m(a: unknown) {} #m(a: string): void; has(o) { return #m in o; } }",
+            true,
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19692: an intervening member falsely joined private overloads"
+    )]
+    fn private_brand_overload_intervening_member() {
+        check_private_overload(
+            "class C { #m(a: string): void; foo() {} #m(a: unknown) {} has(o) { return #m in o; } }",
+            true,
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19692: abstract private signatures falsely proved a brand"
+    )]
+    fn private_brand_abstract_signature() {
+        check_private_overload(
+            "abstract class C { abstract #m(): void; has(o) { return #m in o; } }",
+            true,
+        );
+    }
+
+    #[test]
+    fn private_brand_overload_controls() {
+        for source in [
+            "abstract class C { abstract #m(): void; #m() {} has(o) { return #m in o; } }",
+            "abstract class C { abstract #m: number; has(o) { return #m in o; } }",
+            "class C { declare #m: number; has(o) { return #m in o; } }",
+            "declare class C { #m: number; has(o) { return #m in o; } }",
+            "class C { static #m(a: string): void; #m(a: unknown) {} has(o) { return #m in o; } }",
+            "class C { #m(a: string): void; get #m() { return 1; } has(o) { return #m in o; } }",
+            "class C { #m(a: string): void; #m = 1; has(o) { return #m in o; } }",
+            "class C { #m(a: string): void; has(o) { return #m in o; } }",
+            "class C { #m(a: string) {} #m(a: number) {} has(o) { return #m in o; } }",
+        ] {
+            check_private_overload(source, true);
+        }
+        for source in [
+            "class C { #m(a: string): void; /* comment */ #m(a: unknown) {} has(o) { return #m in o; } }",
+            "class C { async #m(a: string): Promise<void>; async #m(a: unknown) {} has(o) { return #m in o; } }",
+            "class C { *#m(a: string): IterableIterator<number>; *#m(a: unknown) {} has(o) { return #m in o; } }",
+            r"class C { #\u006d(a: string): void; #m(a: unknown) {} has(o) { return #m in o; } }",
+        ] {
+            check_private_overload(source, false);
+        }
+    }
+
+    #[test]
+    fn private_brand_orphan_shadows_outer_and_abstract_parse() {
+        for source in [
+            "class Outer { #m() {} method(o) { class Inner { #m(a: string): void; has() { return #m in o; } } } }",
+            "class Outer { #m() {} method(o) { abstract class Inner { abstract #m(): void; has() { return #m in o; } } } }",
+        ] {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+                .unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            let file = ProjectFile::new(std::env::current_dir().unwrap(), "brand.ts");
+            let mut names = PrivateNames {
+                file: None,
+                member_keys: HashMap::default(),
+                classes: HashMap::default(),
+            };
+            let mut stack = vec![tree.root_node()];
+            let mut check = None;
+            while let Some(node) = stack.pop() {
+                if node.kind() == "binary_expression" {
+                    check = node.child_by_field_name("left");
+                }
+                if node.kind() == "class_body" {
+                    let owner = node.parent().unwrap().child_by_field_name("name").unwrap();
+                    let mut cursor = node.walk();
+                    for member in node.named_children(&mut cursor) {
+                        if member
+                            .child_by_field_name("name")
+                            .is_some_and(|n| n.kind() == "private_property_identifier")
+                        {
+                            names.member_keys.entry(member.id()).or_default().push(
+                                UsageNodeKey::new(file.clone(), slice(owner, source).to_string()),
+                            );
+                        }
+                    }
+                }
+                let mut cursor = node.walk();
+                stack.extend(node.named_children(&mut cursor));
+            }
+            assert_eq!(
+                private_brand_targets(&mut names, check.unwrap(), source),
+                vec![(UsageNodeKey::new(file, "Inner".to_string()), true)]
+            );
+        }
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .unwrap();
+        let abstract_tree = parser
+            .parse("abstract class C { abstract #m(): void; }", None)
+            .unwrap();
+        assert!(
+            abstract_tree
+                .root_node()
+                .to_sexp()
+                .contains("abstract_method_signature name: (private_property_identifier)")
+        );
     }
 
     #[test]

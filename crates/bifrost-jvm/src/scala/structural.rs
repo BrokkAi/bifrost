@@ -26,7 +26,9 @@ use brokk_bifrost_core::analyzer::structural::resolution::{
 use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, IdentityRouteSupport, NO_IDENTITY_ROUTE_SUPPORT, RouteHopKind,
 };
-use brokk_bifrost_core::analyzer::structural::spec::{RoleSink, StructuralSpec};
+use brokk_bifrost_core::analyzer::structural::spec::{
+    LoopChildFrequency, RoleSink, StructuralSpec,
+};
 use brokk_bifrost_core::analyzer::{Language, Range};
 use tree_sitter::Node;
 
@@ -677,7 +679,7 @@ fn scala_pattern_slot(parent: Node<'_>, anchor: Node<'_>) -> Option<PatternSlot>
 /// classified: an occurrence is a token, so the chain contributes its segments
 /// (`PathSegment`) and its tail (the role the whole chain plays in context),
 /// never a third row spanning both.
-pub fn scala_occurrence_role(node: Node<'_>) -> Option<OccurrenceRole> {
+pub fn scala_occurrence_role(node: Node<'_>, source: &str) -> Option<OccurrenceRole> {
     if !matches!(
         node.kind(),
         "identifier" | "operator_identifier" | "type_identifier"
@@ -753,10 +755,15 @@ pub fn scala_occurrence_role(node: Node<'_>) -> Option<OccurrenceRole> {
             _ => OccurrenceRole::ValueReference,
         },
         // `a + b` applies `+` to `a`, so the operator is the member and the
-        // left operand the receiver; the right operand is an argument.
+        // left operand the receiver; the right operand is an argument. A
+        // `:`-ending operator is a member of its right operand instead.
         "infix_expression" => match field {
             Some("operator") => OccurrenceRole::MemberPosition,
-            Some("left") => OccurrenceRole::ReceiverPosition,
+            _ if crate::scala::graph::syntax::infix_receiver_and_argument(source, parent)
+                .is_some_and(|(receiver, _)| receiver.id() == anchor.id()) =>
+            {
+                OccurrenceRole::ReceiverPosition
+            }
             _ => OccurrenceRole::ValueReference,
         },
         "postfix_expression" => {
@@ -1007,8 +1014,95 @@ static SCALA_LEXICAL_ENVIRONMENT_SUPPORT: LexicalEnvironmentSupport =
         .supported(EnvironmentAxis::CallableApplicability);
 
 impl StructuralSpec for ScalaStructuralSpec {
+    fn boolean_literal_is_reserved(&self) -> bool {
+        true
+    }
+
+    fn null_literal_is_reserved(&self) -> bool {
+        true
+    }
+
     fn language(&self) -> Language {
         Language::Scala
+    }
+
+    fn loop_child_frequency(&self, loop_node: Node<'_>, child: Node<'_>) -> LoopChildFrequency {
+        use LoopChildFrequency::{Descend, OncePerEntry, PerIteration, Unknown};
+        let is_field = |field| loop_node.child_by_field_name(field) == Some(child);
+        match loop_node.kind() {
+            "while_expression" | "do_while_expression"
+                if is_field("condition") || is_field("body") =>
+            {
+                PerIteration
+            }
+            "for_expression" if is_field("body") => PerIteration,
+            "for_expression"
+                if child.kind() == "enumerators" && child.parent() == Some(loop_node) =>
+            {
+                Descend
+            }
+            "for_expression" if child.kind() == "enumerator" => {
+                // Enumerators are ordered: only the first mixes the source, which
+                // runs once, with the per-iteration binding and possible guard.
+                match child.parent() {
+                    Some(parent)
+                        if parent.kind() == "enumerators" && parent.parent() == Some(loop_node) =>
+                    {
+                        let first = parent
+                            .named_children(&mut parent.walk())
+                            .find(|node| node.kind() == "enumerator");
+                        if first.is_some() && first != Some(child) {
+                            PerIteration
+                        } else if first == Some(child) {
+                            Descend
+                        } else {
+                            Unknown
+                        }
+                    }
+                    _ => Unknown,
+                }
+            }
+            "for_expression"
+                if child.parent().is_some_and(|parent| {
+                    parent.kind() == "enumerator"
+                        && parent.parent().is_some_and(|enumerators| {
+                            enumerators.kind() == "enumerators"
+                                && enumerators.parent() == Some(loop_node)
+                        })
+                }) =>
+            {
+                if child.kind() == "guard" {
+                    return PerIteration;
+                }
+                let parent = child.parent().expect("checked above");
+                let mut cursor = parent.walk();
+                let operator = parent
+                    .children(&mut cursor)
+                    .find(|node| matches!(node.kind(), "<-" | "\u{2190}" | "="));
+                match operator {
+                    Some(operator)
+                        if std::iter::successors(operator.prev_named_sibling(), |n| {
+                            n.prev_named_sibling()
+                        })
+                        .find(|n| !n.is_extra())
+                            == Some(child) =>
+                    {
+                        PerIteration
+                    }
+                    Some(operator)
+                        if std::iter::successors(operator.next_named_sibling(), |n| {
+                            n.next_named_sibling()
+                        })
+                        .find(|n| !n.is_extra())
+                            == Some(child) =>
+                    {
+                        OncePerEntry
+                    }
+                    _ => Unknown,
+                }
+            }
+            _ => Unknown,
+        }
     }
 
     fn supports_boolean_literal_value(&self) -> bool {
@@ -1125,9 +1219,10 @@ impl StructuralSpec for ScalaStructuralSpec {
 
     fn supports_role(&self, role: Role) -> bool {
         // #2647: not yet extracted by this adapter.
-        brokk_bifrost_core::analyzer::structural::spec::supports_role_without_iterable_or_element(
-            role,
-        )
+        role != Role::Block
+            && brokk_bifrost_core::analyzer::structural::spec::supports_role_without_iterable_or_element(
+                role,
+            )
     }
 
     fn occurrence_role_support(&self) -> &OccurrenceRoleSupport {
@@ -1198,16 +1293,19 @@ impl StructuralSpec for ScalaStructuralSpec {
     }
 
     fn extract(&self, node: Node<'_>, kind: NormalizedKind, sink: &mut RoleSink<'_>) {
-        if let Some(role) = scala_occurrence_role(node) {
+        if let Some(role) = scala_occurrence_role(node, sink.source()) {
             sink.occurrence_role(node, role);
         }
+        // `left op right` is `left.op(right)`, or `right.op(left)` for a
+        // `:`-ending operator.
+        let infix_operands = (node.kind() == "infix_expression")
+            .then(|| crate::scala::graph::syntax::infix_receiver_and_argument(sink.source(), node))
+            .flatten();
         match kind {
             NormalizedKind::Call => {
                 if let Some(function) = scala_call_function_node(node) {
                     attach_terminal_callee(sink, function, expression_name_node(function));
-                    if node.kind() == "infix_expression"
-                        && let Some(receiver) = node.child_by_field_name("left")
-                    {
+                    if let Some((receiver, _)) = infix_operands {
                         attach_role_with_derived_name(
                             sink,
                             Role::Receiver,
@@ -1238,10 +1336,16 @@ impl StructuralSpec for ScalaStructuralSpec {
                         );
                     }
                 }
-                if node.kind() == "infix_expression"
-                    && let Some(argument) = node.child_by_field_name("right")
+                if let Some(infix) =
+                    crate::scala::graph::syntax::infix_arguments(sink.source(), node)
                 {
-                    attach_argument_role_with_derived_name(sink, argument, expression_name_node);
+                    for argument in infix.arguments {
+                        attach_argument_role_with_derived_name(
+                            sink,
+                            argument,
+                            expression_name_node,
+                        );
+                    }
                 }
                 if let Some(arguments) = node.child_by_field_name("arguments") {
                     attach_argument_roles(sink, arguments);
@@ -1340,6 +1444,180 @@ mod tests {
     use brokk_bifrost_core::analyzer::structural::resolution::{BindingKind, HoistingClass};
     use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#18802: Scala vararg splices (xs: _*, xs*) were lowered as one direct positional argument, a false complete for position-aligned rules"
+    )]
+    fn scala_vararg_roles_target_inner_expression() {
+        use brokk_bifrost_core::analyzer::model::ProjectFile;
+        use brokk_bifrost_core::analyzer::structural::kinds::Role;
+        let source = "object O { def f(xs: Seq[Int]) = { g(xs: _*); g(xs*); g(/* before */ xs /* after */ : _*) } }";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&crate::scala::language::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let file = ProjectFile::new(std::env::current_dir().unwrap(), "Roles.scala");
+        let parsed = crate::scala::declarations::parse_scala_file(&file, source, &tree);
+        let facts = parsed.source_facts.as_ref().unwrap();
+        let text = |id| {
+            let range = facts.occurrences.occurrence(id).range;
+            &source[range.start_byte..range.end_byte]
+        };
+        let roles: Vec<_> = facts
+            .structural
+            .nodes()
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.kind == NormalizedKind::Call)
+            .flat_map(|(index, _)| facts.structural.roles(index as u32))
+            .filter(|role| role.role == Role::Arg && role.mode.is_spread())
+            .collect();
+        assert_eq!(roles.len(), 3);
+        for role in roles {
+            assert_eq!(text(role.occurrence), "xs");
+            assert_eq!(role.name.map(text), Some("xs"));
+        }
+    }
+
+    /// `left op right` is `left.op(right)`; a `:`-ending operator is a member
+    /// of its right operand (SLS 6.12.3), so `1 +: a` is `a.+:(1)` and
+    /// `x :: xs` is `xs.::(x)`. The call's receiver and argument roles, and
+    /// the operands' occurrence roles, follow that choice.
+    #[test]
+    #[hardwon("#15745: a `:`-ending infix operator took its left operand as receiver")]
+    fn scala_infix_receiver_and_argument_follow_operator_associativity() {
+        use brokk_bifrost_core::analyzer::model::ProjectFile;
+        use brokk_bifrost_core::analyzer::structural::kinds::Role;
+        let source = "object O { def f(a: V, b: V, x: Int, xs: L) = { a + b; 1 +: a; x :: xs } }\n";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&crate::scala::language::LANGUAGE.into())
+            .expect("load Bifrost Scala grammar");
+        let tree = parser.parse(source, None).expect("parse Scala");
+        assert!(
+            !tree.root_node().has_error(),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        let file = ProjectFile::new(
+            std::env::current_dir().expect("test current directory"),
+            "src/Roles.scala",
+        );
+        let parsed = crate::scala::declarations::parse_scala_file(&file, source, &tree);
+        let source_facts = parsed.source_facts.as_ref().expect("source facts");
+        let text = |id| {
+            let range = source_facts.occurrences.occurrence(id).range;
+            &source[range.start_byte..range.end_byte]
+        };
+        let facts = &source_facts.structural;
+        let mut roles = Vec::new();
+        for (index, node) in facts.nodes().iter().enumerate() {
+            if node.kind != NormalizedKind::Call {
+                continue;
+            }
+            for role in facts.roles(index as u32) {
+                if matches!(role.role, Role::Receiver | Role::Arg) {
+                    roles.push((text(node.occurrence), role.role, text(role.occurrence)));
+                }
+            }
+        }
+        assert_eq!(
+            roles,
+            [
+                ("a + b", Role::Receiver, "a"),
+                ("a + b", Role::Arg, "b"),
+                ("1 +: a", Role::Receiver, "a"),
+                ("1 +: a", Role::Arg, "1"),
+                ("x :: xs", Role::Receiver, "xs"),
+                ("x :: xs", Role::Arg, "x"),
+            ]
+        );
+
+        let mut operands = Vec::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
+            if node.kind() != "infix_expression" {
+                continue;
+            }
+            for field in ["left", "right"] {
+                let operand = node.child_by_field_name(field).expect("infix operand");
+                operands.push((
+                    &source[operand.byte_range()],
+                    scala_occurrence_role(operand, source),
+                ));
+            }
+        }
+        assert_eq!(
+            operands,
+            [
+                ("a", Some(OccurrenceRole::ReceiverPosition)),
+                ("b", Some(OccurrenceRole::ValueReference)),
+                ("1", None),
+                ("a", Some(OccurrenceRole::ReceiverPosition)),
+                ("x", Some(OccurrenceRole::ValueReference)),
+                ("xs", Some(OccurrenceRole::ReceiverPosition)),
+            ]
+        );
+    }
+
+    #[test]
+    #[hardwon("#15754: Scala infix call with a tuple right operand was published as one argument")]
+    fn scala_infix_argument_roles_keep_tuple_boundaries() {
+        use brokk_bifrost_core::analyzer::model::ProjectFile;
+        use brokk_bifrost_core::analyzer::structural::kinds::Role;
+        let source = "object O { def f(a: V, b: V, c: V, xs: L) = { a combine (b, c); a op (b); a op ((b, c)); (b, c) +: xs } }";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&crate::scala::language::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(
+            !tree.root_node().has_error(),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        let file = ProjectFile::new(std::env::current_dir().unwrap(), "Roles.scala");
+        let parsed = crate::scala::declarations::parse_scala_file(&file, source, &tree);
+        let facts = parsed.source_facts.as_ref().unwrap();
+        let text = |id| {
+            let range = facts.occurrences.occurrence(id).range;
+            &source[range.start_byte..range.end_byte]
+        };
+        let roles: Vec<_> = facts
+            .structural
+            .nodes()
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.kind == NormalizedKind::Call)
+            .flat_map(|(index, node)| {
+                facts
+                    .structural
+                    .roles(index as u32)
+                    .iter()
+                    .filter(|role| matches!(role.role, Role::Receiver | Role::Arg))
+                    .map(move |role| (text(node.occurrence), role.role, text(role.occurrence)))
+            })
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                ("a combine (b, c)", Role::Receiver, "a"),
+                ("a combine (b, c)", Role::Arg, "b"),
+                ("a combine (b, c)", Role::Arg, "c"),
+                ("a op (b)", Role::Receiver, "a"),
+                ("a op (b)", Role::Arg, "b"),
+                ("a op ((b, c))", Role::Receiver, "a"),
+                ("a op ((b, c))", Role::Arg, "(b, c)"),
+                ("(b, c) +: xs", Role::Receiver, "xs"),
+                ("(b, c) +: xs", Role::Arg, "(b, c)"),
+            ]
+        );
+    }
+
     /// Every binder token of `source` with the binding the spec states for it,
     /// as `(token, kind, hoisting class, activation text)` in source order.
     ///
@@ -1363,12 +1641,8 @@ mod tests {
         let mut found = Vec::new();
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push(child);
-                }
-            }
-            if scala_occurrence_role(node) != Some(OccurrenceRole::Binder) {
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
+            if scala_occurrence_role(node, source) != Some(OccurrenceRole::Binder) {
                 continue;
             }
             let scope = nearest_ancestor(node, |kind| {
@@ -1417,12 +1691,8 @@ mod tests {
         let mut binders = 0;
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push(child);
-                }
-            }
-            if scala_occurrence_role(node) != Some(OccurrenceRole::Binder) {
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
+            if scala_occurrence_role(node, source) != Some(OccurrenceRole::Binder) {
                 continue;
             }
             let Some(form) = nearest_ancestor(node, |kind| {

@@ -124,7 +124,9 @@
 /// Version 60 stores optional `extra_names` at trailing structural node-array
 /// position 28 for multi-name bindings across Go, Scala, Kotlin, JavaScript,
 /// TypeScript, and Rust `let` patterns (#15197).
+/// Version 61 stores the Rust primary-tree method-name certificate at trailing
+/// structural node-array position 29 (#15808).
 #[doc(hidden)]
-pub const STRUCTURAL_FACTS_VERSION: i64 = 60;
+pub use brokk_bifrost_store_api::structural_vocabulary::STRUCTURAL_FACTS_VERSION;
 
 pub use brokk_bifrost_store_api::structural_vocabulary::*;

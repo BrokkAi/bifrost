@@ -17,20 +17,16 @@ WITH {subjects}, {impls}, members AS (
                  units.unit_key, impl_unit.unit_key AS impl_crate_key,
                  impls.impl_owner_module_path
  FROM impls
- CROSS JOIN resolution_unit_summary_members AS impl_member
+ CROSS JOIN temp.selected_rust_member_surface_sets AS impl_member
    ON impl_member.summary_id=impls.summary_id
   AND impl_member.member_ordinal=impls.impl_member_ordinal
  CROSS JOIN selected_rust_unit_summaries AS impl_unit ON impl_unit.summary_id=impls.summary_id
- CROSS JOIN selected_workspace_file_versions AS file
-   ON file.workspace_id=impl_unit.workspace_id AND file.lang=impl_unit.lang
-  AND file.generation=impl_unit.generation AND file.rel_path=impl_member.rel_path
- -- Rust-only derived-from blob until #11183 M3 converts Rust child rows
- CROSS JOIN blobs AS impl_blob
-   ON impl_blob.id=impl_member.blob_id AND impl_blob.blob_oid=file.blob_oid
-  AND impl_blob.lang=file.lang AND impl_blob.generation=file.generation
+ CROSS JOIN main.surface_ids AS declaration
+   ON declaration.set_id=impl_member.set_id AND declaration.id_space=2
+  AND declaration.surface_ordinal=impls.impl_declaration_surface_ordinal
  CROSS JOIN source_rust_item_body_children AS child
    ON child.blob_id=impl_member.blob_id
-  AND child.owner_declaration_id=impls.impl_declaration_id
+  AND child.owner_declaration_id=declaration.dense_id
  CROSS JOIN source_declaration_units AS units
    ON units.blob_id=child.blob_id AND units.declaration_id=child.declaration_id
  WHERE impl_unit.summary_id IN (SELECT value FROM json_each(?12))

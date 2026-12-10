@@ -3,21 +3,1136 @@
 // prefetches their published re-export routes so a reached transitive crate can join the
 // same pass. The recorded frontier is the final fixpoint, so a warm incremental derive
 // and a fresh derive agree.
-use brokk_bifrost_analysis::analyzer::store::rust_crates::derivation::{
+use brokk_bifrost_store::analyzer::store::rust_crates::derivation::{
     DeriveEvent, take_derive_events_for_test,
 };
 
-/// `name:kind` of a crate key, from its topology rows.
+#[test]
+#[hardwon("6b897c917dc5: an unchanged context-only retry cleared a failed Rust preparation")]
+fn failed_context_only_prepare_is_retried_without_changed_paths() {
+    use brokk_bifrost_analysis::analyzer::IAnalyzer;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::fail_next_rust_context_preflight_for_test;
+    use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_core::analyzer::model::Language;
+    use brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer;
+
+    let project = InlineTestProject::new()
+        .with_git()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='context_retry'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "src/lib.rs",
+            "#[path = \"missing.inc\"] mod missing; pub struct Local;\n",
+        )
+        .file("note.txt", "before\n")
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let WorkspaceAnalyzer::Multi(multi) = &workspace else {
+        panic!("Rust delegate missing")
+    };
+    let analyzer = multi.delegates()[&Language::Rust].analyzer();
+    let rust = (analyzer as &dyn std::any::Any)
+        .downcast_ref::<RustAnalyzer>()
+        .unwrap();
+    let published = rust.inner.selected_workspace_snapshots()["rust"].clone();
+    let fence = workspace.begin_pending_candidate_fence().unwrap().unwrap();
+    let scope = fence.enter_read_scope();
+    let note = project.file("note.txt");
+    note.write("after\n").unwrap();
+    fail_next_rust_context_preflight_for_test(project.root());
+    let failed = rust.inner.update(&BTreeSet::from([note]));
+    assert!(
+        failed.workspace_input_publication_error().is_some(),
+        "preflight failure must remain visible"
+    );
+    assert!(
+        failed.source_publication_error().is_some(),
+        "preflight failure must block candidate installation"
+    );
+    let before = failed.selected_workspace_snapshots()["rust"].clone();
+    assert_eq!(
+        before, published,
+        "preflight failure must retain the published snapshot"
+    );
+    std::fs::write(
+        project.root().join("src/missing.inc"),
+        "pub struct Generated;\n",
+    )
+    .unwrap();
+    brokk_bifrost_store::analyzer::store::rust_crates::observe_rust_reconcile_counts_for_test(
+        &before.workspace_id,
+    );
+    let repaired = failed.update(&BTreeSet::new());
+    store_of(&workspace)
+        .run_candidate_context_preparations(&before.workspace_id)
+        .unwrap();
+    let counts =
+        brokk_bifrost_store::analyzer::store::rust_crates::take_rust_reconcile_counts_for_test();
+    let after = repaired.selected_workspace_snapshots()["rust"].clone();
+    drop(scope);
+    drop(fence);
+    assert!(
+        repaired.workspace_input_publication_error().is_none(),
+        "retry must clear the context error"
+    );
+    assert!(
+        repaired.source_publication_error().is_none(),
+        "retry must clear the publication error"
+    );
+    assert!(
+        after.revision > before.revision,
+        "retry must open a candidate revision: {before:?} -> {after:?}"
+    );
+    assert!(
+        !counts.is_empty(),
+        "successful retry must reconcile Rust: {counts:?}"
+    );
+}
+
+#[test]
+#[hardwon("6b897c917dc5: an unchanged context-only retry cleared a failed Rust preparation")]
+fn repeated_context_only_prepare_failure_remains_visible() {
+    use brokk_bifrost_analysis::analyzer::IAnalyzer;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::fail_next_rust_context_prepare_for_test;
+    use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_core::analyzer::model::Language;
+    use brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer;
+
+    let project = InlineTestProject::new()
+        .with_git()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='context_retry'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file("src/lib.rs", "pub struct Local;\n")
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let WorkspaceAnalyzer::Multi(multi) = &workspace else {
+        panic!("Rust delegate missing")
+    };
+    let analyzer = multi.delegates()[&Language::Rust].analyzer();
+    let rust = (analyzer as &dyn std::any::Any)
+        .downcast_ref::<RustAnalyzer>()
+        .unwrap();
+    let manifest = project.file("Cargo.toml");
+    manifest
+        .write("# comment only\n[package]\nname='context_retry'\nversion='0.1.0'\nedition='2021'\n")
+        .unwrap();
+    // Force preparation to fail on a context-only update.
+    fail_next_rust_context_prepare_for_test(project.root(), true);
+    let fence = workspace.begin_pending_candidate_fence().unwrap().unwrap();
+    let scope = fence.enter_read_scope();
+    let failed = rust.inner.update(&BTreeSet::from([manifest]));
+    assert!(
+        failed.workspace_input_publication_error().is_some(),
+        "the failed preparation must remain visible"
+    );
+
+    assert!(
+        failed.source_publication_error().is_some(),
+        "Rust context failure must block source publication"
+    );
+
+    // Model the unchanged preflight: a second failure proves the empty-path
+    // retry calls preparation instead of erasing the previous error.
+    fail_next_rust_context_prepare_for_test(project.root(), false);
+    let failed_again = failed.update(&BTreeSet::new());
+    assert!(
+        failed_again.workspace_input_publication_error().is_some(),
+        "retry must not mark stale context current"
+    );
+    let before = failed_again.selected_workspace_snapshots()["rust"].clone();
+    brokk_bifrost_store::analyzer::store::rust_crates::observe_rust_reconcile_counts_for_test(
+        &before.workspace_id,
+    );
+    let repaired = failed_again.update(&BTreeSet::new());
+    store_of(&workspace)
+        .run_candidate_context_preparations(&before.workspace_id)
+        .unwrap();
+    let counts =
+        brokk_bifrost_store::analyzer::store::rust_crates::take_rust_reconcile_counts_for_test();
+    let after = repaired.selected_workspace_snapshots()["rust"].clone();
+    drop(scope);
+    drop(fence);
+    assert!(
+        repaired.workspace_input_publication_error().is_none(),
+        "successful retry must clear the preparation error"
+    );
+    assert!(
+        repaired.source_publication_error().is_none(),
+        "successful retry must clear the publication error"
+    );
+    assert!(
+        after.revision > before.revision,
+        "retry must advance the context revision: {before:?} -> {after:?}"
+    );
+    assert!(
+        !counts.is_empty(),
+        "successful retry must reconcile Rust: {counts:?}"
+    );
+}
+
+#[test]
+#[hardwon("#17224: Rust context failures must block workspace candidate installation")]
+fn rust_context_failure_blocks_workspace_candidate() {
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::fail_next_rust_context_preflight_for_test;
+    let project = InlineTestProject::new()
+        .with_git()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='candidate_health'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "src/lib.rs",
+            "#[path = \"missing.inc\"] mod missing; pub struct Local;\n",
+        )
+        .file("note.txt", "before\n")
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let fence = workspace.begin_pending_candidate_fence().unwrap().unwrap();
+    let scope = fence.enter_read_scope();
+    let note = project.file("note.txt");
+    note.write("after\n").unwrap();
+    fail_next_rust_context_preflight_for_test(project.root());
+    let candidate = workspace.update(&BTreeSet::from([note]));
+    assert!(
+        candidate.source_publication_error().is_some(),
+        "failed Rust context must reject installation"
+    );
+    assert!(
+        !candidate.has_update_failure(),
+        "delegate source failure is not a composite update error"
+    );
+    std::fs::write(
+        project.root().join("src/missing.inc"),
+        "pub struct Generated;\n",
+    )
+    .unwrap();
+    let repaired = candidate.update(&BTreeSet::new());
+    drop(scope);
+    drop(fence);
+    assert!(
+        repaired.source_publication_error().is_none(),
+        "successful retry must clear the error"
+    );
+}
+
+#[test]
+#[hardwon("#17224: a multi-wave Rust reconcile must census missing frontiers once")]
+fn multi_wave_censuses_missing_frontiers_once() {
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
+    let project = InlineTestProject::new().with_git()
+        .file("Cargo.toml", "[workspace]\nmembers=['leaf','mid','top','orphan']\nresolver='2'\n")
+        .file("leaf/Cargo.toml", "[package]\nname='census_leaf'\nversion='0.1.0'\nedition='2021'\n")
+        .file("mid/Cargo.toml", "[package]\nname='census_mid'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ncensus_leaf={path='../leaf'}\n")
+        .file("top/Cargo.toml", "[package]\nname='census_top'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ncensus_mid={path='../mid'}\n")
+        .file("orphan/Cargo.toml", "[package]\nname='census_orphan'\nversion='0.1.0'\nedition='2021'\n")
+        .file("leaf/src/lib.rs", "pub struct Before;\n")
+        .file("mid/src/lib.rs", "pub use census_leaf::*;\n")
+        .file("top/src/lib.rs", "pub use census_mid::*;\n")
+        .file("orphan/src/lib.rs", "pub struct Unrelated;\n").build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let store = store_of(&workspace);
+    let orphan = take_derive_events_for_test(store)
+        .into_iter()
+        .find(|event| crate_label(store, &event.consumer) == "census_orphan:lib")
+        .unwrap()
+        .consumer;
+    store
+        .conn
+        .execute_fixture(move |conn| {
+            assert!(
+                conn.execute(
+                    "DELETE FROM rust_content_frontiers WHERE consumer_unit=?1",
+                    [orphan.as_slice()]
+                )? > 0
+            );
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    take_s1_events_for_test(store);
+    store.observe_rust_content_consumer_queries_for_test();
+    let leaf = project.file("leaf/src/lib.rs");
+    leaf.write("pub struct After;\n").unwrap();
+    let updated = workspace.update(&BTreeSet::from([leaf]));
+    let store = store_of(&updated);
+    let queries = store.take_rust_content_consumer_queries_for_test();
+    assert!(
+        queries.len() >= 2,
+        "the fixture must reach multiple changed waves: {queries:?}"
+    );
+    assert!(
+        queries[0].missing_frontiers_scanned,
+        "first wave must scan: {queries:?}"
+    );
+    assert!(
+        queries[0].changed.contains(&orphan),
+        "the deleted frontier must be repaired in the first wave: orphan={orphan:?} {queries:?}"
+    );
+    assert_eq!(
+        queries
+            .iter()
+            .filter(|event| event.missing_frontiers_scanned)
+            .count(),
+        1,
+        "{queries:?}"
+    );
+    let events = take_s1_events_for_test(store);
+    assert!(
+        events.contains(&S1Event::ExporterStarted(orphan)),
+        "deleted unrelated frontier must rederive: {events:?}"
+    );
+}
+
+#[test]
+#[hardwon(
+    "d3a93bca8477: a selected consumer with a missing frontier was reused without examination"
+)]
+fn missing_consumer_frontier_rederives_on_provider_change() {
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
+    let native_attempts =
+        brokk_bifrost_store::analyzer::store::rust_inmem_solver::native_attempts_for_test();
+    let recipe_refusals =
+        brokk_bifrost_store::analyzer::store::rust_inmem_solver::missing_used_recipes_for_test();
+
+    let project = InlineTestProject::new().with_git()
+        .file("Cargo.toml", "[workspace]\nmembers=['provider','unrelated','consumer']\nresolver='2'\n")
+        .file("provider/Cargo.toml", "[package]\nname='missing_frontier_provider'\nversion='0.1.0'\nedition='2021'\n")
+        .file("provider/src/lib.rs", "pub struct Item;\n")
+        .file("unrelated/Cargo.toml", "[package]\nname='missing_frontier_unrelated'\nversion='0.1.0'\nedition='2021'\n")
+        .file("unrelated/src/lib.rs", "pub struct Other;\n")
+        .file("consumer/Cargo.toml", "[package]\nname='missing_frontier_consumer'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmissing_frontier_provider={path='../provider'}\n")
+        .file("consumer/src/lib.rs", "pub fn use_it(_: missing_frontier_provider::Item) {}\n")
+        .build();
+    let config = AnalyzerConfig::default();
+    let workspace = project.certified_workspace_analyzer(config.clone());
+    let store = store_of(&workspace);
+    let consumer = take_derive_events_for_test(store)
+        .into_iter()
+        .find(|event| crate_label(store, &event.consumer) == "missing_frontier_consumer:lib")
+        .expect("consumer was derived")
+        .consumer;
+    let remove_frontier = |store: &ConcreteAnalyzerStore| {
+        store
+            .conn
+            .execute_fixture(move |conn| {
+                let removed = conn.execute(
+                    "DELETE FROM rust_content_frontiers WHERE consumer_unit=?1",
+                    [consumer.as_slice()],
+                )?;
+                assert!(removed > 0, "consumer must start with a frontier");
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        take_s1_events_for_test(store);
+        store.observe_rust_content_consumer_queries_for_test();
+    };
+    // An unrelated changed unit cannot discover this consumer via reverse
+    // dependencies. The forward missing-frontier scan must still schedule it.
+    remove_frontier(store);
+    let unrelated = project.file("unrelated/src/lib.rs");
+    unrelated
+        .write("pub struct Other;\npub fn added() {}\n")
+        .unwrap();
+    let workspace = workspace.update(&BTreeSet::from([unrelated]));
+    let store = store_of(&workspace);
+    let queries = store.take_rust_content_consumer_queries_for_test();
+    // Missing frontier witnesses are examined during scheduler initialization,
+    // before the later reverse-consumer query can see the already-pending unit.
+    let events = take_s1_events_for_test(store);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == S1Event::ExporterStarted(consumer))
+            .count(),
+        1,
+        "missing frontier must derive exactly once: {events:?}; queries: {queries:?}"
+    );
+
+    let persisted = store
+        .conn
+        .execute_fixture(move |conn| {
+            conn.query_row(
+                "SELECT count(*) FROM rust_content_frontiers WHERE consumer_unit=?1 AND attested=1",
+                [consumer.as_slice()],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap();
+    assert!(
+        persisted > 0,
+        "rederivation must persist an attested frontier"
+    );
+    let unrelated = project.file("unrelated/src/lib.rs");
+    unrelated
+        .write("pub struct Other;\npub fn added() {}\npub fn added_again() {}\n")
+        .unwrap();
+    let workspace = workspace.update(&BTreeSet::from([unrelated]));
+    let store = store_of(&workspace);
+    let events = take_s1_events_for_test(store);
+    assert!(
+        !events.contains(&S1Event::ExporterStarted(consumer)),
+        "persisted frontier was not reused: {events:?}"
+    );
+
+    // A real provider edit must also rederive the unchanged consumer and
+    // produce the same definition as a fresh workspace.
+    remove_frontier(store);
+    let provider = project.file("provider/src/lib.rs");
+    provider
+        .write("pub mod nested {\n    pub struct Item;\n}\npub use nested::Item;\n")
+        .unwrap();
+    let updated = workspace.update(&BTreeSet::from([provider]));
+    let store = store_of(&updated);
+    let events = take_s1_events_for_test(store);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == S1Event::ExporterStarted(consumer))
+            .count(),
+        1,
+        "consumer must rederive exactly once: {events:?}"
+    );
+    let definition =
+        |workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer| {
+            let answer = crate::searchtools::get_definitions_by_location(
+                workspace.analyzer(),
+                crate::searchtools::GetDefinitionParams {
+                    references: vec![crate::searchtools::DefinitionReferenceQuery {
+                        path: "consumer/src/lib.rs".into(),
+                        line: Some(1),
+                        column: Some(46),
+                    }],
+                },
+            );
+            assert_eq!(answer.results[0].status, "resolved", "{answer:?}");
+            serde_json::to_value(answer).unwrap()
+        };
+    let fresh = project.certified_workspace_analyzer(config);
+    assert_eq!(definition(&updated), definition(&fresh));
+    assert!(
+        brokk_bifrost_store::analyzer::store::rust_inmem_solver::native_attempts_for_test()
+            > native_attempts,
+        "normal builds and updates must run the native worker"
+    );
+    assert_eq!(
+        brokk_bifrost_store::analyzer::store::rust_inmem_solver::missing_used_recipes_for_test(),
+        recipe_refusals,
+        "normal builds and updates must not refuse a used local name recipe"
+    );
+}
+
+#[test]
+#[hardwon(
+    "#17224+#18682: deliberately unattested incomplete frontiers must not widen unrelated changes (1226a6ce4666)"
+)]
+fn incomplete_frontier_preserves_scoped_reconcile_and_missing_proofs() {
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
+
+    let project = InlineTestProject::new().with_git()
+        .file("Cargo.toml", "[workspace]\nmembers=['provider','unrelated','consumer']\nresolver='2'\n")
+        .file("provider/Cargo.toml", "[package]\nname='boundary_provider'\nversion='0.1.0'\nedition='2021'\n")
+        .file("provider/src/lib.rs", "pub struct Item;\n")
+        .file("unrelated/Cargo.toml", "[package]\nname='boundary_unrelated'\nversion='0.1.0'\nedition='2021'\n")
+        .file("unrelated/src/lib.rs", "pub struct Other;\n")
+        .file("consumer/Cargo.toml", "[package]\nname='boundary_consumer'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nboundary_provider={path='../provider'}\n")
+        .file("consumer/src/lib.rs", "mod absent; pub fn use_it(_: boundary_provider::Item) {}\n")
+        .build();
+    let mut workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let store = store_of(&workspace);
+    let keys = take_derive_events_for_test(store);
+    let consumer = keys
+        .iter()
+        .find(|event| crate_label(store, &event.consumer) == "boundary_consumer:lib")
+        .unwrap()
+        .consumer;
+    let complete = keys
+        .iter()
+        .find(|event| crate_label(store, &event.consumer) == "boundary_unrelated:lib")
+        .unwrap()
+        .consumer;
+    let check_frontier = |store: &ConcreteAnalyzerStore, key: [u8; 32]| {
+        store.conn.execute_fixture(move |conn| conn.query_row(
+            "SELECT s.complete, f.attested FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id) JOIN rust_content_frontiers f ON f.consumer_unit=v.unit_key AND f.summary_id=v.summary_id WHERE v.lang='rust' AND v.valid_until IS NULL AND v.unit_key=?1",
+            [key.as_slice()], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?))))
+            .unwrap()
+    };
+    assert_eq!(check_frontier(store, consumer), (false, false));
+    assert_eq!(check_frontier(store, complete), (true, true));
+    take_s1_events_for_test(store);
+    let unrelated = project.file("unrelated/src/lib.rs");
+    unrelated
+        .write("pub struct Other; pub fn first() {}\n")
+        .unwrap();
+    workspace = workspace.update(&BTreeSet::from([unrelated]));
+    let store = store_of(&workspace);
+    let events = take_s1_events_for_test(store);
+    assert!(!events.iter().any(|event| matches!(event, S1Event::ExporterStarted(key) | S1Event::SummaryDeriveStarted(key) if *key == consumer)), "{events:?}");
+    let provider = project.file("provider/src/lib.rs");
+    provider
+        .write("pub struct Item { pub field: u8 }\n")
+        .unwrap();
+    workspace = workspace.update(&BTreeSet::from([provider]));
+    let store = store_of(&workspace);
+    let events = take_s1_events_for_test(store);
+    assert!(
+        events.contains(&S1Event::ExporterStarted(consumer)),
+        "{events:?}"
+    );
+    assert_eq!(check_frontier(store, consumer), (false, false));
+    store
+        .conn
+        .execute_fixture(move |conn| {
+            assert!(
+                conn.execute(
+                    "DELETE FROM rust_content_frontiers WHERE consumer_unit=?1",
+                    [consumer.as_slice()]
+                )? > 0
+            );
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    take_s1_events_for_test(store);
+    let unrelated = project.file("unrelated/src/lib.rs");
+    unrelated
+        .write("pub struct Other; pub fn second() {}\n")
+        .unwrap();
+    workspace = workspace.update(&BTreeSet::from([unrelated]));
+    let store = store_of(&workspace);
+    let events = take_s1_events_for_test(store);
+    assert!(
+        events.contains(&S1Event::ExporterStarted(consumer)),
+        "{events:?}"
+    );
+    assert_eq!(check_frontier(store, complete), (true, true));
+    store
+        .conn
+        .execute_fixture(move |conn| {
+            assert!(
+                conn.execute(
+                    "UPDATE rust_content_frontiers SET attested=0 WHERE consumer_unit=?1",
+                    [complete.as_slice()]
+                )? > 0
+            );
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    take_s1_events_for_test(store);
+    let provider = project.file("provider/src/lib.rs");
+    provider
+        .write("pub struct Item { pub field: u8 } pub fn later() {}\n")
+        .unwrap();
+    workspace = workspace.update(&BTreeSet::from([provider]));
+    let events = take_s1_events_for_test(store_of(&workspace));
+    assert!(
+        events.contains(&S1Event::ExporterStarted(complete)),
+        "{events:?}"
+    );
+}
+
+#[test]
+#[hardwon("5ba33191c1d1: store re-export capture restart discarded a full solve")]
+fn seeded_transitive_capture_matches_a_fresh_build_without_restart() {
+    let project = InlineTestProject::new().with_git()
+        .file("Cargo.toml", "[workspace]\nmembers=['leaf','middle','consumer']\nresolver='2'\n")
+        .file("leaf/Cargo.toml", "[package]\nname='restart_leaf'\nversion='0.1.0'\nedition='2021'\n")
+        .file("middle/Cargo.toml", "[package]\nname='restart_middle'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nrestart_leaf={path='../leaf'}\n")
+        .file("consumer/Cargo.toml", "[package]\nname='restart_consumer'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nrestart_middle={path='../middle'}\n")
+        .file("leaf/src/lib.rs", "pub struct Item;\n")
+        .file("middle/src/lib.rs", "pub use restart_leaf::Item;\n")
+        .file("consumer/src/lib.rs", "pub use restart_middle::Item;\npub fn take(_: Item) {}\n")
+        .build();
+    let config = AnalyzerConfig::default();
+    let workspace = project.certified_workspace_analyzer(config.clone());
+    let store = store_of(&workspace);
+    let consumer = take_derive_events_for_test(store)
+        .into_iter()
+        .find(|event| crate_label(store, &event.consumer) == "restart_consumer:lib")
+        .expect("consumer was derived")
+        .consumer;
+    let source = project.file("consumer/src/lib.rs");
+    source
+        .write("pub use restart_middle::Item;\npub fn take(_: Item) {}\npub fn updated() {}\n")
+        .unwrap();
+    let updated = workspace.update(&BTreeSet::from([source]));
+    let events = take_derive_events_for_test(store_of(&updated));
+    let event = events
+        .iter()
+        .find(|event| event.consumer == consumer)
+        .expect("consumer rederived");
+    assert_eq!((event.passes, event.restarts.len()), (1, 0), "{event:?}");
+    let definition =
+        |workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer| {
+            let result = crate::searchtools::get_definitions_by_location(
+                workspace.analyzer(),
+                crate::searchtools::GetDefinitionParams {
+                    references: vec![crate::searchtools::DefinitionReferenceQuery {
+                        path: "consumer/src/lib.rs".into(),
+                        line: Some(2),
+                        column: Some(16),
+                    }],
+                },
+            );
+            assert_eq!(result.results[0].status, "resolved", "{result:?}");
+            serde_json::to_value(result).unwrap()
+        };
+    let fresh = project.certified_workspace_analyzer(config);
+    assert_eq!(definition(&updated), definition(&fresh));
+}
+
+#[test]
+fn same_head_recipe_fill_retries_an_incomplete_native_consumer() {
+    use brokk_bifrost_analysis::analyzer::store::js_ts_resolution_producer_support::parsed_fixture_state;
+    use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
+    use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
+    use brokk_bifrost_store::analyzer::store::{WorkspaceId, test_blob_oid};
+
+    const SOURCE: &str = "pub fn outer() { fn local_item() {} local_item(); }\n";
+    let project = InlineTestProject::new()
+        .with_git()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['consumer','other']\nresolver='2'\n",
+        )
+        .file(
+            "consumer/Cargo.toml",
+            "[package]\nname='recipe_consumer'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file("consumer/src/lib.rs", SOURCE)
+        .file(
+            "other/Cargo.toml",
+            "[package]\nname='recipe_other'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file("other/src/lib.rs", "pub fn other() {}\n")
+        .build();
+    let config = AnalyzerConfig::default();
+    let workspace = project.certified_workspace_analyzer(config.clone());
+    let store = store_of(&workspace);
+    let consumer = take_derive_events_for_test(store)
+        .into_iter()
+        .find(|event| crate_label(store, &event.consumer) == "recipe_consumer:lib")
+        .expect("consumer derived")
+        .consumer;
+    let oid = test_blob_oid(SOURCE.as_bytes()).to_string();
+    let (recipe_id, language, namespace, spelling) = store.conn.execute_fixture(move |conn| {
+        let (recipe_id, language, namespace, spelling): (i64, i64, i64, String) = conn.query_row(
+            "SELECT identity.id,identity.semantic_language,identity.namespace,identity.spelling
+             FROM resolution_paths path
+             JOIN blobs blob ON blob.id=path.blob_id
+             JOIN resolution_node_catalog scope ON scope.blob_id=path.blob_id AND scope.local_key=path.start_node
+             JOIN resolution_node_catalog endpoint ON endpoint.blob_id=path.blob_id AND endpoint.local_key=path.end_node
+             JOIN resolution_rust_declaration_authorities authority ON authority.blob_id=endpoint.blob_id AND authority.semantic_key=endpoint.semantic_local_key
+             JOIN resolution_identities identity ON identity.id=path.start_lead_identity
+             WHERE blob.blob_oid=?1 AND scope.kind=1 AND scope.source_scope IS NOT NULL
+               AND path.root_terminal IS NULL AND path.end_lead_identity IS NULL AND path.end_lead_local IS NULL
+               AND identity.spelling='local_item' LIMIT 1",
+            [&oid], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        )?;
+        // Model an identity inserted without a recipe. Preserve its real digest
+        // and restore the immutability guard before exposing the fixture state.
+        let guard: String = conn.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='resolution_identity_recipe_update_guard'",
+            [], |row| row.get(0),
+        )?;
+        conn.execute_batch("SAVEPOINT unfilled_recipe_fixture; DROP TRIGGER resolution_identity_recipe_update_guard")?;
+        conn.execute("UPDATE resolution_identities SET semantic_language=NULL,namespace=NULL,spelling=NULL WHERE id=?1", [recipe_id])?;
+        conn.execute_batch(&guard)?;
+        conn.execute("DELETE FROM rust_content_frontiers WHERE consumer_unit=?1", [consumer.as_slice()])?;
+        conn.execute_batch("RELEASE unfilled_recipe_fixture")?;
+        Ok::<_, rusqlite::Error>((recipe_id, language, namespace, spelling))
+    }).unwrap();
+    let before =
+        brokk_bifrost_store::analyzer::store::rust_inmem_solver::missing_used_recipes_for_test();
+    let other = project.file("other/src/lib.rs");
+    other
+        .write("pub fn other() {}\npub fn changed() {}\n")
+        .unwrap();
+    let incomplete = workspace.update(&BTreeSet::from([other]));
+    assert!(
+        brokk_bifrost_store::analyzer::store::rust_inmem_solver::missing_used_recipes_for_test()
+            > before
+    );
+    let answer = crate::searchtools::get_definitions_by_location(
+        incomplete.analyzer(),
+        crate::searchtools::GetDefinitionParams {
+            references: vec![crate::searchtools::DefinitionReferenceQuery {
+                path: "consumer/src/lib.rs".into(),
+                line: Some(1),
+                column: Some(37),
+            }],
+        },
+    );
+    assert!(
+        !answer.results[0].completion.is_complete(),
+        "missing recipe must be incomplete: {answer:?}"
+    );
+    let store = store_of(&incomplete);
+    let snapshot = store
+        .workspace_snapshots_for_current_languages(
+            &WorkspaceId::for_root(project.root()),
+            &["rust".to_string()],
+        )
+        .unwrap()
+        .remove("rust")
+        .unwrap();
+    store.conn.execute_fixture(move |conn| conn.execute(
+        "UPDATE resolution_identities SET semantic_language=?1,namespace=?2,spelling=?3 WHERE id=?4",
+        rusqlite::params![language,namespace,spelling,recipe_id],
+    )).unwrap();
+    take_derive_events_for_test(store);
+    let adapter = RustAdapter::for_tests();
+    let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
+        &brokk_bifrost_core::gitblob::BlobKey::unvaried(test_blob_oid(SOURCE.as_bytes()), "rust"),
+        snapshot.generation,
+        &adapter,
+        parsed_fixture_state(&adapter, "consumer/src/lib.rs", SOURCE),
+    )
+    .unwrap();
+    store
+        .publish_selected_parsed_content(
+            &snapshot,
+            "consumer/src/lib.rs",
+            prepared,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
+        )
+        .unwrap();
+    let events = take_derive_events_for_test(store);
+    assert!(
+        events.iter().any(|event| event.consumer == consumer),
+        "same-head publication must retry consumer: {events:?}"
+    );
+    // The analyzer retains the failed update's explicit error until a real
+    // subsequent update, even though same-head publication repaired the store.
+    let other = project.file("other/src/lib.rs");
+    other
+        .write("pub fn other() {}\npub fn changed() {}\npub fn retry() {}\n")
+        .unwrap();
+    let repaired = incomplete.update(&BTreeSet::from([other]));
+    let fresh = project.certified_workspace_analyzer(config);
+    let definition =
+        |workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer| {
+            let result = crate::searchtools::get_definitions_by_location(
+                workspace.analyzer(),
+                crate::searchtools::GetDefinitionParams {
+                    references: vec![crate::searchtools::DefinitionReferenceQuery {
+                        path: "consumer/src/lib.rs".into(),
+                        line: Some(1),
+                        column: Some(37),
+                    }],
+                },
+            );
+            assert!(result.results[0].completion.is_complete(), "{result:?}");
+            assert_eq!(result.results[0].status, "resolved", "{result:?}");
+            serde_json::to_value(result).unwrap()
+        };
+    assert_eq!(definition(&repaired), definition(&fresh));
+}
+
+#[test]
+fn native_solver_reexport_chain_preserves_its_target() {
+    use std::fmt::Write as _;
+    let size = std::env::var("BIFROST_SCALE_N")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(128);
+    let mut source = String::from("pub mod m0 { pub struct Item; }\n");
+    for index in 1..=size {
+        writeln!(
+            source,
+            "pub mod m{index} {{ pub use crate::m{}::Item; }}",
+            index - 1
+        )
+        .unwrap();
+    }
+    writeln!(source, "pub fn use_it(_: m{size}::Item) {{}}").unwrap();
+    let project = InlineTestProject::new()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='native_chain'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file("src/lib.rs", source)
+        .build();
+    brokk_bifrost_store::analyzer::store::rust_inmem_solver::take_solver_micros_for_test();
+    brokk_bifrost_store::analyzer::store::rust_inmem_solver::take_native_binding_work_for_test();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let micros =
+        brokk_bifrost_store::analyzer::store::rust_inmem_solver::take_solver_micros_for_test();
+    assert!(micros > 0, "the native solver must run");
+    let result = crate::searchtools::get_definitions_by_location(
+        workspace.analyzer(),
+        crate::searchtools::GetDefinitionParams {
+            references: vec![crate::searchtools::DefinitionReferenceQuery {
+                path: "src/lib.rs".into(),
+                line: Some(size + 2),
+                column: Some(22 + size.to_string().len()),
+            }],
+        },
+    );
+    assert_eq!(result.results[0].status, "resolved", "{result:?}");
+}
+
+#[test]
+fn competing_unindexed_globs_report_external_boundaries() {
+    let project = InlineTestProject::new()
+        .file("Cargo.toml", "[package]\nname='extern_root_glob'\nversion='0.0.0'\nedition='2021'\n[workspace]\n[dependencies]\nmissing='0.0.0'\n")
+        .file("src/lib.rs", "use std::sync::atomic::Ordering::*;\nuse missing::prelude::*;\npub mod inner { use core::cmp::Ordering::*; pub fn least() -> core::cmp::Ordering { Less } }\npub fn probe() -> std::sync::atomic::Ordering { let _ = format!(\"x\"); let _ = thing(); Acquire }\n")
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let result = crate::searchtools::get_definitions_by_location(
+        workspace.analyzer(),
+        crate::searchtools::GetDefinitionParams {
+            references: [57, 79, 88]
+                .into_iter()
+                .map(|column| crate::searchtools::DefinitionReferenceQuery {
+                    path: "src/lib.rs".into(),
+                    line: Some(4),
+                    column: Some(column),
+                })
+                .collect(),
+        },
+    );
+    for answer in result.results {
+        assert!(
+            answer.definitions.is_empty(),
+            "unindexed globs cannot prove a target: {answer:?}"
+        );
+        assert_eq!(answer.status, "unresolvable_import_boundary", "{answer:?}");
+        assert!(
+            answer
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == "unindexed_import_boundary"),
+            "{answer:?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#16070: public transitive re-exports restarted Rust crate derivation")]
+fn public_transitive_reexports_capture_the_surface_frontier() {
+    let project = InlineTestProject::new().with_git()
+        .file("Cargo.toml", "[workspace]\nmembers=['leaf','middle','facade','consumer']\nresolver='2'\n")
+        .file("leaf/Cargo.toml", "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n")
+        .file("middle/Cargo.toml", "[package]\nname='middle'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='../leaf'}\n")
+        .file("facade/Cargo.toml", "[package]\nname='facade'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmiddle={path='../middle'}\n")
+        .file("consumer/Cargo.toml", "[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nfacade={path='../facade'}\n")
+        .file("leaf/src/lib.rs", "pub mod inner { pub struct Named; pub struct Globbed; }\n")
+        .file("middle/src/lib.rs", "pub use leaf::inner::{Named, Globbed};\n")
+        .file("facade/src/lib.rs", "pub mod api { pub use middle::*; }\n")
+        .file("consumer/src/lib.rs", "pub use facade::api::*;\n")
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let store = store_of(&workspace);
+    let events = take_derive_events_for_test(store);
+    let facade = events
+        .iter()
+        .find(|event| crate_label(store, &event.consumer) == "facade:lib")
+        .unwrap();
+    assert_eq!(
+        (facade.passes, facade.restarts.len()),
+        (1, 0),
+        "{:#?}",
+        describe(store, &events)
+    );
+    assert!(
+        facade
+            .frontier
+            .iter()
+            .any(|key| crate_label(store, key) == "leaf:lib"),
+        "{:#?}",
+        describe(store, &events)
+    );
+    // The further consumer captures both intermediate and leaf providers.
+    let consumer = events
+        .iter()
+        .find(|event| crate_label(store, &event.consumer) == "consumer:lib")
+        .unwrap();
+    assert!(
+        consumer
+            .restarts
+            .iter()
+            .any(|(key, _)| crate_label(store, key) == "middle:lib"),
+        "{:#?}",
+        describe(store, &events)
+    );
+    assert!(
+        consumer
+            .frontier
+            .iter()
+            .any(|key| crate_label(store, key) == "leaf:lib")
+    );
+    let file = project.file("facade/src/lib.rs");
+    file.write("pub mod api { pub use middle::*; }\npub fn changed() {}\n")
+        .unwrap();
+    let updated = workspace.update(&BTreeSet::from([file]));
+    let warm_store = store_of(&updated);
+    let warm = take_derive_events_for_test(warm_store);
+    let facade = warm
+        .iter()
+        .find(|event| crate_label(warm_store, &event.consumer) == "facade:lib")
+        .unwrap();
+    assert_eq!(
+        (facade.passes, facade.restarts.len()),
+        (1, 0),
+        "{:#?}",
+        describe(warm_store, &warm)
+    );
+    assert!(
+        facade
+            .frontier
+            .iter()
+            .any(|key| crate_label(warm_store, key) == "leaf:lib"),
+        "{:#?}",
+        describe(warm_store, &warm)
+    );
+    let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    assert_eq!(
+        recorded_frontiers(warm_store),
+        recorded_frontiers(store_of(&fresh))
+    );
+    assert_eq!(export_answers(warm_store), export_answers(store_of(&fresh)));
+}
+
+/// Which crates of [`identity_project`] glob-import the unindexed crate `serde`.
+const SERDE_PYC: u8 = 1;
+const SERDE_COREC: u8 = 2;
+const SERDE_GOC: u8 = 4;
+const SERDE_ANALYSIS: u8 = 8;
+const SERDE_GOAN: u8 = 16;
+
+/// A `root` crate that names items through `analysis::analyzer`, whose published exports
+/// reach `corec`, `pyc` and `goc`; none of them is a direct dependency of `root`. `root`'s
+/// module `refdiff` is open (an unexpanded item macro), so every name it imports that is
+/// absent in some namespace stays open there. `serde` is declared but never indexed.
+fn identity_project(serde: u8) -> BuiltInlineTestProject {
+    let dep = |flag: u8| if serde & flag != 0 { "serde='1'\n" } else { "" };
+    let glob = |flag: u8| {
+        if serde & flag != 0 {
+            "pub use serde::*;\n"
+        } else {
+            ""
+        }
+    };
+    InlineTestProject::new().with_git()
+        .file("Cargo.toml", "[workspace]\nmembers=['corec','pyc','goc','analysis','goan','jsts','root']\nresolver='2'\n")
+        .file("corec/Cargo.toml", format!("[package]\nname='corec'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{}", dep(SERDE_COREC)))
+        .file("pyc/Cargo.toml", format!("[package]\nname='pyc'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{}", dep(SERDE_PYC)))
+        .file("goc/Cargo.toml", format!("[package]\nname='goc'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{}", dep(SERDE_GOC)))
+        .file("analysis/Cargo.toml", format!("[package]\nname='analysis'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ncorec={{path='../corec'}}\npyc={{path='../pyc'}}\n{}", dep(SERDE_ANALYSIS)))
+        .file("goan/Cargo.toml", format!("[package]\nname='goan'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nanalysis={{path='../analysis'}}\ngoc={{path='../goc'}}\n{}", dep(SERDE_GOAN)))
+        .file("jsts/Cargo.toml", "[package]\nname='jsts'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nanalysis={path='../analysis'}\n")
+        .file("root/Cargo.toml", "[package]\nname='root'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nanalysis={path='../analysis'}\ngoan={path='../goan'}\njsts={path='../jsts'}\n")
+        .file("corec/src/lib.rs", format!("{}pub struct CodeUnit {{ pub x: u8 }}\npub struct Other {{ pub x: u8 }}\npub fn helper() {{}}\n", glob(SERDE_COREC)))
+        .file("pyc/src/lib.rs", format!("pub mod decl {{ {} pub fn deco() {{}} }}\npub struct PyThing {{ pub x: u8 }}\n", glob(SERDE_PYC)))
+        .file("goc/src/lib.rs", format!("{}pub struct GoItem {{ pub x: u8 }}\npub mod structural {{ pub struct Idx {{ pub x: u8 }} pub fn go_use() {{}} }}\n", glob(SERDE_GOC)))
+        .file("analysis/src/lib.rs", format!("pub mod analyzer {{\n pub use corec::{{CodeUnit, Other, helper}};\n pub use pyc::decl::deco;\n pub use pyc::PyThing;\n {}}}\n", glob(SERDE_ANALYSIS)))
+        .file("goan/src/lib.rs", format!("pub use goc::structural::*;\npub mod analyzer {{ pub mod go {{ pub use goc::GoItem; pub use goc::structural::*; {} }} }}\npub use analysis::analyzer::*;\n", glob(SERDE_GOAN)))
+        .file("jsts/src/lib.rs", "pub mod analyzer { pub mod js_ts { pub use analysis::analyzer::*; } }\n")
+        .file("root/src/lib.rs", "pub use goan::*;\npub mod analyzer {\n pub use analysis::analyzer::*;\n pub use goan::analyzer::go;\n pub use jsts::analyzer::js_ts::*;\n}\nmod refdiff {\n use crate::analyzer::{CodeUnit, Other, helper, deco, PyThing};\n unknown_macro! {}\n pub fn f(_: CodeUnit, _: Other, _: PyThing) { helper(); deco(); }\n}\n")
+        .build()
+}
+
+/// Per live crate, its binding blockers as text: owner module, namespace, name, reason,
+/// boundary and evidence, independent of topology ids.
 #[expect(
     clippy::disallowed_methods,
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
-fn crate_label(store: &AnalyzerStore, key: &[u8; 32]) -> String {
+fn binding_blockers(store: &ConcreteAnalyzerStore) -> Vec<String> {
+    let conn = store.read_conn().unwrap();
+    let mut rows: Vec<String> = conn
+        .prepare(
+            "SELECT t.crate_name || ':' || t.target_kind || ' ' || o.module_path || ' ' || b.namespace
+                    || ' ' || b.name || ' ' || b.reason || ' ' || b.boundary || ' ' || b.evidence_form
+                    || ' ' || b.evidence_kind || ' ' || coalesce(b.evidence_name, '-')
+                    || ' ' || b.evidence_module_path
+             FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
+             JOIN rust_resolution_unit_summary_binding_owners o USING(summary_id)
+             JOIN rust_resolution_unit_summary_binding_blockers b USING(summary_id,owner_handle)
+             WHERE v.lang='rust' AND v.valid_until IS NULL",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    rows.sort();
+    rows
+}
+
+/// What one derivation path of `identity_project` produced for `root`.
+#[derive(Debug, PartialEq, Eq)]
+struct RootPath {
+    passes: usize,
+    restarts: Vec<(String, &'static str)>,
+    blockers: Vec<String>,
+    exports: Vec<(String, Vec<String>)>,
+    frontiers: Vec<(String, String, Vec<String>)>,
+}
+
+fn derive_root_path(project: &BuiltInlineTestProject) -> RootPath {
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let store = store_of(&workspace);
+    let events = take_derive_events_for_test(store);
+    let root = events
+        .iter()
+        .find(|event| crate_label(store, &event.consumer) == "root:lib")
+        .unwrap();
+    RootPath {
+        passes: root.passes,
+        restarts: root
+            .restarts
+            .iter()
+            .map(|(key, cause)| (crate_label(store, key), *cause))
+            .collect(),
+        blockers: binding_blockers(store),
+        exports: export_answers(store),
+        frontiers: recorded_frontiers(store),
+    }
+}
+
+/// Speculative transitive glob captures preserve external boundaries without a restart.
+/// Compare independent fresh builds as well as checking that the boundary is present.
+#[test]
+fn glob_export_seed_preserves_boundaries_and_fresh_answers() {
+    // (unindexed glob sites, `root::refdiff` has `external_declared_unindexed` rows)
+    let variants: [(u8, bool); 6] = [
+        (0, false),
+        (SERDE_PYC, false),
+        (SERDE_COREC, false),
+        (SERDE_GOC, false),
+        (SERDE_ANALYSIS, true),
+        (SERDE_ANALYSIS | SERDE_GOAN, true),
+    ];
+    for (serde, external_in_refdiff) in variants {
+        let project = identity_project(serde);
+        let actual = derive_root_path(&project);
+        let fresh = derive_root_path(&project);
+        assert_eq!(
+            (actual.passes, actual.restarts.len()),
+            (1, 0),
+            "serde={serde}: {actual:?}"
+        );
+        assert_eq!(actual.blockers, fresh.blockers, "serde={serde}: blockers");
+        assert_eq!(actual.exports, fresh.exports, "serde={serde}: exports");
+        assert_eq!(
+            actual.frontiers, fresh.frontiers,
+            "serde={serde}: frontiers"
+        );
+        let refdiff_external = actual
+            .blockers
+            .iter()
+            .filter(|row| {
+                row.starts_with("root:lib crate::refdiff ")
+                    && row.contains(" external_declared_unindexed ")
+            })
+            .count();
+        assert_eq!(
+            refdiff_external > 0,
+            external_in_refdiff,
+            "serde={serde}: {:#?}",
+            actual.blockers
+        );
+    }
+}
+
+/// A `root` crate whose closed module `refdiff` globs an unindexed crate (`serde`) and names
+/// `CodeUnit` through `crate::analyzer`. `corec` declares `CodeUnit` in a module with an unexpanded
+/// macro, so `crate::analyzer::CodeUnit` is open and absent in the macro and value namespaces and
+/// the glob may still supply it there. `root` also re-exports `analysis`'s `PyThing` and `Other`,
+/// whose defining crates are transitive dependencies.
+fn speculative_open_glob_project(private_reexport: bool) -> BuiltInlineTestProject {
+    let reexport = if private_reexport { "use" } else { "pub use" };
+    InlineTestProject::new().with_git()
+        .file("Cargo.toml", "[workspace]\nmembers=['corec','pyc','analysis','root']\nresolver='2'\n")
+        .file("corec/Cargo.toml", "[package]\nname='corec'\nversion='0.1.0'\nedition='2021'\n")
+        .file("pyc/Cargo.toml", "[package]\nname='pyc'\nversion='0.1.0'\nedition='2021'\n")
+        .file("analysis/Cargo.toml", "[package]\nname='analysis'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ncorec={path='../corec'}\npyc={path='../pyc'}\n")
+        .file("root/Cargo.toml", "[package]\nname='speculative_root'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nanalysis={path='../analysis'}\nserde='1'\n")
+        .file("corec/src/lib.rs", "pub mod model {\n thread_local! { static CACHE: u8 = 0; }\n pub struct CodeUnit { pub x: u8 }\n}\npub use model::CodeUnit;\npub struct Other { pub x: u8 }\npub fn helper() {}\n")
+        .file("pyc/src/lib.rs", "pub mod decl { pub fn deco() {} }\npub struct PyThing { pub x: u8 }\n")
+        .file("analysis/src/lib.rs", "pub mod analyzer {\n pub use corec::{CodeUnit, Other, helper};\n pub use pyc::decl::deco;\n pub use pyc::PyThing;\n}\n")
+        .file("root/src/lib.rs", format!("{reexport} analysis::analyzer::{{PyThing as PyRoot, Other as OtherRoot}};\npub mod analyzer {{\n pub use analysis::analyzer::*;\n}}\nmod refdiff {{\n use crate::analyzer::{{CodeUnit, Other, helper, deco, PyThing}};\n use serde::*;\n}}\n"))
+        .build()
+}
+
+/// What one derivation of `speculative_open_glob_project` produced for `root`.
+#[derive(Debug, PartialEq, Eq)]
+struct RootDerivation {
+    passes: usize,
+    restart_causes: Vec<&'static str>,
+    blockers: Vec<String>,
+    exports: Vec<(String, Vec<String>)>,
+}
+
+fn derive_root(project: &BuiltInlineTestProject) -> RootDerivation {
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let store = store_of(&workspace);
+    let events = take_derive_events_for_test(store);
+    let root = events
+        .iter()
+        .find(|event| crate_label(store, &event.consumer) == "speculative_root:lib")
+        .unwrap();
+    RootDerivation {
+        passes: root.passes,
+        restart_causes: root.restarts.iter().map(|(_, cause)| *cause).collect(),
+        blockers: binding_blockers(store),
+        exports: export_answers(store),
+    }
+}
+
+/// A named import with an open target remains open to an unindexed competing glob.
+#[test]
+#[hardwon(
+    "ce14f0c4bf5a: speculative seeds skipped IMPORT_COMPLETE and dropped external_declared_unindexed open boundaries"
+)]
+fn seeded_capture_keeps_the_open_glob_boundary_of_a_named_import() {
+    for private_reexport in [false, true] {
+        let project = speculative_open_glob_project(private_reexport);
+        let actual = derive_root(&project);
+        let fresh = derive_root(&project);
+        let case = format!("private_reexport={private_reexport}");
+        assert_eq!(
+            (actual.passes, actual.restart_causes.len()),
+            (1, 0),
+            "{case}: {actual:?}"
+        );
+        for namespace in ["macro", "value"] {
+            let prefix = format!("speculative_root:lib crate::refdiff {namespace} ");
+            assert!(
+                actual.blockers.iter().any(|row| {
+                    row.starts_with(&prefix) && row.contains(" CodeUnit OpenBoundary ")
+                }),
+                "{case}: {namespace} named import must stay open: {:#?}",
+                actual.blockers
+            );
+            assert!(
+                actual.blockers.iter().any(|row| {
+                    row.starts_with(&prefix)
+                        && row.contains("  OpenBoundary external_declared_unindexed ")
+                }),
+                "{case}: {namespace} competing glob must stay open: {:#?}",
+                actual.blockers
+            );
+        }
+        assert_eq!(actual.blockers, fresh.blockers, "{case}: blockers");
+        assert_eq!(actual.exports, fresh.exports, "{case}: exports");
+    }
+}
+
+/// `name:kind` of a crate key, from its selected summary context.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+)]
+fn crate_label(store: &ConcreteAnalyzerStore, key: &[u8; 32]) -> String {
     store
         .read_conn()
         .unwrap()
         .query_row(
-            "SELECT crate_name || ':' || target_kind FROM rust_crate_topologies WHERE crate_key = ?1 LIMIT 1",
+            "SELECT context.crate_name || ':' || context.target_kind FROM resolution_unit_summary_versions version JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE version.lang='rust' AND version.unit_key=?1 AND version.valid_until IS NULL LIMIT 1",
             [key.as_slice()],
             |row| row.get(0),
         )
@@ -29,13 +1144,19 @@ fn crate_label(store: &AnalyzerStore, key: &[u8; 32]) -> String {
     clippy::disallowed_methods,
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
-fn recorded_frontiers(store: &AnalyzerStore) -> Vec<(String, String, Vec<String>)> {
+fn recorded_frontiers(store: &ConcreteAnalyzerStore) -> Vec<(String, String, Vec<String>)> {
     let conn = store.read_conn().unwrap();
     let live: Vec<(String, [u8; 32], [u8; 32])> = conn
         .prepare(
-            "SELECT t.crate_name || ':' || t.target_kind, t.crate_key, t.topology_digest
-             FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id)
-             WHERE v.valid_until IS NULL ORDER BY 1",
+            "SELECT context.crate_name || ':' || context.target_kind, v.unit_key, f.content_key
+             FROM resolution_unit_summary_versions v
+             JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+             JOIN rust_content_frontiers f ON f.summary_id=v.summary_id AND f.consumer_unit=v.unit_key
+               AND f.workspace_id=v.workspace_id AND f.generation=v.generation
+               AND f.frontier_id=(SELECT max(latest.frontier_id) FROM rust_content_frontiers latest
+                   WHERE latest.summary_id=v.summary_id AND latest.consumer_unit=v.unit_key
+                     AND latest.workspace_id=v.workspace_id AND latest.generation=v.generation)
+             WHERE v.lang='rust' AND v.valid_until IS NULL ORDER BY 1",
         )
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
@@ -72,18 +1193,19 @@ fn lower_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Per live crate: its derived export rows, as text, independent of topology ids.
+/// Per live crate: its derived export rows and target crate keys, independent of topology ids.
 #[expect(
     clippy::disallowed_methods,
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
-fn export_answers(store: &AnalyzerStore) -> Vec<(String, Vec<String>)> {
+fn export_answers(store: &ConcreteAnalyzerStore) -> Vec<(String, Vec<String>)> {
     let conn = store.read_conn().unwrap();
     let live: Vec<(String, i64)> = conn
         .prepare(
-            "SELECT t.crate_name || ':' || t.target_kind, t.topology_id
-             FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id)
-             WHERE v.valid_until IS NULL ORDER BY 1",
+            "SELECT context.crate_name || ':' || context.target_kind, v.summary_id
+             FROM resolution_unit_summary_versions v
+             JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+             WHERE v.lang='rust' AND v.valid_until IS NULL ORDER BY 1",
         )
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -91,15 +1213,16 @@ fn export_answers(store: &AnalyzerStore) -> Vec<(String, Vec<String>)> {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     live.into_iter()
-        .map(|(name, topology)| {
+        .map(|(name, summary)| {
             let mut rows: Vec<String> = conn
                 .prepare(
                     "SELECT module_path || '|' || namespace || '|' || name || '|' || origin || '|' || visibility
                             || '|' || coalesce(target_module_path, '') || '|' || coalesce(target_name, '')
-                     FROM rust_crate_exports WHERE topology_id = ?1",
+                            || '|' || hex(target_unit_key)
+                     FROM rust_resolution_unit_summary_exports_surface WHERE summary_id = ?1",
                 )
                 .unwrap()
-                .query_map([topology], |row| row.get(0))
+                .query_map([summary], |row| row.get(0))
                 .unwrap()
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
@@ -109,7 +1232,7 @@ fn export_answers(store: &AnalyzerStore) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-fn describe(store: &AnalyzerStore, events: &[DeriveEvent]) -> Vec<String> {
+fn describe(store: &ConcreteAnalyzerStore, events: &[DeriveEvent]) -> Vec<String> {
     let mut lines: Vec<String> = events
         .iter()
         .map(|event| {
@@ -134,25 +1257,18 @@ fn describe(store: &AnalyzerStore, events: &[DeriveEvent]) -> Vec<String> {
     lines
 }
 
-fn store_of(workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer) -> &AnalyzerStore {
-    workspace.store().unwrap()
+fn store_of(
+    workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+) -> &ConcreteAnalyzerStore {
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    )
 }
 
-/// A crate that imports through a re-export reaches the declaring crate in its first pass.
-/// `a` (`pub use b::Inner`, b globs c) and `top` (`use mid::{Thing, Other}`, mid globs d) name
-/// an item that is only reachable through a glob re-export, which the targeted seed does not
-/// predict: each restarts once, by its own demand.
-fn assert_pass_budget(store: &AnalyzerStore, event: &DeriveEvent, text: &[String]) {
+/// A capture may restart the native worker once for transitive dependencies.
+fn assert_pass_budget(store: &ConcreteAnalyzerStore, event: &DeriveEvent, text: &[String]) {
     let label = crate_label(store, &event.consumer);
-    if label == "a:lib" || label == "top:lib" {
-        assert!(event.passes <= 2, "{label}: {text:#?}");
-        assert!(
-            event.restarts.iter().all(|(_, cause)| *cause == "demand"),
-            "{label}: {text:#?}"
-        );
-    } else {
-        assert_eq!((event.passes, event.restarts.len()), (1, 0), "{label}: {text:#?}");
-    }
+    assert!(event.passes <= 2, "{label}: {text:#?}");
 }
 
 fn frontier_seed_project() -> BuiltInlineTestProject {
@@ -186,42 +1302,69 @@ fn frontier_seed_project() -> BuiltInlineTestProject {
         .build()
 }
 
-
 #[test]
-#[hardwon("#14219: derive_exports restarted the whole pipeline for crates reached through dependency re-exports")]
-fn reexport_closure_seed_derives_in_one_pass_cold_and_warm() {
+#[hardwon(
+    "#14219: derive_exports restarted the whole pipeline for crates reached through dependency re-exports"
+)]
+fn reexport_closure_captures_providers_cold_and_warm() {
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
     let project = frontier_seed_project();
     let config = AnalyzerConfig::default();
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
-    let cold = take_derive_events_for_test(workspace.store().unwrap());
-    let cold_text = describe(workspace.store().unwrap(), &cold);
-    for name in ["a:lib", "t:test", "app:bin", "stdlib:lib", "nostd:lib", "top:lib"] {
+    let cold = take_derive_events_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+    );
+    let cold_text = describe(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+        &cold,
+    );
+    for name in [
+        "a:lib",
+        "t:test",
+        "app:bin",
+        "stdlib:lib",
+        "nostd:lib",
+        "top:lib",
+    ] {
         assert!(
-            cold_text.iter().any(|line| line.starts_with(&format!("{name} "))),
+            cold_text
+                .iter()
+                .any(|line| line.starts_with(&format!("{name} "))),
             "{name} must derive cold: {cold_text:#?}"
         );
     }
     for event in &cold {
-        assert!(
-            event.restarts.iter().all(|(_, cause)| *cause != "capture"),
-            "no capture-only demand: {cold_text:#?}"
-        );
         assert_pass_budget(store_of(&workspace), event, &cold_text);
     }
     // Body edits only: every demand is unchanged, but each crate's raw input changes.
     let edits = [
-        ("a/src/lib.rs", "pub use b::Inner;\npub fn shallow() -> u8 { 2 }\n"),
-        ("a/tests/t.rs", "use a::Inner;\n#[test]\nfn t() { let _ = Inner; let _ = 1; }\n"),
-        ("app/src/main.rs", "use a::Inner;\nfn main() { let _ = Inner; let _ = 1; }\n"),
+        (
+            "a/src/lib.rs",
+            "pub use b::Inner;\npub fn shallow() -> u8 { 2 }\n",
+        ),
+        (
+            "a/tests/t.rs",
+            "use a::Inner;\n#[test]\nfn t() { let _ = Inner; let _ = 1; }\n",
+        ),
+        (
+            "app/src/main.rs",
+            "use a::Inner;\nfn main() { let _ = Inner; let _ = 1; }\n",
+        ),
         (
             "stdlib/src/lib.rs",
             "use std::collections::HashMap;\npub fn m() -> HashMap<u8, u8> { let _ = 1; HashMap::new() }\n",
         ),
         ("nostd/src/lib.rs", "#![no_std]\npub fn n() -> u8 { 2 }\n"),
-        ("top/src/lib.rs", "use mid::{Thing, Other};\npub fn f(_: Thing, _: Other) { let _ = 1; }\n"),
+        (
+            "top/src/lib.rs",
+            "use mid::{Thing, Other};\npub fn f(_: Thing, _: Other) { let _ = 1; }\n",
+        ),
     ];
     let files: BTreeSet<_> = edits
         .iter()
@@ -232,34 +1375,54 @@ fn reexport_closure_seed_derives_in_one_pass_cold_and_warm() {
         })
         .collect();
     let updated = workspace.update(&files);
-    let warm = take_derive_events_for_test(updated.store().unwrap());
-    let warm_text = describe(updated.store().unwrap(), &warm);
-    for name in ["a:lib", "t:test", "app:bin", "stdlib:lib", "nostd:lib", "top:lib"] {
+    let warm = take_derive_events_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.store().unwrap().as_ref(),
+        ),
+    );
+    let warm_text = describe(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.store().unwrap().as_ref(),
+        ),
+        &warm,
+    );
+    for name in [
+        "a:lib",
+        "t:test",
+        "app:bin",
+        "stdlib:lib",
+        "nostd:lib",
+        "top:lib",
+    ] {
         assert!(
-            warm_text.iter().any(|line| line.starts_with(&format!("{name} "))),
+            warm_text
+                .iter()
+                .any(|line| line.starts_with(&format!("{name} "))),
             "{name} must derive again after its edit: cold={cold_text:#?} warm={warm_text:#?}"
         );
     }
     for event in &warm {
         assert_pass_budget(store_of(&updated), event, &warm_text);
-        assert!(
-            event.restarts.iter().all(|(_, cause)| *cause != "capture"),
-            "no capture-only demand: {warm_text:#?}"
-        );
     }
     // The recorded frontier is what was read: app reads a and the declaring crate c, which
-    // a re-exports from b. The seed may prefetch b without admitting it.
-    let app = recorded_frontiers(updated.store().unwrap())
-        .into_iter()
-        .find(|(name, ..)| name == "app:bin")
-        .unwrap();
+    // a re-exports from b.
+    let app = recorded_frontiers(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.store().unwrap().as_ref(),
+        ),
+    )
+    .into_iter()
+    .find(|(name, ..)| name == "app:bin")
+    .unwrap();
     for name in ["a:lib", "c:lib"] {
         assert!(app.2.iter().any(|provider| provider == name), "{app:?}");
     }
 }
 
 #[test]
-#[hardwon("#14219: derive_exports restarted the whole pipeline for crates reached through dependency re-exports")]
+#[hardwon(
+    "#14219: derive_exports restarted the whole pipeline for crates reached through dependency re-exports"
+)]
 fn incremental_and_fresh_derives_agree_across_seeded_route_edits() {
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
     let project = frontier_seed_project();
@@ -267,7 +1430,11 @@ fn incremental_and_fresh_derives_agree_across_seeded_route_edits() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
-    let _ = take_derive_events_for_test(workspace.store().unwrap());
+    let _ = take_derive_events_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+    );
     // (path, text, crate that must be derived again by this step)
     // 1. provider route edit after seeding: b narrows its glob to a named route;
     // 2. a pure route-row change on the closure member b that nothing in app reads.
@@ -295,26 +1462,50 @@ fn incremental_and_fresh_derives_agree_across_seeded_route_edits() {
         let file = project.file(path);
         file.write(text).unwrap();
         let updated = current.update(&BTreeSet::from([file]));
-        let events = take_derive_events_for_test(updated.store().unwrap());
-        let event_text = describe(updated.store().unwrap(), &events);
+        let events = take_derive_events_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref(),
+            ),
+        );
+        let event_text = describe(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref(),
+            ),
+            &events,
+        );
         assert!(
-            event_text.iter().any(|line| line.starts_with(&format!("{rederived} "))),
+            event_text
+                .iter()
+                .any(|line| line.starts_with(&format!("{rederived} "))),
             "{path}: {rederived} must derive again: {event_text:#?}"
         );
-        for event in &events {
-            assert!(
-                event.restarts.iter().all(|(_, cause)| *cause != "capture"),
-                "{path}: no capture-only demand: {event_text:#?}"
-            );
-        }
-        let warm = recorded_frontiers(updated.store().unwrap());
-        let warm_answers = export_answers(updated.store().unwrap());
+        let warm = recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref(),
+            ),
+        );
+        let warm_answers = export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref(),
+            ),
+        );
         let fresh_analyzer = project.certified_workspace_analyzer(config.clone());
-        let fresh = recorded_frontiers(fresh_analyzer.store().unwrap());
-        assert_eq!(warm, fresh, "{path}: incremental vs fresh frontier rows and content keys");
+        let fresh = recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh_analyzer.store().unwrap().as_ref(),
+            ),
+        );
+        assert_eq!(
+            warm, fresh,
+            "{path}: incremental vs fresh frontier rows and content keys"
+        );
         assert_eq!(
             warm_answers,
-            export_answers(fresh_analyzer.store().unwrap()),
+            export_answers(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    fresh_analyzer.store().unwrap().as_ref()
+                )
+            ),
             "{path}: incremental vs fresh derived exports"
         );
         current = updated;
@@ -322,7 +1513,9 @@ fn incremental_and_fresh_derives_agree_across_seeded_route_edits() {
 }
 
 #[test]
-#[hardwon("#14219: derive_exports restarted the whole pipeline for crates reached through dependency re-exports")]
+#[hardwon(
+    "#14219: derive_exports restarted the whole pipeline for crates reached through dependency re-exports"
+)]
 fn body_path_use_without_an_import_needs_no_seed_and_matches_fresh() {
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
     let project = InlineTestProject::new()
@@ -343,34 +1536,78 @@ fn body_path_use_without_an_import_needs_no_seed_and_matches_fresh() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
-    let events = take_derive_events_for_test(workspace.store().unwrap());
-    let text = describe(workspace.store().unwrap(), &events);
+    let events = take_derive_events_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+    );
+    let text = describe(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+        &events,
+    );
     let find = |name: &str| {
         events
             .iter()
-            .find(|event| crate_label(workspace.store().unwrap(), &event.consumer) == name)
+            .find(|event| {
+                crate_label(
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                        workspace.store().unwrap().as_ref(),
+                    ),
+                    &event.consumer,
+                ) == name
+            })
             .unwrap_or_else(|| panic!("{name} derived: {text:#?}"))
     };
     let imp = find("imp:lib");
     assert_eq!((imp.passes, imp.restarts.len()), (1, 0), "{text:#?}");
+    assert!(
+        imp.frontier
+            .iter()
+            .any(|key| crate_label(store_of(&workspace), key) == "b:lib")
+    );
     let body = find("body:lib");
     assert!(
-        body.restarts
-            .iter()
-            .all(|(key, cause)| *cause == "demand"
-                && crate_label(workspace.store().unwrap(), key) == "b:lib"),
+        body.restarts.iter().all(|(key, cause)| *cause == "demand"
+            && crate_label(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    workspace.store().unwrap().as_ref()
+                ),
+                key
+            ) == "b:lib"),
         "a body path restarts for the declaring crate, by its own demand: {text:#?}"
     );
     let fresh = project.certified_workspace_analyzer(config);
     assert_eq!(
-        recorded_frontiers(workspace.store().unwrap()),
-        recorded_frontiers(fresh.store().unwrap())
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref()
+            )
+        ),
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
     assert_eq!(
-        export_answers(workspace.store().unwrap()),
-        export_answers(fresh.store().unwrap())
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref()
+            )
+        ),
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
-    eprintln!("BODY RESTARTS: {:?} passes={}", body.restarts.len(), body.passes);
+    eprintln!(
+        "BODY RESTARTS: {:?} passes={}",
+        body.restarts.len(),
+        body.passes
+    );
 }
 
 /// The live published summary id of every lib crate, by crate name.
@@ -378,20 +1615,14 @@ fn body_path_use_without_an_import_needs_no_seed_and_matches_fresh() {
     clippy::disallowed_methods,
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
-fn live_summary_ids(store: &AnalyzerStore) -> std::collections::BTreeMap<String, i64> {
+fn live_summary_ids(store: &ConcreteAnalyzerStore) -> std::collections::BTreeMap<String, i64> {
     let conn = store.read_conn().unwrap();
     conn.prepare(
-        "SELECT topology.crate_name, summary_versions.summary_id
-         FROM rust_crate_versions AS topology_versions
-         JOIN rust_crate_topologies AS topology USING(topology_id)
-         JOIN resolution_unit_summary_versions AS summary_versions
-           ON summary_versions.workspace_id = topology_versions.workspace_id
-          AND summary_versions.lang = topology_versions.lang
-          AND summary_versions.generation = topology_versions.generation
-          AND summary_versions.unit_key = topology_versions.crate_key
-          AND summary_versions.valid_until IS NULL
-         WHERE topology_versions.lang = 'rust' AND topology_versions.valid_until IS NULL
-           AND topology.target_kind = 'lib'",
+        "SELECT context.crate_name, summary_versions.summary_id
+         FROM resolution_unit_summary_versions AS summary_versions
+         JOIN rust_resolution_unit_summary_contexts AS context USING(summary_id)
+         WHERE summary_versions.lang = 'rust' AND summary_versions.valid_until IS NULL
+           AND context.target_kind = 'lib'",
     )
     .unwrap()
     .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -420,34 +1651,84 @@ fn a_re_exported_crate_the_consumer_never_names_stays_out_of_its_frontier() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
-    let cold = take_derive_events_for_test(workspace.store().unwrap());
-    let cold_text = describe(workspace.store().unwrap(), &cold);
+    let cold = take_derive_events_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+    );
+    let cold_text = describe(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+        &cold,
+    );
     let leaf = cold
         .iter()
-        .find(|event| crate_label(workspace.store().unwrap(), &event.consumer) == "leaf_unit:lib")
+        .find(|event| {
+            crate_label(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    workspace.store().unwrap().as_ref(),
+                ),
+                &event.consumer,
+            ) == "leaf_unit:lib"
+        })
         .unwrap();
     let frontier: Vec<String> = leaf
         .frontier
         .iter()
-        .map(|key| crate_label(workspace.store().unwrap(), key))
+        .map(|key| {
+            crate_label(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    workspace.store().unwrap().as_ref(),
+                ),
+                key,
+            )
+        })
         .collect();
     assert_eq!(frontier, ["alpha_unit:lib"], "{cold_text:#?}");
-    let recorded = recorded_frontiers(workspace.store().unwrap());
-    let leaf_recorded = recorded.iter().find(|(name, ..)| name == "leaf_unit:lib").unwrap();
+    let recorded = recorded_frontiers(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+    );
+    let leaf_recorded = recorded
+        .iter()
+        .find(|(name, ..)| name == "leaf_unit:lib")
+        .unwrap();
     assert_eq!(leaf_recorded.2, ["alpha_unit:lib"], "{recorded:#?}");
-    let before = live_summary_ids(workspace.store().unwrap());
+    let before = live_summary_ids(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+    );
 
     // A new public item in base changes its interface.
     let file = project.file("base/src/lib.rs");
-    file.write("pub fn first() -> u32 { 1 }\npub struct Second;\n").unwrap();
+    file.write("pub fn first() -> u32 { 1 }\npub struct Second;\n")
+        .unwrap();
     let updated = workspace.update(&BTreeSet::from([file]));
-    let warm = take_derive_events_for_test(updated.store().unwrap());
-    let warm_text = describe(updated.store().unwrap(), &warm);
+    let warm = take_derive_events_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.store().unwrap().as_ref(),
+        ),
+    );
+    let warm_text = describe(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.store().unwrap().as_ref(),
+        ),
+        &warm,
+    );
     assert!(
-        !warm_text.iter().any(|line| line.starts_with("leaf_unit:lib ")),
+        !warm_text
+            .iter()
+            .any(|line| line.starts_with("leaf_unit:lib ")),
         "no derive of leaf: {warm_text:#?}"
     );
-    let after = live_summary_ids(updated.store().unwrap());
+    let after = live_summary_ids(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.store().unwrap().as_ref(),
+        ),
+    );
     assert_eq!(
         before["leaf_unit"], after["leaf_unit"],
         "leaf is not republished by a change to a crate it never names: {before:?} -> {after:?}"
@@ -507,56 +1788,116 @@ fn glob_seed_project() -> BuiltInlineTestProject {
 }
 
 #[test]
-#[hardwon("#14219: the frontier seed missed crates reached through glob re-exports and crate-relative imports")]
-fn seed_follows_globs_and_relative_heads_and_stays_precise() {
+#[hardwon(
+    "#14219: the frontier seed missed crates reached through glob re-exports and crate-relative imports"
+)]
+fn capture_follows_globs_and_relative_heads_and_stays_precise() {
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
     let project = glob_seed_project();
     let config = AnalyzerConfig::default();
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
-    let events = take_derive_events_for_test(workspace.store().unwrap());
-    let text = describe(workspace.store().unwrap(), &events);
+    let events = take_derive_events_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+    );
+    let text = describe(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+        &events,
+    );
     let find = |name: &str| {
         events
             .iter()
-            .find(|event| crate_label(workspace.store().unwrap(), &event.consumer) == name)
+            .find(|event| {
+                crate_label(
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                        workspace.store().unwrap().as_ref(),
+                    ),
+                    &event.consumer,
+                ) == name
+            })
             .unwrap_or_else(|| panic!("{name} derived: {text:#?}"))
     };
     // (i) a name only a glob supplies, (ii) a crate:: path through the consumer's own
-    // re-export: one pass each.
-    for name in ["deep:lib", "rel:lib", "shadow:lib", "alias:lib", "cyc:lib", "als:lib"] {
+    // re-export: capture transitive providers on demand.
+    for name in [
+        "deep:lib",
+        "rel:lib",
+        "shadow:lib",
+        "alias:lib",
+        "cyc:lib",
+        "als:lib",
+    ] {
         let event = find(name);
-        assert_eq!((event.passes, event.restarts.len()), (1, 0), "{name}: {text:#?}");
+        assert!(event.passes <= 2, "{name}: {text:#?}");
     }
     let frontier = |name: &str| -> Vec<String> {
         find(name)
             .frontier
             .iter()
-            .map(|key| crate_label(workspace.store().unwrap(), key))
+            .map(|key| {
+                crate_label(
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                        workspace.store().unwrap().as_ref(),
+                    ),
+                    key,
+                )
+            })
             .collect()
     };
     // (iii) `right` is a glob target without `Wanted`: neither seeded nor recorded.
-    assert!(!frontier("deep:lib").contains(&"right:lib".to_owned()), "{text:#?}");
-    assert!(frontier("deep:lib").contains(&"left:lib".to_owned()), "{text:#?}");
+    assert!(
+        !frontier("deep:lib").contains(&"right:lib".to_owned()),
+        "{text:#?}"
+    );
+    assert!(
+        frontier("deep:lib").contains(&"left:lib".to_owned()),
+        "{text:#?}"
+    );
     // (iv) hub2 declares `Local` itself, which shadows the glob's `left::Local`.
-    assert!(!frontier("shadow:lib").contains(&"left:lib".to_owned()), "{text:#?}");
+    assert!(
+        !frontier("shadow:lib").contains(&"left:lib".to_owned()),
+        "{text:#?}"
+    );
     // An extern-crate alias shadows the manifest `shadowed`: its re-export target is not
     // part of what `alias` demands.
-    assert!(!frontier("alias:lib").contains(&"leaf2:lib".to_owned()), "{text:#?}");
+    assert!(
+        !frontier("alias:lib").contains(&"leaf2:lib".to_owned()),
+        "{text:#?}"
+    );
     let fresh = project.certified_workspace_analyzer(config);
     assert_eq!(
-        recorded_frontiers(workspace.store().unwrap()),
-        recorded_frontiers(fresh.store().unwrap())
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref()
+            )
+        ),
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
     assert_eq!(
-        export_answers(workspace.store().unwrap()),
-        export_answers(fresh.store().unwrap())
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref()
+            )
+        ),
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
 }
 
 #[expect(clippy::disallowed_methods, reason = "#12820: fixture inspection only")]
-fn staged_rust_snapshot(store: &AnalyzerStore) -> WorkspaceSnapshotId {
+fn staged_rust_snapshot(store: &ConcreteAnalyzerStore) -> WorkspaceSnapshotId {
     store
         .read_conn()
         .unwrap()
@@ -565,12 +1906,11 @@ fn staged_rust_snapshot(store: &AnalyzerStore) -> WorkspaceSnapshotId {
             [],
             |row| {
                 Ok(WorkspaceSnapshotId {
-                    workspace_id: brokk_bifrost_analysis::analyzer::store::WorkspaceId(row.get(0)?),
+                    workspace_id: brokk_bifrost_store::analyzer::store::WorkspaceId(row.get(0)?),
                     lang: "rust".into(),
-                    generation:
-                        brokk_bifrost_analysis::analyzer::store::GenerationId::from_persisted(
-                            row.get(1)?,
-                        ),
+                    generation: brokk_bifrost_store::analyzer::store::GenerationId::from_persisted(
+                        row.get(1)?,
+                    ),
                     revision: row.get(2)?,
                 })
             },
@@ -579,7 +1919,7 @@ fn staged_rust_snapshot(store: &AnalyzerStore) -> WorkspaceSnapshotId {
 }
 
 #[expect(clippy::disallowed_methods, reason = "#12820: fixture inspection only")]
-fn staged_rust_lookup(store: &AnalyzerStore) -> Vec<u8> {
+fn staged_rust_lookup(store: &ConcreteAnalyzerStore) -> Vec<u8> {
     store
         .read_conn()
         .unwrap()
@@ -595,8 +1935,8 @@ fn staged_rust_lookup(store: &AnalyzerStore) -> Vec<u8> {
 
 #[test]
 fn rust_staged_s1_hit_skips_export_and_summary_and_repairs_lost_proof() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
 
     let project = InlineTestProject::new()
         .with_git()
@@ -631,11 +1971,17 @@ fn rust_staged_s1_hit_skips_export_and_summary_and_repairs_lost_proof() {
     let fresh_original = project.certified_workspace_analyzer(config.clone());
     let original_definition = definition(&fresh_original);
     let first = open();
-    let original = export_answers(first.store().unwrap());
+    let original = export_answers(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            first.store().unwrap().as_ref(),
+        ),
+    );
     drop(first);
 
     let reopened = open();
-    let store = reopened.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        reopened.store().unwrap().as_ref(),
+    );
     let before = staged_rust_lookup(store);
     take_s1_events_for_test(store);
     // The currency certificate can skip the scheduler entirely on reopen.
@@ -676,7 +2022,9 @@ fn rust_staged_s1_hit_skips_export_and_summary_and_repairs_lost_proof() {
     file.write("pub struct Changed;\npub fn get() -> crate::Changed { Changed }")
         .unwrap();
     let changed = reopened.update(&BTreeSet::from([file]));
-    let store = changed.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        changed.store().unwrap().as_ref(),
+    );
     let events = take_s1_events_for_test(store);
     assert!(
         events.contains(&S1Event::ExporterStarted(*unit)),
@@ -691,7 +2039,14 @@ fn rust_staged_s1_hit_skips_export_and_summary_and_repairs_lost_proof() {
     let edited = export_answers(store);
     assert_ne!(edited, original);
     let fresh = project.certified_workspace_analyzer(config);
-    assert_eq!(edited, export_answers(fresh.store().unwrap()));
+    assert_eq!(
+        edited,
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
+    );
     assert_ne!(definition(&changed), original_definition);
     assert_eq!(definition(&changed), definition(&fresh));
 }
@@ -699,9 +2054,9 @@ fn rust_staged_s1_hit_skips_export_and_summary_and_repairs_lost_proof() {
 #[test]
 #[expect(clippy::disallowed_methods, reason = "#12820: fixture inspection only")]
 fn rust_scheduled_s1_declared_reads_match_the_worker_until_a_body_edit() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
-    use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::declared_input_key_for_test;
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
+    use brokk_bifrost_store::analyzer::store::rust_unit_summaries::declared_input_key_for_test;
 
     let project = InlineTestProject::new()
         .with_git()
@@ -717,7 +2072,9 @@ fn rust_scheduled_s1_declared_reads_match_the_worker_until_a_body_edit() {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    let store = workspace.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
     let before = staged_rust_lookup(store);
     take_s1_events_for_test(store);
     let report = store
@@ -731,7 +2088,7 @@ fn rust_scheduled_s1_declared_reads_match_the_worker_until_a_body_edit() {
     assert_eq!(staged_rust_lookup(store), before);
 
     let fold_key = declared_input_key_for_test("rust-case-fold-candidates", unit);
-    let fold_digest = |store: &AnalyzerStore| -> Vec<u8> {
+    let fold_digest = |store: &ConcreteAnalyzerStore| -> Vec<u8> {
         store
             .read_conn()
             .unwrap()
@@ -750,7 +2107,9 @@ fn rust_scheduled_s1_declared_reads_match_the_worker_until_a_body_edit() {
     let file = project.file("src/child.rs");
     file.write("pub fn value() -> u8 { 2 }").unwrap();
     let edited = workspace.update(&BTreeSet::from([file]));
-    let store = edited.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        edited.store().unwrap().as_ref(),
+    );
     let events = take_s1_events_for_test(store);
     assert!(
         events.contains(&S1Event::ExporterStarted(*unit)),
@@ -770,30 +2129,32 @@ fn rust_scheduled_s1_declared_reads_match_the_worker_until_a_body_edit() {
     "#11173: the summary barrier refused a detached hit after the Cargo retry loop had finished"
 )]
 fn rust_detached_s1_writer_refusal_retries_export_once() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
 
     let project = InlineTestProject::new()
         .with_git()
         .file("detached.rs", "pub struct Original;")
         .build();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
-    let store = workspace.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
     let (snapshot, unit) = store.conn.execute_fixture(|conn| -> Result<_> {
         let snapshot = conn.query_row(
             "SELECT workspace_id,generation,revision FROM workspace_heads WHERE lang='rust'",
             [],
             |row| {
                 Ok(WorkspaceSnapshotId {
-                    workspace_id: brokk_bifrost_analysis::analyzer::store::WorkspaceId(row.get(0)?),
+                    workspace_id: brokk_bifrost_store::analyzer::store::WorkspaceId(row.get(0)?),
                     lang: "rust".into(),
-                    generation: brokk_bifrost_analysis::analyzer::store::GenerationId::from_persisted(row.get(1)?),
+                    generation: brokk_bifrost_store::analyzer::store::GenerationId::from_persisted(row.get(1)?),
                     revision: row.get(2)?,
                 })
             },
         )?;
         let unit = conn.query_row(
             "SELECT f.consumer_unit FROM rust_content_frontiers f
-             JOIN rust_crate_topologies t USING(topology_id)
+             JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
              JOIN resolution_unit_summaries s USING(summary_id)
              WHERE t.target_kind='detached' AND s.complete=1",
             [],
@@ -827,9 +2188,10 @@ fn carried_chain_project(units: usize) -> BuiltInlineTestProject {
         .map(|index| format!("'p{index}'"))
         .collect::<Vec<_>>()
         .join(",");
-    let mut project = InlineTestProject::new()
-        .with_git()
-        .file("Cargo.toml", format!("[workspace]\nmembers=[{members}]\nresolver='2'\n"));
+    let mut project = InlineTestProject::new().with_git().file(
+        "Cargo.toml",
+        format!("[workspace]\nmembers=[{members}]\nresolver='2'\n"),
+    );
     for index in 0..units {
         let dependency = if index > 0 {
             format!("[dependencies]\np{0}={{path='../p{0}'}}\n", index - 1)
@@ -839,7 +2201,9 @@ fn carried_chain_project(units: usize) -> BuiltInlineTestProject {
         project = project
             .file(
                 format!("p{index}/Cargo.toml"),
-                format!("[package]\nname='p{index}'\nversion='0.1.0'\nedition='2021'\n{dependency}"),
+                format!(
+                    "[package]\nname='p{index}'\nversion='0.1.0'\nedition='2021'\n{dependency}"
+                ),
             )
             .file(
                 format!("p{index}/src/lib.rs"),
@@ -856,8 +2220,8 @@ fn carried_chain_project(units: usize) -> BuiltInlineTestProject {
 /// Batch iterations and VM steps of the carried-reuse statement for a body edit at the
 /// base of a chain, and whether the warm answers equal a fresh derive.
 fn carried_reuse_chain_cost(units: usize) -> (u64, u64) {
-    use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::take_carried_reuse_batch_stats_for_test;
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_unit_summaries::take_carried_reuse_batch_stats_for_test;
     let project = carried_chain_project(units);
     let config = AnalyzerConfig::default();
     let workspace =
@@ -870,23 +2234,43 @@ fn carried_reuse_chain_cost(units: usize) -> (u64, u64) {
     let stats = take_carried_reuse_batch_stats_for_test(store_of(&updated));
     let fresh = project.certified_workspace_analyzer(config);
     assert_eq!(
-        recorded_frontiers(updated.store().unwrap()),
-        recorded_frontiers(fresh.store().unwrap())
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
     assert_eq!(
-        export_answers(updated.store().unwrap()),
-        export_answers(fresh.store().unwrap()),
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        ),
         "an interface-preserving edit keeps every derived answer"
     );
     stats
 }
 
 #[test]
-#[hardwon("#14219: the carried-reuse batch re-evaluated every candidate and the blocked closure on each iteration, quadratic on a chain")]
+#[hardwon(
+    "#14219: the carried-reuse batch re-evaluated every candidate and the blocked closure on each iteration, quadratic on a chain"
+)]
 fn carried_reuse_batch_cost_is_linear_in_chain_depth() {
     let (short_iterations, short_steps) = carried_reuse_chain_cost(12);
     let (long_iterations, long_steps) = carried_reuse_chain_cost(24);
-    eprintln!("CARRIED REUSE: 12 -> {short_iterations} iterations {short_steps} steps; 24 -> {long_iterations} iterations {long_steps} steps");
+    eprintln!(
+        "CARRIED REUSE: 12 -> {short_iterations} iterations {short_steps} steps; 24 -> {long_iterations} iterations {long_steps} steps"
+    );
     assert!(
         short_iterations >= 10,
         "the chain settles one consumer per iteration: {short_iterations}"
@@ -899,7 +2283,9 @@ fn carried_reuse_batch_cost_is_linear_in_chain_depth() {
 }
 
 #[test]
-#[hardwon("#14219: an edition-2015 head naming a local module was seeded as the same-named dependency")]
+#[hardwon(
+    "#14219: an edition-2015 head naming a local module was seeded as the same-named dependency"
+)]
 fn a_head_the_scope_binds_locally_does_not_seed_the_same_named_dependency() {
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
     // `old` is edition 2015: `use facade::Item` names its own `mod facade`, though a
@@ -920,35 +2306,61 @@ fn a_head_the_scope_binds_locally_does_not_seed_the_same_named_dependency() {
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
     let frontier = |workspace: &WorkspaceAnalyzer| {
-        recorded_frontiers(workspace.store().unwrap())
-            .into_iter()
-            .find(|(name, ..)| name == "old:lib")
-            .unwrap()
-            .2
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            ),
+        )
+        .into_iter()
+        .find(|(name, ..)| name == "old:lib")
+        .unwrap()
+        .2
     };
     assert!(
         !frontier(&workspace).contains(&"leaf:lib".to_owned()),
         "{:?}",
-        recorded_frontiers(workspace.store().unwrap())
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref()
+            )
+        )
     );
     let edit = project.file("facade/src/lib.rs");
-    edit.write("pub use leaf::Item;\npub fn extra() {}\n").unwrap();
+    edit.write("pub use leaf::Item;\npub fn extra() {}\n")
+        .unwrap();
     let updated = workspace.update(&BTreeSet::from([edit]));
     let fresh = project.certified_workspace_analyzer(config);
     assert_eq!(
-        recorded_frontiers(updated.store().unwrap()),
-        recorded_frontiers(fresh.store().unwrap())
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
     assert_eq!(
-        export_answers(updated.store().unwrap()),
-        export_answers(fresh.store().unwrap())
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
 }
 
 #[test]
-#[hardwon("#14219: the frontier seed ran an import query per member blob for crates with no workspace dependency")]
-fn a_crate_without_workspace_dependencies_runs_no_seed_statements() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::derivation::take_seed_statements_for_test;
+#[hardwon(
+    "#14219: the frontier seed ran an import query per member blob for crates with no workspace dependency"
+)]
+fn a_crate_without_workspace_dependencies_has_no_foreign_frontier() {
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
     // `solo` has no dependency and `detached` is a crate with its own workspace root.
     let standalone = InlineTestProject::new()
@@ -959,30 +2371,33 @@ fn a_crate_without_workspace_dependencies_runs_no_seed_statements() {
         .file("detached/Cargo.toml", "[package]\nname='detached'\nversion='0.1.0'\nedition='2021'\n[workspace]\n")
         .file("detached/src/lib.rs", "use std::collections::HashSet;\npub fn g(_: HashSet<u8>) {}\n")
         .build();
-    let workspace = WorkspaceAnalyzer::build_persisted(
-        standalone.certified_project_dyn(),
-        AnalyzerConfig::default(),
-    )
-    .unwrap();
-    let events = take_derive_events_for_test(workspace.store().unwrap());
+    let config = AnalyzerConfig::default();
+    let workspace =
+        WorkspaceAnalyzer::build_persisted(standalone.certified_project_dyn(), config.clone())
+            .unwrap();
+    let store = store_of(&workspace);
+    let events = take_derive_events_for_test(store);
     assert!(!events.is_empty(), "the standalone crates derive");
-    // The counter belongs to this store, so concurrent seeding tests do not reach it.
-    assert_eq!(take_seed_statements_for_test(workspace.store().unwrap()), 0);
-
-    // A crate with a workspace dependency does seed.
-    let with_dependency = frontier_seed_project();
-    let seeding = WorkspaceAnalyzer::build_persisted(
-        with_dependency.certified_project_dyn(),
-        AnalyzerConfig::default(),
-    )
-    .unwrap();
-    assert!(take_seed_statements_for_test(seeding.store().unwrap()) > 0);
-    // And what one store executed is not visible through the other.
-    assert_eq!(take_seed_statements_for_test(workspace.store().unwrap()), 0);
+    assert!(
+        events.iter().all(|event| event.restarts.is_empty()),
+        "{events:?}"
+    );
+    let frontiers = recorded_frontiers(store);
+    assert!(
+        frontiers
+            .iter()
+            .all(|(_, _, providers)| providers.is_empty()),
+        "{frontiers:?}"
+    );
+    let fresh = standalone.certified_workspace_analyzer(config);
+    assert_eq!(export_answers(store), export_answers(store_of(&fresh)));
+    assert_eq!(frontiers, recorded_frontiers(store_of(&fresh)));
 }
 
 #[test]
-#[hardwon("#14219: bootstrap-reader witnesses of seeded units made the recorded frontier depend on seeding")]
+#[hardwon(
+    "#14219: bootstrap-reader witnesses of seeded units made the recorded frontier depend on seeding"
+)]
 fn a_glob_consumer_naming_nothing_keeps_warm_and_cold_frontiers_equal() {
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
     // `fnlocal` globs `hub` and names nothing from it. Whatever the seed admits, the
@@ -1003,17 +2418,34 @@ fn a_glob_consumer_naming_nothing_keeps_warm_and_cold_frontiers_equal() {
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
     let edit = project.file("left/src/lib.rs");
-    edit.write("pub struct Wanted;\npub struct Other;\n").unwrap();
+    edit.write("pub struct Wanted;\npub struct Other;\n")
+        .unwrap();
     let updated = workspace.update(&BTreeSet::from([edit]));
     let fresh = project.certified_workspace_analyzer(config);
     assert_eq!(
-        recorded_frontiers(updated.store().unwrap()),
-        recorded_frontiers(fresh.store().unwrap()),
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        ),
         "warm and cold frontiers agree after an edit to the speculative unit"
     );
     assert_eq!(
-        export_answers(updated.store().unwrap()),
-        export_answers(fresh.store().unwrap())
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
 }
 
@@ -1021,7 +2453,7 @@ fn a_glob_consumer_naming_nothing_keeps_warm_and_cold_frontiers_equal() {
     clippy::disallowed_methods,
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
-fn rust_workspace_id(store: &AnalyzerStore) -> String {
+fn rust_workspace_id(store: &ConcreteAnalyzerStore) -> String {
     store
         .read_conn()
         .unwrap()
@@ -1039,9 +2471,10 @@ fn certificate_pairs_project(pairs: usize) -> BuiltInlineTestProject {
         .flat_map(|index| [format!("'p{index}'"), format!("'c{index}'")])
         .collect::<Vec<_>>()
         .join(",");
-    let mut project = InlineTestProject::new()
-        .with_git()
-        .file("Cargo.toml", format!("[workspace]\nmembers=[{members}]\nresolver='2'\n"));
+    let mut project = InlineTestProject::new().with_git().file(
+        "Cargo.toml",
+        format!("[workspace]\nmembers=[{members}]\nresolver='2'\n"),
+    );
     for index in 0..pairs {
         project = project
             .file(
@@ -1065,15 +2498,19 @@ fn certificate_pairs_project(pairs: usize) -> BuiltInlineTestProject {
 /// (carried selection, proven owners) VM steps of the carried-reuse setup. The
 /// warm result must equal a fresh derive.
 fn family_certificate_cost(pairs: usize) -> ((u64, u64), (u64, u64)) {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::take_warm_path_stats_for_test;
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::take_warm_path_stats_for_test;
     let project = certificate_pairs_project(pairs);
     let config = AnalyzerConfig::default();
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
     // The counters are kept per workspace, so parallel tests never mix samples.
-    let workspace_id = rust_workspace_id(workspace.store().unwrap());
+    let workspace_id = rust_workspace_id(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+    );
     let _ = take_warm_path_stats_for_test(&workspace_id);
     let files: BTreeSet<_> = (0..pairs)
         .map(|index| {
@@ -1083,18 +2520,34 @@ fn family_certificate_cost(pairs: usize) -> ((u64, u64), (u64, u64)) {
         })
         .collect();
     let updated = workspace.update(&files);
-    let [certificates, membership, carried, proven, _] =
+    let [certificates, membership, carried, proven, ..] =
         take_warm_path_stats_for_test(&workspace_id);
     let stats = ((certificates, membership), (carried, proven));
     let fresh = project.certified_workspace_analyzer(config);
     assert_eq!(
-        recorded_frontiers(updated.store().unwrap()),
-        recorded_frontiers(fresh.store().unwrap()),
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        ),
         "pairs={pairs}: incremental vs fresh frontier rows and content keys"
     );
     assert_eq!(
-        export_answers(updated.store().unwrap()),
-        export_answers(fresh.store().unwrap()),
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        ),
         "pairs={pairs}: an interface-preserving edit keeps every derived answer"
     );
     stats
@@ -1131,8 +2584,8 @@ fn family_certificate_membership_is_linear_in_changed_providers() {
 /// export's blob coordinate and keeps the interface. The warm result must
 /// equal a fresh derive.
 fn body_edit_family_diff_cost(declarations: usize) -> (u64, u64) {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::take_warm_path_stats_for_test;
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::take_warm_path_stats_for_test;
     let source = |first: u8| {
         (0..declarations)
             .map(|index| {
@@ -1153,21 +2606,41 @@ fn body_edit_family_diff_cost(declarations: usize) -> (u64, u64) {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
-    let workspace_id = rust_workspace_id(workspace.store().unwrap());
+    let workspace_id = rust_workspace_id(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+    );
     let _ = take_warm_path_stats_for_test(&workspace_id);
     let file = project.file("p/src/lib.rs");
     file.write(source(2)).unwrap();
     let updated = workspace.update(&BTreeSet::from([file]));
-    let [certificates, _, _, _, steps] = take_warm_path_stats_for_test(&workspace_id);
+    let [certificates, _, _, _, steps, ..] = take_warm_path_stats_for_test(&workspace_id);
     let fresh = project.certified_workspace_analyzer(config);
     assert_eq!(
-        recorded_frontiers(updated.store().unwrap()),
-        recorded_frontiers(fresh.store().unwrap()),
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        ),
         "declarations={declarations}: incremental vs fresh frontier rows and content keys"
     );
     assert_eq!(
-        export_answers(updated.store().unwrap()),
-        export_answers(fresh.store().unwrap()),
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+        ),
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        ),
         "declarations={declarations}: a body edit keeps every derived answer"
     );
     (certificates, steps)
@@ -1210,7 +2683,10 @@ fn carried_reuse_setup_is_linear_in_carried_units() {
         .collect();
     eprintln!("CARRIED SETUP (pairs, (carried selection, proven owners) VM steps): {costs:?}");
     for &(pairs, (carried, proven)) in &costs {
-        assert!(carried > 0 && proven > 0, "pairs={pairs}: both statements ran: {costs:?}");
+        assert!(
+            carried > 0 && proven > 0,
+            "pairs={pairs}: both statements ran: {costs:?}"
+        );
     }
     // Eight times the units: linear work measures about 8x; a per-unit scan
     // measured 15.8x and 16.4x here, because the linear part still dominates
@@ -1226,58 +2702,9 @@ fn carried_reuse_setup_is_linear_in_carried_units() {
     );
 }
 
-/// The blob ids and module scopes of every Rust file with imports, from the persisted store.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-)]
-fn import_blobs(store: &AnalyzerStore) -> Vec<(i64, Vec<(i64, String)>)> {
-    let conn = store.read_conn().unwrap();
-    let blobs: Vec<i64> = conn
-        .prepare("SELECT DISTINCT blob_id FROM source_rust_import_targets ORDER BY blob_id")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    blobs
-        .into_iter()
-        .map(|blob| {
-            let scopes = conn
-                .prepare("SELECT ordinal FROM source_rust_module_scopes WHERE blob_id = ?1 ORDER BY ordinal")
-                .unwrap()
-                .query_map([blob], |row| Ok((row.get::<_, i64>(0)?, "crate".to_owned())))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap();
-            (blob, scopes)
-        })
-        .collect()
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-)]
-fn probe_blob(
-    store: &AnalyzerStore,
-    blob: i64,
-    scopes: &[(i64, String)],
-    reference: bool,
-) -> brokk_bifrost_analysis::analyzer::store::rust_crates::derivation::SeedImportsProbe {
-    brokk_bifrost_analysis::analyzer::store::rust_crates::derivation::probe_seed_imports(
-        &store.read_conn().unwrap(),
-        blob,
-        scopes,
-        "[]",
-        reference,
-    )
-    .unwrap()
-}
-
 fn seed_import_project(unrelated_modules: usize) -> BuiltInlineTestProject {
     let mut lib = String::from(
-        "use hub as h;\nuse hub::*;\nuse hub::inner::Thing as Renamed;\nuse crate::h::Wanted;\npub mod local { pub use hub::Wanted; }\n",
+        "use hub as h;\nuse hub::*;\nuse hub::inner::Thing as Renamed;\nuse crate::h::Wanted;\npub mod local { pub use hub::Wanted; }\npub fn accept(_: Renamed) {}\npub fn wanted(_: Wanted) {}\n",
     );
     for index in 0..unrelated_modules {
         lib.push_str(&format!("mod m{index};\n"));
@@ -1293,7 +2720,9 @@ fn seed_import_project(unrelated_modules: usize) -> BuiltInlineTestProject {
         project = project.file(
             format!("solo/src/m{index}.rs"),
             // Each module is its own blob: identical text would share one.
-            format!("use std::fmt::Debug;\nuse std::collections::HashMap;\npub fn f{index}() {{}}\n"),
+            format!(
+                "use std::fmt::Debug;\nuse std::collections::HashMap;\npub fn f{index}() {{}}\n"
+            ),
         );
     }
     project.build()
@@ -1301,81 +2730,42 @@ fn seed_import_project(unrelated_modules: usize) -> BuiltInlineTestProject {
 
 #[test]
 #[hardwon("#14219: seed_imports LEFT JOIN materialized the import-segment view per blob")]
-fn seed_import_scan_keeps_rows_plan_and_cost_independent_of_unrelated_blobs() {
-    use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
-    let probe = |unrelated: usize, reference: bool| {
+fn native_import_aliases_resolve_with_unrelated_modules() {
+    let answers = |unrelated: usize| {
         let project = seed_import_project(unrelated);
-        let workspace = WorkspaceAnalyzer::build_persisted(
-            project.certified_project_dyn(),
-            AnalyzerConfig::default(),
-        )
-        .unwrap();
-        let store = store_of(&workspace);
-        let blobs = import_blobs(store);
-        // The root file of `solo` has the most imports.
-        blobs
-            .iter()
-            .map(|(blob, scopes)| probe_blob(store, *blob, scopes, reference))
-            .collect::<Vec<_>>()
-    };
-    let few = probe(0, false);
-    let few_reference = probe(0, true);
-    // (a) the same imports as the LEFT JOIN query, alias and glob imports included.
-    assert_eq!(few.len(), few_reference.len());
-    let mut with_alias = false;
-    for (new, old) in few.iter().zip(&few_reference) {
-        assert_eq!(new.rows, old.rows);
-        with_alias |= new.rows.iter().any(|row| row.starts_with("[] "));
-    }
-    assert!(
-        with_alias || few.iter().any(|probe| probe.rows.iter().any(|row| row.starts_with("[]|"))),
-        "an alias import with no module segments is kept: {:#?}",
-        few.iter().map(|probe| probe.rows.clone()).collect::<Vec<_>>()
-    );
-    // (b) no materialized view and no scan of the import tables on the per-blob path.
-    for result in &few {
-        for line in &result.plan {
-            assert!(
-                !line.contains("MATERIALIZE")
-                    && !(line.starts_with("SCAN") && line.contains("rust_import_targets")),
-                "{line}\n{:#?}",
-                result.plan
-            );
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let result = crate::searchtools::get_definitions_by_location(
+            workspace.analyzer(),
+            crate::searchtools::GetDefinitionParams {
+                references: [6, 7]
+                    .into_iter()
+                    .map(|line| crate::searchtools::DefinitionReferenceQuery {
+                        path: "solo/src/lib.rs".into(),
+                        line: Some(line),
+                        column: Some(20),
+                    })
+                    .collect(),
+            },
+        );
+        for answer in &result.results {
+            assert_eq!(answer.status, "resolved", "{result:?}");
+            assert!(answer.completion.is_complete(), "{result:?}");
         }
-    }
-    // (c) the cost of one blob does not grow with the number of unrelated blobs.
-    let many = probe(200, false);
-    let root = |results: &[brokk_bifrost_analysis::analyzer::store::rust_crates::derivation::SeedImportsProbe]| {
-        results
-            .iter()
-            .filter(|probe| probe.rows.len() >= 4)
-            .map(|probe| probe.vm_steps)
-            .max()
-            .unwrap()
+        serde_json::to_value(result).unwrap()
     };
-    let (small, large) = (root(&few), root(&many));
-    // The LEFT JOIN it replaced materialized the segment view per blob: with every module
-    // its own blob its cost grows with the store (about 75x at 200 blobs), the case E
-    // shape, so the flatness check below fails on that SQL.
-    let reference_large = root(&probe(200, true));
-    assert!(
-        reference_large > small * 10,
-        "the LEFT JOIN baseline must grow with the number of blobs: {reference_large} vs {small}"
-    );
-    assert!(
-        large <= small + small / 2 + 50,
-        "VM steps grew with unrelated blobs: {small} -> {large}"
-    );
+    assert_eq!(answers(0), answers(16));
 }
 
 #[test]
-#[hardwon("#14219: `use facade; use facade::Item;` treated the head as shadowed and missed the dependency's re-export provider")]
+#[hardwon(
+    "#14219: `use facade; use facade::Item;` treated the head as shadowed and missed the dependency's re-export provider"
+)]
 fn a_self_binding_of_the_extern_crate_keeps_the_head_a_dependency() {
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
     // `facade` re-exports `Item` from `leaf`, which `reader` does not depend on. `reader`
     // imports the crate itself (a binding of the extern-prelude name) and then an item
-    // through it: the seed must still reach `leaf`, so there is no second pass. `local`
-    // really shadows the name with its own module and must not seed `leaf2`.
+    // through it: a capture restart must reach `leaf`. `local` really shadows the name
+    // with its own module and must not capture `leaf2`.
     let project = InlineTestProject::new()
         .with_git()
         .file("Cargo.toml", "[workspace]\nmembers=['leaf','leaf2','facade','facade2','reader','local']\nresolver='2'\n")
@@ -1396,30 +2786,72 @@ fn a_self_binding_of_the_extern_crate_keeps_the_head_a_dependency() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
-    let events = take_derive_events_for_test(workspace.store().unwrap());
-    let text = describe(workspace.store().unwrap(), &events);
+    let events = take_derive_events_for_test(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+    );
+    let text = describe(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+        &events,
+    );
     let reader = events
         .iter()
-        .find(|event| crate_label(workspace.store().unwrap(), &event.consumer) == "reader:lib")
+        .find(|event| {
+            crate_label(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    workspace.store().unwrap().as_ref(),
+                ),
+                &event.consumer,
+            ) == "reader:lib"
+        })
         .unwrap_or_else(|| panic!("reader derived: {text:#?}"));
     assert_eq!(
         (reader.passes, reader.restarts.len()),
         (1, 0),
-        "the provider is seeded in one pass: {text:#?}"
+        "the provider is captured by promotion: {text:#?}"
     );
-    let local = recorded_frontiers(workspace.store().unwrap())
-        .into_iter()
-        .find(|(name, ..)| name == "local:lib")
-        .unwrap();
+    assert!(
+        reader
+            .frontier
+            .iter()
+            .any(|key| crate_label(store_of(&workspace), key) == "leaf:lib")
+    );
+    let local = recorded_frontiers(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        ),
+    )
+    .into_iter()
+    .find(|(name, ..)| name == "local:lib")
+    .unwrap();
     assert!(!local.2.contains(&"leaf2:lib".to_owned()), "{local:?}");
     let fresh = project.certified_workspace_analyzer(config);
     assert_eq!(
-        recorded_frontiers(workspace.store().unwrap()),
-        recorded_frontiers(fresh.store().unwrap())
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref()
+            )
+        ),
+        recorded_frontiers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
     assert_eq!(
-        export_answers(workspace.store().unwrap()),
-        export_answers(fresh.store().unwrap())
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref()
+            )
+        ),
+        export_answers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref()
+            )
+        )
     );
 }
 
@@ -1460,8 +2892,8 @@ fn value_reexport_definition(
     "#15125: a value re-export sharing a module's name widened a type-path consumer's frontier"
 )]
 fn a_value_reexport_does_not_supply_an_intermediate_module() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::derivation::take_foreign_verification_events_for_test;
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::derivation::take_foreign_verification_events_for_test;
     let project = value_reexport_project();
     let config = AnalyzerConfig::default();
     let workspace =
@@ -1475,11 +2907,14 @@ fn a_value_reexport_does_not_supply_an_intermediate_module() {
         .unwrap()
         .query_row(
             "SELECT EXISTS(
-            SELECT 1 FROM rust_crate_imports i
-            JOIN rust_crate_versions v USING(topology_id)
-            JOIN rust_crate_topologies owner USING(topology_id)
-            JOIN rust_crate_topologies target ON target.crate_key=i.target_crate_key
-            WHERE v.valid_until IS NULL AND owner.crate_name='consumer' AND target.crate_name='hub'
+            SELECT 1 FROM rust_resolution_unit_summary_import_routes i
+            JOIN resolution_unit_summary_versions v USING(summary_id)
+            JOIN rust_resolution_unit_summary_contexts owner USING(summary_id)
+            JOIN resolution_unit_summary_versions target_v ON target_v.unit_key=i.target_unit_key
+              AND target_v.workspace_id=v.workspace_id AND target_v.generation=v.generation
+              AND target_v.lang='rust' AND target_v.valid_until IS NULL
+            JOIN rust_resolution_unit_summary_contexts target ON target.summary_id=target_v.summary_id
+            WHERE v.lang='rust' AND v.valid_until IS NULL AND owner.crate_name='consumer' AND target.crate_name='hub'
               AND i.namespace='type' AND i.bound_name='Thing'
               AND i.target_module_path='crate::api' AND i.target_name='Thing')",
             [],
@@ -1576,6 +3011,12 @@ fn reached_module_aliases_preserve_negative_lookups_and_globs() {
             "{:#?}",
             describe(store, &events)
         );
+        assert!(
+            event
+                .frontier
+                .iter()
+                .any(|key| crate_label(store, key) == "leaf:lib")
+        );
         let (_, _, providers) = cold.iter().find(|(unit, ..)| unit == name).unwrap();
         assert_eq!(providers, &["hub:lib", "leaf:lib"], "{cold:#?}");
     }
@@ -1618,27 +3059,23 @@ fn reached_module_aliases_preserve_negative_lookups_and_globs() {
     assert_eq!(updated_rows, export_answers(store_of(&fresh)));
 }
 
+/// The solver arena and read witness (`LoadedAttempt`) are released before the
+/// captured-witness copy is charged, so the two never peak together (#20069).
 #[test]
-#[hardwon(
-    "#15125: a selected but unpublished seed must not become an unavailable frontier provider"
-)]
 #[expect(clippy::disallowed_methods, reason = "#12820: fixture inspection only")]
-fn an_unpublished_speculative_provider_stays_out_of_the_frontier() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::derivation::{
-        derive_exports_with_selected_units_for_test, resolve_publications_for_test,
-        take_selected_publication_events_for_test,
-    };
+fn the_loaded_attempt_is_released_before_the_witness_copy_is_charged() {
+    use brokk_bifrost_store::analyzer::store::rust_crates::derivation::derive_exports_with_selected_units_for_test;
 
     let project = value_reexport_project();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
-    let definition = value_reexport_definition(&workspace);
+    let _ = value_reexport_definition(&workspace);
     let store = store_of(&workspace);
     let snapshot = staged_rust_snapshot(store);
     let conn = store.read_conn().unwrap();
     let selected = |name: &str| -> ([u8; 32], i64) {
         conn.query_row(
-            "SELECT t.crate_key,t.topology_id FROM rust_crate_topologies t
-             JOIN rust_crate_versions v USING(topology_id)
+            "SELECT v.unit_key,v.summary_id FROM resolution_unit_summary_versions v
+             JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
              WHERE t.crate_name=?1 AND t.target_kind='lib' AND v.valid_until IS NULL",
             [name],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -1647,12 +3084,92 @@ fn an_unpublished_speculative_provider_stays_out_of_the_frontier() {
     };
     let (consumer, topology) = selected("consumer");
     let hub = selected("hub");
+    let root = conn
+        .query_row(
+            "SELECT p.module_path,m.blob_id,p.scope_ordinal,m.rel_path,a.placement,p.parent_module_path
+             FROM temp.rust_unit_summary_placements p
+             JOIN rust_resolution_unit_summary_placement_attributes_surface a USING(summary_id,module_path,member_ordinal)
+             JOIN rust_resolution_unit_summary_container_attributes c USING(summary_id,module_path)
+             JOIN resolution_unit_summary_members m USING(summary_id,member_ordinal)
+             WHERE p.summary_id=?1 AND c.kind='module' AND p.module_path='crate'",
+            [topology],
+            |row| {
+                Ok(Member {
+                    module_path: row.get(0)?,
+                    blob_id: row.get(1)?,
+                    scope: row.get(2)?,
+                    rel_path: row.get(3)?,
+                    placement: row.get(4)?,
+                    parent_path: row.get(5)?,
+                })
+            },
+        )
+        .unwrap();
+    drop(conn);
+    let _ = take_derive_events_for_test(store);
+    derive_exports_with_selected_units_for_test(
+        store,
+        &snapshot,
+        consumer,
+        std::slice::from_ref(&root),
+        vec![("hub".into(), "normal", Some(hub.0))],
+        &[hub],
+    )
+    .unwrap();
+    let events = take_derive_events_for_test(store);
+    assert!(
+        events.iter().any(|event| event.consumer == consumer),
+        "{events:#?}"
+    );
+    for event in events.iter().filter(|event| event.consumer == consumer) {
+        assert!(
+            event.witness_evidence_count > 0,
+            "the selected dependency must produce witness evidence to copy: {event:#?}"
+        );
+        assert!(
+            event.owner_bytes_at_witness_copy < event.owner_bytes_before_loaded_release,
+            "the loaded arena's charge must be gone before the witness copy takes its first charge: {event:#?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon(
+    "#15125: a selected but unpublished seed must not become an unavailable frontier provider"
+)]
+#[expect(clippy::disallowed_methods, reason = "#12820: fixture inspection only")]
+fn an_unpublished_speculative_provider_stays_out_of_the_frontier() {
+    use brokk_bifrost_store::analyzer::store::rust_crates::derivation::{
+        derive_exports_with_selected_units_for_test, resolve_publications_for_test,
+        take_selected_publication_events_for_test,
+    };
+
+    let project = value_reexport_project();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let _ = value_reexport_definition(&workspace);
+    let store = store_of(&workspace);
+    let snapshot = staged_rust_snapshot(store);
+    let conn = store.read_conn().unwrap();
+    let selected = |name: &str| -> ([u8; 32], i64) {
+        conn.query_row(
+            "SELECT v.unit_key,v.summary_id FROM resolution_unit_summary_versions v
+             JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
+             WHERE v.lang='rust' AND t.crate_name=?1 AND t.target_kind='lib' AND v.valid_until IS NULL",
+            [name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    let (consumer, summary) = selected("consumer");
+    let hub = selected("hub");
     let value_crate = selected("val_crate");
     let root = conn
         .query_row(
-            "SELECT blob_id,scope_ordinal,rel_path FROM rust_crate_container_sources
-         WHERE topology_id=?1 AND container_path='crate'",
-            [topology],
+            "SELECT member.blob_id,scope.ordinal,member.rel_path FROM resolution_unit_summary_placements placement
+         JOIN resolution_unit_summary_members member USING(summary_id,member_ordinal)
+         JOIN source_rust_module_scopes scope ON scope.blob_id=member.blob_id AND scope.ordinal=0 AND scope.parent_ordinal IS NULL
+         WHERE placement.summary_id=?1 AND placement.container_path='' LIMIT 1",
+            [summary],
             |row| {
                 Ok(Member {
                     module_path: "crate".into(),
@@ -1706,11 +3223,55 @@ fn an_unpublished_speculative_provider_stays_out_of_the_frontier() {
         events.iter().any(|event| event.consumer == consumer
             && event
                 .resolved
-                .contains(&(value_crate.0, value_crate.1, None))),
+                .iter()
+                .any(|(key, _, publication)| *key == hub.0 && publication.is_some())
+            && event
+                .resolved
+                .iter()
+                .all(|(key, _, _)| *key != value_crate.0)
+            && event
+                .selected_unpublished
+                .contains(&(value_crate.0, value_crate.1))),
         "{events:#?}"
     );
     assert_eq!(unpublished, baseline, "unpublished speculative unit");
-    assert_eq!(value_reexport_definition(&workspace), definition);
+    // A missing eligible summary makes the roster Unpublished and keeps path
+    // placements closed: #[path] and include can mount outside the manifest.
+    let answer = crate::searchtools::get_definitions_by_location(
+        workspace.analyzer(),
+        crate::searchtools::GetDefinitionParams {
+            references: vec![crate::searchtools::DefinitionReferenceQuery {
+                path: "consumer/src/lib.rs".into(),
+                line: Some(2),
+                column: Some(20),
+            }],
+        },
+    );
+    assert_eq!(answer.results.len(), 1);
+    let result = &answer.results[0];
+    assert_eq!(
+        result.completion.incomplete_reason(),
+        Some(crate::searchtools::DefinitionLookupIncompleteReason::StructureUnavailable)
+    );
+    assert_eq!(result.status, "incomplete", "{answer:?}");
+    assert!(result.definitions.is_empty(), "{answer:?}");
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| (
+                diagnostic.kind.as_str(),
+                diagnostic.message.as_str(),
+                diagnostic.claim.as_ref(),
+            ))
+            .collect::<Vec<_>>(),
+        [(
+            "native_unavailable",
+            "selected Rust point operation is unavailable: MissingDefinitionUnit { reason: UnplacedDefinition, storage_language: \"rust\", persisted_relative_path: \"consumer/src/lib.rs\" }",
+            None
+        )],
+        "{answer:?}"
+    );
     assert_eq!(
         resolve_publications_for_test(&store.read_conn().unwrap(), &snapshot, &[value_crate])
             .unwrap(),
@@ -1724,8 +3285,8 @@ fn an_unpublished_speculative_provider_stays_out_of_the_frontier() {
     "#15125: same-count valid footprint mutation on a changed provider passed the family shortcut instead of failing StoreError::corrupt"
 )]
 fn family_shortcut_detects_same_count_footprint_corruption_on_cold_reopen() {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::take_warm_path_stats_for_test;
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::take_warm_path_stats_for_test;
 
     let make_project = || {
         InlineTestProject::new()
@@ -1755,7 +3316,11 @@ fn family_shortcut_detects_same_count_footprint_corruption_on_cold_reopen() {
         let workspace =
             WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
                 .unwrap();
-        let workspace_id = rust_workspace_id(workspace.store().unwrap());
+        let workspace_id = rust_workspace_id(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            ),
+        );
         let _ = take_warm_path_stats_for_test(&workspace_id);
         drop(workspace);
         project
@@ -1779,13 +3344,15 @@ fn family_shortcut_detects_same_count_footprint_corruption_on_cold_reopen() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
-    let store = workspace.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
     let workspace_id = rust_workspace_id(store);
     let _ = take_warm_path_stats_for_test(&workspace_id);
     store
         .conn
         .execute_fixture(|conn| -> Result<()> {
-            let (reader_id, family, module_any, module_path, name_any, name): (
+            let (reader_set_id, family, module_any, module_path, name_any, name): (
                 i64,
                 String,
                 i64,
@@ -1793,14 +3360,14 @@ fn family_shortcut_detects_same_count_footprint_corruption_on_cold_reopen() {
                 i64,
                 String,
             ) = conn.query_row(
-                "SELECT x.reader_id, x.family, x.module_any, x.module_path, x.name_any, x.name
-                 FROM rust_frontier_footprints_v2 x
-                 JOIN rust_frontier_readers r USING(reader_id)
+                "SELECT x.reader_set_id, x.family, x.module_any, x.module_path, x.name_any, x.name
+                 FROM rust_frontier_footprints_v3 x
+                 JOIN rust_frontier_readers_v2 r USING(reader_set_id)
                  JOIN rust_frontier_providers p USING(provider_id)
                  JOIN rust_content_frontiers f USING(frontier_id)
-                 JOIN rust_crate_topologies t USING(topology_id)
+                 JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
                  WHERE t.crate_name = 'c' AND (x.module_any = 0 OR x.name_any = 0)
-                 ORDER BY x.reader_id, x.family, x.module_any, x.module_path, x.name_any, x.name
+                 ORDER BY x.reader_set_id, x.family, x.module_any, x.module_path, x.name_any, x.name
                  LIMIT 1",
                 [],
                 |row| {
@@ -1816,18 +3383,18 @@ fn family_shortcut_detects_same_count_footprint_corruption_on_cold_reopen() {
             )?;
             let updated = if module_any == 0 {
                 conn.execute(
-                    "UPDATE rust_frontier_footprints_v2
+                    "UPDATE rust_frontier_footprints_v3
                      SET module_path = ?1
-                     WHERE (reader_id, family, module_any, module_path, name_any, name) = (?2, ?3, ?4, ?5, ?6, ?7)",
-                    rusqlite::params![format!("{module_path}::__tampered"), reader_id, family, module_any, module_path, name_any, name],
+                     WHERE (reader_set_id, family, module_any, module_path, name_any, name) = (?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![format!("{module_path}::__tampered"), reader_set_id, family, module_any, module_path, name_any, name],
                 )?
             } else {
                 assert_eq!(name_any, 0);
                 conn.execute(
-                    "UPDATE rust_frontier_footprints_v2
+                    "UPDATE rust_frontier_footprints_v3
                      SET name = ?1
-                     WHERE (reader_id, family, module_any, module_path, name_any, name) = (?2, ?3, ?4, ?5, ?6, ?7)",
-                    rusqlite::params![format!("{name}__tampered"), reader_id, family, module_any, module_path, name_any, name],
+                     WHERE (reader_set_id, family, module_any, module_path, name_any, name) = (?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![format!("{name}__tampered"), reader_set_id, family, module_any, module_path, name_any, name],
                 )?
             };
             assert_eq!(updated, 1);
@@ -1841,7 +3408,9 @@ fn family_shortcut_detects_same_count_footprint_corruption_on_cold_reopen() {
         .write("pub fn f() -> u8 { 2 }\n")
         .unwrap();
     let error = match WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config) {
-        Ok(_) => panic!("same-count footprint corruption must fail StoreError::corrupt on the family shortcut"),
+        Ok(_) => panic!(
+            "same-count footprint corruption must fail StoreError::corrupt on the family shortcut"
+        ),
         Err(error) => error,
     };
     assert!(
@@ -1852,9 +3421,9 @@ fn family_shortcut_detects_same_count_footprint_corruption_on_cold_reopen() {
 
 #[test]
 #[hardwon(
-    "#15125: legacy v2 frontiers with NULL footprint_digest must miss and regenerate cleanly on reopen, while current-producer NULL footprint_digest must fail StoreError::corrupt"
+    "#15125: legacy v2 frontiers must miss and regenerate cleanly on reopen, while a current-producer reader set with a damaged footprint_digest must fail StoreError::corrupt"
 )]
-fn rust_frontier_legacy_null_digest_regenerates_and_current_null_fails_corrupt() {
+fn rust_frontier_legacy_producer_regenerates_and_damaged_set_digest_fails_corrupt() {
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
 
     let make_project = || {
@@ -1877,49 +3446,44 @@ fn rust_frontier_legacy_null_digest_regenerates_and_current_null_fails_corrupt()
             .build()
     };
 
-    // Case 1: Populated upgrade/reopen with legacy v2 frontier rows whose
-    // `footprint_digest` is NULL -> misses cleanly (not corrupt!) and
-    // regenerates current-producer rows with non-NULL 32-byte `footprint_digest`.
+    // Case 1: Populated upgrade/reopen with frontier rows under a legacy
+    // producer identity -> misses cleanly (not corrupt!) and regenerates
+    // current-producer rows whose reader sets carry a 32-byte `footprint_digest`.
     {
         let project = make_project();
         let config = AnalyzerConfig::default();
         let workspace =
             WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
                 .unwrap();
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let legacy_producer = {
             let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
                 b"bifrost-rust-frontier-evidence:v2",
             );
             hash.field(
                 "summary-producer",
-                &brokk_bifrost_analysis::analyzer::store::rust_crates::derivation_identity(),
+                &brokk_bifrost_store::analyzer::store::rust_crates::derivation_identity(),
             );
             hash.finish()
         };
         let (initial_frontiers, initial_readers) = store
             .conn
             .execute_fixture(move |conn| -> Result<(i64, i64)> {
-                let frontiers: i64 = conn.query_row(
-                    "SELECT count(*) FROM rust_content_frontiers",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let readers: i64 = conn.query_row(
-                    "SELECT count(*) FROM rust_frontier_readers WHERE footprint_digest IS NOT NULL",
-                    [],
-                    |row| row.get(0),
-                )?;
+                let frontiers: i64 =
+                    conn.query_row("SELECT count(*) FROM rust_content_frontiers", [], |row| {
+                        row.get(0)
+                    })?;
+                let readers: i64 =
+                    conn.query_row("SELECT count(*) FROM rust_frontier_readers_v2", [], |row| {
+                        row.get(0)
+                    })?;
                 assert!(frontiers >= 1 && readers >= 1);
-                // Simulate upgraded pre-migration legacy v2 rows: old derivation_identity
-                // and NULL footprint_digest on every reader.
+                // Simulate upgraded pre-migration legacy v2 rows: old derivation_identity.
                 conn.execute(
                     "UPDATE rust_content_frontiers SET derivation_identity = ?1",
                     [legacy_producer.as_slice()],
-                )?;
-                conn.execute(
-                    "UPDATE rust_frontier_readers SET footprint_digest = NULL",
-                    [],
                 )?;
                 Ok((frontiers, readers))
             })
@@ -1934,22 +3498,31 @@ fn rust_frontier_legacy_null_digest_regenerates_and_current_null_fails_corrupt()
             .unwrap();
         let reopened =
             WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
-                .expect("legacy v2 NULL footprint_digest rows must miss and regenerate cleanly");
+                .expect("legacy v2 producer rows must miss and regenerate cleanly");
         let fresh = project.certified_workspace_analyzer(config);
         assert_eq!(
-            export_answers(reopened.store().unwrap()),
-            export_answers(fresh.store().unwrap())
+            export_answers(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    reopened.store().unwrap().as_ref()
+                )
+            ),
+            export_answers(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    fresh.store().unwrap().as_ref()
+                )
+            )
         );
-        reopened
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(reopened
             .store()
-            .unwrap()
+            .unwrap().as_ref())
             .conn
             .execute_fixture(move |conn| -> Result<()> {
                 let (non_null_readers, null_readers): (i64, i64) = conn.query_row(
                     "SELECT
-                        count(*) FILTER (WHERE r.footprint_digest IS NOT NULL),
-                        count(*) FILTER (WHERE r.footprint_digest IS NULL)
-                     FROM rust_frontier_readers r
+                        count(*) FILTER (WHERE length(s.footprint_digest)=32),
+                        count(*) FILTER (WHERE length(s.footprint_digest) IS NOT 32)
+                     FROM rust_frontier_readers_v2 r
+                     JOIN rust_frontier_reader_sets s USING(reader_set_id)
                      JOIN rust_frontier_providers p USING(provider_id)
                      JOIN rust_content_frontiers f USING(frontier_id)
                      WHERE f.derivation_identity <> ?1",
@@ -1969,51 +3542,55 @@ fn rust_frontier_legacy_null_digest_regenerates_and_current_null_fails_corrupt()
             .unwrap();
     }
 
-    // Case 2: Current-producer row with NULL footprint_digest -> fails
-    // StoreError::corrupt on cold reopen (never treated as matching).
+    // Case 2: Current-producer reader set with a damaged footprint_digest ->
+    // fails StoreError::corrupt on cold reopen (never treated as matching).
     {
         let project = make_project();
         let config = AnalyzerConfig::default();
         let workspace =
             WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
                 .unwrap();
-        workspace
-            .store()
-            .unwrap()
-            .conn
-            .execute_fixture(|conn| -> Result<()> {
-                let updated = conn.execute(
-                    "UPDATE rust_frontier_readers SET footprint_digest = NULL
-                     WHERE reader_id = (
-                         SELECT r.reader_id
-                         FROM rust_frontier_readers r
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        )
+        .conn
+        .execute_fixture(|conn| -> Result<()> {
+            let updated = conn.execute(
+                "UPDATE rust_frontier_reader_sets SET footprint_digest = zeroblob(32)
+                     WHERE reader_set_id = (
+                         SELECT r.reader_set_id
+                         FROM rust_frontier_readers_v2 r
                          JOIN rust_frontier_providers p USING(provider_id)
                          JOIN rust_content_frontiers f USING(frontier_id)
-                         JOIN rust_crate_topologies t USING(topology_id)
+                         JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
                          WHERE t.crate_name = 'c'
                          ORDER BY r.reader_id
                          LIMIT 1
                      )",
-                    [],
-                )?;
-                assert_eq!(updated, 1);
-                Ok(())
-            })
-            .unwrap();
+                [],
+            )?;
+            assert_eq!(updated, 1);
+            Ok(())
+        })
+        .unwrap();
         drop(workspace);
 
         project
             .file("p/src/lib.rs")
             .write("pub fn f() -> u8 { 2 }\n")
             .unwrap();
-        let error = match WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config)
-        {
-            Ok(_) => panic!("current-producer NULL footprint_digest must fail StoreError::corrupt"),
-            Err(error) => error,
-        };
+        let error =
+            match WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config) {
+                Ok(_) => {
+                    panic!(
+                        "current-producer damaged footprint_digest must fail StoreError::corrupt"
+                    )
+                }
+                Err(error) => error,
+            };
         assert!(
             error.is_corrupt(),
-            "expected StoreError::corrupt on current-producer NULL footprint_digest, got: {error}"
+            "expected StoreError::corrupt on current-producer damaged footprint_digest, got: {error}"
         );
     }
 }
@@ -2045,7 +3622,17 @@ fn rust_frontier_seed_public_container_flow_early_restart() {
         .unwrap();
     assert_eq!(event.early_restarts, 1, "{:#?}", describe(store, &events));
     assert_eq!(event.passes, 2);
-    assert_public_container_baseline(store, false);
+    let frontiers = recorded_frontiers(store);
+    let consumer = frontiers
+        .iter()
+        .find(|(name, ..)| name == "consumer:lib")
+        .expect("consumer frontier");
+    for provider in ["facade:lib", "leaf:lib"] {
+        assert!(
+            consumer.2.iter().any(|name| name == provider),
+            "{frontiers:?}"
+        );
+    }
     let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
     assert_eq!(
         recorded_frontiers(store),
@@ -2109,7 +3696,6 @@ fn rust_frontier_seed_shadowed_glob_stays_out() {
         project.file("facade/src/lib.rs").write(facade).unwrap();
         let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
         let store = store_of(&workspace);
-        assert_public_container_baseline(store, true);
         let frontiers = recorded_frontiers(store);
         let consumer_frontier = frontiers
             .iter()
@@ -2143,56 +3729,463 @@ fn rust_frontier_seed_shadowed_glob_stays_out() {
     }
 }
 
+#[test]
+#[hardwon(
+    "#17224: review round 4 found a promoted speculative conflict target lost its declaration witness"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#12820: test-only frontier witness diagnostics, not selected answers"
+)]
+fn foreign_conflict_dropped_declaration_is_replayed_after_promotion() {
+    let project = InlineTestProject::new().with_git()
+        .file("Cargo.toml", "[workspace]\nmembers=['leaf','other','facade','consumer']\nresolver='2'\n")
+        .file("leaf/Cargo.toml", "[package]\nname='conflict_leaf'\nversion='0.1.0'\nedition='2021'\n")
+        .file("leaf/src/lib.rs", "pub mod event { mod left { pub struct Item; } mod right { pub struct Item; } pub use left::*; pub use right::*; }\npub struct Unique;\n")
+        .file("other/Cargo.toml", "[package]\nname='conflict_other'\nversion='0.1.0'\nedition='2021'\n")
+        .file("other/src/lib.rs", "pub struct Item;\n")
+        .file("facade/Cargo.toml", "[package]\nname='conflict_facade'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nconflict_leaf={path='../leaf'}\nconflict_other={path='../other'}\n")
+        .file("facade/src/lib.rs", "pub use conflict_leaf::*;\npub use event::*;\n")
+        .file("consumer/Cargo.toml", "[package]\nname='conflict_consumer'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nconflict_facade={path='../facade'}\n")
+        .file("consumer/src/lib.rs", "pub use conflict_facade::*;\npub use event::*;\n")
+        .build();
+    let solve = || {
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let store = store_of(&workspace);
+        let events = take_derive_events_for_test(store);
+        let event = events
+            .into_iter()
+            .find(|event| crate_label(store, &event.consumer) == "conflict_consumer:lib")
+            .unwrap();
+        let answers = export_answers(store)
+            .into_iter()
+            .find(|(name, _)| name == "conflict_consumer:lib")
+            .unwrap();
+        let conn = store.read_conn().unwrap();
+        let witnesses: Vec<(String, String, String, String, String)> = conn.prepare(
+            "SELECT provider.crate_name, r.reader, json(s.keys), hex(s.footprint_digest), hex(r.expected_digest) FROM rust_content_frontiers f
+             JOIN resolution_unit_summary_versions v ON v.lang='rust' AND v.unit_key=f.consumer_unit AND v.summary_id=f.summary_id AND v.workspace_id=f.workspace_id AND v.generation=f.generation AND v.valid_until IS NULL
+             JOIN rust_resolution_unit_summary_contexts t ON t.summary_id=v.summary_id
+             JOIN rust_frontier_providers p USING(frontier_id)
+             JOIN resolution_unit_summary_versions pv ON pv.lang='rust' AND pv.unit_key=p.provider_unit AND pv.workspace_id=f.workspace_id AND pv.generation=f.generation AND pv.valid_until IS NULL
+             JOIN rust_resolution_unit_summary_contexts provider ON provider.summary_id=pv.summary_id
+             JOIN rust_frontier_readers_v2 r USING(provider_id)
+             JOIN rust_frontier_reader_sets s USING(reader_set_id)
+             WHERE t.crate_name='conflict_consumer'
+             ORDER BY 1,2,3,4,5"
+        ).unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        (event, answers, witnesses)
+    };
+    let (event, answers, witnesses) = solve();
+    assert_eq!(event.passes, 2, "{event:?}");
+    assert!(
+        event
+            .restarts
+            .iter()
+            .any(|(_, cause)| *cause == "dropped_conflict_then_promoted"),
+        "{event:?}"
+    );
+    assert!(
+        witnesses
+            .iter()
+            .any(|(provider, reader, keys, _, _)| provider == "conflict_leaf"
+                && reader.contains("foreign_conflict")
+                && keys.contains("conflict_declaration")),
+        "{witnesses:?}"
+    );
+    project.file("consumer/Cargo.toml").write("[package]\nname='conflict_consumer'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nconflict_facade={path='../facade'}\nconflict_leaf={path='../leaf'}\n").unwrap();
+    let (_, admitted_answers, admitted_witnesses) = solve();
+    assert_eq!(answers, admitted_answers);
+    assert_eq!(witnesses, admitted_witnesses);
+}
+
+#[test]
+#[hardwon("#18682: incomplete Rust summaries must not hide changed inputs")]
 #[expect(clippy::disallowed_methods, reason = "#12820: fixture inspection only")]
-fn assert_public_container_baseline(store: &AnalyzerStore, absent_leaf: bool) {
-    use brokk_bifrost_analysis::analyzer::store::rust_crates::derivation::derive_exports_with_selected_units_for_test;
-    let snapshot = staged_rust_snapshot(store);
-    let conn = store.read_conn().unwrap();
-    let selected: Vec<(String, [u8; 32], i64)> = conn
-        .prepare(
-            "SELECT t.crate_name,t.crate_key,t.topology_id FROM rust_crate_topologies t
-         JOIN rust_crate_versions v USING(topology_id)
-         WHERE t.target_kind='lib' AND v.valid_until IS NULL ORDER BY t.crate_name",
-        )
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
+fn incomplete_reexport_edit_rederives_and_matches_cold() {
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
+    let project = InlineTestProject::new().with_git()
+        .file("Cargo.toml", "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[features]\ndefault=['x']\nx=[]\n")
+        .file("src/lib.rs", "mod a; mod b; mod source; use a::*; use b::*; pub use missing::Unrelated;\npub fn run() { g(); }\n")
+        .file("src/a.rs", "#[cfg(not(feature=\"x\"))] pub use crate::source::g;\n")
+        .file("src/b.rs", "pub fn g() {}\n")
+        .file("src/source.rs", "pub fn g() {}\n")
+        .build();
+    let config = AnalyzerConfig::default();
+    let first = project.certified_workspace_analyzer(config.clone());
+    let store = store_of(&first);
+    let summaries: Vec<(String, i64, bool, bool)> = store.read_conn().unwrap().prepare(
+        "SELECT c.crate_name, s.summary_id, s.complete, EXISTS(SELECT 1 FROM rust_content_frontiers f WHERE f.summary_id=s.summary_id AND f.attested=1) FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id) JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL"
+    ).unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap().map(|row| row.unwrap()).collect();
+    assert!(
+        summaries
+            .iter()
+            .any(|(_, _, complete, attested)| !complete && *attested),
+        "fixture must have attested incomplete summary"
+    );
+    let answer = |ws: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer| {
+        let result = crate::searchtools::get_definitions_by_location(
+            ws.analyzer(),
+            crate::searchtools::GetDefinitionParams {
+                references: vec![crate::searchtools::DefinitionReferenceQuery {
+                    path: "src/lib.rs".into(),
+                    line: Some(2),
+                    column: Some(16),
+                }],
+            },
+        );
+        serde_json::to_value(result).unwrap()
+    };
+    take_s1_events_for_test(store);
+    let report = store
+        .reconcile_rust_crates(&staged_rust_snapshot(store))
         .unwrap();
-    let (_, consumer, topology) = selected.iter().find(|r| r.0 == "consumer").unwrap();
-    let (_, facade, facade_topology) = selected.iter().find(|r| r.0 == "facade").unwrap();
-    let members = conn.prepare(
-        "SELECT container_path,blob_id,scope_ordinal,rel_path FROM rust_crate_container_sources WHERE topology_id=?1"
-    ).unwrap().query_map([topology], |r| Ok(Member {
-        module_path:r.get(0)?,blob_id:r.get(1)?,scope:r.get(2)?,rel_path:r.get(3)?,
-        placement:"root".into(),parent_path:None,
-    })).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-    drop(conn);
-    let derive = |units: &[([u8; 32], i64)]| {
-        derive_exports_with_selected_units_for_test(
-            store,
-            &snapshot,
-            *consumer,
-            &members,
-            vec![("facade".into(), "normal", Some(*facade))],
-            units,
+    assert!(report.failed.is_empty() && !report.cancelled, "{report:?}");
+    let control = take_s1_events_for_test(store);
+    assert!(
+        control.iter().any(|e| matches!(e, S1Event::Hit(_))),
+        "{control:?}"
+    );
+    take_s1_events_for_test(store);
+    let file = project.file("src/a.rs");
+    file.write("#[cfg(feature=\"x\")] pub use crate::source::g;\n")
+        .unwrap();
+    let warm = first.update(&BTreeSet::from([file]));
+    let store = store_of(&warm);
+    let events = take_s1_events_for_test(store);
+    assert!(
+        !events.iter().any(|e| matches!(e, S1Event::Hit(_))),
+        "affected unit hit: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, S1Event::ExporterStarted(_)))
+            && events
+                .iter()
+                .any(|e| matches!(e, S1Event::SummaryDeriveStarted(_))),
+        "{events:?}"
+    );
+    let warm_answer = answer(&warm);
+    let fresh = project.certified_workspace_analyzer(config);
+    let cold_answer = answer(&fresh);
+    assert_eq!(warm_answer, cold_answer);
+}
+
+#[test]
+#[hardwon("#18682: incomplete Rust summaries must not hide changed inputs")]
+#[expect(clippy::disallowed_methods, reason = "#12820: fixture inspection only")]
+fn incomplete_external_glob_edits_rederive_and_match_cold() {
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
+    for (label, initial, path, replacement) in [
+        ("remove", "pub use std::io::*;", "src/bridge.rs", ""),
+        (
+            "local",
+            "pub use std::io::*;",
+            "src/bridge.rs",
+            "pub use std::io::*; pub fn stdout() {}",
+        ),
+        (
+            "nested",
+            "pub use crate::a::*;",
+            "src/a.rs",
+            "pub fn stdout() {}",
+        ),
+    ] {
+        let manifest = "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[features]\ndefault=[]\nx=[]\n";
+        let project = InlineTestProject::new()
+            .with_git()
+            .file("Cargo.toml", manifest)
+            .file(
+                "src/lib.rs",
+                "mod bridge; mod a; pub fn run() { bridge::stdout(); }\n",
+            )
+            .file("src/bridge.rs", initial)
+            .file("src/a.rs", "pub use std::io::*;")
+            .build();
+        let config = AnalyzerConfig::default();
+        let first = project.certified_workspace_analyzer(config.clone());
+        let store = store_of(&first);
+        let summaries: Vec<(String, i64, bool, bool)> = store.read_conn().unwrap().prepare(
+            "SELECT c.crate_name, s.summary_id, s.complete, EXISTS(SELECT 1 FROM rust_content_frontiers f WHERE f.summary_id=s.summary_id AND f.attested=1) FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id) JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL"
+        ).unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap().map(|row| row.unwrap()).collect();
+        assert!(
+            summaries
+                .iter()
+                .any(|(_, _, complete, attested)| !complete && *attested),
+            "{summaries:?}"
+        );
+        let answer = |ws: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer| {
+            serde_json::to_value(crate::searchtools::get_definitions_by_location(
+                ws.analyzer(),
+                crate::searchtools::GetDefinitionParams {
+                    references: vec![crate::searchtools::DefinitionReferenceQuery {
+                        path: "src/lib.rs".into(),
+                        line: Some(1),
+                        column: Some(43),
+                    }],
+                },
+            ))
+            .unwrap()
+        };
+        take_s1_events_for_test(store);
+        let file = project.file(path);
+        file.write(replacement).unwrap();
+        let warm = first.update(&BTreeSet::from([file]));
+        let events = take_s1_events_for_test(store_of(&warm));
+        assert!(
+            !events.iter().any(|e| matches!(e, S1Event::Hit(_))),
+            "affected unit hit: {label}: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, S1Event::ExporterStarted(_)))
+                && events
+                    .iter()
+                    .any(|e| matches!(e, S1Event::SummaryDeriveStarted(_))),
+            "{label}: {events:?}"
+        );
+        let warm_answer = answer(&warm);
+        let fresh = project.certified_workspace_analyzer(config);
+        let cold_answer = answer(&fresh);
+        assert_eq!(warm_answer, cold_answer, "{label}");
+    }
+}
+
+#[test]
+#[hardwon("#18682: incomplete Rust summaries must not hide changed inputs")]
+#[expect(clippy::disallowed_methods, reason = "#12820: fixture inspection only")]
+fn incomplete_feature_activation_rederives_and_matches_cold() {
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
+    let manifest =
+        "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[features]\ndefault=[]\n";
+    let edited_manifest = "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[features]\ndefault=['x']\nx=[]\n";
+    let project = InlineTestProject::new()
+        .with_git()
+        .file("Cargo.toml", manifest)
+        .file(
+            "src/lib.rs",
+            "mod bridge; mod a; pub fn run() { bridge::stdout(); }\n",
         )
+        .file(
+            "src/bridge.rs",
+            "pub use std::io::*; #[cfg(feature=\"x\")] pub use crate::a::stdout;\n",
+        )
+        .file("src/a.rs", "pub fn stdout() {}\n")
+        .build();
+    let config = AnalyzerConfig::default();
+    let first = project.certified_workspace_analyzer(config.clone());
+    let store = store_of(&first);
+    let summaries: Vec<(String, i64, bool, bool)> = store.read_conn().unwrap().prepare(
+        "SELECT c.crate_name, s.summary_id, s.complete, EXISTS(SELECT 1 FROM rust_content_frontiers f WHERE f.summary_id=s.summary_id AND f.attested=1) FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id) JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL"
+    ).unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap().map(|row| row.unwrap()).collect();
+    assert!(
+        summaries
+            .iter()
+            .any(|(_, _, complete, attested)| !complete && *attested),
+        "{summaries:?}"
+    );
+    let answer = |ws: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer| {
+        serde_json::to_value(crate::searchtools::get_definitions_by_location(
+            ws.analyzer(),
+            crate::searchtools::GetDefinitionParams {
+                references: vec![crate::searchtools::DefinitionReferenceQuery {
+                    path: "src/lib.rs".into(),
+                    line: Some(1),
+                    column: Some(43),
+                }],
+            },
+        ))
         .unwrap()
     };
-    let baseline = derive(&[(*facade, *facade_topology)]);
-    let all: Vec<_> = selected
-        .iter()
-        .filter(|r| r.1 != *consumer)
-        .map(|r| (r.1, r.2))
-        .collect();
+    let before = answer(&first);
+    // #18560: the external `std::io::*` glob is an open boundary, so the
+    // disabled local re-export cannot make this a proven miss.
     assert_eq!(
-        derive(&all),
-        baseline,
-        "advisory selection must preserve canonical authenticated products"
+        before["results"][0]["status"],
+        "unresolvable_import_boundary"
     );
-    if absent_leaf {
-        let leaf = selected.iter().find(|r| r.0 == "leaf").unwrap().1;
-        assert!(!baseline.providers.contains(&leaf));
-        assert!(!baseline.witness_providers.contains(&leaf));
+    take_s1_events_for_test(store);
+    let file = project.file("Cargo.toml");
+    file.write(edited_manifest).unwrap();
+    let warm = first.update(&BTreeSet::from([file]));
+    let events = take_s1_events_for_test(store_of(&warm));
+    assert!(
+        !events.iter().any(|e| matches!(e, S1Event::Hit(_))),
+        "affected unit hit: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, S1Event::ExporterStarted(_)))
+            && events
+                .iter()
+                .any(|e| matches!(e, S1Event::SummaryDeriveStarted(_))),
+        "{events:?}"
+    );
+    let warm_answer = answer(&warm);
+    let fresh = project.certified_workspace_analyzer(config);
+    let cold_answer = answer(&fresh);
+    assert_eq!(warm_answer["results"][0]["status"], "resolved");
+    assert_eq!(warm_answer, cold_answer);
+}
+
+#[test]
+#[hardwon("#18682: incomplete inventory must not certify an S1 shortcut")]
+#[expect(clippy::disallowed_methods, reason = "#12820: fixture inspection only")]
+fn incomplete_inventory_withholds_attestation_and_misses_s1() {
+    const CHILD: &str = "BIFROST_18682_INVENTORY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "engine_tests::rust_crates::tests::incomplete_inventory_withholds_attestation_and_misses_s1", "--nocapture"])
+            .env(CHILD, "1")
+            .env("BIFROST_TIMING", "1")
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("rust_unit_summaries.attestation_withheld reason=inventory_incomplete"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("rust_unit_summaries.attestation_withheld reason=reusable_incomplete"),
+            "{stderr}"
+        );
+        return;
     }
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
+    let project = InlineTestProject::new()
+        .with_git()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "src/lib.rs",
+            "mod absent; pub use missing::Unrelated; pub fn present() {}\n",
+        )
+        .build();
+    let config = AnalyzerConfig::default();
+    let first = project.certified_workspace_analyzer(config.clone());
+    let store = store_of(&first);
+    let (key, complete, attested): (Vec<u8>, bool, bool) = store.read_conn().unwrap().query_row(
+        "SELECT v.unit_key, s.complete, EXISTS(SELECT 1 FROM rust_content_frontiers f WHERE f.summary_id=s.summary_id AND f.attested=1) FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id) JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND c.crate_name='probe'", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
+    assert!(!complete && !attested);
+    take_s1_events_for_test(store);
+    let report = store
+        .reconcile_rust_crates(&staged_rust_snapshot(store))
+        .unwrap();
+    assert!(report.failed.is_empty() && !report.cancelled, "{report:?}");
+    let events = take_s1_events_for_test(store);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, S1Event::Hit(k) if k.as_slice() == key.as_slice())),
+        "{events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(e, S1Event::ExporterStarted(k) | S1Event::LegacyTopologyVerified(k) if k.as_slice() == key.as_slice())), "{events:?}");
+    assert_eq!(report.unchanged, 1, "{report:?}");
+    let attested_after_reuse: bool = store.read_conn().unwrap().query_row(
+        "SELECT EXISTS(SELECT 1 FROM rust_content_frontiers f JOIN resolution_unit_summary_versions v USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND v.unit_key=?1 AND f.attested=1)",
+        [&key], |row| row.get(0)).unwrap();
+    assert!(
+        !attested_after_reuse,
+        "reusing an incomplete row must not attest it"
+    );
+    let cold = project.certified_workspace_analyzer(config);
+    assert_eq!(export_answers(store), export_answers(store_of(&cold)));
+}
+
+#[test]
+#[hardwon("#18682: an incomplete listing must not certify an S1 shortcut")]
+#[expect(clippy::disallowed_methods, reason = "#12820: fixture inspection only")]
+fn incomplete_listing_withholds_attestation_and_misses_s1() {
+    use brokk_bifrost_store::analyzer::store::{
+        rust_crates::{S1Event, take_s1_events_for_test},
+        rust_source_listing_derivation_identity,
+    };
+    let project = InlineTestProject::new()
+        .with_git()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub use missing::Unrelated; pub fn present() {}\n",
+        )
+        .build();
+    let config = AnalyzerConfig::default();
+    let workspace = project.certified_workspace_analyzer(config.clone());
+    let store = store_of(&workspace);
+    let snapshot = staged_rust_snapshot(store);
+    overwrite_rust_listing_certificate(
+        store,
+        &snapshot,
+        rust_source_listing_derivation_identity(),
+        vec![(String::new(), "fixture omission".into())],
+    );
+    take_s1_events_for_test(store);
+    let report = store.reconcile_rust_crates(&snapshot).unwrap();
+    assert!(report.failed.is_empty() && !report.cancelled, "{report:?}");
+    let events = take_s1_events_for_test(store);
+    assert!(
+        !events.iter().any(|event| matches!(event, S1Event::Hit(_))),
+        "{events:?}"
+    );
+    let (complete, attested): (bool, bool) = store.read_conn().unwrap().query_row(
+        "SELECT s.complete, EXISTS(SELECT 1 FROM rust_content_frontiers f WHERE f.summary_id=s.summary_id AND f.attested=1) FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id) JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND c.crate_name='probe'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+    assert!(!complete && !attested);
+}
+
+#[test]
+#[hardwon("#18682: a pre-derivation deferral must not withhold content-only attestation")]
+#[expect(clippy::disallowed_methods, reason = "#12820: fixture inspection only")]
+fn incomplete_deferred_derivation_attests_and_reuses() {
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
+    let project = InlineTestProject::new()
+        .with_git()
+        .file("Cargo.toml", "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[features]\ndefault=[]\nx=[]\n")
+        .file("src/lib.rs", "mod bridge; mod a; pub fn run() { bridge::stdout(); }\n")
+        .file("src/bridge.rs", "pub use std::io::*; #[cfg(feature=\"x\")] pub use crate::a::stdout;\n")
+        .file("src/a.rs", "pub fn stdout() {}\n")
+        .build();
+    let first = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let store = store_of(&first);
+    take_s1_events_for_test(store);
+    let manifest = project.file("Cargo.toml");
+    manifest.write("[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[features]\ndefault=['x']\nx=[]\n").unwrap();
+    let warm = first.update(&BTreeSet::from([manifest]));
+    let store = store_of(&warm);
+    let events = take_s1_events_for_test(store);
+    let key = events
+        .iter()
+        .find_map(|e| match e {
+            S1Event::ReplayRefused(key) => Some(*key),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected refused replay before fresh derivation: {events:?}"));
+    assert!(
+        events.contains(&S1Event::ExporterStarted(key))
+            && events.contains(&S1Event::SummaryDeriveStarted(key)),
+        "{events:?}"
+    );
+    let rows: Vec<(bool, bool)> = store.read_conn().unwrap().prepare("SELECT s.complete, EXISTS(SELECT 1 FROM rust_content_frontiers f WHERE f.summary_id=s.summary_id AND f.consumer_unit=v.unit_key AND f.attested=1) FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND v.unit_key=?1").unwrap().query_map([key.as_slice()], |r| Ok((r.get(0)?,r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(
+        rows,
+        vec![(false, true)],
+        "fresh incomplete summary must be attested"
+    );
+    let report = store
+        .reconcile_rust_crates(&staged_rust_snapshot(store))
+        .unwrap();
+    assert!(report.failed.is_empty() && !report.cancelled, "{report:?}");
+    let events = take_s1_events_for_test(store);
+    assert!(events.contains(&S1Event::Hit(key)), "{events:?}");
 }

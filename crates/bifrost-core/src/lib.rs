@@ -18,6 +18,7 @@
 
 pub mod admitted_text;
 pub mod analyzer;
+pub mod analyzer_owned_paths;
 pub mod attribution;
 #[doc(hidden)]
 pub mod benchmark_provenance;
@@ -45,6 +46,7 @@ pub mod heap_release;
 pub mod host_input;
 pub mod hosted_resident;
 pub mod lever_tokens;
+pub mod link_resolution;
 pub mod omission;
 pub mod panic_report;
 pub mod path_normalization;
@@ -57,6 +59,7 @@ pub mod retention_budget;
 #[doc(hidden)]
 pub mod retention_census;
 pub mod schema_version;
+pub mod sorted_json;
 pub mod sqlite_template;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

@@ -3,6 +3,8 @@ mod tests {
 
     use std::collections::BTreeSet;
 
+    use std::sync::Arc;
+
     use brokk_bifrost_analysis::analyzer::resolution::model::BindingFragmentId;
 
     use brokk_bifrost_core::cancellation::CancellationToken;
@@ -123,8 +125,6 @@ mod tests {
 
     use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
     use brokk_bifrost_core::analyzer::CodeUnitIndex;
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
-    use std::sync::Arc;
 
     const CANONICAL_GENERATION: u64 = 17;
 
@@ -2707,8 +2707,12 @@ mod tests {
             .file("Owner.java", SOURCE)
             .build();
         let file = project.file("Owner.java");
-        let overlay = Arc::new(OverlayProject::new(project.project_dyn()));
-        let analyzer = JavaAnalyzer::new(overlay.clone());
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::MutableGenerationProject;
+        let project: Arc<MutableGenerationProject> = Arc::new(MutableGenerationProject::new(
+            project.root(),
+            Language::Java,
+        ));
+        let analyzer = JavaAnalyzer::new(project.clone());
         let facts =
             crate::native_resolution_test_support::parse_java_resolution_facts(&file, SOURCE);
         let fragment = BindingFragmentId::for_test(b"workspace-streamed-build");
@@ -2882,7 +2886,7 @@ mod tests {
             "cancellation must publish and retain no prefix"
         );
 
-        assert!(overlay.set(file.abs_path(), format!("{SOURCE}// generation drift\n"),));
+        project.advance();
         let mut stale_telemetry =
             crate::native_resolution_test_support::SelectedUsageGraphTelemetry::default();
         assert!(matches!(

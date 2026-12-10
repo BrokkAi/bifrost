@@ -8,60 +8,21 @@ use super::*;
 use crate::analyzer::resolution::{
     HierarchyDemandRequest, HierarchyOrderRequest, HierarchyProjection, SharedNameInterner,
 };
-use crate::analyzer::semantic_model::{SemanticModelSymbol, SemanticModelSymbolKind};
+use crate::analyzer::semantic_model::SemanticModelSymbolKind;
+use rusqlite::params;
 
-/// What an identity in the walk denotes, projected while its operation is alive.
-#[derive(Debug, Clone, PartialEq)]
-#[doc(hidden)]
-pub enum PythonHierarchyOwner {
-    Source(CodeUnit),
-    /// A language-fixed class, such as the implicit `builtins.object`.
-    Intrinsic {
-        canonical_name: String,
-    },
-    /// A class declared by the selected semantic models.
-    Model(Box<SemanticModelSymbol>),
-    /// The walk reached an identity that no selected projection names.
-    Unprojected,
+pub use brokk_bifrost_resolution::operation::python::{
+    PythonClassHierarchy, PythonHierarchyOwner, PythonHierarchyRead,
+};
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static DECORATOR_IDENTITIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// One class hierarchy request. The walk, its identities and its evidence die
-/// with the request; nothing here is a cache key.
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct PythonClassHierarchy {
-    pub projection: HierarchyProjection,
-    /// Every identity in `projection`, projected in the operation that ran it.
-    pub owners: Vec<(SemanticId, PythonHierarchyOwner)>,
-    /// Unbound bases, as (owner, written ordinal), whose import left the
-    /// workspace for a selected external provider.
-    pub provider_open: Vec<(SemanticId, u32)>,
-    /// Absolute external import names for runtime-base claim diagnostics only.
-    pub provider_names: Vec<(SemanticId, u32, String)>,
-    /// Source classes in the walk that carry a decorator. A decorator may
-    /// return any object, so a decorated class names no class by itself.
-    pub decorated: Vec<SemanticId>,
-}
-
-/// A missing hierarchy identity is content evidence, not an interrupted walk.
-#[doc(hidden)]
-pub enum PythonHierarchyRead {
-    Ready(Box<PythonClassHierarchy>),
-    Unavailable,
-    Stopped {
-        stop: crate::analyzer::resolution::HierarchyStop,
-        hierarchy: Option<Box<PythonClassHierarchy>>,
-    },
-}
-
-impl PythonClassHierarchy {
-    pub fn owner(&self, id: SemanticId) -> &PythonHierarchyOwner {
-        self.owners
-            .iter()
-            .find(|(owner, _)| *owner == id)
-            .map(|(_, owner)| owner)
-            .unwrap_or(&PythonHierarchyOwner::Unprojected)
-    }
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_decorator_identity_count_for_test() -> usize {
+    DECORATOR_IDENTITIES.with(|count| count.replace(0))
 }
 
 impl SelectedResolutionOperation<'_, '_> {
@@ -175,7 +136,7 @@ impl SelectedResolutionOperation<'_, '_> {
                      OR EXISTS(SELECT 1 FROM resolution_identities name
                        JOIN resolution_reference_lookup_identities lookup ON lookup.identity_id=name.id
                        JOIN resolution_semantic_sites target ON target.blob_id=lookup.blob_id AND target.semantic_key=lookup.semantic_key AND target.semantic_role='reference'
-                       JOIN python_member_receiver_writes writes ON writes.blob_id=target.blob_id AND writes.site=target.source_site
+                       CROSS JOIN python_member_sites writes ON writes.blob_id=target.blob_id AND writes.site=target.source_site AND writes.write_receiver IS NOT NULL
                        WHERE writes.blob_id=?1 AND name.spelling='cell_contents')")?.query_row(
                     rusqlite::params![blob,origin], |row| row.get(0))?;
                     if !candidate {
@@ -373,9 +334,8 @@ impl SelectedResolutionOperation<'_, '_> {
                             blocked |= conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM resolution_identities name
                              JOIN resolution_reference_lookup_identities lookup ON lookup.identity_id=name.id
                              JOIN resolution_semantic_sites target ON target.blob_id=lookup.blob_id AND target.semantic_key=lookup.semantic_key AND target.semantic_role='reference'
-                             JOIN python_member_receiver_writes writes ON writes.blob_id=target.blob_id AND writes.site=target.source_site
-                             JOIN python_member_sites site ON site.blob_id=writes.blob_id AND site.site=writes.site
-                             WHERE writes.blob_id=?1 AND name.spelling='cell_contents' AND site.start_byte>=?2 AND site.end_byte<=?3)")?.query_row(
+                             CROSS JOIN python_member_sites writes ON writes.blob_id=target.blob_id AND writes.site=target.source_site AND writes.write_receiver IS NOT NULL
+                             WHERE writes.blob_id=?1 AND name.spelling='cell_contents' AND writes.start_byte>=?2 AND writes.end_byte<=?3)")?.query_row(
                             rusqlite::params![blob,start,end],|row|row.get::<_,bool>(0))?;
                         }
                     }
@@ -443,8 +403,9 @@ impl SelectedResolutionOperation<'_, '_> {
                 &blueprint,
                 session,
                 &cancellation,
-                |operation, provider, _, _, _, external_imports, _, _| {
+                |operation, provider, _, _, _, external_imports, _, mutations| {
                     self.hierarchy_in_operation(
+                        environment.summary,
                         operation,
                         provider,
                         external_imports,
@@ -453,6 +414,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         order,
                         &cancellation,
                         session,
+                        mutations,
                     )
                 },
             )?;
@@ -485,6 +447,7 @@ impl SelectedResolutionOperation<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     fn hierarchy_in_operation(
         &self,
+        environment: i64,
         operation: &mut crate::analyzer::resolution::FactResolutionOperation<'_>,
         provider: &mut (impl crate::analyzer::resolution::DemandRootProvider + ?Sized),
         external_imports: &RefCell<super::python_demand::PythonExternalImports>,
@@ -493,6 +456,7 @@ impl SelectedResolutionOperation<'_, '_> {
         order: Option<HierarchyOrderRequest>,
         cancellation: &CancellationToken,
         session: &ResolutionSession,
+        mutations: &super::PythonMutationQuery<'_, '_>,
     ) -> Result<Option<PythonClassHierarchy>> {
         // Model admission of an imported external class is keyed by the
         // reference it binds; a hierarchy request admits every base
@@ -550,6 +514,92 @@ impl SelectedResolutionOperation<'_, '_> {
                 }
             }
         }
+        let (bases_open, entries_candidate) = mutations.parent_write_opens()?;
+        // Only inspect base objects when this request contains a relevant
+        // __mro_entries__ write. Bound class targets do not invoke that hook.
+        let mut object_bases = crate::hash::HashSet::default();
+        if entries_candidate && !bases_open {
+            let class_owners = owners
+                .as_ref()
+                .into_iter()
+                .flatten()
+                .filter_map(|(id, owner)| {
+                    let is_class = match owner {
+                        PythonHierarchyOwner::Source(unit) => unit.is_class(),
+                        PythonHierarchyOwner::Intrinsic { canonical_name } => {
+                            brokk_bifrost_python::intrinsics::BUILTINS
+                                .iter()
+                                .any(|entry| {
+                                    entry.qualified_name == canonical_name
+                                        && matches!(
+                                            entry.kind,
+                                            brokk_bifrost_python::intrinsics::BuiltinKind::Type
+                                        )
+                                })
+                        }
+                        PythonHierarchyOwner::Model(_) => true,
+                        PythonHierarchyOwner::Unprojected => false,
+                    };
+                    is_class.then_some(*id)
+                })
+                .collect::<crate::hash::HashSet<_>>();
+            for node in &projection.nodes {
+                for edge in &node.edges {
+                    // Binding evidence is ignored by the hierarchy when
+                    // targets are bound; an open residual still prevents proof.
+                    let class_targets = !edge.targets.is_empty()
+                        && edge.residual == ResolutionCompletion::Complete
+                        && edge
+                            .targets
+                            .iter()
+                            .all(|target| class_owners.contains(target));
+                    if !class_targets {
+                        object_bases.insert((node.owner, edge.ordinal));
+                    }
+                }
+            }
+        }
+        let entries_open = !object_bases.is_empty();
+        let mut parent_write_open = HashSet::default();
+        if bases_open || entries_open {
+            // A parent write invalidates the external-only proof for affected
+            // edges, so every projection reader observes the open residual.
+            if bases_open {
+                provider_open.clear();
+                provider_names.clear();
+            } else {
+                provider_open.retain(|key| !object_bases.contains(key));
+                provider_names
+                    .retain(|(owner, ordinal, _)| !object_bases.contains(&(*owner, *ordinal)));
+            }
+            let completion = ResolutionCompletion::incomplete([
+                crate::analyzer::resolution::ResolutionIncompleteReason::UnsupportedSemantic(
+                    definition,
+                ),
+            ]);
+            projection.completion = projection.completion.combine(&completion);
+            projection.order_completion = projection.order_completion.combine(&completion);
+            projection.order_complete = false;
+            projection.order.clear();
+            for node in &mut projection.nodes {
+                let affected = bases_open
+                    || node
+                        .edges
+                        .iter()
+                        .any(|edge| object_bases.contains(&(node.owner, edge.ordinal)));
+                if affected {
+                    parent_write_open.insert(node.owner);
+                    node.completion = node.completion.combine(&completion);
+                }
+                for edge in &mut node.edges {
+                    if bases_open
+                        || (entries_open && object_bases.contains(&(node.owner, edge.ordinal)))
+                    {
+                        edge.residual = edge.residual.combine(&completion);
+                    }
+                }
+            }
+        }
         // A stopped mutation check proves no prefix or unchecked base.
         let unproven =
             match self.python_unproven_bases(&projection, operation, cancellation, session)? {
@@ -579,7 +629,14 @@ impl SelectedResolutionOperation<'_, '_> {
                 }
             }
         }
-        let decorated = self.decorated_python_classes(&projection)?;
+        let (decorated, base_preserving) = self.decorated_python_classes_with_identity(
+            &projection,
+            order.is_some(),
+            environment,
+            session,
+            cancellation,
+            mutations,
+        )?;
         // A refused walk still carries its original refusal if a projection
         // cannot name an owner. Such identities remain Unprojected.
         let owners = if projection.stop.is_some() {
@@ -593,6 +650,8 @@ impl SelectedResolutionOperation<'_, '_> {
             provider_open,
             provider_names,
             decorated,
+            base_preserving,
+            parent_write_open,
         }))
     }
 
@@ -626,7 +685,7 @@ impl SelectedResolutionOperation<'_, '_> {
             &blueprint,
             session,
             cancellation,
-            |operation, provider, _, _, _, external_imports, _, _| {
+            |operation, provider, _, _, _, external_imports, _, mutations| {
                 let mut direct = |unit: &CodeUnit| {
                     let definition =
                         match self.selected_hierarchy_definition(unit, cancellation, session)? {
@@ -644,6 +703,7 @@ impl SelectedResolutionOperation<'_, '_> {
                             }
                         };
                     self.hierarchy_in_operation(
+                        environment.summary,
                         operation,
                         provider,
                         external_imports,
@@ -652,6 +712,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         None,
                         cancellation,
                         session,
+                        mutations,
                     )
                     .map(|hierarchy| match hierarchy {
                         Some(mut hierarchy) => match hierarchy.projection.stop.take() {
@@ -681,6 +742,12 @@ impl SelectedResolutionOperation<'_, '_> {
         self.finish_native(value, &ResolutionCompletion::Complete, cancellation)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
+    fn note_decorator_identity_for_test() {
+        DECORATOR_IDENTITIES.with(|count| count.set(count.get() + 1));
+    }
+
     fn python_hierarchy_shape(&self) -> SemanticId {
         let mut hasher = CanonicalHasher::new(b"python-hierarchy-only-shape:v1");
         hasher.field("language", b"python");
@@ -688,24 +755,42 @@ impl SelectedResolutionOperation<'_, '_> {
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    fn decorated_python_classes(
+    fn decorated_python_classes_with_identity(
         &self,
         projection: &HierarchyProjection,
-    ) -> Result<Vec<SemanticId>> {
+        full_walk: bool,
+        environment: i64,
+        session: &ResolutionSession,
+        cancellation: &CancellationToken,
+        mutations: &super::PythonMutationQuery<'_, '_>,
+    ) -> Result<(Vec<SemanticId>, HashSet<SemanticId>)> {
+        use crate::analyzer::store::python_binding_rows::PythonBindingRows;
+        use crate::analyzer::store::python_member_rows::{
+            decorator_expression_is_call, expression_import_identity_in_session,
+        };
+        let conn = self.ready.inventory.connection();
         let mut decorated = Vec::new();
+        let mut base_preserving = HashSet::default();
         // A decorator can replace a base as well as the class it decorates, so
         // the targets of every read edge are checked, not only the owners the
         // walk expanded (a direct-bases request expands only the root).
-        let mut owners = std::collections::BTreeSet::new();
-        for node in &projection.nodes {
-            owners.insert(node.owner);
-            owners.extend(
-                node.edges
-                    .iter()
-                    .flat_map(|edge| edge.targets.iter().copied()),
-            );
+        // A direct-bases request reads only the root's own header, which its
+        // decorators cannot change, and can only name a base read through a
+        // single, complete edge. Every other owner needs presence there, not
+        // an identity proof charged to the session's budget.
+        let mut owners = std::collections::BTreeMap::new();
+        for (index, node) in projection.nodes.iter().enumerate() {
+            *owners.entry(node.owner).or_insert(false) |= full_walk || index != 0;
+            for edge in &node.edges {
+                let definite = edge.targets.len() == 1
+                    && edge.transfer == ResolutionCompletion::Complete
+                    && edge.residual == ResolutionCompletion::Complete;
+                for target in &edge.targets {
+                    *owners.entry(*target).or_insert(false) |= full_walk || definite;
+                }
+            }
         }
-        for owner in owners {
+        for (owner, needs_proof) in owners {
             let (Some(ordinal), Some(key)) = (owner.ordinal(), owner.local_key()) else {
                 continue;
             };
@@ -716,25 +801,76 @@ impl SelectedResolutionOperation<'_, '_> {
             if mount.semantic_language() != Language::Python {
                 continue;
             }
-            if self
-                .ready
-                .inventory
-                .connection()
+            let decorators = conn
                 .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM resolution_semantic_sites semantic
-                       JOIN python_member_classes class
-                         ON class.blob_id=semantic.blob_id AND class.class=semantic.source_site
-                       JOIN python_member_decorators decorator
-                         ON decorator.blob_id=class.blob_id AND decorator.declaration=class.class
-                      WHERE semantic.blob_id=?1 AND semantic.semantic_key=?2
-                        AND semantic.semantic_role='definition')",
+                    "SELECT decorator.expression_site
+                     FROM python_member_decorators decorator
+                     JOIN resolution_semantic_sites semantic
+                       ON semantic.blob_id=decorator.blob_id
+                      AND semantic.source_site=decorator.declaration
+                      AND semantic.semantic_role='definition'
+                     WHERE decorator.blob_id=?1 AND semantic.semantic_key=?2
+                     ORDER BY decorator.ordinal",
                 )?
-                .query_row(rusqlite::params![mount.blob_id(), key], |row| row.get(0))?
-            {
-                decorated.push(owner);
+                .query_map(params![mount.blob_id(), key], |row| row.get::<_, u32>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if decorators.is_empty() {
+                continue;
+            }
+            decorated.push(owner);
+            if !needs_proof {
+                continue;
+            }
+            let Some(rows) = PythonBindingRows::load(
+                conn,
+                mutations.cache_budget(),
+                mount.blob_id(),
+                Some(mount.blob_oid()),
+                cancellation,
+            )?
+            else {
+                continue;
+            };
+            let mut all_preserve_bases = true;
+            for expression_site in decorators {
+                #[cfg(any(test, feature = "test-support"))]
+                DECORATOR_IDENTITIES.with(|count| count.set(count.get() + 1));
+                let (identity, _) = expression_import_identity_in_session(
+                    &self.ready.inventory,
+                    environment,
+                    mount.blob_id(),
+                    mount.persisted_relative_path(),
+                    expression_site,
+                    &rows,
+                    cancellation,
+                    None,
+                    mutations,
+                    session,
+                )?;
+                let is_call = decorator_expression_is_call(
+                    &self.ready.inventory,
+                    mount.blob_id(),
+                    expression_site,
+                )?;
+                let admitted = identity.as_ref().and_then(|(module, member)| {
+                    brokk_bifrost_python::intrinsics::MEMBER_PRESERVING_CLASS_DECORATORS
+                        .iter()
+                        .find(|entry| {
+                            entry.module == module
+                                && entry.member == member
+                                && if is_call { entry.call } else { entry.bare }
+                        })
+                });
+                if !admitted.is_some_and(|entry| entry.preserves_bases) {
+                    all_preserve_bases = false;
+                    break;
+                }
+            }
+            if all_preserve_bases {
+                base_preserving.insert(owner);
             }
         }
-        Ok(decorated)
+        Ok((decorated, base_preserving))
     }
 
     /// Name every identity the walk reached. A model or fixed-universe class is
@@ -832,10 +968,4 @@ impl SelectedResolutionOperation<'_, '_> {
 /// cursor and policy as the selected walk; only the supertype source differs.
 /// `step_limit` bounds the merge, which is the whole cost of the order.
 #[doc(hidden)]
-pub fn python_model_c3<T: Clone + Eq + std::hash::Hash>(
-    root: &T,
-    source: &mut impl crate::analyzer::resolution::SupertypeSource<T>,
-    step_limit: usize,
-) -> std::result::Result<Vec<T>, crate::analyzer::resolution::LinearizationFailure> {
-    crate::analyzer::resolution::linearize(root, source, &PYTHON_C3, step_limit)
-}
+pub use brokk_bifrost_resolution::solver_operation::python_model_c3;

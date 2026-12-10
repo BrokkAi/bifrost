@@ -33,6 +33,7 @@ fn report_with_completions(completions: &[PolicyRunCompletion]) -> PolicyReportD
         let descriptor = PolicyRuleDescriptor::from_loaded(policy);
         runs.push(
             PolicyRun::try_new(
+                None,
                 policy.definition().metadata.id.clone(),
                 policy.semantic_hash(),
                 policy.definition().analysis.analysis_type(),

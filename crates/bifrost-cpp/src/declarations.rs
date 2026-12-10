@@ -136,13 +136,9 @@ fn cpp_namespace_name_components(node: Node<'_>, source: &str) -> Vec<String> {
                 components.push(normalize_cpp_whitespace(node_text(current, source)));
             }
             "nested_namespace_specifier" => {
-                for index in (0..current.named_child_count()).rev() {
-                    stack.push(
-                        current
-                            .named_child(index)
-                            .expect("index below the node's own named child count"),
-                    );
-                }
+                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                    current, &mut stack,
+                )
             }
             _ => return cpp_raw_namespace_name_components(node, source),
         }
@@ -169,13 +165,9 @@ fn cpp_namespace_name_component_ranges(node: Node<'_>, source: &str) -> Vec<(Str
                 ));
             }
             "nested_namespace_specifier" => {
-                for index in (0..current.named_child_count()).rev() {
-                    stack.push(
-                        current
-                            .named_child(index)
-                            .expect("index below the node's own named child count"),
-                    );
-                }
+                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                    current, &mut stack,
+                )
             }
             _ => return Vec::new(),
         }
@@ -3776,6 +3768,51 @@ pub struct CppRecoveredExportClassIndex {
 }
 
 impl CppRecoveredExportClassIndex {
+    pub fn allocated_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let mut bytes = allocation_size(self.by_error_node.capacity().saturating_mul(
+            2 * std::mem::size_of::<(
+                (usize, usize),
+                Vec<RecoveredEmbeddedFunctionLikeExportClass>,
+            )>() + 1,
+        ));
+        for recovered in self.by_error_node.values() {
+            bytes =
+                bytes.saturating_add(allocation_size(recovered.capacity().saturating_mul(
+                    std::mem::size_of::<RecoveredEmbeddedFunctionLikeExportClass>(),
+                )));
+            for class in recovered {
+                bytes = bytes
+                    .saturating_add(allocation_size(class.name.capacity()))
+                    .saturating_add(allocation_size(
+                        class
+                            .raw_supertypes
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<String>()),
+                    ))
+                    .saturating_add(allocation_size(
+                        class
+                            .base_facts
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<CppBaseSpecifierFact>()),
+                    ));
+                for name in &class.raw_supertypes {
+                    bytes = bytes.saturating_add(allocation_size(name.capacity()));
+                }
+                for base in &class.base_facts {
+                    bytes = bytes.saturating_add(allocation_size(
+                        base.components
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<String>()),
+                    ));
+                    for component in &base.components {
+                        bytes = bytes.saturating_add(allocation_size(component.capacity()));
+                    }
+                }
+            }
+        }
+        bytes
+    }
     pub fn build(root: Node<'_>, source: &str) -> Self {
         let mut by_error_node: HashMap<
             (usize, usize),
@@ -4697,6 +4734,7 @@ pub(crate) fn parse_cpp_readings_observed<'tree>(
     let orphaned_namespaces = OrphanedNamespaceScopeIndex::build(root, source);
     let mut using_namespaces = Vec::new();
     let mut namespace_aliases = Vec::new();
+    let mut binding_guard_cache = crate::graph::resolver::PreprocessorContextCache::default();
     let mut readings: Vec<_> = dialects
         .iter()
         .map(|_| ParsedFile::new(String::new()))
@@ -4790,6 +4828,7 @@ pub(crate) fn parse_cpp_readings_observed<'tree>(
                 ancestry,
                 &orphaned_namespaces,
                 &mut collector.borrow_mut(),
+                &mut binding_guard_cache,
             ) {
                 namespace_aliases.push(alias);
             }
@@ -4809,8 +4848,9 @@ pub(crate) fn parse_cpp_readings_observed<'tree>(
                     .expect("unbounded C++ structural collector");
                 let mut sink = structural.role_sink(&mut source_facts);
                 CPP_STRUCTURAL_SPEC.extract(node, kind, &mut sink);
+                let parts = sink.into_parts();
                 structural
-                    .accept_roles(id, sink.into_parts())
+                    .accept_roles(id, parts)
                     .expect("unbounded C++ structural roles");
                 child_parent = Some(id);
             }
@@ -6871,12 +6911,9 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
                             cpp_template_signature(node, child, self.source);
                         template_scope.template_metadata =
                             cpp_template_metadata(node, child, self.source, ancestry);
-                        if let Some(recovered) = recover_fragmented_partial_specialization(
-                            node,
-                            child,
-                            self.source,
-                            ancestry,
-                        ) {
+                        if let Some(recovered) =
+                            recover_fragmented_partial_specialization(node, child, self.source)
+                        {
                             let code_unit = self.visit_named_class_like_shape(
                                 recovered.declaration_node,
                                 recovered.name,
@@ -7129,13 +7166,10 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
                             {
                                 continue;
                             }
-                            for index in (0..candidate.named_child_count()).rev() {
-                                candidates.push(
-                                    candidate
-                                        .named_child(index)
-                                        .expect("index below the node's own named child count"),
-                                );
-                            }
+                            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                                candidate,
+                                &mut candidates,
+                            );
                         }
                     }
                 }
@@ -8214,13 +8248,10 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
             ) {
                 continue;
             }
-            for index in (0..candidate.named_child_count()).rev() {
-                candidates.push(
-                    candidate
-                        .named_child(index)
-                        .expect("index below the node's own named child count"),
-                );
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                candidate,
+                &mut candidates,
+            );
         }
         stack.push(CppWork::Container(CppContainer {
             node: container,
@@ -14584,7 +14615,6 @@ fn recover_fragmented_partial_specialization<'tree>(
     template_node: Node<'tree>,
     declaration_child: Node<'tree>,
     source: &str,
-    ancestry: &ParentIndex<'tree>,
 ) -> Option<RecoveredFragmentedPartialSpecialization<'tree>> {
     if declaration_child.kind() != "function_definition" {
         return None;
@@ -14604,8 +14634,20 @@ fn recover_fragmented_partial_specialization<'tree>(
     if declarator.kind() != "template_function" {
         return None;
     }
-    let metadata = cpp_template_metadata(template_node, declaration_child, source, ancestry)?;
-    if metadata.specialization_arguments.is_empty() {
+    template_node.child_by_field_name("parameters")?;
+    let primary = declarator.child_by_field_name("name")?;
+    let primary_name = normalize_cpp_whitespace(node_text(primary, source));
+    if primary_name.is_empty() || cpp_export_macro_token(&primary_name) {
+        return None;
+    }
+    let arguments = declarator.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let specialization_arguments = arguments
+        .named_children(&mut cursor)
+        .filter(|argument| !argument.is_extra() && argument.kind() != "comment")
+        .map(|argument| normalize_cpp_whitespace(node_text(argument, source)))
+        .collect::<Vec<_>>();
+    if specialization_arguments.is_empty() {
         return None;
     }
     let body = declaration_child.child_by_field_name("body")?;
@@ -14681,16 +14723,7 @@ fn recover_fragmented_partial_specialization<'tree>(
         }
         terminator = class_terminator?;
     }
-    let name = format!(
-        "{}<{}>",
-        metadata.primary_name,
-        metadata
-            .specialization_arguments
-            .iter()
-            .map(|argument| argument.text.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    let name = format!("{}<{}>", primary_name, specialization_arguments.join(", "));
     Some(RecoveredFragmentedPartialSpecialization {
         declaration_node: declaration_child,
         name,
@@ -14722,12 +14755,7 @@ pub fn is_recovered_fragmented_partial_specialization_container(
     else {
         return false;
     };
-    let mut root = template;
-    while let Some(parent) = root.parent() {
-        root = parent;
-    }
-    recover_fragmented_partial_specialization(template, node, source, &ParentIndex::new(root))
-        .is_some()
+    recover_fragmented_partial_specialization(template, node, source).is_some()
 }
 
 fn recovered_declaration_has_class_terminator(declaration: Node<'_>) -> bool {

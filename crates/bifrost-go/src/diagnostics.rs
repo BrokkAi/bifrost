@@ -98,6 +98,35 @@ pub fn collect_go_semantic_diagnostics(
     file: &ProjectFile,
     source: &str,
 ) -> SemanticDiagnosticReport {
+    collect_go_semantic_diagnostics_with_project(None, bindings, support, external, file, source)
+}
+
+pub fn collect_go_semantic_diagnostics_in_project(
+    project: &dyn brokk_bifrost_core::analyzer::project::Project,
+    bindings: &GoImportBindings,
+    support: &dyn BoundedDefinitionLookup,
+    external: &dyn GoExternalEvidence,
+    file: &ProjectFile,
+    source: &str,
+) -> SemanticDiagnosticReport {
+    collect_go_semantic_diagnostics_with_project(
+        Some(project),
+        bindings,
+        support,
+        external,
+        file,
+        source,
+    )
+}
+
+fn collect_go_semantic_diagnostics_with_project(
+    project: Option<&dyn brokk_bifrost_core::analyzer::project::Project>,
+    bindings: &GoImportBindings,
+    support: &dyn BoundedDefinitionLookup,
+    external: &dyn GoExternalEvidence,
+    file: &ProjectFile,
+    source: &str,
+) -> SemanticDiagnosticReport {
     let mut report = SemanticDiagnosticReport::new();
     if source.len() > MAX_GO_SEMANTIC_DIAGNOSTIC_BYTES {
         report.push_incomplete(None, vec![SemanticDiagnosticIncompleteReason::Truncated]);
@@ -130,7 +159,14 @@ pub fn collect_go_semantic_diagnostics(
 
     let line_starts = compute_line_starts(source);
     let package_name = match declared_go_package_name(tree.root_node(), source)
-        .map(|declared| canonical_go_package_name(file, &declared))
+        .map(|declared| {
+            project.map_or_else(
+                || canonical_go_package_name(file, &declared),
+                |project| {
+                    crate::packages::canonical_go_package_name_in_project(project, file, &declared)
+                },
+            )
+        })
         .transpose()
     {
         Ok(package) => package.unwrap_or_default(),

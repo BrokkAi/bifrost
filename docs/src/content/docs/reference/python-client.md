@@ -130,7 +130,7 @@ strings.
 | `get_symbol_sources(symbols: list[str], *, kind_filter: SymbolKindFilter = SymbolKindFilter.ANY)` | `SymbolSourcesResult` | |
 | `get_summaries(targets: list[str])` | `FileSummariesResult` | Directory and package targets return entries in `listings`. A glob that matches too many files is reported in `too_broad`, and an ambiguous path in `ambiguous_paths`. |
 | `list_symbols(file_patterns: list[str])` | `SkimFilesResult` | Not exposed to MCP agents. |
-| `classify_test_files(file_paths: list[str])` | `dict[str, dict[str, Any]]` | Maps each resolved path to `{"kind": ..., "contains_test_code": bool}`. `kind` is `test`, `test_support`, `production`, or `ambiguous`. Inputs that do not resolve to exactly one file are left out. Not exposed to MCP agents. |
+| `classify_test_files(file_paths: list[str])` | `ClassifyTestFilesResult` | Carries `classifications`, `complete`, and `incomplete_reason`. The classifications map each resolved path to `{"kind": ..., "contains_test_code": bool}`. `kind` is `test`, `test_support`, `production`, or `ambiguous`. Inputs that do not resolve to exactly one file or cannot be classified because evidence is incomplete are left out. Not exposed to MCP agents. |
 
 Partial hierarchy answers retain definite ancestors and add `complete: false`,
 `incomplete_reasons` with stable reason labels and endpoint names when known,
@@ -186,6 +186,7 @@ query_code(
     configuration_facts: dict[str, Any] | None = None,
     correlate: dict[str, Any] | None = None,
     require_both: dict[str, Any] | None = None,
+    join: dict[str, Any] | None = None,
     paths: dict[str, Any] | None = None,
     union: list[dict[str, Any]] | None = None,
     intersect: list[dict[str, Any]] | None = None,
@@ -209,6 +210,7 @@ query_code(
 | `pattern` | `match` | Structural pattern source. |
 | `occurrences`, `scopes`, `bindings`, `generation_sites`, `exports`, `dependency_evidence`, `configuration_facts`, `paths` | same | Root source objects. Each takes the filter fields of its source. The [Code Query reference](/reference/code-query/) lists them. |
 | `correlate`, `require_both` | same | Cross-domain sources. `correlate` pairs code and configuration rows through a registered relation. `require_both` requires both inputs to produce rows, without pairing them. |
+| `join` | `join` | Inner or anti join on established CodeUnit identities or typed site values. Its `left` and `right` are complete query plans; see [Keyed Joins](/code-query-json/#keyed-joins). |
 | `union`, `intersect`, `except_` | `union`, `intersect`, `except` | Set sources. Each operand is a complete CodeQuery plan dictionary. |
 | `query_file` | `query_file` | Workspace-relative `.rql` or `.json` file that holds the complete query. It is exclusive: pass no other query argument with it. |
 | `inside`, `inside_decl`, `not_inside` | same | Structural scope. Valid only with `pattern`. |
@@ -323,7 +325,7 @@ string value.
 | `ContainerKind` | `directory`, `package` |
 | `CodeQueryDiagnosticImpact` | `advisory`, `declared_non_exhaustive`, `incomplete`, `invalid` |
 | `CodeQueryCompletionKind` | `complete`, `proven_subset`, `incomplete`, `cancelled`, `invalid` |
-| `CodeQueryDiagnosticCode` | 99 diagnostic codes. The list and meanings are in the [Code Query reference](/reference/code-query/). `code_query_variant_inventory()["diagnostic_codes"]` prints the live list. |
+| `CodeQueryDiagnosticCode` | Typed diagnostic codes. The list and meanings are in the [Code Query reference](/reference/code-query/). `code_query_variant_inventory()["diagnostic_codes"]` prints the live list. |
 | `CodeQuerySemanticProof` | `proven`, `unproven` |
 | `CodeQuerySemanticCompleteness` | `complete`, `partial` |
 | `CodeQueryFlowCertainty` | `exact`, `may` |
@@ -363,9 +365,9 @@ Some result fields use a `Literal` type instead of an enum:
 | Type alias (in `bifrost_searchtools.models`) | Values |
 | --- | --- |
 | `CodeQueryExecutionMode` (exported) | `results`, `explain`, `profile` |
-| `MostRelevantFilesIncompleteReasonValue` | `cancelled`, `time_budget` |
+| `MostRelevantFilesIncompleteReasonValue` | `cancelled`, `time_budget`, `usage_graph_incomplete`, `history_unavailable`, `usage_graph_incomplete_and_history_unavailable`, `import_neighbourhood_incomplete`, `import_neighbourhood_incomplete_and_history_unavailable`, `history_partial`, `usage_graph_incomplete_and_history_partial`, `import_neighbourhood_incomplete_and_history_partial` |
 | `SymbolSourcesIncompleteReasonValue` | `cancelled`, `inside_unclosed_construct`, `read_incomplete`, `source_unavailable` |
-| `DefinitionLookupIncompleteReasonValue` (models only) | `cancelled`, `time_budget`, `resolution_budget`, `analysis_failure`, `structure_unavailable`, `navigation_targets` |
+| `DefinitionLookupIncompleteReasonValue` (models only) | `cancelled`, `time_budget`, `resolution_budget`, `analysis_failure`, `semantic_models_pending`, `structure_unavailable`, `navigation_targets` |
 | `TooBroadMatchValue` (models only) | `files`, `declarations` |
 | `TestFileKindValue` | `test`, `test_support`, `production`, `ambiguous` |
 | `FileGraphCompletionValue` | `complete`, `incomplete` |
@@ -397,7 +399,7 @@ number of items in its main list.
 | `SymbolAncestorsResult` | `get_symbol_ancestors` | yes, `count` | `ancestors: list[SymbolAncestors]`, `not_found: list[str]`, `ambiguous: list[AmbiguousSymbol]` |
 | `SymbolSourcesResult` | `get_symbol_sources` | yes, `count` | `sources: list[SourceBlock]`, `not_found: list[str]`, `ambiguous: list[AmbiguousSymbol]`, `complete: bool`, `incomplete: list[SymbolSourcesIncomplete]` |
 | `FileSummariesResult` (alias of `SymbolSummariesResult`) | `get_summaries` | yes, `count` | `summaries: list[SummaryBlock]`, `listings: list[ContainerListing]`, `compact_symbols: SkimFilesResult \| None`, `not_found: list[str]`, `ambiguous: list[AmbiguousSymbol]`, `ambiguous_paths: list[AmbiguousPath]`, `too_broad: list[TooBroadScope]` |
-| `SkimFilesResult` | `list_symbols` | yes, `count` | `truncated: bool`, `total_files: int`, `files: list[SkimFile]` |
+| `SkimFilesResult` | `list_symbols` | yes, `count` | `truncated: bool`, `total_files: int`, `files: list[SkimFile]`, `complete: bool`, `incomplete_reason: str \| None` |
 | `DeclarationLookupResult` | `get_declarations_by_location` (one per reference) | yes | `query: dict`, `operation: NavigationOperation`, `status: str`, `complete: bool`, `incomplete_reason: DefinitionLookupIncompleteReasonValue \| None`, `reference: DefinitionReferenceSite \| None`, `declarations: list[DefinitionCandidate]`, `diagnostics: list[DefinitionDiagnostic]` |
 | `DefinitionLookupResult` | `get_definitions_by_location` (one per reference) | yes | `query: dict`, `operation: NavigationOperation`, `status: str`, `complete: bool`, `incomplete_reason: DefinitionLookupIncompleteReasonValue \| None`, `reference: DefinitionReferenceSite \| None`, `definitions: list[DefinitionCandidate]`, `diagnostics: list[DefinitionDiagnostic]` |
 | `DefinitionByReferenceLookupResult` | `get_definitions_by_reference` (one per reference) | yes | `query: dict`, `status: str`, `complete: bool`, `incomplete_reason: DefinitionLookupIncompleteReasonValue \| None`, `definitions: list[DefinitionCandidate]`, `diagnostics: list[DefinitionDiagnostic]` |
@@ -410,8 +412,8 @@ number of items in its main list.
 | `BlastRadiusResult` | `blast_radius` | yes | `endpoints: DiffEndpoints`, `analysis: BlastRadiusAnalysis`, `changed_callables: list[ChangedCallable]`, `test_scopes: list[TestScope]` |
 | `CyclomaticComplexityDiffResult` | `cyclomatic_complexity` | yes | `endpoints: DiffEndpoints`, `summary: CyclomaticComplexitySummary`, `functions: list[CyclomaticComplexityChange]`, `analysis: CyclomaticComplexityAnalysis` |
 | `MissingTestsResult` | `missing_tests` | yes | `endpoints: DiffEndpoints`, `analysis: MissingTestsAnalysis`, `missing_functions: list[MissingTestFunction]`, `indeterminate_functions: list[MissingTestFunction]` |
-| `GetFileContentsResult` | `get_file_contents` | no, `count` | `files: list[FileContent]`, `not_found: list[str]`, `ambiguous_paths: list[AmbiguousPath]` |
-| `SearchFileContentsResult` | `search_file_contents` | no, `count` | `matches: list[FileMatchGroup]`, `truncated: bool`, `invalid_patterns: list[str]`, `ambiguous_paths: list[AmbiguousPath]` |
+| `GetFileContentsResult` | `get_file_contents` | no, `count` | `files: list[FileContent]`, `not_found: list[str]`, `ambiguous_paths: list[AmbiguousPath]`, `analyzer_owned_paths: list[AnalyzerOwnedPath]` |
+| `SearchFileContentsResult` | `search_file_contents` | no, `count` | `matches: list[FileMatchGroup]`, `truncated: bool`, `invalid_patterns: list[str]`, `ambiguous_paths: list[AmbiguousPath]`, `unmatched_paths: list[str]`, `analyzer_owned_paths: list[AnalyzerOwnedPath]` |
 | `FindFilesContainingResult` | `find_files_containing` | no, `count` | `files: list[str]`, `truncated: bool`, `invalid_patterns: list[str]` |
 | `CodeQualityReport` | all code-quality methods | yes | `report: str` (the engine's rendered report), `truncated: bool`, `ambiguous_paths: list[AmbiguousPath]`. `str(report)` returns `report`. |
 
@@ -440,6 +442,7 @@ Fields that the Rust result reports but the Python model drops:
 | `SessionSubset` | `files: int`, the number of files in the scoped session. |
 | `AmbiguousSymbol` | `target: str`, `matches: list[str]` |
 | `AmbiguousPath` | `input: str`, `matches: list[str]` |
+| `AnalyzerOwnedPath` | `input: str`, `class_name: str` (the wire `class` key, which is a Python keyword: `git_metadata`, `generated_state` or `store_file`) |
 | `TooBroadScope` | `target: str`, `matched: int`, `cap: int`, `matched_kind: str` (`files` or `declarations`), `sample: list[str]`, `note: str` |
 | `SearchSymbolsFile` | `path: str`, `loc: int`, `classes`, `functions`, `fields`, `modules` (each `list[SearchSymbolHit]`) |
 | `SearchSymbolHit` | `symbol: str`, `signature: str`, `line: int` |

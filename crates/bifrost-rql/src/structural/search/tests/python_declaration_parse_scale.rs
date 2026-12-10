@@ -83,7 +83,7 @@ fn python_declaration_steps_parse_each_file_once_per_request() {
         ),
     ] {
         let mut code_query = CodeQuery::from_source(query).expect("query");
-        code_query.limit = brokk_bifrost_rql::MAX_LIMIT;
+        code_query.limit = 1000;
         let before = python_parses::count(&source);
         let result = execute_workspace(
             &workspace,
@@ -124,7 +124,7 @@ fn cross_file_ancestors_parse_at_most_once_per_class_and_file() {
     let (base_before, derived_before) =
         (python_parses::count(&base), python_parses::count(&derived));
     let mut code_query = CodeQuery::from_source(query).expect("query");
-    code_query.limit = brokk_bifrost_rql::MAX_LIMIT;
+    code_query.limit = 1000;
     let result = execute_workspace(
         &workspace,
         &brokk_bifrost_flow::FlowWorkspaceState::default(),

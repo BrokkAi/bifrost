@@ -54,10 +54,6 @@ mod php_extraction_tests {
             unimplemented!("not exercised by this fixture")
         }
 
-        fn extract_call_receiver(&self, _reference: &str) -> Option<String> {
-            unimplemented!("not exercised by this fixture")
-        }
-
         fn is_access_expression(
             &self,
             _file: &ProjectFile,

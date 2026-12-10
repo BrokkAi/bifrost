@@ -1,7 +1,10 @@
 use crate::analyzer::common::language_for_file;
 use crate::analyzer::{Language, ProjectFile, Range};
 use crate::path_utils::rel_path_string;
-use crate::text_utils::{compute_line_starts, find_line_index_for_offset};
+use crate::text_utils::{
+    compute_line_starts, find_line_index_for_offset, identifier_bounds_at, identifier_char_at,
+    identifier_char_before, is_identifier_char,
+};
 use tree_sitter::Node;
 
 #[derive(Debug, Clone)]
@@ -44,11 +47,10 @@ pub fn resolve_reference_site_with_line_starts(
     let language = language_for_file(&request.file);
     // A Rust raw identifier (`r#type`) is one token whose `r#` escape prefix
     // is not made of ordinary identifier characters, so the generic
-    // ident-byte token scanner below needs to special-case it (#1128) --
+    // identifier token scanner below needs to special-case it (#1128) --
     // otherwise a `self.r#type` reference site is seen as the bare one-byte
     // token `r`, and a caller-supplied `[start, end)` spanning the whole
     // `r#type` text is rejected as "not a single reference token".
-    let raw_identifier_aware = language == Language::Rust;
     let (selection_start, selection_end) = match (
         request.start_byte,
         request.end_byte,
@@ -72,9 +74,7 @@ pub fn resolve_reference_site_with_line_starts(
                     "byte range must identify a single reference token; use start_byte inside the token for qualified expressions"
                         .to_string()
                 })?
-            } else if let Some(token) =
-                token_bounds_at(source, start, language, raw_identifier_aware)
-            {
+            } else if let Some(token) = identifier_bounds_at(source, start, language) {
                 if end > token.1 {
                     return Err(
                         "byte range must identify a single reference token; use start_byte inside the token for qualified expressions"
@@ -98,7 +98,7 @@ pub fn resolve_reference_site_with_line_starts(
                     "start_byte {start} does not align to a UTF-8 character boundary"
                 ));
             }
-            token_bounds_at(source, start, language, raw_identifier_aware)
+            identifier_bounds_at(source, start, language)
                 .ok_or_else(|| format!("no reference token at byte {start}"))?
         }
         (_, _, Some(line), column) => {
@@ -116,8 +116,12 @@ pub fn resolve_reference_site_with_line_starts(
             }
             let point =
                 byte_offset_for_character_column(source, line_start, line_end, line, column)?;
-            let point = point.min(source.len().saturating_sub(1));
-            token_bounds_at(source, point, language, raw_identifier_aware)
+            let point = if point >= source.len() {
+                source.char_indices().next_back().map_or(0, |(i, _)| i)
+            } else {
+                point
+            };
+            identifier_bounds_at(source, point, language)
                 .or_else(|| single_non_whitespace_character_at(source, point))
                 .ok_or_else(|| format!("no reference token at line {line}, column {column}"))?
         }
@@ -186,11 +190,10 @@ pub fn resolve_reference_site_with_line_starts(
 
 /// Return the complete parsed token that contains `[start, end)`.
 ///
-/// The byte scanner used when parsing is unavailable intentionally recognizes
-/// only a conservative ASCII identifier alphabet. A parsed leaf is the
-/// authoritative token boundary for Unicode identifiers and language-specific
-/// symbolic names. Requiring one real leaf also keeps a range that crosses two
-/// adjacent tokens fail-closed.
+/// The character scanner used when parsing is unavailable recognizes Unicode
+/// identifier characters but not language-specific symbolic names. A parsed
+/// leaf is the authoritative token boundary for those. Requiring one real leaf
+/// also keeps a range that crosses two adjacent tokens fail-closed.
 fn parsed_leaf_bounds(
     root: Node<'_>,
     start: usize,
@@ -240,77 +243,6 @@ pub fn byte_offset_for_character_column(
     Err(format!("column {column} is outside line {line_number}"))
 }
 
-/// Whether the identifier-byte run `[start, end)` in `bytes` is (or borders)
-/// a Rust raw identifier's `r#` escape prefix: `r#` sits at the position
-/// immediately before `start` (the ordinary case -- the scan already landed
-/// on the un-escaped tail, e.g. `type` inside `r#type`), or the run itself is
-/// the bare `r` immediately followed by `#` and further ident bytes (the
-/// scan landed on the `r` itself). `r#` is escape syntax, not part of the
-/// identifier (#1128), but it is not made of ordinary identifier *bytes*
-/// either, so the generic ident-byte scan in [`token_bounds_at`] cannot see
-/// across it on its own.
-fn rust_raw_identifier_bounds(
-    bytes: &[u8],
-    start: usize,
-    end: usize,
-    language: Language,
-) -> Option<(usize, usize)> {
-    if start >= 2
-        && bytes[start - 1] == b'#'
-        && bytes[start - 2] == b'r'
-        && (start == 2 || !is_ident_byte(bytes[start - 3], language))
-    {
-        return Some((start - 2, end));
-    }
-    if end - start == 1
-        && bytes[start] == b'r'
-        && bytes.get(end) == Some(&b'#')
-        && bytes
-            .get(end + 1)
-            .is_some_and(|&byte| is_ident_byte(byte, language))
-    {
-        let mut extended_end = end + 1;
-        while extended_end < bytes.len() && is_ident_byte(bytes[extended_end], language) {
-            extended_end += 1;
-        }
-        return Some((start, extended_end));
-    }
-    None
-}
-
-fn token_bounds_at(
-    source: &str,
-    byte: usize,
-    language: Language,
-    raw_identifier_aware: bool,
-) -> Option<(usize, usize)> {
-    if source.is_empty() {
-        return None;
-    }
-    let bytes = source.as_bytes();
-    let mut idx = byte.min(bytes.len().saturating_sub(1));
-    if !is_ident_byte(bytes[idx], language) && idx > 0 && is_ident_byte(bytes[idx - 1], language) {
-        idx -= 1;
-    }
-    if !is_ident_byte(bytes[idx], language) {
-        return None;
-    }
-    let mut start = idx;
-    while start > 0 && is_ident_byte(bytes[start - 1], language) {
-        start -= 1;
-    }
-    let mut end = idx + 1;
-    while end < bytes.len() && is_ident_byte(bytes[end], language) {
-        end += 1;
-    }
-    if raw_identifier_aware
-        && let Some(extended) = rust_raw_identifier_bounds(bytes, start, end, language)
-    {
-        return Some(extended);
-    }
-    Some((start, end))
-}
-
 pub fn reference_target_match_offsets<'a>(
     source: &'a str,
     target: &'a str,
@@ -318,25 +250,42 @@ pub fn reference_target_match_offsets<'a>(
 ) -> impl Iterator<Item = usize> + 'a {
     let raw_identifier_aware = language == Language::Rust;
     // A target that is itself a raw identifier (`r#type`) is not made of
-    // ordinary identifier bytes (the `#` fails `is_ident_byte`), but it is
+    // ordinary identifier characters (the `#` fails `is_ident_char`), but it is
     // still exactly one reference token in Rust source, so it must take the
     // same strict token-boundary check below as any other identifier target
     // rather than falling back to unchecked substring matching (#1128).
-    let target_is_identifier = target.bytes().all(|byte| is_ident_byte(byte, language))
+    let target_is_identifier = target.chars().all(|c| is_identifier_char(c, language))
         || (raw_identifier_aware
             && target.strip_prefix("r#").is_some_and(|rest| {
-                !rest.is_empty() && rest.bytes().all(|byte| is_ident_byte(byte, language))
+                !rest.is_empty() && rest.chars().all(|c| is_identifier_char(c, language))
             }));
-    source.match_indices(target).filter_map(move |(offset, _)| {
-        if !target_is_identifier
-            || token_bounds_at(source, offset, language, raw_identifier_aware)
-                .is_some_and(|(start, end)| start == offset && end == offset + target.len())
-        {
-            Some(offset)
-        } else {
-            None
-        }
-    })
+    // Only the characters next to a match decide whether it is a whole token,
+    // so a short target repeated inside a long identifier run is rejected
+    // without rescanning the run for every match. These are the same rules
+    // [`identifier_bounds_at`] apply.
+    let bytes = source.as_bytes();
+    source
+        .match_indices(target)
+        .filter(move |&(offset, _)| {
+            if !target_is_identifier {
+                return true;
+            }
+            let end = offset + target.len();
+            let escaped_tail = raw_identifier_aware
+                && offset >= 2
+                && &bytes[offset - 2..offset] == b"r#"
+                && identifier_char_before(source, offset - 2, language).is_none();
+            let bare_raw_prefix = raw_identifier_aware
+                && target == "r"
+                && bytes.get(end) == Some(&b'#')
+                && identifier_char_at(source, end + 1, language).is_some();
+            !target.is_empty()
+                && identifier_char_before(source, offset, language).is_none()
+                && identifier_char_at(source, end, language).is_none()
+                && !escaped_tail
+                && !bare_raw_prefix
+        })
+        .map(|(offset, _)| offset)
 }
 
 fn expand_reference_expression(
@@ -362,15 +311,27 @@ fn expand_reference_expression_bounded(
     loop {
         if left >= lower_bound + 2 && &bytes[left - 2..left] == b"::" {
             left -= 2;
-            while left > lower_bound && is_ident_byte(bytes[left - 1], language) {
-                left -= 1;
+            while left > lower_bound {
+                let Some(len) = identifier_char_before(source, left, language) else {
+                    break;
+                };
+                if left - len < lower_bound {
+                    break;
+                }
+                left -= len;
             }
             continue;
         }
         if left > lower_bound && bytes[left - 1] == b'.' && (left < 2 || bytes[left - 2] != b'.') {
             left -= 1;
-            while left > lower_bound && is_ident_byte(bytes[left - 1], language) {
-                left -= 1;
+            while left > lower_bound {
+                let Some(len) = identifier_char_before(source, left, language) else {
+                    break;
+                };
+                if left - len < lower_bound {
+                    break;
+                }
+                left -= len;
             }
             continue;
         }
@@ -379,12 +340,15 @@ fn expand_reference_expression_bounded(
     loop {
         if right + 2 < upper_bound
             && &bytes[right..right + 2] == b"::"
-            && (is_ident_byte(bytes[right + 2], language)
+            && (identifier_char_at(&source[..upper_bound], right + 2, language).is_some()
                 || matches!(bytes[right + 2], b'{' | b'*'))
         {
             right += 2;
-            while right < upper_bound && is_ident_byte(bytes[right], language) {
-                right += 1;
+            while right < upper_bound {
+                let Some(len) = identifier_char_at(&source[..upper_bound], right, language) else {
+                    break;
+                };
+                right += len;
             }
             continue;
         }
@@ -393,8 +357,11 @@ fn expand_reference_expression_bounded(
         // ends the reference at `Self::X` (#3390).
         if right < upper_bound && bytes[right] == b'.' && bytes.get(right + 1) != Some(&b'.') {
             right += 1;
-            while right < upper_bound && is_ident_byte(bytes[right], language) {
-                right += 1;
+            while right < upper_bound {
+                let Some(len) = identifier_char_at(&source[..upper_bound], right, language) else {
+                    break;
+                };
+                right += len;
             }
             continue;
         }
@@ -455,7 +422,7 @@ struct MemberAccessChain {
 /// Only a grammar that spells an optional-chaining member access needs an
 /// entry here. [`expand_reference_expression`] already spans a plain `a.b.c`
 /// chain, and it truncates exactly the chains whose operator carries a `?`,
-/// because `?` is not an identifier byte (#1781). A grammar whose member
+/// because `?` is not an identifier character (#1781). A grammar whose member
 /// operator is not `.` at all -- PHP's `->`, C++'s `->` -- is deliberately
 /// absent: an entry for it would widen every member site of that language
 /// rather than repair the optional ones.
@@ -530,7 +497,7 @@ pub fn simple_reference_name<'source>(
         return None;
     }
     let text = source.get(node.start_byte()..node.end_byte())?;
-    (!text.is_empty() && text.bytes().all(|byte| is_ident_byte(byte, language))).then_some(text)
+    (!text.is_empty() && text.chars().all(|c| is_identifier_char(c, language))).then_some(text)
 }
 
 /// The dotted member-access chain around `[start, end)`, read from the tree.
@@ -635,14 +602,6 @@ fn member_access_chain(
     })
 }
 
-fn is_ident_byte(byte: u8, language: Language) -> bool {
-    byte == b'_'
-        || (language == Language::Ruby && byte == b'@')
-        || (matches!(language, Language::JavaScript | Language::TypeScript)
-            && matches!(byte, b'$' | b'#'))
-        || byte.is_ascii_alphanumeric()
-}
-
 pub fn node_range(node: Node<'_>) -> Range {
     Range {
         start_byte: node.start_byte(),
@@ -705,6 +664,81 @@ mod tests {
 
     #[test]
     #[hardwon(
+        "#18032: reference sites truncated non-ASCII identifiers at the first non-ASCII byte"
+    )]
+    fn unicode_reference_site_boundaries() {
+        use super::{
+            SourceLocationRequest, reference_target_match_offsets, resolve_reference_site,
+        };
+        use crate::analyzer::ProjectFile;
+        let root = std::env::current_dir().expect("absolute root");
+        for (file, source, cursor, expected) in [
+            ("a.rs", "self.café()", 7, "self.café"),
+            ("a.rs", "r#café", 0, "r#café"),
+            ("a.rs", "r#café", 5, "r#café"),
+            ("a.rs", "módulo::función", 0, "módulo::función"),
+            ("a.rs", "módulo::función", 9, "módulo::función"),
+            ("a.rs", "Mod::élan", 0, "Mod::élan"),
+            ("a.rs", "cafe\u{301}", 4, "cafe\u{301}"),
+            ("a.js", "$café.prop", 1, "$café.prop"),
+        ] {
+            let req = SourceLocationRequest {
+                file: ProjectFile::new(&root, file),
+                line: None,
+                column: None,
+                start_byte: Some(cursor),
+                end_byte: None,
+            };
+            assert_eq!(
+                resolve_reference_site(&req, source, None).unwrap().text,
+                expected,
+                "{source} at {cursor}"
+            );
+        }
+        for (source, column, expected) in [("self.café()", 8, "self.café"), ("café", 5, "café")]
+        {
+            let req = SourceLocationRequest {
+                file: ProjectFile::new(&root, "a.rs"),
+                line: Some(1),
+                column: Some(column),
+                start_byte: None,
+                end_byte: None,
+            };
+            assert_eq!(
+                resolve_reference_site(&req, source, None).unwrap().text,
+                expected
+            );
+        }
+        assert_eq!(
+            reference_target_match_offsets("cafés café", "café", Language::Rust)
+                .collect::<Vec<_>>(),
+            vec![7]
+        );
+        assert_eq!(
+            reference_target_match_offsets("left\u{2118}right", "right", Language::Scala)
+                .collect::<Vec<_>>(),
+            vec![7]
+        );
+        for (source, target, expected) in [
+            ("r#type type", "type", vec![7]),
+            ("r#type", "r", vec![]),
+            ("x r#type", "r#type", vec![2]),
+            ("\u{56de}\u{56de}\u{56de} \u{56de}", "\u{56de}", vec![10]),
+        ] {
+            assert_eq!(
+                reference_target_match_offsets(source, target, Language::Rust).collect::<Vec<_>>(),
+                expected,
+                "{source} / {target}"
+            );
+        }
+        assert_eq!(
+            super::identifier_bounds_at("cafér#foo", 7, Language::Rust),
+            Some((7, 10))
+        );
+    }
+
+    #[test]
+    #[hardwon(
         "02103ddf427e: Unicode text made separator probing risk slicing at a non-character boundary"
     )]
     fn expand_reference_expression_keeps_ascii_separator_checks_byte_pure() {
@@ -712,6 +746,14 @@ mod tests {
         let start = source.find("helper").expect("target");
         let end = start + "helper".len();
 
+        assert_eq!(
+            expand_reference_expression(source, start, end, Language::Java),
+            (0, end)
+        );
+
+        let source = "✓.helper";
+        let start = source.find("helper").expect("target");
+        let end = start + "helper".len();
         assert_eq!(
             expand_reference_expression(source, start, end, Language::Java),
             (start - 1, end)

@@ -25,14 +25,12 @@ When a question begins with a known declaration, prefer symbol and usage tools. 
 | Where you work | Best first surface | What it provides |
 | --- | --- | --- |
 | Coding agent | [MCP Server](/mcp/) with `symbol\|extended` | Symbol navigation plus inline JSON `query_code` and saved `.rql` through `query_file`. |
-| VS Code | [VS Code LSP](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/vscode.md) | Definitions, references, hover, `.rql` editing, and execution of the current RQL buffer, including unsaved text. The extension downloads and manages the separate `bifrost-lsp` server. |
-| Another editor | [LSP Server](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md) | Editor-native definitions, references, hover, and workspace indexing through the separate `bifrost-lsp` program. RQL editor features belong to the VS Code extension. |
 | Terminal exploration | [CLI](/cli/) and [Rune Query Language](/rune-query-language/) | One-shot JSON queries, saved query files, and an interactive RQL prompt. |
 | Rust application | [Rust Library](/rust-library/) | In-process analyzer APIs for a Rust integration. |
 | Python application | [Python Client](/python-client/) | Native-backed Python access to Bifrost analysis and query results. |
 | Instruction-only agent setup | [Agent Instructions](/agents/) | Guidance for using tools that are configured separately; instruction text does not expose tools. |
 
-MCP and LSP are separate programs. The `bifrost` binary serves MCP, and the separate `bifrost-lsp` program serves LSP. A VS Code Play action proves that the extension's language server can execute RQL; it does not prove that an agent has MCP or `query_code`. Configure the MCP server and verify a real tool call. Read the query and RQL availability table on the [MCP Server](/mcp/) page before you configure an agent.
+Bifrost does not ship an editor language server. Agents get position-based navigation through MCP: the location tools such as `get_definitions_by_location` and `scan_usages_by_location`, or the [`lsp` toolset](/reference/mcp-tools/#lsp-toolset), which answers the questions of Claude Code's built-in LSP tool from Bifrost's analyzer. Configure the MCP server and verify a real tool call. Read the query and RQL availability table on the [MCP Server](/mcp/) page before you configure an agent.
 
 ## Routes By User Goal
 
@@ -46,7 +44,7 @@ Start with the MCP toolsets on the [MCP Server](/mcp/) page, choose `symbol|exte
 
 ### Add Bifrost to an editor workflow
 
-Choose an [LSP integration](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md) for editor navigation. The LSP server is the separate `bifrost-lsp` program; its documentation lists supported versions and editor setup. Add MCP separately only when an agent in that editor should call Bifrost tools. For VS Code query exploration, use the [RQL Play workflow](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/rql-vscode.md).
+Bifrost has no editor extension or language server. When an agent runs inside your editor, connect it to the [MCP Server](/mcp/); the agent pages, such as [Cursor](/cursor/) and [Zed Agent](/zed-mcp/), cover each host. To explore queries by hand, use the interactive RQL prompt in the [CLI](/cli/).
 
 ### Build a static-analysis integration
 

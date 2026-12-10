@@ -154,6 +154,9 @@ pub fn cpp_provenance_for_anchor_with_model_key(
         StructuralSyntaxLimitedOutcome::Exceeded { .. } => {
             return unavailable(derivation_reason::SOURCE_BUDGET_EXHAUSTED);
         }
+        outcome @ StructuralSyntaxLimitedOutcome::Stopped(_) => {
+            return unavailable(outcome.stop_reason().expect("stopped syntax has a reason"));
+        }
         StructuralSyntaxLimitedOutcome::Cancelled => {
             return unavailable(derivation_reason::CANCELLED);
         }

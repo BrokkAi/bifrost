@@ -73,7 +73,7 @@ pub fn content_sql(view: &str, predicate: &str) -> String {
 }
 
 #[doc(hidden)]
-pub fn render_name<A: StoreLanguageAdapter>(
+pub fn render_name<A: StoreLanguageAdapter + ?Sized>(
     adapter: &A,
     name: &RelationalName,
 ) -> (String, String, String) {
@@ -93,7 +93,7 @@ fn has_unknown_segments(name: &brokk_bifrost_core::analyzer::fq_name::FqName) ->
     })
 }
 
-fn unit_matches_requested_name<A: StoreLanguageAdapter>(
+fn unit_matches_requested_name<A: StoreLanguageAdapter + ?Sized>(
     adapter: &A,
     unit: &CodeUnit,
     requested: &brokk_bifrost_core::analyzer::fq_name::FqName,
@@ -111,7 +111,7 @@ fn unit_matches_requested_name<A: StoreLanguageAdapter>(
     }
 }
 
-fn tail_parent_and_identifier<A: StoreLanguageAdapter>(
+fn tail_parent_and_identifier<A: StoreLanguageAdapter + ?Sized>(
     adapter: &A,
     name: &RelationalName,
 ) -> (String, String) {
@@ -161,8 +161,8 @@ fn query_content_candidates(
     fq.hydrate(tx, rows)
 }
 
-fn hydrate_candidates<A: StoreLanguageAdapter>(
-    tx: &Connection,
+fn hydrate_candidates<A: StoreLanguageAdapter + ?Sized>(
+    tx: &super::CountedConnection<'_>,
     fq: &mut CandidateFqBatch<'_>,
     adapter: &A,
     project_root: &Path,
@@ -323,13 +323,7 @@ impl CandidateRowContainer for (usize, StoredDefinitionOrderCandidate) {
     }
 }
 
-#[doc(hidden)]
-pub struct DefinitionOrderRow {
-    #[doc(hidden)]
-    pub unit: CodeUnit,
-    #[doc(hidden)]
-    pub first_start_byte: Option<usize>,
-}
+pub use brokk_bifrost_store_api::declaration::{DefinitionOrderRow, RelationalStoreOutcome};
 
 fn query_batched_content_candidates(
     tx: &Connection,
@@ -443,18 +437,7 @@ pub fn batched_path_sql(request_columns: &str, request_values: &str, predicate: 
     )
 }
 
-/// The request-relation shape one set executor hands
-/// [`query_batched_path_units`]. Named so the query-plan pin can build the SQL
-/// the executor builds rather than a copy of it.
-#[doc(hidden)]
-pub struct BatchedPathRequest {
-    #[doc(hidden)]
-    pub columns: &'static str,
-    #[doc(hidden)]
-    pub values: &'static str,
-    #[doc(hidden)]
-    pub predicate: &'static str,
-}
+pub use brokk_bifrost_store_api::declaration::BatchedPathRequest;
 
 #[doc(hidden)]
 pub const EXACT_PATH_REQUEST: BatchedPathRequest = BatchedPathRequest {
@@ -480,8 +463,8 @@ pub const STRUCTURAL_MEMBER_PATH_REQUEST: BatchedPathRequest = BatchedPathReques
 };
 
 #[allow(clippy::too_many_arguments)]
-fn query_batched_path_units<A: StoreLanguageAdapter>(
-    tx: &Connection,
+fn query_batched_path_units<A: StoreLanguageAdapter + ?Sized>(
+    tx: &super::CountedConnection<'_>,
     adapter: &A,
     project_root: &Path,
     storage_languages: &[String],
@@ -507,7 +490,10 @@ fn query_batched_path_units<A: StoreLanguageAdapter>(
             let (request_index, rel_path) = row?;
             assert!(request_index < units.len());
             let file = ProjectFile::new(project_root.to_path_buf(), rel_path);
-            if let Some(unit) = adapter.hydrate_path_synthetic_module_unit_with_conn(tx, &file)? {
+            if let Some(unit) = adapter.hydrate_path_synthetic_module_unit_with_conn(
+                &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(tx),
+                &file,
+            )? {
                 units[request_index].push(unit);
             }
         }
@@ -559,8 +545,8 @@ fn serialize_set_requests<T: serde::Serialize>(requests: &[T]) -> Result<String>
         .map_err(|error| StoreError::new(format!("serializing relational set requests: {error}")))
 }
 
-fn hydrate_batched_definition_units<A: StoreLanguageAdapter>(
-    tx: &Connection,
+fn hydrate_batched_definition_units<A: StoreLanguageAdapter + ?Sized>(
+    tx: &super::CountedConnection<'_>,
     fq: &mut CandidateFqBatch<'_>,
     adapter: &A,
     project_root: &Path,
@@ -573,8 +559,8 @@ fn hydrate_batched_definition_units<A: StoreLanguageAdapter>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn set_exact_definition_values<A: StoreLanguageAdapter>(
-    tx: &Connection,
+fn set_exact_definition_values<A: StoreLanguageAdapter + ?Sized>(
+    tx: &super::CountedConnection<'_>,
     fq: &mut CandidateFqBatch<'_>,
     adapter: &A,
     project_root: &Path,
@@ -667,8 +653,8 @@ fn set_exact_definition_values<A: StoreLanguageAdapter>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn set_normalized_definition_values<A: StoreLanguageAdapter>(
-    tx: &Connection,
+fn set_normalized_definition_values<A: StoreLanguageAdapter + ?Sized>(
+    tx: &super::CountedConnection<'_>,
     fq: &mut CandidateFqBatch<'_>,
     adapter: &A,
     project_root: &Path,
@@ -783,8 +769,8 @@ fn set_normalized_definition_values<A: StoreLanguageAdapter>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn set_structural_member_values<A: StoreLanguageAdapter>(
-    tx: &Connection,
+fn set_structural_member_values<A: StoreLanguageAdapter + ?Sized>(
+    tx: &super::CountedConnection<'_>,
     fq: &mut CandidateFqBatch<'_>,
     adapter: &A,
     project_root: &Path,
@@ -904,7 +890,7 @@ fn set_structural_member_values<A: StoreLanguageAdapter>(
 /// `PackageTypes` and `PackageTypesInPackage` add `names.kind = 0` because the
 /// path arm of `live_package_types` carries `WHERE symbols.kind = 0`.
 #[doc(hidden)]
-pub fn path_view_predicate<A: StoreLanguageAdapter>(
+pub fn path_view_predicate<A: StoreLanguageAdapter + ?Sized>(
     adapter: &A,
     request: &RelationalDefinitionRequest,
     prefix: &str,
@@ -992,8 +978,8 @@ pub fn path_view_sql(predicate: &str) -> String {
     )
 }
 
-fn path_units<A: StoreLanguageAdapter>(
-    tx: &Connection,
+fn path_units<A: StoreLanguageAdapter + ?Sized>(
+    tx: &super::CountedConnection<'_>,
     adapter: &A,
     project_root: &Path,
     lang: &str,
@@ -1015,7 +1001,7 @@ fn path_units<A: StoreLanguageAdapter>(
         .into_iter()
         .map(|rel_path| {
             adapter.hydrate_path_synthetic_module_unit_with_conn(
-                tx,
+                &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(tx),
                 &ProjectFile::new(project_root.to_path_buf(), rel_path),
             )
         })
@@ -1032,8 +1018,8 @@ fn path_units<A: StoreLanguageAdapter>(
 /// hydrated into `CodeUnit`s. Shared by the split-view fast path and the
 /// single wide-view fallback in [`definition_values`].
 #[allow(clippy::too_many_arguments)]
-fn query_view_candidates<A: StoreLanguageAdapter>(
-    tx: &Connection,
+fn query_view_candidates<A: StoreLanguageAdapter + ?Sized>(
+    tx: &super::CountedConnection<'_>,
     fq: &mut CandidateFqBatch<'_>,
     adapter: &A,
     project_root: &Path,
@@ -1087,7 +1073,7 @@ fn query_view_candidates<A: StoreLanguageAdapter>(
 /// JavaScript/TypeScript, a correlated `import_statements` existence check
 /// per row) before discarding its output.
 ///
-/// Migration `crates/bifrost-core/migrations/cache/0027-relational-definition-set-views.sql`
+/// Migration `crates/bifrost-core/migrations/cache/current-schema.sql`
 /// already built four lean views for exactly this problem --
 /// `live_stable_definition_parent_names`, `live_anchored_definition_parent_names`,
 /// `live_stable_definition_normalized_names`, `live_anchored_definition_normalized_names`
@@ -1112,7 +1098,7 @@ fn query_view_candidates<A: StoreLanguageAdapter>(
 /// SQLite still fully materializes the wide compound view as a co-routine
 /// before joining it, and still unconditionally computes the wasted path
 /// arm described above. Migration
-/// `crates/bifrost-core/migrations/cache/0030-relational-definition-identifier-views.sql`
+/// `crates/bifrost-core/migrations/cache/current-schema.sql`
 /// adds `live_stable_definition_identifiers` /
 /// `live_anchored_definition_identifiers` -- the same stable/anchored split,
 /// minus the path arm -- for exactly these two shapes.
@@ -1125,7 +1111,7 @@ fn query_view_candidates<A: StoreLanguageAdapter>(
 /// Returns `None` for shapes that have no split-view equivalent (they keep
 /// using the wide view through the fallback path in `definition_values`).
 #[doc(hidden)]
-pub fn split_view_sources<A: StoreLanguageAdapter>(
+pub fn split_view_sources<A: StoreLanguageAdapter + ?Sized>(
     adapter: &A,
     request: &RelationalDefinitionRequest,
     prefix: &str,
@@ -1277,8 +1263,8 @@ pub fn split_view_sources<A: StoreLanguageAdapter>(
     }
 }
 
-fn definition_values<A: StoreLanguageAdapter>(
-    tx: &Connection,
+fn definition_values<A: StoreLanguageAdapter + ?Sized>(
+    tx: &super::CountedConnection<'_>,
     fq: &mut CandidateFqBatch<'_>,
     adapter: &A,
     project_root: &Path,
@@ -1445,7 +1431,7 @@ fn rust_placement_query(query: &RelationalDefinitionQuery) -> bool {
     )
 }
 
-fn retain_rust_placement_answers<A: StoreLanguageAdapter>(
+fn retain_rust_placement_answers<A: StoreLanguageAdapter + ?Sized>(
     adapter: &A,
     request: &RelationalDefinitionRequest,
     units: &mut Vec<CodeUnit>,
@@ -1487,13 +1473,22 @@ SELECT EXISTS (
     FROM json_each(?1) AS requested
     CROSS JOIN anchors
     CROSS JOIN main.code_units AS unit INDEXED BY idx_code_units_anchored_parent_identifier
-    CROSS JOIN selected_rust_crate_containers AS source ON source.blob_id = unit.blob_id
+    CROSS JOIN temp.selected_rust_summary_placements AS source ON source.blob_id = unit.blob_id
+    CROSS JOIN temp.selected_rust_unit_summaries AS selected ON selected.summary_id=source.summary_id
+    CROSS JOIN temp.selected_rust_roster_bindings binding ON binding.unit_key=selected.unit_key AND binding.eligible=1
+    CROSS JOIN main.rust_resolution_unit_summary_container_attributes AS container
+      ON container.summary_id=source.summary_id AND container.module_path=source.module_path
+    CROSS JOIN temp.selected_workspace_file_versions AS file
+      ON file.workspace_id=selected.workspace_id AND file.lang='rust'
+     AND file.generation=selected.generation AND file.rel_path=source.rel_path
     LEFT JOIN main.workspace_file_anchor_rows AS physical
-      ON physical.file_version_id = source.file_version_id
+      ON physical.file_version_id = file.file_version_id
      AND physical.anchor_kind = unit.fq_anchor_kind AND physical.anchor_pop = unit.fq_anchor_pop
     WHERE unit.lang = 'rust'
-      AND source.topology_id = CAST(requested.value ->> 0 AS INTEGER)
-      AND source.kind = 'module' AND source.scope_ordinal = 0
+      AND selected.summary_id = CAST(requested.value ->> 0 AS INTEGER)
+      AND container.kind = 'module' AND source.scope_ordinal = 0
+      AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries unverified
+                     WHERE unverified.summary_id=selected.summary_id)
       AND unit.fq_anchor_kind IS NOT NULL AND unit.exact_parent_fqn_tail IS NOT NULL
       AND unit.fq_anchor_kind = anchors.kind
       AND unit.fq_anchor_pop BETWEEN anchors.min_pop AND anchors.max_pop
@@ -1507,9 +1502,9 @@ SELECT EXISTS (
       AND (
           (unit.fq_anchor_kind = 'crate_root' AND (requested.value ->> 3) = 0)
           OR (unit.fq_anchor_kind = 'own_module' AND unit.fq_anchor_pop > 0
-              AND substr(source.container_path, 1, length(requested.value ->> 2) + 2)
+              AND substr(source.module_path, 1, length(requested.value ->> 2) + 2)
                     = (requested.value ->> 2) || '::'
-              AND (length(source.container_path) - length(replace(source.container_path, '::', ''))) / 2
+              AND (length(source.module_path) - length(replace(source.module_path, '::', ''))) / 2
                     = (requested.value ->> 3) + unit.fq_anchor_pop)
       )
 )";
@@ -1546,17 +1541,20 @@ pub(super) fn rust_owner_needs_ancestor_anchor_seek_with_roots(
                 let parent = name
                     .suffix_from(base_len + depth)
                     .display_native(Language::Rust, interner);
-                prefixes.push((root.topology_id, parent, container.clone(), depth));
+                prefixes.push((root.summary_id, parent, container.clone(), depth));
                 container.push_str("::");
                 container.push_str(part);
             }
             prefixes.push((
-                root.topology_id,
+                root.summary_id,
                 String::new(),
                 container,
                 segments.len() - base_len,
             ));
         }
+    }
+    if !super::rust_placement_summaries_known(tx)? {
+        return Ok(true);
     }
     if prefixes.is_empty() {
         return Ok(false);
@@ -1594,9 +1592,9 @@ fn rust_placed_name_candidates(
     fq.rust_placement_reads.insert(named.observation);
     let mounts = named.paths;
     if !named.complete {
-        return Err(StoreError::stale_resolution(format!(
-            "Rust module placement is incomplete for {full_name:?}"
-        )));
+        return Err(StoreError::stale_resolution(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementGap.as_str(),
+        ));
     }
     let terminal = full_name
         .resolved_segments()
@@ -1659,9 +1657,9 @@ fn rust_placed_name_candidates(
         _ => false,
     };
     if ancestor_anchor_unavailable {
-        return Err(StoreError::stale_resolution(format!(
-            "rust_ancestor_anchor_placement_unavailable for {full_name:?}"
-        )));
+        return Err(StoreError::stale_resolution(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustAncestorAnchorPlacementUnavailable.as_str(),
+        ));
     }
     // The name receipt certifies probe paths, including those with no
     // declarations. Their source facts have a separate file dependency.
@@ -1698,7 +1696,7 @@ fn rust_placed_name_candidates(
     Ok(rows)
 }
 
-fn package_relation_value<A: StoreLanguageAdapter>(
+fn package_relation_value<A: StoreLanguageAdapter + ?Sized>(
     tx: &Connection,
     adapter: &A,
     project_root: &Path,
@@ -1805,8 +1803,8 @@ fn callable_metadata(
     }
 }
 
-fn callable_values<A: StoreLanguageAdapter>(
-    tx: &Connection,
+fn callable_values<A: StoreLanguageAdapter + ?Sized>(
+    tx: &super::CountedConnection<'_>,
     fq: &mut CandidateFqBatch<'_>,
     adapter: &A,
     project_root: &Path,
@@ -1928,16 +1926,6 @@ fn callable_values<A: StoreLanguageAdapter>(
     Ok(facts)
 }
 
-#[doc(hidden)]
-pub enum RelationalStoreOutcome {
-    Complete {
-        values: Vec<RelationalDefinitionValue>,
-        placement_reads:
-            std::collections::BTreeSet<crate::analyzer::semantic::read_ledger::ReadKey>,
-    },
-    Cancelled,
-}
-
 impl AnalyzerStore {
     /// Execute already-deduplicated relational requests through one reader and
     /// one SQLite snapshot. `None` means cancellation: no prefix of the batch
@@ -1957,7 +1945,7 @@ impl AnalyzerStore {
         merge_overlay: F,
     ) -> Result<RelationalStoreOutcome>
     where
-        A: StoreLanguageAdapter,
+        A: StoreLanguageAdapter + ?Sized,
         F: FnOnce(&mut [RelationalDefinitionValue]),
     {
         self.relational_definition_values_with_placement_overlay(
@@ -1991,7 +1979,7 @@ impl AnalyzerStore {
         merge_overlay: F,
     ) -> Result<RelationalStoreOutcome>
     where
-        A: StoreLanguageAdapter,
+        A: StoreLanguageAdapter + ?Sized,
         F: FnOnce(&mut [RelationalDefinitionValue]),
     {
         if cancellation.is_cancelled() {
@@ -2002,6 +1990,10 @@ impl AnalyzerStore {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut connection = self.read_conn_for_workspace(workspace_snapshots)?;
         let tx = connection.transaction()?;
+        let counted = super::CountedConnection {
+            conn: &tx,
+            failures: &self.selected_failure_counter,
+        };
         #[cfg(any(test, feature = "test-support"))]
         self.relational_batch_generation_validations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2031,7 +2023,7 @@ impl AnalyzerStore {
             HashMap::default()
         };
         set_exact_definition_values(
-            &tx,
+            &counted,
             &mut fq,
             adapter,
             project_root,
@@ -2045,7 +2037,7 @@ impl AnalyzerStore {
             return Ok(RelationalStoreOutcome::Cancelled);
         }
         set_normalized_definition_values(
-            &tx,
+            &counted,
             &mut fq,
             adapter,
             project_root,
@@ -2059,7 +2051,7 @@ impl AnalyzerStore {
             return Ok(RelationalStoreOutcome::Cancelled);
         }
         set_structural_member_values(
-            &tx,
+            &counted,
             &mut fq,
             adapter,
             project_root,
@@ -2092,7 +2084,7 @@ impl AnalyzerStore {
                 }
                 RelationalDefinitionQuery::CallableFacts => {
                     RelationalDefinitionValue::CallableFacts(callable_values(
-                        &tx,
+                        &counted,
                         &mut fq,
                         adapter,
                         project_root,
@@ -2101,7 +2093,7 @@ impl AnalyzerStore {
                     )?)
                 }
                 _ => RelationalDefinitionValue::Definitions(definition_values(
-                    &tx,
+                    &counted,
                     &mut fq,
                     adapter,
                     project_root,
@@ -2122,17 +2114,6 @@ impl AnalyzerStore {
             values,
             placement_reads,
         })
-    }
-
-    /// Replay the ancestor-anchor probe for the same owner and member seek.
-    #[doc(hidden)]
-    pub fn replay_rust_member_ancestor_placement(
-        &self,
-        snapshots: &WorkspaceSnapshots,
-        owner: &RelationalName,
-        identifier: Option<&str>,
-    ) -> Result<StableDigest> {
-        self.replay_rust_member_ancestor_placement_with_overlay(snapshots, owner, identifier, None)
     }
 
     #[doc(hidden)]
@@ -2249,7 +2230,7 @@ impl AnalyzerStore {
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn relational_exact_definition_order_rows<A: StoreLanguageAdapter>(
+    pub fn relational_exact_definition_order_rows<A: StoreLanguageAdapter + ?Sized>(
         &self,
         adapter: &A,
         project_root: &Path,
@@ -2268,6 +2249,10 @@ impl AnalyzerStore {
         }
         let mut connection = self.read_conn_for_workspace(workspace_snapshots)?;
         let tx = connection.transaction()?;
+        let counted = super::CountedConnection {
+            conn: &tx,
+            failures: &self.selected_failure_counter,
+        };
         require_generation_map(
             &tx,
             generations,
@@ -2300,7 +2285,7 @@ impl AnalyzerStore {
             let mut by_unit: HashMap<CodeUnit, Option<usize>> = HashMap::default();
             for row in rows {
                 for unit in hydrate_candidates(
-                    &tx,
+                    &counted,
                     &mut fq,
                     adapter,
                     project_root,
@@ -2632,10 +2617,8 @@ pub mod tests {
             let plan = explain_query_plan(&connection, view, &sql, &[]);
             let decision = plan
                 .iter()
-                .position(|step| step.starts_with("SEARCH decisions "))
-                .unwrap_or_else(|| {
-                    panic!("{view} must probe the file decision {state}: {plan:#?}")
-                });
+                .position(|step| step.starts_with("SEARCH files "))
+                .unwrap_or_else(|| panic!("{view} must probe the file version {state}: {plan:#?}"));
             assert!(
                 !plan.iter().any(|step| step.contains("TEMP B-TREE")
                     || step.contains("SCAN decisions")
@@ -2657,7 +2640,7 @@ pub mod tests {
                     });
                 assert!(
                     decision < blob,
-                    "{view} must probe decisions before blobs {state}: {plan:#?}"
+                    "{view} must probe file versions before blobs {state}: {plan:#?}"
                 );
             }
         }
@@ -2801,7 +2784,7 @@ pub mod tests {
         );
         let decision = anchored
             .iter()
-            .position(|detail| detail.starts_with("SEARCH decisions "));
+            .position(|detail| detail.starts_with("SEARCH files USING INTEGER PRIMARY KEY"));
         let blob = anchored.iter().position(|detail| {
             detail.contains("SEARCH blobs")
                 && detail.contains("blob_oid=?")
@@ -2810,7 +2793,7 @@ pub mod tests {
         });
         assert!(
             matches!((decision, blob), (Some(decision), Some(blob)) if decision < blob),
-            "anchored callable candidates must probe decisions before seeking the full blob key {state}: {plan:#?}"
+            "anchored callable candidates must probe file versions before seeking the full blob key {state}: {plan:#?}"
         );
     }
 }
@@ -2880,11 +2863,6 @@ mod batched_query_tests {
 
     impl StoreLanguageAdapter for FixtureAdapter {
         // Test adapter.
-        fn parse_time_semantic_lowerer(
-            &self,
-        ) -> Option<crate::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-            None
-        }
         fn language(&self) -> Language {
             Language::Java
         }

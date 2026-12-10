@@ -165,7 +165,7 @@ Kotlin     | Jvm                  | Kotlin | legacy | .   | yes      | Kotlin | 
             fn excluded_sources(
                 &self,
                 _analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
-            ) -> brokk_bifrost_analysis::analyzer::store::Result<
+            ) -> brokk_bifrost_store::analyzer::store::Result<
                 Vec<(brokk_bifrost_core::analyzer::model::ProjectFile, String)>,
             > {
                 Ok(Vec::new())

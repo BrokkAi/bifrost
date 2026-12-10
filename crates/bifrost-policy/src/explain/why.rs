@@ -12,7 +12,7 @@ use crate::finding::{
 };
 use crate::finding_identity::PolicyFindingId;
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus;
-use brokk_bifrost_rql::structural::CodeQueryDiagnosticCode;
+use brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode;
 
 use super::model::{
     ExplainError, ExplanationLimits, ExplanationNodeKind, ExplanationOutcome, ExplanationQuestion,
@@ -204,6 +204,9 @@ fn finding_root(
         root.push_child(provenance_node(provenance));
     }
     root.push_child(coverage_node(completion));
+    if !finding.certainty().reasons().is_empty() {
+        root.push_child(super::why_flow::certainty_node(finding));
+    }
     root
 }
 
@@ -357,6 +360,7 @@ pub(super) fn describe_ref(value: &PolicyQueryResultRef) -> String {
             "python_hierarchy_fact {fact_kind}; {} retained runtime claims",
             ancestry_basis.claims.len()
         ),
+        PolicyQueryResultRef::Directive { .. } => "directive".to_owned(),
         PolicyQueryResultRef::StructuralMatch { kind, .. } => format!("structural_match {kind}"),
         PolicyQueryResultRef::Binding { id, name, .. } => format!("binding {name} {id}"),
         PolicyQueryResultRef::LexicalScope { id, index, .. } => {

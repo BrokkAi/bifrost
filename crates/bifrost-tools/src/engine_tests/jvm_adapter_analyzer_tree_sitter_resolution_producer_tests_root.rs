@@ -7,13 +7,9 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::resolution_producer_tests::JavaInteriorSnapshot;
 
-    use brokk_bifrost_analysis::analyzer::store::PersistBatchStats;
-
-    use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
+    use brokk_bifrost_store::analyzer::store::PersistBatchStats;
 
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
-
-    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::tree_sitter_resolution_producer_tests_go_support::go_extraction_support_0::assert_native_overlay_publication as assert_native_overlay_publication;
 
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::tree_sitter_resolution_producer_tests_go_support::go_extraction_support_0::assert_native_unit_projection as assert_native_unit_projection;
 
@@ -45,13 +41,13 @@ mod jvm_extraction_tests {
     #[cfg(test)]
     use brokk_bifrost_analysis::analyzer::i_analyzer::InformationTier;
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
-    #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
-    #[cfg(test)]
     use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
     #[cfg(test)]
     use brokk_bifrost_core::analyzer::model::Language;
+    #[cfg(test)]
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    #[cfg(test)]
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
 
     #[cfg(test)]
     #[test]
@@ -87,6 +83,7 @@ mod jvm_extraction_tests {
         assert_eq!(cold_tiers.tier_access_count(InformationTier::Syntax), 2);
         assert_eq!(cold_tiers.tier_access_count(InformationTier::UsageGraph), 0);
         let cold_names = declaration_names(&cold);
+        crate::engine_tests::ensure_test_analyzer_resolution(&cold);
         let cold_interiors = java_interior_snapshots(&cold);
         assert_eq!(
             cold_interiors
@@ -107,7 +104,9 @@ mod jvm_extraction_tests {
             assert!(interior.semantic_sites > 0);
             assert!(interior.path_endpoint_headers > 0);
         }
-        let cold_transactions = store.parsed_blob_transaction_starts_for_test();
+        let cold_transactions =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .parsed_blob_transaction_starts_for_test();
 
         let mut warm_context = cold.store_context.clone();
         let warm_tiers = Arc::new(AnalyzerBuildTierAccess::new_active());
@@ -127,7 +126,8 @@ mod jvm_extraction_tests {
         assert_eq!(warm_parses.load(Ordering::Relaxed), 0);
         assert_eq!(warm.state.persistence_stats, PersistBatchStats::default());
         assert_eq!(
-            store.parsed_blob_transaction_starts_for_test(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .parsed_blob_transaction_starts_for_test(),
             cold_transactions
         );
         assert_eq!(declaration_names(&warm), cold_names);
@@ -158,7 +158,8 @@ mod jvm_extraction_tests {
         assert_eq!(incremental.state.persistence_stats.committed_blobs, 1);
         assert_eq!(incremental.state.persistence_stats.committed_fragments, 1);
         assert_eq!(
-            store.parsed_blob_transaction_starts_for_test(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .parsed_blob_transaction_starts_for_test(),
             cold_transactions + 1
         );
         assert_eq!(
@@ -169,6 +170,7 @@ mod jvm_extraction_tests {
             incremental_tiers.tier_access_count(InformationTier::UsageGraph),
             0
         );
+        crate::engine_tests::ensure_test_analyzer_resolution(&incremental);
         let incremental_interiors = java_interior_snapshots(&incremental);
         assert_eq!(incremental_interiors.len(), 2);
         assert_eq!(
@@ -199,191 +201,6 @@ mod jvm_extraction_tests {
     }
     #[cfg(test)]
     #[test]
-    fn hydrated_java_overlays_publish_same_and_changed_native_content() {
-        let original =
-            "class Sample { static void original() {} static void caller() { original(); } }";
-        assert_native_overlay_publication(
-            JavaAdapter,
-            "Sample.java",
-            original,
-            original,
-            "original",
-            "original",
-        );
-        assert_native_overlay_publication(
-            JavaAdapter,
-            "Sample.java",
-            original,
-            "class Sample { static void changed() {} static void caller() { changed(); } }",
-            "changed",
-            "changed",
-        );
-    }
-    #[cfg(test)]
-    #[test]
-    fn hydrated_scala_overlays_keep_extractor_roles_after_eviction() {
-        use brokk_bifrost_jvm_analysis::analyzer::scala::adapter::ScalaAdapter;
-
-        let disk = "object Pick { def unapply(x: Any): Any = x }; object Use { def run(x: Any) = x match { case Pick(a) => a } }";
-        for (source, target) in [
-            (disk, "unapply"),
-            (
-                "object Pick { def unapplySeq(x: Any): Any = x }; object Use { def run(x: Any) = x match { case Pick(a, b) => a } }",
-                "unapplySeq",
-            ),
-            (
-                "object Pick { def unapply(x: Any): Any = x; def unapplySeq(x: Any): Any = x }; object Use { def run(x: Any) = x match { case Pick(a) => a } }",
-                "unapply",
-            ),
-            (
-                "object Pick { def unapply(x: Any): Any = x; def unapplySeq(x: Any): Any = x }; object Use { def run(x: Any) = x match { case Pick(rest*) => rest } }",
-                "unapplySeq",
-            ),
-        ] {
-            assert_native_overlay_publication(
-                ScalaAdapter,
-                "Use.scala",
-                disk,
-                source,
-                "Pick",
-                target,
-            );
-        }
-    }
-    #[cfg(test)]
-    #[test]
-    fn java_overlay_packages_follow_selected_caller_and_provider_content() {
-        use brokk_bifrost_analysis::analyzer::resolution::fact_lowering::LoweredSemanticRole;
-
-        use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
-
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JavaImportContext;
-
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
-
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
-
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
-
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
-
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
-        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionIdentifierRole;
-
-        const OLD_CALLER: &str = "package oldpkg; class Use { Target field; }";
-        const NEW_CALLER: &str = "package newpkg; class Use { Target field; }";
-        const OLD_PROVIDER: &str = "package oldpkg; class Target {}";
-        const NEW_PROVIDER: &str = "package newpkg; class Target {}";
-        for (caller, provider, provider_overlay, expected) in [
-            (NEW_CALLER, OLD_PROVIDER, None, 0),
-            (NEW_CALLER, NEW_PROVIDER, None, 1),
-            (OLD_CALLER, OLD_PROVIDER, Some(NEW_PROVIDER), 0),
-            (NEW_CALLER, OLD_PROVIDER, Some(NEW_PROVIDER), 1),
-        ] {
-            let fixture = InlineTestProject::with_language(Language::Java)
-                .file("Use.java", OLD_CALLER)
-                .file("Target.java", provider)
-                .build();
-            let disk = TreeSitterAnalyzer::new(fixture.project_dyn(), JavaAdapter);
-            let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                fixture.project_dyn(),
-            ));
-            assert!(overlay.set(fixture.file("Use.java").abs_path(), caller.to_owned()));
-            if let Some(source) = provider_overlay {
-                assert!(overlay.set(fixture.file("Target.java").abs_path(), source.to_owned()));
-            }
-            let analyzer = disk.clone_with_project(Arc::new(overlay.snapshot()));
-            let caller_state = analyzer
-                .fetch_file_state(&fixture.file("Use.java"))
-                .unwrap();
-            analyzer
-                .fetch_file_state(&fixture.file("Target.java"))
-                .unwrap();
-            let facts = &caller_state.resolution_facts;
-            let name = facts
-                .names
-                .iter()
-                .find(|name| name.spelling == "Target")
-                .unwrap()
-                .id;
-            let site = facts
-                .identifiers
-                .iter()
-                .find(|identifier| {
-                    identifier.name == name
-                        && identifier.role == ResolutionIdentifierRole::Reference
-                })
-                .unwrap()
-                .site;
-            let cancellation = CancellationToken::new();
-            let snapshots = analyzer.selected_workspace_snapshots();
-            let SelectedResolutionOverlayInputsOutcome::Ready {
-                masks,
-                content_mounts,
-            } = analyzer
-                .selected_resolution_overlay_inputs(snapshots.as_ref(), &cancellation)
-                .unwrap()
-            else {
-                panic!("Java source overlay publication must be ready");
-            };
-            let languages = [SelectedResolutionLanguage::new("java", Language::Java)];
-            let input = SelectedResolutionOperationInput::new(
-                analyzer.project(),
-                analyzer.workspace_id(),
-                snapshots.as_ref(),
-                &languages,
-                &masks,
-            )
-            .with_content_mounts(content_mounts);
-            let SelectedResolutionOperationOpenOutcome::Ready(operation) = analyzer
-                .analyzer_store()
-                .open_selected_resolution_operation(input, &cancellation)
-                .unwrap()
-            else {
-                panic!("Java overlay operation must open");
-            };
-            let JavaImportContext::Ready { context, .. } = operation
-                .java_import_context("Use.java", &cancellation)
-                .unwrap()
-            else {
-                panic!("selected Java overlay packages must compose");
-            };
-            let result = operation
-                .resolve_reference(
-                    *context,
-                    &SelectedSemanticLocator::new(
-                        "java",
-                        "Use.java",
-                        site,
-                        LoweredSemanticRole::Reference,
-                    ),
-                    &cancellation,
-                    &mut SelectedResolutionContextMetrics,
-                )
-                .unwrap();
-            let SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(
-                answer,
-            )) = result
-            else {
-                panic!("Java overlay type reference must be located");
-            };
-            assert_eq!(
-                answer.binding().targets().len(),
-                expected,
-                "caller={caller:?}, provider={provider:?}, provider_overlay={provider_overlay:?}, answer={answer:?}"
-            );
-            assert_eq!(
-                std::fs::read_to_string(fixture.file("Use.java").abs_path()).unwrap(),
-                OLD_CALLER
-            );
-            assert_eq!(
-                std::fs::read_to_string(fixture.file("Target.java").abs_path()).unwrap(),
-                provider
-            );
-        }
-    }
-    #[cfg(test)]
-    #[test]
     fn java_native_definition_projection_matches_parser_identity() {
         let source = "package example; class Sample { static void target() {} static void caller() { target(); } }";
         let fixture = InlineTestProject::with_language(Language::Java)
@@ -394,7 +211,7 @@ mod jvm_extraction_tests {
     #[cfg(test)]
     #[test]
     fn native_java_types_project_intrinsic_descriptors_from_selected_rows() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeTypes;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::SelectedNativeTypes;
         let java = "class Use { int f(int target) { return target; } }";
         let java_fixture = InlineTestProject::with_language(Language::Java)
             .file("Use.java", java)
@@ -438,17 +255,17 @@ mod jvm_extraction_tests {
     ) -> BTreeMap<String, JavaInteriorSnapshot> {
         let snapshots = analyzer.selected_workspace_snapshots();
         let languages = [SelectedResolutionLanguage::new("java", Language::Java)];
-        let ready = match analyzer
-            .store_context
-            .store
-            .open_selected_resolution_mount_inventory(
-                &analyzer.store_context.workspace_id,
-                snapshots.as_ref(),
-                &languages,
-                &[],
-                &CancellationToken::default(),
-            )
-            .expect("open persisted Java resolution inventory")
+        let ready = match brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store_context.store.as_ref(),
+        )
+        .open_selected_resolution_mount_inventory(
+            &analyzer.store_context.workspace_id,
+            snapshots.as_ref(),
+            &languages,
+            &[],
+            &CancellationToken::default(),
+        )
+        .expect("open persisted Java resolution inventory")
         {
             SelectedResolutionMountInventoryOutcome::Ready(ready) => ready,
             SelectedResolutionMountInventoryOutcome::Unavailable(reason) => {
@@ -501,17 +318,16 @@ fn implicit_root_stays_open_with_selected_package_gap_in_both_orders() {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::resolution::{
         BatchResolutionFragmentSource, JvmSelectedRootPresence, LoweredSemanticRole,
-        SelectedFactOperationBlueprintConstruction, SelectedResolutionContextValidationOutcome,
-        SelectedSemanticLocator,
+        SelectedResolutionContextValidationOutcome, SelectedSemanticLocator,
     };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::*;
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
     use brokk_bifrost_core::analyzer::Language;
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
     use brokk_bifrost_core::cancellation::CancellationToken;
     use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::*;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     for presence_first in [true, false] {
         let fixture = InlineTestProject::with_language(Language::Java)
             .file(
@@ -521,6 +337,7 @@ fn implicit_root_stays_open_with_selected_package_gap_in_both_orders() {
             .file("p/Child.java", "package p; class Child {}")
             .build();
         let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), JavaAdapter);
+        crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
         let state = analyzer
             .fetch_file_state(&fixture.file("p/Child.java"))
             .unwrap();
@@ -529,7 +346,7 @@ fn implicit_root_stays_open_with_selected_package_gap_in_both_orders() {
             .unwrap();
         // The selected java.lang mount has an open persisted package-member
         // inventory before the operation opens; no stage epoch changes later.
-        analyzer.analyzer_store().conn.execute_fixture(|connection| {
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.analyzer_store().as_ref()).conn.execute_fixture(|connection| {
             let inserted = connection.execute(
                 "INSERT INTO resolution_gap_reasons(blob_id,reason,site,origin) SELECT interior.blob_id,930001,0,2 FROM resolution_fragment_interiors AS interior JOIN blob_meta AS meta ON meta.blob_id=interior.blob_id WHERE interior.lang='java' AND meta.content_package='java.lang'",
                 [],
@@ -550,8 +367,10 @@ fn implicit_root_stays_open_with_selected_package_gap_in_both_orders() {
             &languages,
             &[],
         );
-        let SelectedResolutionOperationOpenOutcome::Ready(operation) = analyzer
-            .analyzer_store()
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.analyzer_store().as_ref(),
+            )
             .open_selected_resolution_operation(input, &cancellation)
             .unwrap()
         else {
@@ -590,7 +409,7 @@ fn implicit_root_stays_open_with_selected_package_gap_in_both_orders() {
         else {
             panic!("validate context")
         };
-        let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+        let brokk_bifrost_analysis::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
             .ready
             .collect_blueprint(context, &cancellation)
             .unwrap()
@@ -621,18 +440,17 @@ fn implicit_root_stays_open_with_selected_package_gap_in_both_orders() {
 fn jvm_supertype_reference_admission_probe(caller_path: &str) {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::resolution::{
-        LoweredSemanticRole, SelectedFactOperationBlueprintConstruction,
-        SelectedResolutionContextValidationOutcome, SelectedSemanticLocator,
+        LoweredSemanticRole, SelectedResolutionContextValidationOutcome, SelectedSemanticLocator,
         SelectedTypedFactSource, TypedFactPageVisitor, TypedFactRequest,
     };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::*;
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
     use brokk_bifrost_core::analyzer::Language;
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
     use brokk_bifrost_core::cancellation::CancellationToken;
     use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::*;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     let fixture = InlineTestProject::with_language(Language::Java)
         .file("a/Base.java", "package a; public class Base {}")
         .file("b/Base.java", "package b; public class Base {}")
@@ -640,6 +458,7 @@ fn jvm_supertype_reference_admission_probe(caller_path: &str) {
         .file("d/Other.java", "package d; import a.Base; class Other extends Base {}")
         .build();
     let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), JavaAdapter);
+    crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
     for path in ["a/Base.java", "b/Base.java", "c/Child.java", "d/Other.java"] {
         analyzer.fetch_file_state(&fixture.file(path)).unwrap();
     }
@@ -656,8 +475,10 @@ fn jvm_supertype_reference_admission_probe(caller_path: &str) {
         &languages,
         &[],
     );
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = analyzer
-        .analyzer_store()
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
         .open_selected_resolution_operation(input, &cancellation)
         .unwrap()
     else {
@@ -679,7 +500,7 @@ fn jvm_supertype_reference_admission_probe(caller_path: &str) {
     else {
         panic!("validate context")
     };
-    let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+    let brokk_bifrost_analysis::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
         .ready
         .collect_blueprint(context, &cancellation)
         .unwrap()
@@ -776,7 +597,7 @@ fn jvm_supertype_reference_admission_probe(caller_path: &str) {
                 assert_eq!(answer.parents[0].targets.len(), 1, "second candidate must use its own explicit import: {answer:?}");
                 assert_eq!(answer.parents[0].completion, brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete, "{answer:?}");
                 let profile = brokk_bifrost_core::cache_db::sql_profile::request_scope("7027_r4_descendants");
-                let walk = operation.jvm_descendant_walk(query, answer.parents[0].targets[0], "Base", Language::Java, &cancellation, &session)?;
+                let walk = operation.jvm_descendant_walk(query, (answer.parents[0].targets[0], "Base"), Language::Java, &cancellation, &session, &mut |_| Ok(true))?;
                 drop(profile);
                 brokk_bifrost_core::cache_db::sql_profile::flush();
                 assert_eq!(walk.rounds, 1);
@@ -796,18 +617,17 @@ fn jvm_supertype_reference_admission_probe(caller_path: &str) {
 fn kotlin_source_alias_parent_closes_in_selected_native_hierarchy() {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::resolution::{
-        LoweredSemanticRole, SelectedFactOperationBlueprintConstruction,
-        SelectedResolutionContextValidationOutcome, SelectedSemanticLocator,
+        LoweredSemanticRole, SelectedResolutionContextValidationOutcome, SelectedSemanticLocator,
     };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_direct_supertypes::JvmHierarchyReadReceipts;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::*;
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
     use brokk_bifrost_core::analyzer::Language;
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
     use brokk_bifrost_core::cancellation::CancellationToken;
     use brokk_bifrost_jvm_analysis::analyzer::kotlin::adapter::KotlinAdapter;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_direct_supertypes::JvmHierarchyReadReceipts;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::*;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
     let fixture = InlineTestProject::with_language(Language::Kotlin)
         .file("lib/Base.kt", "package lib\nopen class Base\n")
@@ -818,6 +638,7 @@ fn kotlin_source_alias_parent_closes_in_selected_native_hierarchy() {
         .file("app/Child.kt", "package app\nclass X : AliasToBase()\n")
         .build();
     let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), KotlinAdapter);
+    crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
     let base_state = analyzer
         .fetch_file_state(&fixture.file("lib/Base.kt"))
         .unwrap();
@@ -834,8 +655,10 @@ fn kotlin_source_alias_parent_closes_in_selected_native_hierarchy() {
         &languages,
         &[],
     );
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = analyzer
-        .analyzer_store()
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
         .open_selected_resolution_operation(input, &cancellation)
         .unwrap()
     else {
@@ -857,7 +680,7 @@ fn kotlin_source_alias_parent_closes_in_selected_native_hierarchy() {
     else {
         panic!("validate Kotlin context")
     };
-    let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+    let brokk_bifrost_analysis::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
         .ready
         .collect_blueprint(context, &cancellation)
         .unwrap()
@@ -984,13 +807,8 @@ fn kotlin_source_alias_parent_closes_in_selected_native_hierarchy() {
 fn java_forwarded_type_parameter_declaration_range_finds_its_binding_target() {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::resolution::{
-        LoweredSemanticRole, SelectedFactOperationBlueprintConstruction,
-        SelectedResolutionContextValidationOutcome, SelectedSemanticLocator,
+        LoweredSemanticRole, SelectedResolutionContextValidationOutcome, SelectedSemanticLocator,
     };
-    use brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::*;
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
     use brokk_bifrost_core::analyzer::Language;
     use brokk_bifrost_core::analyzer::resolution_facts::{
@@ -999,12 +817,17 @@ fn java_forwarded_type_parameter_declaration_range_finds_its_binding_target() {
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
     use brokk_bifrost_core::cancellation::CancellationToken;
     use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
+    use brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedSemanticLookupOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::*;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
     let source = "interface Fn<T> {} interface Chain<V> extends Fn<V> {}";
     let fixture = InlineTestProject::with_language(Language::Java)
         .file("Chain.java", source)
         .build();
     let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), JavaAdapter);
+    crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
     let state = analyzer
         .fetch_file_state(&fixture.file("Chain.java"))
         .unwrap();
@@ -1048,8 +871,10 @@ fn java_forwarded_type_parameter_declaration_range_finds_its_binding_target() {
         &languages,
         &[],
     );
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = analyzer
-        .analyzer_store()
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
         .open_selected_resolution_operation(input, &cancellation)
         .unwrap()
     else {
@@ -1071,7 +896,7 @@ fn java_forwarded_type_parameter_declaration_range_finds_its_binding_target() {
     else {
         panic!("validate Java context")
     };
-    let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+    let brokk_bifrost_analysis::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
         .ready
         .collect_blueprint(context, &cancellation)
         .unwrap()
@@ -1140,17 +965,16 @@ fn java_forwarded_type_parameter_declaration_range_finds_its_binding_target() {
 fn jvm_descendant_alias_worklist() {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::resolution::{
-        LoweredSemanticRole, SelectedFactOperationBlueprintConstruction,
-        SelectedResolutionContextValidationOutcome, SelectedSemanticLocator,
+        LoweredSemanticRole, SelectedResolutionContextValidationOutcome, SelectedSemanticLocator,
     };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::*;
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
     use brokk_bifrost_core::analyzer::Language;
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
     use brokk_bifrost_core::cancellation::CancellationToken;
     use brokk_bifrost_jvm_analysis::analyzer::scala::adapter::ScalaAdapter;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::*;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     let fixture = InlineTestProject::with_language(Language::Scala)
         .file("a/Base.scala", "package a; class Base")
         .file(
@@ -1167,6 +991,7 @@ fn jvm_descendant_alias_worklist() {
         )
         .build();
     let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), ScalaAdapter);
+    crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
     for path in [
         "a/Base.scala",
         "c/Alias.scala",
@@ -1196,8 +1021,10 @@ fn jvm_descendant_alias_worklist() {
         &languages,
         &[],
     );
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = analyzer
-        .analyzer_store()
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
         .open_selected_resolution_operation(input, &cancellation)
         .unwrap()
     else {
@@ -1219,7 +1046,7 @@ fn jvm_descendant_alias_worklist() {
     else {
         panic!("validate context")
     };
-    let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+    let brokk_bifrost_analysis::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
         .ready
         .collect_blueprint(context, &cancellation)
         .unwrap()
@@ -1257,11 +1084,11 @@ fn jvm_descendant_alias_worklist() {
                 };
                 let walk = operation.jvm_descendant_walk(
                     query,
-                    target,
-                    "Base",
+                    (target, "Base"),
                     Language::Scala,
                     &cancellation,
                     &session,
+                    &mut |_| Ok(true),
                 )?;
                 // #8367 removes #8261's synthetic AnyRef row; #8427 binds it.
                 // Either a closed answer or an open answer naming exactly that
@@ -1287,17 +1114,16 @@ fn jvm_descendant_alias_worklist() {
 fn jvm_descendant_r4_profile() {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::resolution::{
-        LoweredSemanticRole, SelectedFactOperationBlueprintConstruction,
-        SelectedResolutionContextValidationOutcome, SelectedSemanticLocator,
+        LoweredSemanticRole, SelectedResolutionContextValidationOutcome, SelectedSemanticLocator,
     };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::*;
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
     use brokk_bifrost_core::analyzer::Language;
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
     use brokk_bifrost_core::cancellation::CancellationToken;
     use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::*;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     // The java-native-ancestors golden sources, inlined: a public engine test
     // cannot include the private root-test fixtures.
     let fixture = InlineTestProject::with_language(Language::Java)
@@ -1308,6 +1134,7 @@ fn jvm_descendant_r4_profile() {
         .file("e/Unseen.java", "// Test-only reverse hierarchy fixture for #7027 S3.\npackage e;\nclass Unseen extends Base { public void run() {} }\n")
         .build();
     let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), JavaAdapter);
+    crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
     for path in [
         "a/Base.java",
         "b/Base.java",
@@ -1331,8 +1158,10 @@ fn jvm_descendant_r4_profile() {
         &languages,
         &[],
     );
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = analyzer
-        .analyzer_store()
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
         .open_selected_resolution_operation(input, &cancellation)
         .unwrap()
     else {
@@ -1354,7 +1183,7 @@ fn jvm_descendant_r4_profile() {
     else {
         panic!("validate context")
     };
-    let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+    let brokk_bifrost_analysis::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
         .ready
         .collect_blueprint(context, &cancellation)
         .unwrap()
@@ -1395,11 +1224,11 @@ fn jvm_descendant_r4_profile() {
                     brokk_bifrost_core::cache_db::sql_profile::request_scope("7027_r4_round");
                 let walk = operation.jvm_descendant_walk(
                     query,
-                    target,
-                    "Base",
+                    (target, "Base"),
                     Language::Java,
                     &cancellation,
                     &session,
+                    &mut |_| Ok(true),
                 )?;
                 drop(profile);
                 brokk_bifrost_core::cache_db::sql_profile::flush();
@@ -1408,7 +1237,7 @@ fn jvm_descendant_r4_profile() {
                     // and cut there. Neither cut promises a surviving subset.
                     let budget = brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget::default();
                     let limited = ResolutionSession::bounded_with_total_work(budget, max_total_work, Some(&cancellation));
-                    let cut = operation.jvm_descendant_walk(query, target, "Base", Language::Java, &cancellation, &limited)?;
+                    let cut = operation.jvm_descendant_walk(query, (target, "Base"), Language::Java, &cancellation, &limited, &mut |_| Ok(true))?;
                     assert!(cut.answer.open_reasons.iter().any(|reason| matches!(reason, brokk_bifrost_core::analyzer::capabilities::HierarchyOpenReason::MemberFamily(brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason::HierarchyTruncated))), "{:?}", cut.answer);
                 }
                 assert_eq!(walk.rounds, 1);
@@ -1421,13 +1250,33 @@ fn jvm_descendant_r4_profile() {
         .unwrap();
 }
 
+#[derive(Debug)]
 struct ScalaAliasWalkObservation {
     targets: Vec<brokk_bifrost_analysis::analyzer::resolution::SemanticId>,
+    /// The first parent's completion when a parent was produced, else the
+    /// whole answer's completion (the evidence `None` exit pushes no parent).
     completion: brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion,
+    /// The whole `jvm_direct_supertype_answer` completion, which carries every
+    /// combined stop reason.
+    answer_completion: brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion,
+    parents_len: usize,
     replayed: usize,
     scope_nodes: usize,
     /// All charged work; the stop used by the cut tests (`max_total_work`).
     total: usize,
+}
+
+/// Which cancellation token the hierarchy query observes (#19228).
+#[derive(Clone, Copy)]
+enum AliasWalkWiring {
+    /// The query observes the caller's token; the session holds a child token,
+    /// so a session budget stop never cancels the query's token.
+    ParentToken,
+    /// The query observes the session's own operation token, so a session
+    /// budget stop cancels the very token the alias walk's charge checks read.
+    SessionToken,
+    /// The caller's token is cancelled externally before the walk.
+    ExternalCancel,
 }
 
 fn selected_scala_alias_walk(
@@ -1435,21 +1284,34 @@ fn selected_scala_alias_walk(
     other_files: &[(&str, &str)],
     max_total_work: Option<usize>,
 ) -> ScalaAliasWalkObservation {
+    selected_scala_alias_walk_with_wiring(
+        aliases,
+        other_files,
+        max_total_work,
+        AliasWalkWiring::ParentToken,
+    )
+}
+
+fn selected_scala_alias_walk_with_wiring(
+    aliases: &str,
+    other_files: &[(&str, &str)],
+    max_total_work: Option<usize>,
+    wiring: AliasWalkWiring,
+) -> ScalaAliasWalkObservation {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::resolution::{
-        LoweredSemanticRole, SelectedFactOperationBlueprintConstruction,
-        SelectedResolutionContextValidationOutcome, SelectedSemanticLocator,
+        LoweredSemanticRole, SelectedResolutionContextValidationOutcome, SelectedSemanticLocator,
     };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_direct_supertypes::JvmHierarchyReadReceipts;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::*;
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
     use brokk_bifrost_core::analyzer::Language;
     use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
     use brokk_bifrost_core::cancellation::CancellationToken;
     use brokk_bifrost_jvm_analysis::analyzer::scala::adapter::ScalaAdapter;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_direct_supertypes::JvmHierarchyReadReceipts;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::*;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
     let mut project = InlineTestProject::with_language(Language::Scala)
         .file("app/Aliases.scala", aliases)
@@ -1459,6 +1321,7 @@ fn selected_scala_alias_walk(
     }
     let fixture = project.build();
     let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), ScalaAdapter);
+    crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
     analyzer
         .fetch_file_state(&fixture.file("app/Aliases.scala"))
         .unwrap();
@@ -1478,8 +1341,10 @@ fn selected_scala_alias_walk(
         &languages,
         &[],
     );
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = analyzer
-        .analyzer_store()
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
         .open_selected_resolution_operation(input, &cancellation)
         .unwrap()
     else {
@@ -1501,7 +1366,7 @@ fn selected_scala_alias_walk(
     else {
         panic!("validate Scala context")
     };
-    let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = operation
+    let brokk_bifrost_analysis::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation
         .ready
         .collect_blueprint(context, &cancellation)
         .unwrap()
@@ -1534,12 +1399,27 @@ fn selected_scala_alias_walk(
         panic!("locate Scala child")
     };
     let session = max_total_work.map_or_else(ResolutionSession::unbounded, |max_total_work| {
+        let cancellation_for_session = match wiring {
+            // The session mints its own operation token, which is also the
+            // token the query's charge checks observe (#19228's wiring).
+            AliasWalkWiring::SessionToken => None,
+            AliasWalkWiring::ParentToken | AliasWalkWiring::ExternalCancel => Some(&cancellation),
+        };
         ResolutionSession::bounded_with_total_work(
             ReceiverAnalysisBudget::default(),
             max_total_work,
-            Some(&cancellation),
+            cancellation_for_session,
         )
     });
+    let query_cancellation = match wiring {
+        AliasWalkWiring::ParentToken => &cancellation,
+        AliasWalkWiring::SessionToken | AliasWalkWiring::ExternalCancel => session
+            .cancellation()
+            .expect("bounded session has an operation token"),
+    };
+    if matches!(wiring, AliasWalkWiring::ExternalCancel) {
+        cancellation.cancel();
+    }
     #[derive(Default)]
     struct CountingReceipts {
         replayed: usize,
@@ -1554,7 +1434,7 @@ fn selected_scala_alias_walk(
         }
     }
     let mut receipts = CountingReceipts::default();
-    let (targets, completion) = operation
+    let (targets, completion, answer_completion, parents_len) = operation
         .with_jvm_hierarchy_query_receipts(
             JvmForwardOperationContext {
                 storage_language: "scala",
@@ -1563,15 +1443,23 @@ fn selected_scala_alias_walk(
                 import_gaps: &gaps,
                 lexical: &lexical,
                 typed: &typed,
-                cancellation: &cancellation,
+                cancellation: query_cancellation,
                 session: &session,
             },
             &mut receipts,
             |query| {
                 let answer = query.jvm_direct_supertype_answer(child)?;
-                assert_eq!(answer.parents.len(), 1, "{answer:?}");
-                let parent = answer.parents.into_iter().next().unwrap();
-                Ok((parent.targets, parent.completion))
+                let answer_completion = answer.completion.clone();
+                let parents_len = answer.parents.len();
+                let parent = answer.parents.into_iter().next();
+                Ok((
+                    parent
+                        .as_ref()
+                        .map_or_else(Vec::new, |parent| parent.targets.clone()),
+                    parent.map_or_else(|| answer_completion.clone(), |parent| parent.completion),
+                    answer_completion,
+                    parents_len,
+                ))
             },
         )
         .unwrap();
@@ -1579,6 +1467,8 @@ fn selected_scala_alias_walk(
     ScalaAliasWalkObservation {
         targets,
         completion,
+        answer_completion,
+        parents_len,
         replayed: receipts.replayed,
         scope_nodes: work.scope_nodes,
         total: work.charged_total(),
@@ -1700,4 +1590,117 @@ fn scala_selected_alias_budget_cut_is_deterministic() {
     assert_eq!(first.targets, second.targets);
     assert_eq!(first.completion, second.completion);
     assert_eq!(first.scope_nodes, second.scope_nodes);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "e1da52d50717: the alias-walk charge checks read only the operation token, so a recorded session budget stop was masked by a synthetic Cancelled"
+)]
+fn scala_alias_budget_stop_reports_recorded_stop_not_cancelled() {
+    let aliases = "package app\nimport one.*\nimport two.*\ntype A0 = Base\n";
+    let files = [
+        ("one/Base.scala", "package one\nclass Base\n"),
+        ("two/Base.scala", "package two\nclass Base\n"),
+    ];
+    let full = selected_scala_alias_walk_with_wiring(
+        aliases,
+        &files,
+        Some(10_000),
+        AliasWalkWiring::SessionToken,
+    );
+    let cut = selected_scala_alias_walk_with_wiring(
+        aliases,
+        &files,
+        Some(full.total - 1),
+        AliasWalkWiring::SessionToken,
+    );
+    assert!(
+        matches!(&cut.answer_completion, brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Incomplete(reasons)
+            if reasons.iter().any(|reason| matches!(reason, brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason::ReceiverBudgetExhausted(_)))),
+        "the recorded session budget stop must reach the answer: {:?}",
+        cut.answer_completion
+    );
+    assert!(
+        matches!(&cut.answer_completion, brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Incomplete(reasons)
+            if !reasons.iter().any(|reason| matches!(reason, brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason::Cancelled))),
+        "a budget stop must not be masked by a synthetic Cancelled: {:?}",
+        cut.answer_completion
+    );
+    let externally_cancelled = selected_scala_alias_walk_with_wiring(
+        aliases,
+        &files,
+        Some(10_000),
+        AliasWalkWiring::ExternalCancel,
+    );
+    assert!(
+        matches!(&externally_cancelled.answer_completion, brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Incomplete(reasons)
+            if reasons.iter().any(|reason| matches!(reason, brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason::Cancelled))),
+        "a genuinely externally cancelled read still reports Cancelled: {:?}",
+        externally_cancelled.answer_completion
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "e1da52d50717: the supertype_kind_evidence None early exit combined cancelled_completion() and dropped the binding's incomplete completion"
+)]
+fn jvm_supertype_kind_none_exit_keeps_binding_stop() {
+    let aliases = "package app\nimport one.*\nimport two.*\ntype A0 = Base\n";
+    let files = [
+        ("one/Base.scala", "package one\nclass Base\n"),
+        ("two/Base.scala", "package two\nclass Base\n"),
+    ];
+    let full = selected_scala_alias_walk_with_wiring(
+        aliases,
+        &files,
+        Some(10_000),
+        AliasWalkWiring::SessionToken,
+    );
+    let cut = selected_scala_alias_walk_with_wiring(
+        aliases,
+        &files,
+        Some(full.total - 1),
+        AliasWalkWiring::SessionToken,
+    );
+    let forward_cut = selected_scala_alias_walk_with_wiring(
+        aliases,
+        &files,
+        Some(1),
+        AliasWalkWiring::SessionToken,
+    );
+    for completion in [&forward_cut.answer_completion, &forward_cut.completion] {
+        assert!(
+            matches!(completion, brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Incomplete(reasons)
+                if reasons.iter().any(|reason| matches!(reason, brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason::ReceiverBudgetExhausted(_)))
+                && !reasons.iter().any(|reason| matches!(reason, brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason::Cancelled))),
+            "forward budget stop must keep its cause without synthetic cancellation: {forward_cut:?}"
+        );
+    }
+    assert!(
+        matches!(&cut.answer_completion, brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Incomplete(reasons)
+            if !reasons.iter().any(|reason| matches!(reason, brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason::Cancelled))),
+        "a forward budget stop must not retain synthetic cancellation: {:?}",
+        cut.answer_completion
+    );
+    assert_eq!(
+        cut.parents_len, 0,
+        "the evidence None exit breaks before pushing the parent: {cut:?}"
+    );
+    assert!(
+        matches!(&cut.answer_completion, brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Incomplete(reasons)
+            if reasons.iter().any(|reason| matches!(reason, brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason::ReceiverBudgetExhausted(_)))),
+        "the binding's recorded stop must be carried through the evidence None exit: {:?}",
+        cut.answer_completion
+    );
+    // The outer interruption can name only the supertype reference. A second
+    // distinct budget-stop identity must therefore come from the alias binding.
+    assert!(
+        matches!(&cut.answer_completion, brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Incomplete(reasons)
+            if reasons.iter().filter_map(|reason| match reason {
+                brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason::ReceiverBudgetExhausted(id) => Some(id),
+                _ => None,
+            }).collect::<std::collections::HashSet<_>>().len() >= 2),
+        "the binding's distinct budget stop must survive the evidence None exit: {:?}",
+        cut.answer_completion
+    );
 }

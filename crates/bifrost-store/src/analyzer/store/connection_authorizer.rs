@@ -1,46 +1,317 @@
-//! Sealed-family authorizer restoration and test read recording.
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
+//! Connection authorizer composition/restoration, lazy per-connection inventory
+//! trigger/DDL observation, and test read recording.
 use brokk_bifrost_core::attribution::ConnectionTag;
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
 use brokk_bifrost_core::cache_db::sql_profile::{connection_tag, on_connection_close};
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
 use rusqlite::Connection;
-#[cfg(any(test, feature = "test-support"))]
-use rusqlite::hooks::AuthAction;
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
-use rusqlite::hooks::{AuthContext, Authorization};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 #[cfg(test)]
 use std::collections::BTreeSet;
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
 use std::collections::HashMap;
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
 use std::sync::Arc;
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
 type Guard = Arc<dyn for<'a> Fn(AuthContext<'a>) -> Authorization + Send + Sync>;
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
-#[derive(Default)]
-struct State {
-    guards: HashMap<ConnectionTag, Guard>,
+
+#[derive(Clone)]
+struct GuardEntry {
+    guard: Guard,
+    inventory_observer: Option<Arc<InventoryAuthorizerObserver>>,
 }
 
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
+#[derive(Default)]
+struct State {
+    guards: HashMap<ConnectionTag, GuardEntry>,
+}
+
+const MODE_IDLE: u8 = 0;
+const MODE_CONTEXT_PUBLICATION: u8 = 1;
+const MODE_CONTEXT_REAUDIT: u8 = 2;
+const MODE_CAPABILITY_SAVEPOINT: u8 = 3;
+const MODE_CAPABILITY_REAUDIT: u8 = 4;
+
+/// Lazily attached per-connection SQLite authorizer observer (#15495).
+///
+/// Installed on a physical connection ONLY the first time it enters
+/// `with_context_publication_transaction`, `with_macro_frontier_temp_transaction`,
+/// or `with_derive_helper_temp_transaction`, then kept attached for the
+/// connection's lifetime so subsequent guarded operations never repeat
+/// `sqlite3_set_authorizer` (which would expire every cached prepared statement
+/// on the connection). Connections that never publish or stage guarded
+/// capability savepoints install no authorizer at all.
+///
+/// While in `MODE_IDLE`, `observe` returns `Authorization::Allow` on its very
+/// first instruction (one relaxed atomic load and branch, with zero hashing,
+/// allocation, string handling, or locking).
+pub(super) struct InventoryAuthorizerObserver {
+    mode: AtomicU8,
+    accounted_ddl_depth: AtomicUsize,
+    context_authorizer_calls: AtomicU64,
+    capability_authorizer_calls: AtomicU64,
+    saw_untrusted_context_action: AtomicBool,
+    saw_unaccounted_capability_ddl: AtomicBool,
+}
+
+pub(super) struct ObserverModeGuard<'a> {
+    observer: &'a InventoryAuthorizerObserver,
+    previous_mode: u8,
+}
+
+impl Drop for ObserverModeGuard<'_> {
+    fn drop(&mut self) {
+        self.observer
+            .mode
+            .store(self.previous_mode, Ordering::Relaxed);
+    }
+}
+
+impl InventoryAuthorizerObserver {
+    fn new() -> Self {
+        Self {
+            mode: AtomicU8::new(MODE_IDLE),
+            accounted_ddl_depth: AtomicUsize::new(0),
+            context_authorizer_calls: AtomicU64::new(0),
+            capability_authorizer_calls: AtomicU64::new(0),
+            saw_untrusted_context_action: AtomicBool::new(false),
+            saw_unaccounted_capability_ddl: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn enter_accounted_ddl(&self) {
+        self.accounted_ddl_depth.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn exit_accounted_ddl(&self) {
+        self.accounted_ddl_depth.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn in_accounted_ddl(&self) -> bool {
+        self.accounted_ddl_depth.load(Ordering::Relaxed) > 0
+    }
+
+    pub(super) fn sync_accounted_ddl_depth(&self, depth: usize) {
+        self.accounted_ddl_depth.store(depth, Ordering::Relaxed);
+    }
+
+    pub(super) fn context_authorizer_calls(&self) -> u64 {
+        self.context_authorizer_calls.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn capability_authorizer_calls(&self) -> u64 {
+        self.capability_authorizer_calls.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn saw_untrusted_context_action(&self) -> bool {
+        self.saw_untrusted_context_action.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn saw_unaccounted_capability_ddl(&self) -> bool {
+        self.saw_unaccounted_capability_ddl.load(Ordering::Relaxed)
+    }
+
+    /// Clears per-inventory verdict flags before returning a pooled connection
+    /// to the reader pool. `ObserverModeGuard` already restores `MODE_IDLE` on
+    /// every normal return, error, or panic; resetting here guarantees no
+    /// leftover verdict or mode state can leak to a subsequent reader (#15495).
+    pub(super) fn reset_for_pool_return(&self) {
+        debug_assert_eq!(
+            self.mode.load(Ordering::Relaxed),
+            MODE_IDLE,
+            "inventory authorizer observer must return to MODE_IDLE before pool checkin"
+        );
+        debug_assert_eq!(
+            self.accounted_ddl_depth.load(Ordering::Relaxed),
+            0,
+            "accounted DDL depth must unwind to zero before pool checkin"
+        );
+        self.mode.store(MODE_IDLE, Ordering::Relaxed);
+        self.accounted_ddl_depth.store(0, Ordering::Relaxed);
+        self.saw_untrusted_context_action
+            .store(false, Ordering::Relaxed);
+        self.saw_unaccounted_capability_ddl
+            .store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_observe_only(&self) -> bool {
+        self.mode.load(Ordering::Relaxed) == MODE_IDLE
+    }
+
+    pub(super) fn enter_context_publication(&self) -> ObserverModeGuard<'_> {
+        let previous_mode = self.mode.swap(MODE_CONTEXT_PUBLICATION, Ordering::Relaxed);
+        if previous_mode != MODE_CONTEXT_PUBLICATION {
+            self.saw_untrusted_context_action
+                .store(false, Ordering::Relaxed);
+        }
+        ObserverModeGuard {
+            observer: self,
+            previous_mode,
+        }
+    }
+
+    pub(super) fn enter_context_reaudit(&self) -> ObserverModeGuard<'_> {
+        let previous_mode = self.mode.swap(MODE_CONTEXT_REAUDIT, Ordering::Relaxed);
+        ObserverModeGuard {
+            observer: self,
+            previous_mode,
+        }
+    }
+
+    pub(super) fn enter_capability_savepoint(&self) -> ObserverModeGuard<'_> {
+        let previous_mode = self.mode.swap(MODE_CAPABILITY_SAVEPOINT, Ordering::Relaxed);
+        if previous_mode != MODE_CAPABILITY_SAVEPOINT {
+            self.saw_unaccounted_capability_ddl
+                .store(false, Ordering::Relaxed);
+        }
+        ObserverModeGuard {
+            observer: self,
+            previous_mode,
+        }
+    }
+
+    pub(super) fn enter_capability_reaudit(&self) -> ObserverModeGuard<'_> {
+        let previous_mode = self.mode.swap(MODE_CAPABILITY_REAUDIT, Ordering::Relaxed);
+        ObserverModeGuard {
+            observer: self,
+            previous_mode,
+        }
+    }
+
+    #[inline]
+    fn observe(&self, ctx: &AuthContext<'_>) -> Authorization {
+        let mode = self.mode.load(Ordering::Relaxed);
+        if mode == MODE_IDLE {
+            return Authorization::Allow;
+        }
+        self.observe_active(mode, ctx)
+    }
+
+    #[cold]
+    fn observe_active(&self, mode: u8, ctx: &AuthContext<'_>) -> Authorization {
+        match mode {
+            MODE_CONTEXT_PUBLICATION => {
+                self.context_authorizer_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                if !context_publication_action_allowed(ctx) {
+                    self.saw_untrusted_context_action
+                        .store(true, Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }
+            MODE_CONTEXT_REAUDIT => {
+                self.context_authorizer_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                if !context_publication_action_allowed(ctx) {
+                    self.saw_untrusted_context_action
+                        .store(true, Ordering::Relaxed);
+                    // Deny during dry-run re-audit so prepare-time PRAGMAs such as
+                    // `busy_timeout` cannot be reapplied to the connection.
+                    return Authorization::Deny;
+                }
+                Authorization::Allow
+            }
+            MODE_CAPABILITY_SAVEPOINT
+                if !self.in_accounted_ddl()
+                    && is_capability_savepoint_ddl_or_boundary_action(ctx) =>
+            {
+                self.capability_authorizer_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                self.saw_unaccounted_capability_ddl
+                    .store(true, Ordering::Relaxed);
+                Authorization::Allow
+            }
+            MODE_CAPABILITY_SAVEPOINT => {
+                self.capability_authorizer_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                Authorization::Allow
+            }
+            MODE_CAPABILITY_REAUDIT => {
+                self.capability_authorizer_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                if is_capability_savepoint_ddl_or_boundary_action(ctx) {
+                    self.saw_unaccounted_capability_ddl
+                        .store(true, Ordering::Relaxed);
+                    return Authorization::Deny;
+                }
+                Authorization::Allow
+            }
+            _ => Authorization::Allow,
+        }
+    }
+}
+
+fn is_read_only_schema_or_data_version_pragma(
+    pragma_name: &str,
+    pragma_value: Option<&str>,
+) -> bool {
+    pragma_value.is_none()
+        && (pragma_name.eq_ignore_ascii_case("data_version")
+            || pragma_name.eq_ignore_ascii_case("schema_version"))
+}
+
+fn is_capability_savepoint_ddl_or_boundary_action(ctx: &AuthContext<'_>) -> bool {
+    match ctx.action {
+        AuthAction::Insert { .. }
+        | AuthAction::Update { .. }
+        | AuthAction::Delete { .. }
+        | AuthAction::Select
+        | AuthAction::Read { .. }
+        | AuthAction::Function { .. }
+        | AuthAction::Recursive
+        | AuthAction::Savepoint { .. } => false,
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => !is_read_only_schema_or_data_version_pragma(pragma_name, pragma_value),
+        _ => true,
+    }
+}
+
+fn context_publication_action_allowed(ctx: &AuthContext<'_>) -> bool {
+    if ctx.accessor.is_some() {
+        return false;
+    }
+    match ctx.action {
+        // An insert into a context table is accepted as a private append.
+        // That holds only because every context writer is a plain INSERT
+        // under the publication's freshly minted token: SQLite reports no
+        // authorizer action for the row an `OR REPLACE` or `ON CONFLICT`
+        // clause deletes, so such a writer could replace an earlier, immutable
+        // publication unseen. Writers must not add a conflict clause; see
+        // `resolution_stage/context.rs` and its
+        // `context_writers_have_no_conflict_clause` test.
+        AuthAction::Insert { table_name } => {
+            ctx.database_name == Some("temp")
+                && (table_name.eq_ignore_ascii_case("selected_resolution_contexts")
+                    || table_name.eq_ignore_ascii_case("selected_resolution_context_paths"))
+        }
+        // A rollback to a savepoint discards rows the publication already
+        // wrote while SQLite's change count keeps them, so a publication that
+        // rolls back inside its callback and then commits is not clean.
+        AuthAction::Savepoint { operation, .. } => operation != TransactionOperation::Rollback,
+        AuthAction::Select
+        | AuthAction::Read { .. }
+        | AuthAction::Function { .. }
+        | AuthAction::Recursive => true,
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => is_read_only_schema_or_data_version_pragma(pragma_name, pragma_value),
+        _ => false,
+    }
+}
+
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
 fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| Mutex::new(State::default()))
 }
 
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
 fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     static REGISTER: Once = Once::new();
     REGISTER.call_once(|| on_connection_close(clear_connection));
     f(&mut state().lock().expect("authorizer state poisoned"))
 }
 
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
 fn clear_connection(tag: ConnectionTag) {
     let mut state = state().lock().expect("authorizer state poisoned");
     state.guards.remove(&tag);
@@ -56,24 +327,82 @@ pub(super) fn install_writer_guard(
         brokk_bifrost_core::cache_db::sql_profile::install_catalog_durable(conn);
     }
     let tag = connection_tag(conn).expect("writer connections have a catalog tag");
-    install_guard(conn, Arc::new(move |ctx| guard(tag, ctx)))
-        .expect("install sealed-family authorizer");
+    install_guard(
+        conn,
+        GuardEntry {
+            guard: Arc::new(move |ctx| guard(tag, ctx)),
+            inventory_observer: None,
+        },
+    )
+    .expect("install sealed-family authorizer");
 }
 
-#[cfg(any(debug_assertions, test, feature = "test-support"))]
-fn install_guard(conn: &Connection, guard: Guard) -> rusqlite::Result<()> {
+fn install_guard(conn: &Connection, entry: GuardEntry) -> rusqlite::Result<()> {
     // In-memory fixture connections also need a lifetime-safe registry key.
     if connection_tag(conn).is_none() {
         brokk_bifrost_core::cache_db::sql_profile::install_catalog_durable(conn);
     }
-    let callback = Arc::clone(&guard);
+    let callback = Arc::clone(&entry.guard);
     conn.authorizer(Some(move |ctx: AuthContext<'_>| callback(ctx)))?;
     if let Some(tag) = connection_tag(conn) {
         with_state(|state| {
-            state.guards.insert(tag, guard);
+            state.guards.insert(tag, entry);
         });
     }
     Ok(())
+}
+
+/// Returns the already-installed [`InventoryAuthorizerObserver`] on `conn`
+/// without installing a SQLite authorizer if none is present.
+pub(super) fn existing_inventory_observer(
+    conn: &Connection,
+) -> Option<Arc<InventoryAuthorizerObserver>> {
+    connection_tag(conn).and_then(|tag| {
+        with_state(|state| {
+            state
+                .guards
+                .get(&tag)
+                .and_then(|entry| entry.inventory_observer.clone())
+        })
+    })
+}
+
+/// Ensure the permanent [`InventoryAuthorizerObserver`] is installed once on
+/// `conn`, returning the existing observer without calling
+/// `sqlite3_set_authorizer` again on subsequent checkouts or guarded
+/// transactions.
+pub(super) fn ensure_inventory_observer(
+    conn: &Connection,
+) -> rusqlite::Result<Arc<InventoryAuthorizerObserver>> {
+    if let Some(existing) = existing_inventory_observer(conn) {
+        return Ok(existing);
+    }
+    let previous =
+        connection_tag(conn).and_then(|tag| with_state(|state| state.guards.get(&tag).cloned()));
+    let observer = Arc::new(InventoryAuthorizerObserver::new());
+    let observer_cb = Arc::clone(&observer);
+    let previous_guard = previous.map(|entry| entry.guard);
+    install_guard(
+        conn,
+        GuardEntry {
+            guard: Arc::new(move |ctx| {
+                let auth = observer_cb.observe(&ctx);
+                if auth != Authorization::Allow {
+                    return auth;
+                }
+                previous_guard
+                    .as_ref()
+                    .map_or(Authorization::Allow, |guard| guard(ctx))
+            }),
+            inventory_observer: Some(Arc::clone(&observer)),
+        },
+    )?;
+    Ok(observer)
+}
+
+#[cfg(test)]
+pub(super) fn has_inventory_observer(conn: &Connection) -> bool {
+    existing_inventory_observer(conn).is_some()
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -83,18 +412,25 @@ pub(super) fn compose_guard(
 ) -> rusqlite::Result<()> {
     let previous =
         connection_tag(conn).and_then(|tag| with_state(|state| state.guards.get(&tag).cloned()));
+    let inventory_observer = previous
+        .as_ref()
+        .and_then(|entry| entry.inventory_observer.clone());
+    let previous_guard = previous.map(|entry| entry.guard);
     install_guard(
         conn,
-        Arc::new(move |ctx| {
-            let result = guard(ctx);
-            if result == Authorization::Allow {
-                previous
-                    .as_ref()
-                    .map_or(Authorization::Allow, |guard| guard(ctx))
-            } else {
-                result
-            }
-        }),
+        GuardEntry {
+            guard: Arc::new(move |ctx| {
+                let result = guard(ctx);
+                if result == Authorization::Allow {
+                    previous_guard
+                        .as_ref()
+                        .map_or(Authorization::Allow, |guard| guard(ctx))
+                } else {
+                    result
+                }
+            }),
+            inventory_observer,
+        },
     )
 }
 
@@ -122,7 +458,7 @@ pub(super) fn with_test_authorizer<T>(
 ) -> T {
     let previous =
         connection_tag(conn).and_then(|tag| with_state(|state| state.guards.get(&tag).cloned()));
-    let inherited = previous.clone();
+    let inherited = previous.as_ref().map(|entry| Arc::clone(&entry.guard));
     let mut authorize = authorize;
     conn.authorizer(Some(move |context: AuthContext<'_>| {
         if let Some(guard) = &inherited
@@ -135,12 +471,12 @@ pub(super) fn with_test_authorizer<T>(
     .expect("install test write authorizer");
     struct Restore<'a> {
         conn: &'a mut Connection,
-        previous: Option<Guard>,
+        previous: Option<GuardEntry>,
     }
     impl Drop for Restore<'_> {
         fn drop(&mut self) {
-            if let Some(guard) = self.previous.take() {
-                install_guard(self.conn, guard).expect("restore writer authorizer");
+            if let Some(entry) = self.previous.take() {
+                install_guard(self.conn, entry).expect("restore writer authorizer");
             } else {
                 self.conn
                     .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
@@ -342,11 +678,11 @@ fn with_read_recorder<T>(conn: &Connection, prepare: impl FnOnce(&Arc<Mutex<Read
         Authorization::Allow
     })
     .expect("install read recorder");
-    struct Restore<'a>(&'a Connection, Option<Guard>);
+    struct Restore<'a>(&'a Connection, Option<GuardEntry>);
     impl Drop for Restore<'_> {
         fn drop(&mut self) {
-            if let Some(guard) = self.1.take() {
-                install_guard(self.0, guard).expect("restore writer guard");
+            if let Some(entry) = self.1.take() {
+                install_guard(self.0, entry).expect("restore writer guard");
             } else {
                 self.0
                     .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
@@ -399,16 +735,16 @@ pub(super) fn record_accesses(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(super) struct Restore<'a>(&'a Connection, Option<Guard>);
+pub(super) struct Restore<'a>(&'a Connection, Option<GuardEntry>);
 #[cfg(any(test, feature = "test-support"))]
 impl Drop for Restore<'_> {
     fn drop(&mut self) {
-        if let Some(guard) = self.1.take() {
-            install_guard(self.0, guard).expect("restore derivation authorizer");
+        if let Some(entry) = self.1.take() {
+            install_guard(self.0, entry).expect("restore connection authorizer");
         } else {
             self.0
                 .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
-                .expect("remove derivation authorizer");
+                .expect("remove connection authorizer");
             if let Some(tag) = connection_tag(self.0) {
                 with_state(|state| {
                     state.guards.remove(&tag);
@@ -423,4 +759,16 @@ pub(super) fn restore_guard_on_drop(conn: &Connection) -> Restore<'_> {
     let previous =
         connection_tag(conn).and_then(|tag| with_state(|state| state.guards.get(&tag).cloned()));
     Restore(conn, previous)
+}
+
+#[cfg(test)]
+pub(super) fn clear_fixture_authorizer(conn: &Connection) {
+    let tag = connection_tag(conn);
+    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .expect("clear fixture authorizer");
+    if let Some(tag) = tag {
+        with_state(|state| {
+            state.guards.remove(&tag);
+        });
+    }
 }

@@ -20,6 +20,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     semantic_model_inventory, source_format_for_path, validate_semantic_model_source,
     write_compiled_semantic_model_pack,
 };
+use brokk_bifrost_language_registry as _;
 use brokk_bifrost_semantic_packs::release_bundle::{
     BundleInput, ReleaseBundleRejects, generate_release_bundle, install_release_bundle,
     merge_release_bundles, verify_release_bundle,
@@ -36,7 +37,6 @@ use brokk_bifrost_semantic_packs::summary_foundry::sanitizer_pack::{
 use brokk_bifrost_semantic_packs::summary_foundry::{
     FoundryPins, FoundryRunInputs, run_foundry_join,
 };
-use brokk_bifrost_tools as _;
 use semver::{Version, VersionReq};
 use serde::Deserialize;
 use serde::Serialize;
@@ -1617,6 +1617,7 @@ impl ActivationEvidenceInput {
             ));
         }
         Ok(SemanticModelActivationEvidence {
+            authored_block: None,
             language: self.language,
             ecosystem: self.ecosystem,
             package: self

@@ -8,8 +8,11 @@ use brokk_bifrost_semantic::analyzer::semantic::ir::model::{
     FootprintClass, FootprintDisposition, FootprintExclusion, FootprintRefusal, StaticTypeClass,
     StaticTypeOrigin,
 };
-use brokk_bifrost_semantic::analyzer::semantic::lowering::ShortCircuitKind;
 use brokk_bifrost_semantic::analyzer::semantic::lowering::{BoundaryDisposition, BranchClass};
+use brokk_bifrost_semantic::analyzer::semantic::lowering::{
+    CompoundAssignmentOperator, CompoundAssignmentTarget, CompoundOperation, ShortCircuitKind,
+    compute_language_defined_compound_assignment,
+};
 
 use brokk_bifrost_semantic::analyzer::semantic::lowering::completion_label;
 
@@ -41,7 +44,7 @@ use brokk_bifrost_semantic::analyzer::semantic::service::SemanticAdapterIdentity
 
 use brokk_bifrost_analysis::analyzer::semantic::*;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExactArtifact;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExactArtifact;
 
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSourceOrigin;
 
@@ -51,7 +54,9 @@ use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 
 use brokk_bifrost_core::analyzer::tree_walk::WalkControl;
 
-use brokk_bifrost_core::analyzer::tree_walk::try_walk_named_tree_preorder;
+use brokk_bifrost_core::analyzer::tree_walk::{
+    try_walk_named_tree_preorder, try_walk_named_tree_preorder_with_parent,
+};
 
 use crate::analyzer::GoAnalyzer;
 
@@ -83,6 +88,53 @@ pub use crate::analyzer::go::semantic::callable_materialization::GoCaptureSlotPl
 pub use crate::analyzer::go::semantic::callable_materialization::GoMaterializedAnonymousCallable;
 
 pub use crate::analyzer::go::semantic::callable_materialization::materialize_go_anonymous_callable;
+
+const GO_COMPOUND_OPERATORS: &[CompoundAssignmentOperator<bool>] = &[
+    CompoundAssignmentOperator {
+        compound: "+=",
+        can_throw: |_| false,
+    },
+    CompoundAssignmentOperator {
+        compound: "-=",
+        can_throw: |_| false,
+    },
+    CompoundAssignmentOperator {
+        compound: "*=",
+        can_throw: |_| false,
+    },
+    CompoundAssignmentOperator {
+        compound: "/=",
+        can_throw: |proof| proof,
+    },
+    CompoundAssignmentOperator {
+        compound: "%=",
+        can_throw: |proof| proof,
+    },
+    CompoundAssignmentOperator {
+        compound: "&=",
+        can_throw: |_| false,
+    },
+    CompoundAssignmentOperator {
+        compound: "|=",
+        can_throw: |_| false,
+    },
+    CompoundAssignmentOperator {
+        compound: "^=",
+        can_throw: |_| false,
+    },
+    CompoundAssignmentOperator {
+        compound: "<<=",
+        can_throw: |proof| proof,
+    },
+    CompoundAssignmentOperator {
+        compound: ">>=",
+        can_throw: |proof| proof,
+    },
+    CompoundAssignmentOperator {
+        compound: "&^=",
+        can_throw: |_| false,
+    },
+];
 
 /// The go adapter lever (#11570): `levers/go-adapter.tokens`. Add a line there
 /// when a change alters the semantics this lowerer publishes for unchanged
@@ -137,6 +189,7 @@ fn lower_go_file(
         named_type_definitions,
         method_inventory,
         indirect_callable_targets,
+        predeclared_type_readings,
         initial_work,
     ) = match enumerate_procedures(file, prepared, budget, cancellation)? {
         ProcedureEnumeration::Complete {
@@ -152,6 +205,7 @@ fn lower_go_file(
             value.named_type_definitions,
             value.method_inventory,
             value.indirect_callable_targets,
+            value.predeclared_type_readings,
             initial_work,
         ),
         ProcedureEnumeration::ExceededBudget { exceeded, work } => {
@@ -238,6 +292,18 @@ fn lower_go_file(
                 staged_budget,
                 cancellation,
             )
+            .map(|(mut parts, work)| {
+                // The readings are file-wide: a procedure can reach a
+                // predeclared type through a type declared elsewhere in
+                // the file, and consumers check the artifact's whole set.
+                parts
+                    .go_predeclared_builtin_assumptions
+                    .extend(predeclared_type_readings.iter().copied());
+                parts
+                    .go_predeclared_builtin_assumptions
+                    .sort_unstable_by_key(|builtin| builtin.name());
+                (parts, work)
+            })
         },
     )
 }
@@ -258,6 +324,7 @@ pub(crate) fn lower_exact_go_file(
             "exact Go source file belongs to a different workspace mount",
         ));
     }
+    let construction = request.budget.construction_scope();
     let started_work = request.budget.used();
     if request.cancellation.is_cancelled() {
         return Ok(SemanticOutcome::Cancelled {
@@ -278,6 +345,10 @@ pub(crate) fn lower_exact_go_file(
         });
     }
     let result = (|| {
+        let mut source_reservation = staged_budget.construction_reservation();
+        let query_source = source_reservation
+            .copy_query_source(source)
+            .map_err(SemanticProviderError::Memory)?;
         let Some(tree) =
             brokk_bifrost_go::parse::parse_go_with_cancellation(source, Some(request.cancellation))
         else {
@@ -299,13 +370,23 @@ pub(crate) fn lower_exact_go_file(
                 work: source_work,
             });
         }
+        let line_slots = source
+            .bytes()
+            .filter(|byte| matches!(byte, b'\n' | b'\r'))
+            .count()
+            .saturating_add(1);
+        let line_bytes = line_slots.saturating_mul(std::mem::size_of::<usize>());
+        let mut line_reservation = staged_budget.construction_reservation();
+        line_reservation
+            .reserve(brokk_bifrost_core::allocation_size::conservative_heap_bytes(line_bytes))
+            .map_err(SemanticProviderError::Memory)?;
         let prepared = PreparedSyntaxTree::new(
-            PreparedSyntaxSource::Exact(Arc::from(source)),
+            PreparedSyntaxSource::Exact(Arc::clone(&query_source)),
             tree,
-            compute_line_starts(source),
+            brokk_bifrost_core::text_utils::compute_line_starts_bounded(source, line_bytes)
+                .expect("line index fits its admitted bound"),
             LanguageDialect::for_path(Language::Go, file.rel_path()),
             PreparedSourceOrigin::Disk,
-            None,
         );
         let lowerer = GoSemanticLowerer;
         let identity = exact_go_semantic_identity(&lowerer, artifact, package);
@@ -329,7 +410,25 @@ pub(crate) fn lower_exact_go_file(
         let lowered = lowered?;
         let observed_work = source_work.component_max(lowered.work());
         match lowered {
-            SemanticOutcome::Complete { value, .. } => {
+            SemanticOutcome::Complete { mut value, .. } => {
+                let has_assumptions = value
+                    .iter()
+                    .any(|parts| !parts.go_predeclared_builtin_assumptions.is_empty());
+                if has_assumptions
+                    && let Some(declared) = exact_package_scope_names_in_other_files(
+                        file,
+                        artifact,
+                        package,
+                        &mut staged_budget,
+                        request.cancellation,
+                    )
+                {
+                    for parts in &mut value {
+                        parts
+                            .go_predeclared_builtin_assumptions
+                            .retain(|builtin| declared.contains(builtin.name()));
+                    }
+                }
                 let mut publication_budget = staged_budget.clone();
                 let artifact = match SemanticArtifact::try_new_with_budget(
                     key,
@@ -338,7 +437,12 @@ pub(crate) fn lower_exact_go_file(
                     &mut publication_budget,
                     request.cancellation,
                 ) {
-                    Ok(artifact) => Arc::new(artifact.with_query_source(Arc::from(source))),
+                    Ok(artifact) => {
+                        let mut artifact = artifact.with_query_source(query_source);
+                        source_reservation.hand_over(&staged_budget);
+                        construction.hand_over(&mut artifact)?;
+                        Arc::new(artifact)
+                    }
                     Err(SemanticArtifactBuildError::Cancelled) => {
                         reconcile_exact_go_work(&mut staged_budget, started_work, observed_work);
                         return Ok(SemanticOutcome::Cancelled {
@@ -348,6 +452,16 @@ pub(crate) fn lower_exact_go_file(
                     }
                     Err(SemanticArtifactBuildError::Invalid(error)) => {
                         return Err(SemanticProviderError::invalid_artifact(error));
+                    }
+                    Err(SemanticArtifactBuildError::IndexOverflow(error)) => {
+                        let failure =
+                            SemanticProviderError::IndexOverflow(error.to_string().into());
+                        // dual-write: failure
+                        brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                        return Err(failure);
+                    }
+                    Err(SemanticArtifactBuildError::Memory(error)) => {
+                        return Err(SemanticProviderError::Memory(error));
                     }
                     Err(SemanticArtifactBuildError::ExceededBudget(exceeded)) => {
                         return Ok(SemanticOutcome::ExceededBudget {
@@ -405,6 +519,60 @@ pub(crate) fn lower_exact_go_file(
     })();
     request.budget.retain_performed_work(&staged_budget);
     result
+}
+
+/// The names the other files of a pinned package declare at package scope,
+/// or `None` when a selected file is missing, ambiguous or unparsable.
+///
+/// A predeclared identifier the lowering of one file read with its universe
+/// meaning is shadowed only by a package-scope declaration: the file's own
+/// declarations were already seen, and an import cannot bind a predeclared
+/// lowercase name. The pinned file set and its bytes are part of the exact
+/// artifact's identity (`exact_go_semantic_identity`), so the exact lowering
+/// can discharge every name that no other file declares (#10626).
+fn exact_package_scope_names_in_other_files<'artifact>(
+    file: &ProjectFile,
+    artifact: &'artifact ExactArtifact,
+    package: &super::GoPinnedPackage,
+    budget: &mut SemanticBudget,
+    cancellation: &CancellationToken,
+) -> Option<HashSet<&'artifact str>> {
+    let selected = brokk_bifrost_core::path_utils::rel_path_string(file);
+    let mut declared = HashSet::default();
+    for other in package.files.iter().filter(|other| **other != selected) {
+        let source = callable_materialization::exact_source_for_target(artifact, other)?;
+        budget.charge_work(SemanticWork {
+            source_bytes: source.len(),
+            ..SemanticWork::default()
+        });
+        let tree = brokk_bifrost_go::parse::parse_go_with_cancellation(source, Some(cancellation))?;
+        let root = tree.root_node();
+        if root.has_error() {
+            return None;
+        }
+        // Package-scope declarations are direct children of the file,
+        // possibly grouped in a declaration list; imports are file-scoped.
+        let mut stack = named_children(root);
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "type_declaration" | "var_declaration" | "const_declaration" | "type_spec_list"
+                | "var_spec_list" | "const_spec_list" => stack.extend(named_children(node)),
+                "function_declaration" | "type_spec" | "type_alias" => {
+                    declared.extend(
+                        node.child_by_field_name("name")
+                            .and_then(|name| nonempty_node_text(source, name)),
+                    );
+                }
+                "var_spec" | "const_spec" => declared.extend(
+                    children_by_field_name(node, "name")
+                        .into_iter()
+                        .filter_map(|name| nonempty_node_text(source, name)),
+                ),
+                _ => {}
+            }
+        }
+    }
+    Some(declared)
 }
 
 fn exact_go_semantic_identity(
@@ -577,6 +745,11 @@ struct ProcedureSpec<'tree> {
     result_shadowing: PredeclaredShadowing,
     /// Exact syntax availability from this callable's lexical prepass.
     formal_layout_available: bool,
+    constant_references: Arc<HashMap<usize, GoConstantBinding<'tree>>>,
+    package_constants: Arc<HashMap<Box<str>, Option<GoConstantBinding<'tree>>>>,
+    package_constant_specs: Arc<HashMap<Box<str>, Option<Node<'tree>>>>,
+    constant_spelling_facts: Arc<GoConstantSpellingFacts>,
+    package_constant_references: Arc<HashSet<usize>>,
     captures: Box<[GoCaptureSpec<'tree>]>,
     shared_bindings: Box<[GoSharedBindingSpec]>,
     omitted_capture_names: Box<[Box<str>]>,
@@ -688,6 +861,10 @@ struct GoProcedureInventory<'tree> {
     /// Callee AST node -> the callable it provably denotes, for calls made
     /// through a stable function-valued binding.
     indirect_callable_targets: HashMap<usize, GoIndirectCallableTarget>,
+    /// Predeclared type names this file spells without declaring them at
+    /// package scope, sorted by name. The file's type helpers read each one as
+    /// the universe type, which another file of the package can redeclare.
+    predeclared_type_readings: Box<[GoPredeclaredBuiltin]>,
 }
 
 /// What a call through a stable function-valued binding provably denotes.
@@ -1176,6 +1353,18 @@ fn charge_go_inventory_prepass(
     brokk_bifrost_analysis::analyzer::semantic::inventory::charge_prepass(inventory, cancellation)
 }
 
+// Constant-folding prepasses perform traversal work rather than admitting
+// resident inventory entries. They still stop promptly on cancellation.
+fn check_go_constant_prepass_cancellation(
+    cancellation: &CancellationToken,
+) -> Result<(), GoInventoryPrepassStop> {
+    if cancellation.is_cancelled() {
+        Err(GoInventoryPrepassStop::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
 struct ProcedureEnumerationFrame<'tree> {
     node: Node<'tree>,
     lexical_parent: Option<ProcedureId>,
@@ -1272,7 +1461,15 @@ pub fn workspace_reference_assertion_accepts_payload(
             });
         }
         // A changed or unavailable snapshot supplies no type certificate.
-        _ => {
+        PreparedSyntaxLimitedOutcome::Available(_, _)
+        | PreparedSyntaxLimitedOutcome::Exceeded(_)
+        | PreparedSyntaxLimitedOutcome::Stopped(_) => {
+            return Ok(SemanticOutcome::Unknown {
+                partial: None,
+                work: source_work,
+            });
+        }
+        PreparedSyntaxLimitedOutcome::Unavailable | PreparedSyntaxLimitedOutcome::Refused(_) => {
             return Ok(SemanticOutcome::Unknown {
                 partial: None,
                 work: source_work,
@@ -1368,7 +1565,6 @@ pub(crate) fn go_bound_method_value_file_call_selectors(
         compute_line_starts(source),
         LanguageDialect::for_path(Language::Go, file.rel_path()),
         PreparedSourceOrigin::Disk,
-        None,
     );
     let budget = SemanticBudget::default();
     let default_token = CancellationToken::default();
@@ -1546,9 +1742,12 @@ fn enumerate_procedures<'tree>(
     let mut specs: Vec<ProcedureSpec<'tree>> = Vec::new();
     let mut package_shadowing = PredeclaredShadowing::default();
     let mut package_values = HashSet::default();
+    let mut package_constants = HashMap::<Box<str>, Option<GoConstantBinding<'tree>>>::default();
+    let mut package_constant_specs = HashMap::<Box<str>, Option<Node<'tree>>>::default();
     let mut package_value_locators = HashMap::default();
     let mut direct_struct_fields = DirectStructFields::default();
     let mut named_type_definitions = GoNamedTypeDefinitions::default();
+    let mut predeclared_type_spellings = HashSet::<GoPredeclaredBuiltin>::default();
     let mut stack = vec![ProcedureEnumerationFrame {
         node: root,
         lexical_parent: None,
@@ -1584,6 +1783,49 @@ fn enumerate_procedures<'tree>(
             named_type_definitions
                 .imported_names
                 .insert(name.into_owned().into());
+        }
+        if frame.package_binding_context && frame.node.kind() == "const_spec" {
+            let names = children_by_field_name(frame.node, "name")
+                .into_iter()
+                .filter(Node::is_named)
+                .collect::<Vec<_>>();
+            let values = frame
+                .node
+                .child_by_field_name("value")
+                .map(expression_sequence)
+                .unwrap_or_default();
+            for (index, name_node) in names.iter().enumerate() {
+                if cancellation.is_cancelled() {
+                    return Ok(inventory.cancelled());
+                }
+                if let Some(name) =
+                    node_text(prepared.source(), *name_node).filter(|name| *name != "_")
+                {
+                    package_constant_specs
+                        .entry(name.into())
+                        .and_modify(|entry| *entry = None)
+                        .or_insert(Some(frame.node));
+                    let candidate = (names.len() == values.len()).then(|| GoConstantBinding {
+                        name: *name_node,
+                        initializer: values[index],
+                        declared_type: frame.node.child_by_field_name("type"),
+                        is_const: true,
+                    });
+                    package_constants
+                        .entry(name.into())
+                        .and_modify(|entry| *entry = None)
+                        .or_insert(candidate);
+                }
+            }
+        }
+        // A conversion such as `int(x)` spells its type as an identifier;
+        // every other type position uses a type identifier. An identifier that
+        // names a value only over-approximates the recorded readings.
+        if matches!(frame.node.kind(), "type_identifier" | "identifier")
+            && let Some(name) = node_text(prepared.source(), frame.node)
+            && let Some(predeclared) = GoPredeclaredBuiltin::type_from_name(name)
+        {
+            predeclared_type_spellings.insert(predeclared);
         }
         if matches!(frame.node.kind(), "type_spec" | "type_alias")
             && let Some(name_node) = frame.node.child_by_field_name("name")
@@ -1696,6 +1938,11 @@ fn enumerate_procedures<'tree>(
                 properties,
                 result_shadowing: PredeclaredShadowing::default(),
                 formal_layout_available: false,
+                constant_references: Arc::default(),
+                package_constants: Arc::default(),
+                package_constant_specs: Arc::default(),
+                constant_spelling_facts: Arc::default(),
+                package_constant_references: Arc::default(),
                 captures: Box::new([]),
                 shared_bindings: Box::new([]),
                 omitted_capture_names: Box::new([]),
@@ -1801,6 +2048,35 @@ fn enumerate_procedures<'tree>(
         }
     }
 
+    let package_constants = Arc::new(package_constants);
+    let package_constant_specs = Arc::new(package_constant_specs);
+    for spec in &mut specs {
+        spec.package_constants = Arc::clone(&package_constants);
+        spec.package_constant_specs = Arc::clone(&package_constant_specs);
+    }
+
+    // A package-scope type declaration or an import binder in this file is
+    // visible to every type helper here, so its name is not read as the
+    // universe type.
+    let mut predeclared_type_readings = predeclared_type_spellings
+        .into_iter()
+        .filter(|predeclared| {
+            !named_type_definitions
+                .imported_names
+                .contains(predeclared.name())
+                && named_type_definitions
+                    .definitions
+                    .get(predeclared.name())
+                    .is_none_or(|definitions| {
+                        !definitions.iter().any(|definition| {
+                            definition.scope_start == root.start_byte()
+                                && definition.scope_end == root.end_byte()
+                        })
+                    })
+        })
+        .collect::<Vec<_>>();
+    predeclared_type_readings.sort_unstable_by_key(|predeclared| predeclared.name());
+
     // A defined type's fields are its underlying struct's fields: `type D S`
     // selects the same members as `S`. The chain can only be followed once
     // every type declaration in the file is known, so this runs after the
@@ -1874,6 +2150,7 @@ fn enumerate_procedures<'tree>(
         named_type_definitions,
         method_inventory,
         indirect_callable_targets,
+        predeclared_type_readings: predeclared_type_readings.into(),
     }))
 }
 
@@ -2013,6 +2290,7 @@ fn populate_capture_specs<'tree>(
         );
         spec.formal_layout_available = bindings.formal_layout_available;
     }
+    let spelling_facts = collect_constant_spelling_facts(specs, source, cancellation)?;
     let GoCallExposures {
         call_exposure_origins,
         capture_mutable_bindings,
@@ -2038,6 +2316,10 @@ fn populate_capture_specs<'tree>(
         inventory,
         cancellation,
     };
+    // Build each declaration's initializer index while the existing
+    // budgeted traversal visits the spec, keyed by exact name-node identity.
+    let mut constant_declarations = HashMap::<usize, GoConstantBinding<'tree>>::default();
+    let mut condition_roots = Vec::new();
     let mut assertion_proofs = Vec::with_capacity(specs.len());
     let mut reference_assertion_proofs = Vec::with_capacity(specs.len());
     let mut interface_dispatch_proofs = Vec::with_capacity(specs.len());
@@ -2046,10 +2328,80 @@ fn populate_capture_specs<'tree>(
         let mut proven = HashSet::default();
         let mut proven_reference = HashSet::default();
         let mut dispatches = HashMap::default();
-        try_walk_named_tree_preorder(spec.body, true, |node| {
+        try_walk_named_tree_preorder_with_parent(spec.body, true, |node, parent| {
             charge_go_inventory_prepass(assertion_context.inventory, cancellation)?;
             if node != spec.body && is_go_callable_kind(node.kind()) {
                 return Ok(WalkControl::SkipChildren);
+            }
+            match node.kind() {
+                "if_statement" => {
+                    if let Some(condition) = node.child_by_field_name("condition") {
+                        condition_roots.push((index, condition));
+                    }
+                }
+                "for_statement" => {
+                    let body = node.child_by_field_name("body");
+                    if let Some(control) = named_children(node)
+                        .into_iter()
+                        .find(|child| body.is_none_or(|body| body.id() != child.id()))
+                        && !matches!(control.kind(), "for_clause" | "range_clause")
+                    {
+                        condition_roots.push((index, control));
+                    }
+                }
+                "for_clause" => {
+                    if let Some(condition) = node.child_by_field_name("condition") {
+                        condition_roots.push((index, condition));
+                        if let Some(initializer) = node.child_by_field_name("initializer")
+                            && initializer.kind() == "short_var_declaration"
+                            && let Some(value) = initializer
+                                .child_by_field_name("right")
+                                .and_then(single_expression_node)
+                        {
+                            condition_roots.push((index, value));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let declaration_parts = match node.kind() {
+                "var_spec" | "const_spec" => Some((
+                    children_by_field_name(node, "name")
+                        .into_iter()
+                        .filter(Node::is_named)
+                        .collect::<Vec<_>>(),
+                    node.child_by_field_name("value")
+                        .map(expression_sequence)
+                        .unwrap_or_default(),
+                    node.kind() == "const_spec",
+                )),
+                "short_var_declaration" => Some((
+                    node.child_by_field_name("left")
+                        .map(expression_sequence)
+                        .unwrap_or_default(),
+                    node.child_by_field_name("right")
+                        .map(expression_sequence)
+                        .unwrap_or_default(),
+                    false,
+                )),
+                _ => None,
+            };
+            if let Some((names, values, is_const)) = declaration_parts
+                && names.len() == values.len()
+                && (is_const || names.len() == 1)
+            {
+                for (name, initializer) in names.into_iter().zip(values) {
+                    check_go_constant_prepass_cancellation(cancellation)?;
+                    constant_declarations.insert(
+                        name.id(),
+                        GoConstantBinding {
+                            name,
+                            initializer,
+                            declared_type: node.child_by_field_name("type"),
+                            is_const,
+                        },
+                    );
+                }
             }
             if node.kind() == "type_assertion_expression"
                 && let Some(operand) = node.child_by_field_name("operand")
@@ -2075,7 +2427,7 @@ fn populate_capture_specs<'tree>(
                 }
             }
             if node.kind() == "selector_expression"
-                && node.parent().is_some_and(|parent| {
+                && parent.get().is_some_and(|parent| {
                     parent.kind() == "call_expression" && field_matches(parent, "function", node)
                 })
                 && let Some((proof, boxing_procedure, boxing_initializer)) =
@@ -2101,6 +2453,22 @@ fn populate_capture_specs<'tree>(
         spec.reference_identity_preserving_assertions = reference_proofs;
         spec.interface_dispatches = dispatches;
         spec.reference_boxing_initializers = boxing_initializers;
+    }
+    let (constant_references, package_constant_references) = collect_go_condition_references(
+        specs,
+        &lexical_bindings,
+        &spelling_facts,
+        &constant_declarations,
+        &condition_roots,
+        source,
+        cancellation,
+    )?;
+    let constant_references = Arc::new(constant_references);
+    let package_constant_references = Arc::new(package_constant_references);
+    for (spec, facts) in specs.iter_mut().zip(spelling_facts) {
+        spec.constant_references = Arc::clone(&constant_references);
+        spec.package_constant_references = Arc::clone(&package_constant_references);
+        spec.constant_spelling_facts = facts;
     }
     let mut captures = vec![Vec::<GoCaptureSpec<'tree>>::new(); specs.len()];
     let mut omitted_capture_names = vec![Vec::<Box<str>>::new(); specs.len()];
@@ -2395,10 +2763,471 @@ fn populate_capture_specs<'tree>(
     )
 }
 
+#[derive(Clone, Copy)]
+struct GoConstantBinding<'tree> {
+    name: Node<'tree>,
+    initializer: Node<'tree>,
+    declared_type: Option<Node<'tree>>,
+    is_const: bool,
+}
+
+#[derive(Default)]
+struct GoConstantSpellingFacts {
+    names: HashMap<Box<str>, GoConstantSpellingUse>,
+}
+
+#[derive(Default)]
+struct GoConstantSpellingUse {
+    declarations: Vec<usize>,
+    writes: Vec<usize>,
+}
+
+impl GoConstantSpellingFacts {
+    fn allows_local(&self, name: &str, declaration: usize) -> bool {
+        self.names.get(name).is_some_and(|usage| {
+            usage.declarations.as_slice() == [declaration]
+                && usage.writes.iter().all(|write| *write == declaration)
+        })
+    }
+
+    fn allows_package(&self, name: &str) -> bool {
+        self.names
+            .get(name)
+            .is_none_or(|usage| usage.declarations.is_empty() && usage.writes.is_empty())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GoSpellingOccurrence {
+    Declaration,
+    Write,
+    DeclarationWrite,
+}
+
+fn record_go_spelling_subtree(
+    facts: &mut GoConstantSpellingFacts,
+    root: Node<'_>,
+    source: &str,
+    occurrence: GoSpellingOccurrence,
+    cancellation: &CancellationToken,
+) -> Result<(), GoInventoryPrepassStop> {
+    try_walk_named_tree_preorder(root, true, |node| {
+        check_go_constant_prepass_cancellation(cancellation)?;
+        if matches!(
+            node.kind(),
+            "identifier"
+                | "type_identifier"
+                | "field_identifier"
+                | "package_identifier"
+                | "label_name"
+        ) && let Some(name) = node_text(source, node).filter(|name| *name != "_")
+        {
+            let usage = facts.names.entry(name.into()).or_default();
+            match occurrence {
+                GoSpellingOccurrence::Declaration => usage.declarations.push(node.id()),
+                GoSpellingOccurrence::Write => usage.writes.push(node.id()),
+                GoSpellingOccurrence::DeclarationWrite => {
+                    usage.declarations.push(node.id());
+                    usage.writes.push(node.id());
+                }
+            }
+        }
+        Ok(WalkControl::Continue)
+    })
+}
+
+// Follow only the place operand, never index expressions or nested write
+// contexts. The main tree walk visits nested & and selectors separately.
+fn record_go_spelling_write(
+    facts: &mut GoConstantSpellingFacts,
+    mut node: Node<'_>,
+    source: &str,
+    occurrence: GoSpellingOccurrence,
+    cancellation: &CancellationToken,
+) -> Result<(), GoInventoryPrepassStop> {
+    loop {
+        check_go_constant_prepass_cancellation(cancellation)?;
+        match node.kind() {
+            "identifier" => {
+                if let Some(name) = node_text(source, node).filter(|name| *name != "_") {
+                    let usage = facts.names.entry(name.into()).or_default();
+                    if matches!(occurrence, GoSpellingOccurrence::DeclarationWrite) {
+                        usage.declarations.push(node.id());
+                    }
+                    usage.writes.push(node.id());
+                }
+                return Ok(());
+            }
+            "parenthesized_expression" => {
+                let Some(inner) = first_runtime_named_child(node) else {
+                    return Ok(());
+                };
+                node = inner;
+            }
+            "unary_expression" if unary_operator_kind(node) == Some("*") => {
+                let Some(operand) = node.child_by_field_name("operand") else {
+                    return Ok(());
+                };
+                node = operand;
+            }
+            "index_expression" | "slice_expression" => {
+                let Some(operand) = node.child_by_field_name("operand") else {
+                    return Ok(());
+                };
+                node = operand;
+            }
+            // A selector or another address operation is handled on its own
+            // visit, so each wrapper is traversed by only one write context.
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// Conservative constant-fold safety across an entire top-level callable,
+/// including nested closures. Spelling is intentional: an imprecise lexical
+/// scope cannot hide a competing declaration or write.
+fn collect_constant_spelling_facts(
+    specs: &[ProcedureSpec<'_>],
+    source: &str,
+    cancellation: &CancellationToken,
+) -> Result<Vec<Arc<GoConstantSpellingFacts>>, GoInventoryPrepassStop> {
+    let mut top_facts = HashMap::<ProcedureId, Arc<GoConstantSpellingFacts>>::default();
+    for spec in specs.iter().filter(|spec| spec.lexical_parent.is_none()) {
+        let mut facts = GoConstantSpellingFacts::default();
+        try_walk_named_tree_preorder(spec.callable, true, |node| {
+            check_go_constant_prepass_cancellation(cancellation)?;
+            match node.kind() {
+                "var_spec"
+                | "const_spec"
+                | "parameter_declaration"
+                | "variadic_parameter_declaration"
+                | "type_parameter_declaration"
+                | "type_spec"
+                | "type_alias" => {
+                    for name in children_by_field_name(node, "name")
+                        .into_iter()
+                        .filter(Node::is_named)
+                    {
+                        record_go_spelling_subtree(
+                            &mut facts,
+                            name,
+                            source,
+                            GoSpellingOccurrence::Declaration,
+                            cancellation,
+                        )?;
+                    }
+                }
+                "labeled_statement" => {
+                    if let Some(label) = node.child_by_field_name("label") {
+                        record_go_spelling_subtree(
+                            &mut facts,
+                            label,
+                            source,
+                            GoSpellingOccurrence::Declaration,
+                            cancellation,
+                        )?;
+                    }
+                }
+                "short_var_declaration" => {
+                    if let Some(left) = node.child_by_field_name("left") {
+                        for target in expression_sequence(left) {
+                            record_go_spelling_write(
+                                &mut facts,
+                                target,
+                                source,
+                                GoSpellingOccurrence::DeclarationWrite,
+                                cancellation,
+                            )?;
+                        }
+                    }
+                }
+                "range_clause" | "receive_statement" => {
+                    if let Some(left) = node.child_by_field_name("left") {
+                        let occurrence = if direct_child_kind(node, ":=") {
+                            GoSpellingOccurrence::DeclarationWrite
+                        } else {
+                            GoSpellingOccurrence::Write
+                        };
+                        for target in expression_sequence(left) {
+                            record_go_spelling_write(
+                                &mut facts,
+                                target,
+                                source,
+                                occurrence,
+                                cancellation,
+                            )?;
+                        }
+                    }
+                }
+                "type_switch_statement" => {
+                    if let Some(alias) = node.child_by_field_name("alias") {
+                        for target in expression_sequence(alias) {
+                            record_go_spelling_write(
+                                &mut facts,
+                                target,
+                                source,
+                                GoSpellingOccurrence::DeclarationWrite,
+                                cancellation,
+                            )?;
+                        }
+                    }
+                }
+                "assignment_statement" | "inc_statement" | "dec_statement" => {
+                    for target in go_mutation_targets(node) {
+                        record_go_spelling_write(
+                            &mut facts,
+                            target,
+                            source,
+                            GoSpellingOccurrence::Write,
+                            cancellation,
+                        )?;
+                    }
+                }
+                "unary_expression" if unary_operator_kind(node) == Some("&") => {
+                    if let Some(operand) = node.child_by_field_name("operand") {
+                        record_go_spelling_write(
+                            &mut facts,
+                            operand,
+                            source,
+                            GoSpellingOccurrence::Write,
+                            cancellation,
+                        )?;
+                    }
+                }
+                // Even a read-only-looking selector can implicitly address a
+                // sibling-defined type for a mutating pointer-receiver method.
+                "selector_expression" => {
+                    if let Some(operand) = node.child_by_field_name("operand") {
+                        record_go_spelling_write(
+                            &mut facts,
+                            operand,
+                            source,
+                            GoSpellingOccurrence::Write,
+                            cancellation,
+                        )?;
+                    }
+                }
+                "method_declaration" => {
+                    if let Some(receiver) = node.child_by_field_name("receiver") {
+                        for parameter in named_children(receiver) {
+                            if let Some(generic) = parameter
+                                .child_by_field_name("type")
+                                .and_then(brokk_bifrost_go::declarations::go_generic_receiver_type)
+                                && let Some(arguments) =
+                                    generic.child_by_field_name("type_arguments")
+                            {
+                                for name in brokk_bifrost_go::declarations::go_type_argument_nodes(
+                                    arguments,
+                                ) {
+                                    record_go_spelling_subtree(
+                                        &mut facts,
+                                        name,
+                                        source,
+                                        GoSpellingOccurrence::Declaration,
+                                        cancellation,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        top_facts.insert(spec.id, Arc::new(facts));
+    }
+    let mut result = Vec::with_capacity(specs.len());
+    for spec in specs {
+        // Procedures are inventoried in preorder, so a parent is already present.
+        let facts = match spec.lexical_parent {
+            Some(parent) => &result[parent.index()],
+            None => top_facts
+                .get(&spec.id)
+                .expect("top-level callable has spelling facts"),
+        };
+        result.push(Arc::clone(facts));
+    }
+    Ok(result)
+}
+
 struct GoCallExposures {
     call_exposure_origins: Vec<Vec<GoCallExposureOrigin>>,
     capture_mutable_bindings: HashSet<GoResolvedBinding>,
     receiver_places: Vec<Vec<GoSharedBindingSpec>>,
+}
+
+// The spelling prepass has already proved stability. Resolve only expressions
+// that the constant evaluator can reach from a condition or its loop init.
+#[allow(clippy::too_many_arguments)]
+fn collect_go_condition_references<'tree>(
+    specs: &[ProcedureSpec<'tree>],
+    lexical_bindings: &[GoCallableLexicalBindings],
+    spelling_facts: &[Arc<GoConstantSpellingFacts>],
+    declarations: &HashMap<usize, GoConstantBinding<'tree>>,
+    roots: &[(usize, Node<'tree>)],
+    source: &str,
+    cancellation: &CancellationToken,
+) -> Result<(HashMap<usize, GoConstantBinding<'tree>>, HashSet<usize>), GoInventoryPrepassStop> {
+    let mut references = HashMap::default();
+    let mut package_references = HashSet::default();
+    // This caches only the enclosing-callable result. The current callable's
+    // local lookup remains position-sensitive for block shadowing.
+    let mut outer_cache = HashMap::<(usize, &str), Option<GoResolvedBinding>>::default();
+    // None represents an in-progress or declined initializer; completed
+    // entries carry their reference cost for the per-root limit.
+    let mut initializer_cache = HashMap::<(usize, usize), Option<usize>>::default();
+    for &(root_owner, root) in roots {
+        let mut work = vec![(Some(root_owner), root, None)];
+        let mut visited = HashSet::default();
+        let mut introduced = Vec::new();
+        let mut active_candidates = Vec::new();
+        let mut reference_count = 0usize;
+        let mut remaining_steps = 4096usize;
+        let mut declined = false;
+        while let Some((owner, node, completion)) = work.pop() {
+            check_go_constant_prepass_cancellation(cancellation)?;
+            let Some(next) = remaining_steps.checked_sub(1) else {
+                declined = true;
+                break;
+            };
+            remaining_steps = next;
+            if let Some((declaration, start)) = completion {
+                let key = (root_owner, declaration);
+                assert_eq!(active_candidates.pop(), Some(key));
+                initializer_cache.insert(key, Some(reference_count - start));
+                continue;
+            }
+            if !visited.insert(node.id()) {
+                continue;
+            }
+            match node.kind() {
+                "identifier" => {
+                    reference_count += 1;
+                    if reference_count > 32 {
+                        declined = true;
+                        break;
+                    }
+                    let Some(name) = node_text(source, node) else {
+                        continue;
+                    };
+                    let binding = if let Some(owner) = owner {
+                        let mut current = owner;
+                        let mut pending = Vec::new();
+                        let resolved = loop {
+                            check_go_constant_prepass_cancellation(cancellation)?;
+                            let Some(next) = remaining_steps.checked_sub(1) else {
+                                declined = true;
+                                break None;
+                            };
+                            remaining_steps = next;
+                            if let Some(binding) =
+                                lexical_bindings[current].binding_at(name, node.start_byte())
+                            {
+                                break Some(binding);
+                            }
+                            if let Some(cached) = outer_cache.get(&(current, name)) {
+                                break *cached;
+                            }
+                            pending.push(current);
+                            let Some(parent) = specs[current].lexical_parent else {
+                                break None;
+                            };
+                            current = parent.index();
+                        };
+                        if declined {
+                            break;
+                        }
+                        for procedure in pending {
+                            outer_cache.insert((procedure, name), resolved);
+                        }
+                        resolved
+                    } else {
+                        None
+                    };
+                    let candidate = if let Some(GoResolvedBinding::Local(identity)) = binding
+                        && let Some(candidate) = declarations.get(&identity.declaration)
+                        && let Some(candidate_name) = node_text(source, candidate.name)
+                        && spelling_facts[identity.procedure.index()]
+                            .allows_local(candidate_name, identity.declaration)
+                    {
+                        if references.insert(node.id(), *candidate).is_none() {
+                            introduced.push((node.id(), false, active_candidates.last().copied()));
+                        }
+                        Some((Some(identity.procedure.index()), *candidate))
+                    } else if binding.is_none()
+                        && let Some(Some(candidate)) = specs[root_owner].package_constants.get(name)
+                    {
+                        if package_references.insert(node.id()) {
+                            introduced.push((node.id(), true, active_candidates.last().copied()));
+                        }
+                        Some((None, *candidate))
+                    } else {
+                        None
+                    };
+                    if let Some((candidate_owner, candidate)) = candidate {
+                        let key = (root_owner, candidate.name.id());
+                        match initializer_cache.get(&key) {
+                            Some(Some(cost)) => {
+                                reference_count += *cost;
+                                if reference_count > 32 {
+                                    declined = true;
+                                    break;
+                                }
+                            }
+                            Some(None) => {
+                                declined = true;
+                                break;
+                            }
+                            None => {
+                                initializer_cache.insert(key, None);
+                                active_candidates.push(key);
+                                work.push((
+                                    candidate_owner,
+                                    candidate.initializer,
+                                    Some((candidate.name.id(), reference_count)),
+                                ));
+                                work.push((candidate_owner, candidate.initializer, None));
+                            }
+                        }
+                    }
+                }
+                "parenthesized_expression" => {
+                    if let Some(inner) = first_runtime_named_child(node) {
+                        work.push((owner, inner, None));
+                    }
+                }
+                "unary_expression" => {
+                    if let Some(operand) = node.child_by_field_name("operand") {
+                        work.push((owner, operand, None));
+                    }
+                }
+                "binary_expression" => {
+                    if let Some(left) = node.child_by_field_name("left") {
+                        work.push((owner, left, None));
+                    }
+                    if let Some(right) = node.child_by_field_name("right") {
+                        work.push((owner, right, None));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if declined {
+            for (reference, package, owner) in introduced {
+                if owner.is_some_and(|key| initializer_cache.get(&key).is_some_and(Option::is_some))
+                {
+                    continue;
+                }
+                if package {
+                    package_references.remove(&reference);
+                } else {
+                    references.remove(&reference);
+                }
+            }
+        }
+    }
+    Ok((references, package_references))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5016,7 +5845,7 @@ fn collect_bound_method_values<'tree>(
     let mut exposed: HashSet<GoBindingIdentity> = HashSet::default();
 
     for (procedure_index, spec) in specs.iter().enumerate() {
-        try_walk_named_tree_preorder(spec.body, true, |node| {
+        try_walk_named_tree_preorder_with_parent(spec.body, true, |node, parent| {
             charge_go_inventory_prepass(inventory, cancellation)?;
             if node != spec.body && is_go_callable_kind(node.kind()) {
                 return Ok(WalkControl::SkipChildren);
@@ -5049,15 +5878,17 @@ fn collect_bound_method_values<'tree>(
                 return Ok(WalkControl::Continue);
             }
             let mut top_callee = node;
-            while let Some(parent) = top_callee.parent() {
+            let mut callee_parent = parent.get();
+            while let Some(parent) = callee_parent {
                 if parent.kind() == "parenthesized_expression" {
                     top_callee = parent;
+                    callee_parent = parent.parent();
                 } else {
                     break;
                 }
             }
             let represented = if procedure_index == identity.procedure.index()
-                && let Some(call) = top_callee.parent()
+                && let Some(call) = callee_parent
                 && call.kind() == "call_expression"
                 && field_matches(call, "function", top_callee)
                 && !call
@@ -5188,6 +6019,35 @@ fn enclosing_binding_name(source: &str, node: Node<'_>) -> Option<Box<str>> {
     }
 }
 
+// A first-test proof must not eagerly lower a short-circuited operand.
+fn go_first_test_is_single_comparison(condition: Node<'_>) -> bool {
+    let condition = transparent_parenthesized_expression(condition);
+    if condition.kind() != "binary_expression"
+        || !condition
+            .child_by_field_name("operator")
+            .is_some_and(|operator| {
+                matches!(operator.kind(), "==" | "!=" | "<" | "<=" | ">" | ">=")
+            })
+    {
+        return false;
+    }
+    let mut work = vec![condition];
+    let mut remaining = 4096usize;
+    while let Some(node) = work.pop() {
+        let Some(next) = remaining.checked_sub(1) else {
+            return false;
+        };
+        remaining = next;
+        if (node.kind() == "unary_expression" && unary_operator_kind(node) == Some("!"))
+            || matches!(go_boolean_operator_kind(node), Some("&&" | "||"))
+        {
+            return false;
+        }
+        work.extend(named_children(node));
+    }
+    true
+}
+
 fn single_binding_node(node: Node<'_>) -> Option<Node<'_>> {
     if is_go_binding_reference_kind(node.kind()) || node.kind() == "field_identifier" {
         return Some(node);
@@ -5244,7 +6104,7 @@ fn callable_shape<'tree>(
             is_static: false,
             is_synthetic: false,
             invocation: ProcedureInvocationKind::Immediate,
-            ..ProcedureProperties::default()
+            ..ProcedureProperties::new(brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::MayReplaceAllocation)
         },
     ))
 }
@@ -5383,6 +6243,11 @@ struct GoCallResolutionGapContext<'a> {
 
 struct LoweringContext<'tree, 'facts, 'targets, 'imports, 'procedure> {
     procedure_id: ProcedureId,
+    constant_references: &'procedure HashMap<usize, GoConstantBinding<'tree>>,
+    package_constants: &'procedure HashMap<Box<str>, Option<GoConstantBinding<'tree>>>,
+    package_constant_specs: &'procedure HashMap<Box<str>, Option<Node<'tree>>>,
+    constant_spelling_facts: &'procedure GoConstantSpellingFacts,
+    package_constant_references: &'procedure HashSet<usize>,
     prepared: &'tree PreparedSyntaxTree,
     direct_struct_fields: &'facts DirectStructFields,
     named_type_definitions: &'facts GoNamedTypeDefinitions<'tree>,
@@ -5392,6 +6257,8 @@ struct LoweringContext<'tree, 'facts, 'targets, 'imports, 'procedure> {
     reference_boxing_initializers: &'procedure HashSet<usize>,
     session: ProcedureLoweringSession<'targets>,
     expression_values: HashMap<usize, ValueId>,
+    /// Literal nodes whose enclosing object already emits their leaf stores.
+    inlined_struct_literals: HashSet<usize>,
     selector_points: HashMap<usize, ProgramPointId>,
     published_selector_references: HashSet<usize>,
     multi_result_values: HashMap<usize, Box<[ValueId]>>,
@@ -5399,6 +6266,8 @@ struct LoweringContext<'tree, 'facts, 'targets, 'imports, 'procedure> {
     captured_values: HashMap<Box<str>, ValueId>,
     captured_bindings: HashMap<GoResolvedBinding, ValueId>,
     shared_binding_locations: HashMap<ValueId, (MemoryLocationId, MemoryAccessKind)>,
+    cell_store_qualified: HashMap<MemoryLocationId, bool>,
+    fresh_cell_values: HashSet<ValueId>,
     locals: HashMap<Box<str>, Vec<LocalBinding>>,
     call_exposed_bindings: HashSet<ValueId>,
     value_types: HashMap<ValueId, GoTypeIdentity>,
@@ -5407,6 +6276,7 @@ struct LoweringContext<'tree, 'facts, 'targets, 'imports, 'procedure> {
     /// and assignments between identical types. The static type class and
     /// origin flow along these pairs only.
     static_type_copies: Vec<(ValueId, ValueId)>,
+    literal_value_classes: HashSet<ValueId>,
     /// Values whose static type is unproven: an assertion, load, receive or
     /// computed expression. Invalidation also flows along
     /// `static_type_copies`, so a variable declared from such a value has no
@@ -5487,7 +6357,8 @@ struct LoweringContext<'tree, 'facts, 'targets, 'imports, 'procedure> {
     return_entries: HashMap<ScopeFrameId, ProgramPointId>,
     deferred_captures: HashMap<usize, DeferredCapture>,
     cleanups: Vec<CleanupRegion<'tree>>,
-    named_results: Vec<ValueId>,
+    named_results: Vec<Option<ValueId>>,
+    has_defer: bool,
     /// The declared result type of each result slot, in order.
     declared_result_types: Option<Vec<Node<'tree>>>,
     return_shape_supported: bool,
@@ -5510,6 +6381,372 @@ struct LoweringContext<'tree, 'facts, 'targets, 'imports, 'procedure> {
     represented_method_value_selectors: HashSet<usize>,
     package_shadowing: PredeclaredShadowing,
     predeclared_shadowed: PredeclaredShadowing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GoIntegerDomain {
+    Untyped,
+    Portable,
+    Int,
+    ConstantInt,
+    Uint,
+    ConstantUint,
+    Uintptr,
+    Signed(u32),
+    Unsigned(u32),
+}
+
+struct GoConstantEvaluator<'a, 'tree, 'facts, 'targets, 'imports, 'procedure> {
+    context: &'a LoweringContext<'tree, 'facts, 'targets, 'imports, 'procedure>,
+    initial_binding: Option<(&'tree str, i128, GoIntegerDomain, Node<'tree>)>,
+    portable: bool,
+    explicit_integer: bool,
+    explicit_type: Option<&'tree str>,
+    incompatible_operand: bool,
+    untyped_const_initializers: Vec<Node<'tree>>,
+    root: Option<usize>,
+    condition_reads_other_variable: bool,
+    first_test_counter_reads: usize,
+}
+
+impl<'tree> brokk_bifrost_semantic::analyzer::semantic::constant_eval::ConstantLanguage
+    for GoConstantEvaluator<'_, 'tree, '_, '_, '_, '_>
+{
+    type Node = Node<'tree>;
+    type Domain = GoIntegerDomain;
+
+    fn expression(
+        &mut self,
+        node: Self::Node,
+    ) -> Option<
+        brokk_bifrost_semantic::analyzer::semantic::constant_eval::Expression<
+            Self::Node,
+            Self::Domain,
+        >,
+    > {
+        use brokk_bifrost_semantic::analyzer::semantic::constant_eval::{
+            Binary as B, Expression as E, Unary as U, Value as V,
+        };
+        let source = self.context.prepared.source();
+        Some(match node.kind() {
+            "int_literal" => E::Value(V::Integer(
+                i128::try_from(go_integer_literal_value(source, node)?).ok()?,
+                if self.portable {
+                    GoIntegerDomain::Portable
+                } else {
+                    GoIntegerDomain::Untyped
+                },
+            )),
+            // The shared Go assumption set cannot record predeclared true or
+            // false. Decline new proofs that depend on them; the existing
+            // literal-only condition path keeps its established behavior.
+            "true" | "false" | "iota" | "nil" => return None,
+            "identifier" => {
+                if matches!(
+                    node_text(source, node),
+                    Some("true" | "false" | "iota" | "nil")
+                ) {
+                    return None;
+                }
+                // Go scopes the single short-declared loop variable over the
+                // condition. Its first-test value is independent of later writes.
+                if let Some((name, value, domain, condition)) = self.initial_binding
+                    && condition.start_byte() <= node.start_byte()
+                    && node.end_byte() <= condition.end_byte()
+                    && node_text(source, node) == Some(name)
+                {
+                    self.incompatible_operand = true;
+                    self.first_test_counter_reads += 1;
+                    return Some(E::VariableValue(V::Integer(value, domain)));
+                }
+                let package_binding = || {
+                    if !self
+                        .context
+                        .package_constant_references
+                        .contains(&node.id())
+                    {
+                        return None;
+                    }
+                    let name = node_text(source, node)?;
+                    if !self.context.constant_spelling_facts.allows_package(name) {
+                        return None;
+                    }
+                    self.context.package_constants.get(name)?.as_ref().copied()
+                };
+                let binding = self
+                    .context
+                    .constant_references
+                    .get(&node.id())
+                    .copied()
+                    .or_else(package_binding)?;
+                if !binding.is_const
+                    && self.initial_binding.is_some_and(|(_, _, _, condition)| {
+                        condition.start_byte() <= node.start_byte()
+                            && node.end_byte() <= condition.end_byte()
+                    })
+                {
+                    self.condition_reads_other_variable = true;
+                }
+                if let Some(ty) = binding.declared_type {
+                    let name = node_text(source, ty)?;
+                    if ty.kind() != "type_identifier"
+                        || visible_go_named_type(
+                            self.context.named_type_definitions,
+                            name,
+                            ty.start_byte(),
+                        )
+                        .is_some()
+                        || go_type_parameter_constraint(
+                            ty,
+                            name,
+                            source,
+                            self.context.named_type_definitions,
+                        )
+                        .is_some()
+                        || self.context.package_values.contains(name)
+                        || self.context.import_bindings.contains_key(name)
+                    {
+                        return None;
+                    }
+                    // A Boolean condition binding wraps its initializer; the
+                    // binding itself is not a numeric comparison operand.
+                    // Go requires the value used as an if condition to be
+                    // Boolean, even if this spelling is shadowed.
+                    if name == "bool" && self.root == Some(node.id()) {
+                        return Some(E::BooleanBinding(binding.initializer, binding.is_const));
+                    }
+                    if self.explicit_type.is_some_and(|prior| prior != name) {
+                        self.incompatible_operand = true;
+                    }
+                    self.explicit_type = Some(name);
+                    let domain = match name {
+                        "bool" => {
+                            return Some(E::BooleanBinding(binding.initializer, binding.is_const));
+                        }
+                        "int8" => GoIntegerDomain::Signed(8),
+                        "int16" => GoIntegerDomain::Signed(16),
+                        "int" => GoIntegerDomain::Int,
+                        "int32" | "rune" => GoIntegerDomain::Signed(32),
+                        "int64" => GoIntegerDomain::Signed(64),
+                        "uint8" | "byte" => GoIntegerDomain::Unsigned(8),
+                        "uint16" => GoIntegerDomain::Unsigned(16),
+                        "uint" => GoIntegerDomain::Uint,
+                        "uintptr" => GoIntegerDomain::Uintptr,
+                        "uint32" => GoIntegerDomain::Unsigned(32),
+                        "uint64" => GoIntegerDomain::Unsigned(64),
+                        _ => return None,
+                    };
+                    self.explicit_integer = true;
+                    let domain = if self.portable {
+                        GoIntegerDomain::Portable
+                    } else {
+                        domain
+                    };
+                    E::IntegerBinding(binding.initializer, domain, binding.is_const)
+                } else if binding.is_const {
+                    self.untyped_const_initializers.push(binding.initializer);
+                    E::ConstantBinding(binding.initializer)
+                } else {
+                    // A root Boolean local can wrap a comparison whose numeric
+                    // operands are validated separately; it is not one of them.
+                    let boolean_wrapper = self.root == Some(node.id())
+                        && binding.initializer.kind() == "binary_expression"
+                        && binding
+                            .initializer
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| {
+                                matches!(
+                                    op.kind(),
+                                    "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||"
+                                )
+                            });
+                    if !boolean_wrapper {
+                        self.incompatible_operand = true;
+                    }
+                    E::DefaultBinding(
+                        binding.initializer,
+                        if self.portable {
+                            GoIntegerDomain::Portable
+                        } else {
+                            GoIntegerDomain::Int
+                        },
+                    )
+                }
+            }
+            "parenthesized_expression" => E::Inner(first_runtime_named_child(node)?),
+            "unary_expression" => {
+                if self.portable && matches!(unary_operator_kind(node), Some("+" | "-" | "^")) {
+                    return None;
+                }
+                let op = match unary_operator_kind(node)? {
+                    "+" => U::Plus,
+                    "-" => U::Minus,
+                    "!" => U::Not,
+                    "^" => U::Complement,
+                    _ => return None,
+                };
+                E::Unary(op, node.child_by_field_name("operand")?)
+            }
+            "binary_expression" => {
+                if self.portable
+                    && matches!(node.child_by_field_name("operator")?.kind(), "/" | "%")
+                {
+                    return None;
+                }
+                let op = match node.child_by_field_name("operator")?.kind() {
+                    "+" => B::Add,
+                    "-" => B::Subtract,
+                    "*" => B::Multiply,
+                    "/" => B::Divide,
+                    "%" => B::Remainder,
+                    "&" => B::BitAnd,
+                    "|" => B::BitOr,
+                    "^" => B::BitXor,
+                    "&^" => B::BitClear,
+                    "<<" => B::ShiftLeft,
+                    ">>" => B::ShiftRight,
+                    "==" => B::Equal,
+                    "!=" => B::NotEqual,
+                    "<" => B::Less,
+                    "<=" => B::LessEqual,
+                    ">" => B::Greater,
+                    ">=" => B::GreaterEqual,
+                    "&&" => B::And,
+                    "||" => B::Or,
+                    _ => return None,
+                };
+                E::Binary(
+                    op,
+                    node.child_by_field_name("left")?,
+                    node.child_by_field_name("right")?,
+                )
+            }
+            _ => return None,
+        })
+    }
+
+    fn binding_domain(&self, source: Self::Domain, target: Self::Domain) -> Option<Self::Domain> {
+        (source == GoIntegerDomain::Untyped || source == target).then_some(target)
+    }
+    fn default_domain(&self, source: Self::Domain, default: Self::Domain) -> Self::Domain {
+        if source == GoIntegerDomain::Untyped {
+            default
+        } else {
+            source
+        }
+    }
+    fn binary_domain(&self, left: Self::Domain, right: Self::Domain) -> Option<Self::Domain> {
+        match (left, right) {
+            (GoIntegerDomain::Untyped, domain) | (domain, GoIntegerDomain::Untyped) => Some(domain),
+            (left, right) if left == right => Some(left),
+            _ => None,
+        }
+    }
+    fn fits(&self, domain: Self::Domain, value: i128) -> bool {
+        match domain {
+            GoIntegerDomain::Untyped => true,
+            GoIntegerDomain::Portable => (0..=127).contains(&value),
+            GoIntegerDomain::Int => i32::try_from(value).is_ok(),
+            GoIntegerDomain::ConstantInt => i64::try_from(value).is_ok(),
+            GoIntegerDomain::ConstantUint => u64::try_from(value).is_ok(),
+            GoIntegerDomain::Uint | GoIntegerDomain::Uintptr => u32::try_from(value).is_ok(),
+            GoIntegerDomain::Signed(bits) => {
+                value >= -(1i128 << (bits - 1)) && value < (1i128 << (bits - 1))
+            }
+            GoIntegerDomain::Unsigned(bits) => value >= 0 && value < (1i128 << bits),
+        }
+    }
+    fn divide(&self, _: Self::Domain, left: i128, right: i128) -> Option<i128> {
+        left.checked_div(right)
+    }
+    fn remainder(&self, _: Self::Domain, left: i128, right: i128) -> Option<i128> {
+        left.checked_rem(right)
+    }
+    fn shift(
+        &self,
+        op: brokk_bifrost_semantic::analyzer::semantic::constant_eval::Binary,
+        left_domain: Self::Domain,
+        left: i128,
+        _: Self::Domain,
+        right: i128,
+        right_is_constant: bool,
+    ) -> Option<i128> {
+        use brokk_bifrost_semantic::analyzer::semantic::constant_eval::Binary;
+        // Go contextually types an untyped left operand of a runtime shift.
+        // Without that context its intermediate width cannot be proved.
+        if left_domain == GoIntegerDomain::Untyped && !right_is_constant {
+            return None;
+        }
+        let count = u32::try_from(right).ok()?;
+        match op {
+            Binary::ShiftLeft => left.checked_mul(1i128.checked_shl(count)?.checked_abs()?),
+            Binary::ShiftRight => left.checked_shr(count),
+            _ => None,
+        }
+    }
+    fn complement(&self, domain: Self::Domain, value: i128) -> Option<i128> {
+        Some(match domain {
+            GoIntegerDomain::Unsigned(bits) => !value & ((1i128 << bits) - 1),
+            // The high bits differ between 32-bit and 64-bit targets.
+            GoIntegerDomain::Uint | GoIntegerDomain::Uintptr => return None,
+            _ => !value,
+        })
+    }
+}
+
+fn evaluate_go_constant<'tree>(
+    evaluator: &mut GoConstantEvaluator<'_, 'tree, '_, '_, '_, '_>,
+    node: Node<'tree>,
+) -> Option<brokk_bifrost_semantic::analyzer::semantic::constant_eval::Value<GoIntegerDomain>> {
+    use brokk_bifrost_semantic::analyzer::semantic::constant_eval::evaluate;
+    evaluator.root = Some(node.id());
+    let result = evaluate(evaluator, node)?;
+    // A sibling file may redefine a spelled predeclared numeric type. Recheck
+    // the whole expression, including binding initializers, using only values
+    // and operators whose results are independent of the underlying type.
+    let result = if evaluator.explicit_integer && !evaluator.portable {
+        evaluator.portable = true;
+        evaluate(evaluator, node)?
+    } else {
+        result
+    };
+    go_constant_operands_compatible(evaluator).then_some(result)
+}
+
+fn go_constant_operands_compatible<'tree>(
+    evaluator: &GoConstantEvaluator<'_, 'tree, '_, '_, '_, '_>,
+) -> bool {
+    use brokk_bifrost_semantic::analyzer::semantic::constant_eval::{Value, evaluate};
+    if evaluator.explicit_type.is_none() {
+        return true;
+    }
+    if evaluator.incompatible_operand || evaluator.untyped_const_initializers.len() > 32 {
+        return false;
+    }
+    // Untyped consts must themselves be integer expressions with no typed
+    // dependencies. Bound the extra validation work for deeply shared chains.
+    evaluator
+        .untyped_const_initializers
+        .iter()
+        .all(|initializer| {
+            let mut check = GoConstantEvaluator {
+                context: evaluator.context,
+                initial_binding: None,
+                portable: false,
+                explicit_integer: false,
+                explicit_type: None,
+                incompatible_operand: false,
+                untyped_const_initializers: Vec::new(),
+                root: Some(initializer.id()),
+                condition_reads_other_variable: false,
+                first_test_counter_reads: 0,
+            };
+            matches!(
+                evaluate(&mut check, *initializer),
+                Some(Value::Integer(_, GoIntegerDomain::Untyped))
+            ) && check.explicit_type.is_none()
+                && !check.incompatible_operand
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -5590,6 +6827,50 @@ const GO_AGGREGATE_COPY_FLOW: ValueFlowKind = ValueFlowKind::Transfer(ValueTrans
     kind: TransferKind::AggregateCopy,
     operation: TransferOperation::None,
 });
+
+/// A multi-value call can be an argument only alone, bare or parenthesized.
+/// Parenthesis aliases preserve it; aggregate call-boundary copies and deferred
+/// captures are lowering artifacts of the same form. These IR patterns also
+/// match some identity assertions and aggregate conversions, which therefore
+/// fail closed until #18647 can distinguish their syntax.
+pub(super) fn is_result_list_preserving_flow(
+    effect: &SemanticEffect,
+    events: &[SemanticEvent],
+    target_kind: &SemanticValueKind,
+) -> bool {
+    let SemanticEffect::ValueFlow {
+        kind,
+        source,
+        target,
+    } = effect
+    else {
+        return false;
+    };
+    if matches!(target_kind, SemanticValueKind::LanguageDefined(name) if &**name == "go.defer_capture")
+    {
+        return matches!(
+            kind,
+            ValueFlowKind::Local
+                | ValueFlowKind::ByValueCapture
+                | ValueFlowKind::LanguageDefined
+                | ValueFlowKind::BackingStore {
+                    offset: BackingStoreOffset::Zero
+                }
+        );
+    }
+    let assigned = events.iter().any(|event| {
+        matches!(event.effect,
+        SemanticEffect::Assignment { target: t, value } if t == *target && value == *source)
+    });
+    assigned
+        && (matches!(
+            kind,
+            ValueFlowKind::Local
+                | ValueFlowKind::BackingStore {
+                    offset: BackingStoreOffset::Zero
+                }
+        ) || *kind == GO_AGGREGATE_COPY_FLOW)
+}
 
 /// One structured Go conversion expression.
 ///
@@ -5755,6 +7036,7 @@ fn lower_procedure<'tree>(
         spec.kind,
         SourceMappingId::new(0),
         EvidenceId::new(0),
+        spec.properties,
     );
     parts.lexical_parent = spec.lexical_parent;
     parts.properties = spec.properties;
@@ -5766,7 +7048,38 @@ fn lower_procedure<'tree>(
         exceptional_exit,
         function_scope,
     } = ProcedureLoweringSession::start(parts, budget, cancellation)?;
+    // Only named results can be changed during deferred execution. Avoid an
+    // extra body traversal for all other procedures.
+    let has_named_results = spec
+        .callable
+        .child_by_field_name("result")
+        .is_some_and(|results| {
+            results.kind() == "parameter_list"
+                && named_children(results)
+                    .into_iter()
+                    .any(|declaration| !children_by_field_name(declaration, "name").is_empty())
+        });
+    let mut has_defer = false;
+    if has_named_results {
+        try_walk_named_tree_preorder(spec.body, true, |node| {
+            if cancellation.is_cancelled() {
+                return Err(GoLoweringError::Cancelled(Box::new(
+                    builder.prospective_work(),
+                )));
+            }
+            if node != spec.body && is_go_callable_kind(node.kind()) {
+                return Ok(WalkControl::SkipChildren);
+            }
+            has_defer |= node.kind() == "defer_statement";
+            Ok(WalkControl::Continue)
+        })?;
+    }
     let mut context = LoweringContext {
+        constant_references: &spec.constant_references,
+        package_constants: &spec.package_constants,
+        package_constant_specs: &spec.package_constant_specs,
+        constant_spelling_facts: &spec.constant_spelling_facts,
+        package_constant_references: &spec.package_constant_references,
         identity_preserving_assertions: &spec.identity_preserving_assertions,
         reference_identity_preserving_assertions: &spec.reference_identity_preserving_assertions,
         interface_dispatches: &spec.interface_dispatches,
@@ -5777,6 +7090,7 @@ fn lower_procedure<'tree>(
         named_type_definitions,
         session,
         expression_values: HashMap::default(),
+        inlined_struct_literals: HashSet::default(),
         selector_points: HashMap::default(),
         published_selector_references: HashSet::default(),
         multi_result_values: HashMap::default(),
@@ -5784,10 +7098,13 @@ fn lower_procedure<'tree>(
         captured_values: HashMap::default(),
         captured_bindings: HashMap::default(),
         shared_binding_locations: HashMap::default(),
+        cell_store_qualified: HashMap::default(),
+        fresh_cell_values: HashSet::default(),
         locals: HashMap::default(),
         call_exposed_bindings: HashSet::default(),
         value_types: HashMap::default(),
         static_type_copies: Vec::new(),
+        literal_value_classes: HashSet::default(),
         static_type_invalidated: HashSet::default(),
         value_type_nodes: HashMap::default(),
         value_storage_kinds: HashMap::default(),
@@ -5816,6 +7133,7 @@ fn lower_procedure<'tree>(
         deferred_captures: HashMap::default(),
         cleanups: Vec::new(),
         named_results: Vec::new(),
+        has_defer,
         declared_result_types: go_callable_result_types(spec.callable),
         return_shape_supported: spec
             .callable
@@ -5911,15 +7229,32 @@ fn lower_procedure<'tree>(
         .session
         .add_target_edge(&mut builder, entry, EdgeTarget::normal(body_entry))?;
 
-    let (mut parts, mut work) = drive_and_finish_procedure(
-        builder,
+    brokk_bifrost_semantic::analyzer::semantic::lowering::drive_procedure_work(
+        &mut builder,
         pending.drain(..).rev(),
-        entry,
-        normal_exit,
-        exceptional_exit,
         cancellation,
         |builder, work, stack| context.step(builder, work, stack),
     )?;
+    for (&binding, &(location, kind)) in &context.shared_binding_locations {
+        if kind == MemoryAccessKind::LexicalCell
+            && context.shared_binding_cell_copy(binding) == MemoryValueCopy::Unknown
+            && context.cell_stores_are_followable(location)
+        {
+            context.session.set_memory_location_value_copy(
+                &mut builder,
+                location,
+                MemoryValueCopy::Reference,
+            );
+        }
+    }
+    let (mut parts, mut work) =
+        brokk_bifrost_semantic::analyzer::semantic::lowering::finish_procedure(
+            builder,
+            entry,
+            normal_exit,
+            exceptional_exit,
+            cancellation,
+        )?;
     parts.declared_result_classes = go_callable_result_types(spec.callable).map(|types| {
         types
             .into_iter()
@@ -5941,6 +7276,8 @@ fn lower_procedure<'tree>(
                 context.named_type_definitions,
                 node.start_byte(),
             );
+        } else if context.literal_value_classes.contains(&value.id) {
+            value.static_type_class = StaticTypeClass::Value;
         }
         // Address creation proves a pointer representation even when the
         // operand has no written type (for example `&local` after `local := 0`).
@@ -6357,6 +7694,22 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         Ok(())
     }
 
+    fn shared_binding_cell_copy(&self, value: ValueId) -> MemoryValueCopy {
+        if self
+            .value_types
+            .get(&value)
+            .is_some_and(|identity| identity.pointer_depth > 0)
+        {
+            MemoryValueCopy::Reference
+        } else {
+            MemoryValueCopy::Unknown
+        }
+    }
+
+    fn cell_stores_are_followable(&self, location: MemoryLocationId) -> bool {
+        self.cell_store_qualified.get(&location) == Some(&true)
+    }
+
     fn emit_shared_binding_cells(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -6382,10 +7735,11 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 // the pointer variable unless another capture/address needs it.
                 continue;
             }
-            let location = self.session.add_memory_location(
+            let location = self.session.add_memory_location_with_value_copy(
                 builder,
                 entry,
                 MemoryLocationKind::LexicalCell { binding: value },
+                self.shared_binding_cell_copy(value),
             )?;
             let previous = self
                 .shared_binding_locations
@@ -6399,15 +7753,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 .any(|parameter| *parameter == value)
                 || self.receiver == Some(value)
             {
-                self.append_effect(
-                    builder,
-                    entry,
-                    SemanticEffect::MemoryStore {
-                        kind: MemoryAccessKind::LexicalCell,
-                        location,
-                        value,
-                    },
-                )?;
+                self.append_cell_store(builder, entry, location, value, true)?;
             }
         }
         Ok(())
@@ -6778,6 +8124,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     continue;
                 };
                 if name == "_" {
+                    self.named_results.push(None);
                     continue;
                 }
                 let metadata = self.session.add_value_mapping(builder, name_node)?;
@@ -6807,7 +8154,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 if let Some(payload_type) = channel_payload_type.clone() {
                     self.channel_payload_types.insert(value, payload_type);
                 }
-                self.named_results.push(value);
+                self.named_results.push(Some(value));
                 self.locals
                     .entry(name.into())
                     .or_default()
@@ -7277,7 +8624,127 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         self.binding_value(name, root.start_byte())
     }
 
+    // A direct-call selector is known to use a type operand only when this
+    // file declares the visible type without an inner value shadow.
+    fn proven_type_call_operand(&self, selector: Node<'tree>) -> bool {
+        let selector = transparent_parenthesized_expression(selector);
+        if selector.kind() != "selector_expression" || !is_direct_call_function(selector) {
+            return false;
+        }
+        let Some(operand) = selector.child_by_field_name("operand") else {
+            return false;
+        };
+        let mut operand = transparent_parenthesized_expression(operand);
+        if operand.kind() == "unary_expression" && unary_operator_kind(operand) == Some("*") {
+            let Some(inner) = operand.child_by_field_name("operand") else {
+                return false;
+            };
+            operand = transparent_parenthesized_expression(inner);
+        }
+        if operand.kind() == "index_expression" {
+            let Some(inner) = operand.child_by_field_name("operand") else {
+                return false;
+            };
+            operand = transparent_parenthesized_expression(inner);
+        }
+        if operand.kind() != "identifier" {
+            return false;
+        }
+        let Some(name) = node_text(self.prepared.source(), operand) else {
+            return false;
+        };
+        if self
+            .omitted_capture_names
+            .iter()
+            .any(|capture| capture.as_ref() == name)
+            || go_type_parameter_constraint(
+                operand,
+                name,
+                self.prepared.source(),
+                self.named_type_definitions,
+            )
+            .is_some()
+        {
+            return false;
+        }
+        let Some(definition) =
+            visible_go_named_type(self.named_type_definitions, name, operand.start_byte())
+        else {
+            return false;
+        };
+        let root = self.prepared.tree().root_node();
+        if definition.scope_start == root.start_byte() && definition.scope_end == root.end_byte() {
+            return self.binding_value(name, operand.start_byte()).is_none()
+                && !self.import_bindings.contains_key(name)
+                && !self.package_values.contains(name);
+        }
+        // Local types shadow outer formals, captures, imports and package
+        // values. A visible nested local value, closure formal or capture
+        // shadows the type; the existing binding inventories carry its scope.
+        if self
+            .locals
+            .get(name)
+            .and_then(|bindings| {
+                visible_go_binding(bindings, operand.start_byte(), |binding| {
+                    (binding.visible_from, binding.scope_start, binding.scope_end)
+                })
+            })
+            .is_some_and(|binding| {
+                binding.scope_start >= definition.scope_start
+                    && binding.scope_end <= definition.scope_end
+            })
+        {
+            return false;
+        }
+        let spec = &self.procedure_specs[self.procedure_id.index()];
+        if self.parameters.contains_key(name)
+            && spec.callable.start_byte() >= definition.scope_start
+            && spec.callable.end_byte() <= definition.scope_end
+        {
+            return false;
+        }
+        let mut named_captures = spec
+            .captures
+            .iter()
+            .filter(|capture| capture.name.as_ref() == name)
+            .peekable();
+        if self.captured_values.contains_key(name) && named_captures.peek().is_none() {
+            return false;
+        }
+        !named_captures.any(|capture| {
+            let byte = capture.binding.identity().declaration_start;
+            byte >= definition.scope_start && byte < definition.scope_end
+        })
+    }
+
+    fn record_method_expression_gap(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        call: Node<'tree>,
+        point: ProgramPointId,
+    ) -> Result<(), GoLoweringError> {
+        if call.kind() == "call_expression"
+            && call
+                .child_by_field_name("function")
+                .is_some_and(|function| self.proven_type_call_operand(function))
+        {
+            let result = self.expression_value(builder, call, SemanticValueKind::Temporary)?;
+            self.session.record_gap(
+                builder,
+                point,
+                SemanticGapSubject::Value(result),
+                SemanticCapability::Values,
+                SemanticGapKind::Unknown,
+                "Go method expression is not modeled",
+            )?;
+        }
+        Ok(())
+    }
+
     fn selector_resolution(&self, selector: Node<'tree>) -> GoSelectorResolution {
+        if self.proven_type_call_operand(selector) {
+            return GoSelectorResolution::Unknown;
+        }
         if self.is_import_qualified_selector(selector) {
             return GoSelectorResolution::Package;
         }
@@ -7653,15 +9120,19 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             value
         };
         if let Some((location, kind)) = self.shared_binding_locations.get(&target).copied() {
-            self.append_effect(
-                builder,
-                point,
-                SemanticEffect::MemoryStore {
-                    kind,
-                    location,
-                    value: stored_value,
-                },
-            )?;
+            if kind == MemoryAccessKind::LexicalCell {
+                self.append_cell_store(builder, point, location, stored_value, false)?;
+            } else {
+                self.append_effect(
+                    builder,
+                    point,
+                    SemanticEffect::MemoryStore {
+                        kind,
+                        location,
+                        value: stored_value,
+                    },
+                )?;
+            }
         }
         Ok(())
     }
@@ -7685,6 +9156,53 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
     /// Copy the proven contents of one by-value aggregate into the
     /// destination's own storage.
     ///
+    fn append_cell_store(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        location: MemoryLocationId,
+        source: ValueId,
+        entry_spill: bool,
+    ) -> Result<(), GoLoweringError> {
+        let storage = self
+            .value_storage_kinds
+            .get(&source)
+            .copied()
+            .filter(|s| s.is_value_aggregate());
+        let stored = if let Some(storage) = storage {
+            let copied = self.value(builder, point, SemanticValueKind::Temporary)?;
+            if let Some(identity) = self.value_types.get(&source).cloned() {
+                self.value_types.insert(copied, identity);
+            }
+            if let Some(node) = self.value_type_nodes.get(&source).copied() {
+                self.value_type_nodes.insert(copied, node);
+            }
+            self.value_storage_kinds.insert(copied, storage);
+            self.append_aggregate_copy_effects(builder, point, source, copied)?;
+            self.append_aggregate_copy_contents(builder, point, storage, source, copied)?;
+            copied
+        } else {
+            source
+        };
+        let qualified = storage.is_some()
+            || entry_spill
+            || self.fresh_binding_values.contains(&source)
+            || self.fresh_cell_values.contains(&source);
+        self.cell_store_qualified
+            .entry(location)
+            .and_modify(|v| *v &= qualified)
+            .or_insert(qualified);
+        self.session.append_effect(
+            builder,
+            point,
+            SemanticEffect::MemoryStore {
+                kind: MemoryAccessKind::LexicalCell,
+                location,
+                value: stored,
+            },
+        )
+    }
+
     /// Go's assignment, argument passing, return, and defined-type conversion
     /// all duplicate a struct's fields into independent storage while a
     /// reference-typed field goes on naming the same runtime object. The copy
@@ -8039,13 +9557,12 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
     }
 
     fn binding_source_is_reference_value(&self, node: Node<'tree>, value: ValueId) -> bool {
-        if matches!(
-            node.kind(),
-            "index_expression" | "type_assertion_expression"
-        ) && self
-            .multi_result_values
-            .get(&node.id())
-            .is_some_and(|values| values.get(1) == Some(&value))
+        let node = transparent_parenthesized_expression(node);
+        if go_declaration_is_comma_ok(2, std::slice::from_ref(&node))
+            && self
+                .multi_result_values
+                .get(&node.id())
+                .is_some_and(|values| values.get(1) == Some(&value))
         {
             return false;
         }
@@ -8128,7 +9645,8 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         let field_name = nonempty_node_text(self.prepared.source(), field)?;
         let identity = self.expression_type_identity(operand, operand.start_byte())?;
         let definition = self.named_type_definition_for_declaration(identity.declaration?)?;
-        let structure = self.file_underlying_type(definition.underlying, selector.start_byte())?;
+        let structure =
+            self.file_underlying_type(definition.underlying, definition.underlying.start_byte())?;
         let source = self.prepared.source();
         let fields = named_children(structure)
             .into_iter()
@@ -8201,6 +9719,14 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
     /// them a later member read cannot resolve its declaration, which is how
     /// a comma-ok assertion result previously lost its field identities.
     fn record_expression_value_facts(&mut self, node: Node<'tree>, value: ValueId) {
+        // Untyped literals default to predeclared concrete value types. Boolean
+        // spellings can be shadowed, so only seed their builtin meanings.
+        if is_go_literal_value_kind(node.kind())
+            || (matches!(node.kind(), "true" | "false")
+                && self.predeclared_constant_has_builtin_meaning(node))
+        {
+            self.literal_value_classes.insert(value);
+        }
         if matches!(
             node.kind(),
             "type_assertion_expression"
@@ -8227,6 +9753,22 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         }
         if self.establishes_fresh_binding(node) {
             self.fresh_binding_values.insert(value);
+        }
+        if matches!(
+            node.kind(),
+            "int_literal"
+                | "float_literal"
+                | "imaginary_literal"
+                | "rune_literal"
+                | "interpreted_string_literal"
+                | "raw_string_literal"
+                | "true"
+                | "false"
+                | "nil"
+        ) || (node.kind() == "call_expression" && self.type_conversion(node).is_none())
+            || (node.kind() == "unary_expression" && unary_operator_kind(node) == Some("&"))
+        {
+            self.fresh_cell_values.insert(value);
         }
         let index_value_copy = self.expression_index_value_copy(node, node.start_byte());
         if index_value_copy != MemoryValueCopy::Unknown {
@@ -8424,6 +9966,12 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         Ok(Some((inner, values)))
     }
 
+    fn has_multi_result_shape(&self, node: Node<'tree>, count: usize) -> bool {
+        count > 1
+            && (node.kind() == "call_expression"
+                || go_declaration_is_comma_ok(count, std::slice::from_ref(&node)))
+    }
+
     fn multi_result_values(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -8449,6 +9997,11 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     0 => self.expression_value_kind(call),
                     _ => SemanticValueKind::LanguageDefined("go.map_presence".into()),
                 }
+            } else if call.kind() == "unary_expression" && unary_operator_kind(call) == Some("<-") {
+                match index {
+                    0 => self.expression_value_kind(call),
+                    _ => SemanticValueKind::LanguageDefined("go.receive_presence".into()),
+                }
             } else if call.kind() == "type_assertion_expression" {
                 match index {
                     0 => SemanticValueKind::LanguageDefined("go.assertion_result".into()),
@@ -8457,7 +10010,9 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             } else {
                 SemanticValueKind::LanguageDefined(format!("go.normal_result.{index}").into())
             };
-            let value = if call.kind() == "index_expression" && index == 0 {
+            let value = if (call.kind() == "index_expression" || call.kind() == "unary_expression")
+                && index == 0
+            {
                 self.expression_value(builder, call, kind)?
             } else {
                 self.session.add_node_value(builder, call, kind)?
@@ -9085,7 +10640,8 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             .and_then(|field| nonempty_node_text(self.prepared.source(), field))?;
         let declaration = self.expression_type_identity(operand, byte)?.declaration?;
         let definition = self.named_type_definition_for_declaration(declaration)?;
-        let structure = self.file_underlying_type(definition.underlying, byte)?;
+        let structure =
+            self.file_underlying_type(definition.underlying, definition.underlying.start_byte())?;
         let fields = go_struct_literal_fields(structure, self.prepared.source())?;
         go_struct_field_type_node(
             fields
@@ -9872,7 +11428,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             return None;
         }
         let name = node_text(self.prepared.source(), function)?;
-        let builtin = GoBuiltinCall::from_name(name)?;
+        let builtin = GoBuiltinCall::function_from_name(name)?;
         let byte = function.start_byte();
         let name_is_declared = self.package_shadowing.shadows(name)
             || self.binding_value(name, byte).is_some()
@@ -10200,6 +11756,70 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             .collect::<Vec<_>>();
         if matches!(
             builtin,
+            GoBuiltinCall::Complex | GoBuiltinCall::Copy | GoBuiltinCall::Min | GoBuiltinCall::Max
+        ) && arguments.len() == 1
+            && arguments[0].kind() == "call_expression"
+        {
+            let arity = self
+                .same_file_call_result_types(arguments[0])
+                .map(|types| types.len());
+            if builtin == GoBuiltinCall::Copy || arity != Some(1) {
+                let expanded = if builtin != GoBuiltinCall::Copy {
+                    self.expanded_call_argument_values(builder, node)?
+                } else {
+                    None
+                };
+                let boundary = self.session.add_node_point(builder, node, Vec::new())?;
+                if let Some((_, values)) = expanded {
+                    for source in values {
+                        self.append_effect(
+                            builder,
+                            boundary,
+                            SemanticEffect::ValueFlow {
+                                kind: ValueFlowKind::LanguageDefined,
+                                source,
+                                target: result,
+                            },
+                        )?;
+                    }
+                } else {
+                    self.session.add_gap_with_impacts(
+                        builder,
+                        boundary,
+                        SemanticGapSubject::Value(result),
+                        SemanticCapability::Values,
+                        SemanticGapImpacts::single(SemanticGapImpact::ValueFlow),
+                        SemanticGapKind::Unknown,
+                        "Go builtin spread argument is not modeled",
+                    )?;
+                }
+                if builtin == GoBuiltinCall::Copy {
+                    self.session.add_gap_with_impacts(
+                        builder,
+                        boundary,
+                        SemanticGapSubject::Point,
+                        SemanticCapability::IndexMemory,
+                        SemanticGapImpacts::for_gap(
+                            SemanticCapability::IndexMemory,
+                            SemanticGapSubject::Point,
+                        ),
+                        SemanticGapKind::Unknown,
+                        "Go builtin spread destination memory effect is not modeled",
+                    )?;
+                }
+                self.session.add_target_edge(builder, boundary, next)?;
+                return self.schedule_expressions(
+                    builder,
+                    entry,
+                    &arguments,
+                    EdgeTarget::normal(boundary),
+                    scope,
+                    stack,
+                );
+            }
+        }
+        if matches!(
+            builtin,
             GoBuiltinCall::Delete | GoBuiltinCall::Clear | GoBuiltinCall::Copy
         ) && ((builtin == GoBuiltinCall::Delete && arguments.len() == 2)
             || (builtin == GoBuiltinCall::Clear && arguments.len() == 1)
@@ -10295,6 +11915,18 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     },
                 )?;
             }
+            if builtin == GoBuiltinCall::Copy {
+                let count = self.builtin_memory_value(builder, boundary, "go.builtin_scalar")?;
+                self.append_effect(
+                    builder,
+                    boundary,
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Local,
+                        source: count,
+                        target: result,
+                    },
+                )?;
+            }
             self.session.add_target_edge(builder, boundary, next)?;
             self.note_deterministic_evaluation_order(builder, entry, node, &arguments)?;
             return self.schedule_expressions(
@@ -10318,6 +11950,72 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 SemanticGapKind::Unsupported,
                 "Go make allocation kind is not resolved by the intrafile type declarations",
             )?;
+        }
+        if matches!(
+            builtin,
+            GoBuiltinCall::Len
+                | GoBuiltinCall::Cap
+                | GoBuiltinCall::Copy
+                | GoBuiltinCall::Min
+                | GoBuiltinCall::Max
+                | GoBuiltinCall::Complex
+                | GoBuiltinCall::Real
+                | GoBuiltinCall::Imag
+                | GoBuiltinCall::Recover
+        ) {
+            let boundary = self.session.add_node_point(builder, node, Vec::new())?;
+            if matches!(
+                builtin,
+                GoBuiltinCall::Len | GoBuiltinCall::Cap | GoBuiltinCall::Copy
+            ) {
+                let scalar = self.builtin_memory_value(builder, boundary, "go.builtin_scalar")?;
+                self.append_effect(
+                    builder,
+                    boundary,
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Local,
+                        source: scalar,
+                        target: result,
+                    },
+                )?;
+            } else if builtin == GoBuiltinCall::Recover {
+                self.session.add_gap_with_impacts(
+                    builder,
+                    boundary,
+                    SemanticGapSubject::Value(result),
+                    SemanticCapability::Values,
+                    SemanticGapImpacts::single(SemanticGapImpact::ValueFlow),
+                    SemanticGapKind::Unknown,
+                    "Go recover panic transport is not modeled",
+                )?;
+            } else {
+                for argument in &arguments {
+                    let source = self.expression_value(
+                        builder,
+                        *argument,
+                        self.expression_value_kind(*argument),
+                    )?;
+                    self.append_effect(
+                        builder,
+                        boundary,
+                        SemanticEffect::ValueFlow {
+                            kind: ValueFlowKind::LanguageDefined,
+                            source,
+                            target: result,
+                        },
+                    )?;
+                }
+            }
+            self.session.add_target_edge(builder, boundary, next)?;
+            self.note_deterministic_evaluation_order(builder, entry, node, &arguments)?;
+            return self.schedule_expressions(
+                builder,
+                entry,
+                &arguments,
+                EdgeTarget::normal(boundary),
+                scope,
+                stack,
+            );
         }
         self.note_deterministic_evaluation_order(builder, entry, node, &arguments)?;
         self.schedule_expressions(builder, entry, &arguments, next, scope, stack)
@@ -10474,16 +12172,9 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             self.session.footprint_refuse_node_for_scoped(node);
         }
         if let Some(value) = self.folded_boolean_constant(node) {
-            let taken = if value { when_true } else { when_false };
-            self.session.add_target_edge(builder, entry, taken)?;
-            return self.record_guard(
-                builder,
-                entry,
-                GuardPredicate::ConstantBoolean { value },
-                None,
-                value.then_some(when_true),
-                (!value).then_some(when_false),
-            );
+            self.session
+                .fold_constant_condition(builder, entry, value, when_true, when_false)?;
+            return Ok(());
         }
         let normalized_unary =
             if node.kind() == "unary_expression" && unary_operator_kind(node) == Some("!") {
@@ -10520,6 +12211,48 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             } else {
                 None
             };
+        // Pure expression proofs retain both CFG edges so feasibility can
+        // exclude the untaken edge and its interior points (#17118).
+        if node.kind() != "parenthesized_expression"
+            && !matches!(go_boolean_operator_kind(node), Some("&&" | "||"))
+            && let Some(brokk_bifrost_semantic::analyzer::semantic::constant_eval::Value::Boolean(
+                value,
+            )) = evaluate_go_constant(
+                &mut GoConstantEvaluator {
+                    context: self,
+                    initial_binding: None,
+                    portable: false,
+                    explicit_integer: false,
+                    explicit_type: None,
+                    incompatible_operand: false,
+                    untyped_const_initializers: Vec::new(),
+                    root: None,
+                    condition_reads_other_variable: false,
+                    first_test_counter_reads: 0,
+                },
+                node,
+            )
+        {
+            let decision = self.session.add_node_point(builder, node, Vec::new())?;
+            self.session.add_target_edge(builder, decision, when_true)?;
+            self.session
+                .add_target_edge(builder, decision, when_false)?;
+            self.record_guard(
+                builder,
+                decision,
+                GuardPredicate::ConstantBoolean { value },
+                None,
+                Some(when_true),
+                Some(when_false),
+            )?;
+            stack.push(Work::Expression {
+                node,
+                entry,
+                next: EdgeTarget::normal(decision),
+                scope,
+            });
+            return Ok(());
+        }
         if let Some(value) =
             normalized_unary
                 .as_ref()
@@ -10528,16 +12261,9 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     _ => None,
                 })
         {
-            let taken = if value { when_true } else { when_false };
-            self.session.add_target_edge(builder, entry, taken)?;
-            return self.record_guard(
-                builder,
-                entry,
-                GuardPredicate::ConstantBoolean { value },
-                None,
-                value.then_some(when_true),
-                (!value).then_some(when_false),
-            );
+            self.session
+                .fold_constant_condition(builder, entry, value, when_true, when_false)?;
+            return Ok(());
         }
         match (node.kind(), go_boolean_operator_kind(node)) {
             ("binary_expression", Some(operator @ ("&&" | "||"))) => {
@@ -10656,9 +12382,13 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
     }
 
     fn is_go_constant_value(&self, node: Node<'tree>) -> bool {
-        is_go_constant_value_kind(node.kind())
-            && (!is_go_predeclared_constant_kind(node.kind())
-                || self.predeclared_constant_has_builtin_meaning(node))
+        (node.kind() == "identifier"
+            && node_text(self.prepared.source(), node)
+                .is_some_and(|name| self.package_values.contains(name))
+            && self.constant_spec_for_reference(node).is_some())
+            || is_go_constant_value_kind(node.kind())
+                && (!is_go_predeclared_constant_kind(node.kind())
+                    || self.predeclared_constant_has_builtin_meaning(node))
     }
 
     fn expression_value_kind(&self, node: Node<'tree>) -> SemanticValueKind {
@@ -10689,6 +12419,8 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             SemanticValueKind::Null
         } else if let Some(value) = self.folded_boolean_constant(node) {
             SemanticValueKind::Boolean(value)
+        } else if go_operator_result_is_data_free(node) {
+            SemanticValueKind::LanguageDefined(GO_BOOLEAN_OPERATOR_RESULT.into())
         } else if let Some(value) = go_integer_literal_value(self.prepared.source(), node) {
             SemanticValueKind::UnsignedInteger(value)
         } else if let Some(text) = go_string_literal_text(self.prepared.source(), node) {
@@ -10903,56 +12635,104 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
     }
 
     fn operation_can_panic(&self, node: Node<'tree>) -> bool {
-        if !go_operation_can_panic(node) {
+        if node.kind() != "binary_expression" {
+            return go_operation_can_panic(node);
+        }
+        let Some(operator) = node.child_by_field_name("operator") else {
+            return false;
+        };
+        self.binary_operator_can_panic(
+            operator.kind(),
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        )
+    }
+
+    fn binary_operator_can_panic(
+        &self,
+        operator: &str,
+        left: Option<Node<'tree>>,
+        right: Option<Node<'tree>>,
+    ) -> bool {
+        if !matches!(operator, "/" | "%" | "<<" | ">>") {
             return false;
         }
-        if node.kind() == "binary_expression"
-            && let Some(operator) = node.child_by_field_name("operator")
-            && matches!(operator.kind(), "/" | "%")
-        {
-            let Some(right) = node.child_by_field_name("right") else {
+        if matches!(operator, "<<" | ">>") {
+            let Some(right) = right else {
+                return true;
+            };
+            if self.integer_constant(right).is_some_and(|value| value >= 0) {
+                return false;
+            }
+            if let Some(identity) = self.expression_type_identity(right, right.start_byte())
+                && identity.pointer_depth == 0
+            {
+                let unsigned = |name: &str| {
+                    matches!(
+                        name,
+                        "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "uintptr" | "byte"
+                    )
+                };
+                if let Some(declaration) = identity.declaration {
+                    if self
+                        .named_type_definition_for_declaration(declaration)
+                        .and_then(|definition| {
+                            self.file_underlying_type(
+                                definition.underlying,
+                                definition.underlying.start_byte(),
+                            )
+                        })
+                        .is_some_and(|kind| {
+                            kind.kind() == "type_identifier"
+                                && node_text(self.prepared.source(), kind).is_some_and(unsigned)
+                        })
+                    {
+                        return false;
+                    }
+                } else if unsigned(identity.name.as_ref()) {
+                    return false;
+                }
+            }
+        }
+        if matches!(operator, "/" | "%") {
+            let Some(right) = right else {
                 return true;
             };
             if self.nonzero_constant(right) {
                 return false;
             }
-            if operator.kind() == "/"
-                && [node.child_by_field_name("left"), Some(right)]
-                    .into_iter()
-                    .flatten()
-                    .any(|operand| {
-                        let Some(identity) =
-                            self.expression_type_identity(operand, operand.start_byte())
-                        else {
-                            return false;
-                        };
-                        if identity.pointer_depth != 0 {
-                            return false;
-                        }
-                        if let Some(declaration) = identity.declaration {
-                            self.named_type_definition_for_declaration(declaration)
-                                .and_then(|definition| {
-                                    self.file_underlying_type(
-                                        definition.underlying,
-                                        definition.underlying.start_byte(),
+            if operator == "/"
+                && [left, Some(right)].into_iter().flatten().any(|operand| {
+                    let Some(identity) =
+                        self.expression_type_identity(operand, operand.start_byte())
+                    else {
+                        return false;
+                    };
+                    if identity.pointer_depth != 0 {
+                        return false;
+                    }
+                    if let Some(declaration) = identity.declaration {
+                        self.named_type_definition_for_declaration(declaration)
+                            .and_then(|definition| {
+                                self.file_underlying_type(
+                                    definition.underlying,
+                                    definition.underlying.start_byte(),
+                                )
+                            })
+                            .is_some_and(|kind| {
+                                kind.kind() == "type_identifier"
+                                    && matches!(
+                                        node_text(self.prepared.source(), kind),
+                                        Some("float32" | "float64" | "complex64" | "complex128")
                                     )
-                                })
-                                .is_some_and(|kind| {
-                                    kind.kind() == "type_identifier"
-                                        && matches!(
-                                            node_text(self.prepared.source(), kind),
-                                            Some(
-                                                "float32" | "float64" | "complex64" | "complex128"
-                                            )
-                                        )
-                                })
-                        } else {
-                            matches!(
-                                identity.name.as_ref(),
-                                "float32" | "float64" | "complex64" | "complex128"
-                            )
-                        }
-                    })
+                            })
+                    } else {
+                        matches!(
+                            identity.name.as_ref(),
+                            "float32" | "float64" | "complex64" | "complex128"
+                        )
+                    }
+                })
             {
                 return false;
             }
@@ -11014,7 +12794,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
     /// Resolve immutable initializers through the same scoped binding identities
     /// as runtime reads. A parameter or mutable local with the same spelling
     /// must not inherit a package constant's nonzero proof.
-    fn constant_initializer(&self, node: Node<'tree>) -> Option<Node<'tree>> {
+    fn constant_spec_for_reference(&self, node: Node<'tree>) -> Option<Node<'tree>> {
         let name = node_text(self.prepared.source(), node)?;
         let root = self.prepared.tree().root_node();
         let mut ancestor = node.parent();
@@ -11055,31 +12835,22 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 root.named_descendant_for_byte_range(start, start + name.len())?
                     .parent()?
             } else {
-                let mut stack = named_children(root)
-                    .into_iter()
-                    .filter(|child| child.kind() == "const_declaration")
-                    .collect::<Vec<_>>();
-                let mut found = None;
-                while let Some(current) = stack.pop() {
-                    if current.kind() == "const_spec" {
-                        if children_by_field_name(current, "name")
-                            .into_iter()
-                            .any(|binding| node_text(self.prepared.source(), binding) == Some(name))
-                            && found.replace(current).is_some()
-                        {
-                            return None;
-                        }
-                    } else {
-                        stack.extend(named_children(current));
-                    }
-                }
-                found?
+                self.package_constant_spec(node)?
             };
-        if declaration.kind() != "const_spec" || declaration.child_by_field_name("type").is_some() {
-            // A typed constant's complement depends on its signedness/width.
-            // Do not erase that type and apply untyped i128 arithmetic.
+        (declaration.kind() == "const_spec").then_some(declaration)
+    }
+
+    fn package_constant_spec(&self, node: Node<'tree>) -> Option<Node<'tree>> {
+        let name = node_text(self.prepared.source(), node)?;
+        self.package_constant_specs.get(name).copied().flatten()
+    }
+
+    fn constant_initializer(&self, node: Node<'tree>) -> Option<Node<'tree>> {
+        let declaration = self.constant_spec_for_reference(node)?;
+        if declaration.child_by_field_name("type").is_some() {
             return None;
         }
+        let name = node_text(self.prepared.source(), node)?;
         let names = children_by_field_name(declaration, "name");
         let index = names
             .iter()
@@ -11542,13 +13313,14 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         } else {
             None
         };
-        let value = (values.len() == 1 && direct_multi_results.is_none())
+        let mut value = (values.len() == 1 && direct_multi_results.is_none())
             .then(|| self.value(builder, terminal, SemanticValueKind::Return))
             .transpose()?;
         if let Some(sources) = &direct_multi_results {
             for (ordinal, source) in sources.iter().copied().enumerate() {
                 let target = self.value(builder, terminal, SemanticValueKind::Return)?;
-                let identity_preserving = self.named_results.is_empty();
+                let identity_preserving =
+                    self.named_results.is_empty() || (!self.has_defer && claimed);
                 self.append_effect(
                     builder,
                     terminal,
@@ -11571,7 +13343,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                         SemanticGapSubject::Value(target),
                         SemanticCapability::ReturnFlow,
                         SemanticGapKind::Unsupported,
-                        "Go named result identity after deferred execution is not propagated",
+                        "Go named result identity after conversion or deferred execution is not propagated",
                     )?;
                 }
             }
@@ -11581,8 +13353,9 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 *source_node,
                 self.expression_value_kind(*source_node),
             )?;
-            let identity_preserving =
-                self.return_shape_supported && source_node.kind() != "type_conversion_expression";
+            let identity_preserving = (self.return_shape_supported
+                || (!self.named_results.is_empty() && !self.has_defer && claimed))
+                && source_node.kind() != "type_conversion_expression";
             if identity_preserving {
                 let source =
                     self.append_retained_aggregate(builder, terminal, *source_node, source)?;
@@ -11644,7 +13417,8 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     source_node,
                     self.expression_value_kind(source_node),
                 )?;
-                let identity_preserving = self.named_results.is_empty();
+                let identity_preserving =
+                    self.named_results.is_empty() || (!self.has_defer && claimed);
                 let source = if identity_preserving {
                     self.append_retained_aggregate(builder, terminal, source_node, source)?
                 } else {
@@ -11672,7 +13446,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                         SemanticGapSubject::Value(target),
                         SemanticCapability::ReturnFlow,
                         SemanticGapKind::Unsupported,
-                        "Go named result identity after deferred execution is not propagated",
+                        "Go named result identity after conversion or deferred execution is not propagated",
                     )?;
                 }
             }
@@ -11696,13 +13470,15 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             };
             if assigned.len() == self.named_results.len() {
                 for (target, value) in self.named_results.clone().into_iter().zip(assigned) {
-                    self.append_binding_assignment(
-                        builder,
-                        terminal,
-                        target,
-                        value,
-                        ValueFlowKind::Local,
-                    )?;
+                    if let Some(target) = target {
+                        self.append_binding_assignment(
+                            builder,
+                            terminal,
+                            target,
+                            value,
+                            ValueFlowKind::Local,
+                        )?;
+                    }
                 }
             } else {
                 self.session.record_gap(
@@ -11716,25 +13492,79 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             }
         }
         if values.is_empty() {
-            for source in self.named_results.clone() {
+            for (ordinal, binding) in self.named_results.clone().into_iter().enumerate() {
+                let Some(binding) = binding else { continue };
+                let source = self.value(builder, terminal, SemanticValueKind::Local)?;
+                if let Some(result_type) = self
+                    .declared_result_types
+                    .as_ref()
+                    .and_then(|types| types.get(ordinal))
+                    .copied()
+                {
+                    self.record_declared_type_value_facts(result_type, source);
+                }
+                if let Some((location, kind)) = self.shared_binding_locations.get(&binding).copied()
+                {
+                    self.append_effect(
+                        builder,
+                        terminal,
+                        SemanticEffect::MemoryLoad {
+                            kind,
+                            location,
+                            result: source,
+                        },
+                    )?;
+                } else {
+                    self.append_effect(
+                        builder,
+                        terminal,
+                        SemanticEffect::ValueFlow {
+                            kind: ValueFlowKind::Local,
+                            source: binding,
+                            target: source,
+                        },
+                    )?;
+                }
+                // Like an explicit return expression, the named result is
+                // snapshotted before the function exits. Deferred writes stay
+                // open until the post-cleanup result is represented.
+                let source = if self.has_defer {
+                    source
+                } else {
+                    self.append_retained_aggregate(builder, terminal, node, source)?
+                };
                 let target = self.value(builder, terminal, SemanticValueKind::Return)?;
+                if self.named_results.len() == 1 {
+                    value = Some(target);
+                }
+                let kind = if self.has_defer {
+                    ValueFlowKind::LanguageDefined
+                } else if self.named_results.len() == 1 {
+                    ValueFlowKind::Return
+                } else {
+                    ValueFlowKind::IndexedReturn {
+                        ordinal: ordinal as u32,
+                    }
+                };
                 self.append_effect(
                     builder,
                     terminal,
                     SemanticEffect::ValueFlow {
-                        kind: ValueFlowKind::LanguageDefined,
+                        kind,
                         source,
                         target,
                     },
                 )?;
-                self.session.record_gap(
-                    builder,
-                    terminal,
-                    SemanticGapSubject::Value(target),
-                    SemanticCapability::ReturnFlow,
-                    SemanticGapKind::Unsupported,
-                    "Go bare named-result binding identity is not yet lowered",
-                )?;
+                if self.has_defer {
+                    self.session.record_gap(
+                        builder,
+                        terminal,
+                        SemanticGapSubject::Value(target),
+                        SemanticCapability::ReturnFlow,
+                        SemanticGapKind::Unsupported,
+                        "Go named result identity after deferred execution is not propagated",
+                    )?;
+                }
             }
         }
         self.append_effect(builder, terminal, SemanticEffect::ProcedureReturn { value })?;
@@ -11757,6 +13587,24 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 scope,
                 stack,
             )
+        }
+    }
+
+    fn append_go_update_write(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        write: ProgramPointId,
+        target: CompoundAssignmentTarget,
+        value: ValueId,
+    ) -> Result<(), GoLoweringError> {
+        match target {
+            CompoundAssignmentTarget::Binding {
+                value: binding,
+                flow,
+            } => self.append_binding_assignment(builder, write, binding, value, flow),
+            memory => self
+                .session
+                .append_compound_update_write(builder, write, memory, value),
         }
     }
 
@@ -11806,37 +13654,30 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 target: computed,
             },
         )?;
-        if let Some((name, target)) = binding {
+        let mut index_gap = None;
+        let target = if let Some((name, target)) = binding {
             let kind = self.binding_flow_kind(name, target, node.end_byte());
-            self.append_binding_assignment(builder, boundary, target, computed, kind)?;
+            Some(CompoundAssignmentTarget::Binding {
+                value: target,
+                flow: kind,
+            })
         } else if is_go_binding_reference_kind(operand.kind())
             && let Some(name) = node_text(self.prepared.source(), operand)
             && let Some(location) =
                 self.package_static_location(builder, boundary, operand, name)?
         {
-            self.append_effect(
-                builder,
-                boundary,
-                SemanticEffect::MemoryStore {
-                    kind: MemoryAccessKind::Static,
-                    location,
-                    value: computed,
-                },
-            )?;
-        } else if let Some((kind, location)) =
-            self.memory_access_location(builder, boundary, operand)?
+            Some(CompoundAssignmentTarget::Memory {
+                kind: MemoryAccessKind::Static,
+                location,
+            })
+        } else if let Some((kind, location, index)) =
+            self.memory_place_location(builder, boundary, operand)?
         {
-            // Scheduling the operand below emits the matching MemoryLoad;
-            // this boundary stores the language-defined incremented value.
-            self.append_effect(
-                builder,
-                boundary,
-                SemanticEffect::MemoryStore {
-                    kind,
-                    location,
-                    value: computed,
-                },
-            )?;
+            // Scheduling the operand below emits the matching MemoryLoad.
+            if kind == MemoryAccessKind::Index {
+                index_gap = Some((location, index.is_some_and(|(_, exact)| exact)));
+            }
+            Some(CompoundAssignmentTarget::Memory { kind, location })
         } else if is_go_binding_reference_kind(operand.kind()) {
             self.session.record_gap(
                 builder,
@@ -11846,6 +13687,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 SemanticGapKind::Unsupported,
                 "Go increment target is not a lowered binding",
             )?;
+            None
         } else {
             let impacts = SemanticGapImpacts::single(SemanticGapImpact::HeapWrite);
             let impacts = if operand.kind() == "unary_expression"
@@ -11864,8 +13706,20 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 SemanticGapKind::Unsupported,
                 "Go increment target write is not a lowered field or index place",
             )?;
+            None
+        };
+        if let Some(target) = target {
+            let write = self.session.add_node_point(builder, node, Vec::new())?;
+            self.session
+                .add_target_edge(builder, boundary, EdgeTarget::normal(write))?;
+            if let Some((location, exact)) = index_gap {
+                self.add_unprojected_index_gap(builder, write, location, exact)?;
+            }
+            self.append_go_update_write(builder, write, target, computed)?;
+            self.session.add_target_edge(builder, write, next)?;
+        } else {
+            self.session.add_target_edge(builder, boundary, next)?;
         }
-        self.session.add_target_edge(builder, boundary, next)?;
         self.schedule_expressions(
             builder,
             entry,
@@ -11877,6 +13731,91 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn append_identifier_pair_assignment(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        name_node: Node<'tree>,
+        source_node: Node<'tree>,
+        value: ValueId,
+        boundary: ProgramPointId,
+    ) -> Result<(), GoLoweringError> {
+        let name = node_text(self.prepared.source(), name_node).ok_or_else(|| {
+            GoLoweringError::Invalid("Go assignment has invalid identifier range".into())
+        })?;
+        if name != "_" {
+            let target = if node.kind() == "short_var_declaration" {
+                self.local_declaration_value(name, name_node.start_byte())
+                    .or_else(|| self.binding_value(name, node.start_byte()))
+            } else {
+                self.binding_value(name, node.start_byte())
+            };
+            if let Some(target) = target {
+                let identity_preserving = node.kind() == "short_var_declaration"
+                    && self.local_declaration_value(name, name_node.start_byte()) == Some(target)
+                    || self
+                        .exact_append_backing(source_node)
+                        .and_then(|_| self.builtin_append_source(source_node))
+                        .and_then(|source| node_text(self.prepared.source(), source))
+                        .and_then(|source| self.binding_value(source, source_node.start_byte()))
+                        == Some(target)
+                    || self.value_types.get(&target).is_some_and(|target_type| {
+                        self.expression_type_identity(source_node, node.start_byte())
+                            .is_some_and(|source_type| source_type == *target_type)
+                    });
+                let kind = self.binding_flow_kind(name, target, node.end_byte());
+                // A Go variable's static type is fixed by its declaration;
+                // a later assignment converts the value to that type. Only
+                // the declaring `:=` gives the binding its class and origin.
+                let declares = node.kind() == "short_var_declaration"
+                    && self.local_declaration_value(name, name_node.start_byte()) == Some(target);
+                if declares {
+                    self.static_type_copies.push((value, target));
+                }
+                if declares && self.expression_is_known_non_interface(source_node) {
+                    self.non_interface_locals.insert(target);
+                }
+                if identity_preserving {
+                    self.append_binding_assignment(builder, boundary, target, value, kind)?;
+                } else {
+                    // Go still overwrites the target binding when an implicit
+                    // conversion occurs or the source type is unresolved. Keep
+                    // the conversion opaque without dropping that definite write.
+                    self.append_reference_aware_binding_assignment(
+                        builder,
+                        boundary,
+                        source_node,
+                        value,
+                        target,
+                        kind,
+                    )?;
+                }
+            } else if let Some(location) =
+                self.package_static_location(builder, boundary, name_node, name)?
+            {
+                self.append_effect(
+                    builder,
+                    boundary,
+                    SemanticEffect::MemoryStore {
+                        kind: MemoryAccessKind::Static,
+                        location,
+                        value,
+                    },
+                )?;
+            } else {
+                self.session.record_gap(
+                        builder,
+                        boundary,
+                        SemanticGapSubject::Point,
+                        SemanticCapability::Assignments,
+                        SemanticGapKind::Unsupported,
+                        "Go identifier assignment target is not a lowered local, parameter, receiver, or capture binding",
+                    )?;
+            }
+        }
+        Ok(())
+    }
+
     fn assignment_statement(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -11889,6 +13828,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         let mut evaluations = self.assignment_evaluation_nodes(node);
         let mut order_evaluations = self.assignment_order_evaluation_nodes(node);
         let boundary = self.session.add_node_point(builder, node, Vec::new())?;
+        let mut operator_can_panic = false;
         // Identifier targets are written at the boundary point. Other targets
         // and every right-hand operand need their own lowering claim.
         self.session.footprint_refuse_node_for_scoped(node);
@@ -11946,23 +13886,11 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         }
         let multi_result_rhs = go_single_value_expression(&right_items);
         let multi_result_values = multi_result_rhs
-            .filter(|rhs| {
-                operator_is_simple
-                    && left_items.len() > 1
-                    && (matches!(rhs.kind(), "call_expression" | "type_assertion_expression")
-                        || left_items.len() == 2 && self.is_map_index(*rhs))
-            })
+            .filter(|rhs| operator_is_simple && self.has_multi_result_shape(*rhs, left_items.len()))
             .map(|rhs| self.multi_result_values(builder, rhs, left_items.len()))
             .transpose()?;
-        let tuple_has_memory_target = operator_is_simple
-            && left_items.len() > 1
-            && left_items.len() == right_items.len()
-            && left_items.iter().any(|target| {
-                matches!(
-                    transparent_parenthesized_expression(*target).kind(),
-                    "selector_expression" | "index_expression" | "unary_expression"
-                )
-            });
+        let tuple_has_memory_target =
+            operator_is_simple && left_items.len() > 1 && left_items.len() == right_items.len();
         let compound_target = (!operator_is_simple
             && node.kind() == "assignment_statement"
             && left_items.len() == 1
@@ -12015,95 +13943,20 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         });
 
         if simple_pair {
-            let name_node = left_items[0];
             let source_node = right_items[0];
-            let name = node_text(self.prepared.source(), name_node).ok_or_else(|| {
-                GoLoweringError::Invalid("Go assignment has invalid identifier range".into())
-            })?;
-            if name != "_" {
-                let target = if node.kind() == "short_var_declaration" {
-                    self.local_declaration_value(name, name_node.start_byte())
-                        .or_else(|| self.binding_value(name, node.start_byte()))
-                } else {
-                    self.binding_value(name, node.start_byte())
-                };
-                if let Some(target) = target {
-                    let value = self.expression_value(
-                        builder,
-                        source_node,
-                        self.expression_value_kind(source_node),
-                    )?;
-                    let identity_preserving = node.kind() == "short_var_declaration"
-                        && self.local_declaration_value(name, name_node.start_byte())
-                            == Some(target)
-                        || self
-                            .exact_append_backing(source_node)
-                            .and_then(|_| self.builtin_append_source(source_node))
-                            .and_then(|source| node_text(self.prepared.source(), source))
-                            .and_then(|source| {
-                                self.binding_value(source, source_node.start_byte())
-                            })
-                            == Some(target)
-                        || self.value_types.get(&target).is_some_and(|target_type| {
-                            self.expression_type_identity(source_node, node.start_byte())
-                                .is_some_and(|source_type| source_type == *target_type)
-                        });
-                    let kind = self.binding_flow_kind(name, target, node.end_byte());
-                    // A Go variable's static type is fixed by its declaration;
-                    // a later assignment converts the value to that type. Only
-                    // the declaring `:=` gives the binding its class and origin.
-                    let declares = node.kind() == "short_var_declaration"
-                        && self.local_declaration_value(name, name_node.start_byte())
-                            == Some(target);
-                    if declares {
-                        self.static_type_copies.push((value, target));
-                    }
-                    if declares && self.expression_is_known_non_interface(source_node) {
-                        self.non_interface_locals.insert(target);
-                    }
-                    if identity_preserving {
-                        self.append_binding_assignment(builder, boundary, target, value, kind)?;
-                    } else {
-                        // Go still overwrites the target binding when an implicit
-                        // conversion occurs or the source type is unresolved. Keep
-                        // the conversion opaque without dropping that definite write.
-                        self.append_reference_aware_binding_assignment(
-                            builder,
-                            boundary,
-                            source_node,
-                            value,
-                            target,
-                            kind,
-                        )?;
-                    }
-                } else if let Some(location) =
-                    self.package_static_location(builder, boundary, name_node, name)?
-                {
-                    let value = self.expression_value(
-                        builder,
-                        source_node,
-                        self.expression_value_kind(source_node),
-                    )?;
-                    self.append_effect(
-                        builder,
-                        boundary,
-                        SemanticEffect::MemoryStore {
-                            kind: MemoryAccessKind::Static,
-                            location,
-                            value,
-                        },
-                    )?;
-                } else {
-                    self.session.record_gap(
-                        builder,
-                        boundary,
-                        SemanticGapSubject::Point,
-                        SemanticCapability::Assignments,
-                        SemanticGapKind::Unsupported,
-                        "Go identifier assignment target is not a lowered local, parameter, receiver, or capture binding",
-                    )?;
-                }
-            }
+            let value = self.expression_value(
+                builder,
+                source_node,
+                self.expression_value_kind(source_node),
+            )?;
+            self.append_identifier_pair_assignment(
+                builder,
+                node,
+                left_items[0],
+                source_node,
+                value,
+                boundary,
+            )?;
         } else if let Some(values) = multi_result_values {
             let mut unresolved_identifier_values = Vec::new();
             for (name_node, value) in left_items.iter().zip(values.iter().copied()) {
@@ -12241,41 +14094,13 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 let target_node = transparent_parenthesized_expression(*target_node);
                 match target_node.kind() {
                     "identifier" | "true" | "false" | "nil" | "iota" => {
-                        let name =
-                            node_text(self.prepared.source(), target_node).ok_or_else(|| {
-                                GoLoweringError::Invalid(
-                                    "Go tuple assignment has invalid identifier range".into(),
-                                )
-                            })?;
-                        if name == "_" {
-                            continue;
-                        }
-                        let target = if node.kind() == "short_var_declaration" {
-                            self.local_declaration_value(name, target_node.start_byte())
-                                .or_else(|| self.binding_value(name, node.start_byte()))
-                        } else {
-                            self.binding_value(name, node.start_byte())
-                        };
-                        let Some(target) = target else {
-                            unsupported_assignment_targets.push(name.to_owned());
-                            continue;
-                        };
-                        // Keep the existing conservative local-target lowering
-                        // for general tuples. Heap targets use their positional
-                        // RHS value below.
-                        let opaque_source = self.session.add_node_value(
+                        self.append_identifier_pair_assignment(
                             builder,
+                            node,
                             target_node,
-                            SemanticValueKind::Temporary,
-                        )?;
-                        let kind = self.binding_flow_kind(name, target, node.end_byte());
-                        self.append_converted_binding_assignment(
-                            builder,
+                            *source_node,
+                            value,
                             boundary,
-                            target_node,
-                            opaque_source,
-                            target,
-                            kind,
                         )?;
                     }
                     "selector_expression" | "index_expression" | "unary_expression" => {
@@ -12342,15 +14167,14 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     ),
                 )?;
             }
-        } else if let Some((name, target)) = compound_target {
-            // A compound `x op= y` reads both operands, computes a value of the
-            // target's own type, and writes it back into the target binding.
-            let name_node = left_items[0];
+        } else if compound_target.is_some()
+            || compound_static_target.is_some()
+            || compound_place_target.is_some()
+        {
+            let left_node = compound_place_target.unwrap_or(left_items[0]);
             let source_node = right_items[0];
-            evaluations.insert(0, name_node);
-            order_evaluations.insert(0, name_node);
             let left_value =
-                self.expression_value(builder, name_node, self.expression_value_kind(name_node))?;
+                self.expression_value(builder, left_node, self.expression_value_kind(left_node))?;
             let right_value = self.expression_value(
                 builder,
                 source_node,
@@ -12359,107 +14183,113 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             let computed =
                 self.session
                     .add_node_value(builder, node, SemanticValueKind::Temporary)?;
-            if let Some(identity) = self.value_types.get(&target).cloned() {
-                self.value_types.insert(computed, identity);
-            }
-            // `x += n` and `x -= n` over an exact integer literal apply the
-            // same structured step as `x++`, so they publish the same offset
-            // relation. Every other operator, and any right operand that is
-            // not a represented integer literal, keeps the opaque flow.
-            match go_update_integer_offset(self.prepared.source(), node, source_node) {
-                Some(offset) => self.append_effect(
-                    builder,
-                    boundary,
-                    SemanticEffect::ValueFlow {
-                        kind: ValueFlowKind::IntegerOffset { offset },
-                        source: left_value,
-                        target: computed,
+            let mut write_index_gap = None;
+            let (target, offset) = if let Some((name, target)) = compound_target {
+                evaluations.insert(0, left_node);
+                order_evaluations.insert(0, left_node);
+                if let Some(identity) = self.value_types.get(&target).cloned() {
+                    self.value_types.insert(computed, identity);
+                }
+                (
+                    CompoundAssignmentTarget::Binding {
+                        value: target,
+                        flow: self.binding_flow_kind(name, target, node.end_byte()),
                     },
-                )?,
-                None => self.session.append_language_defined_value_flows(
+                    go_update_integer_offset(self.prepared.source(), node, source_node),
+                )
+            } else if let Some((_, location)) = compound_static_target {
+                evaluations.insert(0, left_node);
+                order_evaluations.insert(0, left_node);
+                (
+                    CompoundAssignmentTarget::Memory {
+                        kind: MemoryAccessKind::Static,
+                        location,
+                    },
+                    None,
+                )
+            } else {
+                let place = compound_place_target.expect("selected compound place");
+                let (kind, location) = self
+                    .memory_access_location(builder, boundary, place)?
+                    .expect("compound place has a memory location");
+                if kind == MemoryAccessKind::Index {
+                    let exact = place.child_by_field_name("index").is_some_and(|index| {
+                        go_integer_literal_value(self.prepared.source(), index).is_some()
+                    });
+                    write_index_gap = Some((location, exact));
+                }
+                self.append_effect(
                     builder,
                     boundary,
-                    [left_value, right_value],
-                    computed,
-                )?,
-            }
-            let kind = self.binding_flow_kind(name, target, node.end_byte());
-            self.append_binding_assignment(builder, boundary, target, computed, kind)?;
-        } else if let Some((_, location)) = compound_static_target {
-            let name_node = left_items[0];
-            let source_node = right_items[0];
-            evaluations.insert(0, name_node);
-            order_evaluations.insert(0, name_node);
-            let left_value =
-                self.expression_value(builder, name_node, self.expression_value_kind(name_node))?;
-            let right_value = self.expression_value(
-                builder,
-                source_node,
-                self.expression_value_kind(source_node),
-            )?;
-            let computed =
-                self.session
-                    .add_node_value(builder, node, SemanticValueKind::Temporary)?;
-            self.session.append_language_defined_value_flows(
-                builder,
-                boundary,
-                [left_value, right_value],
-                computed,
-            )?;
-            self.append_effect(
-                builder,
-                boundary,
-                SemanticEffect::MemoryStore {
-                    kind: MemoryAccessKind::Static,
-                    location,
-                    value: computed,
-                },
-            )?;
-        } else if let Some(place) = compound_place_target {
-            // A compound field or index update reads the old place value and
-            // writes the computed value back after every operand is evaluated.
-            // Assignment-target expressions are not scheduled as loads, so
-            // publish both memory effects explicitly at this boundary.
-            let source_node = right_items[0];
-            let left_value =
-                self.expression_value(builder, place, self.expression_value_kind(place))?;
-            let right_value = self.expression_value(
-                builder,
-                source_node,
-                self.expression_value_kind(source_node),
-            )?;
-            let computed =
-                self.session
-                    .add_node_value(builder, node, SemanticValueKind::Temporary)?;
-            self.session.append_language_defined_value_flows(
-                builder,
-                boundary,
-                [left_value, right_value],
-                computed,
-            )?;
-            let Some((kind, location)) = self.memory_access_location(builder, boundary, place)?
-            else {
-                unreachable!("compound_place_target contains only memory places");
+                    SemanticEffect::MemoryLoad {
+                        kind,
+                        location,
+                        result: left_value,
+                    },
+                )?;
+                order_evaluations = vec![place, source_node];
+                (CompoundAssignmentTarget::Memory { kind, location }, None)
             };
-            self.append_effect(
+            let operator = node
+                .child_by_field_name("operator")
+                .expect("compound operator")
+                .kind();
+            let binary_operator = match operator {
+                "/=" => "/",
+                "%=" => "%",
+                "<<=" => "<<",
+                ">>=" => ">>",
+                _ => "",
+            };
+            let can_panic =
+                self.binary_operator_can_panic(binary_operator, Some(left_node), Some(source_node));
+            let write = self.session.add_node_point(builder, node, Vec::new())?;
+            let can_throw = self.session.append_compound_operation(
                 builder,
-                boundary,
-                SemanticEffect::MemoryLoad {
-                    kind,
-                    location,
-                    result: left_value,
+                GO_COMPOUND_OPERATORS,
+                operator,
+                can_panic,
+                CompoundOperation {
+                    operation: boundary,
+                    write,
+                    old: left_value,
+                    right: right_value,
+                    result: computed,
+                },
+                |session, builder, point, old, right, result| {
+                    if let Some(offset) = offset {
+                        session.append_effect(
+                            builder,
+                            point,
+                            SemanticEffect::ValueFlow {
+                                kind: ValueFlowKind::IntegerOffset { offset },
+                                source: old,
+                                target: result,
+                            },
+                        )
+                    } else {
+                        compute_language_defined_compound_assignment(
+                            session, builder, point, old, right, result,
+                        )
+                    }
                 },
             )?;
-            self.append_effect(
-                builder,
-                boundary,
-                SemanticEffect::MemoryStore {
-                    kind,
-                    location,
-                    value: computed,
-                },
-            )?;
-            order_evaluations = vec![place, source_node];
+            if can_throw {
+                operator_can_panic = true;
+                self.add_non_rejoining_exceptional_exit_gap(
+                    builder,
+                    scope,
+                    boundary,
+                    SemanticGapSubject::Point,
+                    SemanticGapKind::Unknown,
+                    "operator evaluation may panic",
+                )?;
+            }
+            if let Some((location, exact)) = write_index_gap {
+                self.add_unprojected_index_gap(builder, write, location, exact)?;
+            }
+            self.append_go_update_write(builder, write, target, computed)?;
+            self.session.add_target_edge(builder, write, next)?;
         } else if let Some(place) = place_target {
             // A single selector, index, or dereference target is a real store into memory.
             // The target's own operand is still evaluated, but the target node
@@ -12531,6 +14361,15 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     *target_node,
                     SemanticValueKind::Temporary,
                 )?;
+                self.session.add_gap_with_impacts(
+                    builder,
+                    boundary,
+                    SemanticGapSubject::Value(opaque_source),
+                    SemanticCapability::Values,
+                    SemanticGapImpacts::single(SemanticGapImpact::ValueFlow),
+                    SemanticGapKind::Unknown,
+                    "Go tuple result is unknown",
+                )?;
                 let kind = self.binding_flow_kind(name, target, node.end_byte());
                 self.append_converted_binding_assignment(
                     builder,
@@ -12579,6 +14418,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 )?;
             }
         }
+        let mut evaluation_end = boundary;
         if node.kind() == "assignment_statement"
             && node
                 .child_by_field_name("left")
@@ -12600,22 +14440,35 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             // take is not lowered. Preserve the Go proof that such a panic
             // cannot rejoin this function's body, including when a defer
             // recovers it.
+            if operator_can_panic {
+                evaluation_end = self.session.add_node_point(builder, node, Vec::new())?;
+                self.session.add_target_edge(
+                    builder,
+                    evaluation_end,
+                    EdgeTarget::normal(boundary),
+                )?;
+            }
             self.add_non_rejoining_exceptional_exit_gap(
                 builder,
                 scope,
-                boundary,
+                evaluation_end,
                 SemanticGapSubject::Point,
                 SemanticGapKind::Unsupported,
                 "assignment target evaluation and update panics are not lowered",
             )?;
         }
-        self.session.add_target_edge(builder, boundary, next)?;
+        if compound_target.is_none()
+            && compound_static_target.is_none()
+            && compound_place_target.is_none()
+        {
+            self.session.add_target_edge(builder, boundary, next)?;
+        }
         self.note_deterministic_evaluation_order(builder, boundary, node, &order_evaluations)?;
         self.schedule_expressions(
             builder,
             entry,
             &evaluations,
-            EdgeTarget::normal(boundary),
+            EdgeTarget::normal(evaluation_end),
             scope,
             stack,
         )
@@ -12765,13 +14618,8 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 saw_nonblank_target |= names.iter().any(|name_node| {
                     node_text(self.prepared.source(), *name_node).is_some_and(|name| name != "_")
                 });
-                let multi_result_rhs = go_single_value_expression(&values).filter(|value| {
-                    names.len() > 1
-                        && (matches!(
-                            value.kind(),
-                            "call_expression" | "type_assertion_expression"
-                        ) || names.len() == 2 && self.is_map_index(*value))
-                });
+                let multi_result_rhs = go_single_value_expression(&values)
+                    .filter(|value| self.has_multi_result_shape(*value, names.len()));
                 if let Some(value) = multi_result_rhs {
                     let results = self.multi_result_values(builder, value, names.len())?;
                     let declared_type = spec.child_by_field_name("type");
@@ -13178,7 +15026,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 call: operand,
                 outer_scope: scope,
             });
-            builder.push_scope(Some(scope), ScopeBinding::Cleanup { region: id })
+            builder.push_scope(Some(scope), ScopeBinding::Cleanup { region: id })?
         } else {
             scope
         };
@@ -13209,6 +15057,9 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             Some(point) => point,
             None => self.session.add_node_point(builder, node, Vec::new())?,
         };
+        if node.kind() == "defer_statement" {
+            self.record_method_expression_gap(builder, operand, boundary)?;
+        }
         if node.kind() == "go_statement" {
             for (capability, detail) in [
                 (
@@ -13359,7 +15210,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 break_target: next.point,
                 break_edge_kind: next.kind,
             },
-        );
+        )?;
         let clause_entries = clauses
             .iter()
             .map(|clause| self.session.add_node_point(builder, *clause, Vec::new()))
@@ -13733,7 +15584,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 break_target: next.point,
                 break_edge_kind: next.kind,
             },
-        );
+        )?;
         let has_default = clauses.iter().any(|clause| clause.kind() == "default_case");
         // With no alternatives the boundary has no successor: select {} blocks
         // forever. Readiness is uncertain only when communication can proceed.
@@ -13966,10 +15817,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         stack.push(Work::Condition {
             node: condition,
             entry: condition_entry,
-            when_true: EdgeTarget {
-                point: consequence_entry,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
+            when_true: EdgeTarget::conditional_true(consequence_entry),
             when_false: EdgeTarget {
                 point: alternative_entry
                     .or_else(|| false_target.map(|target| target.point))
@@ -14053,15 +15901,11 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 continue_target: body_entry,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         stack.push(Work::Statement {
             node: body,
             entry: body_entry,
-            next: EdgeTarget {
-                point: body_entry,
-                kind: ControlEdgeKind::LoopBack,
-            }
-            .into(),
+            next: EdgeTarget::loop_back(body_entry).into(),
             scope: loop_scope,
             label: None,
         });
@@ -14166,16 +16010,180 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             loop_head,
             body_entry,
         )?;
-        let initial_target = if go_for_clause_has_first_iteration(
-            self.prepared.source(),
-            initializer,
-            condition,
-            update,
-        ) {
-            EdgeTarget::normal(body_entry)
+        let first_test = if let (Some(initializer), Some(condition)) = (initializer, condition)
+            && go_first_test_is_single_comparison(condition)
+            && initializer.kind() == "short_var_declaration"
+            && let Some(counter) = initializer
+                .child_by_field_name("left")
+                .and_then(single_expression_node)
+            && counter.kind() == "identifier"
+            && let Some(counter_name) = node_text(self.prepared.source(), counter)
+            && let Some(initial_value) = initializer
+                .child_by_field_name("right")
+                .and_then(single_expression_node)
+        {
+            use brokk_bifrost_semantic::analyzer::semantic::constant_eval::{
+                ConstantLanguage, Value, evaluate,
+            };
+            let mut evaluator = GoConstantEvaluator {
+                context: self,
+                initial_binding: None,
+                portable: false,
+                explicit_integer: false,
+                explicit_type: None,
+                incompatible_operand: false,
+                untyped_const_initializers: Vec::new(),
+                root: None,
+                condition_reads_other_variable: false,
+                first_test_counter_reads: 0,
+            };
+            if let Some(Value::Integer(value, domain)) =
+                evaluate_go_constant(&mut evaluator, initial_value)
+            {
+                // An untyped constant init and a direct counter comparison
+                // have the same value on every target where they compile.
+                // Counter arithmetic remains on the portable runtime domain.
+                let comparison = transparent_parenthesized_expression(condition);
+                let direct_counter = [("left", "right"), ("right", "left")].into_iter().any(
+                    |(counter_field, other_field)| {
+                        let Some(operand) = comparison.child_by_field_name(counter_field) else {
+                            return false;
+                        };
+                        let operand = transparent_parenthesized_expression(operand);
+                        if operand.kind() != "identifier"
+                            || node_text(self.prepared.source(), operand) != Some(counter_name)
+                        {
+                            return false;
+                        }
+                        let Some(other) = comparison.child_by_field_name(other_field) else {
+                            return false;
+                        };
+                        let mut constant = GoConstantEvaluator {
+                            context: self,
+                            initial_binding: None,
+                            portable: false,
+                            explicit_integer: false,
+                            explicit_type: None,
+                            incompatible_operand: false,
+                            untyped_const_initializers: Vec::new(),
+                            root: None,
+                            condition_reads_other_variable: false,
+                            first_test_counter_reads: 0,
+                        };
+                        matches!(
+                            evaluate_go_constant(&mut constant, other),
+                            Some(Value::Integer(_, GoIntegerDomain::Untyped))
+                        ) && !constant.incompatible_operand
+                            && constant.explicit_type.is_none()
+                    },
+                );
+                let wide_constant = matches!(
+                    domain,
+                    GoIntegerDomain::Untyped | GoIntegerDomain::Int | GoIntegerDomain::Uint
+                ) && !evaluator.incompatible_operand
+                    && !evaluator.explicit_integer
+                    && direct_counter;
+                let domain = if wide_constant {
+                    match domain {
+                        GoIntegerDomain::Uint => GoIntegerDomain::ConstantUint,
+                        _ => GoIntegerDomain::ConstantInt,
+                    }
+                } else {
+                    evaluator.default_domain(domain, GoIntegerDomain::Int)
+                };
+                if evaluator.fits(domain, value) {
+                    evaluator.initial_binding = Some((counter_name, value, domain, condition));
+                    evaluator.root = Some(condition.id());
+                    let first = evaluate(&mut evaluator, condition);
+                    let result = if evaluator.explicit_integer && !evaluator.portable {
+                        evaluator.portable = true;
+                        evaluator.initial_binding = None;
+                        match evaluate(&mut evaluator, initial_value) {
+                            Some(Value::Integer(value, domain))
+                                if evaluator.fits(domain, value) =>
+                            {
+                                evaluator.initial_binding =
+                                    Some((counter_name, value, domain, condition));
+                                match evaluate(&mut evaluator, condition) {
+                                    Some(Value::Boolean(value)) => Some((condition, value)),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        match first {
+                            Some(Value::Boolean(value)) => Some((condition, value)),
+                            _ => None,
+                        }
+                    };
+                    // Bypassing the first condition must not erase reads of
+                    // other variables; constants need no runtime read.
+                    result.filter(|(_, value)| {
+                        let base_positive_shape = condition.kind() == "binary_expression"
+                            && condition
+                                .child_by_field_name("operator")
+                                .is_some_and(|operator| operator.kind() == "<")
+                            && condition.child_by_field_name("left").is_some_and(|left| {
+                                left.kind() == "identifier"
+                                    && node_text(self.prepared.source(), left) == Some(counter_name)
+                            })
+                            && update.is_some_and(|update| {
+                                update.kind() == "inc_statement"
+                                    && first_named_child(update).is_some_and(|incremented| {
+                                        incremented.kind() == "identifier"
+                                            && node_text(self.prepared.source(), incremented)
+                                                == Some(counter_name)
+                                    })
+                            });
+                        (!value
+                            || (base_positive_shape && !evaluator.condition_reads_other_variable))
+                            && (!wide_constant
+                                || (evaluator.first_test_counter_reads == 1
+                                    && !evaluator.condition_reads_other_variable))
+                            && go_constant_operands_compatible(&evaluator)
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
-            EdgeTarget::normal(loop_head)
+            None
         };
+        // The repeat-test consumer identifies its guard by condition span.
+        // A zero-trip first-test decision uses the clause span to stay distinct.
+        let initial_target = if let Some((condition, false)) = first_test {
+            let first_entry = self
+                .session
+                .add_node_point(builder, condition, Vec::new())?;
+            let decision = self.session.add_node_point(builder, clause, Vec::new())?;
+            let when_true = EdgeTarget::conditional_true(body_entry);
+            let when_false = EdgeTarget::conditional_false(next.point);
+            self.session.add_target_edge(builder, decision, when_true)?;
+            self.session
+                .add_target_edge(builder, decision, when_false)?;
+            self.record_guard(
+                builder,
+                decision,
+                GuardPredicate::ConstantBoolean { value: false },
+                None,
+                Some(when_true),
+                Some(when_false),
+            )?;
+            Some((first_entry, decision, condition))
+        } else {
+            None
+        };
+        let initial_destination = initial_target.map_or(
+            EdgeTarget::normal(if matches!(first_test, Some((_, true))) {
+                body_entry
+            } else {
+                loop_head
+            }),
+            |(entry, _, _)| EdgeTarget::normal(entry),
+        );
         let continue_target = update_entry.unwrap_or(loop_head);
         let loop_scope = builder.push_scope(
             Some(scope),
@@ -14186,17 +16194,22 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 continue_target,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
+
+        if let Some((first_entry, decision, condition)) = initial_target {
+            stack.push(Work::Expression {
+                node: condition,
+                entry: first_entry,
+                next: EdgeTarget::normal(decision),
+                scope: loop_scope,
+            });
+        }
 
         if let (Some(update), Some(update_entry)) = (update, update_entry) {
             stack.push(Work::Statement {
                 node: update,
                 entry: update_entry,
-                next: EdgeTarget {
-                    point: loop_head,
-                    kind: ControlEdgeKind::LoopBack,
-                }
-                .into(),
+                next: EdgeTarget::loop_back(loop_head).into(),
                 scope: loop_scope,
                 label: None,
             });
@@ -14206,10 +16219,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             entry: body_entry,
             next: update_entry
                 .map(EdgeTarget::normal)
-                .unwrap_or(EdgeTarget {
-                    point: loop_head,
-                    kind: ControlEdgeKind::LoopBack,
-                })
+                .unwrap_or(EdgeTarget::loop_back(loop_head))
                 .into(),
             scope: loop_scope,
             label: None,
@@ -14218,14 +16228,8 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             stack.push(Work::Condition {
                 node: condition,
                 entry: condition_entry,
-                when_true: EdgeTarget {
-                    point: body_entry,
-                    kind: ControlEdgeKind::ConditionalTrue,
-                },
-                when_false: EdgeTarget {
-                    point: next.point,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                },
+                when_true: EdgeTarget::conditional_true(body_entry),
+                when_false: EdgeTarget::conditional_false(next.point),
                 scope: loop_scope,
             });
         }
@@ -14233,7 +16237,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             stack.push(Work::Statement {
                 node: initializer,
                 entry,
-                next: initial_target.into(),
+                next: initial_destination.into(),
                 scope: loop_scope,
                 label: None,
             });
@@ -14304,7 +16308,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 continue_target: test,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         if iterable_storage != Some(GoStorageKind::Map) {
             self.session.record_gap(
                 builder,
@@ -14323,28 +16327,15 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         self.session.add_target_edge(
             builder,
             test,
-            EdgeTarget {
-                point: binding_entry.unwrap_or(body_entry),
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
+            EdgeTarget::conditional_true(binding_entry.unwrap_or(body_entry)),
         )?;
-        self.session.add_target_edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, test, EdgeTarget::conditional_false(next.point))?;
 
         stack.push(Work::Statement {
             node: body,
             entry: body_entry,
-            next: EdgeTarget {
-                point: test,
-                kind: ControlEdgeKind::LoopBack,
-            }
-            .into(),
+            next: EdgeTarget::loop_back(test).into(),
             scope: loop_scope,
             label: None,
         });
@@ -14510,6 +16501,36 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn emit_package_function_reference(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        result: ValueId,
+    ) -> Result<(), GoLoweringError> {
+        if let Some(target) = self.package_function_target(node) {
+            // The reference is a `CallableReference` row.
+            self.session
+                .footprint_consume_subtree(node, BranchClass::Identifier);
+            let metadata = self.metadata(entry)?;
+            self.append_effect(
+                builder,
+                entry,
+                SemanticEffect::CallableReference {
+                    result,
+                    callable: CallableValue {
+                        kind: CallableReferenceKind::Function,
+                        targets: CallableTargetResolution::Proven(CallableTarget::Local(target)),
+                        target_evidence: metadata.evidence,
+                        bound_receiver: None,
+                        environment: None,
+                    },
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     fn expression(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -14541,6 +16562,28 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             } else {
                 None
             };
+        if node.kind() == "identifier"
+            && !is_direct_call_function(node)
+            && node_text(self.prepared.source(), node).is_some_and(|name| {
+                self.binding_value(name, node.start_byte()).is_none()
+                    && !self.package_value_locators.contains_key(name)
+                    && !self.import_bindings.contains_key(name)
+                    && !self.package_functions.contains_key(name)
+            })
+            && !self.is_go_constant_value(node)
+            && !self.is_nonevaluated_literal_key(node)
+        {
+            self.session.add_gap_with_impacts_and_discharge(
+                builder,
+                entry,
+                SemanticGapSubject::Value(result),
+                SemanticCapability::LocalFlow,
+                SemanticGapImpacts::NONE,
+                SemanticGapKind::Unsupported,
+                SemanticGapDischarge::DataDependency,
+                "package value is not modeled in local flow",
+            )?;
+        }
         let predeclared_constant = matches!(node.kind(), "nil" | "true" | "false");
         if predeclared_constant {
             let disposition = match binding_read {
@@ -14568,26 +16611,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 .footprint_consume_subtree(node, BranchClass::Literal),
             None | Some(false) => {}
         }
-        if let Some(target) = self.package_function_target(node) {
-            // The reference is a `CallableReference` row.
-            self.session
-                .footprint_consume_subtree(node, BranchClass::Identifier);
-            let metadata = self.metadata(entry)?;
-            self.append_effect(
-                builder,
-                entry,
-                SemanticEffect::CallableReference {
-                    result,
-                    callable: CallableValue {
-                        kind: CallableReferenceKind::Function,
-                        targets: CallableTargetResolution::Proven(CallableTarget::Local(target)),
-                        target_evidence: metadata.evidence,
-                        bound_receiver: None,
-                        environment: None,
-                    },
-                },
-            )?;
-        }
+        self.emit_package_function_reference(builder, node, entry, result)?;
         if node.kind() == "selector_expression"
             && let Some(point) = self.selector_points.get(&node.id()).copied()
         {
@@ -14723,6 +16747,32 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 self.session
                     .add_allocation(builder, entry, result, AllocationKind::Object)?;
                 self.session.add_target_edge(builder, entry, next)
+            }
+            "call_expression"
+                if self.builtin_call_kind(node) == Some(GoBuiltinCall::New)
+                    && all_call_arguments(node).len() == 1 =>
+            {
+                let argument = go_call_argument_value_node(all_call_arguments(node)[0]);
+                let boundary = self.session.add_node_point(builder, node, Vec::new())?;
+                self.session
+                    .add_allocation(builder, boundary, result, AllocationKind::Object)?;
+                self.session.add_gap_with_impacts(
+                    builder,
+                    boundary,
+                    SemanticGapSubject::Value(result),
+                    SemanticCapability::Values,
+                    SemanticGapImpacts::single(SemanticGapImpact::ValueFlow),
+                    SemanticGapKind::Unknown,
+                    "Go 1.26 new(expr) initializer is not modeled",
+                )?;
+                self.session.add_target_edge(builder, boundary, next)?;
+                stack.push(Work::Expression {
+                    node: argument,
+                    entry,
+                    next: EdgeTarget::normal(boundary),
+                    scope,
+                });
+                Ok(())
             }
             "call_expression" if self.builtin_make_allocation_kind(node).is_some() => {
                 let kind = self
@@ -15108,29 +17158,12 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             "func_literal" => self.callable_expression(builder, node, entry, next),
             "binary_expression" if go_boolean_operator_kind(node).is_some() => {
                 let merge = self.session.add_node_point(builder, node, Vec::new())?;
-                // Both arms of the short circuit reconvene here, and the
-                // boolean this expression produces derives from whichever
-                // operands were evaluated to reach it.
-                let operands = runtime_expression_children(node)
-                    .into_iter()
-                    .map(|child| {
-                        self.expression_value(builder, child, self.expression_value_kind(child))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.session
-                    .append_language_defined_value_flows(builder, merge, operands, result)?;
                 self.session.add_target_edge(builder, merge, next)?;
                 stack.push(Work::Condition {
                     node,
                     entry,
-                    when_true: EdgeTarget {
-                        point: merge,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
-                    when_false: EdgeTarget {
-                        point: merge,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_true: EdgeTarget::conditional_true(merge),
+                    when_false: EdgeTarget::conditional_false(merge),
                     scope,
                 });
                 Ok(())
@@ -15166,6 +17199,13 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                             value: source,
                         },
                     )?;
+                    // The wrapper has its operand's static type. A written
+                    // type seen through the parentheses (an assertion, field
+                    // or index result) already classifies the wrapper, and
+                    // the operand's invalidation must not erase it.
+                    if self.expression_type_node(node, node.start_byte()).is_none() {
+                        self.static_type_copies.push((source, result));
+                    }
                     // Parentheses are a spelling, not an operation: the
                     // wrapper denotes the operand's own value, so a consumer
                     // that reads it reads the same object. Stating the
@@ -16062,7 +18102,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                             target: result,
                         },
                     )?;
-                } else {
+                } else if !go_operator_result_is_data_free(node) {
                     self.session
                         .append_language_defined_value_flows(builder, terminal, operands, result)?;
                 }
@@ -16692,6 +18732,10 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
     ) -> Result<LoweredCallOperands, GoLoweringError> {
         let function = required_field(node, "function")?;
         let direct_function = transparent_parenthesized_expression(function);
+        // Deferred calls record at registration; all other calls record here.
+        if capture.is_none() {
+            self.record_method_expression_gap(builder, node, invoke)?;
+        }
         let bound_method_value = (!is_spawned)
             .then(|| {
                 self.bound_method_value_calls
@@ -17138,14 +19182,8 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         };
         self.session
             .add_target_edge(builder, invoke, EdgeTarget::normal(normal))?;
-        self.session.add_target_edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
         self.session.add_target_edge(builder, normal, next)?;
         self.abrupt(
             builder,
@@ -17406,6 +19444,26 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             GoLiteralAggregateKind::NonMap => false,
             GoLiteralAggregateKind::Unknown => self.unknown_literal_key_is_runtime(key),
         }
+    }
+
+    fn is_nonevaluated_literal_key(&self, node: Node<'tree>) -> bool {
+        let mut current = node;
+        while let Some(parent) = current.parent() {
+            if parent.kind() == "keyed_element" && field_matches(parent, "key", current) {
+                return parent.parent().is_some_and(|body| {
+                    body.kind() == "literal_value"
+                        && self.literal_value_aggregate_kind(body) == GoLiteralAggregateKind::NonMap
+                });
+            }
+            if !matches!(
+                parent.kind(),
+                "literal_element" | "parenthesized_expression"
+            ) {
+                return false;
+            }
+            current = parent;
+        }
+        false
     }
 
     /// A qualified or otherwise unresolved composite type can be either a map
@@ -17705,26 +19763,68 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), GoLoweringError> {
         let node = literal.node;
+        let container_literal = literal.type_node.is_none_or(|type_node| {
+            matches!(
+                go_storage_kind_from_type(
+                    type_node,
+                    self.prepared.source(),
+                    self.named_type_definitions,
+                    node.start_byte(),
+                ),
+                Some(GoStorageKind::Array | GoStorageKind::Slice | GoStorageKind::Map)
+            )
+        });
+        let allocation = if container_literal {
+            let allocation =
+                self.session
+                    .add_node_value(builder, node, SemanticValueKind::Temporary)?;
+            self.static_type_copies.push((result, allocation));
+            allocation
+        } else {
+            result
+        };
         let kind = match literal.type_node.map(|node| node.kind()) {
             Some("slice_type") => AllocationKind::Slice,
             Some("array_type" | "implicit_length_array_type" | "map_type") => AllocationKind::Array,
             _ => AllocationKind::Object,
         };
-        self.session.add_allocation(builder, entry, result, kind)?;
+        self.session
+            .add_allocation(builder, entry, allocation, kind)?;
         self.session.footprint_refuse_node_for_scoped(node);
-        let children = runtime_expression_children(node);
-        self.note_deterministic_evaluation_order(builder, entry, node, &children)?;
-        let index_stores = self.composite_literal_index_stores(builder, entry, literal, result)?;
+        let index_stores =
+            self.composite_literal_index_stores(builder, entry, literal, allocation)?;
         let map_stores = if index_stores.is_none() {
-            self.composite_literal_map_stores(builder, entry, literal, result)?
+            self.composite_literal_map_stores(builder, entry, literal, allocation)?
         } else {
             None
         };
         let field_stores = if index_stores.is_none() && map_stores.is_none() {
-            self.composite_literal_field_stores(builder, entry, literal, result)?
+            self.composite_literal_field_stores(builder, entry, literal, allocation)?
         } else {
             None
         };
+        // Only a successfully resolved field layout proves these keys are
+        // labels. Unknown layouts may instead be maps with evaluated keys.
+        let children = if field_stores
+            .as_ref()
+            .is_some_and(|stores| !stores.is_empty())
+        {
+            literal
+                .body
+                .into_iter()
+                .flat_map(named_children)
+                .filter_map(|element| {
+                    if element.kind() == "keyed_element" {
+                        element.child_by_field_name("value")
+                    } else {
+                        Some(element)
+                    }
+                })
+                .collect()
+        } else {
+            runtime_expression_children(node)
+        };
+        self.note_deterministic_evaluation_order(builder, entry, node, &children)?;
         let aggregate_initializers =
             if index_stores.is_none() && map_stores.is_none() && field_stores.is_none() {
                 self.composite_literal_aggregate_initializers(builder, literal)?
@@ -17738,7 +19838,9 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             && aggregate_initializers.is_empty()
         {
             self.claim_composite_literal(literal, 0);
-            return self.schedule_expressions(builder, entry, &children, next, scope, stack);
+            if !container_literal {
+                return self.schedule_expressions(builder, entry, &children, next, scope, stack);
+            }
         }
         if let Some(stores) = field_stores.as_deref().filter(|stores| {
             stores
@@ -17769,7 +19871,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     builder,
                     terminal,
                     MemoryLocationKind::Index {
-                        base: result,
+                        base: allocation,
                         index: Some(index),
                         constant_index: Some(constant_index),
                         identity: IndexedLocationIdentity::Element,
@@ -17793,7 +19895,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 let (location, _index, exact) = self.index_memory_location(
                     builder,
                     terminal,
-                    result,
+                    allocation,
                     key,
                     IndexedLocationIdentity::Aggregate,
                     element_copy,
@@ -17810,8 +19912,53 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 )?;
             }
         }
-        if let Some(stores) = field_stores {
-            for store in stores {
+        if let Some(mut stores) = field_stores {
+            // An enclosing literal already emits this literal's leaf stores.
+            // Keep this allocation's direct stores and coverage, but do not
+            // flatten its children again. The outermost literal uses a worklist
+            // so nested input consumes linear rows and bounded call stack.
+            if self.inlined_struct_literals.contains(&node.id()) {
+                for store in &mut stores {
+                    store.inline_literal = None;
+                }
+            }
+            let mut pending: Vec<_> = stores
+                .into_iter()
+                .rev()
+                .map(|store| (allocation, store))
+                .collect();
+            while let Some((base, store)) = pending.pop() {
+                if let Some(nested) = store.inline_literal {
+                    // Children are scheduled only after the enclosing stores
+                    // are built, so the child's lowering sees this witness.
+                    self.inlined_struct_literals.insert(nested.node.id());
+                    let location = self.session.add_memory_location(
+                        builder,
+                        terminal,
+                        MemoryLocationKind::Field {
+                            base,
+                            member: store.member,
+                        },
+                    )?;
+                    let destination =
+                        self.value(builder, terminal, SemanticValueKind::Temporary)?;
+                    self.append_effect(
+                        builder,
+                        terminal,
+                        SemanticEffect::MemoryLoad {
+                            kind: MemoryAccessKind::Field,
+                            location,
+                            result: destination,
+                        },
+                    )?;
+                    if let Some(children) =
+                        self.composite_literal_field_stores(builder, terminal, nested, destination)?
+                    {
+                        pending
+                            .extend(children.into_iter().rev().map(|child| (destination, child)));
+                    }
+                    continue;
+                }
                 let value = if store.aggregate_copy {
                     let copied = self.session.add_node_value(
                         builder,
@@ -17846,7 +19993,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     builder,
                     terminal,
                     MemoryLocationKind::Field {
-                        base: result,
+                        base,
                         member: store.member,
                     },
                 )?;
@@ -17866,10 +20013,19 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 builder,
                 terminal,
                 SemanticEffect::AggregateInitializer {
-                    aggregate: result,
+                    aggregate: allocation,
                     selector: initializer.selector,
                     value: initializer.value,
                 },
+            )?;
+        }
+        if container_literal {
+            self.session.append_assignment_value_flow(
+                builder,
+                terminal,
+                ValueFlowKind::Local,
+                allocation,
+                result,
             )?;
         }
         self.session.add_target_edge(builder, terminal, next)?;
@@ -18372,9 +20528,12 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 return Ok(Some(Vec::new()));
             };
             let value_node = transparent_runtime_wrapper_child(value_node).unwrap_or(value_node);
+            let field = fields[field_index].clone();
+            let inline_literal = field.type_node.and_then(|field_type| {
+                self.inline_struct_literal(field_type, value_node, node.start_byte())
+            });
             let value =
                 self.expression_value(builder, value_node, self.expression_value_kind(value_node))?;
-            let field = fields[field_index].clone();
             let member = self.member_locator(field.anchor);
             let aggregate_copy = if let Some(field_storage) = field
                 .type_node
@@ -18394,6 +20553,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     && !self.type_is_interface(type_node, type_node.start_byte())
             });
             stores.push(GoCompositeLiteralStore {
+                inline_literal,
                 member,
                 source_node: value_node,
                 value,
@@ -18412,6 +20572,62 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             )?;
         }
         Ok(Some(stores))
+    }
+
+    /// The exact inline struct-literal case that can initialize a field in
+    /// place. Both the emitting literal and its nested child use this proof.
+    fn inline_struct_literal(
+        &self,
+        field_type: Node<'tree>,
+        value: Node<'tree>,
+        use_byte: usize,
+    ) -> Option<GoLiteralParts<'tree>> {
+        if value.has_error() || value.is_missing() {
+            return None;
+        }
+        let value = transparent_parenthesized_expression(value);
+        if value.kind() != "composite_literal" {
+            return None;
+        }
+        let literal_type = value.child_by_field_name("type")?;
+        let body = value.child_by_field_name("body")?;
+        let field_structure = self.file_underlying_type(field_type, use_byte)?;
+        // The in-place stores name members by the literal's declaration, so
+        // both types must share one struct declaration. Two structurally
+        // identical anonymous structs have different member anchors.
+        if value.has_error()
+            || body.has_error()
+            || body.is_missing()
+            || self.composite_field_storage(field_type)
+                != Some(GoCompositeFieldStorage::InlineAggregate)
+            || go_type_uses_generic(
+                literal_type,
+                self.prepared.source(),
+                self.named_type_definitions,
+                value.start_byte(),
+            )
+            || field_structure.kind() != "struct_type"
+            || self.file_underlying_type(literal_type, value.start_byte())? != field_structure
+            || !self.types_identical(
+                go_resolve_type_aliases(
+                    field_type,
+                    self.prepared.source(),
+                    self.named_type_definitions,
+                )?,
+                go_resolve_type_aliases(
+                    literal_type,
+                    self.prepared.source(),
+                    self.named_type_definitions,
+                )?,
+            )
+        {
+            return None;
+        }
+        Some(GoLiteralParts {
+            node: value,
+            type_node: Some(literal_type),
+            body: Some(body),
+        })
     }
 
     /// Preserve keyed operands when this file cannot resolve the aggregate's
@@ -18629,7 +20845,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     .resolve_completion(
                         scope,
                         &CompletionRequest::new(CompletionKind::Return, None),
-                    )
+                    )?
                     .ok_or_else(|| {
                         GoLoweringError::Invalid(
                             "Go fallthrough has no function return destination".into(),
@@ -18947,7 +21163,8 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         label: Option<&str>,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), GoLoweringError> {
-        let Some(route) = builder.resolve_completion(scope, &CompletionRequest::new(kind, label))
+        let Some(route) =
+            builder.resolve_completion(scope, &CompletionRequest::new(kind, label))?
         else {
             if matches!(kind, CompletionKind::Break | CompletionKind::Continue) {
                 let capability = if label.is_some() {
@@ -19037,6 +21254,16 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         point: ProgramPointId,
         effect: SemanticEffect,
     ) -> Result<(), GoLoweringError> {
+        debug_assert!(
+            !matches!(
+                effect,
+                SemanticEffect::MemoryStore {
+                    kind: MemoryAccessKind::LexicalCell,
+                    ..
+                }
+            ),
+            "use append_cell_store"
+        );
         self.session.append_effect(builder, point, effect)
     }
 
@@ -19084,7 +21311,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         detail: &str,
     ) -> Result<(), GoLoweringError> {
         let route = builder
-            .resolve_completion(scope, &CompletionRequest::new(CompletionKind::Throw, None))
+            .resolve_completion(scope, &CompletionRequest::new(CompletionKind::Throw, None))?
             .expect("a Go evaluation scope must resolve panic completion");
         let discharge = if builder.cleanup_regions(&route).next().is_none() {
             SemanticGapDischarge::NonRejoiningExceptionalExit
@@ -19375,68 +21602,21 @@ fn is_direct_call_function(node: Node<'_>) -> bool {
 
 use brokk_bifrost_core::analyzer::tree_walk::has_child_of_kind as direct_child_kind;
 
-fn go_boolean_operator_kind(node: Node<'_>) -> Option<&'static str> {
-    brokk_bifrost_core::analyzer::structural::adapter_helpers::short_circuit_operator(node)
+const GO_BOOLEAN_OPERATOR_RESULT: &str = "go.boolean_operator_result";
+
+fn go_operator_result_is_data_free(node: Node<'_>) -> bool {
+    match node.kind() {
+        "binary_expression" => matches!(
+            node.child_by_field_name("operator").map(|op| op.kind()),
+            Some("==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||")
+        ),
+        "unary_expression" => unary_operator_kind(node) == Some("!"),
+        _ => false,
+    }
 }
 
-/// Whether a Go `for` clause is known to enter its body before its first
-/// condition check.
-///
-/// This is intentionally limited to the structured form used by the
-/// language's ordinary counted loops. Unknown expressions, multiple bindings,
-/// and all other loop shapes retain the shared zero-trip approximation.
-fn go_for_clause_has_first_iteration(
-    source: &str,
-    initializer: Option<Node<'_>>,
-    condition: Option<Node<'_>>,
-    update: Option<Node<'_>>,
-) -> bool {
-    let (Some(initializer), Some(condition), Some(update)) = (initializer, condition, update)
-    else {
-        return false;
-    };
-    if initializer.kind() != "short_var_declaration"
-        || update.kind() != "inc_statement"
-        || condition.kind() != "binary_expression"
-        || condition
-            .child_by_field_name("operator")
-            .is_none_or(|operator| operator.kind() != "<")
-    {
-        return false;
-    }
-    let Some(counter) = initializer
-        .child_by_field_name("left")
-        .and_then(single_expression_node)
-        .filter(|node| node.kind() == "identifier")
-    else {
-        return false;
-    };
-    let Some(start) = initializer
-        .child_by_field_name("right")
-        .and_then(single_expression_node)
-        .and_then(|node| integer_literal_value(source, node))
-    else {
-        return false;
-    };
-    let Some(left) = condition
-        .child_by_field_name("left")
-        .filter(|node| node.kind() == "identifier")
-    else {
-        return false;
-    };
-    let Some(limit) = condition
-        .child_by_field_name("right")
-        .and_then(|node| integer_literal_value(source, node))
-    else {
-        return false;
-    };
-    let Some(incremented) = first_named_child(update).filter(|node| node.kind() == "identifier")
-    else {
-        return false;
-    };
-    node_text(source, counter) == node_text(source, left)
-        && node_text(source, counter) == node_text(source, incremented)
-        && start < limit
+fn go_boolean_operator_kind(node: Node<'_>) -> Option<&'static str> {
+    brokk_bifrost_core::analyzer::structural::adapter_helpers::short_circuit_operator(node)
 }
 
 fn single_expression_node(node: Node<'_>) -> Option<Node<'_>> {
@@ -19446,14 +21626,6 @@ fn single_expression_node(node: Node<'_>) -> Option<Node<'_>> {
     } else {
         Some(node)
     }
-}
-
-fn integer_literal_value(source: &str, node: Node<'_>) -> Option<i64> {
-    brokk_bifrost_analysis::analyzer::common::integer_literal_value_with_kind(
-        source,
-        node,
-        "int_literal",
-    )
 }
 
 fn unary_operator_kind(node: Node<'_>) -> Option<&str> {
@@ -19685,6 +21857,7 @@ struct GoLiteralParts<'tree> {
 }
 
 struct GoCompositeLiteralStore<'tree> {
+    inline_literal: Option<GoLiteralParts<'tree>>,
     member: SemanticLocator,
     source_node: Node<'tree>,
     value: ValueId,
@@ -19948,7 +22121,7 @@ fn go_var_specs(node: Node<'_>) -> Vec<Node<'_>> {
 
 /// The value expression one declared name receives its facts from.
 ///
-/// Comma-ok assertions and map reads supply two names from one written
+/// Comma-ok assertions, map reads, and receives supply two names from one written
 /// expression. The first name receives the payload facts and the presence
 /// name receives no payload fact at all, so
 /// every consumer of a declaration's result types and storage kinds asks
@@ -19968,14 +22141,14 @@ fn go_declaration_value_for_index<'tree>(
 }
 
 /// Whether one written value supplies two declared names through the
-/// comma-ok assertion or map lookup.
+/// comma-ok assertion, map lookup, or channel receive.
 fn go_declaration_is_comma_ok(names_len: usize, values: &[Node<'_>]) -> bool {
     names_len == 2
         && go_single_value_expression(values).is_some_and(|value| {
             matches!(
                 value.kind(),
                 "type_assertion_expression" | "index_expression"
-            )
+            ) || value.kind() == "unary_expression" && unary_operator_kind(value) == Some("<-")
         })
 }
 
@@ -20157,6 +22330,523 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#18955: Go builtins and tuple targets consumed undefined temporaries")]
+    fn builtin_and_tuple_results_have_definitions() {
+        let source = r#"package p
+var globalA, globalB string
+type LocalType struct{}
+func single() int { return 1 }
+func pair() (float64, float64) { return 1, 2 }
+func varResults(ch chan int, m map[int]int, x any) {
+    var v, ok = <-ch
+    var a, b = m[0]
+    var c, d = x.(int)
+    use(v, ok, a, b, c, d)
+}
+func typeNew[T any]() { a := new(T); b := new(LocalType); _, _ = a, b }
+func pointerPairs(p, q *int) { single := p; p2, q2 := p, q; _, _, _ = single, p2, q2 }
+func globalSwap() { globalA, globalB = globalB, globalA }
+func run(x string, xs []string, ch chan string, field Missing) {
+    a, b := x, x
+    a, b = b, a
+    a, b = f(), f()
+    n := len(xs); c := cap(xs); n = copy(xs, xs)
+    dst := make([]string, 2); src := make([]string, 2); count := copy(dst, src)
+    m := min(a, b); z := max(a, b)
+    cx := complex(1, 2); re := real(cx); im := imag(cx)
+    p := new(0); q := new(-1); r := new(f())
+    cspread := complex(parts()); cp := copy(buffers()); mn := min(pkg.F())
+    s := min(single()); cpair := complex(pair())
+    v, ok := field.m[x]; w, ready := <-ch
+    g, gok := pkg.F[T](x)
+    rec := recover()
+    use(n, c, count, m, z, re, im, p, q, r, v, ok, w, ready, g, gok, rec, cspread, cp, mn, s, cpair)
+}
+"#;
+        let tree = brokk_bifrost_go::parse::parse_go(source).expect("Go parse");
+        let prepared = crate::analyzer::prepared_go_test_syntax(source, tree);
+        let file = ProjectFile::new(std::env::temp_dir(), "fixture.go");
+        let SemanticOutcome::Complete {
+            value: procedures, ..
+        } = GoSemanticLowerer
+            .lower(
+                &file,
+                &prepared,
+                &SemanticBudget::default(),
+                &CancellationToken::default(),
+                &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+            )
+            .expect("Go lowering succeeds")
+        else {
+            panic!("lowering must complete")
+        };
+        assert!(!procedures.is_empty());
+        for procedure in &procedures {
+            let missing =
+                brokk_bifrost_semantic::analyzer::semantic::ir::uncovered_consumed_temporaries(
+                    procedure,
+                    &[],
+                );
+            assert!(
+                missing.is_empty(),
+                "{missing:?} values={:?}",
+                missing
+                    .iter()
+                    .map(|r| (
+                        r.value,
+                        source_text(source, value_source_span(procedure, r.value))
+                    ))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let type_new = named_procedure(&procedures, "typeNew");
+        assert_eq!(type_new.allocations.len(), 2);
+        assert!(
+            type_new
+                .gaps
+                .iter()
+                .all(|gap| !matches!(gap.subject, SemanticGapSubject::Value(_))),
+            "type arguments need no initializer gap: {:?}",
+            type_new.gaps
+        );
+        let var_results = named_procedure(&procedures, "varResults");
+        assert!(!var_results.gaps.iter().any(|gap| gap.detail.as_ref() == "Go multi-name, tuple, and multi-result var initialization flow is not yet lowered"));
+        let received = var_results
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .find_map(|event| match event.effect {
+                SemanticEffect::Synchronization {
+                    operation: SynchronizationOperation::ChannelReceive,
+                    payload: Some(SynchronizationPayload::Receive { result }),
+                    ..
+                } => Some(result),
+                _ => None,
+            })
+            .expect("receive is lowered");
+        let v = var_results
+            .values
+            .iter()
+            .find(|value| {
+                value.kind == SemanticValueKind::Local
+                    && source_text(source, value_source_span(var_results, value.id)) == "v"
+            })
+            .expect("v binding")
+            .id;
+        assert!(var_results.points.iter().flat_map(|point| &point.events).any(|event| matches!(event.effect, SemanticEffect::Assignment { target, value } if target == v && value == received)), "v binds the receive result");
+        let pointers = named_procedure(&procedures, "pointerPairs");
+        let flow_kind = |name: &str| {
+            let target = pointers
+                .values
+                .iter()
+                .find(|value| {
+                    value.kind == SemanticValueKind::Local
+                        && source_text(source, value_source_span(pointers, value.id)) == name
+                })
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .id;
+            let assignment = pointers
+                .points
+                .iter()
+                .flat_map(|point| &point.events)
+                .find_map(|event| match event.effect {
+                    SemanticEffect::Assignment {
+                        target: actual,
+                        value,
+                    } if actual == target => Some(value),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing direct assignment for {name}"));
+            pointers
+                .points
+                .iter()
+                .flat_map(|point| &point.events)
+                .find_map(|event| match event.effect {
+                    SemanticEffect::ValueFlow {
+                        kind,
+                        source,
+                        target: actual,
+                    } if actual == target && source == assignment => Some(kind),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing direct flow for {name}"))
+        };
+        assert_eq!(flow_kind("p2"), flow_kind("single"));
+        assert_eq!(flow_kind("q2"), flow_kind("single"));
+        let global = named_procedure(&procedures, "globalSwap");
+        let global_writes = global
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .filter(|event| {
+                matches!(
+                    event.effect,
+                    SemanticEffect::MemoryStore {
+                        kind: MemoryAccessKind::Static,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            global_writes, 2,
+            "both package-level tuple writes must be retained"
+        );
+        let run = named_procedure(&procedures, "run");
+        for (site, detail) in [
+            ("new(0)", "Go 1.26 new(expr) initializer is not modeled"),
+            ("new(-1)", "Go 1.26 new(expr) initializer is not modeled"),
+            ("new(f())", "Go 1.26 new(expr) initializer is not modeled"),
+            (
+                "complex(parts())",
+                "Go builtin spread argument is not modeled",
+            ),
+            (
+                "copy(buffers())",
+                "Go builtin spread argument is not modeled",
+            ),
+            ("min(pkg.F())", "Go builtin spread argument is not modeled"),
+        ] {
+            assert!(run.gaps.iter().any(|gap| matches!(gap.subject, SemanticGapSubject::Value(value) if source_text(source, value_source_span(run, value)) == site) && gap.detail.as_ref() == detail && gap.kind == SemanticGapKind::Unknown), "missing exact gap for {site}");
+        }
+        for callee in ["f", "parts", "buffers", "pair", "single"] {
+            assert!(
+                run.call_sites
+                    .iter()
+                    .any(|call| source_text(source, value_source_span(run, call.callee)) == callee),
+                "missing operand call {callee}"
+            );
+        }
+        for (site, count) in [("min(single())", 1), ("complex(pair())", 2)] {
+            let result = run
+                .values
+                .iter()
+                .find(|v| source_text(source, value_source_span(run, v.id)) == site)
+                .expect("builtin result")
+                .id;
+            assert!(
+                !run.gaps
+                    .iter()
+                    .any(|gap| gap.subject == SemanticGapSubject::Value(result)),
+                "unexpected gap for {site}"
+            );
+            let flows = run.points.iter().flat_map(|point| &point.events).filter(|event| matches!(event.effect, SemanticEffect::ValueFlow { kind: ValueFlowKind::LanguageDefined, target, .. } if target == result)).count();
+            assert_eq!(flows, count, "result flows for {site}");
+        }
+        for (detail, count) in [
+            ("Go 1.26 new(expr) initializer is not modeled", 3),
+            ("Go builtin spread argument is not modeled", 3),
+        ] {
+            let gaps = run
+                .gaps
+                .iter()
+                .filter(|gap| {
+                    gap.detail.as_ref() == detail
+                        && matches!(gap.subject, SemanticGapSubject::Value(_))
+                        && gap.capability == SemanticCapability::Values
+                        && gap.impacts.contains(SemanticGapImpact::ValueFlow)
+                })
+                .count();
+            assert_eq!(gaps, count, "{detail}");
+        }
+        assert!(run.gaps.iter().any(|gap| gap.detail.as_ref()
+            == "Go builtin spread destination memory effect is not modeled"
+            && gap.capability == SemanticCapability::IndexMemory
+            && gap.impacts.contains(SemanticGapImpact::HeapWrite)));
+        for detail in [
+            "Go recover panic transport is not modeled",
+            "Go tuple result is unknown",
+        ] {
+            assert!(
+                run.gaps.iter().any(|gap| gap.detail.as_ref() == detail
+                    && matches!(gap.subject, SemanticGapSubject::Value(_))
+                    && gap.impacts.contains(SemanticGapImpact::ValueFlow)),
+                "missing {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn comma_ok_receive_var_keeps_payload_type_off_presence() {
+        const SOURCE: &str = r#"package p
+ type Cell struct{}
+ func run(ch chan *Cell) {
+     var payload, present = (<-ch)
+     var boxedPayload any = payload
+     var boxedPresence any = present
+     use(boxedPayload, boxedPresence)
+ }
+ func typed(ch chan *Cell) {
+     var payload, present any = (<-ch)
+     use(payload, present)
+ }
+"#;
+        let procedures = lower_fixture(SOURCE);
+        let run = named_procedure(&procedures, "run");
+        let boxed_sources = run
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .filter_map(|event| match event.effect {
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::ReferenceBoxing,
+                    source,
+                    ..
+                } => Some(source_text(SOURCE, value_source_span(run, source))),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            boxed_sources,
+            ["payload"],
+            "only the pointer payload is reference boxed"
+        );
+        assert!(
+            brokk_bifrost_semantic::analyzer::semantic::ir::uncovered_consumed_temporaries(
+                run,
+                &[]
+            )
+            .is_empty()
+        );
+        let typed = named_procedure(&procedures, "typed");
+        let received = typed
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .find_map(|event| match event.effect {
+                SemanticEffect::Synchronization {
+                    operation: SynchronizationOperation::ChannelReceive,
+                    payload: Some(SynchronizationPayload::Receive { result }),
+                    ..
+                } => Some(result),
+                _ => None,
+            })
+            .expect("the typed var evaluates the receive");
+        let boxed = typed
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .filter_map(|event| match event.effect {
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::ReferenceBoxing,
+                    source,
+                    ..
+                } => Some(source),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            boxed,
+            [received],
+            "only the receive payload is reference boxed"
+        );
+        assert!(
+            brokk_bifrost_semantic::analyzer::semantic::ir::uncovered_consumed_temporaries(
+                typed,
+                &[]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    #[hardwon("#18318: struct field labels were lowered as reads of package variables")]
+    fn struct_literal_keys_are_not_static_reads() {
+        const SOURCE: &str = r#"package p
+var Field = 0
+type T struct { Field int }
+func structs() { _ = T{Field: 1}; _ = &T{Field: 2}; _ = []T{{Field: 3}}; _ = []*T{{Field: 4}} }
+func maps() { _ = map[int]int{Field: 1} }
+func indexes() { _ = []int{Field: 1} }
+func unknown() { _ = other.Type{Field: 1} }
+"#;
+        let procedures = lower_fixture(SOURCE);
+        let static_loads = |name| {
+            let procedure = named_procedure(&procedures, name);
+            procedure
+                .points
+                .iter()
+                .flat_map(|point| &point.events)
+                .filter(|event| {
+                    matches!(
+                        event.effect,
+                        SemanticEffect::MemoryLoad {
+                            kind: MemoryAccessKind::Static,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        let procedure = named_procedure(&procedures, "structs");
+        let field_stores = procedure
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .filter(|event| {
+                matches!(
+                    event.effect,
+                    SemanticEffect::MemoryStore {
+                        kind: MemoryAccessKind::Field,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            field_stores >= 4,
+            "struct lowering must run: {field_stores}"
+        );
+        assert_eq!(static_loads("structs"), 0);
+        assert_eq!(static_loads("maps"), 1);
+        assert_eq!(static_loads("indexes"), 1);
+        assert_eq!(static_loads("unknown"), 1);
+    }
+
+    #[test]
+    #[hardwon("#17795: boolean operator results were consumed without a definition after #17532")]
+    fn boolean_results_have_strict_temporary_coverage() {
+        let source = "package p\nfunc f(a, b int, x, y bool) bool { cmp := a < b; eq := a == b; neg := !x; both := x && y; either := x || y; if a == b { return eq }; return cmp && eq && neg && both && either }";
+        let parts = lower_fixture(source);
+        let f = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        assert!(f.values.iter().any(|value| matches!(
+            &value.kind,
+            SemanticValueKind::LanguageDefined(name) if name.as_ref() == GO_BOOLEAN_OPERATOR_RESULT
+        )));
+        assert!(
+            f.strict_temporary_census().is_empty(),
+            "{:?}",
+            f.strict_temporary_census()
+        );
+    }
+
+    #[test]
+    #[hardwon("#17795: package constant reads were consumed without a value definition")]
+    fn package_values_have_strict_temporary_coverage() {
+        let source = "package p\nconst divisor = 2\nvar mutable = 3\nfunc f() int { return 10 / divisor + mutable + missing }";
+        let parts = lower_fixture(source);
+        let f = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        assert!(
+            f.strict_temporary_census().is_empty(),
+            "{:?}",
+            f.strict_temporary_census()
+        );
+        let value_text = |v: &SemanticValue| {
+            let span = f.source_mappings[v.source.index()].locator.anchor().span();
+            &source[span.start_byte() as usize..span.end_byte() as usize]
+        };
+        assert!(
+            f.values
+                .iter()
+                .any(|v| value_text(v) == "divisor" && v.kind == SemanticValueKind::Constant)
+        );
+        assert!(f.gaps.iter().any(|gap| match gap.subject {
+            SemanticGapSubject::Value(id) =>
+                value_text(&f.values[id.index()]) == "missing"
+                    && gap.discharge == SemanticGapDischarge::DataDependency,
+            _ => false,
+        }));
+        let mutable = f
+            .values
+            .iter()
+            .find(|v| value_text(v) == "mutable")
+            .unwrap()
+            .id;
+        assert!(f.points.iter().flat_map(|p| &p.events).any(|e| matches!(
+            e.effect, SemanticEffect::MemoryLoad { kind: MemoryAccessKind::Static, result, .. } if result == mutable
+        )));
+        assert!(
+            !f.gaps
+                .iter()
+                .any(|g| matches!(g.subject, SemanticGapSubject::Value(v) if v == mutable))
+        );
+    }
+
+    #[test]
+    #[hardwon("#9440: exact Go source was copied before execution memory admission")]
+    fn exact_go_source_refuses_before_copy() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits;
+
+        let source = "package pkg\nfunc F() {}\n";
+        let root = brokk_bifrost_core::test_support::absolute_test_root("go-exact-source");
+        let file = ProjectFile::new(root.clone(), "pkg.go");
+        let artifact = ExactArtifact::from_source_entries(
+            root.clone(),
+            vec![("pkg.go".to_owned(), source.as_bytes().to_vec())],
+            8,
+            &ArtifactProducerLimits::default(),
+        )
+        .expect("valid source artifact");
+        let package = super::super::GoPinnedPackage {
+            import_path: "example.test/pkg".to_owned(),
+            name: "pkg".to_owned(),
+            files: vec!["pkg.go".to_owned()],
+        };
+        let memory = ExecutionMemoryBudget::new(0, None);
+        let mut budget = SemanticBudget::default().with_execution_memory(Arc::clone(&memory));
+        let cancellation = CancellationToken::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let result = lower_exact_go_file(
+            &file,
+            WorkspaceMountId::from_root(file.root()),
+            source,
+            &artifact,
+            &package,
+            &mut request,
+        );
+        let Err(SemanticProviderError::Memory(refusal)) = result else {
+            panic!("the source allocation must be refused: {result:?}");
+        };
+        assert!(refusal.attempted_bytes >= source.len());
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn deeply_nested_new_expression_lowering_uses_bounded_stack() {
+        const DEPTH: usize = 128;
+        let expression = format!("{}value{}", "new(".repeat(DEPTH), ")".repeat(DEPTH));
+        let source =
+            format!("package p\nfunc run(value int) {{ result := {expression}; _ = result }}\n");
+        std::thread::Builder::new()
+            .name("deep-go-new".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let tree = brokk_bifrost_go::parse::parse_go(&source).expect("Go parse");
+                assert!(!tree.root_node().has_error(), "nested new must parse");
+                let prepared = crate::analyzer::prepared_go_test_syntax(&source, tree);
+                let file = ProjectFile::new(std::env::temp_dir(), "fixture.go");
+                let SemanticOutcome::Complete {
+                    value: procedures, ..
+                } = GoSemanticLowerer
+                    .lower(
+                        &file,
+                        &prepared,
+                        &SemanticBudget::default(),
+                        &CancellationToken::default(),
+                        &brokk_bifrost_core::retention_budget::RetentionBudget::new(
+                            64 * 1024 * 1024,
+                        ),
+                    )
+                    .expect("Go lowering succeeds")
+                else {
+                    panic!("nested lowering must complete")
+                };
+                let run = named_procedure(&procedures, "run");
+                assert_eq!(run.allocations.len(), DEPTH, "all nested calls are lowered");
+            })
+            .expect("spawn bounded-stack lowering")
+            .join()
+            .expect("nested new lowering must not overflow its stack");
+    }
+
+    #[test]
     #[hardwon("#11351: 512 nested parenthesized expressions exhausted the parse-worker stack")]
     fn deeply_parenthesized_receiver_lowering_uses_bounded_stack() {
         const DEPTH: usize = 512;
@@ -20176,6 +22866,50 @@ mod tests {
             .expect("spawn a bounded-stack lowering thread")
             .join()
             .expect("deeply parenthesized lowering must not overflow its stack");
+    }
+
+    #[test]
+    #[hardwon("#17467: flattening every nested literal emitted quadratic semantic locations")]
+    fn nested_struct_literal_locations_grow_linearly() {
+        fn locations(depth: usize, wrapper: (&str, &str)) -> usize {
+            let mut source = String::from("package main\n");
+            for index in 0..depth {
+                source.push_str(&format!("type T{index} struct {{ B T{} }}\n", index + 1));
+            }
+            source.push_str(&format!(
+                "type T{depth} struct {{ V string }}\nfunc run() {{ _ = "
+            ));
+            for index in 0..depth {
+                source.push_str(&format!("T{index}{{B:{}", wrapper.0));
+            }
+            source.push_str(&format!("T{depth}{{V:\"value\"}}"));
+            source.push_str(&format!("{}}}", wrapper.1).repeat(depth));
+            source.push_str(" }\n");
+            let procedures = lower_fixture(&source);
+            let run = procedures
+                .iter()
+                .find(|procedure| {
+                    procedure
+                        .locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|segment| segment.name())
+                        == Some("run")
+                })
+                .expect("run is lowered");
+            run.memory_locations.len()
+        }
+        for wrapper in [("", ""), ("(", ")")] {
+            let small = locations(32, wrapper);
+            let large = locations(64, wrapper);
+            eprintln!("nested literal locations {wrapper:?}: depth 32={small}, depth 64={large}");
+            assert!(small > 32, "the nested literal must be lowered: {small}");
+            assert!(
+                large <= 3 * small,
+                "locations must grow linearly {wrapper:?}: depth 32={small}, depth 64={large}"
+            );
+        }
     }
 
     #[test]
@@ -20287,21 +23021,11 @@ func Shift(a, n int) int { return a << n }\n";
         // Returns, `if`, short variable declarations, plain assignments,
         // identifier reads that lowered a row, literals, `nil`, `true`,
         // parenthesized, binary and unary (other than `&`, `*` and `<-`)
-        // expressions are fully claimed. A name this file does not declare
-        // lowers to a static load row, so its read is claimed. Every other
-        // node and a read that lowers no row (a constant) refuses the boundary,
-        // and a tuple initialization refuses through its gap.
+        // expressions are fully claimed. Every other node and a read that
+        // lowers no row (a constant) refuses the boundary. An unseen package
+        // declaration also stays open even though its static load is retained.
         for name in [
-            "One",
-            "Two",
-            "Chain",
-            "Guard",
-            "Negated",
-            "Scalars",
-            "Reassign",
-            "Boolean",
-            "Undeclared",
-            "Address",
+            "One", "Two", "Chain", "Guard", "Negated", "Scalars", "Reassign", "Boolean", "Address",
         ] {
             assert_eq!(
                 coverage(name).boundary,
@@ -20310,6 +23034,10 @@ func Shift(a, n int) int { return a << n }\n";
                 coverage(name)
             );
         }
+        assert_eq!(
+            coverage("Undeclared").boundary,
+            Err(FootprintRefusal::RelevantGap)
+        );
         for name in [
             "Pointer",
             "Receive",
@@ -20323,10 +23051,7 @@ func Shift(a, n int) int { return a << n }\n";
                 "{name}"
             );
         }
-        assert_eq!(
-            coverage("Tuple").boundary,
-            Err(FootprintRefusal::RelevantGap)
-        );
+        assert_eq!(coverage("Tuple").boundary, Ok(()));
 
         // A node with an effect that no row or gap represents stays
         // unclaimed. Comparing two interface values panics when they hold the
@@ -20799,6 +23524,140 @@ func DeferredLiteral(r *R) { defer func() { Use(r) }() }\n";
     }
 
     #[test]
+    fn select_receive_shadow_does_not_hide_a_write_from_a_closure_guard() {
+        const SOURCE: &str = r#"package main
+func run(ch chan int) {
+    x := 0
+    select {
+    case x := <-ch:
+        _ = x
+    default:
+        x = 1
+    }
+    func() { if x == 1 { sink() } }()
+}
+"#;
+        let procedures = lower_fixture(SOURCE);
+        let closure = procedures
+            .iter()
+            .find(|procedure| procedure.lexical_parent.is_some())
+            .expect("closure must be lowered");
+        assert!(
+            !closure.guard_facts.is_empty(),
+            "closure condition must be lowered"
+        );
+        assert!(
+            closure
+                .guard_facts
+                .iter()
+                .all(|guard| !matches!(guard.predicate, GuardPredicate::ConstantBoolean { .. })),
+            "select write must keep the guard unknown: {:#?}",
+            closure.guard_facts
+        );
+    }
+
+    #[test]
+    fn address_place_marks_base_but_not_index_reads() {
+        const SOURCE: &str = r#"package main
+func nested() {
+    x := 0
+    p := &*(&*(&x))
+    *p = 1
+    if x == 1 { sink() }
+}
+func indexed() {
+    i := 0
+    a := [1]int{0}
+    _ = &a[i]
+    if i != 0 { sink() }
+}
+"#;
+        let procedures = lower_fixture(SOURCE);
+        let nested = named_procedure(&procedures, "nested");
+        assert!(!nested.guard_facts.is_empty());
+        assert!(
+            nested
+                .guard_facts
+                .iter()
+                .all(|guard| !matches!(guard.predicate, GuardPredicate::ConstantBoolean { .. }))
+        );
+        let indexed = named_procedure(&procedures, "indexed");
+        assert!(indexed.guard_facts.iter().any(|guard| matches!(
+            guard.predicate,
+            GuardPredicate::ConstantBoolean { value: false }
+        )));
+    }
+
+    #[test]
+    fn generic_type_binders_do_not_inherit_predeclared_integer_widths() {
+        const SOURCE: &str = r#"package main
+func genericShadow[int ~uint8]() {
+    var x int = 1
+    if ^x == 254 { sink() }
+}
+type Box[T ~uint8] struct{}
+func (b Box[int]) receiverShadow() {
+    var x int = 1
+    if ^x == 254 { sink() }
+}
+func localTypeShadow() {
+    type int uint8
+    var x int = 1
+    if ^x == 254 { sink() }
+}
+func genericOuter[int ~uint8]() {
+    func() { var x int = 1; if ^x == 254 { sink() } }()
+}
+func genericIndependent[T any]() {
+    var x uint8 = 1
+    if x + 1 != 2 { sink() }
+}
+"#;
+        let procedures = lower_fixture(SOURCE);
+        for name in ["genericShadow", "receiverShadow", "localTypeShadow"] {
+            let procedure = named_procedure(&procedures, name);
+            assert!(
+                !procedure.guard_facts.is_empty(),
+                "{name}: no condition guard"
+            );
+            assert!(
+                procedure.guard_facts.iter().all(|guard| !matches!(
+                    guard.predicate,
+                    GuardPredicate::ConstantBoolean { .. }
+                )),
+                "{name}: {:#?}",
+                procedure.guard_facts
+            );
+        }
+        let nested = procedures
+            .iter()
+            .find(|procedure| procedure.lexical_parent.is_some())
+            .expect("generic closure must be lowered");
+        assert!(
+            !nested.guard_facts.is_empty(),
+            "generic closure: no condition guard"
+        );
+        assert!(
+            nested
+                .guard_facts
+                .iter()
+                .all(|guard| !matches!(guard.predicate, GuardPredicate::ConstantBoolean { .. })),
+            "generic closure: {:#?}",
+            nested.guard_facts
+        );
+        let procedure = named_procedure(&procedures, "genericIndependent");
+        assert!(
+            procedure.guard_facts.iter().any(|guard| matches!(
+                guard.predicate,
+                GuardPredicate::ConstantBoolean { value: false }
+            ) && guard.true_arm.is_some()
+                && guard.false_arm.is_some()),
+            "{:#?}",
+            procedure.guard_facts
+        );
+    }
+
+    #[test]
     fn direct_multi_result_returns_preserve_call_result_ordinals() {
         const SOURCE: &str = r#"package main
 type cell struct{}
@@ -20874,29 +23733,182 @@ func namedForward(first, second *cell) (returnedFirst *cell, returnedSecond *cel
             .flat_map(|point| &point.events)
             .filter_map(|event| match event.effect {
                 SemanticEffect::ValueFlow {
-                    kind: ValueFlowKind::LanguageDefined,
+                    kind: ValueFlowKind::IndexedReturn { ordinal },
                     source,
-                    target,
-                } if named.values[target.index()].kind == SemanticValueKind::Return => {
-                    Some((source, target))
-                }
+                    ..
+                } => Some((ordinal, source)),
                 _ => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(
-            returned
-                .iter()
-                .map(|(source, _)| *source)
-                .collect::<HashSet<_>>(),
-            call.normal_results.iter().copied().collect::<HashSet<_>>(),
-            "named results retain both call-result dependencies"
+            returned,
+            vec![(0, call.normal_results[0]), (1, call.normal_results[1])]
         );
-        assert!(returned.iter().all(|(_, target)| {
-            named.gaps.iter().any(|gap| {
-                gap.subject == SemanticGapSubject::Value(*target)
-                    && gap.capability == SemanticCapability::ReturnFlow
-            })
-        }));
+        assert!(
+            named
+                .gaps
+                .iter()
+                .all(|gap| gap.capability != SemanticCapability::ReturnFlow)
+        );
+    }
+
+    #[test]
+    #[hardwon("#17464: named result ports must not bypass implicit boxing conversions")]
+    fn named_return_conversions_remain_open() {
+        const SOURCE: &str = r#"package main
+ type cell struct{}
+ func single(p *cell) (out any) { return p }
+ func tuple(p *cell) (out any, other string) { return p, "safe" }
+ func helper(p *cell) (*cell, string) { return p, "safe" }
+ func forward(p *cell) (out any, other string) { return helper(p) }
+ "#;
+        let procedures = lower_fixture(SOURCE);
+        for name in ["single", "tuple", "forward"] {
+            let procedure = named_procedure(&procedures, name);
+            let returns: Vec<_> = procedure
+                .points
+                .iter()
+                .flat_map(|point| &point.events)
+                .filter_map(|event| match event.effect {
+                    SemanticEffect::ValueFlow { kind, target, .. }
+                        if procedure.values[target.index()].kind == SemanticValueKind::Return =>
+                    {
+                        Some((kind, target))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !returns.is_empty(),
+                "{name} must publish return dependencies"
+            );
+            for (kind, target) in returns {
+                assert_eq!(kind, ValueFlowKind::LanguageDefined, "{name}");
+                assert!(
+                    procedure
+                        .gaps
+                        .iter()
+                        .any(|gap| gap.subject == SemanticGapSubject::Value(target)
+                            && gap.capability == SemanticCapability::ReturnFlow),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#17464: naked named single return must publish its return event value")]
+    fn naked_named_return_events_match_explicit_returns() {
+        const SOURCE: &str = r#"package main
+ type cell struct{}
+ func naked() (out *cell) { out = &cell{}; return }
+ func explicit() (out *cell) { out = &cell{}; return out }
+ func nakedPair() (a, b *cell) { return }
+ func explicitPair() (*cell, *cell) { return nil, nil }
+ "#;
+        let procedures = lower_fixture(SOURCE);
+        for name in ["naked", "explicit"] {
+            let procedure = named_procedure(&procedures, name);
+            let events: Vec<_> = procedure
+                .points
+                .iter()
+                .flat_map(|point| &point.events)
+                .collect();
+            let targets: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event.effect {
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Return,
+                        target,
+                        ..
+                    } => Some(target),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(targets.len(), 1, "{name}");
+            assert!(
+                events.iter().any(|event| matches!(event.effect,
+                SemanticEffect::ProcedureReturn { value: Some(value) } if value == targets[0])),
+                "{name}"
+            );
+        }
+        for name in ["nakedPair", "explicitPair"] {
+            let procedure = named_procedure(&procedures, name);
+            assert!(
+                procedure
+                    .points
+                    .iter()
+                    .flat_map(|point| &point.events)
+                    .any(|event| matches!(
+                        event.effect,
+                        SemanticEffect::ProcedureReturn { value: None }
+                    )),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#17464: naked aggregate results need an independent return snapshot")]
+    fn naked_named_aggregate_returns_snapshot_like_explicit_returns() {
+        const SOURCE: &str = r#"package main
+ type cell struct { field string }
+ var retainedCell *cell
+ var retainedArray *[2]string
+ func nakedCell() (r cell) { retainedCell = &r; return }
+ func explicitCell() (r cell) { retainedCell = &r; return r }
+ func nakedArray() (r [2]string) { retainedArray = &r; return }
+ func explicitArray() (r [2]string) { retainedArray = &r; return r }
+ "#;
+        let procedures = lower_fixture(SOURCE);
+        for (name, has_field_snapshot) in [
+            ("nakedCell", true),
+            ("explicitCell", true),
+            ("nakedArray", false),
+            ("explicitArray", false),
+        ] {
+            let procedure = named_procedure(&procedures, name);
+            let events: Vec<_> = procedure
+                .points
+                .iter()
+                .flat_map(|point| &point.events)
+                .collect();
+            let returned = events
+                .iter()
+                .find_map(|event| match event.effect {
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Return,
+                        source,
+                        ..
+                    } => Some(source),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name}: no return flow"));
+            let original = events
+                .iter()
+                .find_map(|event| match event.effect {
+                    SemanticEffect::ValueFlow {
+                        kind: GO_AGGREGATE_COPY_FLOW,
+                        source,
+                        target,
+                    } if target == returned => Some(source),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name}: no independent return copy"));
+            assert_ne!(original, returned, "{name}");
+            if has_field_snapshot {
+                let loaded = events.iter().find_map(|event| match event.effect {
+                    SemanticEffect::MemoryLoad { kind: MemoryAccessKind::Field, location, result }
+                        if matches!(procedure.memory_locations[location.index()].kind, MemoryLocationKind::Field { base, .. } if base == original) => Some(result),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("{name}: no source field load"));
+                assert!(events.iter().any(|event| match event.effect {
+                    SemanticEffect::MemoryStore { kind: MemoryAccessKind::Field, location, value }
+                        if value == loaded => matches!(procedure.memory_locations[location.index()].kind, MemoryLocationKind::Field { base, .. } if base == returned),
+                    _ => false,
+                }), "{name}: no destination field store");
+            }
+        }
     }
 
     #[test]
@@ -21693,6 +24705,40 @@ func outer() {
             member.anchor().span().start_byte() as usize,
             SOURCE.find("n int").expect("cell field declaration"),
             "the captured element type resolves the selected field declaration"
+        );
+    }
+
+    #[test]
+    fn reassigned_interface_dispatch_remains_open() {
+        const SOURCE: &str = r#"package main
+ type cell struct{}
+ type other struct{}
+ type bumper interface { bump() }
+ func (c *cell) bump() {}
+ func (c *other) bump() {}
+ func run(flag bool) {
+     var b bumper = &cell{}
+     if flag { b = &other{} }
+     if flag { b = nil }
+     if flag { var c *cell; b = c }
+     b.bump()
+ }
+ "#;
+        let procedures = lower_fixture(SOURCE);
+        let run = named_procedure(&procedures, "run");
+        let [call] = run.call_sites.as_slice() else {
+            panic!("expected interface call: {run:#?}");
+        };
+        assert_eq!(
+            call.declared_targets,
+            CallableTargetResolution::Unknown,
+            "{call:#?}"
+        );
+        assert!(
+            run.gaps
+                .iter()
+                .any(|gap| gap.subject == SemanticGapSubject::CallSite(call.id)
+                    && gap.capability == SemanticCapability::DynamicDispatch)
         );
     }
 
@@ -25050,6 +28096,129 @@ func outer(value int) {
                 "unproved capture ancestry remains open: {procedure:#?}"
             );
         }
+    }
+
+    #[test]
+    #[hardwon("#19045: nested re-capture hid whole and member writes to a capture slot")]
+    fn recaptured_slot_reads_are_open_before_snapshot_validation() {
+        use brokk_bifrost_semantic::analyzer::semantic::oracle::model::AbstractObjectIdentity;
+        use brokk_bifrost_semantic::analyzer::semantic::oracle::value_flow::{
+            ValueFlowEndpoint, ValueFlowRelationKind,
+        };
+        use brokk_bifrost_semantic::analyzer::semantic::partial_flow::file_local_procedure_relations;
+        use brokk_bifrost_semantic::analyzer::semantic::workspace_oracle::value_flow::observe_unvalidated_flow;
+        use brokk_bifrost_semantic::analyzer::semantic::{
+            CandidateCoverage, EvidenceCompleteness, OracleCallContext, SemanticRequest,
+        };
+
+        const SOURCE: &str = r#"package p
+        type item struct { field string }
+        func outer() {
+            x := &item{}
+            y := &item{}
+            g := func() { h := func() { x = &item{field: source()} }; h(); sink(x); sink(x.field) }
+            control := func() { sink(y); sink(y.field) }
+            g(); control(); sink(x)
+        }
+        "#;
+        let lowered = lower_fixture(SOURCE);
+        let outer = lowered
+            .iter()
+            .find(|p| p.lexical_parent.is_none() && !p.captures.is_empty())
+            .expect("outer");
+        let child = lowered
+            .iter()
+            .find(|p| p.lexical_parent == Some(outer.id) && !p.captures.is_empty())
+            .expect("middle closure");
+        let control_id = lowered
+            .iter()
+            .find(|p| p.lexical_parent == Some(outer.id) && p.captures.is_empty())
+            .expect("uncaptured control")
+            .id;
+        let outer_id = outer.id;
+        assert!(
+            child
+                .memory_locations
+                .iter()
+                .all(|location| !matches!(location.kind, MemoryLocationKind::LexicalCell { .. }))
+        );
+        let [capture] = child.captures.as_slice() else {
+            panic!("expected nested recapture: {child:#?}")
+        };
+        let CaptureSource::Location(slot) = capture.captured else {
+            panic!("expected captured location")
+        };
+        assert!(matches!(
+            child.memory_locations[slot.index()].kind,
+            MemoryLocationKind::Capture { .. }
+        ));
+        let child_id = child.id;
+        let identity = GoSemanticLowerer.identity();
+        let key = SemanticArtifactKey::new(
+            outer.locator.mount(),
+            outer.locator.path().clone(),
+            outer.locator.language(),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(SOURCE.as_bytes()),
+            },
+            identity.adapter,
+            SemanticIrVersion::current(),
+            identity.configuration,
+            identity.dependencies,
+        );
+        let artifact = std::sync::Arc::new(
+            SemanticArtifact::try_new(key, GoSemanticLowerer.capabilities(), lowered)
+                .expect("valid lowered artifact"),
+        );
+        let procedure = artifact
+            .procedure_handle(child_id)
+            .expect("middle procedure");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let (result, relations, coverage) = observe_unvalidated_flow(|| {
+            file_local_procedure_relations(
+                &procedure,
+                &OracleCallContext::empty(),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+        });
+        match result {
+            Ok(outcome) => assert!(outcome.available_value().is_some()),
+            Err(error) => assert!(format!("{error:?}").contains("invalid value-flow snapshot")),
+        }
+        assert_eq!(coverage, CandidateCoverage::Open);
+        let reads = relations
+            .iter()
+            .filter(|relation| relation.kind == ValueFlowRelationKind::MemoryLoad)
+            .filter_map(|relation| {
+                let ValueFlowEndpoint::Location(location) = &relation.source else {
+                    return None;
+                };
+                matches!(
+                    location.object().identity(),
+                    AbstractObjectIdentity::CaptureSlot(_)
+                )
+                .then_some((location, relation))
+            })
+            .collect::<Vec<_>>();
+        assert!(relations.iter().any(|relation| relation.kind == ValueFlowRelationKind::MemoryLoad && matches!(&relation.source, ValueFlowEndpoint::Port(port) if matches!(port.kind(), ProcedurePortKind::Capture { slot: id } if id == slot)) && matches!(&relation.completeness, EvidenceCompleteness::Partial(reason) if reason.as_ref() == "a captured or address-taken cell may have unindexed writes")), "whole capture load missing");
+        assert!(reads.iter().any(|(location, relation)| location.path().selectors().len() == 1 && matches!(&relation.completeness, EvidenceCompleteness::Partial(reason) if reason.as_ref() == "a store to a prefix of the access path cannot be followed")), "member load: {reads:#?}");
+        let project = |id| {
+            let procedure = artifact.procedure_handle(id).expect("control procedure");
+            let mut budget = SemanticBudget::default();
+            let (_, relations, _) = observe_unvalidated_flow(|| {
+                file_local_procedure_relations(
+                    &procedure,
+                    &OracleCallContext::empty(),
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+            });
+            relations
+        };
+        let control = project(control_id);
+        assert!(control.iter().any(|r| r.kind == ValueFlowRelationKind::MemoryLoad && matches!(&r.source, ValueFlowEndpoint::Port(port) if matches!(port.kind(), ProcedurePortKind::Capture { .. })) && matches!(r.completeness, EvidenceCompleteness::Complete)), "uncaptured capture slot stays complete");
+        let outer = project(outer_id);
+        assert!(outer.iter().any(|r| r.kind == ValueFlowRelationKind::MemoryLoad && matches!(&r.source, ValueFlowEndpoint::Location(location) if matches!(location.object().identity(), AbstractObjectIdentity::LexicalCell(_)) && location.path().selectors().is_empty()) && matches!(&r.completeness, EvidenceCompleteness::Partial(reason) if reason.as_ref() == "a captured or address-taken cell may have unindexed writes")), "captured lexical cell stays partial");
     }
 
     #[test]

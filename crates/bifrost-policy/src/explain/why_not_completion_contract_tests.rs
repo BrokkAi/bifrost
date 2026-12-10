@@ -45,16 +45,16 @@ fn hierarchy_hops_keep_the_candidate_site_across_stages() {
     let fixture = Fixture::with_source(SOURCE);
     let offset = SOURCE.rfind("run();").unwrap() as u64;
     let nominated = ExplanationCandidate::at_offset("app.ts", offset).unwrap();
-    let query = brokk_bifrost_rql::structural::CodeQuery::from_sexp(
+    let query = brokk_bifrost_rql_api::query::CodeQuery::from_sexp(
         "(candidate-hierarchy (occurrences :role [member_position]))",
     )
     .unwrap();
-    let rows = brokk_bifrost_rql::structural::execute(&fixture.analyzer, &query);
+    let rows = brokk_bifrost_rql::structural::search::execute(&fixture.analyzer, &query);
     let hops = rows
         .results
         .iter()
         .filter_map(|row| {
-            if let brokk_bifrost_rql::structural::CodeQueryResultValue::CandidateHop { value } =
+            if let brokk_bifrost_rql_api::structural::results::CodeQueryResultValue::CandidateHop { value } =
                 &row.value
             {
                 Some((value.ast_id.as_str(), value.candidate_id.as_str()))

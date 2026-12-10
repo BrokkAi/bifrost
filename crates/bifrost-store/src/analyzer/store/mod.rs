@@ -1,8 +1,56 @@
+#[doc(hidden)]
+pub mod resolution_intra_blob_check;
+#[cfg(any(test, feature = "test-support"))]
+pub use prepared_api::measured_prepared_payload_bytes_for_test;
+#[cfg(any(test, feature = "test-support"))]
+pub use prepared_api::set_prepared_variant_for_test;
+#[cfg(any(test, feature = "test-support"))]
+pub use prepared_api::{inject_invalid_prepared_range_for_test, mutate_prepared_blob_for_test};
+use workspace_inputs::WorkspaceConfigurationInputStorage;
+mod prepared_api;
+mod prepared_blob;
+pub use brokk_bifrost_resolution::prepared_publication::{
+    PreparedAnalysisPublication, PreparedParsedBlob, PreparedParsedBlobPreparation,
+};
+pub use prepared_api::prepare_parsed_blob_at_generations;
+pub type PersistBlobOutcome = PersistPreparedOutcome<PreparedParsedBlob>;
+
+use brokk_bifrost_resolution::operation::selection::WorkspaceFileProjection;
+#[cfg(test)]
+use brokk_bifrost_resolution::operation::selection::selected_workspace_file_projection_digest;
+use brokk_bifrost_resolution::operation::selection::sort_workspace_file_projection;
+use brokk_bifrost_resolution::operation::selection::workspace_file_projection;
+use brokk_bifrost_resolution::operation::selection::workspace_file_projection_digest_bytes;
+mod api_impls;
+mod backend_impl;
+mod csharp_api_impls;
+#[cfg(any(test, feature = "test-support"))]
+pub use brokk_bifrost_resolution::store_api::MODULE_MUTATION_BATCH_BYTES;
+mod module_member_mutation;
+#[cfg(any(test, feature = "test-support"))]
+pub use module_member_mutation::{
+    mutation_presence_query_count_for_test, mutation_publication_batch_count_for_test,
+};
+
+mod dependency_evidence_api_impls;
+
+mod relational_api_impls;
+mod residual_api_impls;
+pub use rust_go_api_impls::AnalyzerStoreRustGoApi;
+mod rust_go_api_impls;
+#[doc(hidden)]
+pub use api_impls::StoreIdentitiesImpl;
+pub use brokk_bifrost_store_api::workspace_inputs::RustListingInput;
+
 pub mod bounded_listing;
 #[doc(hidden)]
 pub mod cache_budget;
 mod candidate_fq_memo;
 pub mod candidate_isolation;
+mod native_rows;
+mod stored_json;
+pub(crate) use stored_json::stored_json_column;
+mod pinned_reads;
 pub use candidate_isolation::PendingCandidateFenceGuard;
 mod source_publication;
 use source_publication::StoredBlobReplacementCost;
@@ -10,7 +58,8 @@ mod derived_publication;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod derived_publication_test_support;
-pub use derived_publication::{PreparedAnalysisPublication, SourcePublicationWitness};
+use derived_publication::SourcePublicationWitnessSql;
+pub use derived_publication::{PreparedAnalysisPublicationRows, SourcePublicationWitness};
 use derived_publication::{PreparedPersistenceEnvelope, PreparedPublicationRef};
 mod connection_authorizer;
 #[doc(hidden)]
@@ -18,50 +67,22 @@ pub mod semantic_composition;
 
 pub mod declaration_placements;
 pub mod language_support;
+#[cfg(test)]
+mod resolution_engine_tests;
+#[cfg(test)]
+mod structural_format_isolation_tests;
+#[doc(hidden)]
+pub mod worker_transport;
 pub use bounded_listing::{
     BoundedListingRegistration, BoundedTreeRecord, bounded_listing_resolver,
     register_bounded_listing_resolver,
 };
+pub use brokk_bifrost_resolution::backend::store_backend;
 pub use language_support::{StoreLanguageSupport, StoreLanguageTable};
 
-/// Store and resolution capabilities for a registered language.
-#[doc(hidden)]
-pub fn store_language_support(
-    language: crate::analyzer::Language,
-) -> Option<&'static dyn StoreLanguageSupport> {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(support) = language_support::neutral_fixture::support(language) {
-        return Some(support);
-    }
-    linked_store_language_support(language)
-}
-
-/// Linked capability metadata is independent of query-local test overlays.
-fn linked_store_language_support(
-    language: crate::analyzer::Language,
-) -> Option<&'static dyn StoreLanguageSupport> {
-    unsafe extern "Rust" {
-        safe fn __brokk_bifrost_store_language_supports_v1() -> &'static StoreLanguageTable;
-    }
-
-    let index = language_support::language_index(language)?;
-    __brokk_bifrost_store_language_supports_v1()[index]
-}
-
-/// Resolve hook support, distinguishing an absent language from default hooks.
-#[doc(hidden)]
-pub fn store_language_support_for_hook(
-    language: crate::analyzer::Language,
-    hook: &str,
-) -> Option<&'static dyn StoreLanguageSupport> {
-    if language == crate::analyzer::Language::None {
-        return None;
-    }
-    Some(
-        store_language_support(language)
-            .unwrap_or_else(|| panic!("unregistered language {language:?} for hook {hook}")),
-    )
-}
+pub use brokk_bifrost_resolution::language_support::{
+    linked_store_language_support, store_language_support, store_language_support_for_hook,
+};
 
 use self::resolution::PreparedResolutionBundle;
 
@@ -70,7 +91,6 @@ use self::resolution_prepare::prepare_resolution_bundle_with_source_facts;
 
 use self::semantic_ir::PreparedSemanticIr;
 use self::semantic_ir::SemanticIrLoweringOutcome;
-use self::semantic_ir::insert_semantic_ir_tx;
 use self::semantic_ir::semantic_ir_producer_epoch;
 
 use crate::CancellationToken;
@@ -121,7 +141,7 @@ use crate::analyzer::structural::materialization::MaterializationRecordPayload;
 
 use crate::analyzer::store::file_state::FileState;
 
-pub use language_adapter::StoreLanguageAdapter;
+pub use language_adapter::{SourceFactWriterKind, StoreLanguageAdapter};
 
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 
@@ -155,7 +175,6 @@ use crate::hash::set_with_capacity;
 
 use crate::text_utils::compute_line_starts;
 
-use brokk_bifrost_core::analyzer::RelationalName;
 use brokk_bifrost_core::cache_blob_cost::{
     class_set_summary_cascade_payload_bytes_sql, complete_blob_cascade_rows_sql,
     rust_placement_root_route_cascade_payload_bytes_sql, semantic_ir_cascade_payload_bytes_sql,
@@ -167,7 +186,6 @@ pub use brokk_bifrost_core::cache_blob_cost::{
 };
 
 use brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string;
-use brokk_bifrost_core::analyzer::canonical_hash::write_length_prefixed as hash_length_prefixed;
 
 use brokk_bifrost_core::analyzer::parsed_file::ParsedSourceFacts;
 use brokk_bifrost_core::analyzer::parsed_file::SourceImportFact;
@@ -187,7 +205,6 @@ use brokk_bifrost_core::analyzer::rust_facts::RustIncludeHostBindingFact;
 use brokk_bifrost_core::analyzer::rust_facts::RustMacroGateFact;
 use brokk_bifrost_core::analyzer::rust_facts::RustModuleFact;
 use brokk_bifrost_core::analyzer::rust_facts::RustModuleRouteFact;
-use brokk_bifrost_core::analyzer::rust_facts::RustModuleRouteFacts;
 use brokk_bifrost_core::analyzer::rust_facts::RustModuleScopeFact;
 use brokk_bifrost_core::analyzer::rust_facts::RustRulesItemMacroDefinition;
 use brokk_bifrost_core::analyzer::rust_facts::RustUsageFacts;
@@ -197,6 +214,7 @@ use brokk_bifrost_core::analyzer::rust_facts::decode_rust_visibility;
 use brokk_bifrost_core::analyzer::rust_facts::encode_rust_cfg_condition;
 use brokk_bifrost_core::analyzer::rust_facts::encode_rust_include_binding_kind;
 use brokk_bifrost_core::analyzer::rust_facts::encode_rust_visibility;
+use brokk_bifrost_core::analyzer::rust_facts::{RustMacroUseForm, RustModuleRouteFacts};
 
 #[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId;
@@ -254,11 +272,6 @@ use rusqlite::TransactionBehavior;
 use rusqlite::params;
 use rusqlite::params_from_iter;
 
-use sha2::Digest;
-use sha2::Sha256;
-
-pub use source_facts::SourceFactStorage;
-
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -300,6 +313,7 @@ pub use workspace_inputs::{bind_acquired_configuration_digest, configuration_dig
 use writer::StoreWriter;
 
 pub mod class_set_field_slots;
+mod class_set_jsonb;
 pub mod class_set_procedure_surfaces;
 pub mod class_set_root_results;
 pub mod class_set_summaries;
@@ -336,8 +350,6 @@ pub mod rust_macro_source_sql;
 #[doc(hidden)]
 pub mod rust_claim_work;
 pub mod rust_copy_absence;
-#[cfg(any(test, feature = "test-support"))]
-mod rust_crate_capture_dump;
 #[doc(hidden)]
 pub mod rust_crates;
 pub mod rust_drop_inventory;
@@ -345,6 +357,8 @@ pub(super) mod rust_feature_projections;
 mod rust_frontier_evidence;
 #[doc(hidden)]
 pub mod rust_impl_children;
+#[doc(hidden)]
+pub mod rust_inmem_solver;
 pub mod rust_inventory;
 pub mod rust_macro_invocations;
 mod rust_placement_root_routes;
@@ -358,10 +372,16 @@ pub(crate) fn selected_macro_item_unit_sql_for_plan() -> &'static str {
 }
 
 #[doc(hidden)]
+pub mod ruby_signatures;
+
+#[doc(hidden)]
 pub mod source_facts;
 
 // Milestone 5 publishes the normalized writer seam before the producer and
 // selected-hydration tranches wire it into analyzer construction.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod batch_fixture_language;
 #[doc(hidden)]
 pub mod go_package_context;
 #[doc(hidden)]
@@ -371,6 +391,8 @@ pub mod import_graph;
 #[doc(hidden)]
 pub mod jvm_external_inventory;
 pub mod jvm_external_publication;
+#[doc(hidden)]
+pub mod jvm_inventory;
 mod publication;
 #[doc(hidden)]
 pub mod python_binding_rows;
@@ -388,11 +410,18 @@ pub mod unit_summaries;
 mod versioned_relation;
 
 #[cfg(test)]
+mod jsonb_decoder_corrupt_misc_tests;
+#[cfg(test)]
+mod jsonb_decoder_corrupt_tests;
+#[cfg(test)]
 mod m2a_decoder_hardening_tests;
 pub mod reader_binding;
 #[allow(dead_code)]
 #[doc(hidden)]
 pub mod resolution;
+mod resolution_api_impl;
+#[doc(hidden)]
+pub use resolution_api_impl::concrete_inventory;
 #[doc(hidden)]
 pub mod resolution_authority;
 #[allow(dead_code)]
@@ -431,6 +460,7 @@ pub mod test_adapters;
 mod update_projection_read;
 #[doc(hidden)]
 pub mod workspace_inputs;
+mod workspace_seed;
 pub use update_projection_read::UpdateProjectionRead;
 
 #[doc(hidden)]
@@ -480,14 +510,6 @@ pub fn analyzer_db_path(workspace_root: &Path) -> PathBuf {
     gitblob::cache_db_path(workspace_root)
 }
 
-pub(super) fn valid_workspace_relative_path(path: &Path) -> bool {
-    path.to_str().is_some_and(|path_text| {
-        !path_text.is_empty()
-            && crate::analyzer::semantic::WorkspaceRelativePath::try_from_path(path)
-                .is_ok_and(|normalized| normalized.as_str() == path_text)
-    })
-}
-
 pub use brokk_bifrost_store_api::error::{Result, StoreError, StoreErrorKind};
 
 #[doc(hidden)]
@@ -508,58 +530,6 @@ pub use workspace_inputs::{
 /// Defined beside the listing-name predicate in `bifrost-rust`, so that the
 /// two change together.
 pub use brokk_bifrost_rust::cargo_routes::rust_source_listing_derivation_identity;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum SemanticPackActivationSourceKind {
-    Installed,
-    Generated,
-    PreShipped,
-    WorkspaceProduced,
-    Embedded,
-    EphemeralWorkspace,
-}
-
-impl SemanticPackActivationSourceKind {
-    pub(crate) fn as_str(self) -> &'static str {
-        crate::analyzer::semantic_model::activation_catalog_kind(self).as_str()
-    }
-
-    fn parse(value: &str) -> Result<Self> {
-        crate::analyzer::semantic_model::parse_semantic_pack_activation_source_kind(value)
-            .ok_or_else(|| {
-                StoreError::new(format!(
-                    "unknown semantic-pack activation source kind {value:?}"
-                ))
-            })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SemanticPackActiveReference {
-    pub manifest_digest: String,
-    pub source_kind: SemanticPackActivationSourceKind,
-    pub source_id: String,
-    pub workspace_produced: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SemanticPackActiveSet {
-    pub active_set_digest: String,
-    pub members: Vec<SemanticPackActiveReference>,
-}
-
-impl SemanticPackActiveSet {
-    pub fn from_members(members: &[SemanticPackActiveReference]) -> Result<Self> {
-        let mut members = members.to_vec();
-        members.sort();
-        validate_semantic_pack_active_references(&members)?;
-        let active_set_digest = semantic_pack_active_set_digest(&members)?;
-        Ok(Self {
-            active_set_digest,
-            members,
-        })
-    }
-}
 
 // A completed parse is published atomically with its rows and required source
 // family markers. Hot candidate queries check these witnesses; full count
@@ -595,6 +565,15 @@ const NORMALIZED_PATH_SYMBOL_FQN_SQL: &str =
 #[doc(hidden)]
 pub const REVISIONED_WORKSPACE_VIEWS_SQL: &str = include_str!("revisioned_workspace_views.sql");
 
+// Shared with scheduler recovery: these TEMP tables must be filled for the
+// same snapshot, and the live roster certificate must be checked by readers.
+pub(super) const RUST_MISSING_ELIGIBLE_SUMMARY_SQL: &str = "SELECT binding.unit_key,manifest.rel_path
+ FROM temp.selected_rust_roster_bindings binding
+ LEFT JOIN temp.selected_rust_unit_summaries selected ON selected.unit_key=binding.unit_key
+ LEFT JOIN temp.selected_rust_unverified_summaries unverified ON unverified.summary_id=selected.summary_id
+ LEFT JOIN main.workspace_file_versions manifest ON manifest.file_version_id=binding.manifest_file_version_id
+ WHERE binding.eligible=1 AND (selected.summary_id IS NULL OR unverified.summary_id IS NOT NULL)";
+
 /// `rust_selected_units_fill.sql` carries this token where its one
 /// derivation-version predicate stands. The fill runs as a multi-statement
 /// batch and `execute_batch` binds no parameters, so the token is rendered from
@@ -602,6 +581,19 @@ pub const REVISIONED_WORKSPACE_VIEWS_SQL: &str = include_str!("revisioned_worksp
 /// readers bind the same constant as a parameter instead.
 fn render_rust_selected_units_fill_sql(producer: &[u8; 32]) -> String {
     include_str!("rust_selected_units_fill.sql")
+        .replace(
+            ":rust_missing_eligible_summary_sql",
+            RUST_MISSING_ELIGIBLE_SUMMARY_SQL,
+        )
+        .replace(
+            ":rust_current_list_digest",
+            &format!(
+                "x'{}'",
+                brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(
+                    &surface_relations::surface_list_digest("rust")
+                )
+            ),
+        )
         .replace(
             ":rust_selected_publication_integrity",
             rust_crates::derivation::selected_publication_rows_sql!(@integrity
@@ -675,6 +667,8 @@ pub(crate) enum SelectedSummaryWrite {
     ClearRows,
     #[cfg(test)]
     InsertGapFixture,
+    #[cfg(test)]
+    InsertPlacementFixture,
 }
 
 pub(crate) enum SelectedSummaryWriteTarget<'a, 'store> {
@@ -703,6 +697,9 @@ DELETE FROM temp.selected_resolution_languages;
 DELETE FROM temp.selected_resolution_context;
 DELETE FROM temp.selected_rust_unit_closure;
 DELETE FROM temp.selected_rust_unit_summaries;
+DELETE FROM temp.selected_rust_unverified_summaries;
+DELETE FROM temp.selected_rust_missing_summaries;
+DELETE FROM temp.selected_rust_roster_state;
 DELETE FROM temp.selected_workspace_revisions;
 "#;
 
@@ -722,10 +719,19 @@ pub(crate) fn selected_summary_write(
     let sql = match write {
         SelectedSummaryWrite::Fill => rust_selected_units_fill_sql(),
         SelectedSummaryWrite::ClearSelection => CLEAR_SELECTED_RESOLUTION_TEMP_SQL,
-        SelectedSummaryWrite::ClearRows => "DELETE FROM temp.selected_rust_unit_summaries;",
+        SelectedSummaryWrite::ClearRows => {
+            "DELETE FROM temp.selected_rust_unit_summaries;
+             DELETE FROM temp.selected_rust_unverified_summaries;
+             DELETE FROM temp.selected_rust_missing_summaries;
+             DELETE FROM temp.selected_rust_roster_state;"
+        }
         #[cfg(test)]
         SelectedSummaryWrite::InsertGapFixture => {
-            "INSERT INTO temp.selected_rust_unit_summaries VALUES('fixture','rust',1,1,zeroblob(32),1,999999,NULL,1)"
+            "INSERT INTO temp.selected_rust_unit_summaries VALUES('fixture','rust',1,1,zeroblob(32),1,999999,NULL)"
+        }
+        #[cfg(test)]
+        SelectedSummaryWrite::InsertPlacementFixture => {
+            "INSERT INTO temp.selected_rust_unit_summaries VALUES(printf('%064d',0),'rust',0,1,zeroblob(32),1,1,NULL)"
         }
     };
     match target {
@@ -759,21 +765,95 @@ pub fn insert_selected_rust_summary_id_for_test(
         .execute([summary_id])?)
 }
 
+/// In a private test selection, pin an independently verified carried summary.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn replace_selected_rust_summary_id_for_test(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+) -> Result<usize> {
+    let changed = conn.execute(
+        "UPDATE temp.selected_rust_unit_summaries SET summary_id=?2 WHERE summary_id=?1",
+        params![from, to],
+    )?;
+    conn.execute(
+        "UPDATE temp.selected_rust_unit_closure SET summary_id=?2 WHERE summary_id=?1",
+        params![from, to],
+    )?;
+    Ok(changed)
+}
+
 #[cfg(test)]
-fn insert_selected_rust_census_fixture(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "INSERT INTO temp.selected_rust_unit_summaries VALUES('w','rust',1,1,zeroblob(32),1,1,NULL,1)",
+fn insert_selected_rust_placement_fixture(conn: &Connection, revision: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO temp.selected_rust_unit_summaries
+        VALUES('fixture','rust',1,?1,zeroblob(32),1,1,NULL),
+              ('fixture','rust',1,?1,zeroblob(32),2,2,NULL)",
+        [revision],
     )?;
     Ok(())
 }
 
-/// Test support: remove the selected rows of one topology, as if that unit had left the
+/// Two selected crates for the reverse-gap type-alias fixture.
+#[cfg(test)]
+fn insert_reverse_gap_selected_summaries_fixture(conn: &Connection) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO temp.selected_rust_unit_summaries(workspace_id,lang,generation,revision,unit_key,valid_from,summary_id)
+         VALUES('w','rust',1,1,zeroblob(32),1,1),
+               ('w','rust',1,1,CAST(zeroblob(31)||X'01' AS BLOB),1,2)",
+    )?
+    .execute([])?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn insert_carried_rust_placement_fixture(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "INSERT INTO temp.selected_rust_unit_summaries
+         VALUES(printf('%064d',1),'rust',1,2,zeroblob(32),2,1,NULL);
+         INSERT INTO temp.selected_rust_unit_closure
+         VALUES(zeroblob(32),zeroblob(32),1,printf('%064d',1),1);",
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn select_historical_rust_placement_fixture(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE temp.selected_rust_unit_summaries SET revision=1 WHERE summary_id=1",
+        [],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn insert_selected_rust_census_fixture(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "INSERT INTO temp.selected_rust_unit_summaries VALUES('w','rust',1,1,zeroblob(32),1,1,NULL)",
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn insert_selected_rust_copy_fixture(conn: &Connection, summary_id: i64) -> Result<()> {
+    let inserted = conn.execute(
+        "INSERT INTO temp.selected_rust_unit_summaries
+         SELECT printf('%064x',0),'rust',0,1,unit_key,1,summary_id,NULL
+         FROM resolution_unit_summaries WHERE summary_id=?1",
+        [summary_id],
+    )?;
+    assert_eq!(inserted, 1, "the selected fixture needs its summary header");
+    Ok(())
+}
+
+/// Test support: remove the selected rows of one summary, as if that unit had left the
 /// selected set. Lives here so selected-summary writes stay in the owner module.
 #[doc(hidden)]
-pub fn drop_selected_rust_unit_for_test(conn: &Connection, topology_id: i64) -> Result<usize> {
+pub fn drop_selected_rust_unit_for_test(conn: &Connection, summary_id: i64) -> Result<usize> {
     Ok(conn.execute(
-        "DELETE FROM temp.selected_rust_unit_summaries WHERE topology_id=?1",
-        [topology_id],
+        "DELETE FROM temp.selected_rust_unit_summaries WHERE summary_id=?1",
+        [summary_id],
     )?)
 }
 
@@ -822,6 +902,271 @@ pub fn fill_selected_rust_units(conn: &Connection) -> Result<()> {
     )
 }
 
+/// P1.3 roster certificate used by point readers.
+///
+/// Steps A (both exact receipts and their discovery_complete bits) and B (no
+/// route attempt active at this exact revision) are live per-request PK seeks.
+/// Step C is the cached `roster_bindings_valid` verdict from
+/// [`fill_selected_rust_units`]. A selection for another snapshot is never
+/// certified, and a missing cached verdict fails closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RustRosterState {
+    Unpublished,
+    PublishedIncomplete,
+    CertifiedComplete,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RUST_ROSTER_STATE_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn rust_roster_state_runs() -> u64 {
+    RUST_ROSTER_STATE_RUNS.with(std::cell::Cell::get)
+}
+
+/// Evaluate exact-revision receipt and attempt state live. Binding validation
+/// and the set of missing admitted summaries are cached with the selection.
+fn rust_roster_receipt_state(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<RustRosterState> {
+    let selected: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM temp.selected_workspace_revisions
+             WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3)",
+        )?
+        .query_row(
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.0,
+                snapshot.revision
+            ],
+            |row| row.get(0),
+        )?;
+    if !selected {
+        return Ok(RustRosterState::Unpublished);
+    }
+    let (receipt_count, complete): (i64, Option<bool>) = conn
+        .prepare_cached(
+            "SELECT count(*), min(discovery_complete)
+             FROM main.rust_unit_manifest_binding_receipts
+             WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3
+               AND derivation_identity=?4 AND roster IN ('cargo','detached')",
+        )?
+        .query_row(
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.0,
+                snapshot.revision,
+                rust_unit_summaries::rust_unit_summary_derivation_identity().as_slice()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+    if receipt_count != 2 {
+        return Ok(RustRosterState::Unpublished);
+    }
+    let no_active_attempt: bool = conn
+        .prepare_cached(
+            "SELECT NOT EXISTS(SELECT 1 FROM main.rust_package_route_active_attempts
+             WHERE workspace_id=?1 AND generation=?2 AND revision=?3)",
+        )?
+        .query_row(
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.0,
+                snapshot.revision
+            ],
+            |row| row.get(0),
+        )?;
+    let bindings_valid: bool = conn
+        .prepare_cached("SELECT roster_bindings_valid FROM temp.selected_rust_roster_state")?
+        .query_row([], |row| row.get(0))
+        .optional()?
+        .unwrap_or(false);
+    if !no_active_attempt || !bindings_valid {
+        return Ok(RustRosterState::Unpublished);
+    }
+    Ok(if complete == Some(true) {
+        RustRosterState::CertifiedComplete
+    } else {
+        RustRosterState::PublishedIncomplete
+    })
+}
+
+pub(crate) fn rust_roster_state(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<RustRosterState> {
+    #[cfg(test)]
+    RUST_ROSTER_STATE_RUNS.with(|runs| runs.set(runs.get() + 1));
+    let state = rust_roster_receipt_state(conn, snapshot)?;
+    if state == RustRosterState::Unpublished {
+        return Ok(state);
+    }
+    let missing = conn
+        .prepare_cached("SELECT 1 FROM temp.selected_rust_missing_summaries LIMIT 1")?
+        .query_row([], |row| row.get::<_, i64>(0))
+        .optional()?
+        .is_some();
+    Ok(if missing {
+        RustRosterState::Unpublished
+    } else {
+        state
+    })
+}
+
+// Only incomplete rosters read these rows. The left join represents an old
+// incomplete receipt without recorded scopes as global unknown.
+pub(super) const RUST_ROSTER_FAILURE_SCOPES_SQL: &str = "SELECT failure.scope_path,failure.category
+ FROM main.rust_unit_manifest_binding_receipts receipt
+ LEFT JOIN main.rust_unit_manifest_binding_receipt_failures failure
+   ON failure.workspace_id=receipt.workspace_id AND failure.lang=receipt.lang
+  AND failure.generation=receipt.generation AND failure.revision=receipt.revision
+  AND failure.roster=receipt.roster AND failure.derivation_identity=receipt.derivation_identity
+ WHERE receipt.workspace_id=?1 AND receipt.lang='rust' AND receipt.generation=?2
+   AND receipt.revision=?3 AND receipt.derivation_identity=?4
+   AND receipt.roster IN ('cargo','detached') AND receipt.discovery_complete=0";
+
+pub(super) fn rust_roster_failure_affects_path(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    path: Option<&str>,
+) -> Result<bool> {
+    // Unscoped or invalid paths fail closed without consulting storage.
+    if rust_roster_failure_scopes_affect_path(&[], path) {
+        return Ok(true);
+    }
+    let scopes = rust_roster_failure_scopes(conn, snapshot)?;
+    Ok(rust_roster_failure_scopes_affect_path(&scopes, path))
+}
+
+pub(super) fn rust_roster_failure_scopes_affect_path(
+    scopes: &[Option<String>],
+    path: Option<&str>,
+) -> bool {
+    let folded = path.map(brokk_bifrost_rust::cargo_routes::rust_case_fold_key);
+    let Some(path) = folded else { return true };
+    if Path::new(&path).is_absolute()
+        || Path::new(&path)
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return true;
+    }
+    scopes.iter().any(|scope| {
+        let Some(scope) = scope else { return true };
+        let directory = brokk_bifrost_rust::cargo_routes::rust_case_fold_key(scope);
+        directory.is_empty() || Path::new(&path).starts_with(&directory)
+    })
+}
+
+/// Incomplete receipt scopes, with `None` meaning global unknown. Both
+/// request reads and recovery consume this live carrier and validation.
+pub(super) fn rust_roster_failure_scopes(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<Vec<Option<String>>> {
+    let mut statement = conn.prepare_cached(RUST_ROSTER_FAILURE_SCOPES_SQL)?;
+    let mut rows = statement.query(params![
+        snapshot.workspace_id.as_str(),
+        snapshot.generation.0,
+        snapshot.revision,
+        rust_unit_summaries::rust_unit_summary_derivation_identity().as_slice()
+    ])?;
+    let mut scopes = Vec::new();
+    while let Some(row) = rows.next()? {
+        let scope: Option<String> = row.get(0)?;
+        let category: Option<String> = row.get(1)?;
+        let (Some(scope), Some(category)) = (scope, category) else {
+            return Ok(vec![None]);
+        };
+        if !matches!(
+            category.as_str(),
+            "manifest"
+                | "workspace"
+                | "target_inventory"
+                | "configuration"
+                | "missing_source"
+                | "listing"
+                | "walk"
+                | "unscoped"
+                | "in_progress"
+        ) {
+            return Ok(vec![None]);
+        }
+        let directory = Path::new(&scope);
+        if directory.is_absolute()
+            || directory.components().any(|part| {
+                matches!(
+                    part,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
+            return Ok(vec![None]);
+        }
+        if scope.is_empty() {
+            return Ok(vec![None]);
+        }
+        scopes.push(Some(scope));
+    }
+    if scopes.is_empty() {
+        scopes.push(None);
+    }
+    Ok(scopes)
+}
+
+#[cfg(test)]
+pub(crate) fn rust_roster_certified(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<bool> {
+    Ok(rust_roster_state(conn, snapshot)? == RustRosterState::CertifiedComplete)
+}
+
+fn selected_rust_snapshot(conn: &Connection) -> Result<Option<WorkspaceSnapshotId>> {
+    Ok(conn.prepare_cached(
+        "SELECT workspace_id,generation,revision FROM temp.selected_workspace_revisions WHERE lang='rust'",
+    )?.query_row([], |row| {
+        Ok(WorkspaceSnapshotId {
+            workspace_id: WorkspaceId(row.get(0)?),
+            lang: "rust".to_owned(),
+            generation: GenerationId(row.get(1)?),
+            revision: row.get(2)?,
+        })
+    }).optional()?)
+}
+
+/// Whether the selected roster and its failures permit an ownership proof.
+pub(super) fn rust_placement_inputs_known(conn: &Connection, path: Option<&str>) -> Result<bool> {
+    let Some(snapshot) = selected_rust_snapshot(conn)? else {
+        return Ok(false);
+    };
+    match rust_roster_state(conn, &snapshot)? {
+        RustRosterState::Unpublished => Ok(false),
+        RustRosterState::PublishedIncomplete => {
+            Ok(!rust_roster_failure_affects_path(conn, &snapshot, path)?)
+        }
+        RustRosterState::CertifiedComplete => Ok(true),
+    }
+}
+
+/// File placements, empty and non-empty named mounts, and ancestor-anchor
+/// seeks share this check. An unpublished roster or any missing eligible summary
+/// closes them: a crate may mount files outside its manifest directory through
+/// #[path] or include!. Explicit path/named gaps and overlay invalidation remain
+/// in SQL and overlay checks; placement readers do not consult roster failures.
+/// Absence proofs use broad_complete in rust_resolution_unit_summary_contexts,
+/// RustPathUnitsKnown, and RustSelectedUnitsKnown instead.
+pub(super) fn rust_placement_summaries_known(conn: &Connection) -> Result<bool> {
+    let Some(snapshot) = selected_rust_snapshot(conn)? else {
+        return Ok(false);
+    };
+    Ok(rust_roster_state(conn, &snapshot)? != RustRosterState::Unpublished)
+}
+
 /// Structural publication verification, before source/native families seal:
 /// base membership plus a re-count against the counts `blob_meta` recorded.
 ///
@@ -868,6 +1213,8 @@ AND (SELECT
         } else {
             condition.push_str("  ");
         }
+        // Every optional fact kind counts its rows; the C++ class-template
+        // arena is one row per blob, matching its manifest `row_count` of 1.
         writeln!(
             condition,
             "COALESCE(MAX(CASE WHEN manifest.fact_kind = {} THEN manifest.row_count END), 0) = (\n    SELECT COUNT(*) FROM {} AS facts\n    WHERE facts.blob_id = meta.blob_id\n  )",
@@ -949,14 +1296,6 @@ static PARSED_BLOB_INTEGRITY_CONDITION: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// Restores the full verification predicate on the read path when set to
-/// `full`. Read once, at first use.
-const STORE_INTEGRITY_ENV: &str = "BIFROST_STORE_INTEGRITY";
-
-fn full_read_path_integrity_requested(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|value| value.eq_ignore_ascii_case("full"))
-}
-
 /// The predicate every read-path membership question uses: `is_complete = 1`,
 /// the active generation, and availability of required source families.
 ///
@@ -975,12 +1314,14 @@ fn full_read_path_integrity_requested(value: Option<&std::ffi::OsStr>) -> bool {
 /// `None`, so the file is reparsed and repaired. The verification consumers keep
 /// [`PARSED_BLOB_INTEGRITY_CONDITION`].
 ///
-/// [`STORE_INTEGRITY_ENV`] set to `full` puts the full condition back here for
-/// diagnostics.
+/// [`STORE_INTEGRITY_ENV`](brokk_bifrost_store_api::traits::STORE_INTEGRITY_ENV)
+/// set to `full` puts the full condition back here for diagnostics.
 fn read_path_parsed_blob_condition() -> &'static str {
     static CONDITION: OnceLock<&'static str> = OnceLock::new();
     CONDITION.get_or_init(|| {
-        if full_read_path_integrity_requested(std::env::var_os(STORE_INTEGRITY_ENV).as_deref()) {
+        if brokk_bifrost_store_api::traits::full_read_path_integrity_requested(
+            std::env::var_os(brokk_bifrost_store_api::traits::STORE_INTEGRITY_ENV).as_deref(),
+        ) {
             PARSED_BLOB_INTEGRITY_CONDITION.as_str()
         } else {
             PARSED_BLOB_COMPLETE_CONDITION
@@ -1008,7 +1349,22 @@ static OPTIONAL_FACT_COUNT_PROJECTION: LazyLock<String> = LazyLock::new(|| {
     projection
 });
 
+#[cfg(any(test, feature = "test-support"))]
+static KEEP_QUALIFICATION_STORE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_keep_qualification_store_for_test(keep: bool) {
+    KEEP_QUALIFICATION_STORE.store(keep, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub type BatchSummaryListener =
+    Arc<dyn for<'a> Fn(brokk_bifrost_core::cache_db::sql_profile::ListenerEvent<'a>) + Send + Sync>;
+
 pub struct AnalyzerStore {
+    selected_failure_counter: brokk_bifrost_core::analyzer::configuration::SelectedFailureCounter,
     summary_pass_gate: Arc<unit_summaries::SummaryPassGate>,
     // Field order is load-bearing for `Drop`: Rust drops struct fields in
     // declaration order, so the writer `conn` and every pooled reader must be
@@ -1024,10 +1380,17 @@ pub struct AnalyzerStore {
     pub active_readers: ReaderPool,
     streaming_readers: ReaderPool,
     planner_statistics_epoch: Mutex<u64>,
+    next_resolution_statistics_generation: std::sync::atomic::AtomicU64,
+    pending_resolution_statistics: std::sync::atomic::AtomicU64,
     rust_head_manifest_set_seed_checked: Mutex<BTreeMap<(WorkspaceId, GenerationId), i64>>,
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub crate_statement_counter: Mutex<Option<Arc<std::sync::atomic::AtomicUsize>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub batch_summary_listener: Mutex<Option<BatchSummaryListener>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub last_batch_summary_report: Mutex<Option<unit_summaries::UnitSummaryReconciliation>>,
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub rust_claim_work_counter: Mutex<Option<Arc<rust_claim_work::RustClaimWorkCounters>>>,
@@ -1042,6 +1405,14 @@ pub struct AnalyzerStore {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub unit_tail_blob_reads: std::sync::atomic::AtomicUsize,
+    /// The opening thread's count of frontier-requesting operations dropped
+    /// without reporting macro retention; see
+    /// `resolution_operation::take_pending_macro_frontier_drops_for_test`.
+    #[cfg(any(test, feature = "test-support"))]
+    pending_macro_frontier_drops: resolution_operation::PendingMacroFrontierDrops,
+    /// Policy unit reads, evaluation reads, unit writes, evaluation writes.
+    #[cfg(any(test, feature = "test-support"))]
+    policy_cache_accesses: [AtomicUsize; 4],
     /// All cross-request relation caches share this weighted capacity.
     #[doc(hidden)]
     pub cache_budget: cache_budget::StoreCacheBudget,
@@ -1060,6 +1431,8 @@ pub struct AnalyzerStore {
     /// could deadlock a caller that already holds one.
     retiring_probe: Mutex<Option<Connection>>,
     last_background_gc: Mutex<Option<brokk_bifrost_core::cache_gc::GcOutcome>>,
+    /// Why the last background stale-generation sweep yielded its claim.
+    last_background_gc_decline: Mutex<Option<cache_gc::BackgroundGcYield>>,
     lifetime: Arc<()>,
     _ephemeral: Option<tempfile::TempDir>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1069,7 +1442,13 @@ pub struct AnalyzerStore {
     #[cfg(any(test, feature = "test-support"))]
     missing_analysis_read_failure: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
+    resolution_read_audit: Mutex<Option<test_support::ResolutionReadAudit>>,
+    #[cfg(any(test, feature = "test-support"))]
     import_resolver_identity_read_failure: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    go_receiver_slot_read_failure: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    go_receiver_slot_read_attempts: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
     rust_file_placement_read_failure: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
@@ -1083,6 +1462,10 @@ pub struct AnalyzerStore {
     #[cfg(any(test, feature = "test-support"))]
     parsed_blob_membership_keys: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
+    parsed_blob_membership_calls: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    structural_recovered_inventory_reads: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
     import_graph_resolver_checks: [AtomicUsize; 2],
     #[cfg(any(test, feature = "test-support"))]
     before_import_graph_publish_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1090,6 +1473,12 @@ pub struct AnalyzerStore {
     after_import_resolver_identity_read_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(any(test, feature = "test-support"))]
     declaration_read_failure: Mutex<Option<String>>,
+    #[cfg(any(test, feature = "test-support"))]
+    definition_lookup_failure: Mutex<Option<(String, String)>>,
+    #[cfg(any(test, feature = "test-support"))]
+    definition_lookup_failure_hits: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    definition_lookup_failure_worker_hits: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
     selected_path_symbol_rows_read: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
@@ -1276,8 +1665,8 @@ pub struct AppliedWorkspaceSelection {
 #[doc(hidden)]
 pub struct SelectedReader {
     conn: Connection,
-    /// The pooled connection's identity for the end-to-end reuse assertions.
-    #[cfg(any(test, feature = "test-support"))]
+    /// Monotonic connection-local identity for pooled SQLite readers (used to
+    /// scope connection-local `PRAGMA main.data_version` witnesses and tests).
     serial: u64,
     /// Set once this connection is pooled after a `Clear` check-in, and kept
     /// until it closes: SQLite keeps the freed in-memory TEMP pages for the
@@ -1322,19 +1711,28 @@ thread_local! {
         RefCell::new(HashMap::default());
 }
 
-// Target/base comparisons retain two complete connection-local selections, and
-// so does one selection whose operations nest: a lookup that opens an operation
-// while its caller's operation holds the first reader (#13847). Two copies of one
-// selection count against the same bound. Larger histories must not accumulate
-// workspace-sized operation arenas.
+// Target/base comparisons need two keys; nested operations also need multiple
+// copies of a key (#13847). Cleared readers retain their independent #10225 cap.
+const MAX_RETAINED_RESOLUTION_KEYS: usize = 2;
 const MAX_RETAINED_RESOLUTION_READERS: usize = 2;
-#[cfg(any(test, feature = "test-support"))]
+// The #19175 Kotlin scan used about 30 parallel same-key workers. Each copy
+// costs up to 8 MiB of page cache, plus statement cache and TEMP; duplicate
+// TEMP is bounded to 16 MiB, including freed pages.
+const MAX_RETAINED_RESOLUTION_COPIES: usize = 32;
 static NEXT_POOLED_READER_SERIAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
 const READER_POOL_WAIT_PHASE: &str = "waiting for an analyzer store pooled reader";
 
 impl ReaderPool {
+    /// Whether this thread already holds a checkout from this pool. A nested
+    /// checkout on the single-connection store deadlocks, so callers that can
+    /// run inside a reader (the batch coordinator) must not acquire again.
+    pub(super) fn held_by_current_thread(&self) -> bool {
+        let thread = std::thread::current().id();
+        self.state.lock().unwrap().holders.contains(&thread)
+    }
+
     /// `capacity` is the host's parallelism, at least 4, with no upper bound,
     /// and the pool keeps every reader it opens up to that number.
     ///
@@ -1392,8 +1790,36 @@ impl ReaderPool {
     /// may have loaded its statistics before the refresh committed, and
     /// discarding a reader that did not need it costs one reopen.
     fn acquire(&self) -> (u64, Option<SelectedReader>) {
-        self.acquire_with(None, |state| state.idle.len().checked_sub(1))
-            .expect("uncancellable reader checkout")
+        self.acquire_with(None, |state| {
+            if let Some(index) = state
+                .idle
+                .iter()
+                .rposition(|reader| reader.resolution_selection.is_none())
+            {
+                return Some(index);
+            }
+            if state.idle.len() + state.holders.len() < self.capacity {
+                return None;
+            }
+            // At capacity, lend the oldest reader. Resolution checks its TEMP
+            // schema and unowned-write stamp before reusing the selection.
+            (!state.idle.is_empty()).then_some(0)
+        })
+        .expect("uncancellable reader checkout")
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn acquire_retained_for_test(&self) -> (u64, Option<SelectedReader>) {
+        self.acquire_with(None, |state| {
+            Some(
+                state
+                    .idle
+                    .iter()
+                    .rposition(|reader| reader.resolution_selection.is_some())
+                    .expect("no idle retained resolution reader for test checkout"),
+            )
+        })
+        .expect("uncancellable reader checkout")
     }
 
     fn acquire_for_resolution(
@@ -1410,16 +1836,31 @@ impl ReaderPool {
             }) {
                 return Some(index);
             }
-            let retained = state
-                .idle
-                .iter()
-                .filter(|reader| reader.resolution_selection.is_some())
-                .count();
-            if retained >= MAX_RETAINED_RESOLUTION_READERS {
-                return state
-                    .idle
-                    .iter()
-                    .position(|reader| reader.resolution_selection.is_some());
+            let mut keys = Vec::new();
+            for (index, reader) in state.idle.iter().enumerate().rev() {
+                if let Some(selection) = &reader.resolution_selection
+                    && !keys.iter().any(|&other: &usize| {
+                        state.idle[other]
+                            .resolution_selection
+                            .as_ref()
+                            .unwrap()
+                            .same_key_as(selection)
+                    })
+                {
+                    keys.push(index);
+                }
+            }
+            if keys.len() >= MAX_RETAINED_RESOLUTION_KEYS {
+                let oldest_key = state.idle[*keys.last().unwrap()]
+                    .resolution_selection
+                    .as_ref()
+                    .unwrap();
+                return state.idle.iter().position(|reader| {
+                    reader
+                        .resolution_selection
+                        .as_ref()
+                        .is_some_and(|selection| selection.same_key_as(oldest_key))
+                });
             }
             if let Some(index) = state
                 .idle
@@ -1499,6 +1940,12 @@ impl ReaderPool {
     /// planner statistics changed while it was out, in which case the
     /// connection is closed instead of returned to the idle set.
     fn checkin(&self, reader: SelectedReader) {
+        // Keep SQLite checks outside the pool mutex so checkins do not serialize on them.
+        let autocommit = reader.conn.is_autocommit();
+        let temp_within_cap = reader
+            .resolution_selection
+            .is_some()
+            .then(|| resolution_operation::macro_temp_within_cap(&reader.conn).unwrap_or(false));
         let discarded = {
             let mut state = self
                 .state
@@ -1506,58 +1953,128 @@ impl ReaderPool {
                 .expect("analyzer store reader pool poisoned");
             // A full idle set means nested checkouts took this pool past
             // `capacity`; the resident pool stays at `capacity`.
-            let discarded = if reader.statistics_epoch == state.statistics_epoch
+            let mut discarded = Vec::new();
+            // An idle transaction can pin the WAL and prevent checkpoints.
+            let duplicate = reader
+                .resolution_selection
+                .as_ref()
+                .is_some_and(|selection| {
+                    state.idle.iter().any(|idle| {
+                        idle.resolution_selection
+                            .as_ref()
+                            .is_some_and(|other| other.same_key_as(selection))
+                    })
+                });
+            if reader.statistics_epoch == state.statistics_epoch
+                && autocommit
+                && state.idle.len() >= self.capacity
+                && reader.resolution_selection.is_some()
+                && !duplicate
+                && let Some(index) = state.idle.iter().enumerate().find_map(|(index, idle)| {
+                    idle.resolution_selection.as_ref().and_then(|selection| {
+                        state
+                            .idle
+                            .iter()
+                            .enumerate()
+                            .any(|(other_index, other)| {
+                                other_index != index
+                                    && other
+                                        .resolution_selection
+                                        .as_ref()
+                                        .is_some_and(|other| other.same_key_as(selection))
+                            })
+                            .then_some(index)
+                    })
+                })
+            {
+                discarded.push(state.idle.remove(index));
+            }
+            if reader.statistics_epoch == state.statistics_epoch
                 && state.idle.len() < self.capacity
+                && autocommit
+                && !(duplicate && temp_within_cap == Some(false))
             {
                 state.idle.push(reader);
-                if state
-                    .idle
-                    .iter()
-                    .filter(|reader| {
-                        reader.resolution_selection.is_some() || reader.pooled_after_clear
-                    })
-                    .count()
-                    > MAX_RETAINED_RESOLUTION_READERS
-                {
-                    // Cleared readers hold at most MAX_RETAINED_RESOLUTION_READERS times the cleared-reader bound of idle TEMP.
-                    // A cleared reader without a selection goes first, so a warm selection
-                    // outlives the readers that would have closed before #10225. Then the
-                    // oldest second copy of one selection, so distinct selections outlive
-                    // a nested copy.
+                loop {
                     let idle = &state.idle;
-                    let shares_key = |index: usize| {
-                        idle[index]
+                    let cleared_count = idle.iter().filter(|r| r.pooled_after_clear).count();
+                    let cleared_overflow =
+                        (cleared_count > MAX_RETAINED_RESOLUTION_READERS).then(|| {
+                            idle.iter()
+                                .position(|r| {
+                                    r.pooled_after_clear && r.resolution_selection.is_none()
+                                })
+                                .or_else(|| idle.iter().position(|r| r.pooled_after_clear))
+                                .unwrap()
+                        });
+                    let mut keys = Vec::new();
+                    for (index, r) in idle.iter().enumerate().rev() {
+                        if let Some(selection) = &r.resolution_selection
+                            && !keys.iter().any(|&other: &usize| {
+                                idle[other]
+                                    .resolution_selection
+                                    .as_ref()
+                                    .unwrap()
+                                    .same_key_as(selection)
+                            })
+                        {
+                            keys.push(index);
+                        }
+                    }
+                    let old_key = (keys.len() > MAX_RETAINED_RESOLUTION_KEYS).then(|| {
+                        idle[*keys.last().unwrap()]
                             .resolution_selection
                             .as_ref()
-                            .is_some_and(|retained| {
-                                idle.iter().enumerate().any(|(other, reader)| {
-                                    other != index
-                                        && reader
-                                            .resolution_selection
-                                            .as_ref()
-                                            .is_some_and(|other| other.same_key_as(retained))
+                            .unwrap()
+                    });
+                    let selected_count = idle
+                        .iter()
+                        .filter(|r| r.resolution_selection.is_some())
+                        .count();
+                    let index = cleared_overflow
+                        .or_else(|| {
+                            old_key.and_then(|key| {
+                                idle.iter().position(|r| {
+                                    r.resolution_selection
+                                        .as_ref()
+                                        .is_some_and(|s| s.same_key_as(key))
                                 })
                             })
-                    };
-                    let index = idle
-                        .iter()
-                        .position(|reader| {
-                            reader.pooled_after_clear && reader.resolution_selection.is_none()
                         })
-                        .or_else(|| (0..idle.len()).find(|&index| shares_key(index)))
                         .or_else(|| {
-                            idle.iter().position(|reader| {
-                                reader.resolution_selection.is_some() || reader.pooled_after_clear
-                            })
-                        })
-                        .expect("the retained reader count is nonzero");
-                    Some(state.idle.remove(index))
-                } else {
-                    None
+                            (selected_count > self.capacity.min(MAX_RETAINED_RESOLUTION_COPIES))
+                                .then(|| {
+                                    idle.iter()
+                                        .enumerate()
+                                        .find(|(i, r)| {
+                                            r.resolution_selection.as_ref().is_some_and(|s| {
+                                                idle.iter().enumerate().any(|(j, other)| {
+                                                    i != &j
+                                                        && other
+                                                            .resolution_selection
+                                                            .as_ref()
+                                                            .is_some_and(|o| o.same_key_as(s))
+                                                })
+                                            })
+                                        })
+                                        .map(|(i, _)| i)
+                                        .or_else(|| {
+                                            idle.iter()
+                                                .position(|r| r.resolution_selection.is_some())
+                                        })
+                                        .unwrap()
+                                })
+                        });
+                    match index {
+                        Some(index) => {
+                            discarded.push(state.idle.remove(index));
+                        }
+                        None => break,
+                    }
                 }
             } else {
-                Some(reader)
-            };
+                discarded.push(reader);
+            }
             state.release_checkout();
             discarded
         };
@@ -1617,12 +2134,25 @@ impl ReaderPool {
     }
 }
 
+/// A store reader and its selected-configuration failure accounting.
+#[doc(hidden)]
+pub struct CountedConnection<'a> {
+    conn: &'a Connection,
+    failures: &'a brokk_bifrost_core::analyzer::configuration::SelectedFailureCounter,
+}
+impl std::ops::Deref for CountedConnection<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
 /// RAII handle to a checked-out pooled reader.
-/// Derefs to `Connection` so existing read methods — `conn.transaction()`,
-/// helper calls taking `&Connection` — work unchanged. On drop, a pooled reader
-/// is returned to its pool.
+/// Derefs to `Connection` so existing read methods and helper calls work unchanged.
 #[doc(hidden)]
 pub struct ReaderGuard<'a> {
+    selected_failure_counter:
+        &'a brokk_bifrost_core::analyzer::configuration::SelectedFailureCounter,
     inner: ReaderConn<'a>,
     /// The owning store's budget, which holds the classifier's cached schema
     /// scans and read sets.
@@ -1635,6 +2165,10 @@ pub struct ReaderGuard<'a> {
     // Pool permits are charged to the checkout thread.
     _checkout_thread: std::marker::PhantomData<*mut ()>,
     restore_reader_mmap_on_checkin: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    trace_listener: Option<resolution_operation::selected_sql_trace::CheckoutTraceListener>,
+    #[cfg(any(test, feature = "test-support"))]
+    audit_discard: bool,
     /// Holds the revisions this checkout selected against cache collection
     /// until the guard drops (#13570). Declared last so it outlives check-in.
     pin: Option<RevisionPin>,
@@ -1787,17 +2321,21 @@ impl std::ops::DerefMut for ReaderGuard<'_> {
 }
 
 impl ReaderGuard<'_> {
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn pooled_reader_serial_for_test(&self) -> Option<u64> {
+    pub(crate) fn pooled_reader_serial(&self) -> u64 {
         match &self.inner {
-            ReaderConn::Pooled { reader, .. } => Some(
+            ReaderConn::Pooled { reader, .. } => {
                 reader
                     .as_ref()
                     .expect("reader guard already returned")
-                    .serial,
-            ),
+                    .serial
+            }
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn pooled_reader_serial_for_test(&self) -> Option<u64> {
+        Some(self.pooled_reader_serial())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2024,6 +2562,15 @@ pub fn take_pooled_reader_closes_for_test() -> usize {
 
 impl Drop for ReaderGuard<'_> {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Unknown TEMP and statement state must never reenter the pool.
+            let ReaderConn::Pooled { pool, reader } = &mut self.inner;
+            #[cfg(any(test, feature = "test-support"))]
+            note_pooled_reader_close_for_test();
+            drop(reader.take());
+            pool.abandon_checkout();
+            return;
+        }
         // Checkin maintenance does not read the derivation's inputs.
         let _cleanup = brokk_bifrost_core::attribution::capture_frame_active()
             .then(brokk_bifrost_core::attribution::classifier_statements);
@@ -2078,6 +2625,12 @@ impl Drop for ReaderGuard<'_> {
                     pool.abandon_checkout();
                     return;
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                let outcome = if self.audit_discard {
+                    CheckinOutcome::Close
+                } else {
+                    outcome
+                };
                 let pool_reader = match outcome {
                     CheckinOutcome::Close => false,
                     CheckinOutcome::PoolCleared { .. } => true,
@@ -2101,87 +2654,17 @@ impl Drop for ReaderGuard<'_> {
                     reader.resolution_selection = None;
                     reader.pooled_after_clear |= proved_clear;
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(listener) = self.trace_listener.take() {
+                    listener
+                        .lock()
+                        .expect("checkout trace listener poisoned")
+                        .take();
+                }
                 pool.checkin(reader);
             }
         }
     }
-}
-
-fn validate_semantic_pack_active_references(members: &[SemanticPackActiveReference]) -> Result<()> {
-    for member in members {
-        if member.manifest_digest.len() != 64
-            || !member
-                .manifest_digest
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(StoreError::new(format!(
-                "semantic-pack manifest digest must be lowercase SHA-256 hex: {:?}",
-                member.manifest_digest
-            )));
-        }
-        if member.source_id.is_empty() {
-            return Err(StoreError::new(
-                "semantic-pack activation source id must not be empty",
-            ));
-        }
-        let expected_workspace_produced = matches!(
-            member.source_kind,
-            SemanticPackActivationSourceKind::WorkspaceProduced
-                | SemanticPackActivationSourceKind::EphemeralWorkspace
-        );
-        if member.workspace_produced != expected_workspace_produced {
-            return Err(StoreError::new(format!(
-                "semantic-pack workspace-produced flag disagrees with source kind {:?}",
-                member.source_kind
-            )));
-        }
-    }
-    if members
-        .windows(2)
-        .any(|pair| pair[0].manifest_digest == pair[1].manifest_digest)
-    {
-        return Err(StoreError::new(
-            "semantic-pack active set contains a duplicate manifest digest",
-        ));
-    }
-    Ok(())
-}
-
-fn semantic_pack_active_set_digest(members: &[SemanticPackActiveReference]) -> Result<String> {
-    let mut canonical = members.to_vec();
-    canonical.sort();
-    validate_semantic_pack_active_references(&canonical)?;
-    let mut hasher = Sha256::new();
-    hasher.update(b"bifrost.semantic-pack-active-set.v1\0");
-    hasher.update((canonical.len() as u64).to_be_bytes());
-    for member in &canonical {
-        hash_length_prefixed(&mut hasher, member.manifest_digest.as_bytes());
-        hash_length_prefixed(&mut hasher, member.source_kind.as_str().as_bytes());
-        hash_length_prefixed(&mut hasher, member.source_id.as_bytes());
-        hasher.update([u8::from(member.workspace_produced)]);
-    }
-    Ok(brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&hasher.finalize().into()))
-}
-
-fn update_sha256_with_length_prefix(hasher: &mut Sha256, value: &[u8]) {
-    crate::analyzer::digest::update_length_delimited_sha256(hasher, value);
-}
-
-fn update_sha256_with_length_prefixed_text(hasher: &mut Sha256, value: &str) {
-    update_sha256_with_length_prefix(hasher, value.as_bytes());
-}
-
-fn update_sha256_with_length_prefixed_byte(hasher: &mut Sha256, value: u8) {
-    update_sha256_with_length_prefix(hasher, &[value]);
-}
-
-fn update_sha256_with_length_prefixed_u64(hasher: &mut Sha256, value: u64) {
-    update_sha256_with_length_prefix(hasher, &value.to_le_bytes());
-}
-
-fn new_sha256_with_length_prefixed_domain(domain: &[u8]) -> Sha256 {
-    crate::analyzer::digest::new_length_delimited_sha256(domain)
 }
 
 fn checked_fixed_digest(bytes: Vec<u8>) -> std::result::Result<[u8; 32], usize> {
@@ -2289,179 +2772,20 @@ fn ephemeral_store_directory() -> Result<tempfile::TempDir> {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct CompleteAnalysisBlobRequest {
-    key: BlobKey,
-    possible_additional_storage_languages: Vec<String>,
-}
+pub use brokk_bifrost_store_api::traits::{
+    ListingFenceAnswer, ListingFenceInput, full_read_path_integrity,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct MissingCompleteAnalysisBlob {
-    #[doc(hidden)]
-    pub key: BlobKey,
-    #[doc(hidden)]
-    pub required_existing_additional_storage_languages: Vec<String>,
-    /// Canonical publications that need only their producer products rebuilt.
-    #[doc(hidden)]
-    pub source_publications: Vec<SourcePublicationWitness>,
-}
+pub use brokk_bifrost_resolution::store_api::{
+    CompleteAnalysisBlobRequest, MissingCompleteAnalysisBlob,
+};
 
-impl MissingCompleteAnalysisBlob {
-    #[doc(hidden)]
-    pub fn primary_only(key: BlobKey) -> Self {
-        Self {
-            key,
-            required_existing_additional_storage_languages: Vec::new(),
-            source_publications: Vec::new(),
-        }
-    }
+pub use brokk_bifrost_store_api::blob_declaration::ImportFacts;
 
-    pub fn key(&self) -> &BlobKey {
-        &self.key
-    }
-
-    #[doc(hidden)]
-    pub const fn oid(&self) -> Oid {
-        self.key.oid
-    }
-
-    #[doc(hidden)]
-    pub fn storage_language(&self) -> &str {
-        &self.key.lang
-    }
-
-    #[doc(hidden)]
-    pub fn required_existing_additional_storage_languages(&self) -> &[String] {
-        &self.required_existing_additional_storage_languages
-    }
-}
-
-impl CompleteAnalysisBlobRequest {
-    #[doc(hidden)]
-    pub fn new(
-        key: BlobKey,
-        possible_additional_storage_languages: impl IntoIterator<Item = String>,
-    ) -> Self {
-        let storage_language = &key.lang;
-        assert!(!storage_language.is_empty());
-        let mut possible_additional_storage_languages = possible_additional_storage_languages
-            .into_iter()
-            .collect::<Vec<_>>();
-        possible_additional_storage_languages.sort();
-        possible_additional_storage_languages.dedup();
-        assert!(
-            possible_additional_storage_languages
-                .iter()
-                .all(|candidate| !candidate.is_empty() && candidate != storage_language),
-            "additional storage languages must be nonempty and distinct from the primary"
-        );
-        Self {
-            key,
-            possible_additional_storage_languages,
-        }
-    }
-
-    pub fn key(&self) -> &BlobKey {
-        &self.key
-    }
-
-    #[doc(hidden)]
-    pub const fn oid(&self) -> Oid {
-        self.key.oid
-    }
-
-    #[doc(hidden)]
-    pub fn storage_language(&self) -> &str {
-        &self.key.lang
-    }
-
-    #[doc(hidden)]
-    pub fn possible_additional_storage_languages(&self) -> &[String] {
-        &self.possible_additional_storage_languages
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct ImportFacts {
-    #[doc(hidden)]
-    pub package_name: String,
-    #[doc(hidden)]
-    pub imports: Vec<ImportInfo>,
-    #[doc(hidden)]
-    pub contains_tests: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CandidateFlags {
-    pub is_type_alias: bool,
-    pub is_top_level: bool,
-    pub in_declarations: bool,
-    pub in_definition_lookup: bool,
-    pub synthetic: bool,
-}
-
-/// Persisted identity metadata that is cheap to select with a candidate row.
-/// It deliberately contains no child segments; crossing from this header to a
-/// complete identity requires an explicit relational batch read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FqIdentityHeader {
-    anchor: Option<PackageAnchor>,
-    package_tail_segments: usize,
-    expected_segment_count: usize,
-    expected_segment_bytes: usize,
-    #[doc(hidden)]
-    pub exact_tail: String,
-    normalized_tail: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CandidateRow<I = FqIdentityHeader> {
-    pub blob_oid: Oid,
-    pub variant: ParseVariant,
-    pub lang: String,
-    pub unit_key: i64,
-    pub kind: CodeUnitType,
-    pub short_name: String,
-    pub content_qualifier: String,
-    pub signature: Option<String>,
-    pub flags: CandidateFlags,
-    /// Header for the authoritative relational identity. The default type is
-    /// intentionally not hydrated.
-    pub fq: Option<I>,
-}
-
-pub type HydratedCandidateRow = CandidateRow<RelationalUnitFq>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct MountedCandidateRow<I = FqIdentityHeader> {
-    #[doc(hidden)]
-    pub candidate: CandidateRow<I>,
-    #[doc(hidden)]
-    pub rel_path: String,
-}
+pub use brokk_bifrost_store_api::blob_declaration::CandidateFlags;
 
 #[doc(hidden)]
-pub type HydratedMountedCandidateRow = MountedCandidateRow<RelationalUnitFq>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 #[doc(hidden)]
-pub struct MountedCandidatePrimaryRangeRow<I = FqIdentityHeader> {
-    #[doc(hidden)]
-    pub candidate: CandidateRow<I>,
-    #[doc(hidden)]
-    pub rel_path: String,
-    #[doc(hidden)]
-    pub primary_range: Option<Range>,
-}
-
-#[doc(hidden)]
-pub type HydratedMountedCandidatePrimaryRangeRow =
-    MountedCandidatePrimaryRangeRow<RelationalUnitFq>;
-
 #[derive(Debug, Default)]
 struct LimitedQueryByteBudget {
     admitted_bytes: usize,
@@ -2484,74 +2808,11 @@ impl LimitedQueryByteBudget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct CandidatePrimaryRangeRow<I = FqIdentityHeader> {
-    #[doc(hidden)]
-    pub candidate: CandidateRow<I>,
-    #[doc(hidden)]
-    pub in_test_region: bool,
-    #[doc(hidden)]
-    pub primary_range: Option<Range>,
-}
+pub use brokk_bifrost_store_api::blob_declaration::HierarchyStorageKey;
 
-pub(crate) type HydratedCandidatePrimaryRangeRow = CandidatePrimaryRangeRow<RelationalUnitFq>;
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[doc(hidden)]
-pub struct HierarchyStorageKey {
-    #[doc(hidden)]
-    pub blob: BlobKey,
-    #[doc(hidden)]
-    pub unit_key: i64,
-}
+pub use brokk_bifrost_store_api::blob_declaration::PersistedHierarchyFacts;
 
 #[doc(hidden)]
-pub struct PersistedHierarchyFacts {
-    #[doc(hidden)]
-    pub imports: Arc<[ImportInfo]>,
-    #[doc(hidden)]
-    pub raw_supertypes: Arc<[String]>,
-}
-
-/// Persisted metadata needed to preserve definition ordering without
-/// reconstructing the candidate's complete file state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct DefinitionOrderCandidateRow<I = FqIdentityHeader> {
-    #[doc(hidden)]
-    pub candidate: CandidateRow<I>,
-    #[doc(hidden)]
-    pub first_start_byte: Option<usize>,
-    /// The workspace-derived half of this candidate's live mounted identity.
-    /// It comes from `live_definition_exact_names`, so filtering it never
-    /// re-walks a language's package discovery rules or the filesystem.
-    pub(crate) mounted_prefix: String,
-}
-
-#[doc(hidden)]
-pub type HydratedDefinitionOrderCandidateRow = DefinitionOrderCandidateRow<RelationalUnitFq>;
-
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct RenderedDefinitionRequest {
-    #[doc(hidden)]
-    pub exact_name: String,
-    #[doc(hidden)]
-    pub normalized_name: String,
-    /// False when the language's persisted spelling vocabulary proves this
-    /// request cannot name a stored unit. It may still reach path symbols or
-    /// dirty state outside this store query.
-    #[doc(hidden)]
-    pub seekable: bool,
-}
-
-#[doc(hidden)]
-pub enum RenderedDefinitionCandidateOutcome {
-    Complete(Vec<Vec<HydratedDefinitionOrderCandidateRow>>),
-    Cancelled,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RenderedNameComponent {
     prefix: String,
@@ -2561,35 +2822,10 @@ struct RenderedNameComponent {
     anchored: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct PathSymbolRow {
-    #[doc(hidden)]
-    pub rel_path: String,
-    #[doc(hidden)]
-    pub blob_oid: Oid,
-    #[doc(hidden)]
-    pub kind: CodeUnitType,
-    #[doc(hidden)]
-    pub package_name: String,
-    #[doc(hidden)]
-    pub short_name: String,
-    #[doc(hidden)]
-    pub exact_fqn: String,
-    #[doc(hidden)]
-    pub normalized_fqn: String,
-    #[doc(hidden)]
-    /// Whether this row only counts when its file has an import statement.
-    /// A static property of the language's adapter
-    /// (`path_synthetic_module_requires_imports`), stored per row so
-    /// `live_path_symbol_names` can gate on a column instead of naming
-    /// languages in SQL.
-    pub requires_imports: bool,
-}
+pub use brokk_bifrost_store_api::blob_declaration::PathSymbolRow;
 
-pub(super) const OPEN_FILE_VERSION_DECISION_SQL: &str = "SELECT files.file_version_id, files.projection_digest, decisions.decision_digest, decisions.assignment_digest, files.definition_inventory_state
+pub(super) const OPEN_FILE_VERSION_DECISION_SQL: &str = "SELECT files.file_version_id, files.projection_digest, files.decision_digest, files.assignment_digest, files.definition_inventory_state
                          FROM workspace_file_versions AS files
-                         LEFT JOIN csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
                          WHERE files.workspace_id = ?1 AND files.lang = ?2 AND files.generation = ?3
                            AND files.rel_path = ?4 AND files.input_kind = 'source' AND files.valid_until IS NULL";
 
@@ -2609,105 +2845,11 @@ fn open_file_version_changed(
         || old.and_then(|(_, _, decision, _)| *decision) != decision
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct WorkspaceFileRow {
-    #[doc(hidden)]
-    pub rel_path: String,
-    #[doc(hidden)]
-    pub blob_oid: Oid,
-    pub decision: Option<FileVersionDecision>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-#[doc(hidden)]
-pub struct WorkspacePackageFileRow {
-    #[doc(hidden)]
-    pub package_name: String,
-    #[doc(hidden)]
-    pub rel_path: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-#[doc(hidden)]
-pub struct WorkspacePackageEdgeRow {
-    #[doc(hidden)]
-    pub rel_path: String,
-    #[doc(hidden)]
-    pub parent_package_name: String,
-    #[doc(hidden)]
-    pub child_package_name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-#[doc(hidden)]
-pub struct WorkspaceAnchorRow {
-    #[doc(hidden)]
-    pub rel_path: String,
-    #[doc(hidden)]
-    pub anchor: PackageAnchor,
-    #[doc(hidden)]
-    pub package_name: String,
-}
-
-impl WorkspaceAnchorRow {
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn new(rel_path: String, anchor: PackageAnchor, package_name: String) -> Self {
-        Self {
-            rel_path,
-            anchor,
-            package_name,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[doc(hidden)]
-pub struct WorkspaceContentPackageFact {
-    #[doc(hidden)]
-    pub blob_oid: Oid,
-    #[doc(hidden)]
-    pub anchor: Option<PackageAnchor>,
-    #[doc(hidden)]
-    pub content_qualifier: String,
-    #[doc(hidden)]
-    pub package_tail: FqName,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct WorkspaceContentPackageFacts {
-    #[doc(hidden)]
-    pub facts: Vec<WorkspaceContentPackageFact>,
-    /// Whether every requested blob contributed an exact package identity.
-    /// Missing facts make package absence non-authoritative, but must not keep
-    /// the workspace file snapshot (and its valid declarations) unpublished.
-    #[doc(hidden)]
-    pub complete: bool,
-}
-
-/// One stored unit whose final name the `code_units` name columns do not
-/// carry: its stored tail, with the anchor and content qualifier that place it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct WorkspaceContentUnitTail {
-    pub blob_oid: Oid,
-    pub blob_id: i64,
-    pub unit_key: i64,
-    pub anchor: Option<PackageAnchor>,
-    pub content_qualifier: String,
-    pub tail: FqName,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct WorkspaceContentUnitTails {
-    pub units: Vec<WorkspaceContentUnitTail>,
-    /// The requested blobs whose stored facts are complete and ready. A blob
-    /// outside this set has no enumerable units, which is not the same as none.
-    pub ready_blobs: HashSet<Oid>,
-}
+pub use brokk_bifrost_store_api::workspace_inputs::{
+    WorkspaceAnchorRow, WorkspaceContentPackageFact, WorkspaceContentPackageFacts,
+    WorkspaceContentUnitTail, WorkspaceContentUnitTails, WorkspaceFileRow, WorkspacePackageEdgeRow,
+    WorkspacePackageFileRow,
+};
 
 fn workspace_content_unit_tails_sql(oid_count: usize) -> String {
     assert!(oid_count > 0, "unit-tail query needs at least one blob");
@@ -2728,8 +2870,6 @@ fn workspace_content_unit_tails_sql(oid_count: usize) -> String {
          ORDER BY live.blob_oid, units.blob_id, units.unit_key, segments.seg_ordinal"
     )
 }
-
-type PathSymbolRowsResult = Result<Vec<(String, PathSymbolRow)>>;
 
 fn decode_path_symbol_row(
     row: &rusqlite::Row<'_>,
@@ -2797,25 +2937,6 @@ fn path_symbol_rows_by_fqn_in_tx(
     Ok(out)
 }
 
-#[derive(Default)]
-struct WorkspaceFileProjection<'a> {
-    path_symbols: Vec<&'a PathSymbolRow>,
-    package_files: Vec<&'a WorkspacePackageFileRow>,
-    package_edges: Vec<&'a WorkspacePackageEdgeRow>,
-    anchors: Vec<&'a WorkspaceAnchorRow>,
-}
-
-fn sort_workspace_file_projection(projection: &mut WorkspaceFileProjection<'_>) {
-    projection.path_symbols.sort_by(|left, right| {
-        left.exact_fqn
-            .cmp(&right.exact_fqn)
-            .then_with(|| left.kind.cmp(&right.kind))
-    });
-    projection.package_files.sort_unstable();
-    projection.package_edges.sort_unstable();
-    projection.anchors.sort_unstable();
-}
-
 fn workspace_file_projections<'a>(
     files: &'a [WorkspaceFileRow],
     path_symbols: &'a [PathSymbolRow],
@@ -2864,91 +2985,6 @@ fn workspace_file_projections<'a>(
     projections
 }
 
-fn workspace_file_projection<'a>(
-    rel_path: &str,
-    path_symbols: &'a [PathSymbolRow],
-    package_files: &'a [WorkspacePackageFileRow],
-    package_edges: &'a [WorkspacePackageEdgeRow],
-    anchors: &'a [WorkspaceAnchorRow],
-) -> WorkspaceFileProjection<'a> {
-    let mut projection = WorkspaceFileProjection {
-        path_symbols: path_symbols
-            .iter()
-            .filter(|row| row.rel_path == rel_path)
-            .collect(),
-        package_files: package_files
-            .iter()
-            .filter(|row| row.rel_path == rel_path)
-            .collect(),
-        package_edges: package_edges
-            .iter()
-            .filter(|row| row.rel_path == rel_path)
-            .collect(),
-        anchors: anchors
-            .iter()
-            .filter(|row| row.rel_path == rel_path)
-            .collect(),
-    };
-    sort_workspace_file_projection(&mut projection);
-    projection
-}
-
-fn workspace_file_projection_digest_bytes(
-    file: &WorkspaceFileRow,
-    projection: &WorkspaceFileProjection<'_>,
-) -> [u8; 32] {
-    let mut digest = Sha256::new();
-    digest.update(b"bifrost.workspace-file-projection.v1\0");
-    for value in [file.rel_path.as_bytes(), file.blob_oid.as_bytes()] {
-        digest.update(value.len().to_le_bytes());
-        digest.update(value);
-    }
-    for row in &projection.path_symbols {
-        for value in [
-            row.rel_path.as_bytes(),
-            row.blob_oid.as_bytes(),
-            row.package_name.as_bytes(),
-            row.short_name.as_bytes(),
-            row.exact_fqn.as_bytes(),
-            row.normalized_fqn.as_bytes(),
-        ] {
-            digest.update(value.len().to_le_bytes());
-            digest.update(value);
-        }
-        digest.update([code_unit_kind_to_i64(row.kind) as u8]);
-        // Stored with the row, so a change to it alone must change the
-        // digest; otherwise reconciliation keeps the stale flag.
-        digest.update([u8::from(row.requires_imports)]);
-    }
-    for row in &projection.package_files {
-        for value in [row.package_name.as_bytes(), row.rel_path.as_bytes()] {
-            digest.update(value.len().to_le_bytes());
-            digest.update(value);
-        }
-    }
-    for row in &projection.package_edges {
-        for value in [
-            row.rel_path.as_bytes(),
-            row.parent_package_name.as_bytes(),
-            row.child_package_name.as_bytes(),
-        ] {
-            digest.update(value.len().to_le_bytes());
-            digest.update(value);
-        }
-    }
-    for row in &projection.anchors {
-        for value in [row.rel_path.as_bytes(), row.package_name.as_bytes()] {
-            digest.update(value.len().to_le_bytes());
-            digest.update(value);
-        }
-        match row.anchor {
-            PackageAnchor::OwnModule { pop } => digest.update([1, pop]),
-            PackageAnchor::CrateRoot => digest.update([2, 0]),
-        }
-    }
-    digest.finalize().into()
-}
-
 fn workspace_file_projection_digest(
     file: &WorkspaceFileRow,
     projection: &WorkspaceFileProjection<'_>,
@@ -2959,41 +2995,54 @@ fn workspace_file_projection_digest(
 /// Derive the exact revision-projection digest for one operation-local file
 /// replacement from the same structured rows and canonical ordering used by
 /// workspace publication.
-pub(crate) fn selected_workspace_file_projection_digest(
-    file: &WorkspaceFileRow,
-    path_symbols: &[PathSymbolRow],
-    package_files: &[WorkspacePackageFileRow],
-    package_edges: &[WorkspacePackageEdgeRow],
-    anchors: &[WorkspaceAnchorRow],
-) -> [u8; 32] {
-    let projection = workspace_file_projection(
-        &file.rel_path,
-        path_symbols,
-        package_files,
-        package_edges,
-        anchors,
-    );
-    workspace_file_projection_digest_bytes(file, &projection)
+macro_rules! public_workspace_heads_sql {
+    () => {
+        "SELECT h.workspace_id, h.lang, h.generation,
+                CASE WHEN p.fence_id IS NULL THEN h.revision
+                     ELSE p.predecessor_revision END AS revision
+         FROM main.workspace_heads h
+         LEFT JOIN main.pending_candidate_revisions p
+           ON p.workspace_id=h.workspace_id AND p.lang=h.lang
+          AND p.generation=h.generation AND h.revision>=p.min_candidate_revision"
+    };
 }
+
+macro_rules! pinned_workspace_inputs_sql {
+    () => { "SELECT input_kind, rel_path, blob_oid, file_present FROM workspace_file_versions WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND valid_from <= ?4 AND (valid_until IS NULL OR ?4 < valid_until)" };
+}
+pub(crate) use pinned_workspace_inputs_sql;
+
+pub(crate) use public_workspace_heads_sql;
 
 fn workspace_snapshots_conn(
     conn: &Connection,
     workspace_id: &WorkspaceId,
     langs: &[String],
     generations: &HashMap<String, GenerationId>,
+    candidate_fence: Option<&str>,
 ) -> Result<WorkspaceSnapshots> {
-    let mut statement = conn.prepare_cached(
-        "SELECT revision FROM workspace_heads
-         WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3",
-    )?;
+    let mut statement = conn.prepare_cached(concat!(
+        "WITH public_heads AS (",
+        public_workspace_heads_sql!(),
+        ")
+         SELECT CASE WHEN EXISTS(
+             SELECT 1 FROM pending_candidate_revisions AS p
+             WHERE p.workspace_id=?1 AND p.lang=?2 AND p.generation=?3 AND p.fence_id=?4
+         ) THEN (SELECT revision FROM workspace_heads
+                 WHERE workspace_id=?1 AND lang=?2 AND generation=?3)
+         ELSE revision END
+         FROM public_heads WHERE workspace_id=?1 AND lang=?2 AND generation=?3"
+    ))?;
     let mut snapshots = HashMap::default();
     for lang in langs {
         let generation = generations[lang];
-        let revision = statement
-            .query_row(params![workspace_id.as_str(), lang, generation.0], |row| {
-                row.get(0)
-            })
-            .optional()?;
+        let revision: Option<i64> = statement
+            .query_row(
+                params![workspace_id.as_str(), lang, generation.0, candidate_fence],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
         if let Some(revision) = revision {
             snapshots.insert(
                 lang.clone(),
@@ -3052,14 +3101,25 @@ pub(crate) fn register_selected_summary_generation(
 fn current_test_workspace_snapshots(conn: &Connection) -> Result<WorkspaceSnapshots> {
     let workspace_id =
         WorkspaceId("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());
+    current_public_workspace_heads(conn, &workspace_id)
+}
+
+fn current_public_workspace_heads(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+) -> Result<WorkspaceSnapshots> {
     let snapshots = {
-        let mut statement = conn.prepare_cached(
-            "SELECT heads.lang, heads.generation, heads.revision
-             FROM workspace_heads AS heads
+        let mut statement = conn.prepare_cached(concat!(
+            "WITH public_heads AS (",
+            public_workspace_heads_sql!(),
+            ")
+             SELECT heads.lang, heads.generation, heads.revision
+             FROM public_heads AS heads
              LEFT JOIN analysis_epochs AS epochs ON epochs.lang = heads.lang
              WHERE heads.workspace_id = ?1
-               AND heads.generation = COALESCE(epochs.generation, 0)",
-        )?;
+               AND heads.generation = COALESCE(epochs.generation, 0)
+               AND heads.revision IS NOT NULL"
+        ))?;
         let rows = statement.query_map([workspace_id.as_str()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -3085,18 +3145,6 @@ fn current_test_workspace_snapshots(conn: &Connection) -> Result<WorkspaceSnapsh
     Ok(snapshots)
 }
 
-/// Projection-side evidence supplied by the analysis publication producer.
-/// The producer cannot say "known": the store derives that from the blob.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DefinitionInventoryState {
-    Unknown,
-    /// Package facts cover the file and every anchor resolved. The file
-    /// version becomes known once its blob is complete and ready.
-    ProjectionComplete,
-    PackageFactsIncomplete,
-    UnresolvedAnchor,
-}
-
 /// The blob deletes that `withdraw_definition_inventory_for_deleted_blob_tx`
 /// follows in the same transaction. RETURNING names the generation each removed row
 /// belonged to, which keys the hook.
@@ -3111,12 +3159,11 @@ fn prepare_stale_blob_replacement(
     tx: &Transaction<'_>,
     key: &BlobKey,
     generation: GenerationId,
-    referrer_budget: usize,
 ) -> Result<Option<i64>> {
     if key.lang != "rust" {
         return Ok(None);
     }
-    let old_id = tx
+    let old_id: Option<i64> = tx
         .prepare_cached(
             "SELECT id FROM blobs WHERE blob_oid=?1 AND lang=?2 AND parse_variant=?3
              AND generation<>?4",
@@ -3126,11 +3173,9 @@ fn prepare_stale_blob_replacement(
             |row| row.get(0),
         )
         .optional()?;
-    let Some(old_id) = old_id else {
+    let Some(_old_id) = old_id else {
         return Ok(None);
     };
-    let _cascade = sealed_families::CascadeDelete::new(tx);
-    brokk_bifrost_core::cache_gc::drain_retired_blob_referrers(tx, old_id, referrer_budget)?;
     let max_id: i64 = tx.query_row("SELECT max(id) FROM blobs", [], |row| row.get(0))?;
     Ok(Some(max_id.checked_add(1).ok_or_else(|| {
         StoreError::resource_bound("blob ID space exhausted during stale Rust replacement")
@@ -3159,29 +3204,17 @@ const DEFINITION_INVENTORY_PROMOTE_FILE_SQL: &str = concat!(
     brokk_bifrost_core::definition_inventory_blob_ready!()
 );
 
-/// Final anchored spelling, normalized after assembling prefix and tail.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DefinitionNameRow {
-    pub blob_id: i64,
-    pub unit_key: i64,
-    pub exact_fqn: String,
-    pub normalized_fqn: String,
-}
+pub use brokk_bifrost_store_api::workspace_inputs::{
+    DefinitionInventoryState, DefinitionNameRow, WorkspaceFileDefinitionInventory,
+};
 
-/// One file projection's definition-inventory evidence, produced beside its
-/// package and anchor rows and written by
-/// `replace_workspace_file_definition_inventory` with the projection. A file
-/// with no entry is published unknown.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct WorkspaceFileDefinitionInventory {
-    pub rel_path: String,
-    pub state: DefinitionInventoryState,
-    pub names: Vec<DefinitionNameRow>,
-}
-
-/// The sole writer of projection definition names, and the first authorized
-/// writer of `definition_inventory_state` (see
+/// The owner writer of projection definition names. It publishes one
+/// projection's names and state; [`copy_workspace_file_definition_inventory`]
+/// beside it copies a seeded workspace's names and state verbatim. Both run
+/// inside the publication transaction, and no other code writes the rows.
+///
+/// This function is the first authorized writer of
+/// `definition_inventory_state` (see
 /// `bifrost_core::definition_inventory::reconcile_definition_inventory_for_blob_tx`
 /// for the second). Call within
 /// publication's transaction; replacing a projection must replace its evidence
@@ -3264,6 +3297,47 @@ pub fn replace_workspace_file_definition_inventory(
         tx.prepare_cached(DEFINITION_INVENTORY_PROMOTE_FILE_SQL)?
             .execute([file_version_id])?;
     }
+    Ok(())
+}
+
+/// The seed's owner-side copy of a source workspace's definition inventory.
+///
+/// `seed_workspace` maps every source file version to its destination row in
+/// `temp.workspace_seed_file_versions`. This function moves the mapped
+/// `workspace_file_definition_name_rows` and the exact stored
+/// `definition_inventory_state` through that map in the caller's IMMEDIATE
+/// transaction, while the source revisions are leased. The name rows reference
+/// immutable, content-keyed blobs of the same generation, so the three parts
+/// cannot drift: the source cannot lose a blob or a revision between reading
+/// and writing, and a destination version never publishes a state that its own
+/// rows do not support. The stored state is copied verbatim, not re-derived:
+/// `known`, `blob_pending`, `names_withdrawn`, NULL and the incomplete states
+/// all remain meaningful to the destination until its first reconciliation,
+/// and this block runs before the C# variant decisions are copied, when the
+/// owner's selected-variant check above cannot answer yet.
+fn copy_workspace_file_definition_inventory(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "INSERT INTO workspace_file_definition_name_rows
+         (file_version_id, blob_id, unit_key, exact_fqn, normalized_fqn)
+         SELECT map.destination_file_version_id, rows.blob_id, rows.unit_key,
+                rows.exact_fqn, rows.normalized_fqn
+         FROM workspace_file_definition_name_rows AS rows
+         JOIN temp.workspace_seed_file_versions AS map
+           ON map.source_file_version_id = rows.file_version_id",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE workspace_file_versions AS destination
+         SET definition_inventory_state = (
+             SELECT source.definition_inventory_state
+             FROM workspace_file_versions AS source
+             JOIN temp.workspace_seed_file_versions AS map
+               ON map.source_file_version_id = source.file_version_id
+             WHERE map.destination_file_version_id = destination.file_version_id)
+         WHERE destination.file_version_id IN (
+             SELECT destination_file_version_id FROM temp.workspace_seed_file_versions)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -3397,87 +3471,11 @@ fn insert_workspace_file_projection_rows(
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchCandidateRow<I = FqIdentityHeader> {
-    pub candidate: CandidateRow<I>,
-    pub primary_range: Option<Range>,
-    pub has_multiple_ranges: bool,
-    pub secondary_range: Option<Range>,
-    pub has_more_ranges: bool,
-    pub all_ranges_are_definitions: bool,
-    /// Per-declaration test-region taint (issue #1102): true when this specific
-    /// unit is inside a structurally-evidenced test region, replacing the old
-    /// file-level `contains_tests` replication so production symbols in a file
-    /// with inline tests are not hidden.
-    pub in_test_region: bool,
-}
+pub use brokk_bifrost_store_api::blob_declaration::SearchCandidateNameRow;
 
-pub type HydratedSearchCandidateRow = SearchCandidateRow<RelationalUnitFq>;
+pub use brokk_bifrost_store_api::blob_declaration::ActiveSearchBlob;
 
-/// The minimum persisted projection a `search_symbols` pattern batch needs to
-/// decide whether a declaration matches: its short name plus the qualifier its
-/// package prefix hydrates from. `lang_index` indexes the caller's storage
-/// language-key slice so a row never allocates a language string.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SearchCandidateNameRow {
-    pub lang_index: usize,
-    pub blob_oid: Oid,
-    pub variant: ParseVariant,
-    pub unit_key: i64,
-    pub short_name: String,
-    pub content_qualifier: String,
-    pub rust_tail: Option<String>,
-    pub rust_anchor: Option<PackageAnchor>,
-}
-
-/// One live blob a symbol-search candidate scan may read, together with the
-/// request-scoped facts the literal prefilter needs about it.
-///
-/// The prefilter compares required literals against persisted name columns, but
-/// a pattern is matched against a *hydrated* fully-qualified name whose package
-/// prefix can come from the live path instead. These two fields carry that live
-/// half of the name into SQL: `package_literals` says which of the request's
-/// literals the blob's own path prefixes supply, and `prefilter_exempt` says the
-/// blob's prefixes cannot be enumerated at all, so its declarations must survive
-/// the prefilter unconditionally.
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct ActiveSearchBlob {
-    #[doc(hidden)]
-    pub key: BlobKey,
-    /// The required literals this blob's path-derived package prefixes contain,
-    /// lowercased and joined with `\n`. A required literal is `[a-z0-9_]` only,
-    /// so no literal can straddle the join.
-    #[doc(hidden)]
-    pub package_literals: String,
-    #[doc(hidden)]
-    pub prefilter_exempt: bool,
-}
-
-impl ActiveSearchBlob {
-    /// A blob no literal prefilter will be applied against, for callers that
-    /// pass no required literals.
-    #[doc(hidden)]
-    pub fn unfiltered(key: BlobKey) -> Self {
-        Self {
-            key,
-            package_literals: String::new(),
-            prefilter_exempt: false,
-        }
-    }
-}
-
-/// A declaration identity that survived pattern matching and therefore earns
-/// the full candidate projection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SearchCandidateKey {
-    pub lang_index: usize,
-    pub blob_oid: Oid,
-    pub variant: ParseVariant,
-    pub unit_key: i64,
-}
+pub use brokk_bifrost_store_api::blob_declaration::SearchCandidateKey;
 
 /// Persisted facts required to derive callable arity and return types without
 /// reconstructing a complete file state.
@@ -3527,63 +3525,69 @@ fn workspace_content_package_facts_sql(oid_count: usize) -> String {
     )
 }
 
-const RUST_UNRESOLVED_TRAIT_IMPL_FILES_SQL: &str = "SELECT DISTINCT blobs.blob_oid,
-       members.rel_path, endpoints.impl_declaration_id
-FROM rust_resolution_unit_summary_trait_endpoints AS endpoints
-     INDEXED BY rust_resolution_unit_summary_trait_endpoints_unresolved
+const RUST_UNRESOLVED_TRAIT_IMPL_FILES_SQL: &str = "SELECT attachment.blob_oid, members.rel_path,
+       (SELECT dense_id FROM temp.surface_dense
+        WHERE blob_id=attachment.id AND id_space=2
+          AND surface_ordinal=endpoints.impl_declaration_surface_ordinal)
+FROM rust_resolution_unit_summary_trait_endpoints_surface AS endpoints
+     INDEXED BY rust_resolution_unit_summary_trait_endpoints_surface_unresolved
+CROSS JOIN temp.selected_rust_unit_summaries AS selected INDEXED BY selected_rust_unit_summaries_summary
+  ON selected.summary_id = endpoints.summary_id
 CROSS JOIN resolution_unit_summaries AS summaries
-  ON summaries.summary_id = endpoints.summary_id
-CROSS JOIN resolution_unit_summary_versions AS versions
-     INDEXED BY resolution_unit_summary_versions_summary
-  ON versions.summary_id = summaries.summary_id
-CROSS JOIN workspace_heads AS heads
-  ON heads.workspace_id = versions.workspace_id AND heads.lang = versions.lang
- AND heads.generation = versions.generation
- AND versions.valid_from <= heads.revision
- AND (versions.valid_until IS NULL OR heads.revision < versions.valid_until)
-CROSS JOIN resolution_producer_epochs AS epochs
-  ON epochs.lang = versions.lang AND epochs.producer_epoch = summaries.producer_epoch
-CROSS JOIN rust_resolution_unit_summary_versions AS rust_versions
-  ON rust_versions.workspace_id = versions.workspace_id AND rust_versions.lang = versions.lang
- AND rust_versions.generation = versions.generation AND rust_versions.unit_key = versions.unit_key
- AND rust_versions.valid_from = versions.valid_from AND rust_versions.summary_id = versions.summary_id
+  ON summaries.summary_id = selected.summary_id
 CROSS JOIN resolution_unit_summary_members AS members
   ON members.summary_id = endpoints.summary_id AND members.member_ordinal = endpoints.member_ordinal
-/* Rust-only derived-from blob until #11183 M3 converts Rust child rows */
-CROSS JOIN blobs ON blobs.id = members.blob_id
+CROSS JOIN main.workspace_file_versions AS files INDEXED BY idx_workspace_file_versions_snapshot_kind
+  ON files.workspace_id = selected.workspace_id AND files.lang = selected.lang
+ AND files.generation = selected.generation AND files.input_kind = 'source'
+ AND files.rel_path = members.rel_path AND files.valid_from <= selected.revision
+ AND (files.valid_until IS NULL OR selected.revision < files.valid_until)
+CROSS JOIN blobs AS attachment
+  ON attachment.blob_oid = files.blob_oid AND attachment.lang = files.lang
+ AND attachment.generation = files.generation AND attachment.parse_variant = x''
 WHERE endpoints.endpoint_role = 'trait' AND endpoints.endpoint_state = 'unresolved'
+  AND (members.blob_id = attachment.id OR EXISTS(
+      SELECT 1 FROM temp.selected_unit_member_blobs AS verified
+      WHERE verified.summary_id=members.summary_id AND verified.member_ordinal=members.member_ordinal
+        AND verified.file_version_id=files.file_version_id AND verified.blob_id=attachment.id))
   AND endpoints.unresolved_spelling = ?1
   AND summaries.lang = 'rust' AND summaries.unit_kind = 'rust_crate'
   AND summaries.publication_state = 'complete'
   AND summaries.derivation_identity = ?2
 UNION
-/* A trait impl whose subject has no nominal path persists a structural row
-   (#12956). It has no summary endpoint, so it is found by the written trait
-   spelling in the per-file relation rows of a live member blob. */
-SELECT DISTINCT blobs.blob_oid, members.rel_path, NULL
+/* The structural producer stores the subject type's exact span in its
+   current blob. Recover a declaration only when that span names one impl. */
+SELECT blobs.blob_oid, members.rel_path,
+       (SELECT CASE WHEN count(*) = 1 THEN min(item.declaration_id) END
+        FROM source_rust_impl_items AS item
+        CROSS JOIN source_rust_types AS subject
+          ON subject.blob_id = item.blob_id AND subject.occurrence_id = item.target_type_occurrence_id
+         AND subject.start_byte = structural.impl_start_byte AND subject.end_byte = structural.impl_end_byte
+        WHERE item.blob_id = structural.blob_id)
 FROM resolution_rust_structural_trait_impls AS structural
      INDEXED BY resolution_rust_structural_trait_impls_spelling
-CROSS JOIN resolution_unit_summary_members AS members
-     INDEXED BY resolution_unit_summary_members_blob
-  ON members.blob_id = structural.blob_id
+CROSS JOIN blobs ON blobs.id = structural.blob_id AND blobs.lang = 'rust' AND blobs.parse_variant = x''
+CROSS JOIN main.workspace_file_versions AS files INDEXED BY idx_workspace_file_versions_blob_root
+  ON files.blob_oid = blobs.blob_oid AND files.lang = blobs.lang
+ AND files.generation = blobs.generation AND files.input_kind = 'source'
+CROSS JOIN temp.selected_workspace_revisions AS revision
+  ON revision.workspace_id = files.workspace_id AND revision.lang = files.lang
+ AND revision.generation = files.generation
+ AND files.valid_from <= revision.revision
+ AND (files.valid_until IS NULL OR revision.revision < files.valid_until)
+CROSS JOIN temp.selected_rust_unit_summaries AS selected INDEXED BY selected_rust_unit_summaries_workspace
+  ON selected.workspace_id = revision.workspace_id
+ AND selected.lang = revision.lang AND selected.generation = revision.generation
+ AND selected.revision = revision.revision
+CROSS JOIN resolution_unit_summary_members AS members INDEXED BY resolution_unit_summary_members_path
+  ON members.rel_path = files.rel_path AND members.summary_id = selected.summary_id
 CROSS JOIN resolution_unit_summaries AS summaries
-  ON summaries.summary_id = members.summary_id
-CROSS JOIN resolution_unit_summary_versions AS versions
-     INDEXED BY resolution_unit_summary_versions_summary
-  ON versions.summary_id = summaries.summary_id
-CROSS JOIN workspace_heads AS heads
-  ON heads.workspace_id = versions.workspace_id AND heads.lang = versions.lang
- AND heads.generation = versions.generation
- AND versions.valid_from <= heads.revision
- AND (versions.valid_until IS NULL OR heads.revision < versions.valid_until)
-CROSS JOIN resolution_producer_epochs AS epochs
-  ON epochs.lang = versions.lang AND epochs.producer_epoch = summaries.producer_epoch
-CROSS JOIN rust_resolution_unit_summary_versions AS rust_versions
-  ON rust_versions.workspace_id = versions.workspace_id AND rust_versions.lang = versions.lang
- AND rust_versions.generation = versions.generation AND rust_versions.unit_key = versions.unit_key
- AND rust_versions.valid_from = versions.valid_from AND rust_versions.summary_id = versions.summary_id
-CROSS JOIN blobs ON blobs.id = members.blob_id
+  ON summaries.summary_id = selected.summary_id
 WHERE structural.trait_terminal_spelling = ?1
+  AND (members.blob_id = blobs.id OR EXISTS(
+      SELECT 1 FROM temp.selected_unit_member_blobs AS verified
+      WHERE verified.summary_id=members.summary_id AND verified.member_ordinal=members.member_ordinal
+        AND verified.file_version_id=files.file_version_id AND verified.blob_id=blobs.id))
   AND summaries.lang = 'rust' AND summaries.unit_kind = 'rust_crate'
   AND summaries.publication_state = 'complete'
   AND summaries.derivation_identity = ?2";
@@ -3592,7 +3596,16 @@ fn declaration_file_keys_sql() -> &'static str {
     "SELECT blob_oid, parse_variant FROM workspace_files WHERE lang=?1 AND rel_path=?2"
 }
 
+pub use brokk_bifrost_resolution::store_api::IndexedLanguageCounts;
+
 impl AnalyzerStore {
+    #[doc(hidden)]
+    pub fn counted_connection<'a>(&'a self, conn: &'a Connection) -> CountedConnection<'a> {
+        CountedConnection {
+            conn,
+            failures: &self.selected_failure_counter,
+        }
+    }
     #[doc(hidden)]
     pub fn resolution_shared_name_cache(&self) -> &resolution::SharedNameCache {
         &self.cache_budget
@@ -4015,6 +4028,14 @@ impl AnalyzerStore {
         )
     }
 
+    fn runtime_owned_configuration_paths(lang: &str) -> &'static [&'static str] {
+        if lang == "python" {
+            &[python_runtime::PYTHON_RUNTIME_SELECTION_PATH]
+        } else {
+            &[]
+        }
+    }
+
     /// The version belongs to the producer's listing rules. Other callers
     /// cannot manufacture a positive Rust listing certificate.
     #[allow(clippy::too_many_arguments)]
@@ -4066,7 +4087,7 @@ impl AnalyzerStore {
             let package_files = package_files.as_slice();
             let package_edges = package_edges.as_slice();
             let anchors = anchors.as_slice();
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let projections = workspace_file_projections(
                 files,
                 path_symbols,
@@ -4089,13 +4110,25 @@ impl AnalyzerStore {
                     file_present: None,
                 })
                 .collect::<Vec<_>>();
-            for input in &configuration {
-                input.retain(&tx)?;
-            }
-            let configuration_rows = configuration
+            let foreign_configuration_paths: HashSet<String> =
+                Self::runtime_owned_configuration_paths(lang)
+                    .iter()
+                    .map(|path| (*path).to_owned())
+                    .collect();
+            let foreign_index = configuration
                 .iter()
-                .map(WorkspaceConfigurationInput::row)
-                .collect::<Vec<_>>();
+                .position(|input| foreign_configuration_paths.contains(input.relative_path()));
+            let retained = &configuration[..foreign_index.unwrap_or(configuration.len())];
+            workspace_inputs::retain_configuration_inputs(
+                &tx,
+                &retained.iter().collect::<Vec<_>>(),
+            )?;
+            if foreign_index.is_some() {
+                return Err(StoreError::new(
+                    "Python runtime configuration belongs to runtime selection",
+                ));
+            }
+            let configuration_rows = retained.iter().map(|input| input.row()).collect::<Vec<_>>();
             // Refusals share the source family's ownership: a content-reading
             // publisher names the natural files, refused ones included, foreign.
             let refusal_changes = workspace_inputs::WorkspaceRefusalChanges::replacing(
@@ -4129,7 +4162,7 @@ impl AnalyzerStore {
                     workspace_inputs::WorkspaceInputPartition {
                         kind: workspace_inputs::WorkspaceInputKind::Configuration,
                         rows: &configuration_rows,
-                        foreign_paths: &crate::hash::HashSet::default(),
+                        foreign_paths: &foreign_configuration_paths,
                     },
                 ],
                 &refusal_changes,
@@ -4203,6 +4236,10 @@ impl AnalyzerStore {
         derivation_identity: [u8; 32],
     ) -> Result<bool> {
         assert_eq!(snapshot.lang, "rust");
+        brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+            brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements,
+            1,
+        );
         conn.query_row(
             "SELECT complete FROM rust_source_listing_certificates
                  WHERE workspace_id=?1 AND lang=?2 AND generation=?3
@@ -4394,7 +4431,7 @@ impl AnalyzerStore {
         assert_eq!(snapshot.lang, "rust");
         let snapshot = snapshot.clone();
         self.execute_selection_publication(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             require_workspace_projection_incarnation(&tx, &snapshot, incarnation)?;
             let head: i64 = tx.query_row(
                 "SELECT revision FROM workspace_heads
@@ -4415,6 +4452,60 @@ impl AnalyzerStore {
             let certified = certify_rust_listing(&tx, &snapshot, &listing, &acquired)?;
             tx.commit()?;
             Ok(certified)
+        })
+    }
+
+    /// Advance a fenced Rust candidate whose source selection is unchanged
+    /// but whose context needs reconciliation. The predecessor's listing and
+    /// acquired configuration remain immutable.
+    #[doc(hidden)]
+    pub fn carry_rust_sources_for_candidate_context(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        incarnation: WorkspaceProjectionIncarnation,
+    ) -> Result<WorkspaceSnapshotId> {
+        let snapshot = snapshot.clone();
+        self.execute_selection_publication(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            assert!(candidate_isolation::candidate_registered(&tx, &snapshot.workspace_id));
+            require_workspace_projection_incarnation(&tx, &snapshot, incarnation)?;
+            let acquired = rust_acquired_cargo_config::selected(
+                &tx,
+                &snapshot,
+                &dependency_file_evidence::NonQueryEvidenceReadRecorder,
+            )?.ok_or_else(|| StoreError::new("Rust context requires selected Cargo acquisition"))?;
+            let revision = workspace_inputs::open_workspace_revision(
+                &tx, &snapshot.workspace_id, &snapshot.lang, snapshot.generation,
+                Some(snapshot.revision),
+            )?;
+            let opened = WorkspaceSnapshotId { revision, ..snapshot.clone() };
+            dependency_file_evidence::publish_with_acquired(&tx, &opened, &acquired)?;
+            let bindings = params![snapshot.workspace_id.as_str(), snapshot.lang,
+                snapshot.generation.0, snapshot.revision, revision];
+            tx.execute(
+                "INSERT INTO rust_source_listing_certificates
+                 (workspace_id,lang,generation,revision,derivation_identity,complete,bounded_tree_oid,materialized_digest)
+                 SELECT workspace_id,lang,generation,?5,derivation_identity,complete,bounded_tree_oid,materialized_digest
+                 FROM rust_source_listing_certificates
+                 WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND revision=?4",
+                bindings,
+            )?;
+            tx.execute(
+                "INSERT INTO rust_source_listing_failures(workspace_id,lang,generation,revision,rel_path,reason)
+                 SELECT workspace_id,lang,generation,?5,rel_path,reason FROM rust_source_listing_failures
+                 WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND revision=?4",
+                bindings,
+            )?;
+            tx.execute(
+                "INSERT INTO rust_source_listing_materialized(workspace_id,lang,generation,revision,role,path)
+                 SELECT workspace_id,lang,generation,?5,role,path FROM rust_source_listing_materialized
+                 WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND revision=?4",
+                bindings,
+            )?;
+            workspace_inputs::certify_unchanged_selected_set(&tx, &opened, &snapshot)?;
+            workspace_inputs::certify_unchanged_rust_manifest_set(&tx, &opened, &snapshot)?;
+            tx.commit()?;
+            Ok(opened)
         })
     }
 
@@ -4684,6 +4775,17 @@ impl AnalyzerStore {
         Ok(out)
     }
 
+    // Literal limits avoid SQLite expiring the cached statement on every bind.
+    fn fqn_lookup_limit_bucket(remaining: usize) -> i64 {
+        const MAX_BUCKET: usize = 65_536;
+        let bounded = if remaining <= MAX_BUCKET {
+            remaining.next_power_of_two()
+        } else {
+            remaining
+        };
+        i64::try_from(bounded).unwrap_or(i64::MAX)
+    }
+
     #[doc(hidden)]
     /// Existing path-symbol lookup with a source-row cap before hydration.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -4713,17 +4815,17 @@ impl AnalyzerStore {
                     if remaining == 0 {
                         return Ok(LimitedQueryRows::incomplete(rows, limit));
                     }
-                    let sql = format!("{sql} LIMIT ?3");
+                    let bucket = Self::fqn_lookup_limit_bucket(remaining);
+                    let sql = format!("{sql} LIMIT {bucket}");
                     let mut statement = tx.prepare_cached(&sql)?;
-                    let mut source = statement.query(params![
-                        lang,
-                        name,
-                        i64::try_from(remaining).unwrap_or(i64::MAX)
-                    ])?;
+                    let mut source = statement.query(params![lang, name])?;
                     loop {
                         if !continue_query() {
                             let inspected = rows.len();
                             return Ok(LimitedQueryRows::incomplete(rows, inspected));
+                        }
+                        if rows.len() == limit {
+                            break;
                         }
                         let Some(row) = source.next()? else { break };
                         rows.push((row.get::<_, String>(0)?, decode_path_symbol_row(row, 1)?));
@@ -4787,6 +4889,105 @@ impl AnalyzerStore {
             .collect();
         tx.commit()?;
         Ok(results)
+    }
+
+    /// Fetch a bounded set of path-symbol questions under one selected snapshot.
+    /// `None` means the caller must use point reads (the input or result exceeded
+    /// the operation's bounds); an error invalidates the entire chunk.
+    // Receipts are recorded only when the rows are consumed in a file capture.
+    #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820 reviewed freeze exception (#18248): set-shaped prefetch variant of exempt `path_symbol_rows_by_fqns_for_langs_batch_at_snapshots`; speculative collection records nothing and consumption-time receipts match the point path (equality-tested)"
+    )]
+    #[expect(
+        clippy::type_complexity,
+        reason = "the result distinguishes chunk fallback and per-question rows"
+    )]
+    pub fn path_symbol_rows_by_fqns_set_at_snapshots(
+        &self,
+        workspace_snapshots: &WorkspaceSnapshots,
+        langs: &[String],
+        generations: &HashMap<String, GenerationId>,
+        fqns: &[(String, String)],
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<Option<Vec<Vec<(String, PathSymbolRow)>>>> {
+        const MAX_REQUESTS: usize = 128;
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        if fqns.len() > MAX_REQUESTS || cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let requests = serde_json::to_string(fqns).expect("string pairs serialize");
+        let languages = serde_json::to_string(langs).expect("language strings serialize");
+        if requests.len().saturating_add(languages.len()) > MAX_BYTES {
+            return Ok(None);
+        }
+        let mut conn = self.read_conn_for_workspace(workspace_snapshots)?;
+        let tx = conn.transaction()?;
+        require_generation_map(&tx, generations, langs.iter().map(String::as_str))?;
+        let mut answers = vec![Vec::new(); fqns.len()];
+        {
+            let mut stmt = tx.prepare_cached(
+                "WITH requests AS (SELECT CAST(key AS INTEGER) AS ordinal,
+                    json_extract(value, '$[0]') AS exact,
+                    json_extract(value, '$[1]') AS normalized FROM json_each(?1)),
+                 languages AS (SELECT DISTINCT value AS lang FROM json_each(?2))
+                 SELECT requests.ordinal, names.lang, names.rel_path, names.blob_oid,
+                   names.kind, names.package_name, names.short_name, names.exact_fqn,
+                   names.normalized_fqn, names.requires_imports
+                 FROM requests CROSS JOIN languages CROSS JOIN live_path_symbol_names names
+                 WHERE names.lang=languages.lang AND names.exact_fqn=requests.exact
+                 UNION ALL
+                 SELECT requests.ordinal, names.lang, names.rel_path, names.blob_oid,
+                   names.kind, names.package_name, names.short_name, names.exact_fqn,
+                   names.normalized_fqn, names.requires_imports
+                 FROM requests CROSS JOIN languages CROSS JOIN live_path_symbol_names names
+                 WHERE requests.normalized<>requests.exact AND names.lang=languages.lang
+                   AND names.normalized_fqn=requests.normalized",
+            )?;
+            let mut rows = stmt.query(params![requests, languages])?;
+            let mut bytes = 0usize;
+            let mut row_count = 0usize;
+            while let Some(row) = rows.next()? {
+                row_count += 1;
+                if row_count > 16_384 {
+                    return Ok(None);
+                }
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let ordinal: usize = row.get(0)?;
+                let lang: String = row.get(1)?;
+                let symbol = decode_path_symbol_row(row, 2)?;
+                bytes = bytes
+                    .saturating_add(std::mem::size_of::<(String, PathSymbolRow)>())
+                    .saturating_add(lang.len())
+                    .saturating_add(symbol.rel_path.len())
+                    .saturating_add(symbol.package_name.len())
+                    .saturating_add(symbol.short_name.len())
+                    .saturating_add(symbol.exact_fqn.len())
+                    .saturating_add(symbol.normalized_fqn.len());
+                if bytes > MAX_BYTES {
+                    return Ok(None);
+                }
+                let answer = answers.get_mut(ordinal).ok_or_else(|| {
+                    StoreError::corrupt("path-symbol request ordinal out of range")
+                })?;
+                answer.push((lang, symbol));
+            }
+        }
+        tx.commit()?;
+        for answer in &mut answers {
+            answer.sort_by(|left, right| {
+                left.0
+                    .cmp(&right.0)
+                    .then_with(|| left.1.rel_path.cmp(&right.1.rel_path))
+                    .then_with(|| left.1.exact_fqn.cmp(&right.1.exact_fqn))
+                    .then_with(|| left.1.kind.cmp(&right.1.kind))
+            });
+            answer.dedup();
+        }
+        Ok(Some(answers))
     }
 
     /// The replacement of one path with no definition-inventory evidence: its
@@ -4895,7 +5096,7 @@ impl AnalyzerStore {
             let package_edges = package_edges.as_slice();
             let anchors = anchors.as_slice();
             let refusal = refusal.as_ref().map(|(lang, row)| (lang.as_str(), row));
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut snapshots = HashMap::default();
             let live_lang = file_replacement
                 .map(|(lang, _, _)| lang)
@@ -5115,6 +5316,13 @@ impl AnalyzerStore {
             rust_listing.is_none() || storage_langs == ["rust"],
             "only a Rust analyzer publishes a listing certificate: {storage_langs:?}"
         );
+        if storage_langs.iter().any(|lang| {
+            Self::runtime_owned_configuration_paths(lang).contains(&input.relative_path())
+        }) {
+            return Err(StoreError::new(
+                "Python runtime configuration belongs to runtime selection",
+            ));
+        }
         let rust_listing = rust_listing.cloned();
         let workspace_id = workspace_id.clone();
         let base_snapshots = base_snapshots.clone();
@@ -5123,7 +5331,7 @@ impl AnalyzerStore {
         let generations = generations.clone();
         let csharp_rule_budget = self.retention_budget().clone();
         self.conn.execute(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             input.retain(&tx)?;
             let mut snapshots = HashMap::default();
             let mut digest = None;
@@ -5253,6 +5461,13 @@ impl AnalyzerStore {
         &self.retention_budget
     }
 
+    /// In-process withdrawals of canonical source publications for this backing store.
+    pub fn source_withdrawal_epoch(&self) -> u64 {
+        self.conn
+            .withdrawal_epoch()
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn open_for_workspace(
         workspace_root: &Path,
         budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
@@ -5290,21 +5505,33 @@ impl AnalyzerStore {
             .expect("configure bootstrap summary translations");
         Self {
             summary_pass_gate: Default::default(),
+            selected_failure_counter: Default::default(),
             data_version_witness: Mutex::new(None),
             conn: StoreWriter::local(conn),
             readers: ReaderPool::new(reader_source.clone()),
             active_readers: ReaderPool::new(reader_source.clone()),
             streaming_readers: ReaderPool::new(reader_source),
             planner_statistics_epoch: Mutex::new(0),
+            next_resolution_statistics_generation: std::sync::atomic::AtomicU64::new(1),
+            pending_resolution_statistics: std::sync::atomic::AtomicU64::new(0),
             rust_head_manifest_set_seed_checked: Mutex::new(BTreeMap::new()),
             #[cfg(any(test, feature = "test-support"))]
             crate_statement_counter: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            batch_summary_listener: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            last_batch_summary_report: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             rust_claim_work_counter: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             feature_publication_statement_counter: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             unit_tail_blob_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            pending_macro_frontier_drops:
+                resolution_operation::PendingMacroFrontierDrops::current_for_test(),
+            #[cfg(any(test, feature = "test-support"))]
+            policy_cache_accesses: Default::default(),
             cache_budget: cache_budget::StoreCacheBudget::new(budget),
             retention_budget: budget.clone(),
             content_digests: brokk_bifrost_core::content_digest::ContentDigestCache::new(budget),
@@ -5317,6 +5544,7 @@ impl AnalyzerStore {
             retiring_probe: Mutex::new(None),
             db_path,
             last_background_gc: Mutex::new(None),
+            last_background_gc_decline: Mutex::new(None),
             lifetime: Arc::new(()),
             _ephemeral: ephemeral,
             #[cfg(any(test, feature = "test-support"))]
@@ -5326,7 +5554,13 @@ impl AnalyzerStore {
             #[cfg(any(test, feature = "test-support"))]
             missing_analysis_read_failure: AtomicUsize::new(usize::MAX),
             #[cfg(any(test, feature = "test-support"))]
+            resolution_read_audit: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
             import_resolver_identity_read_failure: AtomicUsize::new(usize::MAX),
+            #[cfg(any(test, feature = "test-support"))]
+            go_receiver_slot_read_failure: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            go_receiver_slot_read_attempts: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             rust_file_placement_read_failure: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -5340,6 +5574,10 @@ impl AnalyzerStore {
             #[cfg(any(test, feature = "test-support"))]
             parsed_blob_membership_keys: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
+            parsed_blob_membership_calls: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            structural_recovered_inventory_reads: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
             import_graph_resolver_checks: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             before_import_graph_publish_hook: Mutex::new(None),
@@ -5347,6 +5585,12 @@ impl AnalyzerStore {
             after_import_resolver_identity_read_hook: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             declaration_read_failure: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            definition_lookup_failure: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            definition_lookup_failure_hits: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            definition_lookup_failure_worker_hits: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             selected_path_symbol_rows_read: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -5390,21 +5634,33 @@ impl AnalyzerStore {
         let planner_statistics_epoch = Mutex::new(conn.planner_statistics_epoch());
         Ok(Self {
             summary_pass_gate: conn.summary_pass_gate(),
+            selected_failure_counter: Default::default(),
             data_version_witness: Mutex::new(None),
             conn,
             readers: ReaderPool::new(reader_source.clone()),
             active_readers: ReaderPool::new(reader_source.clone()),
             streaming_readers: ReaderPool::new(reader_source),
             planner_statistics_epoch,
+            next_resolution_statistics_generation: std::sync::atomic::AtomicU64::new(1),
+            pending_resolution_statistics: std::sync::atomic::AtomicU64::new(0),
             rust_head_manifest_set_seed_checked: Mutex::new(BTreeMap::new()),
             #[cfg(any(test, feature = "test-support"))]
             crate_statement_counter: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            batch_summary_listener: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            last_batch_summary_report: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             rust_claim_work_counter: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             feature_publication_statement_counter: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             unit_tail_blob_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            pending_macro_frontier_drops:
+                resolution_operation::PendingMacroFrontierDrops::current_for_test(),
+            #[cfg(any(test, feature = "test-support"))]
+            policy_cache_accesses: Default::default(),
             cache_budget: cache_budget::StoreCacheBudget::new(budget),
             retention_budget: budget.clone(),
             content_digests: brokk_bifrost_core::content_digest::ContentDigestCache::new(budget),
@@ -5417,6 +5673,7 @@ impl AnalyzerStore {
             retiring_probe: Mutex::new(None),
             db_path: Some(db_path.to_path_buf()),
             last_background_gc: Mutex::new(None),
+            last_background_gc_decline: Mutex::new(None),
             lifetime: Arc::new(()),
             _ephemeral: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -5426,7 +5683,13 @@ impl AnalyzerStore {
             #[cfg(any(test, feature = "test-support"))]
             missing_analysis_read_failure: AtomicUsize::new(usize::MAX),
             #[cfg(any(test, feature = "test-support"))]
+            resolution_read_audit: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
             import_resolver_identity_read_failure: AtomicUsize::new(usize::MAX),
+            #[cfg(any(test, feature = "test-support"))]
+            go_receiver_slot_read_failure: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            go_receiver_slot_read_attempts: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             rust_file_placement_read_failure: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -5440,6 +5703,10 @@ impl AnalyzerStore {
             #[cfg(any(test, feature = "test-support"))]
             parsed_blob_membership_keys: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
+            parsed_blob_membership_calls: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            structural_recovered_inventory_reads: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
             import_graph_resolver_checks: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             before_import_graph_publish_hook: Mutex::new(None),
@@ -5447,6 +5714,12 @@ impl AnalyzerStore {
             after_import_resolver_identity_read_hook: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             declaration_read_failure: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            definition_lookup_failure: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            definition_lookup_failure_hits: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            definition_lookup_failure_worker_hits: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             selected_path_symbol_rows_read: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -5511,21 +5784,35 @@ impl AnalyzerStore {
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn semantic_pack_active_set(&self) -> Result<Option<SemanticPackActiveSet>> {
-        let connection = self.read_conn()?;
-        let digest = connection
+    pub fn semantic_pack_active_set(&self) -> Result<Option<PublishedSemanticPackActiveSet>> {
+        let mut connection = self.read_conn()?;
+        let transaction = connection.transaction()?;
+        let state = transaction
             .query_row(
-                "SELECT active_set_digest
+                "SELECT active_set_digest, lineage, generation
                  FROM semantic_pack_active_state
                  WHERE singleton = 1",
                 [],
-                |row| row.get::<_, String>(0),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some(active_set_digest) = digest else {
+        let Some((active_set_digest, lineage, generation)) = state else {
             return Ok(None);
         };
-        let mut statement = connection.prepare(
+        let lineage: [u8; 16] = lineage
+            .try_into()
+            .map_err(|_| StoreError::corrupt("invalid semantic-pack lineage length"))?;
+        let generation = u64::try_from(generation)
+            .ok()
+            .filter(|value| *value >= 1)
+            .ok_or_else(|| StoreError::corrupt("invalid semantic-pack generation"))?;
+        let mut statement = transaction.prepare(
             "SELECT manifest_digest, source_kind, source_id, workspace_produced
              FROM semantic_pack_active_members
              ORDER BY ordinal",
@@ -5548,56 +5835,117 @@ impl AnalyzerStore {
                 workspace_produced,
             });
         }
+        drop(statement);
         let computed = semantic_pack_active_set_digest(&members)?;
         if computed != active_set_digest {
             return Err(StoreError::new(format!(
                 "semantic-pack active-set digest mismatch: stored {active_set_digest}, computed {computed}"
             )));
         }
-        Ok(Some(SemanticPackActiveSet {
-            active_set_digest,
-            members,
+        transaction.commit()?;
+        Ok(Some(PublishedSemanticPackActiveSet {
+            generation: SemanticPackActiveGeneration {
+                lineage,
+                generation,
+            },
+            active_set: SemanticPackActiveSet {
+                active_set_digest,
+                members,
+            },
         }))
     }
 
     pub fn replace_semantic_pack_active_set(
         &self,
         members: &[SemanticPackActiveReference],
-    ) -> Result<SemanticPackActiveSet> {
+    ) -> Result<PublishedSemanticPackActiveSet> {
+        self.replace_semantic_pack_active_set_before(members, i64::MAX)
+    }
+
+    pub fn replace_semantic_pack_active_set_before(
+        &self,
+        members: &[SemanticPackActiveReference],
+        not_after: i64,
+    ) -> Result<PublishedSemanticPackActiveSet> {
         let active_set = SemanticPackActiveSet::from_members(members)?;
-        let now = crate::cache_db::now_unix_seconds();
         self.conn.execute(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute("DELETE FROM semantic_pack_active_members", [])?;
-            {
-                let mut insert = transaction.prepare(
-                    "INSERT INTO semantic_pack_active_members(
-                   ordinal, manifest_digest, source_kind, source_id, workspace_produced
-                 ) VALUES(?1, ?2, ?3, ?4, ?5)",
-                )?;
-                for (ordinal, member) in active_set.members.iter().enumerate() {
-                    insert.execute(params![
-                        ordinal,
-                        &member.manifest_digest,
-                        member.source_kind.as_str(),
-                        &member.source_id,
-                        member.workspace_produced
-                    ])?;
-                }
-            }
-            transaction.execute(
-                "INSERT INTO semantic_pack_active_state(
-               singleton, active_set_digest, updated_at
-             ) VALUES(1, ?1, ?2)
-             ON CONFLICT(singleton) DO UPDATE SET
-               active_set_digest = excluded.active_set_digest,
-               updated_at = excluded.updated_at",
-                params![&active_set.active_set_digest, now],
+            // Queue and SQLite lock waits happen before this check. A transaction
+            // lasting beyond the remaining retention window may lose a pack;
+            // catalog verification must then report it missing, never complete.
+            Self::check_activation_write_deadline(not_after)?;
+            let generation = Self::write_semantic_pack_active_set_on(
+                &transaction,
+                &active_set,
+                crate::cache_db::now_unix_seconds(),
             )?;
             transaction.commit()?;
-            Ok(active_set)
+            Ok(PublishedSemanticPackActiveSet {
+                generation,
+                active_set,
+            })
         })
+    }
+
+    fn check_activation_write_deadline(not_after: i64) -> Result<()> {
+        if crate::cache_db::now_unix_seconds() >= not_after {
+            return Err(StoreError::activation_write_deadline());
+        }
+        Ok(())
+    }
+
+    fn write_semantic_pack_active_set_on(
+        transaction: &Transaction<'_>,
+        active_set: &SemanticPackActiveSet,
+        now: i64,
+    ) -> Result<SemanticPackActiveGeneration> {
+        transaction.execute("DELETE FROM semantic_pack_active_members", [])?;
+        {
+            let mut insert = transaction.prepare(
+                "INSERT INTO semantic_pack_active_members(
+               ordinal, manifest_digest, source_kind, source_id, workspace_produced
+             ) VALUES(?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (ordinal, member) in active_set.members.iter().enumerate() {
+                insert.execute(params![
+                    ordinal,
+                    &member.manifest_digest,
+                    member.source_kind.as_str(),
+                    &member.source_id,
+                    member.workspace_produced
+                ])?;
+            }
+        }
+        transaction.execute(
+            "INSERT INTO semantic_pack_active_state(
+           singleton, active_set_digest, updated_at, lineage, generation
+         ) VALUES(1, ?1, ?2, randomblob(16), 1)
+         ON CONFLICT(singleton) DO UPDATE SET
+           active_set_digest = excluded.active_set_digest,
+           updated_at = excluded.updated_at,
+           generation = semantic_pack_active_state.generation + 1",
+            params![&active_set.active_set_digest, now],
+        )?;
+        let (lineage, generation): (Vec<u8>, i64) = transaction.query_row(
+            "SELECT lineage, generation FROM semantic_pack_active_state WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(SemanticPackActiveGeneration {
+            lineage: lineage
+                .try_into()
+                .map_err(|_| StoreError::corrupt("invalid semantic-pack lineage length"))?,
+            generation: u64::try_from(generation)
+                .ok()
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| StoreError::corrupt("invalid semantic-pack generation"))?,
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn keep_qualification_store_for_test() -> bool {
+        KEEP_QUALIFICATION_STORE.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn open_ephemeral_temp_file(
@@ -5606,6 +5954,21 @@ impl AnalyzerStore {
     ) -> Result<Self> {
         let directory = ephemeral_store_directory()?;
         let path = directory.path().join("analyzer.db");
+        #[cfg(any(test, feature = "test-support"))]
+        let directory = if std::env::var_os("BIFROST_KEEP_QUALIFICATION_STORE").is_some()
+            || Self::keep_qualification_store_for_test()
+        {
+            let kept = directory.keep();
+            eprintln!(
+                "bifrost qualification store kept at {}",
+                kept.join("analyzer.db").display()
+            );
+            None
+        } else {
+            Some(directory)
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let directory = Some(directory);
         let conn = crate::cache_db::open_unified_connection(&path).map_err(StoreError::new)?;
         let Some(resolved) = reader_source_path(&conn) else {
             return Err(StoreError::new(
@@ -5613,12 +5976,7 @@ impl AnalyzerStore {
             ));
         };
         Ok(Self::from_parts(
-            conn,
-            resolved,
-            None,
-            Some(directory),
-            config,
-            budget,
+            conn, resolved, None, directory, config, budget,
         ))
     }
 
@@ -5630,12 +5988,15 @@ impl AnalyzerStore {
         &self,
         lang: &str,
         generation: GenerationId,
-        decode: impl FnOnce(&Connection) -> Result<T>,
+        decode: impl FnOnce(&CountedConnection<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
         require_current_generation(&tx, lang, generation)?;
-        let value = decode(&tx)?;
+        let value = decode(&CountedConnection {
+            conn: &tx,
+            failures: &self.selected_failure_counter,
+        })?;
         tx.commit()?;
         Ok(value)
     }
@@ -5648,7 +6009,7 @@ impl AnalyzerStore {
         &self,
         key: &BlobKey,
         generation: GenerationId,
-        decode: impl FnOnce(&Connection) -> Result<T>,
+        decode: impl FnOnce(&CountedConnection<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut publication = None;
         let result = self.read_source_transaction(&key.lang, generation, |conn| {
@@ -5681,7 +6042,10 @@ impl AnalyzerStore {
         snapshot: &WorkspaceSnapshotId,
     ) -> Result<Vec<PinnedWorkspaceInputRow>> {
         let conn = self.read_conn()?;
-        let mut statement = conn.prepare_cached("SELECT input_kind, rel_path, blob_oid, file_present FROM workspace_file_versions WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND valid_from <= ?4 AND (valid_until IS NULL OR ?4 < valid_until) ORDER BY input_kind, rel_path")?;
+        let mut statement = conn.prepare_cached(concat!(
+            pinned_workspace_inputs_sql!(),
+            " ORDER BY input_kind, rel_path"
+        ))?;
         let rows = statement.query_map(
             params![
                 snapshot.workspace_id.as_str(),
@@ -5808,6 +6172,49 @@ impl AnalyzerStore {
             return None;
         };
         (self.conn.write_epoch() == write_epoch).then_some((write_epoch, data_version))
+    }
+
+    /// The neutral name for [`Self::rust_drop_proof_publication_stamp`], used
+    /// by engine-level caches whose subject is not a Rust read.
+    #[doc(hidden)]
+    pub fn publication_stamp(&self) -> Option<(u64, i64)> {
+        self.rust_drop_proof_publication_stamp()
+    }
+
+    #[doc(hidden)]
+    pub fn publication_commit_witness(
+        &self,
+    ) -> Option<brokk_bifrost_resolution::store_api::PublicationCommitWitness> {
+        let write_epoch = self.conn.write_epoch();
+        let path = self.db_path.as_deref().unwrap_or(&self.readers.source);
+        let mut witness = self.data_version_witness.lock().ok()?;
+        if witness.is_none() {
+            *witness = Some(crate::cache_db::open_data_version_witness_connection(path).ok()?);
+        }
+        let Ok(data_version) = crate::cache_db::main_data_version(witness.as_ref()?) else {
+            self.conn.retire_write_epoch();
+            *witness = None;
+            return None;
+        };
+        if self.conn.write_epoch() != write_epoch {
+            return None;
+        }
+        let quiescent_stamp = if write_epoch.is_multiple_of(2) {
+            if self.db_path.is_some() && self._ephemeral.is_none() {
+                Some((write_epoch, data_version))
+            } else {
+                Some((write_epoch, 0))
+            }
+        } else {
+            None
+        };
+        Some(
+            brokk_bifrost_resolution::store_api::PublicationCommitWitness {
+                write_epoch,
+                data_version,
+                quiescent_stamp,
+            },
+        )
     }
 
     /// Lease explicit revision identities without materializing TEMP selected_*
@@ -5975,7 +6382,10 @@ impl AnalyzerStore {
                 ])?;
             }
         }
-        if !rust_rows_empty {
+        // An unknown previous selection must be cleared, but no Rust rows can
+        // be selected when the new workspace has no Rust snapshot. Avoid even
+        // preparing the Rust summary query for source-only language readers.
+        if snapshots.contains_key("rust") {
             fill_selected_rust_units(tx)?;
         }
         // Read while this transaction still pins the publication used by the
@@ -6056,6 +6466,17 @@ impl AnalyzerStore {
         Ok(conn)
     }
 
+    /// Check out the most recently returned retained resolution reader for diagnostics.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn retained_resolution_read_conn(&self) -> Result<ReaderGuard<'_>> {
+        self.read_conn_with_acquisition(
+            &self.active_readers,
+            crate::cache_db::open_readonly_temp_connection,
+            || self.active_readers.acquire_retained_for_test(),
+        )
+    }
+
     fn read_conn_from_pool<'a>(
         &'a self,
         pool: &'a ReaderPool,
@@ -6063,6 +6484,11 @@ impl AnalyzerStore {
     ) -> Result<ReaderGuard<'a>> {
         let mut reader = self.read_conn_with_acquisition(pool, open, || pool.acquire())?;
         reader.restore_general_query_plans()?;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            reader.trace_listener =
+                resolution_operation::selected_sql_trace::attach_general_armed_trace(self, &reader);
+        }
         Ok(reader)
     }
 
@@ -6086,6 +6512,11 @@ impl AnalyzerStore {
             crate::cache_db::open_readonly_temp_connection,
             || acquired,
         )?;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            conn.trace_listener =
+                resolution_operation::selected_sql_trace::attach_armed_trace(self, &conn);
+        }
         conn.pin = Some(pin);
         Ok(Some(conn))
     }
@@ -6113,7 +6544,6 @@ impl AnalyzerStore {
             }) {
                 Ok(conn) => SelectedReader {
                     conn,
-                    #[cfg(any(test, feature = "test-support"))]
                     serial: NEXT_POOLED_READER_SERIAL
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                     pooled_after_clear: false,
@@ -6129,15 +6559,33 @@ impl AnalyzerStore {
                 }
             },
         };
+        #[cfg(any(test, feature = "test-support"))]
+        let auditing = {
+            let audit = self
+                .resolution_read_audit
+                .lock()
+                .expect("resolution audit poisoned");
+            if let Some(audit) = audit.as_ref() {
+                test_support::install_resolution_read_audit(&reader.conn, audit);
+                true
+            } else {
+                false
+            }
+        };
         Ok(ReaderGuard {
+            selected_failure_counter: &self.selected_failure_counter,
             cache_budget: &self.cache_budget,
             inner: ReaderConn::Pooled {
                 pool,
                 reader: Some(reader),
             },
             checkin: CheckinPlan::Reusable,
+            #[cfg(any(test, feature = "test-support"))]
+            audit_discard: auditing,
             _checkout_thread: std::marker::PhantomData,
             restore_reader_mmap_on_checkin: false,
+            #[cfg(any(test, feature = "test-support"))]
+            trace_listener: None,
             pin: None,
         })
     }
@@ -6208,7 +6656,7 @@ impl AnalyzerStore {
                 for key in &keys {
                     if checked_languages.insert(&key.lang) { require_current_generation(&tx, &key.lang, generation)?; }
                     if seen.insert(key) {
-                        let replacement_id = prepare_stale_blob_replacement(&tx, key, generation, usize::MAX)?;
+                        let replacement_id = prepare_stale_blob_replacement(&tx, key, generation)?;
                         if key.lang == "csharp" && tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM blobs WHERE blob_oid=?1 AND lang=?2 AND parse_variant=?3 AND generation<>?4)",
                             params![key.oid.to_string(),key.lang,key.variant,generation.0],|r|r.get::<_,bool>(0))? {
@@ -6392,10 +6840,42 @@ impl AnalyzerStore {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    fn check_missing_analysis_read_for_test(&self) -> Result<()> {
+        if self.missing_analysis_read_failure.try_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |remaining| match remaining {
+                usize::MAX => None,
+                0 => Some(usize::MAX),
+                remaining => Some(remaining - 1),
+            },
+        ) == Ok(0)
+        {
+            return Err(StoreError::new(
+                "injected missing-analysis readiness read failure",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn fail_next_rust_file_placement_read_for_test(&self) {
         self.rust_file_placement_read_failure
             .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn fail_next_go_receiver_slot_read_for_test(&self) {
+        self.go_receiver_slot_read_failure
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn go_receiver_slot_read_attempts_for_test(&self) -> usize {
+        self.go_receiver_slot_read_attempts.load(Ordering::SeqCst)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -6412,23 +6892,18 @@ impl AnalyzerStore {
             .store(true, Ordering::SeqCst);
     }
 
-    /// `semantic_ir_epoch` is the producer epoch of the adapter's parse-time
-    /// lowerer, or `None` when the adapter has none. The caller holds the
-    /// adapter; this method does not, so it cannot derive the epoch itself.
     #[doc(hidden)]
     pub fn missing_published_complete_analysis_blob_keys_at_generations(
         &self,
         requests: &[CompleteAnalysisBlobRequest],
         generations: &HashMap<String, GenerationId>,
         semantic_language: Language,
-        semantic_ir_epoch: Option<&str>,
     ) -> Result<Vec<MissingCompleteAnalysisBlob>> {
         self.missing_published_complete_analysis_blob_keys_at_generations_for_epoch(
             requests,
             generations,
             semantic_language,
             resolution::resolution_bundle_epoch(semantic_language),
-            semantic_ir_epoch,
         )
     }
 
@@ -6439,23 +6914,9 @@ impl AnalyzerStore {
         generations: &HashMap<String, GenerationId>,
         semantic_language: Language,
         resolution_epoch: &'static str,
-        semantic_ir_epoch: Option<&str>,
     ) -> Result<Vec<MissingCompleteAnalysisBlob>> {
         #[cfg(any(test, feature = "test-support"))]
-        if self.missing_analysis_read_failure.try_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |remaining| match remaining {
-                usize::MAX => None,
-                0 => Some(usize::MAX),
-                remaining => Some(remaining - 1),
-            },
-        ) == Ok(0)
-        {
-            return Err(StoreError::new(
-                "injected missing-analysis readiness read failure",
-            ));
-        }
+        self.check_missing_analysis_read_for_test()?;
         assert_ne!(semantic_language, Language::None);
         let mut storage_languages = HashSet::default();
         for request in requests {
@@ -6473,9 +6934,6 @@ impl AnalyzerStore {
                 semantic_language,
                 resolution_epoch,
             )?;
-            if let Some(epoch) = semantic_ir_epoch {
-                self.ensure_semantic_ir_producer_epoch(storage_language, epoch)?;
-            }
         }
         let mut conn = {
             let _scope = crate::profiling::scope("store.missing_analysis.open_reader");
@@ -6510,6 +6968,236 @@ impl AnalyzerStore {
         Ok(missing)
     }
 
+    #[doc(hidden)]
+    pub fn missing_source_publication_blob_keys_at_generations(
+        &self,
+        requests: &[CompleteAnalysisBlobRequest],
+        generations: &HashMap<String, GenerationId>,
+        semantic_language: Language,
+    ) -> Result<Vec<MissingCompleteAnalysisBlob>> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.check_missing_analysis_read_for_test()?;
+        assert_ne!(semantic_language, Language::None);
+        let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+            semantic_language,
+        );
+        let mut conn = self.active_read_conn()?;
+        let tx = conn.transaction()?;
+        require_generation_map(
+            &tx,
+            generations,
+            requests.iter().flat_map(|request| {
+                std::iter::once(request.storage_language()).chain(
+                    request
+                        .possible_additional_storage_languages()
+                        .iter()
+                        .map(String::as_str),
+                )
+            }),
+        )?;
+        let keys = requests
+            .iter()
+            .map(|request| request.key().clone())
+            .collect::<Vec<_>>();
+        sync_requested_parsed_blobs(&tx, &keys)?;
+        sync_requested_analysis_projections(&tx, requests)?;
+        let mut missing = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(MISSING_SOURCE_PUBLICATION_SQL)?;
+            let mut rows = stmt.query(params![
+                identity.facts_version,
+                identity.witness.as_ref().map(|witness| witness.as_slice())
+            ])?;
+            while let Some(row) = rows.next()? {
+                let oid: String = row.get(0)?;
+                missing.push(MissingCompleteAnalysisBlob::primary_only(BlobKey {
+                    oid: Oid::from_str(&oid)
+                        .map_err(|error| StoreError::corrupt(error.to_string()))?,
+                    lang: row.get(1)?,
+                    variant: row.get(2)?,
+                }));
+            }
+        }
+        let indexes = missing
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.key.clone(), index))
+            .collect::<HashMap<_, _>>();
+        {
+            let mut stmt = tx.prepare_cached(REQUIRED_EXISTING_SOURCE_PROJECTIONS_SQL)?;
+            let mut rows = stmt.query(params![
+                identity.facts_version,
+                identity.witness.as_ref().map(|witness| witness.as_slice())
+            ])?;
+            while let Some(row) = rows.next()? {
+                let oid: String = row.get(0)?;
+                let key = BlobKey {
+                    oid: Oid::from_str(&oid)
+                        .map_err(|error| StoreError::corrupt(error.to_string()))?,
+                    lang: row.get(1)?,
+                    variant: row.get(3)?,
+                };
+                if let Some(&index) = indexes.get(&key) {
+                    missing[index]
+                        .required_existing_additional_storage_languages
+                        .push(row.get(2)?);
+                }
+            }
+        }
+        let requests_by_key = requests
+            .iter()
+            .map(|request| (request.key(), request))
+            .collect::<HashMap<_, _>>();
+        let mut source_keys = Vec::new();
+        for entry in &missing {
+            let request = requests_by_key[&entry.key];
+            source_keys.push(entry.key.clone());
+            source_keys.extend(request.possible_additional_storage_languages().iter().map(
+                |lang| BlobKey {
+                    lang: lang.clone(),
+                    ..entry.key.clone()
+                },
+            ));
+        }
+        let mut sources = derived_publication::source_publications_conn(&tx, &source_keys)?;
+        let mut current_format = tx.prepare_cached(CURRENT_SOURCE_FORMAT_SQL)?;
+        let mut stale = Vec::new();
+        for (key, source) in &sources {
+            let current: bool = current_format.query_row(
+                params![
+                    source.blob_id(),
+                    identity.facts_version,
+                    identity.witness.as_ref().map(|witness| witness.as_slice())
+                ],
+                |row| row.get(0),
+            )?;
+            if !current {
+                stale.push(key.clone());
+            }
+        }
+        drop(current_format);
+        for key in stale {
+            sources.remove(&key);
+        }
+        for entry in &mut missing {
+            let request = requests_by_key[&entry.key];
+            for key in std::iter::once(entry.key.clone()).chain(
+                request
+                    .possible_additional_storage_languages()
+                    .iter()
+                    .map(|lang| BlobKey {
+                        lang: lang.clone(),
+                        ..entry.key.clone()
+                    }),
+            ) {
+                if let Some(source) = sources.get(&key) {
+                    entry.source_publications.push(source.clone());
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(missing)
+    }
+
+    #[doc(hidden)]
+    pub fn missing_resolution_publication_blob_keys_at_generations(
+        &self,
+        requests: &[CompleteAnalysisBlobRequest],
+        generations: &HashMap<String, GenerationId>,
+        semantic_language: Language,
+        resolution_epoch: &str,
+    ) -> Result<Vec<BlobKey>> {
+        self.missing_resolution_keys_with_queries(
+            requests,
+            generations,
+            semantic_language,
+            resolution_epoch,
+            [
+                MISSING_RESOLUTION_PUBLICATION_SQL,
+                MISSING_EXISTING_PROJECTION_RESOLUTION_SQL,
+            ],
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn missing_admitted_resolution_publication_blob_keys_at_generations(
+        &self,
+        requests: &[CompleteAnalysisBlobRequest],
+        generations: &HashMap<String, GenerationId>,
+        semantic_language: Language,
+        resolution_epoch: &str,
+    ) -> Result<Vec<BlobKey>> {
+        self.missing_resolution_keys_with_queries(
+            requests,
+            generations,
+            semantic_language,
+            resolution_epoch,
+            [
+                MISSING_ADMITTED_RESOLUTION_PUBLICATION_SQL,
+                MISSING_ADMITTED_PROJECTION_RESOLUTION_SQL,
+            ],
+        )
+    }
+
+    fn missing_resolution_keys_with_queries(
+        &self,
+        requests: &[CompleteAnalysisBlobRequest],
+        generations: &HashMap<String, GenerationId>,
+        semantic_language: Language,
+        resolution_epoch: &str,
+        queries: [&str; 2],
+    ) -> Result<Vec<BlobKey>> {
+        assert_ne!(semantic_language, Language::None);
+        let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+            semantic_language,
+        );
+        let mut conn = self.active_read_conn()?;
+        let tx = conn.transaction()?;
+        require_generation_map(
+            &tx,
+            generations,
+            requests.iter().flat_map(|request| {
+                std::iter::once(request.storage_language()).chain(
+                    request
+                        .possible_additional_storage_languages()
+                        .iter()
+                        .map(String::as_str),
+                )
+            }),
+        )?;
+        let keys = requests
+            .iter()
+            .map(|request| request.key().clone())
+            .collect::<Vec<_>>();
+        sync_requested_parsed_blobs(&tx, &keys)?;
+        sync_requested_analysis_projections(&tx, requests)?;
+        let mut seen = HashSet::default();
+        let mut missing = Vec::new();
+        for sql in queries {
+            let mut stmt = tx.prepare_cached(sql)?;
+            let mut rows = stmt.query(params![
+                resolution_epoch,
+                semantic_language.config_label(),
+                identity.facts_version,
+                identity.witness.as_ref().map(|witness| witness.as_slice())
+            ])?;
+            while let Some(row) = rows.next()? {
+                let oid: String = row.get(0)?;
+                let key = BlobKey {
+                    oid: Oid::from_str(&oid)
+                        .map_err(|error| StoreError::corrupt(error.to_string()))?,
+                    lang: row.get(1)?,
+                    variant: row.get(2)?,
+                };
+                if seen.insert(key.clone()) {
+                    missing.push(key);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(missing)
+    }
+
     /// Return the verified parsed keys from `entries` using chunked set
     /// queries. This reads blob metadata only; it does not hydrate file state or
     /// source. Verification form: every fact-table count is re-proved per key.
@@ -6533,8 +7221,12 @@ impl AnalyzerStore {
         generations: &HashMap<String, GenerationId>,
     ) -> Result<HashSet<BlobKey>> {
         #[cfg(any(test, feature = "test-support"))]
-        self.parsed_blob_membership_keys
-            .fetch_add(entries.len(), Ordering::SeqCst);
+        {
+            self.parsed_blob_membership_keys
+                .fetch_add(entries.len(), Ordering::SeqCst);
+            self.parsed_blob_membership_calls
+                .fetch_add(1, Ordering::SeqCst);
+        }
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
         require_generation_map(
@@ -6547,9 +7239,143 @@ impl AnalyzerStore {
         Ok(present)
     }
 
+    /// Read-path structural recovered inventory for a whole key set at the
+    /// caller's generations (#15246): one bounded batched read that answers
+    /// which live keys have a current, complete structural publication at
+    /// each key's format identity, and which admitted blobs carry recovered-region rows.
+    #[doc(hidden)]
+    pub fn structural_recovered_blob_inventory(
+        &self,
+        entries: &[BlobKey],
+        generations: &HashMap<String, GenerationId>,
+        cancellation: &CancellationToken,
+    ) -> Result<StructuralRecoveredBlobInventory> {
+        let mut by_language = HashMap::default();
+        let identities: Vec<_> = entries
+            .iter()
+            .filter_map(|key| {
+                let identity = *by_language
+                    .entry(key.lang.as_str())
+                    .or_insert_with(|| structural_identity_for_key(key));
+                identity.map(|identity| (key.clone(), identity))
+            })
+            .collect();
+        self.structural_recovered_blob_inventory_internal(
+            entries,
+            &identities,
+            generations,
+            cancellation,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn structural_recovered_blob_inventory_with_identities(
+        &self,
+        entries: &[(
+            BlobKey,
+            brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
+        )],
+        generations: &HashMap<String, GenerationId>,
+        cancellation: &CancellationToken,
+    ) -> Result<StructuralRecoveredBlobInventory> {
+        let keys: Vec<_> = entries.iter().map(|(key, _)| key.clone()).collect();
+        self.structural_recovered_blob_inventory_internal(&keys, entries, generations, cancellation)
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn structural_recovered_blob_inventory_internal(
+        &self,
+        entries: &[BlobKey],
+        identities: &[(
+            BlobKey,
+            brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
+        )],
+        generations: &HashMap<String, GenerationId>,
+        cancellation: &CancellationToken,
+    ) -> Result<StructuralRecoveredBlobInventory> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.structural_recovered_inventory_reads
+            .fetch_add(1, Ordering::SeqCst);
+        let mut conn = self.read_conn()?;
+        let tx = conn.transaction()?;
+        require_generation_map(
+            &tx,
+            generations,
+            entries.iter().map(|key| key.lang.as_str()),
+        )?;
+        let inventory = structural_recovered_blob_inventory_conn(&tx, identities, cancellation)?;
+        tx.commit()?;
+        Ok(inventory)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_structural_recovered_inventory_reads_for_test(&self) -> usize {
+        self.structural_recovered_inventory_reads
+            .swap(0, Ordering::SeqCst)
+    }
+
+    /// One read transaction that fences every retained workspace listing a
+    /// request is about to reuse (#14587). Each input names the
+    /// `(storage language, expected generation)` pairs its listing was derived
+    /// at, including a language that listed no key, and the keys whose
+    /// presence it depends on. The answer states, per input, whether any
+    /// expected generation moved, and which of the union of all keys are
+    /// present now.
+    ///
+    /// Unlike [`Self::parsed_blob_keys_at_generations`], a moved generation is
+    /// an answer for that input alone, not an error for the call: a language
+    /// whose store rotated must refill by itself without failing its siblings.
+    /// The keys of an input whose generation moved are not queried.
+    #[doc(hidden)]
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub fn listing_fence(&self, inputs: &[ListingFenceInput<'_>]) -> Result<ListingFenceAnswer> {
+        let mut keys = Vec::new();
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.parsed_blob_membership_calls
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        let mut conn = self.read_conn()?;
+        let tx = conn.transaction()?;
+        let mut generation_moved = Vec::with_capacity(inputs.len());
+        let mut current: HashMap<&str, GenerationId> = HashMap::default();
+        for input in inputs {
+            let mut moved = false;
+            for (lang, expected) in input.generations {
+                let now = match current.get(lang.as_str()) {
+                    Some(now) => *now,
+                    None => {
+                        let now = current_generation_conn(&tx, lang)?;
+                        current.insert(lang.as_str(), now);
+                        now
+                    }
+                };
+                moved |= now != *expected;
+            }
+            if !moved {
+                keys.extend_from_slice(input.keys);
+            }
+            generation_moved.push(moved);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        self.parsed_blob_membership_keys
+            .fetch_add(keys.len(), Ordering::SeqCst);
+        let present = parsed_blob_keys_conn(&tx, &keys)?;
+        tx.commit()?;
+        Ok(ListingFenceAnswer {
+            generation_moved,
+            present,
+        })
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn take_parsed_blob_membership_keys_for_test(&self) -> usize {
         self.parsed_blob_membership_keys.swap(0, Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_parsed_blob_membership_calls_for_test(&self) -> usize {
+        self.parsed_blob_membership_calls.swap(0, Ordering::SeqCst)
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -6607,12 +7433,27 @@ impl AnalyzerStore {
         &self,
         key: &BlobKey,
         generation: GenerationId,
-        facts_version: i64,
     ) -> Result<Option<PersistedStructuralFacts>> {
-        match self.load_structural_facts_rows_limited(
+        match self.load_structural_facts_rows_limited(key, generation, usize::MAX, None)? {
+            StructuralFactRowsRead::Ready(facts) => Ok(Some(facts)),
+            StructuralFactRowsRead::Unavailable => Ok(None),
+            StructuralFactRowsRead::Exceeded { .. } | StructuralFactRowsRead::Cancelled => {
+                unreachable!("unbounded uncancelled structural read cannot hit a request limit")
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn load_structural_facts_rows_with_identity(
+        &self,
+        key: &BlobKey,
+        generation: GenerationId,
+        identity: brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
+    ) -> Result<Option<PersistedStructuralFacts>> {
+        match self.load_structural_facts_rows_limited_internal(
             key,
             generation,
-            facts_version,
+            identity,
             usize::MAX,
             None,
         )? {
@@ -6625,23 +7466,44 @@ impl AnalyzerStore {
     }
 
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn load_structural_facts_rows_limited(
         &self,
         key: &BlobKey,
         generation: GenerationId,
-        facts_version: i64,
+        max_work_items: usize,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<StructuralFactRowsRead> {
+        let Some(identity) = structural_identity_for_key(key) else {
+            return Ok(
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    StructuralFactRowsRead::Cancelled
+                } else {
+                    StructuralFactRowsRead::Unavailable
+                },
+            );
+        };
+        self.load_structural_facts_rows_limited_internal(
+            key,
+            generation,
+            identity,
+            max_work_items,
+            cancellation,
+        )
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn load_structural_facts_rows_limited_internal(
+        &self,
+        key: &BlobKey,
+        generation: GenerationId,
+        identity: brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
         max_work_items: usize,
         cancellation: Option<&CancellationToken>,
     ) -> Result<StructuralFactRowsRead> {
         let oid = key.oid.to_string();
         let lang = key.lang.as_str();
 
-        if facts_version <= 0 {
-            return Err(StoreError::new(format!(
-                "invalid structural facts version {facts_version}"
-            )));
-        }
+        validate_structural_identity(identity)?;
         let fallback_cancellation = CancellationToken::default();
         let cancellation = cancellation.unwrap_or(&fallback_cancellation);
         if cancellation.is_cancelled() {
@@ -6656,7 +7518,13 @@ impl AnalyzerStore {
                 let manifest = tx
                     .query_row(
                         &sql,
-                        params![oid.to_string(), lang, key.variant, facts_version],
+                        params![
+                            oid.to_string(),
+                            lang,
+                            key.variant,
+                            identity.facts_version,
+                            identity.witness.as_ref().map(|w| w.as_slice())
+                        ],
                         |row| {
                             Ok((
                                 row.get::<_, i64>(0)?,
@@ -6880,21 +7748,21 @@ impl AnalyzerStore {
     }
 
     #[doc(hidden)]
-    pub fn persist_prepared_blobs(
+    pub fn persist_prepared_blob_rows(
         &self,
-        prepared: Vec<PreparedParsedBlob>,
+        prepared: Vec<PreparedParsedBlobRows>,
         limits: PersistBatchTargets,
-    ) -> (Vec<PersistBlobOutcome>, PersistBatchStats) {
-        if let Err(error) = self.ensure_prepared_resolution_epochs(&prepared) {
+    ) -> (Vec<PersistBlobRowsOutcome>, PersistBatchStats) {
+        if let Err(error) = self.ensure_prepared_resolution_row_epochs(&prepared) {
             let failed_blobs = prepared.len();
             let failed_fragments = prepared
                 .iter()
-                .map(PreparedParsedBlob::fragment_count)
+                .map(PreparedParsedBlobRows::fragment_count)
                 .sum();
             return (
                 prepared
                     .into_iter()
-                    .map(|prepared| PersistBlobOutcome {
+                    .map(|prepared| PersistBlobRowsOutcome {
                         prepared,
                         error: Some(error.clone()),
                     })
@@ -6906,7 +7774,7 @@ impl AnalyzerStore {
                 },
             );
         }
-        self.persist_prepared_blobs_with_cancellation(
+        self.persist_prepared_blob_rows_with_cancellation(
             prepared,
             &CancellationToken::default(),
             limits,
@@ -6914,30 +7782,42 @@ impl AnalyzerStore {
     }
 
     #[doc(hidden)]
-    pub fn persist_prepared_blobs_with_cancellation(
+    pub fn persist_prepared_blob_rows_with_cancellation(
         &self,
-        prepared: Vec<PreparedParsedBlob>,
+        prepared: Vec<PreparedParsedBlobRows>,
         cancellation: &CancellationToken,
         limits: PersistBatchTargets,
-    ) -> (Vec<PersistBlobOutcome>, PersistBatchStats) {
+    ) -> (Vec<PersistBlobRowsOutcome>, PersistBatchStats) {
         let counters = self.prepared_write_counters();
         let cancellation = cancellation.clone();
         self.conn.execute(move |conn| {
             PreparedPersistenceWriter::new(conn, counters, cancellation)
-                .persist_prepared_blobs(prepared, limits)
+                .persist_prepared_blob_rows(prepared, limits)
         })
     }
 
     #[doc(hidden)]
-    pub fn ensure_prepared_resolution_epochs(&self, prepared: &[PreparedParsedBlob]) -> Result<()> {
+    pub fn ensure_prepared_resolution_row_epochs(
+        &self,
+        prepared: &[PreparedParsedBlobRows],
+    ) -> Result<()> {
+        self.ensure_prepared_resolution_row_epochs_iter(prepared)
+    }
+
+    fn ensure_prepared_resolution_row_epochs_iter<'a>(
+        &self,
+        prepared: impl IntoIterator<Item = &'a PreparedParsedBlobRows>,
+    ) -> Result<()> {
         let mut languages = HashMap::default();
-        let mut semantic_ir_epochs = HashMap::default();
         for root in prepared {
             let mut fragments = Vec::with_capacity(root.fragment_count());
             root.append_fragments(&mut fragments);
             for fragment in fragments {
-                let semantic_language = fragment.resolution.semantic_language();
-                let producer = (semantic_language, fragment.resolution.producer_epoch());
+                let Some(resolution) = fragment.resolution.as_ref() else {
+                    continue;
+                };
+                let semantic_language = resolution.semantic_language();
+                let producer = (semantic_language, resolution.producer_epoch());
                 if let Some(existing) = languages.insert(fragment.lang(), producer)
                     && existing != producer
                 {
@@ -6945,13 +7825,6 @@ impl AnalyzerStore {
                         "conflicting resolution producers for prepared storage language {}: {existing:?} and {producer:?}",
                         fragment.lang()
                     )));
-                }
-                if let Some(semantic_ir) = fragment.semantic_ir.as_ref() {
-                    // One lowerer serves every blob of a storage language, so
-                    // its producer epoch cannot differ within one batch.
-                    let previous =
-                        semantic_ir_epochs.insert(fragment.lang(), semantic_ir.producer_epoch());
-                    assert!(previous.is_none_or(|epoch| epoch == semantic_ir.producer_epoch()));
                 }
             }
         }
@@ -6962,16 +7835,13 @@ impl AnalyzerStore {
                 producer_epoch,
             )?;
         }
-        for (storage_language, producer_epoch) in semantic_ir_epochs {
-            self.ensure_semantic_ir_producer_epoch(storage_language, producer_epoch)?;
-        }
         Ok(())
     }
 
     #[doc(hidden)]
-    pub fn repair_prepared_blob(&self, prepared: PreparedParsedBlob) -> Result<()> {
+    pub fn repair_prepared_blob_rows(&self, prepared: PreparedParsedBlobRows) -> Result<()> {
         self.conn
-            .repair_prepared_blob(prepared, self.prepared_write_counters())
+            .repair_prepared_blob_rows(prepared, self.prepared_write_counters())
     }
 
     fn prepared_write_counters(&self) -> PreparedWriteCounters {
@@ -6989,10 +7859,10 @@ impl AnalyzerStore {
 
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
-    pub fn stored_blob_cascade_costs(
+    pub fn stored_blob_cascade_cost_rows(
         &self,
         conn: &Connection,
-        prepared: &[PreparedParsedBlob],
+        prepared: &[PreparedParsedBlobRows],
     ) -> Result<Vec<StoredCascadeCost>> {
         let prepared = prepared.iter().collect::<Vec<_>>();
         stored_blob_cascade_costs_conn(conn, &prepared, || {
@@ -7041,25 +7911,25 @@ impl AnalyzerStore {
 
     #[doc(hidden)]
     #[cfg(any(test, feature = "test-support"))]
-    pub fn hydrate_file_state<A: StoreLanguageAdapter>(
+    pub fn hydrate_file_state<A: StoreLanguageAdapter + ?Sized>(
         &self,
         key: &BlobKey,
         adapter: &A,
         file: &ProjectFile,
+        source: impl AsRef<str>,
     ) -> Result<Option<FileState>> {
         let lang = key.lang.as_str();
-        let source = file.read_to_string().unwrap_or_default();
         self.hydrate_file_state_with_source(
             key,
             self.current_generation(lang)?,
             adapter,
             file,
-            &source,
+            source.as_ref(),
         )
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn hydrate_file_state_with_source<A: StoreLanguageAdapter>(
+    pub fn hydrate_file_state_with_source<A: StoreLanguageAdapter + ?Sized>(
         &self,
         key: &BlobKey,
         generation: GenerationId,
@@ -7071,7 +7941,16 @@ impl AnalyzerStore {
         let mut conn = self.read_conn()?;
         conn.with_read_transaction(|conn| {
             require_current_generation(conn, lang, generation)?;
-            hydrate_file_state_conn(conn, key, adapter, file, source)
+            hydrate_file_state_conn(
+                &CountedConnection {
+                    conn,
+                    failures: &self.selected_failure_counter,
+                },
+                key,
+                adapter,
+                file,
+                source,
+            )
         })
     }
 
@@ -7079,7 +7958,7 @@ impl AnalyzerStore {
     /// does not replace full `FileState` hydration, which remains responsible
     /// for validating and serving the complete analyzer graph.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn summary_file_projection<A: StoreLanguageAdapter>(
+    pub fn summary_file_projection<A: StoreLanguageAdapter + ?Sized>(
         &self,
         key: &BlobKey,
         generation: GenerationId,
@@ -7092,7 +7971,16 @@ impl AnalyzerStore {
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
         require_current_generation(&tx, lang, generation)?;
-        let result = summary_file_projection_conn(&tx, key, adapter, file, source)?;
+        let result = summary_file_projection_conn(
+            &CountedConnection {
+                conn: &tx,
+                failures: &self.selected_failure_counter,
+            },
+            key,
+            adapter,
+            file,
+            source,
+        )?;
         tx.commit()?;
         Ok(result)
     }
@@ -7101,7 +7989,7 @@ impl AnalyzerStore {
     /// hydrating its source and unrelated analyzer facts for an alias check.
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn type_aliases_for_file<A: StoreLanguageAdapter>(
+    pub fn type_aliases_for_file<A: StoreLanguageAdapter + ?Sized>(
         &self,
         key: &BlobKey,
         generation: GenerationId,
@@ -7112,7 +8000,15 @@ impl AnalyzerStore {
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
         require_current_generation(&tx, lang, generation)?;
-        let result = type_aliases_for_file_conn(&tx, key, adapter, file)?;
+        let result = type_aliases_for_file_conn(
+            &CountedConnection {
+                conn: &tx,
+                failures: &self.selected_failure_counter,
+            },
+            key,
+            adapter,
+            file,
+        )?;
         tx.commit()?;
         Ok(result)
     }
@@ -7122,7 +8018,7 @@ impl AnalyzerStore {
     /// file's source or unrelated analyzer facts.
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn enclosing_declarations_for_file<A: StoreLanguageAdapter>(
+    pub fn enclosing_declarations_for_file<A: StoreLanguageAdapter + ?Sized>(
         &self,
         key: &BlobKey,
         generation: GenerationId,
@@ -7134,7 +8030,15 @@ impl AnalyzerStore {
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
         require_current_generation(&tx, lang, generation)?;
-        let result = enclosing_declarations_for_file_conn(&tx, key, adapter, file)?;
+        let result = enclosing_declarations_for_file_conn(
+            &CountedConnection {
+                conn: &tx,
+                failures: &self.selected_failure_counter,
+            },
+            key,
+            adapter,
+            file,
+        )?;
         tx.commit()?;
         Ok(result)
     }
@@ -7326,7 +8230,7 @@ impl AnalyzerStore {
     /// given file. Whole-workspace graph passes pass an empty map so they avoid
     /// all source reads and receive structural rows only.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn hydrate_file_states<A: StoreLanguageAdapter>(
+    pub fn hydrate_file_states<A: StoreLanguageAdapter + ?Sized>(
         &self,
         entries: &[(ProjectFile, Oid)],
         key: &BlobKey,
@@ -7335,13 +8239,22 @@ impl AnalyzerStore {
     ) -> Result<HashMap<ProjectFile, FileState>> {
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
-        let result = hydrate_file_states_conn(&tx, entries, key, adapter, source_by_file)?;
+        let result = hydrate_file_states_conn(
+            &CountedConnection {
+                conn: &tx,
+                failures: &self.selected_failure_counter,
+            },
+            entries,
+            key,
+            adapter,
+            source_by_file,
+        )?;
         tx.commit()?;
         Ok(result)
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn hydrate_file_states_by_key<A: StoreLanguageAdapter>(
+    pub fn hydrate_file_states_by_key<A: StoreLanguageAdapter + ?Sized>(
         &self,
         entries: &[(ProjectFile, BlobKey)],
         generations: &HashMap<String, GenerationId>,
@@ -7371,7 +8284,10 @@ impl AnalyzerStore {
                 variant,
             };
             out.extend(hydrate_file_states_conn(
-                &tx,
+                &CountedConnection {
+                    conn: &tx,
+                    failures: &self.selected_failure_counter,
+                },
                 &lang_entries,
                 &key,
                 adapter,
@@ -7383,7 +8299,7 @@ impl AnalyzerStore {
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn hydrate_import_infos<A: StoreLanguageAdapter>(
+    pub fn hydrate_import_infos<A: StoreLanguageAdapter + ?Sized>(
         &self,
         entries: &[(ProjectFile, Oid)],
         key: &BlobKey,
@@ -7403,39 +8319,175 @@ impl AnalyzerStore {
         Ok(out)
     }
 
-    pub fn hydrate_import_infos_by_key<A: StoreLanguageAdapter>(
+    pub fn hydrate_import_infos_by_key<A: StoreLanguageAdapter + ?Sized>(
         &self,
         entries: &[(ProjectFile, BlobKey)],
         generations: &HashMap<String, GenerationId>,
-        adapter: &A,
+        _adapter: &A,
     ) -> Result<HashMap<ProjectFile, Vec<ImportInfo>>> {
-        Ok(self
-            .hydrate_import_facts_by_key(entries, generations, adapter)?
-            .into_iter()
-            .map(|(file, facts)| (file, facts.imports))
-            .collect())
+        self.hydrate_import_facts_by_key_with_metadata(entries, generations, |conn| {
+            self.read_import_infos_on_connection(conn, entries, read_import_metadata_bulk)
+        })
+    }
+
+    fn read_import_infos_on_connection<F>(
+        &self,
+        conn: &Connection,
+        entries: &[(ProjectFile, BlobKey)],
+        read_metadata: F,
+    ) -> Result<HashMap<ProjectFile, Vec<ImportInfo>>>
+    where
+        F: Fn(&Connection, &BlobKey, &[String]) -> Result<HashMap<String, (String, bool)>>,
+    {
+        let mut groups: HashMap<(String, ParseVariant), Vec<(ProjectFile, Oid)>> =
+            HashMap::default();
+        for (file, key) in entries {
+            groups
+                .entry((key.lang.clone(), key.variant))
+                .or_default()
+                .push((file.clone(), key.oid));
+        }
+        let mut out = HashMap::default();
+        for ((lang, variant), group) in groups {
+            let key = BlobKey {
+                oid: group[0].1,
+                lang,
+                variant,
+            };
+            let oids = unique_oid_strings(&group);
+            let metadata = read_metadata(conn, &key, &oids)?;
+            let imports = read_import_infos_bulk(conn, &key, &oids)?;
+            for (file, oid) in group {
+                let oid = oid.to_string();
+                if metadata.contains_key(&oid) {
+                    out.insert(file, imports.get(&oid).cloned().unwrap_or_default());
+                }
+            }
+        }
+        Ok(out)
     }
 
     #[doc(hidden)]
-    pub fn hydrate_import_facts_by_key<A: StoreLanguageAdapter>(
+    pub fn hydrate_import_facts_by_key<A: StoreLanguageAdapter + ?Sized>(
         &self,
         entries: &[(ProjectFile, BlobKey)],
         generations: &HashMap<String, GenerationId>,
         adapter: &A,
     ) -> Result<HashMap<ProjectFile, ImportFacts>> {
-        self.hydrate_import_facts_by_key_with_metadata(
-            entries,
-            generations,
-            adapter,
-            read_import_metadata_bulk,
-        )
+        self.hydrate_import_facts_by_key_with_metadata(entries, generations, |conn| {
+            self.hydrate_import_facts_on_connection(
+                conn,
+                entries,
+                adapter,
+                read_import_metadata_bulk,
+            )
+        })
     }
 
-    /// Hydrate imports only from a blob whose canonical source publication is
-    /// complete. Unlike the legacy reader above, a missing row is an
-    /// unavailable answer, not an import-free file.
+    /// Collect canonical import facts without hydrating package names. Missing
+    /// publications are omitted so the caller can use the ordinary point path.
+    // Receipts are recorded only when imports are consumed in a file capture.
     #[doc(hidden)]
-    pub fn hydrate_canonical_import_facts_by_key<A: StoreLanguageAdapter>(
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820 reviewed freeze exception (#18248): set-shaped prefetch variant of exempt `hydrate_import_infos`; speculative collection records nothing and consumption-time receipts match the point path (equality-tested)"
+    )]
+    pub fn canonical_import_infos_set_at_snapshots(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        entries: &[(ProjectFile, BlobKey)],
+        generations: &HashMap<String, GenerationId>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<HashMap<ProjectFile, Vec<ImportInfo>>>> {
+        use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+        use brokk_bifrost_core::retention_budget::RetainedBytes;
+        if entries.len() > 128 || cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let session = ResolutionSession::bounded_with_total_work(
+            ReceiverAnalysisBudget::default(),
+            16_384,
+            Some(cancellation),
+        );
+        let mut budget = ImportPrefetchBytes {
+            remaining: 4 * 1024 * 1024,
+        };
+        let mut conn = self.read_conn_for_workspace(snapshots)?;
+        let tx = conn.transaction()?;
+        require_generation_map(
+            &tx,
+            generations,
+            entries.iter().map(|(_, key)| key.lang.as_str()),
+        )?;
+        let mut groups: HashMap<(String, ParseVariant), Vec<(ProjectFile, Oid)>> =
+            HashMap::default();
+        for (file, key) in entries {
+            groups
+                .entry((key.lang.clone(), key.variant))
+                .or_default()
+                .push((file.clone(), key.oid));
+        }
+        let mut out = HashMap::default();
+        for ((lang, variant), files) in groups {
+            let key = BlobKey {
+                oid: files[0].1,
+                lang,
+                variant,
+            };
+            let oids = unique_oid_strings(&files);
+            let Some(metadata) =
+                read_canonical_import_metadata_bulk_bounded(&tx, &key, &oids, Some(&mut budget))?
+            else {
+                return Ok(None);
+            };
+            let Some(imports) = read_import_infos_bulk_with_session(
+                &tx,
+                &key,
+                &oids,
+                Some(&session),
+                Some(&mut budget),
+            )?
+            else {
+                return Ok(None);
+            };
+            for (file, oid) in files {
+                let oid = oid.to_string();
+                if metadata.contains_key(&oid) {
+                    let rows = imports.get(&oid);
+                    let weight = rows.map_or(0, |rows| {
+                        rows.iter().map(RetainedBytes::retained_bytes).sum()
+                    });
+                    if !budget.admit(weight) {
+                        return Ok(None);
+                    }
+                    out.insert(file, rows.cloned().unwrap_or_default());
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(Some(out))
+    }
+
+    /// Hydrate imports from a complete canonical publication without a qualifier.
+    // Qualifier-only errors remain with package_name consumers.
+    pub fn hydrate_canonical_import_infos_by_key<A: StoreLanguageAdapter + ?Sized>(
+        &self,
+        entries: &[(ProjectFile, BlobKey)],
+        generations: &HashMap<String, GenerationId>,
+        adapter: &A,
+    ) -> Result<HashMap<ProjectFile, Vec<ImportInfo>>> {
+        assert!(
+            adapter.produces_canonical_source_facts(),
+            "checked import hydration requires canonical source facts"
+        );
+        self.hydrate_import_facts_by_key_with_metadata(entries, generations, |conn| {
+            self.read_import_infos_on_connection(conn, entries, read_canonical_import_metadata_bulk)
+        })
+    }
+
+    /// Hydrate imports only from a complete canonical source publication.
+    #[doc(hidden)]
+    pub fn hydrate_canonical_import_facts_by_key<A: StoreLanguageAdapter + ?Sized>(
         &self,
         entries: &[(ProjectFile, BlobKey)],
         generations: &HashMap<String, GenerationId>,
@@ -7445,26 +8497,24 @@ impl AnalyzerStore {
             adapter.produces_canonical_source_facts(),
             "checked import hydration requires canonical source facts"
         );
-        self.hydrate_import_facts_by_key_with_metadata(
-            entries,
-            generations,
-            adapter,
-            read_canonical_import_metadata_bulk,
-        )
+        self.hydrate_import_facts_by_key_with_metadata(entries, generations, |conn| {
+            self.hydrate_import_facts_on_connection(
+                conn,
+                entries,
+                adapter,
+                read_canonical_import_metadata_bulk,
+            )
+        })
     }
 
+    // Both import hydration and package-only hydration use this reviewed acquisition.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    fn hydrate_import_facts_by_key_with_metadata<A, F>(
+    fn hydrate_import_facts_by_key_with_metadata<T>(
         &self,
         entries: &[(ProjectFile, BlobKey)],
         generations: &HashMap<String, GenerationId>,
-        adapter: &A,
-        read_metadata: F,
-    ) -> Result<HashMap<ProjectFile, ImportFacts>>
-    where
-        A: StoreLanguageAdapter,
-        F: Fn(&Connection, &BlobKey, &[String]) -> Result<HashMap<String, (String, bool)>>,
-    {
+        read: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
         require_generation_map(
@@ -7472,7 +8522,108 @@ impl AnalyzerStore {
             generations,
             entries.iter().map(|(_, key)| key.lang.as_str()),
         )?;
+        let result = read(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn hydrate_import_facts_on_connection<A, F>(
+        &self,
+        conn: &Connection,
+        entries: &[(ProjectFile, BlobKey)],
+        adapter: &A,
+        read_metadata: F,
+    ) -> Result<HashMap<ProjectFile, ImportFacts>>
+    where
+        A: StoreLanguageAdapter + ?Sized,
+        F: Fn(&Connection, &BlobKey, &[String]) -> Result<HashMap<String, (String, bool)>>,
+    {
         let mut out = HashMap::default();
+        let mut by_lang: HashMap<(String, ParseVariant), Vec<(ProjectFile, Oid)>> =
+            HashMap::default();
+        for (file, key) in entries {
+            by_lang
+                .entry((key.lang.clone(), key.variant))
+                .or_default()
+                .push((file.clone(), key.oid));
+        }
+        for ((lang, variant), group) in by_lang {
+            let key = BlobKey {
+                oid: group[0].1,
+                lang,
+                variant,
+            };
+            let oids = unique_oid_strings(&group);
+            let metadata = read_metadata(conn, &key, &oids)?;
+            let imports = read_import_infos_bulk(conn, &key, &oids)?;
+            for (file, oid) in group {
+                let oid = oid.to_string();
+                let Some((package, contains_tests)) = metadata.get(&oid) else {
+                    continue;
+                };
+                out.insert(
+                    file.clone(),
+                    ImportFacts {
+                        package_name: adapter.hydrate_content_qualifier_with_conn(
+                            &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(
+                                &CountedConnection {
+                                    conn,
+                                    failures: &self.selected_failure_counter,
+                                },
+                            ),
+                            package,
+                            &file,
+                        )?,
+                        imports: imports.get(&oid).cloned().unwrap_or_default(),
+                        contains_tests: adapter.hydrate_contains_tests(*contains_tests, &file, ""),
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// #19174: Read the same selected parsed blobs as the point qualifier
+    /// reader under one generation-checked transaction. SelectedRead requires
+    /// published resolution fragments, while the point reader accepts any
+    /// selected parsed blob.
+    #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820 reviewed freeze exception (#19174): batched selected parsed-blob qualifier read equivalent to exempt content_package"
+    )]
+    pub fn content_packages_by_key(
+        &self,
+        entries: &[(ProjectFile, BlobKey)],
+        generations: &HashMap<String, GenerationId>,
+    ) -> Result<HashMap<ProjectFile, String>> {
+        let mut conn = self.read_conn()?;
+        let tx = conn.transaction()?;
+        let mut out = HashMap::default();
+        Self::with_grouped_blob_metadata(&tx, entries, generations, |tx, key, group, oids| {
+            let metadata = read_import_metadata_bulk(tx, key, oids)?;
+            for (file, oid) in group {
+                if let Some((package, _)) = metadata.get(&oid.to_string()) {
+                    out.insert(file.clone(), package.clone());
+                }
+            }
+            Ok(())
+        })?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    fn with_grouped_blob_metadata(
+        tx: &Connection,
+        entries: &[(ProjectFile, BlobKey)],
+        generations: &HashMap<String, GenerationId>,
+        mut read: impl FnMut(&Connection, &BlobKey, &[(ProjectFile, Oid)], &[String]) -> Result<()>,
+    ) -> Result<()> {
+        require_generation_map(
+            tx,
+            generations,
+            entries.iter().map(|(_, key)| key.lang.as_str()),
+        )?;
         let mut by_lang: HashMap<(String, ParseVariant), Vec<(ProjectFile, Oid)>> =
             HashMap::default();
         for (file, key) in entries {
@@ -7488,38 +8639,102 @@ impl AnalyzerStore {
                 variant,
             };
             let oids = unique_oid_strings(&lang_entries);
-            let metadata_by_oid = read_metadata(&tx, &key, &oids)?;
-            let imports_by_oid = read_import_infos_bulk(&tx, &key, &oids)?;
-            for (file, oid) in lang_entries {
-                let oid = oid.to_string();
-                let Some((package_name, contains_tests)) = metadata_by_oid.get(&oid) else {
-                    continue;
-                };
-                out.insert(
-                    file.clone(),
-                    ImportFacts {
-                        package_name: adapter.hydrate_content_qualifier_with_conn(
-                            &tx,
-                            package_name,
-                            &file,
-                        )?,
-                        imports: imports_by_oid.get(&oid).cloned().unwrap_or_default(),
-                        contains_tests: adapter.hydrate_contains_tests(*contains_tests, &file, ""),
-                    },
-                );
-            }
+            read(tx, &key, &lang_entries, &oids)?;
         }
-        tx.commit()?;
-        Ok(out)
+        Ok(())
     }
 
-    /// Return current candidate blobs that may reference one of a small set of
-    /// declaration names through a non-static import or a lexical type use.
-    ///
-    /// This is deliberately a prefilter. Import paths are sought by any
-    /// matching structured segment, then Java's resolver verifies the complete
-    /// path and precedence after hydrating the small surviving set. False
-    /// positives are harmless; a false negative would change relevance.
+    /// Read package metadata without hydrating import rows.
+    #[doc(hidden)]
+    pub fn hydrate_import_packages_by_key<A: StoreLanguageAdapter + ?Sized>(
+        &self,
+        entries: &[(ProjectFile, BlobKey)],
+        generations: &HashMap<String, GenerationId>,
+        adapter: &A,
+    ) -> Result<HashMap<ProjectFile, String>> {
+        self.hydrate_import_facts_by_key_with_metadata(entries, generations, |conn| {
+            let mut by_lang: HashMap<(String, ParseVariant), Vec<(ProjectFile, Oid)>> =
+                HashMap::default();
+            for (file, key) in entries {
+                by_lang
+                    .entry((key.lang.clone(), key.variant))
+                    .or_default()
+                    .push((file.clone(), key.oid));
+            }
+            let mut out = HashMap::default();
+            for ((lang, variant), group) in by_lang {
+                let key = BlobKey {
+                    oid: group[0].1,
+                    lang,
+                    variant,
+                };
+                let oids = unique_oid_strings(&group);
+                let metadata = if adapter.produces_canonical_source_facts() {
+                    read_canonical_import_metadata_bulk(conn, &key, &oids)?
+                } else {
+                    read_import_metadata_bulk(conn, &key, &oids)?
+                };
+                for (file, oid) in group {
+                    if let Some((package, _)) = metadata.get(&oid.to_string()) {
+                        let package = adapter.hydrate_content_qualifier_with_conn(
+                            &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(
+                                &CountedConnection {
+                                    conn,
+                                    failures: &self.selected_failure_counter,
+                                },
+                            ),
+                            package,
+                            &file,
+                        )?;
+                        out.insert(file, package);
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Read the Java import gap inventory on the caller's selected transaction.
+    fn java_pathless_import_inventory_on_connection(
+        conn: &Connection,
+        lang: &str,
+    ) -> Result<HashSet<String>> {
+        let language =
+            crate::analyzer::Language::from_config_label(lang).expect("JVM language label");
+        let identity =
+            brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(language);
+        let mut paths = HashSet::default();
+        {
+            let mut statement = conn.prepare_cached(
+                "SELECT files.rel_path
+                FROM selected_workspace_revisions AS selected
+                JOIN workspace_file_versions AS files
+                  ON files.workspace_id = selected.workspace_id AND files.lang = selected.lang
+                 AND files.generation = selected.generation AND files.input_kind = 'source'
+                 AND files.valid_from <= selected.revision
+                 AND (files.valid_until IS NULL OR selected.revision < files.valid_until)
+                LEFT JOIN blobs AS b ON b.blob_oid = files.blob_oid AND b.lang = files.lang
+                 AND b.parse_variant = COALESCE(files.decision_digest, x'')
+                LEFT JOIN source_fact_manifests AS manifest ON manifest.blob_id = b.id
+                 AND manifest.publication_state = 'complete'
+                 AND manifest.facts_version = ?2 AND manifest.structural_format_identity IS ?3
+                WHERE selected.lang = ?1 AND (manifest.blob_id IS NULL OR EXISTS (
+                    SELECT 1 FROM source_imports AS imports
+                    WHERE imports.blob_id = b.id AND imports.has_structured_path = 0
+                ))",
+            )?;
+            let mut rows = statement.query(params![
+                lang,
+                identity.facts_version,
+                identity.witness.map(|w| w.to_vec())
+            ])?;
+            while let Some(row) = rows.next()? {
+                paths.insert(row.get(0)?);
+            }
+        }
+        Ok(paths)
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn reverse_reference_candidate_paths(
@@ -7531,52 +8746,138 @@ impl AnalyzerStore {
         wildcard_import_segments: &HashSet<String>,
         type_identifiers: &HashSet<String>,
         cancellation: &CancellationToken,
-    ) -> Result<HashSet<String>> {
+    ) -> Result<(HashSet<String>, Option<HashSet<String>>)> {
+        self.jvm_reverse_reference_candidate_paths(
+            workspace_snapshots,
+            lang,
+            generation,
+            explicit_import_segments,
+            wildcard_import_segments,
+            type_identifiers,
+            &[],
+            cancellation,
+        )
+    }
+
+    /// Return current candidate blobs that may reference one of a small set of
+    /// declaration names through an import or a lexical type use.
+    ///
+    /// This is deliberately a prefilter. Import paths are sought by any
+    /// matching structured segment, then Java's resolver verifies the complete
+    /// path and precedence after hydrating the small surviving set. False
+    /// positives are harmless; a false negative would change relevance.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn jvm_reverse_reference_candidate_paths(
+        &self,
+        workspace_snapshots: &WorkspaceSnapshots,
+        lang: &str,
+        generation: GenerationId,
+        explicit_import_segments: &HashSet<String>,
+        wildcard_import_segments: &HashSet<String>,
+        type_identifiers: &HashSet<String>,
+        package_segments: &[Vec<String>],
+        cancellation: &CancellationToken,
+    ) -> Result<(HashSet<String>, Option<HashSet<String>>)> {
         if explicit_import_segments.is_empty()
             && wildcard_import_segments.is_empty()
             && type_identifiers.is_empty()
+            && package_segments.is_empty()
+            && lang != "java"
         {
-            return Ok(HashSet::default());
+            return Ok((HashSet::default(), None));
         }
 
         let mut conn = self.active_read_conn()?;
         self.select_workspace_snapshots(&mut conn, workspace_snapshots)?;
         let tx = conn.transaction()?;
         require_current_generation(&tx, lang, generation)?;
-        sync_reverse_reference_lookup_keys(
-            &tx,
-            explicit_import_segments,
-            wildcard_import_segments,
-            type_identifiers,
-        )?;
+        let gaps = if matches!(lang, "java" | "kotlin" | "scala") {
+            // The connection is exclusive to this call, so no outer progress handler is installed.
+            let Some(paths) = resolution::read_resolution_statement(&tx, cancellation, |conn| {
+                Self::java_pathless_import_inventory_on_connection(conn, lang).map(Some)
+            })?
+            else {
+                return Ok((HashSet::default(), None));
+            };
+            Some(paths)
+        } else {
+            None
+        };
+        // Count at most 65 postings from the covering segment index. These
+        // counts only choose a key; the selected-workspace seek below verifies
+        // every candidate, so postings from other revisions cannot affect the answer.
+        let mut explicit = explicit_import_segments.clone();
+        let mut wildcard = wildcard_import_segments.clone();
+        if !package_segments.is_empty() {
+            let mut counts = HashMap::default();
+            let mut statement = tx.prepare_cached(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM source_import_segments                  INDEXED BY idx_source_import_segments_by_segment                  WHERE segment = ?1 LIMIT 65)",
+            )?;
+            for segment in package_segments.iter().flatten() {
+                if cancellation.is_cancelled() {
+                    return Ok((HashSet::default(), None));
+                }
+                if !counts.contains_key(segment) {
+                    let count: usize = statement.query_row([segment], |row| row.get(0))?;
+                    counts.insert(segment, count);
+                }
+            }
+            for package in package_segments {
+                if cancellation.is_cancelled() {
+                    return Ok((HashSet::default(), None));
+                }
+                let mut best = usize::MAX;
+                let mut selected = package.last().expect("nonempty package segments");
+                for segment in package.iter().rev() {
+                    if cancellation.is_cancelled() {
+                        return Ok((HashSet::default(), None));
+                    }
+                    let count = counts[segment];
+                    if count < best {
+                        best = count;
+                        selected = segment;
+                    }
+                }
+                explicit.insert(selected.clone());
+                wildcard.insert(selected.clone());
+            }
+        }
+        sync_reverse_reference_lookup_keys(&tx, &explicit, &wildcard, type_identifiers)?;
 
         let mut matches = HashSet::default();
-        if !explicit_import_segments.is_empty() || !wildcard_import_segments.is_empty() {
+        if !explicit.is_empty() || !wildcard.is_empty() {
             let _scope =
                 crate::profiling::scope("AnalyzerStore::reverse_reference.import_candidates");
-            let mut statement = tx.prepare_cached(REVERSE_IMPORT_CANDIDATE_BLOBS_SQL)?;
-            let mut rows = statement.query([lang])?;
-            while let Some(row) = rows.next()? {
-                if cancellation.is_cancelled() {
-                    return Ok(HashSet::default());
+            let Some(()) = resolution::read_resolution_statement(&tx, cancellation, |conn| {
+                let mut statement = conn.prepare_cached(REVERSE_IMPORT_CANDIDATE_BLOBS_SQL)?;
+                let mut rows = statement.query([lang])?;
+                while let Some(row) = rows.next()? {
+                    matches.insert(row.get::<_, String>(0)?);
                 }
-                matches.insert(row.get::<_, String>(0)?);
-            }
+                Ok(Some(()))
+            })?
+            else {
+                return Ok((HashSet::default(), None));
+            };
         }
         if !type_identifiers.is_empty() {
             let _scope =
                 crate::profiling::scope("AnalyzerStore::reverse_reference.type_candidates");
-            let mut statement = tx.prepare_cached(REVERSE_TYPE_CANDIDATE_BLOBS_SQL)?;
-            let mut rows = statement.query([lang])?;
-            while let Some(row) = rows.next()? {
-                if cancellation.is_cancelled() {
-                    return Ok(HashSet::default());
+            let Some(()) = resolution::read_resolution_statement(&tx, cancellation, |conn| {
+                let mut statement = conn.prepare_cached(REVERSE_TYPE_CANDIDATE_BLOBS_SQL)?;
+                let mut rows = statement.query([lang])?;
+                while let Some(row) = rows.next()? {
+                    matches.insert(row.get::<_, String>(0)?);
                 }
-                matches.insert(row.get::<_, String>(0)?);
-            }
+                Ok(Some(()))
+            })?
+            else {
+                return Ok((HashSet::default(), None));
+            };
         }
         tx.commit()?;
-        Ok(matches)
+        Ok((matches, gaps))
     }
 
     /// Return live workspace paths that contain one of the requested parsed
@@ -7888,7 +9189,14 @@ impl AnalyzerStore {
         let mut by_oid = HashMap::default();
         by_oid.insert(oid.clone(), std::mem::take(&mut rows));
         assert!(
-            attach_import_path_children(&tx, key, std::slice::from_ref(&oid), &mut by_oid, None,)?,
+            attach_import_path_children(
+                &tx,
+                key,
+                std::slice::from_ref(&oid),
+                &mut by_oid,
+                None,
+                None,
+            )?,
             "unbounded import-path child validation cannot stop"
         );
         let rows = by_oid.remove(&oid).unwrap_or_default();
@@ -8028,6 +9336,32 @@ impl AnalyzerStore {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn inject_definition_lookup_failure_for_test(&self, language: &str, name: &str) {
+        *self
+            .definition_lookup_failure
+            .lock()
+            .expect("definition failure mutex") = Some((language.to_owned(), name.to_owned()));
+        self.definition_lookup_failure_hits
+            .store(0, Ordering::SeqCst);
+        self.definition_lookup_failure_worker_hits
+            .store(0, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn definition_lookup_failure_hits_for_test(&self) -> usize {
+        self.definition_lookup_failure_hits.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn definition_lookup_failure_worker_hits_for_test(&self) -> usize {
+        self.definition_lookup_failure_worker_hits
+            .load(Ordering::SeqCst)
+    }
+
     /// Invert rendered definition requests into bounded `(prefix, tail)`
     /// alternatives, seek their authoritative component relations, then
     /// hydrate only the physical identities that matched. Point lookup is the
@@ -8043,6 +9377,25 @@ impl AnalyzerStore {
         include_definition_lookup_units: bool,
         cancellation: Option<&CancellationToken>,
     ) -> Result<RenderedDefinitionCandidateOutcome> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some((language, name)) = self
+            .definition_lookup_failure
+            .lock()
+            .expect("definition failure mutex")
+            .as_ref()
+            && langs.contains(language)
+            && requests.iter().any(|request| request.exact_name == *name)
+        {
+            self.definition_lookup_failure_hits
+                .fetch_add(1, Ordering::SeqCst);
+            if rayon::current_thread_index().is_some() {
+                self.definition_lookup_failure_worker_hits
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            return Err(StoreError::new(
+                "injected rendered definition lookup failure",
+            ));
+        }
         if requests.is_empty() {
             return Ok(RenderedDefinitionCandidateOutcome::Complete(Vec::new()));
         }
@@ -8087,14 +9440,9 @@ impl AnalyzerStore {
                     RenderedTailMatch::NormalizedStored,
                     RenderedTailMatch::NormalizedExact,
                 ] {
-                    let normalized = tail_match != RenderedTailMatch::Exact;
                     for anchored in [false, true] {
                         let matching_components = components.iter().filter(|(_, component)| {
-                            component.normalized == normalized
-                                && component.anchored == anchored
-                                && !component.tail.is_empty()
-                                && (tail_match != RenderedTailMatch::NormalizedExact
-                                    || component.normalized_exact_fallback)
+                            component_selected_by(component, anchored, tail_match)
                         });
                         let mut matching_components = matching_components.peekable();
                         if matching_components.peek().is_none() {
@@ -8134,9 +9482,10 @@ impl AnalyzerStore {
                 }
                 let mut statement =
                     tx.prepare_cached(point_anchor_only_definition_candidate_sql(membership))?;
-                for (_, component) in components.iter().filter(|(_, component)| {
-                    component.anchored && !component.normalized && component.tail.is_empty()
-                }) {
+                for (_, component) in components
+                    .iter()
+                    .filter(|(_, component)| component_selected_by_anchor_only(component))
+                {
                     if !collect_rendered_definition_candidate_rows(
                         &mut statement,
                         params![lang, generation, component.prefix],
@@ -8148,57 +9497,41 @@ impl AnalyzerStore {
                 }
             }
         } else {
-            let request_rows = components
-                .iter()
-                .map(|(request_index, component)| {
-                    (
-                        *request_index,
-                        component.prefix.as_str(),
-                        component.tail.as_str(),
-                        i64::from(component.normalized),
-                        i64::from(component.anchored),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let request_json = serde_json::to_string(&request_rows).map_err(|error| {
-                StoreError::new(format!(
-                    "serializing definition request components: {error}"
-                ))
-            })?;
+            // The payloads depend on the requests only, so every language
+            // shares them.
+            let (component_payloads, anchor_only_payload) = batch_request_payloads(&components)?;
             for lang in langs {
                 let generation = generations
                     .get(lang)
                     .expect("validated generation map contains every requested language")
                     .0;
-                for anchored in [false, true] {
-                    for tail_match in [
-                        RenderedTailMatch::Exact,
-                        RenderedTailMatch::NormalizedStored,
-                        RenderedTailMatch::NormalizedExact,
-                    ] {
-                        let sql = batch_component_definition_candidate_sql(
-                            anchored, tail_match, membership,
-                        );
-                        let mut statement = tx.prepare_cached(&sql)?;
-                        if !collect_rendered_definition_candidate_rows(
-                            &mut statement,
-                            params![request_json, lang, generation],
-                            &mut rows,
-                            cancellation,
-                        )? {
-                            return Ok(RenderedDefinitionCandidateOutcome::Cancelled);
-                        }
+                for (anchored, tail_match, request_json) in &component_payloads {
+                    let sql = batch_component_definition_candidate_sql(
+                        *anchored,
+                        *tail_match,
+                        membership,
+                    );
+                    let mut statement = tx.prepare_cached(&sql)?;
+                    if !collect_rendered_definition_candidate_rows(
+                        &mut statement,
+                        params![request_json, lang, generation],
+                        &mut rows,
+                        cancellation,
+                    )? {
+                        return Ok(RenderedDefinitionCandidateOutcome::Cancelled);
                     }
                 }
-                let sql = batch_anchor_only_definition_candidate_sql(membership);
-                let mut statement = tx.prepare_cached(&sql)?;
-                if !collect_rendered_definition_candidate_rows(
-                    &mut statement,
-                    params![request_json, lang, generation],
-                    &mut rows,
-                    cancellation,
-                )? {
-                    return Ok(RenderedDefinitionCandidateOutcome::Cancelled);
+                if let Some(request_json) = &anchor_only_payload {
+                    let sql = batch_anchor_only_definition_candidate_sql(membership);
+                    let mut statement = tx.prepare_cached(&sql)?;
+                    if !collect_rendered_definition_candidate_rows(
+                        &mut statement,
+                        params![request_json, lang, generation],
+                        &mut rows,
+                        cancellation,
+                    )? {
+                        return Ok(RenderedDefinitionCandidateOutcome::Cancelled);
+                    }
                 }
             }
         }
@@ -8277,24 +9610,38 @@ impl AnalyzerStore {
         let mut conn = self.read_conn()?;
         let tx = conn.transaction()?;
         require_generation_map(&tx, generations, langs.iter().map(String::as_str))?;
-        // `?1` is the language, so the spellings start at `?2`.
-        let placeholders = (0..identifiers.len())
-            .map(|index| format!("?{}", index + 2))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = candidate_rows_sql_with_membership(
-            "units",
-            CODE_UNIT_CANDIDATE_FROM_CLAUSE,
-            &format!("units.lang = ?1 AND units.identifier IN ({placeholders})"),
-            "(units.in_declarations = 1 OR units.in_definition_lookup = 1)",
-            "keys.blob_oid, units.unit_key",
-        );
-        let values: Vec<&dyn ToSql> = identifiers
-            .iter()
-            .map(|identifier| identifier as &dyn ToSql)
-            .collect();
-        let rows =
-            candidate_rows_for_languages(&tx, langs.iter().map(String::as_str), &sql, &values)?;
+        let sql = declaration_candidates_by_identifiers_sql();
+        let mut identifiers = identifiers.to_vec();
+        identifiers.sort_unstable();
+        identifiers.dedup();
+        let mut rows = Vec::new();
+        for lang in langs {
+            let mut language_rows = Vec::new();
+            for_each_json_array_batch(
+                &tx,
+                "code_units",
+                "declaration candidates",
+                identifiers.iter(),
+                |batch| {
+                    language_rows.extend(candidate_rows_for_languages_with(
+                        &tx,
+                        std::iter::once(lang.as_str()),
+                        &sql,
+                        &[&batch],
+                        candidate_row_from_row,
+                    )?);
+                    Ok(true)
+                },
+            )?;
+            // Each batch is ordered by `keys.blob_oid, units.unit_key`; distinct
+            // identifiers make batches disjoint, so restoring that order across
+            // batches reproduces the single-statement result. `Oid` orders by
+            // bytes, which is the order of its lowercase hex text.
+            language_rows.sort_by_key(|row| (row.blob_oid, row.unit_key));
+            rows.extend(language_rows);
+        }
+        let rows = hydrate_candidate_rows(&tx, rows, None)?
+            .expect("uncancelled candidate hydration completes");
         tx.commit()?;
         Ok(rows)
     }
@@ -8645,7 +9992,8 @@ impl AnalyzerStore {
             langs,
             generations,
             active_blobs,
-            search_candidate_name_rows_sql(langs, required_literals),
+            required_literals,
+            search_candidate_name_rows_sql,
             cancellation,
         )
     }
@@ -8659,17 +10007,12 @@ impl AnalyzerStore {
         required_literals: Option<&[Vec<String>]>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<LimitedQueryRows<SearchCandidateNameRow>> {
-        let (mut sql, mut parameters) = search_candidate_name_rows_sql(langs, required_literals);
-        let (owners, owner_parameters) =
-            cpp_search_owner_name_rows_sql(langs, required_literals, parameters.len());
-        sql.push_str(" UNION ALL ");
-        sql.push_str(&owners);
-        parameters.extend(owner_parameters);
         self.search_candidate_name_rows(
             langs,
             generations,
             active_blobs,
-            (sql, parameters),
+            required_literals,
+            search_candidate_name_rows_with_owners_sql,
             cancellation,
         )
     }
@@ -8679,7 +10022,8 @@ impl AnalyzerStore {
         langs: &[String],
         generations: &HashMap<String, GenerationId>,
         active_blobs: &[ActiveSearchBlob],
-        query: (String, Vec<String>),
+        required_literals: Option<&[Vec<String>]>,
+        builder: SearchCandidateSqlBuilder,
         cancellation: Option<&CancellationToken>,
     ) -> Result<LimitedQueryRows<SearchCandidateNameRow>> {
         // Pattern matching is performed after language-specific FQN hydration.
@@ -8703,6 +10047,16 @@ impl AnalyzerStore {
         {
             let _scope = crate::profiling::scope("store.symbol_names.sync_active_oids");
             sync_active_blob_oids(&tx, active_blobs)?;
+        }
+        // The literal prefilter only narrows a superset that the authoritative
+        // pattern match re-checks, so a batch whose literals would exceed the
+        // connection's variable limit runs without it instead of failing.
+        let limit =
+            usize::try_from(tx.limit(rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER)?)
+                .expect("SQLite variable limit is nonnegative");
+        let mut query = builder(langs, required_literals);
+        if langs.len().saturating_add(query.1.len()) > limit {
+            query = builder(langs, None);
         }
         let rows = {
             let _scope = crate::profiling::scope("store.symbol_names.query_all_languages");
@@ -8843,17 +10197,145 @@ impl AnalyzerStore {
     }
 
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub fn require_matching_build_epochs(
+        &self,
+        sources: &[(String, String)],
+        resolution: &str,
+        semantic_ir: Option<&str>,
+    ) -> Result<HashMap<String, GenerationId>> {
+        let mut conn = self.checkout_read_conn()?;
+        let tx = conn.transaction()?;
+        let incompatible = StoreError::incompatible_epoch;
+        let generations = matching_language_epochs_conn(&tx, sources)?.ok_or_else(incompatible)?;
+        let mut resolution_row = tx.prepare_cached(
+            "SELECT 1 FROM resolution_producer_epochs WHERE lang=?1 AND producer_epoch=?2",
+        )?;
+        let mut ir_row = tx.prepare_cached(
+            "SELECT 1 FROM semantic_ir_producer_epochs WHERE lang=?1 AND producer_epoch=?2",
+        )?;
+        for (lang, _) in sources {
+            if !resolution_row.exists(params![lang, resolution])?
+                || (match semantic_ir {
+                    Some(ir) => !ir_row.exists(params![lang, ir])?,
+                    None => false,
+                })
+            {
+                return Err(incompatible());
+            }
+        }
+        Ok(generations)
+    }
+
+    /// Fenced builds may register a storage language for the first time.
+    /// Unlike exclusive startup, they cannot rotate an existing epoch.
+    #[doc(hidden)]
+    pub fn initialize_candidate_build_epochs(
+        &self,
+        sources: &[(String, String)],
+        resolution: &str,
+        semantic_ir: Option<&str>,
+    ) -> Result<HashMap<String, GenerationId>> {
+        match self.require_matching_build_epochs(sources, resolution, semantic_ir) {
+            Ok(generations) => return Ok(generations),
+            Err(error) if error.is_incompatible_epoch() => {}
+            Err(error) => return Err(error),
+        }
+        let sources = sources.to_vec();
+        let resolution = resolution.to_owned();
+        let semantic_ir = semantic_ir.map(str::to_owned);
+        self.execute_selection_publication(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut generations = HashMap::default();
+            for (lang, expected_source) in sources {
+                let source: Option<(String, i64)> = tx.query_row(
+                    "SELECT epoch,generation FROM analysis_epochs WHERE lang=?1",
+                    [&lang],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional()?;
+                let producer: Option<String> = tx.query_row(
+                    "SELECT producer_epoch FROM resolution_producer_epochs WHERE lang=?1",
+                    [&lang], |row| row.get(0),
+                ).optional()?;
+                let ir: Option<String> = tx.query_row(
+                    "SELECT producer_epoch FROM semantic_ir_producer_epochs WHERE lang=?1",
+                    [&lang], |row| row.get(0),
+                ).optional()?;
+                if let Some((source, generation)) = source.as_ref()
+                    && *source == expected_source
+                    && producer.as_ref() == Some(&resolution)
+                    && semantic_ir.as_ref().is_none_or(|expected| ir.as_ref() == Some(expected))
+                {
+                    generations.insert(lang, GenerationId(*generation));
+                    continue;
+                }
+                let existing_authority: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspace_heads WHERE lang=?1)
+                         OR EXISTS(SELECT 1 FROM workspace_revisions WHERE lang=?1)
+                         OR EXISTS(SELECT 1 FROM workspace_file_versions WHERE lang=?1)
+                         OR EXISTS(SELECT 1 FROM blobs WHERE lang=?1)
+                         OR EXISTS(SELECT 1 FROM resolution_unit_summaries WHERE lang=?1)
+                         OR EXISTS(SELECT 1 FROM resolution_unit_summary_versions WHERE lang=?1)
+                         OR EXISTS(SELECT 1 FROM semantic_ir_publications WHERE lang=?1)",
+                    [&lang], |row| row.get(0),
+                )?;
+                if source.is_some() || producer.is_some() || ir.is_some() || existing_authority {
+                    return Err(StoreError::incompatible_epoch());
+                }
+                let generation = allocate_analysis_generation(&tx)?;
+                tx.execute(
+                    "INSERT INTO analysis_epochs(lang,epoch,generation) VALUES(?1,?2,?3)",
+                    params![lang, expected_source, generation],
+                )?;
+                tx.execute(
+                    "INSERT INTO resolution_producer_epochs(lang,producer_epoch) VALUES(?1,?2)",
+                    params![lang, resolution],
+                )?;
+                if let Some(ir) = &semantic_ir {
+                    tx.execute(
+                        "INSERT INTO semantic_ir_producer_epochs(lang,producer_epoch) VALUES(?1,?2)",
+                        params![lang, ir],
+                    )?;
+                }
+                generations.insert(lang, GenerationId(generation));
+            }
+            tx.commit()?;
+            Ok(generations)
+        })
+    }
+
     pub fn workspace_snapshots_for_langs(
         &self,
         workspace_id: &WorkspaceId,
         langs: &[String],
         generations: &HashMap<String, GenerationId>,
     ) -> Result<WorkspaceSnapshots> {
-        let mut conn = self.read_conn()?;
+        self.select_workspace_heads(workspace_id, langs, generations, None)
+    }
+
+    /// Select the heads written by the local build, including its own fence.
+    #[doc(hidden)]
+    pub fn workspace_snapshots_for_build(
+        &self,
+        workspace_id: &WorkspaceId,
+        langs: &[String],
+        generations: &HashMap<String, GenerationId>,
+    ) -> Result<WorkspaceSnapshots> {
+        let owner = self.building_candidate_fence_id(workspace_id);
+        self.select_workspace_heads(workspace_id, langs, generations, owner.as_deref())
+    }
+
+    fn select_workspace_heads(
+        &self,
+        workspace_id: &WorkspaceId,
+        langs: &[String],
+        generations: &HashMap<String, GenerationId>,
+        candidate_fence: Option<&str>,
+    ) -> Result<WorkspaceSnapshots> {
+        let mut conn = self.checkout_read_conn()?;
         let tx = conn.transaction()?;
         require_generation_map(&tx, generations, langs.iter().map(String::as_str))?;
-        let snapshots = workspace_snapshots_conn(&tx, workspace_id, langs, generations)?;
+        let snapshots =
+            workspace_snapshots_conn(&tx, workspace_id, langs, generations, candidate_fence)?;
         tx.commit()?;
         drop(conn);
         if let Some(rust_snapshot) = snapshots.get("rust") {
@@ -8875,7 +10357,7 @@ impl AnalyzerStore {
             .iter()
             .map(|lang| Ok((lang.clone(), current_generation_conn(&tx, lang)?)))
             .collect::<Result<HashMap<_, _>>>()?;
-        let snapshots = workspace_snapshots_conn(&tx, workspace_id, langs, &generations)?;
+        let snapshots = workspace_snapshots_conn(&tx, workspace_id, langs, &generations, None)?;
         tx.commit()?;
         drop(conn);
         if let Some(rust_snapshot) = snapshots.get("rust") {
@@ -9075,6 +10557,45 @@ impl AnalyzerStore {
             .fetch_add(out.len(), Ordering::SeqCst);
         tx.commit()?;
         Ok(out)
+    }
+
+    /// The size of the selected workspace's index, per storage language: the
+    /// source files it holds and the sums of their persisted per-blob counts.
+    ///
+    /// The counts are content facts written once with each blob, so a warm
+    /// store and a cold build of the same selection agree. This is a
+    /// measurement of the index, not an answer read: nothing derived depends
+    /// on it, so it is not recorded on a read ledger.
+    #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#16268: an index-size measurement, not a recorded answer read"
+    )]
+    pub fn workspace_index_counts(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+    ) -> Result<Vec<IndexedLanguageCounts>> {
+        let conn = self.read_conn_for_workspace(snapshots)?;
+        // `blob_meta` is the per-blob row every live parsed blob has; the
+        // blob integrity guard holds `type_identifier_count` equal to the
+        // blob's reference-identifier manifest.
+        let mut statement = conn.prepare_cached(
+            "SELECT files.lang, COUNT(*), SUM(meta.stored_unit_count),
+                    SUM(meta.type_identifier_count)
+             FROM live_workspace_files AS files
+             JOIN main.blob_meta AS meta ON meta.blob_id = files.blob_id
+             GROUP BY files.lang
+             ORDER BY files.lang",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(IndexedLanguageCounts {
+                lang: row.get(0)?,
+                files: row.get(1)?,
+                declarations: row.get(2)?,
+                references: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Resolve a display key in the selected indexed relation, before consulting
@@ -9573,7 +11094,8 @@ impl AnalyzerStore {
         })
     }
 
-    /// Drop every workspace projection row belonging to `workspace_id`.
+    /// Drop workspace projection rows belonging to `workspace_id`, retaining
+    /// revision high-water marks to prevent revision identity reuse.
     ///
     /// An immutable revision image is a workspace only for the length of one
     /// request: its root is a self-deleting export directory, so the rows that
@@ -9588,6 +11110,16 @@ impl AnalyzerStore {
     /// versions and their package, edge, anchor and path-symbol rows follow
     /// through `ON DELETE CASCADE`.
     #[doc(hidden)]
+    pub fn clear_workspace_heads(&self, workspace_id: &WorkspaceId) -> Result<usize> {
+        let workspace_id = workspace_id.as_str().to_owned();
+        self.execute_selection_publication(move |conn| {
+            Ok(conn.execute(
+                "DELETE FROM workspace_heads WHERE workspace_id = ?1",
+                [workspace_id],
+            )?)
+        })
+    }
+
     pub fn delete_workspace_projection(&self, workspace_id: &WorkspaceId) -> Result<usize> {
         let workspace_id = workspace_id.as_str().to_string();
         self.execute_selection_publication(move |conn| {
@@ -9618,10 +11150,6 @@ impl AnalyzerStore {
                 params![workspace_id],
             )?;
             tx.execute(
-                "DELETE FROM rust_crate_versions WHERE workspace_id = ?1",
-                params![workspace_id],
-            )?;
-            tx.execute(
                 "DELETE FROM rust_content_frontiers WHERE workspace_id = ?1",
                 params![workspace_id],
             )?;
@@ -9633,13 +11161,37 @@ impl AnalyzerStore {
                 unit_summaries::DELETE_WORKSPACE_VERSIONS_SQL,
                 params![workspace_id],
             )?;
+            // Go context selections are workspace-owned but have no revision
+            // foreign key, and no later collector can discover them once the
+            // revisions are gone. Their publications already cascade from the
+            // revision delete below.
+            //
+            // Dependency evidence sets are deliberately not deleted here. The
+            // revision delete removes their selections, after which the
+            // bounded selected-set collector in cache_gc reclaims
+            // selection-owned sets and their evidence; a separately owned set
+            // (scoped overlay evidence, acquired Cargo configuration) is read
+            // by id through its owner's guard, which holds no revision lease,
+            // so it lives until that owner releases it or the acquired-input
+            // handoff reclaims it.
+            //
+            // C# compilation sets are deliberately not deleted here. A set can
+            // own 12,000 or more symbols, so a synchronous teardown cascade is
+            // unbounded work on the request path (#13570). The existing
+            // selected-set collector in cache_gc reclaims a set once no live
+            // revision selects it and sees no newer reusable derivation.
             tx.execute(
-                "DELETE FROM csharp_file_version_decisions WHERE file_version_id IN (
-                   SELECT file_version_id FROM workspace_file_versions WHERE workspace_id = ?1)",
+                "DELETE FROM go_context_selections WHERE workspace_id = ?1",
                 params![workspace_id],
             )?;
             let revisions = tx.execute(
                 "DELETE FROM workspace_revisions WHERE workspace_id = ?1",
+                params![workspace_id],
+            )?;
+            // Deleting the version rows above can advance these epochs through
+            // triggers, so remove them after all projection payloads.
+            tx.execute(
+                "DELETE FROM workspace_selection_epochs WHERE workspace_id = ?1",
                 params![workspace_id],
             )?;
             #[cfg(any(test, debug_assertions, feature = "test-support"))]
@@ -9703,6 +11255,29 @@ impl AnalyzerStore {
     pub fn rust_usage_facts(&self, key: &BlobKey) -> Result<RustUsageFacts> {
         self.read_blob_source_transaction(key, self.current_generation(&key.lang)?, |conn| {
             read_rust_usage_facts(conn, key)
+        })
+    }
+
+    /// Read the alias projection under the same generation and source snapshot.
+    #[doc(hidden)]
+    pub fn rust_trait_import_aliases(&self, key: &BlobKey, spelling: &str) -> Result<Vec<String>> {
+        self.read_blob_source_transaction(key, self.current_generation(&key.lang)?, |conn| {
+            let blob_id: Option<i64> = conn.query_row(
+                "SELECT id FROM blobs WHERE blob_oid=?1 AND lang=?2 AND parse_variant=?3",
+                params![key.oid.to_string(), key.lang, key.variant], |row| row.get(0),
+            ).optional()?;
+            let blob_id = blob_id.ok_or_else(|| StoreError::new("Rust source blob unavailable"))?;
+            let mut admission = conn.prepare_cached(RUST_ALIAS_ADMISSION_SQL)?;
+            read_rust_alias_admission(&mut admission, blob_id)?;
+            let root: Option<(String, i64)> = conn.query_row(
+                "SELECT module_name,is_inline FROM rust_modules WHERE blob_id=?1 ORDER BY ordinal LIMIT 1",
+                [blob_id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            if !root.is_some_and(|(name, inline)| name.is_empty() && inline != 0) {
+                return Err(StoreError::new("canonical Rust usage publication has no root module"));
+            }
+            let mut aliases = conn.prepare_cached(RUST_TRAIT_IMPORT_ALIASES_SQL)?;
+            read_rust_trait_import_aliases(&mut aliases, blob_id, spelling)
         })
     }
 
@@ -9781,13 +11356,16 @@ impl AnalyzerStore {
         declaration_id: u32,
         rel_path: &str,
     ) -> Result<Vec<(Oid, u32, String)>> {
-        self.rust_trait_impl_counterparts(
-            snapshots,
-            &RUST_TRAITS_IMPLEMENTED_BY_SQL,
-            key,
-            declaration_id,
-            rel_path,
-        )
+        Ok(self
+            .rust_trait_impl_counterparts(
+                snapshots,
+                &RUST_TRAITS_IMPLEMENTED_BY_SQL,
+                key,
+                declaration_id,
+                rel_path,
+                &brokk_bifrost_core::CancellationToken::default(),
+            )?
+            .expect("uncancelled trait counterpart lookup"))
     }
 
     /// The placed types that implement one placed trait declaration. The
@@ -9801,13 +11379,16 @@ impl AnalyzerStore {
         declaration_id: u32,
         rel_path: &str,
     ) -> Result<Vec<(Oid, u32, String)>> {
-        self.rust_trait_impl_counterparts(
-            snapshots,
-            &RUST_TYPES_IMPLEMENTING_SQL,
-            key,
-            declaration_id,
-            rel_path,
-        )
+        Ok(self
+            .rust_trait_impl_counterparts(
+                snapshots,
+                &RUST_TYPES_IMPLEMENTING_SQL,
+                key,
+                declaration_id,
+                rel_path,
+                &brokk_bifrost_core::CancellationToken::default(),
+            )?
+            .expect("uncancelled trait counterpart lookup"))
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -9818,8 +11399,28 @@ impl AnalyzerStore {
         key: &BlobKey,
         declaration_id: u32,
         rel_path: &str,
-    ) -> Result<Vec<(Oid, u32, String)>> {
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<Option<Vec<(Oid, u32, String)>>> {
         let conn = self.read_conn_for_workspace(snapshots)?;
+        resolution::read_resolution_statement(&conn, cancellation, |conn| {
+            Self::rust_trait_impl_counterparts_on_connection(
+                conn,
+                sql,
+                key,
+                declaration_id,
+                rel_path,
+            )
+            .map(Some)
+        })
+    }
+
+    fn rust_trait_impl_counterparts_on_connection(
+        conn: &rusqlite::Connection,
+        sql: &str,
+        key: &BlobKey,
+        declaration_id: u32,
+        rel_path: &str,
+    ) -> Result<Vec<(Oid, u32, String)>> {
         let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt.query_map(
             params![
@@ -9921,13 +11522,15 @@ impl AnalyzerStore {
         impl_key: &BlobKey,
         impl_declaration_id: u32,
         impl_rel_path: &str,
-    ) -> Result<Vec<(Oid, u32, String)>> {
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<Option<Vec<(Oid, u32, String)>>> {
         self.rust_trait_impl_counterparts(
             snapshots,
             &RUST_TRAITS_OF_IMPL_SQL,
             impl_key,
             impl_declaration_id,
             impl_rel_path,
+            cancellation,
         )
     }
 
@@ -9946,78 +11549,93 @@ impl AnalyzerStore {
         snapshots: &WorkspaceSnapshots,
         key: &BlobKey,
         rel_path: &str,
-    ) -> Result<Vec<StoredItemMacroDecision>> {
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<Option<Vec<StoredItemMacroDecision>>> {
         use brokk_bifrost_rust::graph_support::RustItemMacroDecided;
         use brokk_bifrost_rust::selected_context::RustSelectedActivation;
         let conn = self.read_conn_for_workspace(snapshots)?;
-        let mut stmt = conn.prepare_cached(RUST_ITEM_MACRO_DECISIONS_SQL)?;
-        let rows = stmt.query_map(params![key.oid.to_string(), rel_path, key.variant], |row| {
-            Ok((
-                row.get::<_, u32>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-            ))
-        })?;
-        /// One invocation's rows: per selected unit summary, the decoration
-        /// and that crate's cfg atoms when it decided it, `None` when it did not.
-        struct Placed {
-            invocation: u32,
-            name: Option<String>,
-            placements: HashMap<i64, Option<(String, String)>>,
-        }
-        let mut invocations: Vec<Placed> = Vec::new();
-        for row in rows {
-            let (invocation, name, owner_summary, decoration, atoms) = row?;
-            if invocations
-                .last()
-                .is_none_or(|last| last.invocation != invocation)
-            {
-                invocations.push(Placed {
-                    invocation,
-                    name,
-                    placements: HashMap::default(),
-                });
+        resolution::read_resolution_statement(&conn, cancellation, |conn| {
+            let mut stmt = conn.prepare_cached(RUST_ITEM_MACRO_DECISIONS_SQL)?;
+            let rows =
+                stmt.query_map(params![key.oid.to_string(), rel_path, key.variant], |row| {
+                    Ok((
+                        row.get::<_, u32>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })?;
+            /// One invocation's rows: per selected unit summary, the decoration
+            /// and that crate's cfg atoms when it decided it, `None` when it did not.
+            struct Placed {
+                invocation: u32,
+                name: Option<String>,
+                placements: HashMap<i64, Option<(String, String)>>,
             }
-            let placements = &mut invocations.last_mut().expect("pushed above").placements;
-            if let Some(owner_summary) = owner_summary {
-                let atoms = atoms.expect("a placing crate has cfg atoms");
-                placements.insert(
-                    owner_summary,
-                    decoration.map(|decoration| (decoration, atoms)),
-                );
-            }
-        }
-        let mut out = Vec::with_capacity(invocations.len());
-        for Placed {
-            invocation,
-            name,
-            placements,
-        } in invocations
-        {
-            let decided = if placements.is_empty() || placements.values().any(Option::is_none) {
-                RustItemMacroDecided::Undecided
-            } else {
-                let mut compiled = false;
-                for (decoration, atoms) in placements.values().flatten() {
-                    let condition = decode_rust_cfg_condition(decoration).ok_or_else(|| {
-                        StoreError::corrupt(format!("decided item macro decoration {decoration:?}"))
-                    })?;
-                    let atoms = serde_json::from_str(atoms)
-                        .map_err(|error| StoreError::corrupt(error.to_string()))?;
-                    compiled |= brokk_bifrost_rust::cfg::crate_activation(&atoms, &condition)
-                        != RustSelectedActivation::Inactive;
+            let mut invocations: Vec<Placed> = Vec::new();
+            for row in rows {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
                 }
-                RustItemMacroDecided::Passthrough { compiled }
-            };
-            out.push(StoredItemMacroDecision {
+                let (invocation, name, owner_summary, decoration, atoms) = row?;
+                if invocations
+                    .last()
+                    .is_none_or(|last| last.invocation != invocation)
+                {
+                    invocations.push(Placed {
+                        invocation,
+                        name,
+                        placements: HashMap::default(),
+                    });
+                }
+                let placements = &mut invocations.last_mut().expect("pushed above").placements;
+                if let Some(owner_summary) = owner_summary {
+                    let atoms = atoms.expect("a placing crate has cfg atoms");
+                    placements.insert(
+                        owner_summary,
+                        decoration.map(|decoration| (decoration, atoms)),
+                    );
+                }
+            }
+            let mut out = Vec::with_capacity(invocations.len());
+            for Placed {
                 invocation,
                 name,
-                decided,
-            });
-        }
-        Ok(out)
+                placements,
+            } in invocations
+            {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let decided = if placements.is_empty() || placements.values().any(Option::is_none) {
+                    RustItemMacroDecided::Undecided
+                } else {
+                    let mut compiled = false;
+                    for (decoration, atoms) in placements.values().flatten() {
+                        if cancellation.is_cancelled() {
+                            return Ok(None);
+                        }
+                        let condition = decode_rust_cfg_condition(decoration).ok_or_else(|| {
+                            StoreError::corrupt(format!(
+                                "decided item macro decoration {decoration:?}"
+                            ))
+                        })?;
+                        let atoms = serde_json::from_str(atoms)
+                            .map_err(|error| StoreError::corrupt(error.to_string()))?;
+                        compiled |= brokk_bifrost_rust::cfg::crate_activation(&atoms, &condition)
+                            != RustSelectedActivation::Inactive;
+                    }
+                    RustItemMacroDecided::Passthrough { compiled }
+                };
+                out.push(StoredItemMacroDecision {
+                    invocation,
+                    name,
+                    decided,
+                });
+            }
+            Ok(Some(out))
+        })
     }
 
     /// The blobs whose item macros could expand to an item that names one of
@@ -10089,8 +11707,21 @@ impl AnalyzerStore {
         key: &BlobKey,
         declaration_id: u32,
         rel_path: &str,
-    ) -> Result<Vec<String>> {
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<Option<Vec<String>>> {
         let conn = self.read_conn_for_workspace(snapshots)?;
+        resolution::read_resolution_statement(&conn, cancellation, |conn| {
+            Self::rust_trait_impl_spellings_on_connection(conn, key, declaration_id, rel_path)
+                .map(Some)
+        })
+    }
+
+    fn rust_trait_impl_spellings_on_connection(
+        conn: &rusqlite::Connection,
+        key: &BlobKey,
+        declaration_id: u32,
+        rel_path: &str,
+    ) -> Result<Vec<String>> {
         let mut stmt = conn.prepare_cached(&RUST_TRAIT_IMPL_SPELLINGS_SQL)?;
         let rows = stmt.query_map(
             params![
@@ -10129,7 +11760,8 @@ impl AnalyzerStore {
     }
 
     /// The placed files holding `impl`s that named this trait spelling and did
-    /// not become a trait-implementation row, as `(blob, rel_path)`.
+    /// not become a trait-implementation row, as the selected blob and path
+    /// with a native impl declaration ID when available.
     ///
     /// These are the impls the relation cannot point at: their trait side never
     /// bound, so there is no declaration to seek them by. They still decide
@@ -10261,25 +11893,45 @@ impl AnalyzerStore {
     pub fn delete_rust_facts_for_test(&self, lang: &str) {
         let lang = lang.to_string();
         self.conn.execute(move |conn| {
-            // Lose the whole module family, not just its witness. Keeping
-            // foreign keys enabled distinguishes missing facts from orphan
-            // children in an invalid database.
+            // Remove the original module family and the NO ACTION dependents
+            // of its merged manifest. Cascading dependents follow their parents;
+            // unrelated families, including import contexts, stay intact.
             let tx = conn.transaction().expect("module fact loss transaction");
+            let _fixture = sealed_families::Fixture::new(&tx);
             for table in [
-                "source_rust_module_route_gates", "source_rust_module_routes",
-                "source_rust_module_scopes", "source_rust_module_declarations",
-                "source_rust_module_inventory", "source_rust_macro_invocations",
-                "source_rust_module_manifests",
-            ] {
-                let guard = format!("{table}_no_delete_after_seal");
-                let sql: String = tx.query_row(
-                    "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1",
-                    [&guard], |row| row.get(0)).expect("module deletion guard");
-                tx.execute_batch(&format!("DROP TRIGGER {guard}")).expect("allow deliberate module fact loss");
-                tx.execute(&format!("DELETE FROM {table} WHERE blob_id IN (SELECT id FROM blobs WHERE lang = ?1)"),
-                    [&lang]).expect("remove canonical module family rows");
-                tx.execute_batch(&sql).expect("restore module deletion guard");
+                "source_rust_module_route_gates",
+                "source_rust_module_routes",
+                "source_rust_module_scopes",
+                "source_rust_module_declarations",
+                "source_rust_module_inventory",
+                "source_rust_macro_invocations",
+                "source_rust_callable_parameters",
+                "source_rust_item_body_children",
+                "source_rust_item_contexts",
+                "source_rust_item_generic_parameters",
+                "source_rust_item_import_contexts",
+                "source_rust_item_macro_expansions",
+                "source_rust_item_syntax",
+                "source_rust_items",
+                "source_rust_macro_arms",
+                "source_rust_macro_definitions",
+                "source_rust_macro_ident_roles",
+                "source_rust_macro_pattern_nodes",
+                "source_rust_type_children",
+                "source_rust_type_generic_arguments",
+                "source_rust_type_generic_lists",
+                "source_rust_type_segments",
+                "source_rust_type_wrappers",
+                "source_rust_types",
+                "source_rust_manifests",
+            ]
+            {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE blob_id IN (SELECT id FROM blobs WHERE lang = ?1)"),
+                    [&lang],
+                ).expect("remove canonical Rust source facts");
             }
+            drop(_fixture);
             tx.commit().expect("module fact loss preserves foreign keys");
         });
     }
@@ -10372,12 +12024,14 @@ impl AnalyzerStore {
 
     #[doc(hidden)]
     pub fn blobs_with_rust_facts_sql(placeholders: &str) -> String {
+        let admission = rust_fact_format_admission_sql("keys.blob_id", "?", "?");
         format!(
             "SELECT keys.blob_oid
          FROM rust_published_fact_blobs AS keys
          WHERE keys.lang = ?1 AND keys.parse_variant = ?3
            AND keys.generation = ?2
-           AND keys.blob_oid IN ({placeholders})"
+           AND keys.blob_oid IN ({placeholders})
+           AND {admission}"
         )
     }
 
@@ -10418,6 +12072,7 @@ impl AnalyzerStore {
         oids: &[Oid],
         keep_going: &dyn Fn() -> bool,
     ) -> Result<Option<HashMap<Oid, RustModuleRouteFacts>>> {
+        let snapshot = begin_source_read_snapshot(conn)?;
         if !keep_going() {
             return Ok(None);
         }
@@ -10428,55 +12083,29 @@ impl AnalyzerStore {
                 return Ok(None);
             }
             let (placeholders, parameters) = rust_fact_oid_query_parameters(key, generation, chunk);
-            let mut stmt = conn.prepare_cached(&format!(
-                "SELECT keys.blob_oid, source_scope.declaration_id,
-                        facts.parent_ordinal, facts.module_name,
-                        facts.path_attribute, facts.visibility, facts.imports_macros,
-                        facts.resolution_scope, facts.body_start, facts.body_end
-                 FROM rust_published_fact_blobs AS keys
-                 JOIN rust_module_scopes AS facts
-                   ON facts.blob_id = keys.blob_id AND facts.lang = keys.lang
-                 JOIN source_rust_module_scopes AS source_scope
-                   ON source_scope.blob_id = facts.blob_id
-                  AND source_scope.ordinal = facts.ordinal
-                 WHERE keys.lang = ?1 AND keys.generation = ?2 AND keys.parse_variant = ?3
-                   AND keys.blob_oid IN ({placeholders})
-                 ORDER BY keys.blob_oid, facts.ordinal"
-            ))?;
+            let [scope_sql, route_sql, gate_sql, macro_sql] =
+                rust_module_route_fact_queries(&placeholders);
+            let mut stmt = conn.prepare_cached(&scope_sql)?;
             let rows = stmt.query_map(params_from_iter(parameters.iter()), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     decode_rust_module_scope_row(row, 1)?,
+                    row.get::<_, Option<i64>>(10)?,
                 ))
             })?;
             for row in rows {
-                let (oid, scope) = row?;
+                let (oid, scope, root_macro_use) = row?;
                 if !keep_going() {
                     return Ok(None);
                 }
-                by_oid
-                    .entry(Oid::from_str(&oid)?)
-                    .or_default()
-                    .scopes
-                    .push(scope?);
+                let facts = by_oid.entry(Oid::from_str(&oid)?).or_default();
+                if let Some(code) = root_macro_use {
+                    facts.root_macro_use = decode_rust_macro_use_form(code)?;
+                }
+                facts.scopes.push(scope?);
             }
             drop(stmt);
-            let mut stmt = conn.prepare_cached(&format!(
-                "SELECT keys.blob_oid, source_route.declaration_id,
-                        facts.scope_ordinal, facts.module_name,
-                        facts.path_attribute, facts.visibility, facts.imports_macros,
-                        facts.test_gated, facts.cfg_condition, facts.declaration_start,
-                        facts.declaration_end
-                 FROM rust_published_fact_blobs AS keys
-                 JOIN rust_module_routes AS facts
-                   ON facts.blob_id = keys.blob_id AND facts.lang = keys.lang
-                 JOIN source_rust_module_routes AS source_route
-                   ON source_route.blob_id = facts.blob_id
-                  AND source_route.ordinal = facts.ordinal
-                 WHERE keys.lang = ?1 AND keys.generation = ?2 AND keys.parse_variant = ?3
-                   AND keys.blob_oid IN ({placeholders})
-                 ORDER BY keys.blob_oid, facts.ordinal"
-            ))?;
+            let mut stmt = conn.prepare_cached(&route_sql)?;
             let rows = stmt.query_map(params_from_iter(parameters.iter()), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -10495,16 +12124,7 @@ impl AnalyzerStore {
                     .push(route?);
             }
             drop(stmt);
-            let mut stmt = conn.prepare_cached(&format!(
-                "SELECT keys.blob_oid, facts.route_ordinal, facts.macro_name,
-                        facts.invocation_start
-                 FROM rust_published_fact_blobs AS keys
-                 JOIN rust_module_route_gates AS facts
-                   ON facts.blob_id = keys.blob_id AND facts.lang = keys.lang
-                 WHERE keys.lang = ?1 AND keys.generation = ?2 AND keys.parse_variant = ?3
-                   AND keys.blob_oid IN ({placeholders})
-                 ORDER BY keys.blob_oid, facts.route_ordinal, facts.gate_ordinal"
-            ))?;
+            let mut stmt = conn.prepare_cached(&gate_sql)?;
             let rows = stmt.query_map(params_from_iter(parameters.iter()), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -10521,19 +12141,7 @@ impl AnalyzerStore {
                 attach_rust_module_route_gate(&mut facts.routes, route_ordinal, gate)?;
             }
             drop(stmt);
-            let mut stmt = conn.prepare_cached(&format!(
-                "SELECT keys.blob_oid, facts.macro_name, facts.visible_after,
-                        facts.scope_start, facts.scope_end, facts.passthrough,
-                        facts.exported, facts.declaration_id, facts.arguments_only,
-                        facts.decoration_cfg, facts.declares_no_item, facts.writes_only_impls,
-                        (SELECT cfg_condition FROM source_rust_declaration_properties AS property WHERE property.blob_id=facts.blob_id AND property.declaration_id=facts.declaration_id)
-                 FROM rust_published_fact_blobs AS keys
-                 JOIN rust_item_macros AS facts
-                   ON facts.blob_id = keys.blob_id AND facts.lang = keys.lang
-                 WHERE keys.lang = ?1 AND keys.generation = ?2 AND keys.parse_variant = ?3
-                   AND keys.blob_oid IN ({placeholders})
-                 ORDER BY keys.blob_oid, facts.ordinal"
-            ))?;
+            let mut stmt = conn.prepare_cached(&macro_sql)?;
             let rows = stmt.query_map(params_from_iter(parameters.iter()), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -10552,6 +12160,9 @@ impl AnalyzerStore {
                     .push(definition?);
             }
             drop(stmt);
+        }
+        if let Some(snapshot) = snapshot {
+            snapshot.commit()?;
         }
         Ok(keep_going().then_some(by_oid))
     }
@@ -10572,6 +12183,10 @@ impl AnalyzerStore {
     ) -> Result<Vec<Oid>> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(sql)?;
+        brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+            brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements,
+            1,
+        );
         let rows = stmt.query_map(parameters, |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -10643,7 +12258,7 @@ fn live_rust_summary_joins(
     format!(
         "CROSS JOIN main.resolution_unit_summary_versions AS {prefix}_versions \
            INDEXED BY {version_index} ON {version_predicate} \
-         CROSS JOIN main.workspace_heads AS {prefix}_heads \
+         CROSS JOIN ({public_heads}) AS {prefix}_heads \
            ON {prefix}_heads.workspace_id={prefix}_versions.workspace_id \
           AND {prefix}_heads.lang={prefix}_versions.lang \
           AND {prefix}_heads.generation={prefix}_versions.generation \
@@ -10667,6 +12282,7 @@ fn live_rust_summary_joins(
           AND {prefix}_rust_versions.valid_from={prefix}_versions.valid_from \
           AND {prefix}_rust_versions.summary_id={prefix}_versions.summary_id",
         is_complete = publication::IS_COMPLETE,
+        public_heads = public_workspace_heads_sql!(),
     )
 }
 
@@ -10713,25 +12329,13 @@ fn live_rust_member_file_joins(prefix: &str, member: &str, version: &str) -> Str
            ON {prefix}_blobs.id={prefix}_attachment.blob_id \
           AND {prefix}_blobs.lang={version}.lang \
           AND {prefix}_blobs.generation={version}.generation \
-          AND {prefix}_blobs.blob_oid={prefix}_files.blob_oid"
+          AND {prefix}_blobs.blob_oid={prefix}_files.blob_oid \
+          AND {prefix}_attachment.file_version_id={prefix}_files.file_version_id"
     )
 }
 
-/// The surface ordinal of one Rust child export's dense declaration site.
-///
-/// Rust child rows keep per-file dense ids until #11183 M3, so the M2 readers
-/// translate them through the member's surface set. The shared export relation
-/// holds the exported surface only, and a private declaration has no row there;
-/// the Rust child row names the site directly.
 fn rust_child_export_site_ordinal(export: &str) -> String {
-    format!(
-        "(SELECT dense.surface_ordinal FROM temp.surface_dense AS dense \
-          WHERE dense.blob_id=(SELECT member.blob_id \
-            FROM main.resolution_unit_summary_members AS member \
-            WHERE member.summary_id={export}.summary_id \
-              AND member.member_ordinal={export}.declaration_member_ordinal) \
-            AND dense.id_space=0 AND dense.dense_id={export}.declaration_site)"
-    )
+    format!("{export}.declaration_site_surface_ordinal")
 }
 
 fn trait_impl_counterpart_sql(asked: &str, counterpart: &str) -> String {
@@ -10763,8 +12367,8 @@ fn trait_impl_counterpart_sql(asked: &str, counterpart: &str) -> String {
                         AND attachment.member_ordinal=asked_member.member_ordinal \
                         AND attachment.blob_id=asked_keys.id) \
          {asked_live} {asked_file} \
-         CROSS JOIN main.rust_resolution_unit_summary_exports AS asked_export \
-           INDEXED BY rust_resolution_unit_summary_exports_declaration \
+         CROSS JOIN main.rust_resolution_unit_summary_exports_surface AS asked_export \
+           INDEXED BY rust_resolution_unit_summary_exports_surface_declaration \
            ON asked_export.summary_id=asked_member.summary_id \
           AND asked_export.declaration_member_ordinal=asked_member.member_ordinal \
           AND asked_export.namespace='type' AND asked_export.origin='declaration' \
@@ -10776,19 +12380,19 @@ fn trait_impl_counterpart_sql(asked: &str, counterpart: &str) -> String {
            ON asked_site.blob_id=asked_attachment.blob_id \
           AND asked_site.site=asked_site_dense.dense_id \
           AND asked_site.site=asked.source_site \
-         CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints AS asked_endpoint \
-           INDEXED BY rust_resolution_unit_summary_trait_endpoints_target \
+         CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints_surface AS asked_endpoint \
+           INDEXED BY rust_resolution_unit_summary_trait_endpoints_surface_target \
            ON asked_endpoint.target_unit_key=asked_versions.unit_key \
           AND asked_endpoint.target_module_path=asked_export.module_path \
           AND asked_endpoint.target_identity_id=asked_export.identity_id \
           AND asked_endpoint.endpoint_role='{asked}' \
           AND asked_endpoint.endpoint_state='resolved' \
-         CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints AS counterpart_endpoint \
+         CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints_surface AS counterpart_endpoint \
            ON counterpart_endpoint.summary_id=asked_endpoint.summary_id \
           AND counterpart_endpoint.member_ordinal=asked_endpoint.member_ordinal \
           AND counterpart_endpoint.owner_module_path=asked_endpoint.owner_module_path \
           /* Rust-only derived-from blob until #11183 M3 converts Rust child rows */ \
-          AND counterpart_endpoint.source_relation_key=asked_endpoint.source_relation_key \
+          AND counterpart_endpoint.relation_surface_ordinal=asked_endpoint.relation_surface_ordinal \
           AND counterpart_endpoint.endpoint_role='{counterpart}' \
           AND counterpart_endpoint.endpoint_state='resolved' \
          {owner_live} \
@@ -10797,8 +12401,8 @@ fn trait_impl_counterpart_sql(asked: &str, counterpart: &str) -> String {
           AND owner_member.member_ordinal=asked_endpoint.member_ordinal \
          {owner_file} \
          {target_live} \
-         CROSS JOIN main.rust_resolution_unit_summary_exports AS counterpart_export \
-           INDEXED BY rust_resolution_unit_summary_exports_identity \
+         CROSS JOIN main.rust_resolution_unit_summary_exports_surface AS counterpart_export \
+           INDEXED BY rust_resolution_unit_summary_exports_surface_identity \
            ON counterpart_export.summary_id=counterpart_versions.summary_id \
           AND counterpart_export.identity_id=counterpart_endpoint.target_identity_id \
           AND counterpart_export.module_path=counterpart_endpoint.target_module_path \
@@ -10821,29 +12425,9 @@ fn trait_impl_counterpart_sql(asked: &str, counterpart: &str) -> String {
     )
 }
 
-/// One item-position macro invocation, as
-/// [`AnalyzerStore::rust_item_macro_decisions`] reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct StoredItemMacroDecision {
-    #[doc(hidden)]
-    pub invocation: u32,
-    #[doc(hidden)]
-    pub name: Option<String>,
-    #[doc(hidden)]
-    pub decided: brokk_bifrost_rust::graph_support::RustItemMacroDecided,
-}
+pub use brokk_bifrost_resolution::store_rust_go_types::StoredItemMacroDecision;
 
-/// One blob [`AnalyzerStore::rust_macro_expansion_blobs`] returns, with the
-/// macro and its defining blob when it is there by a macro's name.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[doc(hidden)]
-pub struct StoredMacroExpansionBlob {
-    #[doc(hidden)]
-    pub blob: Oid,
-    #[doc(hidden)]
-    pub via: Option<(String, Oid)>,
-}
+pub use brokk_bifrost_store_api::rust_inventory::StoredMacroExpansionBlob;
 
 /// `source_position` 0 and 1 are the item positions: a direct item
 /// (`name! { .. }`) and an expression statement at item level (`name!(..);`).
@@ -10947,7 +12531,7 @@ pub(crate) static RUST_TRAIT_IMPL_ROWS_SQL: std::sync::LazyLock<String> = std::s
         format!(
             "SELECT DISTINCT impl_blobs.blob_oid, impl_member.rel_path, \
                     /* Rust-only derived-from blob until #11183 M3 converts Rust child rows */ \
-                    trait_endpoint.impl_declaration_id, \
+                    (SELECT dense_id FROM temp.surface_dense WHERE blob_id=impl_attachment.blob_id AND id_space=2 AND surface_ordinal=trait_endpoint.impl_declaration_surface_ordinal), \
                     subject_blobs.blob_oid, \
                     subject_bridge.declaration_id, subject_member.rel_path \
              FROM main.blobs AS asked_keys \
@@ -10962,8 +12546,8 @@ pub(crate) static RUST_TRAIT_IMPL_ROWS_SQL: std::sync::LazyLock<String> = std::s
                             AND attachment.member_ordinal=asked_member.member_ordinal \
                             AND attachment.blob_id=asked_keys.id) \
              {target_live} {target_file} \
-             CROSS JOIN main.rust_resolution_unit_summary_exports AS asked_export \
-               INDEXED BY rust_resolution_unit_summary_exports_declaration \
+             CROSS JOIN main.rust_resolution_unit_summary_exports_surface AS asked_export \
+               INDEXED BY rust_resolution_unit_summary_exports_surface_declaration \
                ON asked_export.summary_id=asked_member.summary_id \
               AND asked_export.declaration_member_ordinal=asked_member.member_ordinal \
               AND asked_export.namespace='type' AND asked_export.origin='declaration' \
@@ -10975,19 +12559,19 @@ pub(crate) static RUST_TRAIT_IMPL_ROWS_SQL: std::sync::LazyLock<String> = std::s
                ON asked_site.blob_id=asked_attachment.blob_id \
               AND asked_site.site=asked_site_dense.dense_id \
               AND asked_site.site=asked.source_site \
-             CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints AS trait_endpoint \
-               INDEXED BY rust_resolution_unit_summary_trait_endpoints_target \
+             CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints_surface AS trait_endpoint \
+               INDEXED BY rust_resolution_unit_summary_trait_endpoints_surface_target \
                ON trait_endpoint.target_unit_key=asked_versions.unit_key \
               AND trait_endpoint.target_module_path=asked_export.module_path \
               AND trait_endpoint.target_identity_id=asked_export.identity_id \
               AND trait_endpoint.endpoint_role='trait' \
               AND trait_endpoint.endpoint_state='resolved' \
-             CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints AS subject_endpoint \
+             CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints_surface AS subject_endpoint \
                ON subject_endpoint.summary_id=trait_endpoint.summary_id \
               AND subject_endpoint.member_ordinal=trait_endpoint.member_ordinal \
               AND subject_endpoint.owner_module_path=trait_endpoint.owner_module_path \
               /* Rust-only derived-from blob until #11183 M3 converts Rust child rows */ \
-              AND subject_endpoint.source_relation_key=trait_endpoint.source_relation_key \
+              AND subject_endpoint.relation_surface_ordinal=trait_endpoint.relation_surface_ordinal \
               AND subject_endpoint.endpoint_role='subject' \
               AND subject_endpoint.endpoint_state='resolved' \
              {impl_live} \
@@ -10996,8 +12580,8 @@ pub(crate) static RUST_TRAIT_IMPL_ROWS_SQL: std::sync::LazyLock<String> = std::s
               AND impl_member.member_ordinal=trait_endpoint.member_ordinal \
              {impl_file} \
              {subject_live} \
-             CROSS JOIN main.rust_resolution_unit_summary_exports AS subject_export \
-               INDEXED BY rust_resolution_unit_summary_exports_identity \
+             CROSS JOIN main.rust_resolution_unit_summary_exports_surface AS subject_export \
+               INDEXED BY rust_resolution_unit_summary_exports_surface_identity \
                ON subject_export.summary_id=subject_versions.summary_id \
               AND subject_export.identity_id=subject_endpoint.target_identity_id \
               AND subject_export.module_path=subject_endpoint.target_module_path \
@@ -11020,8 +12604,8 @@ pub(crate) static RUST_TRAIT_IMPL_ROWS_SQL: std::sync::LazyLock<String> = std::s
 );
 
 /// The placed traits one placed impl item states.
-pub(crate) static RUST_TRAITS_OF_IMPL_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
+pub(crate) static RUST_TRAITS_OF_IMPL_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(
+    || {
         let owner_live = live_rust_summary_by_id("owner", "owner_member.summary_id");
         let owner_file = live_rust_member_file_joins("owner", "owner_member", "owner_versions");
         let target_live =
@@ -11040,25 +12624,25 @@ pub(crate) static RUST_TRAITS_OF_IMPL_SQL: std::sync::LazyLock<String> =
                             AND attachment.member_ordinal=owner_member.member_ordinal \
                             AND attachment.blob_id=impl_keys.id) \
              {owner_live} {owner_file} \
-             CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints AS trait_endpoint \
-               INDEXED BY rust_resolution_unit_summary_trait_endpoints_impl \
+             CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints_surface AS trait_endpoint \
+               INDEXED BY rust_resolution_unit_summary_trait_endpoints_surface_impl \
                ON trait_endpoint.summary_id=owner_versions.summary_id \
               AND trait_endpoint.member_ordinal=owner_member.member_ordinal \
               /* Rust-only derived-from blob until #11183 M3 converts Rust child rows */ \
-              AND trait_endpoint.impl_declaration_id=?2 \
+              AND trait_endpoint.impl_declaration_surface_ordinal=(SELECT surface_ordinal FROM temp.surface_dense WHERE blob_id=owner_attachment.blob_id AND id_space=2 AND dense_id=?2) \
               AND trait_endpoint.endpoint_role='trait' \
               AND trait_endpoint.endpoint_state='resolved' \
-             CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints AS subject_endpoint \
+             CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints_surface AS subject_endpoint \
                ON subject_endpoint.summary_id=trait_endpoint.summary_id \
               AND subject_endpoint.member_ordinal=trait_endpoint.member_ordinal \
               AND subject_endpoint.owner_module_path=trait_endpoint.owner_module_path \
               /* Rust-only derived-from blob until #11183 M3 converts Rust child rows */ \
-              AND subject_endpoint.source_relation_key=trait_endpoint.source_relation_key \
+              AND subject_endpoint.relation_surface_ordinal=trait_endpoint.relation_surface_ordinal \
               AND subject_endpoint.endpoint_role='subject' \
               AND subject_endpoint.endpoint_state='resolved' \
              {target_live} \
-             CROSS JOIN main.rust_resolution_unit_summary_exports AS trait_export \
-               INDEXED BY rust_resolution_unit_summary_exports_identity \
+             CROSS JOIN main.rust_resolution_unit_summary_exports_surface AS trait_export \
+               INDEXED BY rust_resolution_unit_summary_exports_surface_identity \
                ON trait_export.summary_id=trait_versions.summary_id \
               AND trait_export.identity_id=trait_endpoint.target_identity_id \
               AND trait_export.module_path=trait_endpoint.target_module_path \
@@ -11079,7 +12663,8 @@ pub(crate) static RUST_TRAITS_OF_IMPL_SQL: std::sync::LazyLock<String> =
               AND trait_bridge.source_site=trait_site.site \
              WHERE impl_keys.blob_oid=?1 AND impl_keys.lang='rust' AND impl_keys.parse_variant=?5"
         )
-    });
+    },
+);
 
 /// The trait-side head names the impl rows of one placed trait were spelled
 /// with. The impl's own route rows keep the spelling; they are reached by the
@@ -11105,8 +12690,8 @@ pub(crate) static RUST_TRAIT_IMPL_SPELLINGS_SQL: std::sync::LazyLock<String> =
                             AND attachment.member_ordinal=asked_member.member_ordinal \
                             AND attachment.blob_id=asked_keys.id) \
              {target_live} {target_file} \
-             CROSS JOIN main.rust_resolution_unit_summary_exports AS asked_export \
-               INDEXED BY rust_resolution_unit_summary_exports_declaration \
+             CROSS JOIN main.rust_resolution_unit_summary_exports_surface AS asked_export \
+               INDEXED BY rust_resolution_unit_summary_exports_surface_declaration \
                ON asked_export.summary_id=asked_member.summary_id \
               AND asked_export.declaration_member_ordinal=asked_member.member_ordinal \
               AND asked_export.namespace='type' AND asked_export.origin='declaration' \
@@ -11118,18 +12703,18 @@ pub(crate) static RUST_TRAIT_IMPL_SPELLINGS_SQL: std::sync::LazyLock<String> =
                ON asked_site.blob_id=asked_attachment.blob_id \
               AND asked_site.site=asked_site_dense.dense_id \
               AND asked_site.site=asked.source_site \
-             CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints AS trait_endpoint \
-               INDEXED BY rust_resolution_unit_summary_trait_endpoints_target \
+             CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints_surface AS trait_endpoint \
+               INDEXED BY rust_resolution_unit_summary_trait_endpoints_surface_target \
                ON trait_endpoint.target_unit_key=asked_versions.unit_key \
               AND trait_endpoint.target_module_path=asked_export.module_path \
               AND trait_endpoint.target_identity_id=asked_export.identity_id \
               AND trait_endpoint.endpoint_role='trait' \
               AND trait_endpoint.endpoint_state='resolved' \
-             CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints AS subject_endpoint \
+             CROSS JOIN main.rust_resolution_unit_summary_trait_endpoints_surface AS subject_endpoint \
                ON subject_endpoint.summary_id=trait_endpoint.summary_id \
               AND subject_endpoint.member_ordinal=trait_endpoint.member_ordinal \
               AND subject_endpoint.owner_module_path=trait_endpoint.owner_module_path \
-              AND subject_endpoint.source_relation_key=trait_endpoint.source_relation_key \
+              AND subject_endpoint.relation_surface_ordinal=trait_endpoint.relation_surface_ordinal \
               AND subject_endpoint.endpoint_role='subject' \
               AND subject_endpoint.endpoint_state='resolved' \
              {impl_live} \
@@ -11139,8 +12724,8 @@ pub(crate) static RUST_TRAIT_IMPL_SPELLINGS_SQL: std::sync::LazyLock<String> =
              {impl_file} \
              /* Rust-only derived-from blob until #11183 M3 converts Rust child rows */ \
              CROSS JOIN main.resolution_trait_implementations AS retained_relation \
-               ON retained_relation.blob_id=impl_member.blob_id \
-              AND retained_relation.relation_key=trait_endpoint.source_relation_key \
+               ON retained_relation.blob_id=impl_attachment.blob_id \
+              AND retained_relation.relation_key=(SELECT dense_id FROM temp.surface_dense WHERE blob_id=impl_attachment.blob_id AND id_space=1 AND surface_ordinal=trait_endpoint.relation_surface_ordinal) \
               AND retained_relation.side='trait' \
               AND retained_relation.terminal_spelling IS NOT NULL \
              WHERE asked_keys.blob_oid=?1 AND asked_keys.lang='rust' AND asked_keys.parse_variant=?5"
@@ -11638,6 +13223,81 @@ fn rendered_name_components(name: &str, normalized: bool) -> Vec<RenderedNameCom
     components
 }
 
+/// Whether the component-lookup statement for (`anchored`, `tail_match`) is the
+/// one that answers `component`. Each component belongs to exactly one of the
+/// six component statements or to the anchor-only statement.
+fn component_selected_by(
+    component: &RenderedNameComponent,
+    anchored: bool,
+    tail_match: RenderedTailMatch,
+) -> bool {
+    component.anchored == anchored
+        && component.normalized == (tail_match != RenderedTailMatch::Exact)
+        && !component.tail.is_empty()
+        && (tail_match != RenderedTailMatch::NormalizedExact || component.normalized_exact_fallback)
+}
+
+fn component_selected_by_anchor_only(component: &RenderedNameComponent) -> bool {
+    component.anchored && !component.normalized && component.tail.is_empty()
+}
+
+/// The component statements that have a payload, as (anchored, tail match,
+/// JSON), and the anchor-only statement's payload.
+type BatchRequestPayloads = (Vec<(bool, RenderedTailMatch, String)>, Option<String>);
+
+/// Every batch statement's request rows, built once per batch.
+fn batch_request_payloads(
+    components: &[(usize, RenderedNameComponent)],
+) -> Result<BatchRequestPayloads> {
+    let mut component_payloads = Vec::new();
+    for anchored in [false, true] {
+        for tail_match in [
+            RenderedTailMatch::Exact,
+            RenderedTailMatch::NormalizedStored,
+            RenderedTailMatch::NormalizedExact,
+        ] {
+            if let Some(request_json) = batch_request_json(components, |component| {
+                component_selected_by(component, anchored, tail_match)
+            })? {
+                component_payloads.push((anchored, tail_match, request_json));
+            }
+        }
+    }
+    let anchor_only = batch_request_json(components, component_selected_by_anchor_only)?;
+    Ok((component_payloads, anchor_only))
+}
+
+/// The request rows one batch statement reads, or `None` when no component
+/// belongs to it and the statement need not run. Handing each statement only
+/// its own components keeps its request relation proportional to the work it
+/// does; the full list made every statement materialize and scan all of them.
+fn batch_request_json(
+    components: &[(usize, RenderedNameComponent)],
+    selected: impl Fn(&RenderedNameComponent) -> bool,
+) -> Result<Option<String>> {
+    let rows = components
+        .iter()
+        .filter(|(_, component)| selected(component))
+        .map(|(request_index, component)| {
+            (
+                *request_index,
+                component.prefix.as_str(),
+                component.tail.as_str(),
+                i64::from(component.normalized),
+                i64::from(component.anchored),
+            )
+        })
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(&rows).map(Some).map_err(|error| {
+        StoreError::new(format!(
+            "serializing definition request components: {error}"
+        ))
+    })
+}
+
 fn rendered_definition_components(
     request_index: usize,
     request: &RenderedDefinitionRequest,
@@ -11867,6 +13527,7 @@ fn point_anchored_definition_from_clause(unit_source: &str) -> String {
           AND keys.generation = ?2
          CROSS JOIN {unit_source}
            ON units.blob_id = keys.id
+          AND units.lang = keys.lang
           AND units.fq_anchor_kind = anchors.anchor_kind
           AND units.fq_anchor_pop = anchors.anchor_pop
          JOIN blob_meta AS meta
@@ -12012,6 +13673,7 @@ fn batch_anchored_definition_from_clause(unit_source: &str) -> String {
           AND keys.generation = ?3
          CROSS JOIN {unit_source}
            ON units.blob_id = keys.id
+          AND units.lang = keys.lang
           AND units.fq_anchor_kind = anchors.anchor_kind
           AND units.fq_anchor_pop = anchors.anchor_pop
          JOIN blob_meta AS meta
@@ -12053,6 +13715,16 @@ fn collect_rendered_definition_candidate_rows<P: rusqlite::Params>(
         }
     }
     Ok(true)
+}
+
+fn declaration_candidates_by_identifiers_sql() -> String {
+    candidate_rows_sql_with_membership(
+        "units",
+        CODE_UNIT_CANDIDATE_FROM_CLAUSE,
+        "units.lang = ?1 AND units.identifier IN (SELECT value FROM json_each(?2))",
+        "(units.in_declarations = 1 OR units.in_definition_lookup = 1)",
+        "keys.blob_oid, units.unit_key",
+    )
 }
 
 fn candidate_rows_for_languages<'a>(
@@ -12296,63 +13968,7 @@ pub struct StoredUnit {
     pub in_test_region: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct PreparedUnitRow {
-    #[doc(hidden)]
-    pub key: i64,
-    #[doc(hidden)]
-    pub kind: i64,
-    #[doc(hidden)]
-    pub short_name: String,
-    #[doc(hidden)]
-    pub identifier: String,
-    #[doc(hidden)]
-    pub content_qualifier: String,
-    #[doc(hidden)]
-    pub exact_fqn: Option<String>,
-    #[doc(hidden)]
-    pub normalized_fqn: Option<String>,
-    #[doc(hidden)]
-    pub simple_type_name: Option<String>,
-    #[doc(hidden)]
-    pub signature: Option<String>,
-    #[doc(hidden)]
-    pub synthetic: i64,
-    #[doc(hidden)]
-    pub is_type_alias: i64,
-    #[doc(hidden)]
-    pub top_level_ordinal: Option<i64>,
-    #[doc(hidden)]
-    pub in_declarations: i64,
-    #[doc(hidden)]
-    pub in_definition_lookup: i64,
-    #[doc(hidden)]
-    pub in_test_region: i64,
-    #[doc(hidden)]
-    pub fq_segment_count: i64,
-    #[doc(hidden)]
-    pub fq_segment_bytes: i64,
-    #[doc(hidden)]
-    pub fq_anchor_kind: Option<&'static str>,
-    #[doc(hidden)]
-    pub fq_anchor_pop: Option<i64>,
-    #[doc(hidden)]
-    pub fq_package_tail_segments: Option<i64>,
-    #[doc(hidden)]
-    pub exact_fqn_tail: Option<String>,
-    #[doc(hidden)]
-    pub normalized_fqn_tail: Option<String>,
-    #[doc(hidden)]
-    pub exact_parent_fqn_tail: Option<String>,
-    #[doc(hidden)]
-    pub normalized_parent_fqn_tail: Option<String>,
-    #[doc(hidden)]
-    pub package_fqn_tail: Option<String>,
-    /// `(ordinal, kind, text)` rows for `code_unit_fq_segments`.
-    #[doc(hidden)]
-    pub relational_fq_segments: Vec<(i64, &'static str, String)>,
-}
+pub use brokk_bifrost_store_api::prepared::PreparedUnitRow;
 
 /// The `rust_*` fact tables' rows for one blob, converted from
 /// [`RustUsageFacts`] and validated for SQLite
@@ -12801,138 +14417,160 @@ fn insert_rust_fact_rows(
     blob_id: i64,
     lang: &str,
     rows: &RustFactRows,
+    cancellation: &CancellationToken,
 ) -> Result<()> {
-    if !rows.exports.is_empty() {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO rust_exports(
+    if !row_batch::insert_typed_rows_iter(
+        tx,
+        "INSERT INTO rust_exports(
                blob_id, lang, ordinal, exported_name, source_path, imported_name, is_glob, source_import_id
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
-        for row in &rows.exports {
-            stmt.execute(params![
+             ) VALUES",
+        "(?, ?, ?, ?, ?, ?, ?, ?)",
+        rows.exports.iter().map(|row| {
+            (
                 blob_id,
                 lang,
-                row.ordinal,
-                row.exported_name,
-                row.source_path,
-                row.imported_name,
-                row.is_glob,
-                row.source_import_id,
-            ])?;
-        }
+                &row.ordinal,
+                &row.exported_name,
+                &row.source_path,
+                &row.imported_name,
+                &row.is_glob,
+                &row.source_import_id,
+            )
+        }),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled("prepared blob persistence was cancelled"));
     }
-    if !rows.import_targets.is_empty() {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO rust_import_targets(
+    if !row_batch::insert_typed_rows_iter(
+        tx,
+        "INSERT INTO rust_import_targets(
                blob_id, lang, ordinal, module_path, bound_name, imported_name, is_glob,
                leading_absolute, is_extern_crate, is_macro_use, visibility, cfg_condition, owner_module,
                owner_start, owner_end, local_start, local_end,
                declaration_occurrence_id, target_occurrence_id, alias_occurrence_id, source_import_id,
                source_context_occurrence_id, declaration_start_byte, declaration_end_byte,
                target_start_byte, target_end_byte, alias_start_byte, alias_end_byte
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
-        )?;
-        for row in &rows.import_targets {
-            stmt.execute(params![
+             ) VALUES",
+        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows.import_targets.iter().map(|row| {
+            (
+                blob_id,
+                lang,
+                &row.ordinal,
+                &row.module_path,
+                &row.bound_name,
+                &row.imported_name,
+                &row.is_glob,
+                &row.leading_absolute,
+                &row.is_extern_crate,
+                &row.is_macro_use,
+                &row.visibility,
+                &row.cfg_condition,
+                &row.owner_module,
+                &row.owner_start,
+                &row.owner_end,
+                &row.local_start,
+                &row.local_end,
+                &row.declaration_occurrence_id,
+                &row.target_occurrence_id,
+                &row.alias_occurrence_id,
+                &row.source_import_id,
+                &row.source_context_occurrence_id,
+                &row.declaration_start_byte,
+                &row.declaration_end_byte,
+                &row.target_start_byte,
+                &row.target_end_byte,
+                &row.alias_start_byte,
+                &row.alias_end_byte,
+            )
+        }),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled("prepared blob persistence was cancelled"));
+    }
+    if !row_batch::insert_typed_rows_iter(
+        tx,
+        "INSERT OR IGNORE INTO rust_identifier_occurrences(blob_id, lang, identifier, context_mask) VALUES",
+        "(?, ?, ?, ?)",
+        rows.identifier_occurrences
+            .iter()
+            .map(|(identifier, mask)| (blob_id, lang, identifier, mask)),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled(
+            "prepared blob persistence was cancelled",
+        ));
+    }
+    if !row_batch::insert_typed_rows_iter(
+        tx,
+        "INSERT OR IGNORE INTO source_rust_item_macros(blob_id, lang, ordinal, macro_name, passthrough, arguments_only, decoration_cfg, declaration_id, declares_no_item, writes_only_impls) VALUES",
+        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows.module_routes.item_macros.iter().map(|row| {
+            (
                 blob_id,
                 lang,
                 row.ordinal,
-                row.module_path,
-                row.bound_name,
-                row.imported_name,
-                row.is_glob,
-                row.leading_absolute,
-                row.is_extern_crate,
-                row.is_macro_use,
-                row.visibility,
-                row.cfg_condition,
-                row.owner_module,
-                row.owner_start,
-                row.owner_end,
-                row.local_start,
-                row.local_end,
-                row.declaration_occurrence_id,
-                row.target_occurrence_id,
-                row.alias_occurrence_id,
-                row.source_import_id,
-                row.source_context_occurrence_id,
-                row.declaration_start_byte,
-                row.declaration_end_byte,
-                row.target_start_byte,
-                row.target_end_byte,
-                row.alias_start_byte,
-                row.alias_end_byte,
-            ])?;
-        }
-    }
-    if !rows.identifier_occurrences.is_empty() {
-        let mut stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO rust_identifier_occurrences(
-               blob_id, lang, identifier, context_mask
-             ) VALUES(?1, ?2, ?3, ?4)",
-        )?;
-        for (identifier, context_mask) in &rows.identifier_occurrences {
-            stmt.execute(params![blob_id, lang, identifier, context_mask])?;
-        }
-    }
-    let routes = &rows.module_routes;
-    if !routes.item_macros.is_empty() {
-        let mut stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO source_rust_item_macros(
-               blob_id, lang, ordinal, macro_name, passthrough, arguments_only, decoration_cfg,
-               declaration_id, declares_no_item, writes_only_impls
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        )?;
-        for row in &routes.item_macros {
-            stmt.execute(params![
-                blob_id,
-                lang,
-                row.ordinal,
-                row.macro_name,
+                &row.macro_name,
                 row.passthrough,
                 row.arguments_only,
-                row.decoration_cfg,
+                &row.decoration_cfg,
                 row.declaration_id,
                 row.declares_no_item,
                 row.writes_only_impls,
-            ])?;
-        }
+            )
+        }),
+        cancellation,
+    )? {
+        return Err(StoreError::cancelled(
+            "prepared blob persistence was cancelled",
+        ));
     }
     if !rows.include_edges.is_empty() {
-        let mut edge_stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO rust_include_edges(
-               blob_id, lang, ordinal, relative_path, file_name, include_start, invocation_occurrence_id
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )?;
-        let mut binding_stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO rust_include_host_bindings(
-               blob_id, lang, edge_ordinal, ordinal, local_name, module_specifier,
-               imported_name, scope_start, kind
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )?;
-        for edge in &rows.include_edges {
-            edge_stmt.execute(params![
-                blob_id,
-                lang,
-                edge.ordinal,
-                edge.relative_path,
-                edge.file_name,
-                edge.include_start,
-                edge.invocation_occurrence_id,
-            ])?;
-            for binding in &edge.host_bindings {
-                binding_stmt.execute(params![
+        if !row_batch::insert_typed_rows_iter(
+            tx,
+            "INSERT OR IGNORE INTO rust_include_edges(blob_id, lang, ordinal, relative_path, file_name, include_start, invocation_occurrence_id) VALUES",
+            "(?, ?, ?, ?, ?, ?, ?)",
+            rows.include_edges.iter().map(|row| {
+                (
                     blob_id,
                     lang,
-                    edge.ordinal,
-                    binding.ordinal,
-                    binding.local_name,
-                    binding.module_specifier,
-                    binding.imported_name,
-                    binding.scope_start,
-                    binding.kind,
-                ])?;
-            }
+                    &row.ordinal,
+                    &row.relative_path,
+                    &row.file_name,
+                    &row.include_start,
+                    &row.invocation_occurrence_id,
+                )
+            }),
+            cancellation,
+        )? {
+            return Err(StoreError::cancelled(
+                "prepared blob persistence was cancelled",
+            ));
+        }
+        if !row_batch::insert_typed_rows_iter(
+            tx,
+            "INSERT OR IGNORE INTO rust_include_host_bindings(blob_id, lang, edge_ordinal, ordinal, local_name, module_specifier, imported_name, scope_start, kind) VALUES",
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows.include_edges.iter().flat_map(|edge| {
+                edge.host_bindings.iter().map(move |binding| {
+                    (
+                        blob_id,
+                        lang,
+                        edge.ordinal,
+                        binding.ordinal,
+                        &binding.local_name,
+                        &binding.module_specifier,
+                        &binding.imported_name,
+                        binding.scope_start,
+                        &binding.kind,
+                    )
+                })
+            }),
+            cancellation,
+        )? {
+            return Err(StoreError::cancelled(
+                "prepared blob persistence was cancelled",
+            ));
         }
     }
     Ok(())
@@ -12959,6 +14597,29 @@ pub fn read_rust_usage_facts_bulk(
         read_rust_usage_facts_bulk_with_session(conn, key, oids, None)?,
         "unbounded Rust usage-fact hydration stopped unexpectedly",
     )
+}
+
+/// Blob-local aliases in the same order as the full import-target hydration.
+#[doc(hidden)]
+pub const RUST_TRAIT_IMPORT_ALIASES_SQL: &str = "SELECT bound_name FROM source_rust_import_targets WHERE blob_id=?1 AND imported_name=?2 AND bound_name IS NOT NULL AND bound_name<>?2 ORDER BY ordinal";
+
+/// Decode only the names the alias worklist needs.
+#[doc(hidden)]
+pub fn read_rust_trait_import_aliases(
+    statement: &mut rusqlite::Statement<'_>,
+    blob_id: i64,
+    spelling: &str,
+) -> Result<Vec<String>> {
+    let mut rows = statement.query(params![blob_id, spelling])?;
+    let mut aliases = Vec::new();
+    while let Some(row) = rows.next()? {
+        aliases.push(
+            row.get(0).map_err(|error| {
+                StoreError::corrupt(format!("invalid Rust import alias: {error}"))
+            })?,
+        );
+    }
+    Ok(aliases)
 }
 
 #[doc(hidden)]
@@ -13002,6 +14663,7 @@ pub fn read_rust_usage_facts_bulk_with_session(
     oids: &[String],
     session: Option<&ResolutionSession>,
 ) -> Result<Option<HashMap<String, RustUsageFacts>>> {
+    let snapshot = begin_source_read_snapshot(conn)?;
     let mut out: HashMap<String, RustUsageFacts> = HashMap::default();
     let mut unique_oids = oids.to_vec();
     unique_oids.sort_unstable();
@@ -13215,30 +14877,63 @@ pub fn read_rust_usage_facts_bulk_with_session(
         drop(rows);
         drop(stmt);
 
-        if !read_rust_module_walk_chunk(conn, &placeholders, &params, session, &mut out)? {
+        if !read_rust_module_walk_chunk(
+            conn,
+            &placeholders,
+            &params,
+            session,
+            &mut out,
+            &mut |_| Ok(()),
+        )? {
             return Ok(None);
         }
+    }
+    if let Some(snapshot) = snapshot {
+        snapshot.commit()?;
     }
     Ok(Some(out))
 }
 
 /// The selected module walk consumes only route and include facts. General
 /// Rust usage readers continue to hydrate the complete publication above.
-pub(crate) fn read_rust_module_walk_facts(
+pub(crate) fn read_rust_module_walk_facts_with_progress(
     conn: &Connection,
     key: &BlobKey,
-) -> Result<RustUsageFacts> {
-    let oid = key.oid.to_string();
-    let requested = [oid.clone()];
-    let placeholders = chunk_placeholders(&requested);
-    let params = chunk_params(key, &requested);
-    ensure_rust_module_fact_publications(conn, &placeholders, &params)?;
-    let mut out = HashMap::default();
-    assert!(
-        read_rust_module_walk_chunk(conn, &placeholders, &params, None, &mut out)?,
-        "unbounded module walk does not stop"
-    );
-    Ok(out.remove(&oid).unwrap_or_default())
+    charge: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<Option<RustUsageFacts>> {
+    with_source_read_snapshot(conn, || {
+        let oid = key.oid.to_string();
+        let requested = [oid.clone()];
+        let placeholders = chunk_placeholders(&requested);
+        let params = chunk_params(key, &requested);
+        charge(1)?;
+        ensure_rust_module_fact_publications(conn, &placeholders, &params)?;
+        let mut out = HashMap::default();
+        assert!(
+            read_rust_module_walk_chunk(conn, &placeholders, &params, None, &mut out, charge)?,
+            "unbounded module walk does not stop"
+        );
+        Ok(Some(out.remove(&oid).unwrap_or_default()))
+    })
+}
+
+/// Keep source format admission and every dependent read on one SQLite snapshot.
+/// Existing callers may already hold a broader selected-read transaction.
+fn with_source_read_snapshot<T>(conn: &Connection, read: impl FnOnce() -> Result<T>) -> Result<T> {
+    let transaction = begin_source_read_snapshot(conn)?;
+    let value = read()?;
+    if let Some(transaction) = transaction {
+        transaction.commit()?;
+    }
+    Ok(value)
+}
+
+fn begin_source_read_snapshot(conn: &Connection) -> Result<Option<rusqlite::Transaction<'_>>> {
+    if conn.is_autocommit() {
+        Ok(Some(conn.unchecked_transaction()?))
+    } else {
+        Ok(None)
+    }
 }
 
 fn ensure_rust_module_fact_publications(
@@ -13248,28 +14943,117 @@ fn ensure_rust_module_fact_publications(
 ) -> Result<()> {
     // Registered, unparsed blobs have no metadata and remain absent. A
     // retained publication, however, must never hydrate legacy module rows.
+    let format_admitted = rust_fact_format_admission_sql("ready.blob_id", "?", "?");
     let sql = format!(
-        "SELECT keys.blob_oid FROM blobs AS keys
+        "SELECT keys.blob_oid,
+                EXISTS(SELECT 1 FROM rust_published_fact_blobs AS published
+                       WHERE published.blob_id = keys.id
+                         AND published.generation = COALESCE((SELECT generation FROM analysis_epochs WHERE lang=published.lang), 0)),
+                manifest.facts_version, manifest.structural_format_identity,
+                EXISTS(SELECT 1 FROM rust_published_fact_blobs AS retired
+                       WHERE retired.blob_id = keys.id
+                         AND retired.generation <> COALESCE((SELECT generation FROM analysis_epochs WHERE lang=retired.lang), 0))
+         FROM blobs AS keys
          JOIN blob_meta AS meta ON meta.blob_id = keys.id
+         LEFT JOIN source_fact_manifests AS manifest ON manifest.blob_id = keys.id
          WHERE keys.lang = ? AND keys.parse_variant = ? AND keys.blob_oid IN ({placeholders})
            AND NOT EXISTS (
                SELECT 1 FROM rust_published_fact_blobs AS ready
                WHERE ready.blob_id = keys.id
+                 AND ready.generation = COALESCE((SELECT generation FROM analysis_epochs WHERE lang=ready.lang), 0)
+                 AND {format_admitted}
            )"
     );
+    let identity =
+        brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(Language::Rust);
+    let mut bound = params.to_vec();
+    bound.push(identity.facts_version.into());
+    bound.push(
+        identity
+            .witness
+            .map_or(rusqlite::types::Value::Null, |w| w.to_vec().into()),
+    );
     let mut stmt = conn.prepare_cached(&sql)?;
-    let unavailable = stmt
-        .query_map(params_from_iter(params.iter()), |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !unavailable.is_empty() {
+    let mut rows = stmt.query(params_from_iter(bound.iter()))?;
+    decode_rust_publication_admission(&mut rows, identity)
+}
+
+/// The single-blob form of the bulk publication admission.
+#[doc(hidden)]
+pub const RUST_ALIAS_ADMISSION_SQL: &str = "SELECT keys.blob_oid,
+ EXISTS(SELECT 1 FROM rust_published_fact_blobs published WHERE published.blob_id=keys.id AND published.generation=COALESCE((SELECT generation FROM analysis_epochs WHERE lang=published.lang),0)),
+ manifest.facts_version, manifest.structural_format_identity,
+ EXISTS(SELECT 1 FROM rust_published_fact_blobs retired WHERE retired.blob_id=keys.id AND retired.generation<>COALESCE((SELECT generation FROM analysis_epochs WHERE lang=retired.lang),0))
+ FROM blobs keys JOIN blob_meta meta ON meta.blob_id=keys.id
+ LEFT JOIN source_fact_manifests manifest ON manifest.blob_id=keys.id
+ WHERE keys.id=?1 AND NOT EXISTS (SELECT 1 FROM rust_published_fact_blobs ready
+ WHERE ready.blob_id=keys.id AND ready.generation=COALESCE((SELECT generation FROM analysis_epochs WHERE lang=ready.lang),0)
+ AND EXISTS (SELECT 1 FROM source_fact_manifests format WHERE format.blob_id=ready.blob_id AND format.facts_version=?2 AND format.structural_format_identity IS ?3))";
+
+#[doc(hidden)]
+pub fn read_rust_alias_admission(
+    statement: &mut rusqlite::Statement<'_>,
+    blob_id: i64,
+) -> Result<()> {
+    let identity =
+        brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(Language::Rust);
+    let mut rows = statement.query(params![
+        blob_id,
+        identity.facts_version,
+        identity.witness.as_ref().map(|w| w.as_slice())
+    ])?;
+    decode_rust_publication_admission(&mut rows, identity)
+}
+
+fn decode_rust_publication_admission(
+    rows: &mut rusqlite::Rows<'_>,
+    identity: brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
+) -> Result<()> {
+    let mut foreign = None;
+    while let Some(row) = rows.next()? {
+        let oid: String = row.get(0)?;
+        let complete: bool = row.get(1)?;
+        let version: Option<i64> = row.get(2)?;
+        let witness: Option<Vec<u8>> = row.get(3)?;
+        let retired: bool = row.get(4)?;
+        if retired && let Some(version) = version {
+            // A sealed publication of a retired generation remains until it
+            // is republished or collected. It is unavailable, not damaged,
+            // unless its own format tuple is malformed.
+            match source_facts::require_expected_source_format(
+                version,
+                witness.as_deref(),
+                identity,
+            ) {
+                Err(error) if error.is_corrupt() => return Err(error),
+                _ => {}
+            }
+            foreign = Some(StoreError::missing_required_source_facts(format!(
+                "Rust source publication for {oid:?} belongs to a retired generation"
+            )));
+            continue;
+        }
+        if complete && let Some(version) = version {
+            match source_facts::require_expected_source_format(
+                version,
+                witness.as_deref(),
+                identity,
+            ) {
+                Ok(()) => {}
+                Err(error) if error.is_missing_required_source_facts() => {
+                    foreign = Some(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         return Err(StoreError::corrupt(format!(
-            "canonical Rust module publication is unavailable for {unavailable:?}"
+            "canonical Rust module publication is unavailable for {oid:?}"
         )));
     }
-    drop(stmt);
-
+    if let Some(error) = foreign {
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -13279,20 +15063,24 @@ fn read_rust_module_walk_chunk(
     params: &[rusqlite::types::Value],
     session: Option<&ResolutionSession>,
     out: &mut HashMap<String, RustUsageFacts>,
+    charge: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<bool> {
     let sql = format!(
         "SELECT keys.blob_oid, source_scope.declaration_id,
                 facts.parent_ordinal, facts.module_name,
                 facts.path_attribute, facts.visibility, facts.imports_macros,
-                facts.resolution_scope, facts.body_start, facts.body_end
+                facts.resolution_scope, facts.body_start, facts.body_end,
+                CASE WHEN facts.ordinal = 0 THEN {root_macro_use} END
          FROM blobs AS keys
          JOIN rust_module_scopes AS facts ON facts.blob_id = keys.id
          JOIN source_rust_module_scopes AS source_scope
            ON source_scope.blob_id = facts.blob_id
           AND source_scope.ordinal = facts.ordinal
          WHERE keys.lang = ? AND keys.parse_variant = ? AND keys.blob_oid IN ({placeholders})
-         ORDER BY keys.blob_oid, facts.ordinal"
+         ORDER BY keys.blob_oid, facts.ordinal",
+        root_macro_use = resolution_selection::root_macro_use_form_sql("keys.id")
     );
+    charge(1)?;
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
@@ -13301,11 +15089,12 @@ fn read_rust_module_walk_chunk(
         }
         let oid = row.get::<_, String>(0)?;
         let scope = decode_rust_module_scope_row(row, 1)?;
-        out.entry(oid)
-            .or_default()
-            .module_routes
-            .scopes
-            .push(scope?);
+        let root_macro_use = row.get::<_, Option<i64>>(10)?;
+        let routes = &mut out.entry(oid).or_default().module_routes;
+        if let Some(code) = root_macro_use {
+            routes.root_macro_use = decode_rust_macro_use_form(code)?;
+        }
+        routes.scopes.push(scope?);
     }
     drop(rows);
     drop(stmt);
@@ -13324,6 +15113,7 @@ fn read_rust_module_walk_chunk(
          WHERE keys.lang = ? AND keys.parse_variant = ? AND keys.blob_oid IN ({placeholders})
          ORDER BY keys.blob_oid, facts.ordinal"
     );
+    charge(1)?;
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
@@ -13349,6 +15139,7 @@ fn read_rust_module_walk_chunk(
          WHERE keys.lang = ? AND keys.parse_variant = ? AND keys.blob_oid IN ({placeholders})
          ORDER BY keys.blob_oid, facts.route_ordinal, facts.gate_ordinal"
     );
+    charge(1)?;
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
@@ -13378,6 +15169,7 @@ fn read_rust_module_walk_chunk(
          WHERE keys.lang = ? AND keys.parse_variant = ? AND keys.blob_oid IN ({placeholders})
          ORDER BY keys.blob_oid, facts.ordinal"
     );
+    charge(1)?;
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
@@ -13403,6 +15195,7 @@ fn read_rust_module_walk_chunk(
          WHERE keys.lang = ? AND keys.parse_variant = ? AND keys.blob_oid IN ({placeholders})
          ORDER BY keys.blob_oid, facts.ordinal"
     );
+    charge(1)?;
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
@@ -13435,6 +15228,7 @@ fn read_rust_module_walk_chunk(
          WHERE keys.lang = ? AND keys.parse_variant = ? AND keys.blob_oid IN ({placeholders})
          ORDER BY keys.blob_oid, facts.edge_ordinal, facts.ordinal"
     );
+    charge(1)?;
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
@@ -13478,6 +15272,11 @@ pub(crate) fn read_rust_usage_facts_with_session(
         return Ok(None);
     };
     Ok(Some(by_oid.remove(&oid).unwrap_or_default()))
+}
+
+fn decode_rust_macro_use_form(code: i64) -> Result<RustMacroUseForm> {
+    RustMacroUseForm::from_code(code)
+        .ok_or_else(|| StoreError::corrupt(format!("invalid Rust macro_use form code {code}")))
 }
 
 /// `base` is the index of this row shape's first column in the bulk fact read.
@@ -13639,23 +15438,18 @@ fn attach_rust_module_route_gate(
 
 #[derive(Debug)]
 #[doc(hidden)]
-pub enum PreparedParsedBlobPreparation {
-    Prepared(Box<PreparedParsedBlob>),
+pub enum PreparedParsedBlobRowsPreparation {
+    Prepared(Box<PreparedParsedBlobRows>),
     Cancelled,
 }
 
 pub use brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CSharpUndecidedScan {
-    pub oid: Oid,
-    pub variant: ParseVariant,
-    pub chains: Vec<UndecidedChainRow>,
-}
+pub use brokk_bifrost_store_api::csharp_compilation::CSharpUndecidedScan;
 
 #[derive(Debug)]
 #[doc(hidden)]
-pub struct PreparedParsedBlob {
+pub struct PreparedParsedBlobRows {
     /// Referenced preprocessor symbols supplied by the C# producer for this variant.
     pub csharp_condition_symbols: Vec<String>,
     pub csharp_undecided_scan: Option<CSharpUndecidedScan>,
@@ -13697,7 +15491,7 @@ pub struct PreparedParsedBlob {
     #[doc(hidden)]
     pub source_facts_version: Option<i64>,
     #[doc(hidden)]
-    pub source_storage: Option<&'static SourceFactStorage>,
+    pub source_writer: Option<SourceFactWriterKind>,
     #[doc(hidden)]
     pub metadata_bridges_required: bool,
     #[doc(hidden)]
@@ -13737,11 +15531,11 @@ pub struct PreparedParsedBlob {
     #[doc(hidden)]
     pub content_package: String,
     #[doc(hidden)]
-    pub resolution: PreparedResolutionBundle,
-    /// The blob's semantic IR rows, lowered at parse time. `None` for a
-    /// language whose adapter has no parse-time lowerer.
+    pub resolution: Option<PreparedResolutionBundle>,
     #[doc(hidden)]
-    pub semantic_ir: Option<PreparedSemanticIr>,
+    pub semantic_language: Language,
+    #[doc(hidden)]
+    pub canonical_payload_bytes: usize,
     #[doc(hidden)]
     pub logical_rows: usize,
     #[doc(hidden)]
@@ -13754,10 +15548,10 @@ pub struct PreparedParsedBlob {
     /// (see [`FileState::additional_projections`]). Always empty on a nested
     /// entry, so flattening the persistence envelope is one bounded pass.
     #[doc(hidden)]
-    pub additional: Vec<PreparedParsedBlob>,
+    pub additional: Vec<PreparedParsedBlobRows>,
 }
 
-impl PreparedParsedBlob {
+impl PreparedParsedBlobRows {
     /// Attach this variant's referenced-symbol set and include its rows in write costs.
     #[doc(hidden)]
     pub fn with_condition_symbols(mut self, mut symbols: Vec<String>) -> Self {
@@ -13771,6 +15565,7 @@ impl PreparedParsedBlob {
         let bytes = symbols.iter().map(String::len).sum::<usize>();
         self.logical_rows = self.logical_rows.saturating_add(symbols.len());
         self.payload_bytes = self.payload_bytes.saturating_add(bytes);
+        self.canonical_payload_bytes = self.canonical_payload_bytes.saturating_add(bytes);
         self.mutation_logical_rows = self.mutation_logical_rows.saturating_add(symbols.len());
         self.mutation_payload_bytes = self.mutation_payload_bytes.saturating_add(bytes);
         self.csharp_condition_symbols = symbols;
@@ -13789,6 +15584,15 @@ impl PreparedParsedBlob {
             row.unknown_symbols.sort_unstable();
             row.open_reasons.sort_unstable();
             row.disagreeing_owners.sort_unstable();
+            let bytes = row
+                .unknown_symbols
+                .iter()
+                .chain(&row.open_reasons)
+                .chain(&row.disagreeing_owners)
+                .map(String::len)
+                .sum::<usize>()
+                + 20;
+            self.canonical_payload_bytes = self.canonical_payload_bytes.saturating_add(bytes);
             self.payload_bytes = self.payload_bytes.saturating_add(
                 row.unknown_symbols
                     .iter()
@@ -13901,7 +15705,8 @@ impl PreparedParsedBlob {
             && self.contains_tests == other.contains_tests
             && self.content_package == other.content_package
             && self.resolution == other.resolution
-            && self.semantic_ir == other.semantic_ir
+            && self.semantic_language == other.semantic_language
+            && self.canonical_payload_bytes == other.canonical_payload_bytes
             && self.state.source_facts == other.state.source_facts
             && self.source_declaration_units == other.source_declaration_units
             && self.source_declaration_metadata == other.source_declaration_metadata
@@ -13914,8 +15719,7 @@ impl PreparedParsedBlob {
             && self.php_source_version == other.php_source_version
             && self.cpp_source_version == other.cpp_source_version
             && self.source_facts_version == other.source_facts_version
-            && self.source_storage.map(std::ptr::from_ref)
-                == other.source_storage.map(std::ptr::from_ref)
+            && self.source_writer == other.source_writer
             && self.metadata_bridges_required == other.metadata_bridges_required
             && self.js_ts_source_version == other.js_ts_source_version
             && self.python_source_version == other.python_source_version
@@ -14048,128 +15852,16 @@ impl PreparedParsedBlob {
     }
 }
 
-/// Targets for grouping independent source publications into one transaction.
-/// One indivisible OID group (including its language projections and replaced
-/// rows) may exceed them and is published alone. These are not per-file
-/// admission limits or a bound on preparation memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct PersistBatchTargets {
-    #[doc(hidden)]
-    pub max_blobs: usize,
-    #[doc(hidden)]
-    pub max_rows: usize,
-    #[doc(hidden)]
-    pub max_payload_bytes: usize,
-}
+pub use brokk_bifrost_store_api::blob_declaration::PersistBatchTargets;
 
-impl PersistBatchTargets {
-    // Issue #2326 writer-stage profile: with 32 KiB pages and a 512 MiB writer
-    // page cache, 256-blob/400 k-row batches cut commit cost ~3.5x versus the
-    // previous 64-blob/100 k-row batches. Keep these grouping targets without
-    // rejecting a prepared source whose complete publication exceeds them.
-    #[doc(hidden)]
-    pub const PRODUCTION: Self = Self {
-        max_blobs: 256,
-        max_rows: 400_000,
-        max_payload_bytes: 32 * 1024 * 1024,
-    };
+pub use brokk_bifrost_store_api::blob_declaration::PersistBatchStats;
 
-    fn normalized(self) -> Self {
-        Self {
-            max_blobs: self.max_blobs.max(1),
-            max_rows: self.max_rows.max(1),
-            max_payload_bytes: self.max_payload_bytes.max(1),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct PersistBatchStats {
-    #[doc(hidden)]
-    pub transactions: usize,
-    #[doc(hidden)]
-    pub failed_transaction_attempts: usize,
-    #[doc(hidden)]
-    pub committed_blobs: usize,
-    #[doc(hidden)]
-    pub failed_blobs: usize,
-    #[doc(hidden)]
-    pub committed_fragments: usize,
-    #[doc(hidden)]
-    pub failed_fragments: usize,
-    #[doc(hidden)]
-    pub logical_rows: usize,
-    #[doc(hidden)]
-    pub payload_bytes: usize,
-    #[doc(hidden)]
-    pub peak_batch_blobs: usize,
-    #[doc(hidden)]
-    pub peak_batch_fragments: usize,
-    #[doc(hidden)]
-    pub peak_batch_rows: usize,
-    #[doc(hidden)]
-    pub peak_batch_payload_bytes: usize,
-    #[doc(hidden)]
-    pub peak_in_flight_items: usize,
-    #[doc(hidden)]
-    pub peak_in_flight_payload_bytes: usize,
-    #[doc(hidden)]
-    pub configured_max_in_flight_items: usize,
-}
-
-impl PersistBatchStats {
-    #[doc(hidden)]
-    pub fn merge(&mut self, other: Self) {
-        self.transactions = self.transactions.saturating_add(other.transactions);
-        self.failed_transaction_attempts = self
-            .failed_transaction_attempts
-            .saturating_add(other.failed_transaction_attempts);
-        self.committed_blobs = self.committed_blobs.saturating_add(other.committed_blobs);
-        self.failed_blobs = self.failed_blobs.saturating_add(other.failed_blobs);
-        self.committed_fragments = self
-            .committed_fragments
-            .saturating_add(other.committed_fragments);
-        self.failed_fragments = self.failed_fragments.saturating_add(other.failed_fragments);
-        self.logical_rows = self.logical_rows.saturating_add(other.logical_rows);
-        self.payload_bytes = self.payload_bytes.saturating_add(other.payload_bytes);
-        self.peak_batch_blobs = self.peak_batch_blobs.max(other.peak_batch_blobs);
-        self.peak_batch_fragments = self.peak_batch_fragments.max(other.peak_batch_fragments);
-        self.peak_batch_rows = self.peak_batch_rows.max(other.peak_batch_rows);
-        self.peak_batch_payload_bytes = self
-            .peak_batch_payload_bytes
-            .max(other.peak_batch_payload_bytes);
-        self.peak_in_flight_items = self.peak_in_flight_items.max(other.peak_in_flight_items);
-        self.peak_in_flight_payload_bytes = self
-            .peak_in_flight_payload_bytes
-            .max(other.peak_in_flight_payload_bytes);
-        self.configured_max_in_flight_items = self
-            .configured_max_in_flight_items
-            .max(other.configured_max_in_flight_items);
-    }
-}
-
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct PersistPreparedOutcome<T> {
-    #[doc(hidden)]
-    pub prepared: T,
-    #[doc(hidden)]
-    pub error: Option<StoreError>,
-}
+pub use brokk_bifrost_store_api::blob_declaration::PersistPreparedOutcome;
 
 #[doc(hidden)]
-pub type PersistBlobOutcome = PersistPreparedOutcome<PreparedParsedBlob>;
+pub type PersistBlobRowsOutcome = PersistPreparedOutcome<PreparedParsedBlobRows>;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct PersistedMutationCost {
-    #[doc(hidden)]
-    pub logical_rows: usize,
-    #[doc(hidden)]
-    pub payload_bytes: usize,
-}
+pub use brokk_bifrost_store_api::blob_declaration::PersistedMutationCost;
 
 #[derive(Clone, Default)]
 struct PreparedWriteCounters {
@@ -14206,7 +15898,7 @@ impl<'a> PreparedPersistenceWriter<'a> {
         }
     }
 
-    fn persist_prepared_blobs<P: PreparedPersistenceEnvelope>(
+    fn persist_prepared_blob_rows<P: PreparedPersistenceEnvelope>(
         &mut self,
         prepared: Vec<P>,
         limits: PersistBatchTargets,
@@ -14647,6 +16339,13 @@ fn try_persist_prepared_chunk_tx<P: PreparedPersistenceEnvelope>(
         }
     }
     let plans = source_publication::prepare_publication_plans(&tx, &unique_fragments, counters)?;
+    let known_damaged = plans
+        .iter()
+        .any(source_publication::PublicationPlan::known_damaged);
+    let rust_oids = plans
+        .iter()
+        .filter_map(source_publication::PublicationPlan::rust_source_oid)
+        .collect::<Vec<_>>();
     let mut cost = PersistedMutationCost::default();
     for plan in &plans {
         let planned = plan.cost();
@@ -14672,9 +16371,11 @@ fn try_persist_prepared_chunk_tx<P: PreparedPersistenceEnvelope>(
             cost.payload_bytes
         )));
     }
+    source_publication::invalidate_rust_head_attempts(&tx, &rust_oids)?;
     let mut surfaces = surface_relations::SurfaceBatch::default();
+    let mut interner = resolution::IdentityInterner::default();
     for plan in plans {
-        let (_, surface_cost) = plan.publish(&mut surfaces, cancellation)?;
+        let (_, surface_cost) = plan.publish(&mut surfaces, &mut interner, cancellation)?;
         cost.logical_rows = cost.logical_rows.saturating_add(surface_cost.logical_rows);
         cost.payload_bytes = cost
             .payload_bytes
@@ -14693,6 +16394,9 @@ fn try_persist_prepared_chunk_tx<P: PreparedPersistenceEnvelope>(
             "published mutation batch exceeds grouping targets: rows={}, bytes={}",
             cost.logical_rows, cost.payload_bytes
         )));
+    }
+    if known_damaged {
+        source_publication::finish_damaged_repair(&tx, cancellation)?;
     }
     tx.commit()?;
     Ok(cost)
@@ -14744,7 +16448,7 @@ struct OptionalFactDescriptor {
 const OPTIONAL_FACT_DESCRIPTORS: [OptionalFactDescriptor; 6] = [
     OptionalFactDescriptor {
         kind: OptionalFactKind::CppClassTemplate,
-        table: "unit_cpp_class_templates",
+        table: "unit_cpp_class_template_arenas",
     },
     OptionalFactDescriptor {
         kind: OptionalFactKind::RubyMethodDispatchMode,
@@ -14837,6 +16541,65 @@ fn insert_optional_fact_manifest(
         let kind = descriptor.kind;
         let count = counts.get(kind);
         if count > 0 {
+            if matches!(
+                kind,
+                OptionalFactKind::CppClassTemplate | OptionalFactKind::SignatureMetadataSignature
+            ) {
+                // Fixed statement text per kind, so a warm writer reuses the
+                // compiled SQL for every qualifying blob.
+                let (language, count_sql) = if kind == OptionalFactKind::CppClassTemplate {
+                    (
+                        "C++",
+                        "SELECT COUNT(*) FROM unit_cpp_class_template_arenas WHERE blob_id = ?1",
+                    )
+                } else {
+                    (
+                        "signature metadata",
+                        "SELECT COUNT(*) FROM unit_signature_metadata_signatures WHERE blob_id = ?1",
+                    )
+                };
+                let header: Option<(bool, i64)> = tx
+                    .prepare_cached(
+                        "SELECT is_complete, signature_metadata_count FROM blob_meta WHERE blob_id = ?1",
+                    )?
+                    .query_row([blob_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()?;
+                let actual: i64 = tx
+                    .prepare_cached(count_sql)?
+                    .query_row([blob_id], |row| row.get(0))?;
+                if !header.is_some_and(|(complete, _)| complete) || actual != usize_to_i64(count)? {
+                    return Err(StoreError::corrupt(format!(
+                        "{language} blob {blob_id} optional manifest requires a complete blob and matching count: header={header:?}, manifest={count}, stored={actual}"
+                    )));
+                }
+                if kind == OptionalFactKind::SignatureMetadataSignature {
+                    let sealed: bool = tx
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM blob_optional_fact_manifest WHERE blob_id = ?1 AND fact_kind = 6)",
+                        )?
+                        .query_row([blob_id], |row| row.get(0))?;
+                    let mut missing = tx.prepare_cached(
+                        "SELECT metadata.unit_key, metadata.ordinal FROM unit_signature_metadata AS metadata
+                         WHERE metadata.blob_id = ?1 AND NOT EXISTS (
+                           SELECT 1 FROM unit_signature_metadata_signatures AS pair
+                           WHERE pair.blob_id = metadata.blob_id AND pair.unit_key = metadata.unit_key
+                             AND pair.metadata_ordinal = metadata.ordinal)"
+                    )?;
+                    let missing = missing
+                        .query_map([blob_id], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    if sealed
+                        || header.map(|(_, count)| count) != Some(actual)
+                        || !missing.is_empty()
+                    {
+                        return Err(StoreError::corrupt(format!(
+                            "signature metadata blob {blob_id} pair manifest is immutable and requires complete pairs: sealed={sealed}, header={header:?}, manifest={count}, stored={actual}, missing={missing:?}"
+                        )));
+                    }
+                }
+            }
             stmt.execute(params![blob_id, kind as i64, usize_to_i64(count)?])?;
         }
     }
@@ -14969,31 +16732,39 @@ fn insert_import_rows(
     blob_id: i64,
     lang: &str,
     rows: &ImportRows,
+    cancellation: &CancellationToken,
 ) -> Result<()> {
     {
-        let mut stmt = tx.prepare_cached(
+        if !row_batch::insert_typed_rows_iter(
+            tx,
             "INSERT INTO import_statements(
                blob_id, lang, ordinal, statement, is_wildcard, is_global,
                identifier, alias, path_kind, declaration_start_byte,
                binder_start, binder_end, source_import_id
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        )?;
-        for row in &rows.statements {
-            stmt.execute(params![
-                blob_id,
-                lang,
-                row.ordinal,
-                row.statement,
-                row.is_wildcard,
-                row.is_global,
-                row.identifier,
-                row.alias,
-                row.path_kind,
-                row.declaration_start_byte,
-                row.binder_start,
-                row.binder_end,
-                row.source_import_id,
-            ])?;
+             ) VALUES",
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows.statements.iter().map(|row| {
+                (
+                    blob_id,
+                    lang,
+                    &row.ordinal,
+                    &row.statement,
+                    &row.is_wildcard,
+                    &row.is_global,
+                    &row.identifier,
+                    &row.alias,
+                    &row.path_kind,
+                    &row.declaration_start_byte,
+                    &row.binder_start,
+                    &row.binder_end,
+                    &row.source_import_id,
+                )
+            }),
+            cancellation,
+        )? {
+            return Err(StoreError::cancelled(
+                "prepared blob persistence was cancelled",
+            ));
         }
     }
     Ok(())
@@ -15006,7 +16777,7 @@ pub fn saturating_sum(values: impl IntoIterator<Item = usize>) -> usize {
         .fold(0usize, |total, value| total.saturating_add(value))
 }
 
-/// The semantic IR rows of one parse-time preparation and, for a complete
+/// The semantic IR rows of one demand-persisted lowering and, for a complete
 /// lowering, the validated artifact and partial flows they encode.
 #[doc(hidden)]
 pub struct ParseTimeSemanticIr {
@@ -15014,9 +16785,9 @@ pub struct ParseTimeSemanticIr {
     pub lowered: Option<(Arc<SemanticArtifact>, Vec<ProcedurePartialFlows>)>,
 }
 
-/// Lowers one parsed blob with the parse-time lowerer and encodes the outcome
-/// as semantic IR rows over the tree the analysis walk read. `Ok(None)` means
-/// preparation was cancelled.
+/// Lowers one parsed blob with the adapter's semantic lowerer and encodes the
+/// outcome as semantic IR rows over the tree the analysis walk read.
+/// `Ok(None)` means preparation was cancelled.
 #[doc(hidden)]
 pub fn prepare_parse_time_semantic_ir(
     lowerer: &dyn ProgramSemanticsLowerer,
@@ -15024,7 +16795,7 @@ pub fn prepare_parse_time_semantic_ir(
     prepared: &PreparedSyntaxTree,
     key: &BlobKey,
     cancellation: &CancellationToken,
-    cache: &cache_budget::StoreCacheBudget,
+    cache: &dyn brokk_bifrost_resolution::store_api::ParsedBlobPreparationCache,
 ) -> Result<Option<ParseTimeSemanticIr>> {
     let lang = key.lang.as_str();
     let oid = key.oid.to_string();
@@ -15032,111 +16803,163 @@ pub fn prepare_parse_time_semantic_ir(
     let _timing = crate::profiling::scope_with(|| {
         format!("store.prepare_parsed_blob.semantic_ir[{lang}][{oid}]")
     });
-    let producer_epoch = semantic_ir_producer_epoch(&lowerer.identity());
+    let producer_epoch =
+        semantic_ir_producer_epoch(prepared.dialect().language(), &lowerer.identity());
     let content = ContentIdentity::from_source_digest(
         StableDigest::from_array(prepared.source_sha256()),
         prepared.dialect().language(),
         prepared.parse_variant(),
     );
-    let (outcome, artifact) = {
-        let _lower = crate::profiling::scope("semantic_ir.lower");
-        match lower_parse_time_semantic_ir(
-            lowerer,
-            file,
-            prepared,
-            content,
-            cancellation,
-            cache.owner(),
-        ) {
-            Some(lowered) => lowered,
-            None => return Ok(None),
-        }
+    let terminal = |outcome| {
+        Ok(Some(ParseTimeSemanticIr {
+            rows: PreparedSemanticIr::prepare(
+                outcome,
+                None,
+                &producer_epoch,
+                content,
+                prepared.source().len(),
+                None,
+            ),
+            lowered: None,
+        }))
     };
-    let lowered = match artifact {
-        Some(artifact) => {
-            let _partial_flows = crate::profiling::scope("semantic_ir.partial_flows");
-            let flows = if lang == "rust"
-                && cache.parse_time_partial_flows.can_retain()
-                && !artifact.procedures().is_empty()
-            {
-                let SemanticIrLoweringOutcome::Complete { parts } = &outcome else {
-                    unreachable!("only a complete lowering has a validated artifact")
-                };
-                let file_anchor = crate::analyzer::semantic::lowering::source_anchor(
-                    prepared.tree().root_node(),
-                    0,
-                )
-                .expect("the procedure inventory validated the file anchor");
-                let digests = {
+    let mut budget = SemanticBudget::producer();
+    let mut lowering_scope = Some(crate::profiling::scope("semantic_ir.lower"));
+    let Some(outcome) = lower_parse_time_semantic_ir(
+        lowerer,
+        file,
+        prepared,
+        cancellation,
+        cache.owner(),
+        &budget,
+    ) else {
+        return Ok(None);
+    };
+    let SemanticIrLoweringOutcome::Complete { parts } = outcome else {
+        return terminal(outcome);
+    };
+    let artifact_key = match semantic_artifact_key_from_content(
+        file,
+        prepared.dialect(),
+        content,
+        None,
+        lowerer.identity(),
+    ) {
+        Ok(key) => key,
+        Err(error) => return terminal(SemanticIrLoweringOutcome::Error(error.to_string())),
+    };
+    let observed = SemanticArtifact::try_new_with_budget_observing(
+        artifact_key,
+        lowerer.capabilities(),
+        parts,
+        &mut budget,
+        cancellation,
+        |parts| {
+            // Split the lowering timer across validation and freezing. Encoding
+            // and input fingerprinting have their own phase totals.
+            drop(lowering_scope.take());
+            let inputs =
+                if lang == "rust" && cache.partial_flows().can_retain() && !parts.is_empty() {
                     let _verify =
                         crate::profiling::scope("semantic_ir.partial_flows.input_digests");
+                    let anchor = crate::analyzer::semantic::lowering::source_anchor(
+                        prepared.tree().root_node(),
+                        0,
+                    )
+                    .expect("the procedure inventory validated the file anchor");
                     let mut digests = Vec::with_capacity(parts.len());
                     for procedure in parts {
                         if cancellation.is_cancelled() {
-                            return Ok(None);
+                            return None;
                         }
                         digests.push(semantic_ir::flow_input_digest(
                             procedure,
                             content,
-                            file_anchor,
+                            anchor,
                             cancellation,
                         ));
                     }
-                    digests
+                    Some((anchor, digests))
+                } else {
+                    None
                 };
-                parse_time_partial_flows_cached(
-                    &artifact,
-                    prepared,
-                    cancellation,
-                    &producer_epoch,
-                    &digests,
-                    file_anchor,
-                    &cache.parse_time_partial_flows,
-                )
-            } else {
-                produce_parse_time_partial_flows(&artifact, prepared, cancellation)
-            };
-            match flows {
-                Some(flows) => Some((artifact, flows)),
-                None => return Ok(None),
+            if cancellation.is_cancelled() {
+                return None;
             }
-        }
-        None => None,
-    };
-    // Guarded candidate-macro alternates publish their IR without partial
-    // flows. Solving them here doubled the producer's flow cost for every
-    // procedure with a candidate macro; the query that selects an alternate
-    // solves its flows instead (#10379).
-    let _encode = crate::profiling::scope("semantic_ir.encode");
-    let rows = PreparedSemanticIr::prepare(
-        outcome,
-        lowered.as_ref().map(|(_, flows)| flows.as_slice()),
-        &producer_epoch,
-        content,
-        prepared.source().len(),
+            let staged = {
+                let _encode = crate::profiling::scope("semantic_ir.encode");
+                PreparedSemanticIr::stage(parts, content, cancellation)?
+            };
+            lowering_scope = Some(crate::profiling::scope("semantic_ir.lower"));
+            Some((staged, inputs))
+        },
     );
-    Ok(Some(ParseTimeSemanticIr { rows, lowered }))
+    drop(lowering_scope);
+    let (artifact, staged, inputs) = match observed {
+        Ok((mut artifact, Some((staged, inputs)))) => {
+            let _scratch = artifact
+                .reserve_publication_scratch(&budget)
+                .expect("producer has no execution budget");
+            let peak = budget
+                .lowering_memory()
+                .expect("lowering counts bytes")
+                .lock()
+                .expect("lowering memory poisoned")
+                .peak();
+            artifact.set_construction_peak(u64::try_from(peak).expect("peak fits u64"));
+            (Arc::new(artifact), staged, inputs)
+        }
+        Ok((_, None)) | Err(SemanticArtifactBuildError::Cancelled) => return Ok(None),
+        Err(SemanticArtifactBuildError::Invalid(error)) => {
+            return terminal(SemanticIrLoweringOutcome::Error(error.to_string()));
+        }
+        Err(SemanticArtifactBuildError::IndexOverflow(error)) => {
+            return terminal(SemanticIrLoweringOutcome::Error(error.to_string()));
+        }
+        Err(SemanticArtifactBuildError::Memory(_)) => {
+            unreachable!("producer has no execution budget")
+        }
+        Err(SemanticArtifactBuildError::ExceededBudget(exceeded)) => {
+            return terminal(SemanticIrLoweringOutcome::ExceededBudget(exceeded));
+        }
+    };
+    let flows = {
+        let _partial_flows = crate::profiling::scope("semantic_ir.partial_flows");
+        if let Some((anchor, digests)) = inputs {
+            parse_time_partial_flows_cached(
+                &artifact,
+                prepared,
+                cancellation,
+                &producer_epoch,
+                &digests,
+                anchor,
+                cache.partial_flows(),
+            )
+        } else {
+            produce_parse_time_partial_flows(&artifact, prepared, cancellation)
+        }
+    };
+    let Some(flows) = flows else {
+        return Ok(None);
+    };
+    let _encode = crate::profiling::scope("semantic_ir.encode");
+    let rows = staged.finish(&artifact, &flows, &producer_epoch, prepared.source().len());
+    Ok(Some(ParseTimeSemanticIr {
+        rows,
+        lowered: Some((artifact, flows)),
+    }))
 }
 
-/// The lowering outcome, validated the way a reader would validate it, and the
-/// validated artifact of a complete outcome. `None` means the lowering was
-/// cancelled and the blob preparation must stop.
 fn lower_parse_time_semantic_ir(
     lowerer: &dyn ProgramSemanticsLowerer,
     file: &ProjectFile,
     prepared: &PreparedSyntaxTree,
-    content: ContentIdentity,
     cancellation: &CancellationToken,
     memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
-) -> Option<(SemanticIrLoweringOutcome, Option<Arc<SemanticArtifact>>)> {
+    budget: &SemanticBudget,
+) -> Option<SemanticIrLoweringOutcome> {
     let lowered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        lowerer.lower(
-            file,
-            prepared,
-            &SemanticBudget::producer(),
-            cancellation,
-            memory_owner,
-        )
+        lowerer.lower(file, prepared, budget, cancellation, memory_owner)
     }));
     let lowered = match lowered {
         Ok(lowered) => lowered,
@@ -15146,62 +16969,28 @@ fn lower_parse_time_semantic_ir(
                 .map(String::as_str)
                 .or_else(|| payload.downcast_ref::<&str>().copied())
                 .unwrap_or("non-string panic payload");
-            return Some((
-                SemanticIrLoweringOutcome::Panicked(message.to_owned()),
-                None,
-            ));
+            return Some(SemanticIrLoweringOutcome::Panicked(message.to_owned()));
         }
     };
     if cancellation.is_cancelled() {
         return None;
     }
-    let unvalidated = |outcome| Some((outcome, None));
-    match lowered {
-        Err(error) => unvalidated(SemanticIrLoweringOutcome::Error(error.to_string())),
+    Some(match lowered {
+        Err(error) => SemanticIrLoweringOutcome::Error(error.to_string()),
         Ok(SemanticOutcome::Complete { value: parts, .. }) => {
-            let key = match semantic_artifact_key_from_content(
-                file,
-                prepared.dialect(),
-                content,
-                None,
-                lowerer.identity(),
-            ) {
-                Ok(key) => key,
-                Err(error) => {
-                    return unvalidated(SemanticIrLoweringOutcome::Error(error.to_string()));
-                }
-            };
-            match SemanticArtifact::try_new_with_budget(
-                key,
-                lowerer.capabilities(),
-                parts.clone(),
-                &mut SemanticBudget::producer(),
-                cancellation,
-            ) {
-                Ok(artifact) => Some((
-                    SemanticIrLoweringOutcome::Complete { parts },
-                    Some(Arc::new(artifact)),
-                )),
-                Err(SemanticArtifactBuildError::Cancelled) => None,
-                Err(SemanticArtifactBuildError::Invalid(error)) => {
-                    unvalidated(SemanticIrLoweringOutcome::Error(error.to_string()))
-                }
-                Err(SemanticArtifactBuildError::ExceededBudget(exceeded)) => {
-                    unvalidated(SemanticIrLoweringOutcome::ExceededBudget(exceeded))
-                }
-            }
+            SemanticIrLoweringOutcome::Complete { parts }
         }
         Ok(SemanticOutcome::ExceededBudget { exceeded, .. }) => {
-            unvalidated(SemanticIrLoweringOutcome::ExceededBudget(exceeded))
+            SemanticIrLoweringOutcome::ExceededBudget(exceeded)
         }
         Ok(SemanticOutcome::Unsupported { capability, .. }) => {
-            unvalidated(SemanticIrLoweringOutcome::Unsupported(capability))
+            SemanticIrLoweringOutcome::Unsupported(capability)
         }
-        Ok(SemanticOutcome::Cancelled { .. }) => None,
-        Ok(other) => unvalidated(SemanticIrLoweringOutcome::Incomplete {
+        Ok(SemanticOutcome::Cancelled { .. }) => return None,
+        Ok(other) => SemanticIrLoweringOutcome::Incomplete {
             label: other.label(),
-        }),
-    }
+        },
+    })
 }
 
 /// The file a test blob is parsed and lowered as when the test does not name
@@ -15212,56 +17001,7 @@ pub fn test_blob_file() -> ProjectFile {
     ProjectFile::new(std::env::temp_dir(), "test_blob")
 }
 
-/// The language-specific side-fact tables one language's parse can fill.
-///
-/// Every language persists units, children, ranges, signatures, signature
-/// metadata, imports and type identifiers. The families here belong to some
-/// languages only: a Rust parse never writes a supertype, a Ruby dispatch mode,
-/// a Scala trait or export, a materialization record or a C++ template. The
-/// adapter says which of them its parse can produce; publishing a parsed blob
-/// asserts the parse stayed inside that set, and hydrating one reads only
-/// those tables, so a Rust file's first touch no longer runs a statement per
-/// other language's table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SideFactFamilies {
-    pub supertypes: bool,
-    pub ruby_method_dispatch_modes: bool,
-    pub scala_traits: bool,
-    pub scala_exports: bool,
-    pub materialization_records: bool,
-    pub cpp_class_templates: bool,
-}
-
-impl SideFactFamilies {
-    pub const EVERY: Self = Self {
-        supertypes: true,
-        ruby_method_dispatch_modes: true,
-        scala_traits: true,
-        scala_exports: true,
-        materialization_records: true,
-        cpp_class_templates: true,
-    };
-    pub const NONE: Self = Self {
-        supertypes: false,
-        ruby_method_dispatch_modes: false,
-        scala_traits: false,
-        scala_exports: false,
-        materialization_records: false,
-        cpp_class_templates: false,
-    };
-
-    /// Whether a parse produced facts only in these families.
-    #[doc(hidden)]
-    pub fn admits(self, state: &FileState) -> bool {
-        (self.supertypes
-            || state.raw_supertypes.is_empty() && state.supertype_lookup_paths.is_empty())
-            && (self.ruby_method_dispatch_modes || state.ruby_method_dispatch_modes.is_empty())
-            && (self.scala_traits || state.scala_traits.is_empty())
-            && (self.scala_exports || state.scala_exports.is_empty())
-            && (self.materialization_records || state.materialization_records.is_empty())
-            && (self.cpp_class_templates || state.cpp_template_metadata.is_empty())
-    }
-}
+pub use brokk_bifrost_store_api::blob_declaration::SideFactFamilies;
 
 #[doc(hidden)]
 pub fn require_complete_file_state(state: &FileState) -> Result<()> {
@@ -15279,7 +17019,7 @@ pub fn require_complete_file_state(state: &FileState) -> Result<()> {
 /// their index keys must not prepare a new publication. Use the same stored-unit
 /// selection as the writer and the structured import paths restored by its views.
 #[doc(hidden)]
-pub fn file_state_index_keys<A: StoreLanguageAdapter>(
+pub fn file_state_index_keys<A: StoreLanguageAdapter + ?Sized>(
     adapter: &A,
     state: &FileState,
     path_symbol: Option<&PathSymbolRow>,
@@ -15298,7 +17038,7 @@ pub fn file_state_index_keys<A: StoreLanguageAdapter>(
 // This is the single inventory of a file's index contributions. Both key
 // enumeration and verification consume it; row owners are local to a blob.
 #[allow(clippy::type_complexity)]
-fn visit_file_state_index_entries<A: StoreLanguageAdapter>(
+fn visit_file_state_index_entries<A: StoreLanguageAdapter + ?Sized>(
     adapter: &A,
     state: &FileState,
     path_symbol: Option<&PathSymbolRow>,
@@ -15394,13 +17134,6 @@ fn visit_file_state_index_entries<A: StoreLanguageAdapter>(
 }
 
 pub use brokk_bifrost_store_api::IndexEntryDigest;
-
-/// A conservative candidate mounted in the selected workspace snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DefinitionIndexCandidate {
-    pub mounted_path: PathBuf,
-    pub blob: BlobKey,
-}
 
 const DEFINITION_INVENTORY_CANDIDATE_ARMS: [&str; 9] = [
     r"SELECT files.rel_path, files.blob_oid, files.parse_variant
@@ -15697,7 +17430,7 @@ impl AnalyzerStore {
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn file_state_index_digests<A: StoreLanguageAdapter>(
+    pub fn file_state_index_digests<A: StoreLanguageAdapter + ?Sized>(
         &self,
         adapter: &A,
         state: &FileState,
@@ -15722,7 +17455,7 @@ impl AnalyzerStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn file_state_index_digests_on<A: StoreLanguageAdapter>(
+    fn file_state_index_digests_on<A: StoreLanguageAdapter + ?Sized>(
         &self,
         conn: &Connection,
         adapter: &A,
@@ -16111,7 +17844,7 @@ pub fn stored_unit_keys_from_units(units: &[StoredUnit]) -> HashMap<CodeUnit, i6
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn stored_unit_keys<A: StoreLanguageAdapter>(
+pub fn stored_unit_keys<A: StoreLanguageAdapter + ?Sized>(
     adapter: &A,
     state: &FileState,
 ) -> HashMap<CodeUnit, i64> {
@@ -16357,8 +18090,8 @@ type RangeRows = HashMap<String, Vec<RangeRow>>;
 type RubyDispatchRows = HashMap<String, Vec<(i64, i64)>>;
 type ScalaTraitRows = HashMap<String, Vec<i64>>;
 
-fn hydrate_file_state_conn<A: StoreLanguageAdapter>(
-    conn: &Connection,
+fn hydrate_file_state_conn<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
     key: &BlobKey,
     adapter: &A,
     file: &ProjectFile,
@@ -16461,7 +18194,7 @@ fn hydrate_file_state_conn<A: StoreLanguageAdapter>(
     };
 
     let actual_counts = side_table_counts_from_hydrated_parts(HydratedSideTableParts {
-        cpp_class_template_count: cpp_template_metadata.len(),
+        cpp_class_template_count: usize::from(!cpp_template_metadata.is_empty()),
         ranges: &ranges,
         signatures: &signatures,
         signature_metadata: &signature_metadata,
@@ -16520,13 +18253,18 @@ fn hydrate_file_state_conn<A: StoreLanguageAdapter>(
         additional_projections: Vec::new(),
     };
 
-    adapter.synthesize_hydrated_units_with_conn(conn, file, source, &mut state)?;
+    adapter.synthesize_hydrated_units_with_conn(
+        &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(conn),
+        file,
+        source,
+        &mut state,
+    )?;
     synthesize_file_scope(file, source, &mut state);
     Ok(Some(state))
 }
 
-fn summary_file_projection_conn<A: StoreLanguageAdapter>(
-    conn: &Connection,
+fn summary_file_projection_conn<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
     key: &BlobKey,
     adapter: &A,
     file: &ProjectFile,
@@ -16597,8 +18335,8 @@ fn summary_file_projection_conn<A: StoreLanguageAdapter>(
     Ok(Some(projection))
 }
 
-fn type_aliases_for_file_conn<A: StoreLanguageAdapter>(
-    conn: &Connection,
+fn type_aliases_for_file_conn<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
     key: &BlobKey,
     adapter: &A,
     file: &ProjectFile,
@@ -16644,8 +18382,8 @@ fn type_aliases_for_file_conn<A: StoreLanguageAdapter>(
     Ok(Some(aliases))
 }
 
-fn enclosing_declarations_for_file_conn<A: StoreLanguageAdapter>(
-    conn: &Connection,
+fn enclosing_declarations_for_file_conn<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
     key: &BlobKey,
     adapter: &A,
     file: &ProjectFile,
@@ -16725,8 +18463,8 @@ fn enclosing_declarations_for_file_sql() -> String {
     )
 }
 
-fn hydrate_file_states_conn<A: StoreLanguageAdapter>(
-    conn: &Connection,
+fn hydrate_file_states_conn<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
     entries: &[(ProjectFile, Oid)],
     key: &BlobKey,
     adapter: &A,
@@ -16853,7 +18591,7 @@ fn hydrate_file_states_conn<A: StoreLanguageAdapter>(
         let children = children_map_for_file(children_by_oid.get(&oid_text), &by_key);
 
         let actual_counts = side_table_counts_from_hydrated_parts(HydratedSideTableParts {
-            cpp_class_template_count: cpp_template_metadata.len(),
+            cpp_class_template_count: usize::from(!cpp_template_metadata.is_empty()),
             ranges: &ranges,
             signatures: &signatures,
             signature_metadata: &signature_metadata,
@@ -16875,7 +18613,7 @@ fn hydrate_file_states_conn<A: StoreLanguageAdapter>(
             retention_charge: Default::default(),
             source: source.unwrap_or("").to_string(),
             package_name: adapter.hydrate_content_qualifier_with_conn(
-                conn,
+                &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(conn),
                 &meta.content_package,
                 file,
             )?,
@@ -16912,7 +18650,12 @@ fn hydrate_file_states_conn<A: StoreLanguageAdapter>(
         };
 
         if let Some(source) = source {
-            adapter.synthesize_hydrated_units_with_conn(conn, file, source, &mut state)?;
+            adapter.synthesize_hydrated_units_with_conn(
+                &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(conn),
+                file,
+                source,
+                &mut state,
+            )?;
             synthesize_file_scope(file, source, &mut state);
         }
         out.insert(file.clone(), state);
@@ -16940,8 +18683,8 @@ static BLOB_META_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 #[doc(hidden)]
-pub fn read_blob_meta<A: StoreLanguageAdapter>(
-    conn: &Connection,
+pub fn read_blob_meta<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
     key: &BlobKey,
     adapter: &A,
     file: &ProjectFile,
@@ -16972,7 +18715,7 @@ pub fn read_blob_meta<A: StoreLanguageAdapter>(
     Ok(Some(BlobMetaRow {
         contains_tests: adapter.hydrate_contains_tests(contains_tests != 0, file, source),
         content_package: adapter.hydrate_content_qualifier_with_conn(
-            conn,
+            &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(conn),
             &content_package,
             file,
         )?,
@@ -17091,7 +18834,93 @@ fn side_table_counts_from_raw(raw: RawSideTableCounts) -> Result<PersistedSideTa
     })
 }
 
+/// The four statements used by the route reader. Keeping the planner pins on
+/// these same statements prevents admission or binding changes from drifting.
+fn rust_module_route_fact_queries(placeholders: &str) -> [String; 4] {
+    let admission = rust_fact_format_admission_sql("keys.blob_id", "?", "?");
+    [
+        format!(
+                "SELECT keys.blob_oid, source_scope.declaration_id,
+                        facts.parent_ordinal, facts.module_name,
+                        facts.path_attribute, facts.visibility, facts.imports_macros,
+                        facts.resolution_scope, facts.body_start, facts.body_end,
+                        CASE WHEN facts.ordinal = 0 THEN {root_macro_use} END
+                 FROM rust_published_fact_blobs AS keys
+                 JOIN rust_module_scopes AS facts
+                   ON facts.blob_id = keys.blob_id AND facts.lang = keys.lang
+                 JOIN source_rust_module_scopes AS source_scope
+                   ON source_scope.blob_id = facts.blob_id
+                  AND source_scope.ordinal = facts.ordinal
+                 WHERE keys.lang = ?1 AND keys.generation = ?2 AND keys.parse_variant = ?3
+                   AND keys.blob_oid IN ({placeholders})
+                   AND {admission}
+                 ORDER BY keys.blob_oid, facts.ordinal",
+                root_macro_use = resolution_selection::root_macro_use_form_sql("keys.blob_id")
+        ),
+        format!(
+                "SELECT keys.blob_oid, source_route.declaration_id,
+                        facts.scope_ordinal, facts.module_name,
+                        facts.path_attribute, facts.visibility, facts.imports_macros,
+                        facts.test_gated, facts.cfg_condition, facts.declaration_start,
+                        facts.declaration_end
+                 FROM rust_published_fact_blobs AS keys
+                 JOIN rust_module_routes AS facts
+                   ON facts.blob_id = keys.blob_id AND facts.lang = keys.lang
+                 JOIN source_rust_module_routes AS source_route
+                   ON source_route.blob_id = facts.blob_id
+                  AND source_route.ordinal = facts.ordinal
+                 WHERE keys.lang = ?1 AND keys.generation = ?2 AND keys.parse_variant = ?3
+                   AND keys.blob_oid IN ({placeholders})
+                   AND {admission}
+                 ORDER BY keys.blob_oid, facts.ordinal"
+        ),
+        format!(
+                "SELECT keys.blob_oid, facts.route_ordinal, facts.macro_name,
+                        facts.invocation_start
+                 FROM rust_published_fact_blobs AS keys
+                 JOIN rust_module_route_gates AS facts
+                   ON facts.blob_id = keys.blob_id AND facts.lang = keys.lang
+                 WHERE keys.lang = ?1 AND keys.generation = ?2 AND keys.parse_variant = ?3
+                   AND keys.blob_oid IN ({placeholders})
+                   AND {admission}
+                 ORDER BY keys.blob_oid, facts.route_ordinal, facts.gate_ordinal"
+        ),
+        format!(
+                "SELECT keys.blob_oid, facts.macro_name, facts.visible_after,
+                        facts.scope_start, facts.scope_end, facts.passthrough,
+                        facts.exported, facts.declaration_id, facts.arguments_only,
+                        facts.decoration_cfg, facts.declares_no_item, facts.writes_only_impls,
+                        (SELECT cfg_condition FROM source_rust_declaration_properties AS property WHERE property.blob_id=facts.blob_id AND property.declaration_id=facts.declaration_id)
+                 FROM rust_published_fact_blobs AS keys
+                 JOIN rust_item_macros AS facts
+                   ON facts.blob_id = keys.blob_id AND facts.lang = keys.lang
+                 WHERE keys.lang = ?1 AND keys.generation = ?2 AND keys.parse_variant = ?3
+                   AND keys.blob_oid IN ({placeholders})
+                   AND {admission}
+                 ORDER BY keys.blob_oid, facts.ordinal"
+        ),
+    ]
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn rust_module_route_fact_queries_for_test(placeholders: &str) -> [String; 4] {
+    rust_module_route_fact_queries(placeholders)
+}
+
 const RUST_FACT_OIDS_PER_QUERY: usize = 400;
+
+// Shared admission for Rust source readers. The SQL fragments are trusted
+// identifiers and parameter expressions owned by each caller, not source text.
+fn rust_fact_format_admission_sql(blob_id: &str, version: &str, witness: &str) -> String {
+    format!(
+        "EXISTS (
+        SELECT 1 FROM source_fact_manifests AS format
+        WHERE format.blob_id = {blob_id} AND format.facts_version = {version}
+          AND format.structural_format_identity IS {witness}
+    )"
+    )
+}
 
 fn unique_rust_fact_oid_strings(oids: &[Oid]) -> Vec<String> {
     let mut unique: Vec<String> = oids.iter().map(Oid::to_string).collect();
@@ -17114,11 +18943,20 @@ pub fn rust_fact_oid_query_parameters(
     let placeholders = std::iter::repeat_n("?", chunk.len())
         .collect::<Vec<_>>()
         .join(", ");
-    let mut parameters = Vec::with_capacity(chunk.len() + 2);
+    let mut parameters = Vec::with_capacity(chunk.len() + 5);
     parameters.push(rusqlite::types::Value::Text(lang.to_owned()));
     parameters.push(rusqlite::types::Value::Integer(generation.get()));
     parameters.push(key.variant.as_bytes().to_vec().into());
     parameters.extend(chunk.iter().cloned().map(rusqlite::types::Value::Text));
+    let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+        crate::analyzer::Language::Rust,
+    );
+    parameters.push(identity.facts_version.into());
+    parameters.push(
+        identity
+            .witness
+            .map_or(rusqlite::types::Value::Null, |w| w.to_vec().into()),
+    );
     (placeholders, parameters)
 }
 
@@ -17474,6 +19312,18 @@ fn read_canonical_import_metadata_bulk(
     key: &BlobKey,
     oids: &[String],
 ) -> Result<HashMap<String, (String, bool)>> {
+    require_unbounded_hydration(
+        read_canonical_import_metadata_bulk_bounded(conn, key, oids, None)?,
+        "unbounded import metadata hydration stopped unexpectedly",
+    )
+}
+
+fn read_canonical_import_metadata_bulk_bounded(
+    conn: &Connection,
+    key: &BlobKey,
+    oids: &[String],
+    mut budget: Option<&mut ImportPrefetchBytes>,
+) -> Result<Option<HashMap<String, (String, bool)>>> {
     let mut out = HashMap::default();
     for chunk in oids.chunks(900) {
         if chunk.is_empty() {
@@ -17502,10 +19352,19 @@ fn read_canonical_import_metadata_bulk(
         })?;
         for row in rows {
             let (oid, package_name, contains_tests) = row?;
+            if budget.as_deref_mut().is_some_and(|b| {
+                !b.admit(
+                    oid.capacity()
+                        + package_name.capacity()
+                        + std::mem::size_of::<(String, String, bool)>(),
+                )
+            }) {
+                return Ok(None);
+            }
             out.insert(oid, (package_name, contains_tests));
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn read_unit_rows_bulk(
@@ -17657,6 +19516,21 @@ pub fn import_path_children_sql(
     )
 }
 
+struct ImportPrefetchBytes {
+    remaining: usize,
+}
+
+impl ImportPrefetchBytes {
+    fn admit(&mut self, bytes: usize) -> bool {
+        if let Some(remaining) = self.remaining.checked_sub(bytes) {
+            self.remaining = remaining;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Fill the three child lists of every already-hydrated import in `by_oid`.
 ///
 /// `ordinal` is dense from zero within a blob because the writer enumerates
@@ -17671,6 +19545,7 @@ fn attach_import_path_children(
     oids: &[String],
     by_oid: &mut HashMap<String, Vec<ImportInfo>>,
     session: Option<&ResolutionSession>,
+    mut budget: Option<&mut ImportPrefetchBytes>,
 ) -> Result<bool> {
     for chunk in oids.chunks(900) {
         if chunk.is_empty() {
@@ -17707,12 +19582,31 @@ fn attach_import_path_children(
                     "{table} child references unavailable import path: blob={oid:?}, ordinal={ordinal}"
                 )))?;
                 match table {
-                    "source_import_path_segments" => path.segments.push(row.get(2)?),
-                    "source_import_lexical_prefixes" => path.lexical_prefixes.push(row.get(2)?),
-                    _ => path.lexical_scopes.push(StructuredImportScope {
-                        start_byte: i64_to_usize(row.get::<_, i64>(2)?)?,
-                        end_byte: i64_to_usize(row.get::<_, i64>(3)?)?,
-                    }),
+                    "source_import_path_segments" | "source_import_lexical_prefixes" => {
+                        let value: String = row.get(2)?;
+                        if budget.as_deref_mut().is_some_and(|b| {
+                            !b.admit(value.capacity() + 2 * std::mem::size_of::<String>())
+                        }) {
+                            return Ok(false);
+                        }
+                        if table == "source_import_path_segments" {
+                            path.segments.push(value);
+                        } else {
+                            path.lexical_prefixes.push(value);
+                        }
+                    }
+                    _ => {
+                        let value = StructuredImportScope {
+                            start_byte: i64_to_usize(row.get::<_, i64>(2)?)?,
+                            end_byte: i64_to_usize(row.get::<_, i64>(3)?)?,
+                        };
+                        if budget.as_deref_mut().is_some_and(|b| {
+                            !b.admit(2 * std::mem::size_of::<StructuredImportScope>())
+                        }) {
+                            return Ok(false);
+                        }
+                        path.lexical_scopes.push(value);
+                    }
                 }
             }
         }
@@ -17727,7 +19621,7 @@ pub fn read_import_infos_bulk(
     oids: &[String],
 ) -> Result<HashMap<String, Vec<ImportInfo>>> {
     require_unbounded_hydration(
-        read_import_infos_bulk_with_session(conn, key, oids, None)?,
+        read_import_infos_bulk_with_session(conn, key, oids, None, None)?,
         "unbounded import-info hydration stopped unexpectedly",
     )
 }
@@ -17755,6 +19649,7 @@ fn read_import_infos_bulk_with_session(
     key: &BlobKey,
     oids: &[String],
     session: Option<&ResolutionSession>,
+    mut budget: Option<&mut ImportPrefetchBytes>,
 ) -> Result<Option<HashMap<String, Vec<ImportInfo>>>> {
     let mut out: HashMap<String, Vec<ImportInfo>> = HashMap::default();
     for chunk in oids.chunks(900) {
@@ -17772,10 +19667,16 @@ fn read_import_infos_bulk_with_session(
             }
             let oid = row.get::<_, String>(0)?;
             let import = import_info_from_statement_row(row, 1)?;
+            if budget.as_deref_mut().is_some_and(|b| {
+                use brokk_bifrost_core::retention_budget::RetainedBytes;
+                !b.admit(import.retained_bytes() + std::mem::size_of::<ImportInfo>() + oid.len())
+            }) {
+                return Ok(None);
+            }
             out.entry(oid).or_default().push(import);
         }
     }
-    if !attach_import_path_children(conn, key, oids, &mut out, session)? {
+    if !attach_import_path_children(conn, key, oids, &mut out, session, budget)? {
         return Ok(None);
     }
     Ok(Some(out))
@@ -18430,30 +20331,6 @@ fn candidate_with_hydrated_fq(
     }
 }
 
-#[doc(hidden)]
-pub fn code_unit_from_hydrated_row(
-    row: &HydratedCandidateRow,
-    file: &ProjectFile,
-    fq: FqName,
-    package_segment_count: usize,
-) -> CodeUnit {
-    let unit = CodeUnit::from_fq(
-        file.clone(),
-        row.kind,
-        fq,
-        package_segment_count,
-        row.signature.clone(),
-        row.flags.synthetic,
-    );
-    if row.lang == "rust"
-        && let Some(anchor) = row.fq.as_ref().and_then(|identity| identity.anchor)
-    {
-        unit.with_package_anchor(anchor)
-    } else {
-        unit
-    }
-}
-
 impl CandidateRowContainer for CandidateRow {
     type Hydrated = HydratedCandidateRow;
 
@@ -19032,6 +20909,50 @@ fn like_contains_pattern(literal: &str) -> String {
     pattern
 }
 
+/// One `CASE` arm per pattern, each the AND of its literals' channel probes,
+/// binding every distinct literal to one shared slot after the languages.
+///
+/// CASE avoids SQLite's left-deep OR expression limit. A NULL condition is
+/// not taken, just as NULL does not pass an OR predicate. The producer caps
+/// required literals per pattern at four, so each AND chain is bounded.
+fn search_literal_case(
+    langs: &[String],
+    required_literals: Option<&[Vec<String>]>,
+    channel: impl Fn(usize) -> String,
+) -> (Option<String>, Vec<String>) {
+    let mut parameters = Vec::new();
+    let mut slots = HashMap::default();
+    let case = required_literals.filter(|patterns| !patterns.is_empty()).map(|patterns| {
+        assert!(patterns.iter().all(|literals| !literals.is_empty()), "a pattern without a required literal makes the prefilter unconditionally true: {patterns:?}");
+        let arms = patterns.iter().map(|literals| {
+            let conjuncts = literals.iter().map(|literal| {
+                let slot = *slots.entry(literal).or_insert_with(|| {
+                    parameters.push(like_contains_pattern(literal));
+                    langs.len() + parameters.len()
+                });
+                channel(slot)
+            }).collect::<Vec<_>>().join(" AND ");
+            format!("WHEN ({conjuncts}) THEN 1")
+        }).collect::<Vec<_>>().join(" ");
+        format!("CASE {arms} ELSE 0 END")
+    });
+    (case, parameters)
+}
+
+type SearchCandidateSqlBuilder = fn(&[String], Option<&[Vec<String>]>) -> (String, Vec<String>);
+
+fn search_candidate_name_rows_with_owners_sql(
+    langs: &[String],
+    required_literals: Option<&[Vec<String>]>,
+) -> (String, Vec<String>) {
+    let (mut sql, parameters) = search_candidate_name_rows_sql(langs, required_literals);
+    let (owners, owner_parameters) = cpp_search_owner_name_rows_sql(langs, required_literals);
+    assert_eq!(parameters, owner_parameters);
+    sql.push_str(" UNION ALL ");
+    sql.push_str(&owners);
+    (sql, parameters)
+}
+
 /// The candidate-name projection and the literal prefilter parameters it binds.
 ///
 /// The predicate is built here, next to the query it feeds, so a test can pin
@@ -19065,37 +20986,16 @@ fn search_candidate_name_rows_sql(
     // case-insensitive on its own, which is the case rule the extracted literals
     // are built for, while `lower()` allocated a folded copy of every column of
     // every row for every literal.
-    let mut literal_parameters: Vec<String> = Vec::new();
-    let literal_predicate = required_literals
-        .filter(|per_pattern| !per_pattern.is_empty())
-        .map(|per_pattern| {
-            assert!(
-                per_pattern.iter().all(|literals| !literals.is_empty()),
-                "a pattern without a required literal makes the prefilter unconditionally true: {per_pattern:?}"
-            );
-            let disjuncts = per_pattern
-                .iter()
-                .map(|literals| {
-                    let conjuncts = literals
-                        .iter()
-                        .map(|literal| {
-                            literal_parameters.push(like_contains_pattern(literal));
-                            let parameter = langs.len() + literal_parameters.len();
-                            format!(
-                                r"(units.short_name LIKE ?{parameter} ESCAPE '\'
-                                  OR units.content_qualifier LIKE ?{parameter} ESCAPE '\'
-                                  OR (units.lang = 'rust' AND units.exact_fqn_tail LIKE ?{parameter} ESCAPE '\')
-                                  OR active.package_literals LIKE ?{parameter} ESCAPE '\')"
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" AND ");
-                    format!("({conjuncts})")
-                })
-                .collect::<Vec<_>>()
-                .join(" OR ");
-            format!(" AND (active.prefilter_exempt = 1 OR {disjuncts})")
-        })
+    let (case, literal_parameters) = search_literal_case(langs, required_literals, |parameter| {
+        format!(
+            r"(units.short_name LIKE ?{parameter} ESCAPE '\'
+            OR units.content_qualifier LIKE ?{parameter} ESCAPE '\'
+            OR (units.lang = 'rust' AND units.exact_fqn_tail LIKE ?{parameter} ESCAPE '\')
+            OR active.package_literals LIKE ?{parameter} ESCAPE '\')"
+        )
+    });
+    let literal_predicate = case
+        .map(|case| format!(" AND (active.prefilter_exempt = 1 OR {case})"))
         .unwrap_or_default();
     let language_parameters = (1..=langs.len())
         .map(|index| format!("?{index}"))
@@ -19134,33 +21034,16 @@ fn search_candidate_name_rows_sql(
 fn cpp_search_owner_name_rows_sql(
     langs: &[String],
     required_literals: Option<&[Vec<String>]>,
-    parameter_offset: usize,
 ) -> (String, Vec<String>) {
-    let mut parameters = Vec::new();
-    let literal_predicate = required_literals
-        .map(|patterns| {
-            let disjuncts = patterns
-                .iter()
-                .map(|literals| {
-                    let conjuncts = literals
-                        .iter()
-                        .map(|literal| {
-                            parameters.push(like_contains_pattern(literal));
-                            let slot = langs.len() + parameter_offset + parameters.len();
-                            format!(
-                                r"(owner.short_name LIKE ?{slot} ESCAPE '\'
-                    OR owner.content_qualifier LIKE ?{slot} ESCAPE '\'
-                    OR member.segment LIKE ?{slot} ESCAPE '\')"
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" AND ");
-                    format!("({conjuncts})")
-                })
-                .collect::<Vec<_>>()
-                .join(" OR ");
-            format!(" AND ({disjuncts})")
-        })
+    let (case, parameters) = search_literal_case(langs, required_literals, |slot| {
+        format!(
+            r"(owner.short_name LIKE ?{slot} ESCAPE '\'
+            OR owner.content_qualifier LIKE ?{slot} ESCAPE '\'
+            OR member.segment LIKE ?{slot} ESCAPE '\')"
+        )
+    });
+    let literal_predicate = case
+        .map(|case| format!(" AND ({case})"))
         .unwrap_or_default();
     let language_slots = (1..=langs.len())
         .map(|slot| format!("?{slot}"))
@@ -19348,10 +21231,8 @@ pub const REVERSE_IMPORT_CANDIDATE_BLOBS_SQL: &str = "SELECT DISTINCT files.rel_
 
       AND files.valid_from <= selected.revision
       AND (files.valid_until IS NULL OR selected.revision < files.valid_until)
-     LEFT JOIN csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
-     WHERE keys.parse_variant = COALESCE(decisions.decision_digest, x'') AND requested.kind IN (0, 1)
-       AND imports.is_wildcard = requested.kind
-       AND imports.path_kind IS NOT 'static_member'";
+     WHERE keys.parse_variant = COALESCE(files.decision_digest, x'') AND requested.kind IN (0, 1)
+       AND imports.is_wildcard = requested.kind";
 
 const REVERSE_TYPE_CANDIDATE_BLOBS_SQL: &str = "SELECT DISTINCT files.rel_path
      FROM temp.reverse_import_lookup_keys AS requested
@@ -19377,8 +21258,7 @@ const REVERSE_TYPE_CANDIDATE_BLOBS_SQL: &str = "SELECT DISTINCT files.rel_path
 
       AND files.valid_from <= selected.revision
       AND (files.valid_until IS NULL OR selected.revision < files.valid_until)
-     LEFT JOIN csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
-     WHERE keys.parse_variant = COALESCE(decisions.decision_digest, x'') AND requested.kind = 2";
+     WHERE keys.parse_variant = COALESCE(files.decision_digest, x'') AND requested.kind = 2";
 
 const REVERSE_IDENTIFIER_CANDIDATE_PATHS_SQL: &str = "SELECT DISTINCT files.rel_path
      FROM temp.reverse_import_lookup_keys AS requested
@@ -19404,8 +21284,7 @@ const REVERSE_IDENTIFIER_CANDIDATE_PATHS_SQL: &str = "SELECT DISTINCT files.rel_
 
       AND files.valid_from <= selected.revision
       AND (files.valid_until IS NULL OR selected.revision < files.valid_until)
-     LEFT JOIN csharp_file_version_decisions AS decisions ON decisions.file_version_id = files.file_version_id
-     WHERE keys.parse_variant = COALESCE(decisions.decision_digest, x'') AND requested.kind = 2";
+     WHERE keys.parse_variant = COALESCE(files.decision_digest, x'') AND requested.kind = 2";
 
 #[doc(hidden)]
 pub fn sync_reverse_reference_lookup_keys(
@@ -19674,8 +21553,8 @@ fn blobs_with_structured_imports_conn(
 }
 
 #[doc(hidden)]
-pub fn read_unit_rows<A: StoreLanguageAdapter>(
-    conn: &Connection,
+pub fn read_unit_rows<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
     key: &BlobKey,
     adapter: &A,
     file: &ProjectFile,
@@ -19686,8 +21565,8 @@ pub fn read_unit_rows<A: StoreLanguageAdapter>(
 
 /// Mount canonical unit identities for source-family declaration bridges.
 #[doc(hidden)]
-pub fn read_source_unit_map<A: StoreLanguageAdapter>(
-    conn: &Connection,
+pub fn read_source_unit_map<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
     key: &BlobKey,
     adapter: &A,
     file: &ProjectFile,
@@ -19698,8 +21577,8 @@ pub fn read_source_unit_map<A: StoreLanguageAdapter>(
 }
 
 #[doc(hidden)]
-pub fn read_unit_rows_while<A: StoreLanguageAdapter>(
-    conn: &Connection,
+pub fn read_unit_rows_while<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
     key: &BlobKey,
     adapter: &A,
     file: &ProjectFile,
@@ -19808,7 +21687,14 @@ fn read_import_infos_with_session(
     }
     let mut by_oid = HashMap::default();
     by_oid.insert(oid.to_string(), imports);
-    if !attach_import_path_children(conn, key, std::slice::from_ref(&oid), &mut by_oid, session)? {
+    if !attach_import_path_children(
+        conn,
+        key,
+        std::slice::from_ref(&oid),
+        &mut by_oid,
+        session,
+        None,
+    )? {
         return Ok(None);
     }
     Ok(Some(by_oid.remove(&oid).unwrap_or_default()))
@@ -20434,7 +22320,6 @@ fn ensure_language_epochs_tx(
             tx.prepare_cached("DELETE FROM rust_package_route_publications")?
                 .execute([])?;
             tx.execute("DELETE FROM rust_package_route_versions", [])?;
-            tx.execute("DELETE FROM rust_crate_versions WHERE lang = ?1", [lang])?;
             // A store below the frontier evidence migration (an upgrade test's
             // pre-migration schema rotates before it migrates) has no frontier
             // rows to retire; every other error still propagates.
@@ -20452,19 +22337,7 @@ fn ensure_language_epochs_tx(
         // Withdraw old selections. The bounded collector owns the payload
         // of any summary or topology this rotation leaves unbound.
         tx.execute(unit_summaries::DELETE_LANGUAGE_VERSIONS_SQL, [lang])?;
-        if lang == "rust" {
-            // Reusing an earlier epoch string must not rebind the topology's
-            // old generation-local blob IDs while its payload awaits GC.
-            brokk_bifrost_core::cache_gc::tombstone_unbound_rust_topologies(&tx)?;
-        }
-        let generation: i64 = tx.query_row(
-            "UPDATE analysis_generation_sequence
-         SET next_generation = next_generation + 1
-         WHERE id = 1 AND next_generation < 9223372036854775807
-         RETURNING next_generation - 1",
-            [],
-            |row| row.get(0),
-        )?;
+        let generation = allocate_analysis_generation(&tx)?;
         tx.execute(
             "INSERT INTO analysis_epochs(lang, epoch, generation) VALUES(?1, ?2, ?3)
          ON CONFLICT(lang) DO UPDATE SET
@@ -20476,6 +22349,17 @@ fn ensure_language_epochs_tx(
     }
     tx.commit()?;
     Ok(generations)
+}
+
+fn allocate_analysis_generation(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "UPDATE analysis_generation_sequence
+         SET next_generation = next_generation + 1
+         WHERE id = 1 AND next_generation < 9223372036854775807
+         RETURNING next_generation - 1",
+        [],
+        |row| row.get(0),
+    )
 }
 
 fn matching_language_epochs_conn(
@@ -20500,30 +22384,6 @@ fn matching_language_epochs_conn(
         generations.insert(lang.clone(), GenerationId(generation));
     }
     Ok(Some(generations))
-}
-
-/// Return the head revision of one storage language after checking that it is
-/// still the revision the analyzer based its change on.
-/// The certificate stored at a revision: its derivation identity, its failure
-/// rows and, for a bounded revision image, the typed bounded-tree record. A
-/// bounded certificate keeps one summary failure row so a reader that does not
-/// know the record still fails closed.
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RustListingInput {
-    pub identity: [u8; 32],
-    pub failures: Vec<(String, String)>,
-    pub bounded: Option<BoundedTreeRecord>,
-}
-
-impl RustListingInput {
-    pub fn new(identity: [u8; 32], failures: Vec<(String, String)>) -> Self {
-        Self {
-            identity,
-            failures,
-            bounded: None,
-        }
-    }
 }
 
 /// What `rust_listing_certificate_at` reads. Equality of the bounded part is
@@ -20853,7 +22713,7 @@ pub enum StoredCascadeCost {
 
 fn stored_blob_cascade_costs_conn(
     conn: &Connection,
-    prepared: &[&PreparedParsedBlob],
+    prepared: &[&PreparedParsedBlobRows],
     mut on_query: impl FnMut(),
 ) -> Result<Vec<StoredBlobReplacementCost>> {
     const KEYS_PER_QUERY: usize = PersistBatchTargets::PRODUCTION.max_blobs;
@@ -20963,6 +22823,7 @@ pub fn stored_blob_cascade_costs_sql(key_count: usize) -> String {
            CASE WHEN blob.id IS NULL THEN 0 ELSE {complete_rows} END,
            CASE WHEN blob.id IS NULL THEN 0
              WHEN meta.blob_id IS NULL THEN {class_set_bytes} + {semantic_ir_bytes} + {surface_bytes} + {placement_bytes}
+               + COALESCE((SELECT SUM(payload_bytes) FROM module_member_mutation_facts WHERE blob_id = blob.id), 0)
                + COALESCE((SELECT payload_bytes FROM resolution_fragment_interiors
                  WHERE blob_id = blob.id AND publication_state = 'complete'), 0)
                + COALESCE((SELECT SUM(length(workspace_id) + length(lang))
@@ -21006,27 +22867,13 @@ pub fn persisted_blob_mutation_cost_fallback_statement(
         .map_err(StoreError::from)
 }
 
-#[doc(hidden)]
-pub fn persisted_blob_mutation_cost_fallback_sql() -> &'static str {
-    // The signature-metadata term is composed rather than written out so that
-    // it cannot drift from `SIGNATURE_METADATA_TEXT_COLUMNS`. The subquery
-    // leaves the table unaliased on purpose: a plan pin asserts
-    // `SEARCH unit_signature_metadata USING PRIMARY KEY`.
-    // The visibility subtraction runs only for canonical visibility metadata.
-    // Seek its native rows directly: correlating an aggregate over the legacy/
-    // native UNION view prevents SQLite from pushing down the blob key.
+fn persisted_blob_payload_cost_expr_sql() -> &'static str {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         let signature_metadata_bytes = signature_metadata_row_bytes_sql("unit_signature_metadata");
-        let complete_rows = complete_blob_cascade_rows_sql("blob.id");
         let rust_projection_bytes = rust_projection_cascade_payload_bytes_sql("blob.id");
-        let class_set_bytes = class_set_summary_cascade_payload_bytes_sql("blob.id");
         let semantic_ir_bytes = semantic_ir_cascade_payload_bytes_sql("blob.id");
-        let surface_bytes = surface_cascade_payload_bytes_sql("blob.id");
-        let placement_bytes = rust_placement_root_route_cascade_payload_bytes_sql("blob.id");
         format!(
-            "SELECT
-       {complete_rows},
-       CASE WHEN meta.blob_id IS NULL THEN
+            r#"       CASE WHEN meta.blob_id IS NULL THEN
          COALESCE((SELECT payload_bytes FROM resolution_fragment_interiors
            WHERE blob_id = blob.id AND publication_state = 'complete'), 0) ELSE
          length(CAST(meta.content_package AS BLOB))
@@ -21054,18 +22901,8 @@ pub fn persisted_blob_mutation_cost_fallback_sql() -> &'static str {
            + COALESCE((SELECT SUM(length(CAST(label AS BLOB))
                + COALESCE(length(CAST(name AS BLOB)), 0)) FROM unit_signature_parameters
                WHERE blob_id = blob.id), 0)
-           + COALESCE((SELECT SUM(length(CAST(primary_name AS BLOB))
-               + length(CAST(primary_fq_name AS BLOB))) FROM unit_cpp_class_templates
-               WHERE blob_id = blob.id), 0)
-           + COALESCE((SELECT SUM(length(CAST(name AS BLOB)))
-               FROM unit_cpp_class_template_parameters WHERE blob_id = blob.id), 0)
-           + COALESCE((SELECT SUM(length(CAST(component AS BLOB)))
-               FROM unit_cpp_class_template_alias_components WHERE blob_id = blob.id), 0)
-           + COALESCE((SELECT SUM(length(CAST(text AS BLOB)))
-               FROM unit_cpp_class_template_expressions WHERE blob_id = blob.id), 0)
-           + COALESCE((SELECT SUM(COALESCE(length(CAST(text AS BLOB)), 0)
-               + COALESCE(length(CAST(atom_kind AS BLOB)), 0))
-               FROM unit_cpp_class_template_terms WHERE blob_id = blob.id), 0)
+           + COALESCE((SELECT length(payload_jsonb)
+               FROM unit_cpp_class_template_arenas WHERE blob_id = blob.id), 0)
            + COALESCE((SELECT SUM(length(CAST(raw AS BLOB))
                + length(CAST(lookup_path AS BLOB))) FROM unit_supertypes
                WHERE blob_id = blob.id), 0)
@@ -21079,6 +22916,12 @@ pub fn persisted_blob_mutation_cost_fallback_sql() -> &'static str {
                WHERE blob_id = blob.id), 0)
            + COALESCE((SELECT SUM(length(CAST(identifier AS BLOB))) FROM reference_identifiers
                WHERE blob_id = blob.id), 0)
+           + COALESCE((SELECT SUM(length(CAST(symbol AS BLOB))) FROM csharp_source_condition_symbols WHERE blob_id = blob.id), 0)
+           + COALESCE((SELECT SUM(20
+               + COALESCE((SELECT SUM(length(CAST(value AS BLOB))) FROM json_each(chain.unknown_symbols)), 0)
+               + COALESCE((SELECT SUM(length(CAST(value AS BLOB))) FROM json_each(chain.open_reasons)), 0)
+               + COALESCE((SELECT SUM(length(CAST(value AS BLOB))) FROM json_each(chain.disagreeing_owners)), 0))
+               FROM csharp_undecided_chains AS chain WHERE chain.blob_id = blob.id), 0)
            + COALESCE((SELECT facts.payload_bytes FROM source_fact_manifests AS facts
               WHERE facts.blob_id = blob.id AND facts.publication_state = 'complete'), 0)
            + COALESCE((
@@ -21100,18 +22943,38 @@ pub fn persisted_blob_mutation_cost_fallback_sql() -> &'static str {
                WHERE interior.blob_id = blob.id
                  AND interior.publication_state = 'complete'
              ), 0) END
-         + {class_set_bytes}
          + {rust_projection_bytes}
          + {semantic_ir_bytes}
-         + {surface_bytes}
-         + {placement_bytes}
-         + COALESCE((SELECT SUM(length(CAST(workspace_id AS BLOB)) + length(CAST(lang AS BLOB)))
-           FROM workspace_resolution_content_roots WHERE blob_id = blob.id), 0)
-     FROM blobs AS blob
-     LEFT JOIN blob_meta AS meta
-       ON meta.blob_id = blob.id
-     WHERE blob.blob_oid = ?1 AND blob.lang = ?2 AND blob.parse_variant = ?3"
+         + COALESCE((SELECT SUM(payload_bytes) FROM module_member_mutation_facts
+             WHERE blob_id = blob.id), 0)"#
         )
+    });
+    SQL.as_str()
+}
+
+pub(super) fn persisted_blob_payload_cost_by_id_sql() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT {} FROM blobs AS blob LEFT JOIN blob_meta AS meta ON meta.blob_id = blob.id WHERE blob.id = ?1",
+            persisted_blob_payload_cost_expr_sql()
+        )
+    });
+    SQL.as_str()
+}
+
+#[doc(hidden)]
+pub fn persisted_blob_mutation_cost_fallback_sql() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        let complete_rows = complete_blob_cascade_rows_sql("blob.id");
+        let payload = persisted_blob_payload_cost_expr_sql();
+        let class_set_bytes = class_set_summary_cascade_payload_bytes_sql("blob.id");
+        let surface_bytes = surface_cascade_payload_bytes_sql("blob.id");
+        let placement_bytes = rust_placement_root_route_cascade_payload_bytes_sql("blob.id");
+        format!("SELECT {complete_rows}, {payload} + {class_set_bytes} + {surface_bytes} + {placement_bytes}
+            + COALESCE((SELECT SUM(length(CAST(workspace_id AS BLOB)) + length(CAST(lang AS BLOB)))
+              FROM workspace_resolution_content_roots WHERE blob_id = blob.id), 0)
+            FROM blobs AS blob LEFT JOIN blob_meta AS meta ON meta.blob_id = blob.id
+            WHERE blob.blob_oid = ?1 AND blob.lang = ?2 AND blob.parse_variant = ?3")
     });
     SQL.as_str()
 }
@@ -21153,6 +23016,98 @@ fn verified_parsed_blob_keys_conn(
     )
 }
 
+const CURRENT_SOURCE_FORMAT_SQL: &str = "SELECT EXISTS(SELECT 1 FROM source_fact_manifests WHERE blob_id = ?1 AND publication_state = 'complete' AND facts_version = ?2 AND structural_format_identity IS ?3)";
+
+const MISSING_SOURCE_PUBLICATION_SQL: &str = "SELECT requested.blob_oid, requested.lang, requested.parse_variant
+ FROM temp.requested_parsed_blobs AS requested
+ LEFT JOIN analysis_epochs AS epoch ON epoch.lang = requested.lang
+ LEFT JOIN blobs AS blob ON blob.blob_oid = requested.blob_oid AND blob.lang = requested.lang
+   AND blob.parse_variant = requested.parse_variant AND blob.generation = COALESCE(epoch.generation, 0)
+ LEFT JOIN blob_meta AS meta ON meta.blob_id = blob.id AND meta.lang = requested.lang AND meta.is_complete = 1 AND meta.publication_witness IS NOT NULL
+   AND EXISTS (SELECT 1 FROM source_fact_readiness AS readiness WHERE readiness.blob_id = meta.blob_id AND readiness.available = 1)
+   AND EXISTS (SELECT 1 FROM source_fact_manifests AS format WHERE format.blob_id = meta.blob_id AND format.publication_state = 'complete' AND format.facts_version = ?1 AND format.structural_format_identity IS ?2)
+ WHERE meta.blob_id IS NULL OR EXISTS (
+   SELECT 1 FROM temp.requested_analysis_projections AS projection
+   LEFT JOIN temp.requested_parsed_blobs AS independent ON independent.blob_oid = projection.blob_oid
+     AND independent.lang = projection.projection_lang AND independent.parse_variant = projection.parse_variant
+   LEFT JOIN analysis_epochs AS projection_epoch ON projection_epoch.lang = projection.projection_lang
+   JOIN blobs AS projection_blob ON projection_blob.blob_oid = projection.blob_oid
+     AND projection_blob.lang = projection.projection_lang AND projection_blob.parse_variant = projection.parse_variant
+   LEFT JOIN blob_meta AS projection_meta ON projection_meta.blob_id = projection_blob.id
+     AND projection_meta.lang = projection.projection_lang AND projection_meta.is_complete = 1 AND projection_meta.publication_witness IS NOT NULL
+     AND EXISTS (SELECT 1 FROM source_fact_readiness AS readiness WHERE readiness.blob_id = projection_meta.blob_id AND readiness.available = 1)
+     AND EXISTS (SELECT 1 FROM source_fact_manifests AS format WHERE format.blob_id = projection_meta.blob_id AND format.publication_state = 'complete' AND format.facts_version = ?1 AND format.structural_format_identity IS ?2)
+   WHERE projection.blob_oid = requested.blob_oid AND projection.primary_lang = requested.lang
+     AND projection.parse_variant = requested.parse_variant AND independent.blob_oid IS NULL
+     AND (projection_blob.generation != COALESCE(projection_epoch.generation, 0) OR projection_meta.blob_id IS NULL))
+ ORDER BY requested.ordinal";
+
+const REQUIRED_EXISTING_SOURCE_PROJECTIONS_SQL: &str = "SELECT projection.blob_oid, projection.primary_lang, projection.projection_lang, projection.parse_variant
+ FROM temp.requested_analysis_projections AS projection
+ JOIN temp.requested_parsed_blobs AS owner ON owner.blob_oid = projection.blob_oid AND owner.lang = projection.primary_lang AND owner.parse_variant = projection.parse_variant
+ LEFT JOIN temp.requested_parsed_blobs AS independent ON independent.blob_oid = projection.blob_oid AND independent.lang = projection.projection_lang AND independent.parse_variant = projection.parse_variant
+ LEFT JOIN analysis_epochs AS epoch ON epoch.lang = projection.projection_lang
+ CROSS JOIN blobs AS blob ON blob.blob_oid = projection.blob_oid AND blob.lang = projection.projection_lang AND blob.parse_variant = projection.parse_variant
+ LEFT JOIN blob_meta AS meta ON meta.blob_id = blob.id AND meta.lang = projection.projection_lang AND meta.is_complete = 1 AND meta.publication_witness IS NOT NULL
+   AND EXISTS (SELECT 1 FROM source_fact_readiness AS readiness WHERE readiness.blob_id = meta.blob_id AND readiness.available = 1)
+   AND EXISTS (SELECT 1 FROM source_fact_manifests AS format WHERE format.blob_id = meta.blob_id AND format.publication_state = 'complete' AND format.facts_version = ?1 AND format.structural_format_identity IS ?2)
+ WHERE independent.blob_oid IS NULL AND (blob.generation != COALESCE(epoch.generation, 0) OR meta.blob_id IS NULL)
+ ORDER BY owner.ordinal, projection.projection_lang";
+
+const MISSING_RESOLUTION_PUBLICATION_SQL: &str = "SELECT requested.blob_oid, requested.lang, requested.parse_variant
+ FROM temp.requested_parsed_blobs AS requested
+ LEFT JOIN analysis_epochs AS epoch ON epoch.lang = requested.lang
+ LEFT JOIN blobs AS blob ON blob.blob_oid = requested.blob_oid AND blob.lang = requested.lang
+   AND blob.parse_variant = requested.parse_variant AND blob.generation = COALESCE(epoch.generation, 0)
+ LEFT JOIN blob_meta AS meta ON meta.blob_id = blob.id AND meta.lang = requested.lang AND meta.is_complete = 1 AND meta.publication_witness IS NOT NULL
+   AND EXISTS (SELECT 1 FROM source_fact_readiness AS readiness WHERE readiness.blob_id = meta.blob_id AND readiness.available = 1)
+   AND EXISTS (SELECT 1 FROM source_fact_manifests AS format WHERE format.blob_id = meta.blob_id AND format.publication_state = 'complete' AND format.facts_version = ?3 AND format.structural_format_identity IS ?4)
+ LEFT JOIN resolution_producer_epochs AS active ON active.lang = requested.lang AND active.producer_epoch = ?1
+ LEFT JOIN resolution_fragment_interiors AS interior ON interior.blob_id = meta.blob_id AND interior.lang = requested.lang
+   AND interior.semantic_language = ?2 AND interior.producer_epoch = active.producer_epoch AND interior.publication_state = 'complete'
+ WHERE interior.blob_id IS NULL ORDER BY requested.ordinal";
+
+const MISSING_ADMITTED_RESOLUTION_PUBLICATION_SQL: &str = "SELECT requested.blob_oid, requested.lang, requested.parse_variant
+ FROM temp.requested_parsed_blobs AS requested
+ LEFT JOIN analysis_epochs AS epoch ON epoch.lang = requested.lang
+ CROSS JOIN blobs AS blob ON blob.blob_oid = requested.blob_oid AND blob.lang = requested.lang
+   AND blob.parse_variant = requested.parse_variant AND blob.generation = COALESCE(epoch.generation, 0)
+ CROSS JOIN blob_meta AS meta ON meta.blob_id = blob.id AND meta.lang = requested.lang AND meta.is_complete = 1 AND meta.publication_witness IS NOT NULL
+   AND EXISTS (SELECT 1 FROM source_fact_readiness AS readiness WHERE readiness.blob_id = meta.blob_id AND readiness.available = 1)
+   AND EXISTS (SELECT 1 FROM source_fact_manifests AS format WHERE format.blob_id = meta.blob_id AND format.publication_state = 'complete' AND format.facts_version = ?3 AND format.structural_format_identity IS ?4)
+ LEFT JOIN resolution_producer_epochs AS active ON active.lang = requested.lang AND active.producer_epoch = ?1
+ LEFT JOIN resolution_fragment_interiors AS interior ON interior.blob_id = meta.blob_id AND interior.lang = requested.lang
+   AND interior.semantic_language = ?2 AND interior.producer_epoch = active.producer_epoch AND interior.publication_state = 'complete'
+ WHERE interior.blob_id IS NULL ORDER BY requested.ordinal";
+
+const MISSING_EXISTING_PROJECTION_RESOLUTION_SQL: &str = "SELECT projection.blob_oid, projection.projection_lang, projection.parse_variant
+ FROM temp.requested_analysis_projections AS projection
+ JOIN temp.requested_parsed_blobs AS owner ON owner.blob_oid = projection.blob_oid AND owner.lang = projection.primary_lang AND owner.parse_variant = projection.parse_variant
+ LEFT JOIN temp.requested_parsed_blobs AS independent ON independent.blob_oid = projection.blob_oid AND independent.lang = projection.projection_lang AND independent.parse_variant = projection.parse_variant
+ LEFT JOIN analysis_epochs AS epoch ON epoch.lang = projection.projection_lang
+ CROSS JOIN blobs AS blob ON blob.blob_oid = projection.blob_oid AND blob.lang = projection.projection_lang AND blob.parse_variant = projection.parse_variant
+ LEFT JOIN blob_meta AS meta ON meta.blob_id = blob.id AND blob.generation = COALESCE(epoch.generation, 0) AND meta.lang = projection.projection_lang AND meta.is_complete = 1 AND meta.publication_witness IS NOT NULL
+   AND EXISTS (SELECT 1 FROM source_fact_readiness AS readiness WHERE readiness.blob_id = meta.blob_id AND readiness.available = 1)
+   AND EXISTS (SELECT 1 FROM source_fact_manifests AS format WHERE format.blob_id = meta.blob_id AND format.publication_state = 'complete' AND format.facts_version = ?3 AND format.structural_format_identity IS ?4)
+ LEFT JOIN resolution_producer_epochs AS active ON active.lang = projection.projection_lang AND active.producer_epoch = ?1
+ LEFT JOIN resolution_fragment_interiors AS interior ON interior.blob_id = meta.blob_id AND interior.lang = projection.projection_lang
+   AND interior.semantic_language = ?2 AND interior.producer_epoch = active.producer_epoch AND interior.publication_state = 'complete'
+ WHERE independent.blob_oid IS NULL AND interior.blob_id IS NULL ORDER BY owner.ordinal, projection.projection_lang";
+
+const MISSING_ADMITTED_PROJECTION_RESOLUTION_SQL: &str = "SELECT projection.blob_oid, projection.projection_lang, projection.parse_variant
+ FROM temp.requested_analysis_projections AS projection
+ JOIN temp.requested_parsed_blobs AS owner ON owner.blob_oid = projection.blob_oid AND owner.lang = projection.primary_lang AND owner.parse_variant = projection.parse_variant
+ LEFT JOIN temp.requested_parsed_blobs AS independent ON independent.blob_oid = projection.blob_oid AND independent.lang = projection.projection_lang AND independent.parse_variant = projection.parse_variant
+ LEFT JOIN analysis_epochs AS epoch ON epoch.lang = projection.projection_lang
+ CROSS JOIN blobs AS blob ON blob.blob_oid = projection.blob_oid AND blob.lang = projection.projection_lang AND blob.parse_variant = projection.parse_variant
+ CROSS JOIN blob_meta AS meta ON meta.blob_id = blob.id AND blob.generation = COALESCE(epoch.generation, 0) AND meta.lang = projection.projection_lang AND meta.is_complete = 1 AND meta.publication_witness IS NOT NULL
+   AND EXISTS (SELECT 1 FROM source_fact_readiness AS readiness WHERE readiness.blob_id = meta.blob_id AND readiness.available = 1)
+   AND EXISTS (SELECT 1 FROM source_fact_manifests AS format WHERE format.blob_id = meta.blob_id AND format.publication_state = 'complete' AND format.facts_version = ?3 AND format.structural_format_identity IS ?4)
+ LEFT JOIN resolution_producer_epochs AS active ON active.lang = projection.projection_lang AND active.producer_epoch = ?1
+ LEFT JOIN resolution_fragment_interiors AS interior ON interior.blob_id = meta.blob_id AND interior.lang = projection.projection_lang
+   AND interior.semantic_language = ?2 AND interior.producer_epoch = active.producer_epoch AND interior.publication_state = 'complete'
+ WHERE independent.blob_oid IS NULL AND interior.blob_id IS NULL ORDER BY owner.ordinal, projection.projection_lang";
+
 const MISSING_PUBLISHED_COMPLETE_ANALYSIS_SQL: &str = "SELECT requested.blob_oid, requested.lang, requested.parse_variant
      FROM temp.requested_parsed_blobs AS requested
      LEFT JOIN analysis_epochs AS primary_epoch
@@ -21176,17 +23131,8 @@ const MISSING_PUBLISHED_COMPLETE_ANALYSIS_SQL: &str = "SELECT requested.blob_oid
       AND primary_interior.semantic_language = ?1
       AND primary_interior.producer_epoch = primary_resolution_epoch.producer_epoch
       AND primary_interior.publication_state = 'complete'
-     LEFT JOIN semantic_ir_producer_epochs AS primary_semantic_epoch
-       ON primary_semantic_epoch.lang = requested.lang
-     LEFT JOIN semantic_ir_publications AS primary_semantic
-       ON primary_semantic.blob_id = primary_blob.id
-      AND primary_semantic.producer_epoch = primary_semantic_epoch.producer_epoch
-      AND primary_semantic.publication_state = 'complete'
      WHERE primary_meta.blob_id IS NULL
         OR primary_interior.blob_id IS NULL
-        OR (primary_semantic_epoch.producer_epoch IS NOT NULL AND primary_semantic.blob_id IS NULL)
-        -- Projections are C++ only and carry no semantic IR rows, so they keep
-        -- the resolution-only predicate below.
         OR EXISTS (
           SELECT 1
           FROM temp.requested_analysis_projections AS projection
@@ -21511,6 +23457,167 @@ fn parsed_blob_keys_conn_with_condition(
     Ok(present)
 }
 
+pub use brokk_bifrost_store_api::structural_vocabulary::StructuralRecoveredBlobInventory;
+
+/// The recovered-blob half of the inventory statement. Same seek discipline
+/// as [`parsed_blob_keys_sql`]: drive seeks on the exact blob key from the
+/// bounded VALUES list; the regions table's `(blob_id, ordinal)` primary key
+/// answers the EXISTS per matched blob.
+fn recovered_regions_blobs_sql(padded_arity: usize) -> String {
+    let values = std::iter::repeat_n("(?, ?, ?)", padded_arity)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "WITH requested(blob_oid, lang, parse_variant) AS (VALUES {values})
+             SELECT requested.blob_oid, requested.lang, requested.parse_variant
+             FROM requested
+             CROSS JOIN blobs AS keys
+               ON keys.blob_oid = requested.blob_oid AND keys.lang = requested.lang AND keys.parse_variant = requested.parse_variant
+             WHERE EXISTS (
+               SELECT 1 FROM source_structural_recovered_regions AS regions
+               WHERE regions.blob_id = keys.id
+             )"
+    )
+}
+
+/// The join and condition fragments of the publication half of the inventory
+/// statement, factored out so the planner pin cannot drift away from the
+/// statement the read path runs. The publication witness mirrors the hydration
+/// manifest query: a complete manifest at the caller's format identity, the
+/// read-path blob completeness condition, and the facts row itself. An older
+/// producer's manifest (facts_version mismatch) is missing, exactly as
+/// hydration would answer.
+fn structural_recovered_publication_parts(padded_arity: usize) -> (String, String) {
+    let marker = padded_arity * 3 + 1;
+    let witness = marker + 1;
+    let joins = format!(
+        "JOIN source_fact_manifests AS manifests
+           ON manifests.blob_id = keys.id AND manifests.publication_state = 'complete'
+          AND manifests.facts_version = ?{marker} AND manifests.structural_format_identity IS ?{witness}"
+    );
+    let condition = format!(
+        "{} AND EXISTS (SELECT 1 FROM source_structural_facts AS facts WHERE facts.blob_id = keys.id)",
+        read_path_parsed_blob_condition()
+    );
+    (joins, condition)
+}
+
+fn structural_identity_for_key(
+    key: &BlobKey,
+) -> Option<brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity> {
+    use brokk_bifrost_store_api::structural_vocabulary::{
+        structural_format_identity, structural_format_language_for_storage,
+    };
+    structural_format_language_for_storage(&key.lang).map(structural_format_identity)
+}
+
+fn validate_structural_identity(
+    identity: brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
+) -> Result<()> {
+    const TAG: i64 = 1_i64 << 62;
+    let valid = match identity.witness {
+        None => (1..TAG).contains(&identity.facts_version),
+        Some(_) => identity.facts_version > TAG,
+    };
+    if !valid {
+        return Err(StoreError::new("invalid structural format identity"));
+    }
+    Ok(())
+}
+
+fn structural_recovered_blob_inventory_conn(
+    conn: &Connection,
+    entries: &[(
+        BlobKey,
+        brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
+    )],
+    cancellation: &CancellationToken,
+) -> Result<StructuralRecoveredBlobInventory> {
+    let mut by_key = HashMap::default();
+    let mut groups: HashMap<_, Vec<BlobKey>> = HashMap::default();
+    for (key, identity) in entries {
+        validate_structural_identity(*identity)?;
+        if let Some(previous) = by_key.insert(key.clone(), *identity) {
+            if previous != *identity {
+                return Err(StoreError::new(
+                    "conflicting structural format identities for blob key",
+                ));
+            }
+            continue;
+        }
+        groups.entry(*identity).or_default().push(key.clone());
+    }
+    let mut inventory = StructuralRecoveredBlobInventory::default();
+    for (identity, keys) in groups {
+        for chunk in keys.chunks(PARSED_BLOB_KEYS_PER_QUERY) {
+            ensure_store_not_cancelled(cancellation, "structural recovered inventory cancelled")?;
+            let padded = padded_arity(chunk.len(), &PAIR_ARITY_LADDER);
+            let mut parameters: Vec<rusqlite::types::Value> = Vec::with_capacity(padded * 3 + 2);
+            for key in chunk {
+                parameters.push(key.oid.to_string().into());
+                parameters.push(key.lang.clone().into());
+                parameters.push(key.variant.as_bytes().to_vec().into());
+            }
+            parameters.resize(padded * 3, rusqlite::types::Value::Null);
+            let collect = |sql: &str,
+                           parameters: &[rusqlite::types::Value],
+                           into: &mut HashSet<BlobKey>|
+             -> Result<()> {
+                let mut stmt = conn.prepare_cached(sql)?;
+                let rows = stmt.query_map(params_from_iter(parameters.iter()), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, ParseVariant>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (oid, lang, variant) = row?;
+                    if let Ok(oid) = Oid::from_str(&oid) {
+                        into.insert(BlobKey { oid, lang, variant });
+                    }
+                }
+                Ok(())
+            };
+            let (joins, condition) = structural_recovered_publication_parts(padded);
+            parameters.push(identity.facts_version.into());
+            parameters.push(
+                identity
+                    .witness
+                    .map_or(rusqlite::types::Value::Null, |w| w.to_vec().into()),
+            );
+            let mut admitted = HashSet::default();
+            collect(
+                &parsed_blob_keys_sql(padded, &joins, &condition),
+                &parameters,
+                &mut admitted,
+            )?;
+            parameters.truncate(padded * 3);
+            // Only carry keys proved by the manifest into the region lookup.
+            // Both statements run in the same transaction and generation snapshot.
+            if !admitted.is_empty() {
+                let admitted_padded = padded_arity(admitted.len(), &PAIR_ARITY_LADDER);
+                if admitted.len() != chunk.len() {
+                    parameters.clear();
+                    for key in chunk.iter().filter(|key| admitted.contains(*key)) {
+                        parameters.push(key.oid.to_string().into());
+                        parameters.push(key.lang.clone().into());
+                        parameters.push(key.variant.as_bytes().to_vec().into());
+                    }
+                    parameters.resize(admitted_padded * 3, rusqlite::types::Value::Null);
+                }
+                collect(
+                    &recovered_regions_blobs_sql(admitted_padded),
+                    &parameters,
+                    &mut inventory.recovered,
+                )?;
+            }
+            inventory.published.extend(admitted);
+        }
+    }
+    Ok(inventory)
+}
+
 #[doc(hidden)]
 pub fn stale_generation_blob_costs_sql(conn: &Connection) -> rusqlite::Result<String> {
     let complete_rows = complete_blob_cascade_rows_sql("blobs.id");
@@ -21644,17 +23751,6 @@ fn reclaim_stale_generation_projections(
              )",
             [],
         )?;
-        tx.execute(
-            "DELETE FROM csharp_file_version_decisions WHERE file_version_id IN (
-               SELECT files.file_version_id FROM workspace_file_versions AS files
-               WHERE (files.workspace_id, files.lang, files.generation, files.valid_from) IN (
-                 SELECT revisions.workspace_id, revisions.lang, revisions.generation, revisions.revision
-                 FROM workspace_revisions AS revisions
-                 LEFT JOIN analysis_epochs AS epochs ON epochs.lang = revisions.lang
-                 WHERE revisions.generation <> COALESCE(epochs.generation, 0)
-                 ORDER BY revisions.lang, revisions.generation, revisions.revision LIMIT ?1))",
-            [usize_to_i64(remaining)?],
-        )?;
         reclaimed = reclaimed.saturating_add(tx.execute(
             "DELETE FROM workspace_revisions
              WHERE (workspace_id, lang, generation, revision) IN (
@@ -21682,38 +23778,7 @@ pub fn serialize_blob<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
         .map_err(|err| StoreError::new(format!("analyzer store serialization error: {err}")))
 }
 
-#[doc(hidden)]
-pub struct PersistedUnitFq {
-    #[doc(hidden)]
-    pub anchor: Option<PackageAnchor>,
-    #[doc(hidden)]
-    pub package_tail_segments: usize,
-    #[doc(hidden)]
-    pub tail: FqName,
-}
-
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct PreparedUnitFq {
-    #[doc(hidden)]
-    pub anchor_kind: Option<&'static str>,
-    #[doc(hidden)]
-    pub anchor_pop: Option<i64>,
-    #[doc(hidden)]
-    pub package_tail_segments: i64,
-    #[doc(hidden)]
-    pub exact_tail: String,
-    #[doc(hidden)]
-    pub normalized_tail: Option<String>,
-    #[doc(hidden)]
-    pub exact_parent_tail: String,
-    #[doc(hidden)]
-    pub normalized_parent_tail: Option<String>,
-    #[doc(hidden)]
-    pub package_tail: String,
-    #[doc(hidden)]
-    pub segments: Vec<(i64, &'static str, String)>,
-}
+pub use brokk_bifrost_store_api::prepared::PreparedUnitFq;
 
 #[doc(hidden)]
 pub fn segment_kind_sql(kind: SegmentKind) -> &'static str {
@@ -21741,80 +23806,6 @@ fn segment_kind_from_sql(value: &str) -> Result<SegmentKind> {
             "analyzer store row has unknown relational FqName segment kind {value:?}"
         ))),
     }
-}
-
-#[doc(hidden)]
-pub fn persisted_unit_fq<A: StoreLanguageAdapter + ?Sized>(
-    adapter: &A,
-    unit: &CodeUnit,
-    content_qualifier: &str,
-) -> Option<PersistedUnitFq> {
-    let unit = unit.physical_unit();
-    let fq = unit.fq();
-    if fq.is_empty() {
-        return None;
-    }
-    let explicit_anchor = unit.package_anchor();
-    let anchored = explicit_anchor
-        .or_else(|| adapter.default_package_anchor())
-        .and_then(|anchor| {
-            let prefix =
-                adapter.resolve_package_anchor(anchor, content_qualifier, unit.source())?;
-            let package = unit.package_fq();
-            let placed = if explicit_anchor.is_some() {
-                package.starts_with(&prefix)
-            } else {
-                package == prefix
-            };
-            if !placed {
-                return None;
-            }
-            Some(PersistedUnitFq {
-                anchor: Some(anchor),
-                package_tail_segments: package.len() - prefix.len(),
-                tail: fq.suffix_from(prefix.len()),
-            })
-        });
-    match anchored {
-        Some(anchored) => Some(anchored),
-        None => {
-            debug_assert!(
-                explicit_anchor.is_none(),
-                "an explicitly anchored CodeUnit must resolve to a prefix of its package \
-                 (anchor={explicit_anchor:?}, content_qualifier={content_qualifier:?}, \
-                 unit={unit:?})"
-            );
-            Some(PersistedUnitFq {
-                anchor: None,
-                package_tail_segments: unit.package_segment_count(),
-                tail: fq.clone(),
-            })
-        }
-    }
-}
-
-/// Address `unit` through the same mounted prefix/content tail split used by
-/// persistence.
-///
-/// A hydrated unit carries its complete workspace identity, while relational
-/// rows for path-derived languages store only the content-stable suffix. Query
-/// construction must reproduce that boundary instead of treating the complete
-/// identity as a stable tail.
-#[doc(hidden)]
-pub fn relational_name_for_unit<A: StoreLanguageAdapter>(
-    adapter: &A,
-    unit: &CodeUnit,
-    content_qualifier: &str,
-) -> RelationalName {
-    let Some(persisted) = persisted_unit_fq(adapter, unit, content_qualifier) else {
-        return RelationalName::stable(unit.fq().clone());
-    };
-    let prefix_len = unit
-        .fq()
-        .len()
-        .checked_sub(persisted.tail.len())
-        .expect("a persisted unit tail is a suffix of its hydrated identity");
-    RelationalName::new(unit.fq().prefix(prefix_len), persisted.tail)
 }
 
 #[doc(hidden)]
@@ -21873,59 +23864,8 @@ pub fn prepare_unit_fq<A: StoreLanguageAdapter + ?Sized>(
     }))
 }
 
-/// One complete relational identity loaded from `code_unit_fq_segments`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RelationalUnitFq {
-    anchor: Option<PackageAnchor>,
-    package_tail_segments: usize,
-    expected_segment_count: usize,
-    expected_segment_bytes: usize,
-    #[doc(hidden)]
-    pub segments: Vec<(SegmentKind, String)>,
-}
-
-impl RelationalUnitFq {
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn new(
-        anchor: Option<PackageAnchor>,
-        package_tail_segments: usize,
-        expected_segment_count: usize,
-        expected_segment_bytes: usize,
-        segments: Vec<(SegmentKind, String)>,
-    ) -> Self {
-        Self {
-            anchor,
-            package_tail_segments,
-            expected_segment_count,
-            expected_segment_bytes,
-            segments,
-        }
-    }
-}
-
-impl RelationalUnitFq {
-    fn from_header(header: FqIdentityHeader) -> Self {
-        let FqIdentityHeader {
-            anchor,
-            package_tail_segments,
-            expected_segment_count,
-            expected_segment_bytes,
-            exact_tail: _,
-            normalized_tail: _,
-        } = header;
-        Self {
-            anchor,
-            package_tail_segments,
-            expected_segment_count,
-            expected_segment_bytes,
-            segments: Vec::with_capacity(expected_segment_count),
-        }
-    }
-}
-
-fn hydrate_unit_fq_conn<A: StoreLanguageAdapter>(
-    conn: &Connection,
+fn hydrate_unit_fq_conn<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
     adapter: &A,
     persisted: Option<&RelationalUnitFq>,
     content_qualifier: &str,
@@ -21934,50 +23874,21 @@ fn hydrate_unit_fq_conn<A: StoreLanguageAdapter>(
     let prefix = persisted
         .and_then(|identity| identity.anchor)
         .map(|anchor| {
-            adapter.hydrate_package_anchor_with_conn(conn, anchor, content_qualifier, file)
+            adapter.hydrate_package_anchor_with_conn(
+                &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(conn),
+                anchor,
+                content_qualifier,
+                file,
+            )
         })
         .transpose()?
         .flatten();
-    hydrate_unit_fq_with_anchor(persisted, content_qualifier, file, |_, _, _| prefix)
+    hydrate_unit_fq_with_anchor(persisted, content_qualifier, file, |_, _, _| prefix)?
+        .ok_or_else(brokk_bifrost_store_api::declaration_candidates::anchor_unavailable_error)
 }
 
-/// Hydrate the structured identity and its package boundary from authoritative
-/// relational segments. There is no binary or rendered-name fallback.
-#[doc(hidden)]
-pub fn hydrate_unit_fq<A: StoreLanguageAdapter>(
-    adapter: &A,
-    persisted: Option<&RelationalUnitFq>,
-    content_qualifier: &str,
-    file: &ProjectFile,
-) -> Result<(FqName, usize)> {
-    let prefix = persisted
-        .and_then(|identity| identity.anchor)
-        .map(|anchor| adapter.hydrate_package_anchor(anchor, content_qualifier, file))
-        .transpose()?
-        .flatten();
-    hydrate_unit_fq_with_anchor(persisted, content_qualifier, file, |_, _, _| prefix)
-}
-
-#[doc(hidden)]
-pub fn hydrate_mounted_candidate<A: StoreLanguageAdapter>(
-    adapter: &A,
-    project_root: &Path,
-    row: HydratedCandidateRow,
-    rel_path: String,
-) -> Result<CodeUnit> {
-    let file = ProjectFile::new(project_root.to_path_buf(), rel_path);
-    let (fq, package_segment_count) =
-        hydrate_unit_fq(adapter, row.fq.as_ref(), &row.content_qualifier, &file)?;
-    Ok(code_unit_from_hydrated_row(
-        &row,
-        &file,
-        fq,
-        package_segment_count,
-    ))
-}
-
-fn hydrate_mounted_candidate_conn<A: StoreLanguageAdapter>(
-    conn: &Connection,
+fn hydrate_mounted_candidate_conn<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
     adapter: &A,
     project_root: &Path,
     row: HydratedCandidateRow,
@@ -21999,48 +23910,6 @@ fn hydrate_mounted_candidate_conn<A: StoreLanguageAdapter>(
     ))
 }
 
-/// Assemble a stored identity using the caller's selected package authority.
-pub(crate) fn hydrate_unit_fq_with_anchor(
-    persisted: Option<&RelationalUnitFq>,
-    content_qualifier: &str,
-    file: &ProjectFile,
-    resolve_anchor: impl FnOnce(PackageAnchor, &str, &ProjectFile) -> Option<FqName>,
-) -> Result<(FqName, usize)> {
-    let interner = segment_interner();
-    let persisted = persisted
-        .ok_or_else(|| StoreError::new("analyzer store row is missing its structured FqName"))?;
-    if persisted.segments.len() != persisted.expected_segment_count {
-        return Err(StoreError::new(format!(
-            "analyzer store FqName expected {} segments but loaded {}",
-            persisted.expected_segment_count,
-            persisted.segments.len()
-        )));
-    }
-    let mut stored_fq = FqName::new();
-    for (kind, segment) in &persisted.segments {
-        stored_fq.push(interner.intern(segment, *kind));
-    }
-    let Some(anchor) = persisted.anchor else {
-        if persisted.package_tail_segments >= stored_fq.len() {
-            return Err(StoreError::new(
-                "analyzer store FqName package boundary leaves no declaration tail",
-            ));
-        }
-        return Ok((stored_fq, persisted.package_tail_segments));
-    };
-    let mut prefix = resolve_anchor(anchor, content_qualifier, file).ok_or_else(|| {
-        StoreError::new("analyzer adapter did not provide the persisted anchored package prefix")
-    })?;
-    let package_segment_count = prefix.len() + persisted.package_tail_segments;
-    prefix.extend_from(&stored_fq);
-    if package_segment_count >= prefix.len() {
-        return Err(StoreError::new(
-            "analyzer store FqName package boundary leaves no declaration tail",
-        ));
-    }
-    Ok((prefix, package_segment_count))
-}
-
 /// Every non-key column of `unit_signature_metadata`, in the one order the
 /// writer binds and every reader decodes.
 ///
@@ -22048,7 +23917,7 @@ pub(crate) fn hydrate_unit_fq_with_anchor(
 /// makes positional decoding safe among them: a column added to the schema is
 /// added to this list once, and the encoder and decoder beside it are the only
 /// two places that have to agree about what index it lands on.
-const SIGNATURE_METADATA_VALUE_COLUMNS: [&str; 39] = [
+const SIGNATURE_METADATA_VALUE_COLUMNS: [&str; 40] = [
     "label",
     "parameters",
     "return_type_text",
@@ -22088,14 +23957,14 @@ const SIGNATURE_METADATA_VALUE_COLUMNS: [&str; 39] = [
     "parameter_type_identities",
     "callable_override_modifier",
     "overload_discriminator",
+    "class_like_is_sealed",
 ];
 
 /// The variable-length subset of the columns above.
 ///
 /// Their stored byte lengths are the row's payload cost and the read-side
-/// materialization budget. The flags, the arity integers, and the short enum
-/// spellings are bounded by their own CHECK constraints and are not worth
-/// summing. The Rust accounting in [`SignatureMetadataColumns::stored_text_bytes`]
+/// materialization budget. Flags and arities have schema shape checks; short
+/// enum spellings are bounded by the typed codec and are not worth summing. The Rust accounting in [`SignatureMetadataColumns::stored_text_bytes`]
 /// must sum exactly this set, because a test compares it against the SQL sum.
 const SIGNATURE_METADATA_TEXT_COLUMNS: [&str; 12] = [
     "label",
@@ -22117,7 +23986,13 @@ const SIGNATURE_METADATA_TEXT_COLUMNS: [&str; 12] = [
 fn signature_metadata_value_columns_sql(qualifier: &str) -> String {
     SIGNATURE_METADATA_VALUE_COLUMNS
         .iter()
-        .map(|column| format!("{qualifier}.{column}"))
+        .map(|column| match *column {
+            "callable_override_modifier" | "callable_linkage" | "dispatch_extensibility"
+            | "cpp_field_linkage" => format!(
+                "CASE WHEN octet_length({qualifier}.{column}) > 256 THEN '<oversized enum>' ELSE {qualifier}.{column} END"
+            ),
+            _ => format!("{qualifier}.{column}"),
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -22254,6 +24129,66 @@ pub struct SignatureMetadataColumns {
     parameter_type_identities: String,
     callable_override_modifier: Option<&'static str>,
     overload_discriminator: Option<Vec<u8>>,
+    class_like_is_sealed: i64,
+}
+
+// SQLite consumes these fields as JSON text and signed integers. Validate the
+// serialized payload at the common builder used by both publication paths.
+fn validate_signature_parameter_input(input: &str) -> Result<()> {
+    let valid = serde_json::from_str::<serde_json::Value>(input)
+        .ok()
+        .is_some_and(|value| {
+            value.as_array().is_some_and(|parameters| {
+                parameters.iter().all(|parameter| {
+                    parameter.as_object().is_some_and(|object| {
+                        object.get("label").is_some_and(|value| value.is_string())
+                            && object
+                                .get("start_byte")
+                                .is_some_and(|value| value.as_i64().is_some())
+                            && object
+                                .get("end_byte")
+                                .is_some_and(|value| value.as_i64().is_some())
+                            && object
+                                .get("name")
+                                .is_none_or(|value| value.is_null() || value.is_string())
+                    })
+                })
+            })
+        });
+    if !valid {
+        return Err(StoreError::new("invalid signature parameter input"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn signature_parameter_input_rejects_invalid_shapes() {
+    for input in [
+        "{}",
+        "[1]",
+        r#"[{"label":1,"start_byte":0,"end_byte":1}]"#,
+        r#"[{"label":"x","start_byte":null,"end_byte":1}]"#,
+        r#"[{"label":"x","start_byte":0,"end_byte":1.5}]"#,
+        r#"[{"label":"x","start_byte":0,"end_byte":1,"name":false}]"#,
+        r#"[{"label":"x","start_byte":9223372036854775808,"end_byte":1}]"#,
+    ] {
+        assert!(
+            validate_signature_parameter_input(input).is_err(),
+            "{input}"
+        );
+    }
+    if usize::BITS > 63 {
+        use brokk_bifrost_core::analyzer::model::ParameterMetadata;
+        let value = SignatureMetadata::new("x", vec![ParameterMetadata::new("x", usize::MAX, 1)]);
+        assert!(SignatureMetadataColumns::encode(&value).is_err());
+    }
+    assert!(
+        validate_signature_parameter_input(
+            r#"[{"label":"x","start_byte":0,"end_byte":1,"name":null}]"#
+        )
+        .is_ok()
+    );
 }
 
 impl SignatureMetadataColumns {
@@ -22268,9 +24203,11 @@ impl SignatureMetadataColumns {
             Some(JavaTypeConstructorShape::RecordCanonical(arity)) => (Some(2), Some(arity)),
         };
         let (label, parameters) = bounded_signature_label(value.label(), value.parameters());
+        let parameters_json = encode_signature_metadata_json("parameters", parameters.as_ref())?;
+        validate_signature_parameter_input(&parameters_json)?;
         Ok(Self {
             label: label.into_owned(),
-            parameters: encode_signature_metadata_json("parameters", parameters.as_ref())?,
+            parameters: parameters_json,
             parameter_count: parameters.len(),
             parameter_payload_bytes: saturating_sum(parameters.iter().map(|parameter| {
                 parameter
@@ -22356,6 +24293,7 @@ impl SignatureMetadataColumns {
                 value.parameter_type_identities(),
             )?,
             overload_discriminator: value.overload_discriminator().map(|digest| digest.to_vec()),
+            class_like_is_sealed: bool_to_i64(value.class_like_is_sealed()),
             callable_override_modifier: value
                 .callable_override_modifier()
                 .map(CallableOverrideModifier::label),
@@ -22457,6 +24395,7 @@ impl SignatureMetadataColumns {
             &self.parameter_type_identities,
             &self.callable_override_modifier,
             &self.overload_discriminator,
+            &self.class_like_is_sealed,
         )
     }
 }
@@ -22542,12 +24481,58 @@ fn signature_metadata_enum_from_label<T>(
     label
         .map(|label| {
             parse(&label).ok_or_else(|| {
-                rusqlite_error_from_store(StoreError::new(format!(
-                    "analyzer store signature metadata column {column} holds unknown value {label}"
+                rusqlite_error_from_store(StoreError::corrupt(format!(
+                    "analyzer store signature metadata column {column} holds unknown value {:?}",
+                    label.chars().take(256).collect::<String>()
                 )))
             })
         })
         .transpose()
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17422: corrupt enum labels must be bounded before materialization"
+)]
+fn signature_metadata_enum_projection_bounds_corrupt_values() {
+    let conn = Connection::open_in_memory().unwrap();
+    let columns = SIGNATURE_METADATA_VALUE_COLUMNS
+        .iter()
+        .map(|c| format!("NULL AS {c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    conn.execute_batch(&format!("CREATE TABLE metadata AS SELECT {columns}"))
+        .unwrap();
+    for column in [
+        "callable_override_modifier",
+        "callable_linkage",
+        "dispatch_extensibility",
+        "cpp_field_linkage",
+    ] {
+        conn.execute(
+            &format!("UPDATE metadata SET {column} = ?1"),
+            [format!("a\0{}", "x".repeat(10000))],
+        )
+        .unwrap();
+        let sql = format!(
+            "SELECT {} FROM metadata",
+            signature_metadata_value_columns_sql("metadata")
+        );
+        let index = SIGNATURE_METADATA_VALUE_COLUMNS
+            .iter()
+            .position(|c| *c == column)
+            .unwrap();
+        let value: String = conn.query_row(&sql, [], |row| row.get(index)).unwrap();
+        assert_eq!(value, "<oversized enum>");
+        let err =
+            signature_metadata_enum_from_label::<()>(column, Some(value), |_| None).unwrap_err();
+        assert!(err.to_string().contains("<oversized enum>"));
+        conn.execute(&format!("UPDATE metadata SET {column} = NULL"), [])
+            .unwrap();
+    }
+    let err = signature_metadata_enum_from_label::<()>("test", Some("x".repeat(10000)), |_| None)
+        .unwrap_err();
+    assert!(err.to_string().len() < 500);
 }
 
 /// Rebuild one [`SignatureMetadata`] from a row whose
@@ -22612,7 +24597,8 @@ fn signature_metadata_from_row(
         )
         .with_callable_native(flag(26)?)
         .with_class_like_interface(flag(27)?)
-        .with_class_like_static(flag(28)?);
+        .with_class_like_static(flag(28)?)
+        .with_class_like_sealed(flag(39)?);
     if let Some(arity) = signature_metadata_arity_from_row(row, base + 6)? {
         metadata = metadata.with_callable_arity(arity);
     }
@@ -22738,7 +24724,7 @@ pub fn bool_to_i64(value: bool) -> i64 {
 /// One `source_structural_facts.nodes` element. Positions follow the current
 /// structural-facts version; the node id is the array index. Trailing slot 28
 /// (`extra_names`) is optional so a node without that slot decodes as no extra
-/// names.
+/// names. Slot 29 is the optional method-name certificate; absent means false.
 struct StructuralNodeJson(
     u8,
     Option<u8>,
@@ -22769,6 +24755,7 @@ struct StructuralNodeJson(
     Option<u8>,
     Option<u8>,
     Option<Vec<u32>>,
+    Option<bool>,
 );
 
 impl<'de> serde::Deserialize<'de> for StructuralNodeJson {
@@ -22780,7 +24767,7 @@ impl<'de> serde::Deserialize<'de> for StructuralNodeJson {
             type Value = StructuralNodeJson;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a persisted structural node array of 28 or 29 elements")
+                formatter.write_str("a persisted structural node array of 28 to 30 elements")
             }
 
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
@@ -22823,9 +24810,19 @@ impl<'de> serde::Deserialize<'de> for StructuralNodeJson {
                     req!(26),
                     req!(27),
                     seq.next_element::<Option<Vec<u32>>>()?.flatten(),
+                    seq.next_element::<Option<u8>>()?
+                        .flatten()
+                        .map(|value| match value {
+                            0 => Ok(false),
+                            1 => Ok(true),
+                            _ => Err(<A::Error as serde::de::Error>::custom(
+                                "invalid method-name certificate",
+                            )),
+                        })
+                        .transpose()?,
                 );
                 if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                    return Err(serde::de::Error::invalid_length(30, &self));
+                    return Err(serde::de::Error::invalid_length(31, &self));
                 }
                 Ok(node)
             }
@@ -22900,6 +24897,7 @@ fn decode_structural_nodes(
                 callee_spelling,
                 secondary_kind,
                 extra_names_raw,
+                fixed_method_name,
             ) = row;
             let extra_names = match extra_names_raw {
                 None => Vec::new(),
@@ -22976,8 +24974,11 @@ fn decode_structural_nodes(
                 _ => return Err(serde::de::Error::custom("incomplete callee provenance")),
             };
             let call_site = match (call_kind, call_coverage, continues) {
-                (None, None, None) if callee_spelling.is_none() => None,
+                (None, None, None) if callee_spelling.is_none() && fixed_method_name.is_none() => {
+                    None
+                }
                 (call_kind, Some(coverage), Some(continues)) => Some(PersistedCallSite {
+                    callee_name_fixed_by_method_syntax: fixed_method_name.unwrap_or(false),
                     call_kind,
                     coverage,
                     continues_callee_groups: continues != 0,
@@ -23131,11 +25132,13 @@ fn structural_fact_manifest_sql() -> String {
     format!(
         "SELECT facts.blob_id, facts.source_bytes, facts.node_count, facts.role_count,
                 facts.occurrence_role_count
-         FROM structural_source_manifests AS facts
+         FROM source_fact_manifests AS facts
          JOIN blob_meta AS meta
            ON meta.blob_id = facts.blob_id
          WHERE facts.blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3)
+           AND facts.publication_state = 'complete'
            AND facts.facts_version = ?4
+           AND facts.structural_format_identity IS ?5
            AND {PARSED_BLOB_COMPLETE_CONDITION}"
     )
 }
@@ -23160,16 +25163,7 @@ fn rusqlite_error_from_store(err: StoreError) -> rusqlite::Error {
 }
 
 #[doc(hidden)]
-pub fn code_unit_kind_to_i64(kind: CodeUnitType) -> i64 {
-    match kind {
-        CodeUnitType::Class => 0,
-        CodeUnitType::Function => 1,
-        CodeUnitType::Field => 2,
-        CodeUnitType::Module => 3,
-        CodeUnitType::Macro => 4,
-        CodeUnitType::FileScope => 5,
-    }
-}
+pub use brokk_bifrost_store_api::unit_summary::code_unit_kind_to_i64;
 
 fn code_unit_kind_from_i64(value: i64) -> Result<CodeUnitType> {
     match value {
@@ -23351,268 +25345,29 @@ pub mod tests {
         drop(nested);
         drop(outer);
     }
-    #[cfg(test)]
+
     #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "2532c07e7fa2: duplicate fragment comparison omitted semantic IR content"
-    )]
-    fn semantic_ir_only_conflicting_fragments_are_rejected() {
-        use self::semantic_ir::SemanticIrMountScope;
-        use crate::analyzer::semantic::{
-            DeclarationLocator, DeclarationSegment, DeclarationSegmentKind, EvidenceId,
-            ProcedureId, ProcedureKind, ProcedureSemanticsParts, SemanticLocator, SemanticRole,
-            SourceAnchor, SourceMappingId, SourcePosition, SourceSpan, WorkspaceMountId,
-            WorkspaceRelativePath,
-        };
-
+    fn jvm_reverse_candidates_cancel_before_inventory() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
-        let oid = oid_for(b"semantic IR replacement");
-        let state = Arc::new(FileState {
-            retention_charge: Default::default(),
-            source: Default::default(),
-            package_name: Default::default(),
-            content_qualifier: Default::default(),
-            top_level_declarations: Default::default(),
-            declarations: Default::default(),
-            definition_lookup_units: Default::default(),
-            imports: Default::default(),
-            scala_exports: Default::default(),
-            rust_usage_facts: Default::default(),
-            resolution_facts: Default::default(),
-            source_facts: Default::default(),
-            source_declaration_units: Default::default(),
-            source_declaration_metadata: Default::default(),
-            raw_supertypes: Default::default(),
-            supertype_lookup_paths: Default::default(),
-            type_identifiers: Default::default(),
-            signatures: Default::default(),
-            signature_metadata: Default::default(),
-            signature_metadata_signature_ordinals: Default::default(),
-            cpp_template_metadata: Default::default(),
-            ranges: Default::default(),
-            children: Default::default(),
-            type_aliases: Default::default(),
-            ruby_method_dispatch_modes: Default::default(),
-            scala_traits: Default::default(),
-            contains_tests: Default::default(),
-            test_region_units: Default::default(),
-            materialization_records: Default::default(),
-            parse_errors: Default::default(),
-            additional_projections: Default::default(),
-            parse_complete: true,
-            completeness: crate::analyzer::ParseCompleteness::Complete,
-        });
-        let mount = WorkspaceMountId::from_root(&std::env::temp_dir());
-        let content = ContentIdentity::from_digest(StableDigest::from_array([1; 32]));
-        let make = |filename: &str| {
-            // A neutral storage key avoids the Rust source producer, which
-            // lives in a downstream crate. IR encoding is language-independent.
-            let resolution = PreparedResolutionBundle::new(
-                Language::Python,
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                &CancellationToken::default(),
-            )
+        let generation = store
+            .ensure_language_epoch_value("java", "cancel-test")
             .unwrap();
-            // Rust's inventory includes the live filename in each declaration.
-            // The encoder retains it even though the blob key is content-only.
-            let anchor = SourceAnchor::new(
-                SourceSpan::new(SourcePosition::new(0, 0, 0), SourcePosition::new(1, 0, 1))
-                    .unwrap(),
-                0,
-            );
-            let declaration = DeclarationLocator::new(vec![
-                DeclarationSegment::named(DeclarationSegmentKind::File, filename, anchor, 0)
-                    .unwrap(),
-                DeclarationSegment::named(DeclarationSegmentKind::Function, "f", anchor, 0)
-                    .unwrap(),
-            ])
-            .unwrap();
-            let procedure = ProcedureSemanticsParts::new(
-                ProcedureId::new(0),
-                SemanticLocator::new(
-                    mount,
-                    WorkspaceRelativePath::new(filename).unwrap(),
-                    Language::Rust.into(),
-                    declaration,
-                    SemanticRole::Procedure,
-                    anchor,
-                ),
-                ProcedureKind::Function,
-                SourceMappingId::new(0),
-                EvidenceId::new(0),
-            );
-            let ir = PreparedSemanticIr::prepare(
-                SemanticIrLoweringOutcome::Complete {
-                    parts: vec![procedure],
-                },
-                None,
-                "fragment-comparison-probe",
-                content,
-                0,
-            );
-            let logical_rows = resolution.logical_rows + ir.logical_rows();
-            let payload_bytes = resolution.payload_bytes + ir.payload_bytes() + "python".len();
-            PreparedParsedBlob {
-                csharp_condition_symbols: Vec::new(),
-                csharp_undecided_scan: None,
-                key: BlobKey::unvaried(oid, "python"),
-                generation: GenerationId::BOOTSTRAP,
-                state: Arc::clone(&state),
-                resolution,
-                semantic_ir: Some(ir),
-                logical_rows,
-                payload_bytes,
-                mutation_logical_rows: logical_rows,
-                mutation_payload_bytes: payload_bytes,
-                units: Default::default(),
-                source_declaration_units: Default::default(),
-                source_declaration_metadata: Default::default(),
-                declaration_visibility_version: Default::default(),
-                java_type_constructor_version: Default::default(),
-                go_source_version: Default::default(),
-                java_source_version: Default::default(),
-                scala_source_version: Default::default(),
-                ruby_source_version: Default::default(),
-                php_source_version: Default::default(),
-                cpp_source_version: Default::default(),
-                source_facts_version: Default::default(),
-                source_storage: Default::default(),
-                metadata_bridges_required: Default::default(),
-                js_ts_source_version: Default::default(),
-                python_source_version: Default::default(),
-                ranges: Default::default(),
-                signatures: Default::default(),
-                signature_metadata: Default::default(),
-                signature_metadata_signature_ordinals: Default::default(),
-                cpp_templates: Default::default(),
-                supertypes: Default::default(),
-                children: Default::default(),
-                imports: Default::default(),
-                scala_exports: Default::default(),
-                rust_facts: Default::default(),
-                type_identifiers: Default::default(),
-                ruby_dispatch_modes: Default::default(),
-                scala_traits: Default::default(),
-                materialization_records: Default::default(),
-                contains_tests: Default::default(),
-                content_package: Default::default(),
-                additional: Default::default(),
-            }
-        };
-        let first = make("a.rs");
-        let later = make("b.rs");
-        assert_eq!(first.logical_rows(), later.logical_rows());
-        assert_eq!(first.payload_bytes(), later.payload_bytes());
-        store
-            .ensure_prepared_resolution_epochs(std::slice::from_ref(&first))
-            .unwrap();
-        // Separate writes must replace the IR; they do not use fragment equality.
-        for (fragment, expected) in [(first, "a.rs"), (later, "b.rs")] {
-            store.repair_prepared_blob(fragment).unwrap();
-            let publication = store
-                .semantic_ir_publication(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                    oid, "python",
-                ))
-                .unwrap()
-                .unwrap();
-            let parts = store
-                .read_semantic_ir(
-                    publication.blob_id,
-                    &SemanticIrMountScope {
-                        mount,
-                        path: WorkspaceRelativePath::new(expected).unwrap(),
-                        language: Language::Rust.into(),
-                        content,
-                    },
-                )
-                .unwrap();
-            assert_eq!(
-                parts[0].locator.declaration().segments()[0].name(),
-                Some(expected)
-            );
+        let snapshots = WorkspaceSnapshots::default();
+        let empty = HashSet::default();
+        let live = CancellationToken::new();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        for packages in [vec![], vec![vec!["example".to_owned()]]] {
+            let run = |token: &CancellationToken| {
+                store
+                    .jvm_reverse_reference_candidate_paths(
+                        &snapshots, "java", generation, &empty, &empty, &empty, &packages, token,
+                    )
+                    .unwrap()
+            };
+            assert!(run(&live).1.is_some());
+            assert_eq!(run(&cancelled), (HashSet::default(), None));
         }
-        // Conflicting duplicates in one call must fail rather than silently
-        // acknowledging both requests while persisting only the first IR.
-        let (outcomes, _) = store.persist_prepared_blobs(
-            vec![make("a.rs"), make("b.rs")],
-            PersistBatchTargets::PRODUCTION,
-        );
-        let publication = store
-            .semantic_ir_publication(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                oid, "python",
-            ))
-            .unwrap()
-            .unwrap();
-        let parts = store
-            .read_semantic_ir(
-                publication.blob_id,
-                &SemanticIrMountScope {
-                    mount,
-                    path: WorkspaceRelativePath::new("b.rs").unwrap(),
-                    language: Language::Rust.into(),
-                    content,
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            (
-                outcomes
-                    .iter()
-                    .filter(|outcome| outcome.error.is_some())
-                    .count(),
-                parts[0].locator.declaration().segments()[0].name(),
-            ),
-            (2, Some("b.rs")),
-            "conflicting IR must be rejected, preserving the previous publication"
-        );
-
-        // Head-only publications must compare their outcome and detail too,
-        // even when neither publication has child rows.
-        let error_oid = oid_for(b"semantic IR error conflict");
-        let errors = ["first", "other"].map(|detail| {
-            let mut fragment = make("a.rs");
-            let ir = PreparedSemanticIr::prepare(
-                SemanticIrLoweringOutcome::Error(detail.to_owned()),
-                None,
-                "fragment-comparison-probe",
-                content,
-                0,
-            );
-            fragment.key.oid = error_oid;
-            fragment.logical_rows = fragment.resolution.logical_rows + ir.logical_rows();
-            fragment.payload_bytes =
-                fragment.resolution.payload_bytes + ir.payload_bytes() + fragment.key.lang.len();
-            fragment.mutation_logical_rows = fragment.logical_rows;
-            fragment.mutation_payload_bytes = fragment.payload_bytes;
-            fragment.semantic_ir = Some(ir);
-            fragment
-        });
-        assert_eq!(errors[0].logical_rows(), errors[1].logical_rows());
-        assert_eq!(errors[0].payload_bytes(), errors[1].payload_bytes());
-        let (outcomes, _) =
-            store.persist_prepared_blobs(Vec::from(errors), PersistBatchTargets::PRODUCTION);
-        assert_eq!(
-            outcomes
-                .iter()
-                .filter(|outcome| outcome.error.is_some())
-                .count(),
-            2,
-            "conflicting error details must be rejected: {outcomes:?}"
-        );
-        assert!(
-            store
-                .semantic_ir_publication(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                    error_oid, "python"
-                ))
-                .unwrap()
-                .is_none()
-        );
     }
 
     #[cfg(test)]
@@ -23768,6 +25523,7 @@ pub mod tests {
         }
         let mut local = facts.import_targets[1].clone();
         local.module_path.clear();
+        local.bound_name = Some("LocalAlias".into());
         local.source_import_id = None;
         local.source_occurrences = None;
         local.owner_module = "nested".into();
@@ -23881,6 +25637,14 @@ pub mod tests {
                     [blob],
                 )
                 .unwrap();
+                tx.execute(
+                    "INSERT INTO source_rust_manifests(blob_id,module_facts_version,root_occurrence_id,
+                        root_start_byte,root_end_byte,root_provenance,item_facts_version,logical_rows,
+                        payload_bytes,macro_facts_version,type_forms_version,macro_contexts_version,
+                        census_version,impl_count,boundary_count,arguments_version)
+                     VALUES(?1,1,0,0,200,0,2,1,0,1,1,1,1,0,0,1)",
+                    [blob],
+                ).unwrap();
                 for (index, import) in source.imports.iter().enumerate() {
                     let range = source.occurrences.occurrence(import.declaration).range;
                     tx.execute(
@@ -23948,17 +25712,47 @@ pub mod tests {
                     &tx,
                     blob,
                     "rust",
-                    &projected,
-                )
+                    &projected, &CancellationToken::new(),)
                 .unwrap();
                 tx.execute("INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', 1)", [legacy_oid.to_string()]).unwrap();
-                insert_rust_fact_rows(&tx, tx.last_insert_rowid(), "rust", &projected_legacy).unwrap();
+                insert_rust_fact_rows(&tx, tx.last_insert_rowid(), "rust", &projected_legacy, &CancellationToken::new(),).unwrap();
                 let foreign_keys = tx.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
                 assert!(foreign_keys.is_empty(), "{foreign_keys:?}");
+                let violations = resolution_intra_blob_check::check(&tx).unwrap();
+                assert!(violations.is_empty(), "{violations:?}");
                 tx.commit().unwrap();
             });
         }
         let store = AnalyzerStore::open_persistent(&path).unwrap();
+        // Compare both source-backed and legacy import rows at the schema boundary.
+        let source_alias_facts = facts.clone();
+        let legacy_alias_facts = legacy.clone();
+        store.conn.execute(move |conn| {
+            for (oid, expected) in [
+                (oid, &source_alias_facts),
+                (legacy_oid, &legacy_alias_facts),
+            ] {
+                let blob_id: i64 = conn
+                    .query_row(
+                        "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust'",
+                        [oid.to_string()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                for spelling in ["self", "Item", "missing"] {
+                    let old = brokk_bifrost_core::analyzer::rust_facts::rust_trait_import_aliases(
+                        expected, spelling,
+                    )
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                    let mut query = conn.prepare_cached(RUST_TRAIT_IMPORT_ALIASES_SQL).unwrap();
+                    assert_eq!(
+                        read_rust_trait_import_aliases(&mut query, blob_id, spelling).unwrap(),
+                        old
+                    );
+                }
+            }
+        });
         // Canonical publication admission is owned by the language crate.
         // Read its source-import view directly at this row-schema boundary.
         type ImportProjection = (String, Option<String>, Option<String>, i64, i64);
@@ -24097,6 +25891,7 @@ pub mod tests {
                 tx.last_insert_rowid(),
                 "rust",
                 &RustFactRows::from_facts(&facts, None).unwrap(),
+                &CancellationToken::new(),
             )
             .unwrap();
             tx.commit().unwrap();
@@ -24114,7 +25909,9 @@ pub mod tests {
     // is written once, and run each assertion in both planner-statistics
     // states (issue #3016).
     #[cfg(test)]
-    use super::planner_statistics::pinned_plans::DEFINITION_CANDIDATE_ARITY_LADDER;
+    use super::planner_statistics::pinned_plans::{
+        DEFINITION_CANDIDATE_ARITY_LADDER, DEFINITION_COMPONENT_PIN_VARIANTS,
+    };
 
     #[cfg(test)]
     use super::planner_statistics::tests::{explain_pin, pinned};
@@ -24266,7 +26063,7 @@ pub mod tests {
     }
 
     #[cfg(test)]
-    fn empty_publication(oid: Oid, lang: &str) -> PreparedParsedBlob {
+    pub(super) fn empty_publication(oid: Oid, lang: &str) -> PreparedParsedBlobRows {
         // A valid empty Java parse with an empty complete resolution interior.
         // No parser or engine bridge is needed to exercise the SQL envelope.
         let state = Arc::new(FileState {
@@ -24318,7 +26115,7 @@ pub mod tests {
         .unwrap();
         let logical_rows = resolution.logical_rows + 3;
         let payload_bytes = resolution.payload_bytes + lang.len();
-        PreparedParsedBlob {
+        PreparedParsedBlobRows {
             csharp_condition_symbols: Vec::new(),
             csharp_undecided_scan: None,
             key: BlobKey::unvaried(oid, lang),
@@ -24336,7 +26133,7 @@ pub mod tests {
             php_source_version: Default::default(),
             cpp_source_version: Default::default(),
             source_facts_version: Default::default(),
-            source_storage: Default::default(),
+            source_writer: Default::default(),
             metadata_bridges_required: Default::default(),
             js_ts_source_version: Default::default(),
             python_source_version: Default::default(),
@@ -24356,8 +26153,9 @@ pub mod tests {
             materialization_records: Default::default(),
             contains_tests: Default::default(),
             content_package: Default::default(),
-            resolution,
-            semantic_ir: Default::default(),
+            semantic_language: Language::Java,
+            canonical_payload_bytes: 0,
+            resolution: Some(resolution),
             logical_rows,
             payload_bytes,
             mutation_logical_rows: logical_rows,
@@ -24373,7 +26171,7 @@ pub mod tests {
         let mut blob = empty_publication(oid, "csharp");
         blob.key.variant = ParseVariant::Digest([1; 32]);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            store.persist_prepared_blobs(vec![blob], PersistBatchTargets::PRODUCTION)
+            store.persist_prepared_blob_rows(vec![blob], PersistBatchTargets::PRODUCTION)
         }));
         assert!(
             result.is_err(),
@@ -24465,17 +26263,18 @@ pub mod tests {
         let oid = oid_for(source.as_bytes());
         let mut blob = empty_publication(oid, "csharp");
         blob.generation = generation;
-        blob.logical_rows = blob.logical_rows - blob.resolution.logical_rows + bundle.logical_rows;
-        blob.payload_bytes =
-            blob.payload_bytes - blob.resolution.payload_bytes + bundle.payload_bytes;
+        blob.logical_rows = blob.logical_rows - blob.resolution.as_ref().unwrap().logical_rows
+            + bundle.logical_rows;
+        blob.payload_bytes = blob.payload_bytes - blob.resolution.as_ref().unwrap().payload_bytes
+            + bundle.payload_bytes;
         blob.mutation_logical_rows = blob.logical_rows;
         blob.mutation_payload_bytes = blob.payload_bytes;
-        blob.resolution = *bundle;
+        blob.resolution = Some(*bundle);
         store
-            .ensure_prepared_resolution_epochs(std::slice::from_ref(&blob))
+            .ensure_prepared_resolution_row_epochs(std::slice::from_ref(&blob))
             .unwrap();
         let (outcomes, _) =
-            store.persist_prepared_blobs(vec![blob], PersistBatchTargets::PRODUCTION);
+            store.persist_prepared_blob_rows(vec![blob], PersistBatchTargets::PRODUCTION);
         assert!(outcomes[0].error.is_none(), "{:?}", outcomes[0].error);
         let workspace = WorkspaceId("ab".repeat(32));
         let snapshot = store
@@ -24608,13 +26407,14 @@ pub mod tests {
                 &CancellationToken::new(),
             )
             .unwrap();
-            blob.logical_rows =
-                blob.logical_rows - blob.resolution.logical_rows + resolution.logical_rows;
-            blob.payload_bytes =
-                blob.payload_bytes - blob.resolution.payload_bytes + resolution.payload_bytes;
+            blob.logical_rows = blob.logical_rows - blob.resolution.as_ref().unwrap().logical_rows
+                + resolution.logical_rows;
+            blob.payload_bytes = blob.payload_bytes
+                - blob.resolution.as_ref().unwrap().payload_bytes
+                + resolution.payload_bytes;
             blob.mutation_logical_rows = blob.logical_rows;
             blob.mutation_payload_bytes = blob.payload_bytes;
-            blob.resolution = resolution;
+            blob.resolution = Some(resolution);
             blob.key.variant = ParseVariant::Digest([digest; 32]);
             keys.push(blob.key.clone());
             prepared.push(
@@ -24681,7 +26481,8 @@ pub mod tests {
             1
         );
         let prepared = batch.into_iter().map(|(_, blob)| blob).collect();
-        let (outcomes, _) = store.persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
+        let (outcomes, _) =
+            store.persist_prepared_blob_rows(prepared, PersistBatchTargets::PRODUCTION);
         assert_eq!(outcomes.len(), 2);
         for outcome in outcomes {
             assert!(outcome.error.is_none(), "{:?}", outcome.error);
@@ -24747,8 +26548,11 @@ pub mod tests {
             root
         };
         let prepared = vec![empty_publication(oid, "java"), envelope(), envelope()];
-        store.ensure_prepared_resolution_epochs(&prepared).unwrap();
-        let (outcomes, _) = store.persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
+        store
+            .ensure_prepared_resolution_row_epochs(&prepared)
+            .unwrap();
+        let (outcomes, _) =
+            store.persist_prepared_blob_rows(prepared, PersistBatchTargets::PRODUCTION);
         assert_eq!(outcomes.len(), 3);
         for outcome in outcomes {
             assert!(outcome.error.is_none(), "{:?}", outcome.error);
@@ -24785,7 +26589,7 @@ pub mod tests {
         for flag in [0, 1] {
             let mut control = empty_publication(conflicting_oid, "java");
             control.contains_tests = flag;
-            store.repair_prepared_blob(control).unwrap();
+            store.repair_prepared_blob_rows(control).unwrap();
             assert_eq!(store.conn.lock().unwrap().query_row("SELECT contains_tests FROM blob_meta JOIN blobs ON blobs.id=blob_meta.blob_id WHERE blob_oid=?1", [conflicting_oid.to_string()], |row| row.get::<_, i64>(0)).unwrap(), flag);
         }
         let conn = store.conn.lock().unwrap();
@@ -24801,7 +26605,7 @@ pub mod tests {
         let mut right = empty_publication(conflicting_oid, "java");
         right.contains_tests = 1;
         let (outcomes, _) =
-            store.persist_prepared_blobs(vec![left, right], PersistBatchTargets::PRODUCTION);
+            store.persist_prepared_blob_rows(vec![left, right], PersistBatchTargets::PRODUCTION);
         assert_eq!(outcomes.len(), 2);
         assert!(outcomes.iter().all(|outcome| outcome.error.is_some()));
         assert!(
@@ -24956,10 +26760,10 @@ pub mod tests {
         root.additional
             .push(empty_publication(oid, "java:projection"));
         store
-            .ensure_prepared_resolution_epochs(std::slice::from_ref(&root))
+            .ensure_prepared_resolution_row_epochs(std::slice::from_ref(&root))
             .unwrap();
         let (outcomes, _) =
-            store.persist_prepared_blobs(vec![root], PersistBatchTargets::PRODUCTION);
+            store.persist_prepared_blob_rows(vec![root], PersistBatchTargets::PRODUCTION);
         assert!(outcomes[0].error.is_none(), "{:?}", outcomes[0].error);
         let conn = store.conn.lock().unwrap();
         let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
@@ -25057,21 +26861,22 @@ pub mod tests {
                 &CancellationToken::new(),
             )
             .unwrap();
-            blob.logical_rows =
-                blob.logical_rows - blob.resolution.logical_rows + resolution.logical_rows;
-            blob.payload_bytes =
-                blob.payload_bytes - blob.resolution.payload_bytes + resolution.payload_bytes;
+            blob.logical_rows = blob.logical_rows - blob.resolution.as_ref().unwrap().logical_rows
+                + resolution.logical_rows;
+            blob.payload_bytes = blob.payload_bytes
+                - blob.resolution.as_ref().unwrap().payload_bytes
+                + resolution.payload_bytes;
             blob.mutation_logical_rows = blob.logical_rows;
             blob.mutation_payload_bytes = blob.payload_bytes;
-            blob.resolution = resolution;
+            blob.resolution = Some(resolution);
             blob
         };
         let blob = prepared();
         store
-            .ensure_prepared_resolution_epochs(std::slice::from_ref(&blob))
+            .ensure_prepared_resolution_row_epochs(std::slice::from_ref(&blob))
             .unwrap();
         let (outcomes, _) =
-            store.persist_prepared_blobs(vec![blob], PersistBatchTargets::PRODUCTION);
+            store.persist_prepared_blob_rows(vec![blob], PersistBatchTargets::PRODUCTION);
         assert!(outcomes[0].error.is_none(), "{:?}", outcomes[0].error);
         let request = CompleteAnalysisBlobRequest::new(BlobKey::unvaried(oid, "go"), []);
         {
@@ -25099,7 +26904,7 @@ pub mod tests {
             );
         }
         let (outcomes, _) =
-            store.persist_prepared_blobs(vec![prepared()], PersistBatchTargets::PRODUCTION);
+            store.persist_prepared_blob_rows(vec![prepared()], PersistBatchTargets::PRODUCTION);
         assert!(outcomes[0].error.is_none(), "{:?}", outcomes[0].error);
         let conn = store.conn.lock().unwrap();
         let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
@@ -25192,35 +26997,37 @@ pub mod tests {
                 else {
                     panic!("live preparation");
                 };
-                blob.logical_rows =
-                    blob.logical_rows - blob.resolution.logical_rows + resolution.logical_rows;
-                blob.payload_bytes =
-                    blob.payload_bytes - blob.resolution.payload_bytes + resolution.payload_bytes;
+                blob.logical_rows = blob.logical_rows
+                    - blob.resolution.as_ref().unwrap().logical_rows
+                    + resolution.logical_rows;
+                blob.payload_bytes = blob.payload_bytes
+                    - blob.resolution.as_ref().unwrap().payload_bytes
+                    + resolution.payload_bytes;
                 blob.mutation_logical_rows = blob.logical_rows;
                 blob.mutation_payload_bytes = blob.payload_bytes;
-                blob.resolution = *resolution;
+                blob.resolution = Some(*resolution);
                 blob
             };
             let blob = prepared();
             store
-                .ensure_prepared_resolution_epochs(std::slice::from_ref(&blob))
+                .ensure_prepared_resolution_row_epochs(std::slice::from_ref(&blob))
                 .unwrap();
             let (outcomes, _) =
-                store.persist_prepared_blobs(vec![blob], PersistBatchTargets::PRODUCTION);
+                store.persist_prepared_blob_rows(vec![blob], PersistBatchTargets::PRODUCTION);
             assert!(outcomes[0].error.is_none(), "{:?}", outcomes[0].error);
             let conn = store.conn.lock().unwrap();
             let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
             let count = || {
-                conn.query_row("SELECT count(*) FROM resolution_member_type_coverage WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang=?2)", params![oid.to_string(), storage_language], |row| row.get::<_, i64>(0)).unwrap()
+                conn.query_row("SELECT count(*) FROM resolution_member_scope_properties WHERE type_coverage IS NOT NULL AND blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang=?2)", params![oid.to_string(), storage_language], |row| row.get::<_, i64>(0)).unwrap()
             };
             assert_eq!(count() as usize, facts.member_type_coverage.len());
-            conn.execute("DELETE FROM resolution_member_type_coverage WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang=?2)", params![oid.to_string(), storage_language]).unwrap();
+            conn.execute("UPDATE resolution_member_scope_properties SET type_coverage=NULL, type_open_reason=NULL WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang=?2)", params![oid.to_string(), storage_language]).unwrap();
             conn.execute("UPDATE resolution_fragment_interiors SET producer_epoch='old-jvm-member-types' WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang=?2)", params![oid.to_string(), storage_language]).unwrap();
             assert_eq!(count(), 0);
             drop(_fixture);
             drop(conn);
             let (outcomes, _) =
-                store.persist_prepared_blobs(vec![prepared()], PersistBatchTargets::PRODUCTION);
+                store.persist_prepared_blob_rows(vec![prepared()], PersistBatchTargets::PRODUCTION);
             assert!(outcomes[0].error.is_none(), "{:?}", outcomes[0].error);
             let conn = store.conn.lock().unwrap();
             let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
@@ -25320,9 +27127,11 @@ pub mod tests {
             .unwrap();
             blob
         });
-        store.ensure_prepared_resolution_epochs(&prepared).unwrap();
+        store
+            .ensure_prepared_resolution_row_epochs(&prepared)
+            .unwrap();
         let (outcomes, _) =
-            store.persist_prepared_blobs(prepared.into(), PersistBatchTargets::PRODUCTION);
+            store.persist_prepared_blob_rows(prepared.into(), PersistBatchTargets::PRODUCTION);
         for outcome in outcomes {
             assert!(outcome.error.is_none(), "{:?}", outcome.error);
         }
@@ -25420,67 +27229,64 @@ pub mod tests {
         );
     }
 
-    #[cfg(test)]
-    fn semantic_error_publication(oid: Oid, detail: &str) -> PreparedParsedBlob {
-        use crate::analyzer::semantic::ContentIdentity;
-        use semantic_ir::SemanticIrLoweringOutcome;
-        let mut blob = empty_publication(oid, "java");
-        let ir = PreparedSemanticIr::prepare(
-            SemanticIrLoweringOutcome::Error(detail.into()),
-            None,
-            "test-error-v1",
-            ContentIdentity::hash_bytes(b"error detail"),
-            12,
-        );
-        blob.payload_bytes += ir.payload_bytes();
-        blob.logical_rows += ir.logical_rows();
-        blob.semantic_ir = Some(ir);
-        blob
-    }
-
-    #[cfg(test)]
     #[test]
-    fn unequal_semantic_error_payloads_conflict_without_publication() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
-        let oid = oid_for(b"error detail");
-        let prepare = |detail: &str| semantic_error_publication(oid, detail);
-        store
-            .ensure_semantic_ir_producer_epoch("java", "test-error-v1")
+    #[hardwon("#15021: store active-set had no ABA-safe generation; content digest repeats")]
+    fn active_set_generation_survives_aba_and_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("active.db");
+        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        assert!(store.semantic_pack_active_set().unwrap().is_none());
+        let member = SemanticPackActiveReference {
+            manifest_digest: "1".repeat(64),
+            source_kind: SemanticPackActivationSourceKind::Installed,
+            source_id: "registry".into(),
+            workspace_produced: false,
+        };
+        let first = store
+            .replace_semantic_pack_active_set(std::slice::from_ref(&member))
             .unwrap();
-        let control = prepare("short");
-        store
-            .ensure_prepared_resolution_epochs(std::slice::from_ref(&control))
-            .unwrap();
-        let (outcomes, _) =
-            store.persist_prepared_blobs(vec![control], PersistBatchTargets::PRODUCTION);
-        assert!(outcomes[0].error.is_none(), "{:?}", outcomes[0].error);
-        {
-            let conn = store.conn.lock().unwrap();
-            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
-            assert_eq!(
-                conn.query_row("SELECT detail FROM semantic_ir_publications", [], |row| row
-                    .get::<_, String>(0))
-                    .unwrap(),
-                "short"
-            );
-            conn.execute("DELETE FROM blobs WHERE blob_oid=?1", [oid.to_string()])
-                .unwrap();
-        }
-        let left = prepare("short");
-        let right = prepare("a longer error detail");
-        assert_eq!(left.logical_rows, right.logical_rows);
-        assert_ne!(
-            left.persisted_payload_bytes(),
-            right.persisted_payload_bytes()
+        assert_eq!(
+            store.semantic_pack_active_set().unwrap(),
+            Some(first.clone())
         );
-        let (outcomes, _) =
-            store.persist_prepared_blobs(vec![left, right], PersistBatchTargets::PRODUCTION);
-        assert_eq!(outcomes.len(), 2);
-        assert!(outcomes.iter().all(|outcome| outcome.error.is_some()));
-        assert!(
-            !store
-                .contains_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"))
+        let second = store.replace_semantic_pack_active_set(&[]).unwrap();
+        assert_eq!(
+            store.semantic_pack_active_set().unwrap(),
+            Some(second.clone())
+        );
+        let third = store.replace_semantic_pack_active_set(&[member]).unwrap();
+        assert_eq!(
+            store.semantic_pack_active_set().unwrap(),
+            Some(third.clone())
+        );
+        assert_eq!(
+            [
+                first.generation.generation,
+                second.generation.generation,
+                third.generation.generation
+            ],
+            [1, 2, 3]
+        );
+        assert_eq!(first.generation.lineage, second.generation.lineage);
+        assert_eq!(first.generation.lineage, third.generation.lineage);
+        assert_eq!(
+            first.active_set.active_set_digest,
+            third.active_set.active_set_digest
+        );
+        drop(store);
+        let reopened = AnalyzerStore::open_persistent(&path).unwrap();
+        assert_eq!(
+            reopened.semantic_pack_active_set().unwrap(),
+            Some(third.clone())
+        );
+        let fresh = AnalyzerStore::open_persistent(&root.path().join("fresh.db")).unwrap();
+        assert_ne!(
+            fresh
+                .replace_semantic_pack_active_set(&[])
                 .unwrap()
+                .generation
+                .lineage,
+            third.generation.lineage
         );
     }
 
@@ -25510,7 +27316,7 @@ pub mod tests {
         let v1_digest = "f7f3316749c38eeddbed6a3c39402ff3996ce37519ff25400a37a9127527845c";
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute("INSERT INTO semantic_pack_active_state(singleton,active_set_digest,updated_at) VALUES(1,?1,0)", [v1_digest]).unwrap();
+            conn.execute("INSERT INTO semantic_pack_active_state(singleton,active_set_digest,updated_at,lineage,generation) VALUES(1,?1,0,randomblob(16),1)", [v1_digest]).unwrap();
             for (ordinal, digest, kind, source, produced) in [
                 (1, "1".repeat(64), "installed", "registry", false),
                 (0, "2".repeat(64), "workspace_produced", "workspace", true),
@@ -25518,7 +27324,11 @@ pub mod tests {
                 conn.execute("INSERT INTO semantic_pack_active_members(ordinal,manifest_digest,source_kind,source_id,workspace_produced) VALUES(?1,?2,?3,?4,?5)", params![ordinal,digest,kind,source,produced]).unwrap();
             }
         }
-        let mut actual = store.semantic_pack_active_set().unwrap().unwrap();
+        let mut actual = store
+            .semantic_pack_active_set()
+            .unwrap()
+            .unwrap()
+            .active_set;
         actual.members.sort();
         assert_eq!(
             actual,
@@ -25532,8 +27342,8 @@ pub mod tests {
         let replacement = store
             .replace_semantic_pack_active_set(&shared_source)
             .unwrap();
-        assert_ne!(replacement.active_set_digest, v1_digest);
-        assert_eq!(replacement.members, shared_source);
+        assert_ne!(replacement.active_set.active_set_digest, v1_digest);
+        assert_eq!(replacement.active_set.members, shared_source);
         let mut duplicate = members.clone();
         duplicate[1].manifest_digest = duplicate[0].manifest_digest.clone();
         assert!(store.replace_semantic_pack_active_set(&duplicate).is_err());
@@ -25566,13 +27376,13 @@ pub mod tests {
             let conn = Connection::open(&path).unwrap();
             conn.execute(
                 "UPDATE semantic_pack_active_state SET active_set_digest = ?1",
-                [&replacement.active_set_digest],
+                [&replacement.active_set.active_set_digest],
             )
             .unwrap();
         }
         assert_eq!(store.semantic_pack_active_set().unwrap(), Some(replacement));
         let empty = store.replace_semantic_pack_active_set(&[]).unwrap();
-        assert!(empty.members.is_empty());
+        assert!(empty.active_set.members.is_empty());
         drop(store);
         assert_eq!(
             AnalyzerStore::open_persistent(&path)
@@ -25667,143 +27477,6 @@ pub mod tests {
             .unwrap(),
             3
         );
-    }
-
-    #[cfg(test)]
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#8837: recapture must replace legacy empty configuration probes and preserve historical uncertainty"
-    )]
-    fn legacy_configuration_presence_recapture_uses_one_revision() {
-        let mut conn = brokk_bifrost_core::cache_db::test_connection_through_262();
-        let workspace_id = WorkspaceId("e".repeat(64));
-        let empty = WorkspaceConfigurationInput::new("Directory.Build.props".into(), Box::new([]));
-        let nonempty = WorkspaceConfigurationInput::new(
-            "sub/Directory.Build.props".into(),
-            b"<Project/>".to_vec().into_boxed_slice(),
-        );
-        conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'csharp',1,1)", [&workspace_id.0]).unwrap();
-        conn.execute("INSERT INTO workspace_heads(workspace_id, lang, generation, revision) VALUES(?1, 'csharp', 1, 1)", [&workspace_id.0]).unwrap();
-        for input in [&empty, &nonempty] {
-            conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,valid_from) VALUES(?1,'csharp',1,'configuration',?2,?3,1)",
-                params![workspace_id.as_str(), input.relative_path, input.content_oid().to_string()]).unwrap();
-        }
-        for input in [&empty, &nonempty] {
-            conn.execute(
-                "INSERT INTO workspace_input_sources(content_oid,source_bytes) VALUES(?1,?2)",
-                params![input.content_oid().to_string(), input.source_bytes.as_ref()],
-            )
-            .unwrap();
-        }
-        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
-        conn.execute(
-            "INSERT INTO analysis_epochs(lang, epoch, generation) VALUES('csharp', 'test', 1)",
-            [],
-        )
-        .unwrap();
-        let directory = ephemeral_store_directory().unwrap();
-        let path = directory.path().join("analyzer.db");
-        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
-            .unwrap();
-        drop(conn);
-        let conn = crate::cache_db::open_unified_connection(&path).unwrap();
-        let store = AnalyzerStore::from_parts(
-            conn,
-            path,
-            None,
-            Some(directory),
-            &Default::default(),
-            &brokk_bifrost_core::retention_budget::RetentionBudget::new(1024 * 1024 * 1024),
-        );
-        let generation = GenerationId(1);
-        let old = WorkspaceSnapshotId {
-            workspace_id: workspace_id.clone(),
-            lang: "csharp".into(),
-            generation,
-            revision: 1,
-        };
-        let capture = |configuration: &[WorkspaceConfigurationInput]| {
-            store
-                .sync_workspace_inputs_for_workspace(
-                    &workspace_id,
-                    "csharp",
-                    generation,
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    configuration,
-                    &[],
-                    &[],
-                )
-                .unwrap()
-        };
-        let old_ids = store.conn.execute(|conn| {
-            conn.prepare("SELECT file_version_id FROM workspace_file_versions WHERE input_kind='configuration' ORDER BY rel_path")?
-                .query_map([], |row| row.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()
-        }).unwrap();
-        store.conn.execute(|conn| {
-            let rows = conn.prepare("SELECT file_present FROM workspace_file_versions WHERE input_kind='configuration' ORDER BY rel_path")?
-                .query_map([], |row| row.get::<_, Option<bool>>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            assert_eq!(rows, vec![None, Some(true)]);
-            Ok::<(), StoreError>(())
-        }).unwrap();
-        let unknown = configuration_digest([
-            ("Directory.Build.props", empty.content_oid(), None),
-            (
-                "sub/Directory.Build.props",
-                nonempty.content_oid(),
-                Some(true),
-            ),
-        ]);
-        let absent = configuration_digest([
-            ("Directory.Build.props", empty.content_oid(), Some(false)),
-            (
-                "sub/Directory.Build.props",
-                nonempty.content_oid(),
-                Some(true),
-            ),
-        ]);
-        let present = configuration_digest([
-            ("Directory.Build.props", empty.content_oid(), Some(true)),
-            (
-                "sub/Directory.Build.props",
-                nonempty.content_oid(),
-                Some(true),
-            ),
-        ]);
-        assert_ne!(unknown, absent);
-        assert_ne!(unknown, present);
-        let legacy = old.clone();
-        store
-            .conn
-            .execute(move |conn| {
-                let tx = conn.transaction()?;
-                csharp_compilation::publish(&tx, &legacy)?;
-                tx.commit()?;
-                Ok::<(), StoreError>(())
-            })
-            .unwrap();
-        assert!(
-            store
-                .csharp_selected_compilation_set(&old)
-                .unwrap()
-                .is_none()
-        );
-        let recaptured = capture(&[
-            WorkspaceConfigurationInput::absent("Directory.Build.props".into()),
-            nonempty,
-        ]);
-        assert_eq!(recaptured.revision, old.revision + 1);
-        store.conn.execute(move |conn| {
-            let rows = conn.prepare("SELECT file_version_id,file_present,valid_until FROM workspace_file_versions WHERE input_kind='configuration' ORDER BY file_version_id")?
-                .query_map([], |row| Ok((row.get::<_, i64>(0)?,row.get::<_, Option<bool>>(1)?,row.get::<_, Option<i64>>(2)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            assert_eq!(rows, vec![(old_ids[0],None,Some(recaptured.revision)), (old_ids[1],Some(true),None), (rows[2].0,Some(false),None)]);
-            Ok::<(), StoreError>(())
-        }).unwrap();
     }
 
     #[cfg(test)]
@@ -26063,11 +27736,10 @@ pub mod tests {
             let conn = store.conn.lock().expect("store mutex");
             state.install(&conn);
             let plan = explain_pin(&conn, &pinned("structural_recovered_regions"));
-            for table in ["region", "facts"] {
+            for (table, key) in [("region", "PRIMARY KEY"), ("facts", "INTEGER PRIMARY KEY")] {
                 assert!(
                     plan.iter()
-                        .any(|detail| detail
-                            .starts_with(&format!("SEARCH {table} USING PRIMARY KEY"))),
+                        .any(|detail| detail.starts_with(&format!("SEARCH {table} USING {key}"))),
                     "{table} must be a primary-key seek {state}: {plan:#?}"
                 );
             }
@@ -26547,6 +28219,26 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn reader_with_open_transaction_is_not_pooled() {
+        let pool = ReaderPool::new(PathBuf::new());
+        let (epoch, acquired) = pool.acquire();
+        assert!(acquired.is_none());
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        pool.checkin(SelectedReader {
+            conn,
+            serial: 1,
+            pooled_after_clear: false,
+            macro_frontier: None,
+            selection: None,
+            resolution_selection: None,
+            statistics_epoch: epoch,
+            query_planner_stability_before_resolution: None,
+        });
+        assert_eq!(pool.idle_len(), 0);
+    }
+
     #[cfg(test)]
     #[test]
     #[brokk_bifrost_test_macros::hardwon("#10225: cleared readers evaded the retained TEMP bound")]
@@ -26585,6 +28277,55 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#15242: a reader dropped during a panic was recycled into the pool with unknown TEMP/statement state"
+    )]
+    fn unwinding_reader_is_not_recycled() {
+        let pool = ReaderPool::new(PathBuf::new());
+        let (epoch, acquired) = pool.acquire();
+        assert!(acquired.is_none());
+        let conn = Connection::open_in_memory().unwrap();
+        let budget = cache_budget::StoreCacheBudget::new(
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        );
+        let counter = Default::default();
+        let guard = ReaderGuard {
+            selected_failure_counter: &counter,
+            cache_budget: &budget,
+            inner: ReaderConn::Pooled {
+                pool: &pool,
+                reader: Some(SelectedReader {
+                    conn,
+                    serial: 1,
+                    pooled_after_clear: false,
+                    macro_frontier: None,
+                    selection: None,
+                    resolution_selection: None,
+                    statistics_epoch: epoch,
+                    query_planner_stability_before_resolution: None,
+                }),
+            },
+            checkin: CheckinPlan::Reusable,
+            audit_discard: false,
+            _checkout_thread: std::marker::PhantomData,
+            restore_reader_mmap_on_checkin: false,
+            #[cfg(any(test, feature = "test-support"))]
+            trace_listener: None,
+            pin: None,
+        };
+        let _ = take_pooled_reader_closes_for_test();
+        // Unwind-safe: the closure owns the guard; the test reads only pool counters.
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("reader request panic");
+        }));
+        assert!(panic.is_err());
+        assert_eq!(take_pooled_reader_closes_for_test(), 1);
+        assert!(pool.state.lock().unwrap().idle.is_empty());
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#10225: a retained macro frontier could grow TEMP past the snapshot cap before checkin"
     )]
     fn oversized_macro_frontier_closes_at_checkin() {
@@ -26597,7 +28338,9 @@ pub mod tests {
         let budget = cache_budget::StoreCacheBudget::new(
             &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
         );
+        let counter = Default::default();
         let guard = ReaderGuard {
+            selected_failure_counter: &counter,
             cache_budget: &budget,
             inner: ReaderConn::Pooled {
                 pool: &pool,
@@ -26617,8 +28360,11 @@ pub mod tests {
                 }),
             },
             checkin: CheckinPlan::Reusable,
+            audit_discard: false,
             _checkout_thread: std::marker::PhantomData,
             restore_reader_mmap_on_checkin: false,
+            #[cfg(any(test, feature = "test-support"))]
+            trace_listener: None,
             pin: None,
         };
         let _ = take_pooled_reader_closes_for_test();
@@ -26895,6 +28641,28 @@ pub mod tests {
         );
     }
 
+    #[test]
+    fn declaration_identifier_json_plan_seeks_index() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            state.install(&conn);
+            let plan = explain_pin(&conn, &pinned("declaration_candidates_by_identifiers"));
+            assert!(
+                plan.iter()
+                    .any(|row| row
+                        .contains("SEARCH units USING INDEX idx_code_units_lang_identifier")),
+                "{state}: {plan:#?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|row| row.contains("SCAN units") || row.contains("AUTOMATIC INDEX")),
+                "{state}: {plan:#?}"
+            );
+        }
+    }
+
     #[cfg(test)]
     #[test]
     fn cpp_owner_search_plan_seeks_live_bodies_and_named_classes() {
@@ -27086,6 +28854,328 @@ pub mod tests {
                 .unwrap();
             assert_eq!(stored_flag, requires_imports);
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: test seeds fixture rows through the raw connection"
+    )]
+    fn oversized_canonical_import_prefetch_stops_and_point_read_remains_complete() {
+        use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let oid = oid_for(b"large imports");
+        let huge = "x".repeat(65_536);
+        let imports: Vec<_> = (0..80)
+            .map(|i| ImportInfo {
+                raw_snippet: huge.clone(),
+                is_wildcard: false,
+                is_global: false,
+                identifier: Some(format!("item{i}")),
+                alias: None,
+                path: None,
+                binder_span: None,
+            })
+            .collect();
+        let mut prepared = empty_publication(oid, "fixture");
+        prepared.imports = ImportRows::from_imports(&imports, None).unwrap();
+        store
+            .ensure_prepared_resolution_row_epochs(std::slice::from_ref(&prepared))
+            .unwrap();
+        let (outcomes, _) =
+            store.persist_prepared_blob_rows(vec![prepared], PersistBatchTargets::PRODUCTION);
+        assert!(outcomes[0].error.is_none(), "{:?}", outcomes[0].error);
+        store.conn.execute_fixture(move |conn| {
+            conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) SELECT id,1,0,0,0,0,0,0,0,1,0,'building' FROM blobs WHERE blob_oid=?1", [oid.to_string()]).unwrap();
+            conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1)", [oid.to_string()]).unwrap();
+        });
+        let key = BlobKey::unvaried(oid, "fixture");
+        let generations = HashMap::from_iter([("fixture".to_owned(), GenerationId::BOOTSTRAP)]);
+        let entries = vec![(test_blob_file(), key.clone())];
+        assert!(
+            store
+                .canonical_import_infos_set_at_snapshots(
+                    &WorkspaceSnapshots::default(),
+                    &entries,
+                    &generations,
+                    &CancellationToken::new()
+                )
+                .unwrap()
+                .is_none()
+        );
+        let conn = store.read_conn().unwrap();
+        let session = ResolutionSession::bounded_with_total_work(
+            ReceiverAnalysisBudget::default(),
+            16_384,
+            None,
+        );
+        let mut budget = ImportPrefetchBytes {
+            remaining: 4 * 1024 * 1024,
+        };
+        assert!(
+            read_import_infos_bulk_with_session(
+                &conn,
+                &key,
+                &[oid.to_string()],
+                Some(&session),
+                Some(&mut budget)
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            session.scope_step_calls() < 80,
+            "must stop before the last statement"
+        );
+        assert_eq!(
+            read_import_infos(&conn, &key).unwrap(),
+            imports,
+            "point fallback must return every import"
+        );
+    }
+
+    #[test]
+    fn oversized_import_path_children_stop_during_decode() {
+        use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE blobs(id INTEGER, blob_oid TEXT, lang TEXT, parse_variant BLOB); CREATE TABLE source_import_path_segments(blob_id INTEGER, ordinal INTEGER, segment TEXT, seg_ordinal INTEGER); CREATE TABLE source_import_lexical_prefixes(blob_id INTEGER, ordinal INTEGER, prefix TEXT, prefix_ordinal INTEGER); CREATE TABLE source_import_lexical_scopes(blob_id INTEGER, ordinal INTEGER, start_byte INTEGER, end_byte INTEGER, scope_ordinal INTEGER);").unwrap();
+        let oid = oid_for(b"large children");
+        let key = BlobKey::unvaried(oid, "fixture");
+        conn.execute(
+            "INSERT INTO blobs VALUES(1,?1,?2,?3)",
+            params![oid.to_string(), key.lang, key.variant.as_bytes()],
+        )
+        .unwrap();
+        let huge = "x".repeat(65_536);
+        for i in 0..80 {
+            conn.execute(
+                "INSERT INTO source_import_path_segments VALUES(1,?1,?2,0)",
+                params![i, huge],
+            )
+            .unwrap();
+        }
+        let imports: Vec<_> = (0..80)
+            .map(|i| ImportInfo {
+                raw_snippet: format!("import item{i}"),
+                is_wildcard: false,
+                is_global: false,
+                identifier: None,
+                alias: None,
+                path: Some(StructuredImportPath {
+                    segments: Vec::new(),
+                    kind: None,
+                    lexical_prefixes: Vec::new(),
+                    lexical_scopes: Vec::new(),
+                    declaration_start_byte: i,
+                }),
+                binder_span: None,
+            })
+            .collect();
+        let mut bounded = HashMap::from_iter([(oid.to_string(), imports.clone())]);
+        let session = ResolutionSession::bounded_with_total_work(
+            ReceiverAnalysisBudget::default(),
+            16_384,
+            None,
+        );
+        let mut budget = ImportPrefetchBytes {
+            remaining: 4 * 1024 * 1024,
+        };
+        assert!(
+            !attach_import_path_children(
+                &conn,
+                &key,
+                &[oid.to_string()],
+                &mut bounded,
+                Some(&session),
+                Some(&mut budget)
+            )
+            .unwrap()
+        );
+        assert!(
+            session.scope_step_calls() < 80,
+            "must stop before the last child"
+        );
+        let mut point = HashMap::from_iter([(oid.to_string(), imports)]);
+        assert!(
+            attach_import_path_children(&conn, &key, &[oid.to_string()], &mut point, None, None)
+                .unwrap()
+        );
+        assert!(
+            point[&oid.to_string()]
+                .iter()
+                .all(|import| import.path.as_ref().unwrap().segments == [huge.clone()])
+        );
+    }
+
+    #[test]
+    fn path_symbol_set_and_anchor_set_match_selected_point_reads() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = WorkspaceId("a".repeat(64));
+        let generation = GenerationId::BOOTSTRAP;
+        let mut snapshots = WorkspaceSnapshots::default();
+        for (lang, extension) in [("python", "py"), ("java", "java")] {
+            let files: Vec<_> = ["z", "a"]
+                .into_iter()
+                .map(|name| WorkspaceFileRow {
+                    decision: None,
+                    rel_path: format!("{lang}/{name}.{extension}"),
+                    blob_oid: oid_for(name.as_bytes()),
+                })
+                .collect();
+            for file in &files {
+                store
+                    .register_blobs(&[BlobKey::unvaried(file.blob_oid, lang)], generation)
+                    .unwrap();
+                let conn = store.conn.lock().unwrap();
+                conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete) SELECT id,lang,0,'',0,0,0,0,0,0,0,0,1 FROM blobs WHERE blob_oid=?1 AND lang=?2", params![file.blob_oid.to_string(), lang]).unwrap();
+            }
+            let symbols: Vec<_> = files
+                .iter()
+                .map(|file| PathSymbolRow {
+                    rel_path: file.rel_path.clone(),
+                    blob_oid: file.blob_oid,
+                    kind: CodeUnitType::Module,
+                    package_name: "pkg".into(),
+                    short_name: "Name".into(),
+                    exact_fqn: "pkg.Name".into(),
+                    normalized_fqn: "pkg.name".into(),
+                    requires_imports: false,
+                })
+                .collect();
+            let anchors = [WorkspaceAnchorRow {
+                rel_path: files[0].rel_path.clone(),
+                anchor: PackageAnchor::OwnModule { pop: 0 },
+                package_name: "pkg.Name".into(),
+            }];
+            let snapshot = store
+                .sync_workspace_snapshot_for_workspace(
+                    &workspace,
+                    lang,
+                    generation,
+                    &files,
+                    &symbols,
+                    &[],
+                    &[],
+                    &[],
+                    &anchors,
+                )
+                .unwrap();
+            snapshots.insert(lang.to_owned(), snapshot);
+        }
+        let langs = vec!["java".to_owned(), "python".to_owned()];
+        let generations = langs
+            .iter()
+            .map(|lang| (lang.clone(), generation))
+            .collect();
+        let pairs = [
+            ("pkg.Name", "pkg.name"),
+            ("missing", "missing"),
+            ("pkg.Name", "pkg.name"),
+            ("pkg.name", "pkg.name"),
+        ]
+        .map(|(a, b)| (a.to_owned(), b.to_owned()));
+        let actual = store
+            .path_symbol_rows_by_fqns_set_at_snapshots(
+                &snapshots,
+                &langs,
+                &generations,
+                &pairs,
+                &CancellationToken::new(),
+            )
+            .unwrap()
+            .unwrap();
+        let expected: Vec<_> = pairs
+            .iter()
+            .map(|(exact, normalized)| {
+                store
+                    .path_symbol_rows_by_fqn_for_langs_at_snapshots(
+                        &snapshots,
+                        &langs,
+                        &generations,
+                        exact,
+                        normalized,
+                    )
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(actual[0].len(), 4);
+        for snapshot in snapshots.values() {
+            let paths = vec![
+                format!(
+                    "{}/z.{}",
+                    snapshot.lang,
+                    if snapshot.lang == "python" {
+                        "py"
+                    } else {
+                        "java"
+                    }
+                ),
+                format!(
+                    "{}/a.{}",
+                    snapshot.lang,
+                    if snapshot.lang == "python" {
+                        "py"
+                    } else {
+                        "java"
+                    }
+                ),
+                "missing".into(),
+            ];
+            let actual = store
+                .selected_module_names_set(snapshot, &paths, &CancellationToken::new())
+                .unwrap()
+                .unwrap();
+            let expected: Vec<_> = paths
+                .iter()
+                .map(|path| store.selected_module_name(snapshot, path).unwrap())
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(actual[0].as_deref(), Some("pkg.Name"));
+            assert_eq!(actual[1], None);
+            let mut stale_snapshot = snapshot.clone();
+            stale_snapshot.generation = GenerationId::from_persisted(1);
+            assert!(
+                store
+                    .selected_module_names_set(&stale_snapshot, &paths, &CancellationToken::new())
+                    .is_err()
+            );
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            assert!(
+                store
+                    .selected_module_names_set(snapshot, &paths, &cancelled)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            store
+                .path_symbol_rows_by_fqns_set_at_snapshots(
+                    &snapshots,
+                    &langs,
+                    &generations,
+                    &vec![(String::new(), String::new()); 129],
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+                .is_none()
+        );
+        let stale = langs
+            .iter()
+            .map(|lang| (lang.clone(), GenerationId::from_persisted(1)))
+            .collect();
+        assert!(
+            store
+                .path_symbol_rows_by_fqns_set_at_snapshots(
+                    &snapshots,
+                    &langs,
+                    &stale,
+                    &pairs,
+                    &CancellationToken::new()
+                )
+                .is_err()
+        );
     }
 
     #[cfg(test)]
@@ -27472,6 +29562,113 @@ pub mod tests {
             )
             .unwrap();
         assert_eq!(unchanged, r2);
+    }
+
+    #[test]
+    #[hardwon("f395616c06b7: bound LIMIT caused cached FQN lookup to reprepare on every execution")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn limited_fqn_lookup_reuses_statements() {
+        use rusqlite::StatementStatus;
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace_id = WorkspaceId("a".repeat(64));
+        let generation = GenerationId::BOOTSTRAP;
+        let langs = vec!["python".to_string()];
+        let generations = HashMap::from_iter([("python".to_string(), generation)]);
+        let symbols = (0..4)
+            .map(|i| PathSymbolRow {
+                rel_path: format!("pkg/{i}.py"),
+                blob_oid: oid_for(format!("file {i}").as_bytes()),
+                kind: CodeUnitType::Module,
+                package_name: "pkg".into(),
+                short_name: "item".into(),
+                exact_fqn: "pkg.Item".into(),
+                normalized_fqn: "pkg.item".into(),
+                requires_imports: false,
+            })
+            .collect::<Vec<_>>();
+        let files = symbols
+            .iter()
+            .map(|s| WorkspaceFileRow {
+                decision: None,
+                rel_path: s.rel_path.clone(),
+                blob_oid: s.blob_oid,
+            })
+            .collect::<Vec<_>>();
+        for symbol in &symbols {
+            let oid = symbol.blob_oid.to_string();
+            store.conn.execute(move |conn| {
+                conn.execute("INSERT INTO blobs(blob_oid, lang) VALUES(?1, 'python')", [oid])?;
+                let id = conn.last_insert_rowid();
+                conn.execute("INSERT INTO blob_meta(blob_id, lang, contains_tests, content_package, stored_unit_count, range_count, signature_count, signature_metadata_count, supertype_count, child_count, import_statement_count, type_identifier_count, is_complete) VALUES(?1, 'python', 0, '', 0, 0, 0, 0, 0, 0, 0, 0, 1)", [id])?;
+                Ok::<(), StoreError>(())
+            }).unwrap();
+        }
+        store
+            .sync_workspace_snapshot("python", generation, &files, &symbols, &[], &[], &[], &[])
+            .unwrap();
+        let snapshots = store
+            .workspace_snapshots_for_langs(&workspace_id, &langs, &generations)
+            .unwrap();
+        let unlimited = store
+            .path_symbol_rows_by_fqn_for_langs_limited_at_snapshots(
+                &snapshots,
+                &langs,
+                &generations,
+                ("pkg.Item", "pkg.item"),
+                20,
+                || true,
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(unlimited.len(), 8);
+        let cases = [
+            (EXACT_PATH_SYMBOL_FQN_SQL, vec![1, 2, 5, 6, 7]),
+            (NORMALIZED_PATH_SYMBOL_FQN_SQL, vec![1, 2, 3]),
+        ];
+        {
+            let conn = store.read_conn_for_workspace(&snapshots).unwrap();
+            for (sql, remaining_values) in &cases {
+                for remaining in remaining_values {
+                    let bucket = AnalyzerStore::fqn_lookup_limit_bucket(*remaining);
+                    let stmt = conn
+                        .prepare_cached(&format!("{sql} LIMIT {bucket}"))
+                        .unwrap();
+                    stmt.reset_status(StatementStatus::Run);
+                    stmt.reset_status(StatementStatus::RePrepare);
+                }
+            }
+        }
+        for limit in [1, 2, 5, 6, 7] {
+            let result = store
+                .path_symbol_rows_by_fqn_for_langs_limited_at_snapshots(
+                    &snapshots,
+                    &langs,
+                    &generations,
+                    ("pkg.Item", "pkg.item"),
+                    limit,
+                    || true,
+                )
+                .unwrap();
+            assert_eq!(result.rows, unlimited[..limit]);
+        }
+        let conn = store.read_conn_for_workspace(&snapshots).unwrap();
+        for (sql, remaining_values) in &cases {
+            for remaining in remaining_values {
+                let bucket = AnalyzerStore::fqn_lookup_limit_bucket(*remaining);
+                let text = format!("{sql} LIMIT {bucket}");
+                let stmt = conn.prepare_cached(&text).unwrap();
+                assert!(stmt.get_status(StatementStatus::Run) > 0, "unused: {text}");
+                assert_eq!(
+                    stmt.get_status(StatementStatus::RePrepare),
+                    0,
+                    "reprepared: {text}"
+                );
+            }
+        }
     }
 
     #[cfg(test)]
@@ -28022,7 +30219,7 @@ pub mod tests {
     #[doc(hidden)]
     pub fn measured_persisted_payload_bytes(
         conn: &Connection,
-        prepared: &PreparedParsedBlob,
+        prepared: &PreparedParsedBlobRows,
     ) -> usize {
         let (blob_id, manifest_bytes): (i64, usize) = conn
             .query_row(
@@ -28047,7 +30244,9 @@ pub mod tests {
         assert_eq!(manifest_bytes, measured_resolution_bytes);
         let measured_bytes = prepared
             .persisted_payload_bytes()
-            .checked_sub(prepared.resolution.payload_bytes() + prepared.key.lang.len())
+            .checked_sub(
+                prepared.resolution.as_ref().unwrap().payload_bytes() + prepared.key.lang.len(),
+            )
             .expect("preparation includes resolution and storage-language bytes")
             .checked_add(measured_resolution_bytes)
             .expect("fixture payload fits usize");
@@ -28073,7 +30272,43 @@ pub mod tests {
         let conn = store.conn.lock().expect("store mutex");
         state.install(&conn);
 
-        let fast_plan = explain_pin(&conn, &pinned("stored_blob_cascade_costs"));
+        let fast_pin = pinned("stored_blob_cascade_costs");
+        let _ = explain_pin(&conn, &fast_pin); // Install the pinned-query test context.
+        let fast_tree = super::resolution_producer_tests::cost_plan_tree(
+            &conn,
+            &fast_pin.sql,
+            &fast_pin.params,
+        );
+        let assert_bounded_temporary_work = |tree: &[(i64, i64, String)]| {
+            let allowed =
+                super::resolution_producer_tests::root_route_certificate_temporary_steps(tree);
+            for (index, (_, _, detail)) in tree.iter().enumerate() {
+                assert!(
+                    !detail.contains("AUTOMATIC"),
+                    "unexpected automatic index {state}: {tree:#?}"
+                );
+                if detail.contains("USE TEMP B-TREE") {
+                    assert!(
+                        allowed.contains(&index),
+                        "unexpected temporary grouping or ordering {state}: {tree:#?}"
+                    );
+                }
+                if let Some(scan) = detail.strip_prefix("SCAN ") {
+                    assert!(
+                        allowed.contains(&index)
+                            || scan == "requested"
+                            // C# preprocessor costs expand arrays from the
+                            // already-selected blob's JSON payload only.
+                            || scan.starts_with("json_each VIRTUAL TABLE INDEX ")
+                            || scan.ends_with(" CONSTANT ROWS")
+                            || scan.ends_with(" CONSTANT ROW"),
+                        "unexpected persistent table scan {state}: {tree:#?}"
+                    );
+                }
+            }
+        };
+        assert_bounded_temporary_work(&fast_tree);
+        let fast_plan: Vec<_> = fast_tree.into_iter().map(|(_, _, detail)| detail).collect();
         for table in ["blob", "meta", "costs", "reference_manifest", "interior"] {
             let keyed = if table == "blob" {
                 format!(
@@ -28098,14 +30333,18 @@ pub mod tests {
                 "set lookup must not scan persisted table {table} {state}: {fast_plan:#?}"
             );
         }
-        assert!(
-            fast_plan
-                .iter()
-                .all(|detail| !detail.contains("USE TEMP B-TREE")),
-            "set lookup must not materialize grouping or ordering state {state}: {fast_plan:#?}"
+        let fallback_pin = pinned("persisted_blob_mutation_cost_fallback");
+        let _ = explain_pin(&conn, &fallback_pin);
+        let fallback_tree = super::resolution_producer_tests::cost_plan_tree(
+            &conn,
+            &fallback_pin.sql,
+            &fallback_pin.params,
         );
-
-        let fallback_plan = explain_pin(&conn, &pinned("persisted_blob_mutation_cost_fallback"));
+        assert_bounded_temporary_work(&fallback_tree);
+        let fallback_plan: Vec<_> = fallback_tree
+            .into_iter()
+            .map(|(_, _, detail)| detail)
+            .collect();
         for table in [
             "blob",
             "meta",
@@ -28141,13 +30380,7 @@ pub mod tests {
                 "legacy replacement-cost branch for {table} must not scan {state}: {fallback_plan:#?}"
             );
         }
-        assert!(
-            fallback_plan
-                .iter()
-                .all(|detail| !detail.contains("USE TEMP B-TREE")),
-            "legacy replacement-cost fallback must not materialize grouping state {state}: {fallback_plan:#?}"
-        );
-        for table in ["site", "native", "property", "source", "marker"] {
+        for table in ["site", "native", "source_declarations", "source", "marker"] {
             assert!(
                 fallback_plan
                     .iter()
@@ -28364,13 +30597,31 @@ pub mod tests {
     // same at every arity, but the bound payload still reaches the planner: the
     // bundled SQLite is a `SQLITE_ENABLE_STAT4` build, which re-prepares a
     // statement using its bound values. This runs the production ladder and
-    // asserts that the plan is the arity-one plan at every rung, in both
-    // statistics states.
+    // asserts the plan properties (index, seek, no persisted scan) at every
+    // rung, in both statistics states.
     #[cfg(test)]
     #[test]
     fn definition_candidate_batches_keep_their_plan_at_production_arity() {
         for state in PlannerStatisticsState::BOTH {
             definition_candidate_batches_keep_their_plan_at_production_arity_in(state);
+        }
+    }
+
+    /// No persisted relation is enumerated: the only scans are the request
+    /// relation the statement builds from its JSON parameter.
+    #[cfg(test)]
+    fn assert_no_persisted_scan_or_transient_index(plan: &[String], at: &str) {
+        for detail in plan {
+            assert!(
+                !detail.contains("AUTOMATIC") && !detail.contains("TEMP B-TREE"),
+                "{at} must not build a transient index or sort: {plan:#?}"
+            );
+            assert!(
+                !detail.starts_with("SCAN")
+                    || detail.starts_with("SCAN requests")
+                    || detail.starts_with("SCAN json_each"),
+                "{at} must not enumerate a persisted relation: {plan:#?}"
+            );
         }
     }
 
@@ -28382,83 +30633,421 @@ pub mod tests {
         let conn = store.conn.lock().expect("store mutex");
         state.install(&conn);
 
-        for (family, unit_relation, label) in [
-            (
-                "batch_component_definition_candidate",
-                "idx_code_units_anchored_blob_exact_tail",
-                "the anchored batch component lookup",
-            ),
-            (
-                "batch_anchor_only_definition_candidate",
-                "SEARCH units USING PRIMARY KEY",
-                "the anchor-only batch lookup",
-            ),
-        ] {
-            let mut baseline: Option<(usize, Vec<String>)> = None;
+        // Every component statement is pinned on the index it reaches `units`
+        // through: the anchored ones behind the anchor package seek (#2742),
+        // the stable ones on the complete request tail instead of the
+        // language (#3030). `NormalizedStored` and `NormalizedExact` reach
+        // different indexes than `Exact` and were unpinned before #20137.
+        for (stem, anchored, tail_match) in DEFINITION_COMPONENT_PIN_VARIANTS {
+            let (unit_relation, seek) = match (anchored, tail_match) {
+                (true, RenderedTailMatch::NormalizedStored) => (
+                    "idx_code_units_anchored_normalized_tail",
+                    "normalized_fqn_tail=?",
+                ),
+                (true, _) => (
+                    "idx_code_units_anchored_blob_exact_tail",
+                    "exact_fqn_tail=?",
+                ),
+                (false, RenderedTailMatch::NormalizedStored) => (
+                    "idx_code_units_stable_normalized_tail",
+                    "normalized_fqn_tail=?",
+                ),
+                (false, _) => ("idx_code_units_stable_exact_tail", "<expr>=?"),
+            };
             for arity in DEFINITION_CANDIDATE_ARITY_LADDER {
-                let plan = explain_pin(&conn, &pinned(&format!("{family}_{arity}")));
-                let at = format!("{label} at {arity} requests {state}");
-                // The request rows must stay the driver: the anchor package
-                // seek is the only selective entry point, and a batch that
-                // enumerates workspace files first pays that per request
-                // (#2742).
-                assert_anchor_package_seek_is_outermost(&plan, unit_relation, &at);
-                assert!(
-                    plan.iter().all(|detail| !detail.contains("AUTOMATIC")),
-                    "{at} must not build a transient index over the request rows: {plan:#?}"
-                );
-                assert!(
-                    plan.iter().all(|detail| !detail.contains("SCAN units")
-                        && !detail.contains("SCAN anchors")
-                        && !detail.contains("SCAN keys")),
-                    "{at} must not enumerate a persisted relation: {plan:#?}"
-                );
-                match &baseline {
-                    None => baseline = Some((arity, plan)),
-                    Some((base_arity, base_plan)) => assert_eq!(
-                        &plan, base_plan,
-                        "{label} plans {arity} requests differently from {base_arity} {state}, \
-                         so the arity-one pin above does not cover production's statement"
-                    ),
+                let plan = explain_pin(&conn, &pinned(&format!("{stem}_{arity}")));
+                let at = format!("{stem} at {arity} requests {state}");
+                if anchored {
+                    // The request rows must stay the driver: the anchor
+                    // package seek is the only selective entry point, and a
+                    // batch that enumerates workspace files first pays that
+                    // per request (#2742).
+                    assert_anchor_package_seek_is_outermost(&plan, unit_relation, &at);
                 }
+                assert!(
+                    plan.iter()
+                        .any(|detail| detail.contains(unit_relation) && detail.contains(seek)),
+                    "{at} must seek the complete request tail, not the language: {plan:#?}"
+                );
+                assert_no_persisted_scan_or_transient_index(&plan, &at);
             }
         }
 
-        // The unanchored arm of the same statement reaches units through the
-        // stable-tail index instead of an anchor package, so it is pinned on
-        // that index rather than on the seek order.
-        let mut baseline: Option<(usize, Vec<String>)> = None;
         for arity in DEFINITION_CANDIDATE_ARITY_LADDER {
             let plan = explain_pin(
                 &conn,
-                &pinned(&format!(
-                    "batch_stable_component_definition_candidate_{arity}"
-                )),
+                &pinned(&format!("batch_anchor_only_definition_candidate_{arity}")),
             );
-            let at = format!("the stable batch component lookup at {arity} requests {state}");
-            assert!(
-                plan.iter()
-                    .any(|detail| detail.contains("idx_code_units_stable_exact_tail")
-                        && detail.contains("<expr>=?")),
-                "{at} must seek the complete request tail, not the language: {plan:#?}"
-            );
-            assert!(
-                plan.iter().all(|detail| !detail.contains("SCAN units")),
-                "{at} must not enumerate language units: {plan:#?}"
-            );
-            assert!(
-                plan.iter().all(|detail| !detail.contains("AUTOMATIC")),
-                "{at} must not index the request rows to probe them per unit: {plan:#?}"
-            );
-            match &baseline {
-                None => baseline = Some((arity, plan)),
-                Some((base_arity, base_plan)) => assert_eq!(
-                    &plan, base_plan,
-                    "the stable batch component lookup plans {arity} requests differently from \
-                     {base_arity} {state}"
-                ),
+            let at = format!("the anchor-only batch lookup at {arity} requests {state}");
+            assert_anchor_package_seek_is_outermost(&plan, "SEARCH units USING PRIMARY KEY", &at);
+            assert_no_persisted_scan_or_transient_index(&plan, &at);
+        }
+    }
+
+    // #20137: the anchored statements joined `units` on `blob_id` alone, so
+    // each candidate file's anchored units were all read and then filtered
+    // (Exact and NormalizedExact seeked `(blob_id=?)`, NormalizedStored fell
+    // back to the primary key). `code_units` carries `lang` in its foreign key
+    // to `blobs`, so `units.lang = keys.lang` is redundant for correctness and
+    // lets all three seek on the language and complete tail.
+    #[cfg(test)]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20137: anchored definition lookups seeked units by blob only and read every anchored unit of a candidate file"
+    )]
+    #[test]
+    fn anchored_definition_lookups_seek_units_by_language() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().expect("store mutex");
+            state.install(&conn);
+            for (stem, anchored, _) in DEFINITION_COMPONENT_PIN_VARIANTS {
+                if !anchored {
+                    continue;
+                }
+                for name in [
+                    format!("{stem}_6"),
+                    format!("point_{}", stem.strip_prefix("batch_").unwrap()),
+                ] {
+                    let plan = explain_pin(&conn, &pinned(&name));
+                    assert!(
+                        plan.iter().any(|detail| detail.starts_with("SEARCH units")
+                            && detail.contains("lang=?")),
+                        "{name} must seek units with the language {state}: {plan:#?}"
+                    );
+                    assert_no_persisted_scan_or_transient_index(&plan, &format!("{name} {state}"));
+                }
             }
         }
+    }
+
+    /// A unit's stored spellings: anchor, exact tail, normalized tail and
+    /// fq segments as `(kind, text)`.
+    #[cfg(test)]
+    type DefinitionFixtureUnit<'a> = (
+        Option<(&'a str, i64)>,
+        Option<&'a str>,
+        Option<&'a str>,
+        &'a [(&'a str, &'a str)],
+    );
+
+    #[cfg(test)]
+    fn seed_definition_fixture_blob(conn: &Connection, oid: Oid, units: &[DefinitionFixtureUnit]) {
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(conn);
+        conn.execute(
+            "INSERT INTO blobs(blob_oid, lang, parse_variant, generation) VALUES(?1, 'python', x'', 0)",
+            [oid.to_string()],
+        )
+        .unwrap();
+        let blob_id = conn.last_insert_rowid();
+        for (key, (anchor, exact, normalized, segments)) in units.iter().enumerate() {
+            let bytes = segments
+                .iter()
+                .map(|(kind, text)| kind.len() + text.len())
+                .sum::<usize>();
+            conn.execute(
+                "INSERT INTO code_units(
+                   blob_id, lang, unit_key, kind, short_name, identifier, content_qualifier,
+                   synthetic, is_type_alias, in_declarations, in_definition_lookup,
+                   fq_anchor_kind, fq_anchor_pop, fq_package_tail_segments, exact_fqn_tail,
+                   normalized_fqn_tail, fq_segment_count, fq_segment_bytes
+                 ) VALUES(?1, 'python', ?2, 0, 'unit', 'unit', '', 0, 0, 1, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    blob_id,
+                    key as i64,
+                    anchor.map(|(kind, _)| kind),
+                    anchor.map(|(_, pop)| pop),
+                    exact.map(|_| segments.iter().filter(|(kind, _)| *kind == "package").count()),
+                    exact,
+                    normalized,
+                    segments.len(),
+                    bytes
+                ],
+            )
+            .unwrap();
+            for (ordinal, (kind, text)) in segments.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO code_unit_fq_segments(blob_id, lang, unit_key, seg_ordinal, seg_kind, segment)
+                     VALUES(?1, 'python', ?2, ?3, ?4, ?5)",
+                    params![blob_id, key as i64, ordinal as i64, kind, text],
+                )
+                .unwrap();
+            }
+        }
+        conn.execute(
+            "INSERT INTO blob_meta(blob_id, lang, contains_tests, content_package, stored_unit_count, range_count,
+               signature_count, signature_metadata_count, supertype_count, child_count,
+               import_statement_count, type_identifier_count, is_complete)
+             VALUES(?1, 'python', 0, '', ?2, 0, 0, 0, 0, 0, 0, 0, 1)",
+            params![blob_id, units.len()],
+        )
+        .unwrap();
+    }
+
+    /// Batches (arity two or more) must answer each request exactly as the
+    /// arity-one point path does, and must run only the statements that have a
+    /// component to answer. Each statement used to receive every component of
+    /// the batch and materialize and scan all of them, whatever it could match.
+    #[cfg(test)]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20137: every batch statement materialized and scanned the components of statements that could not match them"
+    )]
+    #[test]
+    fn definition_candidate_batches_match_point_lookups_and_run_only_nonempty_statements() {
+        use brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements;
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let (stable_oid, anchored_oid) = (test_blob_oid(b"stable"), test_blob_oid(b"anchored"));
+        {
+            let conn = store.conn.lock().unwrap();
+            seed_definition_fixture_blob(
+                &conn,
+                stable_oid,
+                &[
+                    // Exact and NormalizedStored target.
+                    (
+                        None,
+                        Some("pkg.Stable"),
+                        Some("pkg.stable"),
+                        &[("package", "pkg"), ("type", "Stable")],
+                    ),
+                    // NormalizedExact target: no stored normalized spelling.
+                    (
+                        None,
+                        Some("pkg.lower"),
+                        None,
+                        &[("package", "pkg"), ("type", "lower")],
+                    ),
+                ],
+            );
+            seed_definition_fixture_blob(
+                &conn,
+                anchored_oid,
+                &[
+                    (
+                        Some(("own_module", 0)),
+                        Some("Widget"),
+                        Some("widget"),
+                        &[("type", "Widget")],
+                    ),
+                    (
+                        Some(("own_module", 0)),
+                        Some("widget"),
+                        None,
+                        &[("type", "widget")],
+                    ),
+                ],
+            );
+        }
+        let files = [("src/stable.py", stable_oid), ("src/mod.py", anchored_oid)].map(
+            |(rel_path, blob_oid)| WorkspaceFileRow {
+                decision: None,
+                rel_path: rel_path.into(),
+                blob_oid,
+            },
+        );
+        let anchors = [WorkspaceAnchorRow {
+            rel_path: "src/mod.py".into(),
+            anchor: PackageAnchor::OwnModule { pop: 0 },
+            package_name: "pkg.mod".into(),
+        }];
+        let snapshot = store
+            .sync_workspace_snapshot_for_workspace(
+                &WorkspaceId("d".repeat(64)),
+                "python",
+                GenerationId::BOOTSTRAP,
+                &files,
+                &[],
+                &[],
+                &[],
+                &[],
+                &anchors,
+            )
+            .unwrap();
+        let snapshots: WorkspaceSnapshots = HashMap::from_iter([("python".to_string(), snapshot)]);
+        let generations = HashMap::from_iter([("python".to_string(), GenerationId::BOOTSTRAP)]);
+        let langs = vec!["python".to_string()];
+        let request = |exact: &str, normalized: &str, seekable| RenderedDefinitionRequest {
+            exact_name: exact.into(),
+            normalized_name: normalized.into(),
+            seekable,
+        };
+        // Candidate statements, by SQL text, started while `read` runs.
+        let statements_of = |requests: &[RenderedDefinitionRequest]| {
+            let started = Arc::new(Mutex::new(Vec::<String>::new()));
+            let observed = Arc::clone(&started);
+            let reader = store.checkout_read_conn().unwrap();
+            let _subscription = subscribe_test_statements(
+                &reader,
+                Arc::new(move |sql| {
+                    if sql.contains("meta.is_complete = 1") && !sql.contains("CREATE TEMP VIEW") {
+                        observed.lock().unwrap().push(sql.to_string());
+                    }
+                }),
+            );
+            drop(reader);
+            let RenderedDefinitionCandidateOutcome::Complete(rows) = store
+                .rendered_definition_order_candidate_rows_for_langs(
+                    &langs,
+                    &generations,
+                    &snapshots,
+                    requests,
+                    false,
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!("lookup was cancelled");
+            };
+            let rows = rows
+                .into_iter()
+                .map(|request_rows| {
+                    let mut keys = request_rows
+                        .iter()
+                        .map(|row| {
+                            (
+                                row.candidate.blob_oid.to_string(),
+                                row.candidate.unit_key,
+                                row.mounted_prefix.clone(),
+                                row.first_start_byte,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    keys.sort();
+                    keys
+                })
+                .collect::<Vec<_>>();
+            let started = started.lock().unwrap().clone();
+            (rows, started)
+        };
+        let key =
+            |oid: Oid, unit: i64, prefix: &str| (oid.to_string(), unit, prefix.to_string(), None);
+
+        let widget = request("pkg.mod.Widget", "pkg.mod.widget", true);
+        let stable = request("pkg.Stable", "pkg.stable", true);
+        let lower = request("pkg.lower", "pkg.lower", true);
+        let package = request("pkg.mod", "pkg.mod", true);
+        let missing = request("nope.missing", "nope.missing", true);
+        let wide_lower = request("pkg.Lower", "pkg.lower", true);
+        let unseekable = request("pkg.Stable", "pkg.stable", false);
+        let expected_widget = vec![
+            key(anchored_oid, 0, "pkg.mod"),
+            key(anchored_oid, 1, "pkg.mod"),
+        ];
+
+        // Every statement has a component: all seven run, per request.
+        let all = [
+            widget.clone(),
+            stable.clone(),
+            lower.clone(),
+            package.clone(),
+            missing.clone(),
+            widget.clone(),
+            wide_lower.clone(),
+            unseekable.clone(),
+        ];
+        // A batch whose names equal their normalized spelling has no
+        // NormalizedExact component: two statements are skipped.
+        let skipping = [lower.clone(), missing.clone()];
+        // Each statement is bound exactly the components it can match, not the
+        // batch's whole component list. A component with a distinct normalized
+        // spelling is selected by both normalized statements, as on the point
+        // path.
+        let components = all
+            .iter()
+            .enumerate()
+            .flat_map(|(index, request)| rendered_definition_components(index, request))
+            .collect::<Vec<_>>();
+        let row = |(index, component): &(usize, RenderedNameComponent)| {
+            (
+                *index,
+                component.prefix.clone(),
+                component.tail.clone(),
+                i64::from(component.normalized),
+                i64::from(component.anchored),
+            )
+        };
+        let decode = |json: &str| {
+            serde_json::from_str::<Vec<(usize, String, String, i64, i64)>>(json).unwrap()
+        };
+        let (payloads, anchor_only) = batch_request_payloads(&components).unwrap();
+        let mut arms = payloads
+            .iter()
+            .map(|(anchored, tail_match, json)| {
+                let expected = components
+                    .iter()
+                    .filter(|(_, component)| {
+                        component_selected_by(component, *anchored, *tail_match)
+                    })
+                    .map(row)
+                    .collect::<Vec<_>>();
+                (decode(json), expected)
+            })
+            .collect::<Vec<_>>();
+        arms.push((
+            decode(anchor_only.as_deref().unwrap()),
+            components
+                .iter()
+                .filter(|(_, component)| component_selected_by_anchor_only(component))
+                .map(row)
+                .collect(),
+        ));
+        assert_eq!(7, arms.len());
+        let mut bound = Vec::new();
+        for (arm, (actual, expected)) in arms.into_iter().enumerate() {
+            assert_eq!(expected, actual, "statement {arm} request rows");
+            assert!(
+                actual.len() < components.len(),
+                "statement {arm} was bound the whole component list"
+            );
+            bound.extend(actual);
+        }
+        // Only a normalized anchor-only component reaches no statement, on
+        // the point path as well.
+        for component in components
+            .iter()
+            .filter(|(_, component)| !(component.normalized && component.tail.is_empty()))
+        {
+            assert!(
+                bound.contains(&row(component)),
+                "{component:?} reaches no statement"
+            );
+        }
+        for (requests, batch_statements) in [(&all[..], 7), (&skipping[..], 5)] {
+            let (batch, batch_sql) = statements_of(requests);
+            assert_eq!(
+                batch_statements,
+                batch_sql.len(),
+                "candidate statements the batch ran"
+            );
+            let mut point_sql = HashSet::default();
+            for (index, request) in requests.iter().enumerate() {
+                let (point, sql) = statements_of(std::slice::from_ref(request));
+                assert_eq!(batch[index], point[0], "request {index}: {request:?}");
+                point_sql.extend(sql);
+            }
+            assert_eq!(
+                batch_statements,
+                point_sql.len(),
+                "the point path runs the same set of candidate statements"
+            );
+            // Arity two answers a request as arity one does.
+            assert_eq!(batch[0], statements_of(&requests[..1]).0[0]);
+        }
+        let (rows, _) = statements_of(&all);
+        assert_eq!(
+            vec![
+                expected_widget.clone(),
+                vec![key(stable_oid, 0, "")],
+                vec![key(stable_oid, 1, "")],
+                Vec::new(),
+                Vec::new(),
+                expected_widget,
+                vec![key(stable_oid, 1, "")],
+                Vec::new(),
+            ],
+            rows,
+            "every statement ran and the fixture answers the other six"
+        );
     }
 
     #[cfg(test)]
@@ -29139,6 +31728,157 @@ pub mod tests {
     }
 
     #[test]
+    fn source_manifest_inputs_require_python_version_and_matching_cost() {
+        use super::source_facts::{SourceManifestLanguage, require_source_manifest_inputs};
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.conn.execute_fixture(|conn| {
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO blobs(blob_oid, lang) VALUES(?1, 'python')",
+                [TEST_OID],
+            )
+            .unwrap();
+            let blob_id = tx.last_insert_rowid();
+            let check = |version, rows, bytes| {
+                require_source_manifest_inputs(
+                    &tx,
+                    SourceManifestLanguage::Python,
+                    blob_id,
+                    version,
+                    rows,
+                    bytes,
+                )
+            };
+            let error = check(1, 1, 0).unwrap_err();
+            assert!(error.is_corrupt(), "{error}");
+            assert!(error.to_string().contains("no blob requirement"), "{error}");
+
+            tx.execute(
+                "INSERT INTO blob_meta(blob_id, lang, contains_tests, content_package,
+                 stored_unit_count, range_count, signature_count, signature_metadata_count,
+                 supertype_count, child_count, import_statement_count, type_identifier_count,
+                 is_complete, python_source_version)
+                 VALUES(?1, 'python', 0, '', 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)",
+                [blob_id],
+            )
+            .unwrap();
+            // The cost view reads the arena, so the matching row is written first.
+            tx.execute(
+                "INSERT INTO source_python_arenas(blob_id, payload_jsonb) VALUES(?1, jsonb('[]'))",
+                [blob_id],
+            )
+            .unwrap();
+            for (version, rows, bytes, message) in
+                [(2, 1, 0, "requires"), (1, 2, 0, "cost"), (1, 1, 1, "cost")]
+            {
+                let error = check(version, rows, bytes).unwrap_err();
+                assert!(error.is_corrupt(), "{error}");
+                assert!(error.to_string().contains(message), "{error}");
+            }
+            check(1, 1, 0).unwrap();
+        });
+    }
+
+    #[test]
+    fn optional_manifest_writer_rejects_invalid_cpp_and_signature_seals() {
+        for kind in [
+            OptionalFactKind::CppClassTemplate,
+            OptionalFactKind::SignatureMetadataSignature,
+        ] {
+            for complete in [false, true] {
+                let store = AnalyzerStore::open_ephemeral().unwrap();
+                store.conn.execute(move |conn| {
+                    let tx = conn.transaction().unwrap();
+                    tx.execute(
+                        "INSERT INTO blobs(blob_oid, lang) VALUES(?1, 'fixture')",
+                        [TEST_OID],
+                    )
+                    .unwrap();
+                    let blob_id = tx.last_insert_rowid();
+                    if complete {
+                        roundtrip_blob_meta(&tx, blob_id, "");
+                    }
+                    let mut counts = OptionalFactCounts::default();
+                    counts.set(kind, 1);
+                    let error = insert_optional_fact_manifest(&tx, blob_id, counts).unwrap_err();
+                    assert!(error.is_corrupt(), "{error}");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("requires a complete blob and matching count"),
+                        "{error}"
+                    );
+                    let manifests: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM blob_optional_fact_manifest WHERE blob_id = ?1",
+                            [blob_id],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(manifests, 0);
+                });
+            }
+        }
+        for case in ["metadata count", "missing pair", "sealed"] {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            store.conn.execute(move |conn| {
+                let tx = conn.transaction().unwrap();
+                let _fixture = sealed_families::Fixture::new(&tx);
+                tx.execute("INSERT INTO blobs(blob_oid, lang) VALUES(?1, 'fixture')", [TEST_OID]).unwrap();
+                let blob_id = tx.last_insert_rowid();
+                tx.execute("INSERT INTO blob_meta(blob_id, lang, contains_tests, content_package,
+                    stored_unit_count, range_count, signature_count, signature_metadata_count,
+                    supertype_count, child_count, import_statement_count, type_identifier_count, is_complete)
+                    VALUES(?1, 'fixture', 0, '', 1, 0, 1, ?2, 0, 0, 0, 0, 0)",
+                    params![blob_id, if case == "metadata count" { 2 } else { 1 }]).unwrap();
+                roundtrip_unit(&tx, blob_id, 0);
+                tx.execute("INSERT INTO unit_signatures(blob_id, lang, unit_key, ordinal, text)
+                    VALUES(?1, 'fixture', 0, 0, 'item()')", [blob_id]).unwrap();
+                tx.execute("INSERT INTO unit_signature_metadata(blob_id, lang, unit_key, ordinal, label, parameters)
+                    VALUES(?1, 'fixture', 0, 0, 'item', '[]')", [blob_id]).unwrap();
+                tx.execute("INSERT INTO unit_signature_metadata_signatures(blob_id, unit_key, metadata_ordinal, signature_ordinal)
+                    VALUES(?1, 0, ?2, 0)", params![blob_id, if case == "missing pair" { 1 } else { 0 }]).unwrap();
+                tx.execute("UPDATE blob_meta SET is_complete = 1 WHERE blob_id = ?1", [blob_id]).unwrap();
+                let counts = optional_fact_counts(0, 0, 0, 0, 0, 1);
+                if case == "sealed" {
+                    insert_optional_fact_manifest(&tx, blob_id, counts).unwrap();
+                }
+                let error = insert_optional_fact_manifest(&tx, blob_id, counts).unwrap_err();
+                assert!(error.is_corrupt(), "{case}: {error}");
+                assert!(error.to_string().contains("requires complete pairs"), "{case}: {error}");
+                let manifests: i64 = tx.query_row("SELECT COUNT(*) FROM blob_optional_fact_manifest WHERE blob_id = ?1", [blob_id], |row| row.get(0)).unwrap();
+                assert_eq!(manifests, i64::from(case == "sealed"));
+            });
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15893: a multi-template C++ file's single arena row was counted once per template header"
+    )]
+    fn cpp_optional_manifest_counts_arena_rows() {
+        use super::AnalyzerStore as ConcreteAnalyzerStore;
+
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        store.conn.execute_fixture(|conn| {
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO blobs(blob_oid, lang) VALUES(?1, 'fixture')", [TEST_OID]).unwrap();
+            let blob_id = tx.last_insert_rowid();
+            roundtrip_blob_meta(&tx, blob_id, "");
+            tx.execute(
+                "INSERT INTO unit_cpp_class_template_arenas(blob_id, payload_jsonb) VALUES(?1, jsonb(?2))",
+                params![blob_id, r#"[[[0,"A","A",[],null],[1,"B","B",[],null]],[],[]]"#],
+            ).unwrap();
+            // Two template headers live in one arena row, and the manifest
+            // counts that row: 2 is corrupt, 1 is the published value.
+            let error = insert_optional_fact_manifest(&tx, blob_id, optional_fact_counts(2, 0, 0, 0, 0, 0)).unwrap_err();
+            assert!(error.is_corrupt(), "{error}");
+            insert_optional_fact_manifest(&tx, blob_id, optional_fact_counts(1, 0, 0, 0, 0, 0)).unwrap();
+        });
+    }
+
+    #[test]
     fn optional_manifest_roundtrip_counts_and_rejects_one_unknown_family() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("optional.db");
@@ -29155,9 +31895,12 @@ pub mod tests {
             for key in 0..3 {
                 roundtrip_unit(&tx, blob_id, key);
             }
-            tx.execute("INSERT INTO unit_cpp_class_templates(blob_id, unit_key, primary_name, primary_fq_name,
-                parameter_count, specialization_argument_count, alias_component_count, alias_argument_count)
-                VALUES(?1, 0, 'Box', 'Box', 0, 0, 0, 0)", [blob_id]).unwrap();
+            tx.execute(
+                "INSERT INTO unit_cpp_class_template_arenas(blob_id, payload_jsonb)
+                VALUES(?1, jsonb('[[[0,\"Box\",\"Box\",[],null]],[],[]]'))",
+                [blob_id],
+            )
+            .unwrap();
             for (key, mode) in [(1, 0), (2, 2)] {
                 tx.execute(
                     "INSERT INTO ruby_method_dispatch_modes(blob_id, lang, unit_key, mode)
@@ -29189,7 +31932,7 @@ pub mod tests {
         let counts = read().unwrap();
         for (table, kind, expected) in [
             (
-                "unit_cpp_class_templates",
+                "unit_cpp_class_template_arenas",
                 OptionalFactKind::CppClassTemplate,
                 1,
             ),
@@ -29275,6 +32018,7 @@ pub mod tests {
                 blob_id,
                 &lang,
                 &ImportRows::from_imports(&imports, None).unwrap(),
+                &CancellationToken::new(),
             )
             .unwrap();
             tx.commit().unwrap();
@@ -29485,6 +32229,12 @@ pub mod structural_vocabulary;
 #[cfg(test)]
 mod standalone_language_table {
     #[unsafe(no_mangle)]
+    fn __brokk_bifrost_solver_language_hooks_v1(
+        _language: brokk_bifrost_core::analyzer::Language,
+    ) -> Option<&'static dyn brokk_bifrost_resolution::resolution::solver_language_hooks::SolverLanguageHooks>{
+        None
+    }
+    #[unsafe(no_mangle)]
     fn __brokk_bifrost_store_language_supports_v1() -> &'static super::StoreLanguageTable {
         static TABLE: std::sync::OnceLock<super::StoreLanguageTable> = std::sync::OnceLock::new();
         TABLE.get_or_init(super::language_support::neutral_fixture::precedence_fixture_supports)
@@ -29499,17 +32249,12 @@ mod roundtrip_unit_properties {
     struct Adapter;
     impl StoreLanguageAdapter for Adapter {
         // Test adapter.
-        fn parse_time_semantic_lowerer(
-            &self,
-        ) -> Option<crate::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-            None
-        }
         fn language(&self) -> Language {
             Language::Java
         }
     }
 
-    fn empty_state() -> FileState {
+    pub(super) fn empty_state() -> FileState {
         FileState {
             retention_charge: Default::default(),
             source: String::new(),
@@ -29592,7 +32337,7 @@ mod roundtrip_unit_properties {
     // Store-only tests cannot depend on the engine's parser/preparation bridge.
     // Feed explicit FileState facts into the relational boundary, using the
     // production identity and metadata writers and independent manifest counts.
-    fn publish<A: StoreLanguageAdapter>(
+    fn publish<A: StoreLanguageAdapter + ?Sized>(
         conn: &Connection,
         oid: Oid,
         lang: &str,
@@ -30064,6 +32809,8 @@ mod roundtrip_unit_properties {
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 &Adapter,
                 &file,
+                // The fixture file is never written; no source text is read.
+                "",
             )
             .unwrap()
             .expect("complete blob");
@@ -30090,7 +32837,12 @@ mod roundtrip_unit_properties {
             assert_eq!(actual.ranges, state.ranges);
             assert_eq!(actual.type_aliases, state.type_aliases);
         }
+        let failures = store.selected_failure_counter.clone();
         store.conn.execute(move |conn| {
+            let counted = CountedConnection {
+                conn,
+                failures: &failures,
+            };
             // Compare the generated SQL projection and positional decoder with
             // input memberships, independently keyed by the supplied names.
             let sql = format!(
@@ -30132,7 +32884,7 @@ mod roundtrip_unit_properties {
             assert_eq!(memberships, expected);
 
             let rows = read_unit_rows(
-                conn,
+                &counted,
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 &Adapter,
                 &file,
@@ -30146,7 +32898,7 @@ mod roundtrip_unit_properties {
             );
             assert!(
                 enclosing_declarations_for_file_conn(
-                    conn,
+                    &counted,
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                     &Adapter,
                     &file
@@ -30162,7 +32914,7 @@ mod roundtrip_unit_properties {
             .unwrap();
             assert!(
                 hydrate_file_state_conn(
-                    conn,
+                    &counted,
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                     &Adapter,
                     &file,
@@ -30222,6 +32974,8 @@ mod roundtrip_unit_properties {
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 &Adapter,
                 &file,
+                // The fixture file is never written; no source text is read.
+                "",
             )
             .unwrap()
             .expect("complete metadata");
@@ -30279,12 +33033,137 @@ mod roundtrip_unit_properties {
                 &other,
                 None,
             );
+            // A second Kotlin blob whose oid sorts before the first one, so its
+            // later-batch spelling must be ordered ahead of an earlier batch's row.
+            let mut later = empty_state();
+            later.declarations.insert(unit(&file, "Zed"));
+            publish(
+                &conn,
+                test_blob_oid(b"zed blob"),
+                "kotlin",
+                &Adapter,
+                &later,
+                None,
+            );
         }
+        assert!(test_blob_oid(b"zed blob") < test_blob_oid(b"other language"));
         let langs = vec!["java".to_owned()];
         let generations = HashMap::from_iter([
             ("java".to_owned(), GenerationId::BOOTSTRAP),
             ("kotlin".to_owned(), GenerationId::BOOTSTRAP),
         ]);
+        // A small result set with a large request exercises multiple JSON batches
+        // and exceeds the lowered variable limit without stressing hydration.
+        // Sorted spellings put `Bar` and `Foo` in the first batch and `Zed`
+        // after every `M_missing` spelling, in the last batch.
+        let mut names = (0..1100)
+            .map(|i| format!("M_missing_{i:04}"))
+            .collect::<Vec<_>>();
+        names.extend(["Zed", "Foo", "Bar", "Foo"].map(str::to_owned));
+        let refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let both = vec!["java".to_owned(), "kotlin".to_owned()];
+        let mut expected_rows = Vec::new();
+        for lang in &both {
+            let mut rows = Vec::new();
+            for identifier in ["Foo", "Bar", "Zed"] {
+                rows.extend(
+                    store
+                        .declaration_candidate_rows_by_identifier_for_langs(
+                            std::slice::from_ref(lang),
+                            &generations,
+                            identifier,
+                        )
+                        .unwrap(),
+                );
+            }
+            rows.sort_by_key(|row| (row.blob_oid, row.unit_key));
+            expected_rows.extend(rows);
+        }
+        let (prior_length, prior_variables) = {
+            let conn = store.checkout_read_conn().unwrap();
+            (
+                conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 5000)
+                    .unwrap(),
+                conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 100)
+                    .unwrap(),
+            )
+        };
+        let actual = store
+            .declaration_candidate_rows_by_identifiers_for_langs(&both, &generations, &refs)
+            .unwrap();
+        // The Kotlin rows span batches in the opposite of their row order.
+        assert_eq!(
+            expected_rows
+                .iter()
+                .filter(|row| row.lang == "kotlin")
+                .map(|row| row.short_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Zed", "Foo"]
+        );
+        assert_eq!(actual, expected_rows);
+        {
+            let conn = store.checkout_read_conn().unwrap();
+            conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, prior_length)
+                .unwrap();
+            conn.set_limit(
+                rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER,
+                prior_variables,
+            )
+            .unwrap();
+        }
+
+        let active = [ActiveSearchBlob {
+            key: brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
+            package_literals: String::new(),
+            prefilter_exempt: false,
+        }];
+        let mut patterns = (0..1100)
+            .map(|i| vec![format!("missing{i:04}")])
+            .collect::<Vec<_>>();
+        patterns.push(vec!["foo".to_owned()]);
+        let filtered = store
+            .search_candidate_name_rows_for_langs(
+                &langs,
+                &generations,
+                &active,
+                Some(&patterns),
+                None,
+            )
+            .unwrap();
+        assert!(filtered.complete);
+        assert!(filtered.rows.iter().any(|row| row.short_name == "Foo"));
+        assert!(!filtered.rows.iter().any(|row| row.short_name == "Bar"));
+        let prior_active_variables = store
+            .active_read_conn()
+            .unwrap()
+            .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 100)
+            .unwrap();
+        let unfiltered = store
+            .search_candidate_name_rows_for_langs(
+                &langs,
+                &generations,
+                &active,
+                Some(&patterns),
+                None,
+            )
+            .unwrap();
+        assert!(unfiltered.complete);
+        assert!(unfiltered.rows.iter().any(|row| row.short_name == "Foo"));
+        assert!(unfiltered.rows.iter().any(|row| row.short_name == "Bar"));
+        assert!(filtered.rows.iter().all(|row| {
+            unfiltered
+                .rows
+                .iter()
+                .any(|other| other.blob_oid == row.blob_oid && other.unit_key == row.unit_key)
+        }));
+        store
+            .active_read_conn()
+            .unwrap()
+            .set_limit(
+                rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER,
+                prior_active_variables,
+            )
+            .unwrap();
         let mounted = |rows: Vec<HydratedCandidateRow>| {
             rows.into_iter()
                 .map(|row| {
@@ -30358,11 +33237,6 @@ mod roundtrip_unit_properties {
     struct AnchoredAdapter;
     impl StoreLanguageAdapter for AnchoredAdapter {
         // Test adapter.
-        fn parse_time_semantic_lowerer(
-            &self,
-        ) -> Option<crate::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-            None
-        }
         fn language(&self) -> Language {
             Language::Java
         }
@@ -30431,7 +33305,7 @@ mod roundtrip_unit_properties {
         let conn = store.conn.lock().unwrap();
         publish(&conn, oid, "java", &AnchoredAdapter, &state, None);
         let actual = hydrate_file_state_conn(
-            &conn,
+            &store.counted_connection(&conn),
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
             &AnchoredAdapter,
             &moved,
@@ -30452,11 +33326,6 @@ mod roundtrip_unit_properties {
         struct CancelOnAnchor(Arc<std::sync::atomic::AtomicBool>);
         impl StoreLanguageAdapter for CancelOnAnchor {
             // Test adapter.
-            fn parse_time_semantic_lowerer(
-                &self,
-            ) -> Option<crate::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-                None
-            }
             fn language(&self) -> Language {
                 Language::Java
             }
@@ -30478,7 +33347,7 @@ mod roundtrip_unit_properties {
         publish(&conn, last_oid, "java", &AnchoredAdapter, &last, None);
         assert_eq!(
             read_unit_rows(
-                &conn,
+                &store.counted_connection(&conn),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(last_oid, "java"),
                 &AnchoredAdapter,
                 &file
@@ -30490,7 +33359,7 @@ mod roundtrip_unit_properties {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         assert!(
             read_unit_rows_while(
-                &conn,
+                &store.counted_connection(&conn),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(last_oid, "java"),
                 &CancelOnAnchor(Arc::clone(&cancelled)),
                 &file,
@@ -30566,11 +33435,6 @@ mod generation_liveness_properties {
     struct Adapter;
     impl StoreLanguageAdapter for Adapter {
         // Test adapter.
-        fn parse_time_semantic_lowerer(
-            &self,
-        ) -> Option<crate::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-            None
-        }
         fn language(&self) -> Language {
             Language::Java
         }
@@ -31728,13 +34592,15 @@ mod generation_liveness_properties {
         sources
     }
 
-    /// The name rows have one writer, and `definition_inventory_state` has
-    /// exactly three writer functions: the
-    /// owner publication in this file, and the blob-keyed reconcile and
-    /// delete-withdrawal hooks in core. The scan is over source text, so the needles are spelled in
-    /// pieces and this test never matches itself.
+    /// The name rows have two documented writers, both in this file: the
+    /// publication owner and the seed's verbatim copy. No other file writes
+    /// them. `definition_inventory_state` has the documented writer
+    /// functions: the owner publication's promotion and state update, the seed
+    /// copy, and the blob-keyed reconcile and delete-withdrawal hooks in core.
+    /// The scan is over source text, so the needles are spelled in pieces and
+    /// this test never matches itself.
     #[test]
-    fn definition_inventory_has_one_name_writer_and_three_state_writers() {
+    fn definition_inventory_writers_are_the_documented_set() {
         let name_insert = ["INSERT INTO ", "workspace_file_definition_name_rows"].concat();
         let state_set = ["SET definition_inventory_", "state"].concat();
         let versions_insert = ["INTO ", "workspace_file_versions"].concat();
@@ -31771,13 +34637,16 @@ mod generation_liveness_properties {
                 }
             }
         }
-        assert_eq!(name_writers.len(), 1, "{name_writers:?}");
-        // Owner: the file-version promotion and the state UPDATE. Hooks: the
-        // blob-keyed promotion and demotion, and the delete-time withdrawal.
+        let store = "crates/bifrost-store/src/analyzer/store/mod.rs";
+        assert_eq!(name_writers, [store, store], "name writers");
+        // Owner: the file-version promotion and the state UPDATE, plus the
+        // seed copy beside them. Hooks: the blob-keyed promotion and demotion,
+        // and the delete-time withdrawal.
         let expected = [
             "crates/bifrost-core/src/definition_inventory.rs",
             "crates/bifrost-core/src/definition_inventory.rs",
             "crates/bifrost-core/src/definition_inventory.rs",
+            "crates/bifrost-store/src/analyzer/store/mod.rs",
             "crates/bifrost-store/src/analyzer/store/mod.rs",
             "crates/bifrost-store/src/analyzer/store/mod.rs",
         ];
@@ -32042,6 +34911,52 @@ mod generation_liveness_properties {
             .collect::<Vec<_>>();
         assert_eq!(edges, vec![("Parent".into(), "Child".into())]);
         assert!(state.type_identifiers.is_empty());
+    }
+
+    /// A retained listing is fenced by language: a rotated generation moves
+    /// that input alone, including an input that listed no key, and the
+    /// answer still says which keys of the others are published.
+    #[test]
+    fn listing_fence_answers_each_input_alone() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let java_generation = store.ensure_language_epoch_value("java", "first").unwrap();
+        let python_generation = store
+            .ensure_language_epoch_value("python", "first")
+            .unwrap();
+        let published = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid(b"published"), "java");
+        let omitted = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid(b"omitted"), "java");
+        publish(&store, &published, java_generation);
+        let java = [("java".to_string(), java_generation)];
+        let python = [("python".to_string(), python_generation)];
+        let java_keys = [published.clone(), omitted.clone()];
+        let inputs = || {
+            [
+                ListingFenceInput {
+                    generations: &java,
+                    keys: &java_keys,
+                },
+                ListingFenceInput {
+                    generations: &python,
+                    keys: &[],
+                },
+            ]
+        };
+
+        let answer = store.listing_fence(&inputs()).unwrap();
+        assert_eq!(answer.generation_moved, [false, false]);
+        assert!(answer.present.contains(&published));
+        assert!(!answer.present.contains(&omitted));
+
+        store
+            .ensure_language_epoch_value("python", "second")
+            .unwrap();
+        let answer = store.listing_fence(&inputs()).unwrap();
+        assert_eq!(
+            answer.generation_moved,
+            [false, true],
+            "a language with no listed key still notices its rotation"
+        );
+        assert!(answer.present.contains(&published));
     }
 
     #[test]
@@ -32581,3 +35496,164 @@ mod selected_summary_write_owner_tests {
 
 #[cfg(test)]
 mod workspace_selection_tests;
+
+#[cfg(test)]
+mod inactive_module_input_tests {
+    use super::resolution_operation::rust_reverse_rows::inactive::{candidates_sql, presence_sql};
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+    use rusqlite::params;
+
+    #[test]
+    #[hardwon(
+        "#15167: inactive inputs without source facts still require a file advisory; unknown inputs do not"
+    )]
+    fn inactive_input_candidates_preserve_no_facts_and_exclude_unknown() {
+        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+        store
+            .select_writer_workspace_snapshots(&conn, &HashMap::default())
+            .unwrap();
+        crate::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
+        conn.execute_batch("PRAGMA foreign_keys=OFF;
+          INSERT INTO selected_rust_unit_summaries VALUES ('test','rust',0,1,zeroblob(32),1,1,NULL);
+          INSERT INTO main.rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable,broad_complete) VALUES (1,'lib','test','2021','std',jsonb('[\"unix\"]'),1,0,1);
+          INSERT INTO main.resolution_unit_summary_input_files VALUES (1,0,'src/win.rs','inactive_source','no_facts_oid','0123456789012345678901234567890123456789');
+          INSERT INTO main.rust_resolution_unit_summary_inactive_placements VALUES (1,99,'crate::win',0,'mod_declaration',NULL,0);").unwrap();
+        let keys = serde_json::to_string(&vec!["00".repeat(32)]).unwrap();
+        let query = || {
+            conn.prepare_cached(candidates_sql())
+                .unwrap()
+                .query_map(params![42, keys, "[\"target\"]"], |row| {
+                    Ok((
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(
+            query(),
+            vec![("src/win.rs".to_owned(), None, "no_facts_oid".to_owned())]
+        );
+        let inactive_paths = || {
+            conn.prepare_cached(
+                super::resolution_operation::rust_reverse_rows::inactive::INACTIVE_PATHS_SQL,
+            )
+            .unwrap()
+            .query_map(["[\"src/win.rs\",\"src/absent.rs\"]"], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        assert_eq!(inactive_paths(), vec!["src/win.rs"]);
+        // A selected unit with a same-path gap but no input reference cannot
+        // affect this request's candidate path.
+        conn.execute(
+            "INSERT INTO selected_rust_unit_summaries VALUES ('test','rust',0,1,?1,1,2,NULL)",
+            [vec![1u8; 32]],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO main.rust_resolution_unit_summary_gaps VALUES (2,'unknown_activation','unrelated',jsonb('{\"path\":\"src/win.rs\"}'))",[]).unwrap();
+        assert_eq!(inactive_paths(), vec!["src/win.rs"]);
+        // These are deliberately different coordinate spaces: inactive row 99,
+        // walk row 1, declaration surface 7, and dense declaration 42.
+        conn.execute_batch("INSERT INTO temp.selected_resolution_mounts(mount_ordinal,blob_id,storage_language,persisted_relative_path) VALUES (0,99,'rust','src/lib.rs');
+          INSERT INTO main.rust_resolution_unit_summary_walk_occurrences VALUES (1,0,0,NULL,'src/lib.rs','declared','root',NULL,NULL,NULL,0,1);
+          INSERT INTO main.rust_resolution_unit_summary_walk_occurrences VALUES (1,1,1,0,'src/win.rs','declared','module_declaration','src/lib.rs','declared',7,1,0);
+          INSERT INTO main.surface_ids VALUES (1,2,42,7);").unwrap();
+        let digest = super::surface_relations::surface_list_digest("rust");
+        conn.execute(
+            "INSERT INTO main.surface_sets(set_id,blob_id,generation,source_facts_version,go_source_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES (1,99,0,1,NULL,'test',1,?1,zeroblob(32))",
+            [digest.as_slice()],
+        )
+        .unwrap();
+        let windows = brokk_bifrost_core::analyzer::rust_facts::encode_rust_cfg_condition(
+            &brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition::Atom("windows".into()),
+        );
+        conn.execute("INSERT INTO main.source_rust_declaration_properties(blob_id,declaration_id,visibility,cfg_condition) VALUES (99,42,'private',?1)",[&windows]).unwrap();
+        let atoms = serde_json::to_string(&["unix", "target_endian = \"little\""]).unwrap();
+        let advisory =
+            super::resolution_operation::rust_reverse_rows::inactive::missing_facts_advisory(
+                &conn,
+                1,
+                "src/win.rs",
+                &atoms,
+                &brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition::Always,
+            )
+            .unwrap()
+            .expect("known inactive input without source facts");
+        assert_eq!(advisory.file, "src/win.rs");
+        assert_eq!(advisory.line, None);
+        assert_eq!(advisory.cfg_predicate, "windows");
+        assert!(
+            super::resolution_operation::rust_reverse_rows::inactive::missing_facts_advisory(
+                &conn,
+                1,
+                "src/win.rs",
+                &atoms,
+                &brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition::Atom("unix".into())
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        conn.execute("INSERT INTO temp.selected_resolution_overlay_masks(storage_language,persisted_relative_path,intent) VALUES ('rust','src/win.rs','replacement')",[]).unwrap();
+        assert!(inactive_paths().is_empty());
+        assert!(
+            query().is_empty(),
+            "overlaid inputs cannot use persisted inactivity"
+        );
+        assert!(
+            !conn
+                .prepare_cached(presence_sql())
+                .unwrap()
+                .query_row([], |r| r.get::<_, bool>(0))
+                .unwrap()
+        );
+        conn.execute("DELETE FROM temp.selected_resolution_overlay_masks", [])
+            .unwrap();
+        conn.execute("INSERT INTO main.rust_resolution_unit_summary_gaps VALUES (1,'unknown_activation','module',jsonb('{\"path\":\"src/win.rs\"}'))",[]).unwrap();
+        assert!(inactive_paths().is_empty());
+        assert!(
+            query().is_empty(),
+            "unknown ancestry cannot produce an inactive advisory"
+        );
+        conn.execute("DELETE FROM main.rust_resolution_unit_summary_gaps", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE main.rust_resolution_unit_summary_inactive_placements SET activation=-1",
+            [],
+        )
+        .unwrap();
+        assert!(inactive_paths().is_empty());
+        assert!(query().is_empty());
+        conn.execute(
+            "UPDATE main.rust_resolution_unit_summary_inactive_placements SET activation=0",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE main.resolution_unit_summary_input_files SET input_value_kind='fingerprint',input_value=zeroblob(32)",[]).unwrap();
+        conn.execute("INSERT INTO temp.selected_resolution_mounts(mount_ordinal,blob_id,storage_language,persisted_relative_path) VALUES (1,100,'rust','src/win.rs')",[]).unwrap();
+        assert!(
+            query().is_empty(),
+            "indexed inactive files without target identifiers are never read"
+        );
+        conn.execute("UPDATE main.resolution_unit_summary_input_files SET input_value_kind='absent',input_value=NULL",[]).unwrap();
+        assert!(query().is_empty());
+    }
+}
+
+pub use brokk_bifrost_store_api::traits::StoreApi;
+
+mod jvm_python_api_impls;
+
+pub use brokk_bifrost_store_api::declaration_candidates::*;
+mod declaration_api_impls;
+pub use brokk_bifrost_resolution::store_active_models::*;

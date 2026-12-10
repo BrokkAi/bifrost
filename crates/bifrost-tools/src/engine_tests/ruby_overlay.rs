@@ -19,6 +19,7 @@ mod ruby_extraction_tests {
         "6ecf92322c56: Ruby constructor results used receiver instead of declared return type"
     )]
     fn ruby_constructor_result_uses_the_declared_type_instead_of_the_receiver() {
+        use brokk_bifrost_ruby::graph::resolver::ReceiverMode;
         use brokk_bifrost_ruby_analysis::analyzer::ruby::constant_identity::RubyOverlayConstants;
 
         let mut factory = class("Example::Factory", "ruby");
@@ -48,7 +49,12 @@ mod ruby_extraction_tests {
             constants
                 .declared_result(
                     &constants
-                        .callable(&owner, "new", &SemanticModelCallApplication::positional(0))
+                        .callable(
+                            &owner,
+                            "new",
+                            &SemanticModelCallApplication::positional(0),
+                            ReceiverMode::Class,
+                        )
                         .unwrap()
                 )
                 .unwrap()
@@ -57,14 +63,24 @@ mod ruby_extraction_tests {
         );
         assert!(
             constants
-                .callable(&owner, "new", &SemanticModelCallApplication::positional(1))
+                .callable(
+                    &owner,
+                    "new",
+                    &SemanticModelCallApplication::positional(1),
+                    ReceiverMode::Class,
+                )
                 .is_none()
         );
         assert!(
             RubyOverlayConstants::new(None)
                 .declared_result(
                     &constants
-                        .callable(&owner, "new", &SemanticModelCallApplication::positional(0))
+                        .callable(
+                            &owner,
+                            "new",
+                            &SemanticModelCallApplication::positional(0),
+                            ReceiverMode::Class,
+                        )
                         .unwrap()
                 )
                 .is_none()

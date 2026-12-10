@@ -4,6 +4,7 @@
 //! the binding authority; discovery does not rank routes.
 use super::reverse_candidates::{ReverseCandidateKey, read_reverse_candidates_with_arms};
 use super::*;
+pub use brokk_bifrost_resolution::operation::rust::ReverseCandidateSet;
 use rusqlite::params;
 
 pub(super) const REVERSE_DEFINITION_SITE_SQL: &str = "SELECT sites.blob_id, sites.source_site FROM temp.selected_resolution_mounts AS mounts CROSS JOIN resolution_semantic_sites AS sites ON sites.blob_id = mounts.blob_id AND sites.semantic_key = ?2 AND sites.semantic_role = 'definition' WHERE mounts.mount_ordinal = ?1";
@@ -58,56 +59,6 @@ pub(super) struct ReverseExposureStep {
 pub(super) struct ReverseSourceLookup {
     pub candidates: Vec<(i64, u32)>,
     pub keys: Vec<ReverseCandidateKey>,
-}
-
-pub struct ReverseCandidateSet {
-    pub(super) locators: Vec<SelectedSemanticLocator>,
-    pub(super) names: Vec<(i64, String, String)>,
-    pub(super) completion: ResolutionCompletion,
-    /// Relative paths of files whose reference inventory is open in a way
-    /// that may name the target, such as an unparsed macro input that spells
-    /// it. They nominate no site, but they are candidate files: an answer
-    /// admitted to the candidate files must examine their gaps, or it would
-    /// certify absence over a region it never read.
-    pub(super) open_frontier_paths: Vec<String>,
-}
-impl ReverseCandidateSet {
-    /// Request-local evidence about routes the selected placements cannot prove.
-    #[doc(hidden)]
-    pub fn completion(&self) -> &ResolutionCompletion {
-        &self.completion
-    }
-
-    pub(super) fn into_seeded_locators(
-        mut self,
-        seeds: &[SelectedSemanticLocator],
-    ) -> Vec<SelectedSemanticLocator> {
-        self.locators.extend(seeds.iter().cloned());
-        self.locators.sort();
-        self.locators.dedup();
-        self.locators
-    }
-
-    /// The defining file is admitted even if discovery found no references,
-    /// and so is every file with an open frontier that may name the target.
-    #[doc(hidden)]
-    pub fn files<'a>(
-        &'a self,
-        root: &'a Path,
-        target: &'a CodeUnit,
-    ) -> impl Iterator<Item = ProjectFile> + 'a {
-        std::iter::once(target.source().clone())
-            .chain(
-                self.locators
-                    .iter()
-                    .map(move |locator| ProjectFile::new(root, locator.relative_path())),
-            )
-            .chain(
-                self.open_frontier_paths
-                    .iter()
-                    .map(move |path| ProjectFile::new(root, path)),
-            )
-    }
 }
 
 pub(super) enum ReverseTargetFrontier {
@@ -344,6 +295,11 @@ pub(super) fn nominate_reverse_target_with_reason(
             exposure.name.clone(),
         ));
         let step = hooks.exposure_successors(&exposure, extra_names)?;
+        if cancellation.is_cancelled() {
+            return Ok(Err(
+                crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
+            ));
+        }
         candidates.extend(step.candidates);
         sources.extend(step.sources);
         for successor in step.successors {

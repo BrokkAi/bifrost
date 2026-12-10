@@ -414,6 +414,7 @@ fn project_type<'tree>(
         implemented_traits_complete: false,
         generic_trait_impls_complete: false,
         jvm_inventory: None,
+        jvm_hierarchy_only: None,
         type_parameter_defaults: Vec::new(),
         implemented_traits: Vec::new(),
         generic_trait_impls: Vec::new(),
@@ -434,6 +435,8 @@ fn project_type<'tree>(
         has_explicit_type_terms: false,
         type_parameters: Vec::new(),
         type_parameter_constraints: Vec::new(),
+        enclosing_type_parameters: Vec::new(),
+        declaration_type_parameter_bounds: None,
         underlying_type: None,
         value_semantics: None,
         embedded_types: Vec::new(),
@@ -511,6 +514,8 @@ fn project_method(
         parameter_types: &parameter_types,
         parameter_variadics: &[],
         extension_receiver: None,
+        method_type_parameters: &[],
+        type_parameter_bounds: &[],
         return_type: signature.returns.as_ref(),
     });
     Some(MemberFact {
@@ -635,6 +640,8 @@ fn project_call(
                 parameter_types: &[],
                 parameter_variadics: &[],
                 extension_receiver: None,
+                method_type_parameters: &[],
+                type_parameter_bounds: &[],
                 return_type: signature.returns.as_ref(),
             });
             members.push(MemberFact {

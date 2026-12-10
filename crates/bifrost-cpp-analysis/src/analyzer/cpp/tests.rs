@@ -56,7 +56,7 @@ namespace winrt::{{ namespaceCpp }} { struct Generated {}; }
     let start =
         || {
             let store = Arc::new(
-                brokk_bifrost_analysis::analyzer::store::AnalyzerStore::open_persistent(
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(
                     &fixture.root().join("bases.db"),
                 )
                 .expect("persistent store"),
@@ -224,7 +224,7 @@ namespace winrt::{{ namespaceCpp }} { struct Generated {}; }
         .build();
     let project = fixture.project_dyn();
     let store = Arc::new(
-        brokk_bifrost_analysis::analyzer::store::AnalyzerStore::open_persistent(
+        brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(
             &fixture.root().join("compact.db"),
         )
         .expect("persistent store"),
@@ -415,28 +415,54 @@ fn source_oid_reader_records_snapshot_and_git_io_and_recovers() {
     }
 }
 
+fn test_file_read_cache(
+    analyzer: &CppAnalyzer,
+) -> brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+    ProjectFile,
+    BudgetedFileRead<Vec<usize>>,
+> {
+    brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+        analyzer.retention_budget(),
+        "cpp.test_file_read",
+        64 * 1024,
+        |file: &ProjectFile| file.allocated_heap_bytes().saturating_add(128),
+        BudgetedFileRead::allocated_bytes,
+    )
+}
+
 #[test]
 fn fixed_limit_file_cache_replays_the_same_cold_and_warm_receipt() {
     use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
     let (_fixture, owner, analyzer) = macro_composed_fields_fixture();
-    let cache = cache::build_file_read_cache(1024, |_: &ProjectFile, _: &Arc<Vec<usize>>| 1);
+    let cache = test_file_read_cache(&analyzer);
     let first;
     let cold;
     {
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
-        first = analyzer.cached_complete_read(&cache, &owner, || {
-            analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                reason: "fixed_limit",
-                cause: None,
-            });
-            vec![1]
-        });
+        first = analyzer.cached_budgeted_read(
+            &cache,
+            &owner,
+            || {
+                analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                        "fixed_limit",
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
+                });
+                vec![1]
+            },
+            |_| 128,
+        );
         cold = scope.captured_read_incompleteness();
     }
-    assert!(cache.contains_key(&owner));
+    assert!(cache.get(&owner).is_some());
     let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
-    let second =
-        analyzer.cached_complete_read(&cache, &owner, || panic!("warm limit must be retained"));
+    let second = analyzer.cached_budgeted_read(
+        &cache,
+        &owner,
+        || panic!("warm limit must be retained"),
+        |_| 128,
+    );
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(scope.captured_read_incompleteness(), cold);
     assert_eq!(cold[0].execution_cause(), None);
@@ -451,24 +477,31 @@ fn runtime_budget_stop_is_not_retained_by_cpp_file_cache() {
     use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
     use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
     let (_fixture, owner, analyzer) = macro_composed_fields_fixture();
-    let cache = cache::build_file_read_cache(1024, |_: &ProjectFile, _: &Arc<Vec<usize>>| 1);
+    let cache = test_file_read_cache(&analyzer);
     {
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
-        analyzer.cached_complete_read(&cache, &owner, || {
-            analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                reason: "request_work_exhausted",
-                cause: Some(DerivationExecutionCause::Budget),
-            });
-            vec![1]
-        });
+        analyzer.cached_budgeted_read(
+            &cache,
+            &owner,
+            || {
+                analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                        "request_work_exhausted",
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
+                });
+                vec![1]
+            },
+            |_| 128,
+        );
         assert_eq!(
             scope.read_completion().unwrap_err().execution_cause(),
             Some(DerivationExecutionCause::Budget)
         );
     }
-    assert!(!cache.contains_key(&owner));
+    assert!(cache.get(&owner).is_none());
     assert_eq!(
-        *analyzer.cached_complete_read(&cache, &owner, || vec![2]),
+        **analyzer.cached_budgeted_read(&cache, &owner, || vec![2], |_| 128),
         vec![2]
     );
 }
@@ -492,7 +525,7 @@ fn unavailable_macro_source_io_is_retried_after_recovery() {
                 .any(|reason| matches!(reason, QueryReadIncomplete::StoreFailure(_))),
             "I/O provenance: {reasons:?}"
         );
-        assert!(!analyzer.macro_composed_fields_by_file.contains_key(&owner));
+        assert!(analyzer.macro_composed_fields_by_file.get(&owner).is_none());
     }
     std::fs::write(donor.abs_path(), original).expect("restore identical donor");
     let scope = AnalyzerQueryScope::new(&analyzer);
@@ -570,7 +603,7 @@ fn operational_source_failure_is_not_a_reusable_negative_memo() {
             "the later scope reports only its own complete reads"
         );
         assert!(
-            analyzer.macro_composed_fields_by_file.contains_key(&owner),
+            analyzer.macro_composed_fields_by_file.get(&owner).is_some(),
             "an operational source failure must not become a reusable negative memo; the later scope rereads the restored donor"
         );
     }
@@ -594,15 +627,21 @@ fn stable_first_reason_does_not_cache_a_later_cancellation() {
     use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete;
 
     let (_fixture, owner, analyzer) = macro_composed_fields_fixture();
-    let cache = cache::build_file_read_cache(1024, |_: &ProjectFile, _: &Arc<Vec<usize>>| 1);
+    let cache = test_file_read_cache(&analyzer);
     {
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
-        analyzer.cached_complete_read(&cache, &owner, || {
-            analyzer
-                .record_query_incomplete(QueryReadIncomplete::StructureUnavailable(owner.clone()));
-            analyzer.record_query_incomplete(QueryReadIncomplete::Cancelled);
-            vec![1]
-        });
+        analyzer.cached_budgeted_read(
+            &cache,
+            &owner,
+            || {
+                analyzer.record_query_incomplete(QueryReadIncomplete::StructureUnavailable(
+                    owner.clone(),
+                ));
+                analyzer.record_query_incomplete(QueryReadIncomplete::Cancelled);
+                vec![1]
+            },
+            |_| 128,
+        );
         assert_eq!(
             scope.captured_read_incompleteness(),
             vec![
@@ -613,11 +652,11 @@ fn stable_first_reason_does_not_cache_a_later_cancellation() {
         );
     }
     assert!(
-        !cache.contains_key(&owner),
+        cache.get(&owner).is_none(),
         "a transient reason cannot be hidden behind a stable one"
     );
     assert_eq!(
-        *analyzer.cached_complete_read(&cache, &owner, || vec![2]),
+        **analyzer.cached_budgeted_read(&cache, &owner, || vec![2], |_| 128),
         vec![2]
     );
 }
@@ -685,7 +724,7 @@ fn nested_cancelled_macro_composed_field_read_marks_outer_scope_but_not_later_sc
         "a later scope reports only the reads it made: {reasons:?}"
     );
     assert!(
-        !analyzer.direct_ancestors.contains_key(&owner_unit),
+        analyzer.direct_ancestors.get(&owner_unit).is_none(),
         "the cancelled read must not populate the ancestor cache"
     );
     assert!(
@@ -1708,7 +1747,7 @@ mod header_language_attribution_tests {
             .build();
         let project = fixture.project_dyn();
         let store = Arc::new(
-            brokk_bifrost_analysis::analyzer::store::AnalyzerStore::open_persistent(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(
                 &fixture.root().join("warm-start.db"),
             )
             .expect("persistent store"),
@@ -1719,7 +1758,7 @@ mod header_language_attribution_tests {
                 AnalyzerConfig::default(),
                 brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::revision_image_store_context(
                     project.as_ref(),
-                    Arc::clone(&store),
+                    store.clone(),
                 ),
                 None,
             )
@@ -2504,4 +2543,289 @@ fn guard_resolution_keeps_source_and_configuration_reads_when_warm() {
     ));
     assert!(reads.keys().iter().any(|key| matches!(key, ReadKey::File { rel_path, .. } if rel_path.as_ref() == "compile_commands.json")));
     assert_eq!(reads.unattributed_reads(), 0);
+}
+
+#[test]
+#[hardwon(
+    "d3c6c2c5c19d: missing selected C++ ranges were filled from the header's alternate C reading"
+)]
+fn selected_real_declaration_ranges_do_not_use_alternate_header_reading() {
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::DirtyFileStateStatus;
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Cpp)
+        .file(
+            "common.h",
+            "struct Outer { struct Inner { int value; } member; };\n",
+        )
+        .file("one.c", "#include \"common.h\"\n")
+        .file("two.cpp", "#include \"common.h\"\n")
+        .build();
+    let mut analyzer = CppAnalyzer::new(fixture.project_dyn());
+    let file = fixture.file("common.h");
+    let (owner, mut state) = {
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let state = analyzer
+            .inner
+            .fetch_file_state(&file)
+            .expect("selected C++ state");
+        let owner = state
+            .declarations
+            .iter()
+            .find(|unit| unit.identifier() == "Outer")
+            .expect("shared outer declaration")
+            .clone();
+        (owner, (*state).clone())
+    };
+    analyzer.inner.clear_retained_file_states_for_test();
+    // Keep the selected declaration but no range. An explicit empty entry
+    // also prevents the general range API from reparsing current source.
+    state.ranges.insert(owner.clone(), Vec::new());
+    let inner = &analyzer.inner;
+    let oid = inner.indexed_blob_oid(&file).expect("indexed header");
+    let mut key = TreeSitterAnalyzer::<CppAdapter>::transient_cache_key(oid, &file);
+    key.variant = inner
+        .selected_parse_variant(&file)
+        .expect("selected variant");
+    let dirty = TreeSitterAnalyzer::<CppAdapter>::dirty_file_state(
+        Arc::new(state),
+        Arc::clone(&inner.store_context.generations),
+        Vec::new(),
+        1,
+        "test selected range gap".to_owned(),
+        DirtyFileStateStatus::TerminalResourceBound,
+    );
+    inner.state.insert_dirty_file_state_for_test(key, dirty);
+    let _scope = AnalyzerQueryScope::new(&analyzer);
+    assert!(
+        inner.ranges_of(&owner).is_empty(),
+        "selected range must be missing"
+    );
+    assert!(
+        !analyzer.ranges_of(&owner).is_empty(),
+        "alternate C range must remain available"
+    );
+    let selected = analyzer
+        .selected_file_real_declarations(&file)
+        .expect("selected declarations");
+    assert!(
+        selected
+            .iter()
+            .any(|(unit, ranges)| unit == &owner && ranges.is_empty()),
+        "selected range gap must remain visible: {selected:?}"
+    );
+}
+
+#[test]
+#[hardwon("#19428: pinned bounded compile database probes are not store failures")]
+fn pinned_bounded_compile_context_input() {
+    use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+    use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_core::analyzer::project::FileSetProject;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("target.cpp"), "struct Target {};\n").unwrap();
+    let project = Arc::new(FileSetProject::new(
+        root.path(),
+        [PathBuf::from("target.cpp")],
+    ));
+    let workspace =
+        WorkspaceAnalyzer::build_ephemeral_footgun(project, Default::default()).unwrap();
+    let view = workspace
+        .pin_current_view(&brokk_bifrost_analysis::CancellationToken::new())
+        .unwrap();
+    let analyzer = view.analyzer().analyzer();
+    let cpp = resolve_analyzer::<CppAnalyzer>(analyzer).unwrap();
+    let file = ProjectFile::new(root.path(), "target.cpp");
+    let _scope = AnalyzerQueryScope::new(analyzer);
+    for _ in 0..2 {
+        let ((_, receipt), reads) = capture_query_reads(analyzer, || {
+            brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt::capture(
+                analyzer,
+                || cpp.compile_contexts_for(&file),
+            )
+        });
+        assert!(receipt.incomplete_reasons().iter().any(|reason| matches!(reason, brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(file) if file.rel_path() == std::path::Path::new("compile_commands.json"))), "{:?}", receipt.incomplete_reasons());
+        assert!(reads.unattributed_reads() > 0);
+        assert!(!reads.keys().iter().any(|key| matches!(key, ReadKey::PathAbsent { rel_path, .. } if rel_path.as_ref() == "compile_commands.json")));
+        assert!(!reads.store_failed());
+        assert!(!reads.is_bounded());
+    }
+}
+
+#[test]
+#[hardwon("#19515: pinned compile database directory was reported as a store failure")]
+fn pinned_compile_database_directory_is_complete() {
+    use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+    use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_core::analyzer::project::FileSetProject;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("target.cpp"), "struct Target {};\n").unwrap();
+    std::fs::create_dir(root.path().join("compile_commands.json")).unwrap();
+    std::fs::write(root.path().join("compile_commands.json/child"), "x").unwrap();
+    let project = Arc::new(FileSetProject::from_listing(
+        root.path(),
+        [
+            PathBuf::from("target.cpp"),
+            PathBuf::from("compile_commands.json/child"),
+        ],
+        Vec::new(),
+    ));
+    let workspace =
+        WorkspaceAnalyzer::build_ephemeral_footgun(project, Default::default()).unwrap();
+    let view = workspace
+        .pin_current_view(&brokk_bifrost_analysis::CancellationToken::new())
+        .unwrap();
+    let analyzer = view.analyzer().analyzer();
+    let cpp = resolve_analyzer::<CppAnalyzer>(analyzer).unwrap();
+    let file = ProjectFile::new(root.path(), "target.cpp");
+    let _scope = AnalyzerQueryScope::new(analyzer);
+    let ((_, receipt), reads) = capture_query_reads(analyzer, || {
+        brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt::capture(analyzer, || {
+            cpp.compile_contexts_for(&file)
+        })
+    });
+    assert!(
+        receipt.incomplete_reasons().is_empty(),
+        "{:?}",
+        receipt.incomplete_reasons()
+    );
+    assert!(!reads.store_failed());
+}
+
+#[test]
+#[hardwon("#19515: ledger-free C++ authority hits hid unavailable compile database inputs")]
+fn pinned_compile_authority_inputs_are_replayed() {
+    use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+    use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_core::analyzer::project::FileSetProject;
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, atomic::Ordering},
+    };
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("target.cpp"), "struct Target {};\n").unwrap();
+    std::fs::write(root.path().join("compile_commands.json"), "[]").unwrap();
+    let project = Arc::new(FileSetProject::new(
+        root.path(),
+        [PathBuf::from("target.cpp")],
+    ));
+    let workspace =
+        WorkspaceAnalyzer::build_ephemeral_footgun(project, Default::default()).unwrap();
+    for _ in 0..2 {
+        let view = workspace
+            .pin_current_view(&brokk_bifrost_analysis::CancellationToken::new())
+            .unwrap();
+        let analyzer = view.analyzer().analyzer();
+        let cpp = resolve_analyzer::<CppAnalyzer>(analyzer).unwrap();
+        let file = ProjectFile::new(root.path(), "target.cpp");
+        let before = cpp.pinned_probe_count.load(Ordering::Relaxed);
+        // An incomplete compile-context fill is not retained, so these are
+        // repeated reads rather than a retained compile-context hit.
+        for _ in 0..2 {
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            assert!(!analyzer.read_ledger_attached());
+            cpp.compile_contexts_for(&file);
+            assert!(
+                matches!(analyzer.current_query_read_completion(), Err(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(file)) if file.rel_path() == Path::new("compile_commands.json"))
+            );
+        }
+        assert_eq!(cpp.pinned_probe_count.load(Ordering::Relaxed), before + 1);
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let (_, reads) = capture_query_reads(analyzer, || cpp.compile_contexts_for(&file));
+        assert!(reads.unattributed_reads() > 0);
+        assert!(!reads.store_failed());
+    }
+}
+
+#[test]
+#[hardwon("#19177: request-local canonical facts must not survive an edit into another generation")]
+fn cpp_canonical_facts_follow_header_edit_and_cold_index() {
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Cpp)
+        .file(
+            "uncommanded.h",
+            "struct Base {}; struct Parent : Base {};\n",
+        )
+        .file(
+            "main.cpp",
+            "#include \"uncommanded.h\"\nstruct Target : Parent {};\n",
+        )
+        .build();
+    let header = fixture.file("uncommanded.h");
+    let analyzer = CppAnalyzer::from_project(fixture.project().clone());
+    let ancestors = |analyzer: &CppAnalyzer| {
+        let parent = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.identifier() == "Parent")
+            .expect("header parent");
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let result = analyzer
+            .get_direct_ancestors(&parent)
+            .definite()
+            .iter()
+            .map(|unit| unit.identifier().to_owned())
+            .collect::<Vec<_>>();
+        assert!(scope.read_completion().is_ok());
+        result
+    };
+    assert_eq!(ancestors(&analyzer), ["Base"]);
+    header
+        .write("struct Alternate {}; struct Parent : Alternate {};\n")
+        .unwrap();
+    let updated = analyzer.update(&BTreeSet::from([header]));
+    let cold = CppAnalyzer::from_project(fixture.project().clone());
+    assert_eq!(ancestors(&updated), ["Alternate"]);
+    assert_eq!(ancestors(&updated), ancestors(&cold));
+    assert_eq!(ancestors(&analyzer), ["Base"]);
+}
+
+#[test]
+fn elif_callable_visibility_rejects_inactive_branch() {
+    use brokk_bifrost_cpp::graph_support::CppSource;
+    const SOURCE: &str = "#if A\nint first();\n#elif B\nint answer();\n#endif\n#if !A && !B\nvoid use() { answer(); }\n#endif\n#if !A && B\nvoid use_valid() { answer(); }\n#endif\n";
+    let project = crate::inline_project::InlineTestProject::with_language(Language::Cpp)
+        .file("target.cpp", SOURCE)
+        .build();
+    let cpp = CppAnalyzer::from_project(project.project().clone());
+    let file = project.file("target.cpp");
+    let target = cpp
+        .get_all_declarations()
+        .into_iter()
+        .find(|unit| unit.identifier() == "answer")
+        .expect("guarded callable");
+    let scope = AnalyzerQueryScope::new(&cpp);
+    let prepared = CppSource::prepared_syntax(&cpp, scope.token(), &file).expect("prepared file");
+    let dispatch = crate::analyzer::usages::cpp_graph::CppDispatch::new(&cpp, scope.token());
+    let visibility = brokk_bifrost_cpp::graph::resolver::VisibilityIndex::build(
+        cpp.read_capability(),
+        &cpp,
+        scope.token(),
+        &dispatch.source(),
+        &HashSet::from_iter([file.clone()]),
+    );
+    for (prefix, expected) in [("void use()", false), ("void use_valid()", true)] {
+        let byte = SOURCE.find(prefix).unwrap()
+            + SOURCE[SOURCE.find(prefix).unwrap()..]
+                .find("answer")
+                .unwrap();
+        let reference = prepared
+            .tree()
+            .root_node()
+            .named_descendant_for_byte_range(byte, byte + "answer".len())
+            .unwrap();
+        assert_eq!(
+            visibility.same_file_callable_guard_compatible_ignoring_order(
+                &dispatch.source(),
+                &file,
+                &target,
+                reference
+            ),
+            expected,
+            "{prefix}"
+        );
+    }
 }

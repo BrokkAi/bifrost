@@ -48,6 +48,8 @@ impl OwnerRegistry {
 #[derive(Default)]
 pub struct RetainedHeap {
     allocation_estimator: Option<fn(usize) -> usize>,
+    /// Round the scratch used by the semantic visitor and owner registry too.
+    rounded_census_scratch: bool,
     bytes: usize,
     entries: usize,
     shared: OwnerRegistry,
@@ -56,24 +58,87 @@ pub struct RetainedHeap {
     limit: Option<usize>,
     scratch_bytes: usize,
     refused: bool,
+    // Declared after the registry: its reservation drops only after the
+    // registry allocation it pays for has been freed.
+    optional_scratch: Option<OptionalCensusScratch>,
     #[cfg(test)]
     registry_allocations: usize,
 }
+struct OptionalCensusScratch {
+    budget: Arc<brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget>,
+    reservation: brokk_bifrost_core::execution_memory_budget::MemoryReservation,
+}
+
 impl RetainedHeap {
     /// Census allocated storage for a pure evictable cache. The default and
     /// bounded constructors keep the unrounded refusing-admission computation.
     pub fn allocated() -> Self {
+        Self::with_allocation_estimator(brokk_bifrost_core::allocation_size::allocation_size)
+    }
+    /// Census storage with each allocation mapped through `estimator`.
+    pub fn with_allocation_estimator(estimator: fn(usize) -> usize) -> Self {
         Self {
-            allocation_estimator: Some(brokk_bifrost_core::allocation_size::allocation_size),
+            allocation_estimator: Some(estimator),
             ..Self::default()
         }
     }
+    /// Bounded allocator-rounded census for an optional evictable owner.
+    /// Scratch is reserved incrementally and opportunistically against the
+    /// supplied execution budget before allocation, then released on drop.
+    /// The joint limit covers payload plus simultaneous registry/walker
+    /// scratch. Refusal is terminal and must only skip optional retention.
+    /// Direct `reserve_scratch` calls require a pre-rounded grant; the
+    /// semantic visitor's `RetentionCensusSink` interface rounds automatically.
+    pub fn bounded_allocated(
+        limit: usize,
+        budget: Arc<brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget>,
+    ) -> Self {
+        let mut heap = Self::bounded_with_estimator(
+            limit,
+            brokk_bifrost_core::allocation_size::allocation_size,
+        );
+        heap.optional_scratch = Some(OptionalCensusScratch {
+            reservation: brokk_bifrost_core::execution_memory_budget::MemoryReservation::new(
+                Arc::clone(&budget),
+            ),
+            budget,
+        });
+        heap
+    }
+
+    /// Whether traversal scratch must be prepaid and allocator-rounded.
+    pub fn is_bounded_allocated(&self) -> bool {
+        self.rounded_census_scratch
+    }
+
+    fn bounded_with_estimator(limit: usize, estimator: fn(usize) -> usize) -> Self {
+        Self {
+            allocation_estimator: Some(estimator),
+            rounded_census_scratch: true,
+            limit: Some(limit),
+            ..Self::default()
+        }
+    }
+
+    fn census_scratch_bytes(&self, bytes: usize) -> usize {
+        if self.rounded_census_scratch {
+            self.allocation_bytes(bytes)
+        } else {
+            bytes
+        }
+    }
+
     pub fn allocation_bytes(&self, bytes: usize) -> usize {
         self.allocation_estimator
             .map_or(bytes, |estimate| estimate(bytes))
     }
     pub fn add_allocation(&mut self, bytes: usize) {
-        self.add(self.allocation_bytes(bytes));
+        let bytes = self.allocation_bytes(bytes);
+        if self.rounded_census_scratch && bytes == usize::MAX {
+            self.refuse();
+        } else {
+            self.add(bytes);
+        }
     }
     /// One allowance covers retained payload and live census scratch together.
     /// A refusal is terminal; callers must keep all recorded owners alive until
@@ -142,6 +207,13 @@ impl RetainedHeap {
             self.refused = true;
             return false;
         };
+        if let Some(account) = &mut self.optional_scratch {
+            let Ok(mut grant) = account.budget.try_reserve_optional(bytes) else {
+                self.refused = true;
+                return false;
+            };
+            grant.take_into(&mut account.reservation);
+        }
         self.scratch_bytes = total;
         true
     }
@@ -151,10 +223,21 @@ impl RetainedHeap {
             .scratch_bytes
             .checked_sub(bytes)
             .expect("only live funded scratch can be released");
+        if let Some(account) = &mut self.optional_scratch {
+            account.reservation.release(bytes);
+        }
     }
 
     fn register(&mut self, identity: usize, bytes: usize, prepaid: usize, expanded: bool) -> bool {
-        let bytes = self.allocation_bytes(bytes);
+        let bytes = if bytes == 0 {
+            0
+        } else {
+            self.allocation_bytes(bytes)
+        };
+        if self.rounded_census_scratch && bytes == usize::MAX {
+            self.refuse();
+            return false;
+        }
         assert_ne!(identity, 0, "allocation identities are non-null");
         assert!(
             prepaid <= self.scratch_bytes,
@@ -194,13 +277,18 @@ impl RetainedHeap {
                 self.refused = true;
                 return false;
             };
+            let charge = self.census_scratch_bytes(storage);
+            if self.rounded_census_scratch && charge == usize::MAX {
+                self.refuse();
+                return false;
+            }
             // Both tables coexist while rehashing. Include the new payload in
             // this peak check before allocating even the census replacement.
-            let Some(peak) = storage.checked_add(additional) else {
+            let Some(peak) = charge.checked_add(additional) else {
                 self.refused = true;
                 return false;
             };
-            if !self.fits(peak) || !self.reserve_scratch(storage) {
+            if !self.fits(peak) || !self.reserve_scratch(charge) {
                 return false;
             }
             #[cfg(test)]
@@ -224,7 +312,7 @@ impl RetainedHeap {
             let old = std::mem::replace(&mut self.shared, replacement);
             let old_bytes = std::mem::size_of_val(old.slots.as_ref());
             drop(old);
-            self.release_scratch(old_bytes);
+            self.release_scratch(self.census_scratch_bytes(old_bytes));
         }
         let index = self.shared.index(identity);
         self.shared.slots[index] = OwnerSlot {
@@ -242,6 +330,11 @@ impl RetainedHeap {
     /// inline storage. Child owners must be visited independently.
     pub fn allocation(&mut self, identity: usize, bytes: usize) -> bool {
         bytes != 0 && self.register(identity, bytes, 0, true)
+    }
+
+    /// Expand an allocation already charged to the same owner without charging it again.
+    pub fn visit_credited_allocation(&mut self, identity: usize) -> bool {
+        self.register(identity, 0, 0, true)
     }
 
     /// Transfer already-funded allocation storage from scratch to its actual
@@ -262,6 +355,13 @@ impl RetainedHeap {
         );
         if actual_bytes == 0 {
             self.release_scratch(prepaid);
+            return false;
+        }
+        // The optional-budgeted census is a read-only borrower. It cannot
+        // extend a new allocation's execution reservation beyond its own
+        // drop; callers must discard it and release the grant on refusal.
+        if self.optional_scratch.is_some() {
+            self.refuse();
             return false;
         }
         // Funding storage is not a visit of its children. The later ordinary
@@ -340,12 +440,17 @@ impl RetainedHeap {
     }
     pub fn map<K, V, S>(&mut self, values: &std::collections::HashMap<K, V, S>) {
         self.add_entries(values.len());
-        self.add_allocation(brokk_bifrost_semantic::analyzer::semantic::service::retained_hash_table_bytes::<(K, V)>(values.capacity()));
+        self.add_allocation(
+            brokk_bifrost_semantic_api::analyzer::semantic::service::retained_hash_table_bytes::<(
+                K,
+                V,
+            )>(values.capacity()),
+        );
     }
     pub fn hash_set<T, S>(&mut self, values: &std::collections::HashSet<T, S>) {
         self.add_entries(values.len());
         self.add_allocation(
-            brokk_bifrost_semantic::analyzer::semantic::service::retained_hash_table_bytes::<T>(
+            brokk_bifrost_semantic_api::analyzer::semantic::service::retained_hash_table_bytes::<T>(
                 values.capacity(),
             ),
         );
@@ -379,18 +484,36 @@ impl RetainedHeap {
     }
 }
 
-impl brokk_bifrost_semantic::analyzer::semantic::service::RetentionCensusSink for RetainedHeap {
+impl brokk_bifrost_semantic_api::analyzer::semantic::service::RetentionCensusSink for RetainedHeap {
     fn allocation(&mut self, identity: usize, bytes: usize) -> bool {
         RetainedHeap::allocation(self, identity, bytes)
     }
+    fn visit_credited_allocation(&mut self, identity: usize) -> bool {
+        RetainedHeap::visit_credited_allocation(self, identity)
+    }
     fn exclusive(&mut self, bytes: usize) {
-        RetainedHeap::add(self, bytes);
+        let bytes = if self.rounded_census_scratch {
+            self.allocation_bytes(bytes)
+        } else {
+            bytes
+        };
+        if self.rounded_census_scratch && bytes == usize::MAX {
+            self.refuse();
+        } else {
+            RetainedHeap::add(self, bytes);
+        }
     }
     fn reserve_scratch(&mut self, bytes: usize) -> bool {
-        RetainedHeap::reserve_scratch(self, bytes)
+        let bytes = self.census_scratch_bytes(bytes);
+        if self.rounded_census_scratch && bytes == usize::MAX {
+            self.refuse();
+            false
+        } else {
+            RetainedHeap::reserve_scratch(self, bytes)
+        }
     }
     fn release_scratch(&mut self, bytes: usize) {
-        RetainedHeap::release_scratch(self, bytes);
+        RetainedHeap::release_scratch(self, self.census_scratch_bytes(bytes));
     }
     fn is_refused(&self) -> bool {
         RetainedHeap::is_refused(self)
@@ -400,6 +523,56 @@ impl brokk_bifrost_semantic::analyzer::semantic::service::RetentionCensusSink fo
     }
     fn weak_allocation(&mut self, identity: usize, bytes: usize) {
         RetainedHeap::weak_allocation(self, identity, bytes);
+    }
+}
+
+impl
+    brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoCensusSink<
+        crate::read_ledger::ReadKey,
+    > for RetainedHeap
+{
+    fn visit_arc_owner(
+        &mut self,
+        identity: usize,
+        bytes: usize,
+        charge: &mut dyn FnMut(
+            &mut dyn brokk_bifrost_core::analyzer::memo_attribution::DetachedMemoCensusSink<
+                crate::read_ledger::ReadKey,
+            >,
+        ),
+    ) -> bool {
+        if !self.register(identity, bytes, 0, true) {
+            return false;
+        }
+        let previous = self.owner.replace(identity);
+        self.add_entries(1);
+        charge(self);
+        self.owner = previous;
+        true
+    }
+    fn add_allocation(&mut self, bytes: usize) {
+        RetainedHeap::add_allocation(self, bytes);
+    }
+    fn add_entries(&mut self, entries: usize) {
+        RetainedHeap::add_entries(self, entries);
+    }
+    fn visit_key(&mut self, key: &crate::read_ledger::ReadKey) {
+        retained_read_key(self, key);
+    }
+    fn reserve_scratch(&mut self, bytes: usize) -> bool {
+        brokk_bifrost_semantic_api::analyzer::semantic::service::RetentionCensusSink::reserve_scratch(self, bytes)
+    }
+    fn release_scratch(&mut self, bytes: usize) {
+        brokk_bifrost_semantic_api::analyzer::semantic::service::RetentionCensusSink::release_scratch(self, bytes);
+    }
+    fn is_bounded_allocated(&self) -> bool {
+        RetainedHeap::is_bounded_allocated(self)
+    }
+    fn is_refused(&self) -> bool {
+        RetainedHeap::is_refused(self)
+    }
+    fn refuse(&mut self) {
+        RetainedHeap::refuse(self);
     }
 }
 
@@ -426,13 +599,19 @@ pub fn retained_lookup_question(
         }
         LookupQuestion::SelectedReceiverProof(question) => {
             let source = question.source();
-            heap.add(
-                source
-                    .rel_path
-                    .len()
-                    .saturating_add(source.storage_language.len())
-                    .saturating_add(source.producer_epoch.len()),
-            );
+            if heap.is_bounded_allocated() {
+                heap.add_allocation(source.rel_path.len());
+                heap.add_allocation(source.storage_language.len());
+                heap.add_allocation(source.producer_epoch.len());
+            } else {
+                heap.add(
+                    source
+                        .rel_path
+                        .len()
+                        .saturating_add(source.storage_language.len())
+                        .saturating_add(source.producer_epoch.len()),
+                );
+            }
             heap.add_entries(3);
         }
         LookupQuestion::StoredSemanticIrPublication(question) => {
@@ -458,7 +637,9 @@ pub fn retained_lookup_question(
             heap.add(heap.allocation_bytes(name.len()));
             heap.add_entries(1);
         }
-        LookupQuestion::StructuralRecovered { .. } | LookupQuestion::ExternalSelection { .. } => {}
+        LookupQuestion::StructuralRecovered { .. }
+        | LookupQuestion::StructuralUnreadItem { .. }
+        | LookupQuestion::ExternalSelection { .. } => {}
         LookupQuestion::RustDropSubject { rel_path, .. } => {
             heap.add(heap.allocation_bytes(rel_path.len()));
             heap.add_entries(1);
@@ -595,6 +776,152 @@ pub fn retained_read_key(heap: &mut RetainedHeap, key: &crate::read_ledger::Read
 mod tests {
     use super::*;
     #[test]
+    fn bounded_allocated_rounds_payload_registry_and_walker_scratch() {
+        use brokk_bifrost_semantic_api::analyzer::semantic::service::RetentionCensusSink;
+        fn twice(bytes: usize) -> usize {
+            bytes.saturating_mul(2)
+        }
+        let allocation = vec![0u8; 5].into_boxed_slice();
+        let registry = 4 * std::mem::size_of::<OwnerSlot>();
+        let needed = twice(registry) + twice(allocation.len());
+        let mut short = RetainedHeap::bounded_with_estimator(needed - 1, twice);
+        assert!(!short.allocation(allocation.as_ptr() as usize, allocation.len()));
+        assert!(short.is_refused());
+        assert_eq!(
+            short.registry_allocations, 0,
+            "the rounded table peak is checked before allocation"
+        );
+
+        let mut heap = RetainedHeap::bounded_with_estimator(needed + 64, twice);
+        assert!(heap.allocation(allocation.as_ptr() as usize, allocation.len()));
+        assert_eq!(heap.bytes(), twice(allocation.len()));
+        assert_eq!(heap.scratch_bytes(), twice(registry));
+        assert!(!heap.allocation(allocation.as_ptr() as usize, allocation.len()));
+        assert_eq!(heap.owner_count(), 1, "aliases count once");
+        assert!(RetentionCensusSink::reserve_scratch(&mut heap, 7));
+        assert_eq!(heap.scratch_bytes(), twice(registry) + twice(7));
+        RetentionCensusSink::release_scratch(&mut heap, 7);
+        assert_eq!(heap.scratch_bytes(), twice(registry));
+        RetentionCensusSink::exclusive(&mut heap, 3);
+        assert_eq!(heap.bytes(), twice(allocation.len()) + twice(3));
+        let second = vec![1u8; 7].into_boxed_slice();
+        let grant = heap.allocation_bytes(second.len());
+        assert!(heap.reserve_scratch(grant));
+        assert!(heap.adopt_allocation(second.as_ptr() as usize, second.len(), grant));
+        assert_eq!(heap.bytes(), twice(allocation.len()) + twice(3) + grant);
+        assert!(heap.reserve_scratch(grant));
+        assert!(!heap.adopt_allocation(second.as_ptr() as usize, second.len(), grant));
+        assert_eq!(
+            heap.scratch_bytes(),
+            twice(registry),
+            "duplicate adoption consumes its grant"
+        );
+        drop(heap);
+        drop(second);
+        drop(allocation);
+    }
+
+    #[test]
+    fn bounded_allocated_refusal_drops_only_its_incremental_scratch_guards() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        use brokk_bifrost_semantic_api::analyzer::semantic::service::RetentionCensusSink;
+        let budget = ExecutionMemoryBudget::new(4096, None);
+        let prior = budget.try_reserve(11).unwrap();
+        let mut heap = RetainedHeap::bounded_allocated(4096, Arc::clone(&budget));
+        let owner = vec![1u8; 5].into_boxed_slice();
+        assert!(heap.allocation(owner.as_ptr() as usize, owner.len()));
+        let registry = heap.scratch_bytes();
+        assert_eq!(budget.local_live_bytes(), 11 + registry);
+        assert!(RetentionCensusSink::reserve_scratch(&mut heap, 7));
+        let scratch = heap.allocation_bytes(7);
+        assert_eq!(budget.local_live_bytes(), 11 + registry + scratch);
+        assert!(!RetentionCensusSink::reserve_scratch(&mut heap, usize::MAX));
+        assert!(heap.is_refused());
+        RetentionCensusSink::release_scratch(&mut heap, 7);
+        assert_eq!(budget.local_live_bytes(), 11 + registry);
+        drop(heap);
+        assert_eq!(
+            budget.local_live_bytes(),
+            11,
+            "preexisting caller memory is preserved"
+        );
+        drop(prior);
+        assert_eq!(budget.local_live_bytes(), 0);
+        drop(owner);
+    }
+
+    #[test]
+    fn bounded_allocated_rejects_adoption_without_losing_the_prepaid_grant() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let budget = ExecutionMemoryBudget::new(4096, None);
+        let prior = budget.try_reserve(11).unwrap();
+        let mut heap = RetainedHeap::bounded_allocated(4096, Arc::clone(&budget));
+        let allocation = vec![1u8; 7].into_boxed_slice();
+        let grant = heap.allocation_bytes(allocation.len());
+        assert!(heap.reserve_scratch(grant));
+        assert!(!heap.adopt_allocation(allocation.as_ptr() as usize, allocation.len(), grant));
+        assert!(heap.is_refused());
+        assert_eq!(heap.scratch_bytes(), grant);
+        assert_eq!(budget.local_live_bytes(), 11 + grant);
+        drop(allocation);
+        heap.release_scratch(grant);
+        drop(heap);
+        assert_eq!(budget.local_live_bytes(), 11);
+        drop(prior);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn bounded_allocated_rehash_refusal_and_overflow_leave_existing_owners() {
+        fn twice(bytes: usize) -> usize {
+            bytes.saturating_mul(2)
+        }
+        let owners = [Arc::new(1u64), Arc::new(2u64), Arc::new(3u64)];
+        let mut reference = RetainedHeap::bounded_with_estimator(usize::MAX, twice);
+        for owner in &owners {
+            reference.arc(owner, |_, _| {});
+        }
+        let final_bytes = reference.retained_total().unwrap();
+        let mut tight = RetainedHeap::bounded_with_estimator(final_bytes, twice);
+        tight.arc(&owners[0], |_, _| {});
+        tight.arc(&owners[1], |_, _| {});
+        let (before_bytes, before_scratch, before_count, allocations) = (
+            tight.bytes(),
+            tight.scratch_bytes(),
+            tight.owner_count(),
+            tight.registry_allocations,
+        );
+        tight.arc(&owners[2], |_, _| {
+            panic!("unfunded owner must not be visited")
+        });
+        assert!(tight.is_refused());
+        assert_eq!(
+            (
+                tight.bytes(),
+                tight.scratch_bytes(),
+                tight.owner_count(),
+                tight.registry_allocations
+            ),
+            (before_bytes, before_scratch, before_count, allocations)
+        );
+        assert_eq!(tight.retained_total(), None);
+        drop(tight);
+        drop(reference);
+        drop(owners);
+
+        let mut overflow = RetainedHeap::bounded_with_estimator(usize::MAX, twice);
+        assert!(!overflow.allocation(1, usize::MAX));
+        assert!(overflow.is_refused());
+        assert_eq!(overflow.owner_count(), 0);
+        assert_eq!(overflow.scratch_bytes(), 0);
+
+        let mut exclusive_overflow = RetainedHeap::bounded_with_estimator(usize::MAX, twice);
+        exclusive_overflow.add_allocation(usize::MAX);
+        assert!(exclusive_overflow.is_refused());
+        assert_eq!(exclusive_overflow.bytes(), 0);
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#9925: joined input census allocated replacement owner tables before admitting their live peak"
     )]
@@ -699,6 +1026,27 @@ mod tests {
         assert!(records.contains(&(owner.as_ref().as_ptr() as usize, child)));
         assert_eq!(heap.bytes(), parent + child);
         assert_eq!(heap.exclusive_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18175: credited owners must expand once after weak census without fake bytes"
+    )]
+    fn credited_allocation_expands_weak_record_without_charging() {
+        let owner = Arc::new(42u64);
+        let id = Arc::as_ptr(&owner) as usize;
+        let mut heap = RetainedHeap::bounded_allocated(
+            usize::MAX,
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited(),
+        );
+        heap.weak_allocation(id, 16);
+        let before = heap.bytes();
+        assert!(heap.visit_credited_allocation(id));
+        assert!(!heap.visit_credited_allocation(id));
+        assert_eq!(heap.bytes(), before);
+        let other = Arc::new(43u64);
+        assert!(heap.visit_credited_allocation(Arc::as_ptr(&other) as usize));
+        assert_eq!(heap.bytes(), before);
     }
 
     #[test]

@@ -45,7 +45,7 @@ SELECT t.summary_id,'exports',t.module_path,t.name,
                   declaration.blob_id,
                   declaration.rel_path,
                   declaration.source_role,
-                  t.declaration_site,
+                  t.declaration_site_surface_ordinal,
                   t.alias_dependency_ordinal,
                   CASE WHEN t.target_unit_key IS NULL THEN NULL ELSE hex(t.target_unit_key) END,
                   CASE WHEN alias_identity.identity_digest IS NULL THEN NULL ELSE hex(alias_identity.identity_digest) END,
@@ -56,13 +56,13 @@ SELECT t.summary_id,'exports',t.module_path,t.name,
                   t.occurrences,
                   placement.placement,
                   placement.source_kind,
-                  placement.enum_scope_node_key,
+                  placement.enum_definition_surface_ordinal,
                   placed.scope_surface_ordinal)
-FROM main.rust_resolution_unit_summary_exports t
+FROM main.rust_resolution_unit_summary_exports_surface t
 LEFT JOIN main.resolution_identities identity ON identity.id=t.identity_id
 LEFT JOIN main.resolution_identities alias_identity ON alias_identity.id=t.alias_identity_id
 LEFT JOIN main.resolution_unit_summary_members declaration ON declaration.summary_id=t.summary_id AND declaration.member_ordinal=t.declaration_member_ordinal
-LEFT JOIN main.rust_resolution_unit_summary_placement_attributes placement
+LEFT JOIN main.rust_resolution_unit_summary_placement_attributes_surface placement
  ON placement.summary_id=t.summary_id AND placement.module_path=t.module_path
  AND placement.member_ordinal=t.declaration_member_ordinal
 LEFT JOIN main.resolution_unit_summary_placements placed
@@ -85,9 +85,9 @@ SELECT t.summary_id,'sources',t.module_path,'',
                   member.source_role,
                   t.placement,
                   t.source_kind,
-                  t.enum_scope_node_key,
+                  t.enum_definition_surface_ordinal,
                   placed.scope_surface_ordinal)
-FROM main.rust_resolution_unit_summary_placement_attributes t
+FROM main.rust_resolution_unit_summary_placement_attributes_surface t
 LEFT JOIN main.resolution_unit_summary_members member ON member.summary_id=t.summary_id AND member.member_ordinal=t.member_ordinal
 JOIN main.resolution_unit_summary_placements placed ON placed.summary_id=t.summary_id
  AND placed.container_path=t.container_path AND placed.member_ordinal=t.member_ordinal

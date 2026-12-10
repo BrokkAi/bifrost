@@ -22,8 +22,6 @@ use brokk_bifrost_core::cancellation::CancellationToken;
 
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
-use brokk_bifrost_core::analyzer::project::OverlayProject;
-
 use brokk_bifrost_analysis::analyzer::rename::MAX_RENAME_IDENTIFIER_BYTES;
 
 use brokk_bifrost_analysis::analyzer::rename::RenameEdit;
@@ -53,6 +51,10 @@ use brokk_bifrost_core::analyzer::project::Project;
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
+use brokk_bifrost_analysis::revision_input::image::{RevisionImageProject, RevisionObjectDatabase};
+use brokk_bifrost_analysis::revision_input::tree_builder::{SyntheticTreeBuilder, TreeChange};
+use brokk_bifrost_core::analyzer::tree_identity::{HostExternalContext, TreeScope};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tree_sitter::{Node, Tree};
@@ -187,6 +189,27 @@ pub fn java_native_rename(
     let (result, counterfactual_files) = build_counterfactual_files(assembled);
 
     let hypothetical_java = counterfactual_analyzer(java, &counterfactual_files)?;
+    match hypothetical_java
+        .inner()
+        .ensure_resolution_for_tool(cancellation, cancellation)
+    {
+        Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)) => {}
+        Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => {
+            return Err(failure("cancelled", "native Java rename was cancelled"));
+        }
+        Ok(outcome) => {
+            return Err(failure(
+                "incomplete_analysis",
+                format!("counterfactual Java resolution is not ready: {outcome:?}"),
+            ));
+        }
+        Err(error) => {
+            return Err(failure(
+                "incomplete_analysis",
+                format!("cannot prepare counterfactual Java resolution: {error}"),
+            ));
+        }
+    }
     let original_parent = java.parent_of(target);
     let hypothetical_target = find_counterfactual_target(
         &hypothetical_java,
@@ -429,29 +452,91 @@ fn counterfactual_analyzer(
     java: &JavaAnalyzer,
     files: &BTreeMap<ProjectFile, CounterfactualFile>,
 ) -> Result<JavaAnalyzer, RenameFailure> {
-    let overlay = Arc::new(OverlayProject::new(java.inner.shared_project()));
-    for (file, contents) in files {
-        if !overlay.set(file.abs_path().to_path_buf(), contents.hypothetical.clone()) {
-            return Err(failure(
+    let project = java.inner.project();
+    let root = project.root().to_path_buf();
+    let all_files = project.all_files().map_err(|error| {
+        failure(
+            "incomplete_analysis",
+            format!("cannot enumerate Java rename workspace: {error}"),
+        )
+    })?;
+    if let Some(file) = files.keys().find(|file| !all_files.contains(*file)) {
+        return Err(failure(
+            "incomplete_analysis",
+            format!("Java rename counterfactual file is not in the workspace: {file}"),
+        ));
+    }
+    let objects = RevisionObjectDatabase::new_ephemeral(&[]).map_err(|error| {
+        failure(
+            "incomplete_analysis",
+            format!("cannot open Java rename counterfactual objects: {error}"),
+        )
+    })?;
+    let mut changes = Vec::with_capacity(all_files.len());
+    for file in all_files {
+        let bytes = match files.get(&file) {
+            Some(contents) => contents.hypothetical.as_bytes().to_vec(),
+            None => project
+                .read_file_snapshot(&file)
+                .map_err(|error| {
+                    failure(
+                        "incomplete_analysis",
+                        format!("cannot read Java rename source for {file}: {error}"),
+                    )
+                })?
+                .bytes()
+                .to_vec(),
+        };
+        changes.push(TreeChange::UpsertBytes {
+            rel_path: file.rel_path().to_path_buf(),
+            bytes,
+            mode: 0o100644,
+        });
+    }
+    let tree_oid = SyntheticTreeBuilder::build(&objects, None, &changes).map_err(|error| {
+        failure(
+            "incomplete_analysis",
+            format!("cannot build Java rename counterfactual tree: {error}"),
+        )
+    })?;
+    let tree_project = Arc::new(
+        RevisionImageProject::from_tree(
+            Arc::new(objects),
+            tree_oid,
+            root.clone(),
+            TreeScope::Whole,
+            HostExternalContext {
+                host_root: Some(root),
+                host_config_dir: None,
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+        )
+        .map_err(|error| {
+            failure(
                 "incomplete_analysis",
-                format!("cannot mount Java rename overlay for {file}"),
-            ));
-        }
-    }
-    let project: Arc<dyn Project> = Arc::new(overlay.snapshot());
-    let hypothetical = java.clone_with_project(project);
-    for file in files.keys() {
-        hypothetical
-            .inner
-            .write_live_file_to_store_for_test(file)
-            .ok_or_else(|| {
-                failure(
-                    "incomplete_analysis",
-                    format!("cannot publish counterfactual Java source for {file}"),
-                )
-            })?;
-    }
-    Ok(hypothetical)
+                format!("cannot open Java rename counterfactual tree: {error}"),
+            )
+        })?,
+    );
+    let mut store_context = ephemeral_store_context(tree_project.as_ref()).map_err(|error| {
+        failure(
+            "incomplete_analysis",
+            format!("cannot open Java rename counterfactual store: {error}"),
+        )
+    })?;
+    store_context.allow_hosted_writes = true;
+    store_context.revision_blobs = Some(tree_project.blob_identities());
+    let config = java.inner().analyzer_config().clone();
+    JavaAnalyzer::new_with_config_store_context(tree_project, config, store_context, None).map_err(
+        |error| {
+            failure(
+                "incomplete_analysis",
+                format!("cannot build counterfactual Java analyzer: {error}"),
+            )
+        },
+    )
 }
 
 fn find_counterfactual_target(

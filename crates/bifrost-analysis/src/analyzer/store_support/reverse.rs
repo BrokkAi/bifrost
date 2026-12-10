@@ -1,5 +1,5 @@
 use crate::analyzer::IAnalyzer;
-use crate::analyzer::store::resolution_operation::reverse::*;
+use brokk_bifrost_store::analyzer::store::resolution_operation::reverse::*;
 use brokk_bifrost_store_api::error::Result;
 use brokk_bifrost_store_api::error::StoreError;
 

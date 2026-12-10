@@ -1,5 +1,6 @@
 //! Bounded, order-independent CVSS evidence reduction.
 
+use crate::finding_identity::PolicyFindingIdExt;
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -307,17 +308,6 @@ pub(crate) fn reduce_cvss_for_finding(
                 );
             }
         }
-    }
-
-    if groups.len() > budget.max_cvss_variants_per_finding() {
-        return budget_outcome(
-            vulnerability,
-            &source_scenarios,
-            scenario_set_hash,
-            allowed_source_scenario_display,
-            max_cvss_retained_bytes,
-            budget,
-        );
     }
 
     if !evidence_records_fit_budget(&groups, budget) {
@@ -994,11 +984,11 @@ fn retain_source_scenario_display(
     let mut remaining_memberships = max_memberships;
     let mut prefix_open = true;
 
-    let CvssAssessmentSet { variants, .. } = full;
+    let variants = full.into_variants();
     let mut retained_variants = Vec::with_capacity(variants.len());
     for variant in variants {
-        let CvssAssessmentVariant {
-            id: expected_id,
+        let (
+            expected_id,
             vulnerability_identity,
             source_scenarios,
             source_scenarios_truncated,
@@ -1007,7 +997,7 @@ fn retain_source_scenario_display(
             witness_refs,
             witness_refs_truncated,
             assessment,
-        } = variant;
+        ) = variant.into_parts();
         if source_scenarios_truncated || omitted_source_scenarios_lower_bound != 0 {
             return Err(CvssReductionError::Invariant(
                 "CVSS source-scenario retention was applied more than once",
@@ -1741,10 +1731,7 @@ mod tests {
             .sum::<usize>();
         let base_bytes = full.retained_size() - full_scenario_bytes;
         let allowance = base_bytes + scenarios[0].retained_size();
-        let CvssAssessmentSet {
-            variants: full_variants,
-            ..
-        } = full;
+        let full_variants = full.into_variants();
 
         let retained = retain_source_scenario_display(
             full_variants,
@@ -1775,10 +1762,7 @@ mod tests {
                 scenarios[0].clone(),
             ],
         );
-        let CvssAssessmentSet {
-            variants: reverse_variants,
-            ..
-        } = reverse_full;
+        let reverse_variants = reverse_full.into_variants();
         let reverse = retain_source_scenario_display(
             reverse_variants,
             &scenarios,

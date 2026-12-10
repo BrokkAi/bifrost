@@ -1,4 +1,5 @@
 use super::resolution_selection::publication_data_version_on;
+use super::writer::MaintenanceDecline;
 use super::{
     AnalyzerStore, BlobKey, Result as StoreResult, StoreError, delete_stale_generation_blob,
     reclaim_stale_generation_projections,
@@ -6,14 +7,76 @@ use super::{
 use brokk_bifrost_core::CancellationToken;
 use brokk_bifrost_core::cache_blob_cost::{BACKGROUND_BLOB_ROW_LIMIT, background_blob_rows};
 use brokk_bifrost_core::cache_gc::{
-    AnalyzerCacheBuildLock, ForceGcError, ForegroundStoreWork, GcAttempt, GcBlobDeferrals,
-    GcCompletion, GcLease, GcOutcome, analyzer_cache_registry_key, force_gc_with_store_sweep,
-    gc_claim_matches, maybe_gc_with_store_sweep, planner_statistics_enabled,
-    refresh_planner_statistics_if_stale, try_background_write,
+    AnalyzerCacheBuildLock, BuildLockHolderRecord, ForceGcError, ForegroundStoreWork, GcAttempt,
+    GcBlobDeferrals, GcCompletion, GcLease, GcOutcome, analyzer_cache_registry_key,
+    build_lock_holder_record, check_gc_claim, force_gc_with_store_sweep, gc_claim_matches,
+    maybe_gc_with_store_sweep, planner_statistics_enabled, refresh_planner_statistics_if_stale,
+    try_background_write_checked,
 };
 use git2::Repository;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::path::Path;
+
+/// Which background GC step asked for a write reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum BackgroundGcStep {
+    /// Deleting one admitted stale-generation blob.
+    DeleteStaleBlob,
+    /// Retiring superseded JVM external provider publications.
+    ReclaimJvmExternalPublications,
+    /// Retiring superseded stale-generation projections.
+    ReclaimStaleProjections,
+    /// Refreshing the query planner's statistics after a pass.
+    RefreshPlannerStatistics,
+}
+
+/// Why one background GC write reservation was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum BackgroundGcDecline {
+    /// Foreground store work was registered before the job was submitted.
+    ForegroundBeforeSubmit,
+    /// Foreground store work was registered when the actor reached the job,
+    /// before it took the build lock.
+    ForegroundInActorBeforeLock,
+    /// Foreground store work was registered inside the write reservation.
+    ForegroundInActorAfterTransaction,
+    /// The analyzer cache build lock was held, with the record its holder
+    /// marks current, if any.
+    BuildLockBusy {
+        holder: Option<BuildLockHolderRecord>,
+    },
+    /// SQLite refused the immediate transaction with a busy or locked code.
+    SqliteBusy {
+        code: rusqlite::ErrorCode,
+        extended_code: Option<i32>,
+    },
+    /// Another collection replaced this pass's claim.
+    ClaimMismatch { expected: i64, actual: i64 },
+}
+
+/// Why the store's background stale-generation sweep yielded its claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum BackgroundGcYield {
+    /// One of the sweep's write reservations was refused.
+    WriteDeclined {
+        step: BackgroundGcStep,
+        decline: BackgroundGcDecline,
+    },
+    /// The database changed between a stale blob's estimate and its delete.
+    DataVersionChanged {
+        estimated: i64,
+        observed: Option<i64>,
+    },
+    /// The database changed after a deferred blob's estimate, so its cost may
+    /// no longer hold.
+    DeferredAdmissionChanged {
+        deferred: i64,
+        observed: Option<i64>,
+    },
+}
 
 #[cfg(test)]
 thread_local! {
@@ -43,6 +106,7 @@ pub(super) fn maybe_gc_for_analyzer_with_cleanup_cancel(
     let Some(db_path) = store.db_path() else {
         return Ok(GcOutcome::skipped(0));
     };
+    store.clear_background_gc_decline();
     let work = ForegroundStoreWork::for_store(analyzer_cache_registry_key(db_path)?);
     let previous_statistics = work.planner_statistics_epoch();
     let mut stale_deferrals = GcBlobDeferrals::default();
@@ -62,13 +126,19 @@ pub(super) fn maybe_gc_for_analyzer_with_cleanup_cancel(
                 && (reclaimed > 0 || attempt == GcAttempt::Retry)
                 && planner_statistics_enabled()
             {
-                let Some(evidence) = store.background_gc_write(db_path, lease, |tx| {
+                let evidence = match store.background_gc_write(db_path, lease, |tx| {
                     refresh_planner_statistics_if_stale(tx).map_err(StoreError::new)
-                })?
-                else {
-                    // The expired claim carries this work through a retry,
-                    // including when all stale blobs were already deleted.
-                    return Ok(GcCompletion::Yielded);
+                })? {
+                    Ok(evidence) => evidence,
+                    Err(decline) => {
+                        // The expired claim carries this work through a retry,
+                        // including when all stale blobs were already deleted.
+                        store.record_background_gc_decline(BackgroundGcYield::WriteDeclined {
+                            step: BackgroundGcStep::RefreshPlannerStatistics,
+                            decline,
+                        });
+                        return Ok(GcCompletion::Yielded);
+                    }
                 };
                 if evidence.is_some() {
                     // Other handles sharing this writer compare its statistics
@@ -198,12 +268,38 @@ impl AnalyzerStore {
             .expect("cache GC report mutex poisoned")
     }
 
+    fn record_background_gc_decline(&self, decline: BackgroundGcYield) {
+        *self
+            .last_background_gc_decline
+            .lock()
+            .expect("cache GC decline mutex poisoned") = Some(decline);
+    }
+
+    fn clear_background_gc_decline(&self) {
+        *self
+            .last_background_gc_decline
+            .lock()
+            .expect("cache GC decline mutex poisoned") = None;
+    }
+
+    /// Why the last background stale-generation sweep on this open store
+    /// yielded its claim, for a diagnostic caller or a test to print. Cleared
+    /// when a sweep starts.
+    #[doc(hidden)]
+    pub fn last_background_gc_decline(&self) -> Option<BackgroundGcYield> {
+        self.last_background_gc_decline
+            .lock()
+            .expect("cache GC decline mutex poisoned")
+            .clone()
+    }
+
     fn reclaim_background_stale_generations(
         &self,
         db_path: &std::path::Path,
         lease: GcLease,
         deferrals: &mut GcBlobDeferrals,
     ) -> Result<(usize, GcCompletion), ForceGcError> {
+        self.clear_background_gc_decline();
         // Snapshot and cost against a dedicated WAL reader. Keep this same
         // connection for the post-reservation version check.
         let mut reader =
@@ -267,11 +363,12 @@ impl AnalyzerStore {
             let rows = rows.unwrap_or(1);
             #[cfg(test)]
             let after_delete = AFTER_STALE_BLOB_DELETE.with(|hook| hook.borrow_mut().take());
-            let Some((unchanged, returned_reader)) =
-                self.background_gc_write(db_path, lease, move |tx| {
+            let (unchanged, observed_version, returned_reader) =
+                match self.background_gc_write(db_path, lease, move |tx| {
                     // This read connection observes commits from the actor
                     // as well as every other writer connection.
-                    let unchanged = publication_data_version_on(&reader)? == Some(version);
+                    let observed = publication_data_version_on(&reader)?;
+                    let unchanged = observed == Some(version);
                     if unchanged {
                         delete_stale_generation_blob(tx, &key)?;
                     }
@@ -279,12 +376,22 @@ impl AnalyzerStore {
                     if unchanged && let Some(after_delete) = after_delete {
                         after_delete();
                     }
-                    Ok((unchanged, reader))
-                })?
-            else {
-                return Ok((reclaimed, GcCompletion::Yielded));
-            };
+                    Ok((unchanged, observed, reader))
+                })? {
+                    Ok(values) => values,
+                    Err(decline) => {
+                        self.record_background_gc_decline(BackgroundGcYield::WriteDeclined {
+                            step: BackgroundGcStep::DeleteStaleBlob,
+                            decline,
+                        });
+                        return Ok((reclaimed, GcCompletion::Yielded));
+                    }
+                };
             if !unchanged {
+                self.record_background_gc_decline(BackgroundGcYield::DataVersionChanged {
+                    estimated: version,
+                    observed: observed_version,
+                });
                 return Ok((reclaimed, GcCompletion::Yielded));
             }
             reader = returned_reader;
@@ -293,30 +400,50 @@ impl AnalyzerStore {
 
         // Retire projection and provider rows once at the existing cadence.
         // In particular, an oversized blob does not keep its obsolete versions.
-        let Some(rows) = self.background_gc_write(db_path, lease, |tx| {
+        let rows = match self.background_gc_write(db_path, lease, |tx| {
             reclaim_jvm_external_publications_conn(tx)
-        })?
-        else {
-            return Ok((reclaimed, GcCompletion::Yielded));
+        })? {
+            Ok(rows) => rows,
+            Err(decline) => {
+                self.record_background_gc_decline(BackgroundGcYield::WriteDeclined {
+                    step: BackgroundGcStep::ReclaimJvmExternalPublications,
+                    decline,
+                });
+                return Ok((reclaimed, GcCompletion::Yielded));
+            }
         };
         reclaimed = reclaimed.saturating_add(rows);
-        let Some(projections) = self.background_gc_write(db_path, lease, |tx| {
+        let projections = match self.background_gc_write(db_path, lease, |tx| {
             reclaim_stale_generation_projections(tx, i64::MAX as usize)
-        })?
-        else {
-            return Ok((reclaimed, GcCompletion::Yielded));
+        })? {
+            Ok(projections) => projections,
+            Err(decline) => {
+                self.record_background_gc_decline(BackgroundGcYield::WriteDeclined {
+                    step: BackgroundGcStep::ReclaimStaleProjections,
+                    decline,
+                });
+                return Ok((reclaimed, GcCompletion::Yielded));
+            }
         };
         reclaimed = reclaimed.saturating_add(projections);
         // This reader sees both our actor's commits and other writers.
         // Either can remove work charged by an earlier deferred estimate.
-        let admission_cost_may_have_changed = match first_deferred_version {
-            Some(version) => publication_data_version_on(&reader)? != Some(version),
-            None => false,
-        };
-        let completion = if !admission_cost_may_have_changed {
-            GcCompletion::Complete
-        } else {
-            GcCompletion::Yielded
+        let completion = match first_deferred_version {
+            Some(version) => {
+                let observed = publication_data_version_on(&reader)?;
+                if observed == Some(version) {
+                    GcCompletion::Complete
+                } else {
+                    self.record_background_gc_decline(
+                        BackgroundGcYield::DeferredAdmissionChanged {
+                            deferred: version,
+                            observed,
+                        },
+                    );
+                    GcCompletion::Yielded
+                }
+            }
+            None => GcCompletion::Complete,
         };
         Ok((reclaimed, completion))
     }
@@ -326,36 +453,62 @@ impl AnalyzerStore {
         db_path: &std::path::Path,
         lease: GcLease,
         job: F,
-    ) -> Result<Option<T>, ForceGcError>
+    ) -> Result<std::result::Result<T, BackgroundGcDecline>, ForceGcError>
     where
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> StoreResult<T> + Send + 'static,
     {
         let db_path = db_path.to_path_buf();
-        self.conn
-            .execute_maintenance(move |conn, foreground| {
-                // Taking the build lock on the GC caller before submitting an
-                // actor job would allow an inversion with foreground work.
-                let Some(_lock) = AnalyzerCacheBuildLock::try_acquire(
-                    &db_path,
-                    "reclaiming stale analyzer generations",
-                )
-                .map_err(StoreError::new)?
-                else {
-                    return Ok(None);
-                };
-                let Some(tx) = try_background_write(conn)? else {
-                    return Ok(None);
-                };
-                if foreground.active() || !gc_claim_matches(&tx, &db_path, lease)? {
-                    return Ok(None);
-                }
-                let result = job(&tx)?;
-                tx.commit()?;
-                Ok(Some(result))
-            })
-            .transpose()
-            .map(Option::flatten)
+        let outcome =
+            self.conn
+                .execute_maintenance(move |conn, foreground| -> Result<_, ForceGcError> {
+                    // Taking the build lock on the GC caller before submitting an
+                    // actor job would allow an inversion with foreground work.
+                    let Some(_lock) = AnalyzerCacheBuildLock::try_acquire(
+                        &db_path,
+                        "reclaiming stale analyzer generations",
+                    )
+                    .map_err(StoreError::new)?
+                    else {
+                        // Read the holder record while the refusal is fresh: a
+                        // forked child that duplicated this descriptor closes it
+                        // at exec, which can be before the caller records it.
+                        return Ok(Err(BackgroundGcDecline::BuildLockBusy {
+                            holder: build_lock_holder_record(&db_path),
+                        }));
+                    };
+                    let tx = match try_background_write_checked(conn)? {
+                        Ok(tx) => tx,
+                        Err(busy) => {
+                            return Ok(Err(BackgroundGcDecline::SqliteBusy {
+                                code: busy.code,
+                                extended_code: busy.extended_code,
+                            }));
+                        }
+                    };
+                    if foreground.active() {
+                        return Ok(Err(BackgroundGcDecline::ForegroundInActorAfterTransaction));
+                    }
+                    let claim = check_gc_claim(&tx, &db_path, lease)?;
+                    if !claim.matches() {
+                        return Ok(Err(BackgroundGcDecline::ClaimMismatch {
+                            expected: claim.expected,
+                            actual: claim.actual,
+                        }));
+                    }
+                    let result = job(&tx)?;
+                    tx.commit()?;
+                    Ok(Ok(result))
+                });
+        match outcome {
+            Ok(outcome) => outcome,
+            Err(MaintenanceDecline::ForegroundBeforeSubmit) => {
+                Ok(Err(BackgroundGcDecline::ForegroundBeforeSubmit))
+            }
+            Err(MaintenanceDecline::ForegroundInActor) => {
+                Ok(Err(BackgroundGcDecline::ForegroundInActorBeforeLock))
+            }
+        }
     }
 
     /// Bound projection identities independently of which binary runs collection.
@@ -410,6 +563,18 @@ fn reclaim_jvm_external_publications_conn(conn: &Connection) -> StoreResult<usiz
                 )",
         [],
     )?)
+}
+
+#[cfg(test)]
+/// Both diagnostic records, for a failing collection assertion to print: what
+/// the store's stale-generation sweep recorded, and what the core driver
+/// recorded on this thread.
+fn gc_diagnostics(store: &AnalyzerStore) -> String {
+    format!(
+        "store-side decline: {:?}; core-side stop: {:?}",
+        store.last_background_gc_decline(),
+        brokk_bifrost_core::cache_gc::last_core_gc_stop(),
+    )
 }
 
 #[cfg(test)]
@@ -493,10 +658,22 @@ mod tests {
             }
             release_delete.send(()).unwrap();
             assert_eq!(foreground_result.recv_timeout(timeout).unwrap(), (1, 1));
-            assert_eq!(collector.join().unwrap(), (2, GcCompletion::Yielded));
+            assert_eq!(
+                collector.join().unwrap(),
+                (2, GcCompletion::Yielded),
+                "{}",
+                gc_diagnostics(&store)
+            );
             release_foreground.send(()).unwrap();
             foreground.join().unwrap();
         });
+        assert_eq!(
+            store.last_background_gc_decline(),
+            Some(BackgroundGcYield::WriteDeclined {
+                step: BackgroundGcStep::DeleteStaleBlob,
+                decline: BackgroundGcDecline::ForegroundBeforeSubmit,
+            })
+        );
         assert_eq!(
             store
                 .reclaim_background_stale_generations(
@@ -505,7 +682,9 @@ mod tests {
                     &mut GcBlobDeferrals::default()
                 )
                 .unwrap(),
-            (2, GcCompletion::Complete)
+            (2, GcCompletion::Complete),
+            "{}",
+            gc_diagnostics(&store)
         );
         assert_eq!(count(&reader), (0, 0));
     }
@@ -543,7 +722,9 @@ mod tests {
             store
                 .reclaim_background_stale_generations(&db, lease_at(&db, 0), &mut deferrals)
                 .unwrap(),
-            (0, GcCompletion::Yielded)
+            (0, GcCompletion::Yielded),
+            "{}",
+            gc_diagnostics(&store)
         );
         assert_eq!(deferrals.oversized, 1);
         assert_eq!(
@@ -554,7 +735,9 @@ mod tests {
                     &mut GcBlobDeferrals::default()
                 )
                 .unwrap(),
-            (1, GcCompletion::Complete)
+            (1, GcCompletion::Complete),
+            "{}",
+            gc_diagnostics(&store)
         );
     }
 
@@ -589,8 +772,14 @@ mod tests {
             store
                 .reclaim_background_stale_generations(&db, lease_at(&db, 0), &mut deferrals)
                 .unwrap(),
-            (0, GcCompletion::Yielded)
+            (0, GcCompletion::Yielded),
+            "{}",
+            gc_diagnostics(&store)
         );
+        assert!(matches!(
+            store.last_background_gc_decline(),
+            Some(BackgroundGcYield::DataVersionChanged { .. })
+        ));
         let reader = store.checkout_read_conn().unwrap();
         assert_eq!(
             reader
@@ -606,8 +795,11 @@ mod tests {
             store
                 .reclaim_background_stale_generations(&db, lease_at(&db, 0), &mut deferrals)
                 .unwrap(),
-            (2, GcCompletion::Complete)
+            (2, GcCompletion::Complete),
+            "{}",
+            gc_diagnostics(&store)
         );
+        assert_eq!(store.last_background_gc_decline(), None);
     }
 
     #[test]
@@ -665,7 +857,19 @@ mod tests {
             store
                 .reclaim_background_stale_generations(&db, previous_lease, &mut deferrals)
                 .unwrap(),
-            (0, GcCompletion::Yielded)
+            (0, GcCompletion::Yielded),
+            "{}",
+            gc_diagnostics(&store)
+        );
+        assert_eq!(
+            store.last_background_gc_decline(),
+            Some(BackgroundGcYield::WriteDeclined {
+                step: BackgroundGcStep::DeleteStaleBlob,
+                decline: BackgroundGcDecline::ClaimMismatch {
+                    expected: 100,
+                    actual: replacement_lease,
+                },
+            })
         );
         assert_eq!(
             store
@@ -715,7 +919,12 @@ mod tests {
             .reclaim_background_stale_generations(&db, lease_at(&db, 0), &mut deferrals)
             .unwrap();
         assert_eq!(deferrals, GcBlobDeferrals::default());
-        assert_eq!(completion, GcCompletion::Complete);
+        assert_eq!(
+            completion,
+            GcCompletion::Complete,
+            "{}",
+            gc_diagnostics(&store)
+        );
         assert!(reclaimed > 0);
         store.conn.execute(|conn| {
             assert_eq!(
@@ -785,7 +994,16 @@ mod tests {
         let (_, completion) = store
             .reclaim_background_stale_generations(&db, lease_at(&db, 0), &mut deferrals)
             .unwrap();
-        assert_eq!(completion, GcCompletion::Yielded);
+        assert_eq!(
+            completion,
+            GcCompletion::Yielded,
+            "{}",
+            gc_diagnostics(&store)
+        );
+        assert!(matches!(
+            store.last_background_gc_decline(),
+            Some(BackgroundGcYield::DeferredAdmissionChanged { .. })
+        ));
         assert_eq!((deferrals.oversized, deferrals.estimated_rows), (1, 1_603));
         let reader = store.checkout_read_conn().unwrap();
         assert_eq!(
@@ -801,7 +1019,12 @@ mod tests {
             .reclaim_background_stale_generations(&db, lease_at(&db, 0), &mut retry_deferrals)
             .unwrap();
         assert!(reclaimed > 0);
-        assert_eq!(completion, GcCompletion::Complete);
+        assert_eq!(
+            completion,
+            GcCompletion::Complete,
+            "{}",
+            gc_diagnostics(&store)
+        );
         assert_eq!(retry_deferrals, GcBlobDeferrals::default());
     }
 
@@ -870,7 +1093,9 @@ mod tests {
             store
                 .reclaim_background_stale_generations(&db, lease_at(&db, 0), &mut deferrals)
                 .unwrap(),
-            (0, GcCompletion::Complete)
+            (0, GcCompletion::Complete),
+            "{}",
+            gc_diagnostics(&store)
         );
         assert_eq!((deferrals.oversized, deferrals.estimated_rows), (1, 1_601));
         let reader = store.checkout_read_conn().unwrap();
@@ -944,8 +1169,9 @@ mod tests {
                  INSERT INTO semantic_ir_publications(
                    blob_id, lang, producer_epoch, content_digest, source_bytes, outcome,
                    procedure_count, logical_rows, payload_bytes, go_predeclared_builtins,
-                   publication_state
-                 ) VALUES(2, 'rust', 'fixture', zeroblob(32), 0, 0, 0, 1601, 42002, jsonb('[]'), 'complete');
+                   texts, declaration_segments, locators, publication_state
+                 ) VALUES(2, 'rust', 'fixture', zeroblob(32), 0, 0, 0, 1601, 42002, jsonb('[]'),
+                          jsonb('[]'), jsonb('[]'), jsonb('[]'), 'complete');
                  INSERT INTO blob_payload_costs VALUES(2, 44000);
                  WITH RECURSIVE ids(id) AS (
                    VALUES(1) UNION ALL SELECT id + 1 FROM ids WHERE id < 1600
@@ -963,7 +1189,11 @@ mod tests {
                     .unwrap();
             });
             let report = maybe_gc_for_analyzer(&store, &repo, &root).unwrap();
-            assert!(report.ran && report.completed);
+            assert!(
+                report.ran && report.completed,
+                "{report:?}; {}",
+                gc_diagnostics(&store)
+            );
             assert_eq!(report.total_blobs_after, 2);
             assert_eq!(report.deferred.versions, 2);
             assert_eq!(report.deferred.logical_rows, 3_205);
@@ -1036,7 +1266,7 @@ mod tests {
         });
         assert_eq!(store.planner_statistics_rows().unwrap(), 0);
         let outcome = maybe_gc_for_analyzer(&store, &repo, &root).unwrap();
-        assert!(outcome.ran);
+        assert!(outcome.ran, "{outcome:?}; {}", gc_diagnostics(&store));
         assert_eq!(outcome.analyzer_dropped, 0);
         assert!(store.planner_statistics_rows().unwrap() > 0);
 
@@ -1048,10 +1278,120 @@ mod tests {
         drop(store.checkout_read_conn().unwrap());
         assert!(store.readers.idle_len() > 0);
         let outcome = force_gc_for_analyzer(&store, &repo, &root).unwrap();
-        assert!(outcome.completed);
+        assert!(outcome.completed, "{outcome:?}; {}", gc_diagnostics(&store));
         assert_eq!(outcome.analyzer_dropped, 0);
         assert_eq!(store.readers.idle_len(), 0);
         assert!(store.planner_statistics_rows().unwrap() > 0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    #[hardwon(
+        "#19846: GC reclaimed a live projection's first revision and flipped the projection witness"
+    )]
+    fn collection_keeps_the_first_revision_witness_of_a_headed_projection() {
+        use crate::analyzer::store::{WorkspaceId, require_workspace_projection_incarnation};
+        use brokk_bifrost_store_api::workspace_inputs::WorkspaceFileRow;
+        use rusqlite::params;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = brokk_bifrost_core::gitblob::test_repo::init_repo(&root);
+        let store = AnalyzerStore::open_persistent(&root.join("cache.sqlite")).unwrap();
+        let workspace = WorkspaceId("d".repeat(64));
+        let generation = store
+            .ensure_language_epoch_value("rust", "gc-witness")
+            .unwrap();
+        let sync = |bytes: &[u8]| {
+            store
+                .sync_workspace_snapshot_for_workspace(
+                    &workspace,
+                    "rust",
+                    generation,
+                    &[WorkspaceFileRow {
+                        rel_path: "src/lib.rs".into(),
+                        blob_oid: git2::Oid::hash_object(git2::ObjectType::Blob, bytes).unwrap(),
+                        decision: None,
+                    }],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                )
+                .unwrap()
+        };
+        let first = sync(b"fn old() {}");
+        let second = sync(b"fn new() {}");
+        assert_eq!(second.revision, first.revision + 1);
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&second)
+            .unwrap();
+
+        let outcome = force_gc_for_analyzer(&store, &repo, &root).unwrap();
+        assert!(outcome.completed, "{outcome:?}");
+
+        let conn = store.read_conn().unwrap();
+        let revisions: Vec<i64> = conn
+            .prepare(
+                "SELECT revision FROM workspace_revisions
+                 WHERE workspace_id=?1 AND lang='rust' AND generation=?2
+                 ORDER BY revision",
+            )
+            .unwrap()
+            .query_map(params![workspace.as_str(), generation.0], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            revisions,
+            vec![first.revision, second.revision],
+            "the headed slice keeps its earliest revision as the witness"
+        );
+        let first_witness: i64 = conn
+            .query_row(
+                "SELECT incarnation FROM workspace_revision_incarnations
+                 WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3",
+                params![workspace.as_str(), generation.0, first.revision],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(first_witness, incarnation.get());
+        let payload_rows: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM workspace_file_versions
+                 WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND valid_from=?3",
+                params![workspace.as_str(), generation.0, first.revision],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            payload_rows, 0,
+            "the first revision's payload is still reclaimed"
+        );
+        require_workspace_projection_incarnation(&conn, &second, incarnation)
+            .expect("the live projection keeps its witness");
+        drop(conn);
+
+        store.delete_workspace_projection(&workspace).unwrap();
+        let outcome = force_gc_for_analyzer(&store, &repo, &root).unwrap();
+        assert!(outcome.completed, "{outcome:?}");
+        assert!(
+            store
+                .capture_workspace_projection_incarnation(&second)
+                .unwrap_err()
+                .is_stale_generation()
+        );
+        let recreated = sync(b"fn recreated() {}");
+        assert_ne!(
+            store
+                .capture_workspace_projection_incarnation(&recreated)
+                .unwrap(),
+            incarnation
+        );
     }
 }
 
@@ -1129,7 +1469,11 @@ mod closed_version_reclaim_tests {
         let builder = Rc::new(RefCell::new(None));
         interleave_builder_after_summary_withdrawal(db.clone(), Rc::clone(&builder));
         let outcome = maybe_gc(&db, &repo, dir.path()).unwrap();
-        assert!(outcome.ran && outcome.analyzer_dropped > 0, "{outcome:?}");
+        assert!(
+            outcome.ran && outcome.analyzer_dropped > 0,
+            "{outcome:?}; {}",
+            gc_diagnostics(&store)
+        );
         assert_eq!(count(&conn, "resolution_unit_summary_versions"), 0);
         let state: String = conn
             .query_row(

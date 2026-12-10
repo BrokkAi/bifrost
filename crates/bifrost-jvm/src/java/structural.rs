@@ -37,7 +37,7 @@ use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, DEEP_IDENTITY_AXES, IdentityRouteSupport, RouteHopKind,
 };
 use brokk_bifrost_core::analyzer::structural::spec::{
-    CoveredChildDisposition, ImplicitScopeBinder, RoleSink, StructuralSpec,
+    CoveredChildDisposition, ImplicitScopeBinder, LoopChildFrequency, RoleSink, StructuralSpec,
 };
 use brokk_bifrost_core::analyzer::tree_walk::last_named_child;
 use brokk_bifrost_core::analyzer::tree_walk::named_children_iter;
@@ -56,6 +56,14 @@ pub struct JavaStructuralSpec;
 
 pub static JAVA_STRUCTURAL_SPEC: JavaStructuralSpec = JavaStructuralSpec;
 
+fn java_field_part(child: Node<'_>) -> CoveredChildDisposition<'_> {
+    match child.kind() {
+        "variable_declaration" => CoveredChildDisposition::Flatten(child, java_field_part),
+        "variable_declarator" => CoveredChildDisposition::Include(child),
+        _ => CoveredChildDisposition::Exclude("field syntax outside declarators"),
+    }
+}
+
 fn java_member_child<'tree>(child: Node<'tree>) -> CoveredChildDisposition<'tree> {
     match child.kind() {
         "method_declaration"
@@ -67,24 +75,21 @@ fn java_member_child<'tree>(child: Node<'tree>) -> CoveredChildDisposition<'tree
         | "record_declaration"
         | "annotation_type_declaration" => CoveredChildDisposition::Include(child),
         "field_declaration" | "constant_declaration" => {
-            let mut cursor = child.walk();
-            let mut declarators = Vec::new();
-            for declaration in child.named_children(&mut cursor) {
-                if declaration.kind() == "variable_declarator" {
-                    declarators.push(declaration);
-                } else if declaration.kind() == "variable_declaration" {
-                    let mut inner = declaration.walk();
-                    declarators.extend(
-                        declaration
-                            .named_children(&mut inner)
-                            .filter(|node| node.kind() == "variable_declarator"),
-                    );
-                }
-            }
-            if declarators.is_empty() || declarators.iter().any(|node| node.is_missing()) {
+            let declarators = || {
+                brokk_bifrost_core::analyzer::tree_walk::named_children_iter(child)
+                    .flat_map(|declaration| {
+                        let nested = brokk_bifrost_core::analyzer::tree_walk::named_children_iter(
+                            declaration,
+                        )
+                        .filter(move |_| declaration.kind() == "variable_declaration");
+                        std::iter::once(declaration).chain(nested)
+                    })
+                    .filter(|node| node.kind() == "variable_declarator")
+            };
+            if declarators().next().is_none() || declarators().any(|node| node.is_missing()) {
                 CoveredChildDisposition::Gap(RoleCoverageGap::Recovery)
             } else {
-                CoveredChildDisposition::IncludeMany(declarators)
+                CoveredChildDisposition::Flatten(child, java_field_part)
             }
         }
         "static_initializer" | "block" => {
@@ -153,9 +158,7 @@ impl JavaCallResultUseIndex {
                     result_use: java_call_result_use(node),
                 });
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child exists"));
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         sites.sort_unstable_by_key(|site| (site.start_byte, site.end_byte));
         Self { sites }
@@ -202,9 +205,7 @@ impl JavaCallResultUseRelationIndex {
             ) {
                 sites.push(java_call_result_use_site(node));
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child exists"));
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         Self {
             inner: CallResultUseIndex::new(sites),
@@ -698,6 +699,28 @@ pub(super) fn java_binding_activation(binder: Node<'_>, scope: Range) -> Option<
 }
 
 impl StructuralSpec for JavaStructuralSpec {
+    fn boolean_literal_is_reserved(&self) -> bool {
+        true
+    }
+
+    fn null_literal_is_reserved(&self) -> bool {
+        true
+    }
+
+    fn loop_child_frequency(&self, loop_node: Node<'_>, child: Node<'_>) -> LoopChildFrequency {
+        use LoopChildFrequency::{OncePerEntry, PerIteration, Unknown};
+        // The grammar permits multiple init and update fields.
+        let field = field_name_in_parent(loop_node, child);
+        match (loop_node.kind(), field) {
+            ("for_statement", Some("init")) => OncePerEntry,
+            ("for_statement", Some("condition" | "update" | "body")) => PerIteration,
+            ("enhanced_for_statement", Some("value")) => OncePerEntry,
+            ("enhanced_for_statement", Some("name" | "body")) => PerIteration,
+            ("while_statement" | "do_statement", Some("condition" | "body")) => PerIteration,
+            _ => Unknown,
+        }
+    }
+
     fn language(&self) -> Language {
         Language::Java
     }
@@ -720,11 +743,59 @@ impl StructuralSpec for JavaStructuralSpec {
         decoded_string_literal_value(node, source)
     }
 
+    fn try_string_literal_value(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<Option<String>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        match admission {
+            Some(admission) => super::string_literal::decoded_string_literal_value_with_admission(
+                node, source, admission,
+            ),
+            None => Ok(decoded_string_literal_value(node, source)),
+        }
+    }
+
+    fn try_string_literal_value_may_be_absent(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<bool, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+        if node.kind() != "string_literal" {
+            return Ok(false);
+        }
+        match admission {
+            Some(admission) => {
+                let mut frame =
+                    brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame::new(
+                        admission,
+                    );
+                Ok(self
+                    .try_string_literal_value(node, source, Some(&mut frame))?
+                    .is_none())
+            }
+            None => Ok(decoded_string_literal_value(node, source).is_none()),
+        }
+    }
+
     fn declaration_attributes(
         &self,
         node: Node<'_>,
         _source: &str,
-    ) -> Option<brokk_bifrost_core::analyzer::structural::facts::DeclarationAttributes> {
+        mut admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<
+        Option<brokk_bifrost_core::analyzer::structural::facts::DeclarationAttributes>,
+        brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+    > {
         let type_kind = match node.kind() {
             "class_declaration" => Some("class"),
             "interface_declaration" => Some("interface"),
@@ -734,23 +805,36 @@ impl StructuralSpec for JavaStructuralSpec {
             _ => None,
         };
         let owner = match node.kind() {
-            "variable_declarator" => node.parent()?,
+            "variable_declarator" => match node.parent() {
+                Some(parent) => parent,
+                None => return Ok(None),
+            },
             "method_declaration"
             | "constructor_declaration"
             | "compact_constructor_declaration"
             | "formal_parameter"
             | "spread_parameter" => node,
             _ if type_kind.is_some() => node,
-            _ => return None,
+            _ => return Ok(None),
         };
-        Some(
+        let mut modifiers = Vec::new();
+        for word in super::declarations::java_modifier_keywords(owner) {
+            brokk_bifrost_core::analyzer::structural::adapter_helpers::try_push_word(
+                &mut modifiers,
+                word,
+                &mut admission,
+            )?;
+        }
+        Ok(Some(
             brokk_bifrost_core::analyzer::structural::facts::DeclarationAttributes {
-                modifiers: super::declarations::java_modifier_keywords(owner)
-                    .map(str::to_owned)
-                    .collect(),
-                type_kind: type_kind.map(str::to_owned),
+                modifiers,
+                type_kind:
+                    brokk_bifrost_core::analyzer::structural::adapter_helpers::try_attribute_word(
+                        type_kind,
+                        &mut admission,
+                    )?,
             },
-        )
+        ))
     }
 
     fn refine_kind(
@@ -921,13 +1005,25 @@ impl StructuralSpec for JavaStructuralSpec {
         kind: NormalizedKind,
         source: &str,
         _cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-    ) -> Vec<brokk_bifrost_core::analyzer::structural::spec::EmbeddedLeafFact> {
+        sink: &mut brokk_bifrost_core::analyzer::structural::spec::EmbeddedLeafSink<'_>,
+    ) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
         // An enclosing top-level type contains every lexical constant source
         // used by its calls, including constants outside the call expression.
         if kind == NormalizedKind::Class && node.parent().is_some_and(|p| p.kind() == "program") {
-            super::regex::file_facts(node, source)
+            super::regex::file_facts_admitted(
+                node,
+                source,
+                sink,
+                0,
+                super::string_literal::decode_with_admission,
+                |value, flags, scans, syntax, admission| {
+                    brokk_bifrost_core::analyzer::structural::regex::RegexParser::parse_value_admitted(
+                        value, flags, scans, syntax, admission,
+                    )
+                },
+            )
         } else {
-            Vec::new()
+            Ok(())
         }
     }
 
@@ -1115,51 +1211,26 @@ impl StructuralSpec for JavaStructuralSpec {
         }
         if kind == NormalizedKind::Class {
             let body = node.child_by_field_name("body");
-            let mut gaps = Vec::new();
-            let mut enum_members = Vec::new();
+            let mut gaps = [RoleCoverageGap::Recovery; 2];
+            let mut gap_count = 0;
             let mut header_cursor = node.walk();
             if node
                 .named_children(&mut header_cursor)
                 .any(|child| Some(child) != body && (child.is_missing() || child.has_error()))
             {
-                gaps.push(RoleCoverageGap::Recovery);
+                gaps[gap_count] = RoleCoverageGap::Recovery;
+                gap_count += 1;
             }
-            if let Some(body) = body {
-                if node.kind() == "enum_declaration" {
-                    // The helper flattens enum_body_declarations while preserving source order.
-                    for child in super::declarations::class_like_body_children_rev(body)
-                        .into_iter()
-                        .rev()
-                    {
-                        if child
-                            .parent()
-                            .is_some_and(|parent| parent.kind() == "enum_body_declarations")
-                        {
-                            match java_member_child(child) {
-                                CoveredChildDisposition::Include(target) => {
-                                    enum_members.push(target)
-                                }
-                                CoveredChildDisposition::IncludeMany(targets) => {
-                                    enum_members.extend(targets)
-                                }
-                                CoveredChildDisposition::Gap(gap) => gaps.push(gap),
-                                CoveredChildDisposition::Exclude(_) => {}
-                            }
-                        }
-                    }
-                }
-                if body.has_error() {
-                    gaps.push(RoleCoverageGap::Recovery);
-                }
+            if let Some(body) = body
+                && body.has_error()
+            {
+                gaps[gap_count] = RoleCoverageGap::Recovery;
+                gap_count += 1;
             }
             let container = body.ok_or_else(|| RoleCoverageGaps::new(RoleCoverageGap::Recovery));
-            sink.covered_list(Role::Members, container, &gaps, |child| {
+            sink.covered_list(Role::Members, container, &gaps[..gap_count], |child| {
                 if child.kind() == "enum_body_declarations" {
-                    if enum_members.is_empty() {
-                        CoveredChildDisposition::Exclude("empty enum declaration section")
-                    } else {
-                        CoveredChildDisposition::IncludeMany(std::mem::take(&mut enum_members))
-                    }
+                    CoveredChildDisposition::Flatten(child, java_member_child)
                 } else {
                     java_member_child(child)
                 }
@@ -1795,9 +1866,7 @@ mod plain_string_literal_tests {
                 found.push(java_plain_string_literal(node, source).map(str::to_owned));
                 continue;
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child exists"));
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         found
     }
@@ -1896,11 +1965,7 @@ mod result_use_tests {
             if node.kind() == "method_invocation" {
                 calls.push((node.start_position().row, java_call_result_use(node)));
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         assert_eq!(
             calls,
@@ -1934,9 +1999,7 @@ mod result_use_tests {
                     .expect("exact shared Java call site");
                 calls.push(site.default_use());
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child exists"));
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         assert_eq!(calls.len(), 3);
         assert_eq!(calls[0], CallResultUse::Discarded);
@@ -1952,9 +2015,9 @@ mod result_use_tests {
                 if node.kind() == kind {
                     return Some(node);
                 }
-                for index in (0..node.named_child_count()).rev() {
-                    stack.push(node.named_child(index).expect("named child exists"));
-                }
+                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                    node, &mut stack,
+                );
             }
             None
         }
@@ -2000,9 +2063,7 @@ mod result_use_tests {
             if node.kind() == "object_creation_expression" {
                 uses.push(java_call_result_use(node));
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child exists"));
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         assert_eq!(
             uses,
@@ -2063,9 +2124,7 @@ mod result_use_tests {
                     java_call_result_use(node),
                 ));
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child exists"));
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         assert_eq!(
             calls,
@@ -2232,7 +2291,149 @@ impl brokk_bifrost_core::analyzer::statement_facts::producer::StatementFactSynta
 /// comment is a named extra, so `(/* note */ obj.field)` would otherwise
 /// unwrap to the comment.
 fn java_expression_target(node: Node<'_>) -> Node<'_> {
-    brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression_with(node, |node| {
-        named_children_iter(node).find(|child| !child.is_extra())
-    })
+    brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression(node)
+}
+
+#[cfg(test)]
+mod attribute_admission_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::structural::admission::{
+        AdmissionFrame, StructuralAdmission,
+    };
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+
+    struct Budget {
+        live: usize,
+        peak: usize,
+        limit: usize,
+    }
+    impl StructuralAdmission for Budget {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.limit.saturating_sub(self.live) {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.limit,
+                });
+            }
+            self.live += bytes;
+            self.peak = self.peak.max(self.live);
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+
+    #[test]
+    fn attributes_are_admitted_before_modifiers_and_refusal_releases_temporary_word() {
+        let source = "public final class C {}";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_java::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let mut found = None;
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "class_declaration" {
+                    found = Some(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        let node = found.unwrap();
+        let mut budget = Budget {
+            live: 0,
+            peak: 0,
+            limit: brokk_bifrost_core::analyzer::structural::admission::vec_bytes::<u8>(6).unwrap(),
+        };
+        assert!(
+            JAVA_STRUCTURAL_SPEC
+                .declaration_attributes(node, source, Some(&mut budget))
+                .is_err()
+        );
+        assert_eq!(budget.live, 0);
+        budget.limit = usize::MAX;
+        {
+            let mut frame = AdmissionFrame::new(&mut budget);
+            let attributes = JAVA_STRUCTURAL_SPEC
+                .declaration_attributes(node, source, Some(&mut frame))
+                .unwrap()
+                .unwrap();
+            assert!(attributes.modifiers.iter().any(|word| word == "public"));
+            drop(attributes);
+        }
+        assert_eq!(budget.live, 0);
+    }
+
+    #[test]
+    fn java_string_decode_admits_scratch_and_releases_invalid_results() {
+        let source = r#"class C { String s = "a\u0062"; }"#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_java::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let mut literal = None;
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "string_literal" {
+                    literal = Some(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        let literal = literal.unwrap();
+        let mut budget = Budget {
+            live: 0,
+            peak: 0,
+            limit: 0,
+        };
+        assert!(
+            JAVA_STRUCTURAL_SPEC
+                .try_string_literal_value(literal, source, Some(&mut budget))
+                .is_err()
+        );
+        assert_eq!(budget.live, 0);
+        budget.limit = usize::MAX;
+        let value = JAVA_STRUCTURAL_SPEC
+            .try_string_literal_value(literal, source, Some(&mut budget))
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, "ab");
+        let peak = budget.peak;
+        let retained =
+            brokk_bifrost_core::analyzer::structural::admission::vec_bytes::<u8>(value.capacity())
+                .unwrap();
+        assert_eq!(budget.live, retained);
+        drop(value);
+        budget.release(retained);
+        for limit in 0..peak {
+            let mut denied = Budget {
+                live: 0,
+                peak: 0,
+                limit,
+            };
+            assert!(
+                JAVA_STRUCTURAL_SPEC
+                    .try_string_literal_value(literal, source, Some(&mut denied))
+                    .is_err()
+            );
+            assert_eq!(denied.live, 0, "limit {limit}");
+        }
+        assert!(
+            super::super::string_literal::decode_with_admission(r#""\uD800""#, 0, &mut budget)
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(budget.live, 0);
+    }
 }

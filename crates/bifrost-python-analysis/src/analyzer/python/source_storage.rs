@@ -1,6 +1,5 @@
 //! Generation-selected Python source facts.
-pub use brokk_bifrost_analysis::analyzer::store::source_facts::python::*;
-use brokk_bifrost_analysis::analyzer::store::{AnalyzerStore, GenerationId, Result};
+use brokk_bifrost_analysis::analyzer::store::{GenerationId, Result};
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
 use brokk_bifrost_core::analyzer::ProjectFile;
@@ -18,7 +17,7 @@ pub trait PythonSourceStorage {
     ) -> Result<Option<PythonFileSourceFacts>>;
 }
 
-impl PythonSourceStorage for AnalyzerStore {
+impl<T: brokk_bifrost_analysis::analyzer::store::StoreApi + ?Sized> PythonSourceStorage for T {
     fn python_source_facts(
         &self,
         oid: Oid,
@@ -41,50 +40,61 @@ pub(crate) trait CanonicalPythonSourceFacts {
     fn canonical_python_source_facts(
         &self,
         file: &ProjectFile,
-        cache: &moka::sync::Cache<
+        cache: &brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
             (
                 GenerationId,
                 brokk_bifrost_core::gitblob::BlobKey,
                 ProjectFile,
             ),
-            Arc<brokk_bifrost_python::source_facts::PythonFileSourceFacts>,
+            brokk_bifrost_python::source_facts::PythonFileSourceFacts,
         >,
         keep_going: &dyn Fn() -> bool,
-    ) -> Option<Arc<brokk_bifrost_python::source_facts::PythonFileSourceFacts>>;
+    ) -> Option<
+        Arc<
+            brokk_bifrost_core::retention_budget::Accounted<
+                brokk_bifrost_python::source_facts::PythonFileSourceFacts,
+            >,
+        >,
+    >;
 }
 
 impl<A: LanguageAdapter> CanonicalPythonSourceFacts for TreeSitterAnalyzer<A> {
     fn canonical_python_source_facts(
         &self,
         file: &ProjectFile,
-        cache: &moka::sync::Cache<
+        cache: &brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
             (
                 GenerationId,
                 brokk_bifrost_core::gitblob::BlobKey,
                 ProjectFile,
             ),
-            Arc<brokk_bifrost_python::source_facts::PythonFileSourceFacts>,
+            brokk_bifrost_python::source_facts::PythonFileSourceFacts,
         >,
         keep_going: &dyn Fn() -> bool,
-    ) -> Option<Arc<brokk_bifrost_python::source_facts::PythonFileSourceFacts>> {
+    ) -> Option<
+        Arc<
+            brokk_bifrost_core::retention_budget::Accounted<
+                brokk_bifrost_python::source_facts::PythonFileSourceFacts,
+            >,
+        >,
+    > {
         if !keep_going() {
             return None;
         }
-        let generation = self.language_generation("python")?;
-        let oid = self.resolve_live_oid_for_file(file)?;
+        let reader = self.canonical_source_read(file, "python")?;
+        let (generation, oid, cache_file) = reader.cache_key();
         let keys = self.file_read_key(file, oid, brokk_bifrost_core::gitblob::ParseVariant::Empty);
         debug_assert!(matches!(
             keys,
             brokk_bifrost_analysis::analyzer::read_ledger::ReadKey::File { .. }
         ));
-        self.record_read_key(keys);
-        let key = Self::transient_cache_key(oid, file);
+        reader.record_read_key();
         let cache_key = (
             generation,
             brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
-            file.clone(),
+            cache_file,
         );
-        if let Some(state) = self.retained_file_state(file, &key)
+        if let Some(state) = reader.retained_primary()
             && let Some(source) = state.source_facts.as_ref()
         {
             if !keep_going() {
@@ -97,15 +107,14 @@ impl<A: LanguageAdapter> CanonicalPythonSourceFacts for TreeSitterAnalyzer<A> {
             if let Some(facts) = cache.get(&cache_key) {
                 return keep_going().then_some(facts);
             }
-            let mounted = Arc::new(brokk_bifrost_python::source_facts::PythonFileSourceFacts {
+            let mounted = brokk_bifrost_python::source_facts::PythonFileSourceFacts {
                 occurrences: source.occurrences.clone(),
                 facts: facts.clone(),
-            });
+            };
             if !keep_going() {
                 return None;
             }
-            cache.insert(cache_key, Arc::clone(&mounted));
-            return Some(mounted);
+            return Some(cache.insert(cache_key, mounted));
         }
         if !keep_going() {
             return None;
@@ -116,27 +125,22 @@ impl<A: LanguageAdapter> CanonicalPythonSourceFacts for TreeSitterAnalyzer<A> {
             }
             return Some(facts);
         }
-        let facts = self.store_query_or_record(
-            |sink| {
-                sink.push(self.file_read_key(
-                    file,
-                    oid,
-                    brokk_bifrost_core::gitblob::ParseVariant::Empty,
-                ))
+        let facts = reader.read(
+            "reading canonical Python declaration facts",
+            |store, oid, generation, _adapter| {
+                PythonSourceStorage::python_source_facts(store, oid, generation, file, keep_going)
             },
-            self.store_context
-                .store
-                .python_source_facts(oid, generation, file, keep_going),
-            format!("reading canonical Python declaration facts for {file:?} ({oid})"),
         )??;
         if !keep_going() {
             return None;
         }
-        let facts = Arc::new(facts);
-        cache.insert(cache_key, Arc::clone(&facts));
+        let facts = cache.insert(cache_key, facts);
         if !keep_going() {
             return None;
         }
         Some(facts)
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub use brokk_bifrost_analysis::analyzer::store::source_facts::python::PYTHON_SOURCE_HEADER_SQL;

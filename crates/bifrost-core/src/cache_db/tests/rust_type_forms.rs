@@ -63,10 +63,10 @@ fn seed_compound_blob_building(conn: &mut Connection, seed: &str) -> i64 {
     .unwrap();
 
     conn.execute(
-        "INSERT INTO source_rust_module_manifests(
-               blob_id, facts_version, root_occurrence_id,
-               root_start_byte, root_end_byte, root_provenance)
-             SELECT ?1, 1, 0, json_extract(arena.spans, '$[0][0]'), json_extract(arena.spans, '$[0][1]'), json_extract(arena.spans, '$[0][4]')
+        "INSERT INTO source_rust_manifests(
+               blob_id, module_facts_version, root_occurrence_id,
+               root_start_byte, root_end_byte, root_provenance, item_facts_version, logical_rows, payload_bytes, macro_facts_version, type_forms_version, macro_contexts_version, census_version, impl_count, boundary_count, arguments_version)
+             SELECT ?1, 1, 0, json_extract(arena.spans, '$[0][0]'), json_extract(arena.spans, '$[0][1]'), json_extract(arena.spans, '$[0][4]'), 2, 7, 5, 1, 1, 1, 1, 0, 0, 1
              FROM source_occurrence_arenas AS arena WHERE arena.blob_id = ?1",
         [blob_id],
     )
@@ -87,14 +87,6 @@ fn seed_compound_blob_building(conn: &mut Connection, seed: &str) -> i64 {
     )
     .unwrap();
 
-    conn.execute(
-        "INSERT INTO source_rust_item_manifests(
-           blob_id, facts_version, logical_rows, payload_bytes,
-           macro_facts_version, type_forms_version)
-         VALUES(?1, 1, 7, 5, 1, 1)",
-        [blob_id],
-    )
-    .unwrap();
     conn.execute(
         "INSERT INTO source_rust_item_syntax(blob_id, occurrence_id, has_error)
          VALUES(?1, 0, 0)",
@@ -134,7 +126,10 @@ fn seed_compound_blob_building(conn: &mut Connection, seed: &str) -> i64 {
     blob_id
 }
 
-fn seal_building_blob(conn: &Connection, blob_id: i64) -> rusqlite::Result<()> {
+fn seal_building_blob(
+    conn: &Connection,
+    blob_id: i64,
+) -> std::result::Result<(), crate::analyzer::store_error::StoreError> {
     seal_rust_source_manifest(conn, blob_id)?;
     Ok(())
 }
@@ -211,7 +206,7 @@ fn compound_type_rejects_wrong_cardinality_and_sparse_ordinals() {
     )
     .unwrap();
     conn.execute(
-        "UPDATE source_rust_item_manifests SET logical_rows = 6 WHERE blob_id = ?1",
+        "UPDATE source_rust_manifests SET logical_rows = 6 WHERE blob_id = ?1",
         [blob_id],
     )
     .unwrap();
@@ -335,42 +330,9 @@ fn compound_type_rejects_equal_span_and_non_hrtb_parameters() {
 }
 
 #[test]
-fn compound_type_rows_are_immutable_after_seal_and_cascade_with_blob() {
+fn compound_type_rows_cascade_with_blob() {
     let mut conn = current_rust_connection();
     let blob_id = seed_compound_blob(&mut conn, "schema59-compound-immutable");
-
-    assert!(
-        conn.execute(
-            "UPDATE source_rust_types SET path_kind = 3
-              WHERE blob_id = ?1 AND occurrence_id = 1",
-            [blob_id],
-        )
-        .is_err()
-    );
-    assert!(
-        conn.execute(
-            "UPDATE source_rust_type_children SET ordinal = 1
-              WHERE blob_id = ?1 AND type_occurrence_id = 1",
-            [blob_id],
-        )
-        .is_err()
-    );
-    assert!(
-        conn.execute(
-            "DELETE FROM source_rust_type_children WHERE blob_id = ?1",
-            [blob_id],
-        )
-        .is_err()
-    );
-    assert!(
-        conn.execute(
-            "INSERT INTO source_rust_type_children(
-               blob_id, type_occurrence_id, ordinal, occurrence_id)
-             VALUES(?1, 1, 1, 2)",
-            [blob_id],
-        )
-        .is_err()
-    );
 
     conn.execute("DELETE FROM blobs WHERE id = ?1", [blob_id])
         .unwrap();

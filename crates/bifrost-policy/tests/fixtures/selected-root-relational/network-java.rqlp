@@ -1,0 +1,28 @@
+(policy
+  :schema-version 1
+  :id "bifrost.effects.java.selected-boundary-no-network-io"
+  :name "Selected Java boundary reaches no network effect"
+  :message "the selected Java boundary reaches the declared network effect"
+  :severity error
+  :analysis
+    (analysis
+      :type assertion
+      (bind :name selected
+        :query (rql :schema-version 1
+          (language java
+            (except
+              (enclosing-decl (method))
+              (enclosing-decl (method))))))
+      (bind :name effect
+        :query (rql :schema-version 1
+          (language java
+            (procedure-effects
+              (except
+                (enclosing-decl (method))
+                (enclosing-decl (method)))))))
+      (join :left selected :right effect :on ((id procedure_id)))
+      (group :name selected-boundary :by (selected.id)
+        (aggregate :name network-effects :op count
+          :where ((effect.effect_id eq "bifrost.network_io")
+                  (effect.derivation eq declared))))
+      (assert :group selected-boundary :value network-effects :cardinality (exactly 0))))

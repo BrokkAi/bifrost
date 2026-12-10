@@ -1,0 +1,105 @@
+{
+  "schema_version": 22,
+  "pack_id": "test.rust-std-sync-locks",
+  "version": "0.1.0",
+  "producer": {
+    "name": "bifrost-test-fixture",
+    "version": "1.0.0"
+  },
+  "language": "rust",
+  "ecosystem": "cargo",
+  "compatibility": {
+    "toolchains": []
+  },
+  "provenance": {
+    "source": "Test-only summary-only reduction of #14055 rust-std-sync-locks.json: three std Mutex/RwLock acquisition models originally derived from BrokkAi/bifrost-packs rust-std-sync (#13611).",
+    "revision": "13611-engine-1"
+  },
+  "license": "Apache-2.0",
+  "completeness": "complete",
+  "safety": {
+    "generated_code_only": false,
+    "review_required": false
+  },
+  "shards": [
+    {
+      "id": "summaries.rust-sync.std",
+      "activation": [
+        {
+          "targets": [],
+          "configurations": [
+            "test.rust-std-sync-locks"
+          ]
+        }
+      ],
+      "payload": {
+        "kind": "procedure_summaries",
+        "summaries": [
+          {
+            "id": "std-sync.mutex.lock",
+            "target": {
+              "path": "library/std/src/sync/mutex.rs",
+              "symbol": "std.sync.Mutex.lock",
+              "has_receiver": true,
+              "parameter_count": 0
+            },
+            "completeness": "complete",
+            "ordinary_heap_unchanged": true,
+            "transfers": [],
+            "concurrency_effects": [
+              {
+                "kind": "lock_acquire",
+                "lock": {
+                  "kind": "receiver"
+                },
+                "mode": "exclusive"
+              }
+            ]
+          },
+          {
+            "id": "std-sync.rwlock.read",
+            "target": {
+              "path": "library/std/src/sync/rwlock.rs",
+              "symbol": "std.sync.RwLock.read",
+              "has_receiver": true,
+              "parameter_count": 0
+            },
+            "completeness": "complete",
+            "ordinary_heap_unchanged": true,
+            "transfers": [],
+            "concurrency_effects": [
+              {
+                "kind": "lock_acquire",
+                "lock": {
+                  "kind": "receiver"
+                },
+                "mode": "shared"
+              }
+            ]
+          },
+          {
+            "id": "std-sync.rwlock.write",
+            "target": {
+              "path": "library/std/src/sync/rwlock.rs",
+              "symbol": "std.sync.RwLock.write",
+              "has_receiver": true,
+              "parameter_count": 0
+            },
+            "completeness": "complete",
+            "ordinary_heap_unchanged": true,
+            "transfers": [],
+            "concurrency_effects": [
+              {
+                "kind": "lock_acquire",
+                "lock": {
+                  "kind": "receiver"
+                },
+                "mode": "exclusive"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

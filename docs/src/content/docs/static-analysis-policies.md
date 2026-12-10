@@ -1151,9 +1151,7 @@ bifrost --root . \
 ```
 
 MCP `run_policy` accepts the same policy file in `policy_files` and resolves
-the imported path relative to the workspace root. Editors run policies through
-the separate `bifrost-lsp` program, which sends a `bifrost/runPolicy` request;
-see [LSP Server](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md). A second policy can import the same document;
+the imported path relative to the workspace root. A second policy can import the same document;
 each policy retains its own finding identity while the report records the
 shared document's source, entry identities, and semantic hash; the resolved
 entries retain their analysis projection hashes and endpoint-set provenance.
@@ -1183,6 +1181,14 @@ record and field of each analysis type, with its signature, whether it is
 required, and its legal values.
 
 ### Taint: broad libraries, specific findings
+
+Policy schema version 4 adds field sink operands. A taint sink may select one named field from an argument with
+`:dangerous-operand (field :name "file" :of (argument :index 0))`. The
+binding uses the unique initializer value only when the object allocation is
+used solely for its initializer stores and that call argument. An unsupported
+operand or a missing field leaves the run inconclusive; it does not prove that
+the field is absent. A field value that is itself an object follows the same
+value-flow rules as an ordinary object-valued argument.
 
 The taint policy below selects every compatible user-controlled source and
 sensitive-data sink from one explicit directory. The generated fallback uses
@@ -1468,10 +1474,39 @@ handler the policy does not select stays un-rooted and reports no flow. The
 `:parameter` port is an argument record only — `(argument :index N)` or
 `(argument :name "name")` — naming the formal of the selected declaration; a
 declared parameter the procedure does not have fails the run instead of
-reporting a vacuous clean. An entry point behaves as a source-role endpoint
+reporting a vacuous clean. A parameter entry point behaves as a source-role endpoint
 in reports and finding origins; under `(call-modeling :unmodeled
 require-model)` the declaration is load-bearing: removing it returns the
 handler to the honest un-rooted outcome.
+
+Omit both `:parameter` and `:labels` to declare body execution without
+tainting a formal. This supports zero-parameter handlers whose input comes
+from sources selected inside the body:
+
+```lisp
+:entry-points
+  (endpoint-set :entries [
+    (entry-point :id handler-body
+      :selector (rql :schema-version 1
+        (language python (function :name "handle_request"))))])
+```
+
+This form supplies an execution root, not a taint source. Ordinary `:sources`
+still identify the input values, and a policy needs a meaningful source
+declaration. Supply `:parameter` and non-empty `:labels` together, or omit
+both; supplying only one is invalid.
+
+An execution-only selector must return an exact callable declaration. A call
+or expression inside a handler does not select that handler's declaration.
+The independently entered body remains an analysis root even when a workspace
+caller also invokes it with particular arguments.
+
+An entry declaration is the policy's assertion that the selected body may
+execute independently. It does not prove that framework registration
+occurred, that a decorator preserves the callable, or that captured values
+have been initialized. A decorator's name alone does not establish framework
+identity. Nested and sibling bodies that the policy does not select still
+need their own execution evidence, and other semantic gaps remain visible.
 
 ### Persistence stores: link a write to a read across opaque code
 
@@ -3706,7 +3741,14 @@ numbers or absolute native paths—so unrelated preceding-line changes do not
 churn them unless they introduce an equal earlier anchor and therefore change
 the ordinal. A strong ID also does not depend on the engine's internal
 semantic identifiers, so upgrading Bifrost does not change it when the
-analyzed code and the policy are unchanged. A weak ID is labeled inconclusive
+analyzed code and the policy are unchanged. For a statement-reachability
+finding, such as an unreachable statement, the ID also names how many
+byte-identical statements precede it in the same file, whether or not they are
+findings, so a sibling that is reachable, or that sits in a procedure the
+analysis could not complete, does not move the ID. A finding with an earlier
+identical statement has an ID that no earlier Bifrost release produced for any
+statement, so an old suppression is reported as orphaned and never applied to
+another statement. A weak ID is labeled inconclusive
 and is deliberately omitted from SARIF `partialFingerprints`; it is not
 promoted into a fake stable fingerprint.
 
@@ -3986,8 +4028,9 @@ dead. Concise human output hides scoped findings from the active list while
 counting them in the summary.
 
 Explicit root exclusion supports Match and Assertion policies whose file-backed
-seed sources honor scope. Taint, flow, and typestate policies, and
-configuration-fact seed sources, fail explicitly rather than silently
+seed sources honor scope. Typestate policies also honor exclusion when every
+subject selector has a scope-aware source and its rows stay in their seed file. Taint, flow, and configuration-fact seed
+sources fail explicitly rather than silently
 discarding roots; the run remains unreliable and no unscoped fallback is
 presented as applied. Scoped executions bypass unit and subject-query caches
 because those cache whole-workspace identities; whole-base identities that are
@@ -4036,6 +4079,13 @@ handle, so the same finding in unchanged content produces the same identity
 at both revisions. The base revision is exported into a private temporary
 directory and analyzed there; the checkout is never touched.
 
+When `--sources` selects files, the base evaluates the same admitted paths
+that exist in that revision. Explicit selection overrides `.bifrostignore` on
+both sides. Findings outside the selected paths do not appear as fixed. A
+selected file that exists in the base but cannot be admitted there leaves the
+comparison unqualified and uses full gating. Scoped diff runs evaluate the
+base on every request; they can still reuse cached parsed source facts.
+
 Each retained finding gains a `diff` decision (`new` or `persisting`, plus a
 `weak_identity` marker), and the report gains one top-level `diff` review
 with the requested revision, the resolved commit, the three counts, and the
@@ -4061,7 +4111,9 @@ exits 2 even though it still reports every head finding.
 
 Two identity limitations are accepted rather than solved. A pure file rename
 re-keys every finding in the file (the path is part of the identity), so a
-rename reports one `fixed` plus one `new` pair. Identical source slices under
+rename reports one `fixed` plus one `new` pair in a whole-workspace run. A
+scoped run selects the head path and does not map it to the old path, so the
+old path is outside the scoped comparison. Identical source slices under
 one owner are distinguished by an ordinal, so inserting an exact duplicate
 above an existing one can shift the ordinals and misclassify one pair.
 
@@ -4321,7 +4373,10 @@ work metrics as `evaluation.elapsed_ms`. A policy that ran unit by unit also
 gets four disjoint parts of that time: `units.prefetch_ms` (loading stored
 units), `units.verify_ms` (checking their reads, without lookup replay),
 `units.lookup_replay_ms` (asking lookups again), and `units.recompute_ms`
-(evaluating units that could not be reused). `bifrost scan [PATH]` runs the selected external catalog's default
+(evaluating units that could not be reused). It also publishes stderr progress
+that names the analyzer build phase and each policy as it starts and finishes,
+so a scan that a host stops mid-run reports the work it was doing.
+`bifrost scan [PATH]` runs the selected external catalog's default
 policies and prints the activated pack versions and catalog hash on
 stderr before the report. [Scan a Codebase](/scan-a-codebase/) walks through a
 first scan and explains why it can exit 2.
@@ -4366,18 +4421,3 @@ See the [policy reference](/reference/policies/) for the exact exit-status
 rules, the [CLI reference](/reference/cli/) for option syntax and
 interactions, and [Reproduce an Analysis](/reproduce-analysis/) for the
 artifacts to preserve.
-
-## Author In VS Code
-
-The Bifrost VS Code extension associates `.rqlp` files with the **Bifrost RQL
-Policy** language. Diagnostics, hover, and the **Run RQL Policy** action need a
-running language server. The language server is the separate `bifrost-lsp`
-program, not the `bifrost` binary. See [LSP Server](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md) for the versions
-that serve it.
-
-**Run RQL Policy** sends the current text, including unsaved edits, and
-today's UTC date as the evaluation date. It does not name a suppression file.
-Active findings appear under **Bifrost Policy Results**. Suppressed findings
-move to its suppression audit. Policy findings never appear in **Bifrost Query
-Results**. When the date or the suppression file must be fixed, run the policy
-from the CLI. See [RQL in VS Code](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/rql-vscode.md).

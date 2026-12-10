@@ -13,6 +13,7 @@ pub(in crate::analyzer::kotlin::semantic) fn lower_procedure<'tree, 'targets>(
     procedure_targets: &'targets HashMap<usize, NestedProcedureTarget>,
     constructible_types: &'targets HashSet<Box<str>>,
     value_classes: &'targets KotlinValueClassIndex<'tree>,
+    properties: &'targets properties::PropertyIndex<'tree>,
     capture_binding_expected: bool,
     budget: &SemanticBudget,
     cancellation: &'targets CancellationToken,
@@ -23,6 +24,7 @@ pub(in crate::analyzer::kotlin::semantic) fn lower_procedure<'tree, 'targets>(
         spec.kind,
         SourceMappingId::new(0),
         EvidenceId::new(0),
+        spec.properties,
     );
     parts.lexical_parent = spec.lexical_parent;
     parts.properties = spec.properties;
@@ -44,9 +46,11 @@ pub(in crate::analyzer::kotlin::semantic) fn lower_procedure<'tree, 'targets>(
     )?;
     let mut context = LoweringContext {
         prepared,
+        properties,
         session,
         expression_values: HashMap::default(),
         parameters: HashMap::default(),
+        formal_values: HashMap::default(),
         locals: HashMap::default(),
         scalar_types: HashMap::default(),
         mutable_locals: HashSet::default(),
@@ -61,6 +65,7 @@ pub(in crate::analyzer::kotlin::semantic) fn lower_procedure<'tree, 'targets>(
             .then(|| kotlin_declared_return_type_node(spec.callable))
             .flatten(),
         receiver: None,
+        has_dispatch_receiver: false,
         captured_receiver: None,
         captured_bindings: HashMap::default(),
         boundary_label: lambda_boundary_label(prepared.source(), spec.callable),
@@ -79,14 +84,32 @@ pub(in crate::analyzer::kotlin::semantic) fn lower_procedure<'tree, 'targets>(
     context.emit_capture_inputs(&mut builder, entry, spec, capture_binding_expected)?;
     context.emit_local_bindings(&mut builder, spec.body.scan_root())?;
     context.emit_shared_binding_cells(&mut builder, entry, spec)?;
-    if spec.ancestor_capture_gap {
+    if !spec.ancestor_capture_gaps.is_empty() {
+        let detail = spec
+            .ancestor_capture_gaps
+            .iter()
+            .map(|reason| reason.detail())
+            .collect::<Vec<_>>()
+            .join("; ");
         context.add_gap(
             &mut builder,
             entry,
             SemanticGapSubject::Point,
             SemanticCapability::Captures,
             SemanticGapKind::Unsupported,
-            "a nested Kotlin closure reads a local outside its direct lexical parent",
+            &detail,
+        )?;
+    }
+    // The IR keeps one Captures gap at the entry; the ancestor gap above
+    // already leaves the procedure's captures open.
+    if spec.capture_scope_gap && spec.ancestor_capture_gaps.is_empty() {
+        context.add_gap(
+            &mut builder,
+            entry,
+            SemanticGapSubject::Point,
+            SemanticCapability::Captures,
+            SemanticGapKind::Unknown,
+            "a Kotlin closure reads a name whose binding scope is undecided, so whether it is a capture is unknown",
         )?;
     }
 
@@ -658,7 +681,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     break_target: next.point,
                     break_edge_kind: next.kind,
                 },
-            )
+            )?
         } else {
             scope
         };
@@ -709,7 +732,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), KotlinLoweringError> {
         let result = self.expression_value(builder, node, expression_value_kind(node))?;
-        if matches!(node.kind(), "simple_identifier" | "this_expression") {
+        if matches!(
+            node.kind(),
+            "simple_identifier" | "this_expression" | "super_expression"
+        ) {
             self.emit_lexical_input_flow(builder, node, entry, result)?;
         }
         match node.kind() {
@@ -764,25 +790,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 });
                 let (when_true, when_false) = if node.kind() == "conjunction_expression" {
                     (
-                        EdgeTarget {
-                            point: right_entry,
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
-                        EdgeTarget {
-                            point: next.point,
-                            kind: ControlEdgeKind::ConditionalFalse,
-                        },
+                        EdgeTarget::conditional_true(right_entry),
+                        EdgeTarget::conditional_false(next.point),
                     )
                 } else {
                     (
-                        EdgeTarget {
-                            point: next.point,
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
-                        EdgeTarget {
-                            point: right_entry,
-                            kind: ControlEdgeKind::ConditionalFalse,
-                        },
+                        EdgeTarget::conditional_true(next.point),
+                        EdgeTarget::conditional_false(right_entry),
                     )
                 };
                 stack.push(Work::Condition {
@@ -1118,16 +1132,20 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         base: ValueId,
         member: Node<'tree>,
         value: ValueId,
+        declaration: Option<SourceAnchor>,
     ) -> Result<(), KotlinLoweringError> {
+        let (locator, resolved) = self.memory_member_locator(member, declaration)?;
         let location = self.session.add_memory_location(
             builder,
             terminal,
             MemoryLocationKind::Field {
                 base,
-                member: self.memory_member_locator(member)?,
+                member: locator,
             },
         )?;
-        self.add_field_identity_gap(builder, terminal, location)?;
+        if !resolved {
+            self.add_field_identity_gap(builder, terminal, location)?;
+        }
         self.append_effect(
             builder,
             terminal,
@@ -1157,6 +1175,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             SemanticGapKind::Unsupported,
             detail,
         )?;
+        self.store_fault_entry(builder, node, terminal, scope, stack)
+    }
+
+    /// The store's own fault exit. A proven default setter is a known callee,
+    /// so it needs no Calls gap, but the JVM store it compiles to can still
+    /// throw (a null receiver or the setter's parameter null check), so the
+    /// exit stays.
+    fn store_fault_entry(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        terminal: ProgramPointId,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<ProgramPointId, KotlinLoweringError> {
         let entry = self.point(builder, node, Vec::new())?;
         self.implicit_abort_edge(builder, node, entry, scope, stack)?;
         self.edge(builder, entry, EdgeTarget::normal(terminal))?;
@@ -1225,7 +1258,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             if !matches!(
                 assignment_target(target_node),
-                AssignmentTarget::Field { .. }
+                AssignmentTarget::Field { .. } | AssignmentTarget::Chained(_)
             ) {
                 evaluations.push(read);
             }
@@ -1268,11 +1301,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             builder, terminal, target, value, &outcome, kind,
                         )?;
                     } else {
-                        let direct = direct_backing_field_write(self.prepared.source(), name);
+                        let default_setter = text != "field"
+                            && properties::implicit_receiver_class(name)
+                                .and_then(|owner| self.properties.get(owner, text))
+                                .is_some_and(|fact| fact.default_setter_eligible(node));
+                        let direct = direct_backing_field_write(self.prepared.source(), name)
+                            && (text == "field" || default_setter);
                         if (direct || enclosing_property(self.prepared.source(), name).is_some())
                             && let Some(base) = self.captured_receiver.or(self.receiver)
                         {
-                            if !direct {
+                            if !direct && default_setter {
+                                access_entry =
+                                    self.store_fault_entry(builder, node, terminal, scope, stack)?;
+                            } else if !direct {
                                 access_entry = self.setter_entry(
                                     builder,
                                     node,
@@ -1286,7 +1327,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             let outcome =
                                 self.receiver_member_adaptation(Some(base), name, value_node);
                             let stored = self.adapted_value(builder, terminal, value, &outcome)?;
-                            self.store_property_value(builder, terminal, base, name, stored)?;
+                            // Implicit-receiver accesses keep the occurrence
+                            // identity and its gap: the implicit receiver is not
+                            // yet the same base value as an explicit `this`.
+                            self.store_property_value(builder, terminal, base, name, stored, None)?;
                         } else {
                             self.add_gap(
                                 builder,
@@ -1311,13 +1355,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 }
             }
             AssignmentTarget::Field { base, member } => {
+                let property = self.property_for(base, member).map(|(fact, _)| *fact);
+                let default_setter =
+                    property.is_some_and(|fact| fact.default_setter_eligible(node));
                 let direct = base.kind() == "this_expression"
                     && !has_token(base, "@")
                     && direct_backing_field_write(self.prepared.source(), member);
-                if !direct {
+                if !direct && !default_setter {
                     access_entry =
                         self.setter_entry(builder, node, terminal, scope, stack, setter_detail)?;
-                } else if compound_gap {
+                } else if !direct {
+                    access_entry = self.store_fault_entry(builder, node, terminal, scope, stack)?;
+                }
+                if (direct || default_setter) && compound_gap {
                     self.add_gap(
                         builder, terminal, SemanticGapSubject::Point,
                         SemanticCapability::Calls, SemanticGapKind::Unsupported,
@@ -1328,7 +1378,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     self.expression_value(builder, base, expression_value_kind(base))?;
                 let outcome = self.member_adaptation(base, member, value_node);
                 let stored = self.adapted_value(builder, terminal, value, &outcome)?;
-                self.store_property_value(builder, terminal, base_value, member, stored)?;
+                self.store_property_value(
+                    builder,
+                    terminal,
+                    base_value,
+                    member,
+                    stored,
+                    // A custom or unproven setter need not store its argument,
+                    // so only a default setter's store is the property's own.
+                    property.filter(|_| default_setter).map(|fact| fact.anchor),
+                )?;
                 evaluations.push(base);
             }
             AssignmentTarget::Index { base, index } => {
@@ -1373,6 +1432,37 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 )?;
                 evaluations.push(base);
                 evaluations.extend(index);
+            }
+            AssignmentTarget::Chained(target) => {
+                // The intermediate getters, index operators and the final
+                // setter are unmodeled calls that can also throw.
+                self.add_gap(
+                    builder,
+                    terminal,
+                    SemanticGapSubject::Point,
+                    SemanticCapability::Calls,
+                    SemanticGapKind::Unsupported,
+                    "chained assignment target accessors are not yet call sites",
+                )?;
+                access_entry = self.store_fault_entry(builder, node, terminal, scope, stack)?;
+                self.session.add_gap_with_impacts(
+                    builder,
+                    terminal,
+                    SemanticGapSubject::Point,
+                    SemanticCapability::Assignments,
+                    SemanticGapImpacts::single(SemanticGapImpact::HeapWrite)
+                        .with(SemanticGapImpact::Aliasing),
+                    SemanticGapKind::Unknown,
+                    "chained assignment target is not resolved",
+                )?;
+                if compound_gap {
+                    self.add_gap(
+                        builder, terminal, SemanticGapSubject::Point,
+                        SemanticCapability::Calls, SemanticGapKind::Unsupported,
+                        "compound assignment resolves through an operator convention (op or opAssign), which is not yet a call site",
+                    )?;
+                }
+                evaluations.push(target);
             }
             AssignmentTarget::Opaque(target) => {
                 if compound_gap {
@@ -1485,8 +1575,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let consequence = node.child_by_field_name("consequence");
         let alternative = node.child_by_field_name("alternative");
         let joins_value = value_is_used(node) && consequence.is_some() && alternative.is_some();
-        let arm_next = if joins_value {
+        let arm_next = if joins_value || (value_is_used(node) && alternative.is_none()) {
             let merge = self.point(builder, node, Vec::new())?;
+            if !joins_value {
+                self.define_unit(builder, node, merge)?;
+            }
             self.edge(builder, merge, next)?;
             EdgeTarget::normal(merge)
         } else {
@@ -1496,46 +1589,44 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let when_true = match consequence {
             Some(consequence) => {
                 let consequence_entry = self.point(builder, consequence, Vec::new())?;
-                if joins_value {
-                    self.join_arm_value(builder, node, consequence, arm_next.point)?;
-                }
+                let exit = if joins_value {
+                    let exit = self.point(builder, consequence, Vec::new())?;
+                    self.join_arm_value(builder, node, consequence, exit)?;
+                    self.edge(builder, exit, arm_next)?;
+                    EdgeTarget::normal(exit)
+                } else {
+                    arm_next
+                };
                 stack.push(Work::Statement {
                     node: consequence,
                     entry: consequence_entry,
-                    next: arm_next,
+                    next: exit,
                     scope,
                 });
-                EdgeTarget {
-                    point: consequence_entry,
-                    kind: ControlEdgeKind::ConditionalTrue,
-                }
+                EdgeTarget::conditional_true(consequence_entry)
             }
-            None => EdgeTarget {
-                point: arm_next.point,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
+            None => EdgeTarget::conditional_true(arm_next.point),
         };
         let when_false = match alternative {
             Some(alternative) => {
                 let alternative_entry = self.point(builder, alternative, Vec::new())?;
-                if joins_value {
-                    self.join_arm_value(builder, node, alternative, arm_next.point)?;
-                }
+                let exit = if joins_value {
+                    let exit = self.point(builder, alternative, Vec::new())?;
+                    self.join_arm_value(builder, node, alternative, exit)?;
+                    self.edge(builder, exit, arm_next)?;
+                    EdgeTarget::normal(exit)
+                } else {
+                    arm_next
+                };
                 stack.push(Work::Statement {
                     node: alternative,
                     entry: alternative_entry,
-                    next: arm_next,
+                    next: exit,
                     scope,
                 });
-                EdgeTarget {
-                    point: alternative_entry,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                }
+                EdgeTarget::conditional_false(alternative_entry)
             }
-            None => EdgeTarget {
-                point: arm_next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            None => EdgeTarget::conditional_false(arm_next.point),
         };
         stack.push(Work::Condition {
             node: condition,
@@ -1545,6 +1636,29 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             scope,
         });
         Ok(())
+    }
+
+    fn define_unit(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        point: ProgramPointId,
+    ) -> Result<(), KotlinLoweringError> {
+        let source = self.value(
+            builder,
+            point,
+            SemanticValueKind::LanguageDefined("kotlin.unit".into()),
+        )?;
+        let target = self.expression_value(builder, node, expression_value_kind(node))?;
+        self.append_effect(
+            builder,
+            point,
+            SemanticEffect::ValueFlow {
+                kind: ValueFlowKind::LanguageDefined,
+                source,
+                target,
+            },
+        )
     }
 
     /// Flow the value one arm of a value-producing `if`/`when`/`try` produces
@@ -1605,17 +1719,31 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         for (index, arm) in entries.iter().enumerate().rev() {
             match when_entry_body(*arm) {
                 Some(body) => {
-                    if joins_value {
-                        self.join_arm_value(builder, node, body, merge)?;
-                    }
+                    let exit = if joins_value {
+                        let exit = self.point(builder, body, Vec::new())?;
+                        if result_expression(body).is_some() {
+                            self.join_arm_value(builder, node, body, exit)?;
+                        } else {
+                            self.define_unit(builder, node, exit)?;
+                        }
+                        self.edge(builder, exit, arm_next)?;
+                        EdgeTarget::normal(exit)
+                    } else {
+                        arm_next
+                    };
                     stack.push(Work::Statement {
                         node: body,
                         entry: arm_entries[index],
-                        next: arm_next,
+                        next: exit,
                         scope,
                     });
                 }
-                None => self.edge(builder, arm_entries[index], arm_next)?,
+                None => {
+                    if joins_value {
+                        self.define_unit(builder, node, arm_entries[index])?;
+                    }
+                    self.edge(builder, arm_entries[index], arm_next)?;
+                }
             }
         }
 
@@ -1626,6 +1754,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             Some(index) => EdgeTarget::normal(arm_entries[index]),
             None => {
                 let unmatched = self.point(builder, node, Vec::new())?;
+                if joins_value && entries.is_empty() {
+                    self.define_unit(builder, node, unmatched)?;
+                }
                 if joins_value {
                     self.add_gap(
                         builder,
@@ -1652,14 +1783,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     stack.push(Work::Condition {
                         node: guard,
                         entry: guard_entry,
-                        when_true: EdgeTarget {
-                            point: arm_entries[index],
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
-                        when_false: EdgeTarget {
-                            point: no_match.point,
-                            kind: ControlEdgeKind::ConditionalFalse,
-                        },
+                        when_true: EdgeTarget::conditional_true(arm_entries[index]),
+                        when_false: EdgeTarget::conditional_false(no_match.point),
                         scope,
                     });
                     EdgeTarget {
@@ -1681,10 +1806,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.edge(
                     builder,
                     decision,
-                    EdgeTarget {
-                        point: no_match.point,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    EdgeTarget::conditional_false(no_match.point),
                 )?;
                 match when_condition_operand(*condition) {
                     Some(operand) => stack.push(Work::Expression {
@@ -1722,6 +1844,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         label: Option<&'tree str>,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), KotlinLoweringError> {
+        let next = if value_is_used(node) {
+            let exit = self.point(builder, node, Vec::new())?;
+            self.define_unit(builder, node, exit)?;
+            self.edge(builder, exit, next)?;
+            EdgeTarget::normal(exit)
+        } else {
+            next
+        };
         let (condition, body) =
             while_statement_parts(node).ok_or_else(|| missing_slot(node, "loop condition"))?;
         let body_entry = self.point(builder, body.unwrap_or(node), Vec::new())?;
@@ -1736,11 +1866,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target: entry,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
-        let loop_back = EdgeTarget {
-            point: entry,
-            kind: ControlEdgeKind::LoopBack,
-        };
+        )?;
+        let loop_back = EdgeTarget::loop_back(entry);
         match body {
             Some(body) => stack.push(Work::Statement {
                 node: body,
@@ -1777,6 +1904,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         label: Option<&'tree str>,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), KotlinLoweringError> {
+        let next = if value_is_used(node) {
+            let exit = self.point(builder, node, Vec::new())?;
+            self.define_unit(builder, node, exit)?;
+            self.edge(builder, exit, next)?;
+            EdgeTarget::normal(exit)
+        } else {
+            next
+        };
         let (body, condition) =
             do_while_statement_parts(node).ok_or_else(|| missing_slot(node, "loop condition"))?;
         let condition_entry = self.point(builder, condition, Vec::new())?;
@@ -1791,18 +1926,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target: condition_entry,
                 continue_edge_kind: ControlEdgeKind::Normal,
             },
-        );
+        )?;
         stack.push(Work::Condition {
             node: condition,
             entry: condition_entry,
-            when_true: EdgeTarget {
-                point: entry,
-                kind: ControlEdgeKind::LoopBack,
-            },
-            when_false: EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            when_true: EdgeTarget::loop_back(entry),
+            when_false: EdgeTarget::conditional_false(next.point),
             scope: loop_scope,
         });
         match body {
@@ -1828,6 +1957,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         label: Option<&'tree str>,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), KotlinLoweringError> {
+        let next = if value_is_used(node) {
+            let exit = self.point(builder, node, Vec::new())?;
+            self.define_unit(builder, node, exit)?;
+            self.edge(builder, exit, next)?;
+            EdgeTarget::normal(exit)
+        } else {
+            next
+        };
         let (binding, iterable, body) =
             for_statement_parts(node).ok_or_else(|| missing_slot(node, "for-in parts"))?;
         let header = self.point(builder, binding, Vec::new())?;
@@ -1853,7 +1990,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target: header,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         let destructures = binding.kind() == "multi_variable_declaration";
         if !first_iteration {
             self.add_gap(
@@ -1921,18 +2058,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         if first_iteration {
             self.edge(builder, binding_point, EdgeTarget::normal(body_entry))?;
         }
-        self.edge(
-            builder,
-            header,
-            EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
-        )?;
-        let loop_back = EdgeTarget {
-            point: header,
-            kind: ControlEdgeKind::LoopBack,
-        };
+        self.edge(builder, header, EdgeTarget::conditional_false(next.point))?;
+        let loop_back = EdgeTarget::loop_back(header);
         match body {
             Some(body) => stack.push(Work::Statement {
                 node: body,
@@ -1993,7 +2120,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 outer_scope: scope,
             });
             (
-                builder.push_scope(Some(scope), ScopeBinding::Cleanup { region }),
+                builder.push_scope(Some(scope), ScopeBinding::Cleanup { region })?,
                 Some(region),
             )
         } else {
@@ -2009,7 +2136,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             next.point
         };
         let normal_route = cleanup_region
-            .map(|region| builder.normal_cleanup_completion(region, normal_destination));
+            .map(|region| builder.normal_cleanup_completion(region, normal_destination))
+            .transpose()?;
 
         let catch_bodies = catches
             .iter()
@@ -2042,14 +2170,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 )?;
             }
             let unmatched = self.point(builder, node, Vec::new())?;
-            self.edge(
-                builder,
-                dispatcher,
-                EdgeTarget {
-                    point: unmatched,
-                    kind: ControlEdgeKind::Exceptional,
-                },
-            )?;
+            self.edge(builder, dispatcher, EdgeTarget::exceptional(unmatched))?;
             self.abrupt(
                 builder,
                 unmatched,
@@ -2062,7 +2183,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             builder.push_scope(
                 Some(cleanup_scope),
                 ScopeBinding::Handler { entry: dispatcher },
-            )
+            )?
         };
 
         for ((catch, catch_body), catch_entry) in catch_bodies.iter().zip(&catch_entries) {
@@ -2131,22 +2252,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         self.edge(builder, join, next)?;
         self.edge(builder, present, EdgeTarget::normal(join))?;
         self.edge(builder, right_exit, EdgeTarget::normal(join))?;
-        self.edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: present,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-        )?;
-        self.edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: right_entry,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
-        )?;
+        self.edge(builder, test, EdgeTarget::conditional_true(present))?;
+        self.edge(builder, test, EdgeTarget::conditional_false(right_entry))?;
         let left_value = self.expression_value(builder, left, expression_value_kind(left))?;
         let right_value = self.expression_value(builder, right, expression_value_kind(right))?;
         self.session
@@ -2293,14 +2400,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             result,
         )?;
         self.edge(builder, check, next)?;
-        self.edge(
-            builder,
-            check,
-            EdgeTarget {
-                point: raise,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.edge(builder, check, EdgeTarget::exceptional(raise))?;
         let thrown = self.value(builder, raise, SemanticValueKind::Exception)?;
         self.append_effect(
             builder,
@@ -2501,15 +2601,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let Some(member) = navigation_member(node) else {
             return self.opaque_operation(builder, node, entry, next, scope, stack);
         };
-        // A property read applies a Java getter when its member resolves to
-        // one (`zis.nextEntry` calls `getNextEntry()`), which only dispatch
-        // can decide. It lowers as a bound-method call site whose dispatch
-        // resolves the member. A Kotlin property or Java field it resolves to
-        // instead stays as open there as the occurrence-anchored, identity-gapped
-        // field load this replaces. Reading a value class's underlying
-        // property is a projection the file proves, not a member read.
+        // A proven same-file default getter is a field read. Otherwise a
+        // property read can invoke a Kotlin or Java getter, so dispatch must
+        // decide it as a bound-method call. A value class's underlying
+        // property is a projection instead of a member read.
         if brokk_bifrost_jvm::kotlin::syntax::kotlin_property_read_member(node).is_some()
             && self.underlying_projection(receiver, member).is_none()
+            && !self
+                .property_for(receiver, member)
+                .is_some_and(|(fact, _)| fact.default_getter_eligible)
         {
             return if is_safe_navigation(node) {
                 self.safe_call(builder, node, node, entry, next, scope, stack)
@@ -2548,9 +2648,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         )
     }
 
-    /// One property read, published as a field access whose exact declaration
-    /// identity — instance member, top-level property, or `object` member —
-    /// stays an explicit gap.
+    /// Lower a property read or a compound-assignment read. A proven instance
+    /// declaration supplies field identity; other field reads retain a gap.
+    /// The fault edge also covers an uninitialized lateinit read.
     #[allow(clippy::too_many_arguments)]
     fn property_load(
         &mut self,
@@ -2584,15 +2684,24 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let fault = self.point(builder, node, Vec::new())?;
         self.implicit_abort_edge(builder, node, fault, scope, stack)?;
         self.edge(builder, fault, EdgeTarget::normal(access))?;
+        // A compound read reaches here without the navigation read's
+        // default-getter check; a custom getter's result is not the field.
+        let declaration = self
+            .property_for(receiver, member)
+            .filter(|(fact, _)| fact.default_getter_eligible)
+            .map(|(fact, _)| fact.anchor);
+        let (locator, resolved) = self.memory_member_locator(member, declaration)?;
         let location = self.session.add_memory_location(
             builder,
             access,
             MemoryLocationKind::Field {
                 base,
-                member: self.memory_member_locator(member)?,
+                member: locator,
             },
         )?;
-        self.add_field_identity_gap(builder, access, location)?;
+        if !resolved {
+            self.add_field_identity_gap(builder, access, location)?;
+        }
         self.append_effect(
             builder,
             access,
@@ -2700,6 +2809,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // recognised from the callee naming a class this file declares.
         let constructs_declared_class = node.kind() == "call_expression"
             && callee_node.is_some_and(|callee| self.names_constructible_class(callee));
+        let object_super_call = node.kind() == "constructor_invocation"
+            && node.parent().is_some_and(|parent| {
+                parent.kind() == "delegation_specifier"
+                    && parent
+                        .parent()
+                        .is_some_and(|owner| owner.kind() == "object_literal")
+            });
+        let chaining = node.kind() == "constructor_delegation_call" || object_super_call;
         let is_constructor = matches!(
             node.kind(),
             "constructor_invocation" | "constructor_delegation_call"
@@ -2814,21 +2931,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.add_carrier_gap(builder, normal, SemanticGapSubject::Value(result), reason)?
             }
             KotlinConstructionProof::Unrelated => {
-                if node.kind() == "constructor_invocation" || constructs_declared_class {
+                if (node.kind() == "constructor_invocation" && !object_super_call)
+                    || constructs_declared_class
+                {
                     self.session
                         .add_allocation(builder, normal, result, AllocationKind::Object)?;
                 }
             }
         }
         self.edge(builder, invoke, EdgeTarget::normal(normal))?;
-        self.edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
         self.edge(builder, normal, next)?;
         self.abrupt(
             builder,
@@ -2839,7 +2951,30 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             None,
             stack,
         )?;
-        self.resolution_gaps(builder, invoke, callee, call_site, &resolution)?;
+        self.session.add_callable_resolution_gaps_with_dispatch(
+            builder,
+            invoke,
+            callee,
+            call_site,
+            &resolution,
+            if chaining {
+                constructor_chaining_dispatch()
+            } else {
+                CallTargetDispatch::Unspecified
+            },
+            "callable target requires whole-program dispatch refinement",
+            "call target requires whole-program dispatch refinement",
+        )?;
+        if object_super_call {
+            self.session.record_gap(
+                builder,
+                invoke,
+                SemanticGapSubject::CallSite(call_site),
+                SemanticCapability::ParameterFlow,
+                SemanticGapKind::Unsupported,
+                ANONYMOUS_OBJECT_SUPER_RECEIVER_UNMODELED,
+            )?;
+        }
         if !is_constructor && resolution == CallableTargetResolution::Unknown {
             self.add_gap(
                 builder,
@@ -2943,14 +3078,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
         if let (Some(target), Some(environment)) = (target.as_ref(), environment) {
             for (index, capture) in target.captures.iter().enumerate() {
-                let source = self
-                    .local_declaration_value(&capture.name, capture.declaration_start)
-                    .ok_or_else(|| {
-                        KotlinLoweringError::Invalid(format!(
-                            "precomputed Kotlin capture `{}` has no parent binding",
-                            capture.name
-                        ))
-                    })?;
+                let source = if capture.formal {
+                    self.formal_values.get(&capture.declaration_start).copied()
+                } else {
+                    self.local_declaration_value(&capture.name, capture.declaration_start)
+                }
+                .ok_or_else(|| {
+                    KotlinLoweringError::Invalid(format!(
+                        "precomputed Kotlin capture `{}` has no parent binding",
+                        capture.name
+                    ))
+                })?;
                 if self.delegated_locals.contains(&source) {
                     self.add_gap(
                         builder,
@@ -3095,22 +3233,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         self.session
             .append_language_defined_value_flows(builder, skip, [absent], result)?;
         self.edge(builder, join, next)?;
-        self.edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: gated,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-        )?;
-        self.edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: skip,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
-        )?;
+        self.edge(builder, test, EdgeTarget::conditional_true(gated))?;
+        self.edge(builder, test, EdgeTarget::conditional_false(skip))?;
         self.edge(builder, skip, EdgeTarget::normal(join))?;
         Ok(NullGate { test, gated, join })
     }
@@ -3231,7 +3355,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         fallback: Option<EdgeTarget>,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), KotlinLoweringError> {
-        let Some(route) = builder.resolve_completion(scope, &CompletionRequest::new(kind, label))
+        let Some(route) =
+            builder.resolve_completion(scope, &CompletionRequest::new(kind, label))?
         else {
             if matches!(
                 kind,

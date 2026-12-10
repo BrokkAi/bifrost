@@ -2,15 +2,17 @@
 //! reference lookup identities. Every row is provisional until the selected
 //! Go forward operation confirms it.
 
-use super::go_method_family::GoMethodFamily;
-use super::*;
-use crate::analyzer::resolution::seam_profile::{
-    GoReverseCandidateDiagnostic, GoReverseFallbackCause,
+use super::reverse_candidates::{
+    ReverseCandidateKey, ReverseContextWitness, read_reverse_candidates,
+    reverse_mount_inventory_completions,
 };
+use super::*;
+use crate::analyzer::resolution::seam_profile::GoReverseFallbackCause;
 use crate::analyzer::resolution::{
     LoweredSemanticRole, MAX_REFERENCE_SEEDS_PER_BATCH, ResolutionLookupSemanticRecipe,
     SelectedSemanticLocator, SharedNameInterner,
 };
+use crate::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction;
 use crate::analyzer::store::resolution_operation::native_units;
 use brokk_bifrost_core::analyzer::resolution_facts::{
     ALL_RESOLUTION_NAMESPACES, ResolutionNamespace, ResolutionSiteKind,
@@ -53,43 +55,6 @@ fn record_go_reverse_fallback(cause: GoReverseFallbackCause) {
     if matches!(cause, GoReverseFallbackCause::ConflictingNames) {
         LAST_GO_REVERSE_CONFLICTING_NAMES_FALLBACKS.with(|count| count.set(count.get() + 1));
     }
-}
-
-fn classify_go_reverse_path_evidence_miss(
-    connection: &rusqlite::Connection,
-    candidate: &GoReverseCandidate,
-) -> Result<GoReverseCandidateDiagnostic> {
-    let site = candidate
-        .locator
-        .source_site()
-        .expect("Go reverse candidate has a source-site locator")
-        .get();
-    let path_uses_site_key: bool = connection
-        .prepare_cached(
-            "SELECT EXISTS(
-           SELECT 1 FROM main.resolution_paths AS path
-           WHERE path.blob_id=?1 AND path.start_node=?2
-         )",
-        )?
-        .query_row(params![candidate.blob_id, site], |row| row.get(0))?;
-    let path_uses_mapped_key: bool = connection
-        .prepare_cached(
-            "SELECT EXISTS(
-           SELECT 1
-           FROM main.resolution_semantic_sites AS semantic
-           JOIN main.resolution_paths AS path
-             ON path.blob_id=semantic.blob_id
-            AND path.start_node=semantic.semantic_key
-           WHERE semantic.blob_id=?1 AND semantic.semantic_role='reference'
-             AND (semantic.source_site=?2 OR semantic.semantic_key=?2)
-         )",
-        )?
-        .query_row(params![candidate.blob_id, site], |row| row.get(0))?;
-    Ok(if path_uses_site_key || path_uses_mapped_key {
-        GoReverseCandidateDiagnostic::PathSiteKeyMismatch
-    } else {
-        GoReverseCandidateDiagnostic::NonNameReference
-    })
 }
 
 // Admit source members before confirming candidates or their completeness.
@@ -318,10 +283,9 @@ fn go_live_child_sql(summary: &str, versions: &str, params: [&str; 6]) -> String
 
 // Keep translation views in correlated scalar lookups: outer joins can materialize
 // every stored surface set before filtering to the demanded summary coordinates.
-pub(crate) static GO_REVERSE_SUMMARY_EXPORT_ROWS_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        format!(
-            r#"
+pub(crate) fn go_reverse_summary_export_rows_sql() -> String {
+    format!(
+        r#"
 WITH demanded(identity_id,namespace) AS (
   SELECT CAST(value->>0 AS INTEGER),value->>1 FROM json_each(?2)
 )
@@ -403,10 +367,9 @@ LEFT JOIN main.resolution_unit_summaries AS child
   ON child.summary_id=versions.summary_id
  AND {child_live}
 "#,
-            child_live =
-                go_live_child_sql("child", "versions", ["?5", "?6", "?7", "?8", "?9", "?10"])
-        )
-    });
+        child_live = go_live_child_sql("child", "versions", ["?5", "?6", "?7", "?8", "?9", "?10"])
+    )
+}
 
 /// A selected overlay's own export replaces the saved member it masks. The
 /// target's site coordinate is joined only within that transient blob.
@@ -616,10 +579,9 @@ WHERE binder.kind='named'
                     AND source_import.identifier=scope.spelling))))
 "#;
 
-pub(crate) static GO_REVERSE_DOT_EXPORT_ROWS_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        format!(
-            r#"
+pub(crate) fn go_reverse_dot_export_rows_sql() -> String {
+    format!(
+        r#"
 WITH dot_imports AS (
   SELECT COALESCE(imports.state,
            CASE WHEN ?14=1
@@ -748,21 +710,19 @@ LEFT JOIN main.resolution_unit_summaries AS alias_child
   ON alias_child.summary_id=alias_versions.summary_id
  AND {alias_live}
 "#,
-            live_child =
-                go_live_child_sql("summary", "versions", ["?4", "?5", "?6", "?7", "?8", "?9"]),
-            alias_live = go_live_child_sql(
-                "alias_child",
-                "alias_versions",
-                ["?4", "?5", "?6", "?7", "?8", "?9"]
-            )
+        live_child = go_live_child_sql("summary", "versions", ["?4", "?5", "?6", "?7", "?8", "?9"]),
+        alias_live = go_live_child_sql(
+            "alias_child",
+            "alias_versions",
+            ["?4", "?5", "?6", "?7", "?8", "?9"]
         )
-    });
+    )
+}
 
 #[doc(hidden)]
-pub static GO_REVERSE_INVENTORY_COMPLETE_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        format!(
-            r#"
+pub fn go_reverse_inventory_complete_sql() -> String {
+    format!(
+        r#"
 WITH target_packages(package_id,tool_import_path,package_name,for_test,source_role) AS (
   SELECT package.package_id,package.tool_import_path,package.package_name,
          package.for_test,members.source_role
@@ -905,61 +865,23 @@ SELECT NOT EXISTS(
               WHERE blob_id=source_import.blob_id AND import_id=source_import.import_id
               ORDER BY ordinal)))
 "#,
-            super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str(),
-            super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str(),
-            go_live_child_sql(
-                "summary",
-                "versions",
-                ["?6", "?7", "?8", "?9", "?11", "?10"]
-            )
+        super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str(),
+        super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str(),
+        go_live_child_sql(
+            "summary",
+            "versions",
+            ["?6", "?7", "?8", "?9", "?11", "?10"]
         )
-    });
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[doc(hidden)]
-pub struct GoReverseCandidate {
-    #[doc(hidden)]
-    pub locator: SelectedSemanticLocator,
-    #[doc(hidden)]
-    pub source_role: String,
-    pub(crate) unit_key: [u8; 32],
-    #[doc(hidden)]
-    pub package_id: i64,
-    pub(crate) summary_role: String,
-    pub(crate) mount_ordinal: u32,
-    pub(crate) blob_id: i64,
-    pub(crate) transient: bool,
-    pub(crate) overlay_masked: bool,
+    )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct GoReverseTargetSurface {
-    identity_id: i64,
-    namespace: String,
-}
+pub use brokk_bifrost_resolution::operation::go::GoReverseCandidate;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct GoReverseSummaryContext {
-    context_id: i64,
-    workspace_id: String,
-    generation: i64,
-    revision: i64,
-    producer_epoch: String,
-    profile: [u8; 32],
-}
+pub use brokk_bifrost_resolution::operation::go::GoReverseTargetSurface;
 
-#[doc(hidden)]
-pub struct GoReverseCandidateSet {
-    pub(crate) target: SemanticId,
-    #[doc(hidden)]
-    pub family: GoMethodFamily,
-    target_declarations: Vec<(u32, i64)>,
-    target_surfaces: Vec<GoReverseTargetSurface>,
-    target_in_standard_package: bool,
-    summary_context: GoReverseSummaryContext,
-    pub(crate) candidates: Vec<GoReverseCandidate>,
-    candidate_inventory_complete: bool,
-}
+pub use brokk_bifrost_resolution::operation::go::GoReverseSummaryContext;
+
+pub use brokk_bifrost_resolution::operation::go::GoReverseCandidateSet;
 
 /// Physical confirmation results for one independent usage batch. Never retained
 /// by an analyzer: inventory, content, generation and publication identities are
@@ -995,6 +917,10 @@ struct GoReverseMemoScope {
 struct GoReversePhysicalMemo {
     lexical: HashMap<SemanticId, crate::analyzer::resolution::batch::ReferenceLocalPathEvidence>,
     caller_summaries: HashMap<[u8; 32], Option<i64>>,
+    /// Summary export rows are target-fixed for one caller summary. The
+    /// unqualified confirmation path asks the same question for every site in
+    /// a caller unit, so retain the answer for the rest of this request.
+    summary_exports: HashMap<GoReverseSummaryExportKey, std::rc::Rc<Vec<GoReverseSummaryExport>>>,
     named_imports: HashMap<i64, bool>,
     qualified_imports:
         HashMap<(GoReverseCandidate, Option<i64>, String), Option<GoReverseImportBinding>>,
@@ -1004,6 +930,8 @@ struct GoReversePhysicalMemo {
     >,
     forward: HashMap<GoReverseForwardMemoKey, GoReverseMemoValue<GoReverseForwardAnswers>>,
 }
+
+type GoReverseSummaryExportKey = (i64, bool, bool, String, String);
 
 type GoReverseMemberMemoKey = (
     GoReverseCandidate,
@@ -1050,34 +978,11 @@ impl<T> GoReverseMemoValue<T> {
     }
 }
 
-#[doc(hidden)]
-pub enum GoReverseMemberConfirmation {
-    /// The keyed receiver helper found the member declaration directly.
-    ReceiverAnchor(SemanticId),
-    /// The receiver helper needs the caller file's shared forward demand batch.
-    Unknown,
-}
+pub use brokk_bifrost_resolution::operation::go::GoReverseMemberConfirmation;
 
-#[doc(hidden)]
-pub struct GoReverseRenameContext {
-    #[doc(hidden)]
-    pub family: GoMethodFamily,
-    summary_context: GoReverseSummaryContext,
-    target_declarations: Vec<(u32, i64)>,
-}
+pub use brokk_bifrost_resolution::operation::go::GoReverseRenameContext;
 
-impl GoReverseCandidateSet {
-    #[doc(hidden)]
-    pub fn rename_context(&self) -> GoReverseRenameContext {
-        GoReverseRenameContext {
-            family: self.family.clone(),
-            summary_context: self.summary_context.clone(),
-            target_declarations: self.target_declarations.clone(),
-        }
-    }
-}
-
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct GoReverseSummaryExport {
     identity_id: i64,
     namespace: String,
@@ -1158,7 +1063,7 @@ fn read_go_live_reverse_summary(
     unit_key: &[u8; 32],
 ) -> Result<Option<i64>> {
     Ok(connection
-        .prepare_cached(&super::super::go_unit_summaries::GO_LIVE_SUMMARY_SQL)?
+        .prepare_cached(&super::super::go_unit_summaries::go_live_summary_sql())?
         .query_row(
             params![
                 context.workspace_id,
@@ -1469,7 +1374,7 @@ fn read_go_reverse_summary_exports(
 ) -> Result<Vec<GoReverseSummaryExport>> {
     let allow_transient_overlay =
         transient_caller.is_some_and(|candidate| candidate.overlay_masked && candidate.transient);
-    let mut statement = connection.prepare_cached(&GO_REVERSE_SUMMARY_EXPORT_ROWS_SQL)?;
+    let mut statement = connection.prepare_cached(&go_reverse_summary_export_rows_sql())?;
     let mut rows = statement.query(params![
         summary_id,
         demands_json,
@@ -1582,6 +1487,77 @@ fn read_go_reverse_summary_exports(
     Ok(exports)
 }
 
+/// The same export rows for a summary are exact for every site in a caller
+/// unit: the query depends on the summary id, the target demands and
+/// declarations, and whether a transient overlay may contribute. Reuse one
+/// answer across the request instead of re-reading it per candidate site.
+#[allow(clippy::too_many_arguments)]
+fn read_go_reverse_summary_exports_cached(
+    memo: &mut HashMap<GoReverseSummaryExportKey, std::rc::Rc<Vec<GoReverseSummaryExport>>>,
+    connection: &rusqlite::Connection,
+    context: &GoReverseSummaryContext,
+    summary_id: i64,
+    demands_json: &str,
+    require_exported: bool,
+    check_overlay: bool,
+    target_declarations_json: &str,
+    transient_caller: Option<&GoReverseCandidate>,
+) -> Result<std::rc::Rc<Vec<GoReverseSummaryExport>>> {
+    let allow_transient_overlay =
+        transient_caller.is_some_and(|candidate| candidate.overlay_masked && candidate.transient);
+    // Transient overlay exports also depend on the candidate's package and
+    // summary role, so only a candidate-free answer is safe to reuse.
+    if allow_transient_overlay {
+        return read_go_reverse_summary_exports(
+            connection,
+            context,
+            summary_id,
+            demands_json,
+            require_exported,
+            check_overlay,
+            target_declarations_json,
+            transient_caller,
+        )
+        .map(std::rc::Rc::new);
+    }
+    let key = (
+        summary_id,
+        require_exported,
+        check_overlay,
+        demands_json.to_owned(),
+        target_declarations_json.to_owned(),
+    );
+    if let Some(exports) = memo.get(&key) {
+        return Ok(std::rc::Rc::clone(exports));
+    }
+    let exports = std::rc::Rc::new(read_go_reverse_summary_exports(
+        connection,
+        context,
+        summary_id,
+        demands_json,
+        require_exported,
+        check_overlay,
+        target_declarations_json,
+        None,
+    )?);
+    memo.insert(key, std::rc::Rc::clone(&exports));
+    Ok(exports)
+}
+
+fn read_go_live_reverse_summary_cached(
+    memo: &mut HashMap<[u8; 32], Option<i64>>,
+    connection: &rusqlite::Connection,
+    context: &GoReverseSummaryContext,
+    unit_key: &[u8; 32],
+) -> Result<Option<i64>> {
+    if let Some(summary_id) = memo.get(unit_key) {
+        return Ok(*summary_id);
+    }
+    let summary_id = read_go_live_reverse_summary(connection, context, unit_key)?;
+    memo.insert(*unit_key, summary_id);
+    Ok(summary_id)
+}
+
 fn go_reverse_summary_status_fallback(
     exports: &[GoReverseSummaryExport],
 ) -> Option<GoReverseFallbackCause> {
@@ -1675,7 +1651,7 @@ fn read_go_reverse_dot_exports(
     demands_json: &str,
     target_declarations_json: &str,
 ) -> Result<Vec<GoReverseDotExport>> {
-    let mut statement = connection.prepare_cached(&GO_REVERSE_DOT_EXPORT_ROWS_SQL)?;
+    let mut statement = connection.prepare_cached(&go_reverse_dot_export_rows_sql())?;
     let mut rows = statement.query(params![
         caller_summary_id,
         candidate.blob_id,
@@ -1722,6 +1698,11 @@ fn read_go_reverse_dot_exports(
 
 #[allow(clippy::too_many_arguments)]
 fn confirm_go_reverse_summary_site(
+    unit_summaries: &mut HashMap<[u8; 32], Option<i64>>,
+    summary_exports: &mut HashMap<
+        GoReverseSummaryExportKey,
+        std::rc::Rc<Vec<GoReverseSummaryExport>>,
+    >,
     connection: &rusqlite::Connection,
     context: &GoReverseSummaryContext,
     candidate_set: &GoReverseCandidateSet,
@@ -1769,8 +1750,12 @@ fn confirm_go_reverse_summary_site(
             .as_slice()
             .try_into()
             .expect("Go summary dependency keys have 32 bytes");
-        let Some(child_summary_id) =
-            read_go_live_reverse_summary(connection, context, &dependency_unit_key)?
+        let Some(child_summary_id) = read_go_live_reverse_summary_cached(
+            unit_summaries,
+            connection,
+            context,
+            &dependency_unit_key,
+        )?
         else {
             if go_reverse_standard_import_cannot_name_target(&binding.provider, candidate_set) {
                 return Ok(GoReverseSummaryResult::Miss);
@@ -1779,7 +1764,8 @@ fn confirm_go_reverse_summary_site(
                 GoReverseFallbackCause::CrossedSummaryUnavailable,
             ));
         };
-        let exports = read_go_reverse_summary_exports(
+        let exports = read_go_reverse_summary_exports_cached(
+            summary_exports,
             connection,
             context,
             child_summary_id,
@@ -1792,14 +1778,15 @@ fn confirm_go_reverse_summary_site(
         return follow_go_reverse_aliases(
             connection,
             context,
-            exports,
+            (*exports).clone(),
             true,
             declarations_json,
             None,
         );
     }
 
-    let caller_exports = read_go_reverse_summary_exports(
+    let caller_exports = read_go_reverse_summary_exports_cached(
+        summary_exports,
         connection,
         context,
         caller_summary_id,
@@ -1816,7 +1803,7 @@ fn confirm_go_reverse_summary_site(
         let outcome = follow_go_reverse_aliases(
             connection,
             context,
-            caller_exports,
+            (*caller_exports).clone(),
             false,
             declarations_json,
             (candidate.overlay_masked && candidate.transient).then_some(candidate),
@@ -1958,51 +1945,13 @@ fn follow_go_reverse_aliases(
     })
 }
 
-#[doc(hidden)]
-pub enum GoReverseCandidateOutcome {
-    Ready(GoReverseCandidateSet),
-    TargetUncovered(String),
-    Unavailable(String),
-    Cancelled,
-}
+pub use brokk_bifrost_resolution::operation::go::GoReverseCandidateOutcome;
 
-#[doc(hidden)]
-pub struct GoReverseConfirmedReference {
-    #[doc(hidden)]
-    pub locator: SelectedSemanticLocator,
-    #[doc(hidden)]
-    pub answer: FactResolutionAnswer,
-    #[doc(hidden)]
-    pub owner: Option<CodeUnit>,
-    #[doc(hidden)]
-    pub binding_targets: Vec<GoReverseBindingTarget>,
-}
+pub use brokk_bifrost_resolution::operation::go::GoReverseConfirmedReference;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum GoReverseBindingTarget {
-    Unit(CodeUnit),
-    Lexical {
-        source_file: ProjectFile,
-        name_range: crate::analyzer::Range,
-    },
-}
+pub use brokk_bifrost_resolution::operation::go::GoReverseBindingTarget;
 
-#[doc(hidden)]
-pub struct GoReverseConfirmed {
-    /// Concrete members checked against the queried interface contract.
-    pub implementations: Vec<SemanticId>,
-    #[doc(hidden)]
-    pub family: GoMethodFamily,
-    #[doc(hidden)]
-    pub target: SemanticId,
-    #[doc(hidden)]
-    pub references: Vec<GoReverseConfirmedReference>,
-    #[doc(hidden)]
-    pub completion: ResolutionCompletion,
-    #[doc(hidden)]
-    pub candidate_inventory_complete: bool,
-}
+pub use brokk_bifrost_resolution::operation::go::GoReverseConfirmed;
 
 pub(crate) enum GoReverseConfirmationOutcome {
     Ready(GoReverseConfirmed),
@@ -2012,6 +1961,20 @@ pub(crate) enum GoReverseConfirmationOutcome {
 }
 
 impl SelectedResolutionOperation<'_, '_> {
+    fn require_go_summary_readiness(&self) -> Result<()> {
+        let ready = self.captured_input.go_summaries_ready();
+        #[cfg(any(test, feature = "test-support"))]
+        assert!(
+            ready,
+            "runtime Go summary read without established readiness"
+        );
+        if !ready {
+            return Err(StoreError::stale_resolution(
+                "Go summaries are not prepared",
+            ));
+        }
+        Ok(())
+    }
     /// Refuse a rename when saved Go bundles show a binding that the new
     /// package name would capture or rebind. All reads are keyed by selected
     /// sites, scope endpoints, summary ids, and lookup identities.
@@ -2025,6 +1988,7 @@ impl SelectedResolutionOperation<'_, '_> {
         new_name: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<String>> {
+        self.require_go_summary_readiness()?;
         assert!(
             !rename_context.target_declarations.is_empty(),
             "a selected Go rename target has declaration sites"
@@ -2242,6 +2206,7 @@ impl SelectedResolutionOperation<'_, '_> {
         profile: &[u8; 32],
         cancellation: &CancellationToken,
     ) -> Result<GoReverseCandidateOutcome> {
+        self.require_go_summary_readiness()?;
         let _key_scope = brokk_bifrost_core::cache_db::sql_profile::key_scope(1);
         if cancellation.is_cancelled() {
             return Ok(GoReverseCandidateOutcome::Cancelled);
@@ -2385,7 +2350,7 @@ impl SelectedResolutionOperation<'_, '_> {
         )
         .expect("Go summary surfaces serialize");
         let inventory_complete: bool = connection
-            .prepare_cached(&GO_REVERSE_INVENTORY_COMPLETE_SQL)?
+            .prepare_cached(&go_reverse_inventory_complete_sql())?
             .query_row(
                 params![
                     context_id,
@@ -2406,10 +2371,10 @@ impl SelectedResolutionOperation<'_, '_> {
             .optional()?
             .unwrap_or(false);
         let mut candidate_inventory_complete = inventory_complete;
-        let mut candidates = HashMap::<
-            (String, String, [u8; 32], i64, String, u32, i64, bool, bool),
-            HashMap<ResolutionSiteId, ()>,
-        >::default();
+        // Go owns the package-visible mount set and the namespace surfaces;
+        // the shared reader owns the three route arms over those keys.
+        let mut candidate_rows = Vec::new();
+        let mut candidate_keys = Vec::new();
         let mut candidate_mounts = HashSet::<u32>::default();
         let lexical = self.ready.lexical_source();
         for namespace in ALL_RESOLUTION_NAMESPACES
@@ -2486,78 +2451,63 @@ impl SelectedResolutionOperation<'_, '_> {
                     &for_test,
                     &summary_role,
                 );
-                let Some(sites) =
-                    lexical.lookup_reference_sites(blob_id, lookup, None, cancellation)?
-                else {
-                    return Ok(GoReverseCandidateOutcome::Cancelled);
-                };
-                let mut site_routes = sites
-                    .into_iter()
-                    .map(|site| (site, ()))
-                    .collect::<HashMap<_, _>>();
-                if has_root {
-                    let Some(prefixed) = lexical.prefixed_root_demand_reference_sites(
-                        blob_id,
-                        lookup,
-                        cancellation,
-                    )?
-                    else {
-                        return Ok(GoReverseCandidateOutcome::Cancelled);
-                    };
-                    for site in prefixed {
-                        site_routes.entry(site).or_insert(());
-                    }
-                }
-                if has_qualified {
-                    let Some(qualified) =
-                        lexical.qualified_route_reference_sites(blob_id, lookup, cancellation)?
-                    else {
-                        return Ok(GoReverseCandidateOutcome::Cancelled);
-                    };
-                    for site in qualified {
-                        site_routes.entry(site).or_insert(());
-                    }
-                }
-                let candidate_sites = candidates
-                    .entry((
-                        path.clone(),
-                        source_role.clone(),
-                        unit_key,
-                        package_id,
-                        summary_role.clone(),
-                        mount_ordinal,
-                        blob_id,
-                        transient,
-                        overlay_masked,
-                    ))
-                    .or_default();
-                for site in site_routes.into_keys() {
-                    candidate_sites.insert(site, ());
-                }
+                candidate_keys.push(ReverseCandidateKey {
+                    input_ordinal: candidate_rows.len(),
+                    context: ReverseContextWitness::new(self, mount_ordinal, blob_id),
+                    lookup,
+                    lexical: true,
+                    root: has_root,
+                    qualified: has_qualified,
+                });
+                candidate_rows.push((
+                    path,
+                    source_role,
+                    unit_key,
+                    package_id,
+                    summary_role,
+                    mount_ordinal,
+                    blob_id,
+                    transient,
+                    overlay_masked,
+                ));
+            }
+        }
+        let mut candidates = HashMap::<
+            (String, String, [u8; 32], i64, String, u32, i64, bool, bool),
+            HashSet<ResolutionSiteId>,
+        >::default();
+        if !candidate_keys.is_empty() {
+            let Some(groups) = read_reverse_candidates(self, &candidate_keys, cancellation)? else {
+                return Ok(GoReverseCandidateOutcome::Cancelled);
+            };
+            for (row, group) in candidate_rows.into_iter().zip(groups) {
+                candidates
+                    .entry(row)
+                    .or_default()
+                    .extend(group.into_iter().map(|candidate| candidate.site));
             }
         }
 
-        let session = ResolutionSession::unbounded();
         let mut candidate_mounts = candidate_mounts.into_iter().collect::<Vec<_>>();
         candidate_mounts.sort_unstable();
-        for &ordinal in &candidate_mounts {
-            if cancellation.is_cancelled() {
-                return Ok(GoReverseCandidateOutcome::Cancelled);
-            }
-            let mount = self
-                .ready
-                .inventory
-                .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
-            let enumeration = lexical.reference_inventory_completion(
-                mount.fragment_id(),
-                cancellation,
-                &session,
-            )?;
-            let Some(enumeration) = lexical.close_completion(&enumeration, cancellation)? else {
-                return Ok(GoReverseCandidateOutcome::Cancelled);
-            };
-            candidate_inventory_complete &= matches!(enumeration, ResolutionCompletion::Complete);
-        }
+        let fragments = candidate_mounts
+            .iter()
+            .map(|&ordinal| {
+                Ok(self
+                    .ready
+                    .inventory
+                    .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?
+                    .fragment_id())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let Some(enumerations) =
+            reverse_mount_inventory_completions(&lexical, &fragments, cancellation)?
+        else {
+            return Ok(GoReverseCandidateOutcome::Cancelled);
+        };
+        candidate_inventory_complete &= enumerations
+            .iter()
+            .all(|enumeration| matches!(enumeration, ResolutionCompletion::Complete));
 
         let mut candidates = candidates
             .into_iter()
@@ -2576,7 +2526,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     ),
                     sites,
                 )| {
-                    sites.into_iter().map(move |(site, ())| GoReverseCandidate {
+                    sites.into_iter().map(move |site| GoReverseCandidate {
                         locator: SelectedSemanticLocator::new(
                             "go",
                             path.clone(),
@@ -2627,34 +2577,6 @@ impl SelectedResolutionOperation<'_, '_> {
         }))
     }
 
-    /// Confirm names with summaries and members with receiver anchors.
-    /// Resolve unknown or incomplete cases in per-file forward batches.
-    #[doc(hidden)]
-    pub fn confirm_go_reverse_candidates<F>(
-        &mut self,
-        context_id: i64,
-        candidates: GoReverseCandidateSet,
-        cancellation: &CancellationToken,
-        context_metrics: &mut SelectedResolutionContextMetrics,
-        confirm_member_access: F,
-    ) -> Result<SelectedResolutionOperationOutcome<GoReverseConfirmed>>
-    where
-        F: FnMut(
-            &Self,
-            &GoReverseCandidate,
-            FactReferenceSiteMetadata,
-        ) -> Result<BoundedResolution<GoReverseMemberConfirmation>>,
-    {
-        self.confirm_go_reverse_candidates_with_memo(
-            context_id,
-            candidates,
-            cancellation,
-            context_metrics,
-            &mut GoReverseConfirmationMemo::default(),
-            confirm_member_access,
-        )
-    }
-
     /// Share only target-independent physical work with other independent queries.
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -2674,6 +2596,7 @@ impl SelectedResolutionOperation<'_, '_> {
             FactReferenceSiteMetadata,
         ) -> Result<BoundedResolution<GoReverseMemberConfirmation>>,
     {
+        self.require_go_summary_readiness()?;
         #[cfg(any(test, feature = "test-support"))]
         LAST_GO_REVERSE_CONFIRMATION_WORK.with(|work| work.set((0, 0, 0)));
         let candidate_inventory_complete = candidates.candidate_inventory_complete;
@@ -2702,6 +2625,7 @@ impl SelectedResolutionOperation<'_, '_> {
             go_reverse_target_declarations_json(&candidates.target_declarations);
         let caller_summaries = &mut memo.caller_summaries;
         let mut forward_groups = HashMap::<(String, String), Vec<GoReverseCandidate>>::default();
+        let summary_exports = &mut memo.summary_exports;
         let mut typed_forward_groups = HashSet::default();
         // Go rejects duplicate package-level declarations, so a package's test
         // variant cannot change what a non-test file's expressions refer to.
@@ -2737,16 +2661,16 @@ impl SelectedResolutionOperation<'_, '_> {
                     .map(|evidence| entry.insert(evidence)),
             };
             let Some(evidence) = evidence else {
-                if cancellation.is_cancelled() {
-                    return Ok(SelectedResolutionOperationOutcome::Cancelled(
-                        cancelled_completion(),
-                    ));
-                }
-                let diagnostic = classify_go_reverse_path_evidence_miss(connection, &candidate)?;
-                crate::analyzer::resolution::seam_profile::record_go_reverse_candidate_diagnostic(
-                    diagnostic,
+                // Every candidate is a role-0 resolution_sites row of this blob,
+                // and the evidence query selects that row with its paths left
+                // joined, so only cancellation can leave it unread.
+                assert!(
+                    cancellation.is_cancelled(),
+                    "Go reverse candidate site has no path evidence without cancellation: {candidate:?}"
                 );
-                continue;
+                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                    cancelled_completion(),
+                ));
             };
             let metadata = evidence.metadata();
             if metadata.site_kind() == ResolutionSiteKind::CompositeLiteralKeyReference {
@@ -2818,18 +2742,12 @@ impl SelectedResolutionOperation<'_, '_> {
             let mut caller_summary_id = None;
             let mut qualified_import = None;
             if targets.is_empty() && (!metadata.unqualified() || reaches_root_or_package_scope) {
-                caller_summary_id =
-                    if let Some(summary_id) = caller_summaries.get(&candidate.unit_key) {
-                        *summary_id
-                    } else {
-                        let summary_id = read_go_live_reverse_summary(
-                            connection,
-                            &summary_context,
-                            &candidate.unit_key,
-                        )?;
-                        caller_summaries.insert(candidate.unit_key, summary_id);
-                        summary_id
-                    };
+                caller_summary_id = read_go_live_reverse_summary_cached(
+                    caller_summaries,
+                    connection,
+                    &summary_context,
+                    &candidate.unit_key,
+                )?;
                 if !metadata.unqualified()
                     && evidence.prefix_local_definitions().is_empty()
                     && !evidence.prefix_scope_spellings().is_empty()
@@ -2964,6 +2882,8 @@ impl SelectedResolutionOperation<'_, '_> {
             }
             if targets.is_empty() && reaches_summary {
                 match confirm_go_reverse_summary_site(
+                    caller_summaries,
+                    summary_exports,
                     connection,
                     &summary_context,
                     &candidates,
@@ -2993,6 +2913,14 @@ impl SelectedResolutionOperation<'_, '_> {
                 }
                 crate::analyzer::resolution::seam_profile::record_go_reverse_summary_confirmation();
             }
+            // An empty Complete answer is a closed disproof, so it needs a tier
+            // that disproved the site: a local definition or a summary miss.
+            // Unqualified Go references always reach root or package scope, and
+            // qualified non-member references carry a root or a selected import.
+            assert!(
+                !targets.is_empty() || reaches_summary,
+                "Go reverse candidate would close empty without a confirmation tier: {candidate:?}"
+            );
             confirmed_answers.push((
                 candidate,
                 FactResolutionAnswer::from_selected_summary_binding(
@@ -3088,8 +3016,8 @@ impl SelectedResolutionOperation<'_, '_> {
             let observed_lexical = SeamProfiled::observing(&persisted_lexical);
             let observed_typed = SeamProfiled::observing(&persisted_typed);
             let blueprint = match ready.collect_blueprint(context, cancellation)? {
-                SelectedFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
-                SelectedFactOperationBlueprintConstruction::Cancelled {
+                ConcreteFactOperationBlueprintConstruction::Ready(blueprint) => blueprint,
+                ConcreteFactOperationBlueprintConstruction::Cancelled {
                     cancellation_completion,
                     ..
                 } => {
@@ -3653,3 +3581,58 @@ pub(crate) const GO_INTERVAL_GO_REVERSE_CANDIDATE_SITES_0_SQL: &str = "SELECT EX
                JOIN main.go_package_instances AS package USING(package_id)
                WHERE members.context_id=?1 AND package.context_id=?1 AND members.file_version_id=?2 AND members.source_role<>'ignored'
                  AND package.provider_kind='standard')";
+
+#[cfg(test)]
+pub(super) fn prepare_callback_bridge_test(
+    operation: &SelectedResolutionOperation<'_, '_>,
+    candidate: GoReverseCandidate,
+    metadata: FactReferenceSiteMetadata,
+    memo: &mut GoReverseConfirmationMemo,
+) -> GoReverseCandidateSet {
+    // Pin a certified member access in the physical-read memo so this boundary
+    // test reaches the user callback without requiring a Go summary producer.
+    let summary_context = GoReverseSummaryContext {
+        context_id: 0,
+        workspace_id: String::new(),
+        generation: 0,
+        revision: 0,
+        producer_epoch: String::new(),
+        profile: [0; 32],
+    };
+    let physical = memo
+        .scopes
+        .entry(GoReverseMemoScope {
+            inventory: operation.ready.inventory.fingerprint(),
+            generation: operation.ready.project.analysis_generation(),
+            context_id: 0,
+            base_profile: operation.ready.go_base_profile.get(),
+            source_scope: operation.ready.inventory.scope_identity(),
+            stage_epochs: operation.ready.inventory.staged_read_epoch(),
+            summary: summary_context.clone(),
+            publications: go_reverse_publications(operation),
+        })
+        .or_default();
+    physical.lexical.insert(
+        SemanticId::local(candidate.mount_ordinal, metadata.site().get()),
+        crate::analyzer::resolution::batch::ReferenceLocalPathEvidence::new(
+            metadata,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            false,
+            false,
+        ),
+    );
+    physical.caller_summaries.insert(candidate.unit_key, None);
+    GoReverseCandidateSet {
+        target: SemanticId::local(0, 8),
+        family: Default::default(),
+        target_declarations: vec![],
+        target_surfaces: vec![],
+        target_in_standard_package: false,
+        summary_context,
+        candidates: vec![candidate],
+        candidate_inventory_complete: true,
+    }
+}

@@ -1,21 +1,13 @@
+use super::parser::ParserContext;
 use super::*;
 
 impl RegexParser<'_> {
-    pub(super) fn sequence_first_set(&self, sequence: usize) -> Option<CharacterSet> {
-        let branches = self.branch_first_sets(sequence);
-        if branches.iter().any(Option::is_none) {
-            return None;
-        }
+    pub(super) fn sequence_first_set_admitted(
+        &self,
+        sequence: usize,
+        admission: &mut dyn crate::analyzer::structural::admission::StructuralAdmission,
+    ) -> Result<Option<CharacterSet>, crate::execution_memory_budget::MemoryBudgetExceeded> {
         let mut result = CharacterSet { ranges: Vec::new() };
-        for branch in branches.into_iter().flatten() {
-            result.union_with(&branch);
-        }
-        Some(result)
-    }
-
-    pub(super) fn branch_first_sets(&self, sequence: usize) -> Vec<Option<CharacterSet>> {
-        let mut branches = Vec::new();
-        let mut current = None;
         let mut consumed = false;
         for fact in self
             .facts
@@ -23,7 +15,9 @@ impl RegexParser<'_> {
             .filter(|fact| fact.parent == Some(sequence))
         {
             if fact.kind == NormalizedKind::RegexAlternation {
-                branches.push(current.take());
+                if !consumed {
+                    return Ok(None);
+                }
                 consumed = false;
                 continue;
             }
@@ -36,14 +30,16 @@ impl RegexParser<'_> {
                 | NormalizedKind::RegexCharacterClass
                 | NormalizedKind::RegexEscape
                 | NormalizedKind::RegexGroup => {
-                    current = fact.first_set.clone();
+                    let Some(set) = &fact.first_set else {
+                        return Ok(None);
+                    };
+                    result.union_with_admission(set, admission)?;
                     consumed = true;
                 }
                 _ => {}
             }
         }
-        branches.push(current);
-        branches
+        Ok(consumed.then_some(result))
     }
 
     pub(super) fn compute_minimum_widths(&mut self) {
@@ -84,7 +80,7 @@ impl RegexParser<'_> {
     }
 
     pub(super) fn sequence_minimum_width(&self, sequence: usize) -> Option<u32> {
-        let mut branches = Vec::new();
+        let mut minimum = u32::MAX;
         let mut width = Some(0u32);
         for fact in self
             .facts
@@ -92,37 +88,41 @@ impl RegexParser<'_> {
             .filter(|fact| fact.parent == Some(sequence))
         {
             if fact.kind == NormalizedKind::RegexAlternation {
-                branches.push(width.take()?);
+                minimum = minimum.min(width.take()?);
                 width = Some(0);
                 continue;
             }
             width = width?.checked_add(fact.minimum_width?);
         }
-        branches.push(width?);
-        branches.into_iter().min()
+        Some(minimum.min(width?))
     }
 
-    pub(super) fn classify_unmatchable_anchors(&mut self) {
+    pub(super) fn classify_unmatchable_anchors(
+        &mut self,
+        context: &mut ParserContext<'_>,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        use crate::analyzer::structural::admission::try_push;
         if self.incomplete.is_some() || self.flags.multiline {
-            return;
+            return Ok(());
         }
-        let sequences = self
-            .facts
-            .iter()
-            .enumerate()
-            .filter(|(_, fact)| fact.kind == NormalizedKind::RegexSequence)
-            .map(|(id, _)| id)
-            .collect::<Vec<_>>();
-        for sequence in sequences {
-            let branches = regex_sequence_branches(
-                &self.facts,
-                self.facts
+        for sequence in 0..self.facts.len() {
+            if self.facts[sequence].kind != NormalizedKind::RegexSequence {
+                continue;
+            }
+            let mut children = Vec::new();
+            for (id, fact) in self.facts.iter().enumerate() {
+                if fact.parent == Some(sequence) {
+                    try_push(&mut children, id, context.admission)?;
+                }
+            }
+            let mut branch_start = 0;
+            while branch_start <= children.len() {
+                let branch_end = children[branch_start..]
                     .iter()
-                    .enumerate()
-                    .filter(|(_, fact)| fact.parent == Some(sequence))
-                    .map(|(id, _)| id),
-            );
-            for branch in branches {
+                    .position(|id| self.facts[*id].kind == NormalizedKind::RegexAlternation)
+                    .map_or(children.len(), |offset| branch_start + offset);
+                let branch = &children[branch_start..branch_end];
+                branch_start = branch_end + 1;
                 let mut prefix_width = Some(0u32);
                 for (index, &id) in branch.iter().enumerate() {
                     let fact = &self.facts[id];
@@ -139,13 +139,14 @@ impl RegexParser<'_> {
                                     })
                             }))
                     {
-                        self.pending_risks.push((
+                        context.push_risk(
+                            &mut self.pending_risks,
                             NormalizedKind::RegexRiskUnmatchableCaret,
                             id,
                             fact.start,
                             fact.end,
-                            "caret-after-consuming-term".to_owned(),
-                        ));
+                            "caret-after-consuming-term",
+                        )?;
                     } else if fact.kind == NormalizedKind::RegexAnchor
                         && fact.construct.as_deref() == Some("$")
                     {
@@ -158,7 +159,8 @@ impl RegexParser<'_> {
                             });
                         }
                         if (suffix_width.is_some_and(|width| width > 0)
-                            && !self.may_match_final_line_terminator(&branch[index + 1..]))
+                            && !self
+                                .may_match_final_line_terminator(&branch[index + 1..], context)?)
                             || branch[index + 1..].iter().any(|&suffix| {
                                 self.facts[suffix].construct.as_deref()
                                     == Some("lookahead-positive")
@@ -169,13 +171,14 @@ impl RegexParser<'_> {
                                     })
                             })
                         {
-                            self.pending_risks.push((
+                            context.push_risk(
+                                &mut self.pending_risks,
                                 NormalizedKind::RegexRiskUnmatchableDollar,
                                 id,
                                 fact.start,
                                 fact.end,
-                                "dollar-before-consuming-term".to_owned(),
-                            ));
+                                "dollar-before-consuming-term",
+                            )?;
                         }
                     }
                     prefix_width =
@@ -183,6 +186,7 @@ impl RegexParser<'_> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Whether the terms after a `$` can match exactly one of the dialect's
@@ -190,81 +194,99 @@ impl RegexParser<'_> {
     /// over-approximates: a term other than a single-character atom matches
     /// any string of its minimum width or longer that starts in its first set,
     /// and a term after the enclosing sequence is not considered.
-    fn may_match_final_line_terminator(&self, suffix: &[usize]) -> bool {
-        self.syntax
-            .final_line_terminators(self.flags)
-            .iter()
-            .any(|terminator| {
-                let terminator = terminator.chars().collect::<Vec<_>>();
-                // `reachable[p]`: the terms so far can match `terminator[..p]`.
-                let mut reachable = vec![false; terminator.len() + 1];
-                reachable[0] = true;
-                for &id in suffix {
-                    let fact = &self.facts[id];
-                    if fact.kind == NormalizedKind::RegexAnchor
-                        || (fact.kind == NormalizedKind::RegexGroup
-                            && fact.construct.as_deref().is_some_and(|construct| {
-                                construct == "comment" || construct.starts_with("look")
-                            }))
-                    {
-                        // Zero-width terms consume nothing.
-                        continue;
-                    }
-                    let Some(minimum_width) = fact.minimum_width else {
-                        return true;
-                    };
-                    let single_character = matches!(
-                        fact.kind,
-                        NormalizedKind::RegexLiteral
-                            | NormalizedKind::RegexEscape
-                            | NormalizedKind::RegexCharacterClass
-                            | NormalizedKind::RegexWildcard
-                    );
-                    let maximum_width = if single_character {
-                        self.facts
-                            .iter()
-                            .find(|quantifier| {
-                                quantifier.kind == NormalizedKind::RegexQuantifier
-                                    && quantifier.parent == Some(id)
-                            })
-                            .map_or(Some(1), |quantifier| {
-                                quantifier
-                                    .quantifier
-                                    .and_then(|quantifier| quantifier.maximum)
-                            })
-                    } else {
-                        None
-                    };
-                    let mut next = vec![false; reachable.len()];
-                    for from in (0..reachable.len()).filter(|&from| reachable[from]) {
-                        for to in from + minimum_width as usize..reachable.len() {
-                            if maximum_width.is_some_and(|maximum| to - from > maximum as usize) {
-                                break;
+    fn may_match_final_line_terminator(
+        &self,
+        suffix: &[usize],
+        context: &mut ParserContext<'_>,
+    ) -> Result<bool, crate::execution_memory_budget::MemoryBudgetExceeded> {
+        use crate::analyzer::structural::admission::reserve_vec;
+        for terminator in self.syntax.final_line_terminators(self.flags) {
+            let mut chars = Vec::new();
+            reserve_vec(&mut chars, terminator.chars().count(), context.admission)?;
+            chars.extend(terminator.chars());
+            let terminator = chars;
+            // `reachable[p]`: the terms so far can match `terminator[..p]`.
+            let mut reachable = Vec::new();
+            reserve_vec(&mut reachable, terminator.len() + 1, context.admission)?;
+            reachable.resize(terminator.len() + 1, false);
+            reachable[0] = true;
+            for &id in suffix {
+                let fact = &self.facts[id];
+                if fact.kind == NormalizedKind::RegexAnchor
+                    || (fact.kind == NormalizedKind::RegexGroup
+                        && fact.construct.as_deref().is_some_and(|construct| {
+                            construct == "comment" || construct.starts_with("look")
+                        }))
+                {
+                    // Zero-width terms consume nothing.
+                    continue;
+                }
+                let Some(minimum_width) = fact.minimum_width else {
+                    return Ok(true);
+                };
+                let single_character = matches!(
+                    fact.kind,
+                    NormalizedKind::RegexLiteral
+                        | NormalizedKind::RegexEscape
+                        | NormalizedKind::RegexCharacterClass
+                        | NormalizedKind::RegexWildcard
+                );
+                let maximum_width = if single_character {
+                    self.facts
+                        .iter()
+                        .find(|quantifier| {
+                            quantifier.kind == NormalizedKind::RegexQuantifier
+                                && quantifier.parent == Some(id)
+                        })
+                        .map_or(Some(1), |quantifier| {
+                            quantifier
+                                .quantifier
+                                .and_then(|quantifier| quantifier.maximum)
+                        })
+                } else {
+                    None
+                };
+                let mut next = Vec::new();
+                reserve_vec(&mut next, reachable.len(), context.admission)?;
+                next.resize(reachable.len(), false);
+                for from in (0..reachable.len()).filter(|&from| reachable[from]) {
+                    for to in from + minimum_width as usize..reachable.len() {
+                        if maximum_width.is_some_and(|maximum| to - from > maximum as usize) {
+                            break;
+                        }
+                        let consumed = &terminator[from..to];
+                        let accepted = match &fact.first_set {
+                            Some(set) if single_character => {
+                                consumed.iter().all(|&character| set.contains(character))
                             }
-                            let consumed = &terminator[from..to];
-                            let accepted = match &fact.first_set {
-                                Some(set) if single_character => {
-                                    consumed.iter().all(|&character| set.contains(character))
-                                }
-                                Some(set) => consumed
-                                    .first()
-                                    .is_none_or(|&character| set.contains(character)),
-                                None => true,
-                            };
-                            if accepted {
-                                next[to] = true;
-                            }
+                            Some(set) => consumed
+                                .first()
+                                .is_none_or(|&character| set.contains(character)),
+                            None => true,
+                        };
+                        if accepted {
+                            next[to] = true;
                         }
                     }
-                    reachable = next;
                 }
-                reachable[terminator.len()]
-            })
+                reachable = next;
+            }
+            if reachable[terminator.len()] {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    pub(super) fn classify_hostname(&mut self) {
+    pub(super) fn classify_hostname(
+        &mut self,
+        context: &mut ParserContext<'_>,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        use crate::analyzer::structural::admission::{
+            reserve_vec, try_insert, try_insert_set, try_push,
+        };
         if self.incomplete.is_some() {
-            return;
+            return Ok(());
         }
 
         // Recognize hostname-LIKE values, not the intent of the regex's caller.
@@ -304,20 +326,20 @@ impl RegexParser<'_> {
                 )
             }
 
-            fn advance(self, token: Token) -> Vec<Self> {
+            fn advance(self, token: Token) -> [Option<Self>; 3] {
                 let character = match token {
                     Token::StartAnchor => {
                         return if self == Self::Start {
-                            vec![self]
+                            [Some(self), None, None]
                         } else {
-                            Vec::new()
+                            [None; 3]
                         };
                     }
                     Token::EndAnchor => {
                         return if self.accepts() {
-                            vec![Self::End]
+                            [Some(Self::End), None, None]
                         } else {
-                            Vec::new()
+                            [None; 3]
                         };
                     }
                     Token::Character(character) => character,
@@ -331,32 +353,32 @@ impl RegexParser<'_> {
                     None
                 };
                 match self {
-                    Self::Start => {
-                        let mut next = first
-                            .map(|end| Self::Label(false, end))
-                            .into_iter()
-                            .collect::<Vec<_>>();
-                        if character == 'h' {
-                            next.extend([Self::Prefix("ttp://"), Self::Prefix("ttps://")]);
-                        }
-                        next
-                    }
+                    Self::Start => [
+                        first.map(|end| Self::Label(false, end)),
+                        (character == 'h').then_some(Self::Prefix("ttp://")),
+                        (character == 'h').then_some(Self::Prefix("ttps://")),
+                    ],
                     Self::Prefix(rest) => {
                         if rest.starts_with(character) {
                             let rest = &rest[character.len_utf8()..];
-                            vec![if rest.is_empty() {
-                                Self::FirstLabel
-                            } else {
-                                Self::Prefix(rest)
-                            }]
+                            [
+                                Some(if rest.is_empty() {
+                                    Self::FirstLabel
+                                } else {
+                                    Self::Prefix(rest)
+                                }),
+                                None,
+                                None,
+                            ]
                         } else {
-                            Vec::new()
+                            [None; 3]
                         }
                     }
-                    Self::FirstLabel | Self::NextLabel => first
-                        .map(|end| Self::Label(self == Self::NextLabel, end))
-                        .into_iter()
-                        .collect(),
+                    Self::FirstLabel | Self::NextLabel => [
+                        first.map(|end| Self::Label(self == Self::NextLabel, end)),
+                        None,
+                        None,
+                    ],
                     Self::Label(separated, end) => {
                         let next = if character.is_ascii_alphabetic() {
                             Some(Self::Label(
@@ -379,9 +401,9 @@ impl RegexParser<'_> {
                         } else {
                             None
                         };
-                        next.into_iter().collect()
+                        [next, None, None]
                     }
-                    Self::Slash | Self::End => Vec::new(),
+                    Self::Slash | Self::End => [None; 3],
                 }
             }
         }
@@ -390,13 +412,17 @@ impl RegexParser<'_> {
         // alternatives reuse their fact boundaries rather than expanding the
         // Cartesian product of label choices. Both the graph and its product
         // with the fixed-size Shape state set are bounded by MAX_PATTERN_FACTS.
-        let mut children = vec![Vec::new(); self.facts.len()];
+        let mut children = Vec::<Vec<usize>>::new();
+        reserve_vec(&mut children, self.facts.len(), context.admission)?;
+        children.resize_with(self.facts.len(), Vec::new);
         for (id, fact) in self.facts.iter().enumerate() {
             if let Some(parent) = fact.parent {
-                children[parent].push(id);
+                try_push(&mut children[parent], id, context.admission)?;
             }
         }
-        let mut edges = vec![Vec::<(usize, Option<Token>)>::new(); self.facts.len() * 2];
+        let mut edges = Vec::<Vec<(usize, Option<Token>)>>::new();
+        reserve_vec(&mut edges, self.facts.len() * 2, context.admission)?;
+        edges.resize_with(self.facts.len() * 2, Vec::new);
         for (id, fact) in self.facts.iter().enumerate() {
             if children[id]
                 .iter()
@@ -416,20 +442,21 @@ impl RegexParser<'_> {
                 {
                     for &sequence in &children[id] {
                         if self.facts[sequence].kind == NormalizedKind::RegexSequence {
-                            edges[start].push((sequence * 2, None));
-                            edges[sequence * 2 + 1].push((end, None));
+                            try_push(&mut edges[start], (sequence * 2, None), context.admission)?;
+                            try_push(&mut edges[sequence * 2 + 1], (end, None), context.admission)?;
                         }
                     }
                 }
                 NormalizedKind::RegexSequence => {
-                    for branch in regex_sequence_branches(&self.facts, children[id].iter().copied())
+                    for branch in children[id]
+                        .split(|child| self.facts[*child].kind == NormalizedKind::RegexAlternation)
                     {
                         let mut previous = start;
-                        for child in branch {
-                            edges[previous].push((child * 2, None));
+                        for &child in branch {
+                            try_push(&mut edges[previous], (child * 2, None), context.admission)?;
                             previous = child * 2 + 1;
                         }
-                        edges[previous].push((end, None));
+                        try_push(&mut edges[previous], (end, None), context.admission)?;
                     }
                 }
                 _ => {
@@ -460,91 +487,104 @@ impl RegexParser<'_> {
                         _ => None,
                     };
                     if let Some(token) = token {
-                        edges[start].push((end, Some(token)));
+                        try_push(&mut edges[start], (end, Some(token)), context.admission)?;
                     }
                 }
             }
         }
         let start = (0, Shape::Start);
-        let mut reverse = HashMap::<_, Vec<(_, Option<usize>)>>::from([(start, Vec::new())]);
-        let mut pending = VecDeque::from([start]);
+        let mut reverse = crate::hash::HashMap::<_, Vec<(_, Option<usize>)>>::default();
+        try_insert(&mut reverse, start, Vec::new(), context.admission)?;
+        let mut pending = VecDeque::new();
+        super::nfa::try_deque_push(&mut pending, start, context.admission)?;
         while let Some((boundary, shape)) = pending.pop_front() {
             for &(target, token) in &edges[boundary] {
-                let next_shapes = token.map_or_else(|| vec![shape], |token| shape.advance(token));
+                let next_shapes =
+                    token.map_or_else(|| [Some(shape), None, None], |token| shape.advance(token));
                 let risk = match token {
                     Some(Token::WildcardDot(id)) => Some(id),
                     _ => None,
                 };
-                for next_shape in next_shapes {
+                for next_shape in next_shapes.into_iter().flatten() {
                     let next = (target, next_shape);
                     let newly_seen = !reverse.contains_key(&next);
-                    reverse
-                        .entry(next)
-                        .or_default()
-                        .push(((boundary, shape), risk));
                     if newly_seen {
-                        pending.push_back(next);
+                        try_insert(&mut reverse, next, Vec::new(), context.admission)?;
+                    }
+                    try_push(
+                        reverse.get_mut(&next).expect("shape was inserted"),
+                        ((boundary, shape), risk),
+                        context.admission,
+                    )?;
+                    if newly_seen {
+                        super::nfa::try_deque_push(&mut pending, next, context.admission)?;
                     }
                 }
             }
         }
-        let mut pending = reverse
-            .keys()
-            .copied()
-            .filter(|&(boundary, shape)| boundary == 1 && shape.accepts())
-            .collect::<Vec<_>>();
-        let mut visited = HashSet::new();
-        let mut risks = HashSet::new();
+        let mut pending = Vec::new();
+        for &node in reverse.keys() {
+            if node.0 == 1 && node.1.accepts() {
+                try_push(&mut pending, node, context.admission)?;
+            }
+        }
+        let mut visited = crate::hash::HashSet::default();
+        let mut risks = crate::hash::HashSet::default();
         while let Some(node) = pending.pop() {
-            if !visited.insert(node) {
+            if !try_insert_set(&mut visited, node, context.admission)? {
                 continue;
             }
             for &(previous, risk) in &reverse[&node] {
-                risks.extend(risk);
-                pending.push(previous);
+                if let Some(risk) = risk {
+                    try_insert_set(&mut risks, risk, context.admission)?;
+                }
+                try_push(&mut pending, previous, context.admission)?;
             }
         }
-        let mut risks = risks.into_iter().collect::<Vec<_>>();
-        risks.sort_unstable();
-        for dot in risks {
+        let mut sorted_risks = Vec::new();
+        reserve_vec(&mut sorted_risks, risks.len(), context.admission)?;
+        sorted_risks.extend(risks);
+        sorted_risks.sort_unstable();
+        for dot in sorted_risks {
             let fact = &self.facts[dot];
-            self.pending_risks.push((
+            context.push_risk(
+                &mut self.pending_risks,
                 NormalizedKind::RegexRiskHostname,
                 dot,
                 fact.start,
                 fact.end,
-                "unescaped-dot-in-hostname-like-pattern".to_owned(),
-            ));
+                "unescaped-dot-in-hostname-like-pattern",
+            )?;
         }
+        Ok(())
     }
 
-    pub(super) fn classify_polynomial_redos(&mut self) {
+    pub(super) fn classify_polynomial_redos(
+        &mut self,
+        context: &mut ParserContext<'_>,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        use crate::analyzer::structural::admission::try_push;
         if self.incomplete.is_some() || !self.flags.complete {
-            return;
+            return Ok(());
         }
-        let sequences = self
-            .facts
-            .iter()
-            .enumerate()
-            .filter(|(_, fact)| fact.kind == NormalizedKind::RegexSequence)
-            .map(|(id, _)| id)
-            .collect::<Vec<_>>();
-        for sequence in sequences {
-            let mut branches = vec![Vec::new()];
+        for sequence in 0..self.facts.len() {
+            if self.facts[sequence].kind != NormalizedKind::RegexSequence {
+                continue;
+            }
+            let mut children = Vec::new();
             for (id, fact) in self.facts.iter().enumerate() {
-                if fact.parent != Some(sequence) {
-                    continue;
-                }
-                if fact.kind == NormalizedKind::RegexAlternation {
-                    branches.push(Vec::new());
-                } else {
-                    branches
-                        .last_mut()
-                        .expect("regex sequence always has a branch")
-                        .push(id);
+                if fact.parent == Some(sequence) {
+                    try_push(&mut children, id, context.admission)?;
                 }
             }
-            for branch in branches {
+            let mut branch_start = 0;
+            while branch_start <= children.len() {
+                let branch_end = children[branch_start..]
+                    .iter()
+                    .position(|id| self.facts[*id].kind == NormalizedKind::RegexAlternation)
+                    .map_or(children.len(), |offset| branch_start + offset);
+                let branch = &children[branch_start..branch_end];
+                branch_start = branch_end + 1;
                 let Some(&terminal_anchor) = branch.last() else {
                     continue;
                 };
@@ -580,20 +620,20 @@ impl RegexParser<'_> {
                         && quantifier.maximum.is_none()
                         && !quantifier.possessive
                     {
-                        repeated.push((
-                            position,
-                            atom,
-                            quantifier_id,
-                            self.facts[atom].first_set.clone(),
-                        ));
+                        try_push(
+                            &mut repeated,
+                            (position, atom, quantifier_id),
+                            context.admission,
+                        )?;
                     }
                 }
                 if !self.syntax.case_folding_is_complete(self.flags) && !repeated.is_empty() {
-                    self.mark_incomplete(
+                    self.mark_incomplete_admitted(
                         self.facts[sequence].start,
                         self.facts[sequence].end,
                         "redos-unicode-casefold-bound",
-                    );
+                        context.admission,
+                    )?;
                     continue;
                 }
 
@@ -613,8 +653,8 @@ impl RegexParser<'_> {
                 let mut overlapping_repeated_runs = false;
                 'pairs: for left in 0..repeated.len() {
                     for right in left + 1..repeated.len() {
-                        let (left_position, left_atom, _, _) = &repeated[left];
-                        let (right_position, right_atom, right_quantifier, _) = &repeated[right];
+                        let (left_position, left_atom, _) = &repeated[left];
+                        let (right_position, right_atom, right_quantifier) = &repeated[right];
                         if !polynomial_atoms_overlap(
                             &self.facts[*left_atom],
                             &self.facts[*right_atom],
@@ -659,29 +699,27 @@ impl RegexParser<'_> {
 
                 if risky_quantifier.is_none() && self.scans_from_each_offset {
                     risky_quantifier = (!anchored_at_start)
-                        .then(|| {
-                            repeated
-                                .first()
-                                .map(|(_, _, quantifier_id, _)| *quantifier_id)
-                        })
+                        .then(|| repeated.first().map(|(_, _, quantifier_id)| *quantifier_id))
                         .flatten();
                 }
 
                 if let Some(quantifier) = risky_quantifier {
-                    self.pending_risks.push((
+                    context.push_risk(
+                        &mut self.pending_risks,
                         NormalizedKind::RegexRiskPolynomial,
                         quantifier,
                         self.facts[quantifier].start,
                         self.facts[quantifier].end,
                         if overlapping_repeated_runs {
-                            "overlapping-repeated-runs".to_owned()
+                            "overlapping-repeated-runs"
                         } else {
-                            "unanchored-repeated-run-before-end-anchor".to_owned()
+                            "unanchored-repeated-run-before-end-anchor"
                         },
-                    ));
+                    )?;
                 }
             }
         }
+        Ok(())
     }
 
     pub(super) fn has_rejecting_suffix(&self, repeated_group: usize) -> bool {
@@ -791,15 +829,19 @@ impl RegexParser<'_> {
         }
     }
 
-    pub(super) fn classify_redos(&mut self) {
+    pub(super) fn classify_redos(
+        &mut self,
+        context: &mut ParserContext<'_>,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
+        use crate::analyzer::structural::admission::try_push;
         if self.incomplete.is_some() {
-            return;
+            return Ok(());
         }
-        let groups = (0..self.facts.len())
-            .filter(|&id| self.facts[id].kind == NormalizedKind::RegexGroup)
-            .collect::<Vec<_>>();
         let mut repeated_groups = Vec::new();
-        for group in groups {
+        for group in 0..self.facts.len() {
+            if self.facts[group].kind != NormalizedKind::RegexGroup {
+                continue;
+            }
             let Some(sequence) = self.facts.iter().position(|fact| {
                 fact.kind == NormalizedKind::RegexSequence && fact.parent == Some(group)
             }) else {
@@ -819,11 +861,20 @@ impl RegexParser<'_> {
             if quantifier.possessive {
                 continue;
             }
-            repeated_groups.push((group, sequence, outer_quantifier));
+            try_push(
+                &mut repeated_groups,
+                (group, sequence, outer_quantifier),
+                context.admission,
+            )?;
         }
         if repeated_groups.len() > MAX_REDOSE_GROUPS {
-            self.mark_incomplete(0, self.chars.len(), "redos-group-budget");
-            return;
+            self.mark_incomplete_admitted(
+                0,
+                self.chars.len(),
+                "redos-group-budget",
+                context.admission,
+            )?;
+            return Ok(());
         }
         let mut relation_budget = MAX_NFA_PRODUCT_PAIRS;
         for (group, sequence, outer_quantifier) in repeated_groups {
@@ -838,35 +889,58 @@ impl RegexParser<'_> {
                 + 1;
             if branch_count > 1 {
                 if branch_count > MAX_REDOSE_ALTERNATIVES {
-                    self.mark_incomplete(
+                    self.mark_incomplete_admitted(
                         self.facts[group].start,
                         self.facts[group].end,
                         "redos-alternative-budget",
-                    );
+                        context.admission,
+                    )?;
                     continue;
                 }
                 if !self.syntax.case_folding_is_complete(self.flags) {
-                    self.mark_incomplete(
+                    self.mark_incomplete_admitted(
                         self.facts[group].start,
                         self.facts[group].end,
                         "redos-unicode-casefold-bound",
-                    );
+                        context.admission,
+                    )?;
                 }
-                let branches = (0..branch_count)
-                    .map(|branch| RegexNfa::compile(&self.facts, sequence, Some(branch)))
-                    .collect::<Result<Vec<_>, _>>();
-                let repeated = RegexNfa::compile(&self.facts, sequence, None)
-                    .and_then(RegexNfa::positive_closure);
-                match (branches, repeated) {
-                    (Ok(branches), Ok(repeated)) => {
+                let mut branches = Vec::new();
+                let mut branch_error = None;
+                for branch in 0..branch_count {
+                    match RegexNfa::compile_admitted(
+                        &self.facts,
+                        sequence,
+                        Some(branch),
+                        context.admission,
+                    )? {
+                        Ok(nfa) => try_push(&mut branches, nfa, context.admission)?,
+                        Err(error) => {
+                            branch_error = Some(error);
+                            break;
+                        }
+                    }
+                }
+                let repeated = match RegexNfa::compile_admitted(
+                    &self.facts,
+                    sequence,
+                    None,
+                    context.admission,
+                )? {
+                    Ok(nfa) => nfa.positive_closure_admitted(context.admission)?,
+                    Err(error) => Err(error),
+                };
+                match (branch_error, repeated) {
+                    (None, Ok(repeated)) => {
                         let mut overlap = false;
                         let mut budget_exceeded = false;
                         'pairs: for left in 0..branches.len() {
                             for right in left + 1..branches.len() {
-                                match branches[left].intersects_on_nonempty_string(
+                                match branches[left].intersects_on_nonempty_string_admitted(
                                     &branches[right],
                                     &mut relation_budget,
-                                ) {
+                                    context.admission,
+                                )? {
                                     Ok(true) => {
                                         overlap = true;
                                         break 'pairs;
@@ -880,11 +954,12 @@ impl RegexParser<'_> {
                                         "product comparison only rejects bounded automata"
                                     ),
                                 }
-                                match branches[left].has_repartitioned_prefix(
+                                match branches[left].has_repartitioned_prefix_admitted(
                                     &branches[right],
                                     &repeated,
                                     &mut relation_budget,
-                                ) {
+                                    context.admission,
+                                )? {
                                     Ok(true) => {
                                         overlap = true;
                                         break 'pairs;
@@ -898,11 +973,12 @@ impl RegexParser<'_> {
                                         "prefix comparison only rejects bounded automata"
                                     ),
                                 }
-                                match branches[right].has_repartitioned_prefix(
+                                match branches[right].has_repartitioned_prefix_admitted(
                                     &branches[left],
                                     &repeated,
                                     &mut relation_budget,
-                                ) {
+                                    context.admission,
+                                )? {
                                     Ok(true) => {
                                         overlap = true;
                                         break 'pairs;
@@ -920,30 +996,33 @@ impl RegexParser<'_> {
                         }
                         if overlap && self.has_rejecting_suffix(group) {
                             risk_found = true;
-                            self.pending_risks.push((
+                            context.push_risk(
+                                &mut self.pending_risks,
                                 NormalizedKind::RegexRiskExponential,
                                 outer_quantifier,
                                 self.facts[outer_quantifier].start,
                                 self.facts[outer_quantifier].end,
-                                "overlapping-repeated-alternatives".to_owned(),
-                            ));
+                                "overlapping-repeated-alternatives",
+                            )?;
                         }
                         if budget_exceeded {
-                            self.mark_incomplete(
+                            self.mark_incomplete_admitted(
                                 self.facts[group].start,
                                 self.facts[group].end,
                                 "redos-nfa-product-budget",
-                            );
+                                context.admission,
+                            )?;
                         }
                     }
-                    (Err(error), _) | (_, Err(error)) => self.mark_incomplete(
+                    (Some(error), _) | (None, Err(error)) => self.mark_incomplete_admitted(
                         self.facts[group].start,
                         self.facts[group].end,
                         match error {
                             NfaError::Unsupported => "redos-nfa-unsupported",
                             NfaError::Budget => "redos-nfa-state-budget",
                         },
-                    ),
+                        context.admission,
+                    )?,
                 }
             }
             let has_backtracking_child = (0..self.facts.len()).any(|candidate| {
@@ -956,39 +1035,52 @@ impl RegexParser<'_> {
             });
             if has_backtracking_child && !risk_found {
                 if !self.syntax.case_folding_is_complete(self.flags) {
-                    self.mark_incomplete(
+                    self.mark_incomplete_admitted(
                         self.facts[group].start,
                         self.facts[group].end,
                         "redos-unicode-casefold-bound",
-                    );
+                        context.admission,
+                    )?;
                 }
-                match RegexNfa::compile(&self.facts, group, None)
-                    .and_then(|nfa| nfa.has_pumpable_fork(&mut relation_budget))
-                {
+                let result = match RegexNfa::compile_admitted(
+                    &self.facts,
+                    group,
+                    None,
+                    context.admission,
+                )? {
+                    Ok(nfa) => {
+                        nfa.has_pumpable_fork_admitted(&mut relation_budget, context.admission)?
+                    }
+                    Err(error) => Err(error),
+                };
+                match result {
                     Ok(true)
                         if self.has_rejecting_suffix(group)
                             && !self.suffix_is_covered_by_repeated_body(group) =>
                     {
-                        self.pending_risks.push((
+                        context.push_risk(
+                            &mut self.pending_risks,
                             NormalizedKind::RegexRiskExponential,
                             outer_quantifier,
                             self.facts[outer_quantifier].start,
                             self.facts[outer_quantifier].end,
-                            "overlapping-nfa-cycles".to_owned(),
-                        ));
+                            "overlapping-nfa-cycles",
+                        )?;
                     }
                     Ok(_) => {}
-                    Err(error) => self.mark_incomplete(
+                    Err(error) => self.mark_incomplete_admitted(
                         self.facts[group].start,
                         self.facts[group].end,
                         match error {
                             NfaError::Unsupported => "redos-nfa-unsupported",
                             NfaError::Budget => "redos-nfa-product-budget",
                         },
-                    ),
+                        context.admission,
+                    )?,
                 }
             }
         }
+        Ok(())
     }
 
     pub(super) fn is_descendant(&self, mut fact: usize, ancestor: usize) -> bool {
@@ -1001,23 +1093,34 @@ impl RegexParser<'_> {
         false
     }
 
-    pub(super) fn append_pending_facts(&mut self) {
+    pub(super) fn append_pending_facts(
+        &mut self,
+        context: &mut ParserContext<'_>,
+    ) -> Result<(), crate::execution_memory_budget::MemoryBudgetExceeded> {
         for (kind, parent, start, end, reason) in std::mem::take(&mut self.pending_risks) {
             if self.facts.len() >= MAX_PATTERN_FACTS - 1 {
                 self.exceeded = true;
                 break;
             }
-            self.add_fact(kind, start, end, Some(parent), Some(reason), None);
+            self.add_fact_admitted(
+                kind,
+                (start, end),
+                Some(parent),
+                Some(reason),
+                None,
+                context.admission,
+            )?;
         }
         if let Some((start, end, reason)) = self.incomplete.take() {
-            self.add_fact(
+            self.add_fact_admitted(
                 NormalizedKind::RegexIncomplete,
-                start,
-                end,
+                (start, end),
                 Some(0),
                 Some(reason),
                 None,
-            );
+                context.admission,
+            )?;
         }
+        Ok(())
     }
 }

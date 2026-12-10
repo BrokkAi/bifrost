@@ -203,6 +203,7 @@ fn admitted_fragment_context_survives_primary_siblings_and_cancellation() {
             seed.kind,
             SourceMappingId::new(0),
             EvidenceId::new(0),
+            ProcedureSemanticsParts::may_replace_properties(),
         );
         let ProcedureLoweringStart {
             mut builder,

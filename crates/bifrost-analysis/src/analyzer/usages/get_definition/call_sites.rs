@@ -155,6 +155,11 @@ pub fn exact_call_reference_for_call(
                     ));
                 }
                 let callee = callee_node_for_call(node, language)?;
+                let callee = if language == Language::Cpp {
+                    brokk_bifrost_cpp::graph::resolver::cpp_member_call_callee(callee)
+                } else {
+                    callee
+                };
                 return Some(match call_reference_leaf(callee, language) {
                     Some(leaf) => ExactCallReference::Resolvable(node_range(leaf)),
                     None if matches!(
@@ -988,6 +993,50 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon("#19257: wrapped JS/TS call spans lost their callee")]
+    fn exact_jsts_wrapped_call_spans() {
+        for (language, path, cases) in [
+            (
+                Language::JavaScript,
+                "calls.js",
+                vec![
+                    ("(f /* comment */)()", Some("f")),
+                    ("(obj.m)()", Some("m")),
+                    ("(0, obj.m)()", None),
+                    ("(a, f)()", None),
+                ],
+            ),
+            (
+                Language::TypeScript,
+                "calls.ts",
+                vec![
+                    ("(f /* comment */)()", Some("f")),
+                    ("(f as Fn)()", Some("f")),
+                    ("(f satisfies Fn)()", Some("f")),
+                    ("(<Fn>f)()", Some("f")),
+                    ("(((f as Fn) satisfies Fn))()", Some("f")),
+                    ("(obj.m as Fn)()", Some("m")),
+                    ("new (C as any)()", Some("C")),
+                    ("(f!)()", None),
+                    ("(f as )()", None),
+                    ("(f @)()", None),
+                ],
+            ),
+        ] {
+            for (source, expected) in cases {
+                let tree = parse_tree_for_language(&file(path), language, source).unwrap();
+                let actual =
+                    call_reference_range_for_call(&tree, language, &byte_range(source, source));
+                assert_eq!(
+                    actual.map(|r| &source[r.start_byte..r.end_byte]),
+                    expected,
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn exact_rust_turbofish_call_span_uses_the_wrapped_function() {
         let source = "fn leaf<T>() {}\nstruct Worker;\nimpl Worker { fn make<T>(&self) {} }\nfn caller(worker: Worker) { leaf::<u8>(); worker.make::<u8>(); }\n";
         let file = file("lib.rs");
@@ -1032,6 +1081,26 @@ mod tests {
                 "wrong exact C++ callee for `{call}`"
             );
         }
+    }
+
+    #[test]
+    fn exact_cpp_parenthesized_member_call_reference() {
+        let source = "void f(S obj) { (obj.method)(1); ((/* comment */ obj.method))(1); }";
+        let tree = parse_tree_for_language(&file("calls.cpp"), Language::Cpp, source).unwrap();
+        let reference = call_reference_range_for_call(
+            &tree,
+            Language::Cpp,
+            &byte_range(source, "(obj.method)(1)"),
+        )
+        .expect("member reference");
+        assert_eq!(&source[reference.start_byte..reference.end_byte], "method");
+        let reference = call_reference_range_for_call(
+            &tree,
+            Language::Cpp,
+            &byte_range(source, "((/* comment */ obj.method))(1)"),
+        )
+        .expect("commented member reference");
+        assert_eq!(&source[reference.start_byte..reference.end_byte], "method");
     }
 
     #[test]

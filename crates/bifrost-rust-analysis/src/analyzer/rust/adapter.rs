@@ -17,9 +17,7 @@ use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 use brokk_bifrost_core::analyzer::model::PackageAnchor;
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
-use brokk_bifrost_rust::adapter::{
-    RUST_COGNITIVE_CONFIG, RUST_FILE_EXTENSION, rust_extract_call_receiver,
-};
+use brokk_bifrost_rust::adapter::{RUST_COGNITIVE_CONFIG, RUST_FILE_EXTENSION};
 use brokk_bifrost_rust::declarations::{
     parse_rust_file_with, rust_file_package_fq_with, rust_package_name_with,
     rust_semantic_package_fq,
@@ -70,7 +68,7 @@ impl RustAdapter {
         let budget = RetentionBudget::for_tests();
         Self::new(
             Arc::new(RustCrateNamingCaches::new(&budget)),
-            Arc::new(RustLexicalCaches::new(&budget)),
+            RustLexicalCaches::shared_for_budget(&budget),
         )
     }
 
@@ -82,7 +80,107 @@ impl RustAdapter {
 static RUST_SEMANTIC_LOWERER: crate::analyzer::rust::semantic::RustSemanticLowerer =
     crate::analyzer::rust::semantic::RustSemanticLowerer;
 
+pub(super) struct SelectedManifestSource(
+    pub Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
+);
+struct SelectedManifestView<'a>(
+    Box<dyn brokk_bifrost_core::analyzer::project::SelectedConfigurationView + 'a>,
+);
+impl brokk_bifrost_rust::crate_naming::RustManifestSource for SelectedManifestView<'_> {
+    fn observed_unavailable(&self) -> bool {
+        self.0.observed_unavailable()
+    }
+    fn lists_path(&self, file: &ProjectFile) -> bool {
+        self.0.lists_path(file.rel_path())
+    }
+    fn bytes(&self, file: &ProjectFile) -> std::io::Result<Option<Vec<u8>>> {
+        self.0.bytes(file.rel_path())
+    }
+}
+impl brokk_bifrost_rust::crate_naming::RustManifestSource for SelectedManifestSource {
+    fn selected_failure_counter(
+        &self,
+    ) -> Option<&brokk_bifrost_core::analyzer::configuration::SelectedFailureCounter> {
+        self.0.selected_failure_counter()
+    }
+    fn fill(&self) -> Option<Box<dyn brokk_bifrost_rust::crate_naming::RustManifestSource + '_>> {
+        self.0.selected_configuration_view().map(|view| {
+            Box::new(SelectedManifestView(view))
+                as Box<dyn brokk_bifrost_rust::crate_naming::RustManifestSource>
+        })
+    }
+    fn lists_path(&self, file: &ProjectFile) -> bool {
+        self.0.selected_configuration_lists_path(file.rel_path())
+    }
+    fn retained_bytes(&self) -> usize {
+        self.0.selected_configuration_retained_bytes()
+    }
+    fn bytes(&self, file: &ProjectFile) -> std::io::Result<Option<Vec<u8>>> {
+        self.0.selected_configuration_bytes(file.rel_path())
+    }
+}
+
 impl LanguageAdapter for RustAdapter {
+    fn has_structural_item_regions(&self) -> bool {
+        true
+    }
+
+    fn structural_unread_item_regions(
+        &self,
+        facts: &brokk_bifrost_core::analyzer::parsed_file::ParsedSourceFacts,
+    ) -> Vec<brokk_bifrost_core::analyzer::Range> {
+        brokk_bifrost_rust::declarations::rust_structural_unread_item_regions(facts)
+    }
+
+    fn stored_structural_unread_item_regions(
+        &self,
+        store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+        oid: git2::Oid,
+        generation: brokk_bifrost_analysis::analyzer::store::GenerationId,
+        source: &str,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Result<
+        Option<Vec<brokk_bifrost_core::analyzer::Range>>,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        let Some(spans) = store.rust_unread_item_macro_spans(oid, generation, keep_going)? else {
+            return Ok(None);
+        };
+        if spans.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let lines = brokk_bifrost_core::text_utils::compute_line_starts(source);
+        Ok(Some(
+            spans
+                .into_iter()
+                .map(
+                    |(start_byte, end_byte)| brokk_bifrost_core::analyzer::Range {
+                        start_byte,
+                        end_byte,
+                        start_line: brokk_bifrost_core::text_utils::line_column_for_offset(
+                            source, &lines, start_byte,
+                        )
+                        .0,
+                        end_line: brokk_bifrost_core::text_utils::line_column_for_offset(
+                            source, &lines, end_byte,
+                        )
+                        .0,
+                    },
+                )
+                .collect(),
+        ))
+    }
+
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_semantic::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        Some(
+            brokk_bifrost_semantic::analyzer::semantic::service::ParseTimeSemanticLowerer::new(
+                &RUST_SEMANTIC_LOWERER,
+            ),
+        )
+    }
+
     fn local_test_evidence_proves_production(&self) -> bool {
         // An external module can be gated by cfg(test) in its declaring parent.
         false
@@ -92,18 +190,6 @@ impl LanguageAdapter for RustAdapter {
         &self,
         project: Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
     ) -> Option<Self> {
-        struct SelectedManifestSource(Arc<dyn brokk_bifrost_core::analyzer::project::Project>);
-        impl brokk_bifrost_rust::crate_naming::RustManifestSource for SelectedManifestSource {
-            fn lists_path(&self, file: &ProjectFile) -> bool {
-                self.0.selected_configuration_lists_path(file.rel_path())
-            }
-            fn retained_bytes(&self) -> usize {
-                self.0.selected_configuration_retained_bytes()
-            }
-            fn bytes(&self, file: &ProjectFile) -> std::io::Result<Option<Vec<u8>>> {
-                self.0.selected_configuration_bytes(file.rel_path())
-            }
-        }
         let source = Arc::new(SelectedManifestSource(project));
         Some(Self::new(
             Arc::new(self.naming.for_source(source)),
@@ -113,7 +199,7 @@ impl LanguageAdapter for RustAdapter {
 
     fn record_file_identity_inputs(
         &self,
-        analyzer: &brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer<Self>,
+        analyzer: &brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzerCore,
         file: &ProjectFile,
     ) {
         if file
@@ -151,9 +237,13 @@ impl LanguageAdapter for RustAdapter {
         }
     }
 
+    fn supports_cross_file_children(&self) -> bool {
+        true
+    }
+
     fn cross_file_children(
         &self,
-        analyzer: &brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer<Self>,
+        analyzer: &brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzerCore,
         owner: &brokk_bifrost_core::analyzer::model::CodeUnit,
         limit: usize,
     ) -> Option<brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::CrossFileChildren> {
@@ -197,13 +287,15 @@ impl LanguageAdapter for RustAdapter {
             read.read(
                 "reading resolved impl children",
                 |store, oid, generation, adapter| {
-                    let found = store.rust_impl_children(
+                    let found = brokk_bifrost_analysis::analyzer::store::AnalyzerStoreRustGoApi::rust_impl_children(
+                        store,
                         oid,
                         generation,
                         analyzer.selected_workspace_snapshots().as_ref(),
                         adapter,
                         owner,
                         limit,
+                        analyzer.project().root(),
                     )?;
                     for key in found.placement_reads {
                         analyzer.record_read_key(key);
@@ -214,7 +306,7 @@ impl LanguageAdapter for RustAdapter {
                         });
                     let mut children = Vec::with_capacity(found.rows.len());
                     for row in found.rows {
-                        let rel_path = row.candidate.rel_path.clone();
+                        let rel_path = row.rel_path.clone();
                         if let Some(overlay) = placement_overlay.as_deref()
                             && (overlay.invalidates_file(std::path::Path::new(&rel_path))
                                 || overlay.invalidates_topology(Some(row.impl_crate_key)))
@@ -222,13 +314,7 @@ impl LanguageAdapter for RustAdapter {
                             complete = false;
                             continue;
                         }
-                        let physical =
-                            brokk_bifrost_analysis::analyzer::store::hydrate_mounted_candidate(
-                                adapter,
-                                analyzer.project().root(),
-                                row.candidate.candidate,
-                                row.candidate.rel_path,
-                            )?;
+                        let physical = row.unit?;
                         if let Some(member_read) =
                             analyzer.canonical_source_read(physical.source(), "rust")
                         {
@@ -238,7 +324,7 @@ impl LanguageAdapter for RustAdapter {
                             complete = false;
                             continue;
                         };
-                        let projected = brokk_bifrost_analysis::analyzer::store::rust_crates::declaration_placements::place_declaration(
+                        let projected = analyzer.analyzer_store().place_rust_declaration(
                             adapter,
                             physical,
                             placements,
@@ -268,7 +354,7 @@ impl LanguageAdapter for RustAdapter {
                                 .collect()
                         };
                         if let Ok([unit]) = <[_; 1]>::try_from(matched) {
-                            let entry = (unit, row.candidate.primary_range);
+                            let entry = (unit, row.primary_range);
                             if !children.contains(&entry) {
                                 children.push(entry);
                             }
@@ -328,10 +414,6 @@ impl LanguageAdapter for RustAdapter {
             .ok()
             .map(|document| document.topology_digest())
         }
-    }
-
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        rust_extract_call_receiver(reference)
     }
 
     fn contains_tests(
@@ -395,25 +477,14 @@ impl LanguageAdapter for RustAdapter {
 }
 
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for RustAdapter {
-    fn source_fact_storage(
+    fn source_fact_writer(
         &self,
-    ) -> Option<&'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage>
-    {
-        Some(&crate::analyzer::rust::source_publication::SOURCE_STORAGE)
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
+        Some(brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind::Rust)
     }
 
     fn language(&self) -> Language {
         Language::Rust
-    }
-
-    fn parse_time_semantic_lowerer(
-        &self,
-    ) -> Option<brokk_bifrost_semantic::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        Some(
-            brokk_bifrost_semantic::analyzer::semantic::service::ParseTimeSemanticLowerer::new(
-                &RUST_SEMANTIC_LOWERER,
-            ),
-        )
     }
 
     /// `parse_rust_file` fills none of the language-specific families: Rust

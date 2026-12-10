@@ -159,12 +159,14 @@ impl KotlinDiagnosticCollector<'_> {
         if name.is_empty() {
             return;
         }
+        let range = node_range(node, self.line_starts);
+        // By bytes, not lines: a member can share a line with a nested class
+        // that closes before the reference.
         let scope_owners = self
             .owners
-            .enclosing_code_unit_for_lines(
+            .enclosing_code_unit(
                 self.file,
-                node.start_position().row,
-                node.end_position().row,
+                &brokk_bifrost_core::analyzer::tree_walk::node_range(node),
             )
             .map(|owner| kotlin_scope_owners_for(self.kotlin, token, &owner, self.realm))
             .unwrap_or_default();
@@ -175,7 +177,6 @@ impl KotlinDiagnosticCollector<'_> {
         };
         let proof =
             kotlin_type_name_proof(self.kotlin, token, &scope, &name, self.realm, self.model);
-        let range = node_range(node, self.line_starts);
         if record_jvm_name_proof(&mut self.report, range, proof, || {
             (
                 SemanticDiagnosticDomain::Type { name: name.clone() },

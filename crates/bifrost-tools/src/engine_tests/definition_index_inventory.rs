@@ -9,10 +9,10 @@ use brokk_bifrost_analysis::analyzer::read_ledger::IndexFamily;
 use brokk_bifrost_analysis::analyzer::read_verification::WorkspaceFactIndex;
 use brokk_bifrost_analysis::analyzer::store::js_ts_resolution_producer_support::parsed_fixture_state;
 use brokk_bifrost_analysis::analyzer::store::{
-    AnalyzerStore, DefinitionIndexCandidate, DefinitionInventoryState, ListedSnapshots,
+    ConcreteAnalyzerStore, DefinitionIndexCandidate, DefinitionInventoryState, ListedSnapshots,
     WorkspaceFileDefinitionInventory, WorkspaceFileRow, WorkspaceId,
 };
-use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
+use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
 use brokk_bifrost_analysis::analyzer::store_bridge::parsed_blob::prepare_parsed_blob;
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::gitblob::BlobKey;
@@ -24,9 +24,8 @@ use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 use brokk_bifrost_core::analyzer::model::{Language, ProjectFile};
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::MutableGenerationProject;
 use brokk_bifrost_core::analyzer::project::{
-    OverlayProject, Project, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    Project, WorkspaceFileOmission, WorkspaceFileOmissionReason,
 };
-use brokk_bifrost_cpp_analysis::analyzer::cpp::adapter::CppAdapter;
 use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
 use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
 use brokk_bifrost_python_analysis::analyzer::python::PythonAdapter;
@@ -65,8 +64,9 @@ fn project(language: Language, files: &[(&str, &str)]) -> (tempfile::TempDir, Ar
 }
 
 fn persisted<A: LanguageAdapter>(project: Arc<dyn Project>, adapter: A) -> TreeSitterAnalyzer<A> {
-    let store = AnalyzerStore::open_persistent(&project.root().join("analyzer.db")).unwrap();
-    let context = store_context_from_store(project.as_ref(), store, false);
+    let store =
+        ConcreteAnalyzerStore::open_persistent(&project.root().join("analyzer.db")).unwrap();
+    let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
     TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         project,
         adapter,
@@ -119,10 +119,11 @@ fn index_candidates<A: LanguageAdapter>(
     family: IndexFamily,
     key: &[u8],
 ) -> Option<Vec<DefinitionIndexCandidate>> {
-    analyzer
-        .analyzer_store()
-        .index_blob_candidates_for_key_at(&analyzer.workspace_listing_proof(), lang, family, key)
-        .unwrap()
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .index_blob_candidates_for_key_at(&analyzer.workspace_listing_proof(), lang, family, key)
+    .unwrap()
 }
 
 /// The paths among the enumerator's candidates whose own visitor keys include
@@ -277,7 +278,7 @@ fn inventory_candidates_cover_every_key_the_visitor_emits() {
         "a language with no selected revision must remain unknown"
     );
     let (_temp, go) = project(Language::Go, GO);
-    let analyzer = listed(persisted(Arc::clone(&go), GoAdapter));
+    let analyzer = listed(persisted(Arc::clone(&go), GoAdapter::default()));
     families.extend(assert_inventory_matches_visitor(
         &analyzer,
         go.root(),
@@ -344,20 +345,21 @@ fn bounded_fqn_mount_constraints_preserve_unknown_inventory_and_limits() {
     assert_eq!(candidates[0].mounted_path, PathBuf::from("pkg/a.py"));
     let mut remaining = 100;
     let mut checks = 0;
-    let stopped = analyzer
-        .analyzer_store()
-        .index_blob_candidates_for_key_at_limited(
-            &analyzer.workspace_listing_proof(),
-            "python",
-            IndexFamily::DefinitionExact,
-            b"pkg.a.C",
-            &mut remaining,
-            || {
-                checks += 1;
-                checks < 7
-            },
-        )
-        .unwrap();
+    let stopped = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .index_blob_candidates_for_key_at_limited(
+        &analyzer.workspace_listing_proof(),
+        "python",
+        IndexFamily::DefinitionExact,
+        b"pkg.a.C",
+        &mut remaining,
+        || {
+            checks += 1;
+            checks < 7
+        },
+    )
+    .unwrap();
     assert!(
         stopped.is_none(),
         "a stopped stream cannot constrain mounts: {stopped:?}"
@@ -435,10 +437,11 @@ fn fail_blob_writes<A: LanguageAdapter>(analyzer: &TreeSitterAnalyzer<A>, lang: 
     } else {
         "DROP TRIGGER inventory_fail_blob_writes".to_string()
     };
-    analyzer
-        .analyzer_store()
-        .conn
-        .execute(move |connection| connection.execute_batch(&sql).unwrap());
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .conn
+    .execute(move |connection| connection.execute_batch(&sql).unwrap());
 }
 
 #[expect(
@@ -448,7 +451,11 @@ fn fail_blob_writes<A: LanguageAdapter>(analyzer: &TreeSitterAnalyzer<A>, lang: 
 fn inventory_states<A: LanguageAdapter>(
     analyzer: &TreeSitterAnalyzer<A>,
 ) -> BTreeMap<String, Option<String>> {
-    let conn = analyzer.analyzer_store().read_conn().unwrap();
+    let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     conn.prepare(
         "SELECT rel_path, definition_inventory_state FROM workspace_file_versions
          WHERE valid_until IS NULL",
@@ -476,7 +483,11 @@ fn java_inventory_excludes_configuration_inputs_and_finds_duplicate_sources() {
     ];
     let (_temp, project) = project(Language::Java, &files);
     let analyzer = listed(persisted(Arc::clone(&project), JavaAdapter));
-    let conn = analyzer.analyzer_store().read_conn().unwrap();
+    let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     let rows = conn.prepare(
         "SELECT rel_path, input_kind, definition_inventory_state FROM workspace_file_versions WHERE valid_until IS NULL",
     ).unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
@@ -582,7 +593,7 @@ fn unpublished_blob_and_incomplete_package_facts_withhold_the_inventory() {
     );
     let (_temp, go) = project(Language::Go, GO);
     commit_all(go.root(), &["a/util.go", "b/util.go", "main.go"]);
-    let analyzer = listed(persisted(Arc::clone(&go), GoAdapter));
+    let analyzer = listed(persisted(Arc::clone(&go), GoAdapter::default()));
     assert_unknown_until_complete(
         analyzer,
         go.root(),
@@ -608,7 +619,11 @@ fn open_version<A: LanguageAdapter>(
     analyzer: &TreeSitterAnalyzer<A>,
     rel_path: &str,
 ) -> (i64, i64) {
-    let conn = analyzer.analyzer_store().read_conn().unwrap();
+    let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     conn.query_row(
         "SELECT file_version_id, valid_from FROM workspace_file_versions
          WHERE valid_until IS NULL AND rel_path = ?1",
@@ -626,7 +641,11 @@ fn name_row_count<A: LanguageAdapter>(
     analyzer: &TreeSitterAnalyzer<A>,
     file_version_id: i64,
 ) -> i64 {
-    let conn = analyzer.analyzer_store().read_conn().unwrap();
+    let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     conn.query_row(
         "SELECT COUNT(*) FROM workspace_file_definition_name_rows WHERE file_version_id = ?1",
         [file_version_id],
@@ -695,7 +714,11 @@ fn set_inventory_state<A: LanguageAdapter>(
         rel_path.to_owned(),
         state.map(str::to_owned),
     );
-    analyzer.analyzer_store().conn.execute(move |connection| {
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .conn
+    .execute(move |connection| {
         connection
             .execute(
                 "UPDATE workspace_file_versions SET definition_inventory_state = ?3
@@ -782,7 +805,7 @@ fn legacy_null_inventory_state_is_refilled_in_place_by_a_digest_equal_sync() {
 fn repairing_a_mounted_blob_withdraws_the_names_until_a_full_sync_refills_them() {
     let (_temp, go) = project(Language::Go, GO);
     commit_all(go.root(), &["a/util.go", "b/util.go", "main.go"]);
-    let analyzer = listed(persisted(Arc::clone(&go), GoAdapter));
+    let analyzer = listed(persisted(Arc::clone(&go), GoAdapter::default()));
     let before = go_make_candidates(&analyzer, go.root()).expect("known workspace");
     let versions =
         ["a/util.go", "b/util.go", "main.go"].map(|path| (path, open_version(&analyzer, path)));
@@ -804,11 +827,13 @@ fn repairing_a_mounted_blob_withdraws_the_names_until_a_full_sync_refills_them()
     );
     // Canonical repair still withdraws every inventory sharing the source.
     let source = go.read_source(&file).unwrap();
-    let state = parsed_fixture_state(&GoAdapter, "a/util.go", &source);
+    let state = parsed_fixture_state(&GoAdapter::default(), "a/util.go", &source);
     crate::engine_tests::repair_parsed_source(
-        analyzer.analyzer_store(),
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        ),
         &BlobKey::unvaried(blob_oid(&source), "go"),
-        &GoAdapter,
+        &GoAdapter::default(),
         &state,
     )
     .unwrap();
@@ -831,7 +856,7 @@ fn repairing_a_mounted_blob_withdraws_the_names_until_a_full_sync_refills_them()
     );
 
     drop(analyzer);
-    let reopened = persisted(Arc::clone(&go), GoAdapter);
+    let reopened = persisted(Arc::clone(&go), GoAdapter::default());
     for (path, version) in versions {
         assert_eq!(
             open_version(&reopened, path),
@@ -856,17 +881,17 @@ fn siblings_of_an_unpublished_blob_become_known_on_the_next_full_sync() {
     let (_temp, go) = project(Language::Go, GO);
     commit_all(go.root(), &["a/util.go", "b/util.go", "main.go"]);
     let unpublished = blob_oid(GO[2].1);
-    let store = AnalyzerStore::open_persistent(&go.root().join("analyzer.db")).unwrap();
+    let store = ConcreteAnalyzerStore::open_persistent(&go.root().join("analyzer.db")).unwrap();
     let sql = format!(
         "CREATE TEMP TRIGGER inventory_fail_one_blob BEFORE INSERT ON blobs WHEN NEW.blob_oid = '{unpublished}' BEGIN SELECT RAISE(FAIL, 'forced unpublished blob'); END;"
     );
     store
         .conn
         .execute(move |connection| connection.execute_batch(&sql).unwrap());
-    let context = store_context_from_store(go.as_ref(), store, false);
+    let context = store_context_from_store(go.as_ref(), std::sync::Arc::new(store), false);
     let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         Arc::clone(&go),
-        GoAdapter,
+        GoAdapter::default(),
         AnalyzerConfig::default(),
         context,
         None,
@@ -887,7 +912,7 @@ fn siblings_of_an_unpublished_blob_become_known_on_the_next_full_sync() {
     assert!(go_make_candidates(&analyzer, go.root()).is_none());
     drop(analyzer);
 
-    let healed = persisted(Arc::clone(&go), GoAdapter);
+    let healed = persisted(Arc::clone(&go), GoAdapter::default());
     for (path, version) in siblings {
         assert_eq!(
             open_version(&healed, path),
@@ -926,15 +951,16 @@ fn refused_sources_and_incomplete_listings_make_the_inventory_unknown() {
         } else {
             ListedSnapshots::default()
         };
-        analyzer
-            .analyzer_store()
-            .index_blob_candidates_for_key_at(
-                &listed,
-                "java",
-                IndexFamily::DefinitionExact,
-                b"no.such.Name",
-            )
-            .unwrap()
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .index_blob_candidates_for_key_at(
+            &listed,
+            "java",
+            IndexFamily::DefinitionExact,
+            b"no.such.Name",
+        )
+        .unwrap()
     };
     assert_eq!(
         store_answer(&analyzer, true),
@@ -956,8 +982,10 @@ fn refused_sources_and_incomplete_listings_make_the_inventory_unknown() {
     // between the control and the incomplete build.
     let constructed = |listing_complete| {
         let (temp, partial) = project(Language::Java, &files[..1]);
-        let store = AnalyzerStore::open_persistent(&partial.root().join("analyzer.db")).unwrap();
-        let mut context = store_context_from_store(partial.as_ref(), store, false);
+        let store =
+            ConcreteAnalyzerStore::open_persistent(&partial.root().join("analyzer.db")).unwrap();
+        let mut context =
+            store_context_from_store(partial.as_ref(), std::sync::Arc::new(store), false);
         context.workspace_snapshot =
             WorkspaceBuildSnapshot::capture(partial.as_ref(), None, &[Language::Java]);
         assert!(context.workspace_snapshot.is_some());
@@ -1002,59 +1030,6 @@ fn refused_sources_and_incomplete_listings_make_the_inventory_unknown() {
     assert_eq!(bounded_names(&control), bounded_names(&incomplete));
 }
 
-#[test]
-#[hardwon("#10325: an overlay on an include-claimed C++ header kept the inventory proof")]
-fn an_overlay_on_an_include_claimed_header_withholds_the_inventory_proof() {
-    // The extensionless header has no language of its own; the C++ analyzer
-    // indexes it only because `main.cc` includes it.
-    let files = [
-        (
-            "main.cc",
-            "#include \"claimed_header\"\nint main() { return 0; }\n",
-        ),
-        ("claimed_header", "struct Item {};\n"),
-    ];
-    let (_temp, cpp) = project(Language::Cpp, &files);
-    let analyzer = listed(persisted(Arc::clone(&cpp), CppAdapter));
-    let header = ProjectFile::new(cpp.root().to_path_buf(), "claimed_header");
-    assert_eq!(header.language(), Language::None);
-    assert!(
-        analyzer.analyzed_files().contains(&header),
-        "the include target must be adopted by the C++ analyzer"
-    );
-    assert!(analyzer.workspace_listing_complete());
-    assert_eq!(
-        index_candidates(
-            &analyzer,
-            "cpp",
-            IndexFamily::DefinitionExact,
-            b"no.such.Name"
-        ),
-        Some(vec![]),
-        "without an overlay the persisted inventory proves absence"
-    );
-
-    let overlay = Arc::new(OverlayProject::new(Arc::clone(&cpp)));
-    assert!(overlay.set(
-        header.abs_path(),
-        "struct Item { int edited; };\n".to_owned()
-    ));
-    let edited = analyzer.clone_with_project(Arc::new(overlay.snapshot()));
-    assert!(
-        !edited.workspace_listing_complete(),
-        "the overlay replaces content the persisted rows describe"
-    );
-    assert_eq!(
-        index_candidates(
-            &edited,
-            "cpp",
-            IndexFamily::DefinitionExact,
-            b"no.such.Name"
-        ),
-        None
-    );
-}
-
 /// The full sync derives names only for files it publishes or refills. A
 /// digest-equal reopen leaves every stored inventory alone, so it reads no unit
 /// tails and holds no per-file name lists.
@@ -1063,10 +1038,11 @@ fn an_overlay_on_an_include_claimed_header_withholds_the_inventory_proof() {
 fn an_unchanged_reopen_reads_unit_tails_only_for_files_it_refills() {
     let (_temp, java) = project(Language::Java, JAVA);
     let tail_reads = |analyzer: &TreeSitterAnalyzer<JavaAdapter>| {
-        analyzer
-            .analyzer_store()
-            .unit_tail_blob_reads
-            .load(std::sync::atomic::Ordering::Relaxed)
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .unit_tail_blob_reads
+        .load(std::sync::atomic::Ordering::Relaxed)
     };
     let first = persisted(Arc::clone(&java), JavaAdapter);
     assert_eq!(
@@ -1107,6 +1083,7 @@ fn an_unchanged_reopen_reads_unit_tails_only_for_files_it_refills() {
 )]
 fn listing_omissions_that_can_hide_a_source_make_the_inventory_unknown() {
     let omission = |path: &str, reason| WorkspaceFileOmission {
+        link_target: None,
         path: PathBuf::from(path),
         reason,
         bounded: None,
@@ -1149,7 +1126,9 @@ fn listing_omissions_that_can_hide_a_source_make_the_inventory_unknown() {
     for reason in [
         WorkspaceFileOmissionReason::WalkError,
         WorkspaceFileOmissionReason::NonUtf8GitPath,
+        WorkspaceFileOmissionReason::NonUtf8Directory,
         WorkspaceFileOmissionReason::Unknown,
+        WorkspaceFileOmissionReason::NotSelected,
         WorkspaceFileOmissionReason::SymlinkToDirectory,
         WorkspaceFileOmissionReason::UnreadableSymlink,
     ] {
@@ -1223,6 +1202,7 @@ fn a_listing_proof_names_only_the_snapshots_its_own_sync_published() {
     // The first build's listing reports a walk error: its snapshot can be
     // missing a whole source.
     project.set_omissions(vec![WorkspaceFileOmission {
+        link_target: None,
         path: PathBuf::from("pkg/Hidden.java"),
         reason: WorkspaceFileOmissionReason::WalkError,
         bounded: None,
@@ -1328,17 +1308,18 @@ fn state_of<A: LanguageAdapter>(
     lang: &str,
     rel_path: &str,
 ) -> (i64, Option<String>) {
-    analyzer
-        .analyzer_store()
-        .read_conn()
-        .unwrap()
-        .query_row(
-            "SELECT file_version_id, definition_inventory_state FROM workspace_file_versions
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .read_conn()
+    .unwrap()
+    .query_row(
+        "SELECT file_version_id, definition_inventory_state FROM workspace_file_versions
              WHERE valid_until IS NULL AND lang = ?1 AND rel_path = ?2",
-            [lang, rel_path],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap()
+        [lang, rel_path],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
 }
 
 /// The C reading of a header is published by the content-reading sync, which
@@ -1574,6 +1555,7 @@ fn an_omission_only_update_withdraws_a_java_listing_proof() {
         Some(Vec::new())
     );
     project.set_omissions(vec![WorkspaceFileOmission {
+        link_target: None,
         path: PathBuf::from("hidden"),
         reason: WorkspaceFileOmissionReason::SymlinkToDirectory,
         bounded: None,
@@ -1595,6 +1577,7 @@ fn an_omission_only_update_withdraws_a_java_listing_proof() {
 
 fn hiding_omission() -> WorkspaceFileOmission {
     WorkspaceFileOmission {
+        link_target: None,
         path: PathBuf::from("hidden"),
         reason: WorkspaceFileOmissionReason::SymlinkToDirectory,
         bounded: None,
@@ -1676,7 +1659,7 @@ fn an_omission_that_disappears_restores_the_proof_a_cold_build_grants() {
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
 fn selected_content_publication_promotes_a_version_that_waited_for_its_blob() {
-    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
     let source = "class Owner { void run() {} }\n";
     let generation = store
         .ensure_language_epoch_value("java", "publication-test-v1")
@@ -1711,7 +1694,7 @@ fn selected_content_publication_promotes_a_version_that_waited_for_its_blob() {
             None,
         )
         .unwrap();
-    let state = |store: &AnalyzerStore| -> Option<String> {
+    let state = |store: &ConcreteAnalyzerStore| -> Option<String> {
         store
             .read_conn()
             .unwrap()
@@ -1762,7 +1745,11 @@ fn stored_names<A: LanguageAdapter>(
     analyzer: &TreeSitterAnalyzer<A>,
     rel_path: &str,
 ) -> Vec<String> {
-    let conn = analyzer.analyzer_store().read_conn().unwrap();
+    let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
     conn.prepare(
         "SELECT rows.exact_fqn FROM workspace_file_definition_name_rows AS rows
          JOIN workspace_file_versions AS fv ON fv.file_version_id = rows.file_version_id
@@ -1830,7 +1817,7 @@ fn a_go_module_path_edit_never_serves_the_old_names_as_a_proven_absence() {
     // A: edit go.mod, report it to `update`.
     let (_temp, go) = project(Language::Go, &files);
     commit_all(go.root(), &["go.mod", "pkg/a.go"]);
-    let analyzer = listed(persisted(Arc::clone(&go), GoAdapter));
+    let analyzer = listed(persisted(Arc::clone(&go), GoAdapter::default()));
     check("A before", &analyzer, false);
     write_new(go.root());
     let updated = analyzer.update(&BTreeSet::from([ProjectFile::new(
@@ -1845,11 +1832,11 @@ fn a_go_module_path_edit_never_serves_the_old_names_as_a_proven_absence() {
     // B: go.mod edited with no report, then a reopen on the same database.
     let (_temp_b, go_b) = project(Language::Go, &files);
     commit_all(go_b.root(), &["go.mod", "pkg/a.go"]);
-    let analyzer_b = listed(persisted(Arc::clone(&go_b), GoAdapter));
+    let analyzer_b = listed(persisted(Arc::clone(&go_b), GoAdapter::default()));
     check("B before", &analyzer_b, false);
     drop(analyzer_b);
     write_new(go_b.root());
-    let reopened = persisted(Arc::clone(&go_b), GoAdapter);
+    let reopened = persisted(Arc::clone(&go_b), GoAdapter::default());
     check("B reopened (constructor)", &reopened, true);
     let reopened = listed(reopened);
     check("B reopened + update_all", &reopened, true);
@@ -1860,7 +1847,7 @@ fn a_go_module_path_edit_never_serves_the_old_names_as_a_proven_absence() {
         &[("go.mod", GO_MOD_NEW), ("pkg/a.go", GO_FOO)],
     );
     commit_all(go_c.root(), &["go.mod", "pkg/a.go"]);
-    let fresh = listed(persisted(Arc::clone(&go_c), GoAdapter));
+    let fresh = listed(persisted(Arc::clone(&go_c), GoAdapter::default()));
     check("C fresh", &fresh, true);
     assert_eq!(
         stored_names(&fresh, "pkg/a.go"),
@@ -1872,4 +1859,61 @@ fn a_go_module_path_edit_never_serves_the_old_names_as_a_proven_absence() {
     );
 
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[hardwon("#17352: a non-UTF-8 directory can hide source of every language")]
+fn real_non_utf8_listing_controls_each_language_inventory() {
+    use brokk_bifrost_core::analyzer::project::MultiRootProject;
+    use std::os::unix::ffi::OsStrExt;
+
+    for (name, directory, java_incomplete, python_incomplete) in [
+        (b"pkg\xff".as_slice(), true, true, true),
+        (b"x\xff.py", false, false, true),
+        (b"n\xff", false, false, false),
+    ] {
+        for java in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let src = root.join("src");
+            let other = root.join("other");
+            std::fs::create_dir(&src).unwrap();
+            std::fs::create_dir(&other).unwrap();
+            std::fs::write(src.join("Keep.java"), "class Keep {}\n").unwrap();
+            std::fs::write(src.join("keep.py"), "def target(): pass\n").unwrap();
+            let raw = src.join(std::ffi::OsStr::from_bytes(name));
+            if directory {
+                std::fs::create_dir(&raw).unwrap();
+                std::fs::write(raw.join("Hidden.java"), "class Hidden {}\n").unwrap();
+            } else {
+                std::fs::write(&raw, "").unwrap();
+            }
+            let project: Arc<dyn Project> =
+                Arc::new(MultiRootProject::new(vec![src, other]).unwrap());
+            let inventory = if java {
+                listed(persisted(Arc::clone(&project), JavaAdapter)).indexed_source_files()
+            } else {
+                let first = ProjectFile::new(project.root(), "src/keep.py");
+                listed(persisted(
+                    Arc::clone(&project),
+                    PythonAdapter::for_test_file(&first),
+                ))
+                .indexed_source_files()
+            };
+            assert!(
+                !inventory.rows.is_empty(),
+                "the analyzer must enumerate a real source: {inventory:?}"
+            );
+            assert_eq!(
+                inventory.complete,
+                !(if java {
+                    java_incomplete
+                } else {
+                    python_incomplete
+                }),
+                "{name:?} java={java}: {inventory:?}"
+            );
+        }
+    }
 }

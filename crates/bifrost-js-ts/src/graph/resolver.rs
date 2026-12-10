@@ -1,6 +1,6 @@
 use crate::graph::common::language_for_target_filtered;
 use crate::graph::source::export_index_from_source_facts;
-use crate::imports::resolve_js_ts_module_specifier;
+use crate::imports::{JS_TS_RESOLUTION_LANGUAGES, resolve_js_ts_module_specifier};
 pub use crate::parse::tree_sitter_language_for;
 use crate::providers::JsTsSource;
 use crate::syntax::{JsTsImportBinder, JsTsLexicalBindingIndex, slice};
@@ -143,7 +143,13 @@ pub fn build_jsts_usage_index_with_cancellation(
     }
 
     let resolve = |file: &ProjectFile, module_specifier: &str| {
-        resolve_js_ts_module_specifier(file, module_specifier, language, Some(aliases))
+        resolve_js_ts_module_specifier(
+            aliases.project(),
+            file,
+            module_specifier,
+            language,
+            Some(aliases),
+        )
     };
     let ReexportEdges {
         reexport_edges,
@@ -178,6 +184,92 @@ fn is_cancelled(cancellation: Option<&CancellationToken>) -> bool {
 }
 
 impl JsTsUsageIndex {
+    pub fn estimated_retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::retention_budget::RetainedBytes;
+        let file = |f: &ProjectFile| f.retained_bytes() + 64;
+        let named = |f: &ProjectFile, s: &String| file(f) + s.capacity() * 2 + 64;
+        let mut n = std::mem::size_of::<Self>() + 1024;
+        if let IndexInventory::Incomplete(reasons) = &self.inventory {
+            use brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason;
+            n += reasons.capacity() * std::mem::size_of::<QueryIncompleteReason>();
+            for reason in reasons {
+                let path = match reason {
+                    QueryIncompleteReason::WorkspaceFileOmission(omission) => {
+                        // The bounded-tree payload has private, potentially large shared
+                        // allocations. Do not retain an index that cannot weigh it.
+                        if omission.bounded.is_some() {
+                            return usize::MAX;
+                        }
+                        &omission.path
+                    }
+                    QueryIncompleteReason::SourceAdmissionRefusal { path } => path,
+                };
+                n += path.capacity() * 2 + 64;
+            }
+        }
+        n += self.exports_by_file.capacity()
+            * (std::mem::size_of::<(ProjectFile, ExportIndex)>() + 32);
+        n += self
+            .exports_by_file
+            .iter()
+            .map(|(k, v)| file(k) + v.retained_bytes())
+            .sum::<usize>();
+        n += self.binders_by_file.capacity()
+            * (std::mem::size_of::<(ProjectFile, JsTsImportBinder)>() + 32);
+        n += self
+            .binders_by_file
+            .iter()
+            .map(|(k, v)| file(k) + v.retained_bytes())
+            .sum::<usize>();
+        for map in [&self.reexport_edges, &self.direct_reexport_edges] {
+            n += map.capacity()
+                * (std::mem::size_of::<((ProjectFile, String), Vec<(ProjectFile, String)>)>() + 32);
+            n += map
+                .iter()
+                .map(|((f, s), values)| {
+                    named(f, s)
+                        + values.capacity() * std::mem::size_of::<(ProjectFile, String)>()
+                        + values.iter().map(|(f, s)| named(f, s)).sum::<usize>()
+                })
+                .sum::<usize>();
+        }
+        for map in [&self.star_reexports, &self.direct_star_reexports] {
+            n += map.capacity() * (std::mem::size_of::<(ProjectFile, Vec<ProjectFile>)>() + 32);
+            n += map
+                .iter()
+                .map(|(f, values)| {
+                    file(f)
+                        + values.capacity() * std::mem::size_of::<ProjectFile>()
+                        + values.iter().map(file).sum::<usize>()
+                })
+                .sum::<usize>();
+        }
+        n += self.importer_reverse.capacity()
+            * (std::mem::size_of::<(ProjectFile, Vec<ImportEdge>)>() + 32);
+        n += self
+            .importer_reverse
+            .iter()
+            .map(|(f, values)| {
+                file(f)
+                    + values.capacity() * std::mem::size_of::<ImportEdge>()
+                    + values
+                        .iter()
+                        .map(|e| {
+                            file(&e.importer)
+                                + file(&e.target_file)
+                                + e.local_name.capacity() * 2
+                                + match &e.kind {
+                                    ImportEdgeKind::Named(s)
+                                    | ImportEdgeKind::CommonJsRequire(s) => s.capacity() * 2 + 64,
+                                    _ => 0,
+                                }
+                        })
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
+        n
+    }
+
     /// Resolve `exported_name` as exported by `module_files` to concrete local
     /// declarations, following named re-export chains and `export *` barrels.
     pub fn local_bindings_for_exported_name(
@@ -191,17 +283,8 @@ impl JsTsUsageIndex {
             exported_name,
             |_, _| None,
             |file, _, entry| {
-                match entry {
-                    ExportEntry::Local { local_name } => {
-                        resolved.insert((file.clone(), local_name.clone()));
-                    }
-                    ExportEntry::Default { local_name } => {
-                        resolved.insert((
-                            file.clone(),
-                            local_name.clone().unwrap_or_else(|| "default".to_string()),
-                        ));
-                    }
-                    ExportEntry::ReexportedNamed { .. } | ExportEntry::ReexportedModule { .. } => {}
+                if let Some(local_name) = entry.local_binding_name() {
+                    resolved.insert((file.clone(), local_name.to_string()));
                 }
                 None
             },
@@ -256,6 +339,27 @@ impl JsTsUsageIndex {
             |_, _, _| None,
         )
         .is_some()
+    }
+
+    /// A re-export reached a source owned by the other language's index.
+    pub fn foreign_reexport_target(
+        &self,
+        module_files: &[ProjectFile],
+        exported_name: &str,
+        language: Language,
+    ) -> Option<ProjectFile> {
+        self.visit_reexport_leaves(
+            module_files,
+            exported_name,
+            |file, _| {
+                (file.language() != language
+                    && matches!(file.language(), Language::JavaScript | Language::TypeScript)
+                    && !self.exports_by_file.contains_key(file))
+                .then(|| file.clone())
+            },
+            |_, _, _| None,
+            |_, _, _| None,
+        )
     }
 
     fn visit_reexport_leaves<T>(
@@ -403,8 +507,9 @@ pub fn combine_jsts_usage_indices<'a>(
 
     let resolve = |file: &ProjectFile, module_specifier: &str| {
         let mut resolved = Vec::new();
-        for language in [Language::TypeScript, Language::JavaScript] {
+        for language in JS_TS_RESOLUTION_LANGUAGES {
             resolved.extend(resolve_js_ts_module_specifier(
+                aliases.project(),
                 file,
                 module_specifier,
                 language,

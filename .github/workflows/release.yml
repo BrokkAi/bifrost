@@ -802,7 +802,7 @@ jobs:
 
   publish-crate-rql:
     name: publish RQL crate
-    needs: [publish-crate-jvm-analysis, release-context, promote-qualification, publish-crate-flow, publish-crate-tools, publish-crate-ruby-analysis, publish-crate-cpp-analysis, publish-crate-csharp-analysis, publish-crate-php-analysis, publish-crate-python-analysis, publish-crate-js-ts-analysis, publish-crate-go-analysis, publish-crate-rust-analysis]
+    needs: [publish-crate-language-registry, publish-crate-rql-api, publish-crate-jvm-analysis, release-context, promote-qualification, publish-crate-flow-api, publish-crate-flow-lib, publish-crate-flow, publish-crate-tools, publish-crate-ruby-analysis, publish-crate-cpp-analysis, publish-crate-csharp-analysis, publish-crate-php-analysis, publish-crate-python-analysis, publish-crate-js-ts-analysis, publish-crate-go-analysis, publish-crate-rust-analysis]
     uses: ./.github/workflows/publish-crate.yml
     with:
       tag: ${{ needs.release-context.outputs.tag }}
@@ -816,9 +816,25 @@ jobs:
       qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
     permissions: { contents: read, actions: read, id-token: write }
 
+  publish-crate-semantic-api:
+    name: publish semantic API crate
+    needs: [release-context, promote-qualification, publish-crate-core]
+    uses: ./.github/workflows/publish-crate.yml
+    with:
+      tag: ${{ needs.release-context.outputs.tag }}
+      version: ${{ needs.release-context.outputs.version }}
+      commit: ${{ needs.release-context.outputs.commit }}
+      package: brokk-bifrost-semantic-api
+      qualification_run_id: ${{ needs.promote-qualification.outputs.run_id }}
+      qualification_run_attempt: ${{ needs.promote-qualification.outputs.run_attempt }}
+      qualification_artifact_id: ${{ needs.promote-qualification.outputs.artifact_id }}
+      qualification_artifact_digest: ${{ needs.promote-qualification.outputs.artifact_digest }}
+      qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
+    permissions: { contents: read, actions: read, id-token: write }
+
   publish-crate-semantic:
     name: publish semantic crate
-    needs: [release-context, promote-qualification, publish-crate-core, publish-crate-go, publish-crate-cpp, publish-crate-js-ts, publish-crate-jvm, publish-crate-csharp, publish-crate-php, publish-crate-python, publish-crate-ruby, publish-crate-rust]
+    needs: [release-context, promote-qualification, publish-crate-core, publish-crate-semantic-api, publish-crate-store-api]
     uses: ./.github/workflows/publish-crate.yml
     with:
       tag: ${{ needs.release-context.outputs.tag }}
@@ -832,9 +848,25 @@ jobs:
       qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
     permissions: { contents: read, actions: read, id-token: write }
 
+  publish-crate-semantic-model:
+    name: publish semantic model crate
+    needs: [release-context, promote-qualification, publish-crate-core, publish-crate-semantic-api, publish-crate-store-api]
+    uses: ./.github/workflows/publish-crate.yml
+    with:
+      tag: ${{ needs.release-context.outputs.tag }}
+      version: ${{ needs.release-context.outputs.version }}
+      commit: ${{ needs.release-context.outputs.commit }}
+      package: brokk-bifrost-semantic-model
+      qualification_run_id: ${{ needs.promote-qualification.outputs.run_id }}
+      qualification_run_attempt: ${{ needs.promote-qualification.outputs.run_attempt }}
+      qualification_artifact_id: ${{ needs.promote-qualification.outputs.artifact_id }}
+      qualification_artifact_digest: ${{ needs.promote-qualification.outputs.artifact_digest }}
+      qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
+    permissions: { contents: read, actions: read, id-token: write }
+
   publish-crate-analysis:
     name: publish analysis crate
-    needs: [release-context, promote-qualification, publish-crate-core, publish-crate-go, publish-crate-cpp, publish-crate-js-ts, publish-crate-jvm, publish-crate-csharp, publish-crate-php, publish-crate-python, publish-crate-ruby, publish-crate-rust, publish-crate-semantic, publish-crate-store-api, publish-crate-store]
+    needs: [publish-crate-semantic-model, release-context, promote-qualification, publish-crate-core, publish-crate-go, publish-crate-cpp, publish-crate-js-ts, publish-crate-jvm, publish-crate-csharp, publish-crate-php, publish-crate-python, publish-crate-ruby, publish-crate-rust, publish-crate-semantic, publish-crate-store-api, publish-crate-resolution-api, publish-crate-resolution, publish-crate-store]
     uses: ./.github/workflows/publish-crate.yml
     with:
       tag: ${{ needs.release-context.outputs.tag }}
@@ -850,7 +882,7 @@ jobs:
 
   publish-crate-store-api:
     name: publish store API crate
-    needs: [release-context, promote-qualification, publish-crate-core, publish-crate-semantic]
+    needs: [release-context, promote-qualification, publish-crate-core, publish-crate-semantic-api]
     uses: ./.github/workflows/publish-crate.yml
     with:
       tag: ${{ needs.release-context.outputs.tag }}
@@ -864,9 +896,41 @@ jobs:
       qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
     permissions: { contents: read, actions: read, id-token: write }
 
+  publish-crate-resolution-api:
+    name: publish resolution API crate
+    needs: [release-context, promote-qualification, publish-crate-core, publish-crate-semantic, publish-crate-semantic-model, publish-crate-store-api, publish-crate-go, publish-crate-jvm, publish-crate-python, publish-crate-rust]
+    uses: ./.github/workflows/publish-crate.yml
+    with:
+      tag: ${{ needs.release-context.outputs.tag }}
+      version: ${{ needs.release-context.outputs.version }}
+      commit: ${{ needs.release-context.outputs.commit }}
+      package: brokk-bifrost-resolution-api
+      qualification_run_id: ${{ needs.promote-qualification.outputs.run_id }}
+      qualification_run_attempt: ${{ needs.promote-qualification.outputs.run_attempt }}
+      qualification_artifact_id: ${{ needs.promote-qualification.outputs.artifact_id }}
+      qualification_artifact_digest: ${{ needs.promote-qualification.outputs.artifact_digest }}
+      qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
+    permissions: { contents: read, actions: read, id-token: write }
+
+  publish-crate-resolution:
+    name: publish resolution crate
+    needs: [publish-crate-semantic-model, release-context, promote-qualification, publish-crate-core, publish-crate-semantic, publish-crate-store-api, publish-crate-resolution-api, publish-crate-go, publish-crate-jvm, publish-crate-python, publish-crate-rust]
+    uses: ./.github/workflows/publish-crate.yml
+    with:
+      tag: ${{ needs.release-context.outputs.tag }}
+      version: ${{ needs.release-context.outputs.version }}
+      commit: ${{ needs.release-context.outputs.commit }}
+      package: brokk-bifrost-resolution
+      qualification_run_id: ${{ needs.promote-qualification.outputs.run_id }}
+      qualification_run_attempt: ${{ needs.promote-qualification.outputs.run_attempt }}
+      qualification_artifact_id: ${{ needs.promote-qualification.outputs.artifact_id }}
+      qualification_artifact_digest: ${{ needs.promote-qualification.outputs.artifact_digest }}
+      qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
+    permissions: { contents: read, actions: read, id-token: write }
+
   publish-crate-store:
     name: publish store crate
-    needs: [release-context, promote-qualification, publish-crate-core, publish-crate-semantic, publish-crate-store-api]
+    needs: [publish-crate-semantic-model, release-context, promote-qualification, publish-crate-core, publish-crate-semantic, publish-crate-store-api, publish-crate-resolution, publish-crate-cpp, publish-crate-csharp, publish-crate-go, publish-crate-js-ts, publish-crate-jvm, publish-crate-php, publish-crate-python, publish-crate-ruby, publish-crate-rust]
     uses: ./.github/workflows/publish-crate.yml
     with:
       tag: ${{ needs.release-context.outputs.tag }}
@@ -1028,9 +1092,25 @@ jobs:
       qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
     permissions: { contents: read, actions: read, id-token: write }
 
+  publish-crate-language-registry:
+    name: publish language registry crate
+    needs: [publish-crate-jvm-analysis, release-context, promote-qualification, publish-crate-ruby-analysis, publish-crate-cpp-analysis, publish-crate-csharp-analysis, publish-crate-php-analysis, publish-crate-python-analysis, publish-crate-js-ts-analysis, publish-crate-go-analysis, publish-crate-rust-analysis]
+    uses: ./.github/workflows/publish-crate.yml
+    with:
+      tag: ${{ needs.release-context.outputs.tag }}
+      version: ${{ needs.release-context.outputs.version }}
+      commit: ${{ needs.release-context.outputs.commit }}
+      package: brokk-bifrost-language-registry
+      qualification_run_id: ${{ needs.promote-qualification.outputs.run_id }}
+      qualification_run_attempt: ${{ needs.promote-qualification.outputs.run_attempt }}
+      qualification_artifact_id: ${{ needs.promote-qualification.outputs.artifact_id }}
+      qualification_artifact_digest: ${{ needs.promote-qualification.outputs.artifact_digest }}
+      qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
+    permissions: { contents: read, actions: read, id-token: write }
+
   publish-crate-tools:
     name: publish tools crate
-    needs: [publish-crate-jvm-analysis, release-context, promote-qualification, publish-crate-ruby-analysis, publish-crate-cpp-analysis, publish-crate-csharp-analysis, publish-crate-php-analysis, publish-crate-python-analysis, publish-crate-js-ts-analysis, publish-crate-go-analysis, publish-crate-rust-analysis]
+    needs: [publish-crate-store, publish-crate-language-registry, release-context, promote-qualification, publish-crate-analysis]
     uses: ./.github/workflows/publish-crate.yml
     with:
       tag: ${{ needs.release-context.outputs.tag }}
@@ -1044,9 +1124,57 @@ jobs:
       qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
     permissions: { contents: read, actions: read, id-token: write }
 
+  publish-crate-rql-api:
+    name: publish RQL API crate
+    needs: [release-context, promote-qualification, publish-crate-core, publish-crate-analysis, publish-crate-flow-api, publish-crate-flow-lib]
+    uses: ./.github/workflows/publish-crate.yml
+    with:
+      tag: ${{ needs.release-context.outputs.tag }}
+      version: ${{ needs.release-context.outputs.version }}
+      commit: ${{ needs.release-context.outputs.commit }}
+      package: brokk-bifrost-rql-api
+      qualification_run_id: ${{ needs.promote-qualification.outputs.run_id }}
+      qualification_run_attempt: ${{ needs.promote-qualification.outputs.run_attempt }}
+      qualification_artifact_id: ${{ needs.promote-qualification.outputs.artifact_id }}
+      qualification_artifact_digest: ${{ needs.promote-qualification.outputs.artifact_digest }}
+      qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
+    permissions: { contents: read, actions: read, id-token: write }
+
+  publish-crate-flow-api:
+    name: publish flow API crate
+    needs: [release-context, promote-qualification, publish-crate-core, publish-crate-analysis]
+    uses: ./.github/workflows/publish-crate.yml
+    with:
+      tag: ${{ needs.release-context.outputs.tag }}
+      version: ${{ needs.release-context.outputs.version }}
+      commit: ${{ needs.release-context.outputs.commit }}
+      package: brokk-bifrost-flow-api
+      qualification_run_id: ${{ needs.promote-qualification.outputs.run_id }}
+      qualification_run_attempt: ${{ needs.promote-qualification.outputs.run_attempt }}
+      qualification_artifact_id: ${{ needs.promote-qualification.outputs.artifact_id }}
+      qualification_artifact_digest: ${{ needs.promote-qualification.outputs.artifact_digest }}
+      qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
+    permissions: { contents: read, actions: read, id-token: write }
+
+  publish-crate-flow-lib:
+    name: publish flow library crate
+    needs: [release-context, promote-qualification, publish-crate-core, publish-crate-analysis, publish-crate-flow-api]
+    uses: ./.github/workflows/publish-crate.yml
+    with:
+      tag: ${{ needs.release-context.outputs.tag }}
+      version: ${{ needs.release-context.outputs.version }}
+      commit: ${{ needs.release-context.outputs.commit }}
+      package: brokk-bifrost-flow-lib
+      qualification_run_id: ${{ needs.promote-qualification.outputs.run_id }}
+      qualification_run_attempt: ${{ needs.promote-qualification.outputs.run_attempt }}
+      qualification_artifact_id: ${{ needs.promote-qualification.outputs.artifact_id }}
+      qualification_artifact_digest: ${{ needs.promote-qualification.outputs.artifact_digest }}
+      qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
+    permissions: { contents: read, actions: read, id-token: write }
+
   publish-crate-flow:
     name: publish flow crate
-    needs: [release-context, promote-qualification, publish-crate-analysis]
+    needs: [publish-crate-language-registry, release-context, promote-qualification, publish-crate-analysis, publish-crate-flow-api, publish-crate-flow-lib]
     uses: ./.github/workflows/publish-crate.yml
     with:
       tag: ${{ needs.release-context.outputs.tag }}
@@ -1060,9 +1188,25 @@ jobs:
       qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
     permissions: { contents: read, actions: read, id-token: write }
 
+  publish-crate-policy-api:
+    name: publish policy API crate
+    needs: [release-context, promote-qualification, publish-crate-core, publish-crate-analysis, publish-crate-flow-api, publish-crate-flow-lib, publish-crate-rql-api]
+    uses: ./.github/workflows/publish-crate.yml
+    with:
+      tag: ${{ needs.release-context.outputs.tag }}
+      version: ${{ needs.release-context.outputs.version }}
+      commit: ${{ needs.release-context.outputs.commit }}
+      package: brokk-bifrost-policy-api
+      qualification_run_id: ${{ needs.promote-qualification.outputs.run_id }}
+      qualification_run_attempt: ${{ needs.promote-qualification.outputs.run_attempt }}
+      qualification_artifact_id: ${{ needs.promote-qualification.outputs.artifact_id }}
+      qualification_artifact_digest: ${{ needs.promote-qualification.outputs.artifact_digest }}
+      qualification_manifest_sha256: ${{ needs.promote-qualification.outputs.manifest_sha256 }}
+    permissions: { contents: read, actions: read, id-token: write }
+
   publish-crate-policy:
     name: publish policy crate
-    needs: [release-context, promote-qualification, publish-crate-rql, publish-crate-tools, publish-crate-rust-analysis]
+    needs: [publish-crate-language-registry, release-context, promote-qualification, publish-crate-policy-api, publish-crate-flow-api, publish-crate-flow-lib, publish-crate-flow, publish-crate-rql-api, publish-crate-rql, publish-crate-tools, publish-crate-rust-analysis]
     uses: ./.github/workflows/publish-crate.yml
     with:
       tag: ${{ needs.release-context.outputs.tag }}
@@ -1078,7 +1222,7 @@ jobs:
 
   publish-crate-runtime:
     name: publish runtime crate
-    needs: [release-context, promote-qualification, publish-crate-policy]
+    needs: [publish-crate-language-registry, release-context, promote-qualification, publish-crate-policy]
     uses: ./.github/workflows/publish-crate.yml
     with:
       tag: ${{ needs.release-context.outputs.tag }}
@@ -1094,7 +1238,7 @@ jobs:
 
   publish-crate-semantic-packs:
     name: publish semantic packs crate
-    needs: [release-context, promote-qualification, publish-crate-policy, publish-crate-flow, publish-crate-tools, publish-crate-ruby-analysis, publish-crate-csharp-analysis, publish-crate-php-analysis, publish-crate-python-analysis, publish-crate-js-ts-analysis, publish-crate-go-analysis, publish-crate-rust-analysis, publish-crate-jvm-analysis]
+    needs: [publish-crate-store, publish-crate-language-registry, release-context, promote-qualification, publish-crate-policy, publish-crate-flow, publish-crate-tools, publish-crate-ruby-analysis, publish-crate-csharp-analysis, publish-crate-php-analysis, publish-crate-python-analysis, publish-crate-js-ts-analysis, publish-crate-go-analysis, publish-crate-rust-analysis, publish-crate-jvm-analysis]
     uses: ./.github/workflows/publish-crate.yml
     with:
       tag: ${{ needs.release-context.outputs.tag }}
@@ -1110,7 +1254,7 @@ jobs:
 
   publish-crate-mcp:
     name: publish MCP crate
-    needs: [release-context, promote-qualification, publish-crate-runtime, publish-crate-tools]
+    needs: [publish-crate-language-registry, release-context, promote-qualification, publish-crate-runtime, publish-crate-tools]
     uses: ./.github/workflows/publish-crate.yml
     with:
       tag: ${{ needs.release-context.outputs.tag }}
@@ -1126,7 +1270,7 @@ jobs:
 
   publish-crate-facade:
     name: publish facade crate
-    needs: [release-context, promote-qualification, publish-crate-mcp, publish-crate-semantic-packs, publish-crate-tools, publish-crate-rust-analysis, publish-crate-jvm-analysis]
+    needs: [publish-crate-store, publish-crate-language-registry, release-context, promote-qualification, publish-crate-mcp, publish-crate-semantic-packs, publish-crate-tools, publish-crate-rust-analysis, publish-crate-jvm-analysis]
     uses: ./.github/workflows/publish-crate.yml
     with:
       tag: ${{ needs.release-context.outputs.tag }}

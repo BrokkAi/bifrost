@@ -5,11 +5,7 @@
 use crate::analyzer::semantic::{BindingOriginIndex, CallSiteId, ValueId};
 use std::collections::{HashMap, HashSet};
 
-use crate::analyzer::semantic::ControlEdgeId;
-
 use crate::analyzer::semantic::ControlEdgeKind;
-
-use crate::analyzer::semantic::GuardFact;
 
 use crate::analyzer::semantic::GuardPredicate;
 
@@ -18,8 +14,6 @@ use crate::analyzer::semantic::IntegerComparison;
 use crate::analyzer::semantic::MoveInvalidation;
 
 use crate::analyzer::semantic::ProcedureHandle;
-
-use crate::analyzer::semantic::ProcedureSemantics;
 
 use crate::analyzer::semantic::ProgramPointId;
 
@@ -200,56 +194,6 @@ pub fn invalidates_source(transfer: Option<ValueTransfer>) -> bool {
             ..
         })
     )
-}
-
-/// The points of one procedure that only a constant condition's excluded arm
-/// reaches.
-///
-/// A `ConstantBoolean` guard names the successor its own value excludes. A
-/// point the entry can reach *only* through such an edge cannot execute, so
-/// nothing observed there is a fact about any run of the program.
-///
-/// The answer is the difference between forward reachability over the whole
-/// control-flow graph and forward reachability over the graph minus every
-/// excluded edge. Taking the difference rather than the second set alone is
-/// deliberate: a point already unreachable for some unrelated reason is not
-/// something a constant condition proved, and claiming it would put this
-/// rule's name on someone else's answer.
-pub fn procedure_infeasible_points(procedure: &ProcedureSemantics) -> Box<[ProgramPointId]> {
-    let excluded = procedure
-        .guard_facts()
-        .iter()
-        .filter_map(GuardFact::infeasible_edge)
-        .collect::<HashSet<ControlEdgeId>>();
-    if excluded.is_empty() {
-        return Box::default();
-    }
-    let reachable = |skip: &HashSet<ControlEdgeId>| {
-        let mut seen = vec![false; procedure.points().len()];
-        let mut stack = vec![procedure.entry_point()];
-        while let Some(point) = stack.pop() {
-            if std::mem::replace(&mut seen[point.index()], true) {
-                continue;
-            }
-            for (id, edge) in procedure.successor_edges(point) {
-                if !skip.contains(&id) {
-                    stack.push(edge.target_point);
-                }
-            }
-        }
-        seen
-    };
-    let with_every_edge = reachable(&HashSet::default());
-    let without_excluded_edges = reachable(&excluded);
-    with_every_edge
-        .into_iter()
-        .zip(without_excluded_edges)
-        .enumerate()
-        .filter(|(_, (before, after))| *before && !*after)
-        .map(|(index, _)| {
-            ProgramPointId::try_from_index(index).expect("a validated point index fits u32")
-        })
-        .collect()
 }
 
 /// One control edge whose traversal removes every fact on `carrier`.

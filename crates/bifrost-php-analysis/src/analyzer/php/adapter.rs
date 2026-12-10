@@ -10,9 +10,7 @@ use brokk_bifrost_core::analyzer::model::Language;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
-use brokk_bifrost_php::adapter::{
-    PHP_COGNITIVE_CONFIG, PHP_FILE_EXTENSION, php_extract_call_receiver,
-};
+use brokk_bifrost_php::adapter::{PHP_COGNITIVE_CONFIG, PHP_FILE_EXTENSION};
 use brokk_bifrost_php::declarations::parse_php_file;
 use brokk_bifrost_php::queries::PHP_QUERY_DIRECTORY;
 use brokk_bifrost_php::test_detection::php_contains_tests;
@@ -23,6 +21,13 @@ use tree_sitter::Tree;
 pub struct PhpAdapter;
 
 impl LanguageAdapter for PhpAdapter {
+    // This legacy engine does not produce parse-time semantic IR.
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        None
+    }
+
     fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
         brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
             literals: &["string", "nowdoc", "integer", "float"],
@@ -52,14 +57,10 @@ impl LanguageAdapter for PhpAdapter {
         &self,
         _file: &ProjectFile,
         source: &str,
-        _tree: &Tree,
-        parsed: &brokk_bifrost_core::analyzer::parsed_file::ParsedFile,
+        tree: &Tree,
+        _parsed: &brokk_bifrost_core::analyzer::parsed_file::ParsedFile,
     ) -> bool {
-        php_contains_tests(source, parsed)
-    }
-
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        php_extract_call_receiver(reference)
+        php_contains_tests(source, tree.root_node())
     }
 
     fn parse_file(
@@ -77,18 +78,10 @@ impl LanguageAdapter for PhpAdapter {
 }
 
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PhpAdapter {
-    // This legacy engine does not produce parse-time semantic IR.
-    fn parse_time_semantic_lowerer(
+    fn source_fact_writer(
         &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        None
-    }
-
-    fn source_fact_storage(
-        &self,
-    ) -> Option<&'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage>
-    {
-        Some(&crate::analyzer::php::source_publication::SOURCE_STORAGE)
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
+        Some(brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind::Php)
     }
     fn requires_source_declaration_metadata_bridges(&self) -> bool {
         true

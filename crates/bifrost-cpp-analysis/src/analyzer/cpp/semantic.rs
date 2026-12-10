@@ -33,12 +33,16 @@ use brokk_bifrost_analysis::analyzer::semantic::lowering::unique_map_value;
 
 use brokk_bifrost_analysis::analyzer::tree_walk::call_arguments;
 use brokk_bifrost_core::analyzer::model::{StructuredTypeIdentity, StructuredTypeNodeView};
+use brokk_bifrost_core::analyzer::structural::adapter_helpers::is_spread_argument_node;
 use brokk_bifrost_core::analyzer::tree_walk::ParentIndex;
 use brokk_bifrost_cpp::call_match::cpp_literal_arg_type;
 use brokk_bifrost_cpp::declarations::enclosing_cpp_namespace_nodes;
 use brokk_bifrost_cpp::declarations::{
     cpp_callable_declaration_return_type_identity, cpp_declaration_type_identity,
     cpp_structured_type_path, normalize_cpp_whitespace,
+};
+use brokk_bifrost_cpp::graph::resolver::{
+    cpp_member_call_callee, is_recovered_declaration_scope_container,
 };
 use brokk_bifrost_cpp::raii::CppTemporaryFreeCallIndex;
 use brokk_bifrost_cpp::structural::{constructor_scope_matches_name, declarator_name_node};
@@ -172,11 +176,25 @@ fn cpp_statement_kind(node: Node<'_>) -> Option<&'static str> {
     Some(match node.kind() {
         "compound_statement" => "block",
         "expression_statement" => "expression",
-        "declaration"
-        | "field_declaration"
-        | "field_initializer"
-        | "field_initializer_list"
-        | "init_statement" => "declaration",
+        "declaration" => "local_declaration",
+        "field_declaration" => "declaration",
+        // The list only groups the individual initializer expressions, each
+        // of which has its own CFG entry and statement assessment.
+        "field_initializer_list" => return None,
+        "field_initializer" => "expression",
+        "init_statement" => {
+            let mut cursor = node.walk();
+            let child = node
+                .named_children(&mut cursor)
+                .find(|child| !child.is_extra());
+            match child.map(|child| child.kind()) {
+                Some("declaration") => "local_declaration",
+                Some("expression_statement") => "expression",
+                Some("alias_declaration" | "type_definition") => "declaration",
+                // Do not guess a category for unknown or recovered syntax.
+                _ => return None,
+            }
+        }
         "return_statement" | "co_return_statement" => "return",
         "throw_statement" => "throw",
         "break_statement" => "break",
@@ -190,7 +208,7 @@ fn cpp_statement_kind(node: Node<'_>) -> Option<&'static str> {
         // conditional loop site because it is an iteration construct.
         "for_range_loop" => "enhanced_for",
         "switch_statement" => "switch",
-        "case_statement" => "case",
+        "case_statement" => "labeled",
         "try_statement" | "seh_try_statement" => "try",
         "co_yield_statement" => "yield",
         "empty_statement" => "empty",
@@ -315,6 +333,7 @@ impl ProgramSemanticsLowerer for CppSemanticLowerer<'_> {
             };
 
         let function_procedures = Arc::new(FunctionProcedureIndex::new(&inventory.specs));
+        let file_names = CppFileNames::build(prepared.source(), prepared.tree().root_node());
         let resolved_call_facts = resolve_function_declaration_calls(
             self.analyzer,
             file,
@@ -347,6 +366,7 @@ impl ProgramSemanticsLowerer for CppSemanticLowerer<'_> {
                     spec,
                     &ancestry,
                     &member_declarations,
+                    &file_names,
                     &file_facts.trivial_types,
                     &file_facts.scalar_types,
                     &file_facts.function_like_macros,
@@ -591,6 +611,7 @@ fn add_function_declaration_request(
     let Some(function) = node.child_by_field_name("function") else {
         return;
     };
+    let function = cpp_member_call_callee(function);
     requests.push(DefinitionLookupRequest {
         file: file.clone(),
         line: None,
@@ -974,10 +995,15 @@ impl TrivialTypeIndex {
 
     fn estimated_retained_bytes(&self) -> usize {
         fn set_bytes(set: &HashSet<Box<str>>) -> usize {
-            set.iter()
-                .map(|name| std::mem::size_of::<Box<str>>() + name.len())
-                .sum::<usize>()
-                .saturating_add(std::mem::size_of_val(set))
+            brokk_bifrost_core::allocation_size::allocation_size(
+                set.capacity()
+                    .saturating_mul(2 * std::mem::size_of::<Box<str>>() + 1),
+            )
+            .saturating_add(set.iter().fold(0usize, |bytes, name| {
+                bytes.saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                    name.len(),
+                ))
+            }))
         }
         set_bytes(&self.names).saturating_add(set_bytes(&self.enum_names))
     }
@@ -1187,30 +1213,40 @@ impl CppScalarTypeIndex {
 
     fn estimated_retained_bytes(&self) -> usize {
         fn map_bytes<V>(map: &HashMap<Box<str>, V>) -> usize {
-            map.keys()
-                .map(|name| std::mem::size_of::<Box<str>>() + name.len())
-                .sum::<usize>()
-                .saturating_add(std::mem::size_of_val(map))
+            brokk_bifrost_core::allocation_size::allocation_size(
+                map.capacity()
+                    .saturating_mul(2 * std::mem::size_of::<(Box<str>, V)>() + 1),
+            )
+            .saturating_add(map.keys().fold(0usize, |bytes, name| {
+                bytes.saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                    name.len(),
+                ))
+            }))
         }
         fn set_bytes(set: &HashSet<Box<str>>) -> usize {
-            set.iter()
-                .map(|name| std::mem::size_of::<Box<str>>() + name.len())
-                .sum::<usize>()
-                .saturating_add(std::mem::size_of_val(set))
+            brokk_bifrost_core::allocation_size::allocation_size(
+                set.capacity()
+                    .saturating_mul(2 * std::mem::size_of::<Box<str>>() + 1),
+            )
+            .saturating_add(set.iter().fold(0usize, |bytes, name| {
+                bytes.saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                    name.len(),
+                ))
+            }))
         }
         std::mem::size_of::<Self>()
             .saturating_add(map_bytes(&self.aliases))
             .saturating_add(set_bytes(&self.ambiguous))
-            .saturating_add(
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
                 self.address_taken_operands
-                    .len()
+                    .capacity()
                     .saturating_mul(std::mem::size_of::<(usize, usize)>()),
-            )
-            .saturating_add(
+            ))
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
                 self.reference_binding_operands
-                    .len()
+                    .capacity()
                     .saturating_mul(std::mem::size_of::<(usize, usize)>()),
-            )
+            ))
     }
 }
 
@@ -1315,10 +1351,15 @@ impl CppFileFacts {
 
     pub(crate) fn estimated_retained_bytes(&self) -> usize {
         fn set_bytes(set: &HashSet<Box<str>>) -> usize {
-            set.iter()
-                .map(|name| std::mem::size_of::<Box<str>>() + name.len())
-                .sum::<usize>()
-                .saturating_add(std::mem::size_of_val(set))
+            brokk_bifrost_core::allocation_size::allocation_size(
+                set.capacity()
+                    .saturating_mul(2 * std::mem::size_of::<Box<str>>() + 1),
+            )
+            .saturating_add(set.iter().fold(0usize, |bytes, name| {
+                bytes.saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                    name.len(),
+                ))
+            }))
         }
         std::mem::size_of::<Self>()
             .saturating_add(set_bytes(&self.function_like_macros))
@@ -1664,10 +1705,140 @@ fn trivial_body_dependencies(source: &str, specifier: Node<'_>) -> Option<Vec<Bo
     Some(dependencies)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CppFileNameKind {
+    Enumerator,
+    Function,
+}
+
+struct CppFileName {
+    kind: CppFileNameKind,
+    visible: usize,
+    scope_start: usize,
+    scope_end: usize,
+}
+
+#[derive(Default)]
+struct CppFileNames {
+    names: HashMap<Box<str>, Vec<CppFileName>>,
+}
+
+impl CppFileNames {
+    fn build(source: &str, root: Node<'_>) -> Self {
+        let mut result = Self::default();
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if matches!(
+                node.kind(),
+                "translation_unit" | "declaration" | "type_definition"
+            ) {
+                pending.extend(named_children(node));
+            }
+            let (kind, names) = if node.kind() == "enum_specifier" {
+                if has_direct_token(node, "class") || has_direct_token(node, "struct") {
+                    continue;
+                }
+                let Some(body) = node.child_by_field_name("body") else {
+                    continue;
+                };
+                (
+                    CppFileNameKind::Enumerator,
+                    named_children(body)
+                        .into_iter()
+                        .filter_map(|item| item.child_by_field_name("name"))
+                        .collect::<Vec<_>>(),
+                )
+            } else if node.kind() == "function_definition" {
+                (
+                    CppFileNameKind::Function,
+                    node.child_by_field_name("declarator")
+                        .and_then(cpp_direct_function_name)
+                        .into_iter()
+                        .collect(),
+                )
+            } else if node.kind() == "declaration" && cpp_declaration_is_function(node) {
+                (
+                    CppFileNameKind::Function,
+                    cpp_local_declarators(node)
+                        .into_iter()
+                        .filter(|d| cpp_declarator_contains_kind(*d, "function_declarator"))
+                        .filter_map(cpp_direct_function_name)
+                        .collect(),
+                )
+            } else {
+                continue;
+            };
+            let mut ancestor = node.parent();
+            let mut scope = None;
+            while let Some(parent) = ancestor {
+                if parent.kind().starts_with("preproc_") {
+                    scope = Some(parent);
+                    break;
+                }
+                if parent.kind() == "namespace_definition" {
+                    scope = Some(parent);
+                    break;
+                }
+                if matches!(parent.kind(), "class_specifier" | "struct_specifier") {
+                    if kind == CppFileNameKind::Enumerator {
+                        scope = Some(parent);
+                    }
+                    break;
+                }
+                if matches!(parent.kind(), "compound_statement" | "translation_unit") {
+                    scope = Some(parent);
+                    break;
+                }
+                ancestor = parent.parent();
+            }
+            let Some(scope) = scope else {
+                continue;
+            };
+            for name in names {
+                if let Some(text) = nonempty_node_text(source, name) {
+                    result
+                        .names
+                        .entry(text.into())
+                        .or_default()
+                        .push(CppFileName {
+                            kind,
+                            visible: name.end_byte(),
+                            scope_start: scope.start_byte(),
+                            scope_end: scope
+                                .child_by_field_name("alternative")
+                                .map_or(scope.end_byte(), |alternative| alternative.start_byte()),
+                        });
+                }
+            }
+        }
+        result
+    }
+    fn lookup(&self, name: &str, byte: usize) -> Option<CppFileNameKind> {
+        let candidates = self.names.get(name)?;
+        let visible = candidates.iter().filter(|item| {
+            item.visible <= byte && item.scope_start <= byte && byte < item.scope_end
+        });
+        visible
+            .max_by_key(|item| (item.scope_start, item.visible))
+            .map(|item| item.kind)
+    }
+}
+
+fn cpp_direct_function_name(mut node: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        if node.kind() == "function_declarator" {
+            return node
+                .child_by_field_name("declarator")
+                .filter(|name| name.kind() == "identifier");
+        }
+        node = node.child_by_field_name("declarator")?;
+    }
+}
+
 struct ProcedureInventory<'tree> {
     specs: Vec<ProcedureSpec<'tree>>,
     member_declarations: MemberDeclarations,
-    file_facts: Arc<CppFileFacts>,
+    file_facts: Arc<brokk_bifrost_core::retention_budget::Accounted<CppFileFacts>>,
 }
 
 /// Function definitions mounted from this artifact, keyed by their exact
@@ -1833,6 +2004,14 @@ fn enumerate_procedures<'tree>(
             is_c_source,
         );
 
+        if frame.node.kind() == "function_definition"
+            && is_recovered_declaration_scope_container(frame.node, prepared.source())
+        {
+            return Ok(ProcedureEnumeration::Unknown {
+                work: inventory.observed_work(),
+            });
+        }
+
         let mut child_path = frame.declaration_path;
         let mut child_member_context = frame.member_context;
         if let Some(segment_kind) = declaration_container_kind(frame.node) {
@@ -1868,7 +2047,7 @@ fn enumerate_procedures<'tree>(
                         is_static: !frame.member_context
                             || has_storage_class(prepared.source(), frame.node, "static"),
                         is_synthetic: true,
-                        ..ProcedureProperties::default()
+                        ..ProcedureProperties::new(brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::MayReplaceAllocation)
                     },
                 )
             })
@@ -2321,7 +2500,12 @@ fn callable_shape<'tree>(
                 ProcedureProperties {
                     is_static: has_storage_class(source, node, "static"),
                     is_synthetic: false,
-                    ..ProcedureProperties::default()
+                    construction_return: if kind == ProcedureKind::Constructor {
+                        brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::PreservesAllocation
+                    } else {
+                        brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::MayReplaceAllocation
+                    },
+                    ..ProcedureProperties::new(brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::MayReplaceAllocation)
                 },
             ))
         }
@@ -2334,7 +2518,7 @@ fn callable_shape<'tree>(
                 ProcedureProperties {
                     is_static: false,
                     is_synthetic: false,
-                    ..ProcedureProperties::default()
+                    ..ProcedureProperties::new(brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::MayReplaceAllocation)
                 },
             ))
         }
@@ -2480,10 +2664,13 @@ struct LoweringContext<'tree, 'targets> {
     /// Bindings whose declared type is fundamental, so every built-in operator
     /// written over them is the built-in operator (`cpp_binding_is_fundamental`).
     fundamental_bindings: HashSet<ValueId>,
+    /// Arithmetic bindings, excluding enums which may overload operator&.
+    arithmetic_bindings: HashSet<ValueId>,
     /// Data members declared anywhere in this file, so a store and a load of
     /// one member anchor to that member's declaration rather than to
     /// themselves (#2666).
     member_declarations: &'targets MemberDeclarations,
+    file_names: &'targets CppFileNames,
     /// Class names this file proves trivially constructible and destructible,
     /// so an automatic object of one opens no RAII boundary.
     trivial_types: &'targets TrivialTypeIndex,
@@ -2506,6 +2693,8 @@ struct LoweringContext<'tree, 'targets> {
     /// built-in subscript operator addressing that array's storage, which is
     /// what `operator[]` on a class type is not.
     array_bindings: HashSet<ValueId>,
+    variably_modified: bool,
+    shadowed_file_names: HashSet<Box<str>>,
     /// Bindings whose declared base type is fundamental, whatever the
     /// declarator wraps it in. This answers the identity question for an
     /// element write, whose target type is the array's element type.
@@ -2714,6 +2903,7 @@ fn lower_procedure<'tree, 'targets>(
     spec: &ProcedureSpec<'tree>,
     ancestry: &'targets ParentIndex<'tree>,
     member_declarations: &'targets MemberDeclarations,
+    file_names: &'targets CppFileNames,
     trivial_types: &'targets TrivialTypeIndex,
     scalar_types: &'targets CppScalarTypeIndex,
     function_like_macros: &'targets HashSet<Box<str>>,
@@ -2732,6 +2922,7 @@ fn lower_procedure<'tree, 'targets>(
         spec.kind,
         SourceMappingId::new(0),
         EvidenceId::new(0),
+        spec.properties,
     );
     parts.lexical_parent = spec.lexical_parent;
     parts.properties = spec.properties;
@@ -2762,7 +2953,9 @@ fn lower_procedure<'tree, 'targets>(
         locals: HashMap::default(),
         identity_bindings: HashSet::default(),
         fundamental_bindings: HashSet::default(),
+        arithmetic_bindings: HashSet::default(),
         member_declarations,
+        file_names,
         trivial_types,
         scalar_types,
         function_like_macros,
@@ -2770,6 +2963,8 @@ fn lower_procedure<'tree, 'targets>(
         scalar_bindings: HashMap::default(),
         pointer_bindings: HashSet::default(),
         array_bindings: HashSet::default(),
+        variably_modified: false,
+        shadowed_file_names: HashSet::default(),
         fundamental_storage_bindings: HashSet::default(),
         binding_type_names: HashMap::default(),
         binding_type_identities: HashMap::default(),
@@ -2825,6 +3020,8 @@ fn lower_procedure<'tree, 'targets>(
         context.emit_local_bindings(&mut builder, spec.body)?;
         context.derive_stable_function_pointer_targets(spec.body)?;
     }
+    context.collect_shadowed_file_names(spec.body);
+    context.variably_modified = context.procedure_has_variably_modified_declarator(spec.callable);
     context.register_labels(&mut builder, spec.body)?;
 
     if spec.properties.is_synthetic {
@@ -3172,6 +3369,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 {
                     self.fundamental_bindings.insert(value);
                 }
+                if cpp_local_declarators(declaration)
+                    .into_iter()
+                    .any(|declarator| cpp_binding_is_arithmetic(declaration, declarator))
+                {
+                    self.arithmetic_bindings.insert(value);
+                }
                 if let Some(type_name) = declared_type_name(self.source, declaration) {
                     self.binding_type_names.insert(value, type_name);
                 }
@@ -3368,6 +3571,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 {
                     self.fundamental_bindings.insert(value);
                 }
+                if cpp_binding_is_arithmetic(node, declarator) {
+                    self.arithmetic_bindings.insert(value);
+                }
                 if cpp_declarator_contains_kind(declarator, "array_declarator") {
                     self.array_bindings.insert(value);
                 }
@@ -3441,6 +3647,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 .declaration_is_enum(self.source, parameter)
         {
             self.fundamental_bindings.insert(value);
+        }
+        if cpp_binding_is_arithmetic(parameter, declarator) {
+            self.arithmetic_bindings.insert(value);
         }
         self.record_declared_binding_type(value, parameter, declarator);
         self.locals
@@ -4330,8 +4539,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.binding_type_identities.get(&value).cloned()
             }
             "call_expression" => {
-                let definition =
-                    self.exact_function_definition(node.child_by_field_name("function")?)?;
+                let function = cpp_member_call_callee(node.child_by_field_name("function")?);
+                let definition = self.exact_function_definition(function)?;
                 // Signature metadata answers "incomplete" whenever a provider
                 // returns exactly the cap it was handed, because a capped
                 // cursor cannot prove exhaustion: a store-backed read of a
@@ -4444,6 +4653,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             return Ok(());
         };
         let written_arguments = call_arguments(call);
+        if written_arguments
+            .iter()
+            .copied()
+            .any(is_spread_argument_node)
+        {
+            return Ok(());
+        }
         if let [argument] = written_arguments.as_slice()
             && !self.exact_modeled_receiver_argument(&owner_id, *argument)
         {
@@ -4855,14 +5071,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 },
             )?;
         }
-        self.session.add_target_edge(
-            builder,
-            point,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, point, EdgeTarget::exceptional(exceptional))?;
         self.abrupt(builder, exceptional, scope, CompletionKind::Throw, None)
     }
 
@@ -4872,6 +5082,20 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         node: Node<'tree>,
         kind: SemanticValueKind,
     ) -> Result<ValueId, CppLoweringError> {
+        let kind = if self.is_c_source
+            && node.kind() == "identifier"
+            && nonempty_node_text(self.source, node).is_some_and(|name| {
+                self.binding_value(name, node.start_byte()).is_none()
+                    && !self.shadowed_file_names.contains(name)
+                    && !self.object_like_macros.contains(name)
+                    && !self.function_like_macros.contains(name)
+                    && self.file_names.lookup(name, node.start_byte())
+                        == Some(CppFileNameKind::Function)
+            }) {
+            SemanticValueKind::Callable
+        } else {
+            kind
+        };
         self.session.cached_node_value(
             builder,
             &mut self.expression_values,
@@ -4935,6 +5159,95 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
         }
         true
+    }
+
+    fn array_bound_is_constant(&self, node: Node<'tree>) -> bool {
+        match node.kind() {
+            "number_literal" => true,
+            "identifier" => {
+                self.is_c_source
+                    && nonempty_node_text(self.source, node).is_some_and(|name| {
+                        self.binding_value(name, node.start_byte()).is_none()
+                            && !self.shadowed_file_names.contains(name)
+                            && !self.object_like_macros.contains(name)
+                            && !self.function_like_macros.contains(name)
+                            && self.file_names.lookup(name, node.start_byte())
+                                == Some(CppFileNameKind::Enumerator)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn collect_shadowed_file_names(&mut self, root: Node<'tree>) {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if node.id() != root.id() && cpp_nested_execution_boundary(node) {
+                continue;
+            }
+            if matches!(node.kind(), "declaration" | "type_definition") {
+                for name in cpp_local_declarators(node)
+                    .into_iter()
+                    .filter_map(declarator_name_node)
+                {
+                    if let Some(name) = nonempty_node_text(self.source, name) {
+                        self.shadowed_file_names.insert(name.into());
+                    }
+                }
+            }
+            if node.kind() == "enumerator"
+                && let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|n| nonempty_node_text(self.source, n))
+            {
+                self.shadowed_file_names.insert(name.into());
+            }
+            pending.extend(named_children(node));
+        }
+    }
+
+    fn procedure_has_variably_modified_declarator(&self, root: Node<'tree>) -> bool {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if node.id() != root.id()
+                && matches!(node.kind(), "function_definition" | "lambda_expression")
+            {
+                continue;
+            }
+            if matches!(
+                node.kind(),
+                "array_declarator" | "abstract_array_declarator"
+            ) && node
+                .child_by_field_name("size")
+                .is_some_and(|size| !self.array_bound_is_constant(size))
+            {
+                return true;
+            }
+            // The C++ grammar recovers `int (*p)[n]` as a subscript of a
+            // type-shaped call when the declaration appears in a block.
+            // Its bound must still make size results fail closed.
+            if node.kind() == "subscript_expression"
+                && node.child_by_field_name("argument").is_some_and(|call| {
+                    call.kind() == "call_expression"
+                        && call
+                            .child_by_field_name("function")
+                            .is_some_and(|ty| is_type_syntax(ty.kind()))
+                        && call.child_by_field_name("arguments").is_some_and(|args| {
+                            args.named_child_count() == 1
+                                && args.named_child(0).is_some_and(|arg| {
+                                    arg.kind() == "pointer_expression" && has_direct_token(arg, "*")
+                                })
+                        })
+                })
+                && cpp_subscript_indices(node)
+                    .iter()
+                    .any(|size| !self.array_bound_is_constant(*size))
+            {
+                return true;
+            }
+            pending.extend(named_children(node));
+        }
+        false
     }
 
     /// Whether evaluating `node` can be observed by the evaluation of a
@@ -5014,6 +5327,59 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 .is_some_and(|value| self.pointer_bindings.contains(&value))
     }
 
+    /// Prove a scalar cast from a raw pointer without assuming class conversions.
+    fn scalar_pointer_cast_is_builtin(&self, node: Node<'tree>) -> bool {
+        if node.kind() != "cast_expression" {
+            return false;
+        }
+        let Some(ty) = node.child_by_field_name("type") else {
+            return false;
+        };
+        if ty.child_by_field_name("declarator").is_some() {
+            return false;
+        }
+        let Some(base) = ty
+            .child_by_field_name("type")
+            .or_else(|| first_named_child(ty))
+        else {
+            return false;
+        };
+        if !matches!(base.kind(), "primitive_type" | "sized_type_specifier")
+            || nonempty_node_text(self.source, base) == Some("void")
+        {
+            return false;
+        }
+        let Some(mut operand) = node.child_by_field_name("value") else {
+            return false;
+        };
+        while operand.kind() == "parenthesized_expression" {
+            let Some(inner) = first_named_child(operand) else {
+                return false;
+            };
+            operand = inner;
+        }
+        if operand.kind() == "pointer_expression" && has_direct_token(operand, "&") {
+            let Some(mut argument) = operand.child_by_field_name("argument") else {
+                return false;
+            };
+            while argument.kind() == "parenthesized_expression" {
+                let Some(inner) = first_named_child(argument) else {
+                    return false;
+                };
+                argument = inner;
+            }
+            return argument.kind() == "identifier"
+                && nonempty_node_text(self.source, argument)
+                    .and_then(|name| self.binding_value(name, argument.start_byte()))
+                    .is_some_and(|value| {
+                        self.arithmetic_bindings.contains(&value)
+                            || self.scalar_bindings.contains_key(&value)
+                            || self.pointer_bindings.contains(&value)
+                    });
+        }
+        self.pointer_access_is_builtin(operand)
+    }
+
     /// Whether the unspecified relative evaluation order of `operands` can
     /// change the program's values: at most one observable operand pins the
     /// order down to a single meaning.
@@ -5041,6 +5407,49 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             name
         };
         let Some(source) = self.binding_value(name, node.start_byte()) else {
+            if !self.is_c_source || self.shadowed_file_names.contains(name) {
+                return Ok(());
+            }
+            if self.object_like_macros.contains(name) || self.function_like_macros.contains(name) {
+                return Ok(());
+            }
+            match self.file_names.lookup(name, node.start_byte()) {
+                Some(CppFileNameKind::Enumerator) => {
+                    let source = self.value(builder, point, SemanticValueKind::Constant)?;
+                    self.session.append_language_defined_value_flows(
+                        builder,
+                        point,
+                        [source],
+                        target,
+                    )?;
+                }
+                Some(CppFileNameKind::Function) => {
+                    let metadata = self.metadata(point)?;
+                    self.append_effect(
+                        builder,
+                        point,
+                        SemanticEffect::CallableReference {
+                            result: target,
+                            callable: CallableValue {
+                                kind: CallableReferenceKind::Function,
+                                targets: CallableTargetResolution::Unknown,
+                                target_evidence: metadata.evidence,
+                                bound_receiver: None,
+                                environment: None,
+                            },
+                        },
+                    )?;
+                    self.add_gap(
+                        builder,
+                        point,
+                        SemanticGapSubject::Value(target),
+                        SemanticCapability::CallableReferences,
+                        SemanticGapKind::Unknown,
+                        "same-file function designator target requires resolution",
+                    )?;
+                }
+                None => {}
+            }
             return Ok(());
         };
         self.session.append_value_flow_if_distinct(
@@ -5717,16 +6126,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // keeps the fold legible: nothing else in the frozen artifact says the
         // branch was constant (#2443).
         if let Some(value) = cpp_folded_boolean_constant(self.source, node) {
-            let taken = if value { when_true } else { when_false };
-            self.session.add_target_edge(builder, entry, taken)?;
-            return self.record_guard(
-                builder,
-                entry,
-                GuardPredicate::ConstantBoolean { value },
-                None,
-                value.then_some(when_true),
-                (!value).then_some(when_false),
-            );
+            self.session
+                .fold_constant_condition(builder, entry, value, when_true, when_false)?;
+            return Ok(());
         }
         match (node.kind(), binary_operator(node)) {
             ("binary_expression", Some(operator @ ("&&" | "||"))) => {
@@ -5781,10 +6183,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         when_false,
                         scope,
                     });
-                    EdgeTarget {
-                        point: consequence_entry,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    }
+                    EdgeTarget::conditional_true(consequence_entry)
                 } else {
                     // GNU's omitted middle operand reuses the already evaluated predicate.
                     when_true
@@ -5793,10 +6192,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     node: predicate,
                     entry,
                     when_true: true_target,
-                    when_false: EdgeTarget {
-                        point: alternative_entry,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_false: EdgeTarget::conditional_false(alternative_entry),
                     scope,
                 });
                 Ok(())
@@ -6493,23 +6889,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             let body = first_runtime_named_child(alternative).unwrap_or(alternative);
             let alternative_entry = self.session.add_node_point(builder, body, Vec::new())?;
             stack.push(self.execution_work(body, alternative_entry, completion, scope));
-            EdgeTarget {
-                point: alternative_entry,
-                kind: ControlEdgeKind::ConditionalFalse,
-            }
+            EdgeTarget::conditional_false(alternative_entry)
         } else {
-            EdgeTarget {
-                point: completion.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            }
+            EdgeTarget::conditional_false(completion.point)
         };
         stack.push(Work::Condition {
             node: condition,
             entry,
-            when_true: EdgeTarget {
-                point: consequence_entry,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
+            when_true: EdgeTarget::conditional_true(consequence_entry),
             when_false,
             scope,
         });
@@ -6567,10 +6954,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             builder,
             Some(condition),
             next,
-            EdgeTarget {
-                point: condition_entry,
-                kind: ControlEdgeKind::LoopBack,
-            },
+            EdgeTarget::loop_back(condition_entry),
             "leaving a while statement may destroy an object declared by its condition",
             "finishing a while iteration may destroy an object declared by its condition before reevaluation",
         )?;
@@ -6583,19 +6967,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target: iteration_target.point,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         stack.push(self.execution_work(body, body_entry, iteration_target, loop_scope));
         stack.push(Work::Condition {
             node: condition,
             entry: condition_entry,
-            when_true: EdgeTarget {
-                point: body_entry,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-            when_false: EdgeTarget {
-                point: exit_target.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            when_true: EdgeTarget::conditional_true(body_entry),
+            when_false: EdgeTarget::conditional_false(exit_target.point),
             scope: loop_scope,
         });
         self.session
@@ -6629,18 +7007,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target: condition_entry,
                 continue_edge_kind: ControlEdgeKind::Normal,
             },
-        );
+        )?;
         stack.push(Work::Condition {
             node: condition,
             entry: condition_entry,
-            when_true: EdgeTarget {
-                point: body_entry,
-                kind: ControlEdgeKind::LoopBack,
-            },
-            when_false: EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            when_true: EdgeTarget::loop_back(body_entry),
+            when_false: EdgeTarget::conditional_false(next.point),
             scope: loop_scope,
         });
         stack.push(self.execution_work(
@@ -6695,10 +7067,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             builder,
             condition,
             initializer_exit,
-            EdgeTarget {
-                point: update_target,
-                kind: ControlEdgeKind::LoopBack,
-            },
+            EdgeTarget::loop_back(update_target),
             "leaving a for statement may destroy an object declared by its condition",
             "finishing a for iteration may destroy an object declared by its condition before update and reevaluation",
         )?;
@@ -6711,15 +7080,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target: iteration_target.point,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         if let Some(update) = update {
             stack.push(Work::Expression {
                 node: update,
                 entry: update_entry.expect("allocated update entry"),
-                next: EdgeTarget {
-                    point: condition_entry,
-                    kind: ControlEdgeKind::LoopBack,
-                },
+                next: EdgeTarget::loop_back(condition_entry),
                 scope: loop_scope,
             });
         }
@@ -6728,24 +7094,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             stack.push(Work::Condition {
                 node: condition,
                 entry: condition_entry,
-                when_true: EdgeTarget {
-                    point: body_entry,
-                    kind: ControlEdgeKind::ConditionalTrue,
-                },
-                when_false: EdgeTarget {
-                    point: loop_exit.point,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                },
+                when_true: EdgeTarget::conditional_true(body_entry),
+                when_false: EdgeTarget::conditional_false(loop_exit.point),
                 scope: loop_scope,
             });
         } else {
             self.session.add_target_edge(
                 builder,
                 condition_entry,
-                EdgeTarget {
-                    point: body_entry,
-                    kind: ControlEdgeKind::ConditionalTrue,
-                },
+                EdgeTarget::conditional_true(body_entry),
             )?;
         }
         // When the initializer already establishes the condition, the first
@@ -6798,19 +7155,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 point: self.normal_cleanup_boundary(
                     builder,
                     node,
-                    EdgeTarget {
-                        point: test,
-                        kind: ControlEdgeKind::LoopBack,
-                    },
+                    EdgeTarget::loop_back(test),
                     "finishing a range-for iteration may destroy the per-iteration loop binding before increment and retest",
                 )?,
                 kind: ControlEdgeKind::LoopBack,
             }
         } else {
-            EdgeTarget {
-                point: test,
-                kind: ControlEdgeKind::LoopBack,
-            }
+            EdgeTarget::loop_back(test)
         };
         let break_target = if binding_requires_cleanup {
             EdgeTarget::normal(self.normal_cleanup_boundary(
@@ -6831,7 +7182,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target: iteration_target.point,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         for (capability, detail) in [
             (
                 SemanticCapability::Calls,
@@ -6855,22 +7206,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 detail,
             )?;
         }
-        self.session.add_target_edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: binding,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-        )?;
-        self.session.add_target_edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: loop_exit,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, test, EdgeTarget::conditional_true(binding))?;
+        self.session
+            .add_target_edge(builder, test, EdgeTarget::conditional_false(loop_exit))?;
         self.session
             .add_target_edge(builder, binding, EdgeTarget::normal(body_entry))?;
         stack.push(self.execution_work(body, body_entry, iteration_target, loop_scope));
@@ -6956,7 +7295,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 break_target: completion.point,
                 break_edge_kind: completion.kind,
             },
-        );
+        )?;
         let mut has_default = false;
         for case in &cases {
             has_default |= case.child_by_field_name("value").is_none();
@@ -6981,10 +7320,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.session.add_target_edge(
                 builder,
                 dispatch,
-                EdgeTarget {
-                    point: completion.point,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                },
+                EdgeTarget::conditional_false(completion.point),
             )?;
         }
         // Lower the lexical switch body exactly once. The body entry is
@@ -7057,13 +7393,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.session.add_target_edge(
                 builder,
                 dispatcher,
-                EdgeTarget {
-                    point: unmatched,
-                    kind: ControlEdgeKind::Exceptional,
-                },
+                EdgeTarget::exceptional(unmatched),
             )?;
             self.abrupt(builder, unmatched, scope, CompletionKind::Throw, None)?;
-            builder.push_scope(Some(scope), ScopeBinding::Handler { entry: dispatcher })
+            builder.push_scope(Some(scope), ScopeBinding::Handler { entry: dispatcher })?
         };
 
         for ((catch, body), catch_entry) in catches.iter().zip(&catch_bodies).zip(&catch_entries) {
@@ -7172,13 +7505,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.session.add_target_edge(
                     builder,
                     entry,
-                    EdgeTarget {
-                        point: dispatcher,
-                        kind: ControlEdgeKind::Exceptional,
-                    },
+                    EdgeTarget::exceptional(dispatcher),
                 )?;
                 let try_scope =
-                    builder.push_scope(Some(scope), ScopeBinding::Handler { entry: dispatcher });
+                    builder.push_scope(Some(scope), ScopeBinding::Handler { entry: dispatcher })?;
                 stack.push(self.execution_work(handler_body, handler_entry, next, scope));
 
                 if let Some(filter) = clause.child_by_field_name("filter") {
@@ -7187,14 +7517,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     stack.push(Work::Condition {
                         node: filter,
                         entry: dispatcher,
-                        when_true: EdgeTarget {
-                            point: handler_entry,
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
-                        when_false: EdgeTarget {
-                            point: unmatched,
-                            kind: ControlEdgeKind::ConditionalFalse,
-                        },
+                        when_true: EdgeTarget::conditional_true(handler_entry),
+                        when_false: EdgeTarget::conditional_false(unmatched),
                         scope,
                     });
                 } else {
@@ -7364,14 +7688,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
             stack.push(self.execution_work(branch, branch_entry, next, scope));
         }
-        self.session.add_target_edge(
-            builder,
-            entry,
-            EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
-        )
+        self.session
+            .add_target_edge(builder, entry, EdgeTarget::conditional_false(next.point))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7390,7 +7708,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.emit_lexical_input_flow(builder, node, entry, result)?;
         }
         match node.kind() {
-            "call_expression" if is_unevaluated_builtin_call(self.source, node) => {
+            "call_expression"
+                if !self.is_c_source && is_unevaluated_builtin_call(self.source, node) =>
+            {
                 self.add_gap(
                     builder,
                     entry,
@@ -7399,6 +7719,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     SemanticGapKind::Unknown,
                     "tree-sitter recovered a C++ unevaluated builtin operand as call-shaped syntax; the operand is not executed without type refinement",
                 )?;
+                let builtin = node
+                    .child_by_field_name("function")
+                    .and_then(|function| nonempty_node_text(self.source, function));
                 self.add_gap(
                     builder,
                     entry,
@@ -7407,6 +7730,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     SemanticGapKind::Unsupported,
                     "calls nested in noexcept/typeid operands are intentionally not emitted as immediate call sites",
                 )?;
+                if builtin == Some("noexcept") {
+                    let value = self.value(
+                        builder,
+                        entry,
+                        SemanticValueKind::LanguageDefined("cpp.sizeof_result".into()),
+                    )?;
+                    self.session.append_language_defined_value_flows(
+                        builder,
+                        entry,
+                        [value],
+                        result,
+                    )?;
+                }
                 self.session.add_target_edge(builder, entry, next)
             }
             "call_expression" | "new_expression" => {
@@ -7419,40 +7755,127 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 let condition = required_field(node, "condition")?;
                 let consequence = node.child_by_field_name("consequence");
                 let alternative = required_field(node, "alternative")?;
-                let alternative_entry =
-                    self.session
-                        .add_node_point(builder, alternative, Vec::new())?;
-                stack.push(Work::Expression {
-                    node: alternative,
-                    entry: alternative_entry,
-                    next,
-                    scope,
-                });
-                let when_true = if let Some(consequence) = consequence {
-                    let consequence_entry =
+                if consequence.is_none() {
+                    self.add_gap(
+                        builder,
+                        entry,
+                        SemanticGapSubject::Value(result),
+                        SemanticCapability::Values,
+                        SemanticGapKind::Unknown,
+                        "GNU omitted-middle conditional result is not modeled",
+                    )?;
+                    let alternative_entry =
                         self.session
-                            .add_node_point(builder, consequence, Vec::new())?;
+                            .add_node_point(builder, alternative, Vec::new())?;
                     stack.push(Work::Expression {
-                        node: consequence,
-                        entry: consequence_entry,
+                        node: alternative,
+                        entry: alternative_entry,
                         next,
                         scope,
                     });
-                    EdgeTarget {
-                        point: consequence_entry,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    }
+                    stack.push(Work::Condition {
+                        node: condition,
+                        entry,
+                        when_true: next,
+                        when_false: EdgeTarget::conditional_false(alternative_entry),
+                        scope,
+                    });
+                    return Ok(());
+                }
+                let proven = self.is_c_source
+                    || (self.expression_is_fundamental(condition, true)
+                        && consequence.is_none_or(|arm| self.expression_is_fundamental(arm, true))
+                        && self.expression_is_fundamental(alternative, true));
+                if !proven {
+                    self.add_gap(
+                        builder,
+                        entry,
+                        SemanticGapSubject::Value(result),
+                        SemanticCapability::Values,
+                        SemanticGapKind::Unknown,
+                        "conditional conversion is not proven built-in",
+                    )?;
+                }
+                let alt_entry = self
+                    .session
+                    .add_node_point(builder, alternative, Vec::new())?;
+                let alt_terminal = self
+                    .session
+                    .add_node_point(builder, alternative, Vec::new())?;
+                // A void conditional cannot be consumed, so unproven call arms may flow here.
+                if proven && !cpp_expression_is_void_cast(self.source, alternative) {
+                    let value = self.expression_value(
+                        builder,
+                        alternative,
+                        cpp_expression_value_kind(self.source, alternative),
+                    )?;
+                    self.append_effect(
+                        builder,
+                        alt_terminal,
+                        SemanticEffect::Assignment {
+                            target: result,
+                            value,
+                        },
+                    )?;
+                    self.session.append_language_defined_value_flows(
+                        builder,
+                        alt_terminal,
+                        [value],
+                        result,
+                    )?;
+                }
+                self.session.add_target_edge(builder, alt_terminal, next)?;
+                stack.push(Work::Expression {
+                    node: alternative,
+                    entry: alt_entry,
+                    next: EdgeTarget::normal(alt_terminal),
+                    scope,
+                });
+                let true_node = consequence.unwrap_or(condition);
+                let true_terminal = self
+                    .session
+                    .add_node_point(builder, true_node, Vec::new())?;
+                if proven && !cpp_expression_is_void_cast(self.source, true_node) {
+                    let value = self.expression_value(
+                        builder,
+                        true_node,
+                        cpp_expression_value_kind(self.source, true_node),
+                    )?;
+                    self.append_effect(
+                        builder,
+                        true_terminal,
+                        SemanticEffect::Assignment {
+                            target: result,
+                            value,
+                        },
+                    )?;
+                    self.session.append_language_defined_value_flows(
+                        builder,
+                        true_terminal,
+                        [value],
+                        result,
+                    )?;
+                }
+                self.session.add_target_edge(builder, true_terminal, next)?;
+                let true_entry = if let Some(arm) = consequence {
+                    let arm_entry = self.session.add_node_point(builder, arm, Vec::new())?;
+                    stack.push(Work::Expression {
+                        node: arm,
+                        entry: arm_entry,
+                        next: EdgeTarget::normal(true_terminal),
+                        scope,
+                    });
+                    arm_entry
                 } else {
-                    next
+                    true_terminal
                 };
+                let when_true = EdgeTarget::conditional_true(true_entry);
+                let when_false = EdgeTarget::conditional_false(alt_entry);
                 stack.push(Work::Condition {
                     node: condition,
                     entry,
                     when_true,
-                    when_false: EdgeTarget {
-                        point: alternative_entry,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_false,
                     scope,
                 });
                 Ok(())
@@ -7460,34 +7883,48 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             "binary_expression" if matches!(binary_operator(node), Some("&&" | "||")) => {
                 let left = required_field(node, "left")?;
                 let right = required_field(node, "right")?;
+                let proven = self.is_c_source || self.expression_is_fundamental(node, true);
+                if !proven {
+                    self.add_gap(
+                        builder,
+                        entry,
+                        SemanticGapSubject::Value(result),
+                        SemanticCapability::Values,
+                        SemanticGapKind::Unknown,
+                        "logical operator result is not proven built-in",
+                    )?;
+                }
+                let terminal = self.session.add_node_point(builder, node, Vec::new())?;
+                if proven {
+                    let value = self.value(
+                        builder,
+                        terminal,
+                        SemanticValueKind::LanguageDefined("cpp.logical_result".into()),
+                    )?;
+                    self.session.append_language_defined_value_flows(
+                        builder,
+                        terminal,
+                        [value],
+                        result,
+                    )?;
+                }
+                self.session.add_target_edge(builder, terminal, next)?;
                 let right_entry = self.session.add_node_point(builder, right, Vec::new())?;
                 stack.push(Work::Expression {
                     node: right,
                     entry: right_entry,
-                    next,
+                    next: EdgeTarget::normal(terminal),
                     scope,
                 });
                 let (when_true, when_false) = if binary_operator(node) == Some("&&") {
                     (
-                        EdgeTarget {
-                            point: right_entry,
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
-                        EdgeTarget {
-                            point: next.point,
-                            kind: ControlEdgeKind::ConditionalFalse,
-                        },
+                        EdgeTarget::conditional_true(right_entry),
+                        EdgeTarget::conditional_false(terminal),
                     )
                 } else {
                     (
-                        EdgeTarget {
-                            point: next.point,
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
-                        EdgeTarget {
-                            point: right_entry,
-                            kind: ControlEdgeKind::ConditionalFalse,
-                        },
+                        EdgeTarget::conditional_true(terminal),
+                        EdgeTarget::conditional_false(right_entry),
                     )
                 };
                 stack.push(Work::Condition {
@@ -7502,11 +7939,46 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             "comma_expression" => {
                 let left = required_field(node, "left")?;
                 let right = required_field(node, "right")?;
+                let terminal = self.session.add_node_point(builder, node, Vec::new())?;
+                if self.is_c_source
+                    || (self.expression_is_fundamental(left, true)
+                        && self.expression_is_fundamental(right, true))
+                {
+                    let value = self.expression_value(
+                        builder,
+                        right,
+                        cpp_expression_value_kind(self.source, right),
+                    )?;
+                    self.append_effect(
+                        builder,
+                        terminal,
+                        SemanticEffect::Assignment {
+                            target: result,
+                            value,
+                        },
+                    )?;
+                    self.session.append_language_defined_value_flows(
+                        builder,
+                        terminal,
+                        [value],
+                        result,
+                    )?;
+                } else {
+                    self.add_gap(
+                        builder,
+                        entry,
+                        SemanticGapSubject::Value(result),
+                        SemanticCapability::Values,
+                        SemanticGapKind::Unknown,
+                        "comma operator is not proven built-in",
+                    )?;
+                }
+                self.session.add_target_edge(builder, terminal, next)?;
                 let right_entry = self.session.add_node_point(builder, right, Vec::new())?;
                 stack.push(Work::Expression {
                     node: right,
                     entry: right_entry,
-                    next,
+                    next: EdgeTarget::normal(terminal),
                     scope,
                 });
                 stack.push(Work::Expression {
@@ -7874,6 +8346,35 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     SemanticGapKind::Unsupported,
                     "potential calls in unevaluated operands are intentionally not emitted as call sites; VLA and polymorphic typeid exceptions require refinement",
                 )?;
+                if node.kind() == "offsetof_expression"
+                    || (self.variably_modified
+                        && matches!(node.kind(), "sizeof_expression" | "alignof_expression"))
+                {
+                    self.add_gap(
+                        builder,
+                        entry,
+                        SemanticGapSubject::Value(result),
+                        SemanticCapability::Values,
+                        SemanticGapKind::Unknown,
+                        if node.kind() == "offsetof_expression" {
+                            "offsetof result requires layout refinement"
+                        } else {
+                            "procedure contains a variably modified declarator"
+                        },
+                    )?;
+                } else if node.kind() != "decltype" {
+                    let value = self.value(
+                        builder,
+                        entry,
+                        SemanticValueKind::LanguageDefined("cpp.sizeof_result".into()),
+                    )?;
+                    self.session.append_language_defined_value_flows(
+                        builder,
+                        entry,
+                        [value],
+                        result,
+                    )?;
+                }
                 self.session.add_target_edge(builder, entry, next)
             }
             "generic_expression" => {
@@ -8077,7 +8578,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         stack,
                     );
                 }
-                let built_in_operator = self.expression_is_fundamental(node, true);
+                let built_in_operator = (self.is_c_source
+                    && matches!(node.kind(), "binary_expression" | "unary_expression"))
+                    || self.expression_is_fundamental(node, true)
+                    || (!self.is_c_source && self.scalar_pointer_cast_is_builtin(node));
                 if !self.is_c_source && expression_may_invoke_overload(node) && !built_in_operator {
                     self.add_implicit_operator_gaps(
                         builder,
@@ -8102,6 +8606,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     )?;
                 }
                 if !built_in_operator {
+                    if !self.is_c_source {
+                        self.add_gap(
+                            builder,
+                            entry,
+                            SemanticGapSubject::Value(result),
+                            SemanticCapability::Values,
+                            SemanticGapKind::Unknown,
+                            "operator or conversion result is not proven to be built-in",
+                        )?;
+                    }
                     return self
                         .schedule_expressions(builder, entry, &children, next, scope, stack);
                 }
@@ -8294,16 +8808,35 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         self.binding_value(name, argument.start_byte()).is_some()
                     })
             });
-        let argument_values = arguments
+        let call_arguments = arguments
             .iter()
             .map(|argument| {
-                self.expression_value(
+                let spread = is_spread_argument_node(*argument);
+                let value_node = if spread {
+                    required_field(*argument, "pattern")?
+                } else {
+                    *argument
+                };
+                let value = self.expression_value(
                     builder,
-                    *argument,
-                    cpp_expression_value_kind(self.source, *argument),
-                )
+                    value_node,
+                    cpp_expression_value_kind(self.source, value_node),
+                )?;
+                Ok(SemanticCallArgument {
+                    value,
+                    expansion: if spread {
+                        CallArgumentExpansion::Spread(ArgumentDomain::Positional)
+                    } else {
+                        CallArgumentExpansion::Direct(ArgumentDomain::Positional)
+                    },
+                    keyword: None,
+                })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, CppLoweringError>>()?;
+        let argument_values = call_arguments
+            .iter()
+            .map(|argument| argument.value)
+            .collect::<Vec<_>>();
         let call_site = if is_noreturn {
             self.session.add_diverging_call_site(
                 builder,
@@ -8312,12 +8845,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     callee,
                     receiver,
                     member_selection: None,
-                    arguments: argument_values
-                        .iter()
-                        .map(|value| {
-                            SemanticCallArgument::direct(*value, ArgumentDomain::Positional)
-                        })
-                        .collect(),
+                    arguments: call_arguments.clone().into(),
                     result: Some(result),
                     thrown: Some(thrown),
                     declared_targets: resolution.clone(),
@@ -8333,12 +8861,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     callee,
                     receiver,
                     member_selection: None,
-                    arguments: argument_values
-                        .iter()
-                        .map(|value| {
-                            SemanticCallArgument::direct(*value, ArgumentDomain::Positional)
-                        })
-                        .collect(),
+                    arguments: call_arguments.into(),
                     normal_results: Box::new([]),
                     result: Some(result),
                     thrown: Some(thrown),
@@ -8364,14 +8887,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.session.add_target_edge(builder, normal, next)?;
             call_site
         };
-        self.session.add_target_edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
         self.abrupt(builder, exceptional, scope, CompletionKind::Throw, None)?;
         self.resolution_gaps(builder, invoke, callee, call_site, &resolution)?;
 
@@ -8773,22 +9290,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         )?;
 
         let initialize = self.session.add_node_point(builder, node, Vec::new())?;
-        self.session.add_target_edge(
-            builder,
-            entry,
-            EdgeTarget {
-                point: initialize,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-        )?;
-        self.session.add_target_edge(
-            builder,
-            entry,
-            EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, entry, EdgeTarget::conditional_true(initialize))?;
+        self.session
+            .add_target_edge(builder, entry, EdgeTarget::conditional_false(next.point))?;
         if values.is_empty() {
             self.session.add_target_edge(builder, initialize, next)
         } else {
@@ -8873,7 +9378,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         kind: CompletionKind,
         label: Option<&str>,
     ) -> Result<(), CppLoweringError> {
-        let Some(route) = builder.resolve_completion(scope, &CompletionRequest::new(kind, label))
+        let Some(route) =
+            builder.resolve_completion(scope, &CompletionRequest::new(kind, label))?
         else {
             if matches!(kind, CompletionKind::Break | CompletionKind::Continue) {
                 self.session.add_unmatched_completion_gap(
@@ -9505,6 +10011,13 @@ fn cpp_binding_is_fundamental(declaration: Node<'_>, declarator: Node<'_>) -> bo
             .is_some_and(cpp_type_is_fundamental)
 }
 
+fn cpp_binding_is_arithmetic(declaration: Node<'_>, declarator: Node<'_>) -> bool {
+    cpp_binding_is_fundamental(declaration, declarator)
+        && declaration
+            .child_by_field_name("type")
+            .is_some_and(|ty| matches!(ty.kind(), "primitive_type" | "sized_type_specifier"))
+}
+
 fn cpp_declaration_value_transfer_is_exact(
     source: &str,
     declaration: Node<'_>,
@@ -9801,6 +10314,28 @@ fn cpp_subscript_indices(access: Node<'_>) -> Vec<Node<'_>> {
         return named_children(indices);
     }
     access.child_by_field_name("index").into_iter().collect()
+}
+
+fn cpp_expression_is_void_cast(source: &str, mut node: Node<'_>) -> bool {
+    while node.kind() == "parenthesized_expression" {
+        let Some(inner) = first_named_child(node) else {
+            return false;
+        };
+        node = inner;
+    }
+    node.kind() == "cast_expression"
+        && node
+            .child_by_field_name("type")
+            .is_some_and(|ty| ty.child_by_field_name("declarator").is_none())
+        && node
+            .child_by_field_name("type")
+            .and_then(|ty| {
+                ty.child_by_field_name("type")
+                    .or_else(|| first_named_child(ty))
+            })
+            .is_some_and(|ty| {
+                ty.kind() == "primitive_type" && nonempty_node_text(source, ty) == Some("void")
+            })
 }
 
 fn cpp_expression_value_kind(source: &str, node: Node<'_>) -> SemanticValueKind {
@@ -10494,7 +11029,18 @@ mod tests {
     use brokk_bifrost_core::text_utils::compute_line_starts;
 
     /// Lower one C++ fixture and return the named procedure's parts.
-    fn lower_procedure_named(source: &str, procedure_name: &str) -> ProcedureSemanticsParts {
+    fn fixture_outcome(
+        source: &str,
+        inspect: impl FnOnce(&ProcedureEnumeration<'_>),
+    ) -> SemanticOutcome<Vec<ProcedureSemanticsParts>> {
+        fixture_outcome_with_extension(source, "cpp", inspect)
+    }
+
+    fn fixture_outcome_with_extension(
+        source: &str,
+        extension: &str,
+        inspect: impl FnOnce(&ProcedureEnumeration<'_>),
+    ) -> SemanticOutcome<Vec<ProcedureSemanticsParts>> {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_cpp::LANGUAGE.into())
@@ -10506,15 +11052,23 @@ mod tests {
             compute_line_starts(source),
             LanguageDialect::Standard(Language::Cpp),
             PreparedSourceOrigin::Disk,
-            None,
         );
         let root = tempfile::tempdir().expect("isolated C++ lowering project");
-        let file = ProjectFile::new(root.path(), "fixture.cpp");
+        let file = ProjectFile::new(root.path(), format!("fixture.{extension}"));
         std::fs::write(file.abs_path(), source).expect("write the C++ lowering input");
         let analyzer = CppAnalyzer::from_project(
             brokk_bifrost_core::analyzer::project::TestProject::new(root.path(), Language::Cpp),
         );
-        let SemanticOutcome::Complete { value, .. } = CppSemanticLowerer::new(&analyzer)
+        let inventory = enumerate_procedures(
+            &analyzer,
+            &file,
+            &prepared,
+            &SemanticBudget::default(),
+            &CancellationToken::default(),
+        )
+        .expect("C++ inventory succeeds");
+        inspect(&inventory);
+        CppSemanticLowerer::new(&analyzer)
             .lower(
                 &file,
                 &prepared,
@@ -10523,10 +11077,17 @@ mod tests {
                 &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
             )
             .expect("C++ lowering succeeds")
-        else {
+    }
+
+    fn lower_fixture(source: &str) -> Vec<ProcedureSemanticsParts> {
+        let SemanticOutcome::Complete { value, .. } = fixture_outcome(source, |_| {}) else {
             panic!("C++ fixture lowering must complete");
         };
         value
+    }
+
+    fn lower_procedure_named(source: &str, procedure_name: &str) -> ProcedureSemanticsParts {
+        lower_fixture(source)
             .into_iter()
             .find(|parts| {
                 parts
@@ -10547,6 +11108,520 @@ mod tests {
             .flat_map(|point| point.events.iter())
             .map(|event| &event.effect)
             .collect()
+    }
+
+    #[test]
+    #[hardwon("#18959: pointer-to-scalar casts made a local self-initializer inconclusive")]
+    fn scalar_pointer_cast_proof_preserves_gaps_for_unproven_casts() {
+        const SOURCE: &str = r#"
+struct Object {};
+enum E { A };
+enum class Scoped { A };
+struct Proxy {};
+Proxy operator&(E&);
+Proxy operator&(Scoped&);
+using Scalar = __int32;
+void f(int *p, Object class_obj, E param) {
+    E e;
+    Scoped scoped;
+    Scalar scalar = 0;
+    int z = (int)&z;
+    long a = (long)(&z);
+    unsigned long b = (unsigned long)p;
+    (void)&z;
+    (int)&class_obj;
+    (int)&e;
+    (long)&param;
+    (int)&scoped;
+    (int)&scalar;
+    (void *)p;
+    (int *)p;
+}
+"#;
+        let procedure = lower_procedure_named(SOURCE, "f");
+        let text = |id: ValueId| {
+            let span = procedure.source_mappings[procedure.values[id.index()].source.index()]
+                .locator
+                .anchor()
+                .span();
+            &SOURCE[span.start_byte() as usize..span.end_byte() as usize]
+        };
+        for (expr, proven) in [
+            ("(int)&z", true),
+            ("(long)(&z)", true),
+            ("(unsigned long)p", true),
+            ("(void)&z", false),
+            ("(int)&class_obj", false),
+            ("(int)&e", false),
+            ("(long)&param", false),
+            ("(int)&scoped", false),
+            ("(int)&scalar", true),
+            ("(void *)p", false),
+            ("(int *)p", false),
+        ] {
+            let has_gap = procedure.gaps.iter().any(|gap| {
+                matches!(gap.subject, SemanticGapSubject::Value(id) if text(id) == expr)
+                    && gap.capability == SemanticCapability::Values
+            });
+            let has_flow = effects(&procedure).iter().any(|effect|
+                matches!(effect, SemanticEffect::ValueFlow { kind: ValueFlowKind::LanguageDefined, target, .. } if text(*target) == expr));
+            assert_eq!(has_gap, !proven, "{expr}: {:?}", procedure.gaps);
+            assert_eq!(has_flow, proven, "{expr}");
+            assert!(!effects(&procedure).iter().any(|effect|
+                matches!(effect, SemanticEffect::Assignment { target, .. } if text(*target) == expr)));
+        }
+    }
+
+    #[test]
+    #[hardwon("#18959: consumed C and C++ temporaries lacked definitions")]
+    fn expression_results_cover_consumers_and_preserve_uncertainty() {
+        const C: &str = r#"
+enum E { ENUM_VALUE = 3, SIZE = 2 };
+int target(int x) { return x; }
+int fallback(void); int side(void);
+extern int (*callback)(int);
+int yes(void) { return 1 ?: fallback(); }
+int no(void) { return (0 && side()) ?: fallback(); }
+int clean(void) { int a[SIZE]; return sizeof(a); }
+int from_type(int n) { return sizeof(int[n]); }
+int from_star(int a[*]) { return sizeof a; }
+int from_typedef(int n) { typedef int Row[n]; return sizeof(Row); }
+int from_pointer(int n, int (*p)[n]) { return sizeof *p; }
+int from_local(int n) { int (*p)[n] = 0; return sizeof *p; }
+void *pointer(int flag, void *p, void *q) { return flag ? p : q; }
+void *cast_arm(int flag, void *p, void *q) { return flag ? (void *)p : q; }
+int f(int a, int b, int *p) { int (*fn)(int) = target; int (*cb)(int) = callback; int logical = (a && b) || a; return logical ? (a,b) : ENUM_VALUE + target(a) + *p; }
+"#;
+        let SemanticOutcome::Complete {
+            value: procedures, ..
+        } = fixture_outcome_with_extension(C, "c", |_| {})
+        else {
+            panic!("C lowering incomplete")
+        };
+        let named = |name: &str| {
+            procedures
+                .iter()
+                .find(|p| {
+                    p.locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|segment| segment.name())
+                        == Some(name)
+                })
+                .unwrap()
+        };
+        for name in [
+            "from_type",
+            "from_star",
+            "from_typedef",
+            "from_pointer",
+            "from_local",
+        ] {
+            let procedure = named(name);
+            assert!(
+                procedure
+                    .gaps
+                    .iter()
+                    .any(|g| matches!(g.subject, SemanticGapSubject::Value(_))
+                        && g.capability == SemanticCapability::Values
+                        && g.detail.as_ref()
+                            == "procedure contains a variably modified declarator"),
+                "{name}: {:?}",
+                procedure.gaps
+            );
+        }
+        assert!(named("clean").values.iter().any(|v| matches!(&v.kind, SemanticValueKind::LanguageDefined(name) if name.as_ref() == "cpp.sizeof_result")));
+        for (name, expected) in [("yes", false), ("no", true)] {
+            let procedure = named(name);
+            let call = procedure
+                .call_sites
+                .iter()
+                .find(|call| {
+                    let span = procedure.source_mappings
+                        [procedure.points[call.point.index()].source.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                    C[span.start_byte() as usize..span.end_byte() as usize].contains("fallback")
+                })
+                .expect("fallback is lowered");
+            let entry = procedure
+                .points
+                .iter()
+                .find(|p| {
+                    p.events
+                        .iter()
+                        .any(|event| matches!(event.effect, SemanticEffect::Entry))
+                })
+                .unwrap()
+                .id;
+            let mut seen = HashSet::default();
+            let mut pending = vec![entry];
+            while let Some(point) = pending.pop() {
+                if seen.insert(point) {
+                    pending.extend(
+                        procedure
+                            .control_edges
+                            .iter()
+                            .filter(|edge| edge.source_point == point)
+                            .map(|edge| edge.target_point),
+                    );
+                }
+            }
+            assert_eq!(
+                seen.contains(&call.point),
+                expected,
+                "{name}: fallback reachability"
+            );
+            let text = |id: ValueId| {
+                let span = procedure.source_mappings[procedure.values[id.index()].source.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                &C[span.start_byte() as usize..span.end_byte() as usize]
+            };
+            let expr = if name == "yes" {
+                "1 ?: fallback()"
+            } else {
+                "(0 && side()) ?: fallback()"
+            };
+            assert!(procedure.gaps.iter().any(
+                |gap| matches!(gap.subject, SemanticGapSubject::Value(id) if text(id) == expr)
+                    && gap.capability == SemanticCapability::Values
+            ));
+            assert!(!effects(procedure).iter().any(|effect| matches!(effect, SemanticEffect::ValueFlow { target, .. } if text(*target) == expr)));
+            if name == "no" {
+                let side = procedure
+                    .call_sites
+                    .iter()
+                    .find(|call| {
+                        let span = procedure.source_mappings
+                            [procedure.points[call.point.index()].source.index()]
+                        .locator
+                        .anchor()
+                        .span();
+                        C[span.start_byte() as usize..span.end_byte() as usize].contains("side")
+                    })
+                    .expect("side is lowered");
+                assert!(!seen.contains(&side.point));
+            }
+        }
+        let pointer = named("pointer");
+        let pointer_text = |id: ValueId| {
+            let value = &pointer.values[id.index()];
+            let span = pointer.source_mappings[value.source.index()]
+                .locator
+                .anchor()
+                .span();
+            &C[span.start_byte() as usize..span.end_byte() as usize]
+        };
+        for arm in ["p", "q"] {
+            assert!(effects(pointer).iter().any(|effect| matches!(effect, SemanticEffect::Assignment { target, value } if pointer_text(*value) == arm && pointer_text(*target) == "flag ? p : q")));
+        }
+        let cast = named("cast_arm");
+        let cast_text = |id: ValueId| {
+            let span = cast.source_mappings[cast.values[id.index()].source.index()]
+                .locator
+                .anchor()
+                .span();
+            &C[span.start_byte() as usize..span.end_byte() as usize]
+        };
+        assert!(effects(cast).iter().any(|effect| matches!(effect, SemanticEffect::Assignment { target, value } if cast_text(*target) == "flag ? (void *)p : q" && cast_text(*value) == "(void *)p")));
+        assert!(effects(cast).iter().any(|effect| matches!(effect, SemanticEffect::ValueFlow { target, .. } if cast_text(*target) == "p")));
+        assert!(!effects(cast).iter().any(|effect| matches!(effect, SemanticEffect::ValueFlow { target, .. } | SemanticEffect::Assignment { target, .. } if cast_text(*target) == "(void *)p")));
+        let f = named("f");
+        let text = |id: ValueId| {
+            let value = &f.values[id.index()];
+            let span = f.source_mappings[value.source.index()]
+                .locator
+                .anchor()
+                .span();
+            &C[span.start_byte() as usize..span.end_byte() as usize]
+        };
+        assert!(f.values.iter().any(|v| matches!(&v.kind, SemanticValueKind::LanguageDefined(name) if name.as_ref() == "cpp.logical_result")));
+        assert!(effects(f).iter().any(|effect| matches!(effect, SemanticEffect::CallableReference { result, .. } if text(*result) == "target")));
+        assert!(f.values.iter().any(|v| text(v.id) == "callback"));
+        assert!(!effects(f).iter().any(|effect| matches!(effect, SemanticEffect::CallableReference { result, .. } if text(*result) == "callback")));
+        assert!(effects(f).iter().any(|effect| matches!(effect, SemanticEffect::ValueFlow { source, target, .. } if text(*target) == "ENUM_VALUE" && matches!(f.values[source.index()].kind, SemanticValueKind::Constant))));
+        assert!(!effects(f).iter().any(|effect| matches!(effect, SemanticEffect::ValueFlow { source, target, .. } if text(*source) == "p" && text(*target) == "*p")));
+        assert!(
+            f.strict_temporary_census()
+                .iter()
+                .all(|read| text(read.value) == "*p")
+        );
+
+        const CPP: &str = "enum E { VALUE }; int target(int); struct X { int x; operator int(); }; int f(bool b, X obj) { auto p = target; return (b ? obj : 0) + VALUE; } int builtins() { return noexcept(1) + alignof(int) + requires { 1; }; } int gnu() { return 1 ?: target(0); }";
+        let builtins = lower_procedure_named(CPP, "builtins");
+        assert!(builtins.values.iter().filter(|v| matches!(&v.kind, SemanticValueKind::LanguageDefined(name) if name.as_ref() == "cpp.sizeof_result")).count() >= 3);
+        let gnu = lower_procedure_named(CPP, "gnu");
+        assert!(
+            gnu.gaps
+                .iter()
+                .any(|gap| matches!(gap.subject, SemanticGapSubject::Value(_))
+                    && gap.detail.as_ref()
+                        == "GNU omitted-middle conditional result is not modeled")
+        );
+        assert!(gnu.guard_facts.iter().any(|guard| matches!(
+            guard.predicate,
+            GuardPredicate::ConstantBoolean { value: true }
+        ) && guard.true_arm.is_some()
+            && guard.false_arm.is_none()));
+        let cpp = lower_procedure_named(CPP, "f");
+        let text = |id: ValueId| {
+            let value = &cpp.values[id.index()];
+            let span = cpp.source_mappings[value.source.index()]
+                .locator
+                .anchor()
+                .span();
+            &CPP[span.start_byte() as usize..span.end_byte() as usize]
+        };
+        assert!(cpp.values.iter().any(|v| text(v.id) == "VALUE"));
+        assert!(
+            cpp.values
+                .iter()
+                .filter(|v| text(v.id) == "VALUE")
+                .all(|v| !v.kind.is_constant())
+        );
+        assert!(cpp.values.iter().any(|v| text(v.id) == "target"));
+        assert!(!effects(&cpp).iter().any(|effect| matches!(effect, SemanticEffect::ValueFlow { source, target, .. } if text(*target) == "VALUE" && matches!(cpp.values[source.index()].kind, SemanticValueKind::Constant))));
+        assert!(!effects(&cpp).iter().any(|effect| matches!(effect, SemanticEffect::CallableReference { result, .. } if text(*result) == "target")));
+        assert!(cpp.gaps.iter().any(
+            |g| matches!(g.subject, SemanticGapSubject::Value(id) if text(id) == "b ? obj : 0")
+        ));
+        assert!(!effects(&cpp).iter().any(|effect| matches!(effect, SemanticEffect::ValueFlow { target, .. } if text(*target) == "b ? obj : 0")));
+    }
+
+    #[test]
+    #[hardwon("#18959: selected pointer values retain object identity")]
+    fn c_selected_pointer_results_preserve_identity() {
+        const C: &str = "struct S { int field; }; void step(void); void conditional(int flag, int v) { struct S a, b; struct S *p = flag ? &a : &b; p->field = v; } void comma(int v) { struct S a; struct S *p = (step(), &a); p->field = v; }";
+        let SemanticOutcome::Complete {
+            value: procedures, ..
+        } = fixture_outcome_with_extension(C, "c", |_| {})
+        else {
+            panic!("C lowering incomplete")
+        };
+        for (name, result, arms) in [
+            ("conditional", "flag ? &a : &b", &["&a", "&b"][..]),
+            ("comma", "step(), &a", &["&a"][..]),
+        ] {
+            let p = procedures
+                .iter()
+                .find(|p| {
+                    p.locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|s| s.name())
+                        == Some(name)
+                })
+                .unwrap();
+            let text = |id: ValueId| {
+                let span = p.source_mappings[p.values[id.index()].source.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                &C[span.start_byte() as usize..span.end_byte() as usize]
+            };
+            for arm in arms {
+                assert!(effects(p).iter().any(|effect| matches!(effect, SemanticEffect::Assignment { target, value } if text(*target) == result && text(*value) == *arm)), "{name}: {arm}");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#18959: C calls and unbound update results must retain their semantics")]
+    fn c_calls_and_updates_preserve_binding_boundaries() {
+        const C: &str = "int noexcept(int); struct S { int count; }; int call(int x) { return noexcept(x); } int field(struct S *s) { return ++s->count; } int local(int i) { return ++i; }";
+        let SemanticOutcome::Complete {
+            value: procedures, ..
+        } = fixture_outcome_with_extension(C, "c", |_| {})
+        else {
+            panic!("C lowering incomplete")
+        };
+        let named = |name: &str| {
+            procedures
+                .iter()
+                .find(|p| {
+                    p.locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|s| s.name())
+                        == Some(name)
+                })
+                .unwrap()
+        };
+        let call = named("call");
+        let text = |p: &ProcedureSemanticsParts, id: ValueId| {
+            let span = p.source_mappings[p.values[id.index()].source.index()]
+                .locator
+                .anchor()
+                .span();
+            &C[span.start_byte() as usize..span.end_byte() as usize]
+        };
+        assert_eq!(call.call_sites.len(), 1);
+        assert!(effects(call).iter().any(|effect| matches!(effect, SemanticEffect::ValueFlow { kind: ValueFlowKind::Return, source, .. } if text(call, *source) == "noexcept(x)")));
+        assert!(!call.values.iter().any(|v| matches!(&v.kind, SemanticValueKind::LanguageDefined(name) if name.as_ref() == "cpp.sizeof_result")));
+        let field = named("field");
+        assert!(
+            field
+                .values
+                .iter()
+                .any(|v| text(field, v.id) == "++s->count")
+        );
+        assert!(!effects(field).iter().any(|effect| matches!(effect, SemanticEffect::ValueFlow { target, .. } | SemanticEffect::Assignment { target, .. } if text(field, *target) == "++s->count")));
+        let local = named("local");
+        assert!(effects(local).iter().any(|effect| matches!(effect, SemanticEffect::Assignment { target, .. } if text(local, *target) == "++i")));
+    }
+
+    #[test]
+    #[hardwon("#18959: block declarations must not invent file-scope values")]
+    fn file_names_fail_closed() {
+        const C: &str = r#"
+int n; enum { E = 1, F = 2 }; struct S { int a[2]; };
+int loop_shadow(void) { for (enum { n = 2 } i = 0; i < n; ++i) {} return n; }
+int extern_shadow(void) { extern int E; return E; }
+int enum_shadow(void) { enum { F = 3 }; return F; }
+"#;
+        let SemanticOutcome::Complete {
+            value: procedures, ..
+        } = fixture_outcome_with_extension(C, "c", |_| {})
+        else {
+            panic!("C lowering incomplete")
+        };
+        for name in ["loop_shadow", "extern_shadow", "enum_shadow"] {
+            let p = procedures
+                .iter()
+                .find(|p| {
+                    p.locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|s| s.name())
+                        == Some(name)
+                })
+                .unwrap();
+            let text = |id: ValueId| {
+                let span = p.source_mappings[p.values[id.index()].source.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                &C[span.start_byte() as usize..span.end_byte() as usize]
+            };
+            let identifier = match name {
+                "loop_shadow" => "n",
+                "extern_shadow" => "E",
+                _ => "F",
+            };
+            assert!(p.values.iter().any(|v| text(v.id) == identifier));
+            assert!(!effects(p).iter().any(|effect| matches!(effect, SemanticEffect::ValueFlow { source, target, .. } if text(*target) == identifier && matches!(p.values[source.index()].kind, SemanticValueKind::Constant))), "{name}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#18801: C++ pack expansions have unknown positional width")]
+    fn pack_expansion_call_arguments_are_spread() {
+        let parts = lower_procedure_named(
+            r#"
+            template<class... Args> void run(Args... args) {
+                f(); f(args...); f(1, args..., 2); f(args..., args...);
+                f(g(args)...); f(std::forward<Args>(args)...);
+                object.method(args...); f<int>(args...);
+                new Thing(args...);
+            }
+        "#,
+            "run",
+        );
+        let spreads = parts
+            .call_sites
+            .iter()
+            .flat_map(|call| &call.arguments)
+            .filter(|argument| {
+                argument.expansion == CallArgumentExpansion::Spread(ArgumentDomain::Positional)
+            })
+            .count();
+        assert_eq!(spreads, 9, "{:?}", parts.call_sites);
+        let nested_results = parts
+            .call_sites
+            .iter()
+            .flat_map(|call| &call.arguments)
+            .filter(|argument| {
+                argument.expansion == CallArgumentExpansion::Spread(ArgumentDomain::Positional)
+            })
+            .filter(|argument| {
+                parts
+                    .call_sites
+                    .iter()
+                    .any(|inner| inner.result == Some(argument.value))
+            })
+            .count();
+        assert_eq!(
+            nested_results, 2,
+            "nested call results must be the spread values"
+        );
+        assert!(parts.call_sites.iter().any(|call| {
+            call.arguments.iter().map(|arg| &arg.expansion).eq([
+                &CallArgumentExpansion::Direct(ArgumentDomain::Positional),
+                &CallArgumentExpansion::Spread(ArgumentDomain::Positional),
+                &CallArgumentExpansion::Direct(ArgumentDomain::Positional),
+            ])
+        }));
+    }
+
+    #[test]
+    #[hardwon("#16732: C++ initializer statement kinds follow their grammar children")]
+    fn initializer_statement_kinds_follow_their_syntax() {
+        let source = r#"
+            struct C {
+                int a, b;
+                C() : a(1), b(2) {}
+            };
+            void f(int x) {
+                if (int value = 1; value) {}
+                if (/* leading comment */ x /* operand comment */ ++; x) {}
+                if (using T = int; true) {}
+                if (typedef int T; true) {}
+            }
+        "#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .expect("C++ grammar is valid");
+        let tree = parser.parse(source, None).expect("fixture parses");
+        assert!(
+            !tree.root_node().has_error(),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        let descendants = brokk_bifrost_analysis::analyzer::tree_walk::descendants_of_kind;
+        let initializers = descendants(tree.root_node(), "init_statement");
+        assert_eq!(initializers.len(), 4);
+        let kinds: Vec<_> = initializers
+            .iter()
+            .map(|node| {
+                (
+                    first_named_child(*node).expect("initializer child").kind(),
+                    cpp_statement_kind(*node),
+                )
+            })
+            .collect();
+        assert!(kinds.contains(&("declaration", Some("local_declaration"))));
+        assert!(kinds.contains(&("expression_statement", Some("expression"))));
+        assert!(kinds.contains(&("alias_declaration", Some("declaration"))));
+        assert!(kinds.contains(&("type_definition", Some("declaration"))));
+
+        let lists = descendants(tree.root_node(), "field_initializer_list");
+        let members = descendants(tree.root_node(), "field_initializer");
+        assert_eq!(lists.len(), 1);
+        assert_eq!(members.len(), 2);
+        assert_eq!(cpp_statement_kind(lists[0]), None);
+        assert!(
+            members
+                .iter()
+                .all(|node| cpp_statement_kind(*node) == Some("expression"))
+        );
     }
 
     #[test]
@@ -10731,6 +11806,79 @@ void run() {
     }
 
     #[test]
+    #[hardwon(
+        "#18663: recovered macro classes became phantom procedures with duplicate access labels"
+    )]
+    fn recovered_class_inventory_is_unknown() {
+        for source in [
+            "class EXPORT_MACRO Foo { public: int a; private: int b; public: int d; void m() { return; } protected: int c; };",
+            "class EXPORT_MACRO Foo { private: int a; private: int b; void m() { return; } };",
+        ] {
+            assert_recovered_inventory_unknown(source, false);
+        }
+    }
+
+    #[test]
+    #[hardwon("#18663: recovered namespace wrapper became a phantom procedure")]
+    fn recovered_namespace_inventory_is_unknown() {
+        assert_recovered_inventory_unknown(
+            "FMT_BEGIN_NAMESPACE\nnamespace detail { int f() { return 1; } }\nFMT_END_NAMESPACE\n",
+            false,
+        );
+    }
+
+    #[test]
+    #[hardwon("#18663: fragmented partial-specialization wrapper became a phantom procedure")]
+    fn recovered_fragmented_specialization_inventory_is_unknown() {
+        assert_recovered_inventory_unknown(
+            r#"namespace base {
+template <typename T> class GSL_POINTER complete<T*> {
+ public:
+  constexpr int member() const { return 1; }
+};
+constexpr int after_complete() { return 9; }
+}"#,
+            true,
+        );
+    }
+
+    fn assert_recovered_inventory_unknown(source: &str, fragmented: bool) {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let mut pending = vec![tree.root_node()];
+        let mut found = false;
+        while let Some(node) = pending.pop() {
+            if node.kind() == "function_definition"
+                && is_recovered_declaration_scope_container(node, source)
+                && (!fragmented || brokk_bifrost_cpp::declarations::is_recovered_fragmented_partial_specialization_container(node, source))
+            { found = true; }
+            pending.extend(named_children(node));
+        }
+        assert!(
+            found,
+            "fixture must contain the recovered wrapper: {source}"
+        );
+        assert!(matches!(
+            fixture_outcome(source, |inventory| assert!(matches!(
+                inventory,
+                ProcedureInventoryOutcome::Unknown { .. }
+            ))),
+            SemanticOutcome::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    #[hardwon("#18663: real functions returning elaborated classes must remain callable")]
+    fn elaborated_return_type_remains_function() {
+        let parts = lower_fixture("class Foo f() { return {}; }");
+        assert_eq!(parts.len(), 1, "{parts:#?}");
+        assert_eq!(parts[0].kind, ProcedureKind::Function);
+    }
+
+    #[test]
     fn local_class_access_specifiers_are_not_lowered_as_goto_labels() {
         const SOURCE: &str = r#"
 void run() {
@@ -10741,6 +11889,8 @@ void run() {
         int hidden;
     protected:
         int guarded;
+    public:
+        int second;
     };
     int result = 1;
     result = result;

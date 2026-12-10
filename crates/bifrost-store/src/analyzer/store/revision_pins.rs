@@ -27,16 +27,48 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{AnalyzerStore, Result, StoreError, WorkspaceSnapshotId, WorkspaceSnapshots};
 
-/// Holds revisions against cache collection until dropped. Empty for an
-/// ephemeral store, whose database no other process collects.
-#[derive(Debug)]
-#[must_use = "a pin that is dropped at once protects nothing"]
-pub struct RevisionPin {
-    _lease: Option<Lease>,
-}
+pub use brokk_bifrost_store_api::revision_pins::RevisionPin;
 
 const REVISION_RETIRING_SQL: &str = "SELECT retiring FROM workspace_revisions
      WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND revision = ?4";
+
+const PIN_PENDING_SQL: &str = "SELECT fence_id FROM pending_candidate_revisions
+ WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND min_candidate_revision<=?4";
+
+fn require_selected_revision_visible(
+    conn: &rusqlite::Connection,
+    snapshots: &[&WorkspaceSnapshotId],
+) -> Result<bool> {
+    let owner = brokk_bifrost_core::analyzer::carried_context::candidate_publication::<
+        super::candidate_isolation::CandidateReadOwner,
+    >();
+    let mut pending = conn.prepare_cached(PIN_PENDING_SQL)?;
+    let mut contains_pending = false;
+    for snapshot in snapshots {
+        let fence: Option<String> = pending
+            .query_row(
+                params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.lang,
+                    snapshot.generation.0,
+                    snapshot.revision
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(fence) = fence {
+            contains_pending = true;
+            if !owner.as_ref().is_some_and(|owner| {
+                owner.workspace == snapshot.workspace_id && owner.fence_id == fence
+            }) {
+                return Err(StoreError::revision_retired(
+                    "revision is a pending publication",
+                ));
+            }
+        }
+    }
+    Ok(contains_pending)
+}
 
 impl AnalyzerStore {
     /// Pin every revision `snapshots` names, returning once the lease file lists
@@ -64,21 +96,29 @@ impl AnalyzerStore {
         snapshots: impl IntoIterator<Item = &'a WorkspaceSnapshotId>,
         require_current: &[&WorkspaceSnapshotId],
     ) -> Result<RevisionPin> {
+        let snapshots: Vec<_> = snapshots.into_iter().collect();
+        if snapshots.is_empty() {
+            return Ok(RevisionPin::from_lease(None));
+        }
         let Some(registry) = self.leases.as_ref() else {
-            return Ok(RevisionPin { _lease: None });
+            if snapshots.iter().any(|snapshot| {
+                super::candidate_isolation::may_have_local_candidate(&snapshot.workspace_id)
+            }) {
+                let reader = self.checkout_read_conn()?;
+                require_selected_revision_visible(&reader, &snapshots)?;
+            }
+            return Ok(RevisionPin::from_lease(None));
         };
         let lease = registry
-            .acquire(snapshots.into_iter().map(|snapshot| RevisionKey {
+            .acquire(snapshots.iter().map(|snapshot| RevisionKey {
                 workspace_id: snapshot.workspace_id.as_str().to_owned(),
                 lang: snapshot.lang.clone(),
                 generation: snapshot.generation.0,
                 revision: snapshot.revision,
             }))
             .map_err(StoreError::new)?;
-        self.refuse_retiring_revisions(&lease, require_current)?;
-        Ok(RevisionPin {
-            _lease: Some(lease),
-        })
+        self.refuse_retiring_revisions(&lease, require_current, &snapshots)?;
+        Ok(RevisionPin::from_lease(Some(lease)))
     }
 
     /// Pin the current head, the one read where retrying is meaningful: the
@@ -124,6 +164,7 @@ impl AnalyzerStore {
         &self,
         lease: &Lease,
         require_current: &[&WorkspaceSnapshotId],
+        snapshots: &[&WorkspaceSnapshotId],
     ) -> Result<()> {
         let keys = lease.unverified();
         if keys.is_empty() && require_current.is_empty() {
@@ -141,6 +182,7 @@ impl AnalyzerStore {
         }
         let conn = probe.as_mut().expect("probe opened above");
         let tx = conn.transaction()?;
+        let contains_pending = require_selected_revision_visible(&tx, snapshots)?;
         for snapshot in require_current {
             super::require_current_generation(&tx, &snapshot.lang, snapshot.generation)?;
         }
@@ -171,7 +213,10 @@ impl AnalyzerStore {
         }
         drop(statement);
         tx.commit()?;
-        lease.confirm_unverified();
+        // A subsequent exact public pin must still run the visibility check.
+        if !contains_pending {
+            lease.confirm_unverified();
+        }
         Ok(())
     }
 

@@ -1,7 +1,3 @@
-use crate::analyzer::jvm::java_artifact::ZipDirectoryStatus;
-
-use crate::analyzer::jvm::java_artifact::zip_directory_status;
-
 use crate::analyzer::jvm::parent_index;
 
 use crate::analyzer::jvm::restrict_effective_visibility;
@@ -28,29 +24,29 @@ use crate::analyzer::jvm::scala_collection_contracts::{
     scala_standard_collection_contracts,
 };
 #[cfg(test)]
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactPackProducer;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactPackProducer;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::AmbientUseRole;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProducerLimits;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProduction;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProduction;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ArtifactProductionRequest;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProductionRequest;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::AuthoredPayload;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::AuthoredShard;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::BoundedProducerDiagnostics;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::CollectionFlowFact;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::CollectionFlowsPayload;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExactArtifact;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExactArtifact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifactKind;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactKind;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::HierarchyFact;
 
@@ -60,15 +56,15 @@ use brokk_bifrost_analysis::analyzer::semantic_model::Locator;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::MemberFact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::MemberIdentity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::MemberIdentity;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::MemberKind;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::Parameter;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ProducerDiagnostic;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProducerDiagnostic;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ProducerDiagnosticSeverity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProducerDiagnosticSeverity;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::ReceiverFact;
 
@@ -76,7 +72,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::Signature;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::TypeFact;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::TypeIdentity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::TypeIdentity;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::TypeKind;
 
@@ -84,11 +80,11 @@ use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::Visibility;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::member_declaration_id;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::member_declaration_id;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_artifact_while;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact_while;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::type_declaration_id;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::type_declaration_id;
 
 use brokk_bifrost_core::analyzer::parsed_file::ParsedFile;
 
@@ -113,7 +109,7 @@ use tree_sitter::Node;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScalaSourceJarPackProducer;
 
-brokk_bifrost_semantic::implement_external_artifact_pack_producer!(
+brokk_bifrost_semantic_model::implement_external_artifact_pack_producer!(
     ScalaSourceJarPackProducer,
     produce
 );
@@ -169,23 +165,9 @@ impl ScalaSourceJarPackProducer {
         cancellation: Option<&CancellationToken>,
         artifact: &ExactArtifact,
     ) -> ArtifactProduction {
-        if zip_directory_status(artifact.bytes()) == ZipDirectoryStatus::Exceeded {
-            return ArtifactProduction::failed(
-                ProducerDiagnostic {
-                    severity: ProducerDiagnosticSeverity::Error,
-                    source_entry: None,
-                    code: super::producer_codes::LIMIT_ARCHIVE_DIRECTORY
-                        .code
-                        .to_owned(),
-                    location: None,
-                    declaration: None,
-                    message: "Scala JAR central directory exceeds bounded entry or byte limits"
-                        .to_owned(),
-                },
-                limits,
-            );
-        }
         let mut diagnostics = BoundedProducerDiagnostics::new(limits);
+        let mut semantic_loss = false;
+        let mut duplicate_declaration = false;
         let entries = match crate::analyzer::jvm::source_archive_entries(
             artifact,
             &[".scala"],
@@ -194,6 +176,7 @@ impl ScalaSourceJarPackProducer {
             limits,
             cancellation,
             &mut diagnostics,
+            &mut semantic_loss,
         ) {
             Ok(entries) => entries,
             Err(production) => return *production,
@@ -215,7 +198,7 @@ impl ScalaSourceJarPackProducer {
         let mut record_limit_hit = false;
         for (entry_name, source) in entries {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return brokk_bifrost_semantic::analyzer::semantic_model::producer::failed_artifact_production(
+                return brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production(
                     "artifact.cancelled",
                     "Scala archive production was cancelled",
                     limits,
@@ -226,6 +209,7 @@ impl ScalaSourceJarPackProducer {
                 break;
             }
             let Some(parsed) = parse_source_entry(&entry_name, &source, &mut diagnostics) else {
+                semantic_loss = true;
                 continue;
             };
             let mut entry_facts = scala_entry_facts(
@@ -235,6 +219,8 @@ impl ScalaSourceJarPackProducer {
                 &mut remaining_records,
                 &mut record_limit_hit,
                 &mut diagnostics,
+                &mut semantic_loss,
+                &mut duplicate_declaration,
                 standard_library_artifact,
             );
             types.append(&mut entry_facts.types);
@@ -275,16 +261,30 @@ impl ScalaSourceJarPackProducer {
             members.push(empty_constructor_fact(fact, name));
         }
         let mut collection_flows = Vec::new();
+        let mut type_ids = brokk_bifrost_core::hash::HashSet::default();
+        let mut member_ids = brokk_bifrost_core::hash::HashSet::default();
+        let source_ambiguous = duplicate_declaration
+            || types
+                .iter()
+                .chain(&hidden_types)
+                .any(|fact| !type_ids.insert(&fact.id))
+            || members
+                .iter()
+                .chain(&additional_members)
+                .chain(&hidden_members)
+                .any(|fact| !member_ids.insert(&fact.id));
+        semantic_loss |= source_ambiguous;
         // Owners whose published members this producer did not read from one
         // declaration's source, so their inventory stays open.
         let mut synthesized_owners = brokk_bifrost_core::hash::HashSet::default();
-        if standard_library_artifact {
+        if standard_library_artifact && !source_ambiguous {
             let products = scala_standard_collection_contracts(
                 &types,
                 &members,
                 &type_scopes,
                 &mut diagnostics,
             );
+            semantic_loss |= products.semantic_loss;
             for member in &mut members {
                 if products.complete_families.contains(&member.id) {
                     member.callable_family_complete = true;
@@ -312,6 +312,15 @@ impl ScalaSourceJarPackProducer {
                 .filter(|fact| published_ids.contains(fact.id.as_str()))
                 .map(|fact| fact.id.clone()),
         );
+        semantic_loss |= !synthesized_owners.is_empty();
+        let mut hidden_ids = brokk_bifrost_core::hash::HashSet::default();
+        semantic_loss |= hidden_types.iter().any(|fact| !hidden_ids.insert(&fact.id));
+        let mut unexposed_member_ids = brokk_bifrost_core::hash::HashSet::default();
+        semantic_loss |= members
+            .iter()
+            .chain(&additional_members)
+            .chain(&hidden_members)
+            .any(|fact| !unexposed_member_ids.insert(&fact.id));
         let mut additional_by_owner = HashMap::<String, Vec<MemberFact>>::default();
         for member in additional_members {
             additional_by_owner
@@ -333,7 +342,16 @@ impl ScalaSourceJarPackProducer {
             },
             || take_record(&mut remaining_records, &mut record_limit_hit),
         );
+        semantic_loss |= types.iter().any(|fact| {
+            fact.jvm_inventory.as_ref().is_none_or(|inventory| {
+                !inventory.callables_complete
+                    || !inventory.values_complete
+                    || !inventory.types_complete
+                    || !inventory.supertypes_complete
+            })
+        });
         if record_limit_hit {
+            semantic_loss = true;
             for inventory in types
                 .iter_mut()
                 .filter_map(|fact| fact.jvm_inventory.as_mut())
@@ -353,11 +371,21 @@ impl ScalaSourceJarPackProducer {
         }
         apply_extension_surfaces(&mut types, extension_surfaces);
         types.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        let mut type_ids = brokk_bifrost_core::hash::HashSet::default();
+        if types.iter().any(|fact| !type_ids.insert(&fact.id)) {
+            semantic_loss = true;
+        }
         members.sort_unstable_by(|left, right| {
             (&left.owner, &left.name, &left.id).cmp(&(&right.owner, &right.name, &right.id))
         });
-        for pair in members.windows(2) {
-            debug_assert_ne!(pair[0].id, pair[1].id, "duplicate Scala members: {pair:#?}");
+        let mut member_ids = brokk_bifrost_core::hash::HashSet::default();
+        let duplicate_members = members.iter().any(|fact| !member_ids.insert(&fact.id));
+        semantic_loss |= duplicate_members;
+        if duplicate_members {
+            for member in &mut members {
+                member.callable_family_complete = false;
+            }
+            collection_flows.clear();
         }
         finish_production(
             request,
@@ -366,6 +394,7 @@ impl ScalaSourceJarPackProducer {
             members,
             collection_flows,
             diagnostics,
+            semantic_loss,
         )
     }
 }
@@ -422,6 +451,7 @@ struct ScalaEntryFacts {
     constructor_names_by_owner: HashMap<String, String>,
 }
 
+#[allow(clippy::too_many_arguments)] // Entry extraction carries independent diagnostic and loss state.
 fn scala_entry_facts(
     entry_name: &str,
     source: &str,
@@ -429,10 +459,16 @@ fn scala_entry_facts(
     remaining_records: &mut usize,
     record_limit_hit: &mut bool,
     diagnostics: &mut BoundedProducerDiagnostics,
+    semantic_loss: &mut bool,
+    duplicate_declaration: &mut bool,
     standard_library_artifact: bool,
 ) -> ScalaEntryFacts {
     let tree = &entry.tree;
     let parsed = &entry.parsed;
+    if duplicate_type_siblings(tree.root_node(), source, Some(parsed)) {
+        *semantic_loss = true;
+        *duplicate_declaration = true;
+    }
     let parent_by_child = parent_index(parsed);
     let canonical = parsed
         .source_facts
@@ -452,7 +488,17 @@ fn scala_entry_facts(
         let fact = facts_by_declaration
             .get(source)
             .expect("Scala declaration bridge has source facts");
-        source_facts.entry(unit).or_insert(*fact);
+        match source_facts.entry(unit) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(*fact);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                // This projection reads only one source declaration per unit.
+                // Any other occurrence, including an overload, stays open.
+                *semantic_loss = true;
+                *duplicate_declaration = true;
+            }
+        }
     }
     let mut declarations = parsed.declarations().iter().collect::<Vec<_>>();
     declarations.sort_unstable_by_key(|unit| unit.fq_name());
@@ -467,6 +513,7 @@ fn scala_entry_facts(
     let mut type_scopes = Vec::new();
     let mut hidden_types = Vec::<TypeFact>::new();
     let mut hidden_index_by_name = HashMap::default();
+    let mut declaration_sides = brokk_bifrost_core::hash::HashSet::default();
     let mut published_owners = brokk_bifrost_core::hash::HashSet::default();
     let mut owner_sides = Vec::<ScalaOwnerSide>::new();
     let mut side_by_declaration = HashMap::default();
@@ -532,23 +579,45 @@ fn scala_entry_facts(
             .get(declaration)
             .and_then(|ranges| ranges.first())
         else {
+            *semantic_loss = true;
             continue;
         };
         let Some(node) = tree
             .root_node()
             .descendant_for_byte_range(range.start_byte, range.end_byte)
         else {
+            *semantic_loss = true;
             continue;
         };
         let declaration_source = source_facts
             .get(&declaration)
             .expect("Scala artifact declaration has primary source facts");
+        let lexical_package = declaration_source
+            .lexical_prefixes
+            .last()
+            .map(String::as_str)
+            .unwrap_or("");
+        if declaration.package_name() != lexical_package {
+            // The shared walker can carry a braced package into the next
+            // sibling block. Do not publish a type under that wrong package.
+            *semantic_loss = true;
+            *duplicate_declaration = true;
+            continue;
+        }
         let visibility = effective.unwrap_or_else(|| declared_visibility(declaration_source));
         let name = scala_normalize_full_name(&declaration.fq_name());
         let type_kind = scala_type_kind(
             declaration_source.kind,
             parsed.type_aliases.contains(declaration),
         );
+        if !declaration_sides.insert((
+            name.clone(),
+            type_kind == TypeKind::Module,
+            effective.is_some(),
+        )) {
+            *semantic_loss = true;
+            *duplicate_declaration = true;
+        }
         let type_id = type_declaration_id(TypeIdentity {
             ecosystem: "jvm",
             name: &name,
@@ -577,6 +646,8 @@ fn scala_entry_facts(
         }
         type_parameters_by_declaration.insert(declaration.clone(), type_parameters.clone());
         let is_alias = parsed.type_aliases.contains(declaration);
+        // Alias targets are not emitted in TypeFact by this producer.
+        *semantic_loss |= is_alias;
         let scope = is_top_level(declaration).then(|| {
             scala_artifact_type_scope(
                 name.clone(),
@@ -675,6 +746,7 @@ fn scala_entry_facts(
             implemented_traits_complete: false,
             generic_trait_impls_complete: false,
             jvm_inventory: None,
+            jvm_hierarchy_only: None,
             type_parameter_defaults: Vec::new(),
             implemented_traits: Vec::new(),
             generic_trait_impls: Vec::new(),
@@ -691,6 +763,8 @@ fn scala_entry_facts(
             has_explicit_type_terms: false,
             type_parameters,
             type_parameter_constraints: Vec::new(),
+            enclosing_type_parameters: Vec::new(),
+            declaration_type_parameter_bounds: None,
             underlying_type: None,
             value_semantics: None,
             embedded_types: Vec::new(),
@@ -712,6 +786,12 @@ fn scala_entry_facts(
         };
         if let Some(&existing_index) = index_by_name.get(&fact.name) {
             let existing: &mut TypeFact = &mut owners[existing_index];
+            // A class/object companion pair shares a published identity. Two
+            // declarations on the same side are ambiguous source input.
+            if (existing.type_kind == TypeKind::Module) == (fact.type_kind == TypeKind::Module) {
+                *semantic_loss = true;
+                *duplicate_declaration = true;
+            }
             let ambient_use = weaker_ambient_use(existing.ambient_use, fact.ambient_use);
             if existing.type_kind == TypeKind::Module && fact.type_kind != TypeKind::Module {
                 *existing = fact;
@@ -735,9 +815,11 @@ fn scala_entry_facts(
             && !parsed.type_aliases.contains(*declaration)
     }) {
         let Some(owner) = parent_by_child.get(declaration) else {
+            *semantic_loss = true;
             continue;
         };
         let Some(owner_id) = type_ids.get(owner) else {
+            *semantic_loss = true;
             continue;
         };
         let side = side_by_declaration.get(owner).copied();
@@ -757,6 +839,7 @@ fn scala_entry_facts(
             .and_then(|ranges| ranges.first())
         else {
             open_side();
+            *semantic_loss = true;
             continue;
         };
         let Some(node) = tree
@@ -764,6 +847,7 @@ fn scala_entry_facts(
             .descendant_for_byte_range(range.start_byte, range.end_byte)
         else {
             open_side();
+            *semantic_loss = true;
             continue;
         };
         let declaration_source = source_facts
@@ -777,10 +861,23 @@ fn scala_entry_facts(
                     && scala_class_parameter_field_keyword(node) == Some("var")))
         {
             open_side();
+            *semantic_loss = true;
         }
         let callable = declaration_source.callable.as_ref();
         let member_kind = scala_member_kind(declaration, callable);
+        if member_kind == MemberKind::Property
+            || (member_kind == MemberKind::Method
+                && callable.is_none_or(|value| value.return_type_expression.is_none()))
+        {
+            *semantic_loss = true;
+        }
         let extension = callable.and_then(|_| scala_extension_receiver(node, source));
+        if extension
+            .as_ref()
+            .is_some_and(|extension| extension.receiver_type.is_none())
+        {
+            *semantic_loss = true;
+        }
         let owner_type_parameters = type_parameters_by_declaration
             .get(owner)
             .map(Vec::as_slice)
@@ -818,6 +915,7 @@ fn scala_entry_facts(
             && callable.is_some_and(scala_signature_has_unrepresentable_parameter_lists);
         if callable.is_some() && (identity_signature.is_none() || omit_signature) {
             open_side();
+            *semantic_loss = true;
         }
         if omit_signature {
             diagnostics.absorb(vec![ProducerDiagnostic {
@@ -877,6 +975,8 @@ fn scala_entry_facts(
             parameter_types: &parameter_types,
             parameter_variadics: &parameter_variadics,
             extension_receiver: extension_receiver.as_ref(),
+            method_type_parameters: &[],
+            type_parameter_bounds: &[],
             return_type: identity_signature
                 .as_ref()
                 .and_then(|signature| signature.returns.as_ref()),
@@ -940,6 +1040,9 @@ fn scala_entry_facts(
             },
         });
     }
+    *semantic_loss |= owner_sides
+        .iter()
+        .any(|side| side.terms_open || side.declares_types);
     ScalaEntryFacts {
         types,
         members,
@@ -953,6 +1056,93 @@ fn scala_entry_facts(
         type_scopes,
         constructor_names_by_owner,
     }
+}
+
+/// The shared Scala walker keeps the first declaration when a second type
+/// has the same unit, before recording the second source occurrence. Check
+/// named types in the same lexical and package scope in the parsed tree, and
+/// refuse a receipt when a nonlocal type node has no mounted declaration.
+/// Class/object companions occupy different sides.
+fn duplicate_type_siblings(root: Node<'_>, source: &str, parsed: Option<&ParsedFile>) -> bool {
+    let mut stack = vec![root];
+    let mut first = brokk_bifrost_core::hash::HashSet::<(usize, &str, bool)>::default();
+    let mut occurrences = Vec::new();
+    let mut has_shared_name = false;
+    let packages =
+        brokk_bifrost_jvm::scala::graph::syntax::ScalaPackageContextIndex::new(root, source);
+    let mounted = parsed.map(|parsed| {
+        parsed
+            .ranges
+            .iter()
+            .filter(|(unit, _)| unit.is_class())
+            .flat_map(|(unit, ranges)| {
+                ranges
+                    .iter()
+                    .map(|range| (range.start_byte, unit.package_name()))
+            })
+            .collect::<brokk_bifrost_core::hash::HashSet<_>>()
+    });
+    while let Some(node) = stack.pop() {
+        if matches!(
+            node.kind(),
+            "class_definition" | "trait_definition" | "object_definition" | "enum_definition"
+        ) && let Some(name) = node.child_by_field_name("name")
+            && let Ok(name) = name.utf8_text(source.as_bytes())
+        {
+            // Classes inside method and value bodies are not declarations
+            // in this producer's externally visible source projection.
+            if std::iter::successors(node.parent(), |parent| parent.parent()).any(|parent| {
+                matches!(
+                    parent.kind(),
+                    "function_definition"
+                        | "function_declaration"
+                        | "val_definition"
+                        | "var_definition"
+                )
+            }) {
+                continue;
+            }
+            if let Some(mounted) = &mounted {
+                let lexical_package = packages
+                    .prefixes_at(node.start_byte())
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if !mounted.contains(&(node.start_byte(), lexical_package)) {
+                    return true;
+                }
+            }
+            let owner = std::iter::successors(node.parent(), |parent| parent.parent())
+                .find(|parent| {
+                    matches!(
+                        parent.kind(),
+                        "class_definition"
+                            | "trait_definition"
+                            | "object_definition"
+                            | "enum_definition"
+                            | "instance_expression"
+                    )
+                })
+                .map_or(0, |parent| parent.id());
+            let key = (owner, name, node.kind() == "object_definition");
+            has_shared_name |= !first.insert(key);
+            occurrences.push((key, node.start_byte()));
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    if !has_shared_name {
+        return false;
+    }
+    let mut names = brokk_bifrost_core::hash::HashSet::default();
+    occurrences.into_iter().any(|(key, byte)| {
+        let package = packages
+            .prefixes_at(byte)
+            .last()
+            .map(String::as_str)
+            .unwrap_or("");
+        !names.insert((key, package))
+    })
 }
 
 /// A constructor a Scala class declares implicitly. Reaching it means writing
@@ -979,6 +1169,8 @@ fn empty_constructor_fact(owner: &TypeFact, name: String) -> MemberFact {
             parameter_types: &[],
             parameter_variadics: &[],
             extension_receiver: None,
+            method_type_parameters: &[],
+            type_parameter_bounds: &[],
             return_type: None,
         }),
         owner: owner.id.clone(),
@@ -1275,8 +1467,10 @@ fn finish_production(
     members: Vec<MemberFact>,
     collection_flows: Vec<CollectionFlowFact>,
     mut diagnostics: BoundedProducerDiagnostics,
+    mut semantic_loss: bool,
 ) -> ArtifactProduction {
     if types.is_empty() {
+        semantic_loss = true;
         diagnostics.error(
             super::producer_codes::SCALA_ARCHIVE_NO_EXTERNAL_DECLARATIONS.code,
             None,
@@ -1305,9 +1499,10 @@ fn finish_production(
             deferred_yields: None,
             conditional_type_refinements: None,
             callable_values: None,
+            macro_effects: None,
         }]
     };
-    brokk_bifrost_semantic::analyzer::semantic_model::producer::finish_authored_pack_production(
+    let mut production = brokk_bifrost_semantic_model::analyzer::semantic_model::producer::finish_authored_pack_production(
         request,
         artifact_sha256,
         "bifrost-scala-source-jar",
@@ -1315,7 +1510,28 @@ fn finish_production(
         diagnostics,
         suppressed_diagnostics,
         shards,
-    )
+    );
+    semantic_loss |= production.pack.is_none();
+    production.loss_report =
+        brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProductionLossReport {
+            exhaustive: !semantic_loss,
+            losses: if semantic_loss {
+                vec![brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProductionLoss::Unscoped]
+            } else {
+                Vec::new()
+            },
+        };
+    production.completeness = if semantic_loss {
+        brokk_bifrost_analysis::analyzer::semantic_model::Completeness::Partial
+    } else {
+        brokk_bifrost_analysis::analyzer::semantic_model::Completeness::Complete
+    };
+    if let Some(pack) = &mut production.pack {
+        pack.schema_version = pack.schema_version.max(brokk_bifrost_analysis::analyzer::semantic_model::HIDDEN_ANCESTOR_HIERARCHY_MIN_SCHEMA_VERSION);
+        pack.producer.version = super::jvm_pack_producer_version().to_owned();
+        pack.completeness = production.completeness;
+    }
+    production
 }
 
 #[cfg(test)]
@@ -1329,17 +1545,17 @@ mod tests {
         SCALA_MUTABLE_HASH_MAP, SCALA_MUTABLE_MAP,
     };
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::csmi::{
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::{
         CsmiCollectionFlowShape, CsmiCollectionFlowSubstitution, CsmiInputBoundaryRoot,
         CsmiInputParameterRoot, CsmiOutputBoundaryRoot, CsmiOutputPhase, CsmiOutputResultRoot,
         CsmiResultRootRole,
     };
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::compiler::CompilerOptions;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::CompilerOptions;
 
     use brokk_bifrost_analysis::analyzer::semantic_model::Provenance;
 
-    use brokk_bifrost_semantic::analyzer::semantic_model::compiler::compile_pack;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::compile_pack;
 
     use brokk_bifrost_core::hash::HashSet;
 
@@ -1412,7 +1628,9 @@ object Syntax {
             &ArtifactProducerLimits::default(),
         );
 
-        assert_eq!(production.completeness, Completeness::Complete);
+        // The case class has compiler-generated terms this source projection
+        // does not enumerate.
+        assert_eq!(production.completeness, Completeness::Partial);
         let pack = production.pack.unwrap();
         let AuthoredPayload::DeclarationFacts { types, members, .. } = &pack.shards[0].payload
         else {
@@ -1521,6 +1739,214 @@ object Syntax {
             fact.owner == data.id && matches!(fact.name.as_str(), "copy" | "productElement")
         }));
         compile_pack(&pack, &Default::default()).unwrap();
+    }
+
+    #[test]
+    fn scala_receipt_and_facts_do_not_depend_on_diagnostic_cap() {
+        let clean = "package sample\ntrait Good { def value: String }\n";
+        for (entries, has_loss, has_diagnostic) in [
+            (vec![("sample/Good.scala", clean)], false, false),
+            (
+                vec![(
+                    "sample/Good.scala",
+                    "package sample\ntrait Good { def value(x: String): String; def value(x: Int): Int }\n",
+                )],
+                false,
+                false,
+            ),
+            (
+                vec![
+                    ("sample/Good.scala", clean),
+                    ("sample/Bad.scala", "class {"),
+                ],
+                true,
+                true,
+            ),
+            (
+                vec![("sample/Good.scala", clean), ("sample/Other.scala", clean)],
+                true,
+                false,
+            ),
+            (
+                vec![(
+                    "sample/Good.scala",
+                    "package sample\ntrait Good { def value: String; def value: String }\n",
+                )],
+                true,
+                false,
+            ),
+            (
+                vec![(
+                    "sample/Good.scala",
+                    "package sample\ntrait Good\ntrait Good\n",
+                )],
+                true,
+                false,
+            ),
+            (
+                vec![(
+                    "sample/Good.scala",
+                    "package sample { trait Good }\npackage sample { trait Good }\n",
+                )],
+                true,
+                false,
+            ),
+            (
+                vec![(
+                    "sample/Good.scala",
+                    "package a.b { trait Good }\npackage a { package b { trait Good } }\n",
+                )],
+                true,
+                false,
+            ),
+            (
+                vec![(
+                    "sample/Good.scala",
+                    "package alpha { trait Widget }\npackage beta { trait Widget }\n",
+                )],
+                true,
+                false,
+            ),
+            (
+                vec![(
+                    "sample/Good.scala",
+                    "package sample\ntrait Good extends Missing { def value: String }\n",
+                )],
+                true,
+                false,
+            ),
+        ] {
+            let jar = source_jar(&entries);
+            let produce = |max_diagnostics| {
+                ScalaSourceJarPackProducer.produce_exact_artifact(
+                    &request(jar.path().to_owned()),
+                    &ArtifactProducerLimits {
+                        max_diagnostics,
+                        ..ArtifactProducerLimits::default()
+                    },
+                )
+            };
+            let normal = produce(256);
+            let quiet = produce(0);
+            assert_eq!(
+                normal.completeness,
+                if has_loss {
+                    Completeness::Partial
+                } else {
+                    Completeness::Complete
+                },
+                "source entries: {entries:?}"
+            );
+            assert_eq!(normal.completeness, quiet.completeness);
+            assert_eq!(normal.loss_report, quiet.loss_report);
+            assert_eq!(normal.loss_report.exhaustive, !has_loss);
+            assert_eq!(normal.loss_report.losses.is_empty(), !has_loss);
+            assert_eq!(format!("{:?}", normal.pack), format!("{:?}", quiet.pack));
+            let pack = normal
+                .pack
+                .as_ref()
+                .expect("valid sibling remains available");
+            assert!(pack.schema_version >= brokk_bifrost_analysis::analyzer::semantic_model::HIDDEN_ANCESTOR_HIERARCHY_MIN_SCHEMA_VERSION);
+            if has_diagnostic {
+                assert!(!normal.diagnostics.is_empty());
+                assert!(quiet.diagnostics.is_empty());
+                assert!(quiet.suppressed_diagnostics.total() > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn scala_companion_and_overloads_keep_their_emitted_facts() {
+        let source = "package sample\nclass Widget\nobject Widget { def select(x: String): String = x; def select(x: Int): Int = x }\n";
+        let jar = source_jar(&[("sample/Widget.scala", source)]);
+        let production = ScalaSourceJarPackProducer.produce_exact_artifact(
+            &request(jar.path().to_owned()),
+            &ArtifactProducerLimits::default(),
+        );
+        let pack = production.pack.expect("companion pack");
+        let AuthoredPayload::DeclarationFacts { types, members, .. } = &pack.shards[0].payload
+        else {
+            panic!("declarations")
+        };
+        assert!(types.iter().any(|fact| fact.name == "sample.Widget"));
+        let overloads = members
+            .iter()
+            .filter(|fact| fact.name == "select")
+            .collect::<Vec<_>>();
+        assert_eq!(overloads.len(), 2);
+        assert_ne!(overloads[0].id, overloads[1].id);
+    }
+
+    #[test]
+    fn scala_equal_type_names_in_distinct_packages_stay_complete() {
+        let jar = source_jar(&[
+            ("alpha/Widget.scala", "package alpha\ntrait Widget\n"),
+            ("beta/Widget.scala", "package beta\ntrait Widget\n"),
+        ]);
+        let production = ScalaSourceJarPackProducer.produce_exact_artifact(
+            &request(jar.path().to_owned()),
+            &ArtifactProducerLimits::default(),
+        );
+        assert_eq!(
+            production.completeness,
+            Completeness::Complete,
+            "{:?}",
+            production.diagnostics
+        );
+        assert!(production.loss_report.exhaustive);
+        let pack = production.pack.expect("package-scoped types");
+        let AuthoredPayload::DeclarationFacts { types, .. } = &pack.shards[0].payload else {
+            panic!("declarations")
+        };
+        assert!(types.iter().any(|fact| fact.name == "alpha.Widget"));
+        assert!(types.iter().any(|fact| fact.name == "beta.Widget"));
+    }
+
+    #[test]
+    fn scala_sibling_package_misattribution_keeps_receipt_open() {
+        let jar = source_jar(&[(
+            "Widget.scala",
+            "package alpha { trait Widget }\npackage beta { trait Widget }\n",
+        )]);
+        let production = ScalaSourceJarPackProducer.produce_exact_artifact(
+            &request(jar.path().to_owned()),
+            &ArtifactProducerLimits::default(),
+        );
+        assert_eq!(production.completeness, Completeness::Partial);
+        assert!(!production.loss_report.exhaustive);
+        let pack = production.pack.expect("first package remains available");
+        let AuthoredPayload::DeclarationFacts { types, .. } = &pack.shards[0].payload else {
+            panic!("declarations")
+        };
+        assert!(types.iter().any(|fact| fact.name == "alpha.Widget"));
+        assert!(!types.iter().any(|fact| fact.name == "alpha.beta.Widget"));
+    }
+
+    #[test]
+    fn duplicate_type_check_respects_packages_companions_and_local_classes() {
+        let check = |source| {
+            let tree = crate::analyzer::jvm::parse_source_tree(
+                language::LANGUAGE.into(),
+                source,
+                "scala fixture grammar",
+            )
+            .unwrap();
+            assert!(!tree.root_node().has_error());
+            duplicate_type_siblings(tree.root_node(), source, None)
+        };
+        assert!(check(
+            "package a.b { trait Widget }\npackage a { package b { trait Widget } }\n"
+        ));
+        assert!(!check(
+            "package a { trait Widget }\npackage b { trait Widget }\n"
+        ));
+        assert!(!check("package a\nclass Widget\nobject Widget\n"));
+        assert!(!check(
+            "package a\nobject Outer { def f(): Unit = { class Local; () }; def g(): Unit = { class Local; () } }\n"
+        ));
+        assert!(!check(
+            "package a\nobject Outer { val f = { class Local; 1 }; val g = { class Local; 2 } }\n"
+        ));
     }
 
     use brokk_bifrost_test_macros::hardwon;
@@ -1731,6 +2157,8 @@ end IArray
             parameter_types: &[byte.clone(), byte.clone()],
             parameter_variadics: &[false, true],
             extension_receiver: None,
+            method_type_parameters: &[],
+            type_parameter_bounds: &[],
             return_type: Some(&named("IArray", vec![byte])),
         });
         let applies = identities
@@ -2032,6 +2460,8 @@ trait RepeatedLists {
                 parameter_types: &parameter_types,
                 parameter_variadics: &[true, false],
                 extension_receiver: None,
+                method_type_parameters: &[],
+                type_parameter_bounds: &[],
                 return_type: Some(&return_type),
             })
         );
@@ -2214,6 +2644,39 @@ new Evidence {
             "scala.Any.hashCode should come from source; diagnostics={:#?}",
             production.diagnostics
         );
+    }
+
+    #[test]
+    fn malformed_scala_map_protocol_is_an_explicit_loss_at_any_display_cap() {
+        let source = r#"
+package scala.collection.mutable
+trait Map[K, V] {
+  def apply(key: String): V
+  def update(key: K, value: V): Unit
+  def foreach[U](f: ((K, V)) => U): Unit
+}
+"#;
+        let jar = source_jar(&[("scala/collection/mutable/Map.scala", source)]);
+        let produce = |max_diagnostics| {
+            ScalaSourceJarPackProducer.produce_exact_artifact(
+                &request(jar.path().to_owned()),
+                &ArtifactProducerLimits {
+                    max_diagnostics,
+                    ..ArtifactProducerLimits::default()
+                },
+            )
+        };
+        let normal = produce(256);
+        let quiet = produce(0);
+        assert!(normal.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "scala.collection_flow.unproven"
+                && diagnostic.declaration.as_deref() == Some("scala.collection.mutable.Map.apply")
+        }));
+        assert!(!normal.loss_report.exhaustive);
+        assert_eq!(normal.loss_report, quiet.loss_report);
+        assert_eq!(normal.completeness, quiet.completeness);
+        assert_eq!(format!("{:?}", normal.pack), format!("{:?}", quiet.pack));
+        assert!(quiet.suppressed_diagnostics.total() > 0);
     }
 
     #[test]

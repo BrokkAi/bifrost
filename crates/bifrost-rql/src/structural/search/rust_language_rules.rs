@@ -13,8 +13,8 @@ use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::{
     SelectedPatternObservation, WorkspaceSemanticOracle,
 };
 use brokk_bifrost_analysis::analyzer::semantic::{SemanticArtifact, SemanticRequest, SourceSpan};
-use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
-use brokk_bifrost_rust_analysis::analyzer::rust::{RustPatternName, rust_pattern_name_bounded};
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
+use brokk_bifrost_rust::lexical_scope::{RustPatternName, rust_pattern_name_bounded};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tree_sitter::Node;
@@ -37,7 +37,7 @@ pub(super) fn matches_for_file(
         return LanguageRuleMatches::incomplete(
             Vec::<Range>::new(),
             Language::Rust.config_label(),
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "Rust syntax unavailable for {}",
                 super::rel_path_string(file)
             ),
@@ -52,7 +52,9 @@ pub(super) fn matches_for_file(
             return LanguageRuleMatches::incomplete(
                 Vec::<Range>::new(),
                 Language::Rust.config_label(),
-                "Rust pattern scan was cancelled".to_owned(),
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "Rust pattern scan was cancelled",
+                ),
             );
         }
         // Every tuple-struct pattern is collected, nested ones too, and each is
@@ -102,7 +104,9 @@ pub(super) fn matches_for_file(
                 return LanguageRuleMatches::incomplete(
                     Vec::<Range>::new(),
                     Language::Rust.config_label(),
-                    format!("selected Poem binder admission unavailable: {cause}"),
+                    brokk_bifrost_core::bounded_prose!(
+                        "selected Poem binder admission unavailable: {cause}"
+                    ),
                 );
             }
             None => None,
@@ -115,7 +119,9 @@ pub(super) fn matches_for_file(
             return LanguageRuleMatches::incomplete(
                 Vec::<Range>::new(),
                 Language::Rust.config_label(),
-                "Rust pattern scan was cancelled".to_owned(),
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "Rust pattern scan was cancelled",
+                ),
             );
         }
         {
@@ -728,12 +734,12 @@ fn visit_wanted_field_index(request: &mut SemanticRequest<'_>) -> Result<(), Sel
 
 fn admit_wanted_patterns(
     workspace: &WorkspaceAnalyzer,
-    snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    snapshot: SemanticModelInput,
     artifact: &Arc<SemanticArtifact>,
     request: &mut SemanticRequest<'_>,
     wanted_patterns: &HashSet<SourceSpan>,
 ) -> Result<SelectedBinders, SelectedBinderError> {
-    let oracle = WorkspaceSemanticOracle::with_dispatch_hints(
+    let oracle = WorkspaceSemanticOracle::with_semantic_model_input_and_dispatch_hints(
         workspace,
         snapshot,
         brokk_bifrost_analysis::analyzer::semantic::DispatchHints::empty(),
@@ -1092,12 +1098,13 @@ mod tests {
 
     fn activate_poem_pack(
         workspace: &WorkspaceAnalyzer,
-    ) -> std::sync::Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot> {
+    ) -> crate::analyzer::semantic_model::SemanticModelInput {
         use crate::analyzer::semantic_model::{
             CatalogOptions, CompilerOptions, SemanticModelActivationEvidence,
             SemanticModelActivationRequest, SemanticModelRuntimeLimits,
             SemanticModelRuntimeOutcome, SemanticPackCatalog, SessionPackSource,
-            SessionPackSourceKind, SourceFormat, acquire_active_semantic_models, compile_source,
+            SessionPackSourceKind, SourceFormat, acquire_active_semantic_models_with_read,
+            compile_source,
         };
         let pack = compile_source(
             SourceFormat::Json,
@@ -1116,7 +1123,7 @@ mod tests {
                 },
             )
             .expect("register Poem test pack");
-        let activation = acquire_active_semantic_models(
+        let (activation, activation_read) = acquire_active_semantic_models_with_read(
             workspace.analyzer(),
             &catalog,
             None,
@@ -1127,6 +1134,7 @@ mod tests {
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
                     .expect("version"),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "rust".to_owned(),
                     ecosystem: "cargo".to_owned(),
                     package: None,
@@ -1142,8 +1150,9 @@ mod tests {
             },
             &crate::cancellation::CancellationToken::default(),
         );
+        let activation_read = SemanticModelInput::Activation(activation_read);
         match activation {
-            SemanticModelRuntimeOutcome::Ready { snapshot, .. } => snapshot,
+            SemanticModelRuntimeOutcome::Ready { .. } => activation_read,
             other => panic!("Poem test pack activates: {other:#?}"),
         }
     }
@@ -1170,9 +1179,9 @@ mod tests {
         )
         .expect("Rust workspace");
         let snapshot = activate_poem_pack(&workspace);
-        let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
-            Some(snapshot),
+            snapshot,
         );
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
         let matched = rule_matches(&workspace, &file, source);
@@ -1199,6 +1208,7 @@ mod tests {
         let fact_match = selected_facts.pop().expect("field fact");
         let seed = Arc::new(SeedMatch {
             language: Language::Rust,
+            native_producer: None,
             file: file.clone(),
             facts: Arc::clone(&facts),
             fact_match,
@@ -1340,7 +1350,7 @@ mod tests {
                 Default::default(),
                 0,
                 None,
-                workspace.analyzer().active_semantic_model_snapshot(),
+                SemanticModelInput::capture(workspace.analyzer()),
                 None,
                 None,
                 &budget.scope_snapshot(),
@@ -1354,6 +1364,7 @@ mod tests {
                 before,
                 child,
                 leases.snapshot(),
+                brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited(),
             )
         }
         fn proof(
@@ -1390,9 +1401,9 @@ mod tests {
         )
         .expect("Rust workspace");
         let snapshot = activate_poem_pack(&workspace);
-        let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
-            Some(snapshot),
+            snapshot,
         );
         let root = workspace.analyzer().project().root();
         let first_file = ProjectFile::new(root, "src/lib.rs");
@@ -1449,7 +1460,11 @@ mod tests {
                 .contains_exact(other.observation().point().procedure().artifact())
         );
         let mut owners = 0;
-        parent.snapshot().census_owners(|_| owners += 1);
+        parent.snapshot().census_owners(|owner| {
+            if owner.downcast_ref::<SelectedPatternObservation>().is_some() {
+                owners += 1;
+            }
+        });
         assert_eq!(
             owners, 3,
             "both file windows handed their actual proof owners to the caller"
@@ -1485,7 +1500,11 @@ mod tests {
             "refusal publishes no owner or artifact addition"
         );
         owners = 0;
-        parent.snapshot().census_owners(|_| owners += 1);
+        parent.snapshot().census_owners(|owner| {
+            if owner.downcast_ref::<SelectedPatternObservation>().is_some() {
+                owners += 1;
+            }
+        });
         assert_eq!(owners, 3);
         let pinned = Arc::downgrade(&original);
         drop(original);
@@ -1524,9 +1543,9 @@ mod tests {
         )
         .expect("Rust workspace");
         let snapshot = activate_poem_pack(&workspace);
-        let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
-            Some(snapshot),
+            snapshot,
         );
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
         let matched = rule_matches(&workspace, &file, &source);
@@ -1715,9 +1734,9 @@ mod tests {
         )
         .expect("Rust workspace");
         let snapshot = activate_poem_pack(&workspace);
-        let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
-            Some(snapshot),
+            snapshot,
         );
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
         let matched = rule_matches(&workspace, &file, source);
@@ -1760,9 +1779,9 @@ mod tests {
     fn a_file_is_materialized_once_per_query() {
         let (_project, workspace) = two_handler_workspace();
         let snapshot = activate_poem_pack(&workspace);
-        let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
-            Some(snapshot),
+            snapshot,
         );
         let root = workspace.analyzer().project().root().to_path_buf();
         let lib = ProjectFile::new(&root, "src/lib.rs");
@@ -1803,9 +1822,9 @@ mod tests {
     fn a_tight_semantic_budget_leaves_the_second_file_undecided() {
         let (_project, workspace) = two_handler_workspace();
         let snapshot = activate_poem_pack(&workspace);
-        let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
-            Some(snapshot),
+            snapshot,
         );
         let limits = CodeQuerySemanticLimits {
             max_materialized_files: 1,
@@ -1879,9 +1898,9 @@ mod tests {
             )
             .expect("Rust workspace");
             let snapshot = activate_poem_pack(&workspace);
-            let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(snapshot),
+                snapshot,
             );
             let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
             let matched = rule_matches(&workspace, &file, source);
@@ -1924,9 +1943,9 @@ mod tests {
         )
         .expect("Rust workspace");
         let snapshot = activate_poem_pack(&workspace);
-        let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
-            Some(snapshot),
+            snapshot,
         );
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
         let matched = rule_matches(&workspace, &file, &source);
@@ -1967,9 +1986,9 @@ mod tests {
             )
             .expect("Rust workspace");
             let snapshot = activate_poem_pack(&workspace);
-            let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                Some(snapshot),
+                snapshot,
             );
             let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
             let matched = rule_matches(&workspace, &file, &source);

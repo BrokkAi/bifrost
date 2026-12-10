@@ -78,6 +78,151 @@ pub(crate) fn runtime_footprint_answer(
     (answer != WorkspaceRuntimeWriteFootprint::CoverageLimited).then(|| footprint_digest(answer))
 }
 
+// Union is the only way producers add limitations and their scoped causes.
+fn merge_runtime_gaps(
+    result: &mut RuntimeKeyedReadResult,
+    gaps: impl IntoIterator<Item = RuntimeReadGap>,
+) {
+    for gap in gaps {
+        let (cause, limitation) = match gap {
+            RuntimeReadGap::Enumeration(cause, limitation)
+            | RuntimeReadGap::Read(cause, limitation) => (cause, limitation),
+            RuntimeReadGap::Footprint => (
+                RuntimeReadCause::CompletedWriteFootprint,
+                RuntimeReadLimitation::MutationIncomplete,
+            ),
+            RuntimeReadGap::FootprintCoverage => (
+                RuntimeReadCause::FootprintCoverage,
+                RuntimeReadLimitation::CoverageLimited,
+            ),
+        };
+        if !result.gaps.contains(&gap) {
+            result.gaps.push(gap);
+        }
+        if !result.causes.contains(&cause) {
+            result.causes.push(cause);
+        }
+        if !result.limitations.contains(&limitation) {
+            result.limitations.push(limitation);
+        }
+    }
+}
+
+enum RuntimeSyntaxStop {
+    Unproven,
+    ExceededBudget(crate::analyzer::semantic::SemanticBudgetExceeded),
+    Cancelled,
+}
+
+fn runtime_syntax_snapshot(
+    syntax: SemanticOutcome<Arc<Accounted<RuntimeSyntaxSnapshot>>>,
+    result: &mut RuntimeKeyedReadResult,
+) -> Result<Arc<Accounted<RuntimeSyntaxSnapshot>>, RuntimeSyntaxStop> {
+    match syntax {
+        SemanticOutcome::Complete { value, .. } => Ok(value),
+        SemanticOutcome::Unproven { partial, .. } => {
+            if partial.facts.complete {
+                merge_runtime_gaps(
+                    result,
+                    [RuntimeReadGap::Enumeration(
+                        RuntimeReadCause::SyntaxBudget,
+                        RuntimeReadLimitation::BudgetExhausted,
+                    )],
+                );
+                return Err(RuntimeSyntaxStop::Unproven);
+            }
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Enumeration(
+                    RuntimeReadCause::SyntaxCoverage,
+                    RuntimeReadLimitation::CoverageLimited,
+                )],
+            );
+            Ok(partial)
+        }
+        SemanticOutcome::ExceededBudget { exceeded, .. } => {
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Enumeration(
+                    RuntimeReadCause::Acquisition,
+                    RuntimeReadLimitation::MaterializationIncomplete,
+                )],
+            );
+            Err(RuntimeSyntaxStop::ExceededBudget(exceeded))
+        }
+        SemanticOutcome::Cancelled { .. } => Err(RuntimeSyntaxStop::Cancelled),
+        _ => {
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Enumeration(
+                    RuntimeReadCause::Acquisition,
+                    RuntimeReadLimitation::MaterializationIncomplete,
+                )],
+            );
+            Err(RuntimeSyntaxStop::Unproven)
+        }
+    }
+}
+
+fn collect_source_reads(
+    result: &mut RuntimeKeyedReadResult,
+    reads: &RuntimeKeyedReadResult,
+    range: Range,
+    filter: &RuntimeKeyedReadFilter,
+) {
+    let candidate_matches = |candidate: &RuntimeKeyedReadCandidate| {
+        same_byte_range(candidate.anchor, range)
+                    && candidate.global == filter.global
+                    && candidate.container == filter.container
+                    // Missing key identity retains dynamic/unsupported
+                    // limitations for this surface; it is not a filtered zero.
+                    && candidate.key.as_ref().is_none_or(|key| filter.accepts_key(key))
+    };
+    for endpoint in &reads.endpoints {
+        if (same_byte_range(endpoint.expression, range)
+            || same_byte_range(endpoint.candidate_anchor, range))
+            && endpoint.runtime == filter.runtime
+            && endpoint.global == filter.global
+            && endpoint.container == filter.container
+            && filter.accepts_key(&endpoint.key)
+            && (!filter.pristine_input
+                || endpoint.source_origin == RuntimeReadSourceOrigin::PristineRuntimeInput)
+        {
+            result.endpoints.push(endpoint.clone());
+        }
+    }
+    let matches = reads.candidates.iter().any(candidate_matches);
+    if matches {
+        // The producer clears every endpoint when any read leaves an open gap.
+        // Preserve the producer's sorted limitation order at the query boundary.
+        for limitation in &reads.limitations {
+            merge_runtime_gaps(
+                result,
+                reads
+                    .gaps
+                    .iter()
+                    .copied()
+                    .filter(|gap| gap.limitation() == *limitation),
+            );
+        }
+    } else {
+        // Only the queried file's own unfinished candidate enumeration may
+        // affect a source query without a matching candidate.
+        merge_runtime_gaps(
+            result,
+            reads
+                .gaps
+                .iter()
+                .copied()
+                .filter(|gap| matches!(gap, RuntimeReadGap::Enumeration(..))),
+        );
+    }
+    result.conclusive_exclusion |= reads
+        .candidates
+        .iter()
+        .any(|candidate| candidate.excluded && candidate_matches(candidate));
+}
+
 impl WorkspaceSemanticOracle<'_> {
     /// Bind a structured source candidate to its exact executable load.
     pub fn runtime_keyed_read_at_source(
@@ -108,9 +253,13 @@ impl WorkspaceSemanticOracle<'_> {
         }
         let mut result = RuntimeKeyedReadResult::default();
         if !matches!(materialized, SemanticOutcome::Complete { .. }) {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::MaterializationIncomplete);
+            merge_runtime_gaps(
+                &mut result,
+                [RuntimeReadGap::Enumeration(
+                    RuntimeReadCause::Materialization,
+                    RuntimeReadLimitation::MaterializationIncomplete,
+                )],
+            );
         }
         let mut work = materialized.work();
         for procedure in artifact.procedures() {
@@ -120,44 +269,16 @@ impl WorkspaceSemanticOracle<'_> {
             let outcome = self.runtime_reads_for_procedure(&handle, request)?;
             work = work.conservative_add(outcome.work());
             if let Some(reads) = outcome.available_value() {
-                let candidate_matches = |candidate: &RuntimeKeyedReadCandidate| {
-                    same_byte_range(candidate.anchor, range)
-                        && candidate.global == filter.global
-                        && candidate.container == filter.container
-                        // Missing key identity retains dynamic/unsupported
-                        // limitations for this surface; it is not a filtered zero.
-                        && candidate.key.as_ref().is_none_or(|key| filter.accepts_key(key))
-                };
-                for endpoint in &reads.endpoints {
-                    if (same_byte_range(endpoint.expression, range)
-                        || same_byte_range(endpoint.candidate_anchor, range))
-                        && endpoint.runtime == filter.runtime
-                        && endpoint.global == filter.global
-                        && endpoint.container == filter.container
-                        && filter.accepts_key(&endpoint.key)
-                        && (!filter.pristine_input
-                            || endpoint.source_origin
-                                == RuntimeReadSourceOrigin::PristineRuntimeInput)
-                    {
-                        result.endpoints.push(endpoint.clone());
-                    }
-                }
-                if reads.candidates.iter().any(candidate_matches) {
-                    for limitation in &reads.limitations {
-                        if !result.limitations.contains(limitation) {
-                            result.limitations.push(*limitation);
-                        }
-                    }
-                }
-                result.conclusive_exclusion |= reads
-                    .candidates
-                    .iter()
-                    .any(|candidate| candidate.excluded && candidate_matches(candidate));
+                collect_source_reads(&mut result, reads, range, filter);
             }
             if !outcome.is_complete() && outcome.available_value().is_none() {
-                result
-                    .limitations
-                    .push(RuntimeReadLimitation::MaterializationIncomplete);
+                merge_runtime_gaps(
+                    &mut result,
+                    [RuntimeReadGap::Enumeration(
+                        RuntimeReadCause::Acquisition,
+                        RuntimeReadLimitation::MaterializationIncomplete,
+                    )],
+                );
             }
             match outcome {
                 SemanticOutcome::Cancelled { .. } => {
@@ -515,11 +636,16 @@ impl WorkspaceSemanticOracle<'_> {
         .and_then(|source| source.on_budget(request.budget));
         let (file, source) = match source {
             Err(SemanticProviderError::InvalidIdentity(_)) => {
+                let mut result = RuntimeKeyedReadResult::default();
+                merge_runtime_gaps(
+                    &mut result,
+                    [RuntimeReadGap::Enumeration(
+                        RuntimeReadCause::StaleEvidence,
+                        RuntimeReadLimitation::StaleEvidence,
+                    )],
+                );
                 return Ok(SemanticOutcome::Unproven {
-                    partial: RuntimeKeyedReadResult {
-                        limitations: vec![RuntimeReadLimitation::StaleEvidence],
-                        ..RuntimeKeyedReadResult::default()
-                    },
+                    partial: result,
                     work: SemanticWork::default(),
                 });
             }
@@ -632,62 +758,48 @@ impl WorkspaceSemanticOracle<'_> {
         // A footprint that is not closed still reports the read's own typed
         // limitation. The extraction below keeps every candidate so a query
         // anchored on this read sees the boundary instead of an empty answer.
-        let footprint_limitation = match footprint {
-            WorkspaceRuntimeWriteFootprint::Closed => None,
+        match footprint {
+            WorkspaceRuntimeWriteFootprint::Closed => {}
             WorkspaceRuntimeWriteFootprint::RuntimeRootWrite => {
-                Some(RuntimeReadLimitation::MutationIncomplete)
+                merge_runtime_gaps(&mut result, [RuntimeReadGap::Footprint])
             }
             WorkspaceRuntimeWriteFootprint::CoverageLimited => {
-                Some(RuntimeReadLimitation::CoverageLimited)
+                merge_runtime_gaps(&mut result, [RuntimeReadGap::FootprintCoverage])
             }
-        };
+        }
         let syntax =
             self.runtime_syntax_for_source(procedure.artifact().key().language(), source, request)?;
         work = work.conservative_add(syntax.work());
-        let snapshot = match syntax {
-            SemanticOutcome::Complete { value, .. } => value,
-            SemanticOutcome::Unproven { partial, .. } => {
-                if partial.facts.complete {
-                    result
-                        .limitations
-                        .push(RuntimeReadLimitation::BudgetExhausted);
-                    return Ok(SemanticOutcome::Unproven {
-                        partial: result,
-                        work,
-                    });
-                }
-                result
-                    .limitations
-                    .push(RuntimeReadLimitation::CoverageLimited);
-                partial
-            }
-            SemanticOutcome::ExceededBudget { exceeded, .. } => {
-                return Ok(SemanticOutcome::ExceededBudget {
-                    partial: None,
-                    exceeded,
-                    work,
-                });
-            }
-            SemanticOutcome::Cancelled { .. } => {
-                return Ok(SemanticOutcome::Cancelled {
-                    partial: None,
-                    work,
-                });
-            }
-            _ => {
-                result
-                    .limitations
-                    .push(RuntimeReadLimitation::MaterializationIncomplete);
+        let snapshot = match runtime_syntax_snapshot(syntax, &mut result) {
+            Ok(snapshot) => snapshot,
+            Err(RuntimeSyntaxStop::Unproven) => {
                 return Ok(SemanticOutcome::Unproven {
                     partial: result,
                     work,
                 });
             }
+            Err(RuntimeSyntaxStop::ExceededBudget(exceeded)) => {
+                return Ok(SemanticOutcome::ExceededBudget {
+                    partial: Some(result),
+                    exceeded,
+                    work,
+                });
+            }
+            Err(RuntimeSyntaxStop::Cancelled) => {
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: Some(result),
+                    work,
+                });
+            }
         };
         if snapshot.has_error {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::CoverageLimited);
+            merge_runtime_gaps(
+                &mut result,
+                [RuntimeReadGap::Enumeration(
+                    RuntimeReadCause::SyntaxCoverage,
+                    RuntimeReadLimitation::CoverageLimited,
+                )],
+            );
         }
         let facts = &snapshot.facts;
         for read in &facts.reads {
@@ -696,7 +808,12 @@ impl WorkspaceSemanticOracle<'_> {
                 continue;
             }
             if let Err(limitation) = read.key {
-                result.limitations.push(limitation);
+                let cause = if limitation == RuntimeReadLimitation::DynamicKey {
+                    RuntimeReadCause::DynamicKey
+                } else {
+                    RuntimeReadCause::Unclassified
+                };
+                merge_runtime_gaps(&mut result, [RuntimeReadGap::Read(cause, limitation)]);
             }
             result.candidates.push(RuntimeKeyedReadCandidate {
                 anchor: read.candidate_anchor,
@@ -717,27 +834,43 @@ impl WorkspaceSemanticOracle<'_> {
             // function must not poison this read, or a reviewed sink call
             // could never share a module with its source.
             if read.accessor_open {
-                result
-                    .limitations
-                    .push(RuntimeReadLimitation::AccessorOrProxyIncomplete);
+                merge_runtime_gaps(
+                    &mut result,
+                    [RuntimeReadGap::Read(
+                        RuntimeReadCause::AccessorOrProxy,
+                        RuntimeReadLimitation::AccessorOrProxyIncomplete,
+                    )],
+                );
                 continue;
             }
             if read.root != RuntimeSyntaxRoot::Modeled {
-                result
-                    .limitations
-                    .push(RuntimeReadLimitation::LexicalBindingIndeterminate);
+                merge_runtime_gaps(
+                    &mut result,
+                    [RuntimeReadGap::Read(
+                        RuntimeReadCause::Unclassified,
+                        RuntimeReadLimitation::LexicalBindingIndeterminate,
+                    )],
+                );
                 continue;
             }
             if loads.len() != 1 {
-                result
-                    .limitations
-                    .push(RuntimeReadLimitation::AmbiguousOwner);
+                merge_runtime_gaps(
+                    &mut result,
+                    [RuntimeReadGap::Read(
+                        RuntimeReadCause::Unclassified,
+                        RuntimeReadLimitation::AmbiguousOwner,
+                    )],
+                );
                 continue;
             }
             if read.mutated {
-                result
-                    .limitations
-                    .push(RuntimeReadLimitation::MutationIncomplete);
+                merge_runtime_gaps(
+                    &mut result,
+                    [RuntimeReadGap::Read(
+                        RuntimeReadCause::SyntaxMutation,
+                        RuntimeReadLimitation::MutationIncomplete,
+                    )],
+                );
                 continue;
             }
             // Model selection and effect closure must precede publication. This
@@ -746,9 +879,6 @@ impl WorkspaceSemanticOracle<'_> {
         }
         // Every runtime-shaped read in the closed footprint needs a modeled
         // effect contract. An unmodeled sibling may mutate the selected root.
-        if let Some(limitation) = footprint_limitation {
-            result.limitations.push(limitation);
-        }
         if !result.limitations.is_empty() {
             result.endpoints.clear();
         }
@@ -789,9 +919,13 @@ impl WorkspaceSemanticOracle<'_> {
         result: &mut RuntimeKeyedReadResult,
     ) -> Result<(), SemanticProviderError> {
         let Some(active) = self.active_semantic_models() else {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::ActivationMissing);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::Unclassified,
+                    RuntimeReadLimitation::ActivationMissing,
+                )],
+            );
             return Ok(());
         };
         if active
@@ -803,9 +937,13 @@ impl WorkspaceSemanticOracle<'_> {
                     == crate::analyzer::semantic_model::SemanticModelActivationStatus::Conflict
             })
         {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::ActivationConflict);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::Unclassified,
+                    RuntimeReadLimitation::ActivationConflict,
+                )],
+            );
             return Ok(());
         }
         let contracts = active.runtime_contracts();
@@ -814,17 +952,25 @@ impl WorkspaceSemanticOracle<'_> {
             // evidence. Until those join this artifact through a supported
             // producer adapter, catalog presence cannot authorize a native load
             // or silently fall back to a potentially conflicting older profile.
-            result
-                .limitations
-                .push(RuntimeReadLimitation::ActivationUnsupported);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::Unclassified,
+                    RuntimeReadLimitation::ActivationUnsupported,
+                )],
+            );
             return Ok(());
         }
         let mut matches = Vec::new();
         let values = active.runtime_values();
         if values.jvm_open.is_some() {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::ActivationUnsupported);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::Unclassified,
+                    RuntimeReadLimitation::ActivationUnsupported,
+                )],
+            );
             return Ok(());
         }
         for (payload, shard) in values.rows {
@@ -872,11 +1018,18 @@ impl WorkspaceSemanticOracle<'_> {
             }
         }
         let [(payload, exposure_index, behavior_index, shard)] = matches.as_slice() else {
-            result.limitations.push(if matches.is_empty() {
+            let limitation = if matches.is_empty() {
                 RuntimeReadLimitation::ActivationMissing
             } else {
                 RuntimeReadLimitation::ActivationConflict
-            });
+            };
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::Unclassified,
+                    limitation,
+                )],
+            );
             return Ok(());
         };
         let exposure = &payload.exposures[*exposure_index];
@@ -894,9 +1047,13 @@ impl WorkspaceSemanticOracle<'_> {
                     && descriptor.name == exposure.binding_name
             });
         if !runtime_identity_matches {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::ActivationUnsupported);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::Unclassified,
+                    RuntimeReadLimitation::ActivationUnsupported,
+                )],
+            );
             return Ok(());
         }
         if exposure.coverage.status != RuntimeCoverageStatus::Complete
@@ -905,9 +1062,13 @@ impl WorkspaceSemanticOracle<'_> {
             || !behavior.coverage.limitations.is_empty()
             || active.activation_report().suppressed_explanations != 0
         {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::CoverageLimited);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::ModelCoverage,
+                    RuntimeReadLimitation::CoverageLimited,
+                )],
+            );
             return Ok(());
         }
         if !matches!(
@@ -917,9 +1078,13 @@ impl WorkspaceSemanticOracle<'_> {
                 RuntimeAcceptedKeys::StaticProperty
             ) | (RuntimeAccessKey::Index(_), RuntimeAcceptedKeys::StaticIndex)
         ) {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::UnsupportedIndex);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::Unclassified,
+                    RuntimeReadLimitation::UnsupportedIndex,
+                )],
+            );
             return Ok(());
         }
         // A reviewed behavior that may raise still observes exactly the
@@ -927,34 +1092,54 @@ impl WorkspaceSemanticOracle<'_> {
         // produces no result at all. What it cannot do is discharge the
         // load's exceptional-control-flow claim, which stays open below.
         if behavior.exception_behavior == RuntimeExceptionBehavior::Unknown {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::ExceptionBehaviorIndeterminate);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::Unclassified,
+                    RuntimeReadLimitation::ExceptionBehaviorIndeterminate,
+                )],
+            );
             return Ok(());
         }
         if behavior.materialization != RuntimeMaterialization::Eager {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::MaterializationIncomplete);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::Materialization,
+                    RuntimeReadLimitation::MaterializationIncomplete,
+                )],
+            );
             return Ok(());
         }
         if !engine_implements_profile(&exposure.runtime) {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::MutationIncomplete);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::UnsupportedProfile,
+                    RuntimeReadLimitation::MutationIncomplete,
+                )],
+            );
             return Ok(());
         }
         if behavior.mutation_model != RuntimeMutationModel::PristineInputUntilWrite {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::MutationIncomplete);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::MutationModel,
+                    RuntimeReadLimitation::MutationIncomplete,
+                )],
+            );
             return Ok(());
         }
         let containers = loads_at_range(procedure, read.container_range);
         let [(container, container_location)] = containers.as_slice() else {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::AmbiguousOwner);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::Unclassified,
+                    RuntimeReadLimitation::AmbiguousOwner,
+                )],
+            );
             return Ok(());
         };
         let terminal = procedure
@@ -966,9 +1151,13 @@ impl WorkspaceSemanticOracle<'_> {
             | crate::analyzer::semantic::MemoryLocationKind::Property { base, .. }
             | crate::analyzer::semantic::MemoryLocationKind::Index { base, .. } => base,
             _ => {
-                result
-                    .limitations
-                    .push(RuntimeReadLimitation::AmbiguousOwner);
+                merge_runtime_gaps(
+                    result,
+                    [RuntimeReadGap::Read(
+                        RuntimeReadCause::Unclassified,
+                        RuntimeReadLimitation::AmbiguousOwner,
+                    )],
+                );
                 return Ok(());
             }
         };
@@ -987,15 +1176,23 @@ impl WorkspaceSemanticOracle<'_> {
             _ => false,
         };
         if !key_agrees {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::AmbiguousOwner);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::Unclassified,
+                    RuntimeReadLimitation::AmbiguousOwner,
+                )],
+            );
             return Ok(());
         }
         if base != container.value().id() {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::AmbiguousOwner);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::Unclassified,
+                    RuntimeReadLimitation::AmbiguousOwner,
+                )],
+            );
             return Ok(());
         }
         // The load's own result mapping carries the structural identity of the
@@ -1013,9 +1210,13 @@ impl WorkspaceSemanticOracle<'_> {
             .source_mapping(identity_row.source)
             .expect("validated runtime identity source");
         let Some(structural_identity) = identity_mapping.ast_identity else {
-            result
-                .limitations
-                .push(RuntimeReadLimitation::MaterializationIncomplete);
+            merge_runtime_gaps(
+                result,
+                [RuntimeReadGap::Read(
+                    RuntimeReadCause::Materialization,
+                    RuntimeReadLimitation::MaterializationIncomplete,
+                )],
+            );
             return Ok(());
         };
         let mut identity = LengthDelimitedDigest::new(b"bifrost.runtime-read.v1");
@@ -1264,6 +1465,298 @@ mod syntax_memo_input_tests {
                         assert_eq!(warm.used(), cold.used());
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18679: a stale procedure with no candidates lost its limitation"
+    )]
+    fn stale_procedure_without_candidates_keeps_operational_cause() {
+        let mut reads = RuntimeKeyedReadResult::default();
+        merge_runtime_gaps(
+            &mut reads,
+            [
+                RuntimeReadGap::Enumeration(
+                    RuntimeReadCause::StaleEvidence,
+                    RuntimeReadLimitation::StaleEvidence,
+                ),
+                RuntimeReadGap::Footprint,
+            ],
+        );
+        assert!(reads.candidates.is_empty());
+        let mut result = RuntimeKeyedReadResult::default();
+        collect_source_reads(
+            &mut result,
+            &reads,
+            Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 1,
+                end_line: 1,
+            },
+            &RuntimeKeyedReadFilter::default(),
+        );
+        assert!(result.causes.contains(&RuntimeReadCause::StaleEvidence));
+        assert!(
+            !result
+                .causes
+                .contains(&RuntimeReadCause::CompletedWriteFootprint)
+        );
+        assert!(
+            result
+                .limitations
+                .contains(&RuntimeReadLimitation::StaleEvidence)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18679: an open sibling read cleared the selected endpoint without a limitation"
+    )]
+    fn same_procedure_sibling_gap_remains_incomplete() {
+        let range = |start| Range {
+            start_byte: start,
+            end_byte: start + 1,
+            start_line: 1,
+            end_line: 1,
+        };
+        let candidate = |start, key: Option<&str>| RuntimeKeyedReadCandidate {
+            anchor: range(start),
+            global: "os".into(),
+            container: "environ".into(),
+            key: key.map(|key| RuntimeAccessKey::Property(key.into())),
+            excluded: false,
+        };
+        // The producer clears all endpoints because the second read is dynamic.
+        let mut procedure = RuntimeKeyedReadResult {
+            candidates: vec![candidate(10, Some("PATH")), candidate(20, None)],
+            ..Default::default()
+        };
+        merge_runtime_gaps(
+            &mut procedure,
+            [
+                RuntimeReadGap::Footprint,
+                RuntimeReadGap::Read(
+                    RuntimeReadCause::DynamicKey,
+                    RuntimeReadLimitation::DynamicKey,
+                ),
+            ],
+        );
+        procedure
+            .limitations
+            .sort_by_key(|limitation| limitation.label());
+        let filter = RuntimeKeyedReadFilter {
+            global: "os".into(),
+            container: "environ".into(),
+            property: Some("PATH".into()),
+            ..Default::default()
+        };
+        let mut result = RuntimeKeyedReadResult::default();
+        collect_source_reads(&mut result, &procedure, range(10), &filter);
+        assert!(result.endpoints.is_empty());
+        assert_eq!(
+            result.limitations,
+            vec![
+                RuntimeReadLimitation::DynamicKey,
+                RuntimeReadLimitation::MutationIncomplete
+            ]
+        );
+        assert_eq!(
+            result.causes,
+            vec![
+                RuntimeReadCause::DynamicKey,
+                RuntimeReadCause::CompletedWriteFootprint
+            ]
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18679: a binding gap in another procedure interrupted the selected key"
+    )]
+    fn unrelated_procedure_model_gap_does_not_interrupt_selected_read() {
+        let range = |start| Range {
+            start_byte: start,
+            end_byte: start + 1,
+            start_line: 1,
+            end_line: 1,
+        };
+        let candidate = |start, key: &str| RuntimeKeyedReadCandidate {
+            anchor: range(start),
+            global: "os".into(),
+            container: "environ".into(),
+            key: Some(RuntimeAccessKey::Property(key.into())),
+            excluded: false,
+        };
+        let mut sibling = RuntimeKeyedReadResult {
+            candidates: vec![candidate(20, "HOME")],
+            ..Default::default()
+        };
+        merge_runtime_gaps(
+            &mut sibling,
+            [RuntimeReadGap::Read(
+                RuntimeReadCause::ModelCoverage,
+                RuntimeReadLimitation::CoverageLimited,
+            )],
+        );
+        let selected = RuntimeKeyedReadResult {
+            candidates: vec![candidate(10, "PATH")],
+            ..Default::default()
+        };
+        let filter = RuntimeKeyedReadFilter {
+            global: "os".into(),
+            container: "environ".into(),
+            property: Some("PATH".into()),
+            ..Default::default()
+        };
+        let mut result = RuntimeKeyedReadResult::default();
+        collect_source_reads(&mut result, &sibling, range(10), &filter);
+        collect_source_reads(&mut result, &selected, range(10), &filter);
+        assert!(result.limitations.is_empty());
+        assert!(result.causes.is_empty());
+        let mut matching = RuntimeKeyedReadResult::default();
+        let own_filter = RuntimeKeyedReadFilter {
+            property: Some("HOME".into()),
+            ..filter
+        };
+        collect_source_reads(&mut matching, &sibling, range(20), &own_filter);
+        assert_eq!(
+            matching.limitations,
+            vec![RuntimeReadLimitation::CoverageLimited]
+        );
+        assert_eq!(matching.causes, vec![RuntimeReadCause::ModelCoverage]);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18679: a syntax budget refusal discarded an established write footprint"
+    )]
+    fn syntax_budget_refusal_retains_footprint_and_acquisition() {
+        use crate::analyzer::semantic::{SemanticBudgetDimension, SemanticBudgetExceeded};
+        let mut result = RuntimeKeyedReadResult::default();
+        merge_runtime_gaps(&mut result, [RuntimeReadGap::Footprint]);
+        let exceeded = SemanticBudgetExceeded::new(SemanticBudgetDimension::NestedEntries, 1, 2);
+        let syntax = SemanticOutcome::ExceededBudget {
+            partial: None,
+            exceeded,
+            work: SemanticWork::default(),
+        };
+        let Err(RuntimeSyntaxStop::ExceededBudget(actual)) =
+            runtime_syntax_snapshot(syntax, &mut result)
+        else {
+            panic!("syntax budget refusal must preserve the stop");
+        };
+        assert_eq!(actual, exceeded);
+        let partial = result;
+        assert!(
+            partial
+                .causes
+                .contains(&RuntimeReadCause::CompletedWriteFootprint)
+        );
+        assert!(partial.causes.contains(&RuntimeReadCause::Acquisition));
+        assert!(partial.gaps.contains(&RuntimeReadGap::Footprint));
+        assert!(partial.gaps.contains(&RuntimeReadGap::Enumeration(
+            RuntimeReadCause::Acquisition,
+            RuntimeReadLimitation::MaterializationIncomplete
+        )));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18679: an unrelated sibling footprint or model gap must not interrupt an exact source filter"
+    )]
+    fn source_gap_scope_matches_base_except_unenumerated_own_source() {
+        let range = |start| Range {
+            start_byte: start,
+            end_byte: start + 1,
+            start_line: 1,
+            end_line: 1,
+        };
+        let filter = RuntimeKeyedReadFilter {
+            global: "os".into(),
+            container: "environ".into(),
+            property: Some("PATH".into()),
+            ..Default::default()
+        };
+        let cases = [
+            (
+                RuntimeReadGap::Footprint,
+                RuntimeReadLimitation::MutationIncomplete,
+                false,
+            ),
+            (
+                RuntimeReadGap::FootprintCoverage,
+                RuntimeReadLimitation::CoverageLimited,
+                false,
+            ),
+            (
+                RuntimeReadGap::Read(
+                    RuntimeReadCause::ModelCoverage,
+                    RuntimeReadLimitation::CoverageLimited,
+                ),
+                RuntimeReadLimitation::CoverageLimited,
+                false,
+            ),
+            (
+                RuntimeReadGap::Read(
+                    RuntimeReadCause::Materialization,
+                    RuntimeReadLimitation::MaterializationIncomplete,
+                ),
+                RuntimeReadLimitation::MaterializationIncomplete,
+                false,
+            ),
+            (
+                RuntimeReadGap::Read(
+                    RuntimeReadCause::DynamicKey,
+                    RuntimeReadLimitation::DynamicKey,
+                ),
+                RuntimeReadLimitation::DynamicKey,
+                false,
+            ),
+            (
+                RuntimeReadGap::Enumeration(
+                    RuntimeReadCause::StaleEvidence,
+                    RuntimeReadLimitation::StaleEvidence,
+                ),
+                RuntimeReadLimitation::StaleEvidence,
+                true,
+            ),
+        ];
+        for (gap, limitation, prevents_enumeration) in cases {
+            for matches in [false, true] {
+                let mut procedure = RuntimeKeyedReadResult::default();
+                // Stale with no candidates exercises the base's dropped partial.
+                if matches || !prevents_enumeration {
+                    procedure.candidates.push(RuntimeKeyedReadCandidate {
+                        anchor: range(if matches { 10 } else { 20 }),
+                        global: "os".into(),
+                        container: "environ".into(),
+                        key: Some(RuntimeAccessKey::Property("PATH".into())),
+                        excluded: false,
+                    });
+                }
+                merge_runtime_gaps(&mut procedure, [gap]);
+                let mut result = RuntimeKeyedReadResult::default();
+                collect_source_reads(&mut result, &procedure, range(10), &filter);
+                // Base copies all limitations iff a candidate matches; the only
+                // intentional addition is unfinished own-file enumeration.
+                let expected = if matches || prevents_enumeration {
+                    vec![limitation]
+                } else {
+                    vec![]
+                };
+                assert_eq!(
+                    result.limitations, expected,
+                    "gap={gap:?} matches={matches}"
+                );
+                assert_eq!(
+                    result.gaps.contains(&gap),
+                    matches || prevents_enumeration,
+                    "gap={gap:?} matches={matches}"
+                );
+                assert!(result.endpoints.is_empty());
             }
         }
     }

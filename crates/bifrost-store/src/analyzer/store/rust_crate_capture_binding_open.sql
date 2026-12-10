@@ -21,12 +21,14 @@ LEFT JOIN json_each((
   WHERE k.summary_id IS NOT NULL AND k.sealed_summary_id IS NULL
   UNION
   -- Match gap_evidence, including flat single-item details.
-  SELECT json_extract(e.value,'$.subject_level'),NULLIF(json_extract(e.value,'$.namespace'),'')
+  SELECT CASE WHEN e.type IS 'object' THEN json_extract(e.value,'$.subject_level') END,
+         CASE WHEN e.type IS 'object' THEN NULLIF(json_extract(e.value,'$.namespace'),'') END
   FROM rust_resolution_unit_summary_gaps g
-  CROSS JOIN json_each(CASE WHEN json_type(g.detail,'$.evidence') IS NOT NULL
+  CROSS JOIN json_each(CASE WHEN json_type(g.detail,'$.evidence') IS 'array' AND json_array_length(g.detail,'$.evidence')>0
    THEN json_extract(g.detail,'$.evidence') ELSE json_array(json(g.detail)) END) e
   WHERE g.summary_id=k.sealed_summary_id AND g.subject=k.path
    AND g.gap_kind IN ('open_export_inventory','unknown_activation','unresolved_visibility')
+   AND (CASE WHEN e.type IS 'object' THEN json_extract(e.value,'$.binder_scope') IS NULL OR json_extract(e.value,'$.member_blob')=0 ELSE 1 END)
   UNION
   -- Container publication is independent of binding owners. An existing
   -- container without its owner also lost the owner's coverage by cascade.

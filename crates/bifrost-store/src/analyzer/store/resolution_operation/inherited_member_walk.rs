@@ -1,12 +1,14 @@
 //! Query-local inherited member-type inventory. Integration slice S-I supplies
 //! selected parent and inventory reads; this module never retains workspace data.
 
+use crate::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::analyzer::store::Result;
+use brokk_bifrost_resolution::operation::JvmSelectedOperationExt;
 
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
 
@@ -401,15 +403,15 @@ impl<'store, 'project> ReopenedInheritedParentSource<'store, 'project> {
         };
         let final_input = &self.captured_input;
         let level_input = level.worker_input();
-        level_input.analysis_generation == final_input.analysis_generation
-            && level_input.snapshots == final_input.snapshots
+        level_input.analysis_generation() == final_input.analysis_generation()
+            && level_input.snapshots() == final_input.snapshots()
             && selection_current(final_input)
     }
 }
 
 /// The project has not moved since the selection was captured.
 fn selection_current(input: &super::CapturedSelectedResolutionInput<'_>) -> bool {
-    input.project.analysis_generation() == input.analysis_generation
+    input.project().analysis_generation() == input.analysis_generation()
 }
 
 /// The level whose witnesses the final operation's decisions read. Level d
@@ -764,10 +766,7 @@ impl InheritedParentSource for ReopenedInheritedParentSource<'_, '_> {
         session: &ResolutionSession,
     ) -> Result<ParentInventory> {
         use super::jvm_context::JvmImportContext;
-        use crate::analyzer::resolution::{
-            SelectedFactOperationBlueprintConstruction, SelectedResolutionContextValidationOutcome,
-            SemanticId,
-        };
+        use crate::analyzer::resolution::{SelectedResolutionContextValidationOutcome, SemanticId};
         let mut result = ParentInventory::default();
         if !session.observe_cancellation() {
             result.frontiers.insert("inherited_session_stopped");
@@ -817,7 +816,7 @@ impl InheritedParentSource for ReopenedInheritedParentSource<'_, '_> {
             result.frontiers.insert("inherited_parent_context_open");
             return Ok(result);
         };
-        let SelectedFactOperationBlueprintConstruction::Ready(blueprint) =
+        let ConcreteFactOperationBlueprintConstruction::Ready(blueprint) =
             level.ready.collect_blueprint(context, &self.cancellation)?
         else {
             result.frontiers.insert("inherited_parent_blueprint_open");
@@ -1176,6 +1175,58 @@ impl<S: InheritedParentSource + InheritedInventorySource> InheritedMemberWalk<S>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyzer::Language;
+    use crate::analyzer::project::Project;
+
+    /// A disk-backed project whose analysis generation the test can advance,
+    /// replacing the deleted unsaved-buffer `OverlayProject` wrapper.
+    struct GenerationProject {
+        inner: crate::analyzer::FilesystemProject,
+        generation: std::sync::atomic::AtomicU64,
+    }
+
+    impl GenerationProject {
+        fn new(root: &std::path::Path) -> Self {
+            Self {
+                inner: crate::analyzer::FilesystemProject::new(root).unwrap(),
+                generation: std::sync::atomic::AtomicU64::new(0),
+            }
+        }
+
+        fn bump(&self) {
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    impl crate::analyzer::project::Project for GenerationProject {
+        fn root(&self) -> &std::path::Path {
+            self.inner.root()
+        }
+        fn analyzer_languages(&self) -> std::collections::BTreeSet<Language> {
+            self.inner.analyzer_languages()
+        }
+        fn all_files(
+            &self,
+        ) -> std::io::Result<std::collections::BTreeSet<crate::analyzer::ProjectFile>> {
+            self.inner.all_files()
+        }
+        fn analyzable_files(
+            &self,
+            language: Language,
+        ) -> std::io::Result<std::collections::BTreeSet<crate::analyzer::ProjectFile>> {
+            self.inner.analyzable_files(language)
+        }
+        fn file_by_rel_path(
+            &self,
+            rel_path: &std::path::Path,
+        ) -> Option<crate::analyzer::ProjectFile> {
+            self.inner.file_by_rel_path(rel_path)
+        }
+        fn analysis_generation(&self) -> u64 {
+            self.generation.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
 
     #[derive(Clone)]
     struct Fake {
@@ -1257,7 +1308,6 @@ mod tests {
     }
     #[test]
     fn reopened_parent_source_keeps_external_and_stale_authority_open() {
-        use crate::analyzer::project::{OverlayProject, Project, TestProject};
         use crate::analyzer::store::resolution_operation::{
             SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
         };
@@ -1272,7 +1322,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("fixture.java");
         std::fs::write(&file, "class Child extends Parent {}\nclass Parent {}\n").unwrap();
-        let project = OverlayProject::new(Arc::new(TestProject::new(root.path(), Language::Java)));
+        let project = GenerationProject::new(root.path());
         let cancellation = crate::CancellationToken::new();
         let languages = [SelectedResolutionLanguage::new("java", Language::Java)];
         let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
@@ -1322,13 +1372,14 @@ mod tests {
         let answer = source.direct_parents(&external, &session).unwrap();
         assert!(!answer.complete);
         assert!(answer.frontiers.contains("inherited_external_parent"));
-        assert!(project.set(file, "class Child extends Changed {}".to_string()));
+        std::fs::write(&file, "class Child extends Changed {}\n").unwrap();
+        project.bump();
         let answer = source.direct_parents(&id(1), &session).unwrap();
         assert!(!answer.complete);
         assert!(answer.frontiers.contains("inherited_selection_stale"));
         assert_ne!(
             project.analysis_generation(),
-            operation.worker_input().analysis_generation
+            operation.worker_input().analysis_generation()
         );
         let mut reopened = ReopenedInheritedParentSource::open(
             operation.worker_store(),
@@ -1344,7 +1395,6 @@ mod tests {
 
     #[test]
     fn reopened_inventory_requires_member_type_coverage_for_absence() {
-        use crate::analyzer::project::{OverlayProject, TestProject};
         use crate::analyzer::store::resolution_operation::{
             SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
         };
@@ -1368,18 +1418,14 @@ mod tests {
                 let blob_id: i64 = tx.query_row("SELECT id FROM blobs WHERE lang='java'", [], |row| row.get(0)).unwrap();
                 tx.execute("INSERT INTO resolution_semantic_catalog(blob_id,local_key,identity_digest) VALUES(?1,1,CAST(printf('%032d',1) AS BLOB))", params![blob_id]).unwrap();
                 tx.execute("INSERT INTO resolution_semantic_catalog(blob_id,local_key,identity_digest) VALUES(?1,2,CAST(printf('%032d',2) AS BLOB))", params![blob_id]).unwrap();
-                tx.execute("INSERT INTO resolution_member_scope_properties(blob_id,definition_semantic_key,scope_head_node_key,scope_kind) VALUES(?1,1,1,'type_body')", params![blob_id]).unwrap();
-                if let Some(claim) = claim {
-                    tx.execute("INSERT INTO resolution_member_type_coverage(blob_id,definition_semantic_key,scope_head_node_key,coverage,open_reason) VALUES(?1,1,1,?2,?3)", params![blob_id, claim, if claim == "open" { Some("malformed") } else { None }]).unwrap();
-                }
+                tx.execute("INSERT INTO resolution_member_scope_properties(blob_id,definition_semantic_key,scope_head_node_key,scope_kind,type_coverage,type_open_reason) VALUES(?1,1,1,'type_body',?2,?3)", params![blob_id, claim, if claim == Some("open") { Some("malformed") } else { None }]).unwrap();
                 if listed {
                     tx.execute("INSERT INTO resolution_member_owner_properties(blob_id,definition_semantic_key,owner_definition_semantic_key,owner_scope_head_node_key,member_kind,member_access,qualifier_compatibility,member_name) VALUES(?1,2,1,1,'nested_type','type','type_only','T')", params![blob_id]).unwrap();
                 }
                 tx.commit().unwrap();
             });
             let root = tempfile::tempdir().unwrap();
-            let project =
-                OverlayProject::new(Arc::new(TestProject::new(root.path(), Language::Java)));
+            let project = crate::analyzer::FilesystemProject::new(root.path()).unwrap();
             let cancellation = crate::CancellationToken::new();
             let languages = [SelectedResolutionLanguage::new("java", Language::Java)];
             let SelectedResolutionOperationOpenOutcome::Ready(operation) = store

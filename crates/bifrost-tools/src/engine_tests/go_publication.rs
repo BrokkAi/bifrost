@@ -15,21 +15,19 @@ pub(crate) mod go_publication_tests {
     pub mod go_extraction_support_3 {
         use brokk_bifrost_go_analysis::analyzer::go::source_storage::GoSourceStorage;
 
-        use brokk_bifrost_analysis::analyzer::store::source_facts::import_read::read_source_imports;
+        use brokk_bifrost_store::analyzer::store::source_facts::import_read::read_source_imports;
 
-        use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+        use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
         use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+        use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-        use brokk_bifrost_analysis::analyzer::store::read_import_infos;
+        use brokk_bifrost_store::analyzer::store::read_import_infos;
 
-        use brokk_bifrost_analysis::analyzer::store::stored_unit_keys;
+        use brokk_bifrost_store::analyzer::store::stored_unit_keys;
 
         use brokk_bifrost_analysis::analyzer::structural::facts::FileFacts;
-
-        use brokk_bifrost_analysis::analyzer::structural::facts::STRUCTURAL_FACTS_VERSION;
 
         use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState;
 
@@ -89,8 +87,8 @@ pub(crate) mod go_publication_tests {
                 .root()
                 .join(format!("{lang}-canonical-publication.db"));
 
-            let store =
-                AnalyzerStore::open_persistent(&store_path).expect("open publication store");
+            let store = ConcreteAnalyzerStore::open_persistent(&store_path)
+                .expect("open publication store");
             store
                 .write_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
@@ -100,8 +98,8 @@ pub(crate) mod go_publication_tests {
                 .expect("canonical publication succeeds");
             drop(store);
 
-            let reopened =
-                AnalyzerStore::open_persistent(&store_path).expect("reopen publication store");
+            let reopened = ConcreteAnalyzerStore::open_persistent(&store_path)
+                .expect("reopen publication store");
             let generation = reopened
                 .current_generation(lang)
                 .expect("current language generation");
@@ -109,7 +107,6 @@ pub(crate) mod go_publication_tests {
                 .load_structural_facts_rows(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
                     generation,
-                    STRUCTURAL_FACTS_VERSION,
                 )
                 .expect("read canonical structural rows")
                 .expect("published canonical structural rows");
@@ -263,6 +260,14 @@ pub(crate) mod go_publication_tests {
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
                     adapter,
                     &fixture.file(relative_path),
+                    String::from_utf8(
+                        brokk_bifrost_core::contained_read::read(
+                            fixture.file(relative_path).root(),
+                            fixture.file(relative_path).rel_path(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
                 )
                 .expect("hydrate published file")
                 .expect("published file state");
@@ -331,12 +336,11 @@ mod go_semantic_ir_publication_tests {
 
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::semantic::*;
-    use brokk_bifrost_analysis::analyzer::store::semantic_ir::{
-        SemanticIrMountScope, SemanticIrPublicationOutcome, semantic_ir_producer_epoch,
-    };
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::PreparedSemanticIrRows;
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
-    use brokk_bifrost_analysis::analyzer::store::{AnalyzerStore, StoreLanguageAdapter};
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
         PreparedSyntaxPreparation, prepare_exact_syntax_tree,
     };
@@ -347,6 +351,10 @@ mod go_semantic_ir_publication_tests {
     use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
     use brokk_bifrost_semantic::analyzer::semantic::partial_flow::fixpoint::parse_time_partial_flows;
     use brokk_bifrost_semantic::analyzer::semantic::service::semantic_artifact_key_from_content;
+    use brokk_bifrost_store::analyzer::store::semantic_ir::{
+        PreparedSemanticIr, SemanticIrLoweringOutcome, SemanticIrMountScope,
+        SemanticIrPublicationOutcome, semantic_ir_producer_epoch,
+    };
 
     #[test]
     fn go_semantic_ir_publication_reopens_artifact_and_partial_flows() {
@@ -364,17 +372,16 @@ func use(x string) string {
             .file("sample.go", source)
             .build();
         let file = project.file("sample.go");
-        let lowerer = GoAdapter
+        let lowerer = GoAdapter::default()
             .parse_time_semantic_lowerer()
             .expect("Go publishes IR");
         let lowerer = lowerer.lowerer();
         let cancellation = CancellationToken::default();
         let prepared = match prepare_exact_syntax_tree(
-            &GoAdapter,
+            &GoAdapter::default(),
             &file,
             PreparedSyntaxSource::Exact(Arc::from(source)),
             PreparedSourceOrigin::Disk,
-            None,
             None,
             std::time::Instant::now() + std::time::Duration::from_secs(10),
         ) {
@@ -401,6 +408,7 @@ func use(x string) string {
             lowerer.identity(),
         )
         .unwrap();
+        let stored_parts = parts.clone();
         let direct = Arc::new(
             SemanticArtifact::try_new(key.clone(), lowerer.capabilities(), parts).unwrap(),
         );
@@ -416,15 +424,18 @@ func use(x string) string {
         let flows = parse_time_partial_flows(&direct, &prepared, &cancellation).unwrap();
         assert_eq!(flows.len(), 3);
         let blob = BlobKey::unvaried(
-            brokk_bifrost_analysis::analyzer::store::test_blob_oid(source.as_bytes()),
+            brokk_bifrost_store::analyzer::store::test_blob_oid(source.as_bytes()),
             "go",
         );
         let path = project.root().join("go-publication.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         store
             .ensure_semantic_ir_producer_epoch(
                 "go",
-                &semantic_ir_producer_epoch(&lowerer.identity()),
+                &semantic_ir_producer_epoch(
+                    brokk_bifrost_core::analyzer::model::Language::Go,
+                    &lowerer.identity(),
+                ),
             )
             .unwrap();
         store
@@ -432,12 +443,43 @@ func use(x string) string {
                 &file,
                 &blob,
                 store.current_generation("go").unwrap(),
-                &GoAdapter,
-                &parse_state(&GoAdapter, &file),
+                &GoAdapter::default(),
+                &parse_state(&GoAdapter::default(), &file),
+            )
+            .unwrap();
+        // Cold publication writes canonical source and resolution only; the
+        // semantic entry point lowers and publishes the IR head on demand.
+        assert!(
+            store.semantic_ir_publication(&blob).unwrap().is_none(),
+            "a parse-only publication must not write semantic IR"
+        );
+        let witness = store
+            .source_publications(std::slice::from_ref(&blob))
+            .unwrap()
+            .pop()
+            .expect("canonical Go source witness")
+            .1;
+        let prepared_ir = PreparedSemanticIr::prepare(
+            SemanticIrLoweringOutcome::Complete {
+                parts: stored_parts,
+            },
+            Some(&flows),
+            &semantic_ir_producer_epoch(Language::Go, &lowerer.identity()),
+            content,
+            source.len(),
+            Some(direct.construction_peak()),
+        );
+        let logical_rows = prepared_ir.logical_rows();
+        let payload_bytes = prepared_ir.payload_bytes();
+        store
+            .publish_prepared_semantic_ir(
+                &witness,
+                PreparedSemanticIrRows::new(blob.clone(), prepared_ir, logical_rows, payload_bytes),
+                &cancellation,
             )
             .unwrap();
         drop(store);
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let publication = store
             .semantic_ir_publication(&blob)
             .unwrap()
@@ -467,6 +509,11 @@ func use(x string) string {
 
         let hits_before = SERVE_COUNTS.rows_hits.load(Ordering::Relaxed);
         let workspace = project.workspace_analyzer(Default::default());
+        let build = CancellationToken::new();
+        let wait = CancellationToken::new();
+        workspace
+            .ensure_semantic_ir_for_languages(&[Language::Go], &build, &wait)
+            .expect("ensure Go semantic IR");
         let mut budget = SemanticBudget::default();
         let served = workspace
             .materialize_program_semantics(

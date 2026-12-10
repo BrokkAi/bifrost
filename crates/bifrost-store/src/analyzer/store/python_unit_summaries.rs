@@ -2,6 +2,8 @@
 //! inputs in SQL and persists outputs without retaining a workspace index.
 // Python-only summaries use the empty parse variant.
 
+pub use brokk_bifrost_store_api::python_unit_summaries::PythonWorkspaceRoot;
+
 fn python_unit_summary_derivation_identity() -> [u8; 32] {
     static IDENTITY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
         brokk_bifrost_core::lever_tokens::lever_identity(
@@ -19,7 +21,6 @@ use std::time::Instant;
 
 use super::StoreError;
 use super::python_binding_rows;
-use crate::hash::{HashMap, HashSet};
 
 use super::AnalyzerStore;
 use super::Result;
@@ -39,25 +40,18 @@ use brokk_bifrost_core::analyzer::canonical_hash::{CanonicalHasher, lower_hex_st
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub use brokk_bifrost_store_api::python_unit_summaries::{
-    PythonSummaryAuthority, PythonSummaryCoverage, PythonSummaryObservation, PythonSummaryReceipt,
-    PythonUncoveredCause,
+    PythonEnvironmentReadyWitness, PythonSummaryAuthority, PythonSummaryCoverage,
+    PythonSummaryObservation, PythonSummaryReceipt, PythonUncoveredCause,
 };
 
 /// Selected inputs only. Roots are configuration, not a retained module index.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PythonSummaryProfile {
-    pub authority: PythonSummaryAuthority,
-    pub observation: PythonSummaryObservation,
-    pub roots: Vec<PathBuf>,
-    pub ordered: bool,
-    /// Exact target/model-selection identity. Unknown target uses zero, and
-    /// cannot certify external absence or select a stub as runtime source.
-    pub target_digest: [u8; 32],
-    /// Declared minimum Python version, not an exact interpreter version. None means the project
-    /// has not declared a minimum; availability then uses the undeclared-version floor.
-    pub python_version: Option<brokk_bifrost_python::intrinsics::PythonVersion>,
+pub use brokk_bifrost_resolution::store_jvm_python_api::PythonSummaryProfile;
+
+trait PythonSummaryProfileStoreExt {
+    fn validate(&self);
+    fn digest(&self) -> [u8; 32];
 }
-impl PythonSummaryProfile {
+impl PythonSummaryProfileStoreExt for PythonSummaryProfile {
     fn validate(&self) {
         assert!(!self.ordered || !matches!(self.authority, PythonSummaryAuthority::Workspace));
         if matches!(
@@ -101,13 +95,7 @@ impl PythonSummaryProfile {
     }
 }
 
-/// Authority for one selected Python environment within a request.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PythonSelectedEnvironment {
-    pub summary: i64,
-    pub python_version: Option<brokk_bifrost_python::intrinsics::PythonVersion>,
-    pub coverage: PythonSummaryCoverage,
-}
+pub use brokk_bifrost_resolution::operation::python::PythonSelectedEnvironment;
 
 pub(crate) const STAGING: &str = "
 CREATE TEMP TABLE IF NOT EXISTS py_env_files(
@@ -148,15 +136,21 @@ CREATE TEMP TABLE IF NOT EXISTS py_env_route_inputs(
  rel_path TEXT NOT NULL, site INTEGER NOT NULL, importer TEXT NOT NULL,
  module TEXT NOT NULL, valid INTEGER NOT NULL, PRIMARY KEY(rel_path,site,importer)
 ) WITHOUT ROWID;
+CREATE TEMP TABLE IF NOT EXISTS py_env_route_deletes(
+ rel_path TEXT NOT NULL, site INTEGER NOT NULL, importer TEXT NOT NULL, target TEXT NOT NULL,
+ PRIMARY KEY(rel_path,site,importer,target)
+) WITHOUT ROWID;
 CREATE TEMP TABLE IF NOT EXISTS py_env_routes(
  rel_path TEXT NOT NULL, site INTEGER NOT NULL, importer TEXT NOT NULL, target TEXT NOT NULL,
  module TEXT NOT NULL, level INTEGER NOT NULL, requested TEXT NOT NULL, bound TEXT NOT NULL,
  form TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(rel_path,site,importer,target)
 ) WITHOUT ROWID;";
 
-const CLEAR: &str = "DELETE FROM temp.py_env_route_inputs; DELETE FROM temp.py_env_routes; DELETE FROM temp.py_env_names;
+const CLEAR: &str = "DELETE FROM temp.py_env_route_deletes; DELETE FROM temp.py_env_route_inputs; DELETE FROM temp.py_env_routes; DELETE FROM temp.py_env_names;
 DELETE FROM temp.py_env_surfaces; DELETE FROM temp.py_env_segments; DELETE FROM temp.py_env_imports;
 DELETE FROM temp.py_env_declared_roots; DELETE FROM temp.py_env_spellings; DELETE FROM temp.py_env_candidates; DELETE FROM temp.py_env_roots; DELETE FROM temp.py_env_files;";
+
+const STAGE_BATCH_SIZE: usize = 256;
 
 pub(crate) const SELECT_FILES: &str = "SELECT f.rel_path,f.blob_oid,b.id,s.format
 FROM workspace_file_versions AS f
@@ -296,18 +290,16 @@ fn logical_container(module: &str) -> String {
 
 /// One reconcile's selected membership and retained packaging bytes.
 /// Never stored on an analyzer or shared between requests.
-#[derive(Default)]
-pub struct PythonEnvironmentSnapshotInputs {
-    files: HashSet<PathBuf>,
-    configuration: HashMap<PathBuf, String>,
+pub use brokk_bifrost_resolution::store_jvm_python_api::PythonEnvironmentSnapshotInputs;
+
+trait PythonEnvironmentSnapshotInputsStoreExt: Sized {
+    fn read(
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        cancellation: &CancellationToken,
+    ) -> Result<Self>;
 }
-impl PythonEnvironmentSnapshotInputs {
-    pub fn contains(&self, relative_path: &Path) -> bool {
-        self.files.contains(relative_path)
-    }
-    pub fn configuration_source(&self, relative_path: &Path) -> Option<&str> {
-        self.configuration.get(relative_path).map(String::as_str)
-    }
+impl PythonEnvironmentSnapshotInputsStoreExt for PythonEnvironmentSnapshotInputs {
     fn read(
         conn: &Connection,
         snapshot: &WorkspaceSnapshotId,
@@ -356,6 +348,11 @@ impl PythonEnvironmentSnapshotInputs {
         Ok(result)
     }
 }
+pub(crate) const READY_HAS_FILES_SQL: &str = "SELECT EXISTS(SELECT 1 FROM workspace_file_versions WHERE workspace_id=?1 AND lang='python' AND generation=?2 AND input_kind='source' AND valid_from<=?3 AND (valid_until IS NULL OR ?3<valid_until))";
+pub(crate) const READY_HAS_LIVE_SUMMARY_SQL: &str = "SELECT EXISTS(SELECT 1 FROM resolution_unit_summary_versions WHERE workspace_id=?1 AND lang='python' AND generation=?2 AND unit_key=?3 AND valid_from<=?4 AND (valid_until IS NULL OR ?4<valid_until) AND profile_digest=?5)";
+pub(crate) const READY_MEMBERS_SQL: &str = "SELECT rel_path,source_role FROM resolution_unit_summary_members WHERE summary_id=?1 ORDER BY rel_path,source_role";
+pub(crate) const READY_READS_SQL: &str = "SELECT kind,key_digest,digest FROM resolution_unit_summary_reads WHERE summary_id=?1 ORDER BY read_ordinal";
+pub(crate) const READY_EXTENSIONS_SQL: &str = "SELECT extension.directory FROM python_package_path_extensions extension JOIN surface_sets sets ON sets.blob_id=extension.blob_id JOIN surface_ids ids ON ids.set_id=sets.set_id AND ids.id_space=5 AND ids.dense_id=extension.ordinal WHERE extension.blob_id=?1 AND sets.list_digest=?2 ORDER BY ids.surface_ordinal";
 pub(crate) const SNAPSHOT_INPUTS_SQL: &str =
     "SELECT v.rel_path,v.input_kind,v.blob_oid,retained.source_bytes
 FROM workspace_file_versions AS v
@@ -383,14 +380,388 @@ impl AnalyzerStore {
             staging: None,
         };
         let conn = self.read_conn()?;
-        let epoch: String = conn
+        let epoch: Option<String> = conn
             .prepare_cached(
                 "SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='python'",
             )?
-            .query_row([], |row| row.get(0))?;
+            .query_row([], |row| row.get(0))
+            .optional()?;
+        let Some(epoch) = epoch else {
+            return Ok(None);
+        };
         Ok(language
             .live_summary(&conn, snapshot, &epoch, &unit_key())?
             .map(|(id, _)| id))
+    }
+
+    /// Verify the selected Python environment using only read-only snapshot inputs.
+    pub fn python_environment_ready<F>(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        profile: &PythonSummaryProfile,
+        producer_epoch: &str,
+        workspace_root: F,
+        cancellation: &CancellationToken,
+    ) -> Result<bool>
+    where
+        F: Fn(&Path, &PythonEnvironmentSnapshotInputs) -> Result<PythonWorkspaceRoot>,
+    {
+        Ok(self
+            .python_environment_ready_witness(
+                snapshot,
+                profile,
+                producer_epoch,
+                workspace_root,
+                cancellation,
+            )?
+            .is_some())
+    }
+    pub fn python_environment_witness_current(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        profile: &PythonSummaryProfile,
+        producer_epoch: &str,
+        witness: PythonEnvironmentReadyWitness,
+        cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        if cancellation.is_cancelled() {
+            return Ok(false);
+        }
+        let snapshots =
+            super::WorkspaceSnapshots::from_iter([(snapshot.lang.clone(), snapshot.clone())]);
+        let mut conn = self.revision_read(&snapshots)?;
+        conn.with_read_transaction(|tx| {
+            if cancellation.is_cancelled()
+                || super::workspace_inputs::workspace_projection_incarnation_on(tx, snapshot)?
+                    != Some(witness.incarnation)
+            {
+                return Ok(false);
+            }
+            if let Some(expected) = witness.summary_id {
+                let active: Option<String> = tx
+                    .prepare_cached(
+                        "SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='python'",
+                    )?
+                    .query_row([], |row| row.get(0))
+                    .optional()?;
+                if active.as_deref() != Some(producer_epoch) {
+                    return Ok(false);
+                }
+                let language = PythonUnitSummaries {
+                    profile: profile.clone(),
+                    staging: None,
+                };
+                // `live_summary` enforces `surface_relations::members_current_sql`,
+                // rejecting deleted or fingerprint-changed member `surface_sets` rows.
+                Ok(language
+                    .live_summary(tx, snapshot, producer_epoch, &unit_key())?
+                    .map(|(id, _)| id)
+                    == Some(expected))
+            } else {
+                let has_files: bool = tx.prepare_cached(READY_HAS_FILES_SQL)?.query_row(
+                    params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.get(),
+                        snapshot.revision
+                    ],
+                    |row| row.get(0),
+                )?;
+                let has_summary: bool = tx.prepare_cached(READY_HAS_LIVE_SUMMARY_SQL)?.query_row(
+                    params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.get(),
+                        unit_key().as_slice(),
+                        snapshot.revision,
+                        profile.digest().as_slice()
+                    ],
+                    |row| row.get(0),
+                )?;
+                Ok(!has_files && !has_summary)
+            }
+        })
+    }
+    pub fn python_environment_ready_witness<F>(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        profile: &PythonSummaryProfile,
+        producer_epoch: &str,
+        workspace_root: F,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<PythonEnvironmentReadyWitness>>
+    where
+        F: Fn(&Path, &PythonEnvironmentSnapshotInputs) -> Result<PythonWorkspaceRoot>,
+    {
+        use std::collections::{BTreeMap, BTreeSet};
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let snapshots =
+            super::WorkspaceSnapshots::from_iter([(snapshot.lang.clone(), snapshot.clone())]);
+        let mut conn = self.revision_read(&snapshots)?;
+        conn.with_read_transaction(|tx| {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let Some(incarnation) =
+                super::workspace_inputs::workspace_projection_incarnation_on(tx, snapshot)?
+            else {
+                return Ok(None);
+            };
+            let has_files: bool = tx.prepare_cached(READY_HAS_FILES_SQL)?.query_row(
+                params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.generation.get(),
+                    snapshot.revision
+                ],
+                |row| row.get(0),
+            )?;
+            if !has_files {
+                let has_live_summary: bool =
+                    tx.prepare_cached(READY_HAS_LIVE_SUMMARY_SQL)?.query_row(
+                        params![
+                            snapshot.workspace_id.as_str(),
+                            snapshot.generation.get(),
+                            unit_key().as_slice(),
+                            snapshot.revision,
+                            profile.digest().as_slice()
+                        ],
+                        |row| row.get(0),
+                    )?;
+                return Ok(
+                    (!has_live_summary).then_some(PythonEnvironmentReadyWitness {
+                        incarnation,
+                        summary_id: None,
+                    }),
+                );
+            }
+            let active: Option<String> = tx
+                .prepare_cached(
+                    "SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='python'",
+                )?
+                .query_row([], |row| row.get(0))
+                .optional()?;
+            if active.as_deref() != Some(producer_epoch) {
+                return Ok(None);
+            }
+            let language = PythonUnitSummaries {
+                profile: profile.clone(),
+                staging: None,
+            };
+            let Some((summary, _)) =
+                language.live_summary(tx, snapshot, producer_epoch, &unit_key())?
+            else {
+                return Ok(None);
+            };
+            let inputs = if matches!(profile.authority, PythonSummaryAuthority::Workspace) {
+                match PythonEnvironmentSnapshotInputs::read(tx, snapshot, cancellation) {
+                    Err(error) if error.is_cancelled() && cancellation.is_cancelled() => {
+                        return Ok(None);
+                    }
+                    result => result?,
+                }
+            } else {
+                PythonEnvironmentSnapshotInputs::default()
+            };
+            let list_digest =
+                super::surface_relations::list_digest(super::surface_relations::PYTHON_RELATIONS);
+            let mut files = BTreeMap::new();
+            let mut statement = tx.prepare_cached(SELECT_FILES)?;
+            let mut rows = statement.query(params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.get(),
+                snapshot.revision
+            ])?;
+            loop {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let mut batch = Vec::with_capacity(STAGE_BATCH_SIZE);
+                while batch.len() < STAGE_BATCH_SIZE {
+                    let Some(row) = rows.next()? else { break };
+                    if cancellation.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let path: String = row.get(0)?;
+                    let blob: Option<i64> = row.get(2)?;
+                    let format: Option<i64> = row.get(3)?;
+                    let Some(blob) =
+                        blob.filter(|_| format == Some(python_binding_rows::NATIVE_SOURCE_FORMAT))
+                    else {
+                        return Ok(None);
+                    };
+                    batch.push((path, blob));
+                }
+                if batch.is_empty() {
+                    break;
+                }
+                let ids: Vec<i64> = batch.iter().map(|(_, blob)| *blob).collect();
+                let fingerprints = super::surface_relations::admitted_surface_fingerprints(
+                    tx,
+                    &ids,
+                    &list_digest,
+                )?;
+                for (path, blob) in batch {
+                    let Some(fingerprint) = fingerprints.get(&blob).cloned() else {
+                        return Ok(None);
+                    };
+                    files.insert(path, (blob, fingerprint));
+                }
+            }
+            let members = tx
+                .prepare_cached(READY_MEMBERS_SQL)?
+                .query_map([summary], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if members.len() != files.len()
+                || members
+                    .iter()
+                    .any(|(path, role)| role != "python" || !files.contains_key(path))
+            {
+                return Ok(None);
+            }
+            let mut roots = BTreeSet::new();
+            let mut candidates = BTreeMap::new();
+            for path in files.keys() {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let selection = if matches!(profile.authority, PythonSummaryAuthority::Workspace) {
+                    let root = workspace_root(Path::new(path), &inputs)?;
+                    if cancellation.is_cancelled() {
+                        return Ok(None);
+                    }
+                    Some(root)
+                } else {
+                    None
+                };
+                let selected_roots = selection
+                    .as_ref()
+                    .map(|v| vec![v.canonical.clone()])
+                    .unwrap_or_else(|| profile.roots.clone());
+                for (ordinal, root) in selected_roots.iter().enumerate() {
+                    let (root, root_path, slot) =
+                        root_identity(root, ordinal, selected_roots.len());
+                    roots.insert(root_path);
+                    let file = Path::new(path);
+                    let Some((_, _, is_init)) = relative_source(file, &root) else {
+                        continue;
+                    };
+                    let kind = if is_init { "package" } else { "module" };
+                    candidates.entry(container(slot, file, kind)).or_insert((
+                        path.clone(),
+                        selection.as_ref().and_then(|s| s.declared.clone()),
+                    ));
+                }
+            }
+            let mut spellings = BTreeMap::new();
+            if matches!(profile.authority, PythonSummaryAuthority::Workspace) {
+                for (target, (path, declared)) in candidates {
+                    if cancellation.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let rows = spelling_rows(
+                        &path,
+                        &target,
+                        declared.as_deref(),
+                        &inputs,
+                        |root, expected| {
+                            let marker = portable(&root.join("__init__.py"));
+                            let Some((blob, _)) = files.get(&marker) else {
+                                return Ok(false);
+                            };
+                            let mut statement = tx.prepare_cached(READY_EXTENSIONS_SQL)?;
+                            let mut rows = statement.query(params![
+                                blob,
+                                super::surface_relations::list_digest(
+                                    super::surface_relations::PYTHON_RELATIONS
+                                )
+                            ])?;
+                            while let Some(row) = rows.next()? {
+                                if cancellation.is_cancelled() {
+                                    return Err(StoreError::cancelled(
+                                        "Python readiness cancelled",
+                                    ));
+                                }
+                                let relative: String = row.get(0)?;
+                                if brokk_bifrost_core::path_utils::normalize_relative_path_from(
+                                    root,
+                                    Path::new(&relative),
+                                )
+                                .as_deref()
+                                    == Some(expected)
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                            Ok(false)
+                        },
+                    );
+                    let rows = match rows {
+                        Err(error) if error.is_cancelled() && cancellation.is_cancelled() => {
+                            return Ok(None);
+                        }
+                        result => result?,
+                    };
+                    for (module, root, target, admitted) in rows {
+                        spellings.entry((module, root, target)).or_insert(admitted);
+                    }
+                }
+            }
+            let mut hash = CanonicalHasher::new(b"python-summary-relations:v1");
+            hash.field("relation", &0u64.to_be_bytes());
+            for root in roots {
+                hash.field("row", b"");
+                hash.field("text", root.as_bytes());
+            }
+            hash.field("relation", &1u64.to_be_bytes());
+            for ((module, root, target), admitted) in spellings {
+                hash.field("row", b"");
+                for value in [module, root, target] {
+                    hash.field("text", value.as_bytes());
+                }
+                hash.field("integer", &i64::from(admitted).to_be_bytes());
+            }
+            hash.field("relation", &2u64.to_be_bytes());
+            for (path, (_, fingerprint)) in files {
+                hash.field("row", b"");
+                hash.field("text", path.as_bytes());
+                hash.field("digest", &fingerprint);
+            }
+            let mut expected = [
+                (
+                    "configuration",
+                    key(b"python-summary-read:v1", &["profile"]),
+                    profile.digest(),
+                ),
+                (
+                    "context_publication",
+                    key(b"python-summary-read:v1", &["inventory"]),
+                    hash.finish(),
+                ),
+            ];
+            expected.sort_by_key(|read| read.1);
+            let actual = tx
+                .prepare_cached(READY_READS_SQL)?
+                .query_map([summary], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, [u8; 32]>(1)?,
+                        row.get::<_, [u8; 32]>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let ready = actual.len() == expected.len()
+                && actual.iter().zip(expected).all(
+                    |((kind, key, digest), (ekind, ekey, edigest))| {
+                        kind == ekind && *key == ekey && *digest == edigest
+                    },
+                );
+            Ok(ready.then_some(PythonEnvironmentReadyWitness {
+                incarnation,
+                summary_id: Some(summary),
+            }))
+        })
     }
 
     /// Reconcile one selected environment from retained inputs on one writer job.
@@ -416,6 +787,8 @@ impl AnalyzerStore {
                 staging: Some(PythonEnvironmentStaging {
                     workspace_root: Box::new(workspace_root),
                     cancellation: cancellation.clone(),
+                    #[cfg(test)]
+                    batch_size: STAGE_BATCH_SIZE,
                 }),
             },
             cancellation,
@@ -431,6 +804,11 @@ impl AnalyzerStore {
             }
             other => other?,
         };
+        if report.derived > 0 || report.rows_written > 0 {
+            brokk_bifrost_store_api::traits::StoreLifecycleApi::mark_pending_resolution_statistics(
+                self,
+            );
+        }
         Ok(PythonSummaryReceipt {
             elapsed_micros: started.elapsed().as_micros(),
             statements: report.statements,
@@ -509,22 +887,29 @@ struct StagingRows<R> {
     insert_prefix: &'static str,
     row_sql: &'static str,
     rows: Vec<R>,
+    capacity: usize,
 }
 impl<R: super::row_batch::RowBindings> StagingRows<R> {
     const CAPACITY: usize = 64;
 
     fn new(insert_prefix: &'static str, row_sql: &'static str) -> Self {
+        Self::with_capacity(insert_prefix, row_sql, Self::CAPACITY)
+    }
+
+    fn with_capacity(insert_prefix: &'static str, row_sql: &'static str, capacity: usize) -> Self {
+        assert!(capacity > 0);
         Self {
             insert_prefix,
             row_sql,
-            rows: Vec::with_capacity(Self::CAPACITY),
+            rows: Vec::with_capacity(capacity),
+            capacity,
         }
     }
 
     fn push(&mut self, conn: &Connection, row: R, cancellation: &CancellationToken) -> Result<()> {
-        debug_assert!(self.rows.len() < Self::CAPACITY);
+        debug_assert!(self.rows.len() < self.capacity);
         self.rows.push(row);
-        if self.rows.len() == Self::CAPACITY {
+        if self.rows.len() == self.capacity {
             self.flush(conn, cancellation)?;
         }
         Ok(())
@@ -560,6 +945,43 @@ type CandidateRow = (
     [u8; 32],
 );
 
+fn root_identity(root: &Path, ordinal: usize, root_count: usize) -> (PathBuf, String, i64) {
+    let root = root
+        .components()
+        .filter(|part| !matches!(part, std::path::Component::CurDir))
+        .collect::<PathBuf>();
+    let path = portable(&root);
+    let digest = key(b"python-root-slot:v1", &[&path]);
+    let slot = if root_count == 1 {
+        i64::from_be_bytes(digest[..8].try_into().expect("eight bytes")) & i64::MAX
+    } else {
+        ordinal as i64
+    };
+    (root, path, slot)
+}
+
+fn relative_source<'a>(file: &'a Path, root: &Path) -> Option<(&'a Path, &'a Path, bool)> {
+    let relative = file.strip_prefix(root).ok()?;
+    let parent = relative.parent().expect("relative source parent");
+    if relative
+        .file_stem()
+        .and_then(|part| part.to_str())
+        .is_none_or(|part| part.contains('.'))
+        || parent.components().any(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_none_or(|part| part.contains('.'))
+        })
+    {
+        return None;
+    }
+    let is_init = relative.file_stem().is_some_and(|name| name == "__init__");
+    if is_init && parent.components().next().is_none() {
+        return None;
+    }
+    Some((relative, parent, is_init))
+}
+
 // Path placement uses the platform's Path semantics, including CurDir normalization.
 // Each relation buffers at most one chunk during the selected-file query.
 fn place_file(
@@ -573,41 +995,11 @@ fn place_file(
 ) -> Result<()> {
     let file_path = Path::new(path);
     for (ordinal, root) in roots.iter().enumerate() {
-        let root = root
-            .components()
-            .filter(|part| !matches!(part, std::path::Component::CurDir))
-            .collect::<PathBuf>();
-        let root_path = portable(&root);
-        // Workspace roots are discovered file by file. Slot identity cannot
-        // depend on enumeration order or a SQLite row allocation.
-        let digest = key(b"python-root-slot:v1", &[&root_path]);
-        let unordered_slot =
-            i64::from_be_bytes(digest[..8].try_into().expect("eight bytes")) & i64::MAX;
-        let slot = if roots.len() == 1 {
-            unordered_slot
-        } else {
-            ordinal as i64
-        };
+        let (root, root_path, slot) = root_identity(root, ordinal, roots.len());
         root_rows.push(conn, (slot, root_path.clone()), cancellation)?;
-        let Ok(relative) = file_path.strip_prefix(&root) else {
+        let Some((relative, parent, is_init)) = relative_source(file_path, &root) else {
             continue;
         };
-        let is_init = relative.file_stem().is_some_and(|name| name == "__init__");
-        let parent = relative.parent().expect("relative source parent");
-        // A literal dot in a path component is not a dotted-name separator.
-        // Such files stay unplaced rather than aliasing e.g. a/b.py to a.b.py.
-        if relative
-            .file_stem()
-            .and_then(|part| part.to_str())
-            .is_none_or(|part| part.contains('.'))
-            || parent.components().any(|part| {
-                part.as_os_str()
-                    .to_str()
-                    .is_none_or(|part| part.contains('.'))
-            })
-        {
-            continue;
-        }
         let mut components = Vec::new();
         for part in parent.components() {
             components.push(part.as_os_str().to_string_lossy().into_owned());
@@ -676,19 +1068,14 @@ fn place_file(
     Ok(())
 }
 
-/// One file's canonical placement and the manifest authority that selected it.
-#[derive(Debug)]
-pub struct PythonWorkspaceRoot {
-    pub canonical: PathBuf,
-    pub declared: Option<PathBuf>,
-}
-
 type WorkspaceRoot =
     dyn Fn(&Path, &PythonEnvironmentSnapshotInputs) -> Result<PythonWorkspaceRoot> + Send;
 
 struct PythonEnvironmentStaging {
     workspace_root: Box<WorkspaceRoot>,
     cancellation: CancellationToken,
+    #[cfg(test)]
+    batch_size: usize,
 }
 
 struct PythonUnitSummaries {
@@ -696,7 +1083,7 @@ struct PythonUnitSummaries {
     staging: Option<PythonEnvironmentStaging>,
 }
 /// The shared validity predicate plus the recorded member inputs.
-pub(super) static LIVE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+pub(super) fn live_summary_sql() -> String {
     format!(
         "{} AND {}",
         unit_summaries::live_summary_select!("?8"),
@@ -708,7 +1095,7 @@ pub(super) static LIVE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|
             "?5"
         )
     )
-});
+}
 impl UnitSummaryLanguage for PythonUnitSummaries {
     fn lang(&self) -> &'static str {
         "python"
@@ -730,7 +1117,7 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
         unit: &[u8; 32],
     ) -> Result<Option<(i64, Vec<u8>)>> {
         Ok(conn
-            .prepare_cached(&LIVE)?
+            .prepare_cached(&live_summary_sql())?
             .query_row(
                 params![
                     snapshot.workspace_id.as_str(),
@@ -768,50 +1155,88 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
         let mut candidates = StagingRows::new(stage_candidates_prefix(), STAGE_CANDIDATE_ROW);
         let mut declared_roots =
             StagingRows::new("INSERT INTO temp.py_env_declared_roots VALUES", "(?,?)");
-        while let Some(row) = rows.next()? {
+        #[cfg(test)]
+        let batch_size = staging.batch_size;
+        #[cfg(not(test))]
+        let batch_size = STAGE_BATCH_SIZE;
+        loop {
             check_cancelled(&staging.cancellation)?;
-            let path: String = row.get(0)?;
-            let oid: String = row.get(1)?;
-            let blob: Option<i64> = row.get(2)?;
-            let format: Option<i64> = row.get(3)?;
-            let Some(blob_id) =
-                blob.filter(|_| format == Some(python_binding_rows::NATIVE_SOURCE_FORMAT))
-            else {
-                return Err(StoreError::missing_required_source_facts(format!(
-                    "python_retained_input_unavailable: path={path:?} oid={oid:?} blob={blob:?} format={format:?}"
-                )));
-            };
-            // The native binding header above claims facts for this selected source.
-            // Missing publication here is corruption/unavailability, unlike an
-            // unclaimed no-facts member's legitimate tagged-OID key contribution.
-            if super::unit_summaries::member_surface_fingerprint(conn, "python", blob_id)?.is_none()
-            {
-                return Err(StoreError::missing_required_source_facts(format!(
-                    "python_retained_surface_unavailable: path={path:?} oid={oid:?} blob={blob_id}"
-                )));
+            let mut selected_files = Vec::with_capacity(batch_size);
+            while selected_files.len() < batch_size {
+                let Some(row) = rows.next()? else { break };
+                check_cancelled(&staging.cancellation)?;
+                selected_files.push((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ));
             }
-            let roots = if matches!(self.profile.authority, PythonSummaryAuthority::Workspace) {
-                let selection = (staging.workspace_root)(Path::new(&path), &inputs)?;
-                if let Some(root) = selection.declared {
-                    declared_roots.push(
-                        conn,
-                        (path.clone(), portable(&root)),
-                        &staging.cancellation,
-                    )?;
-                }
-                vec![selection.canonical]
-            } else {
-                self.profile.roots.clone()
-            };
-            place_file(
-                &path,
-                blob_id,
-                &roots,
-                &mut roots_batch,
-                &mut candidates,
+            if selected_files.is_empty() {
+                break;
+            }
+            let ids: Vec<_> = selected_files
+                .iter()
+                .filter_map(|(_, _, blob, format)| {
+                    blob.filter(|_| *format == Some(python_binding_rows::NATIVE_SOURCE_FORMAT))
+                })
+                .collect();
+            let fingerprints = super::surface_relations::admitted_surface_fingerprints(
                 conn,
-                &staging.cancellation,
+                &ids,
+                &super::surface_relations::list_digest(super::surface_relations::PYTHON_RELATIONS),
             )?;
+            for (path, oid, blob, format) in selected_files {
+                check_cancelled(&staging.cancellation)?;
+                let Some(blob_id) =
+                    blob.filter(|_| format == Some(python_binding_rows::NATIVE_SOURCE_FORMAT))
+                else {
+                    return Err(StoreError::missing_required_source_facts(format!(
+                        "python_retained_input_unavailable: path={path:?} oid={oid:?} blob={blob:?} format={format:?}"
+                    )));
+                };
+                // The native binding header above claims facts for this selected source.
+                // Missing publication here is corruption/unavailability, unlike an
+                // unclaimed no-facts member's legitimate tagged-OID key contribution.
+                if let Some(fingerprint) = fingerprints.get(&blob_id) {
+                    if fingerprint.len() != 32 {
+                        return Err(StoreError::corrupt(format!(
+                            "digest is {} bytes",
+                            fingerprint.len()
+                        )));
+                    }
+                } else if super::unit_summaries::member_surface_fingerprint(
+                    conn, "python", blob_id,
+                )?
+                .is_none()
+                {
+                    return Err(StoreError::missing_required_source_facts(format!(
+                        "python_retained_surface_unavailable: path={path:?} oid={oid:?} blob={blob_id}"
+                    )));
+                }
+                let roots = if matches!(self.profile.authority, PythonSummaryAuthority::Workspace) {
+                    let selection = (staging.workspace_root)(Path::new(&path), &inputs)?;
+                    if let Some(root) = selection.declared {
+                        declared_roots.push(
+                            conn,
+                            (path.clone(), portable(&root)),
+                            &staging.cancellation,
+                        )?;
+                    }
+                    vec![selection.canonical]
+                } else {
+                    self.profile.roots.clone()
+                };
+                place_file(
+                    &path,
+                    blob_id,
+                    &roots,
+                    &mut roots_batch,
+                    &mut candidates,
+                    conn,
+                    &staging.cancellation,
+                )?;
+            }
         }
         check_cancelled(&staging.cancellation)?;
         conn.prepare_cached(STAGE_FILES)?.execute(params![
@@ -996,6 +1421,7 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
             });
         }
         Ok(UnitOutputs {
+            rust_attestation: None,
             exports: Vec::new(),
             imports: Vec::new(),
             complete: false,
@@ -1006,6 +1432,7 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
                 hash.field("relations", &public_surface_digest(conn)?);
                 hash.finish()
             }),
+            derived_rows: None,
         })
     }
     fn write_language_rows(
@@ -1015,6 +1442,7 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
         _unit: &UnitInputs,
         _dependencies: &[ConsumedDependency],
         summary: i64,
+        _outputs: &UnitOutputs,
         _reader: &mut ForeignReader<'_>,
     ) -> Result<usize> {
         let before = conn.total_changes();
@@ -1057,89 +1485,107 @@ fn stage_spellings(
         check_cancelled(cancellation)?;
         let target: String = row.get(0)?;
         let path: String = row.get(1)?;
-        let path = Path::new(&path);
-        let parent = path.parent().expect("source parent");
-        let mut components = parent
-            .components()
-            .map(|part| part.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        if path.file_stem().is_none_or(|stem| stem != "__init__") {
-            components.push(
-                path.file_stem()
-                    .expect("Python stem")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
         let declared = row.get::<_, Option<String>>(2)?.map(PathBuf::from);
-        for dropped in 1..components.len() {
-            let root = path.components().take(dropped).collect::<PathBuf>();
-            let module = components[dropped..].join(".");
-            let mut chain = true;
-            let mut directory = Some(parent);
-            while let Some(current) = directory {
-                if !inputs.contains(&current.join("__init__.py")) {
-                    chain = false;
-                    break;
-                }
-                if current == root {
-                    break;
-                }
-                directory = current.parent();
-            }
-            let admitted = if let Some(declared) = &declared {
-                if declared == &root {
-                    true
-                } else if let Ok(implied) = root.strip_prefix(declared) {
-                    let repeated = implied
-                        .components()
-                        .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>();
-                    let repeated_shape =
-                        !repeated.is_empty() && components[dropped..].starts_with(&repeated);
-                    if chain
-                        && repeated_shape
-                        && root.file_name().is_some_and(|name| {
-                            inputs.contains(&root.join(name).join("__init__.py"))
-                        })
+        let rows = spelling_rows(
+            &path,
+            &target,
+            declared.as_deref(),
+            inputs,
+            |root, expected| {
+                let mut statement = conn.prepare_cached("SELECT extension.directory FROM temp.py_env_files marker JOIN temp.surface_python_path_extensions extension ON extension.blob_id=marker.blob_id WHERE marker.rel_path=?1 ORDER BY extension.surface_ordinal")?;
+                let mut extensions = statement.query([portable(&root.join("__init__.py"))])?;
+                while let Some(extension) = extensions.next()? {
+                    check_cancelled(cancellation)?;
+                    let relative: String = extension.get(0)?;
+                    if brokk_bifrost_core::path_utils::normalize_relative_path_from(
+                        root,
+                        Path::new(&relative),
+                    )
+                    .as_deref()
+                        == Some(expected)
                     {
-                        let expected = root.join(implied);
-                        let mut statement = conn.prepare_cached("SELECT extension.directory FROM temp.py_env_files marker JOIN temp.surface_python_path_extensions extension ON extension.blob_id=marker.blob_id WHERE marker.rel_path=?1 ORDER BY extension.surface_ordinal")?;
-                        let mut extensions =
-                            statement.query([portable(&root.join("__init__.py"))])?;
-                        let mut retained = false;
-                        while let Some(extension) = extensions.next()? {
-                            check_cancelled(cancellation)?;
-                            let relative: String = extension.get(0)?;
-                            if brokk_bifrost_core::path_utils::normalize_relative_path_from(
-                                &root,
-                                Path::new(&relative),
-                            )
-                            .as_ref()
-                                == Some(&expected)
-                            {
-                                retained = true;
-                                break;
-                            }
-                        }
-                        retained && inputs.contains(&expected.join("__init__.py"))
-                    } else {
-                        false
+                        return Ok(true);
                     }
+                }
+                Ok(false)
+            },
+        )?;
+        for row in rows {
+            spellings.push(conn, row, cancellation)?;
+        }
+    }
+    spellings.flush(conn, cancellation)
+}
+
+// Shared placement rule for staged summaries and read-only certificate checks.
+fn spelling_rows(
+    path: &str,
+    target: &str,
+    declared: Option<&Path>,
+    inputs: &PythonEnvironmentSnapshotInputs,
+    mut has_extension: impl FnMut(&Path, &Path) -> Result<bool>,
+) -> Result<Vec<(String, String, String, bool)>> {
+    let path = Path::new(path);
+    let parent = path.parent().expect("source parent");
+    let mut components = parent
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if path.file_stem().is_none_or(|stem| stem != "__init__") {
+        components.push(
+            path.file_stem()
+                .expect("Python stem")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    let mut rows = Vec::new();
+    for dropped in 1..components.len() {
+        let root = path.components().take(dropped).collect::<PathBuf>();
+        let module = components[dropped..].join(".");
+        let mut chain = true;
+        let mut directory = Some(parent);
+        while let Some(current) = directory {
+            if !inputs.contains(&current.join("__init__.py")) {
+                chain = false;
+                break;
+            }
+            if current == root {
+                break;
+            }
+            directory = current.parent();
+        }
+        let admitted = if let Some(declared) = declared {
+            if declared == root {
+                true
+            } else if let Ok(implied) = root.strip_prefix(declared) {
+                let repeated = implied
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                let repeated_shape =
+                    !repeated.is_empty() && components[dropped..].starts_with(&repeated);
+                if chain
+                    && repeated_shape
+                    && root
+                        .file_name()
+                        .is_some_and(|name| inputs.contains(&root.join(name).join("__init__.py")))
+                {
+                    let expected = root.join(implied);
+                    has_extension(&root, &expected)?
+                        && inputs.contains(&expected.join("__init__.py"))
                 } else {
                     false
                 }
             } else {
-                chain
-            };
-            spellings.push(
-                conn,
-                (module, portable(&root), target.clone(), admitted),
-                cancellation,
-            )?;
-        }
+                false
+            }
+        } else {
+            chain
+        };
+        rows.push((module, portable(&root), target.to_owned(), admitted));
     }
-    spellings.flush(conn, cancellation)
+    Ok(rows)
 }
 
 // Exact routes have already been narrowed by canonical root. Only an exact
@@ -1234,63 +1680,111 @@ fn build_routes(conn: &Connection, cancellation: &CancellationToken) -> Result<(
 // Global providers stay plural. Each import selects its owning source root,
 // leaving genuine cross-root imports ambiguous when no candidate root owns it.
 fn narrow_workspace_routes(conn: &Connection, cancellation: &CancellationToken) -> Result<()> {
-    let mut contexts = conn.prepare_cached(
-        "SELECT rel_path,site,importer FROM temp.py_env_route_inputs WHERE valid",
+    // This cursor reads only inputs, routes, candidates and roots; flushes write
+    // only the distinct delete staging table until the cursor is dropped.
+    let mut statement = conn.prepare_cached(
+        "SELECT route.rel_path,route.site,route.importer,route.target,roots.path
+         FROM temp.py_env_route_inputs context
+         JOIN temp.py_env_routes route ON route.rel_path=context.rel_path
+          AND route.site=context.site AND route.importer=context.importer
+         LEFT JOIN temp.py_env_candidates provider ON provider.container=route.target
+         LEFT JOIN temp.py_env_roots roots ON roots.slot=provider.root
+         WHERE context.valid
+         ORDER BY route.rel_path,route.site,route.importer,route.target,roots.path",
     )?;
-    let mut rows = contexts.query([])?;
-    while let Some(row) = rows.next()? {
+    let mut rows = statement.query([])?;
+    let mut group: Option<(String, i64, String)> = None;
+    let mut candidates = Vec::<(String, PathBuf)>::new();
+    let mut unmatched = Vec::<String>::new();
+    #[cfg(any(test, feature = "test-support"))]
+    const DELETE_BATCH_SIZE: usize = 8;
+    #[cfg(not(any(test, feature = "test-support")))]
+    const DELETE_BATCH_SIZE: usize = 64;
+    let mut deletes = StagingRows::with_capacity(
+        "INSERT INTO temp.py_env_route_deletes VALUES",
+        "(?,?,?,?)",
+        DELETE_BATCH_SIZE,
+    );
+    let finish = |key: &(String, i64, String),
+                  candidates: &mut Vec<(String, PathBuf)>,
+                  unmatched: &mut Vec<String>,
+                  deletes: &mut StagingRows<(String, i64, String, String)>|
+     -> Result<()> {
         check_cancelled(cancellation)?;
-        let path: String = row.get(0)?;
-        let site: i64 = row.get(1)?;
-        let importer: String = row.get(2)?;
-        let mut candidates = conn
-            .prepare_cached(
-                "SELECT route.target,roots.path FROM temp.py_env_routes route
-             JOIN temp.py_env_candidates provider ON provider.container=route.target
-             JOIN temp.py_env_roots roots ON roots.slot=provider.root
-             WHERE route.rel_path=?1 AND route.site=?2 AND route.importer=?3",
-            )?
-            .query_map(params![path, site, importer], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    PathBuf::from(row.get::<_, String>(1)?),
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let original_len = candidates.len();
+        let original = candidates.clone();
         brokk_bifrost_python::graph_support::retain_nearest_owning_root(
-            Path::new(&path),
-            &mut candidates,
+            Path::new(&key.0),
+            candidates,
             |candidate| candidate.1.clone(),
         );
-        if candidates.len() != original_len {
-            let retained = candidates
-                .iter()
-                .map(|candidate| &candidate.0)
-                .collect::<Vec<_>>();
-            conn.prepare_cached(
-                "DELETE FROM temp.py_env_routes WHERE rel_path=?1 AND site=?2 AND importer=?3
-                 AND target NOT IN (SELECT value FROM json_each(?4))",
-            )?
-            .execute(params![
-                path,
-                site,
-                importer,
-                serde_json::to_string(&retained).expect("container names are JSON strings")
-            ])?;
+        if candidates.len() != original.len() {
+            let retained: std::collections::HashSet<_> =
+                candidates.iter().map(|c| c.0.as_str()).collect();
+            for target in original.into_iter().map(|c| c.0).chain(unmatched.drain(..)) {
+                if !retained.contains(target.as_str()) {
+                    deletes.push(
+                        conn,
+                        (key.0.clone(), key.1, key.2.clone(), target),
+                        cancellation,
+                    )?;
+                }
+            }
+        }
+        candidates.clear();
+        unmatched.clear();
+        Ok(())
+    };
+    while let Some(row) = rows.next()? {
+        let key = (
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+        );
+        if group.as_ref().is_some_and(|previous| *previous != key) {
+            finish(
+                group.as_ref().expect("previous group"),
+                &mut candidates,
+                &mut unmatched,
+                &mut deletes,
+            )?;
+        }
+        group = Some(key);
+        let target = row.get(3)?;
+        if let Some(root) = row.get::<_, Option<String>>(4)? {
+            candidates.push((target, PathBuf::from(root)));
+        } else {
+            unmatched.push(target);
         }
     }
+    if let Some(key) = group.as_ref() {
+        finish(key, &mut candidates, &mut unmatched, &mut deletes)?;
+    }
+    drop(rows);
+    drop(statement);
+    deletes.flush(conn, cancellation)?;
+    conn.prepare_cached("DELETE FROM temp.py_env_routes WHERE (rel_path,site,importer,target) IN (SELECT rel_path,site,importer,target FROM temp.py_env_route_deletes)")?.execute([])?;
+    conn.prepare_cached("DELETE FROM temp.py_env_route_deletes")?
+        .execute([])?;
     Ok(())
 }
 
 fn staging_input_digest(conn: &Connection) -> Result<[u8; 32]> {
+    let current = super::surface_relations::current_surface_sql("sets", "blob");
+    let surfaces = format!(
+        "SELECT files.rel_path,sets.fingerprint FROM temp.py_env_files files
+        LEFT JOIN main.blobs blob ON blob.id=files.blob_id
+        LEFT JOIN main.surface_sets sets ON sets.blob_id=blob.id
+          AND sets.list_digest=(SELECT list_digest FROM temp.py_env_current_list) AND {current}
+        ORDER BY files.rel_path"
+    );
     hash_queries(
         conn,
         &[
             "SELECT path FROM temp.py_env_roots ORDER BY path",
             "SELECT module,source_root,target,admitted FROM temp.py_env_spellings ORDER BY module,source_root,target",
-            "SELECT files.rel_path,sets.fingerprint FROM temp.py_env_files files JOIN surface_sets sets ON sets.blob_id=files.blob_id WHERE sets.list_digest=(SELECT list_digest FROM temp.py_env_current_list) ORDER BY files.rel_path",
+            &surfaces,
         ],
+        true,
     )
 }
 fn public_surface_digest(conn: &Connection) -> Result<[u8; 32]> {
@@ -1304,9 +1798,14 @@ fn public_surface_digest(conn: &Connection) -> Result<[u8; 32]> {
             "SELECT rel_path,surface,name FROM temp.py_env_names AS names WHERE EXISTS(SELECT 1 FROM temp.py_env_candidates AS provider WHERE provider.blob_id IS NOT NULL AND provider.rel_path=names.rel_path) ORDER BY rel_path,surface,name",
             "SELECT DISTINCT rel_path,importer,target,module,level,requested,bound,form,state FROM temp.py_env_routes ORDER BY rel_path,importer,target,module,level,requested,bound,form,state",
         ],
+        false,
     )
 }
-fn hash_queries(conn: &Connection, queries: &[&str]) -> Result<[u8; 32]> {
+fn hash_queries(
+    conn: &Connection,
+    queries: &[&str],
+    require_staged_surfaces: bool,
+) -> Result<[u8; 32]> {
     let mut hash = CanonicalHasher::new(b"python-summary-relations:v1");
     for (ordinal, query) in queries.iter().enumerate() {
         // Relation positions belong to this derivation version, not SQL spelling.
@@ -1315,6 +1814,15 @@ fn hash_queries(conn: &Connection, queries: &[&str]) -> Result<[u8; 32]> {
         let columns = statement.column_count();
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
+            if require_staged_surfaces
+                && ordinal == 2
+                && matches!(row.get_ref(1)?, rusqlite::types::ValueRef::Null)
+            {
+                return Err(StoreError::missing_required_source_facts(format!(
+                    "python_retained_surface_unavailable: path={:?}",
+                    row.get::<_, String>(0)?
+                )));
+            }
             hash.field("row", b"");
             for column in 0..columns {
                 use rusqlite::types::ValueRef;
@@ -1473,6 +1981,7 @@ mod surface_admission_tests {
                     unreachable!("supplied roots do not call the hook")
                 }),
                 cancellation: CancellationToken::default(),
+                batch_size: STAGE_BATCH_SIZE,
             }),
         }
     }
@@ -1512,7 +2021,12 @@ mod surface_admission_tests {
                     containers: vec![],
                     placements: vec![],
                 };
-                let inputs = unit_summaries::member_inputs(conn, &language(), &unit)?;
+                let inputs = unit_summaries::member_inputs(
+                    conn,
+                    &language(),
+                    &unit,
+                    &CancellationToken::default(),
+                )?;
                 let before = unit_summaries::lookup_digest(
                     &language(),
                     &snapshot(),
@@ -1523,7 +2037,12 @@ mod surface_admission_tests {
                 )?;
                 conn.execute("UPDATE blobs SET blob_oid=?1 WHERE id=1", ["b".repeat(40)])?;
                 unit.members[0].blob_oid = "b".repeat(40);
-                let inputs = unit_summaries::member_inputs(conn, &language(), &unit)?;
+                let inputs = unit_summaries::member_inputs(
+                    conn,
+                    &language(),
+                    &unit,
+                    &CancellationToken::default(),
+                )?;
                 let after = unit_summaries::lookup_digest(
                     &language(),
                     &snapshot(),
@@ -1571,7 +2090,7 @@ mod surface_admission_tests {
                     containers: vec![],
                     placements: vec![],
                 };
-                let inputs = unit_summaries::member_inputs(conn, &language(), &unit)?;
+                let inputs = unit_summaries::member_inputs(conn, &language(), &unit, &CancellationToken::default())?;
                 let before = unit_summaries::lookup_digest(
                     &language(),
                     &snapshot(),
@@ -1580,10 +2099,21 @@ mod surface_admission_tests {
                     &inputs,
                     &[],
                 )?;
-                // Model the publication boundary: the same member now has a
-                // complete surface set instead of unavailable facts.
-                conn.execute("INSERT INTO surface_sets(blob_id,generation,source_facts_version,go_source_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES(1,0,1,NULL,'repair',1,?1,?2)",params![super::super::surface_relations::list_digest(super::super::surface_relations::PYTHON_RELATIONS),[7u8;32].as_slice()])?;
-                let inputs = unit_summaries::member_inputs(conn, &language(), &unit)?;
+                // Repair the same blob with a complete source publication and
+                // its surface. A bare surface row is not source authority.
+                let _fixture = super::super::sealed_families::Fixture::new(conn);
+                let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(crate::analyzer::Language::Python);
+                let epoch = super::super::resolution::resolution_bundle_epoch(crate::analyzer::Language::Python);
+                conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,source_facts_version,python_source_version) VALUES(1,'python',0,'',0,0,0,0,0,0,0,0,1,?1,1)",[identity.facts_version])?;
+                conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,structural_format_identity,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(1,?1,?2,0,0,0,0,0,0,0,1,0,'building')",params![identity.facts_version,identity.witness.as_ref().map(|w| w.as_slice())])?;
+                conn.execute("INSERT INTO source_language_manifests(blob_id,family,facts_version,logical_rows,payload_bytes) VALUES(1,6,1,1,0)",[])?;
+                conn.execute("INSERT INTO python_binding_source VALUES(1,?1,0,0)",[python_binding_rows::NATIVE_SOURCE_FORMAT])?;
+                conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=1",[])?;
+                conn.execute("INSERT INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python',?1)",[epoch])?;
+                conn.execute("INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,expected_semantic_site_count,logical_rows,payload_bytes,publication_state) VALUES(1,'python','python',?1,zeroblob(32),0,1,0,'complete')",[epoch])?;
+                conn.execute("INSERT INTO surface_sets(blob_id,generation,source_facts_version,go_source_version,producer_epoch,publication_witness,list_digest,fingerprint) SELECT 1,0,?1,NULL,?2,publication_witness,?3,?4 FROM blob_meta WHERE blob_id=1",params![identity.facts_version,epoch,super::super::surface_relations::list_digest(super::super::surface_relations::PYTHON_RELATIONS),[7u8;32].as_slice()])?;
+                let inputs = unit_summaries::member_inputs(conn, &language(), &unit, &CancellationToken::default())?;
+                assert_eq!(inputs, [unit_summaries::MemberInput::Surface([7; 32])]);
                 let after = unit_summaries::lookup_digest(
                     &language(),
                     &snapshot(),
@@ -1594,6 +2124,45 @@ mod surface_admission_tests {
                 )?;
                 assert_ne!(before, after, "same-OID repair must leave the no-facts key");
                 assert_eq!(unit.members[0].blob_oid, "a".repeat(40));
+                conn.pragma_update(None, "foreign_keys", false)?;
+                // Two roster rows use the admitted blob. The third uses a
+                // complete publication with no surface, at the batch boundary.
+                conn.execute("INSERT INTO blobs(id,blob_oid,lang) VALUES(2,?1,'python')", ["c".repeat(40)])?;
+                for table in ["blob_meta", "source_fact_manifests", "source_language_manifests", "python_binding_source", "resolution_fragment_interiors"] {
+                    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                    let names = stmt.query_map([], |row| row.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    let columns = names.iter().map(|name| if name == "blob_id" { "2".to_owned() } else if table == "source_fact_manifests" && name == "publication_state" { "'building'".to_owned() } else { format!("\"{name}\"") }).collect::<Vec<_>>().join(",");
+                    conn.execute(&format!("INSERT INTO {table} SELECT {columns} FROM {table} WHERE blob_id=1"), [])?;
+                }
+                conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=2", [])?;
+                for (path, oid) in [("a.py", "a"), ("b.py", "a"), ("c.py", "c")] {
+                    conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,'python',0,?2,?3,?4,1)", params!["a".repeat(64), path, oid.repeat(40), "b".repeat(64)])?;
+                }
+                conn.execute_batch("CREATE TEMP TABLE unit_summary_work(unit_id INTEGER PRIMARY KEY) STRICT")?;
+                let mut small = language();
+                small.profile.roots = vec![PathBuf::from(".")];
+                small.staging.as_mut().unwrap().batch_size = 2;
+                assert_eq!(conn.query_row("SELECT count(*) FROM surface_sets WHERE blob_id=2", [], |r| r.get::<_, i64>(0))?, 0);
+                small.stage(conn, &snapshot())?;
+                assert_eq!(conn.query_row("SELECT count(*) FROM surface_sets WHERE blob_id=2", [], |r| r.get::<_, i64>(0))?, 1);
+                let candidates = |conn: &Connection| -> rusqlite::Result<Vec<(String, String, String)>> {
+                    let mut stmt = conn.prepare("SELECT module,rel_path,state FROM temp.py_env_candidates ORDER BY module,rel_path")?;
+                    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
+                };
+                let first_candidates = candidates(conn)?;
+                assert_eq!(first_candidates.len(), 3);
+                let staged = |conn: &Connection| -> rusqlite::Result<Vec<(String, i64)>> {
+                    let mut stmt = conn.prepare("SELECT rel_path,blob_id FROM temp.py_env_files ORDER BY rel_path")?;
+                    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+                };
+                let first = staged(conn)?;
+                assert_eq!(first.len(), 3);
+                conn.execute("DELETE FROM temp.unit_summary_work", [])?;
+                let mut normal = language();
+                normal.profile.roots = vec![PathBuf::from(".")];
+                normal.stage(conn, &snapshot())?;
+                assert_eq!(first, staged(conn)?);
+                assert_eq!(first_candidates, candidates(conn)?);
                 Ok(())
             })
             .unwrap();

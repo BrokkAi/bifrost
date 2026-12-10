@@ -156,7 +156,7 @@ impl SemanticPackCatalog {
         witness: &QuarantinedPublication,
     ) -> Result<ValidatedQuarantinedPublication, CatalogError> {
         if recorded_pack_origin_on(&self.connection.lock().expect("catalog mutex poisoned"), &witness.manifest_digest)? ==
-            brokk_bifrost_semantic::analyzer::semantic_model::model::SemanticPackOrigin::Generated {
+            brokk_bifrost_semantic_model::analyzer::semantic_model::model::SemanticPackOrigin::Generated {
             return Err(CatalogError::Integrity(
                 "generated quarantine requires regeneration with current producer input evidence; not restorable".into()));
         }
@@ -175,7 +175,7 @@ impl SemanticPackCatalog {
         let connection = self.connection.lock().expect("catalog mutex poisoned");
         for shard in &validated.pack.shards {
             check_catalog_shard_origin(
-                brokk_bifrost_semantic::analyzer::semantic_model::model::SemanticPackOrigin::Authored,
+                brokk_bifrost_semantic_model::analyzer::semantic_model::model::SemanticPackOrigin::Authored,
                 &shard.decoded,
             )?;
             require_usable_semantic_marker_on(
@@ -283,14 +283,17 @@ impl SemanticPackCatalog {
             .expect("semantic-pack rejection mutex poisoned");
         let mut connection = self.connection.lock().expect("catalog mutex poisoned");
         self.begin_publication_mutation(&connection)?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| CatalogError::sqlite("begin quarantine repair", error))?;
+        let transaction = self.begin_content_write(
+            &mut connection,
+            "begin quarantine repair",
+            CatalogError::sqlite,
+        )?;
         require_unchanged_publication_on(&transaction, witness)?;
         self.require_unchanged_repair_objects(publication)?;
         // Active runtime readers retain these integer identities. A different
         // shard set cannot be repaired in place, even if its bytes validate.
         require_exact_shard_publication_on(&transaction, &validated.manifest)?;
+        let hidden_ids = pack_hidden_ids(validated);
         for shard in &validated.shards {
             require_usable_semantic_marker_on(&transaction, &validated.manifest, &shard.decoded)?;
             let certificate = shard_certificate(
@@ -315,7 +318,12 @@ impl SemanticPackCatalog {
             }
             // The shared publisher preserves a current marker/key and only
             // creates semantic rows when the marker is absent.
-            rows::publish_semantic_rows(&transaction, &validated.manifest, &shard.decoded)?;
+            rows::publish_semantic_rows_with_hidden_ids(
+                &transaction,
+                &validated.manifest,
+                &shard.decoded,
+                &hidden_ids,
+            )?;
             if !selectors_match_on(
                 &transaction,
                 &witness.manifest_digest,
@@ -361,16 +369,14 @@ impl SemanticPackCatalog {
             "INSERT INTO catalog_quarantine(manifest_digest,reason,detail,detected_at) VALUES(?1,'content_reverified','Full current validation restored verified state',?2)",
             params![witness.manifest_digest, now],
         ).map_err(|error| CatalogError::sqlite("audit quarantine recovery", error))?;
-        transaction
-            .commit()
-            .map_err(|error| CatalogError::sqlite("commit quarantine repair", error))?;
+        transaction.commit("commit quarantine repair")?;
         rejected.remove(&witness.manifest_digest);
         self.record_mutation();
         Ok(())
     }
 }
 
-fn require_exact_shard_publication_on(
+pub(super) fn require_exact_shard_publication_on(
     connection: &Connection,
     manifest: &CompiledPackManifest,
 ) -> Result<(), CatalogError> {
@@ -914,7 +920,7 @@ mod tests {
             source_kind: CatalogPackSourceKind::Installed,
             source_id: "quarantine-repair-fixture".into(),
             location: CatalogCandidateLocation::Durable,
-            origin: brokk_bifrost_semantic::analyzer::semantic_model::model::SemanticPackOrigin::Authored,
+            origin: brokk_bifrost_semantic_model::analyzer::semantic_model::model::SemanticPackOrigin::Authored,
         };
         catalog.load(&candidate).unwrap();
         let reopened = SemanticPackCatalog::open(
@@ -1228,7 +1234,7 @@ mod tests {
                 .execute("UPDATE catalog_packs SET state='quarantined'", [])
                 .unwrap();
             if legacy {
-                brokk_bifrost_semantic::analyzer::semantic_model::catalog::db::restore_version_26_fixture(&catalog.connection.lock().unwrap());
+                brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::db::restore_version_26_fixture(&catalog.connection.lock().unwrap());
             }
             drop(catalog);
             let copied = temporary.path().join("copied");

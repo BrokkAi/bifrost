@@ -303,6 +303,82 @@ pub(crate) fn filesystem_type(path: &Path) -> std::io::Result<u64> {
     Ok(filesystem_stats(path)?.f_type as u64 & 0xffff_ffff)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn contained_filesystem_stats(dir: &cap_std::fs::Dir) -> std::io::Result<libc::statfs> {
+    use std::os::unix::io::AsRawFd;
+    let mut stats = std::mem::MaybeUninit::uninit();
+    // SAFETY: stats is writable statfs storage; the directory handle is open.
+    if unsafe { libc::fstatfs(dir.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: successful fstatfs initialized the storage.
+    Ok(unsafe { stats.assume_init() })
+}
+
+/// The trusted-local-filesystem question ([`on_trusted_local_file_system`])
+/// answered through a contained directory handle instead of an ambient
+/// pathname `statfs`: the parent directory of `rel` is opened beneath `root`
+/// and `fstatfs` runs on the opened handle, so the filesystem named is the
+/// one the candidate is actually read from.
+///
+/// The directory's device must equal the candidate stamp's device, or the
+/// answer is `false` and the caller hashes the file's bytes. The converse is
+/// deliberately NOT claimed: device equality is not proof of an identical
+/// mount instance or of the absence of a bind mount -- a same-device bind
+/// mount is indistinguishable by device number, and the directory and file
+/// observations are separate system calls that can race a remount. This
+/// probe therefore only ever refuses trust; it never fences mounts. Other
+/// platforms offer no positive proof and return `false`.
+pub(crate) fn contained_on_trusted_local_file_system(
+    root: &crate::contained_read::ContainedRoot,
+    rel: &Path,
+    file_stat: &crate::gitblob::WorkingTreeFileStat,
+) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+        let dir = match root.open_dir(parent) {
+            Ok(dir) => dir,
+            Err(_) => return false,
+        };
+        {
+            use cap_std::fs::MetadataExt;
+            let Ok(dir_metadata) = dir.dir_metadata() else {
+                return false;
+            };
+            if dir_metadata.dev() != file_stat.dev() {
+                return false;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(stats) = contained_filesystem_stats(&dir) else {
+                return false;
+            };
+            // ext2/3/4, XFS, Btrfs, tmpfs, ZFS, F2FS.
+            // Overlay backing mounts may be remote; inspecting them is future work.
+            matches!(
+                stats.f_type as u64 & 0xffff_ffff,
+                0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994 | 0x2fc1_2fc1 | 0xf2f5_2010
+            )
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let Ok(stats) = contained_filesystem_stats(&dir) else {
+                return false;
+            };
+            // SAFETY: statfs supplies a NUL-terminated filesystem name.
+            let name = unsafe { std::ffi::CStr::from_ptr(stats.f_fstypename.as_ptr()) };
+            matches!(name.to_bytes(), b"apfs" | b"hfs")
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (root, rel, file_stat);
+        false
+    }
+}
+
 /// Positive allowlist; unknown filesystems and failed inspection are untrusted.
 /// Consumers deliberately accepting metadata-level change detection on any
 /// filesystem can use [`metadata_change_identity`] instead.
@@ -513,6 +589,20 @@ impl ContentDigestCache {
             drop(self.verifications.insert(cache_key, VerificationSuccess));
             Ok(Some(result))
         })
+    }
+
+    /// Whether `verify_immutable_once` already retained a success for this
+    /// binding. Read only: it never runs a verification and takes no flight
+    /// lock, so a verification still in flight reads as not yet verified.
+    pub fn immutable_verified(&self, binding: [u8; 32]) -> bool {
+        self.verifications
+            .get(&Key {
+                domain: b"verified-immutable-content-v1",
+                root: PathBuf::new(),
+                member_count: 0,
+                listing_digest: binding,
+            })
+            .is_some()
     }
 
     fn with_key_lock<T>(&self, cache_key: Key, operation: impl FnOnce() -> T) -> T {

@@ -27,7 +27,7 @@ use crate::analyzer::resolution::{
     LoweredMemberOwnerProperty, LoweredMemberScopeProperty, LoweredQualifiedSeededRoute,
     LoweredResolutionFactsWithIdentityCatalog, LoweredSemanticRole, LoweredSemanticSite,
     LoweredSourceSupertypeProperty, LoweredTypedFrontier, LoweringCoverageFrontier,
-    LoweringGapOrigin, PartialPath, PartialPathId, ResolutionCompletion, ResolutionIdentityCatalog,
+    LoweringGapOrigin, PartialPath, ResolutionCompletion, ResolutionIdentityCatalog,
     ResolutionIncompleteReason, ResolutionSemanticIdentitySpace, SemanticId, SharedNameId,
     TypeTransferValueTransform, language_identity_domain, validate_type_identity_transfer,
 };
@@ -68,30 +68,24 @@ use super::resolution::{
 pub(crate) fn require_array(
     value: &serde_json::Value,
     invalid_message: impl FnOnce(&serde_json::Value) -> String,
-) -> &[serde_json::Value] {
+) -> super::Result<&[serde_json::Value]> {
     value
         .as_array()
-        .unwrap_or_else(|| panic!("{}", invalid_message(value)))
+        .map(Vec::as_slice)
+        .ok_or_else(|| super::StoreError::corrupt(invalid_message(value)))
 }
 
 /// Decode an integer cell from a persisted resolution body.
-pub(crate) fn stored_integer(value: &serde_json::Value, what: &str) -> i64 {
-    value
-        .as_i64()
-        .unwrap_or_else(|| panic!("stored {what} is an integer, got {value}"))
+pub(crate) fn stored_integer(value: &serde_json::Value, what: &str) -> super::Result<i64> {
+    value.as_i64().ok_or_else(|| {
+        super::StoreError::corrupt(format!("stored {what} is an integer, got {value}"))
+    })
 }
 
 pub(crate) fn stored_local_node(ordinal: u32, key: i64) -> BindingNodeId {
     BindingNodeId::local(
         ordinal,
         u32::try_from(key).expect("stored local node fits u32"),
-    )
-}
-
-pub(crate) fn stored_local_path(ordinal: u32, key: i64) -> PartialPathId {
-    PartialPathId::local(
-        ordinal,
-        u32::try_from(key).expect("stored local path fits u32"),
     )
 }
 
@@ -482,9 +476,9 @@ fn prepare_catalog_authority(
     true
 }
 
-/// Reject reader-local evidence before any completion-kind conversion or
+/// Reject request-local evidence before any completion-kind conversion or
 /// serialization. Check lexical paths and every typed completion collection.
-fn reject_unclassified_completions(
+fn reject_non_durable_completions(
     lowered: &LoweredResolutionFactsWithIdentityCatalog,
     cancellation: &CancellationToken,
 ) -> super::Result<()> {
@@ -523,37 +517,28 @@ fn reject_unclassified_completions(
             return Ok(());
         }
         if let ResolutionCompletion::Incomplete(reasons) = completion
-            && reasons.iter().any(|reason| {
-                matches!(
-                    reason,
-                    ResolutionIncompleteReason::StoredGap { .. }
-                        | ResolutionIncompleteReason::Unclassified(_)
-                        | ResolutionIncompleteReason::OverlayFrontierUnknown(_)
-                        | ResolutionIncompleteReason::InactiveCfgTarget(_)
-                )
-            })
+            && let Some(reason) = reasons
+                .iter()
+                .find(|reason| reason.durable_kind().is_none())
         {
-            return Err(super::StoreError::new(
-                "reader-local Unclassified or StoredGap completion cannot be persisted",
-            ));
+            return Err(super::StoreError::new(format!(
+                "request-local completion cannot be persisted: {reason:?}"
+            )));
         }
     }
     for (_, path) in lowered.lexical().paths() {
         if cancellation.is_cancelled() {
             return Ok(());
         }
-        if path.lexical_choices().iter().any(|record| {
-            matches!(
-                record.reason,
-                ResolutionIncompleteReason::StoredGap { .. }
-                    | ResolutionIncompleteReason::Unclassified(_)
-                    | ResolutionIncompleteReason::OverlayFrontierUnknown(_)
-                    | ResolutionIncompleteReason::InactiveCfgTarget(_)
-            )
-        }) {
-            return Err(super::StoreError::new(
-                "reader-local Unclassified lexical metadata cannot be persisted",
-            ));
+        if let Some(record) = path
+            .lexical_choices()
+            .iter()
+            .find(|record| record.reason.durable_kind().is_none())
+        {
+            return Err(super::StoreError::new(format!(
+                "request-local lexical metadata cannot be persisted: {:?}",
+                record.reason
+            )));
         }
     }
     Ok(())
@@ -565,7 +550,7 @@ pub fn prepare_resolution_bundle_with_unit_keys(
     unit_keys: Option<&HashMap<CodeUnit, i64>>,
     cancellation: &CancellationToken,
 ) -> ResolutionInteriorPreparation {
-    if let Err(error) = reject_unclassified_completions(lowered, cancellation) {
+    if let Err(error) = reject_non_durable_completions(lowered, cancellation) {
         return ResolutionInteriorPreparation::Rejected(error);
     }
     prepare_resolution_bundle_rows(
@@ -606,7 +591,7 @@ pub fn prepare_resolution_bundle_with_source_facts_and_epoch(
     producer_epoch: &'static str,
     cancellation: &CancellationToken,
 ) -> super::Result<ResolutionInteriorPreparation> {
-    reject_unclassified_completions(lowered, cancellation)?;
+    reject_non_durable_completions(lowered, cancellation)?;
     let mut rows = PreparedResolutionBundleRows::default();
     if lowered.lexical().language() == Language::Rust {
         let source = source.expect("parsed Rust publication has canonical source facts");
@@ -2516,21 +2501,16 @@ fn prepare_typed_rows(
         if cancellation.is_cancelled() {
             return false;
         }
+        // An owner without a claim has NULL claim columns, and readers treat
+        // it as Unknown (#9546).
+        let coverage = property.member_types();
         rows.member_scope_properties.push(row![
             keys.semantic(property.definition()),
             keys.node(property.scope_head()),
             property.scope_kind_label(),
+            coverage.map(|coverage| coverage.label()),
+            coverage.and_then(|coverage| coverage.open_reason().map(|reason| reason.label())),
         ]);
-        // An owner without a claim publishes no row, and readers treat it as
-        // Unknown (#9546).
-        if let Some(coverage) = property.member_types() {
-            rows.member_type_coverage.push(row![
-                keys.semantic(property.definition()),
-                keys.node(property.scope_head()),
-                coverage.label(),
-                coverage.open_reason().map(|reason| reason.label()),
-            ]);
-        }
     }
     for property in typed.member_owners() {
         if cancellation.is_cancelled() {
@@ -3262,29 +3242,19 @@ fn serialized_completion_reason(
         ResolutionIncompleteReason::StoredGap { .. }
         | ResolutionIncompleteReason::Unclassified(_)
         | ResolutionIncompleteReason::OverlayFrontierUnknown(_)
-        | ResolutionIncompleteReason::InactiveCfgTarget(_) => {
-            unreachable!("reader-local completion is rejected at the preparation entry point")
+        | ResolutionIncompleteReason::InactiveCfgTarget(_)
+        | ResolutionIncompleteReason::Cancelled
+        | ResolutionIncompleteReason::CyclicPrefixDependency(_)
+        | ResolutionIncompleteReason::ProviderPublicationChanged(_)
+        | ResolutionIncompleteReason::ReceiverBudgetExhausted(_)
+        | ResolutionIncompleteReason::TimeBudgetExceeded(_)
+        | ResolutionIncompleteReason::ReceiverSubclassObligation(_)
+        | ResolutionIncompleteReason::RustUnownedReverseCaller(_)
+        | ResolutionIncompleteReason::UnmountedFile { .. } => {
+            unreachable!(
+                "request-local completion is rejected at the preparation entry point: {reason:?}"
+            )
         }
-        ResolutionIncompleteReason::Cancelled => {
-            panic!("operation-local cancellation is not persistable completion evidence")
-        }
-        ResolutionIncompleteReason::CyclicPrefixDependency(_) => {
-            panic!("an unpublished cyclic prefix dependency is not persistable evidence")
-        }
-        ResolutionIncompleteReason::ReceiverBudgetExhausted(_) => {
-            panic!("an operation-local receiver budget stop is not persistable evidence")
-        }
-        ResolutionIncompleteReason::TimeBudgetExceeded(_) => {
-            panic!("an operation-local time budget stop is not persistable evidence")
-        }
-        // Operation-local reasons must never be persisted. This panic is the guard:
-        // a producer that tries to persist one fails in tests, not silently in production.
-        ResolutionIncompleteReason::ReceiverSubclassObligation(_) => {
-            panic!("a query-local receiver-subclass obligation is not persistable evidence")
-        }
-        ResolutionIncompleteReason::UnmountedFile { fragment } => panic!(
-            "an operation-local unmounted-file route is not persistable evidence: {fragment:?}"
-        ),
         ResolutionIncompleteReason::CyclicExpansion(path) => vec![
             ResolutionCompletionReasonKind::CyclicExpansion
                 .label()
@@ -3303,7 +3273,10 @@ fn serialized_completion_reason(
             PreparedResolutionValue::Null,
         ]
         .into_boxed_slice(),
-        ResolutionIncompleteReason::OpenBoundary { semantic, status } => vec![
+        // Prepared bundles encode lowered source facts; demand-time reasons use the stage codec.
+        ResolutionIncompleteReason::OpenBoundary {
+            semantic, status, ..
+        } => vec![
             ResolutionCompletionReasonKind::OpenBoundary.label().into(),
             PreparedResolutionValue::Null,
             keys.semantic(semantic).into(),

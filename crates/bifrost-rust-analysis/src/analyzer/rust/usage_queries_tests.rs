@@ -330,7 +330,10 @@ pub mod nested {
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
         assert_eq!(analyzer.get_analyzed_files().len(), 2);
         let file = fixture.file("src/lib.rs");
-        analyzer.analyzer_store().delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .delete_rust_facts_for_test("rust");
 
         let queries = RustUsageQueries::new(&analyzer);
         let scope = AnalyzerQueryScope::new(&analyzer);
@@ -392,24 +395,25 @@ pub mod nested {
         let queries = RustUsageQueries::new(&analyzer);
         let scope = AnalyzerQueryScope::new(&analyzer);
 
-        analyzer
-            .analyzer_store()
-            .with_unreadable_rust_identifier_occurrences_for_test(|| {
-                assert_eq!(
-                    queries
-                        .files_mentioning("worker", RUST_OCCURRENCE_CODE)
-                        .unwrap_err(),
-                    RustCargoRouteError::Unavailable,
-                    "inverse SQL failure must not become an empty candidate set"
-                );
-                assert_eq!(
-                    queries
-                        .files_importing_module_component("worker")
-                        .unwrap_err(),
-                    RustCargoRouteError::Unavailable,
-                    "module-candidate SQL failure must not become an empty candidate set"
-                );
-            });
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .with_unreadable_rust_identifier_occurrences_for_test(|| {
+            assert_eq!(
+                queries
+                    .files_mentioning("worker", RUST_OCCURRENCE_CODE)
+                    .unwrap_err(),
+                RustCargoRouteError::Unavailable,
+                "inverse SQL failure must not become an empty candidate set"
+            );
+            assert_eq!(
+                queries
+                    .files_importing_module_component("worker")
+                    .unwrap_err(),
+                RustCargoRouteError::Unavailable,
+                "module-candidate SQL failure must not become an empty candidate set"
+            );
+        });
         assert!(scope.store_error().is_some());
         assert_eq!(
             queries
@@ -673,7 +677,10 @@ pub mod nested {
     #[test]
     fn unavailable_hierarchy_source_publication_retries_after_warm() {
         let (_fixture, analyzer, file, _second) = hierarchy_mount_fixture();
-        analyzer.analyzer_store().delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .delete_rust_facts_for_test("rust");
 
         assert_eq!(
             RustFactSource::canonical_rust_hierarchy_source_facts(&analyzer, &file, &|| true)
@@ -733,7 +740,10 @@ pub mod nested {
     #[test]
     fn missing_declaration_property_publication_catches_up_before_read() {
         let (_fixture, analyzer, file) = repeated_embedded_fixture();
-        analyzer.analyzer_store().delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .delete_rust_facts_for_test("rust");
         assert_eq!(
             analyzer
                 .rust_files_without_facts_among(std::slice::from_ref(&file))
@@ -765,7 +775,10 @@ pub mod nested {
     fn module_at_byte_picks_the_narrowest_enclosing_module() {
         let (_temp, analyzer, lib, _worker) = analyzer_with_fixture();
         let queries = RustUsageQueries::new(&analyzer);
-        let source = lib.read_to_string().expect("read lib.rs");
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(lib.root(), lib.rel_path()).unwrap(),
+        )
+        .unwrap();
         let nested = source.find("nested").expect("nested function present");
         let root_fn = source.find("pub fn root").expect("root function present");
 
@@ -912,10 +925,10 @@ pub mod nested {
         assert_eq!(reopened.get_analyzed_files().len(), 2);
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
         let snapshots = reopened.inner.selected_workspace_snapshots();
-        let languages = [brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage::new(
+        let languages = [brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage::new(
             "rust", Language::Rust,
         )];
-        let brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome::Ready {
+        let brokk_bifrost_store::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome::Ready {
             masks,
             content_mounts,
         } = reopened
@@ -925,7 +938,7 @@ pub mod nested {
         else {
             panic!("selected Rust overlay inputs must be ready");
         };
-        let input = brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput::new(
+        let input = brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationInput::new(
             reopened.inner.project(),
             reopened.inner.workspace_id(),
             snapshots.as_ref(),
@@ -933,8 +946,8 @@ pub mod nested {
             &masks,
         )
         .with_content_mounts(content_mounts);
-        let brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) = reopened
-            .analyzer_store()
+        let brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(reopened
+            .analyzer_store().as_ref())
             .open_selected_resolution_operation(input, &cancellation)
             .expect("selected Rust operation")
         else {
@@ -948,10 +961,13 @@ pub mod nested {
             .filter(|id| id.get() > 0)
             .expect("positive selected fixture source blob ID");
         drop(operation);
-        let connection = reopened
-            .analyzer_store()
-            .active_read_conn()
-            .expect("read retained store");
+        let connection = rusqlite::Connection::open(
+            reopened
+                .analyzer_store()
+                .db_path()
+                .expect("persistent store"),
+        )
+        .expect("read retained store");
         let all_guard_rows: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM source_rust_declaration_properties",

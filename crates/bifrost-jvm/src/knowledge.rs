@@ -189,6 +189,10 @@ impl LanguageKnowledge for JavaKnowledge {
 pub struct KotlinKnowledge;
 
 impl LanguageKnowledge for KotlinKnowledge {
+    fn canonical_identifier<'s>(&self, spelling: &'s str) -> &'s str {
+        brokk_bifrost_core::analyzer::symbol_path::strip_backtick_quotes(spelling)
+    }
+
     fn models_compose_from_catalog_rows(&self) -> bool {
         true
     }

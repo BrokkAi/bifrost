@@ -31,11 +31,6 @@ pub static RUBY_COGNITIVE_CONFIG: LazyLock<cognitive_complexity::Config> =
         ..cognitive_complexity::Config::empty()
     });
 
-pub fn ruby_extract_call_receiver(reference: &str) -> Option<String> {
-    brokk_bifrost_core::analyzer::common::extract_call_reference_parts(reference, &["::", "."])
-        .map(|(receiver, _)| receiver.to_string())
-}
-
 pub fn parse_ruby_file(file: &ProjectFile, source: &str, tree: &Tree) -> ParsedFile {
     let mut parsed = ParsedFile::new(String::new());
     let root = tree.root_node();

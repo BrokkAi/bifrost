@@ -1,52 +1,61 @@
 use crate::analyzer::go::imports::{GoImportFacts, GoReverseImports};
-use brokk_bifrost_analysis::analyzer::common::{QueryCacheCell, ReplayableQueryCacheValue};
-use brokk_bifrost_analysis::analyzer::semantic::StableDigest;
-use brokk_bifrost_analysis::analyzer::workspace_authority::{
-    ReplayingMemo, ReplayingMemoEntry, WorkspaceAuthorityMemo,
+use brokk_bifrost_analysis::analyzer::WorkspaceFactFamily;
+use brokk_bifrost_analysis::analyzer::common::{
+    BudgetedArcCell, BudgetedReplayingAccountedCache, BudgetedReplayingCache,
+    ReplayableQueryCacheValue,
 };
-use brokk_bifrost_analysis::analyzer::{ReadKey, WorkspaceFactFamily};
+use brokk_bifrost_analysis::analyzer::semantic::StableDigest;
+use brokk_bifrost_analysis::analyzer::workspace_authority::WorkspaceAuthorityMemo;
+use brokk_bifrost_core::retention_budget::RetentionBudget;
 
 use brokk_bifrost_core::analyzer::model::CodeUnit;
-
-use brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo;
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 
 use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_go::graph::resolver::GoWorkspaceIndexes;
 use brokk_bifrost_go::packages::GoWorkspacePathIndex;
-use moka::sync::Cache;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 
-use brokk_bifrost_core::analyzer::weighted_cache::build_weighted_cache;
-
-type GoMemoEntry<T> = ReplayingMemoEntry<T, ReadKey>;
-type GoFileMemo<T> = ReplayingMemo<Cache<ProjectFile, Arc<GoMemoEntry<T>>>>;
-pub(crate) type GoSourceMemo = ReplayingMemo<
-    Cache<
-        (
-            brokk_bifrost_analysis::analyzer::store::GenerationId,
-            brokk_bifrost_core::gitblob::BlobKey,
-            ProjectFile,
-        ),
-        Arc<GoMemoEntry<Arc<brokk_bifrost_go::source_facts::GoFileSourceFacts>>>,
-    >,
+pub(crate) type GoSourceMemo = BudgetedReplayingAccountedCache<
+    (
+        brokk_bifrost_analysis::analyzer::store::GenerationId,
+        brokk_bifrost_core::gitblob::BlobKey,
+        ProjectFile,
+    ),
+    brokk_bifrost_go::source_facts::GoFileSourceFacts,
 >;
 
-type WorkspacePathSnapshot = (Arc<GoWorkspacePathIndex>, StableDigest);
+pub(crate) type WorkspacePathSnapshot = (GoWorkspacePathIndex, StableDigest);
+
+#[derive(Clone)]
+pub(crate) struct GoPathIndexHandle(
+    pub(crate)  Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            ReplayableQueryCacheValue<WorkspacePathSnapshot>,
+        >,
+    >,
+);
+
+impl std::ops::Deref for GoPathIndexHandle {
+    type Target = GoWorkspacePathIndex;
+    fn deref(&self) -> &Self::Target {
+        &self.0.value().0
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct GoMemoCaches {
     budget_bytes: u64,
-    pub(crate) imported_code_units:
-        GoFileMemo<Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>>,
+    pub(crate) imported_code_units: BudgetedReplayingAccountedCache<ProjectFile, HashSet<CodeUnit>>,
+    pub(crate) tree_cache: Arc<crate::analyzer::usages::get_definition::go::GoTreeCache>,
     pub(crate) source_facts: GoSourceMemo,
-    pub(crate) referencing_files: GoFileMemo<Arc<HashSet<ProjectFile>>>,
-    pub(crate) reverse_import_index: WorkspaceAuthorityMemo<Arc<PoolSafeMemo<GoReverseImports>>>,
-    pub(crate) workspace_indexes: WorkspaceAuthorityMemo<Arc<PoolSafeMemo<GoWorkspaceIndexes>>>,
+    pub(crate) referencing_files: BudgetedReplayingCache<ProjectFile, Arc<HashSet<ProjectFile>>>,
+    pub(crate) reverse_import_index: WorkspaceAuthorityMemo<Arc<BudgetedArcCell<GoReverseImports>>>,
+    pub(crate) workspace_indexes: WorkspaceAuthorityMemo<Arc<BudgetedArcCell<GoWorkspaceIndexes>>>,
     pub(crate) workspace_indexes_build_count: Arc<AtomicUsize>,
     /// Canonical Go fact files consumed by completed shared workspace builds.
     /// The source-authoritative path does not run a parser pass, so this is the
@@ -56,58 +65,85 @@ pub(crate) struct GoMemoCaches {
     // hashes the index data and the stable completion the build recorded. The
     // cell receipt replays those gaps, not source read keys.
     pub(crate) workspace_path_index: WorkspaceAuthorityMemo<
-        Arc<QueryCacheCell<ReplayableQueryCacheValue<WorkspacePathSnapshot>>>,
+        Arc<BudgetedArcCell<ReplayableQueryCacheValue<WorkspacePathSnapshot>>>,
     >,
     pub(crate) workspace_path_index_build_count: Arc<AtomicUsize>,
     // The Whole GoImportFacts fact answer certifies this replayed value the same
     // way: package rows plus the stable completion the build recorded.
     pub(crate) import_facts:
-        WorkspaceAuthorityMemo<Arc<QueryCacheCell<ReplayableQueryCacheValue<Arc<GoImportFacts>>>>>,
+        WorkspaceAuthorityMemo<Arc<BudgetedArcCell<ReplayableQueryCacheValue<GoImportFacts>>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) import_facts_build_count: Arc<AtomicUsize>,
 }
 
 impl GoMemoCaches {
-    pub(crate) fn new(budget_bytes: u64) -> Self {
+    pub(crate) fn new(budget: &RetentionBudget, budget_bytes: u64) -> Self {
         Self {
             budget_bytes,
-            imported_code_units: ReplayingMemo::new(build_weighted_cache(
+            tree_cache: crate::analyzer::usages::get_definition::go::GoTreeCache::shared(budget),
+            imported_code_units: BudgetedReplayingAccountedCache::with_byte_cap(
+                budget,
+                "go.imported_code_units",
                 budget_bytes / 4,
-                |_,
-                 entry: &Arc<
-                    GoMemoEntry<
-                        Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>,
-                    >,
-                >| memo_weight(entry),
-            )),
-            source_facts: ReplayingMemo::new(build_weighted_cache(
+                |file: &ProjectFile| {
+                    std::mem::size_of::<ProjectFile>() + file.allocated_heap_bytes()
+                },
+            ),
+            source_facts: BudgetedReplayingAccountedCache::with_byte_cap(
+                budget,
+                "go.source_facts",
                 budget_bytes / 8,
-                |_,
-                 entry: &Arc<
-                    GoMemoEntry<Arc<brokk_bifrost_go::source_facts::GoFileSourceFacts>>,
-                >| memo_weight(entry),
-            )),
-            referencing_files: ReplayingMemo::new(build_weighted_cache(
+                |key: &(
+                    brokk_bifrost_analysis::analyzer::store::GenerationId,
+                    brokk_bifrost_core::gitblob::BlobKey,
+                    ProjectFile,
+                )| std::mem::size_of_val(key) + key.2.allocated_heap_bytes(),
+            ),
+            referencing_files: BudgetedReplayingCache::with_byte_cap(
+                budget,
+                "go.referencing_files",
                 budget_bytes / 8,
-                |_, entry: &Arc<GoMemoEntry<Arc<HashSet<ProjectFile>>>>| memo_weight(entry),
-            )),
+                |file: &ProjectFile| {
+                    std::mem::size_of::<ProjectFile>() + file.allocated_heap_bytes()
+                },
+            ),
             reverse_import_index: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::GoReverseImports,
-                Arc::new(PoolSafeMemo::new()),
+                Arc::new(BudgetedArcCell::new(
+                    budget,
+                    "go.reverse_import_index",
+                    GoReverseImports::retained_bytes,
+                )),
             ),
             workspace_indexes: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::GoWorkspaceIndexes,
-                Arc::new(PoolSafeMemo::new()),
+                Arc::new(BudgetedArcCell::new(
+                    budget,
+                    "go.workspace_indexes",
+                    GoWorkspaceIndexes::retained_bytes,
+                )),
             ),
             workspace_indexes_build_count: Arc::new(AtomicUsize::new(0)),
             workspace_source_fact_load_count: Arc::new(AtomicUsize::new(0)),
             workspace_path_index: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::GoWorkspacePaths,
-                Arc::new(QueryCacheCell::new()),
+                Arc::new(BudgetedArcCell::new_replayable(
+                    budget,
+                    "go.workspace_path_index",
+                    |value: &WorkspacePathSnapshot| value.0.retained_bytes(),
+                )),
             ),
             workspace_path_index_build_count: Arc::new(AtomicUsize::new(0)),
             import_facts: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::GoImportFacts,
-                Arc::new(QueryCacheCell::new()),
+                Arc::new(BudgetedArcCell::new_replayable(
+                    budget,
+                    "go.import_facts",
+                    GoImportFacts::retained_bytes,
+                )),
             ),
+            #[cfg(any(test, feature = "test-support"))]
+            import_facts_build_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -128,14 +164,4 @@ impl GoMemoCaches {
         self.workspace_source_fact_load_count
             .load(Ordering::Relaxed)
     }
-}
-
-fn memo_weight<T>(entry: &GoMemoEntry<T>) -> u32 {
-    use brokk_bifrost_analysis::analyzer::store::cache_budget::{RetainedHeap, retained_read_key};
-    let bytes = entry.retained_bytes(|key| {
-        let mut heap = RetainedHeap::default();
-        retained_read_key(&mut heap, key);
-        heap.total()
-    });
-    u32::try_from(bytes).unwrap_or(u32::MAX)
 }

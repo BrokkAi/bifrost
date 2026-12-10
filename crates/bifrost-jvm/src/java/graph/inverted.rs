@@ -693,6 +693,7 @@ fn receiver_type_fqn_at_depth(
                 | ReceiverAnalysisOutcome::Incomplete { .. }
                 | ReceiverAnalysisOutcome::Ambiguous(_)
                 | ReceiverAnalysisOutcome::Unsupported { .. }
+                | ReceiverAnalysisOutcome::Stopped { .. }
                 | ReceiverAnalysisOutcome::ExceededBudget { .. }
                 | ReceiverAnalysisOutcome::Unknown => None,
             }
@@ -831,6 +832,7 @@ fn seed_variable_declaration(
                 | ReceiverAnalysisOutcome::Incomplete { .. }
                 | ReceiverAnalysisOutcome::Ambiguous(_)
                 | ReceiverAnalysisOutcome::Unsupported { .. }
+                | ReceiverAnalysisOutcome::Stopped { .. }
                 | ReceiverAnalysisOutcome::ExceededBudget { .. }
                 | ReceiverAnalysisOutcome::Unknown,
             )

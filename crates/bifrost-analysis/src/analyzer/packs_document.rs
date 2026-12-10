@@ -10,6 +10,14 @@
 //! (#1868). A host may separately request the reviewed shipped packs selected
 //! by intrinsic language evidence.
 
+mod selected_catalog;
+pub(crate) use selected_catalog::SelectedCatalogSource;
+pub use selected_catalog::{
+    CompletedSelectedCatalogRefresh, InstalledSelectedCatalogRefresh,
+    PreparedSelectedCatalogRefresh, SelectedCatalogRefresh, SelectedCatalogRefreshMetadata,
+};
+
+use crate::analyzer::semantic_model::catalog::ActivationPublicationReceipt;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -29,17 +37,17 @@ use crate::analyzer::semantic_model::{
     SemanticModelPackSelector, SemanticModelRuntimeLimits, SemanticPackCatalog,
     WORKSPACE_SEMANTIC_MODEL_DIRECTORY, WorkspaceSemanticModelOptions,
     WorkspaceSemanticModelRegistration, WorkspaceSemanticModelRegistrationError,
-    open_default_semantic_pack_catalog, register_workspace_semantic_models,
+    open_default_semantic_pack_catalog, register_project_semantic_models,
 };
 use crate::analyzer::{
     AnalyzerConfig, AnalyzerQueryScope, DependencyPackActivationOutcome, DependencyPackEcosystem,
-    DependencyPackWorkspaceContext, Language, QueryScope, WorkspaceAnalyzer,
+    DependencyPackWorkspaceContext, Language, Project, QueryScope, WorkspaceAnalyzer,
 };
 use crate::gitblob::{CACHE_DIR_ENV, CACHE_ROOT_ENV};
 use crate::workspace_document::{
     WorkspaceDocumentError, WorkspacePathError, WorkspaceRoot, fmt_json_decode_error,
-    read_workspace_document, read_workspace_document_without_extension,
-    validate_workspace_relative_path,
+    read_project_config_document, read_workspace_document,
+    read_workspace_document_without_extension, validate_workspace_relative_path,
 };
 
 /// Conventional workspace-relative location of the pack-activation document.
@@ -172,6 +180,59 @@ pub fn release_coverage(
         pairs,
         productions: BTreeSet::new(),
     })
+}
+
+/// One computed bootstrap input, shared through selection and session coverage.
+#[derive(Debug)]
+pub struct WorkspaceBootstrapSelection {
+    pub coverage: ReleaseCoverage,
+    pub evidence: Vec<SemanticModelActivationEvidence>,
+    _charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+}
+impl PartialEq for WorkspaceBootstrapSelection {
+    fn eq(&self, other: &Self) -> bool {
+        self.coverage == other.coverage && self.evidence == other.evidence
+    }
+}
+impl Eq for WorkspaceBootstrapSelection {}
+impl WorkspaceBootstrapSelection {
+    pub fn new(
+        coverage: ReleaseCoverage,
+        evidence: Vec<SemanticModelActivationEvidence>,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> std::sync::Arc<Self> {
+        let bytes = std::mem::size_of::<Self>()
+            + format!("{coverage:?}{evidence:?}").len().saturating_mul(8);
+        std::sync::Arc::new(Self {
+            coverage,
+            evidence,
+            _charge: brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required_with_control(
+                budget, bytes,
+            ),
+        })
+    }
+}
+
+pub fn workspace_bootstrap_evidence(
+    workspace: &WorkspaceAnalyzer,
+) -> Vec<SemanticModelActivationEvidence> {
+    let mut evidence = intrinsic_language_evidence(workspace);
+    evidence.extend(node_runtime_evidence(workspace));
+    evidence.extend(python_process_input_evidence(workspace));
+    evidence
+}
+
+pub fn workspace_release_coverage(
+    workspace: &WorkspaceAnalyzer,
+    config: Option<&WorkspacePacksConfig>,
+    evidence: &[SemanticModelActivationEvidence],
+) -> ReleaseCoverage {
+    match workspace.analyzer().project().coverage() {
+        crate::ProjectCoverage::Whole => {
+            release_coverage(&workspace.analyzer().languages(), config, evidence)
+        }
+        crate::ProjectCoverage::Subset(_) => ReleaseCoverage::WholeRelease,
+    }
 }
 
 /// Environment variable naming an explicit unpacked semantic-pack release
@@ -310,7 +371,9 @@ pub fn bootstrap_semantic_model_catalog(
     let Some(bootstrap) = SEMANTIC_MODEL_CATALOG_BOOTSTRAP.get().copied() else {
         return Ok(None);
     };
-    bootstrap(catalog, coverage).map(Some)
+    catalog
+        .with_shipped_bootstrap_scope(|| bootstrap(catalog, coverage))
+        .map(Some)
 }
 
 /// Facade-owned probe that names the shipped-pack acquisition the bootstrap
@@ -360,6 +423,7 @@ pub fn intrinsic_language_evidence(
         .languages()
         .into_iter()
         .map(|language| SemanticModelActivationEvidence {
+            authored_block: None,
             language: language.config_label().to_owned(),
             ecosystem: intrinsic_ecosystem(language).to_owned(),
             package: None,
@@ -411,6 +475,7 @@ pub fn python_process_input_evidence(
         .into_iter()
         .filter(|language| *language == Language::Python)
         .map(|language| SemanticModelActivationEvidence {
+            authored_block: None,
             language: language.config_label().to_owned(),
             ecosystem: intrinsic_ecosystem(language).to_owned(),
             package: None,
@@ -483,6 +548,7 @@ pub fn node_runtime_evidence(
     languages
         .into_iter()
         .map(|language| SemanticModelActivationEvidence {
+            authored_block: None,
             language: language.config_label().to_owned(),
             ecosystem: intrinsic_ecosystem(language).to_owned(),
             package: Some(CatalogCoordinate {
@@ -494,7 +560,7 @@ pub fn node_runtime_evidence(
             target: None,
             configuration: Some(REVIEWED_NODE_RUNTIME_PROFILE_DIGEST.to_owned()),
             production_input_digest: None,
-verified_raw_artifacts: (Some(REVIEWED_NODE_RUNTIME_ARTIFACT_DIGEST.to_owned())).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
+verified_raw_artifacts: (Some(REVIEWED_NODE_RUNTIME_ARTIFACT_DIGEST.to_owned())).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
         })
         .collect()
 }
@@ -805,6 +871,41 @@ pub fn load_workspace_packs_config(
         .map_err(WorkspacePacksLoadError::Document)
 }
 
+/// Load the conventional document through `project`: the live root for a
+/// live-disk project, the tree and then the host's untracked copy for a
+/// tree-backed one (see [`read_project_config_document`]).
+pub fn load_workspace_packs_config_for_project(
+    project: &dyn Project,
+) -> Result<Option<WorkspacePacksConfig>, WorkspacePacksLoadError> {
+    let document = match read_project_config_document(
+        project,
+        Path::new(WORKSPACE_PACKS_DOCUMENT_PATH),
+        &["json"],
+        MAX_WORKSPACE_PACKS_DOCUMENT_BYTES,
+    ) {
+        Ok(Some(document)) => document,
+        Ok(None) => return Ok(None),
+        Err(error) => return Err(WorkspacePacksLoadError::Workspace(error)),
+    };
+    parse_workspace_packs_config(document.source())
+        .map(Some)
+        .map_err(WorkspacePacksLoadError::Document)
+}
+
+/// Load the conventional document for `catalog_root`, routing through `project`
+/// when `catalog_root` is `project`'s own root so tree-backed projects do not
+/// read from a synthetic disk path.
+pub(crate) fn load_workspace_packs_config_for_catalog_root(
+    project: &dyn Project,
+    catalog_root: &Path,
+) -> Result<Option<WorkspacePacksConfig>, WorkspacePacksLoadError> {
+    if catalog_root == project.root() {
+        load_workspace_packs_config_for_project(project)
+    } else {
+        load_workspace_packs_config_at(catalog_root)
+    }
+}
+
 /// Open `workspace_root` and load the conventional document beneath it.
 pub fn load_workspace_packs_config_at(
     workspace_root: &Path,
@@ -828,6 +929,8 @@ fn bounded_error_message(error: &serde_json::Error) -> Box<str> {
 /// The outcome of one workspace activation transaction.
 #[derive(Debug)]
 pub struct WorkspacePacksActivation {
+    /// The exact source-selection read captured by the completing producer.
+    pub activation_read: crate::analyzer::semantic_model::SemanticModelActivationRead,
     /// The document ecosystems that serve a language present in this
     /// workspace, in `DependencyPackEcosystem::ALL` order.
     pub ecosystems: Vec<DependencyPackEcosystem>,
@@ -837,6 +940,7 @@ pub struct WorkspacePacksActivation {
     pub workspace_models: Vec<RegisteredWorkspaceSemanticModel>,
     pub registration_evidence: Vec<SemanticModelActivationEvidence>,
     pub release_selection: crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    pub release_bundle_witness: Option<ReleaseBundleWitness>,
     pub outcome: DependencyPackActivationOutcome,
 }
 
@@ -911,6 +1015,174 @@ impl From<CatalogError> for WorkspaceActivationError {
     fn from(error: CatalogError) -> Self {
         Self::Catalog(error)
     }
+}
+
+/// Activate the whole explicitly selected legacy local catalog. This route
+/// never discovers dependencies or carries a preceding workspace model set.
+/// The request contains caller evidence and controls; local and intrinsic
+/// evidence is recomputed for this transaction only.
+pub fn activate_legacy_workspace_semantic_sources_in_catalog<'a>(
+    workspace: impl Into<super::workspace::SemanticModelActivationTransaction<'a>>,
+    catalog: &SemanticPackCatalog,
+    sources: WorkspaceActivationSources<'_>,
+    request: &SemanticModelActivationRequest,
+) -> Result<WorkspacePacksActivation, WorkspaceActivationError> {
+    activate_legacy_workspace_semantic_sources_in_catalog_with_bootstrap(
+        workspace,
+        catalog,
+        sources,
+        request,
+        |catalog| {
+            Ok(
+                match bootstrap_semantic_model_catalog(catalog, &ReleaseCoverage::WholeRelease)? {
+                    Some(outcome) => (
+                        true,
+                        outcome.release_selection,
+                        outcome.release_bundle_witness,
+                        outcome.leases,
+                    ),
+                    None => (
+                        false,
+                        crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+                        None,
+                        vec![],
+                    ),
+                },
+            )
+        },
+    )
+}
+
+/// The same local transaction with the host's bootstrap operation supplied.
+/// Bootstrap returns its leases to this owner, which releases them on every
+/// registration, selection and acquisition exit.
+pub fn activate_legacy_workspace_semantic_sources_in_catalog_with_bootstrap<'a>(
+    workspace: impl Into<super::workspace::SemanticModelActivationTransaction<'a>>,
+    catalog: &SemanticPackCatalog,
+    mut sources: WorkspaceActivationSources<'_>,
+    explicit_request: &SemanticModelActivationRequest,
+    bootstrap: impl FnOnce(
+        &SemanticPackCatalog,
+    ) -> Result<
+        (
+            bool,
+            crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+            Option<ReleaseBundleWitness>,
+            Vec<crate::analyzer::semantic_model::CatalogLeaseToken>,
+        ),
+        String,
+    >,
+) -> Result<WorkspacePacksActivation, WorkspaceActivationError> {
+    let transaction = workspace.into();
+    transaction.begin_selection();
+    let result = (|| {
+        if sources.config.is_some()
+            || load_workspace_packs_config_for_catalog_root(
+                transaction.workspace().analyzer().project(),
+                sources.catalog_root,
+            )
+            .map_err(|error| WorkspaceActivationError::ShippedModels(error.to_string()))?
+            .is_some()
+        {
+            return Err(WorkspaceActivationError::ShippedModels(
+                "workspace packs document cannot be combined with legacy semantic-pack environment configuration".into(),
+            ));
+        }
+        // Intent is independent of bootstrap and local-model validity. Failed
+        // initial activation must still be repairable on this selected source.
+        transaction.record_explicit_workspace_selection(
+            catalog,
+            sources,
+            &explicit_request.evidence,
+            explicit_request,
+        )?;
+        let (shipped, release_selection, release_bundle_witness, leases) =
+            bootstrap(catalog).map_err(WorkspaceActivationError::ShippedModels)?;
+        sources.intrinsic_shipped_models = shipped;
+        let acquired = (|| {
+            let registration = match sources.workspace_model_root.and_then(|model_root| {
+                workspace_model_source(transaction.workspace().analyzer().project(), model_root)
+                    .map(|source| (model_root, source))
+            }) {
+                Some((_, WorkspaceModelSource::Tree(project))) => register_project_semantic_models(
+                    project,
+                    catalog,
+                    WorkspaceSemanticModelOptions::default(),
+                )
+                .map_err(WorkspaceActivationError::WorkspaceModels)?,
+                Some((model_root, WorkspaceModelSource::Disk(disk_root))) => {
+                    crate::analyzer::semantic_model::authoring::register_workspace_semantic_models_for_root(
+                        disk_root,
+                        model_root,
+                        catalog,
+                        WorkspaceSemanticModelOptions::default(),
+                    )
+                    .map_err(WorkspaceActivationError::WorkspaceModels)?
+                }
+                None => WorkspaceSemanticModelRegistration::default(),
+            };
+            transaction.retain_catalog_prelude(
+                &registration.evidence,
+                release_selection.clone(),
+                release_bundle_witness.clone(),
+            )?;
+            let mut request = explicit_request.clone();
+            request.release_selection = release_selection.clone();
+            if shipped {
+                request
+                    .evidence
+                    .extend(workspace_bootstrap_evidence(transaction.workspace()));
+            }
+            request.evidence.extend_from_slice(&registration.evidence);
+            request.evidence.sort();
+            request.evidence.dedup();
+            let outcome = transaction.acquire_active_semantic_models_validated(
+                catalog,
+                &request,
+                &transaction.cancellation(),
+                |outcome| {
+                    if let crate::analyzer::semantic_model::SemanticModelRuntimeOutcome::Ready {
+                        active,
+                        ..
+                    } = outcome
+                        && let Some(inactive) =
+                            crate::analyzer::semantic_model::workspace_semantic_models_not_active(
+                                &registration.models,
+                                active,
+                            )
+                            .first()
+                    {
+                        return Err(WorkspaceActivationError::ShippedModels(format!(
+                            "workspace semantic model {} did not activate: {:?}",
+                            inactive.model.path,
+                            active.activation_report(),
+                        )));
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok::<_, WorkspaceActivationError>((registration, outcome))
+        })();
+        catalog.release_leases(&leases)?;
+        let (registration, outcome) = acquired?;
+        Ok(WorkspacePacksActivation {
+            activation_read: transaction.read(),
+            ecosystems: vec![],
+            workspace_models: registration.models,
+            registration_evidence: registration.evidence,
+            release_selection,
+            release_bundle_witness,
+            outcome: DependencyPackActivationOutcome {
+                ecosystems: vec![],
+                runtime: Some(outcome),
+                diagnostic_refresh_required: false,
+            },
+        })
+    })();
+    if let Err(error) = &result {
+        transaction.setup_failed(error);
+    }
+    result
 }
 
 /// Activate the document's configured ecosystems on `workspace` (#1868).
@@ -1017,6 +1289,54 @@ fn owned_catalog_matches_file(owned: &WorkspaceActivationCatalog) -> bool {
         .is_ok_and(|database| database == owned.database)
 }
 
+/// Where a document-configured catalog lives. A tree-backed project's `root()`
+/// is a synthetic spelling that names no directory, so a catalog configured
+/// beneath it resolves against the host's root; a tree with no host root has
+/// nowhere to put one, and that is refused rather than opened at the synthetic
+/// path. A catalog root that is not the project's own (a diff-base export, for
+/// example) is a plain directory.
+fn explicit_catalog_path(
+    workspace: &WorkspaceAnalyzer,
+    catalog_root: &Path,
+    relative: &Path,
+) -> Result<PathBuf, CatalogError> {
+    let project = workspace.analyzer().project();
+    match project.host_external_context() {
+        Some(host) if catalog_root == project.root() => host
+            .host_root
+            .as_deref()
+            .map(|host_root| host_root.join(relative))
+            .ok_or_else(|| CatalogError::Io {
+                operation: "resolve the configured catalog",
+                source: std::io::Error::other(format!(
+                    "the tree-backed project has no host root to resolve the configured catalog `{}` against",
+                    relative.display()
+                )),
+            }),
+        _ => Ok(catalog_root.join(relative)),
+    }
+}
+
+/// Open the catalog configured by `config` (resolving against the host root for
+/// tree-backed projects), or the ambient workspace catalog when `config` does
+/// not name one.
+pub fn open_workspace_semantic_pack_catalog(
+    workspace: &WorkspaceAnalyzer,
+    catalog_root: &Path,
+    config: Option<&WorkspacePacksConfig>,
+    mode: CatalogOpenMode,
+    options: CatalogOptions,
+) -> Result<SemanticPackCatalog, CatalogError> {
+    match config.and_then(WorkspacePacksConfig::catalog) {
+        Some(relative) => SemanticPackCatalog::open(
+            &explicit_catalog_path(workspace, catalog_root, relative)?,
+            mode,
+            options,
+        ),
+        None => open_ambient_semantic_pack_catalog(workspace, catalog_root, options),
+    }
+}
+
 fn owned_catalog(
     owned: &mut Option<WorkspaceActivationCatalog>,
     workspace: &WorkspaceAnalyzer,
@@ -1032,18 +1352,13 @@ fn owned_catalog(
         // not replacement of that file. Close the old owner before reopening.
         *owned = None;
         let _scope = crate::profiling::scope("semantic_pack.open_catalog");
-        let catalog = match config.and_then(WorkspacePacksConfig::catalog) {
-            Some(relative) => SemanticPackCatalog::open(
-                &catalog_root.join(relative),
-                CatalogOpenMode::ReadWrite,
-                CatalogOptions::default(),
-            )?,
-            None => open_ambient_semantic_pack_catalog(
-                workspace,
-                catalog_root,
-                CatalogOptions::default(),
-            )?,
-        };
+        let catalog = open_workspace_semantic_pack_catalog(
+            workspace,
+            catalog_root,
+            config,
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )?;
         // The primary catalog file is native-path capable; Connection::path()
         // exposes only UTF-8 and cannot represent every supported root.
         let database_path = catalog.root().join("catalog.db");
@@ -1264,12 +1579,104 @@ pub fn invalidate_registered_workspace_activation_sources_if_release_changed(
     Ok(())
 }
 
-/// The workspace-model root an activation actually uses: the root, when its
-/// `.bifrost/semantic-models` directory exists.
-fn effective_workspace_model_root(root: Option<&Path>) -> Option<&Path> {
-    root.filter(|root| {
-        std::fs::symlink_metadata(root.join(WORKSPACE_SEMANTIC_MODEL_DIRECTORY)).is_ok()
-    })
+/// Where one activation reads the reviewed `.bifrost/semantic-models/` from.
+enum WorkspaceModelSource<'a> {
+    /// The tree-backed project's own members, read through the project.
+    Tree(&'a dyn Project),
+    /// A directory on disk: `<root>/.bifrost/semantic-models`.
+    Disk(&'a Path),
+}
+
+/// The source of the reviewed workspace-local models for `model_root`, or
+/// `None` when no such directory exists. Presence of the directory is the whole
+/// opt-in, and asking costs one stat or one tree lookup.
+///
+/// A tree-backed project's own root is answered from the tree first, so a
+/// directory on the ambient disk at the synthetic root spelling can never stand
+/// in for it. When the tree has no answer, or is a subset view that cannot list
+/// the directory, the host's own checkout (`host_root`) is the only other place
+/// the models can live -- and only when the host allows a workspace fallback
+/// (`HostExternalContext::allows_host_workspace_fallback`). A committed revision
+/// image is tree-only: an absent directory has no models, and a subset view
+/// stays on the tree so discovery reports it incomplete instead of certifying a
+/// listing it cannot see. Any other root (a diff-base export, for example) is a
+/// plain directory on disk. `host_config_dir` relocates configuration documents
+/// only; it does not move this directory.
+fn workspace_model_source<'a>(
+    project: &'a dyn Project,
+    model_root: &'a Path,
+) -> Option<WorkspaceModelSource<'a>> {
+    use brokk_bifrost_core::analyzer::project::ProjectBuildAuthority;
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+
+    let disk = |root: &'a Path| {
+        std::fs::symlink_metadata(root.join(WORKSPACE_SEMANTIC_MODEL_DIRECTORY))
+            .is_ok()
+            .then_some(WorkspaceModelSource::Disk(root))
+    };
+    // An explicit-source scoped image narrows source enumeration to selected
+    // files while retaining the full pinned revision as build authority, so
+    // model discovery consults that full project rather than the source subset.
+    let model_project = match project.build_authority() {
+        ProjectBuildAuthority::Full { project: full, .. } => full,
+        _ => project,
+    };
+    let Some(host) = model_project.host_external_context() else {
+        return disk(model_root);
+    };
+    if model_root != model_project.root() {
+        return disk(model_root);
+    }
+    match model_project.observe_directory(Path::new(WORKSPACE_SEMANTIC_MODEL_DIRECTORY)) {
+        WorkspacePathKind::Absent => {
+            if host.allows_host_workspace_fallback() {
+                host.host_root.as_deref().and_then(disk)
+            } else {
+                None
+            }
+        }
+        WorkspacePathKind::Indeterminate => {
+            if host.allows_host_workspace_fallback() {
+                host.host_root.as_deref().and_then(disk)
+            } else {
+                // Preserve the tree as the discovery source so its incomplete
+                // observation becomes the existing directory-unreadable
+                // diagnostic instead of silently disabling workspace models.
+                Some(WorkspaceModelSource::Tree(model_project))
+            }
+        }
+        WorkspacePathKind::Directory
+        | WorkspacePathKind::File
+        | WorkspacePathKind::Other
+        | WorkspacePathKind::Refused => {
+            // A subset view lists only the files it admits, so its listing of
+            // the models directory proves nothing: the host's own checkout is
+            // the route as before. A tree-only host must not take that route;
+            // with no host route the tree source stays, and discovery reports
+            // that it cannot see the directory.
+            if host.allows_host_workspace_fallback()
+                && model_project.coverage().subset().is_some()
+                && let Some(host_disk) = host.host_root.as_deref().and_then(disk)
+            {
+                return Some(host_disk);
+            }
+            Some(WorkspaceModelSource::Tree(model_project))
+        }
+    }
+}
+
+/// Whether activation can discover workspace-local semantic models.
+pub fn workspace_models_present(project: &dyn Project) -> bool {
+    workspace_model_source(project, project.root()).is_some()
+}
+
+/// The workspace-model root an activation actually uses: the root, when the
+/// reviewed models' directory exists.
+fn effective_workspace_model_root<'a>(
+    workspace: &'a WorkspaceAnalyzer,
+    root: Option<&'a Path>,
+) -> Option<&'a Path> {
+    root.filter(|root| workspace_model_source(workspace.analyzer().project(), root).is_some())
 }
 
 /// run_policy's activation of a workspace whose session registered its Full
@@ -1343,8 +1750,8 @@ pub fn activate_registered_workspace_sources(
         Some("release_bundle_witness")
     } else if registered.config.as_deref() != config {
         Some("packs_document")
-    } else if effective_workspace_model_root(registered.workspace_model_root.as_deref())
-        != effective_workspace_model_root(workspace_model_root)
+    } else if effective_workspace_model_root(workspace, registered.workspace_model_root.as_deref())
+        != effective_workspace_model_root(workspace, workspace_model_root)
     {
         Some("workspace_model_root")
     } else if shipped_evidence(&registered.additional_evidence)
@@ -1363,17 +1770,64 @@ pub fn activate_registered_workspace_sources(
     let catalog = Arc::clone(&owned_catalog.catalog);
     let registered = registered.clone();
     crate::profiling::note("semantic_pack.policy_owner_activation used=session_sources");
+    let sources = WorkspaceActivationSources {
+        catalog_root: &registered.catalog_root,
+        workspace_model_root: registered.workspace_model_root.as_deref(),
+        config: registered.config.as_deref(),
+        intrinsic_shipped_models: false,
+    };
+    if cancellation.is_cancelled() {
+        return Some(Err(CatalogError::Cancelled.into()));
+    }
+    let activation = match workspace.begin_semantic_model_activation_cancellable(
+        None,
+        Some(cancellation),
+        || {},
+    ) {
+        Ok(activation) => activation,
+        Err(error) => return Some(Err(error.into())),
+    };
+    if let Some(selected) = workspace
+        .analyzer()
+        .snapshot_caches()
+        .and_then(|c| c.semantic_models().selected_catalog_source())
+        .filter(|selected| selected.matches_catalog(&catalog))
+    {
+        activation.begin_selection();
+        let result = catalog
+            .with_activation_publication(|receipt| {
+                activation
+                    .remember_catalog_source(selected)
+                    .map_err(WorkspaceActivationError::from)
+                    .and_then(|()| {
+                        activate_selected_workspace_semantic_sources_in_catalog_with_handoff_owned(
+                            receipt,
+                            workspace,
+                            &activation,
+                            analyzer_config,
+                            &catalog,
+                            sources,
+                            &registered.additional_evidence,
+                            &registered.release_selection,
+                            cancellation,
+                            &DependencyPackEcosystem::ALL,
+                            None,
+                        )
+                    })
+            })
+            .map_err(WorkspaceActivationError::from)
+            .and_then(|result| result);
+        if let Err(error) = &result {
+            activation.setup_failed(error);
+        }
+        return Some(result);
+    }
     Some(
         activate_selected_workspace_semantic_sources_in_catalog_for_release(
-            workspace,
+            &activation,
             analyzer_config,
             &catalog,
-            WorkspaceActivationSources {
-                catalog_root: &registered.catalog_root,
-                workspace_model_root: registered.workspace_model_root.as_deref(),
-                config: registered.config.as_deref(),
-                intrinsic_shipped_models: false,
-            },
+            sources,
             &registered.additional_evidence,
             &registered.release_selection,
             cancellation,
@@ -1407,9 +1861,8 @@ pub fn activate_workspace_semantic_sources(
     cancellation: &crate::CancellationToken,
 ) -> Result<Option<WorkspacePacksActivation>, WorkspaceActivationError> {
     let ecosystems = workspace_pack_ecosystems(workspace, sources.config);
-    let workspace_models_present = sources.workspace_model_root.is_some_and(|root| {
-        std::fs::symlink_metadata(root.join(WORKSPACE_SEMANTIC_MODEL_DIRECTORY)).is_ok()
-    });
+    let workspace_models_present =
+        effective_workspace_model_root(workspace, sources.workspace_model_root).is_some();
     if ecosystems.is_empty() && !workspace_models_present && !sources.intrinsic_shipped_models {
         return Ok(None);
     }
@@ -1449,10 +1902,20 @@ pub fn open_ambient_semantic_pack_catalog(
     let persistent_cache_requested = [SEMANTIC_PACK_CACHE_ROOT_ENV, CACHE_DIR_ENV, CACHE_ROOT_ENV]
         .into_iter()
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-    let catalog = if workspace.persisted_store_path().is_none() && !persistent_cache_requested {
-        SemanticPackCatalog::open_ephemeral(options)?
+    // A tree-backed project's `root()` is a synthetic spelling, not a cache
+    // namespace: its catalog lives beside its persistence root, and one with
+    // no persistence root has no durable catalog.
+    let project = workspace.analyzer().project();
+    let catalog_root = if project.host_external_context().is_some() {
+        project.persistence_root()
     } else {
-        open_default_semantic_pack_catalog(workspace_root, options)?
+        Some(workspace_root)
+    };
+    let catalog = match catalog_root {
+        Some(root) if workspace.persisted_store_path().is_some() || persistent_cache_requested => {
+            open_default_semantic_pack_catalog(root, options)?
+        }
+        _ => SemanticPackCatalog::open_ephemeral(options)?,
     };
     Ok(catalog)
 }
@@ -1543,8 +2006,13 @@ pub fn activate_selected_workspace_semantic_sources_in_catalog(
     cancellation: &crate::CancellationToken,
     selected_ecosystems: &[DependencyPackEcosystem],
 ) -> Result<Option<WorkspacePacksActivation>, WorkspaceActivationError> {
+    if cancellation.is_cancelled() {
+        return Err(CatalogError::Cancelled.into());
+    }
+    let transaction =
+        workspace.begin_semantic_model_activation_cancellable(None, Some(cancellation), || {})?;
     activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
-        workspace,
+        &transaction,
         analyzer_config,
         catalog,
         sources,
@@ -1559,8 +2027,8 @@ pub fn activate_selected_workspace_semantic_sources_in_catalog(
 /// optionally reusing verified discovery receipts handed over from the
 /// installed stage of the same warm.
 #[allow(clippy::too_many_arguments)]
-pub fn activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
-    workspace: &WorkspaceAnalyzer,
+pub fn activate_selected_workspace_semantic_sources_in_catalog_with_handoff<'a>(
+    workspace: impl Into<super::workspace::SemanticModelActivationTransaction<'a>>,
     analyzer_config: &AnalyzerConfig,
     catalog: &SemanticPackCatalog,
     sources: WorkspaceActivationSources<'_>,
@@ -1586,8 +2054,8 @@ pub fn activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
 /// carrying an explicit host startup release selection from an earlier
 /// bootstrap call alongside any staged discovery handoff (#14481).
 #[allow(clippy::too_many_arguments)]
-pub fn activate_selected_workspace_semantic_sources_in_catalog_for_release(
-    workspace: &WorkspaceAnalyzer,
+pub fn activate_selected_workspace_semantic_sources_in_catalog_for_release<'a>(
+    workspace: impl Into<super::workspace::SemanticModelActivationTransaction<'a>>,
     analyzer_config: &AnalyzerConfig,
     catalog: &SemanticPackCatalog,
     sources: WorkspaceActivationSources<'_>,
@@ -1597,18 +2065,189 @@ pub fn activate_selected_workspace_semantic_sources_in_catalog_for_release(
     selected_ecosystems: &[DependencyPackEcosystem],
     discovery_handoff: Option<super::workspace::StagedDependencyDiscoveryHandoff>,
 ) -> Result<Option<WorkspacePacksActivation>, WorkspaceActivationError> {
+    if cancellation.is_cancelled() {
+        return Err(CatalogError::Cancelled.into());
+    }
+    let activation = workspace.into();
+    let workspace = activation.workspace();
+    let source = activation.staged_catalog_source();
+    let capability = activation.staged_catalog_capability();
+    let can_retry = workspace_publication_kind(selected_ecosystems)
+        == super::workspace::DependencyPackPublicationKind::Full
+        && discovery_handoff.is_none();
+    let mut discovery_handoff = discovery_handoff;
+    let mut attempt = 0;
+    let result = loop {
+        if cancellation.is_cancelled() || activation.cancellation().is_cancelled() {
+            break Err(CatalogError::Cancelled.into());
+        }
+        activation.begin_selection();
+        let result = (|| {
+            if attempt > 0 {
+                if let Some(source) = &source {
+                    activation.remember_catalog_source(Arc::clone(source))?;
+                }
+                if let Some(capability) = &capability {
+                    activation.retain_catalog_capability(Arc::clone(capability))?;
+                }
+            }
+            catalog
+        .with_activation_publication(|receipt| {
+            activation
+                .ensure_workspace_source(
+                    catalog,
+                    analyzer_config,
+                    sources,
+                    additional_evidence,
+                    explicit_release_selection,
+                    selected_ecosystems,
+                    workspace_publication_kind(selected_ecosystems),
+                )
+                .map_err(WorkspaceActivationError::from)
+                .and_then(|()| {
+                    activation.with_workspace_operation(
+                        |analyzer_config, sources, additional_evidence| {
+                            activate_selected_workspace_semantic_sources_in_catalog_with_handoff_owned(
+                                receipt,
+                                workspace,
+                                &activation,
+                                analyzer_config,
+                                catalog,
+                                sources,
+                                additional_evidence,
+                                explicit_release_selection,
+                                cancellation,
+                                selected_ecosystems,
+                                discovery_handoff.take(),
+                            )
+                        },
+                    )
+                })
+        })
+        .map_err(WorkspaceActivationError::from)
+        .and_then(|result| result)
+        })();
+        if result.is_err()
+            && (cancellation.is_cancelled() || activation.cancellation().is_cancelled())
+        {
+            break Err(CatalogError::Cancelled.into());
+        }
+        if matches!(
+            &result,
+            Err(WorkspaceActivationError::Catalog(
+                CatalogError::ConcurrentCatalogChange
+            ))
+        ) && can_retry
+            && attempt < 2
+        {
+            attempt += 1;
+            if !activation.restore_committed_selection() {
+                break Err(CatalogError::Cancelled.into());
+            }
+            continue;
+        }
+        break result;
+    };
+
+    if let Err(error) = &result {
+        activation.setup_failed(error);
+    }
+    result
+}
+
+fn workspace_publication_kind(
+    selected: &[DependencyPackEcosystem],
+) -> super::workspace::DependencyPackPublicationKind {
+    if DependencyPackEcosystem::ALL
+        .iter()
+        .all(|ecosystem| selected.contains(ecosystem))
+    {
+        super::workspace::DependencyPackPublicationKind::Full
+    } else {
+        super::workspace::DependencyPackPublicationKind::Subset
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn activate_selected_workspace_semantic_sources_in_catalog_with_handoff_owned(
+    receipt: &ActivationPublicationReceipt<'_>,
+    workspace: &WorkspaceAnalyzer,
+    transaction: &super::workspace::SemanticModelActivationTransaction<'_>,
+    analyzer_config: &AnalyzerConfig,
+    catalog: &SemanticPackCatalog,
+    sources: WorkspaceActivationSources<'_>,
+    additional_evidence: &[SemanticModelActivationEvidence],
+    explicit_release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    cancellation: &crate::CancellationToken,
+    selected_ecosystems: &[DependencyPackEcosystem],
+    discovery_handoff: Option<super::workspace::StagedDependencyDiscoveryHandoff>,
+) -> Result<Option<WorkspacePacksActivation>, WorkspaceActivationError> {
+    let publication_kind = workspace_publication_kind(selected_ecosystems);
+    let bootstrap = sources
+        .intrinsic_shipped_models
+        .then(|| transaction.bootstrap_selection(sources.config));
+    let coverage = bootstrap
+        .as_ref()
+        .map_or(&ReleaseCoverage::WholeRelease, |b| &b.coverage);
+
     let before = catalog.cache_identity()?;
-    let Some(prelude) = workspace_activation_prelude(
+    let eligible = transaction.selected_source_ecosystems(selected_ecosystems)?;
+    let effective_config =
+        activation_config_with_source_toolchains(workspace, analyzer_config, sources.config);
+    let prelude = workspace_activation_prelude(
         workspace,
         catalog,
         &sources,
         additional_evidence,
         explicit_release_selection,
-        &ReleaseCoverage::WholeRelease,
-        selected_ecosystems,
-    )?
-    else {
-        return Ok(None);
+        coverage,
+        bootstrap.as_ref().map(|b| b.evidence.as_slice()),
+        &eligible,
+    )?;
+    let prelude = match prelude {
+        Some(prelude) => prelude,
+        None => {
+            #[cfg(test)]
+            if let Some(caches) = workspace.analyzer().snapshot_caches() {
+                caches
+                    .semantic_models()
+                    .observe_acquisition("empty prelude");
+            }
+            if cancellation.is_cancelled() {
+                return Err(CatalogError::Cancelled.into());
+            }
+
+            // The empty prelude covers discovery and pack inputs. Declared
+            // runtime providers are verified separately in the shared tail.
+            if publication_kind == super::workspace::DependencyPackPublicationKind::Full
+                && !transaction.needs_python_runtime_publication(&effective_config)
+            {
+                super::semantic_model::runtime::selected_catalog_read(
+                    receipt,
+                    workspace.analyzer(),
+                    catalog,
+                )?;
+                transaction.select_no_models(cancellation)?;
+                return Ok(None);
+            }
+            let (evidence, controls) = assemble_workspace_activation_evidence(
+                workspace,
+                &sources,
+                additional_evidence,
+                &[],
+                false,
+            );
+            WorkspaceActivationPrelude {
+                ecosystems: vec![],
+                workspace_models: vec![],
+                registration_evidence: vec![],
+                evidence,
+                controls,
+                release_selection: explicit_release_selection.clone(),
+                release_bundle_witness: None,
+                leases: vec![],
+            }
+        }
     };
     let WorkspaceActivationPrelude {
         ecosystems,
@@ -1617,58 +2256,59 @@ pub fn activate_selected_workspace_semantic_sources_in_catalog_for_release(
         evidence,
         controls,
         release_selection,
+        release_bundle_witness,
         leases,
     } = prelude;
-    let fresh_request =
-        semantic_model_activation_request(workspace, evidence, controls, release_selection.clone());
-    let activation = merge_carried_activation_request(
-        workspace,
-        fresh_request.clone().into(),
-        selected_ecosystems,
-    );
-    // An empty ecosystem list still resolves: the dependency loop simply has
-    // nothing to discover, and the request's workspace evidence is what
-    // selects. That keeps one code path for all routes.
-    let outcome = workspace.activate_dependency_packs_with_inputs(
-        &activation_config_with_source_toolchains(workspace, analyzer_config, sources.config),
-        &ecosystems,
-        DependencyPackWorkspaceContext {
-            catalog,
-            persistence: None,
-            activation: &activation.request,
-            limits: DependencyPackLimits::default(),
-            cancellation,
-        },
-        Some(&activation),
-        if DependencyPackEcosystem::ALL
-            .iter()
-            .all(|ecosystem| selected_ecosystems.contains(ecosystem))
+    with_released_activation_leases(catalog, &leases, || {
+        transaction.retain_catalog_prelude(
+            &registration_evidence,
+            release_selection.clone(),
+            release_bundle_witness.clone(),
+        )?;
+        let fresh_request =
+            transaction.selection_request(evidence, controls, release_selection.clone());
+        let activation = merge_carried_activation_request(
+            workspace,
+            fresh_request.clone().into(),
+            selected_ecosystems,
+        );
+        // An empty ecosystem list still resolves: the dependency loop simply has
+        // nothing to discover, and the request's workspace evidence is what
+        // selects. That keeps one code path for all routes.
+        let outcome = transaction.activate_dependency_packs_with_inputs_in_publication(
+            receipt,
+            &effective_config,
+            &ecosystems,
+            DependencyPackWorkspaceContext {
+                catalog,
+                persistence: None,
+                activation: &activation.request,
+                limits: DependencyPackLimits::default(),
+                cancellation,
+            },
+            Some(&activation),
+            publication_kind,
+            discovery_handoff,
+            Some(&fresh_request),
+        )?;
+        let after = catalog.cache_identity()?;
+        if before.sqlite_data_version != after.sqlite_data_version
+            && let Some(caches) = workspace.analyzer().snapshot_caches()
         {
-            super::workspace::DependencyPackPublicationKind::Full
-        } else {
-            super::workspace::DependencyPackPublicationKind::Subset
-        },
-        discovery_handoff,
-        Some(&fresh_request),
-    );
-    let after = catalog.cache_identity()?;
-    if before.sqlite_data_version != after.sqlite_data_version
-        && let Some(caches) = workspace.analyzer().snapshot_caches()
-    {
-        // Include prelude registration/selection reads in the external-writer
-        // check, not only dependency discovery and runtime publication.
-        caches.semantic_models().clear_dependency_activation();
-    }
-    catalog
-        .release_leases(&leases)
-        .map_err(WorkspaceActivationError::Catalog)?;
-    Ok(Some(WorkspacePacksActivation {
-        ecosystems,
-        workspace_models,
-        registration_evidence,
-        release_selection,
-        outcome,
-    }))
+            // Include prelude registration/selection reads in the external-writer
+            // check, not only dependency discovery and runtime publication.
+            caches.semantic_models().clear_dependency_activation();
+        }
+        Ok(Some(WorkspacePacksActivation {
+            activation_read: transaction.read(),
+            ecosystems,
+            workspace_models,
+            registration_evidence,
+            release_selection,
+            release_bundle_witness,
+            outcome,
+        }))
+    })
 }
 
 /// Keep verified siblings in a scoped activation while taking global settings
@@ -1684,19 +2324,40 @@ fn merge_carried_activation_request(
     {
         return fresh;
     }
+    let source = workspace
+        .analyzer()
+        .snapshot_caches()
+        .and_then(|caches| caches.semantic_models().operation_catalog_source());
+    let survives = |language: &str, ecosystem: &str| {
+        DependencyPackEcosystem::from_activation_evidence(language, ecosystem).is_none_or(
+            |ecosystem| {
+                source
+                    .as_ref()
+                    .is_none_or(|source| source.retains_dependency_ecosystem(ecosystem))
+            },
+        )
+    };
     if let Some(mut carried) = workspace.carried_activation_inputs() {
         carried.request.evidence.retain(|entry| {
-            !selected
-                .iter()
-                .any(|ecosystem| entry.ecosystem == ecosystem.label())
+            survives(&entry.language, &entry.ecosystem)
+                && !selected.iter().any(|ecosystem| {
+                    DependencyPackEcosystem::from_activation_evidence(
+                        &entry.language,
+                        &entry.ecosystem,
+                    ) == Some(*ecosystem)
+                })
         });
         carried
             .request
             .approximate_standard_libraries
             .retain(|entry| {
-                !selected
-                    .iter()
-                    .any(|ecosystem| entry.ecosystem == ecosystem.label())
+                survives(&entry.language, &entry.ecosystem)
+                    && !selected.iter().any(|ecosystem| {
+                        DependencyPackEcosystem::from_activation_evidence(
+                            &entry.language,
+                            &entry.ecosystem,
+                        ) == Some(*ecosystem)
+                    })
             });
         fresh.request.evidence.extend(carried.request.evidence);
         fresh
@@ -1736,8 +2397,13 @@ pub fn activate_installed_workspace_semantic_sources_in_catalog(
     additional_evidence: &[SemanticModelActivationEvidence],
     cancellation: &crate::CancellationToken,
 ) -> Result<Option<InstalledWorkspacePacksActivation>, WorkspaceActivationError> {
+    if cancellation.is_cancelled() {
+        return Err(CatalogError::Cancelled.into());
+    }
+    let transaction =
+        workspace.begin_semantic_model_activation_cancellable(None, Some(cancellation), || {})?;
     activate_selected_installed_workspace_semantic_sources_in_catalog(
-        workspace,
+        &transaction,
         analyzer_config,
         catalog,
         sources,
@@ -1747,8 +2413,8 @@ pub fn activate_installed_workspace_semantic_sources_in_catalog(
     )
 }
 
-pub fn activate_selected_installed_workspace_semantic_sources_in_catalog(
-    workspace: &WorkspaceAnalyzer,
+pub fn activate_selected_installed_workspace_semantic_sources_in_catalog<'a>(
+    workspace: impl Into<super::workspace::SemanticModelActivationTransaction<'a>>,
     analyzer_config: &AnalyzerConfig,
     catalog: &SemanticPackCatalog,
     sources: WorkspaceActivationSources<'_>,
@@ -1769,8 +2435,8 @@ pub fn activate_selected_installed_workspace_semantic_sources_in_catalog(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn activate_selected_installed_workspace_semantic_sources_in_catalog_for_release(
-    workspace: &WorkspaceAnalyzer,
+pub fn activate_selected_installed_workspace_semantic_sources_in_catalog_for_release<'a>(
+    workspace: impl Into<super::workspace::SemanticModelActivationTransaction<'a>>,
     analyzer_config: &AnalyzerConfig,
     catalog: &SemanticPackCatalog,
     sources: WorkspaceActivationSources<'_>,
@@ -1779,17 +2445,129 @@ pub fn activate_selected_installed_workspace_semantic_sources_in_catalog_for_rel
     cancellation: &crate::CancellationToken,
     selected_ecosystems: &[DependencyPackEcosystem],
 ) -> Result<Option<InstalledWorkspacePacksActivation>, WorkspaceActivationError> {
-    let Some(prelude) = workspace_activation_prelude(
+    if cancellation.is_cancelled() {
+        return Err(CatalogError::Cancelled.into());
+    }
+    let activation = workspace.into();
+    activation.begin_selection();
+    let workspace = activation.workspace();
+    let result = catalog
+        .with_activation_publication(|receipt| {
+            activation
+                .ensure_workspace_source(
+                    catalog,
+                    analyzer_config,
+                    sources,
+                    additional_evidence,
+                    explicit_release_selection,
+                    selected_ecosystems,
+                    workspace_publication_kind(selected_ecosystems),
+                )
+                .map_err(WorkspaceActivationError::from)
+                .and_then(|()| {
+                    activation.with_workspace_operation(
+                        |analyzer_config, sources, additional_evidence| {
+                            activate_selected_installed_workspace_semantic_sources_in_catalog_owned(
+                                receipt,
+                                workspace,
+                                &activation,
+                                analyzer_config,
+                                catalog,
+                                sources,
+                                additional_evidence,
+                                explicit_release_selection,
+                                cancellation,
+                                selected_ecosystems,
+                            )
+                        },
+                    )
+                })
+        })
+        .map_err(WorkspaceActivationError::from)
+        .and_then(|result| result);
+
+    if let Err(error) = &result {
+        activation.setup_failed(error);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn activate_selected_installed_workspace_semantic_sources_in_catalog_owned(
+    receipt: &ActivationPublicationReceipt<'_>,
+    workspace: &WorkspaceAnalyzer,
+    transaction: &super::workspace::SemanticModelActivationTransaction<'_>,
+    analyzer_config: &AnalyzerConfig,
+    catalog: &SemanticPackCatalog,
+    sources: WorkspaceActivationSources<'_>,
+    additional_evidence: &[SemanticModelActivationEvidence],
+    explicit_release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    cancellation: &crate::CancellationToken,
+    selected_ecosystems: &[DependencyPackEcosystem],
+) -> Result<Option<InstalledWorkspacePacksActivation>, WorkspaceActivationError> {
+    let publication_kind = workspace_publication_kind(selected_ecosystems);
+    let bootstrap = sources
+        .intrinsic_shipped_models
+        .then(|| transaction.bootstrap_selection(sources.config));
+    let coverage = bootstrap
+        .as_ref()
+        .map_or(&ReleaseCoverage::WholeRelease, |b| &b.coverage);
+
+    let eligible = transaction.selected_source_ecosystems(selected_ecosystems)?;
+    let effective_config =
+        activation_config_with_source_toolchains(workspace, analyzer_config, sources.config);
+    let prelude = workspace_activation_prelude(
         workspace,
         catalog,
         &sources,
         additional_evidence,
         explicit_release_selection,
-        &ReleaseCoverage::WholeRelease,
-        selected_ecosystems,
-    )?
-    else {
-        return Ok(None);
+        coverage,
+        bootstrap.as_ref().map(|b| b.evidence.as_slice()),
+        &eligible,
+    )?;
+    let prelude = match prelude {
+        Some(prelude) => prelude,
+        None => {
+            #[cfg(test)]
+            if let Some(caches) = workspace.analyzer().snapshot_caches() {
+                caches
+                    .semantic_models()
+                    .observe_acquisition("empty prelude");
+            }
+            if cancellation.is_cancelled() {
+                return Err(CatalogError::Cancelled.into());
+            }
+
+            if publication_kind == super::workspace::DependencyPackPublicationKind::Full
+                && !transaction.needs_python_runtime_publication(&effective_config)
+            {
+                super::semantic_model::runtime::selected_catalog_read(
+                    receipt,
+                    workspace.analyzer(),
+                    catalog,
+                )?;
+                transaction.select_no_models(cancellation)?;
+                return Ok(None);
+            }
+            let (evidence, controls) = assemble_workspace_activation_evidence(
+                workspace,
+                &sources,
+                additional_evidence,
+                &[],
+                false,
+            );
+            WorkspaceActivationPrelude {
+                ecosystems: vec![],
+                workspace_models: vec![],
+                registration_evidence: vec![],
+                evidence,
+                controls,
+                release_selection: explicit_release_selection.clone(),
+                release_bundle_witness: None,
+                leases: vec![],
+            }
+        }
     };
     let WorkspaceActivationPrelude {
         ecosystems,
@@ -1798,48 +2576,62 @@ pub fn activate_selected_installed_workspace_semantic_sources_in_catalog_for_rel
         evidence,
         controls,
         release_selection,
+        release_bundle_witness,
         leases,
     } = prelude;
-    let activation = merge_carried_activation_request(
-        workspace,
-        semantic_model_activation_request(workspace, evidence, controls, release_selection.clone())
-            .into(),
-        selected_ecosystems,
-    );
-    let installed = workspace.activate_installed_dependency_packs_with_inputs(
-        &activation_config_with_source_toolchains(workspace, analyzer_config, sources.config),
-        &ecosystems,
-        DependencyPackWorkspaceContext {
-            catalog,
-            persistence: None,
-            activation: &activation.request,
-            limits: DependencyPackLimits::default(),
-            cancellation,
-        },
-        Some(&activation),
-        if DependencyPackEcosystem::ALL
-            .iter()
-            .all(|ecosystem| selected_ecosystems.contains(ecosystem))
-        {
-            super::workspace::DependencyPackPublicationKind::Full
-        } else {
-            super::workspace::DependencyPackPublicationKind::Subset
-        },
-    );
-    catalog
-        .release_leases(&leases)
-        .map_err(WorkspaceActivationError::Catalog)?;
-    Ok(Some(InstalledWorkspacePacksActivation {
-        activation: WorkspacePacksActivation {
-            ecosystems,
-            workspace_models,
-            registration_evidence,
-            release_selection,
-            outcome: installed.outcome,
-        },
-        pending: installed.pending,
-        discovery_handoff: installed.discovery_handoff,
-    }))
+    with_released_activation_leases(catalog, &leases, || {
+        transaction.retain_catalog_prelude(
+            &registration_evidence,
+            release_selection.clone(),
+            release_bundle_witness.clone(),
+        )?;
+        let activation = merge_carried_activation_request(
+            workspace,
+            transaction
+                .selection_request(evidence, controls, release_selection.clone())
+                .into(),
+            selected_ecosystems,
+        );
+        let installed = transaction.activate_installed_dependency_packs_with_inputs_in_publication(
+            receipt,
+            &effective_config,
+            &ecosystems,
+            DependencyPackWorkspaceContext {
+                catalog,
+                persistence: None,
+                activation: &activation.request,
+                limits: DependencyPackLimits::default(),
+                cancellation,
+            },
+            Some(&activation),
+            publication_kind,
+        );
+        Ok(Some(InstalledWorkspacePacksActivation {
+            activation: WorkspacePacksActivation {
+                activation_read: transaction.read(),
+                ecosystems,
+                workspace_models,
+                registration_evidence,
+                release_selection,
+                release_bundle_witness,
+                outcome: installed.outcome,
+            },
+            pending: installed.pending,
+            discovery_handoff: installed.discovery_handoff,
+        }))
+    })
+}
+
+/// Bootstrap leases protect preparation only. Release them on every Result
+/// exit, including revision refusal and failures while checking catalog state.
+fn with_released_activation_leases<T>(
+    catalog: &SemanticPackCatalog,
+    leases: &[crate::analyzer::semantic_model::CatalogLeaseToken],
+    operation: impl FnOnce() -> Result<T, WorkspaceActivationError>,
+) -> Result<T, WorkspaceActivationError> {
+    let result = operation();
+    catalog.release_leases(leases)?;
+    result
 }
 
 /// The sources every workspace activation transaction assembles the same way:
@@ -1853,10 +2645,11 @@ struct WorkspaceActivationPrelude {
     evidence: Vec<SemanticModelActivationEvidence>,
     controls: Vec<SemanticModelActivationControl>,
     release_selection: crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    release_bundle_witness: Option<ReleaseBundleWitness>,
     leases: Vec<crate::analyzer::semantic_model::CatalogLeaseToken>,
 }
 
-fn semantic_model_activation_request(
+pub(crate) fn semantic_model_activation_request(
     workspace: &WorkspaceAnalyzer,
     evidence: Vec<SemanticModelActivationEvidence>,
     controls: Vec<SemanticModelActivationControl>,
@@ -1879,6 +2672,7 @@ fn semantic_model_activation_request(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn workspace_activation_prelude(
     workspace: &WorkspaceAnalyzer,
     catalog: &SemanticPackCatalog,
@@ -1886,19 +2680,28 @@ fn workspace_activation_prelude(
     additional_evidence: &[SemanticModelActivationEvidence],
     explicit_release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
     coverage: &ReleaseCoverage,
+    bootstrap_evidence: Option<&[SemanticModelActivationEvidence]>,
     selected_ecosystems: &[DependencyPackEcosystem],
 ) -> Result<Option<WorkspaceActivationPrelude>, WorkspaceActivationError> {
-    let mut ecosystems = workspace_pack_ecosystems(workspace, sources.config);
-    ecosystems.retain(|ecosystem| selected_ecosystems.contains(ecosystem));
+    let languages = workspace.analyzer().languages();
+    let ecosystems = selected_ecosystems
+        .iter()
+        .copied()
+        .filter(|ecosystem| {
+            ecosystem
+                .languages()
+                .iter()
+                .any(|language| languages.contains(language))
+        })
+        .collect::<Vec<_>>();
     // Does this workspace opt into the reviewed route at all? Presence of the
     // directory is the whole opt-in, and asking costs one stat. Discovery
     // asks again and properly, rejecting a symlink or a non-directory; an
     // absent directory reaches the same answer either way, so nothing is
     // weakened by asking early. What it buys is not opening a catalog for a
     // workspace that has nothing to put in one.
-    let workspace_model_root = sources.workspace_model_root.filter(|root| {
-        std::fs::symlink_metadata(root.join(WORKSPACE_SEMANTIC_MODEL_DIRECTORY)).is_ok()
-    });
+    let workspace_model_root =
+        effective_workspace_model_root(workspace, sources.workspace_model_root);
     // Nothing to publish when the caller selected no dependency, workspace,
     // host-evidence, or intrinsic route.
     if ecosystems.is_empty()
@@ -1908,7 +2711,7 @@ fn workspace_activation_prelude(
     {
         return Ok(None);
     }
-    let (shipped_models, release_selection, leases) = {
+    let (shipped_models, release_selection, release_bundle_witness, leases) = {
         let _scope = crate::profiling::scope("semantic_pack.bootstrap_shipped_models");
         if sources.intrinsic_shipped_models {
             // The leases stay held until activation returns; the callers of
@@ -1916,15 +2719,21 @@ fn workspace_activation_prelude(
             match bootstrap_semantic_model_catalog(catalog, coverage)
                 .map_err(WorkspaceActivationError::ShippedModels)?
             {
-                Some(outcome) => (true, outcome.release_selection, outcome.leases),
+                Some(outcome) => (
+                    true,
+                    outcome.release_selection,
+                    outcome.release_bundle_witness,
+                    outcome.leases,
+                ),
                 None => (
                     false,
                     crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+                    None,
                     Vec::new(),
                 ),
             }
         } else {
-            (false, explicit_release_selection.clone(), Vec::new())
+            (false, explicit_release_selection.clone(), None, Vec::new())
         }
     };
     // The reviewed workspace-local models join the same catalog handle and the
@@ -1932,12 +2741,23 @@ fn workspace_activation_prelude(
     // compile, or registration failure aborts the transaction: a checked-in
     // model that quietly fails to load would decide verdicts by its absence
     // (#2493).
-    let registration = match workspace_model_root {
-        Some(model_root) => register_workspace_semantic_models(
-            model_root,
+    let registration = match workspace_model_root.and_then(|model_root| {
+        workspace_model_source(workspace.analyzer().project(), model_root)
+            .map(|source| (model_root, source))
+    }) {
+        Some((_, WorkspaceModelSource::Tree(project))) => register_project_semantic_models(
+            project,
             catalog,
             WorkspaceSemanticModelOptions::default(),
         ),
+        Some((model_root, WorkspaceModelSource::Disk(disk_root))) => {
+            crate::analyzer::semantic_model::authoring::register_workspace_semantic_models_for_root(
+                disk_root,
+                model_root,
+                catalog,
+                WorkspaceSemanticModelOptions::default(),
+            )
+        }
         None => Ok(WorkspaceSemanticModelRegistration::default()),
     };
     let registration = match registration {
@@ -1959,12 +2779,16 @@ fn workspace_activation_prelude(
             .map_err(WorkspaceActivationError::Catalog)?;
         return Ok(None);
     }
+    let mut selected_evidence = additional_evidence.to_vec();
+    if shipped_models {
+        selected_evidence.extend_from_slice(bootstrap_evidence.unwrap_or(&[]));
+    }
     let (evidence, controls) = assemble_workspace_activation_evidence(
         workspace,
         sources,
-        additional_evidence,
+        &selected_evidence,
         &registration.evidence,
-        shipped_models,
+        false,
     );
     Ok(Some(WorkspaceActivationPrelude {
         ecosystems,
@@ -1973,6 +2797,7 @@ fn workspace_activation_prelude(
         evidence,
         controls,
         release_selection,
+        release_bundle_witness,
         leases,
     }))
 }
@@ -2185,6 +3010,38 @@ pub struct WorkspaceUpdateActivationContext<'a> {
 }
 
 impl WorkspaceUpdateActivationContext<'_> {
+    /// Fresh caller intent, before registration and discovery add derived
+    /// evidence to the aggregate request. Use the same slice projection as
+    /// initial source selection. Only the committed question scope is reused;
+    /// every slot's configuration and caller evidence come from fresh inputs.
+    pub(crate) fn prospective_dependency_slices(
+        &self,
+        workspace: &WorkspaceAnalyzer,
+        questions: &[DependencyPackEcosystem],
+    ) -> Vec<super::semantic_model::runtime::SelectedDependencyActivationInputs> {
+        let shipped =
+            self.sources.intrinsic_shipped_models && semantic_model_catalog_bootstrap_configured();
+        let (evidence, controls) = assemble_workspace_activation_evidence(
+            workspace,
+            &self.sources,
+            self.additional_evidence,
+            &[],
+            shipped,
+        );
+        let request = semantic_model_activation_request(
+            workspace,
+            evidence,
+            controls,
+            self.release_selection.clone(),
+        );
+        selected_catalog::workspace_dependency_slices(
+            &self.activation_config(workspace),
+            questions,
+            &request,
+            None,
+        )
+    }
+
     /// The inputs a Full activation of `workspace` starts from before
     /// discovery, as `activate_selected_workspace_semantic_sources_in_catalog_with_handoff`
     /// assembles them.
@@ -2246,7 +3103,7 @@ pub struct WorkspaceActivationUpdateSource {
     release_selection: crate::analyzer::semantic_model::SemanticModelReleaseSelection,
     bundle_witness: Option<ReleaseBundleWitness>,
     configured_catalog: Option<PathBuf>,
-    database: same_file::Handle,
+    database: std::sync::Arc<same_file::Handle>,
     _charge: brokk_bifrost_core::retention_budget::AllocationCharge,
 }
 
@@ -2304,12 +3161,39 @@ impl WorkspaceActivationUpdateSource {
             registration_evidence,
             release_selection,
             bundle_witness,
-            database,
+            database: std::sync::Arc::new(database),
             _charge: charge,
             configured_catalog: config
                 .and_then(WorkspacePacksConfig::catalog)
                 .map(Path::to_path_buf),
         })
+    }
+
+    pub(crate) fn with_activation_prelude(
+        &self,
+        registration_evidence: Vec<SemanticModelActivationEvidence>,
+        release_selection: crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+        bundle_witness: Option<ReleaseBundleWitness>,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Self {
+        let bundle_witness = bundle_witness
+            .or_else(|| self.bundle_witness.clone())
+            .or_else(|| ReleaseBundleWitness::capture(None));
+        let bytes = std::mem::size_of::<Self>()
+            + format!("{registration_evidence:?}").len().saturating_mul(8)
+            + format!("{release_selection:?}").len().saturating_mul(8)
+            + format!("{bundle_witness:?}").len().saturating_mul(8);
+        Self {
+            catalog: std::sync::Arc::clone(&self.catalog),
+            registration_evidence,
+            release_selection,
+            bundle_witness,
+            configured_catalog: self.configured_catalog.clone(),
+            database: std::sync::Arc::clone(&self.database),
+            _charge: brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                budget, bytes,
+            ),
+        }
     }
 
     pub fn context<'a>(
@@ -2329,7 +3213,7 @@ impl WorkspaceActivationUpdateSource {
             || current_bundle_witness.is_none()
             || current_bundle_witness != self.bundle_witness
             || !same_file::Handle::from_path(self.catalog.root().join("catalog.db"))
-                .is_ok_and(|database| database == self.database)
+                .is_ok_and(|database| database == *self.database)
             || self
                 .catalog
                 .verify_selected_release_entries_available(&self.release_selection)
@@ -2355,8 +3239,79 @@ pub(crate) mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
     use std::fs;
+    use std::path::{Path, PathBuf};
 
     use tempfile::TempDir;
+
+    #[test]
+    fn tree_only_indeterminate_model_directory_keeps_incomplete_diagnostic() {
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use brokk_bifrost_core::analyzer::tree_identity::{
+            HostExternalContext, HostWorkspaceFallback,
+        };
+
+        struct IndeterminateTree {
+            root: PathBuf,
+            host: HostExternalContext,
+        }
+        impl crate::Project for IndeterminateTree {
+            fn root(&self) -> &Path {
+                &self.root
+            }
+
+            fn host_external_context(&self) -> Option<&HostExternalContext> {
+                Some(&self.host)
+            }
+
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                BTreeSet::from([Language::Rust])
+            }
+
+            fn all_files(&self) -> std::io::Result<BTreeSet<crate::ProjectFile>> {
+                Ok(BTreeSet::new())
+            }
+
+            fn analyzable_files(
+                &self,
+                _: Language,
+            ) -> std::io::Result<BTreeSet<crate::ProjectFile>> {
+                Ok(BTreeSet::new())
+            }
+
+            fn file_by_rel_path(&self, _: &Path) -> Option<crate::ProjectFile> {
+                None
+            }
+
+            fn observe_directory(&self, _: &Path) -> WorkspacePathKind {
+                WorkspacePathKind::Indeterminate
+            }
+        }
+
+        let project = IndeterminateTree {
+            root: PathBuf::from("/synthetic/tree-only-project"),
+            host: HostExternalContext {
+                workspace_fallback: HostWorkspaceFallback::TreeOnly,
+                ..HostExternalContext::default()
+            },
+        };
+        let source = workspace_model_source(&project, project.root())
+            .expect("an indeterminate tree must be retained for discovery");
+        let WorkspaceModelSource::Tree(source_project) = source else {
+            panic!("tree-only project must use its tree for model discovery");
+        };
+
+        let report =
+            crate::analyzer::semantic_model::authoring::discover_workspace_semantic_models_in_project(
+                source_project,
+                WorkspaceSemanticModelOptions::default(),
+            );
+        assert!(report.enabled);
+        assert!(!report.complete);
+        assert!(report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "workspace.directory_unreadable"
+                && diagnostic.path == WORKSPACE_SEMANTIC_MODEL_DIRECTORY
+        }));
+    }
 
     // The analysis-only test binary deliberately links no language adapters.
     // This fake supplies only the languages/configuration the pack boundary reads.
@@ -2588,6 +3543,163 @@ pub(crate) mod tests {
 
     #[test]
     #[hardwon(
+        "#14377: a cancelled workspace call returned the owner's previous Ready read instead of its own refusal"
+    )]
+    fn cancelled_workspace_call_returns_local_refusal_and_keeps_ready_owner() {
+        use crate::analyzer::semantic_model::{
+            SemanticModelOverlayStatus, SemanticModelRuntimeOutcome,
+        };
+        let _ = install_semantic_model_catalog_bootstrap(bootstrap_intrinsic_fixtures);
+        let root = TempDir::new().unwrap();
+        fs::write(root.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let config = AnalyzerConfig::default();
+        let workspace = workspace_at(root.path(), config.clone());
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let packs =
+            parse_workspace_packs_config(r#"{"schema_version":1,"ecosystems":[]}"#).unwrap();
+        let sources = WorkspaceActivationSources {
+            catalog_root: root.path(),
+            workspace_model_root: None,
+            config: Some(&packs),
+            intrinsic_shipped_models: true,
+        };
+        let initial = activate_workspace_semantic_sources_in_catalog(
+            &workspace,
+            &config,
+            &catalog,
+            sources,
+            &[],
+            &crate::CancellationToken::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            initial.outcome.runtime,
+            Some(SemanticModelRuntimeOutcome::Ready { .. })
+        ));
+        assert!(matches!(
+            workspace
+                .current_semantic_model_activation_read()
+                .unwrap()
+                .status(),
+            SemanticModelOverlayStatus::Ready
+        ));
+        let mut cancellations = 0;
+        for checkpoint in 1..=16 {
+            let before = workspace.current_semantic_model_activation_read().unwrap();
+            let token = crate::CancellationToken::cancel_after_checks_for_test(checkpoint);
+            match activate_workspace_semantic_sources_in_catalog(
+                &workspace,
+                &config,
+                &catalog,
+                sources,
+                &[],
+                &token,
+            ) {
+                Ok(Some(activation))
+                    if matches!(
+                        activation.outcome.runtime,
+                        Some(SemanticModelRuntimeOutcome::Cancelled(_))
+                    ) =>
+                {
+                    cancellations += 1;
+                    assert!(matches!(
+                        activation.activation_read.status(),
+                        SemanticModelOverlayStatus::Unavailable { .. }
+                    ));
+                    assert!(!activation.activation_read.same_activation(&before));
+                    assert!(before.same_activation(
+                        &workspace.current_semantic_model_activation_read().unwrap()
+                    ));
+                }
+                Err(WorkspaceActivationError::Catalog(CatalogError::Cancelled)) => {
+                    assert!(before.same_activation(
+                        &workspace.current_semantic_model_activation_read().unwrap()
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) => panic!("unexpected setup refusal: {error}"),
+            }
+        }
+        assert!(
+            cancellations > 0,
+            "exercise a cancelled runtime result, not just pre-entry refusals"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: an already cancelled empty selection cleared a previous publication"
+    )]
+    fn cancelled_empty_full_and_installed_selection_preserve_previous_read() {
+        use crate::CancellationToken;
+        use crate::analyzer::semantic_model::{HostActivationContext, SemanticModelRuntimeOutcome};
+        let workspace = WorkspaceAnalyzer::Multi(Box::default());
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 3),
+            approximate_standard_libraries: vec![],
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        let transaction = workspace.begin_semantic_model_activation();
+        assert!(matches!(
+            transaction.acquire_active_semantic_models(
+                &catalog,
+                None,
+                &request,
+                &CancellationToken::default()
+            ),
+            SemanticModelRuntimeOutcome::Ready { .. }
+        ));
+        drop(transaction);
+        let before = workspace.current_semantic_model_activation_read().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let config =
+            parse_workspace_packs_config(r#"{"schema_version":1,"ecosystems":[]}"#).unwrap();
+        let sources = WorkspaceActivationSources {
+            catalog_root: root.path(),
+            workspace_model_root: None,
+            config: Some(&config),
+            intrinsic_shipped_models: false,
+        };
+        let cancelled = crate::CancellationToken::default();
+        cancelled.cancel();
+        assert!(
+            activate_workspace_semantic_sources_in_catalog(
+                &workspace,
+                &AnalyzerConfig::default(),
+                &catalog,
+                sources,
+                &[],
+                &cancelled
+            )
+            .is_err()
+        );
+        assert!(
+            before.same_activation(&workspace.current_semantic_model_activation_read().unwrap())
+        );
+        assert!(
+            activate_installed_workspace_semantic_sources_in_catalog(
+                &workspace,
+                &AnalyzerConfig::default(),
+                &catalog,
+                sources,
+                &[],
+                &cancelled
+            )
+            .is_err()
+        );
+        assert!(
+            before.same_activation(&workspace.current_semantic_model_activation_read().unwrap())
+        );
+    }
+
+    #[test]
+    #[hardwon(
         "97a35feae74c: quicksilver round 12 on brokk-bifrost-analysis: conflicting Node pins claimed a reviewed runtime"
     )]
     fn node_runtime_declarations_must_agree_across_all_documents() {
@@ -2639,15 +3751,34 @@ pub(crate) mod tests {
     }
 
     // Synthetic engine-only catalog fixtures, not product pack content.
-    /// How many times the test bootstrap ran in this test process.
-    static INTRINSIC_BOOTSTRAPS: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
+    /// How many times the test bootstrap ran for each catalog in this process.
+    static INTRINSIC_BOOTSTRAPS: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+    > = OnceLock::new();
+
+    fn intrinsic_bootstraps_for(catalog: &SemanticPackCatalog) -> usize {
+        INTRINSIC_BOOTSTRAPS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(catalog.root())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn record_intrinsic_bootstrap(catalog: &SemanticPackCatalog) {
+        let mut counts = INTRINSIC_BOOTSTRAPS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *counts.entry(catalog.root().to_owned()).or_default() += 1;
+    }
 
     fn bootstrap_intrinsic_fixtures(
         catalog: &SemanticPackCatalog,
         _coverage: &ReleaseCoverage,
     ) -> Result<SemanticModelCatalogBootstrapOutcome, String> {
-        INTRINSIC_BOOTSTRAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        record_intrinsic_bootstrap(catalog);
         use crate::analyzer::semantic_model::dependency::test_support::{
             compiled_pack, install_fixture_pack,
         };
@@ -2779,16 +3910,23 @@ pub(crate) mod tests {
         // The session: the workspace's one catalog handle, its own bootstrap
         // evidence, a Full activation under the owner, then registration.
         let catalog = workspace_activation_catalog(&workspace, &root, Some(&config)).unwrap();
+        let before_bootstrap = intrinsic_bootstraps_for(&catalog);
         let leases = bootstrap_semantic_model_catalog(&catalog, &ReleaseCoverage::WholeRelease)
             .unwrap()
             .unwrap()
             .leases;
+        let after_bootstrap = intrinsic_bootstraps_for(&catalog);
+        assert_eq!(
+            after_bootstrap,
+            before_bootstrap + 1,
+            "the catalog-keyed counter records its explicit initial bootstrap"
+        );
         let mut evidence = intrinsic_language_evidence(&workspace);
         evidence.extend(node_runtime_evidence(&workspace));
         evidence.extend(python_process_input_evidence(&workspace));
         let session =
             with_workspace_activation_lock(&workspace, Arc::new(PassThroughCurrentness), || {
-                activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
+                activate_selected_workspace_semantic_sources_in_catalog(
                     &workspace,
                     &AnalyzerConfig::default(),
                     &catalog,
@@ -2801,7 +3939,6 @@ pub(crate) mod tests {
                     &evidence,
                     &cancellation,
                     &DependencyPackEcosystem::ALL,
-                    None,
                 )
             })
             .unwrap()
@@ -2829,7 +3966,11 @@ pub(crate) mod tests {
         // session's activation, which reuses the retained one and republishes
         // the same snapshot instead of activating again. It never repeats the
         // shipped-pack bootstrap, which its own route runs on every call.
-        let bootstraps = INTRINSIC_BOOTSTRAPS.load(std::sync::atomic::Ordering::Relaxed);
+        let bootstraps = intrinsic_bootstraps_for(&catalog);
+        assert!(
+            bootstraps > 0,
+            "the positive control must observe this catalog's initial bootstrap"
+        );
         for _ in 0..2 {
             let policy = activate_registered_workspace_sources(
                 &workspace,
@@ -2854,7 +3995,7 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(
-            INTRINSIC_BOOTSTRAPS.load(std::sync::atomic::Ordering::Relaxed),
+            intrinsic_bootstraps_for(&catalog),
             bootstraps,
             "run_policy on the session's sources runs no bootstrap"
         );
@@ -2924,7 +4065,7 @@ pub(crate) mod tests {
         let evidence = intrinsic_language_evidence(&workspace);
         let activate = || {
             with_workspace_activation_lock(&workspace, Arc::new(PassThroughCurrentness), || {
-                activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
+                activate_selected_workspace_semantic_sources_in_catalog(
                     &workspace,
                     &AnalyzerConfig::default(),
                     &catalog,
@@ -2937,7 +4078,6 @@ pub(crate) mod tests {
                     &evidence,
                     &cancellation,
                     &DependencyPackEcosystem::ALL,
-                    None,
                 )
             })
             .unwrap()
@@ -3051,7 +4191,7 @@ pub(crate) mod tests {
         let evidence = intrinsic_language_evidence(&workspace);
         let activate = |currentness: Arc<dyn ActivationCurrentness>| {
             with_workspace_activation_lock(&workspace, currentness, || {
-                activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
+                activate_selected_workspace_semantic_sources_in_catalog(
                     &workspace,
                     &AnalyzerConfig::default(),
                     &catalog,
@@ -3064,7 +4204,6 @@ pub(crate) mod tests {
                     &evidence,
                     &cancellation,
                     &DependencyPackEcosystem::ALL,
-                    None,
                 )
             })
         };
@@ -3138,7 +4277,7 @@ pub(crate) mod tests {
             .leases;
         let evidence = shipped_model_evidence(&workspace);
         with_workspace_activation_lock(&workspace, Arc::new(PassThroughCurrentness), || {
-            activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
+            activate_selected_workspace_semantic_sources_in_catalog(
                 &workspace,
                 &AnalyzerConfig::default(),
                 &catalog,
@@ -3151,7 +4290,6 @@ pub(crate) mod tests {
                 &evidence,
                 &cancellation,
                 &DependencyPackEcosystem::ALL,
-                None,
             )
         })
         .unwrap()
@@ -3336,7 +4474,7 @@ pub(crate) mod tests {
                     current: current.to_owned(),
                 }),
                 || {
-                    activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
+                    activate_selected_workspace_semantic_sources_in_catalog(
                         &workspace,
                         &AnalyzerConfig::default(),
                         &catalog,
@@ -3349,7 +4487,6 @@ pub(crate) mod tests {
                         &evidence,
                         &cancellation,
                         &DependencyPackEcosystem::ALL,
-                        None,
                     )
                 },
             )
@@ -3364,16 +4501,23 @@ pub(crate) mod tests {
             .expect("the first activation published");
 
         // Unmoved: the retained activation replays.
-        let before = activation_reuse_counts();
+        let before = activation_reuse_counts(workspace.analyzer().project().root());
         activate("a", "a");
-        assert_eq!(activation_reuse_counts().0, before.0 + 1);
+        assert_eq!(
+            activation_reuse_counts(workspace.analyzer().project().root()).0,
+            before.0 + 1
+        );
 
         // The key matches at entry, then the image moves: neither tier
         // republishes, acquisition publishes nothing, and the previous
         // publication stays.
-        let before = activation_reuse_counts();
+        let before = activation_reuse_counts(workspace.analyzer().project().root());
         let moved = activate("a", "b");
-        assert_eq!(activation_reuse_counts(), before, "{moved:?}");
+        assert_eq!(
+            activation_reuse_counts(workspace.analyzer().project().root()),
+            before,
+            "{moved:?}"
+        );
         assert!(
             !matches!(
                 moved.outcome.runtime,
@@ -3455,7 +4599,7 @@ pub(crate) mod tests {
         let evidence = intrinsic_language_evidence(&workspace);
         let activate = |ws: &WorkspaceAnalyzer, cat: &Arc<SemanticPackCatalog>| {
             with_workspace_activation_lock(ws, Arc::new(PassThroughCurrentness), || {
-                activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
+                activate_selected_workspace_semantic_sources_in_catalog(
                     ws,
                     &AnalyzerConfig::default(),
                     cat,
@@ -3468,7 +4612,6 @@ pub(crate) mod tests {
                     &evidence,
                     &cancellation,
                     &DependencyPackEcosystem::ALL,
-                    None,
                 )
             })
             .unwrap()
@@ -3641,7 +4784,7 @@ pub(crate) mod tests {
         let handle_a = std::thread::spawn(move || {
             let cancellation = crate::CancellationToken::new();
             let outcome = with_workspace_activation_lock(&ws_a, currentness_a, || {
-                activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
+                activate_selected_workspace_semantic_sources_in_catalog(
                     &ws_a,
                     &AnalyzerConfig::default(),
                     &cat_a,
@@ -3654,7 +4797,6 @@ pub(crate) mod tests {
                     &ev_a,
                     &cancellation,
                     &DependencyPackEcosystem::ALL,
-                    None,
                 )
             })
             .unwrap()
@@ -3674,10 +4816,10 @@ pub(crate) mod tests {
         let ev_b = evidence.clone();
         let handle_b = std::thread::spawn(move || {
             let cancellation = crate::CancellationToken::new();
-            let before = activation_reuse_counts();
+            let before = activation_reuse_counts(ws_b.analyzer().project().root());
             let outcome =
                 with_workspace_activation_lock(&ws_b, Arc::new(PassThroughCurrentness), || {
-                    activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
+                    activate_selected_workspace_semantic_sources_in_catalog(
                         &ws_b,
                         &AnalyzerConfig::default(),
                         &cat_b,
@@ -3690,12 +4832,11 @@ pub(crate) mod tests {
                         &ev_b,
                         &cancellation,
                         &DependencyPackEcosystem::ALL,
-                        None,
                     )
                 })
                 .unwrap()
                 .unwrap();
-            let after = activation_reuse_counts();
+            let after = activation_reuse_counts(ws_b.analyzer().project().root());
             let _ = done_b_tx.send((outcome.outcome.complete(), after.0 > before.0));
         });
 
@@ -3780,7 +4921,7 @@ pub(crate) mod tests {
 
         let activate = || {
             with_workspace_activation_lock(&workspace, Arc::new(PassThroughCurrentness), || {
-                activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
+                activate_selected_workspace_semantic_sources_in_catalog(
                     &workspace,
                     &AnalyzerConfig::default(),
                     &catalog,
@@ -3793,7 +4934,6 @@ pub(crate) mod tests {
                     &evidence,
                     &cancellation,
                     &DependencyPackEcosystem::ALL,
-                    None,
                 )
             })
             .unwrap()
@@ -3835,7 +4975,9 @@ pub(crate) mod tests {
         let temp = TempDir::new().unwrap();
         fs::write(temp.path().join("app.rs"), "fn main() {}").unwrap();
         let workspace = workspace_at(temp.path(), AnalyzerConfig::default());
-        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let catalog = std::sync::Arc::new(
+            SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap(),
+        );
         let sources = WorkspaceActivationSources {
             catalog_root: temp.path(),
             workspace_model_root: None,
@@ -3849,7 +4991,8 @@ pub(crate) mod tests {
             &[],
             &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
             &ReleaseCoverage::WholeRelease,
-            &DependencyPackEcosystem::ALL,
+            None,
+            &workspace_pack_ecosystems(&workspace, sources.config),
         )
         .unwrap()
         .unwrap();
@@ -3860,8 +5003,42 @@ pub(crate) mod tests {
                 .unwrap()
         };
         assert_eq!(count(), 2, "prelude must retain intrinsic leases");
-        catalog.release_leases(&prelude.leases).unwrap();
-        assert_eq!(count(), 0);
+        let transaction = workspace.begin_semantic_model_activation();
+        transaction
+            .record_default_workspace_selection(&catalog, &AnalyzerConfig::default(), sources)
+            .unwrap();
+        transaction
+            .retain_catalog_capability(std::sync::Arc::new(
+                WorkspaceActivationUpdateSource::new(
+                    std::sync::Arc::clone(&catalog),
+                    vec![],
+                    Some(&config),
+                    workspace.retention_budget(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        transaction
+            .record_semantic_model_activation_failure("committed repairable selection".into());
+        workspace.retire_semantic_model_activation();
+        let refused = with_released_activation_leases(&catalog, &prelude.leases, || {
+            transaction.retain_catalog_prelude(
+                &prelude.registration_evidence,
+                prelude.release_selection.clone(),
+                prelude.release_bundle_witness.clone(),
+            )?;
+            Ok(())
+        });
+        assert!(matches!(
+            refused,
+            Err(WorkspaceActivationError::Catalog(CatalogError::Cancelled))
+        ));
+        assert_eq!(
+            count(),
+            0,
+            "revision refusal after prelude must release intrinsic leases"
+        );
+        drop(transaction);
 
         fs::create_dir_all(temp.path().join(".bifrost")).unwrap();
         fs::write(
@@ -3880,7 +5057,8 @@ pub(crate) mod tests {
             &[],
             &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
             &ReleaseCoverage::WholeRelease,
-            &DependencyPackEcosystem::ALL,
+            None,
+            &workspace_pack_ecosystems(&workspace, sources.config),
         )
         .err()
         .expect("invalid model root must fail");

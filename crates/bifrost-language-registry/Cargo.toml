@@ -1,0 +1,44 @@
+[package]
+name = "brokk-bifrost-language-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Link-time assembly of Bifrost language implementations"
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = true
+readme = "README.md"
+
+[lib]
+name = "brokk_bifrost_language_registry"
+
+[lints]
+workspace = true
+
+[dependencies]
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0" }
+brokk-bifrost-resolution = { path = "../bifrost-resolution", version = "=0.16.0" }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0" }
+brokk-bifrost-cpp-analysis = { path = "../bifrost-cpp-analysis", version = "=0.16.0" }
+brokk-bifrost-csharp-analysis = { path = "../bifrost-csharp-analysis", version = "=0.16.0" }
+brokk-bifrost-go-analysis = { path = "../bifrost-go-analysis", version = "=0.16.0" }
+brokk-bifrost-js-ts-analysis = { path = "../bifrost-js-ts-analysis", version = "=0.16.0" }
+brokk-bifrost-jvm-analysis = { path = "../bifrost-jvm-analysis", version = "=0.16.0" }
+brokk-bifrost-php-analysis = { path = "../bifrost-php-analysis", version = "=0.16.0" }
+brokk-bifrost-python-analysis = { path = "../bifrost-python-analysis", version = "=0.16.0" }
+brokk-bifrost-ruby-analysis = { path = "../bifrost-ruby-analysis", version = "=0.16.0" }
+brokk-bifrost-rust-analysis = { path = "../bifrost-rust-analysis", version = "=0.16.0" }
+workspace-hack.workspace = true
+
+[dev-dependencies]
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0", features = ["test-support"] }
+tempfile = "3.23.0"
+
+[features]
+default = []
+randomized-hash = ["brokk-bifrost-analysis/randomized-hash"]
+test-support = ["brokk-bifrost-analysis/test-support", "brokk-bifrost-cpp-analysis/test-support", "brokk-bifrost-csharp-analysis/test-support", "brokk-bifrost-go-analysis/test-support", "brokk-bifrost-js-ts-analysis/test-support", "brokk-bifrost-jvm-analysis/test-support", "brokk-bifrost-php-analysis/test-support", "brokk-bifrost-python-analysis/test-support", "brokk-bifrost-ruby-analysis/test-support", "brokk-bifrost-rust-analysis/test-support"]

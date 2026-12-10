@@ -1,5 +1,5 @@
 use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language};
-use brokk_bifrost_rql::structural::CodeQuerySemanticLimits;
+use brokk_bifrost_rql_api::structural::results::CodeQuerySemanticLimits;
 
 use super::workspace_scaled_query_limits;
 use crate::budget::{SCALED_SCAN_HEADROOM, SCALED_SEMANTIC_SOURCE_BYTES_PER_SOURCE_BYTE};

@@ -19,20 +19,12 @@ name = "brokk_bifrost_ruby_analysis"
 workspace = true
 
 [dependencies]
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.15.5" }
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5" }
-brokk-bifrost-ruby = { path = "../bifrost-ruby", version = "=0.15.5" }
+brokk-bifrost-semantic-model = { path = "../bifrost-semantic-model", version = "=0.16.0" }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0" }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0" }
+brokk-bifrost-ruby = { path = "../bifrost-ruby", version = "=0.16.0" }
 flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
 git2 = { version = "0.20.2", default-features = false }
-moka = { version = "0.12.11", features = ["sync"] }
-rusqlite = { version = "0.40.2", default-features = false, features = [
-"bundled",
-"cache",
-"fallible_uint",
-"trace",
-"hooks",
-"functions",
-] }
 rubund = { version = "=0.1.0", default-features = false }
 semver = "1.0.28"
 tempfile = "3.23.0"
@@ -48,12 +40,6 @@ test-support = ["brokk-bifrost-analysis/test-support"]
 randomized-hash = ["brokk-bifrost-analysis/randomized-hash"]
 
 [dev-dependencies]
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0", features = ["test-support"] }
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5", features = ["test-support"] }
-rusqlite = { version = "0.40.2", default-features = false, features = [
-"bundled",
-"cache",
-"fallible_uint",
-"trace",
-] }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0", features = ["test-support"] }

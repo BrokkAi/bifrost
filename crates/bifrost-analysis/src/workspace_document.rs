@@ -73,30 +73,111 @@ fn fingerprint_opened_file(
 }
 
 /// One opened workspace directory capability.
+enum DocumentOwnership {
+    Static(std::sync::Arc<brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPaths>),
+    Live(std::sync::Arc<dyn crate::analyzer::Project>),
+}
+
 pub struct WorkspaceRoot {
     display_path: PathBuf,
+    source: RootSource,
+}
+
+enum RootSource {
+    Disk(DiskRoot),
+    /// A tree-backed project. Members, metadata and listings come from the
+    /// project, never from `display_path` on disk; a tree symlink is refused.
+    Tree(std::sync::Arc<dyn crate::analyzer::Project>),
+}
+
+struct DiskRoot {
+    ownership: DocumentOwnership,
+    contained: brokk_bifrost_core::contained_read::ContainedRoot,
     directory: Dir,
 }
 
+impl DiskRoot {
+    fn current_owned_paths(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPaths> {
+        match &self.ownership {
+            DocumentOwnership::Static(owned) => owned.clone(),
+            DocumentOwnership::Live(project) => project.analyzer_owned_paths(),
+        }
+    }
+}
+
 impl WorkspaceRoot {
+    /// Refuse a path in the analyzer-owned namespace with its class, and a path
+    /// whose links leave the workspace as an escape. Never opens the target.
+    /// A tree-backed root classifies lexically: the tree has no links to follow.
+    fn refuse_analyzer_owned(&self, relative_path: &Path) -> Result<(), WorkspaceDocumentError> {
+        let disk = match &self.source {
+            RootSource::Disk(disk) => disk,
+            RootSource::Tree(project) => {
+                return match project
+                    .analyzer_owned_paths()
+                    .classify(&project.root().join(relative_path))
+                {
+                    None => Ok(()),
+                    Some(class) => Err(WorkspaceDocumentError::AnalyzerOwned {
+                        path: relative_path.to_path_buf(),
+                        class,
+                    }),
+                };
+            }
+        };
+        match disk
+            .current_owned_paths()
+            .live_path_class_in_root(&disk.contained, relative_path)
+        {
+            Ok(None) => Ok(()),
+            Ok(Some(class)) => Err(WorkspaceDocumentError::AnalyzerOwned {
+                path: relative_path.to_path_buf(),
+                class,
+            }),
+            Err(source) if brokk_bifrost_core::contained_read::refusal(&source).is_some() => {
+                Err(WorkspaceDocumentError::PathEscapesWorkspace {
+                    path: relative_path.to_path_buf(),
+                })
+            }
+            Err(source) => Err(classify_capability_open_error(
+                relative_path.to_path_buf(),
+                source,
+            )),
+        }
+    }
+
     pub fn fingerprint_workspace_file(
         &self,
         relative_path: &Path,
         max_bytes: u64,
     ) -> Result<WorkspaceFileFingerprint, WorkspaceDocumentError> {
         let relative_path = validate_workspace_relative_path(relative_path)?;
-        if brokk_bifrost_core::cache_db::is_open_store_file(&self.display_path.join(&relative_path))
-        {
-            return Err(WorkspaceDocumentError::OpenFile {
-                path: relative_path,
-                source: io::Error::new(io::ErrorKind::PermissionDenied, "open store file"),
-            });
-        }
+        self.refuse_analyzer_owned(&relative_path)?;
+        let disk = match &self.source {
+            RootSource::Disk(disk) => disk,
+            RootSource::Tree(project) => {
+                use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+                return match project.path_kind(&relative_path) {
+                    WorkspacePathKind::Absent => Ok(WorkspaceFileFingerprint::Absent),
+                    WorkspacePathKind::Directory | WorkspacePathKind::Other => {
+                        Ok(WorkspaceFileFingerprint::NotRegular)
+                    }
+                    WorkspacePathKind::Refused => Ok(WorkspaceFileFingerprint::Symlink),
+                    WorkspacePathKind::File | WorkspacePathKind::Indeterminate => {
+                        Err(WorkspaceDocumentError::NoDiskIdentity {
+                            path: relative_path,
+                        })
+                    }
+                };
+            }
+        };
         let mut options = OpenOptions::new();
         options.read(true).maybe_dir(true);
         #[cfg(unix)]
         options.custom_flags(libc::O_NONBLOCK);
-        let file = match self.directory.open_with(&relative_path, &options) {
+        let file = match disk.directory.open_with(&relative_path, &options) {
             Ok(file) => file,
             Err(source) => {
                 let error = classify_capability_open_error(relative_path.clone(), source);
@@ -110,6 +191,39 @@ impl WorkspaceRoot {
     }
     /// Open `path` as the sole ambient filesystem authority used by this root.
     pub fn open(path: &Path) -> Result<Self, WorkspaceDocumentError> {
+        Self::open_with_owned(
+            path,
+            std::sync::Arc::new(
+                brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPaths::lexical_namespace(
+                    path,
+                ),
+            ),
+        )
+    }
+
+    /// Reuse the live project's configured namespace without parsing config
+    /// while acquiring the document capability (packs parsing uses this API).
+    pub fn open_for_project(
+        project: std::sync::Arc<dyn crate::analyzer::Project>,
+    ) -> Result<Self, WorkspaceDocumentError> {
+        if project.host_external_context().is_some() {
+            return Ok(Self {
+                display_path: project.root().to_path_buf(),
+                source: RootSource::Tree(project),
+            });
+        }
+        let mut root = Self::open_with_owned(project.root(), project.analyzer_owned_paths())?;
+        let RootSource::Disk(disk) = &mut root.source else {
+            unreachable!("open_with_owned opens a disk root");
+        };
+        disk.ownership = DocumentOwnership::Live(project);
+        Ok(root)
+    }
+
+    fn open_with_owned(
+        path: &Path,
+        owned_paths: std::sync::Arc<brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPaths>,
+    ) -> Result<Self, WorkspaceDocumentError> {
         let directory = Dir::open_ambient_dir(path, ambient_authority()).map_err(|source| {
             WorkspaceDocumentError::OpenWorkspace {
                 path: path.to_path_buf(),
@@ -130,14 +244,32 @@ impl WorkspaceRoot {
         }
         Ok(Self {
             display_path: path.to_path_buf(),
-            directory,
+            source: RootSource::Disk(DiskRoot {
+                ownership: DocumentOwnership::Static(owned_paths),
+                contained: brokk_bifrost_core::contained_read::ContainedRoot::open(path).map_err(
+                    |source| WorkspaceDocumentError::OpenWorkspace {
+                        path: path.to_path_buf(),
+                        source,
+                    },
+                )?,
+                directory,
+            }),
         })
     }
 
     /// The root directory itself, for documents that sit directly under it.
     pub fn root_directory(&self) -> Result<WorkspaceDirectory, WorkspaceDocumentError> {
+        let disk = match &self.source {
+            RootSource::Disk(disk) => disk,
+            RootSource::Tree(project) => {
+                return Ok(WorkspaceDirectory {
+                    relative_path: PathBuf::new(),
+                    source: DirectorySource::Tree(std::sync::Arc::clone(project)),
+                });
+            }
+        };
         let directory =
-            self.directory
+            disk.directory
                 .try_clone()
                 .map_err(|source| WorkspaceDocumentError::ReadDirectory {
                     path: PathBuf::new(),
@@ -145,7 +277,7 @@ impl WorkspaceRoot {
                 })?;
         Ok(WorkspaceDirectory {
             relative_path: PathBuf::new(),
-            directory,
+            source: DirectorySource::Disk(directory),
         })
     }
 
@@ -158,8 +290,40 @@ impl WorkspaceRoot {
         relative_path: &Path,
     ) -> Result<WorkspaceDirectory, WorkspaceDocumentError> {
         let relative_path = validate_workspace_relative_path(relative_path)?;
+        let disk = match &self.source {
+            RootSource::Disk(disk) => disk,
+            RootSource::Tree(project) => {
+                use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+                return match project.observe_directory(&relative_path) {
+                    WorkspacePathKind::Directory => Ok(WorkspaceDirectory {
+                        relative_path,
+                        source: DirectorySource::Tree(std::sync::Arc::clone(project)),
+                    }),
+                    WorkspacePathKind::Absent => Err(WorkspaceDocumentError::OpenDirectory {
+                        path: relative_path,
+                        source: io::Error::from(io::ErrorKind::NotFound),
+                    }),
+                    WorkspacePathKind::Indeterminate => {
+                        Err(WorkspaceDocumentError::OpenDirectory {
+                            path: relative_path,
+                            source: io::Error::other(
+                                "the pinned tree cannot say whether it exists",
+                            ),
+                        })
+                    }
+                    WorkspacePathKind::Refused => Err(WorkspaceDocumentError::SymlinkNotAllowed {
+                        path: relative_path,
+                    }),
+                    WorkspacePathKind::File | WorkspacePathKind::Other => {
+                        Err(WorkspaceDocumentError::NotDirectory {
+                            path: relative_path,
+                        })
+                    }
+                };
+            }
+        };
         let mut directory =
-            self.directory
+            disk.directory
                 .try_clone()
                 .map_err(|source| WorkspaceDocumentError::ReadDirectory {
                     path: relative_path.clone(),
@@ -198,7 +362,7 @@ impl WorkspaceRoot {
 
         Ok(WorkspaceDirectory {
             relative_path,
-            directory,
+            source: DirectorySource::Disk(directory),
         })
     }
 }
@@ -258,6 +422,152 @@ pub fn read_optional_workspace_document(
     }
 }
 
+/// What a tree-backed project says about one document path.
+enum TreeMember {
+    Present(WorkspaceDocument),
+    Absent,
+    /// The tree cannot say (the capture omitted the path).
+    Indeterminate,
+}
+
+/// Read one document from a tree-backed project, bounded like a disk document.
+/// A directory or other non-regular member and a tree symlink are refused.
+fn read_tree_member(
+    project: &dyn crate::analyzer::Project,
+    relative_path: PathBuf,
+    max_bytes: u64,
+) -> Result<TreeMember, WorkspaceDocumentError> {
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+
+    let (file, kind) = project.lookup_literal(&relative_path);
+    match kind {
+        WorkspacePathKind::File => {
+            let file = file.expect("a File observation names the file");
+            let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+            // The bounded source read decides the size before any allocation of
+            // the blob; only then are the raw bytes read, so a document that
+            // fits is validated as strict UTF-8 exactly as a disk document is
+            // and a malformed byte is never replaced.
+            match project.read_source_limited(&file, limit) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err(WorkspaceDocumentError::TooLarge {
+                        path: relative_path,
+                        bytes: None,
+                        max_bytes,
+                    });
+                }
+                Err(source) => {
+                    return Err(WorkspaceDocumentError::ReadFile {
+                        path: relative_path,
+                        source,
+                    });
+                }
+            }
+            let snapshot = project.read_file_snapshot(&file).map_err(|source| {
+                WorkspaceDocumentError::ReadFile {
+                    path: relative_path.clone(),
+                    source,
+                }
+            })?;
+            let source = String::from_utf8(snapshot.bytes().to_vec()).map_err(|source| {
+                WorkspaceDocumentError::InvalidUtf8 {
+                    path: relative_path.clone(),
+                    source,
+                }
+            })?;
+            Ok(TreeMember::Present(WorkspaceDocument {
+                relative_path,
+                source,
+            }))
+        }
+        WorkspacePathKind::Directory | WorkspacePathKind::Other => {
+            Err(WorkspaceDocumentError::NotRegularFile {
+                path: relative_path,
+            })
+        }
+        WorkspacePathKind::Refused => Err(WorkspaceDocumentError::SymlinkNotAllowed {
+            path: relative_path,
+        }),
+        WorkspacePathKind::Absent => Ok(TreeMember::Absent),
+        WorkspacePathKind::Indeterminate => Ok(TreeMember::Indeterminate),
+    }
+}
+
+/// The directory name that holds a workspace's Bifrost configuration documents.
+const CONFIG_DIRECTORY_NAME: &str = ".bifrost";
+
+/// Read one optional configuration document (`.bifrost/packs.json` and its
+/// peers) for `project`.
+///
+/// A live-disk project (`host_external_context()` is `None`) reads the document
+/// beneath `project.root()` exactly as [`read_optional_workspace_document`]
+/// does. A tree-backed project never reads its synthetic root. It reads the
+/// document from the tree when the tree holds a regular file there; when the
+/// tree has no answer (`Absent`, or `Indeterminate` because the capture omitted
+/// the path) it reads the host's copy: `host_config_dir/<name>` when the host
+/// names a configuration directory and `relative_path` is under `.bifrost`,
+/// otherwise `host_root/<relative_path>`. A host that does not allow a
+/// workspace fallback (`HostExternalContext::for_committed_revision`) has no
+/// document beyond the tree: an absent tree member answers `Ok(None)` without
+/// reading any host path, so a synthetic root is never probed. A host with no
+/// root and no configuration directory, or whose directory does not exist, has
+/// no document, so the answer is `Ok(None)`. Every other host error propagates:
+/// the answer is never `Ok(None)` when the host holds the document.
+pub fn read_project_config_document(
+    project: &dyn crate::analyzer::Project,
+    relative_path: &Path,
+    allowed_extensions: &[&str],
+    max_bytes: u64,
+) -> Result<Option<WorkspaceDocument>, WorkspaceDocumentError> {
+    let relative_path = validate_workspace_relative_path(relative_path)?;
+    validate_extension(&relative_path, allowed_extensions)?;
+    let Some(host) = project.host_external_context() else {
+        let root = WorkspaceRoot::open(project.root())?;
+        return read_optional_workspace_document(
+            &root,
+            &relative_path,
+            allowed_extensions,
+            max_bytes,
+        );
+    };
+
+    match read_tree_member(project, relative_path.clone(), max_bytes)? {
+        TreeMember::Present(document) => return Ok(Some(document)),
+        TreeMember::Absent | TreeMember::Indeterminate => {}
+    }
+    if !host.allows_host_workspace_fallback() {
+        return Ok(None);
+    }
+
+    let (host_directory, host_relative) = match (&host.host_config_dir, &host.host_root) {
+        (Some(config_dir), _) if relative_path.starts_with(CONFIG_DIRECTORY_NAME) => (
+            config_dir.as_path(),
+            relative_path
+                .strip_prefix(CONFIG_DIRECTORY_NAME)
+                .expect("starts_with was just checked")
+                .to_path_buf(),
+        ),
+        (_, Some(host_root)) => (host_root.as_path(), relative_path.clone()),
+        (_, None) => return Ok(None),
+    };
+    if host_relative.as_os_str().is_empty() {
+        return Err(WorkspaceDocumentError::NotRegularFile {
+            path: relative_path,
+        });
+    }
+    let root = match WorkspaceRoot::open(host_directory) {
+        Ok(root) => root,
+        Err(WorkspaceDocumentError::OpenWorkspace { source, .. })
+            if source.kind() == io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    read_optional_workspace_document(&root, &host_relative, allowed_extensions, max_bytes)
+}
+
 /// Write the shared diagnostic used by workspace documents with this wording.
 pub fn fmt_json_decode_error(
     formatter: &mut fmt::Formatter<'_>,
@@ -293,6 +603,23 @@ fn open_workspace_document(
     relative_path: PathBuf,
     max_bytes: u64,
 ) -> Result<WorkspaceDocument, WorkspaceDocumentError> {
+    root.refuse_analyzer_owned(&relative_path)?;
+    let disk = match &root.source {
+        RootSource::Disk(disk) => disk,
+        RootSource::Tree(project) => {
+            return match read_tree_member(project.as_ref(), relative_path.clone(), max_bytes)? {
+                TreeMember::Present(document) => Ok(document),
+                TreeMember::Absent => Err(WorkspaceDocumentError::OpenFile {
+                    path: relative_path,
+                    source: io::Error::from(io::ErrorKind::NotFound),
+                }),
+                TreeMember::Indeterminate => Err(WorkspaceDocumentError::OpenFile {
+                    path: relative_path,
+                    source: io::Error::other("the pinned tree cannot say whether it exists"),
+                }),
+            };
+        }
+    };
     // Explicit files preserve the existing query behavior of accepting an
     // in-workspace symlink. `cap-std` resolves it beneath the retained root and
     // rejects a target that would escape. Match-directory traversal uses the
@@ -305,7 +632,7 @@ fn open_workspace_document(
     options.read(true).maybe_dir(true);
     #[cfg(unix)]
     options.custom_flags(libc::O_NONBLOCK);
-    let file = root
+    let file = disk
         .directory
         .open_with(&relative_path, &options)
         .map_err(|source| classify_capability_open_error(relative_path.clone(), source))?;
@@ -329,23 +656,60 @@ fn classify_capability_open_error(path: PathBuf, source: io::Error) -> Workspace
 /// One already-open directory used for handle-relative traversal.
 pub struct WorkspaceDirectory {
     relative_path: PathBuf,
-    directory: Dir,
+    source: DirectorySource,
+}
+
+enum DirectorySource {
+    Disk(Dir),
+    Tree(std::sync::Arc<dyn crate::analyzer::Project>),
 }
 
 impl WorkspaceDirectory {
     /// Read at most `maximum` immediate entries from this directory.
     ///
     /// `None` means the directory contains more entries than the caller's
-    /// remaining traversal budget. The scan stops before retaining the excess
-    /// entry. Returned entries retain their parent directory handle, so
+    /// remaining traversal budget. The budget counts observed entries even if
+    /// they disappear before classification. The scan stops before retaining
+    /// the excess entry. Returned entries retain their parent directory handle, so
     /// opening one remains capability-relative.
     pub fn entries_up_to(
         &self,
         maximum: usize,
     ) -> Result<Option<Vec<WorkspaceDirectoryEntry>>, WorkspaceDocumentError> {
+        let mut remaining = maximum;
+        self.entries_within_budget(&mut remaining)
+    }
+
+    /// List immediate entries, debiting every observed entry from the shared
+    /// traversal budget, including entries that vanish before classification.
+    /// `None` means the directory contained an entry beyond the budget.
+    pub fn entries_within_budget(
+        &self,
+        remaining: &mut usize,
+    ) -> Result<Option<Vec<WorkspaceDirectoryEntry>>, WorkspaceDocumentError> {
+        self.entries_within_budget_with(remaining, classify_disk_entry)
+    }
+
+    fn entries_within_budget_with(
+        &self,
+        remaining: &mut usize,
+        mut classify: impl FnMut(
+            &Dir,
+            &str,
+            &Path,
+            cap_std::fs::FileType,
+        )
+            -> Result<Option<WorkspaceDirectoryEntryKind>, WorkspaceDocumentError>,
+    ) -> Result<Option<Vec<WorkspaceDirectoryEntry>>, WorkspaceDocumentError> {
+        let directory = match &self.source {
+            DirectorySource::Disk(directory) => directory,
+            DirectorySource::Tree(project) => {
+                return self.tree_entries_within_budget(project, remaining);
+            }
+        };
         let mut result = Vec::new();
         let entries =
-            self.directory
+            directory
                 .entries()
                 .map_err(|source| WorkspaceDocumentError::ReadDirectory {
                     path: self.relative_path.clone(),
@@ -356,9 +720,10 @@ impl WorkspaceDirectory {
                 path: self.relative_path.clone(),
                 source,
             })?;
-            if result.len() == maximum {
+            if *remaining == 0 {
                 return Ok(None);
             }
+            *remaining -= 1;
             let name = entry.file_name();
             let name = name
                 .to_str()
@@ -373,24 +738,94 @@ impl WorkspaceDirectory {
                         path: relative_path.clone(),
                         source,
                     })?;
-            let kind = if file_type.is_symlink() {
-                WorkspaceDirectoryEntryKind::Symlink
-            } else if file_type.is_file() {
-                WorkspaceDirectoryEntryKind::File
-            } else if file_type.is_dir() {
-                WorkspaceDirectoryEntryKind::Directory
-            } else {
-                WorkspaceDirectoryEntryKind::Other
+            let Some(kind) = classify(directory, name, &relative_path, file_type)? else {
+                continue;
             };
             result.push(WorkspaceDirectoryEntry {
                 relative_path,
-                entry,
+                entry: EntrySource::Disk(Box::new(entry)),
                 kind,
             });
         }
         result.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
         Ok(Some(result))
     }
+
+    /// The tree's immediate members, classified without following links.
+    fn tree_entries_within_budget(
+        &self,
+        project: &std::sync::Arc<dyn crate::analyzer::Project>,
+        remaining: &mut usize,
+    ) -> Result<Option<Vec<WorkspaceDirectoryEntry>>, WorkspaceDocumentError> {
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let entries = project
+            .directory_entries(&self.relative_path)
+            .map_err(|source| WorkspaceDocumentError::ReadDirectory {
+                path: self.relative_path.clone(),
+                source,
+            })?;
+        if entries.len() > *remaining {
+            *remaining = 0;
+            return Ok(None);
+        }
+        *remaining -= entries.len();
+        // The project's listing is ordered by path.
+        Ok(Some(
+            entries
+                .into_iter()
+                .map(|entry| {
+                    let relative_path = entry.rel_path().to_path_buf();
+                    let kind = match project.path_kind(&relative_path) {
+                        WorkspacePathKind::File => WorkspaceDirectoryEntryKind::File,
+                        WorkspacePathKind::Directory => WorkspaceDirectoryEntryKind::Directory,
+                        WorkspacePathKind::Refused => WorkspaceDirectoryEntryKind::Symlink,
+                        _ => WorkspaceDirectoryEntryKind::Other,
+                    };
+                    WorkspaceDirectoryEntry {
+                        relative_path,
+                        entry: EntrySource::Tree(std::sync::Arc::clone(project)),
+                        kind,
+                    }
+                })
+                .collect(),
+        ))
+    }
+}
+
+fn entry_kind(file_type: cap_std::fs::FileType) -> WorkspaceDirectoryEntryKind {
+    if file_type.is_symlink() {
+        WorkspaceDirectoryEntryKind::Symlink
+    } else if file_type.is_file() {
+        WorkspaceDirectoryEntryKind::File
+    } else if file_type.is_dir() {
+        WorkspaceDirectoryEntryKind::Directory
+    } else {
+        WorkspaceDirectoryEntryKind::Other
+    }
+}
+
+fn classify_disk_entry(
+    directory: &Dir,
+    name: &str,
+    relative_path: &Path,
+    file_type: cap_std::fs::FileType,
+) -> Result<Option<WorkspaceDirectoryEntryKind>, WorkspaceDocumentError> {
+    if file_type != cap_std::fs::FileType::unknown() {
+        return Ok(Some(entry_kind(file_type)));
+    }
+    // cap-std may report an unknown dirent type without doing lstat. Resolve
+    // it without following links and relative to the retained directory.
+    let metadata = match directory.symlink_metadata(name) {
+        Ok(metadata) => metadata,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(WorkspaceDocumentError::ReadDirectoryEntry {
+                path: relative_path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    Ok(Some(entry_kind(metadata.file_type())))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -404,8 +839,17 @@ pub enum WorkspaceDirectoryEntryKind {
 /// A classified entry tied to the opened parent directory used to enumerate it.
 pub struct WorkspaceDirectoryEntry {
     relative_path: PathBuf,
-    entry: cap_std::fs::DirEntry,
+    entry: EntrySource,
     kind: WorkspaceDirectoryEntryKind,
+}
+
+enum EntrySource {
+    // `cap_std::fs::DirEntry` is at least 600 bytes on Windows, while the
+    // pointer-sized `Tree` variant makes the difference trip
+    // `clippy::large_enum_variant` there. Box it to keep the enum small on
+    // every platform without changing how entries are opened.
+    Disk(Box<cap_std::fs::DirEntry>),
+    Tree(std::sync::Arc<dyn crate::analyzer::Project>),
 }
 
 impl WorkspaceDirectoryEntry {
@@ -420,11 +864,16 @@ impl WorkspaceDirectoryEntry {
             }
             WorkspaceDirectoryEntryKind::File => (),
         }
+        let EntrySource::Disk(entry) = &self.entry else {
+            return Err(WorkspaceDocumentError::NoDiskIdentity {
+                path: self.relative_path,
+            });
+        };
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
         #[cfg(unix)]
         options.custom_flags(libc::O_NONBLOCK);
-        let file = match self.entry.open_with(&options) {
+        let file = match entry.open_with(&options) {
             Ok(file) => file,
             Err(source) if source.kind() == io::ErrorKind::NotFound => {
                 return Ok(WorkspaceFileFingerprint::Absent);
@@ -461,10 +910,16 @@ impl WorkspaceDirectoryEntry {
                 path: self.relative_path,
             });
         }
-        let directory = open_directory_entry_nofollow(&self.entry, self.relative_path.clone())?;
+        let source = match &self.entry {
+            EntrySource::Disk(entry) => DirectorySource::Disk(open_directory_entry_nofollow(
+                entry,
+                self.relative_path.clone(),
+            )?),
+            EntrySource::Tree(project) => DirectorySource::Tree(std::sync::Arc::clone(project)),
+        };
         Ok(WorkspaceDirectory {
             relative_path: self.relative_path,
-            directory,
+            source,
         })
     }
 
@@ -484,6 +939,23 @@ impl WorkspaceDirectoryEntry {
                 path: self.relative_path,
             });
         }
+        let entry = match &self.entry {
+            EntrySource::Disk(entry) => entry,
+            EntrySource::Tree(project) => {
+                return match read_tree_member(
+                    project.as_ref(),
+                    self.relative_path.clone(),
+                    max_bytes,
+                )? {
+                    TreeMember::Present(document) => Ok(document),
+                    TreeMember::Absent | TreeMember::Indeterminate => {
+                        Err(WorkspaceDocumentError::NotRegularFile {
+                            path: self.relative_path,
+                        })
+                    }
+                };
+            }
+        };
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
         // `O_NOFOLLOW` closes symlink replacement, while `O_NONBLOCK`
@@ -492,7 +964,7 @@ impl WorkspaceDirectoryEntry {
         #[cfg(unix)]
         options.custom_flags(libc::O_NONBLOCK);
         let file =
-            self.entry
+            entry
                 .open_with(&options)
                 .map_err(|source| WorkspaceDocumentError::OpenFile {
                     path: self.relative_path.clone(),
@@ -700,6 +1172,12 @@ pub enum WorkspaceDocumentError {
     PathEscapesWorkspace {
         path: PathBuf,
     },
+    /// The path is in the analyzer-owned namespace (git metadata, generated
+    /// state or a store file), whether or not it exists.
+    AnalyzerOwned {
+        path: PathBuf,
+        class: brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPathClass,
+    },
     ReadFileMetadata {
         path: PathBuf,
         source: io::Error,
@@ -738,6 +1216,11 @@ pub enum WorkspaceDocumentError {
     SymlinkNotAllowed {
         path: PathBuf,
     },
+    /// The root is a pinned tree, which has no on-disk file identity to
+    /// fingerprint.
+    NoDiskIdentity {
+        path: PathBuf,
+    },
 }
 
 impl WorkspaceDocumentError {
@@ -757,6 +1240,7 @@ impl WorkspaceDocumentError {
             | Self::UnsupportedExtension { path, .. }
             | Self::OpenFile { path, .. }
             | Self::PathEscapesWorkspace { path }
+            | Self::AnalyzerOwned { path, .. }
             | Self::ReadFileMetadata { path, .. }
             | Self::NotRegularFile { path }
             | Self::TooLarge { path, .. }
@@ -766,7 +1250,8 @@ impl WorkspaceDocumentError {
             | Self::ReadDirectory { path, .. }
             | Self::ReadDirectoryEntry { path, .. }
             | Self::NotDirectory { path }
-            | Self::SymlinkNotAllowed { path } => path,
+            | Self::SymlinkNotAllowed { path }
+            | Self::NoDiskIdentity { path } => path,
         }
     }
 }
@@ -818,6 +1303,11 @@ impl fmt::Display for WorkspaceDocumentError {
             Self::PathEscapesWorkspace { path } => write!(
                 formatter,
                 "path `{}` resolves outside the workspace capability",
+                path.display()
+            ),
+            Self::AnalyzerOwned { path, class } => write!(
+                formatter,
+                "`{}` is analyzer-owned ({class}); it is not workspace source",
                 path.display()
             ),
             Self::ReadFileMetadata { path, source } => write!(
@@ -875,6 +1365,11 @@ impl fmt::Display for WorkspaceDocumentError {
                 "symbolic links are not allowed in directory traversal: `{}`",
                 path.display()
             ),
+            Self::NoDiskIdentity { path } => write!(
+                formatter,
+                "`{}` is a member of a pinned tree and has no on-disk file identity to fingerprint",
+                path.display()
+            ),
         }
     }
 }
@@ -894,10 +1389,12 @@ impl std::error::Error for WorkspaceDocumentError {
             | Self::NonUtf8Path { .. }
             | Self::UnsupportedExtension { .. }
             | Self::PathEscapesWorkspace { .. }
+            | Self::AnalyzerOwned { .. }
             | Self::NotRegularFile { .. }
             | Self::TooLarge { .. }
             | Self::NotDirectory { .. }
-            | Self::SymlinkNotAllowed { .. } => None,
+            | Self::SymlinkNotAllowed { .. }
+            | Self::NoDiskIdentity { .. } => None,
         }
     }
 }
@@ -905,6 +1402,94 @@ impl std::error::Error for WorkspaceDocumentError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14410: an analyzer-owned document was indistinguishable from a permission error"
+    )]
+    fn analyzer_owned_documents_report_their_class_whether_or_not_they_exist() {
+        use brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPathClass as Class;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        std::fs::write(path.join(".git/config.json"), "{}").unwrap();
+        std::fs::create_dir_all(path.join(".bifrost")).unwrap();
+        std::fs::write(path.join(".bifrost/bifrost_cache.db"), "").unwrap();
+        std::fs::write(path.join("plain.json"), "{}").unwrap();
+        let root = WorkspaceRoot::open(&path).unwrap();
+        for (relative, class) in [
+            (".git/config.json", Class::GitMetadata),
+            (".bifrost/cache/never-created.json", Class::GeneratedState),
+            (".bifrost/bifrost_cache.db", Class::StoreFile),
+        ] {
+            let error = read_workspace_document(&root, Path::new(relative), &["json", "db"], 1024)
+                .unwrap_err();
+            assert!(
+                matches!(&error, WorkspaceDocumentError::AnalyzerOwned { class: found, .. } if *found == class),
+                "{relative}: {error:?}"
+            );
+            assert!(!error.is_not_found(), "{relative}");
+            assert_eq!(error.path(), Path::new(relative));
+            assert!(error.to_string().contains(class.as_str()), "{error}");
+            let error = root
+                .fingerprint_workspace_file(Path::new(relative), 1024)
+                .unwrap_err();
+            assert!(
+                matches!(&error, WorkspaceDocumentError::AnalyzerOwned { class: found, .. } if *found == class),
+                "{relative}: {error:?}"
+            );
+        }
+        assert!(read_workspace_document(&root, Path::new("plain.json"), &["json"], 1024).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15649: retained documents must use live ownership and held-root resolution"
+    )]
+    fn retained_document_ownership_and_root_handle() {
+        use crate::analyzer::Project;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("workspace");
+        for directory in ["cat_a", "cat_b", ".bifrost/cache"] {
+            std::fs::create_dir_all(path.join(directory)).unwrap();
+            std::fs::write(path.join(directory).join("doc.json"), "{}").unwrap();
+        }
+        std::os::unix::fs::symlink(".bifrost/cache/doc.json", path.join("alias.json")).unwrap();
+        let project: std::sync::Arc<dyn Project> = std::sync::Arc::new(
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(&path).unwrap(),
+        );
+        project.configure_generated_directories(&[path.join("cat_a")]);
+        let root = WorkspaceRoot::open_for_project(project.clone()).unwrap();
+        for (old, new) in [("cat_a", "cat_b"), ("cat_b", "cat_a")] {
+            assert!(
+                read_workspace_document(&root, &Path::new(old).join("doc.json"), &["json"], 1024)
+                    .is_err()
+            );
+            assert!(
+                root.fingerprint_workspace_file(&Path::new(old).join("doc.json"), 1024)
+                    .is_err()
+            );
+            assert!(
+                read_workspace_document(&root, &Path::new(new).join("doc.json"), &["json"], 1024)
+                    .is_ok()
+            );
+            assert!(
+                root.fingerprint_workspace_file(&Path::new(new).join("doc.json"), 1024)
+                    .is_ok()
+            );
+            project.configure_generated_directories(&[path.join("cat_b")]);
+        }
+        std::fs::rename(&path, temp.path().join("held")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("alias.json"), "{}").unwrap();
+        assert!(read_workspace_document(&root, Path::new("alias.json"), &["json"], 1024).is_err());
+        assert!(
+            root.fingerprint_workspace_file(Path::new("alias.json"), 1024)
+                .is_err()
+        );
+    }
+
     #[cfg(unix)]
     use crate::test_support::create_fifo;
     use brokk_bifrost_test_macros::hardwon;
@@ -918,6 +1503,19 @@ mod tests {
     #[cfg(unix)]
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
+
+    fn unknown_entry(directory: &WorkspaceDirectory, name: &str) -> WorkspaceDirectoryEntry {
+        let mut remaining = usize::MAX;
+        directory
+            .entries_within_budget_with(&mut remaining, |disk, name, path, _| {
+                classify_disk_entry(disk, name, path, cap_std::fs::FileType::unknown())
+            })
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.relative_path() == Path::new(name))
+            .unwrap()
+    }
 
     #[cfg(unix)]
     fn assert_fifo_operations_return_promptly<T>(
@@ -952,6 +1550,55 @@ mod tests {
             "special-file open blocked for {elapsed:?}"
         );
         result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15649: workspace documents must refuse configured catalogs before opening targets"
+    )]
+    fn documents_refuse_catalogs_and_aliases_preserve_configuration() {
+        use crate::analyzer::Project;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        std::fs::create_dir_all(path.join(".bifrost/policies")).unwrap();
+        std::fs::create_dir(path.join("catalog")).unwrap();
+        for relative in [
+            "normal.rql",
+            "normal.json",
+            "catalog/private.rql",
+            ".bifrost/policies/rule.rqlp",
+            ".bifrost/packs.json",
+        ] {
+            std::fs::write(path.join(relative), "{}").unwrap();
+        }
+        std::os::unix::fs::symlink("catalog/private.rql", path.join("alias.rql")).unwrap();
+        let project = brokk_bifrost_core::analyzer::project::FilesystemProject::new(path).unwrap();
+        project.configure_generated_directories(&[path.join("catalog")]);
+        let project: std::sync::Arc<dyn Project> = std::sync::Arc::new(project);
+        let root = WorkspaceRoot::open_for_project(project.clone()).unwrap();
+        for relative in ["catalog/private.rql", "alias.rql"] {
+            assert!(read_workspace_document(&root, Path::new(relative), &["rql"], 1024).is_err());
+        }
+        for relative in [
+            "normal.rql",
+            "normal.json",
+            ".bifrost/policies/rule.rqlp",
+            ".bifrost/packs.json",
+        ] {
+            assert!(
+                read_workspace_document(&root, Path::new(relative), &["rql", "json", "rqlp"], 1024)
+                    .is_ok()
+            );
+        }
+        // Packs loading acquires raw lexical authority, avoiding a recursion
+        // through the catalog whose location that document itself configures.
+        project.configure_generated_directories(&[path.join(".bifrost")]);
+        let raw = WorkspaceRoot::open(path).unwrap();
+        assert!(
+            read_workspace_document(&raw, Path::new(".bifrost/packs.json"), &["json"], 1024)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1002,6 +1649,208 @@ mod tests {
         assert!(directory.entries_up_to(0).unwrap().is_none());
         assert!(directory.entries_up_to(3).unwrap().is_none());
         assert_eq!(directory.entries_up_to(4).unwrap().unwrap().len(), 4);
+    }
+
+    #[test]
+    #[hardwon("#14964: unknown directory entry types require no-follow metadata")]
+    fn unknown_entry_type_uses_handle_relative_metadata() {
+        let workspace = TempDir::new().unwrap();
+        fs::write(workspace.path().join("query.rql"), "(rule)").unwrap();
+        fs::create_dir(workspace.path().join("nested")).unwrap();
+        let root = WorkspaceRoot::open(workspace.path()).unwrap();
+        let directory = root.root_directory().unwrap();
+        let DirectorySource::Disk(disk) = &directory.source else {
+            panic!("filesystem root must have a disk directory");
+        };
+
+        // Force the same path taken when cap-std reports an unknown dirent,
+        // regardless of the test filesystem's d_type support.
+        let file = unknown_entry(&directory, "query.rql");
+        assert_eq!(file.kind(), WorkspaceDirectoryEntryKind::File);
+        assert_eq!(file.read_document(&["rql"], 64).unwrap().source(), "(rule)");
+        let known_type = disk.symlink_metadata("query.rql").unwrap().file_type();
+        assert_eq!(
+            classify_disk_entry(disk, "missing", Path::new("missing"), known_type).unwrap(),
+            Some(WorkspaceDirectoryEntryKind::File)
+        );
+        let nested = unknown_entry(&directory, "nested");
+        assert_eq!(nested.kind(), WorkspaceDirectoryEntryKind::Directory);
+        assert!(nested.open_directory().is_ok());
+        assert_eq!(
+            classify_disk_entry(
+                disk,
+                "missing",
+                Path::new("missing"),
+                cap_std::fs::FileType::unknown()
+            )
+            .unwrap(),
+            None
+        );
+
+        let file = directory
+            .entries_up_to(2)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.relative_path() == Path::new("query.rql"))
+            .unwrap();
+        assert_eq!(file.kind(), WorkspaceDirectoryEntryKind::File);
+        assert_eq!(file.read_document(&["rql"], 64).unwrap().source(), "(rule)");
+    }
+
+    #[test]
+    #[hardwon("#14964: vanished unknown dirents must not abort or bypass the entry budget")]
+    fn vanished_unknown_entry_is_skipped_and_counts_toward_budget() {
+        let workspace = TempDir::new().unwrap();
+        for name in ["one.rql", "two.rql", "three.rql"] {
+            fs::write(workspace.path().join(name), "(rule)").unwrap();
+        }
+        let root = WorkspaceRoot::open(workspace.path()).unwrap();
+        let directory = root.root_directory().unwrap();
+        let enumerate = |maximum| {
+            let mut first = true;
+            let mut remaining = maximum;
+            directory.entries_within_budget_with(&mut remaining, |disk, name, path, file_type| {
+                if first {
+                    first = false;
+                    // Deterministically model a dirent disappearing between
+                    // readdir and the unknown-type metadata lookup.
+                    classify_disk_entry(
+                        disk,
+                        "vanished.rql",
+                        path,
+                        cap_std::fs::FileType::unknown(),
+                    )
+                } else {
+                    classify_disk_entry(disk, name, path, file_type)
+                }
+            })
+        };
+        assert!(enumerate(2).unwrap().is_none());
+        let entries = enumerate(3).unwrap().unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            assert_eq!(
+                entry.read_document(&["rql"], 64).unwrap().source(),
+                "(rule)"
+            );
+        }
+        let mut remaining = 3;
+        assert!(matches!(
+            directory.entries_within_budget_with(&mut remaining, |_, _, path, _| {
+                Err(WorkspaceDocumentError::ReadDirectoryEntry {
+                    path: path.to_path_buf(),
+                    source: io::Error::from(io::ErrorKind::PermissionDenied),
+                })
+            }),
+            Err(WorkspaceDocumentError::ReadDirectoryEntry { source, .. })
+                if source.kind() == io::ErrorKind::PermissionDenied
+        ));
+    }
+
+    #[test]
+    #[hardwon("#14964: vanished dirents must consume the traversal-wide budget")]
+    fn vanished_entry_consumes_budget_across_directory_listings() {
+        let workspace = TempDir::new().unwrap();
+        fs::write(workspace.path().join("vanishing.rql"), "(rule)").unwrap();
+        fs::create_dir(workspace.path().join("nested")).unwrap();
+        fs::write(workspace.path().join("nested/child.rql"), "(child)").unwrap();
+        let root = WorkspaceRoot::open(workspace.path()).unwrap();
+        let directory = root.root_directory().unwrap();
+        for (initial, child_fits) in [(2, false), (3, true)] {
+            let mut remaining = initial;
+            let entries = directory
+                .entries_within_budget_with(&mut remaining, |disk, name, path, file_type| {
+                    if name == "vanishing.rql" {
+                        classify_disk_entry(
+                            disk,
+                            "already-vanished.rql",
+                            path,
+                            cap_std::fs::FileType::unknown(),
+                        )
+                    } else {
+                        classify_disk_entry(disk, name, path, file_type)
+                    }
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(remaining, initial - 2);
+            let child = entries
+                .into_iter()
+                .next()
+                .unwrap()
+                .open_directory()
+                .unwrap();
+            let entries = child.entries_within_budget(&mut remaining).unwrap();
+            assert_eq!(entries.is_some(), child_fits);
+            if let Some(entries) = entries {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(
+                    entries
+                        .into_iter()
+                        .next()
+                        .unwrap()
+                        .read_document(&["rql"], 64)
+                        .unwrap()
+                        .source(),
+                    "(child)"
+                );
+            }
+            assert_eq!(remaining, 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14964: unknown symlinks and special files must not be followed")]
+    fn unknown_entry_type_refuses_links_and_special_files() {
+        let workspace = TempDir::new().unwrap();
+        fs::write(workspace.path().join("query.rql"), "(rule)").unwrap();
+        symlink("query.rql", workspace.path().join("link.rql")).unwrap();
+        symlink("missing.rql", workspace.path().join("broken.rql")).unwrap();
+        create_fifo(&workspace.path().join("fifo.rql"));
+        let root = WorkspaceRoot::open(workspace.path()).unwrap();
+        let directory = root.root_directory().unwrap();
+        let DirectorySource::Disk(disk) = &directory.source else {
+            panic!("filesystem root must have a disk directory");
+        };
+        for name in ["link.rql", "broken.rql"] {
+            let entry = unknown_entry(&directory, name);
+            assert_eq!(entry.kind(), WorkspaceDirectoryEntryKind::Symlink);
+            assert!(matches!(
+                entry.read_document(&["rql"], 64),
+                Err(WorkspaceDocumentError::SymlinkNotAllowed { .. })
+            ));
+        }
+        assert_eq!(
+            classify_disk_entry(
+                disk,
+                "fifo.rql",
+                Path::new("fifo.rql"),
+                cap_std::fs::FileType::unknown()
+            )
+            .unwrap(),
+            Some(WorkspaceDirectoryEntryKind::Other)
+        );
+        let fifo_type = disk.symlink_metadata("fifo.rql").unwrap().file_type();
+        assert_ne!(fifo_type, cap_std::fs::FileType::unknown());
+        assert_eq!(
+            classify_disk_entry(disk, "missing", Path::new("missing"), fifo_type).unwrap(),
+            Some(WorkspaceDirectoryEntryKind::Other)
+        );
+        for entry in directory.entries_up_to(4).unwrap().unwrap() {
+            if matches!(
+                entry.relative_path().to_str(),
+                Some("link.rql" | "broken.rql")
+            ) {
+                assert_eq!(entry.kind(), WorkspaceDirectoryEntryKind::Symlink);
+                assert!(matches!(
+                    entry.read_document(&["rql"], 64),
+                    Err(WorkspaceDocumentError::SymlinkNotAllowed { .. })
+                ));
+            }
+        }
     }
 
     #[test]

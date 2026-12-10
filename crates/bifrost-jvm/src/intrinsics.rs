@@ -97,6 +97,23 @@ pub const fn language_implicit_root_providers(
     }
 }
 
+/// Whether a package is an implicit root for this language.
+pub fn language_has_implicit_package(language: Language, package: &str) -> bool {
+    language_implicit_root_providers(language).iter().any(
+        |provider| matches!(provider, JvmImplicitRootProvider::Package(name) if *name == package),
+    )
+}
+
+/// Lower precedence values shadow higher ones.
+pub fn language_implicit_root_precedence(
+    language: Language,
+    provider: JvmImplicitRootProvider,
+) -> Option<u32> {
+    language_implicit_roots(language)
+        .iter()
+        .find_map(|(root, rank)| (*root == provider).then_some(*rank))
+}
+
 /// A certified empty root walk is distinct from an unavailable provider.
 #[doc(hidden)]
 #[derive(Debug, PartialEq, Eq)]

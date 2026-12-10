@@ -20,7 +20,7 @@ use brokk_bifrost_analysis::analyzer::usages::member_family::MemberFamilyAnswer;
 
 use brokk_bifrost_analysis::analyzer::usages::member_family::MemberFamilyProvider;
 
-use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+use brokk_bifrost_analysis::analyzer::i_analyzer::{AnalyzerQueryScope, IAnalyzer};
 
 use brokk_bifrost_core::analyzer::query_token::QueryScope;
 
@@ -42,31 +42,46 @@ use brokk_bifrost_rust::graph_support::{
     is_rust_type_member_declaration,
 };
 use brokk_bifrost_rust::hierarchy::{
-    RustMemberFamily, rust_direct_ancestors, rust_direct_descendants, rust_member_family_of,
+    RustMemberFamily, rust_direct_ancestors_answer, rust_direct_descendants,
 };
 
 use crate::analyzer::rust::RustAnalyzer;
 
+fn hierarchy_capture_scope<'a>(
+    analyzer: &'a RustAnalyzer,
+    scoped_cancellation: Option<&CancellationToken>,
+) -> (AnalyzerQueryScope<'a>, Option<CancellationToken>) {
+    let enclosing = analyzer.active_query_cancellation();
+    let effective = match (enclosing, scoped_cancellation) {
+        (Some(enclosing), Some(scoped)) => Some(scoped.combined_with_observing_self(&enclosing)),
+        (Some(enclosing), None) => Some(enclosing),
+        (None, Some(scoped)) => Some(scoped.clone()),
+        (None, None) => None,
+    };
+    let capture = match effective.as_ref() {
+        Some(token) => {
+            AnalyzerQueryScope::capturing_read_incompleteness_with_cancellation(analyzer, token)
+        }
+        None => AnalyzerQueryScope::capturing_read_incompleteness(analyzer),
+    };
+    (capture, effective)
+}
+
 impl TypeHierarchyProvider for RustAnalyzer {
     fn get_direct_ancestors(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
-        HierarchyAnswer::complete(match self.direct_ancestors(code_unit) {
-            Ok(ancestors) => ancestors,
-            Err(error) => {
-                self.record_hierarchy_error(error);
-                Vec::new()
-            }
-        })
+        self.direct_ancestors_answer(code_unit, None)
+            .unwrap_or_else(|_| {
+                HierarchyAnswer::incomplete(HierarchyOpenReason::MemberFamily(
+                    MemberFamilyReason::HierarchyTruncated,
+                ))
+            })
     }
 
     fn get_direct_descendants(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
-        let uncancelled = CancellationToken::default();
-        self.get_direct_descendants_within(
-            code_unit,
-            &brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope::whole_workspace(
-                &uncancelled,
-            ),
-        )
-        .expect("an uncancelled descendant query cannot be cancelled")
+        self.direct_descendants_answer(code_unit, None)
+            .unwrap_or_else(|_| {
+                HierarchyAnswer::incomplete(HierarchyOpenReason::DescendantIndexUnavailable)
+            })
     }
 
     fn supports_type_hierarchy(&self, code_unit: &CodeUnit) -> bool {
@@ -93,26 +108,7 @@ impl TypeHierarchyProvider for RustAnalyzer {
         code_unit: &CodeUnit,
         scope: &brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope<'_>,
     ) -> Result<HierarchyAnswer, Cancelled> {
-        if scope.cancellation().is_cancelled() {
-            return Err(Cancelled);
-        }
-        let answer = match self.direct_ancestors(code_unit) {
-            Ok(edges) => HierarchyAnswer::complete(edges),
-            Err(RustCargoRouteError::Cancelled) => return Err(Cancelled),
-            Err(error) => {
-                self.record_hierarchy_error(error);
-                HierarchyAnswer {
-                    open: vec![HierarchyOpenReason::MemberFamily(
-                        MemberFamilyReason::HierarchyTruncated,
-                    )],
-                    ..HierarchyAnswer::complete(Vec::new())
-                }
-            }
-        };
-        if scope.cancellation().is_cancelled() {
-            return Err(Cancelled);
-        }
-        Ok(answer)
+        self.direct_ancestors_answer(code_unit, Some(scope.cancellation()))
     }
 
     fn get_direct_descendants_within(
@@ -120,127 +116,266 @@ impl TypeHierarchyProvider for RustAnalyzer {
         code_unit: &CodeUnit,
         scope: &brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope<'_>,
     ) -> Result<HierarchyAnswer, Cancelled> {
-        if scope.cancellation().is_cancelled() {
-            return Err(Cancelled);
-        }
-        let descendants = (|| {
-            if !self.descendant_eligible(code_unit)? {
-                return Ok(HashSet::default());
-            }
-            let query = AnalyzerQueryScope::new(self);
-            rust_direct_descendants(self, query.token(), code_unit, &|| {
-                !scope.cancellation().is_cancelled()
-            })
-        })();
-        if scope.cancellation().is_cancelled() {
-            return Err(Cancelled);
-        }
-        match descendants {
-            Ok(descendants) => {
-                let mut edges: Vec<_> = descendants.into_iter().collect();
-                edges.sort();
-                Ok(HierarchyAnswer::complete(edges))
-            }
-            Err(RustCargoRouteError::Cancelled) => Err(Cancelled),
-            Err(error) => {
-                self.record_hierarchy_error(error);
-                Ok(HierarchyAnswer {
-                    open: vec![HierarchyOpenReason::DescendantIndexUnavailable],
-                    ..HierarchyAnswer::complete(Vec::new())
-                })
-            }
-        }
+        self.direct_descendants_answer(code_unit, Some(scope.cancellation()))
     }
 }
-/// Rust's member family: which method of a trait impl answers each method a
-/// trait declares (#1721).
-///
-/// Rust writes the relation down. `impl Trait for Type` names both ends, and
-/// [`RustHierarchyIndex::build`] already resolves both through the file's
-/// import binders to exact `CodeUnit`s -- the same pass that produces the type
-/// relation. The member family is that proof read one level down: inside a
-/// resolved trait-impl edge, an impl member is paired with the trait method of
-/// the same name and the same declared parameter count. Nothing is matched by
-/// fully-qualified name or by rendered signature text, and no pair exists
-/// outside a resolved trait-impl edge, so an inherent method that shares a
-/// name with a trait method is not a member of the family and neither is a
-/// different trait's same-named method.
-///
-/// `proven` means "exhaustive over the indexed workspace": every Rust file
-/// read and parsed, the pair cap unfired, and the trait at the far end has no
-/// implementation this pass could not attribute. A blanket impl
-/// (`impl<T: Bound> Trait for T`), an impl for a type the resolver cannot
-/// name, an impl whose trait reference does not resolve, a macro that can
-/// contribute members to the trait or its impls -- each one makes that trait's
-/// family `incomplete`, and dispatch treats an unproven family as contributing
-/// no target at all. That is the correct failure mode: the call stays exactly
-/// as unresolved as it already was.
-///
-/// One boundary is stated rather than detected. A trait impl produced by
-/// expanding a macro whose token tree does not itself contain the `impl` item
-/// is in no index Bifrost builds -- not the declaration index, not the type
-/// relation -- so no member family can see it. "Exhaustive over the indexed
-/// workspace" is exactly that scope, the same scope Go's family states.
-impl MemberFamilyProvider for RustAnalyzer {
-    fn member_owner_selections(
+#[cfg(test)]
+thread_local! {
+    static OWNER_SELECTION_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWNER_SELECTION_EPOCH_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+struct OwnerSelectionMemoEntry {
+    answer: brokk_bifrost_analysis::analyzer::usages::member_family::MemberOwnerSelections,
+    receipt: brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
+}
+impl brokk_bifrost_core::domain_memo::ReplayEntry for OwnerSelectionMemoEntry {}
+impl brokk_bifrost_core::retention_budget::RetainedBytes for OwnerSelectionMemoEntry {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.receipt.retained_bytes()
+    }
+}
+type OwnerSelectionMemo = brokk_bifrost_core::domain_memo::ReplayingRegion<
+    (
+        brokk_bifrost_analysis::analyzer::inventory::SelectedReadMemoIdentity,
+        CodeUnit,
+    ),
+    OwnerSelectionMemoEntry,
+>;
+
+impl RustAnalyzer {
+    fn memoized_member_owner_selections(
         &self,
         member: &CodeUnit,
-        _receiver: brokk_bifrost_core::analyzer::structural::callable::CalleeTypeShape,
-        concrete_self: Option<
-            &brokk_bifrost_analysis::analyzer::usages::member_family::ResolvedMemberSelf,
-        >,
-        _call_site: &brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest,
+        cancellation: Option<&CancellationToken>,
+    ) -> brokk_bifrost_analysis::analyzer::usages::member_family::MemberOwnerSelections {
+        use brokk_bifrost_analysis::analyzer::derivation_host::{
+            read_frame, rust_route_question_identity,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::member_family::{
+            MemberFamilyAnswer, MemberOwnerInventoryReason as R, MemberOwnerInventoryStatus,
+            MemberOwnerRows, MemberOwnerSelections,
+        };
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause as U;
+        let stopped = |reason| {
+            MemberOwnerSelections::new(
+                MemberFamilyAnswer::unsupported_answer().descendants,
+                MemberOwnerInventoryStatus::Open(vec![reason]),
+                MemberOwnerRows::empty(),
+                &self._retention_budget,
+            )
+        };
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return stopped(R::Cancelled);
+        }
+        let snapshots = self.inner.selected_workspace_snapshots();
+        let Some(snapshot) = snapshots.get("rust") else {
+            return stopped(R::ReaderUnavailable(U::ValidationFailed));
+        };
+        let question =
+            rust_route_question_identity(self, self.analyzer_store().as_ref(), snapshot.clone());
+        let result = read_frame::with_read_frame(
+            &question,
+            || Err(U::MissingOperationReadFrame),
+            |inventory| {
+                let _lease = inventory
+                    .derivation_read_boxed()
+                    .map_err(|error| self.store_failure(error))?;
+                let read_identity = || {
+                    inventory
+                        .selected_read_memo_identity()
+                        .map_err(|error| self.store_failure(error))
+                };
+                const MAX_SELECTION_ATTEMPTS: usize = 3;
+                let Some(first_identity) = read_identity()? else {
+                    return Err(U::ValidationFailed);
+                };
+                for _ in 0..MAX_SELECTION_ATTEMPTS {
+                    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(U::Cancelled);
+                    }
+                    let Some(identity) = read_identity()? else {
+                        return Err(U::ValidationFailed);
+                    };
+                    if !first_identity.same_reader_snapshot(identity) {
+                        return Err(U::ValidationFailed);
+                    }
+                    let key = (identity, member.clone());
+                    let memo = self.inner.active_query_request_memo::<OwnerSelectionMemo>();
+                    if let Some(entry) = memo.as_ref().and_then(|memo| memo.peek(&key)) {
+                        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                            return Err(U::Cancelled);
+                        }
+                        if read_identity()? != Some(identity) {
+                            return Err(U::ValidationFailed);
+                        }
+                        entry.receipt.replay();
+                        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                            return Err(U::Cancelled);
+                        }
+                        if read_identity()? != Some(identity) {
+                            return Err(U::ValidationFailed);
+                        }
+                        return Ok(entry.answer.clone());
+                    }
+                    let (answer, receipt) =
+                        brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(
+                            self,
+                            || self.compute_member_owner_selections(member, cancellation),
+                        );
+                    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(U::Cancelled);
+                    }
+                    #[cfg(test)]
+                    OWNER_SELECTION_EPOCH_FAULT.with(|fault| match fault.replace(0) {
+                        1 => inventory.note_stage_content_commit(),
+                        2 => {
+                            inventory
+                                .pause_stage_read()
+                                .expect("pause selected test reader");
+                            inventory
+                                .resume_stage_read()
+                                .expect("resume selected test reader");
+                        }
+                        _ => {}
+                    });
+                    let Some(after_fill) = read_identity()? else {
+                        return Err(U::ValidationFailed);
+                    };
+                    if !first_identity.same_reader_snapshot(after_fill) {
+                        return Err(U::ValidationFailed);
+                    }
+                    if after_fill != identity {
+                        continue;
+                    }
+                    use brokk_bifrost_core::analyzer::reuse_verdict::{
+                        CapBinding, CarriesReuseVerdict, ReuseVerdict, SelectionEvidence, admit,
+                    };
+                    let admitted = admit(
+                        CapBinding::Unbound,
+                        (),
+                        receipt.reuse_verdict(),
+                        ReuseVerdict::Content,
+                        SelectionEvidence::NotApplicable,
+                    )
+                    .is_some();
+                    if admitted
+                        && receipt.request_memo_admissible()
+                        && !answer.inventory_has_operational_failure()
+                        && let Some(memo) = memo
+                    {
+                        let entry =
+                            memo.insert(key.clone(), OwnerSelectionMemoEntry { answer, receipt });
+                        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                            memo.invalidate(&key);
+                            return Err(U::Cancelled);
+                        }
+                        if read_identity()? != Some(identity) {
+                            memo.invalidate(&key);
+                            return Err(U::ValidationFailed);
+                        }
+                        return Ok(entry.answer.clone());
+                    }
+                    return Ok(answer);
+                }
+                Err(U::ValidationFailed)
+            },
+        );
+        match result.and_then(|answer| answer) {
+            Ok(answer) => answer,
+            Err(U::Cancelled) => stopped(R::Cancelled),
+            Err(cause) => stopped(R::ReaderUnavailable(cause)),
+        }
+    }
+
+    fn compute_member_owner_selections(
+        &self,
+        member: &CodeUnit,
+        cancellation: Option<&CancellationToken>,
     ) -> brokk_bifrost_analysis::analyzer::usages::member_family::MemberOwnerSelections {
         use brokk_bifrost_analysis::analyzer::usages::member_family::{
             MemberOwnerIdentity, MemberOwnerInventoryReason, MemberOwnerInventoryStatus,
-            MemberOwnerSelection, MemberOwnerSelectionReason, MemberOwnerSelections,
-            MemberOwnerUnknownReason, ResolvedMemberSelf,
+            MemberOwnerRows, MemberOwnerSelection, MemberOwnerSelectionReason,
+            MemberOwnerSelections, MemberOwnerUnknownReason, ResolvedMemberSelf,
         };
         use brokk_bifrost_rust::hierarchy::{
-            RustOwnerSelectionReason, rust_member_owner_selections,
+            RustMemberOwnerSelection, RustOwnerSelectionReason, rust_member_owner_selections,
         };
 
         if rust_member_family_capability(member) == MemberFamilyCapability::Unsupported {
             return MemberOwnerSelections::unsupported();
         }
-        let family_completeness = self.member_family(member, None).descendants;
-        let scope = AnalyzerQueryScope::new(self);
-        let selected = match rust_member_owner_selections(self, scope.token(), member) {
+        #[cfg(test)]
+        OWNER_SELECTION_FILLS.with(|fills| fills.set(fills.get() + 1));
+        let (scope, cancellation) = hierarchy_capture_scope(self, cancellation);
+        let family_completeness = self
+            .member_family(member, cancellation.as_ref())
+            .descendants;
+        let selected = match rust_member_owner_selections(
+            self,
+            scope.token(),
+            member,
+            &|| {
+                !cancellation
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            },
+            &self._retention_budget,
+        ) {
             Ok(selected) => selected,
+            Err(RustCargoRouteError::Cancelled) => {
+                return MemberOwnerSelections::new(
+                    family_completeness,
+                    MemberOwnerInventoryStatus::Open(vec![MemberOwnerInventoryReason::Cancelled]),
+                    MemberOwnerRows::empty(),
+                    &self._retention_budget,
+                );
+            }
             Err(error) => {
                 self.record_hierarchy_error(error);
-                return MemberOwnerSelections {
+                return MemberOwnerSelections::new(
                     family_completeness,
-                    inventory: MemberOwnerInventoryStatus::Open(vec![
+                    MemberOwnerInventoryStatus::Open(vec![
                         MemberOwnerInventoryReason::FactsUnavailable,
                     ]),
-                    owners: Vec::new(),
-                };
+                    MemberOwnerRows::empty(),
+                    &self._retention_budget,
+                );
             }
         };
-        let Some((trait_declaration, owners)) = selected else {
-            return MemberOwnerSelections {
+        let Some(RustMemberOwnerSelection {
+            trait_declaration,
+            owners,
+            complete,
+            owners_charge: owner_charge,
+        }) = selected
+        else {
+            return MemberOwnerSelections::new(
                 family_completeness,
-                inventory: MemberOwnerInventoryStatus::Open(vec![
+                MemberOwnerInventoryStatus::Open(vec![
                     MemberOwnerInventoryReason::ContractUnavailable,
                 ]),
-                owners: Vec::new(),
-            };
+                MemberOwnerRows::empty(),
+                &self._retention_budget,
+            );
         };
+        let projection_charge =
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                &self._retention_budget,
+                owners.len() * std::mem::size_of::<MemberOwnerSelection>(),
+            );
         let owners = owners
             .into_iter()
-            .filter_map(|owner| {
+            .take_while(|_| {
+                !cancellation
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            })
+            .map(|owner| {
                 let resolved_self = owner.resolved_self.map(|declaration| ResolvedMemberSelf {
                     declaration,
                     substitution: Vec::new(),
                 });
-                // An unresolved Self is not proof that this owner is irrelevant.
-                // Reject only a resolved nominal Self known to be different.
-                if let (Some(exact), Some(resolved)) = (concrete_self, resolved_self.as_ref())
-                    && resolved != exact
-                {
-                    return None;
-                }
                 let reason = match owner.reason {
                     RustOwnerSelectionReason::OwnItem => MemberOwnerSelectionReason::OwnItem,
                     RustOwnerSelectionReason::Default => MemberOwnerSelectionReason::Default,
@@ -274,7 +409,7 @@ impl MemberFamilyProvider for RustAnalyzer {
                         }
                     }),
                 };
-                Some(MemberOwnerSelection {
+                MemberOwnerSelection {
                     owner: MemberOwnerIdentity {
                         file: owner.file,
                         declaration: owner.declaration,
@@ -282,16 +417,184 @@ impl MemberFamilyProvider for RustAnalyzer {
                     resolved_self,
                     selected_method: owner.selected_method,
                     reason,
-                })
+                }
             })
             .collect();
-        MemberOwnerSelections {
-            family_completeness,
-            inventory: MemberOwnerInventoryStatus::Open(vec![
-                MemberOwnerInventoryReason::ImplementorReadinessUnavailable { trait_declaration },
-            ]),
-            owners,
+        let mut reasons =
+            vec![MemberOwnerInventoryReason::ImplementorReadinessUnavailable { trait_declaration }];
+        if !complete
+            || scope.store_error().is_some()
+            || !scope.captured_read_incompleteness().is_empty()
+        {
+            reasons.push(MemberOwnerInventoryReason::FactsUnavailable);
         }
+        drop(owner_charge);
+        drop(projection_charge);
+        MemberOwnerSelections::new(
+            family_completeness,
+            MemberOwnerInventoryStatus::Open(reasons),
+            MemberOwnerRows::new(owners, &self._retention_budget),
+            &self._retention_budget,
+        )
+    }
+}
+
+/// Rust's member family: which method of a trait impl answers each method a
+/// trait declares (#1721).
+///
+/// Rust writes the relation down. `impl Trait for Type` names both ends, and
+/// [`RustHierarchyIndex::build`] already resolves both through the file's
+/// import binders to exact `CodeUnit`s -- the same pass that produces the type
+/// relation. The member family is that proof read one level down: inside a
+/// resolved trait-impl edge, an impl member is paired with the trait method of
+/// the same name and the same declared parameter count. Nothing is matched by
+/// fully-qualified name or by rendered signature text, and no pair exists
+/// outside a resolved trait-impl edge, so an inherent method that shares a
+/// name with a trait method is not a member of the family and neither is a
+/// different trait's same-named method.
+///
+/// `proven` means "exhaustive over the indexed workspace": every Rust file
+/// read and parsed, the pair cap unfired, and the trait at the far end has no
+/// implementation this pass could not attribute. A blanket impl
+/// (`impl<T: Bound> Trait for T`), an impl for a type the resolver cannot
+/// name, an impl whose trait reference does not resolve, a macro that can
+/// contribute members to the trait or its impls -- each one makes that trait's
+/// family `incomplete`. Established edges remain available, while dispatch
+/// must preserve the unknown remainder.
+///
+/// One boundary is stated rather than detected. A trait impl produced by
+/// expanding a macro whose token tree does not itself contain the `impl` item
+/// is in no index Bifrost builds -- not the declaration index, not the type
+/// relation -- so no member family can see it. "Exhaustive over the indexed
+/// workspace" is exactly that scope, the same scope Go's family states.
+impl MemberFamilyProvider for RustAnalyzer {
+    fn with_member_owner_selection_batch(
+        &self,
+        _member: &CodeUnit,
+        cancellation: Option<&CancellationToken>,
+        callback: &mut dyn FnMut(),
+    ) {
+        use brokk_bifrost_analysis::analyzer::derivation_host::{
+            read_frame, rust_route_question_identity, selected_rust_snapshot,
+        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome as Inputs;
+        use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
+            SelectedMountInventoryOpenOutcome as Open, SelectedResolutionLanguage,
+        };
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause as U;
+        let (_scope, batch_token) = hierarchy_capture_scope(self, cancellation);
+        let batch_token = batch_token.unwrap_or_default();
+        // Existing operation frames retain authority. A mismatched one refuses
+        // inside with_read_frame instead of being hidden by a new inventory.
+        if brokk_bifrost_analysis::analyzer::store::resolution_operation::retained_rust_operation_frame_active()
+            || brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_selected_operation_active()
+        {
+            callback();
+            return;
+        }
+        let snapshots = self.inner.selected_workspace_snapshots();
+        let Some(snapshot) = snapshots.get("rust").cloned() else {
+            callback();
+            return;
+        };
+        let identity =
+            rust_route_question_identity(self, self.analyzer_store().as_ref(), snapshot.clone());
+        read_frame::with_query_read_frame(
+            identity,
+            || {
+                let inputs = self
+                    .inner
+                    .selected_rust_resolution_overlay_inputs_for_frame(
+                        snapshots.as_ref(),
+                        &batch_token,
+                        None,
+                    )
+                    .map_err(|error| self.store_failure(error))?;
+                let (masks, content_mounts) = match inputs {
+                    Inputs::Ready {
+                        masks,
+                        content_mounts,
+                    } => (masks, content_mounts),
+                    Inputs::Cancelled => return Err(U::Cancelled),
+                    Inputs::Unavailable(reason) => {
+                        return Err(U::Failed(
+                            format!("Rust owner selection unavailable: {reason:?}").into(),
+                        ));
+                    }
+                    Inputs::Stale(reason) => {
+                        return Err(U::Failed(
+                            format!("Rust owner selection stale: {reason:?}").into(),
+                        ));
+                    }
+                };
+                let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+                match self
+                    .analyzer_store()
+                    .open_selected_mount_inventory_with_content_mounts(
+                        self.inner.workspace_id(),
+                        snapshots.as_ref(),
+                        &languages,
+                        &masks,
+                        &content_mounts,
+                        &batch_token,
+                    )
+                    .map_err(|error| self.store_failure(error))?
+                {
+                    Open::Ready(inventory) => {
+                        if selected_rust_snapshot(&*inventory).ok().as_ref() != Some(&snapshot) {
+                            return Err(U::ValidationFailed);
+                        }
+                        inventory.stamp_declared_rust_route_recipe();
+                        Ok(inventory)
+                    }
+                    Open::Cancelled => Err(U::Cancelled),
+                    Open::Unavailable(reason) => Err(U::Failed(
+                        format!("Rust owner inventory unavailable: {reason:?}").into(),
+                    )),
+                    Open::Stale(reason) => Err(U::Failed(
+                        format!("Rust owner inventory stale: {reason:?}").into(),
+                    )),
+                }
+            },
+            callback,
+        );
+    }
+
+    fn member_owner_selections(
+        &self,
+        member: &CodeUnit,
+        _receiver: brokk_bifrost_core::analyzer::structural::callable::CalleeTypeShape,
+        concrete_self: Option<
+            &brokk_bifrost_analysis::analyzer::usages::member_family::ResolvedMemberSelf,
+        >,
+        _call_site: &brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest,
+    ) -> brokk_bifrost_analysis::analyzer::usages::member_family::MemberOwnerSelections {
+        use brokk_bifrost_analysis::analyzer::usages::member_family::MemberOwnerRows;
+        if rust_member_family_capability(member) == MemberFamilyCapability::Unsupported {
+            return brokk_bifrost_analysis::analyzer::usages::member_family::MemberOwnerSelections::unsupported();
+        }
+        let (scope, token) = hierarchy_capture_scope(self, None);
+        let mut answer = brokk_bifrost_analysis::analyzer::usages::member_family::with_member_owner_selection_batch(self, member, token.as_ref(), || {
+            self.memoized_member_owner_selections(member, token.as_ref())
+        });
+        if let Some(exact) = concrete_self {
+            answer.owners = answer.owners.filtered(&self._retention_budget, |owner| {
+                !token.as_ref().is_some_and(CancellationToken::is_cancelled)
+                    && owner
+                        .resolved_self
+                        .as_ref()
+                        .is_none_or(|resolved| resolved == exact)
+            });
+        }
+        if token.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            answer = brokk_bifrost_analysis::analyzer::usages::member_family::MemberOwnerSelections::new(
+                answer.family_completeness,
+                brokk_bifrost_analysis::analyzer::usages::member_family::MemberOwnerInventoryStatus::Open(vec![brokk_bifrost_analysis::analyzer::usages::member_family::MemberOwnerInventoryReason::Cancelled]),
+                MemberOwnerRows::empty(), &self._retention_budget,
+            );
+        }
+        drop(scope);
+        answer
     }
 
     fn member_family_capability(&self, member: &CodeUnit) -> MemberFamilyCapability {
@@ -334,11 +637,24 @@ fn rust_member_family(
     if capability == MemberFamilyCapability::Unsupported {
         return MemberFamilyAnswer::unsupported_answer();
     }
-    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+    let (scope, effective) = hierarchy_capture_scope(analyzer, cancellation);
+    let cancelled = || {
+        effective
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    };
+    if cancelled() {
         return MemberFamilyAnswer::incomplete(capability, MemberFamilyReason::HierarchyTruncated);
     }
     if !member.is_function() {
-        match is_rust_type_member_declaration(analyzer, member) {
+        let is_type_member = is_rust_type_member_declaration(analyzer, member);
+        if cancelled() {
+            return MemberFamilyAnswer::incomplete(
+                capability,
+                MemberFamilyReason::HierarchyTruncated,
+            );
+        }
+        match is_type_member {
             Ok(true) => {}
             Ok(false) => {
                 return MemberFamilyAnswer::no_family(capability, MemberFamilyReason::NotAMethod);
@@ -353,34 +669,60 @@ fn rust_member_family(
         }
     }
 
-    let scope = AnalyzerQueryScope::new(analyzer);
-    let family = match rust_member_family_of(analyzer, scope.token(), member) {
-        Ok(family) => family,
+    let family = match brokk_bifrost_rust::hierarchy::rust_member_family_and_setup_of_while(
+        analyzer,
+        scope.token(),
+        member,
+        &|| !cancelled(),
+    ) {
+        Ok(answer) => answer,
+        Err(RustCargoRouteError::Cancelled) => {
+            return MemberFamilyAnswer::incomplete(
+                capability,
+                MemberFamilyReason::HierarchyTruncated,
+            );
+        }
         Err(error) => {
-            analyzer.record_hierarchy_error(error);
+            if !cancelled() {
+                analyzer.record_hierarchy_error(error);
+            }
             return MemberFamilyAnswer::incomplete(
                 capability,
                 MemberFamilyReason::HierarchyTruncated,
             );
         }
     };
-    let (implements, implemented_by) = match family {
+    let (family, setup_unavailable) = family;
+    if cancelled() {
+        return MemberFamilyAnswer::incomplete(capability, MemberFamilyReason::HierarchyTruncated);
+    }
+    // An unavailable census setup read opened the census rather than failing
+    // the question; it is still the operational stop it was before (#17938).
+    if setup_unavailable {
+        analyzer.record_hierarchy_error(RustCargoRouteError::Unavailable);
+    }
+    let (implements, implemented_by, reason) = match family {
         RustMemberFamily::Proven {
             implements,
             implemented_by,
-        } => (implements, implemented_by),
-        RustMemberFamily::NotEnumerable => {
-            return MemberFamilyAnswer::incomplete(
-                capability,
-                MemberFamilyReason::HierarchyTruncated,
-            );
-        }
+        } => (implements, implemented_by, None),
+        RustMemberFamily::NotEnumerable {
+            implements,
+            implemented_by,
+            reason,
+        } => (implements, implemented_by, Some(reason)),
         // A free function and an inherent method join no trait family, and
         // that is a complete answer: Rust dispatches an inherent method
         // statically. A member the index did not record while its declaration
         // site *is* a trait or a trait impl is a fact the index is missing,
         // not an exclusion.
         RustMemberFamily::NotTracked => {
+            if !scope.captured_read_incompleteness().is_empty() {
+                return MemberFamilyAnswer::incomplete(
+                    capability,
+                    MemberFamilyReason::HierarchyTruncated,
+                );
+            }
             let associated: Result<bool, RustCargoRouteError> = (|| {
                 if let Some(parent) = analyzer.parent_of(member)
                     && brokk_bifrost_rust::graph_support::is_trait_owner(analyzer, &parent)?
@@ -389,6 +731,12 @@ fn rust_member_family(
                 }
                 is_rust_trait_impl_member_declaration(analyzer, member)
             })();
+            if cancelled() {
+                return MemberFamilyAnswer::incomplete(
+                    capability,
+                    MemberFamilyReason::HierarchyTruncated,
+                );
+            }
             return match associated {
                 Ok(true) => {
                     MemberFamilyAnswer::incomplete(capability, MemberFamilyReason::OwnerUnknown)
@@ -407,19 +755,127 @@ fn rust_member_family(
     // Rust has no overloading, so the trait method a member answers is singled
     // out by its name inside the resolved trait-impl edge, with the declared
     // parameter count as the structural confirmation.
-    brokk_bifrost_analysis::analyzer::usages::member_family::proven_member_family_answer(
-        capability,
-        member,
-        implements.into_iter().map(|edge| (edge.member, edge.owner)),
-        implemented_by
-            .into_iter()
-            .map(|edge| (edge.member, edge.owner)),
-    )
+    let answer =
+        brokk_bifrost_analysis::analyzer::usages::member_family::proven_member_family_answer(
+            capability,
+            member,
+            implements.into_iter().map(|edge| (edge.member, edge.owner)),
+            implemented_by
+                .into_iter()
+                .map(|edge| (edge.member, edge.owner)),
+        );
+    if let Some(reason) = reason.or_else(|| {
+        (!scope.captured_read_incompleteness().is_empty())
+            .then_some(MemberFamilyReason::HierarchyTruncated)
+    }) {
+        MemberFamilyAnswer::incomplete_with_edges(capability, reason, answer.edges, Vec::new())
+    } else {
+        answer
+    }
 }
 
 impl RustAnalyzer {
+    fn direct_ancestors_answer(
+        &self,
+        code_unit: &CodeUnit,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<HierarchyAnswer, Cancelled> {
+        let (capture, effective) = hierarchy_capture_scope(self, cancellation);
+        let cancelled = || {
+            effective
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        };
+        let cancelled_answer = || {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                Err(Cancelled)
+            } else {
+                Ok(HierarchyAnswer::incomplete(
+                    HierarchyOpenReason::MemberFamily(MemberFamilyReason::HierarchyTruncated),
+                ))
+            }
+        };
+        if cancelled() {
+            return cancelled_answer();
+        }
+        let result = self.direct_ancestors_routed(code_unit, &|| !cancelled());
+        if cancelled() {
+            return cancelled_answer();
+        }
+        let mut answer = match result {
+            Ok(answer) => self.project_direct_ancestors(answer),
+            Err(RustCargoRouteError::Cancelled) => return cancelled_answer(),
+            Err(error) => {
+                self.record_hierarchy_error(error);
+                HierarchyAnswer::incomplete(HierarchyOpenReason::MemberFamily(
+                    MemberFamilyReason::HierarchyTruncated,
+                ))
+            }
+        };
+        if !capture.captured_read_incompleteness().is_empty() && answer.open.is_empty() {
+            answer.open.push(HierarchyOpenReason::MemberFamily(
+                MemberFamilyReason::HierarchyTruncated,
+            ));
+        }
+        Ok(answer)
+    }
+
+    fn direct_descendants_answer(
+        &self,
+        code_unit: &CodeUnit,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<HierarchyAnswer, Cancelled> {
+        let (capture, effective) = hierarchy_capture_scope(self, cancellation);
+        let cancelled = || {
+            effective
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        };
+        let cancelled_answer = || {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                Err(Cancelled)
+            } else {
+                Ok(HierarchyAnswer::incomplete(
+                    HierarchyOpenReason::DescendantIndexUnavailable,
+                ))
+            }
+        };
+        if cancelled() {
+            return cancelled_answer();
+        }
+        let descendants = (|| {
+            if !self.descendant_eligible(code_unit)? {
+                return Ok(HashSet::default());
+            }
+            rust_direct_descendants(self, capture.token(), code_unit, &|| !cancelled())
+        })();
+        if cancelled() {
+            return cancelled_answer();
+        }
+        match descendants {
+            Ok(descendants) => {
+                let mut edges: Vec<_> = descendants.into_iter().collect();
+                edges.sort();
+                let mut answer = HierarchyAnswer::complete(edges);
+                if !capture.captured_read_incompleteness().is_empty() {
+                    answer
+                        .open
+                        .push(HierarchyOpenReason::DescendantIndexUnavailable);
+                }
+                Ok(answer)
+            }
+            Err(RustCargoRouteError::Cancelled) => cancelled_answer(),
+            Err(error) => {
+                self.record_hierarchy_error(error);
+                Ok(HierarchyAnswer::incomplete(
+                    HierarchyOpenReason::DescendantIndexUnavailable,
+                ))
+            }
+        }
+    }
+
     fn descendant_eligible(&self, code_unit: &CodeUnit) -> Result<bool, RustCargoRouteError> {
-        if !self.supports_type_hierarchy(code_unit) {
+        if !self.declares(code_unit.source(), code_unit) {
             return Ok(false);
         }
         is_rust_trait_declaration(self, code_unit)
@@ -429,25 +885,67 @@ impl RustAnalyzer {
         &self,
         code_unit: &CodeUnit,
     ) -> Result<Vec<CodeUnit>, RustCargoRouteError> {
-        if !self.supports_type_hierarchy(code_unit) {
-            return Ok(Vec::new());
+        let answer = self.direct_ancestors_routed(code_unit, &|| true)?;
+        if answer.complete {
+            Ok(answer.value)
+        } else {
+            Err(RustCargoRouteError::Unavailable)
         }
-        let is_trait = is_rust_trait_declaration(self, code_unit)?;
-        if is_trait {
-            return Ok(Vec::new());
-        }
-        let scope = AnalyzerQueryScope::new(self);
-        rust_direct_ancestors(self, scope.token(), code_unit, &|| true)
     }
 
-    /// Legacy hierarchy capability methods cannot return a failure value. Keep
-    /// that failure on the enclosing query boundary and never memoize its empty
-    /// projection as a successfully built hierarchy.
+    fn direct_ancestors_routed(
+        &self,
+        code_unit: &CodeUnit,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Result<
+        brokk_bifrost_rust::graph_support::RustRoutedAnswer<Vec<CodeUnit>>,
+        RustCargoRouteError,
+    > {
+        if !self.declares(code_unit.source(), code_unit) {
+            return Ok(brokk_bifrost_rust::graph_support::RustRoutedAnswer::complete(Vec::new()));
+        }
+        let is_trait = is_rust_trait_declaration(self, code_unit)?;
+        if is_trait
+            || !(is_rust_struct_declaration(self, code_unit)?
+                || is_rust_enum_declaration(self, code_unit)?
+                || is_rust_type_alias_declaration(self, code_unit)?)
+        {
+            return Ok(brokk_bifrost_rust::graph_support::RustRoutedAnswer::complete(Vec::new()));
+        }
+        let scope = AnalyzerQueryScope::new(self);
+        rust_direct_ancestors_answer(self, scope.token(), code_unit, keep_going)
+    }
+
+    fn project_direct_ancestors(
+        &self,
+        answer: brokk_bifrost_rust::graph_support::RustRoutedAnswer<Vec<CodeUnit>>,
+    ) -> HierarchyAnswer {
+        if answer.complete {
+            HierarchyAnswer::complete(answer.value)
+        } else {
+            self.record_hierarchy_error(RustCargoRouteError::Unavailable);
+            HierarchyAnswer {
+                open: vec![HierarchyOpenReason::MemberFamily(
+                    MemberFamilyReason::HierarchyTruncated,
+                )],
+                ..HierarchyAnswer::complete(answer.value)
+            }
+        }
+    }
+
+    /// Report route incompleteness at the query boundary. Store failures are
+    /// recorded at their source, before they become route unavailability.
     pub(crate) fn record_hierarchy_error(&self, error: RustCargoRouteError) {
-        self.inner
-            .record_store_error(brokk_bifrost_analysis::analyzer::store::StoreError::new(
-                format!("Rust hierarchy could not read canonical facts: {error:?}"),
-            ));
+        use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
+
+        self.record_query_incomplete(match error {
+            RustCargoRouteError::Unavailable => QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustHierarchyEvidenceUnavailable),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
+            },
+            RustCargoRouteError::Cancelled => QueryReadIncomplete::Cancelled,
+        });
     }
 }
 #[cfg(test)]
@@ -536,6 +1034,16 @@ mod tests {
             analyzer.member_family(&draw, None).descendants.outcome
         );
         assert_eq!(answer.owners.len(), 10, "{answer:?}");
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let stopped = brokk_bifrost_analysis::analyzer::usages::member_family::with_member_owner_selection_batch(
+            &analyzer, &draw, Some(&cancelled), || analyzer.member_owner_selections(&draw, CalleeTypeShape::DynTrait, None, &site)
+        );
+        assert!(stopped.owners.is_empty());
+        assert!(
+            matches!(stopped.inventory, MemberOwnerInventoryStatus::Open(reasons)
+            if reasons.contains(&MemberOwnerInventoryReason::Cancelled))
+        );
         for name in [
             "A",
             "B",
@@ -804,6 +1312,13 @@ mod tests {
             answer.outcome,
             answer.reason
         );
+        established_family_edges(&answer, relation)
+    }
+
+    pub(in crate::analyzer::rust::hierarchy) fn established_family_edges(
+        answer: &MemberFamilyAnswer,
+        relation: MethodFamilyRelation,
+    ) -> Vec<String> {
         let mut rendered: Vec<String> = answer
             .edges
             .iter()
@@ -887,7 +1402,7 @@ mod tests {
 
     #[test]
     fn canonical_primary_query_keeps_occurrences_and_facts_on_one_blob() {
-        use brokk_bifrost_analysis::analyzer::store::liveness::LivePathEntry;
+        use brokk_bifrost_store::analyzer::store::liveness::LivePathEntry;
         use std::cell::Cell;
 
         let source_a = "type Alpha = u8;";
@@ -1193,7 +1708,10 @@ generate! { struct Generated; impl Contract for Generated {} }
             fixture.project_root(),
             "src/lib.rs",
         );
-        analyzer.analyzer_store().drop_rust_modules_table_for_test();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .drop_rust_modules_table_for_test();
         let _scope = AnalyzerQueryScope::new(&analyzer);
         assert!(
             brokk_bifrost_rust::graph_support::canonical_rust_file_import_binder(
@@ -1245,7 +1763,10 @@ mod other {
             "trait Contract {} struct Item; impl Contract for Item {}",
         )]);
         let owner = definition(&analyzer, "Contract");
-        analyzer.analyzer_store().drop_rust_modules_table_for_test();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .drop_rust_modules_table_for_test();
         let scope = AnalyzerQueryScope::new(&analyzer);
         assert!(
             brokk_bifrost_rust::graph_support::trait_implementer_names(
@@ -1381,7 +1902,10 @@ impl Contract for Item {
             "trait Contract { fn run(&self); } struct Item; impl Contract for Item { fn run(&self) {} }",
         )]);
         let member = definition(&analyzer, "Contract.run");
-        analyzer.analyzer_store().drop_rust_modules_table_for_test();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .drop_rust_modules_table_for_test();
         assert!(analyzer.rust_trait_member_implementations(&member).is_err());
     }
     #[test]
@@ -1653,6 +2177,576 @@ mod local {
         }
     }
     #[test]
+    fn hierarchy_preserves_enclosing_cancellation() {
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "trait Runnable {} struct Worker; impl Runnable for Worker {}",
+        )]);
+        let worker = definition(&analyzer, "Worker");
+        let runnable = definition(&analyzer, "Runnable");
+        let outer_token = CancellationToken::new();
+        let _outer = AnalyzerQueryScope::with_cancellation(&analyzer, &outer_token);
+        let fresh = CancellationToken::new();
+        let scoped =
+            brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope::whole_workspace(
+                &fresh,
+            );
+        outer_token.cancel();
+        assert!(!analyzer.get_direct_ancestors(&worker).open.is_empty());
+        assert!(!analyzer.get_direct_descendants(&runnable).open.is_empty());
+        assert!(
+            !analyzer
+                .get_direct_descendants_within(&runnable, &scoped)
+                .unwrap()
+                .open
+                .is_empty()
+        );
+        assert!(
+            !analyzer
+                .get_direct_ancestors_within(&worker, &scoped)
+                .unwrap()
+                .open
+                .is_empty()
+        );
+        fresh.cancel();
+        assert!(matches!(
+            analyzer.get_direct_descendants_within(&runnable, &scoped),
+            Err(Cancelled)
+        ));
+        assert!(matches!(
+            analyzer.get_direct_ancestors_within(&worker, &scoped),
+            Err(Cancelled)
+        ));
+    }
+
+    #[test]
+    fn workspace_hierarchy_enclosing_cancellation_is_open() {
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[(
+                "src/lib.rs",
+                "trait Runnable {} struct Worker; impl Runnable for Worker {}",
+            )],
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let runnable = analyzer
+            .get_definitions("Runnable")
+            .into_iter()
+            .next()
+            .unwrap();
+        let worker = analyzer
+            .get_definitions("Worker")
+            .into_iter()
+            .next()
+            .unwrap();
+        let token = CancellationToken::new();
+        let _outer = AnalyzerQueryScope::with_cancellation(analyzer, &token);
+        token.cancel();
+        let provider = analyzer.type_hierarchy_provider().unwrap();
+        assert!(!provider.get_direct_descendants(&runnable).open.is_empty());
+        assert!(!provider.get_direct_ancestors(&worker).open.is_empty());
+    }
+
+    #[test]
+    fn forward_associated_type_records_reexport_dependencies() {
+        use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey};
+        use brokk_bifrost_rust::hierarchy::{RustMemberImplements, rust_member_implements_of};
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "mod traits; mod reexport; use crate::reexport::Runner; struct Service; impl Runner for Service { type Output = i32; }",
+            ),
+            (
+                "src/traits.rs",
+                "pub trait First { type Output; } pub trait Second { type Output; }",
+            ),
+            ("src/reexport.rs", "pub use crate::traits::First as Runner;"),
+        ]);
+        let member = definition(&analyzer, "Service.Output");
+        let declaration = definition(&analyzer, "traits.First.Output");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let (result, ledger) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_deferred(
+                &analyzer,
+                || rust_member_implements_of(&analyzer, scope.token(), &member).unwrap(),
+            );
+        let RustMemberImplements::Proven(edges) = result else {
+            panic!("expected forward edge: {result:?}")
+        };
+        assert_eq!(
+            edges
+                .into_iter()
+                .map(|edge| edge.member)
+                .collect::<Vec<_>>(),
+            vec![declaration]
+        );
+        let keys = ledger.keys();
+        assert!(!keys.is_empty());
+        assert!(keys.iter().any(|key| matches!(key, ReadKey::File { rel_path, .. } if rel_path.as_ref() == "src/reexport.rs")), "{keys:?}");
+        assert!(
+            !keys.iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::RustBoundTraitImplInventory
+                        | LookupKind::RustUnresolvedTraitImplInventory
+                        | LookupKind::RustMacroExpansionInventory,
+                    ..
+                }
+            )),
+            "{keys:?}"
+        );
+    }
+
+    #[test]
+    fn forward_associated_type_respects_asymmetric_mounts() {
+        use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey};
+        use brokk_bifrost_rust::hierarchy::{RustMemberImplements, rust_member_implements_of};
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"asymmetric\"\nversion = \"0.1.0\"\n[lib]\npath = \"src/lib.rs\"\n[[bin]]\nname = \"tool\"\npath = \"src/main.rs\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub trait Runner { type Output; } #[path = \"shared.rs\"] pub mod lib_inner;",
+            ),
+            (
+                "src/main.rs",
+                "#[path = \"shared.rs\"] mod bin_inner; fn main() {}",
+            ),
+            (
+                "src/shared.rs",
+                "use super::Runner; pub struct Service; impl Runner for Service { type Output = i32; }",
+            ),
+        ]);
+        let a = definition(&analyzer, "asymmetric.lib_inner.Service.Output");
+        let b = definition(&analyzer, "asymmetric.bin_inner.Service.Output");
+        assert!(a.has_multiple_rust_placements(), "{a:?}");
+        assert!(b.has_multiple_rust_placements(), "{b:?}");
+        let declaration = definition(&analyzer, "asymmetric.Runner.Output");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let (result, ledger) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_deferred(
+                &analyzer,
+                || rust_member_implements_of(&analyzer, scope.token(), &a).unwrap(),
+            );
+        let RustMemberImplements::Proven(edges) = result else {
+            panic!("expected forward edge: {result:?}")
+        };
+        assert_eq!(
+            edges
+                .into_iter()
+                .map(|edge| edge.member)
+                .collect::<Vec<_>>(),
+            vec![declaration]
+        );
+        assert!(
+            !ledger.keys().iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::RustBoundTraitImplInventory
+                        | LookupKind::RustUnresolvedTraitImplInventory
+                        | LookupKind::RustMacroExpansionInventory,
+                    ..
+                }
+            )),
+            "{:?}",
+            ledger.keys()
+        );
+        assert_eq!(
+            rust_member_implements_of(&analyzer, scope.token(), &b).unwrap(),
+            RustMemberImplements::NotEnumerable(Vec::new())
+        );
+    }
+
+    #[test]
+    fn forward_associated_type_resolves_trait_outside_same_file_submodule() {
+        use brokk_bifrost_rust::hierarchy::{RustMemberImplements, rust_member_implements_of};
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "trait Runner { type Output; } mod inner { pub struct Service; impl super::Runner for Service { type Output = i32; } }",
+        )]);
+        let member = definition(&analyzer, "inner.Service.Output");
+        let declaration = definition(&analyzer, "Runner.Output");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let result = rust_member_implements_of(&analyzer, scope.token(), &member).unwrap();
+        let RustMemberImplements::Proven(edges) = result else {
+            panic!("expected forward edge: {result:?}")
+        };
+        assert_eq!(
+            edges
+                .into_iter()
+                .map(|edge| edge.member)
+                .collect::<Vec<_>>(),
+            vec![declaration]
+        );
+    }
+
+    #[test]
+    fn forward_associated_type_preserves_multi_mounted_trait_binding() {
+        use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey};
+        use brokk_bifrost_rust::hierarchy::{RustMemberImplements, rust_member_implements_of};
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "pub trait Runner { type Output; } #[path = \"shared.rs\"] mod a; #[path = \"shared.rs\"] mod b;",
+            ),
+            (
+                "src/shared.rs",
+                "use crate::Runner; pub struct Service; impl Runner for Service { type Output = i32; }",
+            ),
+        ]);
+        let member = definition(&analyzer, "a.Service.Output");
+        let declaration = definition(&analyzer, "Runner.Output");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let (result, ledger) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_deferred(
+                &analyzer,
+                || rust_member_implements_of(&analyzer, scope.token(), &member).unwrap(),
+            );
+        let RustMemberImplements::Proven(edges) = result else {
+            panic!("expected forward edge: {result:?}")
+        };
+        assert_eq!(
+            edges
+                .into_iter()
+                .map(|edge| edge.member)
+                .collect::<Vec<_>>(),
+            vec![declaration]
+        );
+        assert!(
+            !ledger.keys().iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::RustBoundTraitImplInventory
+                        | LookupKind::RustUnresolvedTraitImplInventory
+                        | LookupKind::RustMacroExpansionInventory,
+                    ..
+                }
+            )),
+            "{:?}",
+            ledger.keys()
+        );
+    }
+
+    #[test]
+    fn forward_associated_type_ignores_unrelated_blanket_impl() {
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "mod other; trait Runner { type Output; } struct Service; impl Runner for Service { type Output = i32; }",
+            ),
+            (
+                "src/other.rs",
+                "use crate::Runner; impl<T> Runner for Box<T> { type Output = (); }",
+            ),
+        ]);
+        let implementation = definition(&analyzer, "Service.Output");
+        let declaration = definition(&analyzer, "Runner.Output");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let (edges, ledger) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_deferred(
+                &analyzer,
+                || {
+                    brokk_bifrost_rust::hierarchy::rust_member_implements_of(
+                        &analyzer,
+                        scope.token(),
+                        &implementation,
+                    )
+                    .unwrap()
+                },
+            );
+        use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey};
+        assert!(
+            !ledger.keys().iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::RustBoundTraitImplInventory
+                        | LookupKind::RustUnresolvedTraitImplInventory
+                        | LookupKind::RustMacroExpansionInventory,
+                    ..
+                }
+            )),
+            "{:?}",
+            ledger.keys()
+        );
+        let brokk_bifrost_rust::hierarchy::RustMemberImplements::Proven(edges) = edges else {
+            panic!("expected proven forward edge: {edges:?}");
+        };
+        assert_eq!(
+            edges
+                .into_iter()
+                .map(|edge| edge.member)
+                .collect::<Vec<_>>(),
+            vec![declaration]
+        );
+    }
+    #[test]
+    fn forward_associated_type_reports_incomplete_trait_table() {
+        use brokk_bifrost_analysis::analyzer::{QueryReadIncomplete, languages::LanguageSupport};
+        use brokk_bifrost_analysis::navigation::NavigationOperation;
+        use brokk_bifrost_rust::hierarchy::{RustMemberImplements, rust_member_implements_of};
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "trait Runner { make_items!(); type Output; } struct Service; impl Runner for Service { type Output = i32; }",
+        )]);
+        let member = definition(&analyzer, "Service.Output");
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let family = rust_member_implements_of(&analyzer, scope.token(), &member).unwrap();
+        assert!(
+            matches!(family, RustMemberImplements::NotEnumerable(ref edges) if edges.len() == 1)
+        );
+        let targets = super::super::RustSupport
+            .definition_associated_navigation_targets(
+                &analyzer,
+                scope.token(),
+                member.clone(),
+                NavigationOperation::Declaration,
+            )
+            .unwrap();
+        assert_eq!(targets.targets.len(), 1);
+        assert_eq!(
+            targets.targets[0].code_unit,
+            definition(&analyzer, "Runner.Output")
+        );
+        assert!(scope.captured_read_incompleteness().iter().any(|reason| matches!(reason, QueryReadIncomplete::SemanticEvidenceGap(message) if message.contains("could not enumerate the owning trait member table"))));
+    }
+    #[test]
+    #[hardwon("#13148: cancellation during associated navigation returned a fallback target")]
+    fn associated_navigation_cancellation_clears_targets() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+            DefinitionLookupOutcome, DefinitionLookupStatus,
+        };
+        use brokk_bifrost_analysis::navigation::NavigationOperation;
+        let (fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "trait Runner { type Output; } struct Service; impl Runner for Service { type Output = i32; }",
+        )]);
+        let member = definition(&analyzer, "Service.Output");
+        let file = brokk_bifrost_core::analyzer::model::ProjectFile::new(
+            fixture.project_root(),
+            "src/lib.rs",
+        );
+        let cancellation = CancellationToken::default();
+        let scope = AnalyzerQueryScope::with_cancellation(&analyzer, &cancellation);
+        let resolved = DefinitionLookupOutcome {
+            selected_sites: Vec::new(),
+            inventory_evidence: None,
+            incomplete_evidence: None,
+            modeled_definitions: Vec::new(),
+            status: DefinitionLookupStatus::Resolved,
+            reference: None,
+            definitions: vec![member],
+            lexical_definition: None,
+            diagnostics: Vec::new(),
+        };
+        let (answer, hits) = crate::analyzer::rust::test_support::with_cancelled_hierarchy_facts(
+            file.clone(),
+            || {
+                brokk_bifrost_analysis::analyzer::usages::get_definition::test_support::navigation(
+                    &analyzer,
+                    &file,
+                    resolved,
+                    NavigationOperation::Declaration,
+                )
+            },
+        );
+        assert!(hits > 0, "the trait lookup must run before cancellation");
+        assert!(cancellation.is_cancelled());
+        assert_eq!(answer.status, DefinitionLookupStatus::Cancelled);
+        assert!(answer.targets.is_empty(), "{answer:?}");
+        assert!(scope.store_error().is_none());
+    }
+
+    #[test]
+    fn forward_associated_type_blanket_impl_reports_incomplete() {
+        use brokk_bifrost_analysis::analyzer::{QueryReadIncomplete, languages::LanguageSupport};
+        use brokk_bifrost_analysis::navigation::NavigationOperation;
+        use brokk_bifrost_rust::hierarchy::{RustMemberImplements, rust_member_implements_of};
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "trait Runner { type Output; } impl<T> Runner for T { type Output = (); }",
+        )]);
+        let member = definition(&analyzer, "T.Output");
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        assert_eq!(
+            rust_member_implements_of(&analyzer, scope.token(), &member).unwrap(),
+            RustMemberImplements::NotEnumerable(Vec::new())
+        );
+        let targets = super::super::RustSupport
+            .definition_associated_navigation_targets(
+                &analyzer,
+                scope.token(),
+                member.clone(),
+                NavigationOperation::Declaration,
+            )
+            .unwrap();
+        assert_eq!(targets.targets.len(), 1);
+        assert_eq!(targets.targets[0].code_unit, member);
+        assert!(scope.captured_read_incompleteness().iter().any(|reason| matches!(reason, QueryReadIncomplete::SemanticEvidenceGap(message) if message.contains("could not enumerate the owning trait member table"))));
+    }
+    #[test]
+    fn forward_associated_type_distinguishes_unresolved_and_inherent_impls() {
+        use brokk_bifrost_rust::hierarchy::{RustMemberImplements, rust_member_implements_of};
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "struct Service; impl Missing for Service { type Output = i32; } struct Other; impl Other { type Value = i32; }",
+        )]);
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let unresolved = definition(&analyzer, "Service.Output");
+        let inherent = definition(&analyzer, "Other.Value");
+        assert_eq!(
+            rust_member_implements_of(&analyzer, scope.token(), &unresolved).unwrap(),
+            RustMemberImplements::NotEnumerable(Vec::new())
+        );
+        assert_eq!(
+            rust_member_implements_of(&analyzer, scope.token(), &inherent).unwrap(),
+            RustMemberImplements::NotTracked
+        );
+    }
+    #[test]
+    fn incomplete_rust_inventory_opens_hierarchy_answers() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"partial\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "mod missing;\npub trait Runnable { fn run(&self); }\npub struct Worker;\nimpl Runnable for Worker { fn run(&self) {} }\n").unwrap();
+        let analyzer = crate::test_support::rust_analyzer(&root);
+        let runnable = definition(&analyzer, "partial.Runnable");
+        let worker = definition(&analyzer, "partial.Worker");
+        let outer = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let descendants = analyzer.get_direct_descendants(&runnable);
+        assert!(
+            descendants
+                .open
+                .contains(&HierarchyOpenReason::DescendantIndexUnavailable),
+            "{descendants:?}"
+        );
+        assert!(
+            descendants.definite().contains(&worker),
+            "known descendants must survive: {descendants:?}"
+        );
+        let ancestors = analyzer.get_direct_ancestors(&worker);
+        assert!(!ancestors.open.is_empty(), "{ancestors:?}");
+        assert!(
+            ancestors.definite().contains(&runnable),
+            "known ancestors must survive: {ancestors:?}"
+        );
+        let method = definition(&analyzer, "partial.Runnable.run");
+        let family = analyzer.member_family(&method, None);
+        assert_eq!(
+            family.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{family:?}"
+        );
+        let implementation = definition(&analyzer, "partial.Worker.run");
+        assert!(
+            family
+                .edges
+                .iter()
+                .any(|edge| edge.relation == MethodFamilyRelation::ImplementedBy
+                    && edge.target == implementation),
+            "{family:?}"
+        );
+        assert!(!outer.captured_read_incompleteness().is_empty());
+        let token = CancellationToken::new();
+        let query_scope =
+            brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope::whole_workspace(
+                &token,
+            );
+        {
+            let capture = AnalyzerQueryScope::capturing_read_incompleteness_with_cancellation(
+                &analyzer,
+                query_scope.cancellation(),
+            );
+            let active = analyzer
+                .active_query_cancellation()
+                .expect("scope installs cancellation");
+            assert!(!active.is_cancelled());
+            token.cancel();
+            assert!(active.is_cancelled());
+            drop(capture);
+        }
+        assert!(matches!(
+            analyzer.get_direct_descendants_within(&runnable, &query_scope),
+            Err(Cancelled)
+        ));
+    }
+    #[test]
+    fn unsealed_rust_source_opens_empty_descendant_answer() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"partial\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "mod other;\npub trait Runnable {}\npub struct Worker;\nimpl Runnable for Worker {}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/other.rs"), "pub struct Other;\n").unwrap();
+        let analyzer = crate::test_support::rust_analyzer(&root);
+        let runnable = definition(&analyzer, "partial.Runnable");
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        );
+        store.conn.execute_fixture(|conn| -> brokk_bifrost_store::analyzer::store::Result<()> {
+            conn.execute_batch("DROP TRIGGER source_fact_manifests_no_reopen")?;
+            let changed = conn.execute("UPDATE source_fact_manifests SET publication_state='building' WHERE blob_id IN (SELECT b.id FROM blobs b JOIN workspace_file_versions f ON f.blob_oid=b.blob_oid AND f.lang=b.lang WHERE f.rel_path='src/other.rs')", [])?;
+            assert_eq!(changed, 1);
+            Ok(())
+        }).unwrap();
+        let answer = analyzer.get_direct_descendants(&runnable);
+        assert!(answer.definite().is_empty(), "{answer:?}");
+        assert!(
+            answer
+                .open
+                .contains(&HierarchyOpenReason::DescendantIndexUnavailable),
+            "{answer:?}"
+        );
+    }
+    #[test]
+    fn unpublished_rust_summaries_open_empty_descendant_answer() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"partial\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub trait Runnable {}\npub struct Worker;\nimpl Runnable for Worker {}\n",
+        )
+        .unwrap();
+        let analyzer = crate::test_support::rust_analyzer(&root);
+        let runnable = definition(&analyzer, "partial.Runnable");
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        );
+        store.conn.execute_fixture(|conn| -> brokk_bifrost_store::analyzer::store::Result<()> {
+            let changed = conn.execute("UPDATE resolution_unit_summaries SET publication_state='building', output_digest=NULL WHERE publication_state='complete'", [])?;
+            assert!(changed > 0);
+            Ok(())
+        }).unwrap();
+        let answer = analyzer.get_direct_descendants(&runnable);
+        assert!(answer.definite().is_empty(), "{answer:?}");
+        assert!(
+            answer
+                .open
+                .contains(&HierarchyOpenReason::DescendantIndexUnavailable),
+            "{answer:?}"
+        );
+    }
+    #[test]
     fn warm_query_indexes_catches_up_the_usage_facts_and_the_hierarchy_still_answers() {
         let (_fixture, analyzer) = analyzer_with_files(&[(
             "src/lib.rs",
@@ -1687,7 +2781,10 @@ impl Runnable for Worker {}
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
         let member = definition(&analyzer, "contracts.Runnable.run");
-        analyzer.analyzer_store().drop_rust_modules_table_for_test();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .drop_rust_modules_table_for_test();
         let scope = AnalyzerQueryScope::new(&analyzer);
         let answer = analyzer.member_family(&member, None);
         assert_eq!(answer.outcome, MemberFamilyOutcome::Incomplete);
@@ -1785,7 +2882,7 @@ mod member_family_tests {
 
     use crate::analyzer::rust::hierarchy::tests::definition;
 
-    use crate::analyzer::rust::hierarchy::tests::family_edges;
+    use crate::analyzer::rust::hierarchy::tests::{established_family_edges, family_edges};
 
     use crate::analyzer::rust::hierarchy::tests::member_in_impl;
 
@@ -1935,6 +3032,1162 @@ impl<T> Contract for T { fn run(&self) {} }
     }
 
     #[test]
+    #[hardwon("#13148: an open trait family discarded established implementations in later files")]
+    fn open_family_retains_later_implementations_and_cancellation_is_incomplete() {
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "pub mod later; pub trait Contract { fn run(&self); generated!(); }",
+            ),
+            (
+                "src/later.rs",
+                "use crate::Contract; pub struct Item; impl Contract for Item { fn run(&self) {} }",
+            ),
+        ]);
+        let member = definition(&analyzer, "Contract.run");
+        let answer = analyzer.member_family(&member, None);
+        assert_eq!(
+            answer.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+        assert!(answer.reason.is_some());
+        assert!(answer.roots.is_empty());
+        assert_eq!(
+            established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
+            vec!["impl Contract for Item::fn run(&self) { ... }".to_string()]
+        );
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let checks = std::cell::Cell::new(0usize);
+        let result = brokk_bifrost_rust::hierarchy::rust_member_family_of_while(
+            &analyzer,
+            scope.token(),
+            &member,
+            &|| {
+                checks.set(checks.get() + 1);
+                checks.get() < 4
+            },
+        );
+        assert!(
+            matches!(result, Err(RustCargoRouteError::Cancelled)),
+            "{result:?}"
+        );
+        assert!(scope.store_error().is_none());
+        let resumed = analyzer.member_family(&member, None);
+        assert_eq!(answer.edges, resumed.edges);
+        assert_eq!(answer.outcome, resumed.outcome);
+        for allowance in 0..8 {
+            let token = CancellationToken::cancel_after_checks_for_test(allowance);
+            let capture = AnalyzerQueryScope::new(&analyzer);
+            let cancelled_answer = analyzer.member_family(&member, Some(&token));
+            if token.cancel_after_checks_tripped_for_test() {
+                assert_eq!(cancelled_answer.outcome, MemberFamilyOutcome::Incomplete);
+                assert_eq!(
+                    cancelled_answer.reason,
+                    Some(MemberFamilyReason::HierarchyTruncated)
+                );
+                assert!(cancelled_answer.edges.is_empty());
+            }
+            assert!(
+                capture.store_error().is_none(),
+                "allowance={allowance}: {:?}",
+                capture.store_error()
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#13148: an exhausted member-pair budget kept reading later files")]
+    fn family_pair_cap_stops_before_later_files() {
+        let (fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "pub mod later; pub trait Contract { fn run(&self); } pub struct First; pub struct Second; impl Contract for First { fn run(&self) {} } impl Contract for Second { fn run(&self) {} }",
+            ),
+            (
+                "src/later.rs",
+                "use crate::Contract; pub struct Last; impl Contract for Last { fn run(&self) {} }",
+            ),
+        ]);
+        let member = definition(&analyzer, "Contract.run");
+        let later = brokk_bifrost_core::analyzer::model::ProjectFile::new(
+            fixture.project_root(),
+            "src/later.rs",
+        );
+        let (answer, hits) =
+            crate::analyzer::rust::test_support::with_unavailable_hierarchy_facts_after(
+                later,
+                usize::MAX,
+                || {
+                    brokk_bifrost_rust::hierarchy::with_member_pair_limit_for_test(1, || {
+                        analyzer.member_family(&member, None)
+                    })
+                },
+            );
+        assert_eq!(
+            hits, 0,
+            "the later file must not be read after the cap refuses an impl"
+        );
+        assert_eq!(
+            answer.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+        assert_eq!(answer.reason, Some(MemberFamilyReason::HierarchyTruncated));
+        assert_eq!(
+            established_family_edges(&answer, MethodFamilyRelation::ImplementedBy).len(),
+            1
+        );
+        assert!(answer.roots.is_empty());
+    }
+
+    #[test]
+    #[hardwon("#13148: declaration-site navigation lost open associated-family status")]
+    fn declaration_site_navigation_keeps_open_family_status() {
+        use brokk_bifrost_analysis::navigation::NavigationOperation;
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "pub trait Contract { type Value; generated!(); } pub struct Item; impl Contract for Item { type Value = u32; }",
+        )]);
+        let member = definition(&analyzer, "Contract.Value");
+        let answer = brokk_bifrost_analysis::analyzer::usages::get_definition::navigation_declaration_site_targets(
+            &analyzer, member, NavigationOperation::Definition);
+        assert_eq!(answer.status, brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::Incomplete);
+        assert!(
+            answer
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.kind == "definition_candidate_lookup_incomplete")
+        );
+        assert_eq!(answer.targets.len(), 1);
+        assert_eq!(
+            answer.targets[0].code_unit,
+            definition(&analyzer, "Item.Value")
+        );
+    }
+
+    /// An unavailable inventory read opens the census instead of failing the
+    /// question, keeps the edges the readable files prove, and leaves the
+    /// recorded store failure in place (#17938).
+    #[test]
+    fn unavailable_census_inventory_opens_census_and_keeps_edges() {
+        use crate::analyzer::rust::test_support::{InventoryFault, with_inventory_fault};
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::read_ledger::LookupKind;
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "pub mod later; pub trait Contract { fn run(&self); } pub struct First; impl Contract for First { fn run(&self) {} }",
+            ),
+            (
+                "src/later.rs",
+                "use crate::Contract; pub struct Last; impl Contract for Last { fn run(&self) {} }",
+            ),
+        ]);
+        let member = definition(&analyzer, "Contract.run");
+        let first = "impl Contract for First::fn run(&self) { ... }".to_string();
+        let last = "impl Contract for Last::fn run(&self) { ... }".to_string();
+        let baseline = analyzer.member_family(&member, None);
+        assert!(baseline.is_proven(), "{baseline:?}");
+        // The bound-impl inventory is what places `later.rs` in the plan, so
+        // only the trait's own file contributes. The macro inventory failing,
+        // or the unresolved-impl read failing after the bound rows read,
+        // leaves every row-named file readable.
+        for (kind, expected) in [
+            (LookupKind::RustBoundTraitImplInventory, vec![first.clone()]),
+            (
+                LookupKind::RustMacroExpansionInventory,
+                vec![first.clone(), last.clone()],
+            ),
+            (
+                LookupKind::RustUnresolvedTraitImplInventory,
+                vec![first.clone(), last.clone()],
+            ),
+        ] {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let (answer, hits) = with_inventory_fault(kind, InventoryFault::Store, || {
+                analyzer.member_family(&member, None)
+            });
+            assert!(hits > 0, "{kind:?}: the injected inventory read must run");
+            assert_eq!(
+                answer.outcome,
+                MemberFamilyOutcome::Incomplete,
+                "{kind:?}: {answer:?}"
+            );
+            assert_eq!(answer.reason, Some(MemberFamilyReason::HierarchyTruncated));
+            assert!(answer.roots.is_empty(), "{kind:?}: {answer:?}");
+            assert_eq!(
+                established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
+                expected,
+                "{kind:?}"
+            );
+            assert!(
+                scope.store_error().is_some(),
+                "{kind:?}: the store failure must stay recorded on the read frame"
+            );
+            // The setup failure stays the operational provider stop it was
+            // when it failed the whole question.
+            assert!(
+                scope.captured_read_incompleteness().iter().any(|cause| matches!(
+                    cause,
+                    brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::ProofStopped {
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustHierarchyEvidenceUnavailable
+                        ),
+                        ..
+                    }
+                )),
+                "{kind:?}: {:?}",
+                scope.captured_read_incompleteness()
+            );
+            drop(scope);
+            let healthy = analyzer.member_family(&member, None);
+            assert!(healthy.is_proven(), "{kind:?} must not poison: {healthy:?}");
+        }
+    }
+
+    /// The macro inventory is read one spelling at a time: rows from the
+    /// spellings that read survive a later spelling that is unavailable
+    /// (#17938).
+    #[test]
+    fn partial_macro_inventory_keeps_rows_of_earlier_spellings() {
+        use crate::analyzer::rust::test_support::{InventoryFault, with_inventory_faults};
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::read_ledger::LookupKind;
+        // `Op` and `MiniOp` are the trait's spellings, read in that order. Only
+        // `far.rs`, which writes `MiniOp` inside a macro, is reachable through
+        // the macro inventory once the bound-impl inventory is unavailable.
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            ("src/lib.rs", "pub mod ops;\npub mod far;\npub mod alias;\n"),
+            (
+                "src/ops.rs",
+                "pub trait MiniOp { fn name(&self) -> u32; }\n\
+                 pub struct Near;\n\
+                 impl MiniOp for Near { fn name(&self) -> u32 { 0 } }\n",
+            ),
+            (
+                "src/far.rs",
+                "use crate::ops::MiniOp;\n\
+                 pub struct Far;\n\
+                 impl MiniOp for Far { fn name(&self) -> u32 { 1 } }\n\
+                 other!(MiniOp);\n",
+            ),
+            (
+                "src/alias.rs",
+                "use crate::ops::MiniOp as Op;\n\
+                 pub struct Aliased;\n\
+                 impl Op for Aliased { fn name(&self) -> u32 { 2 } }\n",
+            ),
+        ]);
+        let member = definition(&analyzer, "ops.MiniOp.name");
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let (answer, hits) = with_inventory_faults(
+            &[
+                (
+                    LookupKind::RustBoundTraitImplInventory.into(),
+                    InventoryFault::Store,
+                    0,
+                ),
+                (
+                    LookupKind::RustMacroExpansionInventory.into(),
+                    InventoryFault::Store,
+                    1,
+                ),
+            ],
+            || analyzer.member_family(&member, None),
+        );
+        assert!(
+            hits[0] > 0 && hits[1] > 1,
+            "both injected reads must run, and the macro inventory must read two spellings: {hits:?}"
+        );
+        assert_eq!(
+            answer.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+        assert_eq!(
+            established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
+            vec![
+                "impl MiniOp for Far::fn name(&self) -> u32 { ... }".to_string(),
+                "impl MiniOp for Near::fn name(&self) -> u32 { ... }".to_string(),
+            ]
+        );
+        assert!(
+            scope.captured_read_incompleteness().iter().any(|cause| matches!(
+                cause,
+                brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::ProofStopped {
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustHierarchyEvidenceUnavailable
+                    ),
+                    ..
+                }
+            )),
+            "{:?}",
+            scope.captured_read_incompleteness()
+        );
+    }
+
+    /// Trait spellings are read per declaration site: the aliases of the sites
+    /// that read survive a site that is unavailable (#17938).
+    #[test]
+    fn partial_trait_spellings_keep_aliases_of_readable_sites() {
+        use crate::analyzer::rust::test_support::{
+            FaultSite, InventoryFault, with_inventory_faults,
+        };
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::read_ledger::LookupKind;
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            ("src/lib.rs", "pub mod ops;\npub mod far;\npub mod alias;\n"),
+            (
+                "src/ops.rs",
+                "#[cfg(unix)]\npub trait MiniOp { fn name(&self) -> u32; }\n\
+                 #[cfg(not(unix))]\npub trait MiniOp { fn other(&self) -> u32; }\n",
+            ),
+            (
+                "src/far.rs",
+                "use crate::ops::MiniOp;\n\
+                 pub struct Far;\n\
+                 impl MiniOp for Far { fn name(&self) -> u32 { 1 } }\n\
+                 other!(Op);\n",
+            ),
+            (
+                "src/alias.rs",
+                "use crate::ops::MiniOp as Op;\n\
+                 pub struct Aliased;\n\
+                 impl Op for Aliased { fn name(&self) -> u32 { 2 } }\n",
+            ),
+        ]);
+        let member = definition(&analyzer, "ops.MiniOp.name");
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        // A trait declared twice has two spelling sites, and its members
+        // cannot be paired, so the observable is which spellings the macro
+        // inventory is then asked about: `Op` comes from the first site only.
+        let (answer, hits) = with_inventory_faults(
+            &[
+                (FaultSite::TraitSpellings, InventoryFault::Store, 1),
+                (
+                    LookupKind::RustMacroExpansionInventory.into(),
+                    InventoryFault::Store,
+                    usize::MAX,
+                ),
+            ],
+            || analyzer.member_family(&member, None),
+        );
+        assert!(hits[0] > 1, "both spelling sites must be read: {hits:?}");
+        assert_eq!(
+            hits[1], 2,
+            "the macro inventory must be asked about `MiniOp` and the alias `Op`: {hits:?}"
+        );
+        assert_eq!(
+            answer.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+        assert!(
+            scope.captured_read_incompleteness().iter().any(|cause| matches!(
+                cause,
+                brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::ProofStopped {
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustHierarchyEvidenceUnavailable
+                    ),
+                    ..
+                }
+            )),
+            "{:?}",
+            scope.captured_read_incompleteness()
+        );
+    }
+
+    #[test]
+    fn cancelled_census_inventory_propagates_without_opening_census() {
+        use crate::analyzer::rust::test_support::{InventoryFault, with_inventory_fault};
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::read_ledger::LookupKind;
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "pub trait Contract { fn run(&self); } pub struct First; impl Contract for First { fn run(&self) {} }",
+        )]);
+        let member = definition(&analyzer, "Contract.run");
+        for kind in [
+            LookupKind::RustBoundTraitImplInventory,
+            LookupKind::RustMacroExpansionInventory,
+        ] {
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let (result, hits) = with_inventory_fault(kind, InventoryFault::Cancelled, || {
+                brokk_bifrost_rust::hierarchy::rust_member_family_of(
+                    &analyzer,
+                    scope.token(),
+                    &member,
+                )
+            });
+            assert!(hits > 0, "{kind:?}: the injected inventory read must run");
+            assert!(
+                matches!(result, Err(RustCargoRouteError::Cancelled)),
+                "{kind:?}: {result:?}"
+            );
+            assert!(scope.store_error().is_none());
+            let answer = with_inventory_fault(kind, InventoryFault::Cancelled, || {
+                analyzer.member_family(&member, None)
+            })
+            .0;
+            assert_eq!(answer.outcome, MemberFamilyOutcome::Incomplete);
+            assert!(answer.edges.is_empty(), "{kind:?}: {answer:?}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#13148: an unavailable later census file discarded previously established edges")]
+    fn unavailable_later_family_file_retains_established_edges() {
+        let (fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "pub mod later; pub trait Contract { fn run(&self); } pub struct First; impl Contract for First { fn run(&self) {} }",
+            ),
+            (
+                "src/later.rs",
+                "use crate::Contract; pub struct Last; impl Contract for Last { fn run(&self) {} }",
+            ),
+        ]);
+        let member = definition(&analyzer, "Contract.run");
+        let baseline = analyzer.member_family(&member, None);
+        assert!(baseline.is_proven(), "{baseline:?}");
+        assert_eq!(
+            established_family_edges(&baseline, MethodFamilyRelation::ImplementedBy).len(),
+            2
+        );
+        let unavailable = brokk_bifrost_core::analyzer::model::ProjectFile::new(
+            fixture.project_root(),
+            "src/later.rs",
+        );
+        let (answer, hits) = crate::analyzer::rust::test_support::with_unavailable_hierarchy_facts(
+            unavailable,
+            || analyzer.member_family(&member, None),
+        );
+        assert!(hits > 0, "the unavailable source path must run");
+        assert_eq!(
+            answer.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+        assert_eq!(answer.reason, Some(MemberFamilyReason::HierarchyTruncated));
+        assert!(answer.roots.is_empty());
+        assert_eq!(
+            established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
+            vec!["impl Contract for First::fn run(&self) { ... }".to_string()]
+        );
+    }
+
+    #[test]
+    fn owner_selection_preserves_available_rows_and_replays_batch_receipt() {
+        use brokk_bifrost_analysis::analyzer::usages::member_family::{
+            MemberOwnerInventoryReason, MemberOwnerInventoryStatus,
+            with_member_owner_selection_batch,
+        };
+        use brokk_bifrost_core::analyzer::structural::callable::CalleeTypeShape;
+        use brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest;
+        let (fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "pub mod later; pub trait Contract { fn run(&self); } pub struct First; impl Contract for First { fn run(&self) {} }",
+            ),
+            (
+                "src/later.rs",
+                "use crate::Contract; pub struct Last; impl Contract for Last { fn run(&self) {} }",
+            ),
+        ]);
+        let member = definition(&analyzer, "Contract.run");
+        let site = SourceLocationRequest {
+            file: member.source().clone(),
+            line: None,
+            column: None,
+            start_byte: None,
+            end_byte: None,
+        };
+        let run =
+            || analyzer.member_owner_selections(&member, CalleeTypeShape::DynTrait, None, &site);
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        with_member_owner_selection_batch(&analyzer, &member, None, || {
+            let before = OWNER_SELECTION_FILLS.with(|fills| fills.get());
+            let (cold, cold_reads) =
+                brokk_bifrost_analysis::analyzer::capture_query_reads(&analyzer, run);
+            let (warm, warm_reads) =
+                brokk_bifrost_analysis::analyzer::capture_query_reads(&analyzer, run);
+            let after = OWNER_SELECTION_FILLS.with(|fills| fills.get());
+            assert_eq!(after - before, 1, "same reader must reuse the selection");
+            assert!(
+                !cold_reads.keys().is_empty(),
+                "a fill must record actual reads"
+            );
+            let as_set = |reads: &brokk_bifrost_analysis::analyzer::ReadLedger| {
+                reads
+                    .keys()
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>()
+            };
+            assert_eq!(
+                as_set(&cold_reads),
+                as_set(&warm_reads),
+                "the hit must replay the fill receipt"
+            );
+            assert_eq!(cold.inventory, warm.inventory);
+            let targets = |answer: &brokk_bifrost_analysis::analyzer::usages::member_family::MemberOwnerSelections| {
+                answer.owners.iter().filter_map(|owner| owner.selected_method.clone()).collect::<Vec<_>>()
+            };
+            assert_eq!(targets(&cold), targets(&warm));
+            assert_eq!(targets(&cold).len(), 2, "fixture must exercise both owners");
+            assert!(matches!(
+                cold.inventory,
+                MemberOwnerInventoryStatus::Open(_)
+            ));
+        });
+        use brokk_bifrost_analysis::analyzer::derivation_host::{
+            read_frame, rust_route_question_identity,
+        };
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
+        let snapshots = analyzer.inner.selected_workspace_snapshots();
+        let snapshot = snapshots.get("rust").expect("fixture selected rust");
+        let question = rust_route_question_identity(
+            &analyzer,
+            analyzer.analyzer_store().as_ref(),
+            snapshot.clone(),
+        );
+        let failure = UnavailableCause::Failed("selected reader refused".into());
+        let stopped = read_frame::with_query_read_frame(question, || Err(failure.clone()), run);
+        assert!(stopped.owners.is_empty());
+        assert!(
+            matches!(stopped.inventory, MemberOwnerInventoryStatus::Open(reasons)
+            if reasons == [MemberOwnerInventoryReason::ReaderUnavailable(failure)])
+        );
+        drop(scope);
+        let unavailable = brokk_bifrost_core::analyzer::model::ProjectFile::new(
+            fixture.project_root(),
+            "src/later.rs",
+        );
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let before = OWNER_SELECTION_FILLS.with(|fills| fills.get());
+        let ((partial, repeated), hits) =
+            crate::analyzer::rust::test_support::with_unavailable_hierarchy_facts(
+                unavailable,
+                || with_member_owner_selection_batch(&analyzer, &member, None, || (run(), run())),
+            );
+        let after = OWNER_SELECTION_FILLS.with(|fills| fills.get());
+        assert_eq!(
+            after - before,
+            2,
+            "an unavailable fill must never be reused"
+        );
+        assert!(matches!(
+            repeated.inventory,
+            MemberOwnerInventoryStatus::Open(_)
+        ));
+        drop(scope);
+        assert!(hits > 0, "the unavailable source read must run");
+        assert!(
+            matches!(&partial.inventory, MemberOwnerInventoryStatus::Open(reasons) if reasons.contains(&MemberOwnerInventoryReason::FactsUnavailable)),
+            "{partial:?}"
+        );
+        assert!(
+            partial.owners.iter().any(|owner| owner
+                .selected_method
+                .as_ref()
+                .is_some_and(|unit| unit.fq_name().to_string().contains("First"))),
+            "the independent owner must remain: {partial:?}"
+        );
+    }
+
+    #[test]
+    fn owner_selection_nests_unrelated_frame_but_refuses_selected_operation_mismatch() {
+        use brokk_bifrost_analysis::analyzer::derivation_host::{
+            read_frame, rust_route_question_identity, selected_rust_snapshot,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::member_family::{
+            MemberOwnerInventoryReason, MemberOwnerInventoryStatus,
+        };
+        use brokk_bifrost_core::analyzer::structural::callable::CalleeTypeShape;
+        use brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest;
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "pub trait Contract { fn run(&self); } pub struct Item; impl Contract for Item { fn run(&self) {} }",
+        )]);
+        let (_other_fixture, other) = analyzer_with_files(&[("src/lib.rs", "pub struct Other;")]);
+        let member = definition(&analyzer, "Contract.run");
+        let site = SourceLocationRequest {
+            file: member.source().clone(),
+            line: None,
+            column: None,
+            start_byte: None,
+            end_byte: None,
+        };
+        let run =
+            || analyzer.member_owner_selections(&member, CalleeTypeShape::DynTrait, None, &site);
+        let other_snapshot = other.inner.selected_workspace_snapshots()["rust"].clone();
+        let other_identity =
+            rust_route_question_identity(&other, other.analyzer_store().as_ref(), other_snapshot);
+        let nested = read_frame::with_query_read_frame(
+            other_identity,
+            || panic!("unrelated frame must not be opened"),
+            run,
+        );
+        assert_eq!(
+            nested.owners.len(),
+            1,
+            "a distinct ordinary frame permits its own selected reader: {nested:?}"
+        );
+        assert!(matches!(
+            nested.inventory,
+            MemberOwnerInventoryStatus::Open(_)
+        ));
+        let cancellation = CancellationToken::new();
+        let operation = match other
+            .open_selected_rust_operation_for_test(&cancellation)
+            .outcome
+            .expect("selected operation")
+        {
+            SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
+            other => panic!("selected operation: {other:?}"),
+        };
+        let mut identity = rust_route_question_identity(
+            &other,
+            other.analyzer_store().as_ref(),
+            selected_rust_snapshot(&*operation.ready.inventory).expect("Rust snapshot"),
+        );
+        identity.selection = Some(operation.ready.inventory.fingerprint());
+        identity.operation = Some(&operation as *const _ as usize);
+        let stopped = read_frame::with_operation_read_frame(identity, &operation, run)
+            .expect("selected operation frame");
+        assert!(stopped.owners.is_empty());
+        assert!(
+            matches!(stopped.inventory, MemberOwnerInventoryStatus::Open(reasons)
+            if reasons.contains(&MemberOwnerInventoryReason::ReaderUnavailable(UnavailableCause::MissingOperationReadFrame))),
+            "a mismatched selected operation must refuse"
+        );
+    }
+
+    #[test]
+    fn owner_selection_batch_cancellation_stops_all_selections() {
+        use brokk_bifrost_analysis::analyzer::usages::member_family::{
+            MemberOwnerInventoryReason, MemberOwnerInventoryStatus,
+            with_member_owner_selection_batch,
+        };
+        use brokk_bifrost_core::analyzer::structural::callable::CalleeTypeShape;
+        use brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest;
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "pub trait Contract { fn run(&self); fn other(&self); } pub struct Item; impl Contract for Item { fn run(&self) {} fn other(&self) {} }",
+        )]);
+        let first = definition(&analyzer, "Contract.run");
+        let second = definition(&analyzer, "Contract.other");
+        let site = SourceLocationRequest {
+            file: first.source().clone(),
+            line: None,
+            column: None,
+            start_byte: None,
+            end_byte: None,
+        };
+        let batch = CancellationToken::new();
+        with_member_owner_selection_batch(&analyzer, &first, Some(&batch), || {
+            let first_answer =
+                analyzer.member_owner_selections(&first, CalleeTypeShape::DynTrait, None, &site);
+            assert_eq!(
+                first_answer.owners.len(),
+                1,
+                "fixture must open the shared reader"
+            );
+            batch.cancel();
+            for member in [&first, &second] {
+                let stopped = analyzer.member_owner_selections(
+                    member,
+                    CalleeTypeShape::DynTrait,
+                    None,
+                    &site,
+                );
+                assert!(stopped.owners.is_empty());
+                assert!(
+                    matches!(stopped.inventory, MemberOwnerInventoryStatus::Open(reasons) if reasons.contains(&MemberOwnerInventoryReason::Cancelled))
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn owner_selection_retries_stage_change_but_refuses_new_snapshot() {
+        use brokk_bifrost_analysis::analyzer::usages::member_family::{
+            MemberOwnerInventoryReason, MemberOwnerInventoryStatus,
+            with_member_owner_selection_batch,
+        };
+        use brokk_bifrost_core::analyzer::structural::callable::CalleeTypeShape;
+        use brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest;
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "pub trait Contract { fn run(&self); } pub struct Item; impl Contract for Item { fn run(&self) {} }",
+        )]);
+        let member = definition(&analyzer, "Contract.run");
+        let site = SourceLocationRequest {
+            file: member.source().clone(),
+            line: None,
+            column: None,
+            start_byte: None,
+            end_byte: None,
+        };
+        let run =
+            || analyzer.member_owner_selections(&member, CalleeTypeShape::DynTrait, None, &site);
+        for mode in [1, 2] {
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let before = OWNER_SELECTION_FILLS.with(|fills| fills.get());
+            OWNER_SELECTION_EPOCH_FAULT.with(|fault| fault.set(mode));
+            let answer = with_member_owner_selection_batch(&analyzer, &member, None, run);
+            let after = OWNER_SELECTION_FILLS.with(|fills| fills.get());
+            assert_eq!(
+                OWNER_SELECTION_EPOCH_FAULT.with(|fault| fault.get()),
+                0,
+                "fault must fire during a real selection fill"
+            );
+            if mode == 1 {
+                assert_eq!(after - before, 2, "a changed stage epoch should retry once");
+                assert_eq!(
+                    answer.owners.len(),
+                    1,
+                    "the retried fill retains the owner: {answer:?}"
+                );
+                assert!(matches!(
+                    answer.inventory,
+                    MemberOwnerInventoryStatus::Open(_)
+                ));
+            } else {
+                assert_eq!(after - before, 1, "a changed read snapshot must not retry");
+                assert!(answer.owners.is_empty());
+                assert!(
+                    matches!(answer.inventory, MemberOwnerInventoryStatus::Open(reasons) if reasons.contains(&MemberOwnerInventoryReason::ReaderUnavailable(UnavailableCause::ValidationFailed)))
+                );
+            }
+            drop(scope);
+        }
+    }
+
+    #[test]
+    #[hardwon("#13148: inherited defaults charged the same declaration backing for every owner")]
+    fn owner_selection_shared_default_is_charged_once() {
+        use brokk_bifrost_analysis::analyzer::usages::member_family::{
+            MemberOwnerRows, MemberOwnerSelectionReason,
+        };
+        use brokk_bifrost_core::analyzer::structural::callable::CalleeTypeShape;
+        use brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest;
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        let mut source = "pub trait Contract { fn run(&self) {} }".to_string();
+        for i in 0..48 {
+            source.push_str(&format!(
+                "pub struct Item{i}; impl Contract for Item{i} {{}}"
+            ));
+        }
+        let (_fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", &source)]);
+        let member = definition(&analyzer, "Contract.run");
+        let site = SourceLocationRequest {
+            file: member.source().clone(),
+            line: None,
+            column: None,
+            start_byte: None,
+            end_byte: None,
+        };
+        let answer =
+            analyzer.member_owner_selections(&member, CalleeTypeShape::DynTrait, None, &site);
+        assert_eq!(
+            answer.owners.len(),
+            48,
+            "fixture must enumerate every impl: {answer:?}"
+        );
+        assert!(
+            answer
+                .owners
+                .iter()
+                .all(|owner| owner.reason == MemberOwnerSelectionReason::Default)
+        );
+        let selected = answer.owners.to_vec();
+        let method = selected[0]
+            .selected_method
+            .as_ref()
+            .expect("default method");
+        let expected = method.allocated_bytes() - std::mem::size_of_val(method);
+        let mut without_method = selected.clone();
+        for owner in &mut without_method {
+            owner.selected_method = None;
+        }
+        let with_budget = RetentionBudget::for_test_capacity(10_000_000);
+        let without_budget = RetentionBudget::for_test_capacity(10_000_000);
+        let _with = MemberOwnerRows::new(selected, &with_budget);
+        let _without = MemberOwnerRows::new(without_method, &without_budget);
+        assert_eq!(
+            with_budget.accounted_bytes() - without_budget.accounted_bytes(),
+            expected as u64,
+            "the shared default backing must be charged once, while each row's handle is inline"
+        );
+    }
+
+    #[test]
+    #[hardwon("#13148: unavailable nominal Self facts discarded an established impl owner")]
+    fn owner_selection_retains_owner_when_self_facts_unavailable() {
+        use brokk_bifrost_analysis::analyzer::usages::member_family::{
+            MemberOwnerInventoryReason, MemberOwnerInventoryStatus, MemberOwnerSelectionReason,
+            MemberOwnerUnknownReason,
+        };
+        use brokk_bifrost_core::analyzer::structural::callable::CalleeTypeShape;
+        use brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest;
+        let (fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "pub mod item; pub trait Contract { fn run(&self); } impl Contract for item::Item { fn run(&self) {} }",
+            ),
+            ("src/item.rs", "pub struct Item;"),
+        ]);
+        let member = definition(&analyzer, "Contract.run");
+        let site = SourceLocationRequest {
+            file: member.source().clone(),
+            line: None,
+            column: None,
+            start_byte: None,
+            end_byte: None,
+        };
+        let file = brokk_bifrost_core::analyzer::model::ProjectFile::new(
+            fixture.project_root(),
+            "src/item.rs",
+        );
+        let mut found = false;
+        for skip in 0..20 {
+            let (answer, hits) =
+                crate::analyzer::rust::test_support::with_unavailable_hierarchy_facts_after(
+                    file.clone(),
+                    skip,
+                    || {
+                        analyzer.member_owner_selections(
+                            &member,
+                            CalleeTypeShape::DynTrait,
+                            None,
+                            &site,
+                        )
+                    },
+                );
+            if hits > skip
+                && answer.owners.len() == 1
+                && answer.owners[0].reason
+                    == MemberOwnerSelectionReason::Unknown(MemberOwnerUnknownReason::UnresolvedSelf)
+            {
+                assert!(answer.owners[0].resolved_self.is_none());
+                assert!(answer.owners[0].selected_method.is_none());
+                assert!(
+                    matches!(
+                        answer.inventory,
+                        MemberOwnerInventoryStatus::Open(reasons)
+                            if reasons.contains(&MemberOwnerInventoryReason::FactsUnavailable)
+                    ),
+                    "the unavailable Self read must reach the inventory outcome"
+                );
+                found = true;
+                break;
+            }
+        }
+        assert!(
+            found,
+            "Self-facts failure must retain the bound impl and open its inventory"
+        );
+    }
+
+    #[test]
+    fn narrow_owner_selection_preserves_memo_under_budget_pressure() {
+        use brokk_bifrost_analysis::analyzer::usages::member_family::{
+            ResolvedMemberSelf, with_member_owner_selection_batch,
+        };
+        use brokk_bifrost_core::analyzer::structural::callable::CalleeTypeShape;
+        use brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest;
+        use brokk_bifrost_core::retention_budget::AllocationCharge;
+        let mut source = "pub trait Contract { fn run(&self); }".to_string();
+        for i in 0..128 {
+            source.push_str(&format!(
+                "pub struct Item{i}; impl Contract for Item{i} {{ fn run(&self) {{}} }}"
+            ));
+        }
+        let (_fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", &source)]);
+        let member = definition(&analyzer, "Contract.run");
+        let chosen = ResolvedMemberSelf {
+            declaration: definition(&analyzer, "Item0"),
+            substitution: Vec::new(),
+        };
+        let site = SourceLocationRequest {
+            file: member.source().clone(),
+            line: None,
+            column: None,
+            start_byte: None,
+            end_byte: None,
+        };
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        with_member_owner_selection_batch(&analyzer, &member, None, || {
+            let all =
+                analyzer.member_owner_selections(&member, CalleeTypeShape::DynTrait, None, &site);
+            assert_eq!(
+                all.owners.len(),
+                128,
+                "fixture must enumerate all owners: {all:?}"
+            );
+            let full: usize = all
+                .owners
+                .iter()
+                .map(|owner| std::mem::size_of_val(owner) + owner.allocated_bytes())
+                .sum();
+            let single = all
+                .owners
+                .iter()
+                .find(|owner| owner.resolved_self.as_ref() == Some(&chosen))
+                .unwrap();
+            let headroom = (single.allocated_bytes() + std::mem::size_of_val(single)) * 4 + 8192;
+            assert!(full > headroom, "test needs a wide enough inventory");
+            drop(all);
+            let memo = analyzer
+                .inner
+                .active_query_request_memo::<OwnerSelectionMemo>()
+                .expect("active request memo");
+            analyzer._retention_budget.run_pending_tasks();
+            assert_eq!(
+                memo.stats().entries,
+                1,
+                "the raw selection must be resident"
+            );
+            let budget = &analyzer._retention_budget;
+            let free = budget
+                .capacity_bytes()
+                .saturating_sub(budget.snapshot().occupied_bytes);
+            assert!(free > headroom as u64);
+            let pressure =
+                AllocationCharge::acquire_required(budget, (free - headroom as u64) as usize);
+            budget.run_pending_tasks();
+            assert_eq!(
+                memo.stats().entries,
+                1,
+                "pressure setup must not evict the memo"
+            );
+            let fills = OWNER_SELECTION_FILLS.with(|count| count.get());
+            let selected = analyzer.member_owner_selections(
+                &member,
+                CalleeTypeShape::Nominal,
+                Some(&chosen),
+                &site,
+            );
+            assert_eq!(selected.owners.len(), 1, "exact Self must select one owner");
+            let after_first = budget.accounted_bytes();
+            let second_live = analyzer.member_owner_selections(
+                &member,
+                CalleeTypeShape::Nominal,
+                Some(&chosen),
+                &site,
+            );
+            let after_second = budget.accounted_bytes();
+            assert_eq!(second_live.owners.len(), 1);
+            let added = after_second - after_first;
+            let expected = 2 * std::mem::size_of::<usize>()
+                + std::mem::size_of::<brokk_bifrost_core::retention_budget::Accounted<Vec<brokk_bifrost_analysis::analyzer::usages::member_family::MemberOwnerSelection>>>()
+                + std::mem::size_of::<brokk_bifrost_analysis::analyzer::usages::member_family::MemberOwnerSelection>()
+                + second_live.inventory_retain_bytes();
+            let control_budget =
+                brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024);
+            let control = AllocationCharge::acquire_required_with_control(&control_budget, 0);
+            assert_eq!(
+                added,
+                expected as u64 + control.bytes(),
+                "a second live narrow result must charge only its row, container and inventory receipt"
+            );
+            drop(second_live);
+            drop(selected);
+            budget.run_pending_tasks();
+            assert_eq!(
+                memo.stats().entries,
+                1,
+                "filtering must not evict its source memo"
+            );
+            let again = analyzer.member_owner_selections(
+                &member,
+                CalleeTypeShape::Nominal,
+                Some(&chosen),
+                &site,
+            );
+            assert_eq!(again.owners.len(), 1);
+            assert_eq!(
+                OWNER_SELECTION_FILLS.with(|count| count.get()),
+                fills,
+                "both queries must reuse the owner selection"
+            );
+            drop(pressure);
+        });
+        drop(scope);
+    }
+
+    #[test]
+    #[hardwon("#13148: an unavailable queried member file produced a proven empty family")]
+    fn unavailable_queried_family_file_is_incomplete() {
+        let (fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "pub trait Contract { fn run(&self); } pub struct First; impl Contract for First { fn run(&self) {} }",
+        )]);
+        let member = definition(&analyzer, "Contract.run");
+        let baseline = analyzer.member_family(&member, None);
+        assert!(baseline.is_proven(), "{baseline:?}");
+        assert_eq!(baseline.edges.len(), 1);
+        let file = brokk_bifrost_core::analyzer::model::ProjectFile::new(
+            fixture.project_root(),
+            "src/lib.rs",
+        );
+        let mut found = false;
+        for skip in 0..20 {
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let (result, hits) =
+                crate::analyzer::rust::test_support::with_unavailable_hierarchy_facts_after(
+                    file.clone(),
+                    skip,
+                    || {
+                        brokk_bifrost_rust::hierarchy::rust_member_family_of_while(
+                            &analyzer,
+                            scope.token(),
+                            &member,
+                            &|| true,
+                        )
+                    },
+                );
+            if matches!(
+                result,
+                Ok(RustMemberFamily::NotEnumerable {
+                    reason: MemberFamilyReason::HierarchyTruncated,
+                    ..
+                })
+            ) {
+                assert!(hits > skip, "the selected unavailable source read must run");
+                let (answer, _) =
+                    crate::analyzer::rust::test_support::with_unavailable_hierarchy_facts_after(
+                        file.clone(),
+                        skip,
+                        || analyzer.member_family(&member, None),
+                    );
+                assert_eq!(
+                    answer.outcome,
+                    MemberFamilyOutcome::Incomplete,
+                    "skip={skip}: {answer:?}"
+                );
+                assert_eq!(answer.reason, Some(MemberFamilyReason::HierarchyTruncated));
+                found = true;
+                break;
+            }
+        }
+        assert!(
+            found,
+            "a failure during the queried member's census must remain incomplete"
+        );
+    }
+
+    #[test]
+    #[hardwon("#13148: unavailable later macro decisions discarded known family edges")]
+    fn unavailable_macro_decisions_retain_family_edges() {
+        let (fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "pub mod later; pub trait Contract { fn run(&self); } pub struct First; impl Contract for First { fn run(&self) {} }",
+            ),
+            (
+                "src/later.rs",
+                "use crate::Contract; unknown_macro!(Contract); pub struct Last; impl Contract for Last { fn run(&self) {} }",
+            ),
+        ]);
+        let member = definition(&analyzer, "Contract.run");
+        let baseline = analyzer.member_family(&member, None);
+        assert_eq!(
+            established_family_edges(&baseline, MethodFamilyRelation::ImplementedBy).len(),
+            2
+        );
+        let file = brokk_bifrost_core::analyzer::model::ProjectFile::new(
+            fixture.project_root(),
+            "src/later.rs",
+        );
+        let (answer, hits) =
+            crate::analyzer::rust::test_support::with_unavailable_macro_decisions(file, || {
+                analyzer.member_family(&member, None)
+            });
+        assert!(hits > 0, "the unavailable macro decision path must run");
+        assert_eq!(
+            answer.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+        assert_eq!(
+            established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
+            vec![
+                "impl Contract for First::fn run(&self) { ... }".to_string(),
+                "impl Contract for Last::fn run(&self) { ... }".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    #[hardwon("#13148: fallback family census ignored cancellation after owner resolution failed")]
+    fn fallback_family_census_checks_cancellation() {
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "pub fn free() {} pub struct Item; impl missing::Contract for Item { fn run(&self) {} }",
+        )]);
+        let members = [
+            member_in_impl(&analyzer, "Item.run", "impl missing::Contract for Item"),
+            definition(&analyzer, "free"),
+        ];
+        for (index, member) in members.into_iter().enumerate() {
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            // Resolve and cache the owner before counting the fallback walk. A cold
+            // read can make more cancellation checks than the following warm read.
+            let warm = brokk_bifrost_rust::hierarchy::rust_member_family_of_while(
+                &analyzer,
+                scope.token(),
+                &member,
+                &|| true,
+            );
+            assert!(warm.is_ok(), "{warm:?}");
+            let checks = std::cell::Cell::new(0usize);
+            let complete = brokk_bifrost_rust::hierarchy::rust_member_family_of_while(
+                &analyzer,
+                scope.token(),
+                &member,
+                &|| {
+                    checks.set(checks.get() + 1);
+                    true
+                },
+            );
+            assert!(complete.is_ok(), "{complete:?}");
+            if index == 1 {
+                assert!(matches!(
+                    complete,
+                    Ok(brokk_bifrost_rust::hierarchy::RustMemberFamily::NotTracked)
+                ));
+            }
+            let total = checks.get();
+            assert!(total > 3, "fallback must check beyond entry");
+            let cutoff = total - 1;
+            checks.set(0);
+            let stopped = brokk_bifrost_rust::hierarchy::rust_member_family_of_while(
+                &analyzer,
+                scope.token(),
+                &member,
+                &|| {
+                    checks.set(checks.get() + 1);
+                    checks.get() < cutoff
+                },
+            );
+            assert!(
+                checks.get() >= cutoff,
+                "cancellation cutoff was not reached"
+            );
+            assert!(
+                matches!(stopped, Err(RustCargoRouteError::Cancelled)),
+                "{stopped:?}"
+            );
+            assert!(scope.store_error().is_none());
+        }
+    }
+
+    #[test]
     fn a_direct_macro_in_a_primary_trait_makes_members_unenumerable() {
         let (_fixture, analyzer) = analyzer_with_files(&[(
             "src/lib.rs",
@@ -1960,7 +4213,10 @@ impl Contract for Item {
             "a direct trait-body macro can add unknown members: {:?}",
             answer.reason
         );
-        assert!(answer.edges.is_empty());
+        assert_eq!(
+            established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
+            vec!["impl Contract for Item::fn known(&self) { ... }".to_string()]
+        );
     }
 
     #[cfg_attr(not(scheduled_tests), ignore = "scheduled-only")]
@@ -2262,7 +4518,10 @@ mini_op!(Abs);
         let name = definition(&analyzer, "ops.MiniOp.name");
         let answer = analyzer.member_family(&name, None);
         assert!(!answer.is_proven(), "{answer:?}");
-        assert!(answer.edges.is_empty());
+        assert_eq!(
+            established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
+            vec!["impl MiniOp for Real::fn name(&self) -> u32 { ... }".to_string()]
+        );
         let member = member_in_impl(&analyzer, "math.Real.name", "impl MiniOp for Real");
         assert!(!analyzer.member_family(&member, None).is_proven());
     }
@@ -2451,7 +4710,10 @@ macro_rules! mini_op {
                     vec!["impl MiniOp for Real::fn name(&self) -> u32 { ... }".to_string()],
                 );
             } else {
-                assert!(answer.edges.is_empty());
+                assert_eq!(
+                    established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
+                    vec!["impl MiniOp for Real::fn name(&self) -> u32 { ... }".to_string()]
+                );
             }
         }
     }
@@ -2542,6 +4804,7 @@ generate! {
         );
     }
     #[test]
+    #[hardwon("#13148: recovered trait signatures were retained as proven family edges")]
     fn a_malformed_trait_sibling_makes_a_known_method_unenumerable() {
         let (_fixture, analyzer) = analyzer_with_files(&[(
             "src/lib.rs",
@@ -2555,6 +4818,7 @@ pub struct Item;
 
 impl Contract for Item {
     fn known(&self) {}
+    fn malformed(&self, value: i32) {}
 }
 "#,
         )]);
@@ -2567,8 +4831,55 @@ impl Contract for Item {
             "a malformed sibling means the known method's trait table is not complete: {:?}",
             answer.reason
         );
-        assert!(answer.edges.is_empty());
+        assert_eq!(
+            established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
+            vec!["impl Contract for Item::fn known(&self) { ... }".to_string()]
+        );
+        let malformed_impl = member_in_impl(&analyzer, "Item.malformed", "impl Contract for Item");
+        let malformed = analyzer.member_family(&malformed_impl, None);
+        assert_eq!(
+            malformed.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{malformed:?}"
+        );
+        assert!(
+            established_family_edges(&malformed, MethodFamilyRelation::Implements).is_empty(),
+            "recovered trait signatures must not establish an edge: {malformed:?}"
+        );
     }
+    #[test]
+    #[hardwon("#13148: conflicting Rust member declarations were retained as proven family edges")]
+    fn conflicting_trait_or_impl_members_are_not_retained() {
+        for source in [
+            "trait Contract { fn run(&self); fn run(&self, x: i32); fn known(&self); } struct Item; impl Contract for Item { fn run(&self) {} fn known(&self) {} }",
+            "trait Contract { fn run(&self); fn known(&self); } struct Item; impl Contract for Item { fn run(&self) {} fn run(&self, x: i32) {} fn known(&self) {} }",
+        ] {
+            let (_fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", source)]);
+            let run = definition(&analyzer, "Contract.run");
+            let answer = analyzer.member_family(&run, None);
+            assert_eq!(
+                answer.outcome,
+                MemberFamilyOutcome::Incomplete,
+                "{answer:?}"
+            );
+            assert!(
+                established_family_edges(&answer, MethodFamilyRelation::ImplementedBy).is_empty(),
+                "{answer:?}"
+            );
+            let known = definition(&analyzer, "Contract.known");
+            let known_answer = analyzer.member_family(&known, None);
+            assert_eq!(
+                known_answer.outcome,
+                MemberFamilyOutcome::Incomplete,
+                "{known_answer:?}"
+            );
+            assert_eq!(
+                established_family_edges(&known_answer, MethodFamilyRelation::ImplementedBy).len(),
+                1
+            );
+        }
+    }
+
     #[test]
     fn an_embedded_trait_is_not_promoted_into_the_primary_method_table() {
         let (_fixture, analyzer) = analyzer_with_files(&[(

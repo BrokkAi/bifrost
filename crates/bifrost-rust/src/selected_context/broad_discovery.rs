@@ -179,8 +179,11 @@ pub fn rust_manifest_partial_scope(
     unit_root_path: &Path,
     manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
     failed: &BTreeSet<PathBuf>,
+    cargo_manifests: &super::CargoHashMap<
+        PathBuf,
+        crate::cargo_manifest::RustCargoManifestDocument,
+    >,
 ) -> ManifestPartialScope {
-    let cargo_manifests = super::target_discovery::cargo_manifest_documents(manifests);
     let own_dir = unit_manifest_path
         .and_then(Path::parent)
         .or_else(|| unit_root_path.parent())
@@ -203,7 +206,7 @@ pub fn rust_manifest_partial_scope(
                 Path::new(""),
                 own_dir,
                 &manifest.document,
-                &cargo_manifests,
+                cargo_manifests,
             )
         }) else {
             return ManifestPartialScope::Global;
@@ -240,7 +243,7 @@ pub fn rust_manifest_partial_scope(
     for (a_path, a_mount) in manifests {
         let a_dir = a_path.parent().unwrap_or_else(|| Path::new(""));
         if is_strict_ancestor_dir(a_dir, own_dir)
-            && (!manifest_schema_and_edition_supported(a_mount, manifests, &cargo_manifests)
+            && (!manifest_schema_and_edition_supported(a_mount, manifests, cargo_manifests)
                 || workspace_membership_undecidable(a_mount))
         {
             poisoned_roots.push(a_dir.to_path_buf());
@@ -278,24 +281,162 @@ pub fn rust_broad_target_discovery_completeness(
     failed: &BTreeSet<PathBuf>,
 ) -> BTreeMap<PathBuf, bool> {
     let cargo_manifests = super::target_discovery::cargo_manifest_documents(manifests);
-    let mut completeness =
-        manifest_discovery_completeness(manifests, sources, configuration, &cargo_manifests);
+    let failures = if manifests.values().any(|mount| {
+        mount
+            .facts
+            .dependencies
+            .iter()
+            .any(|dependency| dependency.workspace_inherited)
+    }) {
+        super::crate_inventory::workspace_seed_members_with_check(
+            Path::new(""),
+            manifests,
+            &cargo_manifests,
+            &mut || Ok(()),
+        )
+        .and_then(|(roots, _)| {
+            super::crate_inventory::workspace_failures_from_inputs(
+                Path::new(""),
+                manifests,
+                &cargo_manifests,
+                &roots,
+                configuration,
+                &BTreeSet::new(),
+                &mut || Ok(()),
+            )
+        })
+        .ok()
+    } else {
+        Some(super::RustSelectedWorkspaceFailures::default())
+    };
+    broad_discovery_with_failures(
+        manifests,
+        sources,
+        configuration,
+        failed,
+        &cargo_manifests,
+        failures.as_ref(),
+        &mut || Ok(()),
+    )
+    .expect("always-live broad discovery")
+}
+
+/// Apply the workspace failure view already computed for this acquisition.
+pub fn rust_broad_target_discovery_completeness_with_workspace_failures(
+    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
+    sources: &BTreeSet<PathBuf>,
+    configuration: &crate::cargo_config::RustCargoConfiguration,
+    failed: &BTreeSet<PathBuf>,
+    failures: &super::RustSelectedWorkspaceFailures,
+) -> BTreeMap<PathBuf, bool> {
+    rust_broad_target_discovery_completeness_with_workspace_failures_and_check(
+        manifests,
+        sources,
+        configuration,
+        failed,
+        failures,
+        &mut || Ok(()),
+    )
+    .expect("always-live broad discovery")
+}
+
+/// Cancellable broad discovery using the selected failure view.
+pub fn rust_broad_target_discovery_completeness_with_workspace_failures_and_check(
+    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
+    sources: &BTreeSet<PathBuf>,
+    configuration: &crate::cargo_config::RustCargoConfiguration,
+    failed: &BTreeSet<PathBuf>,
+    failures: &super::RustSelectedWorkspaceFailures,
+    check: &mut impl FnMut() -> Result<(), String>,
+) -> Result<BTreeMap<PathBuf, bool>, String> {
+    check()?;
+    let cargo_manifests = super::target_discovery::cargo_manifest_documents(manifests);
+    broad_discovery_with_failures(
+        manifests,
+        sources,
+        configuration,
+        failed,
+        &cargo_manifests,
+        Some(failures),
+        check,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn broad_discovery_with_failures(
+    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
+    sources: &BTreeSet<PathBuf>,
+    configuration: &crate::cargo_config::RustCargoConfiguration,
+    failed: &BTreeSet<PathBuf>,
+    cargo_manifests: &super::CargoHashMap<
+        PathBuf,
+        crate::cargo_manifest::RustCargoManifestDocument,
+    >,
+    failures: Option<&super::RustSelectedWorkspaceFailures>,
+    check: &mut impl FnMut() -> Result<(), String>,
+) -> Result<BTreeMap<PathBuf, bool>, String> {
+    check()?;
+    let mut completeness = manifest_discovery_completeness_with_check(
+        manifests,
+        sources,
+        configuration,
+        cargo_manifests,
+        check,
+    )?;
+    let validate_contexts = failures.is_none_or(|failures| !failures.failed_roots().is_empty())
+        || manifests
+            .values()
+            .any(super::crate_inventory::has_inherited_dependency);
+    let root_members = if validate_contexts {
+        super::crate_inventory::workspace_member_manifests_with_check(
+            manifests,
+            cargo_manifests,
+            configuration,
+            check,
+        )?
+    } else {
+        BTreeMap::new()
+    };
+    let mut root_failures = BTreeMap::new();
     for (path, complete) in &mut completeness {
+        check()?;
+        let scope_complete = if let Some(failures) = failures {
+            if validate_contexts {
+                super::crate_inventory::workspace_failure_for_context(
+                    path,
+                    manifests,
+                    cargo_manifests,
+                    &root_members,
+                    configuration,
+                    failures,
+                    &mut root_failures,
+                    check,
+                )?
+                .is_none()
+            } else {
+                true
+            }
+        } else {
+            false
+        };
         *complete = *complete
-            && !manifest_errors_affect_context(
+            && scope_complete
+            && !manifest_errors_affect_context_with_check(
                 path,
                 manifests,
                 configuration,
-                &cargo_manifests,
+                cargo_manifests,
                 failed,
-            );
+                check,
+            )?;
     }
-    completeness
+    check()?;
+    Ok(completeness)
 }
 
 /// Attribute retained manifest failures through the same context closure as
 /// target discovery, including identities whose bytes could not be parsed.
-fn manifest_errors_affect_context(
+fn manifest_errors_affect_context_with_check(
     path: &Path,
     manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
     configuration: &crate::cargo_config::RustCargoConfiguration,
@@ -304,53 +445,64 @@ fn manifest_errors_affect_context(
         crate::cargo_manifest::RustCargoManifestDocument,
     >,
     failed: &BTreeSet<PathBuf>,
-) -> bool {
+    check: &mut impl FnMut() -> Result<(), String>,
+) -> Result<bool, String> {
     if failed.is_empty() {
-        return false;
+        return Ok(false);
     }
-    let closure =
-        broad_manifest_closure(&manifests[path], manifests, configuration, cargo_manifests);
+    let closure = broad_manifest_closure_with_check(
+        &manifests[path],
+        manifests,
+        configuration,
+        cargo_manifests,
+        check,
+    )?;
     if closure.iter().any(|path| failed.contains(path)) {
-        return true;
+        return Ok(true);
     }
-    closure
-        .iter()
-        .filter_map(|path| manifests.get(path))
-        .any(|manifest| {
-            let directory = manifest.relative_path.parent().expect("manifest directory");
-            if crate::cargo_routes::cargo_dependency_tables_with_kind(&manifest.document)
+    for manifest in closure.iter().filter_map(|path| manifests.get(path)) {
+        check()?;
+        let directory = manifest.relative_path.parent().expect("manifest directory");
+        for (_, _, table) in
+            crate::cargo_routes::cargo_dependency_tables_with_kind(&manifest.document)
+        {
+            for (name, value) in table {
+                check()?;
+                if crate::cargo_routes::cargo_expected_dependency_patch_manifests(
+                    directory,
+                    &manifest.document,
+                    name,
+                    value,
+                    cargo_manifests,
+                    configuration,
+                )
                 .iter()
-                .any(|(_, _, table)| {
-                    table.iter().any(|(name, value)| {
-                        crate::cargo_routes::cargo_expected_dependency_patch_manifests(
-                            directory,
-                            &manifest.document,
-                            name,
-                            value,
-                            cargo_manifests,
-                            configuration,
-                        )
-                        .iter()
-                        .any(|path| failed.contains(path))
-                    })
-                })
-            {
-                return true;
+                .any(|path| failed.contains(path))
+                {
+                    return Ok(true);
+                }
             }
-            manifest.facts.is_workspace
-                && failed.iter().any(|path| {
-                    let candidate = path.parent().expect("manifest directory");
-                    super::cargo_workspace_claims_package(directory, &manifest.facts, candidate)
-                        && manifest.facts.workspace_members.iter().any(|member| {
-                            super::crate_inventory::workspace_member_pattern_matches(
-                                directory, member, candidate,
-                            )
-                        })
-                })
-        })
+        }
+        if manifest.facts.is_workspace {
+            for path in failed {
+                check()?;
+                let candidate = path.parent().expect("manifest directory");
+                if super::cargo_workspace_claims_package(directory, &manifest.facts, candidate)
+                    && manifest.facts.workspace_members.iter().any(|member| {
+                        super::crate_inventory::workspace_member_pattern_matches(
+                            directory, member, candidate,
+                        )
+                    })
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
-pub(super) fn manifest_discovery_completeness(
+pub(super) fn manifest_discovery_completeness_with_check(
     manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
     sources: &BTreeSet<PathBuf>,
     configuration: &crate::cargo_config::RustCargoConfiguration,
@@ -358,27 +510,65 @@ pub(super) fn manifest_discovery_completeness(
         PathBuf,
         crate::cargo_manifest::RustCargoManifestDocument,
     >,
-) -> BTreeMap<PathBuf, bool> {
-    let source_paths = sources.iter().map(PathBuf::as_path).collect();
-    let reasons =
+    check: &mut impl FnMut() -> Result<(), String>,
+) -> Result<BTreeMap<PathBuf, bool>, String> {
+    check()?;
+    let source_paths: BTreeSet<&Path> = sources.iter().map(PathBuf::as_path).collect();
+    let mut stopped = None;
+    let target_candidates =
+        super::target_directory_sources(source_paths.iter().copied(), &mut |_| match check() {
+            Ok(()) => true,
+            Err(error) => {
+                stopped = Some(error);
+                false
+            }
+        });
+    let Some(target_candidates) = target_candidates else {
+        return Err(stopped.unwrap_or_else(|| "target discovery stopped".into()));
+    };
+    check()?;
+    let mut reasons =
         target_discovery_reasons(manifests, &source_paths, configuration, cargo_manifests);
-    manifests
-        .iter()
-        .map(|(path, manifest)| {
-            let closure =
-                broad_manifest_closure(manifest, manifests, configuration, cargo_manifests);
-            (
-                path.clone(),
-                reasons.keys().all(|path| !closure.contains(path)),
-            )
-        })
-        .collect()
+    check()?;
+    let mut stopped = None;
+    let invalid = super::target_discovery::invalid_cargo_target_gaps(
+        manifests,
+        &source_paths,
+        &target_candidates,
+        &mut |_| match check() {
+            Ok(()) => true,
+            Err(error) => {
+                stopped = Some(error);
+                false
+            }
+        },
+    );
+    let Some(invalid) = invalid else {
+        return Err(stopped.unwrap_or_else(|| "target discovery stopped".into()));
+    };
+    reasons.extend(invalid);
+    let mut completeness = BTreeMap::new();
+    for (path, manifest) in manifests {
+        check()?;
+        let closure = broad_manifest_closure_with_check(
+            manifest,
+            manifests,
+            configuration,
+            cargo_manifests,
+            check,
+        )?;
+        completeness.insert(
+            path.clone(),
+            reasons.keys().all(|path| !closure.contains(path)),
+        );
+    }
+    Ok(completeness)
 }
 
 // One context reads its own manifest, its workspace root and recursively its
 // dependencies' manifests. Workspace siblings are discovery witnesses, not
 // target inputs. Keep roots in the closure so missing members fail closed.
-fn broad_manifest_closure(
+pub(super) fn broad_manifest_closure(
     manifest: &RustSelectedManifestMount,
     manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
     configuration: &crate::cargo_config::RustCargoConfiguration,
@@ -387,6 +577,26 @@ fn broad_manifest_closure(
         crate::cargo_manifest::RustCargoManifestDocument,
     >,
 ) -> BTreeSet<PathBuf> {
+    broad_manifest_closure_with_check(
+        manifest,
+        manifests,
+        configuration,
+        cargo_manifests,
+        &mut || Ok(()),
+    )
+    .expect("always-live broad manifest closure")
+}
+
+fn broad_manifest_closure_with_check(
+    manifest: &RustSelectedManifestMount,
+    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
+    configuration: &crate::cargo_config::RustCargoConfiguration,
+    cargo_manifests: &super::CargoHashMap<
+        PathBuf,
+        crate::cargo_manifest::RustCargoManifestDocument,
+    >,
+    check: &mut impl FnMut() -> Result<(), String>,
+) -> Result<BTreeSet<PathBuf>, String> {
     use crate::cargo_routes::{
         cargo_dependency_tables_with_kind, cargo_workspace_manifest_directory,
     };
@@ -394,6 +604,7 @@ fn broad_manifest_closure(
     let mut visited = BTreeSet::new();
     let mut pending = vec![manifest.relative_path.clone()];
     while let Some(path) = pending.pop() {
+        check()?;
         if !visited.insert(path.clone()) {
             continue;
         }
@@ -413,6 +624,7 @@ fn broad_manifest_closure(
         }
         for (_, _, table) in cargo_dependency_tables_with_kind(&current.document) {
             for (name, value) in table {
+                check()?;
                 if let Some(directory) = crate::cargo_routes::cargo_dependency_directory_with(
                     Path::new(""),
                     path.parent().expect("manifest directory"),
@@ -428,7 +640,7 @@ fn broad_manifest_closure(
             }
         }
     }
-    closure
+    Ok(closure)
 }
 
 /// Whether any persisted Rust source-listing failure can hide Cargo discovery
@@ -1151,6 +1363,7 @@ mod tests {
                 Path::new("tests/fixtures/broken/src/lib.rs"),
                 &manifests,
                 &failed,
+                &super::super::target_discovery::cargo_manifest_documents(&manifests),
             ),
             ManifestPartialScope::Directory("tests/fixtures/broken".into())
         );
@@ -1169,6 +1382,7 @@ mod tests {
                 Path::new("tests/fixtures/broken/src/lib.rs"),
                 &with_ws,
                 &failed,
+                &super::super::target_discovery::cargo_manifest_documents(&with_ws),
             ),
             ManifestPartialScope::Directory("tests".into())
         );
@@ -1187,6 +1401,7 @@ mod tests {
                 Path::new("tests/fixtures/broken/src/lib.rs"),
                 &with_excl,
                 &failed,
+                &super::super::target_discovery::cargo_manifest_documents(&with_excl),
             ),
             ManifestPartialScope::Directory("tests/fixtures/broken".into())
         );
@@ -1200,6 +1415,7 @@ mod tests {
                 Path::new("tests/fixtures/broken/src/lib.rs"),
                 &manifests,
                 &with_failed,
+                &super::super::target_discovery::cargo_manifest_documents(&manifests),
             ),
             ManifestPartialScope::Directory("tests".into())
         );
@@ -1218,6 +1434,7 @@ mod tests {
                 Path::new("tests/fixtures/broken/src/lib.rs"),
                 &with_bad,
                 &failed,
+                &super::super::target_discovery::cargo_manifest_documents(&with_bad),
             ),
             ManifestPartialScope::Directory("tests".into())
         );
@@ -1236,6 +1453,7 @@ mod tests {
                 Path::new("tests/fixtures/broken/src/lib.rs"),
                 &with_sibling,
                 &failed,
+                &super::super::target_discovery::cargo_manifest_documents(&with_sibling),
             ),
             ManifestPartialScope::Global
         );
@@ -1247,6 +1465,7 @@ mod tests {
                 Path::new("crates/app/src/lib.rs"),
                 &manifests,
                 &failed,
+                &super::super::target_discovery::cargo_manifest_documents(&manifests),
             ),
             ManifestPartialScope::Global
         );

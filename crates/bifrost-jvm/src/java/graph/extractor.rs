@@ -3,13 +3,15 @@ use super::hits;
 use super::resolver::{
     ReceiverTargetMatch, SuperReceiver, TargetKind, TargetSpec, argument_list_arity,
     bare_field_context_matches_target, bare_method_context_matches_target,
-    constructor_method_reference_receiver, has_proven_static_import, infer_type_from_value,
-    is_declaration_name, is_ignored_type_context, is_module_type_reference,
-    is_record_pattern_type_reference, java_method_signatures_match, method_reference_parts,
-    nested_type_for_owner, node_text, receiver_matches_target, receiver_type_matches_target,
-    resolve_field_access_type, resolve_field_access_type_segments,
-    resolve_non_nested_type_from_node, resolve_type_from_node, resolve_type_segments,
-    same_owner_context, seed_class_binding, super_receiver, super_receiver_matches_target,
+    constructor_method_reference_receiver, has_proven_static_import,
+    has_proven_static_method_import, infer_type_from_value, is_declaration_name,
+    is_ignored_type_context, is_module_type_reference, is_record_pattern_type_reference,
+    java_call_has_competing_overload, java_call_receiver_scope, java_method_signatures_match,
+    java_owner_declares_same_arity_overload, method_reference_parts, nested_type_for_owner,
+    node_text, receiver_matches_target, receiver_type_matches_target, resolve_field_access_type,
+    resolve_field_access_type_segments, resolve_non_nested_type_from_node, resolve_type_from_node,
+    resolve_type_segments, same_owner_context, seed_class_binding, super_receiver,
+    super_receiver_matches_target,
 };
 use super::return_type::{
     FileReturnCache, MethodAnonymousReturnCache, MethodReturnCache, java_type_name_components,
@@ -34,12 +36,12 @@ use brokk_bifrost_core::analyzer::usages::local_inference::{
     LocalInferenceConfig, LocalInferenceEngine, SymbolResolution,
 };
 use brokk_bifrost_core::analyzer::usages::model::UsageHit;
+use brokk_bifrost_core::analyzer::usages::parsed_tree::{ParseSpec, ParsedTreeHandle};
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisOutcome;
 use brokk_bifrost_core::hash::HashMap;
-use brokk_bifrost_core::text_utils::compute_line_starts;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::Node;
 
 /// Identifies one resolved call shape: the fully qualified name of the type the
 /// call is dispatched on, the called method's name, and the argument count that
@@ -60,7 +62,6 @@ pub struct MethodCallReturnCacheKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JavaFileEvidenceOmission {
     SourceRead,
-    ParserSetup,
     Parse,
     StoreProvider,
     ClassRange,
@@ -95,9 +96,7 @@ pub enum JavaFileEvidenceBuildOutcome {
 /// evidence build. In particular, source text, its tree, line starts, and
 /// class ranges are prepared once and never rebuilt during the scan.
 pub struct PreparedJavaFile {
-    source: String,
-    tree: Tree,
-    line_starts: Vec<usize>,
+    parsed: std::sync::Arc<dyn ParsedTreeHandle>,
     class_ranges: ClassRangeIndex,
     target_present: bool,
 }
@@ -190,6 +189,31 @@ impl ScanCtx<'_> {
     }
 }
 
+/// Require the selected view to admit the exact bytes the analyzer generation
+/// indexed for `file`.
+///
+/// Indexed bytes drive the graph and its offsets, but they are evidence for a
+/// request only while the request's view still serves the same raw blob. A
+/// path the view refuses or cannot read, or whose raw blob identity differs
+/// from the indexed one, is [`JavaFileEvidenceOmission::SourceRead`]. A path
+/// the view admits but whose indexed identity the generation cannot supply is
+/// [`JavaFileEvidenceOmission::StoreProvider`]. Callers run this before any
+/// cache acquisition so a retained entry cannot outlive the view's refusal.
+pub fn admit_selected_source(
+    index: &dyn brokk_bifrost_core::analyzer::CodeUnitIndex,
+    file: &ProjectFile,
+) -> Result<(), JavaFileEvidenceOmission> {
+    let snapshot = index
+        .project()
+        .read_source_snapshot(file)
+        .map_err(|_| JavaFileEvidenceOmission::SourceRead)?;
+    match index.indexed_blob_oid(file) {
+        None => Err(JavaFileEvidenceOmission::StoreProvider),
+        Some(indexed) if indexed == snapshot.oid() => Ok(()),
+        Some(_) => Err(JavaFileEvidenceOmission::SourceRead),
+    }
+}
+
 /// Build exact, uncapped evidence for one Java file.
 ///
 /// This is the adapter seam used by analysis-side cache acquisition. The
@@ -214,20 +238,33 @@ pub fn scan_file_evidence(
     }
     // Cacheable evidence must be built from the analyzer generation's exact
     // source, not a later filesystem read that can race the snapshot key.
-    // Read the live file only to distinguish an unavailable source from an
-    // unavailable indexed provider; never use it as evidence here.
-    let source = match graph.index.indexed_source(file) {
-        Some(source) => source,
-        None => {
-            let omission = if file.read_to_string().is_ok() {
-                JavaFileEvidenceOmission::StoreProvider
-            } else {
-                JavaFileEvidenceOmission::SourceRead
-            };
-            return JavaFileEvidenceBuildOutcome::Omitted(omission);
-        }
+    // The selected view still has to admit the same bytes: a retained indexed
+    // blob cannot turn a refused or changed path into evidence.
+    if let Err(omission) = admit_selected_source(graph.index, file) {
+        return JavaFileEvidenceBuildOutcome::Omitted(omission);
+    }
+    use brokk_bifrost_core::analyzer::usages::parsed_tree::{
+        UsageCandidateParse, parse_usage_candidate,
     };
-    let prepared = match prepare_file(graph, file, spec, source) {
+    let Some(source) = graph.index.indexed_source(file) else {
+        return JavaFileEvidenceBuildOutcome::Omitted(JavaFileEvidenceOmission::StoreProvider);
+    };
+    let language = tree_sitter_java::LANGUAGE.into();
+    let parsed = match parse_usage_candidate(
+        graph.index,
+        file,
+        Ok(std::borrow::Cow::Owned(source)),
+        "java:whole",
+        ParseSpec::whole(&language),
+        cancellation,
+    ) {
+        UsageCandidateParse::Parsed(parsed) => parsed,
+        UsageCandidateParse::Omitted(_) => {
+            return JavaFileEvidenceBuildOutcome::Omitted(JavaFileEvidenceOmission::Parse);
+        }
+        UsageCandidateParse::Cancelled => return JavaFileEvidenceBuildOutcome::Cancelled,
+    };
+    let prepared = match prepare_file(graph, file, spec, parsed) {
         Ok(prepared) => prepared,
         Err(omission) => return JavaFileEvidenceBuildOutcome::Omitted(omission),
     };
@@ -259,27 +296,21 @@ fn prepare_file(
     graph: &JavaGraphSource<'_>,
     file: &ProjectFile,
     spec: &TargetSpec,
-    source: String,
+    parsed: std::sync::Arc<dyn ParsedTreeHandle>,
 ) -> Result<PreparedJavaFile, JavaFileEvidenceOmission> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_java::LANGUAGE.into())
-        .map_err(|_| JavaFileEvidenceOmission::ParserSetup)?;
-    let tree = parser
-        .parse(source.as_str(), None)
-        .ok_or(JavaFileEvidenceOmission::Parse)?;
-    let line_starts = compute_line_starts(&source);
-    let target_present =
-        tree_contains_target_terminal(tree.root_node(), &source, &spec.member_name);
+    let file_tree = parsed.as_ref();
+    let target_present = tree_contains_target_terminal(
+        file_tree.tree().root_node(),
+        file_tree.source(),
+        &spec.member_name,
+    );
     let class_ranges = if target_present {
         build_class_ranges(graph.index, file)?
     } else {
         ClassRangeIndex::from_class_spans(std::iter::empty())
     };
     Ok(PreparedJavaFile {
-        source,
-        tree,
-        line_starts,
+        parsed,
         class_ranges,
         target_present,
     })
@@ -327,9 +358,9 @@ fn scan_prepared_file(
         java,
         graph,
         file,
-        source: &prepared.source,
-        root: prepared.tree.root_node(),
-        line_starts: &prepared.line_starts,
+        source: prepared.parsed.source(),
+        root: prepared.parsed.tree().root_node(),
+        line_starts: prepared.parsed.line_starts(),
         spec,
         bindings: &mut bindings,
         usages: &mut usages,
@@ -342,7 +373,12 @@ fn scan_prepared_file(
         enclosing_cache: HashMap::default(),
         class_scope_depths: Vec::new(),
     };
-    scan_node(prepared.tree.root_node(), token, &mut ctx, cancellation);
+    scan_node(
+        prepared.parsed.tree().root_node(),
+        token,
+        &mut ctx,
+        cancellation,
+    );
     usages
 }
 
@@ -803,7 +839,16 @@ fn maybe_record_constructor_hit(node: Node<'_>, token: QueryToken<'_>, ctx: &mut
     if !callable_arity_matches_target(node, ctx) {
         return;
     }
-    hits::push_hit(node, ctx);
+    if java_owner_declares_same_arity_overload(
+        ctx,
+        &ctx.spec.owner,
+        &ctx.spec.target,
+        Some(argument_list_arity(node)),
+    ) {
+        hits::push_unproven_hit(node, ctx);
+    } else {
+        hits::push_hit(node, ctx);
+    }
 }
 
 fn maybe_record_constructor_method_reference(
@@ -868,31 +913,46 @@ fn maybe_record_method_hit(node: Node<'_>, token: QueryToken<'_>, ctx: &mut Scan
     // Track whether a matched receiver is a same-owner receiver (`this`,
     // implicit-this, or the owner type itself) so the hit is classified as a
     // same-owner site rather than an external usage (#1014 facet B).
-    let (receiver_match, same_owner) = if let Some(object) = node.child_by_field_name("object") {
-        let outcome = receiver_matches_target(object, token, ctx);
-        let same_owner = outcome == ReceiverTargetMatch::Matched
-            && method_receiver_object_is_same_owner(object, token, ctx);
-        (outcome, same_owner)
-    } else {
-        match bare_method_context_matches_target(node, token, ctx) {
-            ReceiverTargetMatch::Matched => {
-                // An unqualified call resolving to the enclosing type is an
-                // implicit-this (or inherited) receiver on the current instance.
-                (ReceiverTargetMatch::Matched, true)
-            }
-            ReceiverTargetMatch::Incompatible | ReceiverTargetMatch::Unresolved => {
-                if has_proven_static_import(token, ctx) {
-                    // A static import resolves to another type's static member,
-                    // not the owner.
-                    (ReceiverTargetMatch::Matched, false)
-                } else {
-                    // Declaration matching does not prove call applicability.
-                    // Keep an incompatible bare call as conservative evidence
-                    // unless a static import gives a definite non-owner bind.
-                    (ReceiverTargetMatch::Unresolved, false)
+    let (receiver_match, same_owner, static_import) =
+        if let Some(object) = node.child_by_field_name("object") {
+            let outcome = receiver_matches_target(object, token, ctx);
+            let same_owner = outcome == ReceiverTargetMatch::Matched
+                && method_receiver_object_is_same_owner(object, token, ctx);
+            (outcome, same_owner, false)
+        } else {
+            match bare_method_context_matches_target(node, token, ctx) {
+                ReceiverTargetMatch::Matched => {
+                    // An unqualified call resolving to the enclosing type is an
+                    // implicit-this (or inherited) receiver on the current instance.
+                    (ReceiverTargetMatch::Matched, true, false)
+                }
+                ReceiverTargetMatch::Incompatible | ReceiverTargetMatch::Unresolved => {
+                    if has_proven_static_method_import(node, token, ctx) {
+                        // A static import resolves to another type's static member,
+                        // not the owner.
+                        (ReceiverTargetMatch::Matched, false, true)
+                    } else {
+                        // Declaration matching does not prove call applicability.
+                        // Keep an incompatible bare call as conservative evidence
+                        // unless a static import gives a definite non-owner bind.
+                        (ReceiverTargetMatch::Unresolved, false, false)
+                    }
                 }
             }
-        }
+        };
+    let scope = if receiver_match != ReceiverTargetMatch::Matched {
+        None
+    } else if static_import {
+        Some(ctx.spec.owner.clone())
+    } else {
+        java_call_receiver_scope(node, token, ctx)
+    };
+    let receiver_match = if receiver_match == ReceiverTargetMatch::Matched
+        && java_call_has_competing_overload(node, scope.as_ref(), ctx)
+    {
+        ReceiverTargetMatch::Unresolved
+    } else {
+        receiver_match
     };
     match receiver_match {
         ReceiverTargetMatch::Matched if same_owner => hits::push_self_receiver_hit(name_node, ctx),

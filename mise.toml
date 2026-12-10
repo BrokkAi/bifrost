@@ -12,6 +12,9 @@ dotnet = "8.0.418"
 go = "1.26"
 # mise uses cargo-binstall to fetch prebuilt Cargo tools when available.
 "aqua:cargo-bins/cargo-binstall" = "1.27.0"
+# Ubuntu Noble's apt gh is 2.45.0, which fails against GitHub's sunset
+# projectCards GraphQL field (fixed in gh 2.82.1).
+"aqua:cli/cli" = "2.105.0"
 # The test-cost scripts use nextest wrapper scripts, available from 0.9.143.
 "cargo:cargo-nextest" = "0.9.143"
 "cargo:cargo-llvm-cov" = "0.8.7"
@@ -36,6 +39,8 @@ idiomatic_version_file_enable_tools = ["rust", "node", "python", "ruby", "go"]
 "apt:eatmydata" = "*"
 "apt:fd-find" = "*"
 "apt:file" = "*"
+# Pre-clone gh auth git-credential fallback for older mj image builds without
+# /opt/mj-image/bin; shadowed by aqua:cli/cli inside checkouts and on new mj images.
 "apt:gh" = "*"
 "apt:git" = "*"
 "apt:jq" = "*"

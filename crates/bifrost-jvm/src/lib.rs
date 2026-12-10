@@ -54,7 +54,6 @@ pub mod realm;
 mod resolution_scan_index;
 pub mod scala;
 mod synthetic_members;
-mod test_detection;
 mod type_parameters;
 pub mod version;
 
@@ -66,33 +65,6 @@ pub(crate) fn source_header(source: &str, start_byte: usize, end_byte: usize) ->
 
 pub(crate) fn is_literal_initializer_kind(kind: &str) -> bool {
     kind.ends_with("_literal") || matches!(kind, "true" | "false" | "null")
-}
-
-pub(crate) fn same_expression_text(
-    left: tree_sitter::Node<'_>,
-    right: tree_sitter::Node<'_>,
-    source: &str,
-) -> bool {
-    let left = source
-        .get(left.start_byte()..left.end_byte())
-        .unwrap_or_default()
-        .trim();
-    let right = source
-        .get(right.start_byte()..right.end_byte())
-        .unwrap_or_default()
-        .trim();
-    left == right
-}
-
-pub(crate) fn is_overspecified_string_literal(
-    node: tree_sitter::Node<'_>,
-    source: &str,
-    threshold: usize,
-) -> bool {
-    node.kind() == "string_literal"
-        && source
-            .get(node.start_byte()..node.end_byte())
-            .is_some_and(|text| text.len() >= threshold)
 }
 
 pub(crate) fn format_modifier_prefix(parts: impl IntoIterator<Item = String>) -> String {

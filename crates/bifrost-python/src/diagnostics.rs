@@ -27,6 +27,10 @@
 
 use crate::imports::resolve_imports_batched;
 use crate::source_support::PythonSource;
+use crate::syntax::{
+    diagnostic_declaration_identifier as is_declaration_identifier, is_attribute_identifier,
+    is_import_identifier,
+};
 use brokk_bifrost_core::analyzer::model::{
     ImportInfo, SemanticAbsenceProof, SemanticDiagnostic, SemanticDiagnosticDomain,
     SemanticDiagnosticIncompleteReason, SemanticDiagnosticReport, StructuredImportPathKind,
@@ -789,51 +793,6 @@ fn push_named_children_except<'tree>(
         |child| excluded.is_none_or(|excluded| !same_node(child, excluded)),
         ScanFrame::Node,
     );
-}
-
-fn is_declaration_identifier(node: Node<'_>) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    match parent.kind() {
-        "function_definition" | "class_definition" => parent
-            .child_by_field_name("name")
-            .is_some_and(|name| same_node(name, node)),
-        "parameters" | "lambda_parameters" | "list_splat_pattern" | "dictionary_splat_pattern" => {
-            true
-        }
-        "default_parameter" | "typed_parameter" | "typed_default_parameter" => parent
-            .child_by_field_name("name")
-            .is_some_and(|name| contains_node(name, node)),
-        "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => parent
-            .child_by_field_name("left")
-            .is_some_and(|left| contains_node(left, node)),
-        "named_expression" => parent
-            .child_by_field_name("name")
-            .is_some_and(|name| contains_node(name, node)),
-        _ => false,
-    }
-}
-
-fn is_import_identifier(node: Node<'_>) -> bool {
-    let mut current = node;
-    while let Some(parent) = current.parent() {
-        if matches!(parent.kind(), "import_statement" | "import_from_statement") {
-            return true;
-        }
-        current = parent;
-    }
-    false
-}
-
-fn is_attribute_identifier(node: Node<'_>) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    parent.kind() == "attribute"
-        && parent
-            .child_by_field_name("attribute")
-            .is_some_and(|attribute| same_node(attribute, node))
 }
 
 fn is_pattern_identifier(node: Node<'_>) -> bool {

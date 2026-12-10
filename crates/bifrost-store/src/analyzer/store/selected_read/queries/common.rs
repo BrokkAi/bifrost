@@ -13,6 +13,7 @@ use std::sync::Arc;
 // shared decoder checks the schema's manifest count vector and flag.
 pub(crate) const STORAGE_MOUNT_BY_PATH_SQL: &str = "SELECT *,EXISTS(SELECT 1 FROM main.resolution_closure_members member WHERE member.blob_id=temp.selected_resolution_mounts.blob_id) FROM temp.selected_resolution_mounts WHERE storage_language=?1 AND persisted_relative_path=?2";
 pub(crate) const MOUNT_BY_ORDINAL_SQL: &str = "SELECT *,EXISTS(SELECT 1 FROM main.resolution_closure_members member WHERE member.blob_id=temp.selected_resolution_mounts.blob_id) FROM temp.selected_resolution_mounts WHERE mount_ordinal=?1";
+pub(crate) const MOUNT_CONTENT_BY_ORDINAL_SQL: &str = "SELECT m.blob_id,m.semantic_language,m.persisted_relative_path,m.blob_oid,b.parse_variant FROM temp.selected_resolution_mounts m JOIN main.blobs b ON b.id=m.blob_id WHERE m.mount_ordinal=?1";
 pub(crate) const MOUNT_ENUMERATION_SQL: &str = "SELECT *,EXISTS(SELECT 1 FROM main.resolution_closure_members member WHERE member.blob_id=temp.selected_resolution_mounts.blob_id) FROM temp.selected_resolution_mounts WHERE storage_language=?1 ORDER BY mount_ordinal";
 
 #[derive(Clone)]
@@ -122,6 +123,14 @@ selected_queries! {
             None=>NonEmpty::one(SelectedDependency::Path {language:params.language,rel_path:params.path.clone(),selected:None}),
         },
         selection_stable: true
+    }
+    selection MountContentByOrdinal {
+        params:u32, answer:MountContent,
+        sql:MOUNT_CONTENT_BY_ORDINAL_SQL,
+        read:|statement:&mut rusqlite::Statement<'_>,ordinal:&u32| Ok(statement.query_row([ordinal],decode_mount)?),
+        bytes:|mount:&MountContent|std::mem::size_of::<MountContent>()+mount.path.len(),
+        params_bytes:|_:&u32|std::mem::size_of::<u32>(),
+        contract:|_:&u32,mount:&MountContent| NonEmpty::one(dependency(mount))
     }
     content BlobOid {
         params:RecordedContent, answer:String,

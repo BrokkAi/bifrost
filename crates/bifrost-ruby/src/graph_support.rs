@@ -1,7 +1,7 @@
 //! The analyzer-resident products Ruby's language logic resolves through.
 //!
-//! `RubyAnalyzer` owns three moka caches, nine `Arc<OnceLock<..>>` cells and one
-//! `PoolSafeMemo`; every one of them stays in `brokk-bifrost-analysis` because
+//! `RubyAnalyzer` owns memoized query state, which stays in
+//! `brokk-bifrost-analysis` because
 //! `IAnalyzer::update`/`update_all` rebuild the analyzer wholesale through
 //! `Self::from_inner`. What crosses the crate line is the *decision* that fills
 //! each cell -- the builders in [`crate::imports`], [`crate::mixins`] and
@@ -27,10 +27,9 @@ use brokk_bifrost_core::hash::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub trait RubySource: CodeUnitIndex + TypeHierarchyProvider + ImportAnalysisProvider {
+    fn retention_budget(&self) -> &brokk_bifrost_core::retention_budget::RetentionBudget;
     /// Probe one structurally selected load candidate, including absent paths.
-    fn required_file_exists(&self, file: &ProjectFile) -> bool {
-        file.exists()
-    }
+    fn required_file_exists(&self, file: &ProjectFile) -> bool;
 
     /// Whether a load target that exists lies outside the indexed workspace,
     /// reporting it as unavailable structure when it does.
@@ -51,9 +50,14 @@ pub trait RubySource: CodeUnitIndex + TypeHierarchyProvider + ImportAnalysisProv
 
     /// Workspace-wide `autoload :Const, "path"` edges, keyed by the `$`-joined
     /// constant name. Built by [`crate::imports::build_autoload_constant_files`].
+    #[allow(clippy::type_complexity)]
     fn autoload_constant_files(
         &self,
-    ) -> Option<std::sync::Arc<HashMap<String, HashSet<ProjectFile>>>>;
+    ) -> Option<
+        std::sync::Arc<
+            brokk_bifrost_core::retention_budget::Accounted<HashMap<String, HashSet<ProjectFile>>>,
+        >,
+    >;
 
     /// Complete canonical load syntax; None means unavailable and must not be
     /// cached as an empty set or reconstructed from source bytes.
@@ -66,26 +70,47 @@ pub trait RubySource: CodeUnitIndex + TypeHierarchyProvider + ImportAnalysisProv
     /// [`crate::imports::detect_zeitwerk_autoload_conventions`].
     fn has_zeitwerk_autoload_conventions(&self) -> bool;
 
-    fn zeitwerk_autoload_files(&self) -> std::sync::Arc<HashSet<ProjectFile>>;
+    fn zeitwerk_autoload_files(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<ProjectFile>>>;
 
-    fn zeitwerk_consumer_files(&self) -> std::sync::Arc<HashSet<ProjectFile>>;
+    fn zeitwerk_consumer_files(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<ProjectFile>>>;
 
-    fn zeitwerk_autoload_code_units(&self) -> std::sync::Arc<HashSet<CodeUnit>>;
+    fn zeitwerk_autoload_code_units(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>;
 
     /// `required_files` inverted over the whole workspace, memoized through the
-    /// analyzer's `PoolSafeMemo`.
-    fn reverse_import_index(&self) -> Arc<HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>>;
+    /// analyzer's budgeted memo.
+    fn reverse_import_index(
+        &self,
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>,
+        >,
+    >;
 
     /// The resolved `include`/`prepend`/`extend` graph. Built by
     /// [`crate::mixins::ruby_collect_mixin_relations`].
-    fn mixin_relations(&self) -> std::sync::Arc<Vec<TypeRelation>>;
+    fn mixin_relations(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<TypeRelation>>>;
 
     /// Built by [`build_ruby_semantic_facts`].
-    fn semantic_facts(&self) -> std::sync::Arc<RubySemanticFacts>;
+    fn semantic_facts(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<RubySemanticFacts>>;
 
-    /// Class/module declarations indexed by trailing identifier. Built by
-    /// [`crate::hierarchy::build_ruby_types_by_identifier`].
-    fn types_by_identifier(&self) -> std::sync::Arc<HashMap<String, Vec<CodeUnit>>>;
+    /// Class, module and constant declarations indexed by trailing
+    /// identifier. Built by
+    /// [`crate::hierarchy::build_ruby_constants_by_identifier`].
+    fn constants_by_identifier(
+        &self,
+    ) -> std::sync::Arc<
+        brokk_bifrost_core::retention_budget::Accounted<HashMap<String, Vec<CodeUnit>>>,
+    >;
 
     /// The persisted per-method dispatch mode, defaulting to `Instance`.
     fn method_dispatch_mode(&self, unit: &CodeUnit) -> RubyMethodDispatchMode;

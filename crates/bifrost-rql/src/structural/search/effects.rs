@@ -78,7 +78,8 @@ use crate::analyzer::usages::effects::{
     ProcedureEffectReport, call_effect_report, modeled_call_targets_for_shapes,
     modeled_procedure_key_for_unit, native_call_targets_for_shapes, summarize_procedure_effects,
 };
-use brokk_bifrost_flow::value_flow::{DurableCallSiteKey, DurableProcedureKey};
+use brokk_bifrost_analysis::analyzer::semantic::DurableProcedureKey;
+use brokk_bifrost_flow_api::value_flow::model::DurableCallSiteKey;
 
 use crate::structural::NormalizedKind;
 use crate::structural::flow_state::{FlowStateIncompleteReason, GuardDominanceAnswer};
@@ -204,9 +205,10 @@ pub(super) struct NilnessOperationValue {
     pub(super) operation_point_id: String,
     pub(super) subject_value_id: u64,
     pub(super) use_kind: ResultContractUseKind,
-    pub(super) fact: brokk_bifrost_flow::scalar_state::ScalarFact,
+    pub(super) fact: brokk_bifrost_flow_api::scalar_state::ScalarFact,
     pub(super) origin: &'static str,
     pub(super) proof: &'static str,
+    pub(super) certainty: &'static str,
     pub(super) coverage: EffectCoverage,
     pub(super) reason: Option<&'static str>,
 }
@@ -248,6 +250,8 @@ pub(super) struct AssignmentRelationValue {
     pub(super) file: ProjectFile,
     pub(super) range: Range,
     pub(super) ast_id: Option<String>,
+    pub(super) name: Option<String>,
+    pub(super) name_reason: Option<results::BindingNameUnknownReason>,
     pub(super) id: String,
     pub(super) procedure_id: String,
     pub(super) assignment_point_id: Option<String>,
@@ -261,8 +265,8 @@ pub(super) struct AssignmentRelationValue {
     pub(super) reason: Option<&'static str>,
     pub(super) reason_codes: Vec<String>,
     pub(super) open_reasons: Vec<CodeQueryWriteLivenessOpenReason>,
-    pub(super) replacement_events: Vec<brokk_bifrost_flow::flow_state::StateEventRow>,
-    pub(super) read_event: Option<brokk_bifrost_flow::flow_state::StateEventRow>,
+    pub(super) replacement_events: Vec<brokk_bifrost_flow_api::flow_state::StateEventRow>,
+    pub(super) read_event: Option<brokk_bifrost_flow_api::flow_state::StateEventRow>,
     pub(super) related: Vec<CodeQueryRelatedSource>,
 }
 
@@ -678,6 +682,14 @@ struct RustInitializerCalls {
     cause: Incompleteness,
 }
 
+type JsTsObligationTargetSet = HashSet<String>;
+
+fn js_ts_accepts_member(targets: &JsTsObligationTargetSet, member: &str) -> bool {
+    targets.contains(member)
+}
+type JsTsObligationTargets =
+    Result<Option<Arc<JsTsObligationTargetSet>>, crate::analyzer::semantic_model::FamilyOpen>;
+
 #[derive(Default)]
 pub(super) struct EffectTraversalCache {
     pub(super) reporting: EffectReportingState,
@@ -702,6 +714,8 @@ pub(super) struct EffectTraversalCache {
     conditional_dispatch_answers:
         CaptureScopedMemo<HashMap<(DurableCallSiteKey, Box<str>), DispatchAnswerWithCause>>,
     result_contract_names: CaptureScopedMemo<Option<Arc<ResultContractNameInventory>>>,
+    js_ts_obligation_targets:
+        CaptureScopedMemo<HashMap<crate::analyzer::Language, JsTsObligationTargets>>,
     reports: CaptureScopedMemo<HashMap<String, Arc<ProcedureEffectReport>>>,
     facts: CaptureScopedMemo<HashMap<ProjectFile, Option<Arc<FileFacts>>>>,
     rust_static_const_initializer_calls: HashMap<ProjectFile, RustInitializerCalls>,
@@ -2403,6 +2417,9 @@ impl ResultContractArities {
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static EFFECT_DISPATCH_PROVIDER_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EFFECT_DISPATCH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EFFECT_MODEL_CENSUS_OPEN: std::cell::Cell<Option<crate::analyzer::semantic_model::FamilyOpen>> = const { std::cell::Cell::new(None) };
+    static EFFECT_MODEL_CENSUS_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Exercise propagation of a provider failure through effect projections.
@@ -2418,6 +2435,39 @@ pub fn with_effect_dispatch_provider_failure_for_test<T>(run: impl FnOnce() -> T
         !EFFECT_DISPATCH_PROVIDER_FAILURE.replace(true),
         "nested provider failure injection"
     );
+    let _reset = Reset;
+    run()
+}
+
+/// Count effect adapter dispatch attempts on the calling thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_effect_dispatch_count_for_test<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    EFFECT_DISPATCH_COUNT.set(0);
+    let result = run();
+    (result, EFFECT_DISPATCH_COUNT.get())
+}
+
+/// Count actual census fills on the calling thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_effect_model_census_count_for_test<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    EFFECT_MODEL_CENSUS_FILLS.set(0);
+    let result = run();
+    (result, EFFECT_MODEL_CENSUS_FILLS.get())
+}
+
+/// Inject an open model census for testing its propagation.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_effect_model_census_open_for_test<T>(
+    open: crate::analyzer::semantic_model::FamilyOpen,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EFFECT_MODEL_CENSUS_OPEN.set(None);
+        }
+    }
+    assert!(EFFECT_MODEL_CENSUS_OPEN.replace(Some(open)).is_none());
     let _reset = Reset;
     run()
 }
@@ -2484,7 +2534,7 @@ impl EffectTraversalCache {
             diagnostics,
             cache_profile,
         ) {
-            PipelineReceiverFacts::Available(facts) => {
+            PipelineReceiverFacts::Available(facts, _) => {
                 semantic.effect_work.source_bytes = semantic
                     .effect_work
                     .source_bytes
@@ -2509,6 +2559,88 @@ impl EffectTraversalCache {
         })
     }
 
+    /// Memoize complete, partial and open census answers in the query capture.
+    fn js_ts_obligation_targets(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        language: crate::analyzer::Language,
+    ) -> JsTsObligationTargets {
+        let models = self.models(analyzer);
+        let attribution = memo_attribution(analyzer);
+        self.js_ts_obligation_targets
+            .read_mut(&attribution, |memo| {
+                if let Some(answer) = memo.get(&language) {
+                    return answer.clone();
+                }
+                let answer = Self::build_js_ts_obligation_targets(analyzer, language, models);
+                memo.insert(language, answer.clone());
+                answer
+            })
+    }
+
+    /// A conservative census of targets the JS/TS reviewed binding may accept.
+    /// Retain every receiver summary with selected evidence; binding, uniqueness,
+    /// arity and obligation checks are deliberately left to the final filter.
+    fn build_js_ts_obligation_targets(
+        analyzer: &dyn IAnalyzer,
+        language: crate::analyzer::Language,
+        models: Option<Arc<ResolvedActiveSemanticModels>>,
+    ) -> JsTsObligationTargets {
+        #[cfg(any(test, feature = "test-support"))]
+        EFFECT_MODEL_CENSUS_FILLS.set(EFFECT_MODEL_CENSUS_FILLS.get() + 1);
+        let language_name = match language {
+            crate::analyzer::Language::JavaScript => "javascript",
+            crate::analyzer::Language::TypeScript => "typescript",
+            _ => unreachable!("JS/TS adapter language"),
+        };
+        // Test-injected opens obey the same realm scoping as production catalog
+        // reads: an unrelated language's content gap cannot open the JS/TS
+        // census. Terminal causes (read failure, cancellation, stale
+        // membership) still cover every language.
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(open) = EFFECT_MODEL_CENSUS_OPEN.get()
+            && open.covers(language_name)
+        {
+            return Err(open);
+        }
+        let input = crate::analyzer::semantic_model::SemanticModelInput::capture(analyzer);
+        let complete = input
+            .activation_read()
+            .is_some_and(|read| read.is_model_complete());
+        if !complete {
+            return Ok(None);
+        }
+        let mut targets = HashSet::default();
+        if let Some(models) = models {
+            let shards = models.shards();
+            let owners = models.procedure_summary_owner_spellings(language_name, "String")?;
+            models.visit_procedure_summary_targets_for_language(
+                language_name,
+                |digest, _shard_language, summaries| {
+                    for (_, target) in summaries {
+                        if !target.has_receiver {
+                            continue;
+                        }
+                        let Some((owner, member)) = crate::analyzer::semantic::oracle::dispatch::authored_procedure_target_identity(&target.path, &target.symbol) else {
+                            continue;
+                        };
+                        if !owners.iter().any(|name| name == owner.as_ref()) {
+                            continue;
+                        }
+                        if shards.iter().any(|shard| {
+                            shard.manifest.content_sha256 == digest
+                                && shard.manifest.language == language_name
+                                && reviewed_js_ts_evidence_selected(language, &target.path, &shard.matched_evidence)
+                        }) {
+                            targets.insert(member.to_owned());
+                        }
+                    }
+                },
+            )?;
+        }
+        Ok(Some(Arc::new(targets)))
+    }
+
     fn reviewed_cpp_libc_model_active(&mut self, analyzer: &dyn IAnalyzer) -> bool {
         self.models(analyzer).is_some_and(|models| {
             models
@@ -2528,6 +2660,8 @@ impl EffectTraversalCache {
         file: &ProjectFile,
         range: Range,
     ) -> DispatchAnswerWithCause {
+        #[cfg(any(test, feature = "test-support"))]
+        EFFECT_DISPATCH_COUNT.set(EFFECT_DISPATCH_COUNT.get() + 1);
         #[cfg(any(test, feature = "test-support"))]
         if EFFECT_DISPATCH_PROVIDER_FAILURE.get() {
             return (
@@ -2889,7 +3023,7 @@ impl EffectTraversalCache {
         }) {
             return answer;
         }
-        let answer = lookup_declared_effects(self.models(analyzer).as_deref(), key);
+        let answer = lookup_declared_effects(analyzer, self.models(analyzer).as_deref(), key);
         self.answers
             .read_mut(&memo_attribution(analyzer), |answers| {
                 answers.insert(key.clone(), answer.clone())
@@ -3263,27 +3397,36 @@ fn application_accepts_result_contract(
     }
 }
 
-/// Select the activated summary for one canonical identity and project its
-/// declarations.
-///
-/// The disposition is the runtime's own: `Conflict` means several activated
-/// packs disagree, which fails closed rather than picking one.
 fn lookup_declared_effects(
+    analyzer: &dyn IAnalyzer,
     models: Option<&ResolvedActiveSemanticModels>,
     key: &ModeledProcedureKey,
 ) -> ModelAnswer {
     let Some(models) = models else {
         return ModelAnswer::Empty;
     };
-    let matched = models.procedure_summaries_for_member(
+    let matched = crate::analyzer::semantic_model::procedure_summaries_with_workspace_domain(
+        analyzer,
+        models,
+        crate::analyzer::i_analyzer::current_query_cancellation().as_ref(),
         crate::analyzer::semantic_model::ProcedureSummaryMemberKey::new(
             &key.language,
             &key.owner,
             &key.member,
             key.has_receiver,
             key.parameter_count,
-        ),
+        )
+        .with_ruby_member_domain(key.ruby_is_static)
+        .with_ruby_workspace_source_path(key.ruby_workspace_source_path.as_deref()),
     );
+    if matched.disposition == SemanticModelMatchDisposition::Conflict {
+        return ModelAnswer::Conflict;
+    }
+    if matched.applicability
+        == crate::analyzer::semantic_model::ProcedureSummaryApplicability::Incomplete
+    {
+        return ModelAnswer::InputUnavailable;
+    }
     match matched.disposition {
         SemanticModelMatchDisposition::Empty => ModelAnswer::Empty,
         SemanticModelMatchDisposition::Conflict => ModelAnswer::Conflict,
@@ -3350,14 +3493,21 @@ fn lookup_declared_effects(
 /// The language label is the semantic-pack spelling the taint side already
 /// binds authored summaries with, so TSX and TypeScript select the same pack
 /// while an effect declaration and a data-flow summary use the same rule.
-fn external_modeled_key(target: &UnmaterializedExternalTarget) -> ModeledProcedureKey {
-    ModeledProcedureKey {
-        language: target.language().semantic_pack_label().to_owned(),
-        owner: target.owner_fqn().to_owned(),
-        member: target.member().to_owned(),
-        has_receiver: target.has_receiver(),
-        parameter_count: target.arity(),
-    }
+fn external_modeled_key(target: &UnmaterializedExternalTarget) -> Option<ModeledProcedureKey> {
+    // Identity alone is useful for navigation but cannot bind an authored
+    // claim to the body that runs. All effect and refinement readers share
+    // this admission point rather than reconstructing that claim from a name.
+    target
+        .admits_authored_summary()
+        .then(|| ModeledProcedureKey {
+            ruby_is_static: target.ruby_is_static,
+            ruby_workspace_source_path: None,
+            language: target.language().semantic_pack_label().to_owned(),
+            owner: target.owner_fqn().to_owned(),
+            member: target.member().to_owned(),
+            has_receiver: target.has_receiver(),
+            parameter_count: target.arity(),
+        })
 }
 
 /// The graph identity of an external member, minted from its canonical key so
@@ -3369,6 +3519,11 @@ fn external_procedure_identity(key: &ModeledProcedureKey) -> String {
     digest.push(key.member.as_bytes());
     digest.push(&[u8::from(key.has_receiver)]);
     digest.push(&key.parameter_count.to_le_bytes());
+    if key.language == "ruby"
+        && let Some(domain) = key.ruby_is_static
+    {
+        digest.push(&[u8::from(domain)]);
+    }
     digest.finish().to_string()
 }
 
@@ -3390,6 +3545,7 @@ pub(super) fn call_effect_expansions(
         status,
         arms,
         call_contexts: _,
+        gap_evidence,
     } = dispatch_arms(
         analyzer,
         semantic,
@@ -3398,6 +3554,7 @@ pub(super) fn call_effect_expansions(
         &outcome.file,
         outcome.range,
     );
+    GapCapture::absorb_current(gap_evidence);
     let report_arms = arms
         .iter()
         .map(|arm| arm.effect.clone())
@@ -3575,6 +3732,7 @@ fn modeled_call_target_coverage(
                 )
             });
             analyzer.mark_execution_dependent();
+            analyzer.join_reuse_verdict(EXECUTION_DEPENDENT);
             reuse.join_in(EXECUTION_DEPENDENT);
             EffectCoverage::Open
         }
@@ -3587,6 +3745,7 @@ fn modeled_call_target_coverage(
                 )
             });
             analyzer.mark_execution_dependent();
+            analyzer.join_reuse_verdict(EXECUTION_DEPENDENT);
             reuse.join_in(EXECUTION_DEPENDENT);
             EffectCoverage::Truncated
         }
@@ -3680,6 +3839,7 @@ pub(super) fn prepare_native_cpp_dispatches(
         &reports,
         exact_source,
         CallRelationLimits {
+            receiver_budget: Default::default(),
             max_files: 1,
             max_source_bytes: limits.semantic.max_source_bytes,
             max_candidates: limits.max_fact_nodes,
@@ -3735,6 +3895,7 @@ fn prepare_modeled_call_target_lookups(
         shapes,
         exact_source,
         CallRelationLimits {
+            receiver_budget: Default::default(),
             max_files: 1,
             max_source_bytes: limits.semantic.max_source_bytes,
             // Each input shape came from the structural-fact pipeline bounded
@@ -3822,7 +3983,10 @@ pub(super) fn call_result_contract_expansions<'a>(
         every_arm_proven &= arm.proof == DispatchProof::Proven;
         let key = match &arm.target_unit {
             Some(unit) => cache.key_for(analyzer, unit),
-            None => arm.unmaterialized_target.as_ref().map(external_modeled_key),
+            None => arm
+                .unmaterialized_target
+                .as_ref()
+                .and_then(external_modeled_key),
         };
         let model = key
             .as_ref()
@@ -3869,15 +4033,9 @@ pub(super) fn call_result_contract_expansions<'a>(
     let mut coverage = coverage_for(answer.coverage);
     if answer.coverage == crate::analyzer::semantic::CandidateCoverage::Open
         && !answer.arms.is_empty()
+        && residual_discharged(&answer, &answer.unnamed_boundaries, every_arm_closed)
     {
-        let residual_discharged = match answer.unnamed_boundaries.as_slice() {
-            [] => true,
-            [DispatchBoundaryClass::Unresolved] => every_arm_closed,
-            _ => false,
-        };
-        if residual_discharged {
-            coverage = EffectCoverage::Exhaustive;
-        }
+        coverage = EffectCoverage::Exhaustive;
     }
     let mut reason = match answer.outcome {
         "unsupported" => {
@@ -4153,12 +4311,9 @@ fn native_rust_call_result_obligation_expansions(
     let (standard_drop_wrapper, drop_cause) = shape
         .source()
         .map(|source| {
-            brokk_bifrost_rust_analysis::rust_call_is_standard_drop(
-                analyzer,
-                &outcome.file,
-                source,
-                outcome.range,
-            )
+            analyzer
+                .rust_drop_proof(analyzer, &outcome.file, source, outcome.range)
+                .unwrap_or((false, Some(DerivationExecutionCause::Provider)))
         })
         .unwrap_or((false, None));
     if let Some(cause) = drop_cause {
@@ -4211,8 +4366,12 @@ fn native_rust_call_result_obligation_expansions(
                 reason = Some("native_target_unknown");
                 continue;
             };
-            let (proof, cause) =
-                brokk_bifrost_rust_analysis::rust_native_result_obligation(analyzer, target, 0);
+            let (proof, cause) = analyzer
+                .rust_obligation_proof(analyzer, target, 0)
+                .unwrap_or((
+                    RustNativeObligationProof::Open("native_rust_analyzer"),
+                    Some(DerivationExecutionCause::Provider),
+                ));
             if let Some(cause) = cause {
                 dispatch_incompleteness =
                     dispatch_incompleteness.combine(Incompleteness::Operational(cause));
@@ -4451,7 +4610,7 @@ fn reviewed_cpp_libc_call_result_obligation_expansions(
                     SemanticModelMatchDisposition::Open(open) => {
                         if let Some(cause) = SemanticModelOverlay::record_open_proof(
                             open,
-                            "cpp_libc_result_obligations",
+                            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::CppLibcResultObligations,
                         ) {
                             dispatch_incompleteness =
                                 dispatch_incompleteness.combine(Incompleteness::Operational(cause));
@@ -4524,7 +4683,7 @@ fn reviewed_cpp_libc_call_result_obligation_expansions(
                     SemanticModelMatchDisposition::Open(open) => {
                         if let Some(cause) = SemanticModelOverlay::record_open_proof(
                             open,
-                            "cpp_libc_result_obligations",
+                            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::CppLibcResultObligations,
                         ) {
                             dispatch_incompleteness =
                                 dispatch_incompleteness.combine(Incompleteness::Operational(cause));
@@ -4605,10 +4764,7 @@ fn reviewed_cpp_libc_call_result_obligation_expansions(
             .enumerate()
             .all(|(index, context)| {
                 contexts_with_arms.contains(&index)
-                    && matches!(
-                        context.unnamed_boundaries.as_slice(),
-                        [] | [DispatchBoundaryClass::Unresolved]
-                    )
+                    && residual_discharged(answer, &context.unnamed_boundaries, true)
             });
     if row.reason.is_none()
         && row.coverage == EffectCoverage::Open
@@ -5775,10 +5931,7 @@ fn python_call_result_obligation_expansions(
                 .enumerate()
                 .all(|(index, context)| {
                     contexts_with_arms.contains(&index)
-                        && matches!(
-                            context.unnamed_boundaries.as_slice(),
-                            [] | [DispatchBoundaryClass::Unresolved]
-                        )
+                        && residual_discharged(&answer, &context.unnamed_boundaries, true)
                 })
     };
     if row.reason.is_none()
@@ -6095,10 +6248,7 @@ fn csharp_call_result_obligation_expansions(
             .enumerate()
             .all(|(index, context)| {
                 contexts_with_arms.contains(&index)
-                    && matches!(
-                        context.unnamed_boundaries.as_slice(),
-                        [] | [DispatchBoundaryClass::Unresolved]
-                    )
+                    && residual_discharged(&answer, &context.unnamed_boundaries, true)
             });
     if row.reason.is_none()
         && row.coverage == EffectCoverage::Open
@@ -6259,8 +6409,8 @@ fn javascript_typescript_call_result_obligation_expansions(
         modeled_arm_count: 0,
         terminal: true,
     };
-    let result_use = match cache.native_result_use_for_shape(analyzer, shape) {
-        Ok(site) => site.for_port(0),
+    let site = match cache.native_result_use_for_shape(analyzer, shape) {
+        Ok(site) => site,
         Err(reason) => {
             row.result_use = "open";
             row.result_use_detail = Some(reason.label());
@@ -6282,7 +6432,7 @@ fn javascript_typescript_call_result_obligation_expansions(
             ))];
         }
     };
-    match result_use {
+    match site.for_port(0) {
         CallResultUse::Consumed => {
             row.result_use = "other_context";
             row.coverage = EffectCoverage::Exhaustive;
@@ -6336,31 +6486,96 @@ fn javascript_typescript_call_result_obligation_expansions(
     }
 
     row.result_use = "discarded";
-    let (exact_receiver, receiver_owner, basis) = match language {
+    let (accepted_targets, catalog_incompleteness) =
+        match cache.js_ts_obligation_targets(analyzer, language) {
+            Ok(Some(targets)) if targets.is_empty() => {
+                row.reason = Some("model_unavailable");
+                record_result_obligation_coverage(
+                    analyzer,
+                    cache,
+                    diagnostics,
+                    &outcome.file,
+                    EffectDerivationCoverage::new(EffectCoverage::Open, Incompleteness::Content),
+                );
+                return vec![pipeline_expansion(PipelineValue::CallResultObligation(
+                    Box::new(row),
+                ))];
+            }
+            Ok(targets) => (targets, Incompleteness::Content),
+            Err(open) if open.is_execution_dependent() => {
+                // dual-write: Incompleteness::Operational
+                semantic.mark_execution_dependent();
+                let cause = if open.is_cancellation() {
+                    DerivationExecutionCause::Cancelled
+                } else {
+                    DerivationExecutionCause::Provider
+                };
+                (None, Incompleteness::Operational(cause))
+            }
+            // An unrelated content gap cannot change this adapter's answer.
+            Err(_) => (None, Incompleteness::Content),
+        };
+    let certified_member = site
+        .static_member_callee
+        .as_ref()
+        .and_then(|(start, end, name)| {
+            (outcome.call_kind == CallKind::Method
+                && outcome.receiver_range.is_some()
+                && outcome
+                    .callee_range
+                    .as_ref()
+                    .is_some_and(|range| range.start_byte == *start && range.end_byte == *end)
+                && outcome.callee_name.as_deref() == Some(name.as_str()))
+            .then_some(name.as_str())
+        });
+    if let (Some(targets), Some(member)) = (&accepted_targets, certified_member)
+        && !matches!(member, "call" | "apply" | "bind")
+        && !js_ts_accepts_member(targets, member)
+    {
+        row.reason = Some("model_unavailable");
+        record_result_obligation_coverage(
+            analyzer,
+            cache,
+            diagnostics,
+            &outcome.file,
+            EffectDerivationCoverage::new(EffectCoverage::Open, Incompleteness::Content),
+        );
+        return vec![pipeline_expansion(PipelineValue::CallResultObligation(
+            Box::new(row),
+        ))];
+    }
+    let (receiver_owner, basis) = match language {
         crate::analyzer::Language::TypeScript => (
-            semantic.typescript_exact_builtin_string_receiver(shape),
             "String",
             ReviewedObligationBasis::BuiltinReceiverAssumption(
                 ReviewedBuiltinReceiverAssumption::TypeScriptString,
             ),
         ),
-        crate::analyzer::Language::JavaScript => (
-            semantic.javascript_exact_string_receiver(shape),
-            "String",
-            ReviewedObligationBasis::ExactLiteralReceiver,
-        ),
+        crate::analyzer::Language::JavaScript => {
+            ("String", ReviewedObligationBasis::ExactLiteralReceiver)
+        }
         _ => unreachable!("the JS/TS result-use adapter receives only JS or TS"),
     };
     let (answer, dispatch_incompleteness) =
         cache.dispatch_at_source_with_cause(semantic, &outcome.file, outcome.range);
+    let dispatch_incompleteness = dispatch_incompleteness.combine(catalog_incompleteness);
     let synthetic_target = if answer.arms.is_empty()
-        && exact_receiver
+        && dispatch_incompleteness.execution_cause().is_none()
         && answer.semantic_unsupported.is_none()
         && answer.exceeded_limit.is_none()
         && !matches!(
             answer.outcome,
             "cancelled" | "exceeded_budget" | "unsupported" | "ambiguous" | "unproven"
-        ) {
+        )
+        && match language {
+            crate::analyzer::Language::TypeScript => {
+                semantic.typescript_exact_builtin_string_receiver(shape)
+            }
+            crate::analyzer::Language::JavaScript => {
+                semantic.javascript_exact_string_receiver(shape)
+            }
+            _ => unreachable!("the JS/TS result-use adapter receives only JS or TS"),
+        } {
         outcome.callee_name.as_deref().and_then(|member| {
             u32::try_from(shape.report.arguments.len())
                 .ok()
@@ -6413,6 +6628,15 @@ fn javascript_typescript_call_result_obligation_expansions(
                 row.reason = Some("obligation_unavailable");
                 break;
             }
+            // The reviewed basis describes the receiver, not an aliased function value.
+            if site
+                .static_member_callee
+                .as_ref()
+                .is_some_and(|(_, _, member)| target.member() != member)
+            {
+                row.reason = Some("obligation_unavailable");
+                break;
+            }
             let matched = models.procedure_summaries_for_external_target(target);
             let summary = match (matched.disposition, matched.records.as_slice()) {
                 (SemanticModelMatchDisposition::Unique, [summary]) => summary,
@@ -6432,6 +6656,12 @@ fn javascript_typescript_call_result_obligation_expansions(
             ) {
                 row.reason = Some("artifact_unselected");
                 break;
+            }
+            if let Some(targets) = &accepted_targets {
+                assert!(
+                    js_ts_accepts_member(targets, target.member()),
+                    "accepted reviewed target missing from census"
+                );
             }
             let binding = match summary.bind_reviewed_result_use_obligations(
                 ReviewedObligationTarget::new(target, &summary.shard.matched_evidence, basis),
@@ -6497,10 +6727,7 @@ fn javascript_typescript_call_result_obligation_expansions(
                 .enumerate()
                 .all(|(index, context)| {
                     contexts_with_arms.contains(&index)
-                        && matches!(
-                            context.unnamed_boundaries.as_slice(),
-                            [] | [DispatchBoundaryClass::Unresolved]
-                        )
+                        && residual_discharged(&answer, &context.unnamed_boundaries, true)
                 })
     };
     if row.reason.is_none()
@@ -6924,10 +7151,7 @@ fn ruby_call_result_obligation_expansions(
             .enumerate()
             .all(|(index, context)| {
                 contexts_with_arms.contains(&index)
-                    && matches!(
-                        context.unnamed_boundaries.as_slice(),
-                        [] | [DispatchBoundaryClass::Unresolved]
-                    )
+                    && residual_discharged(&answer, &context.unnamed_boundaries, true)
             });
     if row.reason.is_none()
         && row.coverage == EffectCoverage::Open
@@ -7261,10 +7485,7 @@ fn php_call_result_obligation_expansions(
                 .enumerate()
                 .all(|(index, context)| {
                     contexts_with_arms.contains(&index)
-                        && matches!(
-                            context.unnamed_boundaries.as_slice(),
-                            [] | [DispatchBoundaryClass::Unresolved]
-                        )
+                        && residual_discharged(&answer, &context.unnamed_boundaries, true)
                 })
     };
     if row.reason.is_none()
@@ -7591,10 +7812,7 @@ pub(super) fn call_result_obligation_expansions(
                         .enumerate()
                         .all(|(index, context)| {
                             contexts_with_arms.contains(&index)
-                                && matches!(
-                                    context.unnamed_boundaries.as_slice(),
-                                    [] | [DispatchBoundaryClass::Unresolved]
-                                )
+                                && residual_discharged(&answer, &context.unnamed_boundaries, true)
                         });
                 if row.reason.is_none()
                     && row.coverage == EffectCoverage::Open
@@ -7837,7 +8055,7 @@ struct NilnessOperationCandidate {
     subject: crate::analyzer::semantic::ValueId,
     use_kind: ResultContractUseKind,
     range: Range,
-    fact: Option<brokk_bifrost_flow::scalar_state::ScalarFact>,
+    fact: Option<brokk_bifrost_flow_api::scalar_state::ScalarFact>,
     origin: &'static str,
 }
 
@@ -7940,16 +8158,40 @@ fn modeled_call_proves_normal_continuation_absent(
         return false;
     };
     lookup.arms.iter().all(|arm| {
-        models.proves_normal_continuation_absent(
-            crate::analyzer::semantic_model::ProcedureSummaryMemberKey::new(
-                &arm.key.language,
-                &arm.key.owner,
-                &arm.key.member,
-                arm.key.has_receiver,
-                arm.key.parameter_count,
+        crate::analyzer::semantic_model::procedure_match_proves_normal_continuation_absent(
+            &crate::analyzer::semantic_model::procedure_summaries_with_workspace_domain(
+                analyzer,
+                &models,
+                crate::analyzer::i_analyzer::current_query_cancellation().as_ref(),
+                crate::analyzer::semantic_model::ProcedureSummaryMemberKey::new(
+                    &arm.key.language,
+                    &arm.key.owner,
+                    &arm.key.member,
+                    arm.key.has_receiver,
+                    arm.key.parameter_count,
+                )
+                .with_ruby_member_domain(arm.key.ruby_is_static)
+                .with_ruby_workspace_source_path(arm.key.ruby_workspace_source_path.as_deref()),
             ),
         )
     })
+}
+
+#[cfg(test)]
+pub(super) fn test_modeled_call_proves_normal_continuation_absent(
+    analyzer: &dyn IAnalyzer,
+    shape: &crate::analyzer::usages::call_shape::CallShapeReport,
+) -> bool {
+    let mut cache = EffectTraversalCache::default();
+    prepare_modeled_call_target_lookups(
+        analyzer,
+        &mut cache,
+        CodeQueryExecutionLimits::default(),
+        None,
+        &shape.outcome.file,
+        &[shape],
+    );
+    modeled_call_proves_normal_continuation_absent(analyzer, &mut cache, shape)
 }
 
 /// Whether a dialect has a nilness producer. Only Go does. The query preflight
@@ -7972,10 +8214,12 @@ pub(super) fn nilness_operation_expansions<'a>(
     procedure: &SemanticProcedureValue,
     facts: Option<&FileFacts>,
 ) -> Vec<PipelineExpansion> {
-    use brokk_bifrost_flow::scalar_state::{
-        ScalarCallEffects, ScalarEdgeWrite, ScalarFact, ScalarStateDerivation,
-        unique_binding_origin,
-    };
+    use brokk_bifrost_flow_api::scalar_state::ScalarFact;
+    use brokk_bifrost_flow_lib::scalar_state::ScalarCallEffects;
+    use brokk_bifrost_flow_lib::scalar_state::ScalarEdgeWrite;
+    use brokk_bifrost_flow_lib::scalar_state::ScalarStateDerivation;
+    use brokk_bifrost_flow_lib::scalar_state::unique_binding_origin;
+    use brokk_bifrost_flow_lib::scalar_state::{NIL_ORIGIN_WORK_LIMIT, ScalarTyping};
 
     let semantics = procedure.handle.semantics();
     if !nilness_supports_dialect(semantics.locator().language()) {
@@ -8073,17 +8317,62 @@ pub(super) fn nilness_operation_expansions<'a>(
     infeasible_edges.sort_unstable();
     infeasible_edges.dedup();
     let reference_receiver_calls = semantic.reference_receiver_calls(file, &procedure.handle);
-    let scalar = ScalarStateDerivation::derive_with_call_effects(
-        &procedure.handle,
-        ScalarCallEffects {
-            modeled_address_calls: &modeled_address_calls,
-            reference_receiver_calls: &reference_receiver_calls,
-            edge_writes: &edge_writes,
-            infeasible_edges: &infeasible_edges,
-        },
-    );
+    let call_effects = ScalarCallEffects {
+        modeled_address_calls: &modeled_address_calls,
+        reference_receiver_calls: &reference_receiver_calls,
+        edge_writes: &edge_writes,
+        infeasible_edges: &infeasible_edges,
+    };
+    let scalar = ScalarStateDerivation::derive_with_call_effects(&procedure.handle, call_effects);
     let procedure_id = procedure.wire_id();
     let receiver_preparations = semantics.implicit_receiver_preparation_memory_events();
+    // A compound read-modify-write (`*p += 1`, `s.f %= d`) loads through its
+    // location at the operation point and stores through the same location
+    // at a separate write point that only the load's normal continuation
+    // reaches. Both points map the same source node under their own
+    // mappings. The load is the source operation's access; the store cannot
+    // be the pointer's first use, so no producer (scalar or result contract)
+    // reports a second operation at the write point.
+    let source_span = |source| {
+        semantics.source_mapping(source).map(|mapping| {
+            let span = mapping.locator.anchor().span();
+            (span.start_byte(), span.end_byte())
+        })
+    };
+    let mut source_loads = HashMap::<_, Vec<_>>::default();
+    for point in semantics.points() {
+        for event in &point.events {
+            if let SemanticEffect::MemoryLoad { location, .. } = event.effect
+                && let Some(span) = source_span(event.source)
+            {
+                source_loads
+                    .entry((location, span))
+                    .or_default()
+                    .push(point.id);
+            }
+        }
+    }
+    let compound_store_accesses = semantics
+        .points()
+        .iter()
+        .flat_map(|point| point.events.iter().map(move |event| (point.id, event)))
+        .filter_map(|(point, event)| {
+            let SemanticEffect::MemoryStore { kind, location, .. } = event.effect else {
+                return None;
+            };
+            let use_kind = match kind {
+                MemoryAccessKind::Dereference => ResultContractUseKind::Dereference,
+                MemoryAccessKind::Field => ResultContractUseKind::Field,
+                _ => return None,
+            };
+            let span = source_span(event.source)?;
+            source_loads
+                .get(&(location, span))?
+                .iter()
+                .any(|&load_point| load_point != point)
+                .then_some((point, use_kind))
+        })
+        .collect::<HashSet<_>>();
     for point in semantics.points() {
         for (event_index, event) in point.events.iter().enumerate() {
             if receiver_preparations.contains(&(point.id, event_index)) {
@@ -8260,43 +8549,65 @@ pub(super) fn nilness_operation_expansions<'a>(
         }
     }
 
+    candidates.retain(|candidate| {
+        !compound_store_accesses.contains(&(candidate.point, candidate.use_kind))
+    });
+    // A joined MaybeNil from a procedure-local nil proof is definite only
+    // when some nil test reaches this operation on every path; a path that
+    // also depends on an undecided, possibly correlated, branch is possible.
+    // A reviewed result contract is itself the nil origin of an unguarded
+    // use, so it stays definite. Certainty is decided before duplicates of
+    // one operation collapse, so definite contract evidence survives a
+    // possible local fact for the same operation.
+    let typing = ScalarTyping::default();
+    let mut nil_origins = None;
+    let mut nil_origin_work = NIL_ORIGIN_WORK_LIMIT;
     let mut candidates = candidates
         .into_iter()
         .map(|candidate| {
             let fact = candidate
                 .fact
                 .unwrap_or_else(|| scalar.fact_at(candidate.point, candidate.subject));
-            let fact = if fact == ScalarFact::Unconstrained {
+            let fact = if matches!(
+                fact,
+                ScalarFact::Unconstrained | ScalarFact::Truthy | ScalarFact::Falsy
+            ) {
                 ScalarFact::Unknown
             } else {
                 fact
             };
-            (candidate, fact)
+            let path_undecided = fact == ScalarFact::MaybeNil
+                && candidate.origin == "scalar_refinement"
+                && (cancellation.is_some_and(CancellationToken::is_cancelled)
+                    || !nil_origins
+                        .get_or_insert_with(|| {
+                            scalar.nil_origins(&procedure.handle, call_effects, &typing)
+                        })
+                        .guarantees(candidate.subject, candidate.point, &mut nil_origin_work));
+            (candidate, fact, path_undecided)
         })
         .collect::<Vec<_>>();
-    candidates.sort_unstable_by_key(|(candidate, fact)| {
+    candidates.sort_unstable_by_key(|(candidate, fact, path_undecided)| {
         let exact = !matches!(fact, ScalarFact::Unknown | ScalarFact::Unreachable);
-        let priority = match (exact, candidate.origin) {
-            (true, "scalar_refinement") => 3,
-            (true, _) => 2,
-            (false, "scalar_refinement") => 1,
-            (false, _) => 0,
-        };
         (
             candidate.point,
             candidate.subject,
             candidate.use_kind.label(),
-            std::cmp::Reverse(priority),
+            std::cmp::Reverse((
+                exact,
+                !path_undecided,
+                candidate.origin == "scalar_refinement",
+            )),
         )
     });
-    candidates.dedup_by(|(left, _), (right, _)| {
+    candidates.dedup_by(|(left, _, _), (right, _, _)| {
         left.point == right.point
             && left.subject == right.subject
             && left.use_kind == right.use_kind
     });
 
     let mut rows = Vec::with_capacity(candidates.len());
-    for (candidate, fact) in candidates {
+    for (candidate, fact, path_undecided) in candidates {
         let point_handle = procedure
             .handle
             .point_handle(candidate.point)
@@ -8321,12 +8632,23 @@ pub(super) fn nilness_operation_expansions<'a>(
                 fact,
                 origin: candidate.origin,
                 proof: if exact { "exact" } else { "unknown" },
+                certainty: if path_undecided {
+                    "possible"
+                } else {
+                    "definite"
+                },
                 coverage: if exact {
                     EffectCoverage::Exhaustive
                 } else {
                     EffectCoverage::Open
                 },
-                reason: (!exact).then_some("scalar_fact_unknown"),
+                reason: if !exact {
+                    Some("scalar_fact_unknown")
+                } else if path_undecided {
+                    Some("nil_path_condition_undecided")
+                } else {
+                    None
+                },
             }),
         )));
     }
@@ -8434,7 +8756,7 @@ pub(super) fn detached_task_transfer_expansions(
 ) -> Vec<PipelineExpansion> {
     let semantics = procedure.handle.semantics();
     let procedure_id = procedure.wire_id();
-    let mut transfers = brokk_bifrost_flow::detached_task::detached_task_transfers(semantics);
+    let mut transfers = brokk_bifrost_flow_api::detached_task::detached_task_transfers(semantics);
     for spawn in semantic.modeled_task_spawns(procedure) {
         let call = semantics
             .call_site(spawn.call.id())
@@ -8446,12 +8768,12 @@ pub(super) fn detached_task_transfer_expansions(
             let CaptureSource::Value(value) = capture.captured else {
                 continue;
             };
-            let transfer = brokk_bifrost_flow::detached_task::DetachedTaskTransfer {
+            let transfer = brokk_bifrost_flow_api::detached_task::DetachedTaskTransfer {
                 call_site: call.id,
                 point: call.point,
                 observation_point: capture.point,
                 value,
-                role: brokk_bifrost_flow::detached_task::DetachedTransferRole::Capture,
+                role: brokk_bifrost_flow_api::detached_task::DetachedTransferRole::Capture,
                 ordinal: Some(capture.destination.get()),
             };
             if !transfers.contains(&transfer) {
@@ -10976,7 +11298,7 @@ fn modeled_pointer_result_field(
         && member.declaration.visibility == Visibility::Public
         && !member.declaration.is_static()
         && !member.declaration.has_receiver()
-        && !member.declaration.provenance.ambiguous
+        && !member.declaration.composed_identity().ambiguous
 }
 
 fn intrinsic_result_uses_for_reads(
@@ -11998,7 +12320,11 @@ fn conditional_summary_for_call(
                 )
             }
             None => {
-                let Some(key) = arm.unmaterialized_target.as_ref().map(external_modeled_key) else {
+                let Some(key) = arm
+                    .unmaterialized_target
+                    .as_ref()
+                    .and_then(external_modeled_key)
+                else {
                     return ConditionalProcedureSummaryAnswer::Open;
                 };
                 let answer = direct_conditional_summary(analyzer, cache, &key);
@@ -12019,11 +12345,11 @@ fn conditional_summary_for_call(
 
     let exhaustive = answer.coverage == crate::analyzer::semantic::CandidateCoverage::Exhaustive
         || (answer.coverage == crate::analyzer::semantic::CandidateCoverage::Open
-            && match answer.unnamed_boundaries.as_slice() {
-                [] => true,
-                [DispatchBoundaryClass::Unresolved] => every_arm_closes_residual,
-                _ => false,
-            });
+            && residual_discharged(
+                &answer,
+                &answer.unnamed_boundaries,
+                every_arm_closes_residual,
+            ));
     if exhaustive {
         ConditionalProcedureSummaryAnswer::Complete(common.unwrap_or_default())
     } else {
@@ -14120,7 +14446,10 @@ fn normal_return_refinement_calls(
         for arm in &answer.arms {
             let key = match &arm.target_unit {
                 Some(unit) => cache.key_for(analyzer, unit),
-                None => arm.unmaterialized_target.as_ref().map(external_modeled_key),
+                None => arm
+                    .unmaterialized_target
+                    .as_ref()
+                    .and_then(external_modeled_key),
             };
             let Some(key) = key else {
                 common = Some(Vec::new());
@@ -14155,11 +14484,7 @@ fn normal_return_refinement_calls(
         let exhaustive = answer.coverage
             == crate::analyzer::semantic::CandidateCoverage::Exhaustive
             || (answer.coverage == crate::analyzer::semantic::CandidateCoverage::Open
-                && match answer.unnamed_boundaries.as_slice() {
-                    [] => true,
-                    [DispatchBoundaryClass::Unresolved] => every_arm_closed,
-                    _ => false,
-                });
+                && residual_discharged(&answer, &answer.unnamed_boundaries, every_arm_closed));
         if !exhaustive || !every_arm_closed {
             continue;
         }
@@ -14398,6 +14723,7 @@ fn record_effect_coverage_incomplete(
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness,
@@ -14407,7 +14733,7 @@ fn record_effect_coverage_incomplete(
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: crate::analyzer::common::language_for_file(file).config_label(),
-            message: format!("{message} in `{}`", rel_path_string(file)),
+            message: brokk_bifrost_core::bounded_prose!("{message} in `{}`", rel_path_string(file)),
             exhausted_roots: Vec::new(),
             withheld_rows_path: None,
             step_index: None,
@@ -14450,6 +14776,7 @@ fn record_coverage(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
@@ -14460,8 +14787,7 @@ fn record_coverage(
                     branch: Vec::new(),
                     language,
                     message:
-                        "effect derivation reached a bound; the retained effect set may be missing rows"
-                            .to_owned(),
+                        brokk_bifrost_core::bounded_output::BoundedProse::fixed("effect derivation reached a bound; the retained effect set may be missing rows"),
                 exhausted_roots: Vec::new(),
                     withheld_rows_path: None,
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
@@ -14483,14 +14809,15 @@ fn record_open_callee(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     file: &ProjectFile,
     range: Option<Range>,
-    message: String,
+    message: brokk_bifrost_core::bounded_output::BoundedProse,
     incompleteness: Incompleteness,
-) {
-    diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+) -> GapEvidence {
+    let diagnostic = CodeQueryDiagnostic {
         origin_paths: DiagnosticOriginPaths::Global,
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness,
@@ -14512,7 +14839,20 @@ fn record_open_callee(
         step_op: None,
         no_rows_reason: None,
         cause_codes: Vec::new(),
-    }));
+    };
+    if incompleteness != Incompleteness::Content {
+        // A provider or budget failure may affect more than this site, even
+        // if receiver specialization later proves this site unreachable.
+        diagnostics.push(CodeQueryDiagnostic::new(diagnostic));
+        return GapEvidence::default();
+    }
+    // This content diagnostic belongs to one effect-graph site. Preserve its
+    // event separately until the graph proves whether that site is reachable.
+    let capture = GapCapture::enter(true);
+    diagnostics.push(CodeQueryDiagnostic::new(diagnostic));
+    let evidence = capture.evidence();
+    drop(capture);
+    evidence
 }
 
 /// One call site's dispatch answer, reduced to what both row families need.
@@ -14520,6 +14860,7 @@ struct DispatchedArms {
     status: CallEffectSiteStatus,
     arms: Vec<DispatchedArm>,
     call_contexts: Vec<super::dispatch::DispatchCallContext>,
+    gap_evidence: GapEvidence,
 }
 
 /// One arm plus its exact semantic caller and optional graph target. Keeping
@@ -14625,6 +14966,24 @@ fn external_arm_lookup(
     (lookup, Some(leaf))
 }
 
+/// Only ask the authored model store after the target proves its identity is
+/// applicable to this call. Name-only Rust targets can lack that proof.
+fn unmaterialized_effect_lookup(
+    target: Option<&UnmaterializedExternalTarget>,
+    complete: bool,
+    answer_for: impl FnOnce(&ModeledProcedureKey) -> ModelAnswer,
+) -> (
+    Option<ModeledProcedureKey>,
+    ArmLookup,
+    Option<ExternalEffectCallee>,
+) {
+    let Some(key) = target.and_then(external_modeled_key) else {
+        return (None, ArmLookup::Unmodeled { analyzable: false }, None);
+    };
+    let (lookup, leaf) = external_arm_lookup(answer_for(&key), &key, complete);
+    (Some(key), lookup, leaf)
+}
+
 /// Pair retained dispatch arms with their authored declarations. Coverage
 /// adjudication remains separate so the native client can preserve the
 /// producer's exact coverage and residuals.
@@ -14675,15 +15034,15 @@ fn classify_dispatch_arms(
             // #1978 binds a data-flow summary to an unmaterialized external
             // callee with. An arm the resolver could not name has no identity
             // at all and stays unmodeled, which is the #2579 family.
-            None => match arm.unmaterialized_target.as_ref().map(external_modeled_key) {
-                Some(key) => {
-                    let (lookup, leaf) =
-                        external_arm_lookup(cache.answer_for(analyzer, &key), &key, complete);
-                    external_callee = leaf;
-                    (Some(key), lookup, None)
-                }
-                None => (None, ArmLookup::Unmodeled { analyzable: false }, None),
-            },
+            None => {
+                let (key, lookup, leaf) = unmaterialized_effect_lookup(
+                    arm.unmaterialized_target.as_ref(),
+                    complete,
+                    |key| cache.answer_for(analyzer, key),
+                );
+                external_callee = leaf;
+                (key, lookup, None)
+            }
         };
         arms.push(DispatchedArm {
             dispatch_index,
@@ -14742,6 +15101,7 @@ fn dispatched_arms_from_answer(
     dispatch_incompleteness: Incompleteness,
 ) -> DispatchedArms {
     let arms = classify_dispatch_arms(analyzer, cache, answer);
+    let mut gap_evidence = GapEvidence::default();
     // The site's coverage is read after the arms are classified: whether an
     // unresolved residual is discharged depends on what the activated packs
     // answered for the arms beside it.
@@ -14771,7 +15131,7 @@ fn dispatched_arms_from_answer(
             .iter()
             .any(|arm| !arm.effect.complete && !arm.effect.lookup.is_closed_by_summary())
     {
-        record_open_callee(
+        gap_evidence = gap_evidence.union(record_open_callee(
             analyzer,
             &mut cache.diagnostic_sources,
             diagnostics,
@@ -14810,7 +15170,7 @@ fn dispatched_arms_from_answer(
                 )
             },
             dispatch_incompleteness,
-        );
+        ));
     }
     for arm in &arms {
         let reason = match &arm.effect.lookup {
@@ -14826,24 +15186,26 @@ fn dispatched_arms_from_answer(
                 Some(callee) => (callee.source(), analyzer.ranges_of(callee).first().copied()),
                 None => (file, Some(range)),
             };
-            record_open_callee(
+            gap_evidence = gap_evidence.union(record_open_callee(
                 analyzer,
                 &mut cache.diagnostic_sources,
                 diagnostics,
                 callee_file,
                 callee_range,
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "{reason}, callee={:?}, target={:?}",
-                    arm.effect.key, arm.effect.target_id
+                    arm.effect.key,
+                    arm.effect.target_id
                 ),
                 Incompleteness::Content,
-            );
+            ));
         }
     }
     DispatchedArms {
         status,
         arms,
         call_contexts: answer.call_contexts.clone(),
+        gap_evidence,
     }
 }
 
@@ -14891,21 +15253,45 @@ fn site_coverage(
     arms: &[DispatchedArm],
 ) -> EffectCoverage {
     use crate::analyzer::semantic::CandidateCoverage;
+    // An arm without authority to bind a summary cannot become exhaustive,
+    // even if another summary could otherwise discharge an unresolved residual.
+    if answer.arms.iter().any(|arm| {
+        arm.unmaterialized_target
+            .as_ref()
+            .is_some_and(|target| !target.admits_authored_summary())
+    }) {
+        return EffectCoverage::Open;
+    }
     if answer.coverage != CandidateCoverage::Open || arms.is_empty() {
         return coverage_for(answer.coverage);
     }
-    let residual_discharged = match answer.unnamed_boundaries.as_slice() {
-        [] => true,
-        [DispatchBoundaryClass::Unresolved] => arms
-            .iter()
-            .all(|arm| arm.effect.lookup.is_closed_by_summary()),
-        _ => false,
-    };
-    if residual_discharged {
+    let arms_closed = arms
+        .iter()
+        .all(|arm| arm.effect.lookup.is_closed_by_summary());
+    if residual_discharged(answer, &answer.unnamed_boundaries, arms_closed) {
         EffectCoverage::Exhaustive
     } else {
         EffectCoverage::Open
     }
+}
+
+/// Whether an `Open` site's unnamed residuals are discharged: none at all, or
+/// exactly one `unresolved` residual while every arm is closed by an authored
+/// summary (`arms_closed`). An operational stop never is: its unnamed
+/// `unresolved` boundary is the stop, not the external residual a summary
+/// speaks for, and the answer's `unknown` label also covers ordinary external
+/// calls, so only the typed cause separates them (#8971).
+fn residual_discharged(
+    answer: &super::dispatch::DispatchSiteAnswer,
+    residuals: &[DispatchBoundaryClass],
+    arms_closed: bool,
+) -> bool {
+    !answer.has_operational_stop
+        && match residuals {
+            [] => true,
+            [DispatchBoundaryClass::Unresolved] => arms_closed,
+            _ => false,
+        }
 }
 
 /// The `declaration` domain's own identity for one workspace unit, so an
@@ -15175,6 +15561,8 @@ struct WalkedSite {
     workspace_edges: Vec<Option<usize>>,
     /// The diagnostics this site pushed, as indices into the query's list.
     diagnostics: std::ops::Range<usize>,
+    /// Receipt for this site's provisional effect diagnostics.
+    gap_evidence: GapEvidence,
     /// When the site's dispatch named no arm and its receiver is the unchanged
     /// value of one of the procedure's parameters, that parameter.
     receiver_parameter: Option<u32>,
@@ -15209,6 +15597,7 @@ struct SpecializedNode {
     context: ReceiverContext,
     /// Diagnostics pushed while assembling this node's discharged sites.
     diagnostics: std::ops::Range<usize>,
+    gap_evidence: GapEvidence,
     /// Sites whose recorded diagnostics this node still depends on.
     kept_sites: Vec<usize>,
 }
@@ -15526,6 +15915,7 @@ impl EffectGraphBuilder {
                 status,
                 arms,
                 call_contexts,
+                gap_evidence,
             } = dispatch_arms(
                 analyzer,
                 inputs.semantic,
@@ -15543,6 +15933,7 @@ impl EffectGraphBuilder {
                 arms: Vec::new(),
                 workspace_edges: Vec::new(),
                 diagnostics: diagnostics_start..inputs.diagnostics.len(),
+                gap_evidence,
                 receiver_parameter: None,
             };
             if let Some(call) = classify_site(
@@ -15807,6 +16198,7 @@ impl EffectGraphBuilder {
             walked,
             context: key.1.clone(),
             diagnostics: 0..0,
+            gap_evidence: GapEvidence::default(),
             kept_sites: Vec::new(),
         });
         self.specialized_by_context.insert(key, index);
@@ -15866,6 +16258,7 @@ impl EffectGraphBuilder {
         let depth = self.walked[walked_index].depth;
         let procedure = self.walked[walked_index].procedure.clone();
         let diagnostics_start = inputs.diagnostics.len();
+        let mut gap_evidence = GapEvidence::default();
         let mut gaps = Vec::new();
         let mut kept_sites = Vec::new();
         for site_index in 0..self.walked[walked_index].sites.len() {
@@ -15893,6 +16286,7 @@ impl EffectGraphBuilder {
                         status,
                         arms,
                         call_contexts,
+                        gap_evidence: site_evidence,
                     } = dispatched_arms_from_answer(
                         inputs.analyzer,
                         inputs.cache,
@@ -15902,6 +16296,7 @@ impl EffectGraphBuilder {
                         &answer,
                         incompleteness,
                     );
+                    gap_evidence = gap_evidence.union(site_evidence);
                     let mut discharged = WalkedSite {
                         file: file.clone(),
                         range,
@@ -15911,6 +16306,7 @@ impl EffectGraphBuilder {
                         arms: Vec::new(),
                         workspace_edges: Vec::new(),
                         diagnostics: 0..0,
+                        gap_evidence: GapEvidence::default(),
                         receiver_parameter: None,
                     };
                     classify_site(
@@ -15982,6 +16378,7 @@ impl EffectGraphBuilder {
         gaps.dedup();
         self.graph.procedures[node].local_gaps = gaps;
         self.specialized[specialized].diagnostics = diagnostics_start..inputs.diagnostics.len();
+        self.specialized[specialized].gap_evidence = gap_evidence;
         self.specialized[specialized].kept_sites = kept_sites;
     }
 
@@ -16263,6 +16660,21 @@ fn discover_effect_graph(
             }
         }
     }
+    // A provisional open-site event follows the same reachability proof as
+    // its diagnostics. Other events produced while walking the graph stayed
+    // in the enclosing capture and cannot be discarded here.
+    for walked in &builder.walked {
+        for site in &walked.sites {
+            if site.diagnostics.clone().any(|index| !dropped[index]) {
+                GapCapture::absorb_current(site.gap_evidence.clone());
+            }
+        }
+    }
+    for specialized in &builder.specialized {
+        if reachable[specialized.index] {
+            GapCapture::absorb_current(specialized.gap_evidence.clone());
+        }
+    }
     if dropped.iter().any(|dropped| *dropped) {
         let mut index = 0;
         inputs.diagnostics.retain(|_| {
@@ -16319,7 +16731,7 @@ fn discover_effect_graph(
                         .collect::<Vec<_>>()
                 )
             });
-            record_open_callee(
+            let evidence = record_open_callee(
                 analyzer,
                 &mut inputs.cache.diagnostic_sources,
                 inputs.diagnostics,
@@ -16364,6 +16776,7 @@ fn discover_effect_graph(
                         })
                     }),
             );
+            GapCapture::absorb_current(evidence);
         }
     }
     graph
@@ -16381,6 +16794,487 @@ mod modeled_call_target_window_tests {
 
     use crate::analyzer::AnalyzerConfig;
     use crate::analyzer::semantic::{SemanticBudget, SemanticRequest};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17742: an incomplete conflicting Ruby summary was reported as unavailable input"
+    )]
+    fn ruby_declared_effect_lookup_preserves_model_conflict() {
+        use crate::analyzer::semantic_model::{
+            CatalogOptions, CompilerOptions, ProcedureSummaryApplicability,
+            ProcedureSummaryMemberKey, SemanticModelActivationEvidence,
+            SemanticModelActivationRequest, SemanticModelInput, SemanticModelRuntimeLimits,
+            SemanticModelRuntimeOutcome, SemanticPackCatalog, SessionPackSource,
+            SessionPackSourceKind, SourceFormat, acquire_active_semantic_models_with_read,
+            compile_source,
+        };
+        let source = serde_json::json!({
+            "schema_version": 49, "pack_id": "test.ruby.effect-conflict", "version": "0.1.0",
+            "producer": {"name": "test", "version": "0.1.0"}, "language": "ruby", "ecosystem": "rubygems",
+            "compatibility": {"toolchains": []}, "provenance": {"source": "synthetic test"},
+            "license": "NOASSERTION", "completeness": "complete", "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{"id": "declarations", "activation": [{}], "payload": {"kind": "declaration_facts",
+                "types": [{"id": "type.mustache", "name": "Mustache", "type_kind": "class", "visibility": "public",
+                    "locator": {"kind": "artifact", "path": "mustache.rb", "symbol": "Mustache"}}],
+                "members": [{"id": "member.render", "owner": "type.mustache", "name": "render", "member_kind": "method",
+                    "visibility": "public", "is_static": true, "callable_family_complete": true,
+                    "signature": {"parameters": [
+                        {"name": "data", "type": {"kind": "named", "name": "untyped"}},
+                        {"name": "ctx", "type": {"kind": "named", "name": "untyped"}}]},
+                    "locator": {"kind": "artifact", "path": "mustache.rb", "symbol": "Mustache::render"}}]}},
+                {"id": "summaries", "activation": [{}], "payload": {"kind": "procedure_summaries", "summaries": [{
+                    "id": "summary.render", "target": {"path": "mustache.rb", "symbol": "Mustache.render", "has_receiver": true, "parameter_count": 2},
+                    "completeness": "complete", "transfers": [], "effects": []}]}}]
+        });
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let project = InlineTestProject::with_language(Language::Ruby)
+            .file("main.rb", "class Mustache\n  def self.render(data, ctx); data; end\n  def render(other, options); other; end\nend\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        catalog
+            .register_session_pack(
+                &pack,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::Embedded,
+                    source_id: "test:ruby-effect-conflict".into(),
+                },
+            )
+            .unwrap();
+        let (outcome, activation) = acquire_active_semantic_models_with_read(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &SemanticModelActivationRequest {
+                release_selection: Default::default(),
+                host_activation:
+                    crate::analyzer::semantic_model::HostActivationContext::library_none(),
+                approximate_standard_libraries: Vec::new(),
+                bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+                evidence: vec![SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "ruby".into(),
+                    ecosystem: "rubygems".into(),
+                    package: None,
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                }],
+                controls: Vec::new(),
+                limits: SemanticModelRuntimeLimits::default(),
+            },
+            &CancellationToken::default(),
+        );
+        assert!(
+            matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }),
+            "{outcome:?}"
+        );
+        let input = SemanticModelInput::Activation(activation);
+        let models = input.snapshot().unwrap().active_models();
+        let key = ModeledProcedureKey {
+            language: "ruby".into(),
+            owner: "Mustache".into(),
+            member: "render".into(),
+            has_receiver: true,
+            parameter_count: 2,
+            ruby_is_static: Some(true),
+            ruby_workspace_source_path: None,
+        };
+        let matched = crate::analyzer::semantic_model::procedure_summaries_with_workspace_domain(
+            workspace.analyzer(),
+            models,
+            crate::analyzer::i_analyzer::current_query_cancellation().as_ref(),
+            ProcedureSummaryMemberKey::new("ruby", "Mustache", "render", true, 2)
+                .with_ruby_member_domain(Some(true)),
+        );
+        assert_eq!(matched.disposition, SemanticModelMatchDisposition::Conflict);
+        assert_eq!(
+            matched.applicability,
+            ProcedureSummaryApplicability::Incomplete
+        );
+        assert!(matches!(
+            lookup_declared_effects(workspace.analyzer(), Some(models), &key),
+            ModelAnswer::Conflict
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18313: an external Ruby summary bound a workspace body that shadowed its owner"
+    )]
+    fn ruby_external_summary_does_not_bind_a_shadowing_workspace_body() {
+        use crate::analyzer::semantic_model::{
+            CatalogOptions, CompilerOptions, SemanticModelActivationEvidence,
+            SemanticModelActivationRequest, SemanticModelInput, SemanticModelRuntimeLimits,
+            SemanticModelRuntimeOutcome, SemanticPackCatalog, SessionPackSource,
+            SessionPackSourceKind, SourceFormat, acquire_active_semantic_models_with_read,
+            compile_source,
+        };
+        use crate::analyzer::usages::effects::modeled_procedure_key_for_unit;
+        let source = serde_json::json!({
+            "schema_version": 49, "pack_id": "test.ruby.ws-shadow", "version": "0.1.0",
+            "producer": {"name": "test", "version": "0.1.0"}, "language": "ruby", "ecosystem": "rubygems",
+            "compatibility": {"toolchains": []}, "provenance": {"source": "synthetic test"},
+            "license": "NOASSERTION", "completeness": "complete", "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{"id": "declarations", "activation": [{}], "payload": {"kind": "declaration_facts",
+                "types": [{"id": "type.net-http", "name": "Net::HTTP", "type_kind": "class", "visibility": "public",
+                    "locator": {"kind": "artifact", "path": "net/http.rb", "symbol": "Net::HTTP"}}],
+                "members": [{"id": "member.get", "owner": "type.net-http", "name": "get", "member_kind": "method",
+                    "visibility": "public", "is_static": true, "callable_family_complete": true,
+                    "signature": {"parameters": [
+                        {"name": "_uri", "type": {"kind": "named", "name": "untyped"}}]},
+                    "locator": {"kind": "artifact", "path": "net/http.rb", "symbol": "Net::HTTP::get"}}]}},
+                {"id": "summaries", "activation": [{}], "payload": {"kind": "procedure_summaries", "summaries": [{
+                    "id": "summary.get", "target": {"path": "net/http.rb", "symbol": "Net::HTTP.get", "has_receiver": true, "parameter_count": 1},
+                    "completeness": "complete", "transfers": [], "effects": [],
+                    "declared_effects": [{"id": "bifrost.network_io", "timing": "immediate", "certainty": "definite"}]}]}}]
+        });
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let project = InlineTestProject::with_language(Language::Ruby)
+            .file(
+                "net.rb",
+                "module Net\n  class HTTP\n    def self.get(_uri)\n      \"/audit\"\n    end\n  end\nend\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        catalog
+            .register_session_pack(
+                &pack,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::Embedded,
+                    source_id: "test:ruby-ws-shadow".into(),
+                },
+            )
+            .unwrap();
+        let (outcome, activation) = acquire_active_semantic_models_with_read(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &SemanticModelActivationRequest {
+                release_selection: Default::default(),
+                host_activation:
+                    crate::analyzer::semantic_model::HostActivationContext::library_none(),
+                approximate_standard_libraries: Vec::new(),
+                bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+                evidence: vec![SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "ruby".into(),
+                    ecosystem: "rubygems".into(),
+                    package: None,
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                }],
+                controls: Vec::new(),
+                limits: SemanticModelRuntimeLimits::default(),
+            },
+            &CancellationToken::default(),
+        );
+        assert!(
+            matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }),
+            "{outcome:?}"
+        );
+        let input = SemanticModelInput::Activation(activation);
+        let models = input.snapshot().unwrap().active_models();
+        let unit = workspace
+            .analyzer()
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.is_callable() && unit.terminal_name() == "get")
+            .expect("workspace get declaration");
+        let workspace_key = modeled_procedure_key_for_unit(workspace.analyzer(), &unit)
+            .expect("workspace modeled key");
+        assert_eq!(workspace_key.owner, "Net::HTTP");
+        assert_eq!(workspace_key.member, "get");
+        assert_eq!(
+            workspace_key.ruby_workspace_source_path.as_deref(),
+            Some("net.rb")
+        );
+        assert!(
+            matches!(
+                lookup_declared_effects(workspace.analyzer(), Some(models), &workspace_key),
+                ModelAnswer::Empty
+            ),
+            "a summary authored for net/http.rb must not lend its effect to net.rb's body"
+        );
+        let external_key = ModeledProcedureKey {
+            ruby_workspace_source_path: None,
+            ..workspace_key
+        };
+        match lookup_declared_effects(workspace.analyzer(), Some(models), &external_key) {
+            ModelAnswer::Modeled { effects, .. } => assert_eq!(
+                effects
+                    .iter()
+                    .map(|effect| effect.effect_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["bifrost.network_io"]
+            ),
+            other => panic!("an unmaterialized external target keeps its summary: {other:?}"),
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#6522: unreachable effect sites must not discard operational gaps"
+    )]
+    fn unreachable_effect_site_only_discards_its_content_gap() {
+        let project = InlineTestProject::with_language(Language::Go)
+            .file("main.go", "package main\nfunc main() {}\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let file = project.file("main.go");
+        let mut cache = PipelineRenderCache::default();
+        let mut diagnostics = Vec::new();
+        {
+            let _capture = GapCapture::enter(true);
+            let _unreachable = record_open_callee(
+                workspace.analyzer(),
+                &mut cache,
+                &mut diagnostics,
+                &file,
+                None,
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed("content gap"),
+                Incompleteness::Content,
+            );
+            assert_eq!(
+                GapCapture::current(&CodeQueryCompletion::Complete, false, &[]),
+                GapReceipt::NoGap
+            );
+        }
+        {
+            let _capture = GapCapture::enter(true);
+            let _unreachable = record_open_callee(
+                workspace.analyzer(),
+                &mut cache,
+                &mut diagnostics,
+                &file,
+                None,
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed("content gap"),
+                Incompleteness::Content,
+            );
+            let _operational = record_open_callee(
+                workspace.analyzer(),
+                &mut cache,
+                &mut diagnostics,
+                &file,
+                None,
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed("budget gap"),
+                Incompleteness::Operational(DerivationExecutionCause::Budget),
+            );
+            assert!(
+                matches!(GapCapture::current(&CodeQueryCompletion::Complete, false, &[]),
+                GapReceipt::Gap(brokk_bifrost_rql_api::structural::results::GapAttribution::UnknownWithCauses(ref causes)) if !causes.binding_proof_covers())
+            );
+        }
+        {
+            let _capture = GapCapture::enter(true);
+            let reachable = record_open_callee(
+                workspace.analyzer(),
+                &mut cache,
+                &mut diagnostics,
+                &file,
+                None,
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed("content gap"),
+                Incompleteness::Content,
+            );
+            GapCapture::absorb_current(reachable);
+            assert!(GapCapture::current(&CodeQueryCompletion::Complete, false, &[]).is_unknown());
+        }
+    }
+
+    #[test]
+    fn generic_rust_member_requires_applicability_for_effects_and_coverage() {
+        use crate::analyzer::semantic::ExecutionTiming;
+        use crate::analyzer::store::active_models::RustExternalMemberApplicability;
+        use crate::analyzer::usages::effects::EffectTiming;
+        use crate::structural::search::dispatch::{
+            DispatchArm, DispatchSiteAnswer, DispatchStatus,
+        };
+
+        let mut target = UnmaterializedExternalTarget::new_modeled(
+            "example::Generic",
+            "make",
+            SemanticLanguage::Standard(Language::Rust),
+            0,
+            false,
+        )
+        .expect("generic owner target");
+        assert!(!target.is_target_identity_only());
+        assert_eq!(
+            target.rust_member_applicability(),
+            RustExternalMemberApplicability::Unknown
+        );
+
+        let declared = BoundDeclaredEffect {
+            effect_id: "authored.effect".into(),
+            timing: EffectTiming::Immediate,
+            execution_timing: ExecutionTiming::SameInvocation,
+            certainty: EffectCertainty::Definite,
+            pack_id: "pack".into(),
+            model_id: "model".into(),
+            summary_id: "summary".into(),
+        };
+        let model = || ModelAnswer::Modeled {
+            complete: true,
+            covers_overrides: false,
+            effects: vec![declared.clone()],
+            result_contracts: vec![],
+            normal_return_refinements: vec![],
+            conditional_result_refinements: vec![],
+            conditional_indirect_writes: vec![],
+            preconditions: None,
+        };
+        let (key, lookup, leaf) = unmaterialized_effect_lookup(Some(&target), false, |_| {
+            panic!("an unknown member must never look up an authored effect")
+        });
+        assert!(key.is_none() && leaf.is_none());
+        assert!(matches!(lookup, ArmLookup::Unmodeled { analyzable: false }));
+
+        let mut answer = DispatchSiteAnswer::interrupted(DispatchStatus::Unproven, None, None);
+        // The fixture models a published answer, not an operational stop.
+        answer.has_operational_stop = false;
+        answer.unnamed_boundaries = vec![DispatchBoundaryClass::Unresolved];
+        answer.arms.push(DispatchArm {
+            call_context: 0,
+            target_kind: None,
+            target_procedure: None,
+            target_locator: None,
+            boundary: None,
+            execution_timing: ExecutionTiming::SameInvocation,
+            target_id: "generic.make".into(),
+            target_path: "generic.make".into(),
+            target_unit: None,
+            external_callee_identity: None,
+            exact_external_target: None,
+            unmaterialized_target: Some(target.clone()),
+            proof: DispatchProof::Unproven,
+            override_demoted: false,
+            static_member: false,
+            completeness: DispatchCompleteness::Partial,
+            boundary_kind: None,
+            boundary_reason: None,
+        });
+        // Even if another arm supplies a closing summary, it cannot discharge
+        // the residual for this unproved generic member.
+        let mut arms = vec![DispatchedArm {
+            dispatch_index: 0,
+            effect: CallEffectArm {
+                target_id: "generic.make".into(),
+                callee_declaration_id: None,
+                key: None,
+                proof: EffectProof::Unproven,
+                complete: false,
+                execution_timing: ExecutionTiming::SameInvocation,
+                lookup: ArmLookup::SummarizedExternal(vec![declared.clone()]),
+            },
+            call_context: 0,
+            callee: None,
+            external_callee: None,
+        }];
+        assert_eq!(site_coverage(&answer, &arms), EffectCoverage::Open);
+
+        target.set_rust_member_applicability(RustExternalMemberApplicability::Applies);
+        let (key, lookup, leaf) = unmaterialized_effect_lookup(Some(&target), false, |_| model());
+        assert!(key.is_some());
+        assert!(
+            matches!(&lookup, ArmLookup::SummarizedExternal(effects) if effects == &[declared])
+        );
+        assert!(leaf.is_some());
+        answer.arms[0].unmaterialized_target = Some(target);
+        arms[0].effect.lookup = lookup;
+        assert_eq!(site_coverage(&answer, &arms), EffectCoverage::Exhaustive);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#8971: a Snapshot or Provider dispatch stop became an unnamed unresolved residual that closing summaries discharged, publishing exhaustive effects"
+    )]
+    fn operational_dispatch_stop_is_never_a_discharged_residual() {
+        use crate::analyzer::semantic::ExecutionTiming;
+        use crate::analyzer::usages::effects::EffectTiming;
+        use crate::structural::search::dispatch::{DispatchSiteAnswer, DispatchStatus};
+
+        let declared = BoundDeclaredEffect {
+            effect_id: "authored.effect".into(),
+            timing: EffectTiming::Immediate,
+            execution_timing: ExecutionTiming::SameInvocation,
+            certainty: EffectCertainty::Definite,
+            pack_id: "pack".into(),
+            model_id: "model".into(),
+            summary_id: "summary".into(),
+        };
+        let closed_arm = || DispatchedArm {
+            dispatch_index: 0,
+            effect: CallEffectArm {
+                target_id: "external.call".into(),
+                callee_declaration_id: None,
+                key: None,
+                proof: EffectProof::Unproven,
+                complete: true,
+                execution_timing: ExecutionTiming::SameInvocation,
+                lookup: ArmLookup::SummarizedExternal(vec![declared.clone()]),
+            },
+            call_context: 0,
+            callee: None,
+            external_callee: None,
+        };
+        // The `unknown` label is not the separator: an ordinary external call
+        // with no workspace definition is `unknown` too, and its residual is
+        // legitimately discharged (#2371). Only the typed stop differs.
+        for (operational_stop, expected) in [
+            (false, EffectCoverage::Exhaustive),
+            (true, EffectCoverage::Open),
+        ] {
+            let mut answer = DispatchSiteAnswer::interrupted(DispatchStatus::Unknown, None, None);
+            answer.unnamed_boundaries = vec![DispatchBoundaryClass::Unresolved];
+            answer.has_operational_stop = operational_stop;
+            assert_eq!(
+                site_coverage(&answer, &[closed_arm()]),
+                expected,
+                "operational_stop={operational_stop}"
+            );
+            // Every other discharge site (result contracts, per-context
+            // result obligations, conditional and normal-return summaries)
+            // asks the same shared predicate.
+            for residuals in [&[][..], &[DispatchBoundaryClass::Unresolved][..]] {
+                assert_eq!(
+                    residual_discharged(&answer, residuals, true),
+                    !operational_stop,
+                    "residuals={residuals:?}, operational_stop={operational_stop}"
+                );
+            }
+            assert!(!residual_discharged(
+                &answer,
+                &[DispatchBoundaryClass::Unresolved],
+                false
+            ));
+            assert!(!residual_discharged(
+                &answer,
+                &[
+                    DispatchBoundaryClass::Unresolved,
+                    DispatchBoundaryClass::Truncated
+                ],
+                true
+            ));
+        }
+    }
 
     #[test]
     fn direct_boolean_result_predicates_select_the_typed_guard_arms() {
@@ -16913,6 +17807,7 @@ func inspect(input *item) (result int) {
             .file("main.go", source)
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
         let analyzer = workspace.analyzer();
         let file = project.file("main.go");
         let ledger = Arc::new(ReadLedger::new());
@@ -16925,6 +17820,8 @@ func inspect(input *item) (result int) {
         );
         let cache = EffectTraversalCache::default();
         let modeled_target = ModeledProcedureKey {
+            ruby_is_static: None,
+            ruby_workspace_source_path: None,
             language: "go".to_owned(),
             owner: "p".to_owned(),
             member: "f".to_owned(),
@@ -17268,6 +18165,8 @@ func inspect(input *item) (result int) {
                     ResultAssignmentConversionProofKey {
                         file: first.clone(),
                         modeled_target: ModeledProcedureKey {
+                            ruby_is_static: None,
+                            ruby_workspace_source_path: None,
                             language: "go".to_owned(),
                             owner: "net".to_owned(),
                             member: "Listen".to_owned(),

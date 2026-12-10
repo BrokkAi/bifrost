@@ -10,6 +10,14 @@ use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 pub struct RustKnowledge;
 
 impl LanguageKnowledge for RustKnowledge {
+    fn canonical_identifier<'s>(&self, spelling: &'s str) -> &'s str {
+        brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(spelling)
+    }
+
+    fn reserved_rename_identifier(&self, name: &str) -> bool {
+        matches!(name, "self" | "super" | "crate" | "Self")
+    }
+
     fn unmarked_member_stores(
         &self,
     ) -> brokk_bifrost_core::analyzer::language_knowledge::UnmarkedMemberStores {
@@ -53,8 +61,10 @@ impl LanguageKnowledge for RustKnowledge {
         true
     }
 
-    fn generated_items_cannot_shadow_bindings(&self) -> bool {
-        true
+    fn generated_item_binding_scope(
+        &self,
+    ) -> brokk_bifrost_core::analyzer::language_knowledge::GeneratedItemBindingScope {
+        brokk_bifrost_core::analyzer::language_knowledge::GeneratedItemBindingScope::OwnScopeOnly
     }
 
     fn aggregate_member_initializer<'t>(

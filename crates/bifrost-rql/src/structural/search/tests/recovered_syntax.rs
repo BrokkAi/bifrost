@@ -122,7 +122,7 @@ fn a_ready_index_still_reports_a_file_whose_recovery_may_hide_the_selection() {
             detailed.result.diagnostics
         );
         if run == "reuses the ready index" {
-            let access = &detailed.profile.expect("profile").access_path;
+            let access = &detailed.execution_profile().expect("profile").access_path;
             assert_eq!(access.index_hits, 1, "{run}: {access:?}");
         }
     }
@@ -296,4 +296,338 @@ fn scoped_intersect_reports_recovery_after_empty_first_branch() {
     assert!(result.diagnostics.iter().any(|diagnostic| {
         diagnostic.branch() == [1] && diagnostic.message().contains("selected.kt")
     }));
+}
+
+#[test]
+fn excluded_rust_method_rows_preserve_incomplete_file_facts() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "src/lib.rs",
+            "fn target() {} fn run() { x.other(); let = ; }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let file = project.file("src/lib.rs");
+    let facts = workspace
+        .analyzer()
+        .structural_fact_providers()
+        .into_iter()
+        .find_map(|provider| provider.structural_facts(&file))
+        .unwrap();
+    assert!(!facts.recovered_regions().is_empty());
+    let visible = facts
+        .nodes()
+        .iter()
+        .filter(|node| node.kind.satisfies(NormalizedKind::Call))
+        .collect::<Vec<_>>();
+    assert_eq!(visible.len(), 1);
+    assert!(
+        visible[0]
+            .call_site
+            .as_ref()
+            .unwrap()
+            .callee_name_fixed_by_method_syntax
+    );
+    let query = CodeQuery::from_sexp("(language rust (resolved-call :resolves-to \"target\" :proof exact (call-bindings (call-shape (call)))))").unwrap();
+    let mut json = query.to_canonical_json();
+    let target = workspace
+        .analyzer()
+        .get_declarations(&file)
+        .into_iter()
+        .find(|unit| unit.identifier() == "target")
+        .unwrap();
+    json["steps"].as_array_mut().unwrap().last_mut().unwrap()["resolves_to"] = json!({
+        "workspace_declaration": target.declaration_id().to_string(), "callable_name": "target"
+    });
+    let query = CodeQuery::from_json(&json).unwrap();
+    let QueryStep::ResolvedCall(filter) = query.plan.steps.last().unwrap() else {
+        panic!("resolved call")
+    };
+    assert!(
+        pipeline::attested_callable_name(workspace.analyzer(), &filter.resolves_to).is_some(),
+        "the certified .other() row must actually be excluded against an attested target"
+    );
+    for mode in [
+        StructuralAccessMode::ScanOnly,
+        StructuralAccessMode::IndexedRequired,
+    ] {
+        let result = execute_code_query_with_access_mode(
+            workspace.analyzer(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            mode,
+            false,
+        )
+        .unwrap()
+        .result;
+        assert!(result.results.is_empty());
+        assert!(
+            result.diagnostics.iter().any(|diagnostic| diagnostic.code()
+                == CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete),
+            "{mode:?}: {:?}",
+            result.diagnostics
+        );
+        assert!(!matches!(
+            result.completion(),
+            CodeQueryCompletion::Complete
+        ));
+    }
+}
+
+#[test]
+#[hardwon("#17115: PHP recovery outside callables can hide ternaries and file-scope statements")]
+fn php_file_scope_recovery_keeps_statement_selections_incomplete() {
+    for source in [
+        "<?php $result = $ready ? 1 : ;",
+        "<?php if ($ready) { echo ; }",
+    ] {
+        let project = InlineTestProject::with_language(Language::Php)
+            .file("sample.php", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        for kind in ["if", "while_loop"] {
+            let query = CodeQuery::from_json(&json!({
+                "languages": ["php"], "match": {"kind": kind}
+            }))
+            .unwrap();
+            for mode in [
+                StructuralAccessMode::ScanOnly,
+                StructuralAccessMode::IndexedRequired,
+            ] {
+                let result = execute_code_query_with_access_mode(
+                    workspace.analyzer(),
+                    &query,
+                    CodeQueryExecutionLimits::default(),
+                    mode,
+                    false,
+                )
+                .unwrap()
+                .result;
+                assert!(
+                    result
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code() == CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete),
+                    "{source:?} {kind} {mode:?}: {result:#?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#17115: a recovered PHP foreach header cannot prove its operands absent")]
+fn php_foreach_role_absence_is_unknown_only_when_recovery_withholds_it() {
+    for (source, damaged) in [
+        ("<?php foreach ($xs as $key => /*gap*/ ) {}", true),
+        ("<?php foreach ($xs as $key => &$value) { $x = ; }", false),
+        ("<?php foreach ($xs as $key => &$value) {}", false),
+    ] {
+        let project = InlineTestProject::with_language(Language::Php)
+            .file("sample.php", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        for role in ["iterable", "binding"] {
+            let positive = CodeQuery::from_json(&json!({
+                "languages": ["php"],
+                "match": {"kind": "for_loop", (role): {}}
+            }))
+            .unwrap();
+            let result = execute_code_query_with_access_mode(
+                workspace.analyzer(),
+                &positive,
+                CodeQueryExecutionLimits::default(),
+                StructuralAccessMode::ScanOnly,
+                false,
+            )
+            .unwrap()
+            .result;
+            assert_eq!(
+                result.results.len(),
+                usize::from(!damaged),
+                "{source} {role}: {result:#?}"
+            );
+            for nested in [false, true] {
+                let predicate = json!({"kind": "for_loop", (role): {"kind": "numeric_literal"}});
+                let predicate = if nested {
+                    json!({"not": {"not": predicate}})
+                } else {
+                    predicate
+                };
+                let query = CodeQuery::from_json(&json!({
+                    "languages": ["php"],
+                    "match": {"kind": "for_loop", "not": predicate}
+                }))
+                .unwrap();
+                for mode in [
+                    StructuralAccessMode::ScanOnly,
+                    StructuralAccessMode::IndexedRequired,
+                ] {
+                    let result = execute_code_query_with_access_mode(
+                        workspace.analyzer(),
+                        &query,
+                        CodeQueryExecutionLimits::default(),
+                        mode,
+                        false,
+                    )
+                    .unwrap()
+                    .result;
+                    assert_eq!(
+                        result.results.len(),
+                        usize::from(!damaged),
+                        "{source} {role} {nested} {mode:?}: {result:#?}"
+                    );
+                    if damaged {
+                        assert!(
+                            result.diagnostics.iter().any(|d| d.code()
+                                == CodeQueryDiagnosticCode::StructuralRoleCoverageIncomplete),
+                            "{result:#?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn assert_php_recovery_rows(source: &str, pattern: serde_json::Value, expected: usize, gap: bool) {
+    let project = InlineTestProject::with_language(Language::Php)
+        .file("sample.php", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({"languages": ["php"], "match": pattern})).unwrap();
+    for mode in [
+        StructuralAccessMode::ScanOnly,
+        StructuralAccessMode::IndexedRequired,
+    ] {
+        let result = execute_code_query_with_access_mode(
+            workspace.analyzer(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            mode,
+            false,
+        )
+        .unwrap()
+        .result;
+        assert_eq!(
+            result.results.len(),
+            expected,
+            "{source}: {mode:?}: {result:#?}"
+        );
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code() == CodeQueryDiagnosticCode::StructuralRoleCoverageIncomplete),
+            gap,
+            "{source}: {mode:?}: {result:#?}"
+        );
+    }
+}
+
+#[test]
+fn php_recovered_for_condition_cannot_prove_test_absent() {
+    let negative = json!({"kind": "loop", "not": {"kind": "loop", "test": {}}});
+    assert_php_recovery_rows(
+        "<?php for (; ($x + ); ) {}",
+        json!({"kind": "loop"}),
+        1,
+        false,
+    );
+    assert_php_recovery_rows("<?php for (; ($x + ); ) {}", negative.clone(), 0, true);
+    assert_php_recovery_rows("<?php for (;;) {}", negative.clone(), 1, false);
+    assert_php_recovery_rows("<?php for (; $x; ) { $z = ; }", negative, 0, false);
+    // A foreach has no test even when its header or body recovers.
+    assert_php_recovery_rows(
+        "<?php foreach ($xs as $v) { $z = ; }",
+        json!({"kind": "for_loop", "not": {"kind": "for_loop", "test": {}}}),
+        1,
+        false,
+    );
+}
+
+#[test]
+fn php_recovered_collection_roles_cannot_prove_absence() {
+    let source = "<?php $a = ['k' => ($v + )];";
+    assert_php_recovery_rows(source, json!({"kind": "collection_entry"}), 1, false);
+    for role in ["key", "value"] {
+        assert_php_recovery_rows(
+            source,
+            json!({"kind": "collection_entry", "not": {"kind": "collection_entry", (role): {}}}),
+            0,
+            true,
+        );
+    }
+    let source = "<?php $a = [1, $v + ];";
+    assert_php_recovery_rows(source, json!({"kind": "collection_literal"}), 1, false);
+    assert_php_recovery_rows(
+        source,
+        json!({"kind": "collection_literal", "not": {"kind": "collection_literal", "elements": [{"kind": "boolean_literal"}]}}),
+        0,
+        true,
+    );
+    assert_php_recovery_rows(
+        source,
+        json!({"kind": "collection_literal", "elements": [{"kind": "collection_entry"}]}),
+        1,
+        false,
+    );
+}
+
+#[test]
+fn php_recovered_multiple_scalar_roles_do_not_prove_absence() {
+    // Pinned grammar keeps the elseif and recovers `echo` within else_clause;
+    // the recovered else body's `empty_statement` is a different target.
+    let source = "<?php if ($x) {} elseif ($y) {} else echo ;";
+    assert_php_recovery_rows(
+        source,
+        json!({"kind":"if", "text":{"regex":"^if "}, "not":{"kind":"if", "alternative":{"kind":"output"}}}),
+        0,
+        true,
+    );
+    assert_php_recovery_rows(
+        source,
+        json!({"kind":"if", "alternative":{"kind":"if"}}),
+        1,
+        false,
+    );
+    // This If's test is an intact singleton, so the unrelated else error
+    // cannot make its mismatch with a numeric literal unknown.
+    assert_php_recovery_rows(
+        source,
+        json!({"kind":"if", "not":{"kind":"if", "test":{"kind":"numeric_literal"}}}),
+        2,
+        false,
+    );
+
+    // Both echo and a recovered expression statement remain in the case.
+    let source = "<?php switch ($x) { case 1: echo 1; $z = ; }";
+    assert_php_recovery_rows(
+        source,
+        json!({"kind":"case", "not":{"kind":"case", "body":{"kind":"return"}}}),
+        0,
+        true,
+    );
+    assert_php_recovery_rows(
+        source,
+        json!({"kind":"case", "body":{"kind":"output"}}),
+        1,
+        false,
+    );
+    assert_php_recovery_rows(
+        source,
+        json!({"kind":"case", "not":{"kind":"case", "test":{"kind":"boolean_literal"}}}),
+        1,
+        false,
+    );
+
+    // The first import survives while recovery consumes a trailing comma.
+    let source = "<?php use A\\B, ;";
+    assert_php_recovery_rows(
+        source,
+        json!({"kind":"import", "not":{"kind":"import", "module":{"name":"Missing"}}}),
+        0,
+        true,
+    );
+    assert_php_recovery_rows(source, json!({"kind":"import", "module":{}}), 1, false);
 }

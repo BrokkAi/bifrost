@@ -26,7 +26,7 @@ use crate::graph_support::{PhpSource, php_direct_declared_class_parent};
 use brokk_bifrost_core::analyzer::model::{Range, SemanticDiagnostic};
 use brokk_bifrost_core::analyzer::semantic_diagnostics::{node_range, node_text};
 use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
-use brokk_bifrost_core::analyzer::tree_walk::{collect_parse_errors, find_node_or_ancestor};
+use brokk_bifrost_core::analyzer::tree_walk::collect_parse_errors;
 use brokk_bifrost_core::analyzer::usages::local_inference::LocalInferenceEngine;
 use brokk_bifrost_core::analyzer::{
     BoundedDefinitionLookup, CodeUnit, CodeUnitIndex, ProjectFile, SemanticAbsenceProof,
@@ -311,9 +311,7 @@ impl PhpDiagnosticCollector<'_> {
             "name" | "qualified_name" => {
                 if is_instanceof_type_name(node) {
                     self.check_symbol(node, SymbolKind::Type);
-                } else if is_bare_constant_reference(node)
-                    && !has_ancestor_kind(node, &["variable_name", "namespace_name"])
-                {
+                } else if is_bare_constant_reference(node) {
                     self.check_symbol(node, SymbolKind::Constant);
                 }
             }
@@ -387,7 +385,18 @@ impl PhpDiagnosticCollector<'_> {
             self.push_missing_discovery(range, BoundaryStatus::ExternalUnknown);
             return;
         }
-        match self.external.lookup_type(&fqn) {
+        match self.external.lookup_type(
+            &fqn,
+            match kind {
+                SymbolKind::Type => crate::external_surface::PhpExternalNameKind::Type,
+                SymbolKind::Function => crate::external_surface::PhpExternalNameKind::Function,
+                SymbolKind::Constant => crate::external_surface::PhpExternalNameKind::Constant,
+            },
+        ) {
+            PhpExternalSymbol::Unknown => {
+                self.push_unknown_boundary(range);
+                return;
+            }
             PhpExternalSymbol::Indexed { .. } => {
                 self.report
                     .push_resolved(range, BoundaryStatus::ExternalIndexed);
@@ -471,7 +480,11 @@ impl PhpDiagnosticCollector<'_> {
         // the external surface.
         let owner_is_known = owner.as_deref().is_some_and(|owner| {
             self.support.fqn_exists(owner)
-                || !matches!(self.external.lookup_type(owner), PhpExternalSymbol::Absent)
+                || !matches!(
+                    self.external
+                        .lookup_type(owner, crate::external_surface::PhpExternalNameKind::Type),
+                    PhpExternalSymbol::Absent
+                )
         });
         if !owner_is_known {
             self.check_symbol(scope, SymbolKind::Type);
@@ -562,7 +575,11 @@ impl PhpDiagnosticCollector<'_> {
 
         // An external owner. A member is provable only when the owner resolved
         // uniquely and the packs published its whole inherited surface.
-        match self.external.lookup_type(&owner) {
+        match self
+            .external
+            .lookup_type(&owner, crate::external_surface::PhpExternalNameKind::Type)
+        {
+            PhpExternalSymbol::Unknown => self.push_unknown_boundary(range),
             PhpExternalSymbol::Indexed { id } => {
                 if let Some(magic) = magic_member_names(magic_surface(kind))
                     .iter()
@@ -667,11 +684,17 @@ impl PhpDiagnosticCollector<'_> {
                 }
                 // PHP method names, magic ones included, ignore ASCII case;
                 // property and constant names do not.
+                let owners = self.support.fqn(&owner);
                 if self
                     .support
                     .fqn_direct_children(&owner)
                     .iter()
-                    .any(|child| php_member_name_matches(child, member))
+                    .any(|child| {
+                        php_member_name_matches(child, member)
+                            && owners.iter().any(|unit| {
+                                unit.is_class() && child.fq().parent().as_ref() == Some(unit.fq())
+                            })
+                    })
                 {
                     return true;
                 }
@@ -855,10 +878,6 @@ fn is_instanceof_type_name(node: Node<'_>) -> bool {
         })
 }
 
-fn has_ancestor_kind(node: Node<'_>, kinds: &[&str]) -> bool {
-    find_node_or_ancestor(node, |candidate| kinds.contains(&candidate.kind())).is_some()
-}
-
 fn is_declaration_name(node: Node<'_>) -> bool {
     let Some(parent) = node.parent() else {
         return false;
@@ -932,23 +951,10 @@ fn is_builtin_php_function(raw: &str) -> bool {
 }
 
 fn is_builtin_php_constant(raw: &str) -> bool {
-    !raw.contains('\\')
-        && matches!(
+    crate::php_magic_constant(raw).is_some()
+        || matches!(
             raw,
-            "DIRECTORY_SEPARATOR"
-                | "PHP_EOL"
-                | "PHP_VERSION"
-                | "STDERR"
-                | "STDIN"
-                | "STDOUT"
-                | "__CLASS__"
-                | "__DIR__"
-                | "__FILE__"
-                | "__FUNCTION__"
-                | "__LINE__"
-                | "__METHOD__"
-                | "__NAMESPACE__"
-                | "__TRAIT__"
+            "DIRECTORY_SEPARATOR" | "PHP_EOL" | "PHP_VERSION" | "STDERR" | "STDIN" | "STDOUT"
         )
 }
 
@@ -1049,9 +1055,18 @@ mod tests {
             &self,
             file: &ProjectFile,
             keep: &dyn Fn() -> bool,
-        ) -> Option<Arc<PhpFileSourceFacts>> {
+        ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<PhpFileSourceFacts>>>
+        {
             if *file == self.file {
-                keep().then(|| self.facts.clone())
+                keep().then(|| {
+                    Arc::new(
+                        brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                            &brokk_bifrost_core::retention_budget::RetentionBudget::new(u64::MAX),
+                            (*self.facts).clone(),
+                            self.facts.estimated_retained_bytes(),
+                        ),
+                    )
+                })
             } else {
                 self.alternatives
                     .iter()
@@ -1161,7 +1176,11 @@ mod tests {
         }
     }
     impl PhpExternalSurface for Fixture {
-        fn lookup_type(&self, _: &str) -> PhpExternalSymbol {
+        fn lookup_type(
+            &self,
+            _: &str,
+            _: crate::external_surface::PhpExternalNameKind,
+        ) -> PhpExternalSymbol {
             PhpExternalSymbol::Absent
         }
         fn lookup_member(&self, _: &str, _: &str) -> PhpExternalMember {
@@ -1176,6 +1195,53 @@ mod tests {
         fn discovery_incomplete_reasons(&self) -> Vec<SemanticDiagnosticIncompleteReason> {
             vec![]
         }
+    }
+
+    #[test]
+    #[hardwon(
+        "#18114: an undecided modeled name must not become absent under a complete namespace"
+    )]
+    fn unknown_external_type_does_not_prove_namespace_absence() {
+        struct UnknownSurface;
+        impl PhpExternalSurface for UnknownSurface {
+            fn lookup_type(
+                &self,
+                _: &str,
+                _: crate::external_surface::PhpExternalNameKind,
+            ) -> PhpExternalSymbol {
+                PhpExternalSymbol::Unknown
+            }
+            fn lookup_member(&self, _: &str, _: &str) -> PhpExternalMember {
+                unreachable!()
+            }
+            fn namespace_surface_is_complete(&self, _: &str) -> bool {
+                true
+            }
+            fn declares_unindexed(&self, _: &str) -> bool {
+                false
+            }
+            fn discovery_incomplete_reasons(&self) -> Vec<SemanticDiagnosticIncompleteReason> {
+                vec![]
+            }
+        }
+        let source = "<?php function f(\\Vendor\\pdo $x) {}";
+        let fixture = Fixture::new(source);
+        let report = collect_php_semantic_diagnostics(
+            &fixture,
+            &fixture,
+            &fixture,
+            &UnknownSurface,
+            &fixture.file,
+            source,
+        );
+        assert!(
+            report.outcomes().iter().any(|outcome| matches!(
+                outcome,
+                SemanticDiagnosticOutcome::Incomplete { range: Some(_), .. }
+            )),
+            "{report:?}"
+        );
+        assert!(report.diagnostics().is_empty(), "{report:?}");
     }
 
     #[test]

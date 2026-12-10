@@ -15,24 +15,32 @@
 //! as "nothing in these N files" rather than "nothing in the workspace". A
 //! whole-workspace session omits the field entirely.
 
+use crate::SearchToolsService;
 use crate::analyzer::{
-    AnalyzerConfig, FileSetProject, FilesystemProject, IAnalyzer, Language, OverlayProject,
-    Project, ProjectFile, SourceIngestionKind, ingest_source_bytes,
-    semantic::WorkspaceRelativePath,
+    AnalyzerConfig, FileSetProject, FilesystemProject, IAnalyzer, Language, Project, ProjectFile,
+    SourceIngestionKind, ingest_source_bytes, semantic::WorkspaceRelativePath,
 };
-use crate::git_file::{list_git_files_at_revision, read_git_file_bytes};
+use crate::git_file::{PinnedRevisionTree, RevisionEntryMode, RevisionTreeEntry};
 use crate::mcp_common::contains_glob_syntax;
 use crate::tool_arguments::GitHistoryOverlay;
-use crate::{SearchToolsService, collect_workspace_files};
 use brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext;
 use brokk_bifrost_analysis::analyzer::source_admission::MAX_SOURCE_BYTES;
-use brokk_bifrost_analysis::path_utils::is_windows_absolute_path;
+use brokk_bifrost_analysis::analyzer::tree_identity::{HostExternalContext, TreeScope};
+use brokk_bifrost_analysis::path_utils::{is_windows_absolute_path, selector_has_glob_syntax};
+use brokk_bifrost_analysis::revision_input::image::{RevisionImageProject, RevisionObjectDatabase};
+use brokk_bifrost_analysis::revision_input::tree_builder::{
+    SavedDiskCapture, SyntheticTreeBuilder, TreeChange,
+};
 use brokk_bifrost_core::CancellationToken;
+use brokk_bifrost_core::analyzer::project::{
+    WorkspaceFileOmission, WorkspaceFileOmissionReason, omission_is_supplied_but_unselected,
+};
+use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
 use brokk_bifrost_core::cancellation::optional_is_cancelled;
 use brokk_bifrost_core::gitblob::hash_blob_reader;
 use brokk_bifrost_core::host_input::open_regular_file_beneath;
 use glob::Pattern;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::ops::Bound::{Included, Unbounded};
 use std::path::{Component, Path, PathBuf};
@@ -94,10 +102,11 @@ pub fn prepare_policy_source_request(
             if source.is_empty() {
                 return Ok(String::new());
             }
-            if contains_glob_syntax(source) {
+            if selector_has_glob_syntax(source) {
                 normalize_source_pattern(source, root)
             } else {
-                normalize_literal_source_path(source, root).map(|path| path_to_source_string(&path))
+                normalize_live_literal_source_path(source, root)
+                    .map(|path| path_to_source_string(&path))
             }
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -112,6 +121,7 @@ pub fn prepare_policy_source_request(
 thread_local! {
     pub(crate) static SESSION_LOCK_BLOCKED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static CONSTRUCTION_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static SOURCE_FENCE_START_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 pub fn create_scoped_service(
@@ -132,70 +142,142 @@ pub fn create_scoped_service_with_options(
         .canonicalize()
         .map_err(|err| format!("Failed to resolve project root {}: {err}", root.display()))?;
     let Some(revision) = revision.map(str::trim).filter(|rev| !rev.is_empty()) else {
-        let project = live_subset(&root, sources)?;
+        let (project, _listing_guard) = live_subset(&root, sources)?;
         // Isolate the partial file set while sharing persistent blob facts.
         return SearchToolsService::new_manual_scoped_persisted_for_project_with_host_activation_context(
             project,
             options.analyzer_config(),
             options.host_activation,
+        None,
         );
     };
-    let rel_paths = resolve_sources_at_revision(&root, sources, revision)?;
+    // Resolve the revision once: every source probe and every blob read below
+    // uses this pinned tree's exact entry modes and object ids, so a ref move
+    // or a changed worktree path cannot decouple the probe from the bytes.
+    let pinned = PinnedRevisionTree::open(&root, revision).map_err(|err| {
+        format!("failed to pin git revision `{revision}` for scoped sources: {err}")
+    })?;
+    let inventory = pinned
+        .inventory()
+        .map_err(|err| format!("failed to inventory pinned git revision `{revision}`: {err}"))?;
+    let authority = ScopedRevisionAuthority::new(&inventory);
+    let rel_paths = resolve_sources_at_revision(&root, sources, revision, &authority)?;
     let mut admitted = Vec::with_capacity(rel_paths.len());
+    let mut projections = Vec::new();
+    let mut omissions = Vec::new();
     for rel_path in rel_paths {
-        let abs_path = root.join(&rel_path);
-        let blob = read_git_file_bytes(revision, &abs_path).map_err(|err| {
-            format!(
-                "failed to read scoped source `{}` at git revision `{revision}`: {err}",
-                rel_path.to_string_lossy().replace('\\', "/")
-            )
+        let display = rel_path.to_string_lossy().replace('\\', "/");
+        let Some(oid) = authority.regular_blob_oid(&rel_path) else {
+            return Err(format!(
+                "scoped source `{display}` is not an admitted regular file at git revision `{revision}`"
+            ));
+        };
+        let bytes = pinned.read_blob(&rel_path, oid).map_err(|err| {
+            format!("failed to read scoped source `{display}` at git revision `{revision}`: {err}")
         })?;
-        match ingest_source_bytes(&rel_path, blob.as_bytes()) {
+        match ingest_source_bytes(&rel_path, &bytes) {
             Ok(source) => {
-                if source.kind() == SourceIngestionKind::Projected {
-                    eprintln!(
-                        "[bifrost] using an offset-preserving source projection for `{}` at `{revision}`",
-                        rel_path.to_string_lossy().replace('\\', "/")
-                    );
+                if source.kind() != SourceIngestionKind::Exact {
+                    if source.kind() == SourceIngestionKind::Projected {
+                        eprintln!(
+                            "[bifrost] using an offset-preserving source projection for `{display}` at `{revision}`"
+                        );
+                    }
+                    projections.push((rel_path.clone(), source.into_string().into_bytes()));
                 }
-                admitted.push((rel_path, source.into_string()));
+                admitted.push(rel_path);
             }
-            Err(error) if blob.is_binary() => {
+            Err(error) if looks_binary(&bytes) => {
                 eprintln!(
-                    "[bifrost] skipping binary-bearing scoped source `{}` at `{revision}`: {error}",
-                    rel_path.to_string_lossy().replace('\\', "/")
+                    "[bifrost] skipping binary-bearing scoped source `{display}` at `{revision}`: {error}"
                 );
+                omissions.push(WorkspaceFileOmission {
+                    link_target: None,
+                    path: rel_path,
+                    reason: WorkspaceFileOmissionReason::NotSupplied,
+                    bounded: None,
+                });
             }
             Err(error) => {
                 return Err(format!(
-                    "failed to ingest scoped source `{}` at git revision `{revision}`: {error}",
-                    rel_path.to_string_lossy().replace('\\', "/")
+                    "failed to ingest scoped source `{display}` at git revision `{revision}`: {error}"
                 ));
             }
         }
     }
-    // Construct the file set only after admission. If a rejected path remained
-    // in the delegate, OverlayProject would fall through to the live checkout.
-    let project = Arc::new(
-        FileSetProject::new(root.clone(), admitted.iter().map(|(path, _)| path.clone()))
-            .with_missing_revision_build_authority(),
+    // The revision was pinned above; derive the workspace subtree from that
+    // tree id, never by resolving the ref again.
+    let repo = git2::Repository::discover(&root).map_err(|error| error.to_string())?;
+    let checkout = repo
+        .workdir()
+        .ok_or("scoped revision requires a working tree")?
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let relative_root = root
+        .strip_prefix(&checkout)
+        .map_err(|error| error.to_string())?;
+    let commit_tree = repo
+        .find_tree(pinned.tree_id())
+        .map_err(|error| error.to_string())?;
+    let workspace_tree = if relative_root.as_os_str().is_empty() {
+        commit_tree.id()
+    } else {
+        commit_tree
+            .get_path(relative_root)
+            .map_err(|error| error.to_string())?
+            .id()
+    };
+    let commit_tree_for_workspace = repo
+        .find_tree(workspace_tree)
+        .map_err(|error| error.to_string())?;
+    let objects = Arc::new(
+        RevisionObjectDatabase::new_ephemeral(&[repo.commondir().join("objects")])
+            .map_err(|error| format!("failed to open scoped revision object database: {error}"))?,
     );
-    let overlay_project = Arc::new(OverlayProject::new(project));
-    for (rel_path, content) in admitted {
-        let abs_path = root.join(&rel_path);
-        if !overlay_project.set(abs_path.clone(), content) {
-            return Err(format!(
-                "git history path `{}` is too large for the analyzer overlay",
-                abs_path.display()
-            ));
-        }
-    }
-    let project: Arc<dyn Project> = overlay_project;
+    let changes = projections
+        .into_iter()
+        .map(|(rel_path, bytes)| {
+            let entry = commit_tree_for_workspace
+                .get_path(&rel_path)
+                .map_err(|error| error.to_string())?;
+            Ok(TreeChange::UpsertBytes {
+                rel_path,
+                bytes,
+                mode: entry.filemode_raw(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let workspace_tree = if changes.is_empty() {
+        workspace_tree.into()
+    } else {
+        SyntheticTreeBuilder::build(&objects, Some(workspace_tree.into()), &changes)
+            .map_err(|error| format!("failed to project scoped revision `{revision}`: {error}"))?
+    };
+    let tree_project = Arc::new(
+        RevisionImageProject::from_tree(
+            objects,
+            workspace_tree,
+            root.clone(),
+            TreeScope::Subset(Arc::new(admitted.into_iter().collect())),
+            HostExternalContext {
+                host_root: Some(root.clone()),
+                host_config_dir: None,
+                ..Default::default()
+            },
+            omissions,
+            Some(root.clone()),
+        )
+        .map_err(|error| format!("failed to open scoped revision `{revision}`: {error}"))?,
+    );
+    let revision_blobs = tree_project.blob_identities();
+    let project: Arc<dyn Project> = tree_project;
+    crate::analyzer::generated_paths::refresh_project(project.as_ref());
     // Isolate the partial file set while sharing persistent blob facts.
     SearchToolsService::new_manual_scoped_persisted_for_project_with_host_activation_context(
         project,
         options.analyzer_config(),
         options.host_activation,
+        Some(revision_blobs),
     )
 }
 
@@ -215,6 +297,14 @@ pub fn create_cli_tool_service(
         ScopedProjectOptions::default(),
     )
 }
+
+/// Per-file capture limit for CLI git-history overlay sessions.
+///
+/// Matches the default `semantic.max_source_bytes` / extension `source_bytes`
+/// limit (16 MiB) rather than the smaller 1 MiB NUL-payload proof cap, so
+/// ordinary large source files remain indexed while giant or sparse files stay
+/// memory-bounded during tree capture.
+const MAX_CLI_OVERLAY_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn create_cli_tool_service_with_options(
     root: PathBuf,
@@ -260,60 +350,236 @@ pub fn create_cli_tool_service_with_options(
         );
     }
     if overlays.is_empty() {
-        let project = live_subset(&root, sources)?;
+        let (project, _listing_guard) = live_subset(&root, sources)?;
         // Isolate the partial file set while sharing persistent blob facts.
         return SearchToolsService::new_manual_scoped_persisted_for_project_with_host_activation_context(
             project,
             options.analyzer_config(),
             options.host_activation,
+        None,
         );
     }
 
-    let mut rel_paths: BTreeSet<PathBuf> = if sources.is_empty() {
-        collect_workspace_files(&root)
-            .map_err(|err| {
-                format!(
-                    "Failed to enumerate workspace files under {}: {err}",
-                    root.display()
-                )
-            })?
-            .into_iter()
-            .map(|file| file.rel_path().to_path_buf())
-            .collect()
+    let alternates: Vec<PathBuf> = git2::Repository::discover(&root)
+        .ok()
+        .map(|repo| vec![repo.commondir().join("objects")])
+        .unwrap_or_default();
+    let objects = Arc::new(RevisionObjectDatabase::new_ephemeral(&alternates).map_err(
+        |error| format!("failed to open the git history overlay object database: {error}"),
+    )?);
+    let (tree_oid, scope, capture_omissions) = if sources.is_empty() {
+        let capture =
+            SavedDiskCapture::capture(&root, &objects, MAX_CLI_OVERLAY_CAPTURE_BYTES as u64)
+                .map_err(|error| {
+                    format!("failed to capture the workspace for git history overlays: {error}")
+                })?;
+        // Refuse mounting a historical file over an existing live directory or
+        // through a live non-directory ancestor, rather than replacing a whole
+        // directory subtree silently.
+        objects
+            .with_repository(|repo| -> Result<(), String> {
+                let tree = repo
+                    .find_tree(capture.tree_oid.into())
+                    .map_err(|error| format!("failed to open captured workspace tree: {error}"))?;
+                for overlay in &overlays {
+                    if let Ok(entry) = tree.get_path(&overlay.rel_path)
+                        && entry.kind() == Some(git2::ObjectType::Tree)
+                    {
+                        return Err(format!(
+                            "cannot apply git history overlay `{}`: path is a directory in the workspace",
+                            overlay.rel_path.display()
+                        ));
+                    }
+                    for ancestor in overlay.rel_path.ancestors().skip(1) {
+                        if ancestor.as_os_str().is_empty() {
+                            break;
+                        }
+                        if let Ok(entry) = tree.get_path(ancestor)
+                            && entry.kind() != Some(git2::ObjectType::Tree)
+                        {
+                            return Err(format!(
+                                "cannot apply git history overlay `{}`: ancestor `{}` is not a directory in the workspace",
+                                overlay.rel_path.display(),
+                                ancestor.display()
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|error| format!("failed to inspect captured workspace tree: {error}"))??;
+        let mut changes = Vec::with_capacity(overlays.len());
+        for overlay in overlays {
+            let blob_oid = objects
+                .write_blob(overlay.content.as_bytes())
+                .map_err(|error| {
+                    format!(
+                        "failed to write git history overlay `{}`: {error}",
+                        overlay.rel_path.display()
+                    )
+                })?;
+            changes.push(TreeChange::UpsertBlob {
+                rel_path: overlay.rel_path,
+                blob_oid,
+                mode: 0o100644,
+            });
+        }
+        let tree_oid = if changes.is_empty() {
+            capture.tree_oid
+        } else {
+            SyntheticTreeBuilder::build(&objects, Some(capture.tree_oid), &changes)
+                .map_err(|error| format!("failed to apply git history overlays: {error}"))?
+        };
+        (tree_oid, TreeScope::Whole, capture.omissions)
     } else {
-        resolve_sources(&root, sources)?.into_iter().collect()
+        let selected = resolve_sources(&root, sources)?;
+        let mut overlays_by_path: BTreeMap<PathBuf, String> = overlays
+            .into_iter()
+            .map(|overlay| (overlay.rel_path, overlay.content))
+            .collect();
+        let selected_set: BTreeSet<&Path> = selected.iter().map(PathBuf::as_path).collect();
+        for overlay_path in overlays_by_path.keys() {
+            for ancestor in overlay_path.ancestors().skip(1) {
+                if ancestor.as_os_str().is_empty() {
+                    break;
+                }
+                if selected_set.contains(ancestor) {
+                    return Err(format!(
+                        "cannot apply git history overlay `{}`: path conflicts with selected source `{}`",
+                        overlay_path.display(),
+                        ancestor.display()
+                    ));
+                }
+            }
+            if let Some(descendant) = selected_set
+                .range::<Path, _>((std::ops::Bound::Excluded(overlay_path.as_path()), Unbounded))
+                .next()
+                && descendant.starts_with(overlay_path)
+            {
+                return Err(format!(
+                    "cannot apply git history overlay `{}`: path conflicts with selected source `{}`",
+                    overlay_path.display(),
+                    descendant.display()
+                ));
+            }
+        }
+        let mut changes = Vec::with_capacity(selected.len() + overlays_by_path.len());
+        let mut rel_paths = BTreeSet::new();
+        let mut omissions = Vec::new();
+        let max_read_bytes = (MAX_CLI_OVERLAY_CAPTURE_BYTES as u64).saturating_add(1);
+        for rel_path in selected {
+            if let Some(content) = overlays_by_path.remove(&rel_path) {
+                let blob_oid = objects.write_blob(content.as_bytes()).map_err(|error| {
+                    format!(
+                        "failed to write git history overlay `{}`: {error}",
+                        rel_path.display()
+                    )
+                })?;
+                rel_paths.insert(rel_path.clone());
+                changes.push(TreeChange::UpsertBlob {
+                    rel_path,
+                    blob_oid,
+                    mode: 0o100644,
+                });
+                continue;
+            }
+            let display = rel_path.display().to_string();
+            let opened = open_regular_file_beneath(&root, &rel_path)
+                .map_err(|error| format!("failed to read selected source `{display}`: {error}"))?;
+            let mut bytes = Vec::new();
+            opened
+                .take(max_read_bytes)
+                .read_to_end(&mut bytes)
+                .map_err(|error| format!("failed to read selected source `{display}`: {error}"))?;
+            if bytes.len() > MAX_CLI_OVERLAY_CAPTURE_BYTES {
+                omissions.push(WorkspaceFileOmission {
+                    link_target: None,
+                    path: rel_path,
+                    reason: WorkspaceFileOmissionReason::NotSupplied,
+                    bounded: None,
+                });
+                continue;
+            }
+            let blob_oid = objects
+                .write_blob(&bytes)
+                .map_err(|error| format!("failed to store selected source `{display}`: {error}"))?;
+            rel_paths.insert(rel_path.clone());
+            changes.push(TreeChange::UpsertBlob {
+                rel_path,
+                blob_oid,
+                mode: 0o100644,
+            });
+        }
+        for (rel_path, content) in overlays_by_path {
+            let blob_oid = objects.write_blob(content.as_bytes()).map_err(|error| {
+                format!(
+                    "failed to write git history overlay `{}`: {error}",
+                    rel_path.display()
+                )
+            })?;
+            rel_paths.insert(rel_path.clone());
+            changes.push(TreeChange::UpsertBlob {
+                rel_path,
+                blob_oid,
+                mode: 0o100644,
+            });
+        }
+        let tree_oid = SyntheticTreeBuilder::build(&objects, None, &changes)
+            .map_err(|error| format!("failed to build the scoped overlay tree: {error}"))?;
+        (tree_oid, TreeScope::Subset(Arc::new(rel_paths)), omissions)
     };
-    for overlay in &overlays {
-        rel_paths.insert(overlay.rel_path.clone());
-    }
-    let project = Arc::new(
-        FileSetProject::new(root.clone(), rel_paths).with_missing_revision_build_authority(),
-    );
-    let overlay_project = Arc::new(OverlayProject::new(project));
-    install_git_history_overlays(&root, &overlay_project, overlays)?;
-    let project: Arc<dyn Project> = overlay_project;
+    let tree_project = RevisionImageProject::from_tree(
+        objects,
+        tree_oid,
+        root.clone(),
+        scope,
+        HostExternalContext {
+            host_root: Some(root.clone()),
+            host_config_dir: None,
+            ..Default::default()
+        },
+        capture_omissions,
+        Some(root.clone()),
+    )
+    .map_err(|error| format!("failed to open the git history overlay tree: {error}"))?
+    .with_missing_revision_build_authority();
+    let revision_blobs = tree_project.blob_identities();
+    let project: Arc<dyn Project> = Arc::new(tree_project);
+    crate::analyzer::generated_paths::refresh_project(project.as_ref());
     // Isolate the partial file set while sharing persistent blob facts.
     SearchToolsService::new_manual_scoped_persisted_for_project_with_host_activation_context(
         project,
         options.analyzer_config(),
         options.host_activation,
+        Some(revision_blobs),
     )
 }
 
 fn live_filesystem(root: &Path) -> Result<Arc<FilesystemProject>, String> {
-    FilesystemProject::new(root)
-        .map(Arc::new)
-        .map_err(|error| error.to_string())
+    let project = Arc::new(FilesystemProject::new(root).map_err(|error| error.to_string())?);
+    crate::analyzer::generated_paths::refresh_project(project.as_ref());
+    Ok(project)
 }
 
-fn live_subset(root: &Path, sources: &[String]) -> Result<Arc<FileSetProject>, String> {
+fn live_subset(
+    root: &Path,
+    sources: &[String],
+) -> Result<
+    (
+        Arc<FileSetProject>,
+        brokk_bifrost_core::analyzer::project::ConstructionListingGuard,
+    ),
+    String,
+> {
     // Source resolution already pays for the root inventory. Reuse that
     // authority for build discovery without retaining a frozen root inventory
-    // in the source subset.
+    // in the source subset. One listing call supplies the files the selection
+    // resolves against and its delegate's omissions.
     let delegate = live_filesystem(root)?;
-    let inventory = delegate
-        .all_files_shared()
+    let (observed, listing_guard) = delegate
+        .capture_construction_listing()
         .map_err(|error| error.to_string())?;
+    let (inventory, delegate_omissions, _) = observed.listing.clone().into_parts();
     let selected = resolve_sources_in_files(root, sources, &inventory)?;
     #[cfg(test)]
     CONSTRUCTION_HOOK.with(|hook| {
@@ -321,22 +587,91 @@ fn live_subset(root: &Path, sources: &[String]) -> Result<Arc<FileSetProject>, S
             hook();
         }
     });
-    Ok(Arc::new(
-        FileSetProject::new(root, selected).with_project_build(delegate),
+    // The subset inherits the certification of the listing it was selected
+    // from: selection_omissions drops only supplied-but-unselected rows, which
+    // the NotSelected row covers, and keeps every omission that could hide a
+    // delegate entry.
+    let certified = observed.configuration_omissions_complete;
+    let subset = FileSetProject::new(root, selected.clone());
+    let omissions = selection_omissions(
+        root,
+        &inventory,
+        &selected,
+        &delegate_omissions,
+        &subset.analyzer_languages(),
+    );
+    Ok((
+        Arc::new(
+            subset
+                .with_omissions(Arc::new(omissions))
+                .with_project_build(delegate)
+                .with_live_sources_subset()
+                .with_listing_certified(certified),
+        ),
+        listing_guard,
     ))
 }
 
+/// The omissions of a source subset's listing, given the whole-root listing it
+/// was selected from.
+///
+/// The subset's listing is a recorded selection, so every file outside it is
+/// unsupplied by request: it states one [`WorkspaceFileOmissionReason::NotSelected`]
+/// row at the workspace root, after the root listing's own omissions. Even a
+/// complete selection has a different path-absence authority from the root,
+/// so it keeps this row.
+///
+/// A known-path row for a file the root listing supplied but the caller did
+/// not select is outside the requested source domain. A covering language can
+/// still adopt it or read it as build metadata. Drop the row only when every
+/// such present language reads that path as native metadata through the root
+/// build authority. An unselected adopted source, such as a C++ include,
+/// remains unavailable and its row must stay. Hiding rows, rows not supplied
+/// by the root, and rows for selected paths also stay.
+fn selection_omissions(
+    root: &Path,
+    root_inventory: &BTreeSet<ProjectFile>,
+    selected: &[PathBuf],
+    root_omissions: &[WorkspaceFileOmission],
+    present: &BTreeSet<Language>,
+) -> Vec<WorkspaceFileOmission> {
+    // One set for the whole pass: every omission is tested against it.
+    let selected: std::collections::HashSet<&Path> =
+        selected.iter().map(PathBuf::as_path).collect();
+    let mut omissions = Vec::with_capacity(root_omissions.len() + 1);
+    for omission in root_omissions {
+        let unselected =
+            omission_is_supplied_but_unselected(root, root_inventory, &selected, omission);
+        let covered_by_build = unselected
+            && brokk_bifrost_analysis::analyzer::languages::omission_is_native_build_input(
+                omission, present,
+            );
+        if !unselected || !covered_by_build {
+            omissions.push(omission.clone());
+        }
+    }
+    omissions.push(WorkspaceFileOmission {
+        link_target: None,
+        path: PathBuf::new(),
+        reason: WorkspaceFileOmissionReason::NotSelected,
+        bounded: None,
+    });
+    omissions
+}
+
 pub fn resolve_sources(root: &Path, inputs: &[String]) -> Result<Vec<PathBuf>, String> {
-    let workspace_files = collect_workspace_files(root).map_err(|err| {
-        format!(
-            "Failed to enumerate workspace files under {}: {err}",
-            root.display()
-        )
-    })?;
+    let workspace_files = crate::analyzer::generated_paths::collect_workspace_files(root)
+        .map(|listing| listing.files)
+        .map_err(|err| {
+            format!(
+                "Failed to enumerate workspace files under {}: {err}",
+                root.display()
+            )
+        })?;
     resolve_sources_in_files(root, inputs, &workspace_files)
 }
 
-fn resolve_sources_in_files(
+pub(crate) fn resolve_sources_in_files(
     root: &Path,
     inputs: &[String],
     workspace_files: &BTreeSet<ProjectFile>,
@@ -353,7 +688,27 @@ fn resolve_sources_in_files(
             continue;
         }
 
-        let rel = normalize_literal_source_path(trimmed, root)?;
+        // A glob is a pattern over the listing, never a literal path. Do not
+        // probe it as a path: Windows cannot name a file `src/*.java`, so the
+        // probe fails and the view reports `Indeterminate` before expansion.
+        if selector_has_glob_syntax(trimmed) {
+            let pattern = normalize_source_pattern(trimmed, root)?;
+            let glob = Pattern::new(&pattern)
+                .map_err(|err| format!("Invalid source glob `{trimmed}`: {err}"))?;
+            let mut matched_any = false;
+            for workspace_rel in &workspace_rel_paths {
+                if glob.matches(&path_to_source_string(workspace_rel)) {
+                    matched_any = true;
+                    selected.insert(workspace_rel.clone());
+                }
+            }
+            if !matched_any {
+                return Err(format!("source glob `{trimmed}` matched no files"));
+            }
+            continue;
+        }
+
+        let rel = normalize_live_literal_source_path(trimmed, root)?;
         let kind = brokk_bifrost_core::analyzer::project_reads::workspace_path_kind(root, &rel);
         if kind == brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File {
             selected.insert(rel);
@@ -379,22 +734,16 @@ fn resolve_sources_in_files(
                 "source path resolves outside the workspace; it was refused: {trimmed}"
             ));
         }
-
-        if contains_glob_syntax(trimmed) {
-            let pattern = normalize_source_pattern(trimmed, root)?;
-            let glob = Pattern::new(&pattern)
-                .map_err(|err| format!("Invalid source glob `{trimmed}`: {err}"))?;
-            let mut matched_any = false;
-            for workspace_rel in &workspace_rel_paths {
-                if glob.matches(&path_to_source_string(workspace_rel)) {
-                    matched_any = true;
-                    selected.insert(workspace_rel.clone());
-                }
-            }
-            if !matched_any {
-                return Err(format!("source glob `{trimmed}` matched no files"));
-            }
-            continue;
+        // An indeterminate literal stops before the missing fallback: the view
+        // cannot certify what this coordinate is.
+        if kind == WorkspacePathKind::Indeterminate {
+            return Err(format!(
+                "source path `{trimmed}` is unavailable: the workspace cannot determine whether it exists"
+            ));
+        }
+        // A known nonregular leaf is terminal for a file literal.
+        if kind == WorkspacePathKind::Other {
+            return Err(format!("source path is not a regular file: {trimmed}"));
         }
 
         return Err(format!("source path does not exist: {trimmed}"));
@@ -606,11 +955,14 @@ fn verify_resident_selected_roots_with_analyzer(
     cancellation: Option<&CancellationToken>,
 ) -> Result<(), ResidentSelectedRootResolutionError> {
     let membership = analyzer.generation_membership();
-    let (listing_files, listing_omissions) = membership.listing().map_err(|_| {
-        ResidentSelectedRootResolutionError::StaleGeneration(
-            "resident workspace listing is unavailable; update_paths and retry".to_owned(),
-        )
-    })?;
+    let (listing_files, listing_omissions, _) = membership
+        .listing()
+        .map_err(|_| {
+            ResidentSelectedRootResolutionError::StaleGeneration(
+                "resident workspace listing is unavailable; update_paths and retry".to_owned(),
+            )
+        })?
+        .parts();
     if selected_roots.is_empty() {
         return Ok(());
     }
@@ -787,7 +1139,7 @@ fn verify_resident_selected_roots_with_analyzer(
                 ));
             }
             let live_listing = live_listing_cache.get_or_insert_with(|| {
-                brokk_bifrost_core::analyzer::project::collect_workspace_files_with_omissions(root)
+                crate::analyzer::generated_paths::collect_workspace_files(root)
             });
             match live_listing {
                 Ok(live_listing) => {
@@ -825,17 +1177,138 @@ fn verify_resident_selected_roots_with_analyzer(
     Ok(())
 }
 
+/// The pinned tree evidence of one scoped historical view: every tree entry's
+/// exact Git path and mode, plus the regular files the scoped service
+/// admitted. The working tree never participates.
+struct ScopedRevisionAuthority {
+    /// Slash-separated exact Git path -> (mode, object id). Tree-only
+    /// directories, symlinks, gitlinks and opaque entries are retained.
+    entries: BTreeMap<String, (RevisionEntryMode, git2::Oid)>,
+}
+
+impl ScopedRevisionAuthority {
+    fn new(inventory: &[RevisionTreeEntry]) -> Self {
+        let entries = inventory
+            .iter()
+            .filter_map(|entry| {
+                let path = std::str::from_utf8(&entry.path).ok()?;
+                Some((path.to_owned(), (entry.mode, entry.oid)))
+            })
+            .collect();
+        Self { entries }
+    }
+
+    /// The blob id of a regular file of the pinned tree. Source selection
+    /// uses this before the view's admitted set exists; the view's admission
+    /// is the `admitted` set below, filled with the ingested files.
+    fn regular_blob_oid(&self, rel_path: &Path) -> Option<git2::Oid> {
+        let slash = rel_path.to_string_lossy().replace('\\', "/");
+        match self.entries.get(&slash) {
+            Some((RevisionEntryMode::Regular | RevisionEntryMode::Executable, oid)) => Some(*oid),
+            _ => None,
+        }
+    }
+
+    /// The regular files of the pinned tree, slash-separated, for directory
+    /// and glob source evidence.
+    fn regular_files(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|(_, (mode, _))| {
+                matches!(
+                    mode,
+                    RevisionEntryMode::Regular | RevisionEntryMode::Executable
+                )
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// The coordinate's exact slash components, or why it cannot name a Git
+    /// entry.
+    fn slash_coordinate(rel_path: &Path) -> Result<String, WorkspacePathKind> {
+        let mut slash = String::new();
+        for component in rel_path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(part) => {
+                    let Some(part) = part.to_str() else {
+                        return Err(WorkspacePathKind::Indeterminate);
+                    };
+                    if !slash.is_empty() {
+                        slash.push('/');
+                    }
+                    slash.push_str(part);
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(WorkspacePathKind::Refused);
+                }
+            }
+        }
+        Ok(slash)
+    }
+
+    /// The pinned tree's answer for one workspace-relative coordinate, before
+    /// scoped admission: a regular tree file is a file candidate here.
+    fn tree_kind(&self, rel_path: &Path) -> WorkspacePathKind {
+        let slash = match Self::slash_coordinate(rel_path) {
+            Ok(slash) => slash,
+            Err(kind) => return kind,
+        };
+        if slash.is_empty() {
+            return WorkspacePathKind::Directory;
+        }
+        let mut prefix = String::new();
+        for part in slash.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            let leaf = prefix.len() == slash.len();
+            match self.entries.get(prefix.as_str()) {
+                None => return WorkspacePathKind::Absent,
+                Some((RevisionEntryMode::Directory, _)) => {
+                    if leaf {
+                        return WorkspacePathKind::Directory;
+                    }
+                }
+                Some((RevisionEntryMode::Symlink, _)) => return WorkspacePathKind::Refused,
+                Some((RevisionEntryMode::Gitlink | RevisionEntryMode::Unknown(_), _)) => {
+                    return WorkspacePathKind::Indeterminate;
+                }
+                Some((RevisionEntryMode::Regular | RevisionEntryMode::Executable, _)) => {
+                    return if leaf {
+                        WorkspacePathKind::File
+                    } else {
+                        WorkspacePathKind::Absent
+                    };
+                }
+                Some((RevisionEntryMode::Other(_), _)) => {
+                    return if leaf {
+                        WorkspacePathKind::Other
+                    } else {
+                        WorkspacePathKind::Indeterminate
+                    };
+                }
+            }
+        }
+        WorkspacePathKind::Absent
+    }
+}
+
+fn looks_binary(bytes: &[u8]) -> bool {
+    const BINARY_SNIFF_BYTES: usize = 8000;
+    bytes.iter().take(BINARY_SNIFF_BYTES).any(|byte| *byte == 0)
+}
+
 fn resolve_sources_at_revision(
     root: &Path,
     inputs: &[String],
     revision: &str,
+    authority: &ScopedRevisionAuthority,
 ) -> Result<Vec<PathBuf>, String> {
-    let revision_rel_paths: Vec<String> = list_git_files_at_revision(root, revision)?
-        .into_iter()
-        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-        .collect();
-
-    resolve_sources_from_rel_paths(root, inputs, revision, &revision_rel_paths)
+    let revision_rel_paths = authority.regular_files();
+    resolve_sources_from_rel_paths(root, inputs, revision, &revision_rel_paths, authority)
 }
 
 fn resolve_sources_from_rel_paths(
@@ -843,9 +1316,8 @@ fn resolve_sources_from_rel_paths(
     inputs: &[String],
     revision: &str,
     workspace_rel_paths: &[String],
+    authority: &ScopedRevisionAuthority,
 ) -> Result<Vec<PathBuf>, String> {
-    let workspace_rel_set: BTreeSet<&str> =
-        workspace_rel_paths.iter().map(String::as_str).collect();
     let mut selected = BTreeSet::new();
     for input in inputs {
         let trimmed = input.trim();
@@ -853,27 +1325,50 @@ fn resolve_sources_from_rel_paths(
             continue;
         }
 
-        let rel = normalize_literal_source_path(trimmed, root)?;
+        let rel = normalize_historical_source_path(trimmed, root)?;
         let rel_string = rel.to_string_lossy().replace('\\', "/");
-        if workspace_rel_set.contains(rel_string.as_str()) {
-            selected.insert(rel);
-            continue;
-        }
-
-        let prefix_slash = format!("{rel_string}/");
-        let mut matched_any = false;
-        for workspace_rel in workspace_rel_paths {
-            if workspace_rel.starts_with(&prefix_slash) {
-                matched_any = true;
-                selected.insert(PathBuf::from(workspace_rel));
+        match authority.tree_kind(&rel) {
+            WorkspacePathKind::File => {
+                selected.insert(rel);
+                continue;
             }
-        }
-        if matched_any {
-            continue;
+            WorkspacePathKind::Directory => {
+                let prefix_slash = format!("{rel_string}/");
+                let mut matched_any = false;
+                for workspace_rel in workspace_rel_paths {
+                    if workspace_rel.starts_with(&prefix_slash) {
+                        matched_any = true;
+                        selected.insert(PathBuf::from(workspace_rel));
+                    }
+                }
+                if !matched_any {
+                    return Err(format!(
+                        "source directory `{trimmed}` contains no files at git revision `{revision}`"
+                    ));
+                }
+                continue;
+            }
+            // A symlink specified explicitly fails admission with its reason.
+            WorkspacePathKind::Refused => {
+                return Err(format!(
+                    "source path `{trimmed}` is a symbolic link at git revision `{revision}`; it was refused"
+                ));
+            }
+            WorkspacePathKind::Other => {
+                return Err(format!(
+                    "source path `{trimmed}` is not a regular file at git revision `{revision}`"
+                ));
+            }
+            WorkspacePathKind::Indeterminate => {
+                return Err(format!(
+                    "source path `{trimmed}` is unavailable at git revision `{revision}` (a gitlink or opaque entry)"
+                ));
+            }
+            WorkspacePathKind::Absent => {}
         }
 
         if contains_glob_syntax(trimmed) {
-            let pattern = normalize_source_pattern(trimmed, root)?;
+            let pattern = normalize_historical_pattern(trimmed, root)?;
             let glob = Pattern::new(&pattern)
                 .map_err(|err| format!("Invalid source glob `{trimmed}`: {err}"))?;
             let mut matched_any = false;
@@ -891,13 +1386,18 @@ fn resolve_sources_from_rel_paths(
             continue;
         }
 
-        let working_tree_note = if root.join(&rel).is_file() {
+        // The working tree is consulted only to explain the miss, through a
+        // contained root; a refusal or any error means no hint.
+        let in_working_tree = brokk_bifrost_core::contained_read::ContainedRoot::open(root)
+            .and_then(|contained| contained.metadata(&rel))
+            .is_ok_and(|metadata| metadata.is_file() || metadata.is_dir());
+        let hint = if in_working_tree {
             " (path exists in the working tree but not at this revision)"
         } else {
             ""
         };
         return Err(format!(
-            "source path does not exist at git revision `{revision}`: {trimmed}{working_tree_note}"
+            "source path does not exist at git revision `{revision}`: {trimmed}{hint}"
         ));
     }
 
@@ -910,24 +1410,8 @@ fn resolve_sources_from_rel_paths(
     Ok(selected.into_iter().collect())
 }
 
-fn install_git_history_overlays(
-    root: &Path,
-    project: &OverlayProject,
-    overlays: Vec<GitHistoryOverlay>,
-) -> Result<(), String> {
-    for overlay in overlays {
-        let abs_path = root.join(&overlay.rel_path);
-        if !project.set(abs_path.clone(), overlay.content) {
-            return Err(format!(
-                "git history path `{}` is too large for the analyzer overlay",
-                abs_path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn normalize_source_pattern(raw: &str, root: &Path) -> Result<String, String> {
+    crate::mcp_common::admit_windows_path(raw, root)?;
     if looks_like_absolute_path(raw) {
         normalize_relative_path(&normalize_absolute_source_string(raw, root)?)
             .map(|path| path_to_source_string(&path))
@@ -936,7 +1420,113 @@ fn normalize_source_pattern(raw: &str, root: &Path) -> Result<String, String> {
     }
 }
 
+/// A source coordinate under the approved workspace spelling, normalized
+/// lexically: the pinned tree, never the live filesystem, decides what a
+/// historical path is.
+fn normalize_historical_source_path(raw: &str, root: &Path) -> Result<PathBuf, String> {
+    if looks_like_absolute_path(raw) {
+        let raw_norm = raw.replace('\\', "/");
+        let root_norm = root.display().to_string().replace('\\', "/");
+        let relative = crate::mcp_common::strip_workspace_root(&raw_norm, &root_norm)
+            .ok_or_else(|| crate::mcp_common::absolute_path_outside_workspace_error(raw, root))?;
+        return normalize_relative_path(relative);
+    }
+    normalize_relative_path(raw)
+}
+
+/// The glob form of [`normalize_historical_source_path`], with the same
+/// lexical-only rule for absolute patterns.
+fn normalize_historical_pattern(raw: &str, root: &Path) -> Result<String, String> {
+    if looks_like_absolute_path(raw) {
+        let raw_norm = raw.replace('\\', "/");
+        let root_norm = root.display().to_string().replace('\\', "/");
+        let relative = crate::mcp_common::strip_workspace_root(&raw_norm, &root_norm)
+            .ok_or_else(|| crate::mcp_common::absolute_path_outside_workspace_error(raw, root))?;
+        return normalize_relative_path(relative).map(|path| path_to_source_string(&path));
+    }
+    normalize_relative_path(raw).map(|path| path_to_source_string(&path))
+}
+
+// Live explicit sources use the same lexical admission as the contained reader.
+// Immutable revision and resident file sets keep their own membership authority.
+fn normalize_live_literal_source_path(raw: &str, root: &Path) -> Result<PathBuf, String> {
+    // Refuse reserved components before normalization probes the filesystem.
+    #[cfg(windows)]
+    refuse_live_reserved_source(raw, root)?;
+    let relative = normalize_literal_source_path(raw, root)?;
+    #[cfg(windows)]
+    if Path::new(raw).is_absolute() {
+        brokk_bifrost_core::contained_read::refuse_windows_reserved_path(&relative)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(relative)
+}
+
+/// Refuse reserved components in a live source before filesystem access,
+/// checking an unrelatable coordinate whole.
+#[cfg(windows)]
+fn refuse_live_reserved_source(raw: &str, root: &Path) -> Result<(), String> {
+    // Verbatim paths treat `/` as a literal, but live admission treats it as a
+    // separator. Check the spelling downstream will use; casing and `..` stay.
+    let normalized;
+    let path = Path::new(raw);
+    let checked = if raw.contains('/')
+        && matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+        ) {
+        normalized = raw.replace('/', "\\");
+        Path::new(&normalized)
+    } else {
+        path
+    };
+    let coordinate = if let Some(Component::Prefix(prefix)) = checked.components().next()
+        && let std::path::Prefix::DeviceNS(name) = prefix.kind()
+        && brokk_bifrost_core::contained_read::windows_reserved_component(name)
+    {
+        Path::new(name)
+    } else {
+        strip_lexical_windows_root(checked, root).unwrap_or(checked)
+    };
+    brokk_bifrost_core::contained_read::refuse_windows_reserved_path(coordinate)
+        .map_err(|error| format!("source path `{raw}` was refused: {error}"))
+}
+
+/// The components of `path` below `root`, matching root coordinates.
+/// Verbatim drive and UNC prefixes denote the same root as their ordinary form.
+#[cfg(windows)]
+fn strip_lexical_windows_root<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    let mut path_components = path.components();
+    let mut root_components = root.components();
+    let (Some(Component::Prefix(path_prefix)), Some(Component::Prefix(root_prefix))) =
+        (path_components.next(), root_components.next())
+    else {
+        return None;
+    };
+    if ordinary_prefix(path_prefix.kind()) != ordinary_prefix(root_prefix.kind()) {
+        return None;
+    }
+    for root_component in root_components {
+        if path_components.next()?.as_os_str() != root_component.as_os_str() {
+            return None;
+        }
+    }
+    Some(path_components.as_path())
+}
+
+#[cfg(windows)]
+fn ordinary_prefix<'a>(prefix: std::path::Prefix<'a>) -> std::path::Prefix<'a> {
+    use std::path::Prefix;
+    match prefix {
+        Prefix::VerbatimDisk(drive) => Prefix::Disk(drive),
+        Prefix::VerbatimUNC(server, share) => Prefix::UNC(server, share),
+        prefix => prefix,
+    }
+}
+
 fn normalize_literal_source_path(raw: &str, root: &Path) -> Result<PathBuf, String> {
+    crate::mcp_common::admit_windows_path(raw, root)?;
+    crate::mcp_common::before_path_probe();
     if looks_like_absolute_path(raw) {
         let abs = Path::new(raw);
         let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
@@ -1013,6 +1603,9 @@ fn normalize_relative_path(raw: &str) -> Result<PathBuf, String> {
 fn looks_like_absolute_path(raw: &str) -> bool {
     Path::new(raw).is_absolute() || is_windows_absolute_path(raw)
 }
+
+#[cfg(test)]
+mod selection_tests;
 
 #[cfg(test)]
 mod host_activation_tests {
@@ -1356,7 +1949,10 @@ mod host_activation_tests {
         let analyzer = snapshot.analyzer();
         let file = ProjectFile::new(&root, rel.as_path());
         let projected = ingest_source_bytes(rel.as_path(), bytes).unwrap();
-        assert_eq!(projected.kind(), SourceIngestionKind::Projected);
+        assert_eq!(
+            projected.kind(),
+            crate::analyzer::SourceIngestionKind::Projected
+        );
         assert!(analyzer.owns_source_file(&file));
         assert_eq!(
             analyzer.indexed_blob_oid(&file),
@@ -1453,7 +2049,7 @@ mod host_activation_tests {
                 .generation_membership()
                 .listing()
                 .unwrap()
-                .0
+                .files()
                 .contains(&file)
         );
         assert!(analyzer.owns_source_file(&file));
@@ -1661,5 +2257,335 @@ mod host_activation_tests {
             ),
             Err(ResidentSelectedRootResolutionError::StaleGeneration(_))
         ));
+    }
+
+    #[test]
+    #[hardwon(
+        "09c2303fb80f: scoped revisions admitted projected binary source but could not read it"
+    )]
+    fn historical_scope_serves_projected_source_with_its_blob_identity() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        let packed = b"<?php function from_packed() { $x = 'a\0\xffb'; }\n";
+        let valid = b"<?php function from_nul() { $x = 'a\0b'; }\n";
+        let exact = b"<?php function exact() { return 1; }\n";
+        for (name, bytes) in [
+            ("packed.php", packed.as_slice()),
+            ("valid.php", valid.as_slice()),
+            ("exact.php", exact.as_slice()),
+        ] {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        let projected = ingest_source_bytes(Path::new("packed.php"), packed).unwrap();
+        assert_eq!(projected.kind(), SourceIngestionKind::Projected);
+        let projected_text = projected.into_string();
+        let projected_oid =
+            git2::Oid::hash_object(git2::ObjectType::Blob, projected_text.as_bytes()).unwrap();
+        assert_ne!(
+            projected_oid,
+            git2::Oid::hash_object(git2::ObjectType::Blob, packed).unwrap()
+        );
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("Test", "test@example.com").unwrap();
+        let revision = repo
+            .commit(Some("HEAD"), &signature, &signature, "sources", &tree, &[])
+            .unwrap()
+            .to_string();
+        let scoped = create_scoped_service(
+            root.clone(),
+            &["packed.php".into(), "valid.php".into(), "exact.php".into()],
+            Some(&revision),
+        )
+        .unwrap();
+        let snapshot = scoped.analyzer_snapshot().unwrap();
+        let analyzer = snapshot.analyzer();
+        let project = analyzer.project();
+        let packed_file = ProjectFile::new(root.clone(), "packed.php");
+        let exact_file = ProjectFile::new(root.clone(), "exact.php");
+        assert!(project.all_files().unwrap().contains(&packed_file));
+        assert_eq!(project.read_source(&packed_file).unwrap(), projected_text);
+        assert_eq!(
+            project.read_disk_bytes(&packed_file).unwrap(),
+            projected_text.as_bytes()
+        );
+        assert_eq!(
+            project.read_source_snapshot(&packed_file).unwrap().oid(),
+            projected_oid
+        );
+        assert_eq!(analyzer.indexed_blob_oid(&packed_file), Some(projected_oid));
+        assert_eq!(
+            analyzer.indexed_blob_oid(&exact_file),
+            Some(git2::Oid::hash_object(git2::ObjectType::Blob, exact).unwrap())
+        );
+        let names: BTreeSet<_> = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .map(|unit| unit.short_name().to_owned())
+            .collect();
+        assert!(names.contains("from_packed"), "{names:?}");
+        assert!(names.contains("exact"), "{names:?}");
+    }
+
+    #[test]
+    fn historical_explicit_sources_override_bifrostignore() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join(".bifrostignore"), "src/hidden.rs\n").unwrap();
+        std::fs::write(
+            root.join("src/hidden.rs"),
+            "pub fn explicitly_selected() {}\n",
+        )
+        .unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new(".bifrostignore")).unwrap();
+        index.add_path(Path::new("src/hidden.rs")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("Test", "test@example.com").unwrap();
+        let revision = repo
+            .commit(Some("HEAD"), &signature, &signature, "sources", &tree, &[])
+            .unwrap()
+            .to_string();
+        let scoped = create_scoped_service(
+            root.clone(),
+            &[".bifrostignore".into(), "src/hidden.rs".into()],
+            Some(&revision),
+        )
+        .unwrap();
+        let snapshot = scoped.analyzer_snapshot().unwrap();
+        let analyzer = snapshot.analyzer();
+        let file = ProjectFile::new(root.clone(), "src/hidden.rs");
+        let project = analyzer.project();
+        assert!(
+            project
+                .analyzable_files(Language::Rust)
+                .unwrap()
+                .contains(&file)
+        );
+        assert!(!project.is_bifrostignored(file.rel_path()).unwrap());
+        let names: BTreeSet<_> = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .map(|unit| unit.short_name().to_owned())
+            .collect();
+        assert!(names.contains("explicitly_selected"), "{names:?}");
+        let whole = RevisionImageProject::from_tree(
+            Arc::new(RevisionObjectDatabase::new(&repo, &[])),
+            tree.id().into(),
+            root,
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert!(whole.is_bifrostignored(file.rel_path()).unwrap());
+        assert!(
+            !whole
+                .analyzable_files(Language::Rust)
+                .unwrap()
+                .contains(&file)
+        );
+    }
+
+    #[test]
+    fn scoped_revision_project_reads_pinned_bytes_over_warm_live_store() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let commit_all = |message: &str| -> String {
+            let mut index = repo.index().unwrap();
+            index
+                .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+                .unwrap();
+            index.write().unwrap();
+            let tree_id = index.write_tree().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            let parents: Vec<git2::Commit<'_>> = repo
+                .head()
+                .ok()
+                .and_then(|head| head.peel_to_commit().ok())
+                .into_iter()
+                .collect();
+            let parent_refs: Vec<&git2::Commit<'_>> = parents.iter().collect();
+            repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parent_refs)
+                .unwrap()
+                .to_string()
+        };
+
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn from_history() {}\n").unwrap();
+        let first_rev = commit_all("first");
+
+        std::fs::write(root.join("src/lib.rs"), "pub fn from_live() {}\n").unwrap();
+        let _second_rev = commit_all("second");
+
+        // Warm the persistent store with the live working tree first.
+        let live_service = SearchToolsService::new_one_shot(root.clone()).unwrap();
+        let live_snapshot = live_service.analyzer_snapshot().unwrap();
+        let live_names: BTreeSet<String> = live_snapshot
+            .analyzer()
+            .get_all_declarations()
+            .into_iter()
+            .map(|unit| unit.short_name().to_owned())
+            .collect();
+        assert!(live_names.contains("from_live"), "{live_names:?}");
+        drop(live_snapshot);
+        drop(live_service);
+
+        // Remove the live file after warming the store. The pinned session
+        // must derive both bytes and identity from the first revision.
+        std::fs::remove_file(root.join("src/lib.rs")).unwrap();
+        let scoped =
+            create_scoped_service(root.clone(), &["src/lib.rs".to_string()], Some(&first_rev))
+                .unwrap();
+        let snapshot = scoped.analyzer_snapshot().unwrap();
+        let project = snapshot.analyzer().project();
+        let file = ProjectFile::new(&root, "src/lib.rs");
+        assert_eq!(
+            project.read_source(&file).unwrap(),
+            "pub fn from_history() {}\n"
+        );
+        assert_eq!(
+            snapshot.analyzer().indexed_blob_oid(&file),
+            Some(
+                git2::Oid::hash_object(git2::ObjectType::Blob, b"pub fn from_history() {}\n")
+                    .unwrap()
+            )
+        );
+        let hist_names: BTreeSet<String> = snapshot
+            .analyzer()
+            .get_all_declarations()
+            .into_iter()
+            .map(|unit| unit.short_name().to_owned())
+            .collect();
+        assert!(
+            hist_names.contains("from_history") && !hist_names.contains("from_live"),
+            "historical scoped analyzer must index committed bytes, got {hist_names:?}"
+        );
+    }
+
+    #[test]
+    fn cli_tool_service_bounds_oversized_selected_source_reads_with_overlays() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/small.rs"), "pub fn on_disk() {}\n").unwrap();
+        // A valid NUL-free source file larger than the 1 MiB NUL-payload proof
+        // limit (MAX_SOURCE_BYTES) must still be preserved and indexed.
+        let mut large_valid = String::with_capacity(MAX_SOURCE_BYTES + 65_536);
+        while large_valid.len() <= MAX_SOURCE_BYTES + 16_384 {
+            large_valid.push_str("// padding line to exceed one megabyte cleanly\n");
+        }
+        large_valid.push_str("pub fn from_large_valid() {}\n");
+        std::fs::write(root.join("src/large_valid.rs"), &large_valid).unwrap();
+        let huge = std::fs::File::create(root.join("src/huge.rs")).unwrap();
+        huge.set_len((MAX_CLI_OVERLAY_CAPTURE_BYTES + 4096) as u64)
+            .unwrap();
+
+        let service = create_cli_tool_service(
+            root.clone(),
+            "search_symbols",
+            &serde_json::json!({}),
+            &[
+                "src/small.rs".to_string(),
+                "src/large_valid.rs".to_string(),
+                "src/huge.rs".to_string(),
+            ],
+            vec![GitHistoryOverlay {
+                rel_path: PathBuf::from("src/small.rs"),
+                content: "pub fn from_overlay() {}\n".to_string(),
+            }],
+        )
+        .expect("oversized selected source must be omitted rather than exhausting memory");
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let names: BTreeSet<String> = snapshot
+            .analyzer()
+            .get_all_declarations()
+            .into_iter()
+            .map(|unit| unit.short_name().to_owned())
+            .collect();
+        assert!(names.contains("from_overlay"), "{names:?}");
+        assert!(
+            names.contains("from_large_valid"),
+            "valid >1 MiB source must stay indexed: {names:?}"
+        );
+        assert!(!names.contains("on_disk"), "{names:?}");
+
+        let listing = snapshot
+            .analyzer()
+            .project()
+            .all_files_with_omissions()
+            .unwrap();
+        let (files, omissions) = (listing.files(), listing.omissions());
+        assert!(
+            files
+                .iter()
+                .all(|file| file.rel_path() != Path::new("src/huge.rs")),
+            "oversized file must not be admitted as a live source: {files:?}"
+        );
+        assert!(
+            omissions
+                .iter()
+                .any(|omission| omission.path == Path::new("src/huge.rs")
+                    && omission.reason == WorkspaceFileOmissionReason::NotSupplied),
+            "oversized file must be recorded as a listing omission: {omissions:?}"
+        );
+    }
+
+    #[test]
+    fn cli_tool_service_refuses_history_overlay_over_live_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src/pkg")).unwrap();
+        std::fs::write(root.join("src/pkg/mod.rs"), "pub fn live_child() {}\n").unwrap();
+
+        let err = match create_cli_tool_service(
+            root.clone(),
+            "search_symbols",
+            &serde_json::json!({}),
+            &[],
+            vec![GitHistoryOverlay {
+                rel_path: PathBuf::from("src/pkg"),
+                content: "pub fn old_file() {}\n".to_string(),
+            }],
+        ) {
+            Ok(_) => panic!("history overlay over a live directory must be refused"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("directory"),
+            "expected directory refusal error, got: {err}"
+        );
+
+        let scoped_err = match create_cli_tool_service(
+            root,
+            "search_symbols",
+            &serde_json::json!({}),
+            &["src/pkg/mod.rs".to_string()],
+            vec![GitHistoryOverlay {
+                rel_path: PathBuf::from("src/pkg"),
+                content: "pub fn old_file() {}\n".to_string(),
+            }],
+        ) {
+            Ok(_) => panic!("scoped history overlay colliding with directory must be refused"),
+            Err(err) => err,
+        };
+        assert!(
+            scoped_err.contains("conflicts with selected source"),
+            "expected path conflict refusal error, got: {scoped_err}"
+        );
     }
 }

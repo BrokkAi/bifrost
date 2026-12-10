@@ -5,7 +5,7 @@ use super::resolution_selection::{
 use super::rust_unit_summaries::RustSummaryCurrentness;
 use super::*;
 
-/// `{subjects}`, `{impls}` and `{rust_digest}` are shared by the children
+/// `{subjects}` and `{impls}` are shared by the children
 /// statement, its incompleteness statement and its owner statement.
 fn render(template: &str) -> String {
     template
@@ -14,12 +14,6 @@ fn render(template: &str) -> String {
             include_str!("rust_impl_children_subjects.sql"),
         )
         .replace("{impls}", include_str!("rust_impl_children_impls.sql"))
-        .replace(
-            "{rust_digest}",
-            &lower_hex_string(&super::surface_relations::list_digest(
-                super::surface_relations::RUST_RELATIONS,
-            )),
-        )
 }
 
 #[doc(hidden)]
@@ -52,10 +46,7 @@ pub struct RustImplChildRow {
     pub impl_owner_module_path: Option<String>,
 }
 
-/// Selected declaration placements for one Rust source file.
-#[doc(hidden)]
-pub type RustFilePlacements =
-    Arc<Vec<rust_crates::declaration_placements::RustDeclarationPlacement>>;
+pub use brokk_bifrost_store_api::rust_crates::RustFilePlacements;
 
 /// The subject and contributing impl publications, for admission by
 /// currentness. Takes the first nine parameters of [`sql`].
@@ -312,9 +303,10 @@ fn read_impl_child_gaps(
     )?)
 }
 
-/// The children and whether more may exist that the selected summaries cannot attribute.
+/// The candidate rows and whether more may exist that the selected summaries cannot attribute.
+/// The `AnalyzerStoreRustGoApi::rust_impl_children` capability hydrates them into the storage-neutral `RustImplChildren`.
 #[doc(hidden)]
-pub struct RustImplChildren {
+pub struct RustImplChildCandidates {
     pub rows: Vec<RustImplChildRow>,
     pub placements_by_path: HashMap<String, Option<RustFilePlacements>>,
     pub placement_reads: Vec<crate::analyzer::semantic::read_ledger::ReadKey>,
@@ -329,7 +321,7 @@ impl AnalyzerStore {
     /// makes the answer incomplete and does not take a place under `limit`.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     #[doc(hidden)]
-    pub fn rust_impl_children<A: StoreLanguageAdapter>(
+    pub fn rust_impl_child_candidates<A: StoreLanguageAdapter + ?Sized>(
         &self,
         oid: Oid,
         generation: GenerationId,
@@ -337,9 +329,9 @@ impl AnalyzerStore {
         adapter: &A,
         owner: &CodeUnit,
         limit: usize,
-    ) -> Result<RustImplChildren> {
+    ) -> Result<RustImplChildCandidates> {
         let Some(fq) = prepare_unit_fq(adapter, owner, "")? else {
-            return Ok(RustImplChildren {
+            return Ok(RustImplChildCandidates {
                 rows: Vec::new(),
                 placements_by_path: HashMap::default(),
                 placement_reads: Vec::new(),
@@ -360,7 +352,7 @@ impl AnalyzerStore {
             fq.package_tail_segments,
             fq.exact_tail,
         );
-        let withheld = RustImplChildren {
+        let withheld = RustImplChildCandidates {
             rows: Vec::new(),
             placements_by_path: HashMap::default(),
             placement_reads: Vec::new(),
@@ -487,12 +479,14 @@ impl AnalyzerStore {
         if subject_withheld || nominal_missing_from_subjects {
             return Ok(withheld);
         }
+        let roster_incomplete =
+            super::rust_roster_state(conn, snapshot)? == super::RustRosterState::Unpublished;
         if !subject_named {
-            return Ok(RustImplChildren {
+            return Ok(RustImplChildCandidates {
                 rows: Vec::new(),
                 placements_by_path: HashMap::default(),
                 placement_reads: Vec::new(),
-                incomplete: false,
+                incomplete: roster_incomplete || impl_withheld,
             });
         }
         let rows = if admitted_impls.is_empty() {
@@ -511,6 +505,7 @@ impl AnalyzerStore {
         };
         let mut placements_by_path = HashMap::default();
         let mut placement_reads = Vec::new();
+        let mut placement_incomplete = false;
         for row in &rows {
             let rel_path = &row.candidate.rel_path;
             if placements_by_path.contains_key(rel_path) {
@@ -529,16 +524,19 @@ impl AnalyzerStore {
                     Some(placements)
                 }
                 Some(rust_crates::declaration_placements::RustFilePlacementRead::Gap) | None => {
+                    placement_incomplete = true;
                     None
                 }
             };
             placements_by_path.insert(rel_path.clone(), entry);
         }
-        Ok(RustImplChildren {
+        Ok(RustImplChildCandidates {
             rows,
             placements_by_path,
             placement_reads,
-            incomplete: impl_withheld
+            incomplete: roster_incomplete
+                || placement_incomplete
+                || impl_withheld
                 || read_impl_child_gaps(conn, &subject, owner_unit_key, owner_module_path)?,
         })
     }
@@ -586,11 +584,11 @@ mod tests {
             let plan = plan_of("rust_impl_children", state);
             for expected in [
                 // trait impls: the subject's (unit, module, identity)
-                "rust_resolution_unit_summary_trait_endpoints_target (target_unit_key=? AND target_module_path=? AND target_identity_id=?",
+                "rust_resolution_unit_summary_trait_endpoints_surface_target (target_unit_key=? AND target_module_path=? AND target_identity_id=?",
                 // inherent impls in the subject's unit: (summary, member, site)
-                "rust_summary_inherent_local_subject (summary_id=? AND subject_member_ordinal=? AND subject_site=?)",
+                "rust_summary_inherent_surface_local_subject (summary_id=? AND subject_member_ordinal=? AND subject_site_surface_ordinal=?)",
                 // inherent impls whose subject is another unit's name form
-                "rust_summary_inherent_subject (subject_unit_key=? AND subject_module_path=? AND subject_kind=? AND subject_namespace=? AND subject_name=? AND subject_origin=?",
+                "rust_summary_inherent_surface_subject (subject_unit_key=? AND subject_module_path=? AND subject_kind=? AND subject_namespace=? AND subject_name=? AND subject_origin=?",
             ] {
                 assert!(
                     plan.iter().any(|step| step.contains(expected)),
@@ -609,17 +607,20 @@ mod tests {
                         && !step.contains(" topology ")
                         && !step.contains(" reconciliation ")
                         && !(step.starts_with("SCAN")
-                            && (step.contains("rust_resolution_unit_summary_trait_endpoints")
-                                || step.contains("rust_resolution_unit_summary_inherent_impls"))),
+                            && (step
+                                .contains("rust_resolution_unit_summary_trait_endpoints_surface")
+                                || step.contains(
+                                    "rust_resolution_unit_summary_inherent_impls_surface"
+                                ))),
                     "{state:?}: {step}: {plan:?}"
                 );
             }
             // The owner statement seeks the same impl rows.
             let owners = plan_of("rust_impl_children_owners", state);
             for expected in [
-                "rust_resolution_unit_summary_trait_endpoints_target (target_unit_key=? AND target_module_path=? AND target_identity_id=?",
-                "rust_summary_inherent_local_subject (summary_id=? AND subject_member_ordinal=? AND subject_site=?)",
-                "rust_summary_inherent_subject (subject_unit_key=? AND subject_module_path=? AND subject_kind=? AND subject_namespace=? AND subject_name=? AND subject_origin=?",
+                "rust_resolution_unit_summary_trait_endpoints_surface_target (target_unit_key=? AND target_module_path=? AND target_identity_id=?",
+                "rust_summary_inherent_surface_local_subject (summary_id=? AND subject_member_ordinal=? AND subject_site_surface_ordinal=?)",
+                "rust_summary_inherent_surface_subject (subject_unit_key=? AND subject_module_path=? AND subject_kind=? AND subject_namespace=? AND subject_name=? AND subject_origin=?",
             ] {
                 assert!(
                     owners.iter().any(|step| step.contains(expected)),
@@ -638,11 +639,11 @@ mod tests {
             for expected in [
                 "SEARCH reach USING COVERING INDEX selected_rust_unit_closure_dependents (summary_id=?",
                 "SEARCH impl_unit USING INDEX selected_rust_unit_summaries_key (unit_key=?",
-                "SEARCH unresolved USING INDEX rust_resolution_unit_summary_trait_endpoints_impl (summary_id=?",
-                "SEARCH unresolved_inherent USING COVERING INDEX rust_summary_unresolved_inherent_declaration (summary_id=?",
-                "rust_resolution_unit_summary_trait_endpoints_target (target_unit_key=? AND target_module_path=? AND target_identity_id=?",
-                "rust_resolution_unit_summary_trait_endpoints_unresolved (endpoint_role=? AND unresolved_spelling=?",
-                "rust_summary_inherent_subject (subject_unit_key=? AND subject_module_path=? AND subject_kind=? AND subject_namespace=? AND subject_name=? AND subject_origin=?",
+                "SEARCH unresolved USING INDEX rust_resolution_unit_summary_trait_endpoints_surface_impl (summary_id=?",
+                "SEARCH unresolved_inherent USING COVERING INDEX rust_summary_unresolved_inherent_surface_declaration (summary_id=?",
+                "rust_resolution_unit_summary_trait_endpoints_surface_target (target_unit_key=? AND target_module_path=? AND target_identity_id=?",
+                "rust_resolution_unit_summary_trait_endpoints_surface_unresolved (endpoint_role=? AND unresolved_spelling=?",
+                "rust_summary_inherent_surface_subject (subject_unit_key=? AND subject_module_path=? AND subject_kind=? AND subject_namespace=? AND subject_name=? AND subject_origin=?",
             ] {
                 assert!(
                     gaps.iter().any(|step| step.contains(expected)),

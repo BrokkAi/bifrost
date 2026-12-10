@@ -2,14 +2,14 @@
 
 use crate::analyzer::semantic::{
     CallBinding, CallBindings, ControlContinuation, ControlEdgeKind, EvidenceCompleteness,
-    IcfgProvider, LogicalIncompleteSubject, OracleLimits, PointerAccess, PointerAccessWidth,
-    PointerAlias, PointerByteOffset, PointerIncompleteReason, PointerInvalidation,
-    PointerInvalidationTarget, PointerOrigin, PointerOriginId, PointerOriginKind,
-    PointerRelationStrength, ProcedureHandle, ProcedurePortHandle, ProcedurePortKind,
-    ProcedureSemantics, ProgramPointHandle, ProgramPointId, ProofStatus, ScopeEndAt, ScopeEndFact,
-    SemanticBudget, SemanticEffect, SemanticIncompleteReason, SemanticPlace, SemanticValueKind,
-    ValueFlowEndpoint, ValueFlowKind, ValueFlowRelation, ValueFlowRelationKind, ValueFlowSnapshot,
-    ValueId,
+    IcfgProvider, LogicalIncompleteSubject, OracleLimits, PointerAccess, PointerAccessKind,
+    PointerAccessWidth, PointerAlias, PointerByteOffset, PointerIncompleteReason,
+    PointerInvalidation, PointerInvalidationCause, PointerInvalidationTarget, PointerOrigin,
+    PointerOriginId, PointerOriginKind, PointerRelationStrength, ProcedureHandle,
+    ProcedurePortHandle, ProcedurePortKind, ProcedureSemantics, ProgramPointHandle, ProgramPointId,
+    ProofStatus, ScopeEndAt, ScopeEndFact, SemanticBudget, SemanticEffect,
+    SemanticIncompleteReason, SemanticPlace, SemanticValueKind, ValueFlowEndpoint, ValueFlowKind,
+    ValueFlowRelation, ValueFlowRelationKind, ValueFlowSnapshot, ValueId,
 };
 use crate::analyzer::{Language, LanguageDialect};
 use crate::dataflow::{DataflowRequest, IcfgSolveInput, WitnessRetentionLimits};
@@ -19,90 +19,19 @@ use super::plan::{MAX_VALUE_FLOW_RELATIONS, MAX_VALUE_FLOW_SINKS, MAX_VALUE_FLOW
 use super::{
     ValueFlowCarrier, ValueFlowEdgeKillSpec, ValueFlowEventKey, ValueFlowEventKind, ValueFlowInput,
     ValueFlowObservationPhase, ValueFlowPlan, ValueFlowPlanError, ValueFlowSinkId,
-    ValueFlowSinkSpec, ValueFlowSolveError, ValueFlowSourceId, ValueFlowSourceSpec,
-    ValueFlowSources, ValueFlowSummaryResult, identity_alias_closure,
+    ValueFlowSinkSpec, ValueFlowSolveError, ValueFlowSourceId, ValueFlowSourceListId,
+    ValueFlowSourceSpec, ValueFlowSources, ValueFlowSummaryResult,
     solve_value_flow_summaries_on_snapshot,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PointerBounds {
-    InBounds,
-    OutOfBounds,
-    MayBeOutOfBounds,
-    Incomplete(PointerIncompleteReason),
-}
+pub use brokk_bifrost_flow_api::value_flow::pointer::{
+    PointerBounds, PointerInvalidationWitness, PointerProvenanceAccess,
+    PointerProvenanceAdditionalFacts, PointerProvenanceOrigin, PointerScopeEndWitness,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PointerInvalidationWitness {
-    pub procedure: ProcedureHandle,
-    pub invalidation: PointerInvalidation,
-    pub path_status: super::ValueFlowMayStatus,
-}
+mod sink_barrier;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PointerScopeEndWitness {
-    pub procedure: ProcedureHandle,
-    pub scope_end: ScopeEndFact,
-    pub path_status: super::ValueFlowMayStatus,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PointerProvenanceOrigin {
-    pub procedure: ProcedureHandle,
-    pub origin: PointerOrigin,
-    pub byte_offset: PointerByteOffset,
-    pub strength: PointerRelationStrength,
-    pub bounds: PointerBounds,
-    pub invalidations_before: Vec<PointerInvalidationWitness>,
-    pub scope_ends_before: Vec<PointerScopeEndWitness>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PointerProvenanceAccess {
-    pub procedure: ProcedureHandle,
-    pub access: PointerAccess,
-    pub origins: Vec<PointerProvenanceOrigin>,
-    pub incomplete_reasons: Vec<PointerIncompleteReason>,
-}
-
-/// Query-local pointer facts supplied by a language-specific analyzer after
-/// applying active semantic models to persisted structural facts.
-#[derive(Debug, Default)]
-pub struct PointerProvenanceAdditionalFacts {
-    pub origins: Vec<(ProcedureHandle, PointerOrigin)>,
-    pub aliases: Vec<(ProcedureHandle, PointerAlias)>,
-    pub invalidations: Vec<(ProcedureHandle, PointerInvalidation)>,
-}
-
-impl PointerProvenanceAccess {
-    pub fn is_complete(&self) -> bool {
-        self.incomplete_reasons.is_empty()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct PointerProvenanceResult {
-    accesses: Box<[PointerProvenanceAccess]>,
-    flow: ValueFlowSummaryResult,
-}
-
-impl PointerProvenanceResult {
-    pub fn accesses(&self) -> &[PointerProvenanceAccess] {
-        &self.accesses
-    }
-
-    pub const fn value_flow(&self) -> &ValueFlowSummaryResult {
-        &self.flow
-    }
-
-    pub fn is_complete(&self) -> bool {
-        self.flow.is_complete()
-            && self
-                .accesses
-                .iter()
-                .all(PointerProvenanceAccess::is_complete)
-    }
-}
+pub use brokk_bifrost_flow_lib::engine::PointerProvenanceResult;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct OriginIdentity {
@@ -190,9 +119,18 @@ pub struct PointerProvenancePlan {
     storage_by_procedure:
         HashMap<crate::analyzer::semantic::DurableProcedureKey, PointerStorageIndex>,
     pointer_transitions: PointerTransitions,
+    barrier_out_at_sinks: bool,
 }
 
 impl PointerProvenancePlan {
+    /// Report an invalidation only at the first eligible sink on each path
+    /// (CodeQL's outgoing sink barrier). The sink set is source independent;
+    /// the default keeps ordinary propagation.
+    pub fn with_barrier_out_at_sinks(mut self, enabled: bool) -> Self {
+        self.barrier_out_at_sinks = enabled;
+        self
+    }
+
     pub fn try_new(
         root: ProcedureHandle,
         snapshots: Vec<ValueFlowInput<ValueFlowSnapshot>>,
@@ -451,6 +389,13 @@ impl PointerProvenancePlan {
                 let CallBinding::NormalReturn { formal, result, .. } = binding else {
                     continue;
                 };
+                if call_bindings
+                    .port_step(crate::analyzer::semantic::CallBindingPort::Result(result))
+                    .incomplete
+                    .is_some()
+                {
+                    continue;
+                }
                 if formal.kind() != ProcedurePortKind::NormalReturn {
                     continue;
                 }
@@ -563,6 +508,10 @@ impl PointerProvenancePlan {
                 .or_default()
                 .insert(call_bindings.callee().durable_key());
         }
+        let mut writebacks_by_procedure = HashMap::<
+            ProcedureKey,
+            brokk_bifrost_flow_lib::value_flow::SelfAddressedWritebacks,
+        >::default();
         let mut called_procedures_by_caller =
             HashMap::<ProcedureKey, HashSet<ProcedureKey>>::default();
         for (fact_index, fact) in lifecycle.iter().take(initial_lifecycle_len).enumerate() {
@@ -578,7 +527,13 @@ impl PointerProvenancePlan {
             if !invalidation_reaches_normal_exit(procedure, row.point) {
                 continue;
             }
-            let formal_kinds = formal_kinds_reaching_pointer(procedure, *pointer);
+            let formal_kinds = formal_kinds_reaching_pointer(
+                procedure,
+                *pointer,
+                writebacks_by_procedure
+                    .entry(procedure.durable_key())
+                    .or_default(),
+            );
             if formal_kinds.is_empty() {
                 continue;
             }
@@ -698,6 +653,8 @@ impl PointerProvenancePlan {
 
         let mut edge_kills = Vec::new();
         let mut candidates_by_pointer = HashMap::default();
+        // Sources of reinitializable drops, by the pointer binding they anchor to.
+        let mut dropped_sources = HashMap::<PointerValueKey, Vec<ValueFlowSourceId>>::default();
         for (fact_index, fact) in lifecycle.iter().enumerate() {
             if matches!(
                 fact,
@@ -720,7 +677,7 @@ impl PointerProvenancePlan {
                 // that same carrier, including through actual/formal bindings.
                 for (alias_index, alias) in aliases.iter().enumerate() {
                     let trigger = alias.trigger_id;
-                    append_lifecycle_source(
+                    let id = append_lifecycle_source(
                         fact,
                         fact_index,
                         alias_index,
@@ -730,6 +687,12 @@ impl PointerProvenancePlan {
                         &mut source_metadata,
                         &mut edge_kills,
                     )?;
+                    if drop_is_reinitializable(fact) {
+                        dropped_sources
+                            .entry((procedure.durable_key(), pointer))
+                            .or_default()
+                            .push(id);
+                    }
                 }
                 continue;
             }
@@ -757,7 +720,7 @@ impl PointerProvenancePlan {
                     .entry(candidate_key)
                     .or_insert_with(|| {
                         let seeds = std::iter::once(alias.alias.pointer).collect();
-                        let mut candidates = identity_alias_closure(procedure.semantics(), &seeds)
+                        let mut candidates = brokk_bifrost_flow_lib::value_flow::identity_alias_closure_with_writebacks(procedure.semantics(), &seeds, writebacks_by_procedure.entry(procedure.durable_key()).or_default())
                             .into_iter()
                             .collect::<Vec<_>>();
                         candidates.sort_unstable();
@@ -778,6 +741,50 @@ impl PointerProvenancePlan {
             }
         }
 
+        // A write that initializes without dropping clears a dropped-pointee
+        // fact only on the exact binding the drop anchored to: the same
+        // procedure and the same pointer value, so no flow, copy or cast lies
+        // between the drop's pointer and the write's pointer. A write through
+        // any other carrier the fact reaches (a cast or copy of the binding)
+        // may cover a different type, so it keeps the fact.
+        let mut dropped_lists = HashMap::<PointerValueKey, ValueFlowSourceListId>::default();
+        for procedure in &procedures {
+            for access in procedure
+                .semantics()
+                .pointer_accesses()
+                .iter()
+                .filter(|access| access.kind == PointerAccessKind::WriteWithoutDrop)
+            {
+                let anchor = (procedure.durable_key(), access.pointer);
+                let Some(drops) = dropped_sources.get(&anchor) else {
+                    continue;
+                };
+                let sources = *dropped_lists
+                    .entry(anchor)
+                    .or_insert_with(|| source_specs.intern_list(drops.clone()));
+                let point = procedure
+                    .point_handle(access.point)
+                    .expect("validated pointer access names a live point");
+                for (_, edge) in procedure.semantics().successor_edges(access.point) {
+                    if edge.kind != ControlEdgeKind::Normal {
+                        continue;
+                    }
+                    if edge_kills.len() == MAX_VALUE_FLOW_RELATIONS {
+                        return Err(ValueFlowPlanError::LimitExceeded);
+                    }
+                    edge_kills.push(ValueFlowEdgeKillSpec {
+                        call_to_return: true,
+                        point: point.clone(),
+                        target: edge.target_point,
+                        kind: edge.kind,
+                        carrier: value_carrier(procedure, access.pointer),
+                        sources,
+                        labels: None,
+                    });
+                }
+            }
+        }
+
         let mut unsupported_procedures = HashSet::default();
         let snapshots = snapshots
             .into_iter()
@@ -791,7 +798,15 @@ impl PointerProvenancePlan {
                     .map(|alias| alias.alias.pointer)
                     .collect::<HashSet<_>>();
                 let seeds = pointer_values.clone();
-                pointer_values.extend(identity_alias_closure(procedure.semantics(), &seeds));
+                pointer_values.extend(
+                    brokk_bifrost_flow_lib::value_flow::identity_alias_closure_with_writebacks(
+                        procedure.semantics(),
+                        &seeds,
+                        writebacks_by_procedure
+                            .entry(procedure.durable_key())
+                            .or_default(),
+                    ),
+                );
                 pointer_values.extend(
                     procedure
                         .semantics()
@@ -881,6 +896,7 @@ impl PointerProvenancePlan {
             unsupported_procedures,
             storage_by_procedure,
             pointer_transitions,
+            barrier_out_at_sinks: false,
         })
     }
 }
@@ -888,6 +904,31 @@ impl PointerProvenancePlan {
 pub fn solve_pointer_provenance_on_snapshot<Provider>(
     provider: &Provider,
     plan: &PointerProvenancePlan,
+    input: IcfgSolveInput<'_>,
+    limits: OracleLimits,
+    semantic_budget: &mut SemanticBudget,
+    request: &mut DataflowRequest<'_>,
+) -> Result<PointerProvenanceResult, ValueFlowSolveError>
+where
+    Provider: IcfgProvider + ?Sized,
+{
+    solve_pointer_provenance_with_barrier(
+        provider,
+        plan,
+        plan.barrier_out_at_sinks,
+        input,
+        limits,
+        semantic_budget,
+        request,
+    )
+}
+
+/// Solve with the outgoing sink barrier chosen by the caller. The opaque plan
+/// handle carries the option, because the plan behind it is shared.
+pub fn solve_pointer_provenance_with_barrier<Provider>(
+    provider: &Provider,
+    plan: &PointerProvenancePlan,
+    barrier_out_at_sinks: bool,
     input: IcfgSolveInput<'_>,
     limits: OracleLimits,
     semantic_budget: &mut SemanticBudget,
@@ -905,11 +946,29 @@ where
         semantic_budget,
         request,
     )?;
-    Ok(plan.resolve(flow))
+    let mut off = plan.resolve(flow, None);
+    if !barrier_out_at_sinks {
+        return Ok(off);
+    }
+    let barrier = plan.sink_barrier_reachability(&off, input, request)?;
+    if barrier.restricts_nothing() {
+        // An interrupted barrier, or one with no witness to filter, leaves the
+        // OFF rows as the answer. Record how the barrier ended and its
+        // coverage; rebuild nothing.
+        off.set_sink_barrier(barrier.termination, barrier.complete);
+        return Ok(off);
+    }
+    Ok(plan.resolve(off.into_value_flow(), Some(&barrier)))
 }
 
 impl PointerProvenancePlan {
-    fn resolve(&self, flow: ValueFlowSummaryResult) -> PointerProvenanceResult {
+    fn resolve(
+        &self,
+        flow: ValueFlowSummaryResult,
+        barrier: Option<&sink_barrier::SinkBarrierReachability>,
+    ) -> PointerProvenanceResult {
+        #[cfg(test)]
+        tests::RESOLVE_CALLS.with(|calls| calls.set(calls.get() + 1));
         let mut ordered_sinks = self.sinks.iter().collect::<Vec<_>>();
         ordered_sinks.sort_unstable_by_key(|(id, _)| **id);
         let mut accesses = ordered_sinks
@@ -1031,6 +1090,7 @@ impl PointerProvenancePlan {
                 }
             }
             let access_procedure = accesses[access_index].procedure.clone();
+            let access_kind = accesses[access_index].access.kind;
             let output = &mut accesses[access_index].origins[result_origin_index];
             if seed_is_may || matches!(meeting.may_status(), super::ValueFlowMayStatus::Unproven) {
                 output.strength = PointerRelationStrength::May;
@@ -1045,14 +1105,26 @@ impl PointerProvenancePlan {
                 }
                 match &self.lifecycle[fact_index] {
                     LifecycleFact::Invalidation { procedure, row, .. } => {
-                        push_invalidation(
-                            &mut output.invalidations_before,
-                            PointerInvalidationWitness {
-                                procedure: procedure.clone(),
-                                invalidation: row.clone(),
-                                path_status: meeting.may_status(),
-                            },
-                        );
+                        if !(row.cause == PointerInvalidationCause::PointeeDropped
+                            && access_kind == PointerAccessKind::WriteWithoutDrop)
+                            && barrier.is_none_or(|barrier| {
+                                barrier.reaches(
+                                    fact_index,
+                                    &seed.identity,
+                                    &access_procedure,
+                                    access_point,
+                                )
+                            })
+                        {
+                            push_invalidation(
+                                &mut output.invalidations_before,
+                                PointerInvalidationWitness {
+                                    procedure: procedure.clone(),
+                                    invalidation: row.clone(),
+                                    path_status: meeting.may_status(),
+                                },
+                            );
+                        }
                     }
                     LifecycleFact::ScopeEnd { procedure, row, .. } => {
                         push_scope_end(
@@ -1066,7 +1138,7 @@ impl PointerProvenancePlan {
                     }
                 }
             }
-            for fact in self.lifecycle.iter() {
+            for (fact_index, fact) in self.lifecycle.iter().enumerate() {
                 let LifecycleFact::Invalidation {
                     procedure,
                     row,
@@ -1082,7 +1154,12 @@ impl PointerProvenancePlan {
                         self.aliases[placement.trigger_alias].trigger_id,
                     ))
                     && placement.procedure == access_procedure
+                    && !(row.cause == PointerInvalidationCause::PointeeDropped
+                        && access_kind == PointerAccessKind::WriteWithoutDrop)
                     && control_reaches(&placement.procedure, placement.point, access_point)
+                    && barrier.is_none_or(|barrier| {
+                        barrier.reaches(fact_index, &seed.identity, &access_procedure, access_point)
+                    })
                 {
                     push_invalidation(
                         &mut output.invalidations_before,
@@ -1153,10 +1230,11 @@ impl PointerProvenancePlan {
             }
         }
 
-        PointerProvenanceResult {
-            accesses: accesses.into_boxed_slice(),
-            flow,
+        let mut result = PointerProvenanceResult::from_parts(accesses.into_boxed_slice(), flow);
+        if let Some(barrier) = barrier {
+            result.set_sink_barrier(barrier.termination, barrier.complete);
         }
+        result
     }
 }
 
@@ -1555,6 +1633,13 @@ fn propagate_projected_pointers(
         }
         for binding in bindings.bindings() {
             if let CallBinding::NormalReturn { result, formal, .. } = binding {
+                if bindings
+                    .port_step(crate::analyzer::semantic::CallBindingPort::Result(result))
+                    .incomplete
+                    .is_some()
+                {
+                    continue;
+                }
                 for value in ports
                     .get(&(callee.durable_key(), formal.kind()))
                     .into_iter()
@@ -1809,6 +1894,7 @@ fn control_reaches(
 fn formal_kinds_reaching_pointer(
     procedure: &ProcedureHandle,
     pointer: ValueId,
+    writebacks: &brokk_bifrost_flow_lib::value_flow::SelfAddressedWritebacks,
 ) -> HashSet<ProcedurePortKind> {
     let semantics = procedure.semantics();
     semantics
@@ -1822,9 +1908,13 @@ fn formal_kinds_reaching_pointer(
                 SemanticValueKind::Receiver { .. } => ProcedurePortKind::Receiver,
                 _ => return None,
             };
-            identity_alias_closure(semantics, &std::iter::once(value.id).collect())
-                .contains(&pointer)
-                .then_some(kind)
+            brokk_bifrost_flow_lib::value_flow::identity_alias_closure_with_writebacks(
+                semantics,
+                &std::iter::once(value.id).collect(),
+                writebacks,
+            )
+            .contains(&pointer)
+            .then_some(kind)
         })
         .collect()
 }
@@ -1872,7 +1962,31 @@ fn proven_pointer_actuals(bindings: &CallBindings) -> Vec<(ProcedurePortKind, Va
             | CallBinding::ExceptionalReturn { .. } => {}
         }
     }
+    actuals.retain(|(_, actual)| {
+        let Some(value) = bindings.call().procedure().value_handle(*actual) else {
+            return false;
+        };
+        bindings
+            .port_step(crate::analyzer::semantic::CallBindingPort::Actual(&value))
+            .incomplete
+            .is_none()
+    });
     actuals
+}
+
+/// Whether a write that initializes without dropping may clear this
+/// invalidation. Only a `Must` pointee drop qualifies: the lowering emits it
+/// for an uncast pointer binding of a proven dropping type, so a later
+/// `ptr::write` through the same binding writes that same type. A `May` drop
+/// (unknown or generic pointee, or a drop through a pointer cast, where the
+/// dropped type can differ from the type the write covers) is never cleared.
+fn drop_is_reinitializable(fact: &LifecycleFact) -> bool {
+    matches!(
+        fact,
+        LifecycleFact::Invalidation { row, .. }
+            if row.cause == PointerInvalidationCause::PointeeDropped
+                && row.strength == PointerRelationStrength::Must
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1885,7 +1999,7 @@ fn append_lifecycle_source(
     source_specs: &mut ValueFlowSources,
     source_metadata: &mut HashMap<ValueFlowEventKey, SourceMetadata>,
     edge_kills: &mut Vec<ValueFlowEdgeKillSpec>,
-) -> Result<(), ValueFlowPlanError> {
+) -> Result<ValueFlowSourceId, ValueFlowPlanError> {
     if source_specs.len() == MAX_VALUE_FLOW_SOURCES {
         return Err(ValueFlowPlanError::LimitExceeded);
     }
@@ -1939,6 +2053,7 @@ fn append_lifecycle_source(
                 return Err(ValueFlowPlanError::LimitExceeded);
             }
             edge_kills.push(ValueFlowEdgeKillSpec {
+                call_to_return: false,
                 point: point.clone(),
                 target: edge.target_point,
                 kind: edge.kind,
@@ -1948,7 +2063,7 @@ fn append_lifecycle_source(
             });
         }
     }
-    Ok(())
+    Ok(id)
 }
 
 fn source_event_key(
@@ -2156,16 +2271,530 @@ fn push_scope_end(witnesses: &mut Vec<PointerScopeEndWitness>, witness: PointerS
 }
 
 #[cfg(test)]
+mod reinit_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::analyzer::semantic::{
-        CancellationToken, IcfgSnapshotLimits, PointerInvalidationCause, SemanticRequest,
+        CancellationToken, EvidenceCompleteness, IcfgSnapshotLimits, PointerInvalidationCause,
+        ProofStatus, SemanticRequest,
     };
     use crate::analyzer::{AnalyzerConfig, Language};
-    use crate::dataflow::SolverBudget;
+    use crate::dataflow::{SolverBudget, SolverTermination};
     use crate::inline_project::InlineTestProject;
-    use crate::value_flow::{ClosureLimits, discover_closure};
+    use crate::value_flow::{ClosureLimits, ValueFlowLocalRuleSpec, discover_closure};
     use brokk_bifrost_test_macros::hardwon;
+
+    thread_local! {
+        /// Counts `resolve` calls on this thread so a test can see that an
+        /// interrupted barrier does not rebuild the access rows.
+        pub(super) static RESOLVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Limits sampled by the sink-barrier budget sweep: the setup limits, a
+    /// dozen evenly spaced limits, and the near-complete limit N-1. Values at
+    /// or above N are dropped and duplicates are removed.
+    fn sampled_barrier_limits(n: usize) -> Vec<usize> {
+        let mut limits = vec![0, 1, 2, 3];
+        limits.extend((1..=12).map(|k| n * k / 13));
+        limits.push(n.saturating_sub(1));
+        limits.retain(|&limit| limit < n);
+        limits.sort_unstable();
+        limits.dedup();
+        limits
+    }
+
+    #[test]
+    #[hardwon(
+        "#14039: sink barriers skipped formal bindings, observed pre-transfer carriers, and discarded interrupted OFF evidence"
+    )]
+    fn sink_barrier_local_transfers_and_interruption_retain_off_evidence() {
+        for (
+            case,
+            (
+                source,
+                expected_on,
+                expected_reads,
+                incomplete_discovery,
+                expected_off_reads,
+                injected_transfer,
+            ),
+        ) in [
+            (
+                "fn release(p: *mut i32) {} fn entry(mut p: *mut i32) -> i32 { let mut x = 1; p = &mut x as *mut i32; release(p); unsafe { *p + *p } }",
+                1,
+                &[1, 0][..],
+                false,
+                None,
+                None,
+            ),
+            (
+                "fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let p = &x as *const i32; release(p); unsafe { *p + *p } }",
+                1,
+                &[1, 0][..],
+                false,
+                None,
+                None,
+            ),
+            (
+                "fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let mut p = &x as *const i32; release(p); let y = 2; let q: *const i32 = p; p = &y; unsafe { *q } }",
+                1,
+                &[1][..],
+                false,
+                None,
+                None,
+            ),
+            (
+                "fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let y = 2; let p = &x as *const i32; let q = &y as *const i32; release(p); let a = unsafe { *p }; release(q); a + unsafe { *p + *q } }",
+                2,
+                &[1, 0, 1][..],
+                false,
+                None,
+                None,
+            ),
+            (
+                "fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let p = &x as *const i32; release(p); let a = unsafe { *p }; release(p); a + unsafe { *p } }",
+                2,
+                &[1, 1][..],
+                false,
+                None,
+                None,
+            ),
+            // A parenthesized operand is lowered through extra temporaries but
+            // is the same adjacent use of `p`, so the first access still ends
+            // the path (ON reports only it, as for the unparenthesized form).
+            (
+                "fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let p = &x as *const i32; release(p); let a = unsafe { *(p) }; a + unsafe { *p } }",
+                1,
+                &[1, 0][..],
+                false,
+                None,
+                None,
+            ),
+            (
+                "fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let p = &x as *const i32; release(p); let a = unsafe { *((p)) }; a + unsafe { *p } }",
+                1,
+                &[1, 0][..],
+                false,
+                None,
+                None,
+            ),
+            // Control: `q` is a new binding of the released pointer. Its read
+            // does not use `p`, so `p` has no earlier adjacent sink and the
+            // later `*p` is reported as well.
+            (
+                "fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let p = &x as *const i32; release(p); let q = p; let a = unsafe { *(q) }; a + unsafe { *p } }",
+                2,
+                &[1, 1][..],
+                false,
+                None,
+                None,
+            ),
+            // Discovery is incomplete: `ext` has no body, so a route may reach
+            // the second `*p` without passing the first. The represented graph
+            // alone would suppress it; the barrier must keep every OFF witness
+            // and report the reachability as incomplete.
+            (
+                "extern \"C\" { fn ext(); } fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let p = &x as *const i32; release(p); unsafe { ext(); } let a = unsafe { *p }; a + unsafe { *p } }",
+                2,
+                &[1, 1][..],
+                true,
+                None,
+                None,
+            ),
+            // Reassigning the pointer to a fresh valid origin ends the released
+            // pointer's route, in both modes. `y` is a separate allocation.
+            (
+                "fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let y = 2; let mut p = &x as *const i32; release(p); let a = unsafe { *p }; p = &y as *const i32; a + unsafe { *p } }",
+                1,
+                &[1, 0][..],
+                false,
+                Some(&[1, 0][..]),
+                None,
+            ),
+            // A reset between the release and the first sink: nothing remains
+            // released, so no read is reported in either mode.
+            (
+                "fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let y = 2; let mut p = &x as *const i32; release(p); p = &y as *const i32; let a = unsafe { *p }; a + unsafe { *p } }",
+                0,
+                &[0, 0][..],
+                false,
+                Some(&[0, 0][..]),
+                None,
+            ),
+            // A reset on one branch only: the other branch still reaches the
+            // second read, but only through the first sink, so ON drops it.
+            (
+                "fn release(p: *const i32) {} fn entry(c: bool) -> i32 { let x = 1; let y = 2; let mut p = &x as *const i32; release(p); let a = unsafe { *p }; if c { p = &y as *const i32; } a + unsafe { *p } }",
+                1,
+                &[1, 0][..],
+                false,
+                Some(&[1, 1][..]),
+                None,
+            ),
+            // The same shape with the first read on one branch only: the path
+            // that skips it is a bypass of the sink and still reaches the
+            // second read, so ON must keep it.
+            (
+                "fn release(p: *const i32) {} fn entry(c: bool, d: bool) -> i32 { let x = 1; let y = 2; let mut p = &x as *const i32; release(p); let mut a = 0; if c { a = unsafe { *p }; } if d { p = &y as *const i32; } a + unsafe { *p } }",
+                2,
+                &[1, 1][..],
+                false,
+                Some(&[1, 1][..]),
+                None,
+            ),
+            // A reset on one branch before the first sink.
+            (
+                "fn release(p: *const i32) {} fn entry(c: bool) -> i32 { let x = 1; let y = 2; let mut p = &x as *const i32; release(p); if c { p = &y as *const i32; } let a = unsafe { *p }; a + unsafe { *p } }",
+                1,
+                &[1, 0][..],
+                false,
+                Some(&[1, 1][..]),
+                None,
+            ),
+            // Released after its last access: no witness reaches any read, so
+            // the barrier restricts nothing and the projection is built once.
+            (
+                "fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let p = &x as *const i32; let a = unsafe { *p }; release(p); a }",
+                0,
+                &[0][..],
+                false,
+                Some(&[0][..]),
+                None,
+            ),
+            // A long chain of temporary copies at one read still ends at the
+            // first sink, the same rows as the plain read.
+            (
+                "fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let p = &x as *const i32; release(p); let a = unsafe { *((((((((((((p)))))))))))) }; a + unsafe { *p } }",
+                1,
+                &[1, 0][..],
+                false,
+                None,
+                None,
+            ),
+            // Synthetic: `q` is a new binding of the released pointer and its
+            // read is the first sink. A local transfer from `p` to that read
+            // operand stands in for a connection proven only partially. It is
+            // a may-flow, not an established adjacent use of `p`, so `p` keeps
+            // its route and the later `*p` stays reported.
+            (
+                "fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let p = &x as *const i32; release(p); let q = p; let a = unsafe { *q }; a + unsafe { *p } }",
+                2,
+                &[1, 1][..],
+                false,
+                Some(&[1, 1][..]),
+                Some(EvidenceCompleteness::Partial(
+                    "partially proven connection".into(),
+                )),
+            ),
+            // The same plan with a complete transfer: the first sink is `p`'s
+            // next use, so ON drops the later read.
+            (
+                "fn release(p: *const i32) {} fn entry() -> i32 { let x = 1; let p = &x as *const i32; release(p); let q = p; let a = unsafe { *q }; a + unsafe { *p } }",
+                1,
+                &[1, 0][..],
+                false,
+                Some(&[1, 1][..]),
+                Some(EvidenceCompleteness::Complete),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let project = InlineTestProject::with_language(Language::Rust)
+                .file("pointers.rs", source)
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::test_support::ensure_test_semantic_ir(&workspace);
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = workspace
+                .materialize_program_semantics(
+                    &project.file("pointers.rs"),
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+            let root = artifact
+                .procedures()
+                .iter()
+                .find(|procedure| {
+                    procedure
+                        .locator()
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|segment| segment.name())
+                        == Some("entry")
+                })
+                .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+                .unwrap();
+            let closure = discover_closure(
+                &workspace,
+                &root,
+                ClosureLimits { max_procedures: 32 },
+                &mut budget,
+                &cancellation,
+            )
+            .unwrap();
+            let release = closure
+                .bindings
+                .iter()
+                .map(|input| input.value().callee())
+                .find(|p| {
+                    p.semantics()
+                        .locator()
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|s| s.name())
+                        == Some("release")
+                })
+                .unwrap();
+            let pointer = release
+                .semantics()
+                .values()
+                .iter()
+                .find(|v| matches!(v.kind, SemanticValueKind::Parameter { .. }))
+                .unwrap()
+                .id;
+            // Test-only deallocator semantics keep the source fixture independent
+            // of product packs. All local transfers and call bindings come from
+            // the real Rust artifact.
+            let invalidation = PointerInvalidation {
+                point: release.semantics().normal_exit_point(),
+                target: PointerInvalidationTarget::Pointer(pointer),
+                cause: PointerInvalidationCause::Deallocated,
+                strength: PointerRelationStrength::Must,
+                source: release.semantics().source_mappings()[0].id,
+                evidence: release.semantics().evidence_rows()[0].id,
+            };
+            let mut plan = PointerProvenancePlan::try_new_with_additional_invalidations(
+                root.clone(),
+                closure.snapshots.clone(),
+                closure.bindings.clone(),
+                vec![(release.clone(), invalidation)],
+            )
+            .unwrap();
+            if let Some(completeness) = injected_transfer {
+                let mut sinks = plan.sinks.keys().copied().collect::<Vec<_>>();
+                sinks.sort_unstable();
+                let first = plan.flow.sink(sinks[0]).unwrap().carrier().clone();
+                let first_id = plan.flow.carrier_id(&first).unwrap();
+                let second = plan.flow.sink(sinks[1]).unwrap().carrier().clone();
+                let second_id = plan.flow.carrier_id(&second).unwrap();
+                let mut point = None;
+                let mut binding = None;
+                for row in root.semantics().points() {
+                    let handle = root.point_handle(row.id).unwrap();
+                    for rule in plan.flow.local_rule_views(&handle) {
+                        if rule.target == first_id {
+                            point = Some(handle.clone());
+                        }
+                        if rule.target == second_id {
+                            binding = Some(plan.flow.carrier(rule.source).unwrap().clone());
+                        }
+                    }
+                }
+                let spec = ValueFlowLocalRuleSpec::new(
+                    point.unwrap(),
+                    binding.unwrap(),
+                    first,
+                    ProofStatus::Proven,
+                    completeness,
+                );
+                plan.flow = plan.flow.clone().with_local_rules(vec![spec]).unwrap();
+            }
+            let provider = workspace.icfg_provider();
+            let icfg = provider
+                .snapshot(
+                    &root,
+                    IcfgSnapshotLimits::default(),
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap();
+            let input = IcfgSolveInput::from_outcome(&icfg).unwrap();
+            let mut solver_budget = SolverBudget::default();
+            let result = solve_pointer_provenance_on_snapshot(
+                &provider,
+                &plan,
+                input,
+                OracleLimits::default(),
+                &mut budget,
+                &mut DataflowRequest::new(&mut solver_budget, &cancellation),
+            )
+            .unwrap();
+
+            let off_count = result
+                .accesses()
+                .iter()
+                .flat_map(|a| &a.origins)
+                .map(|o| o.invalidations_before.len())
+                .sum::<usize>();
+            assert!(
+                off_count > 0 || expected_off_reads.is_some(),
+                "{source}: {:?}",
+                result.accesses()
+            );
+            if let Some(expected_off_reads) = expected_off_reads {
+                assert_eq!(
+                    result
+                        .accesses()
+                        .iter()
+                        .map(|access| access
+                            .origins
+                            .iter()
+                            .map(|origin| origin.invalidations_before.len())
+                            .sum::<usize>())
+                        .collect::<Vec<_>>(),
+                    expected_off_reads,
+                    "OFF per-read invalidations: {source}",
+                );
+            }
+            let mut on_budget = SolverBudget::default();
+            let barrier = plan
+                .sink_barrier_reachability(
+                    &result,
+                    input,
+                    &mut DataflowRequest::new(&mut on_budget, &cancellation),
+                )
+                .unwrap();
+            let on = plan.resolve(result.value_flow().clone(), Some(&barrier));
+            assert_eq!(
+                on.accesses()
+                    .iter()
+                    .flat_map(|a| &a.origins)
+                    .map(|o| o.invalidations_before.len())
+                    .sum::<usize>(),
+                expected_on,
+                "{source}"
+            );
+            assert_eq!(
+                on.accesses()
+                    .iter()
+                    .map(|access| access
+                        .origins
+                        .iter()
+                        .map(|origin| origin.invalidations_before.len())
+                        .sum::<usize>())
+                    .collect::<Vec<_>>(),
+                expected_reads,
+                "per-read invalidations: {source}",
+            );
+            assert_eq!(!barrier.complete, incomplete_discovery, "{source}");
+            // The ordinary solve fits this request. The extra barrier work
+            // must retain its findings when the remaining allowance runs out.
+            let mut limited = SolverBudget::new(crate::dataflow::SolverWork {
+                callback_rows: solver_budget.used().callback_rows,
+                ..SolverBudget::default().limits()
+            });
+            plan.barrier_out_at_sinks = true;
+            RESOLVE_CALLS.with(|calls| calls.set(0));
+            let limited_result = solve_pointer_provenance_on_snapshot(
+                &provider,
+                &plan,
+                input,
+                OracleLimits::default(),
+                &mut budget,
+                &mut DataflowRequest::new(&mut limited, &cancellation),
+            )
+            .unwrap();
+            plan.barrier_out_at_sinks = false;
+            // The interrupted barrier returns the OFF rows unchanged, and the
+            // access rows were built once (by the OFF resolve) and not again.
+            assert_eq!(RESOLVE_CALLS.with(std::cell::Cell::get), 1, "{source}");
+            assert_eq!(limited_result.accesses(), result.accesses(), "{source}");
+            assert!(!limited_result.is_complete());
+            assert!(matches!(
+                limited_result.sink_barrier_termination(),
+                Some(SolverTermination::ExceededBudget(_))
+            ));
+            assert_eq!(
+                limited_result
+                    .accesses()
+                    .iter()
+                    .flat_map(|a| &a.origins)
+                    .map(|o| o.invalidations_before.len())
+                    .sum::<usize>(),
+                off_count
+            );
+            if off_count == 0 {
+                // No witness exists to filter, so the barrier restricts
+                // nothing: the projection is built once and equals OFF.
+                plan.barrier_out_at_sinks = true;
+                RESOLVE_CALLS.with(|calls| calls.set(0));
+                let unrestricted = solve_pointer_provenance_on_snapshot(
+                    &provider,
+                    &plan,
+                    input,
+                    OracleLimits::default(),
+                    &mut budget,
+                    &mut DataflowRequest::new(&mut SolverBudget::default(), &cancellation),
+                )
+                .unwrap();
+                plan.barrier_out_at_sinks = false;
+                assert_eq!(RESOLVE_CALLS.with(std::cell::Cell::get), 1, "{source}");
+                assert_eq!(unrestricted.accesses(), result.accesses(), "{source}");
+            }
+            // Case 0 sweeps every limit; the others sample it to keep the quadratic dev-profile cost affordable.
+            let limits = if case == 0 {
+                (0..on_budget.used().callback_rows).collect()
+            } else {
+                sampled_barrier_limits(on_budget.used().callback_rows)
+            };
+            for limit in limits {
+                let mut exhausted = SolverBudget::new(crate::dataflow::SolverWork {
+                    callback_rows: limit,
+                    ..SolverBudget::default().limits()
+                });
+                let barrier = plan
+                    .sink_barrier_reachability(
+                        &result,
+                        input,
+                        &mut DataflowRequest::new(&mut exhausted, &cancellation),
+                    )
+                    .unwrap();
+                if !barrier.termination.is_fixed_point() {
+                    assert!(!barrier.complete);
+                    let retained = plan.resolve(result.value_flow().clone(), Some(&barrier));
+                    assert!(!retained.is_complete());
+                    assert_eq!(
+                        retained
+                            .accesses()
+                            .iter()
+                            .flat_map(|a| &a.origins)
+                            .map(|o| o.invalidations_before.len())
+                            .sum::<usize>(),
+                        off_count
+                    );
+                }
+            }
+            cancellation.cancel();
+            let barrier = plan
+                .sink_barrier_reachability(
+                    &result,
+                    input,
+                    &mut DataflowRequest::new(&mut SolverBudget::default(), &cancellation),
+                )
+                .unwrap();
+            assert!(!barrier.complete);
+            assert_eq!(barrier.termination, SolverTermination::Cancelled);
+            let retained = plan.resolve(result.value_flow().clone(), Some(&barrier));
+            assert!(!retained.is_complete());
+            assert_eq!(
+                retained
+                    .accesses()
+                    .iter()
+                    .flat_map(|a| &a.origins)
+                    .map(|o| o.invalidations_before.len())
+                    .sum::<usize>(),
+                off_count
+            );
+        }
+    }
 
     #[test]
     fn extent_checks_cover_exact_ranges_and_checked_overflow() {
@@ -2285,6 +2914,7 @@ mod tests {
                 .file("pointers.rs", &source)
                 .build();
             let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::test_support::ensure_test_semantic_ir(&workspace);
             let cancellation = CancellationToken::default();
             let mut budget = SemanticBudget::default();
             let artifact = workspace
@@ -2901,6 +3531,242 @@ mod tests {
                 has_invalidation_witness, should_have_witness,
                 "helper deallocation witness expectation for caller {root_name}"
             );
+        }
+    }
+
+    #[test]
+    fn call_free_invalidation_solve_is_complete_with_witness_controls() {
+        use crate::analyzer::semantic::PointerAccessKind;
+        let fixture = invalidation_fixture(
+            "package fixture\nfunc entry() { x := 0; p := &x; q := p; r := q; _ = r }\n",
+        );
+        assert!(fixture.snapshots_complete);
+        assert!(fixture.bindings_complete);
+        assert!(fixture.result.value_flow().is_complete());
+        let access = fixture
+            .result
+            .accesses()
+            .iter()
+            .find(|a| a.access.point == fixture.later && a.access.kind == PointerAccessKind::Read)
+            .expect("later read");
+        let origin = access
+            .origins
+            .iter()
+            .find(|origin| origin.origin.id == fixture.origin)
+            .expect("later read has origin");
+        assert!(
+            origin
+                .invalidations_before
+                .iter()
+                .any(|w| w.invalidation.cause == PointerInvalidationCause::Deallocated),
+            "{access:?}"
+        );
+        let access = fixture
+            .result
+            .accesses()
+            .iter()
+            .find(|a| {
+                a.access.point == fixture.invalidation && a.access.kind == PointerAccessKind::Read
+            })
+            .expect("same-point read");
+        let origin = access
+            .origins
+            .iter()
+            .find(|origin| origin.origin.id == fixture.origin)
+            .expect("same-point read has origin");
+        assert!(origin.invalidations_before.is_empty(), "{access:?}");
+    }
+
+    #[test]
+    fn helper_call_context_keeps_pointer_solve_incomplete() {
+        let fixture = invalidation_fixture(
+            "package fixture\nfunc helper(p *int) {}\nfunc entry() { x := 0; p := &x; q := p; r := q; helper(r); _ = r }\n",
+        );
+        assert!(fixture.snapshots_complete);
+        assert!(fixture.bindings_complete);
+        assert!(fixture.binding_count > 0);
+        // ValueFlowPlan::execution_discovery_modeled refuses non-empty call contexts.
+        assert!(
+            fixture
+                .result
+                .value_flow()
+                .result()
+                .reached()
+                .iter()
+                .any(|r| !r.entry().call_context().calls().is_empty())
+        );
+        assert!(!fixture.result.value_flow().is_complete());
+    }
+
+    struct InvalidationFixture {
+        result: PointerProvenanceResult,
+        later: ProgramPointId,
+        invalidation: ProgramPointId,
+        origin: PointerOriginId,
+        snapshots_complete: bool,
+        bindings_complete: bool,
+        binding_count: usize,
+    }
+
+    /// Fixture pattern for kill or absence tests at a Complete solver boundary.
+    fn invalidation_fixture(source: &str) -> InvalidationFixture {
+        use crate::analyzer::semantic::{PointerAccessKind, SemanticArtifact};
+        use std::sync::Arc;
+
+        let project = InlineTestProject::with_language(Language::Go)
+            .file("pointer.go", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("pointer.go"),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .unwrap()
+            .clone();
+        let mut parts = artifact
+            .procedures()
+            .iter()
+            .map(|procedure| {
+                let handle = artifact.procedure_handle(procedure.id()).unwrap();
+                workspace
+                    .stored_semantic_ir_procedure(&handle)
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let selected = parts
+            .iter_mut()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("entry"))
+            .unwrap();
+        let alias = selected
+            .pointer_aliases
+            .first()
+            .expect("origin alias")
+            .clone();
+        let original_root = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("entry"))
+            .and_then(|p| artifact.procedure_handle(p.id()))
+            .unwrap();
+        let assignments = selected
+            .points
+            .iter()
+            .filter(|point| {
+                point
+                    .events
+                    .iter()
+                    .any(|event| matches!(event.effect, SemanticEffect::Assignment { .. }))
+            })
+            .map(|point| point.id)
+            .collect::<Vec<_>>();
+        let (invalidation, later) = assignments
+            .iter()
+            .copied()
+            .flat_map(|a| assignments.iter().copied().map(move |b| (a, b)))
+            .find(|&(a, b)| {
+                a != alias.point
+                    && a != b
+                    && control_reaches(&original_root, alias.point, a)
+                    && !control_reaches(&original_root, a, alias.point)
+                    && control_reaches(&original_root, a, b)
+                    && !control_reaches(&original_root, b, a)
+            })
+            .expect("two ordered assignments follow the origin");
+        assert!(control_reaches(&original_root, alias.point, invalidation));
+        assert!(!control_reaches(&original_root, invalidation, alias.point));
+        assert!(control_reaches(&original_root, invalidation, later));
+        assert!(!control_reaches(&original_root, later, invalidation));
+        let read = PointerAccess {
+            point: later,
+            pointer: alias.pointer,
+            kind: PointerAccessKind::Read,
+            width: PointerAccessWidth::Unknown,
+            source: alias.source,
+            evidence: alias.evidence,
+        };
+        let at_invalidation = PointerAccess {
+            point: invalidation,
+            ..read.clone()
+        };
+        selected
+            .pointer_accesses
+            .extend([read.clone(), at_invalidation.clone()]);
+        selected.pointer_invalidations.push(PointerInvalidation {
+            point: invalidation,
+            target: PointerInvalidationTarget::Origin(alias.origin),
+            cause: PointerInvalidationCause::Deallocated,
+            strength: PointerRelationStrength::Must,
+            source: alias.source,
+            evidence: alias.evidence,
+        });
+        let changed = Arc::new(
+            SemanticArtifact::try_new(
+                artifact.key().clone(),
+                artifact.capabilities().clone(),
+                parts,
+            )
+            .unwrap(),
+        );
+        let root = changed
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("entry"))
+            .and_then(|p| changed.procedure_handle(p.id()))
+            .unwrap();
+        let closure = discover_closure(
+            &workspace,
+            &root,
+            ClosureLimits { max_procedures: 16 },
+            &mut budget,
+            &cancellation,
+        )
+        .unwrap();
+        let snapshots_complete = closure
+            .snapshots
+            .iter()
+            .all(|input| input.status().is_complete());
+        let bindings_complete = closure
+            .bindings
+            .iter()
+            .all(|input| input.status().is_complete());
+        let binding_count = closure.bindings.len();
+        let plan =
+            PointerProvenancePlan::try_new(root.clone(), closure.snapshots, closure.bindings)
+                .unwrap();
+        let provider = workspace.icfg_provider();
+        let icfg = provider
+            .snapshot(
+                &root,
+                IcfgSnapshotLimits::default(),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap();
+        let input = IcfgSolveInput::from_outcome(&icfg).unwrap();
+        let mut solver_budget = SolverBudget::default();
+        let result = solve_pointer_provenance_on_snapshot(
+            &provider,
+            &plan,
+            input,
+            OracleLimits::default(),
+            &mut budget,
+            &mut DataflowRequest::new(&mut solver_budget, &cancellation),
+        )
+        .unwrap();
+        InvalidationFixture {
+            result,
+            later,
+            invalidation,
+            origin: alias.origin,
+            snapshots_complete,
+            bindings_complete,
+            binding_count,
         }
     }
 }

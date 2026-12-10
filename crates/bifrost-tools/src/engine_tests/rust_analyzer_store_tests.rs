@@ -1,13 +1,13 @@
 #[cfg(test)]
 mod rust_departing_tests_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::ActiveSearchBlob;
+    use brokk_bifrost_store::analyzer::store::ActiveSearchBlob;
 
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter;
+    use brokk_bifrost_store::analyzer::store::StoreLanguageAdapter;
 
     use std::sync::Arc;
 
@@ -19,7 +19,7 @@ mod rust_departing_tests_tests {
 
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState;
 
-    use brokk_bifrost_analysis::analyzer::store::GenerationId;
+    use brokk_bifrost_store::analyzer::store::GenerationId;
 
     use brokk_bifrost_core::hash::HashMap;
 
@@ -35,53 +35,53 @@ mod rust_departing_tests_tests {
 
     use std::path::Path;
 
-    use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+    use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
 
     use brokk_bifrost_core::analyzer::model::ProjectFile;
 
-    use brokk_bifrost_analysis::analyzer::store::RelationalUnitFq;
+    use brokk_bifrost_store::analyzer::store::RelationalUnitFq;
 
     use brokk_bifrost_core::analyzer::resolution_facts::ResolutionScopeId;
 
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
 
-    use brokk_bifrost_analysis::analyzer::store::Result;
+    use brokk_bifrost_store::analyzer::store::Result;
 
     use brokk_bifrost_core::analyzer::rust_facts::RustUsageFacts;
 
     use brokk_bifrost_core::analyzer::rust_facts::RustVisibility;
 
-    use brokk_bifrost_analysis::analyzer::store::SEARCH_CANDIDATE_KEY_BATCH_SIZE;
+    use brokk_bifrost_store::analyzer::store::SEARCH_CANDIDATE_KEY_BATCH_SIZE;
 
-    use brokk_bifrost_analysis::analyzer::store::SearchCandidateKey;
+    use brokk_bifrost_store::analyzer::store::SearchCandidateKey;
 
     use brokk_bifrost_core::analyzer::model::StructuredImportPathKind;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceAnchorRow;
+    use brokk_bifrost_store::analyzer::store::WorkspaceAnchorRow;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow;
+    use brokk_bifrost_store::analyzer::store::WorkspaceFileRow;
 
-    use brokk_bifrost_analysis::analyzer::store::candidate_rows_for_identifier_languages_limited;
+    use brokk_bifrost_store::analyzer::store::candidate_rows_for_identifier_languages_limited;
 
-    use brokk_bifrost_analysis::analyzer::store::chunk_params;
+    use brokk_bifrost_store::analyzer::store::chunk_params;
 
-    use brokk_bifrost_analysis::analyzer::store::chunk_placeholders;
+    use brokk_bifrost_store::analyzer::store::chunk_placeholders;
 
     use brokk_bifrost_core::analyzer::rust_facts::encode_rust_cfg_condition;
 
     use brokk_bifrost_core::analyzer::rust_facts::encode_rust_visibility;
 
-    use brokk_bifrost_analysis::analyzer::store::epoch;
+    use brokk_bifrost_store::analyzer::store::epoch;
 
-    use brokk_bifrost_analysis::analyzer::store::hydrate_unit_fq;
+    use brokk_bifrost_store::analyzer::store::hydrate_unit_fq;
 
-    use brokk_bifrost_analysis::analyzer::store::import_infos_bulk_sql;
+    use brokk_bifrost_store::analyzer::store::import_infos_bulk_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::import_path_children_sql;
+    use brokk_bifrost_store::analyzer::store::import_path_children_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::limited_identifier_candidate_sql;
+    use brokk_bifrost_store::analyzer::store::limited_identifier_candidate_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use rusqlite::params;
 
@@ -89,29 +89,29 @@ mod rust_departing_tests_tests {
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
-    use brokk_bifrost_analysis::analyzer::store::persisted_unit_fq;
+    use brokk_bifrost_store::analyzer::store::persisted_unit_fq;
 
-    use brokk_bifrost_analysis::analyzer::store::read_import_infos;
+    use brokk_bifrost_store::analyzer::store::read_import_infos;
 
-    use brokk_bifrost_analysis::analyzer::store::read_import_infos_bulk;
+    use brokk_bifrost_store::analyzer::store::read_import_infos_bulk;
 
-    use brokk_bifrost_analysis::analyzer::store::read_rust_usage_facts;
+    use brokk_bifrost_store::analyzer::store::read_rust_usage_facts;
 
-    use brokk_bifrost_analysis::analyzer::store::read_rust_usage_facts_bulk;
+    use brokk_bifrost_store::analyzer::store::read_rust_usage_facts_bulk;
 
-    use brokk_bifrost_analysis::analyzer::store::read_rust_usage_facts_bulk_with_session;
+    use brokk_bifrost_store::analyzer::store::read_rust_usage_facts_bulk_with_session;
 
-    use brokk_bifrost_analysis::analyzer::store::read_unit_rows_while;
+    use brokk_bifrost_store::analyzer::store::read_unit_rows_while;
 
-    use brokk_bifrost_analysis::analyzer::store::rust_import_module_segments_sql;
+    use brokk_bifrost_store::analyzer::store::rust_import_module_segments_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::rust_import_targets_sql;
+    use brokk_bifrost_store::analyzer::store::rust_import_targets_sql;
 
     use brokk_bifrost_core::analyzer::fq_name::segment_interner;
 
-    use brokk_bifrost_analysis::analyzer::store::segment_kind_sql;
+    use brokk_bifrost_store::analyzer::store::segment_kind_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::source_facts;
+    use brokk_bifrost_store::analyzer::store::source_facts;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::assert_prior_parsed_blob_invalidated;
 
@@ -192,11 +192,21 @@ mod rust_departing_tests_tests {
             .map(|index| format!("class Module{index:04} {{}}\n"))
             .collect::<String>();
         let java_file = write_file(temp.path(), "src/Library.java", &java_source);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                    oid_for(rust_file.read_to_string().unwrap().as_bytes()),
+                    oid_for(
+                        String::from_utf8(
+                            brokk_bifrost_core::contained_read::read(
+                                rust_file.root(),
+                                rust_file.rel_path(),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap()
+                        .as_bytes(),
+                    ),
                     "rust",
                 ),
                 &RustAdapter::for_tests(),
@@ -206,7 +216,17 @@ mod rust_departing_tests_tests {
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                    oid_for(java_file.read_to_string().unwrap().as_bytes()),
+                    oid_for(
+                        String::from_utf8(
+                            brokk_bifrost_core::contained_read::read(
+                                java_file.root(),
+                                java_file.rel_path(),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap()
+                        .as_bytes(),
+                    ),
                     "java",
                 ),
                 &JavaAdapter,
@@ -463,8 +483,8 @@ fn main() {}
 
         let oid = oid_for(state.source.as_bytes());
         let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust");
-        let store = AnalyzerStore::open_ephemeral().unwrap();
-        let rows = |store: &AnalyzerStore| {
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        let rows = |store: &ConcreteAnalyzerStore| {
             let conn = store.read_conn().unwrap();
             let (blob, generation) = conn
                 .query_row(
@@ -504,7 +524,7 @@ fn main() {}
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &key,
                 prior_generation,
                 &adapter,
@@ -531,7 +551,7 @@ fn main() {}
         );
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &key,
                 current_generation,
                 &adapter,
@@ -556,9 +576,23 @@ fn main() {}
             "package java; class Service { void run() {} }\n",
         );
         let rust_file = write_file(temp.path(), "rust/service.rs", "pub fn run() {}\n");
-        let java_oid = oid_for(java_file.read_to_string().unwrap().as_bytes());
-        let rust_oid = oid_for(rust_file.read_to_string().unwrap().as_bytes());
-        let store = AnalyzerStore::open_persistent(&temp.path().join("cache.db")).unwrap();
+        let java_oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(java_file.root(), java_file.rel_path())
+                    .unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
+        let rust_oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(rust_file.root(), rust_file.rel_path())
+                    .unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
+        let store = ConcreteAnalyzerStore::open_persistent(&temp.path().join("cache.db")).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(java_oid, "java"),
@@ -627,10 +661,31 @@ fn main() {}
             "package demo; class Beta { void run() {} int other; }\n",
         );
         let rust_gamma = write_file(root, "rust/gamma.rs", "pub struct Gamma;\n");
-        let java_alpha_oid = oid_for(java_alpha.read_to_string().unwrap().as_bytes());
-        let java_beta_oid = oid_for(java_beta.read_to_string().unwrap().as_bytes());
-        let rust_gamma_oid = oid_for(rust_gamma.read_to_string().unwrap().as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let java_alpha_oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(java_alpha.root(), java_alpha.rel_path())
+                    .unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
+        let java_beta_oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(java_beta.root(), java_beta.rel_path())
+                    .unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
+        let rust_gamma_oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(rust_gamma.root(), rust_gamma.rel_path())
+                    .unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(java_alpha_oid, "java"),
@@ -818,14 +873,14 @@ fn main() {}
             .clear();
         let state = Arc::new(state);
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let prior_epoch = epoch::rust_epoch_before_nested_and_extern_crate_import_facts();
         let prior_generation = store
             .ensure_language_epoch_value("rust", &prior_epoch)
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
                 prior_generation,
                 &RustAdapter::for_tests(),
@@ -903,7 +958,7 @@ fn main() {}
         assert_eq!(boundary_in_tail, 0);
         assert_eq!(tail, "JsError.describe");
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -955,6 +1010,11 @@ fn main() {}
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
                 &adapter,
                 &file_a,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file_a.root(), file_a.rel_path())
+                        .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -963,6 +1023,11 @@ fn main() {}
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
                 &adapter,
                 &file_b,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file_b.root(), file_b.rel_path())
+                        .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -1040,7 +1105,7 @@ fn main() {}
         assert_eq!(boundary_in_tail, 0);
         assert_eq!(tail, "Client.connect");
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1053,6 +1118,11 @@ fn main() {}
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
                 &adapter,
                 &file_a,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file_a.root(), file_a.rel_path())
+                        .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -1061,6 +1131,11 @@ fn main() {}
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
                 &adapter,
                 &file_b,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file_b.root(), file_b.rel_path())
+                        .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -1127,7 +1202,7 @@ fn main() {}
         assert_eq!(boundary_in_tail, 0);
         assert_eq!(tail, "m.T.f");
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1140,6 +1215,11 @@ fn main() {}
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
                 &adapter,
                 &file_b,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file_b.root(), file_b.rel_path())
+                        .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -1177,7 +1257,7 @@ fn main() {}
         assert_eq!(boundary_in_tail, 1);
         assert_eq!(tail, "foo.Bar.f");
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1190,6 +1270,11 @@ fn main() {}
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
                 &adapter,
                 &file_b,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file_b.root(), file_b.rel_path())
+                        .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -1221,7 +1306,7 @@ fn main() {}
         assert_eq!(boundary_in_tail, 0);
         assert_eq!(tail, "T.f");
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1234,6 +1319,11 @@ fn main() {}
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
                 &adapter,
                 &file_b,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file_b.root(), file_b.rel_path())
+                        .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -1266,7 +1356,7 @@ fn main() {}
         assert_eq!(anchor, None);
         assert_eq!(tail, "serde.Value.f");
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1279,6 +1369,10 @@ fn main() {}
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
                 &adapter,
                 &file,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -1316,7 +1410,7 @@ fn main() {}
         let oid = oid_for(source.as_bytes());
         let state = parse_state(&RustAdapter::for_tests(), &file);
         assert_eq!(state.imports, imports);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1568,7 +1662,7 @@ fn main() {}
         let state = parse_state(&RustAdapter::for_tests(), &file);
         let oid = oid_for(source.as_bytes());
         let db_path = fixture.root().join("import-locations.db");
-        let store = AnalyzerStore::open_persistent(&db_path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&db_path).unwrap();
         let generation = store
             .ensure_language_epoch_value("rust", "canonical-import-location-test")
             .unwrap();
@@ -1581,7 +1675,7 @@ fn main() {}
             .unwrap();
         let requested = [0, 1, 2, 3, 4, 132].into_iter().collect();
         let cancellation = CancellationToken::new();
-        let check_locations = |store: &AnalyzerStore| {
+        let check_locations = |store: &ConcreteAnalyzerStore| {
             let locations = store
                 .load_rust_import_source_locations(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1610,7 +1704,7 @@ fn main() {}
         store.refresh_planner_statistics().unwrap();
         check_locations(&store);
         drop(store);
-        let reopened = AnalyzerStore::open_persistent(&db_path).unwrap();
+        let reopened = ConcreteAnalyzerStore::open_persistent(&db_path).unwrap();
         check_locations(&reopened);
         let absent = [1000].into_iter().collect();
         assert!(
@@ -1704,7 +1798,7 @@ pub(crate) mod inline { mod nested; }
         assert!(local_scope.resolution_scope.is_some());
         let oid = oid_for(source.as_bytes());
         let path = fixture.root().join("primary-module-properties.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1714,7 +1808,7 @@ pub(crate) mod inline { mod nested; }
             .unwrap();
         drop(state);
         drop(store);
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         assert_eq!(
             store
                 .rust_usage_facts(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"))
@@ -1853,7 +1947,7 @@ mod primary;
         state.rust_usage_facts.module_routes.routes.clear();
         let oid = oid_for(source.as_bytes());
         let path = fixture.root().join("shared-embedded-modules.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -1863,7 +1957,7 @@ mod primary;
             .unwrap();
         drop(state);
         drop(store);
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         assert_eq!(
             store
                 .rust_usage_facts(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"))
@@ -1962,7 +2056,7 @@ mod primary;
         let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
         let expected = state.rust_usage_facts.clone();
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("rust").unwrap();
         store
             .write_parsed_blob(
@@ -2104,7 +2198,7 @@ mod primary;
         }
         let oid = oid_for(source.as_bytes());
         let path = fixture.root().join("macro-declarations.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let mut invalid = state.clone();
         invalid.rust_usage_facts.module_routes.item_macros[0].declaration =
             brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId::new(u32::MAX);
@@ -2140,7 +2234,7 @@ mod primary;
             .unwrap();
         drop(state);
         drop(store);
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         assert_eq!(
             store
                 .rust_usage_facts(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"))
@@ -2178,10 +2272,9 @@ mod primary;
         drop(conn);
         // Simulate a legacy or damaged publication without bypassing either
         // typed reader: NULL is unavailable, never a private/non-macro result.
-        store.conn.execute(|conn| {
+        store.conn.execute_fixture(|conn| {
             conn.execute_batch(
-                "DROP TRIGGER source_rust_declaration_properties_no_update_after_seal;
-                 UPDATE source_rust_declaration_properties SET declaration_kind = NULL, macro_exported = NULL;",
+                "UPDATE source_rust_declaration_properties SET declaration_kind = NULL, macro_exported = NULL;",
             ).unwrap();
         });
         assert!(
@@ -2217,7 +2310,7 @@ mod primary;
         let expected = state.rust_usage_facts.module_routes.item_macros.clone();
         assert_eq!(expected.len(), 1);
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -2225,10 +2318,9 @@ mod primary;
                 &state,
             )
             .unwrap();
-        store.conn.execute(|conn| {
+        store.conn.execute_fixture(|conn| {
             conn.execute_batch(
-                "DROP TRIGGER source_rust_macro_definitions_no_update_after_seal;
-                 UPDATE source_rust_macro_definitions SET context_occurrence_id = NULL;",
+                "UPDATE source_rust_macro_definitions SET context_occurrence_id = NULL;",
             )
             .unwrap();
         });
@@ -2318,7 +2410,7 @@ replay! {
         expected.sort_by_key(|(_, property)| property.declaration.get());
         let oid = oid_for(source.as_bytes());
         let path = fixture.root().join("declaration-properties.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let generation = store
             .ensure_language_epoch_value("rust", "declaration-property-test")
             .unwrap();
@@ -2363,7 +2455,7 @@ replay! {
         drop(state);
         drop(store);
 
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let read = || {
             store
                 .rust_declaration_properties(
@@ -2398,7 +2490,7 @@ replay! {
             let checks = std::cell::Cell::new(0);
             assert!(
                 read_unit_rows_while(
-                    &conn,
+                    &store.counted_connection(&conn),
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
                     &RustAdapter::for_tests(),
                     &file,
@@ -2416,7 +2508,7 @@ replay! {
                 let step = std::cell::Cell::new(0);
                 assert!(
                     read_unit_rows_while(
-                        &conn,
+                        &store.counted_connection(&conn),
                         &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
                         &RustAdapter::for_tests(),
                         &file,
@@ -2530,11 +2622,7 @@ replay! {
                 .is_none()
         );
         let damaged_declaration = i64::from(property("Unit").declaration.get());
-        store.conn.execute(move |conn| {
-            conn.execute_batch(
-                "DROP TRIGGER source_rust_declaration_properties_no_delete_after_seal",
-            )
-            .unwrap();
+        store.conn.execute_fixture(move |conn| {
             conn.execute(
                 "DELETE FROM source_rust_declaration_properties WHERE declaration_id = ?1",
                 [damaged_declaration],
@@ -2561,14 +2649,8 @@ replay! {
             )
             .unwrap();
         assert_eq!(read(), expected);
-        store.conn.execute(|conn| {
-            conn.execute_batch(
-                "DROP TRIGGER source_rust_declaration_properties_no_update_after_seal",
-            )
-            .unwrap();
-        });
         for column in ["has_impl_or_trait_ancestor", "nearest_declaration_boundary"] {
-            store.conn.execute(move |conn| {
+            store.conn.execute_fixture(move |conn| {
                 conn.execute(
                     &format!("UPDATE source_rust_declaration_properties SET {column} = NULL"),
                     [],
@@ -2642,7 +2724,7 @@ replay! {
         assert_ne!(repeated[0].2, repeated[1].2);
         let oid = oid_for(source.as_bytes());
         let path = fixture.root().join("embedded-declarations.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -2653,7 +2735,7 @@ replay! {
         drop(state);
         drop(store);
 
-        let reopened = AnalyzerStore::open_persistent(&path).unwrap();
+        let reopened = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let conn = reopened.read_conn().unwrap();
         let actual = conn.prepare(
             "SELECT declaration.declaration_id, unit.identifier, occurrence.start_byte, occurrence.end_byte
@@ -2695,7 +2777,7 @@ replay! {
         let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
         let oid = oid_for(source.as_bytes());
         let path = fixture.root().join("bridged-macro-items.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -2892,7 +2974,7 @@ helper::wrap! {
         let expected_usage = state.rust_usage_facts.clone();
         let oid = oid_for(source.as_bytes());
         let path = fixture.root().join("raw-embedded-imports.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -2903,7 +2985,7 @@ helper::wrap! {
         drop(state);
         drop(store);
 
-        let reopened = AnalyzerStore::open_persistent(&path).unwrap();
+        let reopened = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let conn = reopened.read_conn().unwrap();
         let actual_rows = conn
             .prepare(
@@ -3024,7 +3106,7 @@ helper::wrap! {
             .build();
         let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("rust", "missing-import-scope")
             .unwrap();
@@ -3057,6 +3139,7 @@ helper::wrap! {
         // the publication boundary with otherwise valid production rows.
         let mut conn = store.conn.lock().unwrap();
         let tx = conn.transaction().unwrap();
+        let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&tx);
         tx.execute_batch(
             "DROP TRIGGER source_fact_manifests_no_reopen;
              UPDATE source_fact_manifests SET publication_state = 'building';",
@@ -3084,6 +3167,7 @@ helper::wrap! {
             error.to_string().contains("local_scope_start_byte"),
             "{error}"
         );
+        drop(_fixture);
         tx.rollback().unwrap();
     }
 
@@ -3098,7 +3182,7 @@ helper::wrap! {
         let file = fixture.file("src/lib.rs");
         let state = parse_state(&RustAdapter::for_tests(), &file);
         let oid = oid_for(b"use crate::model::Thing as Local;\n");
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -3111,8 +3195,6 @@ helper::wrap! {
             let conn = store.conn.lock().unwrap();
             let _fixture =
                 brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
-            conn.execute_batch("DROP TRIGGER source_import_segments_no_delete_after_seal")
-                .unwrap();
             conn.execute("DELETE FROM source_import_segments", [])
                 .unwrap();
         }
@@ -3210,7 +3292,7 @@ helper::wrap! {
             export.is_glob = !export.is_glob;
         }
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -3606,7 +3688,7 @@ helper::wrap! {
     /// cannot clone, or a trigger that writes extra rows, therefore fails the
     /// test instead of leaving the clones partial.
     fn replicate_persisted_blob_rows(
-        store: &AnalyzerStore,
+        store: &ConcreteAnalyzerStore,
         seed_oid: git2::Oid,
         clone_oids: &[git2::Oid],
     ) {
@@ -4003,7 +4085,7 @@ helper::wrap! {
                 .is_some_and(|facts| facts.generic_imports.len() == state.imports.len())
         );
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("rust").unwrap();
         let oids: Vec<_> = (0..4096)
             .map(|index| oid_for(format!("canonical generic import plan blob {index}").as_bytes()))
@@ -4016,7 +4098,7 @@ helper::wrap! {
         // persist cycles (#14693, #14704).
         let seed_oid = oids[0];
         let prepared = vec![
-            AnalyzerStore::prepare_parsed_blob(
+            ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(seed_oid, "rust"),
                 generation,
                 &RustAdapter::for_tests(),
@@ -4024,8 +4106,9 @@ helper::wrap! {
             )
             .unwrap(),
         ];
-        let (outcomes, stats) =
-            store.persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION)
+            .unwrap();
         assert_eq!(
             stats.committed_blobs, 1,
             "seed blob must go through the real writer: {stats:?}"
@@ -4091,7 +4174,7 @@ helper::wrap! {
             );
         };
 
-        let check = |store: &AnalyzerStore| {
+        let check = |store: &ConcreteAnalyzerStore| {
             let routes = store
                 .rust_module_route_facts_while(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(git2::Oid::zero(), "rust"),
@@ -4183,8 +4266,9 @@ helper::wrap! {
                     params![
                         requested[0],
                         generation.get(),
-                        source_facts::SOURCE_FACTS_VERSION,
-                        brokk_bifrost_core::gitblob::ParseVariant::Empty
+                        brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Rust).facts_version,
+                        brokk_bifrost_core::gitblob::ParseVariant::Empty,
+                        brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Rust).witness.as_ref().map(|w| w.as_slice())
                     ],
                     |row| row.get::<_, String>(3),
                 )
@@ -4289,40 +4373,56 @@ helper::wrap! {
             );
             // The route reader uses exact 400-OID batches, unlike the
             // primitive reader's padded arity ladder.
-            let route_placeholders = std::iter::repeat_n("?", 400).collect::<Vec<_>>().join(", ");
-            let mut route_params = vec![
-                rusqlite::types::Value::Text("rust".into()),
-                rusqlite::types::Value::Integer(generation.get()),
-            ];
-            route_params.extend(
-                requested[..400]
-                    .iter()
-                    .cloned()
-                    .map(rusqlite::types::Value::Text),
-            );
-            let route_plan = conn.prepare(&format!(
-                "EXPLAIN QUERY PLAN SELECT keys.blob_oid, facts.macro_name, facts.visible_after,
-                     facts.scope_start, facts.scope_end, facts.passthrough, facts.exported, facts.declaration_id
-                 FROM rust_published_fact_blobs AS keys
-                 JOIN rust_item_macros AS facts ON facts.blob_id = keys.blob_id AND facts.lang = keys.lang
-                 WHERE keys.lang = ?1 AND keys.parse_variant = x'' AND keys.generation = ?2 AND keys.blob_oid IN ({route_placeholders})
-                 ORDER BY keys.blob_oid, facts.ordinal"
-            )).unwrap().query_map(params_from_iter(route_params.iter()), |row| row.get::<_, String>(3))
-                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-            for table in ["macro", "property", "declaration", "definition", "context"] {
+            let (route_placeholders, route_params) =
+                brokk_bifrost_store::analyzer::store::rust_fact_oid_query_parameters(
+                    &brokk_bifrost_core::gitblob::BlobKey::unvaried(git2::Oid::zero(), "rust"),
+                    generation,
+                    &requested[..400],
+                );
+            let route_queries = [
+                "rust_route_scopes_400",
+                "rust_route_routes_400",
+                "rust_route_gates_400",
+                "rust_route_macros_400",
+            ]
+            .map(|name| {
+                brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned(name)
+                    .sql
+            });
+            let mut incompatible = route_params.clone();
+            let witness_index = incompatible.len() - 1;
+            incompatible[witness_index] = match &route_params[witness_index] {
+                rusqlite::types::Value::Null => rusqlite::types::Value::Blob(vec![0; 32]),
+                rusqlite::types::Value::Blob(value) => {
+                    let mut changed = value.clone();
+                    changed[0] ^= 1;
+                    rusqlite::types::Value::Blob(changed)
+                }
+                other => panic!("unexpected format witness binding: {other:?}"),
+            };
+            for (index, route_sql) in route_queries.iter().enumerate() {
+                let mut statement = conn.prepare(route_sql).unwrap();
+                let admitted = statement
+                    .query_map(params_from_iter(route_params.iter()), |_| Ok(()))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
                 assert!(
-                    route_plan
-                        .iter()
-                        .any(|line| line.contains(&format!("SEARCH {table} USING PRIMARY KEY"))),
-                    "{route_plan:?}"
+                    admitted.len() >= 400,
+                    "route projection {index} must reach its populated rows"
+                );
+                let refused = statement
+                    .query_map(params_from_iter(incompatible.iter()), |_| Ok(()))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert!(
+                    refused.is_empty(),
+                    "route projection {index} must refuse a different full witness"
                 );
             }
-            assert!(
-                route_plan
-                    .iter()
-                    .all(|line| !line.starts_with("SCAN ") && !line.contains("MATERIALIZE")),
-                "{route_plan:?}"
-            );
+            let mut legacy_route_params = vec![route_params[0].clone(), route_params[1].clone()];
+            legacy_route_params.extend_from_slice(&route_params[3..3 + 400]);
             for (table, fields, order) in [
                 (
                     "rust_modules",
@@ -4354,7 +4454,7 @@ helper::wrap! {
                 let plan = conn
                     .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                     .unwrap()
-                    .query_map(params_from_iter(route_params.iter()), |row| {
+                    .query_map(params_from_iter(legacy_route_params.iter()), |row| {
                         row.get::<_, String>(3)
                     })
                     .unwrap()
@@ -4368,7 +4468,7 @@ helper::wrap! {
                 let rows = conn
                     .prepare(&sql)
                     .unwrap()
-                    .query_map(params_from_iter(route_params.iter()), |row| {
+                    .query_map(params_from_iter(legacy_route_params.iter()), |row| {
                         row.get::<_, String>(0)
                     })
                     .unwrap()
@@ -4389,8 +4489,9 @@ helper::wrap! {
                     params![
                         requested[0],
                         0,
-                        source_facts::SOURCE_FACTS_VERSION,
-                        brokk_bifrost_core::gitblob::ParseVariant::Empty
+                        brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Rust).facts_version,
+                        brokk_bifrost_core::gitblob::ParseVariant::Empty,
+                        brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Rust).witness.as_ref().map(|w| w.as_slice())
                     ],
                     |row| row.get::<_, String>(3),
                 )
@@ -4423,15 +4524,21 @@ helper::wrap! {
                 1,
                 "exact import locations decode one arena: {location_plan:#?}"
             );
-            for (table, key) in [
-                ("arena", "blob_id=?"),
-                ("source", "blob_id=? AND import_id=?"),
-                ("target", "blob_id=? AND ordinal=?"),
-                ("context", "blob_id=? AND declaration_occurrence_id=?"),
+            for (table, access, key) in [
+                ("arena", "INTEGER PRIMARY KEY", "rowid=?"),
+                ("source", "PRIMARY KEY", "blob_id=? AND import_id=?"),
+                ("target", "PRIMARY KEY", "blob_id=? AND ordinal=?"),
+                (
+                    "context",
+                    "PRIMARY KEY",
+                    "blob_id=? AND declaration_occurrence_id=?",
+                ),
             ] {
                 assert!(
-                    location_plan.iter().any(|detail| detail
-                        .contains(&format!("SEARCH {table} USING PRIMARY KEY ({key})"))),
+                    location_plan
+                        .iter()
+                        .any(|detail| detail
+                            .contains(&format!("SEARCH {table} USING {access} ({key})"))),
                     "exact import locations must seek {table}: {location_plan:#?}"
                 );
             }
@@ -4550,7 +4657,7 @@ helper::wrap! {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(temp.path(), "src/lib.rs", SOURCE);
         let state = Arc::new(parse_state(&RustAdapter::for_tests(), &file));
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("rust").unwrap();
         let oids: Vec<_> = (0..1_200)
             .map(|index| oid_for(format!("import blob {index}").as_bytes()))
@@ -4559,7 +4666,7 @@ helper::wrap! {
         let prepared = oids
             .iter()
             .map(|oid| {
-                AnalyzerStore::prepare_parsed_blob(
+                ConcreteAnalyzerStore::prepare_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(*oid, "rust"),
                     generation,
                     &RustAdapter::for_tests(),
@@ -4568,8 +4675,9 @@ helper::wrap! {
             })
             .collect::<Result<Vec<_>>>()
             .unwrap();
-        let (outcomes, stats) =
-            store.persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION)
+            .unwrap();
         assert_eq!(stats.committed_blobs, oids.len());
         assert_eq!(stats.failed_blobs, 0, "persisted import blobs: {stats:?}");
         assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
@@ -4638,7 +4746,7 @@ helper::wrap! {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(temp.path(), "src/lib.rs", SOURCE);
         let oid = oid_for(SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -4740,7 +4848,7 @@ helper::wrap! {
     fn rust_fact_rows_cascade_with_their_blob() {
         let temp = tempfile::TempDir::new().unwrap();
         let (store, oid) = rust_fixture_store(temp.path(), "src/lib.rs", RUST_USAGE_FACT_FIXTURE);
-        let count = |store: &AnalyzerStore| {
+        let count = |store: &ConcreteAnalyzerStore| {
             let conn = store.conn.lock().unwrap();
             [
                 "rust_exports",
@@ -4770,7 +4878,7 @@ helper::wrap! {
         {
             let conn = store.conn.lock().unwrap();
             let _fixture =
-                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
             conn.execute(
                 "DELETE FROM blobs WHERE blob_oid = ?1 AND lang = ?2",
                 params![oid.to_string(), "rust"],
@@ -4992,7 +5100,7 @@ helper::wrap! {
     fn rust_module_route_rows_cascade_with_their_blob() {
         let temp = tempfile::TempDir::new().unwrap();
         let (store, oid) = rust_fixture_store(temp.path(), "src/lib.rs", RUST_MODULE_ROUTE_FIXTURE);
-        let counts = |store: &AnalyzerStore| {
+        let counts = |store: &ConcreteAnalyzerStore| {
             let conn = store.conn.lock().unwrap();
             [
                 "rust_module_scopes",
@@ -5018,7 +5126,7 @@ helper::wrap! {
         {
             let conn = store.conn.lock().unwrap();
             let _fixture =
-                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
             conn.execute(
                 "DELETE FROM blobs WHERE blob_oid = ?1 AND lang = ?2",
                 params![oid.to_string(), "rust"],
@@ -5112,7 +5220,7 @@ helper::wrap! {
         let route_file = write_file(temp.path(), "src/routes.rs", RUST_MODULE_ROUTE_FIXTURE);
         let first_oid = oid_for(RUST_USAGE_FACT_FIXTURE.as_bytes());
         let route_oid = oid_for(RUST_MODULE_ROUTE_FIXTURE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let first_state = parse_state(&RustAdapter::for_tests(), &first_file);
         let expected_first = first_state.rust_usage_facts.clone();
         store
@@ -5191,7 +5299,7 @@ helper::wrap! {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(temp.path(), "src/facts.rs", RUST_USAGE_FACT_FIXTURE);
         let oid = oid_for(RUST_USAGE_FACT_FIXTURE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -5271,10 +5379,14 @@ mod scope {
 replay! { mod replayed; }
 ";
 
-    fn rust_fixture_store(temp: &Path, rel_path: &str, fixture: &str) -> (AnalyzerStore, Oid) {
+    fn rust_fixture_store(
+        temp: &Path,
+        rel_path: &str,
+        fixture: &str,
+    ) -> (ConcreteAnalyzerStore, Oid) {
         let file = write_file(temp, rel_path, fixture);
         let oid = oid_for(fixture.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -5293,13 +5405,13 @@ replay! { mod replayed; }
     ) -> Vec<String> {
         let state = parse_state(adapter, file);
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value(lang, "short-name-vocabulary-pin-v1")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, lang),
                 generation,
                 adapter,

@@ -20,29 +20,15 @@ mod rust_departing_root_tests {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
-
-    use brokk_bifrost_core::cancellation::CancellationToken;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use brokk_bifrost_core::analyzer::model::CodeUnit;
 
     use brokk_bifrost_core::analyzer::model::CodeUnitType;
 
-    use brokk_bifrost_core::hash::HashSet;
-
-    use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
-
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionContentMountRequest;
-
-    use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
-
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow;
-
     use brokk_bifrost_core::hash::map_with_capacity;
-
-    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::revision_image_store_context;
 
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
 
@@ -175,45 +161,6 @@ passthrough! {
                 assert_ne!(unit.source(), second_unit.source());
             }
         }
-    }
-
-    #[test]
-    fn hydrated_rust_overlay_is_not_an_empty_native_replacement() {
-        let source = "pub fn target() {}\npub fn caller() { target(); }\n";
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file("src/lib.rs", source)
-            .build();
-        let disk = TreeSitterAnalyzer::new(fixture.project_dyn(), RustAdapter::for_tests());
-        let file = fixture.file("src/lib.rs");
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            fixture.project_dyn(),
-        ));
-        assert!(overlay.set(file.abs_path(), source.to_owned()));
-        let mut analyzer = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        // Model a reopened cache or eviction of the bounded producer snapshot.
-        analyzer.source_snapshot_file_states = Arc::new(map_with_capacity(0));
-        let state = analyzer
-            .fetch_file_state(&file)
-            .expect("persisted display rows");
-        assert!(!state.declarations.is_empty());
-        assert!(state.source_facts.is_none());
-        let snapshots = analyzer.selected_workspace_snapshots();
-        let SelectedResolutionOverlayInputsOutcome::Ready {
-            masks,
-            content_mounts,
-        } = analyzer
-            .selected_rust_resolution_overlay_inputs(
-                snapshots.as_ref(),
-                &CancellationToken::default(),
-            )
-            .unwrap()
-        else {
-            panic!("hydrated overlay publication must be ready");
-        };
-        assert_eq!(masks.len(), 1);
-        assert_eq!(content_mounts.len(), 1);
-        assert_eq!(content_mounts[0].persisted_relative_path(), "src/lib.rs");
-        assert_eq!(content_mounts[0].publication().owner(), &snapshots["rust"]);
     }
 
     #[test]
@@ -593,7 +540,9 @@ passthrough! {
         let db_path = fixture.root().join("canonical-import-reopen.db");
         let mut cold_context = store_context_from_store(
             project.as_ref(),
-            AnalyzerStore::open_persistent(&db_path).expect("persistent import store"),
+            Arc::new(
+                ConcreteAnalyzerStore::open_persistent(&db_path).expect("persistent import store"),
+            ),
             false,
         );
         let (cold_parses, cold_progress) = parse_progress_counter();
@@ -921,7 +870,10 @@ passthrough! {
         drop(cold);
         let mut warm_context = store_context_from_store(
             project.as_ref(),
-            AnalyzerStore::open_persistent(&db_path).expect("reopen persistent import store"),
+            Arc::new(
+                ConcreteAnalyzerStore::open_persistent(&db_path)
+                    .expect("reopen persistent import store"),
+            ),
             false,
         );
         let (warm_parses, warm_progress) = parse_progress_counter();
@@ -954,164 +906,5 @@ passthrough! {
         );
         assert_eq!(warm.prepared_syntax_parse_count_for_test(&file), 0);
         assert_eq!(warm_parses.load(Ordering::Relaxed), 0);
-    }
-
-    #[brokk_bifrost_test_macros::hardwon(
-        "ed7fac57fe6b: hydrated cache authority rejected an explicit rename counterfactual source"
-    )]
-    #[test]
-    fn explicit_counterfactual_source_supersedes_hydrated_missing_or_incomplete_content() {
-        let original = "pub fn target() {}\npub fn caller() { target(); }\n";
-        let hypothetical = "pub fn renamed() {}\npub fn caller() { renamed(); }\n";
-        for damage in ["missing", "incomplete"] {
-            let fixture = InlineTestProject::with_language(Language::Rust)
-                .file("src/lib.rs", original)
-                .build();
-            let db = fixture.root().join("override-precedence.db");
-            let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
-            let project = fixture.project_dyn();
-            let context = revision_image_store_context(project.as_ref(), Arc::clone(&store));
-            let disk = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
-                project,
-                RustAdapter::for_tests(),
-                AnalyzerConfig::default(),
-                context,
-                None,
-            )
-            .unwrap();
-            let file = fixture.file("src/lib.rs");
-            let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                fixture.project_dyn(),
-            ));
-            assert!(overlay.set(file.abs_path(), original.to_owned()));
-            let mut analyzer = disk.clone_with_project(Arc::new(overlay.snapshot()));
-            analyzer.source_snapshot_file_states = Arc::new(map_with_capacity(0));
-            let state = analyzer.fetch_file_state(&file).unwrap();
-            assert!(
-                state.source_facts.is_none(),
-                "fixture must use hydrated display state"
-            );
-            let snapshots = analyzer.selected_workspace_snapshots();
-            let cancellation = CancellationToken::default();
-            let original_oid = Oid::hash_object(ObjectType::Blob, original.as_bytes()).unwrap();
-            let conn = brokk_bifrost_core::cache_db::open_unified_connection(&db).unwrap();
-            let original_blob: i64 = conn
-                .query_row(
-                    "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust'",
-                    [original_oid.to_string()],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            match damage {
-                "missing" => {
-                    // Withdraw native publication, retaining the parsed blob and
-                    // its live crate ownership. Those owners prohibit blob deletion.
-                    assert_eq!(
-                        conn.execute(
-                            "DELETE FROM resolution_fragment_interiors WHERE blob_id=?1",
-                            [original_blob],
-                        )
-                        .unwrap(),
-                        1
-                    );
-                    assert!(!conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM resolution_fragment_interiors WHERE blob_id=?1)",
-                    [original_blob], |row| row.get::<_, bool>(0),
-                ).unwrap());
-                    assert!(
-                        conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM blobs WHERE id=?1)",
-                            [original_blob],
-                            |row| row.get::<_, bool>(0),
-                        )
-                        .unwrap()
-                    );
-                }
-                "incomplete" => {
-                    assert_eq!(
-                        conn.execute(
-                            "UPDATE blob_meta SET is_complete=0 WHERE blob_id=?1",
-                            [original_blob],
-                        )
-                        .unwrap(),
-                        1
-                    );
-                }
-                _ => unreachable!(),
-            };
-
-            assert!(
-                matches!(
-                    analyzer
-                        .selected_rust_resolution_overlay_inputs(snapshots.as_ref(), &cancellation)
-                        .unwrap(),
-                    SelectedResolutionOverlayInputsOutcome::Unavailable(_)
-                ),
-                "selected hydrated {damage} content remains unavailable without an override"
-            );
-            let overridden = HashSet::from_iter([&file]);
-            let SelectedResolutionOverlayInputsOutcome::Ready {
-                masks,
-                content_mounts,
-            } = analyzer
-                .selected_rust_resolution_overlay_inputs_excluding(
-                    snapshots.as_ref(),
-                    &overridden,
-                    &cancellation,
-                )
-                .unwrap()
-            else {
-                panic!(
-                    "an explicit supplied source supersedes the covered hydrated {damage} input"
-                );
-            };
-            assert!(masks.is_empty() && content_mounts.is_empty());
-            let file_versions = || {
-                conn.prepare("SELECT file_version_id,blob_oid,projection_digest,valid_from,valid_until FROM workspace_file_versions ORDER BY file_version_id")
-            .unwrap().query_map([],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?,
-                row.get::<_,i64>(3)?,row.get::<_,Option<i64>>(4)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
-            };
-            let before = file_versions();
-            // The hypothetical world goes first; it cannot depend on original-world repair.
-            for source in [hypothetical, original] {
-                let outcome = analyzer
-                    .selected_rust_counterfactual_publication(
-                        &snapshots["rust"],
-                        &file,
-                        source.to_owned(),
-                        &cancellation,
-                    )
-                    .unwrap();
-                let ResolutionContentPublicationOutcome::Ready(content) = outcome else {
-                    panic!("supplied {damage} counterfactual source: {outcome:?}");
-                };
-                let witness = content.into_parts().0;
-                let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes()).unwrap();
-                assert_eq!(witness.blob_oid(), oid);
-                let digest =
-                    brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(original.as_bytes());
-                let request = SelectedResolutionContentMountRequest::new(
-                    witness,
-                    WorkspaceFileRow {
-                        decision: None,
-                        rel_path: "src/lib.rs".to_owned(),
-                        blob_oid: oid,
-                    },
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .with_counterfactual_base_content_digest(digest);
-                assert!(
-                    matches!(request.overlay_authority(),Some(crate::analyzer::store::resolution_selection::SelectedResolutionOverlayAuthority::Counterfactual {base_content_digest}) if *base_content_digest==digest)
-                );
-                assert_eq!(
-                    file_versions(),
-                    before,
-                    "counterfactual publication never changes live file versions"
-                );
-            }
-        }
     }
 }

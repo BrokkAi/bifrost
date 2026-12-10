@@ -19,8 +19,8 @@ use tree_sitter::Node;
 
 use crate::bindings::{
     PythonDirectScopeBindingKind, PythonLexicalNameResolution, PythonLexicalScopeInventory,
-    python_direct_scope_bindings_bounded, python_executable_scope_children,
-    python_name_resolution_at,
+    PythonNameBindingOwner, python_direct_scope_bindings_bounded, python_executable_scope_children,
+    python_name_binding_owner_at, python_name_resolution_at,
 };
 use crate::imports::python_import_bindings_from_tree;
 use crate::syntax::{python_parameter_name, python_plain_string_literal};
@@ -430,6 +430,41 @@ fn is_binding_target(node: Node<'_>) -> bool {
     false
 }
 
+/// Whether this occurrence of a name binds or declares it instead of reading
+/// the value it had before. Rebinding an imported module or member name does
+/// not replace the module or its member, so it is not a module mutation.
+///
+/// An augmented assignment still reads its target: `os += repl` evaluates
+/// `repl.__radd__(os)`, handing the module object to workspace code.
+fn is_name_binding_or_declaration(node: Node<'_>) -> bool {
+    if is_augmented_assignment_target(node) {
+        return false;
+    }
+    if is_binding_target(node) {
+        return true;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "global_statement" | "nonlocal_statement" => true,
+        "function_definition" | "class_definition" => parent
+            .child_by_field_name("name")
+            .is_some_and(|name| name.id() == node.id()),
+        _ => false,
+    }
+}
+
+/// Whether this node is the direct target of `target += value`.
+fn is_augmented_assignment_target(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == "augmented_assignment"
+            && parent
+                .child_by_field_name("left")
+                .is_some_and(|left| left.id() == node.id())
+    })
+}
+
 /// The innermost function or lambda whose body executes this node, or `None`
 /// when the node is outside a function or lambda body.
 pub(crate) fn enclosing_execution_context<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
@@ -742,7 +777,9 @@ pub enum PythonModuleMemberMutation {
 ///     and its attribute-object position. An alias, a call argument, a return,
 ///     or a subscript can carry the shared module object to a writer this walk
 ///     cannot see, so the proof refuses every member instead of following the
-///     value. A `sys.modules` read is classified by its structured key;
+///     value. An occurrence in a binding or declaration position is not a read
+///     of the module object, so it is not an escape witness. A `sys.modules`
+///     read is classified by its structured key;
 ///     dynamic-key results are possible aliases and use the same alias
 ///     handling. A table write matters only when its stored value is or may
 ///     be this module. `sys.modules` passed as the mapping of pytest's
@@ -760,6 +797,81 @@ pub fn python_module_member_mutation(
     member: &str,
     max_nodes: usize,
 ) -> Option<PythonModuleMemberMutation> {
+    walk_module_mutations(
+        root,
+        source,
+        source_module,
+        module,
+        max_nodes,
+        &mut |finding| match finding {
+            ModuleMutationFinding::Write(written, range) if written == member => {
+                Some(PythonModuleMemberMutation::Write(range))
+            }
+            ModuleMutationFinding::Write(..) => None,
+            ModuleMutationFinding::Escape(range) => Some(PythonModuleMemberMutation::Escape(range)),
+        },
+    )
+}
+
+/// Everything in one file that can replace a member of `module`, for every
+/// member at once. `named` holds the members a write-shaped target names, in
+/// the part of the file the walk covered; `end` is the walk's stop: an escape
+/// (every member), the node budget (no member is proved), or `None` when the
+/// file was walked to its end.
+///
+/// For any member this answers exactly as [`python_module_member_mutation`]:
+/// the walk, its budget and its escapes do not depend on the member, which
+/// decides only whether a named write matches. So the member is a write when
+/// `named` holds it, and otherwise the file's `end` is its answer.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PythonModuleMutationFacts {
+    pub named: HashSet<String>,
+    pub end: Option<PythonModuleMemberMutation>,
+}
+
+pub fn python_module_mutation_facts(
+    root: Node<'_>,
+    source: &str,
+    source_module: &str,
+    module: &str,
+    max_nodes: usize,
+) -> PythonModuleMutationFacts {
+    let mut named = HashSet::default();
+    let end = walk_module_mutations(
+        root,
+        source,
+        source_module,
+        module,
+        max_nodes,
+        &mut |finding| match finding {
+            ModuleMutationFinding::Write(member, _) => {
+                named.insert(member);
+                None
+            }
+            ModuleMutationFinding::Escape(range) => Some(PythonModuleMemberMutation::Escape(range)),
+        },
+    );
+    PythonModuleMutationFacts { named, end }
+}
+
+/// One replacement the walk found: a write-shaped target naming a member of the
+/// module, or the module object reaching a position the walk cannot follow.
+enum ModuleMutationFinding {
+    Write(String, Range),
+    Escape(Range),
+}
+
+/// The walk behind both questions. `on_finding` returns the stop to end the
+/// walk with, or `None` to keep walking; the walk itself never looks at a
+/// member.
+fn walk_module_mutations(
+    root: Node<'_>,
+    source: &str,
+    source_module: &str,
+    module: &str,
+    max_nodes: usize,
+    on_finding: &mut dyn FnMut(ModuleMutationFinding) -> Option<PythonModuleMemberMutation>,
+) -> Option<PythonModuleMemberMutation> {
     let mut budget = NodeBudget::new(max_nodes);
     let bindings = python_import_bindings_from_tree(root, source);
     let Some(facts) =
@@ -768,29 +880,33 @@ pub fn python_module_member_mutation(
         return Some(PythonModuleMemberMutation::Budget);
     };
     let table_aliases = &facts.aliases;
-    let locals: Vec<String> = bindings
-        .iter()
-        .filter(|binding| {
-            binding.qualified_name == module
-                || binding
-                    .qualified_name
-                    .split('.')
-                    .next()
-                    .is_some_and(|root_module| {
-                        root_module == module && binding.consumed_attributes > 0
-                    })
-        })
-        .map(|binding| binding.local_name.clone())
-        .collect();
+    let mut locals: HashMap<&str, Vec<_>> = HashMap::default();
+    for binding in &bindings {
+        let bound = module_import_binding_name(binding);
+        if module == bound
+            || module
+                .strip_prefix(bound)
+                .is_some_and(|suffix| suffix.starts_with('.'))
+        {
+            locals
+                .entry(binding.local_name.as_str())
+                .or_default()
+                .push(binding);
+        }
+    }
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if !budget.visit() {
             return Some(PythonModuleMemberMutation::Budget);
         }
         if node.kind() == "call"
-            && python_mock_patch_may_replace_module_member(node, source, &bindings, module, member)
+            && let Some(member) = python_mock_patch_replaced_member(node, source, &bindings, module)
+            && let Some(stop) = on_finding(ModuleMutationFinding::Write(
+                member.to_owned(),
+                node_source_range(node),
+            ))
         {
-            return Some(PythonModuleMemberMutation::Write(node_source_range(node)));
+            return Some(stop);
         }
         // `mock.patch.dict` resolves a dotted string target by import, so
         // `"sys.modules"` names the table without an attribute node to find.
@@ -835,10 +951,11 @@ pub fn python_module_member_mutation(
                             return Some(PythonModuleMemberMutation::Escape(range));
                         }
                         PythonSysModulesLookup::Target(read) => {
-                            if let Some(mutation) =
-                                python_sys_modules_read_use(read, source, member, table_aliases)
+                            if let Some(finding) =
+                                python_sys_modules_read_use(read, source, table_aliases)
+                                && let Some(stop) = on_finding(finding)
                             {
-                                return Some(mutation);
+                                return Some(stop);
                             }
                         }
                     }
@@ -846,19 +963,59 @@ pub fn python_module_member_mutation(
                     return Some(PythonModuleMemberMutation::Escape(node_source_range(node)));
                 }
             }
+            // Attribute-name identifiers are members, not references to a
+            // lexical import binding with the same spelling.
+            if node.parent().is_some_and(|parent| {
+                parent.kind() == "attribute"
+                    && parent
+                        .child_by_field_name("attribute")
+                        .is_some_and(|attribute| attribute.id() == node.id())
+            }) {
+                continue;
+            }
             let table_alias = table_aliases.contains(name);
-            if table_alias && python_module_table_alias_binding_use(node, source, table_aliases) {
-                // A recognized table lookup binding is followed at its uses.
-            } else if (table_alias
-                || (locals.iter().any(|local| local == name)
-                    && !matches!(
-                        python_name_resolution_at(name, node, source),
-                        PythonLexicalNameResolution::Local | PythonLexicalNameResolution::Nonlocal
-                    )))
-                && let Some(mutation) =
-                    module_binding_use(node, source, &bindings, table_aliases, module, member)
+            let owner = locals
+                .get(name)
+                .map(|_| python_name_binding_owner_at(name, node, source));
+            let matching_bindings =
+                locals
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .filter(|binding| match &owner {
+                        Some(PythonNameBindingOwner::Module) => true,
+                        Some(PythonNameBindingOwner::Function { function, .. }) => {
+                            import_binding_owned_by(binding, *function)
+                        }
+                        Some(PythonNameBindingOwner::Comprehension) | None => false,
+                    });
+            let import_use = matching_bindings.clone().next().is_some();
+            let ordinary_use = if table_alias {
+                !python_module_table_alias_binding_use(node, source, table_aliases)
+            } else {
+                !module.contains('.') && import_use
+            };
+            if ordinary_use
+                && let Some(finding) =
+                    module_binding_use(node, source, &bindings, table_aliases, module, None)
+                && let Some(stop) = on_finding(finding)
             {
-                return Some(mutation);
+                return Some(stop);
+            }
+            if module.contains('.') && import_use {
+                for binding in matching_bindings {
+                    if let Some(finding) = module_binding_use(
+                        node,
+                        source,
+                        &bindings,
+                        table_aliases,
+                        module,
+                        Some(module_import_binding_name(binding)),
+                    ) && let Some(stop) = on_finding(finding)
+                    {
+                        return Some(stop);
+                    }
+                }
             }
         }
         let mut cursor = node.walk();
@@ -2171,9 +2328,8 @@ fn python_sys_modules_aliases<'tree>(
 fn python_sys_modules_read_use(
     read: Node<'_>,
     source: &str,
-    member: &str,
     aliases: &HashSet<String>,
-) -> Option<PythonModuleMemberMutation> {
+) -> Option<ModuleMutationFinding> {
     let mut expression = read;
     let mut direct_attribute = None;
     while let Some(parent) = expression.parent() {
@@ -2194,16 +2350,11 @@ fn python_sys_modules_read_use(
             .child_by_field_name("attribute")
             .map(|name| node_text(name, source));
         if name == Some("__dict__") {
-            return Some(PythonModuleMemberMutation::Escape(node_source_range(
-                attribute,
-            )));
+            return Some(ModuleMutationFinding::Escape(node_source_range(attribute)));
         }
-        if name == Some(member) && is_binding_target(attribute) {
-            return Some(PythonModuleMemberMutation::Write(node_source_range(
-                attribute,
-            )));
-        }
-        return None;
+        return name.filter(|_| is_binding_target(attribute)).map(|member| {
+            ModuleMutationFinding::Write(member.to_owned(), node_source_range(attribute))
+        });
     }
     if python_builtin_module_read(expression, source) {
         return None;
@@ -2227,7 +2378,7 @@ fn python_sys_modules_read_use(
     }) {
         return None;
     }
-    Some(PythonModuleMemberMutation::Escape(node_source_range(read)))
+    Some(ModuleMutationFinding::Escape(node_source_range(read)))
 }
 
 fn python_builtin_module_read(expression: Node<'_>, source: &str) -> bool {
@@ -2666,6 +2817,15 @@ fn python_mock_patch_may_replace_class_member(
         .any(|class| target_path == *class || target_path == format!("{class}.{member}"))
 }
 
+fn import_binding_owned_by(
+    binding: &crate::imports::PythonImportBinding,
+    function: Node<'_>,
+) -> bool {
+    binding.is_function_scoped()
+        && binding.scope_start_byte == function.start_byte()
+        && binding.scope_end_byte == function.end_byte()
+}
+
 fn python_imported_path(
     expression: Node<'_>,
     source: &str,
@@ -2673,16 +2833,29 @@ fn python_imported_path(
 ) -> Option<Vec<String>> {
     let (root, expression_path) = python_static_path(expression, source)?;
     let root_name = node_text(root, source);
-    if matches!(
-        python_name_resolution_at(root_name, root, source),
-        PythonLexicalNameResolution::Local | PythonLexicalNameResolution::Nonlocal
-    ) {
+    if !bindings
+        .iter()
+        .any(|binding| binding.local_name == root_name)
+    {
         return None;
     }
+    let owner = match python_name_binding_owner_at(root_name, root, source) {
+        PythonNameBindingOwner::Module => None,
+        PythonNameBindingOwner::Comprehension => return None,
+        PythonNameBindingOwner::Function {
+            function,
+            unique_import: true,
+        } => Some(function),
+        PythonNameBindingOwner::Function {
+            unique_import: false,
+            ..
+        } => return None,
+    };
     let latest_import = bindings
         .iter()
         .filter(|binding| {
             binding.local_name == root_name
+                && owner.is_none_or(|function| import_binding_owned_by(binding, function))
                 && binding.start_byte <= root.start_byte()
                 && binding.scope_start_byte <= root.start_byte()
                 && root.end_byte() <= binding.scope_end_byte
@@ -2691,6 +2864,7 @@ fn python_imported_path(
         .max()?;
     let binding = bindings.iter().find(|binding| {
         binding.local_name == root_name
+            && owner.is_none_or(|function| import_binding_owned_by(binding, function))
             && binding.start_byte == latest_import
             && binding.scope_start_byte <= root.start_byte()
             && root.end_byte() <= binding.scope_end_byte
@@ -2748,6 +2922,18 @@ fn python_static_path<'tree>(
     }
 }
 
+fn module_import_binding_name(binding: &crate::imports::PythonImportBinding) -> &str {
+    if binding.consumed_attributes > 0 {
+        binding
+            .qualified_name
+            .split('.')
+            .next()
+            .expect("import name has a root")
+    } else {
+        &binding.qualified_name
+    }
+}
+
 /// Classify one occurrence of a name bound to the module object.
 fn module_binding_use(
     node: Node<'_>,
@@ -2755,10 +2941,10 @@ fn module_binding_use(
     bindings: &[crate::imports::PythonImportBinding],
     table_aliases: &HashSet<String>,
     module: &str,
-    member: &str,
-) -> Option<PythonModuleMemberMutation> {
+    bound_module: Option<&str>,
+) -> Option<ModuleMutationFinding> {
     let Some(parent) = node.parent() else {
-        return Some(PythonModuleMemberMutation::Escape(node_source_range(node)));
+        return Some(ModuleMutationFinding::Escape(node_source_range(node)));
     };
     if matches!(
         parent.kind(),
@@ -2766,7 +2952,33 @@ fn module_binding_use(
     ) {
         return None;
     }
+    if is_name_binding_or_declaration(node) {
+        return None;
+    }
     let mut expression = node;
+    if let Some(bound) = bound_module {
+        let suffix = module
+            .strip_prefix(bound)
+            .expect("selected import is a module prefix");
+        if let Some(suffix) = suffix.strip_prefix('.') {
+            for segment in suffix.split('.') {
+                let Some(parent) = expression.parent().filter(|parent| {
+                    parent.kind() == "attribute"
+                        && parent
+                            .child_by_field_name("object")
+                            .is_some_and(|object| object.id() == expression.id())
+                }) else {
+                    return Some(ModuleMutationFinding::Escape(node_source_range(expression)));
+                };
+                let name = parent.child_by_field_name("attribute")?;
+                if node_text(name, source) != segment {
+                    return None;
+                }
+                expression = parent;
+            }
+        }
+    }
+    let mut members = Vec::new();
     while let Some(parent) = expression.parent() {
         if parent.kind() != "attribute"
             || parent
@@ -2775,38 +2987,47 @@ fn module_binding_use(
         {
             break;
         }
+        if bound_module.is_some() {
+            members.push(node_text(parent.child_by_field_name("attribute")?, source).to_owned());
+        }
         expression = parent;
     }
     if python_builtin_module_read(expression, source) {
         return None;
     }
-    let imported_path = python_imported_path(expression, source, bindings);
-    let table_alias_path = python_static_path(expression, source).and_then(|(root, suffix)| {
-        let root_name = node_text(root, source);
-        table_aliases.contains(root_name).then(|| {
-            let mut resolved = vec![module.to_owned()];
-            resolved.extend(suffix.into_iter().skip(1));
-            resolved
-        })
-    });
-    let Some(path) = imported_path.or(table_alias_path) else {
-        return Some(PythonModuleMemberMutation::Escape(node_source_range(node)));
+    let path = if bound_module.is_some() {
+        let mut path = vec![module.to_owned()];
+        path.extend(members);
+        path
+    } else {
+        let imported_path = python_imported_path(expression, source, bindings);
+        let table_alias_path = python_static_path(expression, source).and_then(|(root, suffix)| {
+            let root_name = node_text(root, source);
+            table_aliases.contains(root_name).then(|| {
+                let mut resolved = vec![module.to_owned()];
+                resolved.extend(suffix.into_iter().skip(1));
+                resolved
+            })
+        });
+        let Some(path) = imported_path.or(table_alias_path) else {
+            return Some(ModuleMutationFinding::Escape(node_source_range(node)));
+        };
+        path
     };
     let path = path.join(".");
-    let target = format!("{module}.{member}");
-    if path == target {
-        return is_binding_target(expression)
-            .then(|| PythonModuleMemberMutation::Write(node_source_range(expression)));
-    }
+    // `module.__dict__` hands out every member, so it is an escape before it
+    // is a write of a member that happens to be named `__dict__`.
     if path == format!("{module}.__dict__") || path == module {
-        return Some(PythonModuleMemberMutation::Escape(node_source_range(
-            expression,
-        )));
+        return Some(ModuleMutationFinding::Escape(node_source_range(expression)));
     }
-    if path.starts_with(&format!("{module}.")) {
-        None
-    } else {
-        Some(PythonModuleMemberMutation::Escape(node_source_range(node)))
+    match path
+        .strip_prefix(module)
+        .and_then(|rest| rest.strip_prefix('.'))
+    {
+        Some(member) => is_binding_target(expression).then(|| {
+            ModuleMutationFinding::Write(member.to_owned(), node_source_range(expression))
+        }),
+        None => Some(ModuleMutationFinding::Escape(node_source_range(node))),
     }
 }
 
@@ -2850,29 +3071,115 @@ fn python_test_helper_call<'tree>(
     }
 }
 
-fn python_mock_patch_may_replace_module_member(
+/// The member of `module` a `mock.patch("module.member")` call replaces.
+fn python_mock_patch_replaced_member<'source>(
     call: Node<'_>,
-    source: &str,
+    source: &'source str,
     bindings: &[crate::imports::PythonImportBinding],
     module: &str,
-    member: &str,
-) -> bool {
+) -> Option<&'source str> {
     if python_test_helper_call(call, source, bindings) != Some(PythonTestHelperCall::MockPatch) {
-        return false;
+        return None;
     }
-    let Some(arguments) = call.child_by_field_name("arguments") else {
-        return false;
-    };
+    let arguments = call.child_by_field_name("arguments")?;
     let mut cursor = arguments.walk();
-    let Some(target) = arguments.named_children(&mut cursor).next() else {
-        return false;
-    };
-    let expected = format!("{module}.{member}");
-    python_plain_string_literal(target, source) == Some(expected.as_str())
+    let target = arguments.named_children(&mut cursor).next()?;
+    python_plain_string_literal(target, source)?
+        .strip_prefix(module)?
+        .strip_prefix('.')
+}
+
+impl From<PythonRuntimeReadFacts>
+    for brokk_bifrost_core::analyzer::language_knowledge::RuntimeReadFacts
+{
+    fn from(facts: PythonRuntimeReadFacts) -> Self {
+        use brokk_bifrost_core::analyzer::language_knowledge::*;
+        Self {
+            reads: facts
+                .reads
+                .into_iter()
+                .map(|read| RuntimeRead {
+                    root_name: read.root_name,
+                    container: read.container,
+                    access: match read.access {
+                        PythonRuntimeAccessKey::Property(value) => {
+                            RuntimeAccessKey::Property(value)
+                        }
+                        PythonRuntimeAccessKey::Index(value) => RuntimeAccessKey::Index(value),
+                        PythonRuntimeAccessKey::Dynamic => RuntimeAccessKey::Dynamic,
+                        PythonRuntimeAccessKey::Unsupported => RuntimeAccessKey::Unsupported,
+                    },
+                    range: read.range,
+                    container_range: read.container_range,
+                    candidate_anchor: read.candidate_anchor,
+                    lexical_resolution: match read.lexical_resolution {
+                        PythonRuntimeRootResolution::ImportedModule => {
+                            RuntimeRootResolution::ImportedModule
+                        }
+                        PythonRuntimeRootResolution::LexicallyBound => {
+                            RuntimeRootResolution::LexicallyBound
+                        }
+                        PythonRuntimeRootResolution::Unknown => RuntimeRootResolution::Unknown,
+                    },
+                    mutation: match read.mutation {
+                        PythonRuntimeMutationEvidence::NoKnownWrite => {
+                            RuntimeMutationEvidence::NoKnownWrite
+                        }
+                        PythonRuntimeMutationEvidence::KnownWrite => {
+                            RuntimeMutationEvidence::KnownWrite
+                        }
+                        PythonRuntimeMutationEvidence::KnownWriteAndUnknownEffects => {
+                            RuntimeMutationEvidence::KnownWriteAndUnknownEffects
+                        }
+                        PythonRuntimeMutationEvidence::UnknownEffects => {
+                            RuntimeMutationEvidence::UnknownEffects
+                        }
+                    },
+                    accessor: match read.accessor {
+                        PythonRuntimeAccessorCoverage::NoKnownAccessorEffects => {
+                            RuntimeAccessorCoverage::NoKnownAccessorEffects
+                        }
+                        PythonRuntimeAccessorCoverage::UnknownAccessorEffects => {
+                            RuntimeAccessorCoverage::UnknownAccessorEffects
+                        }
+                    },
+                })
+                .collect(),
+            writes: facts
+                .writes
+                .into_iter()
+                .map(|write| write.root_name)
+                .collect(),
+            visited_nodes: facts.visited_nodes,
+            complete: facts.complete,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runtime_knowledge_hook_matches_extractor() {
+        use brokk_bifrost_core::analyzer::language_knowledge::{
+            LanguageKnowledge, RuntimeReadFacts,
+        };
+        let source =
+            "import os\nimport sys\nx = os.environ['HOME']\nsys.argv[1] = 'x'\ny = sys.argv[n]\n";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        for cap in [0, 1, 64] {
+            let expected: RuntimeReadFacts =
+                extract_python_runtime_reads(tree.root_node(), source, cap).into();
+            assert_eq!(
+                crate::PythonKnowledge.runtime_reads(tree.root_node(), source, cap),
+                Some(expected)
+            );
+        }
+    }
+
     use super::*;
 
     fn facts(source: &str) -> PythonRuntimeReadFacts {
@@ -3165,12 +3472,300 @@ mod module_member_tests {
     use super::*;
 
     fn mutation(source: &str, member: &str) -> Option<PythonModuleMemberMutation> {
+        mutation_in(source, "os", member)
+    }
+
+    fn mutation_in(source: &str, module: &str, member: &str) -> Option<PythonModuleMemberMutation> {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .expect("python grammar loads");
         let tree = parser.parse(source, None).expect("fixture parses");
-        python_module_member_mutation(tree.root_node(), source, "test", "os", member, 4096)
+        python_module_member_mutation(tree.root_node(), source, "test", module, member, 4096)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17762: dotted module member writes escaped the mutation scan"
+    )]
+    fn dotted_module_import_member_writes() {
+        let findings = [
+            "import os\nos.path.join = r\n",
+            "import os.path\nos.path.join = r\n",
+            "import os.path as p\np.join = r\n",
+            "import os as operating\noperating.path.join = r\n",
+            "from os import path\npath.join = r\n",
+        ]
+        .map(|source| mutation_in(source, "os.path", "join"));
+        assert!(
+            findings
+                .iter()
+                .all(|finding| matches!(finding, Some(PythonModuleMemberMutation::Write(_)))),
+            "{findings:?}"
+        );
+        let nested_alias = mutation_in(
+            "import xml.etree as etree\netree.ElementTree.parse = r\n",
+            "xml.etree.ElementTree",
+            "parse",
+        );
+        assert!(
+            matches!(nested_alias, Some(PythonModuleMemberMutation::Write(_))),
+            "{nested_alias:?}"
+        );
+        let other = mutation_in(
+            "import urllib.request\nurllib.request.urlopen = r\n",
+            "urllib.request",
+            "urlopen",
+        );
+        assert!(
+            matches!(other, Some(PythonModuleMemberMutation::Write(_))),
+            "{other:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17762: dotted module object escapes escaped the mutation scan"
+    )]
+    fn dotted_module_object_escapes_and_unrelated_members() {
+        for source in [
+            "import os\nalias = os.path\n",
+            "import os.path\nsink(os.path)\n",
+            "import os\ndef f():\n    return os.path\n",
+        ] {
+            let found = mutation_in(source, "os.path", "join");
+            assert!(
+                matches!(found, Some(PythonModuleMemberMutation::Escape(_))),
+                "{source}: {found:?}"
+            );
+        }
+        for source in [
+            "import urllib.request as req\nhasattr(req, 'urlopen')\n",
+            "import urllib.request as req\ngetattr(req, 'urlopen')\n",
+        ] {
+            assert_eq!(
+                mutation_in(source, "urllib.request", "urlopen"),
+                None,
+                "{source}"
+            );
+        }
+        assert!(matches!(
+            mutation_in(
+                "import xml.etree as etree\nsink(etree)\n",
+                "xml.etree.ElementTree",
+                "parse"
+            ),
+            Some(PythonModuleMemberMutation::Escape(_))
+        ));
+        assert_eq!(
+            mutation_in(
+                "import xml as x\nx.dom.parse = r\n",
+                "xml.etree.ElementTree",
+                "parse"
+            ),
+            None
+        );
+        for source in [
+            "import os\nos.path.exists = r\n",
+            "import os\nos.environ = r\n",
+            "import os\ndef f(os):\n    os.path.join = r\n",
+        ] {
+            assert_eq!(mutation_in(source, "os.path", "join"), None, "{source}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18136: function-local imports were invisible to the module-member mutation proof"
+    )]
+    fn local_import_module_mutations_and_shadows() {
+        for (source, module, member) in [
+            (
+                "def f():\n    import sys\n    sys = registry\n    sys.modules['alias'].chmod = r\n",
+                "os",
+                "chmod",
+            ),
+            ("def f():\n    import os\n    os.chmod = r\n", "os", "chmod"),
+            (
+                "def f():\n    import os as m\n    m.chmod = r\n",
+                "os",
+                "chmod",
+            ),
+            (
+                "def f():\n    import os\n    os.path.join = r\n",
+                "os.path",
+                "join",
+            ),
+            (
+                "def f():\n    import os.path\n    os.path.join = r\n",
+                "os.path",
+                "join",
+            ),
+            (
+                "def f():\n    from os import path\n    path.join = r\n",
+                "os.path",
+                "join",
+            ),
+            ("def f():\n    import os\n    g(os)\n", "os", "chmod"),
+            (
+                "def o():\n    import os\n    def i():\n        os.chmod = r\n",
+                "os",
+                "chmod",
+            ),
+            (
+                "def o():\n    import os\n    def i():\n        nonlocal os\n        os.chmod = r\n",
+                "os",
+                "chmod",
+            ),
+            (
+                "from unittest import mock\nmock.patch(\"os.chmod\", r)\n",
+                "os",
+                "chmod",
+            ),
+            (
+                "def f():\n    from unittest import mock\n    mock.patch(\"os.chmod\", r)\n",
+                "os",
+                "chmod",
+            ),
+        ] {
+            let found = mutation_in(source, module, member);
+            assert!(
+                matches!(
+                    found,
+                    Some(
+                        PythonModuleMemberMutation::Write(_)
+                            | PythonModuleMemberMutation::Escape(_)
+                    )
+                ),
+                "{source}: {found:?}"
+            );
+        }
+        for source in [
+            "def f(items):\n    import os\n    return [os.chmod for os in items]\n",
+            "def f(os):\n    os.chmod = 1\n",
+            "def f():\n    os = {}\n    os.chmod = 1\n",
+            "import os\ndef f(os):\n    os.chmod = 1\n",
+            "import os\ndef f():\n    os = {}\n    os.chmod = 1\n",
+            "import os\ndef f():\n    import json as os\n    os.chmod = 1\n",
+            "def o():\n    import os\n    def i(os):\n        os.chmod = 1\n",
+        ] {
+            assert_eq!(mutation_in(source, "os", "chmod"), None, "{source}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17762: writes before a dotted module import were dropped"
+    )]
+    fn module_member_use_before_import_stays_open() {
+        let direct = mutation_in(
+            "def replace():\n    req.urlopen = r\nimport urllib.request as req\nreplace()\n",
+            "urllib.request",
+            "urlopen",
+        );
+        assert!(
+            matches!(direct, Some(PythonModuleMemberMutation::Write(_))),
+            "{direct:?}"
+        );
+        let prefix = mutation_in(
+            "def replace():\n    etree.ElementTree.parse = r\nimport xml.etree as etree\nreplace()\n",
+            "xml.etree.ElementTree",
+            "parse",
+        );
+        assert!(
+            matches!(prefix, Some(PythonModuleMemberMutation::Write(_))),
+            "{prefix:?}"
+        );
+        let rebound = mutation_in(
+            "import math as req\ndef replace():\n    req.urlopen = repl\nimport urllib.request as req\nreplace()\n",
+            "urllib.request",
+            "urlopen",
+        );
+        assert!(
+            matches!(rebound, Some(PythonModuleMemberMutation::Write(_))),
+            "{rebound:?}"
+        );
+        let union = mutation_in(
+            "import os.path as o\nimport os as o\no.path.join = r\n",
+            "os.path",
+            "join",
+        );
+        assert!(
+            matches!(union, Some(PythonModuleMemberMutation::Write(_))),
+            "{union:?}"
+        );
+        let single = mutation("def f():\n    os.chmod = r\nimport os\n", "chmod");
+        assert!(
+            matches!(single, Some(PythonModuleMemberMutation::Escape(_))),
+            "{single:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17762: global-directed dotted imports were omitted from mutation scans"
+    )]
+    fn global_directed_dotted_import_member_write() {
+        let found = mutation_in(
+            "def replace():\n    global req\n    import urllib.request as req\n    req.urlopen = replacement\nreplace()\n",
+            "urllib.request",
+            "urlopen",
+        );
+        assert!(
+            matches!(found, Some(PythonModuleMemberMutation::Write(_))),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18344: rebinding a module alias was read as a module member replacement"
+    )]
+    fn module_alias_rebinding_is_not_a_member_replacement() {
+        for source in [
+            "import os\nos = None\n",
+            "import os\ndef change():\n    global os\n    os = None\n",
+            "import os as operating\noperating = None\n",
+        ] {
+            assert_eq!(mutation(source, "system"), None, "{source}");
+        }
+        assert_eq!(
+            mutation_in("import os.path as path\npath = None\n", "os.path", "join"),
+            None
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18344: augmented assignment on a module alias was treated as a plain rebinding"
+    )]
+    fn augmented_assignment_on_a_module_alias_still_escapes() {
+        // `os += repl` evaluates `os + repl`, which calls `repl.__radd__(os)`
+        // and hands the module object to workspace code.
+        let found = mutation("import os\nos += repl\n", "system");
+        assert!(
+            matches!(found, Some(PythonModuleMemberMutation::Escape(_))),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17762: attribute names were misclassified as imported module uses"
+    )]
+    fn attribute_name_is_not_an_imported_module_use() {
+        let clean = "import os\nfrom os import path\nos.path.join(p)\n";
+        assert_eq!(mutation_in(clean, "os.path", "join"), None);
+        let written = "import os\nfrom os import path\npath.join = r\n";
+        let found = mutation_in(written, "os.path", "join");
+        assert!(
+            matches!(found, Some(PythonModuleMemberMutation::Write(_))),
+            "{found:?}"
+        );
+        assert_eq!(
+            mutation("import os\nimport math\nmath.os()\n", "chmod"),
+            None
+        );
     }
 
     #[test]

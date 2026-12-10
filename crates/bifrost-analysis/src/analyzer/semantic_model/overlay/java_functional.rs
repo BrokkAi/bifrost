@@ -6,7 +6,7 @@ use brokk_bifrost_jvm::java::functional::{
     FunctionalType,
 };
 use brokk_bifrost_jvm::java::primitives::primitive_for_name;
-pub use brokk_bifrost_semantic::analyzer::semantic_model::overlay::java_functional::*;
+pub use brokk_bifrost_semantic_model::analyzer::semantic_model::overlay::java_functional::*;
 impl SemanticModelOverlay {
     /// Prove one method representing the functional contract (JLS 9.8). The caller
     /// resolves both the target interface and Object in the current source's
@@ -481,7 +481,7 @@ impl FunctionalInventory for OverlayFunctionalInventory<'_> {
     fn ground(&mut self, id: &String) -> Option<bool> {
         let member = self.member(id)?;
         let signature = member.structured_signature.as_ref()?;
-        brokk_bifrost_semantic::analyzer::semantic_model::overlay::java_functional::ground_types_with_variables(
+        brokk_bifrost_semantic_model::analyzer::semantic_model::overlay::java_functional::ground_types_with_variables(
             signature.parameters.iter().map(|parameter| &parameter.r#type).chain(signature.returns.iter()),
             self.remaining_work, self.cancellation,
             |name| signature.type_parameters.iter().any(|parameter| parameter == name),

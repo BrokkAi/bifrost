@@ -631,6 +631,15 @@ fn policy_definition_to_json(definition: &PolicyDefinition) -> Value {
             .as_ref()
             .map(|reason| json!({"type": "proven_subset", "reason": reason})),
     );
+    insert_option(
+        &mut object,
+        "certainty",
+        definition
+            .metadata
+            .certainty_reason
+            .as_ref()
+            .map(|reason| json!({"type": "possible", "reason": reason})),
+    );
     insert(
         &mut object,
         "analysis",
@@ -859,6 +868,11 @@ fn policy_analysis_to_json(analysis: &PolicyAnalysis) -> Value {
     match analysis {
         PolicyAnalysis::Match { spec } => {
             let mut object = tagged("match");
+            insert_option(
+                &mut object,
+                "barrier_out_at_sinks",
+                spec.barrier_out_at_sinks.then_some(json!(true)),
+            );
             insert(&mut object, "selector", selector_to_json(&spec.selector));
             if !spec.guards.barriers.is_empty() {
                 insert(
@@ -1318,13 +1332,20 @@ pub(crate) fn resolved_locator_to_json(locator: &ResolvedPolicyLocator) -> Value
         ReceiverTypeConstraintKind::Exact => "exact",
         ReceiverTypeConstraintKind::AssignableTo => "assignable_to",
     };
-    json!({
+    let mut value = json!({
         "role": role,
         "kind": kind,
         "identity": locator.identity,
         "constraint": constraint,
         "provenance": locator.provenance,
-    })
+    });
+    if let Some(name) = &locator.callable_name {
+        value
+            .as_object_mut()
+            .expect("locator is an object")
+            .insert("callable_name".to_owned(), json!(name));
+    }
+    value
 }
 
 fn row_assertion_to_json(assertion: &RowAssertion) -> Value {
@@ -1400,7 +1421,9 @@ fn edge_assertion_object(
         &mut object,
         "surface",
         surface.map_or(Value::Null, |surface| {
-            json!(brokk_bifrost_rql::schema::usage_surface_label(surface))
+            json!(brokk_bifrost_rql_api::query::schema::usage_surface_label(
+                surface
+            ))
         }),
     );
     object
@@ -1509,7 +1532,7 @@ fn edge_parity_assert_to_json(assertion: &EdgeParityAssert) -> Value {
 }
 
 fn edge_class_assert_to_json(assertion: &EdgeClassAssert) -> Value {
-    use brokk_bifrost_rql::schema::reference_kind_label;
+    use brokk_bifrost_rql_api::query::schema::reference_kind_label;
     let mut object = edge_assertion_object(
         "edge_class",
         assertion.id.as_str(),
@@ -1785,6 +1808,9 @@ pub(crate) fn endpoint_binding_to_json(binding: &PolicyEndpointBinding) -> Value
             binding_index_to_json("argument_index", *index)
         }
         PolicyEndpointBinding::ArgumentName { name } => binding_name_to_json("argument_name", name),
+        PolicyEndpointBinding::FieldOf { base, name } => {
+            json!({"type": "field", "name": name, "of": endpoint_binding_to_json(base)})
+        }
     }
 }
 
@@ -2206,12 +2232,15 @@ fn flow_transform_to_json(transform: &TaintTransformSpec) -> Value {
 }
 
 fn taint_entry_point_to_json(entry_point: &TaintEntryPointSpec) -> Value {
-    json!({
+    let mut value = json!({
         "id": entry_point.id.as_str(),
         "selector": selector_to_json(&entry_point.selector),
-        "parameter": policy_port_to_json(&entry_point.parameter),
-        "labels": id_set(entry_point.labels.iter().map(TaintLabel::as_str)),
-    })
+    });
+    if let TaintEntryPointBinding::ParameterSource { parameter, labels } = &entry_point.binding {
+        value["parameter"] = policy_port_to_json(parameter);
+        value["labels"] = id_set(labels.iter().map(TaintLabel::as_str));
+    }
+    value
 }
 
 pub(crate) fn value_type_predicate_to_json(predicate: ValueTypePredicate) -> Value {
@@ -3216,7 +3245,7 @@ const fn policy_cvss_basis_label(value: PolicyCvssBasis) -> &'static str {
 mod tests {
     use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
     use brokk_bifrost_analysis::schema_version::{SchemaVersionOrigin, SchemaVersionResolution};
-    use brokk_bifrost_rql::structural::CodeQuery;
+    use brokk_bifrost_rql_api::query::CodeQuery;
     use serde_json::json;
 
     use super::*;
@@ -3256,6 +3285,7 @@ mod tests {
             description: None,
             help_uri: None,
             proven_subset_reason: None,
+            certainty_reason: None,
             tags: vec![
                 "security".to_string(),
                 "audit".to_string(),
@@ -3273,6 +3303,7 @@ mod tests {
                 analysis: PolicyAnalysis::Match {
                     spec: MatchPolicySpec {
                         guards: Default::default(),
+                        barrier_out_at_sinks: false,
                         selector: inline_selector(),
                     },
                 },
@@ -3759,6 +3790,7 @@ mod tests {
             analysis: PolicyAnalysis::Match {
                 spec: MatchPolicySpec {
                     guards: Default::default(),
+                    barrier_out_at_sinks: false,
                     selector: inline_selector(),
                 },
             },

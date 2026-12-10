@@ -7,3 +7,9 @@
 #
 # Replaced the literal: DERIVATION_VERSION = 16.
 11570-slice2b-derivation-identity
+14869-owning-checkout-reads
+16942-go-nested-call-arity
+# 17028: historical scoped Go source-inventory membership and context derivation fall back to the selected directory.
+17028-historical-go-source-fallback
+17042-go-historical-subset-nearer-gomod
+19356-synthetic-testmain-classification

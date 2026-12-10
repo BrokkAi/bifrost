@@ -103,6 +103,7 @@ fn run(
         None,
         None,
         EdgeTraversalCache::default(),
+        OwnerProofEligibility::QueryResult,
         ObserveFinalizer(at_finalizer),
     )
 }
@@ -234,7 +235,7 @@ fn shared_seed_replays_then_discharges_before_finalization() {
     OPERATOR_OBSERVER.set(None);
     assert_eq!(replayed.result.results.len(), 1, "{replayed:?}");
     assert!(!replayed.result.truncated, "{replayed:?}");
-    let profile = replayed.profile.as_ref().unwrap();
+    let profile = replayed.execution_profile().unwrap();
     let seeds = profile
         .operators
         .iter()
@@ -256,11 +257,21 @@ fn shared_seed_replays_then_discharges_before_finalization() {
         capture_query_reads(analyzer, || run(analyzer, &query, |_| {}));
     OPERATOR_OBSERVER.set(None);
     assert_eq!(
-        rescanned.profile.as_ref().unwrap().cache.seed_result.misses,
+        rescanned
+            .execution_profile()
+            .unwrap()
+            .cache
+            .seed_result
+            .misses,
         2
     );
     assert_eq!(
-        rescanned.profile.as_ref().unwrap().cache.seed_result.hits,
+        rescanned
+            .execution_profile()
+            .unwrap()
+            .cache
+            .seed_result
+            .hits,
         0
     );
     assert_eq!(

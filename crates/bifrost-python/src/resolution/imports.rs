@@ -13,11 +13,42 @@ pub(super) fn produce(
     }
     let mut seen = HashSet::default();
     for leaf in leaves {
+        // Python mangles the whole module operand, not its individual dotted
+        // segments. Relative prefixes are separate from the operand. A single
+        // private module name or from-list member can therefore need a route
+        // spelling this representation cannot express; local binders are
+        // handled separately by semantic_name below.
+        let module = python_import_identifier_nodes(leaf.module);
+        let needs_mangling = |token: Node<'_>| {
+            crate::bindings::python_semantic_name(token, p.source) != p.source[token.byte_range()]
+        };
+        let unsupported = (module.len() == 1 && needs_mangling(module[0]))
+            || leaf
+                .member
+                .into_iter()
+                .flat_map(python_import_identifier_nodes)
+                .any(needs_mangling);
+        if unsupported {
+            if let Some(event) = leaf
+                .alias
+                .or(leaf.target)
+                .and_then(|token| events.get(&token.id()))
+            {
+                let event = p.facts.binding_events[*event as usize];
+                p.facts
+                    .add_gap(event.target, ResolutionGapKind::UnsupportedScopeOrBinder);
+                if let Some(authored) = event.authored_declaration {
+                    p.facts
+                        .add_gap(authored, ResolutionGapKind::UnsupportedScopeOrBinder);
+                }
+            }
+            p.omitted_reference(leaf.leaf, scope);
+            continue;
+        }
         let site = p.site(leaf.leaf, scope, ResolutionSiteKind::ImportDeclaration);
         // All import routes are source syntax only until environment and
         // temporal readers can prove successful activation and availability.
         p.facts.add_gap(site, ResolutionGapKind::UnprovenActivation);
-        let module = python_import_identifier_nodes(leaf.module);
         let relative_level = named_children_iter(leaf.module)
             .find(|part| part.kind() == "import_prefix")
             .map_or(0, |prefix| {
@@ -52,10 +83,7 @@ pub(super) fn produce(
         }
         // A MISSING token has no spelling; the whole import stays an omitted
         // reference rather than a route with a hole.
-        let local_name = binding.map(|token| {
-            p.facts
-                .intern_name(&mut p.names, &p.source[token.byte_range()])
-        });
+        let local_name = binding.map(|token| p.semantic_name(token));
         let names = route
             .iter()
             .map(|token| {
@@ -176,13 +204,15 @@ pub(super) fn produce(
                 let reference = if binding.is_some_and(|binding| binding.id() == token.id()) {
                     p.facts.binding_events[event.expect("named import event") as usize].target
                 } else {
-                    p.identifier(
-                        token,
-                        scope,
-                        ResolutionSiteKind::ModuleReference,
-                        ResolutionIdentifierRole::Reference,
-                        ResolutionNamespace::Value,
-                    )
+                    let site = p.site(token, scope, ResolutionSiteKind::ModuleReference);
+                    p.facts.identifiers.push(PositionedIdentifierFact {
+                        site,
+                        name: names[ordinal],
+                        role: ResolutionIdentifierRole::Reference,
+                        namespace: ResolutionNamespace::Value,
+                        qualifier: None,
+                    });
+                    site
                 };
                 if ordinal < module.len() {
                     p.facts

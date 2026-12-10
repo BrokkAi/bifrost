@@ -9,6 +9,7 @@ use std::path::Path;
 use tree_sitter::Node;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::sha256_hex;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::producer::ArtifactProducerLimits;
 
@@ -131,6 +132,8 @@ pub(crate) enum PhpAutoloadRule<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PhpSourceProjection {
     pub types: Vec<TypeFact>,
+    /// Source bytes SHA, package-relative entry path and AST byte span; synthetic namespace modules have none.
+    pub type_occurrences: Vec<Option<(String, String, usize, usize)>>,
     pub members: Vec<MemberFact>,
     /// Everything this projection noticed about a declaration it published but
     /// did not model.
@@ -198,6 +201,7 @@ pub(crate) fn project_php_source(
     limits: &ArtifactProducerLimits,
     cancellation: Option<&CancellationToken>,
 ) -> PhpSourceProjection {
+    let source_sha256 = sha256_hex(source.as_bytes());
     let mut diagnostics = BoundedProducerDiagnostics::new(limits);
     if is_cancelled(cancellation) {
         diagnostics.error(
@@ -205,7 +209,14 @@ pub(crate) fn project_php_source(
             None,
             "PHP declaration projection was cancelled",
         );
-        return finish(Vec::new(), Vec::new(), Vec::new(), diagnostics, false);
+        return finish(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            diagnostics,
+            false,
+        );
     }
     let Some(tree) = parse_php_tree(source) else {
         diagnostics.error(
@@ -213,7 +224,14 @@ pub(crate) fn project_php_source(
             Some(logical_path(origin, artifact_sha256, entry_path)),
             "could not parse PHP declaration source",
         );
-        return finish(Vec::new(), Vec::new(), Vec::new(), diagnostics, false);
+        return finish(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            diagnostics,
+            false,
+        );
     };
     if tree.root_node().has_error() {
         diagnostics.warning_for_source_entry(
@@ -232,9 +250,17 @@ pub(crate) fn project_php_source(
             None,
             "PHP declaration projection was cancelled",
         );
-        return finish(Vec::new(), Vec::new(), Vec::new(), diagnostics, false);
+        return finish(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            diagnostics,
+            false,
+        );
     };
     let mut types = Vec::new();
+    let mut type_occurrences = Vec::new();
     let mut members = Vec::new();
     let mut notes = Vec::new();
     let mut namespaces = Vec::new();
@@ -278,6 +304,7 @@ pub(crate) fn project_php_source(
             | "interface_declaration"
             | "trait_declaration"
             | "enum_declaration" => {
+                let before = types.len();
                 project_type(
                     &work,
                     ctx,
@@ -290,6 +317,14 @@ pub(crate) fn project_php_source(
                     &mut notes,
                     &mut stack,
                 );
+                if types.len() > before {
+                    type_occurrences.push(Some((
+                        source_sha256.clone(),
+                        entry_path.to_owned(),
+                        work.node.start_byte(),
+                        work.node.end_byte(),
+                    )));
+                }
             }
             "function_definition" => {
                 if let Some(member) = project_callable(
@@ -406,6 +441,7 @@ pub(crate) fn project_php_source(
         record_namespace(namespace_prefix, &mut namespaces);
     }
     for namespace in namespaces {
+        type_occurrences.push(None);
         types.push(namespace_fact(
             &namespace,
             origin,
@@ -413,14 +449,24 @@ pub(crate) fn project_php_source(
             entry_path,
         ));
     }
-    types.sort_by(|left, right| left.id.cmp(&right.id));
-    types.dedup_by(|left, right| left.id == right.id);
+    let mut paired: Vec<_> = types.into_iter().zip(type_occurrences).collect();
+    paired.sort_by(|left, right| left.0.id.cmp(&right.0.id));
+    // Preserve repeated declarations until the package merge can report them.
+    paired.dedup_by(|left, right| left.0.id == right.0.id && left.0.type_kind == TypeKind::Module);
+    let (types, type_occurrences) = paired.into_iter().unzip();
     members.sort_by(|left, right| left.id.cmp(&right.id));
     members.dedup_by(|left, right| left.id == right.id);
     notes.sort();
     notes.dedup();
     let complete = diagnostics.is_empty();
-    finish(types, members, notes, diagnostics, complete)
+    finish(
+        types,
+        type_occurrences,
+        members,
+        notes,
+        diagnostics,
+        complete,
+    )
 }
 
 /// Expand a container's declarations in source order.
@@ -532,6 +578,7 @@ fn project_type<'tree>(
         implemented_traits_complete: false,
         generic_trait_impls_complete: false,
         jvm_inventory: None,
+        jvm_hierarchy_only: None,
         type_parameter_defaults: Vec::new(),
         implemented_traits: Vec::new(),
         generic_trait_impls: Vec::new(),
@@ -548,6 +595,8 @@ fn project_type<'tree>(
         has_explicit_type_terms: false,
         type_parameters: Vec::new(),
         type_parameter_constraints: Vec::new(),
+        enclosing_type_parameters: Vec::new(),
+        declaration_type_parameter_bounds: None,
         underlying_type: None,
         value_semantics: None,
         embedded_types: Vec::new(),
@@ -633,7 +682,7 @@ fn clause_targets(clause: Node<'_>, source: &str, ctx: &PhpFileContext) -> Vec<T
     let mut targets = Vec::new();
     let mut cursor = clause.walk();
     for child in clause.named_children(&mut cursor) {
-        if !matches!(child.kind(), "name" | "qualified_name") {
+        if !matches!(child.kind(), "name" | "qualified_name" | "relative_name") {
             continue;
         }
         let raw = node_text(child, source).trim();
@@ -662,30 +711,8 @@ fn project_callable(
 ) -> Option<MemberFact> {
     let name = declaration_name(node, source)?;
     let is_static = has_modifier(node, source, "static");
-    let signature = callable_signature(node, source, ctx);
-    let parameter_types = signature
-        .parameters
-        .iter()
-        .map(|parameter| parameter.r#type.clone())
-        .collect::<Vec<_>>();
-    let parameter_variadics = signature
-        .parameters
-        .iter()
-        .map(|parameter| parameter.variadic)
-        .collect::<Vec<_>>();
-    let id = member_declaration_id(MemberIdentity {
-        owner_id: &owner.id,
-        kind: member_kind,
-        is_static,
-        parameter_arity: parameter_types.len(),
-        name: &name,
-        generic_arity: 0,
-        parameter_types: &parameter_types,
-        parameter_variadics: &parameter_variadics,
-        extension_receiver: None,
-        return_type: signature.returns.as_ref(),
-    });
-    Some(MemberFact {
+    let (signature, identity_signature) = callable_signature(node, source, ctx);
+    let mut fact = MemberFact {
         target_independent: None,
         inherent_impl_self_arguments: None,
         inherent_impl_bounds: None,
@@ -695,7 +722,7 @@ fn project_callable(
         ambient_use: None,
         value_type: None,
         proxied_type: None,
-        id,
+        id: String::new(),
         owner: owner.id,
         name: name.clone(),
         member_kind,
@@ -720,11 +747,18 @@ fn project_callable(
             entry_path,
             &format!("{}.{name}", owner.name),
         ),
-    })
+    };
+    fact.id = php_member_id(&fact, Some(&identity_signature));
+    Some(fact)
 }
 
-fn callable_signature(node: Node<'_>, source: &str, ctx: &PhpFileContext) -> Signature {
+fn callable_signature(
+    node: Node<'_>,
+    source: &str,
+    ctx: &PhpFileContext,
+) -> (Signature, Signature) {
     let mut parameters = Vec::new();
+    let mut identity_parameters = Vec::new();
     if let Some(list) = node.child_by_field_name("parameters") {
         let mut cursor = list.walk();
         for child in list.named_children(&mut cursor) {
@@ -749,27 +783,42 @@ fn callable_signature(node: Node<'_>, source: &str, ctx: &PhpFileContext) -> Sig
             }) {
                 continue;
             }
-            parameters.push(Parameter {
+            let (published, identity) = child
+                .child_by_field_name("type")
+                .map(|type_node| php_type_refs(type_node, source, ctx))
+                .unwrap_or((None, None));
+            let parameter = Parameter {
                 name,
-                r#type: child
-                    .child_by_field_name("type")
-                    .and_then(|type_node| php_type_ref(type_node, source, ctx))
-                    .unwrap_or_else(unknown_type),
+                r#type: published.unwrap_or_else(unknown_type),
                 optional: child.child_by_field_name("default_value").is_some(),
                 variadic: child.kind() == "variadic_parameter",
                 role: None,
                 passing_mode: Default::default(),
-            });
+            };
+            let mut identity_parameter = parameter.clone();
+            identity_parameter.r#type = identity.unwrap_or_else(unknown_type);
+            parameters.push(parameter);
+            identity_parameters.push(identity_parameter);
         }
     }
-    Signature {
-        bounds: None,
-        type_parameters: Vec::new(),
-        parameters,
-        returns: node
-            .child_by_field_name("return_type")
-            .and_then(|type_node| php_type_ref(type_node, source, ctx)),
-    }
+    let (returns, identity_returns) = node
+        .child_by_field_name("return_type")
+        .map(|type_node| php_type_refs(type_node, source, ctx))
+        .unwrap_or((None, None));
+    (
+        Signature {
+            bounds: None,
+            type_parameters: Vec::new(),
+            parameters,
+            returns,
+        },
+        Signature {
+            bounds: None,
+            type_parameters: Vec::new(),
+            parameters: identity_parameters,
+            returns: identity_returns,
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -785,9 +834,10 @@ fn project_properties(
 ) {
     let visibility = visibility_of(node, source);
     let is_static = has_modifier(node, source, "static");
-    let declared = node
+    let (declared, identity_declared) = node
         .child_by_field_name("type")
-        .and_then(|type_node| php_type_ref(type_node, source, ctx));
+        .map(|type_node| php_type_refs(type_node, source, ctx))
+        .unwrap_or((None, None));
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.kind() != "property_element" {
@@ -809,19 +859,7 @@ fn project_properties(
             parameters: Vec::new(),
             returns: declared.clone(),
         };
-        let id = member_declaration_id(MemberIdentity {
-            owner_id: &owner.id,
-            kind: MemberKind::Property,
-            is_static,
-            parameter_arity: 0,
-            name,
-            generic_arity: 0,
-            parameter_types: &[],
-            parameter_variadics: &[],
-            extension_receiver: None,
-            return_type: signature.returns.as_ref(),
-        });
-        members.push(MemberFact {
+        let mut fact = MemberFact {
             target_independent: None,
             inherent_impl_self_arguments: None,
             inherent_impl_bounds: None,
@@ -831,7 +869,7 @@ fn project_properties(
             ambient_use: None,
             value_type: None,
             proxied_type: None,
-            id,
+            id: String::new(),
             owner: owner.id.clone(),
             name: name.to_owned(),
             member_kind: MemberKind::Property,
@@ -856,7 +894,11 @@ fn project_properties(
                 entry_path,
                 &format!("{}.{name}", owner.name),
             ),
-        });
+        };
+        let mut identity_signature = fact.signature.clone().unwrap();
+        identity_signature.returns = identity_declared.clone();
+        fact.id = php_member_id(&fact, Some(&identity_signature));
+        members.push(fact);
     }
 }
 
@@ -914,6 +956,8 @@ fn constant_member(
         parameter_types: &[],
         parameter_variadics: &[],
         extension_receiver: None,
+        method_type_parameters: &[],
+        type_parameter_bounds: &[],
         return_type: None,
     });
     MemberFact {
@@ -970,6 +1014,7 @@ fn namespace_fact(
         implemented_traits_complete: false,
         generic_trait_impls_complete: false,
         jvm_inventory: None,
+        jvm_hierarchy_only: None,
         type_parameter_defaults: Vec::new(),
         implemented_traits: Vec::new(),
         generic_trait_impls: Vec::new(),
@@ -989,6 +1034,8 @@ fn namespace_fact(
         has_explicit_type_terms: false,
         type_parameters: Vec::new(),
         type_parameter_constraints: Vec::new(),
+        enclosing_type_parameters: Vec::new(),
+        declaration_type_parameter_bounds: None,
         underlying_type: None,
         value_semantics: None,
         embedded_types: Vec::new(),
@@ -1086,6 +1133,94 @@ fn scaffold_name(namespace: &str) -> &str {
     }
 }
 
+fn php_member_id(fact: &MemberFact, signature: Option<&Signature>) -> String {
+    let parameter_types = signature
+        .map(|s| {
+            s.parameters
+                .iter()
+                .map(|p| p.r#type.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let parameter_variadics = signature
+        .map(|s| s.parameters.iter().map(|p| p.variadic).collect::<Vec<_>>())
+        .unwrap_or_default();
+    member_declaration_id(MemberIdentity {
+        owner_id: &fact.owner,
+        kind: fact.member_kind,
+        is_static: fact.is_static,
+        parameter_arity: parameter_types.len(),
+        name: &fact.name,
+        generic_arity: signature.map_or(0, |s| s.type_parameters.len()),
+        parameter_types: &parameter_types,
+        parameter_variadics: &parameter_variadics,
+        extension_receiver: fact.extension_receiver.as_ref(),
+        method_type_parameters: &[],
+        type_parameter_bounds: &[],
+        return_type: signature.and_then(|s| s.returns.as_ref()),
+    })
+}
+
+// The identity-only spelling preserves unsupported structure without depending on
+// whitespace, comments, or the package's other declarations.
+fn php_type_refs(
+    node: Node<'_>,
+    source: &str,
+    ctx: &PhpFileContext,
+) -> (Option<TypeRef>, Option<TypeRef>) {
+    let projected = php_type_ref(node, source, ctx);
+    if projected != Some(TypeRef::Unknown) {
+        return (projected.clone(), projected);
+    }
+    fn spelling(node: Node<'_>, source: &str, ctx: &PhpFileContext) -> String {
+        let children = || {
+            brokk_bifrost_core::analyzer::tree_walk::named_children_iter(node)
+                .filter(|child| !child.is_extra())
+        };
+        match node.kind() {
+            "union_type" | "intersection_type" | "disjunctive_normal_form_type" => {
+                let separator = if node.kind() == "intersection_type" {
+                    "&"
+                } else {
+                    "|"
+                };
+                children()
+                    .map(|child| {
+                        let value = spelling(child, source, ctx);
+                        if child.kind() == "intersection_type" && node.kind() != "intersection_type"
+                        {
+                            format!("({value})")
+                        } else {
+                            value
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(separator)
+            }
+            "optional_type" => children()
+                .next()
+                .map(|child| format!("?{}", spelling(child, source, ctx)))
+                .unwrap_or_default(),
+            "named_type" => children()
+                .next()
+                .map(|child| spelling(child, source, ctx))
+                .unwrap_or_default(),
+            _ => match php_type_ref(node, source, ctx) {
+                Some(TypeRef::Named { name, .. }) => name,
+                _ => node_text(node, source).trim().to_owned(),
+            },
+        }
+    }
+    (
+        projected,
+        Some(TypeRef::Named {
+            name: spelling(node, source, ctx),
+            arguments: Vec::new(),
+            nullable: false,
+        }),
+    )
+}
+
 fn php_type_ref(node: Node<'_>, source: &str, ctx: &PhpFileContext) -> Option<TypeRef> {
     let mut current = node;
     let mut nullable = false;
@@ -1093,12 +1228,28 @@ fn php_type_ref(node: Node<'_>, source: &str, ctx: &PhpFileContext) -> Option<Ty
         match current.kind() {
             "optional_type" => {
                 nullable = true;
-                current = current.named_child(0)?;
+                current = brokk_bifrost_core::analyzer::tree_walk::named_children_iter(current)
+                    .find(|child| !child.is_extra())?;
             }
-            // A union or intersection keeps its first member, which is the
-            // receiver the rest of the analyzer already reasons about.
-            "union_type" | "intersection_type" | "named_type" => {
-                current = current.named_child(0)?;
+            "union_type" => {
+                let arms = brokk_bifrost_core::analyzer::tree_walk::named_children_iter(current)
+                    .filter(|child| !child.is_extra())
+                    .collect::<Vec<_>>();
+                let non_null = arms
+                    .iter()
+                    .copied()
+                    .filter(|arm| !node_text(*arm, source).trim().eq_ignore_ascii_case("null"))
+                    .collect::<Vec<_>>();
+                if arms.len() != 2 || non_null.len() != 1 {
+                    return Some(TypeRef::Unknown);
+                }
+                nullable = true;
+                current = non_null[0];
+            }
+            "intersection_type" | "disjunctive_normal_form_type" => return Some(TypeRef::Unknown),
+            "named_type" => {
+                current = brokk_bifrost_core::analyzer::tree_walk::named_children_iter(current)
+                    .find(|child| !child.is_extra())?;
             }
             _ => break,
         }
@@ -1107,8 +1258,50 @@ fn php_type_ref(node: Node<'_>, source: &str, ctx: &PhpFileContext) -> Option<Ty
     if raw.is_empty() {
         return None;
     }
+    if raw.eq_ignore_ascii_case("static") {
+        return Some(TypeRef::Unknown);
+    }
+    let name = if raw.eq_ignore_ascii_case("self") || raw.eq_ignore_ascii_case("parent") {
+        let mut ancestor = node.parent();
+        let mut found = None;
+        while let Some(owner) = ancestor {
+            if matches!(
+                owner.kind(),
+                "anonymous_class" | "trait_declaration" | "function_definition"
+            ) {
+                break;
+            }
+            if matches!(
+                owner.kind(),
+                "class_declaration" | "interface_declaration" | "enum_declaration"
+            ) {
+                if raw.eq_ignore_ascii_case("self") {
+                    found =
+                        declaration_name(owner, source).map(|name| qualify(&ctx.namespace, &name));
+                } else if owner.kind() == "class_declaration" {
+                    let mut cursor = owner.walk();
+                    found = owner
+                        .named_children(&mut cursor)
+                        .find(|child| child.kind() == "base_clause")
+                        .and_then(|clause| clause_targets(clause, source, ctx).into_iter().next())
+                        .and_then(|target| match target {
+                            TypeRef::Named { name, .. } => Some(name),
+                            _ => None,
+                        });
+                }
+                break;
+            }
+            ancestor = owner.parent();
+        }
+        match found {
+            Some(name) => name,
+            None => return Some(TypeRef::Unknown),
+        }
+    } else {
+        resolve_php_type(raw, ctx).unwrap_or_else(|| raw.to_owned())
+    };
     Some(TypeRef::Named {
-        name: resolve_php_type(raw, ctx).unwrap_or_else(|| raw.to_owned()),
+        name,
         arguments: Vec::new(),
         nullable,
     })
@@ -1185,6 +1378,7 @@ pub(crate) fn is_php_entry(path: impl AsRef<Path>) -> bool {
 
 fn finish(
     types: Vec<TypeFact>,
+    type_occurrences: Vec<Option<(String, String, usize, usize)>>,
     members: Vec<MemberFact>,
     notes: Vec<PhpDeclarationNote>,
     diagnostics: BoundedProducerDiagnostics,
@@ -1193,6 +1387,7 @@ fn finish(
     let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
     PhpSourceProjection {
         types,
+        type_occurrences,
         members,
         notes,
         diagnostics,

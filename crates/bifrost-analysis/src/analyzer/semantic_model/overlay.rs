@@ -5,9 +5,9 @@ pub use crate::analyzer::store::model_provenance::{
     activated_record_provenance, model_location, origin, provenance, provenance_with_visits,
     source_kind,
 };
-use brokk_bifrost_semantic::analyzer::semantic_model::dependency::JvmDependencyGap;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGap;
 
-pub use brokk_bifrost_semantic::analyzer::semantic_model::overlay::*;
+pub use brokk_bifrost_semantic_model::analyzer::semantic_model::overlay::*;
 // Root suites run this harness over the private golden corpus, which crate
 // tests must not read.
 #[cfg(any(test, feature = "test-support"))]
@@ -27,6 +27,8 @@ pub(crate) use trait_owner_memo::OverlayIdentity;
 pub(crate) mod java_functional;
 #[doc(hidden)]
 pub mod java_hierarchy;
+#[doc(hidden)]
+pub mod python_model_hierarchy;
 use crate::analyzer::dependency_support::dependency_locator_path as locator_path;
 use crate::analyzer::semantic::{LengthDelimitedDigest, StableDigest};
 use crate::analyzer::semantic_model::ActivePackExtractionGap;
@@ -59,20 +61,96 @@ use crate::analyzer::semantic_model::{
     ArtifactExtractionKind, RustExternalReexport, RustSelectedCargoGraph,
 };
 use crate::analyzer::semantic_model::{AssemblyReference, CatalogError};
+use crate::analyzer::store::active_models::resolve_records;
 use crate::analyzer::structural::{FileFacts, NormalizedKind, Role, StructuralFactProvider};
 use crate::analyzer::{AnalyzerQueryScope, QueryScope};
 use crate::analyzer::{CodeUnit, IAnalyzer, Language, ProjectFile};
 use crate::hash::{HashMap, HashSet};
 use brokk_bifrost_core::budgeted_value_cache::{BudgetedValueAcquisition, BudgetedValueCache};
 use brokk_bifrost_core::retention_budget::{RetainedBytes, RetentionBudget};
-use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements;
-use brokk_bifrost_semantic::analyzer::semantic_model::catalog::type_forwards::{
-    AssemblyProvider, AssemblyTypeTarget, resolve_assembly_type,
+use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::type_forwards::{
+    AssemblyProvider, AssemblyTypeTarget, resolve_assembly_type_with_reader,
 };
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Describe distinct pack-local IDs for one canonical selected type.
+pub fn model_type_id_conflict(
+    overlay: &SemanticModelOverlay,
+    language: &str,
+    name: &str,
+    selection: &ModelProviderSelection,
+    owners: &[ModelSymbolRef],
+    cancellation: &crate::CancellationToken,
+) -> Result<Option<String>, SemanticModelOverlayBuildError> {
+    let ids: HashSet<_> = owners.iter().map(|owner| &owner.symbol_id).collect();
+    let providers: HashSet<_> = owners.iter().map(|owner| &owner.provider).collect();
+    if ids.len() < 2 || providers.len() < 2 {
+        return Ok(None);
+    }
+    let nominal = TypeRef::Named {
+        name: name.to_owned(),
+        arguments: Vec::new(),
+        nullable: false,
+    };
+    let groups = overlay.model_selected_groups(language, &nominal, selection, cancellation)?;
+    let symbols = groups.iter().flatten().collect::<Vec<_>>();
+    let mut canonical_name = None;
+    for owner in owners {
+        let Some(symbol) = symbols.iter().find(|symbol| {
+            symbol.owner_id.is_none()
+                && SemanticModelOverlay::model_symbol_resolves_ref(symbol, owner)
+        }) else {
+            return Ok(None);
+        };
+        if canonical_name.is_some_and(|name| name != symbol.qualified_name) {
+            return Ok(None);
+        }
+        canonical_name = Some(symbol.qualified_name.as_str());
+    }
+    let mut declarations = owners
+        .iter()
+        .map(|owner| {
+            format!(
+                "{}@{}: {}",
+                owner.provider.pack_id, owner.provider.pack_version, owner.symbol_id
+            )
+        })
+        .collect::<Vec<_>>();
+    declarations.sort();
+    declarations.dedup();
+    Ok(Some(format!(
+        "type {name} has conflicting declaration IDs across active packs: {declarations:?}; packs merge a type only when their declaration IDs match"
+    )))
+}
+
+pub fn runtime_slot_family_id(records: &[Arc<SemanticModelSymbol>]) -> Option<String> {
+    let first = records.first()?;
+    if records.len() < 2
+        || first.owner_id.is_none()
+        || records.iter().any(|record| {
+            record.composed_identity().ambiguous
+                || !record
+                    .provenance
+                    .extraction
+                    .as_ref()
+                    .is_some_and(|extraction| extraction.kind == ArtifactExtractionKind::PythonStub)
+        })
+        || !Language::from_config_label(&first.language)
+            .and_then(crate::analyzer::languages::language_support)
+            .is_some_and(|support| support.member_name_is_one_runtime_callable())
+    {
+        return None;
+    }
+    // The possible-family validator proves one owner, provider and call shape.
+    // Its identity is suitable for the runtime slot even if the signatures are
+    // incomplete; unlike Java-like overloads these declarations name one callee.
+    let possible = semantic_model_possible_callable_family_id(records)?;
+    semantic_model_callable_family_id(records).or(Some(possible))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RustReexportMissingEvidence {
@@ -167,6 +245,21 @@ pub fn rust_inherent_member_argument_independence<'a>(
 
 /// Rust reexport routes share the overlay's namespace selection.
 pub type RustReexportNamespace = SemanticModelNamespace;
+
+fn folded_type_symbol(symbol: &SemanticModelSymbol) -> bool {
+    use brokk_bifrost_core::analyzer::model::{
+        DeclarationNameKind, declaration_name_folds_ascii_case,
+    };
+    if !SemanticModelNamespace::TypeOrModule.accepts(symbol.kind) {
+        return false;
+    }
+    let kind = if symbol.kind == SemanticModelSymbolKind::Module {
+        DeclarationNameKind::Namespace
+    } else {
+        DeclarationNameKind::Type
+    };
+    declaration_name_folds_ascii_case(&symbol.language, kind)
+}
 
 #[derive(Debug)]
 pub enum RustReexportLookup {
@@ -302,6 +395,9 @@ fn unique_by_pack_digest<'a, T>(
 /// Overload filtering must not change an endpoint's family identity.
 #[derive(Debug)]
 pub struct SelectedModelCallable {
+    /// Visible receiver attribution for a selected hierarchy-only JVM owner.
+    /// The matched symbol retains its declaring owner for internal matching.
+    pub visible_receiver_type_id: Option<String>,
     pub matched: SemanticModelCallableMatch,
     pub family_id: Option<String>,
     pub possible_family_id: Option<String>,
@@ -356,6 +452,16 @@ pub fn selected_model_callable(
     selected_descriptor: Option<&crate::analyzer::resolution::ExternalMemberIdentity>,
     application: &SemanticModelCallApplication,
 ) -> Option<SelectedModelCallable> {
+    if let Some(selected) = selected_descriptor.filter(|s| s.hidden_owner_record_id.is_some()) {
+        let snapshot = analyzer.active_semantic_model_snapshot()?;
+        return selected_hidden_model_callable(
+            snapshot.active_models(),
+            overlay,
+            key,
+            selected,
+            application,
+        );
+    }
     let selected_record = match selected_descriptor {
         Some(selected) => {
             let snapshot = analyzer.active_semantic_model_snapshot()?;
@@ -365,6 +471,7 @@ pub fn selected_model_callable(
                 crate::analyzer::store::active_models::selected_external_descriptor(
                     snapshot.active_models(),
                     selected,
+                    key.language,
                 )
                 .ok()
                 .flatten()?,
@@ -383,10 +490,131 @@ pub fn selected_model_callable(
     )
 }
 
+/// Bind only the selected provider's hidden owner, without adding it to overlay indexes.
+fn selected_hidden_model_callable(
+    active: &ResolvedActiveSemanticModels,
+    overlay: &SemanticModelOverlay,
+    key: SemanticModelCallableKey<'_>,
+    selected: &crate::analyzer::resolution::ExternalMemberIdentity,
+    application: &SemanticModelCallApplication,
+) -> Option<SelectedModelCallable> {
+    let selected_record = crate::analyzer::store::active_models::selected_external_descriptor(
+        active,
+        selected,
+        key.language,
+    )
+    .ok()??;
+    let owners = crate::analyzer::store::active_models::hierarchy_only_owners(
+        active,
+        &selected.owner.provider_id,
+        selected.hidden_owner_record_id.as_deref()?,
+        key.language,
+    )
+    .ok()?;
+    let [owner] = owners.as_slice() else {
+        return None;
+    };
+    let visible = selected.hidden_visible_lookup.as_ref()?;
+    if key.owner != visible.receiver_owner.as_ref()
+        || key.member != visible.member.as_ref()
+        || key.parameter_count != visible.parameter_count
+        || !key.has_receiver
+        || key.language != owner.shard.manifest.language
+    {
+        return None;
+    }
+    // Resolve the witnessed visible name through the ordinary type namespace.
+    // Missing, open, aliased, or ambiguous declarations cannot supply an ID.
+    let receiver = overlay
+        .symbols_named_in_family(
+            &visible.receiver_owner,
+            key.language,
+            SemanticModelNamespace::TypeOrModule,
+        )
+        .unique()?;
+    if receiver.language != key.language
+        || receiver.owner_id.is_some()
+        || receiver.qualified_name != visible.receiver_owner.as_ref()
+        || receiver.id != visible.receiver_record_id.as_ref()
+        || receiver.provenance.pack_digest != visible.receiver_pack_digest.as_ref()
+        || !matches!(
+            receiver.kind,
+            SemanticModelSymbolKind::Class
+                | SemanticModelSymbolKind::Interface
+                | SemanticModelSymbolKind::Enum
+                | SemanticModelSymbolKind::Annotation
+                | SemanticModelSymbolKind::Record
+        )
+        || receiver.id == owner.record.id
+    {
+        return None;
+    }
+    let visible_receiver_type_id = Some(receiver.id.clone());
+    let members =
+        crate::analyzer::store::active_models::owner_provider_members(active, owner).ok()?;
+    let location = locations::CarriedSourceLocations;
+    let owner_symbol = Arc::new(type_symbol(
+        &location,
+        active,
+        &owner.shard,
+        &owner.record,
+        false,
+    ));
+    let members = members
+        .iter()
+        .filter(|member| member.name == key.member)
+        .map(|member| {
+            Arc::new(member_symbol(
+                &location,
+                active,
+                &owner.shard,
+                member,
+                Some(&owner.record.name),
+                false,
+            ))
+        })
+        .collect::<Vec<_>>();
+    let matched = overlay.callable_candidates_with_members(
+        key,
+        application,
+        Some((&selected_record.0, &selected_record.1)),
+        vec![owner_symbol],
+        |_| Ok(members.clone()),
+    );
+    Some(match matched {
+        Ok(candidates) => {
+            let family_id = candidates
+                .group_is_known
+                .then(|| {
+                    semantic_model_callable_family_id(&candidates.family)
+                        .or_else(|| runtime_slot_family_id(&candidates.family))
+                })
+                .flatten();
+            let possible_family_id = candidates
+                .group_is_known
+                .then(|| semantic_model_possible_callable_family_id(&candidates.family))
+                .flatten();
+            SelectedModelCallable {
+                visible_receiver_type_id: visible_receiver_type_id.clone(),
+                matched: overlay.callable_match_for_candidates(key, candidates, application),
+                family_id,
+                possible_family_id,
+            }
+        }
+        Err(matched) => SelectedModelCallable {
+            visible_receiver_type_id: visible_receiver_type_id.clone(),
+            matched,
+            family_id: None,
+            possible_family_id: None,
+        },
+    })
+}
+
 /// The members of one callable family whose signatures accept a call
 /// application, collected before `SemanticModelOverlay` classifies them.
 struct CallableCandidates {
     family: Vec<Arc<SemanticModelSymbol>>,
+    certified_provider: Option<String>,
     group_is_known: bool,
     owners: Vec<Arc<SemanticModelSymbol>>,
     /// The resolver selected one provider record, which disambiguates
@@ -400,18 +628,22 @@ struct CallableCandidates {
     has_spread: bool,
 }
 
+fn declares_parameter_count(candidate: &SemanticModelSymbol, count: u32) -> bool {
+    candidate
+        .structured_signature
+        .as_ref()
+        .is_some_and(|signature| u32::try_from(signature.parameters.len()).ok() == Some(count))
+}
+
 impl CallableCandidates {
     fn prefer_declared_parameter_count(&mut self, count: u32) {
-        let declares_count = |candidate: &Arc<SemanticModelSymbol>| {
-            candidate
-                .structured_signature
-                .as_ref()
-                .is_some_and(|signature| {
-                    u32::try_from(signature.parameters.len()).ok() == Some(count)
-                })
-        };
-        if self.exact.iter().any(declares_count) {
-            self.exact.retain(declares_count);
+        if self
+            .exact
+            .iter()
+            .any(|candidate| declares_parameter_count(candidate, count))
+        {
+            self.exact
+                .retain(|candidate| declares_parameter_count(candidate, count));
         }
     }
 }
@@ -436,6 +668,12 @@ type DeclaredTypeNames = HashMap<
 >;
 
 #[derive(Debug)]
+enum EagerCompositionSidecar {
+    Diagnostic(Arc<SemanticModelCompositionDiagnostic>),
+    JoinedOwner(Box<crate::analyzer::store::semantic_composition::JoinedOwnerSidecar>),
+}
+
+#[derive(Debug)]
 pub struct SemanticModelOverlay {
     identity: trait_owner_memo::OverlayIdentity,
     // Eager declaration shards also publish normalized rows. Keep their
@@ -458,13 +696,14 @@ pub struct SemanticModelOverlay {
         BudgetedValueCache<ModelDeclarationRequest, ModelCacheValue<Option<ModelOwnerAnswer>>>,
     model_result_cache:
         BudgetedValueCache<ModelDeclarationRequest, ModelCacheValue<Option<Vec<Option<TypeRef>>>>>,
-    composition_diagnostics: Vec<Arc<SemanticModelCompositionDiagnostic>>,
+    composition_sidecar: Vec<EagerCompositionSidecar>,
     /// Charged once the overlay is published in an analyzer's snapshot.
     pub(crate) charge: brokk_bifrost_core::retention_budget::AllocationCharge,
     extraction_gaps: Vec<Arc<ActivePackExtractionGap>>,
     extraction_gap_by_declaration: HashMap<String, usize>,
     /// See `ResolvedActiveSemanticModels::packs_naming_every_loss`.
     packs_naming_every_loss: HashSet<String>,
+    packs_requiring_loss_receipt: HashSet<String>,
     /// The manifest languages of the active shards that carry declaration
     /// facts, deduplicated. An overlay can be built entirely from
     /// generator-rule packs (e.g. `bifrost.scala.case-class`), and such an
@@ -472,16 +711,12 @@ pub struct SemanticModelOverlay {
     /// an absence proof (#2678). Only a language listed here has a published
     /// declaration surface to prove a miss against.
     declaration_surface_languages: Vec<String>,
-    /// The languages a declaration shard claims a *complete* surface for. A
-    /// narrow reviewed pack publishes a surface without claiming to enumerate
-    /// the language's declarations, so a consumer that needs exhaustive
-    /// coverage must ask for this list instead.
-    complete_declaration_surface_languages: Vec<String>,
     symbols: Vec<Arc<SemanticModelSymbol>>,
     generated_function_languages: HashSet<String>,
     relations: Vec<Arc<SemanticModelRelation>>,
     symbols_by_id: HashMap<String, Vec<usize>>,
     symbols_by_name: HashMap<String, Vec<usize>>,
+    symbols_by_folded_type_name: HashMap<String, Vec<usize>>,
     symbols_by_uri: HashMap<String, Vec<usize>>,
     symbols_by_authored_path: HashMap<String, Vec<usize>>,
     symbols_by_owner: HashMap<String, Vec<usize>>,
@@ -496,16 +731,45 @@ pub struct SemanticModelOverlay {
     deferred_yields_by_scope: HashMap<(String, String, String), Vec<usize>>,
 }
 
-fn deferred_yield_factory_ids(factory: &str, symbols: &[Arc<SemanticModelSymbol>]) -> Vec<String> {
-    let mut ids = symbols
-        .iter()
-        .flat_map(|symbol| &symbol.semantic_contributors)
-        .map(|contributor| contributor.record_id.clone())
-        .collect::<Vec<_>>();
-    ids.push(factory.to_owned());
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+/// A pack-local contract filed under one declaration ID. Agreeing contracts
+/// from different providers collapse to one answer; effective completeness
+/// is part of agreement so the kept representative cannot change it.
+trait ProviderScopedContract {
+    fn scope(&self) -> &str;
+    fn provenance(&self) -> &SemanticModelProvenance;
+    fn agrees_with(&self, other: &Self) -> bool;
+}
+
+impl ProviderScopedContract for CollectionFlowContract {
+    fn scope(&self) -> &str {
+        &self.callable
+    }
+
+    fn provenance(&self) -> &SemanticModelProvenance {
+        &self.provenance
+    }
+
+    fn agrees_with(&self, other: &Self) -> bool {
+        self.payload == other.payload
+            && self.coverage == other.coverage
+            && self.is_complete() == other.is_complete()
+    }
+}
+
+impl ProviderScopedContract for DeferredYieldContract {
+    fn scope(&self) -> &str {
+        &self.factory
+    }
+
+    fn provenance(&self) -> &SemanticModelProvenance {
+        &self.provenance
+    }
+
+    fn agrees_with(&self, other: &Self) -> bool {
+        self.payload == other.payload
+            && self.coverage == other.coverage
+            && self.is_complete() == other.is_complete()
+    }
 }
 
 /// Preserve ranked curated selection, but include every active extraction
@@ -551,7 +815,7 @@ pub fn owner_declaration(
     active: &ResolvedActiveSemanticModels,
     symbol: &SemanticModelSymbol,
 ) -> Option<Arc<TypeFact>> {
-    (!symbol.provenance.ambiguous)
+    (!symbol.composed_identity().ambiguous)
         .then(|| select_owner_declaration(active.all_type_records_with_id(&symbol.id), symbol))
         .flatten()
 }
@@ -565,13 +829,13 @@ fn select_owner_declaration(
     symbol: &SemanticModelSymbol,
 ) -> Option<Arc<TypeFact>> {
     if let Some(open) = records.open_for_language(&symbol.language) {
-        let _cause = SemanticModelOverlay::record_open_proof(open, "model_owner_declaration");
+        let _cause = SemanticModelOverlay::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ModelOwnerDeclaration);
         return None;
     }
     records
         .rows
         .find(|record| record.shard.manifest.semantic_sha256 == symbol.provenance.pack_digest)
-        .map(|record| record.record)
+        .map(|record| record.into_record())
 }
 
 /// Request identity includes both the activation and the compilation selection.
@@ -633,6 +897,15 @@ impl RetainedBytes for ModelCacheValue<Option<ModelOwnerAnswer>> {
                 symbol_ref(forward, &mut heap);
                 charge_symbol(declaration, &mut heap);
             }
+            Some(ModelOwnerAnswer::Conflict(conflict)) => {
+                if let Some(member) = &conflict.member {
+                    heap.add_allocation(member.capacity());
+                }
+                heap.vec(&conflict.declarations);
+                for declaration in &conflict.declarations {
+                    symbol_ref(declaration, &mut heap);
+                }
+            }
             None => {}
         }
         heap.total()
@@ -677,7 +950,7 @@ impl<'a> CsharpPackFences<'a> {
 
     fn state(&self) -> Completeness {
         if self.owner.language
-            == brokk_bifrost_semantic::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGE
+            == brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGE
             && self.owner.source_completeness == Completeness::Fenced
         {
             Completeness::Fenced
@@ -751,19 +1024,19 @@ impl<'a> CsharpPackFences<'a> {
     fn open(
         &self,
         reason: &'static str,
-    ) -> Option<brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen> {
+    ) -> Option<brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen> {
         (self.owner.language
-            == brokk_bifrost_semantic::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGE
+            == brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGE
             && self.state() == Completeness::Fenced)
-            .then_some(brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen::content(
+            .then_some(brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen::content(
                 reason,
-                brokk_bifrost_semantic::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGES,
+                brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGES,
             ))
     }
 
     fn owner_surface_open(
         &self,
-    ) -> Option<brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen> {
+    ) -> Option<brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen> {
         (!self.owner_surface_complete())
             .then(|| self.open("csharp callable_surface_complete fence is open"))
             .flatten()
@@ -772,7 +1045,7 @@ impl<'a> CsharpPackFences<'a> {
     /// The owner's whole member inventory, callables and values alike.
     fn members_open(
         &self,
-    ) -> Option<brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen> {
+    ) -> Option<brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen> {
         self.owner_surface_open().or_else(|| {
             (!self.owner.values_complete)
                 .then(|| self.open("csharp jvm_inventory.values_complete fence is open"))
@@ -782,7 +1055,7 @@ impl<'a> CsharpPackFences<'a> {
 
     fn supertypes_open(
         &self,
-    ) -> Option<brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen> {
+    ) -> Option<brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen> {
         (!self.supertypes_complete())
             .then(|| self.open("csharp jvm_inventory.supertypes_complete fence is open"))
             .flatten()
@@ -791,7 +1064,7 @@ impl<'a> CsharpPackFences<'a> {
     fn member_family_open(
         &self,
         members: &[Arc<SemanticModelSymbol>],
-    ) -> Option<brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen> {
+    ) -> Option<brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen> {
         if self.member_family_complete(members) {
             None
         } else if members.iter().any(|member| {
@@ -852,7 +1125,7 @@ impl SemanticModelOverlay {
     /// Whether a `Fenced` C# pack may declare the owner. An owner read that
     /// could not finish counts, so the caller stays open.
     pub fn fenced_csharp_owner_exists(&self, owner_fqn: &str) -> bool {
-        let owners = self.symbols_named_for(owner_fqn, brokk_bifrost_semantic::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGE);
+        let owners = self.symbols_named_for(owner_fqn, brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGE);
         matches!(owners.disposition, SemanticModelOverlayDisposition::Open(_))
             || owners.records.into_iter().any(|owner| {
                 owner.owner_id.is_none()
@@ -866,8 +1139,8 @@ impl SemanticModelOverlay {
     pub fn fenced_csharp_pack_active(&self) -> bool {
         self.active_models.as_ref().is_some_and(|active| {
             active.shards().iter().any(|shard| {
-                shard.manifest.language == brokk_bifrost_semantic::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGE
-                    && shard.manifest.completeness == Completeness::Fenced
+                shard.manifest.language == brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGE
+                    && shard.completeness() == Completeness::Fenced
             })
         })
     }
@@ -880,7 +1153,7 @@ impl SemanticModelOverlay {
     ) -> Option<&'static str> {
         let owners = self.symbols_named_for(
             owner_fqn,
-            brokk_bifrost_semantic::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGE,
+            brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGE,
         );
         // An owner read that could not finish leaves every fence undecided.
         if let SemanticModelOverlayDisposition::Open(open) = owners.disposition {
@@ -1071,6 +1344,17 @@ impl SemanticModelOverlay {
         })
     }
 
+    /// Whether a selected symbol is the declaration a ref names, either as
+    /// its own provider or as a proven contributor removed by composition.
+    fn model_symbol_resolves_ref(symbol: &SemanticModelSymbol, reference: &ModelSymbolRef) -> bool {
+        symbol.id == reference.symbol_id
+            && (ModelProvider::from(&symbol.provenance) == reference.provider
+                || symbol.semantic_contributors.iter().any(|provenance| {
+                    provenance.record_id == reference.symbol_id
+                        && ModelProvider::from(provenance) == reference.provider
+                }))
+    }
+
     fn selected_model_symbols(
         &self,
         symbol: &ModelSymbolRef,
@@ -1081,12 +1365,17 @@ impl SemanticModelOverlay {
             return source.selected_symbols(symbol, selection, cancellation);
         }
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(declaration) = self.symbols.iter().find(|s| {
-            s.id == symbol.symbol_id && ModelProvider::from(&s.provenance) == symbol.provider
-        }) {
+        if let Some(declaration) = self
+            .symbols
+            .iter()
+            .find(|candidate| Self::model_symbol_resolves_ref(candidate, symbol))
+        {
+            // A contributor ref has no own symbol, so derive the language
+            // from the composed representative that carries its provenance.
+            let language = declaration.language.clone();
             return Ok(self
                 .model_selected_groups(
-                    &declaration.language,
+                    &language,
                     &TypeRef::Declared {
                         id: symbol.symbol_id.clone(),
                         arguments: Vec::new(),
@@ -1114,10 +1403,83 @@ impl SemanticModelOverlay {
         Ok(self
             .selected_model_symbols(symbol, selection, cancellation)?
             .into_iter()
-            .find(|declaration| {
-                declaration.id == symbol.symbol_id
-                    && ModelProvider::from(&declaration.provenance) == symbol.provider
-            }))
+            .find(|declaration| Self::model_symbol_resolves_ref(declaration, symbol)))
+    }
+
+    /// Additional inventory proof for an authored joined owner. Ordinary
+    /// owners keep their caller's baseline completeness rules and read cost.
+    pub fn joined_member_inventory_complete(&self, owner: &SemanticModelSymbol) -> bool {
+        if !owner.is_authored_joined_owner() {
+            return true;
+        }
+        let Some(active) = self.active_models() else {
+            return false;
+        };
+        let cancellation =
+            crate::analyzer::i_analyzer::current_query_cancellation().unwrap_or_default();
+        matches!(self.model_member_declarations(
+            &ModelSymbolRef { symbol_id: owner.id.clone(), provider: ModelProvider::from(&owner.provenance) },
+            &active.model_provider_selection(), &cancellation,
+        ), Ok(Some(ModelOwnerAnswer::Declared(answer))) if answer.joined_member_inventory_complete())
+    }
+
+    /// Recover the selected representative of an exact contributor. This
+    /// mapping is not a proof that an owner or member is otherwise unique;
+    /// those questions still use the selected owner/member authority.
+    pub fn model_canonical_ref(
+        &self,
+        contributor: &ModelSymbolRef,
+        selection: &ModelProviderSelection,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<ModelRefMapping, SemanticModelOverlayBuildError> {
+        if !selection.contains(&contributor.provider) {
+            return Ok(ModelRefMapping::Unmapped(ModelRefMappingGap::NotSelected));
+        }
+        let symbols = self.selected_model_symbols(contributor, selection, cancellation)?;
+        let mut matches = symbols
+            .iter()
+            .filter(|symbol| Self::model_symbol_resolves_ref(symbol, contributor));
+        let Some(symbol) = matches.next().cloned() else {
+            return Ok(ModelRefMapping::Unmapped(
+                ModelRefMappingGap::ContributorUnavailable,
+            ));
+        };
+        if symbol.composed_identity().ambiguous {
+            let mut declarations = vec![ModelSymbolRef {
+                symbol_id: symbol.id.clone(),
+                provider: ModelProvider::from(&symbol.provenance),
+            }];
+            declarations.extend(symbol.semantic_contributors.iter().map(|provenance| {
+                ModelSymbolRef {
+                    symbol_id: provenance.record_id.clone(),
+                    provider: ModelProvider::from(provenance),
+                }
+            }));
+            return Ok(ModelRefMapping::Conflict(ModelIdentityConflict {
+                kind: ModelIdentityConflictKind::AmbiguousProvenance,
+                member: symbol.owner_id.as_ref().map(|_| symbol.name.clone()),
+                declarations,
+            }));
+        }
+        if let Some(other) = matches.next() {
+            let declarations = std::iter::once(&symbol)
+                .chain(std::iter::once(other))
+                .chain(matches)
+                .map(|record| ModelSymbolRef {
+                    symbol_id: record.id.clone(),
+                    provider: ModelProvider::from(&record.provenance),
+                })
+                .collect();
+            return Ok(ModelRefMapping::Conflict(ModelIdentityConflict {
+                kind: ModelIdentityConflictKind::UnreconciledContributors,
+                member: symbol.owner_id.as_ref().map(|_| symbol.name.clone()),
+                declarations,
+            }));
+        }
+        Ok(ModelRefMapping::Mapped(ModelSymbolRef {
+            symbol_id: symbol.id,
+            provider: ModelProvider::from(&symbol.provenance),
+        }))
     }
 
     /// Selected composed alias groups for a structured owner name or declaration
@@ -1134,7 +1496,18 @@ impl SemanticModelOverlay {
             return Err(SemanticModelOverlayBuildError::Cancelled);
         }
         if let Some(source) = &self.selected_source {
-            return source.selected_groups(language, reference, selection, cancellation);
+            return Ok(source
+                .selected_groups(language, reference, selection, cancellation)?
+                .iter()
+                .map(|group| group.symbols.clone())
+                .collect());
+        }
+        if let Some(open) = self
+            .active_models
+            .as_ref()
+            .and_then(|active| active.request_jvm_open(language))
+        {
+            return Err(open.into());
         }
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -1162,6 +1535,24 @@ impl SemanticModelOverlay {
         selection: &ModelProviderSelection,
         cancellation: &crate::CancellationToken,
     ) -> Result<ModelTypeOwnerAnswer<SemanticModelSymbol>, SemanticModelOverlayBuildError> {
+        if let Some(source) = &self.selected_source {
+            let groups = source.selected_groups(language, nominal, selection, cancellation)?;
+            let candidates = groups
+                .iter()
+                .flat_map(|group| &group.symbols)
+                .filter(|symbol| match nominal {
+                    TypeRef::Named { name, .. } => {
+                        symbol.qualified_name == *name || symbol.aliases.contains(name)
+                    }
+                    TypeRef::Declared { id, .. } => symbol.id == *id,
+                    _ => false,
+                });
+            let hook = model_composition_language(language);
+            return Ok(
+                classify_model_type_owner(candidates, |kind| hook.is_type_owner_kind(kind))
+                    .map_declaration(Clone::clone),
+            );
+        }
         let groups = self.model_selected_groups(language, nominal, selection, cancellation)?;
         let candidates = groups.iter().flatten().filter(|symbol| match nominal {
             TypeRef::Named { name, .. } => {
@@ -1202,33 +1593,139 @@ impl SemanticModelOverlay {
                     let symbols = self.selected_model_symbols(owner, selection, cancellation)?;
                     let Some(declaration) = symbols
                         .iter()
-                        .find(|declaration| {
-                            declaration.id == owner.symbol_id
-                                && ModelProvider::from(&declaration.provenance) == owner.provider
-                        })
+                        .find(|candidate| Self::model_symbol_resolves_ref(candidate, owner))
                         .cloned()
                     else {
                         return Ok(None);
                     };
+                    let declaration_provider = ModelProvider::from(&declaration.provenance);
                     // The overlay currently has no forward records. C# M7 owns their walk.
-                    let members = symbols
+                    // A joined owner keeps members declared by its proved
+                    // contributors: the member ref carries that provider, and
+                    // the owner query is still the representative's. The
+                    // single-provider path has no contributors and keeps the
+                    // original comparison.
+                    let contributors = declaration
+                        .semantic_contributors
+                        .iter()
+                        // Only a same-ID owner contributor can supply direct
+                        // members for this declaration. Folded annotations with
+                        // another owner ID cannot borrow the provider's scope.
+                        .filter(|provenance| provenance.record_id == declaration.id)
+                        .map(ModelProvider::from)
+                        .collect::<Vec<_>>();
+                    let members: Vec<ModelMemberDeclaration> = symbols
                         .into_iter()
                         .filter(|member| {
                             member.promoted_from.is_none()
-                                && member.owner_id.as_deref() == Some(owner.symbol_id.as_str())
-                                && ModelProvider::from(&member.provenance) == owner.provider
+                                && member.owner_id.as_deref() == Some(declaration.id.as_str())
+                                && member_matches_owner_declaration(
+                                    declaration.is_authored_joined_owner(),
+                                    &declaration_provider,
+                                    &contributors,
+                                    &ModelProvider::from(&member.provenance),
+                                )
                         })
                         .map(|member| ModelMemberDeclaration {
                             member: ModelSymbolRef {
                                 symbol_id: member.id.clone(),
-                                provider: owner.provider.clone(),
+                                provider: ModelProvider::from(&member.provenance),
                             },
                             declaration: member,
                         })
                         .collect();
+                    // The joined inventory is the union of every same-ID
+                    // owner provider's inventory. Partial inventories list real
+                    // members but may omit some; a complete one lists them all.
+                    // The union proves absence iff some owner provider is
+                    // complete and every member is listed by every complete owner
+                    // provider. Disagreeing complete claims fail closed. Both the owner and a folded member choose their
+                    // representative by provider order, so every same-ID
+                    // provider of each counts, never just the representative.
+                    let complete_inventory = |symbol: &SemanticModelSymbol| {
+                        let fences = CsharpPackFences::new(symbol);
+                        match fences.state() {
+                            Completeness::Complete => true,
+                            Completeness::Partial => false,
+                            Completeness::Fenced => {
+                                fences.owner_surface_complete() && symbol.values_complete
+                            }
+                        }
+                    };
+                    let mut provider_complete = HashMap::<ModelProvider, bool>::default();
+                    provider_complete.insert(
+                        declaration_provider.clone(),
+                        complete_inventory(&declaration),
+                    );
+                    let mut owner_provider_complete = |provider: &ModelProvider| -> Result<
+                        bool,
+                        SemanticModelOverlayBuildError,
+                    > {
+                        if let Some(complete) = provider_complete.get(provider) {
+                            return Ok(*complete);
+                        }
+                        let single = ModelProviderSelection::new([provider.clone()]);
+                        let groups = self.model_selected_groups(
+                            &declaration.language,
+                            &TypeRef::Declared {
+                                id: declaration.id.clone(),
+                                arguments: Vec::new(),
+                                nullable: false,
+                            },
+                            &single,
+                            cancellation,
+                        )?;
+                        let candidates = groups
+                            .iter()
+                            .flatten()
+                            .filter(|symbol| {
+                                symbol.id == declaration.id && symbol.owner_id.is_none()
+                            })
+                            .collect::<Vec<_>>();
+                        let complete = matches!(candidates.as_slice(), [contributor] if !contributor.composed_identity().ambiguous && complete_inventory(contributor));
+                        provider_complete.insert(provider.clone(), complete);
+                        Ok(complete)
+                    };
+                    let mut owner_providers = std::iter::once(declaration_provider.clone())
+                        .chain(contributors.iter().cloned())
+                        .collect::<Vec<_>>();
+                    owner_providers.sort();
+                    owner_providers.dedup();
+                    let mut complete_providers = Vec::new();
+                    for provider in &owner_providers {
+                        if owner_provider_complete(provider)? {
+                            complete_providers.push(provider);
+                        }
+                    }
+                    let members_covered = !complete_providers.is_empty()
+                        && members.iter().all(|member| {
+                            let providers = std::iter::once(member.member.provider.clone())
+                                .chain(
+                                    member
+                                        .declaration
+                                        .semantic_contributors
+                                        .iter()
+                                        .filter(|provenance| {
+                                            provenance.record_id == member.declaration.id
+                                        })
+                                        .map(ModelProvider::from),
+                                )
+                                .collect::<Vec<_>>();
+                            complete_providers
+                                .iter()
+                                .all(|provider| providers.contains(provider))
+                        });
                     Ok(Some(ModelOwnerAnswer::Declared(ModelOwnerDeclarations {
-                        owner: owner.clone(),
+                        owner: ModelSymbolRef {
+                            symbol_id: declaration.id.clone(),
+                            provider: declaration_provider,
+                        },
                         members_state: declaration.members_state,
+                        inventory: if members_covered {
+                            ModelInventoryState::Complete
+                        } else {
+                            ModelInventoryState::Incomplete(ModelInventoryGap::NoCompleteInventory)
+                        },
                         declaration,
                         members,
                     })))
@@ -1295,6 +1792,9 @@ impl SemanticModelOverlay {
                     else {
                         return Ok(None);
                     };
+                    if declaration.composed_identity().ambiguous {
+                        return Ok(None);
+                    }
                     let Some(signature) = declaration.structured_signature else {
                         return Ok(None);
                     };
@@ -1332,6 +1832,11 @@ impl SemanticModelOverlay {
         }
     }
 
+    /// Warm the generation-scoped search inputs for the default and JVM search
+    /// realms. A fill whose receipt cannot serve a later request is published
+    /// request-owned, and this prefill's own request is dropped below, so such
+    /// a fill is skipped instead of composing the publication's whole search
+    /// inventory for nothing (#17037).
     pub fn prefill_search_inputs(
         &self,
         analyzer: &dyn IAnalyzer,
@@ -1357,6 +1862,16 @@ impl SemanticModelOverlay {
             analyzer,
             cancellation,
         );
+        // A fill that may only be published request-owned cannot warm a later
+        // request, so do not compose it: the publisher's admission rule decides
+        // before the fill runs, and every activation repeats the same skip.
+        // Probing binds the reader the fill would use, so it adds no work.
+        if !rows.prefill_search_inputs_serve_later_requests(Some(cancellation)) {
+            if cancellation.is_cancelled() {
+                return Err(SemanticModelOverlayBuildError::Cancelled);
+            }
+            return Ok(());
+        }
         // Composition is pattern independent. An empty batch avoids materializing
         // matching results, while exercising the normal acquire and receipt path.
         let patterns = crate::analyzer::SearchSymbolPatternBatch::compile(
@@ -1441,18 +1956,19 @@ impl SemanticModelOverlay {
                 model_result_cache: BudgetedValueCache::new(
                     budget.region("analysis.model_result", Some(128)),
                 ),
-                composition_diagnostics: Vec::new(),
+                composition_sidecar: Vec::new(),
                 charge: Default::default(),
                 extraction_gaps: active.extraction_gaps().to_vec(),
                 extraction_gap_by_declaration: extraction_gap_index(&active.extraction_gaps()),
                 packs_naming_every_loss: active.packs_naming_every_loss.clone(),
+                packs_requiring_loss_receipt: active.packs_requiring_loss_receipt.clone(),
                 declaration_surface_languages: Vec::new(),
-                complete_declaration_surface_languages: Vec::new(),
                 symbols: Vec::new(),
                 generated_function_languages: HashSet::default(),
                 relations: Vec::new(),
                 symbols_by_id: HashMap::default(),
                 symbols_by_name: HashMap::default(),
+                symbols_by_folded_type_name: HashMap::default(),
                 symbols_by_uri: HashMap::default(),
                 symbols_by_authored_path: HashMap::default(),
                 symbols_by_owner: HashMap::default(),
@@ -1475,20 +1991,14 @@ impl SemanticModelOverlay {
         let mut conditional_type_refinements = Vec::new();
         let mut deferred_yields = Vec::new();
         let mut declaration_surface_languages: Vec<String> = Vec::new();
-        let mut complete_declaration_surface_languages: Vec<String> = Vec::new();
         for shard in &active.shards() {
             if cancellation.is_cancelled() {
                 return Err(SemanticModelOverlayBuildError::Cancelled);
             }
-            if shard.descriptor.payload_kind == super::PayloadKind::DeclarationFacts {
-                if !declaration_surface_languages.contains(&shard.manifest.language) {
-                    declaration_surface_languages.push(shard.manifest.language.clone());
-                }
-                if shard.manifest.completeness == Completeness::Complete
-                    && !complete_declaration_surface_languages.contains(&shard.manifest.language)
-                {
-                    complete_declaration_surface_languages.push(shard.manifest.language.clone());
-                }
+            if shard.descriptor.payload_kind == super::PayloadKind::DeclarationFacts
+                && !declaration_surface_languages.contains(&shard.manifest.language)
+            {
+                declaration_surface_languages.push(shard.manifest.language.clone());
             }
             if shard.decoded.is_none() {
                 continue;
@@ -1589,45 +2099,52 @@ impl SemanticModelOverlay {
         relation_ids.sort_unstable();
         relation_ids.dedup();
 
-        let ActivationDeclarations {
-            mut symbols,
-            mut relations,
-            carry: generated_carry,
-        } = overlay_declarations(
+        // compose() removes folded curated owners and members and rewrites
+        // generated relation endpoints, and an authored anchor lives in the
+        // removed symbol's location, not its provenance; a narrower selection
+        // needs those originals, so the copies stay and are charged.
+        let (
+            ActivationDeclarations {
+                mut symbols,
+                mut relations,
+                carry: generated_carry,
+            },
+            selected_source,
+        ) = declarations_with_complete_reads(
             analyzer,
             active,
             cancellation,
             type_ids,
             member_ids,
             relation_ids,
+            |declarations| {
+                let generated = declarations
+                    .symbols
+                    .iter()
+                    .filter(|s| s.provenance.rule_id.is_some())
+                    .cloned()
+                    .collect();
+                let generated_relations = declarations
+                    .relations
+                    .iter()
+                    .filter(|r| r.provenance.rule_id.is_some())
+                    .cloned()
+                    .collect();
+                // Row-backed packs bind their source locators here, through
+                // `activation_source_anchors` and the live analyzer (B2).
+                Some(Arc::new(row_entry_points::RowOverlay::new(
+                    analyzer,
+                    active,
+                    generated,
+                    generated_relations,
+                    analyzer
+                        .snapshot_caches()
+                        .and_then(|c| c.semantic_models().native_inventory_store())
+                        .map(|store| store.preparation_cache().composition_cache().clone()),
+                    &declarations.symbols,
+                )))
+            },
         )?;
-        // compose() removes folded curated owners and members and rewrites
-        // generated relation endpoints, and an authored anchor lives in the
-        // removed symbol's location, not its provenance; a narrower selection
-        // needs those originals, so the copies stay and are charged.
-        let selected_source = Some({
-            let generated = symbols
-                .iter()
-                .filter(|s| s.provenance.rule_id.is_some())
-                .cloned()
-                .collect();
-            let generated_relations = relations
-                .iter()
-                .filter(|r| r.provenance.rule_id.is_some())
-                .cloned()
-                .collect();
-            Arc::new(row_entry_points::RowOverlay::new(
-                analyzer,
-                active,
-                generated,
-                generated_relations,
-                analyzer
-                    .snapshot_caches()
-                    .and_then(|c| c.semantic_models().native_inventory_store())
-                    .map(|store| store.cache_budget.clone()),
-                &symbols,
-            ))
-        });
         let row_source = active
             .shards
             .iter()
@@ -1640,8 +2157,11 @@ impl SemanticModelOverlay {
                 )
             });
         if let Some(rows) = &row_source {
-            rows.mark_identity_conflicts(&mut symbols);
+            // Only the symbols that remain are marked: a symbol of a row
+            // language is dropped, and the other contributors of its ID are
+            // read from the rows whether or not it is in `symbols`.
             symbols.retain(|symbol| !rows.row_language(&symbol.language));
+            rows.mark_identity_conflicts(&mut symbols);
             relations.retain(|relation| {
                 !active.shards.iter().any(|shard| {
                     shard.decoded.is_none()
@@ -1649,7 +2169,7 @@ impl SemanticModelOverlay {
                 })
             });
         }
-        let composition_diagnostics =
+        let composition_sidecar =
             composition::compose_eager(&mut symbols, &mut relations, active, cancellation)?;
         let mut collection_flows_by_callable = HashMap::default();
         for (index, flow) in collection_flows.iter().enumerate() {
@@ -1694,13 +2214,23 @@ impl SemanticModelOverlay {
             model_result_cache: BudgetedValueCache::new(
                 budget.region("analysis.model_result", Some(128)),
             ),
-            composition_diagnostics: composition_diagnostics.into_iter().map(Arc::new).collect(),
+            composition_sidecar: composition_sidecar
+                .into_iter()
+                .map(|entry| match entry {
+                    composition::GroupSidecar::Diagnostic(diagnostic) => {
+                        EagerCompositionSidecar::Diagnostic(Arc::new(diagnostic))
+                    }
+                    composition::GroupSidecar::JoinedOwner(owner) => {
+                        EagerCompositionSidecar::JoinedOwner(owner)
+                    }
+                })
+                .collect(),
             charge: Default::default(),
             extraction_gaps: active.extraction_gaps().to_vec(),
             extraction_gap_by_declaration: extraction_gap_index(&active.extraction_gaps()),
             packs_naming_every_loss: active.packs_naming_every_loss.clone(),
+            packs_requiring_loss_receipt: active.packs_requiring_loss_receipt.clone(),
             declaration_surface_languages,
-            complete_declaration_surface_languages,
             generated_function_languages: symbols
                 .iter()
                 .filter(|s| s.is_rule_generated_function())
@@ -1710,6 +2240,7 @@ impl SemanticModelOverlay {
             relations: relations.into_iter().map(Arc::new).collect(),
             symbols_by_id: HashMap::default(),
             symbols_by_name: HashMap::default(),
+            symbols_by_folded_type_name: HashMap::default(),
             symbols_by_uri: HashMap::default(),
             symbols_by_authored_path: HashMap::default(),
             symbols_by_owner: HashMap::default(),
@@ -1784,11 +2315,7 @@ impl SemanticModelOverlay {
                 trace: Vec::new(),
             });
         };
-        let connection = reader
-            .connection
-            .lock()
-            .expect("active semantic reader mutex poisoned");
-        resolve_assembly_type(&connection, selected, provider, name)
+        resolve_assembly_type_with_reader(&AssemblyRows(reader), selected, provider, name)
     }
 
     /// Legacy C# has one provider set until per-compilation selection lands.
@@ -1843,11 +2370,11 @@ impl SemanticModelOverlay {
         let selected: Vec<_> = active
             .shards
             .iter()
-            .filter(|shard| shard.manifest.language == brokk_bifrost_semantic::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGE)
+            .filter(|shard| shard.manifest.language == brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::CSHARP_SEMANTIC_PACK_LANGUAGE)
             .map(|shard| AssemblyProvider {
                 manifest_digest: shard.manifest.content_sha256.clone(),
                 shard_id: shard.descriptor.shard_id.clone(),
-                complete: shard.manifest.completeness == Completeness::Complete,
+                complete: shard.completeness() == Completeness::Complete,
             })
             .collect();
         let providers = (reader as &dyn brokk_bifrost_store_api::model_catalog::CatalogRowReader)
@@ -1856,18 +2383,14 @@ impl SemanticModelOverlay {
             brokk_bifrost_store_api::catalog_params! {":name":name},
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?;
-        let connection = reader
-            .connection
-            .lock()
-            .expect("active semantic reader mutex poisoned");
         let mut targets = Vec::new();
         for (manifest, shard) in providers {
             if let Some(provider) = selected
                 .iter()
                 .find(|provider| provider.manifest_digest == manifest && provider.shard_id == shard)
             {
-                targets.push(resolve_assembly_type(
-                    &connection,
+                targets.push(resolve_assembly_type_with_reader(
+                    &AssemblyRows(reader),
                     &selected,
                     provider,
                     name,
@@ -1883,7 +2406,7 @@ impl SemanticModelOverlay {
         &self,
         identities: &[AssemblyReference],
     ) -> Result<Option<bool>, CatalogError> {
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements;
         // None means no activated row reader, never a complete empty answer.
         let Some(active) = self
             .active_models
@@ -1928,7 +2451,7 @@ impl SemanticModelOverlay {
         &self,
         namespace: &str,
     ) -> Result<Option<Vec<(String, String)>>, CatalogError> {
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements;
         // None means no activated row reader, never a complete empty answer.
         let Some(active) = self
             .active_models
@@ -1959,7 +2482,14 @@ impl SemanticModelOverlay {
     }
 
     pub fn composition_diagnostics(&self) -> Vec<Arc<SemanticModelCompositionDiagnostic>> {
-        let mut diagnostics = self.composition_diagnostics.clone();
+        let mut diagnostics = self
+            .composition_sidecar
+            .iter()
+            .filter_map(|entry| match entry {
+                EagerCompositionSidecar::Diagnostic(diagnostic) => Some(Arc::clone(diagnostic)),
+                EagerCompositionSidecar::JoinedOwner(_) => None,
+            })
+            .collect::<Vec<_>>();
         if let Some(rows) = &self.row_source {
             diagnostics.extend(rows.diagnostics());
             composition::normalize_diagnostics(&mut diagnostics);
@@ -1989,6 +2519,14 @@ impl SemanticModelOverlay {
         &self.active_model_set_hash
     }
 
+    /// The selected active set this overlay was composed from, when it has one.
+    /// Request-time callers use it to ask the shared hierarchy provider for the
+    /// same ancestry the overlay was composed with.
+    #[doc(hidden)]
+    pub fn active_models(&self) -> Option<&Arc<ResolvedActiveSemanticModels>> {
+        self.active_models.as_ref()
+    }
+
     pub(crate) fn overlay_identity(&self) -> OverlayIdentity {
         self.identity
     }
@@ -2009,14 +2547,15 @@ impl SemanticModelOverlay {
             .any(|surface| surface == language)
     }
 
-    /// Whether an activated declaration shard claims a complete surface for
-    /// this language. A reviewed pack that models a handful of members
-    /// publishes a surface but claims no such coverage, so a consumer that
-    /// needs an exhaustive relation must not read the weaker predicate.
-    pub fn publishes_complete_declaration_surface_for(&self, language: &str) -> bool {
-        self.complete_declaration_surface_languages
-            .iter()
-            .any(|surface| surface == language)
+    /// Whether release-approximate std withdrew absence authority. An empty
+    /// std-name lookup cannot certify cleanup absence in this view.
+    pub fn stdlib_absence_authority_withdrawn(&self) -> bool {
+        self.active_models.as_ref().is_some_and(|active| {
+            active
+                .shards
+                .iter()
+                .any(|shard| shard.stdlib_release_inventory_incomplete())
+        })
     }
 
     pub fn gapped(&self, declaration: &str) -> Option<Arc<ActivePackExtractionGap>> {
@@ -2030,6 +2569,16 @@ impl SemanticModelOverlay {
     /// not name lost nothing.
     pub fn pack_names_every_loss(&self, pack_digest: &str) -> bool {
         self.packs_naming_every_loss.contains(pack_digest)
+    }
+
+    /// Whether generated provenance requires an exhaustive receipt for completeness.
+    pub fn pack_requires_loss_receipt(&self, pack_digest: &str) -> bool {
+        self.packs_requiring_loss_receipt.contains(pack_digest)
+    }
+
+    /// Whether a required extraction receipt leaves its pack's losses open.
+    pub fn pack_loss_receipt_open(&self, pack_digest: &str) -> bool {
+        self.pack_requires_loss_receipt(pack_digest) && !self.pack_names_every_loss(pack_digest)
     }
 
     pub fn gapped_member_surface(
@@ -2110,7 +2659,7 @@ impl SemanticModelOverlay {
 
     pub fn collection_flow_contracts(&self) -> Vec<Arc<CollectionFlowContract>> {
         match &self.row_source {
-            Some(rows) => rows.merge_contracts(self.collection_flows.clone(),rows.collection_flows("ALL_COLLECTION_FLOWS",brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements::ALL_COLLECTION_FLOWS,&[]),|r|&r.provenance),
+            Some(rows) => rows.merge_contracts(self.collection_flows.clone(),rows.collection_flows("ALL_COLLECTION_FLOWS",brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements::ALL_COLLECTION_FLOWS,&[]),|r|&r.provenance),
             None => self.collection_flows.clone(),
         }
     }
@@ -2125,104 +2674,125 @@ impl SemanticModelOverlay {
         !self.collection_flows.is_empty() || self.row_source.is_some()
     }
 
+    fn semantic_contract_providers(
+        symbol: &SemanticModelSymbol,
+    ) -> impl Iterator<Item = &SemanticModelProvenance> {
+        // Authored peers include the representative; extracted declarations
+        // retain curated contributors as their semantic authority.
+        symbol
+            .provenance
+            .extraction
+            .is_none()
+            .then_some(&symbol.provenance)
+            .filter(|_| !symbol.semantic_contributors.is_empty())
+            .into_iter()
+            .chain(&symbol.semantic_contributors)
+    }
+
+    /// A pack-local ID names one declaration across every active shard of
+    /// its pack, as for owner and member references (`ModelProvider`): a pack
+    /// may place a declaration and its contract in sibling shards whose
+    /// activation evidence differs.
+    fn same_provider(
+        contract: &SemanticModelProvenance,
+        provider: &SemanticModelProvenance,
+    ) -> bool {
+        contract.pack_digest == provider.pack_digest
+            && contract.pack_id == provider.pack_id
+            && contract.pack_version == provider.pack_version
+    }
+
+    fn contract_ids(symbol: &SemanticModelSymbol) -> Vec<String> {
+        let mut ids = Self::semantic_contract_providers(symbol)
+            .map(|p| p.record_id.clone())
+            .collect::<Vec<_>>();
+        ids.push(symbol.id.clone());
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// The contracts the selected declaration's own providers publish: its
+    /// semantic contributors first, else the contracts its provider files
+    /// under its ID. Model IDs are pack-local, so a contract another provider
+    /// files under the same ID never applies (#17764).
+    fn provider_contracts<T: ProviderScopedContract>(
+        symbol: &SemanticModelSymbol,
+        facts: &[Arc<T>],
+    ) -> Vec<Arc<T>> {
+        let published = |id: &str, provider: &SemanticModelProvenance| {
+            facts
+                .iter()
+                .filter(|contract| {
+                    contract.scope() == id && Self::same_provider(contract.provenance(), provider)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let selected = Self::semantic_contract_providers(symbol)
+            .flat_map(|provider| published(&provider.record_id, provider))
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            published(&symbol.id, &symbol.provenance)
+        } else {
+            selected
+        }
+    }
+
+    fn classify_contracts<T: ProviderScopedContract>(
+        mut records: Vec<Arc<T>>,
+    ) -> SemanticModelOverlayMatch<T> {
+        let disposition = match records.first() {
+            None => SemanticModelOverlayDisposition::Empty,
+            Some(first)
+                if records
+                    .iter()
+                    .all(|record| !record.provenance().ambiguous && first.agrees_with(record)) =>
+            {
+                records.truncate(1);
+                SemanticModelOverlayDisposition::Unique
+            }
+            Some(_) => SemanticModelOverlayDisposition::Conflict,
+        };
+        SemanticModelOverlayMatch {
+            records,
+            disposition,
+        }
+    }
+
     pub fn collection_flows_for(
         &self,
-        callable: &str,
+        symbol: &SemanticModelSymbol,
     ) -> SemanticModelOverlayMatch<CollectionFlowContract> {
-        if let Some(rows) = &self.row_source {
-            let symbols = self.symbols_with_id(callable);
-            if let SemanticModelOverlayDisposition::Open(open) = symbols.disposition {
+        let ids = Self::contract_ids(symbol);
+        let facts = if let Some(rows) = &self.row_source {
+            if let SemanticModelOverlayDisposition::Open(open) =
+                self.symbols_with_id(&symbol.id).disposition
+            {
                 return SemanticModelOverlayMatch {
                     records: Vec::new(),
                     disposition: SemanticModelOverlayDisposition::Open(open),
                 };
             }
-            let contributors = symbols
-                .records
-                .iter()
-                .flat_map(|s| &s.semantic_contributors)
-                .collect::<Vec<_>>();
-            let mut ids = contributors
-                .iter()
-                .map(|c| c.record_id.clone())
-                .collect::<Vec<_>>();
-            ids.push(callable.to_owned());
-            ids.sort_unstable();
-            ids.dedup();
-            let facts = rows.merge_contracts(self.collection_flows.iter().filter(|f|ids.contains(&f.callable)).cloned().collect(), rows.collection_flows("COLLECTION_FLOWS",brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements::COLLECTION_FLOWS,brokk_bifrost_store_api::catalog_params! { ":callable_ids":serde_json::to_string(&ids).expect("IDs serialize") }),|r|&r.provenance);
-            let contributed = contributors
-                .into_iter()
-                .flat_map(|c| {
-                    facts
-                        .iter()
-                        .filter(move |f| {
-                            f.callable == c.record_id
-                                && c.pack_digest == f.provenance.pack_digest
-                                && c.activation == f.provenance.activation
-                        })
-                        .cloned()
+            rows.merge_contracts(self.collection_flows.iter().filter(|f| ids.contains(&f.callable)).cloned().collect(), rows.collection_flows("COLLECTION_FLOWS", brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements::COLLECTION_FLOWS, brokk_bifrost_store_api::catalog_params! { ":callable_ids":serde_json::to_string(&ids).expect("IDs serialize") }), |r| &r.provenance)
+        } else {
+            ids.iter()
+                .flat_map(|id| {
+                    self.collection_flows_by_callable
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .map(|index| Arc::clone(&self.collection_flows[*index]))
                 })
-                .collect::<Vec<_>>();
-            let has_contributors = !contributed.is_empty();
-            let records = if contributed.is_empty() {
-                facts
-                    .into_iter()
-                    .filter(|f| f.callable == callable)
-                    .collect()
-            } else {
-                contributed
-            };
-            let disposition = if records.is_empty() {
-                SemanticModelOverlayDisposition::Empty
-            } else if records.len() > 1
-                || (!has_contributors && records.iter().any(|f| f.provenance.ambiguous))
-            {
-                SemanticModelOverlayDisposition::Conflict
-            } else {
-                SemanticModelOverlayDisposition::Unique
-            };
-            return SemanticModelOverlayMatch {
-                records,
-                disposition,
-            };
-        }
-        let symbols = self.symbols_with_id(callable);
-        let contributors = symbols
-            .records
-            .iter()
-            .flat_map(|symbol| &symbol.semantic_contributors)
-            .collect::<Vec<_>>();
-        let contributed = contributors
-            .into_iter()
-            .flat_map(|contributor| {
-                self.collection_flows_by_callable
-                    .get(&contributor.record_id)
-                    .into_iter()
-                    .flatten()
-                    .map(|index| Arc::clone(&self.collection_flows[*index]))
-                    .filter(move |flow| {
-                        contributor.pack_digest == flow.provenance.pack_digest
-                            && contributor.activation == flow.provenance.activation
-                    })
-            })
-            .collect::<Vec<_>>();
-        if contributed.is_empty() {
-            return self.collection_flow_match(self.collection_flows_by_callable.get(callable));
-        }
-        SemanticModelOverlayMatch {
-            disposition: if contributed.len() == 1 {
-                SemanticModelOverlayDisposition::Unique
-            } else {
-                SemanticModelOverlayDisposition::Conflict
-            },
-            records: contributed,
-        }
+                .collect()
+        };
+        Self::classify_contracts(Self::provider_contracts(symbol, &facts))
     }
 
     #[doc(hidden)]
     pub fn unique_complete_collection_flow(
         &self,
-        callable: &str,
+        callable: &SemanticModelSymbol,
     ) -> Option<Arc<CollectionFlowContract>> {
         let flows = self.collection_flows_for(callable);
         if flows.disposition != SemanticModelOverlayDisposition::Unique {
@@ -2292,121 +2862,81 @@ impl SemanticModelOverlay {
         )
     }
 
-    fn has_semantic_contributor(
-        &self,
-        symbol_id: &str,
-        record_id: &str,
-        provenance: &SemanticModelProvenance,
-    ) -> bool {
-        self.symbol_candidates_with_id(symbol_id).any(|symbol| {
-            symbol.semantic_contributors.iter().any(|contributor| {
-                contributor.record_id == record_id
-                    && contributor.pack_digest == provenance.pack_digest
-                    && contributor.activation == provenance.activation
-            })
-        })
-    }
-
-    fn contributed_or_direct_deferred_yields(
-        &self,
-        factory: &str,
-        facts: Vec<Arc<DeferredYieldContract>>,
-    ) -> Vec<Arc<DeferredYieldContract>> {
-        let contributed = facts
-            .iter()
-            .filter(|contract| {
-                self.has_semantic_contributor(factory, &contract.factory, &contract.provenance)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if contributed.is_empty() {
-            facts
-                .into_iter()
-                .filter(|contract| contract.factory == factory)
-                .collect()
-        } else {
-            contributed
-        }
-    }
-
     pub fn deferred_yield_contracts(&self) -> Vec<Arc<DeferredYieldContract>> {
         match &self.row_source {
-            Some(rows) => rows.merge_contracts(self.deferred_yields.clone(),rows.deferred_yields("ALL_DEFERRED_YIELDS",brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements::ALL_DEFERRED_YIELDS,&[]),|r|&r.provenance),
+            Some(rows) => rows.merge_contracts(self.deferred_yields.clone(),rows.deferred_yields("ALL_DEFERRED_YIELDS",brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements::ALL_DEFERRED_YIELDS,&[]),|r|&r.provenance),
             None => self.deferred_yields.clone(),
         }
     }
 
     pub fn deferred_yields_for(
         &self,
-        factory: &str,
+        symbol: &SemanticModelSymbol,
         resume: &str,
         handle_type: &str,
     ) -> SemanticModelOverlayMatch<DeferredYieldContract> {
-        if let Some(rows) = &self.row_source {
-            let symbols = self.symbols_with_id(factory);
-            if let SemanticModelOverlayDisposition::Open(open) = symbols.disposition {
+        let ids = Self::contract_ids(symbol);
+        let facts = if let Some(rows) = &self.row_source {
+            if let SemanticModelOverlayDisposition::Open(open) =
+                self.symbols_with_id(&symbol.id).disposition
+            {
                 return SemanticModelOverlayMatch {
                     records: Vec::new(),
                     disposition: SemanticModelOverlayDisposition::Open(open),
                 };
             }
-            let ids = deferred_yield_factory_ids(factory, &symbols.records);
-            let facts = rows.merge_contracts(self.deferred_yields.iter().filter(|f|ids.contains(&f.factory) && f.resume==resume && f.handle_type==handle_type).cloned().collect(),rows.deferred_yields("DEFERRED_YIELDS",brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements::DEFERRED_YIELDS,brokk_bifrost_store_api::catalog_params!{ ":factory_ids":serde_json::to_string(&ids).expect("IDs serialize"),":resume":resume,":handle_type":handle_type }),|r|&r.provenance);
-            let records = self.contributed_or_direct_deferred_yields(factory, facts);
-            return Self::deferred_records_match(records);
-        }
-        let contributed = self
-            .deferred_yields
-            .iter()
-            .enumerate()
-            .filter(|(_, contract)| {
-                contract.resume == resume
-                    && contract.handle_type == handle_type
-                    && self.has_semantic_contributor(
-                        factory,
-                        &contract.factory,
-                        &contract.provenance,
-                    )
-            })
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        if contributed.is_empty() {
-            self.deferred_yield_match(self.deferred_yields_by_scope.get(&(
-                factory.to_owned(),
-                resume.to_owned(),
-                handle_type.to_owned(),
-            )))
+            rows.merge_contracts(self.deferred_yields.iter().filter(|f| ids.contains(&f.factory) && f.resume == resume && f.handle_type == handle_type).cloned().collect(), rows.deferred_yields("DEFERRED_YIELDS", brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements::DEFERRED_YIELDS, brokk_bifrost_store_api::catalog_params! { ":factory_ids":serde_json::to_string(&ids).expect("IDs serialize"), ":resume":resume, ":handle_type":handle_type }), |r| &r.provenance)
         } else {
-            self.deferred_yield_match(Some(&contributed))
-        }
+            ids.iter()
+                .flat_map(|id| {
+                    self.deferred_yields_by_scope
+                        .get(&(id.clone(), resume.to_owned(), handle_type.to_owned()))
+                        .into_iter()
+                        .flatten()
+                        .map(|index| Arc::clone(&self.deferred_yields[*index]))
+                })
+                .collect()
+        };
+        Self::classify_contracts(Self::provider_contracts(symbol, &facts))
     }
 
     pub fn deferred_yields_for_factory(
         &self,
-        factory: &str,
+        symbol: &SemanticModelSymbol,
     ) -> SemanticModelOverlayMatch<DeferredYieldContract> {
-        let facts = match &self.row_source {
-            Some(rows) => {
-                let symbols = self.symbols_with_id(factory);
-                if let SemanticModelOverlayDisposition::Open(open) = symbols.disposition {
-                    return SemanticModelOverlayMatch {
-                        records: Vec::new(),
-                        disposition: SemanticModelOverlayDisposition::Open(open),
-                    };
-                }
-                let ids = deferred_yield_factory_ids(factory, &symbols.records);
-                rows.merge_contracts(self.deferred_yields.iter().filter(|f|ids.contains(&f.factory)).cloned().collect(), rows.deferred_yields("DEFERRED_YIELDS_BY_FACTORY",brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements::DEFERRED_YIELDS_BY_FACTORY,brokk_bifrost_store_api::catalog_params! { ":factory_ids":serde_json::to_string(&ids).expect("IDs serialize") }),|r|&r.provenance)
+        let ids = Self::contract_ids(symbol);
+        let facts = if let Some(rows) = &self.row_source {
+            if let SemanticModelOverlayDisposition::Open(open) =
+                self.symbols_with_id(&symbol.id).disposition
+            {
+                return SemanticModelOverlayMatch {
+                    records: Vec::new(),
+                    disposition: SemanticModelOverlayDisposition::Open(open),
+                };
             }
-            None => self.deferred_yields.clone(),
+            rows.merge_contracts(self.deferred_yields.iter().filter(|f| ids.contains(&f.factory)).cloned().collect(), rows.deferred_yields("DEFERRED_YIELDS_BY_FACTORY", brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements::DEFERRED_YIELDS_BY_FACTORY, brokk_bifrost_store_api::catalog_params! { ":factory_ids":serde_json::to_string(&ids).expect("IDs serialize") }), |r| &r.provenance)
+        } else {
+            self.deferred_yields.clone()
         };
-        let mut records = self.contributed_or_direct_deferred_yields(factory, facts);
-        records.sort_by(|left, right| {
-            (&left.resume, &left.handle_type).cmp(&(&right.resume, &right.handle_type))
-        });
-        let disposition = match records.len() {
-            0 => SemanticModelOverlayDisposition::Empty,
-            1 => SemanticModelOverlayDisposition::Unique,
-            _ => SemanticModelOverlayDisposition::Conflict,
+        let mut selected = Self::provider_contracts(symbol, &facts);
+        selected.sort_by(|a, b| (&a.resume, &a.handle_type).cmp(&(&b.resume, &b.handle_type)));
+        let mut records = Vec::new();
+        let mut groups = 0;
+        let mut unique = true;
+        for group in
+            selected.chunk_by(|a, b| a.resume == b.resume && a.handle_type == b.handle_type)
+        {
+            groups += 1;
+            let matched = Self::classify_contracts(group.to_vec());
+            unique &= matched.disposition == SemanticModelOverlayDisposition::Unique;
+            records.extend(matched.records);
+        }
+        let disposition = if groups == 0 {
+            SemanticModelOverlayDisposition::Empty
+        } else if groups == 1 && unique {
+            SemanticModelOverlayDisposition::Unique
+        } else {
+            SemanticModelOverlayDisposition::Conflict
         };
         SemanticModelOverlayMatch {
             records,
@@ -2475,19 +3005,26 @@ impl SemanticModelOverlay {
     /// to this attempt even when a caller consumes the value as None or false.
     pub fn record_open_proof(
         open: crate::analyzer::semantic_model::FamilyOpen,
-        context: &'static str,
+        context: brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop,
     ) -> Option<crate::analyzer::read_ledger::DerivationExecutionCause> {
         let original = Self::open_read_incompleteness(open);
         let cause = original.execution_cause();
         crate::analyzer::i_analyzer::record_current_query_incomplete(original);
         crate::analyzer::i_analyzer::record_proof_incomplete_on_current_contexts(
             crate::analyzer::QueryReadIncomplete::ProofStopped {
-                reason: if cause.is_some() {
-                    context
-                } else {
-                    "semantic_model_content_open"
+                stop: match cause {
+                    Some(cause) => {
+                        brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(
+                            context, cause,
+                        )
+                    }
+                    None => {
+                        brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                            "semantic_model_content_open",
+                        )
+                    }
                 },
-                cause,
+                scope: crate::analyzer::QueryReadIncomplete::GLOBAL_STOP,
             },
         );
         cause
@@ -2495,7 +3032,7 @@ impl SemanticModelOverlay {
 
     fn reported<T>(matched: SemanticModelOverlayMatch<T>) -> SemanticModelOverlayMatch<T> {
         if let SemanticModelOverlayDisposition::Open(open) = matched.disposition {
-            let _cause = Self::record_open_proof(open, "semantic_model_lookup_open");
+            let _cause = Self::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SemanticModelLookupOpen);
         }
         matched
     }
@@ -2559,7 +3096,7 @@ impl SemanticModelOverlay {
                     }
                 }
                 Err(open) => {
-                    let _cause = Self::record_open_proof(open, "semantic_model_lookup_open");
+                    let _cause = Self::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SemanticModelLookupOpen);
                 }
             }
         }
@@ -2602,10 +3139,39 @@ impl SemanticModelOverlay {
 
     fn row_symbols_named(&self, name: &str) -> SemanticModelOverlayMatch<SemanticModelSymbol> {
         let decoded = self.symbol_match(self.symbols_by_name.get(name));
-        match &self.row_source {
+        let matched = match &self.row_source {
             Some(rows) => Self::merge_symbol_answers(decoded, rows.symbols_named(name)),
             None => decoded,
+        };
+        Self::filter_ruby_named_member_domain(name, matched)
+    }
+
+    fn filter_ruby_named_member_domain(
+        name: &str,
+        mut matched: SemanticModelOverlayMatch<SemanticModelSymbol>,
+    ) -> SemanticModelOverlayMatch<SemanticModelSymbol> {
+        let Some((_, _, is_static)) = crate::analyzer::semantic::split_ruby_member_domain(name)
+        else {
+            return matched;
+        };
+        // Only callable members have Ruby's #/:: domain grammar. Keep types
+        // and other languages, where :: may be an ordinary namespace spelling.
+        matched.records.retain(|symbol| {
+            symbol.language != "ruby"
+                || !matches!(
+                    symbol.kind,
+                    SemanticModelSymbolKind::Method | SemanticModelSymbolKind::Constructor
+                )
+                || symbol.is_static == is_static
+        });
+        if !matches!(
+            matched.disposition,
+            SemanticModelOverlayDisposition::Open(_)
+        ) {
+            matched.disposition =
+                disposition(&matched.records, |symbol| symbol.provenance.ambiguous);
         }
+        matched
     }
 
     pub fn symbols_named(&self, name: &str) -> SemanticModelOverlayMatch<SemanticModelSymbol> {
@@ -2633,7 +3199,11 @@ impl SemanticModelOverlay {
             ),
             None => decoded,
         };
-        Self::reported(matched.for_family(language).in_namespace(namespace))
+        Self::reported(
+            Self::filter_ruby_named_member_domain(name, matched)
+                .for_family(language)
+                .in_namespace(namespace),
+        )
     }
 
     /// Keeps only the exact language's records after reading its family.
@@ -2644,6 +3214,38 @@ impl SemanticModelOverlay {
     ) -> SemanticModelOverlayMatch<SemanticModelSymbol> {
         self.symbols_named_in_family(name, language, SemanticModelNamespace::Unknown)
             .for_language(language)
+    }
+
+    /// Type and namespace declarations named by the language's binding rule.
+    pub fn type_symbols_named_for(
+        &self,
+        name: &str,
+        language: &str,
+    ) -> SemanticModelOverlayMatch<SemanticModelSymbol> {
+        use brokk_bifrost_core::analyzer::model::{
+            DeclarationNameKind, declaration_name_folds_ascii_case,
+        };
+        if !declaration_name_folds_ascii_case(language, DeclarationNameKind::Type) {
+            return self
+                .symbols_named_in_family(name, language, SemanticModelNamespace::TypeOrModule)
+                .for_language(language);
+        }
+        let decoded = self.symbol_match(
+            self.symbols_by_folded_type_name
+                .get(&name.to_ascii_lowercase()),
+        );
+        let matched = match &self.row_source {
+            Some(rows) => {
+                Self::merge_symbol_answers(decoded, rows.folded_type_symbols_named(name, language))
+            }
+            None => decoded,
+        };
+        Self::reported(
+            matched
+                .for_family(language)
+                .in_namespace(SemanticModelNamespace::TypeOrModule)
+                .for_language(language),
+        )
     }
 
     /// The Python records named `name`, read as Python binds the name. A model
@@ -2730,7 +3332,9 @@ impl SemanticModelOverlay {
                 crate::analyzer::QueryReadIncomplete::Cancelled
             } else {
                 crate::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
-                    format!("Rust facade route {path}: {reason:?}").into_boxed_str(),
+                    format!("Rust facade route {path}: {reason:?}")
+                        .into_boxed_str()
+                        .into(),
                 )
             };
             crate::analyzer::i_analyzer::record_query_incomplete_on_current_contexts(incomplete);
@@ -3146,7 +3750,7 @@ impl SemanticModelOverlay {
                     && !direct.is_empty()
                     && selected
                         .iter()
-                        .all(|shard| shard.manifest.completeness == Completeness::Complete)
+                        .all(|shard| shard.completeness() == Completeness::Complete)
                 {
                     RustReexportLookup::Absent
                 } else {
@@ -3215,7 +3819,7 @@ impl SemanticModelOverlay {
         namespace: RustReexportNamespace,
         cancellation: Option<&crate::CancellationToken>,
     ) -> Result<bool, RustReexportMissingEvidence> {
-        use brokk_bifrost_semantic::analyzer::semantic_model::model::RustReexportTargetNamespace as TargetNamespace;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::model::RustReexportTargetNamespace as TargetNamespace;
         let (edge, target_path) = route;
         let target = edge.target();
         let Some(proven) = target.namespace else {
@@ -3440,7 +4044,7 @@ impl SemanticModelOverlay {
         name: &str,
     ) -> Result<
         Vec<Arc<SemanticModelSymbol>>,
-        brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen,
+        brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen,
     > {
         if self.row_source.is_some() {
             return Self::trait_owners_from_rows(
@@ -3483,7 +4087,7 @@ impl SemanticModelOverlay {
         mut owner_lookup: impl FnMut(&str) -> SemanticModelOverlayMatch<SemanticModelSymbol>,
     ) -> Result<
         Vec<Arc<SemanticModelSymbol>>,
-        brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen,
+        brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen,
     > {
         let mut owners = Vec::new();
         if let SemanticModelOverlayDisposition::Open(open) = members.disposition {
@@ -3763,10 +4367,9 @@ impl SemanticModelOverlay {
                     .ok()
                     .and_then(Result::ok)
                     .flatten()
-                } else if listing
-                    .as_ref()
-                    .is_ok_and(|listing| file.language() != language || !listing.0.contains(file))
-                {
+                } else if listing.as_ref().is_ok_and(|listing| {
+                    file.language() != language || !listing.files().contains(file)
+                }) {
                     // The removed or otherwise unselected path emits nothing.
                     Some(None)
                 } else {
@@ -4097,6 +4700,17 @@ impl SemanticModelOverlay {
         owner_id: &str,
         member_name: &str,
     ) -> SemanticModelMemberTargetMatch {
+        self.member_target_on_owner_matching(owner_id, member_name, |_| true)
+    }
+
+    /// Select a member domain before deciding uniqueness, while retaining the
+    /// same owner, completeness, and inheritance checks as ordinary lookup.
+    pub fn member_target_on_owner_matching(
+        &self,
+        owner_id: &str,
+        member_name: &str,
+        matches_domain: impl Fn(&SemanticModelSymbol) -> bool,
+    ) -> SemanticModelMemberTargetMatch {
         let owners = self.symbols_with_id(owner_id);
         // A partial owner lookup can prove neither a target nor an absence.
         if matches!(owners.disposition, SemanticModelOverlayDisposition::Open(_)) {
@@ -4152,6 +4766,7 @@ impl SemanticModelOverlay {
                     symbol.owner_id.as_deref() == Some(surface_owner.id.as_str())
                         && symbol.name == member_name
                         && symbol.language == owner.language
+                        && matches_domain(symbol)
                 })
                 .collect::<Vec<_>>();
             records.sort_by(|left, right| left.id.cmp(&right.id));
@@ -4571,6 +5186,44 @@ impl SemanticModelOverlay {
             Ok(candidates) => candidates,
             Err(answered) => return answered,
         };
+        // A certifier can accept the synthetic application through defaults
+        // while another provider declares the source's actual parameter count.
+        // Do not attach that certifier's family identity to either declaration.
+        if candidates
+            .exact
+            .iter()
+            .chain(&candidates.spread)
+            .next()
+            .is_some()
+            && !candidates
+                .exact
+                .iter()
+                .any(|candidate| declares_parameter_count(candidate, key.parameter_count))
+            && let Some(certified) = &candidates.certified_provider
+        {
+            let all =
+                match self.callable_candidates_from_provider(key, &application, None, None, None) {
+                    Ok(all) => all,
+                    Err(answered) => return answered,
+                };
+            if all.family.iter().any(|candidate| {
+                candidate.provenance.pack_digest != *certified
+                    && declares_parameter_count(candidate, key.parameter_count)
+            }) {
+                let mut records = all.family;
+                records.sort_by(|a, b| {
+                    (&a.id, &a.provenance.pack_digest).cmp(&(&b.id, &b.provenance.pack_digest))
+                });
+                records.dedup_by(|a, b| {
+                    a.id == b.id && a.provenance.pack_digest == b.provenance.pack_digest
+                });
+                return SemanticModelCallableMatch {
+                    records,
+                    possible: None,
+                    disposition: SemanticModelCallableDisposition::Conflict,
+                };
+            }
+        }
         // Here the key names the declaration's parameter count. That is
         // stronger evidence than "this variadic declaration accepts that many
         // actuals" when a fixed-prefix overload has the same count as another
@@ -4579,7 +5232,7 @@ impl SemanticModelOverlay {
         // written actual count is not such evidence (#10812), so only this
         // entry point applies the preference.
         candidates.prefer_declared_parameter_count(key.parameter_count);
-        self.callable_match_for_candidates(key, candidates)
+        self.callable_match_for_candidates(key, candidates, &application)
     }
 
     /// Resolve the stable identity of the whole declared callable family.
@@ -4592,12 +5245,14 @@ impl SemanticModelOverlay {
         &self,
         key: SemanticModelCallableKey<'_>,
     ) -> Option<String> {
-        semantic_model_callable_family_id(&self.callable_family_members_for_target(key)?)
+        let members = self.callable_family_members_for_target(key)?;
+        semantic_model_callable_family_id(&members).or_else(|| runtime_slot_family_id(&members))
     }
 
     /// Resolve the possible identity of the known members of the declared
     /// callable family when no model certifies that family complete (#10761).
-    /// It never equals [`Self::callable_family_id_for_target`]'s identity.
+    /// The identity differs from a certified family identity; the runtime-slot
+    /// fallback for uncertified Python stubs can also select this identity.
     pub fn callable_possible_family_id_for_target(
         &self,
         key: SemanticModelCallableKey<'_>,
@@ -4605,10 +5260,16 @@ impl SemanticModelOverlay {
         semantic_model_possible_callable_family_id(&self.callable_family_members_for_target(key)?)
     }
 
-    fn callable_family_members_for_target(
+    /// Return the owner/member family before application filtering. A caller
+    /// still has to validate its provenance and language-specific convention.
+    #[doc(hidden)]
+    pub fn callable_family_members_for_target(
         &self,
         key: SemanticModelCallableKey<'_>,
     ) -> Option<Vec<Arc<SemanticModelSymbol>>> {
+        if key.language == "ruby" && key.ruby_is_static.is_none() {
+            return None;
+        }
         // A partial candidate set cannot prove the one family.
         let provider = self.certified_callable_provider(key);
         let owners = self.callable_owner_candidates(key, None).ok()?;
@@ -4621,6 +5282,7 @@ impl SemanticModelOverlay {
         };
         let mut members =
             self.callable_family_members(&owner.id, key.language, key.member, key.has_receiver)?;
+        members.retain(|member| key.admits_member(member));
         if let Some(provider) = &provider {
             members.retain(|member| member.provenance.pack_digest == *provider);
         }
@@ -4634,7 +5296,8 @@ impl SemanticModelOverlay {
     /// identity. Expand the record through its structured owner/member shape
     /// before deriving that identity.
     pub fn callable_family_id_for_symbol(&self, symbol: &SemanticModelSymbol) -> Option<String> {
-        semantic_model_callable_family_id(&self.callable_family_members_for_symbol(symbol)?)
+        let members = self.callable_family_members_for_symbol(symbol)?;
+        semantic_model_callable_family_id(&members).or_else(|| runtime_slot_family_id(&members))
     }
 
     /// The possible-family counterpart of [`Self::callable_family_id_for_symbol`].
@@ -4664,7 +5327,8 @@ impl SemanticModelOverlay {
         &self,
         records: &[Arc<SemanticModelSymbol>],
     ) -> Option<String> {
-        semantic_model_callable_family_id(&self.callable_locator_family_members(records)?)
+        let members = self.callable_locator_family_members(records)?;
+        semantic_model_callable_family_id(&members).or_else(|| runtime_slot_family_id(&members))
     }
 
     pub fn callable_possible_family_id_for_locator_records(
@@ -4689,6 +5353,9 @@ impl SemanticModelOverlay {
         }
         let full = self.callable_key_members_for_symbol(first)?;
         full.first()?;
+        if runtime_slot_family_id(&full).is_some() {
+            return Some(full);
+        }
         if full
             .iter()
             .all(|record| record.callable_group == SemanticModelCallableGroup::Owner)
@@ -4699,7 +5366,7 @@ impl SemanticModelOverlay {
         if matches!(owners.disposition, SemanticModelOverlayDisposition::Open(_)) {
             return None;
         }
-        let owners = owners
+        let mut owners = owners
             .records
             .into_iter()
             .filter(|owner| {
@@ -4707,6 +5374,34 @@ impl SemanticModelOverlay {
                     && owner.provenance.pack_digest == first.provenance.pack_digest
             })
             .collect::<Vec<_>>();
+        if owners.is_empty() {
+            let active = self.active_models()?;
+            let cancellation =
+                crate::analyzer::i_analyzer::current_query_cancellation().unwrap_or_default();
+            let reference = ModelSymbolRef {
+                symbol_id: first.owner_id.clone()?,
+                provider: ModelProvider::from(&first.provenance),
+            };
+            let ModelRefMapping::Mapped(reference) = self
+                .model_canonical_ref(
+                    &reference,
+                    &active.model_provider_selection(),
+                    &cancellation,
+                )
+                .ok()?
+            else {
+                return None;
+            };
+            let mapped = self.symbols_with_id_in_family(&reference.symbol_id, &first.language);
+            if matches!(mapped.disposition, SemanticModelOverlayDisposition::Open(_)) {
+                return None;
+            }
+            owners = mapped
+                .records
+                .into_iter()
+                .filter(|owner| ModelProvider::from(&owner.provenance) == reference.provider)
+                .collect();
+        }
         let [owner] = owners.as_slice() else {
             return None;
         };
@@ -4748,6 +5443,9 @@ impl SemanticModelOverlay {
             &symbol.name,
             member_has_receiver(symbol),
         )?;
+        if symbol.language == "ruby" {
+            members.retain(|member| member.is_static == symbol.is_static);
+        }
         members.retain(|member| member.provenance.pack_digest == symbol.provenance.pack_digest);
         Some(members)
     }
@@ -4902,7 +5600,7 @@ impl SemanticModelOverlay {
         selected_record: Option<(&str, &str)>,
     ) -> SemanticModelCallableMatch {
         match self.callable_candidates(key, application, selected_record) {
-            Ok(candidates) => self.callable_match_for_candidates(key, candidates),
+            Ok(candidates) => self.callable_match_for_candidates(key, candidates, application),
             Err(answered) => answered,
         }
     }
@@ -4917,19 +5615,24 @@ impl SemanticModelOverlay {
             Ok(candidates) => {
                 let family_id = candidates
                     .group_is_known
-                    .then(|| semantic_model_callable_family_id(&candidates.family))
+                    .then(|| {
+                        semantic_model_callable_family_id(&candidates.family)
+                            .or_else(|| runtime_slot_family_id(&candidates.family))
+                    })
                     .flatten();
                 let possible_family_id = candidates
                     .group_is_known
                     .then(|| semantic_model_possible_callable_family_id(&candidates.family))
                     .flatten();
                 SelectedModelCallable {
-                    matched: self.callable_match_for_candidates(key, candidates),
+                    visible_receiver_type_id: None,
+                    matched: self.callable_match_for_candidates(key, candidates, application),
                     family_id,
                     possible_family_id,
                 }
             }
             Err(matched) => SelectedModelCallable {
+                visible_receiver_type_id: None,
                 matched,
                 family_id: None,
                 possible_family_id: None,
@@ -4946,9 +5649,91 @@ impl SemanticModelOverlay {
         application: &SemanticModelCallApplication,
         selected_record: Option<(&str, &str)>,
     ) -> Result<CallableCandidates, SemanticModelCallableMatch> {
+        if key.language == "ruby" && key.ruby_is_static.is_none() {
+            return Err(Self::callable_input_unavailable());
+        }
         if application.written().is_none() {
             return Err(Self::callable_application_unavailable());
         }
+        // A selected record can have been absorbed into a same-ID member of
+        // a joined authored owner. Map only that proved contributor; ordinary
+        // selected records retain their pack-scoped family identity (#13916).
+        let mut mapped_selection = None;
+        if let Some((provider, record)) = selected_record {
+            let symbols = self.symbols_with_id_for(record, key.language);
+            if !matches!(
+                symbols.disposition,
+                SemanticModelOverlayDisposition::Open(_)
+            ) {
+                let mut contributors = symbols.records.iter().flat_map(|symbol| {
+                    symbol
+                        .semantic_contributors
+                        .iter()
+                        .filter_map(move |provenance| {
+                            (symbol.id == record
+                                && provenance.record_id == record
+                                && provenance.pack_digest == provider)
+                                .then_some((symbol, provenance))
+                        })
+                });
+                if let Some((symbol, provenance)) = contributors.next() {
+                    if contributors.next().is_some() {
+                        return Err(Self::callable_input_unavailable());
+                    }
+                    if let Some(owner_id) = symbol.owner_id.as_deref() {
+                        let owners = self.symbols_with_id_in_family(owner_id, key.language);
+                        if matches!(owners.disposition, SemanticModelOverlayDisposition::Open(_)) {
+                            return Err(Self::callable_input_unavailable());
+                        }
+                        let contributor = ModelProvider::from(provenance);
+                        let joined = owners.records.iter().any(|owner| {
+                            owner.is_authored_joined_owner()
+                                && (ModelProvider::from(&owner.provenance) == contributor
+                                    || owner
+                                        .semantic_contributors
+                                        .iter()
+                                        .any(|p| ModelProvider::from(p) == contributor))
+                        });
+                        if joined {
+                            let active = self
+                                .active_models()
+                                .ok_or_else(Self::callable_input_unavailable)?;
+                            let cancellation =
+                                crate::analyzer::i_analyzer::current_query_cancellation()
+                                    .unwrap_or_default();
+                            let reference = ModelSymbolRef {
+                                symbol_id: record.to_owned(),
+                                provider: contributor,
+                            };
+                            let mapping = self.model_canonical_ref(
+                                &reference,
+                                &active.model_provider_selection(),
+                                &cancellation,
+                            );
+                            if cancellation.is_cancelled() {
+                                crate::analyzer::i_analyzer::record_current_query_incomplete(
+                                    crate::analyzer::QueryReadIncomplete::Cancelled,
+                                );
+                            }
+                            let Ok(ModelRefMapping::Mapped(mapped)) = mapping else {
+                                return Err(Self::callable_input_unavailable());
+                            };
+                            if mapped != symbol.composed_identity().representative {
+                                return Err(Self::callable_input_unavailable());
+                            }
+                            mapped_selection = Some((
+                                mapped.provider.pack_digest,
+                                symbol.provenance.record_id.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let selected_record = mapped_selection
+            .as_ref()
+            .map(|(provider, record)| (provider.as_str(), record.as_str()))
+            .or(selected_record);
         let certified = self.certified_callable_provider(key);
         let selected_provider = selected_record.map(|(provider, _)| provider);
         // While a pack certifies this callable, a qualified locator names that
@@ -4976,7 +5761,7 @@ impl SemanticModelOverlay {
         // accepts it, so every pack's declarations keep competing.
         if selected_record.is_none()
             && let Some(certified) = &certified
-            && let Ok(candidates) = self.callable_candidates_from_provider(
+            && let Ok(mut candidates) = self.callable_candidates_from_provider(
                 key,
                 application,
                 None,
@@ -4995,6 +5780,7 @@ impl SemanticModelOverlay {
                         .any(|owner| !self.callable_declaration_is_uncertified(owner, candidate))
                 })
         {
+            candidates.certified_provider = Some(certified.clone());
             return Ok(candidates);
         }
         self.callable_candidates_from_provider(
@@ -5031,6 +5817,9 @@ impl SemanticModelOverlay {
             Some(certified) => owners_for_certified_provider(owners, certified),
             None => owners,
         };
+        if selected_record.is_some() && owners.is_empty() {
+            return Err(Self::callable_input_unavailable());
+        }
         self.callable_candidates_with_members(
             key,
             application,
@@ -5080,9 +5869,10 @@ impl SemanticModelOverlay {
         // Exact provider selection disambiguates cross-pack owner collisions.
         let owner_model_is_ambiguous =
             selected_record.is_none() && owners.iter().any(|owner| owner.provenance.ambiguous);
-        let owner_model_is_partial = owners
-            .iter()
-            .any(|owner| CsharpPackFences::new(owner).state() == Completeness::Partial);
+        let owner_model_is_partial = owners.iter().any(|owner| {
+            CsharpPackFences::new(owner).state() == Completeness::Partial
+                || !self.joined_member_inventory_complete(owner)
+        });
         let owner_ids = owners
             .iter()
             .map(|owner| owner.id.as_str())
@@ -5101,6 +5891,7 @@ impl SemanticModelOverlay {
                     || (selected_record.is_some() && member.owner_id.as_deref() != Some(owner_id))
                     || !member_is_callable(&member)
                     || member_has_receiver(&member) != key.has_receiver
+                    || !key.admits_member(&member)
                 {
                     continue;
                 }
@@ -5162,6 +5953,7 @@ impl SemanticModelOverlay {
 
         Ok(CallableCandidates {
             family,
+            certified_provider: None,
             group_is_known,
             owners,
             record_selected: selected_record.is_some(),
@@ -5219,7 +6011,7 @@ impl SemanticModelOverlay {
             }
             let mut records = active.all_member_records_with_id(&member.id);
             if let Some(open) = records.open_for_language("rust") {
-                let _cause = Self::record_open_proof(open, "model_callable_family_declaration");
+                let _cause = Self::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ModelCallableFamilyDeclaration);
                 return false;
             }
             records.rows.any(|record| {
@@ -5238,9 +6030,11 @@ impl SemanticModelOverlay {
         &self,
         key: SemanticModelCallableKey<'_>,
         candidates: CallableCandidates,
+        application: &SemanticModelCallApplication,
     ) -> SemanticModelCallableMatch {
         let CallableCandidates {
             family,
+            certified_provider: _,
             group_is_known,
             owners,
             record_selected,
@@ -5266,9 +6060,12 @@ impl SemanticModelOverlay {
             return SemanticModelCallableMatch {
                 records: Vec::new(),
                 possible: None,
-                disposition: if application_mismatches || owner_model_is_partial {
+                disposition: if application_mismatches || owner_model_is_partial || record_selected
+                {
                     SemanticModelCallableDisposition::Incomplete(if application_mismatches {
                         SemanticModelCallableIncompleteReason::ApplicationMismatch
+                    } else if record_selected {
+                        SemanticModelCallableIncompleteReason::InputUnavailable
                     } else {
                         SemanticModelCallableIncompleteReason::PartialModel
                     })
@@ -5286,10 +6083,11 @@ impl SemanticModelOverlay {
             };
         }
 
-        let candidate_model_is_ambiguous = !record_selected
+        let joined_owner = owners.iter().any(|owner| owner.is_authored_joined_owner());
+        let candidate_model_is_ambiguous = (!record_selected || joined_owner)
             && candidates
                 .iter()
-                .any(|candidate| candidate.provenance.ambiguous);
+                .any(|candidate| candidate.composed_identity().ambiguous);
         let uncertified = |candidate: &Arc<SemanticModelSymbol>| {
             self.callable_declaration_is_uncertified(&owners[0], candidate)
         };
@@ -5322,6 +6120,93 @@ impl SemanticModelOverlay {
             && owners.len() == 1
             && owners[0].kind == SemanticModelSymbolKind::Trait
             && candidates.len() == 1;
+        // Preserve all answers the existing family rules can certify. The
+        // runtime slot is only an alternative to their incomplete result.
+        let family_is_uncertified = !python_single_declaration_has_shape
+            && !rust_trait_declaration_is_closed
+            && ((owner_model_is_partial && !callable_family_is_complete)
+                || candidate_model_is_partial);
+        // Stub extraction enumerates declarations without certifying their
+        // overload family. Authored families retain the existing rules.
+        let stub_slot_family =
+            !callable_family_is_complete && runtime_slot_family_id(&family).is_some();
+        if stub_slot_family
+            && application
+                .written()
+                .is_some_and(|(_, named, spread)| !named.is_empty() || spread)
+        {
+            return SemanticModelCallableMatch {
+                records: candidates,
+                possible: None,
+                disposition: SemanticModelCallableDisposition::Incomplete(
+                    SemanticModelCallableIncompleteReason::PartialModel,
+                ),
+            };
+        }
+        // #10761 leaves uncertified overload families possible because in
+        // many languages overloads are different callees. A language hook can
+        // instead prove that one namespace slot holds one runtime callable;
+        // the signatures remain individually unselected and uncertified. Only
+        // written positional actuals can use this identity: a missing overload
+        // may change names, defaults, and keyword or spread applicability.
+        if stub_slot_family
+            && !record_selected
+            && group_is_known
+            && !owner_model_is_ambiguous
+            && !candidate_model_is_ambiguous
+            && !has_spread
+            && application
+                .written()
+                .is_some_and(|(_, named, spread)| named.is_empty() && !spread)
+            && candidates.len() == family.len()
+            && family
+                .iter()
+                .all(|member| !member.composed_identity().ambiguous)
+        {
+            let named = self.members_named_for(&owners[0].id, key.member, key.language);
+            let same_members =
+                !matches!(named.disposition, SemanticModelOverlayDisposition::Open(_))
+                    && named.records.len() == family.len()
+                    && named.records.iter().all(|member| {
+                        member_is_callable(member)
+                            && family.iter().any(|candidate| {
+                                candidate.id == member.id
+                                    && candidate.provenance.pack_digest
+                                        == member.provenance.pack_digest
+                            })
+                    });
+            let signatures = family
+                .iter()
+                .filter_map(|member| member.structured_signature.as_ref())
+                .collect::<Vec<_>>();
+            if same_members
+                && signatures.len() == family.len()
+                && signatures.iter().all(|signature| {
+                    signature
+                        .parameters
+                        .iter()
+                        .all(|parameter| !parameter.variadic)
+                })
+                && signatures.iter().all(|signature| {
+                    binding_layouts_match(signatures[0], signature)
+                        && signature
+                            .parameters
+                            .iter()
+                            .zip(&signatures[0].parameters)
+                            .all(|(left, right)| left.name == right.name)
+                })
+                && signatures[0].parameters.iter().all(|parameter| {
+                    parameter.name.is_some()
+                        || parameter.passing_mode == ParameterPassingMode::PositionalOnly
+                })
+            {
+                return SemanticModelCallableMatch {
+                    records: family,
+                    possible: None,
+                    disposition: SemanticModelCallableDisposition::RuntimeSlotLayout,
+                };
+            }
+        }
         let structural = || {
             let signatures = candidates
                 .iter()
@@ -5356,17 +6241,13 @@ impl SemanticModelOverlay {
                 SemanticModelCallableDisposition::Conflict
             }
         };
-        let family_is_uncertified = !python_single_declaration_has_shape
-            && !rust_trait_declaration_is_closed
-            && ((owner_model_is_partial && !callable_family_is_complete)
-                || candidate_model_is_partial);
         let mut possible = None;
         let disposition =
             if !group_is_known || owner_model_is_ambiguous || candidate_model_is_ambiguous {
                 SemanticModelCallableDisposition::Incomplete(
                     SemanticModelCallableIncompleteReason::AmbiguousModel,
                 )
-            } else if family_is_uncertified {
+            } else if family_is_uncertified || stub_slot_family {
                 // The known members still answer the application; only the
                 // family's completeness is unproven, so offer that answer as a
                 // possible one (#10761). A spread or an unnamed formal leaves
@@ -5506,7 +6387,7 @@ impl SemanticModelOverlay {
             Err(answered) => return answered,
         };
         candidates.prefer_declared_parameter_count(key.parameter_count);
-        let mut matched = self.callable_match_for_candidates(key, candidates);
+        let mut matched = self.callable_match_for_candidates(key, candidates, application);
         // This facade route provides only exact declaration binding.
         matched.possible = None;
         matched
@@ -5564,6 +6445,7 @@ impl SemanticModelOverlay {
                 if member.name != key.member
                     || !member_is_callable(&member)
                     || member_has_receiver(&member) != key.has_receiver
+                    || !key.admits_member(&member)
                 {
                     continue;
                 }
@@ -5603,6 +6485,7 @@ impl SemanticModelOverlay {
                 && record.language == first.language
                 && record.name == first.name
                 && member_has_receiver(record) == member_has_receiver(first)
+                && (first.language != "ruby" || record.is_static == first.is_static)
         }) {
             return None;
         }
@@ -5611,13 +6494,16 @@ impl SemanticModelOverlay {
             .records
             .into_iter()
             .next()?;
-        let provider = self.certified_callable_provider(SemanticModelCallableKey::new(
-            &first.language,
-            &owner.qualified_name,
-            &first.name,
-            member_has_receiver(first),
-            0,
-        ))?;
+        let provider = self.certified_callable_provider(
+            SemanticModelCallableKey::new(
+                &first.language,
+                &owner.qualified_name,
+                &first.name,
+                member_has_receiver(first),
+                0,
+            )
+            .with_ruby_member_domain((first.language == "ruby").then_some(first.is_static)),
+        )?;
         Some(
             records
                 .iter()
@@ -5642,7 +6528,7 @@ impl SemanticModelOverlay {
         selected_provider: Option<&str>,
     ) -> Result<
         Vec<Arc<SemanticModelSymbol>>,
-        brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen,
+        brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen,
     > {
         let named = self.symbols_named_for(key.owner, key.language);
         if let SemanticModelOverlayDisposition::Open(open) = named.disposition {
@@ -5650,17 +6536,54 @@ impl SemanticModelOverlay {
         }
         // A selected provider restricts the owners before any family check, so an unrelated
         // pack's open family cannot block a callable already selected from another pack.
-        let owners = named
-            .records
-            .into_iter()
-            .filter(|owner| {
-                owner.owner_id.is_none()
-                    && (owner.qualified_name == key.owner
-                        || owner.aliases.iter().any(|alias| alias == key.owner))
-                    && selected_provider
-                        .is_none_or(|provider| owner.provenance.pack_digest == provider)
-            })
-            .collect::<Vec<_>>();
+        let mut owners = Vec::new();
+        for owner in named.records {
+            if owner.owner_id.is_some()
+                || (owner.qualified_name != key.owner
+                    && !owner.aliases.iter().any(|alias| alias == key.owner))
+            {
+                continue;
+            }
+            if let Some(provider) = selected_provider
+                && owner.provenance.pack_digest != provider
+            {
+                let Some(contributor) = owner
+                    .semantic_contributors
+                    .iter()
+                    .find(|p| p.pack_digest == provider && p.record_id == owner.id)
+                else {
+                    continue;
+                };
+                if !owner.is_authored_joined_owner() {
+                    continue;
+                }
+                let unavailable = || {
+                    brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen::content_for_realm("selected callable owner mapping unavailable", key.language)
+                };
+                let active = self.active_models().ok_or_else(unavailable)?;
+                let cancellation =
+                    crate::analyzer::i_analyzer::current_query_cancellation().unwrap_or_default();
+                let reference = ModelSymbolRef {
+                    symbol_id: owner.id.clone(),
+                    provider: ModelProvider::from(contributor),
+                };
+                let mapping = self.model_canonical_ref(
+                    &reference,
+                    &active.model_provider_selection(),
+                    &cancellation,
+                );
+                if cancellation.is_cancelled() {
+                    crate::analyzer::i_analyzer::record_current_query_incomplete(
+                        crate::analyzer::QueryReadIncomplete::Cancelled,
+                    );
+                }
+                if !matches!(mapping, Ok(ModelRefMapping::Mapped(ref mapped)) if *mapped == owner.composed_identity().representative)
+                {
+                    return Err(unavailable());
+                }
+            }
+            owners.push(owner);
+        }
         let mut matching = Vec::new();
         for owner in &owners {
             let members = match selected_provider {
@@ -5676,6 +6599,7 @@ impl SemanticModelOverlay {
                 member.name == key.member
                     && member_is_callable(&member)
                     && member_has_receiver(&member) == key.has_receiver
+                    && key.admits_member(&member)
             }) {
                 matching.push(Arc::clone(owner));
             }
@@ -5928,7 +6852,7 @@ impl SemanticModelOverlay {
         decoded: SemanticModelOverlayMatch<SemanticModelRelation>,
         (rows, open): (
             Vec<Arc<SemanticModelRelation>>,
-            Option<brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen>,
+            Option<brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen>,
         ),
     ) -> SemanticModelOverlayMatch<SemanticModelRelation> {
         let records = crate::analyzer::store::active_models::merge_ordered_semantic_results(
@@ -5966,6 +6890,8 @@ impl SemanticModelOverlay {
         &self,
         symbol: &SemanticModelSymbol,
     ) -> (SemanticModelAncestry, SemanticModelAncestryAnswer) {
+        const REDACTED_HIERARCHY: &str = "JVM hierarchy evidence is incomplete";
+        const UNACCOUNTED_EXTRACTION: &str = "JVM extraction evidence is incomplete";
         let mut records = Vec::new();
         let mut defects = Vec::new();
         let mut answer = SemanticModelAncestryAnswer::default();
@@ -5976,6 +6902,8 @@ impl SemanticModelOverlay {
         let mut conflict = symbol.provenance.ambiguous;
         let mut fence_open = None;
         let mut open = None;
+        let mut redacted_hierarchy = false;
+        let mut extraction_open = false;
         // Request-local evidence lets a later definite diamond path promote
         // a previously ambiguous record without resolving its edges again.
         // The first expansion alone contributes to the legacy projection.
@@ -6011,6 +6939,20 @@ impl SemanticModelOverlay {
                     fence_open = CsharpPackFences::new(unit).supertypes_open();
                 }
                 if first {
+                    if !extraction_open && self.pack_loss_receipt_open(&unit.provenance.pack_digest)
+                    {
+                        extraction_open = true;
+                        answer.missing.push(UNACCOUNTED_EXTRACTION.to_owned());
+                    }
+                    if self.jvm_hierarchy_projection_open(unit) {
+                        redacted_hierarchy = true;
+                        defects.push(SemanticModelUnresolvedEdge {
+                            from: unit.qualified_name.clone(),
+                            to: String::new(),
+                            defect: SemanticModelEdgeDefect::RelationsOpen,
+                        });
+                        answer.missing.push(REDACTED_HIERARCHY.to_owned());
+                    }
                     conflict |=
                         step.flattened.disposition == SemanticModelOverlayDisposition::Conflict;
                     if let SemanticModelOverlayDisposition::Open(step_open) =
@@ -6067,6 +7009,16 @@ impl SemanticModelOverlay {
                 ),
             );
             SemanticModelOverlayDisposition::Open(open)
+        } else if redacted_hierarchy || extraction_open {
+            SemanticModelOverlayDisposition::Open(
+                brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen::jvm(
+                    if redacted_hierarchy {
+                        REDACTED_HIERARCHY
+                    } else {
+                        UNACCOUNTED_EXTRACTION
+                    },
+                ),
+            )
         } else if records.is_empty() {
             SemanticModelOverlayDisposition::Empty
         } else {
@@ -6085,6 +7037,76 @@ impl SemanticModelOverlay {
             },
             answer,
         )
+    }
+
+    // Whole-pack completeness cannot certify an edge removed from the ordinary
+    // projection. Compare only the selected provider's public and private owner;
+    // no private target name is exposed through the resulting open reason.
+    fn jvm_hierarchy_projection_open(&self, owner: &SemanticModelSymbol) -> bool {
+        if !matches!(owner.language.as_str(), "java" | "kotlin" | "scala")
+            || owner.supertypes_complete
+        {
+            return false;
+        }
+        let Some(active) = self.active_models() else {
+            return false;
+        };
+        let mut found = false;
+        let mut modern = false;
+        let mut no_private_facts = true;
+        for shard in active.shards.iter().filter(|shard| {
+            shard.manifest.semantic_sha256 == owner.provenance.pack_digest
+                && shard.manifest.language == owner.language
+        }) {
+            found = true;
+            modern |= shard.manifest.schema_version >= 48;
+            no_private_facts &= shard
+                .hidden_ids
+                .as_ref()
+                .is_some_and(|hidden| hidden.ids.is_empty() && hidden.fqns.is_empty());
+        }
+        if !found {
+            return true;
+        }
+        if !modern || no_private_facts {
+            return false;
+        }
+        let answers = active.all_type_records_with_id(&owner.id);
+        if answers.jvm_open.is_some() {
+            return true;
+        }
+        let mut matches = answers
+            .rows
+            .filter(|record| record.shard.manifest.semantic_sha256 == owner.provenance.pack_digest);
+        let Some(public) = matches.next() else {
+            return true;
+        };
+        if matches.next().is_some() {
+            return true;
+        }
+        let provider = public.shard.inventory_provider_id();
+        let Ok(originals) = brokk_bifrost_resolution_api::active_models::provider_hierarchy_owners(
+            active,
+            &provider,
+            &owner.id,
+            &owner.language,
+        ) else {
+            return true;
+        };
+        let [original] = originals.as_slice() else {
+            return true;
+        };
+        public.record.hierarchy != original.record.hierarchy
+            || public
+                .record
+                .jvm_inventory
+                .as_ref()
+                .map(|inventory| &inventory.supertypes)
+                != original
+                    .record
+                    .jvm_inventory
+                    .as_ref()
+                    .map(|inventory| &inventory.supertypes)
     }
 
     /// One type's whole inherited surface, gated on the three conditions a
@@ -6115,7 +7137,15 @@ impl SemanticModelOverlay {
             // its pack partial, which also covers every edge it never
             // recorded: an unrecorded base cannot show up as a defect.
             let fences = CsharpPackFences::new(record);
-            if !fences.owner_surface_complete() || !fences.supertypes_complete() {
+            // A v48 extracted JVM pack can claim Complete while its receipt
+            // fails to account for all losses. Its missing declarations or
+            // edges remain unknown even if this visible owner is complete.
+            let receipt_open = self.pack_loss_receipt_open(&record.provenance.pack_digest);
+            if receipt_open
+                || !fences.owner_surface_complete()
+                || !fences.supertypes_complete()
+                || !self.joined_member_inventory_complete(record)
+            {
                 gaps.push(SemanticModelSurfaceGap::PartialType {
                     qualified_name: record.qualified_name.clone(),
                 });
@@ -6528,6 +7558,18 @@ impl SemanticModelOverlay {
             for alias in &symbol.aliases {
                 push_unique_posting(&mut self.symbols_by_name, alias, index);
             }
+            if folded_type_symbol(symbol) {
+                for name in std::iter::once(&symbol.name)
+                    .chain(std::iter::once(&symbol.qualified_name))
+                    .chain(symbol.aliases.iter())
+                {
+                    push_unique_posting(
+                        &mut self.symbols_by_folded_type_name,
+                        &name.to_ascii_lowercase(),
+                        index,
+                    );
+                }
+            }
             if let Some(owner) = &symbol.owner_id {
                 self.symbols_by_owner
                     .entry(owner.clone())
@@ -6617,6 +7659,7 @@ impl SemanticModelOverlay {
         for map in [
             &self.symbols_by_id,
             &self.symbols_by_name,
+            &self.symbols_by_folded_type_name,
             &self.symbols_by_uri,
             &self.symbols_by_authored_path,
             &self.symbols_by_owner,
@@ -6668,17 +7711,29 @@ impl SemanticModelOverlay {
                         .saturating_mul(std::mem::size_of::<Arc<ActiveSemanticModelShard>>()),
                 )
                 .saturating_add(
-                    self.composition_diagnostics
+                    self.composition_sidecar
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<EagerCompositionSidecar>()),
+                )
+                .saturating_add(
+                    self.composition_sidecar
                         .iter()
-                        .map(|diagnostic| {
-                            std::mem::size_of::<SemanticModelCompositionDiagnostic>()
-                                + diagnostic.pack_id.capacity()
-                                + diagnostic.declaration_id.capacity()
-                                + diagnostic.artifact_id.capacity()
-                                + diagnostic
-                                    .conflicting_artifact_id
-                                    .as_ref()
-                                    .map_or(0, String::capacity)
+                        .map(|entry| match entry {
+                            EagerCompositionSidecar::Diagnostic(diagnostic) => {
+                                std::mem::size_of::<SemanticModelCompositionDiagnostic>()
+                                    + diagnostic.pack_id.capacity()
+                                    + diagnostic.declaration_id.capacity()
+                                    + diagnostic.artifact_id.capacity()
+                                    + diagnostic
+                                        .conflicting_artifact_id
+                                        .as_ref()
+                                        .map_or(0, String::capacity)
+                            }
+                            EagerCompositionSidecar::JoinedOwner(owner) => {
+                                brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(
+                                    owner.as_ref(),
+                                )
+                            }
                         })
                         .sum::<usize>(),
                 )
@@ -6694,6 +7749,8 @@ impl SemanticModelOverlay {
         .unwrap_or(u64::MAX)
     }
 
+    /// Builds only decoded candidates; callers must merge row lookup results
+    /// to retain any Open from the row-backed half.
     fn symbol_match(
         &self,
         posting: Option<&Vec<usize>>,
@@ -6706,68 +7763,6 @@ impl SemanticModelOverlay {
         SemanticModelOverlayMatch {
             disposition: disposition(&records, |record| record.provenance.ambiguous),
             records,
-        }
-    }
-
-    fn collection_flow_match(
-        &self,
-        posting: Option<&Vec<usize>>,
-    ) -> SemanticModelOverlayMatch<CollectionFlowContract> {
-        let records = posting
-            .into_iter()
-            .flatten()
-            .map(|index| Arc::clone(&self.collection_flows[*index]))
-            .collect::<Vec<_>>();
-        let disposition = if records.is_empty() {
-            SemanticModelOverlayDisposition::Empty
-        } else if records.len() > 1 || records.iter().any(|record| record.provenance.ambiguous) {
-            SemanticModelOverlayDisposition::Conflict
-        } else {
-            SemanticModelOverlayDisposition::Unique
-        };
-        SemanticModelOverlayMatch {
-            records,
-            disposition,
-        }
-    }
-
-    fn deferred_yield_match(
-        &self,
-        indexes: Option<&Vec<usize>>,
-    ) -> SemanticModelOverlayMatch<DeferredYieldContract> {
-        let Some(indexes) = indexes else {
-            return SemanticModelOverlayMatch {
-                records: Vec::new(),
-                disposition: SemanticModelOverlayDisposition::Empty,
-            };
-        };
-        let records = indexes
-            .iter()
-            .map(|index| Arc::clone(&self.deferred_yields[*index]))
-            .collect::<Vec<_>>();
-        Self::deferred_records_match(records)
-    }
-
-    fn deferred_records_match(
-        records: Vec<Arc<DeferredYieldContract>>,
-    ) -> SemanticModelOverlayMatch<DeferredYieldContract> {
-        let disposition = match records.first() {
-            None => SemanticModelOverlayDisposition::Empty,
-            Some(first)
-                if records.iter().all(|record| {
-                    !record.provenance.ambiguous
-                        && record.payload == first.payload
-                        && record.coverage == first.coverage
-                        && record.provenance.pack_digest == first.provenance.pack_digest
-                }) =>
-            {
-                SemanticModelOverlayDisposition::Unique
-            }
-            Some(_) => SemanticModelOverlayDisposition::Conflict,
-        };
-        SemanticModelOverlayMatch {
-            records,
-            disposition,
         }
     }
 
@@ -6836,7 +7831,6 @@ pub(crate) fn type_declaration_records_conflict(matched: &SemanticModelMatch<Typ
                 .any(|candidate| !type_declarations_equivalent(&first.record, &candidate.record))
         })
 }
-
 pub(crate) fn declaration_records_conflict<T>(matched: &SemanticModelMatch<T>) -> bool {
     if matched.disposition != SemanticModelMatchDisposition::Conflict {
         return false;
@@ -7743,6 +8737,12 @@ impl GeneratedFileMatcher<'_> {
             // only after a cheap trigger match, and share it across rules.
             let enclosing = self.analyzer.enclosing_code_unit(file, &node.range);
             for (shard, rule) in matching_rules {
+                // GENUINE skip, not a refusal: a rule whose required capture has
+                // no structured value on this node (or whose repeated captures
+                // disagree) simply does not match it. A capture emptied by a
+                // refused placement read is caught by the whole-build capture
+                // (`declarations_with_complete_reads`), which refuses the
+                // build instead of publishing the rows that remain (#15765).
                 let Ok(captures) = rule_capture_values(
                     self.analyzer,
                     rule,
@@ -7771,7 +8771,12 @@ impl GeneratedFileMatcher<'_> {
             "bind_generated_symbols",
         )
         .expect("every structural fact provider language has registered support")
-        .bind_generated_symbols(file, facts.source(), &mut generated.symbols);
+        .bind_generated_symbols(
+            self.analyzer.project(),
+            file,
+            facts.source(),
+            &mut generated.symbols,
+        );
         Ok(generated)
     }
 }
@@ -8291,6 +9296,12 @@ pub(crate) fn projected_node_value(
             return None;
         }
         let name = node.name?.text(facts.source());
+        // GENUINE fallback, not a refusal: when the owner has no unique field
+        // of this name, the projection below falls back to the enclosing
+        // declaration. An empty member list from a refused placement read
+        // reaches the same fallback, but the build is then refused whole
+        // (`declarations_with_complete_reads`), so that value is not published
+        // (#15765).
         let mut fields = analyzer
             .get_members_in_class(enclosing)
             .into_iter()
@@ -8428,7 +9439,7 @@ pub(crate) fn emit_rule_match(
                         declaration_is_sealed: *is_sealed,
                         declaration_is_final: *is_final,
                         callable_surface_complete: false,
-                        source_completeness: shard.manifest.completeness,
+                        source_completeness: shard.completeness(),
                         values_complete: false,
                         supertypes_complete: false,
                         signature: None,
@@ -8441,6 +9452,7 @@ pub(crate) fn emit_rule_match(
                         exact_return_classes: Vec::new(),
                         aliases: Vec::new(),
                         type_parameter_constraints: Vec::new(),
+                        declaration_type_parameter_bounds: None,
                         underlying_type: None,
                         value_semantics: None,
                         embedded_types: Vec::new(),
@@ -8455,7 +9467,7 @@ pub(crate) fn emit_rule_match(
                         locator_symbol: None,
                         rust_generated_scope: None,
                         promoted_from: None,
-                        members_state: brokk_bifrost_semantic::analyzer::semantic_model::ModelMembersState::Exact,
+                        members_state: brokk_bifrost_semantic_model::analyzer::semantic_model::ModelMembersState::Exact,
                         location,
                         provenance: model_provenance,
                     },
@@ -8506,7 +9518,7 @@ pub(crate) fn emit_rule_match(
                             declaration_is_sealed: false,
                             declaration_is_final: None,
                             callable_surface_complete: false,
-                        source_completeness: shard.manifest.completeness,
+                        source_completeness: shard.completeness(),
                         values_complete: false,
                         supertypes_complete: false,
                             signature: signature.as_ref().and_then(|signature| {
@@ -8522,6 +9534,7 @@ pub(crate) fn emit_rule_match(
                             exact_return_classes: Vec::new(),
                             aliases: Vec::new(),
                             type_parameter_constraints: Vec::new(),
+                            declaration_type_parameter_bounds: None,
                             underlying_type: None,
                             value_semantics: None,
                             embedded_types: Vec::new(),
@@ -8536,7 +9549,7 @@ pub(crate) fn emit_rule_match(
                             locator_symbol: None,
                             rust_generated_scope: None,
                             promoted_from: None,
-                            members_state: brokk_bifrost_semantic::analyzer::semantic_model::ModelMembersState::Exact,
+                            members_state: brokk_bifrost_semantic_model::analyzer::semantic_model::ModelMembersState::Exact,
                             location,
                             provenance: model_provenance,
                         }
@@ -8583,7 +9596,8 @@ pub(crate) fn emit_rule_match(
     }
 }
 
-pub(crate) fn type_symbol(
+#[doc(hidden)]
+pub fn type_symbol(
     analyzer: &(impl SemanticModelLocations + ?Sized),
     active: &ResolvedActiveSemanticModels,
     shard: &ActiveSemanticModelShard,
@@ -8619,7 +9633,7 @@ pub(crate) fn type_symbol(
         declaration_is_sealed: record.is_sealed,
         declaration_is_final: record.is_final,
         callable_surface_complete: record.callable_surface_complete,
-        source_completeness: shard.manifest.completeness,
+        source_completeness: shard.completeness(),
         values_complete: record
             .jvm_inventory
             .as_ref()
@@ -8638,6 +9652,7 @@ pub(crate) fn type_symbol(
         exact_return_classes: Vec::new(),
         aliases: record.aliases.clone(),
         type_parameter_constraints: record.type_parameter_constraints.clone(),
+        declaration_type_parameter_bounds: record.declaration_type_parameter_bounds.clone(),
         underlying_type: record.underlying_type.clone(),
         value_semantics: record.value_semantics.clone(),
         embedded_types: record.embedded_types.clone(),
@@ -8653,7 +9668,8 @@ pub(crate) fn type_symbol(
         locator_symbol: locator_symbol(&record.locator).map(str::to_owned),
         rust_generated_scope: None,
         promoted_from: None,
-        members_state: brokk_bifrost_semantic::analyzer::semantic_model::ModelMembersState::Exact,
+        members_state:
+            brokk_bifrost_semantic_model::analyzer::semantic_model::ModelMembersState::Exact,
         provenance: provenance(
             active,
             shard,
@@ -8666,7 +9682,8 @@ pub(crate) fn type_symbol(
     }
 }
 
-pub(crate) fn member_symbol(
+#[doc(hidden)]
+pub fn member_symbol(
     analyzer: &(impl SemanticModelLocations + ?Sized),
     active: &ResolvedActiveSemanticModels,
     shard: &ActiveSemanticModelShard,
@@ -8715,7 +9732,7 @@ pub(crate) fn member_symbol(
         declaration_is_sealed: false,
         declaration_is_final: None,
         callable_surface_complete: false,
-        source_completeness: shard.manifest.completeness,
+        source_completeness: shard.completeness(),
         values_complete: false,
         supertypes_complete: false,
         signature: record
@@ -8743,8 +9760,20 @@ pub(crate) fn member_symbol(
         callable_family_target_independent: record.target_independent.is_some()
             && authored_shard(shard),
         exact_return_classes: record.exact_return_classes.clone(),
-        aliases: record.aliases.clone(),
+        aliases: {
+            let mut aliases = record.aliases.clone();
+            if shard.manifest.language == "ruby" && record.member_kind == MemberKind::Method {
+                let separator = if record.is_static { "::" } else { "#" };
+                aliases.push(format!(
+                    "{}{separator}{}",
+                    qualified_owner.unwrap_or(&record.owner),
+                    record.name
+                ));
+            }
+            aliases
+        },
         type_parameter_constraints: Vec::new(),
+        declaration_type_parameter_bounds: None,
         underlying_type: None,
         value_semantics: None,
         embedded_types: Vec::new(),
@@ -8760,7 +9789,8 @@ pub(crate) fn member_symbol(
         locator_symbol: locator_symbol(&record.locator).map(str::to_owned),
         rust_generated_scope: None,
         promoted_from: None,
-        members_state: brokk_bifrost_semantic::analyzer::semantic_model::ModelMembersState::Exact,
+        members_state:
+            brokk_bifrost_semantic_model::analyzer::semantic_model::ModelMembersState::Exact,
         provenance: provenance(
             active,
             shard,
@@ -8859,6 +9889,11 @@ pub fn authored_anchor(
             range: range.into(),
         });
     }
+    // GENUINE fallback, not a refusal: the pack's locator names a symbol the
+    // workspace does not declare, so the pack's own carried location stands. A
+    // refused `definitions` read also lands here, but then the build that
+    // called this is refused whole (`declarations_with_complete_reads`), so
+    // that location is never published (#15765).
     carried_source_anchor(carried_sources, locator, fallback_symbol)
 }
 
@@ -8921,6 +9956,15 @@ pub fn activated_type_provenance<E>(
         ambiguous,
         visit,
     )
+}
+
+fn member_matches_owner_declaration(
+    joined: bool,
+    declaration_provider: &ModelProvider,
+    contributors: &[ModelProvider],
+    member_provider: &ModelProvider,
+) -> bool {
+    member_provider == declaration_provider || (joined && contributors.contains(member_provider))
 }
 
 #[cfg(test)]
@@ -9049,11 +10093,11 @@ pub mod tests {
     fn unrelated_facade_path_does_not_open_selected_rows() {
         let calls = std::cell::Cell::new(0);
         let edge =
-            brokk_bifrost_semantic::analyzer::semantic_model::RustExternalReexport::ExplicitUse {
+            brokk_bifrost_semantic_model::analyzer::semantic_model::RustExternalReexport::ExplicitUse {
                 facade_path: "sqlx.query".into(),
                 use_item_id: 1,
                 target:
-                    brokk_bifrost_semantic::analyzer::semantic_model::RustExternalReexportTarget {
+                    brokk_bifrost_semantic_model::analyzer::semantic_model::RustExternalReexportTarget {
                         namespace: None,
                         external_crate_id: 1,
                         external_crate_name: "sqlx_core".into(),
@@ -9091,11 +10135,11 @@ pub mod tests {
     )]
     fn incomplete_facade_root_lookup_is_not_absence() {
         let edge =
-            brokk_bifrost_semantic::analyzer::semantic_model::RustExternalReexport::ExplicitUse {
+            brokk_bifrost_semantic_model::analyzer::semantic_model::RustExternalReexport::ExplicitUse {
                 facade_path: "sqlx.query".into(),
                 use_item_id: 1,
                 target:
-                    brokk_bifrost_semantic::analyzer::semantic_model::RustExternalReexportTarget {
+                    brokk_bifrost_semantic_model::analyzer::semantic_model::RustExternalReexportTarget {
                         namespace: None,
                         external_crate_id: 1,
                         external_crate_name: "sqlx_core".into(),
@@ -9387,6 +10431,7 @@ pub mod tests {
                 roots: Vec::new(),
                 transfers: Vec::new(),
                 invocations: Vec::new(),
+                sequence_effect: None,
             },
             coverage: Some(Completeness::Complete),
         }
@@ -9406,13 +10451,17 @@ pub mod tests {
             .collection_flows_by_callable
             .insert("callable.normalize".to_owned(), vec![0]);
 
-        let unique = overlay.collection_flows_for("callable.normalize");
+        let mut symbol = class("normalize", "python");
+        symbol.id = "callable.normalize".into();
+        let unique = overlay.collection_flows_for(&symbol);
         assert_eq!(unique.disposition, SemanticModelOverlayDisposition::Unique);
         assert_eq!(unique.records.len(), 1);
         assert!(unique.records[0].is_complete());
         assert_eq!(unique.records[0].payload.callable, "callable.normalize");
         assert_eq!(
-            overlay.collection_flows_for("missing").disposition,
+            overlay
+                .collection_flows_for(&class("missing", "python"))
+                .disposition,
             SemanticModelOverlayDisposition::Empty
         );
 
@@ -9426,12 +10475,140 @@ pub mod tests {
         overlay
             .collection_flows_by_callable
             .insert("callable.normalize".to_owned(), vec![0, 1]);
-        let conflict = overlay.collection_flows_for("callable.normalize");
+        let duplicate = overlay.collection_flows_for(&symbol);
+        assert_eq!(
+            duplicate.disposition,
+            SemanticModelOverlayDisposition::Unique
+        );
+        assert_eq!(duplicate.records.len(), 1);
+        let mut different = collection_flow_contract(
+            "callable.normalize",
+            SemanticModelCompleteness::Complete,
+            false,
+        );
+        different.coverage = None;
+        overlay.collection_flows[1] = Arc::new(different);
+        let conflict = overlay.collection_flows_for(&symbol);
         assert_eq!(
             conflict.disposition,
             SemanticModelOverlayDisposition::Conflict
         );
         assert_eq!(conflict.records.len(), 2);
+    }
+
+    #[test]
+    fn contributed_collection_flow_agreement_and_representative_conflict() {
+        for (count, disagree) in [(3, false), (3, true), (2, true)] {
+            let mut symbol = class("joined", "python");
+            symbol.id = "callable.joined".to_owned();
+            symbol.provenance.record_id = symbol.id.clone();
+            symbol.provenance.pack_digest = "0".to_owned();
+            let mut flows = Vec::new();
+            for i in 0..count {
+                let mut contract = collection_flow_contract(
+                    &symbol.id,
+                    SemanticModelCompleteness::Complete,
+                    false,
+                );
+                contract.provenance = symbol.provenance.clone();
+                contract.provenance.pack_digest = i.to_string();
+                if i > 0 {
+                    symbol
+                        .semantic_contributors
+                        .push(contract.provenance.clone());
+                }
+                if disagree && i == 0 {
+                    contract.coverage = None;
+                }
+                flows.push(Arc::new(contract));
+            }
+            let mut overlay = overlay(vec![symbol.clone()], Vec::new());
+            overlay.collection_flows = flows;
+            overlay
+                .collection_flows_by_callable
+                .insert("callable.joined".to_owned(), (0..count).collect());
+            let result = overlay.collection_flows_for(&symbol);
+            assert_eq!(
+                result.disposition,
+                if disagree {
+                    SemanticModelOverlayDisposition::Conflict
+                } else {
+                    SemanticModelOverlayDisposition::Unique
+                }
+            );
+            assert_eq!(result.records.len(), if disagree { count } else { 1 });
+            assert_eq!(
+                overlay.unique_complete_collection_flow(&symbol).is_some(),
+                !disagree
+            );
+            assert_eq!(result.records[0].provenance.pack_digest, "0");
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "29577192c1fe: provider matching compared shard activation, dropping a pack's contract published in a sibling shard of its declaration"
+    )]
+    fn direct_collection_flow_matches_pack_provider_across_sibling_shards() {
+        let mut symbol = class("sibling", "python");
+        symbol.id = "callable.sibling".to_owned();
+        symbol.provenance.record_id = symbol.id.clone();
+        symbol.provenance.activation.reason = "declaration shard".to_owned();
+        let mut sibling =
+            collection_flow_contract(&symbol.id, SemanticModelCompleteness::Complete, false);
+        sibling.provenance = symbol.provenance.clone();
+        sibling.provenance.activation.reason = "contract shard".to_owned();
+        let mut unrelated =
+            collection_flow_contract(&symbol.id, SemanticModelCompleteness::Complete, false);
+        unrelated.provenance = sibling.provenance.clone();
+        unrelated.provenance.pack_digest = "unrelated".to_owned();
+        unrelated.coverage = None;
+        let id = symbol.id.clone();
+        let mut overlay = overlay(vec![symbol.clone()], Vec::new());
+        overlay.collection_flows = vec![Arc::new(unrelated), Arc::new(sibling)];
+        overlay
+            .collection_flows_by_callable
+            .insert(id.clone(), vec![0, 1]);
+        let result = overlay.collection_flows_for(&symbol);
+        assert_eq!(result.disposition, SemanticModelOverlayDisposition::Unique);
+        assert_eq!(
+            result.records[0].provenance.activation.reason,
+            "contract shard"
+        );
+        assert!(overlay.unique_complete_collection_flow(&symbol).is_some());
+    }
+
+    #[test]
+    fn extracted_collection_flow_uses_curated_authority() {
+        use crate::analyzer::semantic_model::{ArtifactExtraction, ArtifactExtractionKind};
+        let mut symbol = class("artifact", "java");
+        symbol.provenance.record_id = symbol.id.clone();
+        symbol.provenance.extraction = Some(ArtifactExtraction::single(
+            ArtifactExtractionKind::JavaClassJar,
+            &"a".repeat(64),
+        ));
+        let mut artifact =
+            collection_flow_contract(&symbol.id, SemanticModelCompleteness::Complete, false);
+        artifact.provenance = symbol.provenance.clone();
+        artifact.coverage = None;
+        let mut curated =
+            collection_flow_contract(&symbol.id, SemanticModelCompleteness::Complete, false);
+        curated.provenance = symbol.provenance.clone();
+        curated.provenance.extraction = None;
+        curated.provenance.pack_digest = "curated".to_owned();
+        symbol
+            .semantic_contributors
+            .push(curated.provenance.clone());
+        let id = symbol.id.clone();
+        let mut overlay = overlay(vec![symbol.clone()], Vec::new());
+        overlay.collection_flows = vec![Arc::new(artifact), Arc::new(curated)];
+        overlay
+            .collection_flows_by_callable
+            .insert(id.clone(), vec![0, 1]);
+        let result = overlay.collection_flows_for(&symbol);
+        assert_eq!(result.disposition, SemanticModelOverlayDisposition::Unique);
+        assert_eq!(result.records[0].provenance.pack_digest, "curated");
+        assert!(overlay.unique_complete_collection_flow(&symbol).is_some());
     }
 
     #[cfg(test)]
@@ -11660,7 +12837,7 @@ pub mod test_support;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod go_extra_support_0 {
-    use brokk_bifrost_semantic::analyzer::semantic_model::model::ReceiverFact;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::model::ReceiverFact;
 
     pub(super) use crate::analyzer::semantic_model::overlay::test_support::*;
 
@@ -11825,6 +13002,19 @@ pub mod go_extra_support_0 {
         overlay
     }
     #[doc(hidden)]
+    pub fn go_joined_incomplete_inventory_test_overlay() -> SemanticModelOverlay {
+        let mut owner = class("example.test/ssh.Config", "go");
+        owner.kind = SemanticModelSymbolKind::Struct;
+        let mut contributor = owner.provenance.clone();
+        contributor.pack_digest = "contributor".to_owned();
+        contributor.record_id = owner.id.clone();
+        owner.semantic_contributors.push(contributor.clone());
+        let mut extra = field(&owner, "field.extra", "Extra");
+        extra.provenance = contributor;
+        overlay(vec![owner, extra], Vec::new())
+    }
+
+    #[doc(hidden)]
     pub fn go_callback_field_test_overlay(
         artifact_sha256: &str,
         field_visibility: Visibility,
@@ -11913,6 +13103,96 @@ fn matches_by_family<T: PartialEq>(
     groups
 }
 
+/// Run the eager declaration build, including the row-backed source-locator
+/// binding that `RowOverlay::new` does with the live analyzer, under the same
+/// independent-answer capture
+/// that `generated_facts_unchanged` uses for its carry check, and refuse the
+/// whole build when any read behind it was refused or failed (#15765). The
+/// placement-backed `Vec` APIs (`enclosing_code_unit`, `parent_of`,
+/// `get_members_in_class`) map a refusal to an empty answer, so without this a
+/// refused read silently drops generated symbols, or projects the enclosing
+/// owner's name in place of a field's, and the overlay publishes as complete.
+/// Nothing is cached on refusal: the caller publishes only an `Ok` overlay, so
+/// the next build reads again and recovers once the placement is repaired.
+fn declarations_with_complete_reads(
+    analyzer: &dyn IAnalyzer,
+    active: &ResolvedActiveSemanticModels,
+    cancellation: &crate::CancellationToken,
+    type_ids: Vec<String>,
+    member_ids: Vec<String>,
+    relation_ids: Vec<String>,
+    select_source: impl FnOnce(&ActivationDeclarations) -> Option<Arc<row_entry_points::RowOverlay>>,
+) -> Result<
+    (
+        ActivationDeclarations,
+        Option<Arc<row_entry_points::RowOverlay>>,
+    ),
+    SemanticModelOverlayBuildError,
+> {
+    let answer = crate::analyzer::i_analyzer::independent_answer(analyzer, || {
+        let declarations = overlay_declarations(
+            analyzer,
+            active,
+            cancellation,
+            type_ids,
+            member_ids,
+            relation_ids,
+        )?;
+        let selected_source = select_source(&declarations);
+        Ok((declarations, selected_source))
+    });
+    // A workspace with no listing, or without the requested languages, is a
+    // host state that dependency discovery already reports
+    // (`GenerationListingUnavailable`); explicit models still activate over
+    // it, and the reads it blocks answer empty by design. Every other store
+    // error, and every other typed incompleteness, is a refused read.
+    let host_state = |error: &brokk_bifrost_core::analyzer::store_error::StoreError| {
+        use brokk_bifrost_core::analyzer::store_error::StoreErrorKind;
+        matches!(
+            error.kind,
+            StoreErrorKind::WorkspaceListingUnavailable
+                | StoreErrorKind::WorkspaceLanguageNotSelected
+        )
+    };
+    let store_failure = answer
+        .store_error
+        .as_ref()
+        .filter(|error| !host_state(error));
+    let refused_reads: Vec<_> = answer
+        .incomplete
+        .iter()
+        .filter(|reason| {
+            !matches!(
+                reason.base_cause(),
+                crate::analyzer::QueryReadIncomplete::StoreFailure(error) if host_state(error)
+            )
+        })
+        .collect();
+    if store_failure.is_none() && refused_reads.is_empty() {
+        return answer.value;
+    }
+    crate::profiling::note_with(|| {
+        format!(
+            r#"semantic_pack.overlay_refused {{store_error: {store_failure:?}, reasons: {refused_reads:?}}}"#
+        )
+    });
+    if cancellation.is_cancelled()
+        || refused_reads.iter().any(|reason| {
+            matches!(
+                reason.base_cause(),
+                crate::analyzer::QueryReadIncomplete::Cancelled
+            )
+        })
+    {
+        return Err(SemanticModelOverlayBuildError::Cancelled);
+    }
+    Err(SemanticModelOverlayBuildError::ReadIncomplete(
+        refused_reads
+            .first()
+            .map_or("store_failure", |reason| reason.label()),
+    ))
+}
+
 /// Shared eager declaration publication, before alias-group composition.
 fn overlay_declarations(
     analyzer: &dyn IAnalyzer,
@@ -11925,6 +13205,7 @@ fn overlay_declarations(
     let mut symbols = Vec::new();
     let mut hierarchy_relations = Vec::new();
     let mut qualified_types = HashMap::default();
+    let member_publication = composition::MemberPublication::default();
     for id in type_ids {
         if cancellation.is_cancelled() {
             return Err(SemanticModelOverlayBuildError::Cancelled);
@@ -11933,9 +13214,12 @@ fn overlay_declarations(
         if let Some(open) = records.jvm_open {
             return Err(open.into());
         }
-        let matched =
-            with_artifact_declarations(active.activation_owned().types_with_id(&id), records.rows);
-        for (family, matched) in matches_by_family(matched) {
+        let rows = records.rows.collect::<Vec<_>>();
+        for (family, matched) in row_entry_points::selected_question(
+            "OWNER_DECLARATIONS",
+            &id,
+            composition::owner_declaration_families(active, &id, rows),
+        )? {
             let ambiguous = type_declaration_records_conflict(&matched);
             let finality_conflict = matched
                 .records
@@ -11991,11 +13275,12 @@ fn overlay_declarations(
         if let Some(open) = records.jvm_open {
             return Err(open.into());
         }
-        let matched = with_artifact_declarations(
-            active.activation_owned().members_with_id(&id),
-            records.rows,
-        );
-        for (family, matched) in matches_by_family(matched) {
+        let rows = records.rows.collect::<Vec<_>>();
+        for (family, matched) in row_entry_points::selected_question(
+            "MEMBER_DECLARATIONS",
+            &id,
+            composition::member_declaration_families(active, rows, &member_publication),
+        )? {
             let ambiguous = declaration_records_conflict(&matched);
             for activated in matched.records {
                 symbols.push(member_symbol(
@@ -12013,9 +13298,12 @@ fn overlay_declarations(
     }
     let generated = generated_overlay_facts(analyzer, active, cancellation)?;
     symbols.extend(generated.symbols);
-    mark_symbol_identity_conflicts(&mut symbols);
-    augment_go_overlay_surface(&mut symbols, &mut hierarchy_relations, cancellation)?;
-    mark_symbol_identity_conflicts(&mut symbols);
+    for _pass in 0..2 {
+        composition::mark_symbol_identity_conflicts_with(&mut symbols);
+        if _pass == 0 {
+            augment_go_overlay_surface(&mut symbols, &mut hierarchy_relations, cancellation)?;
+        }
+    }
     symbols.sort_by_cached_key(composition::owned_symbol_source_key);
 
     let mut relations = hierarchy_relations;
@@ -12117,7 +13405,7 @@ pub(crate) fn active_jvm_dependency_gaps(
         .request_source()
         .is_none_or(|source| source.reads_through_activation())
     {
-        return Ok(dependency_gaps(&active.preparation_failures, active));
+        return Ok(dependency_gaps(active.preparation_failures(), active));
     }
     let owners = active.question_row_owners(Some("jvm"));
     if let Some(open) = owners.jvm_open {
@@ -12132,10 +13420,10 @@ pub(crate) fn active_jvm_dependency_gaps(
 
 /// Derive JVM coverage gaps from terminal outcomes and active declaration content.
 pub fn dependency_gaps(
-    preparation_failures: &[brokk_bifrost_semantic::analyzer::semantic_model::dependency::RecordedPreparationFailure],
+    preparation_failures: &[brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::RecordedPreparationFailure],
     active: &ResolvedActiveSemanticModels,
 ) -> Vec<JvmDependencyGap> {
-    use brokk_bifrost_semantic::analyzer::semantic_model::dependency::JvmDependencyGapCause;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGapCause;
     let mut gaps: Vec<_> = preparation_failures
         .iter()
         .filter(|failure| {
@@ -12157,7 +13445,7 @@ pub fn dependency_gaps(
                 shard.manifest.language.as_str(),
                 "java" | "kotlin" | "scala"
             )
-            && shard.manifest.completeness != Completeness::Complete
+            && shard.completeness() != Completeness::Complete
     };
     // A coverage gap belongs to a dependency, not to a pack. The complete
     // extraction of the selected JDK is that dependency's declaration
@@ -12168,7 +13456,7 @@ pub fn dependency_gaps(
             .iter()
             .filter(|shard| {
                 shard.descriptor.payload_kind == super::PayloadKind::DeclarationFacts
-                    && shard.manifest.completeness == Completeness::Complete
+                    && shard.completeness() == Completeness::Complete
                     // `extraction()` is the authority the production path
                     // granted, never the manifest's claim, and it is absent
                     // for an extraction that only coordinates selected.
@@ -12240,11 +13528,84 @@ fn authored_shard(
         )
 }
 
+struct AssemblyRows<'a>(&'a dyn brokk_bifrost_store_api::model_catalog::CatalogRowReader);
+impl brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::type_forwards::AssemblyTypeReader
+    for AssemblyRows<'_>
+{
+    fn owner(
+        &self,
+        current: &AssemblyProvider,
+    ) -> Result<Option<crate::analyzer::semantic_model::AssemblyReference>, CatalogError> {
+        self.0.scalar_question(statements::ASSEMBLY_IDENTITY_BY_PROVIDER, brokk_bifrost_store_api::catalog_params! {":manifest": &current.manifest_digest, ":shard": &current.shard_id}, |row| Ok(crate::analyzer::semantic_model::AssemblyReference {name:row.get("name")?, version:row.get("version")?, culture:row.get("culture")?, public_key_token:row.get("public_key_token")?})).map_err(CatalogError::from).map(|rows| rows.into_iter().next())
+    }
+    fn visible(
+        &self,
+        current: &AssemblyProvider,
+        name: &str,
+    ) -> Result<Option<bool>, CatalogError> {
+        self.0.scalar_question(statements::ASSEMBLY_DEFINED_TYPES_BY_NAME, brokk_bifrost_store_api::catalog_params! {":manifest": &current.manifest_digest, ":shard": &current.shard_id, ":name":name}, |row| row.get(0)).map_err(CatalogError::from).map(|rows| rows.into_iter().next())
+    }
+    fn target(
+        &self,
+        current: &AssemblyProvider,
+        name: &str,
+    ) -> Result<Option<crate::analyzer::semantic_model::AssemblyReference>, CatalogError> {
+        self.0.scalar_question(statements::TYPE_FORWARDS_BY_PROVIDER_NAME, brokk_bifrost_store_api::catalog_params! {":manifest": &current.manifest_digest, ":shard": &current.shard_id, ":name":name}, |row| Ok(crate::analyzer::semantic_model::AssemblyReference {name:row.get("target_name")?, version:row.get("target_version")?, culture:row.get("target_culture")?, public_key_token:row.get("target_public_key_token")?})).map_err(CatalogError::from).map(|rows| rows.into_iter().next())
+    }
+    fn candidates(
+        &self,
+        target: &crate::analyzer::semantic_model::AssemblyReference,
+        selected_json: &str,
+    ) -> Result<
+        Vec<(
+            String,
+            String,
+            crate::analyzer::semantic_model::AssemblyReference,
+        )>,
+        CatalogError,
+    > {
+        self.0.scalar_question(statements::ASSEMBLIES_BY_REFERENCE, brokk_bifrost_store_api::catalog_params! {":name": &target.name, ":culture": target.culture, ":token": target.public_key_token, ":providers":selected_json}, |row| Ok((row.get("manifest_digest")?,row.get("shard_id")?,crate::analyzer::semantic_model::AssemblyReference {name:row.get("name")?, version:row.get("version")?, culture:row.get("culture")?, public_key_token:row.get("public_key_token")?}))).map_err(CatalogError::from)
+    }
+}
+
 #[cfg(test)]
 mod namespace_selection_tests {
     use super::test_support::{class, overlay};
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#18114: PHP modeled type collisions require ASCII folded postings")]
+    fn overlay_php_folded_type_names_preserve_other_languages() {
+        let selected = overlay(
+            vec![
+                class("PDO", "php"),
+                class("pdo", "php"),
+                class("Widget", "python"),
+                class("Ä", "php"),
+            ],
+            vec![],
+        );
+        let php = selected.type_symbols_named_for("PDO", "php");
+        assert_eq!(php.records.len(), 2);
+        assert_eq!(php.disposition, SemanticModelOverlayDisposition::Conflict);
+        assert_eq!(
+            selected
+                .type_symbols_named_for("widget", "python")
+                .records
+                .len(),
+            0
+        );
+        assert_eq!(
+            selected
+                .type_symbols_named_for("Widget", "python")
+                .records
+                .len(),
+            1
+        );
+        assert_eq!(selected.type_symbols_named_for("ä", "php").records.len(), 0);
+        assert_eq!(selected.type_symbols_named_for("Ä", "php").records.len(), 1);
+    }
 
     #[test]
     #[hardwon("#11594: uniqueness must be computed within the requested namespace")]
@@ -12414,6 +13775,13 @@ mod callable_group_identity_boundary {
                 assert_eq!(serde_json::to_value(&generated).unwrap(), wire);
             }
         }
+        let without_bounds = identities(generated.clone());
+        generated[0].declaration_type_parameter_bounds = Some(Vec::new());
+        assert_ne!(
+            identities(generated),
+            without_bounds,
+            "reviewed bounds affect the overlay key"
+        );
     }
 
     #[test]
@@ -12496,7 +13864,7 @@ mod callable_group_identity_boundary {
             .expect("prefill should succeed");
         assert!(
             active
-                .report
+                .activation_report()
                 .publication_diagnostics
                 .lock()
                 .expect("publication diagnostics lock")
@@ -12545,7 +13913,7 @@ mod callable_group_identity_boundary {
             .expect("prefill should succeed");
         assert!(
             active
-                .report
+                .activation_report()
                 .publication_diagnostics
                 .lock()
                 .expect("publication diagnostics lock")
@@ -12571,5 +13939,39 @@ mod callable_group_identity_boundary {
                 completion.reasons()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod joined_member_scope_tests {
+    use super::*;
+
+    fn provider(pack: &str) -> ModelProvider {
+        ModelProvider {
+            pack_id: pack.to_owned(),
+            pack_version: "1".to_owned(),
+            pack_digest: pack.to_owned(),
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16490: a joined Python contributor must not widen Go artifact member publication"
+    )]
+    fn curated_go_member_is_not_a_joined_owner_member() {
+        let declaration = provider("go.artifact");
+        let curated = provider("go.curated");
+        assert!(!member_matches_owner_declaration(
+            false,
+            &declaration,
+            std::slice::from_ref(&curated),
+            &curated,
+        ));
+        assert!(member_matches_owner_declaration(
+            true,
+            &declaration,
+            std::slice::from_ref(&curated),
+            &curated,
+        ));
     }
 }

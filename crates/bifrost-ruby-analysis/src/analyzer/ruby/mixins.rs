@@ -21,11 +21,14 @@ use brokk_bifrost_ruby::mixins::{
 };
 
 impl RubyAnalyzer {
-    pub(crate) fn mixin_relations(&self) -> std::sync::Arc<Vec<TypeRelation>> {
+    pub(crate) fn mixin_relations(
+        &self,
+    ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<TypeRelation>>> {
+        self.observe_authority_inputs();
         self.mixin_relations.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
                     self,
                     memo,
                     || ruby_collect_mixin_relations(self),
@@ -265,5 +268,73 @@ end
         assert!(!analyzer.mixin_relations().iter().any(|relation| {
             relation.from.identifier() == "Repository" && relation.to.identifier() == "Auditable"
         }));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7287: persisted mixin facts dropped `::` and the lexical nesting, so a nested module resolved to the top-level one"
+    )]
+    fn mixin_targets_follow_ruby_constant_lookup() {
+        let (_project, analyzer) = analyzer_with_files(&[(
+            "app.rb",
+            r#"
+module Helper; end
+module Tracing; end
+module Logging; end
+module Outer
+  module Helper; end
+  module Tracing; end
+  module Logging; end
+  class Relative
+    include Helper
+    prepend Tracing
+    extend Logging
+  end
+  class Absolute
+    include ::Helper
+    prepend ::Tracing
+    extend ::Logging
+  end
+  class Reopened
+    include Helper
+  end
+end
+class Outer::Reopened
+  prepend Tracing
+end
+class Outer::Compact
+  include Helper
+end
+"#,
+        )]);
+        let mut relations: Vec<String> = analyzer
+            .mixin_relations()
+            .iter()
+            .map(|relation| {
+                format!(
+                    "{} {:?} {}",
+                    relation.from.fq_name(),
+                    relation.kind,
+                    relation.to.fq_name()
+                )
+            })
+            .collect();
+        relations.sort();
+        // A compact `class Outer::X` body is not nested in `Outer`, so its
+        // relative names skip `Outer`; a reopened class keeps both blocks'.
+        assert_eq!(
+            relations,
+            [
+                "Outer$Absolute MixinExtend Logging",
+                "Outer$Absolute MixinInclude Helper",
+                "Outer$Absolute MixinPrepend Tracing",
+                "Outer$Compact MixinInclude Helper",
+                "Outer$Relative MixinExtend Outer$Logging",
+                "Outer$Relative MixinInclude Outer$Helper",
+                "Outer$Relative MixinPrepend Outer$Tracing",
+                "Outer$Reopened MixinInclude Outer$Helper",
+                "Outer$Reopened MixinPrepend Tracing",
+            ]
+        );
     }
 }

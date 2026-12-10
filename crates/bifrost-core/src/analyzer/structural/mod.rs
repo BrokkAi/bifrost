@@ -45,6 +45,7 @@ macro_rules! assert_vocabulary_round_trip {
 pub(crate) use assert_vocabulary_round_trip;
 
 pub mod adapter_helpers;
+pub mod admission;
 pub mod body_relations;
 pub mod callable;
 pub mod code;

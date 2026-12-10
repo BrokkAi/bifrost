@@ -1,7 +1,7 @@
 //! Explicit typed endpoint-set dependency closure within the registry transaction.
 
 use super::*;
-use crate::identity::{EndpointSetSemanticHash, PolicySourceHash};
+use crate::identity::{EndpointSetSemanticHash, EndpointSetSemanticHashExt, PolicySourceHash};
 use crate::source::{
     PolicySelectorContext, PolicySourceDiagnostic, PolicySourceDiagnosticSeverity,
     parse_rqlp_source_with_context,
@@ -46,13 +46,15 @@ impl EndpointSetClosure {
             .iter()
             .map(|dependency| {
                 (
-                    dependency.identity.clone(),
-                    dependency.selector_path.clone(),
+                    dependency.identity().clone(),
+                    dependency.selector_path().clone(),
                 )
             })
             .collect();
         for dependency in dependencies {
-            self.extend_origins(&dependency.selector_path, &mut dependency.origins)?;
+            let mut origins = Vec::new();
+            self.extend_origins(dependency.selector_path(), &mut origins)?;
+            dependency.merge_origins(origins);
         }
         for endpoint in &mut spec.sources {
             self.extend_origins(
@@ -452,7 +454,7 @@ impl PolicyRegistry {
                 }
                 let mut endpoint_hashes: Vec<_> = endpoint_dependencies
                     .iter()
-                    .map(|dependency| dependency.semantic_hash.to_string())
+                    .map(|dependency| dependency.semantic_hash().to_string())
                     .collect();
                 endpoint_hashes.sort();
                 endpoint_hashes.dedup();

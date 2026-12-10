@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::analyzer::python::external::PYTHON_UNENUMERATED_BINDING;
 
-use brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryEvidence;
+use brokk_bifrost_analysis::analyzer::semantic_model::DependencyBoundaryEvidence;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::RetainedDiscoveryVerdict;
 
@@ -30,11 +30,11 @@ use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::TypeIdentity;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::TypeIdentity;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::retained_discovery_verdict;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::identity::type_declaration_id;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::identity::type_declaration_id;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::universal_root_name_for_language;
 
@@ -109,22 +109,22 @@ pub(crate) fn collect_python_semantic_diagnostics(
 /// distribution, or executes Python.
 struct RetainedPythonEnvironment {
     overlay: Option<Arc<SemanticModelOverlay>>,
-    evidence: Option<Arc<DependencyDiscoveryEvidence>>,
+    evidence: Option<DependencyBoundaryEvidence>,
 }
 
 impl RetainedPythonEnvironment {
     /// Why a module no active pack publishes cannot be judged.
     fn missing_evidence(&self, module_path: &str) -> PythonEnvironmentBoundary {
-        let reason = match retained_discovery_verdict(self.evidence.as_deref(), module_path) {
+        let reason = match retained_discovery_verdict(self.evidence.as_ref(), module_path) {
             RetainedDiscoveryVerdict::NoDiscovery | RetainedDiscoveryVerdict::Undeclared => {
                 SemanticDiagnosticIncompleteReason::MissingDependencyDiscovery {
-                    boundary: brokk_bifrost_semantic::analyzer::semantic_model::dependency::missing_dependency_boundary(false),
+                    boundary: brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::missing_dependency_boundary(false),
                 }
             }
             RetainedDiscoveryVerdict::Truncated => SemanticDiagnosticIncompleteReason::Truncated,
             RetainedDiscoveryVerdict::Declared => {
                 SemanticDiagnosticIncompleteReason::MissingDependencyDiscovery {
-                    boundary: brokk_bifrost_semantic::analyzer::semantic_model::dependency::missing_dependency_boundary(true),
+                    boundary: brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::missing_dependency_boundary(true),
                 }
             }
         };
@@ -399,7 +399,11 @@ mod tests {
     impl Fixture {
         fn report_for(&self, rel_path: &str) -> SemanticDiagnosticReport {
             let file = self.file(rel_path);
-            let source = file.read_to_string().expect("read source");
+            let source = String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path())
+                    .expect("read source"),
+            )
+            .expect("utf8 source");
             self.analyzer.semantic_diagnostics(&file, &source)
         }
 

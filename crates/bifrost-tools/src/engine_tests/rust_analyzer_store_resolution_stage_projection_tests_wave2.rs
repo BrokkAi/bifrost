@@ -4,9 +4,9 @@ mod rust_departing_wave2_root_tests {
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStageOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStageOutcome;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
@@ -18,15 +18,15 @@ mod rust_departing_wave2_root_tests {
     )]
     fn authenticated_capsule_admission_replays_variables_and_rolls_back_cancelled_assignment() {
         use crate::engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::DenseSelectedMacroFixture;
-        use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots;
+        use brokk_bifrost_store::analyzer::store::WorkspaceSnapshots;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_publication::prepare_resolution_capsule;
+        use brokk_bifrost_store::analyzer::store::resolution_publication::prepare_resolution_capsule;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
 
         // #5375: item inputs retain name/member frontiers, not a closable
         // invocation-wide argument gap. Exercise closure with expression inputs.
@@ -117,7 +117,7 @@ mod rust_departing_wave2_root_tests {
                 "SELECT native_gap_site FROM source_rust_macro_inputs WHERE blob_id=?1 AND invocation_occurrence_id=?2",
                 params![host.blob_id(),invocation.get()], |row| row.get(0)).unwrap();
                 if let Some(site) = site {
-                    let ordinary = brokk_bifrost_analysis::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource::new_on_demand(&selection);
+                    let ordinary = brokk_bifrost_store::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource::new_on_demand(&selection);
                     for reason in ordinary
                         .unsupported_gap_reasons(
                             host.ordinal(),
@@ -129,7 +129,7 @@ mod rust_departing_wave2_root_tests {
                         .unwrap()
                         .unwrap()
                     {
-                        expected_closed.insert(brokk_bifrost_analysis::analyzer::store::resolution_stage::codec::encode_semantic(reason));
+                        expected_closed.insert(brokk_bifrost_store::analyzer::store::resolution_stage::codec::encode_semantic(reason));
                     }
                 }
                 let changed_body = fixture

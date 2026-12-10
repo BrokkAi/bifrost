@@ -583,6 +583,7 @@ pub fn generate_jdk_summaries(
             deferred_yields: None,
             conditional_type_refinements: None,
             callable_values: None,
+            macro_effects: None,
         }],
     );
     pack.license = "MIT".to_owned();

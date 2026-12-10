@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod jvm_extraction_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::allocation::BASE;
     use brokk_bifrost_analysis::native_resolution_test_support::SharedNameInterner;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::allocation::BASE;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::BindingFragmentId;
 
@@ -10,33 +10,33 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::allocation::END;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::allocation::END;
 
     use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedResolutionMountOrdinal;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::allocation::assign_catalog;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::allocation::assign_catalog;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::allocation::assign_keys;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::allocation::assign_keys;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::allocation::assign_node;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::allocation::assign_node;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::allocation::tests::catalog;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::allocation::tests::catalog;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::codec;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::allocation::tests::counters;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::allocation::tests::counters;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_lexical::hex_digest;
+    use brokk_bifrost_store::analyzer::store::resolution_lexical::hex_digest;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::allocation::tests::producer;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::allocation::tests::producer;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::allocation::replay_catalog;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::allocation::replay_catalog;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::allocation::reserve;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::allocation::reserve;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::coordinates::PreparedStageCoordinates;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::coordinates::PreparedStageCoordinates;
 
     use brokk_bifrost_analysis::analyzer::resolution::local_identity::PerRequestSharedNames;
 
@@ -48,7 +48,7 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::local_identity::ResolutionStackVariableIdentity;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
 
     #[test]
     fn catalog_replay_preserves_variables_and_clear_preserves_high_water() {
@@ -311,18 +311,18 @@ mod jvm_extraction_tests {
     }
     #[test]
     fn bundled_identity_seeks_use_existing_indexes_under_both_statistics_states() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::plan_rows;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::plan_rows;
 
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
         use rusqlite::{StatementStatus, types::Value};
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::shared_blob(2);
         let writer = fixture.store.conn.lock().unwrap();
         let connection = &*writer;
         let _fixture =
-            brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(connection);
+            brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(connection);
         prepare_pin_context(connection);
         // Populate both ordinary authorities and stage namespaces with the same
         // digests. Shared requests must never pick the matching ordinary local ID.
@@ -330,7 +330,7 @@ mod jvm_extraction_tests {
             let transaction = connection.unchecked_transaction().unwrap();
             let connection = &transaction;
             let producer = producer(connection, 1, 7).unwrap();
-            let shared_producer = brokk_bifrost_analysis::analyzer::store::resolution_stage::allocation::tests::producer(connection, 1, 9).unwrap();
+            let shared_producer = brokk_bifrost_store::analyzer::store::resolution_stage::allocation::tests::producer(connection, 1, 9).unwrap();
             let blob: i64 = connection
                 .query_row(
                     "SELECT blob_id FROM main.resolution_fragment_interiors LIMIT 1",
@@ -339,7 +339,7 @@ mod jvm_extraction_tests {
                 )
                 .unwrap();
             // This test deliberately adds a selected mount row.
-            brokk_bifrost_analysis::analyzer::store::resolution_selection::drop_selected_mount_guards_for_test(connection).unwrap();
+            brokk_bifrost_store::analyzer::store::resolution_selection::drop_selected_mount_guards_for_test(connection).unwrap();
             connection
             .execute(
                 "INSERT INTO temp.selected_resolution_mounts(mount_ordinal,blob_id) VALUES(1,?1)",

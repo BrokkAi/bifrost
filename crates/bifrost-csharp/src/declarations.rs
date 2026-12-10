@@ -115,6 +115,9 @@ fn parse_csharp_file_with_step<'s>(
     ) -> crate::resolution::SourceBridges,
 ) -> ParsedFile {
     let mut parsed = ParsedFile::new(String::new());
+    // The declaration walk below visits every method and records the shared
+    // runnable-test-attribute predicate, so it accumulates contains_tests
+    // without a second traversal.
     parsed.contains_tests = Some(false);
     let root = tree.root_node();
     let ancestry = ParentIndex::unindexed();
@@ -217,8 +220,9 @@ fn parse_csharp_file_with_step<'s>(
                 .expect("complete C# preparation has no structural admission limit");
             let mut sink = structural.role_sink(&mut visitor.source_facts);
             CSHARP_STRUCTURAL_SPEC.extract(node, kind, &mut sink);
+            let parts = sink.into_parts();
             structural
-                .accept_roles(id, sink.into_parts())
+                .accept_roles(id, parts)
                 .expect("complete C# preparation has no structural admission limit");
             structural_parent = Some(id);
         }
@@ -1241,9 +1245,7 @@ fn csharp_render_range(node: Node<'_>, source: &str, range: std::ops::Range<usiz
             literals.push(current.byte_range());
             continue;
         }
-        for index in (0..current.named_child_count()).rev() {
-            stack.push(current.named_child(index).expect("named child"));
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(current, &mut stack);
     }
     let mut result = String::new();
     let mut position = range.start;
@@ -1860,6 +1862,16 @@ pub fn csharp_parameter_syntax<'tree>(
     parameters: Node<'tree>,
     step: &mut dyn FnMut() -> bool,
 ) -> Option<Vec<CSharpParameterSyntax<'tree>>> {
+    let mut result = Vec::new();
+    visit_csharp_parameter_syntax(parameters, step, &mut |formal| result.push(formal))?;
+    Some(result)
+}
+
+fn visit_csharp_parameter_syntax<'tree>(
+    parameters: Node<'tree>,
+    step: &mut dyn FnMut() -> bool,
+    visit: &mut dyn FnMut(CSharpParameterSyntax<'tree>),
+) -> Option<()> {
     if !step()
         || !matches!(
             parameters.kind(),
@@ -1870,7 +1882,6 @@ pub fn csharp_parameter_syntax<'tree>(
     {
         return None;
     }
-    let mut result = Vec::new();
     let mut params = false;
     let mut name = None;
     let mut type_node = None;
@@ -1895,7 +1906,7 @@ pub fn csharp_parameter_syntax<'tree>(
                 if params {
                     return None;
                 }
-                result.push(CSharpParameterSyntax {
+                visit(CSharpParameterSyntax {
                     name: child,
                     type_node: None,
                     anchor: child,
@@ -1952,7 +1963,7 @@ pub fn csharp_parameter_syntax<'tree>(
                 if default_pending {
                     return None;
                 }
-                result.push(CSharpParameterSyntax {
+                visit(CSharpParameterSyntax {
                     name: formal_name.filter(|name| name.kind() == "identifier")?,
                     type_node: formal_type,
                     anchor: child,
@@ -1978,7 +1989,7 @@ pub fn csharp_parameter_syntax<'tree>(
     }
     if params {
         let name = name.filter(|name| name.kind() == "identifier")?;
-        result.push(CSharpParameterSyntax {
+        visit(CSharpParameterSyntax {
             name,
             type_node: Some(type_node?),
             // Shared formal traversal sorts anchors by source position.
@@ -1988,7 +1999,7 @@ pub fn csharp_parameter_syntax<'tree>(
     } else if name.is_some() || type_node.is_some() {
         return None;
     }
-    Some(result)
+    Some(())
 }
 
 /// The type of a formal anchor returned by the C# parameter reader.
@@ -2007,8 +2018,12 @@ pub fn csharp_parameter_type_node(anchor: Node<'_>) -> Option<Node<'_>> {
 }
 
 pub(crate) fn csharp_parameter_list_has_params(parameters: Node<'_>) -> bool {
-    csharp_parameter_syntax(parameters, &mut || true)
-        .is_some_and(|formals| formals.iter().any(|formal| formal.params))
+    let mut found = false;
+    visit_csharp_parameter_syntax(parameters, &mut || true, &mut |formal| {
+        found |= formal.params;
+    })
+    .is_some()
+        && found
 }
 
 /// The parameter list a callable declaration declares.

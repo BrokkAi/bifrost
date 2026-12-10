@@ -15,14 +15,39 @@ use brokk_bifrost_store_api::error::Result;
 /// Languages own selection and staging rules; this runner owns the common
 /// caller catalog, stage outcome and canonical projection lifecycle.
 #[allow(clippy::too_many_arguments)]
-pub fn project_native_workspace_graph(
+pub fn project_native_workspace_graph<'input>(
     analyzer: &dyn IAnalyzer,
-    operation: &mut SelectedResolutionOperation<'_, '_>,
+    operation: &mut (dyn FullSelectedOperation<'input> + 'input),
     callers: &HashSet<ProjectFile>,
     ecosystem: UsageEcosystem,
     cancellation: &CancellationToken,
     stage: impl FnOnce(
-        &SelectedResolutionOperation<'_, '_>,
+        &(dyn FullSelectedOperation<'input> + 'input),
+        &mut NativeWorkspaceGraphBuilder,
+    ) -> Result<SelectedResolutionOperationOutcome<GraphStageResult>>,
+) -> Result<Outcome> {
+    project_native_workspace_graph_with_operation(
+        analyzer,
+        operation,
+        callers,
+        ecosystem,
+        cancellation,
+        stage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn project_native_workspace_graph_with_operation<
+    'input,
+    Op: crate::analyzer::operation::SelectedOperation<'input> + ?Sized,
+>(
+    analyzer: &dyn IAnalyzer,
+    operation: &mut Op,
+    callers: &HashSet<ProjectFile>,
+    ecosystem: UsageEcosystem,
+    cancellation: &CancellationToken,
+    stage: impl FnOnce(
+        &Op,
         &mut NativeWorkspaceGraphBuilder,
     ) -> Result<SelectedResolutionOperationOutcome<GraphStageResult>>,
 ) -> Result<Outcome> {
@@ -53,7 +78,7 @@ pub(crate) struct NativeGraphBatch {
     pub source: crate::analyzer::resolution::FactReferenceBatchAnswer,
     pub edges: crate::analyzer::resolution::FactReferenceEdgeBatch,
 }
-impl crate::analyzer::resolution::worker_transport::WorkerAnswer for NativeGraphBatch {
+impl crate::analyzer::store::worker_transport::WorkerAnswer for NativeGraphBatch {
     fn translate(
         self,
         translation: &impl crate::analyzer::resolution::local_identity::ResolutionIdentityTranslation,

@@ -6,6 +6,8 @@
 
 use crate::syntax::{JsTsLexicalBindingIndex, pattern_binder_identifiers};
 use crate::typescript::ts_is_global_internal_module;
+#[cfg(test)]
+use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
 use brokk_bifrost_core::hash::HashSet;
 use tree_sitter::Node;
 #[cfg(test)]
@@ -382,11 +384,7 @@ fn declaration_bindings_for(source: &str, kind: &str) -> Vec<(String, bool)> {
                 })
                 .collect();
         }
-        for child_index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(child_index) {
-                stack.push(child);
-            }
-        }
+        push_named_children_reversed(node, &mut stack);
     }
     Vec::new()
 }

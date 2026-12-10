@@ -151,6 +151,25 @@ impl RustAnalyzer {
             )));
             return Err(RustCargoRouteError::Unavailable);
         }
+        // The requested source is repaired, but the summary reconciliation
+        // below covers the workspace. Its input contract requires every live
+        // Rust source to have facts, not just the file this read requested.
+        // Probe only on this repair path; ordinary declaration reads do not
+        // need a workspace-wide readiness check.
+        let remaining = self.rust_files_without_facts().map_err(|error| {
+            self.inner.record_store_error(
+                error.context("verifying Rust workspace facts before summary repair"),
+            );
+            RustCargoRouteError::Unavailable
+        })?;
+        if !remaining.is_empty() {
+            self.inner.record_store_error(
+                brokk_bifrost_analysis::analyzer::store::StoreError::new(format!(
+                    "Rust summary repair requires published facts for all live files: {remaining:?}"
+                )),
+            );
+            return Err(RustCargoRouteError::Unavailable);
+        }
         self.inner.rederive_rust_summaries_after_live_repair();
         Ok(())
     }
@@ -598,7 +617,10 @@ mod tests {
         );
         let updated = analyzer.update_all();
         let _ = updated.get_analyzed_files();
-        updated.analyzer_store().delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.analyzer_store().as_ref(),
+        )
+        .delete_rust_facts_for_test("rust");
 
         let gate = updated.hold_rust_fact_catch_up_for_test();
         updated.ensure_rust_facts_caught_up();
@@ -663,7 +685,10 @@ mod tests {
     )]
     fn a_failed_live_blob_probe_reports_the_failure_instead_of_an_empty_catch_up_set() {
         let (_temp, analyzer) = workspace_of(1);
-        analyzer.analyzer_store().drop_rust_modules_table_for_test();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .drop_rust_modules_table_for_test();
 
         assert!(
             analyzer.rust_files_without_facts().is_err(),
@@ -689,7 +714,10 @@ mod tests {
     #[test]
     fn skipped_changed_content_does_not_become_ready_when_catch_up_finishes() {
         let (_temp, analyzer) = workspace_of(1);
-        analyzer.analyzer_store().delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .delete_rust_facts_for_test("rust");
         let file = ProjectFile::new(analyzer.project().root(), "src/part0.rs");
         file.write("pub fn changed_after_indexing() {}\n")
             .expect("change bytes without changing the live snapshot");
@@ -719,7 +747,10 @@ mod tests {
 
         let updated = analyzer.update_all();
         let _ = updated.get_analyzed_files();
-        updated.analyzer_store().delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.analyzer_store().as_ref(),
+        )
+        .delete_rust_facts_for_test("rust");
         let stale = updated.rust_files_without_facts().expect("live-blob probe");
         assert_eq!(stale.len(), 2, "both files lost their rows: {stale:?}");
 
@@ -754,7 +785,10 @@ mod tests {
 
         let updated = analyzer.update_all();
         let _ = updated.get_analyzed_files();
-        updated.analyzer_store().delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.analyzer_store().as_ref(),
+        )
+        .delete_rust_facts_for_test("rust");
         let stale = updated.rust_files_without_facts().expect("live-blob probe");
         assert_eq!(
             stale.len(),

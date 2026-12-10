@@ -1,69 +1,77 @@
+//! C++ class-template facts, persisted as one positional JSONB arena per blob
+//! in `unit_cpp_class_template_arenas(blob_id, payload_jsonb)`.
+//!
+//! The payload is an array of three arrays, so no key name repeats:
+//!
+//! ```text
+//! [headers, expressions, terms]
+//! header     = [unit_key, primary_name, primary_fq_name, parameters, alias]
+//! parameter  = [name, kind, variadic, default_present]        (ordinal = index)
+//! alias      = null | [global, arguments_present, [component, ...]]
+//! expression = [expression_id, unit_key, role, owner_ordinal, text, root_term_id]
+//! term       = [term_id, expression_id, parent_term_id|null, ordinal, kind, text|null, atom_kind|null]
+//! ```
+//!
+//! Headers are strictly ascending by `unit_key`; expression and term ids equal
+//! their array index. Terms stay a flat parent-linked list instead of a nested
+//! document, so reading never recurses and never meets a JSON depth limit.
+//!
+//! The arena replaced five relational tables whose CHECKs and foreign keys
+//! enforced these shapes; [`decode`] now enforces every one of them and fails
+//! closed with `StoreError::corrupt`. A blob with no class template has no row.
+
 use brokk_bifrost_core::analyzer::CodeUnit;
 use brokk_bifrost_core::analyzer::model::{
     CppTemplateAliasTargetMetadata, CppTemplateExpression, CppTemplateMetadata,
     CppTemplateParameterKind, CppTemplateParameterMetadata, CppTemplateTerm,
 };
 use rusqlite::{Connection, Transaction, params};
+use serde::{Deserialize, Serialize};
 
 use crate::CancellationToken;
 use crate::analyzer::store::{
     Result, StoreError, UnitRow, chunk_params, chunk_placeholders, usize_to_i64,
 };
-use crate::hash::HashMap;
+use crate::hash::{HashMap, HashSet};
 
-/// Expression roles as `unit_cpp_class_template_expressions.role` stores them.
+/// Expression roles as the arena's expression rows store them.
 const ROLE_PARAMETER_DEFAULT: i64 = 0;
 const ROLE_SPECIALIZATION_ARGUMENT: i64 = 1;
 const ROLE_ALIAS_ARGUMENT: i64 = 2;
 
+/// One blob's arena. Tuple structs serialize as JSON arrays and deserialize
+/// only from arrays of exactly their arity, so a missing or extra element is a
+/// decode error.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Arena(Vec<Header>, Vec<Expression>, Vec<Term>);
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Header(i64, String, String, Vec<Parameter>, Option<Alias>);
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Parameter(String, i64, bool, bool);
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Alias(bool, bool, Vec<String>);
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Expression(i64, i64, i64, i64, String, i64);
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Term(
+    i64,
+    i64,
+    Option<i64>,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+);
+
 #[derive(Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct PreparedCppTemplates {
-    headers: Vec<HeaderRow>,
-    parameters: Vec<ParameterRow>,
-    alias_components: Vec<AliasComponentRow>,
-    expressions: Vec<ExpressionRow>,
-    terms: Vec<TemplateTermRow>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct HeaderRow {
-    unit_key: i64,
-    primary_name: String,
-    primary_fq_name: String,
-    alias_global: Option<bool>,
-    alias_arguments_present: Option<bool>,
-    parameter_count: usize,
-    specialization_argument_count: usize,
-    alias_component_count: usize,
-    alias_argument_count: usize,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct ParameterRow {
-    unit_key: i64,
-    ordinal: usize,
-    name: String,
-    kind: i64,
-    variadic: bool,
-    default_present: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct AliasComponentRow {
-    unit_key: i64,
-    ordinal: usize,
-    component: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct ExpressionRow {
-    id: i64,
-    unit_key: i64,
-    role: i64,
-    owner_ordinal: usize,
-    text: String,
-    root_term: i64,
+    arena: Arena,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -240,155 +248,107 @@ impl PreparedCppTemplates {
         metadata: &HashMap<CodeUnit, CppTemplateMetadata>,
         unit_keys: &HashMap<CodeUnit, i64>,
     ) -> Result<Self> {
-        let mut keyed = metadata
-            .iter()
-            .map(|(unit, value)| {
-                (
-                    *unit_keys.get(unit).unwrap_or_else(|| {
-                        panic!("C++ class-template metadata owner is not persisted: {unit:?}")
-                    }),
-                    value,
-                )
-            })
-            .collect::<Vec<_>>();
-        keyed.sort_unstable_by_key(|(key, _)| *key);
+        Self::prepare_keyed(
+            metadata
+                .iter()
+                .map(|(unit, value)| {
+                    (
+                        *unit_keys.get(unit).unwrap_or_else(|| {
+                            panic!("C++ class-template metadata owner is not persisted: {unit:?}")
+                        }),
+                        value,
+                    )
+                })
+                .collect(),
+        )
+    }
 
-        let mut prepared = Self::default();
+    fn prepare_keyed(mut keyed: Vec<(i64, &CppTemplateMetadata)>) -> Result<Self> {
+        keyed.sort_unstable_by_key(|(key, _)| *key);
+        let mut arena = Arena::default();
         for (unit_key, metadata) in keyed {
+            let mut parameters = Vec::with_capacity(metadata.parameters.len());
             for (ordinal, parameter) in metadata.parameters.iter().enumerate() {
-                prepared.parameters.push(ParameterRow {
-                    unit_key,
-                    ordinal,
-                    name: parameter.name.clone(),
-                    kind: match parameter.kind {
+                parameters.push(Parameter(
+                    parameter.name.clone(),
+                    match parameter.kind {
                         CppTemplateParameterKind::Type => 0,
                         CppTemplateParameterKind::Value => 1,
                         CppTemplateParameterKind::Template => 2,
                     },
-                    variadic: parameter.variadic,
-                    default_present: parameter.default.is_some(),
-                });
+                    parameter.variadic,
+                    parameter.default.is_some(),
+                ));
                 if let Some(expression) = &parameter.default {
-                    prepared.push_expression(
-                        unit_key,
-                        ROLE_PARAMETER_DEFAULT,
-                        ordinal,
-                        expression,
-                    )?;
+                    arena.push_expression(unit_key, ROLE_PARAMETER_DEFAULT, ordinal, expression)?;
                 }
             }
             for (ordinal, expression) in metadata.specialization_arguments.iter().enumerate() {
-                prepared.push_expression(
+                arena.push_expression(
                     unit_key,
                     ROLE_SPECIALIZATION_ARGUMENT,
                     ordinal,
                     expression,
                 )?;
             }
-            if let Some(alias) = &metadata.alias_target {
-                for (ordinal, component) in alias.components.iter().enumerate() {
-                    prepared.alias_components.push(AliasComponentRow {
-                        unit_key,
-                        ordinal,
-                        component: component.clone(),
-                    });
-                }
-                if let Some(arguments) = &alias.arguments {
-                    for (ordinal, expression) in arguments.iter().enumerate() {
-                        prepared.push_expression(
+            let alias = match &metadata.alias_target {
+                Some(alias) => {
+                    for (ordinal, expression) in alias.arguments.iter().flatten().enumerate() {
+                        arena.push_expression(
                             unit_key,
                             ROLE_ALIAS_ARGUMENT,
                             ordinal,
                             expression,
                         )?;
                     }
+                    Some(Alias(
+                        alias.global,
+                        alias.arguments.is_some(),
+                        alias.components.clone(),
+                    ))
                 }
-            }
-            prepared.headers.push(HeaderRow {
+                None => None,
+            };
+            arena.0.push(Header(
                 unit_key,
-                primary_name: metadata.primary_name.clone(),
-                primary_fq_name: metadata.primary_fq_name.clone(),
-                alias_global: metadata.alias_target.as_ref().map(|alias| alias.global),
-                alias_arguments_present: metadata
-                    .alias_target
-                    .as_ref()
-                    .map(|alias| alias.arguments.is_some()),
-                parameter_count: metadata.parameters.len(),
-                specialization_argument_count: metadata.specialization_arguments.len(),
-                alias_component_count: metadata
-                    .alias_target
-                    .as_ref()
-                    .map_or(0, |alias| alias.components.len()),
-                alias_argument_count: metadata
-                    .alias_target
-                    .as_ref()
-                    .and_then(|alias| alias.arguments.as_ref())
-                    .map_or(0, Vec::len),
-            });
+                metadata.primary_name.clone(),
+                metadata.primary_fq_name.clone(),
+                parameters,
+                alias,
+            ));
         }
-        Ok(prepared)
+        Ok(Self { arena })
     }
 
-    fn push_expression(
-        &mut self,
-        unit_key: i64,
-        role: i64,
-        owner_ordinal: usize,
-        expression: &CppTemplateExpression,
-    ) -> Result<()> {
-        let id = usize_to_i64(self.expressions.len())?;
-        let first_term = usize_to_i64(self.terms.len())?;
-        let (root_term, terms) = flatten_template_expression(id, first_term, expression)?;
-        self.terms.extend(terms);
-        self.expressions.push(ExpressionRow {
-            id,
-            unit_key,
-            role,
-            owner_ordinal,
-            text: expression.text.clone(),
-            root_term,
-        });
-        Ok(())
+    /// The stored JSON text. `jsonb()` turns it into the column's value.
+    fn payload(&self) -> Result<String> {
+        serde_json::to_string(&self.arena)
+            .map_err(|error| StoreError::new(format!("C++ class-template arena encode: {error}")))
     }
 
+    /// Whether a blob owns an arena row, and so a `fact_kind = 1` manifest row.
+    /// The manifest's `row_count` is this value: the arena is one row.
     #[doc(hidden)]
     pub fn header_count(&self) -> usize {
-        self.headers.len()
+        self.logical_rows()
     }
 
     #[doc(hidden)]
     pub fn logical_rows(&self) -> usize {
-        self.headers
-            .len()
-            .saturating_add(self.parameters.len())
-            .saturating_add(self.alias_components.len())
-            .saturating_add(self.expressions.len())
-            .saturating_add(self.terms.len())
+        usize::from(!self.arena.0.is_empty())
     }
 
+    /// The arena's JSON text length, the preparation-time estimate of the
+    /// stored `length(payload_jsonb)`: SQLite's JSONB size is known only after
+    /// it encodes the row, and tracks the compact text size closely.
     #[doc(hidden)]
     pub fn payload_bytes(&self) -> usize {
-        self.headers
-            .iter()
-            .map(|row| {
-                row.primary_name
-                    .len()
-                    .saturating_add(row.primary_fq_name.len())
-            })
-            .chain(self.parameters.iter().map(|row| row.name.len()))
-            .chain(self.alias_components.iter().map(|row| row.component.len()))
-            .chain(self.expressions.iter().map(|row| row.text.len()))
-            .chain(
-                self.terms
-                    .iter()
-                    .map(|row| row.text.as_ref().map_or(0, String::len))
-                    .chain(
-                        self.terms
-                            .iter()
-                            .map(|row| row.atom_kind.as_ref().map_or(0, String::len)),
-                    ),
-            )
-            .fold(0usize, usize::saturating_add)
+        if self.arena.0.is_empty() {
+            return 0;
+        }
+        self.payload()
+            .expect("a prepared C++ class-template arena always encodes")
+            .len()
     }
 
     pub(super) fn insert(
@@ -397,67 +357,42 @@ impl PreparedCppTemplates {
         blob_id: i64,
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        let mut parameters = tx.prepare_cached(
-            "INSERT INTO unit_cpp_class_template_parameters
-             (blob_id, unit_key, ordinal, name, kind, variadic, default_present)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )?;
-        for row in &self.parameters {
-            if cancellation.is_cancelled() {
-                return Err(StoreError::new("C++ template publication cancelled"));
-            }
-            parameters.execute(params![
-                blob_id,
-                row.unit_key,
-                usize_to_i64(row.ordinal)?,
-                row.name,
-                row.kind,
-                row.variadic,
-                row.default_present,
-            ])?;
+        if self.arena.0.is_empty() {
+            return Ok(());
         }
-        drop(parameters);
-
-        let mut components = tx.prepare_cached(
-            "INSERT INTO unit_cpp_class_template_alias_components
-             (blob_id, unit_key, ordinal, component) VALUES(?1, ?2, ?3, ?4)",
-        )?;
-        for row in &self.alias_components {
-            components.execute(params![
-                blob_id,
-                row.unit_key,
-                usize_to_i64(row.ordinal)?,
-                row.component,
-            ])?;
+        if cancellation.is_cancelled() {
+            return Err(StoreError::new("C++ template publication cancelled"));
         }
-        drop(components);
+        let payload = self.payload()?;
+        // Nothing reaches the database that the reader would reject.
+        let decoded = decode(&payload)?;
+        assert_eq!(
+            decoded.len(),
+            self.arena.0.len(),
+            "a prepared C++ class-template arena decodes to one template per header"
+        );
+        tx.prepare_cached(
+            "INSERT INTO unit_cpp_class_template_arenas(blob_id, payload_jsonb)
+             VALUES(?1, jsonb(?2))",
+        )?
+        .execute(params![blob_id, payload])?;
+        Ok(())
+    }
+}
 
-        let mut expressions = tx.prepare_cached(
-            "INSERT INTO unit_cpp_class_template_expressions
-             (blob_id, expression_id, unit_key, role, owner_ordinal, text, root_term_id)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )?;
-        for row in &self.expressions {
-            expressions.execute(params![
-                blob_id,
-                row.id,
-                row.unit_key,
-                row.role,
-                usize_to_i64(row.owner_ordinal)?,
-                row.text,
-                row.root_term,
-            ])?;
-        }
-        drop(expressions);
-
-        let mut terms = tx.prepare_cached(
-            "INSERT INTO unit_cpp_class_template_terms
-             (blob_id, term_id, expression_id, parent_term_id, ordinal, kind, text, atom_kind)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
-        for row in &self.terms {
-            terms.execute(params![
-                blob_id,
+impl Arena {
+    fn push_expression(
+        &mut self,
+        unit_key: i64,
+        role: i64,
+        owner_ordinal: usize,
+        expression: &CppTemplateExpression,
+    ) -> Result<()> {
+        let id = usize_to_i64(self.1.len())?;
+        let first_term = usize_to_i64(self.2.len())?;
+        let (root_term, terms) = flatten_template_expression(id, first_term, expression)?;
+        for row in terms {
+            self.2.push(Term(
                 row.id,
                 row.expression,
                 row.parent,
@@ -465,247 +400,124 @@ impl PreparedCppTemplates {
                 row.kind,
                 row.text,
                 row.atom_kind,
-            ])?;
+            ));
         }
-        drop(terms);
-
-        let mut headers = tx.prepare_cached(
-            "INSERT INTO unit_cpp_class_templates
-             (blob_id, unit_key, primary_name, primary_fq_name, alias_global,
-              alias_arguments_present, parameter_count, specialization_argument_count,
-              alias_component_count, alias_argument_count)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        )?;
-        for row in &self.headers {
-            headers.execute(params![
-                blob_id,
-                row.unit_key,
-                row.primary_name,
-                row.primary_fq_name,
-                row.alias_global,
-                row.alias_arguments_present,
-                usize_to_i64(row.parameter_count)?,
-                usize_to_i64(row.specialization_argument_count)?,
-                usize_to_i64(row.alias_component_count)?,
-                usize_to_i64(row.alias_argument_count)?,
-            ])?;
-        }
+        self.1.push(Expression(
+            id,
+            unit_key,
+            role,
+            usize_to_i64(owner_ordinal)?,
+            expression.text.clone(),
+            root_term,
+        ));
         Ok(())
     }
 }
 
-#[derive(Debug)]
-struct RawHeader {
-    unit_key: i64,
-    primary_name: String,
-    primary_fq_name: String,
-    alias_global: Option<bool>,
-    alias_arguments_present: Option<bool>,
-    parameter_count: usize,
-    specialization_argument_count: usize,
-    alias_component_count: usize,
-    alias_argument_count: usize,
+fn corrupt(detail: impl std::fmt::Display) -> StoreError {
+    StoreError::corrupt(format!("C++ class-template arena: {detail}"))
 }
 
-#[derive(Debug)]
-struct RawParameter {
-    ordinal: usize,
-    name: String,
-    kind: i64,
-    variadic: bool,
-    default_present: bool,
-}
-
-#[derive(Default)]
-struct RawBlob {
-    headers: Vec<RawHeader>,
-    parameters: HashMap<i64, Vec<RawParameter>>,
-    alias_components: HashMap<i64, Vec<String>>,
-    expressions: HashMap<i64, (i64, i64, usize, String, i64)>,
-    terms: HashMap<i64, Vec<TemplateTermRow>>,
-}
-
-pub(super) fn read_bulk(
-    conn: &Connection,
-    key: &super::BlobKey,
-    oids: &[String],
-) -> Result<HashMap<String, HashMap<i64, CppTemplateMetadata>>> {
-    let mut blobs: HashMap<String, RawBlob> = HashMap::default();
-    for chunk in oids.chunks(900) {
-        if chunk.is_empty() {
-            continue;
+/// Decodes one arena and enforces everything the retired relational schema
+/// enforced: non-empty payload, ascending unique units, dense ids and ordinals,
+/// enum codes, the alias nullability and count rules, term parent/root/shape
+/// rules, and that every expression and term has its owner.
+fn decode(payload: &str) -> Result<HashMap<i64, CppTemplateMetadata>> {
+    let Arena(headers, expressions, terms) =
+        serde_json::from_str::<Arena>(payload).map_err(corrupt)?;
+    if headers.is_empty() {
+        return Err(corrupt("payload has no templates"));
+    }
+    let mut unit_keys: HashSet<i64> = HashSet::default();
+    let mut previous_unit = None;
+    for header in &headers {
+        if previous_unit.is_some_and(|previous| previous >= header.0) {
+            return Err(corrupt(format!(
+                "unit keys are not strictly ascending at {}",
+                header.0
+            )));
         }
-        let placeholders = chunk_placeholders(chunk);
-        let query = |table: &str, columns: &str, order: &str| {
-            format!(
-                "SELECT keys.blob_oid, {columns} FROM blobs AS keys
-                 JOIN {table} AS facts ON facts.blob_id = keys.id
-                 WHERE keys.lang = ? AND keys.parse_variant = ? AND keys.blob_oid IN ({placeholders})
-                 ORDER BY keys.blob_oid, {order}"
-            )
-        };
-        let parameters = chunk_params(key, chunk);
-
-        let mut statement = conn.prepare_cached(&query(
-            "unit_cpp_class_templates",
-            "facts.unit_key, facts.primary_name, facts.primary_fq_name, facts.alias_global,
-             facts.alias_arguments_present, facts.parameter_count,
-             facts.specialization_argument_count, facts.alias_component_count,
-             facts.alias_argument_count",
-            "facts.unit_key",
-        ))?;
-        let mut rows = statement.query(rusqlite::params_from_iter(parameters.iter()))?;
-        while let Some(row) = rows.next()? {
-            blobs
-                .entry(row.get(0)?)
-                .or_default()
-                .headers
-                .push(RawHeader {
-                    unit_key: row.get(1)?,
-                    primary_name: row.get(2)?,
-                    primary_fq_name: row.get(3)?,
-                    alias_global: row.get(4)?,
-                    alias_arguments_present: row.get(5)?,
-                    parameter_count: row.get(6)?,
-                    specialization_argument_count: row.get(7)?,
-                    alias_component_count: row.get(8)?,
-                    alias_argument_count: row.get(9)?,
-                });
-        }
-        drop(rows);
-        drop(statement);
-
-        let mut statement = conn.prepare_cached(&query(
-            "unit_cpp_class_template_parameters",
-            "facts.unit_key, facts.ordinal, facts.name, facts.kind, facts.variadic,
-             facts.default_present",
-            "facts.unit_key, facts.ordinal",
-        ))?;
-        let mut rows = statement.query(rusqlite::params_from_iter(parameters.iter()))?;
-        while let Some(row) = rows.next()? {
-            blobs
-                .entry(row.get(0)?)
-                .or_default()
-                .parameters
-                .entry(row.get(1)?)
-                .or_default()
-                .push(RawParameter {
-                    ordinal: row.get(2)?,
-                    name: row.get(3)?,
-                    kind: row.get(4)?,
-                    variadic: row.get(5)?,
-                    default_present: row.get(6)?,
-                });
-        }
-        drop(rows);
-        drop(statement);
-
-        let mut statement = conn.prepare_cached(&query(
-            "unit_cpp_class_template_alias_components",
-            "facts.unit_key, facts.component",
-            "facts.unit_key, facts.ordinal",
-        ))?;
-        let mut rows = statement.query(rusqlite::params_from_iter(parameters.iter()))?;
-        while let Some(row) = rows.next()? {
-            blobs
-                .entry(row.get(0)?)
-                .or_default()
-                .alias_components
-                .entry(row.get(1)?)
-                .or_default()
-                .push(row.get(2)?);
-        }
-        drop(rows);
-        drop(statement);
-
-        let mut statement = conn.prepare_cached(&query(
-            "unit_cpp_class_template_expressions",
-            "facts.expression_id, facts.unit_key, facts.role, facts.owner_ordinal,
-             facts.text, facts.root_term_id",
-            "facts.expression_id",
-        ))?;
-        let mut rows = statement.query(rusqlite::params_from_iter(parameters.iter()))?;
-        while let Some(row) = rows.next()? {
-            let oid: String = row.get(0)?;
-            let id = row.get(1)?;
-            if blobs
-                .entry(oid)
-                .or_default()
-                .expressions
-                .insert(
-                    id,
-                    (
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ),
-                )
-                .is_some()
-            {
-                return Err(StoreError::new(
-                    "duplicate C++ class-template expression id",
-                ));
-            }
-        }
-        drop(rows);
-        drop(statement);
-
-        let mut statement = conn.prepare_cached(&query(
-            "unit_cpp_class_template_terms",
-            "facts.term_id, facts.expression_id, facts.parent_term_id, facts.ordinal,
-             facts.kind, facts.text, facts.atom_kind",
-            "facts.term_id",
-        ))?;
-        let mut rows = statement.query(rusqlite::params_from_iter(parameters.iter()))?;
-        while let Some(row) = rows.next()? {
-            let oid: String = row.get(0)?;
-            let expression = row.get(2)?;
-            blobs
-                .entry(oid)
-                .or_default()
-                .terms
-                .entry(expression)
-                .or_default()
-                .push(TemplateTermRow {
-                    id: row.get(1)?,
-                    expression,
-                    parent: row.get(3)?,
-                    ordinal: row.get(4)?,
-                    kind: row.get(5)?,
-                    text: row.get(6)?,
-                    atom_kind: row.get(7)?,
-                });
-        }
+        previous_unit = Some(header.0);
+        unit_keys.insert(header.0);
     }
 
-    blobs
-        .into_iter()
-        .map(|(oid, raw)| Ok((oid, hydrate_blob(raw)?)))
-        .collect()
-}
-
-fn hydrate_blob(mut raw: RawBlob) -> Result<HashMap<i64, CppTemplateMetadata>> {
-    let mut expressions: HashMap<(i64, i64), Vec<(usize, CppTemplateExpression)>> =
-        HashMap::default();
-    for (expression_id, (unit_key, role, owner, text, root)) in raw.expressions {
-        let term_rows = raw
-            .terms
-            .remove(&expression_id)
-            .ok_or_else(|| StoreError::new("C++ class-template expression has no terms"))?;
-        expressions.entry((unit_key, role)).or_default().push((
-            owner,
-            CppTemplateExpression {
+    let mut terms_by_expression: HashMap<i64, Vec<TemplateTermRow>> = HashMap::default();
+    for (index, Term(id, expression, parent, ordinal, kind, text, atom_kind)) in
+        terms.into_iter().enumerate()
+    {
+        if id != usize_to_i64(index)? {
+            return Err(corrupt(format!("term id {id} is not its index {index}")));
+        }
+        if expression < 0 {
+            return Err(corrupt(format!("term {id} has negative expression id")));
+        }
+        let ordinal = usize::try_from(ordinal)
+            .map_err(|_| corrupt(format!("term {id} has negative ordinal {ordinal}")))?;
+        if parent.is_none() && ordinal != 0 {
+            return Err(corrupt(format!("root term {id} has ordinal {ordinal}")));
+        }
+        if parent.is_some_and(|parent| parent < 0 || parent >= id) {
+            return Err(corrupt(format!(
+                "term {id} parent {parent:?} is not earlier"
+            )));
+        }
+        terms_by_expression
+            .entry(expression)
+            .or_default()
+            .push(TemplateTermRow {
+                id,
+                expression,
+                parent,
+                ordinal,
+                kind,
                 text,
-                term: build_template_term(term_rows, root)?,
-            },
-        ));
+                atom_kind,
+            });
     }
-    if !raw.terms.is_empty() {
-        return Err(StoreError::new("orphan C++ class-template terms"));
+
+    let mut by_unit_role: HashMap<(i64, i64), Vec<(usize, CppTemplateExpression)>> =
+        HashMap::default();
+    for (index, Expression(id, unit_key, role, owner, text, root)) in
+        expressions.into_iter().enumerate()
+    {
+        if id != usize_to_i64(index)? {
+            return Err(corrupt(format!(
+                "expression id {id} is not its index {index}"
+            )));
+        }
+        if !(ROLE_PARAMETER_DEFAULT..=ROLE_ALIAS_ARGUMENT).contains(&role) {
+            return Err(corrupt(format!("expression {id} has role {role}")));
+        }
+        let owner = usize::try_from(owner).map_err(|_| {
+            corrupt(format!(
+                "expression {id} has negative owner ordinal {owner}"
+            ))
+        })?;
+        if !unit_keys.contains(&unit_key) {
+            return Err(corrupt(format!(
+                "expression {id} names unknown unit {unit_key}"
+            )));
+        }
+        if root < 0 {
+            return Err(corrupt(format!("expression {id} has negative root term")));
+        }
+        let rows = terms_by_expression
+            .remove(&id)
+            .ok_or_else(|| corrupt(format!("expression {id} has no terms")))?;
+        let term = build_template_term(rows, root).map_err(corrupt)?;
+        by_unit_role
+            .entry((unit_key, role))
+            .or_default()
+            .push((owner, CppTemplateExpression { text, term }));
     }
-    for ((_, role), values) in &mut expressions {
+    if !terms_by_expression.is_empty() {
+        let mut orphans: Vec<_> = terms_by_expression.keys().copied().collect();
+        orphans.sort_unstable();
+        return Err(corrupt(format!(
+            "terms name missing expressions {orphans:?}"
+        )));
+    }
+    for ((unit_key, role), values) in &mut by_unit_role {
         values.sort_unstable_by_key(|(ordinal, _)| *ordinal);
         if *role == ROLE_PARAMETER_DEFAULT {
             // A default's owner ordinal is its parameter's ordinal, and only
@@ -714,151 +526,148 @@ fn hydrate_blob(mut raw: RawBlob) -> Result<HashMap<i64, CppTemplateMetadata>> {
             // parameter walk below pairs each default with the parameter that
             // declared `default_present`.
             if values.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-                return Err(StoreError::new(
-                    "repeated C++ class-template parameter default ordinals",
-                ));
+                return Err(corrupt(format!(
+                    "unit {unit_key} repeats a parameter default ordinal"
+                )));
             }
         } else if values
             .iter()
             .enumerate()
             .any(|(expected, (actual, _))| expected != *actual)
         {
-            return Err(StoreError::new(
-                "non-dense C++ class-template expression ordinals",
-            ));
+            return Err(corrupt(format!(
+                "unit {unit_key} role {role} expression ordinals are not dense"
+            )));
         }
     }
 
     let mut result = HashMap::default();
-    for header in raw.headers {
-        let parameters = raw.parameters.remove(&header.unit_key).unwrap_or_default();
-        if parameters.len() != header.parameter_count
-            || parameters
-                .iter()
-                .enumerate()
-                .any(|(expected, row)| expected != row.ordinal)
-        {
-            return Err(StoreError::new(
-                "invalid C++ class-template parameter count",
-            ));
-        }
-        let mut defaults = expressions
-            .remove(&(header.unit_key, ROLE_PARAMETER_DEFAULT))
+    for Header(unit_key, primary_name, primary_fq_name, parameters, alias) in headers {
+        let mut defaults = by_unit_role
+            .remove(&(unit_key, ROLE_PARAMETER_DEFAULT))
             .unwrap_or_default()
             .into_iter()
             .peekable();
         let parameters = parameters
             .into_iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(ordinal, Parameter(name, kind, variadic, default_present))| {
                 let default = if defaults
                     .peek()
-                    .is_some_and(|(ordinal, _)| *ordinal == row.ordinal)
+                    .is_some_and(|(owner, _)| *owner == ordinal)
                 {
                     Some(defaults.next().expect("peeked default exists").1)
                 } else {
                     None
                 };
-                if row.default_present != default.is_some() {
-                    return Err(StoreError::new(
-                        "invalid C++ class-template parameter default",
-                    ));
+                if default_present != default.is_some() {
+                    return Err(corrupt(format!(
+                        "unit {unit_key} parameter {ordinal} default flag disagrees with its expression"
+                    )));
                 }
-                let kind = match row.kind {
+                let kind = match kind {
                     0 => CppTemplateParameterKind::Type,
                     1 => CppTemplateParameterKind::Value,
                     2 => CppTemplateParameterKind::Template,
                     value => {
-                        return Err(StoreError::new(format!(
-                            "invalid C++ class-template parameter kind {value}"
+                        return Err(corrupt(format!(
+                            "unit {unit_key} parameter {ordinal} has kind {value}"
                         )));
                     }
                 };
                 Ok(CppTemplateParameterMetadata {
-                    name: row.name,
+                    name,
                     kind,
-                    variadic: row.variadic,
+                    variadic,
                     default,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
         if defaults.next().is_some() {
-            return Err(StoreError::new(
-                "orphan C++ class-template parameter defaults",
-            ));
+            return Err(corrupt(format!(
+                "unit {unit_key} has a default for a missing parameter"
+            )));
         }
-        let specialization_arguments = expressions
-            .remove(&(header.unit_key, ROLE_SPECIALIZATION_ARGUMENT))
+        let specialization_arguments = by_unit_role
+            .remove(&(unit_key, ROLE_SPECIALIZATION_ARGUMENT))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, expression)| expression)
+            .collect();
+        let alias_arguments = by_unit_role
+            .remove(&(unit_key, ROLE_ALIAS_ARGUMENT))
             .unwrap_or_default()
             .into_iter()
             .map(|(_, expression)| expression)
             .collect::<Vec<_>>();
-        if specialization_arguments.len() != header.specialization_argument_count {
-            return Err(StoreError::new("invalid C++ specialization argument count"));
-        }
-        let alias_components = raw
-            .alias_components
-            .remove(&header.unit_key)
-            .unwrap_or_default();
-        if alias_components.len() != header.alias_component_count {
-            return Err(StoreError::new(
-                "invalid C++ template alias component count",
-            ));
-        }
-        let alias_arguments = expressions
-            .remove(&(header.unit_key, ROLE_ALIAS_ARGUMENT))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, expression)| expression)
-            .collect::<Vec<_>>();
-        if alias_arguments.len() != header.alias_argument_count {
-            return Err(StoreError::new("invalid C++ template alias argument count"));
-        }
-        let alias_target = match (header.alias_global, header.alias_arguments_present) {
-            (None, None) if alias_components.is_empty() && alias_arguments.is_empty() => None,
-            (None, None) => {
-                return Err(StoreError::new(
-                    "absent C++ template alias has relational children",
-                ));
+        let alias_target = match alias {
+            None if alias_arguments.is_empty() => None,
+            None => {
+                return Err(corrupt(format!(
+                    "unit {unit_key} has alias arguments without an alias"
+                )));
             }
-            (Some(global), Some(true)) => Some(CppTemplateAliasTargetMetadata {
-                components: alias_components,
+            Some(Alias(global, true, components)) => Some(CppTemplateAliasTargetMetadata {
+                components,
                 global,
                 arguments: Some(alias_arguments),
             }),
-            (Some(global), Some(false)) if alias_arguments.is_empty() => {
+            Some(Alias(global, false, components)) if alias_arguments.is_empty() => {
                 Some(CppTemplateAliasTargetMetadata {
-                    components: alias_components,
+                    components,
                     global,
                     arguments: None,
                 })
             }
-            (Some(_), Some(false)) => {
-                return Err(StoreError::new(
-                    "C++ template alias without arguments has argument rows",
-                ));
+            Some(Alias(_, false, _)) => {
+                return Err(corrupt(format!(
+                    "unit {unit_key} alias without arguments has argument expressions"
+                )));
             }
-            _ => return Err(StoreError::new("inconsistent C++ template alias presence")),
         };
-        if result
-            .insert(
-                header.unit_key,
-                CppTemplateMetadata {
-                    primary_name: header.primary_name,
-                    primary_fq_name: header.primary_fq_name,
-                    parameters,
-                    specialization_arguments,
-                    alias_target,
-                },
-            )
-            .is_some()
-        {
-            return Err(StoreError::new("duplicate C++ class-template unit"));
+        result.insert(
+            unit_key,
+            CppTemplateMetadata {
+                primary_name,
+                primary_fq_name,
+                parameters,
+                specialization_arguments,
+                alias_target,
+            },
+        );
+    }
+    debug_assert!(
+        by_unit_role.is_empty(),
+        "every expression names a header unit and a role handled above"
+    );
+    Ok(result)
+}
+
+pub(super) fn read_bulk(
+    conn: &Connection,
+    key: &super::BlobKey,
+    oids: &[String],
+) -> Result<HashMap<String, HashMap<i64, CppTemplateMetadata>>> {
+    let mut blobs = HashMap::default();
+    for chunk in oids.chunks(900) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders = chunk_placeholders(chunk);
+        let parameters = chunk_params(key, chunk);
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT keys.blob_oid, json(facts.payload_jsonb) FROM blobs AS keys
+             JOIN unit_cpp_class_template_arenas AS facts ON facts.blob_id = keys.id
+             WHERE keys.lang = ? AND keys.parse_variant = ? AND keys.blob_oid IN ({placeholders})"
+        ))?;
+        let mut rows = statement.query(rusqlite::params_from_iter(parameters.iter()))?;
+        while let Some(row) = rows.next()? {
+            let oid: String = row.get(0)?;
+            let payload: String = row.get(1)?;
+            blobs.insert(oid, decode(&payload)?);
         }
     }
-    if !raw.parameters.is_empty() || !raw.alias_components.is_empty() || !expressions.is_empty() {
-        return Err(StoreError::new("orphan C++ class-template rows"));
-    }
-    Ok(result)
+    Ok(blobs)
 }
 
 pub(super) fn map_for_file(
@@ -881,7 +690,7 @@ pub(super) fn map_for_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brokk_bifrost_core::analyzer::model::CppTemplateTerm;
+    use serde_json::{Value, json};
 
     fn parameter_row(expression: i64, ordinal: usize) -> TemplateTermRow {
         TemplateTermRow {
@@ -925,22 +734,444 @@ mod tests {
         assert!(build_template_term(rows, 0).is_err());
     }
 
-    #[test]
-    fn expression_round_trip_is_iterative_and_lossless() {
-        let expression = CppTemplateExpression {
-            text: "Wrap<T, 4>".into(),
-            term: CppTemplateTerm::Node {
+    fn expression(text: &str, term: CppTemplateTerm) -> CppTemplateExpression {
+        CppTemplateExpression {
+            text: text.into(),
+            term,
+        }
+    }
+
+    fn atom(kind: &str, text: &str) -> CppTemplateTerm {
+        CppTemplateTerm::Atom {
+            kind: kind.into(),
+            text: text.into(),
+        }
+    }
+
+    fn wrapped() -> CppTemplateExpression {
+        expression(
+            "Wrap<T, 4>",
+            CppTemplateTerm::Node {
                 kind: "template_type".into(),
                 children: vec![
                     CppTemplateTerm::Parameter("T".into()),
-                    CppTemplateTerm::Atom {
-                        kind: "number_literal".into(),
-                        text: "4".into(),
+                    atom("number_literal", "4"),
+                    CppTemplateTerm::Node {
+                        kind: "empty_pack".into(),
+                        children: Vec::new(),
                     },
                 ],
             },
-        };
+        )
+    }
+
+    #[test]
+    fn expression_round_trip_is_iterative_and_lossless() {
+        let expression = wrapped();
         let (root, rows) = flatten_template_expression(7, 11, &expression).unwrap();
         assert_eq!(build_template_term(rows, root).unwrap(), expression.term);
+    }
+
+    fn complex_metadata() -> Vec<(i64, CppTemplateMetadata)> {
+        // Defaults on parameters 0 and 2 only: the default set is sparse.
+        let primary = CppTemplateMetadata {
+            primary_name: "Box".into(),
+            primary_fq_name: "ns::Box".into(),
+            parameters: vec![
+                CppTemplateParameterMetadata {
+                    name: "T".into(),
+                    kind: CppTemplateParameterKind::Type,
+                    variadic: false,
+                    default: Some(expression("int", atom("primitive_type", "int"))),
+                },
+                CppTemplateParameterMetadata {
+                    name: "N".into(),
+                    kind: CppTemplateParameterKind::Value,
+                    variadic: false,
+                    default: None,
+                },
+                CppTemplateParameterMetadata {
+                    name: "Rest".into(),
+                    kind: CppTemplateParameterKind::Template,
+                    variadic: true,
+                    default: Some(wrapped()),
+                },
+            ],
+            specialization_arguments: Vec::new(),
+            alias_target: None,
+        };
+        let specialization = CppTemplateMetadata {
+            primary_name: "Box".into(),
+            primary_fq_name: "ns::Box\"quoted\"\\\u{1}\u{e9}\u{1f600}".into(),
+            parameters: Vec::new(),
+            specialization_arguments: vec![
+                wrapped(),
+                expression("int", atom("primitive_type", "int")),
+            ],
+            alias_target: Some(CppTemplateAliasTargetMetadata {
+                components: vec!["ns".into(), "Other".into()],
+                global: true,
+                arguments: Some(vec![wrapped()]),
+            }),
+        };
+        let alias_without_arguments = CppTemplateMetadata {
+            primary_name: "Alias".into(),
+            primary_fq_name: "ns::Alias".into(),
+            parameters: Vec::new(),
+            specialization_arguments: Vec::new(),
+            alias_target: Some(CppTemplateAliasTargetMetadata {
+                components: vec!["Plain".into()],
+                global: false,
+                arguments: None,
+            }),
+        };
+        let alias_with_empty_arguments = CppTemplateMetadata {
+            primary_name: "Empty".into(),
+            primary_fq_name: "ns::Empty".into(),
+            parameters: Vec::new(),
+            specialization_arguments: Vec::new(),
+            alias_target: Some(CppTemplateAliasTargetMetadata {
+                components: Vec::new(),
+                global: false,
+                arguments: Some(Vec::new()),
+            }),
+        };
+        vec![
+            (40, specialization),
+            (3, primary),
+            (900, alias_without_arguments),
+            (901, alias_with_empty_arguments),
+        ]
+    }
+
+    #[test]
+    fn arena_round_trips_every_template_shape_through_jsonb() {
+        let metadata = complex_metadata();
+        let prepared =
+            PreparedCppTemplates::prepare_keyed(metadata.iter().map(|(k, m)| (*k, m)).collect())
+                .unwrap();
+        assert_eq!(prepared.header_count(), 1);
+        assert_eq!(prepared.logical_rows(), 1);
+        let payload = prepared.payload().unwrap();
+        assert_eq!(prepared.payload_bytes(), payload.len());
+
+        // The stored form is what SQLite hands back for json(jsonb(text)).
+        let conn = Connection::open_in_memory().unwrap();
+        let stored: String = conn
+            .query_row("SELECT json(jsonb(?1))", [&payload], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, payload);
+
+        let decoded = decode(&stored).unwrap();
+        assert_eq!(decoded.len(), metadata.len());
+        for (key, expected) in &metadata {
+            assert_eq!(decoded.get(key), Some(expected), "unit {key}");
+        }
+        // Preparation order does not matter: headers are sorted by unit key.
+        let mut reversed = metadata.iter().map(|(k, m)| (*k, m)).collect::<Vec<_>>();
+        reversed.reverse();
+        assert_eq!(
+            PreparedCppTemplates::prepare_keyed(reversed).unwrap(),
+            prepared
+        );
+    }
+
+    #[test]
+    fn no_templates_prepare_no_row() {
+        let prepared = PreparedCppTemplates::prepare_keyed(Vec::new()).unwrap();
+        assert_eq!(prepared.header_count(), 0);
+        assert_eq!(prepared.logical_rows(), 0);
+        assert_eq!(prepared.payload_bytes(), 0);
+    }
+
+    /// One template with a defaulted and a plain parameter, a specialization
+    /// argument and an alias with arguments, each expression one atom.
+    fn valid() -> Value {
+        json!([
+            [[
+                3,
+                "Box",
+                "ns::Box",
+                [["T", 0, false, true], ["N", 1, false, false]],
+                [true, true, ["A"]]
+            ]],
+            [
+                [0, 3, 0, 0, "int", 0],
+                [1, 3, 1, 0, "T", 1],
+                [2, 3, 2, 0, "x", 2]
+            ],
+            [
+                [0, 0, null, 0, 1, "int", "type_identifier"],
+                [1, 1, null, 0, 0, "T", null],
+                [2, 2, null, 0, 1, "x", "identifier"]
+            ]
+        ])
+    }
+
+    #[test]
+    fn the_fixture_arena_decodes() {
+        let decoded = decode(&valid().to_string()).unwrap();
+        let template = &decoded[&3];
+        assert_eq!(template.parameters.len(), 2);
+        assert!(template.parameters[0].default.is_some());
+        assert_eq!(template.specialization_arguments.len(), 1);
+        assert_eq!(
+            template
+                .alias_target
+                .as_ref()
+                .unwrap()
+                .arguments
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_reader_rejects_every_arena_the_retired_schema_rejected() {
+        type CorruptArena = Box<dyn Fn(&mut Value)>;
+        let cases: Vec<(&str, CorruptArena)> = vec![
+            ("no headers", Box::new(|v: &mut Value| v[0] = json!([]))),
+            (
+                "extra top-level element",
+                Box::new(|v: &mut Value| v.as_array_mut().unwrap().push(json!([]))),
+            ),
+            (
+                "missing top-level element",
+                Box::new(|v: &mut Value| *v = json!([v[0].clone(), v[1].clone()])),
+            ),
+            (
+                "duplicate unit key",
+                Box::new(|v: &mut Value| {
+                    let header = v[0][0].clone();
+                    v[0].as_array_mut().unwrap().push(header);
+                }),
+            ),
+            (
+                "descending unit keys",
+                Box::new(|v: &mut Value| {
+                    let mut header = v[0][0].clone();
+                    header[0] = json!(2);
+                    v[0].as_array_mut().unwrap().push(header);
+                }),
+            ),
+            (
+                "parameter kind 3",
+                Box::new(|v: &mut Value| v[0][0][3][1][1] = json!(3)),
+            ),
+            (
+                "parameter kind -1",
+                Box::new(|v: &mut Value| v[0][0][3][1][1] = json!(-1)),
+            ),
+            (
+                "variadic as integer",
+                Box::new(|v: &mut Value| v[0][0][3][1][2] = json!(1)),
+            ),
+            (
+                "default flag without expression",
+                Box::new(|v: &mut Value| v[0][0][3][1][3] = json!(true)),
+            ),
+            (
+                "expression without default flag",
+                Box::new(|v: &mut Value| v[0][0][3][0][3] = json!(false)),
+            ),
+            (
+                "default for missing parameter",
+                Box::new(|v: &mut Value| {
+                    v[0][0][3][0][3] = json!(false);
+                    v[1][0][3] = json!(5);
+                }),
+            ),
+            (
+                "expression role 3",
+                Box::new(|v: &mut Value| v[1][0][2] = json!(3)),
+            ),
+            (
+                "expression role -1",
+                Box::new(|v: &mut Value| v[1][0][2] = json!(-1)),
+            ),
+            (
+                "expression unknown unit",
+                Box::new(|v: &mut Value| v[1][1][1] = json!(4)),
+            ),
+            (
+                "expression id not index",
+                Box::new(|v: &mut Value| v[1][1][0] = json!(5)),
+            ),
+            (
+                "negative owner ordinal",
+                Box::new(|v: &mut Value| v[1][1][3] = json!(-1)),
+            ),
+            (
+                "non-dense specialization ordinal",
+                Box::new(|v: &mut Value| v[1][1][3] = json!(1)),
+            ),
+            (
+                "negative root term",
+                Box::new(|v: &mut Value| v[1][0][5] = json!(-1)),
+            ),
+            (
+                "root names another expression's term",
+                Box::new(|v: &mut Value| v[1][0][5] = json!(1)),
+            ),
+            (
+                "root names missing term",
+                Box::new(|v: &mut Value| v[1][0][5] = json!(9)),
+            ),
+            (
+                "expression without terms",
+                Box::new(|v: &mut Value| v[2].as_array_mut().unwrap().truncate(2)),
+            ),
+            (
+                "terms without expression",
+                Box::new(|v: &mut Value| {
+                    v[2].as_array_mut()
+                        .unwrap()
+                        .push(json!([3, 9, null, 0, 1, "y", "identifier"]));
+                }),
+            ),
+            (
+                "term id not index",
+                Box::new(|v: &mut Value| v[2][1][0] = json!(7)),
+            ),
+            (
+                "term parent is itself",
+                Box::new(|v: &mut Value| v[2][1][2] = json!(1)),
+            ),
+            (
+                "term parent is later",
+                Box::new(|v: &mut Value| v[2][0][2] = json!(2)),
+            ),
+            (
+                "negative term parent",
+                Box::new(|v: &mut Value| v[2][1][2] = json!(-1)),
+            ),
+            (
+                "root term with ordinal",
+                Box::new(|v: &mut Value| v[2][0][3] = json!(1)),
+            ),
+            (
+                "negative term ordinal",
+                Box::new(|v: &mut Value| v[2][0][3] = json!(-1)),
+            ),
+            (
+                "term kind 3",
+                Box::new(|v: &mut Value| v[2][0][4] = json!(3)),
+            ),
+            (
+                "atom without kind",
+                Box::new(|v: &mut Value| v[2][0][6] = json!(null)),
+            ),
+            (
+                "atom without text",
+                Box::new(|v: &mut Value| v[2][0][5] = json!(null)),
+            ),
+            (
+                "parameter term with atom kind",
+                Box::new(|v: &mut Value| v[2][1][6] = json!("x")),
+            ),
+            (
+                "parameter term without text",
+                Box::new(|v: &mut Value| v[2][1][5] = json!(null)),
+            ),
+            (
+                "node term with text",
+                Box::new(|v: &mut Value| {
+                    v[2][0][4] = json!(2);
+                    v[2][0][5] = json!("int");
+                }),
+            ),
+            (
+                "node term without kind",
+                Box::new(|v: &mut Value| {
+                    v[2][0][4] = json!(2);
+                    v[2][0][5] = json!(null);
+                    v[2][0][6] = json!(null);
+                }),
+            ),
+            (
+                "second root in one expression",
+                Box::new(|v: &mut Value| {
+                    v[2].as_array_mut()
+                        .unwrap()
+                        .push(json!([3, 0, null, 0, 1, "y", "identifier"]));
+                }),
+            ),
+            (
+                "child attached to a leaf",
+                Box::new(|v: &mut Value| {
+                    v[2].as_array_mut()
+                        .unwrap()
+                        .push(json!([3, 0, 0, 0, 1, "y", "identifier"]));
+                }),
+            ),
+            (
+                "duplicate child ordinal",
+                Box::new(|v: &mut Value| {
+                    v[2][0][4] = json!(2);
+                    v[2][0][5] = json!(null);
+                    v[2].as_array_mut()
+                        .unwrap()
+                        .push(json!([3, 0, 0, 0, 1, "y", "identifier"]));
+                    v[2].as_array_mut()
+                        .unwrap()
+                        .push(json!([4, 0, 0, 0, 1, "z", "identifier"]));
+                }),
+            ),
+            (
+                "non-dense child ordinals",
+                Box::new(|v: &mut Value| {
+                    v[2][0][4] = json!(2);
+                    v[2][0][5] = json!(null);
+                    v[2].as_array_mut()
+                        .unwrap()
+                        .push(json!([3, 0, 0, 1, 1, "y", "identifier"]));
+                }),
+            ),
+            (
+                "alias without arguments has argument expressions",
+                Box::new(|v: &mut Value| v[0][0][4][1] = json!(false)),
+            ),
+            (
+                "absent alias has argument expressions",
+                Box::new(|v: &mut Value| v[0][0][4] = json!(null)),
+            ),
+            (
+                "alias flag not boolean",
+                Box::new(|v: &mut Value| v[0][0][4][0] = json!(1)),
+            ),
+            (
+                "alias with too few elements",
+                Box::new(|v: &mut Value| v[0][0][4] = json!([true, true])),
+            ),
+            (
+                "header with too few elements",
+                Box::new(|v: &mut Value| v[0][0].as_array_mut().unwrap().truncate(4)),
+            ),
+            (
+                "unit key as float",
+                Box::new(|v: &mut Value| v[0][0][0] = json!(3.5)),
+            ),
+            (
+                "unit key as text",
+                Box::new(|v: &mut Value| v[0][0][0] = json!("3")),
+            ),
+        ];
+        for (label, edit) in cases {
+            let mut value = valid();
+            edit(&mut value);
+            let error = decode(&value.to_string())
+                .expect_err(&format!("{label}: the reader must reject the arena"));
+            assert!(error.is_corrupt(), "{label}: {error}");
+        }
+        for (label, payload) in [
+            ("empty text", ""),
+            ("empty array", "[]"),
+            ("not an array", "{}"),
+        ] {
+            let error = decode(payload).expect_err(label);
+            assert!(error.is_corrupt(), "{label}: {error}");
+        }
     }
 }

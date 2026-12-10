@@ -1,10 +1,9 @@
 use crate::CancellationToken;
-use crate::analyzer::store::file_state::FileState;
-use crate::analyzer::store::resolution_producer_tests::producer_test_support::*;
-use crate::analyzer::store::*;
-use crate::analyzer::store_bridge::AnalyzerStoreEngineExt;
 use crate::analyzer::tree_sitter_analyzer::LanguageAdapter;
 use crate::hash::HashMap;
+use brokk_bifrost_store::analyzer::store::file_state::FileState;
+use brokk_bifrost_store::analyzer::store::resolution_producer_tests::producer_test_support::*;
+use brokk_bifrost_store::analyzer::store::*;
 use git2::Oid;
 use std::sync::Arc;
 #[doc(hidden)]
@@ -15,16 +14,21 @@ pub fn prepare_with_adapter<A: LanguageAdapter>(
     required_projections: &[String],
     adapter: &A,
 ) -> PreparedParsedBlob {
-    let file = crate::analyzer::store::test_blob_file();
+    let file = brokk_bifrost_store::analyzer::store::test_blob_file();
     let syntax = crate::analyzer::tree_sitter_analyzer::reparse_retained_source(
-        adapter, &file, &state, None,
+        adapter,
+        &file,
+        &state,
+        Some(oid),
+        None,
     );
     let syntax = match syntax {
-        crate::analyzer::store::file_state::PreparedSyntaxPreparation::Complete(Some(tree)) => tree,
+        brokk_bifrost_store::analyzer::store::file_state::PreparedSyntaxPreparation::Complete(
+            Some(tree),
+        ) => tree,
         _ => panic!("test source must parse within its budget"),
     };
-    match AnalyzerStore::prepare_parsed_blob_at_generations(
-        &file,
+    match prepare_parsed_blob_at_generations(
         &syntax,
         &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, PRIMARY),
         generations,
@@ -32,9 +36,6 @@ pub fn prepare_with_adapter<A: LanguageAdapter>(
         state,
         required_projections,
         &CancellationToken::default(),
-        &cache_budget::StoreCacheBudget::new(
-            &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
-        ),
     )
     .expect("prepare combined parsed and resolution bundle")
     {

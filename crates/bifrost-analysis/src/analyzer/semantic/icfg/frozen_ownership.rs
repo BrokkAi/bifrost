@@ -37,11 +37,13 @@ use crate::analyzer::semantic::{
     DispatchReadUnattributedReason, DispatchResult, EvidenceCompleteness, EvidenceHandle,
     IcfgExitProfile, IcfgProvider, IcfgProviderBehaviorIdentity, IcfgSnapshot, IcfgSnapshotLimits,
     OracleCallContext, OracleLimits, ProcedureHandle, ProgramPointHandle, ProofStatus,
-    SemanticArtifactCollector, SemanticArtifactKey, SemanticBudget, SemanticBudgetExceeded,
-    SemanticCapability, SemanticOutcome, SemanticProviderError, SemanticRequest, SemanticWork,
-    StableDigest, WorkspaceSemanticOracle,
+    ReceiverPassing, SemanticArtifactCollector, SemanticArtifactKey, SemanticBudget,
+    SemanticBudgetExceeded, SemanticCapability, SemanticOutcome, SemanticProviderError,
+    SemanticRequest, SemanticWork, StableDigest, UnknownReceiverPassing, WorkspaceSemanticOracle,
 };
-use crate::analyzer::semantic_model::{ActiveSemanticModelSnapshot, ProcedureSummaryMemberKey};
+use crate::analyzer::semantic_model::{
+    ActiveSemanticModelSnapshot, ProcedureSummaryMemberKey, SemanticModelInput,
+};
 use crate::analyzer::{AnalyzerQueryScope, WorkspaceAnalyzer};
 use crate::hash::{HashMap, HashSet};
 
@@ -51,9 +53,8 @@ use super::{
     charge_call_transfer_projection, completeness_reason_bytes, compute_exit_profile_read_only,
     deferred_boundary_provenance, deferred_invocation_kind, dispatch_read_attribution,
     materialize_icfg_snapshot, observed_icfg_stop, record_artifact_read_for_workspace,
-    record_dispatch_read, record_dispatch_read_attribution, scoped_call_evaluation_gaps,
-    semantic_locator_work, supports_authored_normal_continuation_absence,
-    weaken_call_transfer_outcome,
+    record_dispatch_read, record_dispatch_read_attribution, semantic_locator_work,
+    supports_authored_normal_continuation_absence, weaken_call_transfer_outcome,
 };
 
 const INCOMPLETE_OWNERSHIP_EDGE_REASON: &str =
@@ -160,18 +161,15 @@ enum Phase1Lookup {
 /// onto a different workspace or active semantic model snapshot.
 pub struct Phase1ClosureOwnershipBuilder<'a> {
     workspace: &'a WorkspaceAnalyzer,
-    active_models: Option<Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: SemanticModelInput,
     entries: HashMap<DurableProcedureKey, FrozenClosureSelection>,
 }
 
 impl<'a> Phase1ClosureOwnershipBuilder<'a> {
-    pub fn new(
-        workspace: &'a WorkspaceAnalyzer,
-        active_models: Option<Arc<ActiveSemanticModelSnapshot>>,
-    ) -> Self {
+    pub fn new(workspace: &'a WorkspaceAnalyzer, semantic_model_input: SemanticModelInput) -> Self {
         Self {
             workspace,
-            active_models,
+            semantic_model_input,
             entries: HashMap::default(),
         }
     }
@@ -181,7 +179,11 @@ impl<'a> Phase1ClosureOwnershipBuilder<'a> {
     }
 
     pub fn active_models(&self) -> Option<&Arc<ActiveSemanticModelSnapshot>> {
-        self.active_models.as_ref()
+        self.semantic_model_input.snapshot()
+    }
+
+    pub fn semantic_model_input(&self) -> &SemanticModelInput {
+        &self.semantic_model_input
     }
 
     /// Perform one Phase-1 ownership selection using a short-lived borrow of
@@ -214,7 +216,7 @@ impl<'a> Phase1ClosureOwnershipBuilder<'a> {
             });
         }
         let (key, incoming_mat_id) = native_procedure_lookup_key(procedure);
-        let (workspace, active_models, lookup) = {
+        let (workspace, semantic_model_input, lookup) = {
             let builder = cell.borrow();
             let lookup = match builder.entries.get(&key) {
                 Some(entry) if entry.matches_lookup(procedure, incoming_mat_id) => {
@@ -223,7 +225,11 @@ impl<'a> Phase1ClosureOwnershipBuilder<'a> {
                 Some(_) => Phase1Lookup::MaterializationConflict,
                 None => Phase1Lookup::Miss,
             };
-            (builder.workspace, builder.active_models.clone(), lookup)
+            (
+                builder.workspace,
+                builder.semantic_model_input.clone(),
+                lookup,
+            )
         };
         let observe_artifact = |handle: &ProcedureHandle, request: &SemanticRequest<'_>| {
             if let Some(collector) = request.artifact_collector() {
@@ -283,11 +289,16 @@ impl<'a> Phase1ClosureOwnershipBuilder<'a> {
             Phase1Lookup::Miss => {
                 let (result, receipt) =
                     QueryReadReceipt::capture_deferred(workspace.analyzer(), || {
-                        let _model_scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+                        let _model_scope = AnalyzerQueryScope::with_semantic_model_input(
                             workspace.analyzer(),
-                            active_models.clone(),
+                            semantic_model_input.clone(),
                         );
-                        selector(workspace, procedure, request)
+                        // Join the selection's refusals while this capture is
+                        // open, so its ledger sees their verdict.
+                        let judged =
+                            request.judged(|request| selector(workspace, procedure, request));
+                        workspace.analyzer().join_reuse_verdict(judged.reuse);
+                        judged.value
                     });
                 // Replay captured deferred reads unconditionally BEFORE
                 // unwrapping `result` so even `Err` paths preserve observed
@@ -422,7 +433,7 @@ impl<'a> Phase1ClosureOwnershipBuilder<'a> {
 
         Arc::new(FrozenClosureOwnershipTable::from_verified_parts(
             self.workspace,
-            self.active_models,
+            self.semantic_model_input,
             mounted_entries,
             complete_mounted_bindings,
             semantic_budget,
@@ -467,7 +478,7 @@ impl<'a> Phase1ClosureOwnershipBuilder<'a> {
 /// [`Phase1ClosureOwnershipBuilder::freeze`].
 pub struct FrozenClosureOwnershipTable<'a> {
     workspace: &'a WorkspaceAnalyzer,
-    active_models: Option<Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: SemanticModelInput,
     entries: HashMap<DurableProcedureKey, FrozenClosureSelection>,
     complete_mounted_bindings:
         HashSet<(ExactProcedureIdentity, CallSiteId, ExactProcedureIdentity)>,
@@ -494,7 +505,7 @@ impl<'a> FrozenClosureOwnershipTable<'a> {
     /// bindings into a transitively immutable table.
     fn from_verified_parts(
         workspace: &'a WorkspaceAnalyzer,
-        active_models: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
         mut entries: HashMap<DurableProcedureKey, FrozenClosureSelection>,
         complete_mounted_bindings: HashSet<(
             ExactProcedureIdentity,
@@ -541,7 +552,7 @@ impl<'a> FrozenClosureOwnershipTable<'a> {
         semantic_budget.charge_work(retain_work);
 
         let fingerprint = compute_table_fingerprint(
-            active_models.as_deref(),
+            semantic_model_input.snapshot().map(Arc::as_ref),
             &entries,
             &complete_mounted_bindings,
         );
@@ -550,7 +561,7 @@ impl<'a> FrozenClosureOwnershipTable<'a> {
 
         Self {
             workspace,
-            active_models,
+            semantic_model_input,
             entries,
             complete_mounted_bindings,
             fingerprint,
@@ -563,7 +574,7 @@ impl<'a> FrozenClosureOwnershipTable<'a> {
     #[doc(hidden)]
     pub fn new_for_test(
         workspace: &'a WorkspaceAnalyzer,
-        active_models: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
         entries: HashMap<DurableProcedureKey, FrozenClosureSelection>,
         complete_mounted_bindings: HashSet<(
             ExactProcedureIdentity,
@@ -574,7 +585,7 @@ impl<'a> FrozenClosureOwnershipTable<'a> {
     ) -> Self {
         Self::from_verified_parts(
             workspace,
-            active_models,
+            semantic_model_input,
             entries,
             complete_mounted_bindings,
             semantic_budget,
@@ -586,7 +597,11 @@ impl<'a> FrozenClosureOwnershipTable<'a> {
     }
 
     pub fn active_models(&self) -> Option<&Arc<ActiveSemanticModelSnapshot>> {
-        self.active_models.as_ref()
+        self.semantic_model_input.snapshot()
+    }
+
+    pub fn semantic_model_input(&self) -> &SemanticModelInput {
+        &self.semantic_model_input
     }
 
     pub fn entries(&self) -> &HashMap<DurableProcedureKey, FrozenClosureSelection> {
@@ -750,6 +765,7 @@ pub struct FrozenOwnershipIcfgProvider<'a> {
     table: Arc<FrozenClosureOwnershipTable<'a>>,
     oracle: WorkspaceSemanticOracle<'a>,
     behavior_identity: IcfgProviderBehaviorIdentity,
+    discovery_receipt: Arc<super::DiscoveryDependency>,
     artifact_collector: Option<SemanticArtifactCollector>,
 }
 
@@ -758,17 +774,17 @@ impl<'a> FrozenOwnershipIcfgProvider<'a> {
     /// workspace and active semantic model snapshot.
     pub fn from_table(table: Arc<FrozenClosureOwnershipTable<'a>>) -> Self {
         let workspace = table.workspace();
-        let active_models = table.active_models().cloned();
+        let semantic_model_input = table.semantic_model_input().clone();
         let _scope = crate::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
-        let oracle = WorkspaceSemanticOracle::with_dispatch_hints(
+        let oracle = WorkspaceSemanticOracle::with_semantic_model_input_and_dispatch_hints(
             workspace,
-            active_models.clone(),
+            semantic_model_input.clone(),
             DispatchHints::empty(),
         );
-        let behavior_identity = IcfgProviderBehaviorIdentity::frozen_ownership(
+        let (behavior_identity, discovery_receipt) = IcfgProviderBehaviorIdentity::frozen_ownership(
             workspace,
             oracle.hierarchy_expansion(),
-            active_models.as_deref(),
+            semantic_model_input.snapshot().map(Arc::as_ref),
             oracle.dispatch_hints().digest(),
             oracle
                 .python_saved_default_safety()
@@ -776,10 +792,13 @@ impl<'a> FrozenOwnershipIcfgProvider<'a> {
             *oracle.limits(),
             table.fingerprint(),
         );
+        let discovery_receipt = Arc::new(super::DiscoveryDependency::new(discovery_receipt));
+        discovery_receipt.replay(workspace.analyzer());
         Self {
             table,
             oracle,
             behavior_identity,
+            discovery_receipt,
             artifact_collector: None,
         }
     }
@@ -791,6 +810,17 @@ impl<'a> FrozenOwnershipIcfgProvider<'a> {
 
     pub fn table(&self) -> &Arc<FrozenClosureOwnershipTable<'a>> {
         &self.table
+    }
+
+    fn replay_discovery_dependency(&self) {
+        self.discovery_receipt.replay(self.workspace().analyzer());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn discovery_replay_count(&self) -> usize {
+        self.discovery_receipt
+            .replays
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn workspace(&self) -> &'a WorkspaceAnalyzer {
@@ -977,32 +1007,23 @@ impl<'a> FrozenOwnershipIcfgProvider<'a> {
             })?
             .clone();
 
-        let mut allocation_lifetimes = None;
-        let mut call_evaluation_gaps = Vec::new();
         let (proof, refusal) = request
             .staged(&mut staged_budget)
             .judged_with_refusal(|request| {
-                for gap in scoped_call_evaluation_gaps(caller, &semantic_call) {
-                    if crate::analyzer::semantic::workspace_oracle::dispatch::resolved_allocation_lifetime_discharges_gap(
-                        gap,
-                        caller,
-                        self.workspace(),
-                        request,
-                        &mut allocation_lifetimes,
-                    )? != crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged
-                    {
-                        call_evaluation_gaps.push(gap);
-                    }
-                    if request.stop_observed() {
-                        break;
-                    }
-                }
-                Ok::<_, SemanticProviderError>(())
+                super::undischarged_call_evaluation_gaps(
+                    self.workspace(),
+                    caller,
+                    &semantic_call,
+                    request,
+                )
             });
-        if let Err(error) = proof.value {
-            request.budget.retain_performed_work(&staged_budget);
-            return Err(error);
-        }
+        let call_evaluation_gaps = match proof.value {
+            Ok(gaps) => gaps,
+            Err(error) => {
+                request.budget.retain_performed_work(&staged_budget);
+                return Err(error);
+            }
+        };
         if request.cancellation.is_cancelled() {
             request.budget.retain_performed_work(&staged_budget);
             return Ok(SemanticOutcome::Cancelled {
@@ -1079,7 +1100,11 @@ impl<'a> FrozenOwnershipIcfgProvider<'a> {
             }
         };
 
-        let dispatch_read = if context.calls().is_empty() && !context.was_truncated() {
+        let dispatch_read = if context.calls().is_empty()
+            && !crate::analyzer::semantic::workspace_oracle::call_context_truncated(
+                self.workspace().analyzer(),
+                context,
+            ) {
             dispatch_read_attribution(&origin, &dispatch_outcome)
         } else {
             DispatchReadAttribution::Unattributed(
@@ -1182,7 +1207,7 @@ impl<'a> FrozenOwnershipIcfgProvider<'a> {
                                             target.member(),
                                             target.has_receiver(),
                                             target.arity(),
-                                        ),
+                                        ).with_ruby_member_domain(target.ruby_is_static),
                                     )
                                 })
                         });
@@ -1227,6 +1252,7 @@ impl<'a> FrozenOwnershipIcfgProvider<'a> {
                     boundaries.push(CallBoundary {
                         origin: origin.clone(),
                         dispatch: DispatchBoundary {
+                            executed_external_target: None,
                             from_import_boundary: false,
                             kind: boundary_kind,
                             external_callee_identity: None,
@@ -1269,6 +1295,7 @@ impl<'a> FrozenOwnershipIcfgProvider<'a> {
                     boundaries.push(CallBoundary {
                         origin: origin.clone(),
                         dispatch: DispatchBoundary {
+                            executed_external_target: None,
                             from_import_boundary: false,
                             kind: boundary_kind,
                             external_callee_identity: None,
@@ -1499,6 +1526,7 @@ impl<'a> FrozenOwnershipIcfgProvider<'a> {
             }
             let mut transfer_set = CallTransferSet {
                 caller_conversion_may_run_user_code: inspect_conversions,
+                caller_evaluation: super::CallEvaluationStatus::Complete,
                 transfers: transfers.into_boxed_slice(),
                 boundaries: boundaries.into_boxed_slice(),
                 coverage,
@@ -1678,6 +1706,7 @@ fn push_unresolved_partial_boundary(
     boundaries.push(CallBoundary {
         origin: origin.clone(),
         dispatch: DispatchBoundary {
+            executed_external_target: None,
             from_import_boundary: false,
             kind: DispatchBoundaryKind::Unresolved,
             external_callee_identity: None,
@@ -1762,6 +1791,7 @@ impl DispatchOracle for FrozenOwnershipIcfgProvider<'_> {
         call: &CallSiteHandle,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<DispatchResult>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         if request.cancellation.is_cancelled() {
             return Ok(SemanticOutcome::Cancelled {
                 partial: None,
@@ -1781,6 +1811,7 @@ impl DispatchOracle for FrozenOwnershipIcfgProvider<'_> {
         context: &OracleCallContext,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<DispatchResult>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         if request.cancellation.is_cancelled() {
             return Ok(SemanticOutcome::Cancelled {
                 partial: None,
@@ -1791,7 +1822,11 @@ impl DispatchOracle for FrozenOwnershipIcfgProvider<'_> {
             self.oracle.resolve_call_in_context(call, context, request)
         })?;
         record_artifact_read_for_workspace(self.workspace(), call.procedure());
-        let dispatch_read = if context.calls().is_empty() && !context.was_truncated() {
+        let dispatch_read = if context.calls().is_empty()
+            && !crate::analyzer::semantic::workspace_oracle::call_context_truncated(
+                self.workspace().analyzer(),
+                context,
+            ) {
             dispatch_read_attribution(call, &outcome)
         } else {
             DispatchReadAttribution::Unattributed(
@@ -1815,6 +1850,7 @@ impl IcfgProvider for FrozenOwnershipIcfgProvider<'_> {
     }
 
     fn behavior_identity(&self) -> IcfgProviderBehaviorIdentity {
+        self.replay_discovery_dependency();
         self.behavior_identity
     }
 
@@ -1823,6 +1859,7 @@ impl IcfgProvider for FrozenOwnershipIcfgProvider<'_> {
         procedure: &ProcedureHandle,
         cancellation: &crate::cancellation::CancellationToken,
     ) -> Vec<crate::analyzer::semantic::ControlEdgeId> {
+        self.replay_discovery_dependency();
         crate::analyzer::semantic::statement_entries::language_infeasible_control_edges(
             self.workspace(),
             procedure,
@@ -1836,6 +1873,7 @@ impl IcfgProvider for FrozenOwnershipIcfgProvider<'_> {
         callee_exit: &ProgramPointHandle,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<IcfgExitProfile>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         self.with_collector_request(request, |request| {
             compute_exit_profile_read_only(&self.oracle, callee_entry, callee_exit, request)
         })
@@ -1857,8 +1895,21 @@ impl IcfgProvider for FrozenOwnershipIcfgProvider<'_> {
         context: &OracleCallContext,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<CallTransferSet>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         self.with_collector_request(request, |request| {
             self.call_transfers_frozen(caller, call, context, request)
+        })
+    }
+
+    fn receiver_passing(
+        &self,
+        _call: &CallSiteHandle,
+        _request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticOutcome<ReceiverPassing>, SemanticProviderError> {
+        self.replay_discovery_dependency();
+        Ok(SemanticOutcome::Complete {
+            value: ReceiverPassing::Unknown(UnknownReceiverPassing::UnsupportedProvider),
+            work: SemanticWork::default(),
         })
     }
 
@@ -1868,6 +1919,7 @@ impl IcfgProvider for FrozenOwnershipIcfgProvider<'_> {
         limits: IcfgSnapshotLimits,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<IcfgSnapshot>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         self.with_collector_request(request, |request| {
             if let Some(outcome) = observed_icfg_stop(request, SemanticWork::default()) {
                 return Ok(outcome);
@@ -1976,7 +2028,10 @@ mod tests {
         let (durable_key, _) = native_procedure_lookup_key(&procedure);
         let expected_read = ReadKey::semantic_artifact(&artifact_key);
 
-        let builder = RefCell::new(Phase1ClosureOwnershipBuilder::new(&workspace, None));
+        let builder = RefCell::new(Phase1ClosureOwnershipBuilder::new(
+            &workspace,
+            SemanticModelInput::ModelFree,
+        ));
         let _scope = AnalyzerQueryScope::new(workspace.analyzer());
 
         // 1. Uncancelled Err carrying a deferred observable read preserves the
@@ -2049,8 +2104,9 @@ mod tests {
         // 3. Receipt-only Cancelled cause recorded before returning Err (even
         //    when token was not directly cancelled) also replays reads and
         //    normalizes to Ok(SemanticOutcome::Cancelled { partial: None, work: 0 }).
-        let (receipt_cancelled_result, receipt_cancelled_reads) =
-            capture_query_reads(workspace.analyzer(), || {
+        let (receipt_cancelled_result, receipt_cancelled_reads) = capture_query_reads(
+            workspace.analyzer(),
+            || {
                 Phase1ClosureOwnershipBuilder::select_in_cell_with(
                     &builder,
                     &procedure,
@@ -2059,15 +2115,16 @@ mod tests {
                         record_artifact_read_for_workspace(ws, proc_handle);
                         ws.analyzer()
                             .record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                                reason: "injected cancelled receipt on Err",
-                                cause: Some(DerivationExecutionCause::Cancelled),
+                                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled("injected cancelled receipt on Err"),
+                                scope: QueryReadIncomplete::GLOBAL_STOP,
                             });
                         Err(SemanticProviderError::internal(
                             "injected receipt-cancelled failure",
                         ))
                     },
                 )
-            });
+            },
+        );
         assert!(
             matches!(
                 receipt_cancelled_result,

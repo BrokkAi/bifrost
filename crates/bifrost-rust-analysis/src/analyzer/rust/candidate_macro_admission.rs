@@ -390,7 +390,7 @@ pub(super) fn admit_procedure_candidates(
                                 }
                             }
                         }
-                        match super::format_macro_dispatch::rust_macro_root_is_shadowed_in_scopes(
+                        match super::format_macro_dispatch::rust_standard_macro_root_is_shadowed_in_scopes(
                             rust,
                             &walks,
                             context.file,
@@ -471,7 +471,15 @@ fn admit_standard_intrinsic(
         Ok((StandardMacroIdentity::Unknown(StandardMacroIdentityUnknown::Route(error)), _)) => {
             CandidateMacroDecision::Refused(Refusal::Route(format!("{error:?}")))
         }
-        Ok((identity, member)) => CandidateMacroDecision::Refused(Refusal::Evidence(format!(
+        Ok((
+            identity @ (StandardMacroIdentity::Standard { .. }
+            | StandardMacroIdentity::NotStandard
+            | StandardMacroIdentity::LocallyBound
+            | StandardMacroIdentity::SourceDefinition { .. }
+            | StandardMacroIdentity::Shadowed
+            | StandardMacroIdentity::Unknown(_)),
+            member,
+        )) => CandidateMacroDecision::Refused(Refusal::Evidence(format!(
             "{member}! identity is not proven standard: {identity:?}"
         ))),
         Err(refusal) => refusal,
@@ -495,7 +503,14 @@ fn refuse_matches_call(
         Ok(StandardMacroIdentity::Unknown(StandardMacroIdentityUnknown::Route(error))) => {
             CandidateMacroDecision::Refused(Refusal::Route(format!("{error:?}")))
         }
-        Ok(identity) => CandidateMacroDecision::Refused(Refusal::Evidence(format!(
+        Ok(
+            identity @ (StandardMacroIdentity::Standard { .. }
+            | StandardMacroIdentity::NotStandard
+            | StandardMacroIdentity::LocallyBound
+            | StandardMacroIdentity::SourceDefinition { .. }
+            | StandardMacroIdentity::Shadowed
+            | StandardMacroIdentity::Unknown(_)),
+        ) => CandidateMacroDecision::Refused(Refusal::Evidence(format!(
             "matches! is realized as a call, not the standard intrinsic: {identity:?}"
         ))),
         Err(refusal) => refusal,
@@ -573,7 +588,14 @@ fn admit_lexical_no_items(
             brokk_bifrost_rust::macro_matcher::StandardMacroIdentityUnknown::Route(error),
         )) => CandidateMacroDecision::Refused(CandidateMacroRefusal::Route(format!("{error:?}"))),
         Err(refusal) => refusal,
-        _ => refusal(),
+        Ok(
+            brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::Standard { .. }
+            | brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::NotStandard
+            | brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::LocallyBound
+            | brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::SourceDefinition { .. }
+            | brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::Shadowed
+            | brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::Unknown(_),
+        ) => refusal(),
     }
 }
 
@@ -715,10 +737,12 @@ fn candidate_standard_identity_and_member(
         };
         let identity = brokk_bifrost_rust::macro_matcher::standard_macro_identity(
             rust,
-            &walks,
+            walks.token(),
+            &keep_going,
             context.file,
             invocation,
             source,
+            context.syntax.tree(),
             Some(&exported),
             lexical_context,
             &fragments,

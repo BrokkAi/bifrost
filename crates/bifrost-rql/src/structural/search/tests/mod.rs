@@ -7,7 +7,6 @@ use crate::analyzer::JavaAnalyzer;
 use crate::analyzer::JavascriptAnalyzer;
 use crate::analyzer::KotlinAnalyzer;
 use crate::analyzer::MultiAnalyzer;
-use crate::analyzer::OverlayProject;
 use crate::analyzer::RustAnalyzer;
 use crate::analyzer::ScalaAnalyzer;
 use crate::analyzer::TestProject;
@@ -27,6 +26,28 @@ use std::path::PathBuf;
 pub(super) mod inline_project;
 use inline_project::InlineTestProject;
 
+/// Ensure the persisted semantic IR a direct-query fixture reads.
+///
+/// A2's guard assertions fail loudly when a test bypasses the executor's choke
+/// point, so every fixture that builds a semantic context, CFG relation, or
+/// flow plan itself prepares the IR first.
+pub(crate) fn ensure_test_semantic_ir(workspace: &WorkspaceAnalyzer) {
+    let languages = workspace
+        .analyzer()
+        .languages()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let cancellation = CancellationToken::default();
+    match workspace.ensure_resolution_for_languages(&languages, &cancellation, &cancellation) {
+        Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)) => {}
+        other => panic!("fixture resolution was not ready: {other:?}"),
+    }
+    match workspace.ensure_semantic_ir_for_languages(&languages, &cancellation, &cancellation) {
+        Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)) => {}
+        other => panic!("fixture semantic IR was not ready: {other:?}"),
+    }
+}
+
 fn language_analyzer(language: Language, project: TestProject) -> Box<dyn IAnalyzer> {
     match language {
         Language::Cpp => Box::new(CppAnalyzer::from_project(project)),
@@ -45,6 +66,7 @@ fn language_analyzer(language: Language, project: TestProject) -> Box<dyn IAnaly
     }
 }
 
+mod anchor_native_producer;
 mod assignment_evidence;
 mod branch_evidence;
 mod call_site_correlations;
@@ -54,11 +76,13 @@ mod configuration;
 mod contracts;
 mod decorated_unit_provenance;
 mod details;
+mod directives;
 mod environment_sessions;
 mod execution;
 mod execution_boundaries;
 mod execution_contracts;
 mod index_access;
+mod join;
 mod js_rule_coverage;
 mod materialization_coordinates;
 mod provenance_identity;
@@ -75,16 +99,21 @@ mod python_method_receiver;
 mod python_pythagorean;
 mod python_raises;
 mod python_scope_coverage;
+mod python_tuple_carrier;
 mod python_variable_index_scale;
 mod python_workspace_authorities;
+mod recovered_inventory_store;
 mod recovered_syntax;
 mod relation_coverage;
 mod row_identities;
+mod rust_consulted_import_gaps;
 mod rust_external_boundaries;
 mod rust_imports;
+mod rust_macro_literal_leaf;
 mod rust_task_and_callback;
 mod seed_coverage;
 mod selected_edges;
+mod selector_candidate_scoping;
 mod semantic_exhausted_roots;
 mod semantic_inventory_limits;
 mod session_and_trace_identities;

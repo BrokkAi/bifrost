@@ -1,5 +1,10 @@
 //! Java selected-context entry point, exercised before atomic JVM cutover.
 
+const BUDGET_STOP: brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason =
+    brokk_bifrost_analysis::analyzer::semantic::ValueTypeBarrierReason::OperationalStop {
+        cause: brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Budget,
+    };
+
 use crate::analyzer::java::JavaAnalyzer;
 
 use brokk_bifrost_core::analyzer::model::DeclarationKind;
@@ -26,8 +31,8 @@ use brokk_bifrost_analysis::analyzer::native_points::unavailable_definition;
 use brokk_bifrost_analysis::analyzer::native_points::unavailable_type;
 
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
-use brokk_bifrost_analysis::analyzer::resolution::SelectedExplicitImportBoundary;
 use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
+use brokk_bifrost_resolution::resolution::SelectedExplicitImportBoundary;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JavaExternalStaticImportBoundary;
 
@@ -73,9 +78,10 @@ use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisWor
 use brokk_bifrost_jvm::java::declarations::find_nearest_declaration_from_node;
 use brokk_bifrost_jvm::java::graph::return_type::java_type_name_from_node;
 use brokk_bifrost_jvm::java::graph_support::{
-    java_object_creation_enclosing_expression, java_qualified_this_qualifier,
-    java_type_parameter_bounds, java_type_parameter_in_scope,
+    java_has_anonymous_class_body, java_object_creation_enclosing_expression,
+    java_qualified_this_qualifier, java_type_parameter_bounds, java_type_parameter_in_scope,
 };
+use std::ops::ControlFlow;
 use tree_sitter::Node;
 
 #[doc(hidden)]
@@ -109,16 +115,16 @@ pub(crate) struct JavaNativeDefinitionResolution {
 struct NativeExternalArgumentBinding {
     implicit_receiver: bool,
     inherited_external_member: Option<brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedInheritedExternalMember>,
-    completion: brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion,
-    members: Vec<brokk_bifrost_analysis::analyzer::resolution::ExternalMemberIdentity>,
+    completion: brokk_bifrost_resolution::resolution::ResolutionCompletion,
+    members: Vec<brokk_bifrost_resolution::resolution::ExternalMemberIdentity>,
     reason_digests: Vec<(
-        brokk_bifrost_analysis::analyzer::resolution::SemanticId,
+        brokk_bifrost_resolution::resolution::SemanticId,
         [u8; 32],
     )>,
     call_binding_reason_digests: Vec<[u8; 32]>,
     constructor_hierarchy_reason_digests: Vec<(std::sync::Arc<str>, [u8; 32])>,
     static_type_qualifier_reason_digests: Vec<(
-        brokk_bifrost_analysis::analyzer::resolution::ExternalOwnerIdentity,
+        brokk_bifrost_resolution::resolution::ExternalOwnerIdentity,
         [u8; 32],
     )>,
     obscuring_name_reason_digests: Vec<[u8; 32]>,
@@ -165,14 +171,14 @@ impl NativeExternalArgumentBinding {
             return false;
         }
         match &self.completion {
-            brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete => true,
-            brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Incomplete(reasons) => reasons.iter().all(|reason| {
+            brokk_bifrost_resolution::resolution::ResolutionCompletion::Complete => true,
+            brokk_bifrost_resolution::resolution::ResolutionCompletion::Incomplete(reasons) => reasons.iter().all(|reason| {
                 let reason = match reason {
-                    brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason::UnsupportedSemantic(reason)
-                    | brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason::OpenBoundary {
+                    brokk_bifrost_resolution::resolution::ResolutionIncompleteReason::UnsupportedSemantic(reason)
+                    | brokk_bifrost_resolution::resolution::ResolutionIncompleteReason::OpenBoundary {
                         semantic: reason,
                         status: brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus::ExternalDeclaredUnindexed,
-                    } => reason,
+                     ..} => reason,
                     _ => return false,
                 };
                 self.reason_digests.iter().any(|(candidate, digest)| {
@@ -380,7 +386,7 @@ fn resolve_java_definition_with_evidence_uncached(
         |answer| {
             let boundary = answer.explicit_import_boundary.clone();
             let fixed_source = if answer.answer.binding().completion()
-                == &brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete
+                == &brokk_bifrost_resolution::resolution::ResolutionCompletion::Complete
             {
                 match (answer.answer.binding().targets(), &answer.definitions) {
                     ([target], brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeDefinitions::Ready(rows)) => {
@@ -833,6 +839,478 @@ enum JavaNativeReceiverForm {
     TypeQualifier,
 }
 
+// Keep the anonymous lookup's large session and outcome frame out of recursive
+// ordinary-call resolution, which must fit the default 2 MiB libtest stack.
+#[inline(never)]
+fn java_native_anonymous_supertype_evidence(
+    java: &JavaAnalyzer,
+    query: BoundedReceiverQuery<'_>,
+    outcome: &mut DefinitionLookupOutcome,
+    type_node: Node<'_>,
+    work: &mut ReceiverAnalysisWork,
+) -> Result<(), JavaNativePointStop> {
+    // Do not replace an earlier open read or a diagnostic with a newly
+    // selected type boundary. Keep incomplete evidence on the answer.
+    if outcome.incomplete_evidence.is_some()
+        || query.analyzer.current_query_read_completion().is_err()
+    {
+        outcome.status = DefinitionLookupStatus::Incomplete;
+        return Ok(());
+    }
+    if !outcome.diagnostics.is_empty() {
+        return Ok(());
+    }
+    // The native type namespace can lack an external owner row. Reuse the
+    // ordinary site-aware type lookup for this written superclass; it
+    // keeps shadowing and ambiguity checks and never selects a constructor.
+    let support = AnalyzerDefinitionLookup::new(query.analyzer, Language::Java);
+    let session = crate::analyzer::usages::get_definition::java::JavaResolutionSession::bounded(
+        &support,
+        query.budget,
+        query.cancellation,
+    );
+    let proof_scope = AnalyzerQueryScope::capturing_read_incompleteness(query.analyzer);
+    let type_outcome = java_native_resolve_nested(query, work, || {
+        session.finish_reported(
+            crate::analyzer::usages::get_definition::java::resolve_java_type_reference(
+                query.analyzer,
+                java,
+                &session,
+                query.file,
+                query.source,
+                type_node,
+            ),
+        )
+    })?;
+    if !proof_scope.captured_read_incompleteness().is_empty() {
+        outcome.status = DefinitionLookupStatus::Incomplete;
+        outcome.diagnostics.push(DefinitionLookupDiagnostic {
+            kind: "java_anonymous_supertype_incomplete".into(),
+            message: "anonymous superclass lookup did not complete".into(),
+            claim: None,
+        });
+    } else if type_outcome.status != DefinitionLookupStatus::NoDefinition
+        || !type_outcome.diagnostics.is_empty()
+        || type_outcome.incomplete_evidence.is_some()
+    {
+        *outcome = type_outcome;
+    }
+    Ok(())
+}
+
+// Constructor proof temporaries must not enlarge every nested method call.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn java_native_constructor_call_evidence(
+    java: &JavaAnalyzer,
+    query: BoundedReceiverQuery<'_>,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    outcome: &mut DefinitionLookupOutcome,
+    creation: Node<'_>,
+    type_node: Node<'_>,
+    argument_binding: Option<&NativeExternalArgumentBinding>,
+    call_binding_reason_digests: &mut Vec<[u8; 32]>,
+    work: &mut ReceiverAnalysisWork,
+    batch: Option<&NativePointBatch>,
+) -> Result<Option<Box<CallEvidence>>, JavaNativePointStop> {
+    let evidence = CallEvidence::native_java_selected();
+    let type_name = java_native_constructor_type_name(query, creation, type_node, work, batch)?;
+    if type_name.is_none()
+        && java_object_creation_enclosing_expression(creation, type_node).is_some()
+        && outcome.definitions.is_empty()
+        && outcome.lexical_definition.is_none()
+    {
+        outcome.status = DefinitionLookupStatus::Incomplete;
+        outcome.diagnostics.push(DefinitionLookupDiagnostic {
+            kind: "java_qualified_constructor_incomplete".into(),
+            message:
+                "the enclosing instance has no resolved static owner for its inner constructor"
+                    .into(),
+            claim: None,
+        });
+        return Ok(Some(Box::new(evidence)));
+    }
+    let (actual_types, creation_arguments) = if type_name.is_some() {
+        (
+            java_native_call_argument_types(java, query, token, creation, work, batch)?,
+            java_native_creation_type_arguments(query, creation, work, batch)?,
+        )
+    } else {
+        (None, None)
+    };
+    if let Some(binding) = type_name.and_then(|type_name| {
+        java_native_external_constructor_proof(
+            java,
+            query,
+            token,
+            creation,
+            &type_name,
+            actual_types.as_deref(),
+            creation_arguments.as_deref(),
+        )
+    }) {
+        let JavaNativeConstructorProof::Applicable {
+            proof,
+            owner,
+            member,
+        } = binding
+        else {
+            return Ok(Some(Box::default()));
+        };
+        // Constructor-only exception: the exact constructed owner's
+        // unread hierarchy cannot hide a constructor, which is not inherited.
+        // Do not export these identities to a later member receiver.
+        let constructor_reasons = argument_binding
+            .map(|binding| {
+                binding
+                    .constructor_hierarchy_reason_digests
+                    .iter()
+                    .filter(|(candidate, _)| candidate.as_ref() == owner)
+                    .map(|(_, digest)| *digest)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if let Some(proof) = proof
+            && argument_binding.is_some_and(|binding| {
+                let discharge = proof.type_argument_bindings.as_ref().and_then(|_| {
+                    proof
+                        .external_member_identity()
+                        .map(|identity| identity.jvm_generic_signature_obligation_digest())
+                });
+                binding.admits(
+                    &proof,
+                    &owner,
+                    &member,
+                    &constructor_reasons,
+                    discharge.as_slice(),
+                )
+            })
+        {
+            if let Some(binding) = argument_binding {
+                call_binding_reason_digests.extend_from_slice(&binding.call_binding_reason_digests);
+            }
+            publish_java_external_call_boundary(query, outcome, &proof, &owner, &member);
+            return Ok(Some(Box::new(
+                evidence.with_native_java_external_call(proof, &owner, &member, false),
+            )));
+        }
+        publish_java_external_incomplete_member_identity(query, outcome, &owner, &member);
+        return Ok(Some(Box::new(
+            evidence.with_native_java_external_member_identity(&owner, &member),
+        )));
+    }
+    Ok(None)
+}
+
+// Resolve arguments and receivers before entering this frame: certificates and
+// publication temporaries are large and must not accumulate along receiver chains.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn java_native_external_method_call_evidence(
+    java: &JavaAnalyzer,
+    query: BoundedReceiverQuery<'_>,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    outcome: &mut DefinitionLookupOutcome,
+    call_site: JavaNativeCallSite<'_>,
+    external_static_imports: &[JavaExternalStaticImportBoundary],
+    argument_binding: Option<&NativeExternalArgumentBinding>,
+    call_binding_reason_digests: &mut Vec<[u8; 32]>,
+    actual_types: &[TypeRef],
+    receiver_type: Option<JavaNativeReceiverResolution>,
+    mut receiver_call_reasons: Vec<[u8; 32]>,
+    mut receiver_discharges: Vec<[u8; 32]>,
+    mut evidence: CallEvidence,
+    qualified_super_proven: bool,
+    member_name: &str,
+) -> ControlFlow<Box<CallEvidence>, Box<CallEvidence>> {
+    let JavaNativeCallSite::Method { receiver, .. } = call_site else {
+        unreachable!("method evidence requires a method call site");
+    };
+    let inherited_external_member =
+        (matches!(receiver_type, Some(JavaNativeReceiverResolution::Typed))
+            && receiver.is_some_and(|receiver| {
+                !matches!(receiver.kind(), "this" | "super")
+                    && java_qualified_this_qualifier(receiver).is_none()
+            })
+            && !java_native_super_invocation(call_site))
+        .then(|| argument_binding?.inherited_external_member.as_ref())
+        .flatten()
+        .filter(|receipt| receipt.member_name == member_name);
+    let external_call = if let Some(receipt) = inherited_external_member {
+        java_native_external_method_resolution(
+            java,
+            query,
+            token,
+            &receipt.identity.owner.owner_fqn,
+            member_name,
+            actual_types,
+            JavaNativeReceiverForm::BoundValue,
+            None,
+        )
+    } else if receiver.is_some() {
+        match receiver_type.as_ref() {
+            Some(
+                JavaNativeReceiverResolution::External {
+                    owner,
+                    form,
+                    arguments,
+                }
+                | JavaNativeReceiverResolution::ParameterizedCallResult {
+                    owner,
+                    form,
+                    arguments,
+                },
+            ) => java_native_external_method_resolution(
+                java,
+                query,
+                token,
+                owner,
+                member_name,
+                actual_types,
+                *form,
+                arguments.as_deref(),
+            ),
+            // JLS 10.7: the array's public Object members. `clone` is
+            // the array's own public method (result type is the array
+            // type) and `length` is a field; neither is Object's, so
+            // they stay unresolved rather than binding Object.clone.
+            Some(JavaNativeReceiverResolution::Array) => {
+                brokk_bifrost_jvm::intrinsics::array_receiver_member_root(Language::Java)
+                    .filter(|_| member_name != "clone")
+                    .and_then(|root| {
+                        java_native_external_method_resolution(
+                            java,
+                            query,
+                            token,
+                            root,
+                            member_name,
+                            actual_types,
+                            JavaNativeReceiverForm::BoundValue,
+                            None,
+                        )
+                    })
+            }
+            Some(JavaNativeReceiverResolution::Typed | JavaNativeReceiverResolution::Untyped)
+            | None => None,
+        }
+    } else if native_external_member_inventory_selected(outcome) {
+        // #7619: a selected nearer inherited member owns this call.
+        // Static imports cannot replace its external inventory family.
+        None
+    } else {
+        let mut matching = external_static_imports
+            .iter()
+            .filter(|boundary| boundary.member == member_name);
+        let boundary = matching.next();
+        if matching.next().is_some() {
+            None
+        } else {
+            boundary.and_then(|boundary| {
+                let owner = java_native_external_type(java, query, token, &boundary.owner)?;
+                java_native_external_method_resolution(
+                    java,
+                    query,
+                    token,
+                    owner.fqn(),
+                    member_name,
+                    actual_types,
+                    JavaNativeReceiverForm::TypeQualifier,
+                    None,
+                )
+            })
+        }
+    };
+    let external_call = external_call.or_else(|| {
+        // This canonical value comes from selected external inventory
+        // rows, not from parsing the call's source text.
+        if (!qualified_super_proven
+            && receiver.is_some_and(|receiver| {
+                !matches!(receiver.kind(), "this" | "super")
+                    && java_qualified_this_qualifier(receiver).is_none()
+            }))
+            || !native_external_member_inventory_selected(outcome)
+        {
+            return None;
+        }
+        let (owner, selected_member) = outcome.reference.as_ref()?.text.rsplit_once('.')?;
+        if selected_member != member_name {
+            return None;
+        }
+        java_native_external_method_resolution(
+            java,
+            query,
+            token,
+            owner,
+            selected_member,
+            actual_types,
+            JavaNativeReceiverForm::BoundValue,
+            None,
+        )
+        .or_else(|| {
+            java_native_external_method_resolution(
+                java,
+                query,
+                token,
+                owner,
+                selected_member,
+                actual_types,
+                JavaNativeReceiverForm::TypeQualifier,
+                None,
+            )
+        })
+    });
+    if let Some(JavaNativeExternalMethodResolution {
+        owner,
+        member,
+        invocation,
+        model_member_selection,
+    }) = external_call
+    {
+        evidence.model_member_selection = model_member_selection;
+        match invocation {
+            JavaNativeExternalInvocation::Selected {
+                mut proof,
+                dispatch_closed,
+            } => {
+                // #11379: lookup routes a candidate, but only the exact
+                // external invocation and this answer's admission can
+                // publish it. Never turn source typing into Object typing.
+                if let Some(receipt) = inherited_external_member {
+                    if proof.external_member_identity() != Some(&receipt.identity)
+                        || !argument_binding.is_some_and(|binding| {
+                            binding.admits(
+                                &proof,
+                                &owner,
+                                &member,
+                                &receiver_call_reasons,
+                                &receiver_discharges,
+                            )
+                        })
+                    {
+                        return ControlFlow::Break(Box::new(evidence));
+                    }
+                    proof.declaration_is_abstract = receipt.declaration_is_abstract;
+                }
+                if matches!(
+                    receiver_type.as_ref(),
+                    Some(JavaNativeReceiverResolution::External {
+                        form: JavaNativeReceiverForm::TypeQualifier,
+                        ..
+                    })
+                ) && let Some(binding) = argument_binding
+                {
+                    // JLS 6.5.2: a static-imported field may obscure
+                    // this type name. No member proof on the type
+                    // decides that, so the exact call stays unpublished.
+                    if !binding.obscuring_name_reason_digests.is_empty() {
+                        publish_java_external_incomplete_member_identity(
+                            query, outcome, &owner, &member,
+                        );
+                        return ControlFlow::Break(Box::new(
+                            evidence.with_native_java_external_member_identity(&owner, &member),
+                        ));
+                    }
+                    // The qualifier is a type, not a value whose declared
+                    // type may be a supertype of the actual member owner.
+                    // Only the exact declaring model identity can close it.
+                    binding
+                        .extend_static_type_qualifier_reasons(&proof, &mut receiver_call_reasons);
+                }
+                // #7619: strict and loose invocation applicability do
+                // not depend on the return type (JLS 15.12.2). A type
+                // parameter anywhere in a parameter already makes the
+                // Java conversion prover return Unknown. Thus a proven
+                // conversion for every argument permits the registered
+                // result-only generic obligation to remain on the result
+                // type without contaminating the actual-to-formal binding.
+                // Never bypass any other shared receiver obligation.
+                let needs_owner_discharge = matches!(
+                    receiver_type.as_ref(),
+                    Some(JavaNativeReceiverResolution::ParameterizedCallResult { .. })
+                ) || (matches!(
+                    receiver_type.as_ref(),
+                    Some(JavaNativeReceiverResolution::External {
+                        form: JavaNativeReceiverForm::BoundValue,
+                        ..
+                    })
+                ) && argument_binding.is_some_and(|binding| {
+                    !binding.static_type_qualifier_reason_digests.is_empty()
+                }));
+                // receiver_discharges holds the generic-signature
+                // obligations of the receiver chain whose results are
+                // proven exact: each inner result is ground, back to the
+                // first result that is not (#7860). They pass only from
+                // a ground result to its consumer, through the proof, and
+                // never through receiver_call_reasons, which this call
+                // exports: a later call of the same declaration shares
+                // the digest and may not be ground (#7667).
+                // A value receiver must not reuse a type qualifier's
+                // owner discharge, even when the member is selected.
+                if needs_owner_discharge
+                    && !argument_binding.is_some_and(|binding| {
+                        binding.admits(
+                            &proof,
+                            &owner,
+                            &member,
+                            &receiver_call_reasons,
+                            &receiver_discharges,
+                        )
+                    })
+                {
+                    publish_java_external_incomplete_member_identity(
+                        query, outcome, &owner, &member,
+                    );
+                    return ControlFlow::Break(Box::new(
+                        evidence.with_native_java_external_member_identity(&owner, &member),
+                    ));
+                }
+                // Each inherited call-local identity is accepted only
+                // after that receiver call independently proved the same
+                // selected member and all conversions. Owner uncertainty
+                // and inherited generic-result reasons are never exported.
+                call_binding_reason_digests.extend_from_slice(&receiver_call_reasons);
+                if let Some(binding) = argument_binding {
+                    call_binding_reason_digests
+                        .extend_from_slice(&binding.call_binding_reason_digests);
+                }
+                proof.implicit_receiver = proof.has_receiver()
+                    && argument_binding.is_some_and(|binding| binding.implicit_receiver);
+                // A consumer of this call's ground result inherits the
+                // receiver chain's discharges through the proof.
+                proof.receiver_result_discharges = std::mem::take(&mut receiver_discharges);
+                publish_java_external_call_boundary(query, outcome, &proof, &owner, &member);
+                evidence = evidence.with_native_java_external_call(
+                    *proof,
+                    &owner,
+                    &member,
+                    // The inherited-member bridge adds no nonvirtual
+                    // proof, but a selected final member keeps its own.
+                    dispatch_closed
+                        || (inherited_external_member.is_none()
+                            && java_native_super_invocation(call_site)),
+                );
+            }
+            JavaNativeExternalInvocation::Witnessed => {
+                publish_java_external_incomplete_member_identity(query, outcome, &owner, &member);
+                evidence = evidence.with_native_java_external_member_identity(&owner, &member);
+            }
+            JavaNativeExternalInvocation::Rejected => {
+                // A known inapplicable member can still be named for
+                // navigation, without becoming a structured call identity.
+                publish_java_external_member_identity(query, outcome, &owner, &member);
+            }
+        }
+    } else if receiver.is_some()
+        && matches!(receiver_type, Some(JavaNativeReceiverResolution::Untyped))
+        && outcome.status == DefinitionLookupStatus::Incomplete
+        && outcome.definitions.is_empty()
+        && outcome.lexical_definition.is_none()
+    {
+        publish_java_unmodeled_receiver_boundary(query, outcome, member_name);
+    }
+    ControlFlow::Continue(Box::new(evidence))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn java_native_call_evidence(
     java: &JavaAnalyzer,
@@ -850,6 +1328,15 @@ fn java_native_call_evidence(
         return Ok(CallEvidence::default());
     }
     let mut evidence = CallEvidence::native_java_selected();
+    if outcome.status == DefinitionLookupStatus::NoDefinition
+        && outcome.definitions.is_empty()
+        && outcome.lexical_definition.is_none()
+        && outcome.modeled_definitions.is_empty()
+        && let Some(type_node) = java_native_anonymous_type_at_site(&query, work)?
+    {
+        java_native_anonymous_supertype_evidence(java, query, outcome, type_node, work)?;
+        return Ok(evidence);
+    }
     let Some(call_site) = java_native_call_site(query) else {
         return Ok(evidence);
     };
@@ -903,81 +1390,20 @@ fn java_native_call_evidence(
     } = call_site
         && outcome.definitions.is_empty()
         && outcome.lexical_definition.is_none()
+        && let Some(evidence) = java_native_constructor_call_evidence(
+            java,
+            query,
+            token,
+            outcome,
+            creation,
+            type_node,
+            argument_binding,
+            call_binding_reason_digests,
+            work,
+            batch,
+        )?
     {
-        let type_name = java_native_constructor_type_name(query, creation, type_node, work, batch)?;
-        if type_name.is_none()
-            && java_object_creation_enclosing_expression(creation, type_node).is_some()
-            && outcome.definitions.is_empty()
-            && outcome.lexical_definition.is_none()
-        {
-            outcome.status = DefinitionLookupStatus::Incomplete;
-            outcome.diagnostics.push(DefinitionLookupDiagnostic {
-                kind: "java_qualified_constructor_incomplete".into(),
-                message:
-                    "the enclosing instance has no resolved static owner for its inner constructor"
-                        .into(),
-                claim: None,
-            });
-            return Ok(evidence);
-        }
-        let (actual_types, creation_arguments) = if type_name.is_some() {
-            (
-                java_native_call_argument_types(java, query, token, creation, work, batch)?,
-                java_native_creation_type_arguments(query, creation, work, batch)?,
-            )
-        } else {
-            (None, None)
-        };
-        if let Some((proof, owner, member)) = type_name.and_then(|type_name| {
-            java_native_external_constructor_proof(
-                java,
-                query,
-                token,
-                creation,
-                &type_name,
-                actual_types.as_deref(),
-                creation_arguments.as_deref(),
-            )
-        }) {
-            // Constructor-only exception: the exact constructed owner's
-            // unread hierarchy cannot hide a constructor, which is not inherited.
-            // Do not export these identities to a later member receiver.
-            let constructor_reasons = argument_binding
-                .map(|binding| {
-                    binding
-                        .constructor_hierarchy_reason_digests
-                        .iter()
-                        .filter(|(candidate, _)| candidate.as_ref() == owner)
-                        .map(|(_, digest)| *digest)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            if let Some(proof) = proof
-                && argument_binding.is_some_and(|binding| {
-                    let discharge = proof.type_argument_bindings.as_ref().and_then(|_| {
-                        proof
-                            .external_member_identity()
-                            .map(|identity| identity.jvm_generic_signature_obligation_digest())
-                    });
-                    binding.admits(
-                        &proof,
-                        &owner,
-                        &member,
-                        &constructor_reasons,
-                        discharge.as_slice(),
-                    )
-                })
-            {
-                if let Some(binding) = argument_binding {
-                    call_binding_reason_digests
-                        .extend_from_slice(&binding.call_binding_reason_digests);
-                }
-                publish_java_external_call_boundary(query, outcome, &proof, &owner, &member);
-                return Ok(evidence.with_native_java_external_call(proof, &owner, &member, false));
-            }
-            publish_java_external_incomplete_member_identity(query, outcome, &owner, &member);
-            return Ok(evidence.with_native_java_external_member_identity(&owner, &member));
-        }
+        return Ok(*evidence);
     }
     if !outcome.definitions.is_empty()
         || outcome.lexical_definition.is_some()
@@ -1037,295 +1463,25 @@ fn java_native_call_evidence(
                 })
                 .transpose()?;
 
-            let inherited_external_member =
-                (matches!(receiver_type, Some(JavaNativeReceiverResolution::Typed))
-                    && receiver.is_some_and(|receiver| {
-                        !matches!(receiver.kind(), "this" | "super")
-                            && java_qualified_this_qualifier(receiver).is_none()
-                    })
-                    && !java_native_super_invocation(call_site))
-                .then(|| argument_binding?.inherited_external_member.as_ref())
-                .flatten()
-                .filter(|receipt| receipt.member_name == member_name);
-            let external_call = if let Some(receipt) = inherited_external_member {
-                java_native_external_method_resolution(
-                    java,
-                    query,
-                    token,
-                    &receipt.identity.owner.owner_fqn,
-                    member_name,
-                    &actual_types,
-                    JavaNativeReceiverForm::BoundValue,
-                    None,
-                )
-            } else if receiver.is_some() {
-                match receiver_type.as_ref() {
-                    Some(
-                        JavaNativeReceiverResolution::External {
-                            owner,
-                            form,
-                            arguments,
-                        }
-                        | JavaNativeReceiverResolution::ParameterizedCallResult {
-                            owner,
-                            form,
-                            arguments,
-                        },
-                    ) => java_native_external_method_resolution(
-                        java,
-                        query,
-                        token,
-                        owner,
-                        member_name,
-                        &actual_types,
-                        *form,
-                        arguments.as_deref(),
-                    ),
-                    // JLS 10.7: the array's public Object members. `clone` is
-                    // the array's own public method (result type is the array
-                    // type) and `length` is a field; neither is Object's, so
-                    // they stay unresolved rather than binding Object.clone.
-                    Some(JavaNativeReceiverResolution::Array) => {
-                        brokk_bifrost_jvm::intrinsics::array_receiver_member_root(Language::Java)
-                            .filter(|_| member_name != "clone")
-                            .and_then(|root| {
-                                java_native_external_method_resolution(
-                                    java,
-                                    query,
-                                    token,
-                                    root,
-                                    member_name,
-                                    &actual_types,
-                                    JavaNativeReceiverForm::BoundValue,
-                                    None,
-                                )
-                            })
-                    }
-                    Some(
-                        JavaNativeReceiverResolution::Typed | JavaNativeReceiverResolution::Untyped,
-                    )
-                    | None => None,
-                }
-            } else if native_external_member_inventory_selected(outcome) {
-                // #7619: a selected nearer inherited member owns this call.
-                // Static imports cannot replace its external inventory family.
-                None
-            } else {
-                let mut matching = external_static_imports
-                    .iter()
-                    .filter(|boundary| boundary.member == member_name);
-                let boundary = matching.next();
-                if matching.next().is_some() {
-                    None
-                } else {
-                    boundary.and_then(|boundary| {
-                        let owner = java_native_external_type(java, query, token, &boundary.owner)?;
-                        java_native_external_method_resolution(
-                            java,
-                            query,
-                            token,
-                            owner.fqn(),
-                            member_name,
-                            &actual_types,
-                            JavaNativeReceiverForm::TypeQualifier,
-                            None,
-                        )
-                    })
-                }
-            };
-            let external_call = external_call.or_else(|| {
-                // This canonical value comes from selected external inventory
-                // rows, not from parsing the call's source text.
-                if (!qualified_super_proven
-                    && receiver.is_some_and(|receiver| {
-                        !matches!(receiver.kind(), "this" | "super")
-                            && java_qualified_this_qualifier(receiver).is_none()
-                    }))
-                    || !native_external_member_inventory_selected(outcome)
-                {
-                    return None;
-                }
-                let (owner, selected_member) = outcome.reference.as_ref()?.text.rsplit_once('.')?;
-                if selected_member != member_name {
-                    return None;
-                }
-                java_native_external_method_resolution(
-                    java,
-                    query,
-                    token,
-                    owner,
-                    selected_member,
-                    &actual_types,
-                    JavaNativeReceiverForm::BoundValue,
-                    None,
-                )
-                .or_else(|| {
-                    java_native_external_method_resolution(
-                        java,
-                        query,
-                        token,
-                        owner,
-                        selected_member,
-                        &actual_types,
-                        JavaNativeReceiverForm::TypeQualifier,
-                        None,
-                    )
-                })
-            });
-            if let Some(JavaNativeExternalMethodResolution {
-                owner,
-                member,
-                invocation,
-                model_member_selection,
-            }) = external_call
-            {
-                evidence.model_member_selection = model_member_selection;
-                match invocation {
-                    JavaNativeExternalInvocation::Selected {
-                        mut proof,
-                        dispatch_closed,
-                    } => {
-                        // #11379: lookup routes a candidate, but only the exact
-                        // external invocation and this answer's admission can
-                        // publish it. Never turn source typing into Object typing.
-                        if let Some(receipt) = inherited_external_member {
-                            if proof.external_member_identity() != Some(&receipt.identity)
-                                || !argument_binding.is_some_and(|binding| {
-                                    binding.admits(
-                                        &proof,
-                                        &owner,
-                                        &member,
-                                        &receiver_call_reasons,
-                                        &receiver_discharges,
-                                    )
-                                })
-                            {
-                                return Ok(evidence);
-                            }
-                            proof.declaration_is_abstract = receipt.declaration_is_abstract;
-                        }
-                        if matches!(
-                            receiver_type.as_ref(),
-                            Some(JavaNativeReceiverResolution::External {
-                                form: JavaNativeReceiverForm::TypeQualifier,
-                                ..
-                            })
-                        ) && let Some(binding) = argument_binding
-                        {
-                            // JLS 6.5.2: a static-imported field may obscure
-                            // this type name. No member proof on the type
-                            // decides that, so the exact call stays unpublished.
-                            if !binding.obscuring_name_reason_digests.is_empty() {
-                                publish_java_external_incomplete_member_identity(
-                                    query, outcome, &owner, &member,
-                                );
-                                return Ok(evidence
-                                    .with_native_java_external_member_identity(&owner, &member));
-                            }
-                            // The qualifier is a type, not a value whose declared
-                            // type may be a supertype of the actual member owner.
-                            // Only the exact declaring model identity can close it.
-                            binding.extend_static_type_qualifier_reasons(
-                                &proof,
-                                &mut receiver_call_reasons,
-                            );
-                        }
-                        // #7619: strict and loose invocation applicability do
-                        // not depend on the return type (JLS 15.12.2). A type
-                        // parameter anywhere in a parameter already makes the
-                        // Java conversion prover return Unknown. Thus a proven
-                        // conversion for every argument permits the registered
-                        // result-only generic obligation to remain on the result
-                        // type without contaminating the actual-to-formal binding.
-                        // Never bypass any other shared receiver obligation.
-                        let needs_owner_discharge = matches!(
-                            receiver_type.as_ref(),
-                            Some(JavaNativeReceiverResolution::ParameterizedCallResult { .. })
-                        ) || (matches!(
-                            receiver_type.as_ref(),
-                            Some(JavaNativeReceiverResolution::External {
-                                form: JavaNativeReceiverForm::BoundValue,
-                                ..
-                            })
-                        ) && argument_binding.is_some_and(
-                            |binding| !binding.static_type_qualifier_reason_digests.is_empty(),
-                        ));
-                        // receiver_discharges holds the generic-signature
-                        // obligations of the receiver chain whose results are
-                        // proven exact: each inner result is ground, back to the
-                        // first result that is not (#7860). They pass only from
-                        // a ground result to its consumer, through the proof, and
-                        // never through receiver_call_reasons, which this call
-                        // exports: a later call of the same declaration shares
-                        // the digest and may not be ground (#7667).
-                        // A value receiver must not reuse a type qualifier's
-                        // owner discharge, even when the member is selected.
-                        if needs_owner_discharge
-                            && !argument_binding.is_some_and(|binding| {
-                                binding.admits(
-                                    &proof,
-                                    &owner,
-                                    &member,
-                                    &receiver_call_reasons,
-                                    &receiver_discharges,
-                                )
-                            })
-                        {
-                            publish_java_external_incomplete_member_identity(
-                                query, outcome, &owner, &member,
-                            );
-                            return Ok(
-                                evidence.with_native_java_external_member_identity(&owner, &member)
-                            );
-                        }
-                        // Each inherited call-local identity is accepted only
-                        // after that receiver call independently proved the same
-                        // selected member and all conversions. Owner uncertainty
-                        // and inherited generic-result reasons are never exported.
-                        call_binding_reason_digests.extend_from_slice(&receiver_call_reasons);
-                        if let Some(binding) = argument_binding {
-                            call_binding_reason_digests
-                                .extend_from_slice(&binding.call_binding_reason_digests);
-                        }
-                        proof.implicit_receiver = proof.has_receiver()
-                            && argument_binding.is_some_and(|binding| binding.implicit_receiver);
-                        // A consumer of this call's ground result inherits the
-                        // receiver chain's discharges through the proof.
-                        proof.receiver_result_discharges = std::mem::take(&mut receiver_discharges);
-                        publish_java_external_call_boundary(
-                            query, outcome, &proof, &owner, &member,
-                        );
-                        evidence = evidence.with_native_java_external_call(
-                            *proof,
-                            &owner,
-                            &member,
-                            // The inherited-member bridge adds no nonvirtual
-                            // proof, but a selected final member keeps its own.
-                            dispatch_closed
-                                || (inherited_external_member.is_none()
-                                    && java_native_super_invocation(call_site)),
-                        );
-                    }
-                    JavaNativeExternalInvocation::Witnessed => {
-                        publish_java_external_incomplete_member_identity(
-                            query, outcome, &owner, &member,
-                        );
-                        evidence =
-                            evidence.with_native_java_external_member_identity(&owner, &member);
-                    }
-                    JavaNativeExternalInvocation::Rejected => {
-                        // A known inapplicable member can still be named for
-                        // navigation, without becoming a structured call identity.
-                        publish_java_external_member_identity(query, outcome, &owner, &member);
-                    }
-                }
-            } else if receiver.is_some()
-                && matches!(receiver_type, Some(JavaNativeReceiverResolution::Untyped))
-                && outcome.status == DefinitionLookupStatus::Incomplete
-                && outcome.definitions.is_empty()
-                && outcome.lexical_definition.is_none()
-            {
-                publish_java_unmodeled_receiver_boundary(query, outcome, member_name);
+            match java_native_external_method_call_evidence(
+                java,
+                query,
+                token,
+                outcome,
+                call_site,
+                external_static_imports,
+                argument_binding,
+                call_binding_reason_digests,
+                &actual_types,
+                receiver_type,
+                receiver_call_reasons,
+                receiver_discharges,
+                evidence,
+                qualified_super_proven,
+                member_name,
+            ) {
+                ControlFlow::Break(evidence) => return Ok(*evidence),
+                ControlFlow::Continue(next) => evidence = *next,
             }
             if let Some(receiver) = receiver {
                 publish_java_imported_bound_boundary(
@@ -1670,6 +1826,7 @@ fn java_native_call_site<'tree>(
             });
         }
         if node.kind() == "object_creation_expression"
+            && !java_has_anonymous_class_body(node)
             && let Some(type_node) = node.child_by_field_name("type")
             && java_constructor_type_terminal(type_node).is_some_and(|terminal| {
                 terminal.start_byte() == query.site.focus_start_byte
@@ -1891,6 +2048,12 @@ fn java_native_external_receiver_from_site_type(
             actuals.as_deref(),
             creation_arguments.as_deref(),
         );
+        if matches!(
+            binding.as_ref(),
+            Some(JavaNativeConstructorProof::ScopedRefusal)
+        ) {
+            return Ok(JavaNativeReceiverResolution::Untyped);
+        }
         let diamond = type_node.kind() == "generic_type"
             && brokk_bifrost_jvm::java::graph_support::java_type_argument_nodes(type_node)
                 .is_empty();
@@ -1901,7 +2064,7 @@ fn java_native_external_receiver_from_site_type(
         // already types such a creation by the same written class.
         if !diamond
             && actuals.is_some()
-            && let Some((_, owner, _)) = binding.as_ref()
+            && let Some(JavaNativeConstructorProof::Applicable { owner, .. }) = binding.as_ref()
         {
             return Ok(JavaNativeReceiverResolution::External {
                 owner: owner.clone(),
@@ -1913,7 +2076,15 @@ fn java_native_external_receiver_from_site_type(
         // alternatives. A rejected binding has none. Reuse the same
         // refusal rule as nested argument conversion without resolving
         // the call again while the site's store reader is held.
-        if java_native_creation_constructor_refused(false, false, false, binding.is_some()) {
+        if java_native_creation_constructor_refused(
+            false,
+            false,
+            false,
+            matches!(
+                binding.as_ref(),
+                Some(JavaNativeConstructorProof::Applicable { .. })
+            ),
+        ) {
             return Ok(JavaNativeReceiverResolution::Untyped);
         }
     }
@@ -2084,17 +2255,15 @@ fn java_native_external_type(
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
     spelling: &str,
 ) -> Option<crate::analyzer::jvm::external::JvmExternalType> {
-    let selected = java.selected_jdk_artifact_for_file(query.analyzer, query.file);
-    match java.resolve_type_name_with_selected_jdk(
+    let resolved = java.resolve_type_name_with_selected_jdk(
         token,
         crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
         query.file,
         spelling,
-        selected
-            .as_ref()
-            .and_then(|evidence| evidence.single_raw_sha256())
-            .as_deref(),
-    )? {
+        java.selected_jdk_identity_for_file(query.analyzer, query.file)
+            .as_ref(),
+    );
+    match resolved? {
         JavaTypeResolution::External(external) => Some(external.into_type()),
         JavaTypeResolution::Source(_) => None,
     }
@@ -2108,13 +2277,11 @@ fn java_native_static_external_type(
     query: BoundedReceiverQuery<'_>,
     fqn: &str,
 ) -> Option<crate::analyzer::jvm::external::JvmExternalType> {
-    let selected = java.selected_jdk_artifact_for_file(query.analyzer, query.file);
-    let surface = match selected
+    let surface = match java
+        .selected_jdk_identity_for_file(query.analyzer, query.file)
         .as_ref()
-        .and_then(|evidence| evidence.single_raw_sha256())
-        .as_deref()
     {
-        Some(digest) => java.external_declarations_for_source_jdk(
+        Some(digest) => java.external_declarations_for_jdk_identity(
             crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
             digest,
         ),
@@ -2164,10 +2331,8 @@ fn java_native_external_method_resolution(
         crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
         query.file,
         &canonical,
-        selected
-            .as_ref()
-            .and_then(|evidence| evidence.single_raw_sha256())
-            .as_deref(),
+        java.selected_jdk_identity_for_file(query.analyzer, query.file)
+            .as_ref(),
     )?;
     // The written receiver can inherit this member from another declaring owner.
     // Canonical declaration identity and bound-receiver dispatch are independent.
@@ -2178,12 +2343,11 @@ fn java_native_external_method_resolution(
     if resolved.is_static() == bound_receiver {
         return None;
     }
-    let surface = match selected
+    let surface = match java
+        .selected_jdk_identity_for_file(query.analyzer, query.file)
         .as_ref()
-        .and_then(|artifact| artifact.single_raw_sha256())
-        .as_deref()
     {
-        Some(digest) => java.external_declarations_for_source_jdk(
+        Some(digest) => java.external_declarations_for_jdk_identity(
             crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
             digest,
         ),
@@ -2227,7 +2391,8 @@ fn java_native_external_method_resolution(
                         JavaNativeExternalInvocation::Rejected
                     }
                     JavaExternalInvocationFailure::Ambiguous
-                    | JavaExternalInvocationFailure::Unproven => {
+                    | JavaExternalInvocationFailure::Unproven
+                    | JavaExternalInvocationFailure::UnsupportedReceiver => {
                         JavaNativeExternalInvocation::Witnessed
                     }
                 },
@@ -2554,9 +2719,7 @@ fn java_native_argument_type_with_call_reasons(
                             });
                         }
                         let identity = proof.external_member_identity()?;
-                        return match _java
-                            .inner
-                            .analyzer_store()
+                        return match brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(_java.inner.analyzer_store().as_ref())
                             .selected_external_member_return_type(identity)
                         {
                             Ok(ty) => ty.and_then(|term| {
@@ -2772,6 +2935,18 @@ fn java_native_creation_type_arguments(
     )
 }
 
+// Scoped refusal cannot witness that creation produced the nominal owner.
+// Keep it distinct from an applicable but unselected constructor family.
+#[allow(clippy::large_enum_variant)] // Consumed locally after argument resolution; never held across recursive lookup or collected.
+enum JavaNativeConstructorProof {
+    Applicable {
+        proof: Option<ExactExternalCallProof>,
+        owner: String,
+        member: String,
+    },
+    ScopedRefusal,
+}
+
 fn java_native_external_constructor_proof(
     java: &JavaAnalyzer,
     query: BoundedReceiverQuery<'_>,
@@ -2780,11 +2955,17 @@ fn java_native_external_constructor_proof(
     type_name: &str,
     actual_types: Option<&[TypeRef]>,
     creation_arguments: Option<&[TypeRef]>,
-) -> Option<(Option<ExactExternalCallProof>, String, String)> {
+) -> Option<JavaNativeConstructorProof> {
+    if java_has_anonymous_class_body(creation) {
+        return None;
+    }
     let owner = java_native_external_type(java, query, token, type_name)?;
     let type_node = creation
         .child_by_field_name("type")
         .expect("a constructor call site has a structured type node");
+    if creation.child_by_field_name("type_arguments").is_some() {
+        return Some(JavaNativeConstructorProof::ScopedRefusal);
+    }
     if java_object_creation_enclosing_expression(creation, type_node).is_some()
         && owner.fqn() != type_name
     {
@@ -2807,8 +2988,73 @@ fn java_native_external_constructor_proof(
         );
     }
     let Some(actual_types) = actual_types else {
-        return Some((None, owner.fqn().to_owned(), "<init>".to_owned()));
+        return Some(JavaNativeConstructorProof::Applicable {
+            proof: None,
+            owner: owner.fqn().to_owned(),
+            member: "<init>".to_owned(),
+        });
     };
+    let selected_jdk = java.selected_jdk_artifact_for_file(query.analyzer, query.file);
+    let surface = match java
+        .selected_jdk_identity_for_file(query.analyzer, query.file)
+        .as_ref()
+    {
+        Some(digest) => java.external_declarations_for_jdk_identity(
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
+            digest,
+        ),
+        None => java.external_declarations(
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
+        ),
+    }
+    .with_active_models(
+        query
+            .analyzer
+            .active_semantic_model_snapshot()
+            .map(|snapshot| std::sync::Arc::clone(snapshot.active_models())),
+    );
+    let recorder = QueryGapRecorder::new(java);
+    let uncancelled = brokk_bifrost_core::cancellation::CancellationToken::new();
+    let (affected, certified) = surface.local_constructor_invocation(
+        &recorder,
+        owner.fqn(),
+        actual_types,
+        creation_arguments,
+        query.cancellation.unwrap_or(&uncancelled),
+    );
+    if let Some(certified) = certified {
+        let mut proof = ExactExternalCallProof::java_external_constructor(
+            owner.fqn(),
+            "<init>",
+            certified.parameter_count,
+        )
+        .with_external_member_identity(Some(certified.identity))
+        .with_source_jdk_artifact(selected_jdk.filter(|artifact| {
+            certified
+                .jdk_artifact_sha256
+                .as_deref()
+                .is_some_and(|digest| artifact.contains_raw_sha256(digest))
+        }));
+        proof.fixed_array_invocation = certified.fixed_array_invocation;
+        proof.type_argument_bindings = certified.owner_type_argument_bindings.map(|bindings| {
+            let mut bindings = bindings.into_iter().collect::<Vec<_>>();
+            bindings.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+            bindings
+                .into_iter()
+                .map(|(name, term)| (name.into_boxed_str(), term))
+                .collect()
+        });
+        return Some(JavaNativeConstructorProof::Applicable {
+            proof: Some(proof),
+            owner: owner.fqn().to_owned(),
+            member: "<init>".to_owned(),
+        });
+    }
+    if affected {
+        // Do not let the ordinary collapsed member path turn a refused
+        // provider-scoped family proof into a confident constructor answer.
+        return Some(JavaNativeConstructorProof::ScopedRefusal);
+    }
     // Constructor descriptors have the same instance declaration shape as
     // methods. Reuse their strict, loose and variable-arity selection, then
     // publish a receiverless constructor application of the selected formal
@@ -2833,11 +3079,17 @@ fn java_native_external_constructor_proof(
             .with_external_member_identity(proof.external_member_identity().cloned())
             .with_source_jdk_artifact(proof.source_jdk_artifact.clone());
             constructor.type_argument_bindings = proof.type_argument_bindings;
-            Some((Some(constructor), resolution.owner, resolution.member))
+            Some(JavaNativeConstructorProof::Applicable {
+                proof: Some(constructor),
+                owner: resolution.owner,
+                member: resolution.member,
+            })
         }
-        JavaNativeExternalInvocation::Witnessed => {
-            Some((None, resolution.owner, resolution.member))
-        }
+        JavaNativeExternalInvocation::Witnessed => Some(JavaNativeConstructorProof::Applicable {
+            proof: None,
+            owner: resolution.owner,
+            member: resolution.member,
+        }),
         JavaNativeExternalInvocation::Rejected => None,
     }
 }
@@ -2866,7 +3118,9 @@ fn publish_java_external_call_boundary(
             message: format!(
                 "`{}` names an external Java callable; inventory member {:?}",
                 proof.canonical_callee(),
-                proof.external_member_identity()
+                proof
+                    .external_member_identity()
+                    .map(|identity| identity.diagnostic())
             ),
             claim: Some(UnindexedClaim::external_boundary(
                 format!("{owner}.{member}"),
@@ -2896,6 +3150,61 @@ fn java_creation_keyword_anchor(query: BoundedReceiverQuery<'_>) -> Option<Resol
     })
 }
 
+// Recover only the structured written supertype focused at an anonymous
+// creation; ordinary creation and unrelated descendants are not type queries.
+fn java_native_anonymous_type_at_site<'tree>(
+    query: &BoundedReceiverQuery<'tree>,
+    work: &ReceiverAnalysisWork,
+) -> Result<Option<Node<'tree>>, JavaNativePointStop> {
+    let Some(tree) = query.tree else {
+        return Ok(None);
+    };
+    let start = query.site.focus_start_byte;
+    let end = query.site.focus_end_byte;
+    let Some(reference) = tree.root_node().named_descendant_for_byte_range(start, end) else {
+        return Ok(None);
+    };
+    if reference.start_byte() != start || reference.end_byte() != end {
+        return Ok(None);
+    }
+    let mut ancestor = reference.parent();
+    // Only grammar type wrappers can connect the focused terminal to its
+    // creation. Stop at the first unrelated parent instead of walking to root.
+    for _ in 0..crate::analyzer::java::call_conversion::JAVA_EXPRESSION_DEPTH_LIMIT {
+        if query
+            .cancellation
+            .is_some_and(|cancellation| cancellation.is_cancelled())
+        {
+            return Err(JavaNativePointStop::Cancelled(*work));
+        }
+        let Some(node) = ancestor else {
+            return Ok(None);
+        };
+        if node.kind() == "object_creation_expression" {
+            let Some(type_node) = node.child_by_field_name("type") else {
+                return Ok(None);
+            };
+            return Ok((java_has_anonymous_class_body(node)
+                && java_object_creation_enclosing_expression(node, type_node).is_none()
+                && java_constructor_type_terminal(type_node)
+                    .is_some_and(|terminal| terminal.id() == reference.id()))
+            .then_some(type_node));
+        }
+        if !matches!(
+            node.kind(),
+            "scoped_type_identifier" | "generic_type" | "annotated_type"
+        ) {
+            return Ok(None);
+        }
+        ancestor = node.parent();
+    }
+    brokk_bifrost_analysis::analyzer::i_analyzer::join_execution_dependence(query.analyzer);
+    Err(JavaNativePointStop::Exceeded(
+        brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit::TotalWork,
+        *work,
+    ))
+}
+
 fn java_constructor_reference_namespace(
     query: &BoundedReceiverQuery<'_>,
 ) -> Option<ResolutionNamespace> {
@@ -2921,16 +3230,11 @@ fn java_constructor_reference_namespace(
         {
             // An anonymous creation names its written supertype; its synthetic
             // constructor has no source declaration to navigate to.
-            return Some(
-                if named_children(node)
-                    .into_iter()
-                    .any(|child| child.kind() == "class_body")
-                {
-                    ResolutionNamespace::Type
-                } else {
-                    ResolutionNamespace::Constructor
-                },
-            );
+            return Some(if java_has_anonymous_class_body(node) {
+                ResolutionNamespace::Type
+            } else {
+                ResolutionNamespace::Constructor
+            });
         }
         ancestor = node.parent();
     }
@@ -3030,13 +3334,13 @@ fn java_observed_value_type(
     answer: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedNativeReferenceTypes,
 ) -> brokk_bifrost_analysis::analyzer::semantic::ObservedValueType {
     use brokk_bifrost_analysis::analyzer::native_points::selected_value_type_for_barrier;
-    use brokk_bifrost_analysis::analyzer::resolution::FactProjectedTypeNodeForm;
     use brokk_bifrost_analysis::analyzer::semantic::{
         ObservedValueType, ValueShape, ValueTypeBarrierReason,
     };
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
         SelectedNativeDefinition, SelectedNativeTypes,
     };
+    use brokk_bifrost_resolution::resolution::FactProjectedTypeNodeForm;
     let selected = match selected_value_type_for_barrier(&answer.answer, answer.query_result_slot) {
         Ok(Some(selected)) => selected,
         Ok(None) => return ObservedValueType::Undecided(ValueTypeBarrierReason::IncompleteType),
@@ -3067,25 +3371,28 @@ fn java_observed_value_type(
             }
         }
     }
-    // An external owner that a selected provider declares is a nominal proof.
-    // Decide it before the intrinsic descriptors: the store also gives every
-    // selected external owner a synthesized LanguageBuiltin descriptor (#7853),
-    // which the rule below would reject. An implicit-package name that no
-    // provider declares proves nothing and falls through to that rule.
-    if let Some((_, owner)) = external_owners
-        .iter()
-        .find(|(identity, owner)| *identity == selected.identity() && owner.is_provider_declared())
-    {
-        return ObservedValueType::Named {
-            canonical: owner.owner_fqn.to_string(),
-        };
-    }
     if let Some(descriptor) = intrinsic
         .iter()
         .find(|item| item.identity() == selected.identity())
     {
         use brokk_bifrost_core::analyzer::resolution_facts::IntrinsicTypeKind;
         return match descriptor.kind() {
+            // External owner descriptors prove a name; provider authority determines
+            // whether that name establishes a resolved nominal type (#7853).
+            IntrinsicTypeKind::ExternalOwner => match external_owners
+                .iter()
+                .find(|(identity, _)| *identity == selected.identity())
+            {
+                Some((_, owner))
+                    if owner.is_provider_declared()
+                        || owner.owner_fqn.as_ref() == "java.lang.String" =>
+                {
+                    ObservedValueType::Named {
+                        canonical: owner.owner_fqn.to_string(),
+                    }
+                }
+                _ => ObservedValueType::Undecided(ValueTypeBarrierReason::IncompleteType),
+            },
             IntrinsicTypeKind::Array => ObservedValueType::NonNamed(ValueShape::Array),
             IntrinsicTypeKind::Primitive if descriptor.spelling() != "null" => {
                 ObservedValueType::Named {
@@ -3136,7 +3443,7 @@ pub(super) fn observed_value_type(
     brokk_bifrost_analysis::analyzer::semantic::SemanticProviderError,
 > {
     use ValueTypeBarrierReason::{
-        BudgetExceeded, Cancelled, IncompleteType, UnavailableObservation, UnsupportedLanguage,
+        Cancelled, IncompleteType, UnavailableObservation, UnsupportedLanguage,
     };
     use brokk_bifrost_analysis::analyzer::semantic::{
         ObservedValueType, SemanticWork, ValueTypeBarrierReason, frozen_call_operand_node,
@@ -3149,7 +3456,7 @@ pub(super) fn observed_value_type(
         return Ok(ObservedValueType::Undecided(Cancelled));
     }
     if !request.charge_execution_traversal(1) {
-        return Ok(ObservedValueType::Undecided(BudgetExceeded));
+        return Ok(ObservedValueType::Undecided(BUDGET_STOP));
     }
     let java =
         resolve_analyzer::<JavaAnalyzer>(analyzer).expect("Java support belongs to Java analyzer");
@@ -3247,12 +3554,12 @@ pub(super) fn observed_value_type(
     if !request
         .charge_execution_traversal(work.scope_nodes.saturating_add(work.hierarchy_order_steps))
     {
-        return Ok(ObservedValueType::Undecided(BudgetExceeded));
+        return Ok(ObservedValueType::Undecided(BUDGET_STOP));
     }
     Ok(match result {
         BoundedResolution::Complete { value, .. } => value,
         BoundedResolution::Cancelled { .. } => ObservedValueType::Undecided(Cancelled),
-        BoundedResolution::Exceeded { .. } => ObservedValueType::Undecided(BudgetExceeded),
+        BoundedResolution::Exceeded { .. } => ObservedValueType::Undecided(BUDGET_STOP),
         BoundedResolution::Unavailable { .. } => {
             ObservedValueType::Undecided(UnavailableObservation)
         }
@@ -3264,7 +3571,7 @@ pub(super) fn observed_value_type(
 fn java_import_context(
     java: &JavaAnalyzer,
     analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
-    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::JvmSelectedOperation<'_>,
     path: &str,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
 ) -> brokk_bifrost_analysis::analyzer::store::Result<JavaImportContext> {
@@ -3284,7 +3591,7 @@ fn java_import_context(
 fn prepare_context(
     java: &JavaAnalyzer,
     analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
-    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    operation: &dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::JvmSelectedOperation<'_>,
     path: &str,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
 ) -> brokk_bifrost_analysis::analyzer::store::Result<NativePointContext> {

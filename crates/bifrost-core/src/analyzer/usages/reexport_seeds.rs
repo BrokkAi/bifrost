@@ -10,7 +10,7 @@
 //! functions.
 
 use crate::analyzer::ProjectFile;
-use crate::analyzer::usages::model::{ExportEntry, ExportIndex};
+use crate::analyzer::usages::model::ExportIndex;
 use crate::analyzer::usages::{ImportEdge, ImportEdgeKind};
 use crate::hash::HashMap;
 use std::collections::{BTreeSet, VecDeque};
@@ -33,17 +33,7 @@ pub fn seeds_for_target(
     let mut seeds: BTreeSet<(ProjectFile, String)> = BTreeSet::new();
     if let Some(exports) = exports_by_file.get(target_file) {
         for (exported_name, entry) in &exports.exports_by_name {
-            let local = match entry {
-                ExportEntry::Local { local_name } => Some(local_name.as_str()),
-                ExportEntry::Default { local_name } => {
-                    // Anonymous default exports have no local binding, but their
-                    // analyzer declaration is the file-scoped synthetic `default`.
-                    // Treat that structured declaration name as the local export
-                    // identity so inverse queries can seed it.
-                    Some(local_name.as_deref().unwrap_or("default"))
-                }
-                ExportEntry::ReexportedNamed { .. } | ExportEntry::ReexportedModule { .. } => None,
-            };
+            let local = entry.local_binding_name();
             if let Some(local_name) = local
                 && export_local_matches_target(
                     local_name,

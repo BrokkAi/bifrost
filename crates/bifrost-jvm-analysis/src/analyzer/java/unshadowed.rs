@@ -21,6 +21,7 @@
 
 use crate::analyzer::java::JavaAnalyzer;
 use crate::analyzer::java::imports::{JavaTypeResolution, TypeNameOutcome};
+use crate::analyzer::jvm::external::SelectedJdkIdentity;
 use crate::analyzer::jvm::external::{
     ExplicitImportHit, JvmExternalDeclarations, JvmExternalType, JvmVisibility, LazyExternal,
     QueryGapRecorder, is_external_inheritable_by_package,
@@ -126,7 +127,7 @@ impl UnshadowedScope {
     pub(crate) fn check(
         java: &JavaAnalyzer,
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
-        selected_jdk_artifact_sha256: Option<&str>,
+        selected_jdk_identity: Option<&SelectedJdkIdentity>,
         external: &JvmExternalDeclarations<'_>,
         file: &ProjectFile,
         site: &UseSite<'_>,
@@ -135,7 +136,7 @@ impl UnshadowedScope {
         ScopeCheck {
             java,
             packs,
-            selected_jdk_artifact_sha256,
+            selected_jdk_identity,
             external,
             file,
             site,
@@ -171,7 +172,7 @@ impl UnshadowedScope {
 pub(crate) fn names_only_through_implicit_java_lang(
     java: &JavaAnalyzer,
     packs: crate::analyzer::jvm::external::ConsumedJvmModels,
-    selected_jdk_artifact_sha256: Option<&str>,
+    selected_jdk_identity: Option<&SelectedJdkIdentity>,
     external: &JvmExternalDeclarations<'_>,
     file: &ProjectFile,
     site: &UseSite<'_>,
@@ -180,7 +181,7 @@ pub(crate) fn names_only_through_implicit_java_lang(
     ScopeCheck {
         java,
         packs,
-        selected_jdk_artifact_sha256,
+        selected_jdk_identity,
         external,
         file,
         site,
@@ -192,7 +193,7 @@ pub(crate) fn names_only_through_implicit_java_lang(
 struct ScopeCheck<'a, 'q> {
     java: &'a JavaAnalyzer,
     packs: crate::analyzer::jvm::external::ConsumedJvmModels,
-    selected_jdk_artifact_sha256: Option<&'a str>,
+    selected_jdk_identity: Option<&'a SelectedJdkIdentity>,
     external: &'a JvmExternalDeclarations<'a>,
     file: &'a ProjectFile,
     site: &'a UseSite<'q>,
@@ -349,7 +350,7 @@ impl ScopeCheck<'_, '_> {
             self.packs.clone(),
             file,
             name,
-            self.selected_jdk_artifact_sha256,
+            self.selected_jdk_identity,
             None,
         )? {
             JavaTypeResolution::Source(unit) => Some(ClosureMember::Workspace(unit)),
@@ -365,7 +366,7 @@ impl ScopeCheck<'_, '_> {
         read_member_type_closure(
             self.java,
             self.packs.clone(),
-            self.selected_jdk_artifact_sha256,
+            self.selected_jdk_identity,
             &LazyExternal::Ready(self.external),
             self.site,
             self.simple_name,
@@ -400,7 +401,7 @@ fn source_supertype(
 fn read_member_type_closure(
     java: &JavaAnalyzer,
     packs: crate::analyzer::jvm::external::ConsumedJvmModels,
-    selected_jdk_artifact_sha256: Option<&str>,
+    selected_jdk_identity: Option<&SelectedJdkIdentity>,
     external: &LazyExternal<'_>,
     site: &UseSite<'_>,
     simple_name: &str,
@@ -439,7 +440,7 @@ fn read_member_type_closure(
                             ScopeCheck {
                                 java,
                                 packs: packs.clone(),
-                                selected_jdk_artifact_sha256,
+                                selected_jdk_identity,
                                 external: external.get(),
                                 file: unit.source(),
                                 site,
@@ -532,7 +533,7 @@ pub(crate) fn resolve_java_direct_external_supertypes(
     java: &JavaAnalyzer,
     token: QueryToken<'_>,
     packs: crate::analyzer::jvm::external::ConsumedJvmModels,
-    selected_jdk_artifact_sha256: Option<&str>,
+    selected_jdk_identity: Option<&SelectedJdkIdentity>,
     unit: &CodeUnit,
     implicit_supertype: Option<&str>,
 ) -> Result<DirectExternalSupertypes, ()> {
@@ -559,7 +560,7 @@ pub(crate) fn resolve_java_direct_external_supertypes(
             packs.clone(),
             unit.source(),
             &type_name,
-            selected_jdk_artifact_sha256,
+            selected_jdk_identity,
             None,
         ) {
             TypeNameOutcome::Resolved(JavaTypeResolution::External(hit)) => {
@@ -641,7 +642,7 @@ pub(crate) struct JavaAnalyzerMemberTypeEnv<'a, 'q, 'x> {
     pub(crate) java: &'a JavaAnalyzer,
     pub(crate) token: QueryToken<'q>,
     pub(crate) packs: crate::analyzer::jvm::external::ConsumedJvmModels,
-    pub(crate) selected_jdk_artifact_sha256: Option<&'a str>,
+    pub(crate) selected_jdk_identity: Option<&'a SelectedJdkIdentity>,
     pub(crate) external: &'a LazyExternal<'x>,
     pub(crate) site: Option<(&'a ProjectFile, &'a UseSite<'q>)>,
 }
@@ -731,7 +732,7 @@ impl WorkspaceMemberTypeEnv for JavaAnalyzerMemberTypeEnv<'_, '_, '_> {
             self.java,
             self.token,
             self.packs.clone(),
-            self.selected_jdk_artifact_sha256,
+            self.selected_jdk_identity,
             unit,
             implicit_supertype_at_site(
                 self.java,
@@ -1753,6 +1754,7 @@ fn fold_external_member_type_segments<E: WorkspaceMemberTypeEnv>(
     rest: &[String],
     access_file: &ProjectFile,
     site_enclosing_classes: &[CodeUnit],
+    blame: &CodeUnit,
     head_tier: PrecedenceTier,
 ) -> JavaContextualTypeOutcome {
     let access_package = env.package_name_of_file(access_file);
@@ -1764,10 +1766,7 @@ fn fold_external_member_type_segments<E: WorkspaceMemberTypeEnv>(
             current.package_name(),
             segment,
         ) else {
-            return match site_enclosing_classes.first() {
-                Some(blame) => JavaContextualTypeOutcome::Incomplete(blame.clone()),
-                None => JavaContextualTypeOutcome::MissingMemberOfBoundPrefix,
-            };
+            return JavaContextualTypeOutcome::Incomplete(blame.clone());
         };
         if candidates.len() > 1 {
             let mut hidden = HashSet::default();
@@ -1787,12 +1786,7 @@ fn fold_external_member_type_segments<E: WorkspaceMemberTypeEnv>(
                             Ok(true) => true,
                             Ok(false) => false,
                             Err(()) => {
-                                return match site_enclosing_classes.first() {
-                                    Some(blame) => {
-                                        JavaContextualTypeOutcome::Incomplete(blame.clone())
-                                    }
-                                    None => JavaContextualTypeOutcome::MissingMemberOfBoundPrefix,
-                                };
+                                return JavaContextualTypeOutcome::Incomplete(blame.clone());
                             }
                         }
                     {
@@ -1855,7 +1849,7 @@ fn fold_member_type_segments<E: WorkspaceMemberTypeEnv>(
     site_enclosing_classes: &[CodeUnit],
     head_tier: PrecedenceTier,
 ) -> JavaContextualTypeOutcome {
-    let mut current = head_unit;
+    let mut current = head_unit.clone();
     let last_idx = rest.len().saturating_sub(1);
     for (idx, segment) in rest.iter().enumerate() {
         match resolve_accessible_member_types_of_owner(
@@ -1873,6 +1867,7 @@ fn fold_member_type_segments<E: WorkspaceMemberTypeEnv>(
                     &rest[idx + 1..],
                     access_file,
                     site_enclosing_classes,
+                    site_enclosing_classes.first().unwrap_or(&head_unit),
                     head_tier,
                 );
             }
@@ -2089,6 +2084,7 @@ fn scan_contextual_java_type<E: WorkspaceMemberTypeEnv>(
                         rest,
                         file,
                         &enclosing_classes,
+                        &enclosing_classes[0],
                         PrecedenceTier::InheritedMember,
                     );
                 }
@@ -2143,7 +2139,7 @@ fn scan_contextual_java_type<E: WorkspaceMemberTypeEnv>(
 pub(crate) fn enclosing_member_type(
     java: &JavaAnalyzer,
     packs: crate::analyzer::jvm::external::ConsumedJvmModels,
-    selected_jdk_artifact_sha256: Option<&str>,
+    selected_jdk_identity: Option<&SelectedJdkIdentity>,
     external: &LazyExternal<'_>,
     file: &ProjectFile,
     site: &UseSite<'_>,
@@ -2153,7 +2149,7 @@ pub(crate) fn enclosing_member_type(
         java,
         token: site.token,
         packs,
-        selected_jdk_artifact_sha256,
+        selected_jdk_identity,
         external,
         site: Some((file, site)),
     };
@@ -2197,6 +2193,117 @@ mod tests {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryScope};
     use brokk_bifrost_test_macros::hardwon;
+
+    struct FoldEnv {
+        lookup: Result<Vec<JvmExternalType>, ()>,
+    }
+
+    impl WorkspaceMemberTypeEnv for FoldEnv {
+        fn is_live(&self) -> bool {
+            unimplemented!()
+        }
+        fn charge_step(&self) -> bool {
+            unimplemented!()
+        }
+        fn package_name_of_file(&self, _: &ProjectFile) -> String {
+            "p".into()
+        }
+        fn raw_supertypes_of(&self, _: &CodeUnit) -> Vec<String> {
+            unimplemented!()
+        }
+        fn forward_classes_by_fqn(&self, _: &str) -> Vec<CodeUnit> {
+            unimplemented!()
+        }
+        fn parent_of_unit(&self, _: &CodeUnit) -> Option<CodeUnit> {
+            unimplemented!()
+        }
+        fn enclosing_class_units_at(&self, _: &ProjectFile, _: usize) -> Vec<CodeUnit> {
+            unimplemented!()
+        }
+        fn unit_ranges(&self, _: &CodeUnit) -> Vec<Range> {
+            unimplemented!()
+        }
+        fn signature_metadata_of(&self, _: &CodeUnit) -> Vec<SignatureMetadata> {
+            unimplemented!()
+        }
+        fn import_infos_of(&self, _: &ProjectFile) -> Vec<ImportInfo> {
+            unimplemented!()
+        }
+        fn resolve_type_name_candidates_in_file(&self, _: &ProjectFile, _: &str) -> Vec<CodeUnit> {
+            unimplemented!()
+        }
+        fn direct_hierarchy_ancestors(&self, _: &CodeUnit) -> Result<Vec<CodeUnit>, ()> {
+            unimplemented!()
+        }
+        fn direct_external_supertypes(&self, _: &CodeUnit) -> Result<DirectExternalSupertypes, ()> {
+            unimplemented!()
+        }
+        fn inherited_external_member_types(
+            &self,
+            _: &[JvmExternalType],
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<JvmExternalType>, ()> {
+            self.lookup.clone()
+        }
+        fn external_supertypes(&self, _: &str) -> Result<Vec<String>, ()> {
+            Err(())
+        }
+    }
+
+    fn fold_test(lookup: Result<Vec<JvmExternalType>, ()>, incomplete: bool) {
+        let file = ProjectFile::new(std::env::temp_dir(), "Test.java");
+        let blame = CodeUnit::new(
+            file.clone(),
+            brokk_bifrost_core::analyzer::model::CodeUnitType::Class,
+            "p",
+            "Local",
+        );
+        let result = fold_external_member_type_segments(
+            &FoldEnv { lookup },
+            JvmExternalType::test_type("p.Head"),
+            &["Sub".into()],
+            &file,
+            &[],
+            &blame,
+            PrecedenceTier::LexicalBinding,
+        );
+        if incomplete {
+            assert!(matches!(result, JavaContextualTypeOutcome::Incomplete(unit) if unit == blame));
+        } else {
+            assert!(matches!(
+                result,
+                JavaContextualTypeOutcome::MissingMemberOfBoundPrefix
+            ));
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#19059: incomplete external member-type lookup reported MissingMemberOfBoundPrefix when no enclosing class"
+    )]
+    fn fold_external_lookup_incomplete_without_enclosing_class() {
+        fold_test(Err(()), true);
+    }
+
+    #[test]
+    #[hardwon(
+        "#19059: incomplete external member-type lookup reported MissingMemberOfBoundPrefix when no enclosing class"
+    )]
+    fn fold_external_subtype_incomplete_without_enclosing_class() {
+        fold_test(
+            Ok(vec![
+                JvmExternalType::test_type("p.A.Sub"),
+                JvmExternalType::test_type("p.B.Sub"),
+            ]),
+            true,
+        );
+    }
+
+    #[test]
+    fn fold_external_complete_negative_without_enclosing_class() {
+        fold_test(Ok(vec![]), false);
+    }
 
     struct MissingMemberVisibilityEnv<'a, 'q, 'x> {
         inner: JavaAnalyzerMemberTypeEnv<'a, 'q, 'x>,
@@ -2319,7 +2426,7 @@ mod tests {
                 java: &java,
                 token: scope.token(),
                 packs: crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
-                selected_jdk_artifact_sha256: None,
+                selected_jdk_identity: None,
                 external: &external,
                 site: None,
             },

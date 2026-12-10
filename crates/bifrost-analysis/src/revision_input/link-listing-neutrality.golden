@@ -1,0 +1,41 @@
+live certified=true
+file "chain"
+file "dir/file.rs"
+file "dir/up"
+file "file"
+omission "a" UnreadableSymlink
+omission "b" UnreadableSymlink
+omission "chain" Symlink
+omission "dangling" DanglingSymlink
+omission "dir/nested/link" SymlinkToDirectory
+omission "dir/up" Symlink
+omission "dir/x" SymlinkToDirectory
+omission "dirlink" SymlinkToDirectory
+omission "escaping" DanglingSymlink
+omission "file" Symlink
+revision certified=true
+file "dir/file.rs"
+omission "a" UnreadableSymlink
+omission "b" UnreadableSymlink
+omission "chain" Symlink
+omission "dangling" DanglingSymlink
+omission "dirlink" SymlinkToDirectory
+omission "escaping" UnreadableSymlink
+omission "file" Symlink
+omission "dir/up" Symlink
+omission "dir/x" SymlinkToDirectory
+omission "dir/nested/link" SymlinkToDirectory
+whole certified=true
+file "dir/file.rs"
+omission "a" UnreadableSymlink
+omission "b" UnreadableSymlink
+omission "chain" Symlink
+omission "dangling" DanglingSymlink
+omission "dirlink" SymlinkToDirectory
+omission "escaping" UnreadableSymlink
+omission "file" Symlink
+omission "dir/up" Symlink
+omission "dir/x" SymlinkToDirectory
+omission "dir/nested/link" SymlinkToDirectory
+bounded certified=true
+omission "" BoundedTree

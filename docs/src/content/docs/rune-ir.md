@@ -115,10 +115,6 @@ Bifrost rejects input with an error and renders nothing when:
 - a line is longer than the parser line-length limit, which is 16,000 bytes by default (the `BIFROST_MAX_LINE_LENGTH` environment variable changes it; see [Environment Variables](/reference/environment/));
 - the adapter produces no facts for the source.
 
-### VS Code
-
-The VS Code extension has a **Bifrost: Show Rune IR** command. The language server runs that command, and the language server is now the separate `bifrost-lsp` program. The `bifrost` binary described here does not serve it. See [LSP Server](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md) and [VS Code LSP](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/vscode.md) for its status.
-
 ## Language Adapter Mappings
 
 These tables describe how the tree-sitter adapters feed the normalized `query_code` model. They are not query syntax. Query normalized kinds and roles such as `call`, `assignment`, `callee`, and `right`; tree-sitter node names stay behind the adapter boundary. For the meaning of each kind and role, see [Code Query Vocabulary](/reference/code-query/).

@@ -1,5 +1,7 @@
 //! Solve receiver scopes before using dynamic writes as absence evidence.
 
+pub use brokk_bifrost_flow_api::type_flow::site::DynamicWriteEvidence;
+
 use super::correlations::CorrelationError;
 use super::field_slots::{FieldSlotIndex, receiver_values};
 use super::plan::{ProcedureRefinements, TypeFlowDiscovery, TypeFlowPlanError};
@@ -148,50 +150,6 @@ fn materialize_reference(
     Ok(artifact
         .procedure_handle(id)
         .expect("a retained procedure has a handle"))
-}
-
-/// Why an arbitrary-name mutation prevents an absence proof at another site.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DynamicWriteEvidence {
-    pub site: SourceSite,
-    /// Why receiver identity is incomplete. A separate scope bit determines
-    /// whether that uncertainty is global or constrained by `bounds`.
-    pub reason: Option<UnknownReason>,
-}
-
-impl DynamicWriteEvidence {
-    /// A stable source location suitable for a conditional finding sentence.
-    pub fn location(&self) -> String {
-        let path = crate::analyzer::semantic::WorkspaceRelativePath::try_from_path(
-            self.site.file.rel_path(),
-        )
-        .expect("a workspace write has a portable relative path");
-        let position = self.site.span.start();
-        format!(
-            "{}:{}:{}",
-            path.as_str(),
-            position.line() + 1,
-            position.byte_column() + 1
-        )
-    }
-
-    pub fn origin(&self) -> String {
-        let path = crate::analyzer::semantic::WorkspaceRelativePath::try_from_path(
-            self.site.file.rel_path(),
-        )
-        .expect("a workspace write has a portable relative path");
-        let position = self.site.span.start();
-        let scope = self
-            .reason
-            .as_ref()
-            .map_or_else(|| "bounded".to_owned(), ToString::to_string);
-        format!(
-            "unknown:dynamic_field_write:{scope}:{}:{}:{}",
-            path.as_str(),
-            position.line() + 1,
-            position.byte_column() + 1
-        )
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -639,28 +597,11 @@ fn candidate_roots(
             callers_by_name.entry(name).or_default().push(caller);
         }
     }
-    // Multiple write sites can share their entire caller frontier. Retain only
-    // this query's plain caller outcomes, never syntax or executable artifacts.
-    let mut incoming_by_unit: HashMap<CodeUnit, Result<Vec<CodeUnit>, String>> = HashMap::default();
-    struct Walk {
-        write_index: usize,
-        frontier: Vec<CodeUnit>,
-        seen: HashSet<CodeUnit>,
-        roots: HashSet<SemanticProcedureReference>,
-        failure: Option<String>,
-    }
-    let mut walks = Vec::new();
-    let mut candidates = HashSet::default();
+    let mut starts = Vec::new();
     let mut unbounded = Vec::new();
     for (write_index, write) in writes.iter().enumerate() {
         if let Some(unit) = units_by_reference.get(&write.procedure) {
-            walks.push(Walk {
-                write_index,
-                frontier: vec![unit.clone()],
-                seen: HashSet::default(),
-                roots: unmapped_roots.clone(),
-                failure: None,
-            });
+            starts.push((write_index, unit.clone()));
         } else {
             unbounded.push((
                 write_index,
@@ -669,15 +610,131 @@ fn candidate_roots(
         }
     }
     let limits = CallRelationLimits {
+        receiver_budget: Default::default(),
         max_files: usize::MAX,
         max_source_bytes: 256 * 1024 * 1024,
         max_candidates: DYNAMIC_SURVEY_MAX_INCOMING,
     };
+    let (roots, unbounded) = walk_candidate_roots(
+        CallerWalkStarts { starts, unbounded },
+        &roots_by_unit,
+        unmapped_roots,
+        &callers_by_name,
+        |unit| unit.identifier(),
+        || cancellation.is_cancelled(),
+        |needed| {
+            let incoming = CallRelationService::incoming_batch_with_unproven_limit(
+                analyzer,
+                scope.token(),
+                needed,
+                limits,
+                DYNAMIC_SURVEY_MAX_INCOMING,
+                Some(cancellation),
+            );
+            assert_eq!(incoming.len(), needed.len());
+            let mut results = Vec::with_capacity(needed.len());
+            for (unit, incoming) in needed.iter().zip(incoming) {
+                let result = (|| -> Result<Vec<CodeUnit>, String> {
+                    // Legacy incoming lookup appends outgoing diagnostics while recovering
+                    // self-recursive calls suppressed by usages. Such an omission can only
+                    // hide a self-edge, and this node is already visited. Compare complete
+                    // structured diagnostics with the same outgoing operation rather than
+                    // interpreting their text or dropping a genuine incoming omission.
+                    let recursive = (incoming.proof_authority == UsageProofAuthority::Legacy
+                        && incoming.diagnostics.iter().any(|diagnostic| {
+                            diagnostic.code == CallRelationDiagnosticCode::CandidatesOmitted
+                        }))
+                    .then(|| {
+                        CallRelationService::outgoing_bounded(
+                            analyzer,
+                            scope.token(),
+                            unit,
+                            limits,
+                            Some(cancellation),
+                        )
+                    });
+                    if incoming.cancelled
+                        || incoming.truncated
+                        || incoming.diagnostics.iter().any(|diagnostic| {
+                            diagnostic.code != CallRelationDiagnosticCode::TargetsAmbiguous
+                                && diagnostic.code != CallRelationDiagnosticCode::InactiveCfgSite
+                                && !(diagnostic.code
+                                    == CallRelationDiagnosticCode::CandidatesOmitted
+                                    && recursive.as_ref().is_some_and(|result| {
+                                        !result.cancelled
+                                            && !result.truncated
+                                            && result.diagnostics.contains(diagnostic)
+                                    }))
+                        })
+                    {
+                        return Err(format!(
+                            "reverse callers unavailable for {unit:?}: cancelled={} truncated={} diagnostics={:?}",
+                            incoming.cancelled, incoming.truncated, incoming.diagnostics
+                        ));
+                    }
+                    Ok(incoming.sites.into_iter().map(|site| site.caller).collect())
+                })();
+                results.push(result);
+            }
+            results
+        },
+    );
+    Ok(DynamicCallerCandidates { roots, unbounded })
+}
+
+// Keep the walk independent of the caller provider so its failure and completion
+// paths can be exercised without constructing incomplete analyzer indexes.
+struct CallerWalkStarts<U> {
+    starts: Vec<(usize, U)>,
+    unbounded: Vec<(usize, String)>,
+}
+
+fn walk_candidate_roots<U, R>(
+    CallerWalkStarts {
+        starts,
+        mut unbounded,
+    }: CallerWalkStarts<U>,
+    roots_by_unit: &crate::hash::HashMap<U, Vec<&R>>,
+    unmapped_roots: HashSet<R>,
+    callers_by_name: &crate::hash::HashMap<String, Vec<U>>,
+    unit_name: impl Fn(&U) -> &str,
+    mut cancelled: impl FnMut() -> bool,
+    mut incoming_batch: impl FnMut(&[U]) -> Vec<Result<Vec<U>, String>>,
+) -> (HashSet<R>, Vec<(usize, String)>)
+where
+    U: Clone + Eq + std::hash::Hash + Ord + std::fmt::Debug,
+    R: Clone + Eq + std::hash::Hash,
+{
+    use crate::hash::HashMap;
+    struct Walk<U> {
+        write_index: usize,
+        frontier: Vec<U>,
+        seen: HashSet<U>,
+        failure: Option<String>,
+    }
+    impl<U> Walk<U> {
+        fn fail(&mut self, reason: String) {
+            self.failure = Some(reason);
+            self.seen = HashSet::default();
+            self.frontier = Vec::new();
+        }
+    }
+    let mut incoming_by_unit: HashMap<U, Result<Vec<U>, String>> = HashMap::default();
+    let mut walks: Vec<_> = starts
+        .into_iter()
+        .map(|(write_index, unit)| Walk {
+            write_index,
+            frontier: vec![unit],
+            seen: HashSet::default(),
+            failure: None,
+        })
+        .collect();
+    let mut candidates = HashSet::default();
     for depth in 0..=DYNAMIC_SURVEY_MAX_PROCEDURES {
-        if cancellation.is_cancelled() {
+        if cancelled() {
             for walk in &mut walks {
                 if walk.failure.is_none() && !walk.frontier.is_empty() {
-                    walk.failure = Some("cancelled during reverse caller walk".to_owned());
+                    walk.fail("cancelled during reverse caller walk".to_owned());
                 }
             }
             break;
@@ -686,17 +743,17 @@ fn candidate_roots(
         let mut level_units = HashSet::default();
         for walk in walks.iter_mut().filter(|walk| walk.failure.is_none()) {
             walk.frontier.retain(|unit| walk.seen.insert(unit.clone()));
-            for unit in &walk.frontier {
-                if let Some(roots) = roots_by_unit.get(unit) {
-                    walk.roots.extend(roots.iter().map(|root| (*root).clone()));
-                }
-                if depth == DYNAMIC_SURVEY_MAX_PROCEDURES {
-                    walk.failure = Some(format!(
+            if depth == DYNAMIC_SURVEY_MAX_PROCEDURES {
+                if let Some(unit) = walk.frontier.first() {
+                    let reason = format!(
                         "reverse caller depth budget {} reached at {unit:?}",
                         DYNAMIC_SURVEY_MAX_PROCEDURES
-                    ));
-                    break;
+                    );
+                    walk.fail(reason);
                 }
+                continue;
+            }
+            for unit in &walk.frontier {
                 level_units.insert(unit.clone());
                 if !incoming_by_unit.contains_key(unit) {
                     needed.insert(unit.clone());
@@ -715,59 +772,14 @@ fn candidate_roots(
                 needed.len()
             )
         });
-        let incoming = CallRelationService::incoming_batch_with_unproven_limit(
-            analyzer,
-            scope.token(),
-            &needed,
-            limits,
-            DYNAMIC_SURVEY_MAX_INCOMING,
-            Some(cancellation),
-        );
+        let incoming = incoming_batch(&needed);
         assert_eq!(incoming.len(), needed.len());
-        for (unit, incoming) in needed.iter().zip(incoming) {
-            let result = (|| -> Result<Vec<CodeUnit>, String> {
-                // Legacy incoming lookup appends outgoing diagnostics while recovering
-                // self-recursive calls suppressed by usages. Such an omission can only
-                // hide a self-edge, and this node is already visited. Compare complete
-                // structured diagnostics with the same outgoing operation rather than
-                // interpreting their text or dropping a genuine incoming omission.
-                let recursive = (incoming.proof_authority == UsageProofAuthority::Legacy
-                    && incoming.diagnostics.iter().any(|diagnostic| {
-                        diagnostic.code == CallRelationDiagnosticCode::CandidatesOmitted
-                    }))
-                .then(|| {
-                    CallRelationService::outgoing_bounded(
-                        analyzer,
-                        scope.token(),
-                        unit,
-                        limits,
-                        Some(cancellation),
-                    )
-                });
-                if incoming.cancelled
-                    || incoming.truncated
-                    || incoming.diagnostics.iter().any(|diagnostic| {
-                        diagnostic.code != CallRelationDiagnosticCode::TargetsAmbiguous
-                            && diagnostic.code != CallRelationDiagnosticCode::InactiveCfgSite
-                            && !(diagnostic.code == CallRelationDiagnosticCode::CandidatesOmitted
-                                && recursive.as_ref().is_some_and(|result| {
-                                    !result.cancelled
-                                        && !result.truncated
-                                        && result.diagnostics.contains(diagnostic)
-                                }))
-                    })
-                {
-                    return Err(format!(
-                        "reverse callers unavailable for {unit:?}: cancelled={} truncated={} diagnostics={:?}",
-                        incoming.cancelled, incoming.truncated, incoming.diagnostics
-                    ));
-                }
-                Ok(incoming.sites.into_iter().map(|site| site.caller).collect())
-            })();
-            incoming_by_unit.insert(unit.clone(), result);
+        for (unit, result) in needed.into_iter().zip(incoming) {
+            incoming_by_unit.insert(unit, result);
         }
         for walk in walks.iter_mut().filter(|walk| walk.failure.is_none()) {
             let mut next = Vec::new();
+            let mut failure = None;
             for unit in &walk.frontier {
                 match incoming_by_unit
                     .get(unit)
@@ -775,13 +787,13 @@ fn candidate_roots(
                 {
                     Ok(callers) => next.extend(callers.iter().cloned()),
                     Err(reason) => {
-                        walk.failure = Some(reason.clone());
+                        failure = Some(reason.clone());
                         break;
                     }
                 }
-                if let Some(callers) = callers_by_name.get(unit.identifier()) {
+                if let Some(callers) = callers_by_name.get(unit_name(unit)) {
                     if callers.len() > DYNAMIC_SURVEY_MAX_INCOMING {
-                        walk.failure = Some(format!(
+                        failure = Some(format!(
                             "same-name incoming candidates omitted={} limit={} procedure={unit:?}",
                             callers.len() - DYNAMIC_SURVEY_MAX_INCOMING,
                             DYNAMIC_SURVEY_MAX_INCOMING,
@@ -791,21 +803,33 @@ fn candidate_roots(
                     next.extend(callers.iter().cloned());
                 }
             }
-            walk.frontier = next;
+            if let Some(reason) = failure {
+                walk.fail(reason);
+            } else {
+                walk.frontier = next;
+            }
         }
     }
+    // Only completed walks contribute roots. Their seen units already record
+    // all mapped roots they reached, so no per-walk root set is needed.
+    let mut has_completed_walk = false;
     for walk in walks {
         if let Some(reason) = walk.failure {
             unbounded.push((walk.write_index, reason));
         } else {
-            candidates.extend(walk.roots);
+            has_completed_walk = true;
+            for unit in &walk.seen {
+                if let Some(roots) = roots_by_unit.get(unit) {
+                    candidates.extend(roots.iter().map(|root| (*root).clone()));
+                }
+            }
         }
     }
+    if has_completed_walk {
+        candidates.extend(unmapped_roots);
+    }
     unbounded.sort_by_key(|(index, _)| *index);
-    Ok(DynamicCallerCandidates {
-        roots: candidates,
-        unbounded,
-    })
+    (candidates, unbounded)
 }
 
 const DYNAMIC_SURVEY_MAX_PROCEDURES: usize = 128;
@@ -1550,15 +1574,145 @@ mod tests {
     use crate::inline_project::InlineTestProject;
 
     #[test]
+    fn candidate_walk_failure_matrix_and_unmapped_roots() {
+        use crate::hash::HashMap;
+        let mapped = "mapped";
+        let shared = "shared";
+        let mut roots = HashMap::default();
+        roots.insert("ok".to_owned(), vec![&mapped, &shared]);
+        roots.insert("err".to_owned(), vec![&shared]);
+        let unmapped = HashSet::from_iter(["anonymous"]);
+        let mut names = HashMap::default();
+        names.insert(
+            "cap".to_owned(),
+            vec!["unused".to_owned(); DYNAMIC_SURVEY_MAX_INCOMING + 1],
+        );
+        let run = |starts: Vec<(usize, String)>, unbounded: Vec<(usize, String)>| {
+            walk_candidate_roots(
+                CallerWalkStarts { starts, unbounded },
+                &roots,
+                unmapped.clone(),
+                &names,
+                String::as_str,
+                || false,
+                |needed| {
+                    needed
+                        .iter()
+                        .map(|unit| {
+                            if unit == "err" {
+                                Err("incoming failed".to_owned())
+                            } else if let Some(rest) = unit.strip_prefix('d') {
+                                let n: usize = rest.parse().unwrap();
+                                Ok(vec![format!("d{}", n + 1)])
+                            } else {
+                                Ok(Vec::new())
+                            }
+                        })
+                        .collect()
+                },
+            )
+        };
+        let depth_reason = format!(
+            "reverse caller depth budget {} reached at {:?}",
+            DYNAMIC_SURVEY_MAX_PROCEDURES,
+            format!("d{}", DYNAMIC_SURVEY_MAX_PROCEDURES)
+        );
+        let cap_reason = format!(
+            "same-name incoming candidates omitted=1 limit={} procedure={:?}",
+            DYNAMIC_SURVEY_MAX_INCOMING, "cap"
+        );
+        let failures = vec![
+            (0, "incoming failed".to_owned()),
+            (1, depth_reason.clone()),
+            (2, cap_reason.clone()),
+            (4, "unmapped write".to_owned()),
+        ];
+        let starts = vec![(2, "cap".into()), (0, "err".into()), (1, "d0".into())];
+        let (actual_roots, reasons) = run(starts.clone(), vec![(4, "unmapped write".into())]);
+        assert!(actual_roots.is_empty());
+        assert_eq!(reasons, failures);
+        let mut mixed = starts;
+        mixed.push((3, "ok".into()));
+        mixed.push((5, "ok".into()));
+        let (actual_roots, reasons) = run(mixed, vec![(4, "unmapped write".into())]);
+        assert_eq!(
+            actual_roots,
+            HashSet::from_iter(["mapped", "shared", "anonymous"])
+        );
+        assert_eq!(reasons, failures);
+        let (actual_roots, reasons) = run(Vec::new(), vec![(0, "unmapped write".into())]);
+        assert!(actual_roots.is_empty());
+        assert_eq!(reasons, vec![(0, "unmapped write".into())]);
+        let (actual_roots, reasons) = run(Vec::new(), Vec::new());
+        assert!(actual_roots.is_empty());
+        assert!(reasons.is_empty());
+    }
+
+    #[test]
+    fn candidate_walk_cancellation_preserves_completed_walks() {
+        use crate::hash::HashMap;
+        use std::cell::Cell;
+        let root = "mapped";
+        let mut roots = HashMap::default();
+        roots.insert("ok".to_owned(), vec![&root]);
+        let names = HashMap::default();
+        for mixed in [false, true] {
+            let mut starts = vec![(2, "pending".to_owned()), (0, "pending".to_owned())];
+            if mixed {
+                starts.push((1, "ok".to_owned()));
+            }
+            let calls = Cell::new(0);
+            let (actual_roots, reasons) = walk_candidate_roots(
+                CallerWalkStarts {
+                    starts,
+                    unbounded: Vec::new(),
+                },
+                &roots,
+                HashSet::from_iter(["anonymous"]),
+                &names,
+                String::as_str,
+                || calls.get() > 0,
+                |needed| {
+                    calls.set(calls.get() + 1);
+                    needed
+                        .iter()
+                        .map(|unit| {
+                            if unit == "pending" {
+                                Ok(vec!["next".to_owned()])
+                            } else {
+                                Ok(Vec::new())
+                            }
+                        })
+                        .collect()
+                },
+            );
+            let expected = if mixed {
+                HashSet::from_iter(["mapped", "anonymous"])
+            } else {
+                HashSet::default()
+            };
+            assert_eq!(actual_roots, expected);
+            assert_eq!(
+                reasons,
+                vec![
+                    (0, "cancelled during reverse caller walk".into()),
+                    (2, "cancelled during reverse caller walk".into())
+                ]
+            );
+            assert_eq!(calls.get(), 1);
+        }
+    }
+
+    #[test]
     fn overloaded_write_retains_reverse_caller_roots() {
         for (case, source) in [
             (
                 "exact control",
-                "class C { public void Write(object rhs) {} public void Write(C rhs) {} public void Caller(object rhs) { Write(rhs); } }",
+                "class C { public void Write(object rhs) {} public void Write(C rhs) {} public void Caller(object rhs) { Write(rhs); Write(rhs); Caller(rhs); } }",
             ),
             (
                 "ambiguous overload",
-                "class Outer { class C { public void Write(object rhs) {} public void Write(C rhs) {} public void Caller(object rhs) { Write((C)rhs); } } }",
+                "class Outer { class C { public void Write(object rhs) {} public void Write(C rhs) {} public void Caller(object rhs) { Write((C)rhs); Write((C)rhs); Caller(rhs); } } }",
             ),
         ] {
             let project = InlineTestProject::with_language(Language::CSharp)
@@ -1641,7 +1795,7 @@ mod tests {
             let result = candidate_roots(
                 &workspace,
                 std::slice::from_ref(&caller),
-                &[write],
+                &[write.clone(), write],
                 &cancellation,
             )
             .expect("reverse-caller prepass");
@@ -1655,7 +1809,20 @@ mod tests {
                 "{case}: {:?}",
                 result.unbounded
             );
-            assert!(result.roots.contains(&caller), "{case}: {:?}", result.roots);
+            assert_eq!(
+                result.roots,
+                HashSet::from_iter([caller.clone(), SemanticProcedureReference::of(target)]),
+                "{case}"
+            );
+            let empty = candidate_roots(
+                &workspace,
+                std::slice::from_ref(&caller),
+                &[],
+                &cancellation,
+            )
+            .expect("empty reverse-caller prepass");
+            assert!(empty.roots.is_empty());
+            assert!(empty.unbounded.is_empty());
         }
     }
 }

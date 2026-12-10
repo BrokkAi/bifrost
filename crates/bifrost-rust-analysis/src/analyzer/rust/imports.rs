@@ -11,7 +11,7 @@ use brokk_bifrost_core::analyzer::model::CodeUnit;
 
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
-use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
+use brokk_bifrost_core::analyzer::capabilities::{ImportAnalysisProvider, ImportEdgeFactsVisit};
 
 use brokk_bifrost_core::analyzer::capabilities::ImportGraphBindingSurface;
 
@@ -288,7 +288,7 @@ impl ImportAnalysisProvider for RustAnalyzer {
         selected_ordinals: &brokk_bifrost_core::hash::HashMap<ProjectFile, Vec<u32>>,
         cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
         visit: &mut dyn FnMut(&ProjectFile, Vec<ImportedFileEdgeFacts>) -> bool,
-    ) -> Option<()> {
+    ) -> ImportEdgeFactsVisit {
         // One usage read frame holds the selection open for the package and
         // route questions below; a frame is per thread, so each rayon task of
         // a whole-workspace batch opens its own.
@@ -300,28 +300,39 @@ impl ImportAnalysisProvider for RustAnalyzer {
             let token = scope.token();
             let keep_going = || cancellation.is_none_or(|token| !token.is_cancelled());
             if files.is_empty() {
-                return Some(());
+                return ImportEdgeFactsVisit::Complete;
             }
             let package_files = RustPackageFileIndex::new(self, token, Some(&keep_going));
-            let Some(surface_rows) =
-                persisted_binding_surface_rows_for_files(self, files, &keep_going)
+            let Some((prefix, surface_rows)) =
+                persisted_binding_surface_prefix_for_files(self, files, &keep_going)
             else {
-                return cancellation
-                    .is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_cancelled)
-                    .then_some(());
+                return if keep_going() {
+                    ImportEdgeFactsVisit::Failed {
+                        first_unfinished: 0,
+                    }
+                } else {
+                    ImportEdgeFactsVisit::Complete
+                };
             };
             let queries = RustUsageQueries::new(self);
-            for file in files {
+            for (index, file) in files.iter().enumerate() {
                 if !keep_going() {
-                    return Some(());
+                    return ImportEdgeFactsVisit::Complete;
+                }
+                if index == prefix {
+                    return ImportEdgeFactsVisit::Incomplete {
+                        first_unfinished: index,
+                    };
                 }
                 let bindings = match queries.import_bindings_of(file) {
                     Ok(bindings) => bindings,
                     Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled) => {
-                        return Some(());
+                        return ImportEdgeFactsVisit::Complete;
                     }
                     Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Unavailable) => {
-                        return None;
+                        return ImportEdgeFactsVisit::Failed {
+                            first_unfinished: index,
+                        };
                     }
                 };
                 let Some(facts) = rust_import_edge_facts_from_summary(
@@ -334,15 +345,17 @@ impl ImportAnalysisProvider for RustAnalyzer {
                     &keep_going,
                 ) else {
                     if !keep_going() {
-                        return Some(());
+                        return ImportEdgeFactsVisit::Complete;
                     }
-                    return None;
+                    return ImportEdgeFactsVisit::Incomplete {
+                        first_unfinished: index,
+                    };
                 };
                 if !visit(file, facts) {
                     break;
                 }
             }
-            Some(())
+            ImportEdgeFactsVisit::Complete
         })
     }
 
@@ -513,6 +526,14 @@ impl ImportAnalysisProvider for RustAnalyzer {
 
     fn import_info_of(&self, token: QueryToken<'_>, file: &ProjectFile) -> Vec<ImportInfo> {
         self.inner.import_info_of(token, file)
+    }
+
+    fn import_info_of_checked(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> Option<Vec<ImportInfo>> {
+        self.inner.import_info_of_checked(token, file)
     }
 
     fn imported_files_from_infos(
@@ -1729,55 +1750,62 @@ fn direct_import_file_edges(
     Some(edges)
 }
 
+fn persisted_binding_surface_prefix_for_files(
+    analyzer: &RustAnalyzer,
+    files: &[ProjectFile],
+    keep_going: &impl Fn() -> bool,
+) -> Option<(usize, Vec<RustSummaryBindingSurfaceRow>)> {
+    if !keep_going() {
+        return None;
+    }
+    let paths = files
+        .iter()
+        .map(brokk_bifrost_core::path_utils::rel_path_string)
+        .collect::<Vec<_>>();
+    let rows = match analyzer
+        .inner
+        .analyzer_store()
+        .rust_summary_binding_prefix_rows(&analyzer.inner.selected_workspace_snapshots(), &paths)
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            analyzer
+                .inner
+                .record_store_error(error.context("reading Rust import graph binding prefix"));
+            return None;
+        }
+    };
+    keep_going().then_some(rows)
+}
+
 fn persisted_binding_surface_rows_for_files(
     analyzer: &RustAnalyzer,
     files: &[ProjectFile],
     keep_going: &impl Fn() -> bool,
 ) -> Option<Vec<RustSummaryBindingSurfaceRow>> {
-    if files.is_empty() {
-        return Some(Vec::new());
-    }
     if !keep_going() {
         return None;
     }
-    let store = analyzer.inner.analyzer_store();
-    let snapshots = analyzer.inner.selected_workspace_snapshots();
-    let rel_paths = files
+    let paths = files
         .iter()
         .map(brokk_bifrost_core::path_utils::rel_path_string)
         .collect::<Vec<_>>();
-    let completeness = match store.rust_summary_binding_completeness_rows(&snapshots, &rel_paths) {
+    let rows = match analyzer
+        .inner
+        .analyzer_store()
+        .rust_summary_complete_binding_surfaces(
+            &analyzer.inner.selected_workspace_snapshots(),
+            &paths,
+        ) {
         Ok(rows) => rows,
         Err(error) => {
             analyzer.inner.record_store_error(
-                error.context("reading Rust import graph binding completeness for member routes"),
+                error.context("reading complete Rust import graph binding surfaces"),
             );
             return None;
         }
     };
-    let mut complete_paths = HashSet::default();
-    for row in completeness {
-        if !row.complete {
-            return None;
-        }
-        assert!(
-            complete_paths.insert(row.rel_path),
-            "one complete Rust summary completeness row exists per member"
-        );
-    }
-    if !keep_going() || complete_paths.len() != rel_paths.len() {
-        return None;
-    }
-    let rows = match store.rust_summary_binding_surface_rows(&snapshots, &rel_paths) {
-        Ok(rows) => rows,
-        Err(error) => {
-            analyzer
-                .inner
-                .record_store_error(error.context("reading Rust import graph member routes"));
-            return None;
-        }
-    };
-    keep_going().then_some(rows)
+    if keep_going() { rows } else { None }
 }
 
 fn rust_import_edge_facts_from_summary(
@@ -2321,8 +2349,8 @@ mod tests {
         let walks = RustUsageWalks::new(analyzer, scope.token())
             .expect("fixture Rust routes are available");
         let mut actual_edge_facts = HashMap::default();
-        analyzer
-            .for_each_import_edge_facts_from_infos(
+        assert_eq!(
+            analyzer.for_each_import_edge_facts_from_infos(
                 &files,
                 None,
                 &HashMap::default(),
@@ -2331,8 +2359,10 @@ mod tests {
                     actual_edge_facts.insert(file.clone(), facts);
                     true
                 },
-            )
-            .expect("live summary rows provide import edge facts");
+            ),
+            ImportEdgeFactsVisit::Complete,
+            "live summary rows provide import edge facts"
+        );
         let normalize_edge_facts = |facts: &[ImportedFileEdgeFacts]| {
             let mut normalized = std::collections::BTreeMap::new();
             for fact in facts {

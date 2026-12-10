@@ -462,7 +462,7 @@ pub const SCALA_UNSUPPORTED_CALL_TARGET_SHAPE: &str = "unsupported_scala_call_ta
 #[doc(hidden)]
 pub const SCALA_UNSUPPORTED_RECEIVER: &str = "unsupported_scala_receiver";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefinitionLookupRequest {
     pub file: ProjectFile,
     pub line: Option<usize>,
@@ -509,6 +509,7 @@ pub struct DefinitionLookupEvidence {
     /// declared them snapshot-determined. Any other `UnsupportedSemantic` is a
     /// request-dependent or unaudited stop (#11510).
     pub snapshot_stops: Vec<brokk_bifrost_store_api::resolution::SemanticId>,
+    pub frozen_reasons: Vec<brokk_bifrost_store_api::resolution::FrozenReason>,
 }
 
 #[derive(Debug, Clone)]
@@ -522,9 +523,15 @@ pub enum DefinitionLookupReason {
     MacroFragmentNoNamespace,
     MacroModuleHeadUnbound,
     UnprojectedTypeFrontier,
+    ConsultedImportGap,
+    SelectedGlobRouteMissing,
     UnprovedClosedWorld,
     LexicalBindingUnproven,
     Execution(crate::analyzer::read_ledger::DerivationExecutionCause),
+    /// A Python receiver prefix exceeded the deterministic exact-origin step
+    /// bound. This is a content stop: the same source is refused on every
+    /// rerun, unlike an operational resolution budget.
+    ReceiverPrefixBound,
     /// Associate a producer's read stop with one native gap. The identity
     /// associates evidence; determinism belongs to the typed cause, not the
     /// association. Snapshot provenance alone is not a certificate (#11510).
@@ -575,6 +582,7 @@ impl DefinitionLookupOutcome {
                 completion: reasons,
                 reasons: lookup_reasons,
                 snapshot_stops,
+                frozen_reasons,
             } = evidence;
             completion(reasons)
                 + allocated_vec_slot_bytes(lookup_reasons)
@@ -592,6 +600,7 @@ impl DefinitionLookupOutcome {
                     })
                     .sum::<usize>()
                 + allocated_vec_slot_bytes(snapshot_stops)
+                + allocated_vec_slot_bytes(frozen_reasons)
         });
         let lexical = lexical_definition.as_ref().map_or(0, |definition| {
             let LexicalDefinition {
@@ -616,8 +625,8 @@ impl DefinitionLookupOutcome {
                 .map_or(0, |inventory| {
                     match inventory {
                 brokk_bifrost_store_api::selection::ReferenceInventoryCompleteness::Incomplete(
-                    reasons,
-                ) => completion(reasons),
+                    reasons, frozen,
+                ) => completion(reasons) + allocated_vec_slot_bytes(frozen),
                 _ => 0,
             }
                 })
@@ -663,11 +672,10 @@ impl DefinitionLookupOutcome {
 }
 
 impl CallEvidence {
-    /// Conservative structural heap bytes, for retention accounting. A
-    /// native resolution completion counts its inline storage only.
+    /// Conservative owned heap bytes for retention accounting. Shared native
+    /// identity tables retain their context-owner accounting.
     #[doc(hidden)]
     pub fn retained_heap_bytes(&self) -> usize {
-        use brokk_bifrost_core::allocation_size::allocation_size;
         let Self {
             source_member_evidence,
             fixed_array_source,
@@ -678,30 +686,111 @@ impl CallEvidence {
             dispatch_extensibility: _,
             exact_external_call,
             external_callee_identity,
+            selection_callable: _,
+            binding_external_call,
         } = self;
-        source_member_evidence.as_ref().map_or(0, |evidence| {
-            allocation_size(std::mem::size_of_val(evidence.as_ref()))
-                + evidence
-                    .iter()
-                    .map(|member| member.definition.retained_bytes())
-                    .sum::<usize>()
-        }) + fixed_array_source
+        call_evidence_retained_heap_bytes(
+            source_member_evidence,
+            fixed_array_source,
+            native_resolution,
+            model_member_selection,
+            exact_external_call,
+            external_callee_identity,
+        ) + binding_external_call
             .as_ref()
-            .map_or(0, |(unit, _)| unit.retained_bytes())
-            + native_resolution.as_ref().map_or(0, |native| {
-                allocation_size(std::mem::size_of_val(native.as_ref()))
-            })
-            + model_member_selection.as_ref().map_or(0, |selection| {
-                allocation_size(std::mem::size_of_val(selection.as_ref()))
-            })
-            + exact_external_call
-                .as_ref()
-                .map_or(0, ExactExternalCallProof::retained_heap_bytes)
-            + external_callee_identity.as_ref().map_or(
-                0,
-                crate::analyzer::semantic::ResolverOwnedExternalCalleeIdentity::retained_heap_bytes,
-            )
+            .map_or(0, ExactExternalCallProof::retained_heap_bytes)
     }
+}
+
+fn external_owner_heap_bytes(owner: &crate::analyzer::resolution::ExternalOwnerIdentity) -> usize {
+    use brokk_bifrost_core::allocation_size::allocation_size;
+    allocation_size(owner.provider_id.len() + 2 * std::mem::size_of::<usize>())
+        + allocation_size(owner.owner_fqn.len() + 2 * std::mem::size_of::<usize>())
+}
+
+pub(super) fn call_evidence_retained_heap_bytes(
+    source_member_evidence: &Option<Box<[SourceMemberCallEvidence]>>,
+    fixed_array_source: &Option<(
+        CodeUnit,
+        crate::analyzer::semantic::call_binding::FixedArrayInvocation,
+    )>,
+    native_resolution: &Option<Box<NativeResolutionCompletion>>,
+    model_member_selection: &Option<Box<crate::analyzer::store::resolution_operation::native_units::ProjectedNativeModelMemberSelection>>,
+    exact_external_call: &Option<ExactExternalCallProof>,
+    external_callee_identity: &Option<ResolverOwnedExternalCalleeIdentity>,
+) -> usize {
+    use brokk_bifrost_core::allocation_size::allocation_size;
+    use brokk_bifrost_core::hash::allocated_vec_slot_bytes;
+    source_member_evidence.as_ref().map_or(0, |evidence| {
+        allocation_size(std::mem::size_of_val(evidence.as_ref()))
+            + evidence
+                .iter()
+                .map(|member| member.definition.retained_bytes())
+                .sum::<usize>()
+    }) + fixed_array_source
+        .as_ref()
+        .map_or(0, |(unit, _)| unit.retained_bytes())
+        + native_resolution.as_ref().map_or(0, |native| {
+            allocation_size(std::mem::size_of_val(native.as_ref()))
+                + native.identities.owned_heap_bytes()
+                + match &native.completion {
+                    brokk_bifrost_store_api::resolution::ResolutionCompletion::Complete => 0,
+                    brokk_bifrost_store_api::resolution::ResolutionCompletion::Incomplete(
+                        reasons,
+                    ) => allocation_size(
+                        reasons.len()
+                            * std::mem::size_of::<
+                                brokk_bifrost_store_api::resolution::ResolutionIncompleteReason,
+                            >(),
+                    ),
+                }
+        })
+        + model_member_selection.as_ref().map_or(0, |selection| {
+            allocation_size(std::mem::size_of_val(selection.as_ref()))
+                + allocated_vec_slot_bytes(&selection.identityless_shapes)
+                + allocated_vec_slot_bytes(&selection.candidates)
+                + selection
+                    .candidates
+                    .iter()
+                    .map(|candidate| {
+                        let member = &candidate.member;
+                        let provider = &member.provider;
+                        allocation_size(member.symbol_id.capacity())
+                            + allocation_size(provider.pack_id.capacity())
+                            + allocation_size(provider.pack_version.capacity())
+                            + allocation_size(provider.pack_digest.capacity())
+                            + crate::analyzer::semantic_model::overlay::symbol_retained_bytes(
+                                &candidate.declaration,
+                            )
+                            .saturating_sub(std::mem::size_of_val(&candidate.declaration))
+                            + external_owner_heap_bytes(&candidate.owner)
+                            + allocation_size(std::mem::size_of_val(candidate.owner_path.as_ref()))
+                            + candidate
+                                .owner_path
+                                .iter()
+                                .flatten()
+                                .map(external_owner_heap_bytes)
+                                .sum::<usize>()
+                            + candidate
+                                .receiver_owner
+                                .as_ref()
+                                .map_or(0, external_owner_heap_bytes)
+                            + allocated_vec_slot_bytes(&candidate.incomplete_reasons)
+                            + candidate
+                                .incomplete_reasons
+                                .iter()
+                                .map(|reason| allocation_size(reason.capacity()))
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>()
+        })
+        + exact_external_call
+            .as_ref()
+            .map_or(0, ExactExternalCallProof::retained_heap_bytes)
+        + external_callee_identity.as_ref().map_or(
+            0,
+            crate::analyzer::semantic::ResolverOwnedExternalCalleeIdentity::retained_heap_bytes,
+        )
 }
 
 /// Preserve one native reason's producer attribution before identities are
@@ -716,67 +805,109 @@ pub fn resolution_reason_incomplete_read(
     resolution_reason_read(reason, producer_read, |read| read)
 }
 
+fn boundary_reason_key(
+    reason: brokk_bifrost_store_api::resolution::ResolutionIncompleteReason,
+) -> brokk_bifrost_store_api::resolution::ResolutionIncompleteReason {
+    use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason;
+    match reason {
+        ResolutionIncompleteReason::OpenBoundary {
+            semantic, status, ..
+        } => ResolutionIncompleteReason::OpenBoundary {
+            semantic,
+            status,
+            provenance: None,
+        },
+        other => other,
+    }
+}
+
+fn distinct_boundary_reasons<'a>(
+    reasons: impl Iterator<Item = &'a brokk_bifrost_store_api::resolution::ResolutionIncompleteReason>
+    + 'a,
+) -> impl Iterator<Item = &'a brokk_bifrost_store_api::resolution::ResolutionIncompleteReason> + 'a
+{
+    use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason;
+    let mut seen = HashSet::default();
+    reasons.filter(move |reason| match **reason {
+        ResolutionIncompleteReason::OpenBoundary {
+            semantic, status, ..
+        } => seen.insert((semantic, status)),
+        _ => true,
+    })
+}
+
 fn resolution_reason_read<R>(
     reason: &brokk_bifrost_store_api::resolution::ResolutionIncompleteReason,
     producer_read: impl FnOnce(brokk_bifrost_store_api::resolution::SemanticId) -> Option<R>,
     fallback: impl FnOnce(crate::analyzer::QueryReadIncomplete) -> R,
 ) -> R {
     use crate::analyzer::i_analyzer::QueryReadIncomplete;
-    use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
     use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason as Native;
 
-    let (label, cause, semantic) = match reason {
-        Native::Cancelled => ("cancelled", Cause::Cancelled, None),
-        Native::ReceiverBudgetExhausted(_) => {
-            ("resolution_receiver_budget_exhausted", Cause::Budget, None)
+    use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop as P};
+    let (stop, semantic) = match reason {
+        Native::ProviderPublicationChanged(_) => (
+            ProofStop::Snapshot("jvm_provider_publication_changed"),
+            None,
+        ),
+        Native::Cancelled => (ProofStop::Cancelled("cancelled"), None),
+        Native::ReceiverBudgetExhausted(_) => (
+            ProofStop::Budget("resolution_receiver_budget_exhausted"),
+            None,
+        ),
+        Native::TimeBudgetExceeded(_) => {
+            (ProofStop::Budget("resolution_time_budget_exceeded"), None)
         }
-        Native::TimeBudgetExceeded(_) => ("resolution_time_budget_exceeded", Cause::Budget, None),
+        Native::RustUnownedReverseCaller(semantic) => (
+            ProofStop::Content("resolution_unowned_caller"),
+            Some(*semantic),
+        ),
         Native::UnsupportedSemantic(semantic) => (
-            "resolution_unsupported_semantic",
-            Cause::Provider,
+            ProofStop::Provider(P::ResolutionUnsupportedSemantic),
             Some(*semantic),
         ),
         Native::ReceiverSubclassObligation(semantic) => (
-            "resolution_receiver_subclass_obligation",
-            Cause::Provider,
+            ProofStop::Provider(P::ResolutionReceiverSubclassObligation),
             Some(*semantic),
         ),
         Native::CyclicPrefixDependency(semantic) => (
-            "resolution_cyclic_prefix_dependency",
-            Cause::Provider,
+            ProofStop::Provider(P::ResolutionCyclicPrefixDependency),
             Some(*semantic),
         ),
-        Native::OpenBoundary { semantic, .. } => {
-            ("resolution_open_boundary", Cause::Provider, Some(*semantic))
-        }
-        Native::CyclicExpansion(_) => ("resolution_cyclic_expansion", Cause::Provider, None),
+        Native::OpenBoundary { semantic, .. } => (
+            ProofStop::Provider(P::ResolutionOpenBoundary),
+            Some(*semantic),
+        ),
+        Native::CyclicExpansion(_) => (ProofStop::Provider(P::ResolutionCyclicExpansion), None),
         Native::InconsistentPrecedence(semantic) => (
-            "resolution_inconsistent_precedence",
-            Cause::Provider,
+            ProofStop::Provider(P::ResolutionInconsistentPrecedence),
             Some(*semantic),
         ),
         Native::OverlayFrontierUnknown(semantic) => (
-            "resolution_overlay_frontier_unknown",
-            Cause::Provider,
+            ProofStop::Provider(P::ResolutionOverlayFrontierUnknown),
             Some(*semantic),
         ),
         Native::InactiveCfgTarget(semantic) => (
-            "resolution_inactive_cfg_target",
-            Cause::Provider,
+            ProofStop::Provider(P::ResolutionInactiveCfgTarget),
             Some(*semantic),
         ),
         Native::StoredGap { semantic, origin } => {
             if let Some(read) = producer_read(*semantic) {
                 return read;
             }
-            // A persisted gap's typed origin is classified by the closed
-            // determinism function, never by its label.
+            // producer_read ran first: the gap's origin is only the fallback
+            // when no producer answers. A persisted gap's typed origin is
+            // classified by the closed determinism function, never by its
+            // label. The request-local classification of this reason is
+            // `request_stable_gap_origin` (#13024); it relies on this being
+            // the only production source of `GapOrigin`.
             return fallback(QueryReadIncomplete::GapOrigin(*origin));
         }
-        Native::Unclassified(semantic) => {
-            ("resolution_unclassified", Cause::Provider, Some(*semantic))
-        }
-        Native::UnmountedFile { .. } => ("resolution_unmounted_file", Cause::Provider, None),
+        Native::Unclassified(semantic) => (
+            ProofStop::Provider(P::ResolutionUnclassified),
+            Some(*semantic),
+        ),
+        Native::UnmountedFile { .. } => (ProofStop::Provider(P::ResolutionUnmountedFile), None),
     };
     if let Some(semantic) = semantic
         && let Some(read) = producer_read(semantic)
@@ -784,8 +915,8 @@ fn resolution_reason_read<R>(
         return read;
     }
     fallback(QueryReadIncomplete::ProofStopped {
-        reason: label,
-        cause: Some(cause),
+        stop,
+        scope: QueryReadIncomplete::GLOBAL_STOP,
     })
 }
 
@@ -864,15 +995,14 @@ impl<'a> CallReadPool<'a> {
         else {
             return Vec::new();
         };
-        let reads = reasons
-            .iter()
+        let reads = distinct_boundary_reasons(reasons.iter())
             .map(|reason| {
                 resolution_reason_read(
                     reason,
                     |semantic| self.producers.get(&semantic).and_then(Clone::clone),
                     |read| {
                         self.fallbacks
-                            .entry(*reason)
+                            .entry(boundary_reason_key(*reason))
                             .or_insert_with(|| {
                                 super::call_relations::CallRelationRead::new(read, self.budget)
                             })
@@ -886,7 +1016,8 @@ impl<'a> CallReadPool<'a> {
     }
 }
 
-/// Preserve every raw reason through the shared classifier.
+/// Preserve each reason through the shared classifier; provenance variants of
+/// the same boundary represent one read cause.
 pub fn resolution_completion_incomplete_reads(
     completion: &brokk_bifrost_store_api::resolution::ResolutionCompletion,
     mut producer_read: impl FnMut(
@@ -897,8 +1028,7 @@ pub fn resolution_completion_incomplete_reads(
     else {
         return Vec::new();
     };
-    reasons
-        .iter()
+    distinct_boundary_reasons(reasons.iter())
         .map(|reason| resolution_reason_incomplete_read(reason, &mut producer_read))
         .collect()
 }
@@ -906,6 +1036,44 @@ pub fn resolution_completion_incomplete_reads(
 #[cfg(test)]
 mod call_read_sharing_tests {
     use super::*;
+
+    #[test]
+    fn provenance_variants_of_one_boundary_produce_one_read_cause() {
+        use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use brokk_bifrost_store_api::resolution::{
+            ResolutionCompletion, ResolutionIncompleteReason, RustOpenBoundaryKind,
+            RustOpenBoundaryProvenance, RustStandardCrate, SemanticId,
+        };
+
+        let head = SemanticId::for_test("head");
+        let other = SemanticId::for_test("other");
+        let boundary = |semantic, provenance| ResolutionIncompleteReason::OpenBoundary {
+            semantic,
+            status: BoundaryStatus::ExternalDeclaredUnindexed,
+            provenance,
+        };
+        let unproven = boundary(head, None);
+        let proven = boundary(
+            head,
+            Some(RustOpenBoundaryProvenance {
+                kind: RustOpenBoundaryKind::StdPrelude,
+                krate: RustStandardCrate::Std,
+            }),
+        );
+        let completion =
+            ResolutionCompletion::incomplete([unproven, proven, boundary(other, None)]);
+        assert_eq!(
+            resolution_completion_incomplete_reads(&completion, |_| None).len(),
+            2
+        );
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        let mut pool = CallReadPool::new(&budget);
+        assert_eq!(pool.completion_reads(&completion).len(), 2);
+        assert!(completion.contains_reason(unproven));
+        assert!(completion.contains_reason(proven));
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#14199: replacing a call-read index charge evicted warm entries that still fit"
@@ -958,7 +1126,7 @@ mod call_read_sharing_tests {
             usages::call_relations::{CallRelationDiagnostic, CallRelationDiagnosticPayload},
         };
         use brokk_bifrost_core::retention_budget::RetentionBudget;
-        let owner = RetentionBudget::new(1024 * 1024);
+        let owner = RetentionBudget::for_test_capacity(1024 * 1024);
         let semantic = SemanticId::for_test("shared source spelling");
         let text =
             serde_json::json!({"lowering":{"site":{"spelling":"x".repeat(3999)}}}).to_string();
@@ -1032,101 +1200,327 @@ mod call_read_sharing_tests {
     }
 }
 
+fn native_reason_evidence_read<'a>(
+    reason: &brokk_bifrost_store_api::resolution::ResolutionIncompleteReason,
+    certificate: impl Fn(
+        brokk_bifrost_store_api::resolution::SemanticId,
+    ) -> Option<&'a QueryReadIncomplete>,
+) -> QueryReadIncomplete {
+    use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason as Native;
+    // Only these three variants may be certified by an associated read.
+    let certifiable = match reason {
+        Native::UnsupportedSemantic(_)
+        | Native::ReceiverSubclassObligation(_)
+        | Native::StoredGap { .. } => true,
+        Native::Cancelled
+        | Native::ReceiverBudgetExhausted(_)
+        | Native::TimeBudgetExceeded(_)
+        | Native::CyclicExpansion(_)
+        | Native::CyclicPrefixDependency(_)
+        | Native::ProviderPublicationChanged(_)
+        | Native::InconsistentPrecedence(_)
+        | Native::OpenBoundary { .. }
+        | Native::UnmountedFile { .. }
+        | Native::Unclassified(_)
+        | Native::OverlayFrontierUnknown(_)
+        | Native::InactiveCfgTarget(_)
+        | Native::RustUnownedReverseCaller(_) => false,
+    };
+    resolution_reason_incomplete_read(reason, |semantic| {
+        if certifiable {
+            certificate(semantic)
+                .filter(|read| deterministic_content_read(read))
+                .cloned()
+        } else {
+            None
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ReasonClass {
+    Content,
+    Operational(crate::analyzer::read_ledger::DerivationExecutionCause),
+    FrozenUnaudited(brokk_bifrost_store_api::resolution::FrozenLabel),
+    // Frozen pending audit, tracked with the Unlabelled entry in #18931.
+    FrozenRow(&'static str),
+}
+
+fn native_reason_class<'a>(
+    reason: &brokk_bifrost_store_api::resolution::ResolutionIncompleteReason,
+    certificate: impl Fn(
+        brokk_bifrost_store_api::resolution::SemanticId,
+    ) -> Option<&'a QueryReadIncomplete>,
+    label: impl Fn(
+        brokk_bifrost_store_api::resolution::SemanticId,
+    ) -> Option<brokk_bifrost_store_api::resolution::SemanticLabel>,
+) -> (ReasonClass, QueryReadIncomplete) {
+    use brokk_bifrost_store_api::resolution::{
+        FrozenLabel, ResolutionIncompleteReason as Native, SemanticLabel,
+    };
+    let read = native_reason_evidence_read(reason, certificate);
+    if read.execution_cause().is_none() {
+        return (ReasonClass::Content, read);
+    }
+    let class = match reason {
+        Native::UnsupportedSemantic(semantic) => match label(*semantic) {
+            Some(SemanticLabel::Frozen(label)) => ReasonClass::FrozenUnaudited(label),
+            Some(SemanticLabel::Unlabelled) => {
+                ReasonClass::FrozenUnaudited(FrozenLabel::Unlabelled)
+            }
+            Some(SemanticLabel::Unlisted) | None => {
+                ReasonClass::Operational(read.execution_cause().expect("operational read"))
+            }
+        },
+        Native::OpenBoundary { status, .. } => {
+            use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
+            match status {
+                BoundaryStatus::WorkspaceLocal
+                | BoundaryStatus::ExternalIndexed
+                | BoundaryStatus::ExternalDeclaredUnindexed
+                | BoundaryStatus::ExternalUnknown => {
+                    ReasonClass::FrozenUnaudited(FrozenLabel::OpenBoundary(*status))
+                }
+            }
+        }
+        Native::CyclicExpansion(_) => ReasonClass::FrozenRow("CyclicExpansion"),
+        Native::InconsistentPrecedence(_) => ReasonClass::FrozenRow("InconsistentPrecedence"),
+        Native::UnmountedFile { .. } => ReasonClass::FrozenRow("UnmountedFile"),
+        Native::OverlayFrontierUnknown(_) => ReasonClass::FrozenRow("OverlayFrontierUnknown"),
+        Native::InactiveCfgTarget(_) => ReasonClass::FrozenRow("InactiveCfgTarget"),
+        Native::ReceiverSubclassObligation(_) => {
+            ReasonClass::FrozenRow("ReceiverSubclassObligation")
+        }
+        Native::StoredGap { .. } => ReasonClass::FrozenRow("StoredGap"),
+        Native::RustUnownedReverseCaller(_) => {
+            // This reason always becomes a deterministic content stop, so
+            // the early content return above is the only path that sees it.
+            unreachable!("an unowned reverse caller is a deterministic content stop")
+        }
+        Native::Cancelled
+        | Native::ReceiverBudgetExhausted(_)
+        | Native::TimeBudgetExceeded(_)
+        | Native::CyclicPrefixDependency(_)
+        | Native::ProviderPublicationChanged(_)
+        | Native::Unclassified(_) => {
+            ReasonClass::Operational(read.execution_cause().expect("operational read"))
+        }
+    };
+    (class, read)
+}
+
+fn deterministic_content_read(read: &QueryReadIncomplete) -> bool {
+    use crate::analyzer::i_analyzer::DETERMINISTIC_PROOF_STOP_LABELS;
+    use brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop;
+    matches!(read.base_cause(), QueryReadIncomplete::ProofStopped { stop: ProofStop::Content(label), .. } if DETERMINISTIC_PROOF_STOP_LABELS.contains(label))
+}
+
+pub fn native_completion_execution_cause<'a>(
+    completion: &brokk_bifrost_store_api::resolution::ResolutionCompletion,
+    certificate: impl Fn(
+        brokk_bifrost_store_api::resolution::SemanticId,
+    ) -> Option<&'a QueryReadIncomplete>,
+    label: impl Fn(
+        brokk_bifrost_store_api::resolution::SemanticId,
+    ) -> Option<brokk_bifrost_store_api::resolution::SemanticLabel>,
+) -> Option<crate::analyzer::read_ledger::DerivationExecutionCause> {
+    use brokk_bifrost_store_api::resolution::ResolutionCompletion;
+    match completion {
+        ResolutionCompletion::Complete => None,
+        ResolutionCompletion::Incomplete(reasons) => reasons
+            .iter()
+            .filter_map(|reason| {
+                dispatch_reason_cause(native_reason_class(reason, &certificate, &label).0)
+            })
+            .min(),
+    }
+}
+
+fn dispatch_reason_cause(
+    class: ReasonClass,
+) -> Option<crate::analyzer::read_ledger::DerivationExecutionCause> {
+    match class {
+        ReasonClass::Content => None,
+        ReasonClass::Operational(cause) => Some(cause),
+        ReasonClass::FrozenRow(kind) => {
+            brokk_bifrost_core::profiling::profile_count_labeled(
+                "definition_lookup.frozen_unaudited",
+                kind,
+                1,
+            );
+            None
+        }
+        ReasonClass::FrozenUnaudited(label) => {
+            brokk_bifrost_core::profiling::profile_count_labeled(
+                "definition_lookup.frozen_unaudited",
+                label.label(),
+                1,
+            );
+            None
+        }
+    }
+}
+
+fn definition_reason_incomplete_read(reason: &DefinitionLookupReason) -> QueryReadIncomplete {
+    use crate::analyzer::i_analyzer::DETERMINISTIC_PROOF_STOP_LABELS;
+    use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop as P};
+    let stop = match reason {
+        DefinitionLookupReason::QueryRead { cause, .. } => {
+            if cause.execution_cause().is_some()
+                || matches!(cause.base_cause(),
+                        QueryReadIncomplete::ProofStopped { stop: ProofStop::Content(reason), .. }
+                        if DETERMINISTIC_PROOF_STOP_LABELS.contains(reason))
+            {
+                return cause.clone();
+            }
+            ProofStop::Provider(P::Incomplete)
+        }
+        DefinitionLookupReason::Execution(cause) => ProofStop::with_cause(P::Incomplete, *cause),
+        DefinitionLookupReason::SelectedGlobRouteMissing => {
+            ProofStop::Provider(P::SelectedGlobRouteMissing)
+        }
+        DefinitionLookupReason::UnprojectedDefinition { .. } => {
+            ProofStop::Content("resolution_unprojected_definition")
+        }
+        DefinitionLookupReason::UnplacedDefinition => ProofStop::Provider(P::Incomplete),
+        DefinitionLookupReason::MacroExpansionContextRequired => {
+            ProofStop::Provider(P::ResolutionMacroExpansionContextRequired)
+        }
+        DefinitionLookupReason::UnknownActivation => {
+            ProofStop::Provider(P::ResolutionUnknownActivation)
+        }
+        DefinitionLookupReason::MacroFragmentNoNamespace => {
+            ProofStop::Provider(P::ResolutionMacroFragmentNoNamespace)
+        }
+        DefinitionLookupReason::MacroModuleHeadUnbound => {
+            ProofStop::Provider(P::ResolutionMacroModuleHeadUnbound)
+        }
+        DefinitionLookupReason::UnprojectedTypeFrontier => {
+            ProofStop::Provider(P::ResolutionUnprojectedTypeFrontier)
+        }
+        DefinitionLookupReason::ReceiverPrefixBound => ProofStop::Content(
+            brokk_bifrost_core::analyzer::query_read_incomplete::PYTHON_RECEIVER_PREFIX_BOUND_REASON,
+        ),
+        DefinitionLookupReason::ConsultedImportGap => {
+            ProofStop::Provider(P::ResolutionConsultedImportGap)
+        }
+        DefinitionLookupReason::UnprovedClosedWorld => {
+            ProofStop::Provider(P::ResolutionUnprovedClosedWorld)
+        }
+        DefinitionLookupReason::LexicalBindingUnproven => {
+            ProofStop::Provider(P::ResolutionLexicalBindingUnproven)
+        }
+    };
+    QueryReadIncomplete::ProofStopped {
+        stop,
+        scope: QueryReadIncomplete::GLOBAL_STOP,
+    }
+}
+
+fn definition_reason_execution_cause(
+    reason: &DefinitionLookupReason,
+) -> Option<crate::analyzer::read_ledger::DerivationExecutionCause> {
+    // These existing rows are frozen pending audit with Unlabelled in #18931.
+    let class = match reason {
+        DefinitionLookupReason::UnplacedDefinition => ReasonClass::FrozenRow("UnplacedDefinition"),
+        DefinitionLookupReason::MacroExpansionContextRequired => {
+            ReasonClass::FrozenRow("MacroExpansionContextRequired")
+        }
+        DefinitionLookupReason::UnknownActivation => ReasonClass::FrozenRow("UnknownActivation"),
+        DefinitionLookupReason::MacroFragmentNoNamespace => {
+            ReasonClass::FrozenRow("MacroFragmentNoNamespace")
+        }
+        DefinitionLookupReason::MacroModuleHeadUnbound => {
+            ReasonClass::FrozenRow("MacroModuleHeadUnbound")
+        }
+        DefinitionLookupReason::UnprojectedTypeFrontier => {
+            ReasonClass::FrozenRow("UnprojectedTypeFrontier")
+        }
+        DefinitionLookupReason::ConsultedImportGap => ReasonClass::FrozenRow("ConsultedImportGap"),
+        DefinitionLookupReason::UnprovedClosedWorld => {
+            ReasonClass::FrozenRow("UnprovedClosedWorld")
+        }
+        DefinitionLookupReason::LexicalBindingUnproven => {
+            ReasonClass::FrozenRow("LexicalBindingUnproven")
+        }
+        DefinitionLookupReason::UnprojectedDefinition { .. }
+        | DefinitionLookupReason::ReceiverPrefixBound
+        | DefinitionLookupReason::SelectedGlobRouteMissing
+        | DefinitionLookupReason::Execution(_)
+        | DefinitionLookupReason::QueryRead { .. } => definition_reason_incomplete_read(reason)
+            .execution_cause()
+            .map_or(ReasonClass::Content, ReasonClass::Operational),
+    };
+    dispatch_reason_cause(class)
+}
+
 impl DefinitionLookupEvidence {
     /// Classify each gap at the typed resolver boundary. Consumers transport
     /// these stops without interpreting a diagnostic code or message.
     pub fn incomplete_reads(
         &self,
     ) -> impl Iterator<Item = crate::analyzer::i_analyzer::QueryReadIncomplete> + '_ {
-        use crate::analyzer::i_analyzer::{DETERMINISTIC_PROOF_STOP_LABELS, QueryReadIncomplete};
-        use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
-
         use brokk_bifrost_store_api::resolution::ResolutionCompletion;
-        use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason as Native;
         let native = match &self.completion {
             ResolutionCompletion::Complete => None,
             ResolutionCompletion::Incomplete(reasons) => Some(reasons),
         };
-        native
-            .into_iter()
-            .flat_map(|reasons| reasons.iter())
+        distinct_boundary_reasons(native.into_iter().flat_map(|reasons| reasons.iter()))
             .map(|reason| {
-                // Preserve the definition boundary's existing certificate
-                // policy while sharing native cause classification with calls.
-                let certificate = match reason {
-                    Native::UnsupportedSemantic(semantic)
-                    | Native::ReceiverSubclassObligation(semantic)
-                    | Native::StoredGap { semantic, .. } => {
-                        // One certificate covers exactly its own gap. A mixed
-                        // completion retains every other uncertified stop.
-                        self.reasons.iter().find_map(|reason| match reason {
-                            DefinitionLookupReason::QueryRead {
-                                semantic: candidate,
-                                cause,
-                            } if candidate == semantic
-                                && matches!(cause.base_cause(),
-                                QueryReadIncomplete::ProofStopped { reason, cause: None }
-                                if DETERMINISTIC_PROOF_STOP_LABELS.contains(reason)) =>
-                            {
-                                Some(cause)
-                            }
-                            _ => None,
-                        })
-                    }
-                    _ => None,
-                };
-                resolution_reason_incomplete_read(reason, |_| certificate.cloned())
-            })
-            .chain(self.reasons.iter().map(|reason| {
-                let (label, cause) = match reason {
-                    DefinitionLookupReason::QueryRead { cause, .. } => {
-                        if cause.execution_cause().is_some()
-                            || matches!(cause.base_cause(),
-                        QueryReadIncomplete::ProofStopped { reason, cause: None }
-                        if DETERMINISTIC_PROOF_STOP_LABELS.contains(reason))
-                        {
-                            return cause.clone();
-                        }
-                        ("incomplete", Some(Cause::Provider))
-                    }
-                    DefinitionLookupReason::Execution(cause) => ("incomplete", Some(*cause)),
-                    DefinitionLookupReason::UnprojectedDefinition { .. } => {
-                        ("resolution_unprojected_definition", None)
-                    }
-                    DefinitionLookupReason::UnplacedDefinition => {
-                        ("incomplete", Some(Cause::Provider))
-                    }
-                    DefinitionLookupReason::MacroExpansionContextRequired => (
-                        "resolution_macro_expansion_context_required",
-                        Some(Cause::Provider),
-                    ),
-                    DefinitionLookupReason::UnknownActivation => {
-                        ("resolution_unknown_activation", Some(Cause::Provider))
-                    }
-                    DefinitionLookupReason::MacroFragmentNoNamespace => (
-                        "resolution_macro_fragment_no_namespace",
-                        Some(Cause::Provider),
-                    ),
-                    DefinitionLookupReason::MacroModuleHeadUnbound => (
-                        "resolution_macro_module_head_unbound",
-                        Some(Cause::Provider),
-                    ),
-                    DefinitionLookupReason::UnprojectedTypeFrontier => (
-                        "resolution_unprojected_type_frontier",
-                        Some(Cause::Provider),
-                    ),
-                    DefinitionLookupReason::UnprovedClosedWorld => {
-                        ("resolution_unproved_closed_world", Some(Cause::Provider))
-                    }
-                    DefinitionLookupReason::LexicalBindingUnproven => {
-                        ("resolution_lexical_binding_unproven", Some(Cause::Provider))
-                    }
-                };
-                QueryReadIncomplete::ProofStopped {
-                    reason: label,
-                    cause,
+                let (class, read) = native_reason_class(
+                    reason,
+                    |semantic| self.certificate(semantic),
+                    |semantic| {
+                        self.frozen_reasons
+                            .iter()
+                            .find(|entry| entry.semantic == semantic)
+                            .map(|entry| entry.label)
+                    },
+                );
+                match class {
+                    ReasonClass::Content
+                    | ReasonClass::Operational(_)
+                    | ReasonClass::FrozenUnaudited(_)
+                    | ReasonClass::FrozenRow(_) => read,
                 }
-            }))
+            })
+            .chain(self.reasons.iter().map(definition_reason_incomplete_read))
+    }
+
+    fn certificate(
+        &self,
+        semantic: brokk_bifrost_store_api::resolution::SemanticId,
+    ) -> Option<&QueryReadIncomplete> {
+        self.reasons.iter().find_map(|reason| match reason {
+            DefinitionLookupReason::QueryRead {
+                semantic: candidate,
+                cause,
+            } if *candidate == semantic && deterministic_content_read(cause) => Some(cause),
+            _ => None,
+        })
+    }
+
+    /// Dispatch preserves frozen unaudited labels and fails unlisted stops closed (#18729).
+    pub fn dispatch_execution_cause(
+        &self,
+    ) -> Option<crate::analyzer::read_ledger::DerivationExecutionCause> {
+        native_completion_execution_cause(
+            &self.completion,
+            |semantic| self.certificate(semantic),
+            |semantic| {
+                self.frozen_reasons
+                    .iter()
+                    .find(|entry| entry.semantic == semantic)
+                    .map(|entry| entry.label)
+            },
+        )
+        .into_iter()
+        .chain(
+            self.reasons
+                .iter()
+                .filter_map(definition_reason_execution_cause),
+        )
+        .min()
     }
 
     /// Any operational gap prevents content reuse. Missing evidence fails
@@ -1180,6 +1574,7 @@ impl DefinitionLookupOutcome {
                 completion: brokk_bifrost_store_api::resolution::ResolutionCompletion::Complete,
                 reasons: Vec::new(),
                 snapshot_stops: Vec::new(),
+                frozen_reasons: Vec::new(),
             })
             .reasons
             .push(reason);
@@ -1196,6 +1591,29 @@ impl DefinitionLookupOutcome {
 pub struct NavigationTarget {
     pub code_unit: CodeUnit,
     pub declaration_range: Option<Range>,
+}
+
+/// Associated navigation preserves known targets without claiming an open
+/// member family was exhaustively enumerated.
+pub struct AssociatedNavigationTargets {
+    pub targets: Vec<NavigationTarget>,
+    pub truncated: bool,
+    pub structure_unavailable: bool,
+    pub unproven_link_unit: bool,
+    pub incomplete_reason:
+        Option<brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason>,
+}
+
+impl From<DefinitionNavigationSelection> for AssociatedNavigationTargets {
+    fn from(selection: DefinitionNavigationSelection) -> Self {
+        Self {
+            targets: selection.targets,
+            truncated: selection.truncated,
+            structure_unavailable: selection.structure_unavailable,
+            unproven_link_unit: selection.unproven_link_unit,
+            incomplete_reason: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1227,6 +1645,22 @@ impl NavigationLookupOutcome {
             .as_ref()
             .map(|reference| reference.text.as_str())
     }
+}
+
+/// Receipt of one demanded call-target lookup together with the one fact a
+/// consumer needs to decide whether that receipt can stand in for a cold
+/// lookup: whether the build was seeded from retained scalar-memo state.
+///
+/// `reused_retained_memo_state` is what keeps a marginal receipt honest. A
+/// build served from `ScalarDefinitionMemo` depends on reads made by earlier
+/// calls in the same file window. Those reads were published when their own
+/// fills ran, so a consumer in that same capture chain is covered; a consumer
+/// in a different capture must take the cold lookup instead of replaying a
+/// marginal receipt (#16074 PR 2, #16417).
+#[doc(hidden)]
+pub struct CallTargetLookupReceipt {
+    pub receipt: crate::analyzer::i_analyzer::QueryReadReceipt,
+    pub reused_retained_memo_state: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1266,12 +1700,58 @@ pub struct CallTargetLookupOutcome {
     /// must never mint an exact semantic procedure target on its own.
     #[doc(hidden)]
     pub external_callee_identity: Option<ResolverOwnedExternalCalleeIdentity>,
+    /// The structured selection is known to apply a callable; this does not
+    /// certify a unique overload or exhaustive dispatch.
+    #[doc(hidden)]
+    pub selection_callable: bool,
+    /// An exact declaration and application proof for binding only; it does
+    /// not close runtime dispatch or the navigation frontier.
+    #[doc(hidden)]
+    pub binding_external_call: Option<ExactExternalCallProof>,
     pub structure_unavailable: bool,
     pub unproven_link_unit: bool,
     pub truncated: bool,
 }
 
 impl CallTargetLookupOutcome {
+    /// Heap retained by one cached answer, excluding its enclosing table slot.
+    /// Shared native identity tables keep their context-owner accounting.
+    #[doc(hidden)]
+    pub fn retained_heap_bytes(&self) -> usize {
+        let Self {
+            source_member_evidence,
+            fixed_array_source,
+            native_resolution,
+            model_member_selection,
+            outcome,
+            authority: _,
+            call_application: _,
+            dispatch_extensibility: _,
+            exact_external_call,
+            external_callee_identity,
+            selection_callable: _,
+            binding_external_call,
+            structure_unavailable: _,
+            unproven_link_unit: _,
+            truncated: _,
+        } = self;
+        outcome
+            .retained_heap_bytes()
+            .saturating_add(call_evidence_retained_heap_bytes(
+                source_member_evidence,
+                fixed_array_source,
+                native_resolution,
+                model_member_selection,
+                exact_external_call,
+                external_callee_identity,
+            ))
+            .saturating_add(
+                binding_external_call
+                    .as_ref()
+                    .map_or(0, ExactExternalCallProof::retained_heap_bytes),
+            )
+    }
+
     /// One resolver answer with every fact it proved about the call retained,
     /// and no navigation limit reached.
     ///
@@ -1293,6 +1773,8 @@ impl CallTargetLookupOutcome {
             dispatch_extensibility: resolution.evidence.dispatch_extensibility,
             exact_external_call: resolution.evidence.exact_external_call,
             external_callee_identity: resolution.evidence.external_callee_identity,
+            selection_callable: resolution.evidence.selection_callable,
+            binding_external_call: resolution.evidence.binding_external_call,
             structure_unavailable: false,
             unproven_link_unit: false,
             truncated: false,
@@ -1322,50 +1804,15 @@ impl CallTargetLookupOutcome {
                 dispatch_extensibility: self.dispatch_extensibility,
                 exact_external_call: self.exact_external_call,
                 external_callee_identity: self.external_callee_identity,
+                selection_callable: self.selection_callable,
+                binding_external_call: self.binding_external_call,
             },
             call_binding_discharge_digests: Vec::new(),
         }
     }
 
-    /// The one source declaration an incomplete selected-native Java lookup
-    /// retained. Consumers may use its source signature for candidate-local
-    /// relations, but must keep the lookup's original incomplete completion.
-    pub fn unique_incomplete_native_java_source_candidate(&self) -> Option<(&CodeUnit, &str)> {
-        let source_access_is_open = self
-            .outcome
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.kind == "java-source-access-open");
-        if self.authority != DefinitionResolutionAuthority::NativeJavaSelected
-            || self.outcome.status != DefinitionLookupStatus::Incomplete
-            || !self.outcome.modeled_definitions.is_empty()
-            || self.outcome.lexical_definition.is_some()
-            || (self.structure_unavailable && !source_access_is_open)
-            || self.unproven_link_unit
-            || self.truncated
-            || !self
-                .outcome
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.kind == "incomplete_binding")
-        {
-            return None;
-        }
-        let [candidate] = self.outcome.definitions.as_slice() else {
-            return None;
-        };
-        let reason = self
-            .outcome
-            .diagnostics
-            .iter()
-            .find(|diagnostic| diagnostic.kind == "incomplete_binding")?
-            .message
-            .as_str();
-        Some((candidate, reason))
-    }
-
-    /// The one source declaration an incomplete selected-native Java or Go
-    /// lookup retained. Consumers may use its source signature for
+    /// The one source declaration an incomplete selected-native lookup
+    /// retained. Consumers may use its source signature for
     /// candidate-local relations, but must keep the lookup's original
     /// incomplete completion.
     pub fn unique_incomplete_native_source_candidate(&self) -> Option<(&CodeUnit, &str)> {
@@ -1374,11 +1821,8 @@ impl CallTargetLookupOutcome {
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.kind == "java-source-access-open");
-        if !matches!(
-            self.authority,
-            DefinitionResolutionAuthority::NativeJavaSelected
-                | DefinitionResolutionAuthority::NativeGoSelected
-        ) || self.outcome.status != DefinitionLookupStatus::Incomplete
+        if !self.authority.is_native_selected()
+            || self.outcome.status != DefinitionLookupStatus::Incomplete
             || !self.outcome.modeled_definitions.is_empty()
             || self.outcome.lexical_definition.is_some()
             || (self.structure_unavailable && !source_access_is_open)
@@ -1424,6 +1868,8 @@ pub struct ExactExternalCallProof {
     /// Selected resolution proved the implicit instance receiver route.
     /// Static imports, static members and missing receiver evidence leave this false.
     pub implicit_receiver: bool,
+    /// Ruby singleton versus instance domain, proved by the resolver.
+    ruby_is_static: Option<bool>,
     /// Navigation crossed a receiver call without a complete Identity summary.
     /// Query-local: flow consumers must treat it as potentially effectful.
     pub unadmitted_receiver_deref: bool,
@@ -1440,6 +1886,11 @@ pub struct ExactExternalCallProof {
     /// Abstract status of the exact selected declaration; query-local only.
     /// Missing evidence does not establish a concrete or abstract method.
     pub declaration_is_abstract: Option<bool>,
+    /// Selection stopped at a declaration it could not join to an implementation
+    /// (the open trait item of an unjoined member, #16311): the call names a
+    /// declaration, never the body that runs. Query-local only.
+    #[doc(hidden)]
+    pub declaration_only: bool,
     #[doc(hidden)]
     pub parameter_count: u32,
     /// The source module's configured, prepared JDK artifact, retained only
@@ -1462,6 +1913,8 @@ pub struct ExactExternalCallProof {
     #[doc(hidden)]
     pub python_model_manifest_sha256: Option<Box<str>>,
     external_member_identity: Option<crate::analyzer::resolution::ExternalMemberIdentity>,
+    /// Receiver-only evidence from an exactly applicable singleton model record.
+    pub receiver_passing_record: Option<crate::analyzer::semantic::ReceiverOnlyRecord>,
     /// Type argument bindings established by this exact call selection. None means
     /// selection used no bindings; nested result typing consumes this proof fact.
     pub type_argument_bindings: Option<ExternalCallTypeBindings>,
@@ -1475,14 +1928,14 @@ pub struct ExactExternalCallProof {
 
 impl ExactExternalCallProof {
     /// Conservative structural heap bytes, for retention accounting: owned
-    /// text, element slots and receiver adjustments. Type bindings and member
-    /// identities count their inline storage only.
+    /// text, element slots, receiver adjustments and owned type bindings.
     #[doc(hidden)]
     pub fn retained_heap_bytes(&self) -> usize {
         use brokk_bifrost_core::allocation_size::allocation_size;
         use brokk_bifrost_core::hash::allocated_vec_slot_bytes;
         let Self {
             implicit_receiver: _,
+            ruby_is_static: _,
             unadmitted_receiver_deref: _,
             fixed_array_invocation: _,
             receiver_adjustments,
@@ -1490,18 +1943,21 @@ impl ExactExternalCallProof {
             call_application: _,
             dispatch_extensibility: _,
             declaration_is_abstract: _,
+            declaration_only: _,
             parameter_count: _,
             source_jdk_artifact,
             python_runtime_artifact,
             python_formal_slots,
             python_model_manifest_sha256,
-            external_member_identity: _,
-            type_argument_bindings: _,
+            external_member_identity,
+            receiver_passing_record,
+            type_argument_bindings,
             receiver_result_discharges,
         } = self;
         let activation =
             |evidence: &crate::analyzer::semantic_model::SemanticModelActivationEvidence| {
                 let crate::analyzer::semantic_model::SemanticModelActivationEvidence {
+                    authored_block,
                     language,
                     ecosystem,
                     package,
@@ -1535,6 +1991,10 @@ impl ExactExternalCallProof {
                 .map(|text| allocation_size(text.capacity()))
                 .sum::<usize>()
                     + allocated_vec_slot_bytes(verified_raw_artifacts)
+                    + authored_block.as_ref().map_or(0, |block| {
+                        let crate::analyzer::semantic_model::runtime::AuthoredActivationBlock::AmbiguousLockedVersions { versions } = block;
+                        allocated_vec_slot_bytes(versions) + versions.iter().map(|version| allocation_size(version.capacity())).sum::<usize>()
+                    })
             };
         allocation_size(std::mem::size_of_val(receiver_adjustments.as_ref()))
             + receiver_adjustments
@@ -1542,6 +2002,9 @@ impl ExactExternalCallProof {
                 .map(crate::analyzer::semantic_model::ReceiverAdjustment::retained_heap_bytes)
                 .sum::<usize>()
             + allocation_size(canonical_callee.len())
+            + receiver_passing_record.as_ref().map_or(0, |record| {
+                allocation_size(record.pack_digest.len()) + allocation_size(record.record_id.len())
+            })
             + source_jdk_artifact.as_ref().map_or(0, activation)
             + python_runtime_artifact.as_ref().map_or(0, activation)
             + python_formal_slots.as_ref().map_or(0, |slots| {
@@ -1562,6 +2025,37 @@ impl ExactExternalCallProof {
                 .as_ref()
                 .map_or(0, |digest| allocation_size(digest.len()))
             + allocated_vec_slot_bytes(receiver_result_discharges)
+            + external_member_identity.as_ref().map_or(0, |identity| {
+                external_owner_heap_bytes(&identity.owner)
+                    + identity
+                        .hidden_owner_record_id
+                        .as_ref()
+                        .map_or(0, |id| allocation_size(id.len()))
+                    + identity.hidden_visible_lookup.as_ref().map_or(0, |key| {
+                        allocation_size(key.receiver_owner.len())
+                            + allocation_size(key.receiver_record_id.len())
+                            + allocation_size(key.receiver_pack_digest.len())
+                            + allocation_size(key.member.len())
+                    })
+            })
+            + type_argument_bindings.as_ref().map_or(0, |bindings| {
+                use crate::analyzer::semantic::service::TypeRefRetentionExt;
+                let mut census =
+                    crate::analyzer::semantic::service::ArtifactRetentionCensus::default();
+                for (_, ty) in bindings.iter() {
+                    ty.retained_allocations(&mut census);
+                }
+                allocation_size(std::mem::size_of_val(bindings.as_ref()))
+                    + bindings
+                        .iter()
+                        .map(|(name, _)| allocation_size(name.len()))
+                        .sum::<usize>()
+                    + census
+                        .shared_allocation_records()
+                        .fold(0usize, |bytes, (_, size)| {
+                            bytes.saturating_add(allocation_size(size))
+                        })
+            })
     }
 
     /// Attach the provider-inventory identity of the one declaration this
@@ -1586,6 +2080,7 @@ impl ExactExternalCallProof {
     fn package_function(canonical_callee: impl Into<Box<str>>, parameter_count: u32) -> Self {
         Self {
             implicit_receiver: false,
+            ruby_is_static: None,
             unadmitted_receiver_deref: false,
             fixed_array_invocation: None,
             receiver_adjustments: Box::default(),
@@ -1593,12 +2088,14 @@ impl ExactExternalCallProof {
             call_application: CallApplicationKind::PackageFunction,
             dispatch_extensibility: None,
             declaration_is_abstract: None,
+            declaration_only: false,
             parameter_count,
             source_jdk_artifact: None,
             python_runtime_artifact: None,
             python_model_manifest_sha256: None,
             python_formal_slots: None,
             external_member_identity: None,
+            receiver_passing_record: None,
             type_argument_bindings: None,
             receiver_result_discharges: Vec::new(),
         }
@@ -1607,6 +2104,7 @@ impl ExactExternalCallProof {
     fn bound_receiver(canonical_callee: impl Into<Box<str>>, parameter_count: u32) -> Self {
         Self {
             implicit_receiver: false,
+            ruby_is_static: None,
             unadmitted_receiver_deref: false,
             fixed_array_invocation: None,
             receiver_adjustments: Box::default(),
@@ -1614,12 +2112,14 @@ impl ExactExternalCallProof {
             call_application: CallApplicationKind::BoundReceiver,
             dispatch_extensibility: None,
             declaration_is_abstract: None,
+            declaration_only: false,
             parameter_count,
             source_jdk_artifact: None,
             python_runtime_artifact: None,
             python_model_manifest_sha256: None,
             python_formal_slots: None,
             external_member_identity: None,
+            receiver_passing_record: None,
             type_argument_bindings: None,
             receiver_result_discharges: Vec::new(),
         }
@@ -1660,6 +2160,7 @@ impl ExactExternalCallProof {
     ) -> Self {
         Self {
             implicit_receiver: false,
+            ruby_is_static: None,
             unadmitted_receiver_deref: false,
             fixed_array_invocation: None,
             receiver_adjustments: Box::default(),
@@ -1667,12 +2168,14 @@ impl ExactExternalCallProof {
             call_application: CallApplicationKind::BoundReceiver,
             dispatch_extensibility: Some(DispatchExtensibility::Closed),
             declaration_is_abstract: None,
+            declaration_only: false,
             parameter_count,
             source_jdk_artifact: None,
             python_runtime_artifact: None,
             python_model_manifest_sha256: None,
             python_formal_slots: None,
             external_member_identity: None,
+            receiver_passing_record: None,
             type_argument_bindings: None,
             receiver_result_discharges: Vec::new(),
         }
@@ -1685,6 +2188,7 @@ impl ExactExternalCallProof {
     ) -> Self {
         Self {
             implicit_receiver: false,
+            ruby_is_static: None,
             unadmitted_receiver_deref: false,
             fixed_array_invocation: None,
             receiver_adjustments: Box::default(),
@@ -1692,12 +2196,14 @@ impl ExactExternalCallProof {
             call_application: CallApplicationKind::BoundReceiver,
             dispatch_extensibility: Some(DispatchExtensibility::Open),
             declaration_is_abstract: None,
+            declaration_only: false,
             parameter_count,
             source_jdk_artifact: None,
             python_runtime_artifact: None,
             python_model_manifest_sha256: None,
             python_formal_slots: None,
             external_member_identity: None,
+            receiver_passing_record: None,
             type_argument_bindings: None,
             receiver_result_discharges: Vec::new(),
         }
@@ -1731,6 +2237,7 @@ impl ExactExternalCallProof {
         );
         Self {
             implicit_receiver: false,
+            ruby_is_static: None,
             unadmitted_receiver_deref: false,
             fixed_array_invocation: None,
             receiver_adjustments: Box::default(),
@@ -1738,12 +2245,14 @@ impl ExactExternalCallProof {
             call_application: CallApplicationKind::PackageFunction,
             dispatch_extensibility: None,
             declaration_is_abstract: None,
+            declaration_only: false,
             parameter_count,
             source_jdk_artifact: None,
             python_runtime_artifact: None,
             python_model_manifest_sha256: None,
             python_formal_slots: None,
             external_member_identity: None,
+            receiver_passing_record: None,
             type_argument_bindings: None,
             receiver_result_discharges: Vec::new(),
         }
@@ -1782,8 +2291,21 @@ impl ExactExternalCallProof {
     /// dispatch universe.
     #[doc(hidden)]
     #[track_caller]
-    pub fn ruby_bound_external_member(owner: &str, member: &str, parameter_count: u32) -> Self {
-        Self::bound_external_member(owner, member, parameter_count)
+    /// Caller must first prove with Ruby's owner-absence check that the
+    /// workspace neither declares nor shadows this external owner.
+    pub fn for_ruby_unshadowed_external(
+        owner: &str,
+        member: &str,
+        parameter_count: u32,
+        is_static: bool,
+    ) -> Self {
+        let mut proof = Self::bound_external_member(owner, member, parameter_count);
+        proof.ruby_is_static = Some(is_static);
+        proof
+    }
+
+    pub fn ruby_is_static(&self) -> Option<bool> {
+        self.ruby_is_static
     }
 
     /// A PHP `$value->member(...)` call whose receiver type and member an
@@ -1956,6 +2478,7 @@ impl ExactExternalCallProof {
         assert!(!member.is_empty(), "an external member must be named");
         Self {
             implicit_receiver: false,
+            ruby_is_static: None,
             unadmitted_receiver_deref: false,
             fixed_array_invocation: None,
             receiver_adjustments: Box::default(),
@@ -1963,12 +2486,14 @@ impl ExactExternalCallProof {
             call_application: CallApplicationKind::BoundReceiver,
             dispatch_extensibility: Some(DispatchExtensibility::Closed),
             declaration_is_abstract: None,
+            declaration_only: false,
             parameter_count,
             source_jdk_artifact: None,
             python_runtime_artifact: None,
             python_model_manifest_sha256: None,
             python_formal_slots: None,
             external_member_identity: None,
+            receiver_passing_record: None,
             type_argument_bindings: None,
             receiver_result_discharges: Vec::new(),
         }
@@ -2104,6 +2629,14 @@ impl ExactExternalCallProof {
         self.parameter_count
     }
 
+    /// An exact package function selects a static target, not merely a declaration.
+    #[doc(hidden)]
+    pub fn resolver_proves_static_external_call(&self) -> bool {
+        self.call_application() == CallApplicationKind::PackageFunction
+            && !self.declaration_only
+            && self.dispatch_extensibility() != Some(DispatchExtensibility::Open)
+    }
+
     #[doc(hidden)]
     pub const fn has_receiver(&self) -> bool {
         matches!(self.call_application, CallApplicationKind::BoundReceiver)
@@ -2168,6 +2701,13 @@ pub struct CallEvidence {
     pub exact_external_call: Option<ExactExternalCallProof>,
     #[doc(hidden)]
     pub external_callee_identity: Option<ResolverOwnedExternalCalleeIdentity>,
+    /// The structured selection is known to apply a callable; this does not
+    /// certify a unique overload or exhaustive dispatch.
+    #[doc(hidden)]
+    pub selection_callable: bool,
+    /// Exact declaration/application for call binding, separate from dispatch.
+    #[doc(hidden)]
+    pub binding_external_call: Option<ExactExternalCallProof>,
 }
 
 /// Query-local facts for one projected member association at the caller site.
@@ -2182,6 +2722,9 @@ pub struct SourceMemberCallEvidence {
     pub method_owner_is_interface: Option<bool>,
     pub receiver_preparation: Option<crate::analyzer::semantic::MemberReceiverPreparation>,
     pub receiver_owner_relation: crate::analyzer::semantic::ReceiverOwnerRelation,
+    /// The receiver form the selected member declares and the `Deref` steps
+    /// that reach it. Absent for a typed self or an unproven selection.
+    pub declared_receiver: Option<crate::analyzer::semantic::DeclaredReceiver>,
     pub field_anchor: Option<crate::analyzer::semantic::SourceAnchor>,
 }
 
@@ -2212,6 +2755,8 @@ impl CallEvidence {
                 member.to_owned(),
             )),
             authority,
+            selection_callable: false,
+            binding_external_call: None,
         }
     }
 
@@ -2304,6 +2849,32 @@ pub enum DefinitionResolutionAuthority {
     NativeJavaSelected,
     /// The selected-native operation supplied the Go source candidate.
     NativeGoSelected,
+}
+
+impl DefinitionResolutionAuthority {
+    /// Whether a language's selected-native operation, not its incumbent
+    /// resolver, supplied the answer.
+    pub fn is_native_selected(self) -> bool {
+        match self {
+            Self::Incumbent => false,
+            Self::NativeJavaSelected | Self::NativeGoSelected => true,
+        }
+    }
+
+    /// Whether the resolver that supplied the answer owns every external
+    /// callee proof for the call, proven or not, so shared call relations must
+    /// not run the language's `expand_imported_external_callee` hook after it.
+    ///
+    /// A native-selected resolver may still leave hook routes it does not
+    /// cover; Rust's keeps non-field type calls and static-import binders in
+    /// the hook (#7630). A new native-selected authority must therefore decide
+    /// here explicitly rather than inherit [`Self::is_native_selected`].
+    pub fn owns_external_callee_proofs(self) -> bool {
+        match self {
+            Self::Incumbent => false,
+            Self::NativeJavaSelected | Self::NativeGoSelected => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2633,9 +3204,33 @@ pub enum RustClosedWorld {
     /// The selection finished at a declared dependency nothing indexed. That
     /// completion is itself the boundary claim, and nothing weaker is.
     ProvedExternalBoundary,
+    /// An active model declared the exact external callable.
+    ModelBackedExternal,
+    /// The resolver proved an exact external callable.
+    ExactExternalCallable,
     /// The selected source names a structured macro or attribute boundary the
     /// analyzer does not expand; this is an explicit unsupported surface.
     UnsupportedSurface,
+}
+
+impl RustClosedWorld {
+    pub fn admits(self, status: DefinitionLookupStatus) -> bool {
+        match self {
+            Self::ProvedExternalBoundary
+            | Self::ModelBackedExternal
+            | Self::ExactExternalCallable => {
+                status == DefinitionLookupStatus::UnresolvableImportBoundary
+            }
+            Self::NotAReference | Self::Adjudicated | Self::SelectionComplete => {
+                status == DefinitionLookupStatus::NoDefinition
+            }
+            Self::InactiveSelection | Self::UnsupportedSurface => matches!(
+                status,
+                DefinitionLookupStatus::NoDefinition
+                    | DefinitionLookupStatus::UnresolvableImportBoundary
+            ),
+        }
+    }
 }
 
 /// The closed world a Rust point-route diagnostic kind proves, if it proves
@@ -2664,6 +3259,8 @@ pub enum RustClosedWorld {
 /// [`is_adjudicated_answer_diagnostic_kind`].
 pub fn rust_closed_world_for_diagnostic_kind(kind: &str) -> Option<RustClosedWorld> {
     match kind {
+        "rust_model_backed_external_callable" => Some(RustClosedWorld::ModelBackedExternal),
+        "rust_exact_external_callable" => Some(RustClosedWorld::ExactExternalCallable),
         RUST_NON_REFERENCE_SYNTAX_DIAGNOSTIC_KIND | RUST_CRATE_ANCHOR_DIAGNOSTIC_KIND => {
             Some(RustClosedWorld::NotAReference)
         }
@@ -2714,11 +3311,10 @@ pub fn hold_rust_answer_to_its_proof(
         | DefinitionLookupStatus::UnresolvableImportBoundary => outcome.status,
         _ => return outcome,
     };
-    if outcome
-        .diagnostics
-        .iter()
-        .any(|diagnostic| rust_closed_world_for_diagnostic_kind(&diagnostic.kind).is_some())
-    {
+    if outcome.diagnostics.iter().any(|diagnostic| {
+        rust_closed_world_for_diagnostic_kind(&diagnostic.kind)
+            .is_some_and(|proof| proof.admits(claimed))
+    }) {
         return outcome;
     }
     let carried = format!("{:?}", outcome.diagnostics);
@@ -2840,7 +3436,8 @@ fn resolve_navigation_requests<'a>(
                 // file-derived facts of its own. Keep those reads with this
                 // lookup rather than with the batch that resolved its
                 // siblings.
-                let outcome_scope = AnalyzerQueryScope::independent_answer(analyzer, cancellation);
+                let outcome_scope =
+                    AnalyzerQueryScope::with_optional_cancellation(analyzer, cancellation);
                 let outcome = navigation_lookup_outcome(
                     analyzer,
                     token,
@@ -2867,8 +3464,10 @@ fn resolve_navigation_requests<'a>(
 pub fn definition_resolution_from_bounded(
     result: BoundedResolution<(DefinitionLookupOutcome, CallEvidence)>,
     language: Language,
+    authority: DefinitionResolutionAuthority,
 ) -> DefinitionResolution {
-    match result {
+    let stopped = !matches!(&result, BoundedResolution::Complete { .. });
+    let mut resolution: DefinitionResolution = match result {
         BoundedResolution::Complete {
             value: (outcome, evidence),
             ..
@@ -2898,7 +3497,11 @@ pub fn definition_resolution_from_bounded(
         BoundedResolution::Cancelled { .. } => {
             cancelled(format!("{language:?} definition resolution was cancelled")).into()
         }
+    };
+    if stopped {
+        resolution.evidence.authority = authority;
     }
+    resolution
 }
 
 /// Constructor proof borrowed for the duration of one dispatch continuation.
@@ -2930,6 +3533,37 @@ pub(crate) fn independent_external_class_call_identity(
 /// Optional per-batch resolver supplied by the language. Its operation and
 /// factory remain owned by that language for the duration of this query.
 pub trait DefinitionBatchResolver<'a> {
+    #[cfg(any(test, feature = "test-support"))]
+    fn retains_selected_operation(&self) -> bool {
+        false
+    }
+
+    fn prepare_conversion_proofs(
+        &mut self,
+        _cancellation: &CancellationToken,
+    ) -> crate::analyzer::store::Result<()> {
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn standard_macro_identity(
+        &mut self,
+        _file: &ProjectFile,
+        _syntax: &brokk_bifrost_rust::macro_matcher::StandardMacroInvocation<'_, '_>,
+        _token: QueryToken<'_>,
+        _cancellation: &CancellationToken,
+        _budget: &mut crate::analyzer::semantic::SemanticBudget,
+    ) -> Result<
+        Option<brokk_bifrost_rust::macro_matcher::StandardMacroIdentity>,
+        crate::analyzer::semantic::SemanticBudgetExceeded,
+    > {
+        Ok(None)
+    }
+
+    /// End a provider-owned borrow without dropping its selected reader.
+    /// Short-lived callers never request dormancy.
+    fn make_file_operation_dormant(&mut self) {}
+
     fn expand_imported_external_callee(
         &mut self,
         analyzer: &'a dyn IAnalyzer,
@@ -2997,14 +3631,20 @@ pub trait DefinitionBatchResolver<'a> {
         Ok(())
     }
 
+    /// Prepare answers for a whole batch before its requests are resolved.
+    /// A language that does so keeps each answer in a slot owned by the
+    /// request's index in `requests`; the default prepares nothing.
     fn precompute(
         &mut self,
-        analyzer: &dyn IAnalyzer,
-        context: &mut DefinitionBatchContext<'_, '_>,
-        requests: &[DefinitionLookupRequest],
-        cancellation: Option<&CancellationToken>,
-    );
+        _analyzer: &dyn IAnalyzer,
+        _context: &mut DefinitionBatchContext<'_, '_>,
+        _requests: &[DefinitionLookupRequest],
+        _cancellation: Option<&CancellationToken>,
+    ) {
+    }
 
+    /// `request_index` is the request's position in the batch handed to
+    /// [`Self::precompute`], or `None` for a request that is not part of one.
     #[allow(clippy::too_many_arguments)]
     fn resolve_definition_dispatch(
         &mut self,
@@ -3018,6 +3658,7 @@ pub trait DefinitionBatchResolver<'a> {
         operation: Option<NavigationOperation>,
         cancellation: Option<&CancellationToken>,
         go_session: Option<&ResolutionSession>,
+        request_index: Option<usize>,
     ) -> std::ops::ControlFlow<DefinitionResolution, DefinitionResolution>;
 }
 
@@ -3236,6 +3877,93 @@ pub fn record_definition_probe_reads(
     }
 }
 
+// The two monomorphizations share all request processing. Only the native
+// projection and the availability of the call-evidence batch differ.
+trait DefinitionMode {
+    fn points(
+        language: Language,
+    ) -> Option<&'static dyn crate::analyzer::languages::StructuralReceiverResolver>;
+    fn native(
+        points: &dyn crate::analyzer::languages::StructuralReceiverResolver,
+        query: crate::analyzer::languages::BoundedReceiverQuery<'_>,
+        language: Language,
+    ) -> DefinitionResolution;
+    fn batch<'a>(
+        open: impl FnOnce() -> Option<Box<dyn DefinitionBatchResolver<'a> + 'a>>,
+    ) -> Option<Box<dyn DefinitionBatchResolver<'a> + 'a>>;
+    #[cfg(any(test, feature = "test-support"))]
+    fn trial(
+        resolve: impl FnOnce() -> Option<DefinitionResolution>,
+    ) -> Option<DefinitionResolution>;
+}
+struct WithDefinitionCallEvidence;
+struct DefinitionOnly;
+impl DefinitionMode for WithDefinitionCallEvidence {
+    fn points(
+        language: Language,
+    ) -> Option<&'static dyn crate::analyzer::languages::StructuralReceiverResolver> {
+        language_support_for_hook(language, "default_definition_points")
+            .and_then(|support| support.default_definition_points())
+    }
+    fn native(
+        points: &dyn crate::analyzer::languages::StructuralReceiverResolver,
+        query: crate::analyzer::languages::BoundedReceiverQuery<'_>,
+        language: Language,
+    ) -> DefinitionResolution {
+        definition_resolution_from_bounded(
+            points.resolve_definition_with_call_evidence_bounded(query),
+            language,
+            points.definition_authority(),
+        )
+    }
+    fn batch<'a>(
+        open: impl FnOnce() -> Option<Box<dyn DefinitionBatchResolver<'a> + 'a>>,
+    ) -> Option<Box<dyn DefinitionBatchResolver<'a> + 'a>> {
+        open()
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn trial(
+        resolve: impl FnOnce() -> Option<DefinitionResolution>,
+    ) -> Option<DefinitionResolution> {
+        resolve()
+    }
+}
+impl DefinitionMode for DefinitionOnly {
+    fn points(
+        language: Language,
+    ) -> Option<&'static dyn crate::analyzer::languages::StructuralReceiverResolver> {
+        language_support_for_hook(language, "definition_only_points").and_then(|support| {
+            support
+                .definition_only_points()
+                .or_else(|| support.default_definition_points())
+        })
+    }
+    fn native(
+        points: &dyn crate::analyzer::languages::StructuralReceiverResolver,
+        query: crate::analyzer::languages::BoundedReceiverQuery<'_>,
+        language: Language,
+    ) -> DefinitionResolution {
+        definition_resolution_from_bounded(
+            points
+                .resolve_definition_only_bounded(query)
+                .map(|value| (value, CallEvidence::default())),
+            language,
+            points.definition_authority(),
+        )
+    }
+    fn batch<'a>(
+        _open: impl FnOnce() -> Option<Box<dyn DefinitionBatchResolver<'a> + 'a>>,
+    ) -> Option<Box<dyn DefinitionBatchResolver<'a> + 'a>> {
+        None
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn trial(
+        _resolve: impl FnOnce() -> Option<DefinitionResolution>,
+    ) -> Option<DefinitionResolution> {
+        None
+    }
+}
+
 /// Resolve one batch of requests, keeping each resolver's own call evidence
 /// and optionally draining the resolution trace after each one.
 ///
@@ -3261,112 +3989,135 @@ fn resolve_definition_resolutions<'a>(
     trace_session: Option<&trace::TraceSession>,
     traces: &mut Vec<(Vec<TraceCandidate>, Option<trace::TraceCompleteness>)>,
 ) -> Vec<(DefinitionResolution, Option<QueryReadIncomplete>)> {
+    resolve_definition_resolutions_mode::<WithDefinitionCallEvidence>(
+        analyzer,
+        token,
+        context,
+        requests,
+        cancellation,
+        operation,
+        trace_session,
+        traces,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_definition_resolutions_mode<'a, M: DefinitionMode>(
+    analyzer: &'a dyn IAnalyzer,
+    token: QueryToken<'_>,
+    context: &mut DefinitionBatchContext<'a, '_>,
+    requests: Vec<DefinitionLookupRequest>,
+    cancellation: Option<&CancellationToken>,
+    operation: Option<NavigationOperation>,
+    trace_session: Option<&trace::TraceSession>,
+    traces: &mut Vec<(Vec<TraceCandidate>, Option<trace::TraceCompleteness>)>,
+) -> Vec<(DefinitionResolution, Option<QueryReadIncomplete>)> {
     let _query_scope = cancellation.map_or_else(
         || AnalyzerQueryScope::new(analyzer),
         |cancellation| AnalyzerQueryScope::with_cancellation(analyzer, cancellation),
     );
-    let mut remaining_file_requests: HashMap<ProjectFile, usize> = HashMap::default();
-    for request in &requests {
-        *remaining_file_requests
-            .entry(request.file.clone())
-            .or_default() += 1;
-    }
-
     let reusable_definition_batch = trace_session.is_none()
         && operation.is_none()
         && requests.len() > 1
         && requests
             .first()
             .is_some_and(|first| requests.iter().all(|request| request.file == first.file));
-    let mut definition_batch = reusable_definition_batch
-        .then(|| {
-            language_support_for_hook(
-                language_for_file(&requests[0].file),
-                "definition_batch_resolver",
-            )
-            .and_then(|support| support.definition_batch_resolver(analyzer, cancellation))
-        })
-        .flatten();
+    let mut definition_batch = M::batch(|| {
+        reusable_definition_batch
+            .then(|| {
+                language_support_for_hook(
+                    language_for_file(&requests[0].file),
+                    "definition_batch_resolver",
+                )
+                .and_then(|support| support.definition_batch_resolver(analyzer, cancellation))
+            })
+            .flatten()
+    });
 
     requests
         .into_iter()
         .map(|request| {
-            if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                if let Some(session) = trace_session {
-                    traces.push(session.take_request_trace());
-                }
-                return (
-                    cancelled("definition resolution was cancelled before this request completed")
-                        .into(),
-                    Some(QueryReadIncomplete::Cancelled),
-                );
-            }
-            // A batch shares its sources, but a read gap belongs to the
-            // request that observed it. A JS property-reaching gap reported
-            // while resolving one reference says nothing about a sibling that
-            // never read that evidence (#10917).
-            let request_scope = AnalyzerQueryScope::independent_answer(analyzer, cancellation);
-            let language = language_for_file(&request.file);
-            let file = request.file.clone();
-            let probes = if crate::analyzer::read_attribution_records_reads(|| {
-                analyzer.read_ledger_attached()
-            }) {
-                crate::analyzer::i_analyzer::capture_nested_reads(analyzer, || {
-                    record_definition_batch_probe_reads(
-                        analyzer,
-                        context,
-                        std::slice::from_ref(&request),
-                    );
-                })
-                .1
-            } else {
-                Vec::new()
-            };
-            let resolve = || {
-                resolve_one_with_evidence(
-                    analyzer,
-                    token,
-                    context,
-                    request,
-                    operation,
-                    cancellation,
-                    None,
-                    definition_batch
-                        .as_mut()
-                        .map(|batch| batch.as_mut() as &mut dyn DefinitionBatchResolver<'a>),
-                )
-            };
-            let resolution = if crate::analyzer::read_attribution_records_reads(|| {
-                analyzer.read_ledger_attached()
-            }) {
-                let (resolution, mut reads) =
-                    crate::analyzer::i_analyzer::capture_nested_reads(analyzer, resolve);
-                // Only the speculative site probes are subsumed by a
-                // successful resolution. Preserve every actual resolver read.
-                reads.extend(probes.into_iter().filter(|read| {
-                    resolution.outcome.definitions.is_empty()
-                        || !matches!(read, ReadKey::Index { .. } | ReadKey::Scope { .. })
-                }));
-                publish_definition_reads(analyzer, &resolution.outcome, reads);
-                resolution
-            } else {
-                resolve()
-            };
-            if let Some(remaining) = remaining_file_requests.get_mut(&file) {
-                *remaining -= 1;
-                if *remaining == 0
-                    && let Some(support) =
-                        language_support_for_hook(language, "release_definition_file")
-                {
-                    support.release_definition_file(context, &file);
-                }
-            }
+            let result = resolve_definition_request_mode::<M>(
+                analyzer,
+                token,
+                context,
+                request,
+                cancellation,
+                operation,
+                definition_batch
+                    .as_mut()
+                    .map(|batch| batch.as_mut() as &mut dyn DefinitionBatchResolver<'a>),
+            );
             if let Some(session) = trace_session {
                 traces.push(session.take_request_trace());
             }
-            (resolution, request_scope.read_completion().err())
+            result
         })
         .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_definition_request_mode<'a, M: DefinitionMode>(
+    analyzer: &'a dyn IAnalyzer,
+    token: QueryToken<'_>,
+    context: &mut DefinitionBatchContext<'a, '_>,
+    request: DefinitionLookupRequest,
+    cancellation: Option<&CancellationToken>,
+    operation: Option<NavigationOperation>,
+    definition_batch: Option<&mut dyn DefinitionBatchResolver<'a>>,
+) -> (DefinitionResolution, Option<QueryReadIncomplete>) {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return (
+            cancelled("definition resolution was cancelled before this request completed").into(),
+            Some(QueryReadIncomplete::Cancelled),
+        );
+    }
+    // A batch shares its sources, but a read gap belongs to the
+    // request that observed it. A JS property-reaching gap reported
+    // while resolving one reference says nothing about a sibling that
+    // never read that evidence (#10917).
+    let request_scope = AnalyzerQueryScope::with_optional_cancellation(analyzer, cancellation);
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::inject_navigation_gap(analyzer, &request);
+    let probes = if crate::analyzer::read_attribution_records_reads(|| {
+        analyzer.read_ledger_attached()
+    }) {
+        crate::analyzer::i_analyzer::capture_nested_reads(analyzer, || {
+            record_definition_batch_probe_reads(analyzer, context, std::slice::from_ref(&request));
+        })
+        .1
+    } else {
+        Vec::new()
+    };
+    let resolve = || {
+        resolve_one_mode::<M>(
+            analyzer,
+            token,
+            context,
+            request,
+            operation,
+            cancellation,
+            None,
+            None,
+            definition_batch,
+        )
+    };
+    let resolution =
+        if crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+            let (resolution, mut reads) =
+                crate::analyzer::i_analyzer::capture_nested_reads(analyzer, resolve);
+            // Only the speculative site probes are subsumed by a
+            // successful resolution. Preserve every actual resolver read.
+            reads.extend(probes.into_iter().filter(|read| {
+                resolution.outcome.definitions.is_empty()
+                    || !matches!(read, ReadKey::Index { .. } | ReadKey::Scope { .. })
+            }));
+            publish_definition_reads(analyzer, &resolution.outcome, reads);
+            resolution
+        } else {
+            resolve()
+        };
+    (resolution, request_scope.read_completion().err())
 }
 
 pub fn resolve_definition_batch_with_source(
@@ -3400,6 +4151,35 @@ pub fn resolve_definition_batch_with_source_tree(
     primary_tree: Option<Tree>,
 ) -> Vec<DefinitionLookupOutcome> {
     resolve_source_batch(analyzer, requests, file, source, primary_tree, None)
+}
+
+/// Resolve through the shared definition driver without Rust call evidence.
+/// The optional tree must describe the supplied source exactly.
+pub fn resolve_definition_only_batch_with_source_tree(
+    analyzer: &dyn IAnalyzer,
+    requests: Vec<DefinitionLookupRequest>,
+    file: ProjectFile,
+    source: Arc<str>,
+    primary_tree: Option<Tree>,
+    cancellation: Option<&CancellationToken>,
+) -> Vec<DefinitionLookupOutcome> {
+    let scope = AnalyzerQueryScope::new(analyzer);
+    let token = scope.token();
+    let mut context = definition_batch_context_with_source(analyzer, token, file.clone(), source);
+    context.primary_source_tree = primary_tree.map(|tree| (file, tree));
+    resolve_definition_resolutions_mode::<DefinitionOnly>(
+        analyzer,
+        token,
+        &mut context,
+        requests,
+        cancellation,
+        None,
+        None,
+        &mut Vec::new(),
+    )
+    .into_iter()
+    .map(|(resolution, _)| resolution.outcome)
+    .collect()
 }
 
 fn resolve_source_batch(
@@ -3467,43 +4247,111 @@ pub fn resolve_value_identity_with_source_outcome(
     source: Arc<str>,
     cancellation: Option<&CancellationToken>,
 ) -> Result<Option<ResolvedValueIdentity>, crate::analyzer::read_ledger::DerivationExecutionCause> {
-    use crate::analyzer::read_ledger::DerivationExecutionCause;
-    let outcome = if let Some(cancellation) = cancellation {
-        resolve_definition_batch_with_source_and_cancellation(
-            analyzer,
-            vec![request.clone()],
-            file.clone(),
-            Arc::clone(&source),
-            cancellation,
-        )
-    } else {
-        resolve_definition_batch_with_source(
-            analyzer,
-            vec![request.clone()],
-            file.clone(),
-            Arc::clone(&source),
-        )
-    }
-    .into_iter()
-    .next()
-    .expect("one definition request produces one outcome");
-    let status = outcome.status;
-    match status {
-        DefinitionLookupStatus::Cancelled => return Err(DerivationExecutionCause::Cancelled),
-        DefinitionLookupStatus::ExceededBudget(_) => return Err(DerivationExecutionCause::Budget),
-        DefinitionLookupStatus::Unavailable | DefinitionLookupStatus::Incomplete => {
-            return Err(DerivationExecutionCause::Provider);
+    let scope = AnalyzerQueryScope::new(analyzer);
+    ValueIdentityFileContext::new(analyzer, scope.token(), file, source)
+        .resolve_outcome(request, cancellation)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static VALUE_CONTEXT_TEST_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn reset_value_context_test_counts() {
+    VALUE_CONTEXT_TEST_COUNTS.set((0, 0));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn value_context_test_counts() -> (usize, usize) {
+    VALUE_CONTEXT_TEST_COUNTS.get()
+}
+
+/// A source-bound definition context scoped to a caller's open query.
+pub struct ValueIdentityFileContext<'a: 'token, 'token> {
+    file: ProjectFile,
+    source: Arc<str>,
+    context: DefinitionBatchContext<'a, 'token>,
+}
+
+impl<'a: 'token, 'token> ValueIdentityFileContext<'a, 'token> {
+    pub fn new(
+        analyzer: &'a dyn IAnalyzer,
+        token: QueryToken<'token>,
+        file: ProjectFile,
+        source: Arc<str>,
+    ) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        VALUE_CONTEXT_TEST_COUNTS.with(|counter| {
+            let (contexts, calls) = counter.get();
+            counter.set((contexts + 1, calls));
+        });
+        Self {
+            context: definition_batch_context_with_source(
+                analyzer,
+                token,
+                file.clone(),
+                Arc::clone(&source),
+            ),
+            file,
+            source,
         }
-        DefinitionLookupStatus::Resolved
-        | DefinitionLookupStatus::NotAReference
-        | DefinitionLookupStatus::NoDefinition
-        | DefinitionLookupStatus::UnresolvableImportBoundary
-        | DefinitionLookupStatus::Ambiguous
-        | DefinitionLookupStatus::UnsupportedLanguage
-        | DefinitionLookupStatus::InvalidLocation
-        | DefinitionLookupStatus::NotFound => {}
     }
-    value_identity_from_lookup(analyzer, &request, &file, &source, cancellation, outcome)
+
+    pub fn resolve_outcome(
+        &mut self,
+        request: DefinitionLookupRequest,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Option<ResolvedValueIdentity>, crate::analyzer::read_ledger::DerivationExecutionCause>
+    {
+        use crate::analyzer::read_ledger::DerivationExecutionCause;
+        #[cfg(any(test, feature = "test-support"))]
+        VALUE_CONTEXT_TEST_COUNTS.with(|counter| {
+            let (contexts, calls) = counter.get();
+            counter.set((contexts, calls + 1));
+        });
+        assert_eq!(request.file, self.file);
+        let analyzer = self.context.analyzer;
+        let _scope = AnalyzerQueryScope::with_optional_cancellation(analyzer, cancellation);
+        let outcome = resolve_definition_request_mode::<WithDefinitionCallEvidence>(
+            analyzer,
+            self.context.token,
+            &mut self.context,
+            request.clone(),
+            cancellation,
+            None,
+            None,
+        )
+        .0
+        .outcome;
+        match outcome.status {
+            DefinitionLookupStatus::Cancelled => return Err(DerivationExecutionCause::Cancelled),
+            DefinitionLookupStatus::ExceededBudget(_) => {
+                return Err(DerivationExecutionCause::Budget);
+            }
+            DefinitionLookupStatus::Unavailable | DefinitionLookupStatus::Incomplete => {
+                return Err(DerivationExecutionCause::Provider);
+            }
+            DefinitionLookupStatus::Resolved
+            | DefinitionLookupStatus::NotAReference
+            | DefinitionLookupStatus::NoDefinition
+            | DefinitionLookupStatus::UnresolvableImportBoundary
+            | DefinitionLookupStatus::Ambiguous
+            | DefinitionLookupStatus::UnsupportedLanguage
+            | DefinitionLookupStatus::InvalidLocation
+            | DefinitionLookupStatus::NotFound => {}
+        }
+        value_identity_from_lookup(
+            analyzer,
+            &request,
+            &self.file,
+            &self.source,
+            cancellation,
+            outcome,
+        )
+    }
 }
 
 fn value_identity_from_lookup(
@@ -3675,24 +4523,402 @@ pub fn resolve_navigation_batch_with_source(
         .collect()
 }
 
+fn navigation_truncation_diagnostic(operation: NavigationOperation) -> DefinitionLookupDiagnostic {
+    DefinitionLookupDiagnostic {
+        claim: None,
+        kind: NAVIGATION_TARGETS_TRUNCATED_DIAGNOSTIC.to_string(),
+        message: format!(
+            "{} navigation targets were truncated to the request budget of {}",
+            match operation {
+                NavigationOperation::Declaration => "declaration",
+                NavigationOperation::Definition => "definition",
+            },
+            MAX_NAVIGATION_TARGETS_PER_RESULT
+        ),
+    }
+}
+
+fn append_navigation_selection_diagnostics(
+    diagnostics: &mut Vec<DefinitionLookupDiagnostic>,
+    operation: NavigationOperation,
+    structure_unavailable: bool,
+    unproven_link_unit: bool,
+    truncated: bool,
+) {
+    if structure_unavailable
+        && !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == CPP_NAVIGATION_STRUCTURE_UNAVAILABLE_DIAGNOSTIC)
+    {
+        diagnostics.push(DefinitionLookupDiagnostic {
+            claim: None,
+            kind: CPP_NAVIGATION_STRUCTURE_UNAVAILABLE_DIAGNOSTIC.to_string(),
+            message: "one or more C/C++ candidates could not be classified from indexed syntax"
+                .to_string(),
+        });
+    }
+    if unproven_link_unit {
+        diagnostics.push(DefinitionLookupDiagnostic {
+            claim: None,
+            kind: CPP_UNPROVEN_LINK_UNIT_DIAGNOSTIC.to_string(),
+            message:
+                "multiple C/C++ definition bodies remain, but no build graph proves one link unit"
+                    .to_string(),
+        });
+    }
+    if truncated {
+        diagnostics.push(navigation_truncation_diagnostic(operation));
+    }
+}
+
+fn associated_navigation_result(
+    result: Result<
+        AssociatedNavigationTargets,
+        brokk_bifrost_core::analyzer::capabilities::Cancelled,
+    >,
+    status: &mut DefinitionLookupStatus,
+    diagnostics: &mut Vec<DefinitionLookupDiagnostic>,
+) -> (Vec<NavigationTarget>, bool, bool, bool) {
+    let answer = match result {
+        Ok(answer) => answer,
+        Err(_) => {
+            *status = DefinitionLookupStatus::Cancelled;
+            return (Vec::new(), false, false, false);
+        }
+    };
+    if let Some(reason) = answer.incomplete_reason {
+        if matches!(
+            *status,
+            DefinitionLookupStatus::Resolved
+                | DefinitionLookupStatus::NoDefinition
+                | DefinitionLookupStatus::Ambiguous
+        ) {
+            *status = DefinitionLookupStatus::Incomplete;
+        }
+        diagnostics.push(DefinitionLookupDiagnostic {
+            claim: None,
+            kind: "definition_candidate_lookup_incomplete".to_string(),
+            message: format!("associated member family is incomplete: {}", reason.label()),
+        });
+    }
+    (
+        answer.targets,
+        answer.truncated,
+        answer.structure_unavailable,
+        answer.unproven_link_unit,
+    )
+}
+
 pub fn navigation_declaration_site_targets(
     analyzer: &dyn IAnalyzer,
     candidate: CodeUnit,
     operation: NavigationOperation,
-) -> Vec<NavigationTarget> {
+) -> NavigationLookupOutcome {
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
-    match language_support_for_hook(
+    let result = match language_support_for_hook(
         language_for_file(candidate.source()),
         "definition_declaration_site_targets",
     ) {
         Some(support) => {
             support.definition_declaration_site_targets(analyzer, token, candidate, operation)
         }
-        None => vec![NavigationTarget {
-            code_unit: candidate,
-            declaration_range: None,
-        }],
+        None => Ok(AssociatedNavigationTargets {
+            targets: vec![NavigationTarget {
+                code_unit: candidate,
+                declaration_range: None,
+            }],
+            incomplete_reason: None,
+            truncated: false,
+            structure_unavailable: false,
+            unproven_link_unit: false,
+        }),
+    };
+    let result = if analyzer
+        .active_query_cancellation()
+        .is_some_and(|token| token.is_cancelled())
+    {
+        Err(brokk_bifrost_core::analyzer::capabilities::Cancelled)
+    } else {
+        result
+    };
+    declaration_site_navigation_result(result, operation)
+}
+
+/// Preserve a reported ambiguity while preventing uncertain selectors from
+/// turning a single or missing target into a confident result.
+fn preserve_navigation_uncertainty(
+    status: &mut DefinitionLookupStatus,
+    diagnostics: &mut Vec<DefinitionLookupDiagnostic>,
+    structure_unavailable: bool,
+    unproven_link_unit: bool,
+) {
+    if (structure_unavailable || unproven_link_unit)
+        && matches!(
+            *status,
+            DefinitionLookupStatus::Resolved | DefinitionLookupStatus::NoDefinition
+        )
+    {
+        *status = DefinitionLookupStatus::Incomplete;
+        diagnostics.retain(|diagnostic| {
+            !matches!(diagnostic.kind.as_str(), "no_definition" | "no_declaration")
+        });
+    }
+}
+
+/// Order targets by `(code_unit, declaration_range)`, drop duplicates, then
+/// cap at the per-result budget. Sorting and deduplicating first makes the
+/// retained prefix independent of producer order and keeps duplicates from
+/// consuming the budget (#17938).
+fn canonical_capped_navigation_targets(targets: &mut Vec<NavigationTarget>, truncated: &mut bool) {
+    targets.sort_by(|left, right| {
+        (&left.code_unit, left.declaration_range).cmp(&(&right.code_unit, right.declaration_range))
+    });
+    targets.dedup();
+    if targets.len() > MAX_NAVIGATION_TARGETS_PER_RESULT {
+        targets.truncate(MAX_NAVIGATION_TARGETS_PER_RESULT);
+        *truncated = true;
+    }
+}
+
+fn declaration_site_navigation_result(
+    result: Result<
+        AssociatedNavigationTargets,
+        brokk_bifrost_core::analyzer::capabilities::Cancelled,
+    >,
+    operation: NavigationOperation,
+) -> NavigationLookupOutcome {
+    let mut status = DefinitionLookupStatus::Resolved;
+    let mut diagnostics = Vec::new();
+    let (mut targets, mut truncated, structure_unavailable, unproven_link_unit) =
+        associated_navigation_result(result, &mut status, &mut diagnostics);
+    canonical_capped_navigation_targets(&mut targets, &mut truncated);
+    if status == DefinitionLookupStatus::Resolved {
+        status = match targets.len() {
+            _ if truncated => DefinitionLookupStatus::Ambiguous,
+            0 => DefinitionLookupStatus::NoDefinition,
+            1 => DefinitionLookupStatus::Resolved,
+            _ => DefinitionLookupStatus::Ambiguous,
+        };
+    }
+    preserve_navigation_uncertainty(
+        &mut status,
+        &mut diagnostics,
+        structure_unavailable,
+        unproven_link_unit,
+    );
+    append_navigation_selection_diagnostics(
+        &mut diagnostics,
+        operation,
+        structure_unavailable,
+        unproven_link_unit,
+        truncated,
+    );
+    NavigationLookupOutcome {
+        modeled_definitions: Vec::new(),
+        status,
+        reference: None,
+        targets,
+        lexical_definition: None,
+        diagnostics,
+        structure_unavailable,
+        unproven_link_unit,
+        truncated,
+        evidence: CallEvidence::default(),
+    }
+}
+
+#[cfg(test)]
+mod declaration_site_result_tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13148: declaration-site C++ uncertainty was projected as a confident result"
+    )]
+    fn cpp_selector_uncertainty_is_incomplete_at_public_outcome() {
+        for (structure_unavailable, unproven_link_unit) in [(true, false), (false, true)] {
+            let selection = DefinitionNavigationSelection {
+                targets: Vec::new(),
+                structure_unavailable,
+                unproven_link_unit,
+                truncated: false,
+            };
+            let result = declaration_site_navigation_result(
+                Ok(selection.into()),
+                NavigationOperation::Definition,
+            );
+            assert_eq!(result.status, DefinitionLookupStatus::Incomplete);
+            let expected = if structure_unavailable {
+                CPP_NAVIGATION_STRUCTURE_UNAVAILABLE_DIAGNOSTIC
+            } else {
+                CPP_UNPROVEN_LINK_UNIT_DIAGNOSTIC
+            };
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.kind == expected)
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13148: selector uncertainty must preserve ambiguous outcomes"
+    )]
+    fn selector_uncertainty_preserves_ambiguity() {
+        for (structure_unavailable, unproven_link_unit) in [(true, false), (false, true)] {
+            for initial in [
+                DefinitionLookupStatus::Resolved,
+                DefinitionLookupStatus::NoDefinition,
+                DefinitionLookupStatus::Ambiguous,
+            ] {
+                let mut status = initial;
+                preserve_navigation_uncertainty(
+                    &mut status,
+                    &mut Vec::new(),
+                    structure_unavailable,
+                    unproven_link_unit,
+                );
+                assert_eq!(
+                    status,
+                    if initial == DefinitionLookupStatus::Ambiguous {
+                        DefinitionLookupStatus::Ambiguous
+                    } else {
+                        DefinitionLookupStatus::Incomplete
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13148: declaration-site C++ selector truncation was dropped"
+    )]
+    fn cpp_selector_truncation_reaches_public_navigation() {
+        let selection = DefinitionNavigationSelection {
+            targets: Vec::new(),
+            structure_unavailable: false,
+            unproven_link_unit: false,
+            truncated: true,
+        };
+        let result = declaration_site_navigation_result(
+            Ok(selection.into()),
+            NavigationOperation::Definition,
+        );
+        assert_eq!(result.status, DefinitionLookupStatus::Ambiguous);
+        assert!(result.truncated);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.kind == NAVIGATION_TARGETS_TRUNCATED_DIAGNOSTIC)
+        );
+    }
+
+    fn targets(count: usize) -> Vec<NavigationTarget> {
+        let file = ProjectFile::new(std::env::temp_dir(), "Contract.java");
+        (0..count)
+            .map(|index| NavigationTarget {
+                code_unit: CodeUnit::new(
+                    file.clone(),
+                    brokk_bifrost_core::analyzer::model::CodeUnitType::Class,
+                    "",
+                    format!("Impl{index:04}"),
+                ),
+                declaration_range: None,
+            })
+            .collect()
+    }
+
+    fn associated(targets: Vec<NavigationTarget>, truncated: bool) -> AssociatedNavigationTargets {
+        AssociatedNavigationTargets {
+            targets,
+            truncated,
+            structure_unavailable: false,
+            unproven_link_unit: false,
+            incomplete_reason: None,
+        }
+    }
+
+    fn has_truncation_diagnostic(result: &NavigationLookupOutcome) -> bool {
+        result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == NAVIGATION_TARGETS_TRUNCATED_DIAGNOSTIC)
+    }
+
+    /// #17938: the declaration-site result had no target budget, and reference
+    /// navigation capped before sorting, so the retained prefix followed the
+    /// producer's order.
+    #[test]
+    fn over_budget_declaration_targets_keep_one_canonical_prefix() {
+        let ascending = targets(300);
+        let reversed: Vec<_> = ascending.iter().rev().cloned().collect();
+        // 7 is coprime to 300, so this visits every target once.
+        let shuffled: Vec<_> = (0..300)
+            .map(|index| ascending[index * 7 % 300].clone())
+            .collect();
+        let mut expected = ascending.clone();
+        expected.truncate(MAX_NAVIGATION_TARGETS_PER_RESULT);
+        for order in [ascending, reversed, shuffled] {
+            let result = declaration_site_navigation_result(
+                Ok(associated(order, false)),
+                NavigationOperation::Declaration,
+            );
+            assert_eq!(result.targets, expected);
+            assert!(result.truncated);
+            assert_eq!(result.status, DefinitionLookupStatus::Ambiguous);
+            assert!(has_truncation_diagnostic(&result));
+        }
+    }
+
+    #[test]
+    fn duplicates_do_not_consume_the_declaration_target_budget() {
+        let mut rows = targets(250);
+        rows.extend(rows[..10].to_vec());
+        assert_eq!(rows.len(), 260);
+        // A distinct declaration range makes a distinct target.
+        let mut ranged = rows[0].clone();
+        ranged.declaration_range = Some(brokk_bifrost_core::analyzer::model::Range {
+            start_byte: 1,
+            end_byte: 2,
+            start_line: 0,
+            end_line: 0,
+        });
+        rows.push(ranged);
+        let result = declaration_site_navigation_result(
+            Ok(associated(rows.clone(), false)),
+            NavigationOperation::Declaration,
+        );
+        assert_eq!(result.targets.len(), 251);
+        assert!(!result.truncated);
+        assert!(!has_truncation_diagnostic(&result));
+        assert_eq!(result.status, DefinitionLookupStatus::Ambiguous);
+        // A hook that already reported truncation stays truncated.
+        let hooked = declaration_site_navigation_result(
+            Ok(associated(rows, true)),
+            NavigationOperation::Declaration,
+        );
+        assert_eq!(hooked.targets.len(), 251);
+        assert!(hooked.truncated);
+        assert!(has_truncation_diagnostic(&hooked));
+    }
+
+    #[test]
+    fn capping_never_weakens_an_incomplete_family() {
+        let mut answer = associated(targets(300), false);
+        answer.incomplete_reason = Some(
+            brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason::HierarchyTruncated,
+        );
+        let result =
+            declaration_site_navigation_result(Ok(answer), NavigationOperation::Declaration);
+        assert_eq!(result.targets.len(), MAX_NAVIGATION_TARGETS_PER_RESULT);
+        assert!(result.truncated);
+        assert_eq!(result.status, DefinitionLookupStatus::Incomplete);
+        assert!(has_truncation_diagnostic(&result));
     }
 }
 
@@ -3915,6 +5141,45 @@ pub fn resolve_definition_batch_with_source_and_cancellation(
     )
 }
 
+/// Occurrence derivation needs the individual read gaps as well as the answers.
+pub(crate) fn resolve_occurrence_definition_batch(
+    analyzer: &dyn IAnalyzer,
+    requests: Vec<DefinitionLookupRequest>,
+    file: ProjectFile,
+    source: Arc<str>,
+    prepared: Option<&PreparedDefinitionSource>,
+    cancellation: &CancellationToken,
+) -> Vec<(DefinitionLookupOutcome, Option<QueryReadIncomplete>)> {
+    let scope = AnalyzerQueryScope::new(analyzer);
+    let token = scope.token();
+    let scope = AnalyzerQueryScope::new(analyzer);
+    let mut context =
+        definition_batch_context_with_source(analyzer, scope.token(), file.clone(), source);
+    if let Some(prepared) = prepared {
+        context
+            .line_starts
+            .insert(file.clone(), Arc::clone(&prepared.line_starts));
+        context.trees.insert(
+            (file.clone(), language_for_file(&file)),
+            Some(prepared.tree.clone()),
+        );
+    }
+    context.lookup_view = DefinitionLookupView::Occurrence;
+    resolve_definition_resolutions(
+        analyzer,
+        token,
+        &mut context,
+        requests,
+        Some(cancellation),
+        None,
+        None,
+        &mut Vec::new(),
+    )
+    .into_iter()
+    .map(|(resolution, gap)| (resolution.outcome, gap))
+    .collect()
+}
+
 /// Resolve declarations with an already parsed requesting file, observing
 /// `cancellation`. The supplied tree must describe `source` exactly.
 pub fn resolve_definition_batch_with_source_tree_and_cancellation(
@@ -3941,26 +5206,461 @@ pub fn resolve_definition_batch_with_source_tree_and_cancellation(
     )
 }
 
+/// Object-safe carrier for the existing scalar session. Erasing the session
+/// type, while keeping the object's lifetime, lets artifact windows remain
+/// covariant in their analyzer borrow. Resolution and memo ownership stay in
+/// ScalarCallTargetSession.
+pub(crate) trait DefinitionDispatchSession:
+    super::call_conversion::ConversionMacroResolver
+{
+    fn resolve(
+        &mut self,
+        token: QueryToken<'_>,
+        requests: Vec<DefinitionLookupRequest>,
+        file: ProjectFile,
+        source: Arc<str>,
+        primary_tree: &Tree,
+        cancellation: Option<&CancellationToken>,
+    ) -> Vec<CallTargetLookupOutcome>;
+    /// Resolve exactly as [`Self::resolve`], additionally retaining the
+    /// marginal receipt of this call's own build. A carrier that cannot scope a
+    /// receipt refuses by leaving `binding` empty; callers then keep the
+    /// existing cold lookup.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_with_binding_receipt(
+        &mut self,
+        token: QueryToken<'_>,
+        requests: Vec<DefinitionLookupRequest>,
+        file: ProjectFile,
+        source: Arc<str>,
+        primary_tree: &Tree,
+        cancellation: Option<&CancellationToken>,
+        binding: &mut Option<CallTargetLookupReceipt>,
+    ) -> Vec<CallTargetLookupOutcome> {
+        *binding = None;
+        self.resolve(token, requests, file, source, primary_tree, cancellation)
+    }
+    fn expand_imported_external_callee(
+        &mut self,
+        file: &ProjectFile,
+        callee_text: &str,
+        site: Option<&crate::analyzer::languages::ExternalCalleeSite<'_>>,
+    ) -> Result<
+        Option<crate::analyzer::languages::ImportedExternalCallee>,
+        crate::analyzer::read_ledger::DerivationExecutionCause,
+    >;
+    fn refine_resolved_call_targets(
+        &mut self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+        site: &crate::analyzer::languages::ExternalCalleeSite<'_>,
+        targets: &mut [crate::analyzer::usages::call_relations::CallDispatchTarget],
+    );
+    fn release_before_store_read(&mut self);
+    fn with_dependent_dispatch(
+        &mut self,
+        continuation: &mut DependentDispatchContinuation<'_>,
+    ) -> crate::analyzer::store::Result<()>;
+    fn make_file_operation_dormant(&mut self);
+    #[cfg(any(test, feature = "test-support"))]
+    fn retains_selected_operation(&self) -> bool;
+}
+
 // One file window retains owned preparation; request guards remain per lookup.
 pub(crate) struct ScalarCallTargetSession<'a> {
     analyzer: &'a dyn IAnalyzer,
     resolver: Option<Box<dyn DefinitionBatchResolver<'a> + 'a>>,
     initialized: bool,
     disabled: bool,
-    memo: Option<ScalarDefinitionMemo>,
+    reset_stale_at_dormancy: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    resolver_wrapper: Option<test_support::ResolverWrapper<'a>>,
+    memos: Option<
+        brokk_bifrost_core::retention_budget::BudgetRegion<ProjectFile, ScalarDefinitionMemoSlot>,
+    >,
+    /// Language state a prepared dispatch session lends to this one-call
+    /// session. Only the no-resolver route reads it, and only states whose
+    /// every fill replays its own build receipt come back out.
+    language_carry: Option<DefinitionLanguageCarry>,
+}
+
+/// Language-owned definition state keyed by its concrete type.
+type DefinitionLanguageStates = HashMap<std::any::TypeId, Box<dyn DefinitionLanguageState>>;
+
+/// Definition state carried between the calls of one prepared dispatch
+/// session. It is weighed only where a holder admits it, never per lookup.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct DefinitionLanguageCarry {
+    states: DefinitionLanguageStates,
+    /// The request and input selection the states were built under. A carry
+    /// is reused only under the same one: inputs are pinned within a request,
+    /// and live-source seeding already ran in it.
+    scope: Option<DefinitionCarryScope>,
+}
+
+/// The enclosing caller-visible request, its cache domain, its generation
+/// snapshot and the analyzer that owns the request memos.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DefinitionCarryScope {
+    request: u64,
+    cache_domain: Option<u64>,
+    generation: Option<(u64, u64)>,
+    analyzer: u64,
+}
+
+impl DefinitionCarryScope {
+    /// The scope of the current lookup, or None when nothing may be carried:
+    /// no enclosing request, a quiet read verification, a request this
+    /// analyzer's ledgers do not belong to, or an analyzer without a request
+    /// memo identity.
+    fn current(analyzer: &dyn IAnalyzer) -> Option<Self> {
+        use crate::analyzer::i_analyzer::{
+            current_generation_snapshot, current_outer_request, current_request_cache_domain,
+            in_quiet_read_verification,
+        };
+        if in_quiet_read_verification() {
+            return None;
+        }
+        let request = current_outer_request()?;
+        if !analyzer
+            .read_ledger_contexts()
+            .iter()
+            .any(|context| context.same_outer_request(&request))
+        {
+            return None;
+        }
+        let analyzer_id = analyzer.request_memo_owner_id();
+        if analyzer_id == 0 {
+            return None;
+        }
+        Some(Self {
+            request: request.id(),
+            cache_domain: current_request_cache_domain(),
+            generation: current_generation_snapshot()
+                .map(|snapshot| (snapshot.lineage_id(), snapshot.epoch())),
+            analyzer: analyzer_id,
+        })
+    }
+}
+
+impl DefinitionLanguageCarry {
+    /// Keep only states that may cross calls: each reusable fill replays its
+    /// own build receipt and no outside owner can still fill it. Nothing is
+    /// kept outside an enclosing request.
+    fn admit(mut states: DefinitionLanguageStates, scope: Option<DefinitionCarryScope>) -> Self {
+        if scope.is_none() {
+            return Self::default();
+        }
+        states.retain(|_, state| state.fills_are_self_receipted() && state.can_carry());
+        Self { states, scope }
+    }
+
+    /// The carried states, if they were built under `scope`; otherwise none.
+    fn states_for(self, scope: Option<DefinitionCarryScope>) -> DefinitionLanguageStates {
+        if scope.is_some() && self.scope == scope {
+            self.states
+        } else {
+            DefinitionLanguageStates::default()
+        }
+    }
+
+    /// Full weight of the carried states and their table, measured now.
+    pub(crate) fn weigh(&self) -> usize {
+        brokk_bifrost_core::hash::allocated_table_slot_bytes::<(
+            std::any::TypeId,
+            Box<dyn DefinitionLanguageState>,
+        )>(self.states.capacity())
+            + self
+                .states
+                .values()
+                .map(|state| {
+                    state
+                        .retention_bytes()
+                        .expect("a self-receipted definition state can be weighed")
+                })
+                .sum::<usize>()
+    }
+}
+
+/// Definition state a standalone prepared dispatch session keeps between its
+/// calls. It is charged to the analyzer's retention budget in a region the
+/// session owns, so pressure evicts it and the next call rebuilds it; dropping
+/// the session releases the charge.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RetainedDefinitionCarry {
+    region:
+        Option<brokk_bifrost_core::retention_budget::BudgetRegion<u8, DefinitionLanguageCarrySlot>>,
+}
+
+#[doc(hidden)]
+pub struct DefinitionLanguageCarrySlot {
+    carry: std::sync::Mutex<Option<DefinitionLanguageCarry>>,
+    bytes: usize,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for DefinitionLanguageCarrySlot {
+    fn retained_bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl RetainedDefinitionCarry {
+    const KEY: u8 = 0;
+
+    /// Weight admitted for the carry now held, or 0.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.region
+            .as_ref()
+            .and_then(|region| region.get(&Self::KEY))
+            .map_or(0, |slot| slot.bytes)
+    }
+
+    /// Take the held carry out of the budget for one call.
+    pub(crate) fn take(&mut self) -> DefinitionLanguageCarry {
+        let Some(region) = &self.region else {
+            return DefinitionLanguageCarry::default();
+        };
+        let Some(slot) = region.get(&Self::KEY) else {
+            return DefinitionLanguageCarry::default();
+        };
+        let carry = slot
+            .carry
+            .lock()
+            .expect("definition carry slot poisoned")
+            .take();
+        region.invalidate(&Self::KEY);
+        drop(slot);
+        // Settle the retired charge before the call can admit a new one.
+        region.run_pending_tasks();
+        carry.unwrap_or_default()
+    }
+
+    /// Weigh a carry handed back by a call and admit it to the budget. Without
+    /// a retention budget nothing is kept.
+    pub(crate) fn retain(&mut self, analyzer: &dyn IAnalyzer, carry: DefinitionLanguageCarry) {
+        if carry.states.is_empty() {
+            return;
+        }
+        if self.region.is_none() {
+            self.region = analyzer.snapshot_caches().map(|caches| {
+                caches
+                    .retention_budget()
+                    .region("analysis.prepared_definition_carry", None)
+            });
+        }
+        if let Some(region) = &self.region {
+            let bytes = std::mem::size_of::<DefinitionLanguageCarrySlot>() + carry.weigh();
+            drop(region.insert(
+                Self::KEY,
+                DefinitionLanguageCarrySlot {
+                    carry: std::sync::Mutex::new(Some(carry)),
+                    bytes,
+                },
+            ));
+        }
+    }
+}
+
+impl Drop for RetainedDefinitionCarry {
+    fn drop(&mut self) {
+        if let Some(region) = &self.region {
+            region.invalidate_all();
+            region.run_pending_tasks();
+        }
+    }
+}
+
+/// Language-owned mutable preparation must be measurable before retention.
+/// The slot mutex supplies synchronization; language state only needs Send.
+#[doc(hidden)]
+pub trait DefinitionLanguageState: std::any::Any + Send {
+    /// None explicitly refuses reusable retention until the language can weigh
+    /// all its owned lookup state. No private or unaccounted cache is retained.
+    fn retention_bytes(&self) -> Option<usize>;
+
+    /// Every reusable fill records and replays its own build receipt. A state
+    /// that says so may be carried between calls and must also be weighable
+    /// (`retention_bytes` returns Some).
+    fn fills_are_self_receipted(&self) -> bool {
+        false
+    }
+
+    /// Whether retained allocations can still be mutated by outside owners.
+    fn can_carry(&self) -> bool {
+        true
+    }
+}
+
+struct ScalarDefinitionMemoSlot {
+    memo: std::sync::Mutex<Option<ScalarDefinitionMemo>>,
+    bytes: usize,
+}
+impl ScalarDefinitionMemoSlot {
+    fn new(memo: ScalarDefinitionMemo) -> Self {
+        use brokk_bifrost_core::retention_budget::RetainedBytes;
+        Self {
+            bytes: std::mem::size_of::<Self>().saturating_add(memo.retained_bytes()),
+            memo: std::sync::Mutex::new(Some(memo)),
+        }
+    }
+}
+impl brokk_bifrost_core::retention_budget::RetainedBytes for ScalarDefinitionMemoSlot {
+    fn retained_bytes(&self) -> usize {
+        self.bytes
+    }
+}
+impl brokk_bifrost_core::retention_budget::RetainedBytes for ScalarDefinitionMemo {
+    /// Conservative: shared source/CodeUnit allocations are charged per handle.
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::hash::allocated_table_slot_bytes;
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes += self
+            .reads
+            .as_ref()
+            .map_or(0, |reads| reads.retained_bytes());
+        bytes += allocated_table_slot_bytes::<(std::any::TypeId, Box<dyn DefinitionLanguageState>)>(
+            self.language_state.capacity(),
+        );
+        bytes += self
+            .language_state
+            .values()
+            .map(|state| {
+                state
+                    .retention_bytes()
+                    .expect("admitted language state is weighed")
+            })
+            .sum::<usize>();
+        bytes += allocated_table_slot_bytes::<(ProjectFile, Result<Arc<str>, String>)>(
+            self.sources.capacity(),
+        );
+        bytes += self
+            .sources
+            .iter()
+            .map(|(file, source)| {
+                file.retained_bytes()
+                    + match source {
+                        Ok(source) => source.retained_bytes(),
+                        Err(error) => error.retained_bytes(),
+                    }
+            })
+            .sum::<usize>();
+        bytes += allocated_table_slot_bytes::<((ProjectFile, Language), Option<Tree>)>(
+            self.trees.capacity(),
+        );
+        bytes += self
+            .trees
+            .iter()
+            .map(|((file, _), tree)| {
+                file.retained_bytes()
+                    + tree.as_ref().map_or(0, |tree| {
+                        crate::analyzer::tree_sitter_analyzer::prepared_syntax_retained_bytes(
+                            tree.root_node().end_byte(),
+                        )
+                    })
+            })
+            .sum::<usize>();
+        bytes += allocated_table_slot_bytes::<(ProjectFile, Arc<Vec<usize>>)>(
+            self.line_starts.capacity(),
+        );
+        bytes += self
+            .line_starts
+            .iter()
+            .map(|(file, lines)| {
+                file.retained_bytes()
+                    + lines.as_ref().retained_bytes()
+                    + 2 * std::mem::size_of::<usize>()
+            })
+            .sum::<usize>();
+        bytes += allocated_table_slot_bytes::<(CodeUnit, Arc<Vec<CodeUnit>>)>(
+            self.enclosing_owner_chains.capacity(),
+        );
+        bytes += self
+            .enclosing_owner_chains
+            .iter()
+            .map(|(owner, chain)| {
+                owner.retained_bytes()
+                    + chain.as_ref().retained_bytes()
+                    + 2 * std::mem::size_of::<usize>()
+            })
+            .sum::<usize>();
+        bytes
+    }
 }
 
 struct ScalarDefinitionMemo {
     reads: Option<super::common::RequestReadState>,
-    language_state: HashMap<std::any::TypeId, Box<dyn std::any::Any>>,
+    language_state: HashMap<std::any::TypeId, Box<dyn DefinitionLanguageState>>,
     sources: HashMap<ProjectFile, Result<Arc<str>, String>>,
     trees: HashMap<(ProjectFile, Language), Option<Tree>>,
-    primary_source_tree: Option<(ProjectFile, Tree)>,
     line_starts: HashMap<ProjectFile, Arc<Vec<usize>>>,
     enclosing_owner_chains: HashMap<CodeUnit, Arc<Vec<CodeUnit>>>,
 }
 
 impl<'a> ScalarCallTargetSession<'a> {
+    fn take_memo(&self, file: &ProjectFile) -> Option<ScalarDefinitionMemo> {
+        let region = self.memos.as_ref()?;
+        let slot = region.get(file)?;
+        let value = slot.memo.lock().expect("scalar memo slot poisoned").take();
+        region.invalidate(file);
+        drop(slot);
+        // Settle the invalidated entry before the mutable batch starts, so
+        // re-admission cannot overlap the retired allocation's byte charge.
+        region.run_pending_tasks();
+        value
+    }
+
+    fn retain_completed_memo(
+        &mut self,
+        file: ProjectFile,
+        completed: Option<ScalarDefinitionMemo>,
+        reads: Option<super::common::RequestReadState>,
+    ) {
+        let (Some(mut memo), Some(reads)) = (completed, reads) else {
+            // A rolled-back capture cannot lend mutated preparation without
+            // the reads that justify it, even within this request.
+            return;
+        };
+        if memo
+            .language_state
+            .values()
+            .any(|state| state.retention_bytes().is_none())
+        {
+            return;
+        }
+        memo.reads = Some(reads);
+        if self.memos.is_none() {
+            self.memos = self.analyzer.snapshot_caches().map(|caches| {
+                caches
+                    .retention_budget()
+                    .region("analysis.scalar_definition_memos", None)
+            });
+        }
+        if let Some(region) = &self.memos {
+            drop(region.insert(file, ScalarDefinitionMemoSlot::new(memo)));
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn retains_selected_operation(&self) -> bool {
+        self.resolver
+            .as_ref()
+            .is_some_and(|resolver| resolver.retains_selected_operation())
+    }
+
+    pub(crate) fn make_file_operation_dormant(&mut self) {
+        if let Some(resolver) = &mut self.resolver {
+            resolver.make_file_operation_dormant();
+        }
+        if self.reset_stale_at_dormancy {
+            debug_assert!(self.disabled && self.resolver.is_none());
+            self.initialized = false;
+            self.disabled = false;
+            self.reset_stale_at_dormancy = false;
+        }
+    }
+
     pub(crate) fn expand_imported_external_callee(
         &mut self,
         file: &ProjectFile,
@@ -4012,8 +5712,22 @@ impl<'a> ScalarCallTargetSession<'a> {
             resolver: None,
             initialized: false,
             disabled: false,
-            memo: None,
+            reset_stale_at_dormancy: false,
+            #[cfg(any(test, feature = "test-support"))]
+            resolver_wrapper: None,
+            memos: None,
+            language_carry: None,
         }
+    }
+
+    /// Lend carried language state to the next lookups of this session.
+    pub(crate) fn install_language_carry(&mut self, carry: DefinitionLanguageCarry) {
+        self.language_carry = Some(carry);
+    }
+
+    /// Return the carried language state, empty when a lookup dropped it.
+    pub(crate) fn take_language_carry(&mut self) -> Option<DefinitionLanguageCarry> {
+        self.language_carry.take()
     }
 
     pub(crate) fn release_before_store_read(&mut self) {
@@ -4057,6 +5771,17 @@ impl<'a> ScalarCallTargetSession<'a> {
         self.resolver =
             language_support_for_hook(language_for_file(file), "definition_batch_resolver")
                 .and_then(|support| support.definition_batch_resolver(self.analyzer, cancellation));
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(wrapper) = &mut self.resolver_wrapper {
+            self.resolver = self.resolver.take().map(wrapper);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.resolver = self
+                .resolver
+                .take()
+                .map(test_support::wrap_selected_definition_fault);
+        }
         self.initialized = true;
         if let Some(resolver) = &mut self.resolver {
             resolver.retain_file_operation();
@@ -4075,21 +5800,116 @@ impl<'a> ScalarCallTargetSession<'a> {
         primary_tree: &Tree,
         cancellation: Option<&CancellationToken>,
     ) -> Vec<CallTargetLookupOutcome> {
+        self.resolve_impl(
+            token,
+            requests,
+            file,
+            source,
+            primary_tree,
+            cancellation,
+            None,
+        )
+    }
+
+    /// [`Self::resolve`] with a deferred copy of this call's own build receipt.
+    ///
+    /// The scalar memo's per-call receipt is cumulative: it replays every
+    /// earlier call's reads before building. A consumer that wants to stand in
+    /// for one cold lookup cannot replay that union (#16206, #16417). Capture
+    /// the build in its own deferred receipt, then replay that exact marginal
+    /// receipt into the enclosing scalar capture so the retained memo keeps its
+    /// existing dependency set. The returned copy is the one a consumer may
+    /// replay; `reused_retained_memo_state` says whether the build could use
+    /// memo state whose own reads are not in that copy.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_with_binding_receipt(
+        &mut self,
+        token: QueryToken<'_>,
+        requests: Vec<DefinitionLookupRequest>,
+        file: ProjectFile,
+        source: Arc<str>,
+        primary_tree: &Tree,
+        cancellation: Option<&CancellationToken>,
+        binding: &mut Option<CallTargetLookupReceipt>,
+    ) -> Vec<CallTargetLookupOutcome> {
+        *binding = None;
+        self.resolve_impl(
+            token,
+            requests,
+            file,
+            source,
+            primary_tree,
+            cancellation,
+            Some(binding),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_impl(
+        &mut self,
+        token: QueryToken<'_>,
+        requests: Vec<DefinitionLookupRequest>,
+        file: ProjectFile,
+        source: Arc<str>,
+        primary_tree: &Tree,
+        cancellation: Option<&CancellationToken>,
+        binding: Option<&mut Option<CallTargetLookupReceipt>>,
+    ) -> Vec<CallTargetLookupOutcome> {
         let analyzer = self.analyzer;
-        let previous = self.memo.as_mut().and_then(|memo| memo.reads.take());
-        let (outcomes, reads) = super::common::capture_mutable_memo_reads(
+        let memo_file = file.clone();
+        let memo = std::cell::RefCell::new(self.take_memo(&memo_file));
+        let previous = memo
+            .borrow_mut()
+            .as_mut()
+            .and_then(|memo| memo.reads.take());
+        let reused_retained_memo_state = previous.is_some();
+        let ((outcomes, completed), reads) = super::common::capture_mutable_memo_reads(
             super::common::QueryMemoOwner::ScalarDefinition,
             analyzer,
             self,
             previous.as_ref(),
-            |session| *session = Self::new(analyzer),
             |session| {
-                session.resolve_with_memo(token, requests, file, source, primary_tree, cancellation)
+                memo.borrow_mut().take();
+                // A rolled-back capture may have filled carried entries from
+                // reads it does not publish; keep none of them.
+                if let Some(carry) = &mut session.language_carry {
+                    *carry = DefinitionLanguageCarry::default();
+                }
+            },
+            |session| {
+                let build = |session: &mut Self| {
+                    session.resolve_with_memo(
+                        token,
+                        requests,
+                        file,
+                        source,
+                        primary_tree,
+                        cancellation,
+                        memo.borrow_mut().take(),
+                    )
+                };
+                match binding {
+                    None => build(session),
+                    Some(slot) => {
+                        let (answer, receipt) =
+                            crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
+                                analyzer,
+                                || build(session),
+                            );
+                        // The retained scalar memo must keep the dependency set
+                        // it had before this split. The sidecar keeps the same
+                        // receipt deferred from its consumer's point of view.
+                        receipt.replay(analyzer);
+                        *slot = Some(CallTargetLookupReceipt {
+                            receipt,
+                            reused_retained_memo_state,
+                        });
+                        answer
+                    }
+                }
             },
         );
-        if let Some(memo) = &mut self.memo {
-            memo.reads = reads;
-        }
+        self.retain_completed_memo(memo_file, completed, reads);
         outcomes
     }
 
@@ -4102,14 +5922,17 @@ impl<'a> ScalarCallTargetSession<'a> {
         source: Arc<str>,
         primary_tree: &Tree,
         cancellation: Option<&CancellationToken>,
-    ) -> Vec<CallTargetLookupOutcome> {
+        memo: Option<ScalarDefinitionMemo>,
+    ) -> (Vec<CallTargetLookupOutcome>, Option<ScalarDefinitionMemo>) {
         let _timing = profiling::scope("get_definition::resolve_call_target_batch");
         // A scalar demand can carry the file pool's announced callees.
         // Keep their existing shared precompute and per-point resolution.
         let analyzer = self.analyzer;
         self.ensure_resolver(&file, cancellation);
-        if self.disabled {
-            return resolve_call_target_batch_with_source_tree(
+        if self.disabled
+            && let Some(carry) = self.language_carry.take()
+        {
+            let (outcomes, carry) = resolve_call_target_batch_with_language_carry(
                 analyzer,
                 token,
                 requests,
@@ -4117,6 +5940,23 @@ impl<'a> ScalarCallTargetSession<'a> {
                 source,
                 Some(primary_tree.clone()),
                 cancellation,
+                carry,
+            );
+            self.language_carry = Some(carry);
+            return (outcomes, None);
+        }
+        if self.disabled {
+            return (
+                resolve_call_target_batch_with_source_tree(
+                    analyzer,
+                    token,
+                    requests,
+                    file,
+                    source,
+                    Some(primary_tree.clone()),
+                    cancellation,
+                ),
+                None,
             );
         }
         // Request guards are recreated on demand; only the context's owned
@@ -4125,17 +5965,17 @@ impl<'a> ScalarCallTargetSession<'a> {
         // in the same struct, nor be extended beyond its actual scope.
         let scope = AnalyzerQueryScope::new(analyzer);
         let mut context = DefinitionBatchContext::new(analyzer, scope.token());
-        if let Some(memo) = self.memo.take() {
+        if let Some(memo) = memo {
             context.language_state = memo.language_state;
             context.sources = memo.sources;
             context.trees = memo.trees;
-            context.primary_source_tree = memo.primary_source_tree;
             context.line_starts = memo.line_starts;
             context.enclosing_owner_chains = memo.enclosing_owner_chains;
-        } else {
-            context.sources.insert(file.clone(), Ok(source));
-            context.primary_source_tree = Some((file.clone(), primary_tree.clone()));
         }
+        // A shared request session can cross artifact windows. Each batch
+        // supplies its exact primary input, including its parse configuration.
+        context.sources.insert(file.clone(), Ok(source));
+        context.primary_source_tree = Some((file.clone(), primary_tree.clone()));
         let _deadline = cancellation
             .map(|cancellation| AnalyzerQueryScope::with_cancellation(analyzer, cancellation));
         record_definition_batch_probe_reads(analyzer, &mut context, &requests);
@@ -4152,40 +5992,184 @@ impl<'a> ScalarCallTargetSession<'a> {
         // Release any reader that excludes other store access at the lookup
         // boundary, before the caller expands targets or starts another lookup.
         self.release_before_store_read();
-        if cancellation.is_some_and(CancellationToken::is_cancelled)
-            || scope.store_error().is_some()
-            || context.read_scope.store_error().is_some()
-            || outcomes.iter().any(|outcome| {
-                outcome.outcome.diagnostics.iter().any(|diagnostic| {
-                    matches!(
-                        diagnostic.kind.as_str(),
-                        "native_stale" | "native_store_error"
-                    )
-                })
+        let errors = [scope.store_error(), context.read_scope.store_error()];
+        let typed_stale = |error: &crate::analyzer::store::StoreError| {
+            error.is_stale_resolution() || error.is_stale_generation()
+        };
+        let has_diagnostic = |kind: &str| {
+            outcomes.iter().any(|outcome| {
+                outcome
+                    .outcome
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.kind == kind)
             })
-        {
+        };
+        let stale = errors.iter().flatten().any(typed_stale) || has_diagnostic("native_stale");
+        // Staleness invalidates this selected operation. The next file borrow
+        // must open and revalidate a fresh operation, never retry this lookup.
+        // Store errors stay sticky: #15941 tracks preserving their typed kind
+        // across native diagnostics, which currently carry only strings.
+        // Generic does not prove a per-file failure; an unclassified error
+        // must keep the session disabled, fail-closed and reported incomplete.
+        // Cancellation is request-wide. Either sticky condition wins over stale.
+        let sticky = cancellation.is_some_and(CancellationToken::is_cancelled)
+            || errors.iter().flatten().any(|error| !typed_stale(error))
+            || has_diagnostic("native_store_error");
+        if sticky || stale {
+            self.reset_stale_at_dormancy = stale && !sticky;
             self.disabled = true;
             self.resolver = None;
-            self.memo = None;
-            return outcomes;
+            return (outcomes, None);
         }
-        self.memo = Some(ScalarDefinitionMemo {
+        let memo = ScalarDefinitionMemo {
             reads: None,
             language_state: context.language_state,
             sources: context.sources,
             trees: context.trees,
-            primary_source_tree: context.primary_source_tree,
             line_starts: context.line_starts,
             enclosing_owner_chains: context.enclosing_owner_chains,
-        });
-        outcomes
+        };
+        (outcomes, Some(memo))
     }
 }
 
 impl Drop for ScalarCallTargetSession<'_> {
     fn drop(&mut self) {
         self.resolver = None;
-        self.memo = None;
+        if let Some(region) = &self.memos {
+            region.invalidate_all();
+        }
+    }
+}
+
+impl DefinitionDispatchSession for ScalarCallTargetSession<'_> {
+    fn resolve(
+        &mut self,
+        token: QueryToken<'_>,
+        requests: Vec<DefinitionLookupRequest>,
+        file: ProjectFile,
+        source: Arc<str>,
+        primary_tree: &Tree,
+        cancellation: Option<&CancellationToken>,
+    ) -> Vec<CallTargetLookupOutcome> {
+        ScalarCallTargetSession::resolve(
+            self,
+            token,
+            requests,
+            file,
+            source,
+            primary_tree,
+            cancellation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_with_binding_receipt(
+        &mut self,
+        token: QueryToken<'_>,
+        requests: Vec<DefinitionLookupRequest>,
+        file: ProjectFile,
+        source: Arc<str>,
+        primary_tree: &Tree,
+        cancellation: Option<&CancellationToken>,
+        binding: &mut Option<CallTargetLookupReceipt>,
+    ) -> Vec<CallTargetLookupOutcome> {
+        ScalarCallTargetSession::resolve_with_binding_receipt(
+            self,
+            token,
+            requests,
+            file,
+            source,
+            primary_tree,
+            cancellation,
+            binding,
+        )
+    }
+
+    fn expand_imported_external_callee(
+        &mut self,
+        file: &ProjectFile,
+        callee_text: &str,
+        site: Option<&crate::analyzer::languages::ExternalCalleeSite<'_>>,
+    ) -> Result<
+        Option<crate::analyzer::languages::ImportedExternalCallee>,
+        crate::analyzer::read_ledger::DerivationExecutionCause,
+    > {
+        ScalarCallTargetSession::expand_imported_external_callee(self, file, callee_text, site)
+    }
+
+    fn refine_resolved_call_targets(
+        &mut self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+        site: &crate::analyzer::languages::ExternalCalleeSite<'_>,
+        targets: &mut [crate::analyzer::usages::call_relations::CallDispatchTarget],
+    ) {
+        ScalarCallTargetSession::refine_resolved_call_targets(self, token, file, site, targets);
+    }
+
+    fn release_before_store_read(&mut self) {
+        ScalarCallTargetSession::release_before_store_read(self);
+    }
+    fn with_dependent_dispatch(
+        &mut self,
+        continuation: &mut DependentDispatchContinuation<'_>,
+    ) -> crate::analyzer::store::Result<()> {
+        ScalarCallTargetSession::with_dependent_dispatch(self, continuation)
+    }
+    fn make_file_operation_dormant(&mut self) {
+        ScalarCallTargetSession::make_file_operation_dormant(self);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn retains_selected_operation(&self) -> bool {
+        ScalarCallTargetSession::retains_selected_operation(self)
+    }
+}
+
+impl super::call_conversion::ConversionMacroResolver for ScalarCallTargetSession<'_> {
+    fn prepare_conversion_proofs(
+        &mut self,
+        file: &ProjectFile,
+        cancellation: &CancellationToken,
+    ) -> crate::analyzer::store::Result<()> {
+        self.ensure_resolver(file, Some(cancellation));
+        match self.resolver.as_deref_mut() {
+            Some(resolver) => resolver.prepare_conversion_proofs(cancellation),
+            None => Ok(()),
+        }
+    }
+
+    fn standard_macro_identity(
+        &mut self,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_rust::macro_matcher::StandardMacroInvocation<'_, '_>,
+        token: QueryToken<'_>,
+        cancellation: &CancellationToken,
+        budget: &mut crate::analyzer::semantic::SemanticBudget,
+    ) -> Result<
+        Option<brokk_bifrost_rust::macro_matcher::StandardMacroIdentity>,
+        crate::analyzer::semantic::SemanticBudgetExceeded,
+    > {
+        self.ensure_resolver(file, Some(cancellation));
+        match self.resolver.as_deref_mut() {
+            Some(resolver) => {
+                // Conversion memos and source-only proofs need no selection.
+                // This owner opens its one operation on the first real borrow.
+                if let Err(error) = resolver.prepare_conversion_proofs(cancellation) {
+                    let reason = if error.is_cancelled() {
+                        cancellation.cancel();
+                        crate::analyzer::QueryReadIncomplete::Cancelled
+                    } else {
+                        crate::analyzer::QueryReadIncomplete::StoreFailure(error)
+                    };
+                    crate::analyzer::i_analyzer::record_current_query_incomplete(reason);
+                    return Ok(None);
+                }
+                resolver.standard_macro_identity(file, syntax, token, cancellation, budget)
+            }
+            None => Ok(None),
+        }
     }
 }
 
@@ -4195,6 +6179,17 @@ pub struct PreparedDefinitionSource {
     source: Arc<str>,
     tree: Tree,
     line_starts: Arc<Vec<usize>>,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for PreparedDefinitionSource {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + crate::analyzer::tree_sitter_analyzer::prepared_syntax_retained_bytes(
+                self.source.len(),
+            )
+            + brokk_bifrost_core::hash::allocated_vec_slot_bytes(&self.line_starts)
+            + 4 * std::mem::size_of::<usize>()
+    }
 }
 
 impl PreparedDefinitionSource {
@@ -4207,6 +6202,27 @@ impl PreparedDefinitionSource {
             tree,
             line_starts,
         }
+    }
+
+    /// Prepare the same definition-tree hook used by the cold batch.
+    /// Callers must capture and replay reads from this operation.
+    #[doc(hidden)]
+    pub fn for_occurrences(
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        source: Arc<str>,
+    ) -> Option<Self> {
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let language = language_for_file(file);
+        let tree = language_support_for_hook(language, "definition_tree")?.definition_tree(
+            analyzer,
+            scope.token(),
+            file,
+            language,
+            &source,
+            None,
+        )?;
+        Some(Self::new(source, tree))
     }
 
     pub(crate) fn source(&self) -> &Arc<str> {
@@ -4267,6 +6283,120 @@ pub(crate) fn resolve_call_target_batch_with_source_tree(
     )
 }
 
+/// [`resolve_call_target_batch_with_source_tree`] for a language without a
+/// batch resolver, seeded with language state carried from earlier lookups of
+/// the same prepared dispatch session.
+///
+/// A carried state is reused only when every reusable fill in it replays its
+/// own build receipt, so a later lookup inherits the reads of exactly the
+/// entries it uses and never the reads of unrelated earlier lookups. Its
+/// weight must be known before it may be held. A cancelled lookup, a store
+/// error or a failed native operation may leave partial fills behind, so the
+/// whole carry is dropped then. Stable incomplete answers keep it: replaying
+/// such an entry records what a fresh build of it would record.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_call_target_batch_with_language_carry(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    requests: Vec<DefinitionLookupRequest>,
+    file: ProjectFile,
+    source: Arc<str>,
+    primary_tree: Option<Tree>,
+    cancellation: Option<&CancellationToken>,
+    carry: DefinitionLanguageCarry,
+) -> (Vec<CallTargetLookupOutcome>, DefinitionLanguageCarry) {
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::count_resolver_batch();
+    let _scope = profiling::scope("get_definition::resolve_call_target_batch");
+    match language_support_for_hook(
+        language_for_file(&file),
+        "resolve_definition_call_target_batch_with_carry",
+    ) {
+        Some(support) => {
+            let mut reuse = crate::analyzer::reuse_verdict::ReuseVerdict::Content;
+            let resolved = support.resolve_definition_call_target_batch_with_carry(
+                analyzer,
+                token,
+                requests,
+                file,
+                source,
+                primary_tree,
+                cancellation,
+                carry,
+                &mut reuse,
+            );
+            // As in the uncarried batch, the hook's verdict joins the
+            // current captures.
+            analyzer.join_reuse_verdict(reuse);
+            resolved
+        }
+        None => resolve_generic_call_target_batch_with_carry(
+            analyzer,
+            token,
+            requests,
+            file,
+            source,
+            primary_tree,
+            cancellation,
+            carry,
+        ),
+    }
+}
+
+/// The generic call-target driver seeded with carried language state; see
+/// [`resolve_call_target_batch_with_language_carry`].
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_generic_call_target_batch_with_carry(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    requests: Vec<DefinitionLookupRequest>,
+    file: ProjectFile,
+    source: Arc<str>,
+    primary_tree: Option<Tree>,
+    cancellation: Option<&CancellationToken>,
+    carry: DefinitionLanguageCarry,
+) -> (Vec<CallTargetLookupOutcome>, DefinitionLanguageCarry) {
+    let carry_scope = DefinitionCarryScope::current(analyzer);
+    let scope = AnalyzerQueryScope::new(analyzer);
+    let mut context = DefinitionBatchContext::new(analyzer, scope.token());
+    context.language_state = carry.states_for(carry_scope);
+    prepare_call_target_context(
+        &mut context,
+        &requests,
+        file.clone(),
+        source,
+        primary_tree,
+        None,
+        cancellation,
+    );
+    let outcomes = resolve_generic_call_target_with_context(
+        analyzer,
+        token,
+        &mut context,
+        requests,
+        &file,
+        cancellation,
+    );
+    let failed = cancellation.is_some_and(CancellationToken::is_cancelled)
+        || scope.store_error().is_some()
+        || context.read_scope.store_error().is_some()
+        || outcomes.iter().any(|outcome| {
+            outcome
+                .outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| super::common::is_native_operation_failure(&diagnostic.kind))
+        });
+    let states = std::mem::take(&mut context.language_state);
+    let carry = if failed {
+        DefinitionLanguageCarry::default()
+    } else {
+        DefinitionLanguageCarry::admit(states, carry_scope)
+    };
+    (outcomes, carry)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_call_target_batch_with_preparation(
     analyzer: &dyn IAnalyzer,
@@ -4278,6 +6408,8 @@ pub(crate) fn resolve_call_target_batch_with_preparation(
     preparation: Option<&PreparedDefinitionSource>,
     cancellation: Option<&CancellationToken>,
 ) -> Vec<CallTargetLookupOutcome> {
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::count_resolver_batch();
     if let Some(prepared) = preparation {
         assert_prepared_source_matches(prepared, &source);
     }
@@ -4389,20 +6521,40 @@ pub(crate) fn resolve_generic_call_target_batch(
         cancellation,
     );
 
+    resolve_generic_call_target_with_context(
+        analyzer,
+        token,
+        &mut context,
+        requests,
+        &file,
+        cancellation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_generic_call_target_with_context<'a>(
+    analyzer: &'a dyn IAnalyzer,
+    token: QueryToken<'_>,
+    context: &mut DefinitionBatchContext<'a, '_>,
+    requests: Vec<DefinitionLookupRequest>,
+    file: &ProjectFile,
+    cancellation: Option<&CancellationToken>,
+) -> Vec<CallTargetLookupOutcome> {
     // C/C++ call targets are navigation answers: one call names a declaration
     // whose defining body the link-unit selection has to choose, so the
     // request runs the navigation route and reports what that selection could
     // not prove.
-    if language_for_file(&file) == Language::Cpp {
+    if language_for_file(file) == Language::Cpp {
         return resolve_navigation_requests(
             analyzer,
             token,
-            &mut context,
+            context,
             requests,
             NavigationOperation::Definition,
             cancellation,
         )
         .into_iter()
+        // The gap is on enclosing captures; cached C++ sibling dispatches replay their prefetch receipt in call_relations.
         .map(|(navigation, _)| CallTargetLookupOutcome {
             source_member_evidence: navigation.evidence.source_member_evidence,
             fixed_array_source: navigation.evidence.fixed_array_source,
@@ -4413,6 +6565,8 @@ pub(crate) fn resolve_generic_call_target_batch(
             dispatch_extensibility: navigation.evidence.dispatch_extensibility,
             exact_external_call: navigation.evidence.exact_external_call,
             external_callee_identity: navigation.evidence.external_callee_identity,
+            selection_callable: navigation.evidence.selection_callable,
+            binding_external_call: navigation.evidence.binding_external_call,
             structure_unavailable: navigation.structure_unavailable,
             unproven_link_unit: navigation.unproven_link_unit,
             truncated: navigation.truncated,
@@ -4452,17 +6606,17 @@ pub(crate) fn resolve_generic_call_target_batch(
     // contributed.
     let _deadline = cancellation
         .map(|cancellation| AnalyzerQueryScope::with_cancellation(analyzer, cancellation));
-    record_definition_batch_probe_reads(analyzer, &mut context, &requests);
+    record_definition_batch_probe_reads(analyzer, context, &requests);
     let mut definition_batch = (!requests.is_empty())
         .then(|| {
-            language_support_for_hook(language_for_file(&file), "definition_batch_resolver")
+            language_support_for_hook(language_for_file(file), "definition_batch_resolver")
                 .and_then(|support| support.definition_batch_resolver(analyzer, cancellation))
         })
         .flatten();
     resolve_call_target_requests(
         analyzer,
         token,
-        &mut context,
+        context,
         requests,
         cancellation,
         definition_batch
@@ -4613,26 +6767,39 @@ fn resolve_precomputed_call_target_requests<'a>(
 ) -> Vec<CallTargetLookupOutcome> {
     requests
         .into_iter()
-        .map(|request| {
+        .enumerate()
+        .map(|(request_index, request)| {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 return CallTargetLookupOutcome::from_resolution(
                     cancelled("call-target resolution was cancelled").into(),
                 );
             }
-            CallTargetLookupOutcome::from_resolution(resolve_one_with_evidence(
-                analyzer,
-                token,
-                context,
-                request,
-                None,
-                cancellation,
-                None,
-                definition_batch
-                    .as_mut()
-                    .map(|batch| &mut **batch as &mut dyn DefinitionBatchResolver<'a>),
-            ))
+            CallTargetLookupOutcome::from_resolution(
+                resolve_one_mode::<WithDefinitionCallEvidence>(
+                    analyzer,
+                    token,
+                    context,
+                    request,
+                    None,
+                    cancellation,
+                    None,
+                    Some(request_index),
+                    definition_batch
+                        .as_mut()
+                        .map(|batch| &mut **batch as &mut dyn DefinitionBatchResolver<'a>),
+                ),
+            )
         })
         .collect()
+}
+
+/// The consumer's interpretation of a focused definition request.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DefinitionLookupView {
+    #[default]
+    Ordinary,
+    Occurrence,
 }
 
 #[doc(hidden)]
@@ -4648,7 +6815,7 @@ pub struct DefinitionBatchContext<'a: 'token, 'token> {
     #[doc(hidden)]
     pub bounded_support: AnalyzerDefinitionLookup<'a>,
     #[doc(hidden)]
-    pub language_state: HashMap<std::any::TypeId, Box<dyn std::any::Any>>,
+    pub language_state: HashMap<std::any::TypeId, Box<dyn DefinitionLanguageState>>,
     #[doc(hidden)]
     pub sources: HashMap<ProjectFile, Result<Arc<str>, String>>,
     trees: HashMap<(ProjectFile, Language), Option<Tree>>,
@@ -4665,6 +6832,8 @@ pub struct DefinitionBatchContext<'a: 'token, 'token> {
     pub navigation_operation: Option<NavigationOperation>,
     #[doc(hidden)]
     pub exact_token_focus: bool,
+    #[doc(hidden)]
+    pub lookup_view: DefinitionLookupView,
 }
 
 impl<'a: 'token, 'token> DefinitionBatchContext<'a, 'token> {
@@ -4685,23 +6854,30 @@ impl<'a: 'token, 'token> DefinitionBatchContext<'a, 'token> {
             enclosing_owner_chains: HashMap::default(),
             navigation_operation: None,
             exact_token_focus: false,
+            lookup_view: DefinitionLookupView::Ordinary,
         }
     }
 
     #[doc(hidden)]
-    pub fn language_state<T: Default + 'static>(&mut self) -> &mut T {
-        self.language_state
+    pub fn language_state<T: Default + DefinitionLanguageState>(&mut self) -> &mut T {
+        let value: &mut dyn std::any::Any = self
+            .language_state
             .entry(std::any::TypeId::of::<T>())
             .or_insert_with(|| Box::new(T::default()))
+            .as_mut();
+        value
             .downcast_mut::<T>()
             .expect("definition language state matches its type key")
     }
 
     #[doc(hidden)]
-    pub fn language_state_ref<T: Default + 'static>(&self) -> &T {
-        self.language_state
+    pub fn language_state_ref<T: Default + DefinitionLanguageState>(&self) -> &T {
+        let value: &dyn std::any::Any = self
+            .language_state
             .get(&std::any::TypeId::of::<T>())
             .expect("definition language state was initialized")
+            .as_ref();
+        value
             .downcast_ref::<T>()
             .expect("definition language state matches its type key")
     }
@@ -4847,9 +7023,37 @@ pub fn resolve_one_with_evidence<'a>(
     go_session: Option<&ResolutionSession>,
     definition_batch: Option<&mut dyn DefinitionBatchResolver<'a>>,
 ) -> DefinitionResolution {
+    resolve_one_mode::<WithDefinitionCallEvidence>(
+        analyzer,
+        token,
+        context,
+        request,
+        operation,
+        cancellation,
+        go_session,
+        None,
+        definition_batch,
+    )
+}
+
+/// Resolve one request. `request_index` is the request's position in the batch
+/// that was given to [`DefinitionBatchResolver::precompute`]; only the batch
+/// loop supplies it, so a request can never take a sibling's precomputed slot.
+#[allow(clippy::too_many_arguments)]
+fn resolve_one_mode<'a, M: DefinitionMode>(
+    analyzer: &'a dyn IAnalyzer,
+    token: QueryToken<'_>,
+    context: &mut DefinitionBatchContext<'a, '_>,
+    request: DefinitionLookupRequest,
+    operation: Option<NavigationOperation>,
+    cancellation: Option<&CancellationToken>,
+    go_session: Option<&ResolutionSession>,
+    request_index: Option<usize>,
+    definition_batch: Option<&mut dyn DefinitionBatchResolver<'a>>,
+) -> DefinitionResolution {
     // A nested function cannot be called by another entry point, so raw
     // outcomes cannot bypass the request's operational completion fold.
-    fn resolve_one_inner<'a>(
+    fn resolve_one_inner<'a, M: DefinitionMode>(
         analyzer: &'a dyn IAnalyzer,
         token: QueryToken<'_>,
         context: &mut DefinitionBatchContext<'a, '_>,
@@ -4857,6 +7061,7 @@ pub fn resolve_one_with_evidence<'a>(
         operation: Option<NavigationOperation>,
         cancellation: Option<&CancellationToken>,
         go_session: Option<&ResolutionSession>,
+        request_index: Option<usize>,
         definition_batch: Option<&mut dyn DefinitionBatchResolver<'a>>,
     ) -> DefinitionResolution {
         let _scope = profiling::scope("get_definition::resolve_one");
@@ -4977,7 +7182,7 @@ pub fn resolve_one_with_evidence<'a>(
             }
         }
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(resolution) =
+        if let Some(resolution) = M::trial(|| {
             language_support_for_hook(language, "trial_definition").and_then(|support| {
                 let query = crate::analyzer::languages::BoundedReceiverQuery {
                     analyzer,
@@ -4991,11 +7196,10 @@ pub fn resolve_one_with_evidence<'a>(
                 };
                 support.trial_definition_in_batch(query, context.native_points.as_ref())
             })
-        {
+        }) {
             return resolution;
         }
-        let native_points = language_support_for_hook(language, "default_definition_points")
-            .and_then(|support| support.default_definition_points());
+        let native_points = M::points(language);
         #[cfg(any(test, feature = "test-support"))]
         let native_points = native_points.or_else(|| {
             (language == Language::Scala
@@ -5006,29 +7210,24 @@ pub fn resolve_one_with_evidence<'a>(
             })
             .flatten()
         });
-        // The caller's batch owns the selected operation across these points.
-        if definition_batch.is_none()
-            && let Some(native_points) = native_points
-        {
-            let query = crate::analyzer::languages::BoundedReceiverQuery {
-                analyzer,
-                file: &request.file,
-                source: &source,
-                tree: tree.as_ref(),
-                site: &site,
-                budget: crate::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET,
-                cancellation,
-            };
-            return definition_resolution_from_bounded(
-            crate::analyzer::languages::StructuralReceiverResolver::resolve_definition_with_call_evidence_bounded(native_points, query),
-            language,
-        );
-        }
         let _dispatch_scope = profiling::scope("get_definition::language_dispatch");
-        let support = language_support_for_hook(language, "resolve_definition_dispatch")
-            .expect("supported definition language");
-        let resolution = match definition_batch {
-            Some(batch) => batch.resolve_definition_dispatch(
+        // The caller's batch owns the selected operation across these points.
+        // A native point answer is finished exactly like a dispatch answer.
+        let resolution = match (definition_batch, native_points) {
+            (None, Some(native_points)) => {
+                let query = crate::analyzer::languages::BoundedReceiverQuery {
+                    analyzer,
+                    file: &request.file,
+                    source: &source,
+                    tree: tree.as_ref(),
+                    site: &site,
+                    budget:
+                        crate::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET,
+                    cancellation,
+                };
+                std::ops::ControlFlow::Continue(M::native(native_points, query, language))
+            }
+            (Some(batch), _) => batch.resolve_definition_dispatch(
                 analyzer,
                 token,
                 context,
@@ -5039,19 +7238,22 @@ pub fn resolve_one_with_evidence<'a>(
                 operation,
                 cancellation,
                 go_session,
+                request_index,
             ),
-            None => support.resolve_definition_dispatch(
-                analyzer,
-                token,
-                context,
-                &request,
-                &source,
-                &tree,
-                &site,
-                operation,
-                cancellation,
-                go_session,
-            ),
+            (None, None) => language_support_for_hook(language, "resolve_definition_dispatch")
+                .expect("supported definition language")
+                .resolve_definition_dispatch(
+                    analyzer,
+                    token,
+                    context,
+                    &request,
+                    &source,
+                    &tree,
+                    &site,
+                    operation,
+                    cancellation,
+                    go_session,
+                ),
         };
         let DefinitionResolution {
             outcome: resolved,
@@ -5093,7 +7295,7 @@ pub fn resolve_one_with_evidence<'a>(
     if let Some(error) = context.read_scope.request_store_error() {
         return refuse(error);
     }
-    let resolution = resolve_one_inner(
+    let resolution = resolve_one_inner::<M>(
         analyzer,
         token,
         context,
@@ -5101,6 +7303,7 @@ pub fn resolve_one_with_evidence<'a>(
         operation,
         cancellation,
         go_session,
+        request_index,
         definition_batch,
     );
     context
@@ -5421,91 +7624,118 @@ pub fn navigation_lookup_outcome(
         modeled_definitions.clear();
         lexical_definition = None;
     }
-    let (mut targets, structure_unavailable, unproven_link_unit, mut truncated) =
-        if language == Language::Cpp {
-            // C++ candidates_outcome already groups one logical symbol across
-            // physical declarations as Resolved, and bypasses the generic
-            // definition finalizer. Its occurrence selector can therefore choose
-            // that symbol's body or conditional-family representative below.
-            // Explicit Ambiguous outcomes also cover base-subobject and receiver
-            // uncertainty; selecting one occurrence cannot discharge those proofs.
-            let selection = language_support_for_hook(language, "definition_navigation_selection")
-                .expect("supported navigation language")
-                .definition_navigation_selection(
-                    context,
-                    token,
-                    reference_file,
-                    &definitions,
-                    operation,
-                )
-                .expect("C++ navigation selects physical occurrences");
-            (
-                selection.targets,
-                selection.structure_unavailable
-                    || diagnostics.iter().any(|diagnostic| {
-                        diagnostic.kind == CPP_NAVIGATION_STRUCTURE_UNAVAILABLE_DIAGNOSTIC
-                    }),
-                selection.unproven_link_unit,
-                selection.truncated,
+    let (mut targets, structure_unavailable, unproven_link_unit, mut truncated) = if language
+        == Language::Cpp
+    {
+        // C++ candidates_outcome already groups one logical symbol across
+        // physical declarations as Resolved, and bypasses the generic
+        // definition finalizer. Its occurrence selector can therefore choose
+        // that symbol's body or conditional-family representative below.
+        // Explicit Ambiguous outcomes also cover base-subobject and receiver
+        // uncertainty; selecting one occurrence cannot discharge those proofs.
+        let selection = language_support_for_hook(language, "definition_navigation_selection")
+            .expect("supported navigation language")
+            .definition_navigation_selection(
+                context,
+                token,
+                reference_file,
+                &definitions,
+                operation,
             )
-        } else {
-            // A reference's definition is the resolver's answer. The resolver
-            // already names an impl's associated type for a concrete qualifier
-            // (`View::Node`), so a trait's declaration here means the qualifier is
-            // bounded by traits: a type parameter (`G::Node` under `G: Dense`) or
-            // `Self` in a trait body. Every impl of the trait is not a definition
-            // of that reference, so only the upward (declaration) direction
-            // follows the member family. A click on the trait's own declaration
-            // still reaches its impls (`navigation_declaration_site_targets`).
-            let mut targets: Vec<_> = definitions
-                .iter()
-                .cloned()
-                .flat_map(|code_unit| match operation {
-                    NavigationOperation::Declaration => {
-                        match language_support_for_hook(
-                            language_for_file(code_unit.source()),
-                            "definition_associated_navigation_targets",
-                        ) {
-                            Some(support) => support.definition_associated_navigation_targets(
-                                analyzer, token, code_unit, operation,
-                            ),
-                            None => vec![NavigationTarget {
-                                code_unit,
-                                declaration_range: None,
-                            }],
+            .expect("C++ navigation selects physical occurrences");
+        (
+            selection.targets,
+            selection.structure_unavailable
+                || diagnostics.iter().any(|diagnostic| {
+                    diagnostic.kind == CPP_NAVIGATION_STRUCTURE_UNAVAILABLE_DIAGNOSTIC
+                }),
+            selection.unproven_link_unit,
+            selection.truncated,
+        )
+    } else {
+        // A reference's definition is the resolver's answer. The resolver
+        // already names an impl's associated type for a concrete qualifier
+        // (`View::Node`), so a trait's declaration here means the qualifier is
+        // bounded by traits: a type parameter (`G::Node` under `G: Dense`) or
+        // `Self` in a trait body. Every impl of the trait is not a definition
+        // of that reference, so only the upward (declaration) direction
+        // follows the member family. A click on the trait's own declaration
+        // still reaches its impls (`navigation_declaration_site_targets`).
+        let mut associated_truncated = false;
+        let mut associated_structure_unavailable = false;
+        let mut associated_unproven_link_unit = false;
+        let mut targets: Vec<_> = definitions
+            .iter()
+            .cloned()
+            .flat_map(|code_unit| match operation {
+                NavigationOperation::Declaration => {
+                    match language_support_for_hook(
+                        language_for_file(code_unit.source()),
+                        "definition_associated_navigation_targets",
+                    ) {
+                        Some(support) => {
+                            let (targets, truncated, structure_unavailable, unproven_link_unit) =
+                                associated_navigation_result(
+                                    support.definition_associated_navigation_targets(
+                                        analyzer, token, code_unit, operation,
+                                    ),
+                                    &mut status,
+                                    &mut diagnostics,
+                                );
+                            associated_truncated |= truncated;
+                            associated_structure_unavailable |= structure_unavailable;
+                            associated_unproven_link_unit |= unproven_link_unit;
+                            targets
                         }
+                        None => vec![NavigationTarget {
+                            code_unit,
+                            declaration_range: None,
+                        }],
                     }
-                    NavigationOperation::Definition => vec![NavigationTarget {
-                        code_unit,
-                        declaration_range: None,
-                    }],
-                })
-                .collect();
-            // Selected physical sites belong to this resolution. Preserve them
-            // after nominal associated-target mapping, in either direction.
-            targets = targets
-                .into_iter()
-                .flat_map(|target| {
-                    let sites: Vec<_> = selected_sites
-                        .iter()
-                        .filter(|site| site.code_unit == target.code_unit)
-                        .cloned()
-                        .collect();
-                    if sites.is_empty() {
-                        vec![target]
-                    } else {
-                        sites
-                    }
-                })
-                .collect();
-            let truncated = targets.len() > MAX_NAVIGATION_TARGETS_PER_RESULT;
-            targets.truncate(MAX_NAVIGATION_TARGETS_PER_RESULT);
-            (targets, false, false, truncated)
-        };
-    targets.sort_by(|left, right| {
-        (&left.code_unit, left.declaration_range).cmp(&(&right.code_unit, right.declaration_range))
-    });
-    targets.dedup();
+                }
+                NavigationOperation::Definition => vec![NavigationTarget {
+                    code_unit,
+                    declaration_range: None,
+                }],
+            })
+            .collect();
+        // Selected physical sites belong to this resolution. Preserve them
+        // after nominal associated-target mapping, in either direction.
+        targets = targets
+            .into_iter()
+            .flat_map(|target| {
+                let sites: Vec<_> = selected_sites
+                    .iter()
+                    .filter(|site| site.code_unit == target.code_unit)
+                    .cloned()
+                    .collect();
+                if sites.is_empty() {
+                    vec![target]
+                } else {
+                    sites
+                }
+            })
+            .collect();
+        (
+            targets,
+            associated_structure_unavailable,
+            associated_unproven_link_unit,
+            associated_truncated,
+        )
+    };
+    if analyzer
+        .active_query_cancellation()
+        .is_some_and(|token| token.is_cancelled())
+    {
+        status = DefinitionLookupStatus::Cancelled;
+    }
+    if status == DefinitionLookupStatus::Cancelled {
+        targets.clear();
+        modeled_definitions.clear();
+        lexical_definition = None;
+        truncated = false;
+    }
+    canonical_capped_navigation_targets(&mut targets, &mut truncated);
     let remaining = MAX_NAVIGATION_TARGETS_PER_RESULT.saturating_sub(targets.len());
     if modeled_definitions.len() > remaining {
         modeled_definitions.truncate(remaining);
@@ -5536,10 +7766,15 @@ pub fn navigation_lookup_outcome(
         // Preserve canonical uncertainty and operational authority even when
         // presentation deduplication leaves a single target.
     } else if lexical_definition.is_some() {
-        status = DefinitionLookupStatus::Resolved;
-        truncated = false;
+        status = if truncated {
+            DefinitionLookupStatus::Ambiguous
+        } else {
+            DefinitionLookupStatus::Resolved
+        };
     } else if targets.is_empty() {
-        if !definitions.is_empty() {
+        if truncated {
+            status = DefinitionLookupStatus::Ambiguous;
+        } else if !definitions.is_empty() {
             diagnostics.retain(|diagnostic| diagnostic.kind != "ambiguous_definition");
             status = DefinitionLookupStatus::NoDefinition;
             diagnostics.push(DefinitionLookupDiagnostic {
@@ -5582,41 +7817,19 @@ pub fn navigation_lookup_outcome(
         }
     }
 
-    if structure_unavailable
-        && !diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.kind == CPP_NAVIGATION_STRUCTURE_UNAVAILABLE_DIAGNOSTIC)
-    {
-        diagnostics.push(DefinitionLookupDiagnostic {
-            claim: None,
-            kind: CPP_NAVIGATION_STRUCTURE_UNAVAILABLE_DIAGNOSTIC.to_string(),
-            message: "one or more C/C++ candidates could not be classified from indexed syntax"
-                .to_string(),
-        });
-    }
-    if unproven_link_unit {
-        diagnostics.push(DefinitionLookupDiagnostic {
-            claim: None,
-            kind: CPP_UNPROVEN_LINK_UNIT_DIAGNOSTIC.to_string(),
-            message:
-                "multiple C/C++ definition bodies remain, but no build graph proves one link unit"
-                    .to_string(),
-        });
-    }
-    if truncated {
-        diagnostics.push(DefinitionLookupDiagnostic {
-            claim: None,
-            kind: NAVIGATION_TARGETS_TRUNCATED_DIAGNOSTIC.to_string(),
-            message: format!(
-                "{} navigation targets were truncated to the request budget of {}",
-                match operation {
-                    NavigationOperation::Declaration => "declaration",
-                    NavigationOperation::Definition => "definition",
-                },
-                MAX_NAVIGATION_TARGETS_PER_RESULT
-            ),
-        });
-    }
+    preserve_navigation_uncertainty(
+        &mut status,
+        &mut diagnostics,
+        structure_unavailable,
+        unproven_link_unit,
+    );
+    append_navigation_selection_diagnostics(
+        &mut diagnostics,
+        operation,
+        structure_unavailable,
+        unproven_link_unit,
+        truncated,
+    );
 
     NavigationLookupOutcome {
         modeled_definitions,
@@ -5953,6 +8166,521 @@ fn diagnostic_outcome_with_claim(
 
 #[cfg(test)]
 mod tests {
+    /// Shared call relations skips the external-callee hook only for answers
+    /// whose resolver owns external proofs. Incumbent answers -- every Rust,
+    /// Kotlin, Python, Scala and C# call today -- must keep reaching the hook,
+    /// and only a native-selected resolver may own those proofs (#7630).
+    #[test]
+    fn only_native_selected_authorities_own_external_callee_proofs() {
+        use super::DefinitionResolutionAuthority as Authority;
+        assert!(!Authority::Incumbent.is_native_selected());
+        assert!(!Authority::Incumbent.owns_external_callee_proofs());
+        for authority in [Authority::NativeJavaSelected, Authority::NativeGoSelected] {
+            assert!(authority.is_native_selected(), "{authority:?}");
+            assert!(authority.owns_external_callee_proofs(), "{authority:?}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "c07560b28a25: cached target outcomes were omitted from retained-byte admission"
+    )]
+    fn call_target_lookup_outcome_retained_heap_counts_owned_data() {
+        use super::*;
+        use crate::analyzer::store::resolution_operation::native_units::{
+            NativeInvocationShape, ProjectedNativeModelMemberSelection,
+        };
+        let mut kind = String::with_capacity(128);
+        kind.push_str("source");
+        let mut message = String::with_capacity(4096);
+        message.push_str("a retained diagnostic");
+        let minimum_text = kind.capacity() + message.capacity();
+        let shapes = Vec::<NativeInvocationShape>::with_capacity(7);
+        let shape_slots = shapes.capacity() * std::mem::size_of::<NativeInvocationShape>();
+        let outcome = DefinitionLookupOutcome {
+            selected_sites: Vec::new(),
+            inventory_evidence: None,
+            incomplete_evidence: None,
+            modeled_definitions: Vec::new(),
+            status: DefinitionLookupStatus::NoDefinition,
+            reference: None,
+            definitions: Vec::with_capacity(3),
+            lexical_definition: None,
+            diagnostics: vec![DefinitionLookupDiagnostic {
+                kind,
+                message,
+                claim: None,
+            }],
+        };
+        let mut resolution: DefinitionResolution = outcome.into();
+        resolution.evidence.native_resolution = Some(Box::new(NativeResolutionCompletion {
+            completion: brokk_bifrost_store_api::resolution::ResolutionCompletion::Complete,
+            identities: Default::default(),
+        }));
+        resolution.evidence.model_member_selection =
+            Some(Box::new(ProjectedNativeModelMemberSelection {
+                outcome: None,
+                identityless_shapes: shapes,
+                native_target_count: 0,
+                candidates: Vec::new(),
+                complete: false,
+            }));
+        let mut target = CallTargetLookupOutcome::from_resolution(resolution);
+        let before = target.retained_heap_bytes();
+        assert!(
+            before
+                >= minimum_text + shape_slots + std::mem::size_of::<NativeResolutionCompletion>()
+        );
+        target.outcome.diagnostics[0].message.reserve(8192);
+        assert!(
+            target.retained_heap_bytes() >= before + 4096,
+            "owned diagnostic capacity must remain part of the retained outcome"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18729: unavailable typed fact sessions were classified as frozen content"
+    )]
+    fn unavailable_typed_fact_session_prevents_dispatch_and_strict_reuse() {
+        use crate::analyzer::read_ledger::DerivationExecutionCause;
+        use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+        use brokk_bifrost_resolution_api::resolution::fact_source::TypedFactReadTerminal;
+        use brokk_bifrost_resolution_api::resolution::selected_context::{
+            ReasonDeterminism, SelectedContextIdentities,
+        };
+        use brokk_bifrost_store_api::resolution::{
+            FrozenLabel, FrozenReason, ResolutionCompletion, SemanticId, SemanticLabel,
+            UnlistedLabel,
+        };
+        let identities = SelectedContextIdentities::new();
+        let session = ResolutionSession::unbounded();
+        session.mark_store_failure();
+        for (index, label) in [
+            UnlistedLabel::JvmAliasSessionUnavailable,
+            UnlistedLabel::GoStaticMemberSessionUnavailable,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fallback = identities.named_unaudited_semantic(
+                [10 + index as u8; 32],
+                FrozenLabel::JvmAliasReadStopped,
+                "unknown",
+            );
+            let unavailable =
+                identities.named_unlisted_semantic([20 + index as u8; 32], label, "unavailable");
+            let reason = TypedFactReadTerminal::Stopped.incomplete_reason(
+                Some(&session),
+                SemanticId::for_test("subject"),
+                || panic!("unavailable must not mint the frozen fallback"),
+                || unavailable,
+            );
+            let brokk_bifrost_store_api::resolution::ResolutionIncompleteReason::UnsupportedSemantic(semantic) = reason else { panic!("expected an unavailable reason") };
+            let unknown = TypedFactReadTerminal::Stopped.incomplete_reason(
+                None,
+                SemanticId::for_test("subject"),
+                || fallback,
+                || panic!("unknown stop must not mint unavailable"),
+            );
+            assert_eq!(unknown, brokk_bifrost_store_api::resolution::ResolutionIncompleteReason::UnsupportedSemantic(fallback));
+            assert_eq!(semantic, unavailable);
+            assert!(matches!(
+                identities.named_reason_determinism(semantic),
+                Some(ReasonDeterminism::Unlisted)
+            ));
+            let evidence = super::DefinitionLookupEvidence {
+                completion: ResolutionCompletion::incomplete([reason]),
+                reasons: Vec::new(),
+                snapshot_stops: Vec::new(),
+                frozen_reasons: vec![FrozenReason {
+                    semantic,
+                    label: SemanticLabel::Unlisted,
+                }],
+            };
+            assert_eq!(
+                evidence.dispatch_execution_cause(),
+                Some(DerivationExecutionCause::Provider)
+            );
+            assert_eq!(
+                evidence.execution_cause(),
+                Some(DerivationExecutionCause::Provider)
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_reason_classes_agree_at_all_entry_points() {
+        use super::{DefinitionLookupEvidence, DefinitionLookupReason};
+        use crate::analyzer::i_analyzer::QueryReadIncomplete as Read;
+        use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop;
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
+        use brokk_bifrost_core::analyzer::structural::resolution::{
+            BoundaryStatus, ResolutionGapOrigin,
+        };
+        use brokk_bifrost_store_api::resolution::{
+            BindingFragmentId, FrozenLabel, FrozenReason, PartialPathId,
+            ResolutionCompletion as Completion, ResolutionIncompleteReason as Native, SemanticId,
+            SemanticLabel,
+        };
+
+        // These exhaustive indices make a newly added reason require a table update.
+        fn native_index(reason: &Native) -> usize {
+            match reason {
+                Native::Cancelled => 0,
+                Native::CyclicExpansion(_) => 1,
+                Native::CyclicPrefixDependency(_) => 2,
+                Native::InconsistentPrecedence(_) => 3,
+                Native::OpenBoundary { .. } => 4,
+                Native::UnsupportedSemantic(_) => 5,
+                Native::ReceiverBudgetExhausted(_) => 6,
+                Native::TimeBudgetExceeded(_) => 7,
+                Native::UnmountedFile { .. } => 8,
+                Native::ReceiverSubclassObligation(_) => 9,
+                Native::Unclassified(_) => 10,
+                Native::OverlayFrontierUnknown(_) => 11,
+                Native::InactiveCfgTarget(_) => 12,
+                Native::StoredGap { .. } => 13,
+                Native::RustUnownedReverseCaller(_) => 14,
+                Native::ProviderPublicationChanged(_) => 15,
+            }
+        }
+        fn definition_index(reason: &DefinitionLookupReason) -> usize {
+            match reason {
+                DefinitionLookupReason::UnprojectedDefinition { .. } => 0,
+                DefinitionLookupReason::UnplacedDefinition => 1,
+                DefinitionLookupReason::MacroExpansionContextRequired => 2,
+                DefinitionLookupReason::UnknownActivation => 3,
+                DefinitionLookupReason::MacroFragmentNoNamespace => 4,
+                DefinitionLookupReason::MacroModuleHeadUnbound => 5,
+                DefinitionLookupReason::UnprojectedTypeFrontier => 6,
+                DefinitionLookupReason::ConsultedImportGap => 7,
+                DefinitionLookupReason::SelectedGlobRouteMissing => 8,
+                DefinitionLookupReason::UnprovedClosedWorld => 9,
+                DefinitionLookupReason::LexicalBindingUnproven => 10,
+                DefinitionLookupReason::Execution(_) => 11,
+                DefinitionLookupReason::QueryRead { .. } => 12,
+                DefinitionLookupReason::ReceiverPrefixBound => 13,
+            }
+        }
+        let semantic = SemanticId::for_test("reason table");
+        let certified = Read::ProofStopped {
+            stop: ProofStop::Content("depth_limit"),
+            scope: Read::GLOBAL_STOP,
+        };
+        let nondeterministic = ResolutionGapOrigin::MissingBinder;
+        let deterministic =
+            ResolutionGapOrigin::Extracted(ResolutionGapKind::UnsupportedLiteralReceiver);
+        let rows = vec![
+            (
+                Native::Cancelled,
+                Some(Cause::Cancelled),
+                Some(Cause::Cancelled),
+            ),
+            (
+                Native::CyclicExpansion(PartialPathId::for_test("cycle")),
+                Some(Cause::Provider),
+                None,
+            ),
+            (
+                Native::CyclicPrefixDependency(semantic),
+                Some(Cause::Provider),
+                Some(Cause::Provider),
+            ),
+            (
+                Native::InconsistentPrecedence(semantic),
+                Some(Cause::Provider),
+                None,
+            ),
+            (
+                Native::UnsupportedSemantic(semantic),
+                Some(Cause::Provider),
+                Some(Cause::Provider),
+            ),
+            (
+                Native::ReceiverBudgetExhausted(semantic),
+                Some(Cause::Budget),
+                Some(Cause::Budget),
+            ),
+            (
+                Native::TimeBudgetExceeded(semantic),
+                Some(Cause::Budget),
+                Some(Cause::Budget),
+            ),
+            (
+                Native::UnmountedFile {
+                    fragment: BindingFragmentId::for_test("fragment"),
+                },
+                Some(Cause::Provider),
+                None,
+            ),
+            (
+                Native::ReceiverSubclassObligation(semantic),
+                Some(Cause::Provider),
+                None,
+            ),
+            (
+                Native::Unclassified(semantic),
+                Some(Cause::Provider),
+                Some(Cause::Provider),
+            ),
+            (
+                Native::OverlayFrontierUnknown(semantic),
+                Some(Cause::Provider),
+                None,
+            ),
+            (
+                Native::InactiveCfgTarget(semantic),
+                Some(Cause::Provider),
+                None,
+            ),
+            (
+                Native::StoredGap {
+                    semantic,
+                    origin: deterministic,
+                },
+                None,
+                None,
+            ),
+            (
+                Native::StoredGap {
+                    semantic,
+                    origin: nondeterministic,
+                },
+                Some(Cause::Provider),
+                None,
+            ),
+            (Native::RustUnownedReverseCaller(semantic), None, None),
+            (
+                Native::ProviderPublicationChanged(semantic),
+                Some(Cause::Snapshot),
+                Some(Cause::Snapshot),
+            ),
+        ];
+        let mut seen_native = [false; 16];
+        let labels = [
+            None,
+            Some(SemanticLabel::Unlisted),
+            Some(SemanticLabel::Frozen(FrozenLabel::ReceiverStepCycle)),
+            Some(SemanticLabel::Unlabelled),
+        ];
+        for (reason, base_strict, base_dispatch) in rows.into_iter().chain(
+            [
+                BoundaryStatus::WorkspaceLocal,
+                BoundaryStatus::ExternalIndexed,
+                BoundaryStatus::ExternalDeclaredUnindexed,
+                BoundaryStatus::ExternalUnknown,
+            ]
+            .into_iter()
+            .map(|status| {
+                (
+                    Native::OpenBoundary {
+                        semantic,
+                        status,
+                        provenance: None,
+                    },
+                    Some(Cause::Provider),
+                    None,
+                )
+            }),
+        ) {
+            seen_native[native_index(&reason)] = true;
+            for label in labels {
+                for has_certificate in [false, true] {
+                    let is_certifiable = matches!(
+                        reason,
+                        Native::UnsupportedSemantic(_)
+                            | Native::ReceiverSubclassObligation(_)
+                            | Native::StoredGap { .. }
+                    );
+                    let strict = if has_certificate && is_certifiable {
+                        None
+                    } else {
+                        base_strict
+                    };
+                    let dispatch = if (has_certificate && is_certifiable)
+                        || (matches!(reason, Native::UnsupportedSemantic(_))
+                            && matches!(
+                                label,
+                                Some(SemanticLabel::Frozen(_) | SemanticLabel::Unlabelled)
+                            )) {
+                        None
+                    } else {
+                        base_dispatch
+                    };
+                    let completion = Completion::incomplete([reason]);
+                    let evidence = DefinitionLookupEvidence {
+                        completion: completion.clone(),
+                        reasons: if has_certificate {
+                            vec![DefinitionLookupReason::QueryRead {
+                                semantic,
+                                cause: certified.clone(),
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        snapshot_stops: Vec::new(),
+                        frozen_reasons: label
+                            .map(|label| vec![FrozenReason { semantic, label }])
+                            .unwrap_or_default(),
+                    };
+                    assert_eq!(
+                        evidence
+                            .incomplete_reads()
+                            .next()
+                            .unwrap()
+                            .execution_cause(),
+                        strict,
+                        "read: {reason:?}, {label:?}, certificate={has_certificate}"
+                    );
+                    assert_eq!(
+                        evidence.execution_cause(),
+                        strict,
+                        "strict: {reason:?}, {label:?}, certificate={has_certificate}"
+                    );
+                    assert_eq!(
+                        evidence.dispatch_execution_cause(),
+                        dispatch,
+                        "dispatch: {reason:?}, {label:?}, certificate={has_certificate}"
+                    );
+                    assert_eq!(
+                        super::native_completion_execution_cause(
+                            &completion,
+                            |id| (has_certificate && id == semantic).then_some(&certified),
+                            |id| if id == semantic { label } else { None }
+                        ),
+                        dispatch,
+                        "completion: {reason:?}, {label:?}, certificate={has_certificate}"
+                    );
+                }
+            }
+        }
+        assert!(seen_native.into_iter().all(|seen| seen));
+        let mut rows = vec![
+            (
+                DefinitionLookupReason::UnprojectedDefinition {
+                    target_files: Vec::new(),
+                },
+                None,
+            ),
+            (
+                DefinitionLookupReason::UnplacedDefinition,
+                Some(Cause::Provider),
+            ),
+            (
+                DefinitionLookupReason::MacroExpansionContextRequired,
+                Some(Cause::Provider),
+            ),
+            (
+                DefinitionLookupReason::UnknownActivation,
+                Some(Cause::Provider),
+            ),
+            (
+                DefinitionLookupReason::MacroFragmentNoNamespace,
+                Some(Cause::Provider),
+            ),
+            (
+                DefinitionLookupReason::MacroModuleHeadUnbound,
+                Some(Cause::Provider),
+            ),
+            (
+                DefinitionLookupReason::UnprojectedTypeFrontier,
+                Some(Cause::Provider),
+            ),
+            (
+                DefinitionLookupReason::ConsultedImportGap,
+                Some(Cause::Provider),
+            ),
+            (
+                DefinitionLookupReason::SelectedGlobRouteMissing,
+                Some(Cause::Provider),
+            ),
+            (
+                DefinitionLookupReason::UnprovedClosedWorld,
+                Some(Cause::Provider),
+            ),
+            (
+                DefinitionLookupReason::LexicalBindingUnproven,
+                Some(Cause::Provider),
+            ),
+            (DefinitionLookupReason::ReceiverPrefixBound, None),
+            (
+                DefinitionLookupReason::QueryRead {
+                    semantic,
+                    cause: certified.clone(),
+                },
+                None,
+            ),
+            (
+                DefinitionLookupReason::QueryRead {
+                    semantic,
+                    cause: Read::ProofStopped {
+                        stop: ProofStop::Content("unlisted_test_label"),
+                        scope: Read::GLOBAL_STOP,
+                    },
+                },
+                Some(Cause::Provider),
+            ),
+        ];
+        for cause in [
+            Cause::Cancelled,
+            Cause::Budget,
+            Cause::Snapshot,
+            Cause::Provider,
+        ] {
+            rows.push((DefinitionLookupReason::Execution(cause), Some(cause)));
+            rows.push((DefinitionLookupReason::QueryRead { semantic, cause: Read::ProofStopped { stop: ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::Incomplete, cause), scope: Read::GLOBAL_STOP } }, Some(cause)));
+        }
+        let mut seen_definition = [false; 14];
+        for (reason, expected) in rows {
+            seen_definition[definition_index(&reason)] = true;
+            for label in labels {
+                let evidence = DefinitionLookupEvidence {
+                    completion: Completion::Complete,
+                    reasons: vec![reason.clone()],
+                    snapshot_stops: Vec::new(),
+                    frozen_reasons: label
+                        .map(|label| vec![FrozenReason { semantic, label }])
+                        .unwrap_or_default(),
+                };
+                assert_eq!(
+                    evidence
+                        .incomplete_reads()
+                        .next()
+                        .unwrap()
+                        .execution_cause(),
+                    expected,
+                    "read: {reason:?}, {label:?}"
+                );
+                assert_eq!(
+                    evidence.execution_cause(),
+                    expected,
+                    "strict: {reason:?}, {label:?}"
+                );
+                assert_eq!(
+                    evidence.dispatch_execution_cause(),
+                    if matches!(definition_index(&reason), 1..=7 | 9..=10) {
+                        None
+                    } else {
+                        expected
+                    },
+                    "dispatch: {reason:?}, {label:?}"
+                );
+                assert_eq!(
+                    super::native_completion_execution_cause(
+                        &evidence.completion,
+                        |_| Some(&certified),
+                        |_| label
+                    ),
+                    None,
+                    "complete native: {reason:?}, {label:?}"
+                );
+            }
+        }
+        assert!(seen_definition.into_iter().all(|seen| seen));
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#12410: one certified native gap must not hide an uncertified sibling"
@@ -5969,8 +8697,10 @@ mod tests {
         let certificate = |semantic, reason| DefinitionLookupReason::QueryRead {
             semantic,
             cause: QueryReadIncomplete::ProofStopped {
-                reason,
-                cause: None,
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                    reason,
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             },
         };
         let mut evidence = DefinitionLookupEvidence {
@@ -5980,6 +8710,7 @@ mod tests {
             ]),
             reasons: Vec::new(),
             snapshot_stops: vec![first, second],
+            frozen_reasons: Vec::new(),
         };
         assert_eq!(evidence.execution_cause(), Some(Cause::Provider));
         evidence.reasons.push(certificate(first, "depth_limit"));
@@ -6038,8 +8769,10 @@ mod tests {
         let read =
             resolution_reason_incomplete_read(&Native::UnsupportedSemantic(certified), |_| {
                 Some(QueryReadIncomplete::ProofStopped {
-                    reason: "not_a_registered_certificate",
-                    cause: None,
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                        "not_a_registered_certificate",
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 })
             });
         assert_eq!(read.execution_cause(), Some(Cause::Provider));
@@ -6082,6 +8815,7 @@ mod tests {
                 _operation: Option<NavigationOperation>,
                 _cancellation: Option<&CancellationToken>,
                 _go_session: Option<&ResolutionSession>,
+                _request_index: Option<usize>,
             ) -> std::ops::ControlFlow<DefinitionResolution, DefinitionResolution> {
                 unreachable!("an empty batch has no per-request dispatch");
             }
@@ -6268,6 +9002,14 @@ pub fn assert_prepared_dispatch_recovers_from_frame_entry_error(
         frame_seen: &'s Cell<bool>,
     }
     impl<'a> DefinitionBatchResolver<'a> for FrameFault<'a, '_> {
+        fn prepare_conversion_proofs(
+            &mut self,
+            _cancellation: &CancellationToken,
+        ) -> crate::analyzer::store::Result<()> {
+            Err(crate::analyzer::store::StoreError::new(
+                "#14266 unneeded macro preparation must not run",
+            ))
+        }
         fn expand_imported_external_callee(
             &mut self,
             analyzer: &'a dyn IAnalyzer,
@@ -6326,6 +9068,7 @@ pub fn assert_prepared_dispatch_recovers_from_frame_entry_error(
             operation: Option<NavigationOperation>,
             cancellation: Option<&CancellationToken>,
             go_session: Option<&ResolutionSession>,
+            request_index: Option<usize>,
         ) -> std::ops::ControlFlow<DefinitionResolution, DefinitionResolution> {
             assert!(!source.is_empty());
             assert!(
@@ -6344,6 +9087,7 @@ pub fn assert_prepared_dispatch_recovers_from_frame_entry_error(
                 operation,
                 cancellation,
                 go_session,
+                request_index,
             )
         }
     }
@@ -6370,22 +9114,47 @@ pub fn assert_prepared_dispatch_recovers_from_frame_entry_error(
         })),
         initialized: true,
         disabled: false,
-        memo: None,
+        reset_stale_at_dormancy: false,
+        resolver_wrapper: None,
+        memos: None,
+        language_carry: None,
     };
     scalar.resolver.as_mut().unwrap().retain_file_operation();
     let oracle = workspace.semantic_oracle_provider();
-    let mut prepared = oracle.prepare_call_dispatch_session(artifact);
+    let mut prepared = oracle.prepare_call_dispatch_session_retained_across_calls(artifact);
     let mut budget = SemanticBudget::default();
     assert!(!prepared.retains_exact_source());
     assert_eq!(prepared.retained_bytes(), 0);
     assert_eq!(budget.resident().source_bytes, 0);
+    let mut limits = SemanticBudget::default().limits();
+    limits.source_bytes = 1;
+    let mut limited = SemanticBudget::new(limits).expect("positive source allowance");
+    let capped = prepared
+        .resolve_call_with_definition_session(
+            call,
+            &mut SemanticRequest::new(&mut limited, &cancellation),
+            Some(&mut scalar),
+            None,
+            false,
+        )
+        .expect("source refusal must precede the injected preparation failure");
+    assert!(matches!(
+        capped,
+        crate::analyzer::semantic::SemanticOutcome::ExceededBudget { .. }
+    ));
+    assert!(!tree_seen.get());
+    assert!(!prepared.retains_exact_source());
+    assert_eq!(prepared.retained_bytes(), 0);
+    assert_eq!(limited.resident().source_bytes, 0);
     let error = prepared
         .resolve_call_with_definition_session(
             call,
             &mut SemanticRequest::new(&mut budget, &cancellation),
             Some(&mut scalar),
+            None,
+            false,
         )
-        .expect_err("injected frame entry must fail after cold parsing");
+        .expect_err("unused macro preparation must not preempt the frame failure after parsing");
     assert!(tree_seen.get());
     assert!(
         matches!(error, SemanticProviderError::Internal(ref message) if message.as_ref() == FAULT)
@@ -6407,6 +9176,8 @@ pub fn assert_prepared_dispatch_recovers_from_frame_entry_error(
             call,
             &mut SemanticRequest::new(&mut budget, &cancellation),
             Some(&mut scalar),
+            None,
+            false,
         )
         .expect("same prepared session and budget recover after the fault is cleared");
     assert!(
@@ -6527,7 +9298,7 @@ mod native_point_identity {
             match self {
                 ReferenceInventoryCompleteness::Certified
                 | ReferenceInventoryCompleteness::Unavailable => true,
-                ReferenceInventoryCompleteness::Incomplete(completion) => matches!(
+                ReferenceInventoryCompleteness::Incomplete(completion, _) => matches!(
                     completion,
                     brokk_bifrost_store_api::resolution::ResolutionCompletion::Complete
                 ),
@@ -6565,6 +9336,8 @@ mod native_point_identity {
                 dispatch_extensibility,
                 exact_external_call,
                 external_callee_identity,
+                selection_callable: _,
+                binding_external_call,
             } = self;
             // NativeResolutionCompletion carries SelectedContextIdentities:
             // its query-local registry must never cross selected operations.
@@ -6579,11 +9352,12 @@ mod native_point_identity {
                 && call_application.registry_independent()
                 && dispatch_extensibility.registry_independent()
                 && exact_external_call.registry_independent()
+                && binding_external_call.registry_independent()
                 && external_callee_identity.registry_independent()
         }
     }
     fields!(
-        crate::analyzer::store::resolution_operation::native_units::ProjectedNativeModelMemberSelection,
+        brokk_bifrost_store::analyzer::store::resolution_operation::native_units::ProjectedNativeModelMemberSelection,
         native_target_count,
         candidates,
         complete,
@@ -6591,15 +9365,15 @@ mod native_point_identity {
         identityless_shapes
     );
     fields!(
-        crate::analyzer::store::resolution_operation::native_units::NativeInvocationShape,
+        brokk_bifrost_store::analyzer::store::resolution_operation::native_units::NativeInvocationShape,
         parameter_count,
         variadic
     );
     impl NativePointRegistryIndependent
-        for crate::analyzer::store::resolution_operation::native_units::NativeInvocationOutcome
+        for brokk_bifrost_store::analyzer::store::resolution_operation::native_units::NativeInvocationOutcome
     {
         fn registry_independent(&self) -> bool {
-            use crate::analyzer::store::resolution_operation::native_units::NativeInvocationContentCause;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::NativeInvocationContentCause;
             match self {
                 Self::NoApplicable
                 | Self::Ambiguous
@@ -6608,7 +9382,7 @@ mod native_point_identity {
         }
     }
     fields!(
-        crate::analyzer::store::resolution_operation::native_units::ProjectedNativeModelMember,
+        brokk_bifrost_store::analyzer::store::resolution_operation::native_units::ProjectedNativeModelMember,
         member,
         declaration,
         owner,
@@ -6631,21 +9405,37 @@ mod native_point_identity {
         ExactExternalCallProof,
         fixed_array_invocation,
         implicit_receiver,
+        ruby_is_static,
         unadmitted_receiver_deref,
         receiver_adjustments,
         canonical_callee,
         call_application,
         dispatch_extensibility,
         declaration_is_abstract,
+        declaration_only,
         parameter_count,
         source_jdk_artifact,
         python_runtime_artifact,
         python_formal_slots,
         python_model_manifest_sha256,
         external_member_identity,
+        receiver_passing_record,
         type_argument_bindings,
         receiver_result_discharges
     );
+    fields!(
+        crate::analyzer::semantic::ReceiverOnlyRecord,
+        pack_digest,
+        record_id,
+        mode
+    );
+    impl NativePointRegistryIndependent for crate::analyzer::semantic::ReceiverPassingMode {
+        fn registry_independent(&self) -> bool {
+            match self {
+                Self::Shared | Self::Mutable | Self::Owned => true,
+            }
+        }
+    }
     impl NativePointRegistryIndependent for crate::analyzer::semantic_model::ReceiverAdjustment {
         fn registry_independent(&self) -> bool {
             // This sealed key contains owned exact declaration strings and
@@ -6710,3 +9500,36 @@ mod native_point_identity {
 #[doc(hidden)]
 #[path = "owner_memo_tests.rs"]
 pub mod owner_memo_tests;
+
+#[cfg(test)]
+mod external_entitlement_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+    #[test]
+    #[hardwon(
+        "#15892: external entitlements admit only UBI; inactive and unsupported retain NoDefinition"
+    )]
+    fn admits_status() {
+        use RustClosedWorld::*;
+        for proof in [
+            ProvedExternalBoundary,
+            ModelBackedExternal,
+            ExactExternalCallable,
+        ] {
+            assert!(proof.admits(DefinitionLookupStatus::UnresolvableImportBoundary));
+            assert!(!proof.admits(DefinitionLookupStatus::NoDefinition));
+        }
+        for proof in [InactiveSelection, UnsupportedSurface] {
+            assert!(proof.admits(DefinitionLookupStatus::NoDefinition));
+            assert!(proof.admits(DefinitionLookupStatus::UnresolvableImportBoundary));
+        }
+        let answer = boundary_unchecked(
+            "unentitled".into(),
+            UnindexedClaim::external_boundary("dep", ClaimSubjectRole::Any),
+        );
+        assert_eq!(
+            hold_rust_answer_to_its_proof(answer).status,
+            DefinitionLookupStatus::Incomplete
+        );
+    }
+}

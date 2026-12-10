@@ -1,13 +1,13 @@
 use crate::inline_project::InlineTestProject;
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
+use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
+use brokk_bifrost_core::{analyzer::Language, cancellation::CancellationToken};
+use brokk_bifrost_csharp_analysis::analyzer::csharp::CSharpAdapter;
+use brokk_bifrost_store::analyzer::store::resolution_operation::{
     SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
     csharp_imports::{CSharpImportPrecedence, probe_imports},
 };
-use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
-use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
-use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, WorkspaceAnalyzer};
-use brokk_bifrost_core::{analyzer::Language, cancellation::CancellationToken};
-use brokk_bifrost_csharp_analysis::analyzer::csharp::CSharpAdapter;
+use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
 #[test]
 fn csharp_import_rules_join_real_scopes_and_activation() {
@@ -52,7 +52,7 @@ fn csharp_import_rules_join_real_scopes_and_activation() {
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
     let store = std::sync::Arc::clone(&context.store);
-    let _workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+    let _workspace = crate::engine_tests::build_resolution_workspace_for_test(
         fixture.project_dyn(),
         AnalyzerConfig::default(),
         context,
@@ -64,22 +64,23 @@ fn csharp_import_rules_join_real_scopes_and_activation() {
     let languages = [SelectedResolutionLanguage::with_epoch(
         "csharp",
         Language::CSharp,
-        brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
     )];
     let cancellation = CancellationToken::new();
     let project = fixture.project_dyn();
-    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
-        .open_selected_resolution_operation(
-            SelectedResolutionOperationInput::new(
-                project.as_ref(),
-                &workspace_id,
-                &snapshots,
-                &languages,
-                &[],
-            ),
-            &cancellation,
-        )
-        .unwrap()
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    project.as_ref(),
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &cancellation,
+            )
+            .unwrap()
     else {
         panic!("selected C# operation");
     };

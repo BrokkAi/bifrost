@@ -22,6 +22,7 @@ pub fn queries() -> impl Iterator<Item = &'static QueryRegistration> {
         queries::python::QUERIES,
         queries::csharp::QUERIES,
         queries::common::QUERIES,
+        queries::evidence::QUERIES,
     ]
     .into_iter()
     .flatten()

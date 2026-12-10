@@ -78,6 +78,15 @@ class ArtifactExtractionKindVariant1(StrEnum):
     RUBY_GEM_ARCHIVE = 'ruby_gem_archive'
 
 
+class BindingNameUnknownReason(StrEnum):
+    TARGET_UNRESOLVED = 'target_unresolved'
+    TARGET_UNNAMED = 'target_unnamed'
+    SOURCE_MAPPING_INEXACT = 'source_mapping_inexact'
+    BINDER_MISSING = 'binder_missing'
+    BINDER_AMBIGUOUS = 'binder_ambiguous'
+    SYNTAX_UNAVAILABLE = 'syntax_unavailable'
+
+
 class ChannelDirection(StrEnum):
     BIDIRECTIONAL = 'bidirectional'
     RECEIVE = 'receive'
@@ -108,6 +117,7 @@ class CodeQueryDiagnosticCode(StrEnum):
     NO_ENCLOSING_PROCEDURE = 'no_enclosing_procedure'
     SEMANTIC_CAPABILITY_UNSUPPORTED = 'semantic_capability_unsupported'
     SEMANTIC_ANALYSIS_PARTIAL = 'semantic_analysis_partial'
+    MODEL_TYPE_ID_CONFLICT = 'model_type_id_conflict'
     CALL_BINDING_DISPATCH_PARTIAL = 'call_binding_dispatch_partial'
     CALL_BINDING_SELECTOR_REJECTED = 'call_binding_selector_rejected'
     SEMANTIC_BUDGET_EXHAUSTED = 'semantic_budget_exhausted'
@@ -122,6 +132,7 @@ class CodeQueryDiagnosticCode(StrEnum):
     TYPESTATE_CAPABILITY_UNSUPPORTED = 'typestate_capability_unsupported'
     TYPESTATE_ANALYSIS_PARTIAL = 'typestate_analysis_partial'
     TYPESTATE_PROVIDER_FAILED = 'typestate_provider_failed'
+    TYPESTATE_BINDING_PLAN_BUDGET_EXHAUSTED = 'typestate_binding_plan_budget_exhausted'
     TYPESTATE_SOLVER_BUDGET_EXHAUSTED = 'typestate_solver_budget_exhausted'
     TYPESTATE_FINDING_BUDGET_EXHAUSTED = 'typestate_finding_budget_exhausted'
     TYPESTATE_WITNESS_TRUNCATED = 'typestate_witness_truncated'
@@ -179,7 +190,9 @@ class CodeQueryDiagnosticCode(StrEnum):
     USES_INDEXED_SOURCE_UNAVAILABLE = 'uses_indexed_source_unavailable'
     USES_TARGET_RANGE_UNAVAILABLE = 'uses_target_range_unavailable'
     EXECUTION_BUDGET_EXHAUSTED = 'execution_budget_exhausted'
+    RESOLUTION_BUDGET_EXHAUSTED = 'resolution_budget_exhausted'
     PIPELINE_BUDGET_EXHAUSTED = 'pipeline_budget_exhausted'
+    EXECUTION_MEMORY_BUDGET_EXHAUSTED = 'execution_memory_budget_exhausted'
     IMPORT_GRAPH_BUDGET_EXHAUSTED = 'import_graph_budget_exhausted'
     OCCURRENCE_ROLE_UNSUPPORTED = 'occurrence_role_unsupported'
     OCCURRENCE_RESOLUTION_INCOMPLETE = 'occurrence_resolution_incomplete'
@@ -222,6 +235,10 @@ class CodeQueryDiagnosticCode(StrEnum):
     CROSS_DOMAIN_CORRELATION_AMBIGUOUS = 'cross_domain_correlation_ambiguous'
     RESULT_LIMIT_REACHED = 'result_limit_reached'
     BROAD_QUERY = 'broad_query'
+    KIND_EXCLUDED_NAME = 'kind_excluded_name'
+    WHERE_PATTERN_MATCHED_NO_FILES = 'where_pattern_matched_no_files'
+    SEMANTIC_IR_STILL_PREPARING = 'semantic_ir_still_preparing'
+    SEMANTIC_IR_NOT_PREPARED = 'semantic_ir_not_prepared'
 
 
 class CodeQueryDiagnosticImpact(StrEnum):
@@ -254,6 +271,64 @@ class CodeQueryFlowStatus(StrEnum):
     SEMANTIC_CANCELLED = 'semantic_cancelled'
     SOLVER_CANCELLED = 'solver_cancelled'
     QUERY_CANCELLED = 'query_cancelled'
+
+
+class CodeQueryLockHold(StrEnum):
+    MUST = 'must'
+    MAY = 'may'
+    UNKNOWN = 'unknown'
+
+
+class CodeQueryLockHoldUnknown(StrEnum):
+    POISON_CALLBACK_UNPROVEN = 'poison_callback_unproven'
+    GUARD_RETURNED = 'guard_returned'
+    GUARD_STORED_IN_FIELD = 'guard_stored_in_field'
+    GUARD_STORED_IN_COLLECTION = 'guard_stored_in_collection'
+    GUARD_MOVED_INTO_CALL = 'guard_moved_into_call'
+    GUARD_MOVED_TO_ANOTHER_LOCAL = 'guard_moved_to_another_local'
+    GUARD_CAPTURED_BY_CLOSURE = 'guard_captured_by_closure'
+    RELEASE_MECHANISM_UNSUPPORTED = 'release_mechanism_unsupported'
+    TEMPORARY_GUARD_RELEASE_NOT_MODELED = 'temporary_guard_release_not_modeled'
+    RELEASE_ON_EDGE_NOT_MODELED = 'release_on_edge_not_modeled'
+    AMBIGUOUS_GUARD_RELEASE = 'ambiguous_guard_release'
+    GUARD_OWNER_REASSIGNED = 'guard_owner_reassigned'
+    GUARD_OWNER_BORROWED = 'guard_owner_borrowed'
+    GUARD_CARRIER_USED_OTHERWISE = 'guard_carrier_used_otherwise'
+    CONTROL_GAP = 'control_gap'
+    DISPATCH_UNPROVEN_LOCK_CANDIDATE = 'dispatch_unproven_lock_candidate'
+    LOCK_MODEL_INCOMPLETE = 'lock_model_incomplete'
+    PROJECTED_HEAP_PORT_NOT_MODELED = 'projected_heap_port_not_modeled'
+    CALLEE_RETURNS_LOCK_GUARD = 'callee_returns_lock_guard'
+    CALLEE_RETURN_TYPE_UNPROVEN = 'callee_return_type_unproven'
+
+
+class CodeQueryLockIdentityUnknown(StrEnum):
+    POISON_CALLBACK_UNPROVEN = 'poison_callback_unproven'
+    LOCK_IS_A_CALL_RESULT = 'lock_is_a_call_result'
+    LOCK_VALUE_HAS_NO_SINGLE_DEFINITION = 'lock_value_has_no_single_definition'
+    LOCK_PATH_USES_UNSUPPORTED_PROJECTION = 'lock_path_uses_unsupported_projection'
+    LOCK_BINDING_UNRESOLVED = 'lock_binding_unresolved'
+    PARAMETER_REASSIGNED = 'parameter_reassigned'
+    LOCAL_REASSIGNED = 'local_reassigned'
+    STATIC_REASSIGNED = 'static_reassigned'
+    LOCK_STATIC_DECLARATION_UNRESOLVED = 'lock_static_declaration_unresolved'
+    LOCK_FIELD_DECLARATION_UNRESOLVED = 'lock_field_declaration_unresolved'
+    PROJECTED_HEAP_PORT_NOT_MODELED = 'projected_heap_port_not_modeled'
+    CALLEE_RETURNS_LOCK_GUARD = 'callee_returns_lock_guard'
+    CALLEE_RETURN_TYPE_UNPROVEN = 'callee_return_type_unproven'
+
+
+class CodeQueryLockMode(StrEnum):
+    EXCLUSIVE = 'exclusive'
+    SHARED = 'shared'
+    UNKNOWN = 'unknown'
+
+
+class CodeQueryLockRootKind(StrEnum):
+    SELF = 'self'
+    PARAMETER = 'parameter'
+    LOCAL_BINDING = 'local-binding'
+    STATIC = 'static'
 
 
 class CodeQueryProgramPointBoundary(StrEnum):
@@ -343,6 +418,93 @@ class ConfigurationSourceKind(StrEnum):
     FRAMEWORK_BINDING = 'FrameworkBinding'
 
 
+class ConfigurationValueUnknownCause(StrEnum):
+    UNDECODABLE = 'undecodable'
+    UNRESOLVED_INTERPOLATION = 'unresolved_interpolation'
+
+
+class ContractCaseKind(StrEnum):
+    RETURN = 'return'
+    ERROR = 'error'
+    PANIC = 'panic'
+    UNDETERMINED = 'undetermined'
+
+
+class ContractConstructorIdentity(StrEnum):
+    EXACT = 'exact'
+    UNRESOLVED = 'unresolved'
+
+
+class ContractConstructorVariant(StrEnum):
+    OK = 'ok'
+    ERR = 'err'
+    SOME = 'some'
+    NONE = 'none'
+    OTHER = 'other'
+
+
+class ContractErrorConversion(StrEnum):
+    NONE = 'none'
+    OPTION_NONE = 'option_none'
+    RESIDUAL_CONVERSION_UNMODELED = 'residual_conversion_unmodeled'
+
+
+class ContractErrorOriginKind(StrEnum):
+    NONE = 'none'
+    EXPLICIT_ERR = 'explicit_err'
+    TRY_PROPAGATION = 'try_propagation'
+    PANIC_MACRO = 'panic_macro'
+    ASSERT_MACRO = 'assert_macro'
+    DEBUG_ASSERT_MACRO = 'debug_assert_macro'
+    NEVER_RETURNING_CALL = 'never_returning_call'
+    UNCLASSIFIED_RAISE = 'unclassified_raise'
+
+
+class ContractOperandFlow(StrEnum):
+    PROVEN = 'proven'
+    OPEN = 'open'
+
+
+class ContractOperandLeaf(StrEnum):
+    LITERAL = 'literal'
+    PARAMETER = 'parameter'
+    RECEIVER = 'receiver'
+    FIELD = 'field'
+    CALL_RESULT = 'call_result'
+    CONSTRUCTED = 'constructed'
+    BINDING = 'binding'
+    OPAQUE = 'opaque'
+
+
+class ContractOperandOpenReason(StrEnum):
+    MACRO_OPERAND_UNLOWERED = 'macro_operand_unlowered'
+    PREDICATE_NOT_IN_GUARDS = 'predicate_not_in_guards'
+    MACRO_VALUE = 'macro_value'
+    MUTABLE_BINDING = 'mutable_binding'
+    CONVERTED = 'converted'
+    DEREF = 'deref'
+    OPERATOR = 'operator'
+    INDEX = 'index'
+    REFERENCE = 'reference'
+    AGGREGATE_LITERAL = 'aggregate_literal'
+    CALL_RESULT_NOT_DESCRIBED = 'call_result_not_described'
+    PATTERN_BINDER = 'pattern_binder'
+    CLOSURE = 'closure'
+    AWAIT = 'await'
+    OPAQUE_PRODUCER = 'opaque_producer'
+    REACHING_UNAVAILABLE = 'reaching_unavailable'
+    ALTERNATIVE_DEFINITIONS = 'alternative_definitions'
+    LOOP_CARRIED = 'loop_carried'
+    RESIDUAL_CONVERSION = 'residual_conversion'
+    TRY_OPERAND_UNTRACED = 'try_operand_untraced'
+    NESTED_TRY_SUCCESS = 'nested_try_success'
+
+
+class ContractOperandProjection(StrEnum):
+    NONE = 'none'
+    TRY_SUCCESS = 'try_success'
+
+
 class ConversionUnknownVariant1(StrEnum):
     UNSUPPORTED_LANGUAGE = 'unsupported_language'
     UNRESOLVED_SIGNATURE = 'unresolved_signature'
@@ -369,6 +531,119 @@ class DerivationExecutionCause(StrEnum):
     BUDGET = 'budget'
     SNAPSHOT = 'snapshot'
     PROVIDER = 'provider'
+
+
+class FailureHandlerSelectionSchema(StrEnum):
+    NARROWED = 'narrowed'
+    OTHER = 'other'
+    UNKNOWN = 'unknown'
+    NOT_APPLICABLE = 'not_applicable'
+
+
+class FailureHandlerTryElseSchema(StrEnum):
+    YES = 'yes'
+    NO = 'no'
+    UNKNOWN = 'unknown'
+    NOT_APPLICABLE = 'not_applicable'
+
+
+class GuardedPathAsyncMode(StrEnum):
+    SYNC = 'sync'
+    AWAITED = 'awaited'
+    DEFERRED_CONSTRUCTION = 'deferred_construction'
+    DEFERRED_UNVERIFIED = 'deferred_unverified'
+
+
+class GuardedPathContinuationKind(StrEnum):
+    FALLTHROUGH = 'fallthrough'
+    RETURN = 'return'
+    RAISE = 'raise'
+    ERROR_PROPAGATION = 'error_propagation'
+    BREAK = 'break'
+    CONTINUE = 'continue'
+    AWAIT = 'await'
+    CLEANUP = 'cleanup'
+    DIVERGES = 'diverges'
+    UNKNOWN = 'unknown'
+
+
+class GuardedPathDirection(StrEnum):
+    OUTGOING = 'outgoing'
+    INCOMING = 'incoming'
+
+
+class GuardedPathEventKind(StrEnum):
+    CALL = 'call'
+    WRITE = 'write'
+    RETURN = 'return'
+    RAISE = 'raise'
+
+
+class GuardedPathFeasibility(StrEnum):
+    REPRESENTED_CFG_PATH = 'represented_cfg_path'
+    CONSTANT_PROVEN = 'constant_proven'
+
+
+class GuardedPathGuardKind(StrEnum):
+    CONDITION = 'condition'
+    PATTERN_TEST_OPAQUE = 'pattern_test_opaque'
+    SWITCH_CASE = 'switch_case'
+    SWITCH_FALLTHROUGH = 'switch_fallthrough'
+    MATCH_ARM_SELECTED = 'match_arm_selected'
+
+
+class GuardedPathHeldProofBasis(StrEnum):
+    POST_EVENT_USE = 'post_event_use'
+    UNRELEASED_ON_PREFIX_UNTIL_SCOPE_END = 'unreleased_on_prefix_until_scope_end'
+    OPEN = 'open'
+
+
+class GuardedPathHeldStatus(StrEnum):
+    PROVEN = 'proven'
+    OPEN = 'open'
+
+
+class GuardedPathOpenKind(StrEnum):
+    GUARDED_MATCH_DISPATCH_OPEN = 'guarded_match_dispatch_open'
+    SWITCH_FALLTHROUGH_OPEN = 'switch_fallthrough_open'
+    HELD_REPLACEMENT_UNMODELED = 'held_replacement_unmodeled'
+    HELD_FORGOTTEN_OWNER = 'held_forgotten_owner'
+    HELD_OWNERSHIP_ESCAPED = 'held_ownership_escaped'
+    HELD_TEMPORARY_LIFETIME_OPEN = 'held_temporary_lifetime_open'
+    HELD_PROJECTION_UNMODELED = 'held_projection_unmodeled'
+    LOOP_CROSS_ITERATION_HISTORY_OPEN = 'loop_cross_iteration_history_open'
+    MULTI_ENTRY_LOOP_OPEN = 'multi_entry_loop_open'
+    OMITTED_PREDECESSOR_OPEN = 'omitted_predecessor_open'
+    INCOMPLETE_DISPATCH = 'incomplete_dispatch'
+    INCOMPLETE_CALLERS = 'incomplete_callers'
+    UNRESOLVED_CONTINUATION = 'unresolved_continuation'
+    ASYNC_ACTIVATION_UNPROVEN = 'async_activation_unproven'
+    MACRO_IDENTITY_UNRESOLVED = 'macro_identity_unresolved'
+    WRITE_ORIGIN_UNCLASSIFIED = 'write_origin_unclassified'
+    RECURSION_CYCLE = 'recursion_cycle'
+    DEPTH_BOUND_REACHED = 'depth_bound_reached'
+    BUDGET_EXCEEDED = 'budget_exceeded'
+    SEMANTIC_GAP = 'semantic_gap'
+    MISSING_EVENT_LOCATION = 'missing_event_location'
+    HIDDEN_EXIT_OPEN = 'hidden_exit_open'
+    EXIT_OPERAND_OPEN = 'exit_operand_open'
+    OUTCOME_CONSTRUCTOR_UNRESOLVED = 'outcome_constructor_unresolved'
+    ASYNC_BODY_FLOW_OPEN = 'async_body_flow_open'
+
+
+class GuardedPathPriorOrdering(StrEnum):
+    ALWAYS_BEFORE_ON_REPRESENTED_GRAPH = 'always_before_on_represented_graph'
+    SAME_ITERATION_ORDER_PROVEN = 'same_iteration_order_proven'
+    PATH_PREFIX_ONLY = 'path_prefix_only'
+
+
+class GuardedPathRaiseCertainty(StrEnum):
+    EXPLICIT_THROW = 'explicit_throw'
+    UNCONDITIONAL_ON_ENTRY = 'unconditional_on_entry'
+    CONDITIONAL_ASSERTION = 'conditional_assertion'
+    CONDITIONAL_DEBUG_ASSERTION = 'conditional_debug_assertion'
+    CONDITIONAL_OUTPUT_WRITE_FAILURE = 'conditional_output_write_failure'
+    CONDITIONAL_CAPACITY_OVERFLOW = 'conditional_capacity_overflow'
 
 
 class IncompletenessVariant1(StrEnum):
@@ -400,6 +675,9 @@ class ParameterRole(StrEnum):
 
 
 class ProviderErrorKind(StrEnum):
+    BUDGET = 'budget'
+    MEMORY = 'memory'
+    INDEX_OVERFLOW = 'index_overflow'
     CANDIDATE_LOCATOR_REFUSAL = 'candidate_locator_refusal'
     SOURCE_ACCESS = 'source_access'
     SOURCE_ADMISSION_REFUSED = 'source_admission_refused'
@@ -438,6 +716,29 @@ class SemanticModelProof(StrEnum):
     PACK_FACT = 'pack_fact'
 
 
+class SemanticModelSymbolKind(StrEnum):
+    CLASS = 'class'
+    ANNOTATION = 'annotation'
+    DELEGATE = 'delegate'
+    INTERFACE = 'interface'
+    TRAIT = 'trait'
+    STRUCT = 'struct'
+    UNION = 'union'
+    ENUM = 'enum'
+    RECORD = 'record'
+    MODULE = 'module'
+    TYPE_ALIAS = 'type_alias'
+    CONSTRUCTOR = 'constructor'
+    METHOD = 'method'
+    FUNCTION = 'function'
+    FIELD = 'field'
+    PROPERTY = 'property'
+    CONSTANT = 'constant'
+    STATIC = 'static'
+    MACRO = 'macro'
+    EVENT = 'event'
+
+
 class TypeRefReferenceKind(StrEnum):
     LVALUE = 'lvalue'
     RVALUE = 'rvalue'
@@ -451,6 +752,7 @@ class WildcardVariance(StrEnum):
 
 @dataclass(frozen=True)
 class ArtifactExtraction:
+    'Artifact authority is carried by the production path, never authored JSON.'
     inputs: ArtifactExtractionInputsVariant1 | ArtifactExtractionInputsVariant2
     kind: ArtifactExtractionKindVariant1 | str
     verified_sysroot: list[VerifiedSysrootReceipt]
@@ -480,6 +782,7 @@ class ArtifactExtractionInputsVariant2:
 
 @dataclass(frozen=True)
 class CodeQueryAbsentMemberFinding:
+    'A member access whose receiver may hold a class that does not declare the\nmember. `origin_file`/`origin_range` name the site that introduced the\nclass; `caller` is the root procedure the propagation ran from;\n`witness_steps` counts the retained path steps.\n\n`proof` is `proven` when the receiver class set is fully known, and\n`conditional` when the class certainly reaches the access and lacks the\nmember while an allowed remainder stays open. Remainders may include other\nunclassified receiver values, listed global writes whose receiver and name\nare unbounded, or a declared parameter admitted by a single closed\nworkspace-class annotation. The row lists its `remainders` (empty for a\nproven row) and states the assumptions in `condition` as one plain sentence.'
     also_fails_at: list[str]
     caller: str
     class_: str
@@ -503,6 +806,7 @@ class CodeQueryAbsentMemberFinding:
 
 @dataclass(frozen=True)
 class CodeQueryAbsentMemberWitness:
+    'One bounded retained path (or an explicit unavailable marker) for an\nabsent-member finding. The finding itself remains independently Proven;\n`witness_status` describes only this evidence sidecar.'
     alternatives_truncated: bool
     evidence: CodeQuerySemanticEvidence
     finding_id: str
@@ -545,6 +849,8 @@ class CodeQueryAssignmentRelation:
     coverage: str
     id: str
     language: str
+    name: str | None
+    name_reason: BindingNameUnknownReason | None
     open_reasons: list[CodeQueryWriteLivenessOpenReasonVariant1 | CodeQueryWriteLivenessOpenReasonVariant2 | CodeQueryWriteLivenessOpenReasonVariant3 | CodeQueryWriteLivenessOpenReasonVariant4 | CodeQueryWriteLivenessOpenReasonVariant5 | CodeQueryWriteLivenessOpenReasonVariant6 | CodeQueryWriteLivenessOpenReasonVariant7 | CodeQueryWriteLivenessOpenReasonVariant8 | CodeQueryWriteLivenessOpenReasonVariant9 | CodeQueryWriteLivenessOpenReasonVariant10 | CodeQueryWriteLivenessOpenReasonVariant11 | CodeQueryWriteLivenessOpenReasonVariant12 | CodeQueryWriteLivenessOpenReasonVariant13]
     path: str
     procedure_id: str
@@ -569,6 +875,7 @@ class CodeQueryAssignmentRelation:
 
 @dataclass(frozen=True)
 class CodeQueryBinding:
+    'One name a scope introduces (#1474).'
     activation_end_byte: int
     activation_start_byte: int
     ast_id: str | None
@@ -601,6 +908,7 @@ class CodeQueryBinding:
 
 @dataclass(frozen=True)
 class CodeQueryBindingInitializerCall:
+    "One exact call on a binding initializer's result or method-receiver chain.\n\n`establishment_event_id` joins this relation to the establishing end of a\n`flow_relation`. `site_ast_id` reuses the content-scoped call identity\npublished by `call_effect` and `dispatch_target`, so policies can join the\ninitializer to its resolved API evidence without comparing procedure row\nidentifiers from different row domains."
     end_byte: int
     establishment_event_id: str
     id: str
@@ -620,9 +928,11 @@ class CodeQueryBindingInitializerCall:
 
 @dataclass(frozen=True)
 class CodeQueryBranchRelation:
+    'One ordered relation between arms of a structural `if`.'
     earlier_ordinal: int
     earlier_range: CodeQueryRange
     id: str
+    intervening_arms: int | None
     language: str
     later_ordinal: int
     later_range: CodeQueryRange
@@ -633,6 +943,7 @@ class CodeQueryBranchRelation:
     range: CodeQueryRange
     reason: str | None
     relation: str
+    run_start_ordinal: int | None
     verdict: str
     provenance: list[CodeQueryProvenance]
     provenance_truncated: bool
@@ -644,6 +955,7 @@ class CodeQueryBranchRelation:
 
 @dataclass(frozen=True)
 class CodeQueryBuildConfiguration:
+    "The build configuration one file is analyzed under, and the file's standing\nin it, as a query row (#9048).\n\nThe row separates two claims a platform-specific rule must not conflate.\n`os`, `arch` and `file_status` describe the configuration the analysis\nselected, which a host or a toolchain default may have chosen. `os_scope`\nand `arch_scope` describe the file's own constraint, independent of any\nhost: `any` is a platform-neutral file, which is never evidence that it is\nbuilt for one particular target."
     arch: str | None
     arch_scope: str
     arch_source: str | None
@@ -669,6 +981,7 @@ class CodeQueryBuildConfiguration:
 
 @dataclass(frozen=True)
 class CodeQueryBuildTarget:
+    'One artifact the build declares, as a query row (#2448).'
     build_file: str
     build_project_id: str | None
     completeness: str
@@ -702,6 +1015,7 @@ class CodeQueryCallArgument:
 
 @dataclass(frozen=True)
 class CodeQueryCallArgument2:
+    'One ordered argument inside one argument-list group.'
     argument_index: int
     group_id: str
     id: str
@@ -721,6 +1035,7 @@ class CodeQueryCallArgument2:
 
 @dataclass(frozen=True)
 class CodeQueryCallArgumentGroup:
+    'One ordered argument-list group of a call shape.'
     argument_count: int
     group_index: int
     id: str
@@ -738,6 +1053,7 @@ class CodeQueryCallArgumentGroup:
 
 @dataclass(frozen=True)
 class CodeQueryCallBinding:
+    'One normalized actual-to-formal binding of one exact call site (#2438).\n\nThe row bridges the two halves of Bifrost\'s call evidence: `site_id`,\n`group_id` and `argument_id` are the facts-arena call-shape identities, and\n`formal_index`/`formal_name` are what the shared formal-slot matcher bound\nthe actual to. A policy therefore reaches "the actual passed to formal\n`timeout` of this exact callable" by joining ids, never by comparing ranges\nor callee text.\n\nAt least one row exists per call shape. `terminal` marks the row that states\nthe call\'s status when no pair could be produced -- an unreadable shape, an\nunresolved or ambiguous callee, unrecorded formals, or a call that passes\nnothing at all. Zero rows is therefore never a claim that a call binds no\nargument.\n\n`mapping` is this row\'s own certainty and `coverage` is the whole call\'s\npartition coverage, repeated on every row so one row alone is enough to\nreject an exact-set claim over the call\'s arguments.'
     actual_count: int
     actual_index: int | None
     actual_name: str | None
@@ -819,6 +1135,7 @@ class CodeQueryCallBinding:
 
 @dataclass(frozen=True)
 class CodeQueryCallEffect:
+    'One source-derived direct effect of one exact call site (#2437).\n\nThe row states that an activated semantic-model pack declares `effect_id`\nfor the callee this call\'s dispatch answer named. Nothing about the effect\nis inferred from source text: `proof` and `coverage` are the dispatch\noracle\'s own words; `timing`, `certainty`, and pack provenance are the\nreviewed declaration\'s, while `execution_timing` composes that schedule\nwith the exact semantic call site.\n\nAt least one row exists per call site. `terminal` marks the row that states\nthe site\'s status when no declaration applies — a call whose callee nobody\nmodels, whose dispatch is open, or whose target identity could not be\nbuilt. Zero rows is therefore never a claim that a call has no effect.\n\n`coverage` is repeated on every row of the site, so one row alone is enough\nto reject an "this call performs no such effect" claim.'
     arm_count: int
     callee: CodeQueryDeclaration2 | None
     callee_symbol: str | None
@@ -853,6 +1170,7 @@ class CodeQueryCallEffect:
 
 @dataclass(frozen=True)
 class CodeQueryCallResult:
+    'One normal result port of one exact semantic call site.\n\n`site_id` joins back to the structural `call_shape` row. `call_id` keeps\npath-specialized semantic executions distinct, while `ordinal` and\n`value_id` expose the language-level result position and its procedure-local\nvalue identity for joins with state events.'
     call_id: str
     completeness: str
     id: str
@@ -876,6 +1194,7 @@ class CodeQueryCallResult:
 
 @dataclass(frozen=True)
 class CodeQueryCallResult2:
+    'One normal result port of one exact semantic call site.\n\n`site_id` joins back to the structural `call_shape` row. `call_id` keeps\npath-specialized semantic executions distinct, while `ordinal` and\n`value_id` expose the language-level result position and its procedure-local\nvalue identity for joins with state events.'
     call_id: str
     completeness: str
     id: str
@@ -897,6 +1216,7 @@ class CodeQueryCallResult2:
 
 @dataclass(frozen=True)
 class CodeQueryCallResultContract:
+    'One reviewed condition that must be established before a normal call result\nis valid to consume. A condition may be carried by another result or stated\ndirectly by `result_success_predicate`. At least one row exists per call\nshape; terminal rows carry no ordinals or predicates and state why no\ncontract was established.'
     arm_count: int
     callee: CodeQueryDeclaration2 | None
     callee_symbol: str | None
@@ -936,6 +1256,7 @@ class CodeQueryCallResultContract:
 
 @dataclass(frozen=True)
 class CodeQueryCallResultObligation:
+    'One exact call result-use obligation, or an explicit terminal row stating\nwhy the relation cannot close for this call.'
     arm_count: int
     coverage: str
     failure_predicate: str | None
@@ -967,6 +1288,7 @@ class CodeQueryCallResultObligation:
 
 @dataclass(frozen=True)
 class CodeQueryCallShape:
+    'The mandatory structured call-shape outcome row for one exact call site.\nGroup and argument rows may be empty, but this row always states the\ncall kind and how much of the shape the analyzer could see.'
     argument_count: int
     call_kind: str
     callee_bounds: list[str]
@@ -1027,6 +1349,7 @@ class CodeQueryCallSite:
 
 @dataclass(frozen=True)
 class CodeQueryCallableApplicability:
+    "One considered candidate's applicability to one call site (#1478 M3).\n\nOne row is one candidate the production resolver actually considered, with\nthe verdict the resolver's own applicability check produced. A refused\noverload keeps its row and its typed `reason`, which is what makes a losing\noverload evidence rather than an absence.\n\n`selected` and `verdict` are independent on purpose, and a policy must read\nboth. No language seam binds a candidate its own check refused, so the\nwrong-overload signal is the *absence* of a selected applicable candidate at\na site that considered some: zero winners means the resolver bound nothing\nand the site's `overload_selection` summary says `unresolved`. A row that is\n`selected` with an `unknown` verdict is a third state again -- the seam bound\nsomething no applicability check measured."
     candidate: CodeQueryCandidateRefVariant1 | CodeQueryCandidateRefVariant2 | CodeQueryCandidateRefVariant3 | CodeQueryCandidateRefVariant4 | CodeQueryCandidateRefVariant5 | CodeQueryCandidateRefVariant6 | CodeQueryCandidateRefVariant7
     failing_argument: int | None
     failing_conversion: str | None
@@ -1051,6 +1374,7 @@ class CodeQueryCallableApplicability:
 
 @dataclass(frozen=True)
 class CodeQueryCallableMetrics:
+    'Query-local structured metrics for one source-backed callable site.'
     callable_id: str | None
     cognitive_complexity: int | None
     coverage: str
@@ -1072,6 +1396,7 @@ class CodeQueryCallableMetrics:
 
 @dataclass(frozen=True)
 class CodeQueryCallableSignature:
+    'The mandatory row for one persisted signature entry of one declaration\n(#1478 M2).\n\nProjected from the analyzer\'s own `SignatureMetadata`, with a Python\nspecial-method contract derived from that declaration\'s prepared syntax.\nExactly one row exists per persisted entry, and a declaration whose\nlanguage publishes no metadata at all still gets one row whose `coverage`\nis `unrecorded` -- zero parameter rows can therefore never be read as a\nproven-empty parameter list. An overload set that shares one fully\nqualified name separates into one row per overload, distinguished by\n`ordinal`.\n\nA fact the adapter did not record is absent, never defaulted. The arity\nfields are absent when the language records no arity, and\n`receiver_contract` is absent when the adapter never inspected modifiers,\nbecause "not static" and "nobody looked" are different answers.'
     coverage: str
     declaration: CodeQueryDeclaration2
     declaration_only: bool
@@ -1110,6 +1435,7 @@ class CodeQueryCallableSignature:
 
 @dataclass(frozen=True)
 class CodeQueryCandidateHop:
+    "One exact hierarchy hop on one member candidate's route (#1477).\n\nOne row is one edge the production resolver's own member walk took, so a\ncandidate found at depth `n` contributes exactly `n` rows, numbered `0`\nthrough `n - 1`, contiguous, starting at the receiver's declared owner and\nterminating at the candidate's owner. A depth-zero (direct) candidate\ncontributes no row, and a candidate the resolver recorded without member\nattribution contributes none either. Zero rows is therefore never a claim\nthat no hierarchy was walked; the mandatory per-occurrence outcome is the\n`member_selection` summary's job, not this domain's."
     ast_id: str
     candidate_id: str
     end_byte: int
@@ -1218,6 +1544,7 @@ class CodeQueryCapture:
 
 @dataclass(frozen=True)
 class CodeQueryClassSetRow:
+    "One class atom that reached one member-access receiver when class-set\npropagation ran from the query's input procedure. `origin` is `workspace`\nfor a workspace class, `external` for a semantic-pack class, or\n`unknown:<reason>` for a value the engine could not classify; an unknown\norigin carries no `class`, and a row whose `status` is not `known` carries\nno proof."
     class_: str | None
     file: str
     guard_only: bool | None
@@ -1236,6 +1563,7 @@ class CodeQueryClassSetRow:
 
 @dataclass(frozen=True)
 class CodeQueryConfigurationFact:
+    'One authored configuration-document fact.\n\n`fact_id`, `parent_id`, and `value_id` are the document-scoped stable ids\nthe core model derives from format, node kind, and route, so an unrelated\nsibling edit cannot move them. `id` scopes that same identity to the\nworkspace row. `route` renders the exact ordered segments (key texts with\n`#<occurrence>` only on duplicates, zero-based indexes as integers) as a\nJSON array; it is a rendering, and `occurrence`/`index` carry the exact\nnumbers.'
     completeness: str
     directory: str
     end_byte: int
@@ -1257,6 +1585,7 @@ class CodeQueryConfigurationFact:
     start_byte: int
     value: str | None
     value_id: str | None
+    value_unknown_cause: ConfigurationValueUnknownCause | None
     provenance: list[CodeQueryProvenance]
     provenance_truncated: bool
 
@@ -1267,6 +1596,7 @@ class CodeQueryConfigurationFact:
 
 @dataclass(frozen=True)
 class CodeQueryConfigurationFact2:
+    'One authored configuration-document fact.\n\n`fact_id`, `parent_id`, and `value_id` are the document-scoped stable ids\nthe core model derives from format, node kind, and route, so an unrelated\nsibling edit cannot move them. `id` scopes that same identity to the\nworkspace row. `route` renders the exact ordered segments (key texts with\n`#<occurrence>` only on duplicates, zero-based indexes as integers) as a\nJSON array; it is a rendering, and `occurrence`/`index` carry the exact\nnumbers.'
     completeness: str
     directory: str
     end_byte: int
@@ -1288,10 +1618,38 @@ class CodeQueryConfigurationFact2:
     start_byte: int
     value: str | None
     value_id: str | None
+    value_unknown_cause: ConfigurationValueUnknownCause | None
 
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryConfigurationFact2:
         return _decode_code_query_configuration_fact2(data, 'CodeQueryConfigurationFact2')
+
+
+@dataclass(frozen=True)
+class CodeQueryContractCase:
+    alternatives: list[GuardedPathAlternatives]
+    case_id: str
+    collapsed_branches: list[GuardedPathCollapsedBranch]
+    complete: bool
+    exit: GuardedPathEvent
+    feasibility: GuardedPathFeasibility
+    guards: list[GuardedPathGuard]
+    kind: ContractCaseKind
+    loops: list[GuardedPathLoopSummary]
+    may_prior: list[GuardedPathMayPriorEvent]
+    open: list[GuardedPathOpenFrontier]
+    operands: list[ContractOperand]
+    origin: ContractErrorOrigin
+    outcome: ContractOutcome | None
+    prior: list[GuardedPathPriorEvent]
+    procedure: GuardedPathProcedureRef
+    route_count: int
+    provenance: list[CodeQueryProvenance]
+    provenance_truncated: bool
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryContractCase:
+        return _decode_code_query_contract_case(data, 'CodeQueryContractCase')
 
 
 @dataclass(frozen=True)
@@ -1315,6 +1673,7 @@ class CodeQueryControlEdge:
 
 @dataclass(frozen=True)
 class CodeQueryControlRelation:
+    'One control relation between two program points of one procedure (#2443).\n\n`source` and `target` are rendered inline for the same reason a flow\nrelation renders its endpoints: a relation is unreadable without knowing\nwhich two points it names. Their `id` fields are the same wire ids the\n`program_point` rows publish, which is what a policy joins on.\n\n`exit_partition` is not decoration. Postdominance and control dependence\nmean different things over different exit universes, and the derivation\ncomputes exactly one of them, so the row states which. Dominance,\nreachability and loop membership are forward claims that do not depend on\nthe exits; they carry the same label because they were computed over the\nsame single whole-procedure universe, never as a claim about exits.'
     certainty: str
     completeness: str
     controlling_edge_id: str | None
@@ -1339,6 +1698,7 @@ class CodeQueryControlRelation:
 
 @dataclass(frozen=True)
 class CodeQueryCppExpression:
+    'One AST-occurrence keyed C++ expression fact. Optional fields are unknown\nfor the selected syntax, never a negative claim.'
     array_extent: int | None
     array_is_reference: bool | None
     bit_field_anonymous: bool | None
@@ -1382,8 +1742,9 @@ class CodeQueryCppExpression:
 
 @dataclass(frozen=True)
 class CodeQueryCrossDomain:
+    'One row of a registered cross-domain operator.\n\n`domain` discriminates the row. A `correlated` row (from `correlate`)\ncarries one code row and one configuration fact that the named `relation`\nproved related, the `key` that related them, and a `binding` of `unique`\nor `ambiguous`. A `code` or `configuration` row (from `require_both`)\ncarries exactly one contributing input row and states nothing about any\nrow of the other domain. A dependency-configuration relation also preserves\nan unpaired `code` witness when configuration cannot establish mitigation.\nIts `mitigated` flag never claims runtime safety; original dependency identity,\nreviewed mapping and bounded effective evidence travel independently.\n\n`code` is a reference to the code row: its own `result_type`, exact\nlocation, and the identity fields its family carries. `configuration` is\nthe whole authored fact. `code_id` is a detail-independent identity of the\ncode row; `configuration_id` equals the `id` of the `configuration_fact`\nrow, so a policy can join on it. `path` and `range` anchor the row: the code row\nwhen one is carried, otherwise the configuration fact. `range` is absent\nonly when the anchor row has no source region of its own (a `file` row).'
     binding: str | None
-    code: CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89 | None
+    code: CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89 | CodeQueryResultRefVariant90 | CodeQueryResultRefVariant91 | CodeQueryResultRefVariant92 | CodeQueryResultRefVariant93 | None
     code_id: str | None
     code_path: str | None
     configuration: CodeQueryConfigurationFact2 | None
@@ -1452,6 +1813,7 @@ class CodeQueryDeclaration2:
 
 @dataclass(frozen=True)
 class CodeQueryDeclarationState:
+    'The state of one declaration: where it came from and what it must not be\nmistaken for (#1476).'
     ast_id: str | None
     config_gated: bool
     declaration_only: bool
@@ -1474,6 +1836,7 @@ class CodeQueryDeclarationState:
 
 @dataclass(frozen=True)
 class CodeQueryDecoratedParameter:
+    'One decorator application attached to one exact source parameter. The\noptional identities are intentional: an adapter can publish the\napplication and its source anchor while still being unable to prove a\nlexical import or semantic port. The status fields make that boundary\nexplicit rather than turning the row into a false negative.'
     annotation_artifact: JavaAnnotationArtifactVariant1 | JavaAnnotationArtifactVariant2 | JavaAnnotationArtifactVariant3 | None
     annotation_fq_name: str | None
     annotation_route: str | None
@@ -1521,6 +1884,7 @@ class CodeQueryDependencyCondition:
 
 @dataclass(frozen=True)
 class CodeQueryDependencyEvidence:
+    'A static dependency file fact. Ownership and exact version never imply\nenabled features, compilation, installation, loading or exploitability.'
     complete: bool
     conditions: list[CodeQueryDependencyCondition]
     declared_by: str | None
@@ -1548,6 +1912,7 @@ class CodeQueryDependencyEvidence:
 
 @dataclass(frozen=True)
 class CodeQueryDetachedTaskTransfer:
+    "One value transferred from a detached task's call site into its body."
     ast_id: str | None
     call_id: str
     call_point_id: str
@@ -1598,7 +1963,26 @@ class CodeQueryDiagnostic:
 
 
 @dataclass(frozen=True)
+class CodeQueryDirective:
+    'One JS/TS directive prologue element.'
+    directive: str
+    enclosing_callable_ast_id: str | None
+    id: str
+    language: str
+    path: str
+    range: CodeQueryRange
+    scope: str
+    provenance: list[CodeQueryProvenance]
+    provenance_truncated: bool
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryDirective:
+        return _decode_code_query_directive(data, 'CodeQueryDirective')
+
+
+@dataclass(frozen=True)
 class CodeQueryDispatchOutcome:
+    'The mandatory terminal row for one bounded-dispatch site (#1477 M4).\n\nExactly one row exists per input site. Target rows may be empty, but this\nrow always states the semantic outcome that produced that emptiness and\nwhether the retained target set is exhaustive. `coverage` is `exhaustive`\nonly when the workspace oracle itself reported exhaustive coverage across\nevery located call site and every target set; an unknown, unsupported,\nover-budget, or cancelled dispatch is never exhaustive, so a policy\ncompleteness gate turns an exact-set assertion over such a site unreliable\ninstead of clean.'
     call_site_count: int
     coverage: str
     exceeded_limit: str | None
@@ -1622,6 +2006,7 @@ class CodeQueryDispatchOutcome:
 
 @dataclass(frozen=True)
 class CodeQueryDispatchTarget:
+    "One bounded dispatch arm of one call site (#1477 M4).\n\nA row is either a materialized candidate (`boundary_kind` absent) or a\nboundary arm the oracle named a target for (`boundary_kind` present, and\nthe workspace holds no body to render). `proof` and `completeness` are the\noracle's own per-arm quality; `coverage` is the site's candidate coverage.\n`dispatch` is the honest conjunction of those three axes and never\nupgrades: it is `proven_dispatch` only for a proven, complete arm inside an\nexhaustive set, and `may_dispatch` otherwise. The three fields are kept\nseparate so an assertion can read either the conjunction or the exact axis\nthat made an arm open."
     boundary_kind: str | None
     boundary_reason: str | None
     completeness: str
@@ -1650,6 +2035,7 @@ class CodeQueryDispatchTarget:
 
 @dataclass(frozen=True)
 class CodeQueryEnclosingClosure:
+    'The innermost closure a call site is written in, when the call sits in a\nclosure nested in the enclosing declaration rather than in its own body.'
     callback: bool
     range: CodeQueryRange
 
@@ -1660,6 +2046,7 @@ class CodeQueryEnclosingClosure:
 
 @dataclass(frozen=True)
 class CodeQueryExhaustedBudget:
+    "Usage observed at a refusing admission, in that admission's budget scope."
     consumed: int
     limit: int
 
@@ -1670,6 +2057,7 @@ class CodeQueryExhaustedBudget:
 
 @dataclass(frozen=True)
 class CodeQueryExhaustedCharge:
+    'The exact charge one lane refused.'
     attempted: int
     limit: int
 
@@ -1680,6 +2068,7 @@ class CodeQueryExhaustedCharge:
 
 @dataclass(frozen=True)
 class CodeQueryExhaustedRoot:
+    'One root or file whose work stopped against a named limit.'
     budget: CodeQueryExhaustedBudget | None
     charge: CodeQueryExhaustedCharge | None
     feedback_iteration: int | None
@@ -1695,6 +2084,7 @@ class CodeQueryExhaustedRoot:
 
 @dataclass(frozen=True)
 class CodeQueryExport:
+    'One export declaration (#1476).'
     ast_id: str | None
     end_byte: int
     exported_name: str
@@ -1769,6 +2159,7 @@ class CodeQueryExpressionSite:
 
 @dataclass(frozen=True)
 class CodeQueryFailureHandlerState:
+    'One exact catch handler and its immediate body shape.'
     body_range: CodeQueryRange | None
     catch_ast_id: str
     caught_type: str | None
@@ -1782,7 +2173,9 @@ class CodeQueryFailureHandlerState:
     range: CodeQueryRange
     reason: str | None
     rethrow_kind: str | None
+    selection: FailureHandlerSelectionSchema
     throw_relation: str | None
+    try_has_else: FailureHandlerTryElseSchema
     verdict: str
     provenance: list[CodeQueryProvenance]
     provenance_truncated: bool
@@ -1794,6 +2187,7 @@ class CodeQueryFailureHandlerState:
 
 @dataclass(frozen=True)
 class CodeQueryFieldRead:
+    'One modeled read of a field declaration: a load event of the production\nsemantic IR whose member is the seed field.'
     completeness: str
     enclosing: str
     field_id: str
@@ -1816,6 +2210,7 @@ class CodeQueryFieldRead:
 
 @dataclass(frozen=True)
 class CodeQueryFieldWrite:
+    'One modeled write to a field declaration: a store event of the production\nsemantic IR whose member is the seed field.\n\n`site` is the whole write (`m.count = 1`, the initializer `count: 1`);\nits value is the stored value when that is a literal. `value_site` is the\nstored expression itself, with role `value`. It is present for `f: expr`,\nthe shorthand `Foo { f }` (the `f` identifier) and `m.f = expr`. It is\nabsent for a compound assignment (`m.count += 1`) and for a struct\nfunctional update (`..base`), where the stored value is not one source\nnode.'
     completeness: str
     enclosing: str
     field_id: str
@@ -1840,6 +2235,7 @@ class CodeQueryFieldWrite:
 
 @dataclass(frozen=True)
 class CodeQueryFieldWriteValue:
+    'Exact value written by one proven static-member assignment. The primary\nrange and text belong to the RHS expression; the other ranges retain the\nwrite relation without changing policy `matched-value` semantics.'
     assignment_ast_id: str
     assignment_range: CodeQueryRange
     completeness: str
@@ -2095,6 +2491,7 @@ class CodeQueryFlowPortSymbolVariant6:
 
 @dataclass(frozen=True)
 class CodeQueryFlowRelation:
+    'One flow relation between two state events of one procedure (#1480).\n\n`source` is always the establishment or kill end and `target` the read end.\nThe row carries no subject of its own: a `same_evaluation` row legitimately\nrelates two different subjects (a property write to a binding read).'
     certainty: str
     completeness: str
     generation: int
@@ -2158,6 +2555,7 @@ class CodeQueryFlowSelectorSymbolVariant5:
 
 @dataclass(frozen=True)
 class CodeQueryFlowSymbolSite:
+    'One stable source-backed locator used by a public value-flow symbol.\n\n`id` deliberately omits the workspace mount and every run-local dense ID.\nThe declaration path retains enough structure to distinguish anonymous or\nsame-named declarations that share a source range.'
     declaration: list[CodeQueryFlowDeclarationSegment]
     end_byte: int
     id: str
@@ -2242,6 +2640,7 @@ class CodeQueryFlowWitnessStepKindVariant3:
 
 @dataclass(frozen=True)
 class CodeQueryGeneratedDeclaration:
+    'One declaration a generation site materialized, with the literal naming\nargument that produced it — the multi-location half of generation\nevidence (#1476).'
     argument_end_byte: int
     argument_range: CodeQueryRange
     argument_start_byte: int
@@ -2254,6 +2653,7 @@ class CodeQueryGeneratedDeclaration:
 
 @dataclass(frozen=True)
 class CodeQueryGenerationSite:
+    'One construct that materializes declarations (#1476).'
     ast_id: str | None
     end_byte: int
     generated: list[CodeQueryGeneratedDeclaration]
@@ -2275,6 +2675,7 @@ class CodeQueryGenerationSite:
 
 @dataclass(frozen=True)
 class CodeQueryGuard:
+    'One normalized branch condition of one procedure (#2443 slice 2).\n\nThe row projects a `guard_facts` row of the semantic IR without deriving\nanything: the lowerer decided what the condition means, and this is that\ndecision made joinable. `point` is rendered inline for the same reason a\ncontrol relation renders its endpoints -- a guard is unreadable without the\ndecision it sits on -- and its `id` is the wire id a `program_point` row\npublishes.\n\nThe edge and target columns are the reason the row exists. A constant\ncondition keeps only one arm after lowering folds the other away, so the\nabsent columns are exactly the evidence that a branch could not execute;\nnothing else in the frozen artifact records it.'
     classes_value: int | None
     completeness: str
     constant: bool | None
@@ -2310,7 +2711,39 @@ class CodeQueryGuard:
 
 
 @dataclass(frozen=True)
+class CodeQueryGuardedPath:
+    "A family of routes to one event. `held` contains entries common to every\nmember; add the held entries of the selected arms recursively to recover a\nmember's held multiset. List position has no meaning.\n\nThe RQL fields `held_count_min` and `held_count_max` count Proven entries on\nthe member with the fewest and most, respectively. The row's `held.len()`\ncan be less than `held_count_min` when different arms hold different\nguards. For hazard rules,\npossibly held is `held_count_max > 0 || !complete`, and never held is\n`held_count_max == 0 && complete`.\n\n`open` covers each member's opens, with list details combined as sorted\nunions. Opens are ordered by kind and detail. For identical kind and detail\nthe location is the least normalized workspace-relative file and range,\nwith None before Some and forward slashes in file paths."
+    alternatives: list[GuardedPathAlternatives]
+    calls: list[GuardedPathCallFrame]
+    collapsed_branches: list[GuardedPathCollapsedBranch]
+    complete: bool
+    continuation: GuardedPathContinuation
+    depth: int
+    direction: GuardedPathDirection
+    entry: GuardedPathProcedureRef
+    event: GuardedPathEvent
+    feasibility: GuardedPathFeasibility
+    guards: list[GuardedPathGuard]
+    held: list[GuardedPathHeldValue]
+    loops: list[GuardedPathLoopSummary]
+    may_prior: list[GuardedPathMayPriorEvent]
+    open: list[GuardedPathOpenFrontier]
+    path_id: str
+    pivot: GuardedPathSiteRef | None
+    prior: list[GuardedPathPriorEvent]
+    procedure: GuardedPathProcedureRef
+    route_count: int
+    provenance: list[CodeQueryProvenance]
+    provenance_truncated: bool
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryGuardedPath:
+        return _decode_code_query_guarded_path(data, 'CodeQueryGuardedPath')
+
+
+@dataclass(frozen=True)
 class CodeQueryImportBinder:
+    'What an import binder contributes, as far as the adapter can state it.'
     alias: str | None
     boundary: str
     imported_name: str | None
@@ -2326,6 +2759,7 @@ class CodeQueryImportBinder:
 
 @dataclass(frozen=True)
 class CodeQueryJsxAttributeValue:
+    "One exact operand projected from a JSX attribute.\n\nThe row's `range` and `ast_id` belong to the normalized operand itself,\nnot to the enclosing attribute. This is the terminal contract consumed by\n`matched-value` policies."
     ast_id: str
     attribute_kind: str
     attribute_name: str | None
@@ -2351,6 +2785,7 @@ class CodeQueryJsxAttributeValue:
 
 @dataclass(frozen=True)
 class CodeQueryKeyedReadValue:
+    "One exact activation-aware runtime keyed read. Endpoint rows carry the\noracle's proof and completeness independently; a terminal row retains\ntyped exclusion or incompleteness when no endpoint can be published."
     active_model_set_hash: str | None
     behavior_id: str | None
     completeness: str
@@ -2383,6 +2818,7 @@ class CodeQueryKeyedReadValue:
 
 @dataclass(frozen=True)
 class CodeQueryLexicalScope:
+    'One lexical scope of a file (#1474).\n\n`ast_id` is absent for exactly one scope per file: the synthesized whole-file\nscope, which no grammar gives an arena node. Every other scope is a fact, so\nits `ast_id` joins with a structural capture over the same node.'
     ast_id: str | None
     end_byte: int
     id: str
@@ -2403,6 +2839,7 @@ class CodeQueryLexicalScope:
 
 @dataclass(frozen=True)
 class CodeQueryLiteralOccurrence:
+    'One scalar literal occurrence, with its nearest source-backed scope and\noptional structured call-argument context. Identity is absent when the\nlanguage adapter could not decode the selected literal completely.'
     argument_index: int | None
     coverage: str
     id: str
@@ -2421,6 +2858,89 @@ class CodeQueryLiteralOccurrence:
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryLiteralOccurrence:
         return _decode_code_query_literal_occurrence(data, 'CodeQueryLiteralOccurrence')
+
+
+@dataclass(frozen=True)
+class CodeQueryLock:
+    identity: CodeQueryLockIdentity
+    site: SiteContextView
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryLock:
+        return _decode_code_query_lock(data, 'CodeQueryLock')
+
+
+@dataclass(frozen=True)
+class CodeQueryLockControlGap:
+    'Original structured semantic gap retained for an unknown held state.'
+    capability: str
+    detail: str
+    kind: str
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryLockControlGap:
+        return _decode_code_query_lock_control_gap(data, 'CodeQueryLockControlGap')
+
+
+@dataclass(frozen=True)
+class CodeQueryLockHeld:
+    'A modeled lock at a selected call. Identities describe access paths and do\nnot, by themselves, prove object equality or disjointness.'
+    acquire_site: SiteContextView
+    cause: CodeQueryLockHeldCause | None
+    completeness: str
+    hold: CodeQueryLockHold
+    id: str
+    language: str
+    lock: CodeQueryLock
+    mode: CodeQueryLockMode
+    path: str
+    procedure_id: str
+    range: CodeQueryRange
+    site: SiteContextView
+    provenance: list[CodeQueryProvenance]
+    provenance_truncated: bool
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryLockHeld:
+        return _decode_code_query_lock_held(data, 'CodeQueryLockHeld')
+
+
+@dataclass(frozen=True)
+class CodeQueryLockHeldCause:
+    control_gap: CodeQueryLockControlGap | None
+    detail: str | None
+    kind: CodeQueryLockHoldUnknown
+    site: SiteContextView | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryLockHeldCause:
+        return _decode_code_query_lock_held_cause(data, 'CodeQueryLockHeldCause')
+
+
+@dataclass(frozen=True)
+class CodeQueryLockIdentity:
+    class_: str | None
+    inline: bool
+    path: list[str]
+    root: CodeQueryLockRoot | None
+    unknown_cause: CodeQueryLockIdentityUnknown | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryLockIdentity:
+        return _decode_code_query_lock_identity(data, 'CodeQueryLockIdentity')
+
+
+@dataclass(frozen=True)
+class CodeQueryLockRoot:
+    'The root kind is `self`, `parameter`, `local-binding`, or `static`.'
+    binding_end_byte: int | None
+    binding_start_byte: int | None
+    kind: CodeQueryLockRootKind
+    name: str
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryLockRoot:
+        return _decode_code_query_lock_root(data, 'CodeQueryLockRoot')
 
 
 @dataclass(frozen=True)
@@ -2492,6 +3012,7 @@ class CodeQueryLoopRelation:
 
 @dataclass(frozen=True)
 class CodeQueryMemberFamily:
+    "The mandatory terminal row for one member's canonical method family\n(#1477 M4).\n\nExactly one row exists per member input. Edge rows may be empty, and this\nrow is what says why: a `proven` family with no edge overrides and\nimplements nothing, a `no_family` member is one the language excludes\noutright (a constructor, a static method, a private method, or a\ndeclaration that is not a method), while `incomplete` and `unsupported`\nare honest failures that carry no family id. `coverage` is `exhaustive`\nonly for the two complete answers, so an exact-set assertion over an\nunproven member turns unreliable rather than clean."
     ancestor_coverage: str
     ancestor_reason: str | None
     capability: str
@@ -2524,6 +3045,7 @@ class CodeQueryMemberFamily:
 
 @dataclass(frozen=True)
 class CodeQueryMemberFamilyEdge:
+    "One typed edge of one member's method family (#1477 M4).\n\nForward rows (`overrides`, `implements`) are the analyzer's direct proof.\nInverse rows (`overridden_by`, `implemented_by`) are the bounded inversion\nof those same forward edges, never an independent resolution, so the *edge*\nround-trips: the same two declarations appear from either end, with the\nrelation reversed.\n\n`family_id` is the id of the row's own member, not of the edge. It matches\nfrom both ends whenever both members prove the same root closure -- an\noverride chain, for example. It differs when they do not, as when the\noverriding member also implements a second interface that declares the same\ncontract."
     completeness: str
     coverage: str
     family_id: str | None
@@ -2548,6 +3070,7 @@ class CodeQueryMemberFamilyEdge:
 
 @dataclass(frozen=True)
 class CodeQueryMemberSelection:
+    "The mandatory member-selection summary row for one reference occurrence,\nprojected from the production resolver's own candidate trace. The row\nexists even when the file records no trace for the occurrence, so an empty\ncandidate relation can never masquerade as a proven-empty selection."
     candidate_count: int
     coverage: str
     id: str
@@ -2624,7 +3147,9 @@ class CodeQueryMemberTargetAnalysis:
 
 @dataclass(frozen=True)
 class CodeQueryNilnessOperation:
+    'One source-backed pointer operation with its local scalar nilness fact.'
     ast_id: str | None
+    certainty: str
     coverage: str
     fact: str
     id: str
@@ -2648,6 +3173,7 @@ class CodeQueryNilnessOperation:
 
 @dataclass(frozen=True)
 class CodeQueryOccurrence:
+    'One classified identifier position.\n\n`ast_id` is the content-scoped identity of the underlying facts-arena node\nand is minted with the same recipe a structural capture uses, so string\nequality of two `ast_id`s *is* the correlation join between a capture and\nthe occurrence at that node. `id` additionally distinguishes the role, so a\nnode classified twice yields two addressable rows.'
     ast_id: str
     class_: str
     decoded_spelling: str | None
@@ -2661,7 +3187,7 @@ class CodeQueryOccurrence:
     raw_spelling: str
     role: str
     start_byte: int
-    target: CodeQueryOccurrenceTargetVariant1 | CodeQueryOccurrenceTargetVariant2 | CodeQueryOccurrenceTargetVariant3 | CodeQueryOccurrenceTargetVariant4 | CodeQueryOccurrenceTargetVariant5
+    target: CodeQueryOccurrenceTargetVariant1 | CodeQueryOccurrenceTargetVariant2 | CodeQueryOccurrenceTargetVariant3 | CodeQueryOccurrenceTargetVariant4 | CodeQueryOccurrenceTargetVariant5 | CodeQueryOccurrenceTargetVariant6
     provenance: list[CodeQueryProvenance]
     provenance_truncated: bool
 
@@ -2686,9 +3212,10 @@ class CodeQueryOccurrenceTargetVariant2:
 
 @dataclass(frozen=True)
 class CodeQueryOccurrenceTargetVariant3:
-    kind: str
-    name: str
-    range: CodeQueryRange
+    fq_name: str
+    id: str
+    kind: SemanticModelSymbolKind
+    semantic_model: SemanticModelProvenance
 
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryOccurrenceTargetVariant3:
@@ -2697,7 +3224,9 @@ class CodeQueryOccurrenceTargetVariant3:
 
 @dataclass(frozen=True)
 class CodeQueryOccurrenceTargetVariant4:
-    status: str
+    kind: str
+    name: str
+    range: CodeQueryRange
 
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryOccurrenceTargetVariant4:
@@ -2706,11 +3235,22 @@ class CodeQueryOccurrenceTargetVariant4:
 
 @dataclass(frozen=True)
 class CodeQueryOccurrenceTargetVariant5:
+    status: str
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryOccurrenceTargetVariant5:
+        return _decode_code_query_occurrence_target_variant5(data, 'CodeQueryOccurrenceTargetVariant5')
+
+
+@dataclass(frozen=True)
+class CodeQueryOccurrenceTargetVariant6:
+    "The consumer did not ask for this row's target, so none was attempted.\nDistinct from `unresolved`, which is a resolution outcome."
     pass
 
 
 @dataclass(frozen=True)
 class CodeQueryOverloadSelection:
+    "The mandatory overload-selection summary for one reference occurrence\n(#1478 M3).\n\nExactly one row exists per occurrence, always. `resolution` states the\nsite's outcome, and it is computed from the verdict counts alone: no\npermutation of the resolver's candidate order can change it, zero applicable\ncandidates stay `unresolved`, and several equally applicable winners stay\n`ambiguous` with every candidate row retained. Any candidate whose\napplicability nobody could decide, a language that does not report the\ncallable axis, and an occurrence with no trace at all all reach\n`unknown_shape`, so a policy completeness gate turns an exact-cardinality\nassertion over such a site unreliable instead of clean.\n\nThe site's argument-shape coverage is deliberately not repeated here: it is\nthe `call_shape` row's field, joined on the same `site_ast_id`."
     applicable_count: int
     considered_count: int
     id: str
@@ -2731,7 +3271,21 @@ class CodeQueryOverloadSelection:
 
 
 @dataclass(frozen=True)
+class CodeQueryPair:
+    'The complete native results participating in one keyed inner join.'
+    left: CodeQueryStructuralMatch | CodeQueryDeclaration | CodeQueryProcedure | CodeQueryProgramPoint | CodeQueryControlEdge | CodeQueryTypestateFinding | CodeQueryTypestateWitness | CodeQueryFlowEndpoint | CodeQueryFlowWitness | CodeQueryClassSetRow | CodeQueryAbsentMemberFinding | CodeQueryAbsentMemberWitness | CodeQueryTaintFinding | CodeQueryFile | CodeQueryDependencyEvidence | CodeQueryConfigurationFact | CodeQueryReferenceSite | CodeQueryCallSite | CodeQueryExpressionSite | CodeQueryJsxAttributeValue | CodeQueryReceiverAnalysis | CodeQueryMemberTargetAnalysis | CodeQueryReceiverOutcome | CodeQueryReceiverEvidence | CodeQueryPointsToCandidate | CodeQueryFieldWriteValue | CodeQueryFieldWrite | CodeQueryFieldRead | CodeQueryKeyedReadValue | CodeQueryCallShape | CodeQueryCallResult | CodeQueryCallArgumentGroup | CodeQueryCallArgument2 | CodeQueryCallBinding | CodeQueryCallEffect | CodeQueryCallResultContract | CodeQueryCallResultObligation | CodeQueryResultSubjectUse | CodeQueryResultContractUse | CodeQueryResultContractFailureUse | CodeQueryNilnessOperation | CodeQuerySwitchCoverage | CodeQueryAssignmentRelation | CodeQueryDetachedTaskTransfer | CodeQueryProcedureEffect | CodeQueryCallableSignature | CodeQueryLiteralOccurrence | CodeQueryCallableMetrics | CodeQuerySignatureParameter | CodeQueryDecoratedParameter | CodeQueryCallableApplicability | CodeQueryOverloadSelection | CodeQueryMemberSelection | CodeQueryDispatchOutcome | CodeQueryDispatchTarget | CodeQueryMemberFamily | CodeQueryMemberFamilyEdge | CodeQueryPythonHierarchyFact | CodeQueryOccurrence | CodeQueryLexicalScope | CodeQueryBinding | CodeQueryResolutionCandidate | CodeQueryCandidateHop | CodeQueryGenerationSite | CodeQueryExport | CodeQueryDeclarationState | CodeQueryReferenceEdge | CodeQueryStateEvent | CodeQueryBindingInitializerCall | CodeQueryFlowRelation | CodeQueryControlRelation | CodeQueryBranchRelation | CodeQueryLoopRelation | CodeQueryCppExpression | CodeQueryFailureHandlerState | CodeQueryStatementReachability | CodeQueryPendingCleanupFlow | CodeQueryPythonRuleFact | CodeQueryRustMarkerImpl | CodeQueryRustPointerFinding | CodeQueryGuard | CodeQueryLockHeld | CodeQueryRewritePath | CodeQueryQualifiedPath | CodeQueryPathSegment | CodeQuerySourceSet | CodeQueryBuildTarget | CodeQueryTopologyEdge | CodeQueryBuildConfiguration | CodeQueryCrossDomain | CodeQueryGuardedPath | CodeQueryContractCase | CodeQueryPair | CodeQueryDirective
+    right: CodeQueryStructuralMatch | CodeQueryDeclaration | CodeQueryProcedure | CodeQueryProgramPoint | CodeQueryControlEdge | CodeQueryTypestateFinding | CodeQueryTypestateWitness | CodeQueryFlowEndpoint | CodeQueryFlowWitness | CodeQueryClassSetRow | CodeQueryAbsentMemberFinding | CodeQueryAbsentMemberWitness | CodeQueryTaintFinding | CodeQueryFile | CodeQueryDependencyEvidence | CodeQueryConfigurationFact | CodeQueryReferenceSite | CodeQueryCallSite | CodeQueryExpressionSite | CodeQueryJsxAttributeValue | CodeQueryReceiverAnalysis | CodeQueryMemberTargetAnalysis | CodeQueryReceiverOutcome | CodeQueryReceiverEvidence | CodeQueryPointsToCandidate | CodeQueryFieldWriteValue | CodeQueryFieldWrite | CodeQueryFieldRead | CodeQueryKeyedReadValue | CodeQueryCallShape | CodeQueryCallResult | CodeQueryCallArgumentGroup | CodeQueryCallArgument2 | CodeQueryCallBinding | CodeQueryCallEffect | CodeQueryCallResultContract | CodeQueryCallResultObligation | CodeQueryResultSubjectUse | CodeQueryResultContractUse | CodeQueryResultContractFailureUse | CodeQueryNilnessOperation | CodeQuerySwitchCoverage | CodeQueryAssignmentRelation | CodeQueryDetachedTaskTransfer | CodeQueryProcedureEffect | CodeQueryCallableSignature | CodeQueryLiteralOccurrence | CodeQueryCallableMetrics | CodeQuerySignatureParameter | CodeQueryDecoratedParameter | CodeQueryCallableApplicability | CodeQueryOverloadSelection | CodeQueryMemberSelection | CodeQueryDispatchOutcome | CodeQueryDispatchTarget | CodeQueryMemberFamily | CodeQueryMemberFamilyEdge | CodeQueryPythonHierarchyFact | CodeQueryOccurrence | CodeQueryLexicalScope | CodeQueryBinding | CodeQueryResolutionCandidate | CodeQueryCandidateHop | CodeQueryGenerationSite | CodeQueryExport | CodeQueryDeclarationState | CodeQueryReferenceEdge | CodeQueryStateEvent | CodeQueryBindingInitializerCall | CodeQueryFlowRelation | CodeQueryControlRelation | CodeQueryBranchRelation | CodeQueryLoopRelation | CodeQueryCppExpression | CodeQueryFailureHandlerState | CodeQueryStatementReachability | CodeQueryPendingCleanupFlow | CodeQueryPythonRuleFact | CodeQueryRustMarkerImpl | CodeQueryRustPointerFinding | CodeQueryGuard | CodeQueryLockHeld | CodeQueryRewritePath | CodeQueryQualifiedPath | CodeQueryPathSegment | CodeQuerySourceSet | CodeQueryBuildTarget | CodeQueryTopologyEdge | CodeQueryBuildConfiguration | CodeQueryCrossDomain | CodeQueryGuardedPath | CodeQueryContractCase | CodeQueryPair | CodeQueryDirective
+    provenance: list[CodeQueryProvenance]
+    provenance_truncated: bool
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryPair:
+        return _decode_code_query_pair(data, 'CodeQueryPair')
+
+
+@dataclass(frozen=True)
 class CodeQueryPathSegment:
+    'One segment of one qualified path (#1475).'
     ast_id: str | None
     end_byte: int
     generic_arity: int | None
@@ -2756,6 +3310,7 @@ class CodeQueryPathSegment:
 
 @dataclass(frozen=True)
 class CodeQueryPendingCleanupFlow:
+    "One cleanup region's effect on a pending abrupt transfer."
     cleanup_id: str
     cleanup_kind: str
     coverage: str
@@ -2780,6 +3335,7 @@ class CodeQueryPendingCleanupFlow:
 
 @dataclass(frozen=True)
 class CodeQueryPointsToCandidate:
+    'One semantic points-to object candidate, kept separate from merged\nreceiver/type evidence so identity remains aligned with the oracle row.'
     candidate_index: int
     completeness: str
     coverage: str
@@ -2820,6 +3376,7 @@ class CodeQueryProcedure:
 
 @dataclass(frozen=True)
 class CodeQueryProcedureEffect:
+    "One effect attributed to one procedure, direct or transitive (#2437).\n\nComputed by a bounded deterministic fixpoint over the procedure's reachable\ncall graph, using the same dispatch answers `call_effect` publishes. The\nwitness columns are the source-backed chain from this procedure to the exact\ncall that carries the declared effect: `witness_site_id` is the first hop and\n`witness_effect_site_id` is the declaring call, and both are `call_shape`\nsite identities, so a reader joins them to `call_effect` by id.\n\nAt least one row exists per procedure, so zero rows is never a claim that a\nprocedure is effect-free. `coverage` states whether an absence of rows for a\ngiven effect is a proof or only a silence."
     certainty: str | None
     classification: str | None
     coverage: str
@@ -2888,7 +3445,7 @@ class CodeQueryProgramPointRef:
 @dataclass(frozen=True)
 class CodeQueryProvenance:
     branch: list[int]
-    seed: CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89
+    seed: CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89 | CodeQueryResultRefVariant90 | CodeQueryResultRefVariant91 | CodeQueryResultRefVariant92 | CodeQueryResultRefVariant93
     steps: list[CodeQueryProvenanceStep]
 
     @classmethod
@@ -2899,8 +3456,8 @@ class CodeQueryProvenance:
 @dataclass(frozen=True)
 class CodeQueryProvenanceStep:
     op: str
-    result: CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89
-    via: CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89 | None
+    result: CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89 | CodeQueryResultRefVariant90 | CodeQueryResultRefVariant91 | CodeQueryResultRefVariant92 | CodeQueryResultRefVariant93
+    via: CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89 | CodeQueryResultRefVariant90 | CodeQueryResultRefVariant91 | CodeQueryResultRefVariant92 | CodeQueryResultRefVariant93 | None
 
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryProvenanceStep:
@@ -2929,6 +3486,7 @@ class CodeQueryPythonHierarchyEndpointVariant2:
 
 @dataclass(frozen=True)
 class CodeQueryPythonHierarchyFact:
+    "One typed fact from Python's class hierarchy, C3 MRO, effective member or\noverride selection, or a selected override paired with its signature rows."
     ancestry_basis: PythonAncestryBasis
     base_branch_definition_count: int | None
     base_resolution: str | None
@@ -2984,6 +3542,7 @@ class CodeQueryPythonHierarchyFact:
 
 @dataclass(frozen=True)
 class CodeQueryPythonImportLeaf:
+    "One canonical import leaf in a Python import statement. This retains the\nparser's per-binding structure even when one AST statement imports several\nnames."
     alias: str | None
     binder_range: CodeQueryRange | None
     cycle_state: str | None
@@ -3008,6 +3567,7 @@ class CodeQueryPythonImportLeaf:
 
 @dataclass(frozen=True)
 class CodeQueryPythonImportSite:
+    'Parser-derived Python import facts attached by the opt-in\n`python_import_site` query step.'
     alias: str | None
     aliases: list[str]
     complete: bool
@@ -3039,6 +3599,7 @@ class CodeQueryPythonImportSite:
 
 @dataclass(frozen=True)
 class CodeQueryPythonRuleFact:
+    'One query-derived Python rule fact. `relation` selects which optional\ncolumns carry meaning; common source identity and proof/coverage columns\nremain available to every relation.'
     access_kind: str | None
     annotated: bool | None
     annotated_assignment: bool | None
@@ -3123,6 +3684,7 @@ class CodeQueryPythonRuleFact:
     returns_receiver: bool | None
     scope_is_public: bool | None
     scope_kind: str | None
+    script_module: str | None
     self_assignment: bool | None
     target_id: str | None
     terminal_elif_else: str | None
@@ -3141,6 +3703,7 @@ class CodeQueryPythonRuleFact:
 
 @dataclass(frozen=True)
 class CodeQueryQualifiedPath:
+    'One qualified-path chain (#1475): a linear sequence of segments the\ngrammar records, anchored at its terminal segment token.'
     ast_id: str
     end_byte: int
     id: str
@@ -3195,6 +3758,7 @@ class CodeQueryReceiverAnalysis:
 
 @dataclass(frozen=True)
 class CodeQueryReceiverEvidence:
+    'One typed receiver value retained for a site. Nested factory returns are\nflattened into a parent-linked chain instead of nested presentation data.'
     chain_hop: int
     completeness: str
     declaration_fq_name: str | None
@@ -3222,6 +3786,7 @@ class CodeQueryReceiverEvidence:
 
 @dataclass(frozen=True)
 class CodeQueryReceiverOutcome:
+    'The mandatory terminal row for one receiver/value analysis site. Evidence\nrows may be empty, but this row always states why and whether that absence\nis exhaustive.'
     analysis_kind: str
     candidate_count: int
     candidates_truncated: bool
@@ -3305,6 +3870,7 @@ class CodeQueryReceiverValueVariant6:
 
 @dataclass(frozen=True)
 class CodeQueryReferenceEdge:
+    "One canonical reference edge (#1479).\n\nThe same row shape whichever producer derived it: `provenance` says which\none did, and every classification the parity comparison depends on (kind,\nproof, usage kind, site class, owner relation) is an explicit field, never\ninferred from counts. `ast_id` is the site token's content-scoped AST\nidentity when the producer can address it as a facts-arena node; string\nequality with a capture's or occurrence's `ast_id` is the correlation join."
     ast_id: str | None
     edge_provenance: str
     enclosing_declaration: CodeQueryDeclaration2 | None
@@ -3359,6 +3925,7 @@ class CodeQueryReferenceSite:
 
 @dataclass(frozen=True)
 class CodeQueryRelatedSource:
+    "One source that explains a diagnostic's incompleteness."
     label: str
     source: CodeQuerySourceSpan
 
@@ -3369,6 +3936,7 @@ class CodeQueryRelatedSource:
 
 @dataclass(frozen=True)
 class CodeQueryResolutionCandidate:
+    'One candidate the resolver considered for one reference (#1474).\n\n`tier` is optional by construction: the shared outcome constructors receive\na bare candidate list and cannot name the tier that produced it, so an\nabsent tier means *unattributed*, never "the weakest tier".'
     applicability: str | None
     ast_id: str
     boundary: str
@@ -3402,7 +3970,7 @@ class CodeQueryResolutionCandidate:
 class CodeQueryResult:
     depth_bound_status: DepthBoundStatus | None
     diagnostics: list[CodeQueryDiagnostic]
-    results: list[CodeQueryStructuralMatch | CodeQueryDeclaration | CodeQueryProcedure | CodeQueryProgramPoint | CodeQueryControlEdge | CodeQueryTypestateFinding | CodeQueryTypestateWitness | CodeQueryFlowEndpoint | CodeQueryFlowWitness | CodeQueryClassSetRow | CodeQueryAbsentMemberFinding | CodeQueryAbsentMemberWitness | CodeQueryTaintFinding | CodeQueryFile | CodeQueryDependencyEvidence | CodeQueryConfigurationFact | CodeQueryReferenceSite | CodeQueryCallSite | CodeQueryExpressionSite | CodeQueryJsxAttributeValue | CodeQueryReceiverAnalysis | CodeQueryMemberTargetAnalysis | CodeQueryReceiverOutcome | CodeQueryReceiverEvidence | CodeQueryPointsToCandidate | CodeQueryFieldWriteValue | CodeQueryFieldWrite | CodeQueryFieldRead | CodeQueryKeyedReadValue | CodeQueryCallShape | CodeQueryCallResult | CodeQueryCallArgumentGroup | CodeQueryCallArgument2 | CodeQueryCallBinding | CodeQueryCallEffect | CodeQueryCallResultContract | CodeQueryCallResultObligation | CodeQueryResultSubjectUse | CodeQueryResultContractUse | CodeQueryResultContractFailureUse | CodeQueryNilnessOperation | CodeQuerySwitchCoverage | CodeQueryAssignmentRelation | CodeQueryDetachedTaskTransfer | CodeQueryProcedureEffect | CodeQueryCallableSignature | CodeQueryLiteralOccurrence | CodeQueryCallableMetrics | CodeQuerySignatureParameter | CodeQueryDecoratedParameter | CodeQueryCallableApplicability | CodeQueryOverloadSelection | CodeQueryMemberSelection | CodeQueryDispatchOutcome | CodeQueryDispatchTarget | CodeQueryMemberFamily | CodeQueryMemberFamilyEdge | CodeQueryPythonHierarchyFact | CodeQueryOccurrence | CodeQueryLexicalScope | CodeQueryBinding | CodeQueryResolutionCandidate | CodeQueryCandidateHop | CodeQueryGenerationSite | CodeQueryExport | CodeQueryDeclarationState | CodeQueryReferenceEdge | CodeQueryStateEvent | CodeQueryBindingInitializerCall | CodeQueryFlowRelation | CodeQueryControlRelation | CodeQueryBranchRelation | CodeQueryLoopRelation | CodeQueryCppExpression | CodeQueryFailureHandlerState | CodeQueryStatementReachability | CodeQueryPendingCleanupFlow | CodeQueryPythonRuleFact | CodeQueryRustMarkerImpl | CodeQueryRustPointerFinding | CodeQueryGuard | CodeQueryRewritePath | CodeQueryQualifiedPath | CodeQueryPathSegment | CodeQuerySourceSet | CodeQueryBuildTarget | CodeQueryTopologyEdge | CodeQueryBuildConfiguration | CodeQueryCrossDomain]
+    results: list[CodeQueryStructuralMatch | CodeQueryDeclaration | CodeQueryProcedure | CodeQueryProgramPoint | CodeQueryControlEdge | CodeQueryTypestateFinding | CodeQueryTypestateWitness | CodeQueryFlowEndpoint | CodeQueryFlowWitness | CodeQueryClassSetRow | CodeQueryAbsentMemberFinding | CodeQueryAbsentMemberWitness | CodeQueryTaintFinding | CodeQueryFile | CodeQueryDependencyEvidence | CodeQueryConfigurationFact | CodeQueryReferenceSite | CodeQueryCallSite | CodeQueryExpressionSite | CodeQueryJsxAttributeValue | CodeQueryReceiverAnalysis | CodeQueryMemberTargetAnalysis | CodeQueryReceiverOutcome | CodeQueryReceiverEvidence | CodeQueryPointsToCandidate | CodeQueryFieldWriteValue | CodeQueryFieldWrite | CodeQueryFieldRead | CodeQueryKeyedReadValue | CodeQueryCallShape | CodeQueryCallResult | CodeQueryCallArgumentGroup | CodeQueryCallArgument2 | CodeQueryCallBinding | CodeQueryCallEffect | CodeQueryCallResultContract | CodeQueryCallResultObligation | CodeQueryResultSubjectUse | CodeQueryResultContractUse | CodeQueryResultContractFailureUse | CodeQueryNilnessOperation | CodeQuerySwitchCoverage | CodeQueryAssignmentRelation | CodeQueryDetachedTaskTransfer | CodeQueryProcedureEffect | CodeQueryCallableSignature | CodeQueryLiteralOccurrence | CodeQueryCallableMetrics | CodeQuerySignatureParameter | CodeQueryDecoratedParameter | CodeQueryCallableApplicability | CodeQueryOverloadSelection | CodeQueryMemberSelection | CodeQueryDispatchOutcome | CodeQueryDispatchTarget | CodeQueryMemberFamily | CodeQueryMemberFamilyEdge | CodeQueryPythonHierarchyFact | CodeQueryOccurrence | CodeQueryLexicalScope | CodeQueryBinding | CodeQueryResolutionCandidate | CodeQueryCandidateHop | CodeQueryGenerationSite | CodeQueryExport | CodeQueryDeclarationState | CodeQueryReferenceEdge | CodeQueryStateEvent | CodeQueryBindingInitializerCall | CodeQueryFlowRelation | CodeQueryControlRelation | CodeQueryBranchRelation | CodeQueryLoopRelation | CodeQueryCppExpression | CodeQueryFailureHandlerState | CodeQueryStatementReachability | CodeQueryPendingCleanupFlow | CodeQueryPythonRuleFact | CodeQueryRustMarkerImpl | CodeQueryRustPointerFinding | CodeQueryGuard | CodeQueryLockHeld | CodeQueryRewritePath | CodeQueryQualifiedPath | CodeQueryPathSegment | CodeQuerySourceSet | CodeQueryBuildTarget | CodeQueryTopologyEdge | CodeQueryBuildConfiguration | CodeQueryCrossDomain | CodeQueryGuardedPath | CodeQueryContractCase | CodeQueryPair | CodeQueryDirective]
     session_subset: SubsetCoverage | None
     truncated: bool
 
@@ -3413,6 +3981,7 @@ class CodeQueryResult:
 
 @dataclass(frozen=True)
 class CodeQueryResultContractFailureUse:
+    'One structured value consumed inside an exact reviewed failure arm.'
     acquisition_id: str
     acquisition_site_ast_id: str
     acquisition_site_id: str
@@ -3451,6 +4020,7 @@ class CodeQueryResultContractFailureUse:
 
 @dataclass(frozen=True)
 class CodeQueryResultContractUse:
+    'One exact operation on a protected result, anchored at the operation rather\nthan at the call that acquired the result.'
     acquisition_id: str
     acquisition_predicate: str | None
     acquisition_site_ast_id: str
@@ -4514,9 +5084,9 @@ class CodeQueryResultRefVariant75:
 
 @dataclass(frozen=True)
 class CodeQueryResultRefVariant76:
+    hold: str
     id: str
     path: str
-    predicate: str
     procedure_id: str
     range: CodeQueryRange
 
@@ -4527,10 +5097,10 @@ class CodeQueryResultRefVariant76:
 
 @dataclass(frozen=True)
 class CodeQueryResultRefVariant77:
-    domain: str
     id: str
-    outcome: str
     path: str
+    predicate: str
+    procedure_id: str
     range: CodeQueryRange
 
     @classmethod
@@ -4540,9 +5110,11 @@ class CodeQueryResultRefVariant77:
 
 @dataclass(frozen=True)
 class CodeQueryResultRefVariant78:
+    domain: str
     id: str
-    name: str
+    outcome: str
     path: str
+    range: CodeQueryRange
 
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryResultRefVariant78:
@@ -4551,6 +5123,7 @@ class CodeQueryResultRefVariant78:
 
 @dataclass(frozen=True)
 class CodeQueryResultRefVariant79:
+    "A topology row's reference names the build file that justifies it and\ncarries no range: the build readers derive a declaration from a build\nmodel, not from a byte span, so a range here would be invented."
     id: str
     name: str
     path: str
@@ -4575,11 +5148,9 @@ class CodeQueryResultRefVariant8:
 
 @dataclass(frozen=True)
 class CodeQueryResultRefVariant80:
-    from_name: str
     id: str
+    name: str
     path: str
-    scope: str
-    to_name: str
 
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryResultRefVariant80:
@@ -4588,9 +5159,11 @@ class CodeQueryResultRefVariant80:
 
 @dataclass(frozen=True)
 class CodeQueryResultRefVariant81:
-    configuration_id: str
+    from_name: str
     id: str
     path: str
+    scope: str
+    to_name: str
 
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryResultRefVariant81:
@@ -4599,11 +5172,10 @@ class CodeQueryResultRefVariant81:
 
 @dataclass(frozen=True)
 class CodeQueryResultRefVariant82:
-    ast_id: str
+    'A build-configuration row is about its whole file, so like the\ntopology rows it carries no range.'
+    configuration_id: str
     id: str
     path: str
-    range: CodeQueryRange
-    segment_count: int
 
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryResultRefVariant82:
@@ -4612,12 +5184,11 @@ class CodeQueryResultRefVariant82:
 
 @dataclass(frozen=True)
 class CodeQueryResultRefVariant83:
-    ast_id: str | None
+    ast_id: str
     id: str
-    ordinal: int
     path: str
     range: CodeQueryRange
-    text: str
+    segment_count: int
 
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryResultRefVariant83:
@@ -4628,9 +5199,10 @@ class CodeQueryResultRefVariant83:
 class CodeQueryResultRefVariant84:
     ast_id: str | None
     id: str
-    kind: str
+    ordinal: int
     path: str
     range: CodeQueryRange
+    text: str
 
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryResultRefVariant84:
@@ -4639,9 +5211,9 @@ class CodeQueryResultRefVariant84:
 
 @dataclass(frozen=True)
 class CodeQueryResultRefVariant85:
-    exported_name: str
-    form: str
+    ast_id: str | None
     id: str
+    kind: str
     path: str
     range: CodeQueryRange
 
@@ -4652,10 +5224,11 @@ class CodeQueryResultRefVariant85:
 
 @dataclass(frozen=True)
 class CodeQueryResultRefVariant86:
-    fq_name: str
+    exported_name: str
+    form: str
     id: str
-    origin: str
     path: str
+    range: CodeQueryRange
 
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryResultRefVariant86:
@@ -4664,7 +5237,9 @@ class CodeQueryResultRefVariant86:
 
 @dataclass(frozen=True)
 class CodeQueryResultRefVariant87:
+    fq_name: str
     id: str
+    origin: str
     path: str
 
     @classmethod
@@ -4674,10 +5249,8 @@ class CodeQueryResultRefVariant87:
 
 @dataclass(frozen=True)
 class CodeQueryResultRefVariant88:
-    fact_id: str
     id: str
     path: str
-    range: CodeQueryRange
 
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryResultRefVariant88:
@@ -4686,11 +5259,10 @@ class CodeQueryResultRefVariant88:
 
 @dataclass(frozen=True)
 class CodeQueryResultRefVariant89:
-    domain: str
+    fact_id: str
     id: str
-    operator: str
     path: str
-    range: CodeQueryRange | None
+    range: CodeQueryRange
 
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryResultRefVariant89:
@@ -4713,7 +5285,56 @@ class CodeQueryResultRefVariant9:
 
 
 @dataclass(frozen=True)
+class CodeQueryResultRefVariant90:
+    domain: str
+    id: str
+    operator: str
+    path: str
+    range: CodeQueryRange | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryResultRefVariant90:
+        return _decode_code_query_result_ref_variant90(data, 'CodeQueryResultRefVariant90')
+
+
+@dataclass(frozen=True)
+class CodeQueryResultRefVariant91:
+    case_id: str
+    kind: ContractCaseKind
+    path: str | None
+    range: CodeQueryRange | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryResultRefVariant91:
+        return _decode_code_query_result_ref_variant91(data, 'CodeQueryResultRefVariant91')
+
+
+@dataclass(frozen=True)
+class CodeQueryResultRefVariant92:
+    event_kind: GuardedPathEventKind
+    path: str | None
+    path_id: str
+    range: CodeQueryRange | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryResultRefVariant92:
+        return _decode_code_query_result_ref_variant92(data, 'CodeQueryResultRefVariant92')
+
+
+@dataclass(frozen=True)
+class CodeQueryResultRefVariant93:
+    id: str
+    path: str
+    range: CodeQueryRange
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryResultRefVariant93:
+        return _decode_code_query_result_ref_variant93(data, 'CodeQueryResultRefVariant93')
+
+
+@dataclass(frozen=True)
 class CodeQueryResultSubjectAssignment:
+    'Public projection of one exact typed Java assignment-conversion witness.\nThe IDs identify resolver-proven source and target reference types; the\nassignment itself remains scoped to the source digest.'
     assignment: CodeQueryRange
     conversion: str
     source_digest: str
@@ -4728,6 +5349,7 @@ class CodeQueryResultSubjectAssignment:
 
 @dataclass(frozen=True)
 class CodeQueryResultSubjectUse:
+    'One receiver observation linked to a normal call-result reference subject,\nor a typed open row explaining why that link could not be established.\n\n`subject_id` identifies a non-repeatable normal-result occurrence and its\nproven copies. It is not a runtime object identity: the result may be null,\nand different subjects may still refer to the same object.'
     artifact_id: str | None
     completeness: str
     conversion_witnesses: list[CodeQueryResultSubjectAssignment]
@@ -4756,6 +5378,7 @@ class CodeQueryResultSubjectUse:
 
 @dataclass(frozen=True)
 class CodeQueryRewritePath:
+    'One bounded chase through one declared finite rewrite domain (#1480).\n\nThe row states its own bound and its own work, so a reader can check the\nclaim: `declared_bound` is the size of the finite state space the domain\nwalks (not an arbitrary cap), and `steps` is the ordered derivation that\nbound governs.\n\nThe three outcomes mean different things. `converged` carries the\n`fixed_point` the chase stopped on. `cycle` carries the ordered `witness`\nwhose last state repeats its first and closes the loop -- a concrete\ncounterexample. `exceeded_budget` carries only `explored`: it is absence of\nevidence, never a proven cycle and never a clean convergence.'
     completeness: str
     declared_bound: int
     domain: str
@@ -4784,6 +5407,7 @@ class CodeQueryRewritePath:
 
 @dataclass(frozen=True)
 class CodeQueryRewriteStep:
+    'One step of a bounded rewrite chase (#1480).\n\n`state_key` is the *semantic* state the cycle check keys on, which is not\nthe rewritten object: the object usually grows every hop and can never\nrepeat, so keying on it would never detect a cycle.'
     input: str
     output: str
     rule: str
@@ -4796,6 +5420,7 @@ class CodeQueryRewriteStep:
 
 @dataclass(frozen=True)
 class CodeQueryRustMarkerImpl:
+    'One query-local impl parameter and its exact source anchor.'
     bounds: list[str]
     bounds_proof: str
     completeness: str
@@ -4838,6 +5463,7 @@ class CodeQueryRustMarkerUse:
 
 @dataclass(frozen=True)
 class CodeQueryRustPointerFinding:
+    'A source-backed Rust raw-pointer safety result derived from the shared\npointer-provenance solver.'
     access_kind: str
     access_width: str | None
     bounds: str
@@ -4879,6 +5505,7 @@ class CodeQuerySemanticEvidence:
 
 @dataclass(frozen=True)
 class CodeQuerySignatureParameter:
+    "One ordered declared parameter of one callable signature (#1478 M2).\n\n`range` is the *declaration's* range, because the persisted contract\nanchors a parameter only inside the rendered signature label; that anchor is\npublished as `label_start_byte`/`label_end_byte` under its own name so it is\nnever mistaken for a file offset."
     declared_type: str | None
     id: str
     label: str
@@ -4900,6 +5527,7 @@ class CodeQuerySignatureParameter:
 
 @dataclass(frozen=True)
 class CodeQuerySourceSet:
+    'One compilation input set the build declares, as a query row (#2448).\n\nThe row is reached from a file through `source_set_of`, so its existence is\nitself the statement "the build says this file compiles here". A file no\nbuild file claims produces no row and an explicit diagnostic; it never\nproduces a row derived from the file\'s path.'
     build_file: str
     completeness: str
     id: str
@@ -4925,6 +5553,7 @@ class CodeQuerySourceSite:
 
 @dataclass(frozen=True)
 class CodeQuerySourceSpan:
+    'An exact workspace-relative source span shared by query diagnostics and evidence.'
     end_byte: int
     path: str
     range: CodeQueryRange
@@ -4958,6 +5587,7 @@ class CodeQueryStableOwnerCandidateVariant2:
 
 @dataclass(frozen=True)
 class CodeQueryStateEvent:
+    'One flow-sensitive state event (#1480): an establishment, kill, or read of\na binding or of a property of a canonical binding base, anchored to a\nprogram point of the production control-flow graph.\n\n`completeness` and `uncovered_axes` travel on every row rather than on the\nresponse alone, so a row that survives a filter still states whether its\nderivation answered the axis it belongs to. Source order and containment are\nnever evidence for anything on this row.'
     ast_id: str | None
     completeness: str
     end_byte: int
@@ -4987,6 +5617,7 @@ class CodeQueryStateEvent:
 
 @dataclass(frozen=True)
 class CodeQueryStateEventRef:
+    'One end of a flow relation, rendered inline so the relation is readable\nwithout a second query (#1480).'
     ast_id: str | None
     event_class: str
     id: str
@@ -5004,6 +5635,7 @@ class CodeQueryStateEventRef:
 
 @dataclass(frozen=True)
 class CodeQueryStatementReachability:
+    'One exact Java syntax statement and its procedure entry reachability.'
     id: str
     language: str
     path: str
@@ -5048,6 +5680,7 @@ class CodeQueryStructuralMatch:
 
 @dataclass(frozen=True)
 class CodeQuerySwitchCoverage:
+    'One structured switch with the coverage conclusion justified by its\nadapter-published selector and case facts.'
     ast_id: str | None
     case_count: int
     default_present: bool
@@ -5075,6 +5708,7 @@ class CodeQuerySwitchCoverage:
 
 @dataclass(frozen=True)
 class CodeQueryTaintFinding:
+    'Diagnostic-neutral public projection of one retained taint finding.\n\nFlow witness steps deliberately reuse [`CodeQueryFlowWitnessStep`]; this\nenvelope adds only taint-specific aggregation that a flow endpoint cannot\nrepresent.'
     ambiguous: bool
     evidence: CodeQuerySemanticEvidence
     id: str
@@ -5098,6 +5732,7 @@ class CodeQueryTaintFinding:
 
 @dataclass(frozen=True)
 class CodeQueryTaintOrigin:
+    'One bounded source occurrence contributing to an aggregated taint sink.'
     event_id: str
     id: str
     labels: list[str]
@@ -5110,6 +5745,7 @@ class CodeQueryTaintOrigin:
 
 @dataclass(frozen=True)
 class CodeQueryTaintWitness:
+    'One bounded witness owned by an aggregated taint finding.\n\nSteps reuse the source-backed flow witness representation. The envelope is\ntaint-specific because one finding can aggregate several origins and is not\nitself a registered value-flow endpoint.'
     alternatives_truncated: bool
     evidence: CodeQuerySemanticEvidence
     finding_id: str
@@ -5132,6 +5768,7 @@ class CodeQueryTaintWitness:
 
 @dataclass(frozen=True)
 class CodeQueryTopologyEdge:
+    'One dependency the build declares between two targets of this workspace\n(#2448).\n\n`from_id` and `to_id` are `build_target` row ids, so an architecture rule\nrelates two targets by id equality rather than by comparing names it read\nout of two different places. The names travel too, because the rule an\nauthor writes names the target the build names.'
     build_file: str
     completeness: str
     from_id: str
@@ -5380,6 +6017,7 @@ class CodeQueryWriteLivenessOpenReasonVariant9:
 
 @dataclass(frozen=True)
 class ConfigurationContribution:
+    'One value supplied for a structural configuration route.'
     evidence: ConfigurationEvidenceIdentity
     key: ConfigurationResolutionKey
     layer: str
@@ -5393,6 +6031,7 @@ class ConfigurationContribution:
 
 @dataclass(frozen=True)
 class ConfigurationEvidenceIdentity:
+    'The provider and immutable version that support a supplied value.'
     provider: str
     source: str
     version: str
@@ -5404,6 +6043,7 @@ class ConfigurationEvidenceIdentity:
 
 @dataclass(frozen=True)
 class ConfigurationPrecedenceEdge:
+    'A directed, explicit lower-to-higher precedence relation.'
     explanation: ConfigurationPrecedenceExplanation
     higher: str
     lower: str
@@ -5433,6 +6073,7 @@ class ConfigurationResolutionCompletenessVariant2Incomplete:
 
 @dataclass(frozen=True)
 class ConfigurationResolutionKey:
+    'A range-independent structural key used to correlate the same setting\nacross configuration layers.\n\n[`ConfigurationRoute`] retains exact source evidence for an authored fact.\nThat evidence commonly differs between files, so effective resolution uses\nonly the ordered key/index selectors rather than comparing source ranges.'
     selectors: list[ConfigurationRouteSelectorVariant1 | ConfigurationRouteSelectorVariant2]
 
     @classmethod
@@ -5496,6 +6137,7 @@ class ConfigurationResolutionProofVariant4Conflict:
 
 @dataclass(frozen=True)
 class ConfigurationResolutionResult:
+    'Canonical effective configuration evidence for one structural key.'
     completeness: ConfigurationResolutionCompletenessVariant1 | ConfigurationResolutionCompletenessVariant2
     contributions: list[ConfigurationContribution]
     key: ConfigurationResolutionKey
@@ -5534,6 +6176,283 @@ class ConfigurationRouteSelectorVariant2:
     @classmethod
     def from_dict(cls, data: Any) -> ConfigurationRouteSelectorVariant2:
         return _decode_configuration_route_selector_variant2(data, 'ConfigurationRouteSelectorVariant2')
+
+
+@dataclass(frozen=True)
+class ContractConstructor:
+    identity: ContractConstructorIdentity
+    variant: ContractConstructorVariant
+    written_callee: str | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> ContractConstructor:
+        return _decode_contract_constructor(data, 'ContractConstructor')
+
+
+@dataclass(frozen=True)
+class ContractErrorOrigin:
+    conversion: ContractErrorConversion
+    kind: ContractErrorOriginKind
+    macro_path: str | None
+    predicate: list[int]
+    try_operand: int | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> ContractErrorOrigin:
+        return _decode_contract_error_origin(data, 'ContractErrorOrigin')
+
+
+@dataclass(frozen=True)
+class ContractOperand:
+    base_binding: str | None
+    callee: GuardedPathSiteRef | None
+    field_name: str | None
+    file: str | None
+    flow: ContractOperandFlow
+    formal_index: int | None
+    index: int
+    leaf: ContractOperandLeaf
+    open_reason: ContractOperandOpenReason | None
+    parent: int | None
+    position: int
+    projection: ContractOperandProjection
+    range: CodeQueryRange | None
+    reaching_defs: list[GuardedPathReachingDef]
+    written: str
+
+    @classmethod
+    def from_dict(cls, data: Any) -> ContractOperand:
+        return _decode_contract_operand(data, 'ContractOperand')
+
+
+@dataclass(frozen=True)
+class ContractOutcome:
+    constructor: ContractConstructor
+    operands: list[int]
+    written: str
+
+    @classmethod
+    def from_dict(cls, data: Any) -> ContractOutcome:
+        return _decode_contract_outcome(data, 'ContractOutcome')
+
+
+@dataclass(frozen=True)
+class GuardedPathAlternatives:
+    'One decision whose routes a row folds. Exactly one arm ran on each member route.'
+    after_guard: int
+    arms: list[GuardedPathArm]
+    branch: CodeQueryRange
+    file: str | None
+    join: CodeQueryRange | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathAlternatives:
+        return _decode_guarded_path_alternatives(data, 'GuardedPathAlternatives')
+
+
+@dataclass(frozen=True)
+class GuardedPathArm:
+    'One way through a folded decision.'
+    alternatives: list[GuardedPathAlternatives]
+    collapsed_branches: list[GuardedPathCollapsedBranch]
+    events: list[GuardedPathMayPriorEvent]
+    guards: list[GuardedPathGuard]
+    held: list[GuardedPathHeldValue]
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathArm:
+        return _decode_guarded_path_arm(data, 'GuardedPathArm')
+
+
+@dataclass(frozen=True)
+class GuardedPathBinding:
+    actual: str | None
+    formal: str
+    kind: str
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathBinding:
+        return _decode_guarded_path_binding(data, 'GuardedPathBinding')
+
+
+@dataclass(frozen=True)
+class GuardedPathCallFrame:
+    async_mode: GuardedPathAsyncMode
+    bindings: list[GuardedPathBinding]
+    call_site: GuardedPathSiteRef
+    callee: GuardedPathProcedureRef
+    depth: int
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathCallFrame:
+        return _decode_guarded_path_call_frame(data, 'GuardedPathCallFrame')
+
+
+@dataclass(frozen=True)
+class GuardedPathCollapsedBranch:
+    file: str | None
+    range: CodeQueryRange
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathCollapsedBranch:
+        return _decode_guarded_path_collapsed_branch(data, 'GuardedPathCollapsedBranch')
+
+
+@dataclass(frozen=True)
+class GuardedPathContinuation:
+    complete: bool
+    detail: str | None
+    file: str | None
+    kind: GuardedPathContinuationKind
+    range: CodeQueryRange | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathContinuation:
+        return _decode_guarded_path_continuation(data, 'GuardedPathContinuation')
+
+
+@dataclass(frozen=True)
+class GuardedPathEvent:
+    async_mode: GuardedPathAsyncMode | None
+    cfg_gate: str | None
+    containing_invocation: GuardedPathSiteRef | None
+    exit_or_panic_origin: str | None
+    file: str | None
+    kind: GuardedPathEventKind
+    operands: list[str]
+    point_id: str | None
+    raise_certainty: GuardedPathRaiseCertainty | None
+    range: CodeQueryRange | None
+    target_or_place: str | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathEvent:
+        return _decode_guarded_path_event(data, 'GuardedPathEvent')
+
+
+@dataclass(frozen=True)
+class GuardedPathGuard:
+    avoids_early_exit: str | None
+    file: str | None
+    kind: GuardedPathGuardKind
+    normalized: str | None
+    pattern_span: CodeQueryRange | None
+    pattern_text: str | None
+    polarity: bool | None
+    prior_arm_guards_possible: list[CodeQueryRange]
+    prior_arms_unselected: list[CodeQueryRange]
+    range: CodeQueryRange | None
+    reaching_defs: list[GuardedPathReachingDef]
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathGuard:
+        return _decode_guarded_path_guard(data, 'GuardedPathGuard')
+
+
+@dataclass(frozen=True)
+class GuardedPathHeldValue:
+    acquired_at: GuardedPathSiteRef
+    binding_name: str | None
+    detail: str | None
+    place_id: str
+    proof_basis: GuardedPathHeldProofBasis
+    receiver_or_place: str | None
+    status: GuardedPathHeldStatus
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathHeldValue:
+        return _decode_guarded_path_held_value(data, 'GuardedPathHeldValue')
+
+
+@dataclass(frozen=True)
+class GuardedPathLoopSummary:
+    contains_event: bool
+    cross_iteration_state_open: bool
+    has_multiple_entries: bool
+    header_ranges: list[CodeQueryRange]
+    scc_id: int
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathLoopSummary:
+        return _decode_guarded_path_loop_summary(data, 'GuardedPathLoopSummary')
+
+
+@dataclass(frozen=True)
+class GuardedPathMayPriorEvent:
+    'A call that may have run before the event on a collapsed branch hammock.\nIt carries no ordering: the arms of the hammock are not enumerated.'
+    file: str | None
+    kind: GuardedPathEventKind
+    range: CodeQueryRange | None
+    target_or_place: str | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathMayPriorEvent:
+        return _decode_guarded_path_may_prior_event(data, 'GuardedPathMayPriorEvent')
+
+
+@dataclass(frozen=True)
+class GuardedPathOpenFrontier:
+    detail: str
+    file: str | None
+    kind: GuardedPathOpenKind
+    range: CodeQueryRange | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathOpenFrontier:
+        return _decode_guarded_path_open_frontier(data, 'GuardedPathOpenFrontier')
+
+
+@dataclass(frozen=True)
+class GuardedPathPriorEvent:
+    file: str | None
+    kind: GuardedPathEventKind
+    ordering: GuardedPathPriorOrdering
+    range: CodeQueryRange | None
+    scc_id: int | None
+    target_or_place: str | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathPriorEvent:
+        return _decode_guarded_path_prior_event(data, 'GuardedPathPriorEvent')
+
+
+@dataclass(frozen=True)
+class GuardedPathProcedureRef:
+    declaration_id: str | None
+    file: str
+    name: str
+    procedure_id: str | None
+    range: CodeQueryRange | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathProcedureRef:
+        return _decode_guarded_path_procedure_ref(data, 'GuardedPathProcedureRef')
+
+
+@dataclass(frozen=True)
+class GuardedPathReachingDef:
+    file: str | None
+    origin_kind: str
+    range: CodeQueryRange | None
+    snippet: str | None
+    value_version: str | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathReachingDef:
+        return _decode_guarded_path_reaching_def(data, 'GuardedPathReachingDef')
+
+
+@dataclass(frozen=True)
+class GuardedPathSiteRef:
+    ast_id: str | None
+    call_site_id: str | None
+    file: str
+    range: CodeQueryRange | None
+    snippet: str | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GuardedPathSiteRef:
+        return _decode_guarded_path_site_ref(data, 'GuardedPathSiteRef')
 
 
 @dataclass(frozen=True)
@@ -5586,6 +6505,7 @@ class KnownValueViewVariant1:
 
 @dataclass(frozen=True)
 class KnownValueViewVariant2:
+    'The normalized decimal value.'
     value: str
 
     @classmethod
@@ -5594,7 +6514,22 @@ class KnownValueViewVariant2:
 
 
 @dataclass(frozen=True)
+class KnownValueViewVariant3:
+    value: bool
+
+    @classmethod
+    def from_dict(cls, data: Any) -> KnownValueViewVariant3:
+        return _decode_known_value_view_variant3(data, 'KnownValueViewVariant3')
+
+
+@dataclass(frozen=True)
+class KnownValueViewVariant4:
+    pass
+
+
+@dataclass(frozen=True)
 class ModelProvider:
+    'The defining provider; curated contributors remain on the composed symbol.'
     pack_digest: str
     pack_id: str
     pack_version: str
@@ -5646,6 +6581,7 @@ class NotAnalyzedCauseViewVariant5:
 
 @dataclass(frozen=True)
 class OmissionCount:
+    'A count of omitted values. A lower bound never claims an exact total.'
     count: int
     exactness: OmissionExactness
 
@@ -5670,6 +6606,7 @@ class Parameter:
 
 @dataclass(frozen=True)
 class PythonAncestryBasis:
+    'Query-lifetime premises of runtime C3, shared with downstream transports.'
     claims: list[PythonRuntimeBaseClaim]
 
     @classmethod
@@ -5679,6 +6616,7 @@ class PythonAncestryBasis:
 
 @dataclass(frozen=True)
 class PythonModeledClassIdentity:
+    'Canonical external identity retained independently of optional rich endpoints.'
     qualified_name: str
     symbol_id: str
 
@@ -5689,6 +6627,7 @@ class PythonModeledClassIdentity:
 
 @dataclass(frozen=True)
 class PythonRuntimeBaseClaim:
+    'One active ordered runtime claim, including an explicit empty-root claim.\nUnresolved slots remain present when derivation stops; declared references\nare retained so a stopped answer does not erase the claiming record.'
     bases: list[PythonModeledClassIdentity | None]
     class_: PythonModeledClassIdentity | None
     declared_bases: list[TypeRefVariant1 | TypeRefVariant2 | TypeRefVariant3 | TypeRefVariant4 | TypeRefVariant5 | TypeRefVariant6 | TypeRefVariant7 | TypeRefVariant8 | TypeRefVariant9 | TypeRefVariant10 | TypeRefVariant11 | TypeRefVariant12 | TypeRefVariant13 | TypeRefVariant14 | TypeRefVariant15]
@@ -5789,6 +6728,7 @@ class SemanticModelProvenance:
 
 @dataclass(frozen=True)
 class SiteContextView:
+    'The wire form of a [`SiteContext`].'
     role: SiteRoleViewVariant1 | SiteRoleViewVariant2 | SiteRoleViewVariant3 | SiteRoleViewVariant4 | SiteRoleViewVariant5 | SiteRoleViewVariant6 | SiteRoleViewVariant7 | SiteRoleViewVariant8 | SiteRoleViewVariant9
     site: SiteLocationViewVariant1 | SiteLocationViewVariant2 | SiteLocationViewVariant3 | SiteLocationViewVariant4
     value: SiteValueViewVariant1 | SiteValueViewVariant2
@@ -5816,6 +6756,7 @@ class SiteLocationViewVariant1:
 
 @dataclass(frozen=True)
 class SiteLocationViewVariant2:
+    "The node exists at this byte range in the request's analysis, but its\ntext and coordinates were not loaded for this response; `reason` says\nwhy."
     end_byte: int
     path: str
     reason: str
@@ -5904,7 +6845,7 @@ class SiteRoleViewVariant9:
 
 @dataclass(frozen=True)
 class SiteValueViewVariant1:
-    value: KnownValueViewVariant1 | KnownValueViewVariant2
+    value: KnownValueViewVariant1 | KnownValueViewVariant2 | KnownValueViewVariant3 | KnownValueViewVariant4
 
     @classmethod
     def from_dict(cls, data: Any) -> SiteValueViewVariant1:
@@ -5922,6 +6863,7 @@ class SiteValueViewVariant2:
 
 @dataclass(frozen=True)
 class SubsetCoverage:
+    'How many of a workspace\'s files a project exposes, for a project that\nexposes only some of them. Serialized as the `session_subset` marker on a\ncross-file tool answer so a caller can read "no usages in these N files"\nrather than "no usages in the workspace" (#2770).'
     files: int
 
     @classmethod
@@ -5931,6 +6873,7 @@ class SubsetCoverage:
 
 @dataclass(frozen=True)
 class TypeRefVariant1:
+    'Rust associated-type projection, retained without claiming a solved type.'
     arguments: list[TypeRefVariant1 | TypeRefVariant2 | TypeRefVariant3 | TypeRefVariant4 | TypeRefVariant5 | TypeRefVariant6 | TypeRefVariant7 | TypeRefVariant8 | TypeRefVariant9 | TypeRefVariant10 | TypeRefVariant11 | TypeRefVariant12 | TypeRefVariant13 | TypeRefVariant14 | TypeRefVariant15]
     name: str
     owner: TypeRefVariant1 | TypeRefVariant2 | TypeRefVariant3 | TypeRefVariant4 | TypeRefVariant5 | TypeRefVariant6 | TypeRefVariant7 | TypeRefVariant8 | TypeRefVariant9 | TypeRefVariant10 | TypeRefVariant11 | TypeRefVariant12 | TypeRefVariant13 | TypeRefVariant14 | TypeRefVariant15
@@ -6002,6 +6945,7 @@ class TypeRefVariant15:
 
 @dataclass(frozen=True)
 class TypeRefVariant2:
+    'The type is not known. This is neither a concrete type nor a claim that\nevery type is allowed. Callable ports remain present independently.'
     pass
 
 
@@ -6099,6 +7043,7 @@ class UnknownValueCauseViewVariant4:
 
 @dataclass(frozen=True)
 class VerifiedSysrootReceipt:
+    'A production receipt, retained in manifest identity rather than authored input.'
     path: str
     provenance: RustSysrootProvenance
 
@@ -6407,6 +7352,8 @@ def _decode_code_query_assignment_relation(value: Any, prefix: str = 'CodeQueryA
         'coverage',
         'id',
         'language',
+        'name',
+        'name_reason',
         'open_reasons',
         'path',
         'procedure_id',
@@ -6455,6 +7402,14 @@ def _decode_code_query_assignment_relation(value: Any, prefix: str = 'CodeQueryA
     coverage_value = _decode_string(value['coverage'], f"{prefix}.coverage")
     id_value = _decode_string(value['id'], f"{prefix}.id")
     language_value = _decode_string(value['language'], f"{prefix}.language")
+    if 'name' in value:
+        name_value = _decode_defs_code_query_result_item_union_42_properties_name(value['name'], f"{prefix}.name")
+    else:
+        name_value = None
+    if 'name_reason' in value:
+        name_reason_value = _decode_defs_code_query_result_item_union_42_properties_name_reason(value['name_reason'], f"{prefix}.name_reason")
+    else:
+        name_reason_value = None
     if 'open_reasons' in value:
         open_reasons_value = _decode_defs_code_query_result_item_union_42_properties_open_reasons(value['open_reasons'], f"{prefix}.open_reasons")
     else:
@@ -6501,6 +7456,8 @@ def _decode_code_query_assignment_relation(value: Any, prefix: str = 'CodeQueryA
         coverage=coverage_value,
         id=id_value,
         language=language_value,
+        name=name_value,
+        name_reason=name_reason_value,
         open_reasons=open_reasons_value,
         path=path_value,
         procedure_id=procedure_id_value,
@@ -6718,6 +7675,7 @@ def _decode_code_query_branch_relation(value: Any, prefix: str = 'CodeQueryBranc
         'earlier_ordinal',
         'earlier_range',
         'id',
+        'intervening_arms',
         'language',
         'later_ordinal',
         'later_range',
@@ -6728,6 +7686,7 @@ def _decode_code_query_branch_relation(value: Any, prefix: str = 'CodeQueryBranc
         'range',
         'reason',
         'relation',
+        'run_start_ordinal',
         'verdict',
         'provenance',
         'provenance_truncated',
@@ -6756,6 +7715,10 @@ def _decode_code_query_branch_relation(value: Any, prefix: str = 'CodeQueryBranc
     earlier_ordinal_value = _decode_defs_code_query_result_item_union_71_properties_earlier_ordinal(value['earlier_ordinal'], f"{prefix}.earlier_ordinal")
     earlier_range_value = _decode_code_query_range(value['earlier_range'], f"{prefix}.earlier_range")
     id_value = _decode_string(value['id'], f"{prefix}.id")
+    if 'intervening_arms' in value:
+        intervening_arms_value = _decode_defs_code_query_result_item_union_71_properties_intervening_arms(value['intervening_arms'], f"{prefix}.intervening_arms")
+    else:
+        intervening_arms_value = None
     language_value = _decode_string(value['language'], f"{prefix}.language")
     later_ordinal_value = _decode_defs_code_query_result_item_union_71_properties_later_ordinal(value['later_ordinal'], f"{prefix}.later_ordinal")
     later_range_value = _decode_code_query_range(value['later_range'], f"{prefix}.later_range")
@@ -6772,6 +7735,10 @@ def _decode_code_query_branch_relation(value: Any, prefix: str = 'CodeQueryBranc
     else:
         reason_value = None
     relation_value = _decode_string(value['relation'], f"{prefix}.relation")
+    if 'run_start_ordinal' in value:
+        run_start_ordinal_value = _decode_defs_code_query_result_item_union_71_properties_run_start_ordinal(value['run_start_ordinal'], f"{prefix}.run_start_ordinal")
+    else:
+        run_start_ordinal_value = None
     verdict_value = _decode_string(value['verdict'], f"{prefix}.verdict")
     if 'provenance' in value:
         provenance_value = _decode_defs_code_query_result_item_union_71_properties_provenance(value['provenance'], f"{prefix}.provenance")
@@ -6785,6 +7752,7 @@ def _decode_code_query_branch_relation(value: Any, prefix: str = 'CodeQueryBranc
         earlier_ordinal=earlier_ordinal_value,
         earlier_range=earlier_range_value,
         id=id_value,
+        intervening_arms=intervening_arms_value,
         language=language_value,
         later_ordinal=later_ordinal_value,
         later_range=later_range_value,
@@ -6795,6 +7763,7 @@ def _decode_code_query_branch_relation(value: Any, prefix: str = 'CodeQueryBranc
         range=range_value,
         reason=reason_value,
         relation=relation_value,
+        run_start_ordinal=run_start_ordinal_value,
         verdict=verdict_value,
         provenance=provenance_value,
         provenance_truncated=provenance_truncated_value,
@@ -6839,48 +7808,48 @@ def _decode_code_query_build_configuration(value: Any, prefix: str = 'CodeQueryB
     if missing:
         raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
     if 'arch' in value:
-        arch_value = _decode_defs_code_query_result_item_union_87_properties_arch(value['arch'], f"{prefix}.arch")
+        arch_value = _decode_defs_code_query_result_item_union_88_properties_arch(value['arch'], f"{prefix}.arch")
     else:
         arch_value = None
     arch_scope_value = _decode_string(value['arch_scope'], f"{prefix}.arch_scope")
     if 'arch_source' in value:
-        arch_source_value = _decode_defs_code_query_result_item_union_87_properties_arch_source(value['arch_source'], f"{prefix}.arch_source")
+        arch_source_value = _decode_defs_code_query_result_item_union_88_properties_arch_source(value['arch_source'], f"{prefix}.arch_source")
     else:
         arch_source_value = None
     if 'arch_values' in value:
-        arch_values_value = _decode_defs_code_query_result_item_union_87_properties_arch_values(value['arch_values'], f"{prefix}.arch_values")
+        arch_values_value = _decode_defs_code_query_result_item_union_88_properties_arch_values(value['arch_values'], f"{prefix}.arch_values")
     else:
         arch_values_value = None
     configuration_id_value = _decode_string(value['configuration_id'], f"{prefix}.configuration_id")
     if 'constraint' in value:
-        constraint_value = _decode_defs_code_query_result_item_union_87_properties_constraint(value['constraint'], f"{prefix}.constraint")
+        constraint_value = _decode_defs_code_query_result_item_union_88_properties_constraint(value['constraint'], f"{prefix}.constraint")
     else:
         constraint_value = None
     file_status_value = _decode_string(value['file_status'], f"{prefix}.file_status")
     id_value = _decode_string(value['id'], f"{prefix}.id")
     language_value = _decode_string(value['language'], f"{prefix}.language")
     if 'os' in value:
-        os_value = _decode_defs_code_query_result_item_union_87_properties_os(value['os'], f"{prefix}.os")
+        os_value = _decode_defs_code_query_result_item_union_88_properties_os(value['os'], f"{prefix}.os")
     else:
         os_value = None
     os_scope_value = _decode_string(value['os_scope'], f"{prefix}.os_scope")
     if 'os_source' in value:
-        os_source_value = _decode_defs_code_query_result_item_union_87_properties_os_source(value['os_source'], f"{prefix}.os_source")
+        os_source_value = _decode_defs_code_query_result_item_union_88_properties_os_source(value['os_source'], f"{prefix}.os_source")
     else:
         os_source_value = None
     if 'os_values' in value:
-        os_values_value = _decode_defs_code_query_result_item_union_87_properties_os_values(value['os_values'], f"{prefix}.os_values")
+        os_values_value = _decode_defs_code_query_result_item_union_88_properties_os_values(value['os_values'], f"{prefix}.os_values")
     else:
         os_values_value = None
     path_value = _decode_string(value['path'], f"{prefix}.path")
     if 'target' in value:
-        target_value = _decode_defs_code_query_result_item_union_87_properties_target(value['target'], f"{prefix}.target")
+        target_value = _decode_defs_code_query_result_item_union_88_properties_target(value['target'], f"{prefix}.target")
     else:
         target_value = None
     if 'provenance' in value:
-        provenance_value = _decode_defs_code_query_result_item_union_87_properties_provenance(value['provenance'], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_88_properties_provenance(value['provenance'], f"{prefix}.provenance")
     else:
-        provenance_value = _decode_defs_code_query_result_item_union_87_properties_provenance([], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_88_properties_provenance([], f"{prefix}.provenance")
     if 'provenance_truncated' in value:
         provenance_truncated_value = _decode_boolean(value['provenance_truncated'], f"{prefix}.provenance_truncated")
     else:
@@ -6932,16 +7901,16 @@ def _decode_code_query_build_target(value: Any, prefix: str = 'CodeQueryBuildTar
         raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
     build_file_value = _decode_string(value['build_file'], f"{prefix}.build_file")
     if 'build_project_id' in value:
-        build_project_id_value = _decode_defs_code_query_result_item_union_85_properties_build_project_id(value['build_project_id'], f"{prefix}.build_project_id")
+        build_project_id_value = _decode_defs_code_query_result_item_union_86_properties_build_project_id(value['build_project_id'], f"{prefix}.build_project_id")
     else:
         build_project_id_value = None
     completeness_value = _decode_string(value['completeness'], f"{prefix}.completeness")
     id_value = _decode_string(value['id'], f"{prefix}.id")
     name_value = _decode_string(value['name'], f"{prefix}.name")
     if 'provenance' in value:
-        provenance_value = _decode_defs_code_query_result_item_union_85_properties_provenance(value['provenance'], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_86_properties_provenance(value['provenance'], f"{prefix}.provenance")
     else:
-        provenance_value = _decode_defs_code_query_result_item_union_85_properties_provenance([], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_86_properties_provenance([], f"{prefix}.provenance")
     if 'provenance_truncated' in value:
         provenance_truncated_value = _decode_boolean(value['provenance_truncated'], f"{prefix}.provenance_truncated")
     else:
@@ -9185,6 +10154,7 @@ def _decode_code_query_configuration_fact(value: Any, prefix: str = 'CodeQueryCo
         'start_byte',
         'value',
         'value_id',
+        'value_unknown_cause',
         'provenance',
         'provenance_truncated',
     }
@@ -9255,6 +10225,10 @@ def _decode_code_query_configuration_fact(value: Any, prefix: str = 'CodeQueryCo
         value_id_value = _decode_defs_code_query_result_item_union_15_properties_value_id(value['value_id'], f"{prefix}.value_id")
     else:
         value_id_value = None
+    if 'value_unknown_cause' in value:
+        value_unknown_cause_value = _decode_defs_code_query_result_item_union_15_properties_value_unknown_cause(value['value_unknown_cause'], f"{prefix}.value_unknown_cause")
+    else:
+        value_unknown_cause_value = None
     if 'provenance' in value:
         provenance_value = _decode_defs_code_query_result_item_union_15_properties_provenance(value['provenance'], f"{prefix}.provenance")
     else:
@@ -9285,6 +10259,7 @@ def _decode_code_query_configuration_fact(value: Any, prefix: str = 'CodeQueryCo
         start_byte=start_byte_value,
         value=value_value,
         value_id=value_id_value,
+        value_unknown_cause=value_unknown_cause_value,
         provenance=provenance_value,
         provenance_truncated=provenance_truncated_value,
     )
@@ -9314,6 +10289,7 @@ def _decode_code_query_configuration_fact2(value: Any, prefix: str = 'CodeQueryC
         'start_byte',
         'value',
         'value_id',
+        'value_unknown_cause',
     }
     actual = set(value)
     unexpected = actual - expected
@@ -9382,6 +10358,10 @@ def _decode_code_query_configuration_fact2(value: Any, prefix: str = 'CodeQueryC
         value_id_value = _decode_defs_code_query_configuration_fact_properties_value_id(value['value_id'], f"{prefix}.value_id")
     else:
         value_id_value = None
+    if 'value_unknown_cause' in value:
+        value_unknown_cause_value = _decode_defs_code_query_configuration_fact_properties_value_unknown_cause(value['value_unknown_cause'], f"{prefix}.value_unknown_cause")
+    else:
+        value_unknown_cause_value = None
     return CodeQueryConfigurationFact2(
         completeness=completeness_value,
         directory=directory_value,
@@ -9404,6 +10384,104 @@ def _decode_code_query_configuration_fact2(value: Any, prefix: str = 'CodeQueryC
         start_byte=start_byte_value,
         value=value_value,
         value_id=value_id_value,
+        value_unknown_cause=value_unknown_cause_value,
+    )
+
+def _decode_code_query_contract_case(value: Any, prefix: str = 'CodeQueryContractCase') -> CodeQueryContractCase:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'alternatives',
+        'case_id',
+        'collapsed_branches',
+        'complete',
+        'exit',
+        'feasibility',
+        'guards',
+        'kind',
+        'loops',
+        'may_prior',
+        'open',
+        'operands',
+        'origin',
+        'outcome',
+        'prior',
+        'procedure',
+        'route_count',
+        'provenance',
+        'provenance_truncated',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'alternatives',
+        'case_id',
+        'collapsed_branches',
+        'complete',
+        'exit',
+        'feasibility',
+        'guards',
+        'kind',
+        'loops',
+        'may_prior',
+        'open',
+        'operands',
+        'origin',
+        'outcome',
+        'prior',
+        'procedure',
+        'route_count',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    alternatives_value = _decode_defs_code_query_result_item_union_91_properties_alternatives(value['alternatives'], f"{prefix}.alternatives")
+    case_id_value = _decode_string(value['case_id'], f"{prefix}.case_id")
+    collapsed_branches_value = _decode_defs_code_query_result_item_union_91_properties_collapsed_branches(value['collapsed_branches'], f"{prefix}.collapsed_branches")
+    complete_value = _decode_boolean(value['complete'], f"{prefix}.complete")
+    exit_value = _decode_guarded_path_event(value['exit'], f"{prefix}.exit")
+    feasibility_value = _decode_defs_guarded_path_feasibility(value['feasibility'], f"{prefix}.feasibility")
+    guards_value = _decode_defs_code_query_result_item_union_91_properties_guards(value['guards'], f"{prefix}.guards")
+    kind_value = _decode_defs_contract_case_kind(value['kind'], f"{prefix}.kind")
+    loops_value = _decode_defs_code_query_result_item_union_91_properties_loops(value['loops'], f"{prefix}.loops")
+    may_prior_value = _decode_defs_code_query_result_item_union_91_properties_may_prior(value['may_prior'], f"{prefix}.may_prior")
+    open_value = _decode_defs_code_query_result_item_union_91_properties_open(value['open'], f"{prefix}.open")
+    operands_value = _decode_defs_code_query_result_item_union_91_properties_operands(value['operands'], f"{prefix}.operands")
+    origin_value = _decode_contract_error_origin(value['origin'], f"{prefix}.origin")
+    outcome_value = _decode_defs_code_query_result_item_union_91_properties_outcome(value['outcome'], f"{prefix}.outcome")
+    prior_value = _decode_defs_code_query_result_item_union_91_properties_prior(value['prior'], f"{prefix}.prior")
+    procedure_value = _decode_guarded_path_procedure_ref(value['procedure'], f"{prefix}.procedure")
+    route_count_value = _decode_defs_code_query_result_item_union_91_properties_route_count(value['route_count'], f"{prefix}.route_count")
+    if 'provenance' in value:
+        provenance_value = _decode_defs_code_query_result_item_union_91_properties_provenance(value['provenance'], f"{prefix}.provenance")
+    else:
+        provenance_value = _decode_defs_code_query_result_item_union_91_properties_provenance([], f"{prefix}.provenance")
+    if 'provenance_truncated' in value:
+        provenance_truncated_value = _decode_boolean(value['provenance_truncated'], f"{prefix}.provenance_truncated")
+    else:
+        provenance_truncated_value = _decode_boolean(False, f"{prefix}.provenance_truncated")
+    return CodeQueryContractCase(
+        alternatives=alternatives_value,
+        case_id=case_id_value,
+        collapsed_branches=collapsed_branches_value,
+        complete=complete_value,
+        exit=exit_value,
+        feasibility=feasibility_value,
+        guards=guards_value,
+        kind=kind_value,
+        loops=loops_value,
+        may_prior=may_prior_value,
+        open=open_value,
+        operands=operands_value,
+        origin=origin_value,
+        outcome=outcome_value,
+        prior=prior_value,
+        procedure=procedure_value,
+        route_count=route_count_value,
+        provenance=provenance_value,
+        provenance_truncated=provenance_truncated_value,
     )
 
 def _decode_code_query_control_edge(value: Any, prefix: str = 'CodeQueryControlEdge') -> CodeQueryControlEdge:
@@ -9812,77 +10890,77 @@ def _decode_code_query_cross_domain(value: Any, prefix: str = 'CodeQueryCrossDom
     if missing:
         raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
     if 'binding' in value:
-        binding_value = _decode_defs_code_query_result_item_union_88_properties_binding(value['binding'], f"{prefix}.binding")
+        binding_value = _decode_defs_code_query_result_item_union_89_properties_binding(value['binding'], f"{prefix}.binding")
     else:
         binding_value = None
     if 'code' in value:
-        code_value = _decode_defs_code_query_result_item_union_88_properties_code(value['code'], f"{prefix}.code")
+        code_value = _decode_defs_code_query_result_item_union_89_properties_code(value['code'], f"{prefix}.code")
     else:
         code_value = None
     if 'code_id' in value:
-        code_id_value = _decode_defs_code_query_result_item_union_88_properties_code_id(value['code_id'], f"{prefix}.code_id")
+        code_id_value = _decode_defs_code_query_result_item_union_89_properties_code_id(value['code_id'], f"{prefix}.code_id")
     else:
         code_id_value = None
     if 'code_path' in value:
-        code_path_value = _decode_defs_code_query_result_item_union_88_properties_code_path(value['code_path'], f"{prefix}.code_path")
+        code_path_value = _decode_defs_code_query_result_item_union_89_properties_code_path(value['code_path'], f"{prefix}.code_path")
     else:
         code_path_value = None
     if 'configuration' in value:
-        configuration_value = _decode_defs_code_query_result_item_union_88_properties_configuration(value['configuration'], f"{prefix}.configuration")
+        configuration_value = _decode_defs_code_query_result_item_union_89_properties_configuration(value['configuration'], f"{prefix}.configuration")
     else:
         configuration_value = None
     if 'configuration_contributors' in value:
-        configuration_contributors_value = _decode_defs_code_query_result_item_union_88_properties_configuration_contributors(value['configuration_contributors'], f"{prefix}.configuration_contributors")
+        configuration_contributors_value = _decode_defs_code_query_result_item_union_89_properties_configuration_contributors(value['configuration_contributors'], f"{prefix}.configuration_contributors")
     else:
-        configuration_contributors_value = _decode_defs_code_query_result_item_union_88_properties_configuration_contributors([], f"{prefix}.configuration_contributors")
+        configuration_contributors_value = _decode_defs_code_query_result_item_union_89_properties_configuration_contributors([], f"{prefix}.configuration_contributors")
     if 'configuration_id' in value:
-        configuration_id_value = _decode_defs_code_query_result_item_union_88_properties_configuration_id(value['configuration_id'], f"{prefix}.configuration_id")
+        configuration_id_value = _decode_defs_code_query_result_item_union_89_properties_configuration_id(value['configuration_id'], f"{prefix}.configuration_id")
     else:
         configuration_id_value = None
     if 'configuration_path' in value:
-        configuration_path_value = _decode_defs_code_query_result_item_union_88_properties_configuration_path(value['configuration_path'], f"{prefix}.configuration_path")
+        configuration_path_value = _decode_defs_code_query_result_item_union_89_properties_configuration_path(value['configuration_path'], f"{prefix}.configuration_path")
     else:
         configuration_path_value = None
     if 'dependency_id' in value:
-        dependency_id_value = _decode_defs_code_query_result_item_union_88_properties_dependency_id(value['dependency_id'], f"{prefix}.dependency_id")
+        dependency_id_value = _decode_defs_code_query_result_item_union_89_properties_dependency_id(value['dependency_id'], f"{prefix}.dependency_id")
     else:
         dependency_id_value = None
     domain_value = _decode_string(value['domain'], f"{prefix}.domain")
     if 'effective_configuration' in value:
-        effective_configuration_value = _decode_defs_code_query_result_item_union_88_properties_effective_configuration(value['effective_configuration'], f"{prefix}.effective_configuration")
+        effective_configuration_value = _decode_defs_code_query_result_item_union_89_properties_effective_configuration(value['effective_configuration'], f"{prefix}.effective_configuration")
     else:
         effective_configuration_value = None
     id_value = _decode_string(value['id'], f"{prefix}.id")
     if 'key' in value:
-        key_value = _decode_defs_code_query_result_item_union_88_properties_key(value['key'], f"{prefix}.key")
+        key_value = _decode_defs_code_query_result_item_union_89_properties_key(value['key'], f"{prefix}.key")
     else:
         key_value = None
     if 'mapping_id' in value:
-        mapping_id_value = _decode_defs_code_query_result_item_union_88_properties_mapping_id(value['mapping_id'], f"{prefix}.mapping_id")
+        mapping_id_value = _decode_defs_code_query_result_item_union_89_properties_mapping_id(value['mapping_id'], f"{prefix}.mapping_id")
     else:
         mapping_id_value = None
     if 'mitigated' in value:
-        mitigated_value = _decode_defs_code_query_result_item_union_88_properties_mitigated(value['mitigated'], f"{prefix}.mitigated")
+        mitigated_value = _decode_defs_code_query_result_item_union_89_properties_mitigated(value['mitigated'], f"{prefix}.mitigated")
     else:
         mitigated_value = None
     operator_value = _decode_string(value['operator'], f"{prefix}.operator")
     if 'owner' in value:
-        owner_value = _decode_defs_code_query_result_item_union_88_properties_owner(value['owner'], f"{prefix}.owner")
+        owner_value = _decode_defs_code_query_result_item_union_89_properties_owner(value['owner'], f"{prefix}.owner")
     else:
         owner_value = None
     path_value = _decode_string(value['path'], f"{prefix}.path")
     if 'range' in value:
-        range_value = _decode_defs_code_query_result_item_union_88_properties_range(value['range'], f"{prefix}.range")
+        range_value = _decode_defs_code_query_result_item_union_89_properties_range(value['range'], f"{prefix}.range")
     else:
         range_value = None
     if 'relation' in value:
-        relation_value = _decode_defs_code_query_result_item_union_88_properties_relation(value['relation'], f"{prefix}.relation")
+        relation_value = _decode_defs_code_query_result_item_union_89_properties_relation(value['relation'], f"{prefix}.relation")
     else:
         relation_value = None
     if 'provenance' in value:
-        provenance_value = _decode_defs_code_query_result_item_union_88_properties_provenance(value['provenance'], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_89_properties_provenance(value['provenance'], f"{prefix}.provenance")
     else:
-        provenance_value = _decode_defs_code_query_result_item_union_88_properties_provenance([], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_89_properties_provenance([], f"{prefix}.provenance")
     if 'provenance_truncated' in value:
         provenance_truncated_value = _decode_boolean(value['provenance_truncated'], f"{prefix}.provenance_truncated")
     else:
@@ -10662,6 +11740,65 @@ def _decode_code_query_diagnostic(value: Any, prefix: str = 'CodeQueryDiagnostic
         withheld_rows_path=withheld_rows_path_value,
     )
 
+def _decode_code_query_directive(value: Any, prefix: str = 'CodeQueryDirective') -> CodeQueryDirective:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'directive',
+        'enclosing_callable_ast_id',
+        'id',
+        'language',
+        'path',
+        'range',
+        'scope',
+        'provenance',
+        'provenance_truncated',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'directive',
+        'id',
+        'language',
+        'path',
+        'range',
+        'scope',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    directive_value = _decode_string(value['directive'], f"{prefix}.directive")
+    if 'enclosing_callable_ast_id' in value:
+        enclosing_callable_ast_id_value = _decode_defs_code_query_result_item_union_93_properties_enclosing_callable_ast_id(value['enclosing_callable_ast_id'], f"{prefix}.enclosing_callable_ast_id")
+    else:
+        enclosing_callable_ast_id_value = None
+    id_value = _decode_string(value['id'], f"{prefix}.id")
+    language_value = _decode_string(value['language'], f"{prefix}.language")
+    path_value = _decode_string(value['path'], f"{prefix}.path")
+    range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
+    scope_value = _decode_string(value['scope'], f"{prefix}.scope")
+    if 'provenance' in value:
+        provenance_value = _decode_defs_code_query_result_item_union_93_properties_provenance(value['provenance'], f"{prefix}.provenance")
+    else:
+        provenance_value = _decode_defs_code_query_result_item_union_93_properties_provenance([], f"{prefix}.provenance")
+    if 'provenance_truncated' in value:
+        provenance_truncated_value = _decode_boolean(value['provenance_truncated'], f"{prefix}.provenance_truncated")
+    else:
+        provenance_truncated_value = _decode_boolean(False, f"{prefix}.provenance_truncated")
+    return CodeQueryDirective(
+        directive=directive_value,
+        enclosing_callable_ast_id=enclosing_callable_ast_id_value,
+        id=id_value,
+        language=language_value,
+        path=path_value,
+        range=range_value,
+        scope=scope_value,
+        provenance=provenance_value,
+        provenance_truncated=provenance_truncated_value,
+    )
+
 def _decode_code_query_dispatch_outcome(value: Any, prefix: str = 'CodeQueryDispatchOutcome') -> CodeQueryDispatchOutcome:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
@@ -11253,7 +12390,9 @@ def _decode_code_query_failure_handler_state(value: Any, prefix: str = 'CodeQuer
         'range',
         'reason',
         'rethrow_kind',
+        'selection',
         'throw_relation',
+        'try_has_else',
         'verdict',
         'provenance',
         'provenance_truncated',
@@ -11270,6 +12409,8 @@ def _decode_code_query_failure_handler_state(value: Any, prefix: str = 'CodeQuer
         'path',
         'proof',
         'range',
+        'selection',
+        'try_has_else',
         'verdict',
     }
     missing = required - actual
@@ -11306,10 +12447,12 @@ def _decode_code_query_failure_handler_state(value: Any, prefix: str = 'CodeQuer
         rethrow_kind_value = _decode_defs_code_query_result_item_union_74_properties_rethrow_kind(value['rethrow_kind'], f"{prefix}.rethrow_kind")
     else:
         rethrow_kind_value = None
+    selection_value = _decode_defs_failure_handler_selection_schema(value['selection'], f"{prefix}.selection")
     if 'throw_relation' in value:
         throw_relation_value = _decode_defs_code_query_result_item_union_74_properties_throw_relation(value['throw_relation'], f"{prefix}.throw_relation")
     else:
         throw_relation_value = None
+    try_has_else_value = _decode_defs_failure_handler_try_else_schema(value['try_has_else'], f"{prefix}.try_has_else")
     verdict_value = _decode_string(value['verdict'], f"{prefix}.verdict")
     if 'provenance' in value:
         provenance_value = _decode_defs_code_query_result_item_union_74_properties_provenance(value['provenance'], f"{prefix}.provenance")
@@ -11333,7 +12476,9 @@ def _decode_code_query_failure_handler_state(value: Any, prefix: str = 'CodeQuer
         range=range_value,
         reason=reason_value,
         rethrow_kind=rethrow_kind_value,
+        selection=selection_value,
         throw_relation=throw_relation_value,
+        try_has_else=try_has_else_value,
         verdict=verdict_value,
         provenance=provenance_value,
         provenance_truncated=provenance_truncated_value,
@@ -13019,6 +14164,123 @@ def _decode_code_query_guard(value: Any, prefix: str = 'CodeQueryGuard') -> Code
         provenance_truncated=provenance_truncated_value,
     )
 
+def _decode_code_query_guarded_path(value: Any, prefix: str = 'CodeQueryGuardedPath') -> CodeQueryGuardedPath:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'alternatives',
+        'calls',
+        'collapsed_branches',
+        'complete',
+        'continuation',
+        'depth',
+        'direction',
+        'entry',
+        'event',
+        'feasibility',
+        'guards',
+        'held',
+        'loops',
+        'may_prior',
+        'open',
+        'path_id',
+        'pivot',
+        'prior',
+        'procedure',
+        'route_count',
+        'provenance',
+        'provenance_truncated',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'calls',
+        'complete',
+        'continuation',
+        'depth',
+        'direction',
+        'entry',
+        'event',
+        'feasibility',
+        'guards',
+        'held',
+        'loops',
+        'open',
+        'path_id',
+        'pivot',
+        'prior',
+        'procedure',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    if 'alternatives' in value:
+        alternatives_value = _decode_defs_code_query_result_item_union_90_properties_alternatives(value['alternatives'], f"{prefix}.alternatives")
+    else:
+        alternatives_value = _decode_defs_code_query_result_item_union_90_properties_alternatives([], f"{prefix}.alternatives")
+    calls_value = _decode_defs_code_query_result_item_union_90_properties_calls(value['calls'], f"{prefix}.calls")
+    if 'collapsed_branches' in value:
+        collapsed_branches_value = _decode_defs_code_query_result_item_union_90_properties_collapsed_branches(value['collapsed_branches'], f"{prefix}.collapsed_branches")
+    else:
+        collapsed_branches_value = _decode_defs_code_query_result_item_union_90_properties_collapsed_branches([], f"{prefix}.collapsed_branches")
+    complete_value = _decode_boolean(value['complete'], f"{prefix}.complete")
+    continuation_value = _decode_guarded_path_continuation(value['continuation'], f"{prefix}.continuation")
+    depth_value = _decode_defs_code_query_result_item_union_90_properties_depth(value['depth'], f"{prefix}.depth")
+    direction_value = _decode_defs_guarded_path_direction(value['direction'], f"{prefix}.direction")
+    entry_value = _decode_guarded_path_procedure_ref(value['entry'], f"{prefix}.entry")
+    event_value = _decode_guarded_path_event(value['event'], f"{prefix}.event")
+    feasibility_value = _decode_defs_guarded_path_feasibility(value['feasibility'], f"{prefix}.feasibility")
+    guards_value = _decode_defs_code_query_result_item_union_90_properties_guards(value['guards'], f"{prefix}.guards")
+    held_value = _decode_defs_code_query_result_item_union_90_properties_held(value['held'], f"{prefix}.held")
+    loops_value = _decode_defs_code_query_result_item_union_90_properties_loops(value['loops'], f"{prefix}.loops")
+    if 'may_prior' in value:
+        may_prior_value = _decode_defs_code_query_result_item_union_90_properties_may_prior(value['may_prior'], f"{prefix}.may_prior")
+    else:
+        may_prior_value = _decode_defs_code_query_result_item_union_90_properties_may_prior([], f"{prefix}.may_prior")
+    open_value = _decode_defs_code_query_result_item_union_90_properties_open(value['open'], f"{prefix}.open")
+    path_id_value = _decode_string(value['path_id'], f"{prefix}.path_id")
+    pivot_value = _decode_defs_code_query_result_item_union_90_properties_pivot(value['pivot'], f"{prefix}.pivot")
+    prior_value = _decode_defs_code_query_result_item_union_90_properties_prior(value['prior'], f"{prefix}.prior")
+    procedure_value = _decode_guarded_path_procedure_ref(value['procedure'], f"{prefix}.procedure")
+    if 'route_count' in value:
+        route_count_value = _decode_defs_code_query_result_item_union_90_properties_route_count(value['route_count'], f"{prefix}.route_count")
+    else:
+        route_count_value = _decode_defs_code_query_result_item_union_90_properties_route_count(1, f"{prefix}.route_count")
+    if 'provenance' in value:
+        provenance_value = _decode_defs_code_query_result_item_union_90_properties_provenance(value['provenance'], f"{prefix}.provenance")
+    else:
+        provenance_value = _decode_defs_code_query_result_item_union_90_properties_provenance([], f"{prefix}.provenance")
+    if 'provenance_truncated' in value:
+        provenance_truncated_value = _decode_boolean(value['provenance_truncated'], f"{prefix}.provenance_truncated")
+    else:
+        provenance_truncated_value = _decode_boolean(False, f"{prefix}.provenance_truncated")
+    return CodeQueryGuardedPath(
+        alternatives=alternatives_value,
+        calls=calls_value,
+        collapsed_branches=collapsed_branches_value,
+        complete=complete_value,
+        continuation=continuation_value,
+        depth=depth_value,
+        direction=direction_value,
+        entry=entry_value,
+        event=event_value,
+        feasibility=feasibility_value,
+        guards=guards_value,
+        held=held_value,
+        loops=loops_value,
+        may_prior=may_prior_value,
+        open=open_value,
+        path_id=path_id_value,
+        pivot=pivot_value,
+        prior=prior_value,
+        procedure=procedure_value,
+        route_count=route_count_value,
+        provenance=provenance_value,
+        provenance_truncated=provenance_truncated_value,
+    )
+
 def _decode_code_query_import_binder(value: Any, prefix: str = 'CodeQueryImportBinder') -> CodeQueryImportBinder:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
@@ -13458,6 +14720,258 @@ def _decode_code_query_literal_occurrence(value: Any, prefix: str = 'CodeQueryLi
         trivial=trivial_value,
         provenance=provenance_value,
         provenance_truncated=provenance_truncated_value,
+    )
+
+def _decode_code_query_lock(value: Any, prefix: str = 'CodeQueryLock') -> CodeQueryLock:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'identity',
+        'site',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'identity',
+        'site',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    identity_value = _decode_code_query_lock_identity(value['identity'], f"{prefix}.identity")
+    site_value = _decode_site_context_view(value['site'], f"{prefix}.site")
+    return CodeQueryLock(
+        identity=identity_value,
+        site=site_value,
+    )
+
+def _decode_code_query_lock_control_gap(value: Any, prefix: str = 'CodeQueryLockControlGap') -> CodeQueryLockControlGap:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'capability',
+        'detail',
+        'kind',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'capability',
+        'detail',
+        'kind',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    capability_value = _decode_string(value['capability'], f"{prefix}.capability")
+    detail_value = _decode_string(value['detail'], f"{prefix}.detail")
+    kind_value = _decode_string(value['kind'], f"{prefix}.kind")
+    return CodeQueryLockControlGap(
+        capability=capability_value,
+        detail=detail_value,
+        kind=kind_value,
+    )
+
+def _decode_code_query_lock_held(value: Any, prefix: str = 'CodeQueryLockHeld') -> CodeQueryLockHeld:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'acquire_site',
+        'cause',
+        'completeness',
+        'hold',
+        'id',
+        'language',
+        'lock',
+        'mode',
+        'path',
+        'procedure_id',
+        'range',
+        'site',
+        'provenance',
+        'provenance_truncated',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'acquire_site',
+        'completeness',
+        'hold',
+        'id',
+        'language',
+        'lock',
+        'mode',
+        'path',
+        'procedure_id',
+        'range',
+        'site',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    acquire_site_value = _decode_site_context_view(value['acquire_site'], f"{prefix}.acquire_site")
+    if 'cause' in value:
+        cause_value = _decode_defs_code_query_result_item_union_81_properties_cause(value['cause'], f"{prefix}.cause")
+    else:
+        cause_value = None
+    completeness_value = _decode_string(value['completeness'], f"{prefix}.completeness")
+    hold_value = _decode_defs_code_query_lock_hold(value['hold'], f"{prefix}.hold")
+    id_value = _decode_string(value['id'], f"{prefix}.id")
+    language_value = _decode_string(value['language'], f"{prefix}.language")
+    lock_value = _decode_code_query_lock(value['lock'], f"{prefix}.lock")
+    mode_value = _decode_defs_code_query_lock_mode(value['mode'], f"{prefix}.mode")
+    path_value = _decode_string(value['path'], f"{prefix}.path")
+    procedure_id_value = _decode_string(value['procedure_id'], f"{prefix}.procedure_id")
+    range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
+    site_value = _decode_site_context_view(value['site'], f"{prefix}.site")
+    if 'provenance' in value:
+        provenance_value = _decode_defs_code_query_result_item_union_81_properties_provenance(value['provenance'], f"{prefix}.provenance")
+    else:
+        provenance_value = _decode_defs_code_query_result_item_union_81_properties_provenance([], f"{prefix}.provenance")
+    if 'provenance_truncated' in value:
+        provenance_truncated_value = _decode_boolean(value['provenance_truncated'], f"{prefix}.provenance_truncated")
+    else:
+        provenance_truncated_value = _decode_boolean(False, f"{prefix}.provenance_truncated")
+    return CodeQueryLockHeld(
+        acquire_site=acquire_site_value,
+        cause=cause_value,
+        completeness=completeness_value,
+        hold=hold_value,
+        id=id_value,
+        language=language_value,
+        lock=lock_value,
+        mode=mode_value,
+        path=path_value,
+        procedure_id=procedure_id_value,
+        range=range_value,
+        site=site_value,
+        provenance=provenance_value,
+        provenance_truncated=provenance_truncated_value,
+    )
+
+def _decode_code_query_lock_held_cause(value: Any, prefix: str = 'CodeQueryLockHeldCause') -> CodeQueryLockHeldCause:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'control_gap',
+        'detail',
+        'kind',
+        'site',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'kind',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    if 'control_gap' in value:
+        control_gap_value = _decode_defs_code_query_lock_held_cause_properties_control_gap(value['control_gap'], f"{prefix}.control_gap")
+    else:
+        control_gap_value = None
+    if 'detail' in value:
+        detail_value = _decode_defs_code_query_lock_held_cause_properties_detail(value['detail'], f"{prefix}.detail")
+    else:
+        detail_value = None
+    kind_value = _decode_defs_code_query_lock_hold_unknown(value['kind'], f"{prefix}.kind")
+    if 'site' in value:
+        site_value = _decode_defs_code_query_lock_held_cause_properties_site(value['site'], f"{prefix}.site")
+    else:
+        site_value = None
+    return CodeQueryLockHeldCause(
+        control_gap=control_gap_value,
+        detail=detail_value,
+        kind=kind_value,
+        site=site_value,
+    )
+
+def _decode_code_query_lock_identity(value: Any, prefix: str = 'CodeQueryLockIdentity') -> CodeQueryLockIdentity:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'class',
+        'inline',
+        'path',
+        'root',
+        'unknown_cause',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'inline',
+        'path',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    if 'class' in value:
+        class__value = _decode_defs_code_query_lock_identity_properties_class(value['class'], f"{prefix}.class")
+    else:
+        class__value = None
+    inline_value = _decode_boolean(value['inline'], f"{prefix}.inline")
+    path_value = _decode_defs_code_query_lock_identity_properties_path(value['path'], f"{prefix}.path")
+    if 'root' in value:
+        root_value = _decode_defs_code_query_lock_identity_properties_root(value['root'], f"{prefix}.root")
+    else:
+        root_value = None
+    if 'unknown_cause' in value:
+        unknown_cause_value = _decode_defs_code_query_lock_identity_properties_unknown_cause(value['unknown_cause'], f"{prefix}.unknown_cause")
+    else:
+        unknown_cause_value = None
+    return CodeQueryLockIdentity(
+        class_=class__value,
+        inline=inline_value,
+        path=path_value,
+        root=root_value,
+        unknown_cause=unknown_cause_value,
+    )
+
+def _decode_code_query_lock_root(value: Any, prefix: str = 'CodeQueryLockRoot') -> CodeQueryLockRoot:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'binding_end_byte',
+        'binding_start_byte',
+        'kind',
+        'name',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'kind',
+        'name',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    if 'binding_end_byte' in value:
+        binding_end_byte_value = _decode_defs_code_query_lock_root_properties_binding_end_byte(value['binding_end_byte'], f"{prefix}.binding_end_byte")
+    else:
+        binding_end_byte_value = None
+    if 'binding_start_byte' in value:
+        binding_start_byte_value = _decode_defs_code_query_lock_root_properties_binding_start_byte(value['binding_start_byte'], f"{prefix}.binding_start_byte")
+    else:
+        binding_start_byte_value = None
+    kind_value = _decode_defs_code_query_lock_root_kind(value['kind'], f"{prefix}.kind")
+    name_value = _decode_string(value['name'], f"{prefix}.name")
+    return CodeQueryLockRoot(
+        binding_end_byte=binding_end_byte_value,
+        binding_start_byte=binding_start_byte_value,
+        kind=kind_value,
+        name=name_value,
     )
 
 def _decode_code_query_loop_reason_variant1(value: Any, prefix: str = 'CodeQueryLoopReasonVariant1') -> CodeQueryLoopReasonVariant1:
@@ -14192,6 +15706,7 @@ def _decode_code_query_nilness_operation(value: Any, prefix: str = 'CodeQueryNil
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = {
         'ast_id',
+        'certainty',
         'coverage',
         'fact',
         'id',
@@ -14213,6 +15728,7 @@ def _decode_code_query_nilness_operation(value: Any, prefix: str = 'CodeQueryNil
     if unexpected:
         raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
     required = {
+        'certainty',
         'coverage',
         'fact',
         'id',
@@ -14233,6 +15749,7 @@ def _decode_code_query_nilness_operation(value: Any, prefix: str = 'CodeQueryNil
         ast_id_value = _decode_defs_code_query_result_item_union_40_properties_ast_id(value['ast_id'], f"{prefix}.ast_id")
     else:
         ast_id_value = None
+    certainty_value = _decode_string(value['certainty'], f"{prefix}.certainty")
     coverage_value = _decode_string(value['coverage'], f"{prefix}.coverage")
     fact_value = _decode_string(value['fact'], f"{prefix}.fact")
     id_value = _decode_string(value['id'], f"{prefix}.id")
@@ -14259,6 +15776,7 @@ def _decode_code_query_nilness_operation(value: Any, prefix: str = 'CodeQueryNil
         provenance_truncated_value = _decode_boolean(False, f"{prefix}.provenance_truncated")
     return CodeQueryNilnessOperation(
         ast_id=ast_id_value,
+        certainty=certainty_value,
         coverage=coverage_value,
         fact=fact_value,
         id=id_value,
@@ -14405,6 +15923,39 @@ def _decode_code_query_occurrence_target_variant3(value: Any, prefix: str = 'Cod
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = {
+        'fq_name',
+        'id',
+        'kind',
+        'semantic_model',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'fq_name',
+        'id',
+        'kind',
+        'semantic_model',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    fq_name_value = _decode_string(value['fq_name'], f"{prefix}.fq_name")
+    id_value = _decode_string(value['id'], f"{prefix}.id")
+    kind_value = _decode_defs_semantic_model_symbol_kind(value['kind'], f"{prefix}.kind")
+    semantic_model_value = _decode_semantic_model_provenance(value['semantic_model'], f"{prefix}.semantic_model")
+    return CodeQueryOccurrenceTargetVariant3(
+        fq_name=fq_name_value,
+        id=id_value,
+        kind=kind_value,
+        semantic_model=semantic_model_value,
+    )
+
+def _decode_code_query_occurrence_target_variant4(value: Any, prefix: str = 'CodeQueryOccurrenceTargetVariant4') -> CodeQueryOccurrenceTargetVariant4:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
         'kind',
         'name',
         'range',
@@ -14424,13 +15975,13 @@ def _decode_code_query_occurrence_target_variant3(value: Any, prefix: str = 'Cod
     kind_value = _decode_string(value['kind'], f"{prefix}.kind")
     name_value = _decode_string(value['name'], f"{prefix}.name")
     range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
-    return CodeQueryOccurrenceTargetVariant3(
+    return CodeQueryOccurrenceTargetVariant4(
         kind=kind_value,
         name=name_value,
         range=range_value,
     )
 
-def _decode_code_query_occurrence_target_variant4(value: Any, prefix: str = 'CodeQueryOccurrenceTargetVariant4') -> CodeQueryOccurrenceTargetVariant4:
+def _decode_code_query_occurrence_target_variant5(value: Any, prefix: str = 'CodeQueryOccurrenceTargetVariant5') -> CodeQueryOccurrenceTargetVariant5:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = {
@@ -14447,11 +15998,11 @@ def _decode_code_query_occurrence_target_variant4(value: Any, prefix: str = 'Cod
     if missing:
         raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
     status_value = _decode_string(value['status'], f"{prefix}.status")
-    return CodeQueryOccurrenceTargetVariant4(
+    return CodeQueryOccurrenceTargetVariant5(
         status=status_value,
     )
 
-def _decode_code_query_occurrence_target_variant5(value: Any, prefix: str = 'CodeQueryOccurrenceTargetVariant5') -> CodeQueryOccurrenceTargetVariant5:
+def _decode_code_query_occurrence_target_variant6(value: Any, prefix: str = 'CodeQueryOccurrenceTargetVariant6') -> CodeQueryOccurrenceTargetVariant6:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = set()
@@ -14463,7 +16014,7 @@ def _decode_code_query_occurrence_target_variant5(value: Any, prefix: str = 'Cod
     missing = required - actual
     if missing:
         raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
-    return CodeQueryOccurrenceTargetVariant5(
+    return CodeQueryOccurrenceTargetVariant6(
     )
 
 def _decode_code_query_overload_selection(value: Any, prefix: str = 'CodeQueryOverloadSelection') -> CodeQueryOverloadSelection:
@@ -14539,6 +16090,43 @@ def _decode_code_query_overload_selection(value: Any, prefix: str = 'CodeQueryOv
         provenance_truncated=provenance_truncated_value,
     )
 
+def _decode_code_query_pair(value: Any, prefix: str = 'CodeQueryPair') -> CodeQueryPair:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'left',
+        'right',
+        'provenance',
+        'provenance_truncated',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'left',
+        'right',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    left_value = _decode_defs_code_query_result_item_2(value['left'], f"{prefix}.left")
+    right_value = _decode_defs_code_query_result_item_2(value['right'], f"{prefix}.right")
+    if 'provenance' in value:
+        provenance_value = _decode_defs_code_query_result_item_union_92_properties_provenance(value['provenance'], f"{prefix}.provenance")
+    else:
+        provenance_value = _decode_defs_code_query_result_item_union_92_properties_provenance([], f"{prefix}.provenance")
+    if 'provenance_truncated' in value:
+        provenance_truncated_value = _decode_boolean(value['provenance_truncated'], f"{prefix}.provenance_truncated")
+    else:
+        provenance_truncated_value = _decode_boolean(False, f"{prefix}.provenance_truncated")
+    return CodeQueryPair(
+        left=left_value,
+        right=right_value,
+        provenance=provenance_value,
+        provenance_truncated=provenance_truncated_value,
+    )
+
 def _decode_code_query_path_segment(value: Any, prefix: str = 'CodeQueryPathSegment') -> CodeQueryPathSegment:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
@@ -14579,38 +16167,38 @@ def _decode_code_query_path_segment(value: Any, prefix: str = 'CodeQueryPathSegm
     if missing:
         raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
     if 'ast_id' in value:
-        ast_id_value = _decode_defs_code_query_result_item_union_83_properties_ast_id(value['ast_id'], f"{prefix}.ast_id")
+        ast_id_value = _decode_defs_code_query_result_item_union_84_properties_ast_id(value['ast_id'], f"{prefix}.ast_id")
     else:
         ast_id_value = None
-    end_byte_value = _decode_defs_code_query_result_item_union_83_properties_end_byte(value['end_byte'], f"{prefix}.end_byte")
+    end_byte_value = _decode_defs_code_query_result_item_union_84_properties_end_byte(value['end_byte'], f"{prefix}.end_byte")
     if 'generic_arity' in value:
-        generic_arity_value = _decode_defs_code_query_result_item_union_83_properties_generic_arity(value['generic_arity'], f"{prefix}.generic_arity")
+        generic_arity_value = _decode_defs_code_query_result_item_union_84_properties_generic_arity(value['generic_arity'], f"{prefix}.generic_arity")
     else:
         generic_arity_value = None
     id_value = _decode_string(value['id'], f"{prefix}.id")
     language_value = _decode_string(value['language'], f"{prefix}.language")
     if 'namespace' in value:
-        namespace_value = _decode_defs_code_query_result_item_union_83_properties_namespace(value['namespace'], f"{prefix}.namespace")
+        namespace_value = _decode_defs_code_query_result_item_union_84_properties_namespace(value['namespace'], f"{prefix}.namespace")
     else:
         namespace_value = None
-    ordinal_value = _decode_defs_code_query_result_item_union_83_properties_ordinal(value['ordinal'], f"{prefix}.ordinal")
+    ordinal_value = _decode_defs_code_query_result_item_union_84_properties_ordinal(value['ordinal'], f"{prefix}.ordinal")
     path_value = _decode_string(value['path'], f"{prefix}.path")
     path_ast_id_value = _decode_string(value['path_ast_id'], f"{prefix}.path_ast_id")
     range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
     if 'resolution_status' in value:
-        resolution_status_value = _decode_defs_code_query_result_item_union_83_properties_resolution_status(value['resolution_status'], f"{prefix}.resolution_status")
+        resolution_status_value = _decode_defs_code_query_result_item_union_84_properties_resolution_status(value['resolution_status'], f"{prefix}.resolution_status")
     else:
         resolution_status_value = None
-    start_byte_value = _decode_defs_code_query_result_item_union_83_properties_start_byte(value['start_byte'], f"{prefix}.start_byte")
+    start_byte_value = _decode_defs_code_query_result_item_union_84_properties_start_byte(value['start_byte'], f"{prefix}.start_byte")
     if 'target_count' in value:
-        target_count_value = _decode_defs_code_query_result_item_union_83_properties_target_count(value['target_count'], f"{prefix}.target_count")
+        target_count_value = _decode_defs_code_query_result_item_union_84_properties_target_count(value['target_count'], f"{prefix}.target_count")
     else:
         target_count_value = None
     text_value = _decode_string(value['text'], f"{prefix}.text")
     if 'provenance' in value:
-        provenance_value = _decode_defs_code_query_result_item_union_83_properties_provenance(value['provenance'], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_84_properties_provenance(value['provenance'], f"{prefix}.provenance")
     else:
-        provenance_value = _decode_defs_code_query_result_item_union_83_properties_provenance([], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_84_properties_provenance([], f"{prefix}.provenance")
     if 'provenance_truncated' in value:
         provenance_truncated_value = _decode_boolean(value['provenance_truncated'], f"{prefix}.provenance_truncated")
     else:
@@ -15813,6 +17401,7 @@ def _decode_code_query_python_rule_fact(value: Any, prefix: str = 'CodeQueryPyth
         'returns_receiver',
         'scope_is_public',
         'scope_kind',
+        'script_module',
         'self_assignment',
         'target_id',
         'terminal_elif_else',
@@ -16151,6 +17740,10 @@ def _decode_code_query_python_rule_fact(value: Any, prefix: str = 'CodeQueryPyth
         scope_kind_value = _decode_defs_code_query_result_item_union_77_properties_scope_kind(value['scope_kind'], f"{prefix}.scope_kind")
     else:
         scope_kind_value = None
+    if 'script_module' in value:
+        script_module_value = _decode_defs_code_query_result_item_union_77_properties_script_module(value['script_module'], f"{prefix}.script_module")
+    else:
+        script_module_value = None
     if 'self_assignment' in value:
         self_assignment_value = _decode_defs_code_query_result_item_union_77_properties_self_assignment(value['self_assignment'], f"{prefix}.self_assignment")
     else:
@@ -16276,6 +17869,7 @@ def _decode_code_query_python_rule_fact(value: Any, prefix: str = 'CodeQueryPyth
         returns_receiver=returns_receiver_value,
         scope_is_public=scope_is_public_value,
         scope_kind=scope_kind_value,
+        script_module=script_module_value,
         self_assignment=self_assignment_value,
         target_id=target_id_value,
         terminal_elif_else=terminal_elif_else_value,
@@ -16321,17 +17915,17 @@ def _decode_code_query_qualified_path(value: Any, prefix: str = 'CodeQueryQualif
     if missing:
         raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
     ast_id_value = _decode_string(value['ast_id'], f"{prefix}.ast_id")
-    end_byte_value = _decode_defs_code_query_result_item_union_82_properties_end_byte(value['end_byte'], f"{prefix}.end_byte")
+    end_byte_value = _decode_defs_code_query_result_item_union_83_properties_end_byte(value['end_byte'], f"{prefix}.end_byte")
     id_value = _decode_string(value['id'], f"{prefix}.id")
     language_value = _decode_string(value['language'], f"{prefix}.language")
     path_value = _decode_string(value['path'], f"{prefix}.path")
     range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
-    segment_count_value = _decode_defs_code_query_result_item_union_82_properties_segment_count(value['segment_count'], f"{prefix}.segment_count")
-    start_byte_value = _decode_defs_code_query_result_item_union_82_properties_start_byte(value['start_byte'], f"{prefix}.start_byte")
+    segment_count_value = _decode_defs_code_query_result_item_union_83_properties_segment_count(value['segment_count'], f"{prefix}.segment_count")
+    start_byte_value = _decode_defs_code_query_result_item_union_83_properties_start_byte(value['start_byte'], f"{prefix}.start_byte")
     if 'provenance' in value:
-        provenance_value = _decode_defs_code_query_result_item_union_82_properties_provenance(value['provenance'], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_83_properties_provenance(value['provenance'], f"{prefix}.provenance")
     else:
-        provenance_value = _decode_defs_code_query_result_item_union_82_properties_provenance([], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_83_properties_provenance([], f"{prefix}.provenance")
     if 'provenance_truncated' in value:
         provenance_truncated_value = _decode_boolean(value['provenance_truncated'], f"{prefix}.provenance_truncated")
     else:
@@ -20640,6 +22234,43 @@ def _decode_code_query_result_ref_variant76(value: Any, prefix: str = 'CodeQuery
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = {
+        'hold',
+        'id',
+        'path',
+        'procedure_id',
+        'range',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'hold',
+        'id',
+        'path',
+        'procedure_id',
+        'range',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    hold_value = _decode_string(value['hold'], f"{prefix}.hold")
+    id_value = _decode_string(value['id'], f"{prefix}.id")
+    path_value = _decode_string(value['path'], f"{prefix}.path")
+    procedure_id_value = _decode_string(value['procedure_id'], f"{prefix}.procedure_id")
+    range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
+    return CodeQueryResultRefVariant76(
+        hold=hold_value,
+        id=id_value,
+        path=path_value,
+        procedure_id=procedure_id_value,
+        range=range_value,
+    )
+
+def _decode_code_query_result_ref_variant77(value: Any, prefix: str = 'CodeQueryResultRefVariant77') -> CodeQueryResultRefVariant77:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
         'id',
         'path',
         'predicate',
@@ -20665,7 +22296,7 @@ def _decode_code_query_result_ref_variant76(value: Any, prefix: str = 'CodeQuery
     predicate_value = _decode_string(value['predicate'], f"{prefix}.predicate")
     procedure_id_value = _decode_string(value['procedure_id'], f"{prefix}.procedure_id")
     range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
-    return CodeQueryResultRefVariant76(
+    return CodeQueryResultRefVariant77(
         id=id_value,
         path=path_value,
         predicate=predicate_value,
@@ -20673,7 +22304,7 @@ def _decode_code_query_result_ref_variant76(value: Any, prefix: str = 'CodeQuery
         range=range_value,
     )
 
-def _decode_code_query_result_ref_variant77(value: Any, prefix: str = 'CodeQueryResultRefVariant77') -> CodeQueryResultRefVariant77:
+def _decode_code_query_result_ref_variant78(value: Any, prefix: str = 'CodeQueryResultRefVariant78') -> CodeQueryResultRefVariant78:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = {
@@ -20702,41 +22333,12 @@ def _decode_code_query_result_ref_variant77(value: Any, prefix: str = 'CodeQuery
     outcome_value = _decode_string(value['outcome'], f"{prefix}.outcome")
     path_value = _decode_string(value['path'], f"{prefix}.path")
     range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
-    return CodeQueryResultRefVariant77(
+    return CodeQueryResultRefVariant78(
         domain=domain_value,
         id=id_value,
         outcome=outcome_value,
         path=path_value,
         range=range_value,
-    )
-
-def _decode_code_query_result_ref_variant78(value: Any, prefix: str = 'CodeQueryResultRefVariant78') -> CodeQueryResultRefVariant78:
-    if not isinstance(value, dict):
-        raise TypeDecoderError(f"{prefix}: expected object")
-    expected = {
-        'id',
-        'name',
-        'path',
-    }
-    actual = set(value)
-    unexpected = actual - expected
-    if unexpected:
-        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
-    required = {
-        'id',
-        'name',
-        'path',
-    }
-    missing = required - actual
-    if missing:
-        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
-    id_value = _decode_string(value['id'], f"{prefix}.id")
-    name_value = _decode_string(value['name'], f"{prefix}.name")
-    path_value = _decode_string(value['path'], f"{prefix}.path")
-    return CodeQueryResultRefVariant78(
-        id=id_value,
-        name=name_value,
-        path=path_value,
     )
 
 def _decode_code_query_result_ref_variant79(value: Any, prefix: str = 'CodeQueryResultRefVariant79') -> CodeQueryResultRefVariant79:
@@ -20811,6 +22413,35 @@ def _decode_code_query_result_ref_variant80(value: Any, prefix: str = 'CodeQuery
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = {
+        'id',
+        'name',
+        'path',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'id',
+        'name',
+        'path',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    id_value = _decode_string(value['id'], f"{prefix}.id")
+    name_value = _decode_string(value['name'], f"{prefix}.name")
+    path_value = _decode_string(value['path'], f"{prefix}.path")
+    return CodeQueryResultRefVariant80(
+        id=id_value,
+        name=name_value,
+        path=path_value,
+    )
+
+def _decode_code_query_result_ref_variant81(value: Any, prefix: str = 'CodeQueryResultRefVariant81') -> CodeQueryResultRefVariant81:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
         'from_name',
         'id',
         'path',
@@ -20836,7 +22467,7 @@ def _decode_code_query_result_ref_variant80(value: Any, prefix: str = 'CodeQuery
     path_value = _decode_string(value['path'], f"{prefix}.path")
     scope_value = _decode_string(value['scope'], f"{prefix}.scope")
     to_name_value = _decode_string(value['to_name'], f"{prefix}.to_name")
-    return CodeQueryResultRefVariant80(
+    return CodeQueryResultRefVariant81(
         from_name=from_name_value,
         id=id_value,
         path=path_value,
@@ -20844,7 +22475,7 @@ def _decode_code_query_result_ref_variant80(value: Any, prefix: str = 'CodeQuery
         to_name=to_name_value,
     )
 
-def _decode_code_query_result_ref_variant81(value: Any, prefix: str = 'CodeQueryResultRefVariant81') -> CodeQueryResultRefVariant81:
+def _decode_code_query_result_ref_variant82(value: Any, prefix: str = 'CodeQueryResultRefVariant82') -> CodeQueryResultRefVariant82:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = {
@@ -20867,13 +22498,13 @@ def _decode_code_query_result_ref_variant81(value: Any, prefix: str = 'CodeQuery
     configuration_id_value = _decode_string(value['configuration_id'], f"{prefix}.configuration_id")
     id_value = _decode_string(value['id'], f"{prefix}.id")
     path_value = _decode_string(value['path'], f"{prefix}.path")
-    return CodeQueryResultRefVariant81(
+    return CodeQueryResultRefVariant82(
         configuration_id=configuration_id_value,
         id=id_value,
         path=path_value,
     )
 
-def _decode_code_query_result_ref_variant82(value: Any, prefix: str = 'CodeQueryResultRefVariant82') -> CodeQueryResultRefVariant82:
+def _decode_code_query_result_ref_variant83(value: Any, prefix: str = 'CodeQueryResultRefVariant83') -> CodeQueryResultRefVariant83:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = {
@@ -20901,56 +22532,13 @@ def _decode_code_query_result_ref_variant82(value: Any, prefix: str = 'CodeQuery
     id_value = _decode_string(value['id'], f"{prefix}.id")
     path_value = _decode_string(value['path'], f"{prefix}.path")
     range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
-    segment_count_value = _decode_defs_code_query_result_ref_union_81_properties_segment_count(value['segment_count'], f"{prefix}.segment_count")
-    return CodeQueryResultRefVariant82(
+    segment_count_value = _decode_defs_code_query_result_ref_union_82_properties_segment_count(value['segment_count'], f"{prefix}.segment_count")
+    return CodeQueryResultRefVariant83(
         ast_id=ast_id_value,
         id=id_value,
         path=path_value,
         range=range_value,
         segment_count=segment_count_value,
-    )
-
-def _decode_code_query_result_ref_variant83(value: Any, prefix: str = 'CodeQueryResultRefVariant83') -> CodeQueryResultRefVariant83:
-    if not isinstance(value, dict):
-        raise TypeDecoderError(f"{prefix}: expected object")
-    expected = {
-        'ast_id',
-        'id',
-        'ordinal',
-        'path',
-        'range',
-        'text',
-    }
-    actual = set(value)
-    unexpected = actual - expected
-    if unexpected:
-        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
-    required = {
-        'id',
-        'ordinal',
-        'path',
-        'range',
-        'text',
-    }
-    missing = required - actual
-    if missing:
-        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
-    if 'ast_id' in value:
-        ast_id_value = _decode_defs_code_query_result_ref_union_82_properties_ast_id(value['ast_id'], f"{prefix}.ast_id")
-    else:
-        ast_id_value = None
-    id_value = _decode_string(value['id'], f"{prefix}.id")
-    ordinal_value = _decode_defs_code_query_result_ref_union_82_properties_ordinal(value['ordinal'], f"{prefix}.ordinal")
-    path_value = _decode_string(value['path'], f"{prefix}.path")
-    range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
-    text_value = _decode_string(value['text'], f"{prefix}.text")
-    return CodeQueryResultRefVariant83(
-        ast_id=ast_id_value,
-        id=id_value,
-        ordinal=ordinal_value,
-        path=path_value,
-        range=range_value,
-        text=text_value,
     )
 
 def _decode_code_query_result_ref_variant84(value: Any, prefix: str = 'CodeQueryResultRefVariant84') -> CodeQueryResultRefVariant84:
@@ -20959,9 +22547,10 @@ def _decode_code_query_result_ref_variant84(value: Any, prefix: str = 'CodeQuery
     expected = {
         'ast_id',
         'id',
-        'kind',
+        'ordinal',
         'path',
         'range',
+        'text',
     }
     actual = set(value)
     unexpected = actual - expected
@@ -20969,9 +22558,10 @@ def _decode_code_query_result_ref_variant84(value: Any, prefix: str = 'CodeQuery
         raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
     required = {
         'id',
-        'kind',
+        'ordinal',
         'path',
         'range',
+        'text',
     }
     missing = required - actual
     if missing:
@@ -20981,10 +22571,51 @@ def _decode_code_query_result_ref_variant84(value: Any, prefix: str = 'CodeQuery
     else:
         ast_id_value = None
     id_value = _decode_string(value['id'], f"{prefix}.id")
+    ordinal_value = _decode_defs_code_query_result_ref_union_83_properties_ordinal(value['ordinal'], f"{prefix}.ordinal")
+    path_value = _decode_string(value['path'], f"{prefix}.path")
+    range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
+    text_value = _decode_string(value['text'], f"{prefix}.text")
+    return CodeQueryResultRefVariant84(
+        ast_id=ast_id_value,
+        id=id_value,
+        ordinal=ordinal_value,
+        path=path_value,
+        range=range_value,
+        text=text_value,
+    )
+
+def _decode_code_query_result_ref_variant85(value: Any, prefix: str = 'CodeQueryResultRefVariant85') -> CodeQueryResultRefVariant85:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'ast_id',
+        'id',
+        'kind',
+        'path',
+        'range',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'id',
+        'kind',
+        'path',
+        'range',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    if 'ast_id' in value:
+        ast_id_value = _decode_defs_code_query_result_ref_union_84_properties_ast_id(value['ast_id'], f"{prefix}.ast_id")
+    else:
+        ast_id_value = None
+    id_value = _decode_string(value['id'], f"{prefix}.id")
     kind_value = _decode_string(value['kind'], f"{prefix}.kind")
     path_value = _decode_string(value['path'], f"{prefix}.path")
     range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
-    return CodeQueryResultRefVariant84(
+    return CodeQueryResultRefVariant85(
         ast_id=ast_id_value,
         id=id_value,
         kind=kind_value,
@@ -20992,7 +22623,7 @@ def _decode_code_query_result_ref_variant84(value: Any, prefix: str = 'CodeQuery
         range=range_value,
     )
 
-def _decode_code_query_result_ref_variant85(value: Any, prefix: str = 'CodeQueryResultRefVariant85') -> CodeQueryResultRefVariant85:
+def _decode_code_query_result_ref_variant86(value: Any, prefix: str = 'CodeQueryResultRefVariant86') -> CodeQueryResultRefVariant86:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = {
@@ -21021,7 +22652,7 @@ def _decode_code_query_result_ref_variant85(value: Any, prefix: str = 'CodeQuery
     id_value = _decode_string(value['id'], f"{prefix}.id")
     path_value = _decode_string(value['path'], f"{prefix}.path")
     range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
-    return CodeQueryResultRefVariant85(
+    return CodeQueryResultRefVariant86(
         exported_name=exported_name_value,
         form=form_value,
         id=id_value,
@@ -21029,7 +22660,7 @@ def _decode_code_query_result_ref_variant85(value: Any, prefix: str = 'CodeQuery
         range=range_value,
     )
 
-def _decode_code_query_result_ref_variant86(value: Any, prefix: str = 'CodeQueryResultRefVariant86') -> CodeQueryResultRefVariant86:
+def _decode_code_query_result_ref_variant87(value: Any, prefix: str = 'CodeQueryResultRefVariant87') -> CodeQueryResultRefVariant87:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = {
@@ -21055,14 +22686,14 @@ def _decode_code_query_result_ref_variant86(value: Any, prefix: str = 'CodeQuery
     id_value = _decode_string(value['id'], f"{prefix}.id")
     origin_value = _decode_string(value['origin'], f"{prefix}.origin")
     path_value = _decode_string(value['path'], f"{prefix}.path")
-    return CodeQueryResultRefVariant86(
+    return CodeQueryResultRefVariant87(
         fq_name=fq_name_value,
         id=id_value,
         origin=origin_value,
         path=path_value,
     )
 
-def _decode_code_query_result_ref_variant87(value: Any, prefix: str = 'CodeQueryResultRefVariant87') -> CodeQueryResultRefVariant87:
+def _decode_code_query_result_ref_variant88(value: Any, prefix: str = 'CodeQueryResultRefVariant88') -> CodeQueryResultRefVariant88:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = {
@@ -21082,12 +22713,12 @@ def _decode_code_query_result_ref_variant87(value: Any, prefix: str = 'CodeQuery
         raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
     id_value = _decode_string(value['id'], f"{prefix}.id")
     path_value = _decode_string(value['path'], f"{prefix}.path")
-    return CodeQueryResultRefVariant87(
+    return CodeQueryResultRefVariant88(
         id=id_value,
         path=path_value,
     )
 
-def _decode_code_query_result_ref_variant88(value: Any, prefix: str = 'CodeQueryResultRefVariant88') -> CodeQueryResultRefVariant88:
+def _decode_code_query_result_ref_variant89(value: Any, prefix: str = 'CodeQueryResultRefVariant89') -> CodeQueryResultRefVariant89:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = {
@@ -21113,48 +22744,9 @@ def _decode_code_query_result_ref_variant88(value: Any, prefix: str = 'CodeQuery
     id_value = _decode_string(value['id'], f"{prefix}.id")
     path_value = _decode_string(value['path'], f"{prefix}.path")
     range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
-    return CodeQueryResultRefVariant88(
+    return CodeQueryResultRefVariant89(
         fact_id=fact_id_value,
         id=id_value,
-        path=path_value,
-        range=range_value,
-    )
-
-def _decode_code_query_result_ref_variant89(value: Any, prefix: str = 'CodeQueryResultRefVariant89') -> CodeQueryResultRefVariant89:
-    if not isinstance(value, dict):
-        raise TypeDecoderError(f"{prefix}: expected object")
-    expected = {
-        'domain',
-        'id',
-        'operator',
-        'path',
-        'range',
-    }
-    actual = set(value)
-    unexpected = actual - expected
-    if unexpected:
-        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
-    required = {
-        'domain',
-        'id',
-        'operator',
-        'path',
-    }
-    missing = required - actual
-    if missing:
-        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
-    domain_value = _decode_string(value['domain'], f"{prefix}.domain")
-    id_value = _decode_string(value['id'], f"{prefix}.id")
-    operator_value = _decode_string(value['operator'], f"{prefix}.operator")
-    path_value = _decode_string(value['path'], f"{prefix}.path")
-    if 'range' in value:
-        range_value = _decode_defs_code_query_result_ref_union_88_properties_range(value['range'], f"{prefix}.range")
-    else:
-        range_value = None
-    return CodeQueryResultRefVariant89(
-        domain=domain_value,
-        id=id_value,
-        operator=operator_value,
         path=path_value,
         range=range_value,
     )
@@ -21202,6 +22794,140 @@ def _decode_code_query_result_ref_variant9(value: Any, prefix: str = 'CodeQueryR
         range=range_value,
         source_id=source_id_value,
         target_id=target_id_value,
+    )
+
+def _decode_code_query_result_ref_variant90(value: Any, prefix: str = 'CodeQueryResultRefVariant90') -> CodeQueryResultRefVariant90:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'domain',
+        'id',
+        'operator',
+        'path',
+        'range',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'domain',
+        'id',
+        'operator',
+        'path',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    domain_value = _decode_string(value['domain'], f"{prefix}.domain")
+    id_value = _decode_string(value['id'], f"{prefix}.id")
+    operator_value = _decode_string(value['operator'], f"{prefix}.operator")
+    path_value = _decode_string(value['path'], f"{prefix}.path")
+    if 'range' in value:
+        range_value = _decode_defs_code_query_result_ref_union_89_properties_range(value['range'], f"{prefix}.range")
+    else:
+        range_value = None
+    return CodeQueryResultRefVariant90(
+        domain=domain_value,
+        id=id_value,
+        operator=operator_value,
+        path=path_value,
+        range=range_value,
+    )
+
+def _decode_code_query_result_ref_variant91(value: Any, prefix: str = 'CodeQueryResultRefVariant91') -> CodeQueryResultRefVariant91:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'case_id',
+        'kind',
+        'path',
+        'range',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'case_id',
+        'kind',
+        'path',
+        'range',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    case_id_value = _decode_string(value['case_id'], f"{prefix}.case_id")
+    kind_value = _decode_defs_contract_case_kind(value['kind'], f"{prefix}.kind")
+    path_value = _decode_defs_code_query_result_ref_union_90_properties_path(value['path'], f"{prefix}.path")
+    range_value = _decode_defs_code_query_result_ref_union_90_properties_range(value['range'], f"{prefix}.range")
+    return CodeQueryResultRefVariant91(
+        case_id=case_id_value,
+        kind=kind_value,
+        path=path_value,
+        range=range_value,
+    )
+
+def _decode_code_query_result_ref_variant92(value: Any, prefix: str = 'CodeQueryResultRefVariant92') -> CodeQueryResultRefVariant92:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'event_kind',
+        'path',
+        'path_id',
+        'range',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'event_kind',
+        'path',
+        'path_id',
+        'range',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    event_kind_value = _decode_defs_guarded_path_event_kind(value['event_kind'], f"{prefix}.event_kind")
+    path_value = _decode_defs_code_query_result_ref_union_91_properties_path(value['path'], f"{prefix}.path")
+    path_id_value = _decode_string(value['path_id'], f"{prefix}.path_id")
+    range_value = _decode_defs_code_query_result_ref_union_91_properties_range(value['range'], f"{prefix}.range")
+    return CodeQueryResultRefVariant92(
+        event_kind=event_kind_value,
+        path=path_value,
+        path_id=path_id_value,
+        range=range_value,
+    )
+
+def _decode_code_query_result_ref_variant93(value: Any, prefix: str = 'CodeQueryResultRefVariant93') -> CodeQueryResultRefVariant93:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'id',
+        'path',
+        'range',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'id',
+        'path',
+        'range',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    id_value = _decode_string(value['id'], f"{prefix}.id")
+    path_value = _decode_string(value['path'], f"{prefix}.path")
+    range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
+    return CodeQueryResultRefVariant93(
+        id=id_value,
+        path=path_value,
+        range=range_value,
     )
 
 def _decode_code_query_result_subject_assignment(value: Any, prefix: str = 'CodeQueryResultSubjectAssignment') -> CodeQueryResultSubjectAssignment:
@@ -21419,39 +23145,39 @@ def _decode_code_query_rewrite_path(value: Any, prefix: str = 'CodeQueryRewriteP
     if missing:
         raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
     completeness_value = _decode_string(value['completeness'], f"{prefix}.completeness")
-    declared_bound_value = _decode_defs_code_query_result_item_union_81_properties_declared_bound(value['declared_bound'], f"{prefix}.declared_bound")
+    declared_bound_value = _decode_defs_code_query_result_item_union_82_properties_declared_bound(value['declared_bound'], f"{prefix}.declared_bound")
     domain_value = _decode_string(value['domain'], f"{prefix}.domain")
-    end_byte_value = _decode_defs_code_query_result_item_union_81_properties_end_byte(value['end_byte'], f"{prefix}.end_byte")
+    end_byte_value = _decode_defs_code_query_result_item_union_82_properties_end_byte(value['end_byte'], f"{prefix}.end_byte")
     if 'explored' in value:
-        explored_value = _decode_defs_code_query_result_item_union_81_properties_explored(value['explored'], f"{prefix}.explored")
+        explored_value = _decode_defs_code_query_result_item_union_82_properties_explored(value['explored'], f"{prefix}.explored")
     else:
         explored_value = None
     if 'fixed_point' in value:
-        fixed_point_value = _decode_defs_code_query_result_item_union_81_properties_fixed_point(value['fixed_point'], f"{prefix}.fixed_point")
+        fixed_point_value = _decode_defs_code_query_result_item_union_82_properties_fixed_point(value['fixed_point'], f"{prefix}.fixed_point")
     else:
         fixed_point_value = None
-    generation_value = _decode_defs_code_query_result_item_union_81_properties_generation(value['generation'], f"{prefix}.generation")
+    generation_value = _decode_defs_code_query_result_item_union_82_properties_generation(value['generation'], f"{prefix}.generation")
     id_value = _decode_string(value['id'], f"{prefix}.id")
     language_value = _decode_string(value['language'], f"{prefix}.language")
     origin_specifier_value = _decode_string(value['origin_specifier'], f"{prefix}.origin_specifier")
     outcome_value = _decode_string(value['outcome'], f"{prefix}.outcome")
     path_value = _decode_string(value['path'], f"{prefix}.path")
     range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
-    start_byte_value = _decode_defs_code_query_result_item_union_81_properties_start_byte(value['start_byte'], f"{prefix}.start_byte")
-    step_count_value = _decode_defs_code_query_result_item_union_81_properties_step_count(value['step_count'], f"{prefix}.step_count")
-    steps_value = _decode_defs_code_query_result_item_union_81_properties_steps(value['steps'], f"{prefix}.steps")
+    start_byte_value = _decode_defs_code_query_result_item_union_82_properties_start_byte(value['start_byte'], f"{prefix}.start_byte")
+    step_count_value = _decode_defs_code_query_result_item_union_82_properties_step_count(value['step_count'], f"{prefix}.step_count")
+    steps_value = _decode_defs_code_query_result_item_union_82_properties_steps(value['steps'], f"{prefix}.steps")
     if 'uncovered_domains' in value:
-        uncovered_domains_value = _decode_defs_code_query_result_item_union_81_properties_uncovered_domains(value['uncovered_domains'], f"{prefix}.uncovered_domains")
+        uncovered_domains_value = _decode_defs_code_query_result_item_union_82_properties_uncovered_domains(value['uncovered_domains'], f"{prefix}.uncovered_domains")
     else:
-        uncovered_domains_value = _decode_defs_code_query_result_item_union_81_properties_uncovered_domains([], f"{prefix}.uncovered_domains")
+        uncovered_domains_value = _decode_defs_code_query_result_item_union_82_properties_uncovered_domains([], f"{prefix}.uncovered_domains")
     if 'witness' in value:
-        witness_value = _decode_defs_code_query_result_item_union_81_properties_witness(value['witness'], f"{prefix}.witness")
+        witness_value = _decode_defs_code_query_result_item_union_82_properties_witness(value['witness'], f"{prefix}.witness")
     else:
-        witness_value = _decode_defs_code_query_result_item_union_81_properties_witness([], f"{prefix}.witness")
+        witness_value = _decode_defs_code_query_result_item_union_82_properties_witness([], f"{prefix}.witness")
     if 'provenance' in value:
-        provenance_value = _decode_defs_code_query_result_item_union_81_properties_provenance(value['provenance'], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_82_properties_provenance(value['provenance'], f"{prefix}.provenance")
     else:
-        provenance_value = _decode_defs_code_query_result_item_union_81_properties_provenance([], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_82_properties_provenance([], f"{prefix}.provenance")
     if 'provenance_truncated' in value:
         provenance_truncated_value = _decode_boolean(value['provenance_truncated'], f"{prefix}.provenance_truncated")
     else:
@@ -21913,13 +23639,13 @@ def _decode_code_query_source_set(value: Any, prefix: str = 'CodeQuerySourceSet'
     id_value = _decode_string(value['id'], f"{prefix}.id")
     name_value = _decode_string(value['name'], f"{prefix}.name")
     if 'target_id' in value:
-        target_id_value = _decode_defs_code_query_result_item_union_84_properties_target_id(value['target_id'], f"{prefix}.target_id")
+        target_id_value = _decode_defs_code_query_result_item_union_85_properties_target_id(value['target_id'], f"{prefix}.target_id")
     else:
         target_id_value = None
     if 'provenance' in value:
-        provenance_value = _decode_defs_code_query_result_item_union_84_properties_provenance(value['provenance'], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_85_properties_provenance(value['provenance'], f"{prefix}.provenance")
     else:
-        provenance_value = _decode_defs_code_query_result_item_union_84_properties_provenance([], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_85_properties_provenance([], f"{prefix}.provenance")
     if 'provenance_truncated' in value:
         provenance_truncated_value = _decode_boolean(value['provenance_truncated'], f"{prefix}.provenance_truncated")
     else:
@@ -22734,14 +24460,14 @@ def _decode_code_query_topology_edge(value: Any, prefix: str = 'CodeQueryTopolog
     id_value = _decode_string(value['id'], f"{prefix}.id")
     scope_value = _decode_string(value['scope'], f"{prefix}.scope")
     if 'to_id' in value:
-        to_id_value = _decode_defs_code_query_result_item_union_86_properties_to_id(value['to_id'], f"{prefix}.to_id")
+        to_id_value = _decode_defs_code_query_result_item_union_87_properties_to_id(value['to_id'], f"{prefix}.to_id")
     else:
         to_id_value = None
     to_name_value = _decode_string(value['to_name'], f"{prefix}.to_name")
     if 'provenance' in value:
-        provenance_value = _decode_defs_code_query_result_item_union_86_properties_provenance(value['provenance'], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_87_properties_provenance(value['provenance'], f"{prefix}.provenance")
     else:
-        provenance_value = _decode_defs_code_query_result_item_union_86_properties_provenance([], f"{prefix}.provenance")
+        provenance_value = _decode_defs_code_query_result_item_union_87_properties_provenance([], f"{prefix}.provenance")
     if 'provenance_truncated' in value:
         provenance_truncated_value = _decode_boolean(value['provenance_truncated'], f"{prefix}.provenance_truncated")
     else:
@@ -23819,6 +25545,178 @@ def _decode_configuration_route_selector_variant2(value: Any, prefix: str = 'Con
         _Index=_Index_value,
     )
 
+def _decode_contract_constructor(value: Any, prefix: str = 'ContractConstructor') -> ContractConstructor:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'identity',
+        'variant',
+        'written_callee',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'identity',
+        'variant',
+        'written_callee',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    identity_value = _decode_defs_contract_constructor_identity(value['identity'], f"{prefix}.identity")
+    variant_value = _decode_defs_contract_constructor_variant(value['variant'], f"{prefix}.variant")
+    written_callee_value = _decode_defs_contract_constructor_properties_written_callee(value['written_callee'], f"{prefix}.written_callee")
+    return ContractConstructor(
+        identity=identity_value,
+        variant=variant_value,
+        written_callee=written_callee_value,
+    )
+
+def _decode_contract_error_origin(value: Any, prefix: str = 'ContractErrorOrigin') -> ContractErrorOrigin:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'conversion',
+        'kind',
+        'macro_path',
+        'predicate',
+        'try_operand',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'conversion',
+        'kind',
+        'macro_path',
+        'predicate',
+        'try_operand',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    conversion_value = _decode_defs_contract_error_conversion(value['conversion'], f"{prefix}.conversion")
+    kind_value = _decode_defs_contract_error_origin_kind(value['kind'], f"{prefix}.kind")
+    macro_path_value = _decode_defs_contract_error_origin_properties_macro_path(value['macro_path'], f"{prefix}.macro_path")
+    predicate_value = _decode_defs_contract_error_origin_properties_predicate(value['predicate'], f"{prefix}.predicate")
+    try_operand_value = _decode_defs_contract_error_origin_properties_try_operand(value['try_operand'], f"{prefix}.try_operand")
+    return ContractErrorOrigin(
+        conversion=conversion_value,
+        kind=kind_value,
+        macro_path=macro_path_value,
+        predicate=predicate_value,
+        try_operand=try_operand_value,
+    )
+
+def _decode_contract_operand(value: Any, prefix: str = 'ContractOperand') -> ContractOperand:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'base_binding',
+        'callee',
+        'field_name',
+        'file',
+        'flow',
+        'formal_index',
+        'index',
+        'leaf',
+        'open_reason',
+        'parent',
+        'position',
+        'projection',
+        'range',
+        'reaching_defs',
+        'written',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'base_binding',
+        'callee',
+        'field_name',
+        'file',
+        'flow',
+        'formal_index',
+        'index',
+        'leaf',
+        'open_reason',
+        'parent',
+        'position',
+        'projection',
+        'range',
+        'reaching_defs',
+        'written',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    base_binding_value = _decode_defs_contract_operand_properties_base_binding(value['base_binding'], f"{prefix}.base_binding")
+    callee_value = _decode_defs_contract_operand_properties_callee(value['callee'], f"{prefix}.callee")
+    field_name_value = _decode_defs_contract_operand_properties_field_name(value['field_name'], f"{prefix}.field_name")
+    file_value = _decode_defs_contract_operand_properties_file(value['file'], f"{prefix}.file")
+    flow_value = _decode_defs_contract_operand_flow(value['flow'], f"{prefix}.flow")
+    formal_index_value = _decode_defs_contract_operand_properties_formal_index(value['formal_index'], f"{prefix}.formal_index")
+    index_value = _decode_defs_contract_operand_properties_index(value['index'], f"{prefix}.index")
+    leaf_value = _decode_defs_contract_operand_leaf(value['leaf'], f"{prefix}.leaf")
+    open_reason_value = _decode_defs_contract_operand_properties_open_reason(value['open_reason'], f"{prefix}.open_reason")
+    parent_value = _decode_defs_contract_operand_properties_parent(value['parent'], f"{prefix}.parent")
+    position_value = _decode_defs_contract_operand_properties_position(value['position'], f"{prefix}.position")
+    projection_value = _decode_defs_contract_operand_projection(value['projection'], f"{prefix}.projection")
+    range_value = _decode_defs_contract_operand_properties_range(value['range'], f"{prefix}.range")
+    reaching_defs_value = _decode_defs_contract_operand_properties_reaching_defs(value['reaching_defs'], f"{prefix}.reaching_defs")
+    written_value = _decode_string(value['written'], f"{prefix}.written")
+    return ContractOperand(
+        base_binding=base_binding_value,
+        callee=callee_value,
+        field_name=field_name_value,
+        file=file_value,
+        flow=flow_value,
+        formal_index=formal_index_value,
+        index=index_value,
+        leaf=leaf_value,
+        open_reason=open_reason_value,
+        parent=parent_value,
+        position=position_value,
+        projection=projection_value,
+        range=range_value,
+        reaching_defs=reaching_defs_value,
+        written=written_value,
+    )
+
+def _decode_contract_outcome(value: Any, prefix: str = 'ContractOutcome') -> ContractOutcome:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'constructor',
+        'operands',
+        'written',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'constructor',
+        'operands',
+        'written',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    constructor_value = _decode_contract_constructor(value['constructor'], f"{prefix}.constructor")
+    operands_value = _decode_defs_contract_outcome_properties_operands(value['operands'], f"{prefix}.operands")
+    written_value = _decode_string(value['written'], f"{prefix}.written")
+    return ContractOutcome(
+        constructor=constructor_value,
+        operands=operands_value,
+        written=written_value,
+    )
+
 class ArtifactExtractionInputs(metaclass=_TaggedUnionMeta):
     @classmethod
     def from_dict(cls, data: Any) -> ArtifactExtractionInputs:
@@ -23898,6 +25796,12 @@ def _decode_defs_artifact_extraction_properties_verified_sysroot(value: Any, pre
         _decode_verified_sysroot_receipt(item, f"{prefix}[{index}]")
         for index, item in enumerate(value)
     ]
+
+def _decode_defs_binding_name_unknown_reason(value: Any, prefix: str = 'BindingNameUnknownReason') -> BindingNameUnknownReason:
+    values_repr = "['target_unresolved', 'target_unnamed', 'source_mapping_inexact', 'binder_missing', 'binder_ambiguous', 'syntax_unavailable']"
+    if value not in ('target_unresolved', 'target_unnamed', 'source_mapping_inexact', 'binder_missing', 'binder_ambiguous', 'syntax_unavailable'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return BindingNameUnknownReason(value)
 
 def _decode_defs_channel_direction(value: Any, prefix: str = 'ChannelDirection') -> ChannelDirection:
     values_repr = "['bidirectional', 'receive', 'send']"
@@ -24271,6 +26175,18 @@ def _decode_defs_code_query_configuration_fact_properties_value_id(value: Any, p
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
+def _decode_defs_code_query_configuration_fact_properties_value_unknown_cause(value: Any, prefix: str = "union") -> ConfigurationValueUnknownCause | None:
+    errors = []
+    try:
+        return _decode_defs_configuration_value_unknown_cause(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
 def _decode_defs_code_query_declaration_properties_end_line(value: Any, prefix: str = 'int') -> int:
     value = _decode_integer(value, prefix)
     if value < 0:
@@ -24338,8 +26254,8 @@ def _decode_defs_code_query_declaration_properties_start_line(value: Any, prefix
     return value
 
 def _decode_defs_code_query_diagnostic_code(value: Any, prefix: str = 'CodeQueryDiagnosticCode') -> CodeQueryDiagnosticCode:
-    values_repr = "['policy_declared_proven_subset', 'invalid_plan', 'cancelled', 'unsupported_structural_feature', 'qualifying_type_unresolved', 'structural_role_coverage_incomplete', 'missing_structural_adapter', 'source_admission_refused', 'recovered_syntax_incomplete', 'unsupported_import_analysis', 'dynamic_import_target', 'hierarchy_incomplete', 'semantic_results_omitted', 'semantic_workspace_required', 'no_enclosing_procedure', 'semantic_capability_unsupported', 'semantic_analysis_partial', 'call_binding_dispatch_partial', 'call_binding_selector_rejected', 'semantic_budget_exhausted', 'semantic_provider_failed', 'semantic_pack_acquisition_pending', 'semantic_pack_activation_failed', 'workspace_semantic_models_not_loaded', 'unresolved_protocol_reference', 'typestate_registration_stale', 'typestate_handle_stale', 'typestate_root_mismatch', 'typestate_capability_unsupported', 'typestate_analysis_partial', 'typestate_provider_failed', 'typestate_solver_budget_exhausted', 'typestate_finding_budget_exhausted', 'typestate_witness_truncated', 'unresolved_value_flow_plan_reference', 'value_flow_registration_stale', 'value_flow_handle_stale', 'value_flow_root_mismatch', 'value_flow_capability_unsupported', 'value_flow_analysis_partial', 'value_flow_provider_failed', 'value_flow_solver_budget_exhausted', 'value_flow_witness_truncated', 'type_flow_witness_truncated', 'type_flow_witness_unavailable', 'derived_cache_rebuilt', 'unresolved_taint_result_reference', 'taint_registration_stale', 'taint_handle_stale', 'taint_root_mismatch', 'taint_plan_report_mismatch', 'taint_projection_failed', 'taint_finding_truncated', 'receiver_analysis_partial', 'receiver_analysis_failed', 'call_relation_budget_exhausted', 'call_relation_parse_failed', 'call_relation_candidates_omitted', 'call_relation_targets_ambiguous', 'call_relation_candidate_limit', 'call_relation_analysis_failed', 'presentation_rows_refused', 'presentation_owner_unavailable', 'rendered_captures_truncated', 'reference_source_bytes_truncated', 'reference_candidate_files_truncated', 'reference_candidates_omitted', 'reference_targets_ambiguous', 'reference_callsite_limit', 'reference_analysis_failed', 'reference_kind_undecided', 'step_produced_no_rows', 'enclosing_pattern_undecided', 'identical_captures_open', 'row_predicate_undecided', 'member_form_undecided', 'uses_parser_unsupported', 'uses_candidate_limit', 'uses_targets_ambiguous', 'uses_candidate_unavailable', 'uses_candidate_incomplete', 'uses_candidate_unresolved', 'uses_reference_projection_missing', 'uses_definition_projection_missing', 'uses_inverse_unconfirmed', 'uses_indexed_source_unavailable', 'uses_target_range_unavailable', 'execution_budget_exhausted', 'pipeline_budget_exhausted', 'import_graph_budget_exhausted', 'occurrence_role_unsupported', 'occurrence_resolution_incomplete', 'occurrence_row_budget_exhausted', 'environment_axis_unsupported', 'materialization_axis_unsupported', 'materialization_derivation_incomplete', 'materialization_row_budget_exhausted', 'environment_derivation_incomplete', 'environment_bounded_work_limit', 'environment_row_budget_exhausted', 'resolution_trace_incomplete', 'python_hierarchy_derivation_incomplete', 'edge_axis_unsupported', 'edge_derivation_incomplete', 'flow_state_axis_unsupported', 'flow_state_derivation_incomplete', 'rewrite_domain_unsupported', 'rewrite_path_derivation_incomplete', 'control_relation_derivation_incomplete', 'branch_relation_derivation_incomplete', 'loop_relation_derivation_incomplete', 'failure_handler_derivation_incomplete', 'statement_reachability_derivation_incomplete', 'pending_cleanup_flow_derivation_incomplete', 'control_relation_exit_partition_partial', 'topology_derivation_incomplete', 'topology_ownership_ambiguous', 'identity_axis_unsupported', 'path_derivation_incomplete', 'effect_derivation_incomplete', 'result_contract_derivation_incomplete', 'result_obligation_derivation_incomplete', 'effect_budget_exhausted', 'call_shape_coverage_incomplete', 'jsx_projection_incomplete', 'cross_domain_binding_unproven', 'cross_domain_key_unsupported', 'cross_domain_document_incomplete', 'cross_domain_correlation_ambiguous', 'result_limit_reached', 'broad_query']"
-    if value not in ('policy_declared_proven_subset', 'invalid_plan', 'cancelled', 'unsupported_structural_feature', 'qualifying_type_unresolved', 'structural_role_coverage_incomplete', 'missing_structural_adapter', 'source_admission_refused', 'recovered_syntax_incomplete', 'unsupported_import_analysis', 'dynamic_import_target', 'hierarchy_incomplete', 'semantic_results_omitted', 'semantic_workspace_required', 'no_enclosing_procedure', 'semantic_capability_unsupported', 'semantic_analysis_partial', 'call_binding_dispatch_partial', 'call_binding_selector_rejected', 'semantic_budget_exhausted', 'semantic_provider_failed', 'semantic_pack_acquisition_pending', 'semantic_pack_activation_failed', 'workspace_semantic_models_not_loaded', 'unresolved_protocol_reference', 'typestate_registration_stale', 'typestate_handle_stale', 'typestate_root_mismatch', 'typestate_capability_unsupported', 'typestate_analysis_partial', 'typestate_provider_failed', 'typestate_solver_budget_exhausted', 'typestate_finding_budget_exhausted', 'typestate_witness_truncated', 'unresolved_value_flow_plan_reference', 'value_flow_registration_stale', 'value_flow_handle_stale', 'value_flow_root_mismatch', 'value_flow_capability_unsupported', 'value_flow_analysis_partial', 'value_flow_provider_failed', 'value_flow_solver_budget_exhausted', 'value_flow_witness_truncated', 'type_flow_witness_truncated', 'type_flow_witness_unavailable', 'derived_cache_rebuilt', 'unresolved_taint_result_reference', 'taint_registration_stale', 'taint_handle_stale', 'taint_root_mismatch', 'taint_plan_report_mismatch', 'taint_projection_failed', 'taint_finding_truncated', 'receiver_analysis_partial', 'receiver_analysis_failed', 'call_relation_budget_exhausted', 'call_relation_parse_failed', 'call_relation_candidates_omitted', 'call_relation_targets_ambiguous', 'call_relation_candidate_limit', 'call_relation_analysis_failed', 'presentation_rows_refused', 'presentation_owner_unavailable', 'rendered_captures_truncated', 'reference_source_bytes_truncated', 'reference_candidate_files_truncated', 'reference_candidates_omitted', 'reference_targets_ambiguous', 'reference_callsite_limit', 'reference_analysis_failed', 'reference_kind_undecided', 'step_produced_no_rows', 'enclosing_pattern_undecided', 'identical_captures_open', 'row_predicate_undecided', 'member_form_undecided', 'uses_parser_unsupported', 'uses_candidate_limit', 'uses_targets_ambiguous', 'uses_candidate_unavailable', 'uses_candidate_incomplete', 'uses_candidate_unresolved', 'uses_reference_projection_missing', 'uses_definition_projection_missing', 'uses_inverse_unconfirmed', 'uses_indexed_source_unavailable', 'uses_target_range_unavailable', 'execution_budget_exhausted', 'pipeline_budget_exhausted', 'import_graph_budget_exhausted', 'occurrence_role_unsupported', 'occurrence_resolution_incomplete', 'occurrence_row_budget_exhausted', 'environment_axis_unsupported', 'materialization_axis_unsupported', 'materialization_derivation_incomplete', 'materialization_row_budget_exhausted', 'environment_derivation_incomplete', 'environment_bounded_work_limit', 'environment_row_budget_exhausted', 'resolution_trace_incomplete', 'python_hierarchy_derivation_incomplete', 'edge_axis_unsupported', 'edge_derivation_incomplete', 'flow_state_axis_unsupported', 'flow_state_derivation_incomplete', 'rewrite_domain_unsupported', 'rewrite_path_derivation_incomplete', 'control_relation_derivation_incomplete', 'branch_relation_derivation_incomplete', 'loop_relation_derivation_incomplete', 'failure_handler_derivation_incomplete', 'statement_reachability_derivation_incomplete', 'pending_cleanup_flow_derivation_incomplete', 'control_relation_exit_partition_partial', 'topology_derivation_incomplete', 'topology_ownership_ambiguous', 'identity_axis_unsupported', 'path_derivation_incomplete', 'effect_derivation_incomplete', 'result_contract_derivation_incomplete', 'result_obligation_derivation_incomplete', 'effect_budget_exhausted', 'call_shape_coverage_incomplete', 'jsx_projection_incomplete', 'cross_domain_binding_unproven', 'cross_domain_key_unsupported', 'cross_domain_document_incomplete', 'cross_domain_correlation_ambiguous', 'result_limit_reached', 'broad_query'):
+    values_repr = "['policy_declared_proven_subset', 'invalid_plan', 'cancelled', 'unsupported_structural_feature', 'qualifying_type_unresolved', 'structural_role_coverage_incomplete', 'missing_structural_adapter', 'source_admission_refused', 'recovered_syntax_incomplete', 'unsupported_import_analysis', 'dynamic_import_target', 'hierarchy_incomplete', 'semantic_results_omitted', 'semantic_workspace_required', 'no_enclosing_procedure', 'semantic_capability_unsupported', 'semantic_analysis_partial', 'model_type_id_conflict', 'call_binding_dispatch_partial', 'call_binding_selector_rejected', 'semantic_budget_exhausted', 'semantic_provider_failed', 'semantic_pack_acquisition_pending', 'semantic_pack_activation_failed', 'workspace_semantic_models_not_loaded', 'unresolved_protocol_reference', 'typestate_registration_stale', 'typestate_handle_stale', 'typestate_root_mismatch', 'typestate_capability_unsupported', 'typestate_analysis_partial', 'typestate_provider_failed', 'typestate_binding_plan_budget_exhausted', 'typestate_solver_budget_exhausted', 'typestate_finding_budget_exhausted', 'typestate_witness_truncated', 'unresolved_value_flow_plan_reference', 'value_flow_registration_stale', 'value_flow_handle_stale', 'value_flow_root_mismatch', 'value_flow_capability_unsupported', 'value_flow_analysis_partial', 'value_flow_provider_failed', 'value_flow_solver_budget_exhausted', 'value_flow_witness_truncated', 'type_flow_witness_truncated', 'type_flow_witness_unavailable', 'derived_cache_rebuilt', 'unresolved_taint_result_reference', 'taint_registration_stale', 'taint_handle_stale', 'taint_root_mismatch', 'taint_plan_report_mismatch', 'taint_projection_failed', 'taint_finding_truncated', 'receiver_analysis_partial', 'receiver_analysis_failed', 'call_relation_budget_exhausted', 'call_relation_parse_failed', 'call_relation_candidates_omitted', 'call_relation_targets_ambiguous', 'call_relation_candidate_limit', 'call_relation_analysis_failed', 'presentation_rows_refused', 'presentation_owner_unavailable', 'rendered_captures_truncated', 'reference_source_bytes_truncated', 'reference_candidate_files_truncated', 'reference_candidates_omitted', 'reference_targets_ambiguous', 'reference_callsite_limit', 'reference_analysis_failed', 'reference_kind_undecided', 'step_produced_no_rows', 'enclosing_pattern_undecided', 'identical_captures_open', 'row_predicate_undecided', 'member_form_undecided', 'uses_parser_unsupported', 'uses_candidate_limit', 'uses_targets_ambiguous', 'uses_candidate_unavailable', 'uses_candidate_incomplete', 'uses_candidate_unresolved', 'uses_reference_projection_missing', 'uses_definition_projection_missing', 'uses_inverse_unconfirmed', 'uses_indexed_source_unavailable', 'uses_target_range_unavailable', 'execution_budget_exhausted', 'resolution_budget_exhausted', 'pipeline_budget_exhausted', 'execution_memory_budget_exhausted', 'import_graph_budget_exhausted', 'occurrence_role_unsupported', 'occurrence_resolution_incomplete', 'occurrence_row_budget_exhausted', 'environment_axis_unsupported', 'materialization_axis_unsupported', 'materialization_derivation_incomplete', 'materialization_row_budget_exhausted', 'environment_derivation_incomplete', 'environment_bounded_work_limit', 'environment_row_budget_exhausted', 'resolution_trace_incomplete', 'python_hierarchy_derivation_incomplete', 'edge_axis_unsupported', 'edge_derivation_incomplete', 'flow_state_axis_unsupported', 'flow_state_derivation_incomplete', 'rewrite_domain_unsupported', 'rewrite_path_derivation_incomplete', 'control_relation_derivation_incomplete', 'branch_relation_derivation_incomplete', 'loop_relation_derivation_incomplete', 'failure_handler_derivation_incomplete', 'statement_reachability_derivation_incomplete', 'pending_cleanup_flow_derivation_incomplete', 'control_relation_exit_partition_partial', 'topology_derivation_incomplete', 'topology_ownership_ambiguous', 'identity_axis_unsupported', 'path_derivation_incomplete', 'effect_derivation_incomplete', 'result_contract_derivation_incomplete', 'result_obligation_derivation_incomplete', 'effect_budget_exhausted', 'call_shape_coverage_incomplete', 'jsx_projection_incomplete', 'cross_domain_binding_unproven', 'cross_domain_key_unsupported', 'cross_domain_document_incomplete', 'cross_domain_correlation_ambiguous', 'result_limit_reached', 'broad_query', 'kind_excluded_name', 'where_pattern_matched_no_files', 'semantic_ir_still_preparing', 'semantic_ir_not_prepared']"
+    if value not in ('policy_declared_proven_subset', 'invalid_plan', 'cancelled', 'unsupported_structural_feature', 'qualifying_type_unresolved', 'structural_role_coverage_incomplete', 'missing_structural_adapter', 'source_admission_refused', 'recovered_syntax_incomplete', 'unsupported_import_analysis', 'dynamic_import_target', 'hierarchy_incomplete', 'semantic_results_omitted', 'semantic_workspace_required', 'no_enclosing_procedure', 'semantic_capability_unsupported', 'semantic_analysis_partial', 'model_type_id_conflict', 'call_binding_dispatch_partial', 'call_binding_selector_rejected', 'semantic_budget_exhausted', 'semantic_provider_failed', 'semantic_pack_acquisition_pending', 'semantic_pack_activation_failed', 'workspace_semantic_models_not_loaded', 'unresolved_protocol_reference', 'typestate_registration_stale', 'typestate_handle_stale', 'typestate_root_mismatch', 'typestate_capability_unsupported', 'typestate_analysis_partial', 'typestate_provider_failed', 'typestate_binding_plan_budget_exhausted', 'typestate_solver_budget_exhausted', 'typestate_finding_budget_exhausted', 'typestate_witness_truncated', 'unresolved_value_flow_plan_reference', 'value_flow_registration_stale', 'value_flow_handle_stale', 'value_flow_root_mismatch', 'value_flow_capability_unsupported', 'value_flow_analysis_partial', 'value_flow_provider_failed', 'value_flow_solver_budget_exhausted', 'value_flow_witness_truncated', 'type_flow_witness_truncated', 'type_flow_witness_unavailable', 'derived_cache_rebuilt', 'unresolved_taint_result_reference', 'taint_registration_stale', 'taint_handle_stale', 'taint_root_mismatch', 'taint_plan_report_mismatch', 'taint_projection_failed', 'taint_finding_truncated', 'receiver_analysis_partial', 'receiver_analysis_failed', 'call_relation_budget_exhausted', 'call_relation_parse_failed', 'call_relation_candidates_omitted', 'call_relation_targets_ambiguous', 'call_relation_candidate_limit', 'call_relation_analysis_failed', 'presentation_rows_refused', 'presentation_owner_unavailable', 'rendered_captures_truncated', 'reference_source_bytes_truncated', 'reference_candidate_files_truncated', 'reference_candidates_omitted', 'reference_targets_ambiguous', 'reference_callsite_limit', 'reference_analysis_failed', 'reference_kind_undecided', 'step_produced_no_rows', 'enclosing_pattern_undecided', 'identical_captures_open', 'row_predicate_undecided', 'member_form_undecided', 'uses_parser_unsupported', 'uses_candidate_limit', 'uses_targets_ambiguous', 'uses_candidate_unavailable', 'uses_candidate_incomplete', 'uses_candidate_unresolved', 'uses_reference_projection_missing', 'uses_definition_projection_missing', 'uses_inverse_unconfirmed', 'uses_indexed_source_unavailable', 'uses_target_range_unavailable', 'execution_budget_exhausted', 'resolution_budget_exhausted', 'pipeline_budget_exhausted', 'execution_memory_budget_exhausted', 'import_graph_budget_exhausted', 'occurrence_role_unsupported', 'occurrence_resolution_incomplete', 'occurrence_row_budget_exhausted', 'environment_axis_unsupported', 'materialization_axis_unsupported', 'materialization_derivation_incomplete', 'materialization_row_budget_exhausted', 'environment_derivation_incomplete', 'environment_bounded_work_limit', 'environment_row_budget_exhausted', 'resolution_trace_incomplete', 'python_hierarchy_derivation_incomplete', 'edge_axis_unsupported', 'edge_derivation_incomplete', 'flow_state_axis_unsupported', 'flow_state_derivation_incomplete', 'rewrite_domain_unsupported', 'rewrite_path_derivation_incomplete', 'control_relation_derivation_incomplete', 'branch_relation_derivation_incomplete', 'loop_relation_derivation_incomplete', 'failure_handler_derivation_incomplete', 'statement_reachability_derivation_incomplete', 'pending_cleanup_flow_derivation_incomplete', 'control_relation_exit_partition_partial', 'topology_derivation_incomplete', 'topology_ownership_ambiguous', 'identity_axis_unsupported', 'path_derivation_incomplete', 'effect_derivation_incomplete', 'result_contract_derivation_incomplete', 'result_obligation_derivation_incomplete', 'effect_budget_exhausted', 'call_shape_coverage_incomplete', 'jsx_projection_incomplete', 'cross_domain_binding_unproven', 'cross_domain_key_unsupported', 'cross_domain_document_incomplete', 'cross_domain_correlation_ambiguous', 'result_limit_reached', 'broad_query', 'kind_excluded_name', 'where_pattern_matched_no_files', 'semantic_ir_still_preparing', 'semantic_ir_not_prepared'):
         raise DecoderError(f"{prefix}: expected one of {values_repr}")
     return CodeQueryDiagnosticCode(value)
 
@@ -25089,6 +27005,144 @@ def _decode_defs_code_query_import_binder_properties_wildcard_ambiguous(value: A
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
+def _decode_defs_code_query_lock_held_cause_properties_control_gap(value: Any, prefix: str = "union") -> CodeQueryLockControlGap | None:
+    errors = []
+    try:
+        return _decode_code_query_lock_control_gap(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_lock_held_cause_properties_detail(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_lock_held_cause_properties_site(value: Any, prefix: str = "union") -> SiteContextView | None:
+    errors = []
+    try:
+        return _decode_site_context_view(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_lock_hold(value: Any, prefix: str = 'CodeQueryLockHold') -> CodeQueryLockHold:
+    values_repr = "['must', 'may', 'unknown']"
+    if value not in ('must', 'may', 'unknown'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return CodeQueryLockHold(value)
+
+def _decode_defs_code_query_lock_hold_unknown(value: Any, prefix: str = 'CodeQueryLockHoldUnknown') -> CodeQueryLockHoldUnknown:
+    values_repr = "['poison_callback_unproven', 'guard_returned', 'guard_stored_in_field', 'guard_stored_in_collection', 'guard_moved_into_call', 'guard_moved_to_another_local', 'guard_captured_by_closure', 'release_mechanism_unsupported', 'temporary_guard_release_not_modeled', 'release_on_edge_not_modeled', 'ambiguous_guard_release', 'guard_owner_reassigned', 'guard_owner_borrowed', 'guard_carrier_used_otherwise', 'control_gap', 'dispatch_unproven_lock_candidate', 'lock_model_incomplete', 'projected_heap_port_not_modeled', 'callee_returns_lock_guard', 'callee_return_type_unproven']"
+    if value not in ('poison_callback_unproven', 'guard_returned', 'guard_stored_in_field', 'guard_stored_in_collection', 'guard_moved_into_call', 'guard_moved_to_another_local', 'guard_captured_by_closure', 'release_mechanism_unsupported', 'temporary_guard_release_not_modeled', 'release_on_edge_not_modeled', 'ambiguous_guard_release', 'guard_owner_reassigned', 'guard_owner_borrowed', 'guard_carrier_used_otherwise', 'control_gap', 'dispatch_unproven_lock_candidate', 'lock_model_incomplete', 'projected_heap_port_not_modeled', 'callee_returns_lock_guard', 'callee_return_type_unproven'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return CodeQueryLockHoldUnknown(value)
+
+def _decode_defs_code_query_lock_identity_properties_class(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_lock_identity_properties_path(value: Any, prefix: str = "array") -> list[str]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_string(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_lock_identity_properties_root(value: Any, prefix: str = "union") -> CodeQueryLockRoot | None:
+    errors = []
+    try:
+        return _decode_code_query_lock_root(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_lock_identity_properties_unknown_cause(value: Any, prefix: str = "union") -> CodeQueryLockIdentityUnknown | None:
+    errors = []
+    try:
+        return _decode_defs_code_query_lock_identity_unknown(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_lock_identity_unknown(value: Any, prefix: str = 'CodeQueryLockIdentityUnknown') -> CodeQueryLockIdentityUnknown:
+    values_repr = "['poison_callback_unproven', 'lock_is_a_call_result', 'lock_value_has_no_single_definition', 'lock_path_uses_unsupported_projection', 'lock_binding_unresolved', 'parameter_reassigned', 'local_reassigned', 'static_reassigned', 'lock_static_declaration_unresolved', 'lock_field_declaration_unresolved', 'projected_heap_port_not_modeled', 'callee_returns_lock_guard', 'callee_return_type_unproven']"
+    if value not in ('poison_callback_unproven', 'lock_is_a_call_result', 'lock_value_has_no_single_definition', 'lock_path_uses_unsupported_projection', 'lock_binding_unresolved', 'parameter_reassigned', 'local_reassigned', 'static_reassigned', 'lock_static_declaration_unresolved', 'lock_field_declaration_unresolved', 'projected_heap_port_not_modeled', 'callee_returns_lock_guard', 'callee_return_type_unproven'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return CodeQueryLockIdentityUnknown(value)
+
+def _decode_defs_code_query_lock_mode(value: Any, prefix: str = 'CodeQueryLockMode') -> CodeQueryLockMode:
+    values_repr = "['exclusive', 'shared', 'unknown']"
+    if value not in ('exclusive', 'shared', 'unknown'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return CodeQueryLockMode(value)
+
+def _decode_defs_code_query_lock_root_kind(value: Any, prefix: str = 'CodeQueryLockRootKind') -> CodeQueryLockRootKind:
+    values_repr = "['self', 'parameter', 'local-binding', 'static']"
+    if value not in ('self', 'parameter', 'local-binding', 'static'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return CodeQueryLockRootKind(value)
+
+def _decode_defs_code_query_lock_root_properties_binding_end_byte(value: Any, prefix: str = "union") -> int | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_defs_code_query_lock_root_properties_binding_end_byte_union_0(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_lock_root_properties_binding_end_byte_union_0(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_code_query_lock_root_properties_binding_start_byte(value: Any, prefix: str = "union") -> int | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_defs_code_query_lock_root_properties_binding_start_byte_union_0(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_lock_root_properties_binding_start_byte_union_0(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
 class CodeQueryLoopReason(metaclass=_TaggedUnionMeta):
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryLoopReason:
@@ -25364,7 +27418,7 @@ class CodeQueryOccurrenceTarget(metaclass=_TaggedUnionMeta):
             raise DecoderError(f"unknown discriminator {tag_value!r}")
         return decoder(data)
 
-def _decode_defs_code_query_occurrence_target(value: Any, prefix: str = 'CodeQueryOccurrenceTarget') -> CodeQueryOccurrenceTargetVariant1 | CodeQueryOccurrenceTargetVariant2 | CodeQueryOccurrenceTargetVariant3 | CodeQueryOccurrenceTargetVariant4 | CodeQueryOccurrenceTargetVariant5:
+def _decode_defs_code_query_occurrence_target(value: Any, prefix: str = 'CodeQueryOccurrenceTarget') -> CodeQueryOccurrenceTargetVariant1 | CodeQueryOccurrenceTargetVariant2 | CodeQueryOccurrenceTargetVariant3 | CodeQueryOccurrenceTargetVariant4 | CodeQueryOccurrenceTargetVariant5 | CodeQueryOccurrenceTargetVariant6:
     return CodeQueryOccurrenceTarget.from_dict(value)
 
 def _decode_defs_code_query_occurrence_target_union_0_properties_target_kind(value: Any, prefix: str = "const") -> str:
@@ -25388,18 +27442,24 @@ def _decode_defs_code_query_occurrence_target_union_1_properties_units(value: An
     ]
 
 def _decode_defs_code_query_occurrence_target_union_2_properties_target_kind(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'modeled_external'"
+    if value != 'modeled_external':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_code_query_occurrence_target_union_3_properties_target_kind(value: Any, prefix: str = "const") -> str:
     expected_repr = "'lexical'"
     if value != 'lexical':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_occurrence_target_union_3_properties_target_kind(value: Any, prefix: str = "const") -> str:
+def _decode_defs_code_query_occurrence_target_union_4_properties_target_kind(value: Any, prefix: str = "const") -> str:
     expected_repr = "'unresolved'"
     if value != 'unresolved':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_occurrence_target_union_4_properties_target_kind(value: Any, prefix: str = "const") -> str:
+def _decode_defs_code_query_occurrence_target_union_5_properties_target_kind(value: Any, prefix: str = "const") -> str:
     expected_repr = "'not_derived'"
     if value != 'not_derived':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
@@ -25445,7 +27505,7 @@ def _decode_defs_code_query_provenance_properties_steps(value: Any, prefix: str 
         for index, item in enumerate(value)
     ]
 
-def _decode_defs_code_query_provenance_step_properties_via(value: Any, prefix: str = "union") -> CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89 | None:
+def _decode_defs_code_query_provenance_step_properties_via(value: Any, prefix: str = "union") -> CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89 | CodeQueryResultRefVariant90 | CodeQueryResultRefVariant91 | CodeQueryResultRefVariant92 | CodeQueryResultRefVariant93 | None:
     errors = []
     try:
         return _decode_defs_code_query_result_ref(value, prefix)
@@ -25844,7 +27904,7 @@ class CodeQueryResultItem(metaclass=_TaggedUnionMeta):
             raise DecoderError(f"unknown discriminator {tag_value!r}")
         return decoder(data)
 
-def _decode_defs_code_query_result_item(value: Any, prefix: str = 'CodeQueryResultItem') -> CodeQueryStructuralMatch | CodeQueryDeclaration | CodeQueryProcedure | CodeQueryProgramPoint | CodeQueryControlEdge | CodeQueryTypestateFinding | CodeQueryTypestateWitness | CodeQueryFlowEndpoint | CodeQueryFlowWitness | CodeQueryClassSetRow | CodeQueryAbsentMemberFinding | CodeQueryAbsentMemberWitness | CodeQueryTaintFinding | CodeQueryFile | CodeQueryDependencyEvidence | CodeQueryConfigurationFact | CodeQueryReferenceSite | CodeQueryCallSite | CodeQueryExpressionSite | CodeQueryJsxAttributeValue | CodeQueryReceiverAnalysis | CodeQueryMemberTargetAnalysis | CodeQueryReceiverOutcome | CodeQueryReceiverEvidence | CodeQueryPointsToCandidate | CodeQueryFieldWriteValue | CodeQueryFieldWrite | CodeQueryFieldRead | CodeQueryKeyedReadValue | CodeQueryCallShape | CodeQueryCallResult | CodeQueryCallArgumentGroup | CodeQueryCallArgument2 | CodeQueryCallBinding | CodeQueryCallEffect | CodeQueryCallResultContract | CodeQueryCallResultObligation | CodeQueryResultSubjectUse | CodeQueryResultContractUse | CodeQueryResultContractFailureUse | CodeQueryNilnessOperation | CodeQuerySwitchCoverage | CodeQueryAssignmentRelation | CodeQueryDetachedTaskTransfer | CodeQueryProcedureEffect | CodeQueryCallableSignature | CodeQueryLiteralOccurrence | CodeQueryCallableMetrics | CodeQuerySignatureParameter | CodeQueryDecoratedParameter | CodeQueryCallableApplicability | CodeQueryOverloadSelection | CodeQueryMemberSelection | CodeQueryDispatchOutcome | CodeQueryDispatchTarget | CodeQueryMemberFamily | CodeQueryMemberFamilyEdge | CodeQueryPythonHierarchyFact | CodeQueryOccurrence | CodeQueryLexicalScope | CodeQueryBinding | CodeQueryResolutionCandidate | CodeQueryCandidateHop | CodeQueryGenerationSite | CodeQueryExport | CodeQueryDeclarationState | CodeQueryReferenceEdge | CodeQueryStateEvent | CodeQueryBindingInitializerCall | CodeQueryFlowRelation | CodeQueryControlRelation | CodeQueryBranchRelation | CodeQueryLoopRelation | CodeQueryCppExpression | CodeQueryFailureHandlerState | CodeQueryStatementReachability | CodeQueryPendingCleanupFlow | CodeQueryPythonRuleFact | CodeQueryRustMarkerImpl | CodeQueryRustPointerFinding | CodeQueryGuard | CodeQueryRewritePath | CodeQueryQualifiedPath | CodeQueryPathSegment | CodeQuerySourceSet | CodeQueryBuildTarget | CodeQueryTopologyEdge | CodeQueryBuildConfiguration | CodeQueryCrossDomain:
+def _decode_defs_code_query_result_item_2(value: Any, prefix: str = 'CodeQueryResultItem') -> CodeQueryStructuralMatch | CodeQueryDeclaration | CodeQueryProcedure | CodeQueryProgramPoint | CodeQueryControlEdge | CodeQueryTypestateFinding | CodeQueryTypestateWitness | CodeQueryFlowEndpoint | CodeQueryFlowWitness | CodeQueryClassSetRow | CodeQueryAbsentMemberFinding | CodeQueryAbsentMemberWitness | CodeQueryTaintFinding | CodeQueryFile | CodeQueryDependencyEvidence | CodeQueryConfigurationFact | CodeQueryReferenceSite | CodeQueryCallSite | CodeQueryExpressionSite | CodeQueryJsxAttributeValue | CodeQueryReceiverAnalysis | CodeQueryMemberTargetAnalysis | CodeQueryReceiverOutcome | CodeQueryReceiverEvidence | CodeQueryPointsToCandidate | CodeQueryFieldWriteValue | CodeQueryFieldWrite | CodeQueryFieldRead | CodeQueryKeyedReadValue | CodeQueryCallShape | CodeQueryCallResult | CodeQueryCallArgumentGroup | CodeQueryCallArgument2 | CodeQueryCallBinding | CodeQueryCallEffect | CodeQueryCallResultContract | CodeQueryCallResultObligation | CodeQueryResultSubjectUse | CodeQueryResultContractUse | CodeQueryResultContractFailureUse | CodeQueryNilnessOperation | CodeQuerySwitchCoverage | CodeQueryAssignmentRelation | CodeQueryDetachedTaskTransfer | CodeQueryProcedureEffect | CodeQueryCallableSignature | CodeQueryLiteralOccurrence | CodeQueryCallableMetrics | CodeQuerySignatureParameter | CodeQueryDecoratedParameter | CodeQueryCallableApplicability | CodeQueryOverloadSelection | CodeQueryMemberSelection | CodeQueryDispatchOutcome | CodeQueryDispatchTarget | CodeQueryMemberFamily | CodeQueryMemberFamilyEdge | CodeQueryPythonHierarchyFact | CodeQueryOccurrence | CodeQueryLexicalScope | CodeQueryBinding | CodeQueryResolutionCandidate | CodeQueryCandidateHop | CodeQueryGenerationSite | CodeQueryExport | CodeQueryDeclarationState | CodeQueryReferenceEdge | CodeQueryStateEvent | CodeQueryBindingInitializerCall | CodeQueryFlowRelation | CodeQueryControlRelation | CodeQueryBranchRelation | CodeQueryLoopRelation | CodeQueryCppExpression | CodeQueryFailureHandlerState | CodeQueryStatementReachability | CodeQueryPendingCleanupFlow | CodeQueryPythonRuleFact | CodeQueryRustMarkerImpl | CodeQueryRustPointerFinding | CodeQueryGuard | CodeQueryLockHeld | CodeQueryRewritePath | CodeQueryQualifiedPath | CodeQueryPathSegment | CodeQuerySourceSet | CodeQueryBuildTarget | CodeQueryTopologyEdge | CodeQueryBuildConfiguration | CodeQueryCrossDomain | CodeQueryGuardedPath | CodeQueryContractCase | CodeQueryPair | CodeQueryDirective:
     return CodeQueryResultItem.from_dict(value)
 
 def _decode_defs_code_query_result_item_union_0_properties_ast_id(value: Any, prefix: str = "union") -> str | None:
@@ -26349,6 +28409,18 @@ def _decode_defs_code_query_result_item_union_15_properties_value_id(value: Any,
     errors = []
     try:
         return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_15_properties_value_unknown_cause(value: Any, prefix: str = "union") -> ConfigurationValueUnknownCause | None:
+    errors = []
+    try:
+        return _decode_defs_configuration_value_unknown_cause(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
     except DecoderError as error:
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
@@ -29149,6 +31221,28 @@ def _decode_defs_code_query_result_item_union_42_properties_ast_id(value: Any, p
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
+def _decode_defs_code_query_result_item_union_42_properties_name(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_42_properties_name_reason(value: Any, prefix: str = "union") -> BindingNameUnknownReason | None:
+    errors = []
+    try:
+        return _decode_defs_binding_name_unknown_reason(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
 def _decode_defs_code_query_result_item_union_42_properties_open_reasons(value: Any, prefix: str = "array") -> list[CodeQueryWriteLivenessOpenReasonVariant1 | CodeQueryWriteLivenessOpenReasonVariant2 | CodeQueryWriteLivenessOpenReasonVariant3 | CodeQueryWriteLivenessOpenReasonVariant4 | CodeQueryWriteLivenessOpenReasonVariant5 | CodeQueryWriteLivenessOpenReasonVariant6 | CodeQueryWriteLivenessOpenReasonVariant7 | CodeQueryWriteLivenessOpenReasonVariant8 | CodeQueryWriteLivenessOpenReasonVariant9 | CodeQueryWriteLivenessOpenReasonVariant10 | CodeQueryWriteLivenessOpenReasonVariant11 | CodeQueryWriteLivenessOpenReasonVariant12 | CodeQueryWriteLivenessOpenReasonVariant13]:
     if not isinstance(value, list):
         raise TypeDecoderError(f"{prefix}: expected array")
@@ -31831,6 +33925,22 @@ def _decode_defs_code_query_result_item_union_71_properties_earlier_ordinal(valu
         raise DecoderError(f"{prefix}: value is below the minimum")
     return value
 
+def _decode_defs_code_query_result_item_union_71_properties_intervening_arms(value: Any, prefix: str = "union") -> int | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_defs_code_query_result_item_union_71_properties_intervening_arms_union_0(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_71_properties_intervening_arms_union_0(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
 def _decode_defs_code_query_result_item_union_71_properties_later_ordinal(value: Any, prefix: str = 'int') -> int:
     value = _decode_integer(value, prefix)
     if value < 0:
@@ -31869,6 +33979,22 @@ def _decode_defs_code_query_result_item_union_71_properties_result_type(value: A
     expected_repr = "'branch_relation'"
     if value != 'branch_relation':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_code_query_result_item_union_71_properties_run_start_ordinal(value: Any, prefix: str = "union") -> int | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_defs_code_query_result_item_union_71_properties_run_start_ordinal_union_0(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_71_properties_run_start_ordinal_union_0(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
     return value
 
 def _decode_defs_code_query_result_item_union_72_properties_body_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
@@ -33215,6 +35341,16 @@ def _decode_defs_code_query_result_item_union_77_properties_scope_kind(value: An
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
+def _decode_defs_code_query_result_item_union_77_properties_script_module(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
 def _decode_defs_code_query_result_item_union_77_properties_self_assignment(value: Any, prefix: str = "union") -> bool | None:
     if value is None:
         return None
@@ -33743,49 +35879,17 @@ def _decode_defs_code_query_result_item_union_80_properties_true_target_id(value
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_item_union_81_properties_declared_bound(value: Any, prefix: str = 'int') -> int:
-    value = _decode_integer(value, prefix)
-    if value < 0:
-        raise DecoderError(f"{prefix}: value is below the minimum")
-    return value
-
-def _decode_defs_code_query_result_item_union_81_properties_end_byte(value: Any, prefix: str = 'int') -> int:
-    value = _decode_integer(value, prefix)
-    if value < 0:
-        raise DecoderError(f"{prefix}: value is below the minimum")
-    return value
-
-def _decode_defs_code_query_result_item_union_81_properties_explored(value: Any, prefix: str = "union") -> int | None:
-    if value is None:
-        return None
+def _decode_defs_code_query_result_item_union_81_properties_cause(value: Any, prefix: str = "union") -> CodeQueryLockHeldCause | None:
     errors = []
     try:
-        return _decode_defs_code_query_result_item_union_81_properties_explored_union_0(value, prefix)
+        return _decode_code_query_lock_held_cause(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
     except DecoderError as error:
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_81_properties_explored_union_0(value: Any, prefix: str = 'int') -> int:
-    value = _decode_integer(value, prefix)
-    if value < 0:
-        raise DecoderError(f"{prefix}: value is below the minimum")
-    return value
-
-def _decode_defs_code_query_result_item_union_81_properties_fixed_point(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_81_properties_generation(value: Any, prefix: str = 'int') -> int:
-    value = _decode_integer(value, prefix)
-    if value < 0:
-        raise DecoderError(f"{prefix}: value is below the minimum")
-    return value
 
 def _decode_defs_code_query_result_item_union_81_properties_provenance(value: Any, prefix: str = "array") -> list[CodeQueryProvenance]:
     if not isinstance(value, list):
@@ -33796,48 +35900,50 @@ def _decode_defs_code_query_result_item_union_81_properties_provenance(value: An
     ]
 
 def _decode_defs_code_query_result_item_union_81_properties_result_type(value: Any, prefix: str = "const") -> str:
-    expected_repr = "'rewrite_path'"
-    if value != 'rewrite_path':
+    expected_repr = "'lock_held'"
+    if value != 'lock_held':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_result_item_union_81_properties_start_byte(value: Any, prefix: str = 'int') -> int:
+def _decode_defs_code_query_result_item_union_82_properties_declared_bound(value: Any, prefix: str = 'int') -> int:
     value = _decode_integer(value, prefix)
     if value < 0:
         raise DecoderError(f"{prefix}: value is below the minimum")
     return value
-
-def _decode_defs_code_query_result_item_union_81_properties_step_count(value: Any, prefix: str = 'int') -> int:
-    value = _decode_integer(value, prefix)
-    if value < 0:
-        raise DecoderError(f"{prefix}: value is below the minimum")
-    return value
-
-def _decode_defs_code_query_result_item_union_81_properties_steps(value: Any, prefix: str = "array") -> list[CodeQueryRewriteStep]:
-    if not isinstance(value, list):
-        raise TypeDecoderError(f"{prefix}: expected array")
-    return [
-        _decode_code_query_rewrite_step(item, f"{prefix}[{index}]")
-        for index, item in enumerate(value)
-    ]
-
-def _decode_defs_code_query_result_item_union_81_properties_uncovered_domains(value: Any, prefix: str = "array") -> list[str]:
-    if not isinstance(value, list):
-        raise TypeDecoderError(f"{prefix}: expected array")
-    return [
-        _decode_string(item, f"{prefix}[{index}]")
-        for index, item in enumerate(value)
-    ]
-
-def _decode_defs_code_query_result_item_union_81_properties_witness(value: Any, prefix: str = "array") -> list[str]:
-    if not isinstance(value, list):
-        raise TypeDecoderError(f"{prefix}: expected array")
-    return [
-        _decode_string(item, f"{prefix}[{index}]")
-        for index, item in enumerate(value)
-    ]
 
 def _decode_defs_code_query_result_item_union_82_properties_end_byte(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_code_query_result_item_union_82_properties_explored(value: Any, prefix: str = "union") -> int | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_defs_code_query_result_item_union_82_properties_explored_union_0(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_82_properties_explored_union_0(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_code_query_result_item_union_82_properties_fixed_point(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_82_properties_generation(value: Any, prefix: str = 'int') -> int:
     value = _decode_integer(value, prefix)
     if value < 0:
         raise DecoderError(f"{prefix}: value is below the minimum")
@@ -33852,15 +35958,9 @@ def _decode_defs_code_query_result_item_union_82_properties_provenance(value: An
     ]
 
 def _decode_defs_code_query_result_item_union_82_properties_result_type(value: Any, prefix: str = "const") -> str:
-    expected_repr = "'qualified_path'"
-    if value != 'qualified_path':
+    expected_repr = "'rewrite_path'"
+    if value != 'rewrite_path':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
-    return value
-
-def _decode_defs_code_query_result_item_union_82_properties_segment_count(value: Any, prefix: str = 'int') -> int:
-    value = _decode_integer(value, prefix)
-    if value < 0:
-        raise DecoderError(f"{prefix}: value is below the minimum")
     return value
 
 def _decode_defs_code_query_result_item_union_82_properties_start_byte(value: Any, prefix: str = 'int') -> int:
@@ -33869,49 +35969,37 @@ def _decode_defs_code_query_result_item_union_82_properties_start_byte(value: An
         raise DecoderError(f"{prefix}: value is below the minimum")
     return value
 
-def _decode_defs_code_query_result_item_union_83_properties_ast_id(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+def _decode_defs_code_query_result_item_union_82_properties_step_count(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_code_query_result_item_union_82_properties_steps(value: Any, prefix: str = "array") -> list[CodeQueryRewriteStep]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_code_query_rewrite_step(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_82_properties_uncovered_domains(value: Any, prefix: str = "array") -> list[str]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_string(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_82_properties_witness(value: Any, prefix: str = "array") -> list[str]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_string(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
 
 def _decode_defs_code_query_result_item_union_83_properties_end_byte(value: Any, prefix: str = 'int') -> int:
-    value = _decode_integer(value, prefix)
-    if value < 0:
-        raise DecoderError(f"{prefix}: value is below the minimum")
-    return value
-
-def _decode_defs_code_query_result_item_union_83_properties_generic_arity(value: Any, prefix: str = "union") -> int | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_defs_code_query_result_item_union_83_properties_generic_arity_union_0(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_83_properties_generic_arity_union_0(value: Any, prefix: str = 'int') -> int:
-    value = _decode_integer(value, prefix)
-    if value < 0:
-        raise DecoderError(f"{prefix}: value is below the minimum")
-    return value
-
-def _decode_defs_code_query_result_item_union_83_properties_namespace(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_83_properties_ordinal(value: Any, prefix: str = 'int') -> int:
     value = _decode_integer(value, prefix)
     if value < 0:
         raise DecoderError(f"{prefix}: value is below the minimum")
@@ -33925,7 +36013,25 @@ def _decode_defs_code_query_result_item_union_83_properties_provenance(value: An
         for index, item in enumerate(value)
     ]
 
-def _decode_defs_code_query_result_item_union_83_properties_resolution_status(value: Any, prefix: str = "union") -> str | None:
+def _decode_defs_code_query_result_item_union_83_properties_result_type(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'qualified_path'"
+    if value != 'qualified_path':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_code_query_result_item_union_83_properties_segment_count(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_code_query_result_item_union_83_properties_start_byte(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_code_query_result_item_union_84_properties_ast_id(value: Any, prefix: str = "union") -> str | None:
     if value is None:
         return None
     errors = []
@@ -33935,29 +36041,39 @@ def _decode_defs_code_query_result_item_union_83_properties_resolution_status(va
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_item_union_83_properties_result_type(value: Any, prefix: str = "const") -> str:
-    expected_repr = "'path_segment'"
-    if value != 'path_segment':
-        raise DecoderError(f"{prefix}: expected {expected_repr}")
-    return value
-
-def _decode_defs_code_query_result_item_union_83_properties_start_byte(value: Any, prefix: str = 'int') -> int:
+def _decode_defs_code_query_result_item_union_84_properties_end_byte(value: Any, prefix: str = 'int') -> int:
     value = _decode_integer(value, prefix)
     if value < 0:
         raise DecoderError(f"{prefix}: value is below the minimum")
     return value
 
-def _decode_defs_code_query_result_item_union_83_properties_target_count(value: Any, prefix: str = "union") -> int | None:
+def _decode_defs_code_query_result_item_union_84_properties_generic_arity(value: Any, prefix: str = "union") -> int | None:
     if value is None:
         return None
     errors = []
     try:
-        return _decode_defs_code_query_result_item_union_83_properties_target_count_union_0(value, prefix)
+        return _decode_defs_code_query_result_item_union_84_properties_generic_arity_union_0(value, prefix)
     except DecoderError as error:
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_item_union_83_properties_target_count_union_0(value: Any, prefix: str = 'int') -> int:
+def _decode_defs_code_query_result_item_union_84_properties_generic_arity_union_0(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_code_query_result_item_union_84_properties_namespace(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_84_properties_ordinal(value: Any, prefix: str = 'int') -> int:
     value = _decode_integer(value, prefix)
     if value < 0:
         raise DecoderError(f"{prefix}: value is below the minimum")
@@ -33971,31 +36087,43 @@ def _decode_defs_code_query_result_item_union_84_properties_provenance(value: An
         for index, item in enumerate(value)
     ]
 
+def _decode_defs_code_query_result_item_union_84_properties_resolution_status(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
 def _decode_defs_code_query_result_item_union_84_properties_result_type(value: Any, prefix: str = "const") -> str:
-    expected_repr = "'source_set'"
-    if value != 'source_set':
+    expected_repr = "'path_segment'"
+    if value != 'path_segment':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_result_item_union_84_properties_target_id(value: Any, prefix: str = "union") -> str | None:
+def _decode_defs_code_query_result_item_union_84_properties_start_byte(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_code_query_result_item_union_84_properties_target_count(value: Any, prefix: str = "union") -> int | None:
     if value is None:
         return None
     errors = []
     try:
-        return _decode_string(value, prefix)
+        return _decode_defs_code_query_result_item_union_84_properties_target_count_union_0(value, prefix)
     except DecoderError as error:
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_item_union_85_properties_build_project_id(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+def _decode_defs_code_query_result_item_union_84_properties_target_count_union_0(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
 
 def _decode_defs_code_query_result_item_union_85_properties_provenance(value: Any, prefix: str = "array") -> list[CodeQueryProvenance]:
     if not isinstance(value, list):
@@ -34006,10 +36134,30 @@ def _decode_defs_code_query_result_item_union_85_properties_provenance(value: An
     ]
 
 def _decode_defs_code_query_result_item_union_85_properties_result_type(value: Any, prefix: str = "const") -> str:
-    expected_repr = "'build_target'"
-    if value != 'build_target':
+    expected_repr = "'source_set'"
+    if value != 'source_set':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
+
+def _decode_defs_code_query_result_item_union_85_properties_target_id(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_86_properties_build_project_id(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
 def _decode_defs_code_query_result_item_union_86_properties_provenance(value: Any, prefix: str = "array") -> list[CodeQueryProvenance]:
     if not isinstance(value, list):
@@ -34020,90 +36168,10 @@ def _decode_defs_code_query_result_item_union_86_properties_provenance(value: An
     ]
 
 def _decode_defs_code_query_result_item_union_86_properties_result_type(value: Any, prefix: str = "const") -> str:
-    expected_repr = "'topology_edge'"
-    if value != 'topology_edge':
+    expected_repr = "'build_target'"
+    if value != 'build_target':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
-
-def _decode_defs_code_query_result_item_union_86_properties_to_id(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_87_properties_arch(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_87_properties_arch_source(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_87_properties_arch_values(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_87_properties_constraint(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_87_properties_os(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_87_properties_os_source(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_87_properties_os_values(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
 def _decode_defs_code_query_result_item_union_87_properties_provenance(value: Any, prefix: str = "array") -> list[CodeQueryProvenance]:
     if not isinstance(value, list):
@@ -34114,12 +36182,12 @@ def _decode_defs_code_query_result_item_union_87_properties_provenance(value: An
     ]
 
 def _decode_defs_code_query_result_item_union_87_properties_result_type(value: Any, prefix: str = "const") -> str:
-    expected_repr = "'build_configuration'"
-    if value != 'build_configuration':
+    expected_repr = "'topology_edge'"
+    if value != 'topology_edge':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_result_item_union_87_properties_target(value: Any, prefix: str = "union") -> str | None:
+def _decode_defs_code_query_result_item_union_87_properties_to_id(value: Any, prefix: str = "union") -> str | None:
     if value is None:
         return None
     errors = []
@@ -34129,7 +36197,7 @@ def _decode_defs_code_query_result_item_union_87_properties_target(value: Any, p
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_item_union_88_properties_binding(value: Any, prefix: str = "union") -> str | None:
+def _decode_defs_code_query_result_item_union_88_properties_arch(value: Any, prefix: str = "union") -> str | None:
     if value is None:
         return None
     errors = []
@@ -34139,19 +36207,7 @@ def _decode_defs_code_query_result_item_union_88_properties_binding(value: Any, 
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_item_union_88_properties_code(value: Any, prefix: str = "union") -> CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89 | None:
-    errors = []
-    try:
-        return _decode_defs_code_query_result_ref(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    try:
-        return _decode_null(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_88_properties_code_id(value: Any, prefix: str = "union") -> str | None:
+def _decode_defs_code_query_result_item_union_88_properties_arch_source(value: Any, prefix: str = "union") -> str | None:
     if value is None:
         return None
     errors = []
@@ -34161,7 +36217,7 @@ def _decode_defs_code_query_result_item_union_88_properties_code_id(value: Any, 
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_item_union_88_properties_code_path(value: Any, prefix: str = "union") -> str | None:
+def _decode_defs_code_query_result_item_union_88_properties_arch_values(value: Any, prefix: str = "union") -> str | None:
     if value is None:
         return None
     errors = []
@@ -34171,27 +36227,7 @@ def _decode_defs_code_query_result_item_union_88_properties_code_path(value: Any
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_item_union_88_properties_configuration(value: Any, prefix: str = "union") -> CodeQueryConfigurationFact2 | None:
-    errors = []
-    try:
-        return _decode_code_query_configuration_fact2(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    try:
-        return _decode_null(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_88_properties_configuration_contributors(value: Any, prefix: str = "array") -> list[CodeQueryConfigurationFact2]:
-    if not isinstance(value, list):
-        raise TypeDecoderError(f"{prefix}: expected array")
-    return [
-        _decode_code_query_configuration_fact2(item, f"{prefix}[{index}]")
-        for index, item in enumerate(value)
-    ]
-
-def _decode_defs_code_query_result_item_union_88_properties_configuration_id(value: Any, prefix: str = "union") -> str | None:
+def _decode_defs_code_query_result_item_union_88_properties_constraint(value: Any, prefix: str = "union") -> str | None:
     if value is None:
         return None
     errors = []
@@ -34201,7 +36237,7 @@ def _decode_defs_code_query_result_item_union_88_properties_configuration_id(val
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_item_union_88_properties_configuration_path(value: Any, prefix: str = "union") -> str | None:
+def _decode_defs_code_query_result_item_union_88_properties_os(value: Any, prefix: str = "union") -> str | None:
     if value is None:
         return None
     errors = []
@@ -34211,7 +36247,7 @@ def _decode_defs_code_query_result_item_union_88_properties_configuration_path(v
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_item_union_88_properties_dependency_id(value: Any, prefix: str = "union") -> str | None:
+def _decode_defs_code_query_result_item_union_88_properties_os_source(value: Any, prefix: str = "union") -> str | None:
     if value is None:
         return None
     errors = []
@@ -34221,49 +36257,7 @@ def _decode_defs_code_query_result_item_union_88_properties_dependency_id(value:
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_item_union_88_properties_effective_configuration(value: Any, prefix: str = "union") -> ConfigurationResolutionResult | None:
-    errors = []
-    try:
-        return _decode_configuration_resolution_result(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    try:
-        return _decode_null(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_88_properties_key(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_88_properties_mapping_id(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_88_properties_mitigated(value: Any, prefix: str = "union") -> bool | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_boolean(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_item_union_88_properties_owner(value: Any, prefix: str = "union") -> str | None:
+def _decode_defs_code_query_result_item_union_88_properties_os_values(value: Any, prefix: str = "union") -> str | None:
     if value is None:
         return None
     errors = []
@@ -34281,7 +36275,175 @@ def _decode_defs_code_query_result_item_union_88_properties_provenance(value: An
         for index, item in enumerate(value)
     ]
 
-def _decode_defs_code_query_result_item_union_88_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+def _decode_defs_code_query_result_item_union_88_properties_result_type(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'build_configuration'"
+    if value != 'build_configuration':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_code_query_result_item_union_88_properties_target(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_binding(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_code(value: Any, prefix: str = "union") -> CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89 | CodeQueryResultRefVariant90 | CodeQueryResultRefVariant91 | CodeQueryResultRefVariant92 | CodeQueryResultRefVariant93 | None:
+    errors = []
+    try:
+        return _decode_defs_code_query_result_ref(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_code_id(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_code_path(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_configuration(value: Any, prefix: str = "union") -> CodeQueryConfigurationFact2 | None:
+    errors = []
+    try:
+        return _decode_code_query_configuration_fact2(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_configuration_contributors(value: Any, prefix: str = "array") -> list[CodeQueryConfigurationFact2]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_code_query_configuration_fact2(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_89_properties_configuration_id(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_configuration_path(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_dependency_id(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_effective_configuration(value: Any, prefix: str = "union") -> ConfigurationResolutionResult | None:
+    errors = []
+    try:
+        return _decode_configuration_resolution_result(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_key(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_mapping_id(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_mitigated(value: Any, prefix: str = "union") -> bool | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_boolean(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_owner(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_89_properties_provenance(value: Any, prefix: str = "array") -> list[CodeQueryProvenance]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_code_query_provenance(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_89_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
     errors = []
     try:
         return _decode_code_query_range(value, prefix)
@@ -34293,7 +36455,7 @@ def _decode_defs_code_query_result_item_union_88_properties_range(value: Any, pr
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_item_union_88_properties_relation(value: Any, prefix: str = "union") -> str | None:
+def _decode_defs_code_query_result_item_union_89_properties_relation(value: Any, prefix: str = "union") -> str | None:
     if value is None:
         return None
     errors = []
@@ -34303,7 +36465,7 @@ def _decode_defs_code_query_result_item_union_88_properties_relation(value: Any,
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_item_union_88_properties_result_type(value: Any, prefix: str = "const") -> str:
+def _decode_defs_code_query_result_item_union_89_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'cross_domain'"
     if value != 'cross_domain':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
@@ -34347,6 +36509,252 @@ def _decode_defs_code_query_result_item_union_8_properties_witness_index(value: 
     value = _decode_integer(value, prefix)
     if value < 0:
         raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_code_query_result_item_union_90_properties_alternatives(value: Any, prefix: str = "array") -> list[GuardedPathAlternatives]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_alternatives(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_90_properties_calls(value: Any, prefix: str = "array") -> list[GuardedPathCallFrame]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_call_frame(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_90_properties_collapsed_branches(value: Any, prefix: str = "array") -> list[GuardedPathCollapsedBranch]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_collapsed_branch(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_90_properties_depth(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    if value > 255:
+        raise DecoderError(f"{prefix}: value is above the maximum")
+    return value
+
+def _decode_defs_code_query_result_item_union_90_properties_guards(value: Any, prefix: str = "array") -> list[GuardedPathGuard]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_guard(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_90_properties_held(value: Any, prefix: str = "array") -> list[GuardedPathHeldValue]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_held_value(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_90_properties_loops(value: Any, prefix: str = "array") -> list[GuardedPathLoopSummary]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_loop_summary(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_90_properties_may_prior(value: Any, prefix: str = "array") -> list[GuardedPathMayPriorEvent]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_may_prior_event(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_90_properties_open(value: Any, prefix: str = "array") -> list[GuardedPathOpenFrontier]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_open_frontier(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_90_properties_pivot(value: Any, prefix: str = "union") -> GuardedPathSiteRef | None:
+    errors = []
+    try:
+        return _decode_guarded_path_site_ref(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_90_properties_prior(value: Any, prefix: str = "array") -> list[GuardedPathPriorEvent]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_prior_event(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_90_properties_provenance(value: Any, prefix: str = "array") -> list[CodeQueryProvenance]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_code_query_provenance(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_90_properties_result_type(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'guarded_path'"
+    if value != 'guarded_path':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_code_query_result_item_union_90_properties_route_count(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_code_query_result_item_union_91_properties_alternatives(value: Any, prefix: str = "array") -> list[GuardedPathAlternatives]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_alternatives(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_91_properties_collapsed_branches(value: Any, prefix: str = "array") -> list[GuardedPathCollapsedBranch]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_collapsed_branch(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_91_properties_guards(value: Any, prefix: str = "array") -> list[GuardedPathGuard]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_guard(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_91_properties_loops(value: Any, prefix: str = "array") -> list[GuardedPathLoopSummary]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_loop_summary(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_91_properties_may_prior(value: Any, prefix: str = "array") -> list[GuardedPathMayPriorEvent]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_may_prior_event(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_91_properties_open(value: Any, prefix: str = "array") -> list[GuardedPathOpenFrontier]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_open_frontier(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_91_properties_operands(value: Any, prefix: str = "array") -> list[ContractOperand]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_contract_operand(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_91_properties_outcome(value: Any, prefix: str = "union") -> ContractOutcome | None:
+    errors = []
+    try:
+        return _decode_contract_outcome(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_91_properties_prior(value: Any, prefix: str = "array") -> list[GuardedPathPriorEvent]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_prior_event(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_91_properties_provenance(value: Any, prefix: str = "array") -> list[CodeQueryProvenance]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_code_query_provenance(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_91_properties_result_type(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'contract_case'"
+    if value != 'contract_case':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_code_query_result_item_union_91_properties_route_count(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_code_query_result_item_union_92_properties_provenance(value: Any, prefix: str = "array") -> list[CodeQueryProvenance]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_code_query_provenance(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_92_properties_result_type(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'pair'"
+    if value != 'pair':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_code_query_result_item_union_93_properties_enclosing_callable_ast_id(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_93_properties_provenance(value: Any, prefix: str = "array") -> list[CodeQueryProvenance]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_code_query_provenance(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_code_query_result_item_union_93_properties_result_type(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'directive'"
+    if value != 'directive':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
 def _decode_defs_code_query_result_item_union_9_properties_class(value: Any, prefix: str = "union") -> str | None:
@@ -34396,7 +36804,7 @@ class CodeQueryResultRef(metaclass=_TaggedUnionMeta):
             raise DecoderError(f"unknown discriminator {tag_value!r}")
         return decoder(data)
 
-def _decode_defs_code_query_result_ref(value: Any, prefix: str = 'CodeQueryResultRef') -> CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89:
+def _decode_defs_code_query_result_ref(value: Any, prefix: str = 'CodeQueryResultRef') -> CodeQueryResultRefVariant1 | CodeQueryResultRefVariant2 | CodeQueryResultRefVariant3 | CodeQueryResultRefVariant4 | CodeQueryResultRefVariant5 | CodeQueryResultRefVariant6 | CodeQueryResultRefVariant7 | CodeQueryResultRefVariant8 | CodeQueryResultRefVariant9 | CodeQueryResultRefVariant10 | CodeQueryResultRefVariant11 | CodeQueryResultRefVariant12 | CodeQueryResultRefVariant13 | CodeQueryResultRefVariant14 | CodeQueryResultRefVariant15 | CodeQueryResultRefVariant16 | CodeQueryResultRefVariant17 | CodeQueryResultRefVariant18 | CodeQueryResultRefVariant19 | CodeQueryResultRefVariant20 | CodeQueryResultRefVariant21 | CodeQueryResultRefVariant22 | CodeQueryResultRefVariant23 | CodeQueryResultRefVariant24 | CodeQueryResultRefVariant25 | CodeQueryResultRefVariant26 | CodeQueryResultRefVariant27 | CodeQueryResultRefVariant28 | CodeQueryResultRefVariant29 | CodeQueryResultRefVariant30 | CodeQueryResultRefVariant31 | CodeQueryResultRefVariant32 | CodeQueryResultRefVariant33 | CodeQueryResultRefVariant34 | CodeQueryResultRefVariant35 | CodeQueryResultRefVariant36 | CodeQueryResultRefVariant37 | CodeQueryResultRefVariant38 | CodeQueryResultRefVariant39 | CodeQueryResultRefVariant40 | CodeQueryResultRefVariant41 | CodeQueryResultRefVariant42 | CodeQueryResultRefVariant43 | CodeQueryResultRefVariant44 | CodeQueryResultRefVariant45 | CodeQueryResultRefVariant46 | CodeQueryResultRefVariant47 | CodeQueryResultRefVariant48 | CodeQueryResultRefVariant49 | CodeQueryResultRefVariant50 | CodeQueryResultRefVariant51 | CodeQueryResultRefVariant52 | CodeQueryResultRefVariant53 | CodeQueryResultRefVariant54 | CodeQueryResultRefVariant55 | CodeQueryResultRefVariant56 | CodeQueryResultRefVariant57 | CodeQueryResultRefVariant58 | CodeQueryResultRefVariant59 | CodeQueryResultRefVariant60 | CodeQueryResultRefVariant61 | CodeQueryResultRefVariant62 | CodeQueryResultRefVariant63 | CodeQueryResultRefVariant64 | CodeQueryResultRefVariant65 | CodeQueryResultRefVariant66 | CodeQueryResultRefVariant67 | CodeQueryResultRefVariant68 | CodeQueryResultRefVariant69 | CodeQueryResultRefVariant70 | CodeQueryResultRefVariant71 | CodeQueryResultRefVariant72 | CodeQueryResultRefVariant73 | CodeQueryResultRefVariant74 | CodeQueryResultRefVariant75 | CodeQueryResultRefVariant76 | CodeQueryResultRefVariant77 | CodeQueryResultRefVariant78 | CodeQueryResultRefVariant79 | CodeQueryResultRefVariant80 | CodeQueryResultRefVariant81 | CodeQueryResultRefVariant82 | CodeQueryResultRefVariant83 | CodeQueryResultRefVariant84 | CodeQueryResultRefVariant85 | CodeQueryResultRefVariant86 | CodeQueryResultRefVariant87 | CodeQueryResultRefVariant88 | CodeQueryResultRefVariant89 | CodeQueryResultRefVariant90 | CodeQueryResultRefVariant91 | CodeQueryResultRefVariant92 | CodeQueryResultRefVariant93:
     return CodeQueryResultRef.from_dict(value)
 
 def _decode_defs_code_query_result_ref_union_0_properties_end_line(value: Any, prefix: str = 'int') -> int:
@@ -35432,32 +37840,32 @@ def _decode_defs_code_query_result_ref_union_74_properties_result_type(value: An
     return value
 
 def _decode_defs_code_query_result_ref_union_75_properties_result_type(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'lock_held'"
+    if value != 'lock_held':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_code_query_result_ref_union_76_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'guard'"
     if value != 'guard':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_result_ref_union_76_properties_result_type(value: Any, prefix: str = "const") -> str:
+def _decode_defs_code_query_result_ref_union_77_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'rewrite_path'"
     if value != 'rewrite_path':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_result_ref_union_77_properties_result_type(value: Any, prefix: str = "const") -> str:
+def _decode_defs_code_query_result_ref_union_78_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'source_set'"
     if value != 'source_set':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_result_ref_union_78_properties_result_type(value: Any, prefix: str = "const") -> str:
+def _decode_defs_code_query_result_ref_union_79_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'build_target'"
     if value != 'build_target':
-        raise DecoderError(f"{prefix}: expected {expected_repr}")
-    return value
-
-def _decode_defs_code_query_result_ref_union_79_properties_result_type(value: Any, prefix: str = "const") -> str:
-    expected_repr = "'topology_edge'"
-    if value != 'topology_edge':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
@@ -35480,43 +37888,27 @@ def _decode_defs_code_query_result_ref_union_7_properties_result_type(value: Any
     return value
 
 def _decode_defs_code_query_result_ref_union_80_properties_result_type(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'topology_edge'"
+    if value != 'topology_edge':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_code_query_result_ref_union_81_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'build_configuration'"
     if value != 'build_configuration':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_result_ref_union_81_properties_result_type(value: Any, prefix: str = "const") -> str:
+def _decode_defs_code_query_result_ref_union_82_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'qualified_path'"
     if value != 'qualified_path':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_result_ref_union_81_properties_segment_count(value: Any, prefix: str = 'int') -> int:
+def _decode_defs_code_query_result_ref_union_82_properties_segment_count(value: Any, prefix: str = 'int') -> int:
     value = _decode_integer(value, prefix)
     if value < 0:
         raise DecoderError(f"{prefix}: value is below the minimum")
-    return value
-
-def _decode_defs_code_query_result_ref_union_82_properties_ast_id(value: Any, prefix: str = "union") -> str | None:
-    if value is None:
-        return None
-    errors = []
-    try:
-        return _decode_string(value, prefix)
-    except DecoderError as error:
-        errors.append(str(error))
-    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
-
-def _decode_defs_code_query_result_ref_union_82_properties_ordinal(value: Any, prefix: str = 'int') -> int:
-    value = _decode_integer(value, prefix)
-    if value < 0:
-        raise DecoderError(f"{prefix}: value is below the minimum")
-    return value
-
-def _decode_defs_code_query_result_ref_union_82_properties_result_type(value: Any, prefix: str = "const") -> str:
-    expected_repr = "'path_segment'"
-    if value != 'path_segment':
-        raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
 def _decode_defs_code_query_result_ref_union_83_properties_ast_id(value: Any, prefix: str = "union") -> str | None:
@@ -35529,37 +37921,59 @@ def _decode_defs_code_query_result_ref_union_83_properties_ast_id(value: Any, pr
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
+def _decode_defs_code_query_result_ref_union_83_properties_ordinal(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
 def _decode_defs_code_query_result_ref_union_83_properties_result_type(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'path_segment'"
+    if value != 'path_segment':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_code_query_result_ref_union_84_properties_ast_id(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_ref_union_84_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'generation_site'"
     if value != 'generation_site':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_result_ref_union_84_properties_result_type(value: Any, prefix: str = "const") -> str:
+def _decode_defs_code_query_result_ref_union_85_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'export'"
     if value != 'export':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_result_ref_union_85_properties_result_type(value: Any, prefix: str = "const") -> str:
+def _decode_defs_code_query_result_ref_union_86_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'declaration_state'"
     if value != 'declaration_state':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_result_ref_union_86_properties_result_type(value: Any, prefix: str = "const") -> str:
+def _decode_defs_code_query_result_ref_union_87_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'dependency_evidence'"
     if value != 'dependency_evidence':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_result_ref_union_87_properties_result_type(value: Any, prefix: str = "const") -> str:
+def _decode_defs_code_query_result_ref_union_88_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'configuration_fact'"
     if value != 'configuration_fact':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
-def _decode_defs_code_query_result_ref_union_88_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+def _decode_defs_code_query_result_ref_union_89_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
     errors = []
     try:
         return _decode_code_query_range(value, prefix)
@@ -35571,7 +37985,7 @@ def _decode_defs_code_query_result_ref_union_88_properties_range(value: Any, pre
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
-def _decode_defs_code_query_result_ref_union_88_properties_result_type(value: Any, prefix: str = "const") -> str:
+def _decode_defs_code_query_result_ref_union_89_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'cross_domain'"
     if value != 'cross_domain':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
@@ -35580,6 +37994,68 @@ def _decode_defs_code_query_result_ref_union_88_properties_result_type(value: An
 def _decode_defs_code_query_result_ref_union_8_properties_result_type(value: Any, prefix: str = "const") -> str:
     expected_repr = "'control_edge'"
     if value != 'control_edge':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_code_query_result_ref_union_90_properties_path(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_ref_union_90_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_ref_union_90_properties_result_type(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'contract_case'"
+    if value != 'contract_case':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_code_query_result_ref_union_91_properties_path(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_ref_union_91_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_ref_union_91_properties_result_type(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'guarded_path'"
+    if value != 'guarded_path':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_code_query_result_ref_union_92_properties_result_type(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'directive'"
+    if value != 'directive':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
@@ -36133,6 +38609,248 @@ def _decode_defs_configuration_source_kind(value: Any, prefix: str = 'Configurat
         raise DecoderError(f"{prefix}: expected one of {values_repr}")
     return ConfigurationSourceKind(value)
 
+def _decode_defs_configuration_value_unknown_cause(value: Any, prefix: str = 'ConfigurationValueUnknownCause') -> ConfigurationValueUnknownCause:
+    values_repr = "['undecodable', 'unresolved_interpolation']"
+    if value not in ('undecodable', 'unresolved_interpolation'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return ConfigurationValueUnknownCause(value)
+
+def _decode_defs_contract_case_kind(value: Any, prefix: str = 'ContractCaseKind') -> ContractCaseKind:
+    values_repr = "['return', 'error', 'panic', 'undetermined']"
+    if value not in ('return', 'error', 'panic', 'undetermined'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return ContractCaseKind(value)
+
+def _decode_defs_contract_constructor_identity(value: Any, prefix: str = 'ContractConstructorIdentity') -> ContractConstructorIdentity:
+    values_repr = "['exact', 'unresolved']"
+    if value not in ('exact', 'unresolved'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return ContractConstructorIdentity(value)
+
+def _decode_defs_contract_constructor_properties_written_callee(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_contract_constructor_variant(value: Any, prefix: str = 'ContractConstructorVariant') -> ContractConstructorVariant:
+    values_repr = "['ok', 'err', 'some', 'none', 'other']"
+    if value not in ('ok', 'err', 'some', 'none', 'other'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return ContractConstructorVariant(value)
+
+def _decode_defs_contract_error_conversion(value: Any, prefix: str = 'ContractErrorConversion') -> ContractErrorConversion:
+    values_repr = "['none', 'option_none', 'residual_conversion_unmodeled']"
+    if value not in ('none', 'option_none', 'residual_conversion_unmodeled'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return ContractErrorConversion(value)
+
+def _decode_defs_contract_error_origin_kind(value: Any, prefix: str = 'ContractErrorOriginKind') -> ContractErrorOriginKind:
+    values_repr = "['none', 'explicit_err', 'try_propagation', 'panic_macro', 'assert_macro', 'debug_assert_macro', 'never_returning_call', 'unclassified_raise']"
+    if value not in ('none', 'explicit_err', 'try_propagation', 'panic_macro', 'assert_macro', 'debug_assert_macro', 'never_returning_call', 'unclassified_raise'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return ContractErrorOriginKind(value)
+
+def _decode_defs_contract_error_origin_properties_macro_path(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_contract_error_origin_properties_predicate(value: Any, prefix: str = "array") -> list[int]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_defs_contract_error_origin_properties_predicate_items(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_contract_error_origin_properties_predicate_items(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_contract_error_origin_properties_try_operand(value: Any, prefix: str = "union") -> int | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_defs_contract_error_origin_properties_try_operand_union_0(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_contract_error_origin_properties_try_operand_union_0(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_contract_operand_flow(value: Any, prefix: str = 'ContractOperandFlow') -> ContractOperandFlow:
+    values_repr = "['proven', 'open']"
+    if value not in ('proven', 'open'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return ContractOperandFlow(value)
+
+def _decode_defs_contract_operand_leaf(value: Any, prefix: str = 'ContractOperandLeaf') -> ContractOperandLeaf:
+    values_repr = "['literal', 'parameter', 'receiver', 'field', 'call_result', 'constructed', 'binding', 'opaque']"
+    if value not in ('literal', 'parameter', 'receiver', 'field', 'call_result', 'constructed', 'binding', 'opaque'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return ContractOperandLeaf(value)
+
+def _decode_defs_contract_operand_open_reason(value: Any, prefix: str = 'ContractOperandOpenReason') -> ContractOperandOpenReason:
+    values_repr = "['macro_operand_unlowered', 'predicate_not_in_guards', 'macro_value', 'mutable_binding', 'converted', 'deref', 'operator', 'index', 'reference', 'aggregate_literal', 'call_result_not_described', 'pattern_binder', 'closure', 'await', 'opaque_producer', 'reaching_unavailable', 'alternative_definitions', 'loop_carried', 'residual_conversion', 'try_operand_untraced', 'nested_try_success']"
+    if value not in ('macro_operand_unlowered', 'predicate_not_in_guards', 'macro_value', 'mutable_binding', 'converted', 'deref', 'operator', 'index', 'reference', 'aggregate_literal', 'call_result_not_described', 'pattern_binder', 'closure', 'await', 'opaque_producer', 'reaching_unavailable', 'alternative_definitions', 'loop_carried', 'residual_conversion', 'try_operand_untraced', 'nested_try_success'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return ContractOperandOpenReason(value)
+
+def _decode_defs_contract_operand_projection(value: Any, prefix: str = 'ContractOperandProjection') -> ContractOperandProjection:
+    values_repr = "['none', 'try_success']"
+    if value not in ('none', 'try_success'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return ContractOperandProjection(value)
+
+def _decode_defs_contract_operand_properties_base_binding(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_contract_operand_properties_callee(value: Any, prefix: str = "union") -> GuardedPathSiteRef | None:
+    errors = []
+    try:
+        return _decode_guarded_path_site_ref(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_contract_operand_properties_field_name(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_contract_operand_properties_file(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_contract_operand_properties_formal_index(value: Any, prefix: str = "union") -> int | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_defs_contract_operand_properties_formal_index_union_0(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_contract_operand_properties_formal_index_union_0(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_contract_operand_properties_index(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_contract_operand_properties_open_reason(value: Any, prefix: str = "union") -> ContractOperandOpenReason | None:
+    errors = []
+    try:
+        return _decode_defs_contract_operand_open_reason(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_contract_operand_properties_parent(value: Any, prefix: str = "union") -> int | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_defs_contract_operand_properties_parent_union_0(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_contract_operand_properties_parent_union_0(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_contract_operand_properties_position(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_contract_operand_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_contract_operand_properties_reaching_defs(value: Any, prefix: str = "array") -> list[GuardedPathReachingDef]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_reaching_def(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_contract_outcome_properties_operands(value: Any, prefix: str = "array") -> list[int]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_defs_contract_outcome_properties_operands_items(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_contract_outcome_properties_operands_items(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
 def _decode_defs_conversion_unknown(value: Any, prefix: str = "union") -> ConversionUnknownVariant1 | str:
     errors = []
     try:
@@ -36168,6 +38886,694 @@ def _decode_defs_derivation_execution_cause(value: Any, prefix: str = 'Derivatio
     if value not in ('cancelled', 'budget', 'snapshot', 'provider'):
         raise DecoderError(f"{prefix}: expected one of {values_repr}")
     return DerivationExecutionCause(value)
+
+def _decode_defs_failure_handler_selection_schema(value: Any, prefix: str = 'FailureHandlerSelectionSchema') -> FailureHandlerSelectionSchema:
+    values_repr = "['narrowed', 'other', 'unknown', 'not_applicable']"
+    if value not in ('narrowed', 'other', 'unknown', 'not_applicable'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return FailureHandlerSelectionSchema(value)
+
+def _decode_defs_failure_handler_try_else_schema(value: Any, prefix: str = 'FailureHandlerTryElseSchema') -> FailureHandlerTryElseSchema:
+    values_repr = "['yes', 'no', 'unknown', 'not_applicable']"
+    if value not in ('yes', 'no', 'unknown', 'not_applicable'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return FailureHandlerTryElseSchema(value)
+
+def _decode_defs_guarded_path_alternatives_properties_after_guard(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_guarded_path_alternatives_properties_arms(value: Any, prefix: str = "array") -> list[GuardedPathArm]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_arm(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_guarded_path_alternatives_properties_file(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_alternatives_properties_join(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_arm_properties_alternatives(value: Any, prefix: str = "array") -> list[GuardedPathAlternatives]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_alternatives(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_guarded_path_arm_properties_collapsed_branches(value: Any, prefix: str = "array") -> list[GuardedPathCollapsedBranch]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_collapsed_branch(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_guarded_path_arm_properties_events(value: Any, prefix: str = "array") -> list[GuardedPathMayPriorEvent]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_may_prior_event(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_guarded_path_arm_properties_guards(value: Any, prefix: str = "array") -> list[GuardedPathGuard]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_guard(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_guarded_path_arm_properties_held(value: Any, prefix: str = "array") -> list[GuardedPathHeldValue]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_held_value(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_guarded_path_async_mode(value: Any, prefix: str = 'GuardedPathAsyncMode') -> GuardedPathAsyncMode:
+    values_repr = "['sync', 'awaited', 'deferred_construction', 'deferred_unverified']"
+    if value not in ('sync', 'awaited', 'deferred_construction', 'deferred_unverified'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return GuardedPathAsyncMode(value)
+
+def _decode_defs_guarded_path_binding_properties_actual(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_call_frame_properties_bindings(value: Any, prefix: str = "array") -> list[GuardedPathBinding]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_binding(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_guarded_path_call_frame_properties_depth(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    if value > 255:
+        raise DecoderError(f"{prefix}: value is above the maximum")
+    return value
+
+def _decode_defs_guarded_path_collapsed_branch_properties_file(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_continuation_kind(value: Any, prefix: str = 'GuardedPathContinuationKind') -> GuardedPathContinuationKind:
+    values_repr = "['fallthrough', 'return', 'raise', 'error_propagation', 'break', 'continue', 'await', 'cleanup', 'diverges', 'unknown']"
+    if value not in ('fallthrough', 'return', 'raise', 'error_propagation', 'break', 'continue', 'await', 'cleanup', 'diverges', 'unknown'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return GuardedPathContinuationKind(value)
+
+def _decode_defs_guarded_path_continuation_properties_detail(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_continuation_properties_file(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_continuation_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_direction(value: Any, prefix: str = 'GuardedPathDirection') -> GuardedPathDirection:
+    values_repr = "['outgoing', 'incoming']"
+    if value not in ('outgoing', 'incoming'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return GuardedPathDirection(value)
+
+def _decode_defs_guarded_path_event_kind(value: Any, prefix: str = 'GuardedPathEventKind') -> GuardedPathEventKind:
+    values_repr = "['call', 'write', 'return', 'raise']"
+    if value not in ('call', 'write', 'return', 'raise'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return GuardedPathEventKind(value)
+
+def _decode_defs_guarded_path_event_properties_async_mode(value: Any, prefix: str = "union") -> GuardedPathAsyncMode | None:
+    errors = []
+    try:
+        return _decode_defs_guarded_path_async_mode(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_event_properties_cfg_gate(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_event_properties_containing_invocation(value: Any, prefix: str = "union") -> GuardedPathSiteRef | None:
+    errors = []
+    try:
+        return _decode_guarded_path_site_ref(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_event_properties_exit_or_panic_origin(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_event_properties_file(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_event_properties_operands(value: Any, prefix: str = "array") -> list[str]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_string(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_guarded_path_event_properties_point_id(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_event_properties_raise_certainty(value: Any, prefix: str = "union") -> GuardedPathRaiseCertainty | None:
+    errors = []
+    try:
+        return _decode_defs_guarded_path_raise_certainty(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_event_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_event_properties_target_or_place(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_feasibility(value: Any, prefix: str = 'GuardedPathFeasibility') -> GuardedPathFeasibility:
+    values_repr = "['represented_cfg_path', 'constant_proven']"
+    if value not in ('represented_cfg_path', 'constant_proven'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return GuardedPathFeasibility(value)
+
+def _decode_defs_guarded_path_guard_kind(value: Any, prefix: str = 'GuardedPathGuardKind') -> GuardedPathGuardKind:
+    values_repr = "['condition', 'pattern_test_opaque', 'switch_case', 'switch_fallthrough', 'match_arm_selected']"
+    if value not in ('condition', 'pattern_test_opaque', 'switch_case', 'switch_fallthrough', 'match_arm_selected'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return GuardedPathGuardKind(value)
+
+def _decode_defs_guarded_path_guard_properties_avoids_early_exit(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_guard_properties_file(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_guard_properties_normalized(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_guard_properties_pattern_span(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_guard_properties_pattern_text(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_guard_properties_polarity(value: Any, prefix: str = "union") -> bool | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_boolean(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_guard_properties_prior_arm_guards_possible(value: Any, prefix: str = "array") -> list[CodeQueryRange]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_code_query_range(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_guarded_path_guard_properties_prior_arms_unselected(value: Any, prefix: str = "array") -> list[CodeQueryRange]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_code_query_range(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_guarded_path_guard_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_guard_properties_reaching_defs(value: Any, prefix: str = "array") -> list[GuardedPathReachingDef]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_guarded_path_reaching_def(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_guarded_path_held_proof_basis(value: Any, prefix: str = 'GuardedPathHeldProofBasis') -> GuardedPathHeldProofBasis:
+    values_repr = "['post_event_use', 'unreleased_on_prefix_until_scope_end', 'open']"
+    if value not in ('post_event_use', 'unreleased_on_prefix_until_scope_end', 'open'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return GuardedPathHeldProofBasis(value)
+
+def _decode_defs_guarded_path_held_status(value: Any, prefix: str = 'GuardedPathHeldStatus') -> GuardedPathHeldStatus:
+    values_repr = "['proven', 'open']"
+    if value not in ('proven', 'open'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return GuardedPathHeldStatus(value)
+
+def _decode_defs_guarded_path_held_value_properties_binding_name(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_held_value_properties_detail(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_held_value_properties_receiver_or_place(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_loop_summary_properties_header_ranges(value: Any, prefix: str = "array") -> list[CodeQueryRange]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_code_query_range(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+def _decode_defs_guarded_path_loop_summary_properties_scc_id(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_guarded_path_may_prior_event_properties_file(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_may_prior_event_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_may_prior_event_properties_target_or_place(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_open_frontier_properties_file(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_open_frontier_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_open_kind(value: Any, prefix: str = 'GuardedPathOpenKind') -> GuardedPathOpenKind:
+    values_repr = "['guarded_match_dispatch_open', 'switch_fallthrough_open', 'held_replacement_unmodeled', 'held_forgotten_owner', 'held_ownership_escaped', 'held_temporary_lifetime_open', 'held_projection_unmodeled', 'loop_cross_iteration_history_open', 'multi_entry_loop_open', 'omitted_predecessor_open', 'incomplete_dispatch', 'incomplete_callers', 'unresolved_continuation', 'async_activation_unproven', 'macro_identity_unresolved', 'write_origin_unclassified', 'recursion_cycle', 'depth_bound_reached', 'budget_exceeded', 'semantic_gap', 'missing_event_location', 'hidden_exit_open', 'exit_operand_open', 'outcome_constructor_unresolved', 'async_body_flow_open']"
+    if value not in ('guarded_match_dispatch_open', 'switch_fallthrough_open', 'held_replacement_unmodeled', 'held_forgotten_owner', 'held_ownership_escaped', 'held_temporary_lifetime_open', 'held_projection_unmodeled', 'loop_cross_iteration_history_open', 'multi_entry_loop_open', 'omitted_predecessor_open', 'incomplete_dispatch', 'incomplete_callers', 'unresolved_continuation', 'async_activation_unproven', 'macro_identity_unresolved', 'write_origin_unclassified', 'recursion_cycle', 'depth_bound_reached', 'budget_exceeded', 'semantic_gap', 'missing_event_location', 'hidden_exit_open', 'exit_operand_open', 'outcome_constructor_unresolved', 'async_body_flow_open'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return GuardedPathOpenKind(value)
+
+def _decode_defs_guarded_path_prior_event_properties_file(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_prior_event_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_prior_event_properties_scc_id(value: Any, prefix: str = "union") -> int | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_defs_guarded_path_prior_event_properties_scc_id_union_0(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_prior_event_properties_scc_id_union_0(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_guarded_path_prior_event_properties_target_or_place(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_prior_ordering(value: Any, prefix: str = 'GuardedPathPriorOrdering') -> GuardedPathPriorOrdering:
+    values_repr = "['always_before_on_represented_graph', 'same_iteration_order_proven', 'path_prefix_only']"
+    if value not in ('always_before_on_represented_graph', 'same_iteration_order_proven', 'path_prefix_only'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return GuardedPathPriorOrdering(value)
+
+def _decode_defs_guarded_path_procedure_ref_properties_declaration_id(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_procedure_ref_properties_procedure_id(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_procedure_ref_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_raise_certainty(value: Any, prefix: str = 'GuardedPathRaiseCertainty') -> GuardedPathRaiseCertainty:
+    values_repr = "['explicit_throw', 'unconditional_on_entry', 'conditional_assertion', 'conditional_debug_assertion', 'conditional_output_write_failure', 'conditional_capacity_overflow']"
+    if value not in ('explicit_throw', 'unconditional_on_entry', 'conditional_assertion', 'conditional_debug_assertion', 'conditional_output_write_failure', 'conditional_capacity_overflow'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return GuardedPathRaiseCertainty(value)
+
+def _decode_defs_guarded_path_reaching_def_properties_file(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_reaching_def_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_reaching_def_properties_snippet(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_reaching_def_properties_value_version(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_site_ref_properties_ast_id(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_site_ref_properties_call_site_id(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_site_ref_properties_range(value: Any, prefix: str = "union") -> CodeQueryRange | None:
+    errors = []
+    try:
+        return _decode_code_query_range(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_guarded_path_site_ref_properties_snippet(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
 
 def _decode_defs_incompleteness(value: Any, prefix: str = "union") -> IncompletenessVariant1 | str | IncompletenessVariant3:
     errors = []
@@ -36284,7 +39690,7 @@ class KnownValueView(metaclass=_TaggedUnionMeta):
             raise DecoderError(f"unknown discriminator {tag_value!r}")
         return decoder(data)
 
-def _decode_defs_known_value_view(value: Any, prefix: str = 'KnownValueView') -> KnownValueViewVariant1 | KnownValueViewVariant2:
+def _decode_defs_known_value_view(value: Any, prefix: str = 'KnownValueView') -> KnownValueViewVariant1 | KnownValueViewVariant2 | KnownValueViewVariant3 | KnownValueViewVariant4:
     return KnownValueView.from_dict(value)
 
 def _decode_defs_known_value_view_union_0_properties_kind(value: Any, prefix: str = "const") -> str:
@@ -36296,6 +39702,18 @@ def _decode_defs_known_value_view_union_0_properties_kind(value: Any, prefix: st
 def _decode_defs_known_value_view_union_1_properties_kind(value: Any, prefix: str = "const") -> str:
     expected_repr = "'int'"
     if value != 'int':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_known_value_view_union_2_properties_kind(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'bool'"
+    if value != 'bool':
+        raise DecoderError(f"{prefix}: expected {expected_repr}")
+    return value
+
+def _decode_defs_known_value_view_union_3_properties_kind(value: Any, prefix: str = "const") -> str:
+    expected_repr = "'null'"
+    if value != 'null':
         raise DecoderError(f"{prefix}: expected {expected_repr}")
     return value
 
@@ -36404,8 +39822,8 @@ def _decode_defs_parameter_role(value: Any, prefix: str = 'ParameterRole') -> Pa
     return ParameterRole(value)
 
 def _decode_defs_provider_error_kind(value: Any, prefix: str = 'ProviderErrorKind') -> ProviderErrorKind:
-    values_repr = "['candidate_locator_refusal', 'source_access', 'source_admission_refused', 'invalid_identity', 'invalid_artifact', 'internal']"
-    if value not in ('candidate_locator_refusal', 'source_access', 'source_admission_refused', 'invalid_identity', 'invalid_artifact', 'internal'):
+    values_repr = "['budget', 'memory', 'index_overflow', 'candidate_locator_refusal', 'source_access', 'source_admission_refused', 'invalid_identity', 'invalid_artifact', 'internal']"
+    if value not in ('budget', 'memory', 'index_overflow', 'candidate_locator_refusal', 'source_access', 'source_admission_refused', 'invalid_identity', 'invalid_artifact', 'internal'):
         raise DecoderError(f"{prefix}: expected one of {values_repr}")
     return ProviderErrorKind(value)
 
@@ -36584,6 +40002,12 @@ def _decode_defs_semantic_model_provenance_properties_rule_id(value: Any, prefix
     except DecoderError as error:
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_semantic_model_symbol_kind(value: Any, prefix: str = 'SemanticModelSymbolKind') -> SemanticModelSymbolKind:
+    values_repr = "['class', 'annotation', 'delegate', 'interface', 'trait', 'struct', 'union', 'enum', 'record', 'module', 'type_alias', 'constructor', 'method', 'function', 'field', 'property', 'constant', 'static', 'macro', 'event']"
+    if value not in ('class', 'annotation', 'delegate', 'interface', 'trait', 'struct', 'union', 'enum', 'record', 'module', 'type_alias', 'constructor', 'method', 'function', 'field', 'property', 'constant', 'static', 'macro', 'event'):
+        raise DecoderError(f"{prefix}: expected one of {values_repr}")
+    return SemanticModelSymbolKind(value)
 
 class SiteLocationView(metaclass=_TaggedUnionMeta):
     @classmethod
@@ -37061,6 +40485,632 @@ def _decode_defs_wildcard_variance(value: Any, prefix: str = 'WildcardVariance')
         raise DecoderError(f"{prefix}: expected one of {values_repr}")
     return WildcardVariance(value)
 
+def _decode_guarded_path_alternatives(value: Any, prefix: str = 'GuardedPathAlternatives') -> GuardedPathAlternatives:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'after_guard',
+        'arms',
+        'branch',
+        'file',
+        'join',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'after_guard',
+        'arms',
+        'branch',
+        'file',
+        'join',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    after_guard_value = _decode_defs_guarded_path_alternatives_properties_after_guard(value['after_guard'], f"{prefix}.after_guard")
+    arms_value = _decode_defs_guarded_path_alternatives_properties_arms(value['arms'], f"{prefix}.arms")
+    branch_value = _decode_code_query_range(value['branch'], f"{prefix}.branch")
+    file_value = _decode_defs_guarded_path_alternatives_properties_file(value['file'], f"{prefix}.file")
+    join_value = _decode_defs_guarded_path_alternatives_properties_join(value['join'], f"{prefix}.join")
+    return GuardedPathAlternatives(
+        after_guard=after_guard_value,
+        arms=arms_value,
+        branch=branch_value,
+        file=file_value,
+        join=join_value,
+    )
+
+def _decode_guarded_path_arm(value: Any, prefix: str = 'GuardedPathArm') -> GuardedPathArm:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'alternatives',
+        'collapsed_branches',
+        'events',
+        'guards',
+        'held',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'alternatives',
+        'collapsed_branches',
+        'events',
+        'guards',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    alternatives_value = _decode_defs_guarded_path_arm_properties_alternatives(value['alternatives'], f"{prefix}.alternatives")
+    collapsed_branches_value = _decode_defs_guarded_path_arm_properties_collapsed_branches(value['collapsed_branches'], f"{prefix}.collapsed_branches")
+    events_value = _decode_defs_guarded_path_arm_properties_events(value['events'], f"{prefix}.events")
+    guards_value = _decode_defs_guarded_path_arm_properties_guards(value['guards'], f"{prefix}.guards")
+    if 'held' in value:
+        held_value = _decode_defs_guarded_path_arm_properties_held(value['held'], f"{prefix}.held")
+    else:
+        held_value = _decode_defs_guarded_path_arm_properties_held([], f"{prefix}.held")
+    return GuardedPathArm(
+        alternatives=alternatives_value,
+        collapsed_branches=collapsed_branches_value,
+        events=events_value,
+        guards=guards_value,
+        held=held_value,
+    )
+
+def _decode_guarded_path_binding(value: Any, prefix: str = 'GuardedPathBinding') -> GuardedPathBinding:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'actual',
+        'formal',
+        'kind',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'actual',
+        'formal',
+        'kind',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    actual_value = _decode_defs_guarded_path_binding_properties_actual(value['actual'], f"{prefix}.actual")
+    formal_value = _decode_string(value['formal'], f"{prefix}.formal")
+    kind_value = _decode_string(value['kind'], f"{prefix}.kind")
+    return GuardedPathBinding(
+        actual=actual_value,
+        formal=formal_value,
+        kind=kind_value,
+    )
+
+def _decode_guarded_path_call_frame(value: Any, prefix: str = 'GuardedPathCallFrame') -> GuardedPathCallFrame:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'async_mode',
+        'bindings',
+        'call_site',
+        'callee',
+        'depth',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'async_mode',
+        'bindings',
+        'call_site',
+        'callee',
+        'depth',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    async_mode_value = _decode_defs_guarded_path_async_mode(value['async_mode'], f"{prefix}.async_mode")
+    bindings_value = _decode_defs_guarded_path_call_frame_properties_bindings(value['bindings'], f"{prefix}.bindings")
+    call_site_value = _decode_guarded_path_site_ref(value['call_site'], f"{prefix}.call_site")
+    callee_value = _decode_guarded_path_procedure_ref(value['callee'], f"{prefix}.callee")
+    depth_value = _decode_defs_guarded_path_call_frame_properties_depth(value['depth'], f"{prefix}.depth")
+    return GuardedPathCallFrame(
+        async_mode=async_mode_value,
+        bindings=bindings_value,
+        call_site=call_site_value,
+        callee=callee_value,
+        depth=depth_value,
+    )
+
+def _decode_guarded_path_collapsed_branch(value: Any, prefix: str = 'GuardedPathCollapsedBranch') -> GuardedPathCollapsedBranch:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'file',
+        'range',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'file',
+        'range',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    file_value = _decode_defs_guarded_path_collapsed_branch_properties_file(value['file'], f"{prefix}.file")
+    range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
+    return GuardedPathCollapsedBranch(
+        file=file_value,
+        range=range_value,
+    )
+
+def _decode_guarded_path_continuation(value: Any, prefix: str = 'GuardedPathContinuation') -> GuardedPathContinuation:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'complete',
+        'detail',
+        'file',
+        'kind',
+        'range',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'complete',
+        'detail',
+        'file',
+        'kind',
+        'range',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    complete_value = _decode_boolean(value['complete'], f"{prefix}.complete")
+    detail_value = _decode_defs_guarded_path_continuation_properties_detail(value['detail'], f"{prefix}.detail")
+    file_value = _decode_defs_guarded_path_continuation_properties_file(value['file'], f"{prefix}.file")
+    kind_value = _decode_defs_guarded_path_continuation_kind(value['kind'], f"{prefix}.kind")
+    range_value = _decode_defs_guarded_path_continuation_properties_range(value['range'], f"{prefix}.range")
+    return GuardedPathContinuation(
+        complete=complete_value,
+        detail=detail_value,
+        file=file_value,
+        kind=kind_value,
+        range=range_value,
+    )
+
+def _decode_guarded_path_event(value: Any, prefix: str = 'GuardedPathEvent') -> GuardedPathEvent:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'async_mode',
+        'cfg_gate',
+        'containing_invocation',
+        'exit_or_panic_origin',
+        'file',
+        'kind',
+        'operands',
+        'point_id',
+        'raise_certainty',
+        'range',
+        'target_or_place',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'async_mode',
+        'cfg_gate',
+        'containing_invocation',
+        'exit_or_panic_origin',
+        'file',
+        'kind',
+        'operands',
+        'point_id',
+        'raise_certainty',
+        'range',
+        'target_or_place',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    async_mode_value = _decode_defs_guarded_path_event_properties_async_mode(value['async_mode'], f"{prefix}.async_mode")
+    cfg_gate_value = _decode_defs_guarded_path_event_properties_cfg_gate(value['cfg_gate'], f"{prefix}.cfg_gate")
+    containing_invocation_value = _decode_defs_guarded_path_event_properties_containing_invocation(value['containing_invocation'], f"{prefix}.containing_invocation")
+    exit_or_panic_origin_value = _decode_defs_guarded_path_event_properties_exit_or_panic_origin(value['exit_or_panic_origin'], f"{prefix}.exit_or_panic_origin")
+    file_value = _decode_defs_guarded_path_event_properties_file(value['file'], f"{prefix}.file")
+    kind_value = _decode_defs_guarded_path_event_kind(value['kind'], f"{prefix}.kind")
+    operands_value = _decode_defs_guarded_path_event_properties_operands(value['operands'], f"{prefix}.operands")
+    point_id_value = _decode_defs_guarded_path_event_properties_point_id(value['point_id'], f"{prefix}.point_id")
+    raise_certainty_value = _decode_defs_guarded_path_event_properties_raise_certainty(value['raise_certainty'], f"{prefix}.raise_certainty")
+    range_value = _decode_defs_guarded_path_event_properties_range(value['range'], f"{prefix}.range")
+    target_or_place_value = _decode_defs_guarded_path_event_properties_target_or_place(value['target_or_place'], f"{prefix}.target_or_place")
+    return GuardedPathEvent(
+        async_mode=async_mode_value,
+        cfg_gate=cfg_gate_value,
+        containing_invocation=containing_invocation_value,
+        exit_or_panic_origin=exit_or_panic_origin_value,
+        file=file_value,
+        kind=kind_value,
+        operands=operands_value,
+        point_id=point_id_value,
+        raise_certainty=raise_certainty_value,
+        range=range_value,
+        target_or_place=target_or_place_value,
+    )
+
+def _decode_guarded_path_guard(value: Any, prefix: str = 'GuardedPathGuard') -> GuardedPathGuard:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'avoids_early_exit',
+        'file',
+        'kind',
+        'normalized',
+        'pattern_span',
+        'pattern_text',
+        'polarity',
+        'prior_arm_guards_possible',
+        'prior_arms_unselected',
+        'range',
+        'reaching_defs',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'avoids_early_exit',
+        'file',
+        'kind',
+        'normalized',
+        'pattern_span',
+        'pattern_text',
+        'polarity',
+        'prior_arm_guards_possible',
+        'prior_arms_unselected',
+        'range',
+        'reaching_defs',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    avoids_early_exit_value = _decode_defs_guarded_path_guard_properties_avoids_early_exit(value['avoids_early_exit'], f"{prefix}.avoids_early_exit")
+    file_value = _decode_defs_guarded_path_guard_properties_file(value['file'], f"{prefix}.file")
+    kind_value = _decode_defs_guarded_path_guard_kind(value['kind'], f"{prefix}.kind")
+    normalized_value = _decode_defs_guarded_path_guard_properties_normalized(value['normalized'], f"{prefix}.normalized")
+    pattern_span_value = _decode_defs_guarded_path_guard_properties_pattern_span(value['pattern_span'], f"{prefix}.pattern_span")
+    pattern_text_value = _decode_defs_guarded_path_guard_properties_pattern_text(value['pattern_text'], f"{prefix}.pattern_text")
+    polarity_value = _decode_defs_guarded_path_guard_properties_polarity(value['polarity'], f"{prefix}.polarity")
+    prior_arm_guards_possible_value = _decode_defs_guarded_path_guard_properties_prior_arm_guards_possible(value['prior_arm_guards_possible'], f"{prefix}.prior_arm_guards_possible")
+    prior_arms_unselected_value = _decode_defs_guarded_path_guard_properties_prior_arms_unselected(value['prior_arms_unselected'], f"{prefix}.prior_arms_unselected")
+    range_value = _decode_defs_guarded_path_guard_properties_range(value['range'], f"{prefix}.range")
+    reaching_defs_value = _decode_defs_guarded_path_guard_properties_reaching_defs(value['reaching_defs'], f"{prefix}.reaching_defs")
+    return GuardedPathGuard(
+        avoids_early_exit=avoids_early_exit_value,
+        file=file_value,
+        kind=kind_value,
+        normalized=normalized_value,
+        pattern_span=pattern_span_value,
+        pattern_text=pattern_text_value,
+        polarity=polarity_value,
+        prior_arm_guards_possible=prior_arm_guards_possible_value,
+        prior_arms_unselected=prior_arms_unselected_value,
+        range=range_value,
+        reaching_defs=reaching_defs_value,
+    )
+
+def _decode_guarded_path_held_value(value: Any, prefix: str = 'GuardedPathHeldValue') -> GuardedPathHeldValue:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'acquired_at',
+        'binding_name',
+        'detail',
+        'place_id',
+        'proof_basis',
+        'receiver_or_place',
+        'status',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'acquired_at',
+        'binding_name',
+        'detail',
+        'place_id',
+        'proof_basis',
+        'receiver_or_place',
+        'status',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    acquired_at_value = _decode_guarded_path_site_ref(value['acquired_at'], f"{prefix}.acquired_at")
+    binding_name_value = _decode_defs_guarded_path_held_value_properties_binding_name(value['binding_name'], f"{prefix}.binding_name")
+    detail_value = _decode_defs_guarded_path_held_value_properties_detail(value['detail'], f"{prefix}.detail")
+    place_id_value = _decode_string(value['place_id'], f"{prefix}.place_id")
+    proof_basis_value = _decode_defs_guarded_path_held_proof_basis(value['proof_basis'], f"{prefix}.proof_basis")
+    receiver_or_place_value = _decode_defs_guarded_path_held_value_properties_receiver_or_place(value['receiver_or_place'], f"{prefix}.receiver_or_place")
+    status_value = _decode_defs_guarded_path_held_status(value['status'], f"{prefix}.status")
+    return GuardedPathHeldValue(
+        acquired_at=acquired_at_value,
+        binding_name=binding_name_value,
+        detail=detail_value,
+        place_id=place_id_value,
+        proof_basis=proof_basis_value,
+        receiver_or_place=receiver_or_place_value,
+        status=status_value,
+    )
+
+def _decode_guarded_path_loop_summary(value: Any, prefix: str = 'GuardedPathLoopSummary') -> GuardedPathLoopSummary:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'contains_event',
+        'cross_iteration_state_open',
+        'has_multiple_entries',
+        'header_ranges',
+        'scc_id',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'contains_event',
+        'cross_iteration_state_open',
+        'has_multiple_entries',
+        'header_ranges',
+        'scc_id',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    contains_event_value = _decode_boolean(value['contains_event'], f"{prefix}.contains_event")
+    cross_iteration_state_open_value = _decode_boolean(value['cross_iteration_state_open'], f"{prefix}.cross_iteration_state_open")
+    has_multiple_entries_value = _decode_boolean(value['has_multiple_entries'], f"{prefix}.has_multiple_entries")
+    header_ranges_value = _decode_defs_guarded_path_loop_summary_properties_header_ranges(value['header_ranges'], f"{prefix}.header_ranges")
+    scc_id_value = _decode_defs_guarded_path_loop_summary_properties_scc_id(value['scc_id'], f"{prefix}.scc_id")
+    return GuardedPathLoopSummary(
+        contains_event=contains_event_value,
+        cross_iteration_state_open=cross_iteration_state_open_value,
+        has_multiple_entries=has_multiple_entries_value,
+        header_ranges=header_ranges_value,
+        scc_id=scc_id_value,
+    )
+
+def _decode_guarded_path_may_prior_event(value: Any, prefix: str = 'GuardedPathMayPriorEvent') -> GuardedPathMayPriorEvent:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'file',
+        'kind',
+        'range',
+        'target_or_place',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'file',
+        'kind',
+        'range',
+        'target_or_place',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    file_value = _decode_defs_guarded_path_may_prior_event_properties_file(value['file'], f"{prefix}.file")
+    kind_value = _decode_defs_guarded_path_event_kind(value['kind'], f"{prefix}.kind")
+    range_value = _decode_defs_guarded_path_may_prior_event_properties_range(value['range'], f"{prefix}.range")
+    target_or_place_value = _decode_defs_guarded_path_may_prior_event_properties_target_or_place(value['target_or_place'], f"{prefix}.target_or_place")
+    return GuardedPathMayPriorEvent(
+        file=file_value,
+        kind=kind_value,
+        range=range_value,
+        target_or_place=target_or_place_value,
+    )
+
+def _decode_guarded_path_open_frontier(value: Any, prefix: str = 'GuardedPathOpenFrontier') -> GuardedPathOpenFrontier:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'detail',
+        'file',
+        'kind',
+        'range',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'detail',
+        'file',
+        'kind',
+        'range',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    detail_value = _decode_string(value['detail'], f"{prefix}.detail")
+    file_value = _decode_defs_guarded_path_open_frontier_properties_file(value['file'], f"{prefix}.file")
+    kind_value = _decode_defs_guarded_path_open_kind(value['kind'], f"{prefix}.kind")
+    range_value = _decode_defs_guarded_path_open_frontier_properties_range(value['range'], f"{prefix}.range")
+    return GuardedPathOpenFrontier(
+        detail=detail_value,
+        file=file_value,
+        kind=kind_value,
+        range=range_value,
+    )
+
+def _decode_guarded_path_prior_event(value: Any, prefix: str = 'GuardedPathPriorEvent') -> GuardedPathPriorEvent:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'file',
+        'kind',
+        'ordering',
+        'range',
+        'scc_id',
+        'target_or_place',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'file',
+        'kind',
+        'ordering',
+        'range',
+        'scc_id',
+        'target_or_place',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    file_value = _decode_defs_guarded_path_prior_event_properties_file(value['file'], f"{prefix}.file")
+    kind_value = _decode_defs_guarded_path_event_kind(value['kind'], f"{prefix}.kind")
+    ordering_value = _decode_defs_guarded_path_prior_ordering(value['ordering'], f"{prefix}.ordering")
+    range_value = _decode_defs_guarded_path_prior_event_properties_range(value['range'], f"{prefix}.range")
+    scc_id_value = _decode_defs_guarded_path_prior_event_properties_scc_id(value['scc_id'], f"{prefix}.scc_id")
+    target_or_place_value = _decode_defs_guarded_path_prior_event_properties_target_or_place(value['target_or_place'], f"{prefix}.target_or_place")
+    return GuardedPathPriorEvent(
+        file=file_value,
+        kind=kind_value,
+        ordering=ordering_value,
+        range=range_value,
+        scc_id=scc_id_value,
+        target_or_place=target_or_place_value,
+    )
+
+def _decode_guarded_path_procedure_ref(value: Any, prefix: str = 'GuardedPathProcedureRef') -> GuardedPathProcedureRef:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'declaration_id',
+        'file',
+        'name',
+        'procedure_id',
+        'range',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'declaration_id',
+        'file',
+        'name',
+        'procedure_id',
+        'range',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    declaration_id_value = _decode_defs_guarded_path_procedure_ref_properties_declaration_id(value['declaration_id'], f"{prefix}.declaration_id")
+    file_value = _decode_string(value['file'], f"{prefix}.file")
+    name_value = _decode_string(value['name'], f"{prefix}.name")
+    procedure_id_value = _decode_defs_guarded_path_procedure_ref_properties_procedure_id(value['procedure_id'], f"{prefix}.procedure_id")
+    range_value = _decode_defs_guarded_path_procedure_ref_properties_range(value['range'], f"{prefix}.range")
+    return GuardedPathProcedureRef(
+        declaration_id=declaration_id_value,
+        file=file_value,
+        name=name_value,
+        procedure_id=procedure_id_value,
+        range=range_value,
+    )
+
+def _decode_guarded_path_reaching_def(value: Any, prefix: str = 'GuardedPathReachingDef') -> GuardedPathReachingDef:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'file',
+        'origin_kind',
+        'range',
+        'snippet',
+        'value_version',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'file',
+        'origin_kind',
+        'range',
+        'snippet',
+        'value_version',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    file_value = _decode_defs_guarded_path_reaching_def_properties_file(value['file'], f"{prefix}.file")
+    origin_kind_value = _decode_string(value['origin_kind'], f"{prefix}.origin_kind")
+    range_value = _decode_defs_guarded_path_reaching_def_properties_range(value['range'], f"{prefix}.range")
+    snippet_value = _decode_defs_guarded_path_reaching_def_properties_snippet(value['snippet'], f"{prefix}.snippet")
+    value_version_value = _decode_defs_guarded_path_reaching_def_properties_value_version(value['value_version'], f"{prefix}.value_version")
+    return GuardedPathReachingDef(
+        file=file_value,
+        origin_kind=origin_kind_value,
+        range=range_value,
+        snippet=snippet_value,
+        value_version=value_version_value,
+    )
+
+def _decode_guarded_path_site_ref(value: Any, prefix: str = 'GuardedPathSiteRef') -> GuardedPathSiteRef:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'ast_id',
+        'call_site_id',
+        'file',
+        'range',
+        'snippet',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'ast_id',
+        'call_site_id',
+        'file',
+        'range',
+        'snippet',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    ast_id_value = _decode_defs_guarded_path_site_ref_properties_ast_id(value['ast_id'], f"{prefix}.ast_id")
+    call_site_id_value = _decode_defs_guarded_path_site_ref_properties_call_site_id(value['call_site_id'], f"{prefix}.call_site_id")
+    file_value = _decode_string(value['file'], f"{prefix}.file")
+    range_value = _decode_defs_guarded_path_site_ref_properties_range(value['range'], f"{prefix}.range")
+    snippet_value = _decode_defs_guarded_path_site_ref_properties_snippet(value['snippet'], f"{prefix}.snippet")
+    return GuardedPathSiteRef(
+        ast_id=ast_id_value,
+        call_site_id=call_site_id_value,
+        file=file_value,
+        range=range_value,
+        snippet=snippet_value,
+    )
+
 def _decode_incompleteness_variant3(value: Any, prefix: str = 'IncompletenessVariant3') -> IncompletenessVariant3:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
@@ -37197,6 +41247,42 @@ def _decode_known_value_view_variant2(value: Any, prefix: str = 'KnownValueViewV
     value_value = _decode_string(value['value'], f"{prefix}.value")
     return KnownValueViewVariant2(
         value=value_value,
+    )
+
+def _decode_known_value_view_variant3(value: Any, prefix: str = 'KnownValueViewVariant3') -> KnownValueViewVariant3:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'value',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'value',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    value_value = _decode_boolean(value['value'], f"{prefix}.value")
+    return KnownValueViewVariant3(
+        value=value_value,
+    )
+
+def _decode_known_value_view_variant4(value: Any, prefix: str = 'KnownValueViewVariant4') -> KnownValueViewVariant4:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = set()
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = set()
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    return KnownValueViewVariant4(
     )
 
 def _decode_model_provider(value: Any, prefix: str = 'ModelProvider') -> ModelProvider:
@@ -37429,11 +41515,11 @@ def _decode_properties_diagnostics(value: Any, prefix: str = "array") -> list[Co
         for index, item in enumerate(value)
     ]
 
-def _decode_properties_results(value: Any, prefix: str = "array") -> list[CodeQueryStructuralMatch | CodeQueryDeclaration | CodeQueryProcedure | CodeQueryProgramPoint | CodeQueryControlEdge | CodeQueryTypestateFinding | CodeQueryTypestateWitness | CodeQueryFlowEndpoint | CodeQueryFlowWitness | CodeQueryClassSetRow | CodeQueryAbsentMemberFinding | CodeQueryAbsentMemberWitness | CodeQueryTaintFinding | CodeQueryFile | CodeQueryDependencyEvidence | CodeQueryConfigurationFact | CodeQueryReferenceSite | CodeQueryCallSite | CodeQueryExpressionSite | CodeQueryJsxAttributeValue | CodeQueryReceiverAnalysis | CodeQueryMemberTargetAnalysis | CodeQueryReceiverOutcome | CodeQueryReceiverEvidence | CodeQueryPointsToCandidate | CodeQueryFieldWriteValue | CodeQueryFieldWrite | CodeQueryFieldRead | CodeQueryKeyedReadValue | CodeQueryCallShape | CodeQueryCallResult | CodeQueryCallArgumentGroup | CodeQueryCallArgument2 | CodeQueryCallBinding | CodeQueryCallEffect | CodeQueryCallResultContract | CodeQueryCallResultObligation | CodeQueryResultSubjectUse | CodeQueryResultContractUse | CodeQueryResultContractFailureUse | CodeQueryNilnessOperation | CodeQuerySwitchCoverage | CodeQueryAssignmentRelation | CodeQueryDetachedTaskTransfer | CodeQueryProcedureEffect | CodeQueryCallableSignature | CodeQueryLiteralOccurrence | CodeQueryCallableMetrics | CodeQuerySignatureParameter | CodeQueryDecoratedParameter | CodeQueryCallableApplicability | CodeQueryOverloadSelection | CodeQueryMemberSelection | CodeQueryDispatchOutcome | CodeQueryDispatchTarget | CodeQueryMemberFamily | CodeQueryMemberFamilyEdge | CodeQueryPythonHierarchyFact | CodeQueryOccurrence | CodeQueryLexicalScope | CodeQueryBinding | CodeQueryResolutionCandidate | CodeQueryCandidateHop | CodeQueryGenerationSite | CodeQueryExport | CodeQueryDeclarationState | CodeQueryReferenceEdge | CodeQueryStateEvent | CodeQueryBindingInitializerCall | CodeQueryFlowRelation | CodeQueryControlRelation | CodeQueryBranchRelation | CodeQueryLoopRelation | CodeQueryCppExpression | CodeQueryFailureHandlerState | CodeQueryStatementReachability | CodeQueryPendingCleanupFlow | CodeQueryPythonRuleFact | CodeQueryRustMarkerImpl | CodeQueryRustPointerFinding | CodeQueryGuard | CodeQueryRewritePath | CodeQueryQualifiedPath | CodeQueryPathSegment | CodeQuerySourceSet | CodeQueryBuildTarget | CodeQueryTopologyEdge | CodeQueryBuildConfiguration | CodeQueryCrossDomain]:
+def _decode_properties_results(value: Any, prefix: str = "array") -> list[CodeQueryStructuralMatch | CodeQueryDeclaration | CodeQueryProcedure | CodeQueryProgramPoint | CodeQueryControlEdge | CodeQueryTypestateFinding | CodeQueryTypestateWitness | CodeQueryFlowEndpoint | CodeQueryFlowWitness | CodeQueryClassSetRow | CodeQueryAbsentMemberFinding | CodeQueryAbsentMemberWitness | CodeQueryTaintFinding | CodeQueryFile | CodeQueryDependencyEvidence | CodeQueryConfigurationFact | CodeQueryReferenceSite | CodeQueryCallSite | CodeQueryExpressionSite | CodeQueryJsxAttributeValue | CodeQueryReceiverAnalysis | CodeQueryMemberTargetAnalysis | CodeQueryReceiverOutcome | CodeQueryReceiverEvidence | CodeQueryPointsToCandidate | CodeQueryFieldWriteValue | CodeQueryFieldWrite | CodeQueryFieldRead | CodeQueryKeyedReadValue | CodeQueryCallShape | CodeQueryCallResult | CodeQueryCallArgumentGroup | CodeQueryCallArgument2 | CodeQueryCallBinding | CodeQueryCallEffect | CodeQueryCallResultContract | CodeQueryCallResultObligation | CodeQueryResultSubjectUse | CodeQueryResultContractUse | CodeQueryResultContractFailureUse | CodeQueryNilnessOperation | CodeQuerySwitchCoverage | CodeQueryAssignmentRelation | CodeQueryDetachedTaskTransfer | CodeQueryProcedureEffect | CodeQueryCallableSignature | CodeQueryLiteralOccurrence | CodeQueryCallableMetrics | CodeQuerySignatureParameter | CodeQueryDecoratedParameter | CodeQueryCallableApplicability | CodeQueryOverloadSelection | CodeQueryMemberSelection | CodeQueryDispatchOutcome | CodeQueryDispatchTarget | CodeQueryMemberFamily | CodeQueryMemberFamilyEdge | CodeQueryPythonHierarchyFact | CodeQueryOccurrence | CodeQueryLexicalScope | CodeQueryBinding | CodeQueryResolutionCandidate | CodeQueryCandidateHop | CodeQueryGenerationSite | CodeQueryExport | CodeQueryDeclarationState | CodeQueryReferenceEdge | CodeQueryStateEvent | CodeQueryBindingInitializerCall | CodeQueryFlowRelation | CodeQueryControlRelation | CodeQueryBranchRelation | CodeQueryLoopRelation | CodeQueryCppExpression | CodeQueryFailureHandlerState | CodeQueryStatementReachability | CodeQueryPendingCleanupFlow | CodeQueryPythonRuleFact | CodeQueryRustMarkerImpl | CodeQueryRustPointerFinding | CodeQueryGuard | CodeQueryLockHeld | CodeQueryRewritePath | CodeQueryQualifiedPath | CodeQueryPathSegment | CodeQuerySourceSet | CodeQueryBuildTarget | CodeQueryTopologyEdge | CodeQueryBuildConfiguration | CodeQueryCrossDomain | CodeQueryGuardedPath | CodeQueryContractCase | CodeQueryPair | CodeQueryDirective]:
     if not isinstance(value, list):
         raise TypeDecoderError(f"{prefix}: expected array")
     return [
-        _decode_defs_code_query_result_item(item, f"{prefix}[{index}]")
+        _decode_defs_code_query_result_item_2(item, f"{prefix}[{index}]")
         for index, item in enumerate(value)
     ]
 
@@ -38827,19 +42913,21 @@ TAGGED_UNION_VARIANTS['CodeQueryLoopReason'] = (
 _code_query_occurrence_target_decoders = {
     'none': lambda data: _decode_tagged_variant(_decode_code_query_occurrence_target_variant1, data, 'target_kind', 'CodeQueryOccurrenceTargetVariant1'),
     'resolved': lambda data: _decode_tagged_variant(_decode_code_query_occurrence_target_variant2, data, 'target_kind', 'CodeQueryOccurrenceTargetVariant2'),
-    'lexical': lambda data: _decode_tagged_variant(_decode_code_query_occurrence_target_variant3, data, 'target_kind', 'CodeQueryOccurrenceTargetVariant3'),
-    'unresolved': lambda data: _decode_tagged_variant(_decode_code_query_occurrence_target_variant4, data, 'target_kind', 'CodeQueryOccurrenceTargetVariant4'),
-    'not_derived': lambda data: _decode_tagged_variant(_decode_code_query_occurrence_target_variant5, data, 'target_kind', 'CodeQueryOccurrenceTargetVariant5'),
+    'modeled_external': lambda data: _decode_tagged_variant(_decode_code_query_occurrence_target_variant3, data, 'target_kind', 'CodeQueryOccurrenceTargetVariant3'),
+    'lexical': lambda data: _decode_tagged_variant(_decode_code_query_occurrence_target_variant4, data, 'target_kind', 'CodeQueryOccurrenceTargetVariant4'),
+    'unresolved': lambda data: _decode_tagged_variant(_decode_code_query_occurrence_target_variant5, data, 'target_kind', 'CodeQueryOccurrenceTargetVariant5'),
+    'not_derived': lambda data: _decode_tagged_variant(_decode_code_query_occurrence_target_variant6, data, 'target_kind', 'CodeQueryOccurrenceTargetVariant6'),
 }
-CodeQueryOccurrenceTarget._variant_types = (CodeQueryOccurrenceTargetVariant1, CodeQueryOccurrenceTargetVariant2, CodeQueryOccurrenceTargetVariant3, CodeQueryOccurrenceTargetVariant4, CodeQueryOccurrenceTargetVariant5,)
+CodeQueryOccurrenceTarget._variant_types = (CodeQueryOccurrenceTargetVariant1, CodeQueryOccurrenceTargetVariant2, CodeQueryOccurrenceTargetVariant3, CodeQueryOccurrenceTargetVariant4, CodeQueryOccurrenceTargetVariant5, CodeQueryOccurrenceTargetVariant6,)
 TAGGED_UNION_VARIANTS['CodeQueryOccurrenceTarget'] = (
     'target_kind',
     {
         'none': CodeQueryOccurrenceTargetVariant1,
         'resolved': CodeQueryOccurrenceTargetVariant2,
-        'lexical': CodeQueryOccurrenceTargetVariant3,
-        'unresolved': CodeQueryOccurrenceTargetVariant4,
-        'not_derived': CodeQueryOccurrenceTargetVariant5,
+        'modeled_external': CodeQueryOccurrenceTargetVariant3,
+        'lexical': CodeQueryOccurrenceTargetVariant4,
+        'unresolved': CodeQueryOccurrenceTargetVariant5,
+        'not_derived': CodeQueryOccurrenceTargetVariant6,
     },
 )
 
@@ -38959,6 +43047,7 @@ _code_query_result_item_decoders = {
     'rust_marker_impl': lambda data: _decode_tagged_variant(_decode_code_query_rust_marker_impl, data, 'result_type', 'CodeQueryRustMarkerImpl'),
     'rust_pointer_finding': lambda data: _decode_tagged_variant(_decode_code_query_rust_pointer_finding, data, 'result_type', 'CodeQueryRustPointerFinding'),
     'guard': lambda data: _decode_tagged_variant(_decode_code_query_guard, data, 'result_type', 'CodeQueryGuard'),
+    'lock_held': lambda data: _decode_tagged_variant(_decode_code_query_lock_held, data, 'result_type', 'CodeQueryLockHeld'),
     'rewrite_path': lambda data: _decode_tagged_variant(_decode_code_query_rewrite_path, data, 'result_type', 'CodeQueryRewritePath'),
     'qualified_path': lambda data: _decode_tagged_variant(_decode_code_query_qualified_path, data, 'result_type', 'CodeQueryQualifiedPath'),
     'path_segment': lambda data: _decode_tagged_variant(_decode_code_query_path_segment, data, 'result_type', 'CodeQueryPathSegment'),
@@ -38967,8 +43056,12 @@ _code_query_result_item_decoders = {
     'topology_edge': lambda data: _decode_tagged_variant(_decode_code_query_topology_edge, data, 'result_type', 'CodeQueryTopologyEdge'),
     'build_configuration': lambda data: _decode_tagged_variant(_decode_code_query_build_configuration, data, 'result_type', 'CodeQueryBuildConfiguration'),
     'cross_domain': lambda data: _decode_tagged_variant(_decode_code_query_cross_domain, data, 'result_type', 'CodeQueryCrossDomain'),
+    'guarded_path': lambda data: _decode_tagged_variant(_decode_code_query_guarded_path, data, 'result_type', 'CodeQueryGuardedPath'),
+    'contract_case': lambda data: _decode_tagged_variant(_decode_code_query_contract_case, data, 'result_type', 'CodeQueryContractCase'),
+    'pair': lambda data: _decode_tagged_variant(_decode_code_query_pair, data, 'result_type', 'CodeQueryPair'),
+    'directive': lambda data: _decode_tagged_variant(_decode_code_query_directive, data, 'result_type', 'CodeQueryDirective'),
 }
-CodeQueryResultItem._variant_types = (CodeQueryStructuralMatch, CodeQueryDeclaration, CodeQueryProcedure, CodeQueryProgramPoint, CodeQueryControlEdge, CodeQueryTypestateFinding, CodeQueryTypestateWitness, CodeQueryFlowEndpoint, CodeQueryFlowWitness, CodeQueryClassSetRow, CodeQueryAbsentMemberFinding, CodeQueryAbsentMemberWitness, CodeQueryTaintFinding, CodeQueryFile, CodeQueryDependencyEvidence, CodeQueryConfigurationFact, CodeQueryReferenceSite, CodeQueryCallSite, CodeQueryExpressionSite, CodeQueryJsxAttributeValue, CodeQueryReceiverAnalysis, CodeQueryMemberTargetAnalysis, CodeQueryReceiverOutcome, CodeQueryReceiverEvidence, CodeQueryPointsToCandidate, CodeQueryFieldWriteValue, CodeQueryFieldWrite, CodeQueryFieldRead, CodeQueryKeyedReadValue, CodeQueryCallShape, CodeQueryCallResult, CodeQueryCallArgumentGroup, CodeQueryCallArgument2, CodeQueryCallBinding, CodeQueryCallEffect, CodeQueryCallResultContract, CodeQueryCallResultObligation, CodeQueryResultSubjectUse, CodeQueryResultContractUse, CodeQueryResultContractFailureUse, CodeQueryNilnessOperation, CodeQuerySwitchCoverage, CodeQueryAssignmentRelation, CodeQueryDetachedTaskTransfer, CodeQueryProcedureEffect, CodeQueryCallableSignature, CodeQueryLiteralOccurrence, CodeQueryCallableMetrics, CodeQuerySignatureParameter, CodeQueryDecoratedParameter, CodeQueryCallableApplicability, CodeQueryOverloadSelection, CodeQueryMemberSelection, CodeQueryDispatchOutcome, CodeQueryDispatchTarget, CodeQueryMemberFamily, CodeQueryMemberFamilyEdge, CodeQueryPythonHierarchyFact, CodeQueryOccurrence, CodeQueryLexicalScope, CodeQueryBinding, CodeQueryResolutionCandidate, CodeQueryCandidateHop, CodeQueryGenerationSite, CodeQueryExport, CodeQueryDeclarationState, CodeQueryReferenceEdge, CodeQueryStateEvent, CodeQueryBindingInitializerCall, CodeQueryFlowRelation, CodeQueryControlRelation, CodeQueryBranchRelation, CodeQueryLoopRelation, CodeQueryCppExpression, CodeQueryFailureHandlerState, CodeQueryStatementReachability, CodeQueryPendingCleanupFlow, CodeQueryPythonRuleFact, CodeQueryRustMarkerImpl, CodeQueryRustPointerFinding, CodeQueryGuard, CodeQueryRewritePath, CodeQueryQualifiedPath, CodeQueryPathSegment, CodeQuerySourceSet, CodeQueryBuildTarget, CodeQueryTopologyEdge, CodeQueryBuildConfiguration, CodeQueryCrossDomain,)
+CodeQueryResultItem._variant_types = (CodeQueryStructuralMatch, CodeQueryDeclaration, CodeQueryProcedure, CodeQueryProgramPoint, CodeQueryControlEdge, CodeQueryTypestateFinding, CodeQueryTypestateWitness, CodeQueryFlowEndpoint, CodeQueryFlowWitness, CodeQueryClassSetRow, CodeQueryAbsentMemberFinding, CodeQueryAbsentMemberWitness, CodeQueryTaintFinding, CodeQueryFile, CodeQueryDependencyEvidence, CodeQueryConfigurationFact, CodeQueryReferenceSite, CodeQueryCallSite, CodeQueryExpressionSite, CodeQueryJsxAttributeValue, CodeQueryReceiverAnalysis, CodeQueryMemberTargetAnalysis, CodeQueryReceiverOutcome, CodeQueryReceiverEvidence, CodeQueryPointsToCandidate, CodeQueryFieldWriteValue, CodeQueryFieldWrite, CodeQueryFieldRead, CodeQueryKeyedReadValue, CodeQueryCallShape, CodeQueryCallResult, CodeQueryCallArgumentGroup, CodeQueryCallArgument2, CodeQueryCallBinding, CodeQueryCallEffect, CodeQueryCallResultContract, CodeQueryCallResultObligation, CodeQueryResultSubjectUse, CodeQueryResultContractUse, CodeQueryResultContractFailureUse, CodeQueryNilnessOperation, CodeQuerySwitchCoverage, CodeQueryAssignmentRelation, CodeQueryDetachedTaskTransfer, CodeQueryProcedureEffect, CodeQueryCallableSignature, CodeQueryLiteralOccurrence, CodeQueryCallableMetrics, CodeQuerySignatureParameter, CodeQueryDecoratedParameter, CodeQueryCallableApplicability, CodeQueryOverloadSelection, CodeQueryMemberSelection, CodeQueryDispatchOutcome, CodeQueryDispatchTarget, CodeQueryMemberFamily, CodeQueryMemberFamilyEdge, CodeQueryPythonHierarchyFact, CodeQueryOccurrence, CodeQueryLexicalScope, CodeQueryBinding, CodeQueryResolutionCandidate, CodeQueryCandidateHop, CodeQueryGenerationSite, CodeQueryExport, CodeQueryDeclarationState, CodeQueryReferenceEdge, CodeQueryStateEvent, CodeQueryBindingInitializerCall, CodeQueryFlowRelation, CodeQueryControlRelation, CodeQueryBranchRelation, CodeQueryLoopRelation, CodeQueryCppExpression, CodeQueryFailureHandlerState, CodeQueryStatementReachability, CodeQueryPendingCleanupFlow, CodeQueryPythonRuleFact, CodeQueryRustMarkerImpl, CodeQueryRustPointerFinding, CodeQueryGuard, CodeQueryLockHeld, CodeQueryRewritePath, CodeQueryQualifiedPath, CodeQueryPathSegment, CodeQuerySourceSet, CodeQueryBuildTarget, CodeQueryTopologyEdge, CodeQueryBuildConfiguration, CodeQueryCrossDomain, CodeQueryGuardedPath, CodeQueryContractCase, CodeQueryPair, CodeQueryDirective,)
 TAGGED_UNION_VARIANTS['CodeQueryResultItem'] = (
     'result_type',
     {
@@ -39053,6 +43146,7 @@ TAGGED_UNION_VARIANTS['CodeQueryResultItem'] = (
         'rust_marker_impl': CodeQueryRustMarkerImpl,
         'rust_pointer_finding': CodeQueryRustPointerFinding,
         'guard': CodeQueryGuard,
+        'lock_held': CodeQueryLockHeld,
         'rewrite_path': CodeQueryRewritePath,
         'qualified_path': CodeQueryQualifiedPath,
         'path_segment': CodeQueryPathSegment,
@@ -39061,6 +43155,10 @@ TAGGED_UNION_VARIANTS['CodeQueryResultItem'] = (
         'topology_edge': CodeQueryTopologyEdge,
         'build_configuration': CodeQueryBuildConfiguration,
         'cross_domain': CodeQueryCrossDomain,
+        'guarded_path': CodeQueryGuardedPath,
+        'contract_case': CodeQueryContractCase,
+        'pair': CodeQueryPair,
+        'directive': CodeQueryDirective,
     },
 )
 
@@ -39140,22 +43238,26 @@ _code_query_result_ref_decoders = {
     'python_rule_fact': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant73, data, 'result_type', 'CodeQueryResultRefVariant73'),
     'rust_marker_impl': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant74, data, 'result_type', 'CodeQueryResultRefVariant74'),
     'rust_pointer_finding': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant75, data, 'result_type', 'CodeQueryResultRefVariant75'),
-    'guard': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant76, data, 'result_type', 'CodeQueryResultRefVariant76'),
-    'rewrite_path': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant77, data, 'result_type', 'CodeQueryResultRefVariant77'),
-    'source_set': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant78, data, 'result_type', 'CodeQueryResultRefVariant78'),
-    'build_target': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant79, data, 'result_type', 'CodeQueryResultRefVariant79'),
-    'topology_edge': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant80, data, 'result_type', 'CodeQueryResultRefVariant80'),
-    'build_configuration': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant81, data, 'result_type', 'CodeQueryResultRefVariant81'),
-    'qualified_path': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant82, data, 'result_type', 'CodeQueryResultRefVariant82'),
-    'path_segment': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant83, data, 'result_type', 'CodeQueryResultRefVariant83'),
-    'generation_site': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant84, data, 'result_type', 'CodeQueryResultRefVariant84'),
-    'export': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant85, data, 'result_type', 'CodeQueryResultRefVariant85'),
-    'declaration_state': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant86, data, 'result_type', 'CodeQueryResultRefVariant86'),
-    'dependency_evidence': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant87, data, 'result_type', 'CodeQueryResultRefVariant87'),
-    'configuration_fact': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant88, data, 'result_type', 'CodeQueryResultRefVariant88'),
-    'cross_domain': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant89, data, 'result_type', 'CodeQueryResultRefVariant89'),
+    'lock_held': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant76, data, 'result_type', 'CodeQueryResultRefVariant76'),
+    'guard': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant77, data, 'result_type', 'CodeQueryResultRefVariant77'),
+    'rewrite_path': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant78, data, 'result_type', 'CodeQueryResultRefVariant78'),
+    'source_set': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant79, data, 'result_type', 'CodeQueryResultRefVariant79'),
+    'build_target': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant80, data, 'result_type', 'CodeQueryResultRefVariant80'),
+    'topology_edge': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant81, data, 'result_type', 'CodeQueryResultRefVariant81'),
+    'build_configuration': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant82, data, 'result_type', 'CodeQueryResultRefVariant82'),
+    'qualified_path': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant83, data, 'result_type', 'CodeQueryResultRefVariant83'),
+    'path_segment': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant84, data, 'result_type', 'CodeQueryResultRefVariant84'),
+    'generation_site': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant85, data, 'result_type', 'CodeQueryResultRefVariant85'),
+    'export': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant86, data, 'result_type', 'CodeQueryResultRefVariant86'),
+    'declaration_state': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant87, data, 'result_type', 'CodeQueryResultRefVariant87'),
+    'dependency_evidence': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant88, data, 'result_type', 'CodeQueryResultRefVariant88'),
+    'configuration_fact': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant89, data, 'result_type', 'CodeQueryResultRefVariant89'),
+    'cross_domain': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant90, data, 'result_type', 'CodeQueryResultRefVariant90'),
+    'contract_case': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant91, data, 'result_type', 'CodeQueryResultRefVariant91'),
+    'guarded_path': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant92, data, 'result_type', 'CodeQueryResultRefVariant92'),
+    'directive': lambda data: _decode_tagged_variant(_decode_code_query_result_ref_variant93, data, 'result_type', 'CodeQueryResultRefVariant93'),
 }
-CodeQueryResultRef._variant_types = (CodeQueryResultRefVariant1, CodeQueryResultRefVariant2, CodeQueryResultRefVariant3, CodeQueryResultRefVariant4, CodeQueryResultRefVariant5, CodeQueryResultRefVariant6, CodeQueryResultRefVariant7, CodeQueryResultRefVariant8, CodeQueryResultRefVariant9, CodeQueryResultRefVariant10, CodeQueryResultRefVariant11, CodeQueryResultRefVariant12, CodeQueryResultRefVariant13, CodeQueryResultRefVariant14, CodeQueryResultRefVariant15, CodeQueryResultRefVariant16, CodeQueryResultRefVariant17, CodeQueryResultRefVariant18, CodeQueryResultRefVariant19, CodeQueryResultRefVariant20, CodeQueryResultRefVariant21, CodeQueryResultRefVariant22, CodeQueryResultRefVariant23, CodeQueryResultRefVariant24, CodeQueryResultRefVariant25, CodeQueryResultRefVariant26, CodeQueryResultRefVariant27, CodeQueryResultRefVariant28, CodeQueryResultRefVariant29, CodeQueryResultRefVariant30, CodeQueryResultRefVariant31, CodeQueryResultRefVariant32, CodeQueryResultRefVariant33, CodeQueryResultRefVariant34, CodeQueryResultRefVariant35, CodeQueryResultRefVariant36, CodeQueryResultRefVariant37, CodeQueryResultRefVariant38, CodeQueryResultRefVariant39, CodeQueryResultRefVariant40, CodeQueryResultRefVariant41, CodeQueryResultRefVariant42, CodeQueryResultRefVariant43, CodeQueryResultRefVariant44, CodeQueryResultRefVariant45, CodeQueryResultRefVariant46, CodeQueryResultRefVariant47, CodeQueryResultRefVariant48, CodeQueryResultRefVariant49, CodeQueryResultRefVariant50, CodeQueryResultRefVariant51, CodeQueryResultRefVariant52, CodeQueryResultRefVariant53, CodeQueryResultRefVariant54, CodeQueryResultRefVariant55, CodeQueryResultRefVariant56, CodeQueryResultRefVariant57, CodeQueryResultRefVariant58, CodeQueryResultRefVariant59, CodeQueryResultRefVariant60, CodeQueryResultRefVariant61, CodeQueryResultRefVariant62, CodeQueryResultRefVariant63, CodeQueryResultRefVariant64, CodeQueryResultRefVariant65, CodeQueryResultRefVariant66, CodeQueryResultRefVariant67, CodeQueryResultRefVariant68, CodeQueryResultRefVariant69, CodeQueryResultRefVariant70, CodeQueryResultRefVariant71, CodeQueryResultRefVariant72, CodeQueryResultRefVariant73, CodeQueryResultRefVariant74, CodeQueryResultRefVariant75, CodeQueryResultRefVariant76, CodeQueryResultRefVariant77, CodeQueryResultRefVariant78, CodeQueryResultRefVariant79, CodeQueryResultRefVariant80, CodeQueryResultRefVariant81, CodeQueryResultRefVariant82, CodeQueryResultRefVariant83, CodeQueryResultRefVariant84, CodeQueryResultRefVariant85, CodeQueryResultRefVariant86, CodeQueryResultRefVariant87, CodeQueryResultRefVariant88, CodeQueryResultRefVariant89,)
+CodeQueryResultRef._variant_types = (CodeQueryResultRefVariant1, CodeQueryResultRefVariant2, CodeQueryResultRefVariant3, CodeQueryResultRefVariant4, CodeQueryResultRefVariant5, CodeQueryResultRefVariant6, CodeQueryResultRefVariant7, CodeQueryResultRefVariant8, CodeQueryResultRefVariant9, CodeQueryResultRefVariant10, CodeQueryResultRefVariant11, CodeQueryResultRefVariant12, CodeQueryResultRefVariant13, CodeQueryResultRefVariant14, CodeQueryResultRefVariant15, CodeQueryResultRefVariant16, CodeQueryResultRefVariant17, CodeQueryResultRefVariant18, CodeQueryResultRefVariant19, CodeQueryResultRefVariant20, CodeQueryResultRefVariant21, CodeQueryResultRefVariant22, CodeQueryResultRefVariant23, CodeQueryResultRefVariant24, CodeQueryResultRefVariant25, CodeQueryResultRefVariant26, CodeQueryResultRefVariant27, CodeQueryResultRefVariant28, CodeQueryResultRefVariant29, CodeQueryResultRefVariant30, CodeQueryResultRefVariant31, CodeQueryResultRefVariant32, CodeQueryResultRefVariant33, CodeQueryResultRefVariant34, CodeQueryResultRefVariant35, CodeQueryResultRefVariant36, CodeQueryResultRefVariant37, CodeQueryResultRefVariant38, CodeQueryResultRefVariant39, CodeQueryResultRefVariant40, CodeQueryResultRefVariant41, CodeQueryResultRefVariant42, CodeQueryResultRefVariant43, CodeQueryResultRefVariant44, CodeQueryResultRefVariant45, CodeQueryResultRefVariant46, CodeQueryResultRefVariant47, CodeQueryResultRefVariant48, CodeQueryResultRefVariant49, CodeQueryResultRefVariant50, CodeQueryResultRefVariant51, CodeQueryResultRefVariant52, CodeQueryResultRefVariant53, CodeQueryResultRefVariant54, CodeQueryResultRefVariant55, CodeQueryResultRefVariant56, CodeQueryResultRefVariant57, CodeQueryResultRefVariant58, CodeQueryResultRefVariant59, CodeQueryResultRefVariant60, CodeQueryResultRefVariant61, CodeQueryResultRefVariant62, CodeQueryResultRefVariant63, CodeQueryResultRefVariant64, CodeQueryResultRefVariant65, CodeQueryResultRefVariant66, CodeQueryResultRefVariant67, CodeQueryResultRefVariant68, CodeQueryResultRefVariant69, CodeQueryResultRefVariant70, CodeQueryResultRefVariant71, CodeQueryResultRefVariant72, CodeQueryResultRefVariant73, CodeQueryResultRefVariant74, CodeQueryResultRefVariant75, CodeQueryResultRefVariant76, CodeQueryResultRefVariant77, CodeQueryResultRefVariant78, CodeQueryResultRefVariant79, CodeQueryResultRefVariant80, CodeQueryResultRefVariant81, CodeQueryResultRefVariant82, CodeQueryResultRefVariant83, CodeQueryResultRefVariant84, CodeQueryResultRefVariant85, CodeQueryResultRefVariant86, CodeQueryResultRefVariant87, CodeQueryResultRefVariant88, CodeQueryResultRefVariant89, CodeQueryResultRefVariant90, CodeQueryResultRefVariant91, CodeQueryResultRefVariant92, CodeQueryResultRefVariant93,)
 TAGGED_UNION_VARIANTS['CodeQueryResultRef'] = (
     'result_type',
     {
@@ -39234,20 +43336,24 @@ TAGGED_UNION_VARIANTS['CodeQueryResultRef'] = (
         'python_rule_fact': CodeQueryResultRefVariant73,
         'rust_marker_impl': CodeQueryResultRefVariant74,
         'rust_pointer_finding': CodeQueryResultRefVariant75,
-        'guard': CodeQueryResultRefVariant76,
-        'rewrite_path': CodeQueryResultRefVariant77,
-        'source_set': CodeQueryResultRefVariant78,
-        'build_target': CodeQueryResultRefVariant79,
-        'topology_edge': CodeQueryResultRefVariant80,
-        'build_configuration': CodeQueryResultRefVariant81,
-        'qualified_path': CodeQueryResultRefVariant82,
-        'path_segment': CodeQueryResultRefVariant83,
-        'generation_site': CodeQueryResultRefVariant84,
-        'export': CodeQueryResultRefVariant85,
-        'declaration_state': CodeQueryResultRefVariant86,
-        'dependency_evidence': CodeQueryResultRefVariant87,
-        'configuration_fact': CodeQueryResultRefVariant88,
-        'cross_domain': CodeQueryResultRefVariant89,
+        'lock_held': CodeQueryResultRefVariant76,
+        'guard': CodeQueryResultRefVariant77,
+        'rewrite_path': CodeQueryResultRefVariant78,
+        'source_set': CodeQueryResultRefVariant79,
+        'build_target': CodeQueryResultRefVariant80,
+        'topology_edge': CodeQueryResultRefVariant81,
+        'build_configuration': CodeQueryResultRefVariant82,
+        'qualified_path': CodeQueryResultRefVariant83,
+        'path_segment': CodeQueryResultRefVariant84,
+        'generation_site': CodeQueryResultRefVariant85,
+        'export': CodeQueryResultRefVariant86,
+        'declaration_state': CodeQueryResultRefVariant87,
+        'dependency_evidence': CodeQueryResultRefVariant88,
+        'configuration_fact': CodeQueryResultRefVariant89,
+        'cross_domain': CodeQueryResultRefVariant90,
+        'contract_case': CodeQueryResultRefVariant91,
+        'guarded_path': CodeQueryResultRefVariant92,
+        'directive': CodeQueryResultRefVariant93,
     },
 )
 
@@ -39332,13 +43438,17 @@ TAGGED_UNION_VARIANTS['JavaAnnotationArtifact'] = (
 _known_value_view_decoders = {
     'str': lambda data: _decode_tagged_variant(_decode_known_value_view_variant1, data, 'kind', 'KnownValueViewVariant1'),
     'int': lambda data: _decode_tagged_variant(_decode_known_value_view_variant2, data, 'kind', 'KnownValueViewVariant2'),
+    'bool': lambda data: _decode_tagged_variant(_decode_known_value_view_variant3, data, 'kind', 'KnownValueViewVariant3'),
+    'null': lambda data: _decode_tagged_variant(_decode_known_value_view_variant4, data, 'kind', 'KnownValueViewVariant4'),
 }
-KnownValueView._variant_types = (KnownValueViewVariant1, KnownValueViewVariant2,)
+KnownValueView._variant_types = (KnownValueViewVariant1, KnownValueViewVariant2, KnownValueViewVariant3, KnownValueViewVariant4,)
 TAGGED_UNION_VARIANTS['KnownValueView'] = (
     'kind',
     {
         'str': KnownValueViewVariant1,
         'int': KnownValueViewVariant2,
+        'bool': KnownValueViewVariant3,
+        'null': KnownValueViewVariant4,
     },
 )
 
@@ -39556,6 +43666,7 @@ CODE_QUERY_RESULT_ITEM_TYPES = {
     'rust_marker_impl': CodeQueryRustMarkerImpl,
     'rust_pointer_finding': CodeQueryRustPointerFinding,
     'guard': CodeQueryGuard,
+    'lock_held': CodeQueryLockHeld,
     'rewrite_path': CodeQueryRewritePath,
     'qualified_path': CodeQueryQualifiedPath,
     'path_segment': CodeQueryPathSegment,
@@ -39564,6 +43675,10 @@ CODE_QUERY_RESULT_ITEM_TYPES = {
     'topology_edge': CodeQueryTopologyEdge,
     'build_configuration': CodeQueryBuildConfiguration,
     'cross_domain': CodeQueryCrossDomain,
+    'guarded_path': CodeQueryGuardedPath,
+    'contract_case': CodeQueryContractCase,
+    'pair': CodeQueryPair,
+    'directive': CodeQueryDirective,
 }
 
 Root = CodeQueryResult

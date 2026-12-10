@@ -1,7 +1,9 @@
 //! Query-time Python class hierarchy facts using the ordered bases and C3.
 
 use crate::analyzer::semantic::type_flow::ClassIdentity;
-use crate::analyzer::semantic_model::{FamilyOpen, SemanticModelProvenance, TypeRef};
+use crate::analyzer::semantic_model::{
+    FamilyOpen, SemanticModelProvenance, SemanticModelSymbol, TypeRef,
+};
 use crate::analyzer::{CapabilityProvider, CodeUnit};
 use crate::cancellation::CancellationToken;
 use serde::{Deserialize, Serialize};
@@ -45,6 +47,11 @@ pub enum PythonHierarchyReason {
     NotEffectiveMember,
     VisitLimit,
     Cancelled,
+    /// Competing model declarations name the ancestry owner.
+    AmbiguousOwner,
+    /// The caller's class symbol is not the class the acquired snapshot admits
+    /// under the same identity.
+    StaleOwner,
 }
 
 impl PythonHierarchyReason {
@@ -68,6 +75,8 @@ impl PythonHierarchyReason {
             Self::NotEffectiveMember => "not_effective_member",
             Self::VisitLimit => "visit_limit",
             Self::Cancelled => "cancelled",
+            Self::AmbiguousOwner => "ambiguous_owner",
+            Self::StaleOwner => "stale_owner",
         }
     }
 }
@@ -264,6 +273,18 @@ pub trait PythonClassHierarchyProvider: CapabilityProvider + Send + Sync {
         cancellation: Option<&CancellationToken>,
     ) -> PythonClassHierarchyAnswer;
 
+    fn declaration_base_hierarchy(
+        &self,
+        class: &CodeUnit,
+        cancellation: Option<&CancellationToken>,
+    ) -> PythonClassHierarchyAnswer;
+
+    fn declaration_method_override(
+        &self,
+        method: &CodeUnit,
+        cancellation: Option<&CancellationToken>,
+    ) -> PythonOverrideAnswer;
+
     fn mro_members(
         &self,
         class: &CodeUnit,
@@ -275,4 +296,68 @@ pub trait PythonClassHierarchyProvider: CapabilityProvider + Send + Sync {
         method: &CodeUnit,
         cancellation: Option<&CancellationToken>,
     ) -> PythonOverrideAnswer;
+}
+
+/// One model-declared class on a Python MRO, with the per-owner member-surface
+/// exactness the absence and shadowing proofs need.
+#[derive(Debug, Clone)]
+pub struct PythonModelAncestor {
+    pub symbol: SemanticModelSymbol,
+    pub member_surface_exact: bool,
+}
+
+/// The complete C3 ancestry of one model-declared Python class, owner first, or
+/// the named reason the ancestry is open. A complete answer has no `reason`.
+#[derive(Debug, Clone)]
+pub struct PythonModelAncestryAnswer {
+    pub outcome: PythonHierarchyOutcome,
+    pub reason: Option<PythonHierarchyReason>,
+    pub order: Vec<PythonModelAncestor>,
+}
+
+impl PythonModelAncestryAnswer {
+    pub fn complete(order: Vec<PythonModelAncestor>) -> Self {
+        debug_assert!(!order.is_empty());
+        Self {
+            outcome: PythonHierarchyOutcome::Complete,
+            reason: None,
+            order,
+        }
+    }
+
+    pub fn stopped(outcome: PythonHierarchyOutcome, reason: PythonHierarchyReason) -> Self {
+        debug_assert!(outcome != PythonHierarchyOutcome::Complete);
+        Self {
+            outcome,
+            reason: Some(reason),
+            order: Vec::new(),
+        }
+    }
+
+    pub fn unsupported() -> Self {
+        Self {
+            outcome: PythonHierarchyOutcome::Unsupported,
+            reason: None,
+            order: Vec::new(),
+        }
+    }
+}
+
+/// One shared ancestry walk for the qualified-call locator and the member-scope
+/// consumer.
+///
+/// The provider runs the engine's own `PYTHON_C3` policy over
+/// `python_model_hierarchy::python_model_direct_bases`; it must not carry a
+/// second base reader or a second linearization.
+pub trait PythonModelAncestryProvider: CapabilityProvider + Send + Sync {
+    /// The one ancestry walk. `snapshot` is the workspace-selected,
+    /// query-pinned publication the caller's class came from; a composite
+    /// analyzer passes its own snapshot so the walk never reads a delegate's
+    /// private one. `None` lets a lone language analyzer use its own snapshot.
+    fn model_ancestry(
+        &self,
+        class: &SemanticModelSymbol,
+        cancellation: Option<&CancellationToken>,
+        snapshot: &crate::analyzer::semantic_model::ActiveSemanticModelSnapshot,
+    ) -> PythonModelAncestryAnswer;
 }

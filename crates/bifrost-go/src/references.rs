@@ -3,6 +3,13 @@ use crate::syntax::{
     is_definition_identifier, parameter_names, selector_parts,
 };
 use brokk_bifrost_core::analyzer::common::node_source_text as node_text;
+use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
+    linear_chain_tokens_with_scope, qualified_chain_top_with_scope,
+};
+use brokk_bifrost_core::analyzer::tree_walk::{
+    WalkControl, named_children_iter, push_named_children_reversed_where_as_with_scope,
+    walk_named_tree_preorder_with_scope,
+};
 use brokk_bifrost_core::analyzer::usages::local_inference::{
     LocalInferenceConfig, LocalInferenceEngine,
 };
@@ -10,6 +17,11 @@ use brokk_bifrost_core::analyzer::usages::reference_site::{
     ResolvedReferenceSite, smallest_named_node_covering_with_scope,
 };
 use tree_sitter::Node;
+
+const GO_SELECTOR_CHAIN: &[(&str, Option<&str>)] = &[
+    ("selector_expression", Some("field")),
+    ("qualified_type", Some("name")),
+];
 
 #[derive(Debug, Clone)]
 pub struct GoSelectorDescriptor<'tree> {
@@ -25,14 +37,6 @@ impl GoSelectorDescriptor<'_> {
         } else {
             self.members[self.focus_segment - 1]
         }
-    }
-
-    pub fn base_identifier<'source>(&self, source: &'source str) -> Option<&'source str> {
-        matches!(
-            self.base.kind(),
-            "identifier" | "package_identifier" | "type_identifier"
-        )
-        .then(|| node_text(self.base, source))
     }
 
     pub fn member_name<'source>(&self, source: &'source str, index: usize) -> Option<&'source str> {
@@ -63,36 +67,16 @@ pub fn go_selector_descriptor_with_scope<'tree>(
         site.focus_end_byte,
         &mut scope_step,
     )?;
-    let mut top = selected;
-    while let Some(parent) = top.parent() {
-        if !scope_step() {
-            return None;
-        }
-        if matches!(parent.kind(), "selector_expression" | "qualified_type") {
-            top = parent;
-        } else {
-            break;
-        }
-    }
-    if !matches!(top.kind(), "selector_expression" | "qualified_type") {
+    let top = qualified_chain_top_with_scope(selected, GO_SELECTOR_CHAIN, &mut scope_step)?;
+    if !GO_SELECTOR_CHAIN
+        .iter()
+        .any(|(kind, _)| *kind == top.kind())
+    {
         return None;
     }
-
-    let mut base = top;
-    let mut members = Vec::new();
-    while matches!(base.kind(), "selector_expression" | "qualified_type") {
-        if !scope_step() {
-            return None;
-        }
-        let member = base
-            .child_by_field_name("field")
-            .or_else(|| base.child_by_field_name("name"))?;
-        members.push(member);
-        base = base
-            .child_by_field_name("operand")
-            .or_else(|| base.child_by_field_name("package"))?;
-    }
-    members.reverse();
+    let tokens = linear_chain_tokens_with_scope(top, GO_SELECTOR_CHAIN, &[], &mut scope_step)?;
+    let (&base, members) = tokens.split_first()?;
+    let members = members.to_vec();
 
     let contains_focus = |node: Node<'_>| {
         node.start_byte() <= site.focus_start_byte && node.end_byte() >= site.focus_end_byte
@@ -175,8 +159,6 @@ pub fn go_name_shadowed_at_with_scope(
                             seed_go_parameters(node, source, &mut locals, &mut scope_step)?;
                         }
                         frames.push(GoShadowFrame::ExitScope);
-                        push_go_children_before(node, byte, &mut frames, &mut scope_step)?;
-                        continue;
                     }
                     "for_statement" | "block" | "block_statement" => {
                         if !(node.start_byte() <= byte && byte < node.end_byte()) {
@@ -188,8 +170,6 @@ pub fn go_name_shadowed_at_with_scope(
                         // cutoff are entered.
                         locals.enter_scope();
                         frames.push(GoShadowFrame::ExitScope);
-                        push_go_children_before(node, byte, &mut frames, &mut scope_step)?;
-                        continue;
                     }
                     _ if is_clause(node) => {
                         let body = clause_statement_list(node);
@@ -208,19 +188,13 @@ pub fn go_name_shadowed_at_with_scope(
                             continue;
                         }
                         if node.start_byte() <= byte && byte < node.end_byte() {
-                            let mut cursor = node.walk();
-                            let mut header_children = Vec::new();
-                            for child in node.named_children(&mut cursor) {
-                                if !scope_step() {
-                                    return None;
-                                }
-                                if child.start_byte() <= byte && Some(child) != body {
-                                    header_children.push(child);
-                                }
-                            }
-                            frames.extend(
-                                header_children.into_iter().rev().map(GoShadowFrame::Visit),
-                            );
+                            push_named_children_reversed_where_as_with_scope(
+                                node,
+                                &mut frames,
+                                &mut scope_step,
+                                |child| child.start_byte() <= byte && Some(child) != body,
+                                GoShadowFrame::Visit,
+                            )?;
                         }
                         // Clause bodies are implicit lexical blocks. A clause
                         // that does not contain the cutoff cannot contribute
@@ -291,31 +265,17 @@ pub fn go_name_shadowed_at_with_scope(
                     }
                     _ => {}
                 }
-                push_go_children_before(node, byte, &mut frames, &mut scope_step)?;
+                push_named_children_reversed_where_as_with_scope(
+                    node,
+                    &mut frames,
+                    &mut scope_step,
+                    |child| child.start_byte() <= byte,
+                    GoShadowFrame::Visit,
+                )?;
             }
         }
     }
     Some(locals.is_shadowed(name))
-}
-
-fn push_go_children_before<'tree>(
-    node: Node<'tree>,
-    cutoff_start: usize,
-    frames: &mut Vec<GoShadowFrame<'tree>>,
-    scope_step: &mut impl FnMut() -> bool,
-) -> Option<()> {
-    let mut cursor = node.walk();
-    let mut children = Vec::new();
-    for child in node.named_children(&mut cursor) {
-        if !scope_step() {
-            return None;
-        }
-        if child.start_byte() <= cutoff_start {
-            children.push(child);
-        }
-    }
-    frames.extend(children.into_iter().rev().map(GoShadowFrame::Visit));
-    Some(())
 }
 
 fn declare_shadow_names(
@@ -340,11 +300,7 @@ fn local_value_declaration_names(
     scope_step: &mut impl FnMut() -> bool,
 ) -> Option<Vec<String>> {
     let mut names = Vec::new();
-    let mut stack = vec![node];
-    while let Some(current) = stack.pop() {
-        if !scope_step() {
-            return None;
-        }
+    walk_named_tree_preorder_with_scope(node, scope_step, |current, scope_step| {
         if current.kind() == spec_kind {
             if current.end_byte() <= cutoff_start {
                 let mut cursor = current.walk();
@@ -355,16 +311,11 @@ fn local_value_declaration_names(
                     names.push(node_text(name, source).to_owned());
                 }
             }
-            continue;
+            Some(WalkControl::SkipChildren)
+        } else {
+            Some(WalkControl::Continue)
         }
-        let mut cursor = current.walk();
-        for child in current.named_children(&mut cursor) {
-            if !scope_step() {
-                return None;
-            }
-            stack.push(child);
-        }
-    }
+    })?;
     Some(names)
 }
 
@@ -375,11 +326,7 @@ fn local_type_declaration_names(
     scope_step: &mut impl FnMut() -> bool,
 ) -> Option<Vec<String>> {
     let mut names = Vec::new();
-    let mut stack = vec![node];
-    while let Some(current) = stack.pop() {
-        if !scope_step() {
-            return None;
-        }
+    walk_named_tree_preorder_with_scope(node, scope_step, |current, _| {
         if matches!(current.kind(), "type_spec" | "type_alias") {
             if let Some(name) = current
                 .child_by_field_name("name")
@@ -387,16 +334,11 @@ fn local_type_declaration_names(
             {
                 names.push(node_text(name, source).to_owned());
             }
-            continue;
+            Some(WalkControl::SkipChildren)
+        } else {
+            Some(WalkControl::Continue)
         }
-        let mut cursor = current.walk();
-        for child in current.named_children(&mut cursor) {
-            if !scope_step() {
-                return None;
-            }
-            stack.push(child);
-        }
-    }
+    })?;
     Some(names)
 }
 
@@ -409,24 +351,27 @@ fn seed_go_parameters(
     if node.kind() == "method_declaration"
         && let Some(receiver) = node.child_by_field_name("receiver")
     {
-        let mut stack = vec![(receiver, false)];
-        while let Some((current, inside_type_arguments)) = stack.pop() {
-            if !scope_step() {
-                return None;
+        walk_named_tree_preorder_with_scope(receiver, scope_step, |current, scope_step| {
+            if current.kind() != "type_arguments" {
+                return Some(WalkControl::Continue);
             }
-            let inside_type_arguments = inside_type_arguments || current.kind() == "type_arguments";
-            if inside_type_arguments && matches!(current.kind(), "identifier" | "type_identifier") {
-                locals.declare_shadow(node_text(current, source).to_owned());
-                continue;
+            // Every identifier inside the receiver's type arguments names a
+            // receiver type parameter. Walk the arguments here, carrying that
+            // context, with the same per-child charge the outer walk would
+            // pay for descending into them.
+            for argument in named_children_iter(current) {
+                scope_step().then_some(())?;
+                walk_named_tree_preorder_with_scope(argument, scope_step, |inner, _| {
+                    if matches!(inner.kind(), "identifier" | "type_identifier") {
+                        locals.declare_shadow(node_text(inner, source).to_owned());
+                        Some(WalkControl::SkipChildren)
+                    } else {
+                        Some(WalkControl::Continue)
+                    }
+                })?;
             }
-            let mut cursor = current.walk();
-            for child in current.named_children(&mut cursor) {
-                if !scope_step() {
-                    return None;
-                }
-                stack.push((child, inside_type_arguments));
-            }
-        }
+            Some(WalkControl::SkipChildren)
+        })?;
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
@@ -470,7 +415,175 @@ fn selector_is_lookup_target(node: Node<'_>, source: &str, cutoff_start: usize) 
 mod tests {
     use super::*;
 
+    use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
+        linear_chain_tokens, qualified_chain_root,
+    };
+    use brokk_bifrost_core::analyzer::tree_walk::{
+        push_named_children_reversed_where_as, walk_named_tree_preorder,
+    };
     use brokk_bifrost_test_macros::hardwon;
+
+    fn parse_go(source: &str) -> tree_sitter::Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_go::LANGUAGE.into())
+            .expect("Go grammar loads");
+        parser.parse(source, None).expect("source parses")
+    }
+
+    /// Contract of the shared metered child push: every enumerated named child
+    /// is charged, rejected ones included; accepted children pop in source
+    /// order; denial leaves the stack as it was.
+    #[test]
+    fn metered_child_push_charges_every_child_and_restores_on_denial() {
+        let tree = parse_go("package p\nvar a, b, c int");
+        let root = tree.root_node();
+        let children: Vec<_> = named_children_iter(root).collect();
+        let accepted = |node: Node<'_>| node.kind() != "package_clause";
+        let mut stack = vec![root];
+        let mut charges = 0;
+        push_named_children_reversed_where_as_with_scope(
+            root,
+            &mut stack,
+            || {
+                charges += 1;
+                true
+            },
+            accepted,
+            |node| node,
+        )
+        .expect("an unbounded push is never denied");
+        assert_eq!(charges, children.len());
+        let mut unmetered = vec![root];
+        push_named_children_reversed_where_as(root, &mut unmetered, accepted, |node| node);
+        assert_eq!(stack, unmetered);
+        let popped: Vec<_> =
+            std::iter::from_fn(|| (stack.len() > 1).then(|| stack.pop().expect("nonempty")))
+                .collect();
+        let expected: Vec<_> = children
+            .into_iter()
+            .filter(|node| accepted(*node))
+            .collect();
+        assert_eq!(popped, expected);
+
+        let mut charges = 0;
+        assert!(
+            push_named_children_reversed_where_as_with_scope(
+                root,
+                &mut stack,
+                || {
+                    charges += 1;
+                    charges < 2
+                },
+                |_| true,
+                |node| node,
+            )
+            .is_none()
+        );
+        assert_eq!(stack, vec![root]);
+    }
+
+    /// Contract of the shared metered chain climb and decomposition: one
+    /// charge per examined parent and per chain node, a non-chain head (here
+    /// a call) is kept as the base, and denial yields `None`.
+    #[test]
+    fn metered_chain_helpers_charge_per_parent_and_per_chain_node() {
+        let source = "package p\nfunc f() { x := a.b().c.d; var y pkg.Type; _, _ = x, y }";
+        let tree = parse_go(source);
+        for (text, climb_charges, chain_charges, head_kind) in [
+            ("d;", 2, 2, "call_expression"),
+            ("Type;", 2, 1, "package_identifier"),
+        ] {
+            let offset = source.find(text).expect("fixture token");
+            let token = tree
+                .root_node()
+                .named_descendant_for_byte_range(offset, offset + text.len() - 1)
+                .expect("token node");
+            let mut charges = 0;
+            let top = qualified_chain_top_with_scope(token, GO_SELECTOR_CHAIN, || {
+                charges += 1;
+                true
+            })
+            .expect("an unbounded climb is never denied");
+            assert_eq!(charges, climb_charges);
+            assert_eq!(qualified_chain_root(token, GO_SELECTOR_CHAIN), Some(top));
+
+            let mut charges = 0;
+            let tokens = linear_chain_tokens_with_scope(top, GO_SELECTOR_CHAIN, &[], || {
+                charges += 1;
+                true
+            })
+            .expect("an unbounded chain walk is never denied");
+            assert_eq!(charges, chain_charges);
+            assert_eq!(tokens[0].kind(), head_kind);
+            assert_eq!(tokens, linear_chain_tokens(top, GO_SELECTOR_CHAIN, &[]));
+
+            assert!(qualified_chain_top_with_scope(token, GO_SELECTOR_CHAIN, || false).is_none());
+            assert!(
+                linear_chain_tokens_with_scope(top, GO_SELECTOR_CHAIN, &[], || false).is_none()
+            );
+        }
+    }
+
+    /// Contract of the shared metered preorder walk: source preorder, one
+    /// charge per visited node plus one per named child of each node the
+    /// visitor descends into, SkipChildren prunes both, and denial from the
+    /// meter or the visitor stops the walk with `None`.
+    #[test]
+    fn metered_preorder_walk_charges_visits_and_descents() {
+        let tree = parse_go("package p\nvar a, b int");
+        let root = tree.root_node();
+        let control = |node: Node<'_>| {
+            if node.kind() == "package_clause" {
+                WalkControl::SkipChildren
+            } else {
+                WalkControl::Continue
+            }
+        };
+        let mut expected = Vec::new();
+        walk_named_tree_preorder(root, true, |node| {
+            expected.push(node);
+            control(node)
+        });
+        let mut visited = Vec::new();
+        let mut charges = 0;
+        walk_named_tree_preorder_with_scope(
+            root,
+            &mut || {
+                charges += 1;
+                true
+            },
+            |node, _| {
+                visited.push(node);
+                Some(control(node))
+            },
+        )
+        .expect("an unbounded walk is never denied");
+        assert_eq!(visited, expected);
+        let descended_children: usize = visited
+            .iter()
+            .filter(|node| control(**node) == WalkControl::Continue)
+            .map(|node| node.named_child_count())
+            .sum();
+        assert_eq!(charges, visited.len() + descended_children);
+
+        let mut calls = 0;
+        assert!(
+            walk_named_tree_preorder_with_scope(root, &mut || false, |_, _| {
+                calls += 1;
+                Some(WalkControl::Continue)
+            })
+            .is_none()
+        );
+        assert_eq!(calls, 0);
+        assert!(
+            walk_named_tree_preorder_with_scope(root, &mut || true, |_, step| {
+                assert!(step(), "the visitor may charge its own work");
+                None
+            })
+            .is_none()
+        );
+    }
 
     #[test]
     #[hardwon(

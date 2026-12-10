@@ -108,6 +108,7 @@ impl MaterializationTraversalCache {
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -117,7 +118,7 @@ impl MaterializationTraversalCache {
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: language.config_label(),
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "structural adapter for {} does not support declaration materialization axis(es): {}",
                         language.config_label(),
                         axis.label()
@@ -136,6 +137,7 @@ impl MaterializationTraversalCache {
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
@@ -145,7 +147,7 @@ impl MaterializationTraversalCache {
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: language.config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "{} has incomplete declaration materialization ({}); its {} rows are not the whole set",
                     super::rel_path_string(file),
                     reasons

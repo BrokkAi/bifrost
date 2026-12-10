@@ -22,8 +22,6 @@ use crate::inline_project::InlineTestProject;
 #[cfg(not(test))]
 use brokk_bifrost_core::analyzer::scala_facts::{ScalaDeclarationKind, ScalaDeclarationVisibility};
 
-use rusqlite::{Connection, params};
-
 #[doc(hidden)]
 pub const SOURCE: &str = r#"package example
 
@@ -57,41 +55,54 @@ def selected: Color.Red.type = Color.Red
 "#;
 
 #[doc(hidden)]
-pub fn assert_scala_reseal_rejects<F>(
-    conn: &Connection,
-    blob_id: i64,
-    marker: (i64, i64, i64),
-    label: &str,
-    mutate: F,
-) -> Result<(), crate::analyzer::store::StoreError>
-where
-    F: FnOnce(&Connection, i64) -> Result<(), crate::analyzer::store::StoreError>,
-{
-    conn.execute_batch(
-        "SAVEPOINT scala_integrity_fault;
-         DROP TRIGGER source_scala_declaration_manifests_no_delete_after_seal;",
-    )?;
-    let deleted = conn.execute(
-        "DELETE FROM source_scala_declaration_manifests WHERE blob_id = ?1",
-        [blob_id],
-    )?;
-    assert_eq!(deleted, 1, "{label}: Scala marker was not removed");
-    mutate(conn, blob_id)?;
-    let error = conn
-        .execute(
-            "INSERT INTO source_scala_declaration_manifests(
-               blob_id, facts_version, logical_rows, payload_bytes
-             ) VALUES(?1, ?2, ?3, ?4)",
-            params![blob_id, marker.0, marker.1, marker.2],
-        )
-        .expect_err("corrupted Scala publication must not reseal");
-    assert!(
-        error.to_string().contains("Scala source publication"),
-        "{label}: {error}"
-    );
-    conn.execute_batch(
-        "ROLLBACK TO scala_integrity_fault;
-         RELEASE scala_integrity_fault;",
-    )?;
-    Ok(())
+pub fn assert_invalid_manifest_inputs(
+    original: brokk_bifrost_core::analyzer::parsed_file::ParsedSourceFacts,
+) {
+    use super::scala_publication::SOURCE_STORAGE;
+    use brokk_bifrost_core::cancellation::CancellationToken;
+    for case in 0..3 {
+        let mut source = original.clone();
+        let facts = source.scala.as_mut().unwrap();
+        match case {
+            0 => facts.declarations[0].field_type_path = Some(vec![]),
+            1 => {
+                let callable = facts
+                    .declarations
+                    .iter_mut()
+                    .find_map(|fact| fact.callable.as_mut())
+                    .unwrap();
+                callable.parameter_defaults.clear();
+            }
+            _ => {
+                let callable = facts
+                    .declarations
+                    .iter_mut()
+                    .find_map(|fact| fact.callable.as_mut())
+                    .unwrap();
+                callable.return_type_is_singleton = true;
+                callable.return_type_expression = None;
+            }
+        }
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE source_scala_declaration_manifests(blob_id INTEGER)")
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        let error =
+            (SOURCE_STORAGE.insert)(&tx, 73, &source, &CancellationToken::new()).unwrap_err();
+        assert!(error.is_corrupt(), "{error}");
+        assert!(
+            error.to_string().contains(
+                "Scala source manifest for blob 73 has invalid ordered syntax or ownership"
+            ),
+            "{error}"
+        );
+        let manifests: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM source_scala_declaration_manifests",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(manifests, 0);
+    }
 }

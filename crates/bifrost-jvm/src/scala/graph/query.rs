@@ -624,8 +624,12 @@ impl ScalaQueryTargetCatalog {
             target_fq_name: scala_normalized_fq_name(&spec.target.fq_name()),
             owner_fq_name: Some(scala_normalized_fq_name(&spec.owner.fq_name())),
             arity: None,
-            callable_alternatives: Default::default(),
-            family_callable_alternatives: Default::default(),
+            callable_alternatives: std::sync::Arc::new(
+                brokk_bifrost_core::retention_budget::Accounted::uncharged(Vec::new()),
+            ),
+            family_callable_alternatives: std::sync::Arc::new(
+                brokk_bifrost_core::retention_budget::Accounted::uncharged(Vec::new()),
+            ),
             is_extension_method: false,
             accepts_field_implementation: false,
             is_object_type: false,

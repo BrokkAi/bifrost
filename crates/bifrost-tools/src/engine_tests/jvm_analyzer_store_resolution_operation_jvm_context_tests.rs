@@ -36,7 +36,8 @@ mod jvm_extraction_tests {
             None,
         )
         .unwrap();
-        store.conn.execute(|connection| {
+        crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).conn.execute(|connection| {
             let context: i64 = connection.query_row(
                 "SELECT context_id FROM jvm_context_revisions WHERE lang='java'",
                 [], |row| row.get(0),
@@ -49,7 +50,7 @@ mod jvm_extraction_tests {
                 assert_eq!(count, 2, "{path} must have two selected roots");
             }
             let access: String = connection.query_row(
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::SOURCE_ACCESS,
+                brokk_bifrost_store::analyzer::store::resolution_operation::jvm_context::SOURCE_ACCESS,
                 rusqlite::params![context, None::<i64>, CALLER, None::<i64>, TARGET],
                 |row| row.get(0),
             ).unwrap();
@@ -131,6 +132,7 @@ mod jvm_extraction_tests {
                 .file(target_path, "package fixture; public class Target {}")
                 .build();
             let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+            crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
             let file = fixture.file(caller_path);
             let (start_byte, end_byte) = token_range(source, "Target target", "Target");
             let site = ResolvedReferenceSite {
@@ -207,6 +209,7 @@ fn public_definition_diagnostics_are_identical_across_worker_counts() {
         let config = AnalyzerConfig::default();
         assert_eq!(config.parallelism(), workers);
         let workspace = fixture.workspace_analyzer(config);
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         use brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery;
         use brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite;
         use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;

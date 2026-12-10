@@ -49,6 +49,9 @@ file_activity(summary_id, rel_path, activation) AS MATERIALIZED (
       AND NOT EXISTS (
        SELECT 1 FROM main.rust_resolution_unit_summary_gaps AS gap
        WHERE gap.summary_id=placement.summary_id AND gap.gap_kind='unknown_activation'
+        AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(gap.detail,'$.evidence') IS 'array' AND json_array_length(gap.detail,'$.evidence')>0
+          THEN json_extract(gap.detail,'$.evidence') ELSE json_array(json(gap.detail)) END) evidence
+         WHERE CASE WHEN evidence.type IS 'object' THEN json_extract(evidence.value,'$.binder_scope') IS NULL ELSE 1 END)
         AND (gap.subject=placement.container_path
          OR substr(placement.container_path,1,length(gap.subject)+2)=gap.subject || '::')
       )
@@ -108,6 +111,9 @@ placement_activity(summary_id, rel_path, module_path, activation) AS MATERIALIZE
       AND NOT EXISTS (
        SELECT 1 FROM main.rust_resolution_unit_summary_gaps AS gap
        WHERE gap.summary_id=placement.summary_id AND gap.gap_kind='unknown_activation'
+        AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(gap.detail,'$.evidence') IS 'array' AND json_array_length(gap.detail,'$.evidence')>0
+          THEN json_extract(gap.detail,'$.evidence') ELSE json_array(json(gap.detail)) END) evidence
+         WHERE CASE WHEN evidence.type IS 'object' THEN json_extract(evidence.value,'$.binder_scope') IS NULL ELSE 1 END)
         AND (gap.subject=probe.module_path
          OR substr(probe.module_path,1,length(gap.subject)+2)=gap.subject || '::')
       )

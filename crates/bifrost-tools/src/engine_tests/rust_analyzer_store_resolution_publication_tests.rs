@@ -4,69 +4,69 @@ mod rust_departing_root_tests {
 
     use rusqlite::params;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use std::sync::Arc;
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
-    use brokk_bifrost_analysis::analyzer::store::GenerationId;
+    use brokk_bifrost_store::analyzer::store::GenerationId;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_analysis::analyzer::store::PreparedParsedBlob;
+    use brokk_bifrost_store::analyzer::store::PreparedParsedBlob;
 
-    use brokk_bifrost_analysis::analyzer::store::StoredCascadeCost;
+    use brokk_bifrost_store::analyzer::store::StoredCascadeCost;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceId;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::measured_resolution_payload;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::measured_resolution_payload;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid;
 
     use brokk_bifrost_analysis::analyzer::store::js_ts_resolution_producer_support::parsed_fixture_state;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::persist_one;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::persist_one;
 
-    use brokk_bifrost_analysis::analyzer::store::persisted_blob_mutation_cost_fallback_sql;
+    use brokk_bifrost_store::analyzer::store::persisted_blob_mutation_cost_fallback_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::persisted_blob_mutation_cost_fallback_statement;
+    use brokk_bifrost_store::analyzer::store::persisted_blob_mutation_cost_fallback_statement;
 
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::rust_projection_cascade_payload_bytes_sql;
+    use brokk_bifrost_store::analyzer::store::rust_projection_cascade_payload_bytes_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::rust_projection_cascade_rows_sql;
+    use brokk_bifrost_store::analyzer::store::rust_projection_cascade_rows_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::stale_generation_blob_costs_sql;
+    use brokk_bifrost_store::analyzer::store::stale_generation_blob_costs_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::stored_blob_cascade_costs_sql;
+    use brokk_bifrost_store::analyzer::store::stored_blob_cascade_costs_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_publication::PublishedResolutionContent;
+    use brokk_bifrost_store::analyzer::store::resolution_publication::PublishedResolutionContent;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentInput;
+    use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionContentInput;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionStale;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionStale;
     use brokk_bifrost_test_macros::hardwon;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::selected_publication::rust_root_test_support::counted_logical_store_rows as counted_logical_store_rows;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::selected_publication::rust_root_test_support::counted_logical_store_rows as counted_logical_store_rows;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::selected_publication::rust_root_test_support::ready as ready;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::selected_publication::rust_root_test_support::ready as ready;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::selected_publication::rust_root_test_support::roots as roots;
+    use brokk_bifrost_store::analyzer::store::resolution_producer_tests::selected_publication::rust_root_test_support::roots as roots;
 
     const SOURCE: &str = "pub fn target() {}\npub fn caller() { target(); }\n";
 
     const HOST: &str = "src/lib.rs";
 
-    fn owner(store: &AnalyzerStore, name: char) -> WorkspaceSnapshotId {
+    fn owner(store: &ConcreteAnalyzerStore, name: char) -> WorkspaceSnapshotId {
         let snapshot = brokk_bifrost_analysis::analyzer::store::resolution_producer_tests::selected_publication::rust_root_test_support::owner(store, name);
-        // This fixture supplies the Rust lowerer, so it owns installing its IR
-        // epoch before selected publication checks that captured authority.
+        // Install the resolution producer epoch the prepared fixture declares;
+        // selected publication checks that captured authority.
         store
             .ensure_prepared_resolution_epochs(&[prepared(&snapshot)])
             .unwrap();
@@ -75,7 +75,7 @@ mod rust_departing_root_tests {
 
     fn prepared(snapshot: &WorkspaceSnapshotId) -> PreparedParsedBlob {
         let state = parsed_fixture_state(&RustAdapter::for_tests(), HOST, SOURCE);
-        AnalyzerStore::prepare_parsed_blob(
+        ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid(SOURCE.as_bytes()), "rust"),
             snapshot.generation,
             &RustAdapter::for_tests(),
@@ -85,7 +85,7 @@ mod rust_departing_root_tests {
     }
 
     fn publish(
-        store: &AnalyzerStore,
+        store: &ConcreteAnalyzerStore,
         snapshot: &WorkspaceSnapshotId,
     ) -> PublishedResolutionContent {
         ready(
@@ -103,11 +103,11 @@ mod rust_departing_root_tests {
     #[test]
     fn surface_creation_cost_splits_a_small_batch_before_writing() {
         use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let snapshot = owner(&store, 'a');
         let first = prepared(&snapshot);
         let source = "pub struct Other;";
-        let second = AnalyzerStore::prepare_parsed_blob(
+        let second = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid(source.as_bytes()), "rust"),
             snapshot.generation,
             &RustAdapter::for_tests(),
@@ -115,14 +115,16 @@ mod rust_departing_root_tests {
         )
         .unwrap();
         let estimated_rows = first.mutation_logical_rows() + second.mutation_logical_rows();
-        let (outcomes, stats) = store.persist_prepared_blobs(
-            vec![first, second],
-            PersistBatchTargets {
-                max_blobs: 256,
-                max_rows: estimated_rows,
-                max_payload_bytes: usize::MAX,
-            },
-        );
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(
+                vec![first, second],
+                PersistBatchTargets {
+                    max_blobs: 256,
+                    max_rows: estimated_rows,
+                    max_payload_bytes: usize::MAX,
+                },
+            )
+            .unwrap();
         assert!(
             outcomes.iter().all(|outcome| outcome.error.is_none()),
             "{outcomes:?}"
@@ -161,7 +163,7 @@ mod rust_departing_root_tests {
 
     #[test]
     fn surface_republication_retires_every_relation_list() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let snapshot = owner(&store, 'a');
         publish(&store, &snapshot);
         let seed_obsolete = || {
@@ -210,13 +212,13 @@ mod rust_departing_root_tests {
                 0
             )
         });
-        persist_one(&store, prepared(&snapshot));
+        persist_one(&store, prepared(&snapshot)).unwrap();
         assert_current();
     }
 
     #[test]
     fn selected_publication_new_cached_and_cancelled_retry_are_atomic() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let snapshot = owner(&store, 'a');
         let cancelled = CancellationToken::default();
         cancelled.cancel();
@@ -264,10 +266,12 @@ mod rust_departing_root_tests {
 
     #[test]
     fn selected_publication_retired_owner_and_failed_write_leave_no_content() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let snapshot = owner(&store, 'b');
         let mut broken = prepared(&snapshot);
-        broken.inject_invalid_range_for_test();
+        broken =
+            brokk_bifrost_analysis::analyzer::store::inject_invalid_prepared_range_for_test(broken)
+                .unwrap();
         assert!(
             store
                 .publish_selected_parsed_content(
@@ -307,7 +311,7 @@ mod rust_departing_root_tests {
 
     /// A head for `snapshot`: the real collector retires every revision that is
     /// neither a head nor leased (#13570), and these tests collect.
-    fn head_of(store: &AnalyzerStore, snapshot: &WorkspaceSnapshotId) {
+    fn head_of(store: &ConcreteAnalyzerStore, snapshot: &WorkspaceSnapshotId) {
         let snapshot = snapshot.clone();
         store
             .conn
@@ -340,14 +344,14 @@ mod rust_departing_root_tests {
         "407049bd0e5a: retry after a committed repair and failed reconcile stranded head summaries"
     )]
     fn historical_rust_overlay_content_publishes_after_newer_head_reconciles() {
-        use brokk_bifrost_analysis::analyzer::store::{
+        use brokk_bifrost_store::analyzer::store::{
             RustListingInput, WorkspaceFileRow, WorkspaceSnapshots,
             rust_crates::{derivation_identity, rust_package_route_publication_exists},
             rust_source_listing_derivation_identity,
             rust_unit_summaries::{RustUnitAvailability, rust_file_unit_availability},
         };
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("rust", "historical-overlay")
             .unwrap();
@@ -379,7 +383,7 @@ mod rust_departing_root_tests {
             .ensure_prepared_resolution_epochs(&[prepared(&first)])
             .unwrap();
 
-        persist_one(&store, prepared(&first));
+        persist_one(&store, prepared(&first)).unwrap();
         let incarnation = store
             .capture_workspace_projection_incarnation(&first)
             .unwrap();
@@ -468,7 +472,7 @@ mod rust_departing_root_tests {
 
     #[test]
     fn ordinary_repair_preserves_every_captured_revision_owner() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let first = owner(&store, 'c');
         let second = owner(&store, 'd');
         let witness = publish(&store, &first).into_parts().0;
@@ -526,7 +530,7 @@ mod rust_departing_root_tests {
             "ordinary DELETE/reinsert preserves all valid revision owners"
         );
         assert_eq!(
-            brokk_bifrost_analysis::analyzer::store::collect_ephemeral_candidates_for_test(
+            brokk_bifrost_store::analyzer::store::collect_ephemeral_candidates_for_test(
                 &store,
                 |_| false
             )
@@ -544,7 +548,7 @@ mod rust_departing_root_tests {
             vec![(later.workspace_id.as_str().to_owned(), 2)]
         );
         assert_eq!(
-            brokk_bifrost_analysis::analyzer::store::collect_ephemeral_candidates_for_test(
+            brokk_bifrost_store::analyzer::store::collect_ephemeral_candidates_for_test(
                 &store,
                 |_| false
             )
@@ -556,7 +560,7 @@ mod rust_departing_root_tests {
             .execute_fixture(|conn| conn.execute("DELETE FROM workspace_revisions", []))
             .unwrap();
         assert_eq!(
-            brokk_bifrost_analysis::analyzer::store::collect_ephemeral_candidates_for_test(
+            brokk_bifrost_store::analyzer::store::collect_ephemeral_candidates_for_test(
                 &store,
                 |_| false
             )
@@ -566,92 +570,8 @@ mod rust_departing_root_tests {
     }
 
     #[test]
-    fn migrated_structural_trait_impl_manifest_refuses_old_producer_at_admission() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
-        let snapshot = WorkspaceSnapshotId {
-            workspace_id: WorkspaceId("f".repeat(64)),
-            lang: "rust".into(),
-            generation: GenerationId::BOOTSTRAP,
-            revision: 1,
-        };
-        let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid(SOURCE.as_bytes()), "rust");
-        let content_oid = key.oid.to_string();
-        let captured = snapshot.clone();
-        store.conn.execute(move |conn| {
-            let mut legacy =
-                brokk_bifrost_core::cache_db::test_connection_before_structural_trait_impls();
-            // Seed the input as an old writer would have recorded it. Current
-            // store operations start only after the full migration.
-            legacy
-                .execute(
-                    "INSERT INTO analysis_epochs(lang, epoch, generation)
-                 VALUES('rust', 'publication-test-v1', ?1)",
-                    [captured.generation.get()],
-                )
-                .unwrap();
-            legacy
-                .execute(
-                    "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision)
-                 VALUES(?1, 'rust', ?2, ?3)",
-                    params![
-                        captured.workspace_id.as_str(),
-                        captured.generation.get(),
-                        captured.revision
-                    ],
-                )
-                .unwrap();
-            legacy
-                .execute(
-                    "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', ?2)",
-                    params![content_oid, captured.generation.get()],
-                )
-                .unwrap();
-            let blob = legacy.last_insert_rowid();
-            legacy
-                .execute(
-                    "INSERT INTO resolution_fragment_interiors(
-                    blob_id, lang, semantic_language, producer_epoch, interior_digest,
-                    expected_semantic_site_count, logical_rows, payload_bytes, publication_state
-                 ) VALUES(?1, 'rust', 'rust', ?2, zeroblob(32), 0, 1, 0, 'complete')",
-                    params![
-                        blob,
-                        brokk_bifrost_core::lever_tokens::lever_label_before_last_token(
-                            "resolution-bundle-rust",
-                            include_str!(
-                                "../../../bifrost-store/levers/resolution-bundle-rust.tokens"
-                            ),
-                        )
-                    ],
-                )
-                .unwrap();
-            brokk_bifrost_core::cache_db::migrate(&mut legacy).unwrap();
-            *conn = legacy;
-        });
-        store
-            .ensure_resolution_producer_epoch("rust", Language::Rust)
-            .unwrap();
-        assert!(matches!(
-            store
-                .admit_cached_selected_content(
-                    &snapshot,
-                    HOST,
-                    &key,
-                    &ResolutionContentInput::Parsed {
-                        key: key.clone(),
-                        semantic_language: Language::Rust,
-                    },
-                    &CancellationToken::default(),
-                )
-                .unwrap(),
-            ResolutionContentPublicationOutcome::Stale(
-                SelectedResolutionStale::ProducerEpoch { .. }
-            )
-        ));
-    }
-
-    #[test]
     fn physical_roots_do_not_override_stale_generation_or_producer() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let snapshot = owner(&store, 'e');
         let witness = publish(&store, &snapshot).into_parts().0;
         store
@@ -709,7 +629,7 @@ mod rust_departing_root_tests {
 
     #[test]
     fn cached_parsed_content_checks_selected_semantic_language() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let snapshot = owner(&store, 'f');
         let witness = publish(&store, &snapshot).into_parts().0;
         let wrong = ResolutionContentInput::Parsed {
@@ -738,7 +658,7 @@ mod rust_departing_root_tests {
     #[test]
     #[hardwon("3da13ca2218b: cancellation after publication writes left partial content")]
     fn selected_publication_cancellation_after_writes_rolls_back_and_retries() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let snapshot = owner(&store, '1');
         let before = store.conn.execute(|conn| conn.total_changes());
         let cancelled = CancellationToken::cancel_after_checks_for_test(8);
@@ -815,7 +735,7 @@ mod rust_departing_root_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn parsed_legacy_replacement_and_restored_roots_are_fully_charged() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let snapshot = owner(&store, '2');
         publish(&store, &snapshot);
         let repair = prepared(&snapshot);
@@ -885,12 +805,13 @@ mod rust_departing_root_tests {
         );
         assert_eq!(fallback.payload_bytes, replaced.payload_bytes);
         let (outcomes, stats) =
-            brokk_bifrost_analysis::analyzer::store::test_support::repair_prepared_blobs(
+            brokk_bifrost_store::analyzer::store::test_support::repair_prepared_blobs(
                 &store,
                 vec![prepared(&snapshot)],
                 &CancellationToken::default(),
-                brokk_bifrost_analysis::analyzer::store::PersistBatchTargets::PRODUCTION,
-            );
+                brokk_bifrost_store::analyzer::store::PersistBatchTargets::PRODUCTION,
+            )
+            .unwrap();
         assert!(outcomes[0].error.is_none(), "{:?}", outcomes[0].error);
         assert_eq!(
             stats.logical_rows,
@@ -907,7 +828,7 @@ mod rust_departing_root_tests {
     #[test]
     #[hardwon("3da13ca2218b: prewrite accounting miscounted shared ids and multibyte payloads")]
     fn large_shared_ids_and_multibyte_payloads_fit_prewrite_estimates() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let snapshot = owner(&store, '3');
         store
             .conn
@@ -921,14 +842,21 @@ mod rust_departing_root_tests {
         let source = "pub fn caf\u{e9}() {}\npub fn entr\u{e9}e() { caf\u{e9}(); let na\u{ef}ve = 1; let _ = na\u{ef}ve; }\n";
         let state = parsed_fixture_state(&RustAdapter::for_tests(), HOST, source);
         let oid = oid(source.as_bytes());
-        let prepared = AnalyzerStore::prepare_parsed_blob(
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
             snapshot.generation,
             &RustAdapter::for_tests(),
             state,
         )
         .unwrap();
-        let estimate = prepared.resolution.payload_bytes() + "rust".len();
+        let estimate = prepared
+            .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+            .unwrap()
+            .resolution
+            .as_ref()
+            .expect("combined preparation includes resolution")
+            .payload_bytes()
+            + "rust".len();
         let content = ready(
             store
                 .publish_selected_parsed_content(
@@ -1011,7 +939,8 @@ mod rust_departing_root_tests {
         if let Some(db_path) = std::env::var_os(CHILD_DB) {
             let captured =
                 |name| std::env::var(name).expect("child receives captured publication input");
-            let publisher = AnalyzerStore::open_persistent(std::path::Path::new(&db_path)).unwrap();
+            let publisher =
+                ConcreteAnalyzerStore::open_persistent(std::path::Path::new(&db_path)).unwrap();
             let snapshot = WorkspaceSnapshotId {
                 workspace_id: WorkspaceId(captured("BIFROST_RP_CHILD_WORKSPACE")),
                 lang: captured("BIFROST_RP_CHILD_LANGUAGE"),
@@ -1051,7 +980,7 @@ mod rust_departing_root_tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("publication-race.db");
         let repo = brokk_bifrost_core::gitblob::test_repo::init_repo(temp.path());
-        let publisher = Arc::new(AnalyzerStore::open_persistent(&path).unwrap());
+        let publisher = Arc::new(ConcreteAnalyzerStore::open_persistent(&path).unwrap());
         let snapshot = owner(&publisher, '4');
         head_of(&publisher, &snapshot);
         let witness = publish(&publisher, &snapshot).into_parts().0;
@@ -1171,7 +1100,7 @@ mod rust_departing_root_tests {
         let workspace = temp.path().canonicalize().unwrap();
         let repo = gitblob::test_repo::init_repo(&workspace);
         let db = gitblob::cache_db_path(&workspace);
-        let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let store = Arc::new(ConcreteAnalyzerStore::open_persistent(&db).unwrap());
         let snapshot = owner(&store, '5');
         head_of(&store, &snapshot);
         let witness = publish(&store, &snapshot).into_parts().0;
@@ -1179,7 +1108,7 @@ mod rust_departing_root_tests {
             .conn
             .execute(|conn| conn.execute("DELETE FROM workspace_resolution_content_roots", []))
             .unwrap();
-        let publisher = Arc::clone(&store);
+        let publisher = store.clone();
         let _hook = cache_gc::after_resolution_candidate_snapshot_for_test(move || {
             ready(
                 publisher
@@ -1214,14 +1143,14 @@ mod rust_departing_root_tests {
     #[test]
     #[hardwon("7733e6d12b42: node payload schema validation must charge newly stored fields")]
     fn node_payload_schema_checks_null_shapes_membership_and_exact_key_reads() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let snapshot = owner(&store, '9');
         let witness = publish(&store, &snapshot).into_parts().0;
         let blob_id = witness.blob_id();
         store.conn.execute_fixture(move |conn| {
         conn.execute("INSERT INTO resolution_identities(identity_digest) VALUES(?1)", [[0xee_u8;32].as_slice()]).unwrap();
         let foreign_shared = conn.last_insert_rowid();
-        let query = brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned("resolution_node_catalog_payload_by_key");
+        let query = brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned("resolution_node_catalog_payload_by_key");
         let read = |conn: &rusqlite::Connection, key: i64| conn.query_row(&query.sql, params![blob_id,key], |row| {
             Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<i64>>(1)?,row.get::<_,Option<i64>>(2)?,
                 row.get::<_,Option<i64>>(3)?,row.get::<_,Option<i64>>(4)?))
@@ -1269,7 +1198,8 @@ mod rust_departing_root_tests {
             tx.execute("UPDATE resolution_fragment_interiors SET publication_state='building' WHERE blob_id=?1",[blob_id]).unwrap();
             tx.execute("UPDATE resolution_node_catalog SET kind=?3,semantic_local_key=?4,semantic_shared_identity=?5,target_local_key=?6,target_boundary_key=?7 WHERE blob_id=?1 AND local_key=?2",
                 params![blob_id,reference,kind,local,shared,target,boundary]).unwrap();
-            let error=tx.execute("UPDATE resolution_fragment_interiors SET publication_state='complete' WHERE blob_id=?1",[blob_id]).unwrap_err();
+            let error=brokk_bifrost_core::cache_db::seal_validation::validate_resolution_fragment_seal(&tx, blob_id).unwrap_err();
+            assert_eq!(error.kind(), brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Corrupt);
             assert!(error.to_string().contains("resolution node payload is inconsistent"),"{error}");
             tx.rollback().unwrap();
         }
@@ -1296,7 +1226,7 @@ mod rust_departing_root_tests {
         use rusqlite::StatementStatus;
         let mut baseline_seek_steps = None;
         for unrelated in [16_usize, 512, 4096] {
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             let snapshot = owner(&store, '7');
             let blob_id = publish(&store, &snapshot).witness().blob_id();
             let measured_seek_steps = store.conn.execute_fixture(move |conn| {
@@ -1332,7 +1262,7 @@ mod rust_departing_root_tests {
             let mut all_seek_steps = Vec::new();
             for statistics in PlannerStatisticsState::BOTH {
                 statistics.install(&tx);
-                let reason_query = brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned("resolution_definition_property_gaps_by_reason");
+                let reason_query = brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned("resolution_definition_property_gaps_by_reason");
                 let requested = serde_json::to_string(&[777777_i64, 9999999]).unwrap();
                 let rows = tx.prepare(&reason_query.sql).unwrap()
                     .query_map(params![blob_id, requested], |row| Ok((row.get::<_,i64>(0)?, row.get::<_,i64>(3)?)))
@@ -1347,7 +1277,7 @@ mod rust_departing_root_tests {
                 assert!(!plan.iter().any(|step| step.contains("SCAN resolution_definition_property_gaps") || step.contains("AUTOMATIC") || step.contains("TEMP B-TREE")), "{statistics:?}: {plan:?}");
                 let mut seek_costs=Vec::new();
                 for (name,index,hit,expected) in &shapes {
-                    let query=brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned(name);
+                    let query=brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned(name);
                     let mut miss=hit.clone();
                     let missing_position=if hit.len()==4 {2}else{1};
                     miss[missing_position]=9_000_000;
@@ -1403,17 +1333,25 @@ mod rust_departing_root_tests {
             "#[macro_export]\nmacro_rules! replay { ($($item:item)*) => { $($item)* }; }\n",
             "pub fn target() {}\ninclude!(\"generated/table.rs\");\n",
         );
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let snapshot = owner(&store, 'a');
-        let parsed = AnalyzerStore::prepare_parsed_blob(
+        let parsed = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid(SOURCE.as_bytes()), "rust"),
             snapshot.generation,
             &RustAdapter::for_tests(),
             parsed_fixture_state(&RustAdapter::for_tests(), HOST, SOURCE),
         )
         .unwrap();
-        let expected_projection_rows = parsed.rust_facts.logical_rows();
-        let expected_projection_bytes = parsed.rust_facts.string_bytes();
+        let expected_projection_rows = parsed
+            .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+            .unwrap()
+            .rust_facts
+            .logical_rows();
+        let expected_projection_bytes = parsed
+            .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+            .unwrap()
+            .rust_facts
+            .string_bytes();
         let witness = ready(
             store
                 .publish_selected_parsed_content(

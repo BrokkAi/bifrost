@@ -77,6 +77,7 @@ fn owned_scope_refuses_file_target_receipts_in_any_builder_order() {
     let cache =
         crate::analyzer::usages::call_relations::CallTargetOutcomeCache::for_policy_compilation(
             workspace.analyzer(),
+            ExecutionMemoryBudget::new(16 * 1024 * 1024, None),
         )
         .expect("attested workspace call-target cache");
     let anchors = Arc::new(OwnedCallAnchors::new(

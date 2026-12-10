@@ -38,12 +38,15 @@ use crate::analyzer::semantic_model::{
 };
 use crate::analyzer::{DispatchHierarchyExpansion, WorkspaceAnalyzer};
 #[doc(hidden)]
+#[doc(hidden)]
+pub use dispatch::PreparedIcfgDispatchSession;
 pub use dispatch::PreparedWorkspaceDispatchPool;
 pub use dispatch::procedures_for_definition_with_limits;
 pub(super) use dispatch::semantic_locator_work;
 pub use dispatch::{
-    PreparedWorkspaceDispatchSession, ProcedureRangeLookupStatus, procedures_for_source_ranges,
-    procedures_in_artifact,
+    PreparedWorkspaceDispatchSession, ProcedureRangeLookupStatus,
+    class_initialization_runs_no_user_code, procedures_for_source_ranges, procedures_in_artifact,
+    residual_conversion_site_verdicts, residual_conversion_sites_discharged,
 };
 pub(crate) use dispatch::{
     exact_call_range, exact_source_for_procedure, external_constant_field_read_discharges_gap,
@@ -75,7 +78,7 @@ type PayloadProjectionMemo = crate::analyzer::usages::common::QueryReadMemo<
     crate::analyzer::semantic::ProcedureHandle,
     Result<
         crate::analyzer::semantic::SemanticOutcome<
-            Arc<crate::analyzer::semantic::SelectedPayloadProjection>,
+            crate::analyzer::usages::common::MemoizedPayloadProjection,
         >,
         crate::analyzer::semantic::SemanticProviderError,
     >,
@@ -122,13 +125,13 @@ pub struct WorkspaceSemanticOracle<'a> {
                 crate::analyzer::semantic::DispatchCandidate,
                 crate::analyzer::semantic::ProcedureHandle,
             ),
-            bool,
+            crate::analyzer::usages::call_conversion::ConversionProofValue<bool>,
         >,
     >,
     dispatch_materialization_ns: Arc<std::sync::atomic::AtomicU64>,
     limits: OracleLimits,
     hierarchy_expansion: DispatchHierarchyExpansion,
-    active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: crate::analyzer::semantic_model::SemanticModelInput,
     dispatch_hints: Arc<DispatchHints>,
     // Share bounded metadata evidence from this analyzer generation (#5112).
     python_saved_default_safety: Option<Arc<SavedDefaultArgumentSafety>>,
@@ -391,14 +394,14 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                         procedure,
                         candidate,
                         field,
-                        self.active_semantic_model_snapshot.as_deref(),
+                        self.semantic_model_input.snapshot().map(AsRef::as_ref),
                         request,
                     ),
                     None => support.admit_selected_tuple_binding(
                         self.workspace,
                         procedure,
                         candidate,
-                        self.active_semantic_model_snapshot.as_deref(),
+                        self.semantic_model_input.snapshot().map(AsRef::as_ref),
                         request,
                     ),
                 }
@@ -514,37 +517,50 @@ impl<'a> WorkspaceSemanticOracle<'a> {
         limits: OracleLimits,
         hierarchy_expansion: DispatchHierarchyExpansion,
     ) -> Self {
-        let snapshot = workspace.analyzer().active_semantic_model_snapshot();
-        Self::with_limits_expansion_and_semantic_model_snapshot(
+        let semantic_model_input =
+            crate::analyzer::semantic_model::SemanticModelInput::capture(workspace.analyzer());
+        Self::with_limits_expansion_and_semantic_model_input(
             workspace,
             limits,
             hierarchy_expansion,
-            snapshot,
+            semantic_model_input,
             DispatchHints::empty(),
         )
     }
 
     /// Bind dispatch to one immutable receiver-class hint table and one
     /// explicitly captured active-model snapshot.
-    pub fn with_dispatch_hints(
+    pub fn with_semantic_model_activation_read_and_dispatch_hints(
         workspace: &'a WorkspaceAnalyzer,
-        snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        read: crate::analyzer::semantic_model::SemanticModelActivationRead,
         dispatch_hints: DispatchHints,
     ) -> Self {
-        Self::with_limits_expansion_and_semantic_model_snapshot(
+        Self::with_semantic_model_input_and_dispatch_hints(
             workspace,
-            OracleLimits::default(),
-            workspace.dispatch_hierarchy_expansion(),
-            snapshot,
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(read),
             dispatch_hints,
         )
     }
 
-    fn with_limits_expansion_and_semantic_model_snapshot(
+    pub fn with_semantic_model_input_and_dispatch_hints(
+        workspace: &'a WorkspaceAnalyzer,
+        semantic_model_input: crate::analyzer::semantic_model::SemanticModelInput,
+        dispatch_hints: DispatchHints,
+    ) -> Self {
+        Self::with_limits_expansion_and_semantic_model_input(
+            workspace,
+            OracleLimits::default(),
+            workspace.dispatch_hierarchy_expansion(),
+            semantic_model_input,
+            dispatch_hints,
+        )
+    }
+
+    fn with_limits_expansion_and_semantic_model_input(
         workspace: &'a WorkspaceAnalyzer,
         limits: OracleLimits,
         hierarchy_expansion: DispatchHierarchyExpansion,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: crate::analyzer::semantic_model::SemanticModelInput,
         dispatch_hints: DispatchHints,
     ) -> Self {
         let incoming_actuals = Arc::new(IncomingActualCache::default());
@@ -573,7 +589,7 @@ impl<'a> WorkspaceSemanticOracle<'a> {
             ),
             limits,
             hierarchy_expansion,
-            active_semantic_model_snapshot,
+            semantic_model_input,
             dispatch_hints: Arc::new(dispatch_hints),
             python_saved_default_safety: crate::analyzer::languages::registered_language_supports()
                 .find_map(|support| support.saved_default_argument_safety(workspace.analyzer())),
@@ -607,6 +623,14 @@ impl<'a> WorkspaceSemanticOracle<'a> {
         self.workspace
     }
 
+    /// [`call_context_truncated`] for a reader that holds this oracle.
+    pub(crate) fn call_context_truncated(
+        &self,
+        context: &crate::analyzer::semantic::OracleCallContext,
+    ) -> bool {
+        call_context_truncated(self.workspace.analyzer(), context)
+    }
+
     pub const fn limits(&self) -> &OracleLimits {
         &self.limits
     }
@@ -616,19 +640,23 @@ impl<'a> WorkspaceSemanticOracle<'a> {
         self.hierarchy_expansion
     }
 
+    pub const fn semantic_model_input(
+        &self,
+    ) -> &crate::analyzer::semantic_model::SemanticModelInput {
+        &self.semantic_model_input
+    }
+
     pub fn active_semantic_models(&self) -> Option<&Arc<ResolvedActiveSemanticModels>> {
         brokk_bifrost_core::analyzer::carried_context::debug_assert_model_reads_allowed();
         self.workspace
             .analyzer()
             .record_read(crate::analyzer::ReadKey::Models(
-                self.workspace.analyzer().model_set_digest(
-                    self.active_semantic_model_snapshot
-                        .as_ref()
-                        .map(|snapshot| snapshot.active_models().active_model_set_hash()),
-                ),
+                self.workspace
+                    .analyzer()
+                    .model_snapshot_digest(self.semantic_model_input.snapshot().map(Arc::as_ref)),
             ));
 
-        match self.active_semantic_model_snapshot.as_ref() {
+        match self.semantic_model_input.snapshot() {
             Some(snapshot) => Some(snapshot.active_models()),
             None => None,
         }
@@ -646,25 +674,17 @@ impl<'a> WorkspaceSemanticOracle<'a> {
     pub fn active_semantic_model_snapshot(&self) -> Option<Arc<ActiveSemanticModelSnapshot>> {
         self.active_semantic_models();
 
-        self.active_semantic_model_snapshot.as_ref().map(Arc::clone)
+        self.semantic_model_input.snapshot().map(Arc::clone)
     }
 
     pub(super) fn semantic_model_overlay(&self) -> Option<Arc<SemanticModelOverlay>> {
-        self.active_semantic_models();
+        let _ = self.active_semantic_models();
         let analyzer = self.workspace.analyzer();
-        let _scope = analyzer
-            .active_query_semantic_model_overlay()
-            .is_none()
-            .then(|| {
-                crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
-                    analyzer,
-                    self.active_semantic_model_snapshot.clone(),
-                )
-            });
-        self.workspace
-            .analyzer()
-            .semantic_model_overlay_read()
-            .published()
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+            analyzer,
+            self.semantic_model_input.clone(),
+        );
+        analyzer.semantic_model_overlay_read().published()
     }
 
     pub const fn dispatch_hints(&self) -> &Arc<DispatchHints> {
@@ -681,8 +701,8 @@ impl fmt::Debug for WorkspaceSemanticOracle<'_> {
             .field(
                 "has_semantic_model_overlay",
                 &self
-                    .active_semantic_model_snapshot
-                    .as_ref()
+                    .semantic_model_input
+                    .snapshot()
                     .is_some_and(|snapshot| snapshot.semantic_model_overlay().is_some()),
             )
             .field("dispatch_hints", &self.dispatch_hints.entries().len())
@@ -694,3 +714,24 @@ impl fmt::Debug for WorkspaceSemanticOracle<'_> {
 pub(crate) use value_flow::project_procedure_relations;
 
 pub use dispatch::{cleanup_drop_obligations_discharged, inert_drop_glue_discharges_gap};
+
+pub(crate) use dispatch::RequestDispatchOperations;
+
+/// Whether `context` dropped calls, for a reader whose answer cannot carry a
+/// verdict. [`crate::analyzer::semantic::OracleCallContext::was_truncated`]
+/// marks the current captures through the ambient channel; the context's
+/// explicit verdict joins the same captures, so the reader dual-writes both.
+pub(crate) fn call_context_truncated(
+    analyzer: &dyn crate::analyzer::IAnalyzer,
+    context: &crate::analyzer::semantic::OracleCallContext,
+) -> bool {
+    let truncated = context.was_truncated();
+    if truncated {
+        analyzer.join_reuse_verdict(
+            brokk_bifrost_core::analyzer::reuse_verdict::CarriesReuseVerdict::reuse_verdict(
+                context,
+            ),
+        );
+    }
+    truncated
+}

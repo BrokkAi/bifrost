@@ -25,8 +25,11 @@ impl TypedBodyDecoder for StageBodyDecoder {
     fn semantic(self, cell: i64) -> SemanticId {
         codec::decode_semantic(cell)
     }
-    fn signed_semantic(self, cell: i64) -> SemanticId {
-        codec::decode_semantic(cell)
+    fn checked_semantic(self, cell: i64) -> Result<SemanticId> {
+        codec::completion_semantic_cell(cell)
+    }
+    fn checked_signed_semantic(self, cell: i64) -> Result<SemanticId> {
+        codec::completion_semantic_cell(cell)
     }
     fn completion(self, body: Option<&str>) -> Result<ResolutionCompletion> {
         codec::decode_completion(body)
@@ -239,6 +242,7 @@ fn encode_rows(
         }
         let mut row = EncodedRow::new();
         row.semantic("slot", item.frontier().slot());
+        assert_ne!(item.kind(), IntrinsicTypeKind::ExternalOwner);
         row.cell("kind", code(ALL_INTRINSIC_TYPE_KINDS, item.kind()));
         row.cell("spelling", item.spelling());
         row.body(
@@ -249,6 +253,11 @@ fn encode_rows(
                     .iter()
                     .map(|value| {
                         let ty = value.ty();
+                        assert_eq!(
+                            ty.unwrap_indirection(),
+                            0,
+                            "query-local unwrap indirection cannot be persisted"
+                        );
                         json!([
                             i64::from(value.addressable().is_some()),
                             codec::encode_semantic(ty.identity()),
@@ -806,7 +815,7 @@ pub fn decode_frontier(row: &Row<'_>) -> Result<LoweredTypedFrontier> {
 
 #[doc(hidden)]
 pub fn decode_transfer(row: &Row<'_>) -> Result<LoweredTypeTransfer> {
-    let completion: Option<String> = row.get("completion_json")?;
+    let completion: Option<String> = super::super::stored_json_column(row, "completion_json")?;
     typed_rows::decode_type_transfer_fields(
         row_semantic(row, "source_slot")?,
         row_semantic(row, "rule")?,
@@ -919,14 +928,14 @@ fn decode_underlying_type(row: &Row<'_>) -> Result<LoweredUnderlyingType> {
 }
 #[doc(hidden)]
 pub fn decode_intrinsic(row: &Row<'_>) -> Result<LoweredIntrinsicSeed> {
-    let values: String = row.get("possible_values_json")?;
-    let completion: Option<String> = row.get("completion_json")?;
+    let values: String = super::super::stored_json_column(row, "possible_values_json")?;
+    let completion: Option<String> = super::super::stored_json_column(row, "completion_json")?;
     let spelling: String = row.get("spelling")?;
     typed_rows::decode_intrinsic_seed_fields(
         row_semantic(row, "slot")?,
         row.get("kind")?,
         &spelling,
-        typed_rows::decode_intrinsic_values(StageBodyDecoder, &values),
+        typed_rows::decode_intrinsic_values(StageBodyDecoder, &values)?,
         codec::decode_completion(completion.as_deref())?,
     )
 }
@@ -934,11 +943,7 @@ pub fn decode_intrinsic(row: &Row<'_>) -> Result<LoweredIntrinsicSeed> {
 fn decode_intrinsic_type_descriptor(row: &Row<'_>) -> Result<LoweredIntrinsicTypeDescriptor> {
     Ok(LoweredIntrinsicTypeDescriptor::new(
         row_semantic(row, "identity")?,
-        from_code(
-            ALL_INTRINSIC_TYPE_KINDS,
-            row.get("kind")?,
-            "stage intrinsic type kind",
-        )?,
+        typed_rows::decode_persisted_intrinsic_kind(row.get("kind")?)?,
         row.get::<_, String>("spelling")?,
     ))
 }
@@ -1018,7 +1023,7 @@ fn decode_member_owner(row: &Row<'_>) -> Result<LoweredMemberOwnerProperty> {
 }
 #[doc(hidden)]
 pub fn decode_deferred_owner(row: &Row<'_>) -> Result<LoweredDeferredMemberOwner> {
-    let body: String = row.get("body_json")?;
+    let body: String = super::super::stored_json_column(row, "body_json")?;
     typed_rows::decode_deferred_owner_body(
         StageBodyDecoder,
         row_semantic(row, "definition")?,
@@ -1088,7 +1093,7 @@ fn decode_property_gap(row: &Row<'_>) -> Result<LoweredDefinitionPropertyGap> {
 }
 #[doc(hidden)]
 pub fn decode_signature(row: &Row<'_>) -> Result<LoweredCallableSignatureProperty> {
-    let body: String = row.get("body_json")?;
+    let body: String = super::super::stored_json_column(row, "body_json")?;
     typed_rows::decode_callable_signature_body(
         StageBodyDecoder,
         row_semantic(row, "definition")?,
@@ -1831,10 +1836,10 @@ pub(in crate::analyzer::store) fn visit_deferred_member_owner_pages_for_lookup_n
 
 #[doc(hidden)]
 pub fn decode_call_obligation(row: &Row<'_>) -> Result<LoweredCallApplicabilityObligation> {
-    let arguments: String = row.get("argument_slots_json")?;
-    let type_arguments: String = row.get("type_argument_slots_json")?;
-    let rules: String = row.get("eligible_rules_json")?;
-    let completion: Option<String> = row.get("completion_json")?;
+    let arguments: String = super::super::stored_json_column(row, "argument_slots_json")?;
+    let type_arguments: String = super::super::stored_json_column(row, "type_argument_slots_json")?;
+    let rules: String = super::super::stored_json_column(row, "eligible_rules_json")?;
+    let completion: Option<String> = super::super::stored_json_column(row, "completion_json")?;
     let receiver_key: Option<i64> = row.get("receiver_slot_key")?;
     let receiver_shared: Option<i64> = row.get("receiver_slot_shared")?;
     let receiver = match (receiver_key, receiver_shared) {

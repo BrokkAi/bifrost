@@ -1,4 +1,5 @@
 use crate::access_chain::{JsTsImportedMemberChainResolution, resolve_import_member_chain};
+use crate::compatible_source::read_scan_candidate_source;
 use crate::graph::common::enclosing_function_scope;
 use crate::graph::hits::{
     record_declared_reference_hit, record_hit, record_import_hit, record_reexport_hit,
@@ -28,6 +29,7 @@ use brokk_bifrost_core::analyzer::js_ts_facts::{
     JsTsPropertyReceiverFact, JsTsReceiverBinding, JsTsSourceFacts,
 };
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
+use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
 use brokk_bifrost_core::analyzer::tree_walk::{
     first_named_child_of_kind as first_named_child_in_children, unwrap_parenthesized_expression,
 };
@@ -36,6 +38,11 @@ use brokk_bifrost_core::analyzer::usages::local_inference::{
     LocalInferenceConfig, LocalInferenceEngine,
 };
 use brokk_bifrost_core::analyzer::usages::model::{ExportEntry, ExportIndex, ImportKind, UsageHit};
+use brokk_bifrost_core::analyzer::usages::outcome::SourceAcquisitionFailure;
+use brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec;
+use brokk_bifrost_core::analyzer::usages::parsed_tree::{
+    UsageCandidateParse, parse_usage_candidate,
+};
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::{
     ReceiverAnalysisBudget, ReceiverAnalysisOutcome, ReceiverValue,
 };
@@ -45,17 +52,34 @@ use brokk_bifrost_core::analyzer::{
 };
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
-use brokk_bifrost_core::text_utils::compute_line_starts;
 use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 const TARGET_BINDING: &str = "__target__";
 const TARGET_VALUE_BINDING: &str = "__target_value__";
 const TARGET_IMPORTED_VALUE_BINDING: &str = "__target_imported_value__";
 const TARGET_OBJECT_BINDING: &str = "__target_object__";
 
+/// What one seed scan found: the hits, and every file of the scan set whose
+/// selected source the scan needed and could not acquire.
+///
+/// A source failure is a coverage contribution even when the scan has no hit,
+/// so it travels beside the hits instead of being a variant of an error.
+#[derive(Debug, Default)]
+pub struct SeedScan {
+    pub hits: BTreeSet<UsageHit>,
+    /// Sorted and deduplicated.
+    pub source_failures: Vec<SourceAcquisitionFailure>,
+}
+
+/// Scan `files` for uses of `target`.
+///
+/// Each scanned file is read from the selected project view and must be the
+/// source `analyzer` indexed. A file the analyzer does not own is outside the
+/// scan's domain and is skipped before any read; an owned file whose source is
+/// unavailable or is not the indexed source is a `source_failures` entry.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_files_for_seeds(
     host: &dyn JsTsSource,
@@ -68,13 +92,14 @@ pub fn scan_files_for_seeds(
     language: Language,
     exported_local_property: Option<(&str, &BTreeSet<String>)>,
     cancellation: Option<&CancellationToken>,
-) -> BTreeSet<UsageHit> {
+) -> SeedScan {
     let exported_local_property_root = exported_local_property.map(|(root, _)| root);
     // `host` is the JS/TS analyzer for `language`, resolved by the caller's one
     // downcast; `analyzer` is the dispatching analyzer, which in a mixed workspace
     // spans every language and is what the declaration and range reads must go to.
     let collected: Mutex<BTreeSet<UsageHit>> = Mutex::new(BTreeSet::new());
     let unproven_collected: Mutex<BTreeSet<UsageHit>> = Mutex::new(BTreeSet::new());
+    let failures_collected: Mutex<Vec<SourceAcquisitionFailure>> = Mutex::new(Vec::new());
     let browser_global_shape = (language == Language::JavaScript)
         .then(|| browser_global_property_shape(target))
         .flatten();
@@ -135,11 +160,27 @@ pub fn scan_files_for_seeds(
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 return;
             }
-            // The resolution maps are analyzer-cached, but the syntax trees are not — parse
-            // each scan file here and drop it when this closure returns, so a repeated query
-            // re-parses only its candidate closure, never the whole workspace.
-            let Ok(source) = file.read_to_string() else {
+            // Files no analyzer owns, or that no JS/TS grammar reads, are outside
+            // the scan's domain: excluded before any read, they are not gaps.
+            let Some(parser_language) = js_ts_tree_sitter_language_for_file(file, language) else {
                 return;
+            };
+            if !analyzer.owns_source_file(file) {
+                return;
+            }
+            // The text must be the source the analyzer indexed: byte ranges and facts
+            // below are positions in it. A file that cannot be acquired is reported,
+            // never dropped as if it held no usage.
+            let source = match read_scan_candidate_source(analyzer, file) {
+                Ok(source) => source,
+                Err(failure) => {
+                    let failure = SourceAcquisitionFailure::operational(failure.file, failure.detail);
+                    failures_collected
+                        .lock()
+                        .expect("usage source failure collector mutex poisoned")
+                        .push(failure);
+                    return;
+                }
             };
             if source.is_empty() {
                 return;
@@ -148,36 +189,59 @@ pub fn scan_files_for_seeds(
             // A same-file reference must spell the declaration name. Importers may
             // instead spell an exported alias, whose identity is carried by `edges`
             // and `seeds` and is resolved structurally below.
+            //
+            // This raw-text rejection is exact for the matcher below, which
+            // compares raw identifier node text: a file that does not contain the
+            // needle cannot produce a same-file match, so skipping its parse loses
+            // nothing. An identifier spelled with a Unicode escape (`\u0061`) is
+            // missed by the matcher itself, not by this check; supporting it means
+            // decoding identifier text in the matcher and in this rejection
+            // together.
             if edges.is_empty() && !source.contains(reference_needle) {
                 return;
             }
-            let mut parser = Parser::new();
-            let Some(parser_language) = js_ts_tree_sitter_language_for_file(file, language) else {
-                return;
+            let spec_id = if parser_language == tree_sitter_javascript::LANGUAGE.into() {
+                "javascript:whole"
+            } else if parser_language == tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into() {
+                "typescript:whole"
+            } else {
+                "tsx:whole"
             };
-            if parser.set_language(&parser_language).is_err() {
-                return;
-            }
-            let Some(tree) = parser.parse(source.as_str(), None) else {
-                return;
+            let default_cancellation = CancellationToken::default();
+            let parsed = match parse_usage_candidate(
+                analyzer,
+                file,
+                Ok(std::borrow::Cow::Borrowed(source.as_ref())),
+                spec_id,
+                ParseSpec::whole(&parser_language),
+                cancellation.unwrap_or(&default_cancellation),
+            ) {
+                UsageCandidateParse::Parsed(parsed) => parsed,
+                UsageCandidateParse::Omitted(failure) => {
+                    failures_collected.lock().expect("usage source failure collector mutex poisoned").push(failure);
+                    return;
+                }
+                UsageCandidateParse::Cancelled => return,
             };
+            let tree = parsed.tree();
+            let source = parsed.source();
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 return;
             }
-            let source_str = source.as_str();
+            let source_str: &str = source;
             if flow_dialect_blocks_extraction(file, tree.root_node(), source_str) {
                 // Recovery over Flow syntax demotes real call tokens into `ERROR`
                 // soup, where a reference is graded against a program the author
                 // never wrote. A named-but-unproven hit is worse than none (#1786).
                 return;
             }
-            let tree_ref = &tree;
+            let tree_ref = tree;
 
             let cached_imports = index.binders_by_file.get(file).cloned().unwrap_or_default();
 
             let mut local_hits: BTreeSet<UsageHit> = BTreeSet::new();
             let mut local_unproven_hits: BTreeSet<UsageHit> = BTreeSet::new();
-            let line_starts = compute_line_starts(source_str);
+            let line_starts = parsed.line_starts();
 
             let target_self_file = *file == target.source();
             let mut binding_engine = LocalInferenceEngine::new(LocalInferenceConfig::default());
@@ -248,7 +312,7 @@ pub fn scan_files_for_seeds(
             let initial_binding_engine = binding_engine.clone();
             let initial_type_binding_engine =
                 LocalInferenceEngine::new(LocalInferenceConfig::default());
-            with_usage_definitions(host, token, |definitions| {
+            let receiver_source_gaps = with_usage_definitions(host, token, |definitions| {
                 let receiver_facts = JsTsReceiverFactProvider::new(
                     host,
                     definitions,
@@ -261,7 +325,7 @@ pub fn scan_files_for_seeds(
                 let mut scan_ctx = ScanCtx {
                     file,
                     source: source_str,
-                    line_starts: &line_starts,
+                    line_starts,
                     analyzer,
                     host,
                     definitions,
@@ -308,7 +372,16 @@ pub fn scan_files_for_seeds(
                         initial_type_binding_engine.clone(),
                     );
                 }
+                // External summaries read other files' sources; the ones this
+                // file's scan could not acquire are this target's gaps too.
+                scan_ctx.receiver_facts.take_source_gaps()
             });
+            if !receiver_source_gaps.is_empty() {
+                failures_collected
+                    .lock()
+                    .expect("usage source failure collector mutex poisoned")
+                    .extend(receiver_source_gaps);
+            }
 
             // Classify after every recording-path kind setter (#1638), while the
             // syntax tree can still distinguish field initializer reads (#7289).
@@ -355,7 +428,15 @@ pub fn scan_files_for_seeds(
     // order is not a proof-precedence contract.
     unproven_hits.retain(|hit| !hits.contains(hit));
     hits.extend(unproven_hits);
-    hits
+    let mut source_failures = failures_collected
+        .into_inner()
+        .expect("usage source failure collector mutex poisoned");
+    source_failures.sort();
+    source_failures.dedup();
+    SeedScan {
+        hits,
+        source_failures,
+    }
 }
 
 fn function_target_has_non_program_local_receiver(
@@ -628,11 +709,7 @@ fn chained_assignment_aliases_for_local_property(
             latest_declarator = Some(node);
         }
 
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        push_named_children_reversed(node, &mut stack);
     }
 
     let Some(mut expression) = latest_declarator.and_then(|node| node.child_by_field_name("value"))
@@ -770,11 +847,7 @@ fn this_alias_owner_binding(
             }
             continue;
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        push_named_children_reversed(node, &mut stack);
     }
 
     enclosing_function_node(binding?).and_then(|function| {
@@ -2577,6 +2650,7 @@ fn handle_imported_member_chain(node: Node<'_>, ctx: &mut ScanCtx<'_>) -> bool {
         ReceiverAnalysisOutcome::Incomplete { .. }
         | ReceiverAnalysisOutcome::Ambiguous(_)
         | ReceiverAnalysisOutcome::Unsupported { .. }
+        | ReceiverAnalysisOutcome::Stopped { .. }
         | ReceiverAnalysisOutcome::ExceededBudget { .. }
         | ReceiverAnalysisOutcome::Precise(_) => {}
     }
@@ -2671,17 +2745,18 @@ fn handle_jsx_attributes(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
             .collect::<Vec<_>>();
         if !matching_attributes.is_empty() {
             for name in matching_attributes {
-                if ctx
+                if let Some(result) = ctx
                     .receiver_facts
                     .resolve_jsx_attribute_targets(name, ReceiverAnalysisBudget::default())
-                    .is_some_and(|targets| {
-                        targets.iter().any(|target| {
-                            target.source() == ctx.target.source()
-                                && target.fq_name() == ctx.target.fq_name()
-                        })
-                    })
                 {
-                    record_hit(name, ctx);
+                    if result.incomplete {
+                        record_unproven_hit(name, ctx);
+                    } else if result
+                        .iter()
+                        .any(|target| same_js_ts_target(target, ctx.target))
+                    {
+                        record_hit(name, ctx);
+                    }
                 }
             }
         }
@@ -2794,21 +2869,10 @@ fn receiver_fact_match_status(node: Node<'_>, ctx: &ScanCtx<'_>) -> ReceiverMatc
                 ReceiverMatchStatus::NoMatch
             }
         }
-        ReceiverAnalysisOutcome::Incomplete {
-            candidates: targets,
-        } => {
-            if targets
-                .iter()
-                .any(|target| same_js_ts_target(target, ctx.target))
-            {
-                ReceiverMatchStatus::Unproven
-            } else {
-                synthetic_factory_surface_match_status(node, ctx)
-                    .unwrap_or(ReceiverMatchStatus::Unproven)
-            }
-        }
+        ReceiverAnalysisOutcome::Incomplete { .. } => ReceiverMatchStatus::Unproven,
         ReceiverAnalysisOutcome::Unknown
         | ReceiverAnalysisOutcome::Unsupported { .. }
+        | ReceiverAnalysisOutcome::Stopped { .. }
         | ReceiverAnalysisOutcome::ExceededBudget { .. } => {
             synthetic_factory_surface_match_status(node, ctx)
                 .unwrap_or(ReceiverMatchStatus::Unproven)
@@ -2843,7 +2907,7 @@ fn synthetic_factory_surface_match_status(
             _ => break false,
         }
     };
-    match ctx
+    let retried = match ctx
         .receiver_facts
         .resolve_receiver_node(node, ReceiverAnalysisBudget::default())
     {
@@ -2860,7 +2924,24 @@ fn synthetic_factory_surface_match_status(
         ReceiverAnalysisOutcome::Incomplete { .. } => Some(ReceiverMatchStatus::Unproven),
         ReceiverAnalysisOutcome::Unknown
         | ReceiverAnalysisOutcome::Unsupported { .. }
+        | ReceiverAnalysisOutcome::Stopped { .. }
         | ReceiverAnalysisOutcome::ExceededBudget { .. } => None,
+    };
+    // The retry reads only the inputs that survived. While a candidate source a
+    // summary required is unavailable, a Precise answer from the survivors
+    // cannot settle the site as Proven or NoMatch: the unread candidate may
+    // return the factory (or the wrapper) the survivors do not. Source access
+    // in a selected snapshot is deterministic, so a retry cannot cover the same
+    // candidates later; the site stays unproven (#14869). The gap set is the
+    // provider's, so a later site in the same file is held back too: sound, and
+    // it costs only an unproven hit where a negative could have been drawn.
+    match retried {
+        Some(ReceiverMatchStatus::Proven | ReceiverMatchStatus::NoMatch)
+            if ctx.receiver_facts.has_source_gaps() =>
+        {
+            Some(ReceiverMatchStatus::Unproven)
+        }
+        other => other,
     }
 }
 
@@ -3538,6 +3619,35 @@ fn member_expression_name(node: Node<'_>, source: &str) -> Option<String> {
     Some(name)
 }
 
+#[derive(Clone, Copy)]
+enum ExportDeclarationKind {
+    CallableOrClass,
+    Bindings,
+    Named,
+    Ambient,
+}
+
+fn export_declaration_kind(kind: &str) -> Option<ExportDeclarationKind> {
+    Some(match kind {
+        "class_declaration"
+        | "abstract_class_declaration"
+        | "interface_declaration"
+        | "function_declaration"
+        | "generator_function_declaration"
+        | "function_signature" => ExportDeclarationKind::CallableOrClass,
+        "lexical_declaration" | "variable_declaration" | "using_declaration" => {
+            ExportDeclarationKind::Bindings
+        }
+        "enum_declaration"
+        | "type_alias_declaration"
+        | "internal_module"
+        | "module"
+        | "import_alias" => ExportDeclarationKind::Named,
+        "ambient_declaration" => ExportDeclarationKind::Ambient,
+        _ => return None,
+    })
+}
+
 fn visit_export_statement(node: Node<'_>, source: &str, index: &mut ExportIndex) {
     // `export_clause` and `namespace_export` are direct named children, NOT accessible
     // via a `clause` field — find them by iterating named children.
@@ -3576,6 +3686,31 @@ fn visit_export_statement(node: Node<'_>, source: &str, index: &mut ExportIndex)
                         imported_name,
                     },
                 );
+            }
+        } else if let Some(namespace) = node
+            .named_children(&mut node.walk())
+            .find(|c| c.kind() == "namespace_export")
+        {
+            let name = namespace
+                .named_children(&mut namespace.walk())
+                .find(|child| !child.is_extra())
+                .and_then(|name| {
+                    if name.kind() == "string" {
+                        js_ts_string_literal_value(name, source)
+                    } else {
+                        Some(slice(name, source).to_string())
+                    }
+                })
+                .or_else(|| {
+                    namespace
+                        .children(&mut namespace.walk())
+                        .any(|child| child.kind() == "default")
+                        .then(|| "default".to_string())
+                });
+            if let Some(name) = name {
+                index
+                    .exports_by_name
+                    .insert(name, ExportEntry::ReexportedModule { module_specifier });
             }
         } else {
             // No clause => `export * from "..."`.
@@ -3618,13 +3753,23 @@ fn visit_export_statement(node: Node<'_>, source: &str, index: &mut ExportIndex)
         .children(&mut node.walk())
         .any(|child| !child.is_named() && slice(child, source) == "default");
 
-    if let Some(declaration) = node.child_by_field_name("declaration") {
-        match declaration.kind() {
-            "class_declaration"
-            | "abstract_class_declaration"
-            | "interface_declaration"
-            | "function_declaration"
-            | "function_signature" => {
+    if let Some(mut declaration) = node.child_by_field_name("declaration") {
+        // The grammar nests repeated modifiers (`declare declare const x`), so
+        // unwrap every ambient layer.
+        while declaration.kind() == "ambient_declaration" {
+            let Some(inner) = declaration
+                .named_children(&mut declaration.walk())
+                .find(|child| export_declaration_kind(child.kind()).is_some())
+            else {
+                // An ambient global augmentation has no declaration to export.
+                return;
+            };
+            declaration = inner;
+        }
+        match export_declaration_kind(declaration.kind())
+            .unwrap_or_else(|| panic!("unexpected export declaration kind: {}", declaration.kind()))
+        {
+            ExportDeclarationKind::CallableOrClass => {
                 if let Some(name_node) = declaration.child_by_field_name("name") {
                     let name = slice(name_node, source).to_string();
                     if !name.is_empty() {
@@ -3635,14 +3780,15 @@ fn visit_export_statement(node: Node<'_>, source: &str, index: &mut ExportIndex)
                                     local_name: Some(name.clone()),
                                 },
                             );
+                        } else {
+                            index
+                                .exports_by_name
+                                .insert(name.clone(), ExportEntry::Local { local_name: name });
                         }
-                        index
-                            .exports_by_name
-                            .insert(name.clone(), ExportEntry::Local { local_name: name });
                     }
                 }
             }
-            "lexical_declaration" | "variable_declaration" => {
+            ExportDeclarationKind::Bindings => {
                 let mut cursor = declaration.walk();
                 for declarator in declaration.named_children(&mut cursor) {
                     if declarator.kind() != "variable_declarator" {
@@ -3651,17 +3797,35 @@ fn visit_export_statement(node: Node<'_>, source: &str, index: &mut ExportIndex)
                     let Some(name_node) = declarator.child_by_field_name("name") else {
                         continue;
                     };
-                    let name = slice(name_node, source).to_string();
-                    if name.is_empty() {
-                        continue;
+                    for binder in pattern_binder_identifiers(name_node) {
+                        let name = slice(binder, source).to_string();
+                        index
+                            .exports_by_name
+                            .insert(name.clone(), ExportEntry::Local { local_name: name });
                     }
-                    index
-                        .exports_by_name
-                        .insert(name.clone(), ExportEntry::Local { local_name: name });
                 }
             }
-            "enum_declaration" | "type_alias_declaration" | "internal_module" => {
-                if let Some(name_node) = declaration.child_by_field_name("name") {
+            ExportDeclarationKind::Named => {
+                if let Some(name_node) = declaration.child_by_field_name("name").or_else(|| {
+                    (declaration.kind() == "import_alias")
+                        .then(|| {
+                            declaration
+                                .named_children(&mut declaration.walk())
+                                .find(|child| !child.is_extra())
+                        })
+                        .flatten()
+                }) {
+                    // `namespace A.B {}` binds only the outer name `A`.
+                    let mut name_node = name_node;
+                    while matches!(name_node.kind(), "nested_identifier" | "member_expression") {
+                        let Some(object) = name_node
+                            .child_by_field_name("object")
+                            .or_else(|| name_node.named_child(0))
+                        else {
+                            break;
+                        };
+                        name_node = object;
+                    }
                     let name = slice(name_node, source).to_string();
                     if !name.is_empty() {
                         index
@@ -3670,13 +3834,7 @@ fn visit_export_statement(node: Node<'_>, source: &str, index: &mut ExportIndex)
                     }
                 }
             }
-            _ if is_default => {
-                let local_name = local_export_name(declaration, source);
-                index
-                    .exports_by_name
-                    .insert("default".to_string(), ExportEntry::Default { local_name });
-            }
-            _ => {}
+            ExportDeclarationKind::Ambient => unreachable!("ambient layers are unwrapped above"),
         }
         return;
     }
@@ -3696,9 +3854,193 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    #[hardwon(
+        "#18300: destructured exports collapsed binders and namespace reexports became stars"
+    )]
+    fn export_statement_facts_cover_declarations() {
+        for (source, javascript, names) in [
+            (
+                "export const {a, b: c, ...rest} = x; export let [d, e = 1, ...tail] = x; export function* gen() {} export declare const v: number; export declare function f(): void; export declare class C {} export declare enum E { X } export declare namespace N {} export declare declare const dd: number; export namespace Outer.Inner {} export namespace X.Y.Z {} export declare namespace API.V1 { interface Item {} } export import /* api */ A = B.C; export * as /* api */ ns from './m';",
+                false,
+                vec![
+                    "a", "c", "rest", "d", "e", "tail", "gen", "v", "f", "C", "E", "N", "dd",
+                    "Outer", "X", "API", "A", "ns",
+                ],
+            ),
+            (
+                "export using resource = acquire(); export * as /* api */ ns from './m'; export * as default from './m';",
+                true,
+                vec!["resource", "ns", "default"],
+            ),
+        ] {
+            let tree = if javascript {
+                crate::test_support::parse_javascript(source)
+            } else {
+                crate::test_support::parse_typescript(source)
+            };
+            assert!(
+                !tree.root_node().has_error(),
+                "{}",
+                tree.root_node().to_sexp()
+            );
+            let mut exports = ExportIndex::empty();
+            for node in tree
+                .root_node()
+                .named_children(&mut tree.root_node().walk())
+            {
+                visit_export_statement(node, source, &mut exports);
+            }
+            for name in names {
+                assert!(
+                    exports.exports_by_name.contains_key(name),
+                    "missing {name}: {:?}; tree {}",
+                    exports.exports_by_name,
+                    tree.root_node().to_sexp()
+                );
+            }
+            assert!(
+                matches!(exports.exports_by_name.get("ns"), Some(ExportEntry::ReexportedModule { module_specifier }) if module_specifier == "./m")
+            );
+            assert!(exports.reexport_stars.is_empty());
+            assert!(
+                exports
+                    .exports_by_name
+                    .keys()
+                    .all(|name| !name.contains("/*")),
+                "comment selected as export name: {:?}",
+                exports.exports_by_name
+            );
+            assert!(
+                !exports.exports_by_name.contains_key("API.V1")
+                    && !exports.exports_by_name.contains_key("Outer.Inner")
+                    && !exports.exports_by_name.contains_key("X.Y")
+                    && !exports.exports_by_name.contains_key("X.Y.Z"),
+                "dotted namespace exported under its full name: {:?}",
+                exports.exports_by_name
+            );
+        }
+    }
+
+    #[test]
+    fn named_default_declarations_export_only_default() {
+        for source in [
+            "export default function f() {}",
+            "export default class C {}",
+        ] {
+            let tree = crate::test_support::parse_typescript(source);
+            assert!(!tree.root_node().has_error());
+            let mut exports = ExportIndex::empty();
+            visit_export_statement(
+                tree.root_node().named_child(0).unwrap(),
+                source,
+                &mut exports,
+            );
+            assert_eq!(exports.exports_by_name.len(), 1);
+            assert!(matches!(
+                exports.exports_by_name.get("default"),
+                Some(ExportEntry::Default {
+                    local_name: Some(_)
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn export_declaration_kinds_cover_pinned_grammars() {
+        for json in [
+            tree_sitter_javascript::NODE_TYPES,
+            tree_sitter_typescript::TYPESCRIPT_NODE_TYPES,
+            tree_sitter_typescript::TSX_NODE_TYPES,
+        ] {
+            let nodes: serde_json::Value = serde_json::from_str(json).unwrap();
+            let declaration = nodes
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["type"] == "declaration")
+                .unwrap();
+            for subtype in declaration["subtypes"].as_array().unwrap() {
+                let kind = subtype["type"].as_str().unwrap();
+                assert!(
+                    export_declaration_kind(kind).is_some(),
+                    "unhandled export declaration: {kind}"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[hardwon("#4271: abstract class member reads lacked class-scoped alias identity (c2138)")]
     fn abstract_class_member_read_resolves_through_same_class_receiver_alias() {
         let source = "abstract class Owner {\n  read() {\n    const local = this.member = {};\n    local.target = 1;\n    return this.member.target;\n  }\n}\n";
+        let tree = crate::test_support::parse_typescript(source);
+        let root = tree.root_node();
+        let mut nodes = vec![root];
+        let mut definition_property = None;
+        let mut reference = None;
+        while let Some(node) = nodes.pop() {
+            if node.kind() == "assignment_expression"
+                && let Some(left) = node.child_by_field_name("left")
+                && left.kind() == "member_expression"
+                && left
+                    .child_by_field_name("object")
+                    .is_some_and(|object| slice(object, source) == "local")
+                && let Some(property) = left.child_by_field_name("property")
+                && slice(property, source) == "target"
+            {
+                definition_property = Some(property);
+            }
+            if node.kind() == "member_expression"
+                && node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "return_statement")
+                && node
+                    .child_by_field_name("property")
+                    .is_some_and(|property| slice(property, source) == "target")
+            {
+                reference = Some(node);
+            }
+            let mut cursor = node.walk();
+            nodes.extend(node.named_children(&mut cursor));
+        }
+
+        let definition_property = definition_property.expect("target property definition");
+        let target_range = Range {
+            start_byte: definition_property.start_byte(),
+            end_byte: definition_property.end_byte(),
+            start_line: definition_property.start_position().row,
+            end_line: definition_property.end_position().row,
+        };
+        let lexical_bindings = JsTsLexicalBindingIndex::build(root, source);
+        let definitions = collect_local_property_definitions(
+            root,
+            source,
+            &[target_range],
+            "target",
+            &lexical_bindings,
+            None,
+        );
+        assert_eq!(definitions.len(), 1);
+
+        let reference = reference.expect("abstract class member reference");
+        let object = reference
+            .child_by_field_name("object")
+            .expect("member receiver");
+        let property = reference
+            .child_by_field_name("property")
+            .expect("member name");
+        assert!(local_property_read_matches(
+            object,
+            property,
+            source,
+            &lexical_bindings,
+            &definitions,
+        ));
+    }
+    #[test]
+    #[hardwon("#19158: a comment inside a parenthesized chained assignment hid receiver aliases")]
+    fn commented_chained_assignment_preserves_receiver_alias() {
+        let source = "abstract class Owner {\n  read() {\n    const local = (/* c */ this.member = {});\n    local.target = 1;\n    return this.member.target;\n  }\n}\n";
         let tree = crate::test_support::parse_typescript(source);
         let root = tree.root_node();
         let mut nodes = vec![root];

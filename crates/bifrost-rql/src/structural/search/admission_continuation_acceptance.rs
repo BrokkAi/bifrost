@@ -1,4 +1,5 @@
 //! Real continuation suffix refusal must preserve its typed envelope.
+use super::units::PrefixPayloadExt;
 use super::*;
 use crate::analyzer::AnalyzerConfig;
 use crate::structural::search::admission_acceptance::HeldPressure;
@@ -12,6 +13,28 @@ struct PressureSuffix<F> {
     finalizer: F,
     owner: RetentionBudget,
     held: Rc<RefCell<Option<HeldPressure>>>,
+}
+
+struct ReceiptOnlySuffix<F>(F);
+
+impl<F: QueryRowsFinalizer> QueryRowsFinalizer for ReceiptOnlySuffix<F> {
+    type Output = F::Output;
+
+    fn unexecuted(self, result: DetailedCodeQueryResult) -> Self::Output {
+        self.0.unexecuted(result)
+    }
+
+    fn finish(
+        self,
+        mut rows: ExecutedQueryRows<'_>,
+        context: QueryFinalizationContext<'_, '_>,
+    ) -> Self::Output {
+        assert!(matches!(rows.execution.gap_receipt, GapReceipt::NoGap));
+        assert!(!rows.execution.is_truncated());
+        rows.execution.gap_receipt =
+            GapReceipt::Gap(brokk_bifrost_rql_api::GapAttribution::Unknown);
+        self.0.finish(rows, context)
+    }
 }
 
 impl<F: QueryRowsFinalizer> QueryRowsFinalizer for PressureSuffix<F> {
@@ -77,7 +100,13 @@ where
             );
             assert_eq!(prefix.completion, CodeQueryCompletion::Complete);
             assert!(prefix.reads_closed && !prefix.reads.is_empty());
-            assert!(prefix.operands.iter().all(|operand| !operand.is_empty()));
+            assert!(
+                prefix
+                    .payload()
+                    .operands
+                    .iter()
+                    .all(|operand| !operand.is_empty())
+            );
             prefix
         })
         .collect::<Vec<_>>();
@@ -118,6 +147,7 @@ where
         .diagnostics
         .push(advisory);
     continue_intersect_prefix_with_finalizer(
+        crate::engine_impl::test_backend_access(),
         workspace.analyzer(),
         &flow,
         Some(workspace),
@@ -231,4 +261,35 @@ fn real_continuation_suffix_keeps_presentation_refusal_and_prefix_diagnostics() 
     assert!(merged.items.len() >= 2);
     assert_eq!(merged.completion(), CodeQueryCompletion::Complete);
     held.borrow_mut().take().unwrap().assert_refund();
+}
+
+#[test]
+#[hardwon("#6522: a continuation cannot discard a receipt-only suffix gap")]
+fn detailed_and_selector_continuations_preserve_receipt_only_suffix_gap() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("app.py", "def sink(value):\n    return value\ndef use():\n    sink(\"first\")\n    sink(\"second\")\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(r#"(call-arguments (call-argument-groups (call-shape
+        (intersect (union (call :callee "sink") (filter :where ((name eq "absent")) (call :callee "sink")))
+                   (call :callee "sink")))))"#).unwrap();
+    let detailed = run_suffix(&workspace, &query, ReceiptOnlySuffix(PresentQueryRows));
+    let selector = run_suffix(&workspace, &query, ReceiptOnlySuffix(ProjectSelectorRows));
+    assert!(matches!(
+        detailed.completion,
+        CodeQueryCompletion::Incomplete { .. }
+    ));
+    assert_eq!(detailed.completion, selector.completion);
+    let detailed = detailed.into_merged_rows(&query);
+    let selector = selector.into_merged_rows(&query);
+    assert_eq!(detailed.gap_receipt, selector.gap_receipt);
+    assert_eq!(
+        detailed.gap_receipt,
+        GapReceipt::Gap(brokk_bifrost_rql_api::GapAttribution::Unknown)
+    );
+    assert!(matches!(
+        detailed.completion(),
+        CodeQueryCompletion::Incomplete { .. }
+    ));
+    assert_eq!(detailed.completion(), selector.completion());
 }

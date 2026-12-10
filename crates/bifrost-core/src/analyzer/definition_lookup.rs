@@ -200,6 +200,104 @@ pub enum RelationalDefinitionValue {
     CallableFacts(Vec<RelationalCallableFact>),
 }
 
+impl crate::retention_budget::RetainedBytes for RelationalName {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.prefix.retained_heap_bytes())
+            .saturating_add(self.tail.retained_heap_bytes())
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for RelationalDefinitionQuery {
+    fn retained_bytes(&self) -> usize {
+        use crate::allocation_size::allocation_size;
+        let extra = match self {
+            Self::StructuralMembers { identifier } | Self::VisibleMembers { identifier } => {
+                allocation_size(identifier.capacity())
+            }
+            Self::Identifier { file } | Self::IdentifierPrefix { file } => {
+                file.as_ref().map_or(0, |f| {
+                    f.retained_bytes()
+                        .saturating_sub(std::mem::size_of::<ProjectFile>())
+                })
+            }
+            Self::PackageTypes { simple_name } => allocation_size(simple_name.capacity()),
+            Self::ExactName
+            | Self::NormalizedName
+            | Self::StructuralChildren
+            | Self::PackageTypesInPackage
+            | Self::PackageRelation(_)
+            | Self::CallableFacts => 0,
+        };
+        std::mem::size_of::<Self>().saturating_add(extra)
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for RelationalDefinitionQuestion {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.name
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<RelationalName>()),
+            )
+            .saturating_add(
+                self.query
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<RelationalDefinitionQuery>()),
+            )
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for RelationalCallableFact {
+    fn retained_bytes(&self) -> usize {
+        use crate::allocation_size::allocation_size;
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.declaration
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<CodeUnit>()),
+            )
+            .saturating_add(allocation_size(self.signature.capacity()))
+            .saturating_add(self.metadata.as_ref().map_or(0, |meta| {
+                meta.estimated_retained_bytes()
+                    .saturating_sub(std::mem::size_of::<SignatureMetadata>())
+            }))
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for PackageRelationValue {
+    fn retained_bytes(&self) -> usize {
+        let extra = match self {
+            Self::Exists(_) => 0,
+            Self::Files(files) => files
+                .retained_bytes()
+                .saturating_sub(std::mem::size_of::<Vec<ProjectFile>>()),
+            Self::Packages(packages) => packages
+                .retained_bytes()
+                .saturating_sub(std::mem::size_of::<Vec<String>>()),
+        };
+        std::mem::size_of::<Self>().saturating_add(extra)
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for RelationalDefinitionValue {
+    fn retained_bytes(&self) -> usize {
+        let extra = match self {
+            Self::Definitions(units) => units
+                .retained_bytes()
+                .saturating_sub(std::mem::size_of::<Vec<CodeUnit>>()),
+            Self::PackageRelation(value) => value
+                .retained_bytes()
+                .saturating_sub(std::mem::size_of::<PackageRelationValue>()),
+            Self::CallableFacts(facts) => facts
+                .retained_bytes()
+                .saturating_sub(std::mem::size_of::<Vec<RelationalCallableFact>>()),
+        };
+        std::mem::size_of::<Self>().saturating_add(extra)
+    }
+}
+
 /// Read-only answers visible during one replayable resolution frontier.
 ///
 /// An implementation returns the query shape's empty value while recording an
@@ -344,7 +442,10 @@ pub struct RelationalDefinitionResult {
 
 /// A store failure that is impossible to construct without useful context.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RelationalBatchError(String);
+pub struct RelationalBatchError {
+    message: String,
+    proof_stop: Option<crate::analyzer::query_read_incomplete::ProviderProofStop>,
+}
 
 impl RelationalBatchError {
     pub fn new(message: impl Into<String>) -> Self {
@@ -353,11 +454,32 @@ impl RelationalBatchError {
             !message.trim().is_empty(),
             "a relational batch failure must explain the failure"
         );
-        Self(message)
+        Self {
+            message,
+            proof_stop: None,
+        }
+    }
+
+    pub fn proof_stopped(
+        stop: crate::analyzer::query_read_incomplete::ProviderProofStop,
+        message: impl Into<String>,
+    ) -> Self {
+        let mut error = Self::new(message);
+        error.proof_stop = Some(stop);
+        error
+    }
+
+    pub fn proof_stop(&self) -> Option<crate::analyzer::query_read_incomplete::ProviderProofStop> {
+        self.proof_stop
+    }
+
+    pub fn with_context(mut self, context: impl AsRef<str>) -> Self {
+        self.message = format!("{}: {}", context.as_ref(), self.message);
+        self
     }
 
     pub fn message(&self) -> &str {
-        &self.0
+        &self.message
     }
 }
 

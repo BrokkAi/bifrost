@@ -12,9 +12,13 @@ use crate::analyzer::resolution::ResolutionCompletionAccumulator;
 use brokk_bifrost_core::analyzer::resolution_facts::{
     ResolutionGapKind, ResolutionMemberKind, ResolutionScopeId,
 };
+pub use brokk_bifrost_resolution::operation::rust::{
+    RustReverseConfirmation, RustRowBindingCandidates,
+};
 use rusqlite::{OptionalExtension, params};
 use std::sync::OnceLock;
 
+pub(crate) mod inactive;
 mod retained;
 use super::reverse::{ReverseBlobControl, execute_reverse_blobs, execute_reverse_partitions};
 
@@ -54,28 +58,12 @@ CROSS JOIN main.resolution_unit_summary_members AS candidate
 CROSS JOIN selected_rust_unit_summaries AS owner
   ON owner.summary_id=candidate.summary_id
 -- Rust-only derived-from blob until #11183 M3 converts Rust child rows
-CROSS JOIN main.rust_resolution_unit_summary_exports AS exports
-  INDEXED BY rust_resolution_unit_summary_exports_declaration
+CROSS JOIN main.rust_resolution_unit_summary_exports_surface AS exports
+  INDEXED BY rust_resolution_unit_summary_exports_surface_declaration
   ON exports.summary_id=candidate.summary_id
  AND exports.declaration_member_ordinal=candidate.member_ordinal
- AND exports.declaration_site=export_bridge.source_site
+ AND exports.declaration_site_surface_ordinal=(SELECT surface_ordinal FROM temp.surface_dense WHERE blob_id=?1 AND id_space=0 AND dense_id=export_bridge.source_site)
  AND exports.origin='declaration'
-LEFT JOIN main.resolution_unit_summary_exports AS shared_export
-  INDEXED BY resolution_unit_summary_exports_surface_lookup
-  ON shared_export.summary_id=owner.summary_id
- AND shared_export.declaration_member_ordinal=(
-     SELECT min(shared_member.member_ordinal)
-     FROM main.resolution_unit_summary_members AS shared_member
-     WHERE shared_member.summary_id=candidate.summary_id
-       AND shared_member.blob_id=candidate.blob_id)
- AND shared_export.site_surface_ordinal=(
-     SELECT export_site.surface_ordinal
-     FROM temp.surface_dense AS export_site
-     WHERE export_site.blob_id=?1 AND export_site.id_space=0
-       AND export_site.dense_id=export_bridge.source_site)
- AND shared_export.identity_id=exports.identity_id
- AND shared_export.namespace=exports.namespace
- AND shared_export.target_kind='own'
 CROSS JOIN resolution_semantic_sites AS sites
   ON sites.blob_id=?1
  AND sites.source_site=export_bridge.source_site
@@ -83,7 +71,6 @@ CROSS JOIN resolution_semantic_sites AS sites
 WHERE export_bridge.blob_id=?1
   AND exports.namespace='type' AND exports.name=?2
   AND export_bridge.source_site<>?3
-  AND (exports.visibility<>'public' OR shared_export.identity_id IS NOT NULL)
 "#;
 #[doc(hidden)]
 pub const BASE_TARGET_ACTIVATION_SQL: &str = r#"
@@ -270,24 +257,44 @@ ORDER BY roots.rel_path, owner.unit_key, owner.summary_id,
 /// Both seeks are covering: `resolution_semantic_sites` is keyed by
 /// `(blob_id, source_site)` and by `(blob_id, semantic_role, semantic_key)`,
 /// and `resolution_member_owner_properties` by `(blob_id,
-/// definition_semantic_key, ..)`. A member with no owner row answers nothing,
-/// which is the ordinary case for a free item.
-pub(crate) const MEMBER_OWNER_SITE_SQL: &str = "SELECT DISTINCT owner_site.source_site \
- FROM resolution_semantic_sites AS member_site \
- CROSS JOIN resolution_member_owner_properties AS owner \
-  ON owner.blob_id=member_site.blob_id AND owner.definition_semantic_key=member_site.semantic_key \
- CROSS JOIN resolution_semantic_sites AS owner_site \
-  ON owner_site.blob_id=owner.blob_id \
-  AND owner_site.semantic_role='definition' \
-  AND owner_site.semantic_key=owner.owner_definition_semantic_key \
- WHERE member_site.blob_id=?1 AND member_site.source_site=?2 \
-  AND member_site.semantic_role='definition'";
-
-/// Selected rename sites together with the frontier's request-local evidence.
-pub type RustRowBindingCandidates = (
-    Vec<(PathBuf, SelectedSemanticLocator)>,
-    crate::analyzer::resolution::ResolutionCompletion,
-);
+/// definition_semantic_key, ..)`. A null owner preserves the distinction
+/// between a free item or inherent method and an owned trait member; the
+/// separate boolean admits only structurally inherent workspace items.
+pub(crate) const MEMBER_OWNER_SITE_SQL: &str = r#"SELECT DISTINCT owner_site.source_site,
+ EXISTS(
+  SELECT 1 FROM source_native_declaration_bridges bridge
+  JOIN source_declarations declaration ON declaration.blob_id=bridge.blob_id AND declaration.declaration_id=bridge.declaration_id
+  JOIN source_rust_declaration_properties property ON property.blob_id=declaration.blob_id AND property.declaration_id=declaration.declaration_id
+  JOIN source_rust_item_body_children child ON child.blob_id=declaration.blob_id AND child.declaration_id=declaration.declaration_id
+  JOIN source_rust_impl_items impl ON impl.blob_id=child.blob_id AND impl.declaration_id=child.owner_declaration_id
+  JOIN source_declarations impl_declaration ON impl_declaration.blob_id=impl.blob_id AND impl_declaration.declaration_id=impl.declaration_id
+  JOIN source_rust_item_contexts context ON context.blob_id=impl.blob_id AND context.occurrence_id=impl.context_occurrence_id
+  LEFT JOIN source_rust_item_contexts parent ON parent.blob_id=context.blob_id AND parent.occurrence_id=context.parent_occurrence_id
+  JOIN source_rust_item_syntax syntax ON syntax.blob_id=impl_declaration.blob_id AND syntax.occurrence_id=impl_declaration.occurrence_id
+  WHERE bridge.blob_id=member_site.blob_id AND bridge.source_site=member_site.source_site
+    AND declaration.provenance=0 AND impl_declaration.provenance=0
+    AND property.nearest_declaration_boundary=2 AND property.trait_impl_member=0
+    AND context.provenance=0
+    AND (context.context_kind=0 OR (context.context_kind=6 AND parent.context_kind=1 AND parent.provenance=0))
+    AND impl.trait_type_occurrence_id IS NULL AND impl.target_type_occurrence_id IS NOT NULL
+    AND impl.body_occurrence_id IS NOT NULL AND syntax.has_error=0
+    AND (SELECT COUNT(*) FROM source_rust_item_body_children siblings
+         JOIN source_rust_impl_items other ON other.blob_id=siblings.blob_id AND other.declaration_id=siblings.owner_declaration_id
+         WHERE siblings.blob_id=declaration.blob_id AND siblings.declaration_id=declaration.declaration_id)=1
+    AND EXISTS(SELECT 1 FROM source_declaration_units own
+        WHERE own.blob_id=declaration.blob_id AND own.declaration_id=declaration.declaration_id)
+    AND NOT EXISTS(SELECT 1 FROM source_declaration_units own
+        JOIN source_declaration_units duplicate ON duplicate.blob_id=own.blob_id AND duplicate.unit_key=own.unit_key
+        WHERE own.blob_id=declaration.blob_id AND own.declaration_id=declaration.declaration_id
+          AND duplicate.declaration_id<>own.declaration_id)
+ )
+ FROM resolution_semantic_sites AS member_site
+ LEFT JOIN resolution_member_owner_properties AS owner
+  ON owner.blob_id=member_site.blob_id AND owner.definition_semantic_key=member_site.semantic_key
+ LEFT JOIN resolution_semantic_sites AS owner_site
+  ON owner_site.blob_id=owner.blob_id AND owner_site.semantic_role='definition'
+  AND owner_site.semantic_key=owner.owner_definition_semantic_key
+ WHERE member_site.blob_id=?1 AND member_site.source_site=?2 AND member_site.semantic_role='definition'"#;
 
 pub use super::reverse_nomination::ReverseCandidateSet as RustReverseCandidateSet;
 use super::reverse_nomination::{
@@ -346,33 +353,16 @@ CROSS JOIN temp.rust_unit_summary_placements AS placement
   ON placement.summary_id=owner.summary_id
  AND placement.member_ordinal=candidate.member_ordinal
 -- Rust-only derived-from blob until #11183 M3 converts Rust child rows
-CROSS JOIN main.rust_resolution_unit_summary_exports AS exports
-  INDEXED BY rust_resolution_unit_summary_exports_declaration
+CROSS JOIN main.rust_resolution_unit_summary_exports_surface AS exports
+  INDEXED BY rust_resolution_unit_summary_exports_surface_declaration
   ON exports.summary_id=candidate.summary_id
  AND exports.declaration_member_ordinal=candidate.member_ordinal
- AND exports.declaration_site=export_bridge.source_site
+ AND exports.declaration_site_surface_ordinal=(SELECT surface_ordinal FROM temp.surface_dense WHERE blob_id=?1 AND id_space=0 AND dense_id=export_bridge.source_site)
  AND exports.module_path=placement.module_path
  AND exports.origin='declaration'
-LEFT JOIN main.resolution_unit_summary_exports AS shared_export
-  INDEXED BY resolution_unit_summary_exports_surface_lookup
-  ON shared_export.summary_id=owner.summary_id
- AND shared_export.declaration_member_ordinal=(
-     SELECT min(shared_member.member_ordinal)
-     FROM main.resolution_unit_summary_members AS shared_member
-     WHERE shared_member.summary_id=candidate.summary_id
-       AND shared_member.blob_id=candidate.blob_id)
- AND shared_export.site_surface_ordinal=(
-     SELECT export_site.surface_ordinal
-     FROM temp.surface_dense AS export_site
-     WHERE export_site.blob_id=?1 AND export_site.id_space=0
-       AND export_site.dense_id=export_bridge.source_site)
- AND shared_export.identity_id=exports.identity_id
- AND shared_export.namespace=exports.namespace
- AND shared_export.target_kind='own'
 WHERE export_bridge.blob_id=?1
   AND exports.namespace IN ('type','value') AND exports.name=?2
   AND export_bridge.source_site<>?3
-  AND (exports.visibility<>'public' OR shared_export.identity_id IS NOT NULL)
 "#;
 #[doc(hidden)]
 pub const IMPORTS_SQL: &str = "SELECT DISTINCT sources.blob_id, route.bound_name, CASE WHEN sources.blob_id=bound_member.blob_id THEN route.binder_scope END, owner.summary_id, owner.unit_key, route.module_path FROM main.rust_resolution_unit_summary_import_routes AS route INDEXED BY rust_resolution_unit_summary_import_routes_target_identity CROSS JOIN selected_rust_unit_summaries AS owner ON owner.summary_id=route.summary_id CROSS JOIN main.resolution_unit_summary_members AS bound_member ON bound_member.summary_id=route.summary_id AND bound_member.member_ordinal=route.member_ordinal CROSS JOIN temp.rust_unit_summary_placements AS placement ON placement.summary_id=route.summary_id AND placement.module_path=route.module_path CROSS JOIN main.resolution_unit_summary_members AS sources ON sources.summary_id=placement.summary_id AND sources.member_ordinal=placement.member_ordinal WHERE route.target_unit_key=?1 AND route.target_module_path=?2 AND route.target_name=?3 AND route.namespace=?4";
@@ -409,29 +399,74 @@ CROSS JOIN selected_rust_unit_members AS members
 WHERE target.blob_id=?1
 "#;
 const TEXTUAL_MACRO_INVOCATION_RANGES_SQL: &str = "SELECT selected.persisted_relative_path, invocation.start_byte, invocation.macro_name FROM source_rust_macro_invocations AS invocation CROSS JOIN temp.selected_resolution_mounts AS selected ON selected.blob_id=invocation.blob_id WHERE invocation.blob_id=?1 AND invocation.macro_name=?2 AND selected.storage_language='rust'";
-// The target and authority form one range seek. Resolve coverage once before
-// entering the reverse exposure loop.
+// Seek distinct product digests on the target index, then probe selections by
+// digest. Only selected products have their endpoint range read. Work grows
+// with distinct retained digests and selected products/endpoints, not with the
+// number of endpoints in an unselected product. This stays one streaming SQL
+// statement so the normal read progress and cancellation machinery applies.
 #[doc(hidden)]
 pub const ROOT_REFERENCES_SQL: &str = r#"
+WITH RECURSIVE products(digest) AS (
+ SELECT (SELECT min(r.authority_digest)
+         FROM main.rust_placement_root_routes r INDEXED BY rust_placement_root_routes_target
+         WHERE r.target_unit_key=?1 AND r.target_module_path=?2 AND r.target_name=?3)
+ UNION ALL
+ SELECT (SELECT min(r.authority_digest)
+         FROM main.rust_placement_root_routes r INDEXED BY rust_placement_root_routes_target
+         WHERE r.target_unit_key=?1 AND r.target_module_path=?2 AND r.target_name=?3
+          AND r.authority_digest>products.digest)
+ FROM products WHERE digest IS NOT NULL
+)
 SELECT route.blob_id, route.reference_source_site
-FROM main.rust_placement_root_routes AS route
- INDEXED BY rust_placement_root_routes_target
+FROM products
+CROSS JOIN temp.selected_rust_base_root_route_coverage AS coverage
+ ON coverage.authority_digest=?4 AND coverage.derivation_identity=?5
+CROSS JOIN main.rust_placement_root_route_selections AS selection
+ INDEXED BY rust_placement_root_route_selections_digest
+ ON selection.product_digest=products.digest AND selection.workspace_id=coverage.workspace_id
+ AND selection.lang='rust' AND selection.generation=coverage.generation
+ AND selection.valid_from<=coverage.revision
+ AND (selection.valid_until IS NULL OR coverage.revision<selection.valid_until)
+CROSS JOIN main.rust_placement_root_routes AS route INDEXED BY rust_placement_root_routes_target
+ ON route.target_unit_key=?1 AND route.target_module_path=?2 AND route.target_name=?3
+ AND route.authority_digest=selection.product_digest AND route.summary_id=selection.summary_id
+ AND route.rel_path=selection.rel_path AND route.blob_id=selection.blob_id
+CROSS JOIN temp.selected_rust_unit_summaries AS owner
+ ON owner.summary_id=selection.summary_id AND owner.unit_key=selection.unit_key
 CROSS JOIN main.rust_placement_root_route_seals AS seal
- ON seal.summary_id=route.summary_id AND seal.rel_path=route.rel_path
- AND seal.blob_id=route.blob_id AND seal.authority_digest=route.authority_digest
+ ON seal.summary_id=selection.summary_id AND seal.rel_path=selection.rel_path
+ AND seal.blob_id=selection.blob_id AND seal.authority_digest=selection.product_digest
  AND seal.derivation_identity=?5
 CROSS JOIN main.resolution_unit_summary_members AS member
  ON member.summary_id=route.summary_id AND member.member_ordinal=route.member_ordinal
  AND member.rel_path=route.rel_path
-WHERE route.target_unit_key=?1 AND route.target_module_path=?2
- AND route.target_name=?3 AND route.authority_digest=?4
- AND EXISTS(SELECT 1 FROM temp.selected_rust_unit_summaries AS owner
-   WHERE owner.summary_id=route.summary_id)
+WHERE products.digest IS NOT NULL
  AND EXISTS(SELECT 1 FROM temp.selected_resolution_mounts AS mount
    INDEXED BY selected_resolution_mounts_blob_ordinal
    WHERE mount.blob_id=route.blob_id AND mount.storage_language='rust'
      AND mount.persisted_relative_path=route.rel_path)
 "#;
+fn read_root_references(
+    conn: &rusqlite::Connection,
+    key: &[u8],
+    module: &str,
+    spelling: &str,
+    authority: &[u8; 32],
+    derivation: &[u8; 32],
+    cancellation: &CancellationToken,
+) -> Result<Option<Vec<(i64, u32)>>> {
+    super::super::resolution::read_resolution_statement(conn, cancellation, |conn| {
+        let mut query = conn.prepare_cached(ROOT_REFERENCES_SQL)?;
+        let rows = query
+            .query_map(
+                params![key, module, spelling, authority, derivation],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u32>(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(rows))
+    })
+}
+
 /// Which selected Rust blobs carry a reference that looks one shared identity
 /// up. This is the tier-1 discovery half of every cross-blob reverse question:
 /// the blobs it names then answer from their own interiors.
@@ -574,6 +609,59 @@ struct GapCandidateSites {
 /// on the target and the request's admission, not on the references that
 /// confirmation later accounts for, and the gap query is asked twice per
 /// target. The caller releases them when the target is done.
+pub(crate) const GAP_CANDIDATE_MOUNTS_SQL: &str =
+    "SELECT DISTINCT host FROM temp.selected_rust_reverse_gap_sites WHERE target_key=?1";
+
+/// Reverse reads consult reason closure before any forward lookup has run.
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+fn decide_gap_candidate_helpers(
+    selected: &SelectedResolutionOperation<'_, '_>,
+    sites: &GapCandidateSites,
+    target: &CodeUnit,
+    cancellation: &CancellationToken,
+) -> Result<String> {
+    let mounts = selected
+        .ready
+        .inventory
+        .connection()
+        .prepare_cached(GAP_CANDIDATE_MOUNTS_SQL)?
+        .query_map([sites.key], |row| row.get::<_, u32>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    selected
+        .ready
+        .inventory
+        .decide_derive_helpers_of_mounts(mounts.iter().copied(), cancellation)?;
+    // Keep this exhaustive: each new target kind needs an explicit namespace
+    // decision before it can consume a non-Macro placement proof (#15855).
+    match target.kind() {
+        brokk_bifrost_core::analyzer::model::CodeUnitType::Class
+        | brokk_bifrost_core::analyzer::model::CodeUnitType::Module
+        | brokk_bifrost_core::analyzer::model::CodeUnitType::Function
+        | brokk_bifrost_core::analyzer::model::CodeUnitType::Field => {}
+        brokk_bifrost_core::analyzer::model::CodeUnitType::Macro
+        | brokk_bifrost_core::analyzer::model::CodeUnitType::FileScope => {
+            return Ok("[]".to_owned());
+        }
+    }
+    let Some(proofs) = selected
+        .ready
+        .inventory
+        .active_placed_module_boundaries_of_mounts(mounts, cancellation)?
+    else {
+        return Ok("[]".to_owned());
+    };
+    let keys = proofs
+        .into_iter()
+        .map(|proof| {
+            crate::analyzer::store::resolution_stage::codec::encode_semantic(SemanticId::local(
+                proof.mount,
+                proof.reason,
+            ))
+        })
+        .collect::<Vec<_>>();
+    Ok(serde_json::to_string(&keys).expect("non-macro placement reasons serialize"))
+}
+
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 fn materialize_gap_candidate_sites(
     selected: &SelectedResolutionOperation<'_, '_>,
@@ -776,13 +864,18 @@ const NON_SYNTHESIZING_BUILTIN_MACROS: &[&str] = &[
 /// bounds the names its transcriber can write; its input tokens bound the
 /// names a metavariable can replay.
 ///
-/// An expression-position macro that is not a known identifier synthesizer can
-/// only reference a name it was handed: an input identifier, a format-string
-/// capture, or a nested macro that produces one of those. A `mod` in its input
-/// can mount a file whose names the input never spells, so it stays open. Item
-/// and attribute position macros stay open because their expansion can
-/// introduce items of its own. Identifier-synthesizing macros and a target
-/// name present in the input or transcriber remain open.
+/// An expression-position macro that is not a known identifier synthesizer is
+/// bounded by its input: an input identifier, a format-string capture, or a
+/// nested macro that produces one of those. For a definitionless external
+/// macro that bound is an accepted residual under #5205, not a claim that the
+/// expansion receives no name it was not handed; under mixed-site hygiene that
+/// claim is false (#16588). Reviewed emitted-name records (#16117) replace the
+/// residual, and the census route below uses them where a reviewed record
+/// exists. A `mod` in the input can mount a file whose names the input never
+/// spells, so it stays open. Item and attribute position macros stay open
+/// because their expansion can introduce items of its own. Identifier-
+/// synthesizing macros and a target name present in the input or transcriber
+/// remain open.
 fn macro_frontier_cannot_name_target(
     connection: &rusqlite::Connection,
     host: u32,
@@ -866,11 +959,14 @@ fn macro_frontier_cannot_name_target(
     // path is qualified: an unqualified definitionless item macro may be a
     // textual-scope `macro_rules!` this store could not name, and an
     // unparseable input group there leaves reference enumeration open
-    // (#5517). A qualified path whose definition this store cannot see names
-    // an external macro, whose expansion receives no name it was not handed.
-    // An unqualified name is that qualified path when it is proven to resolve
-    // to one named import: no textual-scope macro can stand between them
-    // (#6140).
+    // (#5517). Treating a qualified definitionless macro as one that cannot
+    // write a call-site binding is an accepted residual under #5205, not a
+    // fact about macro expansion: under mixed-site hygiene an expansion can
+    // name call-site bindings it was never handed (#16588). #16117 replaces
+    // that residual with reviewed emitted-name records, and the reviewed
+    // census route below already states them for proptest. An unqualified
+    // name is that qualified path when it is proven to resolve to one named
+    // import: no textual-scope macro can stand between them (#6140).
     let expression_position: Option<i64> = connection
         .prepare_cached(
             "SELECT source_position
@@ -885,22 +981,6 @@ fn macro_frontier_cannot_name_target(
     use crate::analyzer::store::source_facts::rust_items::{
         RUST_MACRO_CONTEXTS_VERSION, RUST_MACRO_FACTS_VERSION,
     };
-    let bounds_by_input = origin == expression_origin
-        && (expression_position == Some(2)
-            || macro_name.contains("::")
-            || connection
-                .prepare_cached(MACRO_TEXTUAL_CLOSURE_SQL)?
-                .query_row(
-                    params![
-                        blob_id,
-                        invocation,
-                        macro_name,
-                        i64::from(host),
-                        RUST_MACRO_FACTS_VERSION,
-                        RUST_MACRO_CONTEXTS_VERSION,
-                    ],
-                    |row| row.get::<_, bool>(0),
-                )?);
     let all_target_names = serde_json::from_str::<Vec<Vec<serde_json::Value>>>(target_names_json)
         .expect("target names JSON")
         .into_iter()
@@ -955,87 +1035,208 @@ fn macro_frontier_cannot_name_target(
     let mut nested_name_producer = false;
     let mut mounts_module = false;
     let mut nested_decisions = std::collections::HashMap::new();
-    let mut previous_token: Option<(String, usize, usize)> = None;
-    // Whether the token before `previous_token` is the `$` of a metavariable.
-    let mut previous_is_dollar_named = false;
+    let mut tokens = Vec::new();
     {
         let mut statement = connection.prepare_cached(
-            "SELECT syntax_kind,start_byte,end_byte
+            "SELECT syntax_kind,start_byte,end_byte,parent_ordinal,ordinal
              FROM source_rust_macro_input_tokens
-             WHERE blob_id=?1 AND invocation_occurrence_id=?2",
+             WHERE blob_id=?1 AND invocation_occurrence_id=?2
+             ORDER BY ordinal",
         )?;
-        let mut tokens = statement.query(params![blob_id, invocation])?;
-        while let Some(token) = tokens.next()? {
+        let mut rows = statement.query(params![blob_id, invocation])?;
+        while let Some(token) = rows.next()? {
             let syntax_kind: String = token.get(0)?;
             let start: i64 = token.get(1)?;
             let end: i64 = token.get(2)?;
-            let (Ok(start), Ok(end)) = (
+            let parent: Option<i64> = token.get(3)?;
+            let ordinal: i64 = token.get(4)?;
+            let (Ok(start), Ok(end), Ok(ordinal)) = (
                 usize::try_from(start - input_start),
                 usize::try_from(end - input_start),
+                u32::try_from(ordinal),
             ) else {
                 continue;
             };
-            if syntax_kind == "!" {
-                match previous_token.as_ref() {
-                    // A token tree outside a `macro_rules!` body spells a
-                    // metavariable as `$` followed by an identifier.
-                    Some((kind, _, _)) if kind == "metavariable" || previous_is_dollar_named => {
-                        nested_name_producer = true
-                    }
-                    Some((kind, start, end))
-                        if matches!(
-                            kind.as_str(),
-                            "identifier" | "type_identifier" | "field_identifier"
-                        ) =>
-                    {
-                        let terminal = input_source
-                            .get(*start..*end)
-                            .map(|spelling| {
-                                brokk_bifrost_core::analyzer::symbol_path::
-                                    strip_raw_identifier_prefix(spelling)
-                            })
-                            .unwrap_or_default();
-                        let can_produce = match nested_decisions.get(terminal) {
-                            Some(&decision) => decision,
-                            None => {
-                                let decision =
-                                    nested_macro_can_produce_a_name(connection, blob_id, terminal)?;
-                                nested_decisions.insert(terminal, decision);
-                                decision
-                            }
-                        };
-                        if can_produce {
-                            nested_name_producer = true;
-                        }
-                    }
-                    // Any other `!` is the prefix operator (or the never
-                    // type): a macro bang follows the identifier that names
-                    // the macro.
-                    Some(_) | None => {}
+            tokens.push((
+                syntax_kind,
+                start,
+                end,
+                parent.and_then(|parent| u32::try_from(parent).ok()),
+                ordinal,
+            ));
+        }
+    }
+    let comment_tokens = macro_input_comment_mask(&tokens, &input_source);
+    // Parent links name stored ordinals, never vector positions. Index the
+    // children by their stored parent ordinal so comments and any other
+    // intervening rows cannot shift the association.
+    let mut children_by_parent = std::collections::HashMap::<Option<u32>, Vec<usize>>::new();
+    for (position, token) in tokens.iter().enumerate() {
+        children_by_parent
+            .entry(token.3)
+            .or_default()
+            .push(position);
+    }
+    let mut previous_token: Option<(String, usize, usize)> = None;
+    // Whether the token before `previous_token` is the `$` of a metavariable.
+    let mut previous_is_dollar_named = false;
+    for (index, (syntax_kind, start, end, _, _)) in tokens.iter().enumerate() {
+        // A comment is a token but not a syntax node: it must not replace the
+        // previous token or the dollar-metavariable state.
+        if comment_tokens[index] {
+            continue;
+        }
+        let (start, end) = (*start, *end);
+        if syntax_kind == "!" {
+            match previous_token.as_ref() {
+                // A token tree outside a `macro_rules!` body spells a
+                // metavariable as `$` followed by an identifier.
+                Some((kind, _, _)) if kind == "metavariable" || previous_is_dollar_named => {
+                    nested_name_producer = true
                 }
+                Some((kind, start, end))
+                    if matches!(
+                        kind.as_str(),
+                        "identifier" | "type_identifier" | "field_identifier"
+                    ) =>
+                {
+                    let terminal = input_source
+                        .get(*start..*end)
+                        .map(|spelling| {
+                            brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+                                spelling,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let can_produce = match nested_decisions.get(terminal) {
+                        Some(&decision) => decision,
+                        None => {
+                            let decision =
+                                nested_macro_can_produce_a_name(connection, blob_id, terminal)?;
+                            nested_decisions.insert(terminal, decision);
+                            decision
+                        }
+                    };
+                    if can_produce {
+                        nested_name_producer = true;
+                    }
+                }
+                // Any other `!` is the prefix operator (or the never
+                // type): a macro bang follows the identifier that names the
+                // macro.
+                Some(_) | None => {}
             }
-            let Some(spelling) = input_source.get(start..end) else {
+        }
+        let Some(spelling) = input_source.get(start..end) else {
+            continue;
+        };
+        match syntax_kind.as_str() {
+            "identifier" | "type_identifier" | "field_identifier" | "primitive_type" => {
+                input_names.insert(
+                    brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+                        spelling,
+                    )
+                    .to_owned(),
+                );
+            }
+            "string_literal" | "raw_string_literal" => literal_texts.push(spelling),
+            "mod" => mounts_module = true,
+            _ => {}
+        }
+        previous_is_dollar_named = syntax_kind == "identifier"
+            && previous_token
+                .as_ref()
+                .is_some_and(|(kind, _, _)| kind == "$");
+        previous_token = Some((syntax_kind.clone(), start, end));
+    }
+    // Attributes inside the input are token-level constructs the invoked
+    // macro may copy onto what it expands (proptest copies every fn arm's
+    // attributes). Read them from the published token tree, never by scanning
+    // source text: each `#` is a token, its optional `!` makes it inner, and
+    // the bracket token tree's direct children spell the path. Comments are
+    // tokens too, so they are skipped between `#`, `!`, and the group. A `#`
+    // this code cannot classify keeps the frontier open.
+    let mut input_attributes = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        if tokens[index].0 != "#" || comment_tokens[index] {
+            index += 1;
+            continue;
+        }
+        let mut next = index + 1;
+        while next < tokens.len() && comment_tokens[next] {
+            next += 1;
+        }
+        let inner = tokens.get(next).is_some_and(|token| token.0 == "!");
+        if inner {
+            next += 1;
+            while next < tokens.len() && comment_tokens[next] {
+                next += 1;
+            }
+        }
+        let Some((group_kind, group_start, group_end, _, group_ordinal)) = tokens.get(next) else {
+            return Ok(false);
+        };
+        if group_kind != "token_tree" {
+            return Ok(false);
+        }
+        let Some(spelling) = input_source.get(*group_start..*group_end) else {
+            return Ok(false);
+        };
+        if !spelling.starts_with('[') {
+            return Ok(false);
+        }
+        let mut segments = Vec::new();
+        let mut scoped = false;
+        let mut expecting_segment = true;
+        let mut path_ok = true;
+        let Some(children) = children_by_parent.get(&Some(*group_ordinal)) else {
+            return Ok(false);
+        };
+        for &child in children {
+            let (child_kind, child_start, child_end, _, _) = &tokens[child];
+            if comment_tokens[child] {
                 continue;
-            };
-            match syntax_kind.as_str() {
-                "identifier" | "type_identifier" | "field_identifier" | "primitive_type" => {
-                    input_names.insert(
+            }
+            match child_kind.as_str() {
+                "identifier" | "type_identifier" | "field_identifier" if expecting_segment => {
+                    let Some(spelling) = input_source.get(*child_start..*child_end) else {
+                        path_ok = false;
+                        break;
+                    };
+                    segments.push(
                         brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
                             spelling,
                         )
                         .to_owned(),
                     );
+                    expecting_segment = false;
                 }
-                "string_literal" | "raw_string_literal" => literal_texts.push(spelling),
-                "mod" => mounts_module = true,
-                _ => {}
+                "::" if !expecting_segment && !segments.is_empty() => {
+                    scoped = true;
+                    expecting_segment = true;
+                }
+                "[" => {}
+                // The path ends at the first argument group, `= value` or
+                // the closing bracket.
+                _ => break,
             }
-            previous_is_dollar_named = syntax_kind == "identifier"
-                && previous_token
-                    .as_ref()
-                    .is_some_and(|(kind, _, _)| kind == "$");
-            previous_token = Some((syntax_kind, start, end));
         }
+        if !path_ok || segments.is_empty() || expecting_segment {
+            return Ok(false);
+        }
+        if scoped {
+            return Ok(false);
+        }
+        let path = segments[0].clone();
+        let inert_builtin = brokk_bifrost_rust::item_free::rust_builtin_attribute_effects(&path)
+            .is_some_and(|effects| !effects.rewrites_tokens);
+        input_attributes.push(MacroInputAttribute {
+            path,
+            inner,
+            inert_builtin,
+        });
+        index = next + 1;
     }
     if target_names
         .iter()
@@ -1060,19 +1261,102 @@ fn macro_frontier_cannot_name_target(
         }
     }
     if definitions.is_empty() {
-        if bounds_by_input {
-            // An expression macro can only reach a name it was given. A
-            // format capture is text rather than an identifier token, so the
-            // literal's decoded value decides whether it spells a target.
-            // An escape form this decoder rejects keeps the frontier open.
-            let literal_names_target = literal_texts.iter().any(|text| {
-                rust_string_literal_value(text).is_none_or(|value| {
-                    target_names
-                        .iter()
-                        .any(|target| value.contains(target.as_str()))
-                })
-            });
+        // An expression macro can only reach a name it was given. A format
+        // capture is text rather than an identifier token, so the literal's
+        // decoded value decides whether it spells a target. An escape form this
+        // decoder rejects keeps the frontier open.
+        let literal_names_target = literal_texts.iter().any(|text| {
+            rust_string_literal_value(text).is_none_or(|value| {
+                target_names
+                    .iter()
+                    .any(|target| value.contains(target.as_str()))
+            })
+        });
+        // An expression-position invocation is bounded by its input and does
+        // not consume the textual witness at all (#5517), so the recursive
+        // closure query is not run for it.
+        if origin == expression_origin && expression_position == Some(2) {
             return Ok(!(nested_name_producer || literal_names_target || mounts_module));
+        }
+        // A reviewed census macro resolves unqualified names at the call site,
+        // so every such name is the same textual-scope hazard the invocation
+        // name is. The witness resolves the whole set once and both routes
+        // read it. Only routes that consume the witness reach this point.
+        let resolve_macro_names_json = macro_frontier_resolve_macro_names_json(terminal);
+        let macro_closure = if macro_name.contains("::") {
+            Vec::new()
+        } else {
+            // The caller only closes a frontier after establishing the
+            // non-expanded modular binding that justifies discharging
+            // macro-expanded hazards, so the witness is taken in that mode and
+            // each route checks its own binding below.
+            macro_textual_closure_rows(
+                connection,
+                blob_id,
+                invocation,
+                &macro_name,
+                host,
+                RUST_MACRO_FACTS_VERSION,
+                RUST_MACRO_CONTEXTS_VERSION,
+                &resolve_macro_names_json,
+                true,
+            )?
+        };
+        // The #6140 named-import route needs an authored (non-expanded) named
+        // import of the invocation name; `named_import_primary` states that.
+        let mut named_import_route = !macro_closure.is_empty();
+        for row in &macro_closure {
+            if !row.named_import_closed
+                || !import_declaration_is_primary(
+                    connection,
+                    blob_id,
+                    row.named_import_declaration,
+                )?
+            {
+                named_import_route = false;
+                break;
+            }
+        }
+        if named_import_route {
+            let (call_site_macros, _) = reviewed_macro_call_site_names();
+            let include_test = input_attributes.iter().any(|attribute| {
+                attribute.path == "test" && !attribute.inner && !attribute.inert_builtin
+            });
+            for row in &macro_closure {
+                let mut authored_names = vec![terminal];
+                authored_names.extend(call_site_macros.iter().copied());
+                if include_test {
+                    authored_names.push("test");
+                }
+                if crate_authored_macro_definition_hazard(
+                    connection,
+                    row.summary_id,
+                    &authored_names,
+                )? {
+                    named_import_route = false;
+                    break;
+                }
+            }
+        }
+        let bounds_by_input =
+            origin == expression_origin && (macro_name.contains("::") || named_import_route);
+        if bounds_by_input {
+            return Ok(!(nested_name_producer || literal_names_target || mounts_module));
+        }
+        if !nested_name_producer
+            && !literal_names_target
+            && !mounts_module
+            && reviewed_external_macro_cannot_name_target(
+                connection,
+                blob_id,
+                invocation,
+                &macro_closure,
+                terminal,
+                &target_names,
+                &input_attributes,
+            )?
+        {
+            return Ok(true);
         }
         return Ok(NON_SYNTHESIZING_BUILTIN_MACROS.contains(&terminal));
     }
@@ -1099,11 +1383,12 @@ fn macro_frontier_cannot_name_target(
         let mut rows = statement.query(params![definition_blob, declaration_id])?;
         while let Some(row) = rows.next()? {
             saw_arm = true;
-            let Some(identifiers) = row.get::<_, Option<String>>(0)? else {
+            let Some(identifiers) =
+                crate::analyzer::store::stored_json_column::<_, Option<String>>(row, 0)?
+            else {
                 return Ok(false);
             };
-            let identifiers = serde_json::from_str::<Vec<String>>(&identifiers)
-                .expect("macro transcriber identifiers JSON");
+            let identifiers = decode_macro_transcriber_identifiers(&identifiers)?;
             if identifiers
                 .iter()
                 .any(|name| matches!(name.as_str(), "paste" | "concat_idents" | "format_ident"))
@@ -1122,6 +1407,1016 @@ fn macro_frontier_cannot_name_target(
         }
     }
     Ok(checked_visible_definition)
+}
+
+pub(super) fn decode_macro_transcriber_identifiers(encoded: &str) -> Result<Vec<String>> {
+    serde_json::from_str(encoded).map_err(|error| StoreError::corrupt(error.to_string()))
+}
+
+pub(crate) const MACRO_FRONTIER_BINDINGS_SQL: &str =
+    include_str!("rust_reverse_macro_frontier_bindings.sql");
+pub(crate) const MACRO_FRONTIER_DECLARATIONS_SQL: &str =
+    include_str!("rust_reverse_macro_frontier_declarations.sql");
+pub(crate) const MACRO_FRONTIER_DEPENDENCY_IDENTITY_SQL: &str =
+    include_str!("rust_reverse_macro_dependency_identity.sql");
+/// One named authored `macro_rules!` definition of this crate's member blobs.
+/// Name lookup per resolved name; a macro-expanded definition (context
+/// provenance not primary) is not authored and is not a hazard here.
+pub(crate) const MACRO_FRONTIER_CRATE_NAMED_DEFINITION_SQL: &str = "\
+SELECT EXISTS(
+  SELECT 1
+  FROM temp.selected_unit_member_blobs AS member
+  CROSS JOIN main.source_rust_item_macros AS macro
+    ON macro.blob_id=member.blob_id
+  CROSS JOIN main.source_rust_macro_definitions AS definition
+    ON definition.blob_id=macro.blob_id
+   AND definition.declaration_id=macro.declaration_id
+  LEFT JOIN main.source_rust_item_contexts AS context
+    ON context.blob_id=definition.blob_id
+   AND context.occurrence_id=definition.context_occurrence_id
+  LEFT JOIN main.source_rust_declaration_properties AS property
+    ON property.blob_id=definition.blob_id
+   AND property.declaration_id=definition.declaration_id
+  LEFT JOIN main.source_rust_item_contexts AS parent_context
+    ON parent_context.blob_id=context.blob_id
+   AND parent_context.occurrence_id=context.parent_occurrence_id
+  WHERE member.summary_id=?1
+    AND macro.macro_name=?2
+    AND definition.is_macro_rules=1
+    AND (context.provenance IS NULL OR context.provenance=0)
+    -- A macro_rules lexically inside a function body, without an expanding
+    -- attribute and without #[macro_export], is visible only inside that
+    -- function; the chain check covers those invocations. The ancestor walk
+    -- stops at the first file root, module, or module-owned declaration body,
+    -- so module-level definitions (inline or out of line) stay hazards.
+    AND NOT COALESCE(
+      context.provenance=0
+      AND EXISTS (
+        WITH RECURSIVE definition_ancestors(
+          occurrence_id, parent_occurrence_id, context_kind,
+          owner_declaration_id, depth) AS (
+          SELECT occurrence_id, parent_occurrence_id, context_kind,
+                 owner_declaration_id, 0
+          FROM main.source_rust_item_contexts
+          WHERE blob_id=definition.blob_id
+            AND occurrence_id=definition.context_occurrence_id
+          UNION ALL
+          SELECT ancestor.occurrence_id, ancestor.parent_occurrence_id,
+                 ancestor.context_kind, ancestor.owner_declaration_id,
+                 chain.depth+1
+          FROM definition_ancestors AS chain
+          CROSS JOIN main.source_rust_item_contexts AS ancestor
+            ON ancestor.blob_id=definition.blob_id
+           AND ancestor.occurrence_id=chain.parent_occurrence_id
+          WHERE chain.depth<64
+            AND NOT (
+              chain.context_kind=4
+              OR chain.context_kind IN (0, 1)
+              OR (chain.context_kind=6
+                  AND (chain.owner_declaration_id IS NULL
+                       OR EXISTS (
+                         SELECT 1
+                         FROM main.source_rust_module_declarations AS module
+                         WHERE module.blob_id=definition.blob_id
+                           AND module.declaration_id=chain.owner_declaration_id)))
+            )
+        )
+        SELECT 1 FROM definition_ancestors WHERE context_kind=4)
+      AND property.macro_exported=0
+      AND context.expanding_attribute_starts IS NOT NULL
+      AND json_array_length(context.expanding_attribute_starts)=0
+      AND parent_context.expanding_attribute_starts IS NOT NULL
+      AND json_array_length(parent_context.expanding_attribute_starts)=0,
+      0))";
+/// One authored `macro_rules!` definition without a recorded name anywhere in
+/// this crate's member blobs.
+pub(crate) const MACRO_FRONTIER_CRATE_UNNAMED_DEFINITION_SQL: &str = "\
+SELECT EXISTS(
+  SELECT 1
+  FROM temp.selected_unit_member_blobs AS member
+  CROSS JOIN main.source_rust_macro_definitions AS definition
+    ON definition.blob_id=member.blob_id
+  LEFT JOIN main.source_rust_item_macros AS named
+    ON named.blob_id=definition.blob_id
+   AND named.declaration_id=definition.declaration_id
+  LEFT JOIN main.source_rust_item_contexts AS context
+    ON context.blob_id=definition.blob_id
+   AND context.occurrence_id=definition.context_occurrence_id
+  LEFT JOIN main.source_rust_declaration_properties AS property
+    ON property.blob_id=definition.blob_id
+   AND property.declaration_id=definition.declaration_id
+  LEFT JOIN main.source_rust_item_contexts AS parent_context
+    ON parent_context.blob_id=context.blob_id
+   AND parent_context.occurrence_id=context.parent_occurrence_id
+  WHERE member.summary_id=?1
+    AND definition.is_macro_rules=1
+    AND named.declaration_id IS NULL
+    AND (context.provenance IS NULL OR context.provenance=0)
+    -- Same function-body exclusion as the named lookup. NULL/exported/
+    -- attributed/module-owned rows stay hazards.
+    AND NOT COALESCE(
+      context.provenance=0
+      AND EXISTS (
+        WITH RECURSIVE definition_ancestors(
+          occurrence_id, parent_occurrence_id, context_kind,
+          owner_declaration_id, depth) AS (
+          SELECT occurrence_id, parent_occurrence_id, context_kind,
+                 owner_declaration_id, 0
+          FROM main.source_rust_item_contexts
+          WHERE blob_id=definition.blob_id
+            AND occurrence_id=definition.context_occurrence_id
+          UNION ALL
+          SELECT ancestor.occurrence_id, ancestor.parent_occurrence_id,
+                 ancestor.context_kind, ancestor.owner_declaration_id,
+                 chain.depth+1
+          FROM definition_ancestors AS chain
+          CROSS JOIN main.source_rust_item_contexts AS ancestor
+            ON ancestor.blob_id=definition.blob_id
+           AND ancestor.occurrence_id=chain.parent_occurrence_id
+          WHERE chain.depth<64
+            AND NOT (
+              chain.context_kind=4
+              OR chain.context_kind IN (0, 1)
+              OR (chain.context_kind=6
+                  AND (chain.owner_declaration_id IS NULL
+                       OR EXISTS (
+                         SELECT 1
+                         FROM main.source_rust_module_declarations AS module
+                         WHERE module.blob_id=definition.blob_id
+                           AND module.declaration_id=chain.owner_declaration_id)))
+            )
+        )
+        SELECT 1 FROM definition_ancestors WHERE context_kind=4)
+      AND property.macro_exported=0
+      AND context.expanding_attribute_starts IS NOT NULL
+      AND json_array_length(context.expanding_attribute_starts)=0
+      AND parent_context.expanding_attribute_starts IS NOT NULL
+      AND json_array_length(parent_context.expanding_attribute_starts)=0,
+      0))";
+
+/// Which published macro-input tokens belong to comments. Macro token trees
+/// publish a block comment as a `/*`/`*/` token pair, and line or doc comments
+/// as comment nodes; a lone `//` delimiter covers the rest of its line. Both
+/// the attribute scan and the nested-macro bang scan use this one mask, so a
+/// comment never stands in for a syntax token.
+fn macro_input_comment_mask(
+    tokens: &[(String, usize, usize, Option<u32>, u32)],
+    source: &str,
+) -> Vec<bool> {
+    let mut comments = vec![false; tokens.len()];
+    let mut block = false;
+    let mut line_until: Option<usize> = None;
+    for (index, (kind, start, end, _, _)) in tokens.iter().enumerate() {
+        if let Some(until) = line_until {
+            if *start < until {
+                comments[index] = true;
+                continue;
+            }
+            line_until = None;
+        }
+        if block {
+            comments[index] = true;
+            if kind == "*/" {
+                block = false;
+            }
+            continue;
+        }
+        if kind == "/*" {
+            comments[index] = true;
+            block = true;
+            continue;
+        }
+        if kind.contains("comment") {
+            comments[index] = true;
+            continue;
+        }
+        if kind == "//" {
+            comments[index] = true;
+            line_until = source
+                .get(*end..)
+                .and_then(|rest| rest.find('\n'))
+                .map(|offset| *end + offset);
+        }
+    }
+    comments
+}
+
+/// Whether an import declaration's own occurrence is primary source. The
+/// declaration occurrence lives in the shared source-occurrence arena; a
+/// macro-generated import has an embedded occurrence even when the scope that
+/// receives it is primary.
+fn import_declaration_is_primary(
+    connection: &rusqlite::Connection,
+    blob_id: i64,
+    declaration_occurrence: Option<i64>,
+) -> Result<bool> {
+    let Some(occurrence) = declaration_occurrence else {
+        return Ok(false);
+    };
+    Ok(connection
+        .prepare_cached(
+            "SELECT EXISTS (
+               SELECT 1 FROM source_occurrences
+               WHERE blob_id=?1 AND occurrence_id=?2 AND provenance='primary_node')",
+        )?
+        .query_row(params![blob_id, occurrence], |row| row.get(0))?)
+}
+
+/// One attribute written inside the invocation's input token tree.
+#[derive(Debug)]
+struct MacroInputAttribute {
+    path: String,
+    inner: bool,
+    inert_builtin: bool,
+}
+
+/// One import leaf in the invocation's path scope.
+struct MacroFrontierImport {
+    name: Option<String>,
+    module_path: String,
+    is_glob: bool,
+    cfg_condition: String,
+    target_unit_key: Option<Vec<u8>>,
+    target_module_path: Option<String>,
+    /// The import declaration's own occurrence, whose provenance the shared
+    /// helper reads from the source-occurrence arena.
+    declaration_occurrence: Option<i64>,
+}
+
+/// The path-scope facts the reviewed-macro route composes.
+struct MacroFrontierBindings {
+    scope_start: i64,
+    scope_end: i64,
+    imports: Vec<MacroFrontierImport>,
+}
+
+/// One placement's textual-closure verdict, read from
+/// `rust_reverse_macro_textual_closure.sql`.
+#[derive(Debug)]
+struct MacroTextualClosureRow {
+    summary_id: i64,
+    member_ordinal: i64,
+    textual_closed: bool,
+    named_import_closed: bool,
+    named_import_declaration: Option<i64>,
+}
+
+/// The textual closure witness for one invocation: one row per placement of the
+/// host file.
+#[allow(clippy::too_many_arguments)]
+fn macro_textual_closure_rows(
+    connection: &rusqlite::Connection,
+    blob_id: i64,
+    invocation: i64,
+    macro_name: &str,
+    host: u32,
+    macro_facts_version: i64,
+    macro_contexts_version: i64,
+    resolve_macro_names_json: &str,
+    discharge_expanded_hazards: bool,
+) -> Result<Vec<MacroTextualClosureRow>> {
+    let mut statement = connection.prepare_cached(MACRO_TEXTUAL_CLOSURE_SQL)?;
+    let rows = statement.query_map(
+        params![
+            blob_id,
+            invocation,
+            macro_name,
+            i64::from(host),
+            macro_facts_version,
+            macro_contexts_version,
+            resolve_macro_names_json,
+            discharge_expanded_hazards,
+        ],
+        |row| {
+            Ok(MacroTextualClosureRow {
+                summary_id: row.get(0)?,
+                member_ordinal: row.get(1)?,
+                textual_closed: row.get(16)?,
+                named_import_closed: row.get(17)?,
+                named_import_declaration: row.get(18)?,
+            })
+        },
+    )?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
+/// JSON array of the invocation name plus every call-site macro name a
+/// reviewed record states. An earlier `macro_rules!` of any of them can change
+/// what the expansion reaches.
+fn macro_frontier_resolve_macro_names_json(terminal: &str) -> String {
+    use brokk_bifrost_rust::macro_matcher::{REVIEWED_MACROS, ReviewedCallSiteNamespace};
+    let mut names = std::collections::BTreeSet::from([terminal]);
+    for record in REVIEWED_MACROS {
+        for call_site in record.call_site_names.into_iter().flatten() {
+            if call_site.namespace == ReviewedCallSiteNamespace::Macro {
+                names.insert(call_site.name);
+            }
+        }
+    }
+    serde_json::to_string(&names).expect("macro names serialize")
+}
+
+/// Reviewed call-site names, split into macro and value namespaces.
+fn reviewed_macro_call_site_names() -> (Vec<&'static str>, Vec<&'static str>) {
+    use brokk_bifrost_rust::macro_matcher::{REVIEWED_MACROS, ReviewedCallSiteNamespace};
+    let mut macros = Vec::new();
+    let mut values = Vec::new();
+    for record in REVIEWED_MACROS {
+        for call_site in record.call_site_names.into_iter().flatten() {
+            match call_site.namespace {
+                ReviewedCallSiteNamespace::Macro => macros.push(call_site.name),
+                ReviewedCallSiteNamespace::Value => values.push(call_site.name),
+            }
+        }
+    }
+    macros.sort_unstable();
+    macros.dedup();
+    values.sort_unstable();
+    values.dedup();
+    (macros, values)
+}
+
+/// Read the invocation's path scope and every import leaf declared in it.
+fn read_macro_frontier_bindings(
+    connection: &rusqlite::Connection,
+    blob_id: i64,
+    summary_id: i64,
+    member_ordinal: i64,
+    invocation: i64,
+) -> Result<Option<MacroFrontierBindings>> {
+    let mut statement = connection.prepare_cached(MACRO_FRONTIER_BINDINGS_SQL)?;
+    let mut rows = statement.query(params![blob_id, summary_id, invocation, member_ordinal])?;
+    let mut scope: Option<(i64, i64)> = None;
+    let mut imports = Vec::new();
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        match kind.as_str() {
+            "scope" => scope = Some((row.get(11)?, row.get(12)?)),
+            "import" => imports.push(MacroFrontierImport {
+                name: row.get(1)?,
+                module_path: row.get(2)?,
+                is_glob: row.get(3)?,
+                cfg_condition: row.get(6)?,
+                target_unit_key: row.get(9)?,
+                target_module_path: row.get(10)?,
+                declaration_occurrence: row.get(13)?,
+            }),
+            _ => return Ok(None),
+        }
+    }
+    let Some((scope_start, scope_end)) = scope else {
+        return Ok(None);
+    };
+    Ok(Some(MacroFrontierBindings {
+        scope_start,
+        scope_end,
+        imports,
+    }))
+}
+
+/// Declaration and macro names bound by an item in the invocation's module.
+fn read_macro_frontier_declarations(
+    connection: &rusqlite::Connection,
+    blob_id: i64,
+    invocation: i64,
+    names_json: &str,
+) -> Result<Vec<(String, i64)>> {
+    let mut statement = connection.prepare_cached(MACRO_FRONTIER_DECLARATIONS_SQL)?;
+    let rows = statement.query_map(params![blob_id, invocation, names_json], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
+/// Whether a local declaration of the given `CodeUnitType` kind (`None` is an
+/// unclassified declaration) binds `namespace` (`macro`, `value`, or `type`).
+/// A class/struct also binds the value namespace through its unit/tuple
+/// constructor; an unknown kind is a refusal in every namespace.
+fn declaration_binds_macro_frontier_namespace(kind: i64, namespace: &str) -> bool {
+    match kind {
+        0 => namespace == "type" || namespace == "value",
+        1 | 2 => namespace == "value",
+        3 => namespace == "type",
+        4 => namespace == "macro",
+        _ => true,
+    }
+}
+
+/// Whether no crate-root `#[macro_use] extern crate` can bind `name`.
+fn macro_prelude_cannot_bind(
+    connection: &rusqlite::Connection,
+    summary_id: i64,
+    name: &str,
+) -> Result<bool> {
+    Ok(connection
+        .prepare_cached(super::rust_crate_context::PUBLISHED_MACRO_PRELUDE_COMPLETE)?
+        .query_row(params![summary_id, name], |row| row.get::<_, bool>(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Whether every selected compilation of `unit_key` certifies that
+/// `target_module` binds no `name` in `namespace`.
+fn workspace_glob_certifies_absent(
+    connection: &rusqlite::Connection,
+    unit_key: &[u8],
+    target_module: &str,
+    typed_names: &[(&str, &str)],
+) -> Result<bool> {
+    let summaries = connection
+        .prepare_cached(
+            "SELECT summary_id FROM temp.selected_rust_unit_summaries WHERE unit_key=?1",
+        )?
+        .query_map([unit_key], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if summaries.is_empty() {
+        return Ok(false);
+    }
+    let mut statement =
+        connection.prepare_cached(super::rust_crate_context::PUBLISHED_OWN_BINDING_ABSENT)?;
+    for summary_id in summaries {
+        for (namespace, name) in typed_names {
+            let closed = statement
+                .query_row(params![summary_id, target_module, name, namespace], |row| {
+                    row.get::<_, bool>(0)
+                })
+                .optional()?;
+            if closed != Some(true) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the summary's extern `package` is the reviewed Cargo package at one
+/// of the reviewed exact versions, from the crates.io source with the audited
+/// checksum, declared under the same Cargo key in its own manifest, and locked
+/// by that manifest's own Cargo workspace.
+/// The dependency-identity row: the boolean guards plus the declaration
+/// requirements and the single locked version the semver check needs.
+struct ReviewedPackageIdentityRow {
+    external: bool,
+    manifest: bool,
+    declared: bool,
+    keys_known: bool,
+    no_alias_swap: bool,
+    lock_resolved: bool,
+    locked: bool,
+    no_other_lock: bool,
+    requirements: Vec<Option<String>>,
+    declared_sources_ok: bool,
+    single_lock: bool,
+    locked_version: Option<String>,
+}
+
+fn reviewed_macro_package_identity(
+    connection: &rusqlite::Connection,
+    summary_id: i64,
+    package: &str,
+    versions_json: &str,
+    checksum: &str,
+) -> Result<bool> {
+    let row = connection
+        .prepare_cached(MACRO_FRONTIER_DEPENDENCY_IDENTITY_SQL)?
+        .query_row(
+            params![summary_id, package, versions_json, checksum],
+            |row| {
+                let requirements_json: String = row.get(8)?;
+                Ok(ReviewedPackageIdentityRow {
+                    external: row.get(0)?,
+                    manifest: row.get(1)?,
+                    declared: row.get(2)?,
+                    keys_known: row.get(3)?,
+                    no_alias_swap: row.get(4)?,
+                    lock_resolved: row.get(5)?,
+                    locked: row.get(6)?,
+                    no_other_lock: row.get(7)?,
+                    requirements: serde_json::from_str(&requirements_json).unwrap_or_default(),
+                    declared_sources_ok: row.get(9)?,
+                    single_lock: row.get(10)?,
+                    locked_version: row.get(11)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    // Every declaration of the reviewed package in the importing manifest
+    // must state a requirement that the single audited locked version
+    // satisfies. A missing or unparseable requirement, or a version the
+    // requirement rejects, keeps the frontier open.
+    let requirement_ok = !row.requirements.is_empty()
+        && row.locked_version.as_deref().is_some_and(|version| {
+            row.requirements.iter().all(|requirement| {
+                requirement
+                    .as_deref()
+                    .and_then(|requirement| {
+                        brokk_bifrost_rust::cargo_routes::cargo_requirement_matches_version(
+                            requirement,
+                            version,
+                        )
+                    })
+                    .unwrap_or(false)
+            })
+        });
+    let closed = row.external
+        && row.manifest
+        && row.declared
+        && row.keys_known
+        && row.no_alias_swap
+        && row.lock_resolved
+        && row.locked
+        && row.no_other_lock
+        && row.declared_sources_ok
+        && row.single_lock
+        && requirement_ok;
+    Ok(closed)
+}
+
+/// Whether every placement of the host file resolves the unqualified macro
+/// name to exactly one reviewed glob-exported macro whose expansion cannot
+/// write any target name (#16577).
+fn reviewed_external_macro_cannot_name_target(
+    connection: &rusqlite::Connection,
+    blob_id: i64,
+    invocation: i64,
+    closure_rows: &[MacroTextualClosureRow],
+    terminal: &str,
+    target_names: &std::collections::BTreeSet<String>,
+    input_attributes: &[MacroInputAttribute],
+) -> Result<bool> {
+    if closure_rows.is_empty() || !closure_rows.iter().all(|row| row.textual_closed) {
+        return Ok(false);
+    }
+    for row in closure_rows {
+        if !reviewed_macro_glob_closes(
+            connection,
+            blob_id,
+            row.summary_id,
+            row.member_ordinal,
+            invocation,
+            terminal,
+            target_names,
+            input_attributes,
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the reviewed package's glob route names its synthetic external
+/// unit. `None` is an unresolved route, which the head-binding checks below
+/// still have to clear; any other target is a workspace unit and is never
+/// classified as a reviewed external glob.
+fn macro_glob_route_is_external(head: &str, import: &MacroFrontierImport) -> bool {
+    match import.target_unit_key.as_deref() {
+        Some(unit_key) => {
+            unit_key == crate::analyzer::store::rust_unit_summaries::rust_external_unit_key(head)
+        }
+        None => true,
+    }
+}
+
+/// Whether the selected Cargo configuration preserves the reviewed package's
+/// registry identity for the importing crate. A `paths` override or a
+/// config-level `[patch]` can substitute a local package while the lock row
+/// and its crates.io checksum stay unchanged, so the proof reads the same
+/// recorded configuration the item-free census reads. A missing receipt,
+/// directory or configuration, or an incomplete acquisition, keeps the
+/// frontier open.
+fn reviewed_macro_registry_package_is_preserved(
+    connection: &rusqlite::Connection,
+    summary_id: i64,
+    package: &str,
+) -> Result<bool> {
+    let Some((workspace_id, lang, generation, revision, directory)) = connection
+        .prepare_cached(
+            "SELECT unit.workspace_id,unit.lang,unit.generation,unit.revision,
+                    walk.configuration_directory
+             FROM temp.selected_rust_unit_summaries AS unit
+             CROSS JOIN main.rust_resolution_unit_summary_walk_receipts AS walk
+               ON walk.summary_id=unit.summary_id
+             WHERE unit.summary_id=?1",
+        )?
+        .query_row([summary_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let Some(directory) = directory else {
+        return Ok(false);
+    };
+    let snapshot = super::super::WorkspaceSnapshotId {
+        workspace_id: super::super::WorkspaceId(workspace_id),
+        lang,
+        generation: super::super::GenerationId::from_persisted(generation),
+        revision,
+    };
+    let directory = std::path::Path::new(&directory);
+    let Some(configuration) = super::super::rust_acquired_cargo_config::configuration_at_directory(
+        connection,
+        &snapshot,
+        &super::super::dependency_file_evidence::NonQueryEvidenceReadRecorder,
+        directory,
+    )?
+    else {
+        return Ok(false);
+    };
+    Ok(configuration.preserves_registry_package(directory, package))
+}
+
+/// Whether this crate's member blobs contain an authored `macro_rules!`
+/// definition bound to any name in `names` (or an authored definition with no
+/// recorded name). Authored definitions reach an invocation textually from
+/// anywhere in the same crate, so under the compile-premise discharge they are
+/// the crate-wide hazard. Macro-expanded definitions keep that discharge.
+fn crate_authored_macro_definition_hazard(
+    connection: &rusqlite::Connection,
+    summary_id: i64,
+    names: &[&str],
+) -> Result<bool> {
+    let mut named = connection.prepare_cached(MACRO_FRONTIER_CRATE_NAMED_DEFINITION_SQL)?;
+    for name in names {
+        if named.query_row(params![summary_id, name], |row| row.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    connection
+        .prepare_cached(MACRO_FRONTIER_CRATE_UNNAMED_DEFINITION_SQL)?
+        .query_row([summary_id], |row| row.get::<_, bool>(0))
+        .map_err(Into::into)
+}
+
+/// Whether the built-in attribute macro `name` cannot be shadowed in the
+/// invocation's path scope: no explicit import, local item or module, no
+/// `#[macro_use]` binding, no unreviewed external glob, no reviewed glob
+/// exporting that macro, and every workspace glob certifies the name absent in
+/// the macro namespace.
+fn macro_builtin_attribute_name_is_free(
+    connection: &rusqlite::Connection,
+    blob_id: i64,
+    summary_id: i64,
+    invocation: i64,
+    bindings: &MacroFrontierBindings,
+    name: &str,
+) -> Result<bool> {
+    use brokk_bifrost_core::analyzer::symbol_path::symbol_path_segments;
+    use brokk_bifrost_rust::macro_matcher::{reviewed_package_module, reviewed_package_versions};
+
+    for import in &bindings.imports {
+        if !import.is_glob && import.name.as_deref() == Some(name) {
+            return Ok(false);
+        }
+    }
+    if !macro_prelude_cannot_bind(connection, summary_id, name)? {
+        return Ok(false);
+    }
+    let names_json = serde_json::to_string(&[name]).expect("attribute name serializes");
+    if read_macro_frontier_declarations(connection, blob_id, invocation, &names_json)?
+        .iter()
+        .any(|(_, kind)| declaration_binds_macro_frontier_namespace(*kind, "macro"))
+    {
+        return Ok(false);
+    }
+    for import in bindings.imports.iter().filter(|import| import.is_glob) {
+        let segments = symbol_path_segments(
+            brokk_bifrost_core::analyzer::Language::Rust,
+            &import.module_path,
+        );
+        let Some((head, rest)) = segments.split_first() else {
+            return Ok(false);
+        };
+        if matches!(*head, "crate" | "self" | "super")
+            || !macro_glob_route_is_external(head, import)
+        {
+            let (Some(unit_key), Some(target_module)) =
+                (&import.target_unit_key, &import.target_module_path)
+            else {
+                return Ok(false);
+            };
+            if !workspace_glob_certifies_absent(
+                connection,
+                unit_key,
+                target_module,
+                &[("macro", name)],
+            )? {
+                return Ok(false);
+            }
+            continue;
+        }
+        if reviewed_package_versions(head).is_none() {
+            return Ok(false);
+        }
+        let Some(module) = reviewed_package_module(head, &rest.join("::")) else {
+            return Ok(false);
+        };
+        if module.macros.contains(&name) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reviewed_macro_glob_closes(
+    connection: &rusqlite::Connection,
+    blob_id: i64,
+    summary_id: i64,
+    member_ordinal: i64,
+    invocation: i64,
+    terminal: &str,
+    target_names: &std::collections::BTreeSet<String>,
+    input_attributes: &[MacroInputAttribute],
+) -> Result<bool> {
+    use brokk_bifrost_core::analyzer::symbol_path::symbol_path_segments;
+    use brokk_bifrost_rust::macro_matcher::{
+        ReviewedCallSiteNamespace, reviewed_package_checksum, reviewed_package_macro,
+        reviewed_package_module, reviewed_package_versions,
+    };
+
+    let Some(bindings) =
+        read_macro_frontier_bindings(connection, blob_id, summary_id, member_ordinal, invocation)?
+    else {
+        return Ok(false);
+    };
+    if bindings.scope_start > bindings.scope_end {
+        return Ok(false);
+    }
+    let (call_site_macros, call_site_values) = reviewed_macro_call_site_names();
+    let mut explicit_names = std::collections::BTreeSet::new();
+    explicit_names.insert(terminal.to_owned());
+    explicit_names.extend(call_site_macros.iter().map(|name| (*name).to_owned()));
+    explicit_names.extend(call_site_values.iter().map(|name| (*name).to_owned()));
+
+    // Partition every glob in path scope before accepting any reviewed glob.
+    // A glob whose route names a workspace unit is a workspace glob whatever
+    // its spelling; a reviewed package spelling only stays a census candidate
+    // when its route is that package's synthetic external unit or unresolved.
+    let mut reviewed_candidates: Vec<(&MacroFrontierImport, &str, String)> = Vec::new();
+    let mut workspace_globs: Vec<&MacroFrontierImport> = Vec::new();
+    for import in bindings.imports.iter().filter(|import| import.is_glob) {
+        let segments = symbol_path_segments(
+            brokk_bifrost_core::analyzer::Language::Rust,
+            &import.module_path,
+        );
+        let Some((head, rest)) = segments.split_first() else {
+            return Ok(false);
+        };
+        let head = *head;
+        if matches!(head, "crate" | "self" | "super") || !macro_glob_route_is_external(head, import)
+        {
+            workspace_globs.push(import);
+            continue;
+        }
+        if reviewed_package_versions(head).is_none() {
+            // Any other external glob may bind any name.
+            return Ok(false);
+        }
+        reviewed_candidates.push((import, head, rest.join("::")));
+    }
+
+    let candidate_heads = reviewed_candidates
+        .iter()
+        .map(|(_, head, _)| (*head).to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+
+    // An explicit binding shadows every glob. A local binding of a glob head
+    // redirects that glob away from the extern crate, so it also keeps the
+    // frontier open. An explicit binding of the invocation name stays with the
+    // #6140 named-import route.
+    for import in &bindings.imports {
+        if import.is_glob {
+            continue;
+        }
+        let Some(name) = import.name.as_deref() else {
+            continue;
+        };
+        if explicit_names.contains(name) || candidate_heads.contains(name) {
+            return Ok(false);
+        }
+    }
+    // A crate-root `#[macro_use] extern crate` can bind the invocation name or
+    // a call-site macro name.
+    for name in std::iter::once(terminal).chain(call_site_macros.iter().copied()) {
+        if !macro_prelude_cannot_bind(connection, summary_id, name)? {
+            return Ok(false);
+        }
+    }
+    // A local item, `mod`, or macro-generated item with a glob head's name
+    // rebinds that head before the glob can reach the extern crate. Read the
+    // invoking module's declarations once for both the resolved names and the
+    // candidate heads.
+    let mut declared_names = explicit_names.clone();
+    declared_names.extend(candidate_heads.iter().cloned());
+    let names_json = serde_json::to_string(&declared_names).expect("declared names serialize");
+    let declarations =
+        read_macro_frontier_declarations(connection, blob_id, invocation, &names_json)?;
+    let mut requested_namespaces = std::collections::BTreeMap::<String, Vec<&str>>::new();
+    for name in std::iter::once(terminal).chain(call_site_macros.iter().copied()) {
+        requested_namespaces
+            .entry(name.to_owned())
+            .or_default()
+            .push("macro");
+    }
+    for name in &call_site_values {
+        requested_namespaces
+            .entry((*name).to_owned())
+            .or_default()
+            .push("value");
+    }
+    for head in &candidate_heads {
+        requested_namespaces
+            .entry(head.clone())
+            .or_default()
+            .push("type");
+    }
+    if declarations.iter().any(|(name, kind)| {
+        requested_namespaces.get(name).is_some_and(|namespaces| {
+            namespaces
+                .iter()
+                .any(|namespace| declaration_binds_macro_frontier_namespace(*kind, namespace))
+        })
+    }) {
+        return Ok(false);
+    }
+
+    let mut census_heads = std::collections::BTreeSet::new();
+    let mut census_modules = Vec::new();
+    let mut suppliers: Vec<(&'static str, &'static str, &'static [&'static str])> = Vec::new();
+    for (import, head, module_path) in reviewed_candidates {
+        let Some(module) = reviewed_package_module(head, &module_path) else {
+            // A reviewed package outside the reviewed module is still an
+            // external glob whose exports this store cannot name.
+            return Ok(false);
+        };
+        census_heads.insert(module.package);
+        census_modules.push((module.package, module));
+        if module.types.contains(&head) {
+            return Ok(false);
+        }
+        for name in &call_site_values {
+            if module.values.contains(name) || module.types.contains(name) {
+                return Ok(false);
+            }
+        }
+        for name in &call_site_macros {
+            if module.types.contains(name) || module.macros.contains(name) {
+                return Ok(false);
+            }
+        }
+        if module.macros.contains(&terminal) {
+            // The supplier binding must itself be authored (non-expanded)
+            // source; an expanded import is not a non-expanded modular
+            // binding. The declaration's own occurrence decides, not the
+            // enclosing scope's context.
+            if import.cfg_condition != "always"
+                || !import_declaration_is_primary(
+                    connection,
+                    blob_id,
+                    import.declaration_occurrence,
+                )?
+            {
+                return Ok(false);
+            }
+            suppliers.push((module.package, module.module, module.versions));
+        }
+    }
+    // A census module that exports another glob head in its type namespace
+    // could shadow that head.
+    for (_, module) in &census_modules {
+        for head in &census_heads {
+            if module.types.contains(head) {
+                return Ok(false);
+            }
+        }
+    }
+    if suppliers.is_empty() || suppliers.iter().any(|supplier| *supplier != suppliers[0]) {
+        return Ok(false);
+    }
+    let (package, module, versions) = suppliers[0];
+
+    // Each consumer reads only the fields the reviewed record states. A
+    // missing record, synthesizes flag, emitted list or call-site list keeps
+    // the frontier open.
+    let Some(capability) = reviewed_package_macro(package, module, terminal) else {
+        return Ok(false);
+    };
+    if capability.synthesizes != Some(false) {
+        return Ok(false);
+    }
+    let Some(emitted_identifiers) = capability.emitted_identifiers else {
+        return Ok(false);
+    };
+    let Some(call_sites) = capability.call_site_names else {
+        return Ok(false);
+    };
+    // Attributes inside the input are replayed by the expansion onto what it
+    // generates (proptest copies every fn arm's attributes). Only an inert
+    // builtin, the built-in `test` resolving without a shadow, or an inner
+    // directive this record states may stay.
+    for attribute in input_attributes {
+        if attribute.inert_builtin {
+            continue;
+        }
+        if attribute.path == "test" && !attribute.inner {
+            if !macro_builtin_attribute_name_is_free(
+                connection, blob_id, summary_id, invocation, &bindings, "test",
+            )? {
+                return Ok(false);
+            }
+            continue;
+        }
+        let allowed = capability.input_directives.is_some_and(|directives| {
+            directives.iter().any(|directive| {
+                directive.name == attribute.path && directive.inner == attribute.inner
+            })
+        });
+        if !allowed {
+            return Ok(false);
+        }
+    }
+    if emitted_identifiers
+        .iter()
+        .any(|identifier| target_names.contains(*identifier))
+    {
+        return Ok(false);
+    }
+    let call_site_macros = call_sites
+        .iter()
+        .filter(|name| name.namespace == ReviewedCallSiteNamespace::Macro)
+        .map(|name| name.name)
+        .collect::<Vec<_>>();
+    let call_site_values = call_sites
+        .iter()
+        .filter(|name| name.namespace == ReviewedCallSiteNamespace::Value)
+        .map(|name| name.name)
+        .collect::<Vec<_>>();
+
+    // Authored macro_rules definitions anywhere in this crate reach the
+    // invocation textually, so under the compile-premise discharge the
+    // authored-definition hazard is a crate-wide name check.
+    let mut authored_names = vec![terminal];
+    authored_names.extend(call_site_macros.iter().copied());
+    if input_attributes
+        .iter()
+        .any(|attribute| attribute.path == "test" && !attribute.inner && !attribute.inert_builtin)
+    {
+        authored_names.push("test");
+    }
+    if crate_authored_macro_definition_hazard(connection, summary_id, &authored_names)? {
+        return Ok(false);
+    }
+
+    // Call-site names resolve at the invocation site; each must be absent from
+    // every glob in scope, from explicit bindings and from module declarations,
+    // or be the reviewed builtin the record states.
+    let mut typed_names: Vec<(&str, &str)> = Vec::new();
+    typed_names.push(("macro", terminal));
+    for name in &call_site_macros {
+        typed_names.push(("macro", name));
+    }
+    for name in &call_site_values {
+        typed_names.push(("value", name));
+    }
+    for head in &census_heads {
+        typed_names.push(("type", *head));
+    }
+    for import in workspace_globs {
+        let (Some(unit_key), Some(target_module)) =
+            (&import.target_unit_key, &import.target_module_path)
+        else {
+            return Ok(false);
+        };
+        if !workspace_glob_certifies_absent(connection, unit_key, target_module, &typed_names)? {
+            return Ok(false);
+        }
+    }
+
+    let versions_json = serde_json::to_string(&versions).expect("versions serialize");
+    let Some(checksum) = reviewed_package_checksum(package) else {
+        return Ok(false);
+    };
+    if !reviewed_macro_package_identity(connection, summary_id, package, &versions_json, checksum)?
+    {
+        return Ok(false);
+    }
+    if !reviewed_macro_registry_package_is_preserved(connection, summary_id, package)? {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Reviewed macros whose expansion can invent an identifier. `include!` can
@@ -1330,6 +2625,7 @@ fn initial_reference_inventory_gap_locators(
     if sites.admits_nothing {
         return Ok(Vec::new());
     }
+    let nonmacro_placements = decide_gap_candidate_helpers(selected, sites, target, cancellation)?;
     let mut locators = Vec::new();
     let connection = selected.ready.inventory.connection();
     let result = super::super::resolution::with_resolution_read_progress_handler(
@@ -1363,6 +2659,7 @@ fn initial_reference_inventory_gap_locators(
                     brokk_bifrost_core::analyzer::source_facts::SourceOccurrenceProvenance::PrimaryNode,
                 ),
                 site_kind_code(ResolutionSiteKind::MemberReference),
+                nonmacro_placements,
             ])?;
             while let Some(row) = rows.next()? {
                 let host = row.get::<_, u32>(0)?;
@@ -1419,6 +2716,7 @@ fn target_scoped_reference_inventory_gaps(
         });
     }
 
+    let nonmacro_placements = decide_gap_candidate_helpers(selected, sites, target, cancellation)?;
     let accounted_reference_sites_json = serde_json::to_string(accounted_reference_sites)
         .expect("confirmed reverse reference sites serialize as JSON");
     let qualified_reference_sites_json = serde_json::to_string(qualified_reference_sites)
@@ -1454,6 +2752,10 @@ fn target_scoped_reference_inventory_gaps(
                 gap_origin_code(crate::analyzer::resolution::LoweringGapOrigin::Extracted(
                     ResolutionGapKind::UnsupportedCallApplicability,
                 )),
+                Option::<i64>::None,
+                Option::<i64>::None,
+                Option::<i64>::None,
+                nonmacro_placements,
             ])?;
             while let Some(row) = rows.next()? {
                 // Column 2, the qualified placeholder's reference site, is
@@ -1598,11 +2900,14 @@ fn open_gap_site_position(
 pub(crate) const MASKED_BLOB_SQL: &str = "SELECT blob.id FROM temp.selected_resolution_overlay_masks AS mask CROSS JOIN workspace_file_versions AS version ON version.file_version_id=mask.masked_file_version_id CROSS JOIN blobs AS blob ON blob.blob_oid=version.blob_oid AND blob.lang=version.lang AND blob.parse_variant=x'' AND blob.generation=version.generation WHERE mask.storage_language='rust' AND mask.persisted_relative_path=?1";
 pub(crate) const BLOB_DEFINITION_SITE_SQL: &str = "SELECT source_site FROM resolution_semantic_sites WHERE blob_id=?1 AND semantic_key=?2 AND semantic_role='definition'";
 
-/// Read a field's source provenance without expanding its occurrence arena.
-/// Only a primary source node in well-formed syntax excludes a method usage.
-/// Embedded occurrences include guessed macro arguments: even a successful
-/// field binding cannot prove what an unknown expansion will do with them.
-pub(crate) const FIELD_REFERENCE_PROVENANCE_SQL: &str = "SELECT
+/// Read an authored member site's source provenance without expanding its
+/// occurrence arena. A field (`value.name`, namespace ?3) cannot name a
+/// function, and a method call (`value.name()`, namespace ?7, NULL unless the
+/// target has no `self` receiver) cannot name a function without one. Only a
+/// primary source node in well-formed syntax excludes the site. Embedded
+/// occurrences include guessed macro arguments: even a successful binding
+/// cannot prove what an unknown expansion will do with them.
+pub(crate) const MEMBER_REFERENCE_PROVENANCE_SQL: &str = "SELECT
          json_extract(arena.spans, '$[' || context.source_occurrence || '][4]')=?6,
          NOT EXISTS(
            SELECT 1 FROM resolution_gaps AS gap
@@ -1618,7 +2923,7 @@ pub(crate) const FIELD_REFERENCE_PROVENANCE_SQL: &str = "SELECT
          ON context.blob_id=site.blob_id AND context.semantic_key=site.site
        CROSS JOIN source_occurrence_arenas AS arena ON arena.blob_id=site.blob_id
        WHERE mount.storage_language='rust' AND mount.persisted_relative_path=?1
-         AND site.role=0 AND site.namespace=?3 AND site.site_kind=?4
+         AND site.role=0 AND site.namespace IN (?3,?7) AND site.site_kind=?4
          AND site.unqualified=0 AND context.source_site=site.site";
 
 /// Read a reference site's persisted cfg condition: the condition of the
@@ -1630,8 +2935,11 @@ pub(crate) const SITE_CFG_SQL: &str = "SELECT json(context.cfg_condition)
        WHERE mount.storage_language='rust' AND mount.persisted_relative_path=?1
          AND context.source_site=?2";
 
-pub(crate) const MACRO_TEXTUAL_CLOSURE_SQL: &str =
-    include_str!("rust_reverse_macro_textual_closure.sql");
+pub(crate) const MACRO_TEXTUAL_CLOSURE_SQL: &str = concat!(
+    include_str!("rust_reverse_macro_textual_closure_prefix.sql"),
+    include_str!("rust_textual_macro_hazards.sql"),
+    include_str!("rust_reverse_macro_textual_closure.sql")
+);
 pub(crate) const CALL_ARITY_SQL: &str = include_str!("rust_reverse_call_arity.sql");
 pub(crate) const CALL_SHAPE_SQL: &str = include_str!("rust_reverse_call_shape.sql");
 
@@ -1746,17 +3054,22 @@ impl SelectedResolutionOperation<'_, '_> {
         let mut refuted_conditions = Vec::new();
         for row in statement.query_map(params![blob, site], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
+                crate::analyzer::store::stored_json_column::<_, String>(row, 0),
+                crate::analyzer::store::stored_json_column::<_, String>(row, 1),
                 row.get::<_, String>(2)?,
             ))
         })? {
             let (condition, atoms, kind) = row?;
+            let condition = condition?;
+            let atoms = atoms?;
             let condition =
                 brokk_bifrost_core::analyzer::rust_facts::decode_rust_cfg_condition(&condition)
-                    .expect("persisted cfg condition");
-            let atoms = serde_json::from_str(&atoms)
-                .map_err(|error| StoreError::new(format!("selected crate cfg atoms: {error}")))?;
+                    .ok_or_else(|| {
+                        StoreError::corrupt(format!("invalid persisted cfg condition: {condition}"))
+                    })?;
+            let atoms = serde_json::from_str(&atoms).map_err(|error| {
+                StoreError::corrupt(format!("selected crate cfg atoms: {error}"))
+            })?;
             found = true;
             // Reverse absence authority, so a detached root's absent feature
             // atoms stay unknown; see `detached_activation`.
@@ -2059,7 +3372,8 @@ impl SelectedResolutionOperation<'_, '_> {
     ) -> Result<Option<RustReverseCandidateSet>> {
         Ok(self
             .rust_reverse_candidate_set_with_reason(target, extra_names, cancellation)?
-            .ok())
+            .ok()
+            .map(|(set, _)| set))
     }
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn rust_reverse_candidate_set_with_reason(
@@ -2069,7 +3383,7 @@ impl SelectedResolutionOperation<'_, '_> {
         cancellation: &CancellationToken,
     ) -> Result<
         std::result::Result<
-            RustReverseCandidateSet,
+            (RustReverseCandidateSet, bool),
             crate::analyzer::store::resolution_selection::MissingDefinitionReason,
         >,
     > {
@@ -2104,6 +3418,7 @@ impl SelectedResolutionOperation<'_, '_> {
         };
         let hooks = RustReverseNominationHooks {
             operation: self,
+            cancellation,
             persisted_roots,
             mounted_roots,
             compare_spellings: !extra_names.is_empty(),
@@ -2113,6 +3428,7 @@ impl SelectedResolutionOperation<'_, '_> {
             definition: Cell::new(None),
             unmapped_target: Cell::new(false),
             mounted_sites: RefCell::default(),
+            inherent_target: Cell::new(false),
         };
         let mut result = super::reverse_nomination::nominate_reverse_target_with_reason(
             self,
@@ -2180,7 +3496,20 @@ impl SelectedResolutionOperation<'_, '_> {
                 candidates.locators.dedup();
             }
         }
-        Ok(result)
+        if self.has_inactive_rust_placements()?
+            && let Ok(candidates) = &mut result
+        {
+            let inactive = self.inactive_rust_paths(
+                candidates
+                    .locators
+                    .iter()
+                    .map(|locator| locator.relative_path()),
+            )?;
+            candidates
+                .locators
+                .retain(|locator| !inactive.contains(locator.relative_path()));
+        }
+        Ok(result.map(|set| (set, hooks.inherent_target.get())))
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -2202,6 +3531,7 @@ impl SelectedResolutionOperation<'_, '_> {
                             conn,
                             &base.0,
                             cancellation,
+                            self.ready.store.retention_budget(),
                         )?
                         .map(|routes| OverlayRootCoverage::Matching { base, routes })
                     }
@@ -2235,6 +3565,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 conn,
                 &base.0,
                 cancellation,
+                self.ready.store.retention_budget(),
             )?
             .map(|routes| OverlayRootCoverage::Matching {
                 base: *base,
@@ -2320,13 +3651,18 @@ WHERE coverage.expected_file_count = (
   FROM temp.selected_rust_unit_summaries unit
   CROSS JOIN main.resolution_unit_summary_placements placed ON placed.summary_id=unit.summary_id
   CROSS JOIN main.resolution_unit_summary_members member USING(summary_id,member_ordinal)
-  LEFT JOIN main.rust_resolution_unit_summary_placement_attributes attributes
+  LEFT JOIN main.rust_resolution_unit_summary_placement_attributes_surface attributes
    USING(summary_id,container_path,member_ordinal)
   LEFT JOIN temp.selected_resolution_mounts mount ON mount.storage_language='rust'
    AND mount.persisted_relative_path=member.rel_path
+  LEFT JOIN main.rust_placement_root_route_selections selection ON selection.workspace_id=coverage.workspace_id AND selection.lang='rust'
+   AND selection.generation=coverage.generation AND selection.unit_key=unit.unit_key
+   AND selection.rel_path=member.rel_path AND selection.summary_id=unit.summary_id
+   AND selection.blob_id=mount.blob_id AND selection.valid_from<=coverage.revision
+   AND (selection.valid_until IS NULL OR coverage.revision<selection.valid_until)
   LEFT JOIN main.rust_placement_root_route_seals seal
    ON seal.summary_id=unit.summary_id AND seal.rel_path=member.rel_path AND seal.blob_id=mount.blob_id
-   AND seal.authority_digest=coverage.authority_digest AND seal.derivation_identity=coverage.derivation_identity
+   AND seal.authority_digest=selection.product_digest AND seal.derivation_identity=coverage.derivation_identity
   WHERE attributes.placement IS NULL OR attributes.placement<>'enum_declaration'
   GROUP BY unit.summary_id,member.rel_path,mount.blob_id
  ))
@@ -2362,7 +3698,7 @@ WHERE coverage.expected_file_count = (
   FROM temp.selected_rust_unit_summaries unit
   CROSS JOIN main.resolution_unit_summary_placements placed ON placed.summary_id=unit.summary_id
   CROSS JOIN main.resolution_unit_summary_members member USING(summary_id,member_ordinal)
-  LEFT JOIN main.rust_resolution_unit_summary_placement_attributes attributes
+  LEFT JOIN main.rust_resolution_unit_summary_placement_attributes_surface attributes
    USING(summary_id,container_path,member_ordinal)
   LEFT JOIN main.workspace_file_versions file INDEXED BY idx_workspace_file_versions_snapshot_kind
    ON file.workspace_id=coverage.workspace_id AND file.lang='rust' AND file.generation=coverage.generation
@@ -2374,9 +3710,14 @@ WHERE coverage.expected_file_count = (
    AND mount.persisted_relative_path=member.rel_path
   LEFT JOIN temp.selected_resolution_overlay_masks mask ON mask.storage_language='rust'
    AND mask.persisted_relative_path=member.rel_path
+  LEFT JOIN main.rust_placement_root_route_selections selection ON selection.workspace_id=coverage.workspace_id AND selection.lang='rust'
+   AND selection.generation=coverage.generation AND selection.unit_key=unit.unit_key
+   AND selection.rel_path=member.rel_path AND selection.summary_id=unit.summary_id
+   AND selection.blob_id=attachment.id AND selection.valid_from<=coverage.revision
+   AND (selection.valid_until IS NULL OR coverage.revision<selection.valid_until)
   LEFT JOIN main.rust_placement_root_route_seals seal
    ON seal.summary_id=unit.summary_id AND seal.rel_path=member.rel_path AND seal.blob_id=attachment.id
-   AND seal.authority_digest=coverage.authority_digest AND seal.derivation_identity=coverage.derivation_identity
+   AND seal.authority_digest=selection.product_digest AND seal.derivation_identity=coverage.derivation_identity
   WHERE attributes.placement IS NULL OR attributes.placement<>'enum_declaration'
   GROUP BY unit.summary_id,member.rel_path,attachment.id
  ))
@@ -2407,13 +3748,30 @@ WHERE coverage.expected_file_count = (
  )
 "#;
 
+// Surface equality is authority only for publications from this binary's
+// structural format. A missing or stale side takes the existing changed path.
+fn current_overlay_surfaces_sql(sql: &str) -> String {
+    let prior = crate::analyzer::store::surface_relations::current_surface_sql("prior", "base");
+    let current =
+        crate::analyzer::store::surface_relations::current_surface_sql("current", "mounted_blob");
+    sql.replace(
+        "LEFT JOIN main.surface_sets prior ON prior.blob_id=base.id AND prior.list_digest=?1",
+        &format!("LEFT JOIN main.blobs mounted_blob ON mounted_blob.id=mount.blob_id\n LEFT JOIN main.surface_sets prior ON prior.blob_id=base.id AND prior.list_digest=?1 AND {prior}"),
+    ).replace(
+        "LEFT JOIN main.surface_sets current ON current.blob_id=mount.blob_id AND current.list_digest=?1",
+        &format!("LEFT JOIN main.surface_sets current ON current.blob_id=mount.blob_id AND current.list_digest=?1 AND {current}"),
+    )
+}
+
 fn rust_overlay_root_coverage(
     conn: &rusqlite::Connection,
 ) -> Result<Option<(RootRouteCoverage, bool)>> {
     use rusqlite::OptionalExtension;
 
     Ok(conn
-        .prepare_cached(OVERLAY_ROOT_ROUTE_COVERAGE_SQL)?
+        .prepare_cached(&current_overlay_surfaces_sql(
+            OVERLAY_ROOT_ROUTE_COVERAGE_SQL,
+        ))?
         .query_row(
             [super::super::surface_relations::surface_list_digest("rust")],
             |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)),
@@ -2549,8 +3907,8 @@ WHERE member.summary_id=?1 AND member.member_ordinal=?2
 // the masked original for each replacement.
 const BASE_RENAME_NAME_SQL: &str = r#"
 SELECT 1
-FROM main.rust_resolution_unit_summary_exports AS export
- INDEXED BY rust_resolution_unit_summary_exports_name
+FROM main.rust_resolution_unit_summary_exports_surface AS export
+ INDEXED BY rust_resolution_unit_summary_exports_surface_name
 CROSS JOIN temp.selected_rust_unit_summaries AS unit
  INDEXED BY selected_rust_unit_summaries_summary ON unit.summary_id=export.summary_id
 WHERE export.name=?1
@@ -2640,7 +3998,8 @@ fn edited_imports_stay_in_rename_frontier(
 ) -> Result<bool> {
     let conn = operation.ready.inventory.connection();
     let digest = super::super::surface_relations::surface_list_digest("rust");
-    let mut mounts = conn.prepare_cached(CHANGED_RENAME_MOUNTS)?;
+    let sql = current_overlay_surfaces_sql(CHANGED_RENAME_MOUNTS);
+    let mut mounts = conn.prepare_cached(&sql)?;
     let mut imports = conn.prepare_cached(EDITED_RENAME_IMPORTS_SQL)?;
     let mut routes = conn.prepare_cached(EDITED_RENAME_BASE_ROUTES_SQL)?;
     let mut checked_base_names = false;
@@ -2650,6 +4009,13 @@ fn edited_imports_stay_in_rename_frontier(
         let base: i64 = mount.get(0)?;
         let edited: i64 = mount.get(1)?;
         let path: String = mount.get(2)?;
+        for blob in [base, edited] {
+            if super::super::surface_relations::admitted_surface_fingerprint(conn, blob, &digest)?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
         let edits = imports
             .query_map(params![base, edited, digest, old_name], |row| {
                 Ok((
@@ -2727,7 +4093,8 @@ fn rust_overlay_is_spelling_edit(
     names: &[String; 2],
     cancellation: &CancellationToken,
 ) -> Result<bool> {
-    let mut statement = conn.prepare_cached(CHANGED_RENAME_MOUNTS)?;
+    let sql = current_overlay_surfaces_sql(CHANGED_RENAME_MOUNTS);
+    let mut statement = conn.prepare_cached(&sql)?;
     let mut rows =
         statement.query([super::super::surface_relations::surface_list_digest("rust")])?;
     let mut changed = false;
@@ -2751,6 +4118,7 @@ type RustRenameExposure = ([u8; 32], String, String, String);
 
 struct RustReverseNominationHooks<'a, 'store, 'input> {
     operation: &'a SelectedResolutionOperation<'store, 'input>,
+    cancellation: &'a CancellationToken,
     persisted_roots: Option<RootRouteCoverage>,
     mounted_roots: Option<&'a super::super::rust_placement_root_routes::OverlayRoutes>,
     compare_spellings: bool,
@@ -2760,6 +4128,7 @@ struct RustReverseNominationHooks<'a, 'store, 'input> {
     definition: Cell<Option<SemanticId>>,
     unmapped_target: Cell<bool>,
     mounted_sites: RefCell<BTreeSet<(String, i64, u32)>>,
+    inherent_target: Cell<bool>,
 }
 
 impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
@@ -2962,9 +4331,27 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         // same-named trait each site meant.
         let owner_sites = conn
             .prepare_cached(MEMBER_OWNER_SITE_SQL)?
-            .query_map(params![blob, site], |row| row.get::<_, i64>(0))?
+            .query_map(params![blob, site], |row| {
+                Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, bool>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let member_of_an_owner = !owner_sites.is_empty();
+        let unoverlaid = if let Some(ordinal) = self
+            .definition
+            .get()
+            .and_then(|definition| definition.ordinal())
+        {
+            let mount = self
+                .operation
+                .mount_table()
+                .mount_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
+            !self.operation.is_overlay_mount(&mount)
+        } else {
+            false
+        };
+        self.inherent_target
+            .set(unoverlaid && matches!(owner_sites.as_slice(), [(_, true)]));
+        let member_of_an_owner = owner_sites.iter().any(|(site, _)| site.is_some());
+        let owner_sites = owner_sites.into_iter().filter_map(|(site, _)| site);
         let mut exposures = conn.prepare_cached(EXPORTS_SQL)?;
         let mut exports = Vec::new();
         for exposed_site in std::iter::once(site).chain(owner_sites) {
@@ -3049,13 +4436,24 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         // same target. The route rows name the blob; the lexical half
         // below finds those uses. Forward confirmation proves each.
         if let Some((authority, derivation)) = &self.persisted_roots {
-            let mut query = conn.prepare_cached(ROOT_REFERENCES_SQL)?;
             for spelling in std::iter::once(name).chain(extra_names.iter()) {
-                for row in query.query_map(
-                    params![key, module, spelling, authority, derivation],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u32>(1)?)),
-                )? {
-                    let (route_blob, site) = row?;
+                let rows = read_root_references(
+                    conn,
+                    key,
+                    module,
+                    spelling,
+                    authority,
+                    derivation,
+                    self.cancellation,
+                )?;
+                let Some(rows) = rows else {
+                    return Ok(ReverseExposureStep {
+                        candidates: Vec::new(),
+                        sources: Vec::new(),
+                        successors: Vec::new(),
+                    });
+                };
+                for (route_blob, site) in rows {
                     candidates.push((route_blob, site));
                     sources.push((route_blob, spelling.clone(), None));
                 }
@@ -3369,6 +4767,14 @@ impl RustReverseDomains {
         }
         Ok(())
     }
+    /// The caller roots whose contexts confirm the sites of `path`.
+    fn callers_of<'a>(&'a self, path: &str) -> impl Iterator<Item = &'a Path> + 'a {
+        self.files
+            .get(path)
+            .expect("file domain precedes nomination filtering")
+            .iter()
+            .map(|&index| self.proof.required[index].view.caller.as_path())
+    }
     fn contexts(
         &self,
         selected: &SelectedResolutionOperation<'_, '_>,
@@ -3455,7 +4861,7 @@ fn required_reverse_domain(
 #[derive(Clone, Copy, Debug)]
 enum RustCheapExclusion {
     CallShapeOrArity,
-    AuthoredField,
+    AuthoredMember,
     InactiveCfg,
 }
 
@@ -3608,6 +5014,7 @@ pub fn confirm_rust_reverse_references(
         // Observe the existing bounded result without finishing or polling the
         // session again. Stopped blobs still leave a charge/outcome receipt.
         let outcome = match &confirmed.session {
+            PartialReverseSession::Resolved(reverse::ReverseBatch::Unavailable(_)) => "unavailable",
             PartialReverseSession::Resolved(_) => "complete",
             PartialReverseSession::BudgetStopped { .. } => "bounded",
             PartialReverseSession::Cancelled => "cancelled",
@@ -3624,10 +5031,9 @@ pub fn confirm_rust_reverse_references(
             .write_all(&bytes)?;
     }
     let outcome = match confirmed.session {
-        PartialReverseSession::Cancelled => reverse::ReverseBatch::Cancelled {
-            stage: reverse::ReverseCancellationStage::Context,
-            completion: cancelled_completion(),
-        },
+        PartialReverseSession::Cancelled => {
+            reverse::ReverseBatch::cancelled(reverse::ReverseCancellationStage::Context)
+        }
         PartialReverseSession::Resolved(batch) => batch,
         // The locators that finished keep their reports. The in-flight locator
         // and every later one are unattempted, never absent.
@@ -3668,19 +5074,9 @@ fn rust_reverse_preparation_error<T, L>(outcome: reverse::ReverseBatch<T, L>) ->
         reverse::ReverseBatch::Unavailable(reason) => {
             StoreError::new(format!("reverse confirmation unavailable: {reason:?}"))
         }
-        reverse::ReverseBatch::UnsupportedContext => {
-            StoreError::new("reverse confirmation caller profile unavailable")
-        }
         _ => unreachable!("only a preparation failure reaches its Rust consumer mapping"),
     }
 }
-
-/// F consumes plural shared session reports directly; point adapters stay outside F.
-#[doc(hidden)]
-pub type RustReverseConfirmation = reverse::ReverseBatch<
-    Vec<reverse::ReverseSessionReport<SelectedRustReferenceAnswer>>,
-    brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit,
->;
 
 enum RustContractCompletion {
     Confirmed(Option<ResolutionCompletion>),
@@ -3808,6 +5204,39 @@ fn retain_owned_reverse_rejection(
     )
 }
 
+fn call_qualifier_has_explicit_type_arguments(
+    selected: &SelectedResolutionOperation<'_, '_>,
+    reference: SemanticId,
+    cancellation: &CancellationToken,
+) -> Result<Option<bool>> {
+    use crate::analyzer::resolution::{
+        FactPageVisitor, LoweredCallApplicabilityObligation, SelectedTypedFactSource,
+        SelectedTypedRow, TypedFactRequest,
+    };
+    let typed = selected.ready.typed_source();
+    let mut owner_argument_counts = Vec::new();
+    let mut collect = |rows: &[SelectedTypedRow<LoweredCallApplicabilityObligation>]| {
+        owner_argument_counts.extend(
+            rows.iter()
+                .map(|row| row.row().owner_type_argument_slots().len()),
+        );
+        Ok(!cancellation.is_cancelled())
+    };
+    let outcome = match typed.visit_call_applicability_pages_for_callee_references(
+        TypedFactRequest::new(&[reference]),
+        cancellation,
+        &mut FactPageVisitor::new(&mut collect),
+    ) {
+        Ok(outcome) => outcome,
+        Err(_error) if cancellation.is_cancelled() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if outcome.is_cancelled() || owner_argument_counts.is_empty() {
+        return Ok(Some(true));
+    }
+    Ok(Some(owner_argument_counts.iter().any(|count| *count > 0)))
+}
+
 /// Whether a rejected site's unresolved Type path root is a Cargo dependency
 /// alias unavailable to this target. Cargo target kinds have different
 /// dependency sets: a `build.rs` may name a normal dependency that exists on
@@ -3834,6 +5263,7 @@ fn wrong_target_workspace_dependency(
             ResolutionIncompleteReason::OpenBoundary {
                 semantic,
                 status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                ..
             } => Some(*semantic),
             _ => None,
         })
@@ -4027,9 +5457,11 @@ struct RustReverseQueries<'a, 'store, 'input> {
     selected: &'a mut SelectedResolutionOperation<'store, 'input>,
     cancellation: &'a CancellationToken,
     admitted: Option<&'a HashSet<ProjectFile>>,
+    advisory_admitted: Option<&'a HashSet<ProjectFile>>,
     confirm: &'a ConfirmReferences<'a>,
     unavailable: Option<SelectedResolutionUnavailable>,
     stale: Option<SelectedResolutionStale>,
+    inherent_targets: HashMap<CodeUnit, bool>,
     #[cfg(any(test, feature = "test-support"))]
     definition_mounts: HashSet<SelectedResolutionMountOrdinal>,
 }
@@ -4082,6 +5514,33 @@ impl RustReverseQueries<'_, '_, '_> {
             "one confirmation group is one candidate blob: {locators:?}"
         );
         if domain.is_empty() {
+            let caller = Path::new(first.relative_path());
+            let caller_mount = selected
+                .mount_table()
+                .path_selected("rust", &super::selected_path_key(caller));
+            if caller_mount.is_err() && selected.ready.inventory.selected_read_cancelled() {
+                return Ok(ReverseBatch::cancelled(
+                    reverse::ReverseCancellationStage::Prepare,
+                ));
+            }
+            if !caller_mount? {
+                return Ok(ReverseBatch::UnsupportedContext);
+            }
+            match selected.rust_demand_preparation_for_caller_in_session(
+                caller,
+                cancellation,
+                None,
+            )? {
+                super::SelectedRustCallerDemandOutcome::Unavailable => {
+                    return Ok(ReverseBatch::UnsupportedContext);
+                }
+                super::SelectedRustCallerDemandOutcome::Cancelled => {
+                    return Ok(ReverseBatch::cancelled(
+                        reverse::ReverseCancellationStage::Prepare,
+                    ));
+                }
+                super::SelectedRustCallerDemandOutcome::Ready(_) => {}
+            }
             return Err(StoreError::new(format!(
                 "reverse reference has no selected crate root: {first:?}"
             )));
@@ -4116,10 +5575,9 @@ impl RustReverseQueries<'_, '_, '_> {
             .collect::<HashSet<_>>();
         if !selected.all_rust_definitions_located(&units, cancellation)? {
             if cancellation.is_cancelled() {
-                return Ok(ReverseBatch::Cancelled {
-                    stage: reverse::ReverseCancellationStage::Projection,
-                    completion: cancelled_completion(),
-                });
+                return Ok(ReverseBatch::cancelled(
+                    reverse::ReverseCancellationStage::Projection,
+                ));
             }
             return Err(StoreError::new(format!(
                 "confirmed reverse targets have no selected definitions: {units:?}"
@@ -4251,9 +5709,15 @@ impl RustReverseQueries<'_, '_, '_> {
                         ]),
                     ));
                 }
+                reverse::ReverseBatch::UnsupportedContext => {
+                    return Ok(RustContractCompletion::Incomplete(
+                        ResolutionCompletion::incomplete([
+                            ResolutionIncompleteReason::RustUnownedReverseCaller(definition),
+                        ]),
+                    ));
+                }
                 other @ (reverse::ReverseBatch::Stale(_)
-                | reverse::ReverseBatch::Unavailable(_)
-                | reverse::ReverseBatch::UnsupportedContext) => {
+                | reverse::ReverseBatch::Unavailable(_)) => {
                     return Err(rust_reverse_preparation_error(other));
                 }
             };
@@ -4305,6 +5769,7 @@ struct RustReverseRetained {
 struct RustReverseRetentionInput<'a> {
     target: &'a CodeUnit,
     definition: SemanticId,
+    inherent_target: bool,
     type_terminal_references: &'a HashSet<SemanticId>,
     type_prefix_references: &'a HashSet<SemanticId>,
     auxiliary_type_prefix_references: &'a HashSet<SemanticId>,
@@ -4389,6 +5854,7 @@ fn prepare_reference_partition(
         &RustReverseRetentionInput {
             target: retention.target,
             definition,
+            inherent_target: retention.inherent_target,
             type_terminal_references: &type_terminals,
             type_prefix_references: &type_prefixes,
             auxiliary_type_prefix_references: &auxiliary_prefixes,
@@ -4472,6 +5938,7 @@ impl reverse::ReverseFileHooks<()> for RustReferenceFiles<'_, '_, '_, '_> {
             RustReverseRetentionInput {
                 target: self.retention.target,
                 definition: self.retention.definition,
+                inherent_target: self.retention.inherent_target,
                 type_terminal_references: self.retention.type_terminal_references,
                 type_prefix_references: self.retention.type_prefix_references,
                 auxiliary_type_prefix_references: self.retention.auxiliary_type_prefix_references,
@@ -4505,11 +5972,21 @@ impl reverse::ReverseFileHooks<()> for RustReferenceFiles<'_, '_, '_, '_> {
                     ]));
                 Ok(ReverseBlobControl::Continue)
             }
+            ReverseBatch::UnsupportedContext => {
+                self.retained
+                    .inventory
+                    .include(&ResolutionCompletion::incomplete([
+                        ResolutionIncompleteReason::RustUnownedReverseCaller(
+                            self.retention.definition,
+                        ),
+                    ]));
+                Ok(ReverseBlobControl::Continue)
+            }
             ReverseBatch::Cancelled { .. } => Ok(ReverseBlobControl::Cancelled),
             ReverseBatch::TimeStopped => Ok(ReverseBlobControl::TimeBudgetExceeded),
-            other @ (ReverseBatch::Stale(_)
-            | ReverseBatch::Unavailable(_)
-            | ReverseBatch::UnsupportedContext) => Err(rust_reverse_preparation_error(other)),
+            other @ (ReverseBatch::Stale(_) | ReverseBatch::Unavailable(_)) => {
+                Err(rust_reverse_preparation_error(other))
+            }
         }
     }
 }
@@ -4521,6 +5998,53 @@ fn run_reference_files(
     retention: &RustReverseRetentionInput<'_>,
     admitted: &[(&SelectedSemanticLocator, SemanticId)],
 ) -> Result<SelectedResolutionOperationOutcome<retained::RetainedPartition>> {
+    // One frontier preparation for every admitted blob file and the caller
+    // root of each blob's contexts, which is what a blob's confirmation
+    // prepares. The retained macro-front cache keys the exact requested file
+    // set, so a single stable set per request lets repeated requests hit it;
+    // the per-blob frontier calls in the confirm loop then find every file
+    // already checked.
+    let mut frontier_files = Vec::new();
+    let mut previous = None;
+    for (locator, _) in admitted {
+        // Admitted sites are grouped by file: collect each file's roots once.
+        let path = locator.relative_path();
+        if previous.replace(path) == Some(path) {
+            continue;
+        }
+        frontier_files.push(Path::new(path));
+        frontier_files.extend(retention.domains.callers_of(path));
+    }
+    frontier_files.sort_unstable();
+    frontier_files.dedup();
+    if !frontier_files.is_empty() {
+        // The preparation is optional work ahead of the per-file boundaries, so
+        // it stops at the soft deadline instead of running the whole range past
+        // it. Its stopped build rolls back and is not retained, and the first
+        // boundary below then ends the partition as a time-budget stop.
+        let prefetch_cancellation = cancellation.child_stopping_at_soft_deadline();
+        match selected.with_prepared_rust_macro_frontiers(
+            &frontier_files,
+            &prefetch_cancellation,
+            || Ok(SelectedResolutionOperationOutcome::Native(())),
+        )? {
+            SelectedResolutionOperationOutcome::Native(()) => {}
+            SelectedResolutionOperationOutcome::Unavailable(reason) => {
+                return Ok(SelectedResolutionOperationOutcome::Unavailable(reason));
+            }
+            SelectedResolutionOperationOutcome::Stale(reason) => {
+                return Ok(SelectedResolutionOperationOutcome::Stale(reason));
+            }
+            SelectedResolutionOperationOutcome::Cancelled(completion) => {
+                // Only the soft deadline stops the prefetch without cancelling
+                // the request. Anything else falls through to the per-file
+                // preparation, which is the pre-prefetch behavior.
+                if cancellation.is_cancelled() {
+                    return Ok(SelectedResolutionOperationOutcome::Cancelled(completion));
+                }
+            }
+        }
+    }
     let mut hooks = RustReferenceFiles {
         selected,
         cancellation,
@@ -4566,7 +6090,7 @@ struct RecheckedPartition {
     answers: Vec<(usize, SemanticId, ReferenceResolution)>,
 }
 
-impl crate::analyzer::resolution::worker_transport::WorkerAnswer for RecheckedPartition {
+impl crate::analyzer::store::worker_transport::WorkerAnswer for RecheckedPartition {
     fn translate(
         self,
         translation: &impl crate::analyzer::resolution::ResolutionIdentityTranslation,
@@ -4707,11 +6231,19 @@ impl reverse::ReverseFileHooks<()> for RustRecheckFiles<'_, '_, '_> {
                 .collect();
                 self.append_answers(file.range, answers)
             }
+            ReverseBatch::UnsupportedContext => {
+                let answers = std::iter::repeat_with(|| {
+                    ReferenceResolution::Omitted(ReferenceOmission::UnsupportedContext)
+                })
+                .take(file.range.len())
+                .collect();
+                self.append_answers(file.range, answers)
+            }
             ReverseBatch::Cancelled { .. } => Ok(ReverseBlobControl::Cancelled),
             ReverseBatch::TimeStopped => Ok(ReverseBlobControl::TimeBudgetExceeded),
-            other @ (ReverseBatch::Stale(_)
-            | ReverseBatch::Unavailable(_)
-            | ReverseBatch::UnsupportedContext) => Err(rust_reverse_preparation_error(other)),
+            other @ (ReverseBatch::Stale(_) | ReverseBatch::Unavailable(_)) => {
+                Err(rust_reverse_preparation_error(other))
+            }
         }
     }
 }
@@ -4839,7 +6371,7 @@ impl RustReverseQueries<'_, '_, '_> {
                         semantic,
                         status:
                             crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
-                    } if selected
+                     ..} if selected
                         .ready
                         .context_identities
                         .named_reason(*semantic)
@@ -5101,21 +6633,59 @@ impl RustReverseQueries<'_, '_, '_> {
         };
         let wrong_target_dependency =
             wrong_target_workspace_dependency(selected, locator, reference, &answer, cancellation)?;
+        let standard_qualified_call = input.inherent_target
+            && !answer_bound
+            && answer_targets.is_empty()
+            && answer.binding().targets().is_empty()
+            && answer.site_metadata().is_some_and(|metadata| {
+                metadata.site_kind() == ResolutionSiteKind::CallableReference
+                    && !metadata.unqualified()
+            })
+            && matches!(&completion, ResolutionCompletion::Incomplete(reasons)
+            if !reasons.is_empty() && reasons.iter().all(|reason|
+                matches!(reason, ResolutionIncompleteReason::OpenBoundary {
+                    status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                    provenance: Some(_), ..
+                })));
+        let sysroot_excluded = if standard_qualified_call {
+            let Some(has_arguments) =
+                call_qualifier_has_explicit_type_arguments(selected, reference, cancellation)?
+            else {
+                return Ok(None);
+            };
+            !has_arguments
+        } else {
+            false
+        };
+        if sysroot_excluded {
+            completion = ResolutionCompletion::Complete;
+        }
         let target_inaccessible = !answer_bound
             && answer_targets.is_empty()
             && completion == ResolutionCompletion::Complete
             && target_access_denied_at(selected, locator, definition, reference, cancellation)?;
-        let open_surface = ResolutionIncompleteReason::OpenBoundary {
-            semantic: reference,
-            status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
-        };
         let mut owner_excluded = false;
         if !answer_bound
             && let ResolutionCompletion::Incomplete(reasons) = &completion
-            && reasons.contains(&open_surface)
+            && reasons.iter().any(|reason| {
+                matches!(reason,
+                ResolutionIncompleteReason::OpenBoundary {
+                    semantic,
+                    status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                    ..
+                } if *semantic == reference)
+            })
             && member_owner_unnameable_at(selected, definition, reference, cancellation)?
         {
-            completion = reasons.without_reasons([open_surface]).map_or(
+            let open_surfaces = reasons.iter().copied().filter(|reason| {
+                matches!(reason,
+                ResolutionIncompleteReason::OpenBoundary {
+                    semantic,
+                    status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                    ..
+                } if *semantic == reference)
+            });
+            completion = reasons.without_reasons(open_surfaces).map_or(
                 ResolutionCompletion::Complete,
                 ResolutionCompletion::Incomplete,
             );
@@ -5143,7 +6713,8 @@ impl RustReverseQueries<'_, '_, '_> {
             || !answer_targets.is_empty()
             || wrong_target_dependency
             || target_inaccessible
-            || owner_excluded;
+            || owner_excluded
+            || sysroot_excluded;
         // Inventory completion tracks whether this source site
         // was accounted for. The retained binding carries its
         // own forward uncertainty and does not make the scan
@@ -5281,12 +6852,13 @@ impl RustReverseQueries<'_, '_, '_> {
                         .push((reference, rejected));
                     continue;
                 }
-                let open_surface = ResolutionIncompleteReason::OpenBoundary {
-                    semantic: reference,
-                    status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
-                };
                 if let ResolutionCompletion::Incomplete(reasons) = &rejected
-                    && reasons.contains(&open_surface)
+                    && reasons.iter().any(|reason| matches!(reason,
+                        ResolutionIncompleteReason::OpenBoundary {
+                            semantic,
+                            status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                            ..
+                        } if *semantic == reference))
                     && member_owner_unnameable_at(
                         selected,
                         input.definition,
@@ -5294,7 +6866,13 @@ impl RustReverseQueries<'_, '_, '_> {
                         cancellation,
                     )?
                 {
-                    rejected = reasons.without_reasons([open_surface]).map_or(
+                    let open_surfaces = reasons.iter().copied().filter(|reason| matches!(reason,
+                        ResolutionIncompleteReason::OpenBoundary {
+                            semantic,
+                            status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                            ..
+                        } if *semantic == reference));
+                    rejected = reasons.without_reasons(open_surfaces).map_or(
                         ResolutionCompletion::Complete,
                         ResolutionCompletion::Incomplete,
                     );
@@ -5342,7 +6920,8 @@ impl RustReverseQueries<'_, '_, '_> {
                     &[],
                     self.cancellation,
                 )? {
-                    Ok(mut set) => {
+                    Ok((mut set, inherent)) => {
+                        self.inherent_targets.insert(target.clone(), inherent);
                         match self.selected.rust_reverse_open_frontier_paths(
                             target,
                             &set.names,
@@ -5430,12 +7009,22 @@ impl RustReverseQueries<'_, '_, '_> {
             // not this answer's gap. Without an admission the target's own
             // file is in scope even when no locator nominated it, because a
             // gap there can hide a self-reference the answer would list.
-            let inventory_files = match self.admitted {
+            let mut inventory_files = match self.admitted {
                 Some(admitted) => admitted.clone(),
                 None => candidate_set
                     .files(self.selected.ready.project.root(), target)
                     .collect::<HashSet<_>>(),
             };
+            let inactive_paths = self.selected.inactive_rust_paths(
+                inventory_files
+                    .iter()
+                    .map(crate::path_utils::rel_path_string)
+                    .collect::<Vec<_>>()
+                    .iter()
+                    .map(String::as_str),
+            )?;
+            inventory_files
+                .retain(|file| !inactive_paths.contains(&crate::path_utils::rel_path_string(file)));
             let mut domain_paths = inventory_files
                 .iter()
                 .map(crate::path_utils::rel_path_string)
@@ -5451,10 +7040,24 @@ impl RustReverseQueries<'_, '_, '_> {
             let mut inventory = ResolutionCompletionAccumulator::default();
             let mut open_sites = Vec::new();
             let mut inactive_cfg_target = None;
-            let mut inactive_cfg_sites = Vec::new();
             let target_activation =
                 self.selected
                     .reverse_target_activation(definition, target, self.cancellation)?;
+            let mut inactive_cfg_sites =
+                if matches!(target_activation, RustReverseTargetActivation::Active) {
+                    match self.inactive_module_sites(
+                        target,
+                        definition,
+                        candidate_set,
+                        request,
+                        &mut site_line_sources,
+                    )? {
+                        Some(sites) => sites,
+                        None => return Ok(SelectedRustReverseBatchOutcome::Cancelled),
+                    }
+                } else {
+                    Vec::new()
+                };
             // An inactive or unknown target nominates no site; the prepared
             // set is borrowed either way, never edited.
             let nominated: &[SelectedSemanticLocator] = match &target_activation {
@@ -5547,6 +7150,10 @@ impl RustReverseQueries<'_, '_, '_> {
                 }
             };
             let mut locators = merged_locators([nominated, &gap_locators, &[]]);
+            let inactive = self
+                .selected
+                .inactive_rust_paths(locators.iter().map(|locator| locator.relative_path()))?;
+            locators.retain(|locator| !inactive.contains(locator.relative_path()));
             let mut prefix_locators = Vec::new();
 
             let mut type_terminal_prefixes = HashMap::default();
@@ -5708,20 +7315,22 @@ impl RustReverseQueries<'_, '_, '_> {
             // preparation; grouping them is what makes the reverse pay for a
             // candidate blob once instead of once per site.
             let mut admitted_sites = Vec::new();
-            let mut field_provenance = self
+            let mut member_provenance = self
                 .selected
                 .ready
                 .inventory
                 .connection()
-                .prepare_cached(FIELD_REFERENCE_PROVENANCE_SQL)?;
+                .prepare_cached(MEMBER_REFERENCE_PROVENANCE_SQL)?;
             let connection = self.selected.ready.inventory.connection();
             let mut site_cfg = connection.prepare_cached(SITE_CFG_SQL)?;
             let mut call_shape = (request == RustReverseRequest::CallSites)
                 .then(|| connection.prepare_cached(CALL_SHAPE_SQL))
                 .transpose()?;
             let mut excluded_sites = Vec::new();
-            let formal_arities = if request == RustReverseRequest::CallSites {
-                let arities = connection
+            let arities = if request == RustReverseRequest::CallSites
+                || (target.is_function() && target.owner_is_type_scope())
+            {
+                connection
                     .prepare_cached(CALL_ARITY_SQL)?
                     .query_map(
                         params![
@@ -5730,7 +7339,22 @@ impl RustReverseQueries<'_, '_, '_> {
                         ],
                         |row| Ok((row.get::<_, Option<usize>>(0)?, row.get::<_, bool>(1)?)),
                     )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+            // Rust method-call syntax names only an associated function with
+            // a `self` receiver. A free function never has one. An associated
+            // function lacks one only when every cfg alternative has a known
+            // formal list without it: a missing or unknown inventory proves
+            // nothing.
+            let receiverless = target.is_function()
+                && (!target.owner_is_type_scope()
+                    || (!arities.is_empty()
+                        && arities
+                            .iter()
+                            .all(|(arity, receiver)| arity.is_some() && !receiver)));
+            let formal_arities = if request == RustReverseRequest::CallSites {
                 if arities.is_empty() || arities.iter().any(|(arity, _)| arity.is_none()) {
                     None
                 } else {
@@ -5776,7 +7400,7 @@ impl RustReverseQueries<'_, '_, '_> {
                         .optional()?
                 {
                     let condition =
-                        super::super::resolution_prepare::rust_authority::decode_cfg(&condition);
+                        super::super::resolution_prepare::rust_authority::decode_cfg(&condition)?;
                     if condition
                         != brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition::Always
                     {
@@ -5874,11 +7498,12 @@ impl RustReverseQueries<'_, '_, '_> {
                 // Keep inventory_files from before this exclusion: a file
                 // with no remaining candidate can still hide a reference in
                 // an unexpanded macro or another enumeration gap. Only the
-                // irrelevant field's binding doubt is discharged here.
-                let mut speculative_field = false;
+                // irrelevant field's or method call's binding doubt is
+                // discharged here.
+                let mut speculative_member = false;
                 if target.is_function()
                     && let Some(site) = locator.source_site()
-                    && let Some((primary, well_formed)) = field_provenance.query_row(
+                    && let Some((primary, well_formed)) = member_provenance.query_row(
                         params![
                             locator.relative_path(),
                             i64::from(site.get()),
@@ -5892,6 +7517,7 @@ impl RustReverseQueries<'_, '_, '_> {
                             super::super::source_facts::provenance_code(
                                 brokk_bifrost_core::analyzer::source_facts::SourceOccurrenceProvenance::PrimaryNode,
                             ),
+                            receiverless.then(|| namespace_code(ResolutionNamespace::Callable)),
                         ],
                         |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
                     ).optional()?
@@ -5904,10 +7530,10 @@ impl RustReverseQueries<'_, '_, '_> {
                             &mut excluded_sites,
                         )?;
                         #[cfg(any(test, feature = "test-support"))]
-                        observer.cheap_exclusion(locator, RustCheapExclusion::AuthoredField);
+                        observer.cheap_exclusion(locator, RustCheapExclusion::AuthoredMember);
                         continue;
                     }
-                    speculative_field = !primary;
+                    speculative_member = !primary;
                 }
                 let reference = match self.selected.ready.lookup_locator(
                     &lexical,
@@ -5924,10 +7550,10 @@ impl RustReverseQueries<'_, '_, '_> {
                         return Ok(SelectedRustReverseBatchOutcome::Cancelled);
                     }
                 };
-                if speculative_field {
-                    // Confirmation resolves the guessed field expression,
+                if speculative_member {
+                    // Confirmation resolves the guessed member expression,
                     // not the unrepresented macro expansion. Keep that source
-                    // uncertainty even when the guess binds a real field.
+                    // uncertainty even when the guess binds a real member.
                     inventory.include(&ResolutionCompletion::incomplete([
                         ResolutionIncompleteReason::UnsupportedSemantic(reference),
                     ]));
@@ -5938,7 +7564,7 @@ impl RustReverseQueries<'_, '_, '_> {
                 candidate_count += 1;
                 admitted_sites.push((locator, reference));
             }
-            drop(field_provenance);
+            drop(member_provenance);
             drop(site_cfg);
             drop(call_shape);
             brokk_bifrost_core::profiling::note_with(|| {
@@ -5976,6 +7602,7 @@ impl RustReverseQueries<'_, '_, '_> {
                 RustReverseRetentionInput {
                     target,
                     definition,
+                    inherent_target: self.inherent_targets.get(target).copied().unwrap_or(false),
                     type_terminal_references: &type_terminal_prefixes.keys().copied().collect(),
                     type_prefix_references: &type_prefix_references,
                     auxiliary_type_prefix_references: &auxiliary_type_prefix_references,
@@ -6654,6 +8281,38 @@ impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
     pub fn with_rust_row_reverse_queries<'a, T, Frame>(
         mut self,
         admitted: Option<&'a HashSet<ProjectFile>>,
+        advisory_admitted: Option<&'a HashSet<ProjectFile>>,
+        cancellation: &'a CancellationToken,
+        confirm: impl for<'confirm_store, 'confirm_input> Fn(
+            &mut SelectedResolutionOperation<'confirm_store, 'confirm_input>,
+            &Path,
+            &[&SelectedSemanticLocator],
+        ) -> Result<RustReverseConfirmation>
+        + Sync,
+        frame: impl FnOnce(&SelectedResolutionOperation<'store, 'input>) -> Result<Frame>,
+        run: impl FnOnce(&mut dyn SelectedRustReverseQueries) -> Result<T>,
+    ) -> Result<SelectedResolutionOperationOutcome<T>> {
+        let outcome = self.run_rust_row_reverse_queries(
+            admitted,
+            advisory_admitted,
+            cancellation,
+            confirm,
+            frame,
+            run,
+        );
+        // The operation requests macro frontiers through the retained cache, so
+        // it reports whether its consumer was answered.
+        self.observe_macro_retention_result(matches!(
+            outcome,
+            Ok(SelectedResolutionOperationOutcome::Native(_))
+        ));
+        outcome
+    }
+
+    fn run_rust_row_reverse_queries<'a, T, Frame>(
+        &mut self,
+        admitted: Option<&'a HashSet<ProjectFile>>,
+        advisory_admitted: Option<&'a HashSet<ProjectFile>>,
         cancellation: &'a CancellationToken,
         confirm: impl for<'confirm_store, 'confirm_input> Fn(
             &mut SelectedResolutionOperation<'confirm_store, 'confirm_input>,
@@ -6672,14 +8331,16 @@ impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
         })?;
         // Enter only after self has reached its final address. The guard is
         // dropped before cleanup consumes the operation or touches writer loans.
-        let frame = frame(&self)?;
+        let frame = frame(self)?;
         let mut queries = RustReverseQueries {
-            selected: &mut self,
+            selected: self,
             cancellation,
             admitted,
+            advisory_admitted,
             confirm: &confirm,
             unavailable: None,
             stale: None,
+            inherent_targets: HashMap::default(),
             #[cfg(any(test, feature = "test-support"))]
             definition_mounts: HashSet::default(),
         };
@@ -6742,6 +8403,10 @@ pub fn assert_shared_reverse_domain_for_test(operation: &SelectedResolutionOpera
 }
 
 #[cfg(test)]
+#[path = "rust_reverse_rows/gap_sql_tests.rs"]
+mod gap_sql_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -6751,6 +8416,78 @@ mod tests {
 
     use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn inherent_target_requires_direct_primary_non_trait_impl() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(r#"
+          CREATE TABLE resolution_semantic_sites(blob_id, source_site, semantic_key, semantic_role);
+          CREATE TABLE resolution_member_owner_properties(blob_id, definition_semantic_key, owner_definition_semantic_key);
+          CREATE TABLE source_native_declaration_bridges(blob_id, source_site, declaration_id);
+          CREATE TABLE source_declarations(blob_id, declaration_id, occurrence_id, provenance);
+          CREATE TABLE source_rust_declaration_properties(blob_id, declaration_id, nearest_declaration_boundary, trait_impl_member);
+          CREATE TABLE source_rust_item_body_children(blob_id, owner_declaration_id, declaration_id);
+          CREATE TABLE source_rust_impl_items(blob_id, declaration_id, context_occurrence_id, trait_type_occurrence_id, target_type_occurrence_id, body_occurrence_id);
+          CREATE TABLE source_rust_item_contexts(blob_id, occurrence_id, parent_occurrence_id, context_kind, provenance);
+          CREATE TABLE source_rust_item_syntax(blob_id, occurrence_id, has_error);
+          CREATE TABLE source_declaration_units(blob_id, declaration_id, unit_key);
+          INSERT INTO resolution_semantic_sites VALUES(1,10,10,'definition'),(1,20,20,'definition');
+          INSERT INTO resolution_member_owner_properties VALUES(1,10,20);
+          INSERT INTO source_native_declaration_bridges VALUES(1,10,100);
+          INSERT INTO source_declarations VALUES(1,100,1000,0),(1,200,2000,0);
+          INSERT INTO source_rust_declaration_properties VALUES(1,100,2,0),(1,200,0,0);
+          INSERT INTO source_rust_item_body_children VALUES(1,200,100);
+          INSERT INTO source_rust_impl_items VALUES(1,200,5000,NULL,3000,4000);
+          INSERT INTO source_rust_item_contexts VALUES(1,5000,NULL,0,0);
+          INSERT INTO source_rust_item_syntax VALUES(1,2000,0);
+          INSERT INTO source_declaration_units VALUES(1,100,5);
+        "#).unwrap();
+        let eligible = || {
+            conn.query_row(MEMBER_OWNER_SITE_SQL, rusqlite::params![1, 10], |row| {
+                row.get::<_, bool>(1)
+            })
+            .unwrap()
+        };
+        assert!(eligible());
+        conn.execute("DELETE FROM resolution_member_owner_properties", [])
+            .unwrap();
+        assert!(
+            eligible(),
+            "an inherent method need not have a member-owner row"
+        );
+        let owner: Option<i64> = conn
+            .query_row(MEMBER_OWNER_SITE_SQL, rusqlite::params![1, 10], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(owner, None);
+        for (change, restore) in [
+            (
+                "UPDATE source_rust_impl_items SET trait_type_occurrence_id=7",
+                "UPDATE source_rust_impl_items SET trait_type_occurrence_id=NULL",
+            ),
+            (
+                "UPDATE source_rust_item_contexts SET context_kind=5 WHERE occurrence_id=5000",
+                "UPDATE source_rust_item_contexts SET context_kind=0 WHERE occurrence_id=5000",
+            ),
+            (
+                "UPDATE source_declarations SET provenance=2 WHERE declaration_id=100",
+                "UPDATE source_declarations SET provenance=0 WHERE declaration_id=100",
+            ),
+            (
+                "UPDATE source_rust_item_syntax SET has_error=1",
+                "UPDATE source_rust_item_syntax SET has_error=0",
+            ),
+            (
+                "INSERT INTO source_declaration_units VALUES(1,101,5)",
+                "DELETE FROM source_declaration_units WHERE declaration_id=101",
+            ),
+        ] {
+            conn.execute_batch(change).unwrap();
+            assert!(!eligible(), "{change}");
+            conn.execute_batch(restore).unwrap();
+        }
+    }
 
     #[test]
     #[hardwon("#9755: reverse confirmation attached a second trace on one connection")]
@@ -6774,144 +8511,149 @@ mod tests {
             .unwrap();
         prepare_pin_context(&connection);
         let sites_query = pinned("rust_reverse_gap_candidate_sites");
+        let broad_sites_query = pinned("rust_reverse_gap_candidate_sites_broad");
         let gaps_query = pinned("rust_reverse_target_scoped_inventory_gaps");
         for state in PlannerStatisticsState::BOTH {
             state.install(&connection);
 
             // The candidate sites are enumerated once per target.
-            let plan = explain_pin(&connection, &sites_query);
-            assert!(
-                plan.iter()
-                    .any(|line| line.contains("resolution_rust_reverse_gap_candidates_name")),
-                "{state:?}: target completeness must seek named gap rows: {plan:?}"
-            );
-            assert!(
-                plan.iter().any(|line| {
-                    line.contains(
-                        "SEARCH terminal USING COVERING INDEX source_rust_type_segments_name (name=? AND blob_id=?)",
-                    )
-                }),
-                "{state:?}: type-alias closure must seek segments by target name and host blob: {plan:?}"
-            );
-            assert!(
-                plan.iter().any(|line| {
-                    line.contains("SEARCH alias_unit USING PRIMARY KEY (blob_id=? AND unit_key=?)")
-                }),
-                "{state:?}: type-alias closure must seek declarations by blob and unit key: {plan:?}"
-            );
-            assert!(
-                plan.iter()
-                    .any(|line| line.contains("resolution_unit_summary_dependencies_unit")),
-                "{state:?}: reverse dependency closure must seek live child summaries by unit key: {plan:?}"
-            );
-            assert!(
-                plan.iter().any(|line| {
-                    line.contains("SEARCH mount USING PRIMARY KEY (mount_ordinal=?)")
-                }),
-                "{state:?}: selected module placements must seek the mount by ordinal: {plan:?}"
-            );
-            assert!(
-                plan.iter().any(|line| {
-                    line.contains("rust_resolution_unit_summary_import_routes_site")
-                }),
-                "{state:?}: alias closure must seek routes by source import identity: {plan:?}"
-            );
-            assert!(
-                plan.iter().any(|line| {
-                    line.contains("resolution_unit_summary_dependency_names_name")
-                        || line.contains("resolution_unit_summary_dependency_names_owner_name")
-                }),
-                "{state:?}: external-route classification must seek the Rust dependency alias: {plan:?}"
-            );
-            assert!(
-                !plan
+            for sites_query in [&sites_query, &broad_sites_query] {
+                let plan = explain_pin(&connection, sites_query);
+                assert!(
+                    plan.iter()
+                        .any(|line| line.contains("resolution_rust_reverse_gap_candidates_name")),
+                    "{state:?}: target completeness must seek named gap rows: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|line| {
+                        line.contains(
+                            "SEARCH terminal USING COVERING INDEX source_rust_type_segments_name (name=? AND blob_id=?)",
+                        )
+                    }),
+                    "{state:?}: type-alias closure must seek segments by target name and host blob: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|line| {
+                        line.contains(
+                            "SEARCH alias_unit USING PRIMARY KEY (blob_id=? AND unit_key=?)",
+                        )
+                    }),
+                    "{state:?}: type-alias closure must seek declarations by blob and unit key: {plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .any(|line| line.contains("resolution_unit_summary_dependencies_unit")),
+                    "{state:?}: reverse dependency closure must seek live child summaries by unit key: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|line| {
+                        line.contains("SEARCH mount USING PRIMARY KEY (mount_ordinal=?)")
+                    }),
+                    "{state:?}: selected module placements must seek the mount by ordinal: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|line| {
+                        line.contains("rust_resolution_unit_summary_import_routes_site")
+                    }),
+                    "{state:?}: alias closure must seek routes by source import identity: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|line| {
+                        line.contains("resolution_unit_summary_dependency_names_name")
+                            || line.contains("resolution_unit_summary_dependency_names_owner_name")
+                    }),
+                    "{state:?}: external-route classification must seek the Rust dependency alias: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|line| {
+                        line.contains("SCAN gap USING INDEX resolution_gaps_identity")
+                    }),
+                    "{state:?}: candidate completeness must not scan every gap: {plan:?}"
+                );
+                // Each name-keyed candidate branch seeks the name index per name. The
+                // wildcard branches seek their constant key. None may scan the index.
+                let candidate_seeks = plan
                     .iter()
-                    .any(|line| { line.contains("SCAN gap USING INDEX resolution_gaps_identity") }),
-                "{state:?}: candidate completeness must not scan every gap: {plan:?}"
-            );
-            // Each name-keyed candidate branch seeks the name index per name. The
-            // wildcard branches seek their constant key. None may scan the index.
-            let candidate_seeks = plan
-                .iter()
-                .filter(|line| {
-                    line.contains(
-                        "SEARCH candidate USING COVERING INDEX resolution_rust_reverse_gap_candidates_name (candidate_name=?",
-                    )
-                })
-                .count();
-            assert!(
-                candidate_seeks >= 5,
-                "{state:?}: every candidate branch must seek the name index: {candidate_seeks} seeks in {plan:?}"
-            );
-            assert!(
-                !plan.iter().any(|line| {
-                    line.contains("SCAN candidate USING COVERING INDEX resolution_rust_reverse_gap_candidates_name")
-                }),
-                "{state:?}: no candidate branch may scan the name index: {plan:?}"
-            );
-            assert!(
-                plan.iter().any(|line| {
-                    line.contains("idx_source_imports_identifier (identifier=? AND blob_id=?)")
-                }),
-                "{state:?}: bound import aliases must seek source imports by name and host blob: {plan:?}"
-            );
-            assert!(
-                plan.iter().any(|line| {
-                    line.contains(
-                        "idx_rust_import_targets_imported_name (imported_name=? AND blob_id=?",
-                    )
-                }),
-                "{state:?}: unresolved import aliases must seek by name and host blob: {plan:?}"
-            );
-            // The unresolved-source alias arm is the third recursive arm. Its
-            // current name row must drive the host and import lookups, so each
-            // queued name seeks only its matching host before reading imports.
-            let recursive_name = plan
-                .iter()
-                .enumerate()
-                .filter(|(_, line)| line.as_str() == "SCAN names")
-                .nth(2)
-                .map(|(index, _)| index)
-                .unwrap_or_else(|| {
-                    panic!("{state:?}: third recursive name scan missing: {plan:?}")
-                });
-            let host = plan
-                .iter()
-                .enumerate()
-                .skip(recursive_name + 1)
-                .find(|(_, line)| line.contains("SEARCH host USING"))
-                .map(|(index, _)| index)
-                .unwrap_or_else(|| {
-                    panic!("{state:?}: recursive name must seek its host: {plan:?}")
-                });
-            let unresolved = plan
-                .iter()
-                .enumerate()
-                .skip(host + 1)
-                .find(|(_, line)| line.contains("SEARCH unresolved USING"))
-                .map(|(index, _)| index)
-                .unwrap_or_else(|| {
-                    panic!("{state:?}: host must drive unresolved imports: {plan:?}")
-                });
-            let imported = plan
-                .iter()
-                .enumerate()
-                .skip(unresolved + 1)
-                .find(|(_, line)| line.contains("SEARCH imported USING"))
-                .map(|(index, _)| index)
-                .unwrap_or_else(|| {
-                    panic!("{state:?}: unresolved imports must drive aliases: {plan:?}")
-                });
-            assert!(
-                recursive_name < host && host < unresolved && unresolved < imported,
-                "{state:?}: unresolved alias closure must read the recursive name, matching host, and import tables in that order: {plan:?}"
-            );
-            assert!(
-                !plan[unresolved..=imported]
+                    .filter(|line| {
+                        line.contains(
+                            "SEARCH candidate USING COVERING INDEX resolution_rust_reverse_gap_candidates_name (candidate_name=? AND namespace=? AND blob_id=?",
+                        )
+                    })
+                    .count();
+                assert!(
+                    candidate_seeks >= 6,
+                    "{state:?}: every candidate branch must seek the name index: {candidate_seeks} seeks in {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|line| {
+                        line.contains("SCAN candidate USING COVERING INDEX resolution_rust_reverse_gap_candidates_name")
+                    }),
+                    "{state:?}: no candidate branch may scan the name index: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|line| {
+                        line.contains("idx_source_imports_identifier (identifier=? AND blob_id=?)")
+                    }),
+                    "{state:?}: bound import aliases must seek source imports by name and host blob: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|line| {
+                        line.contains(
+                            "idx_rust_import_targets_imported_name (imported_name=? AND blob_id=?",
+                        )
+                    }),
+                    "{state:?}: unresolved import aliases must seek by name and host blob: {plan:?}"
+                );
+                // The unresolved-source alias arm is the third recursive arm. Its
+                // current name row must drive the host and import lookups, so each
+                // queued name seeks only its matching host before reading imports.
+                let recursive_name = plan
                     .iter()
-                    .any(|line| line.contains("AUTOMATIC")),
-                "{state:?}: unresolved source and alias imports must not need automatic indexes: {plan:?}"
-            );
+                    .enumerate()
+                    .filter(|(_, line)| line.as_str() == "SCAN names")
+                    .nth(2)
+                    .map(|(index, _)| index)
+                    .unwrap_or_else(|| {
+                        panic!("{state:?}: third recursive name scan missing: {plan:?}")
+                    });
+                let host = plan
+                    .iter()
+                    .enumerate()
+                    .skip(recursive_name + 1)
+                    .find(|(_, line)| line.contains("SEARCH host USING"))
+                    .map(|(index, _)| index)
+                    .unwrap_or_else(|| {
+                        panic!("{state:?}: recursive name must seek its host: {plan:?}")
+                    });
+                let unresolved = plan
+                    .iter()
+                    .enumerate()
+                    .skip(host + 1)
+                    .find(|(_, line)| line.contains("SEARCH unresolved USING"))
+                    .map(|(index, _)| index)
+                    .unwrap_or_else(|| {
+                        panic!("{state:?}: host must drive unresolved imports: {plan:?}")
+                    });
+                let imported = plan
+                    .iter()
+                    .enumerate()
+                    .skip(unresolved + 1)
+                    .find(|(_, line)| line.contains("SEARCH imported USING"))
+                    .map(|(index, _)| index)
+                    .unwrap_or_else(|| {
+                        panic!("{state:?}: unresolved imports must drive aliases: {plan:?}")
+                    });
+                assert!(
+                    recursive_name < host && host < unresolved && unresolved < imported,
+                    "{state:?}: unresolved alias closure must read the recursive name, matching host, and import tables in that order: {plan:?}"
+                );
+                assert!(
+                    !plan[unresolved..=imported]
+                        .iter()
+                        .any(|line| line.contains("AUTOMATIC")),
+                    "{state:?}: unresolved source and alias imports must not need automatic indexes: {plan:?}"
+                );
+            }
 
             // The gap query, asked twice per target, reads those sites by key
             // and runs none of the closure.
@@ -6968,6 +8710,116 @@ mod tests {
     }
 
     #[test]
+    fn macro_frontier_binding_queries_seek_by_scope_and_summary() {
+        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+        let connection = store.conn.lock().unwrap();
+        store
+            .select_writer_workspace_snapshots(&connection, &HashMap::default())
+            .unwrap();
+        prepare_pin_context(&connection);
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&connection);
+            for name in [
+                "rust_reverse_macro_frontier_bindings",
+                "rust_reverse_macro_frontier_declarations",
+                "rust_reverse_macro_dependency_identity",
+                "rust_reverse_macro_crate_named_definition",
+                "rust_reverse_macro_crate_unnamed_definition",
+            ] {
+                let plan = explain_pin(&connection, &pinned(name));
+                eprintln!("{state:?} {name}: {plan:?}");
+                assert!(
+                    !plan.iter().any(|line| {
+                        line.starts_with("SCAN ")
+                            && line != "SCAN chain"
+                            && line != "SCAN reviewed_lock"
+                            && line != "SCAN invoking_locks"
+                            && line != "SCAN definition_ancestors"
+                            && line != "SCAN CONSTANT ROW"
+                            && !line.contains("VIRTUAL TABLE INDEX")
+                    }),
+                    "{state:?}: {name} must seek stored relations: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+                    "{state:?}: {name} must not sort a request-local name set: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#16577: review of the port -- a depth-capped context walk certified a frontier without reaching the file root"
+    )]
+    fn macro_textual_context_walk_requires_each_file_root() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE source_rust_item_contexts (blob_id INTEGER, occurrence_id INTEGER, parent_occurrence_id INTEGER, context_kind INTEGER, provenance INTEGER, expanding_attribute_starts TEXT); CREATE TABLE mount_steps (summary_id INTEGER, member_ordinal INTEGER, chain_occurrence INTEGER, step INTEGER, blob_id INTEGER, anchor_context INTEGER, anchor_byte INTEGER); INSERT INTO mount_steps VALUES (1, 1, 1, 0, 1, 257, 0), (1, 1, 1, 1, 2, 1, 0); INSERT INTO source_rust_item_contexts VALUES (2, 1, NULL, 0, 0, '[]');").unwrap();
+        for id in 0..=257 {
+            connection
+                .execute(
+                    "INSERT INTO source_rust_item_contexts VALUES (1, ?1, ?2, ?3, 0, '[]')",
+                    rusqlite::params![id, (id > 0).then_some(id - 1), i64::from(id != 0)],
+                )
+                .unwrap();
+        }
+        let prefix = include_str!("rust_reverse_macro_textual_closure_prefix.sql");
+        let chain = prefix
+            .split("context_chain(summary_id")
+            .nth(1)
+            .unwrap()
+            .split("hazard_contexts AS (")
+            .next()
+            .unwrap();
+        let closure = include_str!("rust_reverse_macro_textual_closure.sql");
+        let check = closure.split(" AS contexts_known,").next().unwrap().rsplit("AND NOT EXISTS (\n           SELECT 1 FROM mount_steps AS step\n           WHERE step.summary_id=host.summary_id").next().unwrap();
+        let sql = format!(
+            "WITH RECURSIVE context_chain(summary_id{chain} host AS (SELECT 1 AS summary_id, 1 AS member_ordinal, 1 AS placement_ordinal) SELECT NOT EXISTS (SELECT 1 FROM mount_steps AS step WHERE step.summary_id=host.summary_id{check} FROM host"
+        );
+        let known: bool = connection.query_row(&sql, [], |row| row.get(0)).unwrap();
+        assert!(!known, "the first mount step stops before the file root");
+        connection
+            .execute("UPDATE mount_steps SET anchor_context=256 WHERE step=0", [])
+            .unwrap();
+        let known: bool = connection.query_row(&sql, [], |row| row.get(0)).unwrap();
+        assert!(known, "both mount steps reach their file roots");
+        connection.execute("UPDATE source_rust_item_contexts SET context_kind=1 WHERE blob_id=2 AND occurrence_id=1", []).unwrap();
+        let known: bool = connection.query_row(&sql, [], |row| row.get(0)).unwrap();
+        assert!(!known, "a parentless non-root cannot certify a step");
+    }
+
+    #[test]
+    fn null_expanding_attributes_emit_an_undischargeable_hazard() {
+        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+        let connection = store.conn.lock().unwrap();
+        let sql = concat!(
+            "WITH hazard_contexts(blob_id, occurrence_id, expanding_attribute_starts) AS (VALUES (-1, -1, NULL)), ",
+            include_str!("rust_textual_macro_hazards.sql"),
+            " SELECT start_byte FROM hazards WHERE is_attribute=0 AND (start_byte=-1 OR ?1=0)"
+        );
+        let start: i64 = connection.query_row(sql, [1], |row| row.get(0)).unwrap();
+        assert_eq!(start, -1);
+    }
+
+    #[test]
+    fn reviewed_macro_call_site_names_are_checked_builtins() {
+        let (macros, values) = reviewed_macro_call_site_names();
+        assert!(!macros.is_empty());
+        for name in macros {
+            assert!(
+                NON_SYNTHESIZING_BUILTIN_MACROS.contains(&name),
+                "{name} must be a reviewed builtin whose expansion cannot invent an identifier"
+            );
+        }
+        for name in values {
+            assert_eq!(
+                name, "Some",
+                "a reviewed value call-site name must be a std prelude value until another is audited"
+            );
+        }
+    }
+
+    #[test]
     fn macro_textual_closure_seeks_one_file_and_its_enclosing_contexts() {
         let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
         let connection = store.conn.lock().unwrap();
@@ -6990,9 +8842,25 @@ mod tests {
                     "{state:?}: the closure requires {required}: {plan:?}"
                 );
             }
+            // The recursive mount and context chains and shared hazards are request-local CTEs;
+            // SQLite may index their materializations. Every base relation
+            // must still use its owned index.
+            let derived = [
+                "step",
+                "chain",
+                "inner",
+                "overlay",
+                "hazard",
+                "host_verdict",
+            ];
             assert!(
-                !plan.iter().any(|line| line.contains("AUTOMATIC")),
-                "{state:?}: the closure must use owned indexes: {plan:?}"
+                !plan.iter().any(|line| {
+                    line.contains("AUTOMATIC")
+                        && !derived
+                            .iter()
+                            .any(|name| line.contains(&format!("SEARCH {name} USING AUTOMATIC")))
+                }),
+                "{state:?}: the closure must use owned indexes for stored rows: {plan:?}"
             );
             for table in [
                 "expansion",
@@ -7113,5 +8981,189 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod root_selection_tests {
+    use super::{ROOT_REFERENCES_SQL, read_root_references};
+    use crate::analyzer::store::{AnalyzerStore, sealed_families};
+    use rusqlite::params;
+
+    #[test]
+    fn retained_base_reverse_reads_only_the_revision_selected_product() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        // The isolated reader fixture does not need the unrelated parents of
+        // the summary and blob. Use the real route/selection tables and indexes.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let _fixture = sealed_families::Fixture::new(&conn);
+        conn.execute_batch(
+            "DROP VIEW IF EXISTS temp.selected_rust_base_root_route_coverage;
+             DROP TABLE IF EXISTS temp.selected_rust_unit_summaries;
+             CREATE TEMP TABLE selected_rust_base_root_route_coverage(
+               authority_digest BLOB, derivation_identity BLOB, workspace_id TEXT,
+               generation INTEGER, revision INTEGER);
+             CREATE TEMP TABLE selected_rust_unit_summaries(
+               summary_id INTEGER, unit_key BLOB NOT NULL DEFAULT (zeroblob(32)));
+             CREATE TEMP TABLE selected_resolution_mounts(
+               blob_id INTEGER, storage_language TEXT, persisted_relative_path TEXT, mount_ordinal INTEGER);
+             CREATE INDEX temp.selected_resolution_mounts_blob_ordinal
+               ON selected_resolution_mounts(blob_id,mount_ordinal);
+             -- The same retained-base reader is used while a replacement is mounted.
+             CREATE TEMP TABLE selected_resolution_overlay_masks(storage_language TEXT, persisted_relative_path TEXT);
+             INSERT INTO selected_resolution_overlay_masks VALUES('rust','other.rs');
+             INSERT INTO selected_resolution_mounts VALUES(1,'rust','src/lib.rs',1);
+             INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role)
+               VALUES(1,0,1,'src/lib.rs','source');",
+        ).unwrap();
+        crate::analyzer::store::insert_selected_rust_summary_id_for_test(&conn, 1).unwrap();
+        let workspace = "a".repeat(64);
+        let other_workspace = "b".repeat(64);
+        let old = [1_u8; 32];
+        let new = [2_u8; 32];
+        for (digest, site) in [(old, 10), (new, 20)] {
+            conn.execute(
+                "INSERT INTO rust_placement_root_route_seals VALUES(1,'src/lib.rs',1,?1,zeroblob(32),zeroblob(32),zeroblob(32),1,1,1,0)",
+                [digest],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO rust_placement_root_routes VALUES(1,'src/lib.rs',1,?1,0,'crate',0,?2,zeroblob(32),'crate','target')",
+                params![digest, site],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO rust_placement_root_route_selections VALUES(?1,'rust',0,zeroblob(32),'src/lib.rs',1,2,1,1,?2)",
+            params![workspace, old],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO rust_placement_root_route_selections VALUES(?1,'rust',0,zeroblob(32),'src/lib.rs',2,NULL,1,1,?2)",
+            params![workspace, new],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO rust_placement_root_route_selections VALUES(?1,'rust',0,zeroblob(32),'src/lib.rs',1,NULL,1,1,?2)",
+            params![other_workspace, old],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO selected_rust_base_root_route_coverage VALUES(zeroblob(32),zeroblob(32),?1,0,1)",
+            [&workspace],
+        ).unwrap();
+        let read = || {
+            conn.prepare(ROOT_REFERENCES_SQL)
+                .unwrap()
+                .query_map(
+                    params![[0_u8; 32], "crate", "target", [0_u8; 32], [0_u8; 32]],
+                    |row| row.get::<_, u32>(1),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(read(), vec![10]);
+        conn.execute(
+            "UPDATE selected_rust_base_root_route_coverage SET revision=2",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read(), vec![20]);
+
+        // The old product sorts first but is no longer selected. Growing its
+        // endpoint bucket must not add one membership probe per endpoint.
+        for state in brokk_bifrost_core::cache_gc::PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let measure = || {
+                let mut statement = conn.prepare(ROOT_REFERENCES_SQL).unwrap();
+                let rows = statement
+                    .query_map(
+                        params![[0_u8; 32], "crate", "target", [0_u8; 32], [0_u8; 32]],
+                        |row| row.get::<_, u32>(1),
+                    )
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(rows, vec![20], "{state}");
+                statement.get_status(rusqlite::StatementStatus::VmStep)
+            };
+            let small = measure();
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(100) UNION ALL SELECT i+1 FROM n WHERE i<4195)
+                 INSERT INTO rust_placement_root_routes
+                 SELECT 1,'src/lib.rs',1,?1,0,'crate',0,i,zeroblob(32),'crate','target' FROM n",
+                [old],
+            )
+            .unwrap();
+            let large = measure();
+            assert!(
+                large <= small + 500,
+                "{state}: 1 vs 4097 unselected endpoints: {small} vs {large} VM steps"
+            );
+            conn.execute(
+                "DELETE FROM rust_placement_root_routes WHERE authority_digest=?1 AND reference_source_site>=100",
+                [old],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO rust_placement_root_routes VALUES(1,'src/lib.rs',1,?1,0,'crate',1,30,zeroblob(32),'crate','target')",
+            [new],
+        ).unwrap();
+        assert_eq!(read(), vec![20, 30]);
+
+        // The digest is not a product key: several placements may have it.
+        // One matches the target, the other has the digest but a different
+        // endpoint and must not become a reverse candidate.
+        for (ordinal, path, blob, site, target) in [
+            (1, "src/other.rs", 2, 40, "target"),
+            (2, "src/decoy.rs", 3, 50, "other"),
+        ] {
+            conn.execute(
+                "INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,?1,?2,?3,'source')",
+                params![ordinal, blob, path],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO selected_resolution_mounts VALUES(?1,'rust',?2,?1)",
+                params![blob, path],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rust_placement_root_route_seals VALUES(1,?1,?2,?3,zeroblob(32),zeroblob(32),zeroblob(32),1,1,1,0)",
+                params![path, blob, new],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO rust_placement_root_route_selections VALUES(?1,'rust',0,zeroblob(32),?2,2,NULL,1,?3,?4)",
+                params![workspace, path, blob, new],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO rust_placement_root_routes VALUES(1,?1,?2,?3,?4,'crate',0,?5,zeroblob(32),'crate',?6)",
+                params![path, blob, new, ordinal, site, target],
+            ).unwrap();
+        }
+        let mut sites = read();
+        sites.sort_unstable();
+        assert_eq!(sites, vec![20, 30, 40]);
+
+        // The actual nomination reader must interrupt even while traversing
+        // many distinct, unselected digests; partial rows are not returned.
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(256) UNION ALL SELECT i+1 FROM n WHERE i<1279)
+             INSERT INTO rust_placement_root_routes
+             SELECT 1,'src/lib.rs',1,unhex(printf('%064x',i)),0,'crate',0,i,
+                    zeroblob(32),'crate','target' FROM n",
+        )
+        .unwrap();
+        let cancellation = crate::CancellationToken::cancel_after_checks_for_test(2);
+        assert!(
+            read_root_references(
+                &conn,
+                &[0; 32],
+                "crate",
+                "target",
+                &[0; 32],
+                &[0; 32],
+                &cancellation,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(cancellation.cancel_after_checks_tripped_for_test());
     }
 }

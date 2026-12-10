@@ -29,7 +29,7 @@ use brokk_bifrost_rust::cargo_config::{
     RustCargoConfiguration, RustStdlibBuildMode, is_cargo_configuration_path,
 };
 use brokk_bifrost_rust::cargo_manifest::RustCargoManifestDocument;
-use brokk_bifrost_rust::cargo_routes::{cargo_package_string, cargo_workspace_manifest_directory};
+use brokk_bifrost_rust::cargo_routes::{cargo_package_string, cargo_selected_workspace_directory};
 use toml_edit::ImDocument;
 
 use crate::analyzer::rust::file_dependency_evidence::member_entity;
@@ -116,15 +116,18 @@ pub(super) fn push_rust_toolchain_evidence(
         let manifest_path = directory.join("Cargo.toml");
         let manifest_input = &inputs[&manifest_path];
         // Cargo and rustup run where a workspace build starts: its root.
-        let workspace = cargo_workspace_manifest_directory(root, directory, manifest, &manifests)
-            .unwrap_or_else(|| directory.clone());
+        let workspace = cargo_selected_workspace_directory(root, directory, manifest, &manifests);
         let mut conditions = vec![
             condition("cargo.member_manifest", &display(&manifest_path)),
             condition("cargo.member_package", package),
         ];
         // Existing string condition metadata: no enum/schema or encoding changes.
         // Silence certifies Prebuilt only for a completely acquired config view.
-        match configuration.stdlib_build_mode(&workspace) {
+        match workspace
+            .as_deref()
+            .map(|workspace| configuration.stdlib_build_mode(workspace))
+            .unwrap_or(RustStdlibBuildMode::Unknown)
+        {
             RustStdlibBuildMode::Prebuilt => {}
             RustStdlibBuildMode::BuildStd => {
                 conditions.push(condition("rust.stdlib_build_mode", "build_std"))
@@ -137,13 +140,37 @@ pub(super) fn push_rust_toolchain_evidence(
             id: member_entity(directory).id(),
             conditions,
         };
-        rows.push(toolchain_row(
-            &owner,
-            toolchain_file(&workspace, &inputs),
-            &manifest_path,
-            manifest_input,
-            result,
-        ));
+        if let Some(workspace) = workspace.as_deref() {
+            rows.push(toolchain_row(
+                &owner,
+                toolchain_file(workspace, &inputs),
+                &manifest_path,
+                manifest_input,
+                result,
+            ));
+        } else {
+            gap(
+                result,
+                &manifest_path,
+                span(manifest_input, &["package", "workspace"]),
+                DependencyEvidenceGapKind::Unresolved,
+                "owning Cargo workspace is unavailable for toolchain and build-target evidence",
+            );
+            let mut row = owner.row(
+                DependencyEvidenceKind::Constraint,
+                None,
+                None,
+                vec![condition(
+                    "rust.toolchain_evidence",
+                    "workspace_unavailable",
+                )],
+                &manifest_path,
+                manifest_input,
+                &["package", "workspace"],
+            );
+            row.complete = false;
+            rows.push(row);
+        }
         if let Some(minimum) =
             cargo_package_string(root, directory, manifest, &manifests, "rust-version")
         {
@@ -160,7 +187,10 @@ pub(super) fn push_rust_toolchain_evidence(
                 &["package", "rust-version"],
             ));
         }
-        let (targets, defining) = configuration.configured_build_targets(&workspace);
+        let Some(workspace) = workspace.as_deref() else {
+            continue;
+        };
+        let (targets, defining) = configuration.configured_build_targets(workspace);
         if let Some(level) = defining.last() {
             let path = ["config", "config.toml"]
                 .into_iter()
@@ -403,4 +433,109 @@ fn parent(path: &Path) -> PathBuf {
 
 fn display(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brokk_bifrost_rust::cargo_config::RustCargoConfigDocument;
+
+    #[test]
+    fn invalid_workspace_does_not_certify_member_toolchain_or_target() {
+        let project_root = std::env::temp_dir().join("selected");
+        for root in [Path::new(""), project_root.as_path()] {
+            for (pointer, valid) in [
+                ("'../..'", false),
+                ("'missing'", false),
+                ("false", false),
+                ("'..'", true),
+            ] {
+                let member = format!(
+                    "[package]\nname='app'\nversion='0.1.0'\nworkspace={pointer}\nrust-version='1.65'\n"
+                );
+                let sources = [
+                    ("Cargo.toml", "[workspace]\nmembers=['app']\n"),
+                    ("app/Cargo.toml", member.as_str()),
+                    ("rust-toolchain.toml", "[toolchain]\nchannel='1.77.0'\n"),
+                    ("app/rust-toolchain.toml", "[toolchain]\nchannel='1.88.0'\n"),
+                    (
+                        "app/.cargo/config.toml",
+                        "[build]\ntarget='wasm32-unknown-unknown'\n",
+                    ),
+                ];
+                let selected = sources
+                    .iter()
+                    .map(|(path, source)| {
+                        (
+                            ProjectFile::new(project_root.clone(), *path),
+                            ProjectSourceSnapshot::disk(*source),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let configuration = RustCargoConfiguration::from_files([(
+                    PathBuf::from("app/.cargo/config.toml"),
+                    RustCargoConfigDocument::from_source_bytes(sources[4].1.as_bytes()).unwrap(),
+                )])
+                .with_acquisition_complete(true);
+                let mut result = DependencyFileEvidence::default();
+                push_rust_toolchain_evidence(
+                    root,
+                    &selected,
+                    &configuration,
+                    &DependencyFileEvidenceLimits::default(),
+                    &mut result,
+                );
+                let has = |row: &DependencyEvidence, kind: &str, value: &str| {
+                    row.conditions
+                        .iter()
+                        .any(|c| c.kind == kind && c.value == value)
+                };
+                assert!(result.rows.iter().any(|row| {
+                    row.complete
+                        && row.version_requirement.as_deref() == Some("1.65")
+                        && has(
+                            row,
+                            "rust.toolchain_evidence",
+                            "minimum_supported_rust_version",
+                        )
+                }));
+                assert!(
+                    !result
+                        .rows
+                        .iter()
+                        .any(|row| row.exact_version.as_deref() == Some("1.88.0"))
+                );
+                assert!(!result.rows.iter().any(|row| has(
+                    row,
+                    "rust.build_target",
+                    "wasm32-unknown-unknown"
+                )));
+                if valid {
+                    assert!(result.complete(), "{result:?}");
+                    assert!(
+                        result
+                            .rows
+                            .iter()
+                            .any(|row| row.exact_version.as_deref() == Some("1.77.0"))
+                    );
+                } else {
+                    assert!(!result.complete());
+                    assert!(
+                        result
+                            .gaps
+                            .iter()
+                            .any(|gap| gap.kind == DependencyEvidenceGapKind::Unresolved)
+                    );
+                    assert!(result.rows.iter().any(|row| !row.complete
+                        && has(row, "rust.toolchain_evidence", "workspace_unavailable")
+                        && has(row, "rust.stdlib_build_mode", "unknown")));
+                    assert!(!result.rows.iter().any(|row| has(
+                        row,
+                        "rust.toolchain_evidence",
+                        "no_toolchain_file"
+                    ) || row.exact_version.is_some()));
+                }
+            }
+        }
+    }
 }

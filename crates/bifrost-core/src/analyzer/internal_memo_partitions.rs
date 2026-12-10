@@ -53,32 +53,23 @@ pub fn recipe<'a>(
         channels.unattributed_reads = channels
             .unattributed_reads
             .saturating_add(source.unattributed_reads);
-        channels.execution_dependences = channels
-            .execution_dependences
-            .saturating_add(source.execution_dependences);
-        channels.budget_dependences = channels
-            .budget_dependences
-            .saturating_add(source.budget_dependences);
-        channels.request_pinned_dependences = channels
-            .request_pinned_dependences
-            .saturating_add(source.request_pinned_dependences);
         channels.persistence_refusals = channels
             .persistence_refusals
             .saturating_add(source.persistence_refusals);
-        channels.reuse_refused |= source.reuse_refused;
+        channels.join_reuse_refusal(source);
         channels.store_failed |= source.store_failed;
-        channels.explicit_verdict.join_in(source.explicit_verdict);
+        channels.join_execution_evidence(&source);
         first_refusal = first_refusal.or_else(|| partition.first_refusal.clone());
         first_execution_refusal =
             first_execution_refusal.or_else(|| partition.first_execution_refusal.clone());
     }
-    CapturedMemoReads {
-        runtime_cache_touched: false,
-        keys: keys.into(),
+    CapturedMemoReads::flat(
+        keys.into(),
+        false,
         channels,
         first_refusal,
         first_execution_refusal,
-    }
+    )
 }
 
 /// Shared graph accounting counts a leaf's payload once, even if several
@@ -129,6 +120,32 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13024: an explained partition hid a sibling's execution dependences of unknown origin"
+    )]
+    fn merge_keeps_a_sibling_with_untracked_execution_dependences_unexplained() {
+        use super::super::memo_attribution::{ExecutionDependenceProvenance, ReadChannels};
+        let with = |dependences, provenance| {
+            let mut partition = partition(OpaqueReadReceipt::new(Arc::new(dependences), 1));
+            Arc::get_mut(&mut partition).unwrap().channels = ReadChannels {
+                execution_dependences: dependences as usize,
+                execution_provenance: provenance,
+                ..Default::default()
+            };
+            partition
+        };
+        let explained = with(1u8, ExecutionDependenceProvenance::Explained);
+        let untracked = with(2u8, ExecutionDependenceProvenance::None);
+        for order in [[&explained, &untracked], [&untracked, &explained]] {
+            let merged = recipe(order.map(Arc::as_ref));
+            assert_eq!(merged.channels.execution_dependences, 3);
+            assert!(merged.channels.has_unexplained_execution_dependence());
+        }
+        let alone = recipe([explained.as_ref()]);
+        assert!(!alone.channels.has_unexplained_execution_dependence());
+    }
+
+    #[test]
     fn equal_keys_and_channels_do_not_deduplicate_distinct_proof_owners() {
         let first = partition(OpaqueReadReceipt::new(Arc::new(17u8), 5000));
         let same = partition(first.receipt.clone());
@@ -139,7 +156,7 @@ mod tests {
             different.as_ref(),
             first.as_ref(),
         ]);
-        assert_eq!(selected.keys.len(), 2);
+        assert_eq!(selected.named_read_count(), 2);
         assert_eq!(selected.channels.unattributed_reads, 6);
         let one = retained_bytes([&first]);
         assert_eq!(retained_bytes([&first, &first]), one);
@@ -150,5 +167,65 @@ mod tests {
             5000,
             "two headers share one opaque payload only when its identity agrees"
         );
+    }
+
+    #[test]
+    fn recipe_joins_three_state_reuse_refusal_symmetrically() {
+        use super::super::memo_attribution::ReadChannels;
+
+        let make = |channels: ReadChannels| {
+            Arc::new(ErasedCapturedReads {
+                receipt: OpaqueReadReceipt::new(Arc::new(1u8), 64),
+                channels,
+                first_refusal: None,
+                first_execution_refusal: None,
+                forwarded_to: None,
+            })
+        };
+        let clean = || make(ReadChannels::default());
+        let named = || {
+            make(ReadChannels {
+                reuse_refused: true,
+                named_not_retained_reuse_only: true,
+                ..Default::default()
+            })
+        };
+        let unexplained = || {
+            make(ReadChannels {
+                reuse_refused: true,
+                named_not_retained_reuse_only: false,
+                ..Default::default()
+            })
+        };
+
+        // None + NamedOnly in both orders stays NamedOnly.
+        for pair in [[clean(), named()], [named(), clean()]] {
+            let selected = recipe(pair.iter().map(Arc::as_ref));
+            assert!(selected.channels.reuse_refused);
+            assert!(selected.channels.named_not_retained_reuse_only);
+            assert!(!selected.channels.has_unexplained_reuse_refusal());
+        }
+
+        // NamedOnly + NamedOnly stays NamedOnly.
+        let both_named = [named(), named()];
+        let selected = recipe(both_named.iter().map(Arc::as_ref));
+        assert!(selected.channels.reuse_refused);
+        assert!(selected.channels.named_not_retained_reuse_only);
+
+        // NamedOnly + Unexplained in both orders becomes Unexplained.
+        for pair in [[named(), unexplained()], [unexplained(), named()]] {
+            let selected = recipe(pair.iter().map(Arc::as_ref));
+            assert!(selected.channels.reuse_refused);
+            assert!(!selected.channels.named_not_retained_reuse_only);
+            assert!(selected.channels.has_unexplained_reuse_refusal());
+        }
+
+        // Clean + Unexplained in both orders becomes Unexplained.
+        for pair in [[clean(), unexplained()], [unexplained(), clean()]] {
+            let selected = recipe(pair.iter().map(Arc::as_ref));
+            assert!(selected.channels.reuse_refused);
+            assert!(!selected.channels.named_not_retained_reuse_only);
+            assert!(selected.channels.has_unexplained_reuse_refusal());
+        }
     }
 }

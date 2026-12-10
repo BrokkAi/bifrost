@@ -38,39 +38,7 @@ use super::{
     collect_taint_findings_with_model_receipts,
 };
 
-/// Classifier failures propagate outside discovery's infallible callbacks.
-#[derive(Debug)]
-pub enum IcfgTaintError {
-    Solve(TaintSolveError),
-    Findings(TaintFindingError),
-    Provider(Box<str>),
-    Terminated(SolverTermination),
-    RetentionBudget { limit: usize, attempted: usize },
-}
-
-impl std::fmt::Display for IcfgTaintError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Solve(e) => e.fmt(f),
-            Self::Findings(e) => e.fmt(f),
-            Self::Provider(e) => f.write_str(e),
-            Self::Terminated(e) => write!(f, "ICFG taint evaluation stopped: {e:?}"),
-            Self::RetentionBudget { limit, attempted } => write!(
-                f,
-                "ICFG taint evaluation retained-byte budget exceeded: attempted {attempted}, limit {limit}"
-            ),
-        }
-    }
-}
-impl std::error::Error for IcfgTaintError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Solve(error) => Some(error),
-            Self::Findings(error) => Some(error),
-            _ => None,
-        }
-    }
-}
+pub use brokk_bifrost_flow_api::taint::error::{IcfgTaintError, IcfgTaintIncomplete};
 
 /// The first solve, its immutable relations, and its existing bounded candidates.
 /// This value cannot publish into a reusable summary repository.
@@ -328,25 +296,9 @@ impl<'receipts> IcfgTaintSession<'receipts> {
     }
 }
 
-/// Why the captured batch could not establish complete source coverage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IcfgTaintIncomplete {
-    Terminated(SolverTermination),
-    RetentionBudget { limit: usize, attempted: usize },
-    OriginLimit { limit: usize },
-    FindingLimit { limit: usize },
-    WitnessLimit(TaintWitnessTruncationCause),
-    CoverageUnavailable,
-}
-
 /// Per-pair evidence goes through the same public grouping and strict-witness
 /// selection as composition. The baseline completion reasons are never reset.
-pub struct IcfgTaintOutcome {
-    pub report: TaintFindingReport,
-    pub barrier_pairs: Vec<ValueTypeBarrierPairEvidence>,
-    pub barrier_notes: Vec<ValueTypeBarrierFindingNotes>,
-    pub source_coverage: Option<IcfgTaintIncomplete>,
-}
+pub use brokk_bifrost_flow_lib::engine::IcfgTaintOutcome;
 
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct PathChecks {
@@ -430,6 +382,7 @@ fn descriptor(key: &TransferKey<TaintFact>) -> DataflowEdge<'_, TaintFact> {
         &edge.completeness,
     )
     .with_caller_conversion(key.caller_conversion_may_run_user_code)
+    .with_closed_call_eligible(key.closed_call_eligible)
     .with_summary_entry_fact(key.entry);
     if let Some(boundary) = &edge.boundary {
         out = out.with_boundary(boundary);
@@ -1130,14 +1083,14 @@ impl Classification {
                         return Err(IcfgTaintError::Terminated(SolverTermination::Cancelled));
                     }
                     let key = (observation.clone(), predicate);
-                    let budget_failure = matches!(
-                        decision,
-                        ValueTypeBarrierDecision::Undecided(
-                            crate::analyzer::semantic::ValueTypeBarrierReason::BudgetExceeded
-                        )
-                    );
+                    let budget_failure = matches!(decision, ValueTypeBarrierDecision::Undecided(reason) if reason.is_operational());
                     let existing_note = budget_failure
-                        .then(|| self.budget_note_ids.get(&key).copied())
+                        .then(|| {
+                            self.budget_note_ids
+                                .get(&key)
+                                .copied()
+                                .filter(|id| self.checks[*id].decision == decision)
+                        })
                         .flatten();
                     let id = if let Some(id) = existing_note {
                         id
@@ -3526,6 +3479,7 @@ mod receipt_projection_tests {
             )
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let cancellation = CancellationToken::default();
         let mut semantic = SemanticBudget::default();
         let artifact = workspace

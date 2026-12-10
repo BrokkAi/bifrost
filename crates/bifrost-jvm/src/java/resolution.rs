@@ -17,12 +17,12 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
     ResolutionBinderFact, ResolutionBinderKind, ResolutionCallableParameterFact,
     ResolutionCallableReceiverOrigin, ResolutionCallableReceiverOriginFact,
     ResolutionCallableResultTypeFact, ResolutionCallableResultTypeParameterFact,
-    ResolutionCallableSignatureFact, ResolutionConstructionRequirementFact,
-    ResolutionConstructionRequirementKind, ResolutionDeclarationVisibilityFact,
-    ResolutionDeclaredTypeArgumentFact, ResolutionDeclaredTypeRelationFact,
-    ResolutionDeclaredTypeRelationKind, ResolutionDefinitionUnitFact,
-    ResolutionEngineRuleEligibilityFact, ResolutionEngineRuleKind, ResolutionGapFact,
-    ResolutionGapKind, ResolutionIdentifierRole, ResolutionImportRouteFact,
+    ResolutionCallableSignatureFact, ResolutionClosureBinderFact, ResolutionClosureLiteralFact,
+    ResolutionConstructionRequirementFact, ResolutionConstructionRequirementKind,
+    ResolutionDeclarationVisibilityFact, ResolutionDeclaredTypeArgumentFact,
+    ResolutionDeclaredTypeRelationFact, ResolutionDeclaredTypeRelationKind,
+    ResolutionDefinitionUnitFact, ResolutionEngineRuleEligibilityFact, ResolutionEngineRuleKind,
+    ResolutionGapFact, ResolutionGapKind, ResolutionIdentifierRole, ResolutionImportRouteFact,
     ResolutionImportRouteKind, ResolutionImportRouteSegmentFact, ResolutionLocalWriteFact,
     ResolutionMemberAccess, ResolutionMemberKind, ResolutionMemberOwnerFact,
     ResolutionMemberQualifierCompatibility, ResolutionNameId, ResolutionNamespace,
@@ -31,23 +31,22 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
     ResolutionReferenceOwnerFact, ResolutionRootExportFact, ResolutionRootImportAnchor,
     ResolutionRootImportDemandFact, ResolutionRootImportFact, ResolutionRootImportKind,
     ResolutionRootImportKindFact, ResolutionRootImportSegmentFact, ResolutionRootReferenceFact,
-    ResolutionRootReferenceSegmentFact, ResolutionRouteGap, ResolutionScopeFact, ResolutionScopeId,
-    ResolutionScopeInheritance, ResolutionScopeKind, ResolutionSiteFact, ResolutionSiteId,
-    ResolutionSiteKind, ResolutionSupertypeFact, ResolutionSupertypeKind,
-    ResolutionTypeComponentFact, ResolutionTypeComponentKind, ResolutionTypeConstructorKind,
-    ResolutionTypeRelationId, ResolutionTypeSlotFact, ResolutionTypeSlotId, ResolutionTypeSlotRole,
+    ResolutionRouteGap, ResolutionScopeFact, ResolutionScopeId, ResolutionScopeInheritance,
+    ResolutionScopeKind, ResolutionSiteFact, ResolutionSiteId, ResolutionSiteKind,
+    ResolutionSupertypeFact, ResolutionSupertypeKind, ResolutionTypeComponentFact,
+    ResolutionTypeComponentKind, ResolutionTypeConstructorKind, ResolutionTypeRelationId,
+    ResolutionTypeSlotFact, ResolutionTypeSlotId, ResolutionTypeSlotRole,
     ResolutionTypeTransferFact, ResolutionTypeTransferKind, ResolutionTypeTransferValueTransform,
     ResolutionVisibilityEligibilityFact, dense_ordinal, emit_positioned_root_prefixes,
 };
 use brokk_bifrost_core::analyzer::source_facts::{
     PrimarySourceFactCollector, SourceDeclarationId, SourceFactRows, SourceOccurrenceId,
 };
-use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
-    first_named_child, nearest_ancestor,
-};
+use brokk_bifrost_core::analyzer::structural::adapter_helpers::nearest_ancestor;
 use brokk_bifrost_core::analyzer::structural::resolution::{DeclaredVisibility, HoistingClass};
 use brokk_bifrost_core::analyzer::tree_walk::{
-    TreeWalkAction, WalkControl, first_named_child_of_kind, named_children, walk_tree_preorder,
+    TreeWalkAction, WalkControl, first_named_child_of_kind, is_comment_kind, named_children,
+    named_children_iter, walk_tree_preorder,
 };
 use brokk_bifrost_core::analyzer::{CodeUnit, Language};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
@@ -69,6 +68,12 @@ use super::source_types::{is_java_synthetic_class_body, java_named_type_child};
 use brokk_bifrost_core::analyzer::java_facts::{
     JavaSourceFacts, JavaSourceTypeId, JavaTypeSyntaxShape,
 };
+
+// Comments are named children in Java. Keep recovery nodes visible so malformed
+// operands still go through the ordinary gap-producing paths.
+fn syntax_children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    named_children_iter(node).filter(|child| !is_comment_kind(child.kind()))
+}
 
 // tree-sitter-java 0.23.5: fields that evaluate expressions during ordinary
 // statement traversal. None means unnamed expression children, never bodies.
@@ -276,6 +281,7 @@ struct CallableContext {
 
 #[derive(Debug, Clone, Copy)]
 struct LambdaContext {
+    literal: usize,
     node_id: usize,
     scope: ResolutionScopeId,
     activation_start: usize,
@@ -1128,7 +1134,7 @@ impl<'source> JavaResolutionBuilder<'source> {
             // rejects own-instance access here, a restriction we do not yet
             // model for invalid source.
             if let Some(arguments) = node.child_by_field_name("arguments") {
-                for argument in named_children(arguments) {
+                for argument in syntax_children(arguments) {
                     self.lower_expression(argument);
                 }
             }
@@ -1217,6 +1223,15 @@ impl<'source> JavaResolutionBuilder<'source> {
                 "formal_parameter" => {
                     self.lower_lambda_formal_parameter(node, lambda);
                     return TreeWalkAction::Descend;
+                }
+                "spread_parameter" => {
+                    let site = self.add_site_in_scope(
+                        node,
+                        ResolutionSiteKind::UnsupportedDeclaration,
+                        lambda.scope,
+                    );
+                    self.add_gap(site, ResolutionGapKind::UnsupportedScopeOrBinder);
+                    return TreeWalkAction::Skip;
                 }
                 "inferred_parameters" => {
                     for parameter in named_children(node) {
@@ -1310,7 +1325,7 @@ impl<'source> JavaResolutionBuilder<'source> {
             "enum_constant" => {
                 self.lower_enum_constant(node);
                 if let Some(arguments) = node.child_by_field_name("arguments") {
-                    for argument in named_children(arguments) {
+                    for argument in syntax_children(arguments) {
                         self.lower_expression(argument);
                     }
                 }
@@ -1390,7 +1405,33 @@ impl<'source> JavaResolutionBuilder<'source> {
             node.start_byte(),
             node.end_byte(),
         );
+        let parameters = node.child_by_field_name("parameters");
+        let complete = parameters.is_some_and(|parameters| {
+            !parameters.has_error()
+                && match parameters.kind() {
+                    "identifier" => is_spelled_identifier(parameters),
+                    "inferred_parameters" => syntax_children(parameters).all(is_spelled_identifier),
+                    "formal_parameters" => syntax_children(parameters).all(|p| {
+                        p.kind() == "formal_parameter"
+                            && p.child_by_field_name("name")
+                                .is_some_and(is_spelled_identifier)
+                            && p.child_by_field_name("type").is_some()
+                    }),
+                    _ => false,
+                }
+        });
+        let literal = self.facts.closure_literals.len();
+        self.facts
+            .closure_literals
+            .push(ResolutionClosureLiteralFact {
+                value: self.expression_slot(node),
+                complete,
+                parameters: Vec::new(),
+                result: None,
+                returns: Vec::new(),
+            });
         let context = LambdaContext {
+            literal,
             node_id: node.id(),
             scope,
             activation_start: body.start_byte(),
@@ -1566,7 +1607,7 @@ impl<'source> JavaResolutionBuilder<'source> {
 
     fn lambda_context_for_parameter(&self, node: Node<'_>) -> Option<LambdaContext> {
         let lambda = match node.kind() {
-            "formal_parameter" => {
+            "formal_parameter" | "spread_parameter" => {
                 let parameters = node.parent()?;
                 let lambda = parameters.parent()?;
                 (parameters.kind() == "formal_parameters"
@@ -1622,7 +1663,7 @@ impl<'source> JavaResolutionBuilder<'source> {
             declaration,
             scope: lambda.scope,
             kind: ResolutionBinderKind::Parameter,
-            hoisting: HoistingClass::ScopeWide,
+            hoisting: HoistingClass::DeclaredHead,
             activation_start: lambda.activation_start,
             activation_end: lambda.activation_end,
         });
@@ -1636,15 +1677,29 @@ impl<'source> JavaResolutionBuilder<'source> {
             self.add_gap(declaration, ResolutionGapKind::MalformedSyntax);
             return;
         };
-        if let Some(dimensions) = node.child_by_field_name("dimensions") {
+        let source_type = self.capture_source_type(type_node);
+        let inferred = node.child_by_field_name("dimensions").is_none()
+            && self.source_types.is_inferred_type(source_type);
+        let slot = if let Some(dimensions) = node.child_by_field_name("dimensions") {
             self.attach_declaration_gap_type(
                 declaration,
                 dimensions,
                 DeclarationTypeRole::Parameter,
                 ResolutionGapKind::PostfixArrayDimensions,
-            );
+            )
+        } else if inferred {
+            self.allocate_inferred_lambda_parameter_type(declaration)
         } else {
-            self.attach_declaration_type(declaration, type_node, DeclarationTypeRole::Parameter);
+            self.attach_declaration_type(declaration, type_node, DeclarationTypeRole::Parameter)
+        };
+        if self.facts.closure_literals[lambda.literal].complete {
+            self.facts.closure_literals[lambda.literal].parameters.push(
+                ResolutionClosureBinderFact {
+                    declaration,
+                    slot,
+                    annotated: !inferred,
+                },
+            );
         }
     }
 
@@ -1673,7 +1728,7 @@ impl<'source> JavaResolutionBuilder<'source> {
             declaration,
             scope: lambda.scope,
             kind: ResolutionBinderKind::Parameter,
-            hoisting: HoistingClass::ScopeWide,
+            hoisting: HoistingClass::DeclaredHead,
             activation_start: lambda.activation_start,
             activation_end: lambda.activation_end,
         });
@@ -1683,7 +1738,36 @@ impl<'source> JavaResolutionBuilder<'source> {
             lambda.activation_start,
             lambda.activation_end,
         );
+        let slot = self.allocate_inferred_lambda_parameter_type(declaration);
+        if self.facts.closure_literals[lambda.literal].complete {
+            self.facts.closure_literals[lambda.literal].parameters.push(
+                ResolutionClosureBinderFact {
+                    declaration,
+                    slot,
+                    annotated: false,
+                },
+            );
+        }
+    }
+    fn allocate_inferred_lambda_parameter_type(
+        &mut self,
+        declaration: ResolutionSiteId,
+    ) -> ResolutionTypeSlotId {
         self.add_gap(declaration, ResolutionGapKind::InferredType);
+        let slot = self.add_slot(declaration, ResolutionTypeSlotRole::DeclaredValue);
+        self.facts
+            .declaration_type_slots
+            .push(DeclarationTypeSlotFact {
+                declaration,
+                slot,
+                role: DeclarationTypeRole::Parameter,
+            });
+        assert!(
+            self.declaration_type_slots
+                .insert(declaration, slot)
+                .is_none()
+        );
+        slot
     }
 
     fn reject_misplaced_directive(
@@ -1751,7 +1835,7 @@ impl<'source> JavaResolutionBuilder<'source> {
                     }
                 }
                 "annotation_argument_list" | "element_value_array_initializer" => {
-                    pending.extend(named_children(node).into_iter().rev());
+                    pending.extend(syntax_children(node).collect::<Vec<_>>().into_iter().rev());
                 }
                 "element_value_pair" => {
                     if let Some(value) = node.child_by_field_name("value") {
@@ -2788,6 +2872,20 @@ impl<'source> JavaResolutionBuilder<'source> {
             | ResolutionTypeTransferKind::BindingModeScrutinee => {
                 unreachable!("Java has no default binding mode transfer")
             }
+            ResolutionTypeTransferKind::IterationElement
+            | ResolutionTypeTransferKind::SequenceLiteralElement
+            | ResolutionTypeTransferKind::SequenceLiteralIntoIter
+            | ResolutionTypeTransferKind::IteratorReferenceItem
+            | ResolutionTypeTransferKind::IteratorTupleItemFirst
+            | ResolutionTypeTransferKind::IteratorTupleItemSecond
+            | ResolutionTypeTransferKind::IteratorOptionPayload
+            | ResolutionTypeTransferKind::IteratorOptionRefPayload
+            | ResolutionTypeTransferKind::TraitBoundItem
+            | ResolutionTypeTransferKind::IterationAdapterGate => {
+                unreachable!(
+                    "Java has no Rust iteration-element, gate or trait-bound item transfer"
+                )
+            }
         };
         self.add_transfer_with_transform(input, output, kind, value_transform);
     }
@@ -3502,7 +3600,7 @@ impl<'source> JavaResolutionBuilder<'source> {
         self.lower_expression(selector);
         let selector_slot = self.expression_slot(selector);
         let constant_variable_selector = self.switch_selector_has_constant_variable_type(selector);
-        for expression in named_children(label) {
+        for expression in syntax_children(label) {
             if expression.kind() == "pattern" || expression.kind() == "guard" {
                 continue;
             }
@@ -4205,6 +4303,19 @@ impl<'source> JavaResolutionBuilder<'source> {
         let Some(callable) = self.callable_contexts.last().copied() else {
             return;
         };
+        if self
+            .source_callable_shape_for_node(callable.source_node_id)
+            .repeated_for(node.id())
+            != Some(false)
+        {
+            let site = self.add_site_in_scope(
+                node,
+                ResolutionSiteKind::UnsupportedDeclaration,
+                self.current_scope(),
+            );
+            self.add_gap(site, ResolutionGapKind::UnsupportedScopeOrBinder);
+            return;
+        }
         let declaration = self.add_identifier_site(
             name,
             ResolutionSiteKind::ValueDeclaration,
@@ -4244,11 +4355,7 @@ impl<'source> JavaResolutionBuilder<'source> {
             self.attach_declaration_type(declaration, type_node, DeclarationTypeRole::Parameter)
         };
         let ordinal = self.next_callable_parameter_ordinal(callable.declaration);
-        let repeated = self
-            .source_callable_shape_for_node(callable.source_node_id)
-            .repeated_for(node.id())
-            .expect("Java native parameter must have a captured source shape");
-        assert!(!repeated, "formal parameters cannot be repeated");
+        let repeated = false;
         self.record_callable_parameter_fact(
             callable.declaration,
             ordinal,
@@ -4283,6 +4390,19 @@ impl<'source> JavaResolutionBuilder<'source> {
         let Some(callable) = self.callable_contexts.last().copied() else {
             return false;
         };
+        if self
+            .source_callable_shape_for_node(callable.source_node_id)
+            .repeated_for(node.id())
+            != Some(true)
+        {
+            let site = self.add_site_in_scope(
+                node,
+                ResolutionSiteKind::UnsupportedDeclaration,
+                self.current_scope(),
+            );
+            self.add_gap(site, ResolutionGapKind::UnsupportedScopeOrBinder);
+            return true;
+        }
         let declaration = self.add_identifier_site(
             name,
             ResolutionSiteKind::ValueDeclaration,
@@ -4311,11 +4431,7 @@ impl<'source> JavaResolutionBuilder<'source> {
             self.attach_declaration_type(declaration, type_node, DeclarationTypeRole::Parameter)
         };
         let ordinal = self.next_callable_parameter_ordinal(callable.declaration);
-        let repeated = self
-            .source_callable_shape_for_node(callable.source_node_id)
-            .repeated_for(node.id())
-            .expect("Java native spread parameter must have a captured source shape");
-        assert!(repeated, "spread parameters must be repeated");
+        let repeated = true;
         self.record_callable_parameter_fact(
             callable.declaration,
             ordinal,
@@ -4580,7 +4696,7 @@ impl<'source> JavaResolutionBuilder<'source> {
                     && lambda.activation_end <= callable.activation_end
             });
             if lambda_is_nearest_callable {
-                if let Some(value) = first_named_child(node) {
+                if let Some(value) = syntax_children(node).next() {
                     self.lower_expression(value);
                 }
                 return;
@@ -4595,7 +4711,7 @@ impl<'source> JavaResolutionBuilder<'source> {
         {
             return;
         }
-        let Some(value) = first_named_child(node) else {
+        let Some(value) = syntax_children(node).next() else {
             return;
         };
         let input = self.lower_expression(value);
@@ -4661,7 +4777,7 @@ impl<'source> JavaResolutionBuilder<'source> {
             .expect("Java inheritance clauses are nested under a type declaration")
             .declaration;
         if node.kind() == "superclass" {
-            if let Some(type_node) = first_named_child(node) {
+            if let Some(type_node) = syntax_children(node).next() {
                 self.type_contexts
                     .last_mut()
                     .expect("superclass retains its type context")
@@ -4678,11 +4794,7 @@ impl<'source> JavaResolutionBuilder<'source> {
         let Some(type_list) = first_named_child_of_kind(node, "type_list") else {
             return;
         };
-        let type_nodes = named_children(type_list);
-        if type_nodes.is_empty() {
-            return;
-        }
-        for type_node in type_nodes {
+        for type_node in syntax_children(type_list) {
             self.add_supertype(subtype, type_node, ResolutionSupertypeKind::Interface);
         }
     }
@@ -5156,17 +5268,7 @@ impl<'source> JavaResolutionBuilder<'source> {
         }) {
             return;
         }
-        let reference = route.reference;
-        self.facts.root_references.push(route);
-        self.facts
-            .root_reference_segments
-            .extend(segments.into_iter().enumerate().map(|(position, name)| {
-                ResolutionRootReferenceSegmentFact {
-                    reference,
-                    position: dense_ordinal(position, "Java type route segment"),
-                    name,
-                }
-            }));
+        self.facts.push_root_reference(route, segments);
     }
 
     fn lower_plain_type_reference(&mut self, node: Node<'_>) -> ResolutionTypeSlotId {
@@ -5325,7 +5427,7 @@ impl<'source> JavaResolutionBuilder<'source> {
                     stack.push((condition, false));
                 }
                 "update_expression" => {
-                    let Some(operand) = first_named_child(node) else {
+                    let Some(operand) = syntax_children(node).next() else {
                         self.lower_unsupported_expression(node);
                         continue;
                     };
@@ -5367,11 +5469,9 @@ impl<'source> JavaResolutionBuilder<'source> {
                         match child.kind() {
                             "dimensions_expr" => {
                                 dimensions += 1;
-                                dependencies.extend(named_children(child).into_iter().filter(
-                                    |child| {
-                                        !matches!(child.kind(), "annotation" | "marker_annotation")
-                                    },
-                                ));
+                                dependencies.extend(syntax_children(child).filter(|child| {
+                                    !matches!(child.kind(), "annotation" | "marker_annotation")
+                                }));
                             }
                             "dimensions" => {
                                 let mut cursor = child.walk();
@@ -5407,7 +5507,7 @@ impl<'source> JavaResolutionBuilder<'source> {
                     };
                     self.type_slots_by_node.insert(node.id(), array);
                     stack.push((node, true));
-                    stack.extend(named_children(node).into_iter().map(|child| (child, false)));
+                    stack.extend(syntax_children(node).map(|child| (child, false)));
                 }
                 "object_creation_expression" => {
                     stack.push((node, true));
@@ -5429,12 +5529,12 @@ impl<'source> JavaResolutionBuilder<'source> {
                 }
                 "parenthesized_expression" => {
                     stack.push((node, true));
-                    if let Some(inner) = first_named_child(node) {
+                    if let Some(inner) = syntax_children(node).next() {
                         stack.push((inner, false));
                     }
                 }
                 "class_literal" => {
-                    let Some(type_node) = first_named_child(node) else {
+                    let Some(type_node) = syntax_children(node).next() else {
                         self.lower_unsupported_expression_as(
                             node,
                             ResolutionGapKind::MalformedSyntax,
@@ -5564,12 +5664,12 @@ impl<'source> JavaResolutionBuilder<'source> {
                 let output = self.add_slot(site, ResolutionTypeSlotRole::ExpressionValue);
                 crate::call_arguments::publish_jvm_expression_type(&mut self.facts, input, output);
                 let operands = if node.kind() == "array_initializer" {
-                    named_children(node)
+                    syntax_children(node).collect::<Vec<_>>()
                 } else {
                     named_children(node)
                         .into_iter()
                         .filter(|child| child.kind() == "dimensions_expr")
-                        .flat_map(named_children)
+                        .flat_map(syntax_children)
                         .filter(|child| !matches!(child.kind(), "annotation" | "marker_annotation"))
                         .collect()
                 };
@@ -5598,7 +5698,7 @@ impl<'source> JavaResolutionBuilder<'source> {
             "cast_expression" => self.finish_cast_expression(node),
             "unary_expression" => self.finish_unary_expression(node),
             "parenthesized_expression" => {
-                let Some(inner) = first_named_child(node) else {
+                let Some(inner) = syntax_children(node).next() else {
                     self.lower_unsupported_expression(node);
                     return;
                 };
@@ -5734,7 +5834,7 @@ impl<'source> JavaResolutionBuilder<'source> {
     }
 
     fn finish_update_expression(&mut self, node: Node<'_>) {
-        let Some(operand) = first_named_child(node) else {
+        let Some(operand) = syntax_children(node).next() else {
             self.lower_unsupported_expression(node);
             return;
         };
@@ -6636,7 +6736,7 @@ impl<'source> JavaResolutionBuilder<'source> {
     }
 
     fn finish_class_literal_expression(&mut self, node: Node<'_>) {
-        if first_named_child(node).is_none() {
+        if syntax_children(node).next().is_none() {
             self.lower_unsupported_expression_as(node, ResolutionGapKind::MalformedSyntax);
             return;
         }
@@ -6656,9 +6756,9 @@ impl<'source> JavaResolutionBuilder<'source> {
                 "scoped_type_identifier" => {
                     return current
                         .child_by_field_name("name")
-                        .or_else(|| named_children(current).into_iter().last());
+                        .or_else(|| syntax_children(current).last());
                 }
-                "generic_type" => current = first_named_child(current)?,
+                "generic_type" => current = syntax_children(current).next()?,
                 _ => return None,
             }
         }
@@ -7207,6 +7307,290 @@ mod tests {
         let facts = parse_once(source);
         assert_eq!(facts, parse_once(source), "fact rows must be deterministic");
         facts
+    }
+
+    #[test]
+    #[hardwon("#18130: typed varargs lambda parameters aborted Java resolution")]
+    fn varargs_lambda_parameters_produce_resolution_facts() {
+        for (index, source) in [
+            "class C { void m() { V v = (final String... xs) -> {}; use(xs); } }",
+            "class C { void m() { String[] xs = null; V v = (@Deprecated String... xs) -> {}; use(xs); } }",
+            "class C { void m() { V v = (String x, String... xs) -> {}; use(xs); } }",
+            "class C { void m() { V v = (x) -> { V w = (String... xs) -> {}; }; use(xs); } }",
+            "class C { void m() { V v = (String... xs -> {}; use(xs); } }",
+        ].into_iter().enumerate() {
+            let facts = parse(source);
+            let reference_pos = source.rfind("xs").unwrap();
+            let reference = reference_at(&facts, source, "xs", reference_pos);
+            assert_eq!(site(&facts, reference).start_byte, reference_pos);
+            let xs_binders: Vec<_> = facts.binders.iter().filter(|binder| {
+                name(&facts, identifier_for_site(&facts, binder.declaration).name) == "xs"
+            }).collect();
+            if index == 1 {
+                assert_eq!(xs_binders.len(), 1, "only the outer binder may exist: {source}");
+                assert!(site(&facts, xs_binders[0].declaration).start_byte < source.find("V v").unwrap());
+                assert!(xs_binders[0].activation_start <= reference_pos);
+                assert!(xs_binders[0].activation_end >= reference_pos);
+            } else {
+                assert!(xs_binders.is_empty(), "lambda binder leaked: {source}");
+            }
+            assert!(!facts.gaps.is_empty(), "expected a gap: {source}");
+            if index < 4 {
+                assert!(facts.gaps.iter().any(|gap| {
+                    let range = site(&facts, gap.site);
+                    gap.kind == ResolutionGapKind::UnsupportedScopeOrBinder
+                        && source[range.start_byte..range.end_byte].contains("xs")
+                }), "expected a parameter gap: {source}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_interface_parent_records_owner_gap() {
+        let facts = parse("interface Broken extends Foo[] { void run(Foo value); }");
+        let owner = identifier(
+            &facts,
+            "Broken",
+            ResolutionIdentifierRole::Declaration,
+            ResolutionNamespace::Type,
+        )
+        .site;
+        assert!(
+            facts.gaps.contains(&ResolutionGapFact::new(
+                owner,
+                ResolutionGapKind::UnsupportedHierarchyTraversal
+            )),
+            "{:#?}",
+            facts.gaps
+        );
+        assert!(
+            facts.supertypes.iter().all(|edge| edge.subtype != owner),
+            "{:#?}",
+            facts.supertypes
+        );
+    }
+
+    // Spread lambda syntax is tested inline rather than in a checked-in .java
+    // fixture: hosted SlopCop still runs analyzer 0.15.5, which panics on any
+    // repository .java file that contains it (#18130).
+    #[test]
+    #[hardwon(
+        "#18130: a lambda spread parameter entered method parameter lowering and panicked on the missing callable source shape"
+    )]
+    fn lambda_spread_parameter_fails_closed() {
+        let source = "class Lambdas { interface One { void run(String value); } \
+                      void examples() { One unsupported = (String... values) -> {}; } }";
+        let facts = parse(source);
+        let [closure] = facts.closure_literals.as_slice() else {
+            panic!("{:#?}", facts.closure_literals);
+        };
+        assert!(!closure.complete, "{closure:#?}");
+        assert!(closure.parameters.is_empty(), "{closure:#?}");
+        assert!(
+            facts.gaps.iter().any(|gap| {
+                let range = site(&facts, gap.site);
+                gap.kind == ResolutionGapKind::UnsupportedScopeOrBinder
+                    && &source[range.start_byte..range.end_byte] == "String... values"
+            }),
+            "{:#?}",
+            facts.gaps
+        );
+    }
+
+    fn comment_fixture(source: &str) -> FileResolutionFacts {
+        let tree = super::super::declarations::parse_tree(source).expect("java tree");
+        assert!(
+            !tree.root_node().has_error(),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        let facts = parse(source);
+        for gap in &facts.gaps {
+            let range = site(&facts, gap.site);
+            let text = &source[range.start_byte..range.end_byte];
+            assert!(
+                !text.starts_with("/*") && !text.starts_with("//"),
+                "comment became a gap: {gap:?} {text:?}"
+            );
+        }
+        facts
+    }
+
+    fn reference_at(
+        facts: &FileResolutionFacts,
+        source: &str,
+        spelling: &str,
+        at: usize,
+    ) -> ResolutionSiteId {
+        facts
+            .identifiers
+            .iter()
+            .find(|identifier| {
+                identifier.role == ResolutionIdentifierRole::Reference
+                    && name(facts, identifier.name) == spelling
+                    && site(facts, identifier.site).start_byte == at
+            })
+            .unwrap_or_else(|| panic!("missing reference {spelling} at {at} in {source}"))
+            .site
+    }
+
+    #[test]
+    fn comments_are_named_extras_in_positional_java_nodes() {
+        use brokk_bifrost_core::analyzer::exception_handling::collect_nodes_by_kind;
+
+        let source = "class A extends /*c*/ Foo { Object f() { return (/*c*/ Foo.class); } }";
+        let tree = super::super::declarations::parse_tree(source).expect("java tree");
+        assert!(!tree.root_node().has_error());
+        for (kind, expected) in [
+            ("superclass", vec!["block_comment", "type_identifier"]),
+            (
+                "parenthesized_expression",
+                vec!["block_comment", "class_literal"],
+            ),
+            ("class_literal", vec!["type_identifier"]),
+        ] {
+            let node = collect_nodes_by_kind(tree.root_node(), kind)[0];
+            let children = named_children(node);
+            assert_eq!(
+                children
+                    .iter()
+                    .map(|child| child.kind())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            if kind != "class_literal" {
+                assert!(children[0].is_extra());
+            }
+        }
+    }
+
+    #[test]
+    fn comments_before_return_operands_keep_exact_references_and_return_flow() {
+        for comment in ["/* first */ /* second */", "// line\n"] {
+            let source = format!(
+                "class Foo {{}} class A {{ Object f() {{ return ({comment} Foo.class); }} }}"
+            );
+            let facts = comment_fixture(&source);
+            let at = source.rfind("Foo.class").unwrap();
+            let type_reference = reference_at(&facts, &source, "Foo", at);
+            assert_eq!(site(&facts, type_reference).end_byte, at + 3);
+            assert!(facts.type_transfers.iter().any(|transfer| transfer.kind
+                == ResolutionTypeTransferKind::Return
+                && site(&facts, slot(&facts, transfer.input).site).start_byte == at));
+        }
+    }
+
+    #[test]
+    fn comments_in_returns_preserve_values_and_void_has_no_return_transfer() {
+        let source = "class A { Object f(Object x) { return /*c*/ x; } Object h(Object x) { return /*c*/ (/*inner*/ x); } void g() { return /*c*/; } }";
+        let facts = comment_fixture(source);
+        let at = source.find("x; }").unwrap();
+        let reference = reference_at(&facts, source, "x", at);
+        let inner = reference_at(&facts, source, "x", source.find("x); }").unwrap());
+        let returns = facts
+            .type_transfers
+            .iter()
+            .filter(|row| row.kind == ResolutionTypeTransferKind::Return)
+            .collect::<Vec<_>>();
+        assert_eq!(returns.len(), 2);
+        assert!(
+            returns
+                .iter()
+                .any(|row| slot(&facts, row.input).site == reference)
+        );
+        assert!(
+            returns
+                .iter()
+                .any(|row| slot(&facts, row.input).site == inner)
+        );
+    }
+
+    #[test]
+    fn comments_in_hierarchy_keep_supertype_edges() {
+        let source = "class Base {} interface I {} interface J {} class A extends /*c*/ Base implements I, /*c*/ J {}";
+        let facts = comment_fixture(source);
+        for (spelling, at, kind) in [
+            (
+                "Base",
+                source.find("Base implements").unwrap(),
+                ResolutionSupertypeKind::Superclass,
+            ),
+            (
+                "I",
+                source.find("I, /*").unwrap(),
+                ResolutionSupertypeKind::Interface,
+            ),
+            (
+                "J",
+                source.rfind("J {}").unwrap(),
+                ResolutionSupertypeKind::Interface,
+            ),
+        ] {
+            let reference = reference_at(&facts, source, spelling, at);
+            assert!(
+                facts
+                    .supertypes
+                    .iter()
+                    .any(|edge| edge.kind == kind && edge.supertype_reference == reference),
+                "missing {spelling} hierarchy edge"
+            );
+        }
+    }
+
+    #[test]
+    fn comments_in_update_keep_local_write() {
+        let source = "class A { void f(int x) { ++ /*c*/ x; } }";
+        let facts = comment_fixture(source);
+        let reference = reference_at(&facts, source, "x", source.rfind("x;").unwrap());
+        assert!(
+            facts
+                .local_writes
+                .iter()
+                .any(|write| write.target == reference)
+        );
+    }
+
+    #[test]
+    fn comments_in_array_operands_do_not_add_transfers() {
+        let source =
+            "class A { int[] f(int n) { int[] a = new int[/*c*/ n]; return new int[]{/*c*/ n}; } }";
+        let facts = comment_fixture(source);
+        for (kind, at) in [
+            (
+                ResolutionTypeTransferKind::IndexOperand,
+                source.find("n];").unwrap(),
+            ),
+            (
+                ResolutionTypeTransferKind::ElementOperand,
+                source.rfind("n};").unwrap(),
+            ),
+        ] {
+            let reference = reference_at(&facts, source, "n", at);
+            let rows = facts
+                .type_transfers
+                .iter()
+                .filter(|row| row.kind == kind)
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 1, "{kind:?}");
+            assert_eq!(slot(&facts, rows[0].input).site, reference);
+        }
+    }
+
+    #[test]
+    fn comments_in_argument_lists_and_switch_labels_are_not_expressions() {
+        for source in [
+            "class A { A(int x) {} A() { this(/*c*/ 1); } }",
+            "enum A { X(/*c*/ 1); A(int n) {} }",
+            "@interface M { int value(); } @M(/*c*/ 1) class A {}",
+            "class A { void f(int n) { switch(n) { case /*c*/ 1: break; } } }",
+        ] {
+            let facts = comment_fixture(source);
+            let literal = source.find('1').unwrap();
+            assert!(
+                intrinsic_seed_at(&facts, literal).is_some(),
+                "literal not lowered: {source}"
+            );
+        }
     }
 
     #[test]
@@ -9128,6 +9512,57 @@ mod tests {
         assert!(facts.gaps.iter().all(|gap| {
             gap.site != product_type || gap.kind != ResolutionGapKind::ImplicitConstructor
         }));
+    }
+
+    #[test]
+    fn creation_comments_preserve_exact_enclosing_receiver() {
+        for (creation, qualified) in [
+            ("new /* one */ Base(1)", false),
+            ("new /* one */ /* two */ Base(1)", false),
+            ("new // one\n Base(1)", false),
+            ("new // one\n /* two */ Base(1)", false),
+            ("new <String> /* one */ Base(1)", false),
+            ("new /* one */ @Mark Base(1)", false),
+            ("new @Mark /* one */ Base(1)", false),
+            ("outer /* before dot */ .new /* one */ Inner(1)", true),
+            ("outer.new /* one */ /* two */ Inner(1)", true),
+            ("outer.new // one\n Inner(1)", true),
+            ("outer.new // one\n /* two */ Inner(1)", true),
+            ("outer.new <String> /* one */ Inner(1)", true),
+            ("outer.new /* one */ @Mark Inner(1)", true),
+            ("outer.new @Mark /* one */ Inner(1)", true),
+        ] {
+            let source = format!(
+                "@java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE) @interface Mark {{}} class Base {{ <T> Base(int n) {{}} }} class Outer {{ class Inner {{ <T> Inner(int n) {{}} }} }} class Use {{ Object make(Outer outer) {{ return {creation}; }} }}"
+            );
+            let facts = parse(&source);
+            let constructor = identifier(
+                &facts,
+                if qualified { "Inner" } else { "Base" },
+                ResolutionIdentifierRole::Reference,
+                ResolutionNamespace::Constructor,
+            );
+            let call = facts
+                .calls
+                .iter()
+                .find(|call| call.callee == constructor.site)
+                .expect("creation constructor call");
+            assert_eq!(call.receiver.is_some(), qualified, "{creation}");
+            if let Some(receiver) = call.receiver {
+                let input = facts
+                    .type_transfers
+                    .iter()
+                    .find(|transfer| {
+                        transfer.output == receiver
+                            && transfer.kind == ResolutionTypeTransferKind::Receiver
+                    })
+                    .expect("enclosing instance receiver transfer")
+                    .input;
+                let reference = identifier_for_site(&facts, slot(&facts, input).site);
+                assert_eq!(name(&facts, reference.name), "outer", "{creation}");
+                assert_eq!(reference.namespace, ResolutionNamespace::Value);
+            }
+        }
     }
 
     #[test]

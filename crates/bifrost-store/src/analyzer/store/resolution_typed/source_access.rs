@@ -54,8 +54,10 @@ impl SelectedResolutionTypedSource<'_, '_> {
         ordinal: SelectedResolutionMountOrdinal,
         cancellation: &CancellationToken,
     ) -> StoreResult<Option<(crate::analyzer::ProjectFile, Language)>> {
-        let (Some(root), Some(services)) = (self.source_project_root, self.receiver_proof_services)
-        else {
+        let (Some(root), Some(services)) = (
+            self.source_project_root,
+            self.receiver_proof_services.as_ref().map(|bridge| bridge.0),
+        ) else {
             return Ok(None);
         };
         let mount = self.mount(ordinal)?;

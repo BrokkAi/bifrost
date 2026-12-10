@@ -38,8 +38,8 @@ mod structural_spec_tests {
         use brokk_bifrost_core::analyzer::structural::kinds::Role;
         for &role in brokk_bifrost_core::analyzer::structural::kinds::ALL_ROLES {
             // #2647: the iterable/element roles are refused until the Kotlin
-            // adapter extracts them.
-            if matches!(role, Role::Iterable | Role::Element) {
+            // adapter extracts them. #18022 exposes Block only for Ruby.
+            if matches!(role, Role::Iterable | Role::Element | Role::Block) {
                 assert!(!KOTLIN_STRUCTURAL_SPEC.supports_role(role));
                 continue;
             }

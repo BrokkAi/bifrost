@@ -103,7 +103,7 @@ WITH main_requests AS (
  SELECT host,subject_key,subject_shared FROM effective
 )
 SELECT d.host,d.subject_key,d.subject_shared,
- json_group_array(DISTINCT e.reason_key) FILTER(WHERE e.reason_key IS NOT NULL),
+ json_group_array(DISTINCT json_array(e.reason_key,e.origin)) FILTER(WHERE e.reason_key IS NOT NULL),
  json_group_array(json_array(e.gap_key,e.reason_key,e.source_site,e.origin,e.producer_id,
    EXISTS(SELECT 1 FROM temp.selected_resolution_stage_reference_contexts c
      WHERE e.producer_id!=0 AND c.producer_id=e.producer_id AND c.host_ordinal=e.host
@@ -171,13 +171,21 @@ pub(in crate::analyzer::store) fn visit_frontier_completion(
                 }
                 let host: u32 = row.get(0)?;
                 let frontier = decode_pair(row.get(1)?, row.get(2)?);
-                let reasons: Vec<i64> =
+                let reasons: Vec<[i64; 2]> =
                     serde_json::from_str(&row.get::<_, String>(3)?).expect("frontier reasons JSON");
                 let raw: Vec<[i64; 6]> = serde_json::from_str(&row.get::<_, String>(4)?)
                     .expect("frontier contributions JSON");
-                let completion = super::completion_from_reasons(reasons.into_iter().map(|key| {
-                    ResolutionIncompleteReason::UnsupportedSemantic(codec::decode_semantic(key))
-                }));
+                let completion = super::completion_from_reasons(
+                    reasons
+                        .into_iter()
+                        .map(|[key, origin]| {
+                            Ok(ResolutionIncompleteReason::from_coverage_gap(
+                                codec::decode_semantic(key),
+                                gap_origin_from_code(origin)?,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                );
                 evidence.include(&completion);
                 let mut contributions = Vec::new();
                 for [

@@ -25,7 +25,7 @@ Start with `search_symbols` or the mode-appropriate scan-usages tool when you al
 
 Language adapters map grammar-specific tree-sitter nodes and fields into **Rune IR**, Bifrost's normalized source-side representation. The matcher evaluates typed `CodeQuery` queries against those facts rather than against raw grammar node names.
 
-See [Rune IR](/rune-ir/) for the representation, `.rune` files and VS Code previews, query-by-example workflow, limits, and the complete per-language adapter mapping.
+See [Rune IR](/rune-ir/) for the representation, `.rune` files, query-by-example workflow, limits, and the complete per-language adapter mapping.
 
 ## Typed Pipelines and Declaration-Bounded Containment
 
@@ -181,3 +181,5 @@ bifrost --root /path/to/project --repl
 ```
 
 Use JSON `CodeQuery` when a host, script, or MCP client needs a stable machine-facing payload for the `query_code` tool.
+
+JavaScript and TypeScript directive rows expose their exact source spelling and scope. Use `file-of` to project a directive row to its source file. Per-file npm package ownership is not yet available. Directive rows cannot be terminal match-policy finding anchors; use `file-of` for a file anchor.

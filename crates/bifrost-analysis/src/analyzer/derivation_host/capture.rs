@@ -43,15 +43,6 @@ pub(super) fn stable_reason(reason: &QueryReadIncomplete) -> Option<String> {
     reason.stable_replay_reason()
 }
 
-// An evaluation that saw a reason no string can replay is execution dependent.
-fn join_unstable_reason_verdict() {
-    brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict(
-        ReuseVerdict::ExecutionDependent(
-            brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
-        ),
-    );
-}
-
 // Transient reasons keep cancellation tied to the leader's own request.
 // Unstable reasons refuse reuse; followers record their own reasons while
 // recomputing instead of replaying this payload (#11525, #13102).
@@ -129,6 +120,22 @@ impl AttributionFrame for CaptureFrame {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BASE_VERIFICATION_UNATTRIBUTED: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Collect per-base verification capture counts for one test on this thread.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn measure_base_verification_unattributed<T>(work: impl FnOnce() -> T) -> (T, Vec<usize>) {
+    BASE_VERIFICATION_UNATTRIBUTED
+        .with(|slot| assert!(slot.borrow_mut().replace(Vec::new()).is_none()));
+    let answer = work();
+    let counts = BASE_VERIFICATION_UNATTRIBUTED.with(|slot| slot.borrow_mut().take().unwrap());
+    (answer, counts)
+}
+
 impl<R: DerivationRevision, A: DerivationAuthority> CaptureHook<R, A> for AnalyzerCapture<R, A> {
     fn capture(&self, _revision: &R, _authority: &A, work: &mut dyn FnMut()) -> CaptureReceipt {
         let frame = Arc::new(CaptureFrame {
@@ -148,9 +155,22 @@ impl<R: DerivationRevision, A: DerivationAuthority> CaptureHook<R, A> for Analyz
                 (scope.captured_read_incompleteness(), ())
             })
         });
-        let unstable_reason = reasons.iter().any(|reason| stable_reason(reason).is_none());
+        let unstable_verdict = reasons
+            .iter()
+            .filter(|reason| stable_reason(reason).is_none())
+            .map(|reason| {
+                ReuseVerdict::ExecutionDependent(
+                    crate::analyzer::i_analyzer::incomplete_evaluation_cause(reason),
+                )
+            })
+            .fold(ReuseVerdict::Content, ReuseVerdict::join);
+        let unstable_reason = !unstable_verdict.is_content();
         if unstable_reason {
-            join_unstable_reason_verdict();
+            // This partition is not selected yet; only the live evaluation sees it.
+            let _mask = brokk_bifrost_core::analyzer::carried_context::push(None);
+            brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict_only(
+                unstable_verdict,
+            );
         }
         let stable_reasons = reasons.iter().filter_map(stable_reason).collect();
         let unattributed = reads.unattributed_reads() + frame.unattributed.load(Ordering::Relaxed);
@@ -160,6 +180,14 @@ impl<R: DerivationRevision, A: DerivationAuthority> CaptureHook<R, A> for Analyz
             reuse_refusals.push(NotReusableCause::InvalidDependencyEvidence);
         }
         let mut execution_dependences = reported.execution.clone();
+        let already_refused = execution_dependences
+            .iter()
+            .filter(|cause| **cause == NotReusableCause::RefusedRead)
+            .count();
+        execution_dependences.extend(std::iter::repeat_n(
+            NotReusableCause::RefusedRead,
+            reads.refused_dependences().saturating_sub(already_refused),
+        ));
         execution_dependences.extend(
             (execution_dependences.len()..reads.execution_dependences())
                 .map(|_| NotReusableCause::ExecutionDependent),
@@ -174,6 +202,7 @@ impl<R: DerivationRevision, A: DerivationAuthority> CaptureHook<R, A> for Analyz
             unstable_reasons: unstable_reason
                 .then(|| Arc::new(ReplayableReasons(reasons)) as Arc<dyn UnstableReasons>),
             explicit_verdict: reads.explicit_verdict(),
+            verdict_causes: reads.channels().verdict_causes,
         }
     }
 
@@ -203,6 +232,12 @@ impl<R: DerivationRevision, A: DerivationAuthority> CaptureHook<R, A> for Analyz
                 self.capture_verification_work(revision, authority, work)
             })
         });
+        #[cfg(any(test, feature = "test-support"))]
+        BASE_VERIFICATION_UNATTRIBUTED.with(|slot| {
+            if let Some(counts) = slot.borrow_mut().as_mut() {
+                counts.push(receipt.unattributed);
+            }
+        });
         current && admissible && receipt.allows_verification()
     }
 
@@ -219,10 +254,34 @@ impl<R: DerivationRevision, A: DerivationAuthority> CaptureHook<R, A> for Analyz
                     .push(cause);
             }
         });
-        super::with_current_analyzer(|analyzer| analyzer.mark_execution_dependent());
+        super::with_current_analyzer(|analyzer| {
+            if cause == NotReusableCause::RefusedRead {
+                analyzer.record_attributed_dependences(
+                    crate::analyzer::ReadLedger::mark_refused_dependences,
+                    1,
+                );
+            } else {
+                analyzer.mark_execution_dependent();
+            }
+        });
     }
     fn report_verdict(&self, verdict: ReuseVerdict) {
         super::with_current_analyzer(|analyzer| analyzer.join_reuse_verdict(verdict));
+    }
+    fn forward_verdict(&self, verdict: ReuseVerdict) {
+        super::with_current_analyzer(|analyzer| analyzer.replay_reuse_verdict(verdict));
+    }
+    fn report_carried_budget(&self) {
+        let verdict = ReuseVerdict::ExecutionDependent(
+            brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal,
+        );
+        brokk_bifrost_core::analyzer::carried_context::join_evaluation_verdict(verdict);
+        super::with_current_analyzer(|analyzer| {
+            analyzer.record_attributed_dependences(
+                crate::analyzer::ReadLedger::record_carried_budget,
+                1,
+            )
+        });
     }
     fn report_reuse_refusal(&self, cause: NotReusableCause) {
         CAUSES.with(|stack| {
@@ -235,6 +294,20 @@ impl<R: DerivationRevision, A: DerivationAuthority> CaptureHook<R, A> for Analyz
             }
         });
         super::with_current_analyzer(|analyzer| analyzer.refuse_read_reuse());
+    }
+    fn report_named_not_retained_refusal(&self, cause: NotReusableCause) {
+        CAUSES.with(|stack| {
+            if let Some(causes) = stack.borrow().last() {
+                causes
+                    .lock()
+                    .expect("capture causes poisoned")
+                    .refusal
+                    .push(cause);
+            }
+        });
+        super::with_current_analyzer(|analyzer| {
+            crate::analyzer::i_analyzer::record_named_not_retained_derivation_refusal(analyzer);
+        });
     }
     fn report_persistence_refusals(&self, count: usize) {
         if count > 0 {
@@ -257,6 +330,30 @@ impl<R: DerivationRevision, A: DerivationAuthority> CaptureHook<R, A> for Analyz
                         value.into(),
                     ))
                 });
+            } else if let Some(value) = reason.strip_prefix("unresolved-import\0") {
+                super::with_current_analyzer(|analyzer| {
+                    analyzer.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceGap::unresolved_import(value),
+                    ))
+                });
+            } else if let Some(value) = reason.strip_prefix("unanalyzed-import-target\0") {
+                super::with_current_analyzer(|analyzer| {
+                    analyzer.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceGap::unanalyzed_import_target(value),
+                    ))
+                });
+            } else if let Some(value) = reason.strip_prefix("cross-language-import-target\0") {
+                super::with_current_analyzer(|analyzer| {
+                    analyzer.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceGap::cross_language_import_target(value),
+                    ))
+                });
+            } else if let Some(gap) = reason.strip_prefix("route-gap-v1\0").and_then(
+                brokk_bifrost_core::analyzer::query_read_incomplete::RustRouteEvidenceGap::decode_canonical,
+            ) {
+                super::with_current_analyzer(|analyzer| {
+                    analyzer.record_query_incomplete(QueryReadIncomplete::RouteEvidenceGap(Box::new(gap)))
+                });
             } else if let Some(origin) = reason
                 .strip_prefix("gap-origin\0")
                 .and_then(certified_gap_origin)
@@ -267,8 +364,11 @@ impl<R: DerivationRevision, A: DerivationAuthority> CaptureHook<R, A> for Analyz
             } else if let Some(label) = reason.strip_prefix("proof\0").and_then(proof_stop_label) {
                 super::with_current_analyzer(|analyzer| {
                     analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                        reason: label,
-                        cause: None,
+                        stop:
+                            brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                                label,
+                            ),
+                        scope: QueryReadIncomplete::GLOBAL_STOP,
                     })
                 });
             } else {
@@ -300,6 +400,7 @@ impl<R: DerivationRevision, A: DerivationAuthority> CaptureHook<R, A> for Analyz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyzer::read_ledger::DerivationExecutionCause;
     use crate::analyzer::{AnalyzerQueryScope, IAnalyzer, MultiAnalyzer, ReadLedger};
     use brokk_bifrost_core::attribution::{CoverageClass, current_context, enter_scope};
     use brokk_bifrost_semantic::analyzer::semantic::derivation::{
@@ -308,6 +409,21 @@ mod tests {
     use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
     use brokk_bifrost_semantic::analyzer::semantic::read_ledger::{LookupKind, LookupQuestion};
     use brokk_bifrost_test_macros::hardwon;
+
+    fn depth_limit_stop(
+        cause: Option<DerivationExecutionCause>,
+    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+        match cause {
+            None => ProofStop::Content("depth_limit"),
+            Some(DerivationExecutionCause::Provider) => {
+                ProofStop::Provider(ProviderProofStop::AnalyzerUnavailable)
+            }
+            Some(DerivationExecutionCause::Cancelled) => ProofStop::Cancelled("depth_limit"),
+            Some(DerivationExecutionCause::Budget) => ProofStop::Budget("depth_limit"),
+            Some(DerivationExecutionCause::Snapshot) => ProofStop::Snapshot("depth_limit"),
+        }
+    }
 
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
     struct TestBinding;
@@ -361,18 +477,17 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             super::super::with_current_analyzer(|analyzer| {
                 analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                    reason: self.label.unwrap_or_else(|| {
-                        if self.cause
-                            == Some(
-                                crate::analyzer::read_ledger::DerivationExecutionCause::Provider,
-                            )
-                        {
-                            "analyzer_unavailable"
-                        } else {
-                            "depth_limit"
-                        }
-                    }),
-                    cause: self.cause,
+                    stop: match (self.label, self.cause) {
+                        (Some(label), None) => brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(label),
+                        (Some(label), Some(cause)) => match cause {
+                            crate::analyzer::read_ledger::DerivationExecutionCause::Provider => brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable),
+                            crate::analyzer::read_ledger::DerivationExecutionCause::Cancelled => brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(label),
+                            crate::analyzer::read_ledger::DerivationExecutionCause::Budget => brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(label),
+                            crate::analyzer::read_ledger::DerivationExecutionCause::Snapshot => brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Snapshot(label),
+                        },
+                        (None, cause) => depth_limit_stop(cause),
+                    },
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 });
             });
             brokk_bifrost_semantic::analyzer::semantic::derivation::Computed::Available {
@@ -406,6 +521,113 @@ mod tests {
             _: &TestBinding,
         ) -> bool {
             true
+        }
+    }
+
+    #[test]
+    fn route_gap_derivation_cold_and_warm_replay_identical_diagnostics() {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::RustRouteEvidenceGap as Gap;
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::{
+            Computed, Demanded, DerivationEngine, DerivationFrame, DerivationKind, Handle,
+            ReuseValidity,
+        };
+
+        struct RouteKind(Arc<AtomicUsize>);
+        impl DerivationKind for RouteKind {
+            type Key = String;
+            type Output = String;
+            const ID: DerivationKindId = DerivationKindId("test:route-gap-replay:v1");
+            const STRATUM: u16 = 0;
+            const CHILDREN: &'static [(DerivationKindId, u16)] = &[];
+            fn question(_: &String) -> DerivationQuestion {
+                DerivationQuestion {
+                    language: None,
+                    subject: None,
+                    rel_path: None,
+                    name: None,
+                }
+            }
+            fn key_from_question(_: &DerivationQuestion) -> Option<String> {
+                Some(String::new())
+            }
+            fn compute<R: DerivationRevision, A: DerivationAuthority>(
+                &self,
+                _: &mut DerivationFrame<'_, R, A>,
+                _: &String,
+            ) -> Computed<String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                super::super::with_current_analyzer(|analyzer| {
+                    analyzer.record_query_incomplete(QueryReadIncomplete::RouteEvidenceGap(
+                        Box::new(Gap::units(&[[2; 32], [1; 32]])),
+                    ));
+                });
+                Computed::Available {
+                    value: "partial".into(),
+                    complete: false,
+                    validity: ReuseValidity::Reusable,
+                    reuse: ReuseVerdict::Content,
+                }
+            }
+            fn output_projection(
+                value: &String,
+                hash: &mut brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher,
+            ) {
+                hash.value(value.as_bytes());
+            }
+        }
+        let analyzer = MultiAnalyzer::default();
+        let _host = super::super::HostGuard::enter_test(&analyzer);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = DerivationEngine::new(
+            &RetentionBudget::for_test_capacity(1_000_000),
+            Arc::new(AnalyzerCapture::new()),
+            Arc::new(NoInputs),
+        );
+        engine.register(RouteKind(calls.clone()));
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let Demanded::Available {
+                value, complete, ..
+            } = engine.demand::<RouteKind>(&String::new(), TestBinding, TestBinding)
+            else {
+                panic!("route derivation unavailable")
+            };
+            assert!(matches!(value, Handle::Retained(_)));
+            assert!(!complete);
+            let reasons = scope.captured_read_incompleteness();
+            answers.push((
+                reasons.clone(),
+                reasons.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ));
+        }
+        let expected =
+            QueryReadIncomplete::RouteEvidenceGap(Box::new(Gap::units(&[[1; 32], [2; 32]])));
+        assert_eq!(answers[0].0, std::slice::from_ref(&expected));
+        assert_eq!(answers[0].1, [expected.to_string()]);
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the second demand must be a cache hit"
+        );
+    }
+
+    #[test]
+    fn invalid_or_old_route_gap_replay_keys_refuse_reuse() {
+        for key in [
+            "route-gap\0Units([])",
+            "route-gap-v1\0{\"Units\":[]}",
+            "route-gap-v2\0null",
+        ] {
+            let analyzer = MultiAnalyzer::default();
+            let _host = super::super::HostGuard::enter_test(&analyzer);
+            let capture = AnalyzerCapture::<TestBinding, TestBinding>::new();
+            let ledger = Arc::new(ReadLedger::new());
+            let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
+            capture.replay_reasons(&[key.to_owned()]);
+            assert!(ledger.reuse_refused(), "invalid replay key: {key:?}");
         }
     }
 
@@ -550,7 +772,7 @@ mod tests {
         let child_calls = Arc::new(AtomicUsize::new(0));
         let parent_calls = Arc::new(AtomicUsize::new(0));
         let engine = DerivationEngine::new(
-            &RetentionBudget::new(1_000_000),
+            &RetentionBudget::for_test_capacity(1_000_000),
             Arc::new(AnalyzerCapture::new()),
             inputs.clone(),
         );
@@ -637,7 +859,7 @@ mod tests {
             let _host = super::super::HostGuard::enter_test(&analyzer);
             let calls = Arc::new(AtomicUsize::new(0));
             let engine = DerivationEngine::new(
-                &RetentionBudget::new(1_000_000),
+                &RetentionBudget::for_test_capacity(1_000_000),
                 Arc::new(AnalyzerCapture::new()),
                 Arc::new(NoInputs),
             );
@@ -667,12 +889,8 @@ mod tests {
             assert_eq!(
                 answers[0].2,
                 [QueryReadIncomplete::ProofStopped {
-                    reason: if cause == Some(DerivationExecutionCause::Provider) {
-                        "analyzer_unavailable"
-                    } else {
-                        "depth_limit"
-                    },
-                    cause
+                    stop: depth_limit_stop(cause),
+                    scope: QueryReadIncomplete::GLOBAL_STOP
                 }]
             );
             assert_eq!(
@@ -780,7 +998,7 @@ mod tests {
         };
         let analyzer = Arc::new(MultiAnalyzer::default());
         let engine: Arc<TestEngine> = Arc::new(DerivationEngine::new(
-            &RetentionBudget::new(1_000_000),
+            &RetentionBudget::for_test_capacity(1_000_000),
             Arc::new(AnalyzerCapture::new()),
             Arc::new(NoInputs),
         ));
@@ -946,7 +1164,7 @@ mod tests {
             let _host = super::super::HostGuard::enter_test(&analyzer);
             let calls = Arc::new(AtomicUsize::new(0));
             let engine = DerivationEngine::new(
-                &RetentionBudget::new(1_000_000),
+                &RetentionBudget::for_test_capacity(1_000_000),
                 Arc::new(AnalyzerCapture::new()),
                 Arc::new(NoInputs),
             );
@@ -976,8 +1194,8 @@ mod tests {
             assert_eq!(
                 answers[0].2,
                 [QueryReadIncomplete::ProofStopped {
-                    reason: LABEL,
-                    cause
+                    stop: depth_limit_stop(cause),
+                    scope: QueryReadIncomplete::GLOBAL_STOP
                 }]
             );
             assert_eq!(
@@ -994,7 +1212,6 @@ mod tests {
         // Uncertified UnsupportedSemantic labels are refused, even without
         // an execution cause. The generic machinery only admits registered
         // labels whose producers have actually been certified.
-        let label = "depth_limit";
         assert!(
             !crate::analyzer::i_analyzer::DETERMINISTIC_PROOF_STOP_LABELS
                 .contains(&"resolution_unsupported_semantic")
@@ -1017,8 +1234,19 @@ mod tests {
         let capture = AnalyzerCapture::<TestBinding, TestBinding>::new();
         let parent = Arc::new(ReadLedger::new());
         let _scope = AnalyzerQueryScope::with_read_ledger(analyzer.as_ref(), parent.clone());
-        capture.replay_reasons(&[format!("proof\0{label}")]);
-        assert!(!parent.reuse_refused(), "the registered label replays");
+        let observed = AnalyzerQueryScope::capturing_read_incompleteness(analyzer.as_ref());
+        for label in [
+            "depth_limit",
+            brokk_bifrost_core::analyzer::query_read_incomplete::FIELD_CALLABLE_TARGETS_NOT_ENUMERATED,
+        ] {
+            capture.replay_reasons(&[format!("proof\0{label}")]);
+            assert!(!parent.reuse_refused(), "the registered label replays");
+            assert!(observed.captured_read_incompleteness().iter().any(|reason| matches!(
+                reason.base_cause(), QueryReadIncomplete::ProofStopped {
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(actual), ..
+                } if *actual == label
+            )), "{label} must replay as content");
+        }
     }
     #[test]
     #[hardwon("#12450: a certified gap-origin replay key recorded no incompleteness on reuse")]
@@ -1059,6 +1287,144 @@ mod tests {
             "an uncertified origin key must not replay"
         );
     }
+    #[test]
+    #[hardwon(
+        "#17909: derivation receipt forwarding fabricated budget completion without a ledger"
+    )]
+    fn derivation_forwarded_budget_keeps_completion_provenance() {
+        use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
+        use brokk_bifrost_core::analyzer::carried_context::{self, EvaluationExecution};
+        use brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause;
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::{
+            Computed, Demanded, DerivationEngine, DerivationFrame, DerivationKind, ReuseValidity,
+        };
+        struct BudgetOnly(u8);
+        impl DerivationKind for BudgetOnly {
+            type Key = String;
+            type Output = String;
+            const ID: DerivationKindId = DerivationKindId("test:forward-budget:v1");
+            const STRATUM: u16 = 0;
+            const CHILDREN: &'static [(DerivationKindId, u16)] = &[];
+            fn question(_: &String) -> DerivationQuestion {
+                DerivationQuestion {
+                    language: None,
+                    subject: None,
+                    rel_path: None,
+                    name: None,
+                }
+            }
+            fn key_from_question(_: &DerivationQuestion) -> Option<String> {
+                Some(String::new())
+            }
+            fn compute<R: DerivationRevision, A: DerivationAuthority>(
+                &self,
+                _: &mut DerivationFrame<'_, R, A>,
+                _: &String,
+            ) -> Computed<String> {
+                let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+                if self.0 == 0 {
+                    super::super::with_current_analyzer(|analyzer| {
+                        analyzer.join_reuse_verdict(verdict)
+                    });
+                } else {
+                    carried_context::join_evaluation_verdict(verdict);
+                    if self.0 == 2 {
+                        super::super::with_current_analyzer(|analyzer| {
+                            analyzer.record_query_incomplete(QueryReadIncomplete::Cancelled);
+                        });
+                    }
+                }
+                Computed::Available {
+                    value: "partial".into(),
+                    complete: true,
+                    validity: ReuseValidity::Reusable,
+                    reuse: ReuseVerdict::Content,
+                }
+            }
+            fn output_projection(value: &String, hash: &mut CanonicalHasher) {
+                hash.value(value.as_bytes());
+            }
+        }
+        for with_ledger in [false, true] {
+            for mode in 0..3 {
+                let analyzer = MultiAnalyzer::default();
+                let _host = super::super::HostGuard::enter_test(&analyzer);
+                let scope = AnalyzerQueryScope::new(&analyzer);
+                let ledger_scope = with_ledger.then(|| {
+                    AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::new(ReadLedger::new()))
+                });
+                let evaluation = Arc::new(EvaluationExecution::default());
+                let evaluation_guard = evaluation.install();
+                let engine = DerivationEngine::new(
+                    &RetentionBudget::for_test_capacity(1_000_000),
+                    Arc::new(AnalyzerCapture::new()),
+                    Arc::new(NoInputs),
+                );
+                engine.register(BudgetOnly(mode));
+                assert!(matches!(
+                    engine.demand::<BudgetOnly>(&String::new(), TestBinding, TestBinding),
+                    Demanded::Available { .. }
+                ));
+                match mode {
+                    0 => assert_eq!(scope.read_completion(), Ok(())),
+                    1 => assert_eq!(
+                        scope.read_completion(),
+                        Err(QueryReadIncomplete::BudgetRefusal)
+                    ),
+                    _ => assert!(scope.read_completion().is_err()),
+                }
+                assert_eq!(
+                    evaluation.verdict(),
+                    ReuseVerdict::ExecutionDependent(if mode == 2 {
+                        ExecutionCause::Other
+                    } else {
+                        ExecutionCause::BudgetRefusal
+                    })
+                );
+                drop(evaluation_guard);
+                drop(ledger_scope);
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#16912: deferred derivation capture must preserve all carried causes without publishing them"
+    )]
+    fn derivation_capture_preserves_carried_causes() {
+        use brokk_bifrost_core::analyzer::carried_context;
+        use brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause;
+        let analyzer: Arc<dyn IAnalyzer> = Arc::new(MultiAnalyzer::default());
+        let _host = super::super::HostGuard::enter_test(analyzer.as_ref());
+        let capture = AnalyzerCapture::<TestBinding, TestBinding>::new();
+        let parent = Arc::new(ReadLedger::new());
+        let _scope = AnalyzerQueryScope::with_read_ledger(analyzer.as_ref(), Arc::clone(&parent));
+        let budget = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal);
+        let other = ReuseVerdict::ExecutionDependent(ExecutionCause::Other);
+        let receipt = capture.capture(&TestBinding, &TestBinding, &mut || {
+            carried_context::join_evaluation_verdict(budget);
+            carried_context::join_evaluation_verdict(other);
+        });
+        assert_eq!(receipt.explicit_verdict, other);
+        assert_ne!(receipt.verdict_causes & budget.cause_bit(), 0);
+        assert!(receipt.unstable_reasons.is_some());
+        assert_eq!(parent.explicit_verdict(), ReuseVerdict::Content);
+        for verdict in (brokk_bifrost_core::analyzer::memo_attribution::ReadChannels {
+            verdict_causes: receipt.verdict_causes,
+            ..Default::default()
+        })
+        .observed_verdicts()
+        {
+            capture.report_verdict(verdict);
+        }
+        assert!(
+            parent
+                .channels()
+                .has_verdict_cause(ExecutionCause::BudgetRefusal)
+        );
+    }
+
     #[test]
     fn derivation_capture_shadows_parent_and_replays_channels() {
         let analyzer: Arc<dyn IAnalyzer> = Arc::new(MultiAnalyzer::default());
@@ -1109,6 +1475,42 @@ mod tests {
         assert_eq!(parent.persistence_refusals(), 1);
         assert!(parent.unattributed_reads() == 0);
         assert!(parent.execution_dependences() == 0);
+    }
+
+    #[test]
+    #[hardwon("#18300: typed import gaps must retain their kind on derivation receipt replay")]
+    fn import_gap_kinds_survive_receipt_replay() {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{
+            SemanticEvidenceGap, SemanticEvidenceGapKind,
+        };
+        let analyzer = MultiAnalyzer::default();
+        let _host = super::super::HostGuard::enter_test(&analyzer);
+        let capture = AnalyzerCapture::<TestBinding, TestBinding>::new();
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let expected = [
+            SemanticEvidenceGap::unresolved_import("detail"),
+            SemanticEvidenceGap::unanalyzed_import_target("detail"),
+            SemanticEvidenceGap::cross_language_import_target("detail"),
+        ];
+        for gap in &expected {
+            let reason = QueryReadIncomplete::SemanticEvidenceGap(gap.clone());
+            capture.replay_reasons(&[reason.stable_replay_reason().unwrap()]);
+        }
+        let actual = scope.captured_read_incompleteness();
+        let kinds: Vec<_> = actual
+            .iter()
+            .filter_map(|cause| match cause.base_cause() {
+                QueryReadIncomplete::SemanticEvidenceGap(gap) => Some(gap.kind),
+                _ => None,
+            })
+            .collect();
+        for kind in [
+            SemanticEvidenceGapKind::UnresolvedImport,
+            SemanticEvidenceGapKind::UnanalyzedImportTarget,
+            SemanticEvidenceGapKind::CrossLanguageImportTarget,
+        ] {
+            assert!(kinds.contains(&kind), "{kinds:?}");
+        }
     }
 
     #[test]

@@ -14,6 +14,8 @@ use crate::code_quality::cyclomatic_complexities_for_file;
 
 use crate::code_quality::resolve_project_files;
 
+use crate::searchtools::summaries::SummaryIncompleteReason;
+
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
 use brokk_bifrost_analysis::path_utils::AmbiguousPathInput;
@@ -39,9 +41,27 @@ pub struct ComputeCyclomaticComplexityResult {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub ambiguous_paths: Vec<AmbiguousPathInput>,
+    /// Always serialized. `false` when any read behind the report failed or
+    /// was refused, so a declaration the walk could not see is not read as
+    /// one without a finding (#12929).
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<SummaryIncompleteReason>,
 }
 
+crate::code_quality::impl_read_completed_report!(ComputeCyclomaticComplexityResult);
+
 pub fn compute_cyclomatic_complexity(
+    analyzer: &dyn IAnalyzer,
+    params: ComputeCyclomaticComplexityParams,
+) -> ComputeCyclomaticComplexityResult {
+    crate::code_quality::with_read_completion(analyzer, || {
+        cyclomatic_complexity_report(analyzer, params)
+    })
+}
+
+/// The report before its scope's read completion is folded in.
+fn cyclomatic_complexity_report(
     analyzer: &dyn IAnalyzer,
     params: ComputeCyclomaticComplexityParams,
 ) -> ComputeCyclomaticComplexityResult {
@@ -95,6 +115,8 @@ pub fn compute_cyclomatic_complexity(
         report,
         truncated,
         ambiguous_paths,
+        complete: true,
+        incomplete_reason: None,
     }
 }
 

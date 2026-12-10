@@ -9,6 +9,7 @@ use brokk_bifrost_analysis::analyzer::workspace_authority::{CaptureScopedMemo, m
 use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
 use brokk_bifrost_core::analyzer::model::ImportInfo;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
+use brokk_bifrost_core::analyzer::reuse_verdict::CarriesReuseVerdict;
 use brokk_bifrost_core::analyzer::structural::routes::CuratedExportSurface;
 use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 use brokk_bifrost_python::imports::{PythonImportDetails, python_import_details};
@@ -28,6 +29,7 @@ pub(super) struct PythonImportSiteCache {
 enum PythonImportFileFacts {
     Available(HashMap<usize, CodeQueryPythonImportSite>),
     Unavailable,
+    Stopped,
 }
 
 #[derive(Clone, Copy)]
@@ -93,6 +95,12 @@ impl PythonImportSiteCache {
                         cancellation,
                         export_surfaces,
                     );
+                    if matches!(facts, PythonImportFileFacts::Stopped) {
+                        // dual-write: reuse
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        return Some(incomplete_site(start_byte, "unavailable"));
+                    }
                     files.insert(seed.file.clone(), facts);
                 }
                 match files.get(&seed.file).expect("Python import facts cached") {
@@ -100,7 +108,7 @@ impl PythonImportSiteCache {
                         .get(&start_byte)
                         .cloned()
                         .or_else(|| Some(incomplete_site(start_byte, "unavailable"))),
-                    PythonImportFileFacts::Unavailable => {
+                    PythonImportFileFacts::Unavailable | PythonImportFileFacts::Stopped => {
                         analyzer.mark_execution_dependent();
                         reuse.join_in(EXECUTION_DEPENDENT);
                         Some(incomplete_site(start_byte, "unavailable"))
@@ -119,6 +127,54 @@ impl PythonImportSiteCache {
         environment_cache: &mut super::environment::EnvironmentTraversalCache,
         cancellation: Option<&CancellationToken>,
     ) -> Option<Vec<(usize, CodeQueryPythonImportSite)>> {
+        self.with_file_sites(
+            analyzer,
+            token,
+            file,
+            facts,
+            environment_cache,
+            cancellation,
+            |sites| {
+                sites
+                    .iter()
+                    .map(|(&start, site)| (start, site.clone()))
+                    .collect()
+            },
+        )
+    }
+
+    pub(super) fn import_facts_available(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+        facts: &FileFacts,
+        environment_cache: &mut super::environment::EnvironmentTraversalCache,
+        cancellation: Option<&CancellationToken>,
+    ) -> bool {
+        self.with_file_sites(
+            analyzer,
+            token,
+            file,
+            facts,
+            environment_cache,
+            cancellation,
+            |_| (),
+        )
+        .is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_file_sites<T>(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+        facts: &FileFacts,
+        environment_cache: &mut super::environment::EnvironmentTraversalCache,
+        cancellation: Option<&CancellationToken>,
+        project: impl FnOnce(&HashMap<usize, CodeQueryPythonImportSite>) -> T,
+    ) -> Option<T> {
         let Self {
             files,
             export_surfaces,
@@ -137,16 +193,17 @@ impl PythonImportSiteCache {
                         cancellation,
                         export_surfaces,
                     );
+                    if matches!(file_facts, PythonImportFileFacts::Stopped) {
+                        // dual-write: reuse
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        return None;
+                    }
                     files.insert(file.clone(), file_facts);
                 }
                 match files.get(file).expect("Python import facts cached") {
-                    PythonImportFileFacts::Available(sites) => Some(
-                        sites
-                            .iter()
-                            .map(|(&start, site)| (start, site.clone()))
-                            .collect(),
-                    ),
-                    PythonImportFileFacts::Unavailable => {
+                    PythonImportFileFacts::Available(sites) => Some(project(sites)),
+                    PythonImportFileFacts::Unavailable | PythonImportFileFacts::Stopped => {
                         analyzer.mark_execution_dependent();
                         reuse.join_in(EXECUTION_DEPENDENT);
                         None
@@ -219,7 +276,7 @@ fn build_file_import_facts(
 
     let mut sites = HashMap::default();
     for (statement_start, import_indexes) in statement_imports {
-        let site_records: Vec<_> = import_indexes
+        let site_records: Option<Vec<_>> = import_indexes
             .iter()
             .map(|&index| {
                 let info = &imports[index];
@@ -246,7 +303,7 @@ fn build_file_import_facts(
                         target_status,
                         cancellation,
                         export_surfaces,
-                    )
+                    )?
                 } else {
                     ("not_wildcard", Some(false))
                 };
@@ -286,7 +343,7 @@ fn build_file_import_facts(
                 let binder_range = info
                     .binder_span
                     .map(|span| super::render::range_for_span(facts, span));
-                CodeQueryPythonImportLeaf {
+                Some(CodeQueryPythonImportLeaf {
                     form,
                     module,
                     name,
@@ -303,9 +360,12 @@ fn build_file_import_facts(
                     polluting,
                     export_state,
                     cycle_state: None,
-                }
+                })
             })
             .collect();
+        let Some(site_records) = site_records else {
+            return PythonImportFileFacts::Stopped;
+        };
         let malformed_leaf = site_records.iter().any(|leaf| leaf.form == "unknown");
         let contexts = import_contexts
             .as_ref()
@@ -395,7 +455,19 @@ pub(super) fn python_if_is_name_eq_main(node: tree_sitter::Node<'_>, source: &st
     if node.kind() != "if_statement" {
         return false;
     }
-    let Some(condition) = node.child_by_field_name("condition") else {
+    // Comments may sit inside the parentheses of a multiline guard.
+    fn unparenthesize(mut node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+        while node.kind() == "parenthesized_expression" {
+            node = super::python_rule_facts::named_children(node)
+                .into_iter()
+                .find(|child| child.kind() != "comment")?;
+        }
+        Some(node)
+    }
+    let Some(condition) = node
+        .child_by_field_name("condition")
+        .and_then(unparenthesize)
+    else {
         return false;
     };
     if condition.kind() != "comparison_operator" {
@@ -406,11 +478,17 @@ pub(super) fn python_if_is_name_eq_main(node: tree_sitter::Node<'_>, source: &st
         .children_by_field_name("operators", &mut cursor)
         .map(|operator| operator.kind())
         .collect::<Vec<_>>();
-    let operands = super::python_rule_facts::named_children(condition);
+    let operands = super::python_rule_facts::named_children(condition)
+        .into_iter()
+        .filter(|operand| operand.kind() != "comment")
+        .collect::<Vec<_>>();
     if operators.as_slice() != ["=="] || operands.len() != 2 {
         return false;
     }
-    let (left, right) = (operands[0], operands[1]);
+    let (Some(left), Some(right)) = (unparenthesize(operands[0]), unparenthesize(operands[1]))
+    else {
+        return false;
+    };
     (super::python_rule_facts::node_text(source, left) == Some("__name__")
         && brokk_bifrost_python::syntax::python_plain_string_literal(right, source)
             == Some("__main__"))
@@ -556,18 +634,21 @@ fn export_facts_for_import(
     target_status: &'static str,
     cancellation: Option<&CancellationToken>,
     cache: &mut HashMap<ProjectFile, ExportSurfaceFacts>,
-) -> (&'static str, Option<bool>) {
+) -> Option<(&'static str, Option<bool>)> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return None;
+    }
     if target_status == "unavailable" {
-        return ("unavailable", None);
+        return Some(("unavailable", None));
     }
     if target_status == "no_workspace_target" {
-        return ("unresolved", None);
+        return Some(("unresolved", None));
     }
     if target_status == "ambiguous" {
-        return ("ambiguous", None);
+        return Some(("ambiguous", None));
     }
     let Some(target_file) = target_files.first() else {
-        return ("unavailable", None);
+        return Some(("unavailable", None));
     };
     if !cache.contains_key(target_file) {
         let surface = analyzer
@@ -582,10 +663,17 @@ fn export_facts_for_import(
                 )
             });
         let facts = match surface {
+            stopped @ StructuralSyntaxLimitedOutcome::Stopped(_) => {
+                analyzer.join_reuse_verdict(stopped.reuse_verdict());
+                return Some(("unavailable", None));
+            }
             StructuralSyntaxLimitedOutcome::Available(syntax) => {
                 let prepared = syntax.prepared();
                 let surface = PYTHON_STRUCTURAL_SPEC
-                    .curated_export_surface(prepared.tree().root_node(), prepared.source());
+                    .source_exports(prepared.tree().root_node(), prepared.source(), &mut || {
+                        !cancellation.is_some_and(CancellationToken::is_cancelled)
+                    })
+                    .map(|(_, surface)| surface)?;
                 match surface {
                     CuratedExportSurface::Absent => ExportSurfaceFacts {
                         state: "absent",
@@ -603,8 +691,8 @@ fn export_facts_for_import(
                     }
                 }
             }
-            StructuralSyntaxLimitedOutcome::Cancelled
-            | StructuralSyntaxLimitedOutcome::Exceeded { .. }
+            StructuralSyntaxLimitedOutcome::Cancelled => return None,
+            StructuralSyntaxLimitedOutcome::Exceeded { .. }
             | StructuralSyntaxLimitedOutcome::Unavailable => ExportSurfaceFacts {
                 state: "unavailable",
                 polluting: None,
@@ -613,7 +701,7 @@ fn export_facts_for_import(
         cache.insert(target_file.clone(), facts);
     }
     let facts = cache.get(target_file).expect("export surface cached");
-    (facts.state, facts.polluting)
+    Some((facts.state, facts.polluting))
 }
 
 fn summarize_import_site(
@@ -743,4 +831,59 @@ fn incomplete_site(source_order: usize, target_status: &'static str) -> CodeQuer
 
 fn source_order_u64(source_order: usize) -> u64 {
     u64::try_from(source_order).expect("source byte offset fits in u64")
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::super::tests::inline_project::InlineTestProject;
+    use super::*;
+    use crate::analyzer::AnalyzerConfig;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#18914: a cancelled wildcard export read poisoned the query cache")]
+    fn cancelled_export_surface_is_not_cached() {
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("target.py", "__all__ = ['name']\nname = 1\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let file = project.file("target.py");
+        let mut cache = HashMap::default();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            export_facts_for_import(
+                workspace.analyzer(),
+                std::slice::from_ref(&file),
+                "resolved_local",
+                Some(&cancelled),
+                &mut cache
+            ),
+            None
+        );
+        assert!(cache.is_empty());
+        let late_cancel = CancellationToken::cancel_after_checks_for_test(32);
+        assert_eq!(
+            export_facts_for_import(
+                workspace.analyzer(),
+                std::slice::from_ref(&file),
+                "resolved_local",
+                Some(&late_cancel),
+                &mut cache
+            ),
+            None
+        );
+        assert!(late_cancel.cancel_after_checks_tripped_for_test());
+        assert!(cache.is_empty());
+        assert_eq!(
+            export_facts_for_import(
+                workspace.analyzer(),
+                std::slice::from_ref(&file),
+                "resolved_local",
+                None,
+                &mut cache
+            ),
+            Some(("listed", Some(false)))
+        );
+    }
 }

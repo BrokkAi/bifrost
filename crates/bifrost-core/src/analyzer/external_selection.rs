@@ -31,7 +31,9 @@ use super::config::{JvmAnalyzerConfig, JvmDependencyDiscoveryMode};
 /// workspace parent chain's properties and `dependencyManagement`, so an
 /// unchanged module pom that took its versions from its parent selects
 /// coordinates it reported as a partial manifest before.
-pub const JVM_SELECTION_CODE_DOMAIN: &[u8] = b"bifrost-jvm-external-selection-code:v6";
+/// v7 (#17167): discovery reads sbt Scala toolchain declarations.
+/// v8 (#17416): a verified artifact-free selection also supplies its release identity.
+pub const JVM_SELECTION_CODE_DOMAIN: &[u8] = b"bifrost-jvm-external-selection-code:v8";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalSelectionQuestionKind {
@@ -92,6 +94,10 @@ pub struct ExternalSelectionQuestion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionRefused {
     Stale,
+    /// The listing the request pinned (from the last `update_paths`) names a
+    /// file the disk no longer holds, so retrying the request cannot succeed:
+    /// only a later `update_paths` refreshes the listing. Never retried.
+    StaleMembership,
     Cancelled,
 }
 
@@ -127,7 +133,8 @@ pub struct VerifiedSelection {
     pub complete: bool,
     /// Every reason the selection is incomplete is a gap that is fixed for
     /// unchanged inputs (a pack's fixed partial coverage, or a declared
-    /// coordinate with no local artifact). False when any reason may clear
+    /// coordinate with no local artifact, or a parsed partial manifest).
+    /// False when any reason may clear
     /// on the next attempt, or when no reason is named.
     pub only_replayable_gaps: bool,
     pub records: Arc<dyn std::any::Any + Send + Sync>,
@@ -270,6 +277,8 @@ impl ExternalSelectionQuestion {
         if external.gradle_cache_roots.is_empty() {
             dependencies.value(b"GRADLE_USER_HOME:caches/modules-2/files-2.1|HOME|USERPROFILE:.gradle/caches/modules-2/files-2.1");
         }
+        dependencies.value(b"COURSIER_CACHE|XDG_CACHE_HOME|HOME|LOCALAPPDATA:coursier/v1/https/repo1.maven.org/maven2");
+        dependencies.value(b"IVY_HOME|HOME:.ivy2/cache");
         let uncertified = discovery.mode == JvmDependencyDiscoveryMode::OfflineBuildTools
             || !external.artifact_paths.is_empty()
             || external

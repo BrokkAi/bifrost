@@ -180,7 +180,9 @@ pub fn overload_selection_report(
             resolution: resolution_of(
                 supported,
                 trace.is_some(),
-                trace.is_some_and(|trace| trace.completeness.covers_rejections()),
+                trace.is_some_and(|trace| {
+                    trace.completeness.covers_rejections() && trace.read_incompleteness.is_none()
+                }),
                 applicability.len(),
                 applicable,
                 unknown,
@@ -276,7 +278,23 @@ mod tests {
         ResolutionTraceResult {
             candidates,
             completeness: TraceCompleteness::Full,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn read_gap_withholds_unique_overload_without_discarding_candidate() {
+        let mut traced = trace(vec![selected("f", ApplicabilityVerdict::Applicable)]);
+        traced.read_incompleteness = Some(
+            crate::analyzer::QueryReadIncomplete::SemanticEvidenceGap("competing route".into()),
+        );
+        let report = overload_selection_report("site", true, Some(&traced));
+        assert_eq!(
+            report.selection.resolution,
+            SelectionResolution::UnknownShape
+        );
+        assert_eq!(report.applicability.len(), 1);
+        assert!(report.applicability[0].selected);
     }
 
     /// Two equally applicable winners stay ambiguous with both rows retained,
@@ -333,6 +351,7 @@ mod tests {
         let traced = ResolutionTraceResult {
             candidates: vec![selected("render", ApplicabilityVerdict::Applicable)],
             completeness: TraceCompleteness::SelectionOnly,
+            ..Default::default()
         };
         let report = overload_selection_report("site", true, Some(&traced));
         assert_eq!(report.applicability.len(), 1);

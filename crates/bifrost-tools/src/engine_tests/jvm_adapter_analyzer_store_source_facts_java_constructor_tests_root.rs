@@ -2,20 +2,20 @@
 mod jvm_extraction_tests {
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::source_facts::java_constructor_tests::SOURCE;
     use brokk_bifrost_core::analyzer::model::{CallableArity, JavaTypeConstructorShape};
     use brokk_bifrost_core::hash::HashMap;
+    use brokk_bifrost_store::analyzer::store::source_facts::java_constructor_tests::SOURCE;
     use rusqlite::params;
 
     use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::StoreError;
+    use brokk_bifrost_store::analyzer::store::StoreError;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
@@ -71,11 +71,11 @@ mod jvm_extraction_tests {
             }
         }
         {
-            let store = AnalyzerStore::open_persistent(&path).unwrap();
+            let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
             let generation = store.current_generation("java").unwrap();
             store
                 .write_parsed_blob_at_generation(
-                    &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                    &brokk_bifrost_store::analyzer::store::test_blob_file(),
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                     generation,
                     &JavaAdapter,
@@ -83,7 +83,7 @@ mod jvm_extraction_tests {
                 )
                 .unwrap();
         }
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let generation = store.current_generation("java").unwrap();
         let hydrated = store
             .hydrate_file_state_with_source(
@@ -169,10 +169,10 @@ mod jvm_extraction_tests {
                     .signature_metadata
                     .insert(target.clone(), vec![metadata]);
             }
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             let generation = store.current_generation("java").unwrap();
             let result = store.write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                     oid_for(b"missing-constructor-shape"),
                     "java",
@@ -205,12 +205,12 @@ mod jvm_extraction_tests {
             .keys()
             .find(|unit| unit.is_class())
             .unwrap();
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("java").unwrap();
         let oid = oid_for(b"class Plain {}");
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 generation,
                 &JavaAdapter,
@@ -231,13 +231,6 @@ mod jvm_extraction_tests {
             .execute_fixture(move |conn| {
                 assert!(
                     conn.execute(
-                        "UPDATE unit_signature_metadata SET java_constructor_shape = NULL",
-                        []
-                    )
-                    .is_err()
-                );
-                assert!(
-                    conn.execute(
                         "UPDATE blob_meta SET java_type_constructor_version = NULL",
                         []
                     )
@@ -255,9 +248,6 @@ mod jvm_extraction_tests {
                     "the constructor requirement must survive published-blob invalidation"
                 );
                 conn.execute("UPDATE blob_meta SET is_complete = 1", [])?;
-                conn.execute_batch(
-                    "DROP TRIGGER unit_signature_metadata_no_update_after_pair_seal;",
-                )?;
                 conn.execute(
                     "UPDATE unit_signature_metadata SET java_constructor_shape = NULL,
                 java_constructor_arity_required = NULL, java_constructor_arity_total = NULL,

@@ -10,7 +10,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
@@ -147,6 +147,8 @@ pub struct OpenPackSelection {
     /// premium-policy-zip host route. Exactly one of the two roots is set.
     pub policy_bundle_root: Option<PathBuf>,
     pub semantic_cache_root: PathBuf,
+    /// The trusted pack cache root that `receipt_path` lies beneath.
+    pub cache_root: PathBuf,
     pub receipt_path: PathBuf,
     pub cache_reused: bool,
 }
@@ -667,28 +669,14 @@ fn source_identity(request: &PackRequest) -> Result<String, OpenPackError> {
     canonical_json_bytes(&value).map(|bytes| sha256(&bytes))
 }
 
-/// Returns a copy of `value` with object keys sorted at every level. Identity
-/// digests (source identity, selection id, cache paths derived from them) and
-/// golden comparisons must not depend on `serde_json`'s `preserve_order`
-/// feature, which any crate in a unified build can enable.
-fn sorted_json_value(value: &Value) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(items.iter().map(sorted_json_value).collect()),
-        Value::Object(entries) => {
-            let mut ordered: Vec<(&String, &Value)> = entries.iter().collect();
-            ordered.sort_unstable_by_key(|(key, _)| *key);
-            let mut sorted = serde_json::Map::new();
-            for (key, value) in ordered {
-                sorted.insert(key.clone(), sorted_json_value(value));
-            }
-            Value::Object(sorted)
-        }
-        scalar => scalar.clone(),
-    }
-}
-
+/// Serializes `value` with object keys sorted at every level. Identity digests
+/// (source identity, selection id, cache paths derived from them) and golden
+/// comparisons must not depend on `serde_json`'s `preserve_order` feature,
+/// which any crate in a unified build can enable.
 fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, OpenPackError> {
-    serde_json::to_vec(&sorted_json_value(value))
+    let mut value = value.clone();
+    value.sort_all_objects();
+    serde_json::to_vec(&value)
         .map_err(|error| OpenPackError::integrity(format!("serialize canonical JSON: {error}")))
 }
 
@@ -1924,6 +1912,8 @@ fn prepare_selected_set(
     transport: &dyn HttpTransport,
     selected: SelectedSet,
 ) -> Result<OpenPackSelection, OpenPackError> {
+    let _scope =
+        brokk_bifrost_analysis::profiling::scope("semantic_pack.open_packs.prepare_selected_set");
     let root_index = selected.root_index;
     let mut release_indices = Vec::with_capacity(selected.dependency_indices.len() + 1);
     release_indices.push(root_index);
@@ -1948,11 +1938,14 @@ fn prepare_selected_set(
             selections_root.display()
         ))
     })?;
+    // Everything below trusts `selections/` and `selections/<id>` to be real
+    // directories, so check them before any file beneath them is read.
+    require_real_directory_chain(root, &selections_root, "open-pack selections directory")?;
     let final_root = selections_root.join(&selection_id);
-    let receipt_path = final_root.join("receipt.json");
+    let receipt_path = final_root.join(RECEIPT_FILE_NAME);
     let published_selection = path_exists(&final_root)?;
     if published_selection {
-        require_real_directory(&final_root, "cached open-pack selection")?;
+        require_real_directory_chain(root, &final_root, "cached open-pack selection")?;
         // A published selection is immutable. Never repair missing selected
         // content by downloading it or by consulting a receipt's old locator.
         for index in &release_indices {
@@ -1990,14 +1983,12 @@ fn prepare_selected_set(
             });
         }
     }
+    // Every artifact was downloaded or hash-verified above, so the expected
+    // extraction is derived from the verified archives, never from a receipt.
     let mut extracted_files = BTreeMap::<String, Vec<ExtractedFile>>::new();
     for release_index in &release_indices {
         let release = &inventory.releases[*release_index];
-        let label = if *release_index == root_index {
-            "root".to_owned()
-        } else {
-            format!("dependency-{}", release.manifest.pack.id)
-        };
+        let label = selection_label(release, *release_index == root_index);
         let archive = cached_artifact_for(
             &cached_artifacts,
             *release_index,
@@ -2020,9 +2011,15 @@ fn prepare_selected_set(
         cached_artifacts: &cached_artifacts,
         extracted_files: &extracted_files,
     };
+    // Artifact downloads ran since the first check, so verify `selections/`
+    // again. `path_exists` follows a symlinked `selections/`, and the staging
+    // branch below would otherwise create and fill its directory through it.
+    require_real_directory_chain(root, &selections_root, "open-pack selections directory")?;
     if path_exists(&final_root)? {
+        // A published selection, or one that another process published while
+        // this one downloaded.
         let selection = context;
-        verify_existing_selection(&final_root, &receipt_path, &selection)?;
+        verify_existing_selection(root, &final_root, &selection)?;
         return Ok(selection_result(
             root,
             final_root,
@@ -2043,23 +2040,23 @@ fn prepare_selected_set(
     let mut staged_files = BTreeMap::<String, Vec<ExtractedFile>>::new();
     for release_index in &release_indices {
         let release = &inventory.releases[*release_index];
-        let label = if *release_index == root_index {
-            "root".to_owned()
-        } else {
-            format!("dependency-{}", release.manifest.pack.id)
-        };
+        let label = selection_label(release, *release_index == root_index);
         let archive = cached_artifact_for(
             &cached_artifacts,
             *release_index,
             &content_artifacts[release_index],
         )?;
+        // Check the stage and every ancestor before each write beneath it.
+        require_real_directory_chain(root, stage.path(), "open-pack staging directory")?;
         let destination = stage.path().join(&label);
         fs::create_dir(&destination).map_err(|error| {
             OpenPackError::integrity(format!("create extraction root {label}: {error}"))
         })?;
         let files =
             inspect_archive_format(&archive.path, &archive.artifact.format, Some(&destination))?;
-        verify_manifest_contents(&release.manifest, &destination)?;
+        // Same exact, case-sensitive path semantics as every later reuse, on
+        // every OS: the archive-derived list decides, not the host filesystem.
+        verify_manifest_contents_in_tree(&release.manifest, &files)?;
         if *release_index == root_index {
             // Every root content entry lies beneath rules/
             // (validate_rules_source_contents), and only rules/ is exported.
@@ -2083,7 +2080,7 @@ fn prepare_selected_set(
         staged_files.insert(label, files);
     }
 
-    let staged_receipt_path = stage.path().join("receipt.json");
+    let staged_receipt_path = stage.path().join(RECEIPT_FILE_NAME);
     let selection = SelectionContext {
         profile,
         request,
@@ -2097,6 +2094,7 @@ fn prepare_selected_set(
         extracted_files: &staged_files,
     };
     let receipt = build_receipt(&selection)?;
+    require_real_directory_chain(root, stage.path(), "open-pack staging directory")?;
     write_atomic_replace(
         &staged_receipt_path,
         &serde_json::to_vec_pretty(&receipt).map_err(|error| {
@@ -2104,19 +2102,25 @@ fn prepare_selected_set(
         })?,
     )?;
 
+    // The rename publishes into `selections/`: verify the stage and its
+    // ancestors, including `selections/`, immediately before it.
+    require_real_directory_chain(root, stage.path(), "open-pack staging directory")?;
     let staged_path = stage.keep();
     match fs::rename(&staged_path, &final_root) {
         Ok(()) => {}
         Err(error) if path_exists(&final_root)? => {
+            // Never delete through a replaced ancestor.
+            require_real_directory_chain(root, &selections_root, "open-pack selections directory")?;
             fs::remove_dir_all(&staged_path).map_err(|cleanup| {
                 OpenPackError::integrity(format!(
                     "remove losing open-pack staging directory {} after publish race ({error}): {cleanup}",
                     staged_path.display()
                 ))
             })?;
-            verify_existing_selection(&final_root, &receipt_path, &selection)?;
+            verify_existing_selection(root, &final_root, &selection)?;
         }
         Err(error) => {
+            require_real_directory_chain(root, &selections_root, "open-pack selections directory")?;
             let message = match fs::remove_dir_all(&staged_path) {
                 Ok(()) => format!(
                     "publish verified open-pack selection {}: {error}",
@@ -2211,6 +2215,7 @@ fn selection_result(
         policy_pack_root: (!bundle_root).then(|| selection_root.join("root/rules")),
         policy_bundle_root: bundle_root.then(|| selection_root.join("root")),
         semantic_cache_root: root.join(CACHE_CATALOG_DIRECTORY),
+        cache_root: root.to_path_buf(),
         receipt_path,
         cache_reused,
     }
@@ -4349,20 +4354,62 @@ fn build_receipt(selection: &SelectionContext<'_>) -> Result<Value, OpenPackErro
     Ok(receipt)
 }
 
-fn verify_existing_selection(
-    final_root: &Path,
-    receipt_path: &Path,
-    selection: &SelectionContext<'_>,
-) -> Result<(), OpenPackError> {
-    require_real_directory(final_root, "cached open-pack selection")?;
-    let actual_bytes = read_regular_file(receipt_path, MAX_MANIFEST_BYTES)?;
-    let actual: Value = parse_json_value(&actual_bytes).map_err(|error| {
+fn selection_label(release: &ReleaseRecord, root: bool) -> String {
+    if root {
+        "root".to_owned()
+    } else {
+        format!("dependency-{}", release.manifest.pack.id)
+    }
+}
+
+const RECEIPT_FILE_NAME: &str = "receipt.json";
+
+/// Read a selection's receipt. The caller must already have verified that the
+/// selection directory is a real directory: `read_regular_file` inspects only
+/// the final path component, so a symlinked directory would otherwise let a
+/// receipt outside the pack cache be opened and parsed.
+fn read_receipt(receipt_path: &Path) -> Result<Value, OpenPackError> {
+    let bytes = read_regular_file(receipt_path, MAX_MANIFEST_BYTES)?;
+    parse_json_value(&bytes).map_err(|error| {
         OpenPackError::integrity(format!(
             "cached open-pack selection receipt is corrupt: {error}"
         ))
-    })?;
+    })
+}
+
+/// Verify a published selection once per process.
+///
+/// The provenance chain is: the selected manifests (digest-pinned by the
+/// inventory and descriptor checks) name each artifact digest and each manifest
+/// content digest; the cached archive is hashed against its manifest digest and
+/// inflated to derive the expected extracted-file list; the receipt must agree
+/// with the manifests and with that list (`receipt_identity` covers
+/// `extracted_files`); and the extracted tree is hashed against the list. So
+/// every file under the selection root is accounted for by a hash-verified
+/// archive, and a receipt or tree edited without the archive is refused. First
+/// party pre-approval of a selection rests on this chain.
+///
+/// The pack cache is one trust domain: these checks catch corruption and
+/// inconsistent edits, not an attacker who can replace the archive and its
+/// manifest pins as well.
+///
+/// Hashing is not repeated: each extracted file is hashed once by
+/// `verify_extracted_tree`, and the manifest content digests are checked
+/// against that result instead of re-hashing the same files.
+///
+/// This function reads the receipt itself, after it has checked that every
+/// directory from the cache root down to `final_root` is a real directory, so
+/// no caller can read a receipt through a symlinked selection directory or a
+/// symlinked `selections/` first.
+fn verify_existing_selection(
+    cache_root: &Path,
+    final_root: &Path,
+    selection: &SelectionContext<'_>,
+) -> Result<(), OpenPackError> {
+    require_real_directory_chain(cache_root, final_root, "cached open-pack selection")?;
+    let actual = &read_receipt(&final_root.join(RECEIPT_FILE_NAME))?;
     let expected = build_receipt(selection)?;
-    if receipt_identity(&actual)? != receipt_identity(&expected)? {
+    if receipt_identity(actual)? != receipt_identity(&expected)? {
         return Err(OpenPackError::integrity(
             "cached open-pack selection receipt does not match the selected releases",
         ));
@@ -4372,14 +4419,17 @@ fn verify_existing_selection(
     selected.extend(selection.dependency_indices.iter().copied());
     for (position, index) in selected.iter().enumerate() {
         let release = &selection.inventory.releases[*index];
-        let label = if position == 0 {
-            "root".to_owned()
-        } else {
-            format!("dependency-{}", release.manifest.pack.id)
-        };
+        let label = selection_label(release, position == 0);
         let extracted_root = final_root.join(&label);
-        verify_extracted_tree(&extracted_root, &selection.extracted_files[&label])?;
-        verify_manifest_contents(&release.manifest, &extracted_root)?;
+        let expected_files = selection.extracted_files.get(&label).ok_or_else(|| {
+            OpenPackError::integrity(format!("no expected extraction for root {label}"))
+        })?;
+        // Hash every extracted file once. The tree now equals the expected
+        // list, so the manifest content digests are checked against that list
+        // instead of hashing the same files again.
+        require_real_directory_chain(cache_root, &extracted_root, "cached pack extraction root")?;
+        verify_extracted_tree(&extracted_root, expected_files)?;
+        verify_manifest_contents_in_tree(&release.manifest, expected_files)?;
         if position == 0 {
             require_real_directory(&extracted_root.join("rules"), "cached policy pack root")?;
         } else if has_native_artifact(&release.manifest) {
@@ -4506,7 +4556,18 @@ pub fn acquisition_outcome(
         format_iso_utc(SystemTime::now()).unwrap_or_else(|_| "1970-01-01T00:00:00.000Z".to_owned());
     match result {
         Ok(selection) => {
-            let receipt = read_regular_file(&selection.receipt_path, MAX_MANIFEST_BYTES)
+            let receipt = selection
+                .receipt_path
+                .parent()
+                .ok_or_else(|| OpenPackError::integrity("selected pack receipt has no directory"))
+                .and_then(|directory| {
+                    require_real_directory_chain(
+                        &selection.cache_root,
+                        directory,
+                        "selected pack directory",
+                    )
+                })
+                .and_then(|()| read_regular_file(&selection.receipt_path, MAX_MANIFEST_BYTES))
                 .map_err(|_| OpenPackError::integrity("selected pack receipt could not be read"))
                 .and_then(|bytes| {
                     parse_json_value(&bytes).map_err(|_| {
@@ -5062,30 +5123,25 @@ fn hash_copy(
     ))
 }
 
-fn verify_manifest_contents(manifest: &PackRelease, root: &Path) -> Result<(), OpenPackError> {
+/// Check manifest content digests against an extracted-file list: at first
+/// install the list derived from the verified archive, on reuse that list after
+/// `verify_extracted_tree` proved the tree equals it. Paths match exactly and
+/// case-sensitively, as the list records them, on every filesystem.
+fn verify_manifest_contents_in_tree(
+    manifest: &PackRelease,
+    tree: &[ExtractedFile],
+) -> Result<(), OpenPackError> {
+    let by_path = tree
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect::<HashMap<_, _>>();
     for content in &manifest.contents {
-        let components = validate_safe_relative_path(&content.path, "manifest content path")
+        validate_safe_relative_path(&content.path, "manifest content path")
             .map_err(|error| OpenPackError::integrity(error.to_string()))?;
-        let mut current = root.to_path_buf();
-        for (index, component) in components.iter().enumerate() {
-            current.push(component);
-            let metadata = fs::symlink_metadata(&current).map_err(|error| {
-                OpenPackError::integrity(format!(
-                    "manifest content {} is missing: {error}",
-                    content.path
-                ))
-            })?;
-            if metadata.file_type().is_symlink()
-                || (index + 1 < components.len() && !metadata.is_dir())
-                || (index + 1 == components.len() && !metadata.is_file())
-            {
-                return Err(OpenPackError::integrity(format!(
-                    "manifest content {} has an unsafe filesystem type",
-                    content.path
-                )));
-            }
-        }
-        if hash_file(&current)? != content.sha256 {
+        let file = by_path.get(content.path.as_str()).ok_or_else(|| {
+            OpenPackError::integrity(format!("manifest content {} is missing", content.path))
+        })?;
+        if file.sha256 != content.sha256 {
             return Err(OpenPackError::integrity(format!(
                 "manifest content {} failed its SHA-256 check",
                 content.path
@@ -5155,6 +5211,39 @@ fn require_real_directory(path: &Path, label: &str) -> Result<(), OpenPackError>
         return Err(OpenPackError::integrity(format!(
             "{label} must be a real directory"
         )));
+    }
+    Ok(())
+}
+
+/// Check that `directory` and every directory between `cache_root` and it is
+/// a real directory (not a symlink). `cache_root` itself is trusted. Call this
+/// immediately before reading a file under `directory`: `require_real_directory`
+/// inspects only the last component, so a symlinked ancestor would otherwise
+/// redirect the read outside the cache.
+///
+/// This narrows the check-then-open window to the instant before the read. Only
+/// an openat/O_NOFOLLOW directory-descriptor chain would close it.
+fn require_real_directory_chain(
+    cache_root: &Path,
+    directory: &Path,
+    label: &str,
+) -> Result<(), OpenPackError> {
+    let relative = directory.strip_prefix(cache_root).map_err(|_| {
+        OpenPackError::integrity(format!(
+            "{label} {} is not beneath the pack cache",
+            directory.display()
+        ))
+    })?;
+    let mut current = cache_root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(OpenPackError::integrity(format!(
+                "{label} {} has a non-normal path component",
+                directory.display()
+            )));
+        };
+        current.push(name);
+        require_real_directory(&current, label)?;
     }
     Ok(())
 }
@@ -5953,6 +6042,469 @@ mod tests {
                 .expect_err("corrupt cache content is fatal");
         assert!(matches!(corrupted, OpenPackError::Integrity(_)));
         assert_eq!(offline_transport.call_count(), 0);
+    }
+
+    /// A published selection is re-verified from its hash-verified archive:
+    /// the expected extraction is derived from the archive, so a receipt and
+    /// tree edited consistently, even to add an unlisted policy file, are
+    /// refused. The extracted tree and the manifest digest chain fail closed.
+    #[test]
+    fn published_selection_derives_expected_files_from_the_verified_archive() {
+        let fixture = tempdir().expect("temporary cache");
+        let rules_manifest_bytes = b"{\"schema_version\":1}";
+        let policy_bytes = b"{\"id\":\"fixture-policy\"}";
+        let rules_archive = test_archive(&[
+            ("rules/fixture/manifest.json", rules_manifest_bytes),
+            ("rules/fixture/policy.json", policy_bytes),
+        ]);
+        let semantic_archive = test_archive(&[(
+            "bifrost-semantic-packs/index.json",
+            b"{\"schema_version\":1,\"packs\":[]}",
+        )]);
+        let mut releases = Vec::new();
+        let mut responses = BTreeMap::new();
+        add_release(
+            &mut releases,
+            &mut responses,
+            ReleaseFixture {
+                pack_id: RULES_PACK_ID,
+                version: "1.4.0",
+                schema_version: 2,
+                artifact_role: "source",
+                archive: &rules_archive,
+                contents: vec![
+                    content_entry(
+                        "policy-pack",
+                        "fixture-pack",
+                        "rules/fixture/manifest.json",
+                        rules_manifest_bytes,
+                    ),
+                    content_entry(
+                        "policy",
+                        "fixture-policy",
+                        "rules/fixture/policy.json",
+                        policy_bytes,
+                    ),
+                ],
+                dependencies: vec![json!({
+                    "pack_id": SEMANTIC_PACK_ID,
+                    "release_version": "1.2.0",
+                    "repository": REPOSITORY_URL,
+                })],
+            },
+        );
+        add_release(
+            &mut releases,
+            &mut responses,
+            ReleaseFixture {
+                pack_id: SEMANTIC_PACK_ID,
+                version: "1.2.0",
+                schema_version: 2,
+                artifact_role: "native",
+                archive: &semantic_archive,
+                contents: Vec::new(),
+                dependencies: Vec::new(),
+            },
+        );
+        responses.insert(
+            format!("{API_ROOT}/releases?per_page=100&page=1"),
+            serde_json::to_vec(&releases).expect("serialize fixture releases"),
+        );
+        let transport = FakeTransport::new(responses);
+        let profile = engine_profile("9.9.0");
+        let offline = FakeTransport::new(BTreeMap::new());
+        let reuse = || prepare_with_transport(fixture.path(), &profile, true, false, &offline);
+
+        let first = prepare_with_transport(fixture.path(), &profile, false, false, &transport)
+            .expect("first install downloads, verifies and extracts");
+        assert!(!first.cache_reused);
+        let receipt_path = first.receipt_path.clone();
+        let receipt_bytes = fs::read(&receipt_path).expect("read receipt");
+        let policy_path = first
+            .policy_pack_root
+            .as_ref()
+            .expect("catalog root")
+            .join("fixture/policy.json");
+        let policy_on_disk = fs::read(&policy_path).expect("read extracted policy");
+
+        let artifacts = fs::read_dir(fixture.path().join("artifacts"))
+            .expect("artifact cache")
+            .map(|entry| entry.expect("artifact entry").path())
+            .collect::<Vec<_>>();
+        assert_eq!(artifacts.len(), 2);
+        let originals = artifacts
+            .iter()
+            .map(|path| (path.clone(), fs::read(path).expect("read archive")))
+            .collect::<Vec<_>>();
+        reuse().expect("unchanged published selection reuses");
+        assert_eq!(offline.call_count(), 0);
+
+        // A same-size corrupt archive fails its declared SHA-256 check.
+        for (path, bytes) in &originals {
+            fs::write(path, vec![0_u8; bytes.len()]).expect("corrupt archive");
+            assert!(matches!(
+                reuse().expect_err("corrupt archive fails closed"),
+                OpenPackError::Integrity(_)
+            ));
+            fs::write(path, bytes).expect("restore archive");
+        }
+
+        // A corrupt extracted file fails closed. It is not repaired.
+        fs::write(&policy_path, b"{\"id\":\"tampered-polic\"}").expect("tamper extracted file");
+        assert_eq!(
+            fs::read(&policy_path).expect("read tampered file").len(),
+            policy_on_disk.len()
+        );
+        assert!(matches!(
+            reuse().expect_err("same-size corruption fails closed"),
+            OpenPackError::Integrity(_)
+        ));
+        assert_eq!(
+            fs::read(&policy_path).expect("tampered file stays"),
+            b"{\"id\":\"tampered-polic\"}"
+        );
+        fs::write(&policy_path, &policy_on_disk).expect("restore extracted file");
+
+        // An extra file in the tree fails closed.
+        let extra = policy_path.with_file_name("extra.json");
+        fs::write(&extra, b"{}").expect("add extra file");
+        assert!(matches!(
+            reuse().expect_err("extra extracted file fails closed"),
+            OpenPackError::Integrity(_)
+        ));
+        fs::remove_file(&extra).expect("remove extra file");
+        reuse().expect("restored selection reuses again");
+
+        // A file present in both the receipt and the tree, but absent from the
+        // archive, is refused: the expected list comes from the archive, so a
+        // consistent edit cannot activate an unlisted policy file.
+        let unlisted = b"{\"id\":\"unlisted-policy\"}";
+        let unlisted_path = policy_path.with_file_name("unlisted.json");
+        let mut receipt = serde_json::from_slice::<Value>(&receipt_bytes).expect("parse receipt");
+        let root_files = receipt["extracted_files"]["root"]
+            .as_array_mut()
+            .expect("root extraction record");
+        root_files.push(json!({
+            "path": "rules/fixture/unlisted.json",
+            "size_bytes": unlisted.len(),
+            "sha256": sha256(unlisted),
+        }));
+        root_files.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+        fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap())
+            .expect("write receipt with an unlisted file");
+        fs::write(&unlisted_path, unlisted).expect("add unlisted file");
+        let error = reuse().expect_err("file absent from the archive is refused");
+        assert!(
+            matches!(&error, OpenPackError::Integrity(message) if message.contains("does not match the selected releases")),
+            "{error:?}"
+        );
+        fs::remove_file(&unlisted_path).expect("remove unlisted file");
+
+        // A receipt and tree edited consistently for an archived file are
+        // refused for the same reason.
+        let mut receipt = serde_json::from_slice::<Value>(&receipt_bytes).expect("parse receipt");
+        let forged = b"{\"id\":\"forged-policy-bytes\"}";
+        for file in receipt["extracted_files"]["root"]
+            .as_array_mut()
+            .expect("root extraction record")
+        {
+            if file["path"] == "rules/fixture/policy.json" {
+                file["size_bytes"] = json!(forged.len());
+                file["sha256"] = json!(sha256(forged));
+            }
+        }
+        fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap())
+            .expect("write forged receipt");
+        fs::write(&policy_path, forged).expect("write forged file");
+        assert!(matches!(
+            reuse().expect_err("consistent receipt and tree edit is refused"),
+            OpenPackError::Integrity(_)
+        ));
+        fs::write(&policy_path, &policy_on_disk).expect("restore extracted file");
+        fs::write(&receipt_path, &receipt_bytes).expect("restore receipt");
+        reuse().expect("restored selection reuses again");
+
+        // A receipt that omits an extraction root fails closed.
+        let mut receipt = serde_json::from_slice::<Value>(&receipt_bytes).expect("parse receipt");
+        receipt["extracted_files"]
+            .as_object_mut()
+            .expect("extraction records")
+            .remove("root");
+        fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap())
+            .expect("write incomplete receipt");
+        assert!(matches!(
+            reuse().expect_err("incomplete receipt fails closed"),
+            OpenPackError::Integrity(_)
+        ));
+        fs::write(&receipt_path, &receipt_bytes).expect("restore receipt");
+        reuse().expect("restored receipt reuses again");
+
+        // A missing archive keeps its distinct error.
+        fs::remove_file(&originals[0].0).expect("remove archive");
+        assert!(matches!(
+            reuse().expect_err("missing archive is reported"),
+            OpenPackError::CachedSelectionArtifactMissing(_)
+        ));
+        assert_eq!(offline.call_count(), 0);
+    }
+
+    /// Wraps a transport and, on the first request after `selections/` exists
+    /// in the cache, runs `plant`. That is the state a concurrent publisher or
+    /// a planted link leaves between the early existence check and the late
+    /// reuse check.
+    #[cfg(unix)]
+    struct SymlinkPlantingTransport {
+        inner: FakeTransport,
+        cache_root: PathBuf,
+        selection_id: String,
+        target: PathBuf,
+        plant: fn(&Path, &str, &Path),
+    }
+
+    #[cfg(unix)]
+    impl HttpTransport for SymlinkPlantingTransport {
+        fn fetch(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, TransportError> {
+            let selections = self.cache_root.join("selections");
+            if selections.is_dir()
+                && !fs::symlink_metadata(&selections)
+                    .expect("inspect selections")
+                    .file_type()
+                    .is_symlink()
+                && fs::read_dir(&selections).expect("list selections").count() == 0
+            {
+                (self.plant)(&self.cache_root, &self.selection_id, &self.target);
+            }
+            self.inner.fetch(url, max_bytes)
+        }
+    }
+
+    /// Install the fixture release in a fresh cache and run it again in
+    /// another cache whose transport plants a link with `plant`. `outside`
+    /// receives the invalid-JSON receipt that a read through the link would
+    /// parse.
+    #[cfg(unix)]
+    fn install_with_planted_link(
+        outside_receipt_parent: fn(&Path, &str) -> Option<PathBuf>,
+        plant: fn(&Path, &str, &Path),
+    ) -> (OpenPackError, tempfile::TempDir) {
+        let archive = test_archive(&[
+            ("rules/fixture/manifest.json", b"{\"schema_version\":1}"),
+            ("rules/fixture/policy.json", b"{\"id\":\"fixture-policy\"}"),
+        ]);
+        let mut releases = Vec::new();
+        let mut responses = BTreeMap::new();
+        add_release(
+            &mut releases,
+            &mut responses,
+            ReleaseFixture {
+                pack_id: RULES_PACK_ID,
+                version: "1.4.0",
+                schema_version: 2,
+                artifact_role: "source",
+                archive: &archive,
+                contents: vec![
+                    content_entry(
+                        "policy-pack",
+                        "fixture-pack",
+                        "rules/fixture/manifest.json",
+                        b"{\"schema_version\":1}",
+                    ),
+                    content_entry(
+                        "policy",
+                        "fixture-policy",
+                        "rules/fixture/policy.json",
+                        b"{\"id\":\"fixture-policy\"}",
+                    ),
+                ],
+                dependencies: Vec::new(),
+            },
+        );
+        let profile = engine_profile("9.9.0");
+
+        // Learn the selection id from an ordinary install in another cache.
+        let reference = tempdir().expect("reference cache");
+        let installed = prepare_with_transport(
+            reference.path(),
+            &profile,
+            false,
+            false,
+            &FakeTransport::new(responses.clone()),
+        )
+        .expect("reference install");
+        let selection_id = installed
+            .receipt_path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .expect("selection directory name")
+            .to_owned();
+
+        let fixture = tempdir().expect("temporary cache");
+        let outside = tempdir().expect("directory outside the cache");
+        if let Some(receipt_parent) = outside_receipt_parent(outside.path(), &selection_id) {
+            fs::create_dir_all(&receipt_parent).expect("create outside receipt directory");
+            fs::write(receipt_parent.join("receipt.json"), b"not json")
+                .expect("write outside receipt");
+        }
+        let transport = SymlinkPlantingTransport {
+            inner: FakeTransport::new(responses),
+            cache_root: fixture.path().to_path_buf(),
+            selection_id,
+            target: outside.path().to_path_buf(),
+            plant,
+        };
+        let error = prepare_with_transport(fixture.path(), &profile, false, false, &transport)
+            .expect_err("a symlinked selection path is refused");
+        (error, outside)
+    }
+
+    /// A symlinked selection directory is refused before any file beneath it is
+    /// read. The receipt outside the cache is not valid JSON, so reading it
+    /// first would report a corrupt receipt instead of the directory check.
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#16455: the receipt was read through a symlinked selection directory before the directory check"
+    )]
+    fn symlinked_selection_directory_is_refused_before_its_receipt_is_read() {
+        let (error, _outside) = install_with_planted_link(
+            |outside, _| Some(outside.to_path_buf()),
+            |cache_root, selection_id, target| {
+                std::os::unix::fs::symlink(
+                    target,
+                    cache_root.join("selections").join(selection_id),
+                )
+                .expect("plant selection symlink");
+            },
+        );
+        assert!(
+            matches!(&error, OpenPackError::Integrity(message) if message.contains("must be a real directory")),
+            "{error:?}"
+        );
+    }
+
+    /// Replacing `selections/` with a symlink to an empty directory leaves no
+    /// `<id>` at the destination, so the install takes the staging branch. It
+    /// must refuse before it creates a stage or writes an extracted pack or
+    /// receipt outside the cache.
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#16455: a symlinked selections directory without the selection id let staging write outside the cache"
+    )]
+    fn symlinked_selections_directory_is_refused_before_staging_writes() {
+        let (error, outside) = install_with_planted_link(
+            |_, _| None,
+            |cache_root, _, target| {
+                let selections = cache_root.join("selections");
+                fs::remove_dir(&selections).expect("remove empty selections directory");
+                std::os::unix::fs::symlink(target, &selections)
+                    .expect("replace selections with a symlink");
+            },
+        );
+        assert!(
+            matches!(&error, OpenPackError::Integrity(message) if message.contains("must be a real directory")),
+            "{error:?}"
+        );
+        let written = fs::read_dir(outside.path())
+            .expect("list outside directory")
+            .map(|entry| entry.expect("outside entry").file_name())
+            .collect::<Vec<_>>();
+        assert!(written.is_empty(), "wrote outside the cache: {written:?}");
+    }
+
+    /// Replacing `selections/` itself with a symlink after the first check
+    /// redirects `<id>/receipt.json` outside the cache even though `<id>` is a
+    /// real directory there, so every ancestor must be checked, not only the
+    /// last component.
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#16455: a symlinked selections directory redirected the receipt read outside the cache"
+    )]
+    fn symlinked_selections_directory_is_refused_before_a_receipt_is_read() {
+        let (error, _outside) = install_with_planted_link(
+            |outside, selection_id| Some(outside.join(selection_id)),
+            |cache_root, _, target| {
+                let selections = cache_root.join("selections");
+                fs::remove_dir(&selections).expect("remove empty selections directory");
+                std::os::unix::fs::symlink(target, &selections)
+                    .expect("replace selections with a symlink");
+            },
+        );
+        assert!(
+            matches!(&error, OpenPackError::Integrity(message) if message.contains("must be a real directory")),
+            "{error:?}"
+        );
+    }
+
+    /// Manifest content paths match archive entries exactly and
+    /// case-sensitively at first install, so the result does not depend on the
+    /// host filesystem and a selection that every later load would refuse is
+    /// never published.
+    #[test]
+    fn first_install_refuses_a_manifest_content_path_that_differs_only_in_case() {
+        let fixture = tempdir().expect("temporary cache");
+        let policy_bytes = b"{\"id\":\"fixture-policy\"}";
+        let rules_archive = test_archive(&[("rules/fixture/policy.json", policy_bytes)]);
+        let semantic_archive = test_archive(&[(
+            "bifrost-semantic-packs/index.json",
+            b"{\"schema_version\":1,\"packs\":[]}",
+        )]);
+        let mut releases = Vec::new();
+        let mut responses = BTreeMap::new();
+        add_release(
+            &mut releases,
+            &mut responses,
+            ReleaseFixture {
+                pack_id: RULES_PACK_ID,
+                version: "1.4.0",
+                schema_version: 2,
+                artifact_role: "source",
+                archive: &rules_archive,
+                contents: vec![content_entry(
+                    "policy",
+                    "fixture-policy",
+                    "rules/Fixture/policy.json",
+                    policy_bytes,
+                )],
+                dependencies: vec![json!({
+                    "pack_id": SEMANTIC_PACK_ID,
+                    "release_version": "1.2.0",
+                    "repository": REPOSITORY_URL,
+                })],
+            },
+        );
+        add_release(
+            &mut releases,
+            &mut responses,
+            ReleaseFixture {
+                pack_id: SEMANTIC_PACK_ID,
+                version: "1.2.0",
+                schema_version: 2,
+                artifact_role: "native",
+                archive: &semantic_archive,
+                contents: Vec::new(),
+                dependencies: Vec::new(),
+            },
+        );
+        responses.insert(
+            format!("{API_ROOT}/releases?per_page=100&page=1"),
+            serde_json::to_vec(&releases).expect("serialize fixture releases"),
+        );
+        let transport = FakeTransport::new(responses);
+        let profile = engine_profile("9.9.0");
+        let error = prepare_with_transport(fixture.path(), &profile, false, false, &transport)
+            .expect_err("case-differing manifest content path is refused at first install");
+        assert!(
+            matches!(&error, OpenPackError::Integrity(message) if message.contains("manifest content")),
+            "{error:?}"
+        );
+        let published = fs::read_dir(fixture.path().join("selections"))
+            .expect("selections directory")
+            .map(|entry| entry.expect("selection entry").file_name())
+            .collect::<Vec<_>>();
+        assert!(published.is_empty(), "{published:?}");
     }
 
     #[test]

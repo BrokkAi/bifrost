@@ -404,28 +404,40 @@ fn actual_type(node: Node<'_>, source: &str) -> Result<CSharpConversionType, Con
     }
 }
 
-// The AST has already selected the literal. Classify its value and suffix,
-// without interpreting surrounding source syntax (C# 6.4.5.3).
-fn integer_literal_type(text: &str) -> Result<CSharpConversionType, ConversionUnknown> {
-    let lower = text.to_ascii_lowercase();
-    let digits_end = lower.trim_end_matches(['u', 'l']).len();
-    let (digits, suffix) = lower.split_at(digits_end);
-    let digits = digits.replace('_', "");
-    let (digits, radix) = if let Some(value) = digits.strip_prefix("0x") {
-        (value, 16)
-    } else if let Some(value) = digits.strip_prefix("0b") {
-        (value, 2)
-    } else {
-        (digits.as_str(), 10)
+/// The value and normalized suffix (`""`, `"u"`, `"l"` or `"ul"`) of a C#
+/// integer literal token (C# 6.4.5.3): decimal, hexadecimal (`0x`) or binary
+/// (`0b`) digits with `_` separators, and a `u`/`l` suffix in either case and
+/// order. `None` when the token's digits or suffix are malformed or its value
+/// exceeds `ulong`. The AST has already selected the literal; this decodes its
+/// value without interpreting surrounding source syntax.
+pub(crate) fn decode_integer_literal(text: &str) -> Option<(u64, &'static str)> {
+    let lower = text.replace('_', "").to_ascii_lowercase();
+    let digits = lower.trim_end_matches(['u', 'l']);
+    let suffix = match &lower[digits.len()..] {
+        "" => "",
+        "u" => "u",
+        "l" => "l",
+        "ul" | "lu" => "ul",
+        _ => return None,
     };
-    let value =
-        u64::from_str_radix(digits, radix).map_err(|_| ConversionUnknown::UnsupportedExpression)?;
+    let value = if let Some(hex) = digits.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16).ok()?
+    } else if let Some(binary) = digits.strip_prefix("0b") {
+        u64::from_str_radix(binary, 2).ok()?
+    } else {
+        digits.parse().ok()?
+    };
+    Some((value, suffix))
+}
+
+fn integer_literal_type(text: &str) -> Result<CSharpConversionType, ConversionUnknown> {
+    let (value, suffix) =
+        decode_integer_literal(text).ok_or(ConversionUnknown::UnsupportedExpression)?;
     let name = match suffix {
         "" if value <= i32::MAX as u64 => "int",
         "" | "u" if value <= u32::MAX as u64 => "uint",
         "" | "l" if value <= i64::MAX as u64 => "long",
-        "" | "u" | "l" | "ul" | "lu" => "ulong",
-        _ => return Err(ConversionUnknown::UnsupportedExpression),
+        _ => "ulong",
     };
     Ok(named_type(name))
 }

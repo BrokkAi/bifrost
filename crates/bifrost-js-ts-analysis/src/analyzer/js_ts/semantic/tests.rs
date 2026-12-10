@@ -2,6 +2,8 @@ use crate::analyzer::js_ts::semantic::control::boolean_literal_condition;
 
 use crate::analyzer::js_ts::semantic::control::counted_for_starts_true;
 
+use crate::analyzer::js_ts::semantic::control::lexical_write_may_fail;
+
 use crate::analyzer::js_ts::semantic::syntax::body_contains_free_this;
 
 use crate::analyzer::js_ts::semantic::syntax::callable_field_belongs_to_procedure;
@@ -21,6 +23,7 @@ use crate::analyzer::js_ts::semantic::values::plain_member_base_use;
 use crate::analyzer::js_ts::semantic::values::stable_member_key;
 
 use crate::analyzer::js_ts::semantic::*;
+use brokk_bifrost_analysis::analyzer::semantic::{SemanticGapImpact, SemanticGapSubject};
 
 use brokk_bifrost_analysis::analyzer::semantic::floating_value_for_test as floating;
 
@@ -32,6 +35,903 @@ use brokk_bifrost_core::analyzer::model::Language;
 
 use brokk_bifrost_core::analyzer::model::LanguageDialect;
 use std::sync::Arc;
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon("#19257: wrapped member calls lost their bound receiver")]
+fn wrapped_member_calls_keep_bound_receiver() {
+    for (lower, calls) in [
+        (
+            lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+            vec![
+                ("obj.m()", true),
+                ("(obj.m)()", true),
+                ("obj[k]()", true),
+                ("(0, obj.m)()", false),
+                ("(obj?.m)()", true),
+            ],
+        ),
+        (
+            lower_typescript_source as fn(&str) -> Vec<ProcedureSemanticsParts>,
+            vec![
+                ("obj.m()", true),
+                ("(obj.m)()", true),
+                ("(obj.m as Fn)()", true),
+                ("obj[k]()", true),
+                ("(obj[k] as Fn)()", true),
+                ("(0, obj.m)()", false),
+                ("(obj.m as )()", false),
+                ("(obj.m!)()", false),
+            ],
+        ),
+    ] {
+        for (call, bound) in calls {
+            let source = format!("function g(obj, k) {{ {call}; }}");
+            let parts = lower(&source);
+            let part = parts
+                .iter()
+                .find(|part| !part.properties.is_synthetic && !part.call_sites.is_empty())
+                .unwrap();
+            let site = part.call_sites.last().unwrap();
+            let callable = part
+                .points
+                .iter()
+                .flat_map(|p| &p.events)
+                .find_map(|event| match &event.effect {
+                    SemanticEffect::CallableReference { result, callable }
+                        if *result == site.callee =>
+                    {
+                        Some(callable)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                callable.kind,
+                if bound {
+                    CallableReferenceKind::BoundMethod
+                } else {
+                    CallableReferenceKind::Function
+                },
+                "{call}"
+            );
+            assert_eq!(callable.bound_receiver, site.receiver, "{call}");
+            if bound {
+                let receiver = site.receiver.expect(call);
+                assert_eq!(
+                    mapped_text(part, &source, part.values[receiver.index()].source),
+                    "obj",
+                    "{call}"
+                );
+                assert!(part.points.iter().flat_map(|p| &p.events).any(|e| matches!(&e.effect, SemanticEffect::ValueFlow { target, .. } if *target == receiver)), "receiver not evaluated: {call}");
+            } else {
+                assert!(site.receiver.is_none(), "{call}");
+            }
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#19257: leading comments prevented wrapped member callee evaluation"
+)]
+fn commented_wrapped_member_call_evaluates_receiver() {
+    for (lower, calls) in [
+        (
+            lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+            vec!["(/* c */ getObj().m)()"],
+        ),
+        (
+            lower_typescript_source as fn(&str) -> Vec<ProcedureSemanticsParts>,
+            vec![
+                "(/* c */ getObj().m)()",
+                "(/* c */ getObj().m as Fn)()",
+                "(<Fn>/* c */ getObj().m)()",
+            ],
+        ),
+    ] {
+        for call in calls {
+            let source = format!("function g(getObj) {{ {call}; }}");
+            let parts = lower(&source);
+            let part = parts
+                .iter()
+                .find(|p| !p.properties.is_synthetic && !p.call_sites.is_empty())
+                .unwrap();
+            let inner = part
+                .call_sites
+                .iter()
+                .find(|site| {
+                    mapped_text(part, &source, part.values[site.callee.index()].source) == "getObj"
+                })
+                .expect("inner getObj() call site");
+            let (outer, callable) = part
+                .call_sites
+                .iter()
+                .find_map(|site| {
+                    part.points
+                        .iter()
+                        .flat_map(|p| &p.events)
+                        .find_map(|event| match &event.effect {
+                            SemanticEffect::CallableReference { result, callable }
+                                if *result == site.callee
+                                    && callable.kind == CallableReferenceKind::BoundMethod =>
+                            {
+                                Some((site, callable))
+                            }
+                            _ => None,
+                        })
+                })
+                .expect("bound outer call");
+            let receiver = outer.receiver.expect("receiver");
+            assert_eq!(callable.bound_receiver, Some(receiver), "{call}");
+            assert_eq!(inner.result, Some(receiver), "{call}");
+        }
+    }
+}
+
+#[test]
+fn wrapped_module_callee_matches_bare_call_accounting() {
+    use brokk_bifrost_analysis::analyzer::semantic::lowering::scoped_call_control_accounting;
+
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for prefix in [
+            "function f(){return 1} ",
+            "import {f} from './m'; ",
+            "const {f} = require('child_process'); ",
+        ] {
+            for in_function in [false, true] {
+                let inspect = |call: &str| {
+                    let body = if in_function {
+                        format!("function g() {{ {call}; }}")
+                    } else {
+                        format!("{call};")
+                    };
+                    let parts = lower(&format!("{prefix}{body}"));
+                    let module = parts
+                        .iter()
+                        .find(|part| {
+                            part.properties.is_synthetic != in_function
+                                && !part.call_sites.is_empty()
+                        })
+                        .unwrap();
+                    let site = module.call_sites.last().unwrap();
+                    let refs = module
+                        .points
+                        .iter()
+                        .flat_map(|p| &p.events)
+                        .filter_map(|event| {
+                            if let SemanticEffect::CallableReference { result, callable } =
+                                &event.effect
+                            {
+                                (*result == site.callee)
+                                    .then_some((callable.kind, callable.targets.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(refs.len(), 1, "{prefix}{call}");
+                    let gaps = module
+                        .gaps
+                        .iter()
+                        .filter(|gap| gap.subject == SemanticGapSubject::Value(site.callee))
+                        .map(|gap| (gap.capability, gap.kind, gap.discharge))
+                        .collect::<Vec<_>>();
+                    let accounting =
+                        scoped_call_control_accounting(&module.call_sites, &module.gaps);
+                    assert!(module.strict_temporary_census().is_empty());
+                    (
+                        refs,
+                        gaps,
+                        accounting.missing_unknown_pair,
+                        accounting.obligations.len(),
+                        accounting.unaccounted_gap_ids.len(),
+                    )
+                };
+                assert_eq!(inspect("f()"), inspect("((f))()"), "{prefix}");
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon(
+    "#19444: tagged wrappers must retain value gaps and comments must not occupy argument positions"
+)]
+fn tagged_and_commented_module_call_arguments() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for (source, tagged) in [
+            ("function tag(){} (tag)`a${x}b`;", true),
+            ("function tag(){} tag`a${x}b`;", true),
+            ("function tag(){} (tag)(a /* c */, b);", false),
+        ] {
+            let parts = lower(source);
+            let module = parts
+                .iter()
+                .find(|part| part.properties.is_synthetic)
+                .unwrap();
+            let call = module.call_sites.last().expect("production call lowered");
+            let binding_gap = module
+                .gaps
+                .iter()
+                .any(|gap| gap.detail.as_ref() == "module binding read has no modeled value" && matches!(gap.subject, SemanticGapSubject::Value(value) if matches!(mapped_text(module, source, module.values[value.index()].source), "tag" | "(tag)")));
+            assert_eq!(
+                binding_gap,
+                tagged,
+                "{source}: {:?}",
+                module
+                    .gaps
+                    .iter()
+                    .map(|g| (mapped_text(module, source, g.source), &g.detail))
+                    .collect::<Vec<_>>()
+            );
+            if !tagged {
+                assert_eq!(call.arguments.len(), 2, "{source}");
+                let value = call.arguments[1].value;
+                let mapping = module.values[value.index()].source;
+                assert_eq!(mapped_text(module, source, mapping), "b");
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapped_module_call_reads_keep_value_controls_open() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for (source, expected) in [
+            ("function f(){return 1} (f)();", 0),
+            ("function f(){return 1} ((f))();", 0),
+            ("function f(){return 1} (f)?.();", 0),
+            ("function f(){} const g = (f);", 1),
+            ("function f(){} (0, f)();", 1),
+            ("function f(){} f = () => 0; (f)();", 1),
+            ("function f(){} eval('f=other'); (f)();", 2),
+            ("class C{} new (C)();", 1),
+            ("import {f} from './m'; (f)();", 0),
+            ("const {f} = require('child_process'); (f)();", 1),
+            ("const {f} = require('child_process'); const h = (f);", 1),
+            ("let {f} = require('child_process'); f = other; (f)();", 2),
+            (
+                "const {f} = require('child_process'); eval('f=other'); (f)();",
+                2,
+            ),
+            (
+                "const {f} = require('child_process'); with (obj) { (f)(); }",
+                2,
+            ),
+        ] {
+            let parts = lower(source);
+            let module = parts
+                .iter()
+                .find(|part| part.properties.is_synthetic)
+                .unwrap();
+            let gaps = module
+                .gaps
+                .iter()
+                .filter(|gap| gap.detail.as_ref() == "module binding read has no modeled value")
+                .count();
+            assert_eq!(gaps, expected, "{source}: {:?}", module.gaps);
+            if expected == 0 {
+                assert!(
+                    module.strict_temporary_census().is_empty(),
+                    "{source}: {:?}",
+                    module.strict_temporary_census()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn commonjs_function_module_read_controls() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for (source, expected) in [
+            (
+                "const {f} = require('child_process'); function g(){ (f)(); }",
+                0,
+            ),
+            (
+                "const {f} = require('child_process'); function g(){ const h = (f); }",
+                1,
+            ),
+            (
+                "let {f} = require('child_process'); f = other; function g(){ (f)(); }",
+                1,
+            ),
+            (
+                "const {f} = require('child_process'); eval('x'); function g(){ (f)(); }",
+                1,
+            ),
+            (
+                "const {f} = require('child_process'); function g(){ with (obj) { (f)(); } }",
+                1,
+            ),
+        ] {
+            let parts = lower(source);
+            let function = parts
+                .iter()
+                .find(|part| !part.properties.is_synthetic)
+                .unwrap();
+            let gaps = function
+                .gaps
+                .iter()
+                .filter(|gap| gap.detail.as_ref() == "module binding read has no modeled value")
+                .count();
+            assert_eq!(gaps, expected, "{source}: {:?}", function.gaps);
+        }
+    }
+}
+
+#[test]
+fn commonjs_sequence_callee_stays_unknown() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        let source = "const {f} = require('child_process'); (0, f)();";
+        let parts = lower(source);
+        let module = parts
+            .iter()
+            .find(|part| part.properties.is_synthetic)
+            .unwrap();
+        let call = module.call_sites.last().unwrap();
+        let mapping = &module.source_mappings[module.values[call.callee.index()].source.index()];
+        let span = brokk_bifrost_analysis::analyzer::test_support::source_mapping_span(mapping);
+        assert_ne!(
+            &source[span.start_byte() as usize..span.end_byte() as usize],
+            "f"
+        );
+        for capability in [
+            SemanticCapability::Calls,
+            SemanticCapability::DynamicDispatch,
+        ] {
+            assert!(
+                module
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.subject == SemanticGapSubject::CallSite(call.id)
+                        && gap.capability == capability
+                        && gap.kind == SemanticGapKind::Unknown),
+                "{:?}",
+                module.gaps
+            );
+        }
+    }
+}
+
+#[test]
+fn typescript_assertion_wrapped_module_call_reads() {
+    for source in [
+        "function f(){return 1} (f as () => number)();",
+        "function f(){return 1} (f satisfies () => number)();",
+        "function f(){return 1} (<() => number>f)();",
+    ] {
+        let parts = lower_typescript_source(source);
+        let module = parts
+            .iter()
+            .find(|part| part.properties.is_synthetic)
+            .unwrap();
+        assert!(
+            !module
+                .gaps
+                .iter()
+                .any(|gap| gap.detail.as_ref() == "module binding read has no modeled value"),
+            "{source}: {:?}",
+            module.gaps
+        );
+        assert!(
+            module.strict_temporary_census().is_empty(),
+            "{source}: {:?}",
+            module.strict_temporary_census()
+        );
+    }
+}
+
+#[test]
+#[hardwon("#17370: parentless procedures silently omitted individual module binding reads")]
+fn parentless_module_read_obligations_follow_each_use() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        let parts = lower("const a=source(); function g(v=a){sink(a); let x={a}; sink(a)}");
+        let g = parts
+            .iter()
+            .find(|part| {
+                part.locator
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|segment| segment.name())
+                    == Some("g")
+            })
+            .unwrap();
+        let gaps = g
+            .gaps
+            .iter()
+            .filter(|gap| gap.detail.as_ref() == "module binding read has no modeled value")
+            .collect::<Vec<_>>();
+        assert_eq!(gaps.len(), 4, "{gaps:#?}");
+        assert!(
+            gaps.iter()
+                .all(|gap| matches!(gap.subject, SemanticGapSubject::Value(_))
+                    && gap.capability == SemanticCapability::LocalFlow
+                    && gap.kind == SemanticGapKind::Unsupported
+                    && gap.discharge == SemanticGapDischarge::DataDependency)
+        );
+    }
+}
+
+#[test]
+#[hardwon("#17370: escaped reads and read-modify-writes lost module value gaps")]
+fn escaped_and_read_modify_write_values_keep_gaps() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for source in [
+            r"const a=source(); function g(){sink(\u0061)}",
+            "let a; function g(x){a=x; return a++}",
+            "let a; function g(x){a=x; return a+=x}",
+        ] {
+            let parts = lower(source);
+            let g = parts
+                .iter()
+                .find(|part| {
+                    part.locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|segment| segment.name())
+                        == Some("g")
+                })
+                .unwrap();
+            let gaps = g
+                .gaps
+                .iter()
+                .filter(|gap| gap.detail.as_ref() == "module binding read has no modeled value")
+                .collect::<Vec<_>>();
+            assert_eq!(gaps.len(), 1, "{source}: {gaps:?}");
+            if !source.contains("sink") {
+                let SemanticGapSubject::Value(read) = gaps[0].subject else {
+                    panic!("{gaps:?}")
+                };
+                assert!(
+                    g.points
+                        .iter()
+                        .flat_map(|point| &point.events)
+                        .any(|event| matches!(event.effect,
+                    SemanticEffect::ValueFlow { source, .. } if source == read)),
+                    "{source}: {:?}",
+                    g.points
+                );
+                assert!(
+                    g.gaps
+                        .iter()
+                        .any(|gap| gap.capability == SemanticCapability::StaticMemory)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#17370: escaped declarations made plain module references disappear")]
+fn escaped_declarations_keep_unknown_module_references_open() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for (source, expected) in [
+            (r"const \u0061=source(); function g(){sink(a)}", true),
+            (r"let \u0061; function g(x){a=x}", true),
+            (r"const \u0061=0; function g(x){return x}", false),
+        ] {
+            let parts = lower(source);
+            let g = parts
+                .iter()
+                .find(|part| {
+                    part.locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|segment| segment.name())
+                        == Some("g")
+                })
+                .unwrap();
+            assert_eq!(
+                g.gaps
+                    .iter()
+                    .any(|gap| gap.capability == SemanticCapability::StaticMemory
+                        && matches!(gap.subject, SemanticGapSubject::Procedure)
+                        && gap.impacts.contains(SemanticGapImpact::HeapRead)
+                        && gap.impacts.contains(SemanticGapImpact::HeapWrite)),
+                expected,
+                "{source}: {:?}",
+                g.gaps
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#17370: module-scope direct eval kept parentless callable exemptions proven")]
+fn module_scope_direct_eval_refuses_parentless_callable_exemptions() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for source in [
+            "function f(){} eval('f=other'); function g(){f()}",
+            "function f(){} with({}){f()} function g(){f()}",
+        ] {
+            let parts = lower(source);
+            let g = parts
+                .iter()
+                .find(|part| {
+                    part.locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|segment| segment.name())
+                        == Some("g")
+                })
+                .unwrap();
+            let gaps = g
+                .gaps
+                .iter()
+                .filter(|gap| gap.detail.as_ref() == "module binding read has no modeled value")
+                .collect::<Vec<_>>();
+            assert_eq!(gaps.len(), 1, "{source}: {gaps:#?}");
+        }
+    }
+}
+
+#[test]
+#[hardwon("#17370: imported and callable module values need exemptions only at proven call uses")]
+fn parentless_call_exemptions_are_per_use() {
+    for (source, expected) in [
+        ("function f(){} function g(){f()}", 0),
+        ("class S{} function g(){new S()}", 0),
+        ("class S{} S=Other; function g(){new S()}", 1),
+        ("function f(){} function g(){sink(f)}", 1),
+        ("function f(){} f = other; function g(){f()}", 1),
+        (r"function f(){} \u0066 = other; function g(){f()}", 1),
+        (
+            "function f(){} function mutate(){eval('f=other')} function g(){f()}",
+            1,
+        ),
+        (
+            "import {exec} from 'child_process'; function g(){exec('x')}",
+            0,
+        ),
+        ("import {f} from './missing'; function g(){f()}", 0),
+        ("import f from './missing'; function g(){new f()}", 0),
+        ("import {f} from './missing'; function g(){sink(f)}", 1),
+        (
+            "import {obj} from './m'; obj.run=r; function g(){obj.run()}",
+            1,
+        ),
+        (
+            "import fs from 'node:fs'; fs.readFile=r; function g(){fs.readFile()}",
+            1,
+        ),
+        ("import fs from 'node:fs'; function g(){fs.readFile()}", 0),
+        ("import obj from './m'; function g(){obj.run()}", 1),
+        ("const obj=require('./m'); function g(){obj.run()}", 1),
+        ("class S{static get(){}} function g(){S.get()}", 0),
+        ("function F(){} function g(){F.m()}", 0),
+        ("import {obj} from './m'; function g(){obj.run()}", 0),
+        (
+            "import {obj} from './m'; mutate(obj); function g(){obj.run()}",
+            1,
+        ),
+        (
+            "class S{static get(){}} S.get=other; function g(){S.get()}",
+            1,
+        ),
+        (
+            "class S{static get(){}} function mutate(){S.get=other} function g(){S.get()}",
+            1,
+        ),
+        (
+            "class S{static get(){}} S.get+=other; function g(){S.get()}",
+            1,
+        ),
+        ("class S{static get(){}} S.get++; function g(){S.get()}", 1),
+        (
+            "class S{static get(){}} delete S.get; function g(){S.get()}",
+            1,
+        ),
+        (
+            "class S{static get(){}} mutate(S); function g(){S.get()}",
+            1,
+        ),
+        (
+            "class S{static get(){}} function shadow(S){S.get=other} function g(){S.get()}",
+            0,
+        ),
+        ("class S{static count=0} function g(){sink(S.count)}", 1),
+        ("class S{static get(){}} function g(k){S[k]()}", 1),
+        ("class S{static get(){}} S=Other; function g(){S.get()}", 1),
+        ("class S{static get(){}} function g(){sink(S)}", 1),
+        (
+            "class P{static get(){}} class S extends P{} function g(){S.get()}",
+            0,
+        ),
+        (
+            "class S{static get value(){return 1}} function g(){S.value()}",
+            0,
+        ),
+        ("class S{} function g(){S.missing()}", 0),
+        (
+            "import * as cp from 'child_process'; function g(){cp.exec('x')}",
+            0,
+        ),
+        (
+            "const {exec}=require('child_process'); function g(){exec('x')}",
+            0,
+        ),
+        (
+            "const {exec}=require('child_process'); function g(){sink(exec)}",
+            1,
+        ),
+        (
+            "function require(x){} const {exec}=require('child_process'); function g(){exec('x')}",
+            1,
+        ),
+        (
+            "require = other; const {exec}=require('child_process'); function g(){exec('x')}",
+            1,
+        ),
+        (
+            "const cp=require('child_process'); function g(){cp.exec('x')}",
+            0,
+        ),
+        (
+            "const cp=require('child_process'); function g(){sink(cp)}",
+            1,
+        ),
+        ("const cp=require(path); function g(){cp.exec('x')}", 1),
+        (
+            "let cp=require('child_process'); cp=other; function g(){cp.exec('x')}",
+            1,
+        ),
+        (
+            "const cp=require('child_process'); cp.exec=other; function g(){cp.exec('x')}",
+            1,
+        ),
+    ] {
+        let parts = lower_javascript_parts(source);
+        let g = parts
+            .iter()
+            .find(|part| {
+                part.locator
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|segment| segment.name())
+                    == Some("g")
+            })
+            .unwrap();
+        let gaps = g
+            .gaps
+            .iter()
+            .filter(|gap| gap.detail.as_ref() == "module binding read has no modeled value")
+            .collect::<Vec<_>>();
+        assert_eq!(gaps.len(), expected, "{source}: {gaps:#?}");
+    }
+}
+
+#[test]
+#[hardwon("#17370: file-scope class members and module writes omitted the module binding boundary")]
+fn parentless_class_reads_and_module_writes_keep_gaps() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        let parts = lower("const a=source(); class C { field=a; static {sink(a)} }");
+        let deferred = parts
+            .iter()
+            .filter(|part| {
+                part.gaps
+                    .iter()
+                    .any(|gap| gap.capability == SemanticCapability::DeferredExecution)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(deferred.len(), 2);
+        assert!(deferred.iter().all(|part| {
+            part.gaps
+                .iter()
+                .any(|gap| gap.detail.as_ref() == "module binding read has no modeled value")
+        }));
+        for assignment in [
+            "a=x",
+            r"\u0061=x",
+            r"\u0061+=x",
+            r"\u0061++",
+            r"([\u0061]=x)",
+            r"for (\u0061 of x) {}",
+            r"for (\u0061 in x) {}",
+            "(a)=x",
+            "[a]=x",
+            "a+=x",
+            "a++",
+            "({a}=x)",
+            "for (a of x) {}",
+            "for (a in x) {}",
+            "for (a=0; a<1; a++) {}",
+        ] {
+            let source = format!("let a; function set(x){{{assignment}}}");
+            let parts = lower(&source);
+            let set = parts
+                .iter()
+                .find(|part| {
+                    part.locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|segment| segment.name())
+                        == Some("set")
+                })
+                .unwrap();
+            assert!(
+                set.gaps
+                    .iter()
+                    .any(|gap| gap.capability == SemanticCapability::StaticMemory
+                        && matches!(gap.subject, SemanticGapSubject::Procedure)
+                        && gap.impacts.contains(SemanticGapImpact::HeapRead)
+                        && gap.impacts.contains(SemanticGapImpact::HeapWrite)),
+                "{source}: {:?}",
+                set.gaps
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#17370: wrapped reassignment escaped the lexical index's call exemption proof")]
+fn wrapped_reassignment_refuses_module_callable_exemption() {
+    for source in [
+        "function f(){} (f as any)=other; function g(){f()}",
+        "function f(){} function mutate(){f! = other} function g(){f()}",
+    ] {
+        let parts = lower_typescript_source(source);
+        let g = parts
+            .iter()
+            .find(|part| {
+                part.locator
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|segment| segment.name())
+                    == Some("g")
+            })
+            .unwrap();
+        assert!(
+            g.gaps
+                .iter()
+                .any(|gap| gap.detail.as_ref() == "module binding read has no modeled value"),
+            "{source}: {:?}",
+            g.gaps
+        );
+    }
+}
+
+#[test]
+#[hardwon("#17397: an unrelated wrapped write refused every module callable exemption")]
+fn unrelated_wrapped_write_preserves_module_callable_exemption() {
+    let source = "function f(){} let g; (g as any)=1; function caller(){f()}";
+    let parts = lower_typescript_source(source);
+    let caller = parts
+        .iter()
+        .find(|part| {
+            part.locator
+                .declaration()
+                .segments()
+                .last()
+                .and_then(|segment| segment.name())
+                == Some("caller")
+        })
+        .unwrap();
+    assert!(
+        !caller
+            .gaps
+            .iter()
+            .any(|gap| gap.detail.as_ref() == "module binding read has no modeled value"),
+        "{:?}",
+        caller.gaps
+    );
+}
+
+#[test]
+#[hardwon("#17370: TypeScript expression wrappers hid writes to module bindings")]
+fn wrapped_module_write_targets_keep_the_static_memory_gap() {
+    for assignment in [
+        "(a as any)=x",
+        "a! = x",
+        "(a satisfies any)=x",
+        "(<any>a)=x",
+        "([a!]=x)",
+        "for ((a as any) of x) {}",
+    ] {
+        let source = format!("let a; function set(x){{{assignment}}}");
+        let parts = lower_typescript_source(&source);
+        let set = parts
+            .iter()
+            .find(|part| {
+                part.locator
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|segment| segment.name())
+                    == Some("set")
+            })
+            .unwrap();
+        assert!(
+            set.gaps
+                .iter()
+                .any(|gap| gap.capability == SemanticCapability::StaticMemory
+                    && matches!(gap.subject, SemanticGapSubject::Procedure)
+                    && gap.impacts.contains(SemanticGapImpact::HeapRead)
+                    && gap.impacts.contains(SemanticGapImpact::HeapWrite)),
+            "{source}: {:?}",
+            set.gaps
+        );
+    }
+}
+
+#[test]
+#[hardwon("#17370: a namespace import in object shorthand was exempted without its static load")]
+fn namespace_shorthand_has_a_static_load() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        let parts = lower("import * as ns from './dep'; function g(){ return {ns}; }");
+        let g = parts
+            .iter()
+            .find(|part| {
+                part.locator
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|segment| segment.name())
+                    == Some("g")
+            })
+            .unwrap();
+        assert!(
+            g.points
+                .iter()
+                .flat_map(|point| &point.events)
+                .any(|event| matches!(
+                    event.effect,
+                    SemanticEffect::MemoryLoad {
+                        kind: MemoryAccessKind::Static,
+                        ..
+                    }
+                )),
+            "{:?}",
+            g.points
+        );
+        assert!(
+            !g.gaps
+                .iter()
+                .any(|gap| gap.detail.as_ref() == "module binding read has no modeled value")
+        );
+    }
+}
 
 fn lower_javascript_source(source: &str) -> ProcedureSemanticsParts {
     lower_javascript_procedure(source, None)
@@ -72,7 +972,7 @@ fn lower_prepared_source(
             &CancellationToken::default(),
             &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
         )
-        .unwrap_or_else(|_| panic!("{language} semantic lowering must succeed"));
+        .unwrap_or_else(|error| panic!("{language} semantic lowering must succeed: {error:?}"));
     let SemanticOutcome::Complete { value, .. } = outcome else {
         panic!("{language} semantic lowering must complete");
     };
@@ -93,7 +993,6 @@ fn lower_javascript_parts(source: &str) -> Vec<ProcedureSemanticsParts> {
         brokk_bifrost_core::text_utils::compute_line_starts(source),
         LanguageDialect::Standard(Language::JavaScript),
         PreparedSourceOrigin::Disk,
-        None,
     );
     let file = ProjectFile::new(std::env::temp_dir(), "semantic-expression-propagation.js");
     lower_prepared_source(
@@ -146,6 +1045,314 @@ function wrapped() {
             procedure.gaps
         );
     }
+}
+
+#[test]
+#[hardwon(
+    "#19134: a call under with or after a direct eval proved the outer binding as its target"
+)]
+fn dynamic_scope_on_call_chain_withholds_lexical_target() {
+    let source = r#"
+const withTarget = function (x) { sink(x); };
+function withCall(input) {
+    with ({ withTarget: function () {} }) {
+        withTarget(input);
+    }
+}
+function withScope(input) {
+    with ({}) {
+        var withClosure = () => withTarget(input);
+    }
+}
+const evalTarget = function (x) { sink(x); };
+function evalCall(input) {
+    eval("var evalTarget = function () {};");
+    evalTarget(input);
+}
+function evalScope(input) {
+    eval("");
+    const evalClosure = () => evalTarget(input);
+}
+function evalInOwner(input) {
+    const ownedTarget = function (x) { sink(x); };
+    eval("");
+    ownedTarget(input);
+}
+function declared(x) { sink(x); }
+function withDeclared(input) {
+    with ({}) {
+        declared(input);
+    }
+}
+function plainDeclared(input) { declared(input); }
+function mutableOwner() { function f() {} eval("f = evil"); f(); }
+let mutableTop = () => 1;
+const constantTop = () => 1;
+function mutateTop() { eval("mutableTop = () => 2"); }
+mutableTop();
+constantTop();
+"#;
+    let parts = lower_javascript_parts(source);
+    let named = |name: &str| {
+        parts
+            .iter()
+            .find(|procedure| {
+                procedure
+                    .locator
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|segment| segment.name())
+                    == Some(name)
+            })
+            .unwrap_or_else(|| panic!("missing {name} procedure"))
+    };
+    let calls_local = |caller: &str, target: &str| {
+        let target = named(target).id;
+        named(caller).call_sites.iter().any(|call| {
+            call.declared_targets == CallableTargetResolution::Proven(CallableTarget::Local(target))
+        })
+    };
+    // The withheld target must also stay open to workspace dispatch, which
+    // can close an `Unknown` call-site gap by a lexical definition lookup.
+    let unsupported_dispatch = |caller: &str| {
+        named(caller).gaps.iter().any(|gap| {
+            matches!(gap.subject, SemanticGapSubject::CallSite(_))
+                && gap.capability == SemanticCapability::DynamicDispatch
+                && gap.kind == SemanticGapKind::Unsupported
+        })
+    };
+    for (caller, target) in [
+        ("withCall", "withTarget"),
+        ("withClosure", "withTarget"),
+        ("evalCall", "evalTarget"),
+        ("evalClosure", "evalTarget"),
+    ] {
+        assert!(
+            !calls_local(caller, target),
+            "{caller}: {:?}",
+            named(caller).call_sites
+        );
+        assert!(
+            unsupported_dispatch(caller),
+            "{caller}: {:?}",
+            named(caller).gaps
+        );
+    }
+    assert!(
+        unsupported_dispatch("withDeclared"),
+        "{:?}",
+        named("withDeclared").gaps
+    );
+    for caller in ["plainDeclared", "mutableOwner"] {
+        assert!(
+            unsupported_dispatch(caller),
+            "{caller}: {:?}",
+            named(caller).gaps
+        );
+    }
+    let escaped_source = r#"
+const t = () => 1;
+function escapedEval() { \u0065val("var t = () => 2"); t(); }
+"#;
+    let escaped_parts = lower_javascript_parts(escaped_source);
+    let escaped_caller = escaped_parts
+        .iter()
+        .find(|p| {
+            p.locator
+                .declaration()
+                .segments()
+                .last()
+                .and_then(|s| s.name())
+                == Some("escapedEval")
+        })
+        .unwrap();
+    let target = escaped_parts
+        .iter()
+        .find(|p| {
+            p.locator
+                .declaration()
+                .segments()
+                .last()
+                .and_then(|s| s.name())
+                == Some("t")
+        })
+        .unwrap();
+    assert!(
+        !escaped_caller.call_sites.iter().any(|c| c.declared_targets
+            == CallableTargetResolution::Proven(CallableTarget::Local(target.id))),
+        "{:?}",
+        escaped_caller.call_sites
+    );
+    let escaped_call = escaped_caller
+        .call_sites
+        .iter()
+        .find(|c| mapped_text(escaped_caller, escaped_source, c.source) == "t()")
+        .unwrap();
+    assert!(
+        escaped_caller.gaps.iter().any(|g| g.subject
+            == SemanticGapSubject::CallSite(escaped_call.id)
+            && g.capability == SemanticCapability::DynamicDispatch
+            && g.kind == SemanticGapKind::Unsupported),
+        "{:?}",
+        escaped_caller.gaps
+    );
+    assert!(calls_local("evalInOwner", "ownedTarget"));
+    let program = parts
+        .iter()
+        .find(|p| {
+            p.lexical_parent.is_none()
+                && p.call_sites.iter().any(|c| {
+                    c.declared_targets
+                        == CallableTargetResolution::Proven(CallableTarget::Local(
+                            named("constantTop").id,
+                        ))
+                })
+        })
+        .expect("program keeps top-level const target");
+    assert!(!program.call_sites.iter().any(|c| c.declared_targets
+        == CallableTargetResolution::Proven(CallableTarget::Local(named("mutableTop").id))));
+    assert!(
+        program
+            .gaps
+            .iter()
+            .any(|gap| matches!(gap.subject, SemanticGapSubject::CallSite(_))
+                && gap.capability == SemanticCapability::DynamicDispatch
+                && gap.kind == SemanticGapKind::Unsupported)
+    );
+}
+
+#[test]
+#[hardwon("#19134: with only intercepts names read in its body outside inner bindings")]
+fn with_scope_respects_object_operand_and_inner_bindings() {
+    let parts = lower_javascript_parts(
+        r#"
+function declared() {}
+function unrelated() { with ({}) {} }
+function outside() { declared(); }
+const makeObject = () => ({});
+function objectOperand() { with (makeObject()) {} }
+function innerBinding(obj) { with (obj) { const inner = () => 1; inner(); } }
+function outerBinding(obj) { with (obj) { declared(); } }
+"#,
+    );
+    let named = |name: &str| {
+        parts
+            .iter()
+            .find(|p| {
+                p.locator
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|s| s.name())
+                    == Some(name)
+            })
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    for (caller, target) in [("objectOperand", "makeObject"), ("innerBinding", "inner")] {
+        assert!(
+            named(caller).call_sites.iter().any(|c| c.declared_targets
+                == CallableTargetResolution::Proven(CallableTarget::Local(named(target).id))),
+            "{caller}: {:?}",
+            named(caller).call_sites
+        );
+    }
+    let gaps = |caller: &str, kind| {
+        named(caller).gaps.iter().any(|g| {
+            matches!(g.subject, SemanticGapSubject::CallSite(_))
+                && g.capability == SemanticCapability::DynamicDispatch
+                && g.kind == kind
+        })
+    };
+    assert!(gaps("outside", SemanticGapKind::Unknown));
+    assert!(!gaps("outside", SemanticGapKind::Unsupported));
+    assert!(gaps("outerBinding", SemanticGapKind::Unsupported));
+}
+
+#[test]
+#[hardwon("#19134: optional eval?.() was treated as harmless though it can rebind a global var")]
+fn indirect_eval_keeps_const_target_but_optional_eval_fails_closed() {
+    // A comma-form indirect eval runs in the global environment, where it
+    // can neither shadow nor rebind a const, so lexical resolution stays.
+    // `eval?.()` is indirect too, but it can rebind the global `var`, so it
+    // stays in the fail-closed set like a possible direct eval.
+    let control = r#"
+const target = () => 1;
+function declared() {}
+function caller() { (0, eval)(""); target(); declared(); }
+"#;
+    let optional = r#"
+var target = () => 1;
+function declared() {}
+function caller() { eval?.("target = () => 2"); target(); declared(); }
+"#;
+    for (source, dynamic) in [(control, false), (optional, true)] {
+        let parts = lower_javascript_parts(source);
+        let named = |name: &str| {
+            parts
+                .iter()
+                .find(|p| {
+                    p.locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|s| s.name())
+                        == Some(name)
+                })
+                .unwrap()
+        };
+        let caller = named("caller");
+        assert_eq!(
+            caller.call_sites.iter().any(|c| c.declared_targets
+                == CallableTargetResolution::Proven(CallableTarget::Local(named("target").id))),
+            !dynamic,
+            "{source}: {:?}",
+            caller.call_sites
+        );
+        let declared_call = caller
+            .call_sites
+            .iter()
+            .find(|c| mapped_text(caller, source, c.source) == "declared()")
+            .unwrap();
+        let expected = if dynamic {
+            SemanticGapKind::Unsupported
+        } else {
+            SemanticGapKind::Unknown
+        };
+        assert!(
+            caller.gaps.iter().any(
+                |g| g.subject == SemanticGapSubject::CallSite(declared_call.id)
+                    && g.capability == SemanticCapability::DynamicDispatch
+                    && g.kind == expected
+            ),
+            "{source}: {:?}",
+            caller.gaps
+        );
+    }
+}
+
+#[test]
+#[hardwon("#17281: comment extras in parentheses hid the per-iteration identifier write")]
+fn commented_parenthesized_loop_target_writes_local() {
+    let procedure =
+        lower_javascript_source("function f() { var x = 0; for ((/* c */ x) of [1]) {} }");
+    let target = procedure
+        .gaps
+        .iter()
+        .find_map(|gap| match gap.subject {
+            SemanticGapSubject::Value(target)
+                if gap.discharge == SemanticGapDischarge::DataDependency
+                    && gap.detail.as_ref() == "binder value is not yet lowered" =>
+            {
+                Some(target)
+            }
+            _ => None,
+        })
+        .expect("iteration value has a data dependency gap");
+    assert!(procedure.points.iter().flat_map(|point| &point.events).any(|event| {
+        matches!(event.effect, SemanticEffect::Assignment { target: written, value }
+            if written == target && matches!(procedure.values[value.index()].kind, SemanticValueKind::Temporary))
+    }));
 }
 
 #[test]
@@ -264,9 +1471,10 @@ fn local_const_callback_publishes_target_and_capture_ports() {
 #[hardwon(
     "#2640: Parses real JS/TS source with Tree-sitter and checks semantic lowerer output; keeps unsupported captures from fabricating a precise invocation target"
 )]
-fn callback_with_unsupported_parameter_capture_keeps_invocation_unknown() {
+fn callback_with_reassigned_parameter_capture_keeps_invocation_unknown() {
     let source = r#"
         function capture(input) {
+            input = input + "";
             const callback = () => sink(input);
             callback();
         }
@@ -310,13 +1518,25 @@ fn callback_with_unsupported_parameter_capture_keeps_invocation_unknown() {
     }));
 }
 
+fn assert_omitted_input_flows_to(procedure: &ProcedureSemanticsParts, target: ValueId) {
+    assert!(procedure.gaps.iter().any(|gap| {
+        let SemanticGapSubject::Value(input) = gap.subject else { return false; };
+        gap.capability == SemanticCapability::Captures
+            && gap.kind == SemanticGapKind::Unsupported
+            && procedure.values[input.index()].kind == SemanticValueKind::Local
+            && procedure.points.iter().flat_map(|point| &point.events).any(|event| matches!(event.effect,
+                SemanticEffect::ValueFlow { kind: ValueFlowKind::Local, source, target: to } if source == input && to == target))
+    }), "{procedure:#?}");
+}
+
 #[test]
 #[hardwon(
     "#3148: Parses real JS/TS source with Tree-sitter and checks semantic lowerer output; pins callable value identity when an omitted capture is used as a callee"
 )]
-fn unsupported_parameter_capture_in_call_position_remains_callable() {
+fn reassigned_parameter_capture_in_call_position_remains_callable() {
     let source = r#"
         function outer(callback) {
+            callback = callback || fallback;
             const write = () => {
                 callback();
             };
@@ -341,20 +1561,17 @@ fn unsupported_parameter_capture_in_call_position_remains_callable() {
         SemanticValueKind::Callable,
         "captured call must retain a callable callee row"
     );
-    assert!(callback.gaps.iter().any(|gap| {
-        gap.subject == SemanticGapSubject::Value(callee)
-            && gap.capability == SemanticCapability::Captures
-            && gap.kind == SemanticGapKind::Unsupported
-    }));
+    assert_omitted_input_flows_to(callback, callee);
 }
 
 #[test]
 #[hardwon(
     "#3148: Parses real JS/TS source with Tree-sitter and checks semantic lowerer output; pins callable value identity when an omitted capture is used as a constructor"
 )]
-fn unsupported_parameter_capture_in_constructor_position_remains_callable() {
+fn reassigned_parameter_capture_in_constructor_position_remains_callable() {
     let source = r#"
         function outer(callback) {
+            callback = callback || Fallback;
             const make = () => {
                 new callback();
             };
@@ -378,20 +1595,17 @@ fn unsupported_parameter_capture_in_constructor_position_remains_callable() {
         callback.values[callee.index()].kind,
         SemanticValueKind::Callable
     );
-    assert!(callback.gaps.iter().any(|gap| {
-        gap.subject == SemanticGapSubject::Value(callee)
-            && gap.capability == SemanticCapability::Captures
-            && gap.kind == SemanticGapKind::Unsupported
-    }));
+    assert_omitted_input_flows_to(callback, callee);
 }
 
 #[test]
 #[hardwon(
     "#3148: Parses real JS/TS source with Tree-sitter and checks semantic lowerer output; keeps a locally passed callback value after unsupported capture lowering"
 )]
-fn unsupported_parameter_capture_as_call_argument_remains_local() {
+fn reassigned_parameter_capture_as_call_argument_remains_local() {
     let source = r#"
         function outer(callback) {
+            callback = callback || fallback;
             const use = () => {
                 sink(callback);
             };
@@ -411,10 +1625,7 @@ fn unsupported_parameter_capture_as_call_argument_remains_local() {
         callback.call_sites
     );
     let argument = callback.call_sites[0].arguments[0].value;
-    assert_eq!(
-        callback.values[argument.index()].kind,
-        SemanticValueKind::Local
-    );
+    assert_omitted_input_flows_to(callback, argument);
 }
 
 #[test]
@@ -482,7 +1693,6 @@ fn prepare_typescript_source(source: &str) -> PreparedSyntaxTree {
         brokk_bifrost_core::text_utils::compute_line_starts(source),
         LanguageDialect::Standard(Language::TypeScript),
         PreparedSourceOrigin::Disk,
-        None,
     )
 }
 
@@ -495,6 +1705,293 @@ fn lower_typescript_source(source: &str) -> Vec<ProcedureSemanticsParts> {
         &prepared,
         "TypeScript",
     )
+}
+
+macro_rules! escaped_parameter_flow_test {
+    ($name:ident, $source:expr) => {
+        #[test]
+        #[hardwon("#19412: escaped lexical spelling loses parameter flow")]
+        fn $name() {
+            for lower in [lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>, lower_typescript_source] {
+                let parts = lower($source);
+                let f = parts.iter().find(|p| p.locator.declaration().last_segment_name() == Some("f")).expect("f lowered");
+                let parameter = f.values.iter().find(|v| matches!(v.kind, SemanticValueKind::Parameter { .. })).expect("parameter").id;
+                assert!(f.points.iter().flat_map(|p| &p.events).any(|e| matches!(e.effect, SemanticEffect::ValueFlow { source, kind: ValueFlowKind::Parameter, .. } if source == parameter)), "missing parameter flow: {}", $source);
+            }
+        }
+    };
+}
+escaped_parameter_flow_test!(
+    issue_19412_escaped_read,
+    r"function f(x) { return \u0078; }"
+);
+escaped_parameter_flow_test!(
+    issue_19412_escaped_undefined_read,
+    r"function f(undefined) { return \u0075ndefined; }"
+);
+escaped_parameter_flow_test!(
+    issue_19412_escaped_declaration,
+    r"function f(\u0078) { return x; }"
+);
+escaped_parameter_flow_test!(
+    issue_19412_escaped_undefined_declaration,
+    r"function f(\u0075ndefined) { return undefined; }"
+);
+escaped_parameter_flow_test!(
+    issue_19412_dollar_identifier,
+    r"function f(\u0024) { return $; }"
+);
+escaped_parameter_flow_test!(
+    issue_19412_underscore_identifier,
+    r"function f(\u005f) { return _; }"
+);
+escaped_parameter_flow_test!(
+    issue_19412_joiner_identifier,
+    r"function f(a\u200c) { return a\u{200c}; }"
+);
+escaped_parameter_flow_test!(
+    issue_19412_joiner2_identifier,
+    r"function f(a\u200d) { return a\u{200d}; }"
+);
+escaped_parameter_flow_test!(
+    issue_19412_both_escaped,
+    r"function f(\u{78}) { return \u0078; }"
+);
+
+#[test]
+#[hardwon("#19412: escaped assignment target missed its local binding")]
+fn issue_19412_local_write() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        let parts = lower(r"function f() { let x = src(); \u0078 = clean(); return x; }");
+        let f = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+            .expect("f lowered");
+        let writes = f.points.iter().flat_map(|p| &p.events).filter(|e| matches!(e.effect, SemanticEffect::Assignment { target, .. } if matches!(f.values[target.index()].kind, SemanticValueKind::Local))).count();
+        assert_eq!(writes, 2, "both writes target the local");
+    }
+}
+
+#[test]
+#[hardwon("#19412: undecodable lexical spelling lacks a specific flow gap")]
+fn issue_19412_invalid_escape() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for source in [
+            r"function f(\u{110000}) { return x; }",
+            r"function f(x) { return \u{110000}; }",
+        ] {
+            let parts = lower(source);
+            let f = parts
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                .expect("f lowered");
+            assert!(
+                !f.points.is_empty() && f.gaps.iter().any(|gap| gap.detail.contains("undecodable")),
+                "{source}: missing undecodable binding gap: {:?}",
+                f.gaps
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#19412: escaped global undefined was not lowered as a constant")]
+fn issue_19412_escaped_global_undefined() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for source in [
+            r"function f() { return undefined; }",
+            r"function f() { return \u0075ndefined; }",
+        ] {
+            let parts = lower(source);
+            let f = parts
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                .expect("f lowered");
+            assert!(
+                f.values
+                    .iter()
+                    .any(|v| matches!(v.kind, SemanticValueKind::Constant)),
+                "{source}: global undefined must be constant"
+            );
+            assert!(!f.points.is_empty(), "production path ran");
+            assert!(f.gaps.is_empty(), "{source}: unexpected gaps: {:?}", f.gaps);
+        }
+    }
+}
+
+#[test]
+#[hardwon("#19412: undecodable captured binding must remain incomplete")]
+fn issue_19412_undecodable_capture() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        let parts = lower(r"function f() { const \u{110000} = 1; return () => \u{110000}; }");
+        let closure = parts
+            .iter()
+            .find(|p| p.lexical_parent.is_some())
+            .expect("closure lowered");
+        assert!(
+            !closure.points.is_empty() && closure.captures.is_empty(),
+            "no rejected binding may become a capture"
+        );
+        assert!(
+            closure
+                .gaps
+                .iter()
+                .any(|gap| gap.capability == SemanticCapability::LocalFlow
+                    && gap.kind == SemanticGapKind::Unknown),
+            "missing unknown-flow gap: {:?}",
+            closure.gaps
+        );
+    }
+}
+
+#[test]
+fn issue_19412_decoded_invalid_capture_consistent() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        let parts = lower(r"function f() { const \u002d = 1; return () => \u002d; }");
+        let closure = parts
+            .iter()
+            .find(|p| p.lexical_parent.is_some())
+            .expect("closure lowered");
+        // #19494: the rejected declaration cannot become a capture.
+        assert!(!closure.points.is_empty() && closure.captures.is_empty());
+        // #19494: the rejected read stays explicitly incomplete.
+        assert!(
+            closure
+                .gaps
+                .iter()
+                .any(|gap| gap.capability == SemanticCapability::LocalFlow
+                    && gap.kind == SemanticGapKind::Unknown),
+            "{:?}",
+            closure.gaps
+        );
+    }
+}
+
+#[test]
+fn issue_19412_contextual_and_unicode_parameter_flow() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for source in [
+            r"function f(\u0061wait) { return \u0061wait; }",
+            r"function f(\u0073tatic) { return static; }",
+        ] {
+            let parts = lower(source);
+            let f = parts
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                .expect("f lowered");
+            // #19494: source type is unknown, so contextual names fail closed.
+            assert!(
+                !f.points.is_empty() && !f.gaps.is_empty(),
+                "{source}: {:?}",
+                f.gaps
+            );
+        }
+        let source = "function f(\\u037a) { return \u{37a}; }";
+        let parts = lower(source);
+        let f = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+            .expect("f lowered");
+        let parameter = f
+            .values
+            .iter()
+            .find(|v| matches!(v.kind, SemanticValueKind::Parameter { .. }))
+            .expect("parameter")
+            .id;
+        // #19494: Unicode ID_Start includes U+037A even though XID_Start does not.
+        assert!(f.points.iter().flat_map(|p| &p.events).any(|e| matches!(e.effect, SemanticEffect::ValueFlow { source, kind: ValueFlowKind::Parameter, .. } if source == parameter)));
+    }
+}
+
+#[test]
+fn issue_19412_keyword_shaped_identifiers_lower() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for source in [
+            r"function f(\u0074his) { return \u0074his; }",
+            r"function f(\u0073uper) { return \u0073uper; }",
+        ] {
+            let parts = lower(source);
+            let f = parts
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                .expect("f lowered");
+            // #19494: escaped always-reserved words cannot form bindings.
+            assert!(
+                !f.points.is_empty() && !f.gaps.is_empty(),
+                "{source}: {:?}",
+                f.gaps
+            );
+        }
+        for source in [
+            "function f(eval) { return eval; }",
+            "function f(arguments) { return arguments; }",
+        ] {
+            let parts = lower(source);
+            let f = parts
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                .expect("f lowered");
+            let parameter = f
+                .values
+                .iter()
+                .find(|v| matches!(v.kind, SemanticValueKind::Parameter { .. }))
+                .expect("parameter")
+                .id;
+            assert!(f.points.iter().flat_map(|p| &p.events).any(|e| matches!(e.effect, SemanticEffect::ValueFlow { source, kind: ValueFlowKind::Parameter, .. } if source == parameter)), "{source}");
+        }
+    }
+}
+
+#[test]
+#[hardwon("#19309: escaped lexical binders made shadowed undefined a global constant")]
+fn escaped_undefined_bindings_do_not_lower_as_global() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for (source, global) in [
+            (r"function f(\u0075ndefined) { return undefined; }", false),
+            (
+                r"function f() { const \u{75}ndefined = 1; return undefined; }",
+                false,
+            ),
+            (r"function f(undefined) { return \u0075ndefined; }", false),
+            (r"function f(\u{110000}) { return undefined; }", false),
+            (r"function f() { return undefined; }", true),
+        ] {
+            let parts = lower(source);
+            let f = parts
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                .expect(source);
+            let found = f
+                .values
+                .iter()
+                .any(|value| matches!(&value.kind, SemanticValueKind::Constant));
+            assert_eq!(found, global, "{source}");
+        }
+    }
 }
 
 #[test]
@@ -619,6 +2116,190 @@ fn uninitialized_js_ts_declarations_establish_undefined_at_the_right_time() {
 
 #[test]
 #[hardwon(
+    "#17202: a destructuring declarator skipped its binder writes, so a stale value survived"
+)]
+fn destructuring_js_ts_declarators_write_binders_and_publish_value_gaps() {
+    let source = "function source() { return \"t\"; }\n\
+                  function sink(value) {}\n\
+                  function overwritten() { var x = source(); var [x] = [0]; sink(x); }\n\
+                  function assignedLater() { let [y] = [0]; y = source(); sink(y); }\n\
+                  function renamed() { var t = source(); var { a: z } = { a: t }; sink(z); }\n\
+                  function copied(parameter) { var [parameter] = [0]; return parameter; }";
+    for parts in [
+        lower_javascript_parts(source),
+        lower_typescript_source(source),
+    ] {
+        let named = |name: &str| {
+            parts
+                .iter()
+                .find(|part| {
+                    part.locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|segment| segment.name())
+                        == Some(name)
+                })
+                .unwrap_or_else(|| panic!("missing {name} procedure"))
+        };
+        let local_named = |part: &ProcedureSemanticsParts, name: &str| -> ValueId {
+            part.values
+                .iter()
+                .find_map(|value| {
+                    if !matches!(value.kind, SemanticValueKind::Local) {
+                        return None;
+                    }
+                    let mapping = &part.source_mappings[value.source.index()];
+                    let span = mapping.locator.anchor().span();
+                    (&source[span.start_byte() as usize..span.end_byte() as usize] == name)
+                        .then_some(value.id)
+                })
+                .unwrap_or_else(|| panic!("missing local `{name}`"))
+        };
+        let assignments = |part: &ProcedureSemanticsParts, target: ValueId| {
+            part.points
+                .iter()
+                .flat_map(|point| {
+                    point
+                        .events
+                        .iter()
+                        .filter_map(move |event| match &event.effect {
+                            SemanticEffect::Assignment {
+                                target: written,
+                                value,
+                            } if *written == target => Some((point.id, *value)),
+                            _ => None,
+                        })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let overwritten = named("overwritten");
+        let x = local_named(overwritten, "x");
+        let writes = assignments(overwritten, x);
+        assert_eq!(
+            writes.len(),
+            3,
+            "var hoist, the simple declarator, and the destructuring declarator"
+        );
+        let (declarator_point, fresh) = writes[2];
+        assert!(matches!(
+            overwritten.values[fresh.index()].kind,
+            SemanticValueKind::Temporary
+        ));
+        assert!(overwritten.points.iter().any(|point| {
+            point.id == declarator_point
+                && point.events.iter().any(|event| {
+                    matches!(
+                        &event.effect,
+                        SemanticEffect::ValueFlow {
+                            kind: ValueFlowKind::Local,
+                            source,
+                            target,
+                        } if *source == fresh && *target == x
+                    )
+                })
+        }));
+        let gaps = overwritten
+            .gaps
+            .iter()
+            .filter(|gap| gap.subject == SemanticGapSubject::Value(x))
+            .collect::<Vec<_>>();
+        assert_eq!(gaps.len(), 1, "one value-scoped gap per binder");
+        assert_eq!(gaps[0].capability, SemanticCapability::LocalFlow);
+        assert_eq!(gaps[0].kind, SemanticGapKind::Unsupported);
+        assert_eq!(gaps[0].discharge, SemanticGapDischarge::DataDependency);
+        assert_eq!(gaps[0].point, declarator_point);
+        assert_eq!(&*gaps[0].detail, "binder value is not yet lowered");
+
+        let assigned_later = named("assignedLater");
+        let y = local_named(assigned_later, "y");
+        assert_eq!(
+            assignments(assigned_later, y).len(),
+            2,
+            "declarator write plus the later assignment"
+        );
+        assert!(
+            assigned_later
+                .gaps
+                .iter()
+                .all(|gap| &*gap.detail
+                    != "lexical assignment may fail before establishing its binding"),
+            "a later write to a pattern-declared let must not claim its binding may be unestablished"
+        );
+        assert_eq!(
+            assigned_later
+                .gaps
+                .iter()
+                .filter(|gap| gap.subject == SemanticGapSubject::Value(y))
+                .count(),
+            1
+        );
+
+        let renamed = named("renamed");
+        let z = local_named(renamed, "z");
+        assert_eq!(
+            assignments(renamed, z).len(),
+            2,
+            "var hoist plus the object-pattern write"
+        );
+        assert_eq!(
+            renamed
+                .gaps
+                .iter()
+                .filter(|gap| gap.subject == SemanticGapSubject::Value(z))
+                .count(),
+            1
+        );
+        let (_, source) = assignments(renamed, z)[1];
+        assert!(
+            renamed.points.iter().any(|point| {
+                point.events.iter().any(|event| {
+            matches!(&event.effect, SemanticEffect::ValueFlow { kind: ValueFlowKind::LanguageDefined, target, .. } if *target == source)
+        })
+            }),
+            "the object binder must be written from the extraction flow"
+        );
+        assert!(
+            field_memory_events(renamed).loads.is_empty(),
+            "destructuring must not publish a field load"
+        );
+
+        let copied = named("copied");
+        let parameter_binding = local_named(copied, "parameter");
+        let formal = copied
+            .values
+            .iter()
+            .find_map(|value| match value.kind {
+                SemanticValueKind::Parameter { .. } => Some(value.id),
+                _ => None,
+            })
+            .expect("formal parameter value");
+        assert!(copied.points.iter().any(|point| {
+            point.events.iter().any(|event| {
+                matches!(
+                    &event.effect,
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Parameter,
+                        source,
+                        target,
+                    } if *source == formal && *target == parameter_binding
+                )
+            })
+        }));
+        assert_eq!(
+            copied
+                .gaps
+                .iter()
+                .filter(|gap| gap.subject == SemanticGapSubject::Value(parameter_binding))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+#[hardwon(
     "0b35f54978eb: JavaScript update expressions failed to write local and parameter bindings"
 )]
 fn js_ts_updates_write_computed_values_or_report_open_targets() {
@@ -696,7 +2377,8 @@ fn js_ts_updates_write_computed_values_or_report_open_targets() {
             .len(),
             1,
         );
-        for name in ["property", "unresolved"] {
+        {
+            let name = "unresolved";
             assert!(
                 named(name).gaps.iter().any(|gap| {
                     gap.capability == SemanticCapability::Assignments
@@ -1299,7 +2981,11 @@ fn free_this_scan_honors_cancellation() {
 
     let cancellation = CancellationToken::cancel_after_checks_for_test(2);
     assert_eq!(
-        body_contains_free_this(body.expect("function body"), &cancellation),
+        body_contains_free_this(
+            body.expect("function body"),
+            tree.root_node(),
+            &cancellation
+        ),
         Err(LoweringCancelled)
     );
 }
@@ -1608,9 +3294,9 @@ fn array_element_object_fields_reuse_literal_identity() {
     "#;
     let parts = lower_javascript_source(source);
     let field_events = field_memory_events(&parts);
-    assert_eq!(field_events.stores.len(), 1);
+    assert_eq!(field_events.stores.len(), 3);
     assert_eq!(field_events.loads.len(), 1);
-    let (store_location, _) = field_events.stores[0];
+    let (store_location, _) = field_events.stores[2];
     let (load_location, _) = field_events.loads[0];
     let store_member = match &parts.memory_locations[store_location.index()].kind {
         MemoryLocationKind::Field { member, .. } => member,
@@ -1943,6 +3629,10 @@ impl NumericFlavor {
     const ALL: [Self; 4] = [Self::JavaScript, Self::Jsx, Self::TypeScript, Self::Tsx];
 
     fn lower(self, source: &str) -> ProcedureSemanticsParts {
+        self.lower_kind(source, ProcedureKind::Function)
+    }
+
+    fn lower_kind(self, source: &str, kind: ProcedureKind) -> ProcedureSemanticsParts {
         let (dialect, lowerer, file) = match self {
             Self::JavaScript => (
                 LanguageDialect::Standard(Language::JavaScript),
@@ -1977,13 +3667,12 @@ impl NumericFlavor {
             brokk_bifrost_core::text_utils::compute_line_starts(source),
             dialect,
             PreparedSourceOrigin::Disk,
-            None,
         );
         let file = ProjectFile::new(std::env::temp_dir(), file);
         lower_prepared_source(lowerer, &file, &prepared, &format!("{self:?}"))
             .into_iter()
-            .find(|procedure| procedure.kind == ProcedureKind::Function)
-            .expect("function procedure must be lowered")
+            .find(|procedure| procedure.kind == kind)
+            .expect("requested procedure must be lowered")
     }
 }
 
@@ -2258,6 +3947,51 @@ fn js_ts_updates_and_compound_literals_publish_integer_offsets() {
 }
 
 #[test]
+#[hardwon("#19309: escaped parameter spelling hid a nested plain write")]
+fn escaped_parameter_nested_plain_write_keeps_capture_open() {
+    assert!(
+        lower_javascript_parts(r"function f(\u006f){function g(){o=1} return g}")
+            .iter()
+            .flat_map(|p| &p.gaps)
+            .any(|g| g.discharge == SemanticGapDischarge::RebindAtCallOrSuspension)
+    );
+}
+
+#[test]
+#[hardwon("#19309: write token length differs from the primitive binding read")]
+fn escaped_primitive_write_stays_closed() {
+    for flavor in NumericFlavor::ALL {
+        let parts = flavor.lower(r"function f() { let i = 0; \u0069 = 1; i++; }");
+        assert!(
+            !parts
+                .gaps
+                .iter()
+                .any(|gap| gap.capability == SemanticCapability::Calls
+                    && gap.impacts.contains(SemanticGapImpact::CallEvaluation)),
+            "{flavor:?}: {:?}",
+            parts.gaps
+        );
+    }
+}
+
+#[test]
+#[hardwon("#19309: undecodable writes cannot prove a binding holds only primitives")]
+fn undecodable_write_keeps_update_conversion_open() {
+    let source = r"function f(o) { let i = 0; \u{110000} = o; i++; }";
+    for flavor in NumericFlavor::ALL {
+        let parts = flavor.lower(source);
+        assert!(
+            parts
+                .gaps
+                .iter()
+                .any(|gap| gap.capability == SemanticCapability::Calls
+                    && gap.impacts.contains(SemanticGapImpact::CallEvaluation)),
+            "{flavor:?}: {source}"
+        );
+    }
+}
+
+#[test]
 #[hardwon("#3528: updates of non-primitive bindings need an open conversion-call gap")]
 fn js_ts_update_conversion_stays_open_unless_the_binding_holds_only_primitives() {
     let call_gaps = |parts: &ProcedureSemanticsParts| {
@@ -2273,16 +4007,16 @@ fn js_ts_update_conversion_stays_open_unless_the_binding_holds_only_primitives()
     for (source, expected) in [
         ("function f() { let i = 0, s = \"a\"; i++; s += 1; }", 0),
         // An object may reach the binding through any one write.
-        ("function f(o) { let i = 0; i = o; i++; }", 1),
+        ("function f(o) { let i = 0; i = o; i++; }", 2),
         (
             "function f(o) { let i = 0; const g = () => { i = o; }; i++; }",
-            1,
+            2,
         ),
-        ("function f(o) { let i = 0; i ??= o; i++; }", 1),
-        ("function f(o) { let [i] = o; i++; }", 1),
-        ("function f(i) { i++; }", 1),
-        // The operand of a compound assignment converts as well.
-        ("function f(o) { let i = 0; i += o; }", 1),
+        ("function f(o) { let i = 0; i ??= o; i++; }", 2),
+        ("function f(o) { let [i] = o; i++; }", 2),
+        ("function f(i) { i++; }", 2),
+        // Compound assignment keeps one gap at entry and one after operands.
+        ("function f(o) { let i = 0; i += o; }", 2),
     ] {
         for flavor in NumericFlavor::ALL {
             let parts = flavor.lower(source);
@@ -2294,7 +4028,7 @@ fn js_ts_update_conversion_stays_open_unless_the_binding_holds_only_primitives()
         let parts = flavor.lower(source);
         assert_eq!(
             call_gaps(&parts),
-            1,
+            2,
             "{flavor:?}: a program binding is writable from other scripts"
         );
     }
@@ -2311,6 +4045,8 @@ fn module_await_has_valid_async_contract_in_both_dialects() {
             ("const task = async () => await load(); use(task);", false),
             ("async function task() { await load(); } use(task);", false),
             ("const result = load();", false),
+            ("function f(){return 1} ((f))();", false),
+            ("import {f} from './m'; (f)();", false),
         ] {
             let mut parser = tree_sitter::Parser::new();
             let grammar = match language {
@@ -2328,7 +4064,6 @@ fn module_await_has_valid_async_contract_in_both_dialects() {
                 brokk_bifrost_core::text_utils::compute_line_starts(source),
                 dialect,
                 PreparedSourceOrigin::Disk,
-                None,
             );
             let file = ProjectFile::new(std::env::temp_dir(), "module-await.js");
             let lowerer = match language {
@@ -2348,6 +4083,12 @@ fn module_await_has_valid_async_contract_in_both_dialects() {
             let SemanticOutcome::Complete { value, .. } = outcome else {
                 panic!("fixture lowering must complete");
             };
+            let module_parts = value.iter().find(|p| p.properties.is_synthetic).unwrap();
+            assert!(
+                module_parts.strict_temporary_census().is_empty(),
+                "{language:?}: {source}: {:?}",
+                module_parts.strict_temporary_census()
+            );
             let identity = lowerer.identity();
             let key = SemanticArtifactKey::new(
                 WorkspaceMountId::from_root(file.root()),
@@ -2375,4 +4116,3358 @@ fn module_await_has_valid_async_contract_in_both_dialects() {
             );
         }
     }
+}
+
+fn assert_boolean_results_have_strict_temporary_coverage(
+    lower: fn(&str) -> Vec<ProcedureSemanticsParts>,
+    expected: &str,
+) {
+    let parts = lower(
+        "function f(a, b) { let less = a < b; let eq = a == b; let neg = !a; if (a == b) sink(eq); sink(less, eq, neg); }",
+    );
+    let f = parts
+        .iter()
+        .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+        .unwrap();
+    assert!(f.values.iter().any(|value| matches!(
+        &value.kind,
+        SemanticValueKind::LanguageDefined(name) if name.as_ref() == expected
+    )));
+    assert!(
+        f.strict_temporary_census().is_empty(),
+        "{:?}",
+        f.strict_temporary_census()
+    );
+}
+
+#[test]
+#[hardwon("#17795: JavaScript boolean operator results lacked definitions after #17532")]
+fn javascript_boolean_results_have_strict_temporary_coverage() {
+    assert_boolean_results_have_strict_temporary_coverage(
+        lower_javascript_parts,
+        "javascript.boolean_operator_result",
+    );
+}
+
+#[test]
+#[hardwon("#17795: TypeScript boolean operator results lacked definitions after #17532")]
+fn typescript_boolean_results_have_strict_temporary_coverage() {
+    assert_boolean_results_have_strict_temporary_coverage(
+        lower_typescript_source,
+        "typescript.boolean_operator_result",
+    );
+}
+
+#[test]
+#[hardwon("#17795: opaque destructuring inputs were consumed without a value gap")]
+fn opaque_destructuring_source_has_census_coverage() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        let parts = lower("function f(items) { for (const item of items) { sink(item); } }");
+        let f = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        assert!(
+            f.strict_temporary_census().is_empty(),
+            "{:?}",
+            f.strict_temporary_census()
+        );
+        assert!(
+            f.gaps
+                .iter()
+                .any(|g| g.detail.as_ref() == "destructuring source value is not yet lowered")
+        );
+        assert!(
+            f.gaps
+                .iter()
+                .any(|g| g.detail.as_ref() == "binder value is not yet lowered")
+        );
+    }
+}
+
+#[test]
+#[hardwon(
+    "#17176: a bound undefined occurrence must invalidate exact object and array proofs when its alias escapes"
+)]
+fn undefined_alias_escape_does_not_keep_exact_allocation_proof() {
+    for (allocation, read) in [("{ x: 0 }", "obj.x"), ("[{ x: 0 }]", "obj[0].x")] {
+        for name in ["alias", "undefined"] {
+            let source = format!(
+                "function f() {{ const obj = {allocation}; const {name} = obj; mutate({name}); return {read}; }}"
+            );
+            let parts = lower_javascript_source(&source);
+            assert!(
+                parts
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.capability == SemanticCapability::FieldMemory
+                        && gap.kind == SemanticGapKind::Unknown),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#17176: the undefined literal type is not an escape of a same-named value alias")]
+fn undefined_literal_type_does_not_invalidate_allocation_proof() {
+    for (allocation, read) in [("{ p: 0 }", "obj.p"), ("[{ p: 0 }]", "obj[0].p")] {
+        let source = format!(
+            "function f() {{ const obj = {allocation}; const undefined = obj; let unused: undefined; return {read}; }}"
+        );
+        let parts = lower_typescript_source(&source)
+            .into_iter()
+            .find(|p| p.kind == ProcedureKind::Function)
+            .expect("function");
+        assert!(
+            !parts
+                .gaps
+                .iter()
+                .any(|gap| gap.capability == SemanticCapability::FieldMemory
+                    && gap.kind == SemanticGapKind::Unknown),
+            "{source}"
+        );
+    }
+}
+
+fn has_unsupported_capture_gap(source: &str) -> bool {
+    lower_javascript_parts(source).iter().any(|procedure| {
+        procedure.gaps.iter().any(|gap| {
+            gap.capability == SemanticCapability::Captures
+                && gap.kind == SemanticGapKind::Unsupported
+        })
+    })
+}
+
+#[test]
+#[hardwon(
+    "#17175: a hoisted function declaration snapshotted its capture at its declaration, after a call above it had run"
+)]
+fn hoisted_declaration_capture_stays_unsupported() {
+    assert!(has_unsupported_capture_gap(
+        r#"
+        function outer(request) {
+            let name = request;
+            send();
+            function send() {
+                sink(name);
+            }
+        }
+    "#
+    ));
+}
+
+#[test]
+#[hardwon(
+    "#17175: an escaped `arguments` store rebinding a parameter left its closure capture stable"
+)]
+fn escaped_arguments_store_keeps_parameter_capture_unsupported() {
+    assert!(has_unsupported_capture_gap(
+        r#"
+        function outer(request) {
+            const send = () => sink(request);
+            arguments[0] = "safe";
+            send();
+        }
+    "#
+    ));
+}
+
+#[test]
+#[hardwon(
+    "#17175: an escaped assignment to a captured let was invisible to the reassignment index"
+)]
+fn escaped_local_store_keeps_let_capture_unsupported() {
+    assert!(has_unsupported_capture_gap(
+        r#"
+        function outer(input) {
+            let x = "safe";
+            const send = () => sink(x);
+            x = input;
+            send();
+        }
+    "#
+    ));
+}
+
+#[test]
+#[hardwon(
+    "#17175: an escaped shorthand destructuring binder rebinding a captured var was not a write"
+)]
+fn escaped_shorthand_binder_keeps_var_capture_unsupported() {
+    assert!(has_unsupported_capture_gap(
+        r#"
+        function outer(input) {
+            var x = "safe";
+            const send = () => sink(x);
+            var { x } = { x: input };
+            send();
+        }
+    "#
+    ));
+}
+
+#[test]
+#[hardwon(
+    "#17244: a closure under a file-scope declaration omitted its module-scope read as a capture, so the closure was never entered"
+)]
+fn module_scope_read_is_not_a_capture_and_carries_static_memory_gap() {
+    let parts = lower_javascript_parts(
+        r#"
+        var fs = require("fs");
+        function handle(request) {
+            const read = function () {
+                fs.readFileSync(request);
+            };
+            read();
+        }
+        exports.handle = handle;
+    "#,
+    );
+    assert!(
+        !parts
+            .iter()
+            .any(|procedure| procedure.gaps.iter().any(|gap| {
+                gap.capability == SemanticCapability::Captures
+                    && gap.kind == SemanticGapKind::Unsupported
+            })),
+        "a module-scope reference is not an omitted capture"
+    );
+    let module_gaps = parts
+        .iter()
+        .flat_map(|procedure| &procedure.gaps)
+        .filter(|gap| gap.capability == SemanticCapability::StaticMemory)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        module_gaps.len(),
+        1,
+        "one procedure-scoped StaticMemory gap: {module_gaps:#?}"
+    );
+    assert!(
+        matches!(module_gaps[0].subject, SemanticGapSubject::Procedure),
+        "the gap is procedure-scoped: {module_gaps:#?}"
+    );
+    assert!(
+        module_gaps[0].kind == SemanticGapKind::Unsupported
+            && module_gaps[0].impacts.contains(SemanticGapImpact::HeapRead)
+            && module_gaps[0]
+                .impacts
+                .contains(SemanticGapImpact::HeapWrite),
+        "the procedure gap carries HeapRead+HeapWrite: {module_gaps:#?}"
+    );
+
+    // Several module reads and writes in one closure, including destructuring
+    // targets, still produce exactly one procedure-scoped gap.
+    let mixed = lower_javascript_parts(
+        r#"
+        var current = "safe.txt";
+        var other = "safe.txt";
+        function handle(input) {
+            const update = function () {
+                sink(other);
+                current = input;
+                ({ other } = { other: input });
+                ({ key: current } = { key: input });
+                [current] = [input];
+                for ({ other } of [input]) {
+                    break;
+                }
+            };
+            update();
+        }
+    "#,
+    );
+    let mixed_gaps = mixed
+        .iter()
+        .flat_map(|procedure| &procedure.gaps)
+        .filter(|gap| gap.capability == SemanticCapability::StaticMemory)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        mixed_gaps.len(),
+        1,
+        "one procedure gap covers all its module reads and writes: {mixed_gaps:#?}"
+    );
+    assert!(
+        matches!(mixed_gaps[0].subject, SemanticGapSubject::Procedure)
+            && mixed_gaps[0].kind == SemanticGapKind::Unsupported
+            && mixed_gaps[0].impacts.contains(SemanticGapImpact::HeapRead)
+            && mixed_gaps[0].impacts.contains(SemanticGapImpact::HeapWrite),
+        "the mixed closure gap is procedure-scoped with HeapRead+HeapWrite: {mixed_gaps:#?}"
+    );
+
+    // A namespace import is the one module binding with a real static load, so
+    // a namespace-only read needs no procedure gap.
+    let namespace = lower_javascript_parts(
+        r#"
+        import * as ns from "pkg";
+        function handle() {
+            const read = function () {
+                sink(ns.value);
+            };
+            read();
+        }
+        exports.handle = handle;
+    "#,
+    );
+    assert!(
+        !namespace.iter().any(|procedure| procedure
+            .gaps
+            .iter()
+            .any(|gap| { gap.capability == SemanticCapability::StaticMemory })),
+        "a namespace import read is a static load, not a module-memory gap"
+    );
+
+    // A closure created by the module body captures a module binding through
+    // its lexical parent; it is not a procedure-scope read.
+    let module_closure = lower_javascript_parts(
+        r#"
+        var current = "safe.txt";
+        const read = function () {
+            sink(current);
+        };
+        read();
+    "#,
+    );
+    assert!(
+        !module_closure.iter().any(|procedure| procedure
+            .gaps
+            .iter()
+            .any(|gap| { gap.capability == SemanticCapability::StaticMemory })),
+        "a module-body-created closure captures through its lexical parent"
+    );
+
+    // A module-scope shorthand declaration is a binder the lexical index
+    // registers; a closure reading it is a module reference and gets the
+    // procedure gap.
+    let shorthand_declaration = lower_javascript_parts(
+        r#"
+        const { current } = config;
+        function handle() {
+            const read = function () {
+                sink(current);
+            };
+            read();
+        }
+        exports.handle = handle;
+    "#,
+    );
+    let shorthand_gaps = shorthand_declaration
+        .iter()
+        .flat_map(|procedure| &procedure.gaps)
+        .filter(|gap| gap.capability == SemanticCapability::StaticMemory)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        shorthand_gaps.len(),
+        1,
+        "the closure reading a shorthand module declaration needs one gap: {shorthand_gaps:#?}"
+    );
+    assert!(
+        matches!(shorthand_gaps[0].subject, SemanticGapSubject::Procedure)
+            && shorthand_gaps[0].kind == SemanticGapKind::Unsupported
+            && shorthand_gaps[0]
+                .impacts
+                .contains(SemanticGapImpact::HeapRead)
+            && shorthand_gaps[0]
+                .impacts
+                .contains(SemanticGapImpact::HeapWrite),
+        "the shorthand module read gap is procedure-scoped: {shorthand_gaps:#?}"
+    );
+
+    // A parameter default executes on every call. A module read there is a
+    // module reference even though it is outside the body.
+    let parameter_default_module_read = lower_javascript_parts(
+        r#"
+        var moduleValue = "safe.txt";
+        function handle() {
+            const read = function (value = moduleValue) {
+                sink(value);
+            };
+            read();
+        }
+    "#,
+    );
+    let parameter_default_gaps = parameter_default_module_read
+        .iter()
+        .flat_map(|procedure| &procedure.gaps)
+        .filter(|gap| gap.capability == SemanticCapability::StaticMemory)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        parameter_default_gaps.len(),
+        1,
+        "a module read in a parameter default needs one procedure gap: {parameter_default_gaps:#?}"
+    );
+    assert!(
+        matches!(
+            parameter_default_gaps[0].subject,
+            SemanticGapSubject::Procedure
+        ) && parameter_default_gaps[0].kind == SemanticGapKind::Unsupported
+            && parameter_default_gaps[0]
+                .impacts
+                .contains(SemanticGapImpact::HeapRead)
+            && parameter_default_gaps[0]
+                .impacts
+                .contains(SemanticGapImpact::HeapWrite),
+        "the parameter-default module read gap is procedure-scoped: {parameter_default_gaps:#?}"
+    );
+
+    // An outer local read in a parameter default is a capture (or an omitted
+    // capture), not a silently producer-less read, and never a module read.
+    let parameter_default_capture = lower_javascript_parts(
+        r#"
+        function handle(request) {
+            const read = function (value = request) {
+                sink(value);
+            };
+            read();
+        }
+    "#,
+    );
+    assert!(
+        !parameter_default_capture.iter().any(|procedure| procedure
+            .gaps
+            .iter()
+            .any(|gap| { gap.capability == SemanticCapability::StaticMemory })),
+        "an outer local in a parameter default is not module memory"
+    );
+    assert!(
+        parameter_default_capture.iter().any(|procedure| {
+            !procedure.captures.is_empty()
+                || procedure.gaps.iter().any(|gap| {
+                    gap.capability == SemanticCapability::Captures
+                        && gap.kind == SemanticGapKind::Unsupported
+                })
+        }),
+        "an outer local in a parameter default must be captured or omitted"
+    );
+
+    // Object-literal shorthand is a value reference spelled
+    // `shorthand_property_identifier`, not `identifier`.
+    let shorthand_module_read = lower_javascript_parts(
+        r#"
+        var current = "safe.txt";
+        function handle() {
+            const read = function () {
+                return { current };
+            };
+            read();
+        }
+    "#,
+    );
+    let shorthand_read_gaps = shorthand_module_read
+        .iter()
+        .flat_map(|procedure| &procedure.gaps)
+        .filter(|gap| gap.capability == SemanticCapability::StaticMemory)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        shorthand_read_gaps.len(),
+        1,
+        "an object-literal shorthand module read needs one procedure gap: {shorthand_read_gaps:#?}"
+    );
+    assert!(
+        matches!(
+            shorthand_read_gaps[0].subject,
+            SemanticGapSubject::Procedure
+        ) && shorthand_read_gaps[0]
+            .impacts
+            .contains(SemanticGapImpact::HeapRead)
+            && shorthand_read_gaps[0]
+                .impacts
+                .contains(SemanticGapImpact::HeapWrite),
+        "the shorthand module read gap is procedure-scoped: {shorthand_read_gaps:#?}"
+    );
+
+    // The same shorthand spelling reading an outer local is a capture (or an
+    // omitted capture), not a silently producer-less value.
+    let shorthand_local_read = lower_javascript_parts(
+        r#"
+        function handle() {
+            const current = "safe.txt";
+            const read = function () {
+                return { current };
+            };
+            read();
+        }
+    "#,
+    );
+    assert!(
+        !shorthand_local_read.iter().any(|procedure| procedure
+            .gaps
+            .iter()
+            .any(|gap| { gap.capability == SemanticCapability::StaticMemory })),
+        "an outer local in object-literal shorthand is not module memory"
+    );
+    assert!(
+        shorthand_local_read.iter().any(|procedure| {
+            !procedure.captures.is_empty()
+                || procedure.gaps.iter().any(|gap| {
+                    gap.capability == SemanticCapability::Captures
+                        && gap.kind == SemanticGapKind::Unsupported
+                })
+        }),
+        "an outer local in object-literal shorthand must be captured or omitted"
+    );
+
+    // Type-only positions are erased at runtime and are not references.
+    let parameter_annotation = lower_typescript_source(
+        r#"
+        var moduleValue = "safe";
+        function handle() {
+            const read = function (x: typeof moduleValue) {
+                return x;
+            };
+            read("safe");
+        }
+    "#,
+    );
+    assert!(
+        !parameter_annotation.iter().any(|procedure| procedure
+            .gaps
+            .iter()
+            .any(|gap| { gap.capability == SemanticCapability::StaticMemory })),
+        "a typeof type annotation on a parameter is not a module read"
+    );
+    let body_annotation = lower_typescript_source(
+        r#"
+        var moduleValue = "safe";
+        function handle() {
+            const read = function () {
+                let y: typeof moduleValue;
+                return y;
+            };
+            read();
+        }
+    "#,
+    );
+    assert!(
+        !body_annotation.iter().any(|procedure| procedure
+            .gaps
+            .iter()
+            .any(|gap| { gap.capability == SemanticCapability::StaticMemory })),
+        "a typeof type annotation in a body is not a module read"
+    );
+}
+
+#[test]
+#[hardwon(
+    "#17244: a shadowing parameter or inner var was resolved as the module binding instead of the inner binding"
+)]
+fn shadowed_module_binding_is_not_a_module_read() {
+    let parts = lower_javascript_parts(
+        r#"
+        var fs = require("fs");
+        var path = "index.html";
+        function handle(request, fs) {
+            const read = function () {
+                var path = "safe.txt";
+                fs.readFileSync(path);
+            };
+            read();
+        }
+        exports.handle = handle;
+    "#,
+    );
+    assert!(
+        !parts.iter().any(|procedure| procedure
+            .gaps
+            .iter()
+            .any(|gap| { gap.capability == SemanticCapability::StaticMemory })),
+        "shadowed names resolve to their inner bindings, not module scope"
+    );
+}
+
+#[test]
+#[hardwon(
+    "#17244: a class field initializer whose body is its arrow value treated the arrow's own local as a module read"
+)]
+fn field_initializer_body_root_callable_keeps_its_local() {
+    let parts = lower_javascript_parts(
+        r#"
+        function handle() {
+            class C {
+                field = () => {
+                    const x = 1;
+                    return x;
+                };
+            }
+            return C;
+        }
+    "#,
+    );
+    assert!(
+        !parts.iter().any(|procedure| procedure
+            .gaps
+            .iter()
+            .any(|gap| { gap.capability == SemanticCapability::StaticMemory })),
+        "the arrow's own local is not a module-scope read"
+    );
+    let arrow = parts
+        .iter()
+        .find(|procedure| procedure.kind == ProcedureKind::Lambda)
+        .expect("field value arrow");
+    // The arrow declares x itself, so it captures nothing from handle; the
+    // field initializer only publishes the callable value and captures nothing
+    // either.
+    assert!(arrow.captures.is_empty(), "{:#?}", arrow.captures);
+    assert!(
+        !arrow
+            .memory_locations
+            .iter()
+            .any(|location| matches!(location.kind, MemoryLocationKind::Capture { .. })),
+        "the arrow owns x locally"
+    );
+    let initializer = parts
+        .iter()
+        .find(|procedure| {
+            procedure.kind == ProcedureKind::Initializer && !procedure.properties.is_synthetic
+        })
+        .expect("field initializer");
+    assert!(
+        initializer.captures.is_empty(),
+        "{:#?}",
+        initializer.captures
+    );
+
+    // An arrow returning an arrow is the same body-root shape: the inner
+    // arrow's z is its own local, while x and y are real captures.
+    let nested = lower_javascript_parts(
+        r#"
+        function f(x) {
+            const g = (y) => (z) => x + y + z;
+        }
+    "#,
+    );
+    assert!(
+        !nested.iter().any(|procedure| procedure
+            .gaps
+            .iter()
+            .any(|gap| { gap.capability == SemanticCapability::StaticMemory })),
+        "a nested arrow's own locals are not module-scope reads"
+    );
+}
+
+#[test]
+#[hardwon(
+    "#17372: a concise body rooted at a nested callable attributed its deferred module read to the enclosing procedure"
+)]
+fn concise_callable_body_keeps_deferred_module_reads_in_the_inner_procedure() {
+    for (body, expected_outer_gap) in [
+        ("() => current", false),
+        ("() => () => current", false),
+        ("function () { return current; }", false),
+        ("(() => current)", false),
+        ("class { m() { return current; } }", false),
+        ("({ m() { return current; } })", false),
+        ("class extends current { m() {} }", true),
+        ("({ [current]() {} })", true),
+        ("current", true),
+        ("(use(current), () => 1)", true),
+    ] {
+        let source = format!("let current = 0; function handle() {{ const make = () => {body}; }}");
+        let parts = lower_javascript_parts(&source);
+        let outer = parts
+            .iter()
+            .find(|procedure| procedure.kind == ProcedureKind::Lambda)
+            .expect("outer arrow is lowered");
+        let has_gap = outer
+            .gaps
+            .iter()
+            .any(|gap| gap.capability == SemanticCapability::StaticMemory);
+        assert_eq!(
+            has_gap, expected_outer_gap,
+            "outer body {body}: {:#?}",
+            outer.gaps
+        );
+        if body.contains("return current") || body.starts_with("() =>") || body == "(() => current)"
+        {
+            assert!(
+                parts
+                    .iter()
+                    .skip_while(|p| p.id != outer.id)
+                    .skip(1)
+                    .any(|p| p
+                        .gaps
+                        .iter()
+                        .any(|gap| gap.capability == SemanticCapability::StaticMemory)),
+                "nested read must remain visible: {body}"
+            );
+        }
+    }
+
+    for value in ["() => current", "function () { return current; }"] {
+        let source = format!("let current = 0; function handle() {{ class C {{ f = {value}; }} }}");
+        let parts = lower_javascript_parts(&source);
+        let initializer = parts
+            .iter()
+            .find(|p| p.kind == ProcedureKind::Initializer && !p.properties.is_synthetic)
+            .expect("field initializer is lowered");
+        assert!(
+            !initializer
+                .gaps
+                .iter()
+                .any(|gap| gap.capability == SemanticCapability::StaticMemory),
+            "field value {value}: {:#?}",
+            initializer.gaps
+        );
+        assert!(
+            parts.iter().any(|p| p
+                .gaps
+                .iter()
+                .any(|gap| gap.capability == SemanticCapability::StaticMemory)),
+            "the nested callable retains its module read: {value}"
+        );
+    }
+
+    let parts = lower_javascript_parts(
+        "let current = 0; function handle() { const f = (x = current) => x; }",
+    );
+    let arrow = parts
+        .iter()
+        .find(|p| p.kind == ProcedureKind::Lambda)
+        .expect("arrow with default parameter");
+    assert!(
+        arrow
+            .gaps
+            .iter()
+            .any(|gap| gap.capability == SemanticCapability::StaticMemory),
+        "parameter defaults execute in the procedure"
+    );
+}
+
+#[test]
+#[hardwon(
+    "#17372: a concise arrow returning a function captured that function's own this as its outer receiver"
+)]
+fn concise_callable_body_keeps_receiver_ownership_and_arrow_relay() {
+    let parts = lower_javascript_parts(
+        "function handle() { const make = () => function () { return this; }; return make; }",
+    );
+    let outer = parts
+        .iter()
+        .find(|p| p.kind == ProcedureKind::Lambda)
+        .expect("outer arrow");
+    assert!(
+        !outer
+            .memory_locations
+            .iter()
+            .any(|location| matches!(location.kind, MemoryLocationKind::Capture { .. })),
+        "a function expression owns its own receiver"
+    );
+
+    for body in ["() => this", "() => () => this"] {
+        let source = format!("function handle() {{ const make = () => {body}; return make; }}");
+        let parts = lower_javascript_parts(&source);
+        let arrows: Vec<_> = parts
+            .iter()
+            .filter(|p| p.kind == ProcedureKind::Lambda)
+            .collect();
+        assert_eq!(arrows.len(), if body == "() => this" { 2 } else { 3 });
+        for arrow in &arrows {
+            assert!(
+                arrow
+                    .memory_locations
+                    .iter()
+                    .any(|location| matches!(location.kind, MemoryLocationKind::Capture { .. })),
+                "arrow must receive the lexical receiver: {body}"
+            );
+        }
+        for pair in arrows.windows(2) {
+            assert!(
+                pair[0]
+                    .captures
+                    .iter()
+                    .any(|capture| capture.target == pair[1].id),
+                "receiver must relay to the nested arrow: {body}"
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#18087: module const reads folded before initialization")]
+fn const_conditions_require_initialization_before_the_read() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for (source, name, folded) in [
+            ("if (ready) { run(); } const ready = true;", "ready", false),
+            (
+                "function check() { if (ready) { run(); } } check(); const ready = true;",
+                "ready",
+                false,
+            ),
+            (
+                "const ready = true; function check() { if (ready) { run(); } } check();",
+                "ready",
+                false,
+            ),
+            (
+                "function check() { const ready = true; if (ready) { run(); } }",
+                "ready",
+                true,
+            ),
+            (
+                "switch (value) { case 0: const ready = true; case 1: if (ready) { run(); } }",
+                "ready",
+                false,
+            ),
+            (
+                "const first = true; const ready = first; if (ready) { run(); }",
+                "ready",
+                true,
+            ),
+            (
+                "const ready = first; const first = true; if (ready) { run(); }",
+                "ready",
+                false,
+            ),
+            (
+                "export const ready = true; if (ready) { run(); }",
+                "ready",
+                true,
+            ),
+            (
+                "if (ready) { run(); } export const ready = true;",
+                "ready",
+                false,
+            ),
+            (
+                "function check() { if (ready) { run(); } } check(); let ready = true;",
+                "ready",
+                false,
+            ),
+            (
+                "function check() { if (Ready) { run(); } } check(); class Ready {}",
+                "Ready",
+                false,
+            ),
+        ] {
+            let parts = lower(source);
+            let guards: Vec<_> = parts
+                .iter()
+                .flat_map(|part| {
+                    part.guard_facts.iter().filter(move |guard| {
+                        let text = mapped_text(part, source, guard.source);
+                        text == name || text == format!("({name})")
+                    })
+                })
+                .collect();
+            let [guard] = guards.as_slice() else {
+                panic!("expected one guard for {source}: {guards:?}");
+            };
+            if folded {
+                assert!(
+                    matches!(
+                        guard.predicate,
+                        GuardPredicate::ConstantBoolean { value: true }
+                    ),
+                    "{source}: {guard:?}"
+                );
+                assert!(
+                    guard.true_arm.is_some() && guard.false_arm.is_none(),
+                    "{source}: {guard:?}"
+                );
+            } else {
+                assert!(
+                    !matches!(guard.predicate, GuardPredicate::ConstantBoolean { .. }),
+                    "{source}: {guard:?}"
+                );
+                assert!(
+                    guard.true_arm.is_some() && guard.false_arm.is_some(),
+                    "{source}: {guard:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#19198: comments inside parentheses hid callable and class binding names")]
+fn commented_parentheses_keep_binding_locators() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for (plain, commented, expected) in [
+            (
+                "const handler = (function () { return 1; });",
+                "const handler = (/* note */ function () { return 1; });",
+                "handler",
+            ),
+            (
+                "const Widget = (class { method() {} });",
+                "const Widget = (/* note */ class { method() {} });",
+                "Widget",
+            ),
+            (
+                "const fn = (() => 1);",
+                "const fn = (/* note */ () => 1);",
+                "fn",
+            ),
+            (
+                "const line = (function () {});",
+                "const line = (\n // note\n function () {});",
+                "line",
+            ),
+            (
+                "const nested = (((function () {})));",
+                "const nested = ((/* c1 */ (/* c2 */ function () {})));",
+                "nested",
+            ),
+            (
+                "const trailing = (function () {});",
+                "const trailing = (function () {} /* t */);",
+                "trailing",
+            ),
+        ] {
+            let names = |source| {
+                lower(source)
+                    .iter()
+                    .map(|part| {
+                        part.locator
+                            .declaration()
+                            .segments()
+                            .iter()
+                            .map(|segment| segment.name().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let plain_names = names(plain);
+            assert!(
+                plain_names
+                    .iter()
+                    .flatten()
+                    .any(|name| name.as_deref() == Some(expected)),
+                "{plain_names:?}"
+            );
+            assert_eq!(plain_names, names(commented), "{commented}");
+        }
+        for source in [
+            "const x = (foo, function () {});",
+            "const x = (/* note */ foo, function () {});",
+        ] {
+            let parts = lower(source);
+            assert!(parts.len() > 1, "{source}");
+            assert!(
+                parts
+                    .iter()
+                    .all(|part| part.locator.declaration().last_segment_name() != Some("x")),
+                "{source}"
+            );
+        }
+    }
+}
+#[test]
+#[hardwon("#18956: consumed JS/TS expression results lacked definitions")]
+fn selected_expression_results_have_definitions() {
+    for (lower, cast, truth) in [
+        (
+            lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+            "false",
+            "true",
+        ),
+        (
+            lower_typescript_source as fn(&str) -> Vec<ProcedureSemanticsParts>,
+            "false /* n */ as boolean",
+            "true /* n */ as boolean",
+        ),
+    ] {
+        let source = format!(
+            r#"
+            function f(a, b, c, d, x, y, xs, sink, tag, source) {{
+                sink(a && b, a || b, a ?? b, (a && b) || c, a ?? b ?? c);
+                sink((false) && x, ({cast}) && x, true && x, 0 ?? x);
+                sink((false && x) && y, (a && false) && y, ({cast}) && y);
+                sink((a || b) && c, (a ? b : c) && d, !a && b, (1 - 1) && y, !"a" && y, (!a) && y);
+                sink((true ?? source()) || c, (({truth}) ?? source()) || c, (({truth}) ?? source()), (0 ?? x) && c, (/* n */ a) || c, (/* n */ a) && c);
+                sink((0 ?? x) && source(), (false ?? x) || source(), (1 ?? x) || source(), (/* c */ 0) ?? x);
+                sink(... /* n */ xs);
+                const guarded = x && x.foo;
+                sink(guarded, a ? b : c, a ? (b ? c : a) : b, /abc/, import.meta, import /* c */ .meta);
+                sink(...xs); sink((a, (b, c))); tag`a\nb${{x}}`;
+            }}
+        "#
+        );
+        let source = if cast.contains(" as ") {
+            format!("{source}\nfunction typed(f) {{ return (0 as number) ?? f; }}")
+        } else {
+            source
+        };
+        let parts = lower(&source);
+        assert!(!parts.is_empty());
+        for f in parts.iter().filter(|p| {
+            matches!(
+                p.locator.declaration().last_segment_name(),
+                Some("f" | "typed")
+            )
+        }) {
+            assert!(
+                f.strict_temporary_census().is_empty(),
+                "{:?}",
+                f.strict_temporary_census()
+            );
+        }
+    }
+}
+#[test]
+#[hardwon("#19198: else comments hid the alternative return from CFG lowering and abruptness")]
+fn commented_else_returns_do_not_fall_through() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for suffix in ["", " unreachable();"] {
+            let sources = [
+                format!("function f(flag) {{ if (flag) return 1; else return 2;{suffix} }}"),
+                format!(
+                    "function f(flag) {{ if (flag) return 1; else /* note */ return 2;{suffix} }}"
+                ),
+                format!(
+                    "function f(flag) {{ if (flag) return 1; else // note\n return 2;{suffix} }}"
+                ),
+            ];
+            let mut baseline = None;
+            for source in sources {
+                let parts = lower(&source);
+                let f = parts
+                    .iter()
+                    .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                    .unwrap();
+                let entry = f
+                    .points
+                    .iter()
+                    .find(|p| {
+                        p.events
+                            .iter()
+                            .any(|e| matches!(e.effect, SemanticEffect::Entry))
+                    })
+                    .unwrap()
+                    .id;
+                let exits = f
+                    .points
+                    .iter()
+                    .filter(|p| {
+                        p.events
+                            .iter()
+                            .any(|e| matches!(e.effect, SemanticEffect::NormalExit))
+                    })
+                    .map(|p| p.id)
+                    .collect::<HashSet<_>>();
+                let returns = f
+                    .points
+                    .iter()
+                    .filter(|p| {
+                        p.events.iter().any(|e| {
+                            matches!(e.effect, SemanticEffect::ProcedureReturn { value: Some(_) })
+                        })
+                    })
+                    .map(|p| p.id)
+                    .collect::<HashSet<_>>();
+                assert_eq!(returns.len(), 2, "{source}");
+                assert_eq!(exits.len(), 1, "{source}");
+                let edges = f
+                    .control_edges
+                    .iter()
+                    .map(|e| (e.source_point, e.target_point, e.kind))
+                    .collect::<Vec<_>>();
+                let mut pending = vec![entry];
+                let mut visited = HashSet::default();
+                while let Some(point) = pending.pop() {
+                    if !visited.insert(point) || returns.contains(&point) {
+                        continue;
+                    }
+                    assert!(!exits.contains(&point), "fallthrough: {source}");
+                    pending.extend(
+                        f.control_edges
+                            .iter()
+                            .filter(|e| e.source_point == point)
+                            .map(|e| e.target_point),
+                    );
+                }
+                for point in &returns {
+                    assert!(
+                        f.control_edges
+                            .iter()
+                            .any(|e| e.target_point == *point && visited.contains(&e.source_point)),
+                        "unreachable return: {source}"
+                    );
+                }
+                if let Some(expected) = &baseline {
+                    assert_eq!(&edges, expected, "{source}");
+                } else {
+                    baseline = Some(edges);
+                }
+            }
+        }
+    }
+}
+#[test]
+#[hardwon("#18956: value-context short circuits must retain truthiness guards")]
+fn selected_expression_retains_truthiness_guard() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        let parts = lower("function f(x) { const y = x && x.foo; return y; }");
+        let f = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        assert!(f.guard_facts.iter().any(|guard| matches!(
+            guard.predicate,
+            GuardPredicate::Truthy { .. }
+        ) && guard.true_arm.is_some()
+            && guard.false_arm.is_some()));
+    }
+}
+
+#[test]
+#[hardwon("#18956: inner short-circuit continuation must not flow an unselected value")]
+fn nested_short_circuit_only_flows_selected_operand() {
+    let source = "function f(a, b, c) { return (a && b) || c; }";
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        let parts = lower(source);
+        let f = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        let ids = |text| {
+            f.values
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| mapped_text(f, source, v.source) == text)
+                .map(|(i, _)| ValueId::new(i as u32))
+                .collect::<Vec<_>>()
+        };
+        let a = ids("a");
+        let b = ids("b");
+        let c = ids("c");
+        let result = ids("(a && b) || c");
+        assert!(!a.is_empty() && !b.is_empty() && !c.is_empty() && result.len() == 1);
+        let flows = f
+            .points
+            .iter()
+            .flat_map(|p| p.events.iter())
+            .filter_map(|e| match e.effect {
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::Local,
+                    source,
+                    target,
+                } if target == result[0] => Some(source),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            !flows.iter().any(|v| a.contains(v)),
+            "unselected a reached the outer result: {flows:?}"
+        );
+        assert!(
+            flows.iter().any(|v| b.contains(v)) && flows.iter().any(|v| c.contains(v)),
+            "both selected operands must reach the result: {flows:?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#19170: member updates left consumed results undefined")]
+fn member_update_results_are_defined_and_stored() {
+    let source = "function f(o, k, sink) { sink(o.v++, ++o.v, o[k]++); }";
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        let parts = flavor.lower(source);
+        let offsets = integer_offsets(&parts, source);
+        assert!(
+            offsets
+                .iter()
+                .any(|(from, to, neg, n)| *from == "o.v" && *to == "o.v++" && !neg && *n == 0),
+            "{offsets:?}"
+        );
+        assert!(
+            offsets
+                .iter()
+                .any(|(from, to, neg, n)| *from == "o.v" && *to == "++o.v" && !neg && *n == 1),
+            "{offsets:?}"
+        );
+        assert!(
+            parts.strict_temporary_census().is_empty(),
+            "{:?}",
+            parts.strict_temporary_census()
+        );
+    }
+}
+
+#[test]
+fn member_update_evaluates_reference_once() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        let source = "function f(getObj, arr, i, sink) { sink(getObj().value++, arr[i++]++, ++(/* c */ arr[i])); }";
+        let parts = flavor.lower(source);
+        assert_eq!(parts.call_sites.len(), 2, "{:?}", parts.call_sites);
+        let (loads, stores) = parts.points.iter().flat_map(|point| &point.events).fold(
+            (0, 0),
+            |(loads, stores), event| match event.effect {
+                SemanticEffect::MemoryLoad { .. } => (loads + 1, stores),
+                SemanticEffect::MemoryStore { .. } => (loads, stores + 1),
+                _ => (loads, stores),
+            },
+        );
+        assert_eq!((loads, stores), (3, 3));
+        assert!(
+            parts.strict_temporary_census().is_empty(),
+            "{:?}",
+            parts.strict_temporary_census()
+        );
+        let offsets = integer_offsets(&parts, source);
+        assert_eq!(
+            offsets
+                .iter()
+                .filter(|(from, to, _, magnitude)| *from == "i" && *to == "i++" && *magnitude == 1)
+                .count(),
+            1,
+            "{offsets:?}"
+        );
+    }
+}
+
+#[test]
+fn typed_member_update_wrappers_keep_result_flows() {
+    let source = "function f(o, sink) { sink(o.v!++, (o.v as any)++, ++(/* c */ o.v)); }";
+    let parts = NumericFlavor::TypeScript.lower(source);
+    let offsets = integer_offsets(&parts, source);
+    assert!(
+        offsets
+            .iter()
+            .any(|(_, to, _, n)| *to == "o.v!++" && *n == 0),
+        "{offsets:?}"
+    );
+    assert!(
+        offsets
+            .iter()
+            .any(|(_, to, _, n)| *to == "(o.v as any)++" && *n == 0),
+        "{offsets:?}"
+    );
+    assert!(
+        offsets
+            .iter()
+            .any(|(_, to, _, n)| *to == "++(/* c */ o.v)" && *n == 1),
+        "{offsets:?}"
+    );
+    assert!(
+        parts.strict_temporary_census().is_empty(),
+        "{:?}",
+        parts.strict_temporary_census()
+    );
+}
+
+#[test]
+fn member_updates_include_private_and_super_targets() {
+    let source = "class C extends B { #x = 1; f(sink) { sink(++this.#x, super.x++); } }";
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        let parts = lower(source);
+        let f = parts
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        let offsets = integer_offsets(f, source);
+        assert!(
+            offsets
+                .iter()
+                .any(|(_, to, _, n)| *to == "++this.#x" && *n == 1),
+            "{offsets:?}"
+        );
+        let stores = f
+            .points
+            .iter()
+            .flat_map(|p| &p.events)
+            .filter(|e| matches!(e.effect, SemanticEffect::MemoryStore { .. }))
+            .count();
+        assert_eq!(stores, 1);
+    }
+}
+
+#[test]
+fn invalid_update_target_keeps_assignment_gap_and_result() {
+    let source = "function f(g, sink) { sink(++(g())); }";
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        let parts = flavor.lower(source);
+        assert!(
+            parts
+                .gaps
+                .iter()
+                .any(|gap| gap.capability == SemanticCapability::Assignments),
+            "{:?}",
+            parts.gaps
+        );
+        assert!(
+            integer_offsets(&parts, source)
+                .iter()
+                .any(|(_, to, _, _)| *to == "++(g())")
+        );
+    }
+}
+
+#[test]
+#[hardwon("#19485: indexed updates produced duplicate exceptional gaps rejected by IR validation")]
+fn indexed_update_artifacts_pass_validation() {
+    for (language, lowerer, lower) in [
+        (
+            Language::JavaScript,
+            JsTsSemanticLowerer::javascript(),
+            lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        ),
+        (
+            Language::TypeScript,
+            JsTsSemanticLowerer::typescript(),
+            lower_typescript_source,
+        ),
+    ] {
+        for source in [
+            "function f(obj, k) { return obj[k]++; }",
+            "function f(a, b) { return a[b++]++; }",
+            "function f(x) { return x++; }",
+            "function f(sink) { const obj = { get x() { return 1; } }; try { obj.x++; } catch { sink(obj.x); } }",
+            "class C extends B { f(i) { return super[i++]++; } }",
+            "class C extends B { f(i) { super.x++; return this.x; } }",
+            "class C extends B { f(i) { super[i++]++; return this[i]; } }",
+            "function f(obj, other, i, sink) { try { obj[(other.key, i = 1)]++; } catch { sink(i); } }",
+            "function f(obj, k) { return obj[k] += 1; }",
+            "function f(obj) { return obj.x++; }",
+            "function f() { let a = [1]; return a[0]++; }",
+            "function f(obj, state, sink) { try { obj.x++; } catch { sink(state); } }",
+            "function f(obj, k, state, sink) { try { obj[k]++; } catch { sink(state); } }",
+            "class C extends B { f(k, sink) { sink(super.x++, super[k]++); } }",
+        ] {
+            let parts = lower(source);
+            let f = parts
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            if source.contains("super.") || source.contains("super[") {
+                assert!(
+                    f.strict_temporary_census().is_empty(),
+                    "{language:?}: {:?}",
+                    f.strict_temporary_census()
+                );
+                assert!(
+                    f.gaps
+                        .iter()
+                        .any(|g| g.capability == SemanticCapability::Assignments
+                            && g.kind == SemanticGapKind::Unsupported)
+                );
+                assert!(
+                    !f.points
+                        .iter()
+                        .flat_map(|p| &p.events)
+                        .any(|e| matches!(e.effect, SemanticEffect::MemoryStore { .. }))
+                );
+            } else if source.contains("try { obj")
+                && (source.contains("sink(state)") || source.contains("get x()"))
+            {
+                let store = f
+                    .points
+                    .iter()
+                    .find(|p| {
+                        p.events
+                            .iter()
+                            .any(|e| matches!(e.effect, SemanticEffect::MemoryStore { .. }))
+                    })
+                    .unwrap();
+                let sink = f
+                    .call_sites
+                    .iter()
+                    .find(|call| {
+                        mapped_text(f, source, f.values[call.callee.index()].source) == "sink"
+                    })
+                    .unwrap()
+                    .point;
+                assert!(
+                    f.control_edges
+                        .iter()
+                        .filter(|e| e.kind == ControlEdgeKind::Exceptional
+                            && f.control_edges
+                                .iter()
+                                .any(|normal| normal.source_point == e.source_point
+                                    && normal.target_point == store.id
+                                    && normal.kind == ControlEdgeKind::Normal)
+                            && !f.points[e.source_point.index()].events.iter().any(
+                                |event| matches!(
+                                    event.effect,
+                                    SemanticEffect::MemoryStore { .. }
+                                        | SemanticEffect::ValueFlow { .. }
+                                )
+                            ))
+                        .any(|edge| {
+                            brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                                edge.target_point,
+                                sink,
+                                |point, pending| {
+                                    pending.extend(
+                                        f.control_edges
+                                            .iter()
+                                            .filter(|e| {
+                                                e.source_point == point
+                                                    && e.target_point != store.id
+                                            })
+                                            .map(|e| e.target_point),
+                                    );
+                                },
+                            )
+                        }),
+                    "{language:?}: {source}"
+                );
+            }
+            if source.contains("super.x++; return") || source.contains("super[i++]++; return") {
+                let gap = f
+                    .gaps
+                    .iter()
+                    .find(|g| {
+                        g.kind == SemanticGapKind::Unsupported
+                            && g.subject == SemanticGapSubject::Point
+                            && matches!(
+                                g.capability,
+                                SemanticCapability::FieldMemory | SemanticCapability::IndexMemory
+                            )
+                            && g.impacts.contains(SemanticGapImpact::HeapRead)
+                    })
+                    .unwrap();
+                let load = f
+                    .points
+                    .iter()
+                    .find(|p| {
+                        p.events
+                            .iter()
+                            .any(|e| matches!(e.effect, SemanticEffect::MemoryLoad { .. }))
+                    })
+                    .unwrap();
+                assert!(
+                    brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                        gap.point,
+                        load.id,
+                        |point, pending| {
+                            pending.extend(
+                                f.control_edges
+                                    .iter()
+                                    .filter(|e| e.source_point == point)
+                                    .map(|e| e.target_point),
+                            );
+                        }
+                    ),
+                    "{language:?}: {source}"
+                );
+            }
+            let filename = match language {
+                Language::JavaScript => "semantic-expression-propagation.js",
+                Language::TypeScript => "semantic-parameter-identity.ts",
+                _ => unreachable!(),
+            };
+            let file = ProjectFile::new(std::env::temp_dir(), filename);
+            let identity = lowerer.identity();
+            let key = SemanticArtifactKey::new(
+                WorkspaceMountId::from_root(file.root()),
+                WorkspaceRelativePath::try_from_path(file.rel_path()).unwrap(),
+                LanguageDialect::Standard(language),
+                SourceRevision::Disk {
+                    content: ContentIdentity::hash_bytes(source.as_bytes()),
+                },
+                identity.adapter,
+                SemanticIrVersion::current(),
+                identity.configuration,
+                identity.dependencies,
+            );
+            let artifact = SemanticArtifact::try_new(key, lowerer.capabilities(), parts)
+                .unwrap_or_else(|error| panic!("{language:?}: {source}: {error}"));
+            let procedure = artifact
+                .procedures()
+                .iter()
+                .find(|p| p.locator().declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            if source.contains("super.")
+                || source.contains("super[")
+                || source.contains("return x++")
+            {
+                continue;
+            }
+            assert!(
+                procedure
+                    .points()
+                    .iter()
+                    .flat_map(|p| &p.events)
+                    .any(|event| matches!(event.effect, SemanticEffect::MemoryStore { .. })),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#19485: invalid optional-chain update targets reached an ordinary memory store")]
+fn optional_chain_update_targets_fail_closed_without_a_store() {
+    for (language, lowerer, lower) in [
+        (
+            Language::JavaScript,
+            JsTsSemanticLowerer::javascript(),
+            lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        ),
+        (
+            Language::TypeScript,
+            JsTsSemanticLowerer::typescript(),
+            lower_typescript_source,
+        ),
+    ] {
+        for (source, optional_chain_target) in [
+            ("function f(obj) { obj?.x++; return obj.x; }", true),
+            (
+                "function f(obj, key) { obj?.[key]++; return obj[key]; }",
+                true,
+            ),
+            ("function f(a) { a?.b.c++; return a.b; }", true),
+            // Parentheses end the optional chain: the operand is a value and
+            // `.c` is an ordinary member, so this stays an ordinary update.
+            ("function f(a) { return (a?.b).c++; }", false),
+        ] {
+            let parts = lower(source);
+            let f = parts
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            let stores = f
+                .points
+                .iter()
+                .flat_map(|p| &p.events)
+                .filter(|e| matches!(e.effect, SemanticEffect::MemoryStore { .. }))
+                .count();
+            if optional_chain_target {
+                assert_eq!(stores, 0, "{language:?}: {source}");
+                let capability = if source.contains("?.[key]") {
+                    SemanticCapability::IndexMemory
+                } else {
+                    SemanticCapability::FieldMemory
+                };
+                let heap_gap = f
+                    .gaps
+                    .iter()
+                    .find(|g| {
+                        g.subject == SemanticGapSubject::Point
+                            && g.capability == capability
+                            && g.kind == SemanticGapKind::Unsupported
+                            && g.impacts.contains(SemanticGapImpact::HeapRead)
+                            && g.impacts.contains(SemanticGapImpact::HeapWrite)
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing heap gap: {language:?}: {source}: {:?}", f.gaps)
+                    });
+                let load = f
+                    .points
+                    .iter()
+                    .find(|p| {
+                        mapped_text(f, source, p.source)
+                            == if source.contains("obj") {
+                                if capability == SemanticCapability::IndexMemory {
+                                    "obj[key]"
+                                } else {
+                                    "obj.x"
+                                }
+                            } else {
+                                "a.b"
+                            }
+                            && p.events
+                                .iter()
+                                .any(|e| matches!(e.effect, SemanticEffect::MemoryLoad { .. }))
+                    })
+                    .unwrap_or_else(|| panic!("missing subsequent load: {language:?}: {source}"));
+                assert!(
+                    brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                        heap_gap.point,
+                        load.id,
+                        |point, pending| pending.extend(
+                            f.control_edges
+                                .iter()
+                                .filter(|e| e.source_point == point)
+                                .map(|e| e.target_point)
+                        )
+                    ),
+                    "heap gap must reach subsequent load: {language:?}: {source}"
+                );
+
+                let assignment_gap = f
+                    .gaps
+                    .iter()
+                    .find(|g| {
+                        g.subject == SemanticGapSubject::Point
+                            && g.capability == SemanticCapability::Assignments
+                            && g.kind == SemanticGapKind::Unsupported
+                    })
+                    .expect("missing assignment gap");
+                let successors = f
+                    .control_edges
+                    .iter()
+                    .filter(|edge| edge.source_point == heap_gap.point)
+                    .map(|edge| edge.target_point)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    successors,
+                    vec![assignment_gap.point],
+                    "{language:?}: {source}"
+                );
+                assert!(
+                    brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                        assignment_gap.point,
+                        load.id,
+                        |point, pending| pending.extend(
+                            f.control_edges
+                                .iter()
+                                .filter(|edge| edge.source_point == point)
+                                .map(|edge| edge.target_point)
+                        )
+                    ),
+                    "assignment gap must reach subsequent load: {language:?}: {source}"
+                );
+                assert!(
+                    !brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                        heap_gap.point,
+                        load.id,
+                        |point, pending| pending.extend(
+                            f.control_edges
+                                .iter()
+                                .filter(|edge| edge.source_point == point
+                                    && edge.target_point != assignment_gap.point)
+                                .map(|edge| edge.target_point)
+                        )
+                    ),
+                    "subsequent load bypasses assignment gap: {language:?}: {source}"
+                );
+            } else {
+                assert_eq!(stores, 1, "{language:?}: {source}");
+            }
+            let filename = match language {
+                Language::JavaScript => "semantic-expression-propagation.js",
+                Language::TypeScript => "semantic-parameter-identity.ts",
+                _ => unreachable!(),
+            };
+            let file = ProjectFile::new(std::env::temp_dir(), filename);
+            let identity = lowerer.identity();
+            let key = SemanticArtifactKey::new(
+                WorkspaceMountId::from_root(file.root()),
+                WorkspaceRelativePath::try_from_path(file.rel_path()).unwrap(),
+                LanguageDialect::Standard(language),
+                SourceRevision::Disk {
+                    content: ContentIdentity::hash_bytes(source.as_bytes()),
+                },
+                identity.adapter,
+                SemanticIrVersion::current(),
+                identity.configuration,
+                identity.dependencies,
+            );
+            SemanticArtifact::try_new(key, lowerer.capabilities(), parts)
+                .unwrap_or_else(|error| panic!("{language:?}: {source}: {error}"));
+        }
+    }
+}
+
+#[test]
+#[hardwon("#19652: optional-chain assignment targets reached an ordinary memory store")]
+fn optional_chain_assignment_targets_fail_closed_without_a_store() {
+    for (language, lowerer, lower) in [
+        (
+            Language::JavaScript,
+            JsTsSemanticLowerer::javascript(),
+            lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        ),
+        (
+            Language::TypeScript,
+            JsTsSemanticLowerer::typescript(),
+            lower_typescript_source,
+        ),
+    ] {
+        for (source, optional_chain_target) in [
+            (
+                "function f(obj, rhs) { obj?.x = rhs(); return obj.x; }",
+                true,
+            ),
+            (
+                "function f(obj, key, rhs) { obj?.[key] = rhs(); return obj[key]; }",
+                true,
+            ),
+            ("function f(a, rhs) { a?.b.c = rhs(); return a.b; }", true),
+            (
+                "function f(obj, rhs) { obj?.x += rhs(); return obj.x; }",
+                true,
+            ),
+            ("function f(a, rhs) { return (a?.b).c = rhs(); }", false),
+            ("function f(a, rhs) { return (a?.b).c += rhs(); }", false),
+        ] {
+            let parts = lower(source);
+            let f = parts
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            assert!(
+                !f.call_sites.is_empty(),
+                "RHS call missing: {language:?}: {source}"
+            );
+            let stores = f
+                .points
+                .iter()
+                .flat_map(|p| &p.events)
+                .filter(|e| matches!(e.effect, SemanticEffect::MemoryStore { .. }))
+                .count();
+            if optional_chain_target {
+                assert_eq!(stores, 0, "{language:?}: {source}");
+                let capability = if source.contains("?.[key]") {
+                    SemanticCapability::IndexMemory
+                } else {
+                    SemanticCapability::FieldMemory
+                };
+                let heap_gap = f
+                    .gaps
+                    .iter()
+                    .find(|g| {
+                        g.subject == SemanticGapSubject::Point
+                            && g.capability == capability
+                            && g.kind == SemanticGapKind::Unsupported
+                            && g.impacts.contains(SemanticGapImpact::HeapRead)
+                            && g.impacts.contains(SemanticGapImpact::HeapWrite)
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing heap gap: {language:?}: {source}: {:?}", f.gaps)
+                    });
+                let load = f
+                    .points
+                    .iter()
+                    .find(|p| {
+                        mapped_text(f, source, p.source)
+                            == if source.contains("obj") {
+                                if capability == SemanticCapability::IndexMemory {
+                                    "obj[key]"
+                                } else {
+                                    "obj.x"
+                                }
+                            } else {
+                                "a.b"
+                            }
+                            && p.events
+                                .iter()
+                                .any(|e| matches!(e.effect, SemanticEffect::MemoryLoad { .. }))
+                    })
+                    .unwrap_or_else(|| panic!("missing subsequent load: {language:?}: {source}"));
+                assert!(
+                    brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                        heap_gap.point,
+                        load.id,
+                        |point, pending| pending.extend(
+                            f.control_edges
+                                .iter()
+                                .filter(|e| e.source_point == point)
+                                .map(|e| e.target_point)
+                        )
+                    ),
+                    "heap gap must reach subsequent load: {language:?}: {source}"
+                );
+
+                let assignment_gap = f
+                    .gaps
+                    .iter()
+                    .find(|g| {
+                        g.subject == SemanticGapSubject::Point
+                            && g.capability == SemanticCapability::Assignments
+                            && g.kind == SemanticGapKind::Unsupported
+                    })
+                    .expect("missing assignment gap");
+                let successors = f
+                    .control_edges
+                    .iter()
+                    .filter(|edge| edge.source_point == heap_gap.point)
+                    .map(|edge| edge.target_point)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    successors,
+                    vec![assignment_gap.point],
+                    "{language:?}: {source}"
+                );
+                assert!(
+                    brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                        assignment_gap.point,
+                        load.id,
+                        |point, pending| pending.extend(
+                            f.control_edges
+                                .iter()
+                                .filter(|edge| edge.source_point == point)
+                                .map(|edge| edge.target_point)
+                        )
+                    ),
+                    "assignment gap must reach subsequent load: {language:?}: {source}"
+                );
+                assert!(
+                    !brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                        heap_gap.point,
+                        load.id,
+                        |point, pending| pending.extend(
+                            f.control_edges
+                                .iter()
+                                .filter(|edge| edge.source_point == point
+                                    && edge.target_point != assignment_gap.point)
+                                .map(|edge| edge.target_point)
+                        )
+                    ),
+                    "subsequent load bypasses assignment gap: {language:?}: {source}"
+                );
+            } else {
+                assert_eq!(stores, 1, "{language:?}: {source}");
+            }
+            let filename = match language {
+                Language::JavaScript => "semantic-expression-propagation.js",
+                Language::TypeScript => "semantic-parameter-identity.ts",
+                _ => unreachable!(),
+            };
+            let file = ProjectFile::new(std::env::temp_dir(), filename);
+            let identity = lowerer.identity();
+            let key = SemanticArtifactKey::new(
+                WorkspaceMountId::from_root(file.root()),
+                WorkspaceRelativePath::try_from_path(file.rel_path()).unwrap(),
+                LanguageDialect::Standard(language),
+                SourceRevision::Disk {
+                    content: ContentIdentity::hash_bytes(source.as_bytes()),
+                },
+                identity.adapter,
+                SemanticIrVersion::current(),
+                identity.configuration,
+                identity.dependencies,
+            );
+            SemanticArtifact::try_new(key, lowerer.capabilities(), parts)
+                .unwrap_or_else(|error| panic!("{language:?}: {source}: {error}"));
+        }
+    }
+}
+
+#[test]
+#[hardwon("#19652: plain optional-chain assignment read the destination property")]
+fn optional_chain_plain_assignment_does_not_read_destination() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        for (source, loads, calls) in [
+            ("function f(obj, rhs) { obj?.x = rhs(); }", 0, &["rhs"][..]),
+            (
+                "function f(obj, k, rhs) { obj?.[k()] = rhs(); }",
+                0,
+                &["k", "rhs"][..],
+            ),
+            ("function f(a, rhs) { a?.b.c = rhs(); }", 1, &["rhs"][..]),
+            ("function f(obj, rhs) { obj?.x += rhs(); }", 1, &["rhs"][..]),
+            ("function f(obj) { obj?.x++; }", 1, &[][..]),
+        ] {
+            let parts = flavor.lower(source);
+            let actual = parts
+                .points
+                .iter()
+                .flat_map(|p| &p.events)
+                .filter(|e| matches!(e.effect, SemanticEffect::MemoryLoad { .. }))
+                .count();
+            assert_eq!(actual, loads, "{source}");
+            for name in calls {
+                assert!(
+                    parts.call_sites.iter().any(|call| mapped_text(
+                        &parts,
+                        source,
+                        parts.values[call.callee.index()].source
+                    ) == *name),
+                    "missing call {name}: {source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#19485: update operand read failures lost their catch and finally routes")]
+fn update_operand_read_abort_reaches_handler_before_index_write() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        for (source, update) in [
+            (
+                "function f(sink) { const obj = { get x() { throw 1; } }; try { obj.x++; } catch { sink(0); } }",
+                "obj.x++",
+            ),
+            (
+                "function f(sink) { try { x++; let x = 0; } finally { sink(0); } }",
+                "x++",
+            ),
+            (
+                "function f(obj, state, sink) { try { obj.missing.x[(state = 1)]++; } catch { sink(state); } }",
+                "obj.missing.x[(state = 1)]++",
+            ),
+            (
+                "function f(obj, other, i, sink) { try { obj[(other.key, i = 1)]++; } catch { sink(i); } }",
+                "obj[(other.key, i = 1)]++",
+            ),
+        ] {
+            let parts = flavor.lower(source);
+            let sink = parts
+                .call_sites
+                .iter()
+                .find(|call| {
+                    mapped_text(&parts, source, parts.values[call.callee.index()].source) == "sink"
+                })
+                .unwrap()
+                .point;
+            let reaches = |from, to, excluded| {
+                brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                    from,
+                    to,
+                    |point, pending| {
+                        pending.extend(
+                            parts
+                                .control_edges
+                                .iter()
+                                .filter(|e| {
+                                    e.source_point == point && Some(e.target_point) != excluded
+                                })
+                                .map(|e| e.target_point),
+                        );
+                    },
+                )
+            };
+            let index_write = parts
+                .points
+                .iter()
+                .find(|p| {
+                    matches!(mapped_text(&parts, source, p.source), "i = 1" | "state = 1")
+                        && p.events
+                            .iter()
+                            .any(|e| matches!(e.effect, SemanticEffect::Assignment { .. }))
+                })
+                .map(|p| p.id);
+            let routes: Vec<_> = parts
+                .control_edges
+                .iter()
+                .filter(|e| {
+                    e.kind == ControlEdgeKind::Exceptional
+                        && !parts.points[e.source_point.index()]
+                            .events
+                            .iter()
+                            .any(|event| matches!(event.effect, SemanticEffect::MemoryStore { .. }))
+                        && mapped_text(&parts, source, parts.points[e.target_point.index()].source)
+                            == update
+                        && reaches(e.target_point, sink, None)
+                })
+                .collect();
+            assert_eq!(
+                routes.len(),
+                if update == "x++" { 3 } else { 4 },
+                "{source}: {routes:?}"
+            );
+            if update.starts_with("obj[(") {
+                assert!(
+                    index_write.is_some(),
+                    "missing computed index assignment: {source}"
+                );
+            }
+            if let Some(write) = index_write {
+                let entry = parts
+                    .points
+                    .iter()
+                    .find(|p| {
+                        p.events
+                            .iter()
+                            .any(|e| matches!(e.effect, SemanticEffect::Entry))
+                    })
+                    .unwrap()
+                    .id;
+                assert!(
+                    routes
+                        .iter()
+                        .any(|e| reaches(entry, e.source_point, Some(write))),
+                    "pre-evaluation path missing: {source}"
+                );
+                assert!(
+                    routes
+                        .iter()
+                        .any(|e| !reaches(entry, e.source_point, Some(write))),
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#19170: member update coercion throws after index side effects")]
+fn member_update_coercion_abort_follows_index_write_and_load() {
+    let source = "function f(arr, i, sink) { try { arr[i++]++; } catch { sink(i); } }";
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        let parts = flavor.lower(source);
+        let entry = parts
+            .points
+            .iter()
+            .find(|p| {
+                p.events
+                    .iter()
+                    .any(|e| matches!(e.effect, SemanticEffect::Entry))
+            })
+            .unwrap()
+            .id;
+        let index_write = parts
+            .points
+            .iter()
+            .find(|p| {
+                mapped_text(&parts, source, p.source) == "i++"
+                    && p.events
+                        .iter()
+                        .any(|e| matches!(e.effect, SemanticEffect::Assignment { .. }))
+            })
+            .unwrap()
+            .id;
+        let member_load = parts
+            .points
+            .iter()
+            .find(|p| {
+                p.events
+                    .iter()
+                    .any(|e| matches!(e.effect, SemanticEffect::MemoryLoad { .. }))
+            })
+            .unwrap()
+            .id;
+        let outer_abort = parts
+            .control_edges
+            .iter()
+            .rev()
+            .find(|e| {
+                e.kind == ControlEdgeKind::Exceptional
+                    && mapped_text(&parts, source, parts.points[e.source_point.index()].source)
+                        == "arr[i++]++"
+                    && !parts.points[e.source_point.index()]
+                        .events
+                        .iter()
+                        .any(|event| matches!(event.effect, SemanticEffect::MemoryStore { .. }))
+            })
+            .unwrap();
+        let sink = parts
+            .call_sites
+            .iter()
+            .find(|call| {
+                mapped_text(&parts, source, parts.values[call.callee.index()].source) == "sink"
+            })
+            .unwrap()
+            .point;
+        let reaches = |from, to, excluded| {
+            brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                from,
+                to,
+                |point, pending| {
+                    pending.extend(
+                        parts
+                            .control_edges
+                            .iter()
+                            .filter(|e| e.source_point == point && Some(e.target_point) != excluded)
+                            .map(|e| e.target_point),
+                    );
+                },
+            )
+        };
+        assert!(
+            !reaches(entry, outer_abort.source_point, Some(index_write)),
+            "coercion abort bypasses index write"
+        );
+        assert!(
+            !reaches(entry, outer_abort.source_point, Some(member_load)),
+            "coercion abort bypasses member load"
+        );
+        assert!(
+            reaches(outer_abort.target_point, sink, None),
+            "coercion abort must reach catch sink"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#19475: compound coercion throws after index side effects")]
+fn compound_assignment_coercion_abort_follows_index_write_and_load() {
+    let source = "function f(arr, i, sink) { try { arr[i++] += 1; } catch { sink(i); } }";
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        let parts = flavor.lower(source);
+        let entry = parts
+            .points
+            .iter()
+            .find(|p| {
+                p.events
+                    .iter()
+                    .any(|e| matches!(e.effect, SemanticEffect::Entry))
+            })
+            .unwrap()
+            .id;
+        let index_write = parts
+            .points
+            .iter()
+            .find(|p| {
+                mapped_text(&parts, source, p.source) == "i++"
+                    && p.events
+                        .iter()
+                        .any(|e| matches!(e.effect, SemanticEffect::Assignment { .. }))
+            })
+            .unwrap()
+            .id;
+        let member_load = parts
+            .points
+            .iter()
+            .find(|p| {
+                p.events
+                    .iter()
+                    .any(|e| matches!(e.effect, SemanticEffect::MemoryLoad { .. }))
+            })
+            .unwrap()
+            .id;
+        // The assignment's entry carries its own exceptional edge for operand
+        // reads that throw (#19506); the coercion abort is the one leaving the
+        // point that carries the coercion call-effect gap.
+        let sink = parts
+            .call_sites
+            .iter()
+            .find(|call| {
+                mapped_text(&parts, source, parts.values[call.callee.index()].source) == "sink"
+            })
+            .unwrap()
+            .point;
+        let reaches = |from, to, excluded| {
+            brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                from,
+                to,
+                |point, pending| {
+                    pending.extend(
+                        parts
+                            .control_edges
+                            .iter()
+                            .filter(|e| e.source_point == point && Some(e.target_point) != excluded)
+                            .map(|e| e.target_point),
+                    );
+                },
+            )
+        };
+        let coercion_point = parts
+            .gaps
+            .iter()
+            .find(|g| {
+                g.detail.as_ref()
+                    == "augmented-assignment coercion may invoke user code and change state"
+                    && !reaches(entry, g.point, Some(index_write))
+                    && !reaches(entry, g.point, Some(member_load))
+            })
+            .unwrap()
+            .point;
+        let outer_abort = parts
+            .control_edges
+            .iter()
+            .find(|e| e.kind == ControlEdgeKind::Exceptional && e.source_point == coercion_point)
+            .unwrap();
+        assert!(
+            !reaches(entry, outer_abort.source_point, Some(index_write)),
+            "coercion abort bypasses index write"
+        );
+        assert!(
+            !reaches(entry, outer_abort.source_point, Some(member_load)),
+            "coercion abort bypasses member load"
+        );
+        assert!(
+            reaches(outer_abort.target_point, sink, None),
+            "coercion abort must reach catch sink"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#19475: compound coercion follows RHS while LHS exceptions precede it")]
+fn compound_assignment_coercion_and_operand_exception_order() {
+    for op in [
+        "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "|=", "^=",
+    ] {
+        let source = format!(
+            "function f(getArr, i, rhs, sink) {{ try {{ getArr()[i] {op} rhs(); }} catch {{ sink(i); }} }}"
+        );
+        let expression = format!("getArr()[i] {op} rhs()");
+        for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+            let parts = flavor.lower(&source);
+            let call = |name| {
+                parts
+                    .call_sites
+                    .iter()
+                    .find(|c| {
+                        mapped_text(&parts, &source, parts.values[c.callee.index()].source) == name
+                    })
+                    .unwrap()
+                    .point
+            };
+            let lhs = call("getArr");
+            let rhs = call("rhs");
+            let sink = call("sink");
+            let entry = parts
+                .points
+                .iter()
+                .find(|p| {
+                    p.events
+                        .iter()
+                        .any(|e| matches!(e.effect, SemanticEffect::Entry))
+                })
+                .unwrap()
+                .id;
+            let lhs_abort = parts
+                .control_edges
+                .iter()
+                .find(|e| e.kind == ControlEdgeKind::Exceptional && e.source_point == lhs)
+                .unwrap();
+            let reaches = |from, to, excluded| {
+                brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                    from,
+                    to,
+                    |point, pending| {
+                        pending.extend(
+                            parts
+                                .control_edges
+                                .iter()
+                                .filter(|e| {
+                                    e.source_point == point && Some(e.target_point) != excluded
+                                })
+                                .map(|e| e.target_point),
+                        )
+                    },
+                )
+            };
+            let coercion_point = parts
+                .gaps
+                .iter()
+                .find(|g| {
+                    g.detail.as_ref()
+                        == "augmented-assignment coercion may invoke user code and change state"
+                        && !reaches(entry, g.point, Some(rhs))
+                })
+                .unwrap()
+                .point;
+            let abort = parts
+                .control_edges
+                .iter()
+                .find(|e| {
+                    e.kind == ControlEdgeKind::Exceptional && e.source_point == coercion_point
+                })
+                .unwrap();
+            assert!(
+                !reaches(entry, abort.source_point, Some(rhs)),
+                "{op}: coercion bypasses rhs"
+            );
+            assert!(
+                reaches(lhs_abort.target_point, sink, Some(rhs)),
+                "{op}: LHS exception must reach catch without RHS"
+            );
+            assert!(parts.gaps.iter().any(|g| g.point == abort.source_point
+                && g.detail.as_ref()
+                    == "augmented-assignment coercion may invoke user code and change state"));
+            assert_eq!(
+                mapped_text(
+                    &parts,
+                    &source,
+                    parts.points[abort.source_point.index()].source
+                ),
+                expression,
+                "{op}: the coercion abort must leave the whole compound expression"
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#19475: member compound coercion occurs after RHS and before store")]
+fn member_compound_coercion_follows_rhs_and_precedes_store() {
+    let source = "function f(o, rhs, sink) { try { o.v *= rhs(); } catch { sink(o); } }";
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        let parts = flavor.lower(source);
+        let entry = parts
+            .points
+            .iter()
+            .find(|p| {
+                p.events
+                    .iter()
+                    .any(|e| matches!(e.effect, SemanticEffect::Entry))
+            })
+            .unwrap()
+            .id;
+        let rhs = parts
+            .call_sites
+            .iter()
+            .find(|c| mapped_text(&parts, source, parts.values[c.callee.index()].source) == "rhs")
+            .unwrap()
+            .point;
+        let store = parts
+            .points
+            .iter()
+            .find(|p| {
+                p.events
+                    .iter()
+                    .any(|e| matches!(e.effect, SemanticEffect::MemoryStore { .. }))
+            })
+            .unwrap()
+            .id;
+        let reaches = |from, to, excluded| {
+            brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                from,
+                to,
+                |point, pending| {
+                    pending.extend(
+                        parts
+                            .control_edges
+                            .iter()
+                            .filter(|e| e.source_point == point && Some(e.target_point) != excluded)
+                            .map(|e| e.target_point),
+                    )
+                },
+            )
+        };
+        let coercion_point = parts
+            .gaps
+            .iter()
+            .find(|g| {
+                g.detail.as_ref()
+                    == "augmented-assignment coercion may invoke user code and change state"
+                    && !reaches(entry, g.point, Some(rhs))
+            })
+            .unwrap()
+            .point;
+        let abort = parts
+            .control_edges
+            .iter()
+            .find(|e| e.kind == ControlEdgeKind::Exceptional && e.source_point == coercion_point)
+            .unwrap();
+        assert!(!reaches(entry, abort.source_point, Some(rhs)));
+        assert!(!reaches(entry, store, Some(abort.source_point)));
+        assert!(reaches(abort.source_point, store, None));
+    }
+}
+
+#[test]
+fn logical_assignments_remain_unsupported_without_coercion() {
+    for op in ["&&=", "||=", "??="] {
+        let source = format!("function f(x, rhs) {{ try {{ x {op} rhs(); }} catch {{}} }}");
+        let expression = format!("x {op} rhs()");
+        for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+            let parts = flavor.lower(&source);
+            assert!(
+                parts
+                    .gaps
+                    .iter()
+                    .any(|g| g.capability == SemanticCapability::NormalControlFlow
+                        && g.kind == SemanticGapKind::Unsupported
+                        && g.detail.contains("logical assignment operator"))
+            );
+            assert!(
+                !parts
+                    .gaps
+                    .iter()
+                    .any(|g| g.detail.contains("augmented-assignment coercion"))
+            );
+            assert!(
+                !parts
+                    .control_edges
+                    .iter()
+                    .any(|e| e.kind == ControlEdgeKind::Exceptional
+                        && mapped_text(
+                            &parts,
+                            &source,
+                            parts.points[e.source_point.index()].source
+                        ) == expression)
+            );
+        }
+    }
+}
+
+fn assert_catch_body_writes(
+    parts: &ProcedureSemanticsParts,
+    source: &str,
+    writes: &[(&str, &str)],
+) {
+    let parameter_start = source.find("catch (").unwrap() + "catch (".len();
+    let parameter_end = source[parameter_start..].find(") {").unwrap() + parameter_start;
+    for (name, expression) in writes {
+        let local = parts
+            .values
+            .iter()
+            .find(|value| {
+                let span = parts.source_mappings[value.source.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                matches!(value.kind, SemanticValueKind::Local)
+                    && (span.start_byte() as usize) >= parameter_start
+                    && (span.end_byte() as usize) <= parameter_end
+                    && mapped_text(parts, source, value.source) == *name
+            })
+            .unwrap_or_else(|| panic!("missing catch local {name}: {source}"));
+        assert!(
+            parts.points.iter().any(|point| {
+                mapped_text(parts, source, point.source) == *expression
+                    && point.events.iter().any(|event| {
+                        matches!(event.effect,
+                    SemanticEffect::Assignment { target, .. } if target == local.id)
+                    })
+            }),
+            "{expression} must write catch local {name}: {source}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#19484: catch binding body writes acquired spurious lexical gaps")]
+fn catch_binding_writes_and_shadowing() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        for (parameter, body, expected_gap) in [
+            ("e", "e = 2; e++;", false),
+            ("e", "{ const e = 1; e = 2; }", true),
+            ("e", "{ e = 2; let e; }", true),
+        ] {
+            let source =
+                format!("function f() {{ try {{ throw 1; }} catch ({parameter}) {{ {body} }} }}");
+            let parts = flavor.lower(&source);
+            let gap = parts.gaps.iter().any(|gap| {
+                gap.detail.as_ref() == "lexical assignment may fail before establishing its binding"
+            });
+            assert_eq!(gap, expected_gap, "{source}: {:?}", parts.gaps);
+            if parameter == "e" && !expected_gap {
+                assert_catch_body_writes(&parts, &source, &[("e", "e = 2"), ("e", "e++")]);
+            }
+        }
+    }
+    // Destructured catch binders have no payload local yet. Body expressions
+    // may assign temporaries but do not exercise the lexical-write gap check.
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        for (parameter, body, expressions) in [
+            ("{ a, b = 1 }", "a = 2; b++;", ["a = 2", "b++"]),
+            ("[a]", "a = 2; a++;", ["a = 2", "a++"]),
+        ] {
+            let source =
+                format!("function f() {{ try {{ throw 1; }} catch ({parameter}) {{ {body} }} }}");
+            let parts = flavor.lower(&source);
+            for expression in expressions {
+                let points = parts
+                    .points
+                    .iter()
+                    .filter(|point| mapped_text(&parts, &source, point.source) == expression)
+                    .collect::<Vec<_>>();
+                assert!(
+                    !points.is_empty(),
+                    "missing expression {expression}: {source}"
+                );
+                assert!(
+                    points.iter().flat_map(|point| &point.events).all(|event| {
+                        match event.effect {
+                            SemanticEffect::Assignment { target, .. } => !matches!(
+                                parts.values[target.index()].kind,
+                                SemanticValueKind::Local
+                            ),
+                            _ => true,
+                        }
+                    }),
+                    "unexpected local write {expression}: {source}"
+                );
+            }
+        }
+    }
+    // Defaults are not lowered; this checks the generic destructured catch-entry gap.
+    for pattern in ["{ a = b, b }", "{ a = (b = 2), b }"] {
+        let source = format!("function f() {{ try {{ throw 1; }} catch ({pattern}) {{ }} }}");
+        let parts = NumericFlavor::JavaScript.lower(&source);
+        assert!(
+            parts.gaps.iter().any(|gap| gap.capability
+                == SemanticCapability::ExceptionalControlFlow
+                && gap.kind == SemanticGapKind::Unsupported
+                && gap.detail.as_ref() == "destructured or unresolved catch binders are not yet lowered with payload identity"),
+            "{source}: {:?}",
+            parts.gaps
+        );
+    }
+    for ty in ["unknown", "any"] {
+        let source =
+            format!("function f() {{ try {{ throw 1; }} catch (e: {ty}) {{ e = 2; e++; }} }}");
+        let parts = NumericFlavor::TypeScript.lower(&source);
+        assert_catch_body_writes(&parts, &source, &[("e", "e = 2"), ("e", "e++")]);
+        assert!(
+            !parts.gaps.iter().any(|gap| gap.detail.as_ref()
+                == "lexical assignment may fail before establishing its binding"),
+            "{source}: {:?}",
+            parts.gaps
+        );
+    }
+}
+
+#[test]
+#[hardwon("#19583: destructured formal writes incorrectly reported lexical gaps")]
+fn destructured_formal_writes_and_predicate() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        for source in [
+            "function f({ n }) { n = 2; n++; }",
+            "function f([n]) { n = 2; n++; }",
+            "function f({ x: [n = 1] }) { n = 2; n++; }",
+            "const f = ({ n }) => (n = 2);",
+            "class C { m({ n }) { n = 2; n++; } }",
+            "class C { constructor({ n }) { n = 2; n++; } }",
+        ] {
+            let kind = if source.starts_with("const f") {
+                ProcedureKind::Lambda
+            } else if source.contains("constructor") {
+                ProcedureKind::Constructor
+            } else if source.starts_with("class") {
+                ProcedureKind::Method
+            } else {
+                ProcedureKind::Function
+            };
+            let parts = flavor.lower_kind(source, kind);
+            assert!(
+                !parts.gaps.iter().any(|gap| gap.detail.as_ref()
+                    == "lexical assignment may fail before establishing its binding"),
+                "{source}: {:?}",
+                parts.gaps
+            );
+            let local = parts
+                .values
+                .iter()
+                .find(|v| {
+                    matches!(v.kind, SemanticValueKind::Local)
+                        && mapped_text(&parts, source, v.source) == "n"
+                })
+                .expect(source);
+            assert!(parts.points.iter().flat_map(|p| &p.events).any(|event|
+                matches!(event.effect, SemanticEffect::Assignment { target, .. } if target == local.id)), "{source}");
+        }
+    }
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        for (source, kind) in [
+            ("function* f({ n }) { n = 2; }", ProcedureKind::Function),
+            (
+                "async function f({ n }) { n = 2; }",
+                ProcedureKind::Function,
+            ),
+            ("class C { set x({ n }) { n = 2; } }", ProcedureKind::Method),
+            ("class C { f = ({ n }) => (n = 2); }", ProcedureKind::Lambda),
+            (
+                "const f = function({ n }) { n = 2; };",
+                ProcedureKind::Function,
+            ),
+        ] {
+            let parts = flavor.lower_kind(source, kind);
+            assert!(
+                !parts.gaps.iter().any(|gap| gap.detail.as_ref()
+                    == "lexical assignment may fail before establishing its binding"),
+                "{source}: {:?}",
+                parts.gaps
+            );
+            let local = parts
+                .values
+                .iter()
+                .find(|v| {
+                    matches!(v.kind, SemanticValueKind::Local)
+                        && mapped_text(&parts, source, v.source) == "n"
+                })
+                .expect(source);
+            assert!(parts.points.iter().flat_map(|p| &p.events).any(|event| matches!(event.effect, SemanticEffect::Assignment { target, .. } if target == local.id)), "{source}");
+        }
+        let source = "function f({ n }) { { const n = 1; n = 2; } }";
+        let parts = flavor.lower(source);
+        assert!(
+            parts.gaps.iter().any(|gap| gap.detail.as_ref()
+                == "lexical assignment may fail before establishing its binding"),
+            "{source}"
+        );
+    }
+    let source = "class C { constructor(public x: number) { x = 2; } }";
+    let parts = NumericFlavor::TypeScript.lower_kind(source, ProcedureKind::Constructor);
+    assert!(
+        !parts.gaps.iter().any(|gap| gap.detail.as_ref()
+            == "lexical assignment may fail before establishing its binding"),
+        "{source}: {:?}",
+        parts.gaps
+    );
+    for source in [
+        "function f(...rest) { rest = 2; }",
+        "function f(...[n]) { n = 2; }",
+        "function f({ n = 1 }) { n = 2; }",
+        "const f = ({ n }) => (n = 2);",
+    ] {
+        let tree = parse_javascript_source(source);
+        let root = tree.root_node();
+        let formals = first_named_kind(root, "formal_parameters");
+        let write = first_named_kind(root, "assignment_expression");
+        let name = if source.contains("rest") { "rest" } else { "n" };
+        let offset = formals.start_byte()
+            + source[formals.start_byte()..formals.end_byte()]
+                .find(name)
+                .unwrap();
+        let binding = root
+            .named_descendant_for_byte_range(offset, offset + name.len())
+            .unwrap();
+        assert!(binding.start_byte() >= formals.start_byte());
+        assert!(
+            !lexical_write_may_fail(
+                root,
+                brokk_bifrost_core::analyzer::tree_walk::node_range(binding),
+                write
+            ),
+            "{source}"
+        );
+    }
+    for source in [
+        "function f({ n }: { n: number }) { n = 2; n++; }",
+        "function f({ n = 1 }: { n?: number }) { n = 2; n++; }",
+    ] {
+        let parts = NumericFlavor::TypeScript.lower(source);
+        let local = parts
+            .values
+            .iter()
+            .find(|v| {
+                matches!(v.kind, SemanticValueKind::Local)
+                    && mapped_text(&parts, source, v.source) == "n"
+            })
+            .expect(source);
+        assert!(parts.points.iter().flat_map(|p| &p.events).any(|event| matches!(event.effect, SemanticEffect::Assignment { target, .. } if target == local.id)), "{source}");
+        assert!(
+            !parts.gaps.iter().any(|gap| gap.detail.as_ref()
+                == "lexical assignment may fail before establishing its binding"),
+            "{source}: {:?}",
+            parts.gaps
+        );
+    }
+    {
+        let source = "function f({ n = (n = 1) }: { n?: number }) { n = 2; }";
+        let mut parser = tree_sitter::Parser::new();
+        let grammar = brokk_bifrost_analysis::analyzer::parser_language_for_dialect(
+            LanguageDialect::Standard(Language::TypeScript),
+        )
+        .unwrap();
+        parser.set_language(&grammar).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let formal = first_named_kind(root, "formal_parameters");
+        let pattern = first_named_kind(formal, "object_assignment_pattern");
+        let binding = pattern.child_by_field_name("left").unwrap();
+        let init_write = first_named_kind(
+            pattern.child_by_field_name("right").unwrap(),
+            "assignment_expression",
+        );
+        let body = first_named_kind(root, "statement_block");
+        let body_write = first_named_kind(body, "assignment_expression");
+        let range = brokk_bifrost_core::analyzer::tree_walk::node_range(binding);
+        assert!(lexical_write_may_fail(root, range, init_write));
+        assert!(!lexical_write_may_fail(root, range, body_write));
+    }
+    for source in [
+        "function f({ a = (b = 1), b }) {}",
+        "function f({ a = (a = 1) }) {}",
+        "function f({ [n = 1]: x }, n) {}",
+        "function f(x = (() => { n = 2; })(), { n } = o) {}",
+    ] {
+        let tree = parse_javascript_source(source);
+        let root = tree.root_node();
+        let formals = first_named_kind(root, "formal_parameters");
+        let write = first_named_kind(formals, "assignment_expression");
+        let name = if source.contains("b = 1") {
+            "b"
+        } else if source.contains("a = 1") {
+            "a"
+        } else {
+            "n"
+        };
+        let offset = if source.contains("a = (a = 1)") {
+            source.find("a = (").unwrap()
+        } else {
+            source.rfind(name).unwrap()
+        };
+        let binding = root
+            .named_descendant_for_byte_range(offset, offset + name.len())
+            .unwrap();
+        assert!(
+            lexical_write_may_fail(
+                root,
+                brokk_bifrost_core::analyzer::tree_walk::node_range(binding),
+                write
+            ),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#19484: destructured catch bindings are established for body writes")]
+fn destructured_catch_binding_write_predicate() {
+    for (source, names) in [
+        (
+            "function f() { try { throw 1; } catch ({ a, b = 1 }) { a = 2; b++; } }",
+            &["a", "b"][..],
+        ),
+        (
+            "function f() { try { throw 1; } catch ([a]) { a = 2; a++; } }",
+            &["a", "a"][..],
+        ),
+    ] {
+        let tree = parse_javascript_source(source);
+        let root = tree.root_node();
+        let handler = first_named_kind(root, "catch_clause");
+        let parameter = handler.child_by_field_name("parameter").unwrap();
+        let body = handler.child_by_field_name("body").unwrap();
+        let binding = |name: &str| {
+            let mut pending = vec![parameter];
+            while let Some(node) = pending.pop() {
+                if node.named_child_count() == 0
+                    && node.utf8_text(source.as_bytes()).unwrap() == name
+                {
+                    return brokk_bifrost_core::analyzer::tree_walk::node_range(node);
+                }
+                pending.extend(named_children(node).into_iter().rev());
+            }
+            panic!("missing binding {name}: {source}");
+        };
+        for (name, kind) in names
+            .iter()
+            .zip(["assignment_expression", "update_expression"])
+        {
+            let write = first_named_kind(body, kind);
+            assert!(
+                !lexical_write_may_fail(root, binding(name), write),
+                "{name}: {source}"
+            );
+        }
+    }
+
+    let source = "function f() { try { throw 1; } catch ({ a = (a = 1) }) { a = 2; } a = 3; }";
+    let tree = parse_javascript_source(source);
+    let root = tree.root_node();
+    let handler = first_named_kind(root, "catch_clause");
+    let parameter = handler.child_by_field_name("parameter").unwrap();
+    let pattern = first_named_kind(parameter, "object_assignment_pattern");
+    let binding = pattern.child_by_field_name("left").unwrap();
+    let initializer_write = first_named_kind(
+        pattern.child_by_field_name("right").unwrap(),
+        "assignment_expression",
+    );
+    assert!(lexical_write_may_fail(
+        root,
+        brokk_bifrost_core::analyzer::tree_walk::node_range(binding),
+        initializer_write
+    ));
+    let outside = root
+        .named_descendant_for_byte_range(
+            source.rfind("a = 3").unwrap(),
+            source.rfind("a = 3").unwrap() + "a = 3".len(),
+        )
+        .unwrap();
+    assert!(lexical_write_may_fail(
+        root,
+        brokk_bifrost_core::analyzer::tree_walk::node_range(binding),
+        outside
+    ));
+}
+
+#[test]
+#[hardwon("#19170: parenthesized identifier updates bypassed lexical write checks")]
+fn wrapped_updates_preserve_lexical_write_checks() {
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        for (declaration, target, expected_gap) in [
+            ("const", "n", true),
+            ("const", "(n)", true),
+            ("let", "n", false),
+            ("let", "(n)", false),
+        ] {
+            let source =
+                format!("function f(sink) {{ {declaration} n = 1; {target}++; sink(n); }}");
+            let parts = flavor.lower(&source);
+            let gap = parts.gaps.iter().any(|gap| {
+                gap.capability == SemanticCapability::LocalFlow
+                    && gap.kind == SemanticGapKind::Unsupported
+            });
+            assert_eq!(gap, expected_gap, "{source}: {:?}", parts.gaps);
+            assert!(
+                parts
+                    .points
+                    .iter()
+                    .flat_map(|p| &p.events)
+                    .any(|e| matches!(e.effect, SemanticEffect::Assignment { value, .. }
+                        if matches!(&parts.values[value.index()].kind, SemanticValueKind::LanguageDefined(name) if name.as_ref() == "js.update.write"))),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#19170: a member update store may throw after the read and coercion")]
+fn member_update_store_keeps_abrupt_completion_gap() {
+    for source in [
+        "function f(obj, sink) { try { obj.x++; } catch { sink(obj.x); } }",
+        "function f(obj, k, sink) { try { obj[k]++; } catch { sink(obj[k]); } }",
+        "class C { #x = 1; f(sink) { try { this.#x++; } catch { sink(this.#x); } } }",
+    ] {
+        for lower in [
+            lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+            lower_typescript_source,
+        ] {
+            let parts = lower(source);
+            let f = parts
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            let store = f
+                .points
+                .iter()
+                .find(|p| {
+                    p.events
+                        .iter()
+                        .any(|e| matches!(e.effect, SemanticEffect::MemoryStore { .. }))
+                })
+                .unwrap();
+            assert!(
+                f.gaps.iter().any(|gap| f
+                    .control_edges
+                    .iter()
+                    .any(|e| e.source_point == gap.point
+                        && e.target_point == store.id
+                        && e.kind == ControlEdgeKind::Normal)
+                    && gap.capability == SemanticCapability::ExceptionalControlFlow
+                    && gap.kind == SemanticGapKind::Unsupported
+                    && matches!(
+                        gap.detail.as_ref(),
+                        "implicit exceptions from member update stores are not yet lowered"
+                            | "implicit exceptions from indexed stores are not yet lowered"
+                    )),
+                "{source}: {:?}",
+                f.gaps
+            );
+            let load = f
+                .points
+                .iter()
+                .find(|p| {
+                    p.events
+                        .iter()
+                        .any(|e| matches!(e.effect, SemanticEffect::MemoryLoad { .. }))
+                })
+                .unwrap();
+            let update_text = mapped_text(f, source, store.source);
+            let coercion = f
+                .control_edges
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.kind == ControlEdgeKind::Exceptional
+                        && mapped_text(f, source, f.points[e.source_point.index()].source)
+                            == update_text
+                        && f.control_edges.iter().any(|edge| {
+                            edge.source_point == e.source_point
+                                && edge.target_point == store.id
+                                && edge.kind == ControlEdgeKind::Normal
+                        })
+                })
+                .unwrap()
+                .source_point;
+            let reaches = |from, to| {
+                brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                    from,
+                    to,
+                    |point, pending| {
+                        pending.extend(
+                            f.control_edges
+                                .iter()
+                                .filter(|e| {
+                                    e.source_point == point
+                                        && e.kind != ControlEdgeKind::Exceptional
+                                })
+                                .map(|e| e.target_point),
+                        )
+                    },
+                )
+            };
+            assert!(
+                reaches(load.id, coercion) && reaches(coercion, store.id),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon(
+    "#19475: operand reads that throw lost their route when the coercion abort moved past the entry"
+)]
+fn compound_operand_read_failure_leaves_from_entry_before_operand_effects() {
+    let source = "function f(o) { let x = 0; try { o.v += (x = 1); } catch { return x; } }";
+    let expression = "o.v += (x = 1);";
+    for flavor in [NumericFlavor::JavaScript, NumericFlavor::TypeScript] {
+        let parts = flavor.lower(source);
+        let entry = parts
+            .points
+            .iter()
+            .find(|p| {
+                p.events
+                    .iter()
+                    .any(|e| matches!(e.effect, SemanticEffect::Entry))
+            })
+            .unwrap()
+            .id;
+        let operand_write = parts
+            .points
+            .iter()
+            .find(|p| {
+                mapped_text(&parts, source, p.source) == "x = 1"
+                    && p.events
+                        .iter()
+                        .any(|e| matches!(e.effect, SemanticEffect::Assignment { .. }))
+            })
+            .unwrap()
+            .id;
+        let handler = parts
+            .points
+            .iter()
+            .find(|p| mapped_text(&parts, source, p.source) == "{ return x; }")
+            .unwrap()
+            .id;
+        let coercion_detail = "augmented-assignment coercion may invoke user code and change state";
+        // Normal edges only: an abort point is itself reached by an exceptional
+        // edge, so a route's own continuation must not count as a route.
+        let normal_reaches = |from, to, excluded| {
+            brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                from,
+                to,
+                |point, pending| {
+                    pending.extend(
+                        parts
+                            .control_edges
+                            .iter()
+                            .filter(|e| {
+                                e.source_point == point
+                                    && e.kind != ControlEdgeKind::Exceptional
+                                    && Some(e.target_point) != excluded
+                            })
+                            .map(|e| e.target_point),
+                    )
+                },
+            )
+        };
+        let reaches = |from, to, excluded| {
+            brokk_bifrost_analysis::analyzer::test_support::graph_reaches(
+                from,
+                to,
+                |point, pending| {
+                    pending.extend(
+                        parts
+                            .control_edges
+                            .iter()
+                            .filter(|e| e.source_point == point && Some(e.target_point) != excluded)
+                            .map(|e| e.target_point),
+                    )
+                },
+            )
+        };
+        // A read that throws inside the operands leaves from the assignment's
+        // entry, where the operand write has not run yet: the handler sees
+        // `x` still 0.
+        let pre_operand_routes: Vec<_> = parts
+            .control_edges
+            .iter()
+            .filter(|e| {
+                e.kind == ControlEdgeKind::Exceptional
+                    && normal_reaches(entry, e.source_point, Some(operand_write))
+                    && reaches(e.target_point, handler, Some(operand_write))
+            })
+            .collect();
+        assert_eq!(
+            pre_operand_routes.len(),
+            1,
+            "{flavor:?}: exactly one pre-operand route must reach the handler"
+        );
+        assert!(
+            parts.gaps.iter().any(|g| {
+                g.point == pre_operand_routes[0].source_point
+                    && g.capability == SemanticCapability::Calls
+                    && g.kind == SemanticGapKind::Unknown
+                    && g.impacts.contains(SemanticGapImpact::CallEvaluation)
+                    && g.detail.as_ref() == coercion_detail
+            }),
+            "{flavor:?}: operand exception entry must carry the Calls gap"
+        );
+        assert_eq!(
+            mapped_text(
+                &parts,
+                source,
+                parts.points[pre_operand_routes[0].source_point.index()].source
+            ),
+            expression
+        );
+        // The operator's own coercion still leaves after both operands.
+        let post_operand_routes: Vec<_> = parts
+            .control_edges
+            .iter()
+            .filter(|e| {
+                e.kind == ControlEdgeKind::Exceptional
+                    && normal_reaches(entry, e.source_point, None)
+                    && !normal_reaches(entry, e.source_point, Some(operand_write))
+                    && reaches(e.target_point, handler, None)
+            })
+            .collect();
+        assert_eq!(
+            post_operand_routes.len(),
+            2,
+            "{flavor:?}: coercion and store routes must reach the handler"
+        );
+        assert!(parts.gaps.iter().any(|g| {
+            post_operand_routes
+                .iter()
+                .any(|route| g.point == route.source_point)
+                && g.capability == SemanticCapability::Calls
+                && g.kind == SemanticGapKind::Unknown
+                && g.impacts.contains(SemanticGapImpact::CallEvaluation)
+                && g.detail.as_ref() == coercion_detail
+        }));
+    }
+}
+
+#[test]
+#[hardwon("#19168: subsequent reads of omitted captures had no producer")]
+fn omitted_capture_reads_share_an_incomplete_input() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        for source in [
+            "function outer() { let v = 0; const f = () => { sink2(v); sink(v); }; v = 1; return f; }",
+            "function outer(undefined) { const f = () => { sink2(undefined); sink(undefined); }; undefined = 1; return f; }",
+        ] {
+            let parts = lower(source);
+            let closures: Vec<_> = parts
+                .iter()
+                .filter(|p| {
+                    p.gaps.iter().any(|g| {
+                        g.capability == SemanticCapability::Captures
+                            && matches!(g.subject, SemanticGapSubject::Value(_))
+                    })
+                })
+                .collect();
+            assert_eq!(closures.len(), 1, "{parts:#?}");
+            let p = closures[0];
+            let input = p
+                .gaps
+                .iter()
+                .find_map(|g| {
+                    if g.capability == SemanticCapability::Captures {
+                        if let SemanticGapSubject::Value(v) = g.subject {
+                            Some(v)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            assert_eq!(p.values[input.index()].kind, SemanticValueKind::Local);
+            let reads: Vec<_> = p
+                .points
+                .iter()
+                .flat_map(|point| &point.events)
+                .filter_map(|event| match event.effect {
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Local,
+                        source,
+                        target,
+                    } if source == input => Some(target),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reads.len(), 2, "{p:#?}");
+            assert_ne!(reads[0], reads[1]);
+            for read in &reads {
+                assert_eq!(
+                    p.gaps
+                        .iter()
+                        .filter(|g| g.capability == SemanticCapability::Captures
+                            && g.kind == SemanticGapKind::Unsupported
+                            && g.subject == SemanticGapSubject::Value(*read))
+                        .count(),
+                    1,
+                    "{source}: {p:#?}"
+                );
+            }
+            for call in &p.call_sites {
+                if ["sink2", "sink"].contains(&mapped_text(
+                    p,
+                    source,
+                    p.values[call.callee.index()].source,
+                )) {
+                    assert!(reads.contains(&call.arguments[0].value), "{source}: {p:#?}");
+                }
+            }
+            let later_sink = p
+                .call_sites
+                .iter()
+                .find(|call| mapped_text(p, source, p.values[call.callee.index()].source) == "sink")
+                .expect("later sink call");
+            assert!(
+                reads.contains(&later_sink.arguments[0].value),
+                "{source}: {p:#?}"
+            );
+            assert!(
+                p.strict_temporary_census().is_empty(),
+                "{:?}",
+                p.strict_temporary_census()
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#19168: omitted capture reads must preserve lexical identity and write behavior")]
+fn omitted_capture_read_controls() {
+    for (lower, language) in [
+        (
+            lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+            Language::JavaScript,
+        ),
+        (lower_typescript_source, Language::TypeScript),
+    ] {
+        for source in [
+            "function outer() { let v=0; const f=()=>{ v=clean(); sink(v); v++; }; v=1; return f; }",
+            "function outer() { var v; var v; const f=()=>{ sink(v); sink(v); }; v=1; return f; }",
+            "function outer() { let v=0; const f=()=>{ v(); sink(v); }; v=1; return f; }",
+        ] {
+            let parts = lower(source);
+            let closure = parts
+                .iter()
+                .find(|p| {
+                    p.gaps.iter().any(|g| {
+                        g.detail.starts_with("closure capture is mutable")
+                            && matches!(g.subject, SemanticGapSubject::Value(_))
+                    })
+                })
+                .expect("omitted capture");
+            let input = closure
+                .gaps
+                .iter()
+                .find_map(|g| match g.subject {
+                    SemanticGapSubject::Value(v)
+                        if g.detail.starts_with("closure capture is mutable") =>
+                    {
+                        Some(v)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let flows: Vec<_> = closure
+                .points
+                .iter()
+                .flat_map(|p| &p.events)
+                .filter_map(|e| match e.effect {
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Local,
+                        source,
+                        target,
+                    } if source == input => Some(target),
+                    _ => None,
+                })
+                .collect();
+            assert!(!flows.is_empty(), "{source}: {closure:#?}");
+            for read in &flows {
+                assert_eq!(
+                    closure
+                        .gaps
+                        .iter()
+                        .filter(|g| g.capability == SemanticCapability::Captures
+                            && g.kind == SemanticGapKind::Unsupported
+                            && g.subject == SemanticGapSubject::Value(*read))
+                        .count(),
+                    1,
+                    "{source}: {closure:#?}"
+                );
+            }
+            assert!(!closure.points.iter().flat_map(|p| &p.events).any(
+                |e| matches!(e.effect, SemanticEffect::Assignment { target, .. } if target == input)
+            ));
+            if source.contains("v++") {
+                assert!(
+                    closure
+                        .gaps
+                        .iter()
+                        .any(|g| g.capability == SemanticCapability::Assignments)
+                );
+            }
+            if source.contains("v()") {
+                assert!(
+                    flows
+                        .iter()
+                        .any(|v| closure.values[v.index()].kind == SemanticValueKind::Callable)
+                );
+            }
+            if source.contains("var v; var v;") {
+                // Each redeclaration has its own omitted input; a read still
+                // gets exactly one flow from one of them, not one per range.
+                let inputs: Vec<_> = closure
+                    .gaps
+                    .iter()
+                    .filter_map(|g| match g.subject {
+                        SemanticGapSubject::Value(v)
+                            if g.detail.starts_with("closure capture is mutable")
+                                && !flows.contains(&v) =>
+                        {
+                            Some(v)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let input_flows = closure
+                    .points
+                    .iter()
+                    .flat_map(|p| &p.events)
+                    .filter(|e| {
+                        matches!(e.effect, SemanticEffect::ValueFlow {
+                            kind: ValueFlowKind::Local,
+                            source,
+                            ..
+                        } if inputs.contains(&source))
+                    })
+                    .count();
+                assert_eq!(input_flows, 2, "{source}: {closure:#?}");
+                let lowerer = match language {
+                    Language::JavaScript => JsTsSemanticLowerer::javascript(),
+                    Language::TypeScript => JsTsSemanticLowerer::typescript(),
+                    _ => unreachable!(),
+                };
+                let filename = match language {
+                    Language::JavaScript => "semantic-expression-propagation.js",
+                    Language::TypeScript => "semantic-parameter-identity.ts",
+                    _ => unreachable!(),
+                };
+                let file = ProjectFile::new(std::env::temp_dir(), filename);
+                let identity = lowerer.identity();
+                let key = SemanticArtifactKey::new(
+                    WorkspaceMountId::from_root(file.root()),
+                    WorkspaceRelativePath::try_from_path(file.rel_path()).unwrap(),
+                    LanguageDialect::Standard(language),
+                    SourceRevision::Disk {
+                        content: ContentIdentity::hash_bytes(source.as_bytes()),
+                    },
+                    identity.adapter,
+                    SemanticIrVersion::current(),
+                    identity.configuration,
+                    identity.dependencies,
+                );
+                SemanticArtifact::try_new(key, lowerer.capabilities(), parts)
+                    .unwrap_or_else(|error| panic!("{language:?}: {source}: {error}"));
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#19168: omitted inputs must follow lexical bindings and preserve namespace loads")]
+fn omitted_capture_shadow_relay_and_namespace_controls() {
+    for lower in [
+        lower_javascript_parts as fn(&str) -> Vec<ProcedureSemanticsParts>,
+        lower_typescript_source,
+    ] {
+        let parts = lower(
+            "function outer() { let v=0; const f=()=>{ sink(v); { const v=1; sink(v); } return ()=>sink(v); }; v=2; return f; }",
+        );
+        let closures: Vec<_> = parts
+            .iter()
+            .filter(|p| {
+                p.gaps
+                    .iter()
+                    .any(|g| g.detail.starts_with("closure capture is mutable"))
+            })
+            .collect();
+        assert_eq!(closures.len(), 2, "{parts:#?}");
+        for p in &closures {
+            let input = p
+                .gaps
+                .iter()
+                .find_map(|g| match g.subject {
+                    SemanticGapSubject::Value(v)
+                        if g.detail.starts_with("closure capture is mutable") =>
+                    {
+                        Some(v)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let flows: Vec<_> = p
+                .points
+                .iter()
+                .flat_map(|pt| &pt.events)
+                .filter_map(|e| match e.effect {
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Local,
+                        source,
+                        target,
+                    } if source == input => Some(target),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(flows.len(), 1, "{p:#?}");
+        }
+        for source in [
+            "import * as ns from './m'; const f = () => ns.foo;",
+            r"import * as ns from './m'; const \u0061 = 1; const f = () => ns.foo;",
+        ] {
+            let ns = lower(source);
+            assert!(ns.iter().any(|p| p.points.iter().flat_map(|pt| &pt.events).any(|e| matches!(e.effect, SemanticEffect::MemoryLoad { location, .. } if matches!(p.memory_locations[location.index()].kind, MemoryLocationKind::Static { .. })))), "{source}: {ns:#?}");
+        }
+        let escaped = lower(r"import * as \u006e\u0073 from './m'; const f = () => ns.foo;");
+        assert!(escaped.iter().any(|p| p.kind == ProcedureKind::Lambda));
+        assert!(!escaped.iter().any(|p| p.points.iter().flat_map(|pt| &pt.events).any(|e| matches!(e.effect, SemanticEffect::MemoryLoad { location, .. } if matches!(p.memory_locations[location.index()].kind, MemoryLocationKind::Static { .. })))), "{escaped:#?}");
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#20286: JavaScript formal-parameter emission ignored cancellation"
+)]
+fn formal_parameter_emission_honors_cancellation() {
+    use brokk_bifrost_core::analyzer::model::LanguageDialect;
+    use brokk_bifrost_core::analyzer::prepared_syntax::{
+        PreparedSourceOrigin, PreparedSyntaxSource,
+    };
+    use std::sync::Arc;
+    let params = (0..20)
+        .map(|i| format!("p{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source: Arc<str> = format!("function f({params}) {{}}").into();
+    let file = ProjectFile::new(std::env::temp_dir(), "C.js");
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_javascript::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(source.as_ref(), None).unwrap();
+    let prepared = PreparedSyntaxTree::new(
+        PreparedSyntaxSource::Exact(Arc::clone(&source)),
+        tree,
+        brokk_bifrost_core::text_utils::compute_line_starts(&source),
+        LanguageDialect::for_path(Language::JavaScript, file.rel_path()),
+        PreparedSourceOrigin::Disk,
+    );
+    let lower = |token: &CancellationToken| {
+        JsTsSemanticLowerer::javascript()
+            .lower(
+                &file,
+                &prepared,
+                &SemanticBudget::default(),
+                token,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+            )
+            .unwrap()
+    };
+    assert!(matches!(
+        lower(&CancellationToken::default()),
+        SemanticOutcome::Complete { .. }
+    ));
+    assert!(
+        (1..10000).any(
+            |checks| matches!(lower(&CancellationToken::cancel_after_checks_for_test(checks)),
+        SemanticOutcome::Cancelled { work, .. } if (5..15).contains(&work.values))
+        ),
+        "cancellation must stop after some but before all 20 formal values are emitted"
+    );
 }

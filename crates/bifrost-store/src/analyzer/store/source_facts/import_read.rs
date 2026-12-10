@@ -7,12 +7,13 @@
 
 use brokk_bifrost_core::analyzer::model::StructuredImportPathKind;
 use brokk_bifrost_core::analyzer::parsed_file::{SourceImportFact, SourceImportPathFact};
-use rusqlite::{Connection, OptionalExtension, params};
+use brokk_bifrost_store_api::structural_vocabulary::{
+    structural_format_identity, structural_format_language_for_storage,
+};
+use rusqlite::{Connection, params};
 
 use super::super::{Result, StoreError};
-use super::{
-    SOURCE_FACTS_VERSION, nonnegative_usize, source_import, source_occurrence, strict_bool,
-};
+use super::{nonnegative_usize, source_import, source_occurrence, strict_bool};
 
 fn path_kind(value: Option<String>, label: &str) -> Result<Option<StructuredImportPathKind>> {
     value
@@ -55,43 +56,58 @@ pub fn read_source_imports(
         return Ok(None);
     }
 
-    let manifest: Option<(String, i64, i64, i64, i64, i64)> = conn
-        .query_row(
-            "SELECT publication_state, facts_version, import_count,
-                    import_segment_count, import_scope_count, import_prefix_count
-               FROM source_fact_manifests
-              WHERE blob_id = ?1",
-            params![blob_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((
-        publication_state,
-        facts_version,
-        import_count,
-        segment_count,
-        scope_count,
-        prefix_count,
-    )) = manifest
-    else {
-        return Err(StoreError::corrupt(format!(
+    // Keep the admitted manifest cursor active until all child reads complete,
+    // pinning the same SQLite snapshot even without an outer transaction.
+    let mut manifest_statement = conn.prepare_cached(
+        "SELECT blob.lang, manifest.publication_state, manifest.facts_version,
+                manifest.structural_format_identity, manifest.import_count,
+                manifest.import_segment_count, manifest.import_scope_count, manifest.import_prefix_count,
+                blob.generation = COALESCE((SELECT generation FROM analysis_epochs WHERE lang = blob.lang), 0)
+           FROM source_fact_manifests AS manifest
+           JOIN blobs AS blob ON blob.id = manifest.blob_id
+          WHERE manifest.blob_id = ?1",
+    )?;
+    let mut manifest_rows = manifest_statement.query([blob_id])?;
+    let row = manifest_rows.next()?.ok_or_else(|| {
+        StoreError::corrupt(format!(
             "source import facts for blob {blob_id} have no publication manifest"
-        )));
-    };
-    if publication_state != "complete" || facts_version != SOURCE_FACTS_VERSION {
-        return Err(StoreError::corrupt(format!(
-            "source import facts for blob {blob_id} are not complete: state={publication_state:?}, facts_version={facts_version}"
+        ))
+    })?;
+    let storage_language: String = row.get(0)?;
+    let publication_state: String = row.get(1)?;
+    let facts_version: i64 = row.get(2)?;
+    let witness: Option<Vec<u8>> = row.get(3)?;
+    let import_count: i64 = row.get(4)?;
+    let segment_count: i64 = row.get(5)?;
+    let scope_count: i64 = row.get(6)?;
+    let prefix_count: i64 = row.get(7)?;
+    let current_generation: bool = row.get(8)?;
+    let language = structural_format_language_for_storage(&storage_language).ok_or_else(|| {
+        StoreError::corrupt(format!(
+            "unknown source storage language {storage_language:?}"
+        ))
+    })?;
+    let identity = structural_format_identity(language);
+    if !current_generation {
+        // An epoch rotation retires the blob before it is republished or
+        // collected. That is unavailable, not damage, unless the retired
+        // manifest's own format tuple is malformed.
+        if let Err(error) =
+            super::require_expected_source_format(facts_version, witness.as_deref(), identity)
+            && error.is_corrupt()
+        {
+            return Err(error);
+        }
+        return Err(StoreError::missing_required_source_facts(format!(
+            "source import facts for blob {blob_id} belong to a retired generation"
         )));
     }
+    if publication_state != "complete" {
+        return Err(StoreError::corrupt(format!(
+            "source import facts for blob {blob_id} are not complete: state={publication_state:?}"
+        )));
+    }
+    super::require_expected_source_format(facts_version, witness.as_deref(), identity)?;
     let expected_imports = nonnegative_usize(import_count, "source import count")?;
     let expected_segments = nonnegative_usize(segment_count, "source import segment count")?;
     let expected_scopes = nonnegative_usize(scope_count, "source import scope count")?;
@@ -256,8 +272,128 @@ pub fn read_source_imports(
     if !keep_going() {
         return Ok(None);
     }
+    // Keep the cursor live through the last child read, including cancellation.
+    drop(manifest_rows);
+    drop(manifest_statement);
     Ok(Some(imports))
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16766: foreign and retired imports were misclassified as corruption"
+    )]
+    fn foreign_import_format_is_unavailable_but_malformed_or_incomplete_is_corrupt() {
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE analysis_epochs(lang TEXT,generation INTEGER);
+            CREATE TABLE blobs(id INTEGER,lang TEXT,generation INTEGER);
+            CREATE TABLE source_fact_manifests(blob_id INTEGER,publication_state TEXT,facts_version INTEGER,structural_format_identity BLOB,import_count INTEGER,import_segment_count INTEGER,import_scope_count INTEGER,import_prefix_count INTEGER);
+            INSERT INTO blobs VALUES(1,'python',0);").unwrap();
+        let expected = structural_format_identity(Language::Python);
+        let global = if expected.witness.is_some() {
+            expected.facts_version - StructuralFormatIdentity::TOKENIZED_MARKER
+        } else {
+            expected.facts_version
+        };
+        let bytes = if expected.witness == Some([7; 32]) {
+            [8; 32]
+        } else {
+            [7; 32]
+        };
+        let foreign = StructuralFormatIdentity::new(global, Some(bytes));
+        conn.execute(
+            "INSERT INTO source_fact_manifests VALUES(1,'complete',?1,?2,0,0,0,0)",
+            params![foreign.facts_version, bytes.as_slice()],
+        )
+        .unwrap();
+        let error = read_source_imports(&conn, 1, &|| true).unwrap_err();
+        assert!(error.is_missing_required_source_facts(), "{error}");
+        conn.execute(
+            "UPDATE source_fact_manifests SET structural_format_identity=x'01'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            read_source_imports(&conn, 1, &|| true)
+                .unwrap_err()
+                .is_corrupt()
+        );
+        conn.execute("UPDATE source_fact_manifests SET publication_state='building', structural_format_identity=?1", [bytes.as_slice()]).unwrap();
+        assert!(
+            read_source_imports(&conn, 1, &|| true)
+                .unwrap_err()
+                .is_corrupt()
+        );
+        // An epoch rotation retires an intact sealed publication: unavailable.
+        conn.execute(
+            "UPDATE source_fact_manifests SET publication_state='complete', facts_version=?1, structural_format_identity=?2",
+            params![
+                expected.facts_version,
+                expected.witness.as_ref().map(|w| w.as_slice())
+            ],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO analysis_epochs VALUES('python',1)", [])
+            .unwrap();
+        let error = read_source_imports(&conn, 1, &|| true).unwrap_err();
+        assert!(error.is_missing_required_source_facts(), "{error}");
+    }
+
+    #[test]
+    fn import_reads_pin_admission_and_children_in_wal() {
+        for outer_transaction in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("imports.db");
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode=WAL;
+                CREATE TABLE analysis_epochs(lang TEXT, generation INTEGER);
+                CREATE TABLE blobs(id INTEGER PRIMARY KEY, lang TEXT, generation INTEGER);
+                CREATE TABLE source_fact_manifests(blob_id INTEGER, publication_state TEXT, facts_version INTEGER, structural_format_identity BLOB, import_count INTEGER, import_segment_count INTEGER, import_scope_count INTEGER, import_prefix_count INTEGER);
+                CREATE TABLE source_imports(blob_id INTEGER, import_id INTEGER, statement TEXT, is_wildcard INTEGER, is_global INTEGER, identifier TEXT, alias TEXT, path_kind TEXT, declaration_occurrence_id INTEGER, target_occurrence_id INTEGER, alias_occurrence_id INTEGER, has_structured_path INTEGER, is_macro_use INTEGER);
+                CREATE TABLE source_import_segments(blob_id INTEGER, import_id INTEGER, ordinal INTEGER, segment TEXT);
+                CREATE TABLE source_import_scopes(blob_id INTEGER, import_id INTEGER, ordinal INTEGER, occurrence_id INTEGER);
+                CREATE TABLE source_import_prefixes(blob_id INTEGER, import_id INTEGER, ordinal INTEGER, prefix TEXT);
+                INSERT INTO blobs VALUES(42,'python',0);
+                INSERT INTO source_imports VALUES(42,0,'import old',0,0,NULL,NULL,NULL,0,NULL,NULL,1,0);
+                INSERT INTO source_import_segments VALUES(42,0,0,'old');").unwrap();
+            let identity =
+                structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Python);
+            conn.execute(
+                "INSERT INTO source_fact_manifests VALUES(42,'complete',?1,?2,1,1,0,0)",
+                params![
+                    identity.facts_version,
+                    identity.witness.as_ref().map(|w| w.as_slice())
+                ],
+            )
+            .unwrap();
+            let writer = Connection::open(&path).unwrap();
+            if outer_transaction {
+                conn.execute_batch("BEGIN").unwrap();
+            }
+            let calls = Cell::new(0);
+            let imports = read_source_imports(&conn, 42, &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    writer.execute_batch("BEGIN IMMEDIATE;
+                        DELETE FROM blobs WHERE id=42;
+                        INSERT INTO blobs VALUES(42,'python',0);
+                        UPDATE source_fact_manifests SET structural_format_identity=zeroblob(32) WHERE blob_id=42;
+                        UPDATE source_import_segments SET segment='replacement' WHERE blob_id=42;
+                        COMMIT;").unwrap();
+                }
+                true
+            }).unwrap().unwrap();
+            assert_eq!(imports[0].path.as_ref().unwrap().segments, ["old"]);
+            if outer_transaction {
+                conn.execute_batch("COMMIT").unwrap();
+            }
+            assert!(read_source_imports(&conn, 42, &|| true).is_err());
+        }
+    }
+}

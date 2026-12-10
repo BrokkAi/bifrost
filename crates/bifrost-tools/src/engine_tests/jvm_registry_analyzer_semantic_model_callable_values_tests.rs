@@ -83,6 +83,7 @@ mod jvm_registry_tests {
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: semver::Version::new(0, 12, 0),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "java".to_owned(),
                     ecosystem: "maven".to_owned(),
                     package: Some(CatalogCoordinate {
@@ -94,7 +95,7 @@ mod jvm_registry_tests {
                     target: Some("jvm".to_owned()),
                     configuration: Some("release".to_owned()),
                     production_input_digest: None,
-verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
+verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
                 }],
                 controls: Vec::new(),
                 limits: SemanticModelRuntimeLimits::default(),

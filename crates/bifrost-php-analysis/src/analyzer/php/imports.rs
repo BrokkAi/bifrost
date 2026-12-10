@@ -18,7 +18,7 @@ use brokk_bifrost_core::analyzer::model::CodeUnit;
 
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
-use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
+use brokk_bifrost_core::analyzer::capabilities::{ImportAnalysisProvider, ImportEdgeFactsVisit};
 
 use brokk_bifrost_core::analyzer::model::ImportInfo;
 
@@ -44,8 +44,10 @@ impl ImportAnalysisProvider for PhpAnalyzer {
         selected_ordinals: &HashMap<ProjectFile, Vec<u32>>,
         cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
         visit: &mut dyn FnMut(&ProjectFile, Vec<ImportedFileEdgeFacts>) -> bool,
-    ) -> Option<()> {
-        let project_files = self.inner.project().all_files_shared().ok()?;
+    ) -> ImportEdgeFactsVisit {
+        let Ok(project_files) = self.inner.project().all_files_shared() else {
+            return ImportEdgeFactsVisit::Unsupported;
+        };
         let scope = cancellation.map_or_else(
             || AnalyzerQueryScope::new(self),
             |cancellation| AnalyzerQueryScope::with_cancellation(self, cancellation),
@@ -119,7 +121,7 @@ impl ImportAnalysisProvider for PhpAnalyzer {
                 break;
             }
         }
-        Some(())
+        ImportEdgeFactsVisit::Complete
     }
 
     fn imported_file_edge_provenance_from_infos(
@@ -176,10 +178,10 @@ impl ImportAnalysisProvider for PhpAnalyzer {
             let value = self
                     .imported_code_units
                     .read(&memo_attribution(self), |cache, capture| {
-                        Ok::<_, std::convert::Infallible>(cache.get(file).unwrap_or_else(|| {
+                        Ok::<_, std::convert::Infallible>(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::get_entry(cache, file).unwrap_or_else(|| {
                             let cache_fill =
                                 brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
-                            let entry = Arc::new(capture.build_weighted(|| {
+                            let entry = capture.build_weighted(|| {
                                 let value = {
                                     let names: Vec<String> = self
                                         .inner
@@ -203,15 +205,19 @@ impl ImportAnalysisProvider for PhpAnalyzer {
                                         );
                                     }
 
-                                    Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(imported))
+                                    {
+                                        let bytes = brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_set_ref(&imported) as usize;
+                                        Arc::new(brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(self.imported_code_units.budget(), imported, bytes))
+                                    }
                                 };
                                 let bytes = brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_set_ref(&value) as usize;
                                 (value, bytes)
-                            }));
+                            });
                             if cache_fill.is_complete() {
-                                cache.insert(file.clone(), Arc::clone(&entry));
+                                self.imported_code_units.retain_entry(cache, file.clone(), entry)
+                            } else {
+                                Arc::new(entry)
                             }
-                            entry
                         }))
                     })
                     .expect("import memo build is infallible");
@@ -228,11 +234,19 @@ impl ImportAnalysisProvider for PhpAnalyzer {
         self.inner.import_info_of(token, file)
     }
 
+    fn import_info_of_checked(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> Option<Vec<ImportInfo>> {
+        self.inner.import_info_of_checked(token, file)
+    }
+
     fn referencing_files_of(&self, file: &ProjectFile) -> HashSet<ProjectFile> {
         self.reverse_import_index.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_pool(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
                     self,
                     memo,
                     || {

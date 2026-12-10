@@ -962,6 +962,14 @@ pub fn csharp_type_leftmost_identifier(mut node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
+/// Whether this accessor declares the implicit write parameter `value`.
+pub fn csharp_is_write_accessor(node: Node<'_>) -> bool {
+    node.kind() == "accessor_declaration"
+        && node
+            .child_by_field_name("name")
+            .is_some_and(|name| matches!(name.kind(), "set" | "init" | "add" | "remove"))
+}
+
 /// Whether `node` is a bare occurrence of `value`, the parameter C# introduces
 /// implicitly inside a `set`, `init`, `add` or `remove` accessor.
 ///
@@ -983,7 +991,11 @@ pub fn csharp_implicit_accessor_value(node: Node<'_>, source: &str) -> bool {
     {
         return false;
     }
-    if csharp_named_argument_label(node).is_some() {
+    // An object or `with` initializer label names a member of the object
+    // being initialized, never the accessor's parameter.
+    if csharp_named_argument_label(node).is_some()
+        || crate::structural::is_csharp_initializer_label(node)
+    {
         return false;
     }
     if node.parent().is_some_and(|parent| {
@@ -1005,9 +1017,7 @@ pub fn csharp_implicit_accessor_value(node: Node<'_>, source: &str) -> bool {
     let mut current = node;
     while let Some(parent) = current.parent() {
         if parent.kind() == "accessor_declaration" {
-            return parent
-                .child_by_field_name("name")
-                .is_some_and(|name| matches!(name.kind(), "set" | "init" | "add" | "remove"));
+            return csharp_is_write_accessor(parent);
         }
         current = parent;
     }

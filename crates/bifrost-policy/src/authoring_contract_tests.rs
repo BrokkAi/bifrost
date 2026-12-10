@@ -14,6 +14,37 @@ fn workspace_registry(root: &std::path::Path) -> PolicyRegistry {
 }
 
 #[test]
+fn policy_keyword_join_is_valid_but_typed_join_is_rejected_at_its_source() {
+    let root = tempfile::tempdir().unwrap();
+    let policy = |selector: &str| {
+        format!(
+            r#"(policy :id "test.join-name" :name "Join name" :message "M" :severity warning :analysis (analysis :type match :languages [python] :selector (rql {selector})))"#
+        )
+    };
+    let keyword = policy("(call :kwargs [(join (identifier))])");
+    std::fs::write(root.path().join("policy.rqlp"), &keyword).unwrap();
+    workspace_registry(root.path())
+        .load_policy_path("policy.rqlp")
+        .unwrap();
+
+    let join = "(join :kind inner :on (id id) :left (enclosing-decl (function)) :right (enclosing-decl (function)))";
+    for selector in [
+        join.to_string(),
+        format!("(left-of {join})"),
+        format!("(right-of {join})"),
+        format!("(union {join} {join})"),
+    ] {
+        let source = policy(&selector);
+        let error = parse_rqlp_source(&source, PolicySourceIdentity::new("test.rqlp")).unwrap_err();
+        assert_eq!(
+            error.diagnostic.code, "join-not-supported-in-policy",
+            "{error:?}"
+        );
+        assert_eq!(&source[error.diagnostic.range.clone()], "join", "{error:?}");
+    }
+}
+
+#[test]
 fn workspace_document_byte_ceiling_admits_exact_limit() {
     let root = tempfile::tempdir().unwrap();
     // MAX_RQLP_SOURCE_BYTES is the public RQLP source ceiling.

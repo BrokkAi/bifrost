@@ -3,8 +3,7 @@ SELECT u.unit_key, e.module_path, identity.identity_digest,
                     context.prelude, json(context.cfg_atoms), context.development_capable
              FROM blobs AS blob INDEXED BY sqlite_autoindex_blobs_1
              CROSS JOIN source_declarations AS declaration ON declaration.blob_id = blob.id
-             CROSS JOIN resolution_unit_summary_members AS m
-               INDEXED BY resolution_unit_summary_members_blob
+             CROSS JOIN temp.selected_rust_unit_members AS m
                ON m.blob_id = blob.id AND m.rel_path = ?1
              CROSS JOIN selected_rust_unit_summaries AS u ON u.summary_id = m.summary_id
              JOIN workspace_file_versions AS live
@@ -21,10 +20,10 @@ SELECT u.unit_key, e.module_path, identity.identity_digest,
              JOIN resolution_rust_declaration_authorities AS authority
                ON authority.blob_id = declaration.blob_id
               AND authority.declaration = declaration.declaration_id
-             JOIN rust_resolution_unit_summary_exports AS e
+             JOIN rust_resolution_unit_summary_exports_surface AS e
                ON e.summary_id = m.summary_id
               AND e.declaration_member_ordinal = m.member_ordinal
-              AND e.declaration_site = authority.source_site
+              AND e.declaration_site_surface_ordinal = (SELECT surface_ordinal FROM temp.surface_dense WHERE blob_id=m.blob_id AND id_space=0 AND dense_id=authority.source_site)
               AND e.origin = 'declaration' AND e.namespace = 'type'
              JOIN resolution_identities AS identity ON identity.id = e.identity_id
              WHERE blob.blob_oid = ?2 AND blob.lang = 'rust'

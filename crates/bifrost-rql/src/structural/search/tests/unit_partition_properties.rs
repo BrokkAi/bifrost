@@ -10,7 +10,7 @@
 use super::inline_project::BuiltInlineTestProject;
 use super::*;
 use crate::PlanPartitioning;
-use crate::structural::search::units::{
+use crate::structural::search::{
     CodeQueryExecutionScope, MergedLimit, execute_code_query_unit, merge_unit_rows, seed_file_order,
 };
 use proptest::prelude::*;
@@ -1201,4 +1201,106 @@ proptest! {
         // has no outgoing imports; keep the property from becoming vacuous.
         prop_assert!(exercised_imports, "import resolution must be exercised");
     }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16759: selected statement reachability rows must match their whole-workspace file"
+)]
+fn selected_statement_reachability_rows_match_whole_file() {
+    let source = "fn f() -> i32 { return 1; 2 }\n";
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("a.rs", source)
+        .file("b.rs", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query =
+        CodeQuery::from_sexp("(language rust (statement-reachability (procedure-of (callable))))")
+            .unwrap();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let files = workspace.analyzer().analyzed_files();
+    let seed = files
+        .iter()
+        .find(|file| file.rel_path() == std::path::Path::new("a.rs"))
+        .unwrap();
+    let whole = execute_code_query_unit(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    let selected = execute_code_query_unit(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(seed), &files),
+    );
+    let expected: Vec<_> = whole
+        .rows
+        .iter()
+        .filter(|row| row.item.path.as_ref() == "a.rs")
+        .map(|row| &row.item)
+        .collect();
+    let actual: Vec<_> = selected.rows.iter().map(|row| &row.item).collect();
+    assert!(!expected.is_empty(), "{whole:#?}");
+    assert_eq!(actual, expected);
+    assert_eq!(selected.work.scanned_files, 1);
+    assert!(whole.work.scanned_files > 1);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16759: selected call-result obligation rows must match their whole-workspace file"
+)]
+fn selected_call_result_obligation_rows_match_whole_file() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("a.rs", "mod helper; trait T { fn f(&self) -> Result<(), ()>; } fn run(x: &dyn T) { helper::fallible(); helper::must_use_value(); x.f(); Vec::<i32>::new(); std::mem::drop(1); }")
+        .file("helper.rs", "pub fn fallible() -> Result<(), ()> { Ok(()) } #[must_use] pub fn must_use_value() -> i32 { 1 }")
+        .file("other.rs", "fn other() {}")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query =
+        CodeQuery::from_sexp("(language rust (call-result-obligations (call-shape (call))))")
+            .unwrap();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let files = workspace.analyzer().analyzed_files();
+    let seed = files
+        .iter()
+        .find(|file| file.rel_path() == std::path::Path::new("a.rs"))
+        .unwrap();
+    let whole = execute_code_query_unit(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    let selected = execute_code_query_unit(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(seed), &files),
+    );
+    let expected: Vec<_> = whole
+        .rows
+        .iter()
+        .filter(|row| row.item.path.as_ref() == "a.rs")
+        .map(|row| &row.item)
+        .collect();
+    let actual: Vec<_> = selected.rows.iter().map(|row| &row.item).collect();
+    assert!(!expected.is_empty(), "{whole:#?}");
+    assert_eq!(actual, expected);
+    assert_eq!(selected.work.scanned_files, 1);
+    assert!(whole.work.scanned_files > 1);
 }

@@ -274,16 +274,25 @@ impl CapturedCompletion {
     }
 
     pub(crate) fn extend(&mut self, other: &Self) {
-        let mut set = CapturedSet::default();
-        for cause in self.causes.iter().chain(&other.causes) {
-            set.insert(cause);
-        }
-        self.causes = set.items;
-        self.causes.sort_by(|a, b| a.order_key().cmp(b.order_key()));
+        self.append_unfinalized(other);
+        self.finalize();
+    }
+
+    pub(crate) fn append_unfinalized(&mut self, other: &Self) {
+        self.causes.extend(other.causes.iter().cloned());
         self.coverage.extend(&other.coverage);
         for event in &other.store_events {
             event.clone().record_into(&mut self.store_events);
         }
+    }
+
+    pub(crate) fn finalize(&mut self) {
+        let mut set = CapturedSet::default();
+        for cause in &self.causes {
+            set.insert(cause);
+        }
+        self.causes = set.items;
+        self.causes.sort_by(|a, b| a.order_key().cmp(b.order_key()));
     }
 
     fn import_coverage(&self) {
@@ -380,13 +389,18 @@ pub(super) fn retained_reason(reason: &QueryReadIncomplete, heap: &mut RetainedH
             retained_reason(data.cause(), heap);
         }),
         QueryReadIncomplete::StructureUnavailable(file) => retained_file(file, heap),
-        QueryReadIncomplete::ArtifactUnavailable(text)
-        | QueryReadIncomplete::SemanticEvidenceGap(text)
-        | QueryReadIncomplete::SemanticEvidenceUnavailable(text) => heap.add_allocation(text.len()),
+        QueryReadIncomplete::ArtifactUnavailable(text) => heap.add_allocation(text.len()),
+        QueryReadIncomplete::SemanticEvidenceGap(text) => heap.add_allocation(text.len()),
+        QueryReadIncomplete::RouteEvidenceGap(gap) => {
+            heap.add_allocation(std::mem::size_of_val(gap.as_ref()));
+            heap.add_allocation(gap.payload_bytes());
+        }
+        QueryReadIncomplete::SemanticEvidenceUnavailable(cause) => heap.add_allocation(cause.len()),
         QueryReadIncomplete::StoreFailure(error) => {
             heap.add_allocation(error.retained_message_capacity())
         }
         QueryReadIncomplete::Cancelled
+        | QueryReadIncomplete::BudgetRefusal
         | QueryReadIncomplete::InternalInvariant(_)
         | QueryReadIncomplete::SemanticModelsPending
         | QueryReadIncomplete::GapOrigin(_)

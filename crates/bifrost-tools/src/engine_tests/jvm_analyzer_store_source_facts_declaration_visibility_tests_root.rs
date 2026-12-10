@@ -7,7 +7,7 @@ mod jvm_extraction_tests {
 
     #[test]
     fn declaration_visibility_key_batches_seek_without_same_blob_fanout() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
         use rusqlite::StatementStatus;

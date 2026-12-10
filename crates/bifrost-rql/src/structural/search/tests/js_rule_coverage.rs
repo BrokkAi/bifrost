@@ -86,7 +86,7 @@ fn overwritten_property_reports_unknown_computed_keys_incomplete() {
 fn misspelled_identifier_skips_parts_the_identifier_dictionary_accepts() {
     use crate::structural::identifier_dictionary::IdentifierDictionary;
     use crate::structural::identifier_typos::IdentifierTypoTable;
-    use crate::structural::search::units::{
+    use crate::structural::search::{
         CodeQueryExecutionScope, execute_code_query_unit, plan_seed_files,
     };
 
@@ -149,4 +149,56 @@ fn misspelled_identifier_skips_parts_the_identifier_dictionary_accepts() {
         ),
         Vec::<usize>::new()
     );
+}
+
+#[test]
+#[hardwon(
+    "#18693: 5366c12e3301 formatted every unknown computed key into one diagnostic, exceeding the policy prose limit"
+)]
+fn js_rule_diagnostic_prose_is_bounded_and_preserves_small_messages() {
+    use brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES;
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["javascript"],
+        "match": { "kind": "object_property", "language_rule": "js/overwritten-property" },
+        "result_detail": "full"
+    }))
+    .unwrap();
+    for count in [1, 100] {
+        let source = format!("const object = {{ {} }};\n", "[key]: 3, ".repeat(count));
+        let fixture = InlineTestProject::with_language(Language::JavaScript)
+            .file("é.js", &source)
+            .build();
+        let analyzer = language_analyzer(Language::JavaScript, fixture.project().clone());
+        let result = execute_code_query_with_access_mode(
+            analyzer.as_ref(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            StructuralAccessMode::ScanOnly,
+            true,
+        )
+        .unwrap()
+        .result;
+        assert_eq!(
+            result.completion(),
+            CodeQueryCompletion::Incomplete {
+                codes: vec![CodeQueryDiagnosticCode::UnsupportedStructuralFeature],
+            }
+        );
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code() == CodeQueryDiagnosticCode::UnsupportedStructuralFeature)
+            .unwrap();
+        assert_eq!(diagnostic.impact(), CodeQueryDiagnosticImpact::Incomplete);
+        let message = diagnostic.message();
+        assert!(message.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        if count == 1 {
+            assert_eq!(
+                message,
+                "javascript overwritten-property is incomplete for é.js: computed property keys without a static value may equal any property at [Range { start_byte: 17, end_byte: 22, start_line: 1, end_line: 1 }]"
+            );
+        } else {
+            assert!(message.contains("total_items=100"), "{message}");
+        }
+    }
 }

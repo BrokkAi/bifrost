@@ -512,15 +512,23 @@ impl<R: RustTypeProofResolver> RustTypeProof<'_, R> {
                 .child_by_field_name("pattern")
                 .is_some_and(|pattern| pattern_is_direct_binding(pattern, expression.byte_range()))
         });
-        if owner.is_some() {
+        if let Some(owner) = owner {
             // At a binding's own declaration, lexical lookup resolves past the
             // pattern to any shadowed outer binding. Never use lexical fallback
-            // here: read only this declaration's own annotation or initializer.
+            // here: read only this declaration's own annotation or initializer,
+            // or resolve a destructured tuple parameter's projected field type.
             let Some(direct_owner) = direct_owner else {
-                // A destructuring binder (e.g. `Query(file_name): Query<String>`) has
-                // no direct type syntax here; the caller resolves its projected field
-                // type through `admit_selected_tuple_binding`.
-                return Storage::Unknown;
+                return match self
+                    .destructured_tuple_parameter_field_type_at_decl(source, owner, expression)
+                {
+                    TupleFieldTypeResolution::Resolved(ty) => {
+                        self.guard_type_ref_storage(&ty, depth - 1, request)
+                    }
+                    TupleFieldTypeResolution::ContentUnknown
+                    | TupleFieldTypeResolution::FixedLimit
+                    | TupleFieldTypeResolution::BudgetExhausted
+                    | TupleFieldTypeResolution::Cancelled => Storage::Unknown,
+                };
             };
             if let Some(ty) = direct_owner.child_by_field_name("type") {
                 return self.guard_syntax_storage(source, ty, depth - 1, request);
@@ -794,11 +802,25 @@ impl<R: RustTypeProofResolver> RustTypeProof<'_, R> {
                 if let Some(ty) = declared {
                     return self.guard_syntax_interior(source, ty, depth - 1);
                 }
-                // An unannotated declaration (or destructured pattern binder)
-                // has no direct type syntax to read here, and receiver lookup
-                // resolves past the `let`.
-                if owner.is_some() {
-                    return Interior::Unknown;
+                // An unannotated direct declaration has no direct type syntax to
+                // read here (and receiver lookup resolves past the `let`); a
+                // destructured tuple-parameter binder resolves its projected
+                // field type from the parameter's formal annotation.
+                if let Some(owner) = owner {
+                    if declaration.is_some() {
+                        return Interior::Unknown;
+                    }
+                    return match self
+                        .destructured_tuple_parameter_field_type_at_decl(source, owner, expression)
+                    {
+                        TupleFieldTypeResolution::Resolved(ty) => {
+                            self.guard_type_ref_interior(&ty, depth - 1)
+                        }
+                        TupleFieldTypeResolution::ContentUnknown
+                        | TupleFieldTypeResolution::FixedLimit
+                        | TupleFieldTypeResolution::BudgetExhausted
+                        | TupleFieldTypeResolution::Cancelled => Interior::Unknown,
+                    };
                 }
                 self.modeled_receiver_type_bounded(source, expression, depth - 1)
                     .map_or(Interior::Unknown, |ty| {

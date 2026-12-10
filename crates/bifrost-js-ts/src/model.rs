@@ -1,5 +1,4 @@
 use crate::primary::JsTsParsedFile;
-use brokk_bifrost_core::analyzer::common::node_source_text;
 use brokk_bifrost_core::analyzer::fq_name::{FqName, SegmentId, SegmentKind, segment_interner};
 use brokk_bifrost_core::analyzer::model::CodeUnitType;
 use brokk_bifrost_core::analyzer::parsed_file::ParsedFile;
@@ -7,6 +6,7 @@ use brokk_bifrost_core::analyzer::structural::materialization::{
     ExportForm, MaterializationRecord,
 };
 use brokk_bifrost_core::analyzer::tree_walk::node_range;
+use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
 use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
 use tree_sitter::Node;
 
@@ -26,6 +26,11 @@ fn file_name_path_segment(file: &ProjectFile) -> SegmentId {
         .and_then(|name| name.to_str())
         .unwrap_or("module");
     segment_interner().intern(name, SegmentKind::Path)
+}
+
+/// A module unit represents a file with at least one direct import fact.
+pub fn module_has_imports(count: usize) -> bool {
+    count > 0
 }
 
 pub fn module_code_unit(file: &ProjectFile) -> CodeUnit {
@@ -114,11 +119,7 @@ pub(crate) fn collect_return_object_literals<'tree>(
             out.push(object);
         }
 
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        push_named_children_reversed(node, &mut stack);
     }
 }
 
@@ -163,71 +164,6 @@ pub(crate) fn add_default_export_unit(
         Some(code_unit.clone()),
     );
     code_unit
-}
-
-/// Records the export row for a named exported declaration (`export class X`,
-/// `export function f`, `export interface I`, `export default function f()`):
-/// the declaration keeps its own name, so the row states the form and name
-/// without re-deriving the declared unit. `is_default` is the dialect's own
-/// default-clause check.
-pub fn record_named_export(
-    source: &str,
-    export: Node<'_>,
-    declaration: Node<'_>,
-    is_default: bool,
-    parsed: &mut ParsedFile,
-) {
-    let Some(name) = declaration.child_by_field_name("name") else {
-        return;
-    };
-    record_export_row(
-        parsed,
-        export,
-        if is_default {
-            ExportForm::DefaultNamed
-        } else {
-            ExportForm::Named
-        },
-        if is_default {
-            "default".to_string()
-        } else {
-            node_source_text(name, source).trim().to_string()
-        },
-        None,
-    );
-}
-
-/// Records one export row per binder of each declarator of an exported
-/// `let`/`const`/`var` statement (issue #1659). A plainly named declarator is
-/// one binder; a destructuring pattern (`export const { a, b: renamed } = ...`)
-/// contributes one row per bound identifier, enumerated through the same
-/// pattern walk that [`add_destructured_binder_units`] uses. The walk is total
-/// over the grammar's declarator name shapes, so an empty pattern (`{}`)
-/// legitimately exports nothing.
-pub fn record_named_declarator_exports(
-    source: &str,
-    export: Node<'_>,
-    declaration: Node<'_>,
-    parsed: &mut ParsedFile,
-) {
-    for index in 0..declaration.named_child_count() {
-        let Some(declarator) = declaration.named_child(index) else {
-            continue;
-        };
-        if declarator.kind() != "variable_declarator" {
-            continue;
-        }
-        let Some(name) = declarator.child_by_field_name("name") else {
-            continue;
-        };
-        for binder in crate::syntax::pattern_binder_identifiers(name) {
-            let exported_name = node_source_text(binder, source).trim().to_string();
-            if exported_name.is_empty() {
-                continue;
-            }
-            record_export_row(parsed, export, ExportForm::Named, exported_name, None);
-        }
-    }
 }
 
 /// Records the `export default name` re-export row: it points at an existing

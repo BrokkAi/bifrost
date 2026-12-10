@@ -134,7 +134,6 @@ mod tests {
             vec![0],
             LanguageDialect::for_path(Language::CSharp, file.rel_path()),
             PreparedSourceOrigin::Disk,
-            None,
         );
         let mut budget = SemanticBudget::default();
         budget

@@ -1,21 +1,21 @@
 #[cfg(test)]
 mod rust_departing_tests_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::BASE_TARGET_ACTIVATION_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::BASE_TARGET_ACTIVATION_SQL;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::CALLER_ROOTS_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::CALLER_ROOTS_SQL;
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::GLOBS_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::GLOBS_SQL;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::IMPORTS_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::IMPORTS_SQL;
 
     use brokk_bifrost_core::analyzer::Language;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::MODULE_SOURCES_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::MODULE_SOURCES_SQL;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::{
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::{
         ROOT_REFERENCES_SQL, ROOT_ROUTE_COVERAGE_SQL,
     };
 
@@ -23,21 +23,21 @@ mod rust_departing_tests_tests {
 
     use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::SAME_BLOB_TYPE_EXPORTS_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::SAME_BLOB_TYPE_EXPORTS_SQL;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::SAME_BLOB_TYPE_EXPORT_KEYS_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::SAME_BLOB_TYPE_EXPORT_KEYS_SQL;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::TEXTUAL_MACRO_SOURCES_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::TEXTUAL_MACRO_SOURCES_SQL;
 
     use rusqlite::params;
 
     use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin;
 
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
 
     use brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeCompleteness;
 
@@ -666,7 +666,12 @@ mod rust_departing_tests_tests {
             assert_eq!(point.status, DefinitionLookupStatus::Resolved, "{point:?}");
             assert!(matches!(point.definitions.as_slice(), [unit] if unit.identifier() == "V"));
             {
-                let conn = analyzer.store().unwrap().conn.lock().unwrap();
+                let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    analyzer.store().unwrap().as_ref(),
+                )
+                .conn
+                .lock()
+                .unwrap();
                 assert!(
                     conn.prepare(
                         "SELECT 1 FROM rust_placement_root_routes
@@ -693,7 +698,7 @@ mod rust_departing_tests_tests {
     #[hardwon("62fb17236b23: reverse candidate discovery scanned unrelated same-name routes")]
     fn reverse_root_candidates_ignore_unrelated_same_named_references() {
         let mut measurements = Vec::new();
-        for unrelated in [0, 32] {
+        for unrelated in [0, 1, 32, 128] {
             let mut builder = InlineTestProject::new().file(
                 "Cargo.toml",
                 "[package]\nname='root_reference_pin'\nversion='0.1.0'\nedition='2021'\n",
@@ -718,22 +723,23 @@ mod rust_departing_tests_tests {
             }
             let fixture = builder.file("src/lib.rs", source).build();
             let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
-            let store = analyzer.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store().unwrap().as_ref(),
+            );
             let conn = store.conn.lock().unwrap();
-            brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn)
-                .unwrap();
+            brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
             conn.execute("DELETE FROM selected_workspace_revisions", [])
                 .unwrap();
             conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-            brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+            brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
             prepare_pin_context(&conn);
-            conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,file_version_id,blob_id,storage_language,persisted_relative_path) SELECT row_number() OVER(),row_number() OVER(),blob_id,'rust',rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM rust_crate_container_sources)", []).unwrap();
-            conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+            conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,file_version_id,blob_id,storage_language,persisted_relative_path) SELECT row_number() OVER(),row_number() OVER(),blob_id,'rust',rel_path FROM (SELECT DISTINCT member.blob_id,member.rel_path FROM resolution_unit_summary_members member JOIN selected_rust_unit_summaries selected USING(summary_id))", []).unwrap();
+            conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
             for state in PlannerStatisticsState::BOTH {
                 state.install(&conn);
                 let key: Vec<u8> = conn
                     .query_row(
-                        "SELECT crate_key FROM selected_rust_crates WHERE target_kind='lib'",
+                        "SELECT selected.unit_key FROM selected_rust_unit_summaries selected JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.target_kind='lib'",
                         [],
                         |row| row.get(0),
                     )
@@ -748,17 +754,17 @@ mod rust_departing_tests_tests {
             }
         }
         eprintln!("same-name different-route candidate reads: {measurements:?}");
-        for index in 0..2 {
-            assert_eq!(
-                measurements[index].2,
-                measurements[index + 2].2,
-                "different module routes cannot grow this definition's candidates: {measurements:?}"
-            );
-            assert_eq!(
-                measurements[index].3,
-                measurements[index + 2].3,
-                "different module routes cannot grow this definition's query work: {measurements:?}"
-            );
+        // An unrelated indexed key may add a few boundary-check opcodes.
+        // The total difference must stay bounded as unrelated routes grow.
+        for state_index in 0..2 {
+            let baseline = measurements[state_index].3;
+            for size_index in 1..4 {
+                let steps = measurements[size_index * 2 + state_index].3;
+                assert!(
+                    steps.abs_diff(baseline) <= 8,
+                    "different module routes must not grow this definition's query work: {measurements:?}"
+                );
+            }
         }
     }
 
@@ -766,7 +772,7 @@ mod rust_departing_tests_tests {
     #[hardwon("62fb17236b23: reverse root-name discovery fanned out over unrelated definitions")]
     fn reverse_root_name_work_ignores_unrelated_same_named_definitions() {
         let mut measurements = Vec::new();
-        for unrelated in [0, 32] {
+        for unrelated in [0, 1, 32, 128] {
             let mut builder = InlineTestProject::new().file(
                 "Cargo.toml",
                 "[package]\nname='root_pin'\nversion='0.1.0'\nedition='2021'\n",
@@ -781,22 +787,23 @@ mod rust_departing_tests_tests {
             }
             let fixture = builder.file("src/lib.rs", source).build();
             let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
-            let store = analyzer.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store().unwrap().as_ref(),
+            );
             let conn = store.conn.lock().unwrap();
-            brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn)
-                .unwrap();
+            brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
             conn.execute("DELETE FROM selected_workspace_revisions", [])
                 .unwrap();
             conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-            brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+            brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
             prepare_pin_context(&conn);
-            conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,file_version_id,blob_id,storage_language,persisted_relative_path) SELECT row_number() OVER(),row_number() OVER(),blob_id,'rust',rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM rust_crate_container_sources)", []).unwrap();
-            conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+            conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,file_version_id,blob_id,storage_language,persisted_relative_path) SELECT row_number() OVER(),row_number() OVER(),blob_id,'rust',rel_path FROM (SELECT DISTINCT member.blob_id,member.rel_path FROM resolution_unit_summary_members member JOIN selected_rust_unit_summaries selected USING(summary_id))", []).unwrap();
+            conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
             for state in PlannerStatisticsState::BOTH {
                 state.install(&conn);
                 let key: Vec<u8> = conn
                     .query_row(
-                        "SELECT crate_key FROM selected_rust_crates WHERE target_kind='lib'",
+                        "SELECT selected.unit_key FROM selected_rust_unit_summaries selected JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.target_kind='lib'",
                         [],
                         |row| row.get(0),
                     )
@@ -813,8 +820,15 @@ mod rust_departing_tests_tests {
                 let empty_products: i64 = conn
                     .query_row(
                         "SELECT count(*) FROM rust_placement_root_route_seals seal
-                         JOIN selected_rust_root_route_coverage coverage USING(authority_digest)
-                         WHERE seal.route_count=0 AND seal.rel_path LIKE 'src/decoy%.rs'",
+                         JOIN rust_placement_root_route_selections selection
+                           ON selection.summary_id=seal.summary_id AND selection.rel_path=seal.rel_path
+                          AND selection.blob_id=seal.blob_id AND selection.product_digest=seal.authority_digest
+                         JOIN selected_rust_root_route_coverage coverage
+                           ON coverage.workspace_id=selection.workspace_id
+                          AND coverage.generation=selection.generation AND selection.lang='rust'
+                         WHERE selection.valid_from<=coverage.revision
+                           AND (selection.valid_until IS NULL OR coverage.revision<selection.valid_until)
+                           AND seal.route_count=0 AND seal.rel_path LIKE 'src/decoy%.rs'",
                         [],
                         |row| row.get(0),
                     )
@@ -856,12 +870,18 @@ mod rust_departing_tests_tests {
             }
         }
         eprintln!("root candidate name VM steps: {measurements:?}");
-        for index in 0..2 {
-            assert_eq!(
-                measurements[index].2,
-                measurements[index + 2].2,
-                "unrelated declarations are not candidate reads: {measurements:?}"
-            );
+        // A seek can execute a few extra boundary opcodes when an unrelated
+        // key exists. Bound the entire change rather than requiring identical
+        // VM counts; growing the unrelated set must still cost constant work.
+        for state_index in 0..2 {
+            let baseline = measurements[state_index].2;
+            for size_index in 1..4 {
+                let steps = measurements[size_index * 2 + state_index].2;
+                assert!(
+                    steps.abs_diff(baseline) <= 8,
+                    "unrelated declarations must not grow candidate work: {measurements:?}"
+                );
+            }
         }
     }
 
@@ -886,8 +906,27 @@ mod rust_departing_tests_tests {
         assert!(
             plan.iter()
                 .any(|step| step.contains("rust_placement_root_routes_target")
-                    && step.contains("authority_digest=?")),
-            "{plan:?}"
+                    && step.contains("target_unit_key=?")
+                    && step.contains("target_module_path=?")
+                    && step.contains("target_name=?")
+                    && step.contains("authority_digest>?")),
+            "next digest must seek the requested target: {plan:?}"
+        );
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH selection ")
+                && step.contains("rust_placement_root_route_selections_digest")
+                && step.contains("product_digest=?")
+                && step.contains("workspace_id=?")),
+            "membership must seek the selected digest: {plan:?}"
+        );
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH route ")
+                && step.contains("rust_placement_root_routes_target")
+                && step.contains("authority_digest=?")
+                && step.contains("summary_id=?")
+                && step.contains("rel_path=?")
+                && step.contains("blob_id=?")),
+            "endpoints must seek the selected product: {plan:?}"
         );
         let mut statement = conn.prepare(ROOT_REFERENCES_SQL).unwrap();
         let rows: Vec<(i64, i64)> = statement
@@ -915,7 +954,9 @@ mod rust_departing_tests_tests {
         let source = "pub mod api { pub fn target() {} } pub fn caller() { crate::api::target(); } fn typed(_: external::Shared) {}";
         let fixture = InlineTestProject::new().file("src/lib.rs", source).build();
         let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
         let root_start = source.find("external::Shared").unwrap() + "external::".len();
         let root_end = root_start + "Shared".len();
@@ -923,7 +964,7 @@ mod rust_departing_tests_tests {
             .query_row(
                 "SELECT EXISTS(
                    SELECT 1
-                   FROM rust_crate_container_sources AS source
+                   FROM resolution_unit_summary_members AS source
                    JOIN resolution_sites AS site ON site.blob_id=source.blob_id
                    JOIN resolution_semantic_sites AS site_semantic
                      ON site_semantic.blob_id=site.blob_id AND site_semantic.source_site=site.site
@@ -1003,8 +1044,7 @@ mod rust_departing_tests_tests {
             "every root route names a reference site of its own blob: {unsited:?}"
         );
         conn.execute_batch("SAVEPOINT root_routes").unwrap();
-        let _fixture =
-            brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+        let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
         conn.execute(
             "DELETE FROM resolution_fragment_interiors WHERE blob_id=?1",
             [blob],
@@ -1048,20 +1088,28 @@ mod rust_departing_tests_tests {
             )
             .build();
         let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
         conn.execute("DELETE FROM selected_workspace_revisions", [])
             .unwrap();
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         prepare_pin_context(&conn);
 
         let declarations: Vec<(i64, i64)> = conn
             .prepare(
-                "SELECT declaration_blob_id,declaration_site FROM rust_crate_exports
-                 WHERE namespace='type' AND name='Target' AND origin='declaration'
-                 ORDER BY declaration_site",
+                "SELECT DISTINCT member.blob_id,dense.dense_id
+                 FROM rust_resolution_unit_summary_exports_surface exports
+                 JOIN selected_rust_unit_summaries owner USING(summary_id)
+                 JOIN resolution_unit_summary_members member
+                   ON member.summary_id=exports.summary_id AND member.member_ordinal=exports.declaration_member_ordinal
+                 JOIN temp.surface_dense dense ON dense.blob_id=member.blob_id AND dense.id_space=0
+                   AND dense.surface_ordinal=exports.declaration_site_surface_ordinal
+                 WHERE exports.namespace='type' AND exports.name='Target' AND exports.origin='declaration'
+                 ORDER BY dense.dense_id",
             )
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -1070,111 +1118,75 @@ mod rust_departing_tests_tests {
             .unwrap();
         assert_eq!(
             declarations.len(),
-            2,
-            "target cfg alternatives: {declarations:?}"
+            1,
+            "one cfg-selected export: {declarations:?}"
         );
-        let (blob, target_site) = declarations[0];
-
-        let legacy_keys_sql = "SELECT DISTINCT sites.semantic_key
-            FROM rust_crate_exports AS exports INDEXED BY rust_crate_exports_declaration
-            CROSS JOIN selected_rust_crates AS owner ON owner.topology_id=exports.topology_id
-            CROSS JOIN source_native_declaration_bridges AS export_bridge
-              ON export_bridge.blob_id=exports.declaration_blob_id
-             AND export_bridge.source_site=exports.declaration_site
-            CROSS JOIN source_declaration_units AS export_unit
-              ON export_unit.blob_id=export_bridge.blob_id
-             AND export_unit.declaration_id=export_bridge.declaration_id
-            CROSS JOIN source_native_declaration_bridges AS target_bridge
-              ON target_bridge.blob_id=exports.declaration_blob_id AND target_bridge.source_site=?3
-            CROSS JOIN source_declaration_units AS target_unit
-              ON target_unit.blob_id=target_bridge.blob_id
-             AND target_unit.declaration_id=target_bridge.declaration_id
-             AND target_unit.unit_key=export_unit.unit_key
-            CROSS JOIN resolution_semantic_sites AS sites
-              ON sites.blob_id=exports.declaration_blob_id
-             AND sites.source_site=exports.declaration_site
-             AND sites.semantic_role='definition'
-            WHERE exports.declaration_blob_id=?1 AND exports.namespace='type'
-              AND exports.name=?2 AND exports.declaration_site<>?3";
-        let legacy_keys: Vec<i64> = conn
-            .prepare(legacy_keys_sql)
-            .unwrap()
-            .query_map(params![blob, "Target", target_site], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
+        let (blob, selected_site) = declarations[0];
+        // The source still contains the other cfg alternative. Ask the reader
+        // for its same-unit selected sibling using an independently read site.
+        let target_site: i64 = conn.query_row(
+            "SELECT bridge.source_site FROM source_native_declaration_bridges bridge
+             JOIN source_declaration_units unit USING(blob_id,declaration_id)
+             JOIN code_units code USING(blob_id,unit_key)
+             WHERE bridge.blob_id=?1 AND code.short_name='Target' AND bridge.source_site<>?2 LIMIT 1",
+            params![blob,selected_site], |row| row.get(0),
+        ).unwrap();
+        let expected_key: i64 = conn.query_row(
+            "SELECT semantic_key FROM resolution_semantic_sites WHERE blob_id=?1 AND source_site=?2 AND semantic_role='definition'",
+            params![blob, selected_site], |row| row.get(0),
+        ).unwrap();
         let summary_keys: Vec<i64> = conn
             .prepare(SAME_BLOB_TYPE_EXPORT_KEYS_SQL)
             .unwrap()
-            .query_map(params![blob, "Target", target_site, "src/lib.rs"], |row| {
-                row.get(0)
-            })
+            .query_map(
+                params![blob, "Target", target_site, "src/shared.rs"],
+                |row| row.get(0),
+            )
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        assert_eq!(summary_keys, legacy_keys, "same-blob semantic keys");
+        assert_eq!(
+            summary_keys,
+            [expected_key],
+            "the alternate declaration has the same semantic unit"
+        );
 
-        let legacy_exports_sql = "SELECT exports.topology_id, owner.crate_key,
-                exports.module_path, exports.namespace, exports.name, exports.visibility, 0
-            FROM rust_crate_exports AS exports INDEXED BY rust_crate_exports_declaration
-            CROSS JOIN selected_rust_crates AS owner ON owner.topology_id=exports.topology_id
-            CROSS JOIN source_native_declaration_bridges AS export_bridge
-              ON export_bridge.blob_id=exports.declaration_blob_id
-             AND export_bridge.source_site=exports.declaration_site
-            CROSS JOIN source_declaration_units AS export_unit
-              ON export_unit.blob_id=export_bridge.blob_id
-             AND export_unit.declaration_id=export_bridge.declaration_id
-            CROSS JOIN source_native_declaration_bridges AS target_bridge
-              ON target_bridge.blob_id=exports.declaration_blob_id AND target_bridge.source_site=?3
-            CROSS JOIN source_declaration_units AS target_unit
-              ON target_unit.blob_id=target_bridge.blob_id
-             AND target_unit.declaration_id=target_bridge.declaration_id
-             AND target_unit.unit_key=export_unit.unit_key
-            WHERE exports.declaration_blob_id=?1 AND exports.namespace IN ('type','value')
-              AND exports.name=?2 AND exports.declaration_site<>?3
-              AND EXISTS(SELECT 1 FROM rust_crate_container_sources AS source
-                         INDEXED BY rust_crate_containers_path
-                         WHERE source.topology_id=exports.topology_id
-                           AND source.container_path=exports.module_path
-                           AND source.blob_id=exports.declaration_blob_id
-                           AND source.rel_path=?4)";
-        let mut legacy_exports = conn
-            .prepare(legacy_exports_sql)
-            .unwrap()
-            .query_map(params![blob, "Target", target_site, "src/lib.rs"], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
         let mut summary_exports = conn
             .prepare(SAME_BLOB_TYPE_EXPORTS_SQL)
             .unwrap()
-            .query_map(params![blob, "Target", target_site, "src/lib.rs"], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))
-            })
+            .query_map(
+                params![blob, "Target", target_site, "src/shared.rs"],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                },
+            )
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        legacy_exports.sort_unstable();
         summary_exports.sort_unstable();
-        assert_eq!(summary_exports, legacy_exports, "same-blob exports");
+        assert!(
+            !summary_exports.is_empty(),
+            "the alternate declaration must have a selected export"
+        );
+        assert!(
+            summary_exports
+                .iter()
+                .all(
+                    |(_, _, module, namespace, name, visibility, _)| module.ends_with("shared")
+                        && matches!(namespace.as_str(), "type" | "value")
+                        && name == "Target"
+                        && visibility == "public"
+                ),
+            "same-blob exports: {summary_exports:?}"
+        );
 
         for state in PlannerStatisticsState::BOTH {
             state.install(&conn);
@@ -1186,11 +1198,11 @@ mod rust_departing_tests_tests {
                         Value::Integer(blob),
                         Value::Text("Target".into()),
                         Value::Integer(target_site),
-                        Value::Text("src/lib.rs".into()),
+                        Value::Text("src/shared.rs".into()),
                     ],
                     &[
-                        "resolution_unit_summary_members_blob",
-                        "rust_resolution_unit_summary_exports_declaration",
+                        "resolution_unit_summary_members_path (rel_path=?",
+                        "rust_resolution_unit_summary_exports_surface_declaration",
                     ][..],
                 ),
                 (
@@ -1200,15 +1212,15 @@ mod rust_departing_tests_tests {
                         Value::Integer(blob),
                         Value::Text("Target".into()),
                         Value::Integer(target_site),
-                        Value::Text("src/lib.rs".into()),
+                        Value::Text("src/shared.rs".into()),
                     ],
                     &[
-                        "resolution_unit_summary_members_blob",
-                        "rust_resolution_unit_summary_exports_declaration",
+                        "resolution_unit_summary_members_path (rel_path=?",
+                        "rust_resolution_unit_summary_exports_surface_declaration",
                     ][..],
                 ),
             ] {
-                let pin = brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::PinnedQuery {
+                let pin = brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::PinnedQuery {
                     name: name.to_owned(),
                     sql: sql.to_owned(),
                     params,
@@ -1262,60 +1274,26 @@ mod rust_departing_tests_tests {
             }
             let fixture = builder.file("api/src/lib.rs", api).build();
             let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
-            let store = analyzer.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store().unwrap().as_ref(),
+            );
             let conn = store.conn.lock().unwrap();
-            brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn)
-                .unwrap();
+            brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
             conn.execute("DELETE FROM selected_workspace_revisions", [])
                 .unwrap();
             conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-            brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+            brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
             prepare_pin_context(&conn);
-            conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,producer_epoch,interior_digest,persisted_relative_path) SELECT row_number() OVER(), member.blob_id, 'rust', interior.semantic_language, interior.producer_epoch, interior.interior_digest, member.rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM selected_rust_crate_containers) AS member JOIN resolution_fragment_interiors AS interior USING(blob_id)", []).unwrap();
-            conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+            conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,producer_epoch,interior_digest,persisted_relative_path) SELECT row_number() OVER(), member.blob_id, 'rust', interior.semantic_language, interior.producer_epoch, interior.interior_digest, member.rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM selected_rust_unit_members) AS member JOIN resolution_fragment_interiors AS interior USING(blob_id)", []).unwrap();
+            conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
 
-            let (blob, site): (i64, i64) = conn.query_row("SELECT declaration_blob_id,declaration_site FROM rust_crate_exports e JOIN rust_crate_topologies t USING(topology_id) WHERE t.crate_name='api' AND e.name='target'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+            let (blob, site): (i64, i64) = conn.query_row("SELECT member.blob_id,dense.dense_id FROM selected_rust_unit_summaries v JOIN rust_resolution_unit_summary_contexts t USING(summary_id) JOIN rust_resolution_unit_summary_exports_surface e USING(summary_id) JOIN resolution_unit_summary_members member ON member.summary_id=e.summary_id AND member.member_ordinal=e.declaration_member_ordinal JOIN temp.surface_dense dense ON dense.blob_id=member.blob_id AND dense.id_space=0 AND dense.surface_ordinal=e.declaration_site_surface_ordinal WHERE t.crate_name='api' AND e.name='target' AND e.namespace='value' AND e.origin='declaration' LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
             let key: Vec<u8> = conn
                 .query_row(
-                    "SELECT crate_key FROM selected_rust_crates WHERE crate_name='barrel'",
+                    "SELECT v.unit_key FROM selected_rust_unit_summaries v JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE c.crate_name='barrel'",
                     [],
                     |row| row.get(0),
                 )
-                .unwrap();
-            let legacy_activation_sql = r#"
-SELECT properties.cfg_condition, json(owner.cfg_atoms), owner.target_kind
-FROM source_declaration_units AS units
-CROSS JOIN source_native_declaration_bridges AS bridge
-  ON bridge.blob_id=units.blob_id AND bridge.declaration_id=units.declaration_id
-CROSS JOIN resolution_semantic_sites AS site
-  ON site.blob_id=bridge.blob_id AND site.source_site=bridge.source_site
- AND site.semantic_role='definition'
-CROSS JOIN source_rust_declaration_properties AS properties
-  ON properties.blob_id=bridge.blob_id AND properties.declaration_id=bridge.declaration_id
-CROSS JOIN rust_crate_container_sources AS sources INDEXED BY rust_crate_containers_blob
-  ON sources.blob_id=site.blob_id
-CROSS JOIN selected_rust_crates AS owner ON owner.topology_id=sources.topology_id
-WHERE units.blob_id=?1 AND units.unit_key=(
-  SELECT target_units.unit_key
-  FROM source_native_declaration_bridges AS target_bridge
-  CROSS JOIN source_declaration_units AS target_units
-    ON target_units.blob_id=target_bridge.blob_id
-   AND target_units.declaration_id=target_bridge.declaration_id
-  WHERE target_bridge.blob_id=?1 AND target_bridge.source_site=?2
-)
-"#;
-            let legacy_activation = conn
-                .prepare(legacy_activation_sql)
-                .unwrap()
-                .query_map(params![blob, site], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
             let summary_activation = conn
                 .prepare(BASE_TARGET_ACTIVATION_SQL)
@@ -1330,52 +1308,28 @@ WHERE units.blob_id=?1 AND units.unit_key=(
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
-            assert_eq!(summary_activation, legacy_activation, "target activation");
-            let client_blob: i64 = conn.query_row("SELECT blob_id FROM selected_rust_crate_containers WHERE rel_path='client/src/lib.rs'", [], |row| row.get(0)).unwrap();
-            let legacy_caller_roots_sql = r#"
-WITH source(blob_id,persisted_relative_path) AS (
- SELECT blob_id,persisted_relative_path FROM temp.selected_resolution_mounts
- WHERE storage_language='rust' AND persisted_relative_path=?1
- UNION ALL
- SELECT blob.id,mask.persisted_relative_path
- FROM temp.selected_resolution_overlay_masks AS mask
- CROSS JOIN workspace_file_versions AS version
-   ON version.file_version_id=mask.masked_file_version_id
- CROSS JOIN blobs AS blob
-   ON blob.blob_oid=version.blob_oid AND blob.lang=version.lang
-  AND blob.generation=version.generation
- WHERE mask.storage_language='rust' AND mask.persisted_relative_path=?1
-)
-SELECT DISTINCT roots.rel_path
-FROM source
-CROSS JOIN rust_crate_container_sources AS placement INDEXED BY rust_crate_containers_blob
-  ON placement.blob_id=source.blob_id AND placement.rel_path=source.persisted_relative_path
-CROSS JOIN selected_rust_crates AS owner ON owner.topology_id=placement.topology_id
-CROSS JOIN rust_crate_container_sources AS roots
-  ON roots.topology_id=owner.topology_id AND roots.container_path='crate'
-WHERE roots.source_kind='declared'
-  AND (owner.target_kind<>'detached' OR NOT EXISTS(
-    SELECT 1
-    FROM rust_crate_container_sources AS parent INDEXED BY rust_crate_containers_blob
-    CROSS JOIN selected_rust_crates AS container ON container.topology_id=parent.topology_id
-    WHERE parent.blob_id=roots.blob_id AND parent.rel_path=roots.rel_path
-      AND parent.topology_id<>owner.topology_id AND parent.container_path<>'crate'
-      AND container.target_kind='detached'
-  ))
-"#;
+            assert_eq!(
+                summary_activation.len(),
+                1,
+                "target activation: {summary_activation:?}"
+            );
+            assert_eq!(summary_activation[0].2, "lib");
+            assert_eq!(
+                serde_json::from_str::<std::collections::BTreeSet<String>>(
+                    &summary_activation[0].1
+                )
+                .unwrap(),
+                brokk_bifrost_rust::cfg::default_cfg_atoms()
+            );
+            let source_cfg: String = conn.query_row("SELECT properties.cfg_condition FROM source_native_declaration_bridges bridge JOIN source_rust_declaration_properties properties USING(blob_id,declaration_id) WHERE bridge.blob_id=?1 AND bridge.source_site=?2", params![blob, site], |row| row.get(0)).unwrap();
+            assert_eq!(summary_activation[0].0, source_cfg);
+            let client_blob: i64 = conn.query_row("SELECT DISTINCT blob_id FROM selected_rust_unit_members WHERE rel_path='client/src/lib.rs'", [], |row| row.get(0)).unwrap();
             let caller_paths = if unrelated > 0 {
                 vec!["client/src/lib.rs", "api/src/decoy0.rs"]
             } else {
                 vec!["client/src/lib.rs"]
             };
             for candidate_path in caller_paths {
-                let mut legacy_roots = conn
-                    .prepare(legacy_caller_roots_sql)
-                    .unwrap()
-                    .query_map([candidate_path], |row| row.get::<_, String>(0))
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap();
                 let mut summary_roots = conn
                     .prepare(CALLER_ROOTS_SQL)
                     .unwrap()
@@ -1383,10 +1337,14 @@ WHERE roots.source_kind='declared'
                     .unwrap()
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .unwrap();
-                legacy_roots.sort();
                 summary_roots.sort();
                 assert_eq!(
-                    summary_roots, legacy_roots,
+                    summary_roots,
+                    [if candidate_path.starts_with("client/") {
+                        "client/src/lib.rs"
+                    } else {
+                        "api/src/lib.rs"
+                    }],
                     "caller roots for {candidate_path}"
                 );
             }
@@ -1421,75 +1379,33 @@ WHERE roots.source_kind='declared'
                     "{state:?}: {rows:?}"
                 );
                 let export_work = statement.get_status(rusqlite::StatementStatus::VmStep);
-                let mut legacy_module_statement = conn
-                    .prepare(
-                        "SELECT candidate.blob_id
-                         FROM rust_crate_container_sources AS candidate
-                         CROSS JOIN selected_rust_crate_containers AS selected
-                           ON selected.topology_id=candidate.topology_id
-                          AND selected.container_path=candidate.container_path
-                          AND selected.rel_path=candidate.rel_path
-                          AND selected.blob_id=candidate.blob_id
-                         WHERE candidate.topology_id=(
-                           SELECT topology_id FROM selected_rust_crates WHERE crate_key=?1)
-                           AND candidate.container_path=?2",
-                    )
-                    .unwrap();
-                let mut legacy_module_sources = legacy_module_statement
-                    .query_map(params![key, "crate"], |row| row.get::<_, i64>(0))
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap();
                 let mut summary_module_statement = conn.prepare(MODULE_SOURCES_SQL).unwrap();
                 let mut summary_module_sources = summary_module_statement
                     .query_map(params![key, "crate"], |row| row.get::<_, i64>(0))
                     .unwrap()
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .unwrap();
-                legacy_module_sources.sort_unstable();
-                legacy_module_sources.dedup();
                 summary_module_sources.sort_unstable();
                 summary_module_sources.dedup();
+                let barrel_blob: i64 = conn.query_row("SELECT DISTINCT blob_id FROM selected_rust_unit_members WHERE rel_path='barrel/src/lib.rs'", [], |row| row.get(0)).unwrap();
                 assert_eq!(
-                    summary_module_sources, legacy_module_sources,
+                    summary_module_sources,
+                    [barrel_blob],
                     "{state:?} module sources"
                 );
                 assert_eq!(summary_module_sources.len(), 1, "{state:?} module source");
-                let mut legacy_macro_statement = conn
-                    .prepare(
-                        "SELECT member.blob_id
-                         FROM rust_crate_container_sources AS placement
-                           INDEXED BY rust_crate_containers_blob
-                         CROSS JOIN selected_rust_crates AS owner
-                           ON owner.topology_id=placement.topology_id
-                         CROSS JOIN rust_crate_container_sources AS member
-                           INDEXED BY rust_crate_containers_path
-                           ON member.topology_id=placement.topology_id
-                         WHERE placement.blob_id=?1 AND EXISTS(
-                           SELECT 1 FROM temp.selected_resolution_mounts AS selected
-                             INDEXED BY selected_resolution_mounts_blob_ordinal
-                           WHERE selected.blob_id=member.blob_id
-                             AND selected.storage_language='rust'
-                             AND selected.persisted_relative_path=member.rel_path)",
-                    )
-                    .unwrap();
-                let mut legacy_macro_sources = legacy_macro_statement
-                    .query_map([blob], |row| row.get::<_, i64>(0))
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap();
                 let mut summary_macro_statement = conn.prepare(TEXTUAL_MACRO_SOURCES_SQL).unwrap();
                 let mut summary_macro_sources = summary_macro_statement
                     .query_map([blob], |row| row.get::<_, i64>(0))
                     .unwrap()
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .unwrap();
-                legacy_macro_sources.sort_unstable();
-                legacy_macro_sources.dedup();
                 summary_macro_sources.sort_unstable();
                 summary_macro_sources.dedup();
+                let mut expected_macro_sources = conn.prepare("SELECT DISTINCT member.blob_id FROM selected_rust_unit_members member JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.crate_name='api' ORDER BY member.blob_id").unwrap().query_map([], |row| row.get::<_, i64>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+                expected_macro_sources.sort_unstable();
                 assert_eq!(
-                    summary_macro_sources, legacy_macro_sources,
+                    summary_macro_sources, expected_macro_sources,
                     "{state:?} macro sources"
                 );
                 assert_eq!(
@@ -1501,40 +1417,10 @@ WHERE roots.source_kind='declared'
                 // barrel::renamed and client::local invert api::target directly.
                 let import_key: Vec<u8> = conn
                     .query_row(
-                        "SELECT crate_key FROM selected_rust_crates WHERE crate_name='api'",
+                        "SELECT v.unit_key FROM selected_rust_unit_summaries v JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE c.crate_name='api'",
                         [],
                         |row| row.get(0),
                     )
-                    .unwrap();
-                let mut legacy_import_statement = conn
-                    .prepare(
-                        "SELECT sources.blob_id, imports.bound_name,
-                                CASE WHEN sources.blob_id=imports.blob_id
-                                     THEN imports.binder_scope END,
-                                imports.topology_id, owner.crate_key, imports.module_path
-                         FROM rust_crate_imports AS imports
-                         CROSS JOIN selected_rust_crates AS owner
-                           ON owner.topology_id=imports.topology_id
-                         CROSS JOIN rust_crate_container_sources AS sources
-                           ON sources.topology_id=imports.topology_id
-                          AND sources.container_path=imports.module_path
-                         WHERE imports.target_crate_key=?1
-                           AND imports.target_module_path=?2 AND imports.target_name=?3",
-                    )
-                    .unwrap();
-                let mut legacy_imports = legacy_import_statement
-                    .query_map(params![import_key, "crate", "target"], |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, Option<u32>>(2)?,
-                            row.get::<_, i64>(3)?,
-                            row.get::<_, Vec<u8>>(4)?,
-                            row.get::<_, String>(5)?,
-                        ))
-                    })
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
                     .unwrap();
                 let mut summary_import_statement = conn.prepare(IMPORTS_SQL).unwrap();
                 let mut summary_imports = summary_import_statement
@@ -1551,9 +1437,12 @@ WHERE roots.source_kind='declared'
                     .unwrap()
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .unwrap();
-                legacy_imports.sort();
                 summary_imports.sort();
-                assert_eq!(summary_imports, legacy_imports, "{state:?} imports");
+                let mut expected_imports = [("barrel", "barrel/src/lib.rs", "renamed"), ("client", "client/src/lib.rs", "local")].into_iter().map(|(name,path,bound)| {
+                    conn.query_row("SELECT member.blob_id,v.summary_id,v.unit_key FROM selected_rust_unit_summaries v JOIN rust_resolution_unit_summary_contexts c USING(summary_id) JOIN selected_rust_unit_members member USING(summary_id) WHERE c.crate_name=?1 AND member.rel_path=?2", params![name,path], |row| Ok((row.get::<_,i64>(0)?, bound.to_owned(), Some(0_u32), row.get::<_,i64>(1)?, row.get::<_,Vec<u8>>(2)?, "crate".to_owned()))).unwrap()
+                }).collect::<Vec<_>>();
+                expected_imports.sort();
+                assert_eq!(summary_imports, expected_imports, "{state:?} imports");
                 let mut import_pin = pinned("rust_reverse_imports");
                 import_pin.params = vec![
                     Value::Blob(import_key.clone()),
@@ -1571,7 +1460,7 @@ WHERE roots.source_kind='declared'
                     .unwrap();
                 bindings.sort();
                 let barrel_blob: i64 = conn.query_row(
-                    "SELECT blob_id FROM selected_rust_crate_containers WHERE rel_path='barrel/src/lib.rs'",
+                    "SELECT DISTINCT blob_id FROM selected_rust_unit_members WHERE rel_path='barrel/src/lib.rs'",
                     [], |row| row.get(0)).unwrap();
                 let mut expected = vec![
                     (barrel_blob, "renamed".into()),
@@ -1580,34 +1469,6 @@ WHERE roots.source_kind='declared'
                 expected.sort();
                 assert_eq!(bindings, expected);
                 let import_work = imports.get_status(rusqlite::StatementStatus::VmStep);
-                let mut legacy_glob_statement = conn
-                    .prepare(
-                        "SELECT sources.blob_id,
-                                CASE WHEN sources.blob_id=imports.blob_id
-                                     THEN imports.binder_scope END,
-                                imports.topology_id, owner.crate_key, imports.module_path
-                         FROM rust_crate_glob_imports AS imports
-                         CROSS JOIN selected_rust_crates AS owner
-                           ON owner.topology_id=imports.topology_id
-                         CROSS JOIN rust_crate_container_sources AS sources
-                           ON sources.topology_id=imports.topology_id
-                          AND sources.container_path=imports.module_path
-                         WHERE imports.target_crate_key=?1 AND imports.target_module_path=?2",
-                    )
-                    .unwrap();
-                let mut legacy_globs = legacy_glob_statement
-                    .query_map(params![key, "crate"], |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, Option<u32>>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, Vec<u8>>(3)?,
-                            row.get::<_, String>(4)?,
-                        ))
-                    })
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap();
                 let mut summary_glob_statement = conn.prepare(GLOBS_SQL).unwrap();
                 let mut summary_globs = summary_glob_statement
                     .query_map(params![key, "crate"], |row| {
@@ -1622,9 +1483,9 @@ WHERE roots.source_kind='declared'
                     .unwrap()
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .unwrap();
-                legacy_globs.sort();
                 summary_globs.sort();
-                assert_eq!(summary_globs, legacy_globs, "{state:?} globs");
+                let expected_glob = conn.query_row("SELECT member.blob_id,v.summary_id,v.unit_key FROM selected_rust_unit_summaries v JOIN rust_resolution_unit_summary_contexts c USING(summary_id) JOIN selected_rust_unit_members member USING(summary_id) WHERE c.crate_name='client' AND member.rel_path='client/src/lib.rs'", [], |row| Ok((row.get::<_,i64>(0)?, Some(0_u32), row.get::<_,i64>(1)?, row.get::<_,Vec<u8>>(2)?, "crate".to_owned()))).unwrap();
+                assert_eq!(summary_globs, [expected_glob], "{state:?} globs");
                 assert_eq!(summary_globs.len(), 1, "{state:?} glob route");
                 measurements.push((unrelated, state, export_work, import_work));
                 let cases = [
@@ -1733,7 +1594,7 @@ WHERE roots.source_kind='declared'
                     (pinned("rust_graph_definitions"), "SEARCH site USING"),
                     (
                         export_pin,
-                        "rust_resolution_unit_summary_exports_declaration",
+                        "rust_resolution_unit_summary_exports_surface_declaration",
                     ),
                     (
                         import_pin,

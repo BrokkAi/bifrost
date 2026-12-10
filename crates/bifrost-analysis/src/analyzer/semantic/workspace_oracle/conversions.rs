@@ -24,6 +24,7 @@ pub(super) struct ConversionRows {
     rows: Option<Vec<ArgumentConversion>>,
     lookup_incomplete: bool,
     examined: usize,
+    proof_work: SemanticWork,
 }
 
 pub(super) struct ConversionCandidate {
@@ -64,6 +65,22 @@ impl WorkspaceSemanticOracle<'_> {
         call: &CallSiteHandle,
         dispatch: &SemanticOutcome<crate::analyzer::semantic::DispatchResult>,
         request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticOutcome<bool>, SemanticProviderError> {
+        let mut resolver = crate::analyzer::usages::get_definition::ScalarCallTargetSession::new(
+            self.workspace.analyzer(),
+        );
+        let _producer_work =
+            brokk_bifrost_core::analyzer::carried_context::install_rust_producer_meter_if_absent();
+        self.call_conversion_with_resolver(call, dispatch, request, &mut resolver, None)
+    }
+
+    pub(crate) fn call_conversion_with_resolver(
+        &self,
+        call: &CallSiteHandle,
+        dispatch: &SemanticOutcome<crate::analyzer::semantic::DispatchResult>,
+        request: &mut SemanticRequest<'_>,
+        resolver: &mut dyn crate::analyzer::usages::call_conversion::ConversionMacroResolver,
+        token: Option<crate::analyzer::QueryToken<'_>>,
     ) -> Result<SemanticOutcome<bool>, SemanticProviderError> {
         let before = request.budget.used();
         match dispatch {
@@ -195,13 +212,45 @@ impl WorkspaceSemanticOracle<'_> {
             }
         };
 
-        match self.conversion_sources.actuals_may_run_user_code(
-            analyzer,
-            &file,
-            &range,
-            request.budget,
-            Some(&selected),
-        ) {
+        let scope = token
+            .is_none()
+            .then(|| AnalyzerQueryScope::with_cancellation(analyzer, request.cancellation));
+        let token = match token {
+            Some(token) => token,
+            None => scope
+                .as_ref()
+                .expect("standalone conversion owns its scope")
+                .token(),
+        };
+        let effect = {
+            let proof = crate::analyzer::usages::call_conversion::CallConversionProofContext::new(
+                token,
+                request.cancellation,
+                request.budget,
+                resolver,
+            );
+            let effect = self.conversion_sources.actuals_may_run_user_code(
+                analyzer,
+                &file,
+                &range,
+                &proof,
+                Some(&selected),
+            );
+            match proof.exceeded() {
+                Some(exceeded) => Err(exceeded),
+                None => effect,
+            }
+        };
+        if request.cancellation.is_cancelled() {
+            return Ok(SemanticOutcome::Cancelled {
+                partial: None,
+                work: request.budget.used().saturating_sub(before),
+            });
+        }
+        if let Some(error) = crate::analyzer::i_analyzer::current_own_store_error() {
+            return Err(SemanticProviderError::internal(error.to_string()));
+        }
+        match effect {
             Ok(false) => {
                 return Ok(SemanticOutcome::Complete {
                     value: false,
@@ -220,7 +269,8 @@ impl WorkspaceSemanticOracle<'_> {
         let mut candidates = Vec::new();
         if let Some(dispatch) = dispatch.available_value() {
             for candidate in dispatch.candidates() {
-                let rows = self.call_conversions(call, candidate, request)?;
+                let rows =
+                    self.call_conversions_with_resolver(call, candidate, request, resolver)?;
                 match rows {
                     SemanticOutcome::Cancelled { .. } => {
                         return Ok(SemanticOutcome::Cancelled {
@@ -245,34 +295,62 @@ impl WorkspaceSemanticOracle<'_> {
         // The answer depends on the dispatch the caller supplies, so the memo
         // holds one effect per (call, candidate): a later, more complete
         // dispatch for the same call reads its new candidates' effects.
-        let answer = candidates.is_empty()
-            || candidates.iter().any(|(candidate, rows)| {
-                *crate::analyzer::usages::common::query_memo_value(
-                    &self.conversion_effects,
-                    analyzer,
-                    &(call.clone(), (*candidate).clone(), selected.clone()),
-                    || {
-                        rows.iter().any(|row| row.may_run_user_code)
-                            || self
-                                .conversion_sources
-                                .shape(analyzer, &file, &range, Some(&selected))
-                                .as_ref()
-                                .is_none_or(|shape| {
-                                    shape.arguments.iter().any(|actual| {
-                                        !rows.iter().any(|row| row.range == actual.range)
-                                            && self
-                                                .conversion_sources
-                                                .selected_actual_may_run_user_code(
-                                                    analyzer,
-                                                    &file,
-                                                    &actual.range,
-                                                    &selected,
-                                                )
+        let (answer, exceeded) = {
+            let proof = crate::analyzer::usages::call_conversion::CallConversionProofContext::new(
+                token,
+                request.cancellation,
+                request.budget,
+                resolver,
+            );
+            let answer = candidates.is_empty()
+                || candidates.iter().any(|(candidate, rows)| {
+                    crate::analyzer::usages::call_conversion::conversion_proof_memo_value(
+                        &self.conversion_effects,
+                        analyzer,
+                        &(call.clone(), (*candidate).clone(), selected.clone()),
+                        Some(&proof),
+                        || {
+                            rows.iter().any(|row| row.may_run_user_code)
+                                || self
+                                    .conversion_sources
+                                    .shape(analyzer, &file, &range, Some(&selected))
+                                    .as_ref()
+                                    .is_none_or(|shape| {
+                                        shape.arguments.iter().any(|actual| {
+                                            !rows.iter().any(|row| row.range == actual.range)
+                                                && self
+                                                    .conversion_sources
+                                                    .selected_actual_may_run_user_code_with_proof(
+                                                        analyzer,
+                                                        &file,
+                                                        &actual.range,
+                                                        &selected,
+                                                        Some(&proof),
+                                                    )
+                                        })
                                     })
-                                })
-                    },
-                )
+                        },
+                    )
+                    .value
+                });
+            (answer, proof.exceeded())
+        };
+        if request.cancellation.is_cancelled() {
+            return Ok(SemanticOutcome::Cancelled {
+                partial: None,
+                work: request.budget.used().saturating_sub(before),
             });
+        }
+        if let Some(error) = crate::analyzer::i_analyzer::current_own_store_error() {
+            return Err(SemanticProviderError::internal(error.to_string()));
+        }
+        if let Some(exceeded) = exceeded {
+            return Ok(SemanticOutcome::ExceededBudget {
+                partial: None,
+                exceeded,
+                work: request.budget.used().saturating_sub(before),
+            });
+        }
         Ok(SemanticOutcome::Complete {
             value: answer,
             work: request.budget.used().saturating_sub(before),
@@ -289,9 +367,22 @@ impl WorkspaceSemanticOracle<'_> {
         candidate: &DispatchCandidate,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<Vec<ArgumentConversion>>, SemanticProviderError> {
-        let _scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let mut resolver = crate::analyzer::usages::get_definition::ScalarCallTargetSession::new(
             self.workspace.analyzer(),
-            self.active_semantic_model_snapshot(),
+        );
+        self.call_conversions_with_resolver(call, candidate, request, &mut resolver)
+    }
+
+    fn call_conversions_with_resolver(
+        &self,
+        call: &CallSiteHandle,
+        candidate: &DispatchCandidate,
+        request: &mut SemanticRequest<'_>,
+        resolver: &mut dyn crate::analyzer::usages::call_conversion::ConversionMacroResolver,
+    ) -> Result<SemanticOutcome<Vec<ArgumentConversion>>, SemanticProviderError> {
+        let _scope = AnalyzerQueryScope::with_semantic_model_input(
+            self.workspace.analyzer(),
+            self.semantic_model_input().clone(),
         );
         let before = request.budget.used();
         let mut work = SemanticWork::default();
@@ -407,313 +498,364 @@ impl WorkspaceSemanticOracle<'_> {
         // A cancelled lookup is not an answer: neither memo retains it, so a
         // later request with a live token recomputes it.
         struct LookupCancelled;
-        let cached = match crate::analyzer::usages::common::query_memo_result(
-            &self.conversion_rows,
-            analyzer,
-            &cache_key,
-            || {
-                let mut cancelled = false;
-                let mut examined = 0;
-                let mut lookup_incomplete_reason = candidate
-                    .unique_incomplete_native_source_reason()
-                    .map(str::to_owned);
-                let lookup_status_incomplete = lookup_incomplete_reason.is_some();
-                let result = (|| {
-                    let shape =
-                        self.conversion_sources
-                            .shape(analyzer, file, &range, Some(&selected))?;
-                    let java = crate::analyzer::common::language_for_file(file)
-                        == crate::analyzer::Language::Java;
-                    // Java converts each argument to the compile-time
-                    // declaration's formal type, and every runtime override
-                    // receives that value unchanged (#11296). A unique static
-                    // selection, checked below, replaces the candidate's own
-                    // proof there.
-                    if !java
-                        && !candidate
-                            .proof()
-                            .establishes_complete_evidence(candidate.completeness())
-                        && !lookup_status_incomplete
-                    {
-                        return None;
-                    }
-                    let mut static_declaration = None;
-                    // Java conversion evidence requires a uniquely selected overload.
-                    // A complete candidate declaration alone does not establish that
-                    // this call selected its signature.
-                    if java {
-                        let selected = match crate::analyzer::usages::common::query_memo_result(
-                            &self.conversion_java_targets,
+        let mut proof_exceeded = None;
+        let built_rows = std::cell::Cell::new(false);
+        let (rows, lookup_incomplete, examined) = {
+            let cached = match crate::analyzer::usages::common::query_memo_result(
+                &self.conversion_rows,
+                analyzer,
+                &cache_key,
+                || {
+                    built_rows.set(true);
+                    let proof_before = request.budget.used();
+                    let mut cancelled = false;
+                    let mut examined = 0;
+                    let mut lookup_incomplete_reason = candidate
+                        .unique_incomplete_native_source_reason()
+                        .map(str::to_owned);
+                    let lookup_status_incomplete = lookup_incomplete_reason.is_some();
+                    let result = (|| {
+                        let shape = self.conversion_sources.shape(
                             analyzer,
-                            call,
-                            || {
-                                let selected = (|| {
-                                    let prepared =
-                                        self.conversion_sources.source(analyzer, file)?;
-                                    let callee = shape.outcome.callee_range?;
-                                    let lookup = resolve_call_target_batch_with_preparation(
-                                        analyzer,
-                                        _scope.token(),
-                                        vec![DefinitionLookupRequest {
-                                            file: file.clone(),
-                                            line: None,
-                                            column: None,
-                                            start_byte: Some(callee.start_byte),
-                                            end_byte: Some(callee.end_byte),
-                                        }],
-                                        file.clone(),
-                                        Arc::clone(prepared.preparation.source()),
-                                        None,
-                                        Some(&prepared.preparation),
-                                        Some(request.cancellation),
-                                    )
-                                    .into_iter()
-                                    .next()?;
-                                    if lookup.truncated
-                                        || lookup.structure_unavailable
-                                        || lookup.unproven_link_unit
-                                    {
-                                        return None;
-                                    }
-                                    if lookup.outcome.status == DefinitionLookupStatus::Resolved {
-                                        let [target] = lookup.outcome.definitions.as_slice() else {
-                                            return None;
-                                        };
-                                        Some((target.clone(), None))
-                                    } else {
-                                        // The lookup kept one source candidate but did
-                                        // not complete the binding: the selection is
-                                        // incomplete, and so are its conversions.
-                                        let (target, reason) =
-                                            lookup.unique_incomplete_native_source_candidate()?;
-                                        Some((target.clone(), Some(Box::from(reason))))
-                                    }
-                                })();
-                                if request.cancellation.is_cancelled() {
-                                    return Err(LookupCancelled);
-                                }
-                                Ok(selected)
-                            },
-                        ) {
-                            Ok(selected) => selected,
-                            Err(LookupCancelled) => {
-                                cancelled = true;
-                                return None;
-                            }
-                        };
-                        let (target, selection_incomplete) = selected.as_ref()?;
-                        let span = candidate.target().semantics().locator().anchor().span();
-                        if target.source() != &sources[1].0
-                            || !analyzer.ranges_of(target).iter().any(|range| {
-                                range.start_byte == span.start_byte() as usize
-                                    && range.end_byte == span.end_byte() as usize
-                            })
-                        {
-                            static_declaration = Some(target.clone());
-                        } else if !candidate
-                            .proof()
-                            .establishes_complete_evidence(candidate.completeness())
+                            file,
+                            &range,
+                            Some(&selected),
+                        )?;
+                        let java = crate::analyzer::common::language_for_file(file)
+                            == crate::analyzer::Language::Java;
+                        // Java converts each argument to the compile-time
+                        // declaration's formal type, and every runtime override
+                        // receives that value unchanged (#11296). A unique static
+                        // selection, checked below, replaces the candidate's own
+                        // proof there.
+                        if !java
+                            && !candidate
+                                .proof()
+                                .establishes_complete_evidence(candidate.completeness())
                             && !lookup_status_incomplete
                         {
-                            // The candidate is the static selection itself; its
-                            // own evidence still governs, as for other languages.
                             return None;
                         }
-                        if let Some(reason) = selection_incomplete {
-                            lookup_incomplete_reason.get_or_insert_with(|| reason.to_string());
-                        }
-                    }
-                    let static_signature;
-                    let prepared = if let Some(declaration) = &static_declaration {
-                        let ranges = analyzer.ranges_of(declaration);
-                        let [range] = ranges.as_slice() else {
-                            return None;
-                        };
-                        let metadata = analyzer.signature_metadata(declaration);
-                        if metadata.len() != 1 {
-                            return None;
-                        }
-                        let site_id = declaration
-                            .declaration_site_id(range.start_byte, range.end_byte)
-                            .to_string();
-                        let signatures =
-                            callable_signature_reports(&site_id, declaration, &metadata);
-                        let [signature] = signatures.as_slice() else {
-                            return None;
-                        };
-                        static_signature = ConversionCandidate {
-                            declaration: Some((declaration.clone(), signature.clone())),
-                            examined: 0,
-                        };
-                        &static_signature
-                    } else {
-                        &match crate::analyzer::usages::common::query_memo_result(
-                            &self.conversion_candidates,
-                            analyzer,
-                            candidate.target(),
-                            || {
-                                let mut examined = 0;
-                                let mut lookup_cancelled = false;
-                                let declaration = (|| {
-                                    let span =
-                                        candidate.target().semantics().locator().anchor().span();
-                                    let declarations = analyzer.get_declarations(&sources[1].0);
-                                    let mut matches = declarations.into_iter().filter(|unit| {
-                                        analyzer.ranges_of(unit).iter().any(|range| {
-                                            range.start_byte == span.start_byte() as usize
-                                                && range.end_byte == span.end_byte() as usize
-                                        })
-                                    });
-                                    let target = matches.next()?;
-                                    if matches.next().is_some() {
-                                        return None;
+                        let mut static_declaration = None;
+                        // Java conversion evidence requires a uniquely selected overload.
+                        // A complete candidate declaration alone does not establish that
+                        // this call selected its signature.
+                        if java {
+                            let selected = match crate::analyzer::usages::common::query_memo_result(
+                                &self.conversion_java_targets,
+                                analyzer,
+                                call,
+                                || {
+                                    let selected = (|| {
+                                        let prepared =
+                                            self.conversion_sources.source(analyzer, file)?;
+                                        let callee = shape.outcome.callee_range?;
+                                        let lookup = resolve_call_target_batch_with_preparation(
+                                            analyzer,
+                                            _scope.token(),
+                                            vec![DefinitionLookupRequest {
+                                                file: file.clone(),
+                                                line: None,
+                                                column: None,
+                                                start_byte: Some(callee.start_byte),
+                                                end_byte: Some(callee.end_byte),
+                                            }],
+                                            file.clone(),
+                                            Arc::clone(prepared.preparation.source()),
+                                            None,
+                                            Some(&prepared.preparation),
+                                            Some(request.cancellation),
+                                        )
+                                        .into_iter()
+                                        .next()?;
+                                        if lookup.truncated
+                                            || lookup.structure_unavailable
+                                            || lookup.unproven_link_unit
+                                        {
+                                            return None;
+                                        }
+                                        if lookup.outcome.status == DefinitionLookupStatus::Resolved
+                                        {
+                                            let [target] = lookup.outcome.definitions.as_slice()
+                                            else {
+                                                return None;
+                                            };
+                                            Some((target.clone(), None))
+                                        } else {
+                                            // The lookup kept one source candidate but did
+                                            // not complete the binding: the selection is
+                                            // incomplete, and so are its conversions.
+                                            let (target, reason) = lookup
+                                                .unique_incomplete_native_source_candidate()?;
+                                            Some((target.clone(), Some(Box::from(reason))))
+                                        }
+                                    })();
+                                    if request.cancellation.is_cancelled() {
+                                        return Err(LookupCancelled);
                                     }
-                                    let target = &target;
-                                    let procedures = procedures_for_definition_with_limits(
-                                        analyzer,
-                                        target,
-                                        candidate.target().artifact(),
-                                        usize::MAX,
-                                        request.cancellation,
-                                    );
-                                    examined = procedures.examined;
-                                    if procedures.status == ProcedureRangeLookupStatus::Cancelled {
-                                        lookup_cancelled = true;
-                                        return None;
-                                    }
-                                    if procedures.status != ProcedureRangeLookupStatus::Complete
-                                        || procedures.handles.as_slice()
-                                            != [candidate.target().clone()]
-                                    {
-                                        return None;
-                                    }
-                                    let ranges = analyzer.ranges_of(target);
-                                    let [range] = ranges.as_slice() else {
-                                        return None;
-                                    };
-                                    let metadata = analyzer.signature_metadata(target);
-                                    if metadata.len() != 1 {
-                                        return None;
-                                    }
-                                    let site_id = target
-                                        .declaration_site_id(range.start_byte, range.end_byte)
-                                        .to_string();
-                                    let signatures =
-                                        callable_signature_reports(&site_id, target, &metadata);
-                                    let [signature] = signatures.as_slice() else {
-                                        return None;
-                                    };
-                                    Some((target.clone(), signature.clone()))
-                                })();
-                                if lookup_cancelled {
-                                    return Err(LookupCancelled);
+                                    Ok(selected)
+                                },
+                            ) {
+                                Ok(selected) => selected,
+                                Err(LookupCancelled) => {
+                                    cancelled = true;
+                                    return None;
                                 }
-                                Ok(ConversionCandidate {
-                                    declaration,
-                                    examined,
+                            };
+                            let (target, selection_incomplete) = selected.as_ref()?;
+                            let span = candidate.target().semantics().locator().anchor().span();
+                            if target.source() != &sources[1].0
+                                || !analyzer.ranges_of(target).iter().any(|range| {
+                                    range.start_byte == span.start_byte() as usize
+                                        && range.end_byte == span.end_byte() as usize
                                 })
-                            },
-                        ) {
-                            Ok(prepared) => prepared,
-                            Err(LookupCancelled) => {
-                                cancelled = true;
+                            {
+                                static_declaration = Some(target.clone());
+                            } else if !candidate
+                                .proof()
+                                .establishes_complete_evidence(candidate.completeness())
+                                && !lookup_status_incomplete
+                            {
+                                // The candidate is the static selection itself; its
+                                // own evidence still governs, as for other languages.
                                 return None;
                             }
+                            if let Some(reason) = selection_incomplete {
+                                lookup_incomplete_reason.get_or_insert_with(|| reason.to_string());
+                            }
                         }
-                    };
-                    examined = prepared.examined;
-                    let (target, signature) = prepared.declaration.as_ref()?;
-                    let mut bindings = self
-                        .conversion_bindings
-                        .lock()
-                        .expect("conversion bindings poisoned");
-                    let layout = bindings.formal_layout(analyzer, target, shape.arguments.len())?;
-                    // Receivers do not consume an ordinary parameter slot. The
-                    // semantic binder retains their separate receiver evidence.
-                    let mut report = call_binding_report(
-                        analyzer,
-                        file,
-                        &shape,
-                        CallBindingTarget::Resolved {
-                            unit: target.clone(),
-                            layout,
-                            receiver: CallReceiverBinding::Absent,
-                        },
-                        Some(request.cancellation),
+                        let static_signature;
+                        let prepared = if let Some(declaration) = &static_declaration {
+                            let ranges = analyzer.ranges_of(declaration);
+                            let [range] = ranges.as_slice() else {
+                                return None;
+                            };
+                            let metadata = analyzer.signature_metadata(declaration);
+                            if metadata.len() != 1 {
+                                return None;
+                            }
+                            let site_id = declaration
+                                .declaration_site_id(range.start_byte, range.end_byte)
+                                .to_string();
+                            let signatures =
+                                callable_signature_reports(&site_id, declaration, &metadata);
+                            let [signature] = signatures.as_slice() else {
+                                return None;
+                            };
+                            static_signature = ConversionCandidate {
+                                declaration: Some((declaration.clone(), signature.clone())),
+                                examined: 0,
+                            };
+                            &static_signature
+                        } else {
+                            &match crate::analyzer::usages::common::query_memo_result(
+                                &self.conversion_candidates,
+                                analyzer,
+                                candidate.target(),
+                                || {
+                                    let mut examined = 0;
+                                    let mut lookup_cancelled = false;
+                                    let declaration = (|| {
+                                        let span = candidate
+                                            .target()
+                                            .semantics()
+                                            .locator()
+                                            .anchor()
+                                            .span();
+                                        let declarations = analyzer.get_declarations(&sources[1].0);
+                                        let mut matches = declarations.into_iter().filter(|unit| {
+                                            analyzer.ranges_of(unit).iter().any(|range| {
+                                                range.start_byte == span.start_byte() as usize
+                                                    && range.end_byte == span.end_byte() as usize
+                                            })
+                                        });
+                                        let target = matches.next()?;
+                                        if matches.next().is_some() {
+                                            return None;
+                                        }
+                                        let target = &target;
+                                        let procedures = procedures_for_definition_with_limits(
+                                            analyzer,
+                                            target,
+                                            candidate.target().artifact(),
+                                            usize::MAX,
+                                            request.cancellation,
+                                        );
+                                        examined = procedures.examined;
+                                        if procedures.status
+                                            == ProcedureRangeLookupStatus::Cancelled
+                                        {
+                                            lookup_cancelled = true;
+                                            return None;
+                                        }
+                                        if procedures.status != ProcedureRangeLookupStatus::Complete
+                                            || procedures.handles.as_slice()
+                                                != [candidate.target().clone()]
+                                        {
+                                            return None;
+                                        }
+                                        let ranges = analyzer.ranges_of(target);
+                                        let [range] = ranges.as_slice() else {
+                                            return None;
+                                        };
+                                        let metadata = analyzer.signature_metadata(target);
+                                        if metadata.len() != 1 {
+                                            return None;
+                                        }
+                                        let site_id = target
+                                            .declaration_site_id(range.start_byte, range.end_byte)
+                                            .to_string();
+                                        let signatures =
+                                            callable_signature_reports(&site_id, target, &metadata);
+                                        let [signature] = signatures.as_slice() else {
+                                            return None;
+                                        };
+                                        Some((target.clone(), signature.clone()))
+                                    })();
+                                    if lookup_cancelled {
+                                        return Err(LookupCancelled);
+                                    }
+                                    Ok(ConversionCandidate {
+                                        declaration,
+                                        examined,
+                                    })
+                                },
+                            ) {
+                                Ok(prepared) => prepared,
+                                Err(LookupCancelled) => {
+                                    cancelled = true;
+                                    return None;
+                                }
+                            }
+                        };
+                        examined = prepared.examined;
+                        let (target, signature) = prepared.declaration.as_ref()?;
+                        let mut bindings = self
+                            .conversion_bindings
+                            .lock()
+                            .expect("conversion bindings poisoned");
+                        let layout =
+                            bindings.formal_layout(analyzer, target, shape.arguments.len())?;
+                        // Receivers do not consume an ordinary parameter slot. The
+                        // semantic binder retains their separate receiver evidence.
+                        let mut report = call_binding_report(
+                            analyzer,
+                            file,
+                            &shape,
+                            CallBindingTarget::Resolved {
+                                unit: target.clone(),
+                                layout,
+                                receiver: CallReceiverBinding::Absent,
+                            },
+                            Some(request.cancellation),
+                        );
+                        let conversion_cache = &self.conversion_sources;
+                        let proof = crate::analyzer::usages::call_conversion::CallConversionProofContext::new(
+                        _scope.token(), request.cancellation, request.budget, resolver,
                     );
-                    let conversion_cache = &self.conversion_sources;
-                    conversion_cache.populate_with_context(
-                        &conversion_context,
-                        analyzer,
-                        &mut report,
-                        Some(&signature.signature.id),
-                    );
-                    let conversions = report
-                        .rows
-                        .iter()
-                        .filter_map(|row| {
-                            let formal = row.formal_index?;
-                            row.argument_id.as_ref()?;
-                            let mut matching = report.conversion_facts.iter().filter(|fact| {
-                                row.argument_id == fact.argument_id
-                                    && row.site_id == fact.site_id
-                                    && row.formal_index == fact.formal_index
-                                    && fact.target.as_ref() == Some(target)
-                                    && fact.selected_signature.as_deref()
-                                        == Some(signature.signature.id.as_str())
-                            });
-                            let fact = matching
-                                .next()
-                                .expect("producer retains each exact actual/formal result");
-                            assert!(matching.next().is_none(), "unique conversion witness");
-                            let may_run_user_code = fact.result.is_err()
-                                && conversion_cache
-                                    .unknown_conversion_may_run_user_code(analyzer, &report, row);
-                            let incomplete_reason = lookup_incomplete_reason.clone();
-                            Some(ArgumentConversion {
-                                range: row.range,
-                                formal,
-                                transfer: fact
-                                    .result
-                                    .as_ref()
-                                    .map(|_| fact.transfer())
-                                    .map_err(|reason| *reason),
-                                may_run_user_code,
-                                incomplete_reason,
+                        let conversion_context = conversion_context.with_proof(Some(&proof));
+                        conversion_cache.populate_with_context(
+                            &conversion_context,
+                            analyzer,
+                            &mut report,
+                            Some(&signature.signature.id),
+                        );
+                        let conversions = report
+                            .rows
+                            .iter()
+                            .filter_map(|row| {
+                                let formal = row.formal_index?;
+                                row.argument_id.as_ref()?;
+                                let mut matching = report.conversion_facts.iter().filter(|fact| {
+                                    row.argument_id == fact.argument_id
+                                        && row.site_id == fact.site_id
+                                        && row.formal_index == fact.formal_index
+                                        && fact.target.as_ref() == Some(target)
+                                        && fact.selected_signature.as_deref()
+                                            == Some(signature.signature.id.as_str())
+                                });
+                                let fact = matching
+                                    .next()
+                                    .expect("producer retains each exact actual/formal result");
+                                assert!(matching.next().is_none(), "unique conversion witness");
+                                let may_run_user_code = fact.result.is_err()
+                                    && conversion_cache.unknown_conversion_may_run_user_code(
+                                        analyzer,
+                                        &report,
+                                        row,
+                                        Some(&proof),
+                                    );
+                                let incomplete_reason = lookup_incomplete_reason.clone();
+                                Some(ArgumentConversion {
+                                    range: row.range,
+                                    formal,
+                                    transfer: fact
+                                        .result
+                                        .as_ref()
+                                        .map(|_| fact.transfer())
+                                        .map_err(|reason| *reason),
+                                    may_run_user_code,
+                                    incomplete_reason,
+                                })
                             })
-                        })
-                        .collect();
-                    Some(conversions)
-                })();
-                if cancelled {
-                    return Err(LookupCancelled);
+                            .collect();
+                        proof_exceeded = proof.exceeded();
+                        cancelled |= request.cancellation.is_cancelled();
+                        Some(conversions)
+                    })();
+                    if cancelled {
+                        return Err(LookupCancelled);
+                    }
+                    Ok(ConversionRows {
+                        rows: result,
+                        lookup_incomplete: lookup_incomplete_reason.is_some(),
+                        examined,
+                        proof_work: request.budget.used().saturating_sub(proof_before),
+                    })
+                },
+            ) {
+                Ok(cached) => cached,
+                Err(LookupCancelled) => {
+                    return Ok(SemanticOutcome::Cancelled {
+                        partial: None,
+                        work,
+                    });
                 }
-                Ok(ConversionRows {
-                    rows: result,
-                    lookup_incomplete: lookup_incomplete_reason.is_some(),
-                    examined,
-                })
-            },
-        ) {
-            Ok(cached) => cached,
-            Err(LookupCancelled) => {
-                return Ok(SemanticOutcome::Cancelled {
-                    partial: None,
-                    work,
-                });
+            };
+            let result = (
+                cached.rows.clone(),
+                cached.lookup_incomplete,
+                cached.examined,
+            );
+            let proof_work = cached.proof_work;
+            drop(cached);
+            if !built_rows.get() {
+                request.budget.charge_work(proof_work);
             }
+            work = request.budget.used().saturating_sub(before);
+            result
         };
+        if let Some(error) = _scope.store_error() {
+            return Err(SemanticProviderError::internal(error.to_string()));
+        }
+        if let Some(exceeded) = proof_exceeded {
+            return Ok(SemanticOutcome::ExceededBudget {
+                partial: None,
+                exceeded,
+                work: request.budget.used().saturating_sub(before),
+            });
+        }
         charge!(SemanticWork {
-            nested_entries: cached.examined,
+            nested_entries: examined,
             ..SemanticWork::default()
         });
-        let Some(value) = cached.rows.clone() else {
+        let Some(value) = rows else {
             return Ok(SemanticOutcome::Unknown {
                 partial: None,
                 work,
             });
         };
-        if cached.lookup_incomplete {
+        if lookup_incomplete {
             Ok(SemanticOutcome::Unknown {
                 partial: Some(value),
                 work,

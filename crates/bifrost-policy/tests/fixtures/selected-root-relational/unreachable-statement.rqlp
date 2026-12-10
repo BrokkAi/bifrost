@@ -1,0 +1,18 @@
+(policy
+  :schema-version 1
+  :id "bifrost.correctness.unreachable-statement"
+  :name "Unreachable statement"
+  :message "this statement cannot execute"
+  :severity warning
+  :analysis (analysis
+    :type assertion
+    (bind :name statement
+      :query (rql :schema-version 1
+        (filter :where ((verdict eq unreachable))
+          (language java javascript typescript python csharp kotlin go rust php scala ruby c cpp
+            (statement-reachability
+              (procedure-of
+                (callable)))))))
+    (group :name by-statement :by (statement.id)
+      (aggregate :name violations :op count))
+    (assert :group by-statement :value violations :cardinality (exactly 0))))

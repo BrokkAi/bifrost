@@ -1,4 +1,28 @@
-use crate::analyzer::Language;
+#[cfg(test)]
+type PrePolicyEvaluationHook = Box<dyn FnOnce(&WorkspaceQueryScope)>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RENDERED_OUTPUT_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Runs once inside `execute_prepared_run_policy`, after the request has
+    /// admitted and pinned its generation and before policy evaluation starts.
+    /// A test holds evaluation still here to prove the session lock is free and
+    /// that a concurrent publication completes while the run is paused, and it
+    /// may read the paused request's own scope.
+    static PRE_POLICY_EVALUATION_HOOK: std::cell::RefCell<Option<PrePolicyEvaluationHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn before_policy_evaluation(hook: impl FnOnce() + 'static) {
+    PRE_POLICY_EVALUATION_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_| hook()));
+    });
+}
+
+mod session_binding;
+use session_binding::{SessionBinding, WorkspaceSession};
+
+use crate::analyzer::{Language, SemanticModelActivationTransaction};
 #[cfg(test)]
 use crate::policy::{
     PolicyExecutionStage, PolicyExecutionTermination, PolicyReportDiagnosticCode,
@@ -13,23 +37,22 @@ use crate::{
     analyzer::packs_document::{
         PassThroughCurrentness, RegisteredActivationSources, ReleaseCoverage,
         WORKSPACE_PACKS_DOCUMENT_PATH, WorkspaceActivationSources, WorkspaceActivationUpdateSource,
-        WorkspacePacksConfig,
-        activate_selected_installed_workspace_semantic_sources_in_catalog_for_release,
-        activate_selected_workspace_semantic_sources_in_catalog_for_release,
-        bootstrap_semantic_model_catalog,
+        WorkspaceBootstrapSelection, WorkspacePacksConfig, bootstrap_semantic_model_catalog,
         install_semantic_model_catalog_bootstrap as install_shared_semantic_model_catalog_bootstrap,
-        intrinsic_language_evidence, load_workspace_packs_config_at,
-        open_ambient_semantic_pack_catalog, register_workspace_activation_sources,
+        intrinsic_language_evidence,
+        invalidate_registered_workspace_activation_sources_if_release_changed,
+        load_workspace_packs_config_for_project, open_ambient_semantic_pack_catalog,
+        open_workspace_semantic_pack_catalog, register_workspace_activation_sources,
         release_coverage, shipped_model_evidence, shipped_semantic_packs_pending,
-        with_workspace_activation_lock, workspace_activation_catalog, workspace_pack_ecosystems,
+        with_workspace_activation_lock, workspace_activation_catalog, workspace_models_present,
+        workspace_pack_ecosystems,
     },
     analyzer::semantic::WorkspaceRelativePath,
     analyzer::semantic_model::{
         CatalogCoordinate, CatalogOpenMode, CatalogOptions, HostActivationContext,
-        SemanticModelActivationEvidence, SemanticModelActivationRequest,
-        SemanticModelReleaseSelection, SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome,
-        SemanticPackCatalog, WorkspaceSemanticModelOptions, acquire_active_semantic_models,
-        register_workspace_semantic_models, workspace_semantic_models_not_active,
+        SemanticModelActivationEvidence, SemanticModelActivationRead,
+        SemanticModelActivationRequest, SemanticModelReleaseSelection, SemanticModelRuntimeLimits,
+        SemanticModelRuntimeOutcome, SemanticPackCatalog,
     },
     blast_radius::{
         BlastRadiusParams, MissingTestsParams, blast_radius_at_root, missing_tests_at_root,
@@ -56,33 +79,34 @@ use crate::{
         PolicyFindingId, PolicyId, PolicyNearMissRanking, PolicyRangeRequest, PolicyReportDocument,
         PolicyRun, PolicyScopeOptions, PolicyScopeSource, PolicyStageTiming,
         PolicySuppressionOptions, PolicySuppressionSource, built_in_policy_catalog,
-        explain_policy_inputs_with_semantic_models, policy_bundles,
-        rank_policy_near_misses_with_semantic_models,
+        explain_policy_inputs_with_semantic_models_and_build_cancellation, policy_bundles,
+        rank_policy_near_misses_with_semantic_models_and_build_cancellation,
         workspace_snapshot_deadline_outcome_with_preflight,
     },
     profiling,
     searchtools::{
         ActivateWorkspaceParams, ActiveWorkspaceResult, GetActiveWorkspaceParams,
-        MostRelevantFilesParams, PendingSemanticPackAcquisition, RefreshParams,
-        SemanticModelOverlayStatus, SemanticModelWarmStage, SymbolLookupParams,
-        SymbolSourcesResult, UpdatePathsResult, classify_test_files,
+        MostRelevantFilesParams, ReadCompleted, RefreshParams, SemanticModelOverlayStatus,
+        SemanticModelWarmStage, SymbolLookupParams, SymbolSourcesResult, UpdatePathsResult,
+        classify_test_files, enforce_root_read_completion,
         get_declarations_by_location_with_cancellation,
         get_definitions_by_location_with_cancellation,
         get_definitions_by_reference_with_cancellation, get_summaries_with_cancellation,
         get_symbol_ancestors, get_symbol_locations_with_cancellation,
-        get_symbol_sources_with_source_budget, get_type_by_location, list_symbols,
-        most_relevant_files_with_cancellation, refresh_result, rename_symbol,
-        scan_usages_by_location_with_cancellation, scan_usages_by_reference_with_cancellation,
-        search_symbols_with_cancellation, session_subset, symbol_source_candidate_files,
-        usage_graph_with_cancellation,
+        get_symbol_sources_with_source_budget, get_type_by_location, list_symbols, refresh_result,
+        rename_symbol, scan_usages_by_location_with_cancellation,
+        scan_usages_by_reference_with_cancellation, search_symbols_with_cancellation,
+        session_subset, symbol_source_candidate_files, usage_graph_with_cancellation,
     },
     searchtools_render::{RenderOptions, RenderText},
     workspace_document::{WorkspaceDocumentError, WorkspaceRoot, read_workspace_document},
 };
+use brokk_bifrost_analysis::analyzer::workspace::SpeculativeWorkspaceRefresh;
 use brokk_bifrost_core::analyzer::external_selection::{
     JdkAliasRefreshOutcome, ToolchainVerifications,
 };
 use brokk_bifrost_core::analyzer::project::IgnoreInputPreflight;
+use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -184,6 +208,7 @@ impl ConfiguredSemanticModelEvidence {
             return Err("activation evidence artifact digest must be lowercase SHA-256".to_owned());
         }
         Ok(SemanticModelActivationEvidence {
+            authored_block: None,
             language: self.language,
             ecosystem: self.ecosystem,
             package: self
@@ -262,9 +287,8 @@ struct WorkspacePackActivationState {
     config: Option<Arc<WorkspacePacksConfig>>,
     update_source: Option<Arc<WorkspaceActivationUpdateSource>>,
     ecosystems: Vec<crate::analyzer::DependencyPackEcosystem>,
-    failure: Option<String>,
+    activation_failed: bool,
     jdk_alias_outcomes: Option<BTreeMap<String, JdkAliasRefreshOutcome>>,
-    overlay: SemanticModelOverlayStatus,
     /// Dependencies whose exact acquisition the expensive stage of the warm
     /// still owes. Non-empty only on an interim, installed-stage state, so a
     /// query holding it can say which packs its answer could still gain
@@ -288,9 +312,13 @@ struct WorkspacePackActivationState {
 /// is read once per activation, so a changed bundle on disk takes effect only
 /// through a new activation (a refresh or a restart).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PinnedPackCoverage {
-    coverage: ReleaseCoverage,
-    evidence: Vec<SemanticModelActivationEvidence>,
+struct PinnedPackCoverage(Arc<WorkspaceBootstrapSelection>);
+
+impl Deref for PinnedPackCoverage {
+    type Target = WorkspaceBootstrapSelection;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl PinnedPackCoverage {
@@ -313,490 +341,32 @@ impl PinnedPackCoverage {
 }
 
 impl WorkspacePackActivationState {
-    fn unavailable(
+    fn unavailable<'a>(
+        workspace: impl Into<SemanticModelActivationTransaction<'a>>,
         config: Option<Arc<WorkspacePacksConfig>>,
         ecosystems: Vec<crate::analyzer::DependencyPackEcosystem>,
         reason: String,
     ) -> Self {
+        let transaction = workspace.into();
+        transaction.begin_selection();
+
+        transaction.record_semantic_model_activation_failure(reason);
         Self {
             update_source: None,
             config,
             ecosystems,
-            failure: Some(reason.clone()),
+            activation_failed: true,
             jdk_alias_outcomes: None,
-            overlay: SemanticModelOverlayStatus::Unavailable {
-                reason,
-                budget: None,
-            },
             pending_acquisitions: Vec::new(),
             shipped_pack_acquisition_pending: None,
             coverage: None,
         }
-    }
-
-    fn set_jdk_alias_outcomes(
-        &mut self,
-        ecosystems: &[crate::analyzer::DependencyPackEcosystemOutcome],
-    ) {
-        self.jdk_alias_outcomes = ecosystems
-            .iter()
-            .find(|outcome| outcome.ecosystem == crate::analyzer::DependencyPackEcosystem::Jvm)
-            .and_then(|outcome| outcome.preparation.as_ref())
-            .map(|preparation| preparation.jdk_alias_outcomes.clone());
-    }
-
-    fn set_runtime_outcome(
-        &mut self,
-        ecosystems: &[crate::analyzer::DependencyPackEcosystemOutcome],
-        outcome: Option<&SemanticModelRuntimeOutcome>,
-    ) {
-        let (_, status) = crate::analyzer::semantic_model::SemanticModelActivationRead::reduce(
-            crate::analyzer::semantic_model::SemanticModelActivationInput::Runtime {
-                ecosystems,
-                runtime: outcome,
-            },
-        )
-        .into_parts();
-        self.failure = match &status {
-            SemanticModelOverlayStatus::Unavailable { reason, .. } => Some(reason.clone()),
-            _ => None,
-        };
-        self.overlay = status;
-    }
-}
-
-/// The installed-pack stage's answer for one session: either the final
-/// activation, when nothing expensive is outstanding, or the interim
-/// activation whose pending acquisitions the warm thread still owes.
-enum InstalledPackStageOutcome {
-    Settled(WorkspacePackActivationState),
-    AcquisitionPending(
-        WorkspacePackActivationState,
-        Option<crate::analyzer::StagedDependencyDiscoveryHandoff>,
-    ),
-}
-
-fn activate_configured_semantic_models(
-    workspace_root: &Path,
-    workspace: &WorkspaceAnalyzer,
-    configured: Option<ConfiguredSemanticModels>,
-) -> Result<WorkspacePackActivationState, String> {
-    activate_configured_semantic_models_selected(
-        workspace_root,
-        workspace,
-        configured,
-        &crate::analyzer::DependencyPackEcosystem::ALL,
-        None,
-    )
-}
-
-fn activate_configured_semantic_models_selected(
-    workspace_root: &Path,
-    workspace: &WorkspaceAnalyzer,
-    configured: Option<ConfiguredSemanticModels>,
-    selected: &[crate::analyzer::DependencyPackEcosystem],
-    discovery_handoff: Option<crate::analyzer::StagedDependencyDiscoveryHandoff>,
-) -> Result<WorkspacePackActivationState, String> {
-    let _scope = profiling::scope("semantic_pack.activate_configured");
-    let packs_config = load_workspace_packs_config_at(workspace_root)
-        .map_err(|error| format!("failed to load workspace packs document: {error}"))?
-        .map(Arc::new);
-    if configured_explicit_legacy(&configured) {
-        return activate_legacy_configured_semantic_models(
-            workspace_root,
-            workspace,
-            configured,
-            packs_config,
-        );
-    }
-    // This is the ordinary MCP path. Bootstrap alone is not a legacy
-    // override: it contributes reviewed records to the same catalog and
-    // one shared transaction as the ambient/default dependency route.
-    let SessionPackCatalogPrelude {
-        workspace_models,
-        ecosystems,
-        catalog,
-        additional_evidence,
-        release_selection,
-        release_bundle_witness,
-        leases,
-        coverage,
-    } = match open_session_pack_catalog(workspace_root, workspace, &configured, &packs_config) {
-        Ok(prelude) => prelude,
-        Err(failure_state) => return Ok(*failure_state),
-    };
-    // The activation publishes its models onto the session analyzer, which is
-    // what the session's tools read. It runs under the workspace's activation
-    // owner, and a Full activation registers its sources there, so run_policy
-    // on this workspace runs this same activation and reuses it (#14705).
-    let activation_config = workspace_activation_config(workspace);
-    let activation =
-        with_workspace_activation_lock(workspace, Arc::new(PassThroughCurrentness), || {
-            activate_selected_workspace_semantic_sources_in_catalog_for_release(
-                workspace,
-                &activation_config,
-                &catalog,
-                WorkspaceActivationSources {
-                    catalog_root: workspace_root,
-                    workspace_model_root: workspace_models.then_some(workspace_root),
-                    config: packs_config.as_deref(),
-                    intrinsic_shipped_models: false,
-                },
-                &additional_evidence,
-                &release_selection,
-                &CancellationToken::default(),
-                selected,
-                discovery_handoff,
-            )
-        })
-        .map_err(|error| format!("workspace semantic-pack activation failed: {error}"));
-    if matches!(activation, Ok(Some(_))) {
-        if crate::analyzer::DependencyPackEcosystem::ALL
-            .iter()
-            .all(|ecosystem| selected.contains(ecosystem))
-        {
-            register_workspace_activation_sources(
-                workspace,
-                RegisteredActivationSources {
-                    catalog_root: workspace_root.to_path_buf(),
-                    config: packs_config.clone(),
-                    workspace_model_root: workspace_models.then(|| workspace_root.to_path_buf()),
-                    additional_evidence: additional_evidence.clone(),
-                    release_selection: release_selection.clone(),
-                    release_bundle_witness: release_bundle_witness.clone(),
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        } else {
-            crate::analyzer::packs_document::invalidate_registered_workspace_activation_sources_if_release_changed(
-                workspace,
-                &release_selection,
-                release_bundle_witness.as_ref(),
-            )
-            .map_err(|error| error.to_string())?;
-        }
-    }
-    catalog
-        .release_leases(&leases)
-        .map_err(|error| error.to_string())?;
-    let update_source = activation
-        .as_ref()
-        .ok()
-        .and_then(|activation| activation.as_ref())
-        .map(|activation| {
-            WorkspaceActivationUpdateSource::new_with_release_selection(
-                Arc::clone(&catalog),
-                activation.registration_evidence.clone(),
-                activation.release_selection.clone(),
-                release_bundle_witness.clone(),
-                packs_config.as_deref(),
-                workspace.retention_budget(),
-            )
-            .map(Arc::new)
-        })
-        .transpose()
-        .map_err(|error| error.to_string())?;
-    let mut state = WorkspacePackActivationState {
-        update_source,
-        config: packs_config,
-        ecosystems,
-        failure: activation.as_ref().err().cloned(),
-        jdk_alias_outcomes: None,
-        overlay: SemanticModelOverlayStatus::NoModels,
-        pending_acquisitions: Vec::new(),
-        shipped_pack_acquisition_pending: None,
-        coverage: Some(coverage),
-    };
-    match activation {
-        Ok(activation) => {
-            let ecosystems = activation
-                .as_ref()
-                .map_or(&[][..], |activation| &activation.outcome.ecosystems);
-            state.set_jdk_alias_outcomes(ecosystems);
-            state.set_runtime_outcome(
-                &workspace.ecosystem_statuses_with_carried(ecosystems),
-                activation
-                    .as_ref()
-                    .and_then(|activation| activation.outcome.runtime.as_ref()),
-            );
-        }
-        Err(reason) => {
-            state.overlay = SemanticModelOverlayStatus::Unavailable {
-                reason,
-                budget: None,
-            }
-        }
-    }
-    Ok(state)
-}
-
-/// The installed-pack stage of [`activate_configured_semantic_models`]: the
-/// same document load, catalog open, bootstrap, and discovery, but dependency
-/// preparation resolves only against packs already installed in the catalog.
-/// Nothing is fetched, verified, extracted, read as a dependency artifact, or
-/// generated from a local toolchain; the acquisitions that remain come back
-/// named on the interim state (issue #3401, the #3372 family).
-fn activate_configured_semantic_models_installed_stage_selected(
-    workspace_root: &Path,
-    workspace: &WorkspaceAnalyzer,
-    configured: Option<ConfiguredSemanticModels>,
-    selected: &[crate::analyzer::DependencyPackEcosystem],
-) -> Result<InstalledPackStageOutcome, String> {
-    let _scope = profiling::scope("semantic_pack.activate_installed");
-    let packs_config = load_workspace_packs_config_at(workspace_root)
-        .map_err(|error| format!("failed to load workspace packs document: {error}"))?
-        .map(Arc::new);
-    if let Some(acquisition) = shipped_semantic_packs_pending() {
-        // Registering the shipped packs would wait for the host's network
-        // acquisition, which this stage must never do: every query awaits it
-        // (#11030). The expensive stage registers them and activates the
-        // whole set; until it publishes, answers carry the pending marker.
-        let ecosystems = workspace_pack_ecosystems(workspace, packs_config.as_deref());
-        return Ok(InstalledPackStageOutcome::AcquisitionPending(
-            WorkspacePackActivationState {
-                update_source: None,
-                config: packs_config,
-                ecosystems,
-                failure: None,
-                jdk_alias_outcomes: None,
-                overlay: SemanticModelOverlayStatus::NoModels,
-                pending_acquisitions: Vec::new(),
-                shipped_pack_acquisition_pending: Some(acquisition),
-                coverage: None,
-            },
-            None,
-        ));
-    }
-    if configured_explicit_legacy(&configured) {
-        // The legacy host-supplied route only ever reads local catalogs and
-        // host-supplied evidence, so it is whole in the installed stage by
-        // construction.
-        return activate_legacy_configured_semantic_models(
-            workspace_root,
-            workspace,
-            configured,
-            packs_config,
-        )
-        .map(InstalledPackStageOutcome::Settled);
-    }
-    let SessionPackCatalogPrelude {
-        workspace_models,
-        ecosystems,
-        catalog,
-        additional_evidence,
-        release_selection,
-        release_bundle_witness,
-        leases,
-        coverage,
-    } = match open_session_pack_catalog(workspace_root, workspace, &configured, &packs_config) {
-        Ok(prelude) => prelude,
-        Err(failure_state) => return Ok(InstalledPackStageOutcome::Settled(*failure_state)),
-    };
-    let activation_config = workspace_activation_config(workspace);
-    // The installed stage publishes too, so it passes the same owner and
-    // currentness seam as the Full activation (#14705, for #15007's gate).
-    let activation =
-        with_workspace_activation_lock(workspace, Arc::new(PassThroughCurrentness), || {
-            activate_selected_installed_workspace_semantic_sources_in_catalog_for_release(
-                workspace,
-                &activation_config,
-                &catalog,
-                WorkspaceActivationSources {
-                    catalog_root: workspace_root,
-                    workspace_model_root: workspace_models.then_some(workspace_root),
-                    config: packs_config.as_deref(),
-                    intrinsic_shipped_models: false,
-                },
-                &additional_evidence,
-                &release_selection,
-                &CancellationToken::default(),
-                selected,
-            )
-        });
-    catalog
-        .release_leases(&leases)
-        .map_err(|error| error.to_string())?;
-    match activation {
-        Ok(Some(installed)) => {
-            let update_source = Some(Arc::new(
-                WorkspaceActivationUpdateSource::new_with_release_selection(
-                    Arc::clone(&catalog),
-                    installed.activation.registration_evidence.clone(),
-                    installed.activation.release_selection.clone(),
-                    release_bundle_witness.clone(),
-                    packs_config.as_deref(),
-                    workspace.retention_budget(),
-                )
-                .map_err(|error| error.to_string())?,
-            ));
-            let mut state = WorkspacePackActivationState {
-                update_source,
-                config: packs_config,
-                ecosystems,
-                failure: None,
-                jdk_alias_outcomes: None,
-                overlay: SemanticModelOverlayStatus::NoModels,
-                pending_acquisitions: installed.pending,
-                shipped_pack_acquisition_pending: None,
-                coverage: Some(coverage),
-            };
-            state.set_jdk_alias_outcomes(&installed.activation.outcome.ecosystems);
-            state.set_runtime_outcome(
-                &workspace
-                    .ecosystem_statuses_with_carried(&installed.activation.outcome.ecosystems),
-                installed.activation.outcome.runtime.as_ref(),
-            );
-            if state.pending_acquisitions.is_empty() {
-                Ok(InstalledPackStageOutcome::Settled(state))
-            } else {
-                Ok(InstalledPackStageOutcome::AcquisitionPending(
-                    state,
-                    installed.discovery_handoff,
-                ))
-            }
-        }
-        Ok(None) => Ok(InstalledPackStageOutcome::Settled(
-            WorkspacePackActivationState {
-                update_source: None,
-                config: packs_config,
-                ecosystems,
-                failure: None,
-                jdk_alias_outcomes: None,
-                overlay: SemanticModelOverlayStatus::NoModels,
-                pending_acquisitions: Vec::new(),
-                shipped_pack_acquisition_pending: None,
-                coverage: Some(coverage),
-            },
-        )),
-        Err(error) => Ok(InstalledPackStageOutcome::Settled(
-            WorkspacePackActivationState::unavailable(
-                packs_config,
-                ecosystems,
-                format!("workspace semantic-pack activation failed: {error}"),
-            ),
-        )),
     }
 }
 
 fn configured_explicit_legacy(configured: &Option<ConfiguredSemanticModels>) -> bool {
     configured.as_ref().is_some_and(|configured| {
         configured.catalog_root.is_some() || !configured.evidence.is_empty()
-    })
-}
-
-/// The catalog handle and bootstrap evidence both activation stages start
-/// from. Opening the catalog and running its bootstrap are local work --
-/// neither fetches, verifies, extracts, or generates anything -- so the
-/// installed-pack stage awaits them (issue #3401).
-struct SessionPackCatalogPrelude {
-    workspace_models: bool,
-    ecosystems: Vec<crate::analyzer::DependencyPackEcosystem>,
-    catalog: Arc<SemanticPackCatalog>,
-    additional_evidence: Vec<SemanticModelActivationEvidence>,
-    release_selection: SemanticModelReleaseSelection,
-    release_bundle_witness: Option<crate::analyzer::packs_document::ReleaseBundleWitness>,
-    leases: Vec<crate::analyzer::semantic_model::CatalogLeaseToken>,
-    coverage: PinnedPackCoverage,
-}
-
-fn append_intrinsic_semantic_evidence(
-    workspace: &WorkspaceAnalyzer,
-    evidence: &mut Vec<SemanticModelActivationEvidence>,
-) {
-    evidence.extend(shipped_model_evidence(workspace));
-}
-
-/// The release entries this session can demand. Only a workspace whose project
-/// exposes the whole workspace has an authoritative language set; a
-/// `--sources` file set (and an overlay over one) installs the whole release.
-fn session_release_coverage(
-    workspace: &WorkspaceAnalyzer,
-    packs_config: Option<&WorkspacePacksConfig>,
-    evidence: &[SemanticModelActivationEvidence],
-) -> ReleaseCoverage {
-    match workspace.analyzer().project().coverage() {
-        brokk_bifrost_analysis::ProjectCoverage::Whole => {
-            release_coverage(&workspace.analyzer().languages(), packs_config, evidence)
-        }
-        brokk_bifrost_analysis::ProjectCoverage::Subset(_) => ReleaseCoverage::WholeRelease,
-    }
-}
-
-fn open_session_pack_catalog(
-    workspace_root: &Path,
-    workspace: &WorkspaceAnalyzer,
-    configured: &Option<ConfiguredSemanticModels>,
-    packs_config: &Option<Arc<WorkspacePacksConfig>>,
-) -> Result<SessionPackCatalogPrelude, Box<WorkspacePackActivationState>> {
-    let workspace_models = configured
-        .as_ref()
-        .is_some_and(|configured| configured.workspace_models);
-    let ecosystems = workspace_pack_ecosystems(workspace, packs_config.as_deref());
-    // Intrinsic shipped packs are independent of the dependency and
-    // workspace-local routes, so even an explicit empty ecosystem list
-    // must reach the shared bootstrap below.
-    // The session reads through the workspace's one activation catalog handle,
-    // the same one run_policy uses, so both activations see one catalog
-    // identity (#14705).
-    let catalog =
-        match workspace_activation_catalog(workspace, workspace_root, packs_config.as_deref()) {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                let what = if packs_config
-                    .as_ref()
-                    .and_then(|config| config.catalog())
-                    .is_some()
-                {
-                    "workspace"
-                } else {
-                    "generated"
-                };
-                return Err(Box::new(WorkspacePackActivationState::unavailable(
-                    packs_config.clone(),
-                    ecosystems,
-                    format!("failed to open {what} semantic-pack catalog: {error}"),
-                )));
-            }
-        };
-    // The evidence that selects shipped packs is computed once: it defines the
-    // release coverage before bootstrap and joins activation after it.
-    let mut bootstrap_evidence = Vec::new();
-    append_intrinsic_semantic_evidence(workspace, &mut bootstrap_evidence);
-    let release = session_release_coverage(workspace, packs_config.as_deref(), &bootstrap_evidence);
-    let (additional_evidence, release_selection, release_bundle_witness, leases) =
-        match bootstrap_semantic_model_catalog(&catalog, &release) {
-            Ok(Some(outcome)) => (
-                bootstrap_evidence.clone(),
-                outcome.release_selection,
-                outcome.release_bundle_witness,
-                outcome.leases,
-            ),
-            Ok(None) => (
-                Vec::new(),
-                SemanticModelReleaseSelection::Unscoped,
-                None,
-                Vec::new(),
-            ),
-            Err(error) => {
-                return Err(Box::new(WorkspacePackActivationState::unavailable(
-                    packs_config.clone(),
-                    ecosystems,
-                    format!("failed to register the MCP semantic-pack catalog bootstrap: {error}"),
-                )));
-            }
-        };
-    Ok(SessionPackCatalogPrelude {
-        workspace_models,
-        ecosystems,
-        catalog,
-        additional_evidence,
-        release_selection,
-        release_bundle_witness,
-        leases,
-        coverage: PinnedPackCoverage {
-            coverage: release,
-            evidence: bootstrap_evidence,
-        },
     })
 }
 
@@ -809,31 +379,37 @@ fn workspace_activation_config(workspace: &WorkspaceAnalyzer) -> AnalyzerConfig 
     workspace.config().cloned().unwrap_or_default()
 }
 
-fn activate_legacy_configured_semantic_models(
+fn activate_legacy_configured_semantic_models<'a>(
     workspace_root: &Path,
-    workspace: &WorkspaceAnalyzer,
+    workspace: impl Into<SemanticModelActivationTransaction<'a>>,
     configured: Option<ConfiguredSemanticModels>,
     packs_config: Option<Arc<WorkspacePacksConfig>>,
 ) -> Result<WorkspacePackActivationState, String> {
+    let transaction = workspace.into();
+    transaction.begin_selection();
+
     activate_legacy_configured_semantic_models_with_limits(
         workspace_root,
-        workspace,
+        &transaction,
         configured,
         packs_config,
         SemanticModelRuntimeLimits::default(),
     )
 }
 
-fn activate_legacy_configured_semantic_models_with_limits(
+fn activate_legacy_configured_semantic_models_with_limits<'a>(
     workspace_root: &Path,
-    workspace: &WorkspaceAnalyzer,
+    workspace: impl Into<SemanticModelActivationTransaction<'a>>,
     configured: Option<ConfiguredSemanticModels>,
     packs_config: Option<Arc<WorkspacePacksConfig>>,
     limits: SemanticModelRuntimeLimits,
 ) -> Result<WorkspacePackActivationState, String> {
+    let transaction = workspace.into();
+    transaction.begin_selection();
+
     activate_legacy_configured_semantic_models_with_bootstrap(
         workspace_root,
-        workspace,
+        &transaction,
         configured,
         packs_config,
         limits,
@@ -849,9 +425,9 @@ fn activate_legacy_configured_semantic_models_with_limits(
     )
 }
 
-fn activate_legacy_configured_semantic_models_with_bootstrap(
+fn activate_legacy_configured_semantic_models_with_bootstrap<'a>(
     workspace_root: &Path,
-    workspace: &WorkspaceAnalyzer,
+    workspace: impl Into<SemanticModelActivationTransaction<'a>>,
     configured: Option<ConfiguredSemanticModels>,
     packs_config: Option<Arc<WorkspacePacksConfig>>,
     limits: SemanticModelRuntimeLimits,
@@ -866,9 +442,13 @@ fn activate_legacy_configured_semantic_models_with_bootstrap(
         String,
     >,
 ) -> Result<WorkspacePackActivationState, String> {
+    let transaction = workspace.into();
+    transaction.begin_selection();
+    let workspace = transaction.workspace();
     if packs_config.is_some() {
         let ecosystems = workspace_pack_ecosystems(workspace, packs_config.as_deref());
         return Ok(WorkspacePackActivationState::unavailable(
+            &transaction,
             packs_config, ecosystems,
             "workspace packs document cannot be combined with legacy semantic-pack environment configuration".to_owned(),
         ));
@@ -900,85 +480,59 @@ fn activate_legacy_configured_semantic_models_with_bootstrap(
             .map_err(|error| format!("failed to open generated semantic-pack catalog: {error}"))?,
         }
     };
-    let mut evidence = configured
+    let catalog = Arc::new(catalog);
+    let initial_update_source = Arc::new(
+        WorkspaceActivationUpdateSource::new(
+            Arc::clone(&catalog),
+            vec![],
+            None,
+            workspace.retention_budget(),
+        )
+        .map_err(|error| error.to_string())?,
+    );
+    transaction
+        .retain_catalog_capability(Arc::clone(&initial_update_source))
+        .map_err(|error| error.to_string())?;
+    let evidence = configured
         .evidence
         .into_iter()
         .map(ConfiguredSemanticModelEvidence::parse)
         .collect::<Result<Vec<_>, _>>()?;
-    let (shipped, release_selection, leases) = bootstrap(&catalog)?;
-    if shipped {
-        {
-            let _scope = profiling::scope("semantic_pack.intrinsic_evidence");
-            append_intrinsic_semantic_evidence(workspace, &mut evidence);
-        }
-    }
-    // The reviewed workspace-local route is the shared analysis helper, the
-    // same one the CLI policy coordinator drives through its pack-activation
-    // transaction (#2493). Registration is loud: a checked-in model this host
-    // cannot read, compile, or register fails the bind rather than being
-    // skipped.
-    let workspace_models = if configured.workspace_models {
-        let registration = register_workspace_semantic_models(
-            workspace_root,
-            &catalog,
-            WorkspaceSemanticModelOptions::default(),
-        );
-        let registration = match registration {
-            Ok(registration) => registration,
-            Err(error) => {
-                catalog
-                    .release_leases(&leases)
-                    .map_err(|release_error| release_error.to_string())?;
-                return Err(error.to_string());
-            }
-        };
-        evidence.extend(registration.evidence);
-        registration.models
-    } else {
-        Vec::new()
-    };
-    evidence.sort();
-    evidence.dedup();
     let request = SemanticModelActivationRequest {
         host_activation: workspace
             .analyzer()
             .host_activation_context()
             .unwrap_or_else(HostActivationContext::library_none),
-        release_selection,
-        approximate_standard_libraries: Vec::new(),
+        release_selection: SemanticModelReleaseSelection::Unscoped,
+        approximate_standard_libraries: vec![],
         bifrost_version: Version::parse(env!("CARGO_PKG_VERSION"))
             .expect("crate version must be valid semver"),
         evidence,
-        controls: Vec::new(),
+        controls: vec![],
         limits,
     };
-    let outcome = {
-        let _scope = profiling::scope("semantic_pack.acquire_active");
-        acquire_active_semantic_models(
-            workspace.analyzer(),
-            &catalog,
-            None,
-            &request,
-            &CancellationToken::default(),
-        )
-    };
-    catalog
-        .release_leases(&leases)
-        .map_err(|error| error.to_string())?;
-    if let SemanticModelRuntimeOutcome::Ready { active, .. } = &outcome {
-        // Post-activation proof: a registered model that never reaches the
-        // active set is invisible, and an invisible model decides answers
-        // by its absence. MCP treats every such case, review gate
-        // included, as a hard bind error.
-        if let Some(inactive) =
-            workspace_semantic_models_not_active(&workspace_models, active).first()
-        {
-            return Err(format!(
-                "workspace semantic model {} did not activate: {:?}",
-                inactive.model.path,
-                active.activation_report()
-            ));
+    let activation = crate::analyzer::packs_document::activate_legacy_workspace_semantic_sources_in_catalog_with_bootstrap(
+        &transaction,
+        &catalog,
+        WorkspaceActivationSources {
+            catalog_root: workspace_root,
+            workspace_model_root: configured.workspace_models.then_some(workspace_root),
+            config: None,
+            intrinsic_shipped_models: true,
+        },
+        &request,
+        |catalog| {
+            let (shipped, release_selection, leases) = bootstrap(catalog)?;
+            Ok((shipped, release_selection, None, leases))
+        },
+    );
+    let activation = match activation {
+        Ok(activation) => activation,
+        Err(error) => {
+            return Ok(settled_pack_warm_error_state(&transaction, None, error));
         }
+    };
+    if let Some(SemanticModelRuntimeOutcome::Ready { active, .. }) = &activation.outcome.runtime {
         eprintln!(
             "bifrost: semantic-pack activation active_set={} shards={} records={}",
             active.active_model_set_hash(),
@@ -992,18 +546,19 @@ fn activate_legacy_configured_semantic_models_with_bootstrap(
             );
         }
     }
-    let mut state = WorkspacePackActivationState {
-        update_source: None,
+    let update_source = workspace
+        .selected_catalog_capability()
+        .unwrap_or(initial_update_source);
+    let state = WorkspacePackActivationState {
+        update_source: Some(update_source),
         config: None,
         ecosystems: Vec::new(),
-        failure: None,
+        activation_failed: false,
         jdk_alias_outcomes: None,
-        overlay: SemanticModelOverlayStatus::NoModels,
         pending_acquisitions: Vec::new(),
         shipped_pack_acquisition_pending: None,
         coverage: None,
     };
-    state.set_runtime_outcome(&[], Some(&outcome));
     Ok(state)
 }
 
@@ -1013,7 +568,55 @@ mod workspace_semantic_model_configuration_tests {
     use crate::analyzer::semantic_model::SemanticModelOverlayDisposition;
     use crate::path_normalization::NormalizePath;
 
-    const WORKSPACE_PACK: &str = r#"{
+    fn prepare_initial_activation<'activation, 'owner: 'activation>(
+        root: &Path,
+        transaction: &'activation SemanticModelActivationTransaction<'owner>,
+        workspace_models: bool,
+    ) -> Result<
+        crate::analyzer::packs_document::PreparedSelectedCatalogRefresh<'activation, 'owner>,
+        crate::analyzer::packs_document::WorkspaceActivationError,
+    > {
+        let workspace = transaction.workspace();
+        let config =
+            load_workspace_packs_config_for_project(workspace.analyzer().project()).unwrap();
+        let catalog = crate::analyzer::packs_document::open_workspace_semantic_pack_catalog(
+            workspace,
+            root,
+            config.as_ref(),
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        transaction.prepare_initial_catalog_source(
+            Arc::new(catalog),
+            &workspace_activation_config(workspace),
+            WorkspaceActivationSources {
+                catalog_root: root,
+                workspace_model_root: workspace_models.then_some(root),
+                config: config.as_ref(),
+                intrinsic_shipped_models: true,
+            },
+            None,
+        )
+    }
+
+    /// Startup's happy path: prepare, install and complete one initial
+    /// selection through the production pipeline.
+    fn complete_initial_activation(
+        root: &Path,
+        transaction: SemanticModelActivationTransaction<'_>,
+        workspace_models: bool,
+    ) -> WorkspacePackActivationState {
+        let completed = prepare_initial_activation(root, &transaction, workspace_models)
+            .unwrap()
+            .install()
+            .unwrap()
+            .complete()
+            .unwrap();
+        selected_refresh_state(&transaction, completed.metadata)
+    }
+
+    pub(super) const WORKSPACE_PACK: &str = r#"{
   "schema_version": 2,
   "pack_id": "workspace.job-maker",
   "version": "1.0.0",
@@ -1671,13 +1274,13 @@ mod workspace_semantic_model_configuration_tests {
         let stores = tempfile::tempdir().unwrap();
         let build = |database: &str| {
             let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root.clone()).unwrap());
-            let store = crate::analyzer::store::AnalyzerStore::open_persistent(
+            let store = crate::analyzer::store::ConcreteAnalyzerStore::open_persistent(
                 &stores.path().join(database),
             )
             .unwrap();
             let context = crate::analyzer::tree_sitter_analyzer::store_context_from_store(
                 project.as_ref(),
-                store,
+                std::sync::Arc::new(store),
                 false,
             );
             WorkspaceAnalyzer::build_with_store_context_for_test(
@@ -1719,7 +1322,7 @@ mod workspace_semantic_model_configuration_tests {
         let products =
             |workspace: &WorkspaceAnalyzer,
              activation: &crate::analyzer::packs_document::WorkspacePacksActivation| {
-                let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+                let flow = brokk_bifrost_flow_lib::FlowWorkspaceState::default();
                 let rows =
                     serde_json::to_value(execute_workspace(workspace, &flow, &query)).unwrap();
                 assert_eq!(rows["results"].as_array().unwrap().len(), 1, "{rows:#}");
@@ -1913,15 +1516,46 @@ mod workspace_semantic_model_configuration_tests {
         let mut service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
         service.update_strategy = UpdateStrategy::WatchFiles;
         let query = |snapshot: &WorkspaceAnalyzer| {
-            let published = Arc::new(snapshot.clone());
-            {
+            // Installation may clone the candidate when it assigns the new
+            // epoch; compare against the snapshot the session installed.
+            let published = {
                 let mut guard = service.session.write().unwrap();
-                guard
-                    .as_mut()
-                    .unwrap()
-                    .publish(Arc::clone(&published), None)
-                    .unwrap();
-            }
+                let session = guard.as_mut().unwrap();
+                session.publish(Arc::new(snapshot.clone()), None).unwrap();
+                // Installation may clone the candidate when it assigns the
+                // new epoch; inspect and compare the snapshot actually
+                // installed by the session.
+                let published = Arc::clone(&session.snapshot);
+                if matches!(
+                    published.analyzer().semantic_model_overlay_read(),
+                    SemanticModelOverlayRead::Pending(_)
+                ) {
+                    // Under #14377, a settled warm with a Pending read refuses
+                    // as UnpublishedTerminal; place the background warm at the
+                    // interim acquisition-pending stage to query the Pending
+                    // snapshot without triggering a workspace refresh.
+                    let warm = Arc::new(SemanticPackWarm::pending_for(&published));
+                    let tx = published.begin_semantic_model_activation_at_revision(
+                        published.semantic_model_activation_revision(),
+                    );
+                    warm.publish_acquisition_pending(
+                        &tx,
+                        Arc::new(WorkspacePackActivationState {
+                            config: None,
+                            update_source: None,
+                            ecosystems: vec![],
+                            activation_failed: false,
+                            jdk_alias_outcomes: None,
+                            pending_acquisitions: vec![],
+                            shipped_pack_acquisition_pending: Some("test pending".into()),
+                            coverage: None,
+                        }),
+                    );
+                    drop(tx);
+                    session.semantic_packs = warm;
+                }
+                published
+            };
             let answer = service
                 .call_tool_value(
                     "get_symbol_sources",
@@ -1930,6 +1564,58 @@ mod workspace_semantic_model_configuration_tests {
                     }),
                 )
                 .unwrap();
+            if matches!(
+                published.analyzer().semantic_model_overlay_read(),
+                SemanticModelOverlayRead::Pending(_)
+            ) {
+                let lookup = service
+                    .call_tool_value(
+                        "get_definitions_by_location",
+                        serde_json::json!({
+                            "references": [{"path": "src/lib.rs", "line": 1, "column": 12}]
+                        }),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    lookup["results"][0]["incomplete_reason"], "semantic_models_pending",
+                    "{lookup}"
+                );
+                let spec = crate::mcp_registry::resolve_server_spec("symbol|lsp").unwrap();
+                let definition_tool = spec
+                    .tool_descriptors
+                    .iter()
+                    .find(|tool| tool["name"] == "get_definitions_by_location")
+                    .expect("definition tool is advertised");
+                let schema = definition_tool
+                    .get("outputSchema")
+                    .expect("definition output schema");
+                assert_eq!(
+                    schema["$schema"],
+                    "https://json-schema.org/draft/2020-12/schema"
+                );
+                let validator = jsonschema::draft202012::new(schema).expect("valid output schema");
+                let violations: Vec<_> = validator
+                    .iter_errors(&lookup)
+                    .map(|error| error.to_string())
+                    .collect();
+                assert!(
+                    violations.is_empty(),
+                    "pending definition violates advertised schema: {violations:?}; response: {lookup}"
+                );
+                let lsp_tool = spec
+                    .tool_descriptors
+                    .iter()
+                    .find(|tool| tool["name"] == "lsp")
+                    .expect("lsp tool is advertised");
+                assert!(
+                    lsp_tool.get("outputSchema").is_none(),
+                    "LSP is text-only: {lsp_tool}"
+                );
+                let lsp = service.call_tool_value("lsp", serde_json::json!({
+                    "operation": "goToDefinition", "filePath": "src/lib.rs", "line": 1, "character": 12
+                })).unwrap();
+                assert!(lsp.to_string().contains("Note: incomplete (semantic_models_pending); there may be other definitions."), "{lsp}");
+            }
             let guard = service.session.read().unwrap();
             assert!(
                 Arc::ptr_eq(&published, &guard.as_ref().unwrap().snapshot),
@@ -2135,11 +1821,11 @@ mod workspace_semantic_model_configuration_tests {
                 .iter()
                 .map(|path| ProjectFile::new(root.clone(), *path))
                 .collect::<BTreeSet<_>>();
-            let updated = analyzer.update_with_activation_context(
+            let updated = analyzer.build_speculative_update_with_activation_context(
                 &changed,
                 source.context(&config, sources, &[], &cancellation),
             );
-            match updated.analyzer().semantic_model_overlay_read() {
+            match updated.workspace().analyzer().semantic_model_overlay_read() {
                 SemanticModelOverlayRead::Published(overlay) => Arc::ptr_eq(&overlay, &original),
                 SemanticModelOverlayRead::Pending(_) => false,
                 other => panic!("{paths:?}: unexpected overlay read {other:?}"),
@@ -2218,12 +1904,12 @@ mod workspace_semantic_model_configuration_tests {
             analyzer.retention_budget(),
         )
         .unwrap();
-        let update = |paths: &[&str]| {
+        let update = |current: &WorkspaceAnalyzer, paths: &[&str]| {
             let changed = paths
                 .iter()
                 .map(|path| ProjectFile::new(root.clone(), *path))
                 .collect::<BTreeSet<_>>();
-            analyzer.update_with_activation_context(
+            current.update_with_activation_context(
                 &changed,
                 source.context(&config, sources, &[], &cancellation),
             )
@@ -2231,7 +1917,7 @@ mod workspace_semantic_model_configuration_tests {
         // The save reports only src/lib.rs; src/extra.rs appeared unreported.
         std::fs::write(root.join("src/lib.rs"), "pub struct Changed;\n").unwrap();
         std::fs::write(root.join("src/extra.rs"), "pub struct Extra;\n").unwrap();
-        let updated = update(&["src/lib.rs"]);
+        let updated = update(&analyzer, &["src/lib.rs"]);
         let cold = WorkspaceAnalyzer::build_ephemeral_footgun(
             Arc::new(FilesystemProject::new(root.clone()).unwrap()),
             AnalyzerConfig::default(),
@@ -2261,7 +1947,7 @@ mod workspace_semantic_model_configuration_tests {
         // invalidates the overlay, even though the update carries it as a
         // discovered addition.
         std::fs::write(root.join(".bifrost/semantic-models/late.json"), "{}\n").unwrap();
-        let updated = update(&["src/lib.rs"]);
+        let updated = update(&updated, &["src/lib.rs"]);
         assert!(
             matches!(
                 updated.analyzer().semantic_model_overlay_read(),
@@ -2350,13 +2036,14 @@ mod workspace_semantic_model_configuration_tests {
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         use crate::analyzer::semantic_model::SemanticModelOverlayRead;
         let (temp, analyzer) = workspace(WORKSPACE_PACK);
-        let state = activate_configured_semantic_models(
+        complete_initial_activation(
             temp.path(),
-            &analyzer,
-            Some(workspace_configuration()),
-        )
-        .unwrap();
-        assert!(state.failure.is_none(), "{:?}", state.failure);
+            analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            ),
+            true,
+        );
+        assert!(activation_failure(&analyzer).is_none());
         assert!(matches!(
             analyzer.analyzer().semantic_model_overlay_read(),
             SemanticModelOverlayRead::Published(_)
@@ -2375,34 +2062,2595 @@ mod workspace_semantic_model_configuration_tests {
 
     #[test]
     fn pending_overlay_status_serializes_warm_stage_and_acquisitions() {
+        let (_temp, analyzer) = workspace(WORKSPACE_PACK);
         let warm = SemanticPackWarm::pending();
+        analyzer.record_semantic_model_activation_progress(
+            SemanticModelWarmStage::ActivatingInstalledPacks,
+            &[],
+            None,
+        );
         assert_eq!(
-            serde_json::to_value(warm.overlay_status()).unwrap(),
+            serde_json::to_value(warm.overlay_status(&analyzer).unwrap()).unwrap(),
             serde_json::json!({"state":"pending", "stage":"activating_installed_packs"})
         );
-        let mut interim =
-            WorkspacePackActivationState::unavailable(None, Vec::new(), "pending".into());
+        let mut interim = WorkspacePackActivationState::unavailable(
+            analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            ),
+            None,
+            Vec::new(),
+            "pending".into(),
+        );
         interim.pending_acquisitions.push(
             crate::analyzer::semantic_model::PendingDependencyPackAcquisition {
                 ecosystem: crate::analyzer::DependencyPackEcosystem::Jvm,
                 dependency_id: "example:library:1".into(),
             },
         );
-        warm.publish_acquisition_pending(Arc::new(interim));
-        let pending = serde_json::to_value(warm.overlay_status()).unwrap();
+        warm.publish_acquisition_pending(
+            analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            ),
+            Arc::new(interim),
+        );
+        let pending = serde_json::to_value(warm.overlay_status(&analyzer).unwrap()).unwrap();
         assert_eq!(pending["stage"], "acquisition_pending");
         assert_eq!(
             pending["pending_acquisitions"][0]["dependency_id"],
             "example:library:1"
         );
         assert_eq!(pending["pending_acquisitions"][0]["ecosystem"], "jvm");
-        warm.begin_configured_activation();
-        let configured = serde_json::to_value(warm.overlay_status()).unwrap();
+        warm.begin_configured_activation(analyzer.begin_semantic_model_activation_at_revision(
+            analyzer.semantic_model_activation_revision(),
+        ));
+        let configured = serde_json::to_value(warm.overlay_status(&analyzer).unwrap()).unwrap();
         assert_eq!(configured["stage"], "activating_configured_packs");
         assert_eq!(
             configured["pending_acquisitions"],
             pending["pending_acquisitions"]
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: eager manual activation retained ambient failure beside a later selected catalog"
+    )]
+    fn manual_startup_uses_the_explicit_activation_owner() {
+        use crate::analyzer::semantic_model::SemanticModelActivationReadSource;
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let library = activation_read(&analyzer);
+        assert_eq!(library.status(), &SemanticModelOverlayStatus::NoModels);
+        assert_eq!(
+            library.source(),
+            SemanticModelActivationReadSource::NotSelected
+        );
+        let host = HostActivationContext::library_none();
+        let analyzer = Arc::new(HostBoundWorkspace::bind(analyzer, &host).unwrap().0);
+        assert!(matches!(
+            activation_read(&analyzer).status(),
+            SemanticModelOverlayStatus::Pending { .. }
+        ));
+        let warm = Arc::new(SemanticPackWarm::lazy_manual(Arc::clone(&analyzer)));
+        complete_initial_activation(
+            temp.path(),
+            analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            ),
+            true,
+        );
+        let selected = analyzer.current_semantic_model_activation_read().unwrap();
+        assert_eq!(selected.status(), &SemanticModelOverlayStatus::Ready);
+        assert!(
+            warm.wait().is_none(),
+            "explicit activation needs no ambient warm"
+        );
+        let served = analyzer.current_semantic_model_activation_read().unwrap();
+        assert_eq!(warm.overlay_status(&analyzer).unwrap(), *selected.status());
+        assert!(Arc::ptr_eq(
+            selected.snapshot().unwrap(),
+            served.snapshot().unwrap()
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: an ambient worker overwrote an explicit catalog selected after its startup check"
+    )]
+    fn manual_default_worker_rechecks_selection_after_its_startup_barrier() {
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let host = HostActivationContext::library_none();
+        let analyzer = Arc::new(HostBoundWorkspace::bind(analyzer, &host).unwrap().0);
+        let hold = Arc::new(PackWarmHold::new());
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        let warm = Arc::new(SemanticPackWarm {
+            hold: Some(Arc::clone(&hold)),
+            ..SemanticPackWarm::lazy_manual(Arc::clone(&analyzer))
+        });
+        warm.start_manual_if_needed();
+        hold.wait_for_worker_parked();
+        complete_initial_activation(
+            temp.path(),
+            analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            ),
+            true,
+        );
+        let selected = analyzer.current_semantic_model_activation_read().unwrap();
+        assert_eq!(selected.status(), &SemanticModelOverlayStatus::Ready);
+        hold.release();
+        let ambient = warm.wait();
+        warm.join_worker_for_test();
+        assert!(
+            ambient.is_none(),
+            "the default worker must preserve the explicit selection"
+        );
+        let served = analyzer.current_semantic_model_activation_read().unwrap();
+        assert!(selected.same_activation(&served));
+        assert_eq!(served.status(), &SemanticModelOverlayStatus::Ready);
+        assert!(Arc::ptr_eq(
+            selected.snapshot().unwrap(),
+            served.snapshot().unwrap()
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a lazy warm with an explicit selection refreshed to Pending without a producer"
+    )]
+    fn explicit_selection_refresh_settles_and_keeps_ordinary_update_capability() {
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let host = HostActivationContext::library_none();
+        let analyzer = Arc::new(HostBoundWorkspace::bind(analyzer, &host).unwrap().0);
+        let initial = complete_initial_activation(
+            temp.path(),
+            analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            ),
+            true,
+        );
+        let warm = Arc::new(SemanticPackWarm::lazy_manual(Arc::clone(&analyzer)));
+        assert!(warm.wait().is_none());
+        warm.join_worker_for_test();
+        analyzer.invalidate_dependency_pack_state(&crate::analyzer::DependencyPackEcosystem::ALL);
+        let refreshed = warm
+            .spawn_refresh(
+                temp.path().to_path_buf(),
+                Arc::clone(&analyzer),
+                None,
+                initial.update_source,
+            )
+            .unwrap();
+        let state = refreshed
+            .wait()
+            .expect("refresh publishes the selected source capability");
+        refreshed.join_worker_for_test();
+        let analyzer = refreshed
+            .installed_snapshot_for_test()
+            .unwrap_or_else(|| Arc::clone(&analyzer));
+        let read = activation_read(&analyzer);
+        assert_eq!(read.status(), &SemanticModelOverlayStatus::Ready);
+        let source = state
+            .update_source
+            .as_ref()
+            .expect("ordinary updates retain their source");
+        let root = analyzer.analyzer().project().root().to_path_buf();
+        let config = workspace_activation_config(&analyzer);
+        let cancellation = CancellationToken::default();
+        let context = source
+            .context(
+                &config,
+                WorkspaceActivationSources {
+                    catalog_root: &root,
+                    workspace_model_root: Some(&root),
+                    config: None,
+                    intrinsic_shipped_models: false,
+                },
+                &[],
+                &cancellation,
+            )
+            .expect("refreshed capability verifies its catalog");
+        std::fs::write(root.join("src/lib.rs"), "pub struct OrdinaryEdit;\n").unwrap();
+        let updated = analyzer.update_with_activation_context(
+            &BTreeSet::from([ProjectFile::new(root.clone(), "src/lib.rs")]),
+            Some(context),
+        );
+        let carried = activation_read(&updated);
+        assert_eq!(carried.status(), &SemanticModelOverlayStatus::Ready);
+        assert!(
+            Arc::ptr_eq(read.snapshot().unwrap(), carried.snapshot().unwrap()),
+            "an ordinary edit carries the published models without another activation"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: refreshing caller-provided source inputs must preserve the explicit selection"
+    )]
+    fn explicit_selection_refresh_keeps_caller_inputs_pinned() {
+        use crate::analyzer::packs_document::{
+            activate_workspace_semantic_sources_in_catalog, parse_workspace_packs_config,
+        };
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let config = workspace_activation_config(&analyzer);
+        let packs =
+            parse_workspace_packs_config(r#"{"schema_version":1,"ecosystems":[]}"#).unwrap();
+        let catalog =
+            Arc::new(SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap());
+        let cancellation = CancellationToken::default();
+        let activation = activate_workspace_semantic_sources_in_catalog(
+            &analyzer,
+            &config,
+            &catalog,
+            WorkspaceActivationSources {
+                catalog_root: temp.path(),
+                workspace_model_root: Some(temp.path()),
+                config: Some(&packs),
+                intrinsic_shipped_models: false,
+            },
+            &[],
+            &cancellation,
+        )
+        .unwrap()
+        .unwrap();
+        let source = WorkspaceActivationUpdateSource::new(
+            catalog,
+            activation.registration_evidence,
+            Some(&packs),
+            analyzer.retention_budget(),
+        )
+        .unwrap();
+        // This document is neither input to the caller's selection nor a
+        // valid replacement for its explicitly supplied configuration.
+        std::fs::write(
+            temp.path().join(".bifrost/packs.json"),
+            "malformed document",
+        )
+        .unwrap();
+        analyzer.invalidate_dependency_pack_state(&crate::analyzer::DependencyPackEcosystem::ALL);
+        let refreshed = analyzer
+            .refresh_selected_catalog_source(None, Some(&source))
+            .unwrap();
+        assert_eq!(
+            refreshed.config.as_ref().unwrap().ecosystems(),
+            packs.ecosystems()
+        );
+        assert_eq!(
+            refreshed.activation_read.status(),
+            &SemanticModelOverlayStatus::Ready
+        );
+        assert_eq!(
+            refreshed
+                .activation_read
+                .snapshot()
+                .unwrap()
+                .semantic_model_overlay()
+                .unwrap()
+                .symbols_named("workspace.GeneratedJobMaker")
+                .disposition,
+            SemanticModelOverlayDisposition::Unique
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: invalidation between publication and return replaced the producer's exact Read"
+    )]
+    fn activation_transaction_returns_its_result_after_owner_invalidation() {
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let initial = complete_initial_activation(
+            temp.path(),
+            analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            ),
+            true,
+        );
+        let transaction = analyzer.begin_semantic_model_activation_at_revision(
+            analyzer.semantic_model_activation_revision(),
+        );
+        assert_eq!(transaction.preserve_previous_selection(), Some(true));
+        let completed = transaction.read();
+        assert_eq!(completed.status(), &SemanticModelOverlayStatus::Ready);
+        analyzer.invalidate_dependency_pack_state(&crate::analyzer::DependencyPackEcosystem::ALL);
+        assert!(
+            completed.same_activation(&transaction.read()),
+            "the result transport must not recapture a later owner state"
+        );
+        assert!(analyzer.current_semantic_model_activation_read().is_none());
+        transaction.record_semantic_model_activation_failure("obsolete producer".into());
+        let refused = transaction.read();
+        assert!(matches!(
+            refused.status(),
+            SemanticModelOverlayStatus::Unavailable { .. }
+        ));
+        assert!(
+            analyzer.current_semantic_model_activation_read().is_none(),
+            "returning a stale result must not publish over the next revision"
+        );
+        drop((transaction, initial));
+    }
+
+    enum ManualBarrierEvent {
+        Waiting(std::thread::ThreadId),
+        Returned(Result<SemanticModelActivationRead, SearchToolsServiceError>),
+    }
+
+    enum ManualBarrierFinish {
+        Publish,
+        Fail,
+    }
+
+    struct ControlledManualWarm {
+        _temp: tempfile::TempDir,
+        workspace: Arc<WorkspaceAnalyzer>,
+        warm: Arc<SemanticPackWarm>,
+        events: std::sync::mpsc::Receiver<ManualBarrierEvent>,
+        event_sender: std::sync::mpsc::Sender<ManualBarrierEvent>,
+        release: std::sync::mpsc::Sender<ManualBarrierFinish>,
+    }
+
+    fn controlled_manual_warm() -> ControlledManualWarm {
+        let (temp, workspace) = workspace(WORKSPACE_PACK);
+        let workspace = Arc::new(workspace);
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let observer_tx = events_tx.clone();
+        let warm = Arc::new(SemanticPackWarm {
+            query_intent: PackQueryIntent::Manual,
+            query_wait_observer: Some(Arc::new(move || {
+                observer_tx
+                    .send(ManualBarrierEvent::Waiting(std::thread::current().id()))
+                    .unwrap();
+            })),
+            ..SemanticPackWarm::pending_for(&workspace)
+        });
+        let (published_tx, published_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let producer_warm = Arc::clone(&warm);
+        let producer_workspace = Arc::clone(&workspace);
+        let root = temp.path().to_path_buf();
+        let expected_revision = producer_workspace.semantic_model_activation_revision();
+        let worker = std::thread::spawn(move || {
+            let _exit = PackWarmExit(&producer_warm);
+            let transaction =
+                producer_workspace.begin_semantic_model_activation_at_revision(expected_revision);
+            producer_warm.publish_acquisition_pending(
+                &transaction,
+                Arc::new(WorkspacePackActivationState {
+                    config: None,
+                    update_source: None,
+                    ecosystems: vec![],
+                    activation_failed: false,
+                    jdk_alias_outcomes: None,
+                    pending_acquisitions: vec![],
+                    shipped_pack_acquisition_pending: Some("test full acquisition".into()),
+                    coverage: None,
+                }),
+            );
+            published_tx.send(()).unwrap();
+            let mut publication = PackWarmPublication {
+                warm: &producer_warm,
+                owner: Some(&transaction),
+                outcome: Err("injected manual warm failure".into()),
+                candidate_queued: false,
+            };
+            if let Ok(ManualBarrierFinish::Publish) = release_rx.recv() {
+                publication.outcome = prepare_initial_activation(&root, &transaction, true)
+                    .and_then(|prepared| prepared.install())
+                    .and_then(|installed| installed.complete())
+                    .map(|completed| {
+                        Some(Arc::new(selected_refresh_state(
+                            &transaction,
+                            completed.metadata,
+                        )))
+                    })
+                    .map_err(|error| error.to_string());
+            }
+            drop(publication);
+        });
+        warm.worker
+            .claim()
+            .unwrap()
+            .register(worker, Arc::clone(&warm.worker_exited))
+            .unwrap();
+        published_rx
+            .recv_timeout(PACK_WARM_TEST_HANG_GUARD)
+            .unwrap();
+        ControlledManualWarm {
+            _temp: temp,
+            workspace,
+            warm,
+            events,
+            event_sender: events_tx,
+            release,
+        }
+    }
+
+    impl ControlledManualWarm {
+        fn query(&self, cancellation: Option<CancellationToken>) -> std::thread::JoinHandle<()> {
+            let warm = Arc::clone(&self.warm);
+            let workspace = Arc::clone(&self.workspace);
+            let tx = self.event_sender.clone();
+            std::thread::spawn(move || {
+                tx.send(ManualBarrierEvent::Returned(
+                    warm.wait_for_installed_stage(&workspace, cancellation.as_ref()),
+                ))
+                .unwrap();
+            })
+        }
+
+        fn next(&self) -> ManualBarrierEvent {
+            self.events
+                .recv_timeout(PACK_WARM_TEST_HANG_GUARD)
+                .expect("manual query must make progress")
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: lazy manual queries crossed the installed barrier and lost model rows before full publication"
+    )]
+    fn concurrent_manual_queries_wait_for_the_full_owner_read() {
+        let fixture = controlled_manual_warm();
+        let first = fixture.query(None);
+        let second = fixture.query(None);
+        let mut waiting = std::collections::HashSet::new();
+        while waiting.len() != 2 {
+            match fixture.next() {
+                ManualBarrierEvent::Waiting(thread) => {
+                    waiting.insert(thread);
+                }
+                ManualBarrierEvent::Returned(result) => {
+                    panic!("query crossed the interim state: {result:?}")
+                }
+            }
+        }
+        assert!(matches!(
+            fixture.warm.readiness(
+                &fixture.workspace,
+                PackRefresh::Idle,
+                PackReadinessUse::Complete
+            ),
+            PackReadiness::Waiting(_) | PackReadiness::WaitingOwner(_)
+        ));
+        fixture.release.send(ManualBarrierFinish::Publish).unwrap();
+        let mut returned = vec![];
+        while returned.len() != 2 {
+            if let ManualBarrierEvent::Returned(result) = fixture.next() {
+                returned.push(result.unwrap());
+            }
+        }
+        let final_read = fixture
+            .workspace
+            .current_semantic_model_activation_read()
+            .unwrap();
+        assert_eq!(final_read.status(), &SemanticModelOverlayStatus::Ready);
+        for read in returned {
+            assert!(read.same_activation(&final_read));
+        }
+        assert!(matches!(
+            fixture.warm.readiness(
+                &fixture.workspace,
+                PackRefresh::Idle,
+                PackReadinessUse::Complete
+            ),
+            PackReadiness::Allowed(_)
+        ));
+        first.join().unwrap();
+        second.join().unwrap();
+        fixture.warm.wait_for_worker();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a failed manual warm must release its waiting query with the owner's typed failure"
+    )]
+    fn a_failed_manual_warm_returns_the_owner_failure_to_its_query() {
+        let fixture = controlled_manual_warm();
+        let query = fixture.query(None);
+        assert!(matches!(fixture.next(), ManualBarrierEvent::Waiting(_)));
+        fixture.release.send(ManualBarrierFinish::Fail).unwrap();
+        loop {
+            if let ManualBarrierEvent::Returned(result) = fixture.next() {
+                let read = result.unwrap();
+                assert!(matches!(
+                    read.status(),
+                    SemanticModelOverlayStatus::Unavailable { .. }
+                ));
+                assert!(
+                    read.status()
+                        .cause()
+                        .unwrap()
+                        .contains("injected manual warm failure")
+                );
+                break;
+            }
+        }
+        query.join().unwrap();
+        fixture.warm.wait_for_worker();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: cancelling a query during a manual warm must return without waiting for its producer"
+    )]
+    fn cancellation_releases_a_waiting_manual_query() {
+        let fixture = controlled_manual_warm();
+        let cancellation = CancellationToken::default();
+        let query = fixture.query(Some(cancellation.clone()));
+        assert!(matches!(fixture.next(), ManualBarrierEvent::Waiting(_)));
+        cancellation.cancel();
+        loop {
+            if let ManualBarrierEvent::Returned(result) = fixture.next() {
+                assert!(result.unwrap_err().message.contains("cancelled"));
+                break;
+            }
+        }
+        fixture.release.send(ManualBarrierFinish::Publish).unwrap();
+        query.join().unwrap();
+        fixture.warm.wait_for_worker();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: retiring a manual warm must wake its query before joining a held producer"
+    )]
+    fn retirement_releases_a_manual_query_without_holding_a_producer_lock() {
+        let fixture = controlled_manual_warm();
+        let query = fixture.query(None);
+        assert!(matches!(fixture.next(), ManualBarrierEvent::Waiting(_)));
+        let retiring = Arc::clone(&fixture.warm);
+        let owner = Arc::clone(&fixture.workspace);
+        let closer = std::thread::spawn(move || {
+            // Production binding transitions retire the owner before teardown.
+            owner.retire_semantic_model_activation();
+            retiring.wait_for_worker();
+        });
+        loop {
+            if let ManualBarrierEvent::Returned(result) = fixture.next() {
+                assert!(result.unwrap_err().message.contains("closed"));
+                break;
+            }
+        }
+        fixture.release.send(ManualBarrierFinish::Publish).unwrap();
+        query.join().unwrap();
+        closer.join().unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a warm worker republished call-local binding refusals as terminal owner failures"
+    )]
+    fn scoped_warm_refusal_preserves_the_committed_read() {
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let initial = complete_initial_activation(
+            temp.path(),
+            analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            ),
+            true,
+        );
+        let before = activation_read(&analyzer);
+        assert_eq!(before.status(), &SemanticModelOverlayStatus::Ready);
+        let capability = initial.update_source.clone();
+        let warm = SemanticPackWarm::settled_for(&analyzer, Some(Arc::new(initial)));
+        std::fs::write(
+            temp.path().join(".bifrost/packs.json"),
+            r#"{"schema_version":1,"ecosystems":[],"enable":["workspace.job-maker"]}"#,
+        )
+        .unwrap();
+        let analyzer = Arc::new(analyzer);
+        let refreshed = warm
+            .spawn_refresh(
+                temp.path().to_owned(),
+                Arc::clone(&analyzer),
+                Some(vec![crate::analyzer::DependencyPackEcosystem::Cargo]),
+                capability,
+            )
+            .unwrap();
+        refreshed.join_worker_for_test();
+        assert!(
+            before.same_activation(&activation_read(&analyzer)),
+            "{:?}",
+            activation_read(&analyzer).status()
+        );
+        assert!(matches!(
+            refreshed.readiness(
+                analyzer.as_ref(),
+                PackRefresh::Idle,
+                PackReadinessUse::Complete
+            ),
+            PackReadiness::Allowed(_)
+        ));
+        refreshed.wait_for_worker();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a same-transaction raw call dropped workspace-derived models while preserving their replay recipe"
+    )]
+    fn workspace_intent_refuses_raw_until_a_new_transaction() {
+        use crate::analyzer::packs_document::{
+            activate_selected_installed_workspace_semantic_sources_in_catalog,
+            activate_selected_workspace_semantic_sources_in_catalog_with_handoff,
+            parse_workspace_packs_config,
+        };
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let config = workspace_activation_config(&analyzer);
+        let packs =
+            parse_workspace_packs_config(r#"{"schema_version":1,"ecosystems":[]}"#).unwrap();
+        let sources = WorkspaceActivationSources {
+            catalog_root: temp.path(),
+            workspace_model_root: Some(temp.path()),
+            config: Some(&packs),
+            intrinsic_shipped_models: false,
+        };
+        let live = CancellationToken::default();
+        let transaction = analyzer.begin_semantic_model_activation_at_revision(
+            analyzer.semantic_model_activation_revision(),
+        );
+        // Registration and installed/full stages add workspace-derived evidence
+        // to the empty caller request under one captured Workspace intent.
+        let installed = activate_selected_installed_workspace_semantic_sources_in_catalog(
+            &transaction,
+            &config,
+            &catalog,
+            sources,
+            &[],
+            &live,
+            &crate::analyzer::DependencyPackEcosystem::ALL,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(installed.activation.outcome.complete());
+        let completed = activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
+            &transaction,
+            &config,
+            &catalog,
+            sources,
+            &[],
+            &live,
+            &crate::analyzer::DependencyPackEcosystem::ALL,
+            installed.discovery_handoff,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(completed.outcome.complete());
+        let before = transaction.read();
+        let request = crate::analyzer::semantic_model::SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: crate::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            evidence: vec![],
+            approximate_standard_libraries: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        let refused = transaction.acquire_active_semantic_models(&catalog, None, &request, &live);
+        let crate::analyzer::semantic_model::SemanticModelRuntimeOutcome::Unavailable(report) =
+            refused
+        else {
+            panic!("cross-kind call must refuse");
+        };
+        let reason = format!("{report:?}");
+        assert!(
+            reason.contains("Workspace")
+                && reason.contains("raw Runtime")
+                && reason.contains("start a new transaction to select a raw catalog"),
+            "{reason}"
+        );
+        assert!(before.same_activation(&activation_read(&analyzer)));
+        drop(transaction);
+        let next = analyzer.begin_semantic_model_activation_at_revision(
+            analyzer.semantic_model_activation_revision(),
+        );
+        assert!(matches!(
+            next.acquire_active_semantic_models(&catalog, None, &request, &live),
+            crate::analyzer::semantic_model::SemanticModelRuntimeOutcome::Ready { .. }
+        ));
+    }
+
+    // Replacing the catalog renames its directory while the store is open.
+    // Windows refuses that rename, so the replacement cannot occur there.
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: replacing an explicitly selected catalog must fail rather than reopen ambient models"
+    )]
+    fn selected_catalog_replacement_refresh_reports_typed_failure() {
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let root = temp.path().join("selected-catalog");
+        let catalog =
+            SemanticPackCatalog::open(&root, CatalogOpenMode::ReadWrite, CatalogOptions::default())
+                .unwrap();
+        let configured = ConfiguredSemanticModels {
+            catalog_root: Some(root.clone()),
+            ..workspace_configuration()
+        };
+        let initial = {
+            let transaction = analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            );
+            let packs_config = load_workspace_packs_config_for_project(
+                transaction.workspace().analyzer().project(),
+            )
+            .unwrap()
+            .map(Arc::new);
+            activate_legacy_configured_semantic_models(
+                temp.path(),
+                &transaction,
+                Some(configured),
+                packs_config,
+            )
+        }
+        .unwrap();
+        std::fs::rename(&root, temp.path().join("retired-catalog")).unwrap();
+        let replacement =
+            SemanticPackCatalog::open(&root, CatalogOpenMode::ReadWrite, CatalogOptions::default())
+                .unwrap();
+        analyzer.invalidate_dependency_pack_state(&crate::analyzer::DependencyPackEcosystem::ALL);
+        let error = analyzer
+            .refresh_selected_catalog_source(None, initial.update_source.as_deref())
+            .err()
+            .expect("a different catalog object cannot satisfy the selection");
+        assert!(error.to_string().contains("replaced"), "{error}");
+        let read = activation_read(&analyzer);
+        assert!(
+            matches!(
+                read.status(),
+                SemanticModelOverlayStatus::Unavailable { .. }
+            ),
+            "{:?}",
+            read.status()
+        );
+        assert!(!matches!(
+            read.status(),
+            SemanticModelOverlayStatus::Pending { .. }
+        ));
+        drop((replacement, catalog));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: refreshing a legacy workspace silently accepted a newly review-gated model"
+    )]
+    fn legacy_refresh_keeps_the_workspace_review_gate() {
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let configured = ConfiguredSemanticModels {
+            catalog_root: Some(temp.path().join("legacy-catalog")),
+            ..workspace_configuration()
+        };
+        let _catalog = SemanticPackCatalog::open(
+            configured.catalog_root.as_ref().unwrap(),
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let initial = {
+            let transaction = analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            );
+            let packs_config = load_workspace_packs_config_for_project(
+                transaction.workspace().analyzer().project(),
+            )
+            .unwrap()
+            .map(Arc::new);
+            activate_legacy_configured_semantic_models(
+                temp.path(),
+                &transaction,
+                Some(configured.clone()),
+                packs_config,
+            )
+        }
+        .unwrap();
+        std::fs::write(
+            temp.path().join(".bifrost/semantic-models/job-maker.json"),
+            WORKSPACE_PACK.replace("\"review_required\": false", "\"review_required\": true"),
+        )
+        .unwrap();
+        analyzer.invalidate_dependency_pack_state(&crate::analyzer::DependencyPackEcosystem::ALL);
+        let refreshed =
+            analyzer.refresh_selected_catalog_source(None, initial.update_source.as_deref());
+        let read = match refreshed {
+            Ok(refreshed) => refreshed.activation_read,
+            Err(_) => activation_read(&analyzer),
+        };
+        assert!(
+            matches!(
+                read.status(),
+                SemanticModelOverlayStatus::Unavailable { .. }
+            ),
+            "{:?}",
+            read.status()
+        );
+        if let Err(error) = {
+            let transaction = analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            );
+            let packs_config = load_workspace_packs_config_for_project(
+                transaction.workspace().analyzer().project(),
+            )
+            .unwrap()
+            .map(Arc::new);
+            activate_legacy_configured_semantic_models(
+                temp.path(),
+                &transaction,
+                Some(configured),
+                packs_config,
+            )
+        } {
+            assert!(error.contains("did not activate"), "{error}");
+        }
+        assert!(matches!(
+            activation_read(&analyzer).status(),
+            SemanticModelOverlayStatus::Unavailable { .. }
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: legacy replay carried a deleted local model as though an empty dependency list were a subset"
+    )]
+    fn legacy_replay_does_not_carry_a_deleted_workspace_model() {
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let catalog_root = temp.path().join("legacy-catalog");
+        let _catalog = SemanticPackCatalog::open(
+            &catalog_root,
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let configured = ConfiguredSemanticModels {
+            catalog_root: Some(catalog_root),
+            ..workspace_configuration()
+        };
+        let initial = {
+            let transaction = analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            );
+            let packs_config = load_workspace_packs_config_for_project(
+                transaction.workspace().analyzer().project(),
+            )
+            .unwrap()
+            .map(Arc::new);
+            activate_legacy_configured_semantic_models(
+                temp.path(),
+                &transaction,
+                Some(configured),
+                packs_config,
+            )
+        }
+        .unwrap();
+        assert_eq!(
+            activation_read(&analyzer).status(),
+            &SemanticModelOverlayStatus::Ready
+        );
+        std::fs::remove_file(temp.path().join(".bifrost/semantic-models/job-maker.json")).unwrap();
+        let refreshed = analyzer
+            .refresh_selected_catalog_source(None, initial.update_source.as_deref())
+            .unwrap();
+        assert_eq!(
+            refreshed.activation_read.status(),
+            &SemanticModelOverlayStatus::NoModels,
+            "a whole legacy replay must not carry the deleted model's preceding Read"
+        );
+        assert!(
+            refreshed
+                .activation_read
+                .active_models()
+                .is_none_or(|active| active.shards().is_empty())
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: an empty default selection dropped its temporary catalog before a later document edit"
+    )]
+    fn empty_default_selection_keeps_its_ephemeral_catalog_for_refresh() {
+        if rerun_in_isolated_bootstrap_child(
+            "empty_default_selection_keeps_its_ephemeral_catalog_for_refresh",
+        ) {
+            return;
+        }
+        // SAFETY: this isolated child has not started any workspace or worker.
+        for name in [
+            "BIFROST_SEMANTIC_PACK_CACHE_ROOT",
+            "BIFROST_CACHE_DIR",
+            "BIFROST_CACHE_ROOT",
+        ] {
+            unsafe { std::env::remove_var(name) };
+        }
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let document = temp.path().join(".bifrost/packs.json");
+        std::fs::write(&document, r#"{"schema_version":1,"ecosystems":[]}"#).unwrap();
+        assert!(shipped_semantic_packs_pending().is_none());
+        let transaction = analyzer.begin_semantic_model_activation_at_revision(
+            analyzer.semantic_model_activation_revision(),
+        );
+        let installed = prepare_initial_activation(temp.path(), &transaction, false)
+            .unwrap()
+            .install()
+            .unwrap();
+        assert!(!installed.requires_completion());
+        let state = selected_refresh_state(&transaction, installed.metadata());
+        drop(installed);
+        drop(transaction);
+        assert_eq!(
+            activation_read(&analyzer).status(),
+            &SemanticModelOverlayStatus::NoModels
+        );
+        let source = state
+            .update_source
+            .as_ref()
+            .expect("an empty selection still owns its catalog lifetime");
+        let config = workspace_activation_config(&analyzer);
+        let cancellation = CancellationToken::default();
+        let context = source
+            .context(
+                &config,
+                WorkspaceActivationSources {
+                    catalog_root: temp.path(),
+                    workspace_model_root: None,
+                    config: state.config.as_deref(),
+                    intrinsic_shipped_models: true,
+                },
+                &[],
+                &cancellation,
+            )
+            .expect("the empty selection's capability still verifies its catalog");
+        let selected_root = context.catalog.root().to_owned();
+        assert!(selected_root.join("catalog.db").exists());
+        std::fs::write(&document, r#"{"schema_version":1,"ecosystems":["cargo"]}"#).unwrap();
+        analyzer.invalidate_dependency_pack_state(&crate::analyzer::DependencyPackEcosystem::ALL);
+        let refreshed = analyzer
+            .refresh_selected_catalog_source(None, Some(source))
+            .unwrap();
+        assert_eq!(refreshed.catalog.root(), selected_root);
+        assert_eq!(
+            refreshed.config.unwrap().ecosystems(),
+            &[crate::analyzer::DependencyPackEcosystem::Cargo]
+        );
+        assert!(!matches!(
+            refreshed.activation_read.status(),
+            SemanticModelOverlayStatus::Pending { .. }
+                | SemanticModelOverlayStatus::Unavailable { .. }
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a failed packs document refresh deleted the ephemeral selected catalog before repair"
+    )]
+    fn failed_default_refresh_keeps_the_ephemeral_catalog_for_repair() {
+        assert_failed_catalog_refresh_repairs(false);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a failed install after a catalog switch deleted the newly selected ephemeral root"
+    )]
+    fn failed_catalog_switch_keeps_the_new_ephemeral_root_for_repair() {
+        assert_failed_catalog_refresh_repairs(true);
+    }
+
+    fn assert_failed_catalog_refresh_repairs(switch_catalog: bool) {
+        let test_name = if switch_catalog {
+            "failed_catalog_switch_keeps_the_new_ephemeral_root_for_repair"
+        } else {
+            "failed_default_refresh_keeps_the_ephemeral_catalog_for_repair"
+        };
+        if rerun_in_isolated_bootstrap_child(test_name) {
+            return;
+        }
+        for name in [
+            "BIFROST_SEMANTIC_PACK_CACHE_ROOT",
+            "BIFROST_CACHE_DIR",
+            "BIFROST_CACHE_ROOT",
+        ] {
+            // SAFETY: this isolated child has not started workspaces or workers.
+            unsafe { std::env::remove_var(name) };
+        }
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let document = temp.path().join(".bifrost/packs.json");
+        let valid = r#"{"schema_version":1,"ecosystems":[]}"#;
+        let initial_document = if switch_catalog {
+            r#"{"schema_version":1,"catalog":".bifrost/initial-catalog","ecosystems":[]}"#
+        } else {
+            valid
+        };
+        std::fs::write(&document, initial_document).unwrap();
+        assert!(shipped_semantic_packs_pending().is_none());
+        let transaction = analyzer.begin_semantic_model_activation_at_revision(
+            analyzer.semantic_model_activation_revision(),
+        );
+        let installed = prepare_initial_activation(temp.path(), &transaction, switch_catalog)
+            .unwrap()
+            .install()
+            .unwrap();
+        assert!(!installed.requires_completion());
+        let initial = selected_refresh_state(&transaction, installed.metadata());
+        drop(installed);
+        drop(transaction);
+        let config = workspace_activation_config(&analyzer);
+        let cancellation = CancellationToken::default();
+        let root_for_state = |state: &WorkspacePackActivationState| {
+            state
+                .update_source
+                .as_ref()
+                .unwrap()
+                .context(
+                    &config,
+                    WorkspaceActivationSources {
+                        catalog_root: temp.path(),
+                        workspace_model_root: switch_catalog.then_some(temp.path()),
+                        config: state.config.as_deref(),
+                        intrinsic_shipped_models: true,
+                    },
+                    &[],
+                    &cancellation,
+                )
+                .unwrap()
+                .catalog
+                .root()
+                .to_owned()
+        };
+        let initial_root = root_for_state(&initial);
+        let analyzer = Arc::new(analyzer);
+        let warm = Arc::new(SemanticPackWarm::lazy_manual(Arc::clone(&analyzer)));
+        warm.wait();
+        warm.join_worker_for_test();
+        let model = temp.path().join(".bifrost/semantic-models/job-maker.json");
+        if switch_catalog {
+            std::fs::write(&document, valid).unwrap();
+            std::fs::write(&model, "temporarily invalid").unwrap();
+        } else {
+            std::fs::write(&document, "temporarily invalid").unwrap();
+        }
+        analyzer.invalidate_dependency_pack_state(&crate::analyzer::DependencyPackEcosystem::ALL);
+        let failed = warm
+            .spawn_refresh(
+                temp.path().to_owned(),
+                Arc::clone(&analyzer),
+                None,
+                initial.update_source,
+            )
+            .unwrap();
+        drop(warm);
+        let state = failed.wait().unwrap();
+        failed.join_worker_for_test();
+        let failed_analyzer = failed
+            .installed_snapshot_for_test()
+            .unwrap_or_else(|| Arc::clone(&analyzer));
+        assert!(matches!(
+            activation_read(&failed_analyzer).status(),
+            SemanticModelOverlayStatus::Unavailable { .. }
+        ));
+        let root = root_for_state(&state);
+        if switch_catalog {
+            assert_ne!(root, initial_root);
+        } else {
+            assert_eq!(root, initial_root);
+        }
+        let capability = state
+            .update_source
+            .clone()
+            .expect("a failed refresh preserves the selected root's owner");
+        drop(state);
+        assert!(root.join("catalog.db").exists());
+        if switch_catalog {
+            std::fs::write(&model, WORKSPACE_PACK).unwrap();
+        } else {
+            std::fs::write(&document, valid).unwrap();
+        }
+        failed_analyzer
+            .invalidate_dependency_pack_state(&crate::analyzer::DependencyPackEcosystem::ALL);
+        let repaired = failed
+            .spawn_refresh(
+                temp.path().to_owned(),
+                Arc::clone(&failed_analyzer),
+                None,
+                Some(capability),
+            )
+            .unwrap();
+        drop(failed);
+        let state = repaired.wait().unwrap();
+        repaired.join_worker_for_test();
+        let repaired_analyzer = repaired
+            .installed_snapshot_for_test()
+            .unwrap_or_else(|| Arc::clone(&analyzer));
+        assert!(state.update_source.is_some());
+        assert!(!matches!(
+            activation_read(&repaired_analyzer).status(),
+            SemanticModelOverlayStatus::Unavailable { .. }
+                | SemanticModelOverlayStatus::Pending { .. }
+        ));
+        assert_eq!(root_for_state(&state), root);
+        assert!(root.join("catalog.db").exists());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: initial activation failures dropped the selected ephemeral catalog before repair"
+    )]
+    fn failed_initial_selection_keeps_ephemeral_catalog_for_repair() {
+        if rerun_in_isolated_bootstrap_child(
+            "failed_initial_selection_keeps_ephemeral_catalog_for_repair",
+        ) {
+            return;
+        }
+        for name in [
+            "BIFROST_SEMANTIC_PACK_CACHE_ROOT",
+            "BIFROST_CACHE_DIR",
+            "BIFROST_CACHE_ROOT",
+        ] {
+            // SAFETY: this isolated child has not started any workspaces.
+            unsafe { std::env::remove_var(name) };
+        }
+        static BOOTSTRAP_FAILED: AtomicBool = AtomicBool::new(false);
+        fn bootstrap(
+            _: &SemanticPackCatalog,
+            _: &ReleaseCoverage,
+        ) -> Result<crate::analyzer::packs_document::SemanticModelCatalogBootstrapOutcome, String>
+        {
+            if BOOTSTRAP_FAILED.load(Ordering::Acquire) {
+                Err("transient initial bootstrap failure".into())
+            } else {
+                Ok(
+                    crate::analyzer::packs_document::SemanticModelCatalogBootstrapOutcome::unscoped(
+                        vec![],
+                    ),
+                )
+            }
+        }
+        crate::analyzer::packs_document::install_semantic_model_catalog_bootstrap(bootstrap)
+            .unwrap();
+        // Both normal startup stages and the explicit legacy route retain the
+        // root, even though no usable model was ever published on that owner.
+        for stage in 0..4 {
+            BOOTSTRAP_FAILED.store(stage == 3, Ordering::Release);
+            let (temp, analyzer) = workspace(if stage == 3 {
+                WORKSPACE_PACK
+            } else {
+                "temporarily invalid"
+            });
+            std::fs::write(
+                temp.path().join(".bifrost/packs.json"),
+                r#"{"schema_version":1,"ecosystems":[]}"#,
+            )
+            .unwrap();
+            if stage == 2 {
+                std::fs::remove_file(temp.path().join(".bifrost/packs.json")).unwrap();
+            }
+            let transaction = analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            );
+            if stage == 2 {
+                let state = activate_legacy_configured_semantic_models_with_bootstrap(
+                    temp.path(),
+                    &transaction,
+                    Some(workspace_configuration()),
+                    None,
+                    Default::default(),
+                    |_| Ok((true, SemanticModelReleaseSelection::Unscoped, vec![])),
+                )
+                .unwrap();
+                assert!(state.update_source.is_some());
+            } else {
+                if stage == 0 || stage == 3 {
+                    assert!(shipped_semantic_packs_pending().is_none());
+                }
+                let result = prepare_initial_activation(temp.path(), &transaction, true)
+                    .and_then(|prepared| prepared.install());
+                if stage == 1 {
+                    assert!(result.and_then(|installed| installed.complete()).is_err());
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+            drop(transaction);
+            assert!(matches!(
+                activation_read(&analyzer).status(),
+                SemanticModelOverlayStatus::Unavailable { .. }
+            ));
+            BOOTSTRAP_FAILED.store(false, Ordering::Release);
+            let source = analyzer
+                .selected_catalog_capability()
+                .expect("failed initial selection owns its root");
+            let packs_config =
+                load_workspace_packs_config_for_project(analyzer.analyzer().project()).unwrap();
+            let cancellation = CancellationToken::default();
+            let config = workspace_activation_config(&analyzer);
+            let root = source
+                .context(
+                    &config,
+                    WorkspaceActivationSources {
+                        catalog_root: temp.path(),
+                        workspace_model_root: Some(temp.path()),
+                        config: packs_config.as_ref(),
+                        intrinsic_shipped_models: true,
+                    },
+                    &[],
+                    &cancellation,
+                )
+                .unwrap()
+                .catalog
+                .root()
+                .to_owned();
+            assert!(root.join("catalog.db").exists());
+            std::fs::write(
+                temp.path().join(".bifrost/semantic-models/job-maker.json"),
+                WORKSPACE_PACK,
+            )
+            .unwrap();
+            let analyzer = Arc::new(analyzer);
+            analyzer
+                .invalidate_dependency_pack_state(&crate::analyzer::DependencyPackEcosystem::ALL);
+            let warm = Arc::new(SemanticPackWarm::lazy_manual(Arc::clone(&analyzer)));
+            let repaired = warm
+                .spawn_refresh(
+                    temp.path().to_owned(),
+                    Arc::clone(&analyzer),
+                    None,
+                    Some(source),
+                )
+                .unwrap();
+            let state = repaired.wait().unwrap();
+            repaired.join_worker_for_test();
+            let analyzer = repaired
+                .installed_snapshot_for_test()
+                .unwrap_or_else(|| Arc::clone(&analyzer));
+            assert!(state.update_source.is_some());
+            assert!(
+                !matches!(
+                    activation_read(&analyzer).status(),
+                    SemanticModelOverlayStatus::Pending { .. }
+                        | SemanticModelOverlayStatus::Unavailable { .. }
+                ),
+                "stage {stage}"
+            );
+            assert_eq!(
+                analyzer
+                    .refresh_selected_catalog_source(None, None)
+                    .unwrap()
+                    .catalog
+                    .root(),
+                root
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: refresh replaced a paused explicit selection's workspace without refusing its detached publication"
+    )]
+    fn explicit_selection_and_refresh_share_generation_fence() {
+        let (temp, _) = workspace(WORKSPACE_PACK);
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_owned()).unwrap();
+        let catalog = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+        let request = crate::analyzer::semantic_model::SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: crate::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 3),
+            approximate_standard_libraries: vec![],
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        // In both orders the closure holds the producer but no session lock.
+        // Refresh must finish without waiting for that producer.
+        for operation in ["refresh", "update_paths"] {
+            for commit_first in [false, true] {
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                std::thread::scope(|threads| {
+                    let service_ref = &service;
+                    let catalog_ref = &catalog;
+                    let request_ref = &request;
+                    let worker = threads.spawn(move || {
+                        service_ref.with_semantic_model_activation(|selection| {
+                            let run = || {
+                                selection.acquire_active_semantic_models(
+                                    Arc::clone(catalog_ref),
+                                    None,
+                                    request_ref,
+                                    &CancellationToken::default(),
+                                )
+                            };
+                            if commit_first {
+                                let completed = run();
+                                entered_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                                completed
+                            } else {
+                                entered_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                                run()
+                            }
+                        })
+                    });
+                    entered_rx.recv().unwrap();
+                    let arguments = if operation == "update_paths" {
+                        std::fs::write(
+                            temp.path().join("src/lib.rs"),
+                            if commit_first {
+                                "pub struct Second;\n"
+                            } else {
+                                "pub struct First;\n"
+                            },
+                        )
+                        .unwrap();
+                        serde_json::json!({"paths":["src/lib.rs"]})
+                    } else {
+                        serde_json::json!({})
+                    };
+                    service.call_tool_value(operation, arguments).unwrap();
+                    release_tx.send(()).unwrap();
+                    let outcome = worker.join().unwrap().unwrap();
+                    if commit_first {
+                        assert!(matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }));
+                    } else {
+                        assert!(
+                            matches!(outcome, SemanticModelRuntimeOutcome::Unavailable(_)),
+                            "{outcome:?}"
+                        );
+                    }
+                });
+                if commit_first {
+                    let current = service.analyzer_snapshot().unwrap();
+                    assert_eq!(
+                        current
+                            .refresh_selected_catalog_source(None, None)
+                            .unwrap()
+                            .catalog
+                            .root(),
+                        catalog.root()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: producer acquisition after replacement used the detached owner's newer live revision"
+    )]
+    fn selection_captured_before_replacement_is_refused_after_acquisition() {
+        let (temp, _) = workspace(WORKSPACE_PACK);
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_owned()).unwrap();
+        let catalog = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+        let request = crate::analyzer::semantic_model::SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: crate::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 3),
+            approximate_standard_libraries: vec![],
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        for operation in ["refresh", "update_paths"] {
+            let (captured_tx, captured_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            std::thread::scope(|threads| {
+                let service_ref = &service;
+                let catalog_ref = &catalog;
+                let request_ref = &request;
+                let worker = threads.spawn(move || {
+                    service_ref.with_semantic_model_activation_after_capture(
+                        || {
+                            captured_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                        },
+                        |selection| {
+                            selection.acquire_active_semantic_models(
+                                Arc::clone(catalog_ref),
+                                None,
+                                request_ref,
+                                &CancellationToken::default(),
+                            )
+                        },
+                    )
+                });
+                captured_rx.recv().unwrap();
+                let arguments = if operation == "update_paths" {
+                    std::fs::write(temp.path().join("src/lib.rs"), "pub struct AfterCapture;\n")
+                        .unwrap();
+                    serde_json::json!({"paths":["src/lib.rs"]})
+                } else {
+                    serde_json::json!({})
+                };
+                service.call_tool_value(operation, arguments).unwrap();
+                release_tx.send(()).unwrap();
+                let outcome = worker.join().unwrap().unwrap();
+                assert!(
+                    matches!(outcome, SemanticModelRuntimeOutcome::Unavailable(_)),
+                    "{operation}: {outcome:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: close, client unbind and rebind left detached explicit producers admissible"
+    )]
+    fn binding_removal_fences_held_explicit_selection() {
+        for operation in ["close", "unbind", "rebind"] {
+            for commit_first in [false, true] {
+                let (temp, _) = workspace(WORKSPACE_PACK);
+                let (replacement, _) = workspace(WORKSPACE_PACK);
+                let service = SearchToolsService::new_unbound_manual();
+                service
+                    .bind_client_workspace(temp.path().to_owned())
+                    .unwrap();
+                service.analyzer_snapshot().unwrap();
+                let catalog =
+                    Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+                let request = SemanticModelActivationRequest {
+                    release_selection: Default::default(),
+                    host_activation: HostActivationContext::library_none(),
+                    bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+                    approximate_standard_libraries: vec![],
+                    evidence: vec![],
+                    controls: vec![],
+                    limits: Default::default(),
+                };
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                std::thread::scope(|threads| {
+                    let service_ref = &service;
+                    let worker = threads.spawn(move || {
+                        service_ref.with_semantic_model_activation(|selection| {
+                            if commit_first {
+                                let result = selection.acquire_active_semantic_models(
+                                    Arc::clone(&catalog),
+                                    None,
+                                    &request,
+                                    &CancellationToken::default(),
+                                );
+                                entered_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                                result
+                            } else {
+                                entered_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                                selection.acquire_active_semantic_models(
+                                    Arc::clone(&catalog),
+                                    None,
+                                    &request,
+                                    &CancellationToken::default(),
+                                )
+                            }
+                        })
+                    });
+                    entered_rx.recv_timeout(PACK_WARM_TEST_HANG_GUARD).unwrap();
+                    match operation {
+                        "close" => service.close().unwrap(),
+                        "unbind" => service.unbind_client_workspace().unwrap(),
+                        "rebind" => {
+                            service
+                                .bind_client_workspace(replacement.path().to_owned())
+                                .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                    release_tx.send(()).unwrap();
+                    let result = worker.join().unwrap().unwrap();
+                    assert_eq!(
+                        matches!(result, SemanticModelRuntimeOutcome::Ready { .. }),
+                        commit_first,
+                        "{operation}: {result:?}"
+                    );
+                    if !commit_first {
+                        assert!(matches!(
+                            result,
+                            SemanticModelRuntimeOutcome::Unavailable(_)
+                        ));
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: delayed warm scheduling captured a detached owner's new revision"
+    )]
+    fn scheduled_warms_refuse_retired_revision_before_bootstrap() {
+        if rerun_in_isolated_bootstrap_child(
+            "scheduled_warms_refuse_retired_revision_before_bootstrap",
+        ) {
+            return;
+        }
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        fn bootstrap(
+            _: &SemanticPackCatalog,
+            _: &ReleaseCoverage,
+        ) -> Result<crate::analyzer::packs_document::SemanticModelCatalogBootstrapOutcome, String>
+        {
+            CALLS.fetch_add(1, Ordering::AcqRel);
+            Ok(
+                crate::analyzer::packs_document::SemanticModelCatalogBootstrapOutcome::unscoped(
+                    vec![],
+                ),
+            )
+        }
+        crate::analyzer::packs_document::install_semantic_model_catalog_bootstrap(bootstrap)
+            .unwrap();
+        for lazy in [false, true] {
+            let (temp, analyzer) = workspace(WORKSPACE_PACK);
+            analyzer.request_semantic_model_activation();
+            let analyzer = Arc::new(analyzer);
+            let hold = Arc::new(PackWarmHold::new());
+            let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+            let warm = if lazy {
+                Arc::new(SemanticPackWarm::lazy_manual(Arc::clone(&analyzer)))
+            } else {
+                let warm = SemanticPackWarm::spawn_held(
+                    temp.path().to_owned(),
+                    Arc::clone(&analyzer),
+                    Arc::clone(&hold),
+                )
+                .unwrap();
+                hold.wait_for_worker_parked();
+                warm
+            };
+            analyzer.retire_semantic_model_activation();
+            hold.release();
+            warm.wait_for_worker_exit(None).unwrap();
+            assert!(analyzer.current_semantic_model_activation_read().is_none());
+            assert!(!analyzer.has_selected_catalog_source());
+            assert!(matches!(
+                warm.readiness(&analyzer, PackRefresh::Idle, PackReadinessUse::Query),
+                PackReadiness::Retired
+            ));
+        }
+        assert_eq!(CALLS.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: first-use completion reopened an ephemeral catalog or reselected a changed document"
+    )]
+    fn first_use_completion_keeps_its_catalog_and_configuration() {
+        if rerun_in_isolated_bootstrap_child(
+            "first_use_completion_keeps_its_catalog_and_configuration",
+        ) {
+            return;
+        }
+        for name in [
+            "BIFROST_SEMANTIC_PACK_CACHE_ROOT",
+            "BIFROST_CACHE_DIR",
+            "BIFROST_CACHE_ROOT",
+        ] {
+            // SAFETY: this isolated child has not started any workspaces.
+            unsafe { std::env::remove_var(name) };
+        }
+        static PENDING: AtomicBool = AtomicBool::new(true);
+        fn pending() -> Option<String> {
+            PENDING
+                .load(Ordering::Acquire)
+                .then(|| "held initial acquisition".into())
+        }
+        fn bootstrap(
+            _: &SemanticPackCatalog,
+            _: &ReleaseCoverage,
+        ) -> Result<crate::analyzer::packs_document::SemanticModelCatalogBootstrapOutcome, String>
+        {
+            assert!(!PENDING.load(Ordering::Acquire));
+            Ok(
+                crate::analyzer::packs_document::SemanticModelCatalogBootstrapOutcome::unscoped(
+                    vec![],
+                ),
+            )
+        }
+        crate::analyzer::packs_document::install_semantic_model_catalog_bootstrap(bootstrap)
+            .unwrap();
+        crate::analyzer::packs_document::install_shipped_semantic_pack_pending_probe(pending)
+            .unwrap();
+        for edit_document in [false, true] {
+            PENDING.store(true, Ordering::Release);
+            let (temp, analyzer) = workspace(WORKSPACE_PACK);
+            let project_root = analyzer.analyzer().project().root().to_path_buf();
+            analyzer.request_semantic_model_activation();
+            let analyzer = Arc::new(analyzer);
+            let (hold, expensive) = PackWarmHold::new_holding_expensive_stage();
+            let hold = Arc::new(hold);
+            let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+            let warm = Arc::new(SemanticPackWarm {
+                hold: Some(Arc::clone(&hold)),
+                ..SemanticPackWarm::lazy_manual(Arc::clone(&analyzer))
+            });
+            warm.start_manual_if_needed();
+            hold.wait_for_worker_parked();
+            hold.release();
+            let state = {
+                let mut state = warm.state.lock().unwrap();
+                loop {
+                    match &*state {
+                        PackWarmState::AcquisitionPending(state) => break Arc::clone(state),
+                        PackWarmState::Pending => state = warm.settled.wait(state).unwrap(),
+                        _ => panic!(
+                            "initial installed stage did not leave the held acquisition pending"
+                        ),
+                    }
+                }
+            };
+            let config = workspace_activation_config(&analyzer);
+            let cancellation = CancellationToken::default();
+            let sources = WorkspaceActivationSources {
+                catalog_root: temp.path(),
+                workspace_model_root: None,
+                config: state.config.as_deref(),
+                intrinsic_shipped_models: true,
+            };
+            assert!(
+                state.update_source.is_none(),
+                "progress has not committed the initial selection"
+            );
+            assert!(analyzer.selected_catalog_capability().is_none());
+            let first_root = hold.installed_catalog_root.lock().unwrap().clone().unwrap();
+            if edit_document {
+                std::fs::write(
+                    temp.path().join(".bifrost/packs.json"),
+                    r#"{"schema_version":1,"ecosystems":[],"catalog":"later-catalog"}"#,
+                )
+                .unwrap();
+            }
+            PENDING.store(false, Ordering::Release);
+            expensive.release();
+            warm.wait_for_worker_exit(None).unwrap();
+            let analyzer = warm
+                .installed_snapshot_for_test()
+                .unwrap_or_else(|| Arc::clone(&analyzer));
+            let completed = analyzer.selected_catalog_capability().unwrap();
+            assert_eq!(
+                completed
+                    .context(&config, sources, &[], &cancellation)
+                    .unwrap()
+                    .catalog
+                    .root(),
+                first_root
+            );
+            let refreshed = analyzer
+                .refresh_selected_catalog_source(None, None)
+                .unwrap();
+            assert_eq!(
+                refreshed.catalog.root(),
+                if edit_document {
+                    // The catalog opens on its canonical root, which Windows
+                    // spells verbatim (`\\?\C:\...`).
+                    project_root.join("later-catalog").canonicalize().unwrap()
+                } else {
+                    first_root
+                }
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a settled startup hid a subsequent live explicit producer and stranded its query"
+    )]
+    fn settled_startup_observes_explicit_runtime_and_dependency_producers() {
+        for dependency in [false, true] {
+            let (temp, _) = workspace(WORKSPACE_PACK);
+            let service = SearchToolsService::new_manual_ephemeral(temp.path().to_owned()).unwrap();
+            let first = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+            let second = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+            let request = crate::analyzer::semantic_model::SemanticModelActivationRequest {
+                release_selection: Default::default(),
+                host_activation:
+                    crate::analyzer::semantic_model::HostActivationContext::library_none(),
+                bifrost_version: semver::Version::new(0, 15, 3),
+                approximate_standard_libraries: vec![],
+                evidence: vec![],
+                controls: vec![],
+                limits: Default::default(),
+            };
+            service
+                .with_semantic_model_activation(|selection| {
+                    selection.acquire_active_semantic_models(
+                        Arc::clone(&first),
+                        None,
+                        &request,
+                        &CancellationToken::default(),
+                    )
+                })
+                .unwrap();
+            let snapshot = service.analyzer_snapshot().unwrap();
+            let mut observed = snapshot.semantic_model_activation_observation().unwrap();
+            let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+            let warm = Arc::new(SemanticPackWarm {
+                query_intent: PackQueryIntent::Manual,
+                query_wait_observer: Some(Arc::new(move || waiting_tx.send(()).unwrap())),
+                ..SemanticPackWarm::settled(None)
+            });
+            service
+                .session
+                .write()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .semantic_packs = Arc::clone(&warm);
+            // Both operations need this connection after begin_selection, so
+            // the Pending owner observation is stable until the query is waiting.
+            let sql = second.connection.lock().unwrap();
+            std::thread::scope(|threads| {
+                let selector = threads.spawn(|| {
+                    service.with_semantic_model_activation(|selection| {
+                        if dependency {
+                            selection
+                                .activate_dependency_packs(
+                                    &AnalyzerConfig::default(),
+                                    &[],
+                                    crate::analyzer::DependencyPackWorkspaceContext {
+                                        catalog: Arc::clone(&second),
+                                        persistence: None,
+                                        activation: &request,
+                                        limits: Default::default(),
+                                        cancellation: &CancellationToken::default(),
+                                    },
+                                )
+                                .runtime
+                                .unwrap()
+                        } else {
+                            selection.acquire_active_semantic_models(
+                                Arc::clone(&second),
+                                None,
+                                &request,
+                                &CancellationToken::default(),
+                            )
+                        }
+                    })
+                });
+                while observed.read.as_ref().is_none_or(|read| {
+                    !matches!(read.status(), SemanticModelOverlayStatus::Pending { .. })
+                }) {
+                    snapshot.wait_for_semantic_model_activation_change(&observed, None);
+                    observed = snapshot.semantic_model_activation_observation().unwrap();
+                }
+                let readiness =
+                    warm.readiness(&snapshot, PackRefresh::Idle, PackReadinessUse::Query);
+                assert!(matches!(readiness, PackReadiness::WaitingOwner(_)));
+                assert!(matches!(
+                    readiness.overlay_status().unwrap(),
+                    SemanticModelOverlayStatus::Pending { .. }
+                ));
+                let query = threads.spawn(|| warm.wait_for_installed_stage(&snapshot, None));
+                waiting_rx.recv().unwrap();
+                drop(sql);
+                assert!(matches!(
+                    selector.join().unwrap().unwrap(),
+                    SemanticModelRuntimeOutcome::Ready { .. }
+                ));
+                assert!(!matches!(
+                    query.join().unwrap().unwrap().status(),
+                    SemanticModelOverlayStatus::Pending { .. }
+                ));
+            });
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: first-file and last-file transitions discarded an explicit catalog selection"
+    )]
+    fn explicit_catalog_survives_empty_workspace_transitions() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_owned()).unwrap();
+        let catalog = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+        let request = crate::analyzer::semantic_model::SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: crate::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 3),
+            approximate_standard_libraries: vec![],
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        let outcome = service
+            .with_semantic_model_activation(|selection| {
+                selection.acquire_active_semantic_models(
+                    Arc::clone(&catalog),
+                    None,
+                    &request,
+                    &CancellationToken::default(),
+                )
+            })
+            .unwrap();
+        assert!(matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }));
+        for add in [true, false] {
+            let file = temp.path().join("lib.rs");
+            if add {
+                std::fs::write(&file, "pub struct Local;\n").unwrap();
+            } else {
+                std::fs::remove_file(&file).unwrap();
+            }
+            service
+                .call_tool_value("update_paths", serde_json::json!({"paths":["lib.rs"]}))
+                .unwrap();
+            let current = service.analyzer_snapshot().unwrap();
+            assert_eq!(
+                current
+                    .refresh_selected_catalog_source(None, None)
+                    .unwrap()
+                    .catalog
+                    .root(),
+                catalog.root()
+            );
+            assert!(!matches!(
+                activation_read(&current).status(),
+                SemanticModelOverlayStatus::Pending { .. }
+                    | SemanticModelOverlayStatus::Unavailable { .. }
+            ));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: dropping an explicit caller catalog deleted the empty session's selected root before refresh"
+    )]
+    fn explicit_ephemeral_catalog_outlives_its_caller_through_refresh() {
+        for dependency in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let service = SearchToolsService::new_manual_ephemeral(root.path().to_owned()).unwrap();
+            // Settle the ambient selection first: its warm still carries a
+            // capability when the explicit selection later replaces the owner.
+            drop(service.analyzer_snapshot().unwrap());
+            let ambient_warm = {
+                let session = service.session.read().unwrap();
+                Arc::clone(&session.as_ref().unwrap().semantic_packs)
+            };
+            assert!(matches!(
+                ambient_warm.snapshot_phase(),
+                SessionPackActivation::Settled
+            ));
+            assert!(
+                ambient_warm
+                    .best_known_state()
+                    .unwrap()
+                    .update_source
+                    .is_some()
+            );
+            let catalog =
+                Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+            let selected_root = catalog.root().to_owned();
+            let weak = Arc::downgrade(&catalog);
+            let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
+                host_activation: HostActivationContext::library_none(),
+                bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+                approximate_standard_libraries: vec![],
+                evidence: vec![],
+                controls: vec![],
+                limits: Default::default(),
+            };
+            let outcome = service
+                .with_semantic_model_activation(|selection| {
+                    if dependency {
+                        selection
+                            .activate_dependency_packs(
+                                &AnalyzerConfig::default(),
+                                &[],
+                                crate::analyzer::DependencyPackWorkspaceContext {
+                                    catalog: Arc::clone(&catalog),
+                                    persistence: None,
+                                    activation: &request,
+                                    limits: Default::default(),
+                                    cancellation: &CancellationToken::default(),
+                                },
+                            )
+                            .runtime
+                    } else {
+                        Some(selection.acquire_active_semantic_models(
+                            Arc::clone(&catalog),
+                            None,
+                            &request,
+                            &CancellationToken::default(),
+                        ))
+                    }
+                })
+                .unwrap();
+            assert!(
+                !matches!(
+                    outcome,
+                    Some(
+                        SemanticModelRuntimeOutcome::Unavailable(_)
+                            | SemanticModelRuntimeOutcome::Cancelled(_)
+                    )
+                ),
+                "dependency={dependency} outcome={outcome:?}"
+            );
+            drop(catalog);
+            assert!(
+                weak.upgrade().is_some(),
+                "the selected capability owns the original Arc"
+            );
+            assert!(selected_root.join("catalog.db").exists());
+            for _ in 0..3 {
+                service
+                    .call_tool_value("refresh", serde_json::json!({}))
+                    .unwrap();
+                let snapshot = service.analyzer_snapshot().unwrap();
+                assert!(selected_root.join("catalog.db").exists());
+                let replay = snapshot
+                    .refresh_selected_catalog_source(None, None)
+                    .unwrap();
+                assert_eq!(replay.catalog.root(), selected_root);
+                assert!(selected_root.join("catalog.db").exists());
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: close inside an explicit producer must retire without waiting on its own guard"
+    )]
+    fn explicit_selection_callback_can_close_and_return_a_retired_result() {
+        let root = tempfile::tempdir().unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.path().to_owned()).unwrap();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let warm = {
+            let mut session = service.session.write().unwrap();
+            let warm = &mut session.as_mut().unwrap().semantic_packs;
+            Arc::get_mut(warm).unwrap().gate_wait_observer = Some(Arc::new(move || {
+                waiting_tx.send(()).unwrap();
+            }));
+            Arc::clone(warm)
+        };
+        let catalog = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            approximate_standard_libraries: vec![],
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        let result = service
+            .with_semantic_model_activation(|selection| {
+                warm.start_manual_if_needed();
+                waiting_rx.recv().unwrap();
+                service.close().unwrap();
+                selection.acquire_active_semantic_models(
+                    catalog,
+                    None,
+                    &request,
+                    &CancellationToken::default(),
+                )
+            })
+            .unwrap();
+        let SemanticModelRuntimeOutcome::Unavailable(report) = result else {
+            panic!("retirement must return its typed refusal: {result:?}");
+        };
+        assert!(format!("{report:?}").contains("generation changed"));
+        assert!(service.is_closed());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: a retained lazy warm could start after close or rebind had returned"
+    )]
+    fn retained_lazy_start_refuses_close_and_rebind() {
+        for rebind in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("lib.rs"), "pub struct Before;\n").unwrap();
+            let service = if rebind {
+                let service = SearchToolsService::new_unbound_manual();
+                service
+                    .bind_client_workspace(root.path().to_owned())
+                    .unwrap();
+                service.ensure_ready().unwrap();
+                service
+            } else {
+                SearchToolsService::new_manual_ephemeral(root.path().to_owned()).unwrap()
+            };
+            let (warm, store) = {
+                let guard = service.session.read().unwrap();
+                let session = guard.as_ref().unwrap();
+                (
+                    Arc::clone(&session.semantic_packs),
+                    Arc::downgrade(session.snapshot.store().unwrap()),
+                )
+            };
+            let next = tempfile::tempdir().unwrap();
+            std::thread::scope(|threads| {
+                let (retained_tx, retained_rx) = std::sync::mpsc::channel();
+                let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+                let retained = Arc::clone(&warm);
+                let query = threads.spawn(move || {
+                    retained_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                    retained.start_manual_if_needed();
+                });
+                retained_rx.recv().unwrap();
+                if rebind {
+                    service
+                        .bind_client_workspace(next.path().to_owned())
+                        .unwrap();
+                } else {
+                    service.close().unwrap();
+                }
+                assert!(warm.worker.is_closed());
+                resume_tx.send(()).unwrap();
+                query.join().unwrap();
+            });
+            service.retired_sessions.lock().unwrap().finish().unwrap();
+            assert!(warm.worker.reap_finished().unwrap());
+            assert!(warm.manual_startup.lock().unwrap().is_none());
+            assert!(
+                store.upgrade().is_none(),
+                "outgoing worker-owned store must be released"
+            );
+            service.close().unwrap();
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: carried queries used a retired warm gate and unfinished warms kept starting on the predecessor"
+    )]
+    fn updates_keep_settled_data_and_move_unfinished_warms_to_the_successor() {
+        for phase in ["settled", "lazy", "inflight"] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("lib.rs"), "pub struct Before;\n").unwrap();
+            let service = SearchToolsService::new_manual_ephemeral(root.path().to_owned()).unwrap();
+            if phase == "settled" {
+                drop(service.analyzer_snapshot().unwrap());
+            }
+            let hold = Arc::new(PackWarmHold::new());
+            let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+            let (old, warm) = {
+                let mut guard = service.session.write().unwrap();
+                let session = guard.as_mut().unwrap();
+                if phase == "inflight" {
+                    Arc::get_mut(&mut session.semantic_packs).unwrap().hold =
+                        Some(Arc::clone(&hold));
+                }
+                (
+                    Arc::clone(&session.snapshot),
+                    Arc::clone(&session.semantic_packs),
+                )
+            };
+            if phase == "inflight" {
+                warm.start_manual_if_needed();
+                hold.wait_for_worker_parked();
+            }
+            let before = old.current_semantic_model_activation_read();
+            std::fs::write(root.path().join("lib.rs"), "pub struct After;\n").unwrap();
+            std::thread::scope(|threads| {
+                let (started_tx, started_rx) = std::sync::mpsc::channel();
+                let service = &service;
+                let root = &root;
+                let updater = threads.spawn(move || {
+                    started_tx.send(()).unwrap();
+                    let mut guard = service.session.write().unwrap();
+                    let session = guard.as_mut().unwrap();
+                    let next = Arc::new(SearchToolsService::update_session_snapshot(
+                        session,
+                        Some(&BTreeSet::from([ProjectFile::new(
+                            root.path().to_owned(),
+                            "lib.rs",
+                        )])),
+                        None,
+                    ));
+                    session.publish(next, None).unwrap();
+                });
+                started_rx.recv().unwrap();
+                updater.join().unwrap();
+            });
+            let (current, next) = {
+                let guard = service.session.read().unwrap();
+                let session = guard.as_ref().unwrap();
+                (
+                    Arc::clone(&session.snapshot),
+                    Arc::clone(&session.semantic_packs),
+                )
+            };
+            assert!(warm.worker.is_closed());
+            assert!(!current.semantic_model_worker_slot().is_closed());
+            assert_eq!(Arc::ptr_eq(&warm, &next), phase == "settled");
+            assert!(next.query_intent == warm.query_intent);
+            if phase == "settled" {
+                assert!(
+                    before.as_ref().unwrap().same_activation(
+                        &current.current_semantic_model_activation_read().unwrap()
+                    )
+                );
+                assert!(matches!(
+                    next.readiness_for_state(
+                        &next.state.lock().unwrap(),
+                        &current,
+                        PackRefresh::Idle,
+                        PackReadinessUse::Query
+                    ),
+                    PackReadiness::Allowed(_)
+                ));
+            } else {
+                assert!(!next.worker.is_closed());
+                assert!(next.manual_startup.lock().unwrap().is_some());
+                // The predecessor is still parked in the in-flight case. Its
+                // closed gate cannot prevent fresh, successor-bound startup.
+                next.wait();
+                assert!(matches!(
+                    next.snapshot_phase(),
+                    SessionPackActivation::Settled
+                ));
+            }
+            hold.release_all();
+            warm.wait_for_worker();
+            assert!(warm.worker.reap_finished().unwrap());
+            assert!(
+                match (&before, old.current_semantic_model_activation_read()) {
+                    (None, None) => true,
+                    (Some(before), Some(after)) => before.same_activation(&after),
+                    _ => false,
+                }
+            );
+            service.close().unwrap();
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: MCP updates must build on a live owner and retain that owner when the build fails"
+    )]
+    fn mcp_update_transfers_only_a_successful_owner() {
+        // The failed case renames the live workspace root away. Windows refuses
+        // to rename a directory the service holds open, so it runs on Unix only.
+        let cases: &[bool] = if cfg!(unix) { &[false, true] } else { &[false] };
+        for &failed in cases {
+            let parent = tempfile::tempdir().unwrap();
+            let root = parent.path().join("workspace");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("lib.rs"), "pub struct Before;\n").unwrap();
+            let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+            let old = service.analyzer_snapshot().unwrap();
+            let before = old.current_semantic_model_activation_read().unwrap();
+            let result = if failed {
+                let unavailable = parent.path().join("unavailable");
+                std::fs::rename(&root, &unavailable).unwrap();
+                let result = service.call_tool_value("refresh", serde_json::json!({}));
+                std::fs::rename(&unavailable, &root).unwrap();
+                result
+            } else {
+                std::fs::write(root.join("lib.rs"), "pub struct After;\n").unwrap();
+                service.call_tool_value("update_paths", serde_json::json!({"paths":["lib.rs"]}))
+            };
+            let current = Arc::clone(&service.session.read().unwrap().as_ref().unwrap().snapshot);
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(current.has_update_failure(), failed);
+            assert_eq!(
+                session_binding::same_publication_owner(&old, &current),
+                failed
+            );
+            assert!(before.same_activation(&old.current_semantic_model_activation_read().unwrap()));
+            let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+            let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
+                host_activation: HostActivationContext::library_none(),
+                bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+                approximate_standard_libraries: vec![],
+                evidence: vec![],
+                controls: vec![],
+                limits: Default::default(),
+            };
+            let outcome = crate::analyzer::semantic_model::acquire_active_semantic_models(
+                old.analyzer(),
+                &catalog,
+                None,
+                &request,
+                &CancellationToken::default(),
+            );
+            assert_eq!(
+                matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }),
+                failed,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: fetching an analyzer for explicit selection performed ambient activation first"
+    )]
+    fn explicit_service_selection_performs_zero_ambient_bootstrap_work() {
+        if rerun_in_isolated_bootstrap_child(
+            "explicit_service_selection_performs_zero_ambient_bootstrap_work",
+        ) {
+            return;
+        }
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn poison(
+            _: &SemanticPackCatalog,
+            _: &ReleaseCoverage,
+        ) -> Result<crate::analyzer::packs_document::SemanticModelCatalogBootstrapOutcome, String>
+        {
+            CALLS.fetch_add(1, Ordering::AcqRel);
+            Err("ambient bootstrap must not run before or after explicit selection".into())
+        }
+        crate::analyzer::packs_document::install_semantic_model_catalog_bootstrap(poison).unwrap();
+        let (temp, _) = workspace(WORKSPACE_PACK);
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_owned()).unwrap();
+        let catalog = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+        let request = crate::analyzer::semantic_model::SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: crate::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 3),
+            approximate_standard_libraries: vec![],
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        let cancellation = CancellationToken::default();
+        let outcome = service
+            .with_semantic_model_activation(|selection| {
+                assert!(
+                    service.session.try_write().is_ok(),
+                    "the selection closure holds no session lock"
+                );
+                selection.acquire_active_semantic_models(
+                    Arc::clone(&catalog),
+                    None,
+                    &request,
+                    &cancellation,
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::analyzer::semantic_model::SemanticModelRuntimeOutcome::Ready { .. }
+        ));
+        let selected = service.analyzer_snapshot().unwrap();
+        assert!(!matches!(
+            activation_read(&selected).status(),
+            SemanticModelOverlayStatus::Pending { .. }
+                | SemanticModelOverlayStatus::Unavailable { .. }
+        ));
+        assert_eq!(CALLS.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: selected-source refresh waited for full acquisition and lost its installed-stage capability"
+    )]
+    fn background_selected_refresh_admits_installed_capability_in_one_transaction() {
+        if rerun_in_isolated_bootstrap_child(
+            "background_selected_refresh_admits_installed_capability_in_one_transaction",
+        ) {
+            return;
+        }
+        static PENDING: AtomicBool = AtomicBool::new(false);
+        fn pending() -> Option<String> {
+            PENDING
+                .load(Ordering::Acquire)
+                .then(|| "held selected-source acquisition".into())
+        }
+        fn bootstrap(
+            _catalog: &SemanticPackCatalog,
+            _coverage: &ReleaseCoverage,
+        ) -> Result<crate::analyzer::packs_document::SemanticModelCatalogBootstrapOutcome, String>
+        {
+            if PENDING.load(Ordering::Acquire) {
+                return Err("bootstrap ran before the installed refresh barrier".into());
+            }
+            Ok(
+                crate::analyzer::packs_document::SemanticModelCatalogBootstrapOutcome::unscoped(
+                    vec![],
+                ),
+            )
+        }
+        crate::analyzer::packs_document::install_semantic_model_catalog_bootstrap(bootstrap)
+            .unwrap();
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let initial = complete_initial_activation(
+            temp.path(),
+            analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            ),
+            false,
+        );
+        assert!(initial.update_source.is_some());
+        crate::analyzer::packs_document::install_shipped_semantic_pack_pending_probe(pending)
+            .unwrap();
+        PENDING.store(true, Ordering::Release);
+        analyzer.invalidate_dependency_pack_state(&crate::analyzer::DependencyPackEcosystem::ALL);
+        let before = analyzer.semantic_model_activation_selections_for_test();
+        let analyzer = Arc::new(analyzer);
+        let (hold, expensive) = PackWarmHold::new_holding_expensive_stage();
+        let hold = Arc::new(hold);
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        let warm = Arc::new(SemanticPackWarm {
+            selected_refresh: Mutex::new(Some(SelectedPackRefresh {
+                selected: None,
+                previous_capability: initial.update_source,
+            })),
+            hold: Some(Arc::clone(&hold)),
+            ..SemanticPackWarm::pending()
+        });
+        let warm = SemanticPackWarm::start_worker(
+            warm,
+            temp.path().to_owned(),
+            Arc::clone(&analyzer),
+            analyzer.semantic_model_activation_revision(),
+            crate::analyzer::DependencyPackEcosystem::ALL.to_vec(),
+            false,
+        )
+        .unwrap();
+        hold.wait_for_worker_parked();
+        hold.release();
+        let installed = warm.wait_for_installed_stage(&analyzer, None).unwrap();
+        assert!(matches!(
+            installed.status(),
+            SemanticModelOverlayStatus::Pending { .. }
+        ));
+        assert!(matches!(
+            warm.snapshot_phase(),
+            SessionPackActivation::AcquisitionPending
+        ));
+        let state = warm.best_known_state().unwrap();
+        let source = state
+            .update_source
+            .as_ref()
+            .expect("installed refresh never drops its selected catalog capability");
+        let config = workspace_activation_config(&analyzer);
+        let cancellation = CancellationToken::default();
+        let context = source
+            .context(
+                &config,
+                WorkspaceActivationSources {
+                    catalog_root: temp.path(),
+                    workspace_model_root: None,
+                    config: state.config.as_deref(),
+                    intrinsic_shipped_models: true,
+                },
+                &[],
+                &cancellation,
+            )
+            .expect("installed capability verifies the very catalog completing this transaction");
+        assert!(context.catalog.root().join("catalog.db").exists());
+        assert_eq!(
+            analyzer.semantic_model_activation_selections_for_test(),
+            before + 1
+        );
+        assert!(
+            !*expensive.released.lock().unwrap(),
+            "the background query did not wait for full acquisition"
+        );
+        PENDING.store(false, Ordering::Release);
+        expensive.release();
+        let final_state = warm.wait().unwrap();
+        assert!(final_state.update_source.is_some());
+        let final_analyzer = warm
+            .installed_snapshot_for_test()
+            .unwrap_or_else(|| Arc::clone(&analyzer));
+        assert!(!matches!(
+            activation_read(&final_analyzer).status(),
+            SemanticModelOverlayStatus::Pending { .. }
+        ));
+        assert_eq!(
+            analyzer.semantic_model_activation_selections_for_test(),
+            before + 1,
+            "installed and full stages share one logical producer transaction"
+        );
+        warm.wait_for_worker();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: owner waiters missed installed admission published only through the warm condition variable"
+    )]
+    fn owner_waiter_admits_installed_progress_while_producer_is_held() {
+        let (_temp, analyzer) = workspace(WORKSPACE_PACK);
+        let analyzer = Arc::new(analyzer);
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let warm = Arc::new(SemanticPackWarm {
+            query_wait_observer: Some(Arc::new(move || {
+                waiting_tx.send(()).unwrap();
+            })),
+            ..SemanticPackWarm::pending()
+        });
+        let transaction = analyzer.begin_semantic_model_activation_at_revision(
+            analyzer.semantic_model_activation_revision(),
+        );
+        transaction.begin_selection();
+        std::thread::scope(|threads| {
+            let waiter = threads.spawn(|| {
+                warm.wait_for_installed_stage(
+                    &analyzer,
+                    Some(&CancellationToken::default().with_timeout(Duration::from_secs(10))),
+                )
+            });
+            waiting_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            warm.publish_acquisition_pending(
+                &transaction,
+                Arc::new(WorkspacePackActivationState {
+                    config: None,
+                    update_source: None,
+                    ecosystems: vec![],
+                    activation_failed: false,
+                    jdk_alias_outcomes: None,
+                    pending_acquisitions: vec![],
+                    shipped_pack_acquisition_pending: Some("blocked full acquisition".into()),
+                    coverage: None,
+                }),
+            );
+            let admitted = waiter.join().unwrap().unwrap();
+            assert!(matches!(
+                admitted.status(),
+                SemanticModelOverlayStatus::Pending { .. }
+            ));
+            assert!(
+                analyzer
+                    .semantic_model_activation_observation()
+                    .unwrap()
+                    .producer_live
+            );
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: replay replaced a caller's dependency acquisition limit with the defaults"
+    )]
+    fn direct_dependency_refresh_preserves_the_callers_discovery_limit() {
+        use crate::analyzer::semantic_model::DependencyPackLimits;
+        use crate::analyzer::{DependencyPackEcosystem, DependencyPackWorkspaceContext};
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("node_modules/example")).unwrap();
+        for (path, contents) in [
+            (
+                "app.js",
+                "const example = require('example'); example.run();",
+            ),
+            (
+                "package.json",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"example":"1.0.0"}}"#,
+            ),
+            (
+                "package-lock.json",
+                r#"{"name":"app","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"app","version":"1.0.0","dependencies":{"example":"1.0.0"}},"node_modules/example":{"version":"1.0.0"}}}"#,
+            ),
+            (
+                "node_modules/example/package.json",
+                r#"{"name":"example","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("node_modules/example/index.js", "exports.run = () => 1;"),
+        ] {
+            std::fs::write(temp.path().join(path), contents).unwrap();
+        }
+        let project: Arc<dyn Project> =
+            Arc::new(FilesystemProject::new(temp.path().canonicalize().unwrap()).unwrap());
+        let config = AnalyzerConfig::default();
+        let analyzer = WorkspaceAnalyzer::build_ephemeral_footgun(project, config.clone()).unwrap();
+        let catalog =
+            Arc::new(SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap());
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            approximate_standard_libraries: vec![],
+            bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        let cancellation = CancellationToken::default();
+        let outcome = analyzer.activate_dependency_packs(
+            &config,
+            &[DependencyPackEcosystem::Npm],
+            DependencyPackWorkspaceContext {
+                catalog: &catalog,
+                persistence: None,
+                activation: &request,
+                limits: DependencyPackLimits {
+                    max_dependencies: 0,
+                    ..Default::default()
+                },
+                cancellation: &cancellation,
+            },
+        );
+        assert!(
+            outcome.ecosystems[0]
+                .discovery
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "limit.dependencies"),
+            "{outcome:?}"
+        );
+        let source = WorkspaceActivationUpdateSource::new(
+            catalog,
+            vec![],
+            None,
+            analyzer.retention_budget(),
+        )
+        .unwrap();
+        analyzer.invalidate_dependency_pack_state(&[DependencyPackEcosystem::Npm]);
+        analyzer
+            .refresh_selected_catalog_source(None, Some(&source))
+            .unwrap();
+        let evidence = analyzer
+            .analyzer()
+            .peek_dependency_discovery_evidence(Language::JavaScript)
+            .unwrap();
+        let status = evidence.retained_status.as_ref().unwrap();
+        assert!(
+            status
+                .discovery
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "limit.dependencies"),
+            "refresh must enforce the same caller limit instead of activating the omitted package: {:?}",
+            status.discovery
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: teardown observed an empty worker slot after the worker was already spawned"
+    )]
+    fn closing_cannot_miss_a_spawned_worker_before_handle_publication() {
+        let (_temp, analyzer) = workspace(WORKSPACE_PACK);
+        let analyzer = Arc::new(analyzer);
+        let worker_hold = Arc::new(PackWarmHold::new());
+        let parent_hold = Arc::new(PackWarmHold::new());
+        let _release_worker = ReleasePackWarmOnDrop(Arc::clone(&worker_hold));
+        let _release_parent = ReleasePackWarmOnDrop(Arc::clone(&parent_hold));
+        let warm = Arc::new(SemanticPackWarm {
+            hold: Some(Arc::clone(&worker_hold)),
+            handle_publication_hold: Some(Arc::clone(&parent_hold)),
+            ..SemanticPackWarm::pending_for(&analyzer)
+        });
+        std::thread::scope(|threads| {
+            let starting = threads.spawn(|| {
+                SemanticPackWarm::start_worker(
+                    Arc::clone(&warm),
+                    analyzer.analyzer().project().root().to_path_buf(),
+                    Arc::clone(&analyzer),
+                    analyzer.semantic_model_activation_revision(),
+                    crate::analyzer::DependencyPackEcosystem::ALL.to_vec(),
+                    false,
+                )
+            });
+            parent_hold.wait_for_worker_parked();
+            worker_hold.wait_for_worker_parked();
+            let slot_held = warm.worker.starting_for_test();
+            assert!(slot_held);
+            let closing = threads.spawn(|| warm.wait_for_worker());
+            parent_hold.release();
+            if slot_held {
+                worker_hold.wait_for_teardown_waiting();
+            }
+            worker_hold.release();
+            starting.join().unwrap().unwrap();
+            closing.join().unwrap();
+            warm.wait_for_worker();
+            assert!(
+                slot_held,
+                "spawn and handle publication must own the same slot lock"
+            );
+            assert!(warm.worker_exited.load(Ordering::Acquire));
+        });
+    }
+
+    fn activation_read(
+        workspace: &WorkspaceAnalyzer,
+    ) -> crate::analyzer::semantic_model::SemanticModelActivationRead {
+        match crate::analyzer::semantic_model::SemanticModelInput::capture(workspace.analyzer()) {
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(read) => read,
+            crate::analyzer::semantic_model::SemanticModelInput::ModelFree => {
+                panic!("this fixture selects activation")
+            }
+        }
+    }
+
+    fn activation_failure(workspace: &WorkspaceAnalyzer) -> Option<String> {
+        let read = activation_read(workspace);
+        match read.status() {
+            SemanticModelOverlayStatus::Ready
+            | SemanticModelOverlayStatus::NoModels
+            | SemanticModelOverlayStatus::Partial { .. } => None,
+            _ => read.status().cause(),
+        }
     }
 
     /// A workspace-local generator rule: every `make_widget!()` invocation in a
@@ -2565,6 +4813,9 @@ mod workspace_semantic_model_configuration_tests {
             }
             SemanticModelOverlayRead::NotSelected => {
                 panic!("the update cleared model selection instead of carrying or pending")
+            }
+            SemanticModelOverlayRead::Unavailable(reason) => {
+                panic!("the update produced Unavailable({reason:?}) instead of carrying or pending")
             }
         }
     }
@@ -2732,9 +4983,20 @@ mod workspace_semantic_model_configuration_tests {
                     SemanticModelOverlayRead::Pending(_)
                 ));
                 assert!(body_edit.analyzer().claimed_files().is_empty());
+            },
+        );
+        with_generator_pack(
+            &pack,
+            &[
+                ("src/main.cpp", "int main() {return 0;}"),
+                ("src/widget", fragment),
+                ("src/Other.java", "class Other {}"),
+                ("README", "unrelated documentation"),
+            ],
+            |analyzer, update| {
                 // The same edited source gains an include. The generator
                 // invocation is in the unchanged file that the include claims.
-                let include_edit = update(&unrelated, &[("src/main.cpp", with_include)]);
+                let include_edit = update(&analyzer, &[("src/main.cpp", with_include)]);
                 assert_eq!(
                     include_edit
                         .analyzer()
@@ -3427,7 +5689,8 @@ mod workspace_semantic_model_configuration_tests {
         let replayed = |activation: &crate::analyzer::packs_document::WorkspacePacksActivation,
                         before: (u64, u64, u64)| {
             let (cargo, snapshot, cached) = cargo_outcome(activation);
-            let (replays, republications, _) = activation_reuse_counts();
+            let (replays, republications, _) =
+                activation_reuse_counts(analyzer.analyzer().project().root());
             assert!(
                 Arc::ptr_eq(&published, &snapshot)
                     && cached
@@ -3435,10 +5698,10 @@ mod workspace_semantic_model_configuration_tests {
                     && republications == before.1
                     && has_code(cargo, unknown_host),
                 "a replay without discovery: {before:?} {:?} {activation:?}",
-                activation_reuse_counts()
+                activation_reuse_counts(analyzer.analyzer().project().root())
             );
         };
-        let before = activation_reuse_counts();
+        let before = activation_reuse_counts(analyzer.analyzer().project().root());
         let (_, second) = activate_cargo_workspace(&analyzer, &catalog);
         replayed(&second, before);
 
@@ -3468,7 +5731,7 @@ mod workspace_semantic_model_configuration_tests {
                 &cancellation,
             ),
         );
-        let before = activation_reuse_counts();
+        let before = activation_reuse_counts(analyzer.analyzer().project().root());
         let (_, carried) = activate_cargo_workspace(&next, &catalog);
         replayed(&carried, before);
 
@@ -3479,11 +5742,11 @@ mod workspace_semantic_model_configuration_tests {
             "[toolchain]\nchannel = \"0.0.1-unknown-host-b\"\n",
         )
         .unwrap();
-        let before = activation_reuse_counts();
+        let before = activation_reuse_counts(analyzer.analyzer().project().root());
         let (_, changed) = activate_cargo_workspace(&next, &catalog);
         let (cargo, _, _) = cargo_outcome(&changed);
         assert!(
-            activation_reuse_counts().0 == before.0
+            activation_reuse_counts(analyzer.analyzer().project().root()).0 == before.0
                 && cargo
                     .discovery
                     .diagnostics
@@ -3542,16 +5805,16 @@ mod workspace_semantic_model_configuration_tests {
                 && !first.outcome.complete(),
             "unpinned discovery is complete without diagnostics while activation waits on a selected stdlib pack: {cargo:?}"
         );
-        let before = activation_reuse_counts();
+        let before = activation_reuse_counts(analyzer.analyzer().project().root());
         let (_, second) = activate_cargo_workspace(&analyzer, &catalog);
         let (cargo, snapshot, cached) = cargo_outcome(&second);
         assert!(
             Arc::ptr_eq(&published, &snapshot)
                 && cached
-                && activation_reuse_counts().0 == before.0 + 1
+                && activation_reuse_counts(analyzer.analyzer().project().root()).0 == before.0 + 1
                 && selection(cargo) == vec![StandardLibraryPackSelection::Unpinned],
             "replayed with its unpinned expectation: {before:?} {:?} {second:?}",
-            activation_reuse_counts()
+            activation_reuse_counts(analyzer.analyzer().project().root())
         );
 
         std::fs::write(
@@ -3559,11 +5822,11 @@ mod workspace_semantic_model_configuration_tests {
             "[toolchain]\nchannel = \"0.0.1\"\n",
         )
         .unwrap();
-        let before = activation_reuse_counts();
+        let before = activation_reuse_counts(analyzer.analyzer().project().root());
         let (_, pinned) = activate_cargo_workspace(&analyzer, &catalog);
         let (cargo, _, _) = cargo_outcome(&pinned);
         assert!(
-            activation_reuse_counts().0 == before.0
+            activation_reuse_counts(analyzer.analyzer().project().root()).0 == before.0
                 && cargo.discovery.complete
                 && cargo.discovery.incomplete_reason.is_none()
                 && cargo.discovery.diagnostics.is_empty()
@@ -3615,9 +5878,9 @@ mod workspace_semantic_model_configuration_tests {
         );
         let (_, published, _) = cargo_outcome(&first);
 
-        let before = activation_reuse_counts();
+        let before = activation_reuse_counts(analyzer.analyzer().project().root());
         let (_, second) = activate_workspace_ecosystems(&analyzer, &catalog, packs);
-        let after = activation_reuse_counts();
+        let after = activation_reuse_counts(analyzer.analyzer().project().root());
         let (_, snapshot, cached) = cargo_outcome(&second);
         assert!(
             after.0 == before.0
@@ -3698,28 +5961,28 @@ mod workspace_semantic_model_configuration_tests {
             "a missing go is a recorded-reads reason: {outcome:?}"
         );
 
-        let before = activation_reuse_counts();
+        let before = activation_reuse_counts(analyzer.analyzer().project().root());
         let (_, second) = activate_workspace_ecosystems(&analyzer, &catalog, packs);
         assert!(
-            activation_reuse_counts().0 == before.0 + 1
+            activation_reuse_counts(analyzer.analyzer().project().root()).0 == before.0 + 1
                 && has_code(&go_outcome(&second), "go.tool_not_installed"),
             "replayed with its reason: {before:?} {:?} {second:?}",
-            activation_reuse_counts()
+            activation_reuse_counts(analyzer.analyzer().project().root())
         );
 
         // A go appears where discovery looked. It is a stub that fails, which
         // is enough: the absence receipt no longer holds.
         std::fs::write(&go, "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let before = activation_reuse_counts();
+        let before = activation_reuse_counts(analyzer.analyzer().project().root());
         let (_, third) = activate_workspace_ecosystems(&analyzer, &catalog, packs);
         let outcome = go_outcome(&third);
         assert!(
-            activation_reuse_counts().0 == before.0
-                && activation_reuse_counts().2 == before.2
+            activation_reuse_counts(analyzer.analyzer().project().root()).0 == before.0
+                && activation_reuse_counts(analyzer.analyzer().project().root()).2 == before.2
                 && !has_code(&outcome, "go.tool_not_installed"),
             "the new tool is discovered: {before:?} {:?} {outcome:?}",
-            activation_reuse_counts()
+            activation_reuse_counts(analyzer.analyzer().project().root())
         );
     }
 
@@ -3805,17 +6068,19 @@ mod workspace_semantic_model_configuration_tests {
         // The session refreshes Npm alone.
         let subset =
             crate::analyzer::packs_document::activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
-            &next,
-            &analyzer_config,
-            &catalog,
-            sources,
-            &[],
-            &cancellation,
-            &[crate::analyzer::DependencyPackEcosystem::Npm],
-            None,
-        )
-        .unwrap()
-        .unwrap();
+                next.begin_semantic_model_activation_at_revision(
+                    next.semantic_model_activation_revision(),
+                ),
+                &analyzer_config,
+                &catalog,
+                sources,
+                &[],
+                &cancellation,
+                &[crate::analyzer::DependencyPackEcosystem::Npm],
+                None,
+            )
+            .unwrap()
+            .unwrap();
         let Some(crate::analyzer::semantic_model::SemanticModelRuntimeOutcome::Ready {
             snapshot: subset_snapshot,
             ..
@@ -3825,9 +6090,9 @@ mod workspace_semantic_model_configuration_tests {
         };
 
         // run_policy's Full activation republishes the Subset's result.
-        let before = activation_reuse_counts();
+        let before = activation_reuse_counts(analyzer.analyzer().project().root());
         let (_, full) = activate_workspace_ecosystems(&next, &catalog, packs);
-        let after = activation_reuse_counts();
+        let after = activation_reuse_counts(analyzer.analyzer().project().root());
         let (_, snapshot, cached) = cargo_outcome(&full);
         assert!(
             after.1 == before.1 + 1 && Arc::ptr_eq(&subset_snapshot, &snapshot) && cached,
@@ -3862,9 +6127,9 @@ mod workspace_semantic_model_configuration_tests {
         // The adopted pre-discovery key lets the next activation replay Cargo
         // alone (Npm's reason is unrecorded, so the whole outcome is not
         // replayed) and republish again.
-        let before = activation_reuse_counts();
+        let before = activation_reuse_counts(analyzer.analyzer().project().root());
         activate_workspace_ecosystems(&next, &catalog, packs);
-        let after = activation_reuse_counts();
+        let after = activation_reuse_counts(analyzer.analyzer().project().root());
         assert_eq!(
             (after.0, after.1, after.2),
             (before.0, before.1 + 1, before.2 + 1)
@@ -3891,17 +6156,18 @@ mod workspace_semantic_model_configuration_tests {
                 && cargo.discovery.has_unrecorded_diagnostics(),
             "the fixture's Cargo reason is unrecorded: {cargo:?}"
         );
-        let before = activation_reuse_counts();
+        let before = activation_reuse_counts(analyzer.analyzer().project().root());
         let (_, second) = activate_cargo_workspace(&analyzer, &catalog);
         let (_, snapshot, cached) = cargo_outcome(&second);
-        let (replays, republications, _) = activation_reuse_counts();
+        let (replays, republications, _) =
+            activation_reuse_counts(analyzer.analyzer().project().root());
         assert!(
             Arc::ptr_eq(&published, &snapshot)
                 && cached
                 && replays == before.0
                 && republications == before.1 + 1,
             "rediscovered, then republished on an equal finalized key: {before:?} {:?} {second:?}",
-            activation_reuse_counts()
+            activation_reuse_counts(analyzer.analyzer().project().root())
         );
     }
 
@@ -3930,6 +6196,113 @@ mod workspace_semantic_model_configuration_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#14377: the legacy service catch republished over a restored late catalog binding refusal"
+    )]
+    fn legacy_late_refusal_keeps_the_committed_owner() {
+        use crate::analyzer::semantic_model::{
+            CompilerOptions, SessionPackSource, SessionPackSourceKind, SourceFormat, compile_source,
+        };
+        let (temp, analyzer) = workspace(WORKSPACE_PACK);
+        let a = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+        let b_root = tempfile::tempdir().unwrap();
+        drop(
+            SemanticPackCatalog::open(
+                b_root.path(),
+                CatalogOpenMode::ReadWrite,
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let request = crate::analyzer::semantic_model::SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            approximate_standard_libraries: vec![],
+            bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        let transaction = analyzer.begin_semantic_model_activation_at_revision(
+            analyzer.semantic_model_activation_revision(),
+        );
+        assert!(matches!(
+            transaction
+                .selection_token()
+                .acquire_active_semantic_models(
+                    Arc::clone(&a),
+                    None,
+                    &request,
+                    &CancellationToken::default()
+                ),
+            SemanticModelRuntimeOutcome::Ready { .. }
+        ));
+        drop(transaction);
+        let before = activation_read(&analyzer);
+        let snapshot = analyzer
+            .analyzer()
+            .active_semantic_model_snapshot()
+            .unwrap();
+        let capability = analyzer.selected_catalog_capability().unwrap();
+        let pack = compile_source(
+            SourceFormat::Json,
+            WORKSPACE_PACK.as_bytes(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let result = activate_legacy_configured_semantic_models_with_bootstrap(
+            temp.path(),
+            analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            ),
+            Some(ConfiguredSemanticModels {
+                catalog_root: Some(b_root.path().to_owned()),
+                evidence: vec![],
+                workspace_models: false,
+            }),
+            None,
+            SemanticModelRuntimeLimits::default(),
+            |catalog| {
+                // Legacy intent is captured before this explicit host callback.
+                catalog
+                    .register_session_pack(
+                        &pack,
+                        &SessionPackSource {
+                            kind: SessionPackSourceKind::Embedded,
+                            source_id: "test:legacy-late-refusal".into(),
+                        },
+                    )
+                    .map_err(|error| error.to_string())?;
+                Ok((false, SemanticModelReleaseSelection::Unscoped, vec![]))
+            },
+        )
+        .unwrap();
+        assert!(
+            before.same_activation(&activation_read(&analyzer)),
+            "service catch must not republish after analysis restored A"
+        );
+        assert!(Arc::ptr_eq(
+            &snapshot,
+            &analyzer
+                .analyzer()
+                .active_semantic_model_snapshot()
+                .unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &capability,
+            &analyzer.selected_catalog_capability().unwrap()
+        ));
+        assert!(
+            Arc::ptr_eq(&capability, result.update_source.as_ref().unwrap()),
+            "operational metadata must retain the committed capability, not refused B"
+        );
+        let replay = analyzer
+            .refresh_selected_catalog_source(None, None)
+            .unwrap();
+        assert_eq!(replay.catalog.root(), a.root());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#6397: malformed workspace model leaked bootstrap catalog leases"
     )]
     fn legacy_registration_error_releases_bootstrap_leases() {
@@ -3941,7 +6314,9 @@ mod workspace_semantic_model_configuration_tests {
         let catalog_connection = std::cell::RefCell::new(None);
         let result = activate_legacy_configured_semantic_models_with_bootstrap(
             temp.path(),
-            &analyzer,
+            analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            ),
             Some(workspace_configuration()),
             None,
             SemanticModelRuntimeLimits::default(),
@@ -3977,7 +6352,16 @@ mod workspace_semantic_model_configuration_tests {
                 ))
             },
         );
-        assert!(result.is_err(), "malformed workspace model must fail");
+        assert!(
+            result.is_err()
+                || matches!(
+                    analyzer
+                        .current_semantic_model_activation_read()
+                        .map(|read| read.status().clone()),
+                    Some(SemanticModelOverlayStatus::Unavailable { .. })
+                ),
+            "malformed workspace model must fail"
+        );
         let connection = catalog_connection.into_inner().expect("bootstrap ran");
         let held: i64 = connection
             .lock()
@@ -4011,14 +6395,20 @@ mod workspace_semantic_model_configuration_tests {
         // No environment variables, no host options: the document alone is
         // the opt-in, so a bound MCP session activates the same packs the LSP
         // and the CLI would (#1868).
-        let activation = activate_configured_semantic_models(&root, &analyzer, None).unwrap();
+        let activation = complete_initial_activation(
+            &root,
+            analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            ),
+            false,
+        );
         assert!(activation.config.is_some());
-        assert!(activation.failure.is_none());
+        assert!(activation_failure(&analyzer).is_none());
 
         assert!(
             analyzer
                 .analyzer()
-                .dependency_discovery_evidence(Language::Rust)
+                .peek_dependency_discovery_evidence(Language::Rust)
                 .is_some(),
             "the packs document must drive dependency activation on workspace bind"
         );
@@ -4039,25 +6429,32 @@ mod workspace_semantic_model_configuration_tests {
             WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
                 .expect("ephemeral test workspace should build");
 
-        let state = activate_configured_semantic_models(&root, &analyzer, None).unwrap();
+        let state = complete_initial_activation(
+            &root,
+            analyzer.begin_semantic_model_activation_at_revision(
+                analyzer.semantic_model_activation_revision(),
+            ),
+            false,
+        );
         assert!(state.config.is_none());
         assert_eq!(
             state.ecosystems,
             [crate::analyzer::DependencyPackEcosystem::Cargo]
         );
-        assert!(state.failure.is_none());
+        assert!(activation_failure(&analyzer).is_none());
     }
 
     #[test]
     fn workspace_pack_registration_is_deterministic_and_reports_workspace_provenance() {
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (first_root, first) = workspace(WORKSPACE_PACK);
-        activate_configured_semantic_models(
+        complete_initial_activation(
             first_root.path(),
-            &first,
-            Some(workspace_configuration()),
-        )
-        .unwrap();
+            first.begin_semantic_model_activation_at_revision(
+                first.semantic_model_activation_revision(),
+            ),
+            true,
+        );
         let first_overlay = first
             .analyzer()
             .semantic_model_overlay_read()
@@ -4082,12 +6479,13 @@ mod workspace_semantic_model_configuration_tests {
         );
 
         let (second_root, second) = workspace(WORKSPACE_PACK);
-        activate_configured_semantic_models(
+        complete_initial_activation(
             second_root.path(),
-            &second,
-            Some(workspace_configuration()),
-        )
-        .unwrap();
+            second.begin_semantic_model_activation_at_revision(
+                second.semantic_model_activation_revision(),
+            ),
+            true,
+        );
         let second_overlay = second
             .analyzer()
             .semantic_model_overlay_read()
@@ -4120,12 +6518,15 @@ mod workspace_semantic_model_configuration_tests {
         let guard = service.session.read().unwrap();
         let session = guard.as_ref().unwrap();
         let settler = session.pack_settler.as_ref().unwrap();
-        let ready = activate_configured_semantic_models(
+        let ready = complete_initial_activation(
             &root,
-            &session.snapshot,
-            Some(workspace_configuration()),
-        )
-        .unwrap();
+            session
+                .snapshot
+                .begin_semantic_model_activation_at_revision(
+                    session.snapshot.semantic_model_activation_revision(),
+                ),
+            true,
+        );
         let (acquired, release) = settler.probe.arm(PackSettlerPoint::WriteLockedOrIdle);
         let probe = Arc::clone(&settler.probe);
         session.semantic_packs.publish_final(Some(Arc::new(ready)));
@@ -4150,13 +6551,16 @@ mod workspace_semantic_model_configuration_tests {
         let models_bytes = {
             let guard = service.session.read().unwrap();
             let session = guard.as_ref().unwrap();
-            let ready = activate_configured_semantic_models(
+            let ready = complete_initial_activation(
                 &root,
-                &session.snapshot,
-                Some(workspace_configuration()),
-            )
-            .unwrap();
-            assert!(ready.failure.is_none(), "{ready:?}");
+                session
+                    .snapshot
+                    .begin_semantic_model_activation_at_revision(
+                        session.snapshot.semantic_model_activation_revision(),
+                    ),
+                true,
+            );
+            assert!(activation_failure(&session.snapshot).is_none());
             session.semantic_packs.publish_final(Some(Arc::new(ready)));
             session
                 .snapshot
@@ -4179,7 +6583,7 @@ mod workspace_semantic_model_configuration_tests {
                 .analyzer()
                 .active_semantic_model_snapshot()
                 .unwrap();
-            let mut report = snapshot.active_models().report.clone();
+            let mut report = snapshot.active_models().activation_report().clone();
             report.explanations.push(
                 crate::analyzer::semantic_model::SemanticModelActivationExplanation {
                     manifest_digest: String::new(),
@@ -4196,19 +6600,20 @@ mod workspace_semantic_model_configuration_tests {
                 usable: Some(Arc::clone(snapshot.active_models())),
                 report,
             };
-            let mut partial = WorkspacePackActivationState {
+            let partial = WorkspacePackActivationState {
                 update_source: None,
                 config: None,
                 ecosystems: Vec::new(),
-                failure: None,
+                activation_failed: false,
                 jdk_alias_outcomes: None,
-                overlay: SemanticModelOverlayStatus::NoModels,
                 pending_acquisitions: Vec::new(),
                 shipped_pack_acquisition_pending: None,
                 coverage: None,
             };
-            partial.set_runtime_outcome(&[], Some(&outcome));
-            assert!(partial.failure.is_none(), "{partial:?}");
+            session
+                .snapshot
+                .test_record_semantic_model_runtime_outcome(&outcome);
+            assert!(activation_failure(&session.snapshot).is_none());
             session
                 .semantic_packs
                 .publish_final(Some(Arc::new(partial)));
@@ -4232,13 +6637,17 @@ mod workspace_semantic_model_configuration_tests {
             // Hydration fits exactly; the added overlay must exceed the combined budget.
             let unavailable = activate_legacy_configured_semantic_models_with_limits(
                 &root,
-                &session.snapshot,
+                session
+                    .snapshot
+                    .begin_semantic_model_activation_at_revision(
+                        session.snapshot.semantic_model_activation_revision(),
+                    ),
                 Some(workspace_configuration()),
                 None,
                 service.semantic_model_runtime_limits,
             )
             .unwrap();
-            assert!(unavailable.failure.is_some(), "{unavailable:?}");
+            assert!(activation_failure(&session.snapshot).is_some());
             session
                 .semantic_packs
                 .publish_final(Some(Arc::new(unavailable)));
@@ -4268,13 +6677,16 @@ mod workspace_semantic_model_configuration_tests {
     fn invalid_workspace_pack_stops_activation_with_the_source_path() {
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (root, analyzer) = workspace("{}");
-        let state = activate_configured_semantic_models(
-            root.path(),
-            &analyzer,
-            Some(workspace_configuration()),
-        )
-        .unwrap();
-        let error = state.failure.expect("the failed activation is retained");
+        let transaction = analyzer.begin_semantic_model_activation_at_revision(
+            analyzer.semantic_model_activation_revision(),
+        );
+        assert!(
+            prepare_initial_activation(root.path(), &transaction, true)
+                .and_then(|prepared| prepared.install())
+                .and_then(|installed| installed.complete())
+                .is_err()
+        );
+        let error = activation_failure(&analyzer).expect("the failed activation is retained");
         assert!(error.contains("workspace semantic-model discovery failed"));
         assert!(error.contains(".bifrost/semantic-models/job-maker.json"));
     }
@@ -4586,15 +6998,48 @@ pub(crate) struct WorkspaceIncomplete {
     pub retiring_workspaces: Vec<brokk_bifrost_tools::searchtools::RetiringWorkspace>,
 }
 
+enum WorkspaceResolutionError {
+    CancelledOrPreparing(SearchToolsServiceError),
+    Other(SearchToolsServiceError),
+}
+
+impl WorkspaceResolutionError {
+    fn into_error(self) -> SearchToolsServiceError {
+        match self {
+            Self::CancelledOrPreparing(error) | Self::Other(error) => error,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchToolsServiceError {
     pub(crate) workspace_incomplete: Option<Box<WorkspaceIncomplete>>,
     pub code: SearchToolsServiceErrorCode,
     pub message: String,
     pub(crate) retryable_stale_generation: bool,
+    pub(crate) query_path_normalization: bool,
+    /// The refusal clears by re-reading (a refilled retained selection), so
+    /// even a manual workspace may be retried without an explicit refresh.
+    pub(crate) refills_on_retry: bool,
 }
 
 impl SearchToolsServiceError {
+    fn publication_busy(phase: String) -> Self {
+        Self {
+            code: SearchToolsServiceErrorCode::WorkspaceUnavailable,
+            message: format!("Workspace publication is busy: {phase}; retry"),
+            workspace_incomplete: Some(Box::new(WorkspaceIncomplete {
+                reason: "busy",
+                retryable: Some(true),
+                phase,
+                retiring_workspaces: Vec::new(),
+            })),
+            retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
+        }
+    }
+
     fn workspace_unavailable(
         reason: &'static str,
         phase: &str,
@@ -4610,6 +7055,8 @@ impl SearchToolsServiceError {
                 retiring_workspaces,
             })),
             retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
         }
     }
 
@@ -4632,6 +7079,8 @@ impl SearchToolsServiceError {
                 retryable: Some(retryable),
             })),
             retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
         }
     }
 
@@ -4649,6 +7098,114 @@ impl SearchToolsServiceError {
                 retiring_workspaces: Vec::new(),
             })),
             retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
+        }
+    }
+
+    /// A semantic request found the workspace still preparing its persisted
+    /// semantic IR. Nothing semantic ran; the flight keeps committing, so a
+    /// retry can succeed.
+    fn semantic_ir_still_preparing(completed: usize, total: usize) -> Self {
+        Self {
+            code: SearchToolsServiceErrorCode::WorkspaceUnavailable,
+            message: "semantic IR is still being prepared".to_owned(),
+            workspace_incomplete: Some(Box::new(WorkspaceIncomplete {
+                reason: "semantic_ir_still_preparing",
+                retryable: Some(true),
+                phase: format!(
+                    "semantic IR is still being prepared ({completed}/{total} languages complete)"
+                ),
+                retiring_workspaces: Vec::new(),
+            })),
+            retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
+        }
+    }
+
+    /// A semantic read on a view that cannot write semantic IR (a read-only
+    /// or hosted resident view) found analyzed files without it. The request
+    /// fails closed rather than answering from missing rows.
+    fn semantic_ir_not_prepared(missing_count: usize) -> Self {
+        Self {
+            code: SearchToolsServiceErrorCode::WorkspaceUnavailable,
+            message: "semantic IR is not prepared for this snapshot".to_owned(),
+            workspace_incomplete: Some(Box::new(WorkspaceIncomplete {
+                reason: "semantic_ir_not_prepared",
+                retryable: Some(false),
+                phase: format!(
+                    "semantic IR is not prepared for this snapshot ({missing_count} files missing)"
+                ),
+                retiring_workspaces: Vec::new(),
+            })),
+            retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
+        }
+    }
+
+    fn resolution_still_preparing(completed: usize, total: usize) -> Self {
+        Self {
+            code: SearchToolsServiceErrorCode::WorkspaceUnavailable,
+            message: "resolution is still being prepared".to_owned(),
+            workspace_incomplete: Some(Box::new(WorkspaceIncomplete {
+                reason: "resolution_still_preparing",
+                retryable: Some(true),
+                phase: format!(
+                    "resolution is still being prepared ({completed}/{total} languages complete)"
+                ),
+                retiring_workspaces: Vec::new(),
+            })),
+            retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
+        }
+    }
+
+    /// A semantic read on a view that cannot write resolution (a read-only
+    /// or hosted resident view) found analyzed files without it. The request
+    /// fails closed rather than answering from missing rows.
+    fn resolution_not_prepared(missing_count: usize) -> Self {
+        Self {
+            code: SearchToolsServiceErrorCode::WorkspaceUnavailable,
+            message: "resolution is not prepared for this snapshot".to_owned(),
+            workspace_incomplete: Some(Box::new(WorkspaceIncomplete {
+                reason: "resolution_not_prepared",
+                retryable: Some(false),
+                phase: format!(
+                    "resolution is not prepared for this snapshot ({missing_count} files missing)"
+                ),
+                retiring_workspaces: Vec::new(),
+            })),
+            retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
+        }
+    }
+
+    /// The watched workspace root names another directory than the one the
+    /// session opened (#15989). The session's store and snapshot belong to the
+    /// old directory, so nothing here can answer for the new one: the only way
+    /// forward is to restart the server, or restore the original root,
+    /// which the watcher verifies again on the next query.
+    fn workspace_root_replaced(root: &Path) -> Self {
+        let phase = format!(
+            "workspace root {} was replaced after it was opened; restore the original directory or restart the Bifrost server to open the new one",
+            root.display()
+        );
+        Self {
+            code: SearchToolsServiceErrorCode::WorkspaceUnavailable,
+            message: phase.clone(),
+            workspace_incomplete: Some(Box::new(WorkspaceIncomplete {
+                reason: "workspace_root_replaced",
+                retryable: Some(false),
+                phase,
+                retiring_workspaces: Vec::new(),
+            })),
+            retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
         }
     }
 
@@ -4674,6 +7231,19 @@ impl SearchToolsServiceError {
             message: message.into(),
             workspace_incomplete: None,
             retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
+        }
+    }
+
+    fn query_path_normalization(message: impl Into<String>) -> Self {
+        Self {
+            code: SearchToolsServiceErrorCode::InvalidParams,
+            message: message.into(),
+            workspace_incomplete: None,
+            retryable_stale_generation: false,
+            query_path_normalization: true,
+            refills_on_retry: false,
         }
     }
 
@@ -4683,6 +7253,8 @@ impl SearchToolsServiceError {
             message: message.into(),
             workspace_incomplete: None,
             retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
         }
     }
 
@@ -4692,6 +7264,8 @@ impl SearchToolsServiceError {
             message: message.into(),
             workspace_incomplete: None,
             retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
         }
     }
 
@@ -4701,6 +7275,8 @@ impl SearchToolsServiceError {
             message: message.into(),
             workspace_incomplete: None,
             retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
         }
     }
 
@@ -4710,6 +7286,21 @@ impl SearchToolsServiceError {
             message: message.into(),
             workspace_incomplete: None,
             retryable_stale_generation: true,
+            query_path_normalization: false,
+            refills_on_retry: false,
+        }
+    }
+
+    /// A refusal the bounded in-tool retry re-runs without reloading the
+    /// installed analyzer; hosted clients may also retry it.
+    fn retryable_snapshot_refusal(message: impl Into<String>) -> Self {
+        Self {
+            code: SearchToolsServiceErrorCode::SnapshotInstallRefused,
+            message: message.into(),
+            workspace_incomplete: None,
+            retryable_stale_generation: true,
+            query_path_normalization: false,
+            refills_on_retry: false,
         }
     }
 
@@ -4915,6 +7506,7 @@ fn production_watcher_starter() -> WatcherStarter {
 enum SnapshotAcquisitionPoint {
     BeforeUpdatePathsWait,
     BeforeInstalledWait,
+    AfterInstalledWait,
     AfterSettle,
 }
 
@@ -4922,6 +7514,9 @@ enum SnapshotAcquisitionPoint {
 type SnapshotAcquisitionObserver = Arc<dyn Fn(SnapshotAcquisitionPoint) + Send + Sync>;
 
 pub struct SearchToolsService {
+    // Only construction-time host roots authorize network namespace activation.
+    // An unbound library service has no such authority.
+    activation_roots: Vec<PathBuf>,
     #[cfg(test)]
     snapshot_acquisition_observer: Mutex<Option<SnapshotAcquisitionObserver>>,
     #[cfg(test)]
@@ -4936,7 +7531,7 @@ pub struct SearchToolsService {
     /// supply or replace it.
     host_activation: Arc<HostActivationContext>,
     phase: Mutex<WorkspacePhase>,
-    session: Arc<RwLock<Option<WorkspaceSession>>>,
+    session: Arc<RwLock<SessionBinding>>,
     retired_sessions: Mutex<WorkspaceSessionRetirement>,
     lifetimes: Arc<WorkspaceLifetimes>,
     workspace_generation: AtomicU64,
@@ -4952,6 +7547,13 @@ pub struct SearchToolsService {
     /// answer-input warms finish, writers finish the activation and warms they
     /// cause before returning, and no read starts a publication.
     hosted_resident: bool,
+    /// Whether the resolved toolset advertises a semantic tool (`run_policy`,
+    /// `explain_policy`, `flow_query`, `query_code`). Hosted resident
+    /// activation installs persisted semantic IR only when it does; a
+    /// navigation-only toolset (`--mcp lsp`, `symbol`, `core`, `text`,
+    /// `slopcop`) pays nothing for it.
+    advertises_semantic_tools: bool,
+    advertises_resolution_tools: bool,
     watcher_starter: WatcherStarter,
     diff_snapshot_object_dir: Option<PathBuf>,
     diff_scoring: DiffScoringSession,
@@ -4962,6 +7564,15 @@ pub struct SearchToolsService {
     workspace_scaled_query_limits: bool,
     #[cfg(any(test, feature = "test-support"))]
     semantic_model_runtime_limits: SemanticModelRuntimeLimits,
+}
+
+impl SearchToolsService {
+    /// The host's connection-scoped retained presentations share this owner.
+    pub(crate) fn retention_budget(
+        &self,
+    ) -> &brokk_bifrost_core::retention_budget::RetentionBudget {
+        &self.retention_budget
+    }
 }
 
 /// Calls `get_symbol_sources` and decodes its JSON response for tests that
@@ -5016,14 +7627,88 @@ enum StartupIndexWarm {
 /// that stage leaves acquisitions outstanding the warm continues to the full
 /// activation on the same thread and publishes its result over the interim
 /// one. The consumers that hand the exact final activation to the runtime --
-/// policy evaluation and a scope refresh -- wait for that settle. A session
-/// assembled synchronously starts settled, so a one-shot invocation and a
-/// test fixture keep the previous behavior exactly.
+/// policy evaluation and a scope refresh -- wait for that settle. Manual
+/// sessions start lazily so an explicit caller-selected catalog can activate
+/// before any ambient work. Status belongs to the analyzer publication.
+struct ManualPackStartup {
+    revision: u64,
+    workspace: Arc<WorkspaceAnalyzer>,
+    _charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+}
+
+struct SelectedPackRefresh {
+    selected: Option<Vec<crate::analyzer::DependencyPackEcosystem>>,
+    previous_capability: Option<Arc<WorkspaceActivationUpdateSource>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackQueryIntent {
+    Manual,
+    Background,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackReadinessUse {
+    Query,
+    Complete,
+}
+
+/// A transient observation transports the analysis owner's exact Read.
+/// This state does not own or publish another activation result.
+enum PackReadiness {
+    Waiting(Option<SemanticModelActivationRead>),
+    WaitingOwner(crate::analyzer::semantic_model::SemanticModelActivationObservation),
+    Allowed(SemanticModelActivationRead),
+    Retired,
+    UnpublishedTerminal,
+}
+
+impl PackReadiness {
+    fn waiting(
+        observed: Option<crate::analyzer::semantic_model::SemanticModelActivationObservation>,
+    ) -> Self {
+        if let Some(observed) = observed {
+            if observed.producer_live
+                && observed.read.as_ref().is_none_or(|read| {
+                    matches!(read.status(), SemanticModelOverlayStatus::Pending { .. })
+                })
+            {
+                return Self::WaitingOwner(observed);
+            }
+            return Self::Waiting(observed.read);
+        }
+        Self::Waiting(None)
+    }
+
+    fn overlay_status(&self) -> Result<SemanticModelOverlayStatus, SearchToolsServiceError> {
+        match self {
+            Self::WaitingOwner(observed) => Self::Waiting(observed.read.clone()).overlay_status(),
+            Self::Allowed(read) | Self::Waiting(Some(read)) => Ok(read.status().clone()),
+            Self::Waiting(None) => Ok(SemanticModelOverlayStatus::Pending {
+                stage: SemanticModelWarmStage::SelectedNotPublished,
+                pending_acquisitions: vec![],
+                shipped_pack_acquisition: None,
+            }),
+            Self::Retired => Err(SearchToolsService::closed_error()),
+            Self::UnpublishedTerminal => Err(SearchToolsServiceError::internal(
+                "semantic-pack activation ended without a current published result; refresh the workspace",
+            )),
+        }
+    }
+}
+
 struct SemanticPackWarm {
+    query_intent: PackQueryIntent,
+    #[cfg(test)]
+    query_wait_observer: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    gate_wait_observer: Option<Arc<dyn Fn() + Send + Sync>>,
+    manual_startup: Mutex<Option<ManualPackStartup>>,
+    selected_refresh: Mutex<Option<SelectedPackRefresh>>,
     search_warm_cancellation: CancellationToken,
     state: Mutex<PackWarmState>,
     settled: Condvar,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker: brokk_bifrost_analysis::analyzer::semantic_model::runtime::SemanticModelWorkerSlot,
     /// The source snapshot, its activated clone, and the content digest of the
     /// pack documents when the worker's observations before and after the
     /// installed stage agreed (#15006).
@@ -5040,7 +7725,7 @@ struct SemanticPackWarm {
     settlement_hold: Mutex<Option<Arc<PackSettlementHold>>>,
     started_at: Instant,
     settled_ns: AtomicU64,
-    worker_exited: AtomicBool,
+    worker_exited: Arc<AtomicBool>,
     /// Standalone worker-exit signal without any analyzer or store ownership so
     /// background waiters (such as `bifrost-jvm-refresh`) cannot retain a warm
     /// or its queued snapshot past workspace teardown.
@@ -5049,12 +7734,15 @@ struct SemanticPackWarm {
     /// readiness barrier does not cover it without racing the real activation.
     #[cfg(test)]
     hold: Option<Arc<PackWarmHold>>,
+    #[cfg(test)]
+    handle_publication_hold: Option<Arc<PackWarmHold>>,
 }
 
 type InstalledPackSnapshot = (
     Weak<WorkspaceAnalyzer>,
     Arc<WorkspaceAnalyzer>,
     Option<[u8; 32]>,
+    u64,
 );
 
 enum PackWarmState {
@@ -5062,7 +7750,7 @@ enum PackWarmState {
     AcquisitionPending(Arc<WorkspacePackActivationState>),
     ConfiguredPending(Arc<WorkspacePackActivationState>),
     Settled(Option<Arc<WorkspacePackActivationState>>),
-    Failed(String),
+    Failed,
 }
 
 /// The session's pack activation as one query snapshot observes it (issue
@@ -5071,65 +7759,20 @@ enum PackWarmState {
 #[derive(Clone)]
 enum SessionPackActivation {
     /// The warm finished, successfully or with a stated failure: nothing an
-    /// answer could still gain is outstanding. The published state, when
-    /// there is one, carries the failure a `query_code` answer must name
-    /// (#10002).
-    Settled(Option<Arc<WorkspacePackActivationState>>),
+    /// answer could still gain is outstanding.
+    Settled,
     /// The installed stage settled and the snapshot awaited it; the expensive
-    /// stage is still running, so the active set can still gain the pending
-    /// acquisitions this state names.
-    AcquisitionPending(Arc<WorkspacePackActivationState>),
+    /// stage is still running, so the active set can still gain pending
+    /// acquisitions.
+    AcquisitionPending,
     /// The configured-pack stage of the warm is still running. Query
     /// diagnostics treat it exactly as `AcquisitionPending`; it is distinct
     /// only so the reported overlay stage stays exact.
-    ConfiguredPending(Arc<WorkspacePackActivationState>),
+    ConfiguredPending,
     /// The current snapshot's installed stage has not settled. Query
     /// acquisition waits except while replacing a retired activation.
     WarmPending,
-    Failed(String),
-}
-
-impl SessionPackActivation {
-    /// The semantic-model activation one query snapshot observed, as the
-    /// neutral read the policy explanation tools consume. `analyzer` must be
-    /// the snapshot this activation was captured with, so the stored status and
-    /// the publication describe one generation.
-    fn semantic_model_read(
-        &self,
-        analyzer: &dyn crate::analyzer::IAnalyzer,
-    ) -> crate::analyzer::semantic_model::SemanticModelActivationRead {
-        use crate::analyzer::semantic_model::{
-            SemanticModelActivationInput as Input, SemanticModelActivationRead as Read,
-        };
-        let pending = |stage, state: &WorkspacePackActivationState| {
-            Read::reduce(Input::Pending {
-                analyzer,
-                stage,
-                pending_acquisitions: &state.pending_acquisitions,
-                shipped_pack_acquisition: state.shipped_pack_acquisition_pending.as_deref(),
-            })
-        };
-        match self {
-            Self::Settled(Some(state)) => Read::reduce(Input::Stored {
-                status: &state.overlay,
-                analyzer,
-            }),
-            Self::Settled(None) => Read::reduce(Input::NoPublishedOutcome(analyzer)),
-            Self::Failed(cause) => Read::reduce(Input::WarmFailed { analyzer, cause }),
-            Self::AcquisitionPending(state) => {
-                pending(SemanticModelWarmStage::AcquisitionPending, state)
-            }
-            Self::ConfiguredPending(state) => {
-                pending(SemanticModelWarmStage::ActivatingConfiguredPacks, state)
-            }
-            Self::WarmPending => Read::reduce(Input::Pending {
-                analyzer,
-                stage: SemanticModelWarmStage::ActivatingInstalledPacks,
-                pending_acquisitions: &[],
-                shipped_pack_acquisition: None,
-            }),
-        }
-    }
+    Failed,
 }
 
 fn check_snapshot_cancellation(
@@ -5204,26 +7847,121 @@ impl WarmSettlementLink {
 }
 
 impl SemanticPackWarm {
-    fn settled(state: Option<Arc<WorkspacePackActivationState>>) -> Self {
+    fn lazy_manual(workspace: Arc<WorkspaceAnalyzer>) -> Self {
+        let charge =
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required_with_control(
+                workspace.retention_budget(),
+                std::mem::size_of::<ManualPackStartup>(),
+            );
+        Self {
+            query_intent: PackQueryIntent::Manual,
+            manual_startup: Mutex::new(Some(ManualPackStartup {
+                revision: workspace.semantic_model_activation_revision(),
+                workspace: Arc::clone(&workspace),
+                _charge: charge,
+            })),
+            ..Self::pending_for(&workspace)
+        }
+    }
+
+    fn lazy_replay(workspace: Arc<WorkspaceAnalyzer>) -> Self {
+        let warm = Self::lazy_manual(workspace);
+        *warm
+            .selected_refresh
+            .lock()
+            .expect("selected refresh mutex poisoned") = Some(SelectedPackRefresh {
+            selected: None,
+            previous_capability: None,
+        });
+        warm
+    }
+
+    fn start_manual_if_needed(self: &Arc<Self>) {
+        let mut pending = self
+            .manual_startup
+            .lock()
+            .expect("manual pack startup mutex poisoned");
+        if pending.is_none() {
+            return;
+        }
+        if self.is_ready() {
+            let startup = pending.take();
+            drop(pending);
+            drop(startup);
+            return;
+        }
+        // The gate claim is the admission decision. Presence of startup data
+        // alone never authorizes starting outside this decision.
+        let Some(claim) = self.worker.claim() else {
+            if self.worker.is_closed() {
+                let startup = pending.take();
+                drop(pending);
+                drop(startup);
+                let _exit = PackWarmExit(self);
+                self.publish_terminal(PackWarmState::Failed, false);
+            }
+            return;
+        };
+        let startup = pending.take();
+        drop(pending);
+        if let Some(startup) = startup {
+            let workspace = startup.workspace;
+            if let Err(error) = Self::start_claimed_worker(
+                claim,
+                Arc::clone(self),
+                workspace.analyzer().project().root().to_path_buf(),
+                Arc::clone(&workspace),
+                startup.revision,
+                crate::analyzer::DependencyPackEcosystem::ALL.to_vec(),
+                true,
+            ) {
+                let _exit = PackWarmExit(self);
+                let transaction =
+                    workspace.begin_semantic_model_activation_at_revision(startup.revision);
+                if transaction.previous_read().is_none() {
+                    transaction.record_semantic_model_activation_failure(error);
+                }
+                self.publish_terminal(PackWarmState::Failed, false);
+            }
+        }
+    }
+
+    fn settled_for(
+        owner: &WorkspaceAnalyzer,
+        state: Option<Arc<WorkspacePackActivationState>>,
+    ) -> Self {
         Self {
             settlement: Mutex::new(WarmSettlementLink {
                 terminal_without_candidate: true,
                 ..WarmSettlementLink::default()
             }),
-            ..Self::new(PackWarmState::Settled(state))
+            ..Self::new(owner, PackWarmState::Settled(state))
         }
     }
-
-    fn pending() -> Self {
-        Self::new(PackWarmState::Pending)
+    fn pending_for(owner: &WorkspaceAnalyzer) -> Self {
+        Self::new(owner, PackWarmState::Pending)
     }
-
-    fn new(state: PackWarmState) -> Self {
+    #[cfg(test)]
+    fn pending() -> Self {
+        Self::pending_for(&WorkspaceAnalyzer::Multi(Box::default()))
+    }
+    #[cfg(test)]
+    fn settled(state: Option<Arc<WorkspacePackActivationState>>) -> Self {
+        Self::settled_for(&WorkspaceAnalyzer::Multi(Box::default()), state)
+    }
+    fn new(owner: &WorkspaceAnalyzer, state: PackWarmState) -> Self {
         Self {
+            query_intent: PackQueryIntent::Background,
+            #[cfg(test)]
+            query_wait_observer: None,
+            #[cfg(test)]
+            gate_wait_observer: None,
+            manual_startup: Mutex::new(None),
+            selected_refresh: Mutex::new(None),
             search_warm_cancellation: CancellationToken::new(),
             state: Mutex::new(state),
             settled: Condvar::new(),
-            worker: Mutex::new(None),
+            worker: owner.semantic_model_worker_slot(),
             installed_snapshot: Mutex::new(None),
             final_snapshot_installed: AtomicBool::new(false),
             settlement: Mutex::new(WarmSettlementLink::default()),
@@ -5232,21 +7970,26 @@ impl SemanticPackWarm {
             eager_documents: None,
             started_at: Instant::now(),
             settled_ns: AtomicU64::new(0),
-            worker_exited: AtomicBool::new(false),
+            worker_exited: Arc::new(AtomicBool::new(false)),
             worker_exit: Arc::new(WorkerExitSignal::default()),
             #[cfg(test)]
             hold: None,
+            #[cfg(test)]
+            handle_publication_hold: None,
         }
     }
 
     /// Start the staged activation on its own thread and publish what it
     /// returns.
     fn spawn(project_root: PathBuf, analyzer: Arc<WorkspaceAnalyzer>) -> Result<Arc<Self>, String> {
+        let revision = analyzer.semantic_model_activation_revision();
         Self::start_worker(
-            Arc::new(Self::pending()),
+            Arc::new(Self::pending_for(&analyzer)),
             project_root,
             analyzer,
+            revision,
             crate::analyzer::DependencyPackEcosystem::ALL.to_vec(),
+            false,
         )
     }
 
@@ -5254,13 +7997,52 @@ impl SemanticPackWarm {
         warm: Arc<Self>,
         project_root: PathBuf,
         analyzer: Arc<WorkspaceAnalyzer>,
+        expected_revision: u64,
         selected: Vec<crate::analyzer::DependencyPackEcosystem>,
+        default_only: bool,
     ) -> Result<Arc<Self>, String> {
-        let worker = start_pack_warm_worker(Arc::clone(&warm), project_root, analyzer, selected)?;
-        *warm
-            .worker
-            .lock()
-            .expect("semantic-pack warm mutex poisoned") = Some(worker);
+        let Some(claim) = warm.worker.claim() else {
+            warm.publish_terminal(PackWarmState::Failed, false);
+            warm.worker_exited.store(true, Ordering::Release);
+            warm.worker_exit.notify();
+            warm.note_worker_exited();
+            return Ok(warm);
+        };
+        Self::start_claimed_worker(
+            claim,
+            warm,
+            project_root,
+            analyzer,
+            expected_revision,
+            selected,
+            default_only,
+        )
+    }
+
+    fn start_claimed_worker(
+        claim: brokk_bifrost_analysis::analyzer::semantic_model::runtime::SemanticModelWorkerStart,
+        warm: Arc<Self>,
+        project_root: PathBuf,
+        analyzer: Arc<WorkspaceAnalyzer>,
+        expected_revision: u64,
+        selected: Vec<crate::analyzer::DependencyPackEcosystem>,
+        default_only: bool,
+    ) -> Result<Arc<Self>, String> {
+        let worker = start_pack_warm_worker(
+            Arc::clone(&warm),
+            project_root,
+            analyzer,
+            expected_revision,
+            selected,
+            default_only,
+        )?;
+        #[cfg(test)]
+        if let Some(hold) = &warm.handle_publication_hold {
+            hold.park_until_released();
+        }
+        if let Err(panic) = claim.register(worker, Arc::clone(&warm.worker_exited)) {
+            return Err(reported_panic("semantic-pack warm thread", panic).to_string());
+        }
         Ok(warm)
     }
 
@@ -5275,62 +8057,131 @@ impl SemanticPackWarm {
     ) -> Result<Arc<Self>, String> {
         let warm = Arc::new(Self {
             hold: Some(hold),
-            ..Self::pending()
+            ..Self::pending_for(&analyzer)
+        });
+        let revision = analyzer.semantic_model_activation_revision();
+        Self::start_worker(
+            warm,
+            project_root,
+            analyzer,
+            revision,
+            crate::analyzer::DependencyPackEcosystem::ALL.to_vec(),
+            false,
+        )
+    }
+
+    #[cfg(test)]
+    fn spawn_refresh(
+        &self,
+        project_root: PathBuf,
+        analyzer: Arc<WorkspaceAnalyzer>,
+        selected: Option<Vec<crate::analyzer::DependencyPackEcosystem>>,
+        previous_capability: Option<Arc<WorkspaceActivationUpdateSource>>,
+    ) -> Result<Arc<Self>, String> {
+        let revision = analyzer.semantic_model_activation_revision();
+        self.spawn_refresh_at_revision(
+            project_root,
+            analyzer,
+            selected,
+            previous_capability,
+            revision,
+        )
+    }
+
+    fn spawn_refresh_at_revision(
+        &self,
+        project_root: PathBuf,
+        analyzer: Arc<WorkspaceAnalyzer>,
+        selected: Option<Vec<crate::analyzer::DependencyPackEcosystem>>,
+        previous_capability: Option<Arc<WorkspaceActivationUpdateSource>>,
+        expected_revision: u64,
+    ) -> Result<Arc<Self>, String> {
+        let initial_scope = selected
+            .clone()
+            .unwrap_or_else(|| crate::analyzer::DependencyPackEcosystem::ALL.to_vec());
+        let warm = Arc::new(Self {
+            query_intent: self.query_intent,
+            selected_refresh: Mutex::new(Some(SelectedPackRefresh {
+                selected,
+                previous_capability,
+            })),
+            ..Self::pending_for(&analyzer)
         });
         Self::start_worker(
             warm,
             project_root,
             analyzer,
-            crate::analyzer::DependencyPackEcosystem::ALL.to_vec(),
+            expected_revision,
+            initial_scope,
+            false,
         )
-    }
-
-    fn spawn_selected(
-        project_root: PathBuf,
-        analyzer: Arc<WorkspaceAnalyzer>,
-        selected: Vec<crate::analyzer::DependencyPackEcosystem>,
-    ) -> Result<Arc<Self>, String> {
-        Self::start_worker(Arc::new(Self::pending()), project_root, analyzer, selected)
     }
 
     /// Join the worker if it has already exited; whether no worker remains.
     fn reap_finished_worker(&self) -> bool {
-        let mut worker = self
-            .worker
-            .lock()
-            .expect("semantic-pack warm worker mutex poisoned");
-        if !self.worker_exited.load(Ordering::Acquire)
-            && worker.as_ref().is_some_and(|worker| !worker.is_finished())
-        {
-            return false;
+        match self.worker.reap_finished() {
+            Ok(idle) => idle,
+            Err(panic) => {
+                eprintln!("{}", reported_panic("semantic-pack warm thread", panic));
+                true
+            }
         }
-        if let Some(worker) = worker.take()
-            && let Err(panic) = worker.join()
-        {
-            eprintln!("{}", reported_panic("semantic-pack warm thread", panic));
-        }
-        true
     }
 
-    /// Join activation before the session releases its analyzer snapshot.
-    /// The worker owns an analyzer clone, so waiting only for publication would
-    /// not prove that its SQLite store handles have been dropped.
+    /// Close admission and drain slot work, never a caller-held producer lease.
     fn wait_for_worker(&self) {
-        self.search_warm_cancellation.cancel();
-        let worker = self
-            .worker
+        let _exit = PackWarmExit(self);
+        self.worker.close_admission();
+        let startup = self
+            .manual_startup
             .lock()
-            .expect("semantic-pack warm worker mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(worker) = worker {
-            #[cfg(test)]
-            if let Some(hold) = &self.hold {
-                hold.mark_teardown_waiting();
-            }
-            if let Err(panic) = worker.join() {
-                eprintln!("{}", reported_panic("semantic-pack warm thread", panic));
-            }
+        drop(startup);
+        self.settled.notify_all();
+        self.search_warm_cancellation.cancel();
+        #[cfg(test)]
+        if let Some(hold) = &self.hold {
+            hold.mark_teardown_waiting();
         }
+        if let Err(panic) = self.worker.close_and_join() {
+            eprintln!("{}", reported_panic("semantic-pack warm thread", panic));
+        }
+        // Teardown may run after a panicked settlement poisoned one of the warm
+        // mutexes (#15502); recover their guards to drop any retained snapshots
+        // without double-panicking in `WorkspaceSession::drop`.
+        let installed = self
+            .installed_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let refresh = self
+            .selected_refresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let state = std::mem::replace(
+            &mut *self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            PackWarmState::Failed,
+        );
+        drop((installed, refresh, state));
+    }
+
+    #[cfg(test)]
+    fn join_worker_for_test(self: &Arc<Self>) {
+        self.worker.drain_for_test().unwrap();
+    }
+
+    #[cfg(test)]
+    fn installed_snapshot_for_test(&self) -> Option<Arc<WorkspaceAnalyzer>> {
+        self.installed_snapshot
+            .lock()
+            .expect("installed snapshot mutex poisoned")
+            .as_ref()
+            .map(|(_, activated, _, _)| Arc::clone(activated))
     }
 
     /// The activation as a query snapshot observes it right now.
@@ -5341,14 +8192,10 @@ impl SemanticPackWarm {
             .expect("semantic-pack warm mutex poisoned")
         {
             PackWarmState::Pending => SessionPackActivation::WarmPending,
-            PackWarmState::AcquisitionPending(state) => {
-                SessionPackActivation::AcquisitionPending(Arc::clone(state))
-            }
-            PackWarmState::ConfiguredPending(state) => {
-                SessionPackActivation::ConfiguredPending(Arc::clone(state))
-            }
-            PackWarmState::Settled(state) => SessionPackActivation::Settled(state.clone()),
-            PackWarmState::Failed(cause) => SessionPackActivation::Failed(cause.clone()),
+            PackWarmState::AcquisitionPending(_) => SessionPackActivation::AcquisitionPending,
+            PackWarmState::ConfiguredPending(_) => SessionPackActivation::ConfiguredPending,
+            PackWarmState::Settled(_) => SessionPackActivation::Settled,
+            PackWarmState::Failed => SessionPackActivation::Failed,
         }
     }
 
@@ -5361,7 +8208,7 @@ impl SemanticPackWarm {
             .lock()
             .expect("semantic-pack warm mutex poisoned")
         {
-            PackWarmState::Pending | PackWarmState::Failed(_) => None,
+            PackWarmState::Pending | PackWarmState::Failed => None,
             PackWarmState::AcquisitionPending(state) | PackWarmState::ConfiguredPending(state) => {
                 Some(Arc::clone(state))
             }
@@ -5369,64 +8216,94 @@ impl SemanticPackWarm {
         }
     }
 
-    /// Whether the warm has fully settled, expensive stage included. This is
-    /// what `get_active_workspace` reports as `semantic_packs_ready`;
-    /// `semantic_model_overlay` tells whether models are active.
+    /// Operational settlement for lifecycle/idle bookkeeping. Query admission
+    /// and reported semantic readiness both use readiness_for_state.
     fn is_ready(&self) -> bool {
         matches!(
             *self
                 .state
                 .lock()
                 .expect("semantic-pack warm mutex poisoned"),
-            PackWarmState::Settled(_) | PackWarmState::Failed(_)
+            PackWarmState::Settled(_) | PackWarmState::Failed
         )
     }
 
-    fn overlay_status(&self) -> SemanticModelOverlayStatus {
-        match &*self
+    fn readiness_for_state(
+        &self,
+        state: &PackWarmState,
+        workspace: &WorkspaceAnalyzer,
+        refresh: PackRefresh,
+        usage: PackReadinessUse,
+    ) -> PackReadiness {
+        let observed = workspace.semantic_model_activation_observation();
+        if observed
+            .as_ref()
+            .is_some_and(|observed| observed.admission_closed)
+            || workspace.semantic_model_worker_slot().is_closed()
+        {
+            return PackReadiness::Retired;
+        }
+        let read = observed.as_ref().and_then(|observed| observed.read.clone());
+        if refresh != PackRefresh::Idle {
+            return PackReadiness::waiting(observed);
+        }
+        let terminal = matches!(state, PackWarmState::Settled(_) | PackWarmState::Failed);
+        let full =
+            usage == PackReadinessUse::Complete || self.query_intent == PackQueryIntent::Manual;
+        let admitted_stage = terminal
+            || (!full
+                && matches!(
+                    state,
+                    PackWarmState::AcquisitionPending(_) | PackWarmState::ConfiguredPending(_)
+                ));
+        if admitted_stage {
+            if let Some(read) = read {
+                if (!full && !terminal)
+                    || !matches!(read.status(), SemanticModelOverlayStatus::Pending { .. })
+                {
+                    return PackReadiness::Allowed(read);
+                }
+                if !terminal {
+                    return PackReadiness::waiting(observed);
+                }
+            }
+            // A completed superseded producer cannot leave a waiter waiting
+            // for a publication that this warm will never produce.
+            let waiting = PackReadiness::waiting(observed);
+            if terminal && !matches!(waiting, PackReadiness::WaitingOwner(_)) {
+                return PackReadiness::UnpublishedTerminal;
+            }
+            return waiting;
+        }
+        PackReadiness::waiting(observed)
+    }
+
+    #[cfg(test)]
+    fn readiness(
+        &self,
+        workspace: &WorkspaceAnalyzer,
+        refresh: PackRefresh,
+        usage: PackReadinessUse,
+    ) -> PackReadiness {
+        let state = self
             .state
             .lock()
-            .expect("semantic-pack warm mutex poisoned")
-        {
-            PackWarmState::Pending => SemanticModelOverlayStatus::Pending {
-                stage: SemanticModelWarmStage::ActivatingInstalledPacks,
-                pending_acquisitions: Vec::new(),
-                shipped_pack_acquisition: None,
-            },
-            PackWarmState::AcquisitionPending(state) => SemanticModelOverlayStatus::Pending {
-                stage: SemanticModelWarmStage::AcquisitionPending,
-                pending_acquisitions: state
-                    .pending_acquisitions
-                    .iter()
-                    .map(|pending| PendingSemanticPackAcquisition {
-                        ecosystem: pending.ecosystem.label().to_owned(),
-                        dependency_id: pending.dependency_id.clone(),
-                    })
-                    .collect(),
-                shipped_pack_acquisition: state.shipped_pack_acquisition_pending.clone(),
-            },
-            PackWarmState::ConfiguredPending(state) => SemanticModelOverlayStatus::Pending {
-                stage: SemanticModelWarmStage::ActivatingConfiguredPacks,
-                pending_acquisitions: state
-                    .pending_acquisitions
-                    .iter()
-                    .map(|pending| PendingSemanticPackAcquisition {
-                        ecosystem: pending.ecosystem.label().to_owned(),
-                        dependency_id: pending.dependency_id.clone(),
-                    })
-                    .collect(),
-                shipped_pack_acquisition: state.shipped_pack_acquisition_pending.clone(),
-            },
-            PackWarmState::Failed(cause) => SemanticModelOverlayStatus::Unavailable {
-                reason: cause.clone(),
-                budget: None,
-            },
-            PackWarmState::Settled(Some(state)) => state.overlay.clone(),
-            PackWarmState::Settled(None) => SemanticModelOverlayStatus::Unavailable {
-                reason: "semantic-pack warm failed before publishing an activation outcome"
-                    .to_owned(),
-                budget: None,
-            },
+            .expect("semantic-pack warm mutex poisoned");
+        self.readiness_for_state(&state, workspace, refresh, usage)
+    }
+
+    #[cfg(test)]
+    fn overlay_status(
+        &self,
+        workspace: &WorkspaceAnalyzer,
+    ) -> Result<SemanticModelOverlayStatus, ExplainError> {
+        match crate::analyzer::semantic_model::SemanticModelInput::capture(workspace.analyzer()) {
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(read) => {
+                Ok(read.status().clone())
+            }
+            crate::analyzer::semantic_model::SemanticModelInput::ModelFree => {
+                Err(ExplainError::ModelFree)
+            }
         }
     }
 
@@ -5436,30 +8313,127 @@ impl SemanticPackWarm {
         (settled_ns != 0).then(|| Duration::from_nanos(settled_ns))
     }
 
-    /// Block until the installed stage has published. Returning says nothing
-    /// about the expensive stage; callers that need the exact final set use
-    /// [`Self::wait`].
-    fn wait_for_installed_stage(
-        &self,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<(), SearchToolsServiceError> {
-        let mut state = self
-            .state
-            .lock()
-            .expect("semantic-pack warm mutex poisoned");
-        while matches!(*state, PackWarmState::Pending) {
-            state = self.wait_for_progress(state, cancellation)?;
+    /// The common query barrier uses the same owner decision as status.
+    /// Manual intent requires full settlement; background intent permits the
+    /// installed stage. The waiter holds neither the session nor producer lock;
+    /// the condition wait releases the state mutex needed by publication.
+    fn retired_query_error(workspace: &WorkspaceAnalyzer) -> SearchToolsServiceError {
+        if workspace.semantic_model_runtime_recovery_required() {
+            SearchToolsServiceError::stale_analyzer_generation(
+                "Python runtime provider publication requires a fresh analyzer generation",
+            )
+        } else {
+            SearchToolsService::closed_error()
         }
-        Ok(())
+    }
+
+    #[cfg(test)]
+    fn wait_for_installed_stage(
+        self: &Arc<Self>,
+        workspace: &WorkspaceAnalyzer,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<SemanticModelActivationRead, SearchToolsServiceError> {
+        self.wait_for_installed_stage_target(workspace, cancellation)
+            .map(|(_, read)| read)
+    }
+
+    fn wait_for_installed_stage_target(
+        self: &Arc<Self>,
+        workspace: &WorkspaceAnalyzer,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<
+        (Option<Arc<WorkspaceAnalyzer>>, SemanticModelActivationRead),
+        SearchToolsServiceError,
+    > {
+        self.start_manual_if_needed();
+        loop {
+            // Lock `installed_snapshot` before `state` to match the global
+            // lock order in `pack_activation`, `settle_pack_stage`, and
+            // `snapshot_for_query_with_cancellation`.
+            let (queued_candidate, state) = {
+                let queued = self
+                    .installed_snapshot
+                    .lock()
+                    .expect("semantic-pack snapshot mutex poisoned");
+                let queued_candidate =
+                    queued
+                        .as_ref()
+                        .and_then(|(source, candidate, _, expected_explicit_gen)| {
+                            source
+                                .upgrade()
+                                .is_some_and(|source| {
+                                    std::ptr::eq(source.as_ref(), workspace)
+                                        && source.explicit_selection_generation()
+                                            == *expected_explicit_gen
+                                })
+                                .then(|| Arc::clone(candidate))
+                        });
+                let state = self
+                    .state
+                    .lock()
+                    .expect("semantic-pack warm mutex poisoned");
+                drop(queued);
+                (queued_candidate, state)
+            };
+            let observed_workspace = queued_candidate.as_deref().unwrap_or(workspace);
+            match self.readiness_for_state(
+                &state,
+                observed_workspace,
+                PackRefresh::Idle,
+                PackReadinessUse::Query,
+            ) {
+                PackReadiness::Allowed(read) => return Ok((queued_candidate, read)),
+                PackReadiness::WaitingOwner(observed) => {
+                    check_snapshot_cancellation(cancellation)?;
+                    #[cfg(test)]
+                    if let Some(observer) = &self.query_wait_observer {
+                        observer();
+                    }
+                    drop(state);
+                    use crate::analyzer::semantic_model::SemanticModelActivationWake;
+                    match observed_workspace
+                        .wait_for_semantic_model_activation_change(&observed, cancellation)
+                    {
+                        SemanticModelActivationWake::Changed => {}
+                        SemanticModelActivationWake::Retired => {
+                            return Err(Self::retired_query_error(observed_workspace));
+                        }
+                        SemanticModelActivationWake::Cancelled => {
+                            check_snapshot_cancellation(cancellation)?;
+                            return Err(SearchToolsServiceError::internal(
+                                "semantic-model activation wait cancelled",
+                            ));
+                        }
+                    }
+                }
+                PackReadiness::Waiting(_) => {
+                    check_snapshot_cancellation(cancellation)?;
+                    #[cfg(test)]
+                    if let Some(observer) = &self.query_wait_observer {
+                        observer();
+                    }
+                    let _state = self.wait_for_progress(state, cancellation)?;
+                }
+                PackReadiness::Retired => {
+                    return Err(Self::retired_query_error(observed_workspace));
+                }
+                PackReadiness::UnpublishedTerminal => {
+                    return Err(SearchToolsServiceError::internal(
+                        "semantic-pack activation ended without a current published result; refresh the workspace",
+                    ));
+                }
+            }
+        }
     }
 
     /// Wait for the worker slot needed by a deferred installed stage. The
     /// exit guard publishes under the state mutex so a notification cannot
     /// be lost between observing the predicate and entering the wait.
     fn wait_for_worker_exit(
-        &self,
+        self: &Arc<Self>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), SearchToolsServiceError> {
+        self.start_manual_if_needed();
         let mut state = self
             .state
             .lock()
@@ -5476,8 +8450,9 @@ impl SemanticPackWarm {
         cancellation: Option<&CancellationToken>,
     ) -> Result<std::sync::MutexGuard<'a, PackWarmState>, SearchToolsServiceError> {
         check_snapshot_cancellation(cancellation)?;
-        // CancellationToken has no notification registration. This timeout
-        // only polls cancellation; successful readiness always uses state.
+        // Existing warm-only lifecycle waits retain their condition variable.
+        // #14656 replaces this cancellation polling with scoped notification;
+        // successful readiness already uses the existing operational state.
         Ok(match cancellation {
             Some(token) => {
                 self.settled
@@ -5498,18 +8473,30 @@ impl SemanticPackWarm {
         })
     }
 
+    /// Whether the warm has published its terminal outcome, settled or failed.
+    fn is_terminal(&self) -> bool {
+        matches!(
+            *self
+                .state
+                .lock()
+                .expect("semantic-pack warm mutex poisoned"),
+            PackWarmState::Settled(_) | PackWarmState::Failed
+        )
+    }
+
     /// Block until the warm publishes its terminal outcome, settled or failed.
     /// Only the hosted resident server waits for this (#15007); its optional
     /// search prefill may still be running afterwards.
     fn wait_for_terminal(
-        &self,
+        self: &Arc<Self>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), SearchToolsServiceError> {
+        self.start_manual_if_needed();
         let mut state = self
             .state
             .lock()
             .expect("semantic-pack warm mutex poisoned");
-        while !matches!(*state, PackWarmState::Settled(_) | PackWarmState::Failed(_)) {
+        while !matches!(*state, PackWarmState::Settled(_) | PackWarmState::Failed) {
             state = self.wait_for_progress(state, cancellation)?;
         }
         Ok(())
@@ -5518,7 +8505,8 @@ impl SemanticPackWarm {
     /// Test-only wait for the warm's final state. Queries use the installed
     /// stage fence, first awaiting the worker slot when a refresh is deferred.
     #[cfg(test)]
-    fn wait(&self) -> Option<Arc<WorkspacePackActivationState>> {
+    fn wait(self: &Arc<Self>) -> Option<Arc<WorkspacePackActivationState>> {
+        self.start_manual_if_needed();
         let mut state = self
             .state
             .lock()
@@ -5526,7 +8514,7 @@ impl SemanticPackWarm {
         loop {
             match &*state {
                 PackWarmState::Settled(state) => return state.clone(),
-                PackWarmState::Failed(_) => return None,
+                PackWarmState::Failed => return None,
                 _ => {
                     state = self
                         .settled
@@ -5539,7 +8527,14 @@ impl SemanticPackWarm {
 
     /// Publish the installed stage's interim activation: queries that awaited
     /// it proceed from here while the expensive stage keeps running.
-    fn publish_acquisition_pending(&self, state: Arc<WorkspacePackActivationState>) {
+    fn publish_acquisition_pending<'a>(
+        &self,
+        workspace: impl Into<SemanticModelActivationTransaction<'a>>,
+        state: Arc<WorkspacePackActivationState>,
+    ) {
+        let transaction = workspace.into();
+        transaction.begin_selection();
+
         debug_assert!(
             !state.pending_acquisitions.is_empty()
                 || state.shipped_pack_acquisition_pending.is_some(),
@@ -5548,16 +8543,34 @@ impl SemanticPackWarm {
         *self
             .state
             .lock()
-            .expect("semantic-pack warm mutex poisoned") = PackWarmState::AcquisitionPending(state);
+            .expect("semantic-pack warm mutex poisoned") =
+            PackWarmState::AcquisitionPending(Arc::clone(&state));
+        // Publish admission state before the owner wake that releases its waiters.
+        transaction.record_semantic_model_activation_progress(
+            SemanticModelWarmStage::AcquisitionPending,
+            &state.pending_acquisitions,
+            state.shipped_pack_acquisition_pending.as_deref(),
+        );
         self.settled.notify_all();
     }
 
-    fn begin_configured_activation(&self) {
+    fn begin_configured_activation<'a>(
+        &self,
+        workspace: impl Into<SemanticModelActivationTransaction<'a>>,
+    ) {
+        let transaction = workspace.into();
+        transaction.begin_selection();
+
         let mut state = self
             .state
             .lock()
             .expect("semantic-pack warm mutex poisoned");
         if let PackWarmState::AcquisitionPending(interim) = &*state {
+            transaction.record_semantic_model_activation_progress(
+                SemanticModelWarmStage::ActivatingConfiguredPacks,
+                &interim.pending_acquisitions,
+                interim.shipped_pack_acquisition_pending.as_deref(),
+            );
             *state = PackWarmState::ConfiguredPending(Arc::clone(interim));
         }
     }
@@ -5566,7 +8579,8 @@ impl SemanticPackWarm {
     fn publish_final(&self, state: Option<Arc<WorkspacePackActivationState>>) {
         drop(PackWarmPublication {
             warm: self,
-            outcome: PackWarmState::Settled(state),
+            owner: None,
+            outcome: Ok(state),
             candidate_queued: false,
         });
     }
@@ -5590,7 +8604,7 @@ impl SemanticPackWarm {
     fn publish_terminal(&self, state: PackWarmState, candidate_queued: bool) {
         assert!(matches!(
             state,
-            PackWarmState::Settled(_) | PackWarmState::Failed(_)
+            PackWarmState::Settled(_) | PackWarmState::Failed
         ));
         if let PackWarmState::Settled(Some(state)) = &state {
             debug_assert!(
@@ -5633,23 +8647,136 @@ impl SemanticPackWarm {
 }
 
 /// Owns terminal publication even when activation unwinds or returns early.
+#[cfg(test)]
 struct PackWarmPublication<'a> {
     warm: &'a SemanticPackWarm,
-    outcome: PackWarmState,
+    owner: Option<&'a SemanticModelActivationTransaction<'a>>,
+    outcome: Result<Option<Arc<WorkspacePackActivationState>>, String>,
     candidate_queued: bool,
 }
 
+#[cfg(test)]
 impl Drop for PackWarmPublication<'_> {
     fn drop(&mut self) {
-        self.warm.publish_terminal(
-            std::mem::replace(
-                &mut self.outcome,
-                PackWarmState::Failed(
-                    "semantic-pack warm worker exited without an outcome".to_owned(),
-                ),
-            ),
-            self.candidate_queued,
-        );
+        let state = match std::mem::replace(&mut self.outcome, Ok(None)) {
+            Ok(state) => PackWarmState::Settled(state),
+            Err(reason) => {
+                if let Some(owner) = self.owner {
+                    owner.record_semantic_model_activation_failure(reason);
+                }
+                PackWarmState::Failed
+            }
+        };
+        self.warm.publish_terminal(state, self.candidate_queued);
+    }
+}
+
+struct PackWarmExit<'a>(&'a SemanticPackWarm);
+impl Drop for PackWarmExit<'_> {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(hold) = self
+            .0
+            .hold
+            .as_ref()
+            .and_then(|hold| hold.before_exit.as_ref())
+        {
+            hold.park_until_released();
+        }
+        let state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.0.worker_exited.store(true, Ordering::Release);
+        self.0.settled.notify_all();
+        drop(state);
+        self.0.worker_exit.notify();
+        self.0.note_worker_exited();
+    }
+}
+
+fn selected_refresh_state(
+    transaction: &SemanticModelActivationTransaction<'_>,
+    metadata: crate::analyzer::packs_document::SelectedCatalogRefreshMetadata,
+) -> WorkspacePackActivationState {
+    let config = metadata.config.map(Arc::new);
+    let update_source = transaction.workspace().selected_catalog_capability();
+    let activation_failed = matches!(
+        metadata.activation_read.status(),
+        SemanticModelOverlayStatus::Unavailable { .. }
+    );
+    WorkspacePackActivationState {
+        update_source,
+        config,
+        ecosystems: metadata.ecosystems,
+        activation_failed,
+        jdk_alias_outcomes: metadata.jdk_alias_outcomes,
+        pending_acquisitions: metadata.pending_acquisitions,
+        shipped_pack_acquisition_pending: metadata.shipped_pack_acquisition_pending,
+        coverage: metadata.bootstrap.map(PinnedPackCoverage),
+    }
+}
+
+/// Setup before a producer pipeline is admitted still needs settlement. The
+/// consuming pipeline already settled its typed errors, including call-local
+/// refusals that restored a different owner Read.
+enum PackWarmActivationError {
+    Setup(String),
+    Settled(crate::analyzer::packs_document::WorkspaceActivationError),
+    SettledState(Box<WorkspacePackActivationState>),
+}
+impl From<String> for PackWarmActivationError {
+    fn from(error: String) -> Self {
+        Self::Setup(error)
+    }
+}
+
+fn settled_pack_warm_error_state(
+    transaction: &SemanticModelActivationTransaction<'_>,
+    config: Option<Arc<WorkspacePacksConfig>>,
+    error: crate::analyzer::packs_document::WorkspaceActivationError,
+) -> WorkspacePackActivationState {
+    let read = transaction.read();
+    eprintln!(
+        "semantic-pack activation attempt refused: {error}; call-local read: {:?}",
+        read.status()
+    );
+    let (pending_acquisitions, shipped_pack_acquisition_pending) = match read.status() {
+        SemanticModelOverlayStatus::Pending {
+            pending_acquisitions,
+            shipped_pack_acquisition,
+            ..
+        } => (
+            pending_acquisitions
+                .iter()
+                .flat_map(|pending| {
+                    // Read metadata was projected from this closed ecosystem table.
+                    crate::analyzer::DependencyPackEcosystem::ALL
+                        .iter()
+                        .copied()
+                        .filter(move |ecosystem| ecosystem.label() == pending.ecosystem)
+                        .map(move |ecosystem| {
+                            crate::analyzer::semantic_model::PendingDependencyPackAcquisition {
+                                ecosystem,
+                                dependency_id: pending.dependency_id.clone(),
+                            }
+                        })
+                })
+                .collect(),
+            shipped_pack_acquisition.clone(),
+        ),
+        _ => (vec![], None),
+    };
+    WorkspacePackActivationState {
+        config,
+        update_source: transaction.workspace().selected_catalog_capability(),
+        ecosystems: vec![],
+        activation_failed: true,
+        jdk_alias_outcomes: None,
+        pending_acquisitions,
+        shipped_pack_acquisition_pending,
+        coverage: None,
     }
 }
 
@@ -5657,110 +8784,620 @@ fn start_pack_warm_worker(
     warm: Arc<SemanticPackWarm>,
     project_root: PathBuf,
     analyzer: Arc<WorkspaceAnalyzer>,
+    expected_revision: u64,
     selected: Vec<crate::analyzer::DependencyPackEcosystem>,
+    default_only: bool,
 ) -> Result<std::thread::JoinHandle<()>, String> {
-    struct PublishWorkerExit(Arc<SemanticPackWarm>);
-    impl Drop for PublishWorkerExit {
-        fn drop(&mut self) {
-            #[cfg(test)]
-            if let Some(hold) = self
-                .0
-                .hold
-                .as_ref()
-                .and_then(|hold| hold.before_exit.as_ref())
-            {
-                hold.park_until_released();
-            }
-            let state = self
-                .0
-                .state
-                .lock()
-                .expect("semantic-pack warm mutex poisoned");
-            self.0.worker_exited.store(true, Ordering::Release);
-            self.0.settled.notify_all();
-            drop(state);
-            self.0.worker_exit.notify();
-            self.0.note_worker_exited();
-        }
-    }
     // Background work counts as activity for the idle heap release (#12661): taken before the spawn, held until the thread ends.
     let heap_activity = brokk_bifrost_core::heap_release::IdleHeapRelease::process().warm();
     std::thread::Builder::new()
         .name("bifrost-semantic-pack-warm".to_string())
         .spawn(move || {
-            let _exit = PublishWorkerExit(Arc::clone(&warm));
+            // Retire only after the terminal outcome and worker exit are published.
+            let _retire = crate::panic_retirement::RetireIfPanicking("semantic-pack warm worker");
+            let _exit = PackWarmExit(&warm);
             let _heap_activity = heap_activity;
-            let mut publication = Some(PackWarmPublication {
-                warm: &warm,
-                outcome: PackWarmState::Failed("semantic-pack warm worker panicked".to_owned()),
-                candidate_queued: false,
-            });
+            let _generation = enter_workspace_generation(&analyzer);
+            let final_published = std::cell::Cell::new(false);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 brokk_bifrost_analysis::analyzer::without_project_reads(|| {
+                    // Park before entering the transaction: the deterministic
+                    // race test lets an explicit selection win this interval.
                     #[cfg(test)]
                     if let Some(hold) = &warm.hold {
                         hold.park_until_released();
-                        if hold.panic_after_release {
-                            panic!("injected semantic-pack warm failure");
-                        }
                     }
-                    // The installed stage is what the query path awaits: catalog open
-                    // and the packs already installed for this workspace, with nothing
-                    // fetched, verified, extracted, or generated. Only when that stage
-                    // leaves acquisitions outstanding does the warm continue to the
-                    // full activation (issue #3401).
-                    let source_snapshot = analyzer;
-                    let documents_before =
-                        crate::revision_record::observe_pack_documents(&project_root).ok();
-                    let analyzer = source_snapshot.clone_for_pack_activation();
-                    let is_proper_subset = !selected.is_empty()
-                        && selected.len() < crate::analyzer::DependencyPackEcosystem::ALL.len();
-                    let installed = if is_proper_subset
-                        && analyzer.has_carried_stale_activation_covering(&selected)
+                    let source_snapshot = Arc::clone(&analyzer);
+                    // Construct the non-Send guard inside its worker. Both
+                    // producers make their selection decision under this lock.
+                    if warm.worker.is_closed()
+                        || source_snapshot.semantic_model_activation_revision() != expected_revision
                     {
-                        // A verified subset can reuse or replace the carried Full
-                        // activation. Keep the warm pending until it does so.
-                        activate_session_pack_stage(
-                            &project_root,
-                            &analyzer,
-                            |root, workspace, configured| {
-                                activate_configured_semantic_models_selected(
-                                    root, workspace, configured, &selected, None,
-                                )
-                                .map(InstalledPackStageOutcome::Settled)
-                            },
-                            InstalledPackStageOutcome::Settled,
+                        warm.publish_terminal(PackWarmState::Failed, false);
+                        source_snapshot.notify_semantic_model_candidate_stage();
+                        final_published.set(true);
+                        return None;
+                    }
+                    let selected_refresh = warm
+                        .selected_refresh
+                        .lock()
+                        .expect("selected refresh mutex poisoned")
+                        .take();
+                    let project = source_snapshot.analyzer().project();
+                    let documents_before =
+                        crate::revision_record::observe_project_pack_documents(project);
+                    let stable_documents = || {
+                        let before = documents_before.as_ref()?.as_ref().ok()?;
+                        let after =
+                            crate::revision_record::observe_project_pack_documents(project)?
+                                .ok()?;
+                        (before == &after).then_some(after.content)
+                    };
+                    // Open the workspace's one shared activation catalog handle
+                    // BEFORE entering with_workspace_activation_lock so
+                    // OwnerEntry never re-enters (#14705) and so a default
+                    // worker that already sees an explicit selection never
+                    // opens the ambient catalog.
+                    let needs_initial_open = !(selected_refresh.is_some()
+                        && source_snapshot.has_selected_catalog_source())
+                        && !(default_only && source_snapshot.has_selected_catalog_source());
+                    struct PreloadedInitialCatalog {
+                        configured: Option<ConfiguredSemanticModels>,
+                        packs_config: Option<WorkspacePacksConfig>,
+                        catalog: Option<Arc<SemanticPackCatalog>>,
+                    }
+                    let preloaded_initial = if needs_initial_open {
+                        Some(
+                            (|| -> Result<
+                                PreloadedInitialCatalog,
+                                (Option<Arc<WorkspacePacksConfig>>, String),
+                            > {
+                                let configured =
+                                    configured_semantic_models().map_err(|error| (None, error))?;
+                                let packs_config = load_workspace_packs_config_for_project(project)
+                                    .map_err(|error| {
+                                        (
+                                            None,
+                                            format!(
+                                                "failed to load workspace packs document: {error}"
+                                            ),
+                                        )
+                                    })?;
+                                let catalog = if configured_explicit_legacy(&configured) {
+                                    None
+                                } else {
+                                    Some(
+                                        workspace_activation_catalog(
+                                            &source_snapshot,
+                                            &project_root,
+                                            packs_config.as_ref(),
+                                        )
+                                        .map_err(|error| {
+                                            (packs_config.clone().map(Arc::new), error.to_string())
+                                        })?,
+                                    )
+                                };
+                                Ok(PreloadedInitialCatalog {
+                                    configured,
+                                    packs_config,
+                                    catalog,
+                                })
+                            })(),
                         )
                     } else {
-                        activate_session_pack_stage(
-                            &project_root,
-                            &analyzer,
-                            |root, workspace, configured| {
-                                activate_configured_semantic_models_installed_stage_selected(
-                                    root, workspace, configured, &selected,
-                                )
-                            },
-                            InstalledPackStageOutcome::Settled,
-                        )
+                        None
                     };
-                    let stable_documents = || {
-                        let after =
-                            crate::revision_record::observe_pack_documents(&project_root).ok()?;
-                        (documents_before.as_ref() == Some(&after)).then_some(after.content)
-                    };
-                    let analyzer = Arc::new(analyzer);
-                    let (search_analyzer, interim, outcome) = match installed {
-                        None => (analyzer, None, None),
-                        Some(InstalledPackStageOutcome::Settled(state)) => {
-                            (analyzer, None, Some(Arc::new(state)))
-                        }
-                        Some(InstalledPackStageOutcome::AcquisitionPending(
-                            state,
-                            discovery_handoff,
-                        )) => {
-                            // Queries may install the interim selection while
-                            // configured acquisition is in progress.
-                            let documents = stable_documents();
+                    enum WarmSourceRegistration {
+                        Register(RegisteredActivationSources),
+                        InvalidateIfReleaseChanged {
+                            release_selection: SemanticModelReleaseSelection,
+                            release_bundle_witness:
+                                Option<crate::analyzer::packs_document::ReleaseBundleWitness>,
+                        },
+                    }
+                    struct CompletedWarmActivation {
+                        activated: Arc<WorkspaceAnalyzer>,
+                        interim: Option<Arc<WorkspaceAnalyzer>>,
+                        outcome: Option<Arc<WorkspacePackActivationState>>,
+                        registration: Option<WarmSourceRegistration>,
+                        source_explicit_gen: u64,
+                    }
+                    let pre_lock_explicit_gen = source_snapshot.explicit_selection_generation();
+                    let completed = match with_workspace_activation_lock(
+                        &source_snapshot,
+                        Arc::new(PassThroughCurrentness),
+                        || -> Result<
+                            Option<CompletedWarmActivation>,
+                            crate::analyzer::packs_document::WorkspaceActivationError,
+                        > {
+                            #[cfg(not(test))]
+                            let source_transaction = source_snapshot
+                                .begin_semantic_model_activation_at_revision(expected_revision);
+                            #[cfg(test)]
+                            let source_transaction = source_snapshot
+                                .begin_semantic_model_activation_wait_for_test(
+                                    expected_revision,
+                                    || {
+                                        if let Some(observe) = &warm.gate_wait_observer {
+                                            observe();
+                                        }
+                                    },
+                                );
+                            if warm.worker.is_closed() {
+                                warm.publish_terminal(PackWarmState::Failed, false);
+                                final_published.set(true);
+                                return Ok(None);
+                            }
+                            if default_only
+                                && let Some(preserved) =
+                                    source_transaction.preserve_previous_selection()
+                            {
+                                warm.publish_terminal(
+                                    if preserved {
+                                        PackWarmState::Settled(None)
+                                    } else {
+                                        PackWarmState::Failed
+                                    },
+                                    false,
+                                );
+                                final_published.set(true);
+                                return Ok(None);
+                            }
+                            // Activate on an isolated clone so an uninstalled or
+                            // retired candidate leaves the installed source
+                            // snapshot, its leases, and its activation owner
+                            // untouched (#13570, #14377). Propagate the source
+                            // producer cancellation token so retirement or
+                            // invalidation of the source cancels candidate work
+                            // before catalog or store publication.
+                            let source_cancellation = source_transaction.cancellation();
+                            let source_explicit_gen =
+                                source_snapshot.explicit_selection_generation();
+                            let activated = Arc::new(source_snapshot.clone_for_pack_activation());
+                            let candidate_revision = activated.semantic_model_activation_revision();
+                            let transaction = activated
+                                .begin_semantic_model_activation_with_parent_cancellation(
+                                    candidate_revision,
+                                    &source_cancellation,
+                                );
+                            let produced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || {
+                                    #[cfg(test)]
+                                    if warm
+                                        .hold
+                                        .as_ref()
+                                        .is_some_and(|hold| hold.panic_after_release)
+                                    {
+                                        panic!("injected semantic-pack warm failure");
+                                    }
+                                    let is_proper_subset = !selected.is_empty()
+                                        && selected.len()
+                                            < crate::analyzer::DependencyPackEcosystem::ALL.len();
+                                    let mut failure_config = None;
+                                    let mut initial_registration: Option<(
+                                        Option<Arc<WorkspacePacksConfig>>,
+                                        bool,
+                                    )> = None;
+                                    let mut final_activated = Arc::clone(&activated);
+                                    let mut interim_snapshot: Option<Arc<WorkspaceAnalyzer>> = None;
+                                    let result = (|| -> Result<
+                                        (
+                                            WorkspacePackActivationState,
+                                            Option<WarmSourceRegistration>,
+                                        ),
+                                        PackWarmActivationError,
+                                    > {
+                                        let prepared = if let Some(refresh) = selected_refresh
+                                            && activated.has_selected_catalog_source()
+                                        {
+                                            transaction
+                                                .prepare_selected_catalog_source(
+                                                    refresh.selected.as_deref(),
+                                                    refresh.previous_capability.as_deref(),
+                                                )
+                                                .map_err(PackWarmActivationError::Settled)?
+                                        } else {
+                                            let (configured, packs_config, catalog) =
+                                                match preloaded_initial {
+                                                    Some(Ok(loaded)) => (
+                                                        loaded.configured,
+                                                        loaded.packs_config,
+                                                        loaded.catalog,
+                                                    ),
+                                                    Some(Err((cfg, error))) => {
+                                                        failure_config = cfg;
+                                                        return Err(
+                                                            PackWarmActivationError::Setup(error),
+                                                        );
+                                                    }
+                                                    None => {
+                                                        let configured =
+                                                            configured_semantic_models()?;
+                                                        let packs_config =
+                                                            load_workspace_packs_config_for_project(
+                                                                project,
+                                                            )
+                                                            .map_err(|error| {
+                                                                format!(
+                                                                    "failed to load workspace packs document: {error}"
+                                                                )
+                                                            })?;
+                                                        failure_config =
+                                                            packs_config.clone().map(Arc::new);
+                                                        let catalog = if configured_explicit_legacy(
+                                                            &configured,
+                                                        ) {
+                                                            None
+                                                        } else {
+                                                            let opened =
+                                                                open_workspace_semantic_pack_catalog(
+                                                                    &activated,
+                                                                    &project_root,
+                                                                    packs_config.as_ref(),
+                                                                    CatalogOpenMode::ReadWrite,
+                                                                    CatalogOptions::default(),
+                                                                )
+                                                                .map_err(|error| {
+                                                                    error.to_string()
+                                                                })?;
+                                                            Some(Arc::new(opened))
+                                                        };
+                                                        (configured, packs_config, catalog)
+                                                    }
+                                                };
+                                            failure_config = packs_config.clone().map(Arc::new);
+                                            if configured_explicit_legacy(&configured) {
+                                                // The explicit legacy route retains its direct full helper.
+                                                let state = if let Some(pending) =
+                                                    shipped_semantic_packs_pending()
+                                                {
+                                                    let documents = stable_documents();
+                                                    *warm
+                                                        .installed_snapshot
+                                                        .lock()
+                                                        .expect("semantic-pack snapshot mutex poisoned") =
+                                                        Some((
+                                                            Arc::downgrade(&source_snapshot),
+                                                            Arc::clone(&activated),
+                                                            documents,
+                                                            source_explicit_gen,
+                                                        ));
+                                                    interim_snapshot = Some(Arc::clone(&activated));
+                                                    warm.publish_acquisition_pending(
+                                                        &transaction,
+                                                        Arc::new(WorkspacePackActivationState {
+                                                            update_source: None,
+                                                            config: packs_config
+                                                                .clone()
+                                                                .map(Arc::new),
+                                                            ecosystems: vec![],
+                                                            activation_failed: false,
+                                                            jdk_alias_outcomes: None,
+                                                            pending_acquisitions: vec![],
+                                                            shipped_pack_acquisition_pending: Some(
+                                                                pending,
+                                                            ),
+                                                            coverage: None,
+                                                        }),
+                                                    );
+                                                    source_snapshot
+                                                        .notify_semantic_model_candidate_stage();
+                                                    // Complete legacy activation on a separate
+                                                    // clone so an installed interim snapshot keeps
+                                                    // its own publication untouched (#13570).
+                                                    let acquired = Arc::new(
+                                                        activated.clone_for_pack_activation(),
+                                                    );
+                                                    let acquired_tx = acquired
+                                                        .begin_semantic_model_activation_with_parent_cancellation(
+                                                            acquired
+                                                                .semantic_model_activation_revision(),
+                                                            &source_cancellation,
+                                                        );
+                                                    final_activated = Arc::clone(&acquired);
+                                                    activate_legacy_configured_semantic_models(
+                                                        &project_root,
+                                                        &acquired_tx,
+                                                        configured,
+                                                        packs_config.map(Arc::new),
+                                                    )
+                                                    .map_err(|error| {
+                                                        PackWarmActivationError::SettledState(
+                                                            Box::new(
+                                                                WorkspacePackActivationState::unavailable(
+                                                                    &acquired_tx,
+                                                                    failure_config.clone(),
+                                                                    vec![],
+                                                                    error,
+                                                                ),
+                                                            ),
+                                                        )
+                                                    })?
+                                                } else {
+                                                    activate_legacy_configured_semantic_models(
+                                                        &project_root,
+                                                        &transaction,
+                                                        configured,
+                                                        packs_config.map(Arc::new),
+                                                    )
+                                                    .map_err(PackWarmActivationError::Setup)?
+                                                };
+                                                return Ok((state, None));
+                                            }
+                                            let workspace_models = configured
+                                                .as_ref()
+                                                .is_some_and(|configured| {
+                                                    configured.workspace_models
+                                                });
+                                            initial_registration = Some((
+                                                packs_config.clone().map(Arc::new),
+                                                workspace_models,
+                                            ));
+                                            let catalog = catalog.expect(
+                                                "non-legacy initial activation opened catalog",
+                                            );
+                                            transaction
+                                                .prepare_initial_catalog_source(
+                                                    catalog,
+                                                    &workspace_activation_config(&activated),
+                                                    WorkspaceActivationSources {
+                                                        catalog_root: &project_root,
+                                                        workspace_model_root: workspace_models
+                                                            .then_some(project_root.as_path()),
+                                                        config: packs_config.as_ref(),
+                                                        intrinsic_shipped_models: true,
+                                                    },
+                                                    (!crate::analyzer::DependencyPackEcosystem::ALL
+                                                        .iter()
+                                                        .all(|ecosystem| {
+                                                            selected.contains(ecosystem)
+                                                        }))
+                                                    .then_some(selected.as_slice()),
+                                                )
+                                                .map_err(PackWarmActivationError::Settled)?
+                                        };
+                                        failure_config = prepared.config().map(Arc::new);
+                                        let completed = if is_proper_subset
+                                            && activated
+                                                .has_carried_stale_activation_covering(&selected)
+                                        {
+                                            // A carried stale activation covers these ecosystems, so
+                                            // running the interim installed stage would wipe it and
+                                            // force an unnecessary overlay rebuild (#14705). Go
+                                            // straight to the configured stage so Tier 1/Tier 2 can
+                                            // reuse the carried activation, keeping the warm Pending
+                                            // until discovery publishes dependency evidence (#9840).
+                                            prepared
+                                                .complete_directly()
+                                                .map_err(PackWarmActivationError::Settled)?
+                                        } else {
+                                            let installed = {
+                                                let _scope = profiling::scope(
+                                                    "semantic_pack.activate_installed",
+                                                );
+                                                prepared
+                                                    .install()
+                                                    .map_err(PackWarmActivationError::Settled)?
+                                            };
+                                            #[cfg(test)]
+                                            if let Some(hold) = &warm.hold {
+                                                *hold.installed_catalog_root.lock().unwrap() =
+                                                    Some(installed.catalog().root().to_owned());
+                                            }
+                                            let requires_completion =
+                                                installed.requires_completion();
+                                            if requires_completion {
+                                                // Queries may install the interim selection while
+                                                // configured acquisition is in progress. Complete
+                                                // the configured stage on a separate clone so an
+                                                // installed interim snapshot keeps its own
+                                                // publication untouched (#13570).
+                                                let documents = stable_documents();
+                                                *warm
+                                                    .installed_snapshot
+                                                    .lock()
+                                                    .expect("semantic-pack snapshot mutex poisoned") =
+                                                    Some((
+                                                        Arc::downgrade(&source_snapshot),
+                                                        Arc::clone(&activated),
+                                                        documents,
+                                                        source_explicit_gen,
+                                                    ));
+                                                interim_snapshot = Some(Arc::clone(&activated));
+                                                let interim = selected_refresh_state(
+                                                    &transaction,
+                                                    installed.metadata(),
+                                                );
+                                                warm.publish_acquisition_pending(
+                                                    &transaction,
+                                                    Arc::new(interim),
+                                                );
+                                                source_snapshot
+                                                    .notify_semantic_model_candidate_stage();
+                                                #[cfg(test)]
+                                                if let Some(hold) = &warm.hold {
+                                                    hold.park_expensive_stage_until_released();
+                                                }
+                                                warm.begin_configured_activation(&transaction);
+                                                let _configured_scope = profiling::scope(
+                                                    "semantic_pack.activate_configured",
+                                                );
+                                                let acquired = Arc::new(
+                                                    activated.clone_for_pack_activation(),
+                                                );
+                                                let acquired_tx = acquired
+                                                    .begin_semantic_model_activation_with_parent_cancellation(
+                                                        acquired
+                                                            .semantic_model_activation_revision(),
+                                                        &source_cancellation,
+                                                    );
+                                                final_activated = Arc::clone(&acquired);
+                                                installed.complete_on(&acquired_tx).map_err(
+                                                    |error| {
+                                                        PackWarmActivationError::SettledState(
+                                                            Box::new(settled_pack_warm_error_state(
+                                                                &acquired_tx,
+                                                                failure_config.clone(),
+                                                                error,
+                                                            )),
+                                                        )
+                                                    },
+                                                )?
+                                            } else {
+                                                installed
+                                                    .complete()
+                                                    .map_err(PackWarmActivationError::Settled)?
+                                            }
+                                        };
+                                        let registration = if completed.activation.is_some() {
+                                            if crate::analyzer::DependencyPackEcosystem::ALL
+                                                .iter()
+                                                .all(|ecosystem| selected.contains(ecosystem))
+                                            {
+                                                initial_registration.map(
+                                                    |(config, workspace_models)| {
+                                                        let additional_evidence = if crate::analyzer::packs_document::semantic_model_catalog_bootstrap_configured() {
+                                                            shipped_model_evidence(&final_activated)
+                                                        } else {
+                                                            Vec::new()
+                                                        };
+                                                        WarmSourceRegistration::Register(
+                                                            RegisteredActivationSources {
+                                                                catalog_root: project_root.clone(),
+                                                                config,
+                                                                workspace_model_root:
+                                                                    workspace_models.then(|| {
+                                                                        project_root.clone()
+                                                                    }),
+                                                                additional_evidence,
+                                                                release_selection: completed
+                                                                    .metadata
+                                                                    .release_selection
+                                                                    .clone(),
+                                                                release_bundle_witness: completed
+                                                                    .metadata
+                                                                    .release_bundle_witness
+                                                                    .clone(),
+                                                            },
+                                                        )
+                                                    },
+                                                )
+                                            } else {
+                                                Some(
+                                                    WarmSourceRegistration::InvalidateIfReleaseChanged {
+                                                        release_selection: completed
+                                                            .metadata
+                                                            .release_selection
+                                                            .clone(),
+                                                        release_bundle_witness: completed
+                                                            .metadata
+                                                            .release_bundle_witness
+                                                            .clone(),
+                                                    },
+                                                )
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        let mut state = selected_refresh_state(
+                                            &transaction,
+                                            completed.metadata,
+                                        );
+                                        state.update_source =
+                                            final_activated.selected_catalog_capability();
+                                        Ok((state, registration))
+                                    })();
+                                    let (outcome, registration) = match result {
+                                        Ok((state, registration)) => {
+                                            (Some(Arc::new(state)), registration)
+                                        }
+                                        Err(PackWarmActivationError::SettledState(state)) => {
+                                            (Some(Arc::new(*state)), None)
+                                        }
+                                        Err(PackWarmActivationError::Settled(error)) => {
+                                            let mut state = settled_pack_warm_error_state(
+                                                &transaction,
+                                                failure_config,
+                                                error,
+                                            );
+                                            state.update_source =
+                                                final_activated.selected_catalog_capability();
+                                            (Some(Arc::new(state)), None)
+                                        }
+                                        Err(PackWarmActivationError::Setup(error)) => {
+                                            let mut state =
+                                                WorkspacePackActivationState::unavailable(
+                                                    &transaction,
+                                                    failure_config,
+                                                    vec![],
+                                                    error,
+                                                );
+                                            state.update_source =
+                                                final_activated.selected_catalog_capability();
+                                            (Some(Arc::new(state)), None)
+                                        }
+                                    };
+                                    (final_activated, interim_snapshot, outcome, registration)
+                                },
+                            ));
+                            let (final_activated, interim, outcome, registration) = match produced {
+                                Ok(value) => value,
+                                Err(payload) => {
+                                    let message = format!(
+                                        "semantic-pack warm worker panicked: {}",
+                                        brokk_bifrost_core::panic_report::panic_payload_message(
+                                            payload.as_ref()
+                                        ),
+                                    );
+                                    transaction
+                                        .record_semantic_model_activation_failure(message.clone());
+                                    source_transaction
+                                        .record_semantic_model_activation_failure(message);
+                                    let queued = warm.installed_snapshot.lock().ok();
+                                    let candidate_queued =
+                                        queued.as_deref().is_some_and(Option::is_some);
+                                    warm.publish_terminal(PackWarmState::Failed, candidate_queued);
+                                    drop(queued);
+                                    source_snapshot.notify_semantic_model_candidate_stage();
+                                    final_published.set(true);
+                                    drop(transaction);
+                                    drop(source_transaction);
+                                    std::panic::resume_unwind(payload);
+                                }
+                            };
+                            drop(transaction);
+                            drop(source_transaction);
+                            if source_cancellation.is_cancelled() {
+                                let queued = warm.installed_snapshot.lock().ok();
+                                let candidate_queued =
+                                    queued.as_deref().is_some_and(Option::is_some);
+                                warm.publish_terminal(PackWarmState::Failed, candidate_queued);
+                                drop(queued);
+                                source_snapshot.notify_semantic_model_candidate_stage();
+                                final_published.set(true);
+                                return Ok(None);
+                            }
+                            Ok(Some(CompletedWarmActivation {
+                                activated: final_activated,
+                                interim,
+                                outcome,
+                                registration,
+                                source_explicit_gen,
+                            }))
+                        },
+                    ) {
+                        Ok(completed) => completed,
+                        Err(error) => {
+                            let activated = Arc::new(source_snapshot.clone_for_pack_activation());
+                            let transaction = activated.begin_semantic_model_activation_at_revision(
+                                activated.semantic_model_activation_revision(),
+                            );
+                            if transaction.previous_read().is_none() {
+                                transaction.record_semantic_model_activation_failure(
+                                    error.to_string(),
+                                );
+                            }
+                            drop(transaction);
                             {
                                 let mut queued = warm
                                     .installed_snapshot
@@ -5768,87 +9405,157 @@ fn start_pack_warm_worker(
                                     .expect("semantic-pack snapshot mutex poisoned");
                                 *queued = Some((
                                     Arc::downgrade(&source_snapshot),
-                                    Arc::clone(&analyzer),
-                                    documents,
+                                    Arc::clone(&activated),
+                                    None,
+                                    pre_lock_explicit_gen,
                                 ));
-                                publication
-                                    .as_mut()
-                                    .expect("worker owns publication")
-                                    .candidate_queued = true;
-                                warm.publish_acquisition_pending(Arc::new(state));
+                                warm.publish_terminal(PackWarmState::Failed, true);
                             }
-                            #[cfg(test)]
-                            if let Some(hold) = &warm.hold {
-                                hold.park_expensive_stage_until_released();
-                            }
-                            warm.begin_configured_activation();
-                            let mut discovery_handoff = Some(discovery_handoff);
-                            let acquired = analyzer.clone_for_pack_activation();
-                            let outcome = activate_session_pack_stage(
-                                &project_root,
-                                &acquired,
-                                |root, workspace, configured| {
-                                    activate_configured_semantic_models_selected(
-                                        root,
-                                        workspace,
-                                        configured,
-                                        &selected,
-                                        discovery_handoff
-                                            .take()
-                                            .expect("configured stage runs once"),
-                                    )
-                                },
-                                |state| state,
-                            )
-                            .map(Arc::new);
-                            (Arc::new(acquired), Some(analyzer), outcome)
+                            source_snapshot.notify_semantic_model_candidate_stage();
+                            final_published.set(true);
+                            None
                         }
                     };
+                    let CompletedWarmActivation {
+                        activated,
+                        interim,
+                        outcome,
+                        registration,
+                        source_explicit_gen,
+                    } = completed?;
+                    if source_snapshot.explicit_selection_generation() != source_explicit_gen {
+                        let queued = warm.installed_snapshot.lock().ok();
+                        let candidate_queued = queued.as_deref().is_some_and(Option::is_some);
+                        warm.publish_terminal(PackWarmState::Failed, candidate_queued);
+                        drop(queued);
+                        source_snapshot.notify_semantic_model_candidate_stage();
+                        final_published.set(true);
+                        return None;
+                    }
+                    match registration {
+                        Some(WarmSourceRegistration::Register(registration)) => {
+                            if let Err(error) =
+                                register_workspace_activation_sources(&activated, registration)
+                            {
+                                tracing::warn!(%error, "failed to register workspace activation sources");
+                            }
+                        }
+                        Some(WarmSourceRegistration::InvalidateIfReleaseChanged {
+                            release_selection,
+                            release_bundle_witness,
+                        }) => {
+                            if let Err(error) =
+                                invalidate_registered_workspace_activation_sources_if_release_changed(
+                                    &activated,
+                                    &release_selection,
+                                    release_bundle_witness.as_ref(),
+                                )
+                            {
+                                tracing::warn!(%error, "failed to invalidate registered workspace activation sources");
+                            }
+                        }
+                        None => {}
+                    }
                     let preceding_stage = interim.as_ref().unwrap_or(&source_snapshot);
+                    // Queue the finished candidate before publishing its terminal
+                    // phase so any settler or query observing Settled sees it.
                     let documents = stable_documents();
                     {
                         let mut queued = warm
                             .installed_snapshot
                             .lock()
                             .expect("semantic-pack snapshot mutex poisoned");
-                        let install_source = if queued.is_some() {
-                            &source_snapshot
+                        let (install_source, expected_explicit_gen) = if queued.is_some() {
+                            (&source_snapshot, source_explicit_gen)
+                        } else if let Some(interim) = interim.as_ref() {
+                            (interim, 0)
                         } else {
-                            preceding_stage
+                            (&source_snapshot, source_explicit_gen)
                         };
-                        // Configured activation can publish models without
-                        // changing a persisted revision. Publish its candidate
-                        // and terminal phase before a settler takes the queue.
                         *queued = Some((
                             Arc::downgrade(install_source),
-                            Arc::clone(&search_analyzer),
+                            Arc::clone(&activated),
                             documents,
+                            expected_explicit_gen,
                         ));
-                        let mut completed = publication.take().expect("worker owns publication");
-                        completed.candidate_queued = true;
-                        completed.outcome = PackWarmState::Settled(outcome);
-                        drop(completed);
+                        warm.publish_terminal(PackWarmState::Settled(outcome), true);
                     }
-                    // The final activation is already visible as Ready. Reuse this
-                    // worker for optional warming; requests join its normal fill.
+                    source_snapshot.notify_semantic_model_candidate_stage();
+                    final_published.set(true);
+                    #[cfg(test)]
+                    if let Some(hold) = &warm.hold {
+                        hold.park_models_observation_until_released();
+                    }
+                    // Decide whether the final activation published a distinct
+                    // model set before releasing the replaced stage snapshots,
+                    // so their retained budget charges drop before optional
+                    // search warm-up runs (#16495). The worker has no
+                    // requester, so this comparison observes without recording
+                    // a Models read (or a pending publication's
+                    // incompleteness) onto an active request ledger (#17505).
+                    let activated_snapshot = activated
+                        .analyzer()
+                        .peek_active_semantic_model_snapshot();
+                    let should_prefill = activated_snapshot.as_ref().is_some_and(|snapshot| {
+                        preceding_stage
+                            .analyzer()
+                            .peek_active_semantic_model_snapshot()
+                            .is_none_or(|prior| {
+                                !Arc::ptr_eq(prior.active_models(), snapshot.active_models())
+                            })
+                    });
+                    drop(interim);
+                    drop(source_snapshot);
+                    Some((should_prefill, activated, activated_snapshot))
+                })
+            }));
+            let prefill = match result {
+                Ok(prefill) => prefill,
+                Err(payload) => {
+                    if !final_published.get() {
+                        // Covers failures before a transaction could be created.
+                        // Recheck under the lock and never replace a newer result.
+                        let transaction =
+                            analyzer.begin_semantic_model_activation_at_revision(expected_revision);
+                        if transaction.previous_read().is_none() {
+                            transaction.record_semantic_model_activation_failure(format!(
+                                "semantic-pack warm worker panicked: {}",
+                                brokk_bifrost_core::panic_report::panic_payload_message(
+                                    payload.as_ref()
+                                ),
+                            ));
+                        }
+                        // Foreground settlement may already have consumed the interim
+                        // candidate. Publish its current presence with the queue locked,
+                        // without double-panicking if the same unwind poisoned that mutex.
+                        let queued = warm.installed_snapshot.lock().ok();
+                        let candidate_queued = queued.as_deref().is_some_and(Option::is_some);
+                        warm.publish_terminal(PackWarmState::Failed, candidate_queued);
+                        drop(queued);
+                        analyzer.notify_semantic_model_candidate_stage();
+                    }
+                    std::panic::resume_unwind(payload);
+                }
+            };
+            // Release the outer source-snapshot handle too so no replaced
+            // snapshot or retained charge survives across optional search warm-up (#16495).
+            drop(analyzer);
+            if let Some((should_prefill, activated, activated_snapshot)) = prefill {
+                brokk_bifrost_analysis::analyzer::without_project_reads(|| {
+                    // Optional search prefill must not hold up another producer.
                     let search_warm_started = Instant::now();
                     if std::env::var_os("BIFROST_TIMING").is_some() {
                         eprintln!("semantic-pack search warm-up started");
                     }
-                    if let Some(snapshot) =
-                        search_analyzer.analyzer().active_semantic_model_snapshot()
-                        // An unsuccessful activation can carry the preceding
-                        // publication. Leave the preceding stage's model
-                        // backing alone when the active selection is shared.
-                        && preceding_stage
-                            .analyzer()
-                            .active_semantic_model_snapshot()
-                            .is_none_or(|prior| {
-                                !Arc::ptr_eq(prior.active_models(), snapshot.active_models())
-                            })
+                    #[cfg(test)]
+                    if let Some(hold) = &warm.hold {
+                        hold.park_search_warm_until_released();
+                    }
+                    if should_prefill
+                        && let Some(snapshot) = activated_snapshot
                         && let Some(overlay) = snapshot.semantic_model_overlay()
                         && let Err(error) = overlay.prefill_search_inputs(
-                            search_analyzer.analyzer(),
+                            activated.analyzer(),
                             &warm.search_warm_cancellation,
                         )
                         && !warm.search_warm_cancellation.is_cancelled()
@@ -5862,23 +9569,7 @@ fn start_pack_warm_worker(
                             warm.search_warm_cancellation.is_cancelled()
                         );
                     }
-                })
-            }));
-            if let Err(payload) = result {
-                if let Some(mut failed) = publication.take() {
-                    // Foreground settlement may already have consumed the interim
-                    // candidate. Publish its current presence with the queue locked,
-                    // without double-panicking if the same unwind poisoned that mutex.
-                    let queued = warm.installed_snapshot.lock().ok();
-                    failed.candidate_queued = queued.as_deref().is_some_and(Option::is_some);
-                    failed.outcome = PackWarmState::Failed(format!(
-                        "semantic-pack warm worker panicked: {}",
-                        brokk_bifrost_core::panic_report::panic_payload_message(payload.as_ref()),
-                    ));
-                    drop(failed);
-                    drop(queued);
-                }
-                std::panic::resume_unwind(payload);
+                });
             }
         })
         .map_err(|error| format!("Failed to spawn semantic-pack warm thread: {error}"))
@@ -5899,6 +9590,7 @@ const PACK_WARM_TEST_HANG_GUARD: Duration = Duration::from_secs(180);
 /// Test-only latch that parks a semantic-pack warm before it starts.
 #[cfg(test)]
 struct PackWarmHold {
+    installed_catalog_root: Mutex<Option<PathBuf>>,
     released: Mutex<bool>,
     progress: Condvar,
     worker_parked: Mutex<bool>,
@@ -5913,7 +9605,69 @@ struct PackWarmHold {
     /// expensive acquisition stage, so a test can observe a query answered
     /// against the interim activation with production still outstanding.
     expensive_stage: Option<Arc<ExpensiveStageHold>>,
+    /// When set, parks the warm worker after settlement and before its
+    /// post-settlement model observation, so a test can attach a request
+    /// ledger while that observation runs.
+    before_models_observation: Option<Arc<SearchWarmHold>>,
+    /// When set, parks the warm worker deterministically after settlement and
+    /// after dropping replaced stage snapshots, right before search warm-up.
+    before_search_warm: Option<Arc<SearchWarmHold>>,
     before_exit: Option<Arc<ExpensiveStageHold>>,
+}
+
+/// Deterministic barrier for the optional post-settlement search warm-up stage.
+#[cfg(test)]
+struct SearchWarmHold {
+    parked: Mutex<bool>,
+    parked_changed: Condvar,
+    released: Mutex<bool>,
+    progress: Condvar,
+}
+
+#[cfg(test)]
+impl SearchWarmHold {
+    fn new() -> Self {
+        let (released, progress) = new_release_latch();
+        Self {
+            parked: Mutex::new(false),
+            parked_changed: Condvar::new(),
+            released,
+            progress,
+        }
+    }
+
+    fn park_until_released(&self) {
+        *self
+            .parked
+            .lock()
+            .expect("search-warm parked mutex poisoned") = true;
+        self.parked_changed.notify_all();
+        park_on_release(
+            &self.released,
+            &self.progress,
+            "search-warm hold mutex poisoned",
+        );
+    }
+
+    fn wait_until_parked(&self, stage: &str) {
+        let state = self
+            .parked
+            .lock()
+            .expect("search-warm parked mutex poisoned");
+        let (state, _) = self
+            .parked_changed
+            .wait_timeout_while(state, PACK_WARM_TEST_HANG_GUARD, |state| !*state)
+            .expect("search-warm parked mutex poisoned while waiting");
+        assert!(*state, "semantic-pack warm worker did not reach {stage}");
+    }
+
+    fn release(&self) {
+        release_latch(
+            &self.released,
+            &self.progress,
+            "search-warm hold mutex poisoned",
+        );
+    }
 }
 
 /// The second latch of a [`PackWarmHold`]: parks the warm's expensive stage.
@@ -5971,6 +9725,7 @@ impl PackWarmHold {
     fn new() -> Self {
         let (released, progress) = new_release_latch();
         Self {
+            installed_catalog_root: Mutex::new(None),
             released,
             progress,
             worker_parked: Mutex::new(false),
@@ -5980,6 +9735,8 @@ impl PackWarmHold {
             panic_after_release: false,
             settle_in_background: false,
             expensive_stage: None,
+            before_models_observation: None,
+            before_search_warm: None,
             before_exit: None,
         }
     }
@@ -6019,6 +9776,18 @@ impl PackWarmHold {
         }
     }
 
+    fn park_search_warm_until_released(&self) {
+        if let Some(search_warm) = &self.before_search_warm {
+            search_warm.park_until_released();
+        }
+    }
+
+    fn park_models_observation_until_released(&self) {
+        if let Some(hold) = &self.before_models_observation {
+            hold.park_until_released();
+        }
+    }
+
     fn release(&self) {
         release_latch(
             &self.released,
@@ -6031,6 +9800,12 @@ impl PackWarmHold {
         self.release();
         if let Some(expensive_stage) = &self.expensive_stage {
             expensive_stage.release();
+        }
+        if let Some(hold) = &self.before_models_observation {
+            hold.release();
+        }
+        if let Some(before_search_warm) = &self.before_search_warm {
+            before_search_warm.release();
         }
         if let Some(before_exit) = &self.before_exit {
             before_exit.release();
@@ -6083,60 +9858,15 @@ impl Drop for ReleasePackWarmOnDrop {
     }
 }
 
-struct WorkspaceSession {
-    #[cfg(test)]
-    snapshot_publications: u64,
-    /// Assigned only through [`WorkspaceSession::publish`] and
-    /// [`WorkspaceSession::publish_settled`], which keep `revision` true to it.
-    snapshot: Arc<WorkspaceAnalyzer>,
-    /// The commit `snapshot` was built from, when its build could be bound to
-    /// one (#15006). Every publication that is not a clean build or a
-    /// successful `update_to_revision` clears it.
-    revision: Option<crate::revision_record::RecordedRevision>,
-    /// Whether builds of this session capture a revision: only sessions that
-    /// can serve `update_to_revision` (Manual update mode) pay the capture.
-    records_revisions: bool,
-    document_root: Arc<WorkspaceRoot>,
-    /// Read through [`WorkspaceSession::pack_activation`]; the warm is settled
-    /// for a synchronously assembled session and may still be running for a
-    /// deferred one.
-    semantic_packs: Arc<SemanticPackWarm>,
-    /// Warms a pack refresh replaced while their workers were still running.
-    /// Their results can no longer match `semantic_packs`, so they are never
-    /// published, but each worker owns an analyzer clone and is joined when the
-    /// session drops.
-    retired_pack_warms: Vec<Arc<SemanticPackWarm>>,
-    refresh: PackRefresh,
-    /// While a retired activation is being replaced, queries can still use
-    /// the installed source selection with packs reported as pending.
-    recovering_pack_install: bool,
-    /// A generation cutover observed while installing packs must not turn a
-    /// later query's stale-source error into an implicit manual refresh.
-    pack_candidate_lost_generation: bool,
-    pack_settler: Option<PackSettler>,
-    pack_install_failure: Option<PackInstallFailure>,
-    watcher: SessionWatcher,
-    /// Drained source events remain an obligation until their replacement is
-    /// installed; a transient lease write must not consume the only event.
-    pending_changes: crate::project_watcher::ChangeDelta,
-    usage_index_warm: Option<JoinHandle<()>>,
-    index_warmer: Arc<IndexWarmer>,
-    /// The revisions the snapshot selected before the latest fence (an update
-    /// that publishes the next revision), held against cache collection so a
-    /// request still reading the replaced snapshot keeps them (#13570). The
-    /// next fence replaces them and the session's end releases them.
-    fence_pins: Vec<crate::analyzer::store::RevisionPin>,
-    /// The revisions the current snapshot selects, held for as long as it is
-    /// current, so collection can never retire a revision a live session
-    /// uses. A fence pins the new current, then moves these into `fence_pins`.
-    current_pins: Vec<crate::analyzer::store::RevisionPin>,
-    /// Hosted resident server only (#15007): set when JDK verification finds
-    /// its observation stale after readiness. The next foreground writer
-    /// drains it and refreshes the JVM activation before it returns, instead
-    /// of a background dispatcher publishing while a read runs.
-    hosted_jvm_refresh: Option<Arc<AtomicBool>>,
-    // Last field: the slot outlives every session-owned worker and snapshot.
-    lifetime: Option<Arc<WorkspaceLifetime>>,
+pub(super) struct PendingRecovery {
+    fence: Box<dyn brokk_bifrost_analysis::analyzer::workspace::PendingCandidateFence>,
+    failure: SearchToolsServiceError,
+}
+
+enum RefreshSnapshot {
+    Built(crate::analyzer::workspace::SpeculativeWorkspaceUpdate),
+    ListingFailed(crate::analyzer::workspace::SpeculativeWorkspaceUpdate),
+    Rebuilt(WorkspaceAnalyzer),
 }
 
 /// What one update fence built, not yet published (#15006).
@@ -6146,20 +9876,33 @@ enum FenceCandidate {
     Unchanged {
         certification: brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation,
     },
-    /// A whole rebuild.
-    Full(Arc<WorkspaceAnalyzer>),
+    /// A whole rebuild, uncommitted until published.
+    Full {
+        snapshot: crate::analyzer::workspace::SpeculativeWorkspaceUpdate,
+    },
     /// An incremental successor over `changed` (empty when only the listing
-    /// moved).
+    /// moved), uncommitted until published.
     Incremental {
-        snapshot: Arc<WorkspaceAnalyzer>,
+        snapshot: crate::analyzer::workspace::SpeculativeWorkspaceUpdate,
         changed: BTreeSet<ProjectFile>,
     },
 }
 
+impl FenceCandidate {
+    fn workspace<'a>(&'a self, current: &'a WorkspaceAnalyzer) -> &'a WorkspaceAnalyzer {
+        match self {
+            Self::Unchanged { .. } => current,
+            Self::Full { snapshot, .. } => snapshot.workspace(),
+            Self::Incremental { snapshot, .. } => snapshot.workspace(),
+        }
+    }
+}
 /// A pack refresh that could not start because the current warm's worker had
 /// not exited. `settle_pack_stage` starts it once the worker is reaped. A whole
-/// refresh absorbs any later ecosystem refresh; the stale ecosystems are read
-/// from the snapshot when the refresh starts, so none are stored here.
+/// refresh absorbs any later ecosystem refresh; explicit non-manifest ecosystem
+/// refreshes (e.g. JVM toolchain verification) record their ecosystems on the
+/// session so they are merged with `stale_dependency_ecosystems()` when the
+/// deferred refresh starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PackRefresh {
     Idle,
@@ -6172,16 +9915,63 @@ enum SessionWatcher {
     Active(Box<ProjectChangeWatcher>),
 }
 
+/// Resolution-capable tools used to determine hosted resident preparation.
+/// Query, policy, explanation, and flow dispatch early and have their own gates;
+/// RQL decides from the query plan whether resolution is actually needed.
+pub(crate) fn tool_requires_resolution(name: &str) -> bool {
+    matches!(
+        name,
+        "run_policy"
+            | "explain_policy"
+            | "flow_query"
+            | "query_code"
+            | "lsp"
+            | "get_symbol_ancestors"
+            | "most_relevant_files"
+            | "blast_radius"
+            | "analyze_diff"
+            | "score_diff"
+            | "missing_tests"
+            | "scan_usages_by_reference"
+            | "scan_usages_by_location"
+            | "get_definitions_by_location"
+            | "get_declarations_by_location"
+            | "get_definitions_by_reference"
+            | "get_type_by_location"
+            | "rename_symbol"
+            | "usage_graph"
+            | "report_dead_code_and_unused_abstraction_smells"
+    )
+}
+
 /// Owns one workspace snapshot and its request-scoped analyzer memoization.
-///
-/// Returning this from `snapshot_for_query` makes the cleanup obligation part
-/// of the type, including for direct callers such as the code-query REPL.
+/// Its lifetime also carries the query cleanup obligation.
 struct WorkspaceQueryScope {
     source_snapshot: Arc<WorkspaceAnalyzer>,
     snapshot: Arc<WorkspaceAnalyzer>,
     document_root: Arc<WorkspaceRoot>,
     pack_activation: SessionPackActivation,
+    /// The session's build-phase token for semantic IR preparation. It is
+    /// independent of the request deadline, so an ensure flight keeps
+    /// lowering and committing after the request returns `StillPreparing`.
+    build_cancellation: CancellationToken,
     context: Arc<crate::analyzer::AnalyzerQueryContext>,
+    // Retries keep the request's fatal errors while judging only their own reads.
+    request_context: Arc<crate::analyzer::AnalyzerQueryContext>,
+    // A pinned view answers its own generation. These retain what keeps that
+    // generation alive for exactly as long as its analyzer is in use: the
+    // immutable authority it describes, the `<db>.leases/` revision pins that
+    // stop cache collection from retiring those revisions, and the workspace
+    // projection lease that removes its session rows when it drops. The
+    // session head lease is declared before the pins so its heads clear
+    // before the pins that protect the revisions are released.
+    _pinned_authority: Option<Arc<brokk_bifrost_analysis::analyzer::TreeViewAuthority>>,
+    _pinned_head_lease: Option<Arc<brokk_bifrost_analysis::analyzer::workspace::SessionHeadLease>>,
+    _pinned_frozen_projection:
+        Option<brokk_bifrost_analysis::analyzer::workspace::FrozenProjectionLease>,
+    _pinned_revision_pins: Vec<brokk_bifrost_analysis::analyzer::store::RevisionPin>,
+    _pinned_projection_lease:
+        Option<Arc<brokk_bifrost_analysis::analyzer::workspace::WorkspaceProjectionLease>>,
 }
 
 pub(crate) struct PreparedQueryCode {
@@ -6203,6 +9993,7 @@ struct PreparedQueryCodeTiming {
 
 #[derive(Debug, Clone, Copy)]
 struct QueryCodeExecutionTiming {
+    full_detail: bool,
     input_decode_ns: u64,
     query_execution_ns: u64,
 }
@@ -6458,13 +10249,31 @@ fn explain_policy_inputs_from(
 /// wrappers.
 fn explain_error_to_service_error(error: ExplainError) -> SearchToolsServiceError {
     match error {
+        ExplainError::Store(cause) => store_failure_to_service_error("explain_policy", &cause),
         ExplainError::StaleWorkspaceGeneration { requested, current } => SearchToolsServiceError {
             code: SearchToolsServiceErrorCode::StaleWorkspaceGeneration { requested, current },
             message: format!("explain_policy could not answer: {error}"),
             // Reloading the current snapshot cannot restore an obsolete caller pin.
             workspace_incomplete: None,
             retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
         },
+        ExplainError::SemanticIrStillPreparing { completed, total } => {
+            SearchToolsServiceError::semantic_ir_still_preparing(completed, total)
+        }
+        ExplainError::SemanticIrNotPrepared { missing_count } => {
+            SearchToolsServiceError::semantic_ir_not_prepared(missing_count)
+        }
+        ExplainError::ResolutionStillPreparing { completed, total } => {
+            SearchToolsServiceError::resolution_still_preparing(completed, total)
+        }
+        ExplainError::ResolutionNotPrepared { missing_count } => {
+            SearchToolsServiceError::resolution_not_prepared(missing_count)
+        }
+        ExplainError::ResolutionCancelled => {
+            SearchToolsServiceError::internal("resolution preparation was cancelled")
+        }
         _ => SearchToolsServiceError::invalid_params(format!(
             "explain_policy could not answer: {error}"
         )),
@@ -6481,6 +10290,34 @@ mod explain_policy_tests {
     use super::*;
     use crate::path_normalization::NormalizePath;
     use serde_json::json;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19297: explain store errors must retain the service classification"
+    )]
+    fn explain_store_failure_uses_query_finish_classification() {
+        use brokk_bifrost_core::analyzer::store_error::{StoreError, StoreErrorKind};
+        let mut busy = StoreError::new("busy");
+        busy.kind = StoreErrorKind::Busy;
+        let actual = explain_error_to_service_error(ExplainError::Store(busy));
+        assert_eq!(
+            actual.code,
+            SearchToolsServiceErrorCode::WorkspaceUnavailable
+        );
+        let incomplete = actual.workspace_incomplete.expect("typed refusal");
+        assert_eq!(incomplete.reason, "busy");
+        assert_eq!(incomplete.retryable, Some(true));
+        let actual = explain_error_to_service_error(ExplainError::Store(
+            StoreError::stale_generation("stale"),
+        ));
+        assert_eq!(actual.code, SearchToolsServiceErrorCode::Internal);
+        assert!(actual.retryable_stale_generation);
+        assert!(actual.workspace_incomplete.is_none());
+        let actual =
+            explain_error_to_service_error(ExplainError::Store(StoreError::new("corrupt")));
+        assert_eq!(actual.code, SearchToolsServiceErrorCode::Internal);
+        assert!(actual.workspace_incomplete.is_none());
+    }
 
     const MATCH_POLICY: &str = r#"(policy
   :id "test.explain.mcp.match"
@@ -7168,17 +11005,62 @@ impl WorkspaceQueryScope {
         document_root: Arc<WorkspaceRoot>,
         pack_activation: SessionPackActivation,
     ) -> Self {
-        let context = Arc::new(crate::analyzer::AnalyzerQueryContext::root());
-        Self::with_context(source_snapshot, document_root, pack_activation, context)
+        Self::new_with_cancellation(source_snapshot, document_root, pack_activation, None, None)
     }
 
-    fn with_context(
+    /// A request scope that carries its operation's deadline from its first
+    /// read (#14874). `None` keeps the tokenless root a caller without one
+    /// needs.
+    fn new_with_cancellation(
         source_snapshot: Arc<WorkspaceAnalyzer>,
         document_root: Arc<WorkspaceRoot>,
         pack_activation: SessionPackActivation,
-        context: Arc<crate::analyzer::AnalyzerQueryContext>,
+        build_cancellation: Option<CancellationToken>,
+        cancellation: Option<&CancellationToken>,
     ) -> Self {
-        let snapshot = Arc::new(source_snapshot.as_ref().clone());
+        let context = Arc::new(match cancellation {
+            Some(cancellation) => {
+                crate::analyzer::AnalyzerQueryContext::root_with_cancellation(cancellation.clone())
+            }
+            None => crate::analyzer::AnalyzerQueryContext::root(),
+        });
+        let mut scope =
+            Self::with_context(source_snapshot, document_root, pack_activation, context);
+        scope.build_cancellation = build_cancellation.unwrap_or_default();
+        scope
+    }
+
+    /// A request scope over an already-isolated pinned view.
+    ///
+    /// The view's analyzer answers its own generation from the retained source
+    /// bytes and selected revisions, so it must be installed exactly as pinned:
+    /// cloning it here would detach the pinned state again and let later
+    /// working-tree edits change what the view reads. Its authority, revision
+    /// pins and projection lease stay with the scope for as long as the
+    /// analyzer answers.
+    fn from_pinned_view(
+        source_snapshot: Arc<WorkspaceAnalyzer>,
+        pinned_view: brokk_bifrost_analysis::analyzer::PinnedTreeView,
+        document_root: Arc<WorkspaceRoot>,
+        pack_activation: SessionPackActivation,
+        build_cancellation: Option<CancellationToken>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Self {
+        let parts = pinned_view.into_parts();
+        let context = Arc::new(match cancellation {
+            Some(cancellation) => {
+                crate::analyzer::AnalyzerQueryContext::root_with_cancellation(cancellation.clone())
+            }
+            None => crate::analyzer::AnalyzerQueryContext::root(),
+        });
+        // The view answers its own generation's semantic models too: capture
+        // the input from the pinned analyzer, exactly as `with_context` does
+        // for a live snapshot, so request reads never fall back to the
+        // session's current publication.
+        let input =
+            crate::analyzer::semantic_model::SemanticModelInput::capture(parts.analyzer.analyzer());
+        let context = Arc::new(context.for_semantic_model_input(input));
+        let snapshot = Arc::new(parts.analyzer);
         {
             let _attribution = context.enter();
             snapshot.begin_query(&context);
@@ -7188,7 +11070,98 @@ impl WorkspaceQueryScope {
             snapshot,
             document_root,
             pack_activation,
+            build_cancellation: build_cancellation.unwrap_or_default(),
+            request_context: Arc::clone(&context),
             context,
+            _pinned_authority: Some(parts.authority),
+            _pinned_head_lease: parts.head_lease,
+            _pinned_frozen_projection: parts.frozen_projection,
+            _pinned_revision_pins: parts.revision_pins,
+            _pinned_projection_lease: parts.projection_lease,
+        }
+    }
+
+    fn with_build_cancellation(mut self, build_cancellation: Option<CancellationToken>) -> Self {
+        if let Some(build_cancellation) = build_cancellation {
+            self.build_cancellation = build_cancellation;
+        }
+        self
+    }
+
+    fn build_cancellation(&self) -> &CancellationToken {
+        &self.build_cancellation
+    }
+
+    fn with_context(
+        source_snapshot: Arc<WorkspaceAnalyzer>,
+        document_root: Arc<WorkspaceRoot>,
+        pack_activation: SessionPackActivation,
+        context: Arc<crate::analyzer::AnalyzerQueryContext>,
+    ) -> Self {
+        let input = crate::analyzer::semantic_model::SemanticModelInput::capture(
+            source_snapshot.analyzer(),
+        );
+        Self::with_context_and_input(
+            source_snapshot,
+            document_root,
+            pack_activation,
+            context,
+            input,
+        )
+    }
+
+    fn with_activation_read(
+        source_snapshot: Arc<WorkspaceAnalyzer>,
+        document_root: Arc<WorkspaceRoot>,
+        pack_activation: SessionPackActivation,
+        read: SemanticModelActivationRead,
+        cancellation: Option<&CancellationToken>,
+    ) -> Self {
+        let context = Arc::new(match cancellation {
+            Some(cancellation) => {
+                crate::analyzer::AnalyzerQueryContext::root_with_cancellation(cancellation.clone())
+            }
+            None => crate::analyzer::AnalyzerQueryContext::root(),
+        });
+        Self::with_context_and_input(
+            source_snapshot,
+            document_root,
+            pack_activation,
+            context,
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(read),
+        )
+    }
+
+    fn with_context_and_input(
+        source_snapshot: Arc<WorkspaceAnalyzer>,
+        document_root: Arc<WorkspaceRoot>,
+        pack_activation: SessionPackActivation,
+        context: Arc<crate::analyzer::AnalyzerQueryContext>,
+        input: crate::analyzer::semantic_model::SemanticModelInput,
+    ) -> Self {
+        let snapshot = Arc::new(source_snapshot.as_ref().clone());
+        // The scope keeps the activation input it was opened with; attaching the
+        // generation in place preserves it instead of re-capturing at query time.
+        let mut context = context.for_semantic_model_input(input);
+        context.attach_generation_snapshot(snapshot.generation_snapshot().cloned());
+        let context = Arc::new(context);
+        {
+            let _attribution = context.enter();
+            snapshot.begin_query(&context);
+        }
+        Self {
+            source_snapshot,
+            snapshot,
+            document_root,
+            pack_activation,
+            build_cancellation: CancellationToken::new(),
+            request_context: Arc::clone(&context),
+            context,
+            _pinned_authority: None,
+            _pinned_head_lease: None,
+            _pinned_frozen_projection: None,
+            _pinned_revision_pins: Vec::new(),
+            _pinned_projection_lease: None,
         }
     }
 
@@ -7205,7 +11178,35 @@ impl WorkspaceQueryScope {
         Arc::ptr_eq(&self.source_snapshot, source)
     }
 
+    #[cfg(test)]
     fn scope_snapshot(&self, source_snapshot: Arc<WorkspaceAnalyzer>) -> Self {
+        self.scope_snapshot_with_context(source_snapshot, Arc::clone(&self.context))
+    }
+
+    /// A replacement answer owns fresh completion; the discarded attempt's
+    /// reads remain on the request for accounting and fatal error handling.
+    /// The retried attempt keeps the request's deadline, so a replacement
+    /// snapshot cannot outlive the budget that replaced it.
+    fn retry_scope_snapshot(
+        &self,
+        source_snapshot: Arc<WorkspaceAnalyzer>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Self {
+        let _attribution = self.context.enter();
+        let context = Arc::new(match cancellation {
+            Some(cancellation) => {
+                crate::analyzer::AnalyzerQueryContext::with_cancellation(cancellation.clone())
+            }
+            None => crate::analyzer::AnalyzerQueryContext::default(),
+        });
+        self.scope_snapshot_with_context(source_snapshot, context)
+    }
+
+    fn scope_snapshot_with_context(
+        &self,
+        source_snapshot: Arc<WorkspaceAnalyzer>,
+        context: Arc<crate::analyzer::AnalyzerQueryContext>,
+    ) -> Self {
         // Activation metadata must describe the replacement analyzer's owner,
         // rather than a settled publication from the previous generation.
         let pack_activation = match source_snapshot.analyzer().semantic_model_overlay_read() {
@@ -7214,16 +11215,41 @@ impl WorkspaceQueryScope {
             }
             _ => self.pack_activation.clone(),
         };
-        Self::with_context(
+        let mut scope = Self::with_context(
             source_snapshot,
             Arc::clone(&self.document_root),
             pack_activation,
-            Arc::clone(&self.context),
-        )
+            context,
+        );
+        scope.request_context = Arc::clone(&self.request_context);
+        scope
+    }
+
+    fn unacknowledged_store_error(&self) -> Option<crate::analyzer::store::StoreError> {
+        self.request_context
+            .unacknowledged_store_error()
+            .or_else(|| self.context.unacknowledged_store_error())
     }
 
     fn document_root(&self) -> &WorkspaceRoot {
         &self.document_root
+    }
+
+    /// The dispatch tripwire (#12929): the returned attempt's read completion
+    /// must agree with what the result reports. See
+    /// [`enforce_root_read_completion`]. A store error nobody acknowledged is
+    /// already fatal: [`Self::finish`] fails the request closed with it, so no
+    /// result reaches the caller and a tool that has no field for it (a file
+    /// listing failure) must not trip the assertion first.
+    fn enforce_read_completion<R: ReadCompleted>(
+        &self,
+        result: &mut R,
+        cancellation: Option<&CancellationToken>,
+    ) {
+        if self.unacknowledged_store_error().is_some() {
+            return;
+        }
+        enforce_root_read_completion(result, self.context.read_completion(), cancellation);
     }
 
     fn finish<T>(
@@ -7231,23 +11257,40 @@ impl WorkspaceQueryScope {
         operation: &str,
         result: Result<T, SearchToolsServiceError>,
     ) -> Result<T, SearchToolsServiceError> {
+        #[cfg(test)]
+        BEFORE_SCOPE_FINISH.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(operation, &self.context);
+            }
+        });
         match result {
             Err(error) => Err(error),
-            Ok(value) => match self.context.unacknowledged_store_error() {
-                Some(error) => {
-                    let message =
-                        format!("Analyzer store failure while running `{operation}`: {error}");
-                    // A retired revision is the same condition: this analyzer's
-                    // snapshot is stale and a reload answers at the current head.
-                    if error.is_stale_generation() || error.is_revision_retired() {
-                        Err(SearchToolsServiceError::stale_analyzer_generation(message))
-                    } else {
-                        Err(SearchToolsServiceError::internal(message))
-                    }
-                }
+            Ok(value) => match self.unacknowledged_store_error() {
+                Some(error) => Err(store_failure_to_service_error(operation, &error)),
                 None => Ok(value),
             },
         }
+    }
+}
+
+fn store_failure_to_service_error(
+    operation: &str,
+    error: &crate::analyzer::store::StoreError,
+) -> SearchToolsServiceError {
+    let message = format!("Analyzer store failure while running `{operation}`: {error}");
+    if error.is_busy() {
+        SearchToolsServiceError::publication_busy(message)
+    } else if error.is_stale_generation() || error.is_revision_retired() {
+        SearchToolsServiceError::stale_analyzer_generation(message)
+    } else if error.is_stale_resolution() {
+        // A retained selection outlived a withdrawn summary; the next reader
+        // checkout refills it. Not a generation replacement (#20013).
+        SearchToolsServiceError {
+            refills_on_retry: true,
+            ..SearchToolsServiceError::retryable_snapshot_refusal(message)
+        }
+    } else {
+        SearchToolsServiceError::internal(message)
     }
 }
 
@@ -7291,7 +11334,7 @@ impl Drop for WorkspaceQueryScope {
 /// diagnostic lands, the flow-status cap re-derives so no retained flow row
 /// presents a clean complete negative under it.
 fn mark_pack_activation_incomplete(
-    pack_activation: &SessionPackActivation,
+    analyzer: &dyn crate::analyzer::IAnalyzer,
     query: &crate::rql::CodeQuery,
     query_languages: Option<&Value>,
     workspace_languages: &std::collections::BTreeSet<Language>,
@@ -7300,41 +11343,60 @@ fn mark_pack_activation_incomplete(
     if !query.may_use_semantic_packs() {
         return;
     }
-    let (code, message) = match pack_activation {
-        SessionPackActivation::Settled(state) => {
-            let Some(failure) = state.as_ref().and_then(|state| state.failure.as_ref()) else {
+    let crate::analyzer::semantic_model::SemanticModelInput::Activation(read) =
+        crate::analyzer::semantic_model::SemanticModelInput::capture(analyzer)
+    else {
+        return;
+    };
+    let (code, message) = match read.status() {
+        SemanticModelOverlayStatus::Ready
+        | SemanticModelOverlayStatus::NoModels
+        | SemanticModelOverlayStatus::Partial { .. } => return,
+        SemanticModelOverlayStatus::Unavailable { .. } => {
+            let gap = read
+                .activation_failure_gap()
+                .expect("unavailable activation status produces a typed failure gap");
+            let Some(result) = response.result_mut() else {
                 return;
             };
-            (
-                crate::rql::CodeQueryDiagnosticCode::SemanticPackActivationFailed,
-                format!(
-                    "semantic-pack activation failed, so this answer can be missing rows or \
-                     read unknown wherever it needed a semantic model, including models \
-                     unrelated to the failure: {failure}"
-                ),
-            )
+            crate::rql::structural::search::fold_query_read_incompleteness_into_query_diagnostics(
+                &mut result.diagnostics,
+                [gap],
+            );
+            result.cap_flow_status_by_run();
+            return;
         }
-        SessionPackActivation::AcquisitionPending(state)
-        | SessionPackActivation::ConfiguredPending(state)
-            if state.shipped_pack_acquisition_pending.is_some() =>
-        {
-            // The shipped release covers every workspace language, so no
-            // language selection escapes it.
-            (
-                crate::rql::CodeQueryDiagnosticCode::SemanticPackAcquisitionPending,
-                format!(
-                    "the host is still acquiring its shipped semantic packs ({}), so this \
-                     answer used no semantic packs and may be missing every row they add; \
-                     get_active_workspace reports semantic_packs_ready when the set is final",
-                    state
-                        .shipped_pack_acquisition_pending
-                        .as_deref()
-                        .expect("the guard requires a pending shipped-pack acquisition")
-                ),
-            )
-        }
-        SessionPackActivation::AcquisitionPending(state)
-        | SessionPackActivation::ConfiguredPending(state) => {
+        SemanticModelOverlayStatus::Pending {
+            shipped_pack_acquisition: Some(shipped),
+            ..
+        } => (
+            crate::rql::CodeQueryDiagnosticCode::SemanticPackAcquisitionPending,
+            brokk_bifrost_core::bounded_prose!(
+                "the host is still acquiring its shipped semantic packs ({shipped}), so this \
+                 answer used no semantic packs and may be missing every row they add; \
+                 get_active_workspace reports semantic_packs_ready when the set is final"
+            ),
+        ),
+        SemanticModelOverlayStatus::Pending {
+            stage:
+                SemanticModelWarmStage::AcquisitionPending
+                | SemanticModelWarmStage::ActivatingConfiguredPacks,
+            pending_acquisitions,
+            ..
+        } => {
+            let pending = pending_acquisitions
+                .iter()
+                .filter_map(|entry| {
+                    crate::analyzer::DependencyPackEcosystem::from_label(&entry.ecosystem).map(
+                        |ecosystem| {
+                            crate::analyzer::semantic_model::PendingDependencyPackAcquisition {
+                                ecosystem,
+                                dependency_id: entry.dependency_id.clone(),
+                            }
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
             let selected: Vec<Language> = match query_languages {
                 Some(Value::Array(labels)) => labels
                     .iter()
@@ -7343,35 +11405,31 @@ fn mark_pack_activation_incomplete(
                     .collect(),
                 _ => workspace_languages.iter().copied().collect(),
             };
-            if selected.is_empty()
-                || !state.pending_acquisitions.iter().any(|pending| {
-                    pending
-                        .ecosystem
-                        .languages()
-                        .iter()
-                        .any(|language| selected.contains(language))
-                })
+            if !pending.is_empty()
+                && (selected.is_empty()
+                    || !pending.iter().any(|entry| {
+                        entry
+                            .ecosystem
+                            .languages()
+                            .iter()
+                            .any(|language| selected.contains(language))
+                    }))
             {
                 return;
             }
             (
                 crate::rql::CodeQueryDiagnosticCode::SemanticPackAcquisitionPending,
-                pack_acquisition_pending_message(&state.pending_acquisitions),
+                pack_acquisition_pending_message(&pending),
             )
         }
-        SessionPackActivation::Failed(cause) => (
-            crate::rql::CodeQueryDiagnosticCode::SemanticPackActivationFailed,
-            format!(
-                "semantic-pack activation failed, so this answer may be missing semantic models: {cause}"
-            ),
-        ),
-        SessionPackActivation::WarmPending => (
+        SemanticModelOverlayStatus::Pending { .. } => (
             crate::rql::CodeQueryDiagnosticCode::SemanticPackAcquisitionPending,
-            "the session's semantic-pack warm has not published its installed stage and this \
+            brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                "the session's semantic-pack warm has not published its installed stage and this \
              request did not wait for it, so this answer may be missing every row semantic \
              packs would add; get_active_workspace reports semantic_packs_ready when \
-             activation settles"
-                .to_owned(),
+             activation settles",
+            ),
         ),
     };
     let Some(result) = response.result_mut() else {
@@ -7381,13 +11439,14 @@ fn mark_pack_activation_incomplete(
         .diagnostics
         .push(crate::rql::CodeQueryDiagnostic::new(
             crate::rql::CodeQueryDiagnostic {
-                origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+                origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
-                incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
-                    brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
+                incompleteness: brokk_bifrost_rql_api::Incompleteness::Operational(
+                    brokk_bifrost_rql_api::DiagnosticExecutionCause::Provider,
                 ),
                 related: Vec::new(),
                 source: None,
@@ -7419,17 +11478,13 @@ fn mark_pack_activation_incomplete(
 /// working as configured, and the opt-out must not mark every answer
 /// incomplete.
 fn mark_workspace_semantic_models_not_loaded(
-    workspace_root: &Path,
+    project: &dyn Project,
     query: &crate::rql::CodeQuery,
     response: &mut crate::rql::CodeQueryResponse,
 ) {
     if !query.may_use_semantic_packs()
         || std::env::var_os(WORKSPACE_SEMANTIC_MODELS_ENV).is_some()
-        || std::fs::symlink_metadata(
-            workspace_root
-                .join(crate::analyzer::semantic_model::WORKSPACE_SEMANTIC_MODEL_DIRECTORY),
-        )
-        .is_err()
+        || !workspace_models_present(project)
     {
         return;
     }
@@ -7440,19 +11495,20 @@ fn mark_workspace_semantic_models_not_loaded(
         .diagnostics
         .push(crate::rql::CodeQueryDiagnostic::new(
             crate::rql::CodeQueryDiagnostic {
-                origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+                origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
-                incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+                incompleteness: brokk_bifrost_rql_api::Incompleteness::Content,
                 related: Vec::new(),
                 source: None,
                 code: crate::rql::CodeQueryDiagnosticCode::WorkspaceSemanticModelsNotLoaded,
                 impact: crate::rql::CodeQueryDiagnosticImpact::Advisory,
                 branch: Vec::new(),
                 language: "workspace",
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "{dir}/ exists, but this session did not load it because \
                      {WORKSPACE_SEMANTIC_MODELS_ENV} is unset; answers that need those models \
                      can be missing or unknown. Set {WORKSPACE_SEMANTIC_MODELS_ENV}=on to load \
@@ -7474,7 +11530,7 @@ fn mark_workspace_semantic_models_not_loaded(
 /// dependencies behind them, and what the answer's reader should do about it.
 fn pack_acquisition_pending_message(
     pending: &[crate::analyzer::semantic_model::PendingDependencyPackAcquisition],
-) -> String {
+) -> brokk_bifrost_core::bounded_output::BoundedProse {
     const MAX_NAMED_DEPENDENCIES: usize = 5;
     let mut ecosystems: Vec<&'static str> = pending
         .iter()
@@ -7505,7 +11561,11 @@ fn pack_acquisition_pending_message(
          be missing rows those packs add; get_active_workspace reports semantic_packs_ready \
          when the set is final",
     );
-    message
+    brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+        format_args!("{message}"),
+        format_args!("semantic-pack acquisition is still running; the answer may be missing rows"),
+        pending.iter(),
+    )
 }
 
 #[cfg(test)]
@@ -7513,14 +11573,19 @@ mod pack_acquisition_pending_tests {
     use super::*;
     use serde_json::json;
 
+    enum TestActivation {
+        Settled,
+        WarmPending,
+        AcquisitionPending(Arc<WorkspacePackActivationState>),
+    }
+
     fn pending_state(entries: &[(&str, &str)]) -> Arc<WorkspacePackActivationState> {
         Arc::new(WorkspacePackActivationState {
             update_source: None,
             config: None,
             ecosystems: Vec::new(),
-            failure: None,
+            activation_failed: false,
             jdk_alias_outcomes: None,
-            overlay: SemanticModelOverlayStatus::NoModels,
             pending_acquisitions: entries
                 .iter()
                 .map(|(ecosystem, dependency_id)| {
@@ -7552,15 +11617,34 @@ mod pack_acquisition_pending_tests {
     }
 
     fn mark(
-        pack_activation: &SessionPackActivation,
+        pack_activation: &TestActivation,
         query_languages: Option<&Value>,
         workspace_languages: &[Language],
         query: &crate::rql::CodeQuery,
     ) -> crate::rql::CodeQueryResponse {
+        let (_temp, root) = test_workspace("lib.rs", "pub struct Local;\n");
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root).unwrap());
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+        if matches!(pack_activation, TestActivation::WarmPending) {
+            workspace.record_semantic_model_activation_progress(
+                SemanticModelWarmStage::ActivatingInstalledPacks,
+                &[],
+                None,
+            );
+        }
+        if let TestActivation::AcquisitionPending(state) = pack_activation {
+            workspace.record_semantic_model_activation_progress(
+                SemanticModelWarmStage::AcquisitionPending,
+                &state.pending_acquisitions,
+                state.shipped_pack_acquisition_pending.as_deref(),
+            );
+        }
+
         let mut response =
             crate::rql::CodeQueryResponse::Results(crate::rql::CodeQueryResult::default());
         mark_pack_activation_incomplete(
-            pack_activation,
+            workspace.analyzer(),
             query,
             query_languages,
             &workspace_languages.iter().copied().collect(),
@@ -7619,7 +11703,7 @@ mod pack_acquisition_pending_tests {
         "#3433: Issue #3433 fixed a semantic query over a pending language losing its typed pending state"
     )]
     fn a_semantic_query_over_a_pending_language_carries_the_typed_pending_state() {
-        let phase = SessionPackActivation::AcquisitionPending(pending_state(&[
+        let phase = TestActivation::AcquisitionPending(pending_state(&[
             ("jvm", "jdk:25.0.4.1"),
             ("npm", "lodash"),
         ]));
@@ -7684,7 +11768,7 @@ mod pack_acquisition_pending_tests {
                 {"languages": ["java"], "match": {"kind": "class", "name": "External"}}
             ]}),
         ];
-        let phase = SessionPackActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
+        let phase = TestActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
         for json in queries {
             let query = parsed_query(json.clone());
             let response = mark(&phase, Some(&json!(["java"])), &[Language::Java], &query);
@@ -7701,7 +11785,7 @@ mod pack_acquisition_pending_tests {
         "#3433: Issue #3433 fixed file-scoped callee and receiver constraints being treated as a workspace-wide semantic query"
     )]
     fn file_scoped_callee_and_receiver_constraints_remain_conservative() {
-        let phase = SessionPackActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
+        let phase = TestActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
         for query in [
             parsed_query(json!({
                 "languages": ["java"],
@@ -7728,7 +11812,7 @@ mod pack_acquisition_pending_tests {
         "#3433: Issue #3433 fixed file and import-graph steps losing scoped pending state"
     )]
     fn file_and_import_graph_steps_are_safe_for_scoped_declarations() {
-        let phase = SessionPackActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
+        let phase = TestActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
         let query = parsed_query(json!({
             "languages": ["java"],
             "where": ["Gson.java"],
@@ -7748,7 +11832,7 @@ mod pack_acquisition_pending_tests {
         "#3433: Issue #3433 fixed an unsupported step falsely discharging pending semantic coverage"
     )]
     fn disallowed_steps_remain_pending() {
-        let phase = SessionPackActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
+        let phase = TestActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
         for step in [
             json!({ "op": "enclosing_decl" }),
             json!({ "op": "procedure_of" }),
@@ -7773,7 +11857,7 @@ mod pack_acquisition_pending_tests {
         "#3433: Issue #3433 fixed one disallowed nested semantic branch failing to mark the combined query pending"
     )]
     fn a_mixed_nested_query_marks_when_one_branch_is_disallowed() {
-        let phase = SessionPackActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
+        let phase = TestActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
         let response = mark(
             &phase,
             Some(&json!(["java"])),
@@ -7791,7 +11875,7 @@ mod pack_acquisition_pending_tests {
         "#3433: Issue #3433 fixed a semantic query in a language outside the pending set being marked pending"
     )]
     fn a_semantic_query_outside_the_pending_languages_is_unmarked() {
-        let phase = SessionPackActivation::AcquisitionPending(pending_state(&[("jvm", "jdk:25")]));
+        let phase = TestActivation::AcquisitionPending(pending_state(&[("jvm", "jdk:25")]));
         let response = mark(
             &phase,
             Some(&json!(["rust"])),
@@ -7815,7 +11899,7 @@ mod pack_acquisition_pending_tests {
         "#3433: Issue #3433 fixed an unfiltered semantic query ignoring a pending language present in the workspace"
     )]
     fn an_unfiltered_semantic_query_marks_when_the_workspace_uses_a_pending_language() {
-        let phase = SessionPackActivation::AcquisitionPending(pending_state(&[("npm", "lodash")]));
+        let phase = TestActivation::AcquisitionPending(pending_state(&[("npm", "lodash")]));
         let response = mark(
             &phase,
             None,
@@ -7833,7 +11917,7 @@ mod pack_acquisition_pending_tests {
         "#3433: Issue #3433 fixed nested pure structural branches inheriting unrelated pending model state"
     )]
     fn nested_pure_structural_branches_do_not_mark() {
-        let phase = SessionPackActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
+        let phase = TestActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
         let response = mark(
             &phase,
             Some(&json!(["java"])),
@@ -7848,7 +11932,7 @@ mod pack_acquisition_pending_tests {
         "#3433: Issue #3433 fixed nested semantic branches losing the typed pending state"
     )]
     fn a_nested_semantic_branch_carries_the_typed_pending_state() {
-        let phase = SessionPackActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
+        let phase = TestActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")]));
         let response = mark(
             &phase,
             Some(&json!(["java"])),
@@ -7867,7 +11951,7 @@ mod pack_acquisition_pending_tests {
     )]
     fn pending_semantic_queries_are_marked_while_pure_queries_are_unmarked() {
         let response = mark(
-            &SessionPackActivation::WarmPending,
+            &TestActivation::WarmPending,
             Some(&json!(["rust"])),
             &[Language::Rust],
             &semantic_query(),
@@ -7879,7 +11963,7 @@ mod pack_acquisition_pending_tests {
         );
 
         let pure = mark(
-            &SessionPackActivation::WarmPending,
+            &TestActivation::WarmPending,
             Some(&json!(["rust"])),
             &[Language::Rust],
             &pure_structural_query(),
@@ -7887,7 +11971,7 @@ mod pack_acquisition_pending_tests {
         assert!(marked_codes(&pure).is_empty());
 
         let acquisition_pure = mark(
-            &SessionPackActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")])),
+            &TestActivation::AcquisitionPending(pending_state(&[("jvm", "jdk")])),
             Some(&json!(["java"])),
             &[Language::Java],
             &pure_structural_query(),
@@ -7901,12 +11985,105 @@ mod pack_acquisition_pending_tests {
     )]
     fn a_settled_session_never_marks() {
         let settled = mark(
-            &SessionPackActivation::Settled(None),
+            &TestActivation::Settled,
             Some(&json!(["java"])),
             &[Language::Java],
             &semantic_query(),
         );
         assert!(marked_codes(&settled).is_empty());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14377: MCP duplicated semantic_pack_activation_failed instead of folding the shared Read terminal gap"
+    )]
+    fn failed_pack_activation_uses_the_shared_read_gap_once() {
+        let (_temp, root) = test_workspace("Gson.java", "class Gson {}\n");
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root).unwrap());
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+        let cause = "workspace semantic-pack activation failed: .bifrost/semantic-models/bad.json";
+        workspace.record_semantic_model_activation_failure(cause.to_owned());
+        let read = workspace
+            .current_semantic_model_activation_read()
+            .expect("recorded failure publishes an activation read");
+        let gap = read
+            .activation_failure_gap()
+            .expect("terminal unavailable read produces a typed failure gap");
+
+        // When RQL already folded the shared Read gap during query execution,
+        // MCP must fold the same gap rather than pushing a duplicate second line.
+        let mut already_folded = crate::rql::CodeQueryResult::default();
+        crate::rql::structural::search::fold_query_read_incompleteness_into_query_diagnostics(
+            &mut already_folded.diagnostics,
+            [gap],
+        );
+        let mut response = crate::rql::CodeQueryResponse::Results(already_folded);
+        mark_pack_activation_incomplete(
+            workspace.analyzer(),
+            &semantic_query(),
+            Some(&json!(["java"])),
+            &[Language::Java].into_iter().collect(),
+            &mut response,
+        );
+        let result = response.result().expect("results response");
+        assert_eq!(
+            result.diagnostics.len(),
+            1,
+            "activation_failed must appear once when RQL already recorded the Read gap: {:?}",
+            result.diagnostics
+        );
+        let first = result.diagnostics.iter().next().expect("one diagnostic");
+        assert_eq!(
+            first.code(),
+            crate::rql::CodeQueryDiagnosticCode::SemanticPackActivationFailed
+        );
+
+        // When a pack-dependent query matched no overlay-reading sites during execution,
+        // MCP folds the exact same shared Read gap so activation_failed still appears once.
+        let mut unhit_response =
+            crate::rql::CodeQueryResponse::Results(crate::rql::CodeQueryResult::default());
+        mark_pack_activation_incomplete(
+            workspace.analyzer(),
+            &semantic_query(),
+            Some(&json!(["java"])),
+            &[Language::Java].into_iter().collect(),
+            &mut unhit_response,
+        );
+        let unhit_result = unhit_response.result().expect("results response");
+        assert_eq!(unhit_result.diagnostics.len(), 1, "{unhit_result:?}");
+        let unhit_first = unhit_result
+            .diagnostics
+            .iter()
+            .next()
+            .expect("one diagnostic");
+        assert_eq!(
+            (
+                unhit_first.code(),
+                unhit_first.message(),
+                unhit_first.incompleteness()
+            ),
+            (first.code(), first.message(), first.incompleteness()),
+            "MCP and RQL must produce the exact same diagnostic from the shared Read gap"
+        );
+        assert_eq!(
+            unhit_result.completion(),
+            crate::rql::CodeQueryCompletion::Incomplete {
+                codes: vec![crate::rql::CodeQueryDiagnosticCode::SemanticPackActivationFailed],
+            }
+        );
+
+        // Pure structural queries that cannot use semantic packs stay unmarked.
+        let mut pure_response =
+            crate::rql::CodeQueryResponse::Results(crate::rql::CodeQueryResult::default());
+        mark_pack_activation_incomplete(
+            workspace.analyzer(),
+            &pure_structural_query(),
+            Some(&json!(["java"])),
+            &[Language::Java].into_iter().collect(),
+            &mut pure_response,
+        );
+        assert!(marked_codes(&pure_response).is_empty());
     }
 }
 
@@ -8014,13 +12191,29 @@ fn stale_symbol_source_files(
 }
 
 #[cfg(test)]
+type ScopeFinishHook = Box<dyn FnMut(&str, &crate::analyzer::AnalyzerQueryContext)>;
+
+#[cfg(test)]
 thread_local! {
     static FAIL_NEXT_SESSION_PIN_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BEFORE_SESSION_PIN: std::cell::Cell<Option<fn(&WorkspaceAnalyzer)>> = const { std::cell::Cell::new(None) };
+    /// Runs inside every request scope's `finish`, where a read's recorded
+    /// store failure is turned into the service error (#20013 tests).
+    static BEFORE_SCOPE_FINISH: std::cell::RefCell<Option<ScopeFinishHook>> = const { std::cell::RefCell::new(None) };
     static STARTUP_USAGE_WARM_SNAPSHOT: std::cell::Cell<Option<std::sync::mpsc::Sender<Weak<WorkspaceAnalyzer>>>> = const { std::cell::Cell::new(None) };
 }
 
 fn snapshot_pin_error(error: crate::analyzer::store::StoreError) -> SearchToolsServiceError {
+    if error.is_busy() {
+        return SearchToolsServiceError::publication_busy(error.to_string());
+    }
+    if error.is_incompatible_epoch() {
+        return SearchToolsServiceError::workspace_unavailable(
+            "exclusive_reopen_required",
+            &error.to_string(),
+            Vec::new(),
+        );
+    }
     let message = format!(
         "Failed to pin replacement workspace revisions: {error}; retry update_paths, or explicitly refresh the workspace"
     );
@@ -8028,12 +12221,7 @@ fn snapshot_pin_error(error: crate::analyzer::store::StoreError) -> SearchToolsS
         // Preserve the stable candidate cause through the bounded retry.
         // Manual recovery never authorizes a full-source reload from this
         // refusal, even if concurrent work cleared the pending candidate.
-        SearchToolsServiceError {
-            code: SearchToolsServiceErrorCode::SnapshotInstallRefused,
-            message,
-            workspace_incomplete: None,
-            retryable_stale_generation: true,
-        }
+        SearchToolsServiceError::retryable_snapshot_refusal(message)
     } else {
         SearchToolsServiceError::internal(message)
     }
@@ -8100,11 +12288,13 @@ impl WorkspaceSession {
 
     fn install_pinned_snapshot(
         &mut self,
-        next: Arc<WorkspaceAnalyzer>,
+        mut next: Arc<WorkspaceAnalyzer>,
         pins: Vec<crate::analyzer::store::RevisionPin>,
     ) {
+        self.advance_generation(&mut next);
         self.fence_pins = std::mem::replace(&mut self.current_pins, pins);
-        self.snapshot = next;
+        self.source_fence_generation = self.source_fence_generation.wrapping_add(1);
+        self.snapshot.replace(next);
     }
 
     /// Install a pack-activated clone of the current snapshot without rotating
@@ -8116,6 +12306,13 @@ impl WorkspaceSession {
         &mut self,
         next: Arc<WorkspaceAnalyzer>,
     ) -> crate::analyzer::store::Result<()> {
+        let installed = self.generation_lineage.snapshot();
+        debug_assert!(
+            next.generation_snapshot()
+                .is_some_and(|token| token.lineage_id() == installed.lineage_id()
+                    && token.epoch() == installed.epoch()),
+            "a resident pack snapshot must carry the installed generation"
+        );
         let same_selection =
             Self::selected_revision_set(&self.snapshot) == Self::selected_revision_set(&next);
         let pins = Self::pin_snapshot(&next)?;
@@ -8123,7 +12320,7 @@ impl WorkspaceSession {
         if !same_selection {
             self.fence_pins.extend(previous);
         }
-        self.snapshot = next;
+        self.snapshot.replace_pack_activated(next);
         Ok(())
     }
 
@@ -8136,11 +12333,36 @@ impl WorkspaceSession {
         next: &WorkspaceAnalyzer,
     ) -> Result<Vec<crate::analyzer::store::RevisionPin>, SearchToolsServiceError> {
         let watching = matches!(self.watcher, SessionWatcher::Active(_));
+        self.require_candidate_source_health(next)?;
+        next.require_expected_source_roster()
+            .map_err(snapshot_pin_error)?;
+        Self::pin_snapshot(next).map_err(|error| {
+            if watching {
+                self.pending_changes.requires_full_refresh = true;
+                if error.is_stale_generation() || error.is_revision_retired() {
+                    return SearchToolsServiceError::stale_analyzer_generation(error.to_string());
+                }
+            }
+            snapshot_pin_error(error)
+        })
+    }
+
+    fn require_candidate_source_health(
+        &self,
+        next: &WorkspaceAnalyzer,
+    ) -> Result<(), SearchToolsServiceError> {
+        let watching = matches!(self.watcher, SessionWatcher::Active(_));
         if let Some(error) = next.source_publication_error() {
-            if watching && error.is_stale_generation() {
+            if error.is_busy() || error.is_incompatible_epoch() {
+                return Err(snapshot_pin_error(error.clone()));
+            }
+            if watching && (error.is_stale_generation() || error.is_revision_retired()) {
                 return Err(SearchToolsServiceError::stale_analyzer_generation(
                     error.to_string(),
                 ));
+            }
+            if next.has_update_failure() {
+                return Err(SearchToolsServiceError::internal(error.to_string()));
             }
             return Err(SearchToolsServiceError {
                 code: SearchToolsServiceErrorCode::SnapshotInstallRefused,
@@ -8149,65 +12371,52 @@ impl WorkspaceSession {
                 ),
                 workspace_incomplete: None,
                 retryable_stale_generation: false,
+                query_path_normalization: false,
+                refills_on_retry: false,
             });
         }
-        Self::pin_snapshot(next).map_err(|error| {
-            if watching {
-                self.pending_changes.requires_full_refresh = true;
-                if error.is_stale_generation() {
-                    return SearchToolsServiceError::stale_analyzer_generation(error.to_string());
-                }
-            }
-            snapshot_pin_error(error)
-        })
+        Ok(())
     }
 
-    /// Refresh the existing project. A generation cutover requires a new
-    /// store selection, including a fresh isolated projection for a scope.
+    /// Refresh the existing project, retaining its durable store identity.
     fn build_refresh_snapshot(
         &self,
-        strategy: UpdateStrategy,
         observation: &crate::workspace_progress::BuildObservation,
-    ) -> crate::analyzer::store::Result<WorkspaceAnalyzer> {
+    ) -> crate::analyzer::store::Result<RefreshSnapshot> {
         let snapshot = self.snapshot.as_ref();
-        let next = match Self::require_current_source_generations(snapshot) {
-            Ok(()) => snapshot.update_all_with_progress(observation.sink()),
-            Err(error) if error.is_stale_generation() => {
-                let config = snapshot
-                    .config()
-                    .expect("a snapshot with selected generations has a configuration")
-                    .clone();
-                match strategy {
-                    // Preserve the original project, requested languages and
-                    // projection isolation. Manual builds do not schedule GC.
-                    UpdateStrategy::Manual => snapshot.rebuild_with_config(config)?,
-                    UpdateStrategy::WatchFiles => {
-                        let WorkspaceAnalyzer::Multi(analyzer) = snapshot else {
-                            unreachable!("only a workspace with selected revisions can be stale");
-                        };
-                        let context = analyzer
-                            .build_context()
-                            .expect("selected workspace context");
-                        let rebuilt = build_persisted_analyzer_with_budget(
-                            Arc::clone(context.project()),
-                            config,
-                            strategy,
-                            Some(observation),
-                            snapshot.retention_budget(),
-                        )?;
-                        if let Some(host) = snapshot.analyzer().host_activation_context() {
-                            rebuilt
-                                .bind_host_activation_context(host)
-                                .map_err(crate::analyzer::store::StoreError::new)?;
-                        }
-                        rebuilt
-                    }
+        let next = match snapshot.require_current_source_heads() {
+            Ok(()) => match snapshot.build_speculative_refresh_with_progress(observation.sink()) {
+                SpeculativeWorkspaceRefresh::Built(update) => RefreshSnapshot::Built(update),
+                SpeculativeWorkspaceRefresh::ListingFailed(update) => {
+                    RefreshSnapshot::ListingFailed(update)
                 }
+            },
+            Err(error) if error.is_stale_generation() => {
+                // The store has already advanced to compatible epochs. Build
+                // at W; speculative global cutover and projection promotion
+                // are tracked in #15510.
+                RefreshSnapshot::Rebuilt(self.rebuild_compatible_root()?)
             }
             Err(error) => return Err(error),
         };
-        Self::require_current_source_generations(&next)?;
+        let snapshot = match &next {
+            RefreshSnapshot::Built(update) | RefreshSnapshot::ListingFailed(update) => {
+                update.workspace()
+            }
+            RefreshSnapshot::Rebuilt(snapshot) => snapshot,
+        };
+        Self::require_current_source_generations(snapshot)?;
         Ok(next)
+    }
+
+    fn rebuild_compatible_root(&self) -> crate::analyzer::store::Result<WorkspaceAnalyzer> {
+        let rebuilt = self.snapshot.rebuild_current_root()?;
+        if let Some(host) = self.snapshot.analyzer().host_activation_context() {
+            rebuilt
+                .bind_host_activation_context(host)
+                .map_err(crate::analyzer::store::StoreError::new)?;
+        }
+        Ok(rebuilt)
     }
 
     fn require_current_source_generations(
@@ -8230,6 +12439,7 @@ impl WorkspaceSession {
 
     /// Publish `analyzer` as the snapshot queries read, with the revision it
     /// was built from (`None` unless the build is bound to a commit).
+    #[cfg(test)]
     fn publish(
         &mut self,
         analyzer: Arc<WorkspaceAnalyzer>,
@@ -8238,27 +12448,234 @@ impl WorkspaceSession {
         self.publish_with_fence(analyzer, revision, None)
     }
 
+    fn abort_publication(
+        &mut self,
+        fence: Option<Box<dyn brokk_bifrost_analysis::analyzer::workspace::PendingCandidateFence>>,
+        failure: SearchToolsServiceError,
+    ) -> SearchToolsServiceError {
+        self.discard_publication(fence, &failure)
+            .err()
+            .unwrap_or(failure)
+    }
+
+    fn discard_publication(
+        &mut self,
+        fence: Option<Box<dyn brokk_bifrost_analysis::analyzer::workspace::PendingCandidateFence>>,
+        failure: &SearchToolsServiceError,
+    ) -> Result<(), SearchToolsServiceError> {
+        if let Some(mut fence) = fence
+            && let Err(cleanup) = fence.discard_in_place()
+        {
+            let error = snapshot_pin_error(cleanup.context(&failure.message));
+            assert!(self.pending_recovery.is_none());
+            self.pending_recovery = Some(PendingRecovery {
+                fence,
+                failure: failure.clone(),
+            });
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn retry_pending_recovery(&mut self) -> Result<(), SearchToolsServiceError> {
+        if let Some(pending) = self.pending_recovery.as_mut() {
+            pending
+                .fence
+                .discard_in_place()
+                .map_err(|error| snapshot_pin_error(error.context(&pending.failure.message)))?;
+            self.pending_recovery = None;
+        }
+        Ok(())
+    }
+
     fn publish_with_fence(
         &mut self,
         analyzer: Arc<WorkspaceAnalyzer>,
         revision: Option<crate::revision_record::RecordedRevision>,
-        fence: Option<crate::analyzer::store::PendingCandidateFenceGuard>,
+        mut fence: Option<
+            Box<dyn brokk_bifrost_analysis::analyzer::workspace::PendingCandidateFence>,
+        >,
     ) -> Result<(), SearchToolsServiceError> {
         let pins = match self.pin_source_snapshot(&analyzer) {
             Ok(pins) => pins,
-            Err(error) => {
-                if let Some(fence) = fence {
-                    fence.discard().map_err(snapshot_pin_error)?;
-                }
-                return Err(error);
-            }
+            Err(error) => return Err(self.abort_publication(fence, error)),
         };
-        if let Some(fence) = fence {
-            fence.commit().map_err(snapshot_pin_error)?;
+        // Install hosted semantic IR while the candidate fence is still armed
+        // under its own read scope, so any preparation error discards the
+        // candidate and keeps durable and resident heads aligned on the
+        // predecessor.
+        let preinstall = {
+            let _candidate_scope = fence.as_ref().map(|guard| guard.enter_read_scope());
+            self.preinstall_hosted_semantic_ir_for(analyzer.as_ref())
+        };
+        if let Err(error) = preinstall {
+            drop(pins);
+            return Err(self.abort_publication(fence, error));
+        }
+        if let Some(guard) = fence.as_mut()
+            && let Err(error) = guard.commit_in_place()
+        {
+            drop(pins);
+            let error = if error.is_stale_generation()
+                && matches!(self.watcher, SessionWatcher::Active(_))
+            {
+                SearchToolsServiceError::stale_analyzer_generation(error.to_string())
+            } else {
+                snapshot_pin_error(error)
+            };
+            return Err(self.abort_publication(fence, error));
         }
         self.install_pinned_snapshot(analyzer, pins);
         self.revision = revision;
+        self.handoff_closed_warm_after_publish();
+        if let Some(guard) = fence.as_mut() {
+            guard.finish_installed_publication();
+        }
         Ok(())
+    }
+
+    fn publish_replaying_with_fence(
+        &mut self,
+        mut analyzer: Arc<WorkspaceAnalyzer>,
+        revision: Option<crate::revision_record::RecordedRevision>,
+        mut fence: Option<
+            Box<dyn brokk_bifrost_analysis::analyzer::workspace::PendingCandidateFence>,
+        >,
+        verified: Option<crate::analyzer::workspace::VerifiedPythonRuntimeRecovery>,
+    ) -> Result<(), SearchToolsServiceError> {
+        let pins = match self.pin_source_snapshot(&analyzer) {
+            Ok(pins) => pins,
+            Err(error) => return Err(self.abort_publication(fence, error)),
+        };
+        let preinstall = {
+            let _candidate_scope = fence.as_ref().map(|guard| guard.enter_read_scope());
+            self.preinstall_hosted_semantic_ir_for(analyzer.as_ref())
+        };
+        if let Err(error) = preinstall {
+            drop(pins);
+            return Err(self.abort_publication(fence, error));
+        }
+        if let Some(guard) = fence.as_mut()
+            && let Err(error) = guard.commit_in_place()
+        {
+            drop(pins);
+            let error = if error.is_stale_generation()
+                && matches!(self.watcher, SessionWatcher::Active(_))
+            {
+                SearchToolsServiceError::stale_analyzer_generation(error.to_string())
+            } else {
+                snapshot_pin_error(error)
+            };
+            return Err(self.abort_publication(fence, error));
+        }
+        self.advance_generation(&mut analyzer);
+        self.fence_pins = std::mem::replace(&mut self.current_pins, pins);
+        self.source_fence_generation = self.source_fence_generation.wrapping_add(1);
+        self.snapshot.replace_replaying(analyzer, verified);
+        self.revision = revision;
+        self.handoff_closed_warm_after_publish();
+        if let Some(guard) = fence.as_mut() {
+            guard.finish_installed_publication();
+        }
+        Ok(())
+    }
+
+    /// Pin and commit a speculative successor only after its store pin and
+    /// fence commit succeed, so a refused pin drops the speculative candidate
+    /// without retiring the installed snapshot's activation owner.
+    fn publish_speculative_with_fence(
+        &mut self,
+        speculative: crate::analyzer::workspace::SpeculativeWorkspaceUpdate,
+        revision: Option<crate::revision_record::RecordedRevision>,
+        mut fence: Option<
+            Box<dyn brokk_bifrost_analysis::analyzer::workspace::PendingCandidateFence>,
+        >,
+    ) -> Result<(), SearchToolsServiceError> {
+        let pins = match self.pin_source_snapshot(speculative.workspace()) {
+            Ok(pins) => pins,
+            Err(error) => return Err(self.abort_publication(fence, error)),
+        };
+        if self.snapshot.activation_owner_retired() {
+            drop(pins);
+            return Err(self.abort_publication(
+                fence,
+                SearchToolsServiceError::internal(
+                    "workspace semantic-model activation owner was retired before publication",
+                ),
+            ));
+        }
+        let preinstall = {
+            let _candidate_scope = fence.as_ref().map(|guard| guard.enter_read_scope());
+            self.preinstall_hosted_semantic_ir_for(speculative.workspace())
+        };
+        if let Err(error) = preinstall {
+            drop(pins);
+            return Err(self.abort_publication(fence, error));
+        }
+        if let Some(guard) = fence.as_mut()
+            && let Err(error) = guard.commit_in_place()
+        {
+            drop(pins);
+            let error = if error.is_stale_generation()
+                && matches!(self.watcher, SessionWatcher::Active(_))
+            {
+                SearchToolsServiceError::stale_analyzer_generation(error.to_string())
+            } else {
+                snapshot_pin_error(error)
+            };
+            return Err(self.abort_publication(fence, error));
+        }
+        let analyzer = Arc::new(speculative.commit_installed(&self.snapshot));
+        self.install_pinned_snapshot(analyzer, pins);
+        self.revision = revision;
+        self.handoff_closed_warm_after_publish();
+        if let Some(guard) = fence.as_mut() {
+            guard.finish_installed_publication();
+        }
+        Ok(())
+    }
+
+    fn handoff_closed_warm_after_publish(&mut self) {
+        // A settled warm has no unfinished work on the retired owner and stays
+        // intact. Unfinished work still belongs to its retired gate: if the
+        // delivered successor already carries a settled Read, mark it settled;
+        // for Manual intent install lazy replay on the delivered successor; for
+        // Background intent keep the running worker slot tracked until it exits
+        // and schedule a deferred whole refresh if no refresh is already pending.
+        let warm_settled = matches!(
+            self.semantic_packs.snapshot_phase(),
+            SessionPackActivation::Settled
+        );
+        if self.semantic_packs.worker.is_closed() && !warm_settled {
+            let snapshot_settled = self
+                .snapshot
+                .current_semantic_model_activation_read()
+                .is_some_and(|read| {
+                    !matches!(read.status(), SemanticModelOverlayStatus::Pending { .. })
+                });
+            if snapshot_settled || self.semantic_packs.query_intent == PackQueryIntent::Manual {
+                let previous = Arc::clone(&self.semantic_packs);
+                let current = Arc::clone(&self.snapshot);
+                let mut replacement = if snapshot_settled {
+                    SemanticPackWarm::settled_for(&current, previous.best_known_state())
+                } else if current.selected_catalog_ecosystems().is_some() {
+                    SemanticPackWarm::lazy_replay(current)
+                } else {
+                    SemanticPackWarm::lazy_manual(current)
+                };
+                replacement.query_intent = previous.query_intent;
+                previous.detach_settler();
+                self.semantic_packs = Arc::new(replacement);
+                self.retired_pack_warms.push(previous);
+                self.refresh = PackRefresh::Idle;
+                self.deferred_refresh_ecosystems.clear();
+                self.attach_pack_settler();
+            } else if self.refresh == PackRefresh::Idle {
+                self.refresh = PackRefresh::DeferredWhole;
+                self.deferred_refresh_ecosystems.clear();
+                self.sync_pack_settler_pending();
+            }
+        }
     }
 
     /// Publish a pack-activated clone of the current snapshot. Activation
@@ -8302,9 +12719,13 @@ impl WorkspaceSession {
             let Ok(before) = before else {
                 return false;
             };
-            let root = self.snapshot.analyzer().project().root();
-            crate::revision_record::observe_pack_documents(root)
-                .is_ok_and(|now| now == *before && now.content == revision.content_config.packs)
+            crate::revision_record::observe_project_pack_documents(
+                self.snapshot.analyzer().project(),
+            )
+            .is_some_and(|result| {
+                result
+                    .is_ok_and(|now| now == *before && now.content == revision.content_config.packs)
+            })
         });
         self.revision = revision;
     }
@@ -8358,7 +12779,14 @@ impl WorkspaceSession {
             .lock()
             .expect("semantic-pack snapshot mutex poisoned")
             .as_ref()
-            .map(|(source, _, _)| source.ptr_eq(&Arc::downgrade(&self.snapshot)))
+            .and_then(|(source, _, _, expected_explicit_gen)| {
+                if source.ptr_eq(&Arc::downgrade(&self.snapshot)) {
+                    (self.snapshot.explicit_selection_generation() == *expected_explicit_gen)
+                        .then_some(true)
+                } else {
+                    Some(false)
+                }
+            })
     }
 
     /// Whether the snapshot's pack demand moved past its activation: the kept
@@ -8373,7 +12801,10 @@ impl WorkspaceSession {
             .best_known_state()
             .as_ref()
             .is_some_and(|state| {
-                workspace_pack_ecosystems(snapshot, state.config.as_deref()) != state.ecosystems
+                snapshot
+                    .selected_catalog_ecosystems()
+                    .unwrap_or_else(|| workspace_pack_ecosystems(snapshot, state.config.as_deref()))
+                    != state.ecosystems
                     || state
                         .coverage
                         .as_ref()
@@ -8394,7 +12825,7 @@ impl WorkspaceSession {
                     &crate::analyzer::semantic_model::DependencyPackLimits::default(),
                     cancellation.unwrap_or(&uncancelled),
                 )
-                .map_err(|error| SearchToolsServiceError::internal(error.to_string()))
+                .map_err(snapshot_pin_error)
         })
     }
 
@@ -8411,6 +12842,7 @@ impl WorkspaceSession {
             self.semantic_packs.search_warm_cancellation.cancel();
             self.snapshot
                 .invalidate_dependency_pack_state(&crate::analyzer::DependencyPackEcosystem::ALL);
+            self.deferred_refresh_ecosystems.clear();
             if !self.semantic_packs.reap_finished_worker() {
                 self.refresh = PackRefresh::DeferredWhole;
                 self.sync_pack_settler_pending();
@@ -8418,11 +12850,35 @@ impl WorkspaceSession {
             }
             self.refresh = PackRefresh::Idle;
             let root = self.snapshot.analyzer().project().root().to_path_buf();
-            let replacement = SemanticPackWarm::spawn(root, Arc::clone(&self.snapshot))
+            let previous_capability = self
+                .semantic_packs
+                .best_known_state()
+                .and_then(|state| state.update_source.clone());
+            let query_intent = self.semantic_packs.query_intent;
+            let expected_revision = self.snapshot.semantic_model_activation_revision();
+            let replacement = self
+                .semantic_packs
+                .spawn_refresh_at_revision(
+                    root,
+                    Arc::clone(&self.snapshot),
+                    None,
+                    previous_capability,
+                    expected_revision,
+                )
                 .unwrap_or_else(|error| {
-                    Arc::new(SemanticPackWarm::settled(Some(Arc::new(
-                        WorkspacePackActivationState::unavailable(None, Vec::new(), error),
-                    ))))
+                    Arc::new(SemanticPackWarm {
+                        query_intent,
+                        ..SemanticPackWarm::settled_for(
+                            &self.snapshot,
+                            Some(Arc::new(WorkspacePackActivationState::unavailable(
+                                self.snapshot
+                                    .begin_semantic_model_activation_at_revision(expected_revision),
+                                None,
+                                Vec::new(),
+                                error,
+                            ))),
+                        )
+                    })
                 });
             self.semantic_packs.detach_settler();
             self.semantic_packs = replacement;
@@ -8444,24 +12900,55 @@ impl WorkspaceSession {
             self.semantic_packs.search_warm_cancellation.cancel();
             self.snapshot.invalidate_dependency_pack_state(ecosystems);
             if !self.semantic_packs.reap_finished_worker() {
-                if self.refresh == PackRefresh::Idle {
+                if self.refresh != PackRefresh::DeferredWhole {
+                    for ecosystem in ecosystems {
+                        if !self.deferred_refresh_ecosystems.contains(ecosystem) {
+                            self.deferred_refresh_ecosystems.push(*ecosystem);
+                        }
+                    }
                     self.refresh = PackRefresh::DeferredEcosystems;
                 }
                 self.sync_pack_settler_pending();
                 return;
             }
             self.refresh = PackRefresh::Idle;
+            let mut requested = std::mem::take(&mut self.deferred_refresh_ecosystems);
+            for ecosystem in ecosystems {
+                if !requested.contains(ecosystem) {
+                    requested.push(*ecosystem);
+                }
+            }
             let root = self.snapshot.analyzer().project().root().to_path_buf();
-            let replacement = SemanticPackWarm::spawn_selected(
-                root,
-                Arc::clone(&self.snapshot),
-                ecosystems.to_vec(),
-            )
-            .unwrap_or_else(|error| {
-                Arc::new(SemanticPackWarm::settled(Some(Arc::new(
-                    WorkspacePackActivationState::unavailable(None, Vec::new(), error),
-                ))))
-            });
+            let previous_capability = self
+                .semantic_packs
+                .best_known_state()
+                .and_then(|state| state.update_source.clone());
+            let query_intent = self.semantic_packs.query_intent;
+            let expected_revision = self.snapshot.semantic_model_activation_revision();
+            let replacement = self
+                .semantic_packs
+                .spawn_refresh_at_revision(
+                    root,
+                    Arc::clone(&self.snapshot),
+                    Some(requested),
+                    previous_capability,
+                    expected_revision,
+                )
+                .unwrap_or_else(|error| {
+                    Arc::new(SemanticPackWarm {
+                        query_intent,
+                        ..SemanticPackWarm::settled_for(
+                            &self.snapshot,
+                            Some(Arc::new(WorkspacePackActivationState::unavailable(
+                                self.snapshot
+                                    .begin_semantic_model_activation_at_revision(expected_revision),
+                                None,
+                                Vec::new(),
+                                error,
+                            ))),
+                        )
+                    })
+                });
             self.semantic_packs.detach_settler();
             self.semantic_packs = replacement;
             self.attach_pack_settler();
@@ -8474,6 +12961,7 @@ impl WorkspaceSession {
         &mut self,
         semantic_packs: &Arc<SemanticPackWarm>,
     ) -> Result<(), SearchToolsServiceError> {
+        self.retry_pending_recovery()?;
         if !Arc::ptr_eq(&self.semantic_packs, semantic_packs) {
             return Ok(());
         }
@@ -8496,9 +12984,15 @@ impl WorkspaceSession {
                 if self.refresh == PackRefresh::DeferredWhole
                     || self.snapshot.requires_whole_dependency_refresh()
                 {
+                    self.deferred_refresh_ecosystems.clear();
                     self.refresh_pack_activation();
                 } else {
-                    let stale = self.snapshot.stale_dependency_ecosystems();
+                    let mut stale = std::mem::take(&mut self.deferred_refresh_ecosystems);
+                    for ecosystem in self.snapshot.stale_dependency_ecosystems() {
+                        if !stale.contains(&ecosystem) {
+                            stale.push(ecosystem);
+                        }
+                    }
                     if stale.is_empty() {
                         self.refresh = PackRefresh::Idle;
                     } else {
@@ -8522,13 +13016,41 @@ impl WorkspaceSession {
             self.sync_pack_settler_pending_with_installed(installed.is_some());
             return Ok(());
         }
-        let Some((source, activated, documents)) = installed.as_ref() else {
+        let Some((source, activated, documents, expected_explicit_gen)) = installed.as_ref() else {
             self.recovering_pack_install = false;
             self.pack_install_failure = None;
+            let snapshot_unsettled_idle = self
+                .snapshot
+                .semantic_model_activation_observation()
+                .is_some_and(|obs| {
+                    !obs.producer_live
+                        && obs.read.as_ref().is_none_or(|read| {
+                            matches!(read.status(), SemanticModelOverlayStatus::Pending { .. })
+                        })
+                });
+            if semantic_packs.is_ready()
+                && self.refresh == PackRefresh::Idle
+                && snapshot_unsettled_idle
+            {
+                drop(installed);
+                self.refresh_pack_activation();
+                return Ok(());
+            }
             self.sync_pack_settler_pending_with_installed(false);
             return Ok(());
         };
         if source.ptr_eq(&Arc::downgrade(&self.snapshot)) {
+            if self.snapshot.explicit_selection_generation() != *expected_explicit_gen {
+                // An explicit host selection took ownership of this snapshot
+                // after this candidate was prepared; discard the stale
+                // candidate without overwriting or refreshing the explicit
+                // catalog selection.
+                *installed = None;
+                self.recovering_pack_install = false;
+                self.pack_install_failure = None;
+                self.sync_pack_settler_pending_with_installed(false);
+                return Ok(());
+            }
             match self.publish_settled(Arc::clone(activated), *documents) {
                 Ok(()) => {
                     if semantic_packs.is_ready() {
@@ -8570,8 +13092,18 @@ impl WorkspaceSession {
         } else {
             *installed = None;
             drop(installed);
+            let snapshot_unsettled_idle = self
+                .snapshot
+                .semantic_model_activation_observation()
+                .is_some_and(|obs| {
+                    !obs.producer_live
+                        && obs.read.as_ref().is_none_or(|read| {
+                            matches!(read.status(), SemanticModelOverlayStatus::Pending { .. })
+                        })
+                });
             if self.pack_activation_scope_changed()
                 || self.snapshot.requires_whole_dependency_refresh()
+                || snapshot_unsettled_idle
             {
                 self.refresh_pack_activation();
             } else {
@@ -8613,6 +13145,7 @@ impl WorkspaceSession {
             }
         }
         let activated = started.elapsed();
+        self.preinstall_hosted_semantic_ir()?;
         {
             let _scope = profiling::scope("mcp_hosted.query_index_warm_to_completion");
             self.snapshot.warm_query_indexes_to_completion();
@@ -8625,6 +13158,52 @@ impl WorkspaceSession {
             );
         }
         Ok(())
+    }
+
+    /// Install the persisted semantic IR a hosted resident server's semantic
+    /// tools read. A hosted read never writes SQLite, so the build must install
+    /// the rows before the snapshot becomes visible; otherwise every request
+    /// fails closed. A navigation-only toolset skips this entirely.
+    fn hosted_semantic_ir_build_cancellation(&self) -> CancellationToken {
+        self.lifetime
+            .as_ref()
+            .and_then(|lifetime| lifetime.build_cancellation())
+            .unwrap_or_default()
+    }
+
+    fn preinstall_hosted_semantic_ir(&self) -> Result<(), SearchToolsServiceError> {
+        install_hosted_resolution(
+            &self.snapshot,
+            self.advertises_resolution_tools,
+            &self.hosted_semantic_ir_build_cancellation(),
+        )?;
+        install_hosted_semantic_ir(
+            &self.snapshot,
+            self.advertises_semantic_tools,
+            &self.hosted_semantic_ir_build_cancellation(),
+        )
+    }
+
+    /// Install IR for a successor source snapshot before it becomes visible.
+    ///
+    /// Watcher deltas and foreground writers run their builds and pins under
+    /// `without_project_reads`. Lowering must read the successor's edited
+    /// sources through the real project-read recorder, so this lifts the
+    /// suppression for exactly the pre-install step.
+    fn preinstall_hosted_semantic_ir_for(
+        &self,
+        workspace: &WorkspaceAnalyzer,
+    ) -> Result<(), SearchToolsServiceError> {
+        if (!self.advertises_semantic_tools && !self.advertises_resolution_tools)
+            || !brokk_bifrost_core::hosted_resident::enabled()
+        {
+            return Ok(());
+        }
+        let build_token = self.hosted_semantic_ir_build_cancellation();
+        brokk_bifrost_core::analyzer::project_reads::with_project_read_suppression(false, || {
+            install_hosted_resolution(workspace, self.advertises_resolution_tools, &build_token)?;
+            install_hosted_semantic_ir(workspace, self.advertises_semantic_tools, &build_token)
+        })
     }
 
     /// Make a deferred build's session final before it is installed for the
@@ -8700,30 +13279,50 @@ impl WorkspaceSession {
     }
 
     fn complete_jdk_alias_refresh(&self, records: &ToolchainVerifications) {
-        let phase = self.semantic_packs.snapshot_phase();
+        let state = self
+            .semantic_packs
+            .state
+            .lock()
+            .expect("semantic-pack warm mutex poisoned");
+        let (is_failed, settled_state) = match &*state {
+            PackWarmState::Failed => (true, None),
+            PackWarmState::Settled(state) => (false, state.clone()),
+            _ => (false, None),
+        };
+        drop(state);
         let installed = self
             .semantic_packs
             .final_snapshot_installed
             .load(Ordering::Acquire);
-        records.refresh_completed(|alias| match &phase {
-            SessionPackActivation::Failed(_) => JdkAliasRefreshOutcome::ActivationFailed,
-            SessionPackActivation::Settled(Some(state))
-                if !installed && state.failure.is_some() =>
-            {
-                JdkAliasRefreshOutcome::ActivationFailed
+        let model_complete = self
+            .snapshot
+            .current_semantic_model_activation_read()
+            .is_some_and(|read| read.status().is_model_complete());
+        records.refresh_completed(|alias| {
+            if is_failed {
+                return JdkAliasRefreshOutcome::ActivationFailed;
             }
-            _ if !installed => JdkAliasRefreshOutcome::SnapshotInstallFailed,
-            SessionPackActivation::Settled(Some(state)) => match &state.jdk_alias_outcomes {
-                Some(outcomes) => outcomes.get(alias).copied().unwrap_or_else(|| {
-                    if state.overlay.is_model_complete() {
-                        JdkAliasRefreshOutcome::NoAlias
-                    } else {
-                        JdkAliasRefreshOutcome::ActivationFailed
-                    }
+            if !installed {
+                return if settled_state
+                    .as_ref()
+                    .is_some_and(|state| state.activation_failed)
+                {
+                    JdkAliasRefreshOutcome::ActivationFailed
+                } else {
+                    JdkAliasRefreshOutcome::SnapshotInstallFailed
+                };
+            }
+            match settled_state
+                .as_ref()
+                .and_then(|state| state.jdk_alias_outcomes.as_ref())
+            {
+                Some(outcomes) => outcomes.get(alias).copied().unwrap_or(if model_complete {
+                    JdkAliasRefreshOutcome::NoAlias
+                } else {
+                    JdkAliasRefreshOutcome::ActivationFailed
                 }),
                 None => JdkAliasRefreshOutcome::ActivationFailed,
-            },
-            _ => JdkAliasRefreshOutcome::ActivationFailed,
+            }
         });
     }
 
@@ -8804,10 +13403,9 @@ mod release_coverage_tests {
     fn pinned(service: &SearchToolsService) -> PinnedPackCoverage {
         let guard = service.session.read().unwrap();
         let session = guard.as_ref().unwrap();
-        // The synchronous constructors already ran the ordinary activation
-        // route eagerly. Read the coverage it pinned instead of running a
-        // second full activation per workspace: six catalog opens and SQLite
-        // initializations made this test a load multiplier (#14097).
+        // Manual sessions start lazily. Settle that one startup before
+        // observing the release coverage its actual activation selected.
+        session.semantic_packs.wait();
         session
             .semantic_packs
             .best_known_state()
@@ -8838,6 +13436,39 @@ mod release_coverage_tests {
         let java_languages = languages(&java.coverage);
         assert!(java_languages.contains("java"), "{java_languages:?}");
         assert!(!java_languages.contains("python"), "{java_languages:?}");
+
+        std::fs::create_dir_all(root.join(".bifrost")).unwrap();
+        std::fs::write(
+            root.join(".bifrost/packs.json"),
+            r#"{"schema_version":1,"ecosystems":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("b.cpp"), "int fresh_language() { return 1; }\n").unwrap();
+        service
+            .call_tool_value(
+                "update_paths",
+                json!({"paths": [".bifrost/packs.json", "b.cpp"]}),
+            )
+            .unwrap();
+        service.snapshot_for_query_with_cancellation(None).unwrap();
+        let refreshed = pinned(&service);
+        assert!(refreshed.coverage.covers_entry("cpp", "language"));
+        assert!(BOOTSTRAPS.lock().unwrap().contains(&refreshed.coverage));
+        {
+            let guard = service.session.read().unwrap();
+            let state = guard
+                .as_ref()
+                .unwrap()
+                .semantic_packs
+                .best_known_state()
+                .unwrap();
+            assert!(
+                state.config.as_ref().unwrap().ecosystems().is_empty(),
+                "refresh must reload the current packs document"
+            );
+            assert!(state.ecosystems.is_empty());
+            assert!(state.update_source.is_some());
+        }
 
         let (_both, root) = workspace_with(&[("A.java", "class A {}\n"), ("b.py", "x = 1\n")]);
         let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
@@ -8874,6 +13505,8 @@ mod release_coverage_tests {
         )
         .unwrap();
         let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let before = pinned(&service);
+        assert!(!before.coverage.covers_entry("cpp", "language"));
         // C++ adds an intrinsic (cpp, language) pair while the kept ecosystems
         // stay [jvm].
         std::fs::write(root.join("b.cpp"), "int f() { return 1; }\n").unwrap();
@@ -8895,7 +13528,7 @@ mod release_coverage_tests {
         );
         assert!(matches!(
             session.pack_activation(),
-            SessionPackActivation::Settled(_)
+            SessionPackActivation::Settled
         ));
     }
 
@@ -8911,21 +13544,21 @@ mod release_coverage_tests {
                     update_source: None,
                     config: None,
                     ecosystems: Vec::new(),
-                    failure: None,
+                    activation_failed: false,
                     jdk_alias_outcomes: None,
-                    overlay: SemanticModelOverlayStatus::NoModels,
                     pending_acquisitions: Vec::new(),
                     shipped_pack_acquisition_pending: None,
-                    coverage: Some(PinnedPackCoverage {
-                        coverage: ReleaseCoverage::Covered(CoveredRelease {
+                    coverage: Some(PinnedPackCoverage(WorkspaceBootstrapSelection::new(
+                        ReleaseCoverage::Covered(CoveredRelease {
                             languages: languages
                                 .iter()
                                 .map(|&language| language.to_owned())
                                 .collect(),
                             ..CoveredRelease::default()
                         }),
-                        evidence: Vec::new(),
-                    }),
+                        Vec::new(),
+                        session.snapshot.retention_budget(),
+                    ))),
                 })));
         }
         (temp, service)
@@ -8946,7 +13579,7 @@ mod release_coverage_tests {
         let (_temp, service) = session_pinned_to(&["java", "kotlin", "scala"]);
         assert!(matches!(
             activation(&service),
-            SessionPackActivation::Settled(_)
+            SessionPackActivation::Settled
         ));
     }
 
@@ -9043,7 +13676,7 @@ mod pack_input_change_tests {
             .unwrap()
             .snapshot
             .analyzer()
-            .dependency_discovery_evidence(language)
+            .peek_dependency_discovery_evidence(language)
             .expect("ecosystem proof")
     }
 
@@ -9203,6 +13836,9 @@ mod pack_input_change_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19773: explicit MCP invalidation lost the generation ignore certificate"
+    )]
     fn unrelated_edit_carries_ecosystems_without_worker() {
         let temp = tempfile::tempdir().unwrap();
         let _environment =
@@ -9223,6 +13859,7 @@ mod pack_input_change_tests {
             "{\"name\":\"example\",\"version\":\"1.0.0\"}",
         )
         .unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
         let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
         let proof = |language| {
             service.snapshot_for_query_with_cancellation(None).unwrap();
@@ -9232,7 +13869,7 @@ mod pack_input_change_tests {
                 .unwrap()
                 .snapshot
                 .analyzer()
-                .dependency_discovery_evidence(language)
+                .peek_dependency_discovery_evidence(language)
                 .expect("ecosystem proof")
         };
         let npm = proof(Language::TypeScript);
@@ -9242,6 +13879,25 @@ mod pack_input_change_tests {
             let guard = service.session.read().unwrap();
             Arc::clone(&guard.as_ref().unwrap().semantic_packs)
         };
+        #[cfg(feature = "test-support")]
+        let (_, events) =
+            brokk_bifrost_analysis::analyzer::read_verification::capture_update_delta(|| {
+                service
+                    .call_tool_value("update_paths", json!({"paths": ["src/lib.rs"]}))
+                    .unwrap()
+            });
+        #[cfg(feature = "test-support")]
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                brokk_bifrost_analysis::analyzer::read_verification::UpdateDeltaEvent::Decision {
+                    certified: true,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        #[cfg(not(feature = "test-support"))]
         service
             .call_tool_value("update_paths", json!({"paths": ["src/lib.rs"]}))
             .unwrap();
@@ -9252,6 +13908,342 @@ mod pack_input_change_tests {
         assert!(Arc::ptr_eq(&before_worker, &after_worker));
         assert!(Arc::ptr_eq(&npm, &proof(Language::TypeScript)));
         assert!(Arc::ptr_eq(&cargo, &proof(Language::Rust)));
+        assert_dependency_evidence_matches_cold(&service, &root);
+    }
+
+    /// The witness of the listing a generation's own membership retained.
+    #[cfg(feature = "test-support")]
+    fn generation_witness(analyzer: &WorkspaceAnalyzer) -> Option<[u8; 32]> {
+        analyzer
+            .analyzer()
+            .generation_membership()
+            .listing()
+            .ok()
+            .and_then(|listing| listing.witness())
+    }
+
+    #[cfg(feature = "test-support")]
+    fn observed_source_update(
+        service: &SearchToolsService,
+        root: &Path,
+        value: i32,
+    ) -> (
+        Option<[u8; 32]>,
+        Option<[u8; 32]>,
+        Vec<brokk_bifrost_analysis::analyzer::read_verification::UpdateDeltaEvent>,
+    ) {
+        let old = service.analyzer_snapshot().unwrap();
+        let old_digest = generation_witness(&old);
+        std::fs::write(
+            root.join("src/lib.rs"),
+            format!("pub fn value() -> i32 {{ {value} }}\n"),
+        )
+        .unwrap();
+        let (_, events) =
+            brokk_bifrost_analysis::analyzer::read_verification::capture_update_delta(|| {
+                service
+                    .call_tool_value("update_paths", json!({"paths": ["src/lib.rs"]}))
+                    .unwrap()
+            });
+        let new = service.analyzer_snapshot().unwrap();
+        let old_membership = old.analyzer().generation_membership();
+        let new_membership = new.analyzer().generation_membership();
+        let old_files = old_membership.listing().unwrap().files();
+        let new_files = new_membership.listing().unwrap().files();
+        assert_eq!(old_files, new_files);
+        for file in old_files.iter() {
+            assert!(old_membership.contains_selected_source(file).is_some());
+            assert_eq!(
+                old_membership.contains_selected_source(file),
+                new_membership.contains_selected_source(file),
+                "{file:?}"
+            );
+        }
+        (old_digest, generation_witness(&new), events)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn assert_ignore_fallback(
+        old: Option<[u8; 32]>,
+        new: Option<[u8; 32]>,
+        events: &[brokk_bifrost_analysis::analyzer::read_verification::UpdateDeltaEvent],
+    ) {
+        assert!(
+            old.is_some() && new.is_some() && old != new,
+            "{old:?} {new:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                brokk_bifrost_analysis::analyzer::read_verification::UpdateDeltaEvent::Decision {
+                    certified: false,
+                    reason: "retained ignore observation unavailable"
+                }
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19773: unreported gitignore edits must invalidate bounded updates"
+    )]
+    fn unreported_gitignore_change_falls_back() {
+        let (_temp, root, _environment) = mixed_dependency_workspace();
+        std::fs::write(root.join(".gitignore"), "missing-one\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        dependency_proof(&service, Language::Rust);
+        std::fs::write(root.join(".gitignore"), "missing-two\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let (old, new, events) = observed_source_update(&service, &root, 2);
+        assert_ignore_fallback(old, new, &events);
+        assert_dependency_evidence_matches_cold(&service, &root);
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19773: unreported Git info exclude edits must invalidate bounded updates"
+    )]
+    fn unreported_info_exclude_change_falls_back() {
+        let (_temp, root, _environment) = mixed_dependency_workspace();
+        let exclude = root.join(".git/info/exclude");
+        std::fs::write(&exclude, "missing-one\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        dependency_proof(&service, Language::Rust);
+        std::fs::write(&exclude, "missing-two\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let (old, new, events) = observed_source_update(&service, &root, 2);
+        assert_ignore_fallback(old, new, &events);
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19773: unreported index membership changes must invalidate bounded updates"
+    )]
+    fn index_membership_flip_falls_back_but_tracked_edit_certifies() {
+        let (_temp, root, _environment) = mixed_dependency_workspace();
+        let repo = git2::Repository::open(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("src/lib.rs")).unwrap();
+        index.write().unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        dependency_proof(&service, Language::Rust);
+        let (old, new, events) = observed_source_update(&service, &root, 2);
+        assert!(old.is_some() && old == new, "{old:?} {new:?}");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                brokk_bifrost_analysis::analyzer::read_verification::UpdateDeltaEvent::Decision {
+                    certified: true,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        index.read(true).unwrap();
+        index.add_path(Path::new("app.ts")).unwrap();
+        index.write().unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let (old, new, events) = observed_source_update(&service, &root, 3);
+        assert_ignore_fallback(old, new, &events);
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19773: a refilled mutable cache cannot certify an unconfirmed old generation"
+    )]
+    fn old_unconfirmed_generation_stays_uncertified_after_refill() {
+        use brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation;
+        let (_temp, root, _environment) = mixed_dependency_workspace();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let rule = root.join(".gitignore");
+        std::fs::write(&rule, "missing\n").unwrap();
+        std::fs::File::open(&rule)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        dependency_proof(&service, Language::Rust);
+        let old = service.analyzer_snapshot().unwrap();
+        let membership = old.analyzer().generation_membership();
+        assert!(matches!(
+            membership.ignore_observation(),
+            RetainedIgnoreObservation::InputsUnconfirmed(_)
+        ));
+        assert_eq!(
+            old.analyzer()
+                .generation_membership()
+                .listing()
+                .unwrap()
+                .witness(),
+            None
+        );
+        std::fs::remove_file(&rule).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let project = old.analyzer().project();
+        project.invalidate_cached_file_listing();
+        let fresh = project.all_files_with_ignore_observation().unwrap();
+        assert!(matches!(
+            fresh.ignore_observation,
+            RetainedIgnoreObservation::Ok
+        ));
+        assert!(fresh.listing.witness().is_some());
+        std::fs::write(root.join("src/lib.rs"), "pub fn value() -> i32 { 2 }\n").unwrap();
+        let (_, events) =
+            brokk_bifrost_analysis::analyzer::read_verification::capture_update_delta(|| {
+                old.update(&BTreeSet::from([ProjectFile::new(&root, "src/lib.rs")]))
+            });
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                brokk_bifrost_analysis::analyzer::read_verification::UpdateDeltaEvent::Decision {
+                    certified: false,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        assert_eq!(
+            membership.listing().unwrap().witness(),
+            None,
+            "the old generation's own listing keeps no witness"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19773: new directories discover ignore inputs while existing directories preserve certificates"
+    )]
+    fn directory_discovery_controls_bounded_membership_updates() {
+        use brokk_bifrost_analysis::analyzer::read_verification::{
+            UpdateDeltaEvent, capture_update_delta,
+        };
+        let (_temp, root, _environment) = mixed_dependency_workspace();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        dependency_proof(&service, Language::Rust);
+        let update = |path: &str| {
+            let (_, events) = capture_update_delta(|| {
+                service
+                    .call_tool_value("update_paths", json!({"paths": [path]}))
+                    .unwrap()
+            });
+            events
+        };
+        std::fs::write(root.join("src/added.rs"), "pub fn added() {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let added = update("src/added.rs");
+        assert!(
+            added.iter().any(|event| matches!(
+                event,
+                UpdateDeltaEvent::Decision {
+                    certified: true,
+                    ..
+                }
+            )),
+            "{added:?}"
+        );
+        std::fs::remove_file(root.join("src/added.rs")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let removed = update("src/added.rs");
+        assert!(
+            removed.iter().any(|event| matches!(
+                event,
+                UpdateDeltaEvent::Decision {
+                    certified: true,
+                    ..
+                }
+            )),
+            "{removed:?}"
+        );
+        let old = generation_witness(&service.analyzer_snapshot().unwrap());
+        std::fs::create_dir(root.join("newdir")).unwrap();
+        std::fs::write(root.join("newdir/added.rs"), "pub fn added() {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let events = update("newdir/added.rs");
+        let new = generation_witness(&service.analyzer_snapshot().unwrap());
+        assert_ignore_fallback(old, new, &events);
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19773: a redirected GIT_CONFIG must not hide the excludes file that git status reads"
+    )]
+    fn alternate_git_config_cannot_hide_status_excludes() {
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(value) => std::env::set_var("GIT_CONFIG", value),
+                        None => std::env::remove_var("GIT_CONFIG"),
+                    }
+                }
+            }
+        }
+        let (temp, root, _environment) = mixed_dependency_workspace();
+        let status_excludes = temp.path().join("status-excludes");
+        std::fs::write(&status_excludes, "missing-one\n").unwrap();
+        git2::Repository::open(&root)
+            .unwrap()
+            .config()
+            .unwrap()
+            .set_str("core.excludesFile", status_excludes.to_str().unwrap())
+            .unwrap();
+        let alternate_excludes = temp.path().join("alternate-excludes");
+        std::fs::write(&alternate_excludes, "other\n").unwrap();
+        let alternate = temp.path().join("alternate-config");
+        std::fs::write(
+            &alternate,
+            format!("[core]\n excludesFile = {}\n", alternate_excludes.display()),
+        )
+        .unwrap();
+        // The test environment lock is held by `_environment`.
+        let _restore = Restore(std::env::var_os("GIT_CONFIG"));
+        unsafe { std::env::set_var("GIT_CONFIG", &alternate) };
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        dependency_proof(&service, Language::Rust);
+        std::fs::write(&status_excludes, "missing-two\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let (old, new, events) = observed_source_update(&service, &root, 2);
+        assert_ignore_fallback(old, new, &events);
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19773: the configured global Git config must still certify an ordinary explicit update"
+    )]
+    fn configured_global_git_config_still_certifies_an_explicit_update() {
+        let (_temp, root, _environment) = mixed_dependency_workspace();
+        let global = std::env::var_os("GIT_CONFIG_GLOBAL").expect("the harness exports it");
+        std::fs::write(&global, "[core]\n\tabbrev = 9\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        dependency_proof(&service, Language::Rust);
+        let (old, new, events) = observed_source_update(&service, &root, 2);
+        assert!(old.is_some() && old == new, "{old:?} {new:?}");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                brokk_bifrost_analysis::analyzer::read_verification::UpdateDeltaEvent::Decision {
+                    certified: true,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        assert_dependency_evidence_matches_cold(&service, &root);
     }
 
     #[test]
@@ -9267,11 +14259,15 @@ mod pack_input_change_tests {
         let mut guard = service.session.write().unwrap();
         let session = guard.as_mut().unwrap();
         let obsolete = Arc::clone(&session.snapshot);
-        let current = Arc::new(obsolete.as_ref().clone());
-        session.publish(Arc::clone(&current), None).unwrap();
-        let warm = Arc::new(SemanticPackWarm::settled(None));
+        let candidate = Arc::new(obsolete.as_ref().clone());
+        session.publish(Arc::clone(&candidate), None).unwrap();
+        // Installation may clone the candidate when it assigns the new epoch.
+        // Stage and compare against the snapshot actually installed.
+        let current = Arc::clone(&session.snapshot);
+        assert!(!Arc::ptr_eq(&obsolete, &current));
+        let warm = Arc::new(SemanticPackWarm::settled_for(&current, None));
         *warm.installed_snapshot.lock().unwrap() =
-            Some((Arc::downgrade(&obsolete), obsolete, None));
+            Some((Arc::downgrade(&obsolete), obsolete, None, 0));
         session.semantic_packs = Arc::clone(&warm);
         session.settle_pack_stage(&warm).unwrap();
         assert!(Arc::ptr_eq(&session.snapshot, &current));
@@ -9336,7 +14332,7 @@ mod pack_input_change_tests {
                 .unwrap()
                 .snapshot
                 .analyzer()
-                .dependency_discovery_evidence(Language::TypeScript)
+                .peek_dependency_discovery_evidence(Language::TypeScript)
         };
         let before = evidence().expect("initial npm dependency proof is published");
         assert!(before.declares_module_path("lodash"), "{before:?}");
@@ -9680,7 +14676,7 @@ impl Drop for PackSettler {
 }
 
 impl WorkspaceSession {
-    fn install_pack_settler(&mut self, shared: &Arc<RwLock<Option<Self>>>) {
+    fn install_pack_settler(&mut self, shared: &Arc<RwLock<SessionBinding>>) {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let shared = Arc::downgrade(shared);
         let document_root = Arc::downgrade(&self.document_root);
@@ -9698,6 +14694,8 @@ impl WorkspaceSession {
         let worker = std::thread::Builder::new()
             .name("bifrost-pack-settlement".into())
             .spawn(move || {
+                let _retire =
+                    crate::panic_retirement::RetireIfPanicking("semantic-pack settlement thread");
                 let mut retry = false;
                 loop {
                     if stop.load(Ordering::Acquire) {
@@ -9802,6 +14800,13 @@ impl WorkspaceSession {
                                 }
                             }
                             Err(panic) => {
+                                // The settlement mutated the session in place
+                                // and was cut short, so a hosted server retires
+                                // rather than serving from it.
+                                crate::panic_retirement::retire_background(
+                                    "semantic-pack settlement thread",
+                                    panic.as_ref(),
+                                );
                                 let error =
                                     reported_panic("semantic-pack settlement thread", panic);
                                 eprintln!("{error}");
@@ -9937,10 +14942,7 @@ thread_local! {
 
 /// Like the semantic-pack worker, this dispatcher runs on a named thread.
 /// The bounded channel keeps request callbacks free of workspace locks.
-fn install_toolchain_wake(
-    shared: &Arc<RwLock<Option<WorkspaceSession>>>,
-    session: &WorkspaceSession,
-) {
+fn install_toolchain_wake(shared: &Arc<RwLock<SessionBinding>>, session: &WorkspaceSession) {
     let Some(store) = session.snapshot.store() else {
         return;
     };
@@ -9971,6 +14973,7 @@ fn install_toolchain_wake(
     let worker = std::thread::Builder::new()
         .name("bifrost-jvm-refresh".into())
         .spawn(move || {
+            let _retire = crate::panic_retirement::RetireIfPanicking("JVM refresh worker");
             #[cfg(test)]
             let observe = |point| {
                 if let Some(probe) = &probe {
@@ -10145,6 +15148,15 @@ impl WorkspaceLifetimes {
 }
 
 impl WorkspaceLifetime {
+    /// The build-phase cancellation token of this workspace's initial (or
+    /// current) build, when the build has installed one.
+    fn build_cancellation(&self) -> Option<CancellationToken> {
+        self.build_cancellation
+            .lock()
+            .expect("workspace build cancellation poisoned")
+            .clone()
+    }
+
     fn set_phase(&self, phase: &'static str) {
         *self
             .phase
@@ -10219,18 +15231,31 @@ impl WorkspaceSessionRetirement {
             lifetime.root.display(),
             lifetime.generation
         );
-        if let Err(panic) = crate::panic_report::report_panics(context, || match work {
-            RetiredWorkspaceWork::Session(session) => drop(session),
-            RetiredWorkspaceWork::Build(handle) => match handle.join() {
-                Ok(Ok((_, _, session))) => {
-                    session.cancel_warms();
-                    drop(session);
-                }
-                Ok(Err(error)) => eprintln!("Retired workspace build stopped: {error}"),
-                Err(panic) => eprintln!("{}", reported_panic("retired workspace build", panic)),
-            },
-        }) {
-            eprintln!("{panic}");
+        // A panic while tearing down a replaced workspace leaves its caches
+        // and stores half released, and a hosted server shares them with the
+        // workspace that replaced it, so it retires. Unwind-safe: hosted mode
+        // exits; elsewhere the old report-and-continue behavior is kept.
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match work {
+                RetiredWorkspaceWork::Session(session) => drop(session),
+                RetiredWorkspaceWork::Build(handle) => match handle.join() {
+                    Ok(Ok((_, _, session))) => {
+                        session.cancel_warms();
+                        drop(session);
+                    }
+                    Ok(Err(error)) => eprintln!("Retired workspace build stopped: {error}"),
+                    Err(panic) => {
+                        crate::panic_retirement::retire_background(
+                            "retired workspace build",
+                            panic.as_ref(),
+                        );
+                        eprintln!("{}", reported_panic("retired workspace build", panic));
+                    }
+                },
+            }))
+        {
+            crate::panic_retirement::retire_background(&context, payload.as_ref());
+            eprintln!("{}", reported_panic(context, payload));
         }
         lifetime.set_phase("releasing workspace resources");
         drop(lifetime);
@@ -10259,6 +15284,9 @@ impl WorkspaceSessionRetirement {
             let worker = std::thread::Builder::new()
                 .name("bifrost-session-retirement".to_owned())
                 .spawn(move || {
+                    let _retire = crate::panic_retirement::RetireIfPanicking(
+                        "workspace session retirement worker",
+                    );
                     for retired in receiver {
                         Self::teardown(retired);
                     }
@@ -10827,6 +15855,21 @@ impl SearchToolsService {
         ))
     }
 
+    /// Whether another operation can acquire the session write lock now.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn session_write_available_for_test(&self) -> bool {
+        self.session.try_write().is_ok()
+    }
+
+    /// Render a typed LSP result as the product JSON tool response.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn render_lsp_response_for_test(response: &crate::searchtools::lsp::LspResponse) -> String {
+        serde_json::to_string(&ToolOutput::Text(crate::mcp_lsp::render(response)).into_value())
+            .expect("LSP text is valid JSON")
+    }
+
     /// Construct a manual service over `project` with an ephemeral
     /// (non-persisted) analyzer cache and a caller-supplied analyzer config.
     ///
@@ -10866,6 +15909,8 @@ impl SearchToolsService {
         config: AnalyzerConfig,
         host: Arc<HostActivationContext>,
     ) -> Result<Self, String> {
+        let generation = new_session_generation_context();
+        let _generation = generation.enter();
         // A manual service is its own budget owner.
         let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(
             config.retention_budget_bytes(),
@@ -10889,6 +15934,7 @@ impl SearchToolsService {
             project,
             config,
             HostActivationContext::library_none(),
+            None,
         )
     }
 
@@ -10898,7 +15944,12 @@ impl SearchToolsService {
         project: Arc<dyn Project>,
         config: AnalyzerConfig,
         host: Arc<HostActivationContext>,
+        revision_blobs: Option<
+            Arc<brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::RevisionBlobIdentities>,
+        >,
     ) -> Result<Self, String> {
+        let generation = new_session_generation_context();
+        let _generation = generation.enter();
         // A manual service is its own budget owner.
         let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(
             config.retention_budget_bytes(),
@@ -10907,6 +15958,7 @@ impl SearchToolsService {
             Arc::clone(&project),
             config,
             &budget,
+            revision_blobs,
         )
         .map_err(|error| format!("Failed to build scoped persisted workspace: {error}"))?;
         Self::new_manual_from_workspace(project, workspace, host)
@@ -10933,6 +15985,8 @@ impl SearchToolsService {
         config: AnalyzerConfig,
         host: Arc<HostActivationContext>,
     ) -> Result<Self, String> {
+        let generation = new_session_generation_context();
+        let _generation = generation.enter();
         // A manual service is its own budget owner.
         let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(
             config.retention_budget_bytes(),
@@ -10976,6 +16030,8 @@ impl SearchToolsService {
     where
         F: Fn(crate::analyzer::BuildProgressEvent) + Send + Sync + 'static,
     {
+        let generation = new_session_generation_context();
+        let _generation = generation.enter();
         // A manual service is its own budget owner.
         let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(
             config.retention_budget_bytes(),
@@ -11035,19 +16091,116 @@ impl SearchToolsService {
         ))
     }
 
-    /// Clone the active session's workspace analyzer for read-only use.
-    /// In-process drivers that derive their inputs from the same index the
-    /// service serves (the MCP property fuzzer's probe generator) use this
-    /// instead of building a second analyzer over the same root.
+    /// Select an explicit catalog before any lazy ambient activation. The
+    /// closure borrows the same producer token used by the warm worker, with
+    /// no session/state lock held and no workspace getter or reacquisition.
+    /// The returned value cannot borrow the call-bounded selection token.
+    ///
+    /// ```compile_fail
+    /// use brokk_bifrost_mcp::SearchToolsService;
+    /// fn cannot_escape(service: &SearchToolsService) {
+    ///     let escaped = service.with_semantic_model_activation(|token| token);
+    /// }
+    /// ```
+    pub fn with_semantic_model_activation<R>(
+        &self,
+        activate: impl FnOnce(crate::analyzer::workspace::SemanticModelSelectionToken<'_, '_>) -> R,
+    ) -> Result<R, String> {
+        loop {
+            let workspace_gen = self.workspace_generation();
+            let (workspace, revision, source_fence) = {
+                let session = self.session.read().map_err(|_| "session lock poisoned")?;
+                let session = session.as_ref().ok_or("no active workspace session")?;
+                let workspace = &session.snapshot;
+                (
+                    Arc::clone(workspace),
+                    workspace.semantic_model_activation_revision(),
+                    session.source_fence_generation,
+                )
+            };
+            let transaction = workspace.begin_semantic_model_activation_at_revision(revision);
+            // Record explicit ownership BEFORE inspecting session.snapshot so
+            // any concurrent PackSettler either already replaced
+            // session.snapshot (observed below -> retry on the settled clone)
+            // or subsequently sees the bumped generation and discards its
+            // ambient candidate without overwriting this explicit selection.
+            transaction.mark_explicit_selection();
+            // Use `try_read()` while holding the activation gate so we never
+            // block on a `session.write()` holder that may itself acquire the
+            // activation gate (e.g., refresh spawn-failure fallback).
+            let settled_same_source = match self.session.try_read() {
+                Ok(guard) => {
+                    self.workspace_generation() == workspace_gen
+                        && guard.as_ref().is_some_and(|session| {
+                            session.source_fence_generation == source_fence
+                                && !Arc::ptr_eq(&session.snapshot, &workspace)
+                        })
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    drop(transaction);
+                    drop(self.session.read());
+                    continue;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err("session lock poisoned".to_owned());
+                }
+            };
+            if settled_same_source {
+                drop(transaction);
+                continue;
+            }
+            return Ok(activate(transaction.selection_token()));
+        }
+    }
+
+    #[cfg(test)]
+    fn with_semantic_model_activation_after_capture<R>(
+        &self,
+        after_capture: impl FnOnce(),
+        activate: impl FnOnce(crate::analyzer::workspace::SemanticModelSelectionToken<'_, '_>) -> R,
+    ) -> Result<R, String> {
+        let (workspace, revision) = {
+            let session = self.session.read().map_err(|_| "session lock poisoned")?;
+            let workspace = &session
+                .as_ref()
+                .ok_or("no active workspace session")?
+                .snapshot;
+            (
+                Arc::clone(workspace),
+                workspace.semantic_model_activation_revision(),
+            )
+        };
+        // A deterministic scheduling hook for the capture/acquisition boundary;
+        // production supplies the zero-sized no-op above. No session lock is held.
+        after_capture();
+        let transaction = workspace.begin_semantic_model_activation_at_revision(revision);
+        transaction.mark_explicit_selection();
+        Ok(activate(transaction.selection_token()))
+    }
+
+    /// Admit and clone the active workspace through the same readiness decision
+    /// as a service query. Manual sessions settle their full activation;
+    /// background sessions may return the installed stage. Call without holding
+    /// session/state locks; asynchronous hosts run this synchronous accessor on
+    /// their blocking executor, like the other synchronous query entry points.
     pub fn analyzer_snapshot(&self) -> Result<Arc<WorkspaceAnalyzer>, String> {
-        let session = self
-            .session
-            .read()
-            .map_err(|_| "workspace session lock poisoned".to_string())?;
-        session
-            .as_ref()
-            .map(|session| Arc::clone(&session.snapshot))
-            .ok_or_else(|| "no active workspace session".to_string())
+        self.ensure_ready_with_cancellation(None)
+            .map_err(|error| error.message)?;
+        {
+            let session = self
+                .session
+                .read()
+                .map_err(|_| "workspace session lock poisoned".to_string())?;
+            let session = session
+                .as_ref()
+                .ok_or_else(|| "no active workspace session".to_string())?;
+            if session.semantic_packs.query_intent == PackQueryIntent::Background {
+                return Ok(Arc::clone(&session.snapshot));
+            }
+        }
+        self.settle_installed_pack_stage(None)
+            .map(|(snapshot, _, _)| snapshot)
+            .map_err(|error| error.message)
     }
 
     /// Settle background indexes before observing deterministic test counters.
@@ -11115,9 +16268,14 @@ impl SearchToolsService {
         };
         // Capture only immutable handles under the session lock. Join workers
         // after releasing it, following the existing M5a index-warm barrier.
-        packs.wait_for_worker();
+        packs
+            .worker
+            .drain_for_test()
+            .map_err(|panic| reported_panic("semantic-pack warm thread", panic).to_string())?;
         for warm in retired_packs {
-            warm.wait_for_worker();
+            warm.worker
+                .drain_for_test()
+                .map_err(|panic| reported_panic("semantic-pack warm thread", panic).to_string())?;
         }
         self.wait_for_index_warm_for_test()?;
         {
@@ -11140,7 +16298,9 @@ impl SearchToolsService {
         let settled = self.retention_budget.snapshot();
         let mut census = RetentionCensus::new();
         snapshot.retention_census_for_test(&mut census);
-        self.flow_state.retention_census_for_test(&mut census);
+        self.flow_state
+            .backend()
+            .retention_census_for_test(&mut census);
         if let Some(listing) = listing {
             listing.retention_census_for_test(&mut census);
         } else {
@@ -11362,13 +16522,15 @@ impl SearchToolsService {
             if generation != self.workspace_generation() {
                 continue;
             }
+            let build_cancellation = snapshot.build_cancellation().clone();
             let result = {
                 let snapshot = snapshot.enter();
                 // The coordinator analyzes this session's project under the
                 // policy configuration and activates the policy's semantic
                 // sources itself, as every entry point does (#3735).
                 let runtime =
-                    CodeIntelligenceRuntime::new(&snapshot, &self.flow_state, Some(cancellation));
+                    CodeIntelligenceRuntime::new(&snapshot, &self.flow_state, Some(cancellation))
+                        .with_semantic_ir_build_cancellation(build_cancellation);
                 runtime
                     .evaluate_policy_inputs(root, policy_inputs, options, &self.retention_budget)
                     .map_err(|error| SearchToolsServiceError::internal(error.to_string()))
@@ -11629,13 +16791,18 @@ impl SearchToolsService {
                     .map_err(SearchToolsServiceError::internal)?,
             );
         }
-        self.call_tool_output_with_transport_queue_wait(
+        let result = self.call_tool_output_with_transport_queue_wait(
             name,
             arguments,
             render_options,
             cancellation,
             Duration::ZERO,
-        )
+        );
+        #[cfg(all(unix, feature = "test-support"))]
+        if let Some(cancellation) = cancellation {
+            cancellation.signal_after_work_for_test();
+        }
+        result
     }
 
     /// Execute a tool after an MCP host waited for analyzer capacity.
@@ -11677,6 +16844,7 @@ impl SearchToolsService {
         // Declared first so it drops last: a release starts only after the
         // index warm this request schedules at its end has been registered.
         let _heap_activity = brokk_bifrost_core::heap_release::IdleHeapRelease::process().request();
+        let _attribution = crate::analyzer::ReadAttribution::for_request().install();
         let _retention =
             profiling::retention_scope(&self.retention_budget, "service_request", name);
         let retry_arguments = arguments.clone();
@@ -11689,13 +16857,14 @@ impl SearchToolsService {
             cancellation,
             transport_timings,
             None,
+            None,
         );
         let result = match result {
-            Err(error)
-                if error.is_stale_analyzer_generation()
-                    && !cancellation.is_some_and(CancellationToken::is_cancelled) =>
-            {
+            Err(error) if error.is_stale_analyzer_generation() => {
+                // Cancellation wins over a stale answer at every step (#20013).
+                check_snapshot_cancellation(cancellation)?;
                 self.reload_stale_workspace_snapshot(workspace_generation, name, error.code)?;
+                check_snapshot_cancellation(cancellation)?;
                 self.call_tool_output_with_transport_queue_wait_inner(
                     name,
                     retry_arguments,
@@ -11703,8 +16872,9 @@ impl SearchToolsService {
                     cancellation,
                     transport_timings,
                     None,
+                    None,
                 )
-                .map_err(|error| self.finish_stale_workspace_retry(error))
+                .map_err(|error| self.finish_stale_workspace_retry(error, cancellation))
             }
             result => result,
         };
@@ -11721,9 +16891,32 @@ impl SearchToolsService {
         transport_timings: TransportTimings,
         suppression_preflight: Option<PreparedRunPolicyPreflight>,
     ) -> Result<ToolOutput, SearchToolsServiceError> {
+        self.call_tool_output_with_detail(
+            name,
+            arguments,
+            render_options,
+            cancellation,
+            transport_timings,
+            suppression_preflight,
+            &std::cell::Cell::new(false),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn call_tool_output_with_detail(
+        &self,
+        name: &str,
+        arguments: Value,
+        render_options: RenderOptions,
+        cancellation: Option<&CancellationToken>,
+        transport_timings: TransportTimings,
+        suppression_preflight: Option<PreparedRunPolicyPreflight>,
+        full_detail: &std::cell::Cell<bool>,
+    ) -> Result<ToolOutput, SearchToolsServiceError> {
         // Declared first so it drops last: a release starts only after the
         // index warm this request schedules at its end has been registered.
         let _heap_activity = brokk_bifrost_core::heap_release::IdleHeapRelease::process().request();
+        let _attribution = crate::analyzer::ReadAttribution::for_request().install();
         let _retention =
             profiling::retention_scope(&self.retention_budget, "service_request", name);
         let retry_arguments = arguments.clone();
@@ -11735,13 +16928,14 @@ impl SearchToolsService {
             cancellation,
             transport_timings,
             suppression_preflight,
+            Some(full_detail),
         );
         let result = match result {
-            Err(error)
-                if error.is_stale_analyzer_generation()
-                    && !cancellation.is_some_and(CancellationToken::is_cancelled) =>
-            {
+            Err(error) if error.is_stale_analyzer_generation() => {
+                // Cancellation wins over a stale answer at every step (#20013).
+                check_snapshot_cancellation(cancellation)?;
                 self.reload_stale_workspace_snapshot(workspace_generation, name, error.code)?;
+                check_snapshot_cancellation(cancellation)?;
                 let retry_preflight = if name == "run_policy" {
                     match self.preflight_run_policy(&retry_arguments)? {
                         RunPolicyPreflight::Valid(preflight) => Some(preflight),
@@ -11757,8 +16951,9 @@ impl SearchToolsService {
                     cancellation,
                     transport_timings,
                     retry_preflight,
+                    Some(full_detail),
                 )
-                .map_err(|error| self.finish_stale_workspace_retry(error))
+                .map_err(|error| self.finish_stale_workspace_retry(error, cancellation))
             }
             result => result,
         };
@@ -11766,6 +16961,7 @@ impl SearchToolsService {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call_tool_output_with_transport_queue_wait_inner(
         &self,
         name: &str,
@@ -11774,6 +16970,7 @@ impl SearchToolsService {
         cancellation: Option<&CancellationToken>,
         transport_timings: TransportTimings,
         suppression_preflight: Option<PreparedRunPolicyPreflight>,
+        full_detail: Option<&std::cell::Cell<bool>>,
     ) -> Result<ToolOutput, SearchToolsServiceError> {
         // Lifecycle tools bypass watcher delta application: refresh rebuilds
         // explicitly, activate replaces the whole workspace, and get is cheap.
@@ -11909,6 +17106,12 @@ impl SearchToolsService {
             };
             if params.targets_worktree() {
                 let snapshot = self.snapshot_for_query_with_cancellation(cancellation)?;
+                Self::ensure_workspace_resolution(
+                    &snapshot.source_snapshot,
+                    Some(&snapshot.build_cancellation),
+                    cancellation,
+                    "score_diff",
+                )?;
                 let result = self
                     .diff_scoring
                     .score_worktree(
@@ -11933,6 +17136,7 @@ impl SearchToolsService {
                 prepared,
                 cancellation,
                 transport_timings,
+                full_detail,
             );
         }
         if name == "list_policies" {
@@ -11983,6 +17187,42 @@ impl SearchToolsService {
                 snapshot
             }
         };
+        let needs_resolution = if name == "most_relevant_files" {
+            // Its ranking boundary admits resolution after validating seeds;
+            // this preserves the distinction between early cancellation and
+            // an interrupted ranking.
+            false
+        } else if name == "lsp" {
+            crate::searchtools::lsp::LspRequest::parse(&arguments)
+                .map(|request| request.operation.uses_position())
+                .unwrap_or(false)
+        } else {
+            tool_requires_resolution(name)
+        };
+        if needs_resolution {
+            let preparation = Self::ensure_workspace_resolution_classified(
+                &snapshot.source_snapshot,
+                Some(&snapshot.build_cancellation),
+                cancellation,
+                name,
+            );
+            if let Err(error) = preparation {
+                let cancelled_tool = matches!(
+                    name,
+                    "most_relevant_files"
+                        | "blast_radius"
+                        | "missing_tests"
+                        | "scan_usages_by_reference"
+                        | "scan_usages_by_location"
+                );
+                match error {
+                    WorkspaceResolutionError::CancelledOrPreparing(_)
+                        if cancelled_tool
+                            && cancellation.is_some_and(CancellationToken::is_cancelled) => {}
+                    error => return Err(error.into_error()),
+                }
+            }
+        }
         if cancellation.is_some_and(CancellationToken::is_cancelled)
             && !matches!(
                 name,
@@ -12005,6 +17245,7 @@ impl SearchToolsService {
                 &snapshot,
                 arguments,
                 render_options,
+                cancellation,
                 |workspace, params| {
                     search_symbols_with_cancellation(workspace.analyzer(), params, cancellation)
                 },
@@ -12013,6 +17254,7 @@ impl SearchToolsService {
                 &snapshot,
                 arguments,
                 render_options,
+                cancellation,
                 |workspace, params| {
                     get_symbol_locations_with_cancellation(
                         workspace.analyzer(),
@@ -12025,12 +17267,14 @@ impl SearchToolsService {
                 &snapshot,
                 arguments,
                 render_options,
+                cancellation,
                 |workspace, params| get_symbol_ancestors(workspace.analyzer(), params),
             ),
             "get_summaries" => Self::decode_render_and_run(
                 &snapshot,
                 arguments,
                 render_options,
+                cancellation,
                 |workspace, params| {
                     get_summaries_with_cancellation(workspace.analyzer(), params, cancellation)
                 },
@@ -12039,56 +17283,50 @@ impl SearchToolsService {
                 &snapshot,
                 arguments,
                 render_options,
+                cancellation,
                 |workspace, params| list_symbols(workspace.analyzer(), params),
             ),
             "list_function_sources" => {
-                let params = serde_json::from_value::<
-                    brokk_bifrost_tools::function_sources::ListFunctionSourcesParams,
-                >(arguments)
-                .map_err(|err| {
-                    SearchToolsServiceError::invalid_params(format!(
-                        "Invalid tool arguments: {err}"
-                    ))
-                })?;
-                Self::structured_only(
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     brokk_bifrost_tools::function_sources::list_function_sources(
-                        snapshot.analyzer(),
-                        params,
-                    ),
-                )
-            }
-            "classify_test_files" => {
-                let params = Self::decode_tool_params(arguments)?;
-                let result = classify_test_files(snapshot.analyzer(), params)
-                    .map_err(SearchToolsServiceError::internal)?;
-                Self::structured_only(result)
-            }
-            "most_relevant_files" => Self::decode_render_and_try_run(
-                &snapshot,
-                arguments,
-                render_options,
-                |workspace, params: MostRelevantFilesParams| {
-                    let uncancelled = CancellationToken::default();
-                    most_relevant_files_with_cancellation(
                         workspace.analyzer(),
                         params,
-                        cancellation.unwrap_or(&uncancelled),
                     )
-                },
-            )
-            .map_err(|error| {
-                if cancellation.is_some_and(CancellationToken::is_cancelled)
-                    && error.code == SearchToolsServiceErrorCode::InvalidParams
-                {
-                    SearchToolsServiceError::internal(error.message)
-                } else {
-                    error
-                }
-            }),
+                })
+            }
+            "classify_test_files" => {
+                Self::decode_and_try_run(&snapshot, arguments, cancellation, |workspace, params| {
+                    classify_test_files(workspace.analyzer(), params)
+                        .map_err(SearchToolsServiceError::internal)
+                })
+            }
+            "most_relevant_files" => {
+                let params: MostRelevantFilesParams = Self::decode_tool_params(arguments)?;
+                let uncancelled = CancellationToken::default();
+                let mut result = brokk_bifrost_tools::searchtools::most_relevant_files_with_cancellation_and_prepare(
+                    snapshot.analyzer(), params, cancellation.unwrap_or(&uncancelled), |wait| {
+                        match Self::ensure_workspace_resolution_classified(&request.source_snapshot, Some(&request.build_cancellation), Some(wait), name) {
+                            Ok(()) => Ok(brokk_bifrost_tools::searchtools::MostRelevantResolutionPreparation::Ready),
+                            Err(WorkspaceResolutionError::CancelledOrPreparing(_)) if cancellation.is_some_and(CancellationToken::is_cancelled) => Ok(brokk_bifrost_tools::searchtools::MostRelevantResolutionPreparation::Cancelled),
+                            Err(error) => Err(error.into_error()),
+                        }
+                    },
+                ).map_err(|error| match error {
+                    brokk_bifrost_tools::searchtools::MostRelevantFilesPreparationError::Prepare(error) => error,
+                    brokk_bifrost_tools::searchtools::MostRelevantFilesPreparationError::InvalidParams(message) => {
+                        if cancellation.is_some_and(CancellationToken::is_cancelled) { SearchToolsServiceError::internal(message) } else { SearchToolsServiceError::invalid_params(message) }
+                    },
+                })?;
+                snapshot
+                    .scope
+                    .enforce_read_completion(&mut result, cancellation);
+                Self::rendered_structured(result, render_options)
+            }
             "blast_radius" => Self::decode_render_and_try_run(
                 &snapshot,
                 arguments,
                 render_options,
+                cancellation,
                 |workspace, params: BlastRadiusParams| {
                     params.validate()?;
                     let uncancelled = CancellationToken::default();
@@ -12108,6 +17346,7 @@ impl SearchToolsService {
                 &snapshot,
                 arguments,
                 render_options,
+                cancellation,
                 |workspace, params: MissingTestsParams| {
                     let uncancelled = CancellationToken::default();
                     missing_tests_at_root(
@@ -12128,6 +17367,7 @@ impl SearchToolsService {
                     &snapshot,
                     arguments,
                     render_options,
+                    cancellation,
                     |workspace, params| {
                         let _scan_scope =
                             crate::profiling::scope("searchtools.scan_usages_backend");
@@ -12145,6 +17385,7 @@ impl SearchToolsService {
                     &snapshot,
                     arguments,
                     render_options,
+                    cancellation,
                     |workspace, params| {
                         let _scan_scope =
                             crate::profiling::scope("searchtools.scan_usages_backend");
@@ -12157,7 +17398,7 @@ impl SearchToolsService {
                 )
             }
             "get_definitions_by_location" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     get_definitions_by_location_with_cancellation(
                         workspace.analyzer(),
                         params,
@@ -12166,7 +17407,7 @@ impl SearchToolsService {
                 })
             }
             "get_declarations_by_location" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     get_declarations_by_location_with_cancellation(
                         workspace.analyzer(),
                         params,
@@ -12175,7 +17416,7 @@ impl SearchToolsService {
                 })
             }
             "get_definitions_by_reference" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     get_definitions_by_reference_with_cancellation(
                         workspace.analyzer(),
                         params,
@@ -12184,17 +17425,22 @@ impl SearchToolsService {
                 })
             }
             "get_type_by_location" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     get_type_by_location(workspace.analyzer(), params)
                 })
             }
-            "rename_symbol" => Self::decode_and_run(&snapshot, arguments, |workspace, params| {
-                rename_symbol(workspace.analyzer(), params)
-            }),
+            "lsp" => crate::mcp_lsp::call_lsp(snapshot.analyzer(), &arguments, cancellation)
+                .map_err(SearchToolsServiceError::invalid_params),
+            "rename_symbol" => {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
+                    rename_symbol(workspace.analyzer(), params)
+                })
+            }
             "usage_graph" => Self::decode_render_and_run(
                 &snapshot,
                 arguments,
                 render_options,
+                cancellation,
                 |workspace, params| {
                     usage_graph_with_cancellation(
                         workspace.analyzer(),
@@ -12204,67 +17450,67 @@ impl SearchToolsService {
                 },
             ),
             "get_file_contents" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     get_file_contents(workspace.analyzer(), params)
                 })
             }
             "find_files_containing" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     find_files_containing(workspace.analyzer(), params)
                 })
             }
             "search_file_contents" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     search_file_contents(workspace.analyzer(), params)
                 })
             }
             "compute_cyclomatic_complexity" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     compute_cyclomatic_complexity(workspace.analyzer(), params)
                 })
             }
             "compute_cognitive_complexity" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     compute_cognitive_complexity(workspace.analyzer(), params)
                 })
             }
             "report_comment_density_for_code_unit" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     report_comment_density_for_code_unit(workspace.analyzer(), params)
                 })
             }
             "report_comment_density_for_files" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     report_comment_density_for_files(workspace.analyzer(), params)
                 })
             }
             "report_exception_handling_smells" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     report_exception_handling_smells(workspace.analyzer(), params)
                 })
             }
             "report_test_assertion_smells" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     report_test_assertion_smells(workspace.analyzer(), params)
                 })
             }
             "report_structural_clone_smells" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     report_structural_clone_smells(workspace.analyzer(), params)
                 })
             }
             "report_long_method_and_god_object_smells" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     report_long_method_and_god_object_smells(workspace.analyzer(), params)
                 })
             }
             "report_dead_code_and_unused_abstraction_smells" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     report_dead_code_and_unused_abstraction_smells(workspace.analyzer(), params)
                 })
             }
             "analyze_git_hotspots" => {
-                Self::decode_and_run(&snapshot, arguments, |workspace, params| {
+                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
                     analyze_git_hotspots(workspace.analyzer(), params)
                 })
             }
@@ -12294,6 +17540,14 @@ impl SearchToolsService {
         &self,
         arguments: Value,
     ) -> Result<crate::rql::CodeQueryResponse, SearchToolsServiceError> {
+        self.query_code_result_with_cancellation(arguments, None)
+    }
+
+    pub fn query_code_result_with_cancellation(
+        &self,
+        arguments: Value,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<crate::rql::CodeQueryResponse, SearchToolsServiceError> {
         let PreparedQueryCode {
             snapshot,
             arguments,
@@ -12302,12 +17556,12 @@ impl SearchToolsService {
             query_protocols,
             query_value_flows,
             query_taint_results,
-        } = self.prepare_query_code(arguments, None)?;
+        } = self.prepare_query_code(arguments, cancellation)?;
         let result = self
             .query_code_result_for_snapshot(
                 &snapshot,
                 arguments,
-                None,
+                cancellation,
                 workspace_generation,
                 &query_protocols,
                 &query_value_flows,
@@ -12323,7 +17577,12 @@ impl SearchToolsService {
                 );
                 response
             });
-        snapshot.finish("query_code", result)
+        let result = snapshot.finish("query_code", result);
+        #[cfg(all(unix, feature = "test-support"))]
+        if let Some(cancellation) = cancellation {
+            cancellation.signal_after_work_for_test();
+        }
+        result
     }
 
     pub(crate) fn prepare_query_code(
@@ -12346,12 +17605,11 @@ impl SearchToolsService {
             }
             let arguments = {
                 let snapshot = snapshot.enter();
-                crate::tool_arguments::normalize_tool_arguments(
-                    "query_code",
+                crate::tool_arguments::normalize_query_arguments_for_project(
                     arguments,
-                    snapshot.analyzer().project().root(),
+                    snapshot.analyzer().project(),
                 )
-                .map_err(SearchToolsServiceError::invalid_params)?
+                .map_err(SearchToolsServiceError::query_path_normalization)?
             };
             return Ok(PreparedQueryCode {
                 snapshot,
@@ -12393,6 +17651,7 @@ impl SearchToolsService {
             prepared,
             cancellation,
             TransportTimings::with_queue_wait(transport_queue_wait),
+            None,
         )
     }
 
@@ -12401,6 +17660,7 @@ impl SearchToolsService {
         prepared: PreparedQueryCode,
         cancellation: Option<&CancellationToken>,
         transport_timings: TransportTimings,
+        full_detail: Option<&std::cell::Cell<bool>>,
     ) -> Result<ToolOutput, SearchToolsServiceError> {
         let PreparedQueryCode {
             snapshot,
@@ -12425,12 +17685,16 @@ impl SearchToolsService {
                 let serialization_started = Instant::now();
                 // Measure serialization without retaining a wire copy. This probe
                 // excludes transport conversion and the CLI's actual final write.
-                serde_json::to_writer(std::io::sink(), &output)
+                let mut sink = std::io::sink();
+                serde_json::to_writer(&mut sink as &mut dyn std::io::Write, &output)
                     .expect("the public CodeQuery response is serializable");
                 duration_ns(serialization_started.elapsed())
             } else {
                 0
             };
+            if let Some(full_detail) = full_detail {
+                full_detail.set(execution_timing.full_detail);
+            }
             Self::attach_query_code_request_timing(
                 &mut output,
                 request_timing,
@@ -12460,8 +17724,18 @@ impl SearchToolsService {
         let query_languages = arguments.get("languages").cloned();
         let query = Self::decode_query_code_input(&entered, arguments)?;
         let input_decode_ns = duration_ns(input_decode_started.elapsed());
+        // Test-only rendezvous exercises real host signals after preparation,
+        // without depending on corpus size or scheduler timing.
+        #[cfg(feature = "test-support")]
+        if std::env::var_os("BIFROST_TEST_QUERY_WAIT_FOR_CANCEL").is_some() {
+            eprintln!("bifrost-test: query ready for cancellation");
+            while !cancellation.is_some_and(CancellationToken::is_cancelled) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         let query_execution_started = Instant::now();
         let mut response = CodeIntelligenceRuntime::new(&entered, &self.flow_state, cancellation)
+            .with_semantic_ir_build_cancellation(snapshot.build_cancellation().clone())
             .execute_query_with_all_analysis_registrations(
                 workspace_generation,
                 query_protocols,
@@ -12471,20 +17745,22 @@ impl SearchToolsService {
                 self.query_execution_limits(&entered),
             );
         mark_pack_activation_incomplete(
-            &snapshot.pack_activation,
+            entered.analyzer(),
             &query,
             query_languages.as_ref(),
             &entered.analyzer().languages(),
             &mut response,
         );
         mark_workspace_semantic_models_not_loaded(
-            entered.analyzer().project().root(),
+            entered.analyzer().project(),
             &query,
             &mut response,
         );
         Ok((
             response,
             QueryCodeExecutionTiming {
+                full_detail: query.result_detail
+                    == brokk_bifrost_rql_api::CodeQueryResultDetail::Full,
                 input_decode_ns,
                 query_execution_ns: duration_ns(query_execution_started.elapsed()),
             },
@@ -12501,11 +17777,19 @@ impl SearchToolsService {
         &self,
         snapshot: &WorkspaceAnalyzer,
     ) -> crate::rql::CodeQueryExecutionLimits {
-        if self.workspace_scaled_query_limits {
-            brokk_bifrost_policy::workspace_scaled_query_limits(snapshot)
+        let mut limits = if self.workspace_scaled_query_limits {
+            brokk_bifrost_policy_api::workspace_scaled_query_limits(snapshot)
         } else {
             crate::rql::CodeQueryExecutionLimits::default()
-        }
+        };
+        limits.max_rendered_output_bytes = Some(16 * 1024 * 1024);
+        #[cfg(test)]
+        TEST_RENDERED_OUTPUT_CAP.with(|cap| {
+            if let Some(bytes) = cap.get() {
+                limits.max_rendered_output_bytes = Some(bytes);
+            }
+        });
+        limits
     }
 
     fn attach_query_code_request_timing(
@@ -12552,7 +17836,6 @@ impl SearchToolsService {
         let query_file = query_file.as_str().ok_or_else(|| {
             SearchToolsServiceError::invalid_params("query_file must be a string path")
         })?;
-        let root = snapshot.analyzer().project().root();
         let path = Path::new(query_file);
         let extension = match path.extension().and_then(|extension| extension.to_str()) {
             Some("rql") | Some("json") => path.extension().and_then(|extension| extension.to_str()),
@@ -12575,13 +17858,12 @@ impl SearchToolsService {
         )
         .map_err(|error| Self::query_file_read_error(query_file, error))?;
         let value = match extension {
-            Some("rql") => {
-                brokk_bifrost_rql::query::sexp::sexp_to_json(contents.source()).map_err(|error| {
+            Some("rql") => brokk_bifrost_rql_api::query::sexp::sexp_to_json(contents.source())
+                .map_err(|error| {
                     SearchToolsServiceError::invalid_params(format!(
                         "failed to parse RQL query file `{query_file}`: {error}"
                     ))
-                })
-            }
+                }),
             Some("json") => serde_json::from_str::<Value>(contents.source()).map_err(|error| {
                 SearchToolsServiceError::invalid_params(format!(
                     "failed to parse JSON query file `{query_file}`: {error}"
@@ -12589,8 +17871,11 @@ impl SearchToolsService {
             }),
             _ => unreachable!("query file extension was validated before reading"),
         }?;
-        let value = crate::tool_arguments::normalize_tool_arguments("query_code", value, root)
-            .map_err(SearchToolsServiceError::invalid_params)?;
+        let value = crate::tool_arguments::normalize_query_arguments_for_project(
+            value,
+            snapshot.analyzer().project(),
+        )
+        .map_err(SearchToolsServiceError::invalid_params)?;
         crate::rql::CodeQuery::from_json(&value).map_err(|error| {
             SearchToolsServiceError::invalid_params(format!(
                 "invalid CodeQuery in `{query_file}`: {error}"
@@ -12626,6 +17911,9 @@ impl SearchToolsService {
                     "failed to read query file `{query_file}`: query file path resolves outside active workspace"
                 )
             }
+            WorkspaceDocumentError::AnalyzerOwned { class, .. } => format!(
+                "query file `{query_file}` is analyzer-owned ({class}); it is not workspace source and cannot be read"
+            ),
             error => format!("failed to read query file `{query_file}`: {error}"),
         };
         SearchToolsServiceError::invalid_params(message)
@@ -12812,7 +18100,7 @@ impl SearchToolsService {
         host: Arc<HostActivationContext>,
     ) -> Result<Self, String> {
         let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(
-            AnalyzerConfig::default().retention_budget_bytes(),
+            Self::service_retention_budget_bytes(),
         );
         let (project, workspace) = build_persisted_workspace_with_budget(
             canonical,
@@ -12829,6 +18117,14 @@ impl SearchToolsService {
             StartupIndexWarm::OnDemand,
             &watcher_starter,
         )?;
+        // A synchronous hosted server never runs `finish_hosted_activation`,
+        // so its semantic IR must be installed here before the first read; a
+        // hosted read cannot publish it later.
+        if brokk_bifrost_core::hosted_resident::enabled() {
+            session
+                .preinstall_hosted_semantic_ir()
+                .map_err(|error| error.to_string())?;
+        }
         Ok(Self::with_session_state_and_budget(
             root,
             Some(session),
@@ -12866,13 +18162,18 @@ impl SearchToolsService {
         let (project, workspace) =
             build_ephemeral_workspace(canonical, file_listing.clone(), &host)?;
         let root = project.root().to_path_buf();
-        let session = assemble_session(
+        let session = assemble_session_manual(
             project,
             workspace,
             update_strategy,
             StartupIndexWarm::OnDemand,
             &watcher_starter,
         )?;
+        if brokk_bifrost_core::hosted_resident::enabled() {
+            session
+                .preinstall_hosted_semantic_ir()
+                .map_err(|error| error.to_string())?;
+        }
         Ok(Self::with_session_state(
             root,
             Some(session),
@@ -12943,7 +18244,7 @@ impl SearchToolsService {
         host: Arc<HostActivationContext>,
     ) -> Self {
         let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(
-            AnalyzerConfig::default().retention_budget_bytes(),
+            Self::service_retention_budget_bytes(),
         );
         Self::with_session_state_and_budget(
             root,
@@ -12958,8 +18259,8 @@ impl SearchToolsService {
 
     fn session_with_background_workers(
         session: Option<WorkspaceSession>,
-    ) -> Arc<RwLock<Option<WorkspaceSession>>> {
-        let shared = Arc::new(RwLock::new(session));
+    ) -> Arc<RwLock<SessionBinding>> {
+        let shared = Arc::new(RwLock::new(SessionBinding::from_initial(session)));
         if let Some(session) = shared.write().expect("session lock poisoned").as_mut() {
             session.install_pack_settler(&shared);
             install_toolchain_wake(&shared, session);
@@ -12968,6 +18269,8 @@ impl SearchToolsService {
     }
 
     fn install_session_background_workers(&self, session: &mut WorkspaceSession) {
+        session.advertises_semantic_tools = self.advertises_semantic_tools;
+        session.advertises_resolution_tools = self.advertises_resolution_tools;
         session.install_pack_settler(&self.session);
         install_toolchain_wake(&self.session, session);
     }
@@ -12994,11 +18297,13 @@ impl SearchToolsService {
             session.lifetime = Some(Arc::clone(&lifetime));
             lifetime
         });
+        let activation_roots = vec![root.clone()];
         let mut phase = WorkspacePhase::bound(root, file_listing, build);
         if let WorkspacePhase::Bound(bound) = &mut phase {
             bound.lifetime = lifetime;
         }
         Self {
+            activation_roots,
             retention_budget: budget,
             host_activation: host,
             phase: Mutex::new(phase),
@@ -13014,6 +18319,8 @@ impl SearchToolsService {
             update_strategy,
             startup_index_warm: StartupIndexWarm::OnDemand,
             hosted_resident: brokk_bifrost_core::hosted_resident::enabled(),
+            advertises_semantic_tools: true,
+            advertises_resolution_tools: true,
             watcher_starter,
             diff_snapshot_object_dir: None,
             diff_scoring: DiffScoringSession::default(),
@@ -13052,7 +18359,31 @@ impl SearchToolsService {
         root: PathBuf,
         host: Arc<HostActivationContext>,
     ) -> Result<Self, String> {
-        Self::new_deferred_with_watcher_starter(root, production_watcher_starter(), host)
+        Self::new_deferred_with_host_activation_context_and_semantic_tool_advertisement(
+            root, host, true, true,
+        )
+    }
+
+    /// [`Self::new_deferred_with_host_activation_context`] with the resolved
+    /// toolset's semantic-tool advertisement known before the build starts.
+    ///
+    /// A hosted resident activation installs persisted semantic IR before it
+    /// serves. The build thread copies this flag when it is spawned, so it must
+    /// be set before the build starts; applying it afterwards cannot change the
+    /// worker's copy.
+    pub fn new_deferred_with_host_activation_context_and_semantic_tool_advertisement(
+        root: PathBuf,
+        host: Arc<HostActivationContext>,
+        advertises_semantic_tools: bool,
+        advertises_resolution_tools: bool,
+    ) -> Result<Self, String> {
+        Self::new_deferred_with_watcher_starter_and_semantic_tool_advertisement(
+            root,
+            production_watcher_starter(),
+            host,
+            advertises_semantic_tools,
+            advertises_resolution_tools,
+        )
     }
 
     /// Construct a deferred, persisted service for an immutable workspace.
@@ -13069,23 +18400,57 @@ impl SearchToolsService {
         root: PathBuf,
         host: Arc<HostActivationContext>,
     ) -> Result<Self, String> {
-        Self::new_deferred_with_strategy_and_watcher_starter(
+        Self::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(
+            root, host, true, true,
+        )
+    }
+
+    /// [`Self::new_deferred_manual_with_host_activation_context`] with the
+    /// resolved toolset's semantic-tool advertisement known before the build
+    /// starts.
+    pub fn new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(
+        root: PathBuf,
+        host: Arc<HostActivationContext>,
+        advertises_semantic_tools: bool,
+        advertises_resolution_tools: bool,
+    ) -> Result<Self, String> {
+        Self::new_deferred_with_strategy_and_watcher_starter_and_semantic_tool_advertisement(
             root,
             UpdateStrategy::Manual,
             production_watcher_starter(),
             host,
+            advertises_semantic_tools,
+            advertises_resolution_tools,
         )
     }
 
     /// Construct an MCP service that has not yet been bound to a client-approved
     /// workspace root. Analyzer-backed tools return an actionable error until a
     /// later roots response or negotiated host metadata installs a workspace.
+    /// An unbound library service has no construction-time network root approval,
+    /// so `activate_workspace` refuses UNC and device namespace paths.
     pub fn new_unbound() -> Self {
         Self::new_unbound_with_host_activation_context(HostActivationContext::library_none())
     }
 
     pub fn new_unbound_with_host_activation_context(host: Arc<HostActivationContext>) -> Self {
-        Self::new_unbound_with_strategy(UpdateStrategy::WatchFiles, host)
+        Self::new_unbound_with_strategy(UpdateStrategy::WatchFiles, host, true, true)
+    }
+
+    /// [`Self::new_unbound_with_host_activation_context`] with the resolved
+    /// toolset's semantic-tool advertisement fixed before a client root can
+    /// start the workspace build.
+    pub fn new_unbound_with_host_activation_context_and_semantic_tool_advertisement(
+        host: Arc<HostActivationContext>,
+        advertises_semantic_tools: bool,
+        advertises_resolution_tools: bool,
+    ) -> Self {
+        Self::new_unbound_with_strategy(
+            UpdateStrategy::WatchFiles,
+            host,
+            advertises_semantic_tools,
+            advertises_resolution_tools,
+        )
     }
 
     /// Construct an unbound MCP service whose eventual client-selected
@@ -13097,20 +18462,57 @@ impl SearchToolsService {
     pub fn new_unbound_manual_with_host_activation_context(
         host: Arc<HostActivationContext>,
     ) -> Self {
-        Self::new_unbound_with_strategy(UpdateStrategy::Manual, host)
+        Self::new_unbound_with_strategy(UpdateStrategy::Manual, host, true, true)
+    }
+
+    /// [`Self::new_unbound_manual_with_host_activation_context`] with the
+    /// resolved toolset's semantic-tool advertisement fixed before a client
+    /// root can start the workspace build.
+    pub fn new_unbound_manual_with_host_activation_context_and_semantic_tool_advertisement(
+        host: Arc<HostActivationContext>,
+        advertises_semantic_tools: bool,
+        advertises_resolution_tools: bool,
+    ) -> Self {
+        Self::new_unbound_with_strategy(
+            UpdateStrategy::Manual,
+            host,
+            advertises_semantic_tools,
+            advertises_resolution_tools,
+        )
+    }
+
+    // Hosted resident default (#16293): 4 GiB retained the bifrost corpus edit
+    // working set without thrashing; 1 GiB evicted millions of entries per edit,
+    // while 8 GiB bought no update or answer gain. Process RSS is not bounded
+    // by this budget; memory outside it is tracked in #16758.
+    const HOSTED_RESIDENT_RETENTION_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+    // Only the shared owner's capacity changes; the AnalyzerConfig stays the
+    // default, because cache identities and the policy coordinator's host
+    // reuse check compare its full representation. Explicit-config project
+    // constructors keep their caller-selected budgets.
+    fn service_retention_budget_bytes() -> u64 {
+        if brokk_bifrost_core::hosted_resident::enabled() {
+            Self::HOSTED_RESIDENT_RETENTION_BUDGET_BYTES
+        } else {
+            AnalyzerConfig::default().retention_budget_bytes()
+        }
     }
 
     fn new_unbound_with_strategy(
         update_strategy: UpdateStrategy,
         host: Arc<HostActivationContext>,
+        advertises_semantic_tools: bool,
+        advertises_resolution_tools: bool,
     ) -> Self {
         Self {
+            activation_roots: Vec::new(),
             retention_budget: brokk_bifrost_core::retention_budget::RetentionBudget::new(
-                AnalyzerConfig::default().retention_budget_bytes(),
+                Self::service_retention_budget_bytes(),
             ),
             host_activation: host,
             phase: Mutex::new(WorkspacePhase::Unbound),
-            session: Arc::new(RwLock::new(None)),
+            session: Arc::new(RwLock::new(SessionBinding::default())),
             retired_sessions: Mutex::new(Default::default()),
             lifetimes: Arc::new(Default::default()),
             workspace_generation: AtomicU64::new(0),
@@ -13122,6 +18524,8 @@ impl SearchToolsService {
             update_strategy,
             startup_index_warm: StartupIndexWarm::AtStartup,
             hosted_resident: brokk_bifrost_core::hosted_resident::enabled(),
+            advertises_semantic_tools,
+            advertises_resolution_tools,
             watcher_starter: production_watcher_starter(),
             diff_snapshot_object_dir: None,
             diff_scoring: DiffScoringSession::default(),
@@ -13193,7 +18597,7 @@ impl SearchToolsService {
     fn bind_client_workspace_locked(
         &self,
         canonical: PathBuf,
-        session: &mut Option<WorkspaceSession>,
+        session: &mut SessionBinding,
         phase: &mut WorkspacePhase,
         retirement: &mut WorkspaceSessionRetirement,
     ) -> Result<(PathBuf, ToolOutput), SearchToolsServiceError> {
@@ -13406,6 +18810,8 @@ impl SearchToolsService {
             .map(|observation| observation.cancellation.clone());
         let update_strategy = self.update_strategy;
         let hosted_resident = self.hosted_resident;
+        let advertises_semantic_tools = self.advertises_semantic_tools;
+        let advertises_resolution_tools = self.advertises_resolution_tools;
         // The hosted resident server runs the usage warm before readiness
         // instead of on a background thread (#15007).
         let startup_index_warm = if hosted_resident {
@@ -13422,6 +18828,7 @@ impl SearchToolsService {
             .name("bifrost-index-build".to_string())
             .spawn(
                 move || -> Result<(u64, PathBuf, WorkspaceSession), String> {
+                    let _retire = crate::panic_retirement::RetireIfPanicking("index build thread");
                     let _heap_activity = heap_activity;
                     // Cache resolution is the same one every other entry point
                     // uses (`gitblob::cache_db_path`): a linked worktree shares
@@ -13449,6 +18856,8 @@ impl SearchToolsService {
                     )?;
                     session.capture_build_revision();
                     session.lifetime = Some(Arc::clone(&lifetime));
+                    session.advertises_semantic_tools = advertises_semantic_tools;
+                    session.advertises_resolution_tools = advertises_resolution_tools;
                     if hosted_resident && !lifetime.retiring.load(Ordering::Acquire) {
                         // Readiness waits for the whole activation, including
                         // dependency discovery and its context publications,
@@ -13492,7 +18901,7 @@ impl SearchToolsService {
 
     fn unbind_client_workspace_locked(
         &self,
-        session: &mut Option<WorkspaceSession>,
+        session: &mut SessionBinding,
         phase: &mut WorkspacePhase,
         retirement: &mut WorkspaceSessionRetirement,
     ) {
@@ -13504,24 +18913,45 @@ impl SearchToolsService {
         self.retire_workspace(old_phase, old_session, retirement);
     }
 
+    #[cfg(test)]
     fn new_deferred_with_watcher_starter(
         root: PathBuf,
         watcher_starter: WatcherStarter,
         host: Arc<HostActivationContext>,
     ) -> Result<Self, String> {
-        Self::new_deferred_with_strategy_and_watcher_starter(
+        Self::new_deferred_with_watcher_starter_and_semantic_tool_advertisement(
+            root,
+            watcher_starter,
+            host,
+            true,
+            true,
+        )
+    }
+
+    fn new_deferred_with_watcher_starter_and_semantic_tool_advertisement(
+        root: PathBuf,
+        watcher_starter: WatcherStarter,
+        host: Arc<HostActivationContext>,
+        advertises_semantic_tools: bool,
+        advertises_resolution_tools: bool,
+    ) -> Result<Self, String> {
+        Self::new_deferred_with_strategy_and_watcher_starter_and_semantic_tool_advertisement(
             root,
             UpdateStrategy::WatchFiles,
             watcher_starter,
             host,
+            advertises_semantic_tools,
+            advertises_resolution_tools,
         )
     }
 
-    fn new_deferred_with_strategy_and_watcher_starter(
+    fn new_deferred_with_strategy_and_watcher_starter_and_semantic_tool_advertisement(
         root: PathBuf,
         update_strategy: UpdateStrategy,
         watcher_starter: WatcherStarter,
         host: Arc<HostActivationContext>,
+        advertises_semantic_tools: bool,
+        advertises_resolution_tools: bool,
     ) -> Result<Self, String> {
         let _scope = profiling::scope("mcp_cold.workspace_binding");
         let canonical = canonical_service_root(root)?;
@@ -13543,7 +18973,7 @@ impl SearchToolsService {
             }
         }
         let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(
-            AnalyzerConfig::default().retention_budget_bytes(),
+            Self::service_retention_budget_bytes(),
         );
         let mut service = Self::with_session_state_and_budget(
             canonical,
@@ -13555,6 +18985,11 @@ impl SearchToolsService {
             host,
         );
         service.startup_index_warm = StartupIndexWarm::AtStartup;
+        // The build thread copies this flag when it is spawned below, so the
+        // resolved toolset must be known before the first workspace build
+        // starts; a later mutation cannot reach that worker.
+        service.advertises_semantic_tools = advertises_semantic_tools;
+        service.advertises_resolution_tools = advertises_resolution_tools;
         service
             .observe_or_start_workspace()
             .map_err(|error| error.message)?;
@@ -13677,7 +19112,7 @@ impl SearchToolsService {
 
     fn install_finished_build_locked(
         &self,
-        session: &mut Option<WorkspaceSession>,
+        session: &mut SessionBinding,
         phase: &mut WorkspacePhase,
     ) -> Option<Result<(), SearchToolsServiceError>> {
         let WorkspacePhase::Bound(bound) = &mut *phase else {
@@ -13709,7 +19144,7 @@ impl SearchToolsService {
                 debug_assert!(session.is_none());
                 built_session.lifetime = bound.lifetime.clone();
                 self.install_session_background_workers(&mut built_session);
-                *session = Some(built_session);
+                session.replace(built_session);
                 Some(Ok(()))
             }
             Err(error) => {
@@ -13757,7 +19192,21 @@ impl SearchToolsService {
         deadline: Option<Instant>,
     ) -> Result<(), SearchToolsServiceError> {
         let _scope = profiling::scope("mcp_cold.workspace_readiness_wait");
+        let mut first_probe = true;
         loop {
+            if !first_probe {
+                if cancelled() {
+                    return Err(SearchToolsServiceError::internal(
+                        "the tool call was cancelled while waiting for the workspace snapshot",
+                    ));
+                }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Err(SearchToolsServiceError::deadline_exceeded(
+                        self.workspace_snapshot_not_ready_message(),
+                    ));
+                }
+            }
+            first_probe = false;
             if self.observe_or_start_workspace()? {
                 return Ok(());
             }
@@ -13766,12 +19215,16 @@ impl SearchToolsService {
                     "the tool call was cancelled while waiting for the workspace snapshot",
                 ));
             }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(SearchToolsServiceError::deadline_exceeded(
-                    self.workspace_snapshot_not_ready_message(),
-                ));
+            let remaining =
+                deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            if remaining.is_some_and(|remaining| remaining.is_zero()) {
+                continue;
             }
-            std::thread::park_timeout(std::time::Duration::from_millis(5));
+            std::thread::park_timeout(
+                remaining
+                    .unwrap_or(Duration::from_millis(5))
+                    .min(Duration::from_millis(5)),
+            );
         }
     }
 
@@ -13860,8 +19313,17 @@ impl SearchToolsService {
     fn finish_stale_workspace_retry(
         &self,
         mut error: SearchToolsServiceError,
+        cancellation: Option<&CancellationToken>,
     ) -> SearchToolsServiceError {
-        if self.update_strategy == UpdateStrategy::Manual && error.is_stale_analyzer_generation() {
+        if error.is_stale_analyzer_generation()
+            && let Err(cancelled) = check_snapshot_cancellation(cancellation)
+        {
+            return cancelled;
+        }
+        if self.update_strategy == UpdateStrategy::Manual
+            && error.is_stale_analyzer_generation()
+            && !error.refills_on_retry
+        {
             if error.code == SearchToolsServiceErrorCode::SnapshotInstallRefused {
                 error.retryable_stale_generation = false;
             } else {
@@ -13878,6 +19340,8 @@ impl SearchToolsService {
                 .to_owned(),
             workspace_incomplete: None,
             retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
         }
     }
 
@@ -13901,18 +19365,38 @@ impl SearchToolsService {
                 "the analyzer generation this read selected was replaced in the store",
             ));
         }
-        let (root, file_listing) = self.bound_root_and_listing()?;
+        let (_, file_listing) = self.bound_root_and_listing()?;
         let mut session_guard = self.write_session()?;
         if self.workspace_generation() != expected_workspace_generation {
             return Ok(());
         }
-        let session = session_guard.as_ref().ok_or_else(Self::closed_error)?;
+        let session = session_guard.as_mut().ok_or_else(Self::closed_error)?;
+        session.retry_pending_recovery()?;
         if self.update_strategy == UpdateStrategy::Manual {
-            if matches!(tool_name, "refresh" | "update_paths")
-                || (!session.pack_candidate_lost_generation
-                    && (session.uninstalled_pack_snapshot_matches_source() == Some(true)
-                        || (!session.pending_changes.files.is_empty()
-                            && !session.pending_changes.requires_full_refresh)))
+            if matches!(tool_name, "refresh" | "update_paths") {
+                return Ok(());
+            }
+            // A failed Python runtime publication retires the installed owner
+            // for reads. The rebuild replays the durable selection into a fresh
+            // Store, or refuses a moved head; that is recovery, not the implicit
+            // manual source refresh this guard exists to prevent (#13570,
+            // #14377). Only that pending recovery may pass.
+            if session.snapshot.semantic_model_runtime_recovery_required() {
+                if let Some(file_listing) = file_listing.as_ref() {
+                    file_listing.invalidate();
+                }
+                let observation = self.build_progress.begin(self.workspace_generation());
+                let workspace =
+                    match Self::rebuild_persisted_for_runtime_recovery(session, &observation) {
+                        Ok(workspace) => workspace,
+                        Err(error) => return Err(snapshot_pin_error(error)),
+                    };
+                return self.publish_recovered_root(session, workspace, None, observation);
+            }
+            if !session.pack_candidate_lost_generation
+                && (session.uninstalled_pack_snapshot_matches_source() == Some(true)
+                    || (!session.pending_changes.files.is_empty()
+                        && !session.pending_changes.requires_full_refresh))
             {
                 // The retried tool owns its source boundary. A query may
                 // settle existing exact work once against the pinned source.
@@ -13920,52 +19404,86 @@ impl SearchToolsService {
             }
             return Err(Self::manual_snapshot_refresh_required());
         }
-        if let Some(file_listing) = &file_listing {
+        if let Some(file_listing) = file_listing {
             file_listing.invalidate();
         }
-        let (project, workspace) = build_persisted_workspace_with_budget(
-            root,
-            file_listing,
-            self.update_strategy,
-            &self.retention_budget,
-            &self.host_activation,
-        )
-        .map_err(|error| {
-            SearchToolsServiceError::internal(format!(
-                "Failed to reload workspace after stale analyzer generation: {error}"
-            ))
-        })?;
-        let mut new_session = assemble_session(
-            project,
-            workspace,
-            self.update_strategy,
-            self.startup_index_warm,
-            &self.watcher_starter,
-        )
-        .map_err(|error| {
-            SearchToolsServiceError::internal(format!(
-                "Failed to assemble workspace after stale analyzer generation: {error}"
-            ))
-        })?;
-        new_session.capture_build_revision();
-        new_session.lifetime = session_guard
-            .as_ref()
-            .and_then(|session| session.lifetime.clone());
+        let fence = session
+            .snapshot
+            .begin_current_root_fence()
+            .map_err(snapshot_pin_error)?;
+        let _candidate_reads = fence.as_ref().map(|guard| guard.enter_read_scope());
+        let observation = self.build_progress.begin(self.workspace_generation());
+        let workspace = match session.rebuild_compatible_root() {
+            Ok(workspace) => workspace,
+            Err(error) => return Err(session.abort_publication(fence, snapshot_pin_error(error))),
+        };
+        self.publish_recovered_root(session, workspace, fence, observation)
+    }
+
+    /// Publish a root rebuilt to recover a retired Python runtime publication.
+    /// The verified durable head is replayed into the rebuilt Store, or refused
+    /// when the source moved past it.
+    fn publish_recovered_root(
+        &self,
+        session: &mut WorkspaceSession,
+        workspace: WorkspaceAnalyzer,
+        fence: Option<Box<dyn brokk_bifrost_analysis::analyzer::workspace::PendingCandidateFence>>,
+        observation: crate::workspace_progress::BuildObservation,
+    ) -> Result<(), SearchToolsServiceError> {
+        let verified = session
+            .snapshot
+            .verify_semantic_model_runtime_recovery_for(&workspace);
+        session.publish_replaying_with_fence(Arc::new(workspace), None, fence, verified)?;
         self.advance_workspace_generation();
-        let old_session = session_guard
-            .replace(new_session)
-            .ok_or_else(Self::closed_error)?;
-        drop(session_guard);
-        drop(old_session);
-        if let Some(session) = self
-            .session
-            .write()
-            .expect("session lock poisoned")
-            .as_mut()
-        {
-            self.install_session_background_workers(session);
-        }
+        observation.complete();
+        session.refresh_pack_activation();
+        session.schedule_index_warm();
         Ok(())
+    }
+
+    /// Rebuild a manual session's persisted root with a new Store handle, so a
+    /// recovered activation reads the durable head through the rebuilt owner
+    /// instead of the retired owner's handle.
+    fn rebuild_persisted_for_runtime_recovery(
+        session: &WorkspaceSession,
+        observation: &crate::workspace_progress::BuildObservation,
+    ) -> Result<WorkspaceAnalyzer, crate::analyzer::store::StoreError> {
+        let WorkspaceAnalyzer::Multi(multi) = session.snapshot.as_ref() else {
+            return Err(crate::analyzer::store::StoreError::new(
+                "a runtime-recovery rebuild requires a persisted root workspace",
+            ));
+        };
+        let context = multi.build_context().ok_or_else(|| {
+            crate::analyzer::store::StoreError::new(
+                "a runtime-recovery rebuild requires a build context",
+            )
+        })?;
+        let project = Arc::clone(context.project());
+        let config = session
+            .snapshot
+            .config()
+            .expect("a persisted runtime recovery has a configuration")
+            .clone();
+        let budget = session
+            .snapshot
+            .store()
+            .expect("a persisted runtime recovery has a store")
+            .retention_budget()
+            .clone();
+        let rebuilt = build_persisted_analyzer_with_budget(
+            project,
+            config,
+            UpdateStrategy::Manual,
+            Some(observation),
+            &budget,
+        )?;
+        if let Some(host) = session.snapshot.analyzer().host_activation_context() {
+            rebuilt
+                .analyzer()
+                .bind_host_activation_context(host)
+                .map_err(crate::analyzer::store::StoreError::new)?;
+        }
+        Ok(rebuilt)
     }
 
     /// Read the last background GC pass from the open workspace's store.
@@ -14010,7 +19528,7 @@ impl SearchToolsService {
         let repo = crate::gitblob::discover(&root).ok_or_else(|| {
             SearchToolsServiceError::invalid_params("cache GC requires a Git repository")
         })?;
-        crate::cache_gc::force_gc_for_analyzer(&store, &repo, &root)
+        crate::cache_gc::force_gc_for_analyzer(store.as_ref(), &repo, &root)
             .map(|_| ())
             .map_err(|error| match error {
                 crate::cache_gc::ForceGcError::Busy => SearchToolsServiceError {
@@ -14018,6 +19536,8 @@ impl SearchToolsService {
                     message: error.to_string(),
                     workspace_incomplete: None,
                     retryable_stale_generation: false,
+                    query_path_normalization: false,
+                    refills_on_retry: false,
                 },
                 error @ crate::cache_gc::ForceGcError::UnrecognizedStoreSchema { .. } => {
                     SearchToolsServiceError::internal(error.to_string())
@@ -14045,20 +19565,68 @@ impl SearchToolsService {
                     .project()
                     .invalidate_cached_file_listing();
                 let observation = self.build_progress.begin(self.workspace_generation());
-                let publication = session
-                    .build_refresh_snapshot(self.update_strategy, &observation)
-                    .map_err(snapshot_pin_error)
-                    .and_then(|next| {
+                let fence = match session.snapshot.require_current_source_heads() {
+                    Ok(()) => session
+                        .snapshot
+                        .require_matching_root_epochs()
+                        .and_then(|()| session.snapshot.begin_pending_candidate_fence()),
+                    Err(error) if error.is_stale_generation() => {
+                        session.snapshot.begin_current_root_fence()
+                    }
+                    Err(error) => Err(error),
+                }
+                .map_err(snapshot_pin_error)?;
+                let _candidate_reads = fence.as_ref().map(|guard| guard.enter_read_scope());
+                let publication = match session.build_refresh_snapshot(&observation) {
+                    Ok(RefreshSnapshot::ListingFailed(speculative))
+                        if matches!(session.watcher, SessionWatcher::Disabled) =>
+                    {
+                        // Listing acquisition stopped before building delegates.
+                        // Keep the existing pins and expose the failed listing
+                        // to source tools without publishing a store candidate.
+                        let failure = snapshot_pin_error(
+                            speculative
+                                .workspace()
+                                .source_publication_error()
+                                .expect("failed listing")
+                                .clone(),
+                        );
+                        session.discard_publication(fence, &failure)?;
+                        assert_eq!(
+                            WorkspaceSession::selected_revision_set(&session.snapshot),
+                            WorkspaceSession::selected_revision_set(speculative.workspace()),
+                        );
+                        // The failed-listing candidate is still exposed to
+                        // source tools, so a hosted semantic toolset must have
+                        // its IR before the replacement becomes visible.
+                        session.preinstall_hosted_semantic_ir_for(speculative.workspace())?;
+                        let next = speculative.commit(&session.snapshot);
+                        session.snapshot.replace(Arc::new(next));
+                        session.revision = None;
+                        observation.complete();
+                        return Self::structured_only(refresh_result(session.snapshot.analyzer()));
+                    }
+                    Ok(
+                        RefreshSnapshot::Built(speculative)
+                        | RefreshSnapshot::ListingFailed(speculative),
+                    ) => {
+                        let revision = session
+                            .records_revisions
+                            .then(|| recorded_revision_of(speculative.workspace()))
+                            .flatten();
+                        session.publish_speculative_with_fence(speculative, revision, fence)
+                    }
+                    Ok(RefreshSnapshot::Rebuilt(next)) => {
                         let revision = session
                             .records_revisions
                             .then(|| recorded_revision_of(&next))
                             .flatten();
-                        session.publish(Arc::new(next), revision)
-                    });
-                if let Err(error) = publication {
-                    if self.update_strategy == UpdateStrategy::WatchFiles {
-                        session.pending_changes.requires_full_refresh = true;
+                        session.publish_with_fence(Arc::new(next), revision, fence)
                     }
+                    Err(error) => Err(session.abort_publication(fence, snapshot_pin_error(error))),
+                };
+                if let Err(error) = publication {
+                    session.pending_changes.requires_full_refresh = true;
                     return Err(error);
                 }
                 session.pack_candidate_lost_generation = false;
@@ -14066,11 +19634,13 @@ impl SearchToolsService {
                     session.pending_changes = Default::default();
                 }
                 observation.complete();
-                session.refresh_pack_activation();
-                if self.hosted_resident {
-                    session.finish_hosted_whole_refresh()?;
-                } else {
-                    session.schedule_index_warm();
+                if !session.snapshot.has_update_failure() {
+                    session.refresh_pack_activation();
+                    if self.hosted_resident {
+                        session.finish_hosted_whole_refresh()?;
+                    } else {
+                        session.schedule_index_warm();
+                    }
                 }
                 Self::structured_only(refresh_result(session.snapshot.analyzer()))
             })
@@ -14113,6 +19683,10 @@ impl SearchToolsService {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let request_owner = crate::analyzer::OuterRequest::new();
+        let _listings = brokk_bifrost_core::analyzer::carried_context::push_request_listings(
+            request_owner.listings(),
+        );
         let (generation, inputs) = self.wait_for_update_paths_inputs(&paths, cancellation)?;
         brokk_bifrost_analysis::analyzer::without_project_reads(|| {
             let mut guard = self.write_session()?;
@@ -14148,33 +19722,66 @@ impl SearchToolsService {
                 &changed,
                 prior_listing,
                 true,
+                "update_paths",
                 SearchToolsServiceError::internal,
             )?;
             // Drain delivered watcher edits into the same update, preserving
             // the original snapshot and its proofs until this sole publication.
             Self::with_watcher_delta(session, |session, delta| {
                 use brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation;
+                let mut changed = changed;
+                let disabled = matches!(session.watcher, SessionWatcher::Disabled);
+                if disabled {
+                    changed.extend(session.pending_changes.files.iter().cloned());
+                }
+                let refresh_directory = refresh_directory
+                    || (disabled && session.pending_changes.requires_full_refresh);
+                // Active delivery is already in delta. Keep it on the
+                // freshness-filtered path in fence_paths.
+                let retry_paths = changed.clone();
+                let retain_retry = |session: &mut WorkspaceSession| {
+                    session
+                        .pending_changes
+                        .files
+                        .extend(retry_paths.iter().cloned());
+                    session.pending_changes.requires_full_refresh |= refresh_directory;
+                };
                 // A refused publication must restore the installed snapshot's
                 // store base so the update can be retried without a rebuild.
                 let fence = session
                     .snapshot
                     .begin_pending_candidate_fence()
-                    .map_err(snapshot_pin_error)?;
-                let (candidate, applied_paths) = self.fence_paths(
+                    .map_err(snapshot_pin_error)
+                    .inspect_err(|_| retain_retry(session))?;
+                let _candidate_reads = fence.as_ref().map(|guard| guard.enter_read_scope());
+                let (candidate, applied_paths) = match self.fence_paths(
                     session,
                     delta,
                     changed,
                     refresh_directory,
                     inputs,
                     cancellation,
-                )?;
+                ) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        retain_retry(session);
+                        return Err(session.abort_publication(fence, error));
+                    }
+                };
                 // update_paths publishes before it certifies, as it always has.
-                let certification =
-                    self.publish_fence_candidate(session, candidate, cancellation, fence)?;
-                let scope = WorkspaceQueryScope::new(
+                let certification = self
+                    .publish_fence_candidate(session, candidate, cancellation, fence)
+                    .inspect_err(|_| retain_retry(session))?;
+                let request_context = Arc::new(
+                    crate::analyzer::AnalyzerQueryContext::root_with_outer_request(Arc::clone(
+                        &request_owner,
+                    )),
+                );
+                let scope = WorkspaceQueryScope::with_context(
                     Arc::clone(&session.snapshot),
                     Arc::clone(&session.document_root),
                     session.pack_activation(),
+                    Arc::clone(&request_context),
                 );
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
                     return Err(SearchToolsServiceError::internal(
@@ -14185,7 +19792,15 @@ impl SearchToolsService {
                 // A failed build still owns its prior membership. Report the
                 // current update failure before inspecting that older receipt.
                 if scope.context.unacknowledged_store_error().is_some() {
+                    retain_retry(session);
                     return scope.finish("update_paths", result);
+                }
+                session
+                    .pending_changes
+                    .files
+                    .retain(|file| !retry_paths.contains(file));
+                if disabled && refresh_directory {
+                    session.pending_changes.requires_full_refresh = false;
                 }
                 // Certify the exact listing used by the build. A watcher can
                 // invalidate or refill the shared cache after publication; neither
@@ -14284,16 +19899,14 @@ impl SearchToolsService {
             // are absent from the file listing. Use refresh's full rebuild
             // rather than pretending a listed descendant delta is complete.
             let observation = self.build_progress.begin(self.workspace_generation());
-            let next = Arc::new(
-                session
-                    .snapshot
-                    .update_all_with_progress(observation.sink()),
-            );
+            let snapshot = session
+                .snapshot
+                .build_speculative_update_all_with_progress(observation.sink());
             observation.complete();
-            return Ok((FenceCandidate::Full(next), applied_paths));
+            return Ok((FenceCandidate::Full { snapshot }, applied_paths));
         }
         if !changed.is_empty() {
-            let snapshot = Self::build_snapshot_update(session, &changed, cancellation);
+            let snapshot = Self::build_speculative_snapshot_update(session, &changed, cancellation);
             return Ok((
                 FenceCandidate::Incremental { snapshot, changed },
                 applied_paths,
@@ -14313,7 +19926,8 @@ impl SearchToolsService {
                 Ok((FenceCandidate::Unchanged { certification }, applied_paths))
             }
             Ok(_) => {
-                let snapshot = Self::build_snapshot_update(session, &changed, cancellation);
+                let snapshot =
+                    Self::build_speculative_snapshot_update(session, &changed, cancellation);
                 Ok((
                     FenceCandidate::Incremental { snapshot, changed },
                     applied_paths,
@@ -14323,7 +19937,8 @@ impl SearchToolsService {
                 // The update publishes the failure and keeps the retry
                 // visible to the ignore-observation gate.
                 tracing::warn!(%error, "update_paths listing revalidation failed");
-                let snapshot = Self::build_snapshot_update(session, &changed, cancellation);
+                let snapshot =
+                    Self::build_speculative_snapshot_update(session, &changed, cancellation);
                 Ok((
                     FenceCandidate::Incremental { snapshot, changed },
                     applied_paths,
@@ -14341,29 +19956,40 @@ impl SearchToolsService {
         session: &mut WorkspaceSession,
         candidate: FenceCandidate,
         cancellation: Option<&CancellationToken>,
-        fence: Option<crate::analyzer::store::PendingCandidateFenceGuard>,
+        fence: Option<Box<dyn brokk_bifrost_analysis::analyzer::workspace::PendingCandidateFence>>,
     ) -> Result<
         Option<brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation>,
         SearchToolsServiceError,
     > {
         match candidate {
             FenceCandidate::Unchanged { certification } => {
+                if let Err(error) = session.snapshot.require_expected_source_roster() {
+                    return Err(session.abort_publication(fence, snapshot_pin_error(error)));
+                }
                 if self.hosted_resident {
                     session.finish_hosted_writer()?;
                 }
                 Ok(Some(certification))
             }
-            FenceCandidate::Full(snapshot) => {
-                session.publish_with_fence(snapshot, None, fence)?;
+            FenceCandidate::Full { snapshot } => {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(session.abort_publication(
+                        fence,
+                        SearchToolsServiceError::internal("update_paths was cancelled"),
+                    ));
+                }
+                session.publish_speculative_with_fence(snapshot, None, fence)?;
                 #[cfg(test)]
                 {
                     session.snapshot_publications += 1;
                 }
-                session.refresh_pack_activation();
-                if self.hosted_resident {
-                    session.finish_hosted_whole_refresh()?;
-                } else {
-                    session.schedule_index_warm();
+                if !session.snapshot.has_update_failure() {
+                    session.refresh_pack_activation();
+                    if self.hosted_resident {
+                        session.finish_hosted_whole_refresh()?;
+                    } else {
+                        session.schedule_index_warm();
+                    }
                 }
                 Ok(None)
             }
@@ -14372,7 +19998,13 @@ impl SearchToolsService {
                     .pending_changes
                     .files
                     .extend(changed.iter().cloned());
-                Self::publish_snapshot_update(session, snapshot, &changed, cancellation, fence)?;
+                Self::publish_speculative_snapshot_update(
+                    session,
+                    snapshot,
+                    &changed,
+                    cancellation,
+                    fence,
+                )?;
                 if self.hosted_resident {
                     session.finish_hosted_writer()?;
                 }
@@ -14396,25 +20028,31 @@ impl SearchToolsService {
                     session.finish_hosted_writer()?;
                 }
             }
-            FenceCandidate::Full(snapshot) => {
+            FenceCandidate::Full { snapshot } => {
+                let snapshot = Arc::new(snapshot.commit_installed(&session.snapshot));
                 session.install_pinned_snapshot(snapshot, pins);
                 session.revision = Some(revision);
+                session.handoff_closed_warm_after_publish();
                 #[cfg(test)]
                 {
                     session.snapshot_publications += 1;
                 }
-                session.refresh_pack_activation();
-                if self.hosted_resident {
-                    session.finish_hosted_whole_refresh()?;
-                } else {
-                    session.schedule_index_warm();
+                if !session.snapshot.has_update_failure() {
+                    session.refresh_pack_activation();
+                    if self.hosted_resident {
+                        session.finish_hosted_whole_refresh()?;
+                    } else {
+                        session.schedule_index_warm();
+                    }
                 }
             }
             FenceCandidate::Incremental { snapshot, changed } => {
                 let refresh_packs = changed_files_refresh_global_pack_inputs(&changed)
-                    || session.pack_activation_scope_changed_for(&snapshot);
+                    || session.pack_activation_scope_changed_for(snapshot.workspace());
+                let snapshot = Arc::new(snapshot.commit_installed(&session.snapshot));
                 session.install_pinned_snapshot(snapshot, pins);
                 session.revision = Some(revision);
+                session.handoff_closed_warm_after_publish();
                 Self::refresh_after_snapshot_update(session, &changed, refresh_packs);
                 if self.hosted_resident {
                     session.finish_hosted_writer()?;
@@ -14424,6 +20062,10 @@ impl SearchToolsService {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#16394: the shared update_paths/update_to_revision fence needs each caller's operation and error constructor"
+    )]
     fn needs_directory_refresh(
         &self,
         analyzer: &dyn crate::analyzer::IAnalyzer,
@@ -14431,8 +20073,10 @@ impl SearchToolsService {
         changed: &BTreeSet<ProjectFile>,
         prior_listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
         count_prefix_universe_build: bool,
+        operation: &str,
         make_error: impl Fn(String) -> SearchToolsServiceError,
     ) -> Result<bool, SearchToolsServiceError> {
+        let project = analyzer.project();
         let candidates: Vec<_> = changed
             .iter()
             .filter(|path| {
@@ -14442,14 +20086,17 @@ impl SearchToolsService {
                 // complete prior inventory. A path that is a directory now
                 // still refreshes as one.
                 let known_file = analyzer.indexed_blob_oid(path).is_some()
-                    || prior_listing.is_some_and(|listing| listing.0.contains(*path));
-                path.abs_path().is_dir() || !known_file
+                    || prior_listing.is_some_and(|listing| listing.files().contains(*path));
+                project.path_kind(path.rel_path()) == WorkspacePathKind::Directory || !known_file
             })
             .collect();
         if candidates.is_empty() {
             return Ok(false);
         }
-        if candidates.iter().any(|path| path.abs_path().is_dir()) {
+        if candidates
+            .iter()
+            .any(|path| project.path_kind(path.rel_path()) == WorkspacePathKind::Directory)
+        {
             return Ok(true);
         }
         #[cfg(test)]
@@ -14459,13 +20106,47 @@ impl SearchToolsService {
         }
         #[cfg(not(test))]
         let _ = count_prefix_universe_build;
-        let project = analyzer.project();
         let inventory = analyzer.indexed_source_files();
-        if !inventory.complete {
-            return Err(make_error(format!(
-                "Prior indexed membership is incomplete: {:?}. Call `refresh` for a full rebuild instead.",
+        // #16319, a bridge until Git tree membership (#16342) proves absence:
+        // an incomplete inventory is tolerable only when every cause is an
+        // exact file symlink. Such a link is a known non-source member whose
+        // own path is all it can hide, so a named path that neither equals,
+        // contains, nor lies inside it, and no retained input, depends on it.
+        // Every other cause (a directory link, a failed walk, an unknown set,
+        // a bounded image, a capped query) refuses as before.
+        let refuse = |reason: &str| {
+            let named: Vec<String> = candidates
+                .iter()
+                .map(|path| {
+                    brokk_bifrost_core::path_utils::workspace_relative_slash_path(path.rel_path())
+                })
+                .collect();
+            make_error(format!(
+                "Prior indexed membership is incomplete: {:?}. {reason} `{operation}` of {named:?} is refused. \
+                 `update_paths([])` or `refresh` may rebuild the listing, but neither is guaranteed to succeed while the omission remains.",
                 inventory.incomplete_reasons,
-            )));
+            ))
+        };
+        let mut file_links: Vec<&Path> = Vec::new();
+        if !inventory.complete {
+            use brokk_bifrost_core::analyzer::project::{
+                WorkspaceFileOmission, WorkspaceFileOmissionReason,
+            };
+            use brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason;
+            for reason in &inventory.incomplete_reasons {
+                match reason {
+                    QueryIncompleteReason::WorkspaceFileOmission(WorkspaceFileOmission {
+                        link_target: _,
+                        path,
+                        reason: WorkspaceFileOmissionReason::Symlink,
+                        bounded: None,
+                    }) => file_links.push(path),
+                    _ => return Err(refuse("The omission may hide the named path.")),
+                }
+            }
+            if file_links.is_empty() {
+                return Err(refuse("The incomplete inventory names no cause."));
+            }
         }
         let mut previous: BTreeSet<PathBuf> = inventory
             .rows
@@ -14480,9 +20161,15 @@ impl SearchToolsService {
         );
         // The mutable cache may already have forgotten a directory
         // whose only descendants were unindexed files such as Markdown.
-        if let Some((listing, _)) = prior_listing {
-            previous.extend(listing.iter().map(|file| file.rel_path().to_path_buf()));
+        if let Some(listing) = prior_listing {
+            previous.extend(
+                listing
+                    .files()
+                    .iter()
+                    .map(|file| file.rel_path().to_path_buf()),
+            );
         }
+        let mut dependencies = Vec::new();
         for index in analyzer.workspace_fact_indexes() {
             let inputs = index.retained_configuration_input_paths().ok_or_else(|| {
                 make_error(
@@ -14490,14 +20177,42 @@ impl SearchToolsService {
                         .to_owned(),
                 )
             })?;
-            previous.extend(inputs.into_iter().map(|file| file.rel_path().to_path_buf()));
+            dependencies.extend(inputs.into_iter().map(|file| file.rel_path().to_path_buf()));
         }
-        previous.extend(
+        dependencies.extend(
             project
                 .retained_ignore_input_paths()
                 .into_iter()
                 .filter_map(|path| path.strip_prefix(root).ok().map(Path::to_path_buf)),
         );
+        previous.extend(dependencies.iter().cloned());
+        if !file_links.is_empty() {
+            // Component-wise and case-folded, in both directions.
+            let links = brokk_bifrost_core::analyzer::changed_paths::ChangedPaths::literal(
+                file_links.iter().copied(),
+            );
+            if changed.iter().any(|path| links.touches(path.rel_path()))
+                || dependencies.iter().any(|path| links.touches(path))
+            {
+                return Err(refuse(
+                    "An omitted file link overlaps a named path or a retained input.",
+                ));
+            }
+            // The silent replacement of a link is not reported to the fence,
+            // so re-observe each retained link: it must still be a link to a
+            // file. A vanished, retargeted or directory link refuses.
+            for link in &file_links {
+                let absolute = root.join(link);
+                let still_file_link = std::fs::symlink_metadata(&absolute)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                    && std::fs::metadata(&absolute).is_ok_and(|metadata| metadata.is_file());
+                if !still_file_link {
+                    return Err(refuse(&format!(
+                        "The omitted file link {link:?} is no longer a link to a file."
+                    )));
+                }
+            }
+        }
         Ok(candidates.iter().any(|path| {
             previous
                 .range::<Path, _>((
@@ -14589,7 +20304,7 @@ impl SearchToolsService {
         let is_cancelled = || cancellation.is_some_and(CancellationToken::is_cancelled);
 
         // Step 2: read published snapshot and its recorded revision.
-        let (initial_snapshot, recorded, _initial_pins) = {
+        let (initial_snapshot, initial_source_fence, recorded, _initial_pins) = {
             let guard = self.read_session()?;
             let session = guard.as_ref().ok_or_else(Self::closed_error)?;
             let Some(recorded) = session.revision.clone() else {
@@ -14603,7 +20318,12 @@ impl SearchToolsService {
                 .snapshot
                 .pin_selected_revisions()
                 .map_err(snapshot_pin_error)?;
-            (Arc::clone(&session.snapshot), recorded, pins)
+            (
+                Arc::clone(&session.snapshot),
+                session.source_fence_generation,
+                recorded,
+                pins,
+            )
         };
         let root = initial_snapshot.analyzer().project().root().to_path_buf();
 
@@ -14802,7 +20522,7 @@ impl SearchToolsService {
                     ));
                 }
                 Some(current_record)
-                    if !Arc::ptr_eq(&session.snapshot, &initial_snapshot)
+                    if session.source_fence_generation != initial_source_fence
                         || *current_record != recorded =>
                 {
                     return Err(SearchToolsServiceError::revision_refused(
@@ -14872,6 +20592,7 @@ impl SearchToolsService {
                 &fence_changed,
                 prior_listing,
                 false,
+                "update_to_revision",
                 |msg| SearchToolsServiceError::revision_refused("status_unknown", false, msg),
             )?;
 
@@ -14879,12 +20600,14 @@ impl SearchToolsService {
             // listing so step 9 detects any in-place edit-and-restore even on an
             // unchanged file read by an escalated rebuild.
             let step7_listed_files: Vec<ProjectFile> = prior_listing
-                .map(|(listing, _)| listing.iter().cloned().collect())
+                .map(|listing| listing.files().iter().cloned().collect())
                 .unwrap_or_default();
             let step7_listed_identities = stat_project_files(step7_listed_files.iter().cloned())
                 .map_err(|error| {
                     SearchToolsServiceError::revision_refused("status_unknown", false, error)
                 })?;
+
+            session.retry_pending_recovery()?;
 
             // Step 8 & 9: arm crash-safe store candidate fence, build candidate,
             // run fallible context refresh on candidate, verify step 9 closing
@@ -14895,6 +20618,9 @@ impl SearchToolsService {
                     .snapshot
                     .begin_pending_candidate_fence()
                     .map_err(|error| {
+                        if error.is_busy() {
+                            return snapshot_pin_error(error);
+                        }
                         SearchToolsServiceError::revision_refused(
                             "status_unknown",
                             false,
@@ -14902,23 +20628,14 @@ impl SearchToolsService {
                         )
                     })?;
 
+            let _candidate_reads = fence_guard.as_ref().map(|guard| guard.enter_read_scope());
             let discard_and_err = |fence_guard: &mut Option<
-                brokk_bifrost_analysis::analyzer::store::PendingCandidateFenceGuard,
+                Box<dyn brokk_bifrost_analysis::analyzer::workspace::PendingCandidateFence>,
             >,
                                    session: &mut WorkspaceSession,
                                    err: SearchToolsServiceError|
              -> SearchToolsServiceError {
-                if let Some(guard) = fence_guard.take()
-                    && let Err(discard_err) = guard.discard()
-                {
-                    session.revision = None;
-                    return SearchToolsServiceError::revision_refused(
-                        "status_unknown",
-                        false,
-                        format!("failed to discard refused candidate revisions: {discard_err}"),
-                    );
-                }
-                err
+                session.abort_publication(fence_guard.take(), err)
             };
 
             let outcome = Self::with_watcher_delta(session, |session, delta| {
@@ -14970,15 +20687,42 @@ impl SearchToolsService {
                 }
 
                 // Check candidate health & ignore certification before step 9.
-                let (candidate_snapshot, certification_override) = match &candidate {
-                    FenceCandidate::Unchanged { certification } => {
-                        (Arc::clone(&session.snapshot), Some(certification.clone()))
-                    }
-                    FenceCandidate::Full(snap) => (Arc::clone(snap), None),
-                    FenceCandidate::Incremental { snapshot, .. } => (Arc::clone(snapshot), None),
+                let (
+                    source_publication_error,
+                    has_failure,
+                    roster_result,
+                    observation,
+                    listing_is_git_backed,
+                ) = {
+                    let (candidate_snapshot, certification_override) = match &candidate {
+                        FenceCandidate::Unchanged { certification } => {
+                            (session.snapshot.as_ref(), Some(certification.clone()))
+                        }
+                        FenceCandidate::Full { snapshot: snap } => (snap.workspace(), None),
+                        FenceCandidate::Incremental { snapshot, .. } => {
+                            (snapshot.workspace(), None)
+                        }
+                    };
+                    let membership = candidate_snapshot.analyzer().generation_membership();
+                    let observation = certification_override
+                        .unwrap_or_else(|| membership.ignore_observation().clone());
+                    (
+                        candidate_snapshot.source_publication_error().cloned(),
+                        candidate_snapshot.has_update_failure(),
+                        candidate_snapshot.require_expected_source_roster(),
+                        observation,
+                        membership.listing_is_git_backed(),
+                    )
                 };
 
-                if candidate_snapshot.has_update_failure() {
+                if let Some(error) = source_publication_error {
+                    return Err(discard_and_err(
+                        &mut fence_guard,
+                        session,
+                        snapshot_pin_error(error),
+                    ));
+                }
+                if has_failure {
                     return Err(discard_and_err(
                         &mut fence_guard,
                         session,
@@ -14990,13 +20734,17 @@ impl SearchToolsService {
                     ));
                 }
 
-                let observation = certification_override.unwrap_or_else(|| {
-                    candidate_snapshot
-                        .analyzer()
-                        .generation_membership()
-                        .ignore_observation()
-                        .clone()
-                });
+                if let Err(error) = roster_result {
+                    return Err(discard_and_err(
+                        &mut fence_guard,
+                        session,
+                        SearchToolsServiceError::revision_refused(
+                            "status_unknown",
+                            false,
+                            error.to_string(),
+                        ),
+                    ));
+                }
                 match observation {
                     RetainedIgnoreObservation::Ok | RetainedIgnoreObservation::NoIgnoreInputs => {}
                     other => {
@@ -15014,39 +20762,44 @@ impl SearchToolsService {
 
                 // Run fallible context refresh on the private candidate before
                 // step 9 verification and publication.
-                if let FenceCandidate::Incremental {
+                let context_refresh_err = if let FenceCandidate::Incremental {
                     ref snapshot,
                     ref changed,
                 } = candidate
                 {
                     let refresh_packs = changed_files_refresh_global_pack_inputs(changed)
-                        || session.pack_activation_scope_changed_for(snapshot);
-                    if !refresh_packs
-                        && let Err(error) = WorkspaceSession::refresh_updated_contexts_for(
-                            snapshot,
+                        || session.pack_activation_scope_changed_for(snapshot.workspace());
+                    if !refresh_packs {
+                        WorkspaceSession::refresh_updated_contexts_for(
+                            snapshot.workspace(),
                             changed,
                             cancellation,
                         )
-                    {
-                        return Err(discard_and_err(
-                            &mut fence_guard,
-                            session,
-                            SearchToolsServiceError::revision_refused(
-                                "status_unknown",
-                                false,
-                                format!("refresh_updated_contexts failed: {}", error.message),
-                            ),
-                        ));
+                        .err()
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(error) = context_refresh_err {
+                    if error.workspace_incomplete.is_some() {
+                        return Err(discard_and_err(&mut fence_guard, session, error));
+                    }
+                    return Err(discard_and_err(
+                        &mut fence_guard,
+                        session,
+                        SearchToolsServiceError::revision_refused(
+                            "status_unknown",
+                            false,
+                            format!("refresh_updated_contexts failed: {}", error.message),
+                        ),
+                    ));
                 }
 
                 // Step 9: verify candidate is Git-backed, not cancelled, and
                 // checkout + inputs + closing invariant still match step 7.
-                if !candidate_snapshot
-                    .analyzer()
-                    .generation_membership()
-                    .listing_is_git_backed()
-                {
+                if !listing_is_git_backed {
                     return Err(discard_and_err(
                         &mut fence_guard,
                         session,
@@ -15208,13 +20961,14 @@ impl SearchToolsService {
                     ));
                 }
 
-                if let Err(refusal) = verify_candidate_for_revision(
-                    &candidate_snapshot,
+                let verify_result = verify_candidate_for_revision(
+                    candidate.workspace(&session.snapshot),
                     &repo,
                     &prefix,
                     to_tree,
                     is_cancelled,
-                ) {
+                );
+                if let Err(refusal) = verify_result {
                     let mapped = match refusal {
                         CandidateVerifyRefusal::WorktreeChanged(msg) => {
                             SearchToolsServiceError::revision_refused("worktree_changed", true, msg)
@@ -15242,7 +20996,7 @@ impl SearchToolsService {
                 }
 
                 let new_record = match RecordedRevision::new_charged(
-                    candidate_snapshot.retention_budget(),
+                    candidate.workspace(&session.snapshot).retention_budget(),
                     to_oid,
                     to_tree,
                     Vec::new(),
@@ -15269,28 +21023,57 @@ impl SearchToolsService {
 
                 // A refused lease must leave the store fence armed so the
                 // candidate's persisted selections can still be discarded.
-                let pins = match WorkspaceSession::pin_snapshot(&candidate_snapshot) {
-                    Ok(pins) => pins,
-                    Err(error) => {
-                        return Err(discard_and_err(
-                            &mut fence_guard,
-                            session,
-                            snapshot_pin_error(error),
-                        ));
-                    }
-                };
-                if let Some(guard) = fence_guard.take()
-                    && let Err(error) = guard.commit()
+                let pins =
+                    match WorkspaceSession::pin_snapshot(candidate.workspace(&session.snapshot)) {
+                        Ok(pins) => pins,
+                        Err(error) => {
+                            return Err(discard_and_err(
+                                &mut fence_guard,
+                                session,
+                                snapshot_pin_error(error),
+                            ));
+                        }
+                    };
+                if !matches!(candidate, FenceCandidate::Unchanged { .. })
+                    && session.snapshot.activation_owner_retired()
                 {
-                    session.revision = None;
-                    return Err(SearchToolsServiceError::revision_refused(
-                        "status_unknown",
-                        false,
-                        format!("failed to commit candidate fence: {error}"),
+                    drop(pins);
+                    return Err(discard_and_err(
+                        &mut fence_guard,
+                        session,
+                        SearchToolsServiceError::revision_refused(
+                            "status_unknown",
+                            false,
+                            "workspace semantic-model activation owner was retired before publication",
+                        ),
                     ));
                 }
+                let preinstall = {
+                    let _candidate_scope =
+                        fence_guard.as_ref().map(|guard| guard.enter_read_scope());
+                    session
+                        .preinstall_hosted_semantic_ir_for(candidate.workspace(&session.snapshot))
+                };
+                if let Err(error) = preinstall {
+                    drop(pins);
+                    return Err(session.abort_publication(fence_guard.take(), error));
+                }
+                if let Some(guard) = fence_guard.as_mut()
+                    && let Err(error) = guard.commit_in_place()
+                {
+                    drop(pins);
+                    return Err(
+                        session.abort_publication(fence_guard.take(), snapshot_pin_error(error))
+                    );
+                }
 
-                self.publish_verified_revision_candidate(session, candidate, new_record, pins)?;
+                let committed_fence = fence_guard.take();
+                let publication =
+                    self.publish_verified_revision_candidate(session, candidate, new_record, pins);
+                if let Some(mut guard) = committed_fence {
+                    guard.finish_installed_publication();
+                }
+                publication?;
 
                 Self::structured_only(UpdateToRevisionResult {
                     ok: true,
@@ -15302,18 +21085,7 @@ impl SearchToolsService {
                 })
             });
 
-            if outcome.is_err()
-                && let Some(guard) = fence_guard.take()
-                && let Err(discard_err) = guard.discard()
-            {
-                session.revision = None;
-                return Err(SearchToolsServiceError::revision_refused(
-                    "status_unknown",
-                    false,
-                    format!("failed to discard refused candidate revisions: {discard_err}"),
-                ));
-            }
-            outcome
+            outcome.map_err(|error| session.abort_publication(fence_guard.take(), error))
         })
     }
 
@@ -15523,6 +21295,17 @@ impl SearchToolsService {
             })?;
 
         let raw = PathBuf::from(&params.workspace_path);
+        let approved = self
+            .activation_roots
+            .iter()
+            .find(|root| {
+                crate::mcp_common::admit_windows_path(&params.workspace_path, root).is_ok()
+            })
+            .map(PathBuf::as_path)
+            .unwrap_or_else(|| Path::new(""));
+        crate::mcp_common::admit_windows_path(&params.workspace_path, approved)
+            .map_err(SearchToolsServiceError::invalid_params)?;
+        crate::mcp_common::before_path_probe();
         if !raw.is_absolute() {
             return Err(SearchToolsServiceError::invalid_params(format!(
                 "workspace_path must be absolute, got: {}",
@@ -15530,7 +21313,7 @@ impl SearchToolsService {
             )));
         }
 
-        let resolved = resolve_workspace_root(&raw).map_err(|err| {
+        let resolved = resolve_workspace_root(&raw, approved).map_err(|err| {
             SearchToolsServiceError::invalid_params(format!(
                 "Failed to resolve workspace path {}: {err}",
                 raw.display()
@@ -15585,8 +21368,8 @@ impl SearchToolsService {
                 SearchToolsServiceError::invalid_params(format!("Invalid tool arguments: {err}"))
             })?;
         enum ProbeGuard<'a> {
-            Write(std::sync::RwLockWriteGuard<'a, Option<WorkspaceSession>>),
-            Read(std::sync::RwLockReadGuard<'a, Option<WorkspaceSession>>),
+            Write(std::sync::RwLockWriteGuard<'a, SessionBinding>),
+            Read(std::sync::RwLockReadGuard<'a, SessionBinding>),
         }
         let busy = || {
             SearchToolsServiceError::workspace_unavailable(
@@ -15725,10 +21508,15 @@ impl SearchToolsService {
         self.apply_pending_watcher_delta(cancellation)?;
         let guard = self.read_session()?;
         let session = guard.as_ref().ok_or_else(Self::closed_error)?;
-        Ok(WorkspaceQueryScope::new(
+        Ok(WorkspaceQueryScope::new_with_cancellation(
             Arc::clone(&session.snapshot),
             Arc::clone(&session.document_root),
             session.pack_activation(),
+            session
+                .lifetime
+                .as_ref()
+                .and_then(|lifetime| lifetime.build_cancellation()),
+            cancellation,
         ))
     }
 
@@ -15753,17 +21541,18 @@ impl SearchToolsService {
 
     /// Settle this snapshot's installed stage without holding the session
     /// lock while waiting. A deferred refresh first waits for the single
-    /// worker slot, then its replacement's installed stage. Ordinary expensive
-    /// acquisition remains asynchronous. A retired activation is restarted in
-    /// the background while queries continue using the installed source.
-    /// Library callers without a token have no deadline for these waits.
+    /// worker slot, then its replacement's intent-selected stage. Background
+    /// acquisition remains asynchronous; manual queries wait for the full
+    /// publication. A retired activation is restarted in the background while
+    /// queries continue using the installed source. Library callers without a
+    /// token have no deadline for these waits.
     fn settle_installed_pack_stage(
         &self,
         cancellation: Option<&CancellationToken>,
-    ) -> Result<(Arc<WorkspaceAnalyzer>, Arc<SemanticPackWarm>), SearchToolsServiceError> {
+    ) -> Result<SettledPackStage, SearchToolsServiceError> {
         loop {
             check_snapshot_cancellation(cancellation)?;
-            let (semantic_packs, deferred, recovering) = {
+            let (semantic_packs, snapshot, deferred, recovering) = {
                 let guard = self.read_session()?;
                 let session = guard.as_ref().ok_or_else(Self::closed_error)?;
                 if let Some(PackInstallFailure::Panicked(error)) = &session.pack_install_failure {
@@ -15771,31 +21560,78 @@ impl SearchToolsService {
                 }
                 (
                     Arc::clone(&session.semantic_packs),
+                    Arc::clone(&session.snapshot),
                     session.refresh != PackRefresh::Idle,
                     session.recovering_pack_install,
                 )
             };
             #[cfg(test)]
             self.observe_snapshot_acquisition(SnapshotAcquisitionPoint::BeforeInstalledWait);
-            if !recovering {
-                if deferred {
-                    semantic_packs.wait_for_worker_exit(cancellation)?;
-                } else {
-                    semantic_packs.wait_for_installed_stage(cancellation)?;
-                }
-            }
+            let admitted = if recovering {
+                None
+            } else if deferred {
+                semantic_packs.wait_for_worker_exit(cancellation)?;
+                None
+            } else {
+                Some(semantic_packs.wait_for_installed_stage_target(&snapshot, cancellation))
+            };
+            #[cfg(test)]
+            self.observe_snapshot_acquisition(SnapshotAcquisitionPoint::AfterInstalledWait);
             check_snapshot_cancellation(cancellation)?;
             let mut guard = self.write_session()?;
             let session = guard.as_mut().ok_or_else(Self::closed_error)?;
             session.settle_pack_stage(&semantic_packs)?;
-            if session.recovering_pack_install
-                || (Arc::ptr_eq(&session.semantic_packs, &semantic_packs)
-                    && session.refresh == PackRefresh::Idle)
-            {
+            if session.recovering_pack_install {
                 return Ok((
                     Arc::clone(&session.snapshot),
                     Arc::clone(&session.semantic_packs),
+                    None,
                 ));
+            }
+            if Arc::ptr_eq(&session.semantic_packs, &semantic_packs)
+                && session.refresh == PackRefresh::Idle
+                && let Some(admitted) = admitted
+            {
+                if !Arc::ptr_eq(&session.snapshot, &snapshot) && admitted.is_err() {
+                    continue;
+                }
+                let (queued_candidate, read) = admitted?;
+                let admitted_owner = queued_candidate.as_deref().unwrap_or(snapshot.as_ref());
+                if session_binding::same_publication_owner(admitted_owner, &session.snapshot) {
+                    return Ok((Arc::clone(&session.snapshot), semantic_packs, Some(read)));
+                }
+            }
+        }
+    }
+
+    /// Block until the session's pack activation is terminal and adopted,
+    /// without holding the session lock while waiting: other requests keep
+    /// answering from the interim activation meanwhile.
+    fn await_final_pack_activation(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(Arc<WorkspaceAnalyzer>, Arc<SemanticPackWarm>), SearchToolsServiceError> {
+        loop {
+            check_snapshot_cancellation(cancellation)?;
+            let (warm, deferred) = {
+                let guard = self.read_session()?;
+                let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+                (
+                    Arc::clone(&session.semantic_packs),
+                    session.refresh != PackRefresh::Idle,
+                )
+            };
+            if deferred {
+                warm.wait_for_worker_exit(cancellation)?;
+            } else {
+                warm.wait_for_terminal(cancellation)?;
+            }
+            check_snapshot_cancellation(cancellation)?;
+            let mut guard = self.write_session()?;
+            let session = guard.as_mut().ok_or_else(Self::closed_error)?;
+            session.settle_pack_stage(&warm)?;
+            if Arc::ptr_eq(&session.semantic_packs, &warm) && session.refresh == PackRefresh::Idle {
+                return Ok((Arc::clone(&session.snapshot), warm));
             }
         }
     }
@@ -15812,42 +21648,130 @@ impl SearchToolsService {
         loop {
             check_snapshot_cancellation(cancellation)?;
             self.apply_pending_watcher_delta(cancellation)?;
-            let (snapshot, semantic_packs) = self.settle_installed_pack_stage(cancellation)?;
+            let (snapshot, semantic_packs, activation_read) =
+                self.settle_installed_pack_stage(cancellation)?;
             #[cfg(test)]
             self.observe_snapshot_acquisition(SnapshotAcquisitionPoint::AfterSettle);
             let guard = self.read_session()?;
             let session = guard.as_ref().ok_or_else(Self::closed_error)?;
             check_snapshot_cancellation(cancellation)?;
-            if Self::session_watcher_has_pending(session)
-                || !Arc::ptr_eq(&snapshot, &session.snapshot)
-                || !Arc::ptr_eq(&semantic_packs, &session.semantic_packs)
-                || (session.refresh != PackRefresh::Idle && !session.recovering_pack_install)
+            if let Some(scope) = Self::clone_settled_query_scope(
+                session,
+                &snapshot,
+                &semantic_packs,
+                activation_read,
+                cancellation,
+            ) {
+                return Ok(scope);
+            }
+        }
+    }
+
+    /// Like [`Self::snapshot_for_query_with_cancellation`], but the returned
+    /// scope's pack activation is terminal: the expensive stage, and so the
+    /// host's open-pack acquisition, has finished for the very snapshot cloned.
+    /// For answers that cannot carry the pending-acquisition marker. A watcher
+    /// delta or refresh that starts a replacement warm after the wait is
+    /// observed under the cloning guard, and the loop waits for that warm
+    /// too. No timeout; request cancellation ends the wait.
+    fn snapshot_for_final_pack_query_with_cancellation(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<WorkspaceQueryScope, SearchToolsServiceError> {
+        self.ensure_ready_with_cancellation(cancellation)?;
+        loop {
+            check_snapshot_cancellation(cancellation)?;
+            self.apply_pending_watcher_delta(cancellation)?;
+            self.await_final_pack_activation(cancellation)?;
+            let (snapshot, semantic_packs, activation_read) =
+                self.settle_installed_pack_stage(cancellation)?;
+            let guard = self.read_session()?;
+            let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+            check_snapshot_cancellation(cancellation)?;
+            if let Some(PackInstallFailure::StaleSource(error)) = &session.pack_install_failure {
+                return Err(error.clone());
+            }
+            if !semantic_packs.is_terminal()
+                || session.refresh != PackRefresh::Idle
+                || session.recovering_pack_install
             {
                 continue;
             }
-            // The worker queues a replacement before publishing its activation
-            // state. Keep that queue locked through the state read so the
-            // activation and the installed revision describe the same stage.
-            let queued = semantic_packs
-                .installed_snapshot
-                .lock()
-                .expect("semantic-pack snapshot mutex poisoned");
-            if queued.is_some() && !session.recovering_pack_install {
-                continue;
+            if let Some(scope) = Self::clone_settled_query_scope(
+                session,
+                &snapshot,
+                &semantic_packs,
+                activation_read,
+                cancellation,
+            ) {
+                return Ok(scope);
             }
-            let activation = session.pack_activation_with_publication(queued.as_ref());
-            drop(queued);
-            debug_assert!(
-                session.recovering_pack_install
-                    || !matches!(activation, SessionPackActivation::WarmPending),
-                "a settled query snapshot must not answer from a pending overlay (#13331)"
-            );
-            return Ok(WorkspaceQueryScope::new(
+        }
+    }
+
+    /// The query scope for `snapshot` and `semantic_packs`, when the session
+    /// still holds exactly them with nothing pending. The caller holds the
+    /// session read guard, so the observation and the clone are one step.
+    fn clone_settled_query_scope(
+        session: &WorkspaceSession,
+        snapshot: &Arc<WorkspaceAnalyzer>,
+        semantic_packs: &Arc<SemanticPackWarm>,
+        activation_read: Option<SemanticModelActivationRead>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<WorkspaceQueryScope> {
+        if Self::session_watcher_has_pending(session)
+            || !Arc::ptr_eq(snapshot, &session.snapshot)
+            || !Arc::ptr_eq(semantic_packs, &session.semantic_packs)
+            || (session.refresh != PackRefresh::Idle && !session.recovering_pack_install)
+        {
+            return None;
+        }
+        // The worker queues a replacement before publishing its activation
+        // state. Keep that queue locked through the state read so the
+        // activation and the installed revision describe the same stage.
+        let queued = semantic_packs
+            .installed_snapshot
+            .lock()
+            .expect("semantic-pack snapshot mutex poisoned");
+        if queued.is_some() && !session.recovering_pack_install {
+            return None;
+        }
+        let activation = session.pack_activation_with_publication(queued.as_ref());
+        drop(queued);
+        debug_assert!(
+            session.snapshot.generation_snapshot().is_some(),
+            "a resident query must carry its installed generation"
+        );
+        debug_assert!(
+            session.recovering_pack_install
+                || !matches!(activation, SessionPackActivation::WarmPending),
+            "a settled query snapshot must not answer from a pending overlay (#13331)"
+        );
+        Some(match activation_read {
+            Some(read) => WorkspaceQueryScope::with_activation_read(
                 Arc::clone(&session.snapshot),
                 Arc::clone(&session.document_root),
                 activation,
-            ));
-        }
+                read,
+                cancellation,
+            )
+            .with_build_cancellation(
+                session
+                    .lifetime
+                    .as_ref()
+                    .and_then(|lifetime| lifetime.build_cancellation()),
+            ),
+            None => WorkspaceQueryScope::new_with_cancellation(
+                Arc::clone(&session.snapshot),
+                Arc::clone(&session.document_root),
+                activation,
+                session
+                    .lifetime
+                    .as_ref()
+                    .and_then(|lifetime| lifetime.build_cancellation()),
+                cancellation,
+            ),
+        })
     }
 
     #[cfg(test)]
@@ -15892,7 +21816,12 @@ impl SearchToolsService {
         .map_err(Self::symbol_sources_budget_error)?;
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             result.complete = false;
-            let output = Self::symbol_sources_output(result, render_options);
+            let output = Self::checked_symbol_sources_output(
+                &initial_snapshot,
+                result,
+                render_options,
+                cancellation,
+            );
             return initial_snapshot.finish("get_symbol_sources", output);
         }
         if self.update_strategy == UpdateStrategy::WatchFiles {
@@ -15911,7 +21840,12 @@ impl SearchToolsService {
             let stale_files = stale_symbol_source_files(peek_snapshot.analyzer(), candidate_files)?;
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 result.complete = false;
-                let output = Self::symbol_sources_output(result, render_options);
+                let output = Self::checked_symbol_sources_output(
+                    &initial_snapshot,
+                    result,
+                    render_options,
+                    cancellation,
+                );
                 return initial_snapshot.finish("get_symbol_sources", output);
             }
 
@@ -15935,7 +21869,8 @@ impl SearchToolsService {
             if let Some(final_snapshot) =
                 final_snapshot.filter(|snapshot| !initial_snapshot.has_source(snapshot))
             {
-                let final_snapshot = initial_snapshot.scope_snapshot(final_snapshot);
+                let final_snapshot =
+                    initial_snapshot.retry_scope_snapshot(final_snapshot, cancellation);
                 result = get_symbol_sources_with_source_budget(
                     final_snapshot.enter().analyzer(),
                     params,
@@ -15946,15 +21881,39 @@ impl SearchToolsService {
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
                     result.complete = false;
                 }
-                let output = Self::symbol_sources_output(result, render_options);
+                let output = Self::checked_symbol_sources_output(
+                    &final_snapshot,
+                    result,
+                    render_options,
+                    cancellation,
+                );
                 return final_snapshot.finish("get_symbol_sources", output);
             }
         }
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             result.complete = false;
         }
-        let output = Self::symbol_sources_output(result, render_options);
+        let output = Self::checked_symbol_sources_output(
+            &initial_snapshot,
+            result,
+            render_options,
+            cancellation,
+        );
         initial_snapshot.finish("get_symbol_sources", output)
+    }
+
+    /// The one exit of `get_symbol_sources`: it runs outside the decode
+    /// runners (it re-resolves after a watcher update), so every exit takes
+    /// the read completion check here, before the result is rendered or
+    /// serialized.
+    fn checked_symbol_sources_output(
+        scope: &WorkspaceQueryScope,
+        mut result: SymbolSourcesResult,
+        render_options: RenderOptions,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<ToolOutput, SearchToolsServiceError> {
+        scope.enforce_read_completion(&mut result, cancellation);
+        Self::symbol_sources_output(result, render_options)
     }
 
     fn symbol_sources_output(
@@ -16021,7 +21980,13 @@ impl SearchToolsService {
             let candidates = named
                 .iter()
                 .map(|path| ProjectFile::new(root.clone(), PathBuf::from(path)))
-                .filter(|file| file.abs_path().is_file())
+                .filter(|file| {
+                    peek_snapshot
+                        .analyzer()
+                        .project()
+                        .path_kind(file.rel_path())
+                        == WorkspacePathKind::File
+                })
                 .collect::<BTreeSet<_>>();
             let stale = stale_symbol_source_files(peek_snapshot.analyzer(), candidates)?;
             if stale.is_empty() {
@@ -16036,6 +22001,122 @@ impl SearchToolsService {
             Self::apply_changed_files(session, stale, cancellation)?;
             Ok(true)
         })
+    }
+
+    /// Ensure this workspace's persisted semantic IR for every analyzed
+    /// language before a semantic request reads it, mapping the typed readiness
+    /// outcomes to MCP workspace-incomplete refusals. `build_cancellation` is
+    /// the session's durable build token; `cancellation` is only the request
+    /// deadline the caller waits under.
+    fn ensure_workspace_semantic_ir(
+        workspace: &WorkspaceAnalyzer,
+        build_cancellation: Option<&CancellationToken>,
+        cancellation: Option<&CancellationToken>,
+        operation: &str,
+    ) -> Result<(), SearchToolsServiceError> {
+        let languages = workspace
+            .analyzer()
+            .languages()
+            .into_iter()
+            .collect::<Vec<brokk_bifrost_analysis::analyzer::Language>>();
+        if languages.is_empty() {
+            return Ok(());
+        }
+        let build_cancellation = build_cancellation.cloned().unwrap_or_default();
+        let wait_cancellation = cancellation.cloned().unwrap_or_default();
+        match workspace.ensure_semantic_ir_for_languages(
+            &languages,
+            &build_cancellation,
+            &wait_cancellation,
+        ) {
+            Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)) => Ok(()),
+            Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::StillPreparing {
+                completed,
+                total,
+            }) => Err(SearchToolsServiceError::semantic_ir_still_preparing(
+                completed, total,
+            )),
+            Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::NotPrepared {
+                missing_count,
+            }) => Err(SearchToolsServiceError::semantic_ir_not_prepared(
+                missing_count,
+            )),
+            Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Cancelled) => {
+                let message = format!("{operation} semantic IR preparation was cancelled");
+                if wait_cancellation.is_timed_out() {
+                    Err(SearchToolsServiceError::deadline_exceeded(message))
+                } else {
+                    Err(SearchToolsServiceError::internal(message))
+                }
+            }
+            Err(error) => Err(store_failure_to_service_error(operation, &error)),
+        }
+    }
+
+    fn ensure_workspace_resolution(
+        workspace: &WorkspaceAnalyzer,
+        build_cancellation: Option<&CancellationToken>,
+        cancellation: Option<&CancellationToken>,
+        operation: &str,
+    ) -> Result<(), SearchToolsServiceError> {
+        Self::ensure_workspace_resolution_classified(
+            workspace,
+            build_cancellation,
+            cancellation,
+            operation,
+        )
+        .map_err(WorkspaceResolutionError::into_error)
+    }
+
+    fn ensure_workspace_resolution_classified(
+        workspace: &WorkspaceAnalyzer,
+        build_cancellation: Option<&CancellationToken>,
+        cancellation: Option<&CancellationToken>,
+        operation: &str,
+    ) -> Result<(), WorkspaceResolutionError> {
+        let languages = workspace
+            .analyzer()
+            .languages()
+            .into_iter()
+            .collect::<Vec<brokk_bifrost_analysis::analyzer::Language>>();
+        if languages.is_empty() {
+            return Ok(());
+        }
+        let build_cancellation = build_cancellation.cloned().unwrap_or_default();
+        let wait_cancellation = cancellation.cloned().unwrap_or_default();
+        match workspace.ensure_resolution_for_languages(
+            &languages,
+            &build_cancellation,
+            &wait_cancellation,
+        ) {
+            Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)) => Ok(()),
+            Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::StillPreparing {
+                completed,
+                total,
+            }) => Err(WorkspaceResolutionError::CancelledOrPreparing(
+                SearchToolsServiceError::resolution_still_preparing(completed, total),
+            )),
+            Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared {
+                missing_count,
+            }) => Err(WorkspaceResolutionError::Other(
+                SearchToolsServiceError::resolution_not_prepared(missing_count),
+            )),
+            Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => {
+                let message = format!("{operation} resolution preparation was cancelled");
+                if wait_cancellation.is_timed_out() {
+                    Err(WorkspaceResolutionError::CancelledOrPreparing(
+                        SearchToolsServiceError::deadline_exceeded(message),
+                    ))
+                } else {
+                    Err(WorkspaceResolutionError::CancelledOrPreparing(
+                        SearchToolsServiceError::internal(message),
+                    ))
+                }
+            }
+            Err(error) => Err(WorkspaceResolutionError::Other(
+                store_failure_to_service_error(operation, &error),
+            )),
+        }
     }
 
     fn snapshot_selection_failure(session: &WorkspaceSession) -> Option<SearchToolsServiceError> {
@@ -16056,6 +22137,8 @@ impl SearchToolsService {
             &crate::ChangeDelta,
         ) -> Result<T, SearchToolsServiceError>,
     ) -> Result<T, SearchToolsServiceError> {
+        Self::ensure_watched_root_not_replaced(session)?;
+        Self::require_current_source_generation(session)?;
         if let SessionWatcher::Active(watcher) = &mut session.watcher {
             watcher
                 .rearm_exclude_watch()
@@ -16065,6 +22148,59 @@ impl SearchToolsService {
         match failure {
             Some(error) => Err(error),
             None => Ok(value),
+        }
+    }
+
+    /// A delta can only be applied at the generation its installed source was
+    /// published at. Once another writer retires that generation, every source
+    /// and surface publication at it fails closed, and the store's typed
+    /// surface failure is not the stale generation this path retries (#17428).
+    /// Refuse before consuming the delivery so the pending edit survives the
+    /// rebuild at the current generation (#13570).
+    fn require_current_source_generation(
+        session: &WorkspaceSession,
+    ) -> Result<(), SearchToolsServiceError> {
+        WorkspaceSession::require_current_source_generations(&session.snapshot).map_err(
+            |error| {
+                if error.is_stale_generation() {
+                    SearchToolsServiceError::stale_analyzer_generation(error.to_string())
+                } else {
+                    snapshot_pin_error(error)
+                }
+            },
+        )?;
+        // The analysis generation can still be current after another writer
+        // retired the installed revision: generations only rotate with the
+        // producer or configuration inputs, while every publication advances
+        // the workspace head. Pin the installed revisions for a fresh
+        // retirement probe, then release it. Applying the delta at a retired
+        // revision would consume the delivery and build a partial successor
+        // that carries a stale source-publication error, so the request would
+        // reload anyway, one wasted update later (#17733).
+        let pinned = session.snapshot.pin_selected_revisions();
+        pinned.map_err(|error| {
+            if error.is_revision_retired() || error.is_stale_generation() {
+                SearchToolsServiceError::stale_analyzer_generation(error.to_string())
+            } else {
+                snapshot_pin_error(error)
+            }
+        })?;
+        Ok(())
+    }
+
+    /// Typed, and before any registration, recovery or pending state is
+    /// touched (#15989): every query and explicit refresh that reaches delivery
+    /// while the watched root names another directory returns this error,
+    /// instead of looping on a pending flag or publishing the other
+    /// directory's contents into this session.
+    fn ensure_watched_root_not_replaced(
+        session: &WorkspaceSession,
+    ) -> Result<(), SearchToolsServiceError> {
+        match &session.watcher {
+            SessionWatcher::Active(watcher) if watcher.root_replaced() => Err(
+                SearchToolsServiceError::workspace_root_replaced(watcher.root()),
+            ),
+            _ => Ok(()),
         }
     }
 
@@ -16078,6 +22214,8 @@ impl SearchToolsService {
             &crate::ChangeDelta,
         ) -> Result<T, SearchToolsServiceError>,
     ) -> Result<(T, Option<SearchToolsServiceError>), SearchToolsServiceError> {
+        Self::ensure_watched_root_not_replaced(session)?;
+        session.retry_pending_recovery()?;
         let delta = {
             let _scope = profiling::scope("SearchToolsService::take_changed_files");
             if let SessionWatcher::Active(watcher) = &session.watcher {
@@ -16109,50 +22247,87 @@ impl SearchToolsService {
         result.map(|value| (value, failure))
     }
 
+    fn apply_full_watcher_refresh(
+        session: &mut WorkspaceSession,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), SearchToolsServiceError> {
+        let fence = session
+            .snapshot
+            .begin_pending_candidate_fence()
+            .map_err(snapshot_pin_error)?;
+        let _candidate_reads = fence.as_ref().map(|guard| guard.enter_read_scope());
+        let next = {
+            let _scope = profiling::scope("SearchToolsService::snapshot_update_all");
+            session
+                .snapshot
+                .build_speculative_update_all_with_progress(|_| {})
+        };
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(session.abort_publication(
+                fence,
+                SearchToolsServiceError::internal("workspace refresh was cancelled"),
+            ));
+        }
+        session.publish_speculative_with_fence(next, None, fence)?;
+        if !session.snapshot.has_update_failure() {
+            session.refresh_pack_activation();
+            session.schedule_index_warm();
+        }
+        Ok(())
+    }
+
     fn apply_watcher_delta(
         session: &mut WorkspaceSession,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), SearchToolsServiceError> {
         brokk_bifrost_analysis::analyzer::without_project_reads(|| {
             let _scope = profiling::scope("SearchToolsService::apply_watcher_delta");
+            session.retry_pending_recovery()?;
             if matches!(session.watcher, SessionWatcher::Disabled) {
                 // A manual query can recover only the paths from a failed
                 // explicit publication. Watcher delivery is disabled.
                 let changed_files: BTreeSet<_> =
                     session.pending_changes.files.iter().cloned().collect();
-                if changed_files.is_empty() {
+                let requires_full_refresh = session.pending_changes.requires_full_refresh;
+                if changed_files.is_empty() && !requires_full_refresh {
                     return Ok(());
                 }
-                let fence = session
-                    .snapshot
-                    .begin_pending_candidate_fence()
-                    .map_err(snapshot_pin_error)?;
-                let snapshot = Self::build_snapshot_update(session, &changed_files, cancellation);
-                Self::publish_snapshot_update(
-                    session,
-                    snapshot,
-                    &changed_files,
-                    cancellation,
-                    fence,
-                )?;
-                return match Self::snapshot_selection_failure(session) {
-                    Some(error) => Err(error),
-                    None => Ok(()),
-                };
-            }
-            Self::with_watcher_delta(session, |session, delta| {
-                if delta.requires_full_refresh {
+                Self::require_current_source_generation(session)?;
+                if requires_full_refresh {
+                    Self::apply_full_watcher_refresh(session, cancellation)?;
+                } else {
                     let fence = session
                         .snapshot
                         .begin_pending_candidate_fence()
                         .map_err(snapshot_pin_error)?;
-                    let next = Arc::new({
-                        let _scope = profiling::scope("SearchToolsService::snapshot_update_all");
-                        Self::update_session_snapshot(session, None, cancellation)
-                    });
-                    session.publish_with_fence(next, None, fence)?;
-                    session.refresh_pack_activation();
-                    session.schedule_index_warm();
+                    let _candidate_reads = fence.as_ref().map(|guard| guard.enter_read_scope());
+                    let snapshot = Self::build_speculative_snapshot_update(
+                        session,
+                        &changed_files,
+                        cancellation,
+                    );
+                    Self::publish_speculative_snapshot_update(
+                        session,
+                        snapshot,
+                        &changed_files,
+                        cancellation,
+                        fence,
+                    )?;
+                }
+                if let Some(error) = Self::snapshot_selection_failure(session) {
+                    session.pending_changes.files.extend(changed_files);
+                    return Err(error);
+                }
+                session
+                    .pending_changes
+                    .files
+                    .retain(|file| !changed_files.contains(file));
+                session.pending_changes.requires_full_refresh = false;
+                return Ok(());
+            }
+            Self::with_watcher_delta(session, |session, delta| {
+                if delta.requires_full_refresh {
+                    Self::apply_full_watcher_refresh(session, cancellation)?;
                     return Ok(());
                 }
 
@@ -16204,53 +22379,74 @@ impl SearchToolsService {
         })
     }
 
+    #[cfg(test)]
     fn update_session_snapshot(
         session: &WorkspaceSession,
         changed_files: Option<&BTreeSet<ProjectFile>>,
         cancellation: Option<&CancellationToken>,
     ) -> WorkspaceAnalyzer {
-        let root = session.snapshot.analyzer().project().root();
-        let prospective = load_workspace_packs_config_at(root)
-            .map_err(|error| error.to_string())
-            .and_then(|packs| configured_semantic_models().map(|configured| (packs, configured)));
-        let prospective = match prospective {
-            Ok(inputs) => Some(inputs),
-            Err(error) => {
-                // Missing fresh authority disallows reuse, but the source
-                // update still proceeds. Activation reports the input error.
-                tracing::warn!(%error, "semantic-model reuse proof unavailable; updating workspace with Pending models");
-                None
-            }
+        let Some(changed_files) = changed_files else {
+            // A full rebuild has no incremental carry proof. Its new snapshot
+            // goes through the existing whole-pack invalidation and warm.
+            return session.snapshot.update_all();
         };
-        let state = session.semantic_packs.best_known_state();
-        let source = state
-            .as_ref()
-            .and_then(|state| state.update_source.as_ref());
-        let config = workspace_activation_config(&session.snapshot);
-        let uncancelled = CancellationToken::default();
-        let context = source.and_then(|source| {
-            let (packs_config, configured) = prospective.as_ref()?;
-            source.context(
-                &config,
-                WorkspaceActivationSources {
-                    catalog_root: root,
-                    workspace_model_root: configured
-                        .as_ref()
-                        .is_some_and(|config| config.workspace_models)
-                        .then_some(root),
-                    config: packs_config.as_ref(),
-                    intrinsic_shipped_models: crate::analyzer::packs_document::semantic_model_catalog_bootstrap_configured(),
-                },
-                &[],
-                cancellation.unwrap_or(&uncancelled),
-            )
-        });
-        match changed_files {
-            Some(changed) => session
+        Self::build_speculative_snapshot_update(session, changed_files, cancellation)
+            .commit(&session.snapshot)
+    }
+
+    fn build_speculative_snapshot_update(
+        session: &WorkspaceSession,
+        changed_files: &BTreeSet<ProjectFile>,
+        cancellation: Option<&CancellationToken>,
+    ) -> crate::analyzer::workspace::SpeculativeWorkspaceUpdate {
+        brokk_bifrost_analysis::analyzer::without_project_reads(|| {
+            if profiling::enabled() {
+                profiling::note(format!("snapshot_changed_files={}", changed_files.len()));
+            }
+            let _scope = profiling::scope("SearchToolsService::snapshot_update");
+            let project = session.snapshot.analyzer().project();
+            let root = project.root();
+            let prospective = load_workspace_packs_config_for_project(project)
+                .map_err(|error| error.to_string())
+                .and_then(|packs| {
+                    configured_semantic_models().map(|configured| (packs, configured))
+                });
+            let prospective = match prospective {
+                Ok(inputs) => Some(inputs),
+                Err(error) => {
+                    // Missing fresh authority disallows reuse, but the source
+                    // update still proceeds. Activation reports the input error.
+                    tracing::warn!(%error, "semantic-model reuse proof unavailable; updating workspace with Pending models");
+                    None
+                }
+            };
+            let state = session.semantic_packs.best_known_state();
+            let source = state
+                .as_ref()
+                .and_then(|state| state.update_source.as_ref());
+            let config = workspace_activation_config(&session.snapshot);
+            let uncancelled = CancellationToken::default();
+            let context = source.and_then(|source| {
+                let (packs_config, configured) = prospective.as_ref()?;
+                source.context(
+                    &config,
+                    WorkspaceActivationSources {
+                        catalog_root: root,
+                        workspace_model_root: configured
+                            .as_ref()
+                            .is_some_and(|config| config.workspace_models)
+                            .then_some(root),
+                        config: packs_config.as_ref(),
+                        intrinsic_shipped_models: crate::analyzer::packs_document::semantic_model_catalog_bootstrap_configured(),
+                    },
+                    &[],
+                    cancellation.unwrap_or(&uncancelled),
+                )
+            });
+            session
                 .snapshot
-                .update_with_activation_context(changed, context),
-            None => session.snapshot.update_all_with_activation_context(context),
-        }
+                .build_speculative_update_with_activation_context(changed_files, context)
+        })
     }
 
     fn apply_changed_files(
@@ -16279,50 +22475,57 @@ impl SearchToolsService {
             .snapshot
             .begin_pending_candidate_fence()
             .map_err(snapshot_pin_error)?;
-        let snapshot = Self::build_snapshot_update(session, &changed_files, cancellation);
-        Self::publish_snapshot_update(session, snapshot, &changed_files, cancellation, fence)
+        let _candidate_reads = fence.as_ref().map(|guard| guard.enter_read_scope());
+        let snapshot =
+            Self::build_speculative_snapshot_update(session, &changed_files, cancellation);
+        Self::publish_speculative_snapshot_update(
+            session,
+            snapshot,
+            &changed_files,
+            cancellation,
+            fence,
+        )
     }
 
-    /// Build the incremental successor of the published snapshot over
-    /// `changed_files` without publishing it.
-    fn build_snapshot_update(
-        session: &WorkspaceSession,
-        changed_files: &BTreeSet<ProjectFile>,
-        cancellation: Option<&CancellationToken>,
-    ) -> Arc<WorkspaceAnalyzer> {
-        brokk_bifrost_analysis::analyzer::without_project_reads(|| {
-            if profiling::enabled() {
-                profiling::note(format!("snapshot_changed_files={}", changed_files.len()));
-            }
-            let _scope = profiling::scope("SearchToolsService::snapshot_update");
-            Arc::new(Self::update_session_snapshot(
-                session,
-                Some(changed_files),
-                cancellation,
-            ))
-        })
-    }
-
-    /// Publish an incremental successor built by [`Self::build_snapshot_update`],
-    /// then refresh the tool contexts, packs and index warm it affects.
-    fn publish_snapshot_update(
+    /// Publish an incremental speculative successor built by
+    /// [`Self::build_speculative_snapshot_update`], committing its activation
+    /// owner handoff only after store pinning succeeds, then refresh the tool
+    /// contexts, packs, and index warm it affects.
+    fn publish_speculative_snapshot_update(
         session: &mut WorkspaceSession,
-        snapshot: Arc<WorkspaceAnalyzer>,
+        snapshot: crate::analyzer::workspace::SpeculativeWorkspaceUpdate,
         changed_files: &BTreeSet<ProjectFile>,
         cancellation: Option<&CancellationToken>,
-        fence: Option<crate::analyzer::store::PendingCandidateFenceGuard>,
+        fence: Option<Box<dyn brokk_bifrost_analysis::analyzer::workspace::PendingCandidateFence>>,
     ) -> Result<(), SearchToolsServiceError> {
         brokk_bifrost_analysis::analyzer::without_project_reads(|| {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(session.abort_publication(
+                    fence,
+                    SearchToolsServiceError::internal("workspace publication was cancelled"),
+                ));
+            }
+            if let Err(error) = session.require_candidate_source_health(snapshot.workspace()) {
+                return Err(session.abort_publication(fence, error));
+            }
             let refresh_packs = changed_files_refresh_global_pack_inputs(changed_files)
-                || session.pack_activation_scope_changed_for(&snapshot);
-            if !refresh_packs {
-                WorkspaceSession::refresh_updated_contexts_for(
-                    &snapshot,
+                || session.pack_activation_scope_changed_for(snapshot.workspace());
+            if !refresh_packs
+                && let Err(error) = WorkspaceSession::refresh_updated_contexts_for(
+                    snapshot.workspace(),
                     changed_files,
                     cancellation,
-                )?;
+                )
+            {
+                return Err(session.abort_publication(fence, error));
             }
-            session.publish_with_fence(snapshot, None, fence)?;
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(session.abort_publication(
+                    fence,
+                    SearchToolsServiceError::internal("workspace publication was cancelled"),
+                ));
+            }
+            session.publish_speculative_with_fence(snapshot, None, fence)?;
             Self::refresh_after_snapshot_update(session, changed_files, refresh_packs);
             Ok(())
         })
@@ -16361,24 +22564,44 @@ impl SearchToolsService {
         session.schedule_index_warm();
     }
 
+    /// Run a search tool whose result reports read completion. Every search
+    /// tool runner takes the request entry and requires [`ReadCompleted`], so
+    /// a search result cannot reach the wire without the dispatch tripwire
+    /// (#12929, #15918): the check runs before the result is rendered or
+    /// serialized, so the text and the structured value agree.
     fn decode_and_run<P, R>(
-        workspace: &WorkspaceAnalyzer,
+        entry: &WorkspaceQueryEntry<'_>,
         arguments: Value,
+        cancellation: Option<&CancellationToken>,
         handler: impl FnOnce(&WorkspaceAnalyzer, P) -> R,
     ) -> Result<ToolOutput, SearchToolsServiceError>
     where
         P: serde::de::DeserializeOwned,
-        R: Serialize,
+        R: Serialize + ReadCompleted,
+    {
+        Self::decode_and_try_run(entry, arguments, cancellation, |workspace, params| {
+            Ok(handler(workspace, params))
+        })
+    }
+
+    /// [`Self::decode_and_run`] for a handler that can fail with a service
+    /// error of its own.
+    fn decode_and_try_run<P, R>(
+        entry: &WorkspaceQueryEntry<'_>,
+        arguments: Value,
+        cancellation: Option<&CancellationToken>,
+        handler: impl FnOnce(&WorkspaceAnalyzer, P) -> Result<R, SearchToolsServiceError>,
+    ) -> Result<ToolOutput, SearchToolsServiceError>
+    where
+        P: serde::de::DeserializeOwned,
+        R: Serialize + ReadCompleted,
     {
         let params = Self::decode_tool_params(arguments)?;
-        let result = handler(workspace, params);
-        let structured = serde_json::to_value(result).map_err(|err| {
-            SearchToolsServiceError::internal(format!("Failed to serialize tool result: {err}"))
-        })?;
-        Ok(ToolOutput::Structured {
-            structured,
-            rendered_text: None,
-        })
+        let mut result = handler(entry, params)?;
+        entry
+            .scope
+            .enforce_read_completion(&mut result, cancellation);
+        Self::structured_only(result)
     }
 
     fn validate_scan_usages_by_reference_arguments(
@@ -16482,44 +22705,46 @@ impl SearchToolsService {
         Ok(())
     }
 
+    /// [`Self::decode_and_run`] for a result that also renders text.
     fn decode_render_and_run<P, R>(
-        workspace: &WorkspaceAnalyzer,
+        entry: &WorkspaceQueryEntry<'_>,
         arguments: Value,
         render_options: RenderOptions,
+        cancellation: Option<&CancellationToken>,
         handler: impl FnOnce(&WorkspaceAnalyzer, P) -> R,
     ) -> Result<ToolOutput, SearchToolsServiceError>
     where
         P: serde::de::DeserializeOwned,
-        R: Serialize + RenderText,
+        R: Serialize + RenderText + ReadCompleted,
     {
         Self::decode_render_and_try_run(
-            workspace,
+            entry,
             arguments,
             render_options,
+            cancellation,
             |workspace, params| Ok(handler(workspace, params)),
         )
     }
 
+    /// [`Self::decode_render_and_run`] for a handler that can refuse the
+    /// request with a message (an invalid-params error).
     fn decode_render_and_try_run<P, R>(
-        workspace: &WorkspaceAnalyzer,
+        entry: &WorkspaceQueryEntry<'_>,
         arguments: Value,
         render_options: RenderOptions,
+        cancellation: Option<&CancellationToken>,
         handler: impl FnOnce(&WorkspaceAnalyzer, P) -> Result<R, String>,
     ) -> Result<ToolOutput, SearchToolsServiceError>
     where
         P: serde::de::DeserializeOwned,
-        R: Serialize + RenderText,
+        R: Serialize + RenderText + ReadCompleted,
     {
         let params = Self::decode_tool_params(arguments)?;
-        let result = handler(workspace, params).map_err(SearchToolsServiceError::invalid_params)?;
-        let rendered_text = result.render_text(render_options);
-        let structured = serde_json::to_value(result).map_err(|err| {
-            SearchToolsServiceError::internal(format!("Failed to serialize tool result: {err}"))
-        })?;
-        Ok(ToolOutput::Structured {
-            structured,
-            rendered_text: Some(rendered_text),
-        })
+        let mut result = handler(entry, params).map_err(SearchToolsServiceError::invalid_params)?;
+        entry
+            .scope
+            .enforce_read_completion(&mut result, cancellation);
+        Self::rendered_structured(result, render_options)
     }
 
     fn decode_tool_params<P: serde::de::DeserializeOwned>(
@@ -16765,14 +22990,20 @@ impl SearchToolsService {
                     "Invalid flow_query arguments: {error}"
                 ))
             })?;
-        let snapshot = self.snapshot_for_query_with_cancellation(cancellation)?;
+        // A `flow_query` answer has no field that could carry the pending
+        // marker `query_code` attaches, so it never runs against the interim
+        // activation: its snapshot carries the session's terminal one, which
+        // waits for the host's open-pack acquisition in turn.
+        let snapshot = self.snapshot_for_final_pack_query_with_cancellation(cancellation)?;
         let uncancelled = CancellationToken::default();
+        let build_cancellation = snapshot.build_cancellation().clone();
         let result = (|| {
             let entered = snapshot.enter();
-            let answer = crate::flow_query::run_flow_query(
+            let answer = crate::flow_query::run_flow_query_with_build_cancellation(
                 &entered,
                 &self.flow_state,
                 &params,
+                Some(&build_cancellation),
                 cancellation.unwrap_or(&uncancelled),
             )
             .map_err(|error| match error {
@@ -16786,6 +23017,20 @@ impl SearchToolsService {
                     SearchToolsServiceError::internal(format!(
                         "flow_query result presentation refused: {cause:?}"
                     ))
+                }
+                crate::flow_query::FlowQueryError::SemanticIrStillPreparing {
+                    completed,
+                    total,
+                } => SearchToolsServiceError::semantic_ir_still_preparing(completed, total),
+                crate::flow_query::FlowQueryError::SemanticIrNotPrepared { missing_count } => {
+                    SearchToolsServiceError::semantic_ir_not_prepared(missing_count)
+                }
+                crate::flow_query::FlowQueryError::ResolutionStillPreparing {
+                    completed,
+                    total,
+                } => SearchToolsServiceError::resolution_still_preparing(completed, total),
+                crate::flow_query::FlowQueryError::ResolutionNotPrepared { missing_count } => {
+                    SearchToolsServiceError::resolution_not_prepared(missing_count)
                 }
             })?;
             Self::structured_only(answer)
@@ -16822,19 +23067,44 @@ impl SearchToolsService {
             if workspace_generation != self.workspace_generation() {
                 continue;
             }
+            if let Err(error) = Self::ensure_workspace_resolution(
+                &snapshot.source_snapshot,
+                Some(&snapshot.build_cancellation),
+                cancellation,
+                "explain_policy",
+            ) {
+                let still_preparing = error
+                    .workspace_incomplete
+                    .as_ref()
+                    .is_some_and(|incomplete| incomplete.reason == "resolution_still_preparing");
+                if !(still_preparing && cancellation.is_some_and(CancellationToken::is_timed_out)) {
+                    return Err(error);
+                }
+                // The explanation host constructs a bounded timeout without reading resolution.
+            }
             let root = snapshot.enter().analyzer().project().root().to_path_buf();
+            let explain_build_cancellation = snapshot.build_cancellation().clone();
             let result = (|| {
                 // One generation: the session's activation and the analyzer
                 // publication of this same query snapshot.
-                let pack_activation = &snapshot.pack_activation;
                 let snapshot = snapshot.enter();
-                let semantic_models = pack_activation.semantic_model_read(snapshot.analyzer());
+                let semantic_models =
+                    match crate::analyzer::semantic_model::SemanticModelInput::capture(
+                        snapshot.analyzer(),
+                    ) {
+                        crate::analyzer::semantic_model::SemanticModelInput::Activation(read) => {
+                            read
+                        }
+                        crate::analyzer::semantic_model::SemanticModelInput::ModelFree => {
+                            return Err(explain_error_to_service_error(ExplainError::ModelFree));
+                        }
+                    };
                 let _scope = profiling::scope("explain_policy.explain_policy_inputs");
                 let answer = match &question {
                     ExplainPolicyQuestion::Explanation(target) => {
                         ExplainPolicyToolResult::Explanation {
                             explanation: Box::new(
-                                explain_policy_inputs_with_semantic_models(
+                                explain_policy_inputs_with_semantic_models_and_build_cancellation(
                                     &root,
                                     &policy_inputs,
                                     target,
@@ -16842,6 +23112,7 @@ impl SearchToolsService {
                                     Some(&snapshot),
                                     Some(semantic_models),
                                     Some(&self.flow_state),
+                                    Some(&explain_build_cancellation),
                                     cancellation,
                                     &ExplanationLimits::default(),
                                     &self.retention_budget,
@@ -16853,7 +23124,7 @@ impl SearchToolsService {
                     ExplainPolicyQuestion::NearMiss(candidates, limits) => {
                         ExplainPolicyToolResult::NearMiss {
                             near_miss_ranking: Box::new(
-                                rank_policy_near_misses_with_semantic_models(
+                                rank_policy_near_misses_with_semantic_models_and_build_cancellation(
                                     &root,
                                     &policy_inputs,
                                     candidates,
@@ -16861,6 +23132,7 @@ impl SearchToolsService {
                                     Some(&snapshot),
                                     Some(semantic_models),
                                     Some(&self.flow_state),
+                                    Some(&explain_build_cancellation),
                                     cancellation,
                                     limits,
                                     &self.retention_budget,
@@ -16895,8 +23167,12 @@ impl SearchToolsService {
             snapshot_elapsed,
             include_stage_timings,
         } = prepared;
+        // The generation this request was prepared for, read once: the
+        // refusal below must describe the requested generation even after the
+        // prepared snapshot is consumed by its fence.
+        let stale_generation = ExplanationGeneration::of(snapshot.enter().analyzer());
         let refuse_stale_sources = |message: String| SearchToolsServiceError {
-            code: ExplanationGeneration::of(snapshot.enter().analyzer())
+            code: stale_generation
                 .map(
                     |requested| SearchToolsServiceErrorCode::StaleWorkspaceGeneration {
                         requested,
@@ -16908,10 +23184,19 @@ impl SearchToolsService {
             // A server-side reload would silently publish unreported edits.
             workspace_incomplete: None,
             retryable_stale_generation: false,
+            query_path_normalization: false,
+            refills_on_retry: false,
         };
-        // This is the publication lock used by update_paths and watcher application.
-        // Keep it until scoped/resident-selected consumption finishes, including snapshot validation.
-        let publication_guard = if sources.is_empty() && selected_roots.is_none() {
+        // The `sources` branch builds a live scoped service from the paths the
+        // request names, so it keeps the publication lock that `update_paths`
+        // and watcher application take: that lock covers scoped construction
+        // and the post-build membership/OID fence.
+        //
+        // A resident `selected_roots` request instead answers one pinned
+        // generation. It takes the session lock only for its admission and pin
+        // fence, then releases it before evaluation: concurrent LSP and watcher
+        // publications proceed while policies run (#16342).
+        let publication_guard = if sources.is_empty() {
             None
         } else {
             Some(self.write_session()?)
@@ -16927,46 +23212,137 @@ impl SearchToolsService {
         }
         let mut resident_members = std::collections::BTreeSet::new();
         let mut resident_refused_oids = std::collections::HashMap::new();
-        if let Some(selected_roots) = selected_roots {
-            let session = publication_guard
-                .as_ref()
-                .and_then(|guard| guard.as_ref())
-                .ok_or_else(Self::closed_error)?;
-            if !snapshot.has_source(&session.snapshot) {
-                return Err(refuse_stale_sources(
-                    "workspace snapshot changed before selected-roots policy evaluation; update_paths and retry"
-                        .to_owned(),
-                ));
-            }
-            {
-                let resident = snapshot.enter();
-                crate::scoped_project::verify_resident_selected_roots_against_generation(
-                    &root,
-                    resident.analyzer(),
-                    &selected_roots,
-                    true,
-                    cancellation,
+        let snapshot = if let Some(selected_roots) = selected_roots {
+            // `pin_current_view` installs a read-only store view, so semantic
+            // IR must be ensured before the pin, not through the pinned
+            // analyzer. Capture the committed snapshot and the session's
+            // durable build token, drop the lock while the possible
+            // multi-minute ensure runs, then re-check and pin.
+            let (session_snapshot, build_cancellation) = {
+                let guard = self.read_session()?;
+                let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+                if workspace_generation != self.workspace_generation() {
+                    return Err(refuse_stale_sources(
+                        "workspace changed before selected-roots policy evaluation; update_paths and retry"
+                            .to_owned(),
+                    ));
+                }
+                if !snapshot.has_source(&session.snapshot) {
+                    return Err(refuse_stale_sources(
+                        "workspace snapshot changed before selected-roots policy evaluation; update_paths and retry"
+                            .to_owned(),
+                    ));
+                }
+                (
+                    Arc::clone(&session.snapshot),
+                    session
+                        .lifetime
+                        .as_ref()
+                        .and_then(|lifetime| lifetime.build_cancellation()),
                 )
-                .map_err(|error| match error {
-                    crate::scoped_project::ResidentSelectedRootResolutionError::InvalidParams(
-                        message,
-                    ) => SearchToolsServiceError::invalid_params(message),
-                    crate::scoped_project::ResidentSelectedRootResolutionError::StaleGeneration(
-                        message,
-                    ) => refuse_stale_sources(message),
-                    crate::scoped_project::ResidentSelectedRootResolutionError::Cancelled => {
-                        let message =
-                            "run_policy selected-roots freshness verification was cancelled";
-                        if cancellation.is_some_and(CancellationToken::is_timed_out) {
-                            SearchToolsServiceError::deadline_exceeded(message)
-                        } else {
-                            SearchToolsServiceError::internal(message)
+            };
+            Self::ensure_workspace_resolution(
+                &session_snapshot,
+                build_cancellation.as_ref(),
+                cancellation,
+                "run_policy",
+            )?;
+            Self::ensure_workspace_semantic_ir(
+                &session_snapshot,
+                build_cancellation.as_ref(),
+                cancellation,
+                "run_policy",
+            )?;
+            // Admission and pinning must observe a single publication. A read
+            // fence excludes a concurrent `write_session` (it blocks no
+            // reader), and it is dropped before evaluation starts.
+            let pinned_scope = {
+                let guard = self.read_session()?;
+                let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+                // The ensure released the lock; the generation and snapshot it
+                // verified must still be the ones this request pins.
+                if workspace_generation != self.workspace_generation() {
+                    return Err(refuse_stale_sources(
+                        "workspace changed before selected-roots policy evaluation; update_paths and retry"
+                            .to_owned(),
+                    ));
+                }
+                if !snapshot.has_source(&session.snapshot) {
+                    return Err(refuse_stale_sources(
+                        "workspace snapshot changed before selected-roots policy evaluation; update_paths and retry"
+                            .to_owned(),
+                    ));
+                }
+                {
+                    let resident = snapshot.enter();
+                    crate::scoped_project::verify_resident_selected_roots_against_generation(
+                        &root,
+                        resident.analyzer(),
+                        &selected_roots,
+                        true,
+                        cancellation,
+                    )
+                    .map_err(|error| {
+                        match error {
+                        crate::scoped_project::ResidentSelectedRootResolutionError::InvalidParams(
+                            message,
+                        ) => SearchToolsServiceError::invalid_params(message),
+                        crate::scoped_project::ResidentSelectedRootResolutionError::StaleGeneration(
+                            message,
+                        ) => refuse_stale_sources(message),
+                        crate::scoped_project::ResidentSelectedRootResolutionError::Cancelled => {
+                            let message =
+                                "run_policy selected-roots freshness verification was cancelled";
+                            if cancellation.is_some_and(CancellationToken::is_timed_out) {
+                                SearchToolsServiceError::deadline_exceeded(message)
+                            } else {
+                                SearchToolsServiceError::internal(message)
+                            }
                         }
                     }
+                    })?;
+                }
+                // One atomic pin of the generation the fence just verified:
+                // the immutable authority, the `<db>.leases/` revision pins,
+                // the detached relational snapshots, the pinned JVM siblings
+                // and the dirty-only source bytes the working tree cannot
+                // reproduce. Evaluation below therefore never reads live disk
+                // for analyzed source.
+                let pin_cancellation = cancellation.cloned().unwrap_or_else(CancellationToken::new);
+                let pinned_view = session.snapshot.pin_current_view(&pin_cancellation).map_err(|error| {
+                    if error.is_stale_generation() || error.is_revision_retired() {
+                        refuse_stale_sources(format!(
+                            "selected-roots policy generation could not be pinned: {error}; update_paths and retry"
+                        ))
+                    } else if error.is_cancelled() && pin_cancellation.is_timed_out() {
+                        SearchToolsServiceError::deadline_exceeded(format!(
+                            "failed to pin the selected-roots policy generation: {error}"
+                        ))
+                    } else {
+                        SearchToolsServiceError::internal(format!(
+                            "failed to pin the selected-roots policy generation: {error}"
+                        ))
+                    }
                 })?;
-            }
+                WorkspaceQueryScope::from_pinned_view(
+                    Arc::clone(&session.snapshot),
+                    pinned_view,
+                    Arc::clone(&session.document_root),
+                    snapshot.pack_activation.clone(),
+                    build_cancellation,
+                    cancellation,
+                )
+            };
+            snapshot.finish("run_policy.selected_roots_fence", Ok(()))?;
             options = options.with_resident_selected_roots(selected_roots);
+            pinned_scope
         } else if has_publication_lock {
+            #[cfg(test)]
+            crate::scoped_project::SOURCE_FENCE_START_HOOK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
             let resident = snapshot.enter();
             let inventory = resident.analyzer().indexed_source_files();
             if !inventory.complete {
@@ -16989,6 +23365,7 @@ impl SearchToolsService {
                     resident_refused_oids.insert(entry.path().to_path_buf(), *blob_oid);
                 }
             }
+            let mut source_listing = None;
             for source in &sources {
                 if source.trim().is_empty() {
                     continue;
@@ -16997,8 +23374,27 @@ impl SearchToolsService {
                     crate::scoped_project::resident_source_members(&root, source, &paths)
                         .map_err(SearchToolsServiceError::invalid_params)?;
                 resident_members.extend(expected.iter().cloned());
-                let live =
-                    crate::scoped_project::resolve_sources(&root, std::slice::from_ref(source));
+                // This observation must precede and remain independent of
+                // scoped construction so its membership fence detects edits
+                // between the two observations.
+                let listing = source_listing.get_or_insert_with(|| {
+                    crate::analyzer::generated_paths::collect_workspace_files(&root)
+                        .map(|listing| listing.files)
+                        .map_err(|error| {
+                            format!(
+                                "Failed to enumerate workspace files under {}: {error}",
+                                root.display()
+                            )
+                        })
+                });
+                let live = match listing {
+                    Ok(files) => crate::scoped_project::resolve_sources_in_files(
+                        &root,
+                        std::slice::from_ref(source),
+                        files,
+                    ),
+                    Err(error) => Err(error.clone()),
+                };
                 match live {
                     Ok(live)
                         if owned_policy_source_paths(resident.analyzer(), &root, &live)
@@ -17013,7 +23409,10 @@ impl SearchToolsService {
                     }
                 }
             }
-        }
+            snapshot
+        } else {
+            snapshot
+        };
         let scoped_service = if sources.is_empty() {
             None
         } else {
@@ -17093,6 +23492,13 @@ impl SearchToolsService {
         } else {
             snapshot
         };
+        #[cfg(test)]
+        PRE_POLICY_EVALUATION_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook(&snapshot);
+            }
+        });
+        let build_cancellation = snapshot.build_cancellation().clone();
         let result = (|| {
             let snapshot = snapshot.enter();
             let _scope = profiling::scope("run_policy.evaluate_policy_inputs");
@@ -17101,7 +23507,8 @@ impl SearchToolsService {
             // as every entry point does (#3735).
             let policy_service = scoped_service.as_ref().unwrap_or(self);
             let runtime =
-                CodeIntelligenceRuntime::new(&snapshot, &policy_service.flow_state, cancellation);
+                CodeIntelligenceRuntime::new(&snapshot, &policy_service.flow_state, cancellation)
+                    .with_semantic_ir_build_cancellation(build_cancellation);
             // The head evaluation is the other long stretch of a policy
             // request: name it so a budgeted host reports the phase that spent
             // the budget rather than the tool (issue #3170).
@@ -17127,10 +23534,29 @@ impl SearchToolsService {
                         &policy_service.retention_budget,
                     ),
                 }
-                .map_err(|error| {
-                    SearchToolsServiceError::internal(format!(
+                .map_err(|error| match error.kind() {
+                    crate::policy::PolicyCoordinatorErrorKind::SemanticIrStillPreparing {
+                        completed,
+                        total,
+                    } => SearchToolsServiceError::semantic_ir_still_preparing(completed, total),
+                    crate::policy::PolicyCoordinatorErrorKind::SemanticIrNotPrepared {
+                        missing_count,
+                    } => SearchToolsServiceError::semantic_ir_not_prepared(missing_count),
+                    crate::policy::PolicyCoordinatorErrorKind::ResolutionStillPreparing {
+                        completed,
+                        total,
+                    } => SearchToolsServiceError::resolution_still_preparing(completed, total),
+                    crate::policy::PolicyCoordinatorErrorKind::ResolutionNotPrepared {
+                        missing_count,
+                    } => SearchToolsServiceError::resolution_not_prepared(missing_count),
+                    crate::policy::PolicyCoordinatorErrorKind::ResolutionCancelled => {
+                        SearchToolsServiceError::internal(
+                            "policy resolution preparation was cancelled",
+                        )
+                    }
+                    _ => SearchToolsServiceError::internal(format!(
                         "run_policy evaluation failed: {error}"
-                    ))
+                    )),
                 })?
             };
             outcome.record_preparation_timings(
@@ -17150,6 +23576,11 @@ impl SearchToolsService {
         snapshot.finish("run_policy", result)
     }
 
+    /// Serialize a result with no read-completion check. The non-search arms
+    /// (lifecycle, policy, RQL, diff and update tools) call it directly; a
+    /// search tool goes through [`Self::decode_and_run`] or one of its
+    /// siblings, which require [`ReadCompleted`] and run the dispatch tripwire
+    /// before the result is rendered or serialized (#15918).
     fn structured_only<R: Serialize>(result: R) -> Result<ToolOutput, SearchToolsServiceError> {
         Self::structured_output(result, None)
     }
@@ -17177,8 +23608,7 @@ impl SearchToolsService {
 
     fn read_session(
         &self,
-    ) -> Result<std::sync::RwLockReadGuard<'_, Option<WorkspaceSession>>, SearchToolsServiceError>
-    {
+    ) -> Result<std::sync::RwLockReadGuard<'_, SessionBinding>, SearchToolsServiceError> {
         self.ensure_ready()?;
         #[cfg(test)]
         crate::scoped_project::SESSION_LOCK_BLOCKED_HOOK.with(|hook| {
@@ -17232,10 +23662,22 @@ impl SearchToolsService {
         // generic tool path, so a blocking ensure_ready here would defeat the
         // request-wide budget while the deferred initial build runs (#1199).
         self.ensure_ready_with_cancellation(cancellation)?;
-        let root = {
+        let snapshot = {
             let guard = self.read_session()?;
             let session = guard.as_ref().ok_or_else(Self::closed_error)?;
-            session.snapshot.analyzer().project().root().to_path_buf()
+            Arc::clone(&session.snapshot)
+        };
+        let project = snapshot.analyzer().project();
+        if name == "query_code" {
+            return crate::tool_arguments::normalize_query_arguments_for_project(
+                arguments, project,
+            )
+            .map_err(SearchToolsServiceError::invalid_params);
+        }
+        let root = {
+            crate::tool_arguments::host_workspace_root(project)
+                .unwrap_or_else(|| project.root())
+                .to_path_buf()
         };
         crate::tool_arguments::normalize_tool_arguments(name, arguments, &root)
             .map_err(SearchToolsServiceError::invalid_params)
@@ -17243,8 +23685,7 @@ impl SearchToolsService {
 
     fn write_session(
         &self,
-    ) -> Result<std::sync::RwLockWriteGuard<'_, Option<WorkspaceSession>>, SearchToolsServiceError>
-    {
+    ) -> Result<std::sync::RwLockWriteGuard<'_, SessionBinding>, SearchToolsServiceError> {
         self.ensure_ready()?;
         #[cfg(test)]
         crate::scoped_project::SESSION_LOCK_BLOCKED_HOOK.with(|hook| {
@@ -17286,9 +23727,22 @@ impl Drop for SearchToolsService {
     }
 }
 
+fn configured_listing_cache(root: &Path) -> Arc<WorkspaceFileListingCache> {
+    let listing = Arc::new(WorkspaceFileListingCache::new(root.to_path_buf()));
+    listing.configure_generated_directories(
+        &crate::analyzer::generated_paths::configured_directories(root),
+    );
+    listing
+}
+
 /// The shared workspace file listing cache for a root about to be bound, or
 /// `None` under `Manual`: manual sessions have no watcher to invalidate a
-/// cache, so they keep answering listing-backed tools from a fresh walk.
+/// cache, so their listing-backed tools walk afresh. The listing a manual
+/// generation retains is not such a cache: every `update_paths` call,
+/// including an empty one, re-lists the workspace and publishes (or proves
+/// equal) the result, so between calls answers are for the listing as of the
+/// last call. A request pins its generation's listing when it opens, and
+/// JVM dependency selection reads that pinned listing instead of walking.
 ///
 /// A one-shot process is the exception and does not come through here: it
 /// constructs its own cache ([`SearchToolsService::new_one_shot`],
@@ -17299,9 +23753,7 @@ fn listing_cache_for(
     root: &Path,
 ) -> Option<Arc<WorkspaceFileListingCache>> {
     match update_strategy {
-        UpdateStrategy::WatchFiles => {
-            Some(Arc::new(WorkspaceFileListingCache::new(root.to_path_buf())))
-        }
+        UpdateStrategy::WatchFiles => Some(configured_listing_cache(root)),
         UpdateStrategy::Manual => None,
     }
 }
@@ -17336,7 +23788,7 @@ fn canonical_one_shot_root_and_listing_cache(
     root: PathBuf,
 ) -> Result<(PathBuf, Option<Arc<WorkspaceFileListingCache>>), String> {
     let canonical = canonical_service_root(root)?;
-    let file_listing = Arc::new(WorkspaceFileListingCache::new(canonical.clone()));
+    let file_listing = configured_listing_cache(&canonical);
     Ok((canonical, Some(file_listing)))
 }
 
@@ -17356,6 +23808,11 @@ impl HostBoundWorkspace {
         host: &Arc<HostActivationContext>,
     ) -> Result<Self, String> {
         workspace.bind_host_activation_context(Arc::clone(host))?;
+        if workspace.current_semantic_model_activation_read().is_some_and(|read| {
+            read.source() == crate::analyzer::semantic_model::SemanticModelActivationReadSource::NotSelected
+        }) {
+            workspace.request_semantic_model_activation();
+        }
         Ok(Self(workspace))
     }
 }
@@ -17368,15 +23825,48 @@ impl std::ops::Deref for HostBoundWorkspace {
     }
 }
 
+fn enter_workspace_generation(
+    workspace: &WorkspaceAnalyzer,
+) -> Option<crate::analyzer::i_analyzer::ReadAttributionGuard> {
+    let token = workspace.generation_snapshot()?.clone();
+    // Work already running under this exact epoch (an update inside its own
+    // query scope, or a pack stage inside the assembly scope) must not enter a
+    // second context. A different epoch is a genuinely different scope: eager
+    // activation runs under the pre-install token but must stamp installs.
+    if let Some(current) = crate::analyzer::AnalyzerQueryContext::current_generation_snapshot()
+        && current.lineage_id() == token.lineage_id()
+        && current.epoch() == token.epoch()
+    {
+        return None;
+    }
+    let context =
+        Arc::new(crate::analyzer::AnalyzerQueryContext::with_generation_snapshot(Some(token)));
+    Some(context.enter())
+}
+
+// Mint a resident lineage before any analyzer construction or activation. The
+// returned context is also carried into language-build worker threads.
+fn new_session_generation_context() -> Arc<crate::analyzer::AnalyzerQueryContext> {
+    let lineage = brokk_bifrost_core::budgeted_value_cache::GenerationLineage::default();
+    Arc::new(
+        crate::analyzer::AnalyzerQueryContext::with_generation_snapshot(Some(lineage.snapshot())),
+    )
+}
+
 fn build_project(
     root: PathBuf,
     listing: Option<Arc<WorkspaceFileListingCache>>,
 ) -> Result<Arc<dyn Project>, String> {
+    let directories = crate::analyzer::generated_paths::configured_directories(&root);
+    if let Some(listing) = &listing {
+        listing.configure_generated_directories(&directories);
+    }
     let project = match listing {
         Some(listing) => FilesystemProject::with_cached_listing(root, listing),
         None => FilesystemProject::new(root),
     }
     .map_err(|err| format!("Failed to initialize project root: {err}"))?;
+    project.configure_generated_directories(&directories);
     Ok(Arc::new(project))
 }
 
@@ -17438,6 +23928,8 @@ fn build_persisted_workspace_reporting_with_budget(
     budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     host: &Arc<HostActivationContext>,
 ) -> Result<(Arc<dyn Project>, HostBoundWorkspace), String> {
+    let generation = new_session_generation_context();
+    let _generation = generation.enter();
     let _scope = profiling::scope("mcp_cold.analyzer_construction");
     let cache_path = crate::gitblob::cache_db_path(&root);
     crate::cache_db::validate_writable_cache_filesystem(&cache_path)
@@ -17526,6 +24018,8 @@ fn build_ephemeral_workspace(
     listing: Option<Arc<WorkspaceFileListingCache>>,
     host: &Arc<HostActivationContext>,
 ) -> Result<(Arc<dyn Project>, HostBoundWorkspace), String> {
+    let generation = new_session_generation_context();
+    let _generation = generation.enter();
     let project = build_project(root, listing)?;
     let workspace =
         WorkspaceAnalyzer::build_ephemeral_footgun(Arc::clone(&project), AnalyzerConfig::default())
@@ -17533,50 +24027,186 @@ fn build_ephemeral_workspace(
     Ok((project, HostBoundWorkspace::bind(workspace, host)?))
 }
 
-/// Share environment loading and failure reporting across the activation stages.
-fn activate_session_pack_stage<T>(
-    project_root: &Path,
-    workspace: &WorkspaceAnalyzer,
-    activate: impl FnOnce(
-        &Path,
-        &WorkspaceAnalyzer,
-        Option<ConfiguredSemanticModels>,
-    ) -> Result<T, String>,
-    failed: impl FnOnce(WorkspacePackActivationState) -> T,
-) -> Option<T> {
-    match configured_semantic_models()
-        .and_then(|configured| activate(project_root, workspace, configured))
-    {
-        Ok(state) => Some(state),
-        Err(error) => {
-            eprintln!("bifrost: workspace semantic-pack activation unavailable: {error}");
-            Some(failed(WorkspacePackActivationState::unavailable(
-                None,
-                Vec::new(),
-                error,
-            )))
-        }
-    }
-}
+type SettledPackStage = (
+    Arc<WorkspaceAnalyzer>,
+    Arc<SemanticPackWarm>,
+    Option<SemanticModelActivationRead>,
+);
 
-/// Resolve and activate this workspace's semantic packs, reporting an
-/// unavailable activation the way every other caller does: as a stated failure
-/// on stderr with no active set, never as a silent one.
+type PreloadedEagerCatalog = (
+    Option<ConfiguredSemanticModels>,
+    Option<WorkspacePacksConfig>,
+    Option<Arc<SemanticPackCatalog>>,
+);
+
+/// Resolve and activate this workspace's semantic packs synchronously through
+/// the same selected-catalog + source-registration pipeline as the warm worker,
+/// so policy evaluation shares the exact Tier 1 retained activation key
+/// (#14377, #13570).
 fn activate_session_semantic_packs(
     project_root: &Path,
     workspace: &WorkspaceAnalyzer,
 ) -> Option<Arc<WorkspacePackActivationState>> {
-    activate_session_pack_stage(
-        project_root,
+    let _generation = enter_workspace_generation(workspace);
+    let preloaded =
+        (|| -> Result<PreloadedEagerCatalog, (Option<Arc<WorkspacePacksConfig>>, String)> {
+            let configured = configured_semantic_models().map_err(|error| (None, error))?;
+            let packs_config = load_workspace_packs_config_for_project(
+                workspace.analyzer().project(),
+            )
+            .map_err(|error| {
+                (
+                    None,
+                    format!("failed to load workspace packs document: {error}"),
+                )
+            })?;
+            let catalog = if configured_explicit_legacy(&configured) {
+                None
+            } else {
+                Some(
+                    workspace_activation_catalog(workspace, project_root, packs_config.as_ref())
+                        .map_err(|error| (packs_config.clone().map(Arc::new), error.to_string()))?,
+                )
+            };
+            Ok((configured, packs_config, catalog))
+        })();
+    let (configured, packs_config, catalog) = match preloaded {
+        Ok(loaded) => loaded,
+        Err((failure_config, error)) => {
+            eprintln!("bifrost: workspace semantic-pack activation unavailable: {error}");
+            let transaction = workspace.begin_semantic_model_activation_at_revision(
+                workspace.semantic_model_activation_revision(),
+            );
+            let mut state = WorkspacePackActivationState::unavailable(
+                &transaction,
+                failure_config,
+                Vec::new(),
+                error,
+            );
+            state.update_source = workspace.selected_catalog_capability();
+            return Some(Arc::new(state));
+        }
+    };
+    let expected_revision = workspace.semantic_model_activation_revision();
+    let activation = with_workspace_activation_lock(
         workspace,
-        activate_configured_semantic_models,
-        |state| state,
-    )
-    .map(Arc::new)
+        Arc::new(PassThroughCurrentness),
+        || -> Result<
+            (
+                WorkspacePackActivationState,
+                Option<RegisteredActivationSources>,
+            ),
+            crate::analyzer::packs_document::WorkspaceActivationError,
+        > {
+            let transaction =
+                workspace.begin_semantic_model_activation_at_revision(expected_revision);
+            let failure_config = packs_config.clone().map(Arc::new);
+            let result = (|| -> Result<
+                (
+                    WorkspacePackActivationState,
+                    Option<RegisteredActivationSources>,
+                ),
+                PackWarmActivationError,
+            > {
+                if configured_explicit_legacy(&configured) {
+                    let state = activate_legacy_configured_semantic_models(
+                        project_root,
+                        &transaction,
+                        configured,
+                        packs_config.map(Arc::new),
+                    )
+                    .map_err(PackWarmActivationError::Setup)?;
+                    return Ok((state, None));
+                }
+                let workspace_models = configured
+                    .as_ref()
+                    .is_some_and(|configured| configured.workspace_models);
+                let catalog = catalog.expect("non-legacy initial activation opened catalog");
+                let prepared = transaction
+                    .prepare_initial_catalog_source(
+                        catalog,
+                        &workspace_activation_config(workspace),
+                        WorkspaceActivationSources {
+                            catalog_root: project_root,
+                            workspace_model_root: workspace_models.then_some(project_root),
+                            config: packs_config.as_ref(),
+                            intrinsic_shipped_models: true,
+                        },
+                        None,
+                    )
+                    .map_err(PackWarmActivationError::Settled)?;
+                let completed = prepared
+                    .complete_directly()
+                    .map_err(PackWarmActivationError::Settled)?;
+                let registration = completed.activation.as_ref().map(|_| {
+                    let additional_evidence =
+                        if crate::analyzer::packs_document::semantic_model_catalog_bootstrap_configured() {
+                            shipped_model_evidence(workspace)
+                        } else {
+                            Vec::new()
+                        };
+                    RegisteredActivationSources {
+                        catalog_root: project_root.to_path_buf(),
+                        config: packs_config.clone().map(Arc::new),
+                        workspace_model_root: workspace_models
+                            .then(|| project_root.to_path_buf()),
+                        additional_evidence,
+                        release_selection: completed.metadata.release_selection.clone(),
+                        release_bundle_witness: completed.metadata.release_bundle_witness.clone(),
+                    }
+                });
+                Ok((
+                    selected_refresh_state(&transaction, completed.metadata),
+                    registration,
+                ))
+            })();
+            Ok(match result {
+                Ok(ok) => ok,
+                Err(PackWarmActivationError::Settled(error)) => (
+                    settled_pack_warm_error_state(&transaction, failure_config, error),
+                    None,
+                ),
+                Err(PackWarmActivationError::SettledState(state)) => (*state, None),
+                Err(PackWarmActivationError::Setup(error)) => {
+                    eprintln!("bifrost: workspace semantic-pack activation unavailable: {error}");
+                    let mut state = WorkspacePackActivationState::unavailable(
+                        &transaction,
+                        failure_config,
+                        Vec::new(),
+                        error,
+                    );
+                    state.update_source = workspace.selected_catalog_capability();
+                    (state, None)
+                }
+            })
+        },
+    );
+    match activation {
+        Ok((state, registration)) => {
+            if let Some(registration) = registration
+                && let Err(error) = register_workspace_activation_sources(workspace, registration)
+            {
+                tracing::warn!(%error, "failed to register workspace activation sources");
+            }
+            Some(Arc::new(state))
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            eprintln!("bifrost: workspace semantic-pack activation unavailable: {reason}");
+            let transaction =
+                workspace.begin_semantic_model_activation_at_revision(expected_revision);
+            let mut state =
+                WorkspacePackActivationState::unavailable(&transaction, None, Vec::new(), reason);
+            state.update_source = workspace.selected_catalog_capability();
+            Some(Arc::new(state))
+        }
+    }
 }
 
 enum StartupPackActivation<'a> {
     Eager,
+    #[cfg(any(test, feature = "test-support"))]
+    LazyManual,
     Deferred(&'a dyn Fn(Arc<WorkspaceAnalyzer>) -> Result<Arc<SemanticPackWarm>, String>),
 }
 
@@ -17591,6 +24221,13 @@ fn assemble_session_with_activation(
     observation: Option<&crate::workspace_progress::BuildObservation>,
     activation: StartupPackActivation<'_>,
 ) -> Result<WorkspaceSession, String> {
+    let token = workspace.generation_snapshot().cloned().unwrap_or_else(|| {
+        brokk_bifrost_core::budgeted_value_cache::GenerationLineage::default().snapshot()
+    });
+    workspace.set_generation_snapshot(token.clone());
+    let generation =
+        Arc::new(crate::analyzer::AnalyzerQueryContext::with_generation_snapshot(Some(token)));
+    let _generation = generation.enter();
     for attempt in 0..2 {
         let candidate = Arc::new(workspace);
         match assemble_session_attempt(
@@ -17640,14 +24277,8 @@ fn assemble_session_with_activation(
     unreachable!("the second assembly either succeeds or returns its error")
 }
 
-/// Assemble a `WorkspaceSession` from a built project + analyzer: wrap the
-/// analyzer in an `Arc`, start the file watcher (per `update_strategy`), and
-/// create the session state.
-///
-/// This eager form runs the semantic-pack activation before returning, so the
-/// session it produces has nothing outstanding. It belongs to the constructors
-/// that have no readiness barrier to publish early: a one-shot tool call, an
-/// embedded host, a reload that must swap in a fully settled session.
+/// Assemble a `WorkspaceSession` from a built project + analyzer with eager
+/// semantic-pack activation before returning (#13570).
 fn assemble_session(
     project: Arc<dyn Project>,
     workspace: HostBoundWorkspace,
@@ -17663,6 +24294,28 @@ fn assemble_session(
         watcher_starter,
         None,
         StartupPackActivation::Eager,
+    )
+}
+
+/// Assemble a `WorkspaceSession` whose semantic-pack activation starts on first
+/// use, after a caller has had a chance to activate an explicitly selected
+/// catalog (#14377).
+#[cfg(any(test, feature = "test-support"))]
+fn assemble_session_manual(
+    project: Arc<dyn Project>,
+    workspace: HostBoundWorkspace,
+    update_strategy: UpdateStrategy,
+    startup_index_warm: StartupIndexWarm,
+    watcher_starter: &WatcherStarter,
+) -> Result<WorkspaceSession, String> {
+    assemble_session_with_activation(
+        project,
+        workspace.0,
+        update_strategy,
+        startup_index_warm,
+        watcher_starter,
+        None,
+        StartupPackActivation::LazyManual,
     )
 }
 
@@ -17735,50 +24388,45 @@ fn assemble_session_attempt(
     watcher_starter: &WatcherStarter,
     activation: &StartupPackActivation<'_>,
 ) -> Result<WorkspaceSession, SearchToolsServiceError> {
-    let document_root = Arc::new(WorkspaceRoot::open(project.root()).map_err(|error| {
-        SearchToolsServiceError::internal(format!(
-            "Failed to open workspace document root: {error}"
-        ))
-    })?);
-    let mut session = WorkspaceSession {
-        #[cfg(test)]
-        snapshot_publications: 0,
-        snapshot: Arc::clone(&snapshot),
-        revision: None,
-        records_revisions: update_strategy == UpdateStrategy::Manual,
-        hosted_jvm_refresh: None,
+    let document_root = Arc::new(
+        WorkspaceRoot::open_for_project(Arc::clone(&project)).map_err(|error| {
+            SearchToolsServiceError::internal(format!(
+                "Failed to open workspace document root: {error}"
+            ))
+        })?,
+    );
+    let initial_warm = Arc::new(SemanticPackWarm::settled_for(&snapshot, None));
+    let mut session = WorkspaceSession::new(
+        Arc::clone(&snapshot),
+        update_strategy == UpdateStrategy::Manual,
         document_root,
-        semantic_packs: Arc::new(SemanticPackWarm::settled(None)),
-        retired_pack_warms: Vec::new(),
-        refresh: PackRefresh::Idle,
-        recovering_pack_install: false,
-        pack_candidate_lost_generation: false,
-        pack_settler: None,
-        pack_install_failure: None,
-        watcher: SessionWatcher::Disabled,
-        pending_changes: Default::default(),
-        usage_index_warm: None,
-        index_warmer: IndexWarmer::new(),
-        fence_pins: Vec::new(),
-        current_pins: Vec::new(),
-        lifetime: None,
-    };
+        initial_warm,
+        SessionWatcher::Disabled,
+        None,
+    );
     session
         .install_snapshot(snapshot)
         .map_err(snapshot_pin_error)?;
-    if let StartupPackActivation::Eager = activation {
-        let activated = Arc::new(session.snapshot.clone_for_pack_activation());
-        let eager_documents = Some(crate::revision_record::observe_pack_documents(
-            project.root(),
-        ));
-        let outcome = activate_session_semantic_packs(project.root(), &activated);
-        session
-            .install_pack_snapshot(activated)
-            .map_err(snapshot_pin_error)?;
-        session.semantic_packs = Arc::new(SemanticPackWarm {
-            eager_documents,
-            ..SemanticPackWarm::settled(outcome)
-        });
+    match activation {
+        StartupPackActivation::Eager => {
+            let activated = Arc::new(session.snapshot.clone_for_pack_activation());
+            let eager_documents =
+                crate::revision_record::observe_project_pack_documents(project.as_ref());
+            let outcome = activate_session_semantic_packs(project.root(), &activated);
+            session
+                .install_pack_snapshot(activated)
+                .map_err(snapshot_pin_error)?;
+            session.semantic_packs = Arc::new(SemanticPackWarm {
+                eager_documents,
+                ..SemanticPackWarm::settled_for(&session.snapshot, outcome)
+            });
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        StartupPackActivation::LazyManual => {
+            session.semantic_packs =
+                Arc::new(SemanticPackWarm::lazy_manual(Arc::clone(&session.snapshot)));
+        }
+        StartupPackActivation::Deferred(_) => {}
     }
     session.watcher =
         start_session_watcher(project, &session.snapshot, update_strategy, watcher_starter)
@@ -17807,6 +24455,8 @@ fn assemble_session_attempt(
             std::thread::Builder::new()
                 .name("bifrost-usage-index-warm".to_string())
                 .spawn(move || {
+                    let _retire =
+                        crate::panic_retirement::RetireIfPanicking("usage-index warm thread");
                     let _heap_activity = heap_activity;
                     #[cfg(test)]
                     if let Some(observer) = observer {
@@ -17832,6 +24482,88 @@ fn assemble_session_attempt(
             activate(Arc::clone(&session.snapshot)).map_err(SearchToolsServiceError::internal)?;
     }
     Ok(session)
+}
+
+/// Install resolution before publishing a hosted resident source snapshot when
+/// any advertised tool can consume it. Pure source and text toolsets skip it.
+fn install_hosted_resolution(
+    workspace: &WorkspaceAnalyzer,
+    advertises_resolution_tools: bool,
+    build_cancellation: &CancellationToken,
+) -> Result<(), SearchToolsServiceError> {
+    if !advertises_resolution_tools {
+        return Ok(());
+    }
+    let languages = workspace
+        .analyzer()
+        .languages()
+        .into_iter()
+        .collect::<Vec<brokk_bifrost_analysis::analyzer::Language>>();
+    let _scope = profiling::scope("mcp_hosted.resolution_preinstall");
+    match workspace.ensure_resolution_for_languages_writable(
+        &languages,
+        build_cancellation,
+        build_cancellation,
+    ) {
+        Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)) => Ok(()),
+        Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::StillPreparing {
+            completed,
+            total,
+        }) => Err(SearchToolsServiceError::resolution_still_preparing(
+            completed, total,
+        )),
+        Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared {
+            missing_count,
+        }) => Err(SearchToolsServiceError::resolution_not_prepared(
+            missing_count,
+        )),
+        Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => Err(
+            SearchToolsServiceError::internal("hosted resolution pre-install was cancelled"),
+        ),
+        Err(error) => Err(SearchToolsServiceError::internal(format!(
+            "hosted resolution pre-install failed: {error}"
+        ))),
+    }
+}
+
+fn install_hosted_semantic_ir(
+    workspace: &WorkspaceAnalyzer,
+    advertises_semantic_tools: bool,
+    build_cancellation: &CancellationToken,
+) -> Result<(), SearchToolsServiceError> {
+    if !advertises_semantic_tools {
+        return Ok(());
+    }
+    let languages = workspace
+        .analyzer()
+        .languages()
+        .into_iter()
+        .collect::<Vec<brokk_bifrost_analysis::analyzer::Language>>();
+    let _scope = profiling::scope("mcp_hosted.semantic_ir_preinstall");
+    match workspace.ensure_semantic_ir_for_languages_writable(
+        &languages,
+        build_cancellation,
+        build_cancellation,
+    ) {
+        Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)) => Ok(()),
+        Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::StillPreparing {
+            completed,
+            total,
+        }) => Err(SearchToolsServiceError::semantic_ir_still_preparing(
+            completed, total,
+        )),
+        Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::NotPrepared {
+            missing_count,
+        }) => Err(SearchToolsServiceError::semantic_ir_not_prepared(
+            missing_count,
+        )),
+        Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Cancelled) => Err(
+            SearchToolsServiceError::internal("hosted semantic IR pre-install was cancelled"),
+        ),
+        Err(error) => Err(SearchToolsServiceError::internal(format!(
+            "hosted semantic IR pre-install failed: {error}"
+        ))),
+    }
 }
 
 fn start_session_watcher(
@@ -17862,22 +24594,63 @@ fn start_session_watcher(
     }
 }
 
+fn admit_resolved_workspace(input: &str, canonical: &str, approved: &Path) -> Result<bool, String> {
+    let spelling = canonical.replace('\\', "/");
+    let verbatim_disk = spelling.strip_prefix("//?/").is_some_and(|tail| {
+        tail.as_bytes().get(1) == Some(&b':')
+            && tail.as_bytes()[0].is_ascii_alphabetic()
+            && tail.as_bytes().get(2) == Some(&b'/')
+    });
+    let network = crate::mcp_common::is_unc_spelling(input)
+        || (crate::mcp_common::is_windows_namespace_spelling(canonical) && !verbatim_disk);
+    if network
+        && (!crate::mcp_common::is_unc_spelling(canonical)
+            || crate::mcp_common::admit_windows_path(canonical, approved).is_err())
+    {
+        return Err("resolved workspace is outside approved workspace".to_string());
+    }
+    Ok(network)
+}
+
 // Resolve an absolute path to the nearest enclosing git root, falling back to
 // the canonicalized path itself when the directory is not inside a repository.
 // This matches the activation contract used by brokk-core's MCP server.
-fn resolve_workspace_root(path: &Path) -> Result<PathBuf, String> {
+fn resolve_workspace_root(path: &Path, approved: &Path) -> Result<PathBuf, String> {
     let canonical = path
         .canonicalize()
         .map_err(|err| format!("{err} ({})", path.display()))?
         .normalize();
+    let network = admit_resolved_workspace(
+        &path.to_string_lossy(),
+        &canonical.to_string_lossy(),
+        approved,
+    )?;
+    if network && canonical.to_str().is_none() {
+        return Err("resolved workspace is outside approved workspace".to_string());
+    }
     if !canonical.is_dir() {
         return Err(format!("not a directory: {}", canonical.display()));
     }
 
-    if let Ok(repo) = git2::Repository::discover(&canonical)
+    let repo = if network {
+        git2::Repository::discover_path(&canonical, [approved.as_os_str()])
+            .and_then(git2::Repository::open)
+    } else {
+        git2::Repository::discover(&canonical)
+    };
+    if let Ok(repo) = repo
         && let Some(workdir) = repo.workdir()
+        && (!network || crate::mcp_common::is_unc_spelling(&workdir.to_string_lossy()))
+        && (!network
+            || crate::mcp_common::admit_windows_path(&workdir.to_string_lossy(), approved).is_ok())
         && let Ok(canon_workdir) = workdir.canonicalize()
     {
+        if network {
+            if !crate::mcp_common::is_unc_spelling(&canon_workdir.to_string_lossy()) {
+                return Err("discovered worktree is outside approved workspace".to_string());
+            }
+            crate::mcp_common::admit_windows_path(&canon_workdir.to_string_lossy(), approved)?;
+        }
         return Ok(canon_workdir.normalize());
     }
 
@@ -17902,38 +24675,79 @@ fn active_workspace_result_for_session(
     workspace_build: brokk_bifrost_tools::searchtools::WorkspaceBuildStatus,
     retiring_workspaces: Vec<brokk_bifrost_tools::searchtools::RetiringWorkspace>,
 ) -> Result<ToolOutput, SearchToolsServiceError> {
-    // A worker can publish its candidate before it publishes its status.
-    // Observe the status first, then check for a candidate we have not installed.
-    let warm_ready = session.semantic_packs.is_ready();
-    let overlay = session.semantic_packs.overlay_status();
-    let publication = session.uninstalled_pack_snapshot_matches_source();
+    session.semantic_packs.start_manual_if_needed();
+    // Observe the queued candidate and warm state in the global lock order
+    // (`installed_snapshot` -> `state`) so status cannot see a terminal warm
+    // against the old source snapshot while a final candidate is queued.
+    let (publication, readiness) = {
+        let queued = session
+            .semantic_packs
+            .installed_snapshot
+            .lock()
+            .expect("semantic-pack snapshot mutex poisoned");
+        let (publication, queued_candidate) = match queued.as_ref() {
+            Some((source, candidate, _, expected_explicit_gen)) => {
+                if source.ptr_eq(&Arc::downgrade(&session.snapshot)) {
+                    if session.snapshot.explicit_selection_generation() == *expected_explicit_gen {
+                        (Some(true), Some(Arc::clone(candidate)))
+                    } else {
+                        // Superseded by an explicit host selection on this snapshot.
+                        (None, None)
+                    }
+                } else {
+                    (Some(false), None)
+                }
+            }
+            None => (None, None),
+        };
+        let state = session
+            .semantic_packs
+            .state
+            .lock()
+            .expect("semantic-pack warm mutex poisoned");
+        drop(queued);
+        let observed_workspace = queued_candidate.as_deref().unwrap_or(&session.snapshot);
+        let readiness = session.semantic_packs.readiness_for_state(
+            &state,
+            observed_workspace,
+            session.refresh,
+            PackReadinessUse::Complete,
+        );
+        (publication, readiness)
+    };
     let replacing_activation =
         session.refresh != PackRefresh::Idle || session.recovering_pack_install;
+    let semantic_packs_ready = matches!(readiness, PackReadiness::Allowed(_))
+        && session.pack_install_failure.is_none()
+        && !replacing_activation
+        && publication.is_none();
+    let overlay = if let Some(failure) = &session.pack_install_failure {
+        SemanticModelOverlayStatus::Unavailable {
+            reason: failure.error().message.clone(),
+            budget: None,
+        }
+    } else if replacing_activation
+        || publication.is_some_and(|matches_source| {
+            !matches_source
+                || !matches!(
+                    readiness.overlay_status().ok(),
+                    Some(SemanticModelOverlayStatus::Pending { .. })
+                )
+        })
+    {
+        SemanticModelOverlayStatus::Pending {
+            stage: SemanticModelWarmStage::ActivatingInstalledPacks,
+            pending_acquisitions: Vec::new(),
+            shipped_pack_acquisition: None,
+        }
+    } else {
+        readiness.overlay_status()?
+    };
     active_workspace_result(ActiveWorkspaceResult {
         workspace_path: root.display().to_string(),
         usage_index_ready: session.usage_index_ready(),
-        semantic_packs_ready: warm_ready
-            && session.pack_install_failure.is_none()
-            && !replacing_activation
-            && publication.is_none(),
-        semantic_model_overlay: if let Some(failure) = &session.pack_install_failure {
-            SemanticModelOverlayStatus::Unavailable {
-                reason: failure.error().message.clone(),
-                budget: None,
-            }
-        } else if replacing_activation
-            || publication.is_some_and(|matches_source| {
-                !matches_source || !matches!(overlay, SemanticModelOverlayStatus::Pending { .. })
-            })
-        {
-            SemanticModelOverlayStatus::Pending {
-                stage: SemanticModelWarmStage::ActivatingInstalledPacks,
-                pending_acquisitions: Vec::new(),
-                shipped_pack_acquisition: None,
-            }
-        } else {
-            overlay
-        },
+        semantic_packs_ready,
+        semantic_model_overlay: overlay,
         session_subset: session_subset(session.snapshot.analyzer()),
         analyzer_ready: true,
         workspace_build,
@@ -17955,12 +24769,13 @@ fn unbound_test_service(
     watcher_starter: WatcherStarter,
 ) -> SearchToolsService {
     SearchToolsService {
+        activation_roots: Vec::new(),
         retention_budget: brokk_bifrost_core::retention_budget::RetentionBudget::new(
             AnalyzerConfig::default().retention_budget_bytes(),
         ),
         host_activation: HostActivationContext::library_none(),
         phase: Mutex::new(WorkspacePhase::Unbound),
-        session: Arc::new(RwLock::new(None)),
+        session: Arc::new(RwLock::new(SessionBinding::default())),
         retired_sessions: Mutex::new(Default::default()),
         lifetimes: Arc::new(Default::default()),
         workspace_generation: AtomicU64::new(0),
@@ -17972,6 +24787,8 @@ fn unbound_test_service(
         update_strategy,
         startup_index_warm: StartupIndexWarm::AtStartup,
         hosted_resident: brokk_bifrost_core::hosted_resident::enabled(),
+        advertises_semantic_tools: true,
+        advertises_resolution_tools: true,
         watcher_starter,
         diff_snapshot_object_dir: None,
         diff_scoring: DiffScoringSession::default(),
@@ -18021,6 +24838,14 @@ mod retention_census_control_tests {
         let root = temp.path().canonicalize().unwrap();
         std::fs::write(root.join("lib.rs"), "pub fn answer() {}\n").unwrap();
         let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let pending = service
+            .call_tool_value("__bifrost_retention_census", serde_json::json!({}))
+            .unwrap();
+        assert_eq!(pending["status"], "unavailable");
+        assert_eq!(pending["reason"], "semantic_packs_not_ready");
+        // The census cannot start lazy activation. Settle through an ordinary
+        // request outside the invocation-scoped measurement, then measure.
+        drop(service.analyzer_snapshot().unwrap());
         let report = service
             .call_tool_value("__bifrost_retention_census", serde_json::json!({}))
             .unwrap();
@@ -18094,7 +24919,7 @@ mod watcher_startup_tests {
     use brokk_bifrost_test_macros::hardwon;
     use serde_json::json;
     use std::sync::Barrier;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -19087,6 +25912,55 @@ mod watcher_startup_tests {
     }
 
     #[test]
+    fn deferred_non_manifest_ecosystem_refresh_restarts_after_active_warm_exits() {
+        let (_temp, root) = test_workspace("Main.java", "class Main {}\n");
+        let hold = Arc::new(PackWarmHold::new());
+        let service = service_with_held_warm(root, Arc::clone(&hold));
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        service.ensure_ready().unwrap();
+        let first_warm = {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            assert!(
+                session.snapshot.stale_dependency_ecosystems().is_empty(),
+                "non-manifest ecosystem refresh has no stale manifest ecosystems"
+            );
+            let first_warm = Arc::clone(&session.semantic_packs);
+            session.refresh_dependency_ecosystems(&[crate::analyzer::DependencyPackEcosystem::Jvm]);
+            assert_eq!(session.refresh, PackRefresh::DeferredEcosystems);
+            assert_eq!(
+                session.deferred_refresh_ecosystems,
+                vec![crate::analyzer::DependencyPackEcosystem::Jvm]
+            );
+            first_warm
+        };
+        hold.release_all();
+        first_warm.join_worker_for_test();
+        let replacement = {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            session.settle_pack_stage(&first_warm).unwrap();
+            assert_eq!(session.refresh, PackRefresh::Idle);
+            assert!(session.deferred_refresh_ecosystems.is_empty());
+            assert!(
+                !Arc::ptr_eq(&first_warm, &session.semantic_packs),
+                "deferred non-manifest ecosystem refresh must start a replacement warm"
+            );
+            Arc::clone(&session.semantic_packs)
+        };
+        replacement.join_worker_for_test();
+        {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            session.settle_pack_stage(&replacement).unwrap();
+        }
+        let status = service
+            .call_tool_value("get_active_workspace", json!({}))
+            .expect("settled deferred ecosystem refresh must not return UnpublishedTerminal");
+        assert_ne!(status["semantic_model_overlay"]["state"], "pending");
+    }
+
+    #[test]
     #[hardwon("#12999: default ownership hid new files against a complete empty inventory")]
     fn empty_inventory_keeps_new_policy_sources_visible() {
         use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
@@ -19254,6 +26128,440 @@ mod watcher_startup_tests {
         );
         assert!(!error.retryable_stale_generation);
         service.call_tool_value("run_policy", arguments).unwrap();
+    }
+
+    /// One eligible file-local match rooted in the selected file plus one
+    /// relational assertion that must evaluate the whole pinned universe.
+    const PINNED_SELECTED_MATCH_POLICY: &str = r#"(policy
+  :schema-version 1
+  :id "test.pinned-inside"
+  :name "Pinned selected match"
+  :message "flag function"
+  :severity warning
+  :analysis
+    (analysis
+      :type match
+      :selector
+        (rql :schema-version 1
+          (language typescript (function :name "flag")))))"#;
+
+    const PINNED_WHOLE_FALLBACK_POLICY: &str = r#"(policy
+  :schema-version 1
+  :id "test.pinned-fallback"
+  :name "Pinned fallback"
+  :message "target functions in the whole workspace"
+  :severity warning
+  :analysis
+    (analysis :type assertion
+      (bind :name fns :query (rql :schema-version 1 (language typescript (function :name "target"))))
+      (group :name by-kind :by (fns.kind)
+        (aggregate :name total :op count))
+      (assert :group by-kind :value total :cardinality (exactly 0))))"#;
+
+    const PINNED_MATCH_POLICY: &str = r#"(policy
+  :schema-version 1
+  :id "test.pinned-match"
+  :name "Pinned match"
+  :message "target function"
+  :severity warning
+  :analysis
+    (analysis
+      :type match
+      :selector
+        (rql :schema-version 1 (language typescript (function :name "target")))))"#;
+
+    fn run_by_policy_id(result: &serde_json::Value, policy_id: &str) -> serde_json::Value {
+        result["report"]["runs"]
+            .as_array()
+            .unwrap_or_else(|| panic!("policy runs: {result:#}"))
+            .iter()
+            .find(|run| run["policy_id"] == json!(policy_id))
+            .unwrap_or_else(|| panic!("missing run for `{policy_id}`: {result:#}"))
+            .clone()
+    }
+
+    fn run_finding_paths(run: &serde_json::Value) -> Vec<String> {
+        let mut paths = run["findings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("findings: {run:#}"))
+            .iter()
+            .map(|finding| {
+                finding["primary"]["path"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("finding path: {finding:#}"))
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths
+    }
+
+    /// #16342 M5a: a resident `selected_roots` policy run answers one pinned
+    /// generation while its session publishes the next one.
+    ///
+    /// The run is held at the evaluation barrier, after admission and pinning
+    /// released the session lock and before any query has warmed the pinned
+    /// generation. The test proves the lock is free, publishes a generation
+    /// whose findings differ, then proves the paused run still answers the
+    /// pinned generation from a completely cold view while the live session
+    /// answers the new one.
+    #[test]
+    fn selected_roots_releases_session_lock_during_policy_evaluation_with_concurrent_update() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        // Neither source is committed, so generation 1 exists only on disk: the
+        // pinned view must retain those bytes to answer after the rewrite
+        // below.
+        std::fs::write(
+            root.join("src/lib.ts"),
+            "export function helper(value: number): number { return value; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/selected.ts"),
+            "import { helper } from \"./lib\";\nexport function flag(): number { return helper(1); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("match.rqlp"), PINNED_SELECTED_MATCH_POLICY).unwrap();
+        std::fs::write(root.join("fallback.rqlp"), PINNED_WHOLE_FALLBACK_POLICY).unwrap();
+        let service = Arc::new(SearchToolsService::new_manual_ephemeral(root.clone()).unwrap());
+        let arguments = json!({
+            "selected_roots": ["src/selected.ts"],
+            "policy_files": ["match.rqlp", "fallback.rqlp"],
+            "evaluation_date": "2026-11-14"
+        });
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let fallbacks_at_evaluation = Arc::new(AtomicU64::new(0));
+        let policy_service = Arc::clone(&service);
+        let policy_fallbacks = Arc::clone(&fallbacks_at_evaluation);
+        let policy = std::thread::spawn(move || {
+            super::PRE_POLICY_EVALUATION_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |_scope: &WorkspaceQueryScope| {
+                    // Pause before the first evaluation read, so the run that
+                    // resumes has no warmed structural or prepared-syntax entry
+                    // for the pinned generation.
+                    paused_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+                    policy_fallbacks.store(
+                        crate::analyzer::read_attribution_fallback_count(),
+                        Ordering::SeqCst,
+                    );
+                }))
+            });
+            policy_service.call_tool_value("run_policy", arguments)
+        });
+        paused_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        // Admission and pinning finished; evaluation holds no session lock, so
+        // a publication can take the writer while this run is paused.
+        drop(
+            service
+                .session
+                .try_write()
+                .expect("policy evaluation must not hold the session lock"),
+        );
+        // Generation 2 changes both files and adds a selected `target`:
+        // the eligible policy loses its finding and the fallback gains one.
+        std::fs::write(
+            root.join("src/lib.ts"),
+            "export function helper(value: number): number { return value + 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/selected.ts"),
+            "import { helper } from \"./lib\";\nexport function renamed(): number { return helper(1); }\nexport function target(): void {}\n",
+        )
+        .unwrap();
+        let update_service = Arc::clone(&service);
+        let (updated_tx, updated_rx) = std::sync::mpsc::channel();
+        let update = std::thread::spawn(move || {
+            let result = update_service.call_tool_value(
+                "update_paths",
+                json!({"paths": ["src/lib.ts", "src/selected.ts"]}),
+            );
+            updated_tx.send(()).ok();
+            result
+        });
+        if let Err(error) = updated_rx.recv_timeout(Duration::from_secs(60)) {
+            release_tx.send(()).unwrap();
+            policy.join().ok();
+            panic!("update_paths must complete while a pinned evaluation is paused: {error}");
+        }
+        update
+            .join()
+            .unwrap()
+            .expect("the concurrent publication succeeds");
+        release_tx.send(()).unwrap();
+        let pinned = policy.join().unwrap().expect("the pinned run answers");
+        assert_eq!(
+            crate::analyzer::read_attribution_fallback_count()
+                - fallbacks_at_evaluation.load(Ordering::SeqCst),
+            0,
+            "every pinned read must be attributed to the request"
+        );
+
+        let inside = run_by_policy_id(&pinned, "test.pinned-inside");
+        assert_eq!(inside["scope"]["kind"], json!("selected-roots"), "{inside}");
+        assert_eq!(inside["completion"]["type"], json!("complete"), "{inside}");
+        assert_eq!(run_finding_paths(&inside), ["src/selected.ts"], "{inside}");
+        let fallback = run_by_policy_id(&pinned, "test.pinned-fallback");
+        assert_eq!(
+            fallback["scope"]["kind"],
+            json!("selected-roots"),
+            "{fallback}"
+        );
+        assert_eq!(
+            fallback["scope"]["seed_files"],
+            json!(["src/selected.ts"]),
+            "{fallback}"
+        );
+        assert!(
+            fallback["findings"].as_array().unwrap().is_empty(),
+            "the pinned generation has no `target` function: {fallback}"
+        );
+
+        // The live session now answers generation 2.
+        let live = service
+            .call_tool_value(
+                "run_policy",
+                json!({
+                    "selected_roots": ["src/selected.ts"],
+                    "policy_files": ["match.rqlp", "fallback.rqlp"],
+                    "evaluation_date": "2026-11-14"
+                }),
+            )
+            .unwrap();
+        let live_inside = run_by_policy_id(&live, "test.pinned-inside");
+        assert!(
+            live_inside["findings"].as_array().unwrap().is_empty(),
+            "{live_inside}"
+        );
+        let live_fallback = run_by_policy_id(&live, "test.pinned-fallback");
+        assert_eq!(
+            run_finding_paths(&live_fallback),
+            ["src/selected.ts"],
+            "{live_fallback}"
+        );
+    }
+
+    /// #16342 M5a: unlocking resident `selected_roots` evaluation for writes
+    /// must not loosen any of its fail-closed admissions.
+    #[test]
+    fn selected_roots_fail_closed_cases_remain_intact() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.ts"),
+            "export function helper(): number { return 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/selected.ts"),
+            "export function selected(): number { return 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("policy.rqlp"), PINNED_MATCH_POLICY).unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let run = |roots: serde_json::Value| {
+            service.call_tool_value(
+                "run_policy",
+                json!({
+                    "selected_roots": roots,
+                    "policy_files": ["policy.rqlp"],
+                    "evaluation_date": "2026-11-14"
+                }),
+            )
+        };
+
+        for (roots, expected) in [
+            (
+                json!(["src/missing.ts"]),
+                "does not exist in the resident workspace generation",
+            ),
+            (json!(["src"]), "is a directory, not a file"),
+        ] {
+            let error = run(roots.clone()).unwrap_err();
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::InvalidParams,
+                "{roots}: {error:?}"
+            );
+            assert!(error.message.contains(expected), "{roots}: {error:?}");
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("src/selected.ts"), root.join("linked.ts"))
+                .unwrap();
+            let error = run(json!(["linked.ts"])).unwrap_err();
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::InvalidParams,
+                "{error:?}"
+            );
+            assert!(error.message.contains("not a symlink"), "{error:?}");
+        }
+
+        // An empty selection is a legal bounded request: it pins, evaluates no
+        // seed, and reports no findings rather than refusing or widening.
+        let empty = run(json!([])).unwrap();
+        let empty_run = run_by_policy_id(&empty, "test.pinned-match");
+        assert!(
+            empty_run["findings"].as_array().unwrap().is_empty(),
+            "{empty_run}"
+        );
+        assert_eq!(
+            empty_run["completion"]["type"],
+            json!("complete"),
+            "{empty_run}"
+        );
+
+        // A prepared generation whose selected file changed on disk without a
+        // publication is refused at the live-OID fence, never evaluated from a
+        // torn generation.
+        let arguments = json!({
+            "selected_roots": ["src/selected.ts"],
+            "policy_files": ["policy.rqlp"],
+            "evaluation_date": "2026-11-14"
+        });
+        let RunPolicyPreparation::Ready(prepared) = service
+            .prepare_run_policy_with_cancellation(arguments.clone(), None)
+            .unwrap()
+        else {
+            panic!("expected a prepared policy run");
+        };
+        std::fs::write(
+            root.join("src/selected.ts"),
+            "export function edited(): number { return 2; }\n",
+        )
+        .unwrap();
+        let error = service
+            .execute_prepared_run_policy(*prepared, None)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.code,
+                SearchToolsServiceErrorCode::StaleWorkspaceGeneration { .. }
+            ),
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains("differs from resident snapshot"),
+            "{error:?}"
+        );
+        assert!(!error.retryable_stale_generation);
+    }
+
+    #[test]
+    fn selected_roots_pin_timeout_is_deadline_exceeded() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let (temp, root) = workspace("selected.ts", "export function selected() {}\n");
+        std::fs::write(root.join("policy.rqlp"), PINNED_MATCH_POLICY).unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        let args = json!({"selected_roots": ["selected.ts"], "policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-14"});
+        let mut found = false;
+        for checks in 1..100 {
+            let RunPolicyPreparation::Ready(prepared) = service
+                .prepare_run_policy_with_cancellation(args.clone(), None)
+                .unwrap()
+            else {
+                panic!("expected prepared run")
+            };
+            let token = CancellationToken::timeout_after_checks_for_test(checks);
+            if let Err(error) = service.execute_prepared_run_policy(*prepared, Some(&token))
+                && error
+                    .message
+                    .contains("failed to pin the selected-roots policy generation")
+            {
+                assert_eq!(
+                    error.code,
+                    SearchToolsServiceErrorCode::DeadlineExceeded,
+                    "{error:?}"
+                );
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "no timeout at pin checkpoint");
+        drop(temp);
+    }
+
+    /// #14874: a request's cancellation token is ambient on the query scope it
+    /// installs, observed by `run_policy` and by RQL, and a sibling request
+    /// without a token is unaffected.
+    #[test]
+    fn run_policy_and_rql_install_ambient_query_cancellation_14874() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"ambient_cancel\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn target() {}\n").unwrap();
+        std::fs::write(root.join("src/sibling.rs"), "pub fn sibling() {}\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+
+        let cancelled = CancellationToken::default();
+        let cancelled_scope = service
+            .snapshot_for_query_with_cancellation(Some(&cancelled))
+            .unwrap();
+        {
+            let entered = cancelled_scope.enter();
+            let observed = crate::analyzer::i_analyzer::current_query_cancellation()
+                .expect("the request scope exposes its deadline");
+            assert!(!observed.is_cancelled());
+            cancelled.cancel();
+            assert!(observed.is_cancelled(), "the ambient token is the caller's");
+            assert!(entered.analyzer().active_query_cancellation().is_some());
+        }
+        // A sibling request without a token runs under no ambient deadline.
+        let sibling = service.snapshot_for_query_with_cancellation(None).unwrap();
+        {
+            let _entered = sibling.enter();
+            assert!(
+                crate::analyzer::i_analyzer::current_query_cancellation().is_none(),
+                "an uncancelled sibling request must not inherit another request's deadline"
+            );
+        }
+        // RQL observes the request's token: a cancelled `query_code` request
+        // stops instead of answering.
+        let cancelled_query = service.call_tool_output_with_cancellation(
+            "query_code",
+            json!({"schema_version": 1, "match": {"kind": "function"}}),
+            RenderOptions::default(),
+            Some(&cancelled),
+        );
+        match cancelled_query {
+            Ok(output) => {
+                let value = output.into_value();
+                assert!(
+                    value["results"].as_array().is_none_or(Vec::is_empty),
+                    "a cancelled request must not answer rows: {value}"
+                );
+            }
+            Err(error) => assert!(
+                error.message.contains("cancel"),
+                "a cancelled request reports cancellation: {error:?}"
+            ),
+        }
+        // The service still answers a sibling request normally.
+        let answered = service
+            .call_tool_value(
+                "query_code",
+                json!({"schema_version": 1, "match": {"kind": "function"}}),
+            )
+            .expect("an uncancelled sibling request answers");
+        assert!(
+            !answered["results"].as_array().unwrap().is_empty(),
+            "{answered}"
+        );
     }
 
     #[test]
@@ -19736,7 +27044,7 @@ mod watcher_startup_tests {
             let scope = WorkspaceQueryScope::new(
                 Arc::clone(&workspace),
                 Arc::clone(&document_root),
-                SessionPackActivation::Settled(None),
+                SessionPackActivation::Settled,
             );
             scope.context.record_store_error(StoreError::new("first"));
             scope.context.record_store_error(StoreError::new("second"));
@@ -20643,6 +27951,14 @@ mod watcher_startup_tests {
             .send(())
             .expect("release deferred watcher startup");
 
+        // Wait for activation and adoption of any queued replacement as well as the build.
+        service.ensure_ready().unwrap();
+        service.await_final_pack_activation(None).unwrap();
+        let status = service
+            .call_tool_value("get_active_workspace", json!({}))
+            .unwrap();
+        assert_eq!(status["semantic_packs_ready"], true, "{status}");
+
         // Once the build completes, an unexpired request observes full results.
         let output = service
             .call_tool_output_with_cancellation(
@@ -20697,6 +28013,24 @@ mod watcher_startup_tests {
             .recv_timeout(Duration::from_secs(30))
             .expect("deferred build should reach watcher startup");
 
+        let expired = Some(Instant::now() - Duration::from_millis(1));
+        let error = service
+            .wait_workspace_ready_until(&|| false, expired)
+            .unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::DeadlineExceeded);
+        let error = service
+            .wait_workspace_ready_until(&|| true, expired)
+            .unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        assert!(error.message.contains("cancelled"));
+        let checks = AtomicUsize::new(0);
+        let error = service
+            .wait_workspace_ready_until(&|| checks.fetch_add(1, Ordering::SeqCst) > 0, expired)
+            .unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        assert!(error.message.contains("cancelled"));
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+
         let waiters = (0..2)
             .map(|_| {
                 let service = Arc::clone(&service);
@@ -20725,6 +28059,9 @@ mod watcher_startup_tests {
         service
             .wait_workspace_ready(&|| false)
             .expect("the original build should continue after both timeouts");
+        service
+            .wait_workspace_ready_until(&|| false, expired)
+            .expect("an already ready workspace succeeds even with a past deadline");
         let output = service
             .call_tool_value(
                 "search_symbols",
@@ -21106,6 +28443,12 @@ mod watcher_startup_tests {
     fn issue_1296_registration_deadline_includes_preparation_timings() {
         let (_temp, root) = workspace("Policy.java", "class Policy {}\n");
         let service = SearchToolsService::new_manual_ephemeral(root).expect("manual service");
+        // Settle the lazy manual warm first so the test deadline targets registration.
+        drop(
+            service
+                .analyzer_snapshot()
+                .expect("settled manual snapshot"),
+        );
         // Let snapshot acquisition finish, then expire during registration.
         let cancellation = CancellationToken::timeout_after_checks_for_test(5);
 
@@ -21440,7 +28783,9 @@ mod watcher_startup_tests {
                     go.native_context_base_profile()
                 )
             });
-            let store = entry.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                entry.store().unwrap().as_ref(),
+            );
             let context = store
                 .selected_go_context(&snapshot, &profile)
                 .unwrap()
@@ -21718,11 +29063,16 @@ mod watcher_startup_tests {
             )
             .unwrap();
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let project: Arc<dyn crate::analyzer::Project> =
-                Arc::new(crate::analyzer::FileSetProject::new(
+            let build_delegate = Arc::new(
+                crate::analyzer::FilesystemProject::new(changed.root().to_path_buf()).unwrap(),
+            );
+            let project: Arc<dyn crate::analyzer::Project> = Arc::new(
+                crate::analyzer::FileSetProject::new(
                     changed.root().to_path_buf(),
                     ["caller.go", "target.go"].map(PathBuf::from),
-                ));
+                )
+                .with_project_build(build_delegate),
+            );
             let mut config = AnalyzerConfig::default();
             config.go.dependency_discovery.go_executable = Some(wrapper);
             let stale =
@@ -21758,7 +29108,7 @@ mod watcher_startup_tests {
             let selected = go.selected_snapshot_for_test().unwrap();
             // A source-inventory fallback may remain open, but it cannot
             // claim native completeness for the stale configuration.
-            let complete: i64 = entry.store().unwrap().read_conn().unwrap().query_row(
+            let complete: i64 = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(entry.store().unwrap().as_ref()).read_conn().unwrap().query_row(
                 "SELECT count(*) FROM go_context_publications WHERE workspace_id=?1 AND lang='go' AND generation=?2 AND valid_until IS NULL AND complete=1",
                 rusqlite::params![selected.workspace_id.as_str(), selected.generation.get()],
                 |row| row.get(0),
@@ -21852,22 +29202,44 @@ mod watcher_startup_tests {
                 // #8472: shared definition navigation still reads the disk
                 // reference. A safe refusal is allowed until that reader uses
                 // selected source; it must not claim a resolved disk target.
+                // `no_definition` is the scoped projection proving that no
+                // selected file declares the name, which leaks nothing.
                 assert!(
                     matches!(
                         result["status"].as_str(),
-                        Some("unavailable" | "incomplete")
+                        Some("unavailable" | "incomplete" | "no_definition")
                     ),
                     "{name}: {answer}"
                 );
-                assert_eq!(result["complete"], false, "{name}: {answer}");
-                assert!(result["incomplete_reason"].is_string(), "{name}: {answer}");
+                if result["status"] != "no_definition" {
+                    assert_eq!(result["complete"], false, "{name}: {answer}");
+                    assert!(result["incomplete_reason"].is_string(), "{name}: {answer}");
+                }
                 assert!(
                     result["definitions"].as_array().is_none_or(Vec::is_empty),
                     "{name}: {answer}"
                 );
             }
             let (_, _, context) = inspect(&scoped);
-            assert_package(name, &context, has_target, "go_tool");
+            // Historical CLI overlays carry `with_missing_revision_build_authority`
+            // (#12427, #14869): when `go.mod` is not in the selected overlay set,
+            // build metadata must not leak from the live checkout, so the context
+            // stays on `source_inventory` with `build_selection_unavailable`.
+            assert_eq!(context["complete"], false, "{name}: {context}");
+            assert_eq!(
+                context["configuration_inputs"],
+                json!([]),
+                "{name}: {context}"
+            );
+            assert!(
+                context["gaps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|gap| gap["code"] == "build_selection_unavailable"),
+                "{name}: {context}"
+            );
+            assert_package(name, &context, true, "source_inventory");
             assert_eq!(
                 context["members"],
                 if has_target {
@@ -21935,15 +29307,16 @@ mod watcher_startup_tests {
         let (initial_snapshot, initial_profile) = resolve();
         let initial_scope = service.snapshot_for_query().unwrap();
         let initial_entry = initial_scope.enter();
-        let initial_context = initial_entry
-            .store()
-            .unwrap()
-            .selected_go_context(&initial_snapshot, &initial_profile)
-            .unwrap()
-            .unwrap();
-        let initial_digest: Vec<u8> = initial_entry
-            .store()
-            .unwrap()
+        let initial_context = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            initial_entry.store().unwrap().as_ref(),
+        )
+        .selected_go_context(&initial_snapshot, &initial_profile)
+        .unwrap()
+        .unwrap();
+        let initial_digest: Vec<u8> =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                initial_entry.store().unwrap().as_ref(),
+            )
             .read_conn()
             .unwrap()
             .query_row(
@@ -21969,22 +29342,26 @@ mod watcher_startup_tests {
         let (latest, profile) = &edited[2];
         let scope = service.snapshot_for_query().unwrap();
         let entry = scope.enter();
-        let conn = entry.store().unwrap().read_conn().unwrap();
-        let (publications, open, context_id, digest): (i64,i64,i64,Vec<u8>) = conn.query_row(
-            "SELECT count(*),sum(p.valid_until IS NULL),max(p.context_id),p.input_digest FROM go_context_selections s JOIN go_context_publications p USING(selection_id) WHERE s.workspace_id=?1 AND s.lang='go' AND s.generation=?2 AND s.profile_digest=?3 AND s.derivation_identity=?4",
-            rusqlite::params![latest.workspace_id.as_str(),latest.generation.get(),profile,brokk_bifrost_analysis::analyzer::store::go_package_context::derivation_identity()],
-            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
-        ).unwrap();
+        let store = entry.store().unwrap();
+        let latest_context = store.selected_go_context(latest, profile).unwrap().unwrap();
+        assert_ne!(latest_context.context_id, initial_context.context_id);
         assert_eq!(
-            publications, 1,
-            "body edits retain the placement publication"
+            latest_context.publication_digest,
+            initial_context.publication_digest
         );
-        assert_eq!(open, 1, "one open publication per domain");
-        assert_eq!(context_id, initial_context.context_id);
-        assert_ne!(
-            digest, initial_digest,
-            "body edits update the reconciliation input digest"
-        );
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .read_conn()
+            .unwrap();
+        let digest_for = |context_id| {
+            conn.query_row(
+                "SELECT input_digest FROM go_context_publications WHERE context_id=?1",
+                [context_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(digest_for(initial_context.context_id), initial_digest);
+        assert_ne!(digest_for(latest_context.context_id), initial_digest);
     }
 
     #[test]
@@ -22020,13 +29397,14 @@ mod watcher_startup_tests {
             std::fs::write(
                 &wrapper,
                 format!(
-                    "#!/bin/sh\nif [ \"$1\" = list ]; then pwd >> {}; fi\nexec {} \"$@\"\n",
+                    "#!/bin/sh\nif [ \"$1\" = list ]; then echo \"$(date +%s.%N) $(pwd) $*\" >> {}; fi\nexec {} \"$@\"\n",
                     quote(&log),
                     quote(&go)
                 ),
             )
             .unwrap();
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&wrapper);
             config.go.dependency_discovery.go_executable = Some(wrapper);
             (config, (directory, log))
         };
@@ -22090,10 +29468,17 @@ mod watcher_startup_tests {
                 .selected_go_context(&before, &profile)
                 .unwrap()
                 .unwrap();
-            (before, profile, identity.context_id)
+            (before, profile, identity)
         };
         #[cfg(unix)]
         std::fs::write(&invocation_log.1, "").unwrap();
+        let epoch = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs_f64()
+        };
+        let mut marks: Vec<(&str, f64)> = Vec::new();
         let edits = [
             (
                 "target.go",
@@ -22108,9 +29493,11 @@ mod watcher_startup_tests {
                 "package liveedit\nfunc Spare() int { return 3 }\n",
             ),
         ];
+        marks.push(("edits-start", epoch()));
         for (path, source) in edits {
             fixture.file(path).write(source).unwrap();
         }
+        marks.push(("edits-written", epoch()));
         let changed = edits.map(|(path, _)| fixture.file(path));
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -22130,10 +29517,12 @@ mod watcher_startup_tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        marks.push(("edits-pending", epoch()));
         // No snapshot/query helper runs between the writes and this one request.
         let payload = service
             .call_tool_json("get_definitions_by_location", &arguments.to_string())
             .unwrap();
+        marks.push(("request-returned", epoch()));
         let answer: Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(answer["results"][0]["status"], "resolved", "{answer}");
         // The edits make Go stale, so the update invalidated its discovery
@@ -22145,6 +29534,7 @@ mod watcher_startup_tests {
             guard.as_ref().unwrap().semantic_packs.wait();
         }
         service.settle_installed_pack_stage(None).unwrap();
+        marks.push(("settled", epoch()));
         let guard = service.read_session().unwrap();
         let snapshot = &guard.as_ref().unwrap().snapshot;
         let go = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
@@ -22153,7 +29543,9 @@ mod watcher_startup_tests {
         .unwrap();
         let latest = go.selected_snapshot_for_test().unwrap();
         assert!(latest.revision > before.revision);
-        let store = snapshot.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            snapshot.store().unwrap().as_ref(),
+        );
         assert!(
             store
                 .selected_go_context(&latest, &profile)
@@ -22164,9 +29556,14 @@ mod watcher_startup_tests {
             .selected_go_context(&latest, &profile)
             .unwrap()
             .unwrap();
+        assert_ne!(current.context_id, previous_context.context_id);
         assert_eq!(
-            current.context_id, previous_context,
-            "body burst reuses placement"
+            current.publication_digest,
+            previous_context.publication_digest
+        );
+        assert_eq!(
+            store.selected_go_context(&before, &profile).unwrap(),
+            Some(previous_context)
         );
         #[cfg(unix)]
         {
@@ -22175,12 +29572,12 @@ mod watcher_startup_tests {
             assert_eq!(
                 invocations.len(),
                 1,
-                "at most one go list for the changed domain: {invocations:?}"
+                "at most one go list for the changed domain: {invocations:?} marks: {marks:?}"
             );
         }
         let warm_evidence = snapshot
             .analyzer()
-            .dependency_discovery_evidence(Language::Go)
+            .peek_dependency_discovery_evidence(Language::Go)
             .expect("Go evidence on updated snapshot");
         drop(guard);
         let (cold_canonical, cold_listing) =
@@ -22196,7 +29593,7 @@ mod watcher_startup_tests {
             .unwrap()
             .snapshot
             .analyzer()
-            .dependency_discovery_evidence(Language::Go)
+            .peek_dependency_discovery_evidence(Language::Go)
             .expect("cold Go evidence");
         // A newly written tool wrapper may be inside the racy timestamp window
         // for the first observation. Compare its content evidence and all other
@@ -22258,7 +29655,22 @@ mod watcher_startup_tests {
         let request = service.snapshot_for_query_with_cancellation(None).unwrap();
         assert!(!request.has_source(&original));
 
+        SearchToolsService::ensure_workspace_resolution(
+            &request.source_snapshot,
+            Some(&request.build_cancellation),
+            None,
+            "go_native_rename",
+        )
+        .unwrap();
         let request = request.enter();
+        let go = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+            brokk_bifrost_go_analysis::analyzer::GoAnalyzer,
+        >(request.analyzer())
+        .unwrap();
+        assert_ne!(
+            go.native_context_base_profile().unwrap(),
+            brokk_bifrost_analysis::analyzer::store::go_package_context::source_inventory_profile()
+        );
         // The worker published both profiles, but only the tool profile has
         // live summaries. Native rename checks the request's exact profile,
         // so success proves the handed-off request selected that live summary.
@@ -22313,7 +29725,8 @@ mod watcher_startup_tests {
             let guard = service.session.read().unwrap();
             Arc::clone(&guard.as_ref().unwrap().semantic_packs)
         };
-        warm.wait_for_installed_stage(None).unwrap();
+        let snapshot = Arc::clone(&service.session.read().unwrap().as_ref().unwrap().snapshot);
+        warm.wait_for_installed_stage(&snapshot, None).unwrap();
         {
             let mut guard = service.session.write().unwrap();
             let session = guard.as_mut().unwrap();
@@ -22398,7 +29811,7 @@ mod watcher_startup_tests {
         );
         assert!(matches!(
             session.pack_activation(),
-            SessionPackActivation::Settled(_)
+            SessionPackActivation::Settled
         ));
     }
 
@@ -23018,13 +30431,15 @@ mod watcher_startup_tests {
                 .semantic_packs,
         );
         let waiting_warm = Arc::clone(&warm);
+        let waiting_snapshot =
+            Arc::clone(&service.session.read().unwrap().as_ref().unwrap().snapshot);
         let (started_tx, started_rx) = mpsc::channel();
         let (returned_tx, returned_rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
             waiting_warm
-                .wait_for_installed_stage(None)
-                .expect("a Failed stage ends the installed-stage wait");
+                .wait_for_installed_stage(&waiting_snapshot, None)
+                .expect("a published typed failure ends the installed-stage wait");
             returned_tx.send(()).unwrap();
         });
         started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -23038,17 +30453,26 @@ mod watcher_startup_tests {
             .recv_timeout(Duration::from_secs(30))
             .expect("a worker panic must release the installed-stage waiter");
         waiter.join().expect("installed-stage waiter panicked");
-        let cause = match &*warm.state.lock().unwrap() {
-            PackWarmState::Failed(cause) => cause.clone(),
-            _ => panic!("panicked worker must publish Failed"),
-        };
+        assert!(matches!(*warm.state.lock().unwrap(), PackWarmState::Failed));
+        let cause = service
+            .session
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .current_semantic_model_activation_read()
+            .unwrap()
+            .status()
+            .cause()
+            .unwrap();
         assert!(
             cause.contains("injected semantic-pack warm failure"),
             "{cause}"
         );
         assert!(matches!(
             warm.snapshot_phase(),
-            SessionPackActivation::Failed(_)
+            SessionPackActivation::Failed
         ));
         assert!(warm.wait().is_none());
         // The guard publishes Failed and lets the panic keep unwinding, so a
@@ -23057,9 +30481,7 @@ mod watcher_startup_tests {
         // closing_workspace_joins_panicked_semantic_pack_worker.
         let worker = warm
             .worker
-            .lock()
-            .unwrap()
-            .take()
+            .take_worker_for_test()
             .expect("nothing reaps the warm worker before a tool call");
         let panic = worker
             .join()
@@ -23186,12 +30608,30 @@ mod watcher_startup_tests {
         let service = service_with_held_warm(root.clone(), Arc::clone(&hold));
         let _release_hold_on_drop = ReleasePackWarmOnDrop(Arc::clone(&hold));
 
-        hold.release();
+        service.ensure_ready().unwrap();
         let options =
             PolicyEvaluationOptions::new(PolicyEvaluationDate::from_ymd(2026, 9, 3).unwrap());
-        let outcome = service
-            .evaluate_policy_inputs(&root, &[policy], &options, &Default::default())
-            .unwrap();
+        // Build the flow plan against the session's snapshot under ModelFree
+        // before releasing the held warm so planning neither touches the
+        // ambient catalog nor blocks on the warm's activation transaction.
+        let plan_snapshot = Arc::clone(&service.read_session().unwrap().as_ref().unwrap().snapshot);
+        let outcome = {
+            let _model_free = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+                plan_snapshot.analyzer(),
+                crate::analyzer::semantic_model::SemanticModelInput::ModelFree,
+            );
+            brokk_bifrost_policy::evaluate_policy_inputs_with_analyzer(
+                &root,
+                &[policy],
+                &plan_snapshot,
+                &crate::flow::FlowWorkspaceState::new(),
+                &options,
+                None,
+                &service.retention_budget,
+            )
+            .unwrap()
+        };
+        hold.release();
         assert_eq!(outcome.taint_findings().len(), 1);
         let flow_plan = Arc::new(
             outcome.taint_analysis_results()[0]
@@ -23381,21 +30821,21 @@ mod watcher_startup_tests {
 
     fn wait_for_pending_npm_pack(service: &SearchToolsService, hold: &PackWarmHold) {
         service.ensure_ready().unwrap();
-        let warm = Arc::clone(
-            &service
-                .session
-                .read()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .semantic_packs,
-        );
+        let (snapshot, warm) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            (
+                Arc::clone(&session.snapshot),
+                Arc::clone(&session.semantic_packs),
+            )
+        };
         hold.release();
         let deadline = CancellationToken::default().with_timeout(PACK_WARM_TEST_HANG_GUARD);
-        warm.wait_for_installed_stage(Some(&deadline)).unwrap();
+        warm.wait_for_installed_stage(&snapshot, Some(&deadline))
+            .unwrap();
         assert!(matches!(
             warm.snapshot_phase(),
-            SessionPackActivation::AcquisitionPending(_)
+            SessionPackActivation::AcquisitionPending
         ));
         let active = service
             .call_tool_value("get_active_workspace", json!({}))
@@ -23417,6 +30857,37 @@ mod watcher_startup_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#1199: a search before the first overlay publishes must report incomplete models"
+    )]
+    fn search_symbols_before_first_overlay_reports_pending_models() {
+        let (_temp, service, hold, expensive_stage) = service_with_pending_npm_pack();
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        wait_for_pending_npm_pack(&service, &hold);
+        let scope = service.snapshot_for_query_with_cancellation(None).unwrap();
+        assert!(matches!(
+            scope
+                .source_snapshot
+                .current_semantic_model_activation_read()
+                .unwrap()
+                .overlay_read(),
+            crate::analyzer::semantic_model::SemanticModelOverlayRead::Pending(_)
+        ));
+        let result = service
+            .call_tool_value("search_symbols", json!({"patterns": ["trim"]}))
+            .unwrap();
+        expensive_stage.release();
+        assert_eq!(result["truncated"], true, "{result}");
+        assert!(
+            result["note"]
+                .as_str()
+                .unwrap()
+                .contains("SemanticModelsPending"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#13570: the second pack stage discarded the activation when selected revisions matched"
     )]
     fn configured_pack_stage_installs_with_unchanged_selected_revisions() {
@@ -23429,11 +30900,11 @@ mod watcher_startup_tests {
             Arc::clone(&guard.as_ref().unwrap().semantic_packs)
         };
         expensive_stage.release();
-        warm.wait_for_worker();
+        warm.join_worker_for_test();
         let settled = service.snapshot_for_query_with_cancellation(None).unwrap();
         assert!(matches!(
             settled.pack_activation,
-            SessionPackActivation::Settled(Some(_))
+            SessionPackActivation::Settled
         ));
         assert!(
             settled
@@ -23446,13 +30917,364 @@ mod watcher_startup_tests {
         );
         let models = |scope: &WorkspaceQueryScope| {
             scope
-                .pack_activation
-                .semantic_model_read(scope.source_snapshot.analyzer())
-                .snapshot()
+                .source_snapshot
+                .analyzer()
+                .active_semantic_model_snapshot()
                 .map_or_else(Vec::new, |snapshot| snapshot.active_models().shards())
         };
         assert!(models(&interim).is_empty());
         assert!(!models(&settled).is_empty());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16495: semantic-pack warm worker held replaced interim snapshot and budget charge across search warm-up"
+    )]
+    fn interim_snapshot_and_charge_release_while_search_warm_is_blocked() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_npm_lodash_fixture(root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub struct Local;\n").unwrap();
+        let model_root = root.join(".bifrost/semantic-models");
+        std::fs::create_dir_all(&model_root).unwrap();
+        std::fs::write(
+            model_root.join("job-maker.json"),
+            workspace_semantic_model_configuration_tests::WORKSPACE_PACK,
+        )
+        .unwrap();
+        let expensive_stage = Arc::new(ExpensiveStageHold::new());
+        let search_warm = Arc::new(SearchWarmHold::new());
+        let hold = Arc::new(PackWarmHold {
+            expensive_stage: Some(Arc::clone(&expensive_stage)),
+            before_search_warm: Some(Arc::clone(&search_warm)),
+            ..PackWarmHold::new()
+        });
+        let service = Arc::new(service_with_held_warm(
+            root.canonicalize().unwrap().normalize(),
+            Arc::clone(&hold),
+        ));
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        wait_for_pending_npm_pack(&service, &hold);
+
+        let (warm, source_weak) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            (
+                Arc::clone(&session.semantic_packs),
+                Arc::downgrade(&session.snapshot),
+            )
+        };
+        // Foreground installs the interim snapshot (`queued` becomes `None`), so
+        // the settled handoff must match `Weak::ptr_eq` against `interim`.
+        let interim_scope = service.snapshot_for_query_with_cancellation(None).unwrap();
+        let interim_snapshot = Arc::clone(&interim_scope.source_snapshot);
+        let interim_weak = Arc::downgrade(&interim_snapshot);
+        let interim_models = interim_snapshot
+            .analyzer()
+            .active_semantic_model_snapshot()
+            .expect("interim stage must publish the workspace semantic pack")
+            .active_models()
+            .clone();
+        let interim_models_bytes = interim_models.retained_bytes();
+        assert!(
+            interim_models_bytes > 0,
+            "interim active models must carry a nonzero retained budget charge"
+        );
+        let interim_models_weak = Arc::downgrade(&interim_models);
+        drop(interim_models);
+        drop(interim_scope);
+
+        expensive_stage.release();
+        search_warm.wait_until_parked("search warm-up");
+        assert!(
+            !warm.worker_exited.load(Ordering::Acquire),
+            "warm worker must still be blocked in search warm-up"
+        );
+        // Only `session.snapshot` and our local `interim_snapshot` should hold
+        // strong refs; the warm worker must already have dropped its own `interim`.
+        assert_eq!(
+            interim_weak.strong_count(),
+            2,
+            "warm worker must drop interim before entering search warm-up"
+        );
+
+        let settled = service.snapshot_for_query_with_cancellation(None).unwrap();
+        assert!(matches!(
+            settled.pack_activation,
+            SessionPackActivation::Settled
+        ));
+        assert!(
+            !Arc::ptr_eq(&settled.source_snapshot, &interim_snapshot),
+            "settled Weak::ptr_eq handoff must replace the installed interim snapshot"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                settled
+                    .source_snapshot
+                    .analyzer()
+                    .active_semantic_model_snapshot()
+                    .expect("settled snapshot must carry active models")
+                    .active_models(),
+                &interim_models_weak
+                    .upgrade()
+                    .expect("local interim_snapshot still pins interim models"),
+            ),
+            "settled stage must publish a distinct active model set"
+        );
+
+        let workspace_budget = interim_snapshot.retention_budget().clone();
+        workspace_budget.run_pending_tasks();
+        let accounted_with_interim = workspace_budget.accounted_bytes();
+        assert!(
+            accounted_with_interim >= interim_models_bytes,
+            "workspace budget must account for interim models ({interim_models_bytes} B) while held: accounted={accounted_with_interim}"
+        );
+        drop(interim_snapshot);
+        workspace_budget.run_pending_tasks();
+        let accounted_without_interim = workspace_budget.accounted_bytes();
+
+        assert!(
+            !warm.worker_exited.load(Ordering::Acquire),
+            "assertions must hold while search warm-up is still blocked"
+        );
+        assert_eq!(interim_weak.strong_count(), 0);
+        assert_eq!(source_weak.strong_count(), 0);
+        assert_eq!(interim_models_weak.strong_count(), 0);
+        assert!(
+            accounted_without_interim <= accounted_with_interim - interim_models_bytes,
+            "interim retained charge ({interim_models_bytes} B) must drop while search warm-up is blocked: before={accounted_with_interim}, after={accounted_without_interim}"
+        );
+
+        search_warm.release();
+        warm.wait_for_worker();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17505: a pack-warm post-settlement model observation broadcast a Models read into a concurrent request ledger"
+    )]
+    fn pack_warm_post_settlement_model_observation_is_not_request_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_npm_lodash_fixture(root);
+        let expensive_stage = Arc::new(ExpensiveStageHold::new());
+        let models_observation = Arc::new(SearchWarmHold::new());
+        let search_warm = Arc::new(SearchWarmHold::new());
+        let hold = Arc::new(PackWarmHold {
+            expensive_stage: Some(Arc::clone(&expensive_stage)),
+            before_models_observation: Some(Arc::clone(&models_observation)),
+            before_search_warm: Some(Arc::clone(&search_warm)),
+            ..PackWarmHold::new()
+        });
+        let service = Arc::new(service_with_held_warm(
+            root.canonicalize().unwrap().normalize(),
+            Arc::clone(&hold),
+        ));
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        wait_for_pending_npm_pack(&service, &hold);
+        let warm = {
+            let guard = service.session.read().unwrap();
+            Arc::clone(&guard.as_ref().unwrap().semantic_packs)
+        };
+
+        expensive_stage.release();
+        models_observation.wait_until_parked("post-settlement model observation");
+        let activated = {
+            let queued = warm.installed_snapshot.lock().unwrap();
+            Arc::clone(&queued.as_ref().unwrap().1)
+        };
+        assert!(
+            activated
+                .analyzer()
+                .active_semantic_model_snapshot()
+                .is_some(),
+            "the fixture's final activation must publish a model set"
+        );
+
+        // The worker parks after settlement and before it observes the final
+        // publication. Attach a request ledger first; the observation must not
+        // become evidence of that request.
+        let (_, reads) = crate::analyzer::capture_query_reads(activated.analyzer(), || {
+            models_observation.release();
+            search_warm.wait_until_parked("search warm-up");
+        });
+        let keys = reads.keys();
+        let models_recorded = keys
+            .iter()
+            .any(|key| matches!(key, crate::analyzer::ReadKey::Models(_)));
+        search_warm.release();
+        warm.wait_for_worker_exit(None).unwrap();
+        assert!(
+            !models_recorded,
+            "the warm's own model observation is not request evidence: {keys:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16495: uninstalled interim snapshot must drop before search warm-up while source Weak::ptr_eq still settles"
+    )]
+    fn uninstalled_interim_snapshot_releases_before_search_warm_and_source_settles() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_npm_lodash_fixture(root);
+        let expensive_stage = Arc::new(ExpensiveStageHold::new());
+        let search_warm = Arc::new(SearchWarmHold::new());
+        let hold = Arc::new(PackWarmHold {
+            expensive_stage: Some(Arc::clone(&expensive_stage)),
+            before_search_warm: Some(Arc::clone(&search_warm)),
+            ..PackWarmHold::new()
+        });
+        let service = Arc::new(service_with_held_warm(
+            root.canonicalize().unwrap().normalize(),
+            Arc::clone(&hold),
+        ));
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        wait_for_pending_npm_pack(&service, &hold);
+
+        let (warm, source_weak, interim_weak) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            let queued = session.semantic_packs.installed_snapshot.lock().unwrap();
+            let interim_weak = Arc::downgrade(&queued.as_ref().unwrap().1);
+            (
+                Arc::clone(&session.semantic_packs),
+                Arc::downgrade(&session.snapshot),
+                interim_weak,
+            )
+        };
+        // Foreground never installs `interim`; final stage overwrites `queued`
+        // with `Weak(&source_snapshot)` and must immediately drop `interim`.
+        expensive_stage.release();
+        search_warm.wait_until_parked("search warm-up");
+        assert!(!warm.worker_exited.load(Ordering::Acquire));
+        assert_eq!(
+            interim_weak.strong_count(),
+            0,
+            "uninstalled interim snapshot must drop before search warm-up starts"
+        );
+
+        let settled = service.snapshot_for_query_with_cancellation(None).unwrap();
+        assert!(matches!(
+            settled.pack_activation,
+            SessionPackActivation::Settled
+        ));
+        assert!(
+            !warm.worker_exited.load(Ordering::Acquire),
+            "source snapshot must drop while search warm-up is still blocked"
+        );
+        assert_eq!(source_weak.strong_count(), 0);
+
+        search_warm.release();
+        warm.wait_for_worker();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15862: flow_query answered from the interim activation during open-pack acquisition, with no pending marker"
+    )]
+    fn flow_query_waits_for_the_final_pack_activation() {
+        let (_temp, service, hold, expensive_stage) = service_with_pending_npm_pack();
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        wait_for_pending_npm_pack(&service, &hold);
+        let (finished, outcome) = std::sync::mpsc::channel();
+        let waiter = {
+            let service = Arc::clone(&service);
+            std::thread::spawn(move || {
+                let terminal = service
+                    .snapshot_for_final_pack_query_with_cancellation(None)
+                    .map(|scope| {
+                        let guard = service.session.read().unwrap();
+                        let session = guard.as_ref().unwrap();
+                        matches!(scope.pack_activation, SessionPackActivation::Settled)
+                            && Arc::ptr_eq(&scope.source_snapshot, &session.snapshot)
+                            && matches!(
+                                &*session.semantic_packs.state.lock().unwrap(),
+                                PackWarmState::Settled(Some(_))
+                            )
+                    })
+                    .map_err(|error| error.to_string());
+                finished
+                    .send(terminal)
+                    .expect("the test receives the outcome");
+            })
+        };
+        assert!(
+            outcome.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the snapshot returned while the expensive stage was parked"
+        );
+        expensive_stage.release();
+        assert!(
+            outcome
+                .recv_timeout(PACK_WARM_TEST_HANG_GUARD)
+                .expect("the released acquisition ends the wait")
+                .expect("the snapshot is acquired"),
+            "the snapshot's pack activation is not terminal"
+        );
+        waiter.join().expect("the waiter does not panic");
+
+        // A watcher delta delivered after the wait starts a replacement warm
+        // while the next request clones its snapshot; that request must wait
+        // for the replacement too and return a terminal activation.
+        std::fs::write(
+            _temp.path().join("app.js"),
+            "const _ = require('lodash');\n_.trim(' y ');\n",
+        )
+        .unwrap();
+        {
+            let mut guard = service.session.write().unwrap();
+            guard.as_mut().unwrap().watcher =
+                SessionWatcher::Active(Box::new(ProjectChangeWatcher::accumulator_for_tests()));
+        }
+        {
+            let guard = service.session.read().unwrap();
+            let SessionWatcher::Active(watcher) = &guard.as_ref().unwrap().watcher else {
+                panic!("test watcher must be active")
+            };
+            watcher.restore_changed_files(crate::ChangeDelta {
+                files: [ProjectFile::new(
+                    _temp.path().canonicalize().unwrap().normalize(),
+                    "app.js",
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            });
+        }
+        let replaced = service
+            .snapshot_for_final_pack_query_with_cancellation(None)
+            .unwrap();
+        assert!(matches!(
+            replaced.pack_activation,
+            SessionPackActivation::Settled
+        ));
+        let guard = service.session.read().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert!(session.semantic_packs.is_terminal());
+        assert!(!SearchToolsService::session_watcher_has_pending(session));
+        drop(guard);
+
+        // When final pack publication lost its source generation, the warm is
+        // terminal and refresh is idle while recovery stays recorded. A final
+        // pack query must surface that error rather than answering with
+        // WarmPending and no pending marker.
+        {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            session.recovering_pack_install = true;
+            session.pack_install_failure = Some(PackInstallFailure::StaleSource(
+                SearchToolsServiceError::internal("stale source generation during pack install"),
+            ));
+        }
+        let error = service
+            .snapshot_for_final_pack_query_with_cancellation(None)
+            .map(|_| ())
+            .expect_err("stale-source pack install failure must fail final-pack queries");
+        assert!(
+            error.to_string().contains("stale source generation"),
+            "{error}"
+        );
     }
 
     fn names_pending_acquisition(answer: &Value) -> bool {
@@ -23545,7 +31367,7 @@ mod watcher_startup_tests {
         .unwrap();
         let fresh = Arc::new(fresh.0);
         assert!(!fresh.query_indexes_warm());
-        warmer.schedule(Arc::clone(&fresh));
+        warmer.schedule(fresh.clone());
         warmer.wait_until_idle_within(Duration::from_secs(30));
         assert!(
             !fresh.query_indexes_warm(),
@@ -23621,7 +31443,10 @@ mod watcher_startup_tests {
             let session = guard.as_ref().unwrap();
             assert!(session.semantic_packs.is_ready());
             (
-                session.snapshot.store().unwrap().toolchain_verifications(),
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    session.snapshot.store().unwrap().as_ref(),
+                )
+                .toolchain_verifications(),
                 Arc::clone(session.hosted_jvm_refresh.as_ref().unwrap()),
                 Arc::clone(&session.semantic_packs),
             )
@@ -23765,8 +31590,106 @@ mod watcher_startup_tests {
         assert!(Arc::ptr_eq(&snapshot, &after_snapshot));
     }
 
+    #[test]
+    #[hardwon(
+        "#16346: read-only policy evaluation moved workspace heads and broke the next update"
+    )]
+    fn read_only_policy_preserves_heads_before_update() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        for non_default in [true, false] {
+            for ephemeral in [false, true] {
+                // Receipt aging walks the workspace's parent. Keep that parent
+                // private so unrelated temporary directories cannot disappear
+                // while it walks them.
+                let _temp = tempfile::tempdir().unwrap();
+                let root = _temp.path().join("workspace");
+                std::fs::create_dir(&root).unwrap();
+                let root = root.canonicalize().unwrap().normalize();
+                std::fs::write(
+                    root.join("Consumer.java"),
+                    "class Consumer { void target() {} }\n",
+                )
+                .unwrap();
+                let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId><artifactId>test</artifactId><version>1</version></project>";
+                std::fs::write(root.join("pom.xml"), pom).unwrap();
+                std::fs::write(root.join("policy.rqlp"), r#"(policy :schema-version 1 :id "test.read-only" :name "Read only" :message "target" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language java (method :name "target")))))"#).unwrap();
+                if non_default {
+                    std::fs::create_dir_all(root.join(".bifrost")).unwrap();
+                    std::fs::write(root.join(".bifrost/jvm-toolchains.json"), r#"{"schema_version":1,"source_toolchains":[{"source_root":".","jdk_home":"toolchains/jdk-21"}]}"#).unwrap();
+                }
+                brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+                let service = if ephemeral {
+                    SearchToolsService::new_manual_ephemeral(root.clone()).unwrap()
+                } else {
+                    SearchToolsService::new_synchronous(
+                        root.clone(),
+                        None,
+                        UpdateStrategy::Manual,
+                        production_watcher_starter(),
+                        HostActivationContext::library_none(),
+                    )
+                    .unwrap()
+                };
+                let snapshot = service.analyzer_snapshot().unwrap();
+                let store = Arc::clone(snapshot.store().unwrap());
+                let rows = || {
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()).conn.execute(|conn| {
+                    let mut stmt = conn.prepare("SELECT workspace_id,lang,generation,revision FROM workspace_heads ORDER BY 1,2,3").unwrap();
+                    let heads = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+                    let pending: i64 = conn.query_row("SELECT count(*) FROM pending_candidate_revisions", [], |r| r.get(0)).unwrap();
+                    (heads, pending)
+                })
+                };
+                for _ in 0..5 {
+                    let before = rows();
+                    let run = || {
+                        service.call_tool_value("run_policy", json!({"policy_files":["policy.rqlp"],"evaluation_date":"2026-11-19"})).unwrap()
+                    };
+                    run();
+                    assert_eq!(
+                        rows(),
+                        before,
+                        "non_default={non_default} ephemeral={ephemeral}"
+                    );
+                    assert_eq!(before.1, 0);
+                    std::fs::remove_file(root.join("pom.xml")).unwrap();
+                    let pinned = service
+                        .analyzer_snapshot()
+                        .unwrap()
+                        .pin_current_view(&CancellationToken::new())
+                        .unwrap();
+                    let manifest = crate::analyzer::ProjectFile::new(root.clone(), "pom.xml");
+                    let retained = pinned
+                        .analyzer()
+                        .analyzer()
+                        .project()
+                        .read_file_snapshot(&manifest)
+                        .unwrap();
+                    assert_eq!(retained.bytes(), pom.as_bytes());
+                    assert_eq!(
+                        retained.oid(),
+                        git2::Oid::hash_object(git2::ObjectType::Blob, pom.as_bytes()).unwrap()
+                    );
+                    run();
+                    assert_eq!(
+                        rows(),
+                        before,
+                        "non_default={non_default} ephemeral={ephemeral}"
+                    );
+                    std::fs::write(root.join("pom.xml"), pom).unwrap();
+                    brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+                    let fallback = brokk_bifrost_analysis::analyzer::i_analyzer::read_attribution_fallback_count();
+                    service
+                        .call_tool_value("update_paths", json!({"paths":[]}))
+                        .unwrap();
+                    assert_eq!(brokk_bifrost_analysis::analyzer::i_analyzer::read_attribution_fallback_count(), fallback);
+                }
+            }
+        }
+    }
+
     /// A hosted policy check (#15007) whose configuration differs from the
-    /// session's, here through a workspace JVM toolchain binding, rebuilds its
+    /// session's after its JVM toolchain binding is removed, rebuilds its
     /// workspace on the isolated projection: the resident workspace's heads
     /// and revisions stay as they were.
     #[test]
@@ -23794,11 +31717,11 @@ mod watcher_startup_tests {
         let db_path = {
             let guard = service.session.read().unwrap();
             let session = guard.as_ref().unwrap();
-            // The toolchain binding makes the session's configuration differ
-            // from the policy's, so run_policy rebuilds its own workspace.
+            // The host retains this binding after the document is removed.
             assert_ne!(session.snapshot.config(), Some(&AnalyzerConfig::default()));
             session.snapshot.persisted_store_path().unwrap()
         };
+        std::fs::remove_file(root.join(".bifrost/jvm-toolchains.json")).unwrap();
         type Rows = BTreeSet<(String, String, i64, i64)>;
         let rows = |table: &str| -> Rows {
             let connection = rusqlite::Connection::open(&db_path).unwrap();
@@ -23882,6 +31805,78 @@ mod watcher_startup_tests {
             .map(|table| (table, counts.get(table), after.get(table)))
             .collect::<BTreeSet<_>>();
         eprintln!("hosted policy rebuild changed row counts: {changed:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17401: project JVM toolchains made every host policy request rebuild"
+    )]
+    fn host_policy_reuses_project_jvm_toolchains_and_detects_changes() {
+        const CHILD: &str = "BIFROST_17401_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "searchtools_service::watcher_startup_tests::host_policy_reuses_project_jvm_toolchains_and_detects_changes", "--nocapture"])
+                .env(CHILD, "1")
+                .env("BIFROST_TIMING", "1")
+                .output().unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{stderr}");
+            for (name, note) in [
+                ("unchanged", "reused=true differing=[]"),
+                ("changed", "reused=false differing=[\"jvm\"]"),
+                ("removed", "reused=false differing=[\"jvm\"]"),
+                ("corrupt", "reused=false configuration_error="),
+            ] {
+                let trace = stderr
+                    .split_once(&format!("TOOLCHAINS_BEGIN {name}\n"))
+                    .unwrap()
+                    .1
+                    .split_once(&format!("TOOLCHAINS_END {name}\n"))
+                    .unwrap()
+                    .0;
+                assert!(
+                    trace.contains(&format!("policy.host_configuration {note}")),
+                    "{name}: {trace}"
+                );
+            }
+            return;
+        }
+        let (_temp, root) = workspace("Main.java", "class Main { void target() {} }\n");
+        std::fs::create_dir_all(root.join(".bifrost")).unwrap();
+        let document = root.join(".bifrost/jvm-toolchains.json");
+        let write_binding = |home: &str| {
+            std::fs::write(&document, format!(r#"{{"schema_version":1,"source_toolchains":[{{"source_root":".","jdk_home":"{home}"}}]}}"#)).unwrap()
+        };
+        write_binding("toolchains/jdk-21");
+        std::fs::write(root.join("policy.rqlp"), r#"(policy :schema-version 1 :id "test.toolchains" :name "Toolchains" :message "target" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language java (method :name "target")))))"#).unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let run = |name: &str, succeeds: bool| {
+            eprintln!("TOOLCHAINS_BEGIN {name}");
+            let result = service.call_tool_value(
+                "run_policy",
+                json!({"policy_files":["policy.rqlp"],"evaluation_date":"2026-11-14"}),
+            );
+            eprintln!("TOOLCHAINS_END {name}");
+            if succeeds {
+                let value = result.unwrap();
+                assert_eq!(
+                    value["report"]["runs"][0]["findings"]
+                        .as_array()
+                        .map(Vec::len),
+                    Some(1),
+                    "{value:#}"
+                );
+            } else {
+                assert!(result.is_err() || result.unwrap()["report"]["runs"].is_null());
+            }
+        };
+        run("unchanged", true);
+        write_binding("toolchains/jdk-22");
+        run("changed", true);
+        std::fs::remove_file(&document).unwrap();
+        run("removed", true);
+        std::fs::write(&document, "{").unwrap();
+        run("corrupt", false);
     }
 
     #[test]
@@ -23970,7 +31965,7 @@ mod watcher_startup_tests {
             Arc::clone(&guard.as_ref().unwrap().semantic_packs)
         };
         expensive_stage.release();
-        warm.wait_for_worker();
+        warm.join_worker_for_test();
         // The held fixture leaves settlement to the query path.
         service.snapshot_for_query_with_cancellation(None).unwrap();
         let active = service
@@ -24035,7 +32030,7 @@ mod watcher_startup_tests {
         assert!(Arc::ptr_eq(&session.semantic_packs, &replacement));
         assert!(matches!(
             session.pack_activation(),
-            SessionPackActivation::Settled(_)
+            SessionPackActivation::Settled
         ));
     }
 
@@ -24059,7 +32054,7 @@ mod watcher_startup_tests {
             first
         };
         hold.release();
-        first.wait_for_worker();
+        first.join_worker_for_test();
         let pending = service
             .call_tool_value("get_active_workspace", json!({}))
             .unwrap();
@@ -24078,7 +32073,7 @@ mod watcher_startup_tests {
             assert!(session.retired_pack_warms.is_empty());
             Arc::clone(&session.semantic_packs)
         };
-        replacement.wait_for_worker();
+        replacement.join_worker_for_test();
         for _ in 0..3 {
             let active = service
                 .call_tool_value("get_active_workspace", json!({}))
@@ -24089,7 +32084,7 @@ mod watcher_startup_tests {
             assert!(Arc::ptr_eq(&session.semantic_packs, &replacement));
             assert!(matches!(
                 session.pack_activation(),
-                SessionPackActivation::Settled(_)
+                SessionPackActivation::Settled
             ));
         }
     }
@@ -24292,6 +32287,41 @@ mod watcher_startup_tests {
                 "{structured}"
             );
         });
+    }
+
+    #[test]
+    #[hardwon("#14377: a settled installed Read was paired with a replacement publication owner")]
+    fn installed_admission_retries_after_owner_replacement_with_the_same_warm() {
+        let (_temp, root) = workspace("app.py", "def before():\n    pass\n");
+        let service = Arc::new(SearchToolsService::new_manual_ephemeral(root).unwrap());
+        service.snapshot_for_query_with_cancellation(None).unwrap();
+        let weak = Arc::downgrade(&service);
+        let once = AtomicBool::new(false);
+        *service.snapshot_acquisition_observer.lock().unwrap() = Some(Arc::new(move |point| {
+            if point == SnapshotAcquisitionPoint::AfterInstalledWait
+                && !once.swap(true, Ordering::SeqCst)
+            {
+                let service = weak.upgrade().unwrap();
+                let mut guard = service.write_session().unwrap();
+                let session = guard.as_mut().unwrap();
+                let fresh = Arc::new(session.snapshot.update_all());
+                assert!(!session_binding::same_publication_owner(
+                    &session.snapshot,
+                    &fresh
+                ));
+                session.snapshot.replace(fresh);
+                session
+                    .snapshot
+                    .record_semantic_model_activation_failure("replacement owner result".into());
+            }
+        }));
+        let (snapshot, _, read) = service.settle_installed_pack_stage(None).unwrap();
+        let read = read.unwrap();
+        assert!(read.same_activation(&snapshot.current_semantic_model_activation_read().unwrap()));
+        assert!(matches!(
+            read.status(),
+            SemanticModelOverlayStatus::Unavailable { .. }
+        ));
     }
 
     #[test]
@@ -24572,6 +32602,151 @@ mod watcher_startup_tests {
         expensive_stage.release();
     }
 
+    #[test]
+    fn selected_roots_policy_after_navigation_only_warmup_publishes_semantic_ir() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        std::fs::create_dir_all(root.join("src")).expect("src");
+        std::fs::write(root.join("go.mod"), "module example.com/a2mcp\n\ngo 1.22\n")
+            .expect("go.mod");
+        std::fs::write(
+            root.join("src/app.go"),
+            "package a2mcp\nfunc source() int { return 1 }\nfunc sink(_ int) {}\nfunc Leak() { value := source(); sink(value) }\n",
+        )
+        .expect("app.go");
+        std::fs::write(
+            root.join("policy.rqlp"),
+            r#"(policy :schema-version 1 :id "test.a2.selected" :name "Selected" :message "Leak" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language go (function :name "Leak")))))"#,
+        )
+        .expect("policy");
+        let service = SearchToolsService::new_manual_persisted(root.clone()).expect("service");
+        // A navigation-only first request must not publish semantic IR.
+        service
+            .call_tool_value("list_symbols", json!({"file_patterns": ["src/app.go"]}))
+            .expect("navigation request");
+        let connection = rusqlite::Connection::open(crate::gitblob::cache_db_path(&root))
+            .expect("cache connection");
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM semantic_ir_publications", [], |row| {
+                row.get(0)
+            })
+            .expect("semantic IR publication count");
+        assert_eq!(
+            count, 0,
+            "a navigation-only request must not publish semantic IR"
+        );
+        drop(connection);
+        // A resident selected-roots policy request pins a read-only view in the
+        // handler, so its choke point must ensure IR before the pin.
+        service
+            .call_tool_value(
+                "run_policy",
+                json!({
+                    "selected_roots": ["src/app.go"],
+                    "policy_files": ["policy.rqlp"],
+                    "evaluation_date": "2026-11-14"
+                }),
+            )
+            .expect("selected-roots policy request");
+        let connection = rusqlite::Connection::open(crate::gitblob::cache_db_path(&root))
+            .expect("cache connection");
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM semantic_ir_publications", [], |row| {
+                row.get(0)
+            })
+            .expect("semantic IR publication count");
+        assert!(
+            count > 0,
+            "selected-roots run_policy must publish IR before pinning its read-only view"
+        );
+    }
+
+    #[test]
+    fn hosted_activation_preinstalls_semantic_ir_only_for_a_semantic_toolset() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        for (advertises_semantic_tools, expect_semantic_ir) in [(false, false), (true, true)] {
+            let workspace = tempfile::tempdir().expect("workspace");
+            let root = workspace.path().canonicalize().expect("root");
+            std::fs::write(
+                root.join("go.mod"),
+                "module example.com/hosted\n\ngo 1.22\n",
+            )
+            .expect("go.mod");
+            std::fs::write(
+                root.join("app.go"),
+                "package hosted\nfunc Open() *int { value := 1; return &value }\n",
+            )
+            .expect("app.go");
+            let (project, candidate) = build_persisted_workspace(
+                root.clone(),
+                None,
+                UpdateStrategy::Manual,
+                &HostActivationContext::library_none(),
+            )
+            .expect("persisted workspace");
+            let mut session = assemble_session(
+                project,
+                candidate,
+                UpdateStrategy::Manual,
+                StartupIndexWarm::OnDemand,
+                &production_watcher_starter(),
+            )
+            .expect("session");
+            session.advertises_semantic_tools = advertises_semantic_tools;
+            session
+                .prepare_for_hosted_serving(None)
+                .expect("hosted activation");
+            let connection = rusqlite::Connection::open(crate::gitblob::cache_db_path(&root))
+                .expect("cache connection");
+            let count: i64 = connection
+                .query_row("SELECT COUNT(*) FROM semantic_ir_publications", [], |row| {
+                    row.get(0)
+                })
+                .expect("semantic IR publication count");
+            drop(connection);
+            if expect_semantic_ir {
+                assert!(
+                    count > 0,
+                    "a hosted server advertising a semantic tool must install semantic IR"
+                );
+            } else {
+                assert_eq!(
+                    count, 0,
+                    "a navigation-only hosted server must not install semantic IR"
+                );
+                // A hosted read is a pinned read-only view: with IR absent it
+                // must fail closed with NotPrepared instead of lowering or
+                // answering over missing rows.
+                let token = CancellationToken::default();
+                let pinned = session
+                    .snapshot
+                    .pin_current_view(&token)
+                    .expect("pin the hosted view");
+                let parts = pinned.into_parts();
+                match parts
+                    .analyzer
+                    .ensure_semantic_ir_for_languages(
+                        &[brokk_bifrost_analysis::analyzer::Language::Go],
+                        &token,
+                        &token,
+                    )
+                    .expect("read-only semantic IR verification")
+                {
+                    brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::NotPrepared {
+                        missing_count,
+                    } => assert!(
+                        missing_count > 0,
+                        "the fail-closed verification must name the missing files"
+                    ),
+                    other => {
+                        panic!("a hosted read without installed IR must fail closed, got {other:?}")
+                    }
+                }
+            }
+        }
+    }
+
     /// A service whose deferred build assembles its session with the pack
     /// warm parked on `hold`, so a test decides when each warm stage runs.
     fn service_with_held_warm(root: PathBuf, hold: Arc<PackWarmHold>) -> SearchToolsService {
@@ -24715,6 +32890,370 @@ mod watcher_startup_tests {
             .lines()
             .filter(|line| line.starts_with(needle) && line.trim_end().ends_with(&suffix))
             .count()
+    }
+
+    #[test]
+    #[hardwon(
+        "#16114: a hosted watcher delta exposed an edited source snapshot without installing its semantic IR"
+    )]
+    fn hosted_watcher_delta_publishes_semantic_ir_for_the_edited_source() {
+        const CHILD: &str = "BIFROST_TEST_HOSTED_WATCHER_DELTA_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("test executable"),
+            )
+            .args([
+                "--exact",
+                "searchtools_service::watcher_startup_tests::hosted_watcher_delta_publishes_semantic_ir_for_the_edited_source",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove(brokk_bifrost_core::hosted_resident::ENV)
+            .output()
+            .expect("spawn the hosted watcher-delta child");
+            assert!(
+                output.status.success(),
+                "the hosted watcher-delta child failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        // The mode is fixed per process, so the child owns it alone.
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        assert!(brokk_bifrost_core::hosted_resident::enabled());
+        let temp = tempfile::tempdir().expect("workspace");
+        let root = temp.path().canonicalize().expect("root");
+        std::fs::create_dir_all(root.join("src")).expect("source directory");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"hosted_watcher\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("Cargo.toml");
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn target() {}\npub fn run() { target(); }\n",
+        )
+        .expect("base source");
+        let service = SearchToolsService::new_manual_persisted(root.clone()).expect("service");
+        service.ensure_ready().expect("the hosted head is ready");
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root.clone()).unwrap());
+        let watcher = ProjectChangeWatcher::start_polling_for_tests(project).unwrap();
+        service.session.write().unwrap().as_mut().unwrap().watcher =
+            SessionWatcher::Active(Box::new(watcher));
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn target() {}\npub fn run() { target(); }\npub fn second() { target(); }\n",
+        )
+        .expect("edited source");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pending = {
+                let guard = service.session.read().unwrap();
+                SearchToolsService::session_watcher_has_pending(guard.as_ref().unwrap())
+            };
+            if pending {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "poll watcher did not receive the edit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let answer = service
+            .call_tool_value(
+                "query_code",
+                json!({
+                    "schema_version": 1,
+                    "languages": ["rust"],
+                    "match": {"kind": "function", "name": "target"},
+                    "steps": [
+                        {"op": "enclosing_decl"},
+                        {"op": "call_sites_to", "proof": "proven"}
+                    ],
+                    "result_detail": "full"
+                }),
+            )
+            .expect("a hosted watcher delta must install its edited source's semantic IR");
+        assert_eq!(
+            answer["results"].as_array().map(Vec::len),
+            Some(2),
+            "the semantic query must see the published successor: {answer}"
+        );
+
+        let edited = std::fs::read(root.join("src/lib.rs")).expect("edited bytes");
+        let edited_oid = git2::Oid::hash_object(git2::ObjectType::Blob, &edited)
+            .expect("hash edited source")
+            .to_string();
+        let db_path = {
+            let guard = service.session.read().unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .persisted_store_path()
+                .expect("persisted store")
+        };
+        let connection = rusqlite::Connection::open(&db_path).expect("cache connection");
+        let publications: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM semantic_ir_publications publications \
+                 JOIN blobs ON blobs.id = publications.blob_id \
+                 WHERE blobs.blob_oid = ?1",
+                [edited_oid],
+                |row| row.get(0),
+            )
+            .expect("edited source semantic IR publication");
+        assert!(
+            publications > 0,
+            "the watcher publication must install the edited source's semantic IR"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#16114: a failed hosted IR preinstall left the durable candidate head ahead of the resident snapshot"
+    )]
+    fn hosted_semantic_ir_failure_discards_candidate_and_keeps_heads_aligned() {
+        const CHILD: &str = "BIFROST_TEST_HOSTED_IR_FAILURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("test executable"),
+            )
+            .args([
+                "--exact",
+                "searchtools_service::watcher_startup_tests::hosted_semantic_ir_failure_discards_candidate_and_keeps_heads_aligned",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove(brokk_bifrost_core::hosted_resident::ENV)
+            .output()
+            .expect("spawn the hosted IR-failure child");
+            assert!(
+                output.status.success(),
+                "the hosted IR-failure child failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use brokk_bifrost_analysis::analyzer::semantic_ir_backfill::test_unresolved::override_unresolved_count;
+
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        assert!(brokk_bifrost_core::hosted_resident::enabled());
+        let temp = tempfile::tempdir().expect("workspace");
+        let root = temp.path().canonicalize().expect("root");
+        std::fs::create_dir_all(root.join("src")).expect("source directory");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"hosted_ir_failure\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("Cargo.toml");
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn target() {}\npub fn run() { target(); }\n",
+        )
+        .expect("base source");
+        let service = SearchToolsService::new_manual_persisted(root.clone()).expect("service");
+        service.ensure_ready().expect("the hosted head is ready");
+        let db_path = {
+            let guard = service.session.read().unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .persisted_store_path()
+                .expect("persisted store")
+        };
+        let pending_candidates = || -> i64 {
+            rusqlite::Connection::open(&db_path)
+                .expect("cache connection")
+                .query_row(
+                    "SELECT COUNT(*) FROM pending_candidate_revisions",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("pending candidate count")
+        };
+        assert_eq!(
+            pending_candidates(),
+            0,
+            "the initial hosted build commits no pending candidate"
+        );
+        let predecessor = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            session
+                .snapshot
+                .require_current_source_heads()
+                .expect("the initial installed snapshot is the durable head");
+            let selected = WorkspaceSession::selected_revision_set(&session.snapshot);
+            assert!(
+                !selected.is_empty(),
+                "the hosted workspace selects at least one revision"
+            );
+            selected
+        };
+
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn target() {}\npub fn run() { target(); }\npub fn second() { target(); }\n",
+        )
+        .expect("edited source");
+        {
+            let _failure = override_unresolved_count(1);
+            let error = service
+                .call_tool_value("update_paths", json!({"paths": ["src/lib.rs"]}))
+                .expect_err("the injected semantic IR failure must refuse the update");
+            assert!(
+                error.message.contains("semantic IR"),
+                "the update must fail in the hosted preinstall: {error:?}"
+            );
+        }
+        assert_eq!(
+            pending_candidates(),
+            0,
+            "the aborted candidate fence must leave no durable rollback record"
+        );
+        {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert_eq!(
+                WorkspaceSession::selected_revision_set(&session.snapshot),
+                predecessor,
+                "a refused preinstall must not install the successor"
+            );
+            session
+                .snapshot
+                .require_current_source_heads()
+                .expect("durable heads stay aligned with the installed predecessor");
+        }
+
+        let retried = service
+            .call_tool_value("update_paths", json!({"paths": ["src/lib.rs"]}))
+            .expect("the retried update succeeds once IR preparation can proceed");
+        assert!(
+            retried["applied_paths"]
+                .as_array()
+                .is_some_and(|paths| paths.iter().any(|path| path.as_str() == Some("src/lib.rs"))),
+            "the retry applies the edited source: {retried}"
+        );
+        {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            session
+                .snapshot
+                .require_current_source_heads()
+                .expect("the published successor is the durable head");
+            let advanced = WorkspaceSession::selected_revision_set(&session.snapshot);
+            assert_ne!(
+                advanced, predecessor,
+                "the successful retry advances the selected revision set"
+            );
+            assert!(
+                !advanced.is_empty(),
+                "the published successor still selects a revision"
+            );
+        }
+        let edited = std::fs::read(root.join("src/lib.rs")).expect("edited bytes");
+        let edited_oid = git2::Oid::hash_object(git2::ObjectType::Blob, &edited)
+            .expect("hash edited source")
+            .to_string();
+        let connection = rusqlite::Connection::open(&db_path).expect("cache connection");
+        let publications: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM semantic_ir_publications publications \
+                 JOIN blobs ON blobs.id = publications.blob_id \
+                 WHERE blobs.blob_oid = ?1",
+                [edited_oid],
+                |row| row.get(0),
+            )
+            .expect("edited source semantic IR publication");
+        assert!(
+            publications > 0,
+            "the successful retry publishes the edited source's semantic IR"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#16114: a deferred navigation-only hosted server installed semantic IR it never advertises"
+    )]
+    fn hosted_navigation_only_deferred_server_starts_without_publishing_semantic_ir() {
+        const CHILD: &str = "BIFROST_TEST_HOSTED_NAVIGATION_ONLY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("test executable"),
+            )
+            .args([
+                "--exact",
+                "searchtools_service::watcher_startup_tests::hosted_navigation_only_deferred_server_starts_without_publishing_semantic_ir",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove(brokk_bifrost_core::hosted_resident::ENV)
+            .output()
+            .expect("spawn the hosted navigation-only child");
+            assert!(
+                output.status.success(),
+                "the hosted navigation-only child failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        assert!(brokk_bifrost_core::hosted_resident::enabled());
+        let (_temp, root) = workspace("lib.rs", "pub fn target() {}\n");
+        // The resolved navigation-only toolset must reach the build thread
+        // before it spawns: a post-spawn mutation leaves the worker with the
+        // default `true` and installs IR the server never advertises.
+        let service =
+            SearchToolsService::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(
+                root,
+                HostActivationContext::library_none(),
+                false,
+                true,
+            )
+            .expect("deferred navigation-only service");
+        service
+            .ensure_ready()
+            .expect("the navigation-only server becomes ready");
+        let status = service
+            .call_tool_value("get_active_workspace", json!({}))
+            .expect("navigation-only status");
+        assert_eq!(status["analyzer_ready"], true, "{status}");
+        assert!(
+            !service
+                .session
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .advertises_semantic_tools,
+            "the resolved navigation-only toolset must reach the installed session before activation"
+        );
+        let db_path = {
+            let guard = service.session.read().unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .persisted_store_path()
+                .expect("persisted store")
+        };
+        let connection = rusqlite::Connection::open(&db_path).expect("cache connection");
+        let publications: i64 = connection
+            .query_row("SELECT COUNT(*) FROM semantic_ir_publications", [], |row| {
+                row.get(0)
+            })
+            .expect("semantic IR publication count");
+        assert_eq!(
+            publications, 0,
+            "a navigation-only hosted server must not install semantic IR at startup"
+        );
     }
 
     #[test]
@@ -25091,6 +33630,126 @@ mod watcher_startup_tests {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// A replaced workspace root is a typed terminal error for every query, not
+    /// a pending flag that nothing can clear (#15989): the session's store and
+    /// snapshot belong to the directory it opened. Restoring the original root
+    /// recovers, with one full refresh for what changed while it was away.
+    #[cfg(unix)]
+    #[test]
+    fn replaced_workspace_root_is_a_typed_terminal_error_until_it_is_restored() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("repo");
+        let write_repo = |dir: &Path, marker: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("Marker.java"),
+                format!("class Marker {{ void {marker}() {{}} }}\n"),
+            )
+            .unwrap();
+            git2::Repository::init(dir).unwrap();
+        };
+        write_repo(&root, "fromA");
+        // Root recovery is queued by the owner-side anchor check, so the
+        // recovery delta is the only pending change this assertion may see.
+        // A background poll that scans the renames would queue an ordinary
+        // delta after that recovery delta was drained, and the next query
+        // would legitimately publish another snapshot (#19949, #15989).
+        let starter: WatcherStarter = Arc::new(|project, _claimed_files| {
+            ProjectChangeWatcher::start_unpolled_for_tests(project)
+        });
+        let service = SearchToolsService::new_with_strategy_and_watcher_starter(
+            root.clone(),
+            UpdateStrategy::WatchFiles,
+            starter,
+            HostActivationContext::library_none(),
+        )
+        .unwrap();
+        // Every query is bounded: a pending flag that never clears would
+        // surface here as a cancellation error, not as a hang.
+        let query = || {
+            let cancellation = CancellationToken::default().with_timeout(Duration::from_secs(120));
+            service
+                .call_tool_output_with_cancellation(
+                    "get_symbol_sources",
+                    json!({"symbols": ["Marker"]}),
+                    RenderOptions::default(),
+                    Some(&cancellation),
+                )
+                .map(|output| output.into_value().to_string())
+        };
+        // A full refresh installs a new snapshot; an unchanged session keeps it.
+        let snapshot = || Arc::clone(&service.read_session().unwrap().as_ref().unwrap().snapshot);
+        let assert_replaced = |error: SearchToolsServiceError| {
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::WorkspaceUnavailable,
+                "{error:?}"
+            );
+            assert_eq!(
+                error.workspace_incomplete_reason(),
+                Some("workspace_root_replaced")
+            );
+            assert_eq!(error.workspace_incomplete_retryable(), Some(false));
+            assert!(
+                error.message.contains("restart the Bifrost server"),
+                "{error:?}"
+            );
+            assert!(error.message.contains(root.to_str().unwrap()), "{error:?}");
+        };
+        assert!(query().unwrap().contains("fromA"));
+
+        // The root becomes a different real directory.
+        let a_dir = base.join("a-moved");
+        std::fs::rename(&root, &a_dir).unwrap();
+        write_repo(&root, "fromB");
+        let before = snapshot();
+        assert_replaced(query().unwrap_err());
+        assert_replaced(query().unwrap_err());
+        // An explicit refresh must not publish the other directory either.
+        assert_replaced(
+            service
+                .call_tool_output_with_cancellation(
+                    "refresh",
+                    json!({}),
+                    RenderOptions::default(),
+                    None,
+                )
+                .unwrap_err(),
+        );
+        assert!(Arc::ptr_eq(&snapshot(), &before));
+
+        // The original root returns: one full refresh, then normal answers.
+        std::fs::rename(&root, base.join("b-moved")).unwrap();
+        std::fs::rename(&a_dir, &root).unwrap();
+        let answer = query().unwrap();
+        assert!(
+            answer.contains("fromA") && !answer.contains("fromB"),
+            "{answer}"
+        );
+        assert!(
+            !Arc::ptr_eq(&snapshot(), &before),
+            "recovery must publish a full refresh"
+        );
+        let refreshed = snapshot();
+        assert!(query().unwrap().contains("fromA"));
+        assert!(
+            Arc::ptr_eq(&snapshot(), &refreshed),
+            "recovery refreshes once"
+        );
+
+        // The root becomes a link to a directory outside it.
+        let outside = base.join("outside");
+        write_repo(&outside, "fromOutside");
+        std::fs::rename(&root, &a_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+        assert_replaced(query().unwrap_err());
+        std::fs::remove_file(&root).unwrap();
+        std::fs::rename(&a_dir, &root).unwrap();
+        assert!(query().unwrap().contains("fromA"));
     }
 }
 
@@ -25486,6 +34145,119 @@ mod analyzer_failure_boundary_tests {
     }
 
     #[test]
+    fn installed_generation_follows_snapshot_into_worker_query() {
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerQueryContext, AnalyzerQueryScope, ReadAttribution,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("app.py"), "def f(): return 1\n").unwrap();
+        let (project, workspace) = build_ephemeral_workspace(
+            temp.path().to_path_buf(),
+            None,
+            &HostActivationContext::library_none(),
+        )
+        .unwrap();
+        let initial = workspace.generation_snapshot().unwrap().clone();
+        assert_eq!(initial.epoch(), 0);
+        let mut session = assemble_session(
+            Arc::clone(&project),
+            workspace,
+            UpdateStrategy::Manual,
+            StartupIndexWarm::OnDemand,
+            &production_watcher_starter(),
+        )
+        .unwrap();
+        let old = Arc::clone(&session.snapshot);
+        let first = old.generation_snapshot().unwrap().clone();
+        assert_eq!(first.epoch(), 1);
+        assert_eq!(first.lineage_id(), initial.lineage_id());
+        let candidate = old.update(&BTreeSet::from([ProjectFile::new(
+            project.root(),
+            "app.py",
+        )]));
+        let candidate_token = candidate.generation_snapshot().unwrap();
+        assert_eq!(
+            (candidate_token.lineage_id(), candidate_token.epoch()),
+            (first.lineage_id(), first.epoch())
+        );
+        let cloned = old.clone_with_project(Arc::clone(&project));
+        assert_eq!(cloned.generation_snapshot().unwrap().epoch(), first.epoch());
+        let warm = old.clone_for_index_warm(Arc::clone(&project));
+        let activation = old.clone_for_pack_activation();
+        let old_scope = WorkspaceQueryScope::new(
+            Arc::clone(&old),
+            Arc::clone(&session.document_root),
+            session.pack_activation(),
+        );
+        session.install_snapshot(Arc::new(candidate)).unwrap();
+        let current = session.snapshot.generation_snapshot().unwrap();
+        assert_eq!(current.lineage_id(), first.lineage_id());
+        assert_eq!(current.epoch(), first.epoch() + 1);
+        for snapshot in [&*old, &warm, &activation] {
+            let token = snapshot.generation_snapshot().unwrap();
+            assert_eq!(
+                (token.lineage_id(), token.epoch()),
+                (first.lineage_id(), first.epoch())
+            );
+        }
+        let warm_observed = std::thread::spawn(move || {
+            let _generation = enter_workspace_generation(&warm);
+            assert!(
+                enter_workspace_generation(&warm).is_none(),
+                "a second entry for the installed epoch is a no-op, not a nested scope"
+            );
+            AnalyzerQueryContext::current_generation_snapshot().unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            (warm_observed.lineage_id(), warm_observed.epoch()),
+            (first.lineage_id(), first.epoch())
+        );
+        let (worker_attribution, request) = {
+            let entry = old_scope.enter();
+            let nested = AnalyzerQueryScope::new(entry.analyzer());
+            let token = AnalyzerQueryContext::current_generation_snapshot().unwrap();
+            assert_eq!(token.epoch(), first.epoch());
+            let attribution = ReadAttribution::for_request();
+            let request = nested.outer_request();
+            drop(nested);
+            (attribution, request)
+        };
+        let observed = std::thread::spawn(move || {
+            let _guard = worker_attribution.install();
+            AnalyzerQueryContext::current_generation_snapshot().unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            (observed.lineage_id(), observed.epoch()),
+            (first.lineage_id(), first.epoch())
+        );
+        let worker_snapshot = Arc::clone(&old);
+        let observed = std::thread::spawn(move || {
+            let _scope =
+                AnalyzerQueryScope::with_outer_request(worker_snapshot.analyzer(), request);
+            let _fill = AnalyzerQueryScope::for_retained_fill(worker_snapshot.analyzer());
+            AnalyzerQueryContext::current_generation_snapshot().unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            (observed.lineage_id(), observed.epoch()),
+            (first.lineage_id(), first.epoch())
+        );
+        let new_scope = old_scope.retry_scope_snapshot(Arc::clone(&session.snapshot), None);
+        let _entry = new_scope.enter();
+        let observed = AnalyzerQueryContext::current_generation_snapshot().unwrap();
+        assert_eq!(
+            (observed.lineage_id(), observed.epoch()),
+            (current.lineage_id(), current.epoch())
+        );
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#13570: eager activation installed a runtime revision without refreshing the session lease"
     )]
@@ -25570,7 +34342,7 @@ mod analyzer_failure_boundary_tests {
         let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
         hold.wait_for_worker_parked();
         hold.release();
-        warm.wait_for_worker();
+        warm.join_worker_for_test();
         FAIL_NEXT_SESSION_PIN_WRITE.with(|fail| fail.set(true));
         let lease_before = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
         let active = service
@@ -25766,14 +34538,18 @@ mod analyzer_failure_boundary_tests {
             &watcher_starter,
             None,
             StartupPackActivation::Deferred(&|source| {
+                source.record_semantic_model_activation_failure("prior stage".into());
+                let expected_revision = source.semantic_model_activation_revision();
                 SemanticPackWarm::start_worker(
                     Arc::new(SemanticPackWarm {
                         hold: Some(Arc::clone(&hold)),
-                        ..SemanticPackWarm::settled(None)
+                        ..SemanticPackWarm::settled_for(&source, None)
                     }),
                     root.clone(),
                     source,
+                    expected_revision,
                     crate::analyzer::DependencyPackEcosystem::ALL.to_vec(),
+                    false,
                 )
             }),
         )
@@ -25802,7 +34578,7 @@ mod analyzer_failure_boundary_tests {
         let query = service.snapshot_for_query_with_cancellation(None).unwrap();
         assert!(matches!(
             query.pack_activation,
-            SessionPackActivation::Settled(Some(_))
+            SessionPackActivation::Settled
         ));
         let selected = selected_python_snapshot(&query.source_snapshot);
         assert!(selected.revision > before.revision);
@@ -25853,28 +34629,48 @@ mod analyzer_failure_boundary_tests {
             "the held activation must leave the installed publication untouched"
         );
         assert!(
-            SessionPackActivation::WarmPending
-                .semantic_model_read(installed_source.analyzer())
-                .snapshot()
-                .is_none(),
+            installed_source
+                .current_semantic_model_activation_read()
+                .is_none_or(|read| read.snapshot().is_none()),
             "policy explanation must read only the installed publication"
         );
-        let candidate = {
+        let (warm, candidate) = {
             let guard = service.session.read().unwrap();
-            let warm = &guard.as_ref().unwrap().semantic_packs;
+            let warm = Arc::clone(&guard.as_ref().unwrap().semantic_packs);
             let queued = warm.installed_snapshot.lock().unwrap();
-            selected_python_snapshot(&queued.as_ref().unwrap().1)
+            let candidate = selected_python_snapshot(&queued.as_ref().unwrap().1);
+            drop(queued);
+            (warm, candidate)
         };
         assert!(candidate.revision > before.revision);
-        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        // While settlement is parked, a poll must neither install nor consume
+        // the queued candidate, and the installed revision stays leased. The
+        // queued candidate holds no lease of its own, and the warm worker may
+        // still hold and drop request-scoped read pins on it, so the poll is
+        // checked against state this test owns rather than the process-wide
+        // lease set (#17262).
+        let generation = service.workspace_generation();
         let pending = service
             .call_tool_value("get_active_workspace", json!({}))
             .unwrap();
         assert_eq!(pending["semantic_packs_ready"], false, "{pending}");
-        assert_eq!(
-            brokk_bifrost_core::cache_leases::live_leases(&db).unwrap(),
-            leases
-        );
+        assert_eq!(service.workspace_generation(), generation);
+        assert!(Arc::ptr_eq(
+            &service.analyzer_snapshot().unwrap(),
+            &installed_source
+        ));
+        assert!(warm.installed_snapshot.lock().unwrap().is_some());
+        let leased = |snapshot: &crate::analyzer::store::WorkspaceSnapshotId| {
+            brokk_bifrost_core::cache_leases::live_leases(&db)
+                .unwrap()
+                .iter()
+                .any(|key| {
+                    key.workspace_id == snapshot.workspace_id.as_str()
+                        && key.generation == snapshot.generation.get()
+                        && key.revision == snapshot.revision
+                })
+        };
+        assert!(leased(&before));
         settlement.release();
         poll_pack_readiness(&service);
         let explained = explain_python_runtime_workspace(&service, &root);
@@ -25896,21 +34692,8 @@ mod analyzer_failure_boundary_tests {
         );
         let installed = selected_python_snapshot(&snapshot);
         assert!(installed.revision > before.revision);
-        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
-        assert!(
-            leases
-                .iter()
-                .any(|key| key.workspace_id == installed.workspace_id.as_str()
-                    && key.generation == installed.generation.get()
-                    && key.revision == installed.revision)
-        );
-        assert!(
-            leases
-                .iter()
-                .any(|key| key.workspace_id == before.workspace_id.as_str()
-                    && key.generation == before.generation.get()
-                    && key.revision == before.revision)
-        );
+        assert!(leased(&installed));
+        assert!(leased(&before));
     }
 
     #[test]
@@ -25946,11 +34729,15 @@ mod analyzer_failure_boundary_tests {
         let settlement = service.hold_next_pack_settlement_for_test();
         hold.release();
         settlement.wait_until_parked();
-        assert!(warm.installed_snapshot.lock().unwrap().is_some());
+        let candidate = Arc::clone(&warm.installed_snapshot.lock().unwrap().as_ref().unwrap().1);
         service.close().unwrap();
         assert!(
-            warm.installed_snapshot.lock().unwrap().is_some(),
+            !candidate.semantic_model_worker_slot().is_closed(),
             "closed settlement installed its candidate"
+        );
+        assert!(
+            warm.installed_snapshot.lock().unwrap().is_none(),
+            "session teardown must release queued candidate snapshot"
         );
         assert!(service.session.read().unwrap().is_none());
         let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
@@ -26014,6 +34801,9 @@ mod analyzer_failure_boundary_tests {
         let app_oid = source.analyzer().indexed_blob_oid(&app).unwrap();
         let other = ProjectFile::new(&root, "other.py");
         let other_oid = source.analyzer().indexed_blob_oid(&other).unwrap();
+        // A manual snapshot cannot backfill blobs after their files are overwritten.
+        SearchToolsService::ensure_workspace_resolution(&source, None, None, "explain_policy")
+            .unwrap();
         let service = SearchToolsService::with_session_state(
             root.clone(),
             Some(session),
@@ -26073,7 +34863,7 @@ mod analyzer_failure_boundary_tests {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|(_, published, _)| Arc::ptr_eq(published, &activated))
+                .is_some_and(|(_, published, _, _)| Arc::ptr_eq(published, &activated))
         );
         assert_eq!(
             brokk_bifrost_core::cache_leases::live_leases(&db).unwrap(),
@@ -26206,7 +34996,7 @@ mod analyzer_failure_boundary_tests {
         let unnamed_edit = "def unnamed(): return 4\n";
         std::fs::write(root.join("other.py"), unnamed_edit).unwrap();
         let db = candidate.persisted_store_path().unwrap();
-        let writer = crate::analyzer::store::AnalyzerStore::open_persistent(&db).unwrap();
+        let writer = crate::analyzer::store::ConcreteAnalyzerStore::open_persistent(&db).unwrap();
         let generation = writer
             .ensure_language_epoch_value("python", "deferred-activation-competing-epoch")
             .unwrap();
@@ -26306,7 +35096,7 @@ mod analyzer_failure_boundary_tests {
         hold.wait_for_worker_parked();
         hold.release();
         settlement.wait_until_parked();
-        warm.wait_for_worker();
+        warm.join_worker_for_test();
         let candidate = Arc::clone(&warm.installed_snapshot.lock().unwrap().as_ref().unwrap().1);
         let selected = selected_python_snapshot(&candidate);
         let app = ProjectFile::new(&root, "app.py");
@@ -26316,11 +35106,11 @@ mod analyzer_failure_boundary_tests {
         std::fs::write(root.join("other.py"), "def unnamed(): return 4\n").unwrap();
         let competing = candidate.update(&BTreeSet::from([app]));
         assert!(selected_python_snapshot(&competing).revision > selected.revision);
-        let generation = source
-            .store()
-            .unwrap()
-            .ensure_language_epoch_value("python", "deferred-activation-competing-epoch")
-            .unwrap();
+        let generation = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            source.store().unwrap().as_ref(),
+        )
+        .ensure_language_epoch_value("python", "deferred-activation-competing-epoch")
+        .unwrap();
         assert!(generation.get() > selected.generation.get());
         let repo = git2::Repository::init(&root).unwrap();
         brokk_bifrost_core::cache_gc::force_gc(
@@ -26342,7 +35132,7 @@ mod analyzer_failure_boundary_tests {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|(_, published, _)| Arc::ptr_eq(published, &candidate));
+            .is_some_and(|(_, published, _, _)| Arc::ptr_eq(published, &candidate));
         assert_eq!(readiness.unwrap()["semantic_packs_ready"], false);
         assert!(
             publication_unchanged,
@@ -26421,9 +35211,9 @@ mod analyzer_failure_boundary_tests {
             StartupIndexWarm::OnDemand,
             &watcher_starter,
             None,
-            StartupPackActivation::Deferred(&|_| {
+            StartupPackActivation::Deferred(&|source| {
                 activation_calls.set(activation_calls.get() + 1);
-                Ok(Arc::new(SemanticPackWarm::settled(None)))
+                Ok(Arc::new(SemanticPackWarm::settled_for(&source, None)))
             }),
         )
         .unwrap();
@@ -26596,6 +35386,55 @@ mod analyzer_failure_boundary_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#14377: stale-store tool retry replaced an explicit private catalog with ambient activation"
+    )]
+    fn stale_store_retry_replays_the_explicit_private_catalog() {
+        let (_temp, root, service) =
+            multi_language_service_with_strategy(UpdateStrategy::WatchFiles);
+        let catalog = Arc::new(SemanticPackCatalog::open_ephemeral(Default::default()).unwrap());
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            approximate_standard_libraries: vec![],
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        service
+            .with_semantic_model_activation(|selection| {
+                assert!(matches!(
+                    selection.acquire_active_semantic_models(
+                        Arc::clone(&catalog),
+                        None,
+                        &request,
+                        &CancellationToken::default()
+                    ),
+                    SemanticModelRuntimeOutcome::Ready { .. }
+                ));
+            })
+            .unwrap();
+        let before = service.analyzer_snapshot().unwrap();
+        make_java_store_stale(&root);
+        let result = service
+            .call_tool_value("get_symbol_locations", json!({"symbols":["Model"]}))
+            .unwrap();
+        assert_eq!(result["locations"][0]["symbol"], "Model");
+        let after = service.analyzer_snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(before.retention_budget().ptr_eq(after.retention_budget()));
+        assert_eq!(
+            after
+                .refresh_selected_catalog_source(None, None)
+                .unwrap()
+                .catalog
+                .root(),
+            catalog.root()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#13570: a delivered watcher edit prevented stale-generation recovery"
     )]
     fn watched_delta_recovers_on_the_next_query_after_generation_cutover() {
@@ -26603,12 +35442,7 @@ mod analyzer_failure_boundary_tests {
         let service = SearchToolsService::new(root.clone()).unwrap();
         service.ensure_ready().unwrap();
         let before = selected_python_snapshot(&service.analyzer_snapshot().unwrap());
-        let writer =
-            crate::analyzer::store::AnalyzerStore::open_persistent(&analyzer_db_path(&root))
-                .unwrap();
-        writer
-            .ensure_language_epoch_value("python", "competing-watched-source-epoch")
-            .unwrap();
+        make_store_stale(&root, "python");
         std::fs::write(root.join("app.py"), "def after_cutover(): return 2\n").unwrap();
         let deadline = Instant::now() + PACK_WARM_TEST_HANG_GUARD;
         while !SearchToolsService::session_watcher_has_pending(
@@ -26731,6 +35565,96 @@ mod analyzer_failure_boundary_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#14696: an incompatible live producer epoch requires exclusive reopen"
+    )]
+    fn live_refresh_refuses_incompatible_epoch_without_installing() {
+        let (_temp, root, service) = multi_language_service();
+        let predecessor = service.analyzer_snapshot().unwrap();
+        let sql = rusqlite::Connection::open(analyzer_db_path(&root)).unwrap();
+        sql.execute(
+            "UPDATE analysis_epochs SET generation=generation+1 WHERE lang='java'",
+            [],
+        )
+        .unwrap();
+        sql.execute(
+            "UPDATE resolution_producer_epochs SET producer_epoch='other-binary' WHERE lang='java'",
+            [],
+        )
+        .unwrap();
+        let error = service.call_tool_value("refresh", json!({})).unwrap_err();
+        assert_eq!(
+            error.workspace_incomplete.unwrap().reason,
+            "exclusive_reopen_required"
+        );
+        assert!(Arc::ptr_eq(
+            &service.analyzer_snapshot().unwrap(),
+            &predecessor
+        ));
+        let epoch: String = sql
+            .query_row(
+                "SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='java'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(epoch, "other-binary");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: same-head refresh must refuse absent or incompatible global producer epochs"
+    )]
+    fn same_head_refresh_refuses_producer_epoch_drift() {
+        use rusqlite::OptionalExtension;
+        for (table, language) in [
+            ("resolution_producer_epochs", "java"),
+            ("semantic_ir_producer_epochs", "java"),
+        ] {
+            for rival in [Some("rival"), None] {
+                let (_temp, root, service) = multi_language_service();
+                let predecessor = service.analyzer_snapshot().unwrap();
+                let sql = rusqlite::Connection::open(analyzer_db_path(&root)).unwrap();
+                let read_epoch = || {
+                    sql.query_row(
+                        &format!("SELECT producer_epoch FROM {table} WHERE lang=?1"),
+                        [language],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .unwrap()
+                };
+                assert!(read_epoch().is_some());
+                if let Some(rival) = rival {
+                    sql.execute(
+                        &format!("UPDATE {table} SET producer_epoch=?2 WHERE lang=?1"),
+                        [language, rival],
+                    )
+                    .unwrap();
+                } else {
+                    sql.execute(&format!("DELETE FROM {table} WHERE lang=?1"), [language])
+                        .unwrap();
+                }
+                predecessor.require_current_source_heads().unwrap();
+                let error = service.call_tool_value("refresh", json!({})).unwrap_err();
+                assert_eq!(
+                    error.code,
+                    SearchToolsServiceErrorCode::WorkspaceUnavailable
+                );
+                assert_eq!(
+                    error.workspace_incomplete_reason(),
+                    Some("exclusive_reopen_required")
+                );
+                assert!(Arc::ptr_eq(
+                    &service.analyzer_snapshot().unwrap(),
+                    &predecessor
+                ));
+                assert_eq!(read_epoch().as_deref(), rival);
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#13570: explicit refresh reused a stale store generation for a scoped manual session"
     )]
     fn explicit_refresh_recaptures_generation_without_widening_scope() {
@@ -26777,11 +35701,11 @@ mod analyzer_failure_boundary_tests {
         assert!(selected.generation.get() > old.generation.get());
         assert_eq!(
             selected.generation,
-            snapshot
-                .store()
-                .unwrap()
-                .current_generation("java")
-                .unwrap()
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                snapshot.store().unwrap().as_ref()
+            )
+            .current_generation("java")
+            .unwrap()
         );
         assert_ne!(
             selected.workspace_id,
@@ -26823,6 +35747,9 @@ mod analyzer_failure_boundary_tests {
     /// content, and the caller sees no error (#13570). The session pins its
     /// current revision, so the pins are dropped to stand in for an analyzer
     /// that does not hold them.
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17733: a watcher delta applied at a retired revision built a poisoned successor"
+    )]
     #[test]
     fn a_retired_revision_reloads_the_session_and_answers_the_new_content() {
         if super::client_roots_tests::ran_in_default_cache_child(
@@ -26876,6 +35803,68 @@ mod analyzer_failure_boundary_tests {
         assert!(
             functions.iter().any(|hit| hit["symbol"] == "retired.added"),
             "{answer:#}"
+        );
+    }
+
+    /// A delta can arrive for a session whose revision was retired by another
+    /// writer even though the analysis generation did not rotate. The delta
+    /// must be refused before it is consumed: building a successor at the
+    /// retired revision fails partway, poisons its listing state, and only the
+    /// later publication failure asks the session to reload (#17733).
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17733: a watcher delta applied at a retired revision built a poisoned successor"
+    )]
+    #[test]
+    fn retired_watcher_delta_is_refused_before_consumption() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"retired\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn one() {}\n").unwrap();
+        let service = SearchToolsService::new(root.clone()).unwrap();
+        let previous = service.analyzer_snapshot().unwrap();
+        let db = previous.persisted_store_path().unwrap();
+        let file = ProjectFile::new(root.clone(), "src/lib.rs");
+        {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            session.current_pins.clear();
+            session.fence_pins.clear();
+            // A delivered edit stands in for the watcher delta a query would
+            // apply next.
+            session.pending_changes.files.insert(file.clone());
+        }
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn one() {}\npub fn added() {}\n",
+        )
+        .unwrap();
+        drop(
+            brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer::build_persisted(
+                Arc::new(FilesystemProject::new(root.clone()).unwrap()),
+                AnalyzerConfig::default(),
+            )
+            .unwrap(),
+        );
+        let repo = git2::Repository::init(&root).unwrap();
+        brokk_bifrost_core::cache_gc::force_gc(&db, &repo, &root).unwrap();
+
+        let error = {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            SearchToolsService::apply_watcher_delta(session, None).unwrap_err()
+        };
+        assert!(error.is_stale_analyzer_generation(), "{error:?}");
+        let guard = service.session.read().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&session.snapshot, &previous));
+        assert!(
+            session.pending_changes.files.contains(&file),
+            "the refused delivery must survive for the rebuild"
         );
     }
 
@@ -26947,7 +35936,7 @@ mod analyzer_failure_boundary_tests {
         let scope = WorkspaceQueryScope::new(
             Arc::new(workspace.0),
             document_root,
-            SessionPackActivation::Settled(None),
+            SessionPackActivation::Settled,
         );
 
         let service = SearchToolsService::new_manual_ephemeral(root).unwrap();
@@ -26993,6 +35982,47 @@ mod analyzer_failure_boundary_tests {
                 "opting in narrowed {dimension:?}"
             );
         }
+    }
+
+    #[test]
+    fn query_code_wire_accepts_large_limits_and_reports_output_refusal() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let source = (0..1100)
+            .map(|i| format!("def function_{i}():\n    return {i}\n"))
+            .collect::<String>();
+        std::fs::write(temp.path().join("many.py"), source).unwrap();
+        let service =
+            SearchToolsService::new_manual_ephemeral(temp.path().canonicalize().unwrap()).unwrap();
+        let query = json!({"schema_version": 1, "languages": ["python"],
+            "match": {"kind": "function"}, "limit": 1100});
+        let answer = service
+            .call_tool_value("query_code", query.clone())
+            .unwrap();
+        assert_eq!(
+            answer["results"].as_array().unwrap().len(),
+            1100,
+            "{answer}"
+        );
+        TEST_RENDERED_OUTPUT_CAP.with(|cap| cap.set(Some(1)));
+        let answer = service.call_tool_value("query_code", query);
+        TEST_RENDERED_OUTPUT_CAP.with(|cap| cap.set(None));
+        let answer = answer.unwrap();
+        assert_eq!(answer["truncated"], true, "{answer}");
+        assert!(
+            answer["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "pipeline_budget_exhausted" && d["impact"] == "incomplete"),
+            "{answer}"
+        );
+        let text = answer.to_string();
+        assert!(
+            text.contains("Rendered output limit exceeded: attempted")
+                && text.contains("of 1 bytes live"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -27059,6 +36089,158 @@ mod analyzer_failure_boundary_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#15918: a repaired symbol-source retry inherited the discarded attempt's read gap"
+    )]
+    fn symbol_sources_retry_owns_the_returned_attempts_completion() {
+        use crate::analyzer::QueryReadIncomplete;
+        let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            approximate_standard_libraries: vec![],
+            evidence: vec![],
+            controls: vec![],
+            limits: Default::default(),
+        };
+        let activate = |workspace: &WorkspaceAnalyzer| {
+            assert!(matches!(
+                crate::analyzer::semantic_model::acquire_active_semantic_models(
+                    workspace.analyzer(),
+                    &catalog,
+                    None,
+                    &request,
+                    &CancellationToken::default(),
+                ),
+                SemanticModelRuntimeOutcome::Ready { .. }
+            ));
+        };
+        for still_gapped in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            std::fs::create_dir_all(root.join("src/harness")).unwrap();
+            std::fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"gap_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            std::fs::write(root.join("src/lib.rs"), "pub mod harness;\n").unwrap();
+            std::fs::write(root.join("src/harness.rs"), "pub fn busy() {}\n").unwrap();
+            std::fs::write(root.join("src/harness/mod.rs"), "pub fn busy() {}\n").unwrap();
+            let (_, workspace) = build_ephemeral_workspace(
+                root.clone(),
+                None,
+                &HostActivationContext::library_none(),
+            )
+            .unwrap();
+            activate(&workspace.0);
+            let document_root = Arc::new(WorkspaceRoot::open(&root).unwrap());
+            let initial = WorkspaceQueryScope::new(
+                Arc::new(workspace.0),
+                document_root,
+                SessionPackActivation::Settled,
+            );
+            let params = SymbolLookupParams {
+                symbols: vec!["gap_probe.harness.busy".into()],
+            };
+            let first = get_symbol_sources_with_source_budget(
+                initial.enter().analyzer(),
+                params.clone(),
+                GET_SYMBOL_SOURCES_RESPONSE_BUDGET_BYTES,
+                None,
+            )
+            .unwrap();
+            assert!(!first.complete);
+            assert!(initial.context.read_completion().is_err());
+            assert!(initial.unacknowledged_store_error().is_none());
+            if !still_gapped {
+                std::fs::remove_file(root.join("src/harness/mod.rs")).unwrap();
+            }
+            let (_, refreshed) =
+                build_ephemeral_workspace(root, None, &HostActivationContext::library_none())
+                    .unwrap();
+            activate(&refreshed.0);
+            let retry = initial.retry_scope_snapshot(Arc::new(refreshed.0), None);
+            assert!(retry.context.read_completion().is_ok());
+            let result = get_symbol_sources_with_source_budget(
+                retry.enter().analyzer(),
+                params,
+                GET_SYMBOL_SOURCES_RESPONSE_BUDGET_BYTES,
+                None,
+            )
+            .unwrap();
+            assert_eq!(result.complete, !still_gapped);
+            if still_gapped {
+                assert!(matches!(
+                    retry.context.read_completion(),
+                    Err(QueryReadIncomplete::ProofStopped { .. })
+                ));
+            }
+            let output = SearchToolsService::checked_symbol_sources_output(
+                &retry,
+                result,
+                RenderOptions::default(),
+                None,
+            );
+            let output = retry.finish("get_symbol_sources", output).unwrap();
+            let ToolOutput::Structured { structured, .. } = output else {
+                panic!("structured sources")
+            };
+            assert_eq!(structured["complete"], json!(!still_gapped));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15918: retry completion must retain fatal errors and inherited deadline identity"
+    )]
+    fn symbol_sources_retry_retains_request_errors_and_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("Model.java"), "class Model {}\n").unwrap();
+        let (_, workspace) =
+            build_ephemeral_workspace(root.clone(), None, &HostActivationContext::library_none())
+                .unwrap();
+        let source = Arc::new(workspace.0);
+        let document_root = Arc::new(WorkspaceRoot::open(&root).unwrap());
+        for error_in_retry in [false, true] {
+            let token = CancellationToken::default().with_timeout(Duration::ZERO);
+            assert!(token.is_cancelled());
+            let initial = WorkspaceQueryScope::with_context(
+                Arc::clone(&source),
+                Arc::clone(&document_root),
+                SessionPackActivation::Settled,
+                Arc::new(crate::analyzer::AnalyzerQueryContext::with_cancellation(
+                    token,
+                )),
+            );
+            let outer = {
+                let entry = initial.enter();
+                let scope = crate::analyzer::AnalyzerQueryScope::new(entry.analyzer());
+                scope.outer_request()
+            };
+            let retry = initial.retry_scope_snapshot(Arc::clone(&source), None);
+            {
+                let entry = retry.enter();
+                let scope = crate::analyzer::AnalyzerQueryScope::new(entry.analyzer());
+                assert!(Arc::ptr_eq(&outer, &scope.outer_request()));
+                let active = crate::analyzer::i_analyzer::current_query_cancellation().unwrap();
+                assert!(active.is_cancelled() && active.is_timed_out());
+            }
+            let owner = if error_in_retry {
+                &retry.context
+            } else {
+                &initial.context
+            };
+            owner.record_store_error(StoreError::new("unacknowledged retry failure"));
+            assert!(retry.unacknowledged_store_error().is_some());
+            let error = retry.finish("get_symbol_sources", Ok(())).unwrap_err();
+            assert!(error.message.contains("unacknowledged retry failure"));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#847: a handler error must retain precedence over a recorded store failure"
     )]
     fn query_finish_preserves_handler_error_over_recorded_store_failure() {
@@ -27072,7 +36254,7 @@ mod analyzer_failure_boundary_tests {
         let scope = WorkspaceQueryScope::new(
             Arc::new(workspace.0),
             document_root,
-            SessionPackActivation::Settled(None),
+            SessionPackActivation::Settled,
         );
         scope
             .context
@@ -27084,6 +36266,42 @@ mod analyzer_failure_boundary_tests {
         let error = scope.finish("test_operation", result).unwrap_err();
         assert_eq!(error.code, SearchToolsServiceErrorCode::InvalidParams);
         assert_eq!(error.message, "original handler failure");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15918: a listing failure recorded as an unacknowledged store error tripped the read-completion assertion before the request failed closed"
+    )]
+    fn read_completion_enforcement_leaves_an_unacknowledged_store_error_to_finish() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("Model.java"), "class Model {}\n").unwrap();
+        let (_project, workspace) =
+            build_ephemeral_workspace(root, None, &HostActivationContext::library_none()).unwrap();
+        let document_root =
+            Arc::new(WorkspaceRoot::open(workspace.analyzer().project().root()).unwrap());
+        let scope = WorkspaceQueryScope::new(
+            Arc::new(workspace.0),
+            document_root,
+            SessionPackActivation::Settled,
+        );
+        scope
+            .context
+            .record_store_error(StoreError::new("injected listing failure"));
+
+        let mut result = crate::searchtools::SkimFilesResult {
+            truncated: false,
+            total_files: 0,
+            files: Vec::new(),
+            note: None,
+            ambiguous_paths: Vec::new(),
+            complete: true,
+            incomplete_reason: None,
+        };
+        scope.enforce_read_completion(&mut result, None);
+        assert!(result.complete, "finish owns this failure, not the result");
+        let error = scope.finish("test_operation", Ok(())).unwrap_err();
+        assert!(error.message.contains("injected listing failure"));
     }
 
     #[test]
@@ -27323,7 +36541,10 @@ public partial class MudDialogContainer
     fn watching_service_without_watcher(root: PathBuf) -> SearchToolsService {
         let (project, workspace) =
             build_ephemeral_workspace(root, None, &HostActivationContext::library_none()).unwrap();
+        let workspace = Arc::new(workspace.0);
+        let semantic_packs = Arc::new(SemanticPackWarm::lazy_manual(Arc::clone(&workspace)));
         let service = SearchToolsService {
+            activation_roots: vec![project.root().to_path_buf()],
             retention_budget: brokk_bifrost_core::retention_budget::RetentionBudget::new(
                 AnalyzerConfig::default().retention_budget_bytes(),
             ),
@@ -27333,28 +36554,14 @@ public partial class MudDialogContainer
                 None,
                 WorkspaceBuild::Installed,
             )),
-            session: Arc::new(RwLock::new(Some(WorkspaceSession {
-                snapshot_publications: 0,
-                snapshot: Arc::new(workspace.0),
-                revision: None,
-                records_revisions: false,
-                document_root: Arc::new(WorkspaceRoot::open(project.root()).unwrap()),
-                semantic_packs: Arc::new(SemanticPackWarm::settled(None)),
-                retired_pack_warms: Vec::new(),
-                refresh: PackRefresh::Idle,
-                recovering_pack_install: false,
-                pack_candidate_lost_generation: false,
-                pack_settler: None,
-                pack_install_failure: None,
-                watcher: SessionWatcher::Disabled,
-                usage_index_warm: None,
-                hosted_jvm_refresh: None,
-                index_warmer: IndexWarmer::new(),
-                fence_pins: Vec::new(),
-                current_pins: Vec::new(),
-                pending_changes: Default::default(),
-                lifetime: None,
-            }))),
+            session: Arc::new(RwLock::new(SessionBinding::initial(WorkspaceSession::new(
+                workspace,
+                false,
+                Arc::new(WorkspaceRoot::open(project.root()).unwrap()),
+                semantic_packs,
+                SessionWatcher::Disabled,
+                None,
+            )))),
             retired_sessions: Mutex::new(Default::default()),
             lifetimes: Arc::new(Default::default()),
             workspace_generation: AtomicU64::new(1),
@@ -27366,6 +36573,8 @@ public partial class MudDialogContainer
             update_strategy: UpdateStrategy::WatchFiles,
             startup_index_warm: StartupIndexWarm::OnDemand,
             hosted_resident: brokk_bifrost_core::hosted_resident::enabled(),
+            advertises_semantic_tools: true,
+            advertises_resolution_tools: true,
             watcher_starter: production_watcher_starter(),
             diff_snapshot_object_dir: None,
             diff_scoring: DiffScoringSession::default(),
@@ -27387,7 +36596,10 @@ public partial class MudDialogContainer
                 .lifetimes
                 .reserve(bound.root.clone(), service.workspace_generation())
                 .unwrap();
-            session.as_mut().unwrap().lifetime = Some(Arc::clone(&lifetime));
+            let session = session.as_mut().unwrap();
+            let initial = Arc::clone(&session.snapshot);
+            session.install_snapshot(initial).unwrap();
+            session.lifetime = Some(Arc::clone(&lifetime));
             bound.lifetime = Some(lifetime);
         }
         service
@@ -27706,6 +36918,71 @@ mod client_roots_tests {
     use git2::{Repository, Signature};
     use serde_json::json;
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18292: activation must check the canonical workspace before discovery"
+    )]
+    fn activation_canonical_workspace_stays_under_approved_root() {
+        let approved = Path::new(r"\\server\share\repo");
+        assert_eq!(
+            admit_resolved_workspace(
+                r"\\server\share\repo\child",
+                r"\\?\UNC\server\share\repo\child",
+                approved
+            ),
+            Ok(true)
+        );
+        for canonical in [
+            r"\\server\share\outside",
+            r"\\other\share\repo",
+            r"\\.\UNC\server\share\repo",
+        ] {
+            assert!(
+                admit_resolved_workspace(r"\\server\share\repo\child", canonical, approved)
+                    .is_err(),
+                "{canonical}"
+            );
+        }
+        assert!(
+            admit_resolved_workspace(r"C:\repo", r"\\server\share\repo", Path::new("")).is_err()
+        );
+        assert_eq!(
+            admit_resolved_workspace(r"C:\repo", r"C:\repo", Path::new("")),
+            Ok(false)
+        );
+        assert_eq!(
+            admit_resolved_workspace(r"C:\repo", r"\\?\C:\repo", Path::new("")),
+            Ok(false)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18292: repeated Unix root separators remain local during activation"
+    )]
+    fn activation_unix_repeated_root_separators_are_local() {
+        for path in ["//tmp/x", "///tmp/x"] {
+            assert_eq!(
+                admit_resolved_workspace(path, path, Path::new("/tmp")),
+                Ok(false)
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18292: activation must refuse unapproved UNC before filesystem access"
+    )]
+    fn activation_unc_refused_before_probe() {
+        let service = SearchToolsService::new_unbound_manual();
+        crate::mcp_common::FAIL_PATH_PROBE.with(|fail| fail.set(true));
+        let result =
+            service.handle_activate_workspace(json!({"workspace_path": r"\\attacker\share\repo"}));
+        crate::mcp_common::FAIL_PATH_PROBE.with(|fail| fail.set(false));
+        assert!(result.is_err());
+    }
+
     /// The cache-path checks below assert the default in-root placement,
     /// which `BIFROST_CACHE_ROOT` and `BIFROST_CACHE_DIR` override. Changing
     /// this process's environment would race with every other test in the
@@ -27778,7 +37055,7 @@ mod client_roots_tests {
     }
 
     fn make_cache_gc_due(root: &Path) -> PathBuf {
-        let store = crate::analyzer::store::AnalyzerStore::open_for_workspace(
+        let store = crate::analyzer::store::ConcreteAnalyzerStore::open_for_workspace(
             root,
             &brokk_bifrost_core::retention_budget::RetentionBudget::new(1024 * 1024 * 1024),
         )
@@ -28263,6 +37540,247 @@ mod search_symbols_cancellation_tests {
     use serde_json::json;
 
     #[test]
+    fn hosted_go_resolution_is_installed_before_publishing_read_only_view() {
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionEnsureOutcome;
+        let fixture = brokk_bifrost_analysis::inline_project::InlineTestProject::new()
+            .file("go.mod", "module example.test/hosted\n\ngo 1.22\n")
+            .file(
+                "a.go",
+                "package hosted\nfunc Target() {}\nfunc Caller() { Target() }\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_persisted(fixture.project_dyn(), AnalyzerConfig::default())
+                .unwrap();
+        let token = CancellationToken::new();
+        let before = workspace.pin_current_view(&token).unwrap();
+        assert!(matches!(
+            before
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Go], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+        install_hosted_resolution(&workspace, true, &token).unwrap();
+        let after = workspace.pin_current_view(&token).unwrap();
+        let stamp = workspace.store().unwrap().publication_stamp();
+        assert!(matches!(
+            after
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Go], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::Ready(_)
+        ));
+        assert_eq!(stamp, workspace.store().unwrap().publication_stamp());
+    }
+
+    #[test]
+    fn hosted_python_resolution_is_installed_before_publishing_read_only_view() {
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionEnsureOutcome;
+        let fixture = brokk_bifrost_analysis::inline_project::InlineTestProject::with_language(
+            Language::Python,
+        )
+        .file("app.py", "def target(): pass\ndef caller(): target()\n")
+        .build();
+        let workspace =
+            WorkspaceAnalyzer::build_persisted(fixture.project_dyn(), AnalyzerConfig::default())
+                .unwrap();
+        let token = CancellationToken::new();
+        let before = workspace.pin_current_view(&token).unwrap();
+        assert!(matches!(
+            before
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Python], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+        install_hosted_resolution(&workspace, false, &token).unwrap();
+        assert!(matches!(
+            before
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Python], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+        install_hosted_resolution(&workspace, true, &token).unwrap();
+        let after = workspace.pin_current_view(&token).unwrap();
+        let stamp = workspace.store().unwrap().publication_stamp();
+        assert!(matches!(
+            after
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Python], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::Ready(_)
+        ));
+        assert_eq!(stamp, workspace.store().unwrap().publication_stamp());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "7c9631155f92: invalid flow points must not prepare resolution"
+    )]
+    fn flow_query_invalid_points_leave_java_resolution_cold() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("A.java"), "class A { void f() {} }\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        let workspace = service.analyzer_snapshot().unwrap();
+        let concrete = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let count = || {
+            concrete.conn.execute(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM resolution_fragment_interiors",
+                    [],
+                    |row| row.get::<_, usize>(0),
+                )
+                .unwrap()
+            })
+        };
+        assert_eq!(count(), 0);
+        let error = service
+            .call_tool_output(
+                "flow_query",
+                json!({"question":"value_flow","from":[],"to":[]}),
+                RenderOptions::default(),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::InvalidParams);
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "24017b09ad6a: hosted relevance lost typed preparation and scans lost cancellation"
+    )]
+    fn hosted_resolution_preparation_preserves_errors_and_scan_cancellation() {
+        const CHILD: &str = "BIFROST_R7_HOSTED_RESOLUTION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "searchtools_service::search_symbols_cancellation_tests::hosted_resolution_preparation_preserves_errors_and_scan_cancellation", "--nocapture"])
+                .env(CHILD, "1").env_remove(brokk_bifrost_core::hosted_resident::ENV).output().unwrap();
+            assert!(
+                output.status.success(),
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("A.java"),
+            "class A { void target() {} void caller() { target(); } }\n",
+        )
+        .unwrap();
+        let service = SearchToolsService::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(root, HostActivationContext::library_none(), false, false).unwrap();
+        service.ensure_ready().unwrap();
+        let workspace = service.analyzer_snapshot().unwrap();
+        let store = workspace.store().unwrap().clone();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let count = || {
+            concrete.conn.execute(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM resolution_fragment_interiors",
+                    [],
+                    |row| row.get::<_, usize>(0),
+                )
+                .unwrap()
+            })
+        };
+        assert_eq!(count(), 0);
+        let invalid = service
+            .call_tool_output(
+                "most_relevant_files",
+                json!({"seed_file_paths":["A.java"], "seed_weights":[]}),
+                RenderOptions::default(),
+            )
+            .unwrap_err();
+        assert_eq!(invalid.code, SearchToolsServiceErrorCode::InvalidParams);
+        assert_eq!(count(), 0);
+        let missing = service
+            .call_tool_output(
+                "most_relevant_files",
+                json!({"seed_file_paths":["A.java"], "limit":10}),
+                RenderOptions::default(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            missing
+                .workspace_incomplete
+                .as_ref()
+                .map(|reason| reason.reason),
+            Some("resolution_not_prepared"),
+            "{missing:?}"
+        );
+        assert_eq!(count(), 0);
+        let ready = CancellationToken::new();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages_writable(&[Language::Java], &ready, &ready)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
+        {
+            let cancellation = CancellationToken::new();
+            let gate_token = cancellation.clone();
+            let _gate =
+                brokk_bifrost_analysis::analyzer::resolution_backfill::test_verify_gate::pause(
+                    &store,
+                    move || gate_token.cancel(),
+                );
+            let output = service
+                .call_tool_output_with_cancellation(
+                    "most_relevant_files",
+                    json!({"seed_file_paths":["A.java"], "limit":10}),
+                    RenderOptions::default(),
+                    Some(&cancellation),
+                )
+                .unwrap()
+                .into_value();
+            assert!(cancellation.is_cancelled(), "verification gate must run");
+            assert_eq!(output["complete"], false, "{output:#}");
+            assert_eq!(output["incomplete_reason"], "cancelled", "{output:#}");
+        }
+        for (tool, arguments, kind) in [
+            (
+                "scan_usages_by_reference",
+                json!({"symbols":["target"]}),
+                "symbol",
+            ),
+            (
+                "scan_usages_by_location",
+                json!({"targets":[{"path":"A.java","line":1,"column":16}]}),
+                "target",
+            ),
+        ] {
+            let cancellation = CancellationToken::new();
+            let gate_token = cancellation.clone();
+            let _gate =
+                brokk_bifrost_analysis::analyzer::resolution_backfill::test_verify_gate::pause(
+                    &store,
+                    move || gate_token.cancel(),
+                );
+            let output = service
+                .call_tool_output_with_cancellation(
+                    tool,
+                    arguments,
+                    RenderOptions::default(),
+                    Some(&cancellation),
+                )
+                .unwrap()
+                .into_value();
+            assert!(cancellation.is_cancelled(), "verification gate must run");
+            assert_cancelled_scan_result(&output, kind, 1);
+        }
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#13331: pre-cancelled queries must stop before acquiring a scope"
     )]
@@ -28313,6 +37831,7 @@ mod search_symbols_cancellation_tests {
         )
         .unwrap();
         let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        drop(service.analyzer_snapshot().unwrap());
         // Cancel after acquiring the scope, preserving execution's partial result.
         let cancellation = CancellationToken::cancel_after_checks_for_test(5);
 
@@ -28349,6 +37868,7 @@ mod search_symbols_cancellation_tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("lib.rs"), "pub fn target() {}\n").unwrap();
         let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        drop(service.analyzer_snapshot().unwrap());
         // Cancel after acquiring the scope, preserving execution's partial result.
         let cancellation = CancellationToken::cancel_after_checks_for_test(5);
 
@@ -28387,6 +37907,7 @@ mod search_symbols_cancellation_tests {
         )
         .unwrap();
         let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        drop(service.analyzer_snapshot().unwrap());
         let cancellation = CancellationToken::cancel_after_checks_for_test(8);
 
         let output = service
@@ -28446,6 +37967,7 @@ mod search_symbols_cancellation_tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("lib.rs"), "pub fn target() {}\n").unwrap();
         let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        drop(service.analyzer_snapshot().unwrap());
 
         for (tool, arguments, input_kind, count) in [
             (
@@ -28790,7 +38312,9 @@ mod maintenance_read_tests {
         let ledger = Arc::new(ReadLedger::new());
         let scope = AnalyzerQueryScope::with_read_ledger(observer.analyzer(), Arc::clone(&ledger));
         let file = ProjectFile::new(root.clone(), "Factory.java");
-        assert!(!project.has_overlay(&file));
+        project
+            .read_source(&file)
+            .expect("record a project source read");
         let expected = ledger.keys();
         let fallbacks = read_attribution_fallback_count();
         assert!(
@@ -28899,7 +38423,9 @@ mod maintenance_read_tests {
                 .is_empty()
         );
         let (_, reads) = capture_query_reads(observer.analyzer(), || {
-            assert!(!project.has_overlay(changed.first().unwrap()));
+            project
+                .read_source(changed.first().unwrap())
+                .expect("record a project source read");
         });
         assert!(
             !reads.keys().is_empty(),
@@ -28997,6 +38523,71 @@ mod recorded_revision_tests {
         service
     }
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12889: update maintenance re-listed the workspace once per consumer"
+    )]
+    fn update_paths_shares_one_walk_with_multilanguage_maintenance() {
+        use brokk_bifrost_analysis::analyzer::MultiAnalyzer;
+        use brokk_bifrost_core::analyzer::project_reads::measure_workspace_walks;
+
+        let (_temp, root, _environment, repo) = committed_workspace();
+        std::fs::write(root.join("header.h"), "int value();\n").unwrap();
+        std::fs::write(
+            root.join("file.c"),
+            "#include \"header.h\"\nint c_value() { return value(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("file.cpp"),
+            "#include \"header.h\"\nint value() { return 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("app.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n").unwrap();
+        std::fs::write(root.join("App.cs"), "class App { int Value() => 1; }\n").unwrap();
+        commit_all(&repo, "mixed sources");
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let mut config = AnalyzerConfig::default();
+        config.jvm.standard_library_discovery.discover_java_home = false;
+        config.jvm.dependency_discovery.mode =
+            brokk_bifrost_core::analyzer::config::JvmDependencyDiscoveryMode::Disabled;
+        let service =
+            SearchToolsService::new_manual_ephemeral_footgun_for_project(project.clone(), config)
+                .unwrap();
+        std::fs::write(
+            root.join("file.cpp"),
+            "#include \"header.h\"\nint value() { return 2; }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("App.cs"), "class App { int Value() => 2; }\n").unwrap();
+        age_ignore_test_inputs(&root);
+        let seen = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let observed_languages = Arc::clone(&seen);
+        let (result, walks) = measure_workspace_walks(&root, || {
+            // The ordered-update helper runs its closure on a fresh rayon pool.
+            // Carry the measuring context so the update's own one walk remains
+            // attributable, exactly as a production pool dispatch does.
+            let carried = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
+            let service = &service;
+            MultiAnalyzer::with_ordered_delegate_updates_for_test(
+                move |language| {
+                    observed_languages.lock().unwrap().insert(language);
+                },
+                move || {
+                    carried.run(|| {
+                        service.call_tool_value(
+                            "update_paths",
+                            json!({"paths": ["file.cpp", "App.cs"]}),
+                        )
+                    })
+                },
+            )
+        });
+        result.unwrap();
+        assert!(BTreeSet::from([Language::Cpp, Language::CSharp]).is_subset(&seen.lock().unwrap()));
+        assert_eq!(walks, 1);
+    }
+
     fn recorded(service: &SearchToolsService) -> Option<crate::revision_record::RecordedRevision> {
         service
             .session
@@ -29006,6 +38597,739 @@ mod recorded_revision_tests {
             .unwrap()
             .revision
             .clone()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: a delegate SQLite Busy refuses publication and a scoped retry keeps the source roster"
+    )]
+    fn busy_delegate_preserves_installed_snapshot_and_retries() {
+        let (_temp, root, _environment, repo) = committed_workspace();
+        std::fs::write(root.join("module.py"), "def before(): return 1\n").unwrap();
+        commit_all(&repo, "add Python");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        let predecessor = service.analyzer_snapshot().unwrap();
+        let file = ProjectFile::new(&root, "module.py");
+        let predecessor_oid = predecessor.analyzer().indexed_blob_oid(&file).unwrap();
+        let predecessor_record = recorded(&service).expect("healthy revision record");
+        let store = predecessor.store().unwrap();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .execute_selection_publication(|conn| conn.busy_timeout(std::time::Duration::ZERO))
+            .unwrap();
+        let blocker = rusqlite::Connection::open(store.db_path().unwrap()).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::fs::write(root.join("module.py"), "def after(): return 2\n").unwrap();
+
+        let error = service
+            .call_tool_value("update_paths", json!({"paths": ["module.py"]}))
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            SearchToolsServiceErrorCode::WorkspaceUnavailable
+        );
+        let incomplete = error.workspace_incomplete.unwrap();
+        assert_eq!(incomplete.reason, "busy");
+        assert_eq!(incomplete.retryable, Some(true));
+        assert!(Arc::ptr_eq(
+            &service.analyzer_snapshot().unwrap(),
+            &predecessor
+        ));
+        assert_eq!(
+            recorded(&service).unwrap().commit,
+            predecessor_record.commit
+        );
+
+        assert_eq!(
+            predecessor.analyzer().indexed_blob_oid(&file),
+            Some(predecessor_oid)
+        );
+
+        blocker.execute_batch("ROLLBACK").unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["module.py"]}))
+            .unwrap();
+        let successor = service.analyzer_snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&successor, &predecessor));
+        successor.require_expected_source_roster().unwrap();
+        assert!(successor.analyzer().languages().contains(&Language::Python));
+        assert!(successor.analyzer().languages().contains(&Language::Java));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: dropped languages can rejoin an existing durable workspace"
+    )]
+    fn dropped_language_rejoins_through_update_paths_and_refresh() {
+        let (_temp, root, _environment, repo) = committed_workspace();
+        let path = root.join("module.py");
+        std::fs::write(&path, "def before(): return 1\n").unwrap();
+        commit_all(&repo, "add Python");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        for (command, name) in [
+            ("update_paths", "rejoined_by_path"),
+            ("refresh", "rejoined_by_refresh"),
+        ] {
+            std::fs::remove_file(&path).unwrap();
+            age_ignore_test_inputs(&root);
+            service.call_tool_value("refresh", json!({})).unwrap();
+            assert!(
+                !service
+                    .analyzer_snapshot()
+                    .unwrap()
+                    .analyzer()
+                    .languages()
+                    .contains(&Language::Python)
+            );
+            std::fs::write(&path, format!("def {name}(): return 2\n")).unwrap();
+            age_ignore_test_inputs(&root);
+            let args = if command == "refresh" {
+                json!({})
+            } else {
+                json!({"paths":["module.py"]})
+            };
+            service.call_tool_value(command, args).unwrap();
+            let answer = service
+                .call_tool_value("search_symbols", json!({"patterns":[name]}))
+                .unwrap();
+            assert_eq!(answer["total_files"], 1, "{answer:#}");
+            assert_eq!(answer["files"][0]["path"], "module.py", "{answer:#}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: a query consumes a successful manual Busy recovery exactly once"
+    )]
+    fn query_clears_recovered_disabled_watcher_paths() {
+        let (_temp, root, _environment, repo) = committed_workspace();
+        std::fs::write(root.join("module.py"), "def before(): return 1\n").unwrap();
+        commit_all(&repo, "add Python");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        let predecessor = service.analyzer_snapshot().unwrap();
+        let store = predecessor.store().unwrap();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .execute_selection_publication(|conn| conn.busy_timeout(Duration::ZERO))
+            .unwrap();
+        let blocker = rusqlite::Connection::open(store.db_path().unwrap()).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::fs::write(root.join("module.py"), "def recovered(): return 2\n").unwrap();
+        let error = service
+            .call_tool_value("update_paths", json!({"paths":["module.py"]}))
+            .unwrap_err();
+        assert_eq!(error.workspace_incomplete_reason(), Some("busy"));
+        blocker.execute_batch("ROLLBACK").unwrap();
+
+        let query = || {
+            service
+                .call_tool_value("search_symbols", json!({"patterns":["recovered"]}))
+                .unwrap()
+        };
+        assert_eq!(query()["total_files"], 1);
+        let (installed, source_fence) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(session.pending_changes.files.is_empty());
+            (
+                Arc::clone(&session.snapshot),
+                session.source_fence_generation,
+            )
+        };
+        assert!(!Arc::ptr_eq(&installed, &predecessor));
+        assert_eq!(query()["total_files"], 1);
+        service.analyzer_snapshot().unwrap();
+        // A same-source pack activation may replace the snapshot Arc while the
+        // query settles it. The recovery is consumed exactly once when no new
+        // source fence is published.
+        let guard = service.session.read().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert!(session.pending_changes.is_empty());
+        assert_eq!(
+            session.source_fence_generation, source_fence,
+            "the second query must not publish a new source snapshot"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: a manual directory update deferred by Busy must retry as a full refresh"
+    )]
+    fn query_retries_failed_directory_update_with_full_refresh() {
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::full_update_count_for_test;
+
+        let (_temp, root, _environment, repo) = committed_workspace();
+        std::fs::create_dir(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/module.py"), "def before(): return 1\n").unwrap();
+        commit_all(&repo, "add Python subdirectory");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        let predecessor = service.analyzer_snapshot().unwrap();
+        let store = predecessor.store().unwrap();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .execute_selection_publication(|conn| conn.busy_timeout(Duration::ZERO))
+            .unwrap();
+        let blocker = rusqlite::Connection::open(store.db_path().unwrap()).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::fs::write(root.join("pkg/module.py"), "def recovered(): return 2\n").unwrap();
+        let error = service
+            .call_tool_value("update_paths", json!({"paths":["pkg"]}))
+            .unwrap_err();
+        assert_eq!(error.workspace_incomplete_reason(), Some("busy"));
+        {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(matches!(session.watcher, SessionWatcher::Disabled));
+            assert!(session.pending_changes.requires_full_refresh);
+            assert!(
+                session
+                    .pending_changes
+                    .files
+                    .contains(&ProjectFile::new(&root, "pkg"))
+            );
+            assert!(Arc::ptr_eq(&session.snapshot, &predecessor));
+        }
+        blocker.execute_batch("ROLLBACK").unwrap();
+
+        let before = full_update_count_for_test(&root);
+        let query = || {
+            service
+                .call_tool_value("search_symbols", json!({"patterns":["recovered"]}))
+                .unwrap()
+        };
+        assert_eq!(query()["total_files"], 1);
+        let rebuilt = full_update_count_for_test(&root);
+        assert!(rebuilt > before);
+        let (installed, source_fence) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(session.pending_changes.is_empty());
+            (
+                Arc::clone(&session.snapshot),
+                session.source_fence_generation,
+            )
+        };
+        assert!(!Arc::ptr_eq(&installed, &predecessor));
+        assert_eq!(query()["total_files"], 1);
+        assert_eq!(full_update_count_for_test(&root), rebuilt);
+        service.analyzer_snapshot().unwrap();
+        // A same-source pack activation may replace the snapshot Arc while the
+        // query settles it. The Busy recovery is consumed exactly once when no
+        // new source fence is published.
+        let guard = service.session.read().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert!(session.pending_changes.is_empty());
+        assert_eq!(
+            session.source_fence_generation, source_fence,
+            "the second query must not publish a new source snapshot"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: an empty update_paths filters an already indexed watcher event"
+    )]
+    fn empty_update_paths_filters_active_watcher_duplicate() {
+        let (_temp, root, _environment, _repo) = committed_workspace();
+        let service = service(&root);
+        let before = service.analyzer_snapshot().unwrap();
+        {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            session.watcher =
+                SessionWatcher::Active(Box::new(ProjectChangeWatcher::accumulator_for_tests()));
+            session
+                .pending_changes
+                .files
+                .insert(ProjectFile::new(&root, "Left.java"));
+        }
+        assert_eq!(
+            service
+                .call_tool_value("update_paths", json!({"paths":[]}))
+                .unwrap(),
+            json!({"applied_paths":[]})
+        );
+        let guard = service.session.read().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert!(session.pending_changes.is_empty());
+        assert!(Arc::ptr_eq(&session.snapshot, &before));
+        assert_eq!(session.snapshot_publications, 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11173: a failed Rust context preparation must not replace the installed candidate"
+    )]
+    fn rust_context_failure_rejects_fenced_candidate_publication() {
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::fail_next_rust_context_prepare_for_test;
+
+        let (_temp, root, _environment, repo) = committed_workspace();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let manifest = root.join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname='context_gate'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub struct Local;\n").unwrap();
+        commit_all(&repo, "add Rust");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        let predecessor = service.analyzer_snapshot().unwrap();
+        let before = predecessor
+            .analyzer()
+            .selected_workspace_snapshots_for_reads()
+            .unwrap()["rust"]
+            .clone();
+        std::fs::write(
+            &manifest,
+            "# comment only\n[package]\nname='context_gate'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        fail_next_rust_context_prepare_for_test(&root, true);
+        let error = service
+            .call_tool_value("update_paths", json!({"paths":["Cargo.toml"]}))
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("injected Rust context preparation failure"),
+            "{error:?}"
+        );
+        let installed = service.analyzer_snapshot().unwrap();
+        assert!(
+            Arc::ptr_eq(&predecessor, &installed),
+            "failed candidate must not replace predecessor"
+        );
+        assert_eq!(
+            installed
+                .analyzer()
+                .selected_workspace_snapshots_for_reads()
+                .unwrap()["rust"],
+            before
+        );
+        service
+            .call_tool_value("update_paths", json!({"paths":["Cargo.toml"]}))
+            .unwrap();
+        let recovered = service.analyzer_snapshot().unwrap();
+        assert!(recovered.source_publication_error().is_none());
+        assert!(
+            recovered
+                .analyzer()
+                .selected_workspace_snapshots_for_reads()
+                .unwrap()["rust"]
+                .revision
+                > before.revision
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: Rust can commit candidate source facts before a Python delegate gets SQLite Busy"
+    )]
+    fn mixed_delegate_busy_rolls_back_committed_rust_candidate() {
+        use brokk_bifrost_analysis::analyzer::MultiAnalyzer;
+
+        let (_temp, root, _environment, repo) = committed_workspace();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"mixed_busy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn old_rust() {}\n").unwrap();
+        std::fs::write(root.join("module.py"), "def old_python(): return 1\n").unwrap();
+        commit_all(&repo, "add Rust and Python");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        let predecessor = service.analyzer_snapshot().unwrap();
+        let in_flight = service.snapshot_for_query().unwrap();
+        let generation = service.workspace_generation();
+        let full_refreshes = service.update_paths_full_refreshes.load(Ordering::Relaxed);
+        let store = predecessor.store().unwrap();
+        let db = store.db_path().unwrap().to_path_buf();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .execute_selection_publication(|conn| conn.busy_timeout(Duration::ZERO))
+            .unwrap();
+        let rust_file = ProjectFile::new(&root, "src/lib.rs");
+        let py_file = ProjectFile::new(&root, "module.py");
+        let rust_before = predecessor.analyzer().indexed_blob_oid(&rust_file).unwrap();
+        let py_before = predecessor.analyzer().indexed_blob_oid(&py_file).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn new_rust() {}\n").unwrap();
+        std::fs::write(root.join("module.py"), "def new_python(): return 2\n").unwrap();
+
+        let blocked = Arc::new(std::sync::Mutex::new(None));
+        let blocker = Arc::clone(&blocked);
+        let error = MultiAnalyzer::with_ordered_delegate_updates_for_test(
+            move |language| {
+                if language != Language::Python {
+                    return;
+                }
+                let connection = rusqlite::Connection::open(&db).unwrap();
+                let (workspace, generation, revision): (String, i64, i64) = connection
+                    .query_row(
+                        "SELECT workspace_id,generation,min_candidate_revision
+                     FROM pending_candidate_revisions WHERE lang='rust'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .expect("Rust has already committed its candidate source revision");
+                connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+                assert!(
+                    blocker
+                        .lock()
+                        .unwrap()
+                        .replace((connection, workspace, generation, revision))
+                        .is_none()
+                );
+            },
+            || {
+                service.call_tool_value(
+                    "update_paths",
+                    json!({"paths": ["src/lib.rs", "module.py"]}),
+                )
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.code,
+            SearchToolsServiceErrorCode::WorkspaceUnavailable
+        );
+        assert_eq!(error.workspace_incomplete_reason(), Some("busy"));
+        assert_eq!(error.workspace_incomplete_retryable(), Some(true));
+        assert_eq!(service.workspace_generation(), generation);
+        assert!(Arc::ptr_eq(
+            &service.analyzer_snapshot().unwrap(),
+            &predecessor
+        ));
+        {
+            let entry = in_flight.enter();
+            assert_eq!(
+                entry.analyzer().indexed_blob_oid(&rust_file),
+                Some(rust_before)
+            );
+            assert_eq!(entry.analyzer().indexed_blob_oid(&py_file), Some(py_before));
+        }
+        in_flight.finish("mixed delegate Busy", Ok(())).unwrap();
+
+        let (connection, workspace, rust_generation, rejected_revision) =
+            blocked.lock().unwrap().take().unwrap();
+        connection.execute_batch("ROLLBACK").unwrap();
+        // Recover first so the retry cannot obscure whether the old candidate
+        // was discarded or later adopted under the same revision number.
+        {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            assert!(session.pending_recovery.is_some());
+            session.retry_pending_recovery().unwrap();
+            assert!(session.pending_recovery.is_none());
+            assert!(Arc::ptr_eq(&session.snapshot, &predecessor));
+        }
+        let discarded: bool = connection
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM workspace_revisions
+             WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3)",
+                rusqlite::params![workspace, rust_generation, rejected_revision],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(discarded);
+        service
+            .call_tool_value(
+                "update_paths",
+                json!({"paths": ["src/lib.rs", "module.py"]}),
+            )
+            .unwrap();
+        let successor = service.analyzer_snapshot().unwrap();
+        successor.require_expected_source_roster().unwrap();
+        assert_eq!(
+            service.update_paths_full_refreshes.load(Ordering::Relaxed),
+            full_refreshes
+        );
+        assert_ne!(
+            successor.analyzer().indexed_blob_oid(&rust_file),
+            Some(rust_before)
+        );
+        assert_ne!(
+            successor.analyzer().indexed_blob_oid(&py_file),
+            Some(py_before)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: an unchanged fence and revision closing check cannot certify an omitted delegate"
+    )]
+    fn unchanged_fence_and_revision_closing_refuse_missing_delegate() {
+        let (_temp, root, _environment, repo) = committed_workspace();
+        std::fs::write(root.join("module.py"), "def expected(): return 1\n").unwrap();
+        commit_all(&repo, "add Python");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        let mut guard = service.session.write().unwrap();
+        let session = guard.as_mut().unwrap();
+        let mut incomplete = (**session.snapshot).clone();
+        let WorkspaceAnalyzer::Multi(analyzer) = &mut incomplete else {
+            panic!("the Git workspace has language delegates");
+        };
+        analyzer.remove_delegate_for_test(Language::Python);
+        let tree = repo.head().unwrap().peel_to_tree().unwrap().id();
+        let closing = crate::revision_record::verify_candidate_for_revision(
+            &incomplete,
+            &repo,
+            Path::new(""),
+            tree,
+            || false,
+        );
+        assert!(
+            matches!(closing, Err(crate::revision_record::CandidateVerifyRefusal::StatusUnknown(message)) if message.contains("missing workspace fact indexes for [Python]"))
+        );
+
+        let certification = incomplete
+            .analyzer()
+            .generation_membership()
+            .ignore_observation()
+            .clone();
+        session.snapshot.replace(Arc::new(incomplete));
+        let error = service
+            .publish_fence_candidate(
+                session,
+                FenceCandidate::Unchanged { certification },
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("missing workspace fact indexes for [Python]"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: an unpublished non-Rust source write refuses query and import-graph readiness"
+    )]
+    fn dirty_non_rust_publication_refuses_import_graph() {
+        let (_temp, root, _environment, repo) = committed_workspace();
+        std::fs::write(root.join("module.py"), "def before(): return 1\n").unwrap();
+        commit_all(&repo, "add Python");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        let predecessor = service.analyzer_snapshot().unwrap();
+        let store = predecessor.store().unwrap();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .execute_selection_publication(|conn| conn.busy_timeout(Duration::ZERO))
+            .unwrap();
+        let writer = rusqlite::Connection::open(store.db_path().unwrap()).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::fs::write(root.join("module.py"), "def after(): return 2\n").unwrap();
+        // A direct analyzer update has no session fence. Its dirty failure
+        // still disqualifies the resulting candidate and all derived writes.
+        let file = ProjectFile::new(&root, "module.py");
+        let candidate = Arc::new(predecessor.update(&BTreeSet::from([file])));
+        assert!(candidate.source_publication_error().unwrap().is_busy());
+        writer.execute_batch("ROLLBACK").unwrap();
+        let installed = service.snapshot_for_query().unwrap();
+        let failed = installed.scope_snapshot(candidate);
+        {
+            let entry = failed.enter();
+            let analyzer = entry.analyzer();
+            let identity = predecessor.analyzer().workspace_content_identity().unwrap();
+            let result =
+                analyzer.refresh_persisted_import_graph(identity, None, usize::MAX, usize::MAX);
+            assert!(result.unwrap_err().is_busy());
+        }
+        let error = failed.finish("import_graph", Ok(())).unwrap_err();
+        assert_eq!(error.workspace_incomplete_reason(), Some("busy"));
+        assert_eq!(error.workspace_incomplete_retryable(), Some(true));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14696: Busy commit releases candidate pins and preserves prior Go and Rust proofs"
+    )]
+    fn busy_commit_drops_candidate_pin_before_recovery() {
+        use brokk_bifrost_core::cache_leases::{RevisionKey, live_leases};
+        type Heads = std::collections::BTreeMap<String, RevisionKey>;
+        type CommitBlocker = (rusqlite::Connection, Heads);
+        thread_local! {
+            static COMMIT_BLOCKER: std::cell::RefCell<Option<CommitBlocker>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn heads(conn: &rusqlite::Connection) -> Heads {
+            conn.prepare("SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang IN ('python','go','rust')")
+                .unwrap()
+                .query_map([], |row| {
+                    let lang: String = row.get(1)?;
+                    Ok((lang.clone(), RevisionKey {
+                        workspace_id: row.get(0)?, lang,
+                        generation: row.get(2)?, revision: row.get(3)?,
+                    }))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+        fn block_commit(candidate: &WorkspaceAnalyzer) {
+            let connection =
+                rusqlite::Connection::open(candidate.persisted_store_path().unwrap()).unwrap();
+            let selected = heads(&connection);
+            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+            COMMIT_BLOCKER.with_borrow_mut(|slot| {
+                assert!(slot.replace((connection, selected)).is_none());
+            });
+        }
+        fn proof_rows(conn: &rusqlite::Connection, heads: &Heads) -> Vec<Vec<String>> {
+            // Pin versioned evidence to R; a staged successor may close
+            // intervals at N but cannot change what R's intervals say.
+            [
+                ("go", "SELECT json_array(context_id,hex(input_digest),hex(publication_digest))
+                        FROM go_context_publications WHERE workspace_id=?1 AND generation=?2
+                         AND valid_from<=?3 AND (valid_until IS NULL OR valid_until>?3)
+                        ORDER BY context_id"),
+                ("rust", "SELECT json_array(revision,hex(derivation_identity),hex(route_publication_attempt))
+                          FROM rust_crate_reconciliations WHERE workspace_id=?1 AND generation=?2
+                           AND revision<=?3 ORDER BY revision"),
+                ("rust", "SELECT json_array(revision,hex(derivation_identity),complete)
+                          FROM rust_package_route_publications WHERE workspace_id=?1 AND generation=?2
+                           AND revision<=?3 ORDER BY revision,derivation_identity"),
+                ("rust", "SELECT json_array(hex(unit_key),summary_id)
+                          FROM resolution_unit_summary_versions WHERE workspace_id=?1 AND generation=?2
+                           AND lang='rust' AND valid_from<=?3 AND (valid_until IS NULL OR valid_until>?3)
+                          ORDER BY unit_key,summary_id"),
+                ("rust", "SELECT json_array(f.frontier_id,hex(f.content_key),hex(f.captured_identities_digest))
+                          FROM rust_content_frontiers f JOIN resolution_unit_summary_versions t
+                            ON t.summary_id=f.summary_id AND t.workspace_id=f.workspace_id
+                           AND t.lang='rust' AND t.generation=f.generation AND t.unit_key=f.consumer_unit
+                          WHERE f.workspace_id=?1 AND f.generation=?2
+                           AND t.valid_from<=?3 AND (t.valid_until IS NULL OR t.valid_until>?3)
+                          ORDER BY f.frontier_id"),
+            ]
+            .into_iter()
+            .map(|(language, sql)| {
+                let selected = &heads[language];
+                conn.prepare(sql)
+                    .unwrap()
+                    .query_map(
+                        rusqlite::params![selected.workspace_id, selected.generation, selected.revision],
+                        |row| row.get(0)
+                    )
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap()
+            })
+            .collect()
+        }
+
+        let (_temp, root, _environment, repo) = committed_workspace();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"phase_two\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "mod sibling; pub use sibling::Old;\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/sibling.rs"), "pub struct Old;\n").unwrap();
+        std::fs::write(
+            root.join("go.mod"),
+            "module example.test/phase-two\n\ngo 1.22\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("logic.go"),
+            "package sample\nfunc Example() int { return 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("module.py"), "def before(): return 1\n").unwrap();
+        commit_all(&repo, "add Go, Python and Rust");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        let predecessor = service.analyzer_snapshot().unwrap();
+        let db = predecessor.persisted_store_path().unwrap();
+        let reader = rusqlite::Connection::open(&db).unwrap();
+        let old = heads(&reader);
+        let proofs = proof_rows(&reader, &old);
+        assert!(proofs.iter().all(|proof| !proof.is_empty()), "{proofs:?}");
+        let store = predecessor.store().unwrap();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .execute_selection_publication(|conn| conn.busy_timeout(Duration::ZERO))
+            .unwrap();
+        std::fs::write(root.join("module.py"), "def after(): return 2\n").unwrap();
+        std::fs::write(
+            root.join("logic.go"),
+            "package sample\nfunc Example() int { return 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/sibling.rs"),
+            "pub struct Old; pub struct New;\n",
+        )
+        .unwrap();
+        let paths = json!({"paths":["module.py", "logic.go", "src/sibling.rs"]});
+        BEFORE_SESSION_PIN.set(Some(block_commit));
+        let error = service
+            .call_tool_value("update_paths", paths.clone())
+            .unwrap_err();
+        assert_eq!(error.workspace_incomplete_reason(), Some("busy"));
+        let (writer, candidate) = COMMIT_BLOCKER.with_borrow_mut(Option::take).unwrap();
+        let go = &old["go"];
+        let staged_equal_output: bool = reader
+            .query_row(
+                "SELECT EXISTS(
+                 SELECT 1 FROM go_context_publications before
+                 JOIN go_context_publications staged USING(selection_id)
+                 WHERE before.workspace_id=?1 AND before.generation=?2
+                  AND before.valid_from<=?3 AND before.valid_until=?4
+                  AND staged.valid_from=?4
+                  AND before.input_digest<>staged.input_digest
+                  AND before.publication_digest=staged.publication_digest
+             )",
+                rusqlite::params![
+                    go.workspace_id,
+                    go.generation,
+                    go.revision,
+                    candidate["go"].revision
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            staged_equal_output,
+            "the Go edit must stage new inputs with identical output"
+        );
+        let leases = live_leases(&db).unwrap();
+        for (language, revision) in &candidate {
+            assert_ne!(revision, &old[language], "{language}");
+            assert!(leases.contains(&old[language]), "{language}");
+            assert!(!leases.contains(revision), "{language}");
+        }
+        assert_eq!(proof_rows(&reader, &old), proofs);
+        {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(session.pending_recovery.is_some());
+            assert!(Arc::ptr_eq(&session.snapshot, &predecessor));
+        }
+
+        writer.execute_batch("ROLLBACK").unwrap();
+        {
+            let mut guard = service.session.write().unwrap();
+            guard.as_mut().unwrap().retry_pending_recovery().unwrap();
+        }
+        assert_eq!(heads(&reader), old);
+        assert_eq!(proof_rows(&reader, &old), proofs);
+        service.call_tool_value("update_paths", paths).unwrap();
+        assert!(!Arc::ptr_eq(
+            &service.analyzer_snapshot().unwrap(),
+            &predecessor
+        ));
     }
 
     fn head(repo: &git2::Repository) -> git2::Oid {
@@ -29299,6 +39623,64 @@ mod update_paths_fence_tests {
         if let Some(hook) = BEFORE_CERTIFICATION.with_borrow_mut(Option::take) {
             hook(session);
         }
+    }
+
+    #[test]
+    #[hardwon("#14696: cancellation before a directory update commits must discard its candidate")]
+    fn cancelled_full_update_discards_pending_candidate() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        std::fs::create_dir(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/Before.java"), "class Before {}\n").unwrap();
+        let service = SearchToolsService::new_synchronous(
+            root.clone(),
+            Some(Arc::new(WorkspaceFileListingCache::new(root.clone()))),
+            UpdateStrategy::Manual,
+            production_watcher_starter(),
+            HostActivationContext::library_none(),
+        )
+        .unwrap();
+        let installed = service.analyzer_snapshot().unwrap();
+        let sql = rusqlite::Connection::open(installed.persisted_store_path().unwrap()).unwrap();
+        let head = || {
+            sql.query_row(
+                "SELECT revision FROM workspace_heads WHERE lang='java'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let previous = head();
+        std::fs::write(root.join("pkg/Before.java"), "class After {}\n").unwrap();
+        let cancellation = CancellationToken::new();
+        let cancel = cancellation.clone();
+        BEFORE_BUILD.set(Some(Box::new(move || cancel.cancel())));
+        let error = service
+            .call_tool_output_with_cancellation(
+                "update_paths",
+                json!({"paths":["pkg"]}),
+                RenderOptions::default(),
+                Some(&cancellation),
+            )
+            .unwrap_err();
+        assert!(error.message.contains("cancelled"), "{error:?}");
+        assert!(Arc::ptr_eq(
+            &service.analyzer_snapshot().unwrap(),
+            &installed
+        ));
+        assert_eq!(head(), previous);
+        let (pending, high_water): (i64, i64) = sql
+            .query_row(
+                "SELECT (SELECT count(*) FROM pending_candidate_revisions),
+                    (SELECT max(high_water) FROM workspace_revision_high_water WHERE lang='java')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pending, 0);
+        assert!(
+            high_water > previous,
+            "the full candidate really opened a revision"
+        );
     }
 
     #[test]
@@ -29783,7 +40165,7 @@ mod update_paths_fence_tests {
                 session
                     .snapshot
                     .analyzer()
-                    .dependency_discovery_evidence(Language::TypeScript)
+                    .peek_dependency_discovery_evidence(Language::TypeScript)
                     .unwrap(),
                 session.snapshot_publications,
             )
@@ -30159,13 +40541,10 @@ mod update_paths_fence_tests {
         queue_delta(&service, delta.clone());
         {
             let guard = service.read_session().unwrap();
-            guard
-                .as_ref()
-                .unwrap()
-                .snapshot
-                .store()
-                .unwrap()
-                .fail_next_missing_analysis_read_for_test();
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                guard.as_ref().unwrap().snapshot.store().unwrap().as_ref(),
+            )
+            .fail_next_missing_analysis_read_for_test();
         }
         service.call_tool_value("refresh", json!({})).unwrap();
         {
@@ -30211,11 +40590,10 @@ mod update_paths_fence_tests {
             let mut guard = service.write_session().unwrap();
             let session = guard.as_mut().unwrap();
             session.pending_changes.files.insert(file.clone());
-            session
-                .snapshot
-                .store()
-                .unwrap()
-                .fail_next_missing_analysis_read_for_test();
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                session.snapshot.store().unwrap().as_ref(),
+            )
+            .fail_next_missing_analysis_read_for_test();
             session.snapshot_publications
         };
         let error = service
@@ -30349,14 +40727,13 @@ mod update_paths_fence_tests {
         };
         queue_delta(&service, delta.clone());
         std::fs::write(root.join(".bifrostignore"), "[z-a]\n").unwrap();
-        // Preserve refresh's existing metrics response even when the snapshot
-        // records a failed rebuild. Delivery acknowledgement is independent.
-        let result = service.call_tool_value("refresh", json!({})).unwrap();
-        assert!(result["analyzed_files"].is_number(), "{result}");
+        let previous = service.analyzer_snapshot().unwrap();
+        let error = service.call_tool_value("refresh", json!({})).unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
         {
             let guard = service.read_session().unwrap();
             let session = guard.as_ref().unwrap();
-            assert!(session.snapshot.has_update_failure());
+            assert!(Arc::ptr_eq(&session.snapshot, &previous));
             assert_eq!(session.pending_watcher_delta(), delta);
         }
         std::fs::remove_file(root.join(".bifrostignore")).unwrap();
@@ -30387,6 +40764,7 @@ mod update_paths_fence_tests {
         };
         queue_delta(&service, delta.clone());
         std::fs::write(root.join(".bifrostignore"), "[z-a]\n").unwrap();
+        let previous = service.analyzer_snapshot().unwrap();
         let (sent, received) = mpsc::channel();
         let querying = Arc::clone(&service);
         let request = std::thread::spawn(move || {
@@ -30410,16 +40788,11 @@ mod update_paths_fence_tests {
         request.join().unwrap();
         let error = result.unwrap_err();
         assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
-        assert!(
-            error
-                .message
-                .contains("Analyzer store failure while running `watcher update`"),
-            "{error:?}"
-        );
+        assert!(error.message.contains("invalid range"), "{error:?}");
         {
             let guard = service.read_session().unwrap();
             let session = guard.as_ref().unwrap();
-            assert!(session.snapshot.has_update_failure());
+            assert!(Arc::ptr_eq(&session.snapshot, &previous));
             assert_eq!(session.pending_watcher_delta(), delta);
         }
         std::fs::remove_file(root.join(".bifrostignore")).unwrap();
@@ -30443,13 +40816,10 @@ mod update_paths_fence_tests {
         queue_delta(&service, delta.clone());
         {
             let guard = service.read_session().unwrap();
-            guard
-                .as_ref()
-                .unwrap()
-                .snapshot
-                .store()
-                .unwrap()
-                .fail_next_missing_analysis_read_for_test();
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                guard.as_ref().unwrap().snapshot.store().unwrap().as_ref(),
+            )
+            .fail_next_missing_analysis_read_for_test();
         }
         let error = service
             .call_tool_value("get_symbol_sources", json!({"symbols": ["Left"]}))
@@ -31120,6 +41490,150 @@ mod update_paths_fence_tests {
         assert!(!inventory.incomplete_reasons.is_empty());
     }
 
+    /// A C++ file (which adopts unclaimed paths such as `CLAUDE.md`, so a link
+    /// there hides source from the inventory), a Java file and a Markdown file.
+    #[cfg(unix)]
+    fn file_link_workspace() -> (
+        tempfile::TempDir,
+        PathBuf,
+        crate::test_ignore_home::IsolatedIgnoreHome,
+    ) {
+        let (temp, root, environment) = test_workspace("main.cpp", "int main() { return 0; }\n");
+        std::fs::write(root.join("Left.java"), "class Left {}\n").unwrap();
+        std::fs::write(root.join("README.md"), "# Readme\n").unwrap();
+        std::os::unix::fs::symlink("README.md", root.join("CLAUDE.md")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        (temp, root, environment)
+    }
+
+    #[cfg(unix)]
+    fn file_link_omissions(service: &SearchToolsService) -> Vec<PathBuf> {
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason;
+        let guard = service.read_session().unwrap();
+        let omissions = guard
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .analyzer()
+            .generation_membership()
+            .listing()
+            .unwrap()
+            .omissions()
+            .clone();
+        omissions
+            .iter()
+            .filter(|omission| omission.reason == WorkspaceFileOmissionReason::Symlink)
+            .map(|omission| omission.path.clone())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#16319: a root CLAUDE.md file symlink made every named update_paths refuse")]
+    fn update_paths_fence_names_a_new_file_beside_an_unrelated_file_symlink() {
+        let (_temp, root, _env) = file_link_workspace();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        {
+            let guard = service.read_session().unwrap();
+            let inventory = guard
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .analyzer()
+                .indexed_source_files();
+            assert!(
+                !inventory.complete,
+                "the link must make the inventory incomplete"
+            );
+        }
+        assert_eq!(file_link_omissions(&service), [PathBuf::from("CLAUDE.md")]);
+        let new = "javademo/src/main/java/LoopCalls.java";
+        std::fs::create_dir_all(root.join("javademo/src/main/java")).unwrap();
+        std::fs::write(root.join(new), "class LoopCalls {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        service
+            .call_tool_value("update_paths", json!({"paths": [new]}))
+            .expect("an unrelated file link must not block a named update");
+        assert!(
+            settled_snapshot(&service)
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&ProjectFile::new(&root, new))
+                .is_some()
+        );
+        // The omission is carried forward, not certified away.
+        assert_eq!(file_link_omissions(&service), [PathBuf::from("CLAUDE.md")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_paths_fence_refuses_a_new_file_under_a_directory_link() {
+        let (_temp, root, _env) = file_link_workspace();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/Right.java"), "class Right {}\n").unwrap();
+        std::os::unix::fs::symlink("real", root.join("linked")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        std::fs::write(root.join("real/New.java"), "class New {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        for named in ["linked/New.java", "unrelated/New.java"] {
+            let error = service
+                .call_tool_value("update_paths", json!({"paths": [named]}))
+                .unwrap_err();
+            assert!(
+                error
+                    .message
+                    .contains("Prior indexed membership is incomplete"),
+                "{named}: {error:?}"
+            );
+            assert!(error.message.contains("SymlinkToDirectory"), "{error:?}");
+            assert!(
+                error
+                    .message
+                    .contains(&format!("`update_paths` of [{named:?}] is refused")),
+                "{error:?}"
+            );
+            assert!(error.message.contains("update_paths([])"), "{error:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_paths_fence_refuses_a_deleted_directory_holding_a_file_link() {
+        let (_temp, root, _env) = file_link_workspace();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::os::unix::fs::symlink("../README.md", root.join("docs/CLAUDE.md")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        assert!(file_link_omissions(&service).contains(&PathBuf::from("docs/CLAUDE.md")));
+        std::fs::remove_file(root.join("docs/CLAUDE.md")).unwrap();
+        std::fs::remove_dir(root.join("docs")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let error = service
+            .call_tool_value("update_paths", json!({"paths": ["docs"]}))
+            .unwrap_err();
+        assert!(error.message.contains("overlaps a named path"), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_paths_fence_refuses_a_file_link_replaced_by_a_directory_link() {
+        let (_temp, root, _env) = file_link_workspace();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        std::fs::remove_file(root.join("CLAUDE.md")).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", root.join("CLAUDE.md")).unwrap();
+        std::fs::write(root.join("New.java"), "class New {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let error = service
+            .call_tool_value("update_paths", json!({"paths": ["New.java"]}))
+            .unwrap_err();
+        assert!(
+            error.message.contains("no longer a link to a file"),
+            "{error:?}"
+        );
+    }
+
     #[test]
     #[hardwon("#14310: deleting a directory of unindexed files skipped the promised full refresh")]
     fn update_paths_fence_deleted_docs_directory_uses_published_listing() {
@@ -31151,7 +41665,7 @@ mod update_paths_fence_tests {
                     .generation_membership()
                     .listing()
                     .unwrap()
-                    .0
+                    .files()
                     .contains(&file)
             );
             assert!(before.enter().analyzer().indexed_blob_oid(&file).is_none());
@@ -31162,7 +41676,7 @@ mod update_paths_fence_tests {
             if let Some(listing) = listing {
                 // A watcher may refill this mutable cache before the fence.
                 listing.invalidate();
-                assert!(!listing.listing().unwrap().0.contains(&file));
+                assert!(!listing.listing().unwrap().files().contains(&file));
             }
             let actual = service
                 .call_tool_value("update_paths", json!({"paths":["docs"]}))
@@ -31193,6 +41707,7 @@ mod update_paths_fence_tests {
     fn update_paths_fence_new_unowned_unreadable_source_reaches_admission() {
         struct DeniedGoProject {
             base: brokk_bifrost_core::analyzer::project::FilesystemProject,
+            deny_go: AtomicBool,
         }
         impl Project for DeniedGoProject {
             fn root(&self) -> &Path {
@@ -31251,7 +41766,7 @@ mod update_paths_fence_tests {
                 self.base.all_files_with_ignore_observation_for(additional)
             }
             fn read_source(&self, file: &ProjectFile) -> io::Result<String> {
-                if file.language() == Language::Go {
+                if file.language() == Language::Go && self.deny_go.load(Ordering::Acquire) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "host denies the new Go source",
@@ -31263,6 +41778,7 @@ mod update_paths_fence_tests {
         let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
         let project = Arc::new(DeniedGoProject {
             base: brokk_bifrost_core::analyzer::project::FilesystemProject::new(&root).unwrap(),
+            deny_go: AtomicBool::new(true),
         });
         let service = SearchToolsService::new_manual_ephemeral_footgun_for_project(
             project.clone(),
@@ -31299,30 +41815,42 @@ mod update_paths_fence_tests {
         queue_delta(
             &service,
             crate::ChangeDelta {
-                files: [new_go, ProjectFile::new(&root, "Left.java")]
+                files: [new_go.clone(), ProjectFile::new(&root, "Left.java")]
                     .into_iter()
                     .collect(),
                 ..Default::default()
             },
         );
-        service
+        let predecessor = service.analyzer_snapshot().unwrap();
+        let error = service
             .call_tool_value("update_paths", json!({"paths":[]}))
+            .unwrap_err();
+        assert!(
+            error.message.contains("host denies the new Go source"),
+            "{error:?}"
+        );
+        assert!(Arc::ptr_eq(
+            &service.analyzer_snapshot().unwrap(),
+            &predecessor
+        ));
+
+        project.deny_go.store(false, Ordering::Release);
+        service
+            .call_tool_value("update_paths", json!({"paths":["New.go", "Left.java"]}))
             .unwrap();
         assert!(
             sources(settled_snapshot(&service))
                 .to_string()
                 .contains("afterLeft")
         );
-        {
-            let guard = service.read_session().unwrap();
-            let SessionWatcher::Active(watcher) = &guard.as_ref().unwrap().watcher else {
-                panic!("fixture watcher must be active")
-            };
-            assert_eq!(watcher.pending_delta(), crate::ChangeDelta::default());
-        }
-        service
-            .call_tool_value("update_paths", json!({"paths":[]}))
-            .unwrap();
+        assert!(
+            service
+                .analyzer_snapshot()
+                .unwrap()
+                .analyzer()
+                .indexed_blob_oid(&new_go)
+                .is_some()
+        );
     }
 
     #[test]
@@ -31677,6 +42205,9 @@ mod update_paths_fence_tests {
     /// `SemanticModelsPending`, which says nothing about the membership under
     /// test. The test-only `snapshot_for_query` does not wait for it.
     fn settle_pack_warm(service: &SearchToolsService) {
+        if let Some(session) = service.session.read().unwrap().as_ref() {
+            session.semantic_packs.start_manual_if_needed();
+        }
         let deadline = Instant::now() + Duration::from_secs(180);
         while !service
             .session
@@ -31695,7 +42226,7 @@ mod update_paths_fence_tests {
 
     fn settled_snapshot(service: &SearchToolsService) -> WorkspaceQueryScope {
         settle_pack_warm(service);
-        service.snapshot_for_query().unwrap()
+        service.snapshot_for_query_with_cancellation(None).unwrap()
     }
 
     fn sources(scope: WorkspaceQueryScope) -> Value {
@@ -31922,9 +42453,7 @@ mod update_paths_fence_tests {
     }
 
     #[test]
-    #[hardwon(
-        "#14310: live facades and already-listed overlays discarded host atomic ignore receipts"
-    )]
+    #[hardwon("#14310: live facades discarded host atomic ignore receipts")]
     fn update_paths_fence_preserves_custom_host_atomic_capture() {
         use brokk_bifrost_core::analyzer::project::{
             FilesystemProject, IgnoreObservationError, InputReceiptUnavailable,
@@ -32033,22 +42562,9 @@ mod update_paths_fence_tests {
             }
         }
         type HostConstructor = fn(HostProject) -> Arc<dyn Project>;
-        let constructors: [(&str, HostConstructor); 4] = [
+        let constructors: [(&str, HostConstructor); 2] = [
             ("additional_capture", |host| Arc::new(host)),
             ("no_arg_capture", |host| Arc::new(NoArgHost(host))),
-            ("empty_overlay", |host| {
-                Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-                    Arc::new(NoArgHost(host)),
-                ))
-            }),
-            ("listed_overlay", |host| {
-                let file = host.root().join("Left.java");
-                let overlay = brokk_bifrost_core::analyzer::project::OverlayProject::new(Arc::new(
-                    NoArgHost(host),
-                ));
-                assert!(overlay.set(file, "class Left { void afterLeft() {} }\n".into()));
-                Arc::new(overlay)
-            }),
         ];
         for (kind, constructor) in constructors {
             let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
@@ -32057,10 +42573,9 @@ mod update_paths_fence_tests {
                 base: FilesystemProject::new(&root).unwrap(),
                 unconfirmed: Arc::clone(&unconfirmed),
             });
-            assert_eq!(
-                host.project_read_slot().is_some(),
-                matches!(kind, "empty_overlay" | "listed_overlay"),
-                "{kind}"
+            assert!(
+                host.project_read_slot().is_none(),
+                "a plain host wrapper has no read slot: {kind}"
             );
             let service = SearchToolsService::new_manual_ephemeral_footgun_for_project(
                 host.clone(),
@@ -32255,6 +42770,7 @@ mod update_paths_fence_tests {
             // A listing owner can already have refreshed its receipt while the
             // analyzer still needs the membership change applied.
             brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            listing.invalidate();
             listing.files().unwrap();
             if event == "manual-index" {
                 assert!(matches!(
@@ -32432,10 +42948,10 @@ mod update_paths_fence_tests {
     }
 
     #[test]
-    #[hardwon("#14310: default delegate capture admitted ignored overlay-only sources")]
-    fn workspace_overlay_capture_honors_custom_ignore_rules_and_errors() {
+    #[hardwon("#14310: default delegate capture ignored custom ignore rules")]
+    fn workspace_capture_honors_custom_ignore_rules_and_errors() {
         use brokk_bifrost_core::analyzer::project::{
-            IgnoreObservationError, IgnoreObservationOperation, OverlayProject, TestProject,
+            IgnoreObservationError, IgnoreObservationOperation, TestProject,
         };
 
         struct CustomProject {
@@ -32487,93 +43003,60 @@ mod update_paths_fence_tests {
             }
         }
 
-        let (_temp, root, _environment) = test_workspace("README", "overlay fixture\n");
-        let delegate = Arc::new(CustomProject {
+        let (_temp, root, _environment) = test_workspace("README", "ignore fixture\n");
+        let visible = ProjectFile::new(&root, "Visible.java");
+        let ignored = ProjectFile::new(&root, "generated/Example.java");
+        std::fs::create_dir_all(ignored.abs_path().parent().unwrap()).unwrap();
+        visible
+            .write("class Included {}\n")
+            .expect("write visible source");
+        ignored
+            .write("class Excluded {}\n")
+            .expect("write ignored source");
+        let custom = Arc::new(CustomProject {
             base: TestProject::new(&root, Language::Java),
             fail: std::sync::atomic::AtomicBool::new(false),
         });
-        let overlay = Arc::new(OverlayProject::new(delegate.clone()));
-        let visible = ProjectFile::new(&root, "Visible.java");
-        let ignored = ProjectFile::new(&root, "generated/Example.java");
-        assert!(overlay.set(visible.abs_path(), "class Included {}\n".into()));
-        assert!(overlay.set(ignored.abs_path(), "class Excluded {}\n".into()));
-        assert!(!visible.abs_path().exists());
-        assert!(!ignored.abs_path().exists());
-        let initial = overlay.all_files_with_ignore_observation().unwrap();
+        let project: Arc<dyn Project> = custom.clone();
+        let initial = project.all_files_with_ignore_observation().unwrap();
         let initial_selection = initial
             .selection
-            .into_observation(&initial.listing.0)
+            .into_observation(initial.listing.files())
             .unwrap();
         assert!(initial_selection.selected.contains(&visible));
         assert!(!initial_selection.selected.contains(&ignored));
         assert!(
-            !overlay
-                .analyzable_files_from(&initial.listing.0, Language::Java)
+            !project
+                .analyzable_files_from(initial.listing.files(), Language::Java)
                 .unwrap()
                 .contains(&ignored)
         );
         let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
-            overlay.clone(),
+            Arc::clone(&project),
             brokk_bifrost_analysis::test_support::no_host_jdk_config(),
         )
         .unwrap();
         assert!(workspace.analyzer().indexed_blob_oid(&ignored).is_none());
         assert!(workspace.analyzer().indexed_blob_oid(&visible).is_some());
 
-        // Matching is complete at acquisition. A subsequent delegate failure
+        // Matching is complete at acquisition. A subsequent project failure
         // cannot alter that observation or trigger a live reload at selection.
-        let captured = overlay.all_files_with_ignore_observation().unwrap();
-        delegate.fail.store(true, Ordering::Relaxed);
+        let captured = project.all_files_with_ignore_observation().unwrap();
+        custom.fail.store(true, Ordering::Relaxed);
         let selected = captured
             .selection
-            .into_observation(&captured.listing.0)
+            .into_observation(captured.listing.files())
             .unwrap();
         assert!(selected.selected.contains(&visible));
         assert!(!selected.selected.contains(&ignored));
-        let failed = overlay.all_files_with_ignore_observation().unwrap();
+        let failed = project.all_files_with_ignore_observation().unwrap();
         let error = failed
             .selection
-            .into_observation(&failed.listing.0)
+            .into_observation(failed.listing.files())
             .unwrap_err();
         assert_eq!(error.operation, IgnoreObservationOperation::Matcher);
         assert_eq!(error.cause.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(error.path, ignored.abs_path());
-    }
-
-    #[test]
-    #[hardwon(
-        "#14310: a default project capture rejected an unsaved overlay outside its own inventory"
-    )]
-    fn workspace_build_and_refresh_admit_unsaved_overlay_over_default_capture() {
-        let (_temp, root, _environment) = test_workspace("README", "overlay fixture\n");
-        let delegate = Arc::new(brokk_bifrost_core::analyzer::project::TestProject::new(
-            &root,
-            Language::Java,
-        ));
-        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
-            delegate,
-        ));
-        let unsaved = ProjectFile::new(&root, "Unsaved.java");
-        assert!(overlay.set(unsaved.abs_path(), "class Before {}\n".into()));
-        assert!(!unsaved.abs_path().exists());
-        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
-            overlay.clone(),
-            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
-        )
-        .unwrap();
-        let assert_declaration = |workspace: &WorkspaceAnalyzer, expected: &str| {
-            assert!(!workspace.has_update_failure());
-            assert!(
-                workspace
-                    .analyzer()
-                    .all_declarations()
-                    .any(|unit| unit.source() == &unsaved && unit.fq_name_str() == expected)
-            );
-        };
-        assert_declaration(&workspace, "Before");
-        assert!(overlay.set(unsaved.abs_path(), "class After {}\n".into()));
-        let refreshed = workspace.update_all();
-        assert_declaration(&refreshed, "After");
     }
 
     #[cfg(unix)]
@@ -32783,6 +43266,51 @@ mod update_paths_fence_tests {
     }
 
     #[test]
+    #[hardwon("#16342: pinned exact path probes must use recorded configuration presence")]
+    fn pinned_cargo_configuration_presence_uses_generation() {
+        for present in [false, true] {
+            let (_temp, root, _environment) = test_workspace("lib.rs", "pub fn f() {}\n");
+            git2::Repository::init(&root).unwrap();
+            std::fs::write(root.join(".gitignore"), ".cargo/\n").unwrap();
+            std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"test_absent\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n").unwrap();
+            if present {
+                std::fs::create_dir(root.join(".cargo")).unwrap();
+                std::fs::write(root.join(".cargo/config.toml"), "[build]\n").unwrap();
+            }
+            let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+            let snapshot = service.analyzer_snapshot().unwrap();
+            let pinned = snapshot
+                .pin_current_view(&CancellationToken::new())
+                .unwrap();
+            let file = crate::analyzer::ProjectFile::new(root.clone(), ".cargo/config.toml");
+            let project = pinned.analyzer().analyzer().project();
+            let source = crate::analyzer::ProjectFile::new(root.clone(), "lib.rs");
+            assert_eq!(
+                pinned.analyzer().analyzer().get_declarations(&source),
+                snapshot.analyzer().get_declarations(&source),
+                "pinned and live Rust analysis must agree with or without Cargo config"
+            );
+            for _ in 0..2 {
+                assert_eq!(project.has_exact_directory_entry(&file).unwrap(), present);
+            }
+            if present {
+                assert_eq!(
+                    project.read_file_snapshot(&file).unwrap().bytes(),
+                    b"[build]\n"
+                );
+            }
+            assert!(
+                project
+                    .has_exact_directory_entry(&crate::analyzer::ProjectFile::new(
+                        root,
+                        "unrecorded.file"
+                    ))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     #[hardwon("#13000: a deleted directory fence must retire ignored configuration descendants")]
     fn update_paths_fence_deleted_directory_retires_ignored_configuration() {
         let retained_config = |service: &SearchToolsService| {
@@ -32810,11 +43338,11 @@ mod update_paths_fence_tests {
                 .snapshots()
                 .get(crate::analyzer::Language::Rust.config_label())
                 .unwrap();
-            workspace
-                .store()
-                .unwrap()
-                .selected_configuration_source(snapshot, ".cargo/config.toml")
-                .unwrap()
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
+            .selected_configuration_source(snapshot, ".cargo/config.toml")
+            .unwrap()
         };
         for has_listed_descendant in [false, true] {
             let (_temp, root, _environment) =
@@ -33835,13 +44363,22 @@ mod update_paths_fence_tests {
             inventory2.known_non_indexed
         );
         std::fs::write(root2.join("new.rs"), "pub fn added() {}\n").unwrap();
-        let err = service2
+        // #16319: the hiding file link is disjoint from `new.rs`, so the named
+        // update proceeds, and the omission stays recorded: the inventory is
+        // never certified complete by the local proof.
+        service2
             .call_tool_value("update_paths", json!({"paths": ["new.rs"]}))
-            .unwrap_err();
-        assert_eq!(err.code, SearchToolsServiceErrorCode::Internal);
+            .expect("a disjoint hiding file link must not block a named update");
         assert!(
-            err.message.contains("indexed membership is incomplete"),
-            "{err:?}"
+            !service2
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .analyzer()
+                .indexed_source_files()
+                .complete
         );
     }
 
@@ -34750,355 +45287,6 @@ mod update_paths_fence_tests {
             sources(settled_snapshot(&fresh))
         );
     }
-    #[test]
-    #[hardwon("#14310: captured rule selection skipped admission of an unlisted unsaved overlay")]
-    fn update_paths_overlay_admits_unlisted_buffers_for_captured_delegate_kinds() {
-        use brokk_bifrost_core::analyzer::project::{
-            FileSetProject, FilesystemProject, OverlayProject,
-        };
-
-        for kind in ["matcher", "unignored", "explicit"] {
-            let (_temp, root, _environment) =
-                test_workspace("Existing.java", "class Existing {}\n");
-            std::fs::write(root.join("README.md"), "saved documentation\n").unwrap();
-            std::fs::write(root.join("Ignored.java"), "class Ignored {}\n").unwrap();
-            std::fs::write(root.join(".bifrostignore"), "Ignored.java\n").unwrap();
-            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
-            let live = Arc::new(FilesystemProject::new(root.clone()).unwrap());
-            let inventory = live.all_files_shared().unwrap();
-            let fixed_files = [
-                PathBuf::from("Existing.java"),
-                PathBuf::from("README.md"),
-                PathBuf::from("Ignored.java"),
-                PathBuf::from(".bifrostignore"),
-            ];
-            let delegate: Arc<dyn Project> = match kind {
-                "matcher" => live,
-                "unignored" => Arc::new(FileSetProject::from_listing(
-                    root.clone(),
-                    fixed_files,
-                    Vec::new(),
-                )),
-                "explicit" => Arc::new(
-                    FileSetProject::from_listing(root.clone(), fixed_files, Vec::new())
-                        .with_live_delegate(live, inventory),
-                ),
-                _ => unreachable!(),
-            };
-            let unsaved = ProjectFile::new(&root, "Unsaved.java");
-            assert!(!unsaved.exists());
-            assert!(!delegate.all_files_shared().unwrap().contains(&unsaved));
-            let documentation = ProjectFile::new(&root, "README.md");
-            assert_eq!(documentation.language(), Language::None);
-            assert!(
-                delegate
-                    .all_files_shared()
-                    .unwrap()
-                    .contains(&documentation)
-            );
-            let ignored = ProjectFile::new(&root, "Ignored.java");
-            assert!(delegate.all_files_shared().unwrap().contains(&ignored));
-            let overlay = Arc::new(OverlayProject::new(delegate));
-            assert!(overlay.set(unsaved.abs_path(), "class Unsaved {}\n".into()));
-            assert!(overlay.set(documentation.abs_path(), "edited documentation\n".into()));
-            assert!(overlay.all_files_shared().unwrap().contains(&documentation));
-            assert!(overlay.set(
-                ignored.abs_path(),
-                "class Ignored { void overlay() {} }\n".into()
-            ));
-            let service = SearchToolsService::new_manual_ephemeral_footgun_for_project(
-                overlay,
-                brokk_bifrost_analysis::test_support::no_host_jdk_config(),
-            )
-            .unwrap();
-            let snapshot = settled_snapshot(&service);
-            let request = snapshot.enter();
-            assert!(
-                request.analyzer().indexed_blob_oid(&unsaved).is_some(),
-                "unlisted unsaved buffer must be analyzed for {kind}"
-            );
-            assert!(
-                request
-                    .analyzer()
-                    .indexed_blob_oid(&documentation)
-                    .is_none(),
-                "listed documentation stays non-source for {kind}"
-            );
-            assert_eq!(
-                request.analyzer().indexed_blob_oid(&ignored).is_some(),
-                kind != "matcher",
-                "Matcher ignores rules-matched sources; explicit source scopes override rules: {kind}"
-            );
-            assert!(
-                request
-                    .analyzer()
-                    .indexed_blob_oid(&ProjectFile::new(&root, "Existing.java"))
-                    .is_some(),
-                "delegate source remains analyzed for {kind}"
-            );
-        }
-    }
-
-    #[test]
-    #[hardwon(
-        "#14310: a saved overlay buffer re-admitted a file excluded by its delegate's selection hook"
-    )]
-    fn update_paths_overlay_saved_buffer_preserves_delegate_selection() {
-        use brokk_bifrost_analysis::{CodeUnitIndex, IAnalyzer};
-        use brokk_bifrost_core::analyzer::project::{OverlayProject, TestProject};
-
-        struct SelectedProject {
-            base: TestProject,
-            listed: BTreeSet<ProjectFile>,
-        }
-        impl Project for SelectedProject {
-            // The fixture retains nothing and opts in explicitly: a supplied
-            // listing is selected by its live rules, for this test only.
-            fn bind_listing(
-                &self,
-                listing: &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
-            ) -> io::Result<brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing>
-            {
-                // The fixture decides the open buffer's path as well, so the
-                // overlay's bind finds every open buffer covered.
-                let buffers = BTreeSet::from([ProjectFile::new(self.base.root(), "Unsaved.java")]);
-                Ok(
-                    brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing::from_uncertified_listing(
-                        self,
-                        listing.clone(),
-                        &buffers,
-                    ),
-                )
-            }
-            fn root(&self) -> &Path {
-                self.base.root()
-            }
-            fn analyzer_languages(&self) -> BTreeSet<Language> {
-                self.base.analyzer_languages()
-            }
-            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
-                Ok(self.listed.clone())
-            }
-            fn ignore_rules_digest(&self) -> io::Result<[u8; 32]> {
-                self.base.ignore_rules_digest()
-            }
-            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
-                self.analyzable_files_from(&self.all_files()?, language)
-            }
-            fn analyzable_files_from(
-                &self,
-                files: &BTreeSet<ProjectFile>,
-                language: Language,
-            ) -> io::Result<BTreeSet<ProjectFile>> {
-                Ok(self
-                    .base
-                    .analyzable_files_from(files, language)?
-                    .into_iter()
-                    .filter(|file| file.rel_path() != Path::new("Saved.java"))
-                    .collect())
-            }
-            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
-                self.base.file_by_rel_path(path)
-            }
-            fn read_source(&self, file: &ProjectFile) -> io::Result<String> {
-                self.base.read_source(file)
-            }
-        }
-
-        let (_temp, root, _environment) = test_workspace("Saved.java", "class Saved {}\n");
-        std::fs::write(root.join("Allowed.java"), "class Allowed {}\n").unwrap();
-        let saved = ProjectFile::new(&root, "Saved.java");
-        let allowed = ProjectFile::new(&root, "Allowed.java");
-        let unsaved = ProjectFile::new(&root, "Unsaved.java");
-        let make_overlay = |listed| {
-            let overlay = Arc::new(OverlayProject::new(Arc::new(SelectedProject {
-                base: TestProject::new(&root, Language::Java),
-                listed,
-            })));
-            assert!(overlay.set(
-                saved.abs_path(),
-                "class Saved { void edited() {} }\n".into()
-            ));
-            // The delegate already selects Allowed.java: capture must keep
-            // that selection without consulting its live disk metadata.
-            assert!(overlay.set(allowed.abs_path(), "class Allowed {}\n".into()));
-            assert!(overlay.set(unsaved.abs_path(), "class Unsaved {}\n".into()));
-            overlay
-        };
-        let overlay = make_overlay(BTreeSet::from([saved.clone(), allowed.clone()]));
-        let listing = overlay.all_files_shared().unwrap();
-        assert!(listing.contains(&saved));
-        assert!(!overlay.is_bifrostignored(saved.rel_path()).unwrap());
-        let expected = BTreeSet::from([allowed.clone(), unsaved.clone()]);
-        assert_eq!(overlay.analyzable_files(Language::Java).unwrap(), expected);
-        assert_eq!(
-            overlay
-                .analyzable_files_from(&listing, Language::Java)
-                .unwrap(),
-            expected
-        );
-
-        let observed = overlay.all_files_with_ignore_observation().unwrap();
-        assert_eq!(
-            observed
-                .selection
-                .into_observation(&observed.listing.0)
-                .unwrap()
-                .selected,
-            expected,
-            "atomic capture must preserve the same delegate selection"
-        );
-
-        let with_saved =
-            brokk_bifrost_analysis::analyzer::workspace_authority::workspace_file_set_answers(
-                overlay.as_ref(),
-            )
-            .unwrap();
-        assert!(overlay.clear(&saved.abs_path()));
-        let without_saved =
-            brokk_bifrost_analysis::analyzer::workspace_authority::workspace_file_set_answers(
-                overlay.as_ref(),
-            )
-            .unwrap();
-        assert_eq!(
-            with_saved.listing, without_saved.listing,
-            "receipt selection must not count a saved buffer excluded by its delegate"
-        );
-        assert!(overlay.set(
-            saved.abs_path(),
-            "class Saved { void edited() {} }\n".into()
-        ));
-        assert_eq!(
-            overlay
-                .ignore_observation_for_files(&listing)
-                .unwrap()
-                .selected,
-            expected
-        );
-
-        let service = SearchToolsService::new_manual_ephemeral_footgun_for_project(
-            overlay.clone(),
-            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
-        )
-        .unwrap();
-        let scope = settled_snapshot(&service);
-        let request = scope.enter();
-        let analyzer = request.analyzer();
-        assert!(analyzer.indexed_blob_oid(&allowed).is_some());
-        assert!(analyzer.indexed_blob_oid(&unsaved).is_some());
-        assert!(
-            analyzer.indexed_blob_oid(&saved).is_none(),
-            "saved buffers must preserve the delegate's exclusion"
-        );
-        drop(request);
-        drop(scope);
-
-        // A differing supplied listing takes observe_supplied's live selection
-        // fallback rather than reusing the atomic capture above.
-        let added = ProjectFile::new(&root, "Added.java");
-        std::fs::write(added.abs_path(), "class Added {}\n").unwrap();
-        let mut supplied_files = (*overlay.all_files_shared().unwrap()).clone();
-        supplied_files.insert(added.clone());
-        let supplied = (Arc::new(supplied_files), Arc::new(Vec::new()));
-        let snapshot = service.analyzer_snapshot().unwrap();
-        let brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::Multi(multi) =
-            snapshot.as_ref()
-        else {
-            panic!("Java workspace has a multi analyzer");
-        };
-        let updated = multi.update_with_listing(
-            &BTreeSet::from([saved.clone(), added.clone()]),
-            Some(&supplied),
-        );
-        assert!(
-            updated.indexed_blob_oid(&saved).is_none(),
-            "supplied-listing fallback must preserve the saved-file exclusion"
-        );
-        assert!(
-            updated.indexed_blob_oid(&added).is_some(),
-            "the supplied-listing update must actually index its new source"
-        );
-        assert!(updated.indexed_blob_oid(&allowed).is_some());
-        assert!(updated.indexed_blob_oid(&unsaved).is_some());
-        drop(updated);
-        drop(snapshot);
-
-        std::fs::remove_file(saved.abs_path()).unwrap();
-        let cached_listing = overlay.all_files_shared().unwrap();
-        assert!(
-            cached_listing.contains(&saved),
-            "the delegate keeps its cached listing"
-        );
-        assert!(!saved.exists());
-        let expected_deleted = BTreeSet::from([allowed.clone(), saved.clone(), unsaved.clone()]);
-        let live = overlay
-            .analyzable_files_from(&cached_listing, Language::Java)
-            .unwrap();
-        assert_eq!(live, expected_deleted);
-        assert_eq!(overlay.analyzable_files(Language::Java).unwrap(), live);
-        let captured = overlay.all_files_with_ignore_observation().unwrap();
-        let captured_selected = captured
-            .selection
-            .into_observation(&captured.listing.0)
-            .unwrap()
-            .selected;
-        assert_eq!(
-            captured_selected, live,
-            "a cached listed path whose disk file is gone follows the live overlay rule"
-        );
-
-        let fresh = make_overlay(BTreeSet::from([allowed.clone()]));
-        let fresh_listing = fresh.all_files_shared().unwrap();
-        assert_eq!(fresh.analyzable_files(Language::Java).unwrap(), live);
-        assert_eq!(
-            fresh
-                .analyzable_files_from(&fresh_listing, Language::Java)
-                .unwrap(),
-            live
-        );
-        let fresh_captured = fresh.all_files_with_ignore_observation().unwrap();
-        assert_eq!(
-            fresh_captured
-                .selection
-                .into_observation(&fresh_captured.listing.0)
-                .unwrap()
-                .selected,
-            captured_selected
-        );
-        service.call_tool_value("refresh", json!({})).unwrap();
-        let updated_scope = settled_snapshot(&service);
-        let updated_request = updated_scope.enter();
-        let updated_rows = updated_request
-            .analyzer()
-            .indexed_source_files()
-            .rows
-            .into_iter()
-            .collect::<BTreeSet<_>>();
-        assert!(
-            updated_request
-                .analyzer()
-                .indexed_blob_oid(&saved)
-                .is_some()
-        );
-        drop(updated_request);
-        drop(updated_scope);
-        let fresh_service = SearchToolsService::new_manual_ephemeral_footgun_for_project(
-            fresh,
-            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
-        )
-        .unwrap();
-        let fresh_scope = settled_snapshot(&fresh_service);
-        let fresh_request = fresh_scope.enter();
-        assert_eq!(
-            updated_rows,
-            fresh_request
-                .analyzer()
-                .indexed_source_files()
-                .rows
-                .into_iter()
-                .collect::<BTreeSet<_>>()
-        );
-    }
 }
 
 #[cfg(test)]
@@ -35285,6 +45473,7 @@ mod host_activation_plumbing_tests {
                 Arc::clone(&project),
                 AnalyzerConfig::default(),
                 Arc::clone(&host),
+                None,
             )
             .unwrap();
         assert_same_host(&scoped, &host);
@@ -35388,7 +45577,7 @@ mod update_to_revision_tests {
     }
 
     fn logical_dump_non_content_addressed_tables(
-        store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+        store: &brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore,
     ) -> BTreeMap<String, Vec<String>> {
         store.conn.execute(|conn| {
             let mut tables: Vec<String> = {
@@ -35411,7 +45600,6 @@ mod update_to_revision_tests {
                 let is_workspace_or_revision_table = name.starts_with("workspace_")
                     || name.starts_with("rust_crate_reconciliations")
                     || name.starts_with("rust_feature_")
-                    || name.starts_with("rust_crate_versions")
                     || name.starts_with("rust_package_route_")
                     || name.starts_with("rust_workspace_claimed_paths")
                     || name.starts_with("rust_source_listing_")
@@ -35649,7 +45837,9 @@ mod update_to_revision_tests {
             Arc::clone(&guard.as_ref().unwrap().snapshot)
         };
         let store = Arc::clone(old_snapshot.store().expect("workspace store"));
-        let pre_dump = logical_dump_non_content_addressed_tables(&store);
+        let pre_dump = logical_dump_non_content_addressed_tables(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()),
+        );
 
         // Commit edits to both Rust and Java/Kotlin.
         write(&root, "src/lib.rs", "pub fn rust_v2() -> i32 { 2 }\n");
@@ -35710,26 +45900,31 @@ mod update_to_revision_tests {
 
         // Store logical dump must equal pre-fence dump, with 0 pending rows and
         // 0 FK violations.
-        let post_dump = logical_dump_non_content_addressed_tables(&store);
+        let post_dump = logical_dump_non_content_addressed_tables(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()),
+        );
         assert_eq!(
             post_dump, pre_dump,
             "refused candidate leaked rows into the analyzer store"
         );
-        let (pending, fk_violations) = store.conn.execute(|conn| {
-            let pending: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM pending_candidate_revisions",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let fk: i64 = conn
-                .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
-                    r.get(0)
-                })
-                .unwrap();
-            (pending, fk)
-        });
+        let (pending, fk_violations) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .conn
+                .execute(|conn| {
+                    let pending: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM pending_candidate_revisions",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let fk: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                            r.get(0)
+                        })
+                        .unwrap();
+                    (pending, fk)
+                });
         assert_eq!(pending, 0);
         assert_eq!(fk_violations, 0);
 
@@ -35802,7 +45997,9 @@ mod update_to_revision_tests {
             "building the persisted service must not move the aged fixture root"
         );
         let snapshot = Arc::clone(&service.read_session().unwrap().as_ref().unwrap().snapshot);
-        let store = snapshot.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            snapshot.store().unwrap().as_ref(),
+        );
         let before_dump = logical_dump_non_content_addressed_tables(store);
         write(&root, "src/lib.rs", "pub fn after_fence() {}\n");
         let after = commit_paths(&repo, &root, &["src/lib.rs"], "after");
@@ -36463,5 +46660,185 @@ mod update_to_revision_tests {
                 .map(|r| r.commit),
             Some(commit1)
         );
+    }
+}
+
+/// A selected Rust unit summary withdrawn mid-read surfaces as a typed
+/// `stale_resolution` store failure; the bounded retry must refill and answer.
+#[cfg(test)]
+mod stale_resolution_retry_tests {
+    use super::*;
+    use crate::analyzer::store::StoreError;
+    use serde_json::json;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    const TOOL: &str = "get_symbol_locations";
+
+    fn hosted_rust_service() -> (tempfile::TempDir, SearchToolsService) {
+        // The mode is fixed per process; nextest runs each test in its own.
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"stale_retry\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn target() {}\npub fn run() { target(); }\n",
+        )
+        .unwrap();
+        let service = SearchToolsService::new_manual_persisted(root).unwrap();
+        service.ensure_ready().unwrap();
+        service
+            .call_tool_value(TOOL, json!({"symbols": ["target"]}))
+            .unwrap();
+        (temp, service)
+    }
+
+    /// Runs `per_attempt(attempt)` inside each attempt's scope finish, where a
+    /// read's recorded store failure becomes the service error.
+    fn on_each_attempt(
+        attempts: &Rc<Cell<usize>>,
+        mut per_attempt: impl FnMut(usize, &crate::analyzer::AnalyzerQueryContext) + 'static,
+    ) {
+        let attempts = Rc::clone(attempts);
+        BEFORE_SCOPE_FINISH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |operation, context| {
+                if operation == TOOL {
+                    attempts.set(attempts.get() + 1);
+                    per_attempt(attempts.get(), context);
+                }
+            }));
+        });
+    }
+
+    fn stale_resolution() -> StoreError {
+        StoreError::stale_resolution("unpublished selected Rust unit")
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20013: a typed stale_resolution from a withdrawn Rust summary surfaced as Internal instead of retrying"
+    )]
+    fn withdrawn_rust_summary_retries_once_and_refills() {
+        let (_temp, service) = hosted_rust_service();
+        let db = service
+            .analyzer_snapshot()
+            .unwrap()
+            .persisted_store_path()
+            .unwrap();
+        let writer = rusqlite::Connection::open(db).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TEMP TABLE saved_versions AS SELECT * FROM main.resolution_unit_summary_versions;
+                 CREATE TEMP TABLE saved_rust_versions AS SELECT * FROM main.rust_resolution_unit_summary_versions;",
+            )
+            .unwrap();
+        let saved: i64 = writer
+            .query_row("SELECT count(*) FROM saved_rust_versions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(saved, 1, "the fixture publishes one Rust unit summary");
+        let attempts = Rc::new(Cell::new(0));
+        let fills = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&fills);
+        crate::analyzer::store::take_selected_rust_fills_for_test();
+        on_each_attempt(&attempts, move |attempt, context| {
+            recorded
+                .borrow_mut()
+                .push(crate::analyzer::store::take_selected_rust_fills_for_test());
+            if attempt == 1 {
+                // The summary is withdrawn while the attempt holds its
+                // selection, then republished before the retry starts.
+                writer
+                    .execute_batch(
+                        "DELETE FROM main.rust_resolution_unit_summary_versions;
+                         DELETE FROM main.resolution_unit_summary_versions;",
+                    )
+                    .unwrap();
+                context.record_store_error(stale_resolution());
+                writer
+                    .execute_batch(
+                        "INSERT INTO main.resolution_unit_summary_versions SELECT * FROM saved_versions;
+                         INSERT INTO main.rust_resolution_unit_summary_versions SELECT * FROM saved_rust_versions;",
+                    )
+                    .unwrap();
+            }
+        });
+        let answer = service
+            .call_tool_value(TOOL, json!({"symbols": ["target"]}))
+            .unwrap();
+        assert_eq!(attempts.get(), 2, "exactly one bounded retry");
+        assert_eq!(answer["locations"][0]["symbol"], "stale_retry.target");
+        let fills = fills.borrow();
+        assert!(
+            fills[1] >= 1,
+            "the retry must refill the withdrawn-then-republished selection: {fills:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20013: exhausted stale_resolution retries must reach the wire as a retryable snapshot refusal"
+    )]
+    fn exhausted_stale_resolution_is_a_typed_retryable_refusal() {
+        let (_temp, service) = hosted_rust_service();
+        let attempts = Rc::new(Cell::new(0));
+        on_each_attempt(&attempts, |_, context| {
+            context.record_store_error(stale_resolution());
+        });
+        let error = service
+            .call_tool_value(TOOL, json!({"symbols": ["target"]}))
+            .unwrap_err();
+        assert_eq!(attempts.get(), 2, "one retry, no loop");
+        assert_eq!(
+            error.code,
+            SearchToolsServiceErrorCode::SnapshotInstallRefused
+        );
+        let wire = serde_json::to_value(crate::rmcp_host::map_service_failure(error)).unwrap();
+        assert_eq!(wire["code"], -32603, "{wire:#}");
+        assert_eq!(wire["data"]["kind"], "snapshot_install_refused", "{wire:#}");
+        assert_eq!(wire["data"]["retryable"], true, "{wire:#}");
+        assert!(
+            wire["data"]
+                .get("io.bifrost/workspace-incomplete")
+                .is_none(),
+            "{wire:#}"
+        );
+    }
+
+    #[test]
+    fn cancellation_wins_over_a_stale_resolution_at_each_attempt() {
+        for cancel_at in [1, 2] {
+            let (_temp, service) = hosted_rust_service();
+            let token = CancellationToken::new();
+            let attempts = Rc::new(Cell::new(0));
+            let cancel = token.clone();
+            on_each_attempt(&attempts, move |attempt, context| {
+                context.record_store_error(stale_resolution());
+                if attempt == cancel_at {
+                    cancel.cancel();
+                }
+            });
+            let error = service
+                .call_tool_output_with_cancellation(
+                    TOOL,
+                    json!({"symbols": ["target"]}),
+                    RenderOptions::default(),
+                    Some(&token),
+                )
+                .unwrap_err();
+            assert_eq!(attempts.get(), cancel_at, "no retry after cancellation");
+            assert!(
+                error.message.contains("was cancelled"),
+                "cancel at {cancel_at}: {error:?}"
+            );
+            BEFORE_SCOPE_FINISH.with(|hook| *hook.borrow_mut() = None);
+        }
     }
 }

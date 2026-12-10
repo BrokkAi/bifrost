@@ -5,12 +5,11 @@
 //! workspace listing off an [`IAnalyzer`], stays here.
 
 pub use brokk_bifrost_core::path_utils::contains_glob_syntax;
-pub(crate) use brokk_bifrost_core::path_utils::{
-    contains_glob_syntax as is_glob_pattern, workspace_rel_path,
-};
+pub use brokk_bifrost_core::path_utils::selector_has_glob_syntax;
+pub(crate) use brokk_bifrost_core::path_utils::workspace_rel_path;
 pub use brokk_bifrost_core::path_utils::{
-    is_windows_absolute_path, normalize_pattern, percent_decode, rel_path_string,
-    workspace_relative_slash_path,
+    compare_rel_path_strings, is_windows_absolute_path, normalize_pattern, percent_decode,
+    rel_path_string, workspace_relative_slash_path,
 };
 
 use crate::analyzer::read_ledger::{FactSubject, WorkspaceFactFamily};
@@ -20,7 +19,9 @@ use crate::analyzer::workspace_authority::{
 use crate::analyzer::{
     IAnalyzer, Language, Project, ProjectFile, WorkspaceFileIndex, WorkspaceFileIndexCell,
 };
-use brokk_bifrost_core::analyzer::project_reads::{WorkspacePathKind, workspace_path_kind};
+use brokk_bifrost_core::analyzer::project::SourcePathRefusal;
+use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+pub use brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPathClass;
 use brokk_bifrost_store_api::error::StoreError;
 use glob::{MatchOptions, Pattern};
 use serde::Serialize;
@@ -50,6 +51,19 @@ pub fn workspace_directory_path(target: &str) -> Option<PathBuf> {
     } else {
         workspace_rel_path(normalized)
     }
+}
+
+/// Whether `project`'s view holds an entry at `rel_path`, as
+/// `ProjectFile::exists` answers for a live checkout: a file, a directory or
+/// another entry counts, and so does a link the project refuses to follow;
+/// an absent path or an indeterminate observation does not. The answer comes
+/// from the project's own view, so a tree-backed project answers from its
+/// tree and never touches the ambient disk. No read dependency is recorded.
+pub fn project_path_present(project: &dyn Project, rel_path: &Path) -> bool {
+    !matches!(
+        project.observe_rel_path(rel_path).kind,
+        WorkspacePathKind::Absent | WorkspacePathKind::Indeterminate
+    )
 }
 
 /// Normalize a relative path while refusing components that can escape or
@@ -107,6 +121,14 @@ pub enum WorkspacePathSelector {
     /// A selector naming a path that resolves outside the workspace. It
     /// selects nothing, and a caller reports the refusal.
     Refused,
+    /// A selector naming a path in the analyzer-owned namespace (git
+    /// metadata, generated state, store files). It selects nothing, and a
+    /// caller reports the class instead of an absent or escaping path.
+    AnalyzerOwned(AnalyzerOwnedPathClass),
+    /// A selector whose path the workspace could not classify. It selects
+    /// nothing, and a caller reports the request as incomplete rather than as
+    /// an unmatched or missing path.
+    Indeterminate,
 }
 
 impl WorkspacePathSelector {
@@ -117,7 +139,11 @@ impl WorkspacePathSelector {
             Self::Glob(glob) => glob.matches_with(rel, STRICT_SEPARATOR),
             Self::Files(paths) => paths.iter().any(|path| path == rel),
             Self::Directory(prefix) => rel.starts_with(prefix.as_str()),
-            Self::Invalid | Self::Unmatched | Self::Refused => false,
+            Self::Invalid
+            | Self::Unmatched
+            | Self::Refused
+            | Self::AnalyzerOwned(_)
+            | Self::Indeterminate => false,
         }
     }
 
@@ -128,7 +154,11 @@ impl WorkspacePathSelector {
             Self::Glob(glob) => vec![glob.as_str()],
             Self::Files(paths) => paths.iter().map(String::as_str).collect(),
             Self::Directory(prefix) => vec![prefix.as_str()],
-            Self::Invalid | Self::Unmatched | Self::Refused => Vec::new(),
+            Self::Invalid
+            | Self::Unmatched
+            | Self::Refused
+            | Self::AnalyzerOwned(_)
+            | Self::Indeterminate => Vec::new(),
         }
     }
 }
@@ -139,9 +169,27 @@ pub struct AmbiguousPathInput {
     pub matches: Vec<String>,
 }
 
+/// A literal workspace-relative spelling in the analyzer-owned namespace.
+/// Ownership is a property of the namespace, never of existence: the path is
+/// refused whether or not the analyzer has created it yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct AnalyzerOwnedPathInput {
+    pub input: String,
+    pub class: AnalyzerOwnedPathClass,
+}
+
 pub enum ResolvedFileInput {
     File(ProjectFile),
     Ambiguous(AmbiguousPathInput),
+    AnalyzerOwned(AnalyzerOwnedPathInput),
+    /// The literal names a path the workspace refused, could not classify, or
+    /// holds as something other than a regular file. It is terminal: neither a
+    /// basename nor a revision spelling may stand in for it, and a caller must
+    /// not report it as an ordinary missing file.
+    Blocked {
+        input: String,
+        kind: WorkspacePathKind,
+    },
     NotFound(String),
 }
 
@@ -187,17 +235,71 @@ impl<'a> WorkspaceFileResolver<'a> {
             return ResolvedFileInput::NotFound(trimmed.to_string());
         }
 
+        // An absolute spelling of an owned path is refused with its class;
+        // `workspace_rel_path` would read it as a root-anchored relative path.
+        if let Some(class) = self.classify_absolute_owned_input(trimmed) {
+            return ResolvedFileInput::AnalyzerOwned(AnalyzerOwnedPathInput {
+                input: trimmed.to_string(),
+                class,
+            });
+        }
+
         let Some(rel) = workspace_rel_path(trimmed) else {
             return ResolvedFileInput::NotFound(trimmed.to_string());
         };
 
-        if let Some(file) = self.project.file_by_rel_path(&rel) {
+        // An analyzer-owned coordinate is not source, so it never resolves to a
+        // file. Report its lexical class before any listing or kind dispatch;
+        // the check does no I/O, so a path that does not exist yet is refused
+        // exactly like one that does.
+        if let Some(class) = self
+            .project
+            .analyzer_owned_paths()
+            .classify(&self.project.root().join(&rel))
+        {
+            return ResolvedFileInput::AnalyzerOwned(AnalyzerOwnedPathInput {
+                input: trimmed.to_string(),
+                class,
+            });
+        }
+        // One recorded lookup answers both admission and kind, so a refusal is
+        // never probed a second time and never vetoed or admitted by a listing.
+        let (file, kind) = self.project.lookup_literal(&rel);
+        if let Some(file) = file {
             return ResolvedFileInput::File(file);
         }
         // A refusal at the literal path takes precedence over other files
-        // with the same basename.
-        if self.refused_path_kind(&rel).is_some() {
-            return ResolvedFileInput::NotFound(trimmed.to_string());
+        // with the same basename. The owning checkout's own admission answers
+        // an owned refusal once; nothing re-probes the listing or the live
+        // disk for it.
+        match kind {
+            WorkspacePathKind::Refused => {
+                if let Some(SourcePathRefusal::Owned(class)) =
+                    self.project.source_path_refusal(&rel)
+                {
+                    return ResolvedFileInput::AnalyzerOwned(AnalyzerOwnedPathInput {
+                        input: trimmed.to_string(),
+                        class,
+                    });
+                }
+                return ResolvedFileInput::Blocked {
+                    input: trimmed.to_string(),
+                    kind,
+                };
+            }
+            WorkspacePathKind::Indeterminate | WorkspacePathKind::Other => {
+                return ResolvedFileInput::Blocked {
+                    input: trimmed.to_string(),
+                    kind,
+                };
+            }
+            // A directory literal stays eligible for the typed directory
+            // selector and never substitutes a file with the same basename.
+            WorkspacePathKind::Directory | WorkspacePathKind::File => {
+                return ResolvedFileInput::NotFound(trimmed.to_string());
+            }
+            // Only a proven absent literal authorizes basename substitution.
+            WorkspacePathKind::Absent => {}
         }
 
         if !is_bare_literal_candidate(trimmed, &rel) {
@@ -223,6 +325,40 @@ impl<'a> WorkspaceFileResolver<'a> {
         }
     }
 
+    /// The ownership class of a native absolute path, never opening it. A path
+    /// under the workspace root (by either spelling of the root) is judged by
+    /// the project's own admission, which also follows live links; any other
+    /// absolute path (a configured catalog or store outside the root) is judged
+    /// by the namespace. Root-anchored spellings such as `/Shared.java` that
+    /// are neither under the root nor owned answer `None` and keep their
+    /// relative-path meaning.
+    fn classify_absolute_owned_input(&self, trimmed: &str) -> Option<AnalyzerOwnedPathClass> {
+        use brokk_bifrost_core::path_normalization::NormalizePath;
+
+        let path = Path::new(trimmed);
+        if !path.is_absolute() {
+            return None;
+        }
+        let normalized = path.to_path_buf().normalize();
+        let root = self.project.root();
+        let roots = [
+            Some(root.to_path_buf().normalize()),
+            root.canonicalize().ok().map(NormalizePath::normalize),
+        ];
+        for base in roots.into_iter().flatten() {
+            if let Ok(relative) = normalized.strip_prefix(&base) {
+                if relative.as_os_str().is_empty() {
+                    return None;
+                }
+                return match self.project.source_path_refusal(relative) {
+                    Some(SourcePathRefusal::Owned(class)) => Some(class),
+                    _ => None,
+                };
+            }
+        }
+        self.project.analyzer_owned_paths().classify(&normalized)
+    }
+
     /// Interpret one caller-supplied path selector against this workspace.
     ///
     /// A selector names a glob, one or more workspace files, or a workspace
@@ -231,68 +367,51 @@ impl<'a> WorkspaceFileResolver<'a> {
     /// [`WorkspacePathSelector::Unmatched`], so a caller never reads a scan of
     /// zero files as a confident answer about the workspace (#3092).
     pub fn classify_selector(&self, raw: &str) -> WorkspacePathSelector {
-        let normalized = normalize_pattern(raw.trim());
+        let trimmed = raw.trim();
+        let normalized = normalize_pattern(trimmed);
         if normalized.is_empty() {
             return WorkspacePathSelector::Invalid;
         }
-        if is_glob_pattern(&normalized) {
+        if selector_has_glob_syntax(trimmed) {
             return match Pattern::new(&normalized) {
                 Ok(glob) => WorkspacePathSelector::Glob(glob),
                 Err(_) => WorkspacePathSelector::Invalid,
             };
         }
-        match self.resolve_literal(&normalized) {
+        // The literal keeps its native spelling: a verbatim root
+        // (`\\?\C:\`) written with `/` is no longer that root on Windows.
+        match self.resolve_literal(trimmed) {
             ResolvedFileInput::File(file) => {
                 return WorkspacePathSelector::Files(vec![rel_path_string(&file)]);
             }
             ResolvedFileInput::Ambiguous(item) => {
                 return WorkspacePathSelector::Files(item.matches);
             }
+            ResolvedFileInput::AnalyzerOwned(item) => {
+                return WorkspacePathSelector::AnalyzerOwned(item.class);
+            }
+            ResolvedFileInput::Blocked { kind, .. } => {
+                return match kind {
+                    WorkspacePathKind::Refused => WorkspacePathSelector::Refused,
+                    WorkspacePathKind::Indeterminate => WorkspacePathSelector::Indeterminate,
+                    _ => WorkspacePathSelector::Unmatched,
+                };
+            }
             ResolvedFileInput::NotFound(_) => {}
         }
-        // Decided before the directory probe, which would otherwise answer
-        // for an outside directory reached through a link.
-        if workspace_rel_path(&normalized)
-            .is_some_and(|rel| self.refused_path_kind(&rel) == Some(WorkspacePathKind::Refused))
-        {
-            return WorkspacePathSelector::Refused;
-        }
+        // One typed observation classifies the directory, so a refusal or an
+        // unclassifiable path is never reported as an unmatched selector.
         match workspace_directory_path(&normalized) {
-            Some(directory) if self.project.has_directory(&directory) => {
-                WorkspacePathSelector::Directory(directory_prefix(&directory))
-            }
-            _ => WorkspacePathSelector::Unmatched,
-        }
-    }
-
-    /// Whether the contained path probe and the workspace's own omissions
-    /// agree that this path is refused. The workspace listing governs a
-    /// revision-scoped session even when the live checkout differs.
-    fn refused_path_kind(&self, rel: &Path) -> Option<WorkspacePathKind> {
-        use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
-
-        let kind = workspace_path_kind(self.project.root(), rel);
-        match kind {
-            WorkspacePathKind::Refused => {}
-            WorkspacePathKind::Other if rel.components().count() == 1 => {}
-            _ => return None,
-        }
-        let (_, omissions) = self.project.all_files_with_omissions().ok()?;
-        omissions
-            .iter()
-            .any(|omission| match kind {
-                WorkspacePathKind::Refused => {
-                    matches!(
-                        omission.reason,
-                        Reason::Symlink | Reason::SymlinkToDirectory | Reason::UnreadableSymlink
-                    ) && rel.starts_with(&omission.path)
+            Some(directory) => match self.project.observe_directory(&directory) {
+                WorkspacePathKind::Directory => {
+                    WorkspacePathSelector::Directory(directory_prefix(&directory))
                 }
-                WorkspacePathKind::Other => {
-                    omission.reason == Reason::NonRegular && rel == omission.path
-                }
-                _ => false,
-            })
-            .then_some(kind)
+                WorkspacePathKind::Refused => WorkspacePathSelector::Refused,
+                WorkspacePathKind::Indeterminate => WorkspacePathSelector::Indeterminate,
+                _ => WorkspacePathSelector::Unmatched,
+            },
+            None => WorkspacePathSelector::Unmatched,
+        }
     }
 
     fn basename_matches(&self, basename: &str) -> Option<Vec<ProjectFile>> {
@@ -424,6 +543,87 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14410: an absolute spelling of an analyzer-owned path was read as a root-anchored relative path and reported missing"
+    )]
+    fn absolute_spellings_of_owned_paths_are_typed_refusals() {
+        use crate::analyzer::Project;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("catalog")).unwrap();
+        std::fs::write(root.join("src/Shared.java"), "class Shared {}").unwrap();
+        std::fs::write(root.join("catalog/model.rs"), "").unwrap();
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        project.configure_generated_directories(&[root.join("catalog")]);
+        let analyzer = EmptyAnalyzer::new(project);
+        let resolver = WorkspaceFileResolver::for_analyzer(&analyzer);
+        for (relative, class) in [
+            (
+                ".bifrost/cache/x.db",
+                AnalyzerOwnedPathClass::GeneratedState,
+            ),
+            ("catalog/model.rs", AnalyzerOwnedPathClass::GeneratedState),
+            (".git/config", AnalyzerOwnedPathClass::GitMetadata),
+            ("src/../.git/config", AnalyzerOwnedPathClass::GitMetadata),
+        ] {
+            let absolute = root.join(relative).to_string_lossy().into_owned();
+            assert!(
+                matches!(
+                    resolver.resolve_literal(&absolute),
+                    ResolvedFileInput::AnalyzerOwned(AnalyzerOwnedPathInput { class: found, .. })
+                        if found == class
+                ),
+                "{absolute}"
+            );
+            assert!(
+                matches!(
+                    resolver.classify_selector(&absolute),
+                    WorkspacePathSelector::AnalyzerOwned(found) if found == class
+                ),
+                "{absolute}"
+            );
+        }
+        // A root-anchored spelling that is neither under the root nor owned
+        // keeps its existing answer.
+        for outside in ["/Shared.java", "/elsewhere/none.rs"] {
+            assert!(
+                matches!(
+                    resolver.resolve_literal(outside),
+                    ResolvedFileInput::NotFound(_)
+                ),
+                "{outside}"
+            );
+        }
+    }
+
+    // Windows rejects `*` in a name with ERROR_INVALID_NAME; no entry can
+    // exist under such a name, so it is absent, never a containment refusal.
+    #[cfg(windows)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18158: on Windows a glob tried as a literal (`wide/*`) or a path-like symbol with `*` was refused as resolving outside the workspace"
+    )]
+    fn names_windows_cannot_represent_are_absent_not_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("wide")).unwrap();
+        std::fs::write(root.join("wide/a.rs"), "").unwrap();
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let analyzer = EmptyAnalyzer::new(project);
+        let resolver = WorkspaceFileResolver::for_analyzer(&analyzer);
+        for name in ["wide/*", "(*Store).Get"] {
+            assert!(
+                matches!(
+                    resolver.resolve_literal(name),
+                    ResolvedFileInput::NotFound(_)
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn relative_path_normalization_removes_rendered_current_directory() {
         let normalized = normalize_relative_components(Path::new("./src/main.rs")).unwrap();
         assert_eq!(workspace_relative_slash_path(&normalized), "src/main.rs");
@@ -533,7 +733,10 @@ mod tests {
         let resolver = WorkspaceFileResolver::for_analyzer(&analyzer);
         assert!(matches!(
             resolver.resolve_literal("notes.txt"),
-            ResolvedFileInput::NotFound(_)
+            ResolvedFileInput::Blocked {
+                kind: WorkspacePathKind::Other,
+                ..
+            }
         ));
 
         assert!(matches!(

@@ -7,10 +7,13 @@ use super::results::{
 use super::*;
 use crate::analyzer::semantic::LengthDelimitedDigest;
 use brokk_bifrost_analysis::analyzer::{LoopCandidate, LoopCoordinates, LoopKind, loop_candidates};
-use brokk_bifrost_flow::flow_state::{
-    FlowStateAxis, FlowStateRequest, LoopRepeatAnswer, LoopRepeatIncompleteReason, LoopSourceKind,
-    LoopSourceSite,
-};
+use brokk_bifrost_flow_api::flow_state::LoopRepeatAnswer;
+use brokk_bifrost_flow_api::flow_state::LoopRepeatIncompleteReason;
+use brokk_bifrost_flow_api::flow_state::LoopSourceKind;
+use brokk_bifrost_flow_api::flow_state::LoopSourceSite;
+use brokk_bifrost_flow_lib::flow_state::FlowStateAxis;
+use brokk_bifrost_flow_lib::flow_state::FlowStateAxisSet;
+use brokk_bifrost_flow_lib::flow_state::FlowStateRequest;
 
 const LOOP_RELATION_ID_DOMAIN: &[u8] = b"bifrost.code_query.loop_relation.v1";
 const LOOP_AXES: &[FlowStateAxis] = &[FlowStateAxis::DominanceRelation];
@@ -111,7 +114,7 @@ fn report_open(
                 .language()
                 .language()
                 .config_label(),
-            format!(
+            brokk_bifrost_core::bounded_prose!(
                 "{} has open loop relation evidence: {reason:?}",
                 procedure.wire_id()
             ),
@@ -120,6 +123,7 @@ fn report_open(
         cause,
     );
     diagnostic.source = procedure.diagnostic_source();
+    diagnostic.record_source_gap_site();
     if cause.is_none() {
         diagnostic.origin_paths = DiagnosticOriginPaths::single_file(procedure.file());
     }
@@ -139,15 +143,17 @@ pub(super) fn loop_relation_expansions<'a>(
         Err(reason) => {
             let cause = match reason.base_cause() {
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Attributed(_) => unreachable!("base cause has no provenance layer"),
-                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped { cause, .. } => *cause,
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped { stop, .. } => stop.cause(),
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled => Some(DerivationExecutionCause::Cancelled),
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::BudgetRefusal => Some(DerivationExecutionCause::Budget),
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticModelsPending
                 | brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(_)
                 | brokk_bifrost_analysis::analyzer::QueryReadIncomplete::InternalInvariant(_)
                 | brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(_) => Some(DerivationExecutionCause::Provider),
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(_)
                 | brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ArtifactUnavailable(_)
-                | brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceGap(_) => None,
+                | brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceGap(_)
+                | brokk_bifrost_analysis::analyzer::QueryReadIncomplete::RouteEvidenceGap(_) => None,
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GapOrigin(_) => reason.execution_cause(),
             };
             report_open(workspace.analyzer(), procedure, reason, cause, diagnostics);
@@ -193,11 +199,14 @@ pub(super) fn loop_relation_expansions<'a>(
             })
             .collect();
     };
-    let state = flow_state_cache.for_materialized_procedure(
+    // Loop repetition reads only dominance, so property reaching (minutes of
+    // inert-drop proofs on a large Rust procedure) is not derived.
+    let state = flow_state_cache.for_materialized_procedure_axes(
         workspace,
         procedure.file(),
         outcome,
         &procedure.handle,
+        FlowStateAxisSet::of(LOOP_AXES),
         cancellation,
     );
     let Some(derivation) = state
@@ -242,7 +251,10 @@ pub(super) fn loop_relation_expansions<'a>(
     // One budget is shared by all loop sites in this procedure.
     let mut request = FlowStateRequest::new(
         &token,
-        brokk_bifrost_flow::flow_state::FlowStateRequestMemos::new(workspace.retention_budget()),
+        brokk_bifrost_flow_lib::flow_state::FlowStateRequestMemos::new(
+            workspace.retention_budget(),
+        ),
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
     );
     candidates
         .rows
@@ -310,9 +322,9 @@ pub(super) fn loop_relation_expansions<'a>(
                 LoopRepeatAnswer::Open { reasons } => {
                     let cause = reasons.iter().find_map(|reason| match reason {
                         LoopRepeatIncompleteReason::Flow(reason) => match reason {
-                            brokk_bifrost_flow::flow_state::FlowStateIncompleteReason::Cancelled => Some(DerivationExecutionCause::Cancelled),
-                            brokk_bifrost_flow::flow_state::FlowStateIncompleteReason::BudgetExhausted { .. }
-                            | brokk_bifrost_flow::flow_state::FlowStateIncompleteReason::PropertySnapshotBudgetExhausted { .. } => Some(DerivationExecutionCause::Budget),
+                            brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason::Cancelled => Some(DerivationExecutionCause::Cancelled),
+                            brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason::BudgetExhausted { .. }
+                            | brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason::PropertySnapshotBudgetExhausted { .. } => Some(DerivationExecutionCause::Budget),
                             _ => None,
                         },
                         _ => None,

@@ -1,18 +1,60 @@
 use super::*;
 use crate::analyzer::semantic_model::{
-    ActiveSemanticModelSnapshot, CatalogOptions, CompilerOptions, SemanticModelActivationEvidence,
+    CatalogOptions, CompilerOptions, SemanticModelActivationEvidence,
     SemanticModelActivationRequest, SemanticModelCallApplication, SemanticModelCallableDisposition,
     SemanticModelCallableKey, SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome,
     SemanticPackCatalog, SessionPackSource, SessionPackSourceKind, SourceFormat,
-    acquire_active_semantic_models, compile_source,
+    acquire_active_semantic_models_with_read, compile_source,
 };
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use semver::Version;
+
+use crate::analyzer::semantic_model::{
+    FamilyOpen,
+    catalog::{CatalogError, statements},
+};
+use crate::analyzer::store::model_catalog::{
+    CatalogParam, CatalogReadError, CatalogRowError, CatalogRowReader, OwnedCatalogRows,
+    catalog_row_error,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+struct FailedQuestion {
+    statement: &'static str,
+    open: FamilyOpen,
+    calls: AtomicUsize,
+    questions: std::sync::Mutex<Vec<String>>,
+}
+impl CatalogRowReader for FailedQuestion {
+    fn row_error(&self, operation: &'static str, error: CatalogRowError) -> CatalogReadError {
+        catalog_row_error(operation, error).into()
+    }
+    fn owned_rows(
+        &self,
+        statement: &str,
+        _: &[(&str, CatalogParam<'_>)],
+        _: &CancellationToken,
+    ) -> Result<OwnedCatalogRows, CatalogReadError> {
+        self.questions.lock().unwrap().push(statement.to_owned());
+        if statement.contains(self.statement.trim_end().trim_end_matches(';')) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            return Err(CatalogError::FamilyOpen(self.open).into());
+        }
+        Ok(OwnedCatalogRows {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
+}
 
 fn activate_rust_pack(
     workspace: &WorkspaceAnalyzer,
     source: &str,
     source_id: &str,
-) -> std::sync::Arc<ActiveSemanticModelSnapshot> {
+) -> SemanticModelInput {
     let pack = compile_source(
         SourceFormat::Json,
         source.as_bytes(),
@@ -30,7 +72,7 @@ fn activate_rust_pack(
             },
         )
         .expect("register Rust test model");
-    let activation = acquire_active_semantic_models(
+    let (activation, activation_read) = acquire_active_semantic_models_with_read(
         workspace.analyzer(),
         &catalog,
         None,
@@ -40,6 +82,7 @@ fn activate_rust_pack(
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "rust".to_owned(),
                 ecosystem: "cargo".to_owned(),
                 package: None,
@@ -55,8 +98,9 @@ fn activate_rust_pack(
         },
         &CancellationToken::default(),
     );
+    let activation_read = SemanticModelInput::Activation(activation_read);
     match activation {
-        SemanticModelRuntimeOutcome::Ready { snapshot, .. } => snapshot,
+        SemanticModelRuntimeOutcome::Ready { .. } => activation_read,
         other => panic!("Rust test model activates: {other:#?}"),
     }
 }
@@ -70,91 +114,112 @@ fn execute_rust_query(workspace: &WorkspaceAnalyzer, query: CodeQuery) -> CodeQu
 }
 
 #[test]
-fn rust_call_selector_includes_resolved_tokio_spawn() {
-    let project = InlineTestProject::with_language(Language::Rust)
-        .file(
-            "Cargo.toml",
-            "[package]\nname = \"tokio_call_selector\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        )
-        .file(
-            "src/lib.rs",
-            "pub fn launch() { tokio::spawn(async {}); }\n",
-        )
-        .build();
-    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-    let query = CodeQuery::from_json(&json!({
-        "languages": ["rust"],
-        "match": {
-            "kind": "call",
-            "receiver": { "name": "tokio" },
-            "callee": { "name": "spawn" }
-        },
-        "result_detail": "full"
-    }))
-    .expect("M01 Tokio subject selector");
-
-    let result = execute_rust_query(&workspace, query);
-    assert_eq!(
-        result.completion(),
-        CodeQueryCompletion::Complete,
-        "{result:#?}"
-    );
-    assert_eq!(
-        result.results.len(),
-        1,
-        "the call selector must retain the Tokio task subject: {result:#?}"
-    );
-    assert!(
-        matches!(
-            &result.results[0].value,
-            CodeQueryResultValue::StructuralMatch { value }
-                if value.kind == "concurrent_spawn" && value.text.contains("tokio::spawn")
-        ),
-        "the selected subject remains explicitly identified as a concurrent spawn: {result:#?}"
-    );
-}
-
-#[test]
 #[brokk_bifrost_test_macros::hardwon(
-    "#12460: an unretained external dependency hid a local Drop absence"
+    "#13950: semantic-model overlay row limit set truncated without naming its cause"
 )]
-fn task_spawn_transfers_capture_and_preserves_open_object_set() {
+fn semantic_model_overlay_row_limit_names_configured_cap() {
     let project = InlineTestProject::with_language(Language::Rust)
         .file(
             "Cargo.toml",
-            "[package]\nname = \"task_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ntokio = \"1\"\n",
+            "[package]\nname = \"overlay_limit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         )
-        .file(
-            "src/lib.rs",
-            r#"pub struct Sender;
-impl Sender { fn send(&self) {} }
-fn channel() -> (Sender, ()) { (Sender, ()) }
-
-pub fn resolved_sender_worker() {
-    let (sender, _receiver) = channel();
-    std::thread::spawn(move || sender.send());
-}
-
-pub fn tokio_sender_worker() {
-    let (sender, _receiver) = channel();
-    tokio::spawn(async move { sender.send(); });
-}
-
-pub fn unresolved_tokio_spawn_blocking_worker() {
-    let (sender, _receiver) = channel();
-    ::tokio::task::spawn_blocking(move || sender.send());
-}
-
-pub fn process_control() {
-    let _child = std::process::Command::new("worker").spawn();
-}
-"#,
-        )
+        .file("src/lib.rs", "pub fn example() {}\n")
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-    let snapshot = activate_rust_pack(
+    let activation = activate_rust_pack(
         &workspace,
         r#"{
+          "schema_version": 2,
+          "pack_id": "test.overlay-limit",
+          "version": "0.1.0",
+          "producer": { "name": "fixture", "version": "1.0.0" },
+          "language": "rust",
+          "ecosystem": "cargo",
+          "compatibility": { "bifrost": ">=0.8.0, <1.0.0", "toolchains": [] },
+          "provenance": { "source": "test fixture", "revision": "fixture" },
+          "license": "Apache-2.0",
+          "completeness": "complete",
+          "safety": { "generated_code_only": false, "review_required": false },
+          "shards": [{
+            "id": "types", "activation": [{}],
+            "payload": { "kind": "declaration_facts", "types": [{
+              "id": "model-alpha", "name": "model.Alpha", "type_kind": "struct",
+              "visibility": "public",
+              "locator": { "kind": "artifact", "path": "model/src/lib.rs", "symbol": "model.Alpha" }
+            }, {
+              "id": "model-beta", "name": "model.Beta", "type_kind": "struct",
+              "visibility": "public",
+              "locator": { "kind": "artifact", "path": "model/src/lib.rs", "symbol": "model.Beta" }
+            }], "members": [{
+              "id": "alpha-method", "owner": "model-alpha", "name": "a_method",
+              "member_kind": "method", "visibility": "public", "is_static": true,
+              "signature": { "parameters": [] },
+              "locator": { "kind": "artifact", "path": "model/src/lib.rs", "symbol": "model.Alpha.a_method" }
+            }, {
+              "id": "alpha-field", "owner": "model-alpha", "name": "z_field",
+              "member_kind": "field", "visibility": "public",
+              "locator": { "kind": "artifact", "path": "model/src/lib.rs", "symbol": "model.Alpha.z_field" }
+            }], "relations": [] }
+          }]
+        }"#,
+        "test:overlay-limit",
+    );
+    let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+        workspace.analyzer(),
+        activation,
+    );
+    let query = |limit| {
+        CodeQuery::from_json(&json!({
+            "languages": ["rust"], "match": {"kind": "class"},
+            "steps": [{"op": "enclosing_decl"}], "limit": limit
+        }))
+        .unwrap()
+    };
+    let complete = execute_rust_query(&workspace, query(2));
+    assert_eq!(complete.results.len(), 2, "{complete:#?}");
+    assert!(!complete.truncated, "{complete:#?}");
+    let members = CodeQuery::from_json(&json!({
+        "languages": ["rust"], "match": {"kind": "class", "name": "model.Alpha"},
+        "steps": [{"op": "enclosing_decl"}, {"op": "members"}], "limit": 1
+    }))
+    .unwrap();
+    let members = execute_rust_query(&workspace, members);
+    assert_eq!(members.results.len(), 1, "{members:#?}");
+    assert!(!members.truncated, "{members:#?}");
+    assert!(
+        !members
+            .diagnostics
+            .iter()
+            .any(|d| d.code() == CodeQueryDiagnosticCode::ResultLimitReached)
+    );
+    assert_eq!(members.completion(), CodeQueryCompletion::Complete);
+    let limited = execute_rust_query(&workspace, query(1));
+    assert_eq!(limited.results.len(), 1, "{limited:#?}");
+    assert!(limited.truncated, "{limited:#?}");
+    let diagnostics: Vec<_> = limited
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code() == CodeQueryDiagnosticCode::ResultLimitReached)
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{limited:#?}");
+    assert!(
+        diagnostics[0]
+            .message()
+            .contains("model declarations are appended in qualified-name order")
+    );
+    assert!(!diagnostics[0].message().contains("project-relative path"));
+    assert_eq!(
+        diagnostics[0].incompleteness(),
+        brokk_bifrost_rql::Incompleteness::ConfiguredCap
+    );
+    assert!(matches!(
+        limited.completion(),
+        CodeQueryCompletion::Incomplete { .. }
+    ));
+}
+
+// Trimmed engine fixture only; never registered outside these tests.
+const TASK_SPAWN_TEST_MODEL: &str = r#"{
           "schema_version": 2,
           "pack_id": "test.rust-tokio-spawn",
           "version": "0.1.0",
@@ -278,9 +343,94 @@ pub fn process_control() {
               }]
             }] }
           }]
-        }"#,
-        "test:rust-tokio-spawn",
+        }"#;
+
+#[test]
+fn rust_call_selector_includes_resolved_tokio_spawn() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"tokio_call_selector\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn launch() { tokio::spawn(async {}); }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["rust"],
+        "match": {
+            "kind": "call",
+            "receiver": { "name": "tokio" },
+            "callee": { "name": "spawn" }
+        },
+        "result_detail": "full"
+    }))
+    .expect("M01 Tokio subject selector");
+
+    let result = execute_rust_query(&workspace, query);
+    assert_eq!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:#?}"
     );
+    assert_eq!(
+        result.results.len(),
+        1,
+        "the call selector must retain the Tokio task subject: {result:#?}"
+    );
+    assert!(
+        matches!(
+            &result.results[0].value,
+            CodeQueryResultValue::StructuralMatch { value }
+                if value.kind == "concurrent_spawn" && value.text.contains("tokio::spawn")
+        ),
+        "the selected subject remains explicitly identified as a concurrent spawn: {result:#?}"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#12460: an unretained external dependency hid a local Drop absence"
+)]
+fn task_spawn_transfers_capture_and_preserves_open_object_set() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"task_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ntokio = \"1\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub struct Sender;
+impl Sender { fn send(&self) {} }
+fn channel() -> (Sender, ()) { (Sender, ()) }
+
+pub fn resolved_sender_worker() {
+    let (sender, _receiver) = channel();
+    std::thread::spawn(move || sender.send());
+}
+
+pub fn tokio_sender_worker() {
+    let (sender, _receiver) = channel();
+    tokio::spawn(async move { sender.send(); });
+}
+
+pub fn unresolved_tokio_spawn_blocking_worker() {
+    let (sender, _receiver) = channel();
+    ::tokio::task::spawn_blocking(move || sender.send());
+}
+
+pub fn process_control() {
+    let _child = std::process::Command::new("worker").spawn();
+}
+"#,
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let activation_read =
+        activate_rust_pack(&workspace, TASK_SPAWN_TEST_MODEL, "test:rust-tokio-spawn");
+    let snapshot = activation_read.snapshot().expect("activated Rust model");
     let spawn_model = snapshot.active_models().procedure_summaries_for_member(
         crate::analyzer::semantic_model::ProcedureSummaryMemberKey::new(
             "rust", "tokio", "spawn", false, 1,
@@ -330,9 +480,9 @@ pub fn process_control() {
         SemanticModelCallableDisposition::Unique,
         "{std_spawn_callable:#?}"
     );
-    let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+    let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
         workspace.analyzer(),
-        Some(snapshot),
+        activation_read,
     );
     let query = CodeQuery::from_json(&json!({
         "languages": ["rust"],
@@ -515,7 +665,7 @@ trait CommandExt {
         )
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-    let snapshot = activate_rust_pack(
+    let activation_read = activate_rust_pack(
         &workspace,
         r#"{
           "schema_version": 2,
@@ -552,9 +702,9 @@ trait CommandExt {
         }"#,
         "test:rust-async-signal",
     );
-    let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+    let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
         workspace.analyzer(),
-        Some(snapshot),
+        activation_read,
     );
 
     let run = |callee: &str| {
@@ -602,5 +752,366 @@ trait CommandExt {
                 if value.effect_id.as_deref() == Some("bifrost.async_signal_unsafe")
         )),
         "the unsafe helper before the callback stays outside its exact procedure: {good:#?}"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#13611: Open summary reads allowed modeled detached task transfers"
+)]
+fn detached_task_transfers_refuse_open_models_and_recover() {
+    use crate::analyzer::semantic_model::{
+        ProcedureSummaryMemberKey, SemanticModelMatchDisposition,
+    };
+    use crate::structural::search::results::{DiagnosticExecutionCause, Incompleteness};
+
+    let project = InlineTestProject::new()
+        .file("Cargo.toml", "[package]\nname = \"open_task_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ntokio = \"1\"\n")
+        .file("src/lib.rs", r#"pub struct Sender;
+impl Sender { fn send(&self) {} }
+pub fn worker(sender: Sender, other: Sender) {
+    std::thread::spawn(move || sender.send());
+    tokio::spawn(async move { other.send(); });
+}
+"#)
+        // Rust spawn APIs are modeled ordinary calls; Go's exact `go` syntax
+        // supplies an independent real intrinsic detached-transfer control.
+        .file("go.mod", "module example.com/intrinsic\n\ngo 1.24\n")
+        .file("worker.go", "package intrinsic\nfunc worker() { value := 1; go func(x int) {}(value) }\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let snapshot = activate_rust_pack(&workspace, TASK_SPAWN_TEST_MODEL, "test:open-task-spawn")
+        .snapshot()
+        .unwrap()
+        .clone();
+    // Keep exact declarations and std's positive model control, but remove
+    // Tokio's summary. Its Open empty read must not prove no transfer. The
+    // Rust producer's std-only identity fallback rejects an open std census,
+    // which is a separate provider boundary rather than this RQL consumer.
+    let mut missing_tokio: serde_json::Value = serde_json::from_str(TASK_SPAWN_TEST_MODEL).unwrap();
+    missing_tokio["shards"][1]["payload"]["summaries"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|summary| summary["id"] != "tokio-spawn-task");
+    let empty = activate_rust_pack(
+        &workspace,
+        &missing_tokio.to_string(),
+        "test:open-empty-task-spawn",
+    )
+    .snapshot()
+    .unwrap()
+    .clone();
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["rust", "go"],
+        "match": {"kind": "function", "name": "worker"},
+        "steps": [{"op": "procedure_of"}, {"op": "detached_task_transfers"}],
+        "result_detail": "full"
+    }))
+    .unwrap();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let run = |selected| {
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+            workspace.analyzer(),
+            SemanticModelInput::Activation(
+                crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    Some(selected),
+                    crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                ),
+            ),
+        );
+        execute_workspace(&workspace, &flow, &query)
+    };
+    let closed = run(snapshot.clone());
+    assert_eq!(
+        closed.completion(),
+        CodeQueryCompletion::Complete,
+        "{closed:#?}"
+    );
+    let transfer_ids = |result: &CodeQueryResult| {
+        result
+            .results
+            .iter()
+            .filter_map(|item| match &item.value {
+                CodeQueryResultValue::DetachedTaskTransfer { value } => {
+                    Some((value.language, value.id.clone()))
+                }
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let closed_ids = transfer_ids(&closed);
+    let (captures, intrinsic): (std::collections::BTreeSet<_>, std::collections::BTreeSet<_>) =
+        closed_ids
+            .iter()
+            .cloned()
+            .partition(|(language, _)| *language == "rust");
+    assert!(
+        !captures.is_empty(),
+        "reviewed models add moved captures: {closed:#?}"
+    );
+    assert!(
+        !intrinsic.is_empty(),
+        "real Go calls retain intrinsic transfers: {closed:#?}"
+    );
+
+    for (selected, open, retained) in [
+        (
+            snapshot.clone(),
+            FamilyOpen::jvm("test summary read failed"),
+            true,
+        ),
+        (
+            empty.clone(),
+            FamilyOpen::jvm("test empty summary read failed"),
+            false,
+        ),
+        (snapshot.clone(), FamilyOpen::jvm_cancelled(), true),
+    ] {
+        let reader = Arc::new(FailedQuestion {
+            statement: statements::SUMMARY_MEMBER,
+            open,
+            calls: AtomicUsize::new(0),
+            questions: std::sync::Mutex::new(Vec::new()),
+        });
+        let failing = selected.test_with_question_reader(reader.clone());
+        let candidates =
+            failing
+                .active_models()
+                .procedure_summaries_for_member(ProcedureSummaryMemberKey::new(
+                    "rust", "tokio", "spawn", false, 1,
+                ));
+        assert!(
+            matches!(
+                candidates.disposition,
+                SemanticModelMatchDisposition::Open(_)
+            ),
+            "failed reads={}, questions={:?}; {candidates:#?}",
+            reader.calls.load(Ordering::Relaxed),
+            reader.questions.lock().unwrap()
+        );
+        assert_eq!(!candidates.records.is_empty(), retained, "{candidates:#?}");
+        let result = run(failing);
+        if open.is_cancellation() {
+            assert_eq!(
+                result.completion(),
+                CodeQueryCompletion::Cancelled,
+                "{result:#?}"
+            );
+        } else {
+            assert!(
+                matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+                "{result:#?}"
+            );
+        }
+        assert_eq!(
+            transfer_ids(&result),
+            intrinsic,
+            "Open refuses Rust model rows and preserves intrinsic Go transfers: {result:#?}"
+        );
+        let cause = if open.is_cancellation() {
+            DiagnosticExecutionCause::Cancelled
+        } else {
+            DiagnosticExecutionCause::Provider
+        };
+        assert!(
+            result.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code()
+                    == if open.is_cancellation() {
+                        CodeQueryDiagnosticCode::Cancelled
+                    } else {
+                        CodeQueryDiagnosticCode::SemanticAnalysisPartial
+                    }
+                    && diagnostic.impact() == CodeQueryDiagnosticImpact::Incomplete
+                    && diagnostic.incompleteness() == Incompleteness::Operational(cause)
+            }),
+            "the existing consumer must preserve typed operational incompleteness: {result:#?}"
+        );
+        assert!(
+            reader.calls.load(Ordering::Relaxed) > 1,
+            "both the boundary probe and real consumer must execute the failing question"
+        );
+        // Same workspace and flow cache; a fresh healthy request cannot reuse
+        // an Open answer or retain the prior request's diagnostic.
+        let recovered = run(snapshot.clone());
+        assert_eq!(
+            recovered.completion(),
+            CodeQueryCompletion::Complete,
+            "{recovered:#?}"
+        );
+        assert_eq!(transfer_ids(&recovered), closed_ids, "{recovered:#?}");
+        assert!(
+            !recovered.diagnostics.iter().any(|diagnostic| {
+                matches!(diagnostic.incompleteness(), Incompleteness::Operational(_))
+            }),
+            "{recovered:#?}"
+        );
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17890: external selectors silently excluded modeled overload families"
+)]
+fn external_callee_selector_attests_overload_families() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("Cargo.toml", "[package]\nname = \"family_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nsevenz_rust2 = \"0.1\"\n")
+        .file("src/lib.rs", "use sevenz_rust2::decompress_file as extract; fn local(x: i32) {} pub fn run() { extract(1, 2); local(1); std::mem::drop(1); }\n")
+        .build();
+    for (complete, model_complete) in [(true, true), (false, true), (false, false)] {
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let member = |id: &str| {
+            json!({
+                "id": id, "owner": "mem", "name": "decompress_file", "member_kind": "function",
+                "visibility": "public", "is_static": true, "callable_family_complete": model_complete,
+                "signature": {"parameters": [{"name": "path", "type": {"kind": "named", "name": "str"}}, {"name": "dest", "type": {"kind": "named", "name": "str"}}]},
+                "locator": {"kind": "artifact", "path": "sevenz/src/lib.rs", "symbol": "sevenz_rust2.decompress_file"}
+            })
+        };
+        let model = json!({
+            "schema_version": 2, "pack_id": "test.drop-family", "version": "0.1.0",
+            "producer": {"name": "fixture", "version": "1.0.0"}, "language": "rust", "ecosystem": "cargo",
+            "compatibility": {"bifrost": ">=0.8.0, <1.0.0", "toolchains": []},
+            "provenance": {"source": "test fixture", "revision": "fixture"}, "license": "Apache-2.0",
+            "completeness": if model_complete {"complete"} else {"partial"},
+            "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{"id": "family", "activation": [{}], "payload": {"kind": "declaration_facts",
+                "types": [{"id": "mem", "name": "sevenz_rust2", "type_kind": "module", "visibility": "public",
+                    "locator": {"kind": "artifact", "path": "sevenz/src/lib.rs", "symbol": "sevenz_rust2"}}],
+                "members": [member("drop.one"), member("drop.two")], "relations": []}}]
+        });
+        let activation = activate_rust_pack(&workspace, &model.to_string(), "test:drop-family");
+        let snapshot = activation.snapshot().unwrap();
+        let overlay = snapshot.semantic_model_overlay().unwrap();
+        let records = overlay.symbols_named_for("decompress_file", "rust").records;
+        let record = records
+            .iter()
+            .find(|record| record.id == "drop.one")
+            .unwrap();
+        let family = if complete {
+            overlay.callable_family_id_for_symbol(record)
+        } else {
+            overlay.callable_possible_family_id_for_symbol(record)
+        }
+        .expect("family identity");
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+            workspace.analyzer(),
+            activation,
+        );
+        let query = CodeQuery::from_sexp(r#"(exact-external-callee :resolves-to "sevenz_rust2.decompress_file" (call-shape (language rust (call :callee (name "extract")))))"#).unwrap();
+        let mut wire = query.to_canonical_json();
+        let key = if complete {
+            "active_semantic_model"
+        } else {
+            "possible_semantic_model"
+        };
+        wire["steps"].as_array_mut().unwrap().last_mut().unwrap()["resolves_to"] =
+            json!({(key): family, "callable_name": "decompress_file"});
+        let query = CodeQuery::from_json(&wire).unwrap();
+        let result = execute_code_query_detailed_eager_index_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+        )
+        .result;
+        assert_eq!(
+            result.results.len(),
+            usize::from(model_complete),
+            "complete={complete}, model_complete={model_complete}: {result:#?}"
+        );
+        assert_eq!(
+            matches!(result.completion(), CodeQueryCompletion::Complete),
+            complete,
+            "{result:#?}"
+        );
+        if !complete && model_complete {
+            // A possible family must not taint a call proven to target a
+            // workspace function or a different exact external function.
+            for callee in ["local", "drop"] {
+                let source = format!(
+                    r#"(exact-external-callee :resolves-to "sevenz_rust2.decompress_file" (call-shape (language rust (call :callee (name "{callee}")))))"#
+                );
+                let query = CodeQuery::from_sexp(&source).unwrap();
+                let mut other_wire = query.to_canonical_json();
+                other_wire["steps"]
+                    .as_array_mut()
+                    .unwrap()
+                    .last_mut()
+                    .unwrap()["resolves_to"] =
+                    wire["steps"].as_array().unwrap().last().unwrap()["resolves_to"].clone();
+                let query = CodeQuery::from_json(&other_wire).unwrap();
+                let other = execute_code_query_detailed_eager_index_workspace(
+                    &workspace,
+                    &brokk_bifrost_flow::FlowWorkspaceState::default(),
+                    &query,
+                    CodeQueryExecutionLimits::default(),
+                    None,
+                )
+                .result;
+                assert!(other.results.is_empty(), "{callee}: {other:#?}");
+                assert!(
+                    matches!(other.completion(), CodeQueryCompletion::Complete),
+                    "{callee}: {other:#?}"
+                );
+            }
+        }
+        if complete {
+            wire["steps"].as_array_mut().unwrap().last_mut().unwrap()["resolves_to"] = json!({"active_semantic_model": "missing-family", "callable_name": "decompress_file"});
+            let missing = CodeQuery::from_json(&wire).unwrap();
+            let missing = execute_code_query_detailed_eager_index_workspace(
+                &workspace,
+                &brokk_bifrost_flow::FlowWorkspaceState::default(),
+                &missing,
+                CodeQueryExecutionLimits::default(),
+                None,
+            )
+            .result;
+            assert!(missing.results.is_empty());
+            assert!(
+                !matches!(missing.completion(), CodeQueryCompletion::Complete),
+                "{missing:#?}"
+            );
+        }
+    }
+
+    // A module sharing a function's qualified spelling is not a callable.
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let mut model: serde_json::Value = serde_json::from_str(TASK_SPAWN_TEST_MODEL).unwrap();
+    model["shards"][0]["payload"]["types"].as_array_mut().unwrap().push(json!({
+        "id": "non-callable-shadow", "name": "tokio.spawn", "type_kind": "module", "visibility": "public",
+        "locator": {"kind": "artifact", "path": "tokio/src/shadow.rs", "symbol": "tokio.spawn"}
+    }));
+    let activation = activate_rust_pack(&workspace, &model.to_string(), "test:non-callable-shadow");
+    let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+        workspace.analyzer(),
+        activation,
+    );
+    let overlay_read = workspace.analyzer().semantic_model_overlay_read();
+    let overlay = overlay_read.published().expect("active model overlay");
+    assert_eq!(
+        overlay
+            .symbols_with_id_for("non-callable-shadow", "rust")
+            .records
+            .len(),
+        1
+    );
+    assert!(
+        overlay
+            .symbols_named_for("tokio.spawn", "rust")
+            .records
+            .iter()
+            .any(|symbol| symbol.id == "tokio.spawn.callable")
+    );
+    let target = crate::query::CallIdentity::Stable("non-callable-shadow".into());
+    let names = super::super::call_shape::exact_external_callee_target_names(
+        workspace.analyzer(),
+        &target,
+        Language::Rust,
+        None,
+    );
+    assert!(
+        names.is_empty(),
+        "a module cannot supply a callable name: {names:?}"
     );
 }

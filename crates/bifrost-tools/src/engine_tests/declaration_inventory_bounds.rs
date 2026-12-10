@@ -1,5 +1,5 @@
 use brokk_bifrost_analysis::analyzer::i_analyzer::{AnalyzerQueryScope, IAnalyzer};
-use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
     BoundedFileCache, BulkFileStateSource, ByteBoundedStore, FileStateCacheKey, LanguageAdapter,
     TreeSitterAnalyzer, store_context_from_store,
@@ -24,8 +24,9 @@ fn project(language: Language, files: &[(&str, &str)]) -> (tempfile::TempDir, Ar
 }
 
 fn persisted<A: LanguageAdapter>(project: Arc<dyn Project>, adapter: A) -> TreeSitterAnalyzer<A> {
-    let store = AnalyzerStore::open_persistent(&project.root().join("analyzer.db")).unwrap();
-    let context = store_context_from_store(project.as_ref(), store, false);
+    let store =
+        ConcreteAnalyzerStore::open_persistent(&project.root().join("analyzer.db")).unwrap();
+    let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
     TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
         project,
         adapter,
@@ -218,10 +219,11 @@ fn stale_path_module_batches_report_unavailable_instead_of_absence() {
             .all(|row| row.as_ref().is_some_and(|units| !units.is_empty())),
         "{before:?}"
     );
-    analyzer
-        .analyzer_store()
-        .ensure_language_epoch_value("python", "retired-path-module-generation")
-        .unwrap();
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        analyzer.analyzer_store().as_ref(),
+    )
+    .ensure_language_epoch_value("python", "retired-path-module-generation")
+    .unwrap();
     assert_eq!(
         analyzer.forward_path_module_fqns_batch(&names),
         [None, None]
@@ -346,7 +348,11 @@ fn python_hierarchy_modules_have_one_fact_per_file() {
         assert!(scope.store_error().is_none(), "{:?}", scope.store_error());
         assert!(updated.path_synthetic_modules_answer_digest().is_none());
         drop(scope);
-        updated.analyzer_store().conn.execute(|connection| {
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.analyzer_store().as_ref(),
+        )
+        .conn
+        .execute(|connection| {
             connection
                 .execute_batch("DROP TRIGGER refuse_publication")
                 .unwrap()
@@ -428,7 +434,7 @@ fn exact_source_admission_includes_the_byte_limit_boundary() {
 }
 
 fn fail_publication<A: LanguageAdapter>(analyzer: &TreeSitterAnalyzer<A>) {
-    analyzer.analyzer_store().conn.execute(|connection| connection.execute_batch(
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.analyzer_store().as_ref()).conn.execute(|connection| connection.execute_batch(
         "CREATE TEMP TRIGGER refuse_publication BEFORE INSERT ON blobs BEGIN SELECT RAISE(FAIL, 'retain edited source'); END;"
     ).unwrap());
 }
@@ -659,8 +665,7 @@ fn disabled_automatic_gc_preserves_due_accounting_through_drop() {
 }
 
 #[test]
-fn overlay_package_type_queries_exclude_fields_and_methods() {
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
+fn package_type_queries_exclude_fields_and_methods() {
     use brokk_bifrost_core::analyzer::{
         DefinitionLanguageScope, RelationalBatchOutcome, RelationalDefinitionLookup,
         RelationalDefinitionQuery, RelationalDefinitionRequest, RelationalDefinitionValue,
@@ -673,13 +678,10 @@ fn overlay_package_type_queries_exclude_fields_and_methods() {
             ("B.java", "package demo; class B {}\n"),
         ],
     );
-    let overlay = Arc::new(OverlayProject::new(base));
-    let analyzer = TreeSitterAnalyzer::new(Arc::clone(&overlay) as Arc<dyn Project>, JavaAdapter);
-    let file = ProjectFile::new(overlay.root().to_path_buf(), "A.java");
-    assert!(overlay.set(
-        file.abs_path(),
-        "package demo; class A { int field; void method() {} }\n".to_owned()
-    ));
+    let analyzer = TreeSitterAnalyzer::new(Arc::clone(&base), JavaAdapter);
+    let file = ProjectFile::new(base.root().to_path_buf(), "A.java");
+    file.write("package demo; class A { int field; void method() {} }\n")
+        .expect("write edited Java source");
     let updated = analyzer.update(&std::collections::BTreeSet::from([file]));
     let owner = updated
         .get_all_declarations()
@@ -719,7 +721,7 @@ fn dirty_cpp_overloads_follow_the_earliest_prototype() {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    analyzer.store().unwrap().conn.execute(|connection| connection.execute_batch(
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.store().unwrap().as_ref()).conn.execute(|connection| connection.execute_batch(
         "CREATE TEMP TRIGGER refuse_order_publication BEFORE INSERT ON blobs BEGIN SELECT RAISE(FAIL, 'retain prototype ranges'); END;"
     ).unwrap());
     let file = ProjectFile::new(project.root().to_path_buf(), "order.hpp");
@@ -740,5 +742,119 @@ fn dirty_cpp_overloads_follow_the_earliest_prototype() {
     assert!(
         ranges.len() >= 2,
         "the repeated int prototype must retain multiple ranges: {ranges:?}"
+    );
+}
+
+/// A saved-disk rename must reach every bounded declaration, symbol-search and
+/// hierarchy query even though the analyzer already persisted rows for the old
+/// source. The oracle is a brand-new analyzer over the same edited bytes.
+#[test]
+#[hardwon("#7821: bounded declaration lookups and hierarchy facts ignored a changed source image")]
+fn bounded_declarations_match_fresh_disk_after_class_rename() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::{IAnalyzer, SearchSymbolPatternBatch};
+
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Java)
+        .file("Example.java", "package demo; class Before {}\n")
+        .build();
+    let disk = TreeSitterAnalyzer::new(fixture.project_dyn(), JavaAdapter);
+    let baseline = disk.lookup_declarations_by_identifier_limited("Before", 100, || true);
+    assert!(baseline.complete, "persisted baseline: {baseline:?}");
+    assert!(baseline.inspected > 0, "baseline must read persisted rows");
+    assert_eq!(baseline.rows.len(), 1, "persisted baseline: {baseline:?}");
+
+    let edited = "package demo; class After {}\n";
+    let file = fixture.file("Example.java");
+    // The edited bytes are saved to disk. A project over the same root then
+    // supplies them while the analyzer keeps the store its baseline filled.
+    file.write(edited).expect("write edited source");
+    let request = disk.update(&std::collections::BTreeSet::from([file.clone()]));
+    assert!(request.workspace_declaration_identities_authoritative());
+
+    // Collect every bounded result before an unbounded read can hydrate the
+    // changed source. Each result records completeness as well as names.
+    let observations = |analyzer: &TreeSitterAnalyzer<JavaAdapter>| {
+        let mut results = Vec::new();
+        for name in ["After", "Before"] {
+            // Give symbol search its own cold request so earlier bounded
+            // lookups cannot update its live paths and hide stale candidates.
+            let symbols = analyzer.clone_with_project(Arc::clone(&analyzer.project));
+            let patterns = SearchSymbolPatternBatch::compile(vec![name.to_string()], false, None);
+            let symbols = symbols.search_symbol_candidates(&patterns, None);
+            results.push((
+                format!("symbol_search({name})"),
+                symbols.complete,
+                symbols
+                    .rows
+                    .iter()
+                    .map(|row| row.code_unit.fq_name())
+                    .collect(),
+            ));
+            let fqn = format!("demo.{name}");
+            for (entry, result) in [
+                (
+                    "identifier",
+                    analyzer.lookup_declarations_by_identifier_limited(name, 100, || true),
+                ),
+                (
+                    "non_module_identifier",
+                    analyzer.lookup_non_module_declarations_by_identifier_limited(
+                        name,
+                        100,
+                        || true,
+                    ),
+                ),
+                (
+                    "fqn",
+                    analyzer.lookup_declarations_by_fqn_limited(&fqn, 100, || true),
+                ),
+                (
+                    "non_module_fqn",
+                    analyzer.lookup_non_module_declarations_by_fqn_limited(&fqn, 100, || true),
+                ),
+            ] {
+                let names = result
+                    .rows
+                    .iter()
+                    .map(|unit| unit.fq_name())
+                    .collect::<Vec<_>>();
+                results.push((format!("{entry}({name})"), result.complete, names));
+            }
+        }
+        let hierarchy = analyzer
+            .hierarchy_declaration_facts_by_kind(CodeUnitType::Class)
+            .expect("hierarchy query succeeds");
+        results.push((
+            "hierarchy(Class)".to_string(),
+            true,
+            hierarchy
+                .iter()
+                .map(|row| row.declaration.fq_name())
+                .collect(),
+        ));
+        results
+    };
+    let actual = observations(&request);
+    eprintln!("changed-source bounded/hierarchy observations: {actual:#?}");
+    let unbounded = request
+        .get_all_declarations()
+        .into_iter()
+        .filter(|unit| unit.is_class())
+        .map(|unit| unit.fq_name())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        unbounded,
+        ["demo.After"],
+        "saved edit was attached correctly"
+    );
+
+    let fresh = TreeSitterAnalyzer::new(fixture.project_dyn(), JavaAdapter);
+    let expected = observations(&fresh);
+    eprintln!("fresh disk bounded/hierarchy observations: {expected:#?}");
+    assert!(expected.iter().all(|(_, complete, _)| *complete));
+    assert_eq!(expected[0].2, ["demo.After"], "oracle must find new name");
+    assert!(expected[5].2.is_empty(), "oracle must omit old name");
+    assert_eq!(
+        actual, expected,
+        "bounded declaration queries must match fresh disk"
     );
 }

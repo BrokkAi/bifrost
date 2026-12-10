@@ -29,7 +29,6 @@ use brokk_bifrost_analysis::analyzer::{FactSubject, Language, WorkspaceFactFamil
 
 use brokk_bifrost_analysis::analyzer::store::{AnalyzerStore, StoreError};
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::WorkspaceSignatureProducer;
-use brokk_bifrost_core::hash::HashSet;
 use git2::Oid;
 use std::sync::Mutex;
 
@@ -43,104 +42,9 @@ const MAX_SIGNATURE_METHODS: usize = 50_000;
 /// Deeper namespace nesting than this is refused the same way.
 const MAX_NAMESPACE_DEPTH: usize = 64;
 
-/// A constant path an RBS type names, as written: `::Hash` is absolute,
-/// `Hash` and `A::Hash` are relative to the declaring namespace.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct RbsTypeName {
-    pub(crate) absolute: bool,
-    pub(crate) segments: Box<[Box<str>]>,
-}
-
-/// A non-optional class type, `Name` or `Name[Args]`. `element` is the class
-/// of a sole type argument that is itself a class type, which the typer uses
-/// only for `Array[E]`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct RbsClassType {
-    pub(crate) name: RbsTypeName,
-    pub(crate) argument_count: u32,
-    pub(crate) element: Option<RbsTypeName>,
-}
-
-/// One `def` member of a class or module declaration.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct RubySignatureMethod {
-    /// The owner's constant path segments, outermost first.
-    pub(crate) owner: Box<[Box<str>]>,
-    pub(crate) member: Box<str>,
-    pub(crate) is_singleton: bool,
-    pub(crate) overload_count: u32,
-    /// The required positionals before any optional, rest or trailing one.
-    /// Zero unless there is exactly one overload.
-    pub(crate) leading_required: u32,
-    /// One entry per leading required positional; `None` where the declared
-    /// type is not a plain class type. Empty unless there is exactly one
-    /// overload.
-    pub(crate) positionals: Box<[Option<RbsClassType>]>,
-}
-
-impl RubySignatureMethod {
-    pub(crate) fn owner_name(&self) -> String {
-        self.owner.join("::")
-    }
-
-    fn retained_bytes(&self) -> usize {
-        let segments = |segments: &[Box<str>]| {
-            std::mem::size_of_val(segments)
-                + segments.iter().map(|segment| segment.len()).sum::<usize>()
-        };
-        segments(&self.owner)
-            + self.member.len()
-            + std::mem::size_of_val(&*self.positionals)
-            + self
-                .positionals
-                .iter()
-                .flatten()
-                .map(|class| {
-                    segments(&class.name.segments)
-                        + class
-                            .element
-                            .as_ref()
-                            .map_or(0, |element| segments(&element.segments))
-                })
-                .sum::<usize>()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RubySignatureParseState {
-    Complete,
-    ParseError,
-    OverLimit,
-}
-
-impl RubySignatureParseState {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Complete => "complete",
-            Self::ParseError => "parse_error",
-            Self::OverLimit => "over_limit",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RubySignatureFile {
-    pub(crate) state: RubySignatureParseState,
-    pub(crate) methods: Vec<RubySignatureMethod>,
-    /// Every class or module constant the file declares, `::`-joined. A
-    /// relative type name that one of these could name is not typed.
-    pub(crate) types: Vec<Box<str>>,
-}
-
-impl RubySignatureFile {
-    fn refused(state: RubySignatureParseState) -> Self {
-        Self {
-            state,
-            methods: Vec::new(),
-            types: Vec::new(),
-        }
-    }
-}
+pub(crate) use brokk_bifrost_analysis::analyzer::store::ruby_signatures::{
+    RbsClassType, RbsTypeName, RubySignatureFile, RubySignatureMethod, RubySignatureParseState,
+};
 
 /// Whether `path` (workspace-relative) is a workspace signature input: an
 /// `.rbs` file below a directory named exactly `sig`, the location `rbs` and
@@ -744,10 +648,9 @@ pub(super) fn signature_inputs(
 
 /// The workspace's declarations of `member` of `owner`. `None` means
 /// `keep_going` stopped the read. Disk signature files are read from their
-/// stored facts; a file an unsaved overlay shadows is parsed from the
-/// overlay bytes for this snapshot and never stored. A file whose facts are
-/// unknown (unreadable, unpublished, or collected) makes every declaration
-/// ambiguous, since it may declare the method again.
+/// stored facts. A file whose facts are unknown (unreadable, unpublished, or
+/// collected) makes every declaration ambiguous, since it may declare the
+/// method again.
 pub(super) fn workspace_signature_answer(
     ruby: &RubyAnalyzer,
     owner: &str,
@@ -769,54 +672,15 @@ fn read_workspace_signature(
     owner: &str,
     member: &str,
     heads_known: &Mutex<Option<Option<i64>>>,
-    keep_going: &dyn Fn() -> bool,
+    _keep_going: &dyn Fn() -> bool,
 ) -> Option<RubyWorkspaceSignatureAnswer> {
-    let project = &ruby.inner.project;
     let store = ruby.inner.analyzer_store();
-    let overlays = project.overlay_content();
-    let overlaid = overlays
-        .as_deref()
-        .map(|overlays| {
-            overlays
-                .entries()
-                .iter()
-                .map(|(file, _)| file)
-                .filter(|file| is_ruby_signature_input_path(file.rel_path()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let overlaid_paths = overlaid
-        .iter()
-        .map(|file| brokk_bifrost_core::path_utils::rel_path_string(file))
-        .collect::<HashSet<_>>();
     let blobs = ruby
         .inner
         .signature_inputs()
-        .iter()
-        .filter(|(path, _)| !overlaid_paths.contains(path.as_ref()))
-        .map(|(_, oid)| *oid)
+        .values()
+        .copied()
         .collect::<Vec<_>>();
-    let mut overlay_methods = Vec::new();
-    let mut overlay_types = HashSet::<Box<str>>::default();
-    for file in overlaid {
-        if !keep_going() {
-            return None;
-        }
-        let Ok(snapshot) = project.read_file_snapshot(file) else {
-            return Some(RubyWorkspaceSignatureAnswer::unknown());
-        };
-        let parsed = produce_ruby_signature_file(snapshot.bytes(), None);
-        if parsed.state != RubySignatureParseState::Complete {
-            return Some(RubyWorkspaceSignatureAnswer::unknown());
-        }
-        overlay_methods.extend(
-            parsed
-                .methods
-                .into_iter()
-                .filter(|method| *method.member == *member && method.owner_name() == owner),
-        );
-        overlay_types.extend(parsed.types);
-    }
     // A head can go missing after the build published it, when garbage
     // collection runs under an older snapshot. The heads are checked once
     // per snapshot and again only after a collection deleted some head;
@@ -829,12 +693,11 @@ fn read_workspace_signature(
                 *cached = Some(if blobs.iter().any(|oid| oid.is_zero()) {
                     None
                 } else {
-                    signature_storage::ruby_signature_heads_present(store, &blobs).unwrap_or_else(
-                        |error| {
+                    signature_storage::ruby_signature_heads_present(store.as_ref(), &blobs)
+                        .unwrap_or_else(|error| {
                             eprintln!("could not read Ruby signature heads: {error}");
                             None
-                        },
-                    )
+                        })
                 });
             }
             cached.expect("signature heads were just checked")
@@ -842,15 +705,7 @@ fn read_workspace_signature(
         let Some(epoch) = checked else {
             return Some(RubyWorkspaceSignatureAnswer::unknown());
         };
-        match read_stored_signature(
-            store,
-            owner,
-            member,
-            &blobs,
-            epoch,
-            &overlay_methods,
-            &overlay_types,
-        ) {
+        match read_stored_signature(store.as_ref(), owner, member, &blobs, epoch) {
             Ok(Some(answer)) => return Some(answer),
             Ok(None) if !recheck => recheck = true,
             Ok(None) => return Some(RubyWorkspaceSignatureAnswer::unknown()),
@@ -862,30 +717,23 @@ fn read_workspace_signature(
     }
 }
 
-/// The answer from the stored facts of `blobs` and the overlay facts, or
-/// `None` when a collection deleted a head since `epoch`. A relative type
-/// name that a declared constant in one of the owner's namespaces could name
-/// (RBS resolves those first) types nothing.
+/// The answer from the stored facts of `blobs`, or `None` when a collection
+/// deleted a head since `epoch`. A relative type name that a declared constant
+/// in one of the owner's namespaces could name (RBS resolves those first)
+/// types nothing.
 fn read_stored_signature(
     store: &AnalyzerStore,
     owner: &str,
     member: &str,
     blobs: &[Oid],
     epoch: i64,
-    overlay_methods: &[RubySignatureMethod],
-    overlay_types: &HashSet<Box<str>>,
 ) -> Result<Option<RubyWorkspaceSignatureAnswer>, StoreError> {
     let Some(stored) =
         signature_storage::ruby_signature_methods_named(store, owner, member, blobs, epoch)?
     else {
         return Ok(None);
     };
-    let mut answer = RubyWorkspaceSignatureAnswer::new(
-        stored
-            .into_iter()
-            .flatten()
-            .chain(overlay_methods.iter().cloned()),
-    );
+    let mut answer = RubyWorkspaceSignatureAnswer::new(stored.into_iter().flatten());
     let candidates = answer.nested_type_candidates();
     if candidates.is_empty() {
         return Ok(Some(answer));
@@ -895,9 +743,7 @@ fn read_stored_signature(
     else {
         return Ok(None);
     };
-    answer.untype_declared_nested(|name| {
-        overlay_types.contains(name) || stored_types.iter().any(|declared| declared == name)
-    });
+    answer.untype_declared_nested(|name| stored_types.iter().any(|declared| declared == name));
     Ok(Some(answer))
 }
 

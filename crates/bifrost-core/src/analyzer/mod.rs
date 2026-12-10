@@ -34,6 +34,7 @@ pub mod model;
 pub mod outer_request;
 pub mod parsed_file;
 pub mod php_facts;
+pub mod pinned_reads;
 pub mod pool_memo;
 pub mod prepared_syntax;
 pub mod project;
@@ -53,7 +54,9 @@ pub mod statement_facts;
 pub mod structural;
 pub mod symbol_path;
 pub mod test_assertions;
+pub mod test_detection;
 pub mod test_paths;
+pub mod tree_identity;
 pub mod tree_walk;
 pub mod type_relations;
 pub mod usages;
@@ -71,9 +74,9 @@ pub use definition_lookup::{
 };
 pub use model::{
     CodeUnit, DeclarationId, Language, PackageAnchor, PhysicalDeclarationKey, ProjectFile, Range,
-    SemanticAbsenceProof, SemanticDiagnostic, SemanticDiagnosticDomain,
-    SemanticDiagnosticIncompleteReason, SemanticDiagnosticOutcome, SemanticDiagnosticReport,
-    SemanticDiagnosticReportStatus,
+    SYNTHETIC_LOCATOR_NAMESPACE, SemanticAbsenceProof, SemanticDiagnostic,
+    SemanticDiagnosticDomain, SemanticDiagnosticIncompleteReason, SemanticDiagnosticOutcome,
+    SemanticDiagnosticReport, SemanticDiagnosticReportStatus, is_synthetic_locator_path,
 };
 
 pub mod js_ts_facts;

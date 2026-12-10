@@ -213,13 +213,13 @@ fn enumerate(
     let mut paths = Vec::new();
     let mut documents = Vec::new();
     let mut retained_source_bytes = 0_usize;
+    let mut remaining_entries = limits.max_entries;
     let root_entries = root_directory
-        .entries_up_to(limits.max_entries)?
+        .entries_within_budget(&mut remaining_entries)?
         .ok_or_else(|| EndpointDirectoryError::EntryLimitExceeded {
             directory: directory.to_path_buf(),
             maximum: limits.max_entries,
         })?;
-    let mut visited_entries = root_entries.len();
     let mut stack = vec![DirectoryFrame {
         depth: 0,
         entries: root_entries.into_iter(),
@@ -246,17 +246,12 @@ fn enumerate(
                     });
                 }
                 let child = entry.open_directory()?;
-                let remaining_entries = limits
-                    .max_entries
-                    .checked_sub(visited_entries)
-                    .expect("visited directory entries never exceed their limit");
-                let child_entries = child.entries_up_to(remaining_entries)?.ok_or_else(|| {
-                    EndpointDirectoryError::EntryLimitExceeded {
+                let child_entries = child
+                    .entries_within_budget(&mut remaining_entries)?
+                    .ok_or_else(|| EndpointDirectoryError::EntryLimitExceeded {
                         directory: directory.to_path_buf(),
                         maximum: limits.max_entries,
-                    }
-                })?;
-                visited_entries += child_entries.len();
+                    })?;
                 stack.push(DirectoryFrame {
                     depth: child_depth,
                     entries: child_entries.into_iter(),

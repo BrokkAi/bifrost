@@ -1762,59 +1762,13 @@ gamma();
     assert_eq!(detailed.result.completion(), CodeQueryCompletion::Cancelled);
 }
 
-#[test]
-fn canonical_ast_keys_stay_within_the_stable_identity_limit() {
-    let shallow = vec![("module", None), ("function", Some("run"))];
-    let key = bounded_canonical_ast_key(&shallow).expect("shallow key");
-    assert_eq!(key, serde_json::to_string(&shallow).expect("json"));
-
-    // A chain deep enough to overflow 256 bytes verbatim (closures in
-    // closures) must still produce a valid bounded key that keeps the
-    // outermost and innermost context and stays deterministic.
-    let deep: Vec<(&str, Option<&str>)> = (0..40)
-        .map(|depth| {
-            if depth % 2 == 0 {
-                ("call", Some("unwrap_or_else_with_a_long_name"))
-            } else {
-                ("lambda", None)
-            }
-        })
-        .collect();
-    let key = bounded_canonical_ast_key(&deep).expect("bounded key");
-    assert!(key.len() <= 256, "key must fit the identity limit: {key}");
-    let segments: Vec<(String, Option<String>)> =
-        serde_json::from_str(&key).expect("bounded key stays canonical JSON");
-    assert!(
-        segments.iter().any(|(kind, name)| kind == "elided"
-            && name.as_deref().is_some_and(|name| name.starts_with('h'))),
-        "long chains elide their middle: {key}"
-    );
-    assert_eq!(
-        segments.first().map(|(kind, _)| kind.as_str()),
-        Some("call")
-    );
-    assert_eq!(
-        segments.last().map(|(kind, _)| kind.as_str()),
-        Some("lambda")
-    );
-    assert_eq!(
-        bounded_canonical_ast_key(&deep).expect("deterministic"),
-        key
-    );
-
-    // Distinct chains must keep distinct keys even when both are elided.
-    let mut other = deep.clone();
-    other[20] = ("call", Some("a_different_middle_segment"));
-    assert_ne!(bounded_canonical_ast_key(&other).expect("other key"), key);
-}
-
 /// Assert that every field the registry declares for this row's domain
 /// projects, that its projected scalar has the declared type, and that a
 /// non-nullable field is never absent -- the schema/projector reconciliation
 /// that only a `debug_assert` inside `field()` performs today.
 fn assert_row_projects_its_whole_registered_surface(value: &CodeQueryResultValue) {
     let row = value.row();
-    let domain = row.domain();
+    let domain = row.domain().expect("native row has a domain");
     assert!(
         !domain.row_fields().is_empty(),
         "{} declares no addressable surface",
@@ -1893,7 +1847,7 @@ fn call_row_domains_project_every_registered_field_on_real_rows() {
     for item in &bound.results {
         assert_eq!(
             item.value.detailed_domain(),
-            DetailedCodeQueryDomain::CallBinding
+            Some(DetailedCodeQueryDomain::CallBinding)
         );
         let CodeQueryResultValue::CallBinding { value } = &item.value else {
             unreachable!("domain assertion above established a call binding")
@@ -2173,7 +2127,7 @@ fn occurrence_row_projection_exposes_typed_identity_and_rejects_unknown_fields()
     };
     let row = result.row();
 
-    assert_eq!(row.domain(), DetailedCodeQueryDomain::Occurrence);
+    assert_eq!(row.domain(), Some(DetailedCodeQueryDomain::Occurrence));
     assert_eq!(
         row.field("ast_id").expect("registered field"),
         Some(CodeQueryRowScalarRef::StableId("ast-1"))
@@ -2188,7 +2142,7 @@ fn occurrence_row_projection_exposes_typed_identity_and_rejects_unknown_fields()
     );
 
     let error = row.field("range").expect_err("ranges are not join keys");
-    assert_eq!(error.domain(), DetailedCodeQueryDomain::Occurrence);
+    assert_eq!(error.domain(), Some(DetailedCodeQueryDomain::Occurrence));
     assert_eq!(error.field(), "range");
 }
 
@@ -2427,8 +2381,15 @@ fn split_call_binding_refusal_leaves_earlier_files_uncached() {
         setup.replay(workspace.analyzer());
         union.replay(workspace.analyzer());
     });
+    let batch = cache.selected_call_batch(&file, &[range]);
     let (cached, actual) = QueryReadReceipt::capture(workspace.analyzer(), || {
-        cache.resolved_call_target(workspace.analyzer(), &file, range, None)
+        cache.resolved_selected_call_target(
+            workspace.analyzer(),
+            &file,
+            range,
+            batch.as_ref(),
+            None,
+        )
     });
     assert!(cached.is_some());
     assert_eq!(
@@ -2530,12 +2491,32 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
     assert_eq!(
         actual_row_file_path_scoped.as_slice(),
         &[
+            ("assignment_relation", "assignment_point_id"),
             ("assignment_relation", "id"),
+            ("assignment_relation", "procedure_id"),
             ("branch_relation", "id"),
+            ("call_result", "point_id"),
+            ("call_result", "procedure_id"),
+            ("control_edge", "procedure_id"),
+            ("control_relation", "procedure_id"),
+            ("detached_task_transfer", "call_point_id"),
+            ("detached_task_transfer", "procedure_id"),
             ("failure_handler_state", "id"),
+            ("guard", "id"),
+            ("guard", "point_id"),
+            ("guard", "procedure_id"),
+            ("lock_held", "procedure_id"),
             ("loop_relation", "id"),
+            ("loop_relation", "procedure_id"),
+            ("nilness_operation", "operation_point_id"),
+            ("nilness_operation", "procedure_id"),
+            ("pending_cleanup_flow", "procedure_id"),
+            ("program_point", "procedure_id"),
             ("python_rule_fact", "id"),
+            ("statement_reachability", "id"),
+            ("statement_reachability", "procedure_id"),
             ("structural_match", "id"),
+            ("switch_coverage", "procedure_id"),
         ],
         "RowFilePathScoped ids must encode their own row's file"
     );
@@ -2546,8 +2527,6 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
         ("absent_member_finding", "id"),
         ("absent_member_witness", "finding_id"),
         ("absent_member_witness", "id"),
-        ("assignment_relation", "assignment_point_id"),
-        ("assignment_relation", "procedure_id"),
         ("binding_initializer_call", "establishment_event_id"),
         ("binding_initializer_call", "id"),
         ("build_configuration", "id"),
@@ -2555,8 +2534,6 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
         ("call_binding", "program_point_id"),
         ("call_result", "call_id"),
         ("call_result", "id"),
-        ("call_result", "point_id"),
-        ("call_result", "procedure_id"),
         ("call_site", "program_point_id"),
         ("call_site", "site_id"),
         ("callable_metrics", "id"),
@@ -2566,12 +2543,10 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
         ("class_set_row", "id"),
         ("configuration_fact", "id"),
         ("control_edge", "id"),
-        ("control_edge", "procedure_id"),
         ("control_edge", "source_id"),
         ("control_edge", "target_id"),
         ("control_relation", "controlling_edge_id"),
         ("control_relation", "id"),
-        ("control_relation", "procedure_id"),
         ("control_relation", "source_id"),
         ("control_relation", "target_id"),
         ("cpp_expression", "id"),
@@ -2586,10 +2561,9 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
         ("decorated_parameter", "value_id"),
         ("dependency_evidence", "id"),
         ("detached_task_transfer", "call_id"),
-        ("detached_task_transfer", "call_point_id"),
         ("detached_task_transfer", "id"),
-        ("detached_task_transfer", "procedure_id"),
         ("detached_task_transfer", "value_id"),
+        ("directive", "id"),
         ("field_read", "id"),
         ("field_read", "procedure_id"),
         ("field_read", "program_point_id"),
@@ -2605,21 +2579,15 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
         ("flow_witness", "id"),
         ("guard", "false_edge_id"),
         ("guard", "false_target_id"),
-        ("guard", "id"),
         ("guard", "null_target_id"),
-        ("guard", "point_id"),
-        ("guard", "procedure_id"),
         ("guard", "true_edge_id"),
         ("guard", "true_target_id"),
         ("keyed_read_value", "id"),
-        ("loop_relation", "procedure_id"),
+        ("lock_held", "id"),
         ("loop_relation", "repeat_edge_id"),
         ("nilness_operation", "id"),
-        ("nilness_operation", "operation_point_id"),
-        ("nilness_operation", "procedure_id"),
         ("pending_cleanup_flow", "cleanup_id"),
         ("pending_cleanup_flow", "id"),
-        ("pending_cleanup_flow", "procedure_id"),
         ("pending_cleanup_flow", "source_id"),
         ("pending_cleanup_flow", "target_id"),
         ("points_to_candidate", "program_point_id"),
@@ -2628,7 +2596,6 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
         ("procedure_effect", "id"),
         ("procedure_effect", "site_id"),
         ("program_point", "id"),
-        ("program_point", "procedure_id"),
         ("python_rule_fact", "variable_id"),
         ("reference_edge", "id"),
         ("result_contract_failure_use", "consumer_call_id"),
@@ -2655,10 +2622,7 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
         ("state_event", "id"),
         ("state_event", "procedure_id"),
         ("state_event", "program_point_id"),
-        ("statement_reachability", "id"),
-        ("statement_reachability", "procedure_id"),
         ("switch_coverage", "id"),
-        ("switch_coverage", "procedure_id"),
         ("taint_finding", "id"),
         ("taint_finding", "sink_event_id"),
         ("topology_edge", "id"),

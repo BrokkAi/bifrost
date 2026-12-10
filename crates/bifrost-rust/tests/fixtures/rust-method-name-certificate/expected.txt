@@ -1,0 +1,15 @@
+x.m(): true
+(x).m(): true
+x.m::<T>(): true
+x.r#try(): true
+(x.m)(): false
+T::m(): false
+<T as Tr>::m(): false
+f(): false
+f::<T>(): false
+r#try(): false
+rewrite!(x.m()): false
+x.m(): false
+println!("{}", x.m()): false
+x.m(): false
+x.m(@): false

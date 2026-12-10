@@ -16,6 +16,32 @@ use moka::sync::Cache;
 use std::mem::size_of;
 use std::sync::Arc;
 
+impl RetainedBytes for crate::analyzer::model::ImportInfo {
+    fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.raw_snippet.retained_bytes()
+            + self.identifier.retained_bytes()
+            + self.alias.retained_bytes()
+            + self.path.as_ref().map_or(0, |path| {
+                path.segments.retained_bytes()
+                    + path.lexical_prefixes.retained_bytes()
+                    + crate::allocation_size::allocation_size(
+                        path.lexical_scopes.capacity()
+                            * size_of::<crate::analyzer::model::StructuredImportScope>(),
+                    )
+            })
+    }
+}
+
+impl RetainedBytes for crate::analyzer::usages::model::ImportBinding {
+    fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.module_specifier.retained_bytes()
+            + self.namespace_imported_module.retained_bytes()
+            + self.imported_name.retained_bytes()
+    }
+}
+
 pub fn weight_source_text<V>(key: &Arc<str>, _value: &V) -> u32 {
     key.len().min(u32::MAX as usize) as u32
 }
@@ -184,4 +210,49 @@ fn allocated_export_index_bytes(value: &ExportIndex) -> usize {
             .iter()
             .map(|star| allocation_size(star.module_specifier.capacity()))
             .sum::<usize>()
+}
+
+fn retained_heap<T: RetainedBytes>(value: &T) -> usize {
+    value.retained_bytes().saturating_sub(size_of::<T>())
+}
+
+// CppTemplateTerm and CppTemplateExpression are weighed beside their
+// definitions in model.rs (iterative term walk).
+impl RetainedBytes for crate::analyzer::model::CppTemplateParameterMetadata {
+    fn retained_bytes(&self) -> usize {
+        let Self {
+            name,
+            kind: _,
+            variadic: _,
+            default,
+        } = self;
+        size_of::<Self>() + retained_heap(name) + retained_heap(default)
+    }
+}
+impl RetainedBytes for crate::analyzer::model::CppTemplateAliasTargetMetadata {
+    fn retained_bytes(&self) -> usize {
+        let Self {
+            components,
+            global: _,
+            arguments,
+        } = self;
+        size_of::<Self>() + retained_heap(components) + retained_heap(arguments)
+    }
+}
+impl RetainedBytes for crate::analyzer::model::CppTemplateMetadata {
+    fn retained_bytes(&self) -> usize {
+        let Self {
+            primary_name,
+            primary_fq_name,
+            parameters,
+            specialization_arguments,
+            alias_target,
+        } = self;
+        size_of::<Self>()
+            + retained_heap(primary_name)
+            + retained_heap(primary_fq_name)
+            + retained_heap(parameters)
+            + retained_heap(specialization_arguments)
+            + retained_heap(alias_target)
+    }
 }

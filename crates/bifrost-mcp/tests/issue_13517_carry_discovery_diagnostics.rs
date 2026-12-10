@@ -62,7 +62,7 @@ fn evidence(
         .analyzer_snapshot()
         .expect("snapshot")
         .analyzer()
-        .dependency_discovery_evidence(language)
+        .peek_dependency_discovery_evidence(language)
         .expect("published discovery evidence")
 }
 

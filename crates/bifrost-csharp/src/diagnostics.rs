@@ -1810,9 +1810,7 @@ mod type_position_tests {
             if is_type_reference_position(node) {
                 positions.push((node.kind(), node_text(node, source)));
             }
-            for i in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(i).unwrap());
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         assert_eq!(
             positions,

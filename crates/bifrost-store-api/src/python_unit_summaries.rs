@@ -1,5 +1,11 @@
 //! Request-local Python summary evidence without language or database dependencies.
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PythonEnvironmentReadyWitness {
+    pub incarnation: crate::snapshot::WorkspaceProjectionIncarnation,
+    pub summary_id: Option<i64>,
+}
+
 /// Authority for placement, separate from execution or installed-provider proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PythonSummaryAuthority {
@@ -113,3 +119,22 @@ pub struct PythonSummaryReceipt {
     pub cancelled: bool,
     pub failed: Vec<(String, String)>,
 }
+
+/// Selected dynamic member read with decoded name evidence.
+#[derive(Clone, Debug)]
+pub struct PythonUnknownNameRead {
+    pub persisted_relative_path: String,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub name_kind: u8,
+    pub names: Vec<String>,
+}
+
+/// One file's canonical placement and the manifest authority that selected it.
+#[derive(Debug)]
+pub struct PythonWorkspaceRoot {
+    pub canonical: PathBuf,
+    pub declared: Option<PathBuf>,
+}
+
+use std::path::PathBuf;

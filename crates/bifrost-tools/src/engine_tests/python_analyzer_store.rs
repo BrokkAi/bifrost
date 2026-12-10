@@ -3,13 +3,13 @@ mod python_extraction_tests {
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
     use rusqlite::params;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    pub(super) use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     pub(super) use std::sync::Arc;
 
     pub(super) use brokk_bifrost_core::analyzer::model::CodeUnitType;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::GenerationId;
+    pub(super) use brokk_bifrost_store::analyzer::store::GenerationId;
 
     pub(super) use brokk_bifrost_core::hash::HashMap;
 
@@ -17,35 +17,35 @@ mod python_extraction_tests {
 
     pub(super) use git2::Oid;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::PathSymbolRow;
+    pub(super) use brokk_bifrost_store::analyzer::store::PathSymbolRow;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+    pub(super) use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::REVERSE_IMPORT_CANDIDATE_BLOBS_SQL;
+    pub(super) use brokk_bifrost_store::analyzer::store::REVERSE_IMPORT_CANDIDATE_BLOBS_SQL;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow;
+    pub(super) use brokk_bifrost_store::analyzer::store::WorkspaceFileRow;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::WorkspaceId;
+    pub(super) use brokk_bifrost_store::analyzer::store::WorkspaceId;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId;
+    pub(super) use brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::test_support::assert_file_state_equivalent;
+    pub(super) use brokk_bifrost_store::analyzer::store::test_support::assert_file_state_equivalent;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::epoch;
+    pub(super) use brokk_bifrost_store::analyzer::store::epoch;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    pub(super) use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     pub(super) use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
-    pub(super) use brokk_bifrost_analysis::analyzer::store::sync_reverse_reference_lookup_keys;
+    pub(super) use brokk_bifrost_store::analyzer::store::sync_reverse_reference_lookup_keys;
 
     use brokk_bifrost_core::test_support::write_file;
 
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin;
 
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
 
     use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
 
@@ -98,10 +98,10 @@ item!();
                 adapter: &A,
                 file: &brokk_bifrost_core::analyzer::model::ProjectFile,
                 language: &str,
-            ) -> brokk_bifrost_analysis::analyzer::store::PreparedParsedBlob {
+            ) -> brokk_bifrost_store::analyzer::store::PreparedParsedBlob {
                 let state = Arc::new(parse_state(adapter, file));
                 let oid = oid_for(state.source.as_bytes());
-                AnalyzerStore::prepare_parsed_blob(
+                ConcreteAnalyzerStore::prepare_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, language),
                     GenerationId::BOOTSTRAP,
                     adapter,
@@ -110,15 +110,19 @@ item!();
                 .unwrap()
             }
             let blob = match language {
-                Language::Go => prepare(&GoAdapter, &file, "go"),
+                Language::Go => prepare(&GoAdapter::default(), &file, "go"),
                 Language::Rust => prepare(&RustAdapter::for_tests(), &file, "rust"),
                 _ => unreachable!(),
             };
-            let estimate = blob.surface_logical_rows_for_test();
+            let estimate = blob
+                .store_payload::<brokk_bifrost_analysis::analyzer::store::PreparedParsedBlobRows>()
+                .unwrap()
+                .surface_logical_rows_for_test();
             let base_rows = blob.logical_rows();
-            let store = AnalyzerStore::open_ephemeral().unwrap();
-            let (outcomes, stats) =
-                store.persist_prepared_blobs(vec![blob], PersistBatchTargets::PRODUCTION);
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+            let (outcomes, stats) = store
+                .persist_prepared_blobs(vec![blob], PersistBatchTargets::PRODUCTION)
+                .unwrap();
             assert!(
                 outcomes.iter().all(|outcome| outcome.error.is_none()),
                 "{outcomes:?}"
@@ -163,7 +167,7 @@ item!();
                     let adapter = PythonAdapter::for_test_file(&file);
                     let state = Arc::new(parse_state(&adapter, &file));
                     let oid = oid_for(state.source.as_bytes());
-                    AnalyzerStore::prepare_parsed_blob(
+                    ConcreteAnalyzerStore::prepare_parsed_blob(
                         &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
                         GenerationId::BOOTSTRAP,
                         &adapter,
@@ -177,9 +181,10 @@ item!();
         let non_surface_rows = blobs.iter().map(|blob| blob.logical_rows()).sum::<usize>();
         let non_surface_bytes = blobs.iter().map(|blob| blob.payload_bytes()).sum::<usize>();
         // An unconstrained publication measures the independent persisted cost.
-        let control = AnalyzerStore::open_ephemeral().unwrap();
-        let (outcomes, control_stats) =
-            control.persist_prepared_blobs(prepare(), PersistBatchTargets::PRODUCTION);
+        let control = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        let (outcomes, control_stats) = control
+            .persist_prepared_blobs(prepare(), PersistBatchTargets::PRODUCTION)
+            .unwrap();
         assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
         assert_eq!(control_stats.transactions, 1);
         assert_eq!(control_stats.failed_transaction_attempts, 0);
@@ -209,8 +214,8 @@ item!();
                 max_payload_bytes: non_surface_bytes,
             },
         ] {
-            let store = AnalyzerStore::open_ephemeral().unwrap();
-            let (outcomes, stats) = store.persist_prepared_blobs(prepare(), targets);
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+            let (outcomes, stats) = store.persist_prepared_blobs(prepare(), targets).unwrap();
             assert!(
                 outcomes.iter().all(|outcome| outcome.error.is_none()),
                 "{outcomes:?}"
@@ -236,11 +241,28 @@ item!();
         let root = temp.path();
         let python_file = write_file(root, "pkg/model.py", "class Model:\n    pass\n");
         let java_file = write_file(root, "src/Model.java", "class Model {}\n");
-        let python_oid = oid_for(python_file.read_to_string().unwrap().as_bytes());
-        let java_oid = oid_for(java_file.read_to_string().unwrap().as_bytes());
+        let python_oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(
+                    python_file.root(),
+                    python_file.rel_path(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
+        let java_oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(java_file.root(), java_file.rel_path())
+                    .unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
         let incomplete_oid = oid_for(b"registered but not parsed");
         let missing_oid = oid_for(b"not registered");
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(python_oid, "python"),
@@ -318,11 +340,14 @@ item!();
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path();
         let file = write_file(root, "pkg/corrupt.py", "class Corrupt:\n    pass\n");
-        let source = file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let oid = oid_for(source.as_bytes());
         let adapter = PythonAdapter::for_test_file(&file);
         let state = parse_state(&adapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
@@ -339,7 +364,7 @@ item!();
             // key; either is a schema constraint).
             let deleted = {
                 let _fixture =
-                    brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+                    brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
                 conn.execute(
                     "DELETE FROM code_units WHERE blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = 'python')",
                     [oid.to_string()],
@@ -375,7 +400,12 @@ item!();
                 .hydrate_file_state(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
                     &adapter,
-                    &file
+                    &file,
+                    String::from_utf8(
+                        brokk_bifrost_core::contained_read::read(file.root(), file.rel_path())
+                            .unwrap()
+                    )
+                    .unwrap()
                 )
                 .unwrap()
                 .is_none()
@@ -385,9 +415,12 @@ item!();
     fn unknown_optional_fact_kind_fails_closed() {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(temp.path(), "pkg/unknown.py", "class Unknown:\n    pass\n");
-        let source = file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let oid = oid_for(source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
@@ -421,6 +454,10 @@ item!();
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
                 &PythonAdapter::for_test_file(&file),
                 &file,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap_err();
         assert!(error.to_string().contains("unknown optional analyzer fact"));
@@ -455,11 +492,14 @@ item!();
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path();
         let file = write_file(root, "pkg/side_effect_only.py", "import os\n");
-        let source = file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let oid = oid_for(source.as_bytes());
         let adapter = PythonAdapter::for_test_file(&file);
         let state = parse_state(&adapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
 
         store
             .write_parsed_blob(
@@ -489,6 +529,10 @@ item!();
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
                 &adapter,
                 &file,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -498,13 +542,19 @@ item!();
     fn candidate_and_path_queries_do_not_leak_across_generation_cutover() {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(temp.path(), "Model.java", "class Model {}\n");
-        let oid = oid_for(file.read_to_string().unwrap().as_bytes());
+        let oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
         let state = parse_state(&JavaAdapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let a = store.ensure_language_epoch_value("java", "a").unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 a,
                 &JavaAdapter,
@@ -561,7 +611,17 @@ item!();
         };
         let second_file = write_file(temp.path(), "Other.java", "class Model {}\n");
         assert_eq!(
-            oid_for(second_file.read_to_string().unwrap().as_bytes()),
+            oid_for(
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(
+                        second_file.root(),
+                        second_file.rel_path()
+                    )
+                    .unwrap()
+                )
+                .unwrap()
+                .as_bytes()
+            ),
             oid
         );
         let second_row = PathSymbolRow {
@@ -648,11 +708,21 @@ item!();
         // language proves the cap is not reset for each language's SQL cursor.
         let python_file = write_file(temp.path(), "other.py", "pass\n");
         let python_adapter = PythonAdapter::for_test_file(&python_file);
-        let python_oid = oid_for(python_file.read_to_string().unwrap().as_bytes());
+        let python_oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(
+                    python_file.root(),
+                    python_file.rel_path(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
         let python_generation = store.ensure_language_epoch_value("python", "a").unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(python_oid, "python"),
                 python_generation,
                 &python_adapter,
@@ -771,10 +841,20 @@ item!();
         assert_eq!(after_cutover.inspected, 0);
 
         let current_file = write_file(temp.path(), "Model.java", "class Model { int current; }\n");
-        let current_oid = oid_for(current_file.read_to_string().unwrap().as_bytes());
+        let current_oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(
+                    current_file.root(),
+                    current_file.rel_path(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(current_oid, "java"),
                 b,
                 &JavaAdapter,
@@ -841,8 +921,14 @@ item!();
         for state in PlannerStatisticsState::BOTH {
             let temp = tempfile::TempDir::new().unwrap();
             let file = write_file(temp.path(), "src/lib.rs", "pub struct Widget;\n");
-            let oid = oid_for(file.read_to_string().unwrap().as_bytes());
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let oid = oid_for(
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+                )
+                .unwrap()
+                .as_bytes(),
+            );
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             store
                 .write_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -888,11 +974,15 @@ item!();
             "pkg/documented.py",
             "# Comment before class\r\nclass DocumentedClass:\r\n    pass\r\n",
         );
-        let source = python_file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(python_file.root(), python_file.rel_path())
+                .unwrap(),
+        )
+        .unwrap();
         let oid = oid_for(source.as_bytes());
         let adapter = PythonAdapter::for_test_file(&python_file);
         let parsed = parse_state(&adapter, &python_file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
@@ -906,6 +996,14 @@ item!();
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
                 &adapter,
                 &python_file,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(
+                        python_file.root(),
+                        python_file.rel_path(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -934,7 +1032,7 @@ item!();
         let adapter = PythonAdapter::for_test_file(&file_a);
         let state_a = parse_state(&adapter, &file_a);
         let state_b = parse_state(&adapter, &file_b);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
 
         store
             .write_parsed_blob(
@@ -969,6 +1067,11 @@ item!();
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
                 &adapter,
                 &file_a,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file_a.root(), file_a.rel_path())
+                        .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -977,6 +1080,11 @@ item!();
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python"),
                 &adapter,
                 &file_b,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file_b.root(), file_b.rel_path())
+                        .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .unwrap();
@@ -1022,7 +1130,7 @@ item!();
         let canonical_state = parse_state(&JavaAdapter, &fixture.file("src/Canonical.java"));
         let distractor_state = parse_state(&JavaAdapter, &fixture.file("src/Distractor.java"));
         let canonical_oid = oid_for(canonical_state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(canonical_oid, "java"),
@@ -1037,7 +1145,7 @@ item!();
         let prepared = canonical_distractor_oids
             .iter()
             .map(|oid| {
-                AnalyzerStore::prepare_parsed_blob(
+                ConcreteAnalyzerStore::prepare_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(*oid, "java"),
                     generation,
                     &JavaAdapter,
@@ -1046,8 +1154,9 @@ item!();
                 .unwrap()
             })
             .collect();
-        let (outcomes, stats) =
-            store.persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION)
+            .unwrap();
         assert_eq!(stats.committed_blobs, canonical_distractor_oids.len());
         assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
         let conn = store.conn.lock().expect("store mutex");

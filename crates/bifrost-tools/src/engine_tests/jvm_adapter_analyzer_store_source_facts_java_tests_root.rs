@@ -2,7 +2,7 @@
 mod jvm_extraction_tests {
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::source_facts::java_tests::SOURCE;
+    use brokk_bifrost_store::analyzer::store::source_facts::java_tests::SOURCE;
 
     use brokk_bifrost_jvm_analysis::analyzer::java::source_storage::JavaSourceStorage;
 
@@ -10,54 +10,143 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
     #[test]
-    fn java_source_reader_rejects_corrupt_type_edges_without_panicking() {
+    fn java_source_reader_rejects_corrupt_arenas_without_panicking() {
         let fixture = InlineTestProject::with_language(Language::Java)
             .file("Types.java", SOURCE)
             .build();
         let file = fixture.file("Types.java");
         let state = parse_state(&JavaAdapter, &file);
         let oid = oid_for(SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java");
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("java").unwrap();
-        store
-            .write_parsed_blob(
-                &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
-                &JavaAdapter,
-                &state,
-            )
-            .unwrap();
-        store
-            .conn
-            .execute_fixture(|conn| {
-                assert!(
-                    conn.execute(
-                        "UPDATE source_java_types SET child_id=type_id WHERE kind=2",
-                        []
-                    )
-                    .is_err()
-                );
-                // Simulate damaged storage, not an allowed publication operation.
-                conn.execute_batch(
-                    "DROP TRIGGER source_java_types_no_update_after_seal;
-            PRAGMA ignore_check_constraints=ON;
-            UPDATE source_java_types SET child_id=type_id WHERE kind=2;
-            PRAGMA ignore_check_constraints=OFF;",
-                )?;
-                Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
-            })
-            .unwrap();
+        store.write_parsed_blob(&key, &JavaAdapter, &state).unwrap();
         assert!(
             store
                 .java_source_facts(oid, generation, &JavaAdapter, &file, &|| true)
-                .is_err()
+                .unwrap()
+                .is_some()
         );
+        // The first array type (`T[][]`) in arena order.
+        let array_type = "(SELECT entry.key FROM json_each(source_java_arenas.payload_jsonb, '$[0]') \
+             AS entry WHERE entry.value ->> '$[1]' = 2 LIMIT 1)";
+        let array_element = format!("'$[0][' || {array_type} || '][2]'");
+        let corruptions = [
+            // An array whose element is itself, an unknown kind, a wrong tuple
+            // length and a non-numeric id in the type arena.
+            format!("jsonb_set(payload_jsonb, {array_element}, {array_type})"),
+            "jsonb_set(payload_jsonb, '$[0][0][1]', 99)".to_owned(),
+            "jsonb_set(payload_jsonb, '$[0][0]', jsonb('[1]'))".to_owned(),
+            "jsonb_set(payload_jsonb, '$[0][0][0]', 'x')".to_owned(),
+            // A bound outside the type arena and a negative ordinal.
+            "jsonb_set(payload_jsonb, '$[1][0][4]', jsonb('[999999]'))".to_owned(),
+            "jsonb_set(payload_jsonb, '$[1][0][2]', -1)".to_owned(),
+            // Declaration ids outside the published declarations.
+            "jsonb_set(payload_jsonb, '$[2][0][0]', 999999)".to_owned(),
+            "jsonb_set(payload_jsonb, '$[5][0][0]', 999999)".to_owned(),
+            // A repeated declaration key and a wrong tuple length.
+            "jsonb_set(payload_jsonb, '$[5][1]', jsonb(payload_jsonb -> '$[5][0]'))".to_owned(),
+            "jsonb_set(payload_jsonb, '$[3]', jsonb('[[1]]'))".to_owned(),
+            // A non-array root and a missing family.
+            "jsonb('{}')".to_owned(),
+            "jsonb('[]')".to_owned(),
+        ];
+        for corruption in corruptions {
+            let statement = format!("UPDATE source_java_arenas SET payload_jsonb = {corruption}");
+            store
+                .conn
+                .execute_fixture(move |conn| {
+                    assert_eq!(conn.execute(&statement, [])?, 1, "{statement}");
+                    Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
+                })
+                .unwrap();
+            assert!(
+                store
+                    .java_source_facts(oid, generation, &JavaAdapter, &file, &|| true)
+                    .is_err(),
+                "corrupt arena was accepted: {corruption}"
+            );
+            store
+                .conn
+                .execute_fixture(|conn| {
+                    conn.execute("DELETE FROM blobs", [])?;
+                    Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
+                })
+                .unwrap();
+            store.write_parsed_blob(&key, &JavaAdapter, &state).unwrap();
+        }
+        assert!(
+            store
+                .java_source_facts(oid, generation, &JavaAdapter, &file, &|| true)
+                .unwrap()
+                .is_some()
+        );
+    }
+    #[test]
+    fn java_source_reader_rejects_manifest_accounting_that_disagrees_with_the_arena() {
+        let fixture = InlineTestProject::with_language(Language::Java)
+            .file("Types.java", SOURCE)
+            .build();
+        let file = fixture.file("Types.java");
+        let state = parse_state(&JavaAdapter, &file);
+        let oid = oid_for(SOURCE.as_bytes());
+        let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java");
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        let generation = store.current_generation("java").unwrap();
+        store.write_parsed_blob(&key, &JavaAdapter, &state).unwrap();
+        store
+            .conn
+            .execute_fixture(|conn| {
+                // The SQL cost view prices the arena exactly as the writer
+                // priced the manifest.
+                let (manifests, equal): (i64, i64) = conn.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(cost.logical_rows = marker.logical_rows
+                                                   AND cost.payload_bytes = marker.payload_bytes), 0)
+                     FROM source_java_declaration_manifests AS marker
+                     JOIN source_java_declaration_costs AS cost ON cost.blob_id = marker.blob_id",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!((manifests, equal), (1, 1));
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
+            })
+            .unwrap();
+        for tamper in [
+            "logical_rows = logical_rows + 1",
+            "payload_bytes = payload_bytes + 1",
+        ] {
+            store
+                .conn
+                .execute_fixture(move |conn| {
+                    // Simulate damaged storage, not an allowed publication operation.
+                    conn.execute_batch(&format!(
+                        "UPDATE source_language_manifests SET {tamper} WHERE family=3;"
+                    ))?;
+                    Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
+                })
+                .unwrap();
+            let Err(error) =
+                store.java_source_facts(oid, generation, &JavaAdapter, &file, &|| true)
+            else {
+                panic!("manifest accounting was accepted: {tamper}");
+            };
+            assert!(error.is_corrupt(), "{tamper}: {error:?}");
+            store
+                .conn
+                .execute_fixture(|conn| {
+                    conn.execute("DELETE FROM blobs", [])?;
+                    Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
+                })
+                .unwrap();
+            store.write_parsed_blob(&key, &JavaAdapter, &state).unwrap();
+        }
     }
     #[test]
     fn java_source_lookup_seeks_populated_publications_before_and_after_statistics() {
@@ -67,7 +156,7 @@ mod jvm_extraction_tests {
             .build();
         let file = fixture.file("types.java");
         let state = parse_state(&JavaAdapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("java").unwrap();
         let oid = oid_for(SOURCE.as_bytes());
         store
@@ -89,7 +178,7 @@ mod jvm_extraction_tests {
                 )
                 .unwrap();
         }
-        brokk_bifrost_analysis::analyzer::store::source_facts::assert_source_lookup_plan(
+        brokk_bifrost_store::analyzer::store::source_facts::assert_source_lookup_plan(
             &store,
             |conn| {
                 conn.prepare(&format!(
@@ -101,8 +190,9 @@ mod jvm_extraction_tests {
                     params![
                         oid.to_string(),
                         generation.get(),
-                        1,
-                        brokk_bifrost_analysis::analyzer::store::source_facts::SOURCE_FACTS_VERSION
+                        brokk_bifrost_core::analyzer::java_facts::JAVA_SOURCE_FACTS_VERSION,
+                        brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Java).facts_version,
+                            brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Java).witness.as_ref().map(|w| w.as_slice())
                     ],
                     |row| row.get::<_, String>(3),
                 )
@@ -121,16 +211,17 @@ mod jvm_extraction_tests {
             .conn
             .execute_fixture(|conn| {
                 conn.execute("DELETE FROM blobs", [])?;
-                let count: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM source_java_declaration_manifests",
-                    [],
-                    |row| row.get(0),
-                )?;
-                assert_eq!(
-                    count, 0,
-                    "blob deletion must cascade sealed source publications"
-                );
-                Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                for table in ["source_java_arenas", "source_java_declaration_manifests"] {
+                    let count: i64 =
+                        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                            row.get(0)
+                        })?;
+                    assert_eq!(
+                        count, 0,
+                        "blob deletion must cascade sealed source publication {table}"
+                    );
+                }
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
             })
             .unwrap();
     }
@@ -181,7 +272,7 @@ mod jvm_extraction_tests {
         let oid = oid_for(SOURCE.as_bytes());
         let path = fixture.root().join("java-source.db");
         {
-            let store = AnalyzerStore::open_persistent(&path).unwrap();
+            let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
             store
                 .write_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
@@ -191,9 +282,9 @@ mod jvm_extraction_tests {
                 .unwrap();
         }
         std::fs::remove_file(file.abs_path()).unwrap();
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let generation = store.current_generation("java").unwrap();
-        let (first, mounted) = brokk_bifrost_analysis::analyzer::store::source_facts::assert_source_facts_match_across_mounts(
+        let (first, mounted) = brokk_bifrost_store::analyzer::store::source_facts::assert_source_facts_match_across_mounts(
         &store,
         generation,
         &file,
@@ -222,9 +313,11 @@ mod jvm_extraction_tests {
                 .flatten()
                 .all(|unit| unit.source() == &second)
         );
-        brokk_bifrost_analysis::analyzer::store::source_facts::assert_source_read_cancellation_retries(|cancellation| {
-        store.java_source_facts(oid, generation, &JavaAdapter, &file, cancellation)
-    });
+        brokk_bifrost_store::analyzer::store::source_facts::assert_source_read_cancellation_retries(
+            |cancellation| {
+                store.java_source_facts(oid, generation, &JavaAdapter, &file, cancellation)
+            },
+        );
     }
     #[test]
     fn java_source_publication_distinguishes_empty_missing_and_sealed() {
@@ -234,7 +327,7 @@ mod jvm_extraction_tests {
         let file = fixture.file("empty.java");
         let mut state = parse_state(&JavaAdapter, &file);
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("java").unwrap();
         let facts = state.source_facts.as_mut().unwrap().java.take().unwrap();
         assert!(
@@ -263,27 +356,17 @@ mod jvm_extraction_tests {
         store
             .conn
             .execute_fixture(|conn| {
-                assert!(
-                conn.execute(
-                    "UPDATE source_java_declaration_manifests SET payload_bytes = payload_bytes",
-                    []
-                )
-                .is_err()
-            );
                 conn.execute("UPDATE blob_meta SET is_complete = 0", [])?;
                 assert!(
                     conn.execute("UPDATE blob_meta SET java_source_version = NULL", [])
                         .is_err()
                 );
                 conn.execute("UPDATE blob_meta SET is_complete = 1", [])?;
-                conn.execute_batch(
-                    "DROP TRIGGER source_java_declaration_manifests_no_delete_after_seal;
-                            DELETE FROM source_java_declaration_manifests;",
-                )?;
-                Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                conn.execute_batch("DELETE FROM source_language_manifests WHERE family=3;")?;
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
             })
             .unwrap();
-        brokk_bifrost_analysis::analyzer::store::source_facts::assert_missing_then_republished(
+        brokk_bifrost_store::analyzer::store::source_facts::assert_missing_then_republished(
             || store.java_source_facts(oid, generation, &JavaAdapter, &file, &|| true),
             || {
                 store.write_parsed_blob(
@@ -293,5 +376,16 @@ mod jvm_extraction_tests {
                 )
             },
         );
+    }
+    #[test]
+    fn writer_rejects_invalid_java_manifest_inputs() {
+        let fixture = InlineTestProject::with_language(Language::Java)
+            .file(
+                "Source.java",
+                "class Box<T> { T value; T get() { class Local {} return value; } }",
+            )
+            .build();
+        let state = parse_state(&JavaAdapter, &fixture.file("Source.java"));
+        brokk_bifrost_store::analyzer::store::source_facts::java_tests::assert_invalid_manifest_inputs(state.source_facts.unwrap());
     }
 }

@@ -12,6 +12,7 @@ fn fully_anchored_witness_wins_over_a_missing_sink_excerpt() {
             parallelism: Some(1),
             ..AnalyzerConfig::default()
         });
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let finding = &outcome.report.findings()[0];
         let origin = &finding.origins().evidence()[0];
         let witness = &origin.witnesses()[0];

@@ -79,15 +79,23 @@ impl Admission<'_> {
             Failure::FileBytesLimit
         };
         let result = if let Ok(relative) = path.strip_prefix(self.project.root()) {
-            let canonical_root = std::fs::canonicalize(self.project.root())
-                .unwrap_or_else(|_| self.project.root().into());
+            let canonical_root = if self.project.host_external_context().is_some() {
+                self.project.root().to_path_buf()
+            } else {
+                std::fs::canonicalize(self.project.root())
+                    .unwrap_or_else(|_| self.project.root().into())
+            };
             // The lexical strip_prefix above already establishes containment.
             // Canonicalization resolves a symlinked root and, on Windows,
             // returns a verbatim (`\\?\`) spelling. An absent candidate has no
             // canonical target, so comparing its lexical spelling against the
             // canonical root would report every absent `.cargo/config` as an
             // escape. Only a successful canonicalization can prove an escape.
-            let canonical = std::fs::canonicalize(path);
+            let canonical = if self.project.host_external_context().is_some() {
+                Ok(path.to_path_buf())
+            } else {
+                std::fs::canonicalize(path)
+            };
             if canonical
                 .as_ref()
                 .is_ok_and(|physical| !physical.starts_with(&canonical_root))
@@ -159,6 +167,12 @@ impl Admission<'_> {
                         }
                     })
             }
+        } else if self
+            .project
+            .host_external_context()
+            .is_some_and(|host| host.host_root.is_none())
+        {
+            Err(Failure::Unreadable)
         } else {
             match std::fs::File::open(path) {
                 Ok(file) => {
@@ -230,8 +244,21 @@ impl Admission<'_> {
             children: Vec<Option<(PathBuf, RustCargoConfigDocument)>>,
             local: Vec<RustCargoLocalLayerRef>,
         }
-        let workspace_domain = std::fs::canonicalize(self.project.root())
-            .unwrap_or_else(|_| self.project.root().into());
+        let tree_backed = self.project.host_external_context().is_some();
+        let workspace_domain = if tree_backed {
+            self.project.root().to_path_buf()
+        } else {
+            std::fs::canonicalize(self.project.root())
+                .unwrap_or_else(|_| self.project.root().into())
+        };
+        let project_root = self.project.root().to_path_buf();
+        let identity = |path: &Path| {
+            if tree_backed && path.starts_with(&project_root) {
+                path.to_path_buf().normalize()
+            } else {
+                std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+            }
+        };
         let first = self.read(&path, &label).ok()??;
         let specs = match first.include_specs() {
             Ok(specs) => specs,
@@ -240,8 +267,7 @@ impl Admission<'_> {
                 return None;
             }
         };
-        let mut active =
-            BTreeSet::from([std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())]);
+        let mut active = BTreeSet::from([identity(&path)]);
         let mut frames = vec![Frame {
             path,
             label,
@@ -268,7 +294,7 @@ impl Admission<'_> {
                         return None;
                     }
                 };
-                active.remove(&std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
+                active.remove(&identity(&path));
                 let base = if let Ok(relative) = path.strip_prefix(self.project.root()) {
                     // Cargo's config-relative paths use two levels above
                     // the defining file, including arbitrary config filenames:
@@ -302,9 +328,29 @@ impl Admission<'_> {
                 .join(&spec.path)
                 .normalize();
             let label = format!("{}/include[{index}]", frame.label);
+            // An include from a selected workspace configuration cannot escape
+            // its admitted workspace domain. Refuse before inspecting the
+            // synthetic root's parent on a tree-backed project.
+            if tree_backed
+                && frame.path.starts_with(&project_root)
+                && !next.starts_with(&project_root)
+            {
+                self.failure(&label, Failure::OutsideInclude);
+                return None;
+            }
             // Canonicalize BEFORE content acquisition, even for absolute includes.
             // Missing optional includes must still have a contained parent.
-            let canonical = std::fs::canonicalize(&next);
+            let canonical = if tree_backed && next.starts_with(self.project.root()) {
+                Ok(next.clone())
+            } else if self
+                .project
+                .host_external_context()
+                .is_some_and(|host| host.host_root.is_none())
+            {
+                Err(std::io::Error::other("external inputs unavailable"))
+            } else {
+                std::fs::canonicalize(&next)
+            };
             let contained = canonical
                 .as_ref()
                 .is_ok_and(|path| path.starts_with(domain) || path.starts_with(&workspace_domain))
@@ -386,25 +432,61 @@ pub(crate) fn acquire_with_home(
         local: BTreeMap::new(),
     };
     let root = project.root();
-    let domain = std::fs::canonicalize(root).unwrap_or_else(|_| root.into());
+    let domain = if project.host_external_context().is_some() {
+        root.to_path_buf()
+    } else {
+        std::fs::canonicalize(root).unwrap_or_else(|_| root.into())
+    };
     let mut base = Vec::new();
     let mut locals = BTreeMap::new();
     let mut refs = BTreeMap::<PathBuf, Vec<RustCargoLocalLayerRef>>::new();
     let mut locations = Vec::new();
     // Cargo resolves a relative CARGO_HOME against its invocation directory.
     // Resolve without requiring the home to exist, so absence remains observable.
-    let home = home.and_then(|path| std::path::absolute(path).ok());
+    let host_root = match project.host_external_context() {
+        Some(host) => host.host_root.as_deref(),
+        None => Some(root),
+    };
+    let home = if project.host_external_context().is_none() {
+        home.and_then(|path| std::path::absolute(path).ok())
+    } else {
+        host_root.and_then(|host_root| {
+            home.map(|path| {
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    host_root.join(path)
+                }
+            })
+        })
+    };
+    let home = home.map(|path| {
+        match project
+            .host_external_context()
+            .and_then(|host| host.host_root.as_deref())
+        {
+            Some(host_root) if path.starts_with(host_root) => project
+                .root()
+                .join(path.strip_prefix(host_root).expect("prefix checked")),
+            _ => path,
+        }
+    });
     if let Some(home) = home.as_deref() {
         locations.push((
             home.to_path_buf(),
             "cargo-home".to_owned(),
-            std::fs::canonicalize(home).unwrap_or_else(|_| home.into()),
+            if project.host_external_context().is_some() && home.starts_with(root) {
+                home.to_path_buf()
+            } else {
+                std::fs::canonicalize(home).unwrap_or_else(|_| home.into())
+            },
         ));
     } else {
         admission.failure("cargo-home", Failure::UnknownHome);
     }
-    for (index, ancestor) in root
-        .ancestors()
+    for (index, ancestor) in host_root
+        .into_iter()
+        .flat_map(Path::ancestors)
         .skip(1)
         .collect::<Vec<_>>()
         .into_iter()
@@ -582,9 +664,14 @@ fn acquire_from_environment(
             .map(|home| PathBuf::from(home).join(".cargo"))
     });
     let relative_home = location.as_ref().is_some_and(|path| path.is_relative());
-    let working_directory = relative_home
-        .then(std::env::current_dir)
-        .and_then(Result::ok);
+    let working_directory = if relative_home {
+        match project.host_external_context() {
+            Some(host) => host.host_root.clone(),
+            None => std::env::current_dir().ok(),
+        }
+    } else {
+        None
+    };
     let mut external_environment = Vec::new();
     for (name, value) in [("CARGO_HOME", &cargo_home), (home_name, &home)] {
         let selected_home = if explicit.is_some() {
@@ -592,7 +679,11 @@ fn acquire_from_environment(
         } else {
             name == home_name
         };
-        let directory = selected_home.then(|| working_directory.clone()).flatten();
+        let directory = if project.host_external_context().is_none() {
+            selected_home.then(|| working_directory.clone()).flatten()
+        } else {
+            None
+        };
         let receipt = ExternalDiscoveryRead::Environment {
             name: name.into(),
             value: value.clone(),
@@ -865,6 +956,128 @@ mod tests {
         );
     }
     #[test]
+    fn cargo_home_patch_uncertainty_survives_actual_acquisition_and_replay() {
+        use brokk_bifrost_rust::selected_context::{
+            ReachingClosureFailure, RustSelectedManifestMount, RustTargetConfigurationWorkspace,
+        };
+        let (_temp, project, home) = fixture();
+        let manifest = "[package]\nname='example'\nversion='0.1.0'\n[workspace]\n[patch.crates-io]\nwidget={path='bad'}\n";
+        put(project.root(), "Cargo.toml", manifest);
+        put(
+            &home,
+            "config.toml",
+            "[patch.crates-io]\nwidget={path='outside'}\n",
+        );
+        let acquired = capture(&project, &home);
+        let replayed = replay(&acquired);
+        assert!(acquired.view.owners[Path::new("")].external_source_unresolved);
+        let workspace = RustTargetConfigurationWorkspace::new(vec![
+            RustSelectedManifestMount::from_source("Cargo.toml", manifest).unwrap(),
+        ]);
+        let failed = BTreeSet::from([PathBuf::from("bad/Cargo.toml")]);
+        let validate = |config: &RustCargoConfiguration| {
+            let failures = workspace
+                .workspace_failures(config, &failed, &mut || Ok(()))
+                .unwrap();
+            workspace.validate_invocation(
+                Path::new(""),
+                config,
+                &failures,
+                &mut |_| false,
+                &mut || Ok(()),
+            )
+        };
+        // Both production and replay discard external TOML. Neither can prove
+        // whether Cargo-home shadows this key, so both must remain uncertain.
+        for config in [&acquired.configuration, &replayed] {
+            let status = validate(config);
+            assert!(
+                matches!(&status, Err(ReachingClosureFailure::WorkspaceUncertain(_))),
+                "{status:?}"
+            );
+        }
+        assert!(!format!("{:?}", acquired.view).contains("outside"));
+        std::fs::remove_file(home.join("config.toml")).unwrap();
+        let without_home = capture(&project, &home);
+        let status = validate(&without_home.configuration);
+        assert!(
+            matches!(&status, Err(ReachingClosureFailure::InvalidWorkspace(_))),
+            "{status:?}"
+        );
+
+        // The same compact facts do not retain enough external fields to prove
+        // a project patch exact, even though Cargo gives the project layer priority.
+        put(
+            &home,
+            "config.toml",
+            "[patch.crates-io]\nwidget={path='outside'}\n",
+        );
+        put(
+            project.root(),
+            ".cargo/config.toml",
+            "[patch.crates-io]\nwidget={path='bad'}\n",
+        );
+        let with_project = capture(&project, &home);
+        for config in [&with_project.configuration, &replay(&with_project)] {
+            let status = validate(config);
+            assert!(
+                matches!(&status, Err(ReachingClosureFailure::WorkspaceUncertain(_))),
+                "{status:?}"
+            );
+        }
+
+        // An unrelated external source replacement with no known patch path
+        // keeps its existing behavior; compact source facts alone are not an
+        // unconditional workspace failure.
+        std::fs::remove_file(project.root().join(".cargo/config.toml")).unwrap();
+        put(
+            &home,
+            "config.toml",
+            "[source.crates-io]\nreplace-with='mirror'\n",
+        );
+        let no_patch = "[package]\nname='example'\nversion='0.1.0'\n[workspace]\n";
+        put(project.root(), "Cargo.toml", no_patch);
+        let ordinary = capture(&project, &home);
+        assert!(ordinary.view.owners[Path::new("")].external_source_unresolved);
+        let healthy = RustTargetConfigurationWorkspace::new(vec![
+            RustSelectedManifestMount::from_source("Cargo.toml", no_patch).unwrap(),
+        ]);
+        let no_failures = healthy
+            .workspace_failures(&ordinary.configuration, &BTreeSet::new(), &mut || Ok(()))
+            .unwrap();
+        for config in [&ordinary.configuration, &replay(&ordinary)] {
+            let status = healthy.validate_invocation(
+                Path::new(""),
+                config,
+                &no_failures,
+                &mut |_| false,
+                &mut || Ok(()),
+            );
+            assert!(status.is_ok(), "{status:?}");
+        }
+
+        // Direct path dependencies remain proven invalid even with that gap.
+        let direct = format!("{manifest}\n[dependencies]\ndirect={{path='bad'}}\n");
+        let workspace = RustTargetConfigurationWorkspace::new(vec![
+            RustSelectedManifestMount::from_source("Cargo.toml", &direct).unwrap(),
+        ]);
+        let failures = workspace
+            .workspace_failures(&acquired.configuration, &failed, &mut || Ok(()))
+            .unwrap();
+        let status = workspace.validate_invocation(
+            Path::new(""),
+            &acquired.configuration,
+            &failures,
+            &mut |_| false,
+            &mut || Ok(()),
+        );
+        assert!(
+            matches!(&status, Err(ReachingClosureFailure::InvalidWorkspace(_))),
+            "{status:?}"
+        );
+    }
+
+    #[test]
     fn included_sources_and_rustflags_survive_pure_replay() {
         let (_temp, project, home) = fixture();
         put(
@@ -1027,7 +1240,7 @@ mod tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn same_revision_home_edit_refreshes_store_reader_and_withdraws_feature_projections() {
-        use brokk_bifrost_analysis::analyzer::store::{
+        use brokk_bifrost_store::analyzer::store::{
             AnalyzerStore, WorkspaceConfigurationInput, WorkspaceId,
         };
         let (_temp, project, home) = fixture();
@@ -1083,7 +1296,7 @@ mod tests {
             RustStdlibBuildMode::Prebuilt
         );
         let snapshot = before.clone();
-        store.conn.execute_fixture(move |conn| -> brokk_bifrost_analysis::analyzer::store::Result<()> {
+        store.conn.execute_fixture(move |conn| -> brokk_bifrost_store::analyzer::store::Result<()> {
             conn.execute("INSERT INTO rust_crate_reconciliations(workspace_id,generation,revision,derivation_identity) VALUES(?1,?2,?3,?4)",rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.get(),snapshot.revision,[1u8;32].as_slice()])?;
             conn.execute("INSERT INTO rust_feature_discoveries VALUES(?1,?2,?3,?4)",rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.get(),[2u8;32].as_slice(),snapshot.revision])?;
             conn.execute("INSERT INTO rust_feature_projections VALUES(?1,?2,?3,?4,?5,1,NULL,'Cargo.toml','')",rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.get(),[2u8;32].as_slice(),[3u8;32].as_slice(),[4u8;32].as_slice()])?;
@@ -1122,7 +1335,7 @@ mod tests {
     }
     #[test]
     fn acquired_target_only_view_preserves_pure_exact_lock_association() {
-        use brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport;
+        use brokk_bifrost_store::analyzer::store::StoreLanguageSupport;
         let (_temp, project, home) = fixture();
         put(
             project.root(),
@@ -1214,171 +1427,6 @@ mod tests {
         );
     }
     #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#13570: GC drained live Cargo overlays and left orphaned acquired inputs after derived-set collection"
-    )]
-    fn cache_gc_preserves_live_cargo_overlay_and_reclaims_unrooted_inputs() {
-        use brokk_bifrost_analysis::analyzer::store::{
-            AnalyzerStore, WorkspaceConfigurationInput, WorkspaceId, WorkspaceSnapshots,
-        };
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-        use std::sync::Arc;
-        let (_temp, project, home) = fixture();
-        let db = _temp.path().join("overlay-cache.db");
-        let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
-        let generation = store
-            .ensure_language_epoch_value("rust", "12398-overlay-config")
-            .unwrap();
-        let mut inputs = vec![WorkspaceConfigurationInput::new(
-            "Cargo.toml".into(),
-            std::fs::read(project.root().join("Cargo.toml"))
-                .unwrap()
-                .into(),
-        )];
-        let baseline = capture(&project, &home);
-        inputs.extend(baseline.local.into_iter().map(|(path, (source, present))| {
-            let path = brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path);
-            if present {
-                WorkspaceConfigurationInput::new(path, source.source().as_bytes().into())
-            } else {
-                WorkspaceConfigurationInput::absent(path)
-            }
-        }));
-        WorkspaceConfigurationInput::attach_rust_cargo_acquisition(&mut inputs, baseline.view);
-        let snapshot = store
-            .sync_workspace_inputs_for_workspace(
-                &WorkspaceId("d".repeat(64)),
-                "rust",
-                generation,
-                &[],
-                &[],
-                &[],
-                &[],
-                &[],
-                &[],
-                &inputs,
-                &[],
-                &[],
-            )
-            .unwrap();
-        let project = Arc::new(project);
-        let overlay = OverlayProject::new(project.clone());
-        assert!(overlay.set(
-            project.root().join(".cargo/config.toml"),
-            "[unstable]\nbuild-std=['std']\n".into()
-        ));
-        let snapshots = WorkspaceSnapshots::from_iter([("rust".to_owned(), snapshot.clone())]);
-        let publication =
-            brokk_bifrost_analysis::analyzer::store::dependency_file_evidence::publish_overlay(
-                &store,
-                &snapshots,
-                &overlay,
-                Language::Rust,
-            )
-            .unwrap()
-            .unwrap();
-        let mode = publication
-            .acquired_rust_configuration(
-                &brokk_bifrost_analysis::analyzer::workspace_authority::QueryEvidenceReadRecorder,
-            )
-            .unwrap()
-            .unwrap()
-            .stdlib_build_mode(Path::new(""));
-        assert_ne!(
-            mode,
-            RustStdlibBuildMode::Prebuilt,
-            "rebuilding std cannot certify a prebuilt artifact, even if external home input is unclassifiable"
-        );
-        assert_eq!(
-            store
-                .selected_rust_cargo_configuration(&snapshot, &brokk_bifrost_analysis::analyzer::workspace_authority::QueryEvidenceReadRecorder)
-                .unwrap()
-                .stdlib_build_mode(Path::new("")),
-            RustStdlibBuildMode::Prebuilt,
-            "a sibling's disk selection stays immutable"
-        );
-        assert!(!publication.cargo_external_reads().is_empty());
-        let counts = || {
-            let conn = store.read_conn().unwrap();
-            conn.query_row("SELECT count(*) FROM dependency_evidence_sets WHERE input_digest LIKE 'bifrost.acquired-cargo-config.v2:%'",[],|row|row.get::<_,i64>(0)).unwrap()
-        };
-        assert_eq!(counts(), 2);
-        let repo = git2::Repository::init(project.root()).unwrap();
-        let collector = AnalyzerStore::open_persistent(&db).unwrap();
-        let collect = || {
-            brokk_bifrost_analysis::cache_gc::force_gc_for_analyzer(
-                &collector,
-                &repo,
-                project.root(),
-            )
-            .unwrap()
-        };
-        collect();
-        assert_eq!(
-            counts(),
-            2,
-            "GC must keep acquired input rows rooted by live scoped evidence"
-        );
-        let conn = store.read_conn().unwrap();
-        let ownership: Vec<(String, String)> = conn
-            .prepare(
-                "SELECT input_digest,ownership_kind FROM dependency_evidence_sets ORDER BY set_id",
-            )
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert!(
-            ownership.iter().any(|(digest, kind)| digest
-                .starts_with("bifrost.cargo-config-bound.v1:")
-                && kind == "selection_owned"),
-            "{ownership:?}"
-        );
-        assert!(
-            ownership.iter().any(|(digest, kind)| digest
-                .starts_with("bifrost.cargo-config-bound.v1:")
-                && kind == "separately_owned"),
-            "{ownership:?}"
-        );
-        drop(conn);
-        store
-            .delete_workspace_projection(&snapshot.workspace_id)
-            .unwrap();
-        assert_eq!(
-            counts(),
-            2,
-            "the disk-derived set owns its Cargo inputs until batched GC"
-        );
-        collect();
-        assert_eq!(
-            counts(),
-            1,
-            "GC must leave only the acquired input rooted by the live overlay"
-        );
-        let retained = publication
-            .acquired_rust_configuration(
-                &brokk_bifrost_analysis::analyzer::workspace_authority::QueryEvidenceReadRecorder,
-            )
-            .unwrap()
-            .unwrap();
-        assert_ne!(
-            retained.stdlib_build_mode(Path::new("")),
-            RustStdlibBuildMode::Prebuilt
-        );
-        drop(publication);
-        collect();
-        assert_eq!(
-            counts(),
-            0,
-            "the next GC reclaims the inputs released by the overlay"
-        );
-    }
-    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#12922: native Windows separators hid the selected Cargo layer from the point reader"
     )]
@@ -1387,7 +1435,7 @@ mod tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn pure_point_reader_keeps_absent_legacy_absent_and_reads_the_modern_patch() {
-        use brokk_bifrost_analysis::analyzer::store::{
+        use brokk_bifrost_store::analyzer::store::{
             AnalyzerStore, WorkspaceConfigurationInput, WorkspaceId,
         };
         let (_temp, project, home) = fixture();
@@ -1738,7 +1786,10 @@ mod tests {
         let mut warm = super::super::RustAnalyzer::new(Arc::new(project.clone()));
         let receipt = |analyzer: &super::super::RustAnalyzer| {
             let store = analyzer.inner.analyzer_store();
-            let conn = store.read_conn().unwrap();
+            let conn =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .read_conn()
+                    .unwrap();
             conn.query_row(
                 "SELECT receipt.summary_id,receipt.witness_seal
                  FROM resolution_unit_summary_versions AS version

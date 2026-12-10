@@ -61,6 +61,7 @@ use brokk_bifrost_core::execution_memory_budget::{
     ExecutionMemoryBudget, MemoryBudgetExceeded, MemoryReservation,
 };
 use brokk_bifrost_rql::ControlRelationFilter;
+pub use brokk_bifrost_rql_api::structural::search::control_demand::ControlReachesDemand;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -183,86 +184,6 @@ impl AncestorTree {
 
     fn bytes(points: usize) -> usize {
         points.saturating_mul(3 * std::mem::size_of::<Option<ProgramPointId>>())
-    }
-}
-
-/// Request-local endpoint keys supplied by a guarded relational consumer.
-/// Source is always bound. An absent target map denotes all live targets.
-#[derive(Debug)]
-pub struct ControlReachesDemand {
-    sources: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-    targets: Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
-    reservation: MemoryReservation,
-}
-
-impl ControlReachesDemand {
-    pub fn new(
-        bind_targets: bool,
-        memory: Arc<ExecutionMemoryBudget>,
-    ) -> Result<Self, MemoryBudgetExceeded> {
-        let mut reservation = MemoryReservation::new(memory);
-        reservation.reserve(brokk_bifrost_core::allocation_size::allocation_size(
-            std::mem::size_of::<Self>() + 16,
-        ))?;
-        Ok(Self {
-            sources: Default::default(),
-            targets: bind_targets.then(Default::default),
-            reservation,
-        })
-    }
-
-    /// A globally compared stable wire ID. The empty key cannot name a file.
-    pub fn insert_global(&mut self, target: bool, point: &str) -> Result<(), MemoryBudgetExceeded> {
-        self.insert(target, "", point)
-    }
-
-    pub fn insert(
-        &mut self,
-        target: bool,
-        path: &str,
-        point: &str,
-    ) -> Result<(), MemoryBudgetExceeded> {
-        let axis = if target {
-            self.targets.as_mut().expect("the target axis is bound")
-        } else {
-            &mut self.sources
-        };
-        if axis.get(path).is_some_and(|points| points.contains(point)) {
-            return Ok(());
-        }
-        // Reserve owned text and a conservative B-tree node allowance before
-        // allocating. Charge each key independently, including split space.
-        self.reservation.reserve(point.len().saturating_add(512))?;
-        if !axis.contains_key(path) {
-            self.reservation.reserve(path.len().saturating_add(1024))?;
-            axis.insert(path.into(), Default::default());
-        }
-        axis.get_mut(path)
-            .expect("path is present")
-            .insert(point.into());
-        Ok(())
-    }
-
-    /// Canonical per-file continuation input, including the unbound target tag.
-    pub fn file_digest(&self, path: &str) -> crate::analyzer::semantic::StableDigest {
-        let mut digest = LengthDelimitedDigest::new(b"bifrost.rql.control-reaches.demand.v1");
-        digest.push(path.as_bytes());
-        for axis in [Some(&self.sources), self.targets.as_ref()] {
-            match axis {
-                Some(axis) => {
-                    digest.push(b"bound");
-                    for scope in ["", path] {
-                        let points = axis.get(scope);
-                        digest.push(&points.map_or(0, |points| points.len() as u64).to_le_bytes());
-                        for point in points.into_iter().flatten() {
-                            digest.push(point.as_bytes());
-                        }
-                    }
-                }
-                None => digest.push(b"unbound"),
-            }
-        }
-        digest.finish()
     }
 }
 
@@ -1207,11 +1128,8 @@ impl ControlRelationTraversalCache {
         cancellation: &CancellationToken,
         memory: &Arc<ExecutionMemoryBudget>,
     ) -> Result<Arc<ProcedureControlRelations>, MemoryBudgetExceeded> {
-        let sources = [demand.sources.get(""), demand.sources.get(path)];
-        let targets = demand
-            .targets
-            .as_ref()
-            .map(|targets| [targets.get(""), targets.get(path)]);
+        let sources = demand.sources_for(path);
+        let targets = demand.targets_for(path);
         self.demanded_reaches(handle, generation, sources, targets, cancellation, memory)
     }
 
@@ -1507,6 +1425,7 @@ impl ControlRelationTraversalCache {
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: match cause {
@@ -1519,7 +1438,7 @@ impl ControlRelationTraversalCache {
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: language.config_label(),
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "procedure {subject} has an incomplete control-relation derivation in \
                      generation {} ({detail}); uncovered relations: [{}]{work_detail}",
                         relations.generation,
@@ -1650,7 +1569,8 @@ impl ControlRelationValue {
 
 /// The value domain the `control_relation.completeness` row field publishes,
 /// minted by [`public_control_relation`] (issue #2515).
-pub(super) const CONTROL_RELATION_COMPLETENESS_LABELS: &[&str] = &["complete", "partial"];
+#[allow(unused_imports)] // Preserve the producer path for the shared schema labels.
+pub(super) use brokk_bifrost_rql_api::structural::labels::CONTROL_RELATION_COMPLETENESS_LABELS;
 
 /// Dedup identity uses the procedure, family and semantic endpoints rather
 /// than a rank that could collide across different requested-family sets.
@@ -1918,6 +1838,7 @@ mod tests {
             .file("subject.rs", source)
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
         let file = project.file("subject.rs");
         let facts = workspace
             .analyzer()
@@ -1936,6 +1857,7 @@ mod tests {
                 .expect("subject function");
         let seed = SeedMatch {
             language: Language::Rust,
+            native_producer: None,
             file,
             facts,
             fact_match,
@@ -2653,6 +2575,74 @@ mod tests {
                     refused.families.as_slice(),
                     [CompactControlRelation::Dependence { .. }]
                 ));
+            },
+        );
+    }
+
+    /// A window that inherits a lease cap below the query's retained limit
+    /// refuses a large family locally: the small family still admits and
+    /// neither the window nor the query is poisoned.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16440: inherited window cap below the query limit panicked in admit_control_relation_bytes"
+    )]
+    fn capped_window_refusal_keeps_the_smaller_family() {
+        with_rust_procedure(
+            "fn subject(flag: bool) -> i32 { if flag { 1 } else { 2 } }",
+            |analyzer, semantic, procedure| {
+                let filter = ControlRelationFilter {
+                    relations: vec![
+                        ControlRelationKind::Reaches,
+                        ControlRelationKind::ControlDependsOn,
+                    ],
+                    ..Default::default()
+                };
+                let mut calibration = ControlRelationTraversalCache::default();
+                let full =
+                    calibration.for_procedure(analyzer, semantic, &procedure, 0, &filter, None);
+                let dependence_bytes = full
+                    .families
+                    .iter()
+                    .find_map(|family| match family {
+                        CompactControlRelation::Dependence { rows, .. } => {
+                            Some(std::mem::size_of_val(rows.as_ref()))
+                        }
+                        _ => None,
+                    })
+                    .expect("dependence rows");
+                let live_bytes = full.live.len() * std::mem::size_of::<ProgramPointId>();
+                let reaches_bytes =
+                    full.live.len() * full.live.len().div_ceil(64) * std::mem::size_of::<u64>();
+                assert!(dependence_bytes < live_bytes);
+                let base_bytes =
+                    full.resident_bytes - dependence_bytes - live_bytes - reaches_bytes;
+                drop(full);
+                drop(calibration);
+                semantic.open_capped_artifact_window_for_test(base_bytes + dependence_bytes);
+                let mut cache = ControlRelationTraversalCache::default();
+                let refused = cache.for_procedure(analyzer, semantic, &procedure, 0, &filter, None);
+                assert!(!refused.completeness.covers(ControlRelationKind::Reaches));
+                assert!(
+                    refused
+                        .completeness
+                        .covers(ControlRelationKind::ControlDependsOn)
+                );
+                assert!(matches!(
+                    refused.completeness.reasons(),
+                    [ControlRelationIncompleteReason::Capacity {
+                        relation: ControlRelationKind::Reaches,
+                        ..
+                    }]
+                ));
+                assert!(matches!(
+                    refused.families.as_slice(),
+                    [CompactControlRelation::Dependence { .. }]
+                ));
+                assert!(
+                    !semantic.window_overflow_latched_for_test(),
+                    "a family refusal must not latch the window"
+                );
+                assert!(!semantic.budget_exhausted_for_test());
             },
         );
     }

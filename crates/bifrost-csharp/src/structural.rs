@@ -1,8 +1,6 @@
 //! C# structural spec for `query_code`.
 
-use crate::declarations::{
-    csharp_parameter_label_nodes, csharp_parameter_list_has_params, csharp_parameter_list_node,
-};
+use crate::declarations::{csharp_parameter_list_has_params, csharp_parameter_list_node};
 use crate::syntax::{
     csharp_conditional_member_access, csharp_is_irrefutable_pattern, csharp_member_name,
 };
@@ -38,7 +36,7 @@ use brokk_bifrost_core::analyzer::structural::routes::{
     IdentityAxis, IdentityRouteSupport, RouteHopKind,
 };
 use brokk_bifrost_core::analyzer::structural::spec::{
-    CoveredChildDisposition, RoleSink, StructuralSpec,
+    CoveredChildDisposition, LoopChildFrequency, RoleSink, StructuralSpec,
 };
 use brokk_bifrost_core::analyzer::tree_walk::{
     ParentIndex, named_children_iter, node_range, unwrap_parenthesized_expression,
@@ -53,22 +51,23 @@ pub static CSHARP_STRUCTURAL_SPEC: CSharpStructuralSpec = CSharpStructuralSpec;
 
 fn extract_csharp_parameters(node: Node<'_>, sink: &mut RoleSink<'_>) {
     let list = csharp_parameter_list_node(node).filter(|list| list.kind() == "parameter_list");
-    let mut gaps = Vec::new();
+    let mut gaps = [RoleCoverageGap::Recovery; 2];
+    let mut gap_count = 0;
     if list.is_some_and(|list| {
         list.has_error()
             || named_children_iter(node)
                 .take_while(|child| child.id() != list.id())
                 .any(|child| child.has_error())
     }) {
-        gaps.push(RoleCoverageGap::Recovery);
+        gaps[gap_count] = RoleCoverageGap::Recovery;
+        gap_count += 1;
     }
     let flattened_params = list.is_some_and(csharp_parameter_list_has_params);
     if flattened_params {
         // The grammar flattens this parameter into the list's type and name.
-        if csharp_parameter_label_nodes(node).is_empty() {
-            gaps.push(RoleCoverageGap::Recovery);
-        }
-        gaps.push(RoleCoverageGap::UnrepresentedChild);
+        // A valid flattened params formal always has an identifier label.
+        gaps[gap_count] = RoleCoverageGap::UnrepresentedChild;
+        gap_count += 1;
     }
     let container = list.ok_or_else(|| {
         RoleCoverageGaps::new(
@@ -85,8 +84,11 @@ fn extract_csharp_parameters(node: Node<'_>, sink: &mut RoleSink<'_>) {
             },
         )
     });
-    sink.covered_list(Role::Parameters, container, &gaps, |child| {
-        match child.kind() {
+    sink.covered_list(
+        Role::Parameters,
+        container,
+        &gaps[..gap_count],
+        |child| match child.kind() {
             "parameter" => CoveredChildDisposition::Include(child),
             "preproc_if" | "preproc_elif" | "preproc_else" | "preproc_endif" => {
                 CoveredChildDisposition::Gap(RoleCoverageGap::ConditionalRegion)
@@ -98,24 +100,38 @@ fn extract_csharp_parameters(node: Node<'_>, sink: &mut RoleSink<'_>) {
                 CoveredChildDisposition::Exclude("flattened params type or name")
             }
             _ => CoveredChildDisposition::Gap(RoleCoverageGap::UnrepresentedChild),
-        }
-    });
+        },
+    );
+}
+
+fn csharp_field_part(child: Node<'_>) -> CoveredChildDisposition<'_> {
+    match child.kind() {
+        "variable_declaration" => CoveredChildDisposition::Flatten(child, csharp_field_part),
+        "variable_declarator" => CoveredChildDisposition::Include(child),
+        _ => CoveredChildDisposition::Exclude("field syntax outside declarators"),
+    }
 }
 
 fn extract_csharp_members(node: Node<'_>, sink: &mut RoleSink<'_>) {
     let body = node.child_by_field_name("body");
-    let mut gaps = Vec::new();
-    if brokk_bifrost_core::analyzer::structural::adapter_helpers::declaration_modifier_words(
-        node,
-        sink.source(),
-    )
-    .iter()
-    .any(|word| word == "partial")
-    {
-        gaps.push(RoleCoverageGap::PartialDeclaration);
+    let mut gaps = [RoleCoverageGap::Recovery; 2];
+    let mut gap_count = 0;
+    let mut partial = false;
+    let result: Result<(), std::convert::Infallible> =
+        brokk_bifrost_core::analyzer::structural::adapter_helpers::try_visit_declaration_modifier_words(
+            node, sink.source(), |word| { partial |= word == "partial"; Ok(()) },
+        );
+    match result {
+        Ok(()) => {}
+        Err(never) => match never {},
+    }
+    if partial {
+        gaps[gap_count] = RoleCoverageGap::PartialDeclaration;
+        gap_count += 1;
     }
     if node.has_error() || body.is_some_and(|body| body.has_error()) {
-        gaps.push(RoleCoverageGap::Recovery);
+        gaps[gap_count] = RoleCoverageGap::Recovery;
+        gap_count += 1;
     }
     let container = body
         .or_else(|| {
@@ -126,7 +142,7 @@ fn extract_csharp_members(node: Node<'_>, sink: &mut RoleSink<'_>) {
             .then_some(node)
         })
         .ok_or_else(|| RoleCoverageGaps::new(RoleCoverageGap::Recovery));
-    sink.covered_list(Role::Members, container, &gaps, |child| {
+    sink.covered_list(Role::Members, container, &gaps[..gap_count], |child| {
         match child.kind() {
             _ if body.is_none() => CoveredChildDisposition::Exclude("type header without body"),
             "method_declaration"
@@ -144,15 +160,14 @@ fn extract_csharp_members(node: Node<'_>, sink: &mut RoleSink<'_>) {
             | "enum_declaration"
             | "record_declaration" => CoveredChildDisposition::Include(child),
             "field_declaration" | "event_field_declaration" => {
-                let targets: Vec<_> = named_children_iter(child)
+                let has_target = named_children_iter(child)
                     .filter(|part| part.kind() == "variable_declaration")
                     .flat_map(named_children_iter)
-                    .filter(|part| part.kind() == "variable_declarator")
-                    .collect();
-                if targets.is_empty() {
+                    .any(|part| part.kind() == "variable_declarator");
+                if !has_target {
                     CoveredChildDisposition::Gap(RoleCoverageGap::UnrepresentedChild)
                 } else {
-                    CoveredChildDisposition::IncludeMany(targets)
+                    CoveredChildDisposition::Flatten(child, csharp_field_part)
                 }
             }
             "enum_member_declaration" | "record_struct_declaration" => {
@@ -246,7 +261,7 @@ pub fn csharp_call_result_use(call: Node<'_>, source: &str) -> CallResultUseSite
 
 fn has_recovery_ancestor(mut node: Node<'_>) -> bool {
     while let Some(parent) = node.parent() {
-        if parent.is_error() {
+        if parent.is_error() || parent.is_missing() {
             return true;
         }
         node = parent;
@@ -297,9 +312,7 @@ impl CSharpCallResultUseIndex {
             if node.kind() == "invocation_expression" {
                 sites.push(csharp_call_result_use(node, source));
             }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child exists"));
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
         }
         Self {
             inner: CallResultUseIndex::new(sites),
@@ -462,7 +475,8 @@ fn is_csharp_deconstruction_discard(node: Node<'_>, source: &str) -> bool {
 /// `tuple_expression` while skipping syntactic discards (`_`).
 fn add_csharp_deconstruction_names(sink: &mut RoleSink<'_>, target: Node<'_>) {
     let source = sink.source();
-    let mut stack = vec![target];
+    let mut stack = Vec::new();
+    sink.push_scratch(&mut stack, target);
     while let Some(current) = stack.pop() {
         let current = expression_target_node(current);
         if is_csharp_deconstruction_discard(current, source) {
@@ -470,30 +484,26 @@ fn add_csharp_deconstruction_names(sink: &mut RoleSink<'_>, target: Node<'_>) {
         }
         match current.kind() {
             "declaration_expression" => {
-                if let Some(name) = current.child_by_field_name("name") {
-                    stack.push(name);
+                if let Some(name) = current.child_by_field_name("name")
+                    && !sink.push_scratch(&mut stack, name)
+                {
+                    break;
                 }
             }
             "tuple_pattern"
             | "parenthesized_variable_designation"
             | "single_variable_designation"
-            | "tuple_expression" => {
-                let mut cursor = current.walk();
-                let mut children: Vec<_> = current
-                    .named_children(&mut cursor)
-                    .filter(|child| !child.is_extra())
-                    .collect();
-                children.reverse();
-                stack.extend(children);
-            }
-            "argument" => {
-                let mut cursor = current.walk();
-                let mut children: Vec<_> = current
-                    .named_children(&mut cursor)
-                    .filter(|child| !child.is_extra() && child.kind() != "name_colon")
-                    .collect();
-                children.reverse();
-                stack.extend(children);
+            | "tuple_expression"
+            | "argument" => {
+                for index in (0..current.named_child_count()).rev() {
+                    let child = current.named_child(index).expect("named child exists");
+                    if !child.is_extra()
+                        && (current.kind() != "argument" || child.kind() != "name_colon")
+                        && !sink.push_scratch(&mut stack, child)
+                    {
+                        break;
+                    }
+                }
             }
             _ => {
                 if let Some(name) = expression_name_node(current) {
@@ -502,6 +512,7 @@ fn add_csharp_deconstruction_names(sink: &mut RoleSink<'_>, target: Node<'_>) {
             }
         }
     }
+    sink.drop_scratch(stack);
 }
 
 fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
@@ -567,7 +578,10 @@ fn typed_pattern(node: Node<'_>) -> Option<Node<'_>> {
 
 // Read label boundaries from grammar tokens, never from source spelling.
 // Unknown or recovered labels must not acquire the empty Test set of default.
-fn case_parts(node: Node<'_>) -> Option<(Vec<Node<'_>>, Vec<Node<'_>>)> {
+fn visit_case_parts<'tree>(
+    node: Node<'tree>,
+    mut visit: impl FnMut(Role, Node<'tree>),
+) -> Option<()> {
     if node.has_error() || node.is_missing() {
         return None;
     }
@@ -576,15 +590,12 @@ fn case_parts(node: Node<'_>) -> Option<(Vec<Node<'_>>, Vec<Node<'_>>)> {
         let pattern = children.next()?;
         let guarded = named_children_iter(node).any(|child| child.kind() == "when_clause");
         let body = children.find(|child| child.kind() != "when_clause")?;
-        let tests = if !guarded && csharp_is_irrefutable_pattern(pattern) {
-            Vec::new()
-        } else {
-            vec![pattern]
-        };
-        return Some((tests, vec![body]));
+        if guarded || !csharp_is_irrefutable_pattern(pattern) {
+            visit(Role::Test, pattern);
+        }
+        visit(Role::Body, body);
+        return Some(());
     }
-    let mut tests = Vec::new();
-    let mut body = Vec::new();
     let mut has_label = false;
     let mut header = false;
     let mut needs_test = false;
@@ -615,7 +626,7 @@ fn case_parts(node: Node<'_>) -> Option<(Vec<Node<'_>>, Vec<Node<'_>>)> {
                 if let Some(test) = label_test.take()
                     && (guarded || !csharp_is_irrefutable_pattern(test))
                 {
-                    tests.push(test);
+                    visit(Role::Test, test);
                 }
                 header = false;
             }
@@ -624,11 +635,22 @@ fn case_parts(node: Node<'_>) -> Option<(Vec<Node<'_>>, Vec<Node<'_>>)> {
                 needs_test = false;
             }
             "when_clause" if header => guarded = true,
-            _ if child.is_named() && !header => body.push(child),
+            _ if child.is_named() && !header => visit(Role::Body, child),
             _ => return None,
         }
     }
-    (has_label && !header && !needs_test).then_some((tests, body))
+    (has_label && !header && !needs_test).then_some(())
+}
+
+fn case_parts(node: Node<'_>) -> Option<(Vec<Node<'_>>, Vec<Node<'_>>)> {
+    let mut tests = Vec::new();
+    let mut body = Vec::new();
+    visit_case_parts(node, |role, child| match role {
+        Role::Test => tests.push(child),
+        Role::Body => body.push(child),
+        _ => unreachable!("case visitor emits only tests and bodies"),
+    })?;
+    Some((tests, body))
 }
 
 pub(crate) fn csharp_string_literal_value(node: Node<'_>, source: &str) -> Option<String> {
@@ -714,21 +736,20 @@ fn decode_csharp_unicode_escape(
     minimum_digits: usize,
     maximum_digits: usize,
 ) -> Option<char> {
-    let mut digits = String::new();
-    while digits.len() < maximum_digits {
-        let Some(character) = chars.peek().copied() else {
+    let mut digits = 0;
+    let mut value = 0u32;
+    while digits < maximum_digits {
+        let Some(digit) = chars.peek().and_then(|character| character.to_digit(16)) else {
             break;
         };
-        if !character.is_ascii_hexdigit() {
-            break;
-        }
         chars.next();
-        digits.push(character);
+        value = value.checked_mul(16)?.checked_add(digit)?;
+        digits += 1;
     }
-    if digits.len() < minimum_digits {
+    if digits < minimum_digits {
         return None;
     }
-    char::from_u32(u32::from_str_radix(&digits, 16).ok()?)
+    char::from_u32(value)
 }
 
 fn is_inside_signed_numeric_wrapper(node: Node<'_>) -> bool {
@@ -779,6 +800,11 @@ fn csharp_member_position(node: Node<'_>) -> Option<OccurrenceRole> {
     csharp_member_name(member_name)
         .is_some_and(|member| member.identifier.id() == node.id())
         .then_some(OccurrenceRole::MemberPosition)
+}
+
+/// Whether an identifier is the member token of an explicit access.
+pub fn csharp_is_member_position(node: Node<'_>) -> bool {
+    csharp_member_position(node).is_some()
 }
 
 /// Parents whose identifier slots never hold an expression: declaration and
@@ -855,7 +881,7 @@ fn csharp_reference_position(node: Node<'_>) -> Option<OccurrenceRole> {
         || crate::syntax::csharp_is_type_position(node)
         || crate::graph::extractor::is_declaration_name(node)
         || crate::graph::extractor::is_statement_label(node)
-        || csharp_initializer_member_label(parent, node)
+        || is_csharp_initializer_label(node)
         || csharp_in_preprocessor_condition(parent)
     {
         return None;
@@ -874,42 +900,84 @@ fn csharp_reference_position(node: Node<'_>) -> Option<OccurrenceRole> {
     )
 }
 
-/// Whether `node` names the member an initializer sets: the left side of an
-/// assignment in an object initializer (`new T { Name = value }`, nested
-/// `Inner = { Name = value }` included) or the label of a `with` initializer.
-/// An array initializer's assignment reads and writes an ordinary value.
-fn csharp_initializer_member_label(parent: Node<'_>, node: Node<'_>) -> bool {
-    if parent.kind() == "with_initializer" {
-        return parent.named_child(0) == Some(node);
-    }
-    csharp_object_initializer_owner(parent, node, &ParentIndex::unindexed()).is_some()
+/// The syntax that supplies the receiver of an initializer member label.
+#[derive(Clone, Copy)]
+pub enum CSharpInitializerLabel<'tree> {
+    Object {
+        initializer: Node<'tree>,
+        creation: Node<'tree>,
+    },
+    Nested {
+        initializer: Node<'tree>,
+        assignment: Node<'tree>,
+    },
+    With {
+        operand: Option<Node<'tree>>,
+        typed_receiver: Option<Node<'tree>>,
+    },
 }
 
-/// The node that owns the object initializer whose assignment `node` labels:
-/// the creation expression for `new T { Name = value }` and
-/// `new() { Name = value }`, or the enclosing member assignment for a nested
-/// `Inner = { Name = value }`.
-fn csharp_object_initializer_owner<'tree>(
-    parent: Node<'tree>,
-    node: Node<'_>,
+/// Classify initializer labels once for structural facts and both usage directions.
+pub fn csharp_initializer_label(node: Node<'_>) -> Option<CSharpInitializerLabel<'_>> {
+    csharp_initializer_label_with_parents(node, &ParentIndex::unindexed())
+}
+
+fn csharp_initializer_label_with_parents<'tree>(
+    node: Node<'tree>,
     parents: &ParentIndex<'tree>,
-) -> Option<Node<'tree>> {
+) -> Option<CSharpInitializerLabel<'tree>> {
+    let parent = parents.parent(node)?;
+    if parent.kind() == "with_initializer" {
+        if node.kind() != "identifier"
+            || named_children_iter(parent).find(|child| !child.is_extra()) != Some(node)
+        {
+            return None;
+        }
+        let copy = parents
+            .parent(parent)
+            .filter(|owner| owner.kind() == "with_expression")?;
+        let operand = named_children_iter(copy)
+            .find(|child| !child.is_extra() && child.kind() != "with_initializer");
+        let mut typed_receiver = operand;
+        while let Some(value) = typed_receiver {
+            if !matches!(
+                value.kind(),
+                "parenthesized_expression" | "checked_expression" | "with_expression"
+            ) {
+                break;
+            }
+            typed_receiver = named_children_iter(value)
+                .find(|child| !child.is_extra() && child.kind() != "with_initializer");
+        }
+        return Some(CSharpInitializerLabel::With {
+            operand,
+            typed_receiver,
+        });
+    }
     if parent.kind() != "assignment_expression" || parent.child_by_field_name("left") != Some(node)
     {
         return None;
     }
-    parents
-        .parent(parent)
-        .filter(|initializer| initializer.kind() == "initializer_expression")
-        .and_then(|initializer| parents.parent(initializer))
-        .filter(|owner| {
-            matches!(
-                owner.kind(),
-                "object_creation_expression"
-                    | "implicit_object_creation_expression"
-                    | "assignment_expression"
-            )
-        })
+    let initializer = parents.parent(parent).filter(|n| {
+        matches!(
+            n.kind(),
+            "initializer_expression" | "object_initializer_expression"
+        )
+    })?;
+    let owner = parents.parent(initializer)?;
+    match owner.kind() {
+        "object_creation_expression" | "implicit_object_creation_expression" => {
+            Some(CSharpInitializerLabel::Object {
+                initializer,
+                creation: owner,
+            })
+        }
+        "assignment_expression" => Some(CSharpInitializerLabel::Nested {
+            initializer,
+            assignment: owner,
+        }),
+        _ => None,
+    }
 }
 
 /// CodeQL's MemberInitializer is an assignment directly owned by an
@@ -928,12 +996,13 @@ fn csharp_member_initializer_creation<'tree>(
     if node.kind() != "assignment_expression" {
         return Ok(None);
     }
-    let owner_of = |assignment: Node<'tree>| {
-        csharp_object_initializer_owner(
-            assignment,
-            assignment.child_by_field_name("left")?,
-            parents,
-        )
+    let owner_of = |assignment: Node<'tree>| match csharp_initializer_label_with_parents(
+        assignment.child_by_field_name("left")?,
+        parents,
+    )? {
+        CSharpInitializerLabel::Object { creation, .. } => Some(creation),
+        CSharpInitializerLabel::Nested { assignment, .. } => Some(assignment),
+        CSharpInitializerLabel::With { .. } => None,
     };
     let Some(mut owner) = owner_of(node) else {
         return Ok(None);
@@ -967,23 +1036,27 @@ struct InitializerNestingExceeded;
 /// access whose object is the creation expression. A nested initializer
 /// (`Inner = { Name = value }`) writes through the value of `Inner`, which no
 /// source expression denotes; its label has no object, so receiver analysis
-/// reports the site as unsupported instead of guessing a receiver.
-fn csharp_object_initializer_receiver<'tree>(label: Node<'tree>) -> Option<Node<'tree>> {
-    csharp_object_initializer_owner(label.parent()?, label, &ParentIndex::unindexed()).filter(
-        |owner| {
-            matches!(
-                owner.kind(),
-                "object_creation_expression" | "implicit_object_creation_expression"
-            )
-        },
-    )
+/// reports the site as unsupported instead of guessing a receiver. A `with`
+/// label uses the operand, which has the same static type as the copy.
+fn csharp_initializer_receiver(label: Node<'_>) -> Option<Node<'_>> {
+    match csharp_initializer_label(label)? {
+        CSharpInitializerLabel::Object { creation, .. } => Some(creation),
+        // The label's own operand: parentheses are transparent (comments
+        // inside them skipped), but a nested `with` copy stays the object.
+        CSharpInitializerLabel::With { operand, .. } => {
+            let mut object = operand?;
+            while object.kind() == "parenthesized_expression" {
+                object = named_children_iter(object).find(|child| !child.is_extra())?;
+            }
+            Some(object)
+        }
+        CSharpInitializerLabel::Nested { .. } => None,
+    }
 }
 
-fn is_csharp_object_initializer_label(node: Node<'_>) -> bool {
-    node.kind() == "identifier"
-        && node.parent().is_some_and(|parent| {
-            csharp_object_initializer_owner(parent, node, &ParentIndex::unindexed()).is_some()
-        })
+/// Whether an identifier labels a member in an initializer.
+pub fn is_csharp_initializer_label(node: Node<'_>) -> bool {
+    node.kind() == "identifier" && csharp_initializer_label(node).is_some()
 }
 
 /// Whether an expression built from `parent` upward is a preprocessor
@@ -1301,6 +1374,37 @@ fn attach_import_modules(sink: &mut RoleSink<'_>, node: Node<'_>) {
 }
 
 impl StructuralSpec for CSharpStructuralSpec {
+    fn boolean_literal_is_reserved(&self) -> bool {
+        true
+    }
+
+    fn null_literal_is_reserved(&self) -> bool {
+        true
+    }
+
+    fn loop_child_frequency(&self, node: Node<'_>, child: Node<'_>) -> LoopChildFrequency {
+        use LoopChildFrequency::{OncePerEntry, PerIteration, Unknown};
+        // Initializers and updates can contain multiple independently fielded children.
+        let is_field = |field| {
+            node.children_by_field_name(field, &mut node.walk())
+                .any(|n| n == child)
+        };
+        match node.kind() {
+            "for_statement" if is_field("initializer") => OncePerEntry,
+            "for_statement" if is_field("condition") || is_field("update") || is_field("body") => {
+                PerIteration
+            }
+            "foreach_statement" if is_field("right") => OncePerEntry,
+            "foreach_statement" if is_field("left") || is_field("type") || is_field("body") => {
+                PerIteration
+            }
+            "while_statement" | "do_statement" if is_field("condition") || is_field("body") => {
+                PerIteration
+            }
+            _ => Unknown,
+        }
+    }
+
     fn statement_fact_syntax(
         &self,
     ) -> Option<&dyn brokk_bifrost_core::analyzer::statement_facts::producer::StatementFactSyntax>
@@ -1336,6 +1440,48 @@ impl StructuralSpec for CSharpStructuralSpec {
         csharp_string_literal_value(node, source)
     }
 
+    fn try_string_literal_value(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<Option<String>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        brokk_bifrost_core::analyzer::structural::admission::try_bounded_string(
+            node.end_byte() - node.start_byte(),
+            admission,
+            || csharp_string_literal_value(node, source),
+        )
+    }
+
+    fn try_string_literal_value_may_be_absent(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<bool, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+        match admission {
+            Some(admission) => {
+                let mut frame =
+                    brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame::new(
+                        admission,
+                    );
+                Ok(self
+                    .try_string_literal_value(node, source, Some(&mut frame))?
+                    .is_none())
+            }
+            None => Ok(csharp_string_literal_value(node, source).is_none()),
+        }
+    }
+
+    fn requires_preprocessor(&self) -> bool {
+        true
+    }
+
     fn preprocess(
         &self,
         source: &str,
@@ -1354,7 +1500,13 @@ impl StructuralSpec for CSharpStructuralSpec {
         &self,
         node: Node<'_>,
         source: &str,
-    ) -> Option<brokk_bifrost_core::analyzer::structural::facts::DeclarationAttributes> {
+        mut admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<
+        Option<brokk_bifrost_core::analyzer::structural::facts::DeclarationAttributes>,
+        brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+    > {
         let owner = if node.kind() == "variable_declarator" {
             let mut current = node.parent();
             loop {
@@ -1377,7 +1529,7 @@ impl StructuralSpec for CSharpStructuralSpec {
                     {
                         current = parent.parent()
                     }
-                    _ => return None,
+                    _ => return Ok(None),
                 }
             }
         } else {
@@ -1416,12 +1568,12 @@ impl StructuralSpec for CSharpStructuralSpec {
                 | "namespace_declaration"
                 | "file_scoped_namespace_declaration"
         ) {
-            return None;
+            return Ok(None);
         }
-        Some(brokk_bifrost_core::analyzer::structural::facts::DeclarationAttributes {
-            modifiers: brokk_bifrost_core::analyzer::structural::adapter_helpers::declaration_modifier_words(owner, source),
-            type_kind: type_kind.map(str::to_owned),
-        })
+        Ok(Some(brokk_bifrost_core::analyzer::structural::facts::DeclarationAttributes {
+            modifiers: brokk_bifrost_core::analyzer::structural::adapter_helpers::try_declaration_modifier_words(owner, source, &mut admission)?,
+            type_kind: brokk_bifrost_core::analyzer::structural::adapter_helpers::try_attribute_word(type_kind, &mut admission)?,
+        }))
     }
 
     fn extra_emitted_kinds(&self) -> &'static [NormalizedKind] {
@@ -1518,7 +1670,7 @@ impl StructuralSpec for CSharpStructuralSpec {
         if kind == NormalizedKind::UnaryExpression && is_signed_numeric_prefix(node) {
             return NormalizedKind::NumericLiteral;
         }
-        if kind == NormalizedKind::Identifier && is_csharp_object_initializer_label(node) {
+        if kind == NormalizedKind::Identifier && is_csharp_initializer_label(node) {
             return NormalizedKind::FieldAccess;
         }
         if kind == NormalizedKind::BinaryExpression
@@ -1557,7 +1709,7 @@ impl StructuralSpec for CSharpStructuralSpec {
             return typed_pattern(node).is_some();
         }
         if kind == NormalizedKind::Case {
-            return case_parts(node).is_some();
+            return visit_case_parts(node, |_, _| {}).is_some();
         }
         if kind == NormalizedKind::FieldAccess && node.kind() == "conditional_access_expression" {
             return conditional_member_binding(node).is_some();
@@ -1595,9 +1747,10 @@ impl StructuralSpec for CSharpStructuralSpec {
 
     fn supports_role(&self, role: Role) -> bool {
         // #2647: not yet extracted by this adapter.
-        brokk_bifrost_core::analyzer::structural::spec::supports_role_without_iterable_or_element(
-            role,
-        )
+        role != Role::Block
+            && brokk_bifrost_core::analyzer::structural::spec::supports_role_without_iterable_or_element(
+                role,
+            )
     }
 
     fn occurrence_role_support(&self) -> &OccurrenceRoleSupport {
@@ -1733,14 +1886,13 @@ impl StructuralSpec for CSharpStructuralSpec {
                 }
             }
             NormalizedKind::Case => {
-                let (tests, body) = case_parts(node).expect("admitted case label");
-                for test in tests {
-                    sink.role(Role::Test, expression_target_node(test));
-                }
-                for statement in body {
-                    // A switch-expression arm's body is an expression, so its
-                    // parentheses are stripped like any other expression role.
-                    sink.role(Role::Body, expression_target_node(statement));
+                for wanted in [Role::Test, Role::Body] {
+                    visit_case_parts(node, |role, child| {
+                        if role == wanted {
+                            sink.role(role, expression_target_node(child));
+                        }
+                    })
+                    .expect("admitted case label");
                 }
             }
             NormalizedKind::Label => {
@@ -1918,11 +2070,11 @@ impl StructuralSpec for CSharpStructuralSpec {
                     return;
                 }
                 if node.kind() == "identifier" {
-                    // An object-initializer label is its own member token.
+                    // An initializer label is its own member token.
                     sink.role_named(Role::Field, node, node);
                     sink.set_name(node);
-                    if let Some(object) = csharp_object_initializer_receiver(node) {
-                        sink.role(Role::Object, object);
+                    if let Some(object) = csharp_initializer_receiver(node) {
+                        sink.role(Role::Object, expression_target_node(object));
                     }
                     return;
                 }
@@ -2590,5 +2742,315 @@ mod tests {
             }
             assert_eq!(literals, 1, "{literal}: {}", tree.root_node().to_sexp());
         }
+    }
+}
+
+#[cfg(test)]
+mod attribute_admission_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::structural::admission::{
+        AdmissionFrame, StructuralAdmission,
+    };
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+
+    struct Budget {
+        live: usize,
+        limit: usize,
+    }
+    impl StructuralAdmission for Budget {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.limit.saturating_sub(self.live) {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.limit,
+                });
+            }
+            self.live += bytes;
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+
+    #[test]
+    fn attributes_are_admitted_before_modifiers_and_refusal_releases_temporary_word() {
+        let source = "public class C {}";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_c_sharp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let mut found = None;
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "class_declaration" {
+                    found = Some(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        let node = found.unwrap();
+        let mut budget = Budget {
+            live: 0,
+            limit: brokk_bifrost_core::analyzer::structural::admission::vec_bytes::<u8>(6).unwrap(),
+        };
+        assert!(
+            CSHARP_STRUCTURAL_SPEC
+                .declaration_attributes(node, source, Some(&mut budget))
+                .is_err()
+        );
+        assert_eq!(budget.live, 0);
+        budget.limit = usize::MAX;
+        {
+            let mut frame = AdmissionFrame::new(&mut budget);
+            let attributes = CSHARP_STRUCTURAL_SPEC
+                .declaration_attributes(node, source, Some(&mut frame))
+                .unwrap()
+                .unwrap();
+            assert!(attributes.modifiers.iter().any(|word| word == "public"));
+            drop(attributes);
+        }
+        assert_eq!(budget.live, 0);
+    }
+
+    #[test]
+    fn deconstruction_stack_refuses_before_growth() {
+        use brokk_bifrost_core::analyzer::source_facts::PrimarySourceFactCollector;
+        use brokk_bifrost_core::analyzer::structural::spec::RoleSinkStop;
+        let source = "class C { void M() { (a, (b, c)) = Foo(); } }";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_c_sharp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let mut target = None;
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "tuple_expression" && target.is_none() {
+                    target = Some(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        let target = target.expect("deconstruction target");
+        let mut source_facts = PrimarySourceFactCollector::new(source);
+        let parents = ParentIndex::unindexed();
+        let mut budget = Budget { live: 0, limit: 0 };
+        let mut sink = RoleSink::new(source, &mut source_facts, usize::MAX, None, &parents)
+            .with_admission(&mut budget);
+        add_csharp_deconstruction_names(&mut sink, target);
+        let (_, extra, roles, occurrences, coverage, stop) = sink.into_parts();
+        assert!(matches!(stop, Some(RoleSinkStop::Memory(_))));
+        assert!(
+            extra.is_empty() && roles.is_empty() && occurrences.is_empty() && coverage.is_empty()
+        );
+        assert_eq!(budget.live, 0);
+    }
+
+    #[test]
+    fn string_decoder_refuses_before_allocation_and_releases_invalid_values() {
+        let source = r#"class C { string x = "hello\u0123"; string y = "\q"; }"#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_c_sharp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let mut strings = Vec::new();
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "string_literal" {
+                    strings.push(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        assert_eq!(strings.len(), 2);
+        let mut budget = Budget { live: 0, limit: 0 };
+        assert!(
+            CSHARP_STRUCTURAL_SPEC
+                .try_string_literal_value(strings[0], source, Some(&mut budget))
+                .is_err()
+        );
+        assert_eq!(budget.live, 0);
+        budget.limit = usize::MAX;
+        let value = CSHARP_STRUCTURAL_SPEC
+            .try_string_literal_value(strings[0], source, Some(&mut budget))
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, "hello\u{123}");
+        let retained =
+            brokk_bifrost_core::analyzer::structural::admission::vec_bytes::<u8>(value.capacity())
+                .unwrap();
+        assert_eq!(budget.live, retained);
+        drop(value);
+        budget.release(retained);
+        assert!(
+            CSHARP_STRUCTURAL_SPEC
+                .try_string_literal_value(strings[1], source, Some(&mut budget))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(budget.live, 0);
+        assert!(
+            CSHARP_STRUCTURAL_SPEC
+                .try_string_literal_value_may_be_absent(strings[1], source, Some(&mut budget))
+                .unwrap()
+        );
+        assert_eq!(budget.live, 0);
+    }
+
+    #[test]
+    fn admitted_collector_requires_resident_preprocessor() {
+        use brokk_bifrost_core::analyzer::structural::callable::CallSiteContext;
+        use brokk_bifrost_core::analyzer::structural::collector::{
+            StructuralFactCollector, StructuralFactCollectorStop,
+        };
+        let source = "#if FEATURE\nclass C {}\n#endif\n";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_c_sharp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let context = CallSiteContext::default();
+        let mut budget = Budget {
+            live: 0,
+            limit: usize::MAX,
+        };
+        let collector = StructuralFactCollector::new(
+            &CSHARP_STRUCTURAL_SPEC,
+            source,
+            &context,
+            ParentIndex::unindexed(),
+            usize::MAX,
+            None,
+        )
+        .with_admission(&mut budget);
+        assert!(matches!(
+            collector.finish(tree.root_node()),
+            Err(StructuralFactCollectorStop::MissingPreprocessor)
+        ));
+        assert_eq!(budget.live, 0);
+        let cancellation = brokk_bifrost_core::CancellationToken::new();
+        cancellation.cancel();
+        let collector = StructuralFactCollector::new(
+            &CSHARP_STRUCTURAL_SPEC,
+            source,
+            &context,
+            ParentIndex::unindexed(),
+            usize::MAX,
+            Some(&cancellation),
+        )
+        .with_admission(&mut budget);
+        assert!(matches!(
+            collector.finish(tree.root_node()),
+            Err(StructuralFactCollectorStop::Cancelled)
+        ));
+        assert_eq!(budget.live, 0);
+        let prepared = crate::preprocessor::scan_preprocessor(source);
+        {
+            let mut frame = AdmissionFrame::new(&mut budget);
+            let collector = StructuralFactCollector::new(
+                &CSHARP_STRUCTURAL_SPEC,
+                source,
+                &context,
+                ParentIndex::unindexed(),
+                usize::MAX,
+                None,
+            )
+            .with_preprocessor(Some(&prepared))
+            .with_admission(&mut frame);
+            let rows = collector.finish(tree.root_node()).unwrap();
+            drop(rows);
+        }
+        assert_eq!(budget.live, 0);
+    }
+
+    #[test]
+    fn case_visitor_preserves_tests_before_bodies() {
+        let source = "class C { int M(int x) { switch (x) { case 1: case 2: return 3; default: return 4; } } }";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_c_sharp::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(
+            !tree.root_node().has_error(),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        let mut sections = Vec::new();
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "switch_section" {
+                    sections.push(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        assert_eq!(sections.len(), 3);
+        let mut parts = Vec::new();
+        for section in sections {
+            for wanted in [Role::Test, Role::Body] {
+                visit_case_parts(section, |role, child| {
+                    if role == wanted {
+                        parts.push((role, &source[child.byte_range()]));
+                    }
+                })
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            parts,
+            [
+                (Role::Test, "1"),
+                (Role::Test, "2"),
+                (Role::Body, "return 3;"),
+                (Role::Body, "return 4;")
+            ]
+        );
+
+        let source = "class C { int M(int x) => x switch { 0 => 1, _ => 2 }; }";
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let mut arms = Vec::new();
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "switch_expression_arm" {
+                    arms.push(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        assert_eq!(arms.len(), 2);
+        let mut parts = Vec::new();
+        for arm in arms {
+            for wanted in [Role::Test, Role::Body] {
+                visit_case_parts(arm, |role, child| {
+                    if role == wanted {
+                        parts.push((role, &source[child.byte_range()]));
+                    }
+                })
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            parts,
+            [(Role::Test, "0"), (Role::Body, "1"), (Role::Body, "2")]
+        );
     }
 }

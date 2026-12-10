@@ -971,21 +971,6 @@ impl<'project> SelectedResolutionAuthority<'project> {
         })
     }
 
-    pub(crate) fn prefixed_root_demand_reference_sites(
-        &self,
-        mount: &SelectedResolutionMountRecord,
-        terminal: SemanticId,
-        cancellation: &CancellationToken,
-    ) -> StoreResult<Option<Vec<ResolutionSiteId>>> {
-        Ok(self
-            .root_demand_rows(mount, terminal, cancellation)?
-            .map(|rows| {
-                rows.into_iter()
-                    .filter_map(|(site, prefixed)| prefixed.then_some(site))
-                    .collect()
-            }))
-    }
-
     fn root_demand_rows(
         &self,
         mount: &SelectedResolutionMountRecord,

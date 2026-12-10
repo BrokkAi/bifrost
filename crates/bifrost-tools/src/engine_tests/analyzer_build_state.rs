@@ -3,7 +3,6 @@ use brokk_bifrost_analysis::analyzer::IAnalyzer;
 use brokk_bifrost_analysis::analyzer::read_verification::WorkspaceFactIndex;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
 use brokk_bifrost_core::analyzer::Language;
-use brokk_bifrost_core::analyzer::ProjectFile;
 use brokk_bifrost_cpp_analysis::analyzer::cpp::adapter::CppAdapter;
 use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
 use brokk_bifrost_python_analysis::analyzer::python::adapter::PythonAdapter;
@@ -110,38 +109,6 @@ fn c_and_cpp_refusals_are_both_reported_for_their_storage_languages() {
         ]
         .into_iter()
         .collect()
-    );
-}
-
-#[test]
-fn relevant_java_overlay_blocks_package_inventory_completeness() {
-    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Java)
-        .file("src/Widget.java", "class Widget {}\n")
-        .build();
-    let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), JavaAdapter);
-    let overlay = std::sync::Arc::new(brokk_bifrost_analysis::OverlayProject::new(
-        fixture.project_dyn(),
-    ));
-    assert!(overlay.set(
-        fixture.file("src/Widget.java").abs_path(),
-        "class Widget { class Edited {} }\n".to_owned()
-    ));
-    assert!(overlay.set(
-        ProjectFile::new(fixture.root(), "tools/helper.py").abs_path(),
-        "value = 1\n".to_owned()
-    ));
-    assert!(overlay.set(
-        ProjectFile::new(fixture.root(), "tools/Added.java").abs_path(),
-        "package tools; class Added {}\n".to_owned()
-    ));
-    let overlay_analyzer = analyzer.clone_with_project(std::sync::Arc::new(overlay.snapshot()));
-
-    assert!(!overlay_analyzer.workspace_package_inventory_complete());
-    assert!(
-        overlay_analyzer
-            .get_all_declarations()
-            .iter()
-            .any(|unit| { unit.identifier() == "Added" && unit.fq_name() == "tools.Added" })
     );
 }
 

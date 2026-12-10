@@ -19,6 +19,7 @@ pub(super) use symbols::{
 };
 
 use brokk_bifrost_analysis::analyzer::IAnalyzer;
+use brokk_bifrost_analysis::analyzer::store::csharp_compilation::SelectedCSharpCompilationsApi;
 use brokk_bifrost_analysis::analyzer::workspace_authority::{AuthorityInputs, memo_attribution};
 
 use super::cache::CSharpMemoCaches;
@@ -55,6 +56,24 @@ type GlobalUsingDependencies = (
 /// not read is unknown, with that omission's reason, and is not missing.
 /// Non-regular entries stay outside the analyzer universe. A directory
 /// omission wins over a project-file omission.
+/// Whether an omission row may stand for an unentered directory, which can
+/// hold project files and sources that C# membership cannot see.
+fn omission_may_be_directory(
+    reason: brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason,
+) -> bool {
+    use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
+    matches!(
+        reason,
+        Reason::Unknown
+            | Reason::NotSelected
+            | Reason::WalkError
+            | Reason::NonUtf8GitPath
+            | Reason::NonUtf8Directory
+            | Reason::SymlinkToDirectory
+            | Reason::UnreadableSymlink
+    )
+}
+
 fn compilation_membership_completeness(
     omissions: &[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission],
     captured: &[brokk_bifrost_analysis::analyzer::store::WorkspaceConfigurationInput],
@@ -63,16 +82,10 @@ fn compilation_membership_completeness(
     use brokk_bifrost_core::path_utils::workspace_relative_slash_path;
     // Prefer a directory cause regardless of enumeration order. A path named
     // like a project file still hides a directory under one of these reasons.
-    if omissions.iter().any(|omission| {
-        matches!(
-            omission.reason,
-            Reason::Unknown
-                | Reason::WalkError
-                | Reason::NonUtf8GitPath
-                | Reason::SymlinkToDirectory
-                | Reason::UnreadableSymlink
-        )
-    }) {
+    if omissions
+        .iter()
+        .any(|omission| omission_may_be_directory(omission.reason))
+    {
         return CSharpCompilationMembershipCompleteness::Open(
             CSharpCompilationMembershipOpenCause::DirectoryOmitted,
         );
@@ -130,7 +143,7 @@ use crate::analyzer::csharp::CSharpAnalyzer;
 use brokk_bifrost_analysis::analyzer::store::csharp_compilation::{
     self, CSharpCompilationFact, CSharpCompilationFacts, CSharpCompilationGap,
     CSharpCompilationMetadata, CSharpCompileItem, CSharpCompileItemKind, CSharpConfigurationInput,
-    CSharpConfigurationSource, CSharpGlobalUsing, SelectedCSharpCompilations,
+    CSharpConfigurationSource, CSharpGlobalUsing,
 };
 use brokk_bifrost_analysis::analyzer::store::workspace_inputs::NativeConfigurationOverlayAuthority;
 use brokk_bifrost_core::analyzer::model::Language;
@@ -278,14 +291,7 @@ fn configuration_inputs_may_be_hidden(
         if !omission_hides_source(Language::CSharp, omission) {
             return false;
         }
-        let may_be_directory = matches!(
-            omission.reason,
-            WorkspaceFileOmissionReason::Unknown
-                | WorkspaceFileOmissionReason::WalkError
-                | WorkspaceFileOmissionReason::NonUtf8GitPath
-                | WorkspaceFileOmissionReason::SymlinkToDirectory
-                | WorkspaceFileOmissionReason::UnreadableSymlink
-        );
+        let may_be_directory = omission_may_be_directory(omission.reason);
         if (omission.reason != WorkspaceFileOmissionReason::SymlinkToDirectory
             && is_csharp_project_file(&omission.path))
             || roots.iter().any(|root| {
@@ -351,7 +357,7 @@ fn read_config_digest(
         None => project.all_files_with_omissions(),
     }
     .ok()?;
-    let omissions = Arc::clone(&listing.1);
+    let omissions = Arc::clone(listing.omissions());
     let snapshot = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::WorkspaceBuildSnapshot::from_listing(
         project, None, &[], listing,
     );
@@ -399,21 +405,8 @@ fn read_config_digest(
             return None;
         }
         hasher.value(input.relative_path().as_bytes());
-        let file = ProjectFile::new(project.root(), PathBuf::from(input.relative_path()));
-        if project.has_overlay(&file) {
-            hasher.value(&[1]);
-            // Query authority includes unsaved project changes. Persisted sets
-            // still use disk capture and reject mismatched configuration overlays.
-            let source = brokk_bifrost_analysis::analyzer::common::read_bounded_source(
-                project,
-                &file,
-                MAX_PROJECT_BYTES,
-            )?;
-            hasher.value(source.as_bytes());
-        } else {
-            hasher.value(&[u8::from(input.file_present)]);
-            hasher.value(input.source_bytes());
-        }
+        hasher.value(&[u8::from(input.file_present)]);
+        hasher.value(input.source_bytes());
     }
     let identity = csharp_compilation::compilation_input_digest(
         identity_items
@@ -2407,7 +2400,7 @@ impl CSharpAnalyzer {
     /// The compilation rules this generation's selected revision publishes.
     /// `Some(None)` when the revision has no valid selection; `None` after a
     /// store error, which is recorded.
-    fn selected_compilations(&self) -> Option<Option<SelectedCSharpCompilations<'_>>> {
+    fn selected_compilations(&self) -> Option<Option<Box<dyn SelectedCSharpCompilationsApi + '_>>> {
         self.compilation_authority_inputs();
         let snapshots = self.inner.selected_workspace_snapshots();
         let Some(snapshot) = snapshots.get(csharp_compilation::STORAGE_LANGUAGE) else {
@@ -2430,7 +2423,7 @@ impl CSharpAnalyzer {
         }
         self.inner.store_query_or_record(
             |_| {},
-            store.selected_csharp_compilations(snapshot),
+            store.selected_csharp_compilations_api(snapshot),
             "reading selected C# compilation membership",
         )
     }
@@ -2484,9 +2477,7 @@ impl CSharpAnalyzer {
         use brokk_bifrost_analysis::analyzer::native_points::{
             open_native_point_operation_with_services, selected_analyzer_services,
         };
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-            SelectedResolutionOperationOpenOutcome, csharp_units::compilation_global_using_digest,
-        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
         let _scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(self);
         let cancellation = self.inner.active_query_cancellation().unwrap_or_default();
         let services = selected_analyzer_services(self);
@@ -2495,14 +2486,14 @@ impl CSharpAnalyzer {
             &services,
             &cancellation,
         ) {
-            Ok(SelectedResolutionOperationOpenOutcome::Ready(operation)) => operation,
+            Ok(SelectedOperationOpenOutcome::Ready(operation)) => operation,
             Ok(_) => return None,
             Err(error) => {
                 self.inner.record_query_failure(error);
                 return None;
             }
         };
-        match compilation_global_using_digest(&operation, label) {
+        match operation.compilation_global_using_digest(label) {
             Ok(digest) => digest,
             Err(error) => {
                 self.inner.record_query_failure(error);
@@ -2813,11 +2804,14 @@ fn config_identities(
     memo_caches.compilation_config_digest.read(
         &memo_attribution(analyzer),
         |cell| {
-            cell.get_or_try_build_on_dedicated_pool(|| {
-                read_config_digest(project, request_listing.as_deref()).ok_or(())
-            })
-            .ok()
-            .map(|digest| *digest)
+            brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool_while(
+                analyzer,
+                cell,
+                &|| true,
+                || read_config_digest(project, request_listing.as_deref()),
+                || read_config_digest(project, request_listing.as_deref()),
+            )
+            .map(|digest| **digest)
         },
         |answer| configuration_authority(answer.as_ref()),
     )
@@ -2883,7 +2877,9 @@ fn omission_reason_label(
         Reason::UnreadableSymlink => "unreadable_symlink",
         Reason::NonRegular => "non_regular",
         Reason::NonUtf8Name => "non_utf8_name",
+        Reason::NonUtf8Directory => "non_utf8_directory",
         Reason::BoundedTree => "bounded_tree",
+        Reason::NotSelected => "not_selected",
     }
 }
 
@@ -4102,7 +4098,7 @@ mod tests {
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
+    use brokk_bifrost_analysis::revision_input::tree_builder::revision_project_with_edits;
 
     use brokk_bifrost_analysis::analyzer::store::WorkspaceConfigurationInput;
     use brokk_bifrost_core::analyzer::project::{
@@ -4148,7 +4144,22 @@ mod tests {
         let (root, project, analyzed) = fixture(files);
         let project = Arc::new(project);
         let analyzer = CSharpAnalyzer::new(Arc::clone(&project) as Arc<dyn Project>);
+        ensure_test_resolution(&analyzer);
         (root, project, analyzed, analyzer)
+    }
+
+    fn ensure_test_resolution(analyzer: &CSharpAnalyzer) {
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+        let result = analyzer
+            .ensure_resolution_for_tool(&cancellation, &cancellation)
+            .expect("compilation fixture resolution");
+        assert!(
+            matches!(
+                result,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{result:?}"
+        );
     }
 
     fn global_dependencies(
@@ -4218,7 +4229,11 @@ mod tests {
                 .iter()
                 .all(|region| region.rel_path.is_empty())
         );
-        let conn = analyzer.inner.analyzer_store().read_conn().unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.analyzer_store().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
         let projects = membership
             .proven
             .iter()
@@ -4368,7 +4383,11 @@ mod tests {
             ("Dynamic/Source.cs", "class DynamicSource {}"),
         ]);
         let selected = analyzer.selected_compilations().unwrap().unwrap();
-        let conn = analyzer.inner.analyzer_store().read_conn().unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.analyzer_store().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
         let mut rendered = String::new();
         for (project, source) in [
             ("Plain/Plain.csproj", "Plain/Source.cs"),
@@ -4490,7 +4509,11 @@ mod tests {
             ("App/Directory.Build.props", &oversized),
         ]);
         analyzer.selected_compilations().unwrap().unwrap();
-        let conn = analyzer.inner.analyzer_store().read_conn().unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.analyzer_store().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
         let reason: String = conn
             .query_row(
                 "SELECT open_reason FROM csharp_compilations WHERE project_path='App/App.csproj'",
@@ -4524,7 +4547,11 @@ mod tests {
             ("Append/obj/project.assets.json", &project_assets),
         ]);
         analyzer.selected_compilations().unwrap().unwrap();
-        let conn = analyzer.inner.analyzer_store().read_conn().unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.analyzer_store().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
         let reason: String = conn.query_row(
             "SELECT open_reason FROM csharp_compilations WHERE project_path='Append/Append.csproj'",
             [], |row| row.get(0),
@@ -4569,7 +4596,11 @@ mod tests {
         assert_eq!(placements.proven.len(), 2);
         for id in placements.proven {
             let metadata = selection.metadata(id).unwrap().unwrap();
-            let conn = analyzer.inner.analyzer_store().read_conn().unwrap();
+            let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.inner.analyzer_store().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             let framework: String = conn
                 .query_row(
                     "SELECT target_framework FROM csharp_compilations WHERE compilation_id=?1",
@@ -4592,9 +4623,13 @@ mod tests {
                     .any(|using| using.1 == [namespace])
             );
         }
-        let conn = analyzer.inner.analyzer_store().read_conn().unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.analyzer_store().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
         for name in ["Caller.cs", "Peer.cs", "Removed.cs"] {
-            let count: i64 = conn.query_row("SELECT count(*) FROM csharp_file_version_decisions d JOIN workspace_file_versions v USING(file_version_id) WHERE v.valid_until IS NULL AND v.rel_path = ?1", [format!("App/{name}")], |row| row.get(0)).unwrap();
+            let count: i64 = conn.query_row("SELECT count(*) FROM workspace_file_versions v WHERE v.valid_until IS NULL AND v.rel_path = ?1 AND v.decision_digest IS NOT NULL", [format!("App/{name}")], |row| row.get(0)).unwrap();
             assert_eq!(count, 1, "one selected file product for {name}");
         }
     }
@@ -4650,7 +4685,11 @@ mod tests {
         let render = |analyzer: &CSharpAnalyzer| {
             // Force publication before reading the selected rows.
             analyzer.selected_compilations().unwrap().unwrap();
-            let conn = analyzer.inner.analyzer_store().read_conn().unwrap();
+            let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.inner.analyzer_store().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             let mut statement = conn.prepare("SELECT c.compilation_id, c.project_path, c.configuration, c.target_framework, c.symbols_closed, c.open_reason, lower(hex(c.symbol_set_digest)), json(c.named_open_symbols) FROM csharp_compilations c JOIN csharp_compilation_selections s ON s.set_id = c.set_id ORDER BY c.project_path, c.target_framework").unwrap();
             let rows = statement
                 .query_map([], |row| {
@@ -4764,7 +4803,7 @@ mod tests {
         assert_ne!(digest(&before), digest(&after));
         let set_digest = |analyzer: &CSharpAnalyzer| {
             analyzer.selected_compilations().unwrap().unwrap();
-            analyzer.inner.analyzer_store().read_conn().unwrap().query_row(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.inner.analyzer_store().as_ref()).read_conn().unwrap().query_row(
                 "SELECT lower(hex(input_digest)) FROM csharp_compilation_sets ORDER BY set_id DESC LIMIT 1", [],
                 |row| row.get::<_, String>(0),
             ).unwrap()
@@ -4772,7 +4811,11 @@ mod tests {
         let old_digest = set_digest(&analyzer);
         let head = analyzer.update_all();
         assert_ne!(old_digest, set_digest(&head));
-        let conn = head.inner.analyzer_store().read_conn().unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            head.inner.analyzer_store().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
         let closed: bool = conn.query_row("SELECT symbols_closed FROM csharp_compilations WHERE project_path = 'Unrestored/Unrestored.csproj' ORDER BY set_id DESC LIMIT 1", [], |row| row.get(0)).unwrap();
         assert!(closed);
 
@@ -4809,7 +4852,7 @@ mod tests {
         let edited = ancestor.update_all();
         assert_ne!(previous, set_digest(&edited));
         let symbols = |analyzer: &CSharpAnalyzer| {
-            analyzer.inner.analyzer_store().read_conn().unwrap().prepare("SELECT symbol FROM csharp_compilation_symbols s JOIN csharp_compilations c USING(compilation_id) WHERE c.project_path = 'Console/Console.csproj' AND c.set_id = (SELECT max(set_id) FROM csharp_compilation_sets) ORDER BY symbol").unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<Result<BTreeSet<_>, _>>().unwrap()
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.inner.analyzer_store().as_ref()).read_conn().unwrap().prepare("SELECT symbol FROM csharp_compilation_symbols s JOIN csharp_compilations c USING(compilation_id) WHERE c.project_path = 'Console/Console.csproj' AND c.set_id = (SELECT max(set_id) FROM csharp_compilation_sets) ORDER BY symbol").unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<Result<BTreeSet<_>, _>>().unwrap()
         };
         assert!(symbols(&edited).contains("ANCESTOR_EDIT"));
         // The root props file proves Console's membership before a nearer file appears.
@@ -4819,7 +4862,11 @@ mod tests {
                 .compilations_of("Console/Source.cs")
                 .unwrap()
                 .unwrap();
-            let conn = analyzer.inner.analyzer_store().read_conn().unwrap();
+            let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.inner.analyzer_store().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             let console_id: i64 = conn.query_row(
                 "SELECT compilation_id FROM csharp_compilations WHERE project_path = 'Console/Console.csproj' AND set_id = (SELECT max(set_id) FROM csharp_compilation_sets)",
                 [],
@@ -4841,7 +4888,11 @@ mod tests {
         )
         .unwrap();
         let probe_state = |analyzer: &CSharpAnalyzer| {
-            let conn = analyzer.inner.analyzer_store().read_conn().unwrap();
+            let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.inner.analyzer_store().as_ref(),
+            )
+            .read_conn()
+            .unwrap();
             let revision: i64 = conn
                 .query_row(
                     "SELECT max(revision) FROM workspace_revisions WHERE lang='csharp'",
@@ -5651,9 +5702,8 @@ mod tests {
                 .unwrap()
                 .compilations_of(&rel_path_string(&app))
                 .unwrap()
-                .unwrap()
-                .proven
-                .is_empty()
+                .is_none(),
+            "unavailable file evidence leaves membership unproven"
         );
         fs::remove_file(root.path().join("Directory.Build.props")).expect("remove props");
         assert!(
@@ -5662,6 +5712,7 @@ mod tests {
         );
         let props = ProjectFile::new(root.path().to_path_buf(), "Directory.Build.props");
         let updated = analyzer.update(&BTreeSet::from([props]));
+        ensure_test_resolution(&updated);
         assert_eq!(
             updated.compilation_visibility(&app, &other),
             Some(CSharpCompilationVisibility::Visible)
@@ -5771,16 +5822,17 @@ mod tests {
             "a recorded gap stays a gap"
         );
 
-        let (root, project, analyzed_files, analyzer) =
+        let (root, _project, analyzed_files, analyzer) =
             analyzed(&[("A/A.csproj", sdk), ("A/App.cs", "class App {}")]);
-        let overlay = Arc::new(OverlayProject::new(project as Arc<dyn Project>));
-        assert!(overlay.set(
-            root.path().join("A/A.csproj"),
-            "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"../Elsewhere.cs\" /></ItemGroup></Project>".to_owned(),
-        ));
+        let csproj = root.path().join("A/A.csproj");
+        std::fs::write(
+            &csproj,
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"../Elsewhere.cs\" /></ItemGroup></Project>",
+        )
+        .unwrap();
         assert!(
-            !provider_complete(&analyzer.clone_with_project(overlay), &analyzed_files),
-            "rows cannot describe an overlaid project file"
+            !provider_complete(&analyzer.update_all(), &analyzed_files),
+            "rows cannot describe an edited project file"
         );
     }
 
@@ -5924,7 +5976,7 @@ mod tests {
     }
 
     #[test]
-    fn configuration_overlay_leaves_membership_unproven() {
+    fn configuration_edit_leaves_previous_membership_unproven() {
         let (root, project, _analyzed, analyzer) = analyzed(&[
             ("A/A.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
             ("A/App.cs", "class App {}"),
@@ -5936,12 +5988,13 @@ mod tests {
             analyzer.compilation_visibility(&app, &other),
             Some(CSharpCompilationVisibility::Visible)
         );
-        let overlay = Arc::new(OverlayProject::new(project as Arc<dyn Project>));
-        assert!(overlay.set(
-            root.path().join("A/A.csproj"),
-            "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Remove=\"Other.cs\" /></ItemGroup></Project>".to_owned(),
-        ));
-        let cloned = analyzer.clone_with_project(overlay);
+        let csproj = root.path().join("A/A.csproj");
+        std::fs::write(
+            &csproj,
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Remove=\"Other.cs\" /></ItemGroup></Project>",
+        )
+        .unwrap();
+        let cloned = analyzer.update_all();
         assert_eq!(
             cloned.compilation_visibility(&app, &other),
             Some(CSharpCompilationVisibility::Unresolved)
@@ -5957,6 +6010,7 @@ mod tests {
         ]);
         let project = Arc::new(project);
         let analyzer = CSharpAnalyzer::new(Arc::clone(&project) as Arc<dyn Project>);
+        ensure_test_resolution(&analyzer);
         (root, project, analyzer)
     }
 
@@ -6034,20 +6088,25 @@ mod tests {
 
         fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
             self.all_files_with_omissions()
-                .map(|(files, _)| (*files).clone())
+                .map(|listing| (**listing.files()).clone())
         }
 
         fn all_files_with_omissions(&self) -> io::Result<SharedWorkspaceFileListing> {
-            let (files, omissions) = self.delegate.all_files_with_omissions()?;
-            let mut files = (*files).clone();
+            let listing = self.delegate.all_files_with_omissions()?;
+            let mut files = (**listing.files()).clone();
             files.retain(|file| !self.ignored.iter().any(|path| file.rel_path() == path));
             // Ignore-rule exclusions are outside the listing's universe, not omissions.
-            let omissions = omissions
+            let omissions = listing
+                .omissions()
                 .iter()
                 .filter(|omission| !self.ignored.contains(&omission.path))
                 .cloned()
                 .collect();
-            Ok((Arc::new(files), Arc::new(omissions)))
+            Ok(SharedWorkspaceFileListing::from_parts(
+                Arc::new(files),
+                Arc::new(omissions),
+                Arc::clone(listing.aliases()),
+            ))
         }
 
         fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
@@ -6104,16 +6163,20 @@ mod tests {
 
         fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
             self.all_files_with_omissions()
-                .map(|(files, _)| (*files).clone())
+                .map(|listing| (**listing.files()).clone())
         }
 
         fn all_files_with_omissions(&self) -> io::Result<SharedWorkspaceFileListing> {
-            let (files, omissions) = self.delegate.all_files_with_omissions()?;
-            let mut files = (*files).clone();
+            let listing = self.delegate.all_files_with_omissions()?;
+            let mut files = (**listing.files()).clone();
             files.retain(|file| !self.unlisted.iter().any(|path| file.rel_path() == path));
-            let mut omissions = (*omissions).clone();
+            let mut omissions = (**listing.omissions()).clone();
             omissions.extend(self.extra_omissions.iter().cloned());
-            Ok((Arc::new(files), Arc::new(omissions)))
+            Ok(SharedWorkspaceFileListing::from_parts(
+                Arc::new(files),
+                Arc::new(omissions),
+                Arc::clone(listing.aliases()),
+            ))
         }
 
         fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
@@ -6148,6 +6211,7 @@ mod tests {
 
     fn project_omission(path: &str, reason: WorkspaceFileOmissionReason) -> WorkspaceFileOmission {
         WorkspaceFileOmission {
+            link_target: None,
             path: PathBuf::from(path),
             reason,
             bounded: None,
@@ -6207,6 +6271,7 @@ mod tests {
             );
             let shown = brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path);
             let omission = WorkspaceFileOmission {
+                link_target: None,
                 path,
                 reason: WorkspaceFileOmissionReason::NonUtf8Name,
                 bounded: None,
@@ -6343,6 +6408,77 @@ mod tests {
         );
     }
 
+    #[test]
+    #[hardwon("#17352: an unentered non-UTF-8 directory left C# membership complete")]
+    fn non_utf8_directory_opens_membership() {
+        let captured = [present_csproj("App/App.csproj")];
+        let directory = [project_omission(
+            "pkg",
+            WorkspaceFileOmissionReason::NonUtf8Directory,
+        )];
+        assert_eq!(
+            super::compilation_membership_completeness(&directory, &captured),
+            CSharpCompilationMembershipCompleteness::Open(
+                CSharpCompilationMembershipOpenCause::DirectoryOmitted,
+            )
+        );
+    }
+
+    #[test]
+    fn a_recorded_selection_opens_membership_like_an_unknown_listing() {
+        // A partial selection (`--sources`) records one root omission. C#
+        // membership must stay open under it exactly as under `Unknown`, with
+        // its own digest label, and whether or not the csproj was captured.
+        let captured = [present_csproj("App/App.csproj")];
+        for captured in [&captured[..], &[][..]] {
+            let unknown = [project_omission("", WorkspaceFileOmissionReason::Unknown)];
+            let not_selected = [project_omission(
+                "",
+                WorkspaceFileOmissionReason::NotSelected,
+            )];
+            let expected = CSharpCompilationMembershipCompleteness::Open(
+                CSharpCompilationMembershipOpenCause::DirectoryOmitted,
+            );
+            assert_eq!(
+                super::compilation_membership_completeness(&unknown, captured),
+                expected
+            );
+            assert_eq!(
+                super::compilation_membership_completeness(&not_selected, captured),
+                expected,
+                "NotSelected must not read as Complete"
+            );
+        }
+        assert_eq!(
+            omission_reason_label(WorkspaceFileOmissionReason::NotSelected),
+            "not_selected"
+        );
+        assert_ne!(
+            omission_reason_label(WorkspaceFileOmissionReason::NotSelected),
+            omission_reason_label(WorkspaceFileOmissionReason::Unknown)
+        );
+        // An unselected csproj under a selection is not a directory omission
+        // by name; the root row keeps membership open on its own.
+        let (_root, _project, analyzer) = analyzed_recording(
+            &[
+                ("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
+                ("App/App.cs", "class App {}"),
+                ("Other/Other.cs", "class Other {}"),
+            ],
+            &["App/App.csproj", "Other/Other.cs"],
+            &[project_omission(
+                "",
+                WorkspaceFileOmissionReason::NotSelected,
+            )],
+        );
+        assert_eq!(
+            analyzer.compilation_membership_completeness(),
+            CSharpCompilationMembershipCompleteness::Open(
+                CSharpCompilationMembershipOpenCause::DirectoryOmitted
+            )
+        );
+    }
+
     /// Delegates to a disk project, but its listing fails while `fail_listing`
     /// is set: the transient failure of a workspace walk.
     struct FlakyListingProject {
@@ -6391,37 +6527,40 @@ mod tests {
 
         fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
             self.all_files_with_omissions()
-                .map(|(files, _)| (*files).clone())
+                .map(|listing| (**listing.files()).clone())
         }
 
         fn all_files_with_omissions(&self) -> io::Result<SharedWorkspaceFileListing> {
             if self.fail_listing.load(Ordering::SeqCst) {
                 return Err(io::Error::other("listing interrupted"));
             }
-            self.delegate
-                .all_files_with_omissions()
-                .map(|(files, omissions)| {
-                    let files = files
-                        .iter()
-                        .filter(|file| {
-                            !self.omit_build_files
-                                || !file
-                                    .rel_path()
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .is_some_and(|name| {
-                                        matches!(
-                                            name,
-                                            "Directory.Build.props"
-                                                | "Directory.Build.targets"
-                                                | "Directory.Packages.props"
-                                        )
-                                    })
-                        })
-                        .cloned()
-                        .collect();
-                    (Arc::new(files), omissions)
-                })
+            self.delegate.all_files_with_omissions().map(|listing| {
+                let files = listing
+                    .files()
+                    .iter()
+                    .filter(|file| {
+                        !self.omit_build_files
+                            || !file
+                                .rel_path()
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| {
+                                    matches!(
+                                        name,
+                                        "Directory.Build.props"
+                                            | "Directory.Build.targets"
+                                            | "Directory.Packages.props"
+                                    )
+                                })
+                    })
+                    .cloned()
+                    .collect();
+                SharedWorkspaceFileListing::from_parts(
+                    Arc::new(files),
+                    Arc::clone(listing.omissions()),
+                    Arc::clone(listing.aliases()),
+                )
+            })
         }
 
         fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
@@ -6567,13 +6706,20 @@ mod tests {
         let all_listing = cell.listing(&all).expect("first view lists");
         let hiding_listing = cell.listing(&hiding).expect("second view lists");
         assert_ne!(
-            all_listing.0, hiding_listing.0,
+            all_listing.files(),
+            hiding_listing.files(),
             "a view that hides files must not be served another view's listing"
         );
         assert_eq!(all.workspace_file_listing_count(), all_baseline + 1);
         assert_eq!(hiding.workspace_file_listing_count(), hiding_baseline + 1);
-        assert_eq!(cell.listing(&all).expect("reuse").0, all_listing.0);
-        assert_eq!(cell.listing(&hiding).expect("reuse").0, hiding_listing.0);
+        assert_eq!(
+            cell.listing(&all).expect("reuse").files(),
+            all_listing.files()
+        );
+        assert_eq!(
+            cell.listing(&hiding).expect("reuse").files(),
+            hiding_listing.files()
+        );
         assert_eq!(all.workspace_file_listing_count(), all_baseline + 1);
         assert_eq!(hiding.workspace_file_listing_count(), hiding_baseline + 1);
     }
@@ -6724,7 +6870,7 @@ mod tests {
     }
 
     #[test]
-    fn project_clone_rebuilds_compilation_config_identity_from_overlay() {
+    fn project_clone_rebuilds_compilation_config_identity_from_edit() {
         let (root, project, _analyzed) = fixture(&[
             ("A/A.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
             ("A/App.cs", "namespace A; class App {}"),
@@ -6735,15 +6881,18 @@ mod tests {
             .compilation_config_digest()
             .expect("disk config identity");
 
-        let overlay = Arc::new(OverlayProject::new(project));
-        assert!(overlay.set(
-            root.path().join("A/A.csproj"),
-            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Nullable>enable</Nullable></PropertyGroup></Project>".to_owned(),
-        ));
-        let cloned = analyzer.clone_with_project(overlay);
+        let csproj = root.path().join("A/A.csproj");
+        let edited_project = revision_project_with_edits(
+            root.path(),
+            &[(
+                csproj.as_path(),
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Nullable>enable</Nullable></PropertyGroup></Project>",
+            )],
+        );
+        let cloned = analyzer.clone_with_project(edited_project);
         let after = cloned
             .compilation_config_digest()
-            .expect("overlay config identity");
+            .expect("edited config identity");
 
         assert_ne!(before, after);
     }
@@ -6994,7 +7143,8 @@ mod tests {
     fn derived_sdk_membership_golden() {
         use std::fmt::Write;
         let mut output = String::new();
-        for sdk in ["Microsoft.NET.Sdk.Razor"] {
+        {
+            let sdk = "Microsoft.NET.Sdk.Razor";
             let project = format!(
                 r#"<Project Sdk="{sdk}"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>"#
             );
@@ -7440,19 +7590,20 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let snapshot = analyzer.inner.selected_workspace_snapshots();
-            let captured = analyzer
-                .inner
-                .analyzer_store()
-                .csharp_selected_compilation_set(snapshot.get("csharp").unwrap())
-                .unwrap()
-                .unwrap();
+            let captured = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.inner.analyzer_store().as_ref(),
+            )
+            .csharp_selected_compilation_set(snapshot.get("csharp").unwrap())
+            .unwrap()
+            .unwrap();
             let owners = membership
                 .proven
                 .iter()
                 .map(|&id| {
-                    let environment = analyzer
-                        .inner
-                        .analyzer_store()
+                    let environment =
+                        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                            analyzer.inner.analyzer_store().as_ref(),
+                        )
                         .csharp_owner_environment(captured, id)
                         .unwrap()
                         .unwrap();

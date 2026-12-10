@@ -7,10 +7,12 @@ use crate::code_quality::ReportLines;
 use crate::code_quality::cyclomatic_complexities_for_file;
 
 use crate::code_quality::sanitize_table_cell;
+use crate::searchtools::summaries::SummaryIncompleteReason;
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
+use brokk_bifrost_core::analyzer::project::Project;
 use chrono::{DateTime, SecondsFormat, Utc};
 use git2::{Commit, DiffFindOptions, DiffOptions, Repository, Sort};
 use serde::{Deserialize, Serialize};
@@ -42,7 +44,15 @@ pub struct AnalyzeGitHotspotsParams {
 #[derive(Debug, Clone, Serialize)]
 pub struct AnalyzeGitHotspotsResult {
     pub report: String,
+    /// Always serialized. `false` when any read behind the report failed or
+    /// was refused, so a declaration the walk could not see is not read as
+    /// one without a finding (#12929).
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<SummaryIncompleteReason>,
 }
+
+crate::code_quality::impl_read_completed_report!(AnalyzeGitHotspotsResult);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HotspotCategory {
@@ -97,34 +107,97 @@ struct FileStats {
     author_names: StdHashMap<String, String>,
 }
 
+/// Why a hotspot analysis produced no report.
+enum HotspotFailure {
+    /// The request cannot be answered as asked (invalid input, no repository):
+    /// a plain refusal, nothing partial.
+    Refused(String),
+    /// The Git history could not be opened for traversal: a read failure.
+    HistoryAccess(String),
+}
+
+impl From<String> for HotspotFailure {
+    fn from(message: String) -> Self {
+        Self::Refused(message)
+    }
+}
+
 pub fn analyze_git_hotspots(
     analyzer: &dyn IAnalyzer,
     params: AnalyzeGitHotspotsParams,
 ) -> AnalyzeGitHotspotsResult {
-    let report = match analyze_report(analyzer, params) {
-        Ok(report) => format_hotspot_report_markdown(&report),
-        Err(message) => message,
+    crate::code_quality::with_read_completion(analyzer, || {
+        hotspots_result(analyze_report(analyzer, params))
+    })
+}
+
+/// Fold the Git read outcome into completion (#12929): a history read that
+/// failed (revwalk, commit read or commit diff, reported in `history_errors`)
+/// leaves a partial report, so it is incomplete with the `artifact_unavailable`
+/// label (the Git history is the artifact that could not be read), not a clean
+/// one. An `Err` is a plain refusal message (invalid input, no repository):
+/// nothing partial, nothing to fold.
+fn hotspots_result(outcome: Result<HotspotReport, HotspotFailure>) -> AnalyzeGitHotspotsResult {
+    let (report, history_complete) = match outcome {
+        Ok(report) => (
+            format_hotspot_report_markdown(&report),
+            report.history_errors.is_empty(),
+        ),
+        Err(HotspotFailure::Refused(message)) => (message, true),
+        Err(HotspotFailure::HistoryAccess(message)) => (message, false),
     };
-    AnalyzeGitHotspotsResult { report }
+    let mut result = AnalyzeGitHotspotsResult {
+        report,
+        complete: true,
+        incomplete_reason: None,
+    };
+    if !history_complete {
+        crate::searchtools::summaries::ReadCompleted::mark_read_incomplete(
+            &mut result,
+            crate::searchtools::summaries::SummaryIncompleteReason::ArtifactUnavailable,
+        );
+    }
+    result
 }
 
 fn analyze_report(
     analyzer: &dyn IAnalyzer,
     params: AnalyzeGitHotspotsParams,
-) -> Result<HotspotReport, String> {
-    let project_root =
-        analyzer.project().root().canonicalize().map_err(|err| {
-            format!("Git hotspot analysis requires a readable project root: {err}")
-        })?;
-    let repo = Repository::open(&project_root)
-        .map_err(|err| format!("Git hotspot analysis requires a git repository: {err}"))?;
+) -> Result<HotspotReport, HotspotFailure> {
+    // A project root or working tree that cannot be resolved on disk is a read
+    // failure, not a refusal: the history may be there and was not read.
+    let project_root = analyzer.project().root().canonicalize().map_err(|err| {
+        HotspotFailure::HistoryAccess(format!(
+            "Git hotspot analysis requires a readable project root: {err}"
+        ))
+    })?;
+    // A directory that is no repository is a refusal. A repository that exists
+    // but cannot be opened (a malformed or unreadable config, for one) is a
+    // read failure: the history is there and was not read.
+    let repo = match Repository::open(&project_root) {
+        Ok(repo) => repo,
+        Err(err) if err.code() == git2::ErrorCode::NotFound => {
+            return Err(HotspotFailure::Refused(format!(
+                "Git hotspot analysis requires a git repository: {err}"
+            )));
+        }
+        Err(err) => {
+            return Err(HotspotFailure::HistoryAccess(format!(
+                "Git hotspot analysis requires an openable git repository: {err}"
+            )));
+        }
+    };
     let repo_root = repo
         .workdir()
         .ok_or_else(|| {
             "Git hotspot analysis requires a git repository with a working tree.".to_string()
         })?
         .canonicalize()
-        .map_err(|err| format!("Git hotspot analysis requires a usable working tree: {err}"))?;
+        .map_err(|err| {
+            HotspotFailure::HistoryAccess(format!(
+                "Git hotspot analysis requires a usable working tree: {err}"
+            ))
+        })?;
 
     let since = parse_since(&params.since_iso, params.since_days)?;
     let until = parse_optional_iso(&params.until_iso)?;
@@ -133,26 +206,41 @@ fn analyze_report(
     let max_files = normalize_positive(params.max_files, DEFAULT_MAX_FILES);
     let timeframe = format_timeframe(&since, until.as_ref());
 
+    let history_access = |what: &str, err: git2::Error| {
+        HotspotFailure::HistoryAccess(format!("Git hotspot analysis requires {what}: {err}"))
+    };
     let mut walker = repo
         .revwalk()
-        .map_err(|err| format!("Git hotspot analysis requires git history access: {err}"))?;
+        .map_err(|err| history_access("git history access", err))?;
     walker
         .set_sorting(Sort::TOPOLOGICAL | Sort::TIME)
-        .map_err(|err| format!("Git hotspot analysis requires revwalk sorting: {err}"))?;
-    if repo.head().ok().and_then(|head| head.target()).is_none() {
-        return Ok(HotspotReport {
-            repository: project_root.display().to_string(),
-            analyzed_commits: 0,
-            timeframe,
-            total_unique_files: 0,
-            truncated: false,
-            history_errors: Vec::new(),
-            files: Vec::new(),
-        });
+        .map_err(|err| history_access("revwalk sorting", err))?;
+    // A repository with no commit yet has an empty, complete history. Any other
+    // failure to resolve HEAD (a corrupt or unreadable reference) is a read
+    // failure, not an empty history.
+    match repo.head() {
+        Ok(head) if head.target().is_some() => {}
+        Ok(_) => {
+            return Err(HotspotFailure::HistoryAccess(
+                "Git hotspot analysis requires HEAD history: HEAD names no commit".to_owned(),
+            ));
+        }
+        Err(err) if err.code() == git2::ErrorCode::UnbornBranch => {
+            return Ok(HotspotReport {
+                repository: project_root.display().to_string(),
+                analyzed_commits: 0,
+                timeframe,
+                total_unique_files: 0,
+                truncated: false,
+                history_errors: Vec::new(),
+                files: Vec::new(),
+            });
+        }
+        Err(err) => return Err(history_access("HEAD history", err)),
     }
     walker
         .push_head()
-        .map_err(|err| format!("Git hotspot analysis requires HEAD history: {err}"))?;
+        .map_err(|err| history_access("HEAD history", err))?;
 
     let mut stats_by_file: StdHashMap<ProjectFile, FileStats> = StdHashMap::new();
     let mut analyzed_commits = 0usize;
@@ -181,20 +269,30 @@ fn analyze_report(
         if !commit_in_window(&commit, &since, until.as_ref()) {
             continue;
         }
-        analyzed_commits += 1;
-        process_commit(
+        // A commit whose diff cannot be read leaves a partial report, which
+        // says so like any other history read failure, and is not counted as
+        // analyzed.
+        match process_commit(
+            analyzer.project(),
             &repo,
             &project_root,
             &repo_root,
             &commit,
             &mut stats_by_file,
-        )
-        .map_err(|err| format!("Git hotspot analysis failed while diffing commit {oid}: {err}"))?;
+        ) {
+            Ok(()) => analyzed_commits += 1,
+            Err(err) => history_errors.push(format!("could not diff commit {oid}: {err}")),
+        }
     }
 
     let mut candidates = stats_by_file
         .into_iter()
-        .filter(|(file, _)| file.exists())
+        .filter(|(file, _)| {
+            brokk_bifrost_analysis::path_utils::project_path_present(
+                analyzer.project(),
+                file.rel_path(),
+            )
+        })
         .collect::<Vec<_>>();
     candidates.sort_by(|(left_file, left_stats), (right_file, right_stats)| {
         right_stats
@@ -295,6 +393,7 @@ fn commit_in_window(commit: &Commit<'_>, since: &SystemTime, until: Option<&Syst
 }
 
 fn process_commit(
+    project: &dyn Project,
     repo: &Repository,
     project_root: &Path,
     repo_root: &Path,
@@ -306,6 +405,7 @@ fn process_commit(
     let name = author.name().unwrap_or_default().to_string();
 
     let changed_files = changed_project_files_for_commit(
+        project,
         repo,
         project_root,
         repo_root,
@@ -326,6 +426,7 @@ fn process_commit(
 }
 
 fn changed_project_files_for_commit<'repo, F>(
+    project: &dyn Project,
     repo: &'repo Repository,
     project_root: &Path,
     repo_root: &Path,
@@ -346,7 +447,8 @@ where
         let Some(path) = delta_path(&delta) else {
             continue;
         };
-        let Some(project_file) = repo_rel_to_project_file(project_root, repo_root, path) else {
+        let Some(project_file) = repo_rel_to_project_file(project, project_root, repo_root, path)
+        else {
             continue;
         };
         files.push(project_file);
@@ -414,15 +516,16 @@ fn delta_path<'a>(delta: &'a git2::DiffDelta<'a>) -> Option<&'a Path> {
 }
 
 fn repo_rel_to_project_file(
+    project: &dyn Project,
     project_root: &Path,
     repo_root: &Path,
     repo_rel: &Path,
 ) -> Option<ProjectFile> {
     let abs = repo_root.join(repo_rel);
-    if !abs.exists() {
+    let rel = abs.strip_prefix(project_root).ok()?;
+    if !brokk_bifrost_analysis::path_utils::project_path_present(project, rel) {
         return None;
     }
-    let rel = abs.strip_prefix(project_root).ok()?;
     Some(ProjectFile::new(
         project_root.to_path_buf(),
         rel.to_path_buf(),
@@ -434,7 +537,10 @@ fn create_file_info(
     file: ProjectFile,
     stats: FileStats,
 ) -> Option<FileHotspotInfo> {
-    if !file.exists() {
+    if !brokk_bifrost_analysis::path_utils::project_path_present(
+        analyzer.project(),
+        file.rel_path(),
+    ) {
         return None;
     }
     let complexity = max_file_complexity(analyzer, &file);
@@ -546,6 +652,146 @@ mod tests {
     use std::path::MAIN_SEPARATOR_STR;
     use std::path::Path;
 
+    fn empty_report(history_errors: Vec<String>) -> HotspotReport {
+        HotspotReport {
+            repository: "repo".to_owned(),
+            analyzed_commits: 1,
+            timeframe: "all".to_owned(),
+            total_unique_files: 0,
+            truncated: false,
+            history_errors,
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_failed_history_read_makes_the_report_incomplete() {
+        let clean = hotspots_result(Ok(empty_report(Vec::new())));
+        assert!(clean.complete && clean.incomplete_reason.is_none());
+
+        let partial = hotspots_result(Ok(empty_report(vec!["revwalk failed: boom".to_owned()])));
+        assert!(!partial.complete);
+        assert_eq!(
+            partial.incomplete_reason,
+            Some(crate::searchtools::summaries::SummaryIncompleteReason::ArtifactUnavailable)
+        );
+        assert!(
+            partial.report.contains("History incomplete"),
+            "{}",
+            partial.report
+        );
+        assert!(partial.report.contains("Incomplete:"), "{}", partial.report);
+
+        let refused = hotspots_result(Err(HotspotFailure::Refused(
+            "Git hotspot analysis requires a git repository".into(),
+        )));
+        assert!(refused.complete);
+        assert_eq!(
+            refused.report,
+            "Git hotspot analysis requires a git repository"
+        );
+    }
+
+    #[test]
+    fn an_unborn_head_is_an_empty_history_but_a_corrupt_one_is_unreadable() {
+        let params = || AnalyzeGitHotspotsParams {
+            since_days: 0,
+            since_iso: "2020-01-01T00:00:00Z".to_string(),
+            until_iso: String::new(),
+            max_commits: 100,
+            max_files: 75,
+        };
+        // A repository with no commit yet has an empty, complete history.
+        let unborn = AnalyzerFixture::new(&[("src/A.java", "class A {}\n")]);
+        init_repo(&unborn.project_root());
+        let result = analyze_git_hotspots(unborn.analyzer.analyzer(), params());
+        assert!(result.complete, "{}", result.report);
+        assert!(
+            result.report.contains("- Analyzed commits: 0"),
+            "{}",
+            result.report
+        );
+
+        // A HEAD whose reference cannot be read is a read failure, not "no history".
+        let corrupt = AnalyzerFixture::new(&[("src/A.java", "class A {}\n")]);
+        let repo = init_repo(&corrupt.project_root());
+        commit_paths(
+            &repo,
+            "initial",
+            "dev",
+            "dev@example.com",
+            "2020-06-01T00:00:00Z",
+            &["src/A.java"],
+        );
+        let head = repo.head().expect("head").name().expect("name").to_owned();
+        drop(repo);
+        fs::write(
+            corrupt.project_root().join(".git").join(&head),
+            "not a ref\n",
+        )
+        .expect("corrupt the branch reference");
+        let result = analyze_git_hotspots(corrupt.analyzer.analyzer(), params());
+        assert!(!result.complete, "{}", result.report);
+        assert_eq!(
+            result.incomplete_reason,
+            Some(crate::searchtools::summaries::SummaryIncompleteReason::ArtifactUnavailable)
+        );
+        assert!(result.report.contains("Incomplete:"), "{}", result.report);
+    }
+
+    #[test]
+    #[hardwon(
+        "#15918: an unreadable repository config or project root was reported as a complete refusal"
+    )]
+    fn an_unopenable_repository_is_a_read_failure_but_a_missing_one_is_a_refusal() {
+        let params = || AnalyzeGitHotspotsParams {
+            since_days: 0,
+            since_iso: "2020-01-01T00:00:00Z".to_string(),
+            until_iso: String::new(),
+            max_commits: 100,
+            max_files: 75,
+        };
+        let missing = AnalyzerFixture::new(&[("src/A.java", "class A {}\n")]);
+        let result = analyze_git_hotspots(missing.analyzer.analyzer(), params());
+        assert!(result.complete, "{}", result.report);
+        assert!(
+            result.report.contains("requires a git repository"),
+            "{}",
+            result.report
+        );
+
+        let malformed = AnalyzerFixture::new(&[("src/A.java", "class A {}\n")]);
+        drop(init_repo(&malformed.project_root()));
+        fs::write(
+            malformed.project_root().join(".git").join("config"),
+            "[core\n\tbare = ???\n[[\n",
+        )
+        .expect("corrupt the repository config");
+        let result = analyze_git_hotspots(malformed.analyzer.analyzer(), params());
+        assert!(!result.complete, "{}", result.report);
+        assert_eq!(
+            result.incomplete_reason,
+            Some(crate::searchtools::summaries::SummaryIncompleteReason::ArtifactUnavailable)
+        );
+
+        // A project root removed after the analyzer opened it cannot be
+        // resolved: the history was not read, so the report is incomplete.
+        let removed = AnalyzerFixture::new(&[("src/A.java", "class A {}\n")]);
+        drop(init_repo(&removed.project_root()));
+        fs::remove_dir_all(removed.project_root()).expect("remove the project root");
+        let result = analyze_git_hotspots(removed.analyzer.analyzer(), params());
+        assert!(!result.complete, "{}", result.report);
+        assert_eq!(
+            result.incomplete_reason,
+            Some(crate::searchtools::summaries::SummaryIncompleteReason::ArtifactUnavailable)
+        );
+        assert!(
+            result.report.contains("requires a readable project root"),
+            "{}",
+            result.report
+        );
+    }
+
     fn init_repo(root: &Path) -> Repository {
         Repository::init(root).expect("init repo")
     }
@@ -571,12 +817,13 @@ mod tests {
     }
 
     fn changed_files_with_simulated_retry<'repo>(
+        project: &dyn Project,
         repo: &'repo Repository,
         root: &Path,
         commit: &Commit<'repo>,
         attempts: &mut Vec<bool>,
     ) -> Result<Vec<ProjectFile>, String> {
-        changed_project_files_for_commit(repo, root, root, commit, |repo, commit, diff| {
+        changed_project_files_for_commit(project, repo, root, root, commit, |repo, commit, diff| {
             let mut original_diff = Some(diff);
             with_rename_detection_fallback(|detect_renames| {
                 attempts.push(detect_renames);
@@ -1272,6 +1519,7 @@ mod tests {
             .expect("head commit");
         let mut attempts = Vec::new();
         let changed_files = changed_files_with_simulated_retry(
+            fixture.analyzer().analyzer().project(),
             &repo,
             fixture.project_root().as_path(),
             &commit,
@@ -1342,6 +1590,7 @@ mod tests {
             .expect("head commit");
         let mut attempts = Vec::new();
         let changed_files = changed_files_with_simulated_retry(
+            fixture.analyzer().analyzer().project(),
             &repo,
             fixture.project_root().as_path(),
             &commit,

@@ -99,6 +99,30 @@ impl Head {
         }
     }
 
+    /// Materialize the deferred Python products a product host prepares before
+    /// serving a request. A head built only for read verification otherwise
+    /// answers Python workspace facts from an unreconciled environment and
+    /// rejects read sets recorded by a prepared workspace (#19866).
+    pub fn with_python_prepared(self) -> Self {
+        crate::test_support::prepare_python_resolution_for_test(&self.workspace);
+        let languages = self
+            .workspace
+            .analyzer()
+            .languages()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let cancellation = crate::CancellationToken::new();
+        match self.workspace.ensure_semantic_ir_for_languages(
+            &languages,
+            &cancellation,
+            &cancellation,
+        ) {
+            Ok(crate::analyzer::SemanticIrEnsureOutcome::Ready(_)) => {}
+            other => panic!("the head's semantic IR was not ready: {other:?}"),
+        }
+        self
+    }
+
     /// The verifier's answers for summary and workspace-fact lookups that the
     /// workspace cannot recompute alone, computed from the head workspace.
     pub fn with_answers<A: SummaryAnswers + 'static>(
@@ -176,20 +200,6 @@ fn with_observed(key: &ReadKey, tag: u8) -> Option<ReadKey> {
         ReadKey::Epoch(_) => ReadKey::Epoch(digest),
         ReadKey::Index { .. } | ReadKey::PathAbsent { .. } => return None,
     })
-}
-
-/// A workspace-fact lookup of overlay membership: of one file, or (`whole`) of
-/// the whole workspace. Any change to one file's membership changes the whole,
-/// so the whole covers the file.
-fn overlay_membership(key: &ReadKey, whole: bool) -> bool {
-    matches!(key, ReadKey::Lookup {
-        question: crate::analyzer::LookupQuestion::WorkspaceFact {
-            family: crate::analyzer::WorkspaceFactFamily::WorkspaceOverlayMembership,
-            subject,
-            ..
-        },
-        ..
-    } if matches!(subject, crate::analyzer::FactSubject::Whole) == whole)
 }
 
 /// The question a key asks, with whatever value it observed taken out.
@@ -401,14 +411,8 @@ impl<'a> Rows<'a> {
             if !lost {
                 continue;
             }
-            let overlay = Coverage {
-                claim: "a file's overlay membership is covered by the whole overlay membership",
-                covered: &|key| overlay_membership(key, false),
-                by: &|key| overlay_membership(key, true),
-            };
             let covering = coverage
                 .iter()
-                .chain(std::iter::once(&overlay))
                 .filter(|claim| (claim.covered)(key))
                 .find_map(|claim| {
                     hit.iter()

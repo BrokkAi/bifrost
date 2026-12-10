@@ -28,6 +28,7 @@ impl TaintPolicyEvaluator for SiblingTaintAdapter {
         _budget: &PolicyBudget,
     ) -> TaintProjectionPayload {
         TaintProjectionPayload {
+            gap_sites: Default::default(),
             engine: None,
             scope: None,
             projections: Vec::new(),
@@ -50,7 +51,9 @@ impl TypestatePolicyEvaluator for SiblingTypestateAdapter {
         _policy: &LoadedPolicy,
         _spec: &ResolvedTypestatePolicySpec,
         _context: &PolicyEvaluationContext<'_>,
-        _subject_scope: brokk_bifrost_rql::structural::search::CodeQueryExecutionScope<'_>,
+        _subject_scope: brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope<
+            '_,
+        >,
         _budget: &PolicyBudget,
     ) -> Result<TypestateCompilationHashes, TypestateCompilationFailure> {
         Ok(TypestateCompilationHashes::new(

@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::analyzer::reuse_verdict::{
@@ -11,8 +12,21 @@ use brokk_bifrost_core::analyzer::reuse_verdict::{
 
 use crate::analyzer::semantic::read_ledger::StoredSemanticIrPublicationAnswer;
 use brokk_bifrost_core::cancellation::CancellationToken;
-use brokk_bifrost_core::gitblob::ParseVariant;
+use brokk_bifrost_core::gitblob::{BlobKey, ParseVariant};
 use git2::Oid;
+
+/// Source of [`SemanticMemoFill`] identities, unique within the process.
+static NEXT_MEMO_FILL_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static REPLAY_SNAPSHOT_TEST_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXECUTION_FULL_DELTA_TEST_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The authority and exact store key used by one publication observation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,9 +109,13 @@ use crate::analyzer::semantic::partial_flow::ProcedurePartialFlows;
 
 use brokk_bifrost_core::analyzer::work_budget::BudgetLedger;
 
-use brokk_bifrost_core::analyzer::work_budget::{BudgetRefused, WorkBudgetShortfall};
+use brokk_bifrost_core::analyzer::work_budget::BudgetRefused;
 
-use brokk_bifrost_core::analyzer::work_budget::define_work_dimensions;
+use brokk_bifrost_core::execution_memory_budget::{ExecutionMemoryBudget, MemoryBudgetExceeded};
+
+pub use brokk_bifrost_semantic_api::analyzer::semantic::provider::{
+    SemanticBudgetDimension, SemanticBudgetExceeded, SemanticBudgetLane, SemanticWork,
+};
 
 /// A moment in a semantic budget's refusal count. See
 /// [`SemanticBudget::refusal_mark`].
@@ -105,181 +123,6 @@ use brokk_bifrost_core::analyzer::work_budget::define_work_dimensions;
 pub struct SemanticBudgetRefusalMark {
     refusals: Arc<Mutex<SemanticBudgetRefusalState>>,
     base: usize,
-}
-
-define_work_dimensions! {
-    #[repr(u8)]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub enum SemanticBudgetDimension;
-    /// Work performed or limits applied while materializing semantic facts.
-    ///
-    /// Deserializable because a reused policy evaluation unit replays the
-    /// exact semantic charge its own work made, and that charge outlives the
-    /// process that measured it.
-    #[derive(
-        Debug, Default, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-    )]
-    #[serde(deny_unknown_fields)]
-    pub struct SemanticWork;
-    all: pub [16];
-    SourceBytes => source_bytes = 16 * 1024 * 1024,
-    Procedures => procedures = 10_000,
-    Blocks => blocks = 100_000,
-    ProgramPoints => program_points = 1_000_000,
-    Values => values = 1_000_000,
-    Allocations => allocations = 100_000,
-    CallSites => call_sites = 100_000,
-    MemoryLocations => memory_locations = 250_000,
-    Captures => captures = 100_000,
-    SourceMappings => source_mappings = 1_000_000,
-    Evidence => evidence = 250_000,
-    Gaps => gaps = 100_000,
-    Events => events = 4_000_000,
-    ControlEdges => control_edges = 2_000_000,
-    NestedEntries => nested_entries = 8_000_000,
-    OwnedTextBytes => owned_text_bytes = 32 * 1024 * 1024,
-}
-
-/// Public semantic budget categories used by diagnostics and extension
-/// results. Internal ledger dimensions intentionally project onto this small,
-/// stable vocabulary.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SemanticBudgetLane {
-    Source,
-    Rows,
-    RetainedBytes,
-    Files,
-}
-
-impl SemanticBudgetLane {
-    pub const LABELS: &'static [&'static str] = &["source", "rows", "retained_bytes", "files"];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Source => "source",
-            Self::Rows => "rows",
-            Self::RetainedBytes => "retained_bytes",
-            Self::Files => "files",
-        }
-    }
-}
-
-impl SemanticBudgetDimension {
-    pub const fn public_lane(self) -> SemanticBudgetLane {
-        match self {
-            Self::SourceBytes => SemanticBudgetLane::Source,
-            Self::Procedures
-            | Self::Blocks
-            | Self::ProgramPoints
-            | Self::Values
-            | Self::Allocations
-            | Self::CallSites
-            | Self::MemoryLocations
-            | Self::Captures
-            | Self::SourceMappings
-            | Self::Evidence
-            | Self::Gaps
-            | Self::Events
-            | Self::ControlEdges
-            | Self::NestedEntries => SemanticBudgetLane::Rows,
-            Self::OwnedTextBytes => SemanticBudgetLane::RetainedBytes,
-        }
-    }
-}
-
-impl SemanticWork {
-    /// Add work conservatively, using a uniformly maximal sentinel if any
-    /// dimension overflows.
-    pub fn conservative_add(self, other: Self) -> Self {
-        self.checked_add(other)
-            .unwrap_or_else(|| Self::uniform(usize::MAX))
-    }
-
-    pub const fn component_max(self, other: Self) -> Self {
-        Self {
-            source_bytes: if self.source_bytes > other.source_bytes {
-                self.source_bytes
-            } else {
-                other.source_bytes
-            },
-            procedures: if self.procedures > other.procedures {
-                self.procedures
-            } else {
-                other.procedures
-            },
-            blocks: if self.blocks > other.blocks {
-                self.blocks
-            } else {
-                other.blocks
-            },
-            program_points: if self.program_points > other.program_points {
-                self.program_points
-            } else {
-                other.program_points
-            },
-            values: if self.values > other.values {
-                self.values
-            } else {
-                other.values
-            },
-            allocations: if self.allocations > other.allocations {
-                self.allocations
-            } else {
-                other.allocations
-            },
-            call_sites: if self.call_sites > other.call_sites {
-                self.call_sites
-            } else {
-                other.call_sites
-            },
-            memory_locations: if self.memory_locations > other.memory_locations {
-                self.memory_locations
-            } else {
-                other.memory_locations
-            },
-            captures: if self.captures > other.captures {
-                self.captures
-            } else {
-                other.captures
-            },
-            source_mappings: if self.source_mappings > other.source_mappings {
-                self.source_mappings
-            } else {
-                other.source_mappings
-            },
-            evidence: if self.evidence > other.evidence {
-                self.evidence
-            } else {
-                other.evidence
-            },
-            gaps: if self.gaps > other.gaps {
-                self.gaps
-            } else {
-                other.gaps
-            },
-            events: if self.events > other.events {
-                self.events
-            } else {
-                other.events
-            },
-            control_edges: if self.control_edges > other.control_edges {
-                self.control_edges
-            } else {
-                other.control_edges
-            },
-            nested_entries: if self.nested_entries > other.nested_entries {
-                self.nested_entries
-            } else {
-                other.nested_entries
-            },
-            owned_text_bytes: if self.owned_text_bytes > other.owned_text_bytes {
-                self.owned_text_bytes
-            } else {
-                other.owned_text_bytes
-            },
-        }
-    }
 }
 
 /// Finite semantic bounds with cumulative work counters.
@@ -322,6 +165,11 @@ pub struct SemanticBudget {
     own: ResidentInterval,
     resident_artifacts: Arc<ResidentArtifacts>,
     resident_owners: Arc<ResidentOwners>,
+    // Fill identities follow raw balance: copied on inheritance, merged on
+    // transfer, and cleared when that balance is discarded.
+    raw_memo_fills: Arc<HashSet<u64>>,
+    // Memo receipt identities re-anchored to allocations held in this region.
+    reanchored_owners: Arc<HashMap<usize, usize>>,
     reacquired: Arc<Vec<MemoDependencyGuard>>,
     inherited_artifacts: Arc<ResidentArtifacts>,
     scope: Arc<SemanticBudgetScope>,
@@ -332,8 +180,308 @@ pub struct SemanticBudget {
     refusals: Arc<Mutex<SemanticBudgetRefusalState>>,
     refusal_origins: Arc<Mutex<SemanticRefusalOrigins>>,
     unit_resident_lane: bool,
+    /// A probe's private copy: it records into its own refusal state and
+    /// emits no refusal observation, so a miss leaves nothing behind. See
+    /// [`Self::speculative`].
+    speculative: bool,
     // Timing-only query history. Lightweight scope identities never retain it.
     lowered: Arc<Mutex<HashSet<StableDigest>>>,
+    /// The request's execution byte budget, when this semantic budget runs
+    /// inside one. CFG builders reserve their construction memory from it;
+    /// `None` records computed construction bytes without admitting them.
+    execution_memory: Option<Arc<ExecutionMemoryBudget>>,
+    /// Accumulates one file lowering's finished parts reservations and its
+    /// construction peak. Shared by every clone, so a lowerer's staging clones
+    /// charge the same lowering, including without an execution budget.
+    lowering_memory: Option<Arc<Mutex<LoweringMemory>>>,
+}
+
+/// One file lowering's execution-memory state. All construction guards add
+/// to the shared live total; finished builders transfer their parts charge
+/// here until publication takes retention or resizes it. The peak is the
+/// running maximum of every overlapping construction phase.
+#[derive(Debug, Default)]
+pub struct LoweringMemory {
+    parts: super::construction_memory::ConstructionReservation,
+    live: usize,
+    peak: usize,
+    peak_scopes: Option<Box<ConstructionPeakEntry>>,
+    next_peak_scope: u64,
+}
+
+#[derive(Debug)]
+struct ConstructionPeakEntry {
+    id: u64,
+    baseline: usize,
+    peak: usize,
+    next: Option<Box<ConstructionPeakEntry>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub struct ConstructionPeakSnapshot {
+    pub relative_peak: usize,
+    pub surviving_charge: usize,
+}
+
+/// A bounded observer of one preparation phase, including nested guards.
+#[doc(hidden)]
+pub struct ConstructionPeakScope {
+    lowering: Arc<Mutex<LoweringMemory>>,
+    id: u64,
+    baseline: usize,
+    bookkeeping: ArtifactConstructionReservation,
+    active: bool,
+}
+
+impl ConstructionPeakScope {
+    pub fn finish(mut self) -> ConstructionPeakSnapshot {
+        let (peak, live) = {
+            let mut lowering = self.lowering.lock().expect("lowering memory poisoned");
+            let entry = lowering.remove_peak_scope(self.id);
+            (entry.peak, lowering.live)
+        };
+        self.active = false;
+        let surviving_charge = live
+            .checked_sub(self.baseline)
+            .and_then(|live| live.checked_sub(self.bookkeeping.bytes()))
+            .expect("preparation preserves its baseline and scope bookkeeping");
+        ConstructionPeakSnapshot {
+            relative_peak: peak,
+            surviving_charge,
+        }
+    }
+}
+
+impl Drop for ConstructionPeakScope {
+    fn drop(&mut self) {
+        if self.active {
+            self.lowering
+                .lock()
+                .expect("lowering memory poisoned")
+                .remove_peak_scope(self.id);
+        }
+    }
+}
+
+/// One construction phase's live bytes. It participates in the same peak
+/// as CFG builders and releases its charge on every exit path.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct ArtifactConstructionReservation {
+    reservation: super::construction_memory::ConstructionReservation,
+}
+
+/// Owns the parts built by one producer, including on cancellation or unwind.
+/// Nested producers retain the charge that was live before they started.
+#[doc(hidden)]
+pub struct ArtifactConstructionScope {
+    pub(crate) lowering: Arc<Mutex<LoweringMemory>>,
+    pub(crate) baseline: usize,
+    pub(crate) execution: Option<Arc<ExecutionMemoryBudget>>,
+}
+
+impl Drop for ArtifactConstructionScope {
+    fn drop(&mut self) {
+        self.lowering
+            .lock()
+            .expect("lowering memory poisoned")
+            .release_parts_since(self.baseline);
+    }
+}
+
+impl ArtifactConstructionReservation {
+    /// Admit the backing allocation before copying a query source.
+    #[doc(hidden)]
+    pub fn copy_query_source(&mut self, source: &str) -> Result<Arc<str>, MemoryBudgetExceeded> {
+        let bytes = brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+            source
+                .len()
+                .saturating_add(2 * std::mem::size_of::<usize>()),
+        );
+        self.reserve(bytes)?;
+        Ok(Arc::from(source))
+    }
+
+    pub fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+        self.reservation.reserve(bytes).inspect_err(|failure| {
+            // dual-write: failure
+            brokk_bifrost_core::analyzer::carried_context::mark_budget_refusal();
+            debug_assert_eq!(
+                failure.reuse_verdict(),
+                ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+            );
+        })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.reservation.bytes()
+    }
+
+    /// Release scratch bytes as soon as their allocations are dropped.
+    pub fn release(&mut self, bytes: usize) {
+        self.reservation.release(bytes);
+    }
+
+    /// Keep a completed phase's artifact-owned bytes until publication.
+    #[doc(hidden)]
+    pub fn hand_over(self, budget: &SemanticBudget) {
+        budget
+            .lowering_memory()
+            .expect("every semantic budget has lowering memory")
+            .lock()
+            .expect("lowering memory poisoned")
+            .hand_over_parts(self.reservation);
+    }
+}
+
+impl brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission
+    for ArtifactConstructionReservation
+{
+    fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+        Self::reserve(self, bytes)
+    }
+
+    fn release(&mut self, bytes: usize) {
+        Self::release(self, bytes);
+    }
+}
+
+impl LoweringMemory {
+    fn for_execution(budget: Option<&Arc<ExecutionMemoryBudget>>) -> Self {
+        Self {
+            parts: super::construction_memory::ConstructionReservation::new(budget),
+            live: 0,
+            peak: 0,
+            peak_scopes: None,
+            next_peak_scope: 0,
+        }
+    }
+
+    /// Take one finished builder's parts reservation into the lowering's
+    /// held charge (same budget: a move, not a new admission).
+    pub(crate) fn hand_over_parts(
+        &mut self,
+        mut reservation: super::construction_memory::ConstructionReservation,
+    ) {
+        reservation.take_into(&mut self.parts);
+    }
+
+    /// The total live execution bytes one builder sees right now: the parts
+    /// already handed over plus its own two reservations.
+    pub(crate) fn add_live(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+        self.live = self
+            .live
+            .checked_add(bytes)
+            .ok_or_else(|| super::construction_memory::construction_overflow(self.live, bytes))?;
+        self.peak = self.peak.max(self.live);
+        let mut scope = self.peak_scopes.as_deref_mut();
+        while let Some(entry) = scope {
+            entry.peak = entry.peak.max(self.live.saturating_sub(entry.baseline));
+            scope = entry.next.as_deref_mut();
+        }
+        Ok(())
+    }
+
+    fn remove_peak_scope(&mut self, id: u64) -> Box<ConstructionPeakEntry> {
+        let mut link = &mut self.peak_scopes;
+        loop {
+            if link.as_ref().is_some_and(|entry| entry.id == id) {
+                let mut entry = link.take().expect("matched scope exists");
+                *link = entry.next.take();
+                return entry;
+            }
+            link = &mut link.as_mut().expect("peak scope remains registered").next;
+        }
+    }
+
+    pub(crate) fn remove_live(&mut self, bytes: usize) {
+        self.live = self
+            .live
+            .checked_sub(bytes)
+            .expect("construction live bytes underflow");
+    }
+
+    /// The construction peak: the running maximum of live reserved bytes.
+    pub fn peak(&self) -> usize {
+        self.peak
+    }
+
+    /// Bytes still held for parts that moved into the artifact.
+    pub fn held_parts_bytes(&self) -> usize {
+        self.parts.bytes()
+    }
+
+    /// Resize the held parts charge in place (H3): grow or release to
+    /// `bytes`, the artifact's actual retained weight.
+    pub(crate) fn resize_parts(
+        &mut self,
+        bytes: usize,
+    ) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+        let held = self.parts.bytes();
+        if bytes > held {
+            self.parts.reserve(bytes - held)?;
+            if let Err(error) = self.add_live(bytes - held) {
+                self.parts.release(bytes - held);
+                return Err(error);
+            }
+        } else {
+            self.parts.release(held - bytes);
+            self.remove_live(held - bytes);
+        }
+        Ok(())
+    }
+
+    /// Release the whole held parts charge (H1, after the retention charge
+    /// exists, and every exit that abandons the parts).
+    pub(crate) fn release_parts(&mut self) {
+        let held = self.parts.bytes();
+        self.parts.release_all();
+        self.remove_live(held);
+    }
+
+    pub(crate) fn release_parts_since(&mut self, baseline: usize) {
+        let held = self.parts.bytes();
+        assert!(
+            held >= baseline,
+            "nested construction preserves its parent's charge"
+        );
+        self.parts.release(held - baseline);
+        self.remove_live(held - baseline);
+    }
+
+    pub(crate) fn resize_parts_since(
+        &mut self,
+        baseline: usize,
+        bytes: usize,
+    ) -> Result<(), MemoryBudgetExceeded> {
+        let total = baseline
+            .checked_add(bytes)
+            .ok_or_else(|| super::construction_memory::construction_overflow(baseline, bytes))?;
+        self.resize_parts(total)
+    }
+
+    pub(crate) fn take_parts_since(
+        &mut self,
+        baseline: usize,
+    ) -> brokk_bifrost_core::execution_memory_budget::MemoryReservation {
+        let bytes = self
+            .parts
+            .bytes()
+            .checked_sub(baseline)
+            .expect("nested construction baseline");
+        let result = self.parts.take_admitted_bytes(bytes);
+        self.remove_live(bytes);
+        result
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TrackedArtifactAdmission {
+    Performed,
+    Resident,
+    MemoDependency,
+    MemoAcquired,
 }
 
 /// A demand-only cold body's resident admission bound. This is never persisted
@@ -374,8 +522,11 @@ impl SemanticRefusalOrigins {
 }
 
 /// The unowned part of a ledger's resident balance at one moment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScratchMark(SemanticWork);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScratchMark {
+    resident: SemanticWork,
+    raw_memo_fills: Arc<HashSet<u64>>,
+}
 
 /// The parts of a semantic ledger's resident balance, by holder kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,31 +568,53 @@ impl SemanticBudgetRefusalState {
 /// Refusals belong to the work that recorded them, not another unit sharing
 /// the lifetime ledger. Nested scopes forward the same value to their parent.
 struct SemanticRefusalCapture {
-    first: Mutex<Option<SemanticBudgetRefusal>>,
+    observed: Mutex<(Option<SemanticBudgetRefusal>, ReuseVerdict)>,
     parent: Option<Arc<Self>>,
 }
 
 impl SemanticRefusalCapture {
-    fn record(&self, refusal: SemanticBudgetRefusal) {
+    fn record(&self, refusal: SemanticBudgetRefusal, reuse: ReuseVerdict) {
         let mut capture = Some(self);
         while let Some(current) = capture {
             {
-                let mut first = current.first.lock().unwrap_or_else(|poisoned| {
-                    current.first.clear_poison();
+                let mut observed = current.observed.lock().unwrap_or_else(|poisoned| {
+                    current.observed.clear_poison();
                     poisoned.into_inner()
                 });
-                first.get_or_insert(refusal);
+                observed.0.get_or_insert(refusal);
+                observed.1.join_in(reuse);
             }
             capture = current.parent.as_deref();
         }
     }
 
-    fn first(&self) -> Option<SemanticBudgetRefusal> {
-        *self.first.lock().unwrap_or_else(|poisoned| {
-            self.first.clear_poison();
+    fn observed(&self) -> (Option<SemanticBudgetRefusal>, ReuseVerdict) {
+        *self.observed.lock().unwrap_or_else(|poisoned| {
+            self.observed.clear_poison();
             poisoned.into_inner()
         })
     }
+}
+
+/// Run `build` and judge its value by the semantic-ledger refusals recorded
+/// while it ran, on this thread and in work it hands out with its carried
+/// context. Each refusal forwards the ambient cause recorded at that moment;
+/// later resident pressure cannot reclassify it. Use this at a capture whose computation charges a
+/// `SemanticBudget` directly rather than through a [`SemanticRequest`].
+pub fn judge_semantic_refusals<T>(
+    build: impl FnOnce() -> T,
+) -> (Judged<T>, Option<SemanticBudgetRefusal>) {
+    use brokk_bifrost_core::analyzer::carried_context;
+    let capture = Arc::new(SemanticRefusalCapture {
+        observed: Mutex::default(),
+        parent: carried_context::refusal_observer(),
+    });
+    let value = {
+        let _scope = carried_context::push_refusal_observer(Arc::clone(&capture));
+        build()
+    };
+    let (refusal, reuse) = capture.observed();
+    (Judged { value, reuse }, refusal)
 }
 
 #[derive(Debug)]
@@ -472,6 +645,9 @@ pub struct SemanticBudgetScopeSnapshot {
     charged_artifacts: Arc<HashSet<StableDigest>>,
     shared_summary_expansion_limit: Option<usize>,
     lowered: Arc<Mutex<HashSet<StableDigest>>>,
+    /// The request's execution byte budget, carried so child ledgers of this
+    /// scope reserve construction memory from the same request.
+    execution_memory: Option<Arc<ExecutionMemoryBudget>>,
 }
 
 #[derive(Debug)]
@@ -479,6 +655,9 @@ pub struct SemanticBudgetCharge {
     resident: SemanticWork,
     resident_artifacts: Arc<ResidentArtifacts>,
     resident_owners: Arc<ResidentOwners>,
+    raw_memo_fills: Arc<HashSet<u64>>,
+    // Memo receipt identities re-anchored to allocations held in this region.
+    reanchored_owners: Arc<HashMap<usize, usize>>,
     reacquired: Arc<Vec<MemoDependencyGuard>>,
     scope: Arc<SemanticBudgetScope>,
     work: SemanticWork,
@@ -486,6 +665,7 @@ pub struct SemanticBudgetCharge {
     resident_peak: SemanticWork,
     /// The most rows the child itself held at once, apart from any it inherited.
     resident_transient_peak: SemanticWork,
+    used_inherited_components: Arc<HashMap<usize, ResidentComponent>>,
     /// Whether the child was granted room beside its parent's holders, so its
     /// peak must fit on top of the parent's balance when the charge is applied.
     resident_coexists: bool,
@@ -516,78 +696,6 @@ impl fmt::Display for InvalidSemanticBudget {
 
 impl std::error::Error for InvalidSemanticBudget {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SemanticBudgetExceeded {
-    dimension: SemanticBudgetDimension,
-    limit: usize,
-    attempted: usize,
-}
-
-impl SemanticBudgetExceeded {
-    /// Rebuild a recorded exceedance, as the semantic IR row decoder does for
-    /// a stored budget gap or publication outcome.
-    #[doc(hidden)]
-    pub const fn new(dimension: SemanticBudgetDimension, limit: usize, attempted: usize) -> Self {
-        Self {
-            dimension,
-            limit,
-            attempted,
-        }
-    }
-
-    pub const fn dimension(self) -> SemanticBudgetDimension {
-        self.dimension
-    }
-
-    pub const fn limit(self) -> usize {
-        self.limit
-    }
-
-    /// A known minimum for SourceBytes: a capped reader may stop before it
-    /// knows the full source length. Other dimensions report the attempted census.
-    pub const fn attempted(self) -> usize {
-        self.attempted
-    }
-}
-
-impl fmt::Display for SemanticBudgetExceeded {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "semantic resident `{}` (`{}`) {} {}{} against limit {}",
-            self.dimension.public_lane().label(),
-            self.dimension.label(),
-            if matches!(
-                self.dimension,
-                SemanticBudgetDimension::NestedEntries | SemanticBudgetDimension::OwnedTextBytes
-            ) {
-                "peak"
-            } else {
-                "attempted"
-            },
-            if self.dimension == SemanticBudgetDimension::SourceBytes {
-                "at least "
-            } else {
-                ""
-            },
-            self.attempted,
-            self.limit
-        )
-    }
-}
-
-impl std::error::Error for SemanticBudgetExceeded {}
-
-impl From<WorkBudgetShortfall<SemanticBudgetDimension>> for SemanticBudgetExceeded {
-    fn from(shortfall: WorkBudgetShortfall<SemanticBudgetDimension>) -> Self {
-        Self {
-            dimension: shortfall.dimension(),
-            limit: shortfall.limit(),
-            attempted: shortfall.attempted(),
-        }
-    }
-}
-
 fn summary_expansion_count(work: SemanticWork) -> usize {
     work.call_sites
         .saturating_add(work.memory_locations)
@@ -616,6 +724,8 @@ impl SemanticBudget {
             own: ResidentInterval::independent(),
             resident_artifacts: Arc::default(),
             resident_owners: Arc::default(),
+            raw_memo_fills: Arc::default(),
+            reanchored_owners: Arc::default(),
             reacquired: Arc::default(),
             inherited_artifacts: Arc::default(),
             scope: Arc::new(SemanticBudgetScope),
@@ -624,8 +734,223 @@ impl SemanticBudget {
             refusals: Arc::default(),
             refusal_origins: Arc::default(),
             unit_resident_lane: false,
+            speculative: false,
             lowered: Arc::default(),
+            execution_memory: None,
+            lowering_memory: Some(Arc::new(Mutex::new(LoweringMemory::default()))),
         })
+    }
+
+    /// Attach the request's execution byte budget. CFG builders built from
+    /// this budget (or its clones) reserve their construction memory from it,
+    /// and one lowering's finished parts reservations and construction peak
+    /// accumulate in a shared handle that publication releases after the
+    /// retention charge. Returns the budget for chaining.
+    pub fn with_execution_memory(mut self, budget: Arc<ExecutionMemoryBudget>) -> Self {
+        if let Some(existing) = &self.execution_memory {
+            assert!(
+                Arc::ptr_eq(existing, &budget),
+                "re-attaching a different execution memory budget strands held reservations"
+            );
+            return self;
+        }
+        let lowering = self
+            .lowering_memory
+            .as_ref()
+            .expect("every semantic budget has lowering memory");
+        {
+            let lowering = lowering.lock().expect("lowering memory poisoned");
+            assert_eq!(lowering.live, 0, "attach execution memory before lowering");
+        }
+        // Clones without an execution budget may still be used by a separate
+        // producer. Attaching this clone must not change their admission.
+        self.lowering_memory = Some(Arc::new(Mutex::new(LoweringMemory::for_execution(Some(
+            &budget,
+        )))));
+        self.execution_memory = Some(budget);
+        self
+    }
+
+    /// The request's execution byte budget, when attached.
+    pub fn execution_memory(&self) -> Option<&Arc<ExecutionMemoryBudget>> {
+        self.execution_memory.as_ref()
+    }
+
+    /// Reserve a pre-builder or overlapping construction phase against the
+    /// same budget and peak as this artifact's builders.
+    #[doc(hidden)]
+    pub fn construction_reservation(&self) -> ArtifactConstructionReservation {
+        ArtifactConstructionReservation {
+            reservation: super::construction_memory::ConstructionReservation::tracked(
+                self.execution_memory(),
+                self.lowering_memory().cloned(),
+            ),
+        }
+    }
+
+    /// Count a resident construction's canonical bytes without admitting its
+    /// already-owned backing to the live execution budget a second time.
+    #[doc(hidden)]
+    pub fn construction_tracker_only_reservation(&self) -> ArtifactConstructionReservation {
+        ArtifactConstructionReservation {
+            reservation: super::construction_memory::ConstructionReservation::tracked(
+                None,
+                self.lowering_memory().cloned(),
+            ),
+        }
+    }
+
+    /// Observe a preparation's relative high-water mark independently of
+    /// earlier construction, while preserving the outer accumulator.
+    #[doc(hidden)]
+    pub fn construction_peak_scope(&self) -> Result<ConstructionPeakScope, MemoryBudgetExceeded> {
+        let lowering = Arc::clone(
+            self.lowering_memory()
+                .expect("every semantic budget has lowering memory"),
+        );
+        let baseline = lowering.lock().expect("lowering memory poisoned").live;
+        let mut bookkeeping = self.construction_reservation();
+        let bytes =
+            brokk_bifrost_core::allocation_size::conservative_heap_bytes(std::mem::size_of::<
+                ConstructionPeakEntry,
+            >());
+        bookkeeping.reserve(bytes)?;
+        let id = {
+            let mut state = lowering.lock().expect("lowering memory poisoned");
+            let id = state.next_peak_scope;
+            state.next_peak_scope =
+                state
+                    .next_peak_scope
+                    .checked_add(1)
+                    .ok_or(MemoryBudgetExceeded {
+                        scope:
+                            brokk_bifrost_core::execution_memory_budget::MemoryBudgetScope::Request,
+                        attempted_bytes: usize::MAX,
+                        live_bytes: state.live,
+                        capacity_bytes: usize::MAX,
+                    })?;
+            let initial_peak = state.live.saturating_sub(baseline);
+            let next = state.peak_scopes.take();
+            state.peak_scopes = Some(Box::new(ConstructionPeakEntry {
+                id,
+                baseline,
+                peak: initial_peak,
+                next,
+            }));
+            id
+        };
+        Ok(ConstructionPeakScope {
+            lowering,
+            id,
+            baseline,
+            bookkeeping,
+            active: true,
+        })
+    }
+
+    /// Release only this producer's finished parts on every abandoned path.
+    #[doc(hidden)]
+    pub fn construction_scope(&self) -> ArtifactConstructionScope {
+        let lowering = Arc::clone(
+            self.lowering_memory()
+                .expect("every semantic budget has lowering memory"),
+        );
+        let baseline = lowering
+            .lock()
+            .expect("lowering memory poisoned")
+            .held_parts_bytes();
+        ArtifactConstructionScope {
+            lowering,
+            baseline,
+            execution: self.execution_memory().cloned(),
+        }
+    }
+
+    /// Keep a staged row ledger on the same construction accumulator and
+    /// execution budget as the producer whose parts it will validate.
+    pub(crate) fn share_construction_from(&mut self, source: &Self) {
+        if let (Some(current), Some(incoming)) = (&self.lowering_memory, &source.lowering_memory) {
+            if Arc::ptr_eq(current, incoming) {
+                return;
+            }
+            assert_eq!(
+                current.lock().expect("lowering memory poisoned").live,
+                0,
+                "cannot replace live construction reservations"
+            );
+        }
+        self.execution_memory = source.execution_memory.clone();
+        self.lowering_memory = source.lowering_memory.clone();
+    }
+
+    /// Transfer a pre-decode admission into this lowering's publication guard.
+    #[doc(hidden)]
+    pub fn adopt_decode_reservation(
+        &self,
+        reservation: brokk_bifrost_core::execution_memory_budget::MemoryReservation,
+    ) -> Result<(), MemoryBudgetExceeded> {
+        let mut lowering = self
+            .lowering_memory
+            .as_ref()
+            .expect("every semantic budget has lowering memory")
+            .lock()
+            .expect("lowering memory poisoned");
+        assert_eq!(
+            lowering.held_parts_bytes(),
+            0,
+            "a decode has one publication guard"
+        );
+        let bytes = reservation.bytes();
+        lowering.add_live(bytes).inspect_err(|failure| {
+            // dual-write: failure
+            brokk_bifrost_core::analyzer::carried_context::mark_budget_refusal();
+            debug_assert_eq!(
+                failure.reuse_verdict(),
+                ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+            );
+        })?;
+        lowering.parts.absorb_admitted(reservation);
+        Ok(())
+    }
+
+    /// The SQLite decode guard already includes the recorded cold peak.
+    /// If a newly computed validation bound exceeds it, grow that guard in
+    /// place instead of adding a second charge for the same allocations.
+    pub(crate) fn ensure_decode_reservation(
+        &self,
+        bytes: usize,
+    ) -> Result<(), MemoryBudgetExceeded> {
+        let mut lowering = self
+            .lowering_memory()
+            .expect("every semantic budget has lowering memory")
+            .lock()
+            .expect("lowering memory poisoned");
+        let target = lowering.held_parts_bytes().max(bytes);
+        lowering.resize_parts(target).inspect_err(|failure| {
+            // dual-write: failure
+            brokk_bifrost_core::analyzer::carried_context::mark_budget_refusal();
+            debug_assert_eq!(
+                failure.reuse_verdict(),
+                ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+            );
+        })
+    }
+
+    /// Release decode admission when publication returned without an artifact.
+    #[doc(hidden)]
+    pub fn release_decode_reservation(&self) {
+        self.lowering_memory
+            .as_ref()
+            .expect("every semantic budget has lowering memory")
+            .lock()
+            .expect("lowering memory poisoned")
+            .release_parts();
+    }
+
+    /// The shared lowering-memory accumulator, on every budget. Clones share it.
+    #[doc(hidden)]
+    pub fn lowering_memory(&self) -> Option<&Arc<Mutex<LoweringMemory>>> {
+        self.lowering_memory.as_ref()
     }
 
     /// Share one cap across call-site, memory-location, and capture rows.
@@ -701,11 +1026,7 @@ impl SemanticBudget {
     pub fn resident(&self) -> SemanticWork {
         self.retire_expired_reacquisitions();
         let mut used = self.ledger.used();
-        for (artifact, work) in self.resident_artifacts.values() {
-            if !artifact.has_consumer() {
-                used = used.saturating_sub(*work);
-            }
-        }
+        used = used.saturating_sub(self.resident_artifacts.expired_census());
         for (source, work) in self.resident_owners.values() {
             if source.strong_count() == 0 {
                 used = used.saturating_sub(*work);
@@ -721,12 +1042,7 @@ impl SemanticBudget {
     /// of live cache or source owners.
     pub fn resident_census(&self) -> ResidentCensus {
         self.retire_expired_reacquisitions();
-        let mut live_artifacts = SemanticWork::default();
-        for (artifact, work) in self.resident_artifacts.values() {
-            if artifact.has_consumer() {
-                live_artifacts = live_artifacts.conservative_add(*work);
-            }
-        }
+        let live_artifacts = self.resident_artifacts.live_total();
         let mut live_owners = SemanticWork::default();
         for (owner, work) in self.resident_owners.values() {
             if owner.strong_count() > 0 {
@@ -751,6 +1067,8 @@ impl SemanticBudget {
         self.ledger = self.ledger.with_used(used);
         self.resident_artifacts = Arc::default();
         self.resident_owners = Arc::default();
+        self.raw_memo_fills = Arc::default();
+        self.reanchored_owners = Arc::default();
         self.reacquired = Arc::default();
         self.inherited_artifacts = Arc::default();
         // Nothing inherited is left to count on.
@@ -764,45 +1082,51 @@ impl SemanticBudget {
     /// while the owning file and live root/window consumers stay admitted.
     pub fn release_transient_residency(&mut self) {
         self.reconcile_residency();
-        let retained = self
-            .resident_artifacts
-            .values()
-            .fold(SemanticWork::default(), |total, (_, work)| {
-                total.conservative_add(*work)
-            });
+        let retained = self.resident_artifacts.total();
         let retained = self
             .resident_owners
             .values()
             .fold(retained, |sum, (_, work)| sum.conservative_add(*work));
         self.ledger = self.ledger.with_used(retained);
+        self.raw_memo_fills = Arc::default();
     }
 
     /// A closed query window refunds only allocations it did not promote
     /// into the caller's bounded lease continuation.
     pub fn release_unleased_artifacts(&mut self, leases: &SemanticArtifactLeaseChild) {
         self.reconcile_residency();
-        let mut used = self.ledger.used();
-        let mut refunded_artifacts = SemanticWork::default();
-        Arc::make_mut(&mut self.resident_artifacts).retain(|_, (allocation, work)| {
-            if allocation
-                .upgrade()
-                .is_some_and(|artifact| leases.contains_exact(&artifact))
-            {
-                return true;
-            }
-            assert!(
-                SemanticBudgetDimension::ALL
-                    .iter()
-                    .all(|dimension| work.get(*dimension) <= used.get(*dimension))
+        let used = self.ledger.used();
+        let unleased: Vec<_> = self
+            .resident_artifacts
+            .iter()
+            .filter_map(|(key, (allocation, _))| {
+                (!allocation
+                    .upgrade()
+                    .is_some_and(|artifact| leases.contains_exact(&artifact)))
+                .then_some(*key)
+            })
+            .collect();
+        let mut retired = RetiredComponents::default();
+        for key in unleased {
+            retired.append(
+                Arc::make_mut(&mut self.resident_artifacts)
+                    .remove(&key)
+                    .expect("entry exists"),
             );
-            used = used.saturating_sub(*work);
-            refunded_artifacts = refunded_artifacts.saturating_add(*work);
-            false
-        });
+        }
+        let refunded_artifacts = retired.census;
+        assert!(
+            SemanticBudgetDimension::ALL
+                .iter()
+                .all(|dimension| { refunded_artifacts.get(*dimension) <= used.get(*dimension) })
+        );
         // Prepared sessions and cached results have their own holders. A
         // pooled source has no active session token after return, so its
         // admission is refunded independently of pool occupancy.
-        self.ledger = self.ledger.with_used(used);
+        self.ledger = self
+            .ledger
+            .with_used(used.saturating_sub(refunded_artifacts));
+        self.note_retired_artifact_components(&retired.components);
         self.refund_artifact_grants(refunded_artifacts);
     }
 
@@ -811,13 +1135,10 @@ impl SemanticBudget {
     pub fn release_artifact_allocation(&mut self, artifact: &Arc<SemanticArtifact>) {
         self.reconcile_residency();
         let key = (artifact.key().fingerprint(), Arc::as_ptr(artifact) as usize);
-        if Arc::make_mut(&mut self.resident_artifacts)
-            .remove(&key)
-            .is_none()
-        {
+        let Some(retired) = Arc::make_mut(&mut self.resident_artifacts).remove(&key) else {
             return;
-        }
-        let work = artifact.work();
+        };
+        let work = retired.census;
         let used = self.ledger.used();
         assert!(
             SemanticBudgetDimension::ALL
@@ -825,19 +1146,110 @@ impl SemanticBudget {
                 .all(|dimension| work.get(*dimension) <= used.get(*dimension))
         );
         self.ledger = self.ledger.with_used(used.saturating_sub(work));
+        self.note_retired_artifact_components(&retired.components);
         self.refund_artifact_grants(work);
     }
 
     /// Associate admitted census with its allocation without pinning it.
     #[doc(hidden)]
     pub fn track_resident_artifact(&mut self, artifact: &Arc<SemanticArtifact>) {
+        if self
+            .resident_artifacts
+            .contains_key(&(artifact.key().fingerprint(), Arc::as_ptr(artifact) as usize))
+        {
+            return;
+        }
+        let resident = ResidentArtifact::new(artifact);
+        self.record_inherited_components(&resident);
         Arc::make_mut(&mut self.resident_artifacts).insert(
             (artifact.key().fingerprint(), Arc::as_ptr(artifact) as usize),
-            (ResidentArtifact::new(artifact), artifact.work()),
+            (resident, artifact.work()),
         );
     }
 
-    /// Release a temporary source admission after lowering.
+    /// Admit and register one holder against the same reconciled component set.
+    #[track_caller]
+    fn admit_tracked_holder(
+        &mut self,
+        key: ResidentArtifactKey,
+        artifact: ResidentArtifact,
+        full_work: SemanticWork,
+        pre_admitted: SemanticWork,
+        kind: TrackedArtifactAdmission,
+    ) -> Result<(), SemanticBudgetExceeded> {
+        let mut staged = self.clone();
+        let holders: Vec<_> = staged
+            .resident_artifacts
+            .values()
+            .filter_map(|(owner, _)| owner.consumer())
+            .collect();
+        let pinned: HashSet<_> = holders
+            .iter()
+            .map(|holder| Arc::as_ptr(holder) as usize)
+            .collect();
+        staged.reconcile_residency_with(|owner| {
+            pinned.contains(&(owner.allocation.as_ptr() as usize))
+        });
+        let marginal = staged.resident_artifacts.marginal(&artifact);
+        assert!(
+            SemanticBudgetDimension::ALL
+                .iter()
+                .all(|dimension| pre_admitted.get(*dimension) <= marginal.get(*dimension))
+        );
+        let work = marginal.saturating_sub(pre_admitted);
+        if matches!(kind, TrackedArtifactAdmission::MemoDependency) {
+            staged.check_admission_without_recording(work)?;
+        }
+        staged.grant_artifact_rows(work);
+        staged.require_room(work)?;
+        staged.charge_resident_checked(work)?;
+        if matches!(kind, TrackedArtifactAdmission::Performed) {
+            staged.cumulative = staged.cumulative.saturating_add(work);
+            staged.performed = staged.performed.saturating_add(work);
+        }
+        if matches!(
+            kind,
+            TrackedArtifactAdmission::Performed | TrackedArtifactAdmission::Resident
+        ) {
+            staged.record_inherited_components(&artifact);
+        }
+        // Commit before registering: replacing `self` drops its share of the
+        // registry, so the insertion below copies it only when a snapshot
+        // still holds it. Registration cannot fail.
+        *self = staged;
+        Arc::make_mut(&mut self.resident_artifacts).insert(key, (artifact, full_work));
+        drop(holders);
+        Ok(())
+    }
+
+    pub(crate) fn admit_guarded_base(
+        &mut self,
+        base: &Arc<crate::analyzer::semantic::ir::ArtifactBase>,
+        extra: SemanticWork,
+    ) -> Result<(), SemanticBudgetExceeded> {
+        self.reconcile_residency();
+        let key = Arc::as_ptr(base) as usize;
+        let work = if self.resident_artifacts.has_component(key) {
+            extra
+        } else {
+            extra.conservative_add(base.base_work())
+        };
+        self.admit_artifact_rows(work)
+    }
+
+    pub(crate) fn admit_projection_base(
+        &mut self,
+        base: &Arc<SemanticArtifact>,
+        extra: SemanticWork,
+    ) -> Result<(), SemanticBudgetExceeded> {
+        self.reconcile_residency();
+        let holder = ResidentArtifact::new(base);
+        self.admit_artifact_rows(extra.conservative_add(self.resident_artifacts.marginal(&holder)))
+    }
+
+    /// Release a caller's own explicit temporary or replaceable admission.
+    /// Memo-fill raw rows are released by their enclosing scratch or region
+    /// scope, not by passing their census here.
     pub fn release_admission(&mut self, work: SemanticWork) {
         if work == SemanticWork::default() {
             return;
@@ -868,14 +1280,18 @@ impl SemanticBudget {
     /// Use this where the stretch has early exits that a closure cannot span;
     /// otherwise use [`Self::with_temporary_admissions`].
     pub fn scratch_mark(&self) -> ScratchMark {
-        ScratchMark(self.raw_resident())
+        ScratchMark {
+            resident: self.raw_resident(),
+            raw_memo_fills: Arc::clone(&self.raw_memo_fills),
+        }
     }
 
     /// Refund the unowned admissions made since `mark`. Performed work,
     /// cumulative counters, peaks and the census of registered holders stay.
     pub fn release_scratch_since(&mut self, mark: &ScratchMark) {
-        let scratch = self.raw_resident().saturating_sub(mark.0);
+        let scratch = self.raw_resident().saturating_sub(mark.resident);
         self.release_admission(scratch);
+        self.raw_memo_fills = Arc::clone(&mark.raw_memo_fills);
     }
 
     /// Bind retained prepared source to the session that owns it. Weak tokens
@@ -964,7 +1380,31 @@ impl SemanticBudget {
         if let Some((receipt, _)) =
             Arc::make_mut(&mut self.resident_owners).get_mut(&(Arc::as_ptr(owner) as usize))
         {
-            receipt.source = Some(key);
+            receipt.dependency = Some(MemoOwnerDependency::Source(key));
+        }
+    }
+
+    /// Attach the exact projection contents to an already-admitted owner.
+    #[doc(hidden)]
+    pub fn record_payload_projection_reacquisition<T: Send + Sync + 'static>(
+        &mut self,
+        owner: &Arc<T>,
+        procedure: crate::analyzer::semantic::DurableProcedureKey,
+        digest: StableDigest,
+        artifacts: impl Into<Arc<Vec<Weak<SemanticArtifact>>>>,
+        arenas: impl Into<Arc<Vec<Weak<crate::analyzer::semantic::OracleRelationArena>>>>,
+        provenance: impl Into<Arc<Vec<StableDigest>>>,
+    ) {
+        if let Some((receipt, _)) =
+            Arc::make_mut(&mut self.resident_owners).get_mut(&(Arc::as_ptr(owner) as usize))
+        {
+            receipt.dependency = Some(MemoOwnerDependency::PayloadProjection {
+                procedure,
+                digest,
+                artifacts: artifacts.into(),
+                arenas: arenas.into(),
+                provenance: provenance.into(),
+            });
         }
     }
 
@@ -984,6 +1424,10 @@ impl SemanticBudget {
     }
 
     fn reconcile_residency(&mut self) {
+        self.reconcile_residency_with(|owner| owner.has_consumer());
+    }
+
+    fn reconcile_residency_with(&mut self, mut is_live: impl FnMut(&ResidentArtifact) -> bool) {
         // A prepared source stops coexisting with the region when its cold
         // provider drops the sessions. Retire the real allocation before the
         // ordinary weak registry computes its refund.
@@ -999,13 +1443,22 @@ impl SemanticBudget {
             |owner| owner.strong_count() > 0,
             |key, census| expired_owners.push((*key, *census)),
         );
-        let mut expired_artifacts = Vec::new();
-        let refunded_artifacts = refund_expired_residents_noting(
-            Arc::make_mut(&mut self.resident_artifacts),
-            &mut resident,
-            ResidentArtifact::has_consumer,
-            |key, census| expired_artifacts.push((*key, *census)),
-        );
+        self.prune_reanchored_owners();
+        let expired_keys: Vec<_> = self
+            .resident_artifacts
+            .iter()
+            .filter_map(|(key, (owner, _))| (!is_live(owner)).then_some(*key))
+            .collect();
+        let mut refunded_artifacts = SemanticWork::default();
+        let mut retired_components = Vec::new();
+        for key in expired_keys {
+            let retired = Arc::make_mut(&mut self.resident_artifacts)
+                .remove(&key)
+                .expect("entry exists");
+            resident = resident.saturating_sub(retired.census);
+            refunded_artifacts = refunded_artifacts.conservative_add(retired.census);
+            retired_components.extend(retired.components);
+        }
         self.ledger = self.ledger.with_used(resident);
         // Rows an interval inherited are no longer there to count on.
         for (key, census) in &expired_owners {
@@ -1014,13 +1467,39 @@ impl SemanticBudget {
                 observer.resident.owner_expired(key, *census);
             }
         }
-        for (key, census) in &expired_artifacts {
-            self.own.artifact_expired(key, *census);
+        self.note_retired_artifact_components(&retired_components);
+        self.refund_artifact_grants(refunded_artifacts);
+    }
+
+    fn note_retired_artifact_components(&mut self, retired: &[ResidentComponent]) {
+        for component in retired {
+            self.own
+                .artifact_component_expired(component.key(), component.census);
             for observer in &mut self.replay_observers {
-                observer.resident.artifact_expired(key, *census);
+                observer
+                    .resident
+                    .artifact_component_expired(component.key(), component.census);
             }
         }
-        self.refund_artifact_grants(refunded_artifacts);
+    }
+
+    fn prune_reanchored_owners(&mut self) {
+        let live = |resident_owners: &ResidentOwners, target: &usize| {
+            resident_owners
+                .get(target)
+                .is_some_and(|(owner, _)| owner.strong_count() > 0)
+        };
+        // Keep the map shared with speculative copies unless a target died.
+        if self.reanchored_owners.is_empty()
+            || self
+                .reanchored_owners
+                .values()
+                .all(|target| live(&self.resident_owners, target))
+        {
+            return;
+        }
+        Arc::make_mut(&mut self.reanchored_owners)
+            .retain(|_, target| live(&self.resident_owners, target));
     }
 
     fn refund_artifact_grants(&mut self, work: SemanticWork) {
@@ -1193,15 +1672,14 @@ impl SemanticBudget {
                 }
             };
         }
+        if self.speculative {
+            return refusal;
+        }
         let refused = BudgetRefused::record::<SemanticWork>();
-        debug_assert_eq!(
-            refused.reuse_verdict(),
-            ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
-        );
         if let Some(capture) = brokk_bifrost_core::analyzer::carried_context::refusal_observer::<
             SemanticRefusalCapture,
         >() {
-            capture.record(refusal);
+            capture.record(refusal, refused.reuse_verdict());
         }
         refusal
     }
@@ -1256,11 +1734,7 @@ impl SemanticBudget {
             SemanticBudgetDimension::Captures
         };
         self.note_refusal_origin(SemanticRefusalOrigin::Other);
-        Err(SemanticBudgetExceeded {
-            dimension,
-            limit,
-            attempted,
-        })
+        Err(SemanticBudgetExceeded::new(dimension, limit, attempted))
     }
 
     /// Admit retained rows or source; a failed admission leaves the budget unchanged
@@ -1287,17 +1761,6 @@ impl SemanticBudget {
         Ok(())
     }
 
-    fn admit_resident_artifact_rows(
-        &mut self,
-        work: SemanticWork,
-    ) -> Result<(), SemanticBudgetExceeded> {
-        let mut staged = self.clone();
-        staged.grant_artifact_rows(work);
-        staged.admit_resident(work)?;
-        *self = staged;
-        Ok(())
-    }
-
     /// Admit a census that is held but not performed: a source snapshot is
     /// retained for later calls, and its read and parse are charged as work
     /// where they happen. Holding it is cumulative telemetry, not another
@@ -1319,9 +1782,17 @@ impl SemanticBudget {
     /// cumulative counters alone.
     #[track_caller]
     fn admit_resident(&mut self, work: SemanticWork) -> Result<(), SemanticBudgetExceeded> {
-        let site = std::panic::Location::caller();
         self.require_room(work)?;
         self.reconcile_residency();
+        self.charge_resident_checked(work)
+    }
+
+    #[track_caller]
+    fn charge_resident_checked(
+        &mut self,
+        work: SemanticWork,
+    ) -> Result<(), SemanticBudgetExceeded> {
+        let site = std::panic::Location::caller();
         self.ledger
             .charge_without_recording(work)
             .map_err(|shortfall| {
@@ -1412,6 +1883,7 @@ impl SemanticBudget {
         let mut unit = Self::new_child(self.limits(), &self.scope_snapshot());
         unit.refusal_origins = Arc::default();
         unit.unit_resident_lane = true;
+        unit.resident_artifacts = Arc::default();
         unit.inherited_artifacts = Arc::default();
         unit.shared_summary_expansion_limit = self.shared_summary_expansion_limit;
         unit
@@ -1457,6 +1929,18 @@ impl SemanticBudget {
     }
 
     pub fn replay_snapshot(&mut self) -> SemanticBudgetReplaySnapshot {
+        #[cfg(any(test, feature = "test-support"))]
+        REPLAY_SNAPSHOT_TEST_COUNTS.with(|counts| {
+            let (snapshots, copies) = counts.get();
+            let owners_copy =
+                !self.resident_owners.is_empty() && Arc::strong_count(&self.resident_owners) > 1;
+            let artifacts_copy = !self.resident_artifacts.is_empty()
+                && Arc::strong_count(&self.resident_artifacts) > 1;
+            counts.set((
+                snapshots + 1,
+                copies + usize::from(owners_copy) + usize::from(artifacts_copy),
+            ));
+        });
         self.replay_observers
             .retain(|observer| observer.owner.strong_count() > 0);
         self.reconcile_residency();
@@ -1483,6 +1967,20 @@ impl SemanticBudget {
         }
     }
 
+    /// Test-only counts of replay snapshots and nonempty registry copies caused
+    /// by their initial reconciliation, scoped to the calling thread.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn replay_snapshot_test_counts(reset: bool) -> (usize, usize) {
+        REPLAY_SNAPSHOT_TEST_COUNTS.with(|counts| {
+            let result = counts.get();
+            if reset {
+                counts.set((0, 0));
+            }
+            result
+        })
+    }
+
     /// Capture the cold fill's live dependencies and its scratch bound.
     /// The returned holder pays its own census through the ordinary replay.
     pub fn memo_admission_since<T: Send + Sync + 'static>(
@@ -1495,17 +1993,29 @@ impl SemanticBudget {
             .owner
             .lock()
             .expect("memo dependency receipt poisoned");
-        let mut owners = (*self.resident_owners).clone();
-        owners.remove(&(Arc::as_ptr(returned_holder) as usize));
-        owners.retain(|key, (owner, _)| {
-            owner.strong_count() > 0
-                && (!before.owners.contains_key(key) || touched.owners.contains(key))
-        });
-        let mut artifacts = (*self.resident_artifacts).clone();
-        artifacts.retain(|key, (artifact, _)| {
-            artifact.has_consumer()
-                && (!before.artifacts.contains_key(key) || touched.artifacts.contains(key))
-        });
+        let holder_key = Arc::as_ptr(returned_holder) as usize;
+        let owners: ResidentOwners = self
+            .resident_owners
+            .iter()
+            .filter(|(key, (owner, _))| {
+                **key != holder_key
+                    && (!before.owners.contains_key(key) || touched.owners.contains(key))
+                    && owner.strong_count() > 0
+            })
+            .map(|(key, value)| (*key, value.clone()))
+            .collect();
+        let mut artifacts = ResidentArtifacts::default();
+        artifacts.extend(
+            self.resident_artifacts
+                .iter()
+                .filter(|(key, (artifact, _))| {
+                    (!before.artifacts.contains_key(key) || touched.artifacts.contains(key))
+                        && artifact.has_consumer()
+                })
+                .map(|(key, value)| (*key, value.clone())),
+        );
+        // Borrowed dependencies are carried by inherited_components; this
+        // registry is only iterated for its artifact descriptors during replay.
         // An inherited dependency that expired inside the interval was part
         // of the cold fill too. Its census was excluded from the interval's
         // baseline-relative peak; conservatively restore it as transient room.
@@ -1518,9 +2028,16 @@ impl SemanticBudget {
                 transient_peak = transient_peak.conservative_add(*census);
             }
         }
-        for (key, (_, census)) in before.artifacts.iter() {
+        let mut missing_components = HashSet::new();
+        for (key, (artifact, _)) in before.artifacts.iter() {
             if touched.artifacts.contains(key) && !artifacts.contains_key(key) {
-                transient_peak = transient_peak.conservative_add(*census);
+                for component in &artifact.components {
+                    if !artifacts.components.contains_key(&component.key())
+                        && missing_components.insert(component.key())
+                    {
+                        transient_peak = transient_peak.conservative_add(component.census);
+                    }
+                }
             }
         }
         let acquired_owners = owners
@@ -1528,18 +2045,124 @@ impl SemanticBudget {
             .filter(|key| !before.owners.contains_key(key))
             .copied()
             .collect();
-        let acquired_artifacts = artifacts
+        let acquired_artifacts: HashSet<_> = artifacts
             .keys()
             .filter(|key| !before.artifacts.contains_key(key))
             .copied()
+            .collect();
+        // Released inherited components already restored to the scalar peak
+        // must not also enter the missing-component replay check.
+        let inherited_components = touched
+            .inherited_components
+            .iter()
+            .filter(|(key, _)| !missing_components.contains(key))
+            .map(|(key, component)| (*key, component.clone()))
             .collect();
         SemanticMemoAdmission {
             acquired_owners,
             acquired_artifacts,
             owners,
             artifacts,
+            inherited_components,
             transient_peak,
         }
+    }
+
+    /// Capture work, dependencies and unregistered rows left by a memo fill.
+    pub fn capture_memo_fill(&self, before: &SemanticBudgetReplaySnapshot) -> SemanticMemoFill {
+        let mut work = self.replay_since(before);
+        work.retained = self.raw_resident().saturating_sub(before.raw_resident);
+        work.resident_peak = SemanticWork::default();
+        SemanticMemoFill {
+            id: NEXT_MEMO_FILL_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("memo fill identity exhausted"),
+            admission: self.memo_admission_since(before, &Arc::new(())),
+            work,
+        }
+    }
+
+    /// Record a cold fill whose raw rows are already in this ledger.
+    #[doc(hidden)]
+    pub fn mark_memo_fill(&mut self, fill: &SemanticMemoFill) {
+        if fill.work.retained != SemanticWork::default() {
+            Arc::make_mut(&mut self.raw_memo_fills).insert(fill.id);
+        }
+    }
+
+    /// A private copy for an admission that may be rejected. Everything a
+    /// failed admission writes to state shared with this budget (the refusal
+    /// state and origins) goes to the copy, and it emits no refusal
+    /// observation, so a miss leaves no trace. Hand the shared state back with
+    /// [`Self::commit_probe`] only when the probe is accepted.
+    pub fn speculative(&self) -> Self {
+        Self {
+            refusals: Arc::default(),
+            refusal_origins: Arc::default(),
+            speculative: true,
+            ..self.clone()
+        }
+    }
+
+    /// Accept a probe made by [`Self::speculative`]: take its budget and keep
+    /// this budget's own shared refusal state.
+    pub fn commit_probe(&mut self, probe: Self) {
+        *self = Self {
+            refusals: Arc::clone(&self.refusals),
+            refusal_origins: Arc::clone(&self.refusal_origins),
+            speculative: self.speculative,
+            ..probe
+        };
+    }
+
+    /// Restore a fill transactionally. A rejected probe is a cache miss, not a
+    /// stop, and every step is fallible: another policy can pin a cached
+    /// artifact between the dependency admission and the replay, which changes
+    /// the resident balance the replay lands on.
+    #[track_caller]
+    pub fn replay_memo_fill_with(
+        &mut self,
+        fill: &SemanticMemoFill,
+        reacquirer: Option<&dyn MemoDependencyReacquirer>,
+    ) -> Result<(), SemanticMemoAdmissionMiss> {
+        self.stage_memo_fill_with(fill, reacquirer)?.commit();
+        Ok(())
+    }
+
+    /// Stage a memo fill until the caller has completed its own hit checks.
+    /// Dropping the guard leaves the caller's ledger and dependency observers
+    /// unchanged; committing it publishes both together.
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn stage_memo_fill_with<'budget, 'fill>(
+        &'budget mut self,
+        fill: &'fill SemanticMemoFill,
+        reacquirer: Option<&dyn MemoDependencyReacquirer>,
+    ) -> Result<StagedSemanticMemoFill<'budget, 'fill>, SemanticMemoAdmissionMiss> {
+        let mut staged = self.speculative();
+        let already_paid = staged.raw_memo_fills.contains(&fill.id);
+        let peak = if already_paid {
+            SemanticWork::default()
+        } else {
+            fill.admission.transient_peak
+        };
+        let touched_owners = staged.admit_memo_hit_untouched(&fill.admission, reacquirer, peak)?;
+        #[cfg(test)]
+        run_memo_hit_hook();
+        // A paid fill's rows and work are already in this balance; the repeat
+        // lookup admits its dependencies and replays nothing else.
+        if !already_paid {
+            staged
+                .replay_continuation(fill.work)
+                .map_err(SemanticMemoAdmissionMiss::Residency)?;
+        }
+        Ok(StagedSemanticMemoFill {
+            target: self,
+            staged,
+            admission: &fill.admission,
+            touched_owners,
+            newly_paid: (!already_paid).then_some(fill),
+        })
     }
 
     /// Speculative hit admission. A miss must recompute without recording a
@@ -1564,35 +2187,99 @@ impl SemanticBudget {
         admission: &SemanticMemoAdmission,
         reacquirer: Option<&dyn MemoDependencyReacquirer>,
     ) -> Result<(), SemanticMemoAdmissionMiss> {
+        let touched_owners =
+            self.admit_memo_hit_untouched(admission, reacquirer, admission.transient_peak)?;
+        self.touch_memo_dependencies(admission, &touched_owners);
+        Ok(())
+    }
+
+    /// Admit a hit's dependencies without telling the open measurement
+    /// intervals, so a caller that can still reject the hit touches them only
+    /// once it commits.
+    #[track_caller]
+    fn admit_memo_hit_untouched(
+        &mut self,
+        admission: &SemanticMemoAdmission,
+        reacquirer: Option<&dyn MemoDependencyReacquirer>,
+        transient_peak: SemanticWork,
+    ) -> Result<Vec<usize>, SemanticMemoAdmissionMiss> {
         let site = std::panic::Location::caller();
-        let mut probe = Self {
-            refusal_origins: Arc::default(),
-            ..self.clone()
-        };
-        probe.reconcile_residency();
+        let mut probe = self.speculative();
+        // Pin live consumers before reconciliation, and keep them pinned until
+        // all marginal admissions and registrations have completed.
+        let mut artifact_holders: Vec<_> = probe
+            .resident_artifacts
+            .values()
+            .filter_map(|(owner, _)| owner.consumer())
+            .collect();
+        let pinned: HashSet<_> = artifact_holders
+            .iter()
+            .map(|artifact| Arc::as_ptr(artifact) as usize)
+            .collect();
+        probe.reconcile_residency_with(|owner| {
+            pinned.contains(&(owner.allocation.as_ptr() as usize))
+        });
         let mut acquired_owners = Vec::new();
         let mut acquired_artifacts = Vec::new();
+        let mut reanchored_owners = Vec::new();
+        let mut touched_owners = Vec::new();
         for (key, (owner, census)) in &admission.owners {
             if probe.resident_owners.contains_key(key) {
+                touched_owners.push(*key);
                 continue;
             }
+            if let Some(target) = probe.reanchored_owners.get(key).copied() {
+                if probe
+                    .resident_owners
+                    .get(&target)
+                    .is_some_and(|(live, held)| {
+                        held == census
+                            && live.strong_count() > 0
+                            && match (&owner.dependency, &live.dependency) {
+                                (
+                                    Some(MemoOwnerDependency::Source(expected)),
+                                    Some(MemoOwnerDependency::Source(actual)),
+                                ) => expected == actual,
+                                (Some(expected), Some(actual)) => expected.same_projection(actual),
+                                _ => false,
+                            }
+                    })
+                {
+                    touched_owners.push(target);
+                    continue;
+                }
+                Arc::make_mut(&mut probe.reanchored_owners).remove(key);
+            }
             let mut owner = owner.clone();
+            let mut resident_key = *key;
             if owner.upgrade().is_none() {
-                let source = owner
-                    .source
+                let dependency = owner
+                    .dependency
                     .as_ref()
                     .ok_or(SemanticMemoAdmissionMiss::MissingDependency)?;
                 let guard = reacquirer.ok_or(SemanticMemoAdmissionMiss::MissingDependency)?;
-                let guard = match source.acquisition {
-                    MemoSourceAcquisition::Admit => {
-                        guard.admit_source(source, probe.limits().source_bytes)
-                    }
-                    MemoSourceAcquisition::Hold => {
-                        guard.hold_source(source, probe.limits().source_bytes)
-                    }
-                    MemoSourceAcquisition::Readmit => {
-                        guard.readmit_source(source, probe.limits().source_bytes)
-                    }
+                let guard = match dependency {
+                    MemoOwnerDependency::Source(source) => match source.acquisition {
+                        MemoSourceAcquisition::Admit => {
+                            guard.admit_source(source, probe.limits().source_bytes)
+                        }
+                        MemoSourceAcquisition::Hold => {
+                            guard.hold_source(source, probe.limits().source_bytes)
+                        }
+                        MemoSourceAcquisition::Readmit => {
+                            guard.readmit_source(source, probe.limits().source_bytes)
+                        }
+                    },
+                    MemoOwnerDependency::PayloadProjection {
+                        procedure,
+                        artifacts,
+                        ..
+                    } => guard.resident_payload_projection(
+                        procedure,
+                        artifacts
+                            .first()
+                            .ok_or(SemanticMemoAdmissionMiss::MissingDependency)?,
+                    ),
                 }
                 .map_err(|_| SemanticMemoAdmissionMiss::MissingDependency)?;
                 if guard.census != *census {
@@ -1601,11 +2288,41 @@ impl SemanticBudget {
                 let allocation = guard
                     .allocation()
                     .ok_or(SemanticMemoAdmissionMiss::MissingDependency)?;
+                resident_key = Arc::as_ptr(&allocation).cast::<()>() as usize;
+                if probe
+                    .resident_owners
+                    .get(&resident_key)
+                    .is_some_and(|(_, held)| held != census)
+                {
+                    return Err(SemanticMemoAdmissionMiss::MissingDependency);
+                }
+                let already_resident = probe
+                    .resident_owners
+                    .get(&resident_key)
+                    .is_some_and(|(_, held)| held == census);
+                if matches!(dependency, MemoOwnerDependency::PayloadProjection { .. })
+                    && (!already_resident
+                        || !probe
+                            .resident_owners
+                            .get(&resident_key)
+                            .and_then(|(receipt, _)| receipt.dependency.as_ref())
+                            .is_some_and(|resident| dependency.same_projection(resident)))
+                {
+                    return Err(SemanticMemoAdmissionMiss::MissingDependency);
+                }
+                if resident_key != *key {
+                    reanchored_owners.push((*key, resident_key));
+                }
+                if already_resident {
+                    touched_owners.push(resident_key);
+                    continue;
+                }
                 owner.allocation = Arc::downgrade(&allocation);
                 probe.pin_reacquired(guard);
             }
+            touched_owners.push(resident_key);
             if admission.acquired_owners.contains(key) {
-                acquired_owners.push((*key, owner.clone(), *census));
+                acquired_owners.push((resident_key, owner.clone(), *census));
                 continue;
             }
             probe
@@ -1613,8 +2330,9 @@ impl SemanticBudget {
                 .map_err(SemanticMemoAdmissionMiss::Residency)?;
             probe
                 .admit_resident(*census)
-                .expect("prechecked owner admission");
-            Arc::make_mut(&mut probe.resident_owners).insert(*key, (owner.clone(), *census));
+                .map_err(SemanticMemoAdmissionMiss::Residency)?;
+            Arc::make_mut(&mut probe.resident_owners)
+                .insert(resident_key, (owner.clone(), *census));
         }
         for (key, (artifact, census)) in &admission.artifacts {
             if probe.resident_artifacts.contains_key(key) {
@@ -1624,7 +2342,9 @@ impl SemanticBudget {
             // only while a real consumer keeps the allocation resident. A
             // cache-only allocation needs cold acquisition to own its lifetime.
             let mut artifact = artifact.clone();
-            if artifact.consumer().is_none() {
+            if let Some(holder) = artifact.consumer() {
+                artifact_holders.push(holder);
+            } else {
                 let live = reacquirer
                     .ok_or(SemanticMemoAdmissionMiss::MissingDependency)?
                     .artifact(&artifact.key, &artifact.capabilities)
@@ -1643,51 +2363,90 @@ impl SemanticBudget {
                 continue;
             }
             probe
-                .check_admission_without_recording(*census)
+                .admit_tracked_holder(
+                    *key,
+                    artifact,
+                    *census,
+                    SemanticWork::default(),
+                    TrackedArtifactAdmission::MemoDependency,
+                )
                 .map_err(SemanticMemoAdmissionMiss::Residency)?;
-            probe
-                .admit_resident_artifact_rows(*census)
-                .expect("prechecked artifact admission");
-            Arc::make_mut(&mut probe.resident_artifacts).insert(*key, (artifact.clone(), *census));
         }
+        let missing_inherited = admission.inherited_components.iter().fold(
+            SemanticWork::default(),
+            |sum, (key, component)| {
+                if probe.resident_artifacts.has_component(*key) {
+                    sum
+                } else {
+                    sum.conservative_add(component.census)
+                }
+            },
+        );
+        let transient_peak = transient_peak.conservative_add(missing_inherited);
         probe
-            .check_admission_without_recording(admission.transient_peak)
+            .check_admission_without_recording(transient_peak)
             .map_err(|exceeded| {
                 brokk_bifrost_core::profiling::note_with(|| {
                     format!("semantic.memo_hit[{}].residency_miss", site)
                 });
                 SemanticMemoAdmissionMiss::Residency(exceeded)
             })?;
-        let high = probe
-            .ledger
-            .used()
-            .conservative_add(admission.transient_peak);
+        let high = probe.ledger.used().conservative_add(transient_peak);
         for (key, owner, census) in acquired_owners {
             probe
                 .admit_resident(census)
-                .expect("retained owner fits measured peak");
+                .map_err(SemanticMemoAdmissionMiss::Residency)?;
             Arc::make_mut(&mut probe.resident_owners).insert(key, (owner, census));
         }
         for (key, artifact, census) in acquired_artifacts {
             probe
-                .admit_resident_artifact_rows(census)
-                .expect("retained artifact fits measured peak");
-            Arc::make_mut(&mut probe.resident_artifacts).insert(key, (artifact, census));
+                .admit_tracked_holder(
+                    key,
+                    artifact,
+                    census,
+                    SemanticWork::default(),
+                    TrackedArtifactAdmission::MemoAcquired,
+                )
+                .map_err(SemanticMemoAdmissionMiss::Residency)?;
+        }
+        // Admissions reconcile residency before registering their new owner.
+        // Publish associations only after all target registrations are in place.
+        if !reanchored_owners.is_empty() {
+            Arc::make_mut(&mut probe.reanchored_owners).extend(reanchored_owners);
         }
         brokk_bifrost_core::profiling::note_with(|| {
             format!("semantic.memo_hit[{}].admitted", site)
         });
-        probe.refusal_origins = Arc::clone(&self.refusal_origins);
-        *self = probe;
-        for key in admission.owners.keys() {
+        self.commit_probe(probe);
+        self.resident_peak = self.resident_peak.component_max(high);
+        self.observe_resident(high);
+        #[cfg(test)]
+        run_memo_hit_hook();
+        Ok(touched_owners)
+    }
+
+    fn touch_memo_dependencies(
+        &mut self,
+        admission: &SemanticMemoAdmission,
+        touched_owners: &[usize],
+    ) {
+        for key in touched_owners {
             self.touch_owner(*key);
         }
         for key in admission.artifacts.keys() {
+            if let Some(components) = self
+                .resident_artifacts
+                .get(key)
+                .map(|(artifact, _)| artifact.components.clone())
+            {
+                self.record_components(&components);
+                self.own.record_components(&components);
+            }
             self.touch_artifact(*key);
         }
-        self.resident_peak = self.resident_peak.component_max(high);
-        self.observe_resident(high);
-        Ok(())
+        self.record_components(admission.inherited_components.values());
+        self.own
+            .record_components(admission.inherited_components.values());
     }
 
     fn pin_reacquired(&mut self, guard: MemoDependencyGuard) {
@@ -1704,9 +2463,7 @@ impl SemanticBudget {
         // The raw balance and registry describe the same admissions. Remove
         // every registered census once, without polling mutable consumer state.
         let mut raw = self.ledger.used();
-        for (_, census) in self.resident_artifacts.values() {
-            raw = raw.saturating_sub(*census);
-        }
+        raw = raw.saturating_sub(self.resident_artifacts.total());
         for (_, census) in self.resident_owners.values() {
             raw = raw.saturating_sub(*census);
         }
@@ -1751,6 +2508,52 @@ impl SemanticBudget {
         (replay, already_held)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn memo_touch_counts_for_test(&self) -> Vec<(usize, usize)> {
+        self.replay_observers
+            .iter()
+            .filter_map(|observer| observer.owner.upgrade())
+            .map(|owner| {
+                let owner = owner.lock().expect("memo dependency receipt poisoned");
+                (owner.owners.len(), owner.artifacts.len())
+            })
+            .collect()
+    }
+
+    /// Isolate shared dependency receipts until a speculative replay commits.
+    pub fn isolate_memo_touches(&mut self) -> MemoTouchTransaction {
+        let mut transaction = MemoTouchTransaction(Vec::new());
+        for observer in &mut self.replay_observers {
+            let local = Arc::new(Mutex::new(MemoDependencyTouches::default()));
+            transaction.0.push(MemoTouchBranch {
+                original: observer.owner.clone(),
+                local: Arc::clone(&local),
+            });
+            observer.owner = Arc::downgrade(&local);
+        }
+        transaction
+    }
+
+    /// Publish only after the caller has revalidated its selected inputs.
+    pub fn commit_memo_touches(&mut self, transaction: MemoTouchTransaction) {
+        for MemoTouchBranch { original, local } in transaction.0 {
+            if let Some(owner) = original.upgrade() {
+                let local = local.lock().expect("memo dependency receipt poisoned");
+                let mut owner = owner.lock().expect("memo dependency receipt poisoned");
+                owner.owners.extend(&local.owners);
+                owner.artifacts.extend(&local.artifacts);
+                owner
+                    .inherited_components
+                    .extend(local.inherited_components.clone());
+            }
+            for observer in &mut self.replay_observers {
+                if observer.owner.ptr_eq(&Arc::downgrade(&local)) {
+                    observer.owner = original.clone();
+                }
+            }
+        }
+    }
+
     fn touch_owner(&self, key: usize) {
         for observer in &self.replay_observers {
             if let Some(owner) = observer.owner.upgrade() {
@@ -1771,6 +2574,36 @@ impl SemanticBudget {
                     .expect("memo dependency receipt poisoned")
                     .artifacts
                     .insert(key);
+            }
+        }
+    }
+
+    fn record_inherited_components(&mut self, artifact: &ResidentArtifact) {
+        self.record_components(&artifact.components);
+        self.own.record_components(&artifact.components);
+    }
+
+    fn record_components<'a>(
+        &self,
+        components: impl IntoIterator<Item = &'a ResidentComponent> + Clone,
+    ) {
+        for observer in &self.replay_observers {
+            if let Some(owner) = observer.owner.upgrade() {
+                let mut touched = owner.lock().expect("memo dependency receipt poisoned");
+                for component in components.clone() {
+                    if self.resident_artifacts.borrowed.contains(&component.key())
+                        || (observer.resident.holds_inherited_component(component.key())
+                            && self
+                                .resident_artifacts
+                                .components
+                                .contains_key(&component.key()))
+                    {
+                        touched
+                            .inherited_components
+                            .entry(component.key())
+                            .or_insert_with(|| component.clone());
+                    }
+                }
             }
         }
     }
@@ -1809,9 +2642,13 @@ impl SemanticBudget {
         // A holder released during this interval cannot cancel a different
         // new admission of the same size. Compare identities, not net balances.
         let mut retained = self.raw_resident().saturating_sub(before.raw_resident);
-        for (key, (owner, census)) in self.resident_artifacts.iter() {
-            if owner.has_consumer() && !before.artifacts.contains_key(key) {
-                retained = retained.conservative_add(*census);
+        let live = self.resident_artifacts.live_component_keys();
+        for (key, (component, _)) in &self.resident_artifacts.components {
+            if !before.artifacts.components.contains_key(key)
+                && !self.resident_artifacts.borrowed.contains(key)
+                && self.resident_artifacts.component_is_live(*key, &live)
+            {
+                retained = retained.conservative_add(component.census);
             }
         }
         for (key, (owner, census)) in self.resident_owners.iter() {
@@ -1909,6 +2746,9 @@ impl SemanticBudget {
         // admitted. Its own peak is what a parent is told this ledger needed,
         // and a measurement interval that both copies share keeps them too.
         self.own.peak = self.own.peak.component_max(staged.own.peak);
+        self.record_components(staged.own.used_inherited_components.values());
+        self.own
+            .record_components(staged.own.used_inherited_components.values());
         for observer in &mut self.replay_observers {
             if let Some(seen) = staged
                 .replay_observers
@@ -1935,6 +2775,9 @@ impl SemanticBudget {
             Arc::ptr_eq(&self.scope, &child.scope),
             "root belongs to this semantic scope"
         );
+        self.record_components(child.own.used_inherited_components.values());
+        self.own
+            .record_components(child.own.used_inherited_components.values());
         // Root-local artifact handles close with the solve, but prepared
         // source and cached result owners may survive in the query's bounded
         // caches. Transfer only those admissions that still have a holder.
@@ -1970,6 +2813,13 @@ impl SemanticBudget {
                 self.pin_reacquired(guard.clone());
             }
         }
+        Arc::make_mut(&mut self.reanchored_owners).extend(
+            child
+                .reanchored_owners
+                .iter()
+                .map(|(key, target)| (*key, *target)),
+        );
+        self.prune_reanchored_owners();
         self.observe_completed_root(child.root_work_peak);
         self.cumulative = cumulative.saturating_add(child.cumulative);
         self.performed = performed.saturating_add(child.performed);
@@ -2024,6 +2874,7 @@ impl SemanticBudget {
                 .shared_summary_expansion_limit
                 .map(|limit| limit.saturating_sub(summary_expansion_count(self.resident()))),
             lowered: Arc::clone(&self.lowered),
+            execution_memory: self.execution_memory.clone(),
         }
     }
 
@@ -2046,9 +2897,11 @@ impl SemanticBudget {
 
     /// Create an independently bounded child ledger in the same logical scope.
     ///
-    /// The child starts with no scalar work, but inherits the artifact censuses
-    /// its parent already paid. Source sessions have no artifact lease, so a
-    /// continuation receives no source-identity credit from this snapshot.
+    /// The child starts with no resident census or scalar work, but inherits
+    /// the live artifact allocations its parent already paid for, as well as
+    /// paid identities for work telemetry.
+    /// Source sessions have no artifact lease, so a continuation receives no
+    /// source-identity credit from this snapshot.
     /// Only source admissions it actually holds transfer with its child charge.
     /// A root child below takes over the parent's live census and identities.
     pub fn new_child(limits: SemanticWork, parent: &SemanticBudgetScopeSnapshot) -> Self {
@@ -2067,6 +2920,8 @@ impl SemanticBudget {
             own: ResidentInterval::independent(),
             resident_artifacts: Arc::default(),
             resident_owners: Arc::default(),
+            raw_memo_fills: Arc::default(),
+            reanchored_owners: Arc::default(),
             reacquired: Arc::default(),
             inherited_artifacts: Arc::clone(&parent.admitted_artifacts),
             scope: Arc::clone(&parent.scope),
@@ -2075,7 +2930,12 @@ impl SemanticBudget {
             refusals: Arc::default(),
             refusal_origins: Arc::clone(&parent.refusal_origins),
             unit_resident_lane: false,
+            speculative: false,
             lowered: Arc::clone(&parent.lowered),
+            execution_memory: parent.execution_memory.clone(),
+            lowering_memory: Some(Arc::new(Mutex::new(LoweringMemory::for_execution(
+                parent.execution_memory.as_ref(),
+            )))),
         }
     }
 
@@ -2086,7 +2946,18 @@ impl SemanticBudget {
     /// same remainder that do not fit together are refused (#10530).
     pub fn new_carved_child(limits: SemanticWork, parent: &SemanticBudgetScopeSnapshot) -> Self {
         let mut child = Self::new_child(limits, parent);
-        child.own.coexists = true;
+        Arc::make_mut(&mut child.resident_artifacts).borrowed = parent
+            .admitted_artifacts
+            .components
+            .keys()
+            .copied()
+            .collect();
+        child.own = ResidentInterval::beginning(
+            SemanticWork::default(),
+            &child.resident_owners,
+            &parent.admitted_artifacts,
+            true,
+        );
         child
     }
 
@@ -2102,6 +2973,8 @@ impl SemanticBudget {
         child.shared_summary_expansion_limit = parent.shared_summary_expansion_limit;
         child.resident_artifacts = Arc::clone(&parent.resident_artifacts);
         child.resident_owners = Arc::clone(&parent.resident_owners);
+        child.raw_memo_fills = Arc::clone(&parent.raw_memo_fills);
+        child.reanchored_owners = Arc::clone(&parent.reanchored_owners);
         child.reacquired = Arc::clone(&parent.reacquired);
         child.reconcile_residency();
         child.resident_peak = child.ledger.used();
@@ -2127,12 +3000,15 @@ impl SemanticBudget {
             resident: self.ledger.used(),
             resident_artifacts: self.resident_artifacts,
             resident_owners: self.resident_owners,
+            raw_memo_fills: self.raw_memo_fills,
+            reanchored_owners: self.reanchored_owners,
             reacquired: self.reacquired,
             scope: self.scope,
             work,
             performed: self.performed,
             resident_peak: self.resident_peak,
             resident_transient_peak: self.own.peak,
+            used_inherited_components: self.own.used_inherited_components,
             resident_coexists: self.own.coexists,
             root_work_peak: self.root_work_peak,
             charged_artifacts: self.charged_artifacts,
@@ -2143,10 +3019,18 @@ impl SemanticBudget {
         for guard in charge.reacquired.iter() {
             guard.retain_while_provider_lives();
         }
-        let mut resident = charge.resident;
-        for (key, (owner, census)) in charge.resident_artifacts.iter() {
-            if !owner.has_consumer() || self.resident_artifacts.contains_key(key) {
-                resident = resident.saturating_sub(*census);
+        let mut resident = charge
+            .resident
+            .saturating_sub(charge.resident_artifacts.total());
+        let live = charge.resident_artifacts.live_component_keys();
+        let parent_live = self.resident_artifacts.live_component_keys();
+        for (key, (component, _)) in &charge.resident_artifacts.components {
+            if charge.resident_artifacts.component_is_live(*key, &live)
+                && !self
+                    .resident_artifacts
+                    .component_is_live(*key, &parent_live)
+            {
+                resident = resident.conservative_add(component.census);
             }
         }
         for (key, (owner, census)) in charge.resident_owners.iter() {
@@ -2155,6 +3039,34 @@ impl SemanticBudget {
             }
         }
         resident
+    }
+
+    fn child_missing_inherited_artifacts(&self, charge: &SemanticBudgetCharge) -> SemanticWork {
+        let parent_live = self.resident_artifacts.live_component_keys();
+        // Only borrowed components a surviving child holder still references
+        // must coexist with this ledger after import. A transient use ran
+        // while this ledger held the component, inside the carved grant that
+        // already excluded it, so it needs no top-up here.
+        let surviving: HashSet<usize> = charge
+            .resident_artifacts
+            .values()
+            .filter(|(owner, _)| owner.has_consumer())
+            .flat_map(|(owner, _)| owner.components.iter().map(ResidentComponent::key))
+            .collect();
+        charge
+            .used_inherited_components
+            .iter()
+            .filter(|(key, _)| surviving.contains(*key))
+            .fold(SemanticWork::default(), |sum, (key, component)| {
+                if self
+                    .resident_artifacts
+                    .component_is_live(*key, &parent_live)
+                {
+                    sum
+                } else {
+                    sum.conservative_add(component.census)
+                }
+            })
     }
 
     #[track_caller]
@@ -2174,17 +3086,30 @@ impl SemanticBudget {
         // A cache can evict between producing and importing this receipt.
         // Keep live allocations held until their admission registry commits.
         let mut artifact_holders = Vec::new();
+        artifact_holders.extend(
+            self.resident_artifacts
+                .values()
+                .filter_map(|(owner, _)| owner.consumer()),
+        );
         let mut cache_holders = Vec::new();
         let resident = &mut charge.resident;
-        Arc::make_mut(&mut charge.resident_artifacts).retain(|_, (owner, census)| {
+        let mut expired = Vec::new();
+        for (key, (owner, _)) in charge.resident_artifacts.iter() {
             if let Some(holder) = owner.consumer() {
                 artifact_holders.push(holder);
-                true
             } else {
-                *resident = resident.saturating_sub(*census);
-                false
+                expired.push(*key);
             }
-        });
+        }
+        let mut refunded = RetiredComponents::default();
+        for key in expired {
+            refunded.append(
+                Arc::make_mut(&mut charge.resident_artifacts)
+                    .remove(&key)
+                    .expect("entry exists"),
+            );
+        }
+        *resident = resident.saturating_sub(refunded.census);
         Arc::make_mut(&mut charge.resident_owners).retain(|_, (owner, census)| {
             if let Some(holder) = owner.upgrade() {
                 cache_holders.push(holder);
@@ -2204,17 +3129,17 @@ impl SemanticBudget {
         // went over must be refused here, or its replay would be refused where
         // the live run was not (#10530).
         if charge.resident_coexists {
-            staged.require_room(charge.resident_transient_peak)?;
-            let high = staged
-                .ledger
-                .used()
-                .conservative_add(charge.resident_transient_peak);
+            let peak = charge
+                .resident_transient_peak
+                .conservative_add(staged.child_missing_inherited_artifacts(&charge));
+            staged.require_room(peak)?;
+            let high = staged.ledger.used().conservative_add(peak);
             staged.resident_peak = staged.resident_peak.component_max(high);
             staged.observe_resident(high);
         }
         let total = work.component_max(charge.work);
         let performed = charge.performed;
-        let bounded = self
+        let bounded = staged
             .child_resident_addition(&charge)
             .conservative_add(work.saturating_sub(charge.work));
         staged.replay_product(SemanticBudgetReplay {
@@ -2230,12 +3155,27 @@ impl SemanticBudget {
                 .iter()
                 .map(|(key, value)| (*key, value.clone())),
         );
+        for (artifact, _) in charge.resident_artifacts.values() {
+            staged.record_inherited_components(artifact);
+        }
+        staged.record_components(charge.used_inherited_components.values());
+        staged
+            .own
+            .record_components(charge.used_inherited_components.values());
         Arc::make_mut(&mut staged.resident_owners).extend(
             charge
                 .resident_owners
                 .iter()
                 .map(|(key, value)| (*key, value.clone())),
         );
+        Arc::make_mut(&mut staged.reanchored_owners).extend(
+            charge
+                .reanchored_owners
+                .iter()
+                .map(|(key, target)| (*key, *target)),
+        );
+        staged.prune_reanchored_owners();
+        Arc::make_mut(&mut staged.raw_memo_fills).extend(charge.raw_memo_fills.iter().copied());
         staged.resident_peak = staged.resident_peak.component_max(charge.resident_peak);
         if !Arc::ptr_eq(&staged.charged_artifacts, &charge.charged_artifacts) {
             let charged = Arc::make_mut(&mut staged.charged_artifacts);
@@ -2264,7 +3204,9 @@ impl SemanticBudget {
             .child_resident_addition(charge)
             .conservative_add(work.saturating_sub(charge.work));
         let peak = if charge.resident_coexists {
-            charge.resident_transient_peak
+            charge
+                .resident_transient_peak
+                .conservative_add(self.child_missing_inherited_artifacts(charge))
         } else {
             SemanticWork::default()
         };
@@ -2286,7 +3228,7 @@ impl SemanticBudget {
         self.charged_artifacts.contains(&artifact)
     }
 
-    pub(crate) fn has_charged_allocation(&self, artifact: &Arc<SemanticArtifact>) -> bool {
+    pub(crate) fn has_charged_allocation(&mut self, artifact: &Arc<SemanticArtifact>) -> bool {
         let key = (artifact.key().fingerprint(), Arc::as_ptr(artifact) as usize);
         let resident = self
             .resident_artifacts
@@ -2295,6 +3237,12 @@ impl SemanticBudget {
             .is_some_and(|(allocation, _)| allocation.has_consumer());
         if resident {
             self.touch_artifact(key);
+            if !self.resident_artifacts.borrowed.is_empty()
+                && let Some((inherited, _)) = self.inherited_artifacts.get(&key)
+            {
+                let inherited = inherited.clone();
+                self.record_inherited_components(&inherited);
+            }
         }
         resident
     }
@@ -2305,22 +3253,44 @@ impl SemanticBudget {
         &mut self,
         artifact: &Arc<SemanticArtifact>,
     ) -> Result<(), SemanticBudgetExceeded> {
+        self.charge_artifact_with_pre_admission(artifact, SemanticWork::default())
+    }
+
+    /// Bind rows already admitted while decoding into the returned artifact.
+    #[doc(hidden)]
+    pub fn charge_artifact_with_pre_admission(
+        &mut self,
+        artifact: &Arc<SemanticArtifact>,
+        pre_admitted: SemanticWork,
+    ) -> Result<(), SemanticBudgetExceeded> {
         let identity = artifact.key().fingerprint();
         if self.has_charged_allocation(artifact) {
+            assert_eq!(pre_admitted, SemanticWork::default());
             return self.charge_complete_artifact_hit(identity, artifact.work());
         }
-        let census = artifact.work();
+        let resident = ResidentArtifact::new(artifact);
+        let key = (identity, Arc::as_ptr(artifact) as usize);
         if self.has_charged_artifact(identity) {
             // The scope already performed this census. The returned
             // allocation is live until its consumer releases it, so it spends
             // residency, but a repeat lookup is the only new work.
-            self.admit_resident_artifact_rows(census)?;
-            self.track_resident_artifact(artifact);
-            return self.charge_complete_artifact_hit(identity, census);
+            self.admit_tracked_holder(
+                key,
+                resident,
+                artifact.work(),
+                pre_admitted,
+                TrackedArtifactAdmission::Resident,
+            )?;
+            return self.charge_complete_artifact_hit(identity, artifact.work());
         }
-        self.admit_artifact_rows(census)?;
+        self.admit_tracked_holder(
+            key,
+            resident,
+            artifact.work(),
+            pre_admitted,
+            TrackedArtifactAdmission::Performed,
+        )?;
         self.record_charged_artifact(identity);
-        self.track_resident_artifact(artifact);
         Ok(())
     }
 
@@ -2338,8 +3308,15 @@ impl SemanticBudget {
             return Ok(());
         }
         if self.has_charged_artifact(artifact.key().fingerprint()) {
-            self.admit_resident_artifact_rows(artifact.work())?;
-            self.track_resident_artifact(artifact);
+            let resident = ResidentArtifact::new(artifact);
+            let key = (artifact.key().fingerprint(), Arc::as_ptr(artifact) as usize);
+            self.admit_tracked_holder(
+                key,
+                resident,
+                artifact.work(),
+                SemanticWork::default(),
+                TrackedArtifactAdmission::Resident,
+            )?;
             return Ok(());
         }
         self.charge_complete_artifact(artifact)
@@ -2364,7 +3341,7 @@ impl SemanticBudget {
         artifact: StableDigest,
         census: SemanticWork,
     ) -> Result<(), SemanticBudgetExceeded> {
-        let mut staged = self.clone();
+        let mut staged = self.speculative();
         staged.check_admission(census)?;
         let lookup = SemanticWork {
             nested_entries: 1,
@@ -2381,7 +3358,7 @@ impl SemanticBudget {
             })?;
             staged.record_charged_artifact(artifact);
         }
-        *self = staged;
+        self.commit_probe(staged);
         Ok(())
     }
 
@@ -2461,6 +3438,7 @@ struct SemanticExecutionBudgetState {
     /// judge the work it ran. It is not part of the snapshot: two ledgers
     /// that differ only in it admit the same work.
     refusals: usize,
+    touches: Vec<Weak<Mutex<BTreeSet<ProjectFile>>>>,
 }
 
 /// Exact in-process identity of the provider work already charged to one
@@ -2544,7 +3522,120 @@ pub struct SemanticExecutionWork {
     pub exhausted: bool,
 }
 
+/// Scoped observation of all files touched by a fill, including revisits.
+/// Dropping it closes the observation; the execution ledger holds only weak refs.
+#[derive(Debug)]
+pub struct SemanticExecutionTouches {
+    owner: Weak<Mutex<SemanticExecutionBudgetState>>,
+    max_materialized_files: usize,
+    max_traversal_steps: Option<usize>,
+    externally_materialized_files: usize,
+    traversal_steps: usize,
+    exhausted: bool,
+    files: Arc<Mutex<BTreeSet<ProjectFile>>>,
+}
+
+impl SemanticExecutionBudgetState {
+    fn record_touches<'a>(&mut self, files: impl IntoIterator<Item = &'a ProjectFile> + Clone) {
+        self.touches.retain(|capture| {
+            let Some(capture) = capture.upgrade() else {
+                return false;
+            };
+            capture
+                .lock()
+                .expect("execution touch capture lock")
+                .extend(files.clone().into_iter().cloned());
+            true
+        });
+    }
+}
+
 impl SemanticExecutionBudget {
+    /// Begin recording a fill's complete materialization footprint.
+    pub fn capture_touches(&self) -> SemanticExecutionTouches {
+        let mut state = self.state.lock().expect("semantic execution budget lock");
+        state.touches.retain(|capture| capture.strong_count() != 0);
+        let files = Arc::new(Mutex::new(BTreeSet::new()));
+        state.touches.push(Arc::downgrade(&files));
+        SemanticExecutionTouches {
+            owner: Arc::downgrade(&self.state),
+            max_materialized_files: state.max_materialized_files,
+            max_traversal_steps: state.max_traversal_steps,
+            externally_materialized_files: state.externally_materialized_files,
+            traversal_steps: state.traversal_steps,
+            exhausted: state.exhausted,
+            files,
+        }
+    }
+
+    /// The full touched-file set and ordinary anonymous/traversal deltas.
+    pub fn charge_for_touches(
+        &self,
+        capture: &SemanticExecutionTouches,
+    ) -> Option<SemanticExecutionBudgetCharge> {
+        if !Weak::ptr_eq(&capture.owner, &Arc::downgrade(&self.state)) {
+            return None;
+        }
+        let state = self.state.lock().expect("semantic execution budget lock");
+        if state.max_materialized_files > capture.max_materialized_files
+            || state.max_traversal_steps != capture.max_traversal_steps
+        {
+            return None;
+        }
+        let externally_materialized_files = state
+            .externally_materialized_files
+            .checked_sub(capture.externally_materialized_files)?;
+        let traversal_steps = state.traversal_steps.checked_sub(capture.traversal_steps)?;
+        let materialized_files = capture
+            .files
+            .lock()
+            .expect("execution touch capture lock")
+            .iter()
+            .cloned()
+            .collect();
+        Some(SemanticExecutionBudgetCharge {
+            materialized_files,
+            externally_materialized_files,
+            traversal_steps,
+            exhausted: state.exhausted && !capture.exhausted,
+        })
+    }
+
+    /// Stage the companion ledger only after the union fits. The callback
+    /// must not access this execution ledger. Its successful result and the
+    /// union commit together under this ledger's lock.
+    pub fn replay_union_charge_with<T>(
+        &self,
+        charge: &SemanticExecutionBudgetCharge,
+        stage: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let mut state = self.state.lock().expect("semantic execution budget lock");
+        let new_files = charge
+            .materialized_files
+            .iter()
+            .filter(|file| !state.materialized_files.contains(*file))
+            .count();
+        let files = state
+            .externally_materialized_files
+            .checked_add(state.materialized_files.len())
+            .and_then(|n| n.checked_add(charge.externally_materialized_files))
+            .and_then(|n| n.checked_add(new_files));
+        let steps = state.traversal_steps.checked_add(charge.traversal_steps);
+        if charge.exhausted
+            || files.is_none_or(|n| n > state.max_materialized_files)
+            || steps.is_none_or(|n| state.max_traversal_steps.is_some_and(|limit| n > limit))
+        {
+            return None;
+        }
+        let staged = stage()?;
+        state.record_touches(charge.materialized_files.iter());
+        Arc::make_mut(&mut state.materialized_files)
+            .extend(charge.materialized_files.iter().cloned());
+        state.externally_materialized_files += charge.externally_materialized_files;
+        state.traversal_steps = steps.expect("checked above");
+        Some(staged)
+    }
+
     pub fn new(max_materialized_files: usize) -> Self {
         Self {
             state: Arc::new(Mutex::new(SemanticExecutionBudgetState {
@@ -2556,6 +3647,7 @@ impl SemanticExecutionBudget {
                 traversal_steps: 0,
                 exhausted: max_materialized_files == 0,
                 refusals: 0,
+                touches: Vec::new(),
             })),
         }
     }
@@ -2625,6 +3717,7 @@ impl SemanticExecutionBudget {
                 traversal_steps: state.traversal_steps,
                 exhausted: state.exhausted,
                 refusals: 0,
+                touches: state.touches.clone(),
             })),
         };
         (before, child)
@@ -2634,6 +3727,8 @@ impl SemanticExecutionBudget {
         &self,
         before: &SemanticExecutionBudgetSnapshot,
     ) -> Option<SemanticExecutionBudgetCharge> {
+        #[cfg(test)]
+        EXECUTION_FULL_DELTA_TEST_COUNT.with(|count| count.set(count.get() + 1));
         let state = self.state.lock().expect("semantic execution budget lock");
         if state.max_materialized_files > before.max_materialized_files
             || state.max_traversal_steps != before.max_traversal_steps
@@ -2734,6 +3829,7 @@ impl SemanticExecutionBudget {
             brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
             return Err(ReplayRefusal(()));
         };
+        state.record_touches(charge.materialized_files.iter());
         if !charge.materialized_files.is_empty() {
             Arc::make_mut(&mut state.materialized_files)
                 .extend(charge.materialized_files.iter().cloned());
@@ -2746,7 +3842,7 @@ impl SemanticExecutionBudget {
 
     /// Refused charges and replays so far, shared by every clone. A fork
     /// counts its own from zero.
-    fn refusal_count(&self) -> usize {
+    pub fn refusal_count(&self) -> usize {
         self.state
             .lock()
             .expect("semantic execution budget lock")
@@ -2781,6 +3877,7 @@ impl SemanticExecutionBudget {
         file: &ProjectFile,
     ) -> Result<(), BudgetRefusal> {
         let mut state = self.state.lock().expect("semantic execution budget lock");
+        state.record_touches(std::iter::once(file));
         if state.materialized_files.contains(file) {
             return Ok(());
         }
@@ -3089,6 +4186,113 @@ impl<T> SemanticOutcome<T> {
     }
 }
 
+type SemanticRequestMemos = std::sync::Arc<
+    std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                std::any::TypeId,
+                std::sync::Arc<dyn std::any::Any + Send + Sync>,
+            >,
+        >,
+    >,
+>;
+
+/// Ancestry shared by a request and its staged descendants.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct HeapAncestry(Arc<Mutex<HeapAncestryState>>);
+
+struct HeapAncestryState {
+    /// Each active query with its position in the ancestry.
+    active: std::collections::HashMap<crate::analyzer::semantic::ValueAtPoint, usize>,
+    /// Open re-entries: entries that began a new boundary below another query.
+    reentries: usize,
+    max_reentries: usize,
+    cap_hits: u64,
+}
+
+impl HeapAncestry {
+    fn root() -> Self {
+        Self(Arc::new(Mutex::new(HeapAncestryState {
+            active: std::collections::HashMap::new(),
+            reentries: 0,
+            max_reentries: 0,
+            cap_hits: 0,
+        })))
+    }
+
+    /// Maximum open re-entries and number of entries refused at the cap.
+    pub fn statistics(&self) -> (usize, u64) {
+        let state = self.0.lock().expect("heap ancestry poisoned");
+        (state.max_reentries, state.cap_hits)
+    }
+
+    pub fn depth(&self) -> usize {
+        self.0.lock().expect("heap ancestry poisoned").active.len()
+    }
+
+    /// Enter `query`, which belongs to the boundary that began when the
+    /// ancestry held `boundary` queries. A repeat reports whether the earlier
+    /// entry lies before that boundary. The first entry of a boundary below
+    /// another query is a re-entry. An entry is refused when it would make
+    /// more than `reentry_cap` open re-entries or more than `entry_cap` open
+    /// entries in all.
+    pub fn enter(
+        &self,
+        query: &crate::analyzer::semantic::ValueAtPoint,
+        reentry_cap: usize,
+        entry_cap: usize,
+        boundary: usize,
+    ) -> Result<HeapAncestryGuard, HeapAncestryCut> {
+        let mut state = self.0.lock().expect("heap ancestry poisoned");
+        if let Some(&position) = state.active.get(query) {
+            return Err(HeapAncestryCut::Repeated {
+                cross_boundary: position < boundary,
+            });
+        }
+        let position = state.active.len();
+        let reentry = boundary > 0 && position == boundary;
+        if position >= entry_cap || (reentry && state.reentries >= reentry_cap) {
+            state.cap_hits = state.cap_hits.saturating_add(1);
+            return Err(HeapAncestryCut::Cap);
+        }
+        if reentry {
+            state.reentries += 1;
+            state.max_reentries = state.max_reentries.max(state.reentries);
+        }
+        assert!(state.active.insert(query.clone(), position).is_none());
+        Ok(HeapAncestryGuard {
+            ancestry: self.clone(),
+            query: query.clone(),
+            reentry,
+        })
+    }
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeapAncestryCut {
+    Repeated { cross_boundary: bool },
+    Cap,
+}
+
+#[doc(hidden)]
+pub struct HeapAncestryGuard {
+    ancestry: HeapAncestry,
+    query: crate::analyzer::semantic::ValueAtPoint,
+    reentry: bool,
+}
+
+impl Drop for HeapAncestryGuard {
+    fn drop(&mut self) {
+        let mut state = self.ancestry.0.lock().expect("heap ancestry poisoned");
+        assert!(state.active.remove(&self.query).is_some());
+        if self.reentry {
+            state.reentries -= 1;
+        }
+    }
+}
+
 /// Request-local controls for one semantic materialization.
 ///
 /// The provider borrows both values so cancellation and retained-payload
@@ -3103,18 +4307,18 @@ pub struct SemanticRequest<'a> {
     /// Where this request's own refusals start counting; `None` counts all of
     /// the budget's refusals.
     refusal_mark: Option<SemanticBudgetRefusalMark>,
+    request_memos: SemanticRequestMemos,
+    heap_ancestry: HeapAncestry,
 }
 
 impl<'a> SemanticRequest<'a> {
+    #[doc(hidden)]
+    pub fn heap_ancestry(&self) -> &HeapAncestry {
+        &self.heap_ancestry
+    }
+
     pub fn new(budget: &'a mut SemanticBudget, cancellation: &'a CancellationToken) -> Self {
-        Self {
-            budget,
-            cancellation,
-            execution: None,
-            artifact_collector: None,
-            value_type_barrier_context: None,
-            refusal_mark: None,
-        }
+        Self::from_ancestry(budget, cancellation, None, HeapAncestry::root())
     }
 
     pub fn with_execution_budget(
@@ -3122,13 +4326,24 @@ impl<'a> SemanticRequest<'a> {
         cancellation: &'a CancellationToken,
         execution: &SemanticExecutionBudget,
     ) -> Self {
+        Self::from_ancestry(budget, cancellation, Some(execution), HeapAncestry::root())
+    }
+
+    pub(crate) fn from_ancestry(
+        budget: &'a mut SemanticBudget,
+        cancellation: &'a CancellationToken,
+        execution: Option<&SemanticExecutionBudget>,
+        heap_ancestry: HeapAncestry,
+    ) -> Self {
         Self {
             budget,
             cancellation,
-            execution: Some(execution.clone()),
+            execution: execution.cloned(),
             artifact_collector: None,
             value_type_barrier_context: None,
             refusal_mark: None,
+            request_memos: std::sync::Arc::new(std::sync::OnceLock::new()),
+            heap_ancestry,
         }
     }
 
@@ -3164,6 +4379,8 @@ impl<'a> SemanticRequest<'a> {
             artifact_collector: self.artifact_collector.clone(),
             value_type_barrier_context: self.value_type_barrier_context,
             refusal_mark: self.refusal_mark.clone(),
+            request_memos: self.request_memos.clone(),
+            heap_ancestry: self.heap_ancestry.clone(),
         }
     }
 
@@ -3186,7 +4403,29 @@ impl<'a> SemanticRequest<'a> {
             artifact_collector: self.artifact_collector.clone(),
             value_type_barrier_context: self.value_type_barrier_context,
             refusal_mark: self.refusal_mark.clone(),
+            request_memos: self.request_memos.clone(),
+            heap_ancestry: self.heap_ancestry.clone(),
         }
+    }
+
+    /// A typed memo shared only by this request and its staged descendants.
+    #[doc(hidden)]
+    pub fn request_memo<T: Send + Sync + 'static>(
+        &self,
+        create: impl FnOnce() -> T,
+    ) -> std::sync::Arc<T> {
+        let mut memos = self
+            .request_memos
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .expect("request memo poisoned");
+        let value = memos
+            .entry(std::any::TypeId::of::<T>())
+            .or_insert_with(|| std::sync::Arc::new(create()))
+            .clone();
+        value
+            .downcast::<T>()
+            .unwrap_or_else(|_| panic!("request memo type matches its key"))
     }
 
     /// Borrow a native context whose operation and memos end with this request.
@@ -3243,12 +4482,6 @@ impl<'a> SemanticRequest<'a> {
         &mut self,
         build: impl FnOnce(&mut Self) -> T,
     ) -> (Judged<T>, Option<SemanticBudgetRefusal>) {
-        use brokk_bifrost_core::analyzer::carried_context;
-        let capture = Arc::new(SemanticRefusalCapture {
-            first: Mutex::new(None),
-            parent: carried_context::refusal_observer(),
-        });
-        let _scope = carried_context::push_refusal_observer(Arc::clone(&capture));
         let execution = self.execution.clone();
         let execution_refusals = |execution: &Option<SemanticExecutionBudget>| {
             execution
@@ -3256,14 +4489,7 @@ impl<'a> SemanticRequest<'a> {
                 .map_or(0, SemanticExecutionBudget::refusal_count)
         };
         let execution_refusals_before = execution_refusals(&execution);
-        let value = build(self);
-        let refusal = capture.first();
-        let mut reuse = ReuseVerdict::Content;
-        if refusal.is_some() {
-            reuse.join_in(ReuseVerdict::ExecutionDependent(
-                ExecutionCause::BudgetRefusal,
-            ));
-        }
+        let (Judged { value, mut reuse }, refusal) = judge_semantic_refusals(|| build(self));
         if execution_refusals(&execution) > execution_refusals_before
             || self.cancellation.is_cancelled()
         {
@@ -3375,8 +4601,14 @@ impl<T> SemanticArtifactSourceOutcome<T> {
 /// [`SemanticOutcome`] and must not be used to disguise these failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SemanticProviderError {
+    Memory(MemoryBudgetExceeded),
+    IndexOverflow(Box<str>),
     CandidateLocatorRefusal(super::CandidateLocatorRefusal),
     SourceAccess(Box<str>),
+    Operational {
+        cause: brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause,
+        detail: Box<str>,
+    },
     SourceAdmissionRefused {
         file: brokk_bifrost_core::analyzer::model::ProjectFile,
         reason: crate::analyzer::semantic::source_admission::SourceAdmissionRefusal,
@@ -3410,6 +4642,27 @@ impl SemanticProviderError {
         Self::SourceAccess(detail.into().into_boxed_str())
     }
 
+    pub fn operational(
+        cause: brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause,
+        detail: impl Into<String>,
+    ) -> Self {
+        // dual-write: Self::Operational
+        brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+        Self::Operational {
+            cause,
+            detail: detail.into().into_boxed_str(),
+        }
+    }
+
+    pub fn execution_cause(
+        &self,
+    ) -> Option<brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause> {
+        match self {
+            Self::Operational { cause, .. } => Some(*cause),
+            _ => None,
+        }
+    }
+
     pub fn invalid_identity(detail: impl Into<String>) -> Self {
         brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
         Self::InvalidIdentity(detail.into().into_boxed_str())
@@ -3422,7 +4675,7 @@ impl SemanticProviderError {
 }
 
 /// The verdict each constructor reports to the ambient channel: every
-/// operational failure is `Other`. A locator refusal and an intrinsic source
+/// operational failure is `Other` except memory budget refusal. A locator refusal and an intrinsic source
 /// rejection are properties of the source, so they are content.
 impl CarriesReuseVerdict for SemanticProviderError {
     fn reuse_verdict(&self) -> ReuseVerdict {
@@ -3433,8 +4686,11 @@ impl CarriesReuseVerdict for SemanticProviderError {
             {
                 ReuseVerdict::Content
             }
+            Self::Memory(_) => ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal),
             Self::SourceAdmissionRefused { .. }
+            | Self::IndexOverflow(_)
             | Self::SourceAccess(_)
+            | Self::Operational { .. }
             | Self::InvalidIdentity(_)
             | Self::InvalidArtifact(_)
             | Self::Internal(_) => ReuseVerdict::ExecutionDependent(ExecutionCause::Other),
@@ -3457,11 +4713,20 @@ impl fmt::Display for SemanticProviderError {
             brokk_bifrost_core::analyzer::carried_context::debug_assert_evaluation_execution_dependent();
         }
         match self {
+            Self::Memory(error) => {
+                write!(formatter, "semantic execution memory exceeded: {error:?}")
+            }
+            Self::IndexOverflow(detail) => {
+                write!(formatter, "semantic index cannot be represented: {detail}")
+            }
             Self::CandidateLocatorRefusal(refusal) => write!(formatter, "{refusal}"),
             Self::SourceAdmissionRefused { file, reason } => {
                 write!(formatter, "{file}: {reason}")
             }
             Self::SourceAccess(detail) => {
+                write!(formatter, "semantic source access failed: {detail}")
+            }
+            Self::Operational { detail, .. } => {
                 write!(formatter, "semantic source access failed: {detail}")
             }
             Self::InvalidIdentity(detail) => {
@@ -3478,8 +4743,11 @@ impl std::error::Error for SemanticProviderError {
         match self {
             Self::InvalidArtifact(error) => Some(error),
             Self::CandidateLocatorRefusal(refusal) => Some(refusal),
-            Self::SourceAdmissionRefused { .. }
+            Self::Memory(_)
+            | Self::IndexOverflow(_)
+            | Self::SourceAdmissionRefused { .. }
             | Self::SourceAccess(_)
+            | Self::Operational { .. }
             | Self::InvalidIdentity(_)
             | Self::Internal(_) => None,
         }
@@ -3524,7 +4792,61 @@ pub enum FootprintAdmission {
     Admitted {
         call_target_obligations: Vec<crate::analyzer::semantic::CallTargetObligation>,
     },
+    /// The stored coverage refuses only a deferrable call-result conversion.
+    /// The rows are the same obligations an admitted procedure publishes, but
+    /// the admission is not proven until the consumer runs the language's
+    /// query-time proof. Consumers that cannot run it must treat this exactly
+    /// like `Refused`.
+    DeferredCallResultConversion {
+        call_target_obligations: Vec<crate::analyzer::semantic::CallTargetObligation>,
+        residual_conversions: Vec<crate::analyzer::semantic::ResidualConversionSite>,
+    },
     Refused(FootprintAdmissionRefusal),
+}
+
+impl FootprintAdmission {
+    /// Whether the coverage is admitted, optionally after a consumer
+    /// discharged the deferrable conversion its rows keep open.
+    pub fn admitted(&self, deferred_discharged: bool) -> bool {
+        match self {
+            Self::Admitted { .. } => true,
+            Self::DeferredCallResultConversion { .. } => deferred_discharged,
+            Self::Refused(_) => false,
+        }
+    }
+
+    /// The call-target obligations an admitted or deferred coverage publishes.
+    pub fn call_target_obligations(
+        &self,
+    ) -> Option<&[crate::analyzer::semantic::CallTargetObligation]> {
+        match self {
+            Self::Admitted {
+                call_target_obligations,
+            }
+            | Self::DeferredCallResultConversion {
+                call_target_obligations,
+                ..
+            } => Some(call_target_obligations),
+            Self::Refused(_) => None,
+        }
+    }
+
+    /// Whether the coverage stores a deferrable call-result conversion.
+    pub fn is_deferred(&self) -> bool {
+        matches!(self, Self::DeferredCallResultConversion { .. })
+    }
+
+    pub fn residual_conversions(
+        &self,
+    ) -> Option<&[crate::analyzer::semantic::ResidualConversionSite]> {
+        match self {
+            Self::DeferredCallResultConversion {
+                residual_conversions,
+                ..
+            } => Some(residual_conversions),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3535,6 +4857,33 @@ pub enum FootprintAdmissionRefusal {
     DuplicateClass,
     MissingClass,
     RefusedCoverage,
+    /// The claim reads a Go predeclared identifier with its universe meaning,
+    /// and no package declaration lookup proved that name unshadowed.
+    PredeclaredNameUnproven,
+}
+
+/// The persisted identity selected for one analyzed file.
+///
+/// A caller that must not read ambient files uses this to decide what to
+/// ensure. `Unresolved` is never silently dropped: a selected blob whose key
+/// cannot be resolved keeps the language unprepared so an answer never rests
+/// on a negative proof that skipped it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedBlobKey {
+    /// The persisted blob identity selected by the analyzer's current
+    /// generation, with the byte length captured with that identity when the
+    /// generation recorded one. The length comes from the frozen snapshot, so
+    /// callers can budget lowerings without touching the filesystem.
+    Persisted {
+        key: BlobKey,
+        source_bytes: Option<u64>,
+    },
+    /// An in-memory overlay path; stored IR reads refuse overlays, so it has
+    /// no persisted head to ensure.
+    Overlay,
+    /// The analyzed path's selected blob key could not be resolved.
+    Unresolved,
 }
 
 /// A standalone per-language adapter boundary for immutable semantic artifacts.
@@ -3543,6 +4892,76 @@ pub trait ProgramSemanticsProvider: Send + Sync {
     fn lowering_identity(
         &self,
     ) -> Option<crate::analyzer::semantic::service::SemanticAdapterIdentity> {
+        None
+    }
+    /// The persisted blob identity this analyzer's current generation selects
+    /// for `file`. An overlay never has a stored identity, and a path whose
+    /// key cannot be resolved must make the caller fail closed.
+    #[doc(hidden)]
+    fn selected_blob_key(&self, _file: &ProjectFile) -> SelectedBlobKey {
+        SelectedBlobKey::Unresolved
+    }
+    /// The adapter's stateless parse-time IR lowerer, when it has one.
+    #[doc(hidden)]
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<crate::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        None
+    }
+    /// The files this provider indexed for its language, from the in-memory
+    /// generation snapshot.
+    ///
+    /// Build-phase work (semantic IR ensure) uses this instead of
+    /// `CodeUnitIndex::analyzed_files_for_language`: the latter records a
+    /// membership read into the caller's ledger, fences the store listing, and
+    /// validates paths against the working tree, none of which a request that
+    /// is about to ensure persisted IR should pay.
+    #[doc(hidden)]
+    fn indexed_files_for_semantic_ir(&self) -> Vec<ProjectFile> {
+        Vec::new()
+    }
+    /// Mark this provider's own store as having semantic IR ensured.
+    ///
+    /// A workspace assembled without a build context has no workspace store
+    /// to ensure against, but its delegates may still hold their own store and
+    /// raise the debug/test-support
+    /// "read without ensure" assertion. Such a view cannot publish IR, so this
+    /// records the check as satisfied rather than fabricating rows.
+    #[doc(hidden)]
+    fn mark_semantic_ir_ensured(&self) {}
+
+    /// An O(1) identity of the view semantic IR readiness depends on: the
+    /// live-path snapshot allocation plus a digest of the selected workspace
+    /// snapshots, semantic language, and project root.
+    ///
+    /// A cached readiness proof keyed by this identity, the store's
+    /// publication stamp, and the producer epoch stays valid until the
+    /// analyzer's live snapshot is replaced or any publication changes.
+    /// `Weak` keeps the caller from retaining the snapshot; the allocation
+    /// cannot be reused for another snapshot while the weak exists.
+    #[doc(hidden)]
+    fn semantic_ir_warm_view_identity(
+        &self,
+    ) -> Option<(
+        std::sync::Weak<dyn std::any::Any + Send + Sync>,
+        StableDigest,
+    )> {
+        None
+    }
+    /// Prepare the file's syntax for this provider's own lowering. This is the
+    /// same preparation path the analyzer's parse pipeline uses: it reuses the
+    /// prepared-syntax store when warm and enforces the analyzer's project read
+    /// slot. `None` means unavailable, refused, over budget or cancelled.
+    #[doc(hidden)]
+    fn semantic_syntax(
+        &self,
+        _file: &ProjectFile,
+        _max_source_bytes: usize,
+        _cancellation: &CancellationToken,
+    ) -> Option<(
+        Oid,
+        Arc<brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree>,
+    )> {
         None
     }
     /// Exercise the language lowerer before publication in cross-language tests.
@@ -3711,8 +5130,7 @@ pub trait ProgramSemanticsProvider: Send + Sync {
     fn stored_candidate_macro_artifact(
         &self,
         _file: &ProjectFile,
-        _key: &SemanticArtifactKey,
-        _capabilities: &crate::analyzer::semantic::SemanticCapabilities,
+        _base: &SemanticArtifact,
         _request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<Option<StoredCandidateMacroArtifact>>, SemanticProviderError> {
         Ok(crate::analyzer::semantic::SemanticOutcome::Complete {
@@ -3793,6 +5211,158 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    fn construction_peak_counts_overlapping_guards_and_releases_them() {
+        for attached in [false, true] {
+            let memory = ExecutionMemoryBudget::new(90, None);
+            let mut budget = SemanticBudget::uniform(10).unwrap();
+            if attached {
+                budget = budget.with_execution_memory(Arc::clone(&memory));
+            }
+            let mut preparation = budget.construction_reservation();
+            preparation.reserve(50).unwrap();
+            {
+                let mut builder = budget.construction_reservation();
+                builder.reserve(40).unwrap();
+                assert_eq!(budget.lowering_memory().unwrap().lock().unwrap().peak(), 90);
+                if attached {
+                    assert!(builder.reserve(1).is_err());
+                    assert_eq!(builder.bytes(), 40);
+                }
+            }
+            preparation.reserve(10).unwrap();
+            assert_eq!(budget.lowering_memory().unwrap().lock().unwrap().peak(), 90);
+            drop(preparation);
+            assert_eq!(budget.lowering_memory().unwrap().lock().unwrap().live, 0);
+        }
+    }
+
+    #[test]
+    fn preparation_peak_scope_ignores_prior_high_water_and_releases_bookkeeping() {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        {
+            let mut earlier = budget.construction_reservation();
+            earlier.reserve(100_000).unwrap();
+        }
+        let scope = budget.construction_peak_scope().unwrap();
+        let mut preparation = budget.construction_reservation();
+        preparation.reserve(123).unwrap();
+        let snapshot = scope.finish();
+        assert_eq!(snapshot.surviving_charge, 123);
+        assert!(snapshot.relative_peak >= 123 && snapshot.relative_peak < 100_000);
+        assert_eq!(memory.local_live_bytes(), 123);
+        drop(preparation);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn preparation_peak_scopes_nest_and_refuse_without_leaking() {
+        let denied = ExecutionMemoryBudget::new(0, None);
+        let denied_budget = SemanticBudget::producer().with_execution_memory(denied.clone());
+        assert!(denied_budget.construction_peak_scope().is_err());
+        assert_eq!(denied.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let outer = budget.construction_peak_scope().unwrap();
+        let mut held = budget.construction_reservation();
+        held.reserve(31).unwrap();
+        {
+            let inner = budget.construction_peak_scope().unwrap();
+            let mut temporary = budget.construction_reservation();
+            temporary.reserve(47).unwrap();
+            drop(temporary);
+            let snapshot = inner.finish();
+            assert_eq!(snapshot.surviving_charge, 0);
+            assert!(snapshot.relative_peak >= 47);
+        }
+        let snapshot = outer.finish();
+        assert_eq!(snapshot.surviving_charge, 31);
+        assert!(snapshot.relative_peak >= 78);
+        drop(held);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn nested_construction_scopes_release_only_their_own_parts_on_unwind() {
+        let memory = ExecutionMemoryBudget::new(100, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let add_parts = |bytes| {
+            let mut parts = budget.construction_reservation();
+            parts.reserve(bytes).unwrap();
+            budget
+                .lowering_memory()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .hand_over_parts(parts.reservation);
+        };
+        let outer = budget.construction_scope();
+        add_parts(10);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _inner = budget.construction_scope();
+            add_parts(20);
+            assert_eq!(memory.local_live_bytes(), 30);
+            panic!("inject a construction failure");
+        }));
+        assert!(result.is_err());
+        assert_eq!(memory.local_live_bytes(), 10);
+        drop(outer);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn attaching_execution_memory_does_not_mutate_an_unattached_clone() {
+        let original = SemanticBudget::uniform(10).unwrap();
+        let attached = original
+            .clone()
+            .with_execution_memory(ExecutionMemoryBudget::new(1, None));
+        assert!(original.execution_memory().is_none());
+        assert!(attached.execution_memory().is_some());
+        assert!(!Arc::ptr_eq(
+            original.lowering_memory().unwrap(),
+            attached.lowering_memory().unwrap()
+        ));
+    }
+
+    #[test]
+    fn independent_judged_captures_do_not_share_resident_refusal_history() {
+        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+        use brokk_bifrost_core::retention_budget::{AllocationCharge, RetentionBudget};
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        let mut budget = SemanticBudget::uniform(1).unwrap();
+        let over = SemanticWork {
+            events: 2,
+            ..SemanticWork::default()
+        };
+        let (first, _) = judge_semantic_refusals(|| {
+            let (child, _) = judge_semantic_refusals(|| {
+                let refused = AllocationCharge::acquire(&RetentionBudget::new(0), 1);
+                assert!(!refused.is_charged());
+                assert!(budget.admit(over).is_err());
+            });
+            assert_eq!(
+                child.reuse,
+                ReuseVerdict::ExecutionDependent(ExecutionCause::Other)
+            );
+        });
+        assert_eq!(
+            first.reuse,
+            ReuseVerdict::ExecutionDependent(ExecutionCause::Other)
+        );
+        let (second, refusal) = judge_semantic_refusals(|| {
+            assert!(budget.admit(over).is_err());
+        });
+        assert!(refusal.is_some());
+        assert_eq!(
+            second.reuse,
+            ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+        );
+        assert_eq!(evaluation.resident_refusals(), 1);
+    }
+
+    #[test]
     #[hardwon("#11445: aggregate replay retained transient provider failure")]
     fn typed_provider_failures_reach_the_evaluation_collector_before_formatting() {
         use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
@@ -3801,6 +5371,45 @@ mod tests {
         let error = SemanticProviderError::source_access("selected source unavailable");
         assert!(!execution.verdict().is_content());
         assert!(error.to_string().contains("selected source unavailable"));
+    }
+
+    #[test]
+    #[hardwon(
+        "#16289: a rounded evidence weight entered the resident census and changed request admission"
+    )]
+    fn candidate_evidence_census_takes_the_payload_and_retention_the_rounded_size() {
+        use crate::analyzer::semantic::service::artifact_exclusive_retained_bytes;
+        use crate::analyzer::semantic::*;
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"evidence"),
+            WorkspaceRelativePath::try_from_path(std::path::Path::new("evidence.rs")).unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"evidence"),
+            },
+            AdapterSemanticsVersion::new("evidence", StableDigest::sha256(b"evidence")).unwrap(),
+            SemanticIrVersion::current(),
+            ConfigurationFingerprint::hash_bytes(b"evidence"),
+            DependencyFingerprint::hash_bytes(b"evidence"),
+        );
+        let mut artifact = SemanticArtifact::try_new(key, Default::default(), vec![]).unwrap();
+        let census = artifact.work();
+        let before = artifact_exclusive_retained_bytes(&artifact);
+        // A payload of 1000 bytes whose retention charge is larger.
+        artifact.attach_candidate_evidence(Arc::new(()), 1000, 2048);
+        assert_eq!(
+            artifact.work().owned_text_bytes,
+            census.owned_text_bytes + 1000,
+            "the census counts the exact payload, which decides admission"
+        );
+        assert_eq!(artifact.candidate_evidence_retained_bytes(), 2048);
+        let evidence_allocation = brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+            2048 + 2 * size_of::<usize>(),
+        ) as u64;
+        assert!(
+            artifact_exclusive_retained_bytes(&artifact) >= before + evidence_allocation,
+            "the retention weight covers the rounded evidence allocation"
+        );
     }
 
     #[test]
@@ -3827,7 +5436,7 @@ mod tests {
                 nested_entries: 11,
                 ..Default::default()
             });
-            artifact.attach_candidate_evidence(Arc::new(()), 1024);
+            artifact.attach_candidate_evidence(Arc::new(()), 1024, 1024);
             Arc::new(artifact)
         };
         let base = build();
@@ -3910,7 +5519,7 @@ mod tests {
             .try_candidate_arena(|| {
                 let mut candidate =
                     SemanticArtifact::try_new(key, Default::default(), vec![]).unwrap();
-                candidate.attach_candidate_evidence(std::sync::Arc::new(()), 1024);
+                candidate.attach_candidate_evidence(std::sync::Arc::new(()), 1024, 1024);
                 candidate.charge_guarded_arena(&budget);
                 Ok::<_, ()>(Some(std::sync::Arc::new(candidate)))
             })
@@ -3928,13 +5537,14 @@ mod tests {
         candidate.retention_census_for_test(&mut census, "semantic.candidate.direct");
         let report = census.finish();
 
+        // Each artifact is weighed beyond its own base container, which is a
+        // separate allocation counted once by identity (two artifacts here, so
+        // two containers).
         let base_bytes =
-            crate::analyzer::semantic::service::retained_artifact_bytes(base.key(), &base)
-                + base.candidate_evidence_retained_bytes() as u64;
-        let candidate_bytes = crate::analyzer::semantic::service::retained_artifact_bytes(
-            candidate.key(),
-            &candidate,
-        ) + candidate.candidate_evidence_retained_bytes() as u64;
+            crate::analyzer::semantic::service::artifact_exclusive_retained_bytes(&base);
+        let candidate_bytes =
+            crate::analyzer::semantic::service::artifact_exclusive_retained_bytes(&candidate);
+        let containers = base.base_retained_bytes() + candidate.base_retained_bytes();
         assert_ne!(base_bytes, candidate_bytes);
         let artifact_groups = report
             .allocation_groups
@@ -3971,7 +5581,18 @@ mod tests {
                 .families
                 .contains(&"semantic.candidate.direct")
         );
-        assert_eq!(report.union.known_bytes, base_bytes + candidate_bytes);
+        assert_eq!(
+            report
+                .allocation_groups
+                .iter()
+                .filter(|group| group.kind == Some("semantic-artifact-base"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            report.union.known_bytes,
+            base_bytes + candidate_bytes + containers
+        );
     }
 
     #[test]
@@ -4160,6 +5781,591 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#15461: a rejected staged memo replay must not touch an enclosing admission")]
+    fn staged_memo_fill_publishes_dependency_touches_only_on_commit() {
+        let owner = Arc::new(());
+        let mut budget = SemanticBudget::uniform(100).unwrap();
+        budget.admit(evidence_rows(10)).unwrap();
+        budget.track_replay_holder(&owner, evidence_rows(10));
+        let fill_start = budget.replay_snapshot();
+        assert!(budget.has_replay_holder(&owner));
+        let fill = budget.capture_memo_fill(&fill_start);
+        drop(fill_start);
+        let enclosing = budget.replay_snapshot();
+        let result_owner = Arc::new(());
+        let before = budget.memo_admission_since(&enclosing, &result_owner);
+        let before_replay = budget.replay_since(&enclosing);
+
+        drop(budget.stage_memo_fill_with(&fill, None).unwrap());
+        let rejected = budget.memo_admission_since(&enclosing, &result_owner);
+        assert_eq!(
+            rejected.owners.keys().collect::<HashSet<_>>(),
+            before.owners.keys().collect::<HashSet<_>>()
+        );
+        assert_eq!(
+            rejected.artifacts.keys().collect::<HashSet<_>>(),
+            before.artifacts.keys().collect::<HashSet<_>>()
+        );
+        assert_eq!(rejected.acquired_owners, before.acquired_owners);
+        assert_eq!(rejected.acquired_artifacts, before.acquired_artifacts);
+        assert_eq!(rejected.transient_peak, before.transient_peak);
+        assert_eq!(budget.replay_since(&enclosing), before_replay);
+
+        budget.stage_memo_fill_with(&fill, None).unwrap().commit();
+        let accepted = budget.memo_admission_since(&enclosing, &result_owner);
+        assert!(
+            accepted
+                .owners
+                .contains_key(&(Arc::as_ptr(&owner) as usize))
+        );
+    }
+
+    #[test]
+    fn memo_fill_raw_identity_follows_child_charge() {
+        let mut parent = SemanticBudget::uniform(100).unwrap();
+        let mut child = SemanticBudget::new_child(parent.limits(), &parent.scope_snapshot());
+        let before = child.replay_snapshot();
+        child.admit(evidence_rows(30)).unwrap();
+        let fill = child.capture_memo_fill(&before);
+        child.mark_memo_fill(&fill);
+        parent
+            .apply_child_charge(SemanticWork::default(), child.into_child_charge())
+            .unwrap();
+        assert_eq!(parent.resident(), evidence_rows(30));
+        parent.replay_memo_fill_with(&fill, None).unwrap();
+        assert_eq!(parent.resident(), evidence_rows(30));
+        parent.release_transient_residency();
+        parent.replay_memo_fill_with(&fill, None).unwrap();
+        assert_eq!(parent.resident(), evidence_rows(30));
+        parent.release_transient_residency();
+        let scratch = parent.scratch_mark();
+        parent.replay_memo_fill_with(&fill, None).unwrap();
+        parent.release_scratch_since(&scratch);
+        assert_eq!(parent.resident(), SemanticWork::default());
+        parent.replay_memo_fill_with(&fill, None).unwrap();
+        assert_eq!(parent.resident(), evidence_rows(30));
+    }
+
+    #[test]
+    #[hardwon(
+        "#15461: memo hits dropped a fill's unowned retained rows, so a budget-boundary unit completed warm but stopped cold"
+    )]
+    fn memo_fill_replays_unowned_retained_rows() {
+        for owned in [false, true] {
+            let owner = Arc::new(());
+            let mut cold = SemanticBudget::uniform(100).unwrap();
+            let before = cold.replay_snapshot();
+            cold.admit(evidence_rows(60)).unwrap();
+            if owned {
+                cold.track_replay_holder(&owner, evidence_rows(60));
+            }
+            let fill = cold.capture_memo_fill(&before);
+            let mut warm = SemanticBudget::uniform(150).unwrap();
+            warm.replay_memo_fill_with(&fill, None).unwrap();
+            assert_eq!(warm.resident(), cold.resident());
+            if owned {
+                warm.replay_memo_fill_with(&fill, None).unwrap();
+                assert_eq!(warm.resident(), cold.resident());
+            }
+            let mut constrained = SemanticBudget::uniform(100).unwrap();
+            constrained.admit(evidence_rows(41)).unwrap();
+            assert!(constrained.replay_memo_fill_with(&fill, None).is_err());
+            assert_eq!(constrained.resident(), evidence_rows(41));
+            assert_eq!(constrained.refusal_count(), 0);
+            assert_eq!(
+                constrained.refusal_origins(),
+                SemanticRefusalOrigins::default()
+            );
+            assert!(constrained.admit(evidence_rows(60)).is_err());
+        }
+
+        // Only the retained check rejects this hit: the dependency and peak
+        // probe has nothing to restore. A rejected probe is a miss and must
+        // leave no refusal origin on the live budget.
+        let mut cold = SemanticBudget::uniform(100).unwrap();
+        let before = cold.replay_snapshot();
+        let mut fill = cold.capture_memo_fill(&before);
+        fill.work.retained = evidence_rows(60);
+        let mut constrained = SemanticBudget::uniform(100).unwrap();
+        constrained.admit(evidence_rows(41)).unwrap();
+        assert!(constrained.replay_memo_fill_with(&fill, None).is_err());
+        assert_eq!(constrained.resident(), evidence_rows(41));
+        assert_eq!(constrained.refusal_count(), 0);
+        assert_eq!(
+            constrained.refusal_origins(),
+            SemanticRefusalOrigins::default()
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#15461: inherited projection owners died between output units and prevented memo hits"
+    )]
+    fn memo_hit_reanchors_inherited_owner_to_already_resident_allocation() {
+        use crate::analyzer::semantic::service::{
+            SemanticAdapterIdentity, semantic_artifact_key_from_content,
+        };
+        use crate::analyzer::semantic::{ContentIdentity, DependencyFingerprint, ProcedureId};
+
+        struct Reacquirer {
+            owner: Option<Arc<Vec<u8>>>,
+            procedure: crate::analyzer::semantic::DurableProcedureKey,
+            census: SemanticWork,
+        }
+        impl MemoDependencyReacquirer for Reacquirer {
+            fn hold_source(
+                &self,
+                _: &MemoSourceDependency,
+                _: usize,
+            ) -> Result<MemoDependencyGuard, MemoDependencyRefusal> {
+                self.owner
+                    .as_ref()
+                    .map(|owner| MemoDependencyGuard::new(owner.clone(), self.census, None))
+                    .ok_or(MemoDependencyRefusal::MissingDependency)
+            }
+            fn resident_payload_projection(
+                &self,
+                procedure: &crate::analyzer::semantic::DurableProcedureKey,
+                _artifact: &Weak<SemanticArtifact>,
+            ) -> Result<MemoDependencyGuard, MemoDependencyRefusal> {
+                if procedure != &self.procedure {
+                    return Err(MemoDependencyRefusal::MissingDependency);
+                }
+                self.hold_source(
+                    &MemoSourceDependency {
+                        procedure: procedure.clone(),
+                        acquisition: MemoSourceAcquisition::Hold,
+                    },
+                    0,
+                )
+            }
+        }
+        let file = ProjectFile::new(std::env::temp_dir(), "reanchor.rs");
+        let artifact = semantic_artifact_key_from_content(
+            &file,
+            brokk_bifrost_core::analyzer::model::LanguageDialect::Standard(
+                brokk_bifrost_core::analyzer::model::Language::Rust,
+            ),
+            ContentIdentity::from_digest(StableDigest::sha256(b"source")),
+            None,
+            SemanticAdapterIdentity::for_adapter(
+                "test",
+                b"1",
+                b"",
+                DependencyFingerprint::from_digest(StableDigest::sha256(b"")),
+            ),
+        )
+        .unwrap();
+        let procedure = (
+            artifact,
+            ProcedureId::new(0),
+            crate::analyzer::semantic::ProcedureInterpretation::Base,
+        );
+        let artifact = Arc::new(
+            SemanticArtifact::try_new(procedure.0.clone(), Default::default(), vec![]).unwrap(),
+        );
+        let other_artifact = Arc::new(
+            SemanticArtifact::try_new(procedure.0.clone(), Default::default(), vec![]).unwrap(),
+        );
+        let digest = StableDigest::sha256(b"full projection");
+        let census = evidence_rows(20);
+        for projection in [true, false] {
+            let old = Arc::new(vec![0]);
+            let mut cold = SemanticBudget::uniform(100).unwrap();
+            let empty_snapshot = cold.replay_snapshot();
+            cold.admit(census).unwrap();
+            cold.track_replay_holder(&old, census);
+            if projection {
+                cold.record_payload_projection_reacquisition(
+                    &old,
+                    procedure.clone(),
+                    digest,
+                    vec![Arc::downgrade(&artifact)],
+                    vec![],
+                    vec![StableDigest::sha256(b"provenance")],
+                );
+            } else {
+                cold.record_source_reacquisition(
+                    &old,
+                    MemoSourceDependency {
+                        procedure: procedure.clone(),
+                        acquisition: MemoSourceAcquisition::Hold,
+                    },
+                );
+            }
+            let snapshot = cold.replay_snapshot();
+            assert!(cold.has_replay_holder(&old));
+            let fill = cold.capture_memo_fill(&snapshot);
+            let acquired_fill = cold.capture_memo_fill(&empty_snapshot);
+            let mut overfull_fill = fill.clone();
+            overfull_fill.work.retained = evidence_rows(81);
+            drop(old);
+            drop(cold);
+
+            for case in if projection { 0..9 } else { 0..1 } {
+                let current = Arc::new(vec![1]);
+                let mut hit = SemanticBudget::uniform(100).unwrap();
+                if case != 4 {
+                    hit.admit(census).unwrap();
+                    hit.track_replay_holder(&current, census);
+                    if projection {
+                        hit.record_payload_projection_reacquisition(
+                            &current,
+                            procedure.clone(),
+                            if case == 2 {
+                                StableDigest::sha256(b"different")
+                            } else {
+                                digest
+                            },
+                            vec![Arc::downgrade(if case == 6 {
+                                &other_artifact
+                            } else {
+                                &artifact
+                            })],
+                            vec![],
+                            vec![if case == 8 {
+                                StableDigest::sha256(b"different provenance")
+                            } else {
+                                StableDigest::sha256(b"provenance")
+                            }],
+                        );
+                    }
+                }
+                let before = hit.replay_snapshot();
+                let before_resident = hit.resident();
+                let reacquirer = Reacquirer {
+                    owner: (case != 1).then(|| current.clone()),
+                    procedure: procedure.clone(),
+                    census: if case == 3 { evidence_rows(21) } else { census },
+                };
+                let selected_fill = match case {
+                    5 => &acquired_fill,
+                    7 => &overfull_fill,
+                    _ => &fill,
+                };
+                let result = hit.replay_memo_fill_with(selected_fill, Some(&reacquirer));
+                if case == 0 || case == 5 {
+                    result.unwrap();
+                    assert_eq!(hit.resident(), before_resident);
+                    let touched = before.owner.lock().unwrap();
+                    assert_eq!(touched.owners.len(), 1);
+                    assert!(touched.owners.contains(&(Arc::as_ptr(&current) as usize)));
+                } else {
+                    if case == 7 {
+                        assert!(matches!(
+                            result,
+                            Err(SemanticMemoAdmissionMiss::Residency(_))
+                        ));
+                    } else {
+                        assert!(matches!(
+                            result,
+                            Err(SemanticMemoAdmissionMiss::MissingDependency)
+                        ));
+                    }
+                    assert_eq!(hit.resident(), before_resident);
+                    assert!(before.owner.lock().unwrap().owners.is_empty());
+                }
+                assert_eq!(hit.refusal_count(), 0);
+                assert_eq!(hit.refusal_origins(), SemanticRefusalOrigins::default());
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15461: reacquiring an already-resident source during a memo hit charged it twice and leaked the second charge"
+    )]
+    fn acquired_source_reanchor_refunds_the_single_resident_charge() {
+        use crate::analyzer::semantic::service::{
+            SemanticAdapterIdentity, semantic_artifact_key_from_content,
+        };
+        use crate::analyzer::semantic::{ContentIdentity, DependencyFingerprint, ProcedureId};
+
+        struct Sources(Weak<Vec<u8>>);
+        impl MemoDependencyReacquirer for Sources {
+            fn hold_source(
+                &self,
+                _: &MemoSourceDependency,
+                _: usize,
+            ) -> Result<MemoDependencyGuard, MemoDependencyRefusal> {
+                let source = self
+                    .0
+                    .upgrade()
+                    .ok_or(MemoDependencyRefusal::MissingDependency)?;
+                Ok(MemoDependencyGuard::new(
+                    source,
+                    SemanticWork {
+                        source_bytes: 20,
+                        ..Default::default()
+                    },
+                    None,
+                ))
+            }
+        }
+        let file = ProjectFile::new(std::env::temp_dir(), "acquired-source.rs");
+        let artifact = semantic_artifact_key_from_content(
+            &file,
+            brokk_bifrost_core::analyzer::model::LanguageDialect::Standard(
+                brokk_bifrost_core::analyzer::model::Language::Rust,
+            ),
+            ContentIdentity::hash_bytes(b"source"),
+            None,
+            SemanticAdapterIdentity::for_adapter(
+                "test",
+                b"1",
+                b"",
+                DependencyFingerprint::hash_bytes(b""),
+            ),
+        )
+        .unwrap();
+        let dependency = MemoSourceDependency {
+            procedure: (
+                artifact,
+                ProcedureId::new(0),
+                crate::analyzer::semantic::ProcedureInterpretation::Base,
+            ),
+            acquisition: MemoSourceAcquisition::Hold,
+        };
+        let old_source = Arc::new(vec![0_u8; 20]);
+        let mut cold = SemanticBudget::uniform(100).unwrap();
+        let before = cold.replay_snapshot();
+        cold.hold_source(&old_source, 20).unwrap();
+        cold.record_source_reacquisition(&old_source, dependency);
+        let fill = cold.capture_memo_fill(&before);
+        assert!(
+            fill.admission
+                .acquired_owners
+                .contains(&(Arc::as_ptr(&old_source) as usize))
+        );
+        drop(old_source);
+        drop(cold);
+
+        let source = Arc::new(vec![0_u8; 20]);
+        let source_key = Arc::as_ptr(&source) as usize;
+        let mut hit = SemanticBudget::uniform(40).unwrap();
+        let baseline = evidence_rows(7);
+        hit.admit(baseline).unwrap();
+        hit.hold_source(&source, 20).unwrap();
+        let before = hit.replay_snapshot();
+        let already_resident = hit.resident();
+        hit.replay_memo_fill_with(&fill, Some(&Sources(Arc::downgrade(&source))))
+            .unwrap();
+        assert_eq!(hit.resident(), already_resident);
+        assert!(before.owner.lock().unwrap().owners.contains(&source_key));
+        assert_eq!(hit.refusal_count(), 0);
+        assert_eq!(hit.refusal_origins(), SemanticRefusalOrigins::default());
+        drop(source);
+        hit.reconcile_residency();
+        assert_eq!(hit.resident(), baseline);
+        assert_eq!(hit.ledger.used(), baseline);
+        assert!(!hit.resident_owners.contains_key(&source_key));
+    }
+
+    #[test]
+    #[hardwon(
+        "#16158: repeated memo hits reacquired an expired Hold source and pinned a second allocation"
+    )]
+    fn repeated_source_reanchor_reuses_the_live_replacement() {
+        use crate::analyzer::semantic::service::{
+            SemanticAdapterIdentity, semantic_artifact_key_from_content,
+        };
+        use crate::analyzer::semantic::{ContentIdentity, DependencyFingerprint, ProcedureId};
+
+        struct Sources {
+            calls: std::cell::Cell<usize>,
+            lifetime: Weak<()>,
+        }
+        impl MemoDependencyReacquirer for Sources {
+            fn hold_source(
+                &self,
+                _: &MemoSourceDependency,
+                _: usize,
+            ) -> Result<MemoDependencyGuard, MemoDependencyRefusal> {
+                self.calls.set(self.calls.get() + 1);
+                Ok(MemoDependencyGuard::new(
+                    Arc::new(vec![0_u8; 20]),
+                    SemanticWork {
+                        source_bytes: 20,
+                        ..Default::default()
+                    },
+                    Some(self.lifetime.clone()),
+                ))
+            }
+        }
+        let file = ProjectFile::new(std::env::temp_dir(), "acquired-source.rs");
+        let artifact = semantic_artifact_key_from_content(
+            &file,
+            brokk_bifrost_core::analyzer::model::LanguageDialect::Standard(
+                brokk_bifrost_core::analyzer::model::Language::Rust,
+            ),
+            ContentIdentity::hash_bytes(b"source"),
+            None,
+            SemanticAdapterIdentity::for_adapter(
+                "test",
+                b"1",
+                b"",
+                DependencyFingerprint::hash_bytes(b""),
+            ),
+        )
+        .unwrap();
+        let dependency = MemoSourceDependency {
+            procedure: (
+                artifact,
+                ProcedureId::new(0),
+                crate::analyzer::semantic::ProcedureInterpretation::Base,
+            ),
+            acquisition: MemoSourceAcquisition::Hold,
+        };
+        // Exercise both inherited dependencies and dependencies acquired by
+        // the fill, whose admission occurs after the transient-peak check.
+        for acquired in [false, true] {
+            let old_source = Arc::new(vec![0_u8; 20]);
+            let old_key = Arc::as_ptr(&old_source) as usize;
+            let mut cold = SemanticBudget::uniform(100).unwrap();
+            let empty = cold.replay_snapshot();
+            cold.hold_source(&old_source, 20).unwrap();
+            cold.record_source_reacquisition(&old_source, dependency.clone());
+            let before = if acquired {
+                empty
+            } else {
+                cold.replay_snapshot()
+            };
+            assert!(cold.has_replay_holder(&old_source));
+            let fill = cold.capture_memo_fill(&before);
+            assert_eq!(fill.admission.acquired_owners.contains(&old_key), acquired);
+            drop(old_source);
+            drop(cold);
+
+            let lifetime = Arc::new(());
+            let sources = Sources {
+                calls: std::cell::Cell::new(0),
+                lifetime: Arc::downgrade(&lifetime),
+            };
+            let mut hit = SemanticBudget::uniform(50).unwrap();
+            let baseline = evidence_rows(7);
+            hit.admit(baseline).unwrap();
+            hit.replay_memo_fill_with(&fill, Some(&sources)).unwrap();
+            assert_eq!(sources.calls.get(), 1);
+            assert_eq!(hit.resident().source_bytes, 20);
+            let first_resident = hit.resident();
+            let before_second = hit.replay_snapshot();
+            hit.replay_memo_fill_with(&fill, Some(&sources)).unwrap();
+            assert_eq!(sources.calls.get(), 1);
+            assert_eq!(hit.resident(), first_resident);
+            assert_eq!(hit.resident_owners.len(), 1);
+            let live_key = *hit.resident_owners.keys().next().unwrap();
+            assert_ne!(live_key, old_key);
+            assert!(
+                before_second
+                    .owner
+                    .lock()
+                    .unwrap()
+                    .owners
+                    .contains(&live_key)
+            );
+            assert_eq!(hit.refusal_count(), 0);
+            assert_eq!(hit.refusal_origins(), SemanticRefusalOrigins::default());
+
+            drop(lifetime);
+            hit.reconcile_residency();
+            assert_eq!(hit.resident(), baseline);
+            assert_eq!(hit.ledger.used(), baseline);
+            assert!(hit.resident_owners.is_empty());
+            assert!(hit.reanchored_owners.is_empty());
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15461: a consumer pin taken between a memo hit's retained precheck and its replay panicked and recorded a shared refusal"
+    )]
+    fn memo_fill_replay_is_a_miss_when_a_consumer_pin_changes_the_balance() {
+        use crate::analyzer::semantic::capabilities::SemanticCapabilities;
+        use crate::analyzer::semantic::service::{
+            CachedSemanticArtifact, SemanticAdapterIdentity, semantic_artifact_key_from_content,
+        };
+        use crate::analyzer::semantic::{ContentIdentity, DependencyFingerprint};
+        let file = ProjectFile::new(std::env::temp_dir(), "pin_race.rs");
+        let key = semantic_artifact_key_from_content(
+            &file,
+            brokk_bifrost_core::analyzer::model::LanguageDialect::Standard(
+                brokk_bifrost_core::analyzer::model::Language::Rust,
+            ),
+            ContentIdentity::from_digest(StableDigest::sha256(b"source")),
+            None,
+            SemanticAdapterIdentity::for_adapter(
+                "test",
+                b"1",
+                b"",
+                DependencyFingerprint::from_digest(StableDigest::sha256(b"")),
+            ),
+        )
+        .unwrap();
+        let artifact = Arc::new(
+            crate::analyzer::semantic::SemanticArtifact::try_new(
+                key,
+                SemanticCapabilities::default(),
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let census = artifact.work();
+        let largest = SemanticBudgetDimension::ALL
+            .iter()
+            .map(|dimension| census.get(*dimension))
+            .max()
+            .unwrap();
+        assert_ne!(largest, 0, "the artifact has a census");
+        // Only the complete-artifact cache holds the artifact, so the live
+        // budget's resident balance leaves its census out.
+        let cached = CachedSemanticArtifact::new(&artifact);
+        drop(artifact);
+        let mut live = SemanticBudget::uniform(2 * largest).unwrap();
+        live.admit_artifact_rows(census).unwrap();
+        live.track_resident_artifact(cached.arc());
+        let balance = live.used();
+
+        // The fill retains rows that fit beside nothing, but not beside the
+        // artifact once a consumer holds it.
+        let mut cold = SemanticBudget::uniform(1).unwrap();
+        let before = cold.replay_snapshot();
+        let mut fill = cold.capture_memo_fill(&before);
+        fill.work.retained = SemanticWork::uniform(largest + 1);
+        // A consumer holds the artifact when its dependencies are admitted, so
+        // it stays registered. It lets go before the retained check, which then
+        // passes, and holds it again before the replay's own reconciliation
+        // counts it.
+        let pinned = std::rc::Rc::new(std::cell::RefCell::new(vec![cached.arc().clone()]));
+        let cached_allocation = Arc::downgrade(cached.arc());
+        let holder = std::rc::Rc::clone(&pinned);
+        let mut calls = 0;
+        MEMO_HIT_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                calls += 1;
+                match calls {
+                    1 => holder.borrow_mut().clear(),
+                    2 => holder.borrow_mut().push(
+                        cached_allocation
+                            .upgrade()
+                            .expect("cache holds the artifact"),
+                    ),
+                    _ => unreachable!("one admission and one replay"),
+                }
+            }));
+        });
+        let result = live.replay_memo_fill_with(&fill, None);
+        MEMO_HIT_HOOK.with(|slot| slot.borrow_mut().take());
+        assert_eq!(pinned.borrow().len(), 1, "the pin was retaken mid-replay");
+        assert!(matches!(
+            result,
+            Err(SemanticMemoAdmissionMiss::Residency(_))
+        ));
+        assert_eq!(live.used(), balance);
+        assert_eq!(live.refusal_count(), 0);
+        assert_eq!(live.refusal_origins(), SemanticRefusalOrigins::default());
+    }
+
+    #[test]
     #[hardwon("#10893: dropped policy source sessions prevented every warm summary hit")]
     fn expired_source_reacquisition_preserves_cold_peak_edges() {
         use crate::analyzer::semantic::service::{
@@ -4231,12 +6437,14 @@ mod tests {
             );
             fill.admit(scratch).unwrap();
             fill.release_admission(scratch);
-            let admission = fill.memo_admission_since(&before, &Arc::new(()));
+            let admission = fill.capture_memo_fill(&before);
             drop(owner);
             drop(fill);
             for limit in [99, 100] {
                 let mut warm = SemanticBudget::uniform(limit).unwrap();
-                let accepted = warm.admit_memo_hit_with(&admission, Some(&sources)).is_ok();
+                let accepted = warm
+                    .replay_memo_fill_with(&admission, Some(&sources))
+                    .is_ok();
                 let mut cold = SemanticBudget::uniform(limit).unwrap();
                 let owner = Arc::new(vec![0_u8; 20]);
                 cold.hold_source(&owner, 20).unwrap();
@@ -4253,7 +6461,7 @@ mod tests {
                     let mut parent = SemanticBudget::uniform(limit).unwrap();
                     let mut child = SemanticBudget::new_root_child(&parent);
                     child
-                        .admit_memo_hit_with(&admission, Some(&sources))
+                        .replay_memo_fill_with(&admission, Some(&sources))
                         .unwrap();
                     parent.absorb_root_work(child);
                     assert_eq!(parent.resident(), source);
@@ -4265,7 +6473,7 @@ mod tests {
                     };
                     let mut region = SemanticBudget::uniform(limit).unwrap();
                     region
-                        .admit_memo_hit_with(&admission, Some(&scoped))
+                        .replay_memo_fill_with(&admission, Some(&scoped))
                         .unwrap();
                     let staging = region.clone();
                     drop(provider);
@@ -4277,6 +6485,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[hardwon("#19639: filtered memo admissions retained large empty owner tables")]
+    fn memo_admission_does_not_clone_excluded_owner_capacity() {
+        let mut budget = SemanticBudget::default();
+        let holders: Vec<_> = (0..128).map(|_| Arc::new(0u64)).collect();
+        for holder in &holders {
+            budget.track_replay_holder(holder, evidence_rows(1));
+        }
+        let before = budget.replay_snapshot();
+        let result = Arc::new(());
+        let mut old = (*budget.resident_owners).clone();
+        old.remove(&(Arc::as_ptr(&result) as usize));
+        old.retain(|key, (owner, _)| owner.strong_count() > 0 && !before.owners.contains_key(key));
+        let admission = budget.memo_admission_since(&before, &result);
+        assert!(old.is_empty());
+        assert_eq!(admission.owners.len(), old.len());
+        assert_eq!(admission.owners.capacity(), 0);
+        assert_eq!(admission.artifacts.entries.capacity(), 0);
+        assert_eq!(admission.artifacts.components.capacity(), 0);
+        assert_eq!(admission.inherited_components.capacity(), 0);
+        assert_eq!(admission.acquired_owners.capacity(), 0);
+        assert_eq!(admission.acquired_artifacts.capacity(), 0);
     }
 
     #[test]
@@ -4910,6 +7142,22 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#16193: a rejected field-slot replay must not report a cold refusal")]
+    fn released_artifact_replay_miss_does_not_record_a_refusal() {
+        let mut budget = SemanticBudget::uniform(10).unwrap();
+        let census = SemanticWork {
+            nested_entries: 8,
+            ..SemanticWork::default()
+        };
+        budget.admit_artifact_rows(census).unwrap();
+        let key = StableDigest::sha256(b"released artifact");
+        assert!(budget.replay_released_artifact_census(key, census).is_err());
+        assert_eq!(budget.refusal_count(), 0);
+        assert!(budget.admit_artifact_rows(census).is_err());
+        assert_eq!(budget.refusal_count(), 1);
+    }
+
+    #[test]
     fn sibling_conversion_census_charges_are_independent_of_batch_order() {
         let parent = SemanticBudget::uniform(4096).expect("parent");
         let snapshot = parent.scope_snapshot();
@@ -5127,6 +7375,90 @@ mod tests {
         assert!(execution.work().exhausted);
         assert!(!execution.can_replay_charge(&before, &charge));
         assert!(!execution.replay_charge(&before, &charge));
+    }
+
+    #[test]
+    fn execution_union_capture_records_precharged_files_and_overlapping_replays() {
+        let a = mock_file();
+        let b = ProjectFile::new(std::env::temp_dir(), "src/union-b.ts");
+        let fill = SemanticExecutionBudget::new(4);
+        assert!(fill.admit_materialization(&a));
+        let capture = fill.capture_touches();
+        assert!(fill.admit_materialization(&a));
+        assert!(fill.admit_materialization(&b));
+        assert!(fill.charge_external_query_work(1, 3));
+        let charge = fill.charge_for_touches(&capture).unwrap();
+        assert_eq!(charge.materialized_files.len(), 2);
+        let consumer = SemanticExecutionBudget::new(4);
+        assert!(consumer.admit_materialization(&a));
+        let enclosing = consumer.capture_touches();
+        assert!(
+            consumer
+                .replay_union_charge_with(&charge, || Some(()))
+                .is_some()
+        );
+        assert_eq!(consumer.work().materialized_files, 3);
+        assert_eq!(consumer.work().traversal_steps, 3);
+        assert_eq!(
+            consumer
+                .charge_for_touches(&enclosing)
+                .unwrap()
+                .materialized_files
+                .len(),
+            2
+        );
+        assert!(
+            consumer
+                .replay_union_charge_with(&charge, || Some(()))
+                .is_some()
+        );
+        assert_eq!(consumer.work().materialized_files, 4);
+        assert_eq!(consumer.work().traversal_steps, 6);
+        let before = consumer.snapshot();
+        let execution =
+            Arc::new(brokk_bifrost_core::analyzer::carried_context::EvaluationExecution::default());
+        let _scope = execution.install();
+        assert!(
+            consumer
+                .replay_union_charge_with(&charge, || -> Option<()> {
+                    panic!("rejected union must not stage companion")
+                })
+                .is_none()
+        );
+        assert_eq!(consumer.snapshot(), before);
+        assert_eq!(consumer.refusal_count(), 0);
+        assert!(execution.verdict().is_content());
+    }
+
+    #[test]
+    fn execution_touch_capture_does_not_copy_or_scan_existing_files() {
+        let execution = SemanticExecutionBudget::new(2048);
+        for index in 0..1024 {
+            assert!(execution.admit_materialization(&ProjectFile::new(
+                std::env::temp_dir(),
+                format!("src/existing-{index}.rs")
+            )));
+        }
+        let address = {
+            let state = execution.state.lock().unwrap();
+            assert_eq!(Arc::strong_count(&state.materialized_files), 1);
+            Arc::as_ptr(&state.materialized_files)
+        };
+        EXECUTION_FULL_DELTA_TEST_COUNT.with(|count| count.set(0));
+        let capture = execution.capture_touches();
+        assert_eq!(
+            Arc::strong_count(&execution.state.lock().unwrap().materialized_files),
+            1
+        );
+        let new_file = ProjectFile::new(std::env::temp_dir(), "src/new-capture.rs");
+        assert!(execution.admit_materialization(&new_file));
+        let charge = execution.charge_for_touches(&capture).unwrap();
+        assert_eq!(&*charge.materialized_files, &[new_file]);
+        assert_eq!(
+            Arc::as_ptr(&execution.state.lock().unwrap().materialized_files),
+            address
+        );
+        EXECUTION_FULL_DELTA_TEST_COUNT.with(|count| assert_eq!(count.get(), 0));
     }
 
     #[test]
@@ -5450,11 +7782,7 @@ mod tests {
             SemanticOutcome::Unproven { partial: 5, work },
             SemanticOutcome::ExceededBudget {
                 partial: Some(6),
-                exceeded: SemanticBudgetExceeded {
-                    dimension: SemanticBudgetDimension::ProgramPoints,
-                    limit: 2,
-                    attempted: 3,
-                },
+                exceeded: SemanticBudgetExceeded::new(SemanticBudgetDimension::ProgramPoints, 2, 3),
                 work,
             },
             SemanticOutcome::Cancelled {
@@ -5507,11 +7835,7 @@ mod tests {
         assert!(
             SemanticOutcome::ExceededBudget {
                 partial: Some(3_u32),
-                exceeded: SemanticBudgetExceeded {
-                    dimension: SemanticBudgetDimension::ProgramPoints,
-                    limit: 2,
-                    attempted: 3,
-                },
+                exceeded: SemanticBudgetExceeded::new(SemanticBudgetDimension::ProgramPoints, 2, 3),
                 work,
             }
             .completed_replay()
@@ -5529,11 +7853,7 @@ mod tests {
 
     #[test]
     fn exceeded_budget_mapping_preserves_full_measurement() {
-        let exceeded = SemanticBudgetExceeded {
-            dimension: SemanticBudgetDimension::NestedEntries,
-            limit: 8,
-            attempted: 13,
-        };
+        let exceeded = SemanticBudgetExceeded::new(SemanticBudgetDimension::NestedEntries, 8, 13);
         let work = SemanticWork {
             nested_entries: 8,
             ..SemanticWork::default()
@@ -5573,6 +7893,37 @@ mod tests {
         let already_replayed = replay.snapshot();
         assert!(!replay.replay_charge(&before, &charge));
         assert_eq!(replay.snapshot(), already_replayed);
+    }
+
+    #[test]
+    fn output_unit_readmits_an_artifact_held_by_its_batch() {
+        use crate::analyzer::semantic::*;
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"unit"),
+            WorkspaceRelativePath::try_from_path(std::path::Path::new("unit.rs")).unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"unit"),
+            },
+            AdapterSemanticsVersion::new("unit", StableDigest::sha256(b"unit")).unwrap(),
+            SemanticIrVersion::current(),
+            ConfigurationFingerprint::hash_bytes(b"unit"),
+            DependencyFingerprint::hash_bytes(b"unit"),
+        );
+        let mut artifact = SemanticArtifact::try_new(key, Default::default(), vec![]).unwrap();
+        artifact.include_candidate_census(SemanticWork {
+            nested_entries: 3,
+            ..Default::default()
+        });
+        let artifact = Arc::new(artifact);
+        let mut limits = SemanticWork::uniform(usize::MAX);
+        limits.nested_entries = artifact.work().nested_entries - 1;
+        let batch = SemanticBudget::new(limits).unwrap();
+        assert!(batch.unit_ledger().admit_held_artifact(&artifact).is_err());
+        let mut batch = SemanticBudget::producer();
+        batch.charge_complete_artifact(&artifact).unwrap();
+        batch.ledger = batch.ledger.with_limits(limits);
+        assert!(batch.unit_ledger().admit_held_artifact(&artifact).is_err());
     }
 
     #[test]
@@ -5704,18 +8055,209 @@ mod tests {
         let later = batch.unit_ledger();
         assert!(later.has_charged_artifact(paid_by_unit));
     }
+    // The sweep's outer transaction can still fail after individual fills
+    // succeed. Keep their touches private until the whole sequence commits.
+    fn replay_sweep(budget: &mut SemanticBudget, fills: &[SemanticMemoFill]) -> Option<()> {
+        let mut probe = budget.speculative();
+        let touches = probe.isolate_memo_touches();
+        for fill in fills {
+            probe.replay_memo_fill_with(fill, None).ok()?;
+        }
+        probe.commit_memo_touches(touches);
+        budget.commit_probe(probe);
+        Some(())
+    }
+
+    #[test]
+    fn rejected_sweep_does_not_publish_dependency_touches_or_refusals() {
+        let holder = Arc::new(());
+        let mut cold = SemanticBudget::default();
+        let start = cold.replay_snapshot();
+        cold.admit_held(evidence_rows(20)).unwrap();
+        cold.track_replay_holder(&holder, evidence_rows(20));
+        let first = cold.capture_memo_fill(&start);
+        let start = cold.replay_snapshot();
+        cold.admit(evidence_rows(10)).unwrap();
+        let mut second = cold.capture_memo_fill(&start);
+        // Exercise refusal in the retained replay after dependency admission
+        // succeeds, as when another policy changes the balance mid-replay.
+        second.admission.transient_peak = SemanticWork::default();
+        let fills = [first, second];
+        let mut original = SemanticBudget::uniform(25).unwrap();
+        let snapshot = original.replay_snapshot();
+        let mut sequential = original.clone();
+        sequential.replay_memo_fill_with(&fills[0], None).unwrap();
+        assert!(sequential.replay_memo_fill_with(&fills[1], None).is_err());
+        // The oracle's successful prefix really touched the dependency.
+        assert_eq!(snapshot.owner.lock().unwrap().owners.len(), 1);
+        snapshot.owner.lock().unwrap().owners.clear();
+        assert!(replay_sweep(&mut original, &fills).is_none());
+        assert!(snapshot.owner.lock().unwrap().owners.is_empty());
+        assert_eq!(
+            original.replay_since(&snapshot),
+            SemanticBudgetReplay::default()
+        );
+        assert_eq!(original.resident(), SemanticWork::default());
+        assert_eq!(original.refusal_count(), 0);
+        assert_eq!(original.first_refusal(), None);
+        assert_eq!(
+            original.refusal_origins(),
+            SemanticRefusalOrigins::default()
+        );
+        // Also discard a successful sequence on a later fence/stop rejection.
+        let mut probe = original.speculative();
+        let touches = probe.isolate_memo_touches();
+        probe.replay_memo_fill_with(&fills[0], None).unwrap();
+        drop(probe);
+        drop(touches);
+        assert!(snapshot.owner.lock().unwrap().owners.is_empty());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn sweep_budget_replay_matches_ordered_fills_with_retained_residency(
+            members in proptest::collection::vec((0usize..4, 1usize..12, 0usize..8, 0usize..8), 0..30),
+            limit in 20usize..500,
+            initial_work in 0usize..30,
+            prepaid in 0u8..16,
+            inherit in proptest::bool::ANY,
+        ) {
+            let holders: Vec<_> = (0..4).map(|_| Arc::new(())).collect();
+            let mut fills = Vec::new();
+            for &(owner, scratch, work, retained) in &members {
+                let mut cold = SemanticBudget::default();
+                let before = cold.replay_snapshot();
+                let census = evidence_rows(owner + 1);
+                cold.admit_held(census).unwrap();
+                cold.track_replay_holder(&holders[owner], census);
+                cold.admit(evidence_rows(scratch)).unwrap();
+                cold.release_admission(evidence_rows(scratch));
+                cold.charge_work(evidence_rows(work));
+                cold.admit(evidence_rows(retained)).unwrap();
+                fills.push(cold.capture_memo_fill(&before));
+            }
+            let mut initial = SemanticBudget::uniform(limit).unwrap();
+            for (index, holder) in holders.iter().enumerate() {
+                if prepaid & (1 << index) != 0 {
+                    initial.admit_held(evidence_rows(index + 1)).unwrap();
+                    initial.track_replay_holder(holder, evidence_rows(index + 1));
+                }
+            }
+            if inherit { initial = SemanticBudget::new_root_child(&initial); }
+            initial.charge_work(evidence_rows(initial_work));
+            let outer = initial.replay_snapshot();
+            let inner = initial.replay_snapshot();
+            let mut sweep = initial.clone();
+            let accepted = replay_sweep(&mut sweep, &fills).is_some();
+            if !accepted {
+                proptest::prop_assert_eq!(sweep.used(), initial.used());
+                proptest::prop_assert_eq!(sweep.resident(), initial.resident());
+                proptest::prop_assert_eq!(sweep.replay_since(&outer), initial.replay_since(&outer));
+                proptest::prop_assert_eq!(sweep.memo_touch_counts_for_test(), vec![(0, 0), (0, 0)]);
+            }
+            let mut sequential = initial.clone();
+            let oracle_accepted = fills.iter().all(|fill| sequential.replay_memo_fill_with(fill, None).is_ok());
+            proptest::prop_assert_eq!(accepted, oracle_accepted);
+            if accepted {
+                proptest::prop_assert_eq!(sweep.used(), sequential.used());
+                proptest::prop_assert_eq!(sweep.performed(), sequential.performed());
+                proptest::prop_assert_eq!(sweep.root_work_peak(), sequential.root_work_peak());
+                proptest::prop_assert_eq!(sweep.resident(), sequential.resident());
+                proptest::prop_assert_eq!(sweep.resident_peak(), sequential.resident_peak());
+                proptest::prop_assert_eq!(sweep.own.peak, sequential.own.peak);
+                proptest::prop_assert_eq!(sweep.replay_since(&outer), sequential.replay_since(&outer));
+                proptest::prop_assert_eq!(sweep.replay_since(&inner), sequential.replay_since(&inner));
+                let result = Arc::new(());
+                let containing_sweep = sweep.memo_admission_since(&outer, &result);
+                let containing_sequential = sequential.memo_admission_since(&outer, &result);
+                for allowance in [10, 20, 50, 100, 500] {
+                    let mut a = SemanticBudget::uniform(allowance).unwrap();
+                    let mut b = SemanticBudget::uniform(allowance).unwrap();
+                    proptest::prop_assert_eq!(a.admit_memo_hit(&containing_sweep).is_ok(), b.admit_memo_hit(&containing_sequential).is_ok());
+                }
+            }
+            proptest::prop_assert_eq!(initial.refusal_count(), 0);
+            proptest::prop_assert_eq!(sweep.refusal_count(), 0);
+            proptest::prop_assert_eq!(sweep.refusal_origins(), SemanticRefusalOrigins::default());
+        }
+    }
+
+    #[test]
+    fn sweep_replays_work_above_lane_limit_when_residency_fits() {
+        let holder = Arc::new(());
+        let mut cold = SemanticBudget::default();
+        let start = cold.replay_snapshot();
+        cold.admit_held(evidence_rows(2)).unwrap();
+        cold.track_replay_holder(&holder, evidence_rows(2));
+        cold.charge_work(evidence_rows(10));
+        let fill = cold.capture_memo_fill(&start);
+        let fills = vec![fill; 100];
+        let mut budget = SemanticBudget::uniform(10).unwrap();
+        budget.charge_work(evidence_rows(100));
+        assert!(replay_sweep(&mut budget, &fills).is_some());
+        assert_eq!(budget.resident_peak().evidence, 4);
+        assert_eq!(budget.resident().evidence, 2);
+        assert_eq!(budget.root_work_peak().evidence, 1100);
+        assert_eq!(budget.refusal_count(), 0);
+    }
+
+    #[test]
+    #[hardwon(
+        "9a220f29bf1e: sweep fit peaks counted an acquired retained dependency twice in containing memos"
+    )]
+    fn sweep_acquired_member_commits_ordinary_peak_to_every_observer() {
+        let held = Arc::new(());
+        let mut cold = SemanticBudget::default();
+        let before = cold.replay_snapshot();
+        cold.admit_held(evidence_rows(20)).unwrap();
+        cold.track_replay_holder(&held, evidence_rows(20));
+        cold.admit(evidence_rows(80)).unwrap();
+        cold.release_admission(evidence_rows(80));
+        let member = cold.capture_memo_fill(&before);
+        assert_eq!(member.admission.acquired_owners.len(), 1);
+        assert_eq!(member.admission.transient_peak.evidence, 100);
+        for allowance in [99, 100, 119, 120, 150] {
+            let mut initial = SemanticBudget::uniform(allowance).unwrap();
+            let outer = initial.replay_snapshot();
+            let inner = initial.replay_snapshot();
+            let mut sequential = initial.clone();
+            let ordinary = sequential.replay_memo_fill_with(&member, None).is_ok();
+            let mut sweep = initial.clone();
+            assert_eq!(
+                replay_sweep(&mut sweep, std::slice::from_ref(&member)).is_some(),
+                ordinary
+            );
+            assert_eq!(ordinary, allowance >= 100);
+            assert_eq!(sweep.resident_peak(), sequential.resident_peak());
+            assert_eq!(sweep.own.peak, sequential.own.peak);
+            for observer in [&outer, &inner] {
+                assert_eq!(
+                    sweep.replay_since(observer),
+                    sequential.replay_since(observer)
+                );
+            }
+            let (_, ordinary_demand) = initial.with_admission_peak(|budget| {
+                budget.clone().replay_memo_fill_with(&member, None).ok();
+            });
+            let (_, sweep_demand) = initial.with_admission_peak(|budget| {
+                replay_sweep(&mut budget.clone(), std::slice::from_ref(&member));
+            });
+            assert_eq!(sweep_demand, ordinary_demand);
+        }
+    }
 }
 
 /// Portable accounting for a cached product. Each object remains SQL-readable
 /// when persisted in a policy unit's JSONB product.
 ///
 /// The work counters (`cumulative`, `performed`, `root_work_peak`) are
-/// execution-dependent telemetry (#10893). A memo hit charges no work, so a
-/// product filled after its siblings warmed shared memos records less work than
-/// the same product filled cold. They cannot change an answer: `charge_work`
-/// never refuses, and `replay_product` admits on `resident_peak` and `retained`
-/// only. Byte-equality tests of persisted products normalize these three
-/// counters.
+/// execution-dependent telemetry (#10893). A same-ledger repeat of an
+/// already-paid fill adds no work, while a hit in a fresh ledger admits the
+/// cold fill's work, so a product filled after a sibling warmed a shared memo
+/// can record different work than the same product filled cold. They cannot
+/// change an answer: `charge_work` never refuses, and `replay_product` admits
+/// on `resident_peak` and `retained` only. Byte-equality tests of persisted
+/// products normalize these three counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticBudgetReplay {
@@ -5737,6 +8279,54 @@ pub struct SemanticBudgetReplay {
     pub resident_peak: SemanticWork,
 }
 
+/// Request-local memo accounting, including unowned retained residency.
+#[derive(Debug, Clone)]
+pub struct SemanticMemoFill {
+    id: u64,
+    admission: SemanticMemoAdmission,
+    work: SemanticBudgetReplay,
+}
+
+/// A memo replay whose ledger and dependency touches are not yet published.
+#[doc(hidden)]
+#[must_use = "commit an accepted replay, or drop it to reject the hit"]
+pub struct StagedSemanticMemoFill<'budget, 'fill> {
+    target: &'budget mut SemanticBudget,
+    staged: SemanticBudget,
+    admission: &'fill SemanticMemoAdmission,
+    touched_owners: Vec<usize>,
+    // Recorded on commit, after the staged copy has replaced the live set,
+    // so the identity set is not copied for every staged hit.
+    newly_paid: Option<&'fill SemanticMemoFill>,
+}
+
+impl StagedSemanticMemoFill<'_, '_> {
+    /// Publish the staged ledger and its dependency touches as one accepted hit.
+    pub fn commit(self) {
+        self.target.commit_probe(self.staged);
+        if let Some(fill) = self.newly_paid {
+            self.target.mark_memo_fill(fill);
+        }
+        self.target
+            .touch_memo_dependencies(self.admission, &self.touched_owners);
+    }
+}
+
+impl SemanticMemoFill {
+    /// Visit the admission's weak dependencies and owned descriptors. Work is inline.
+    #[doc(hidden)]
+    pub fn retained_allocations(
+        &self,
+        census: &mut impl crate::analyzer::semantic::service::ArtifactRetentionVisitor,
+    ) {
+        self.admission.retained_allocations(census);
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.admission.retained_bytes()
+    }
+}
+
 /// In-memory admission receipt; no work telemetry or persisted fields.
 #[derive(Debug, Clone)]
 pub struct SemanticMemoAdmission {
@@ -5744,6 +8334,7 @@ pub struct SemanticMemoAdmission {
     acquired_artifacts: HashSet<(StableDigest, usize)>,
     owners: ResidentOwners,
     artifacts: ResidentArtifacts,
+    inherited_components: HashMap<usize, ResidentComponent>,
     transient_peak: SemanticWork,
 }
 
@@ -5758,16 +8349,63 @@ impl SemanticMemoAdmission {
         census.hash_set(&self.acquired_artifacts);
         census.map(&self.owners);
         census.map(&self.artifacts);
+        census.map(&self.artifacts.components);
+        census.map(&self.inherited_components);
+        for component in self.inherited_components.values() {
+            census.weak_allocation(component.key(), component.allocation_bytes);
+        }
+        for (component, _) in self.artifacts.components.values() {
+            census.weak_allocation(component.key(), component.allocation_bytes);
+        }
         for (owner, _) in self.owners.values() {
             census.weak_allocation(
                 owner.allocation.as_ptr().cast::<()>() as usize,
                 owner.allocation_bytes,
             );
-            if let Some(source) = &owner.source {
-                census.artifact_key(&source.procedure.0);
+            if let Some(dependency) = &owner.dependency {
+                census.artifact_key(&dependency.procedure().0);
+                if let MemoOwnerDependency::PayloadProjection {
+                    artifacts,
+                    arenas,
+                    provenance,
+                    ..
+                } = dependency
+                {
+                    if census.shared_allocation(Arc::as_ptr(artifacts) as usize, || {
+                        std::mem::size_of_val(artifacts.as_ref()) + 2 * std::mem::size_of::<usize>()
+                    }) {
+                        census.owned_vec(artifacts);
+                    }
+                    for artifact in artifacts.iter() {
+                        census.weak_allocation(
+                            artifact.as_ptr() as usize,
+                            std::mem::size_of::<SemanticArtifact>()
+                                + 2 * std::mem::size_of::<usize>(),
+                        );
+                    }
+                    if census.shared_allocation(Arc::as_ptr(arenas) as usize, || {
+                        std::mem::size_of_val(arenas.as_ref()) + 2 * std::mem::size_of::<usize>()
+                    }) {
+                        census.owned_vec(arenas);
+                    }
+                    if census.shared_allocation(Arc::as_ptr(provenance) as usize, || {
+                        std::mem::size_of_val(provenance.as_ref())
+                            + 2 * std::mem::size_of::<usize>()
+                    }) {
+                        census.owned_vec(provenance);
+                    }
+                    for arena in arenas.iter() {
+                        census.weak_allocation(
+                            arena.as_ptr() as usize,
+                            std::mem::size_of::<crate::analyzer::semantic::OracleRelationArena>()
+                                + 2 * std::mem::size_of::<usize>(),
+                        );
+                    }
+                }
             }
         }
         for (artifact, _) in self.artifacts.values() {
+            census.owned_vec(&artifact.components);
             census.weak_allocation(
                 artifact.allocation.as_ptr() as usize,
                 std::mem::size_of::<SemanticArtifact>() + 2 * std::mem::size_of::<usize>(),
@@ -5782,11 +8420,38 @@ impl SemanticMemoAdmission {
 
     /// Payload capacity census for the descriptor's owned hash tables.
     pub fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::{conservative_heap_bytes, hash_table_heap_bytes};
         let identities = self
             .owners
             .values()
-            .filter_map(|(owner, _)| owner.source.as_ref())
-            .map(|source| source.procedure.0.path().as_str().len())
+            .filter_map(|(owner, _)| owner.dependency.as_ref())
+            .map(|dependency| {
+                dependency
+                    .procedure()
+                    .0
+                    .path()
+                    .as_str()
+                    .len()
+                    .saturating_add(match dependency {
+                        MemoOwnerDependency::PayloadProjection {
+                            artifacts,
+                            arenas,
+                            provenance,
+                            ..
+                        } => {
+                            3 * (std::mem::size_of::<Vec<StableDigest>>()
+                                + 2 * std::mem::size_of::<usize>())
+                                + artifacts.capacity()
+                                    * std::mem::size_of::<Weak<SemanticArtifact>>()
+                                + arenas.capacity()
+                                    * std::mem::size_of::<
+                                        Weak<crate::analyzer::semantic::OracleRelationArena>,
+                                    >()
+                                + provenance.capacity() * std::mem::size_of::<StableDigest>()
+                        }
+                        MemoOwnerDependency::Source(_) => 0,
+                    })
+            })
             .chain(
                 self.artifacts
                     .values()
@@ -5806,6 +8471,56 @@ impl SemanticMemoAdmission {
                 std::mem::size_of::<((StableDigest, usize), (ResidentArtifact, SemanticWork))>()
                     + 1,
             ))
+            .saturating_add(hash_table_heap_bytes(
+                self.artifacts.components.capacity(),
+                std::mem::size_of::<(usize, (ResidentComponent, usize))>(),
+            ))
+            .saturating_add(hash_table_heap_bytes(
+                self.inherited_components.capacity(),
+                std::mem::size_of::<(usize, ResidentComponent)>(),
+            ))
+            .saturating_add(self.artifacts.values().fold(0usize, |sum, (artifact, _)| {
+                sum.saturating_add(conservative_heap_bytes(
+                    artifact
+                        .components
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<ResidentComponent>()),
+                ))
+            }))
+            // Each component's Weak keeps its Arc allocation alive after the
+            // last strong holder drops; charge every distinct one once, as the
+            // allocation visitor does.
+            .saturating_add(
+                self.inherited_components
+                    .values()
+                    .filter(|component| !self.artifacts.components.contains_key(&component.key()))
+                    .chain(
+                        self.artifacts
+                            .components
+                            .values()
+                            .map(|(component, _)| component),
+                    )
+                    .fold(0usize, |sum, component| {
+                        sum.saturating_add(component.allocation_bytes)
+                    }),
+            )
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static MEMO_HIT_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs on this thread after a memo hit's dependencies are admitted, and again
+/// before a memo fill's work is replayed: the points where another policy can
+/// change the residency of a cached artifact.
+#[cfg(test)]
+fn run_memo_hit_hook() {
+    if let Some(mut hook) = MEMO_HIT_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+        MEMO_HIT_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
     }
 }
 
@@ -5815,10 +8530,18 @@ pub enum SemanticMemoAdmissionMiss {
     Residency(SemanticBudgetExceeded),
 }
 
+/// Private dependency receipts owned by one speculative budget clone.
+pub struct MemoTouchTransaction(Vec<MemoTouchBranch>);
+struct MemoTouchBranch {
+    original: std::sync::Weak<Mutex<MemoDependencyTouches>>,
+    local: Arc<Mutex<MemoDependencyTouches>>,
+}
+
 #[derive(Debug, Default)]
 struct MemoDependencyTouches {
     owners: HashSet<usize>,
     artifacts: HashSet<(StableDigest, usize)>,
+    inherited_components: HashMap<usize, ResidentComponent>,
 }
 
 /// Query-local measurement interval. Dropping it retires its observer even
@@ -5855,6 +8578,10 @@ struct ResidentInterval {
     coexists: bool,
     inherited_owners: Arc<ResidentOwners>,
     inherited_artifacts: Arc<ResidentArtifacts>,
+    /// Inherited components that expired inside the interval. Kept apart so
+    /// an expiry never copies the shared inherited registry.
+    retired_inherited_components: Arc<HashSet<usize>>,
+    used_inherited_components: Arc<HashMap<usize, ResidentComponent>>,
 }
 
 impl ResidentInterval {
@@ -5865,6 +8592,8 @@ impl ResidentInterval {
             coexists: false,
             inherited_owners: Arc::default(),
             inherited_artifacts: Arc::default(),
+            retired_inherited_components: Arc::default(),
+            used_inherited_components: Arc::default(),
         }
     }
 
@@ -5880,11 +8609,26 @@ impl ResidentInterval {
             coexists,
             inherited_owners: Arc::clone(owners),
             inherited_artifacts: Arc::clone(artifacts),
+            retired_inherited_components: Arc::default(),
+            used_inherited_components: Arc::default(),
         }
     }
 
     fn observe(&mut self, used: SemanticWork) {
         self.peak = self.peak.component_max(used.saturating_sub(self.base));
+    }
+
+    fn record_components<'a>(
+        &mut self,
+        components: impl IntoIterator<Item = &'a ResidentComponent>,
+    ) {
+        for component in components {
+            if self.holds_inherited_component(component.key()) {
+                Arc::make_mut(&mut self.used_inherited_components)
+                    .entry(component.key())
+                    .or_insert_with(|| component.clone());
+            }
+        }
     }
 
     fn owner_expired(&mut self, key: &usize, census: SemanticWork) {
@@ -5893,8 +8637,22 @@ impl ResidentInterval {
         }
     }
 
-    fn artifact_expired(&mut self, key: &(StableDigest, usize), census: SemanticWork) {
-        if self.inherited_artifacts.contains_key(key) {
+    /// Registered or borrowed at the interval's start and not yet retired. A
+    /// root child of a carved ledger inherits borrowed identities that have
+    /// no local registry entry, and they are dependencies all the same.
+    fn holds_inherited_component(&self, key: usize) -> bool {
+        (self.inherited_artifacts.components.contains_key(&key)
+            || self.inherited_artifacts.borrowed.contains(&key))
+            && !self.retired_inherited_components.contains(&key)
+    }
+
+    fn artifact_component_expired(&mut self, key: usize, census: SemanticWork) {
+        // Only registered components are in `base`; borrowed ones were never
+        // charged here.
+        if self.inherited_artifacts.components.contains_key(&key)
+            && !self.retired_inherited_components.contains(&key)
+        {
+            Arc::make_mut(&mut self.retired_inherited_components).insert(key);
             self.base = self.base.saturating_sub(census);
         }
     }
@@ -5910,7 +8668,76 @@ struct ResidentOwnerReceipt {
     // A Weak keeps the allocation's inline storage after the value drops.
     // Capture its concrete size before erasure; never inspect a dead value.
     allocation_bytes: usize,
-    source: Option<MemoSourceDependency>,
+    dependency: Option<MemoOwnerDependency>,
+}
+
+#[derive(Debug, Clone)]
+enum MemoOwnerDependency {
+    Source(MemoSourceDependency),
+    PayloadProjection {
+        procedure: crate::analyzer::semantic::DurableProcedureKey,
+        digest: StableDigest,
+        artifacts: Arc<Vec<Weak<SemanticArtifact>>>,
+        arenas: Arc<Vec<Weak<crate::analyzer::semantic::OracleRelationArena>>>,
+        provenance: Arc<Vec<StableDigest>>,
+    },
+}
+
+impl MemoOwnerDependency {
+    fn same_projection(&self, other: &Self) -> bool {
+        // Order-independent identity-set equality in linear time.
+        fn same_owners<T>(left: &[Weak<T>], right: &[Weak<T>]) -> bool {
+            let identity = |owner: &Weak<T>| owner.as_ptr().cast::<()>() as usize;
+            if left.len() != right.len() {
+                return false;
+            }
+            if let ([owner], [other]) = (left, right) {
+                return owner.strong_count() > 0 && owner.ptr_eq(other);
+            }
+            let distinct = |owners: &[Weak<T>]| {
+                owners
+                    .iter()
+                    .map(identity)
+                    .collect::<std::collections::HashSet<usize>>()
+            };
+            let right = distinct(right);
+            right.len() == left.len()
+                && distinct(left) == right
+                && left.iter().all(|owner| owner.strong_count() > 0)
+        }
+        match (self, other) {
+            (
+                Self::PayloadProjection {
+                    procedure: left_procedure,
+                    digest: left_digest,
+                    artifacts: left_artifacts,
+                    arenas: left_arenas,
+                    provenance: left_provenance,
+                },
+                Self::PayloadProjection {
+                    procedure: right_procedure,
+                    digest: right_digest,
+                    artifacts: right_artifacts,
+                    arenas: right_arenas,
+                    provenance: right_provenance,
+                },
+            ) => {
+                left_procedure == right_procedure
+                    && left_digest == right_digest
+                    && same_owners(left_artifacts, right_artifacts)
+                    && same_owners(left_arenas, right_arenas)
+                    && left_provenance == right_provenance
+            }
+            _ => false,
+        }
+    }
+
+    fn procedure(&self) -> &crate::analyzer::semantic::DurableProcedureKey {
+        match self {
+            Self::Source(source) => &source.procedure,
+            Self::PayloadProjection { procedure, .. } => procedure,
+        }
+    }
 }
 
 impl ResidentOwnerReceipt {
@@ -5923,13 +8750,13 @@ impl ResidentOwnerReceipt {
 }
 
 /// Exact source address; the artifact key includes the blob and adapter identity.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoSourceDependency {
     pub procedure: crate::analyzer::semantic::DurableProcedureKey,
     pub acquisition: MemoSourceAcquisition,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoSourceAcquisition {
     Admit,
     Hold,
@@ -6000,6 +8827,14 @@ pub enum MemoDependencyRefusal {
 }
 
 pub trait MemoDependencyReacquirer {
+    fn resident_payload_projection(
+        &self,
+        _procedure: &crate::analyzer::semantic::DurableProcedureKey,
+        _artifact: &Weak<SemanticArtifact>,
+    ) -> Result<MemoDependencyGuard, MemoDependencyRefusal> {
+        Err(MemoDependencyRefusal::MissingDependency)
+    }
+
     fn hold_source(
         &self,
         key: &MemoSourceDependency,
@@ -6041,7 +8876,7 @@ fn weak_resident_owner<T: Send + Sync + 'static>(owner: &Arc<T>) -> ResidentOwne
     ResidentOwnerReceipt {
         allocation: Arc::downgrade(&erased),
         allocation_bytes,
-        source: None,
+        dependency: None,
     }
 }
 
@@ -6051,6 +8886,57 @@ struct ResidentArtifact {
     cache_pins: Arc<crate::analyzer::semantic::ir::ArtifactCachePins>,
     key: crate::analyzer::semantic::SemanticArtifactKey,
     capabilities: SemanticCapabilities,
+    components: Vec<ResidentComponent>,
+}
+
+/// A weak allocation identity keeps its address reserved without making a
+/// cache-only artifact count as a consumer.
+#[derive(Debug, Clone)]
+struct ResidentComponent {
+    allocation: Weak<dyn std::any::Any + Send + Sync>,
+    allocation_bytes: usize,
+    census: SemanticWork,
+}
+
+impl ResidentComponent {
+    fn new<T: Send + Sync + 'static>(allocation: &Arc<T>, census: SemanticWork) -> Self {
+        let erased: Arc<dyn std::any::Any + Send + Sync> = allocation.clone();
+        Self {
+            allocation: Arc::downgrade(&erased),
+            allocation_bytes: std::mem::size_of::<T>() + 2 * std::mem::size_of::<usize>(),
+            census,
+        }
+    }
+
+    fn key(&self) -> usize {
+        self.allocation.as_ptr().cast::<()>() as usize
+    }
+}
+
+fn artifact_components(artifact: &Arc<SemanticArtifact>) -> Vec<ResidentComponent> {
+    let mut components = Vec::new();
+    let mut layer = artifact;
+    while let Some(base) = layer.shared_ownership_base() {
+        components.push(ResidentComponent::new(
+            layer,
+            layer.work().saturating_sub(base.work()),
+        ));
+        layer = base;
+    }
+    let base = layer.base_allocation().expect("native artifact has a base");
+    components.push(ResidentComponent::new(
+        layer,
+        layer.work().saturating_sub(base.base_work()),
+    ));
+    components.push(ResidentComponent::new(base, base.base_work()));
+    debug_assert_eq!(
+        components
+            .iter()
+            .fold(SemanticWork::default(), |sum, item| sum
+                .conservative_add(item.census)),
+        artifact.work()
+    );
+    components
 }
 
 impl ResidentArtifact {
@@ -6060,6 +8946,7 @@ impl ResidentArtifact {
             key: artifact.key().clone(),
             capabilities: artifact.capabilities().clone(),
             cache_pins: Arc::clone(&artifact.cache_pins),
+            components: artifact_components(artifact),
         }
     }
 
@@ -6119,7 +9006,192 @@ fn refund_expired_residents_noting<Key: Eq + std::hash::Hash, Owner>(
     refunded
 }
 
-type ResidentArtifacts = HashMap<(StableDigest, usize), (ResidentArtifact, SemanticWork)>;
+type ResidentArtifactKey = (StableDigest, usize);
+
+#[derive(Default)]
+struct RetiredComponents {
+    census: SemanticWork,
+    components: Vec<ResidentComponent>,
+}
+
+impl RetiredComponents {
+    fn append(&mut self, other: Self) {
+        self.census = self.census.conservative_add(other.census);
+        self.components.extend(other.components);
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ResidentArtifacts {
+    entries: HashMap<ResidentArtifactKey, (ResidentArtifact, SemanticWork)>,
+    components: HashMap<usize, (ResidentComponent, usize)>,
+    borrowed: HashSet<usize>,
+}
+
+impl std::ops::Deref for ResidentArtifacts {
+    type Target = HashMap<ResidentArtifactKey, (ResidentArtifact, SemanticWork)>;
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl<'a> IntoIterator for &'a ResidentArtifacts {
+    type Item = (
+        &'a ResidentArtifactKey,
+        &'a (ResidentArtifact, SemanticWork),
+    );
+    type IntoIter =
+        std::collections::hash_map::Iter<'a, ResidentArtifactKey, (ResidentArtifact, SemanticWork)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
+impl ResidentArtifacts {
+    fn extend(
+        &mut self,
+        entries: impl IntoIterator<Item = (ResidentArtifactKey, (ResidentArtifact, SemanticWork))>,
+    ) {
+        for (key, value) in entries {
+            if !self.entries.contains_key(&key) {
+                self.insert(key, value);
+            }
+        }
+    }
+    fn total(&self) -> SemanticWork {
+        self.components
+            .iter()
+            .fold(SemanticWork::default(), |sum, (key, (component, _))| {
+                if self.borrowed.contains(key) {
+                    sum
+                } else {
+                    sum.conservative_add(component.census)
+                }
+            })
+    }
+
+    /// Census held only by holders without a live consumer. While every
+    /// holder is live this is a liveness scan with no census arithmetic.
+    fn expired_census(&self) -> SemanticWork {
+        if self.entries.values().all(|(owner, _)| owner.has_consumer()) {
+            return SemanticWork::default();
+        }
+        self.total().saturating_sub(self.live_total())
+    }
+
+    fn live_total(&self) -> SemanticWork {
+        let mut seen = HashSet::new();
+        let mut total = SemanticWork::default();
+        for (owner, _) in self.entries.values() {
+            if owner.has_consumer() {
+                for component in &owner.components {
+                    if !self.borrowed.contains(&component.key()) && seen.insert(component.key()) {
+                        total = total.conservative_add(component.census);
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// No allocation is needed while every registered holder is live.
+    fn live_component_keys(&self) -> Option<HashSet<usize>> {
+        if self.entries.values().all(|(owner, _)| owner.has_consumer()) {
+            return None;
+        }
+        let mut keys = HashSet::new();
+        for (owner, _) in self.entries.values() {
+            if owner.has_consumer() {
+                keys.extend(owner.components.iter().map(ResidentComponent::key));
+            }
+        }
+        Some(keys)
+    }
+
+    fn component_is_live(&self, key: usize, keys: &Option<HashSet<usize>>) -> bool {
+        self.borrowed.contains(&key)
+            || keys.as_ref().map_or_else(
+                || self.components.contains_key(&key),
+                |keys| keys.contains(&key),
+            )
+    }
+
+    fn marginal(&self, artifact: &ResidentArtifact) -> SemanticWork {
+        artifact
+            .components
+            .iter()
+            .fold(SemanticWork::default(), |sum, component| {
+                if self.has_component(component.key()) {
+                    sum
+                } else {
+                    sum.conservative_add(component.census)
+                }
+            })
+    }
+
+    fn has_component(&self, key: usize) -> bool {
+        self.components.contains_key(&key) || self.borrowed.contains(&key)
+    }
+
+    fn insert(
+        &mut self,
+        key: ResidentArtifactKey,
+        entry: (ResidentArtifact, SemanticWork),
+    ) -> SemanticWork {
+        assert!(!self.entries.contains_key(&key));
+        let delta = self.marginal(&entry.0);
+        for component in &entry.0.components {
+            let resident = self
+                .components
+                .entry(component.key())
+                .or_insert((component.clone(), 0));
+            assert_eq!(resident.0.census, component.census);
+            resident.1 += 1;
+        }
+        self.entries.insert(key, entry);
+        delta
+    }
+
+    fn remove(&mut self, key: &ResidentArtifactKey) -> Option<RetiredComponents> {
+        let (artifact, _) = self.entries.remove(key)?;
+        let mut retired = RetiredComponents::default();
+        for component in artifact.components {
+            let resident = self
+                .components
+                .get_mut(&component.key())
+                .expect("tracked component");
+            assert!(resident.1 > 0, "component holder count underflow");
+            resident.1 -= 1;
+            if resident.1 == 0 {
+                let (component, _) = self
+                    .components
+                    .remove(&component.key())
+                    .expect("tracked component");
+                if !self.borrowed.contains(&component.key()) {
+                    retired.census = retired.census.conservative_add(component.census);
+                    retired.components.push(component);
+                }
+            }
+        }
+        Some(retired)
+    }
+
+    fn retain(
+        &mut self,
+        mut keep: impl FnMut(&ResidentArtifactKey, &(ResidentArtifact, SemanticWork)) -> bool,
+    ) -> RetiredComponents {
+        let removed: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| (!keep(key, entry)).then_some(*key))
+            .collect();
+        let mut retired = RetiredComponents::default();
+        for key in removed {
+            retired.append(self.remove(&key).expect("entry exists"));
+        }
+        retired
+    }
+}
 
 /// Artifact-free procedure identity and the source regions it does not own.
 #[derive(Debug, Clone)]
@@ -6132,32 +9204,9 @@ pub struct SemanticProcedureInventoryEntry {
 /// The identity-only result of a language's procedure inventory.
 pub type SemanticProcedureInventory = SemanticOutcome<Vec<SemanticProcedureInventoryEntry>>;
 
-/// The exact physical language namespace used by the analyzer store. This is
-/// intentionally distinct from semantic `Language`: adapters may publish more
-/// than one physical projection for the same semantic language (for example
-/// TypeScript/TSX and C/C++).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct StorageLanguageKey(String);
-
-impl StorageLanguageKey {
-    /// Retain the exact key returned by a language adapter.
-    pub fn from_adapter(key: &'static str) -> Self {
-        Self(key.to_owned())
-    }
-
-    #[doc(hidden)]
-    pub fn from_store(key: String) -> Self {
-        Self(key)
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+pub use brokk_bifrost_semantic_api::analyzer::semantic::provider::StorageLanguageKey;
 
 use std::collections::HashMap;
-
-use std::sync::Weak;
 
 use crate::analyzer::semantic::leases::SemanticArtifactLeaseChild;
 

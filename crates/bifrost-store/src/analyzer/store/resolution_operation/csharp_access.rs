@@ -21,10 +21,9 @@ pub(super) fn with_declaration_access(
     blueprint: crate::analyzer::resolution::SelectedFactOperationBlueprint,
 ) -> crate::analyzer::resolution::SelectedFactOperationBlueprint {
     blueprint.with_declaration_access_source(Arc::new(CSharpAccessPolicy {
-        identity: ready.context_identities.named_semantic(
+        identity: ready.context_identities.named_unaudited_semantic(
             CanonicalHasher::new(b"csharp-private-access-unknown:v1").finish(),
-            "csharp_private_access_unknown",
-            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            brokk_bifrost_store_api::resolution::FrozenLabel::CsharpPrivateAccessUnknown,
             "private declaration access lacks complete ordinary nonpartial source authority",
         ),
     }))
@@ -362,4 +361,30 @@ impl SelectedDeclarationAccessSource for CSharpAccessPolicy {
     ) -> Result<TypedFactReadOutcome> {
         super::declaration_access::visit_access_pages(self, facts, requests, cancellation, visitor)
     }
+}
+
+/// The head's digest of one compilation's global-using fact, by label. It runs
+/// the recording query and the digest function the recording site uses, so the
+/// two cannot disagree. None names no unique compilation of the selected set.
+pub fn compilation_global_using_digest(
+    operation: &SelectedResolutionOperation<'_, '_>,
+    label: &str,
+) -> Result<Option<crate::analyzer::semantic::ids::StableDigest>> {
+    use crate::analyzer::store::selected_read::SelectedRead;
+    use crate::analyzer::store::selected_read::queries::csharp::{
+        CSharpCompilationLabels, CSharpGlobalUsingInventory, GlobalUsingParams,
+        global_using_inventory_digest,
+    };
+    let ready = &operation.ready;
+    let selected = SelectedRead::new(ready, ready.csharp_services()?);
+    let labels = selected.selection::<CSharpCompilationLabels>(&())?;
+    let mut matching = labels.iter().filter(|candidate| &*candidate.label == label);
+    let (Some(compilation), None) = (matching.next(), matching.next()) else {
+        return Ok(None);
+    };
+    let inventory = selected.selection::<CSharpGlobalUsingInventory>(&GlobalUsingParams {
+        compilation_id: compilation.compilation_id,
+        label: label.into(),
+    })?;
+    Ok(Some(global_using_inventory_digest(&inventory)))
 }

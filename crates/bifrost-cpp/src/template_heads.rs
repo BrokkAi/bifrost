@@ -33,6 +33,8 @@
 //! answers [`CppTemplateReconciliation::Unsupported`] rather than either
 //! verdict, so callers keep those pairs apart without claiming they differ.
 
+mod retained_bytes;
+
 use crate::declarations::{
     cpp_template_parameter_kind, cpp_template_parameter_name, cpp_template_term, node_text,
     normalize_cpp_whitespace,

@@ -96,8 +96,6 @@ use brokk_bifrost_core::analyzer::model::ProjectFile;
 
 use brokk_bifrost_core::analyzer::model::Range;
 
-use brokk_bifrost_rust_analysis::analyzer::rust::crate_identity::RustOverlayCrates;
-
 use brokk_bifrost_core::hash::HashMap;
 
 use brokk_bifrost_core::analyzer::common::language_for_file;
@@ -383,7 +381,10 @@ pub fn unused_imports_for_file(
         );
     };
     let root = tree.root_node();
-    let surface = spec.curated_export_surface(root, facts.source());
+    // This entry point has no caller cancellation token or step budget.
+    let (_, surface) = spec
+        .source_exports(root, facts.source(), &mut || true)
+        .expect("unbounded export read");
     if language == Language::Python
         && is_python_package_initializer(file)
         && surface == CuratedExportSurface::Absent
@@ -547,7 +548,6 @@ fn refine_import_certainties(
         resolve_definition_batch_with_source(analyzer, requests, file.clone(), source.into());
     assert_eq!(outcomes.len(), findings.len());
     let overlay = analyzer.semantic_model_overlay_read().published();
-    let crates = RustOverlayCrates::new(overlay.as_deref());
     let mut syntax = HashMap::default();
     for (finding, outcome) in findings.iter_mut().zip(outcomes) {
         if language == Language::Rust
@@ -563,7 +563,15 @@ fn refine_import_certainties(
                         })
             })
             && let Some(symbol) =
-                crates.referenceable_symbol(&RustOverlayCrates::pack_name(&finding.target_segments))
+                brokk_bifrost_analysis::analyzer::languages::language_support_for_hook(
+                    Language::Rust,
+                    "overlay_referenceable_symbol_for_segments",
+                )
+                .expect("the Rust language support is registered")
+                .overlay_referenceable_symbol_for_segments(
+                    overlay.as_deref(),
+                    &finding.target_segments,
+                )
             && symbol.provenance.completeness == SemanticModelCompleteness::Complete
             && matches!(
                 symbol.kind,
@@ -790,6 +798,7 @@ fn reference_rows_missing(
             // The adapter classified tokens with this role and then dropped
             // them, so those tokens have no row at all.
             OccurrenceIncompleteReason::NamespaceUnknown(role)
+            | OccurrenceIncompleteReason::AmbiguousRole { role, .. }
                 if role.class() == OccurrenceClass::Reference =>
             {
                 return Some(UnusedImportsIncompleteReason::ReferenceRowsDropped(*role));
@@ -809,6 +818,7 @@ fn reference_rows_missing(
                 return Some(UnusedImportsIncompleteReason::FactsUnavailable);
             }
             OccurrenceIncompleteReason::NamespaceUnknown(_)
+            | OccurrenceIncompleteReason::AmbiguousRole { .. }
             | OccurrenceIncompleteReason::RoleUnsupported(_) => {}
         }
     }
@@ -887,6 +897,19 @@ mod tests {
             finding.target_segments,
             vec!["pkg".to_string(), "unused_thing".to_string()]
         );
+    }
+
+    #[test]
+    #[hardwon("#18914: reflective replacement cannot certify a listed import as a re-export")]
+    fn python_reflective_all_leaves_import_undecided() {
+        let fixture = Fixture::new(
+            Language::Python,
+            "src/app.py",
+            "from pkg import exported\n__all__ = ['exported']\nglobals()['__all__'] = []\n",
+        );
+        let result = fixture.result();
+        assert!(!result.completeness.is_complete());
+        assert!(result.findings.is_empty());
     }
 
     #[test]

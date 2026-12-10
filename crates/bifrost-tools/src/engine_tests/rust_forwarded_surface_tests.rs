@@ -20,8 +20,6 @@ mod forwarded_surface_tests {
 
     use super::vector_surface;
 
-    use super::vector_topologies;
-
     const NESTED_ITEMS: &str = "pub enum Event { Log, Metric }\n\
         pub struct Open(pub u8);\n\
         pub struct Closed(u8);\n\
@@ -52,18 +50,18 @@ mod forwarded_surface_tests {
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
-    fn topology_surface(workspace: &WorkspaceAnalyzer, unit: &str) -> Vec<u8> {
-        workspace
-            .store()
-            .unwrap()
-            .read_conn()
-            .unwrap()
-            .query_row(
-                "SELECT export_surface_digest FROM rust_crate_topologies WHERE topology_id = ?1",
-                [vector_topologies(workspace)[unit]],
-                |row| row.get(0),
-            )
-            .unwrap()
+    fn summary_surface(workspace: &WorkspaceAnalyzer, unit: &str) -> Vec<u8> {
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        )
+        .read_conn()
+        .unwrap()
+        .query_row(
+            "SELECT export_surface_digest FROM rust_resolution_unit_summary_contexts WHERE summary_id = ?1",
+            [live_summaries(workspace)[unit].0],
+            |row| row.get(0),
+        )
+        .unwrap()
     }
 
     fn consumer_names(workspace: &WorkspaceAnalyzer) -> BTreeSet<(String, String)> {
@@ -104,7 +102,7 @@ mod forwarded_surface_tests {
             let fixture = forwarded_fixture(facade, consumer);
             let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
             let before = live_summaries(&workspace);
-            let before_topology = topology_surface(&workspace, "vector_lib");
+            let before_topology = summary_surface(&workspace, "vector_lib");
             let expected = BTreeSet::from([
                 ("Closed".to_owned(), "type".to_owned()),
                 ("Event".to_owned(), "type".to_owned()),
@@ -135,7 +133,7 @@ mod forwarded_surface_tests {
             let after = live_summaries(&updated);
             assert_ne!(
                 before_topology,
-                topology_surface(&updated, "vector_lib"),
+                summary_surface(&updated, "vector_lib"),
                 "topology publishes the changed forwarded module graph: {route}"
             );
             assert_ne!(before["vector_lib"].1, after["vector_lib"].1, "{route}");
@@ -218,7 +216,7 @@ mod forwarded_surface_tests {
         );
         let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
         let mut previous = live_summaries(&workspace);
-        let published_topology = topology_surface(&workspace, "vector_lib");
+        let published_topology = summary_surface(&workspace, "vector_lib");
         let expected = consumer_names(&workspace);
         for (edit, path, source) in [
             (
@@ -246,7 +244,7 @@ mod forwarded_surface_tests {
             let after = live_summaries(&workspace);
             assert_eq!(
                 published_topology,
-                topology_surface(&workspace, "vector_lib"),
+                summary_surface(&workspace, "vector_lib"),
                 "public forwarded topology is unchanged: {edit}"
             );
             assert_eq!(previous["vector_lib"].1, after["vector_lib"].1, "{edit}");
@@ -280,7 +278,7 @@ mod forwarded_surface_tests {
         event.write(&cyclic).unwrap();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
         let before = live_summaries(&workspace);
-        let before_topology = topology_surface(&workspace, "vector_lib");
+        let before_topology = summary_surface(&workspace, "vector_lib");
         let expected = BTreeSet::from([
             ("LeftEvent".to_owned(), "type".to_owned()),
             ("RightEvent".to_owned(), "type".to_owned()),
@@ -293,7 +291,7 @@ mod forwarded_surface_tests {
             .unwrap();
         let updated = workspace.update(&BTreeSet::from([event]));
         let after = live_summaries(&updated);
-        assert_ne!(before_topology, topology_surface(&updated, "vector_lib"));
+        assert_ne!(before_topology, summary_surface(&updated, "vector_lib"));
         assert_ne!(before["vector_lib"].1, after["vector_lib"].1);
         assert_ne!(before["vector"].0, after["vector"].0);
         assert_eq!(consumer_names(&updated), expected);

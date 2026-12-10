@@ -28,6 +28,7 @@ mod jvm_extraction_tests {
                 )
                 .build();
             let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+            crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
             let member = analyzer
                 .declarations(&fixture.file("Worker.java"))
                 .into_iter()
@@ -151,6 +152,7 @@ fn native_java_hierarchy_preserves_parent_alternatives() {
         .file("c/Child.java", "package c; import a.*; import b.*; class Child extends Base { public void run() {} } class D extends a.Base { public void run() {} }")
         .build();
     let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
     for path in ["a/Base.java", "b/Base.java", "c/Child.java"] {
         assert!(!analyzer.declarations(&fixture.file(path)).is_empty());
     }
@@ -236,6 +238,7 @@ fn native_scala_hierarchy_distinguishes_trait_and_class_first_parents() {
         )
         .build();
     let analyzer = ScalaAnalyzer::new(fixture.project_dyn());
+    crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
     let declarations = analyzer.declarations(&fixture.file("Parents.scala"));
     let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
     let child = declarations
@@ -332,6 +335,7 @@ fn native_java_hierarchy_query_replays_reference_receipts() {
         )
         .build();
     let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
     let declarations = analyzer.declarations(&fixture.file("c/Child.java"));
     let child = declarations
         .iter()
@@ -417,6 +421,7 @@ fn native_java_descendants_selector_on_and_scoped_cancellation() {
         .file("c/Child.java", "package c; import a.*; import b.*; class Child extends Base {} class D extends a.Base {}")
         .build();
     let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
     for path in ["b/Base.java", "c/Child.java"] {
         analyzer.declarations(&fixture.file(path));
     }
@@ -469,6 +474,7 @@ fn native_java_descendants_selector_on_and_scoped_cancellation() {
         .file("Outside.java", "class Outside {}")
         .build();
     let other = JavaAnalyzer::new(outside.project_dyn());
+    crate::engine_tests::ensure_test_analyzer_resolution(&other);
     let declarations = other.declarations(&outside.file("Outside.java"));
     let root = declarations
         .iter()
@@ -502,6 +508,7 @@ fn native_java_descendants_selector_off() {
         .file("Types.java", "class Base {} class Child extends Base {}")
         .build();
     let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
     let declarations = analyzer.declarations(&fixture.file("Types.java"));
     let base = declarations
         .iter()
@@ -540,6 +547,7 @@ fn native_java_descendants_intrinsic_root_budget_cut() {
         .file("Child.java", "class Child extends java.lang.Object {}")
         .build();
     let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
     analyzer.declarations(&fixture.file("Child.java"));
     let declarations = analyzer.declarations(&fixture.file("java/lang/Object.java"));
     let root = declarations
@@ -579,6 +587,7 @@ fn native_java_descendants_intrinsic_refusal_preserves_walk_budget() {
         .file("c/Child.java", "package c; import a.*; import b.*; class Child extends Base {} class D extends a.Base {}")
         .build();
     let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+    crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
     for path in ["b/Base.java", "c/Child.java"] {
         analyzer.declarations(&fixture.file(path));
     }

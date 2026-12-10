@@ -85,6 +85,39 @@ fn round_trip(path: &PartialPath) -> PartialPath {
 }
 
 #[test]
+fn rust_lexical_shadowability_round_trips_and_old_paths_fail_closed() {
+    let unrecorded = runtime_path([None; 3], ResolutionCompletion::Complete);
+    let restored = round_trip(&unrecorded);
+    assert_eq!(restored.rust_lexical_shadowability(), None);
+    assert!(restored.rust_lexically_shadowable());
+    assert!(!format!("{restored:?}").contains("rust_lexically_shadowable"));
+    let path = runtime_path([None; 3], ResolutionCompletion::Complete)
+        .with_rust_lexically_shadowable(false);
+    assert!(!round_trip(&path).rust_lexically_shadowable());
+    assert_eq!(round_trip(&path).rust_lexical_shadowability(), Some(false));
+    let mut body: Value = serde_json::from_str(&encode_path(&path).unwrap()).unwrap();
+    body.as_array_mut().unwrap().truncate(15);
+    let legacy = decode_path(
+        encode_node(path.start().node()),
+        encode_node(path.end().node()),
+        &body.to_string(),
+    )
+    .unwrap();
+    assert!(legacy.rust_lexically_shadowable());
+    assert_eq!(legacy.rust_lexical_shadowability(), None);
+    body.as_array_mut().unwrap().push(json!(2));
+    assert!(
+        decode_path(
+            encode_node(path.start().node()),
+            encode_node(path.end().node()),
+            &body.to_string()
+        )
+        .unwrap_err()
+        .is_corrupt()
+    );
+}
+
+#[test]
 #[hardwon(
     "#9002: repeated lexical uses of one source row lost their addressed occurrence during stage round trip"
 )]
@@ -134,13 +167,68 @@ fn all_reasons() -> Vec<ResolutionIncompleteReason> {
             ResolutionIncompleteReason::ReceiverBudgetExhausted(semantic),
             ResolutionIncompleteReason::ReceiverSubclassObligation(semantic),
         ]);
-        reasons.extend(
-            ALL_BOUNDARY_STATUSES
-                .iter()
-                .map(|&status| ResolutionIncompleteReason::OpenBoundary { semantic, status }),
-        );
+        reasons.extend(ALL_BOUNDARY_STATUSES.iter().map(|&status| {
+            ResolutionIncompleteReason::OpenBoundary {
+                semantic,
+                status,
+                provenance: None,
+            }
+        }));
     }
     reasons
+}
+
+#[test]
+fn rust_boundary_provenance_roundtrips_and_legacy_is_unproven() {
+    let semantic = SemanticId::operation_local(17);
+    let status = ALL_BOUNDARY_STATUSES[0];
+    let legacy = json!([[
+        2,
+        encode_semantic(semantic),
+        code(ALL_BOUNDARY_STATUSES, status)
+    ]]);
+    let expected = ResolutionCompletion::incomplete([ResolutionIncompleteReason::OpenBoundary {
+        semantic,
+        status,
+        provenance: None,
+    }]);
+    assert_eq!(
+        decode_completion(Some(&legacy.to_string())).unwrap(),
+        expected
+    );
+    for kind in [
+        RustOpenBoundaryKind::StdPrelude,
+        RustOpenBoundaryKind::ExternPrelude,
+        RustOpenBoundaryKind::AbsoluteStandard,
+    ] {
+        for krate in [
+            RustStandardCrate::Std,
+            RustStandardCrate::Core,
+            RustStandardCrate::Alloc,
+        ] {
+            let value =
+                ResolutionCompletion::incomplete([ResolutionIncompleteReason::OpenBoundary {
+                    semantic,
+                    status,
+                    provenance: Some(RustOpenBoundaryProvenance { kind, krate }),
+                }]);
+            let encoded = encode_completion(&value).unwrap();
+            assert_eq!(decode_completion(encoded.as_deref()).unwrap(), value);
+        }
+    }
+    for invalid in [json!([0]), json!([3, 0]), json!([0, 3]), json!("invalid")] {
+        let value = json!([[
+            2,
+            encode_semantic(semantic),
+            code(ALL_BOUNDARY_STATUSES, status),
+            invalid
+        ]]);
+        assert!(
+            decode_completion(Some(&value.to_string()))
+                .unwrap_err()
+                .is_corrupt()
+        );
+    }
 }
 
 #[test]
@@ -340,7 +428,7 @@ fn unclassified_completion_and_path_are_rejected_before_staging() {
 }
 
 #[test]
-fn malformed_nested_cells_and_cancelled_completion_are_rejected() {
+fn malformed_nested_cells_are_rejected() {
     let original = runtime_path([None; 3], ResolutionCompletion::Complete);
     let body: Value = serde_json::from_str(&encode_path(&original).unwrap()).unwrap();
     let mut invalid_scope = body.clone();
@@ -350,14 +438,13 @@ fn malformed_nested_cells_and_cancelled_completion_are_rejected() {
     let mut negative_variable = body;
     negative_variable[0][0][2] = json!(-1);
     for invalid in [invalid_scope, fractional_semantic, negative_variable] {
-        assert!(
-            std::panic::catch_unwind(|| decode_path(
-                encode_node(original.start().node()),
-                encode_node(original.end().node()),
-                &invalid.to_string()
-            ))
-            .is_err()
-        );
+        let error = decode_path(
+            encode_node(original.start().node()),
+            encode_node(original.end().node()),
+            &invalid.to_string(),
+        )
+        .unwrap_err();
+        assert!(error.is_corrupt(), "{invalid}: {error:?}");
     }
     for invalid in [
         "null",
@@ -367,7 +454,7 @@ fn malformed_nested_cells_and_cancelled_completion_are_rejected() {
         "[[\"bogus\",0]]",
         "[[0,\"bogus\"]]",
         "[[2,0,\"bogus\"]]",
-        "[[8,0]]",
+        "[[8,1]]",
         "[[0,-1]]",
         "[[1,0,0]]",
         "[[2,0]]",
@@ -379,8 +466,14 @@ fn malformed_nested_cells_and_cancelled_completion_are_rejected() {
             "invalid completion {invalid}: {result:?}"
         );
     }
-    let cancelled = ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]);
-    assert!(std::panic::catch_unwind(|| encode_completion(&cancelled)).is_err());
+    for reason in [
+        ResolutionIncompleteReason::Cancelled,
+        ResolutionIncompleteReason::TimeBudgetExceeded(SemanticId::context_local(47)),
+    ] {
+        let completion = ResolutionCompletion::incomplete([reason]);
+        let encoded = encode_completion(&completion).unwrap();
+        assert_eq!(decode_completion(encoded.as_deref()).unwrap(), completion);
+    }
 }
 
 #[test]
@@ -418,7 +511,8 @@ fn nested_paths_round_trip_against_original_structured_values() {
             decode_endpoint(
                 encode_node(canonical.start().node()),
                 &encode_endpoint(canonical.start())
-            ),
+            )
+            .unwrap(),
             *canonical.start()
         );
     }
@@ -471,4 +565,48 @@ fn unknown_witness_step_tags_fail_closed() {
     )
     .unwrap_err();
     assert!(error.is_corrupt(), "{error:?}");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#15702: persisted stage lexical choice completion cardinality panicked path decoding"
+)]
+fn corrupt_stage_lexical_choice_completion_cardinality_fails_closed() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    conn.execute_batch(super::super::rows::schema_sql())
+        .unwrap();
+    let body = json!([
+        [],
+        null,
+        [],
+        null,
+        [],
+        null,
+        [],
+        null,
+        [],
+        [],
+        null,
+        0,
+        null,
+        [[[0, 0, 0, 0, [], [[3, 0]]]], null, 1]
+    ]);
+    conn.execute("INSERT INTO selected_resolution_stage_paths(host_ordinal,producer_id,path,start_node,end_node,start_lead_scoped,end_lead_scoped,body) VALUES(0,1,0,0,0,0,0,jsonb(?1))", [body.to_string()]).unwrap();
+    let read = || {
+        let body: String = conn
+            .query_row(
+                "SELECT json(body) FROM selected_resolution_stage_paths",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        decode_path(0, 0, &body)
+    };
+    assert_eq!(read().unwrap().lexical_choices().len(), 1);
+    for completion in [json!([]), json!([[3, 0], [3, 0]]), Value::Null] {
+        conn.execute("UPDATE selected_resolution_stage_paths SET body=jsonb_set(body,'$[13][0][0][5]',jsonb(?1))", [completion.to_string()]).unwrap();
+        let error = read().unwrap_err();
+        assert!(error.is_corrupt(), "{completion}: {error:?}");
+    }
 }

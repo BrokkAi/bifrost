@@ -3,20 +3,21 @@ mod base_inputs;
 mod capture;
 pub mod read_frame;
 mod unit_kinds;
-pub use base_inputs::VerifyHeadIdentityBaseInputs;
+pub use base_inputs::{VerifyHeadIdentityBaseInputs, untagged_metadata_receipt_is_ambiguous};
 pub use capture::AnalyzerCapture;
+#[cfg(any(test, feature = "test-support"))]
+pub use capture::measure_base_verification_unattributed;
 pub use unit_kinds::UnitSummaryKind;
 
+use crate::analyzer::inventory::SelectedMountInventory;
 use brokk_bifrost_core::retention_budget::RetentionBudget;
+use brokk_bifrost_resolution_api::operation::SelectedOperation;
 use brokk_bifrost_semantic::analyzer::semantic::derivation::{
     CaptureHook, Demanded, DerivationAuthority, DerivationEngine, DerivationKind, DerivationKindId,
     DerivationQuestion, DerivationRevision, Handle, IncompleteReason, OutputIdentity,
     ReplayedDemand, ReuseValidity, UnavailableCause,
 };
-use brokk_bifrost_store::analyzer::store::reader_binding::ReaderBinding;
-use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperation;
-use brokk_bifrost_store::analyzer::store::resolution_operation::rust_selected_operation_active;
-use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventory;
+use brokk_bifrost_store_api::reader_binding::ReaderBinding;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
@@ -25,23 +26,24 @@ use crate::analyzer::i_analyzer::{AnalyzerQueryScope, capture_query_reads_deferr
 use authority::AnalyzerAuthority;
 use brokk_bifrost_core::analyzer::model::Language;
 use brokk_bifrost_core::attribution::{self, CoverageClass};
-use brokk_bifrost_store::analyzer::store::resolution::resolution_bundle_epoch;
-use brokk_bifrost_store::analyzer::store::rust_unit_summaries::rust_unit_summary_derivation_identity;
-use brokk_bifrost_store::analyzer::store::unit_summaries::{
-    UnitSummaryReconciliation, live_unit_summary,
-};
 use brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId;
+use brokk_bifrost_store_api::unit_summaries::UnitSummaryReconciliation;
 use brokk_bifrost_store_api::unit_summary::UnitLive;
 
 #[derive(Clone, Copy)]
 struct HostPointers {
     analyzer: *const dyn IAnalyzer,
-    inventory: Option<*const SelectedResolutionMountInventory<'static>>,
+    inventory: Option<*const (dyn SelectedMountInventory + 'static)>,
     binding: Option<*const ReaderBinding>,
-    operation: Option<*const SelectedResolutionOperation<'static, 'static>>,
+    operation: Option<*const (dyn SelectedOperation<'static> + 'static)>,
 }
+#[cfg(test)]
+type ModelVerificationHook = fn(&dyn IAnalyzer);
+
 thread_local! {
     static HOST: RefCell<Vec<HostPointers>> = const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static MODEL_VERIFICATION_HOOK: RefCell<Option<ModelVerificationHook>> = const { RefCell::new(None) };
 }
 
 struct HostGuard {
@@ -50,7 +52,7 @@ struct HostGuard {
 impl HostGuard {
     fn enter(
         analyzer: &dyn IAnalyzer,
-        inventory: &SelectedResolutionMountInventory<'_>,
+        inventory: &dyn SelectedMountInventory,
         binding: &ReaderBinding,
     ) -> Self {
         // The guard is dropped before either borrowed value can be dropped.
@@ -58,8 +60,8 @@ impl HostGuard {
             unsafe { std::mem::transmute::<&dyn IAnalyzer, &'static dyn IAnalyzer>(analyzer) };
         let inventory = unsafe {
             std::mem::transmute::<
-                &SelectedResolutionMountInventory<'_>,
-                &'static SelectedResolutionMountInventory<'static>,
+                &dyn SelectedMountInventory,
+                &'static (dyn SelectedMountInventory + 'static),
             >(inventory)
         };
         HOST.with(|host| {
@@ -84,29 +86,29 @@ impl HostGuard {
     }
     fn enter_operation(
         analyzer: &dyn IAnalyzer,
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn SelectedOperation<'_>,
         binding: &ReaderBinding,
     ) -> Self {
-        let mut guard = Self::enter(analyzer, &operation.ready.inventory, binding);
+        let mut guard = Self::enter(analyzer, operation.inventory(), binding);
         // The demand's operation identity is only required by questions that
         // explicitly name an operation.
         let identity = read_frame::ReadFrameIdentity {
             analyzer: analyzer as *const dyn IAnalyzer as *const () as usize,
-            store: operation.ready.inventory.store_identity(),
-            selection: Some(operation.ready.inventory.fingerprint()),
+            store: operation.inventory().store_identity(),
+            selection: Some(operation.inventory().fingerprint()),
             query_domain: crate::analyzer::i_analyzer::current_request_cache_domain().unwrap_or(0),
-            operation: Some(operation as *const _ as usize),
-            snapshot: selected_rust_snapshot(&operation.ready.inventory).ok(),
+            operation: Some(operation as *const dyn SelectedOperation<'_> as *const () as usize),
+            snapshot: selected_rust_snapshot(operation.inventory()).ok(),
         };
         guard._frame.take();
         guard._frame = Some(read_frame::DemandFrame::enter(
             identity,
-            &operation.ready.inventory,
+            operation.inventory(),
         ));
         let operation = unsafe {
             std::mem::transmute::<
-                &SelectedResolutionOperation<'_, '_>,
-                &'static SelectedResolutionOperation<'static, 'static>,
+                &dyn SelectedOperation<'_>,
+                &'static (dyn SelectedOperation<'static> + 'static),
             >(operation)
         };
         HOST.with(|host| {
@@ -117,8 +119,7 @@ impl HostGuard {
         });
         guard
     }
-    #[cfg(any(test, feature = "test-support"))]
-    fn enter_test(analyzer: &dyn IAnalyzer) -> Self {
+    fn enter_analyzer_only(analyzer: &dyn IAnalyzer) -> Self {
         let analyzer =
             unsafe { std::mem::transmute::<&dyn IAnalyzer, &'static dyn IAnalyzer>(analyzer) };
         HOST.with(|host| {
@@ -130,6 +131,10 @@ impl HostGuard {
             })
         });
         Self { _frame: None }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn enter_test(analyzer: &dyn IAnalyzer) -> Self {
+        Self::enter_analyzer_only(analyzer)
     }
 }
 impl Drop for HostGuard {
@@ -160,8 +165,18 @@ pub(super) fn try_with_current_analyzer<T>(f: impl FnOnce(&dyn IAnalyzer) -> T) 
     Some(f(unsafe { &*host.analyzer }))
 }
 
+/// Run `f` with the current demand's bound inventory, or return `None` when
+/// the demand has none.
+pub(super) fn try_with_bound_inventory<T>(
+    f: impl FnOnce(&dyn SelectedMountInventory) -> T,
+) -> Option<T> {
+    let inventory = current_host().inventory?;
+    // SAFETY: HostGuard pops the pointer before the borrowed inventory can drop.
+    Some(f(unsafe { &*inventory }))
+}
+
 /// Run `f` with the selected inventory the current demand reads through.
-pub fn with_bound_inventory<T>(f: impl FnOnce(&SelectedResolutionMountInventory<'_>) -> T) -> T {
+pub fn with_bound_inventory<T>(f: impl FnOnce(&dyn SelectedMountInventory) -> T) -> T {
     let inventory = current_host()
         .inventory
         .expect("demand has no bound inventory");
@@ -208,7 +223,7 @@ pub fn with_bound_binding<T>(f: impl FnOnce(&ReaderBinding) -> T) -> T {
 /// Run `f` with the operation the current demand reads through. Access is
 /// shared only: the demand holds a lease on the operation's inventory, so
 /// nothing reached from a demand may replace or move it.
-pub fn with_bound_operation<T>(f: impl FnOnce(&SelectedResolutionOperation<'_, '_>) -> T) -> T {
+pub fn with_bound_operation<T>(f: impl FnOnce(&dyn SelectedOperation<'_>) -> T) -> T {
     let operation = current_host()
         .operation
         .expect("demand has no bound operation");
@@ -228,7 +243,7 @@ fn binding_remains_current() -> bool {
 
 fn binding_unavailable_for_analyzer(
     analyzer: &dyn IAnalyzer,
-    error: brokk_bifrost_store::analyzer::store::StoreError,
+    error: brokk_bifrost_store_api::error::StoreError,
 ) -> UnavailableCause {
     if error.is_sqlite_interrupted()
         && analyzer
@@ -243,7 +258,7 @@ fn binding_unavailable_for_analyzer(
 
 fn binding_for_kind(
     analyzer: &dyn IAnalyzer,
-    inventory: &SelectedResolutionMountInventory<'_>,
+    inventory: &dyn SelectedMountInventory,
     kind: DerivationKindId,
 ) -> Result<ReaderBinding, UnavailableCause> {
     if AnalyzerAuthority::is_rust_topology_coverage(kind) {
@@ -263,6 +278,29 @@ fn binding_for_kind(
     }
 }
 
+fn channels_admissible_for_request_local(
+    channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
+) -> bool {
+    channels.unattributed_reads == 0
+        && !channels.store_failed
+        && channels.budget_dependences == 0
+        && channels.unpinned_execution_dependences() == 0
+        && !channels.has_unexplained_reuse_refusal()
+        && !channels.bound_to_execution()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static ACTIVE_FRAME_VERIFICATION_REFUSALS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of times `verify_query_receipt` failed closed because an active read
+/// frame or Rust selected operation prevented opening a verification inventory.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn active_frame_verification_refusals_for_test() -> usize {
+    ACTIVE_FRAME_VERIFICATION_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct AnalyzerDerivations {
     engine: DerivationEngine<ReaderBinding, AnalyzerAuthority>,
     declared_route_recipes: Mutex<Vec<(Language, Option<RouteRecipeOpener>)>>,
@@ -271,7 +309,7 @@ pub struct AnalyzerDerivations {
 pub type RouteRecipeOpener = fn(
     &dyn IAnalyzer,
     &brokk_bifrost_store_api::snapshot::WorkspaceSnapshots,
-    &mut dyn FnMut(&SelectedResolutionMountInventory<'_>),
+    &mut dyn FnMut(&dyn SelectedMountInventory),
 ) -> Result<(), UnavailableCause>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,7 +465,7 @@ impl AnalyzerDerivations {
         kind: DerivationKindId,
         question: &DerivationQuestion,
         mut replay: impl FnMut(
-            &SelectedResolutionMountInventory<'_>,
+            &dyn SelectedMountInventory,
             &ReaderBinding,
             AnalyzerAuthority,
         ) -> VerifiedReplay,
@@ -442,7 +480,10 @@ impl AnalyzerDerivations {
         {
             return VerifiedReplay::Answer(ReplayResult::Missing(Missing::MemoryOnly));
         }
-        if read_frame::active() || rust_selected_operation_active() {
+        if read_frame::active()
+            || brokk_bifrost_resolution_api::backend::store_backend()
+                .rust_selected_operation_active()
+        {
             return VerifiedReplay::Answer(ReplayResult::Missing(Missing::ActiveSelection));
         }
         let Some(language) = question.language.as_ref() else {
@@ -480,7 +521,7 @@ impl AnalyzerDerivations {
                 result = VerifiedReplay::Answer(ReplayResult::Missing(Missing::ChangedHead));
                 return;
             }
-            let _lease = match inventory.derivation_read() {
+            let _lease = match inventory.derivation_read_boxed() {
                 Ok(lease) => lease,
                 Err(_) => return,
             };
@@ -513,7 +554,7 @@ impl AnalyzerDerivations {
 
     fn replay_bound(
         &self,
-        inventory: &SelectedResolutionMountInventory<'_>,
+        inventory: &dyn SelectedMountInventory,
         binding: &ReaderBinding,
         authority: AnalyzerAuthority,
         kind: DerivationKindId,
@@ -577,7 +618,7 @@ impl AnalyzerDerivations {
     pub fn demand<D: DerivationKind>(
         &self,
         analyzer: &dyn IAnalyzer,
-        inventory: &SelectedResolutionMountInventory<'_>,
+        inventory: &dyn SelectedMountInventory,
         key: &D::Key,
     ) -> Demanded<D::Output> {
         if !read_frame::named_main_bridge_allows(D::ID) {
@@ -585,7 +626,7 @@ impl AnalyzerDerivations {
         }
         // The lease holds this demand's read snapshot; a store error opening
         // it, or reading the binding, makes the demand unavailable.
-        let _lease = match inventory.derivation_read() {
+        let _lease = match inventory.derivation_read_boxed() {
             Ok(lease) => lease,
             Err(error) => {
                 return Demanded::Unavailable(binding_unavailable_for_analyzer(analyzer, error));
@@ -631,7 +672,7 @@ impl AnalyzerDerivations {
     pub fn demand_selected_question(
         &self,
         analyzer: &dyn IAnalyzer,
-        inventory: &SelectedResolutionMountInventory<'_>,
+        inventory: &dyn SelectedMountInventory,
         kind: DerivationKindId,
         question: &DerivationQuestion,
     ) -> ReplayedDemand {
@@ -642,7 +683,7 @@ impl AnalyzerDerivations {
         {
             return ReplayedDemand::Unavailable(UnavailableCause::ValidationFailed);
         }
-        let _lease = match inventory.derivation_read() {
+        let _lease = match inventory.derivation_read_boxed() {
             Ok(lease) => lease,
             Err(error) => {
                 return ReplayedDemand::Unavailable(binding_unavailable_for_analyzer(
@@ -662,11 +703,11 @@ impl AnalyzerDerivations {
     pub fn demand_in_operation<D: DerivationKind>(
         &self,
         analyzer: &dyn IAnalyzer,
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn SelectedOperation<'_>,
         key: &D::Key,
     ) -> Demanded<D::Output> {
-        let inventory = &operation.ready.inventory;
-        let _lease = match inventory.derivation_read() {
+        let inventory = operation.inventory();
+        let _lease = match inventory.derivation_read_boxed() {
             Ok(lease) => lease,
             Err(error) => {
                 return Demanded::Unavailable(binding_unavailable_for_analyzer(analyzer, error));
@@ -684,12 +725,12 @@ impl AnalyzerDerivations {
     pub fn try_reuse_in_operation<D: DerivationKind>(
         &self,
         analyzer: &dyn IAnalyzer,
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn SelectedOperation<'_>,
         authority: AnalyzerAuthority,
         key: &D::Key,
     ) -> Option<Demanded<D::Output>> {
-        let inventory = &operation.ready.inventory;
-        let _lease = inventory.derivation_read().ok()?;
+        let inventory = operation.inventory();
+        let _lease = inventory.derivation_read_boxed().ok()?;
         let binding = inventory.reader_binding().ok()?;
         let _host = HostGuard::enter_operation(analyzer, operation, &binding);
         self.engine.try_reuse::<D>(key, binding, authority)
@@ -702,7 +743,7 @@ impl AnalyzerDerivations {
     pub fn verify_receipt_in_operation(
         &self,
         analyzer: &dyn IAnalyzer,
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn SelectedOperation<'_>,
         receipt: &crate::analyzer::i_analyzer::QueryReadReceipt,
     ) -> bool {
         use crate::analyzer::i_analyzer::{QueryReadReceipt, with_quiet_read_verification};
@@ -712,8 +753,8 @@ impl AnalyzerDerivations {
 
         let ((current, probe), admissible) = with_quiet_read_verification(analyzer, || {
             QueryReadReceipt::capture_deferred(analyzer, || {
-                let inventory = &operation.ready.inventory;
-                let Some(_lease) = inventory.derivation_read().ok() else {
+                let inventory = operation.inventory();
+                let Some(_lease) = inventory.derivation_read_boxed().ok() else {
                     return false;
                 };
                 let Ok(binding) = inventory.derivation_reader_binding() else {
@@ -758,7 +799,559 @@ impl AnalyzerDerivations {
         });
         current && probe.reusable() && admissible
     }
+}
 
+/// Verify a request-local executable memo receipt against the live analyzer
+/// head and bound derivations (#13102).
+///
+/// - Installs lease, reader binding, and `HostGuard` once per verification call
+///   before checking any key.
+/// - Fails closed when an active read frame or Rust selected operation blocks
+///   opening a verification inventory; ordinary hits churn and acquired replay
+///   returns `Unknown`.
+/// - Allows non-memory-only `Verification::Recompute` children/kinds and
+///   registered `DerivationKind::VERIFIABLE_NOT_RETAINED` kinds inside a scoped
+///   per-thread verifying mode with no flight joins or waits.
+/// - Fails closed when a receipt spans derivation keys from more than one
+///   language.
+/// - Uses an exhaustive `ReadKey` and `LookupKind` match with zero wildcards.
+pub(crate) fn verify_query_receipt(
+    workspace: Option<&crate::analyzer::workspace::WorkspaceAnalyzer>,
+    analyzer: &dyn IAnalyzer,
+    receipt: &crate::analyzer::i_analyzer::QueryReadReceipt,
+    expected_model_view: Option<crate::analyzer::semantic::service::OwnershipModelViewKey>,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> bool {
+    verify_query_receipt_with_optional_host(
+        analyzer.derivations(),
+        workspace,
+        analyzer,
+        receipt,
+        expected_model_view,
+        None,
+        cancellation,
+    )
+}
+
+pub(crate) fn verify_query_receipt_with_artifact_key(
+    workspace: Option<&crate::analyzer::workspace::WorkspaceAnalyzer>,
+    analyzer: &dyn IAnalyzer,
+    receipt: &crate::analyzer::i_analyzer::QueryReadReceipt,
+    expected_model_view: Option<crate::analyzer::semantic::service::OwnershipModelViewKey>,
+    current_artifact_key: Option<&crate::analyzer::semantic::SemanticArtifactKey>,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> bool {
+    verify_query_receipt_with_optional_host(
+        analyzer.derivations(),
+        workspace,
+        analyzer,
+        receipt,
+        expected_model_view,
+        current_artifact_key,
+        cancellation,
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn verify_query_receipt_for_test(
+    workspace: Option<&crate::analyzer::workspace::WorkspaceAnalyzer>,
+    analyzer: &dyn IAnalyzer,
+    receipt: &crate::analyzer::i_analyzer::QueryReadReceipt,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> bool {
+    let expected_model_view =
+        crate::analyzer::semantic::service::current_ownership_model_view_sample(analyzer).key;
+    verify_query_receipt(
+        workspace,
+        analyzer,
+        receipt,
+        expected_model_view,
+        cancellation,
+    )
+}
+
+fn verify_query_receipt_with_optional_host(
+    derivations: Option<&AnalyzerDerivations>,
+    workspace: Option<&crate::analyzer::workspace::WorkspaceAnalyzer>,
+    analyzer: &dyn IAnalyzer,
+    receipt: &crate::analyzer::i_analyzer::QueryReadReceipt,
+    expected_model_view: Option<crate::analyzer::semantic::service::OwnershipModelViewKey>,
+    current_artifact_key: Option<&crate::analyzer::semantic::SemanticArtifactKey>,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> bool {
+    use crate::analyzer::i_analyzer::{QueryReadReceipt, with_quiet_read_verification};
+    use crate::analyzer::invalidation::DerivedArtifactKind;
+    use brokk_bifrost_semantic::analyzer::semantic::derivation::{BaseInputs, OutputIdentity};
+    use brokk_bifrost_semantic::analyzer::semantic::read_ledger::{
+        FactSubject, LookupKind, LookupQuestion, PersistedDerivationFamily, ReadKey,
+        WorkspaceFactFamily,
+    };
+
+    let cancelled = || {
+        cancellation.is_cancelled()
+            || analyzer
+                .active_query_cancellation()
+                .is_some_and(|token| token.is_cancelled())
+    };
+    if cancelled() {
+        return false;
+    }
+    if !channels_admissible_for_request_local(receipt.channels())
+        || receipt
+            .incomplete_reasons()
+            .iter()
+            .any(|reason| reason.is_execution_dependent())
+    {
+        return false;
+    }
+
+    // Pre-scan derivation keys to determine whether we need a route-recipe
+    // inventory (and for which single language) before opening any SQL lease.
+    let mut derivation_language: Option<Language> = None;
+    let mut has_invalid_derivation_key = false;
+    let keys_ok = receipt.visit_keys_while(|read| {
+        if let ReadKey::Lookup {
+            kind: LookupKind::Derivation(derivation_kind),
+            question,
+            ..
+        } = read
+        {
+            if PersistedDerivationFamily::of(derivation_kind.0)
+                .is_some_and(|family| family.memory_only)
+            {
+                has_invalid_derivation_key = true;
+                return false;
+            }
+            let LookupQuestion::Derivation(q) = question else {
+                has_invalid_derivation_key = true;
+                return false;
+            };
+            let Some(language) = q.language else {
+                has_invalid_derivation_key = true;
+                return false;
+            };
+            if let Some(existing) = derivation_language {
+                if existing != language {
+                    has_invalid_derivation_key = true;
+                    return false;
+                }
+            } else {
+                derivation_language = Some(language);
+            }
+        }
+        true
+    });
+    if !keys_ok || has_invalid_derivation_key {
+        return false;
+    }
+
+    let verify_all_keys = |active_derivations: Option<&AnalyzerDerivations>,
+                           inventory: Option<&dyn SelectedMountInventory>,
+                           snapshots: Option<&crate::analyzer::store::WorkspaceSnapshots>,
+                           pinned_binding: Option<&ReaderBinding>|
+     -> bool {
+        let fallback_binding = ReaderBinding::unestablished();
+        let base_binding = pinned_binding.unwrap_or(&fallback_binding);
+        let base_authority = AnalyzerAuthority::for_binding(base_binding);
+        receipt.visit_keys_while(|read| {
+            if cancelled() {
+                return false;
+            }
+            match read {
+                ReadKey::Models(recorded) => {
+                    use crate::analyzer::semantic::service::current_ownership_model_view_sample;
+                    use crate::analyzer::semantic_model::SemanticModelOverlayStatus;
+                    let sample = current_ownership_model_view_sample(analyzer);
+                    let status_ok = match sample.activation_status() {
+                        Some(SemanticModelOverlayStatus::Ready) => sample.activation_snapshot_matches,
+                        Some(SemanticModelOverlayStatus::NoModels) => {
+                            sample.no_models_activation_valid && sample.activation_snapshot_matches
+                        }
+                        None => {
+                            sample.model_free_overlay && !sample.snapshot_present
+                                && sample.activation_snapshot_matches
+                        }
+                        _ => false,
+                    };
+                    if !status_ok {
+                        return false;
+                    }
+                    let matches = if let Some(expected) = expected_model_view {
+                        sample.key == Some(expected)
+                            && sample.activation_snapshot_matches
+                            && (sample.snapshot_models == Some(*recorded)
+                                || sample.published_overlay_models == Some(*recorded))
+                    } else {
+                        crate::analyzer::i_analyzer::current_model_set_read_digest(analyzer)
+                            == Some(*recorded)
+                    };
+                    #[cfg(test)]
+                    MODEL_VERIFICATION_HOOK.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().take() {
+                            hook(analyzer);
+                        }
+                    });
+                    matches && current_ownership_model_view_sample(analyzer) == sample
+                }
+                ReadKey::File { .. } | ReadKey::PathAbsent { .. } => VerifyHeadIdentityBaseInputs
+                    .unchanged(read, base_binding, base_binding, &base_authority),
+                ReadKey::Artifact { id, rel_path } => {
+                    if id.kind() != DerivedArtifactKind::SemanticArtifact {
+                        return false;
+                    }
+                    let Some(rel_path) = rel_path.as_deref() else {
+                        return false;
+                    };
+                    // `current_program_semantics_artifact_source` can hit the
+                    // query-scoped `prepared_sources` cache, and
+                    // `ProjectFileSnapshot` only carries git SHA-1 `oid()` plus
+                    // raw bytes (not SHA-256 `ContentIdentity`). Hash the live
+                    // snapshot bytes directly to prove the project view (disk or
+                    // pinned overlay) matches `revision().content()`.
+                    let project = workspace
+                        .map(|ws| ws.analyzer().project())
+                        .unwrap_or_else(|| analyzer.project());
+                    let live_sha256 =
+                        brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+                            let file = project.file_by_rel_path(std::path::Path::new(rel_path))?;
+                            let snap = project.read_file_snapshot(&file).ok()?;
+                            Some(
+                                brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest::sha256(
+                                    snap.bytes(),
+                                ),
+                            )
+                        });
+                    let Some(live_sha256) = live_sha256 else {
+                        return false;
+                    };
+                    if let Some(ws) = workspace {
+                        let file = brokk_bifrost_core::analyzer::model::ProjectFile::new(
+                            ws.analyzer().project().root().to_path_buf(),
+                            std::path::Path::new(rel_path),
+                        );
+                        match ws.current_program_semantics_artifact_source(
+                            &file,
+                            crate::analyzer::read_verification::ARTIFACT_CURRENCY_SOURCE_BYTES,
+                        ) {
+                            Ok(
+                                crate::analyzer::workspace::SemanticArtifactSourceOutcome::Held(
+                                    current,
+                                ),
+                            ) => {
+                                current.key().public_fingerprint() == id.fingerprint()
+                                    && current.key().revision().content().as_bytes()
+                                        == live_sha256.as_bytes()
+                            }
+                            _ => false,
+                        }
+                    } else if let Some(current_key) = current_artifact_key {
+                        // Without a workspace head, only the caller's own
+                        // artifact key can be checked; any other path fails closed.
+                        current_key.path().as_str() == rel_path
+                            && current_key.public_fingerprint() == id.fingerprint()
+                            && current_key.revision().content().as_bytes() == live_sha256.as_bytes()
+                    } else {
+                        false
+                    }
+                }
+                ReadKey::Scope {
+                    languages,
+                    identity,
+                } => {
+                    analyzer
+                        .workspace_content_identities()
+                        .and_then(|identities| {
+                            identities.scope(|language| languages.contains(&language))
+                        })
+                        == Some(*identity)
+                }
+                ReadKey::Index { .. }
+                | ReadKey::Policy { .. }
+                | ReadKey::Configuration(..)
+                | ReadKey::Epoch(..) => false,
+                ReadKey::Lookup {
+                    kind,
+                    question,
+                    digest,
+                } => match kind {
+                    LookupKind::Derivation(derivation_kind) => {
+                        let (Some(derivations), Some(inventory), Some(pinned)) =
+                            (active_derivations, inventory, pinned_binding)
+                        else {
+                            return false;
+                        };
+                        let LookupQuestion::Derivation(q) = question else {
+                            return false;
+                        };
+                        let Ok(kind_binding) =
+                            (if AnalyzerAuthority::is_rust_topology_coverage(*derivation_kind) {
+                                binding_for_kind(analyzer, inventory, *derivation_kind)
+                            } else {
+                                Ok(pinned.clone())
+                            })
+                        else {
+                            return false;
+                        };
+                        let authority = AnalyzerAuthority::for_kind(&kind_binding, *derivation_kind);
+                        let proved = match authority {
+                            AnalyzerAuthority::ConfigurationOnly => {
+                                inventory.proves_configuration_route_recipe(&kind_binding)
+                            }
+                            AnalyzerAuthority::Main => {
+                                inventory.proves_declared_rust_route_recipe(&kind_binding)
+                            }
+                            AnalyzerAuthority::PublishedRustTopology => true,
+                            _ => false,
+                        };
+                        if !proved {
+                            return false;
+                        }
+                        derivations.engine.verify_erased_with_recompute(
+                            *derivation_kind,
+                            q,
+                            kind_binding,
+                            authority,
+                        ) == Some(OutputIdentity(*digest))
+                    }
+                    LookupKind::StoredSemanticIrPublication => {
+                        let LookupQuestion::StoredSemanticIrPublication(q) = question else {
+                            return false;
+                        };
+                        let Some(ws) = workspace else {
+                            return false;
+                        };
+                        crate::analyzer::read_verification::stored_semantic_ir_publication_digest(
+                            ws,
+                            q,
+                            crate::analyzer::read_verification::ARTIFACT_CURRENCY_SOURCE_BYTES,
+                            cancellation,
+                        ) == Some(*digest)
+                    }
+                    LookupKind::WorkspaceFact => match question {
+                        LookupQuestion::WorkspaceFact {
+                            family: WorkspaceFactFamily::SelectedSourceMembership,
+                            ..
+                        } => VerifyHeadIdentityBaseInputs.unchanged(
+                            read,
+                            base_binding,
+                            base_binding,
+                            &base_authority,
+                        ),
+                        LookupQuestion::WorkspaceFact {
+                            family: WorkspaceFactFamily::WorkspaceMetadata,
+                            ..
+                        } => VerifyHeadIdentityBaseInputs.unchanged(
+                            read,
+                            base_binding,
+                            base_binding,
+                            &base_authority,
+                        ),
+                        // A legacy decode-only family: unsaved-buffer overlays no
+                        // longer exist, so no recorded answer verifies.
+                        LookupQuestion::WorkspaceFact {
+                            family: WorkspaceFactFamily::WorkspaceOverlayMembership,
+                            ..
+                        } => false,
+                        LookupQuestion::WorkspaceFact {
+                            family: WorkspaceFactFamily::SelectedDependencyEvidence,
+                            language,
+                            subject,
+                        } => {
+                            let Some(store) = workspace
+                                .and_then(|ws| ws.store())
+                                .or_else(|| analyzer.analyzer_store_for_reads())
+                            else { return false; };
+                            let owned_snapshots;
+                            let snaps = match snapshots {
+                                Some(snaps) => snaps,
+                                None => {
+                                    let Some(fetched) = analyzer.request_workspace_snapshots_for_reads() else { return false; };
+                                    owned_snapshots = fetched;
+                                    &owned_snapshots
+                                }
+                            };
+                            crate::analyzer::read_verification::selected_dependency_evidence_digest(
+                                store.as_ref(), snaps, *language, subject,
+                            ) == Some(*digest)
+                        }
+                        LookupQuestion::WorkspaceFact {
+                            family: WorkspaceFactFamily::SelectedLanguageFileInventory,
+                            language,
+                            subject: FactSubject::Whole,
+                        } => crate::analyzer::workspace_authority::selected_language_file_inventory_answer(
+                            analyzer, *language,
+                        ) == Some(*digest),
+                        LookupQuestion::WorkspaceFact {
+                            family:
+                                family @ (WorkspaceFactFamily::WorkspaceFileListing
+                                | WorkspaceFactFamily::WorkspaceFileInventory),
+                            language: Language::None,
+                            subject: FactSubject::Whole,
+                        } => crate::analyzer::workspace_authority::workspace_file_set_answers(
+                            analyzer.project(),
+                        )
+                        .ok()
+                        .is_some_and(|answers| {
+                            let actual =
+                                if *family == WorkspaceFactFamily::WorkspaceFileListing {
+                                    answers.listing
+                                } else {
+                                    answers.inventory
+                                };
+                            actual == *digest
+                        }),
+                        _ => false,
+                    },
+                    LookupKind::ExternalSelection => {
+                        let mut memo = crate::analyzer::read_verification::LookupMemo::default();
+                        matches!(
+                            memo.external_selection_answer(
+                                analyzer,
+                                || analyzer.external_selection_authorities(),
+                                question,
+                                cancellation,
+                            ),
+                            crate::analyzer::read_verification::LookupReplayAnswer::Answer(
+                                Some(replayed)
+                            ) if replayed == *digest
+                        )
+                    }
+                    LookupKind::RustDeclarationPlacements => {
+                        crate::analyzer::read_verification::rust_declaration_placement_digest(
+                            analyzer, question,
+                        ) == Some(*digest)
+                    }
+                    LookupKind::Definitions
+                    | LookupKind::IdentifierCandidates
+                    | LookupKind::ShortNameCandidates => {
+                        crate::analyzer::read_verification::name_candidate_lookup_digest(
+                            analyzer, *kind, question,
+                        ) == Some(*digest)
+                    }
+                    LookupKind::CertifiedDefinitionAnswer
+                    | LookupKind::SelectedReceiverProof
+                    | LookupKind::ResolvedName
+                    | LookupKind::RustTraitsImplementedByInventory
+                    | LookupKind::RustAliasBlobInventory
+                    | LookupKind::RustMacroExpansionInventory
+                    | LookupKind::RustBoundTraitImplInventory
+                    | LookupKind::RustUnresolvedTraitImplInventory
+                    | LookupKind::RustModuleImportCandidateInventory
+                    | LookupKind::RustIdentifierOccurrenceInventory
+                    | LookupKind::DeclarationFacts
+                    | LookupKind::DeclarationCandidates
+                    | LookupKind::SignatureMetadata
+                    | LookupKind::Callers
+                    | LookupKind::Callees
+                    | LookupKind::Usages
+                    | LookupKind::Importers
+                    | LookupKind::ReferenceCandidates
+                    | LookupKind::Descendants
+                    | LookupKind::Dispatch
+                    | LookupKind::ProcedureDispatch
+                    | LookupKind::ArgumentClasses
+                    | LookupKind::ConditionalDispatch
+                    | LookupKind::ProcedureSummary
+                    | LookupKind::StructuralNameInventory
+                    | LookupKind::StructuralRoleNameInventory
+                    | LookupKind::StructuralRecoveredInventory
+                    | LookupKind::StructuralUnreadItemInventory
+                    | LookupKind::RustCopyAbsence
+                    | LookupKind::RustDropSubject
+                    | LookupKind::RustDropInventory
+                    | LookupKind::RustMacroInvocations => false,
+                },
+            }
+        })
+    };
+
+    let ((current, probe), admissible) = with_quiet_read_verification(analyzer, || {
+        QueryReadReceipt::capture_deferred(analyzer, || {
+            if cancelled() {
+                return false;
+            }
+            let Some(language) = derivation_language else {
+                let _host = HostGuard::enter_analyzer_only(analyzer);
+                return verify_all_keys(None, None, None, None) && !cancelled();
+            };
+            if read_frame::active()
+                || brokk_bifrost_resolution_api::backend::store_backend()
+                    .rust_selected_operation_active()
+            {
+                #[cfg(any(test, feature = "test-support"))]
+                ACTIVE_FRAME_VERIFICATION_REFUSALS
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return false;
+            }
+            let delegate_analyzer: &dyn IAnalyzer = match workspace {
+                Some(crate::analyzer::workspace::WorkspaceAnalyzer::Multi(multi)) => multi
+                    .delegates()
+                    .get(&language)
+                    .map_or(analyzer, |delegate| delegate.analyzer()),
+                _ => (analyzer as &dyn std::any::Any)
+                    .downcast_ref::<crate::analyzer::multi_analyzer::MultiAnalyzer>()
+                    .and_then(|multi| {
+                        multi
+                            .delegates()
+                            .get(&language)
+                            .map(|delegate| delegate.analyzer())
+                    })
+                    .unwrap_or(analyzer),
+            };
+            let Some(derivations) = delegate_analyzer.derivations().or(derivations) else {
+                return false;
+            };
+            let opener = derivations
+                .declared_route_recipes
+                .lock()
+                .expect("recipe registry poisoned")
+                .iter()
+                .find(|(registered, open)| *registered == language && open.is_some())
+                .and_then(|(_, open)| *open);
+            let Some(opener) = opener else {
+                return false;
+            };
+            let Some(before) = delegate_analyzer.request_workspace_snapshots_for_reads() else {
+                return false;
+            };
+            let mut verified = false;
+            let opened = opener(delegate_analyzer, &before, &mut |inventory| {
+                let matches_head = inventory.languages().is_ok_and(|languages| {
+                    languages.iter().all(|selected| {
+                        before
+                            .values()
+                            .any(|snapshot| snapshot == &selected.snapshot_id())
+                    })
+                });
+                if !matches_head {
+                    return;
+                }
+                let Ok(_lease) = inventory.derivation_read_boxed() else {
+                    return;
+                };
+                let Ok(binding) = inventory.derivation_reader_binding() else {
+                    return;
+                };
+                if !binding.is_established() {
+                    return;
+                }
+                let _host = HostGuard::enter(delegate_analyzer, inventory, &binding);
+                verified = verify_all_keys(
+                    Some(derivations),
+                    Some(inventory),
+                    Some(&before),
+                    Some(&binding),
+                ) && binding_remains_current()
+                    && !cancelled();
+            });
+            opened.is_ok() && verified
+        })
+    });
+    current && admissible && channels_admissible_for_request_local(probe.channels()) && !cancelled()
+}
+
+impl AnalyzerDerivations {
     /// Forget Rust unit summaries a reconcile pass changed or closed.
     /// Correctness does not depend on it (summaries recompute on every new
     /// binding); it frees their entries early.
@@ -785,11 +1378,11 @@ impl AnalyzerDerivations {
     pub fn verify_erased_for_test(
         &self,
         analyzer: &dyn IAnalyzer,
-        inventory: &SelectedResolutionMountInventory<'_>,
+        inventory: &dyn SelectedMountInventory,
         kind: DerivationKindId,
         question: &DerivationQuestion,
     ) -> Option<brokk_bifrost_semantic::analyzer::semantic::derivation::OutputIdentity> {
-        let _lease = inventory.derivation_read().ok()?;
+        let _lease = inventory.derivation_read_boxed().ok()?;
         let binding = binding_for_kind(analyzer, inventory, kind).ok()?;
         let _host = HostGuard::enter(analyzer, inventory, &binding);
         let authority = AnalyzerAuthority::for_kind(&binding, kind);
@@ -807,12 +1400,12 @@ impl AnalyzerDerivations {
 
 pub fn rust_route_question_identity(
     analyzer: &dyn IAnalyzer,
-    store: &brokk_bifrost_store::analyzer::store::AnalyzerStore,
+    store: &crate::analyzer::store::AnalyzerStore,
     snapshot: WorkspaceSnapshotId,
 ) -> read_frame::ReadFrameIdentity {
     read_frame::ReadFrameIdentity {
         analyzer: analyzer as *const dyn IAnalyzer as *const () as usize,
-        store: store as *const _ as usize,
+        store: store as *const crate::analyzer::store::AnalyzerStore as *const () as usize,
         selection: None,
         query_domain: crate::analyzer::i_analyzer::current_request_cache_domain().unwrap_or(0),
         operation: None,
@@ -821,7 +1414,7 @@ pub fn rust_route_question_identity(
 }
 
 pub fn selected_rust_snapshot(
-    inventory: &SelectedResolutionMountInventory<'_>,
+    inventory: &dyn SelectedMountInventory,
 ) -> Result<WorkspaceSnapshotId, String> {
     inventory
         .languages()
@@ -834,30 +1427,31 @@ pub fn selected_rust_snapshot(
 
 /// Read the selected Rust snapshot while preserving typed store failures.
 pub fn selected_rust_snapshot_store(
-    inventory: &SelectedResolutionMountInventory<'_>,
-) -> brokk_bifrost_store::analyzer::store::Result<WorkspaceSnapshotId> {
+    inventory: &dyn SelectedMountInventory,
+) -> brokk_bifrost_store_api::error::Result<WorkspaceSnapshotId> {
     inventory
         .languages()?
         .iter()
         .find(|language| language.semantic_language() == Language::Rust)
         .map(|language| language.snapshot_id())
-        .ok_or_else(|| {
-            brokk_bifrost_store::analyzer::store::StoreError::new("no selected Rust snapshot")
-        })
+        .ok_or_else(|| brokk_bifrost_store_api::error::StoreError::new("no selected Rust snapshot"))
 }
 
-#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 fn read_unit_summary(key: &[u8; 32]) -> Result<UnitLive, String> {
     let _scope = attribution::enter_scope("unit_summary", CoverageClass::RecomputeOnCurrency);
     with_bound_inventory(|inventory| {
-        live_unit_summary(
-            inventory.connection(),
-            &selected_rust_snapshot(inventory)?,
-            key,
-            resolution_bundle_epoch(Language::Rust),
-            rust_unit_summary_derivation_identity(),
-        )
-        .map_err(|error| error.to_string())
+        inventory
+            .live_unit_summary(
+                &selected_rust_snapshot(inventory)?,
+                key,
+                brokk_bifrost_resolution_api::backend::store_backend()
+                    .identities()
+                    .resolution_bundle_epoch(Language::Rust),
+                brokk_bifrost_resolution_api::backend::store_backend()
+                    .identities()
+                    .rust_unit_summary_derivation_identity(),
+            )
+            .map_err(|error| error.to_string())
     })
 }
 
@@ -874,10 +1468,37 @@ pub fn register_rust_unit_kinds<R: DerivationRevision, A: DerivationAuthority>(
 mod integration_tests {
     use super::*;
 
+    fn no_models_input() -> crate::analyzer::semantic_model::SemanticModelInput {
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelInput, SemanticModelOverlayStatus,
+        };
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::NoModels,
+        ))
+    }
+
+    fn overlay_input(
+        overlay: Arc<crate::analyzer::semantic_model::SemanticModelOverlay>,
+    ) -> crate::analyzer::semantic_model::SemanticModelInput {
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelInput, SemanticModelOverlayStatus, runtime,
+        };
+        let active = Arc::new(runtime::resolved_active_models_fixture(
+            overlay.active_model_set_hash(),
+            vec![],
+        ));
+        let snapshot = crate::test_support::test_snapshot_from_overlay(active, overlay);
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            Some(snapshot),
+            SemanticModelOverlayStatus::Ready,
+        ))
+    }
+
     #[test]
     fn selected_query_derivation_owners_are_registered_for_recompute() {
-        use crate::analyzer::store::selected_read::registry::{QueryClass, queries};
         use brokk_bifrost_semantic::analyzer::semantic::derivation::Verification;
+        use brokk_bifrost_store::analyzer::store::selected_read::registry::{QueryClass, queries};
 
         let host = AnalyzerDerivations::new(&RetentionBudget::for_test_capacity(1_000_000));
         for query in queries().filter(|query| query.class == QueryClass::DerivationInput) {
@@ -973,7 +1594,7 @@ mod integration_tests {
         use crate::analyzer::semantic_model::{SemanticModelOverlay, runtime};
 
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -990,7 +1611,7 @@ mod integration_tests {
             SelectedResolutionOperationInput::new(project.project(), &fixture.workspace_id, &fixture.snapshots, &languages, &[]),
             &crate::CancellationToken::default(),
         );
-        let _lease = operation.ready.inventory.derivation_read().unwrap();
+        let _lease = operation.ready.inventory.derivation_read_boxed().unwrap();
         assert!(_lease.is_some());
         let binding = operation
             .ready
@@ -1040,14 +1661,8 @@ mod integration_tests {
             .unwrap(),
         );
         {
-            let _snapshot = AnalyzerQueryScope::with_active_semantic_model_snapshot(
-                &analyzer,
-                Some(runtime::snapshot_without_overlay_fixture(
-                    overlay.active_model_set_hash(),
-                )),
-            );
-            let _overlay =
-                AnalyzerQueryScope::with_semantic_model_overlay(&analyzer, Some(overlay));
+            let _models =
+                AnalyzerQueryScope::with_semantic_model_input(&analyzer, overlay_input(overlay));
             for receipt in [&captured, &retained] {
                 assert!(!host.verify_receipt_in_operation(&analyzer, &operation, receipt));
             }
@@ -1104,7 +1719,9 @@ mod integration_tests {
     #[test]
     fn receipt_probe_contains_pending_models_variant_errors_and_file_changes() {
         use crate::analyzer::i_analyzer::{QueryReadReceipt, current_model_set_read_digest};
-        use crate::analyzer::read_ledger::ReadKey;
+        use crate::analyzer::read_ledger::{
+            FactSubject, LookupKind, LookupQuestion, ReadKey, WorkspaceFactFamily,
+        };
         use crate::analyzer::semantic::{SemanticBudget, SemanticWork};
         use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
         use crate::analyzer::workspace::EmptyAnalyzer;
@@ -1117,7 +1734,7 @@ mod integration_tests {
             .build();
         let analyzer = EmptyAnalyzer::new(project.project_dyn());
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -1131,11 +1748,34 @@ mod integration_tests {
             SelectedResolutionOperationInput::new(project.project(), &fixture.workspace_id, &fixture.snapshots, &languages, &[]),
             &crate::CancellationToken::default(),
         );
-        let _lease = operation.ready.inventory.derivation_read().unwrap();
+        let _lease = operation.ready.inventory.derivation_read_boxed().unwrap();
         assert!(_lease.is_some());
         let host = AnalyzerDerivations::new(&RetentionBudget::for_test_capacity(1_000_000));
         let file = project.file("main.cs");
         let snapshot = project.project().read_file_snapshot(&file).unwrap();
+        let inventory =
+            crate::analyzer::workspace_authority::selected_language_file_inventory_answer(
+                &analyzer,
+                Language::CSharp,
+            )
+            .unwrap();
+        let (_, inventory_receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            analyzer.record_read(ReadKey::lookup(
+                LookupKind::WorkspaceFact,
+                LookupQuestion::WorkspaceFact {
+                    family: WorkspaceFactFamily::SelectedLanguageFileInventory,
+                    language: Language::CSharp,
+                    subject: FactSubject::Whole,
+                },
+                inventory,
+            ));
+        });
+        assert!(verify_query_receipt_for_test(
+            None,
+            &analyzer,
+            &inventory_receipt,
+            &crate::CancellationToken::default()
+        ));
         let (_, file_receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
             analyzer.record_read(ReadKey::File {
                 language: Language::CSharp,
@@ -1153,6 +1793,20 @@ mod integration_tests {
         assert!(host.verify_receipt_in_operation(&analyzer, &operation, &file_receipt));
         std::fs::write(project.root().join("main.cs"), "class Changed {}\n").unwrap();
         assert!(!host.verify_receipt_in_operation(&analyzer, &operation, &file_receipt));
+        assert!(verify_query_receipt_for_test(
+            None,
+            &analyzer,
+            &inventory_receipt,
+            &crate::CancellationToken::default()
+        ));
+        std::fs::write(project.root().join("added.cs"), "class Added {}\n").unwrap();
+        assert!(!verify_query_receipt_for_test(
+            None,
+            &analyzer,
+            &inventory_receipt,
+            &crate::CancellationToken::default()
+        ));
+        std::fs::remove_file(project.root().join("added.cs")).unwrap();
         std::fs::write(project.root().join("main.cs"), "class C {}\n").unwrap();
         assert!(host.verify_receipt_in_operation(&analyzer, &operation, &file_receipt));
 
@@ -1185,10 +1839,14 @@ mod integration_tests {
         let evaluation = Arc::new(EvaluationExecution::default());
         let _evaluation = evaluation.install();
         let (_, outer) = {
-            let _pending = AnalyzerQueryScope::with_frozen_semantic_model_overlay(
+            let _pending = AnalyzerQueryScope::with_semantic_model_activation_read(
                 &model_analyzer,
-                SemanticModelOverlayRead::Pending(
-                    crate::analyzer::QueryReadIncomplete::SemanticModelsPending,
+                crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    None,
+                    crate::analyzer::semantic_model::SemanticModelOverlayStatus::Pending {
+                        stage: crate::analyzer::semantic_model::SemanticModelWarmStage::SelectedNotPublished,
+                        pending_acquisitions: Vec::new(), shipped_pack_acquisition: None,
+                    },
                 ),
             );
             // Confirm the real model owner before opening the evidence whose
@@ -1226,7 +1884,7 @@ mod integration_tests {
     )]
     fn reader_binding_failure_is_a_recorded_store_failure() {
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -1275,7 +1933,7 @@ mod integration_tests {
         use crate::analyzer::semantic_model::SemanticModelOverlay;
         use crate::analyzer::semantic_model::runtime::resolved_active_models_fixture;
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -1304,35 +1962,595 @@ mod integration_tests {
         // Keep exactly one inventory/binding across these nested scopes. The
         // older #9755 regression opened a fresh inventory for every demand.
         let inventory = fixture.open_ready(&[]);
-        let _lease = inventory.derivation_read().unwrap();
+        let _lease = inventory.derivation_read_boxed().unwrap();
         assert!(
             _lease.is_some(),
             "this test owns one continuously live read lease"
         );
         let demand = |selected| {
-            let _scope = AnalyzerQueryScope::with_semantic_model_overlay(&analyzer, selected);
-            match host.demand::<ModelsRead>(&analyzer, &inventory, &0) {
+            let _scope = AnalyzerQueryScope::with_semantic_model_input(&analyzer, selected);
+            match host.demand::<ModelsRead>(&analyzer, &*inventory, &0) {
                 Demanded::Available { value, .. } => value.to_string(),
                 Demanded::Unavailable(cause) => panic!("models read unavailable: {cause:?}"),
             }
         };
-        assert_eq!(demand(None), "no-models");
-        assert_eq!(demand(None), "no-models");
+        assert_eq!(demand(no_models_input()), "no-models");
+        assert_eq!(demand(no_models_input()), "no-models");
         assert_eq!(
             host.counters(ModelsRead::ID).current_hits,
             1,
             "the control actually reuses one reader binding"
         );
         assert_eq!(
-            demand(Some(overlay)),
+            demand(overlay_input(overlay)),
             expected,
             "a different effective model input cannot use the old current hit"
         );
         assert_eq!(
-            demand(None),
+            demand(no_models_input()),
             "no-models",
             "removing the effective model input also changes the answer"
         );
+    }
+
+    #[test]
+    #[hardwon("#14377: a proven model-free receipt stops verifying when a snapshot appears")]
+    fn ownership_model_free_receipt_requires_proven_absence() {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::semantic::service::current_ownership_model_view_sample;
+        use crate::analyzer::semantic_model::runtime::snapshot_without_overlay_fixture;
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelOverlayStatus,
+        };
+
+        let analyzer = MultiAnalyzer::default();
+        let cancellation = crate::CancellationToken::default();
+        let (receipt, expected) = {
+            let _scope = AnalyzerQueryScope::new(&analyzer);
+            let (_, receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                let _ = analyzer.semantic_model_overlay_read();
+            });
+            let expected = current_ownership_model_view_sample(&analyzer).key;
+            assert!(verify_query_receipt(
+                None,
+                &analyzer,
+                &receipt,
+                expected,
+                &cancellation
+            ));
+            assert!(verify_query_receipt(
+                None,
+                &analyzer,
+                &receipt,
+                None,
+                &cancellation
+            ));
+            (receipt, expected)
+        };
+        {
+            let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+                &analyzer,
+                SemanticModelActivationRead::for_test(None, SemanticModelOverlayStatus::NoModels),
+            );
+            let expected = current_ownership_model_view_sample(&analyzer).key;
+            assert!(verify_query_receipt(
+                None,
+                &analyzer,
+                &receipt,
+                expected,
+                &cancellation
+            ));
+        }
+        {
+            let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+                &analyzer,
+                SemanticModelActivationRead::for_test(
+                    Some(snapshot_without_overlay_fixture(
+                        "test:model-free-then-active",
+                    )),
+                    SemanticModelOverlayStatus::Ready,
+                ),
+            );
+            assert!(!verify_query_receipt(
+                None,
+                &analyzer,
+                &receipt,
+                expected,
+                &cancellation
+            ));
+            let current = current_ownership_model_view_sample(&analyzer).key;
+            assert!(!verify_query_receipt(
+                None,
+                &analyzer,
+                &receipt,
+                current,
+                &cancellation
+            ));
+        }
+    }
+
+    #[test]
+    #[hardwon("#14377: a settled empty snapshot verifies both its model and absent overlay reads")]
+    fn ownership_settled_empty_snapshot_verifies_both_model_channels() {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::semantic::service::current_ownership_model_view_sample;
+        use crate::analyzer::semantic_model::runtime::{
+            SemanticModelRuntimeLifecycle, SemanticModelRuntimeOutcome,
+            publish_nonempty_snapshot_fixture, snapshot_without_overlay_fixture,
+        };
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationInput, SemanticModelActivationRead, SemanticModelOverlayStatus,
+        };
+        let analyzer = MultiAnalyzer::default();
+        let cancellation = crate::CancellationToken::default();
+        let snapshot = snapshot_without_overlay_fixture("test:settled-empty");
+        let runtime = SemanticModelRuntimeOutcome::Ready {
+            active: Arc::clone(snapshot.active_models()),
+            snapshot,
+            lifecycle: SemanticModelRuntimeLifecycle::Built,
+        };
+        let activation =
+            SemanticModelActivationRead::reduce(SemanticModelActivationInput::Runtime {
+                ecosystems: &[],
+                runtime: Some(&runtime),
+            });
+        assert_eq!(activation.status(), &SemanticModelOverlayStatus::NoModels);
+        assert!(
+            activation
+                .snapshot()
+                .unwrap()
+                .active_models()
+                .shards()
+                .is_empty()
+        );
+        let (receipts, expected) = {
+            let _scope =
+                AnalyzerQueryScope::with_semantic_model_activation_read(&analyzer, activation);
+            let (_, snapshot_read) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                let _ = analyzer.active_semantic_model_snapshot();
+            });
+            let (_, overlay_read) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                let _ = analyzer.semantic_model_overlay_read();
+            });
+            let (_, both) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                let _ = analyzer.active_semantic_model_snapshot();
+                let _ = analyzer.semantic_model_overlay_read();
+            });
+            let expected = current_ownership_model_view_sample(&analyzer).key;
+            for receipt in [&snapshot_read, &overlay_read, &both] {
+                assert!(verify_query_receipt(
+                    None,
+                    &analyzer,
+                    receipt,
+                    expected,
+                    &cancellation
+                ));
+            }
+            ([snapshot_read, overlay_read, both], expected)
+        };
+        publish_nonempty_snapshot_fixture(&analyzer);
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let current = current_ownership_model_view_sample(&analyzer).key;
+        for receipt in &receipts {
+            assert!(!verify_query_receipt(
+                None,
+                &analyzer,
+                receipt,
+                expected,
+                &cancellation
+            ));
+        }
+        assert!(!verify_query_receipt(
+            None,
+            &analyzer,
+            &receipts[1],
+            current,
+            &cancellation
+        ));
+        let nonempty = analyzer.active_semantic_model_snapshot().unwrap();
+        assert!(!nonempty.active_models().shards().is_empty());
+        let _inconsistent = AnalyzerQueryScope::with_semantic_model_activation_read(
+            &analyzer,
+            SemanticModelActivationRead::for_test(
+                Some(nonempty),
+                SemanticModelOverlayStatus::NoModels,
+            ),
+        );
+        let inconsistent_view = current_ownership_model_view_sample(&analyzer).key;
+        assert!(!verify_query_receipt(
+            None,
+            &analyzer,
+            &receipts[1],
+            inconsistent_view,
+            &cancellation
+        ));
+    }
+
+    #[test]
+    #[hardwon("#14377: an overlay-free activation verifies only snapshot model reads")]
+    fn ownership_overlay_free_receipts_verify_only_snapshot_models() {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::semantic::service::current_ownership_model_view_sample;
+        use crate::analyzer::semantic_model::runtime::snapshot_without_overlay_fixture;
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelOverlayStatus,
+        };
+
+        let analyzer = MultiAnalyzer::default();
+        let a = snapshot_without_overlay_fixture("test:ownership-models-a");
+        let b = snapshot_without_overlay_fixture("test:ownership-models-b");
+        let cancellation = crate::CancellationToken::default();
+        let (receipt, expected) = {
+            let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+                &analyzer,
+                SemanticModelActivationRead::for_test(
+                    Some(a.clone()),
+                    SemanticModelOverlayStatus::Ready,
+                ),
+            );
+            let (_, receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                assert!(analyzer.active_semantic_model_snapshot().is_some());
+            });
+            let expected = current_ownership_model_view_sample(&analyzer).key;
+            assert!(verify_query_receipt(
+                None,
+                &analyzer,
+                &receipt,
+                expected,
+                &cancellation
+            ));
+            let (_, both) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                let _ = analyzer.active_semantic_model_snapshot();
+                let _ = analyzer.semantic_model_overlay_read();
+            });
+            assert_ne!(
+                analyzer.model_set_digest(None),
+                analyzer.model_snapshot_digest(Some(&a))
+            );
+            assert!(!verify_query_receipt(
+                None,
+                &analyzer,
+                &both,
+                expected,
+                &cancellation
+            ));
+            let (_, consumed) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                let _ = analyzer.active_semantic_model_snapshot();
+                let _ = analyzer.semantic_model_overlay_read().published();
+            });
+            assert!(!consumed.incomplete_reasons().is_empty());
+            assert!(!verify_query_receipt(
+                None,
+                &analyzer,
+                &consumed,
+                expected,
+                &cancellation
+            ));
+            (receipt, expected)
+        };
+        {
+            let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+                &analyzer,
+                SemanticModelActivationRead::for_test(Some(b), SemanticModelOverlayStatus::Ready),
+            );
+            assert!(!verify_query_receipt(
+                None,
+                &analyzer,
+                &receipt,
+                expected,
+                &cancellation
+            ));
+        }
+        for status in [
+            SemanticModelOverlayStatus::Pending {
+                stage:
+                    crate::analyzer::semantic_model::SemanticModelWarmStage::SelectedNotPublished,
+                pending_acquisitions: vec![],
+                shipped_pack_acquisition: None,
+            },
+            SemanticModelOverlayStatus::Partial {
+                reasons: vec!["partial".into()],
+            },
+            SemanticModelOverlayStatus::Unavailable {
+                reason: "failed".into(),
+                budget: None,
+            },
+        ] {
+            let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+                &analyzer,
+                SemanticModelActivationRead::for_test(Some(a.clone()), status),
+            );
+            let expected = current_ownership_model_view_sample(&analyzer).key;
+            assert!(!verify_query_receipt(
+                None,
+                &analyzer,
+                &receipt,
+                expected,
+                &cancellation
+            ));
+        }
+    }
+
+    #[test]
+    #[hardwon("#14377: a retained published overlay cannot validate an older activation")]
+    fn ownership_models_reject_overlay_publication_and_nonready_retained_snapshot() {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::semantic::service::current_ownership_model_view_sample;
+        use crate::analyzer::semantic_model::runtime::{
+            snapshot_from_overlay_fixture, snapshot_without_overlay_fixture,
+        };
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelOverlay, SemanticModelOverlayStatus,
+            SemanticModelWarmStage,
+        };
+        let analyzer = MultiAnalyzer::default();
+        let a = snapshot_without_overlay_fixture("test:overlay-publication");
+        let cancellation = crate::CancellationToken::default();
+        let (receipt, expected) = {
+            let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+                &analyzer,
+                SemanticModelActivationRead::for_test(
+                    Some(a.clone()),
+                    SemanticModelOverlayStatus::Ready,
+                ),
+            );
+            let (_, receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                let _ = analyzer.active_semantic_model_snapshot();
+            });
+            (receipt, current_ownership_model_view_sample(&analyzer).key)
+        };
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        let overlay = Arc::new(
+            SemanticModelOverlay::build(
+                &analyzer,
+                a.active_models(),
+                &cancellation,
+                u64::MAX,
+                &budget,
+            )
+            .unwrap(),
+        );
+        let published = snapshot_from_overlay_fixture(Arc::clone(a.active_models()), overlay);
+        {
+            let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+                &analyzer,
+                SemanticModelActivationRead::for_test(
+                    Some(published.clone()),
+                    SemanticModelOverlayStatus::Ready,
+                ),
+            );
+            assert!(!verify_query_receipt(
+                None,
+                &analyzer,
+                &receipt,
+                expected,
+                &cancellation
+            ));
+            let expected = current_ownership_model_view_sample(&analyzer).key;
+            assert!(!verify_query_receipt(
+                None,
+                &analyzer,
+                &receipt,
+                expected,
+                &cancellation
+            ));
+            let (_, current_receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                let _ = analyzer.active_semantic_model_snapshot();
+            });
+            assert!(verify_query_receipt(
+                None,
+                &analyzer,
+                &current_receipt,
+                expected,
+                &cancellation
+            ));
+        }
+        for status in [
+            SemanticModelOverlayStatus::Pending {
+                stage: SemanticModelWarmStage::SelectedNotPublished,
+                pending_acquisitions: vec![],
+                shipped_pack_acquisition: None,
+            },
+            SemanticModelOverlayStatus::Partial {
+                reasons: vec!["partial".into()],
+            },
+            SemanticModelOverlayStatus::Unavailable {
+                reason: "failed".into(),
+                budget: None,
+            },
+        ] {
+            let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+                &analyzer,
+                SemanticModelActivationRead::for_test(Some(published.clone()), status),
+            );
+            let expected = current_ownership_model_view_sample(&analyzer).key;
+            assert!(!verify_query_receipt(
+                None,
+                &analyzer,
+                &receipt,
+                expected,
+                &cancellation
+            ));
+        }
+    }
+
+    #[test]
+    #[hardwon("#14377: split model channels must verify only in their original view")]
+    fn split_model_channels_verify_and_replay_only_in_their_view() {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::read_ledger::ReadKey;
+        use crate::analyzer::semantic::service::current_ownership_model_view_sample;
+        use crate::analyzer::semantic_model::runtime::{
+            resolved_active_models_fixture, snapshot_from_overlay_fixture,
+        };
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelOverlay, SemanticModelOverlayStatus,
+        };
+
+        let analyzer = MultiAnalyzer::default();
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        let cancellation = crate::CancellationToken::default();
+        let active_a = Arc::new(resolved_active_models_fixture("test:split-a", vec![]));
+        let active_b = Arc::new(resolved_active_models_fixture("test:split-b", vec![]));
+        let overlay = |active: &Arc<_>| {
+            Arc::new(
+                SemanticModelOverlay::build(&analyzer, active, &cancellation, u64::MAX, &budget)
+                    .unwrap(),
+            )
+        };
+        let overlay_a = overlay(&active_a);
+        let overlay_b = overlay(&active_b);
+        let split = snapshot_from_overlay_fixture(active_a.clone(), overlay_b.clone());
+        let input = |snapshot| {
+            SemanticModelActivationRead::for_test(Some(snapshot), SemanticModelOverlayStatus::Ready)
+        };
+        let (receipts, expected) = {
+            let _scope =
+                AnalyzerQueryScope::with_semantic_model_activation_read(&analyzer, input(split));
+            let snapshot_digest = analyzer.model_set_digest(Some(active_a.active_model_set_hash()));
+            let overlay_digest = analyzer.model_set_digest(Some(overlay_b.active_model_set_hash()));
+            assert_ne!(snapshot_digest, overlay_digest);
+            let (_, snapshot_read) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                let _ = analyzer.active_semantic_model_snapshot();
+            });
+            let (_, overlay_read) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                let _ = analyzer.semantic_model_overlay_read().published();
+            });
+            let (_, both) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                let _ = analyzer.active_semantic_model_snapshot();
+                let _ = analyzer.semantic_model_overlay_read().published();
+            });
+            let expected = current_ownership_model_view_sample(&analyzer).key;
+            for receipt in [&snapshot_read, &overlay_read, &both] {
+                assert!(verify_query_receipt(
+                    None,
+                    &analyzer,
+                    receipt,
+                    expected,
+                    &cancellation
+                ));
+                let (answer, replayed) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                    receipt.replay(&analyzer);
+                    42
+                });
+                assert_eq!(answer, 42);
+                assert_eq!(replayed.digest(), receipt.digest());
+            }
+            let (_, no_models) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                analyzer.record_read(ReadKey::Models(analyzer.model_set_digest(None)))
+            });
+            assert!(!verify_query_receipt(
+                None,
+                &analyzer,
+                &no_models,
+                expected,
+                &cancellation
+            ));
+            ([snapshot_read, overlay_read, both], expected)
+        };
+        for changed in [
+            snapshot_from_overlay_fixture(active_b.clone(), overlay_b.clone()),
+            snapshot_from_overlay_fixture(active_a.clone(), overlay_a.clone()),
+        ] {
+            let _scope =
+                AnalyzerQueryScope::with_semantic_model_activation_read(&analyzer, input(changed));
+            for receipt in &receipts {
+                assert!(!verify_query_receipt(
+                    None,
+                    &analyzer,
+                    receipt,
+                    expected,
+                    &cancellation
+                ));
+            }
+        }
+        // The old overlay digest equals the new snapshot digest. Membership
+        // alone would accept it after the overlay is replaced.
+        let (old_overlay_receipt, old_view) = {
+            let old = snapshot_from_overlay_fixture(active_a.clone(), overlay_a);
+            let _scope =
+                AnalyzerQueryScope::with_semantic_model_activation_read(&analyzer, input(old));
+            let (_, receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
+                let _ = analyzer.semantic_model_overlay_read().published();
+            });
+            (receipt, current_ownership_model_view_sample(&analyzer).key)
+        };
+        let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+            &analyzer,
+            input(snapshot_from_overlay_fixture(active_a, overlay_b)),
+        );
+        assert!(!verify_query_receipt(
+            None,
+            &analyzer,
+            &old_overlay_receipt,
+            old_view,
+            &cancellation
+        ));
+    }
+
+    #[test]
+    #[hardwon(
+        "#14377: a pending or ABA publication between model samples invalidates verification"
+    )]
+    fn model_verification_rejects_pending_and_aba_between_samples() {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::semantic::service::current_ownership_model_view_sample;
+        use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+        let analyzer = MultiAnalyzer::default();
+        let overlay = Arc::new(
+            crate::analyzer::semantic_model::overlay::test_support::overlay(vec![], vec![]),
+        );
+        let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(overlay);
+        let caches = analyzer.snapshot_caches().unwrap();
+        caches.publish_semantic_model_snapshot_for_test(&snapshot);
+        let _scope = AnalyzerQueryScope::new_unpinned_for_test(&analyzer);
+        let (_, receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            let _ = analyzer.active_semantic_model_snapshot();
+        });
+        let cancellation = crate::CancellationToken::default();
+        for expected_view in [true, false] {
+            caches.publish_semantic_model_snapshot_for_test(&snapshot);
+            let expected = expected_view
+                .then(|| current_ownership_model_view_sample(&analyzer).key)
+                .flatten();
+            MODEL_VERIFICATION_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(|analyzer| {
+                    analyzer
+                        .snapshot_caches()
+                        .unwrap()
+                        .semantic_models()
+                        .mark_activation_pending();
+                })
+            });
+            assert!(!verify_query_receipt(
+                None,
+                &analyzer,
+                &receipt,
+                expected,
+                &cancellation
+            ));
+        }
+        caches.publish_semantic_model_snapshot_for_test(&snapshot);
+        let before = current_ownership_model_view_sample(&analyzer);
+        assert!(before.unpinned_pub_seq.is_some());
+        MODEL_VERIFICATION_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(|analyzer| {
+                let cache = analyzer.snapshot_caches().unwrap().semantic_models();
+                let prior = cache.snapshot().unwrap();
+                cache.mark_activation_pending();
+                cache.publish_snapshot_for_test(&prior);
+            })
+        });
+        assert!(!verify_query_receipt(
+            None,
+            &analyzer,
+            &receipt,
+            before.key,
+            &cancellation
+        ));
+        let after = current_ownership_model_view_sample(&analyzer);
+        assert_eq!(before.key, after.key);
+        assert_ne!(before.unpinned_pub_seq, after.unpinned_pub_seq);
     }
 
     #[test]
@@ -1343,7 +2561,7 @@ mod integration_tests {
         use crate::analyzer::semantic_model::SemanticModelOverlay;
         use crate::analyzer::semantic_model::runtime::resolved_active_models_fixture;
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -1367,8 +2585,8 @@ mod integration_tests {
         );
         let demand = |selected| {
             let inventory = fixture.open_ready(&[]);
-            let _scope = AnalyzerQueryScope::with_semantic_model_overlay(&analyzer, selected);
-            match host.demand::<ModelsRead>(&analyzer, &inventory, &0) {
+            let _scope = AnalyzerQueryScope::with_semantic_model_input(&analyzer, selected);
+            match host.demand::<ModelsRead>(&analyzer, &*inventory, &0) {
                 Demanded::Available { value, .. } => value.to_string(),
                 Demanded::Unavailable(cause) => panic!("models read unavailable: {cause:?}"),
             }
@@ -1376,32 +2594,33 @@ mod integration_tests {
         // The entry keeps its reads in its own capture frame, so the absence
         // marker is shown by behavior: phase (c) recomputes only if it was
         // recorded.
-        let cold_none = demand(None);
+        let cold_none = demand(no_models_input());
         assert_eq!(cold_none, "no-models");
         let after_first = host.counters(ModelsRead::ID);
-        assert_eq!(demand(None), cold_none);
+        assert_eq!(demand(no_models_input()), cold_none);
         let unchanged = host.counters(ModelsRead::ID);
         assert_eq!(unchanged.recomputed, after_first.recomputed);
         assert_eq!(
             unchanged.verified_unchanged,
             after_first.verified_unchanged + 1
         );
-        let warm_models = demand(Some(overlay.clone()));
+        let warm_models = demand(overlay_input(overlay.clone()));
         let acquired = host.counters(ModelsRead::ID);
         assert_eq!(acquired.recomputed, unchanged.recomputed + 1);
         let cold_models = {
             let cold_host = AnalyzerDerivations::new(&budget);
             cold_host.engine.register(ModelsRead);
             let cold_inventory = fixture.open_ready(&[]);
-            let _scope = AnalyzerQueryScope::with_semantic_model_overlay(&analyzer, Some(overlay));
-            match cold_host.demand::<ModelsRead>(&analyzer, &cold_inventory, &0) {
+            let _scope =
+                AnalyzerQueryScope::with_semantic_model_input(&analyzer, overlay_input(overlay));
+            match cold_host.demand::<ModelsRead>(&analyzer, &*cold_inventory, &0) {
                 Demanded::Available { value, .. } => value.to_string(),
                 Demanded::Unavailable(cause) => panic!("cold models read unavailable: {cause:?}"),
             }
         };
         assert_eq!(warm_models, cold_models);
         assert_ne!(warm_models, cold_none);
-        assert_eq!(demand(None), cold_none);
+        assert_eq!(demand(no_models_input()), cold_none);
         let removed = host.counters(ModelsRead::ID);
         assert_eq!(removed.recomputed, acquired.recomputed + 1);
         // A model set pinned without an overlay: the overlay still reads as
@@ -1412,11 +2631,15 @@ mod integration_tests {
         );
         {
             let inventory = fixture.open_ready(&[]);
-            let _overlay = AnalyzerQueryScope::with_semantic_model_overlay(&analyzer, None);
-            let _snapshot =
-                AnalyzerQueryScope::with_active_semantic_model_snapshot(&analyzer, Some(snapshot));
+            let _snapshot = AnalyzerQueryScope::with_semantic_model_activation_read(
+                &analyzer,
+                crate::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    Some(snapshot),
+                    crate::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                ),
+            );
             assert!(matches!(
-                host.demand::<ModelsRead>(&analyzer, &inventory, &0),
+                host.demand::<ModelsRead>(&analyzer, &*inventory, &0),
                 Demanded::Available { .. }
             ));
         }
@@ -1427,7 +2650,6 @@ mod integration_tests {
     }
 
     use crate::analyzer::MultiAnalyzer;
-    use crate::analyzer::store::AnalyzerStore;
     use crate::analyzer::store_support::selection_test_support::SelectionFixture;
     use crate::analyzer::{AnalyzerQueryScope, ReadLedger};
     use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
@@ -1437,6 +2659,7 @@ mod integration_tests {
         Computed, DerivationFrame, DerivationKindId, DerivationQuestion, NotReusableCause,
         ReuseValidity, Verification,
     };
+
     use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
     use brokk_bifrost_store_api::selection::SelectedResolutionOverlayMask;
     use brokk_bifrost_test_macros::hardwon;
@@ -1496,7 +2719,7 @@ mod integration_tests {
         let host = AnalyzerDerivations::new(&budget);
         host.register(BaseInputProbe);
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -1522,18 +2745,11 @@ mod integration_tests {
         // A request pins its snapshot and overlay together; the Models read
         // verifies only while both name the recorded set.
         let demand = |key, selected: Arc<SemanticModelOverlay>| {
-            let _snapshot = AnalyzerQueryScope::with_active_semantic_model_snapshot(
-                &analyzer,
-                Some(
-                    crate::analyzer::semantic_model::runtime::snapshot_without_overlay_fixture(
-                        selected.active_model_set_hash(),
-                    ),
-                ),
-            );
-            let _scope = AnalyzerQueryScope::with_semantic_model_overlay(&analyzer, Some(selected));
+            let _models =
+                AnalyzerQueryScope::with_semantic_model_input(&analyzer, overlay_input(selected));
             let inventory = fixture.open_ready(&[]);
             assert!(matches!(
-                host.demand::<BaseInputProbe>(&analyzer, &inventory, &key),
+                host.demand::<BaseInputProbe>(&analyzer, &*inventory, &key),
                 Demanded::Available { .. }
             ));
         };
@@ -1556,7 +2772,7 @@ mod integration_tests {
         let analyzer = MultiAnalyzer::default();
         let budget = RetentionBudget::for_test_capacity(1_000_000);
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -1587,15 +2803,8 @@ mod integration_tests {
         );
         for (selected, models_unchanged) in [(first.clone(), true), (overlay("test:second"), false)]
         {
-            let _snapshot = AnalyzerQueryScope::with_active_semantic_model_snapshot(
-                &analyzer,
-                Some(
-                    crate::analyzer::semantic_model::runtime::snapshot_without_overlay_fixture(
-                        selected.active_model_set_hash(),
-                    ),
-                ),
-            );
-            let _scope = AnalyzerQueryScope::with_semantic_model_overlay(&analyzer, Some(selected));
+            let _models =
+                AnalyzerQueryScope::with_semantic_model_input(&analyzer, overlay_input(selected));
             let _host = HostGuard::enter_test(&analyzer);
             for (read, unchanged) in [(&models, models_unchanged), (&configuration, false)] {
                 let authority = AnalyzerAuthority::Main;
@@ -1627,7 +2836,7 @@ mod integration_tests {
         let carried = CarriedContext::current();
         let demand = |analyzer: Arc<MultiAnalyzer>| {
             let fixture = SelectionFixture::with_blob_writer(
-                AnalyzerStore::open_ephemeral().unwrap(),
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
                 0,
                 "rust",
                 Language::Rust,
@@ -1640,7 +2849,7 @@ mod integration_tests {
             let host = AnalyzerDerivations::new(&RetentionBudget::for_test_capacity(1_000_000));
             host.register_declared_route_recipe(Language::Rust);
             assert!(matches!(
-                host.demand::<UnitSummaryKind>(analyzer.as_ref(), &inventory, &[7; 32]),
+                host.demand::<UnitSummaryKind>(analyzer.as_ref(), &*inventory, &[7; 32]),
                 Demanded::Available { .. }
             ));
         };
@@ -1671,7 +2880,7 @@ mod integration_tests {
         use brokk_bifrost_semantic::analyzer::semantic::read_ledger::{LookupKind, ReadKey};
 
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -1687,7 +2896,7 @@ mod integration_tests {
             let ledger = Arc::new(ReadLedger::new());
             let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
             assert!(matches!(
-                host.demand::<UnitSummaryKind>(&analyzer, &inventory, &[7; 32]),
+                host.demand::<UnitSummaryKind>(&analyzer, &*inventory, &[7; 32]),
                 Demanded::Available { .. }
             ));
             assert!(!ledger.reuse_refused());
@@ -1704,7 +2913,7 @@ mod integration_tests {
         let ledger = Arc::new(ReadLedger::new());
         let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
         assert!(matches!(
-            host.demand::<UnitSummaryKind>(&analyzer, &inventory, &[7; 32]),
+            host.demand::<UnitSummaryKind>(&analyzer, &*inventory, &[7; 32]),
             Demanded::Available { .. }
         ));
         assert!(!ledger.reuse_refused());
@@ -1724,7 +2933,7 @@ mod integration_tests {
     )]
     fn derivation_refusal_reaches_nested_and_outer_ledgers() {
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -1743,7 +2952,7 @@ mod integration_tests {
             {
                 let _inner = AnalyzerQueryScope::with_read_ledger(&analyzer, inner.clone());
                 assert!(matches!(
-                    host.demand::<UnitSummaryKind>(&analyzer, &inventory, &[7; 32]),
+                    host.demand::<UnitSummaryKind>(&analyzer, &*inventory, &[7; 32]),
                     Demanded::Available { .. }
                 ));
             }
@@ -1758,7 +2967,7 @@ mod integration_tests {
         use brokk_bifrost_semantic::analyzer::semantic::read_ledger::{LookupKind, ReadKey};
 
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -1768,7 +2977,7 @@ mod integration_tests {
         );
         let inventory = fixture.open_ready(&[]);
         inventory.stamp_declared_rust_route_recipe();
-        let _lease = inventory.derivation_read().unwrap().unwrap();
+        let _lease = inventory.derivation_read_boxed().unwrap().unwrap();
         let analyzer = MultiAnalyzer::default();
         let host = AnalyzerDerivations::new(&RetentionBudget::for_test_capacity(1_000_000));
         host.register_declared_route_recipe(Language::Rust);
@@ -1776,7 +2985,7 @@ mod integration_tests {
             let ledger = Arc::new(ReadLedger::new());
             let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
             assert!(matches!(
-                host.demand::<UnitSummaryKind>(&analyzer, &inventory, &[7; 32]),
+                host.demand::<UnitSummaryKind>(&analyzer, &*inventory, &[7; 32]),
                 Demanded::Available {
                     value: Handle::Retained(_),
                     ..
@@ -1799,7 +3008,7 @@ mod integration_tests {
     #[test]
     fn stamped_rust_route_recipe_refuses_unproved_stage_on_fill_and_hit() {
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -1809,7 +3018,7 @@ mod integration_tests {
         );
         let inventory = fixture.open_ready(&[]);
         inventory.stamp_declared_rust_route_recipe();
-        let lease = inventory.derivation_read().unwrap().unwrap();
+        let lease = inventory.derivation_read_boxed().unwrap().unwrap();
         inventory
             .with_owned_temp_write(|conn| {
                 Ok(conn.execute_batch("CREATE TEMP TABLE derivation_recipe_stage(value INTEGER)")?)
@@ -1822,7 +3031,7 @@ mod integration_tests {
             let ledger = Arc::new(ReadLedger::new());
             let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
             assert!(matches!(
-                host.demand::<UnitSummaryKind>(&analyzer, &inventory, &[7; 32]),
+                host.demand::<UnitSummaryKind>(&analyzer, &*inventory, &[7; 32]),
                 Demanded::Available { .. }
             ));
             assert_eq!(ledger.persistence_refusals(), 1);
@@ -1833,7 +3042,7 @@ mod integration_tests {
         let ledger = Arc::new(ReadLedger::new());
         let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
         assert!(matches!(
-            host.demand::<NestedRouteRead>(&analyzer, &inventory, &0),
+            host.demand::<NestedRouteRead>(&analyzer, &*inventory, &0),
             Demanded::Available { .. }
         ));
         // One refusal from the host (the test kind is not an admitted recipe)
@@ -1888,7 +3097,7 @@ mod integration_tests {
     #[test]
     fn nested_host_refusal_replays_on_retained_outer_hit() {
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -1910,7 +3119,7 @@ mod integration_tests {
             let ledger = Arc::new(ReadLedger::new());
             let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
             assert!(matches!(
-                outer.demand::<OuterHostRead>(&analyzer, &inventory, &0),
+                outer.demand::<OuterHostRead>(&analyzer, &*inventory, &0),
                 Demanded::Available {
                     value: Handle::Retained(_),
                     validity: ReuseValidity::Reusable,
@@ -1928,7 +3137,7 @@ mod integration_tests {
     #[test]
     fn request_owned_child_refuses_persistence_without_invalidating_parent() {
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -1946,7 +3155,7 @@ mod integration_tests {
         let ledger = Arc::new(ReadLedger::new());
         let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
         assert!(matches!(
-            host.demand::<NestedRouteRead>(&analyzer, &inventory, &0),
+            host.demand::<NestedRouteRead>(&analyzer, &*inventory, &0),
             Demanded::Available {
                 value: Handle::RequestOwned(_),
                 validity: ReuseValidity::Reusable,
@@ -2042,9 +3251,9 @@ mod integration_tests {
             _: &u8,
         ) -> Computed<u8> {
             let count = with_bound_operation(|outer| {
-                let count = outer.ready.inventory.languages().unwrap().len() as u8;
+                let count = outer.inventory().languages().unwrap().len() as u8;
                 with_bound_operation(|inner| {
-                    assert!(std::ptr::eq(outer, inner));
+                    assert!(std::ptr::addr_eq(outer, inner));
                 });
                 count
             });
@@ -2073,17 +3282,13 @@ mod integration_tests {
         fn key_from_question(q: &DerivationQuestion) -> Option<u8> {
             UnitSummaryKind::key_from_question(q).map(|_| 0)
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-        )]
         fn compute<R: DerivationRevision, A: DerivationAuthority>(
             &self,
             _: &mut DerivationFrame<'_, R, A>,
             _: &u8,
         ) -> Computed<u8> {
             with_bound_operation(|operation| {
-                let inventory = &operation.ready.inventory;
+                let inventory = operation.inventory();
                 let analyzer = with_current_analyzer(|analyzer| {
                     analyzer as *const dyn IAnalyzer as *const () as usize
                 });
@@ -2109,10 +3314,10 @@ mod integration_tests {
                 assert_eq!(read_frame::unframed_route_questions_for_test(), before);
                 let binding = inventory.reader_binding().unwrap();
                 {
-                    let _stage = operation.crate_stage_memos().unwrap();
-                    assert!(!inventory.connection().is_autocommit());
+                    let _stage = operation.begin_graph_stage().unwrap();
+                    assert!(!inventory.reader_is_autocommit());
                 }
-                assert!(!inventory.connection().is_autocommit());
+                assert!(!inventory.reader_is_autocommit());
                 assert_eq!(inventory.reader_binding().unwrap(), binding);
             });
             Computed::Available {
@@ -2130,7 +3335,7 @@ mod integration_tests {
     #[test]
     fn operation_demand_reads_its_inventory() {
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -2169,7 +3374,7 @@ mod integration_tests {
     fn operation_read_frame_must_end_before_operation() {
         use super::read_frame::{OperationReadFrame, ReadFrameIdentity};
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -2193,7 +3398,8 @@ mod integration_tests {
         let analyzer = MultiAnalyzer::default();
         let identity = ReadFrameIdentity {
             analyzer: &analyzer as *const _ as usize,
-            store: &fixture.store as *const _ as usize,
+            store: &fixture.store as *const crate::analyzer::store::AnalyzerStore as *const ()
+                as usize,
             selection: Some(operation.ready.inventory.fingerprint()),
             query_domain: 1,
             operation: Some(&operation as *const _ as usize),
@@ -2208,7 +3414,7 @@ mod integration_tests {
     fn operation_read_frame_must_end_before_writer_loan() {
         use super::read_frame::{OperationReadFrame, ReadFrameIdentity};
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -2232,7 +3438,8 @@ mod integration_tests {
         let analyzer = MultiAnalyzer::default();
         let identity = ReadFrameIdentity {
             analyzer: &analyzer as *const _ as usize,
-            store: &fixture.store as *const _ as usize,
+            store: &fixture.store as *const crate::analyzer::store::AnalyzerStore as *const ()
+                as usize,
             selection: Some(operation.ready.inventory.fingerprint()),
             query_domain: 1,
             operation: Some(&operation as *const _ as usize),
@@ -2247,7 +3454,7 @@ mod integration_tests {
     fn operation_read_frame_reuses_only_matching_identity_and_unwinds() {
         use super::read_frame::{ReadFrameIdentity, with_operation_read_frame, with_read_frame};
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -2271,7 +3478,8 @@ mod integration_tests {
         let analyzer = MultiAnalyzer::default();
         let identity = ReadFrameIdentity {
             analyzer: &analyzer as *const _ as usize,
-            store: &fixture.store as *const _ as usize,
+            store: &fixture.store as *const crate::analyzer::store::AnalyzerStore as *const ()
+                as usize,
             selection: Some(operation.ready.inventory.fingerprint()),
             query_domain: 1,
             operation: Some(&operation as *const _ as usize),
@@ -2320,9 +3528,11 @@ mod integration_tests {
                 .unwrap(),
                 identity.selection.unwrap(),
             );
-            let other_store = AnalyzerStore::open_ephemeral().unwrap();
+            let other_store =
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
             let mut foreign = question.clone();
-            foreign.store = &other_store as *const _ as usize;
+            foreign.store =
+                &other_store as *const crate::analyzer::store::AnalyzerStore as *const () as usize;
             assert!(
                 with_read_frame(
                     &foreign,
@@ -2357,7 +3567,7 @@ mod integration_tests {
                     &[],
                     &crate::CancellationToken::default(),
                 ).unwrap() {
-                    SelectedResolutionMountInventoryOutcome::Ready(inventory) => Ok(*inventory),
+                    SelectedResolutionMountInventoryOutcome::Ready(inventory) => Ok(inventory),
                     _ => panic!("fixture selection unavailable"),
                 }
             },
@@ -2425,7 +3635,7 @@ mod integration_tests {
         pool.install(|| {
             with_query_read_frame(
                 identity.clone(),
-                || Err::<SelectedResolutionMountInventory<'_>, _>(UnavailableCause::Cancelled),
+                || Err::<Box<dyn SelectedMountInventory>, _>(UnavailableCause::Cancelled),
                 || {
                     assert!(matches!(
                         with_read_frame(&identity, || panic!("frame opened twice"), |_| ()),
@@ -2437,7 +3647,7 @@ mod integration_tests {
             let first = std::panic::catch_unwind(|| {
                 with_query_read_frame(
                     identity.clone(),
-                    || Err::<SelectedResolutionMountInventory<'_>, _>(UnavailableCause::Cancelled),
+                    || Err::<Box<dyn SelectedMountInventory>, _>(UnavailableCause::Cancelled),
                     || panic!("worker unwind"),
                 );
             });
@@ -2446,7 +3656,7 @@ mod integration_tests {
             assert!(matches!(
                 with_read_frame(
                     &identity,
-                    || Err::<SelectedResolutionMountInventory<'_>, _>(
+                    || Err::<Box<dyn SelectedMountInventory>, _>(
                         UnavailableCause::ValidationFailed
                     ),
                     |_| ()
@@ -2475,7 +3685,7 @@ mod integration_tests {
         query.operation = None;
         with_query_read_frame(
             operation,
-            || Err::<SelectedResolutionMountInventory<'_>, _>(UnavailableCause::Cancelled),
+            || Err::<Box<dyn SelectedMountInventory>, _>(UnavailableCause::Cancelled),
             || {
                 with_query_read_frame(
                     query,
@@ -2488,13 +3698,9 @@ mod integration_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
     fn crate_stage_borrows_lease_read_and_ends_once() {
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -2517,9 +3723,9 @@ mod integration_tests {
             input,
             &crate::CancellationToken::default(),
         );
-        let inventory: &SelectedResolutionMountInventory<'_> =
+        let inventory: &brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_> =
             unsafe { &*(&*operation.ready.inventory as *const _) };
-        let lease = inventory.derivation_read().unwrap().unwrap();
+        let lease = inventory.derivation_read_boxed().unwrap().unwrap();
         let binding = inventory.reader_binding().unwrap();
         let analyzer = MultiAnalyzer::default();
         let host = AnalyzerDerivations::new(&RetentionBudget::for_test_capacity(1_000_000));
@@ -2528,16 +3734,16 @@ mod integration_tests {
             matches!(host.demand_in_operation::<StageRead>(&analyzer, &operation, &0), Demanded::Available { value, .. } if *value == 1)
         );
         assert_eq!(inventory.reader_binding().unwrap(), binding);
-        assert!(!inventory.connection().is_autocommit());
+        assert!(!inventory.reader_is_autocommit());
         drop(lease);
-        assert!(inventory.connection().is_autocommit());
+        assert!(inventory.reader_is_autocommit());
         assert_ne!(inventory.reader_binding().unwrap(), binding);
     }
 
     #[test]
     fn demand_after_temp_write_in_crate_stage_is_unproved() {
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -2590,7 +3796,7 @@ mod integration_tests {
         use brokk_bifrost_semantic::analyzer::semantic::derivation::ReplayedDemand;
 
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -2604,7 +3810,7 @@ mod integration_tests {
         let host = AnalyzerDerivations::new(&RetentionBudget::for_test_capacity(1_000_000));
         let question = UnitSummaryKind::question(&[7; 32]);
         assert!(matches!(
-            host.demand_selected_question(&analyzer, &inventory, UnitSummaryKind::ID, &question),
+            host.demand_selected_question(&analyzer, &*inventory, UnitSummaryKind::ID, &question),
             ReplayedDemand::Available { retained: true, .. }
         ));
         inventory
@@ -2614,7 +3820,7 @@ mod integration_tests {
             })
             .unwrap();
         assert!(matches!(
-            host.demand_selected_question(&analyzer, &inventory, UnitSummaryKind::ID, &question),
+            host.demand_selected_question(&analyzer, &*inventory, UnitSummaryKind::ID, &question),
             ReplayedDemand::Available {
                 retained: false,
                 validity: ReuseValidity::NotReusable(NotReusableCause::UnprovedStage),
@@ -2635,7 +3841,7 @@ mod integration_tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("wal-receipt-audit.db");
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_persistent(&db_path).unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(&db_path).unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -2647,7 +3853,10 @@ mod integration_tests {
         let digest_v1 = [1_u8; 32];
         let digest_v2 = [2_u8; 32];
         let generation = fixture.snapshots["rust"].generation.get();
-        let epoch = resolution_bundle_epoch(Language::Rust).to_owned();
+        let epoch = brokk_bifrost_resolution_api::backend::store_backend()
+            .identities()
+            .resolution_bundle_epoch(Language::Rust)
+            .to_owned();
         fixture.store.conn.execute(move |conn| {
             let _fixture =
                 brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
@@ -2660,7 +3869,9 @@ mod integration_tests {
                     unit_key,
                     digest_v1,
                     epoch,
-                    rust_unit_summary_derivation_identity()
+                    brokk_bifrost_resolution_api::backend::store_backend()
+                        .identities()
+                        .rust_unit_summary_derivation_identity()
                 ],
             )
             .unwrap();
@@ -2676,20 +3887,10 @@ mod integration_tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO rust_crate_topologies(
-                    topology_id, topology_digest, crate_key, producer_epoch, target_kind,
-                    crate_name, edition, prelude, cfg_atoms, inventory_complete,
-                    export_surface_digest, publication_state
-                 ) VALUES (1001, ?1, ?2, 'rust-resolution-epoch', 'lib', 'audit_crate', '2021',
-                           'std', jsonb('[]'), 1, ?1, 'complete')",
-                params![digest_v1, unit_key],
-            )
-            .unwrap();
-            conn.execute(
                 "INSERT INTO rust_resolution_unit_summary_versions(
                     workspace_id, lang, generation, unit_key, valid_from, summary_id,
-                    manifest_file_version_id, topology_id
-                 ) VALUES (?1, 'rust', ?2, ?3, 1, 1001, NULL, 1001)",
+                    manifest_file_version_id
+                 ) VALUES (?1, 'rust', ?2, ?3, 1, 1001, NULL)",
                 params![
                     crate::analyzer::store_support::selection_test_support::WORKSPACE_ID,
                     generation,
@@ -2731,8 +3932,8 @@ mod integration_tests {
             .expect("stage read lease");
         let analyzer = MultiAnalyzer::default();
         let services = crate::analyzer::selected_services::AnalyzerSelectedServices(&analyzer);
-        let warm_read = SelectedRead::from_inventory(&inventory, &services);
-        let fresh_read = || SelectedRead::from_inventory(&inventory, &services);
+        let warm_read = SelectedRead::from_inventory(&*inventory, &services).unwrap();
+        let fresh_read = || SelectedRead::from_inventory(&*inventory, &services).unwrap();
         let query_boundary = |read: &SelectedRead<'_>, name: &str| {
             let ledger = Arc::new(ReadLedger::new());
             let answer = {
@@ -2885,184 +4086,6 @@ mod integration_tests {
         drop(stage_lease);
     }
 
-    #[test]
-    fn capture_project_overlay_oids_retires_selection_stable_receipts_and_memos() {
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-        use brokk_bifrost_store::analyzer::store::selected_read::SelectedRead;
-        use brokk_bifrost_store::analyzer::store::selected_read::queries::rust::{
-            RustSummaryDependencyBoundary, RustSummaryDependencyKey,
-        };
-        use rusqlite::params;
-
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("overlay-retire-audit.db");
-        let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_persistent(&db_path).unwrap(),
-            0,
-            "rust",
-            Language::Rust,
-            false,
-            false,
-            |_, _, _, _, _| {},
-        );
-        let unit_key = [9_u8; 32];
-        let digest = [3_u8; 32];
-        let generation = fixture.snapshots["rust"].generation.get();
-        let epoch = resolution_bundle_epoch(Language::Rust).to_owned();
-        fixture.store.conn.execute(move |conn| {
-            let _fixture =
-                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
-            conn.execute(
-                "INSERT INTO resolution_unit_summaries(
-                    summary_id, lang, unit_kind, unit_key, summary_digest, producer_epoch,
-                    derivation_identity, complete, output_digest, publication_state
-                 ) VALUES (1002, 'rust', 'rust_crate', ?1, ?2, ?3, ?4, 1, ?2, 'complete')",
-                params![
-                    unit_key,
-                    digest,
-                    epoch,
-                    rust_unit_summary_derivation_identity()
-                ],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO resolution_unit_summary_versions(
-                    workspace_id, lang, generation, unit_key, valid_from, summary_id, profile_digest
-                 ) VALUES (?1, 'rust', ?2, ?3, 1, 1002, zeroblob(32))",
-                params![
-                    crate::analyzer::store_support::selection_test_support::WORKSPACE_ID,
-                    generation,
-                    unit_key
-                ],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO rust_crate_topologies(
-                    topology_id, topology_digest, crate_key, producer_epoch, target_kind,
-                    crate_name, edition, prelude, cfg_atoms, inventory_complete,
-                    export_surface_digest, publication_state
-                 ) VALUES (1002, ?1, ?2, 'rust-resolution-epoch', 'lib', 'overlay_crate', '2021',
-                           'std', jsonb('[]'), 1, ?1, 'complete')",
-                params![digest, unit_key],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO rust_resolution_unit_summary_versions(
-                    workspace_id, lang, generation, unit_key, valid_from, summary_id,
-                    manifest_file_version_id, topology_id
-                 ) VALUES (?1, 'rust', ?2, ?3, 1, 1002, NULL, 1002)",
-                params![
-                    crate::analyzer::store_support::selection_test_support::WORKSPACE_ID,
-                    generation,
-                    unit_key
-                ],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO rust_resolution_unit_summary_walk_state(
-                    summary_id, forced, walk_unbounded, depth_capped
-                 ) VALUES (1002, 0, 0, 0)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO resolution_unit_summary_dependencies(
-                    summary_id, dependency_ordinal, dependency_unit_key,
-                    consumed_interface_digest, boundary
-                 ) VALUES (1002, 0, zeroblob(32), zeroblob(32), 'external')",
-                [],
-            )
-            .unwrap();
-            for dep_name in ["dep_a", "dep_b"] {
-                conn.execute(
-                    "INSERT INTO resolution_unit_summary_dependency_names(
-                        summary_id, role, name, dependency_ordinal
-                     ) VALUES (1002, 'normal', ?1, 0)",
-                    [dep_name],
-                )
-                .unwrap();
-            }
-        });
-
-        let inventory = fixture.open_ready(&[]);
-        inventory.stamp_declared_rust_route_recipe();
-        let stage_lease = inventory
-            .derivation_read()
-            .unwrap()
-            .expect("stage read lease");
-        let analyzer = MultiAnalyzer::default();
-        let services = crate::analyzer::selected_services::AnalyzerSelectedServices(&analyzer);
-        let warm_read = SelectedRead::from_inventory(&inventory, &services);
-        let fresh_read = || SelectedRead::from_inventory(&inventory, &services);
-        let query_boundary = |read: &SelectedRead<'_>, name: &str| {
-            let ledger = Arc::new(ReadLedger::new());
-            let answer = {
-                let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
-                read.selection::<RustSummaryDependencyBoundary>(&RustSummaryDependencyKey {
-                    summary_id: 1002,
-                    owner_unit_key: unit_key,
-                    name: name.into(),
-                })
-                .unwrap()
-            };
-            (answer, ledger)
-        };
-
-        // Prime both answer memo ("dep_a") and derivation_receipts memo (UnitSummaryKind).
-        let (warm_before, warm_before_ledger) = query_boundary(&warm_read, "dep_a");
-        assert_eq!(warm_before.as_deref(), Some("external"));
-        assert!(!warm_before_ledger.reuse_refused());
-        assert_eq!(warm_before_ledger.persistence_refusals(), 0);
-
-        // Capturing project overlays clears derivation_binding and
-        // declared_rust_route_recipe; neither the answer memo ("dep_a") nor the
-        // derivation_receipts memo ("dep_b") may replay the old retained receipt.
-        let project_root = tempfile::tempdir().unwrap();
-        let overlay_project = OverlayProject::new(Arc::new(TestProject::new(
-            project_root.path(),
-            Language::Rust,
-        )));
-        assert!(overlay_project.set(
-            project_root.path().join("Cargo.toml"),
-            "[package]\nname = \"edited\"\n".to_owned(),
-        ));
-        inventory
-            .capture_project_overlay_oids(&overlay_project)
-            .unwrap();
-
-        let (_, warm_same_key_ledger) = query_boundary(&warm_read, "dep_a");
-        let (_, fresh_same_key_ledger) = query_boundary(&fresh_read(), "dep_a");
-        assert!(
-            fresh_same_key_ledger.reuse_refused()
-                || fresh_same_key_ledger.persistence_refusals() > 0,
-            "clearing declared_rust_route_recipe via capture_project_overlay_oids must refuse retention"
-        );
-        assert_eq!(
-            warm_same_key_ledger.reuse_refused(),
-            fresh_same_key_ledger.reuse_refused(),
-            "warm answer memo must not replay old retained receipt after capture_project_overlay_oids"
-        );
-        assert_eq!(
-            warm_same_key_ledger.persistence_refusals(),
-            fresh_same_key_ledger.persistence_refusals(),
-            "warm answer memo must match fresh persistence refusals after capture_project_overlay_oids"
-        );
-
-        let (_, warm_diff_key_ledger) = query_boundary(&warm_read, "dep_b");
-        let (_, fresh_diff_key_ledger) = query_boundary(&fresh_read(), "dep_b");
-        assert_eq!(
-            warm_diff_key_ledger.reuse_refused(),
-            fresh_diff_key_ledger.reuse_refused(),
-            "warm derivation_receipts memo must not replay old retained receipt after capture_project_overlay_oids"
-        );
-        assert_eq!(
-            warm_diff_key_ledger.persistence_refusals(),
-            fresh_diff_key_ledger.persistence_refusals(),
-            "warm derivation_receipts memo must match fresh persistence refusals after capture_project_overlay_oids"
-        );
-        drop(stage_lease);
-    }
-
     struct PauseRead;
     impl DerivationKind for PauseRead {
         type Key = u8;
@@ -3103,7 +4126,7 @@ mod integration_tests {
     #[test]
     fn pause_during_demand_refuses_retention() {
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -3115,7 +4138,7 @@ mod integration_tests {
         let host = AnalyzerDerivations::new(&RetentionBudget::for_test_capacity(1_000_000));
         host.engine.register(PauseRead);
         let read = fixture.open_ready(&[]);
-        match host.demand::<PauseRead>(&analyzer, &read, &0) {
+        match host.demand::<PauseRead>(&analyzer, &*read, &0) {
             Demanded::Available {
                 value:
                     brokk_bifrost_semantic::analyzer::semantic::derivation::Handle::RequestOwned(_),
@@ -3126,7 +4149,7 @@ mod integration_tests {
         }
     }
 
-    struct DirectStageWriteRead;
+    struct DirectStageWriteRead(usize);
     impl DerivationKind for DirectStageWriteRead {
         type Key = u8;
         type Output = u8;
@@ -3151,7 +4174,13 @@ mod integration_tests {
                 "direct_stage_write_probe",
                 CoverageClass::RecomputeOnCurrency,
             );
-            with_bound_inventory(|inventory| {
+            {
+                // The trait object has no raw-connection access, so the probe
+                // holds the concrete inventory of this single-threaded test.
+                let inventory = unsafe {
+                    &*(self.0
+                        as *const brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'static>)
+                };
                 inventory
                     .with_owned_temp_write(|conn| {
                         Ok(conn.execute_batch(
@@ -3159,7 +4188,7 @@ mod integration_tests {
                         )?)
                     })
                     .unwrap();
-            });
+            }
             Computed::Available {
                 value: 1,
                 complete: true,
@@ -3176,7 +4205,7 @@ mod integration_tests {
     #[hardwon("#9737: a direct stage write inside a demand left its binding current")]
     fn direct_stage_write_during_demand_refuses_retention() {
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -3186,9 +4215,10 @@ mod integration_tests {
         );
         let analyzer = MultiAnalyzer::default();
         let host = AnalyzerDerivations::new(&RetentionBudget::for_test_capacity(1_000_000));
-        host.engine.register(DirectStageWriteRead);
         let read = fixture.open_ready(&[]);
-        match host.demand::<DirectStageWriteRead>(&analyzer, &read, &0) {
+        host.engine
+            .register(DirectStageWriteRead(&*read as *const _ as usize));
+        match host.demand::<DirectStageWriteRead>(&analyzer, &*read, &0) {
             Demanded::Available {
                 value:
                     brokk_bifrost_semantic::analyzer::semantic::derivation::Handle::RequestOwned(_),
@@ -3251,7 +4281,7 @@ mod integration_tests {
     fn real_selected_reader_demands_are_root_local() {
         let fixture = || {
             SelectionFixture::with_blob_writer(
-                AnalyzerStore::open_ephemeral().unwrap(),
+                brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
                 0,
                 "rust",
                 Language::Rust,
@@ -3274,7 +4304,7 @@ mod integration_tests {
         second_host.register_declared_route_recipe(Language::Rust);
         let read = first.open_ready(&[]);
         read.stamp_declared_rust_route_recipe();
-        let initial = match first_host.demand::<UnitSummaryParent>(&analyzer, &read, &0) {
+        let initial = match first_host.demand::<UnitSummaryParent>(&analyzer, &*read, &0) {
             Demanded::Available { value, .. } => *value,
             Demanded::Unavailable(cause) => panic!("initial unit summary unavailable: {cause:?}"),
         };
@@ -3286,7 +4316,7 @@ mod integration_tests {
         });
         let read = first.open_ready(&[]);
         read.stamp_declared_rust_route_recipe();
-        let unchanged = match first_host.demand::<UnitSummaryParent>(&analyzer, &read, &0) {
+        let unchanged = match first_host.demand::<UnitSummaryParent>(&analyzer, &*read, &0) {
             Demanded::Available { value, .. } => *value,
             Demanded::Unavailable(cause) => panic!("unchanged unit summary unavailable: {cause:?}"),
         };
@@ -3303,7 +4333,10 @@ mod integration_tests {
         assert_eq!(first_host.counters(UnitSummaryParent::ID).recomputed, 1);
         drop(read);
         let generation = first.snapshots["rust"].generation.get();
-        let epoch = resolution_bundle_epoch(Language::Rust).to_owned();
+        let epoch = brokk_bifrost_resolution_api::backend::store_backend()
+            .identities()
+            .resolution_bundle_epoch(Language::Rust)
+            .to_owned();
         first.store.conn.execute(move |conn| {
             use rusqlite::params;
             let unit_key = [7_u8; 32];
@@ -3312,7 +4345,7 @@ mod integration_tests {
             conn.execute(
                 "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state)
                  VALUES(1001,'rust','rust_crate',?1,?1,?2,?3,1,?1,'complete')",
-                params![unit_key, epoch, rust_unit_summary_derivation_identity()],
+                params![unit_key, epoch, brokk_bifrost_resolution_api::backend::store_backend().identities().rust_unit_summary_derivation_identity()],
             ).unwrap();
             conn.execute(
                 "INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,profile_digest)
@@ -3320,13 +4353,8 @@ mod integration_tests {
                 params![crate::analyzer::store_support::selection_test_support::WORKSPACE_ID, generation, unit_key],
             ).unwrap();
             conn.execute(
-                "INSERT INTO rust_crate_topologies(topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state)
-                 VALUES(1001,?1,?1,'rust-resolution-epoch','lib','added','2021','std',jsonb('[]'),1,?1,'complete')",
-                params![unit_key],
-            ).unwrap();
-            conn.execute(
-                "INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,manifest_file_version_id,topology_id)
-                 VALUES(?1,'rust',?2,?3,2,1001,NULL,1001)",
+                "INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,manifest_file_version_id)
+                 VALUES(?1,'rust',?2,?3,2,1001,NULL)",
                 params![crate::analyzer::store_support::selection_test_support::WORKSPACE_ID, generation, unit_key],
             ).unwrap();
             let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
@@ -3339,7 +4367,8 @@ mod integration_tests {
         first.snapshots.get_mut("rust").unwrap().revision = 2;
         let changed = first.open_ready(&[]);
         changed.stamp_declared_rust_route_recipe();
-        let changed_digest = match first_host.demand::<UnitSummaryParent>(&analyzer, &changed, &0) {
+        let changed_digest = match first_host.demand::<UnitSummaryParent>(&analyzer, &*changed, &0)
+        {
             Demanded::Available { value, .. } => *value,
             Demanded::Unavailable(cause) => panic!("changed unit summary unavailable: {cause:?}"),
         };
@@ -3352,7 +4381,7 @@ mod integration_tests {
         let lease = changed.derivation_read().unwrap();
         let binding = changed.reader_binding().unwrap();
         let authority = AnalyzerAuthority::for_binding(&binding);
-        let host = HostGuard::enter(&analyzer, &changed, &binding);
+        let host = HostGuard::enter(&analyzer, &*changed, &binding);
         for key in [[7; 32], [8; 32]] {
             assert!(matches!(
                 first_host.engine.demand::<UnitSummaryKind>(
@@ -3367,9 +4396,11 @@ mod integration_tests {
             .engine
             .demand::<UnitSummaryKind>(&[7; 32], binding.clone(), authority.clone());
         let before_changed = first_host.counters(UnitSummaryKind::ID);
-        let mut report = UnitSummaryReconciliation::default();
-        report.output_changed = vec![("rust".to_string(), [7; 32])];
-        report.closed = vec![("rust".to_string(), [9; 32])];
+        let report = UnitSummaryReconciliation {
+            output_changed: vec![("rust".to_string(), [7; 32])],
+            closed: vec![("rust".to_string(), [9; 32])],
+            ..Default::default()
+        };
         first_host.forget_rust_units(&report);
         for key in [[7; 32], [8; 32]] {
             assert!(matches!(
@@ -3390,7 +4421,7 @@ mod integration_tests {
         let other = second.open_ready(&[]);
         other.stamp_declared_rust_route_recipe();
         assert!(matches!(
-            second_host.demand::<UnitSummaryParent>(&analyzer, &other, &0),
+            second_host.demand::<UnitSummaryParent>(&analyzer, &*other, &0),
             Demanded::Available { .. }
         ));
         assert_eq!(second_host.counters(UnitSummaryKind::ID).current_hits, 0);
@@ -3410,7 +4441,7 @@ mod integration_tests {
             let ledger = Arc::new(ReadLedger::new());
             let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
             assert!(matches!(
-                first_host.demand::<UnitSummaryKind>(&analyzer, &overlay, &[7; 32]),
+                first_host.demand::<UnitSummaryKind>(&analyzer, &*overlay, &[7; 32]),
                 Demanded::Available {
                     value: Handle::RequestOwned(_),
                     ..
@@ -3428,7 +4459,7 @@ mod integration_tests {
         use std::sync::{Mutex, atomic::AtomicBool, mpsc};
 
         let fixture = SelectionFixture::with_blob_writer(
-            AnalyzerStore::open_ephemeral().unwrap(),
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
             "rust",
             Language::Rust,
@@ -3440,16 +4471,18 @@ mod integration_tests {
         let mut b = a.clone();
         b.get_mut("rust").unwrap().revision = 2;
         let generation = a["rust"].generation.get();
-        let epoch = resolution_bundle_epoch(Language::Rust).to_owned();
+        let epoch = brokk_bifrost_resolution_api::backend::store_backend()
+            .identities()
+            .resolution_bundle_epoch(Language::Rust)
+            .to_owned();
         fixture.store.conn.execute(move |conn| {
             use rusqlite::params;
             let unit_key = [7_u8; 32];
             conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) SELECT workspace_id,lang,generation,2 FROM workspace_revisions WHERE lang='rust' AND revision=1", []).unwrap();
             conn.execute("UPDATE workspace_heads SET revision=2 WHERE lang='rust'", []).unwrap();
-            conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES(1001,'rust','rust_crate',?1,?1,?2,?3,1,?1,'complete')", params![unit_key, epoch, rust_unit_summary_derivation_identity()]).unwrap();
+            conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES(1001,'rust','rust_crate',?1,?1,?2,?3,1,?1,'complete')", params![unit_key, epoch, brokk_bifrost_resolution_api::backend::store_backend().identities().rust_unit_summary_derivation_identity()]).unwrap();
             conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,profile_digest) VALUES(?1,'rust',?2,?3,2,1001,zeroblob(32))", params![crate::analyzer::store_support::selection_test_support::WORKSPACE_ID, generation, unit_key]).unwrap();
-            conn.execute("INSERT INTO rust_crate_topologies(topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state) VALUES(1001,?1,?1,'rust-resolution-epoch','lib','added','2021','std',jsonb('[]'),1,?1,'complete')", params![unit_key]).unwrap();
-            conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,manifest_file_version_id,topology_id) VALUES(?1,'rust',?2,?3,2,1001,NULL,1001)", params![crate::analyzer::store_support::selection_test_support::WORKSPACE_ID, generation, unit_key]).unwrap();
+            conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,manifest_file_version_id) VALUES(?1,'rust',?2,?3,2,1001,NULL)", params![crate::analyzer::store_support::selection_test_support::WORKSPACE_ID, generation, unit_key]).unwrap();
             let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
             conn.execute("INSERT INTO rust_resolution_unit_summary_walk_state(summary_id,forced,walk_unbounded,depth_capped) VALUES(1001,0,0,0)", []).unwrap();
         });
@@ -3477,7 +4510,7 @@ mod integration_tests {
         };
         let answer = |host: &AnalyzerDerivations, snapshots| {
             let reader = open(snapshots);
-            match host.demand::<UnitSummaryParent>(&analyzer, &reader, &0) {
+            match host.demand::<UnitSummaryParent>(&analyzer, &*reader, &0) {
                 Demanded::Available {
                     value, identity, ..
                 } => (*value, identity),
@@ -3502,8 +4535,8 @@ mod integration_tests {
         assert_eq!(parent.verified_unchanged, 0);
         let reader = open(&a);
         let lease = reader.derivation_read().unwrap().unwrap();
-        let first = host.demand::<UnitSummaryParent>(&analyzer, &reader, &0);
-        let second = host.demand::<UnitSummaryParent>(&analyzer, &reader, &0);
+        let first = host.demand::<UnitSummaryParent>(&analyzer, &*reader, &0);
+        let second = host.demand::<UnitSummaryParent>(&analyzer, &*reader, &0);
         for result in [first, second] {
             match result {
                 Demanded::Available {
@@ -3542,5 +4575,194 @@ mod integration_tests {
         assert_eq!(counters.not_retainable, 0);
         assert_eq!(answer(&concurrent, &b), expected_b);
         assert_eq!(concurrent.counters(UnitSummaryParent::ID).recomputed, 3);
+    }
+
+    #[test]
+    fn verify_query_receipt_fails_closed_for_multi_language_derivations_and_non_head_artifact_path()
+    {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::invalidation::DerivedArtifactId;
+        use crate::analyzer::semantic::*;
+        use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
+        use brokk_bifrost_semantic::analyzer::semantic::read_ledger::{
+            LookupKind, LookupQuestion, ReadKey,
+        };
+
+        let fixture = crate::inline_project::InlineTestProject::new()
+            .file("src/head.rs", "fn head() {}\n")
+            .file("src/other.rs", "fn other() {}\n")
+            .build();
+        let workspace = crate::analyzer::WorkspaceAnalyzer::Multi(Box::new(
+            crate::analyzer::MultiAnalyzer::new(std::collections::BTreeMap::from([(
+                Language::Rust,
+                crate::analyzer::multi_analyzer::AnalyzerDelegate::new(
+                    crate::analyzer::packs_document::tests::CatalogWorkspace {
+                        project: fixture.project_dyn(),
+                        language: Language::Rust,
+                        index: None,
+                        definitions: Vec::new(),
+                        complete_symbol_index: true,
+                    },
+                ),
+            )])),
+        ));
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+
+        // Z9: a receipt carrying derivation keys from two distinct languages fails closed.
+        let (_, multi_lang_receipt) =
+            QueryReadReceipt::capture_deferred(workspace.analyzer(), || {
+                workspace.analyzer().record_read(ReadKey::Lookup {
+                    kind: LookupKind::Derivation(DerivationKindId("derivation:rust_file_units:v1")),
+                    question: LookupQuestion::Derivation(DerivationQuestion {
+                        language: Some(Language::Rust),
+                        subject: None,
+                        rel_path: None,
+                        name: Some("a".into()),
+                    }),
+                    digest: StableDigest::sha256(b"out-a"),
+                });
+                workspace.analyzer().record_read(ReadKey::Lookup {
+                    kind: LookupKind::Derivation(DerivationKindId("derivation:go_file_units:v1")),
+                    question: LookupQuestion::Derivation(DerivationQuestion {
+                        language: Some(Language::Go),
+                        subject: None,
+                        rel_path: None,
+                        name: Some("b".into()),
+                    }),
+                    digest: StableDigest::sha256(b"out-b"),
+                });
+            });
+        assert!(
+            !verify_query_receipt(
+                Some(&workspace),
+                workspace.analyzer(),
+                &multi_lang_receipt,
+                None,
+                &cancellation,
+            ),
+            "Z9: derivation keys spanning two languages must verify false"
+        );
+
+        // Z7: without a workspace head, an Artifact key for a path other than
+        // current_artifact_key.path() fails closed even if both files exist on disk.
+        let head_key = SemanticArtifactKey::new(
+            WorkspaceMountId::from_root(fixture.root()),
+            WorkspaceRelativePath::new("src/head.rs").unwrap(),
+            SemanticLanguage::Standard(Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"fn head() {}\n"),
+            },
+            AdapterSemanticsVersion::new("rust", StableDigest::sha256(b"v")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"ir")),
+            ConfigurationFingerprint::from_digest(StableDigest::sha256(b"cfg")),
+            DependencyFingerprint::from_digest(StableDigest::sha256(b"dep")),
+        );
+        let (_, head_artifact_receipt) =
+            QueryReadReceipt::capture_deferred(workspace.analyzer(), || {
+                workspace.analyzer().record_read(ReadKey::Artifact {
+                    id: DerivedArtifactId::semantic_artifact(head_key.public_fingerprint()),
+                    rel_path: Some("src/head.rs".into()),
+                });
+            });
+        let (_, other_path_receipt) =
+            QueryReadReceipt::capture_deferred(workspace.analyzer(), || {
+                workspace.analyzer().record_read(ReadKey::Artifact {
+                    id: DerivedArtifactId::semantic_artifact(head_key.public_fingerprint()),
+                    rel_path: Some("src/other.rs".into()),
+                });
+            });
+        assert!(
+            verify_query_receipt_with_artifact_key(
+                None,
+                workspace.analyzer(),
+                &head_artifact_receipt,
+                None,
+                Some(&head_key),
+                &cancellation,
+            ),
+            "matching head artifact key verifies true without workspace"
+        );
+        assert!(
+            !verify_query_receipt_with_artifact_key(
+                None,
+                workspace.analyzer(),
+                &other_path_receipt,
+                None,
+                Some(&head_key),
+                &cancellation,
+            ),
+            "Z7: artifact key for a non-head path must verify false when workspace is None"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#19426: the derivation host trusted a scoped view's selected absence for an unselected path"
+    )]
+    fn scoped_base_inputs_refuse_a_present_unselected_path() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, FilesystemProject, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        use brokk_bifrost_core::path_normalization::NormalizePath;
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::BaseInputs;
+        use std::path::PathBuf;
+
+        let temp = tempfile::tempdir().unwrap();
+        // `FileSetProject` and `FilesystemProject` store the canonical root.
+        // On macOS the temp root spells `/var/...` while `canonicalize` yields
+        // `/private/var/...`, so spell every fixture path through the
+        // canonical, normalized root.
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rb"), "pub fn target() {}\n").unwrap();
+        std::fs::write(root.join("src/other.rb"), "pub fn other() {}\n").unwrap();
+        let scoped = FileSetProject::from_listing(
+            root.clone(),
+            [PathBuf::from("src/lib.rb")],
+            vec![WorkspaceFileOmission {
+                path: PathBuf::new(),
+                reason: WorkspaceFileOmissionReason::NotSelected,
+                link_target: None,
+                bounded: None,
+            }],
+        )
+        .with_project_build(Arc::new(FilesystemProject::new(&root).unwrap()))
+        .with_live_sources_subset();
+        let analyzer = crate::analyzer::workspace::EmptyAnalyzer::new(Arc::new(scoped));
+        let fixture = SelectionFixture::with_blob_writer(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+            0,
+            "ruby",
+            Language::Ruby,
+            false,
+            false,
+            |_, _, _, _, _| {},
+        );
+        let binding = fixture.open_ready(&[]).reader_binding().unwrap();
+        let _host = HostGuard::enter_test(&analyzer);
+        let base = VerifyHeadIdentityBaseInputs;
+        let authority = AnalyzerAuthority::Main;
+        assert!(
+            !base.unchanged(
+                &crate::analyzer::read_ledger::ReadKey::path_absent(Language::Ruby, "src/other.rb"),
+                &binding,
+                &binding,
+                &authority,
+            ),
+            "a path the wider authority still holds must not verify as absent"
+        );
+        assert!(
+            base.unchanged(
+                &crate::analyzer::read_ledger::ReadKey::path_absent(
+                    Language::Ruby,
+                    "src/missing.rb"
+                ),
+                &binding,
+                &binding,
+                &authority,
+            ),
+            "a path absent everywhere still verifies"
+        );
     }
 }

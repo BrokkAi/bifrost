@@ -10,6 +10,7 @@ fn authored_closure_storage_obeys_exact_run_byte_budget() {
     );
     let budget = PolicyBudget::default();
     let mut run = PolicyRun::try_new(
+        None,
         loaded.definition().metadata.id.clone(),
         loaded.semantic_hash(),
         PolicyAnalysisType::Match,

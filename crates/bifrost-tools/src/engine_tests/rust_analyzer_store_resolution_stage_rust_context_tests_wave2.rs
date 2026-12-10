@@ -10,7 +10,7 @@ mod rust_departing_wave2_root_tests {
 
     use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId;
 
-    use brokk_bifrost_analysis::analyzer::store::Result;
+    use brokk_bifrost_store::analyzer::store::Result;
 
     use brokk_bifrost_analysis::analyzer::resolution::fact_source::SelectedTypedRow;
 
@@ -24,23 +24,23 @@ mod rust_departing_wave2_root_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::fact_source::TypedFactRequest;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_prepare::rust_authority;
+    use brokk_bifrost_store::analyzer::store::resolution_prepare::rust_authority;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStage;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStage;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::SelectedResolutionStageOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::SelectedResolutionStageOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::codec;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_typed::SelectedResolutionTypedSource;
     use brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition;
+    use brokk_bifrost_store::analyzer::store::resolution_typed::SelectedResolutionTypedSource;
     use rusqlite::params;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::rust_context::tests::rust_wave2_root_test_support::Context as Context;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::rust_context::tests::rust_wave2_root_test_support::Context as Context;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::rust_context::tests::rust_wave2_root_test_support::collect as collect;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::rust_context::tests::rust_wave2_root_test_support::collect as collect;
 
     #[test]
     #[expect(
@@ -49,15 +49,15 @@ mod rust_departing_wave2_root_tests {
     )]
     fn authenticated_capsule_contexts_join_ordinary_rows_and_preserve_stop_and_cancel() {
         use crate::engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::with_dense_selected_macro_fixture;
-        use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots;
+        use brokk_bifrost_store::analyzer::store::WorkspaceSnapshots;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_publication::prepare_resolution_capsule;
+        use brokk_bifrost_store::analyzer::store::resolution_publication::prepare_resolution_capsule;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
         with_dense_selected_macro_fixture(|store, owner, fixtures| {
             let live = CancellationToken::new();
             let mut cases = Vec::new();
@@ -140,7 +140,7 @@ mod rust_departing_wave2_root_tests {
                 Ok(SelectedTypedRow::new(BindingFragmentId::at_ordinal(host),LoweredRustReferenceContext::new(
                     SemanticId::local(host,row.get(1)?),ResolutionSiteId::new(row.get(2)?),SourceOccurrenceId::new(row.get(3)?),
                     SourceOccurrenceId::new(row.get(4)?),row.get::<_,Option<u32>>(5)?.map(SourceDeclarationId::new))
-                    .with_cfg_condition(rust_authority::decode_cfg(&row.get::<_,String>(6)?))))
+                    .with_cfg_condition(rust_authority::decode_cfg(&row.get::<_,String>(6)?).unwrap())))
             }).unwrap();
             expected.push(ordinary);
             let keys = expected

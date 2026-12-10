@@ -27,7 +27,6 @@ use brokk_bifrost_core::analyzer::{
 };
 use brokk_bifrost_core::hash::HashSet;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use tree_sitter::Node;
 pub struct RubyFileScan<'a, A: MemoAttribution> {
     pub index: &'a dyn CodeUnitIndex,
@@ -603,32 +602,21 @@ fn ruby_infer_method_return_instance_owner<A: MemoAttribution>(
         invocation_owner_fq_name,
     };
     let start_key = start.key();
-    let result = semantic
-        .factory_return_cache
-        .read(semantic.graph.attribution, |cache, capture| {
-            if let Some(entry) = cache.borrow().get(&start_key) {
-                return Ok::<_, std::convert::Infallible>(Arc::clone(entry));
+    semantic.factory_return(start_key, || {
+        let mut stack = vec![start];
+        let mut visited = HashSet::default();
+        while let Some(frame) = stack.pop() {
+            if !visited.insert(frame.key()) {
+                continue;
             }
-            let entry = Arc::new(capture.build(|| {
-                let mut stack = vec![start];
-                let mut visited = HashSet::default();
-                while let Some(frame) = stack.pop() {
-                    if !visited.insert(frame.key()) {
-                        continue;
-                    }
-                    match ruby_factory_method_outcome(semantic, &frame) {
-                        FactoryMethodOutcome::Owner(owner) => return Some(owner),
-                        FactoryMethodOutcome::Chain(next) => stack.extend(next.into_iter().rev()),
-                        FactoryMethodOutcome::Unknown => {}
-                    }
-                }
-                None
-            }));
-            cache.borrow_mut().insert(start_key, Arc::clone(&entry));
-            Ok(entry)
-        })
-        .expect("factory return build is infallible");
-    (*result).clone()
+            match ruby_factory_method_outcome(semantic, &frame) {
+                FactoryMethodOutcome::Owner(owner) => return Some(owner),
+                FactoryMethodOutcome::Chain(next) => stack.extend(next.into_iter().rev()),
+                FactoryMethodOutcome::Unknown => {}
+            }
+        }
+        None
+    })
 }
 
 impl FactoryInferenceFrame {
@@ -790,11 +778,7 @@ fn ruby_method_declares_local(method: Node<'_>, name: &str, source: &str) -> boo
         {
             continue;
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
     false
 }
@@ -834,11 +818,7 @@ pub fn ruby_method_node_for_ranges<'tree>(
         {
             return Some(node);
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
     None
 }

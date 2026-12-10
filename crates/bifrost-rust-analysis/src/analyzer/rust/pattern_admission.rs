@@ -258,7 +258,24 @@ fn admit_pattern(
                 SelectedBindingUnavailable::LimitExceeded("syntax size limit"),
             ));
         }
-        _ => return Ok(reject("source snapshot unavailable", reads)),
+        Some(outcome @ StructuralSyntaxLimitedOutcome::Stopped(_)) => {
+            let reason = outcome.stop_reason().expect("stopped syntax has a reason");
+            use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+            let unavailable = match outcome.stop_cause().expect("stopped syntax has a cause") {
+                DerivationExecutionCause::Budget => {
+                    SelectedBindingUnavailable::LimitExceeded(reason)
+                }
+                DerivationExecutionCause::Cancelled => SelectedBindingUnavailable::Cancelled,
+                cause @ (DerivationExecutionCause::Provider
+                | DerivationExecutionCause::Snapshot) => {
+                    SelectedBindingUnavailable::Operational(cause, reason)
+                }
+            };
+            return Ok(SelectedTupleBinding::Unavailable(unavailable));
+        }
+        Some(StructuralSyntaxLimitedOutcome::Unavailable) | None => {
+            return Ok(reject("source snapshot unavailable", reads));
+        }
     };
     let Ok(prepared) =
         validate_prepared_syntax_source_for_procedure(workspace, procedure, &file, prepared)
@@ -390,6 +407,7 @@ fn admit_pattern(
         analyzer,
         &file,
         &source,
+        tree,
         constructor,
         request.cancellation,
     ) {
@@ -410,8 +428,10 @@ fn admit_pattern(
             use brokk_bifrost_analysis::analyzer::i_analyzer::SELECTED_PATTERN_ALIAS_LIMIT_REASON;
             analyzer.record_query_incomplete(
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                    reason: SELECTED_PATTERN_ALIAS_LIMIT_REASON,
-                    cause: None,
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                        SELECTED_PATTERN_ALIAS_LIMIT_REASON,
+                    ),
+                    scope: brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GLOBAL_STOP,
                 },
             );
             return Ok(SelectedTupleBinding::Unavailable(
@@ -824,6 +844,83 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18684: Rust tuple admission reported a store read failure as budget exhaustion"
+    )]
+    fn tuple_admission_store_read_is_provider() {
+        use brokk_bifrost_analysis::analyzer::languages::{
+            SelectedBindingUnavailable, SelectedTupleBinding,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::{SemanticBudget, SemanticRequest};
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FORCED_VARIANT_STORE_FAILURE_PATHS;
+        use brokk_bifrost_core::analyzer::derivation_cause::{DerivationExecutionCause, reason};
+        use brokk_bifrost_core::analyzer::{Language, ProjectFile};
+        use brokk_bifrost_core::cancellation::CancellationToken;
+
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "src/lib.rs",
+                "fn simple(holder::Query(y): holder::Query<u8>) { let _ = y; }",
+            )
+            .build();
+        let (workspace, _analyzer) =
+            crate::analyzer::rust::test_support::certified_analyzer(project.root());
+        let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
+        let token = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(&file, &mut SemanticRequest::new(&mut budget, &token))
+            .unwrap()
+            .available_value()
+            .unwrap()
+            .clone();
+        let id = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("simple"))
+            .unwrap()
+            .id();
+        let procedure = artifact.procedure_handle(id).unwrap();
+        let candidate = procedure
+            .semantics()
+            .guarded_pattern_projections()
+            .first()
+            .unwrap();
+        struct ForcedPath(std::path::PathBuf);
+        impl Drop for ForcedPath {
+            fn drop(&mut self) {
+                FORCED_VARIANT_STORE_FAILURE_PATHS
+                    .lock()
+                    .unwrap()
+                    .retain(|path| path != &self.0);
+            }
+        }
+        let guard = ForcedPath(file.abs_path());
+        FORCED_VARIANT_STORE_FAILURE_PATHS
+            .lock()
+            .unwrap()
+            .push(guard.0.clone());
+        let outcome = super::admit_selected_tuple_binding(
+            &workspace,
+            &procedure,
+            candidate,
+            None,
+            &mut SemanticRequest::new(&mut budget, &token),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                SelectedTupleBinding::Unavailable(SelectedBindingUnavailable::Operational(
+                    DerivationExecutionCause::Provider,
+                    reason::SYNTAX_STORE_READ_FAILED
+                ))
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
     fn admit_selected_tuple_binding_geometric_defaults_and_budget_stops_return_unavailable() {
         use brokk_bifrost_analysis::analyzer::languages::{
             SelectedBindingUnavailable, SelectedTupleBinding,
@@ -1003,6 +1100,7 @@ mod tests {
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             approximate_standard_libraries: Vec::new(),
             evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "rust".into(),
                 ecosystem: "cargo".into(),
                 package: Some(CatalogCoordinate {

@@ -99,6 +99,8 @@ struct ExportWalkSource {
         HashMap<ProjectFile, Arc<brokk_bifrost_core::retention_budget::Accounted<ExportIndex>>>,
     terminal_module: CodeUnit,
     module_file_resolutions: AtomicUsize,
+    incomplete_inline_lookup: bool,
+    unavailable_file: Option<ProjectFile>,
     analyzer: Option<RustAnalyzer>,
     replayed_failures: std::sync::Mutex<
         Vec<brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete>,
@@ -192,8 +194,14 @@ impl TypeHierarchyProvider for ExportWalkSource {
 }
 
 impl RustSource for ExportWalkSource {
+    fn workspace_file_exists(&self, file: &ProjectFile) -> bool {
+        self.analyzed_files.contains(file)
+    }
+
     fn selected_source_membership(&self, file: &ProjectFile) -> SelectedSourceMembership {
-        if self.analyzed_files.contains(file) {
+        if self.unavailable_file.as_ref() == Some(file) {
+            SelectedSourceMembership::Unavailable
+        } else if self.analyzed_files.contains(file) {
             SelectedSourceMembership::Selected(git2::Oid::zero())
         } else {
             SelectedSourceMembership::Absent
@@ -218,11 +226,18 @@ impl RustSource for ExportWalkSource {
 
     fn declaration_candidates_by_fqn_while(
         &self,
-        _fq_name: &str,
+        fq_name: &str,
         keep_going: &dyn Fn() -> bool,
-    ) -> ReferenceContextResult<Vec<CodeUnit>> {
+    ) -> ReferenceContextResult<brokk_bifrost_rust::graph_support::RustRoutedAnswer<Vec<CodeUnit>>>
+    {
         if keep_going() {
-            Ok(Vec::new())
+            Ok(brokk_bifrost_rust::graph_support::RustRoutedAnswer {
+                value: (self.terminal_module.fq_name() == fq_name)
+                    .then(|| self.terminal_module.clone())
+                    .into_iter()
+                    .collect(),
+                complete: !self.incomplete_inline_lookup,
+            })
         } else {
             Err(ReferenceContextError::Interrupted)
         }
@@ -230,15 +245,41 @@ impl RustSource for ExportWalkSource {
 
     fn declaration_source_properties(
         &self,
-        _file: &ProjectFile,
+        file: &ProjectFile,
         keep_going: &dyn Fn() -> bool,
     ) -> Result<
         Arc<brokk_bifrost_core::retention_budget::Accounted<RustDeclarationSourceProperties>>,
         RustCargoRouteError,
     > {
         if keep_going() {
+            use brokk_bifrost_core::analyzer::rust_facts::{
+                RustCfgCondition, RustDeclarationBoundary, RustDeclarationKind,
+                RustDeclarationPropertyFact, RustVisibility,
+            };
+            use brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId;
+
+            let mut properties = HashMap::default();
+            if self.terminal_module.source() == file {
+                properties.insert(
+                    self.terminal_module.physical_declaration_key(),
+                    vec![RustDeclarationPropertyFact {
+                        declaration: SourceDeclarationId::new(0),
+                        kind: RustDeclarationKind::ExternalModule,
+                        visibility: RustVisibility::Public,
+                        cfg_condition: RustCfgCondition::Always,
+                        value_constructor: None,
+                        macro_exported: false,
+                        trait_impl_member: false,
+                        has_impl_or_trait_ancestor: false,
+                        nearest_declaration_boundary: RustDeclarationBoundary::ModuleOrFile,
+                        derive_helper_attributes: None,
+                        builtin_derives: None,
+                        generated_surface: false,
+                    }],
+                );
+            }
             Ok(Arc::new(
-                brokk_bifrost_core::retention_budget::Accounted::uncharged(HashMap::default()),
+                brokk_bifrost_core::retention_budget::Accounted::uncharged(properties),
             ))
         } else {
             Err(RustCargoRouteError::Cancelled)
@@ -464,7 +505,7 @@ fn module_reexport_chain_uses_an_explicit_stack() {
     assert_eq!(terminal_module.fq_name(), "fixture.src.terminal.leaf");
     let package_files = package_files(&analyzed_files);
     let project = fixture.project_dyn();
-    let source = ExportWalkSource {
+    let mut source = ExportWalkSource {
         caches: crate::analyzer::rust::RustAdapter::for_tests(),
         project: Arc::clone(&project),
         analyzed_files,
@@ -472,6 +513,8 @@ fn module_reexport_chain_uses_an_explicit_stack() {
         export_indices,
         terminal_module,
         module_file_resolutions: AtomicUsize::default(),
+        incomplete_inline_lookup: false,
+        unavailable_file: None,
         analyzer: None,
         replayed_failures: std::sync::Mutex::new(Vec::new()),
     };
@@ -482,6 +525,16 @@ fn module_reexport_chain_uses_an_explicit_stack() {
         .expect("resolve the generated public module chain");
 
     assert_eq!(files, vec![leaf]);
+    drop(scope);
+    source.incomplete_inline_lookup = true;
+    let scope = AnalyzerQueryScope::new(&analyzer);
+    assert_eq!(
+        resolve_module_files(&source, scope.token(), &root, "crate::m0"),
+        Err(ReferenceContextError::CargoRoutes(
+            RustCargoRouteError::Unavailable
+        )),
+        "an incomplete inline lookup cannot certify a single module file"
+    );
 }
 
 #[test]
@@ -517,6 +570,8 @@ fn rust_reexport_cycle_does_not_reenter_a_live_module_path_lookup() {
         export_indices,
         terminal_module: CodeUnit::new(root.clone(), CodeUnitType::Module, "fixture.src", "lib"),
         module_file_resolutions: AtomicUsize::default(),
+        incomplete_inline_lookup: false,
+        unavailable_file: None,
         analyzer: None,
         replayed_failures: std::sync::Mutex::new(Vec::new()),
     };
@@ -607,14 +662,21 @@ fn rust_diamond_reexports_reuse_repeated_alias_path_frames() {
             "shared",
         ),
         module_file_resolutions: AtomicUsize::default(),
+        incomplete_inline_lookup: false,
+        unavailable_file: None,
         analyzer: None,
         replayed_failures: std::sync::Mutex::new(Vec::new()),
     };
     let analyzer = RustAnalyzer::new(project);
     let scope = AnalyzerQueryScope::new(&analyzer);
 
-    let targets = forward_exported_targets_from_files(&source, scope.token(), &[root], "item")
-        .expect("the re-export diamond resolves its shared target");
+    let targets = forward_exported_targets_from_files(
+        &source,
+        scope.token(),
+        std::slice::from_ref(&root),
+        "item",
+    )
+    .expect("the re-export diamond resolves its shared target");
 
     assert_eq!(targets, BTreeSet::from([(shared, "Item".to_string())]));
     assert_eq!(source.module_file_resolutions.load(Ordering::Relaxed), 4);
@@ -833,23 +895,66 @@ impl brokk_bifrost_rust::graph_support::RustFactSource for ExportWalkSource {
     ) -> Option<brokk_bifrost_rust::graph_support::RustReferenceContext<'a>> {
         unimplemented!()
     }
+}
 
-    fn forward_reference_context_of<'a>(
-        &'a self,
-        _: brokk_bifrost_core::analyzer::query_token::QueryToken<'a>,
-        _: &ProjectFile,
-    ) -> brokk_bifrost_rust::graph_support::RustReferenceContext<'a> {
-        unimplemented!()
-    }
-
-    fn forward_reference_context_of_with_progress<'a>(
-        &'a self,
-        _: brokk_bifrost_core::analyzer::query_token::QueryToken<'a>,
-        _: &ProjectFile,
-        _: &'a dyn Fn() -> bool,
-    ) -> Option<brokk_bifrost_rust::graph_support::RustReferenceContext<'a>> {
-        unimplemented!()
-    }
+#[test]
+fn unavailable_competing_module_keeps_export_targets_open() {
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", "pub fn item() {}")
+        .file("src/unavailable.rs", "")
+        .build();
+    let root = fixture.file("src/lib.rs");
+    let unavailable = fixture.file("src/unavailable.rs");
+    let analyzed_files = vec![root.clone()];
+    let mut exports = ExportIndex::empty();
+    exports.exports_by_name.insert(
+        "item".into(),
+        ExportEntry::Local {
+            local_name: "item".into(),
+        },
+    );
+    let mut export_indices = HashMap::default();
+    export_indices.insert(
+        root.clone(),
+        Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
+            exports,
+        )),
+    );
+    let project = fixture.project_dyn();
+    let analyzer = RustAnalyzer::new(Arc::clone(&project));
+    let source = ExportWalkSource {
+        caches: crate::analyzer::rust::RustAdapter::for_tests(),
+        project,
+        package_files: package_files(&analyzed_files),
+        analyzed_files,
+        export_indices,
+        terminal_module: CodeUnit::new(root.clone(), CodeUnitType::Module, "src", "lib"),
+        module_file_resolutions: AtomicUsize::default(),
+        incomplete_inline_lookup: false,
+        unavailable_file: Some(unavailable.clone()),
+        analyzer: Some(analyzer.clone()),
+        replayed_failures: std::sync::Mutex::new(Vec::new()),
+    };
+    let scope = AnalyzerQueryScope::new(&analyzer);
+    assert_eq!(
+        brokk_bifrost_rust::usage::exported_targets_from_files(
+            &source,
+            scope.token(),
+            std::slice::from_ref(&root),
+            "item"
+        )
+        .unwrap(),
+        BTreeSet::from([(root.clone(), "item".to_owned())])
+    );
+    assert!(matches!(
+        brokk_bifrost_rust::usage::exported_targets_from_files(
+            &source,
+            scope.token(),
+            &[root, unavailable],
+            "item"
+        ),
+        Err(RustCargoRouteError::Unavailable)
+    ));
 }
 
 #[test]
@@ -876,6 +981,8 @@ fn silent_incomplete_reaching_files_triggers_fallback_guard() {
         export_indices: HashMap::default(),
         terminal_module: CodeUnit::new(root.clone(), CodeUnitType::Module, "src", "lib"),
         module_file_resolutions: AtomicUsize::default(),
+        incomplete_inline_lookup: false,
+        unavailable_file: None,
         analyzer: Some(analyzer.clone()),
         replayed_failures: std::sync::Mutex::new(Vec::new()),
     };

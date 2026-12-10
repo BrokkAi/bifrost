@@ -2,15 +2,11 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
+use crate::analyzer::inventory::{DerivationRead, SelectedMountInventory};
 use brokk_bifrost_core::analyzer::model::Language;
+use brokk_bifrost_resolution_api::operation::{OperationScope, SelectedOperation};
+use brokk_bifrost_resolution_api::store_api::FullSelectedOperation;
 use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
-use brokk_bifrost_store::analyzer::store::resolution_operation::{
-    SelectedResolutionOperation, retained_rust_operation_frame_active,
-    rust_selected_operation_active,
-};
-use brokk_bifrost_store::analyzer::store::resolution_selection::{
-    DerivationReadLease, SelectedResolutionMountInventory,
-};
 use brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,18 +34,42 @@ impl ReadFrameIdentity {
     }
 }
 
+/// Lifetime-erased pointer to the selected inventory a frame reads through.
+/// The frame guard keeps the inventory alive until the frame is popped.
+type InventoryPtr = *const (dyn SelectedMountInventory + 'static);
+
+/// A derivation read lease whose borrow of its inventory is held by the frame.
+type StaticDerivationRead = Box<dyn DerivationRead + 'static>;
+
+/// Erase the borrow lifetime of an inventory reference.
+///
+/// # Safety
+/// The caller keeps the inventory alive for as long as the pointer is used.
+unsafe fn erase_inventory(inventory: &dyn SelectedMountInventory) -> InventoryPtr {
+    unsafe {
+        std::mem::transmute::<
+            &dyn SelectedMountInventory,
+            &'static (dyn SelectedMountInventory + 'static),
+        >(inventory)
+    }
+}
+
+/// Erase the borrow lifetime of a read lease.
+///
+/// # Safety
+/// The caller releases the lease before the inventory it borrows is dropped.
+unsafe fn erase_read(read: Box<dyn DerivationRead + '_>) -> StaticDerivationRead {
+    unsafe { std::mem::transmute::<Box<dyn DerivationRead + '_>, StaticDerivationRead>(read) }
+}
+
 trait FrameSource {
     fn bound_identity(&self) -> Option<&ReadFrameIdentity> {
         None
     }
 
-    fn inventory(
-        &self,
-    ) -> Result<*const SelectedResolutionMountInventory<'static>, UnavailableCause>;
+    fn inventory(&self) -> Result<InventoryPtr, UnavailableCause>;
 
-    fn published_inventory(
-        &self,
-    ) -> Result<*const SelectedResolutionMountInventory<'static>, UnavailableCause> {
+    fn published_inventory(&self) -> Result<InventoryPtr, UnavailableCause> {
         self.inventory()
     }
 }
@@ -108,20 +128,15 @@ impl FrameGuard {
 pub(super) struct DemandFrame {
     // Drop the frame before its borrowed source.
     _guard: FrameGuard,
-    _source: Box<BorrowedSource<'static, 'static>>,
+    _source: Box<BorrowedSource>,
 }
 
 impl DemandFrame {
     pub(super) fn enter(
         identity: ReadFrameIdentity,
-        inventory: &SelectedResolutionMountInventory<'_>,
+        inventory: &dyn SelectedMountInventory,
     ) -> Self {
-        let source = Box::new(BorrowedSource(unsafe {
-            std::mem::transmute::<
-                &SelectedResolutionMountInventory<'_>,
-                &'static SelectedResolutionMountInventory<'static>,
-            >(inventory)
-        }));
+        let source = Box::new(BorrowedSource(unsafe { erase_inventory(inventory) }));
         let guard = FrameGuard::enter(identity, source.as_ref());
         Self {
             _guard: guard,
@@ -137,45 +152,31 @@ impl Drop for FrameGuard {
     }
 }
 
-struct BorrowedSource<'a, 'store>(&'a SelectedResolutionMountInventory<'store>);
-impl FrameSource for BorrowedSource<'_, '_> {
-    fn inventory(
-        &self,
-    ) -> Result<*const SelectedResolutionMountInventory<'static>, UnavailableCause> {
-        Ok(unsafe {
-            std::mem::transmute::<
-                *const SelectedResolutionMountInventory<'_>,
-                *const SelectedResolutionMountInventory<'static>,
-            >(self.0 as *const _)
-        })
+struct BorrowedSource(InventoryPtr);
+impl FrameSource for BorrowedSource {
+    fn inventory(&self) -> Result<InventoryPtr, UnavailableCause> {
+        Ok(self.0)
     }
 }
 
 struct LazySource<'store, F> {
     open: RefCell<Option<F>>,
-    inventory: RefCell<Option<Box<SelectedResolutionMountInventory<'store>>>>,
-    lease: RefCell<Option<DerivationReadLease<'static, 'static>>>,
+    inventory: RefCell<Option<Box<dyn SelectedMountInventory + 'store>>>,
+    lease: RefCell<Option<StaticDerivationRead>>,
     failed: RefCell<Option<UnavailableCause>>,
     opening: Cell<bool>,
     selection: Option<[u8; 32]>,
 }
 impl<'store, F> FrameSource for LazySource<'store, F>
 where
-    F: FnOnce() -> Result<SelectedResolutionMountInventory<'store>, UnavailableCause>,
+    F: FnOnce() -> Result<Box<dyn SelectedMountInventory + 'store>, UnavailableCause>,
 {
-    fn inventory(
-        &self,
-    ) -> Result<*const SelectedResolutionMountInventory<'static>, UnavailableCause> {
+    fn inventory(&self) -> Result<InventoryPtr, UnavailableCause> {
         if let Some(cause) = self.failed.borrow().as_ref() {
             return Err(cause.clone());
         }
         if let Some(inventory) = self.inventory.borrow().as_ref() {
-            return Ok(unsafe {
-                std::mem::transmute::<
-                    *const SelectedResolutionMountInventory<'_>,
-                    *const SelectedResolutionMountInventory<'static>,
-                >(inventory.as_ref() as *const _)
-            });
+            return Ok(unsafe { erase_inventory(inventory.as_ref()) });
         }
         if self.opening.replace(true) {
             return Err(UnavailableCause::ValidationFailed);
@@ -192,11 +193,10 @@ where
                     .selection
                     .is_none_or(|selection| inventory.fingerprint() == selection) =>
             {
-                let boxed = Box::new(inventory);
-                let ptr = boxed.as_ref() as *const SelectedResolutionMountInventory<'store>;
-                *self.inventory.borrow_mut() = Some(boxed);
+                let ptr = unsafe { erase_inventory(inventory.as_ref()) };
+                *self.inventory.borrow_mut() = Some(inventory);
                 // The box is stable and Drop releases this lease before the box.
-                let lease = match unsafe { &*ptr }.derivation_read() {
+                let lease = match unsafe { &*ptr }.derivation_read_boxed() {
                     Ok(lease) => lease,
                     Err(error) => {
                         let cause = binding_unavailable(error);
@@ -204,18 +204,8 @@ where
                         return Err(cause);
                     }
                 };
-                *self.lease.borrow_mut() = lease.map(|lease| unsafe {
-                    std::mem::transmute::<
-                        DerivationReadLease<'_, '_>,
-                        DerivationReadLease<'static, 'static>,
-                    >(lease)
-                });
-                Ok(unsafe {
-                    std::mem::transmute::<
-                        *const SelectedResolutionMountInventory<'_>,
-                        *const SelectedResolutionMountInventory<'static>,
-                    >(ptr)
-                })
+                *self.lease.borrow_mut() = lease.map(|lease| unsafe { erase_read(lease) });
+                Ok(ptr)
             }
             Ok(_) => {
                 *self.failed.borrow_mut() = Some(UnavailableCause::ValidationFailed);
@@ -238,9 +228,10 @@ impl<F> Drop for LazySource<'_, F> {
 pub struct OperationReadFrame<'store> {
     // Drop order is explicit: pop before releasing the source and its lease.
     _guard: FrameGuard,
-    _source: Box<BorrowedSource<'static, 'static>>,
-    _lease: Option<DerivationReadLease<'static, 'static>>,
-    _inventory: Rc<SelectedResolutionMountInventory<'store>>,
+    _source: Box<BorrowedSource>,
+    _lease: Option<StaticDerivationRead>,
+    _inventory: Rc<dyn SelectedMountInventory + 'store>,
+    _operation_frame: Option<Box<dyn OperationScope>>,
 }
 
 struct DeferredOperationSource<'store, F, G> {
@@ -253,28 +244,23 @@ struct DeferredOperationSource<'store, F, G> {
 struct DeferredOperationInventory<'store> {
     identity: ReadFrameIdentity,
     // Release the read lease before its retained inventory.
-    _lease: Option<DerivationReadLease<'static, 'static>>,
-    inventory: Rc<SelectedResolutionMountInventory<'store>>,
+    _lease: Option<StaticDerivationRead>,
+    inventory: Rc<dyn SelectedMountInventory + 'store>,
 }
 
 impl<'store, F, G> FrameSource for DeferredOperationSource<'store, F, G>
 where
     F: FnOnce() -> Result<
-        (
-            ReadFrameIdentity,
-            Rc<SelectedResolutionMountInventory<'store>>,
-        ),
+        (ReadFrameIdentity, Rc<dyn SelectedMountInventory + 'store>),
         UnavailableCause,
     >,
-    G: FnOnce() -> Result<SelectedResolutionMountInventory<'store>, UnavailableCause>,
+    G: FnOnce() -> Result<Box<dyn SelectedMountInventory + 'store>, UnavailableCause>,
 {
     fn bound_identity(&self) -> Option<&ReadFrameIdentity> {
         self.bound.get()?.as_ref().ok().map(|bound| &bound.identity)
     }
 
-    fn inventory(
-        &self,
-    ) -> Result<*const SelectedResolutionMountInventory<'static>, UnavailableCause> {
+    fn inventory(&self) -> Result<InventoryPtr, UnavailableCause> {
         if self.bound.get().is_none() {
             let acquire = self
                 .acquire
@@ -290,13 +276,10 @@ where
                     return Err(UnavailableCause::ValidationFailed);
                 }
                 // The Rc allocation stays live until after the lease drops.
-                let lease = inventory.derivation_read().map_err(binding_unavailable)?;
-                let lease = lease.map(|lease| unsafe {
-                    std::mem::transmute::<
-                        DerivationReadLease<'_, '_>,
-                        DerivationReadLease<'static, 'static>,
-                    >(lease)
-                });
+                let lease = inventory
+                    .derivation_read_boxed()
+                    .map_err(binding_unavailable)?;
+                let lease = lease.map(|lease| unsafe { erase_read(lease) });
                 Ok(DeferredOperationInventory {
                     identity,
                     _lease: lease,
@@ -306,14 +289,12 @@ where
             assert!(self.bound.set(bound).is_ok(), "operation frame bound once");
         }
         match self.bound.get().expect("operation binding initialized") {
-            Ok(bound) => Ok(Rc::as_ptr(&bound.inventory).cast()),
+            Ok(bound) => Ok(unsafe { erase_inventory(&*bound.inventory) }),
             Err(cause) => Err(cause.clone()),
         }
     }
 
-    fn published_inventory(
-        &self,
-    ) -> Result<*const SelectedResolutionMountInventory<'static>, UnavailableCause> {
+    fn published_inventory(&self) -> Result<InventoryPtr, UnavailableCause> {
         if self.bound.get().is_none()
             && let Some(published) = &self.published
         {
@@ -328,14 +309,11 @@ where
 pub fn with_deferred_operation_read_frame<'store, T>(
     identity: ReadFrameIdentity,
     acquire: impl FnOnce() -> Result<
-        (
-            ReadFrameIdentity,
-            Rc<SelectedResolutionMountInventory<'store>>,
-        ),
+        (ReadFrameIdentity, Rc<dyn SelectedMountInventory + 'store>),
         UnavailableCause,
     >,
     open_published: Option<
-        impl FnOnce() -> Result<SelectedResolutionMountInventory<'store>, UnavailableCause>,
+        impl FnOnce() -> Result<Box<dyn SelectedMountInventory + 'store>, UnavailableCause>,
     >,
     run: impl FnOnce() -> T,
 ) -> T {
@@ -356,47 +334,68 @@ pub fn with_deferred_operation_read_frame<'store, T>(
     run()
 }
 
+impl OperationScope for OperationReadFrame<'_> {}
+
 impl<'store> OperationReadFrame<'store> {
     pub fn enter(
         identity: ReadFrameIdentity,
-        operation: &SelectedResolutionOperation<'store, '_>,
+        operation: &dyn FullSelectedOperation<'store>,
     ) -> Result<Self, UnavailableCause> {
-        assert_eq!(
-            identity.selection,
-            Some(operation.ready.inventory.fingerprint())
-        );
-        assert_eq!(identity.store, operation.ready.inventory.store_identity());
-        assert_eq!(identity.operation, Some(operation as *const _ as usize));
-        let inventory = Rc::clone(&operation.ready.inventory);
-        let ptr = Rc::as_ptr(&inventory);
+        let operation_frame = operation.enter_retained_rust_operation_frame_if_released();
+        let inventory = operation.inventory_handle();
+        let inventory: Rc<dyn SelectedMountInventory + 'store> = inventory;
+        Self::enter_inventory(
+            identity,
+            inventory,
+            operation as *const _ as *const () as usize,
+            operation_frame,
+        )
+    }
+
+    /// Enter the frame of an operation known only through its core facade. The
+    /// identity names the operation by the address of its data, as
+    /// [`OperationReadFrame::enter`] does.
+    pub fn enter_selected(
+        identity: ReadFrameIdentity,
+        operation: &dyn SelectedOperation<'store>,
+    ) -> Result<Self, UnavailableCause> {
+        Self::enter_inventory(
+            identity,
+            operation.inventory_handle(),
+            operation as *const dyn SelectedOperation<'store> as *const () as usize,
+            None,
+        )
+    }
+
+    fn enter_inventory(
+        identity: ReadFrameIdentity,
+        inventory: Rc<dyn SelectedMountInventory + 'store>,
+        operation: usize,
+        operation_frame: Option<Box<dyn OperationScope>>,
+    ) -> Result<Self, UnavailableCause> {
+        assert_eq!(identity.selection, Some(inventory.fingerprint()));
+        assert_eq!(identity.store, inventory.store_identity());
+        assert_eq!(identity.operation, Some(operation));
+        let ptr = unsafe { erase_inventory(&*inventory) };
         let lease = unsafe { &*ptr }
-            .derivation_read()
+            .derivation_read_boxed()
             .map_err(binding_unavailable)?
-            .map(|lease| unsafe {
-                std::mem::transmute::<
-                    DerivationReadLease<'_, '_>,
-                    DerivationReadLease<'static, 'static>,
-                >(lease)
-            });
-        let source = Box::new(BorrowedSource(unsafe {
-            std::mem::transmute::<
-                &SelectedResolutionMountInventory<'store>,
-                &SelectedResolutionMountInventory<'static>,
-            >(&*ptr)
-        }));
+            .map(|lease| unsafe { erase_read(lease) });
+        let source = Box::new(BorrowedSource(ptr));
         let guard = FrameGuard::enter(identity, source.as_ref());
         Ok(Self {
             _guard: guard,
             _source: source,
             _lease: lease,
             _inventory: inventory,
+            _operation_frame: operation_frame,
         })
     }
 }
 
 pub fn with_operation_read_frame<T>(
     identity: ReadFrameIdentity,
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn FullSelectedOperation<'_>,
     f: impl FnOnce() -> T,
 ) -> Result<T, UnavailableCause> {
     let _frame = OperationReadFrame::enter(identity, operation)?;
@@ -407,13 +406,15 @@ pub fn with_operation_read_frame<T>(
 /// This must run before entering the unit's selected operation.
 pub fn with_main_route_read_frame<T>(
     identity: ReadFrameIdentity,
-    inventory: &SelectedResolutionMountInventory<'_>,
+    inventory: &dyn SelectedMountInventory,
     run: impl FnOnce() -> T,
 ) -> Result<T, UnavailableCause> {
-    if rust_selected_operation_active() {
+    if brokk_bifrost_resolution_api::backend::store_backend().rust_selected_operation_active() {
         return Err(UnavailableCause::MissingOperationReadFrame);
     }
-    let _lease = inventory.derivation_read().map_err(binding_unavailable)?;
+    let _lease = inventory
+        .derivation_read_boxed()
+        .map_err(binding_unavailable)?;
     if !inventory
         .derivation_reader_binding()
         .map_err(binding_unavailable)?
@@ -463,7 +464,7 @@ thread_local! {
 impl MainRouteBridgeFrame {
     fn enter(
         identity: ReadFrameIdentity,
-        inventory: &SelectedResolutionMountInventory<'_>,
+        inventory: &dyn SelectedMountInventory,
     ) -> Result<Self, UnavailableCause> {
         MAIN_ROUTE_BRIDGE_ACTIVE.with(|active| assert!(!active.get(), "nested Main route bridge"));
         assert_eq!(
@@ -506,10 +507,12 @@ impl Drop for MainRouteBridgeFrame {
 /// require their selected-content gate before Main and defer receipt replay.
 pub fn with_file_routes_main_bridge<T>(
     identity: ReadFrameIdentity,
-    inventory: &SelectedResolutionMountInventory<'_>,
+    inventory: &dyn SelectedMountInventory,
     compute: impl FnOnce() -> T,
 ) -> Result<T, UnavailableCause> {
-    let _lease = inventory.derivation_read().map_err(binding_unavailable)?;
+    let _lease = inventory
+        .derivation_read_boxed()
+        .map_err(binding_unavailable)?;
     let _bridge = MainRouteBridgeFrame::enter(identity, inventory)?;
     Ok(compute())
 }
@@ -519,10 +522,12 @@ pub fn with_file_routes_main_bridge<T>(
 /// uncovered questions must refuse; callers replay only the certified receipt.
 pub fn with_package_topology_main_bridge<T>(
     identity: ReadFrameIdentity,
-    inventory: &SelectedResolutionMountInventory<'_>,
+    inventory: &dyn SelectedMountInventory,
     compute: impl FnOnce() -> T,
 ) -> Result<T, UnavailableCause> {
-    let _lease = inventory.derivation_read().map_err(binding_unavailable)?;
+    let _lease = inventory
+        .derivation_read_boxed()
+        .map_err(binding_unavailable)?;
     let _bridge = MainRouteBridgeFrame::enter(identity, inventory)?;
     struct PackageTopologyGuard;
     impl Drop for PackageTopologyGuard {
@@ -542,13 +547,15 @@ pub fn with_package_topology_main_bridge<T>(
 /// of this named question after the operation's frame has been restored.
 pub fn with_local_glob_name_absence_main_bridge<T>(
     identity: ReadFrameIdentity,
-    inventory: &SelectedResolutionMountInventory<'_>,
+    inventory: &dyn SelectedMountInventory,
     compute: impl FnOnce() -> T,
 ) -> Result<T, UnavailableCause> {
     if MAIN_ROUTE_BRIDGE_ACTIVE.with(Cell::get) {
         return Err(UnavailableCause::ValidationFailed);
     }
-    let _lease = inventory.derivation_read().map_err(binding_unavailable)?;
+    let _lease = inventory
+        .derivation_read_boxed()
+        .map_err(binding_unavailable)?;
     let _bridge = MainRouteBridgeFrame::enter(identity, inventory)?;
     struct LocalGlobGuard;
     impl Drop for LocalGlobGuard {
@@ -578,7 +585,7 @@ pub(super) fn named_main_bridge_allows(
     });
     package_allowed
         && LOCAL_GLOB_NAME_ABSENCE_BRIDGE_ACTIVE
-            .with(|active| !active.get() || kind.0 == "derivation:rust_local_glob_name_absence:v2")
+            .with(|active| !active.get() || kind.0 == "derivation:rust_local_glob_name_absence:v3")
 }
 
 pub fn with_query_read_frame<'store, T, F>(
@@ -587,7 +594,7 @@ pub fn with_query_read_frame<'store, T, F>(
     f: impl FnOnce() -> T,
 ) -> T
 where
-    F: FnOnce() -> Result<SelectedResolutionMountInventory<'store>, UnavailableCause>,
+    F: FnOnce() -> Result<Box<dyn SelectedMountInventory + 'store>, UnavailableCause>,
 {
     let reuse = FRAMES.with(|frames| {
         frames
@@ -598,7 +605,10 @@ where
     });
     // A lazy query frame must not hide a retained operation's frame and let
     // an incompatible question open another inventory.
-    if reuse || retained_rust_operation_frame_active() {
+    if reuse
+        || brokk_bifrost_resolution_api::backend::store_backend()
+            .retained_rust_operation_frame_active()
+    {
         return f();
     }
     let source = LazySource {
@@ -615,8 +625,8 @@ where
 
 pub fn with_read_frame<'store, T>(
     identity: &ReadFrameIdentity,
-    open: impl FnOnce() -> Result<SelectedResolutionMountInventory<'store>, UnavailableCause>,
-    f: impl FnOnce(&SelectedResolutionMountInventory<'_>) -> T,
+    open: impl FnOnce() -> Result<Box<dyn SelectedMountInventory + 'store>, UnavailableCause>,
+    f: impl FnOnce(&dyn SelectedMountInventory) -> T,
 ) -> Result<T, UnavailableCause> {
     with_read_frame_using(identity, open, f, |source| source.inventory())
 }
@@ -625,33 +635,67 @@ pub fn with_read_frame<'store, T>(
 #[doc(hidden)]
 pub fn with_published_read_frame<'store, T>(
     identity: &ReadFrameIdentity,
-    open: impl FnOnce() -> Result<SelectedResolutionMountInventory<'store>, UnavailableCause>,
-    f: impl FnOnce(&SelectedResolutionMountInventory<'_>) -> T,
+    open: impl FnOnce() -> Result<Box<dyn SelectedMountInventory + 'store>, UnavailableCause>,
+    f: impl FnOnce(&dyn SelectedMountInventory) -> T,
 ) -> Result<T, UnavailableCause> {
     with_read_frame_using(identity, open, f, |source| source.published_inventory())
 }
 
-fn with_read_frame_using<'store, T>(
-    identity: &ReadFrameIdentity,
-    open: impl FnOnce() -> Result<SelectedResolutionMountInventory<'store>, UnavailableCause>,
-    f: impl FnOnce(&SelectedResolutionMountInventory<'_>) -> T,
-    read: impl FnOnce(
-        &dyn FrameSource,
-    ) -> Result<*const SelectedResolutionMountInventory<'static>, UnavailableCause>,
-) -> Result<T, UnavailableCause> {
-    let source = FRAMES.with(|frames| {
-        frames
-            .borrow()
-            .last()
-            .and_then(|top| top.matches_question(identity).then_some(top.source))
+enum FrameRoute {
+    Borrowed(*const dyn FrameSource),
+    OpenMain,
+    OpenNested,
+    MissingOperationFrame,
+}
+
+// This is the single routing decision for both selected membership replay and
+// snapshot-only evidence replay. The latter cannot use a borrowed frame.
+fn frame_route(identity: Option<&ReadFrameIdentity>) -> FrameRoute {
+    let (source, has_frame) = FRAMES.with(|frames| {
+        let frames = frames.borrow();
+        let top = frames.last();
+        (
+            top.and_then(|top| {
+                identity
+                    .is_some_and(|identity| top.matches_question(identity))
+                    .then_some(top.source)
+            }),
+            top.is_some(),
+        )
     });
     if let Some(source) = source {
-        // The frame guard owns the source through this call. The TLS borrow ended.
-        let inventory = read(unsafe { &*source })?;
-        return Ok(f(unsafe { &*inventory }));
+        FrameRoute::Borrowed(source)
+    } else if brokk_bifrost_resolution_api::backend::store_backend()
+        .rust_selected_operation_active()
+    {
+        FrameRoute::MissingOperationFrame
+    } else if has_frame {
+        FrameRoute::OpenNested
+    } else {
+        FrameRoute::OpenMain
     }
-    if rust_selected_operation_active() {
-        return Err(UnavailableCause::MissingOperationReadFrame);
+}
+
+pub(crate) fn permits_snapshot_only_replay() -> bool {
+    matches!(frame_route(None), FrameRoute::OpenMain)
+}
+
+fn with_read_frame_using<'store, T>(
+    identity: &ReadFrameIdentity,
+    open: impl FnOnce() -> Result<Box<dyn SelectedMountInventory + 'store>, UnavailableCause>,
+    f: impl FnOnce(&dyn SelectedMountInventory) -> T,
+    read: impl FnOnce(&dyn FrameSource) -> Result<InventoryPtr, UnavailableCause>,
+) -> Result<T, UnavailableCause> {
+    match frame_route(Some(identity)) {
+        FrameRoute::Borrowed(source) => {
+            // The frame guard owns the source through this call. The TLS borrow ended.
+            let inventory = read(unsafe { &*source })?;
+            return Ok(f(unsafe { &*inventory }));
+        }
+        FrameRoute::MissingOperationFrame => {
+            return Err(UnavailableCause::MissingOperationReadFrame);
+        }
+        FrameRoute::OpenMain | FrameRoute::OpenNested => {}
     }
     #[cfg(any(test, feature = "test-support"))]
     UNFRAMED_ROUTE_QUESTIONS.with(|count| count.set(count.get() + 1));
@@ -663,6 +707,8 @@ fn with_read_frame_using<'store, T>(
     {
         return Err(UnavailableCause::ValidationFailed);
     }
-    let _lease = inventory.derivation_read().map_err(binding_unavailable)?;
-    Ok(f(&inventory))
+    let _lease = inventory
+        .derivation_read_boxed()
+        .map_err(binding_unavailable)?;
+    Ok(f(&*inventory))
 }

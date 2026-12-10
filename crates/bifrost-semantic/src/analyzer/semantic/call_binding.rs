@@ -129,13 +129,28 @@ pub fn bind_semantic_call_arguments(
     if layout.slots.iter().any(|slot| slot.receiver) {
         return None;
     }
+    let (arguments, _) = SemanticCallArgument::split_trailing_ruby_block(arguments);
     let formals = OrdinaryFormalSlots::of(layout, false);
     let mut supplied = vec![false; formals.slots().len()];
     let mut actual_to_formal = Vec::with_capacity(arguments.len());
     let mut positional_index = 0usize;
     let mut saw_keyword = false;
+    let reserved_last = arguments
+        .iter()
+        .any(|argument| matches!(argument.expansion, CallArgumentExpansion::LastFormal))
+        .then(|| formals.slots().last().map(|(formal, _)| *formal))
+        .flatten();
 
     for argument in arguments {
+        if matches!(argument.expansion, CallArgumentExpansion::LastFormal) {
+            let (formal, slot) = *formals.slots().last()?;
+            if argument.keyword.is_some() || slot.variadic.is_some() || supplied[formal] {
+                return None;
+            }
+            supplied[formal] = true;
+            actual_to_formal.push(u32::try_from(formal).expect("formal slot count fits u32"));
+            continue;
+        }
         let (name, position) = match (&argument.expansion, argument.keyword.as_deref()) {
             (CallArgumentExpansion::Direct(ArgumentDomain::Positional), None) => {
                 if saw_keyword {
@@ -166,9 +181,14 @@ pub fn bind_semantic_call_arguments(
             (CallArgumentExpansion::Direct(ArgumentDomain::Keyword), None)
             | (CallArgumentExpansion::Direct(ArgumentDomain::LanguageDefined(_)), _)
             | (CallArgumentExpansion::Spread(_), _)
-            | (CallArgumentExpansion::Unclassified, _) => return None,
+            | (CallArgumentExpansion::Unclassified | CallArgumentExpansion::LastFormal, _) => {
+                return None;
+            }
         };
         let (formal, slot) = formals.slot_for(name, position, false)?;
+        if reserved_last == Some(formal) {
+            return None;
+        }
         let bound = supplied.get_mut(formal)?;
         if *bound && slot.variadic.is_none() {
             return None;
@@ -192,4 +212,37 @@ pub fn names_match(formal: &str, argument: &str) -> bool {
     formal == argument
         || formal.strip_prefix('$') == Some(argument)
         || argument.strip_prefix('$') == Some(formal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::semantic::ValueId;
+
+    #[test]
+    fn only_a_single_unnamed_trailing_ruby_block_can_be_unmapped() {
+        let layout = FormalParameterLayout::default();
+        let block = SemanticCallArgument::direct(
+            ValueId::new(0),
+            ArgumentDomain::LanguageDefined("ruby.block".into()),
+        );
+        assert_eq!(
+            bind_semantic_call_arguments(std::slice::from_ref(&block), &layout).as_deref(),
+            Some([].as_slice())
+        );
+        let block_pass = SemanticCallArgument::direct(
+            ValueId::new(3),
+            ArgumentDomain::LanguageDefined("ruby.block_pass".into()),
+        );
+        assert!(bind_semantic_call_arguments(&[block_pass], &layout).is_none());
+        let other = SemanticCallArgument::direct(
+            ValueId::new(1),
+            ArgumentDomain::LanguageDefined("other".into()),
+        );
+        assert!(bind_semantic_call_arguments(&[other], &layout).is_none());
+        assert!(bind_semantic_call_arguments(&[block.clone(), block.clone()], &layout).is_none());
+        let mut named = block;
+        named.keyword = Some("block".into());
+        assert!(bind_semantic_call_arguments(&[named], &layout).is_none());
+    }
 }

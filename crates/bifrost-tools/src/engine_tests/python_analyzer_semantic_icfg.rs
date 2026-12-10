@@ -27,6 +27,70 @@ mod python_extraction_tests {
     use brokk_bifrost_analysis::test_support::AnalyzerFixture;
     use brokk_bifrost_test_macros::hardwon;
     #[test]
+    #[hardwon(
+        "#16277: a Python file whose lowering fails was re-lowered 33-51 times per request because Err outcomes were never cached"
+    )]
+    fn python_failed_lowering_is_reused_and_a_saved_fix_is_lowered() {
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::IAnalyzer;
+        use brokk_bifrost_analysis::analyzer::semantic::ProgramSemanticsProvider;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, read_ledger::ReadLedger};
+        use brokk_bifrost_python_analysis::analyzer::PythonAnalyzer;
+        use std::sync::Arc;
+
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("bad.py", "def broken(:\n    return 1\n")
+            .build();
+        let file = fixture.file("bad.py");
+        let analyzer = PythonAnalyzer::from_project(fixture.project().clone());
+        let cancellation = CancellationToken::default();
+        let mut first = None;
+        let mut first_work = None;
+        let mut first_receipt = None;
+        for _ in 0..3 {
+            let mut budget = SemanticBudget::default();
+            let ledger = Arc::new(ReadLedger::new());
+            let error = {
+                let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
+                analyzer
+                    .materialize(&file, &mut SemanticRequest::new(&mut budget, &cancellation))
+                    .unwrap_err()
+            };
+            assert_eq!(*first.get_or_insert_with(|| error.clone()), error);
+            assert_eq!(*first_work.get_or_insert(budget.used()), budget.used());
+            let refusal = ledger
+                .first_refusal()
+                .map(|refusal| (refusal.kind, refusal.reason));
+            let receipt = (ledger.keys(), ledger.channels(), refusal);
+            assert_eq!(
+                *first_receipt.get_or_insert_with(|| receipt.clone()),
+                receipt
+            );
+        }
+        let lowerings = || {
+            analyzer
+                .test_hooks()
+                .semantic_materialization_census_for_test()
+                .into_iter()
+                .find(|(path, _)| path.as_str() == "bad.py")
+                .unwrap()
+                .1
+                .lowerings
+        };
+        assert_eq!(lowerings(), 1);
+
+        file.write("def broken():\n    return 1\n")
+            .expect("save fixed Python source");
+        let updated = analyzer.update(&std::collections::BTreeSet::from([file.clone()]));
+        let mut budget = SemanticBudget::default();
+        let result = updated
+            .materialize(&file, &mut SemanticRequest::new(&mut budget, &cancellation))
+            .unwrap();
+        assert!(matches!(result, SemanticOutcome::Complete { .. }));
+        assert_eq!(lowerings(), 2);
+    }
+
+    #[test]
     fn dispatch_hint_order_is_canonical_and_separates_provider_behavior() {
         let fixture = AnalyzerFixture::new_for_language(
             Language::Python,
@@ -79,11 +143,13 @@ mod python_extraction_tests {
         )]);
         assert_ne!(forward.digest(), open.digest());
 
-        let unhinted =
-            WorkspaceIcfgProvider::with_active_semantic_model_snapshot(&fixture.analyzer, None);
-        let hinted = WorkspaceIcfgProvider::with_active_semantic_model_snapshot_and_hints(
+        let unhinted = WorkspaceIcfgProvider::with_semantic_model_input(
             &fixture.analyzer,
-            None,
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
+        );
+        let hinted = WorkspaceIcfgProvider::with_semantic_model_input_and_hints(
+            &fixture.analyzer,
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
             forward,
         );
         assert_ne!(unhinted.behavior_identity(), hinted.behavior_identity());
@@ -92,6 +158,68 @@ mod python_extraction_tests {
             hinted.behavior_identity().read_digest()
         );
     }
+    #[test]
+    #[hardwon("#16963: an exact comparison under try gained a spurious exceptional route.")]
+    fn python_exact_comparison_in_try_has_no_operator_abort() {
+        fn operator_abort(source: &str, operation: &str) -> bool {
+            let fixture =
+                AnalyzerFixture::new_for_language(Language::Python, &[("comparison.py", source)]);
+            let file = ProjectFile::new(fixture.project_root(), "comparison.py");
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = fixture
+                .analyzer
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("Python materialization")
+                .available_value()
+                .cloned()
+                .expect("Python artifact");
+            let procedure = artifact
+                .procedures()
+                .first()
+                .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+                .expect("procedure");
+            let semantics = procedure.semantics();
+            let operator = source.find(operation).expect("operation anchor");
+            semantics.cfg().edges().iter().any(|edge| {
+                edge.kind == ControlEdgeKind::Exceptional
+                    && semantics.point(edge.source_point).is_some_and(|point| {
+                        semantics
+                            .source_mapping(point.source)
+                            .is_some_and(|mapping| {
+                                mapping.locator.anchor().span().start_byte() as usize == operator
+                            })
+                    })
+            })
+        }
+        let unknown = "def f(value):\n    try:\n        if value == 1:\n            pass\n    except:\n        pass\n";
+        let exact =
+            "def f():\n    try:\n        if 1 == 1:\n            pass\n    except:\n        pass\n";
+        assert!(
+            operator_abort(unknown, "=="),
+            "unknown comparison must retain its exceptional route"
+        );
+        assert!(
+            !operator_abort(exact, "=="),
+            "exact integer comparison cannot raise"
+        );
+        // Binary operators map their decision to the full expression rather
+        // than just the operator token. Dynamic addition supplies the control.
+        let dynamic_add = "def f(value):\n    try:\n        if value + 3 == 5:\n            pass\n    except:\n        pass\n";
+        let exact_add = "def f():\n    try:\n        if 2 + 3 == 5:\n            pass\n    except:\n        pass\n";
+        assert!(
+            operator_abort(dynamic_add, "value + 3"),
+            "dynamic addition can raise"
+        );
+        assert!(
+            !operator_abort(exact_add, "2 + 3"),
+            "exact integer addition cannot raise"
+        );
+    }
+
     #[test]
     #[hardwon("#1952: an unrelated return gap hid the path-relevant completion result")]
     fn python_mixed_return_gaps_retain_only_the_matched_normal_reason() {
@@ -312,6 +440,7 @@ mod python_residency_tests {
             brokk_bifrost_core::analyzer::model::Language::Python,
             &[("call.py", source)],
         );
+        crate::engine_tests::prepare_python_resolution(&fixture.analyzer);
         let file = ProjectFile::new(fixture.project_root(), "call.py");
         let cancellation = CancellationToken::default();
         let mut materialization_budget = SemanticBudget::default();

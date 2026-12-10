@@ -10,19 +10,23 @@ use brokk_bifrost_core::analyzer::capabilities::build_direct_descendant_index;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_ruby::hierarchy::{
-    build_ruby_types_by_identifier, ruby_direct_ancestors, ruby_supports_type_hierarchy,
+    build_ruby_constants_by_identifier, ruby_direct_ancestors, ruby_supports_type_hierarchy,
 };
 use std::sync::Arc;
 
 impl RubyAnalyzer {
-    pub(crate) fn types_by_identifier(&self) -> std::sync::Arc<HashMap<String, Vec<CodeUnit>>> {
-        self.types_by_identifier.read(
+    pub(crate) fn constants_by_identifier(
+        &self,
+    ) -> std::sync::Arc<
+        brokk_bifrost_core::retention_budget::Accounted<HashMap<String, Vec<CodeUnit>>>,
+    > {
+        self.constants_by_identifier.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
                     self,
                     memo,
-                    || build_ruby_types_by_identifier(self),
+                    || build_ruby_constants_by_identifier(self),
                 )
             },
             |_| AuthorityInputs::SourceOf(&[Language::Ruby]),
@@ -39,23 +43,29 @@ impl TypeHierarchyProvider for RubyAnalyzer {
         let ancestors = self
             .direct_ancestors
             .read(&memo_attribution(self), |cache, capture| {
-                Ok::<_, std::convert::Infallible>(cache.get(code_unit).unwrap_or_else(|| {
-                    let cache_fill =
-                        brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
-                    let entry = Arc::new(capture.build_weighted(|| {
-                        let ancestors: Vec<CodeUnit> = ruby_direct_ancestors(self, code_unit);
-                        let ancestors = Arc::new(ancestors);
-                        let bytes = weight_code_unit_vec(code_unit, &ancestors) as usize;
-                        (ancestors, bytes)
-                    }));
-                    if cache_fill.is_complete() {
-                        cache.insert(code_unit.clone(), Arc::clone(&entry));
-                    }
-                    entry
-                }))
+                Ok::<_, std::convert::Infallible>(
+                    brokk_bifrost_analysis::analyzer::common::BudgetedReplayingCache::get_entry(
+                        cache, code_unit,
+                    )
+                    .unwrap_or_else(|| {
+                        let cache_fill =
+                            brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
+                        let entry = capture.build_weighted(|| {
+                            let ancestors = ruby_direct_ancestors(self, code_unit);
+                            let bytes = ancestors.estimated_retained_bytes();
+                            (Arc::new(ancestors), bytes)
+                        });
+                        if cache_fill.is_complete() {
+                            self.direct_ancestors
+                                .retain_entry(cache, code_unit.clone(), entry)
+                        } else {
+                            Arc::new(entry)
+                        }
+                    }),
+                )
             })
             .expect("ancestor memo build is infallible");
-        HierarchyAnswer::complete((**ancestors).clone())
+        ancestors.answer()
     }
 
     fn get_direct_descendants(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
@@ -71,6 +81,7 @@ impl TypeHierarchyProvider for RubyAnalyzer {
         code_unit: &CodeUnit,
         scope: &DescendantIndexScope<'_>,
     ) -> Result<HierarchyAnswer, brokk_bifrost_core::analyzer::capabilities::Cancelled> {
+        self.observe_authority_inputs();
         self.direct_descendant_index.read(
             &memo_attribution(self),
             |memo| {

@@ -266,7 +266,7 @@ struct PyScan<'a> {
     named: HashMap<String, String>,
     namespace: HashMap<String, NamespaceBinding>,
     same_file: HashMap<String, String>,
-    module_bindings: Arc<ModuleBindingTimeline>,
+    module_bindings: Arc<brokk_bifrost_core::retention_budget::Accounted<ModuleBindingTimeline>>,
     scope_facts: &'a HashMap<CodeUnit, LocalBindingsSnapshot<String>>,
     canonical_namespace_candidates: &'a Mutex<CanonicalNamespaceCandidates>,
     input: &'a FileEdgeScanInput<'a>,

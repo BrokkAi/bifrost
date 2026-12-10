@@ -42,6 +42,10 @@ use brokk_bifrost_analysis::analyzer::semantic::service::primary_declarations::l
 
 use brokk_bifrost_analysis::analyzer::semantic::*;
 
+use brokk_bifrost_analysis::analyzer::store::structural_vocabulary::{
+    StructuralFormatIdentity, structural_format_identity,
+};
+
 use brokk_bifrost_analysis::analyzer::semantic::structural_identity::{
     StructuralNodeIndex, StructuralNodeIndexOutcome,
 };
@@ -50,7 +54,9 @@ use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 
 use brokk_bifrost_core::analyzer::tree_walk::WalkControl;
 
-use brokk_bifrost_core::analyzer::tree_walk::try_walk_named_tree_preorder;
+use brokk_bifrost_core::analyzer::tree_walk::{
+    try_walk_named_tree_preorder, try_walk_named_tree_preorder_with_parent,
+};
 
 use brokk_bifrost_analysis::analyzer::tree_walk::call_arguments;
 
@@ -75,7 +81,7 @@ use brokk_bifrost_csharp::syntax::{
 };
 
 use brokk_bifrost_semantic::analyzer::semantic::lowering::{
-    CompoundAssignment, CompoundAssignmentOperator, CompoundAssignmentTarget,
+    CompoundAssignment, CompoundAssignmentOperator, CompoundAssignmentTarget, CompoundOperation,
     compute_language_defined_compound_assignment,
 };
 
@@ -205,22 +211,31 @@ impl CSharpSemanticLowerer {
     }
 }
 
+fn csharp_identity_for_format(
+    trial: bool,
+    format: StructuralFormatIdentity,
+) -> SemanticAdapterIdentity {
+    let legacy = DependencyFingerprint::hash_bytes(b"no-intrafile-dependencies");
+    SemanticAdapterIdentity::for_adapter(
+        "csharp",
+        adapter_version(),
+        if trial {
+            b"csharp-intrafile-execution-defaults-v1-native-trial".as_slice()
+        } else {
+            b"csharp-intrafile-execution-defaults-v1".as_slice()
+        },
+        format.dependency_fingerprint_with_legacy(
+            b"bifrost.csharp-semantic.structural-facts-dependency.v1",
+            legacy,
+        ),
+    )
+}
+
 impl ProgramSemanticsLowerer for CSharpSemanticLowerer {
     fn identity(&self) -> SemanticAdapterIdentity {
-        // The intrafile lowerer reads no semantic models, so its dependency
-        // fingerprint is the fixed no-intrafile-dependencies hash. The day it
-        // reads models, it must use semantic_model_dependency_fingerprint
-        // from bifrost-analysis semantic/lowering.rs instead.
-        SemanticAdapterIdentity::for_adapter(
-            "csharp",
-            adapter_version(),
-            if self.trial {
-                b"csharp-intrafile-execution-defaults-v1-native-trial".as_slice()
-            } else {
-                b"csharp-intrafile-execution-defaults-v1".as_slice()
-            },
-            DependencyFingerprint::hash_bytes(b"no-intrafile-dependencies"),
-        )
+        // The lowerer reads no semantic models, so its legacy dependency is
+        // fixed. Structural format changes also invalidate its source maps.
+        csharp_identity_for_format(self.trial, structural_format_identity(Language::CSharp))
     }
 
     fn capabilities(&self) -> SemanticCapabilities {
@@ -290,14 +305,14 @@ impl PrimaryDeclarationSemanticsLowerer for CSharpSemanticLowerer {
             conversion_operators,
         } = procedure_inventory;
         // Call points carry the structural identity of their invocation, so
-        // `program-point-of` can select one from a structural row. Without the
-        // index the lowering is still correct, and every such selection
-        // reports itself incomplete.
+        // `program-point-of` can select one from a structural row. A refused
+        // index stops lowering.
         let mut initial_work = initial_work;
         let structural_node_index = match StructuralNodeIndex::for_source(
             &brokk_bifrost_csharp::structural::CSHARP_STRUCTURAL_SPEC,
             prepared,
             budget.limits().nested_entries,
+            budget,
             cancellation,
         )? {
             StructuralNodeIndexOutcome::Complete { index, work_items } => {
@@ -307,7 +322,20 @@ impl PrimaryDeclarationSemanticsLowerer for CSharpSemanticLowerer {
                 });
                 Some(index)
             }
-            StructuralNodeIndexOutcome::Exceeded { .. } => None,
+            StructuralNodeIndexOutcome::Exceeded { minimum_work_items } => {
+                let work = initial_work.conservative_add(SemanticWork {
+                    nested_entries: minimum_work_items,
+                    ..SemanticWork::default()
+                });
+                let exceeded = budget
+                    .check_admission(work)
+                    .expect_err("structural index exceeds its semantic budget");
+                return Ok(SemanticOutcome::ExceededBudget {
+                    partial: None,
+                    exceeded,
+                    work,
+                });
+            }
             StructuralNodeIndexOutcome::Cancelled => {
                 return Ok(SemanticOutcome::Cancelled {
                     partial: None,
@@ -384,9 +412,8 @@ type StaticCallableReturnTypes = HashMap<TypeMemberKey, Option<Box<str>>>;
 
 /// One field or property declaration, as the enumeration pass sees it.
 ///
-/// `anchor` is the declaration's own source anchor, which is what makes two
-/// occurrences of the same member in different procedures agree on one
-/// [`MemoryLocationKind`] identity rather than each minting its own.
+/// `anchor` identifies the declaration, but a procedure-scoped locator also
+/// carries the accessing procedure and cannot identify a shared static slot.
 #[derive(Debug, Clone)]
 struct MemberDeclaration {
     anchor: SourceAnchor,
@@ -742,6 +769,20 @@ enum CSharpValueCarry {
     UserDefined(CSharpConversionOperator),
 }
 
+impl CSharpValueCarry {
+    /// The struct identity whose slots this carry copies, if any.
+    fn copied_slot_type(
+        self,
+        types: (CSharpTypeIdentity, CSharpTypeIdentity),
+    ) -> Option<CSharpTypeIdentity> {
+        match self {
+            Self::Transfer(TransferKind::Boxing) => Some(types.0),
+            Self::Transfer(TransferKind::AggregateCopy | TransferKind::Unboxing) => Some(types.1),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ImplicitConversionDecision {
     Carry(CSharpValueCarry, (CSharpTypeIdentity, CSharpTypeIdentity)),
@@ -749,6 +790,29 @@ enum ImplicitConversionDecision {
     Unknown,
     UserDefined,
     Ref,
+}
+
+/// How one array-building expression allocates and fills its array.
+struct ArrayInitializerPlan<'tree> {
+    /// The elements to convert and store, in order; `None` when the elements
+    /// are only evaluated as ordinary children and nothing is stored.
+    elements: Option<Vec<ArrayElement<'tree>>>,
+    /// The element type each stored element converts to, when it is known.
+    element_type: Option<CSharpTypeIdentity>,
+    /// Whether the value is certainly a fresh array object. A shared empty
+    /// array singleton must not claim a fresh identity.
+    allocation: bool,
+    /// Why some elements are not stored, when that is so.
+    gap: Option<&'static str>,
+}
+
+/// One element of an array initializer. A spread has no expression; its
+/// positions and count are unknown.
+#[derive(Clone, Copy)]
+struct ArrayElement<'tree> {
+    /// The node evaluated for the element and anchoring its conversion.
+    anchor: Node<'tree>,
+    expression: Option<Node<'tree>>,
 }
 
 type ImplicitConversionResult = (
@@ -865,6 +929,7 @@ enum CSharpScopeLookup {
 struct CSharpStaticCallable {
     procedure: ProcedureId,
     parameters: Box<[(Box<str>, CSharpTypeIdentity)]>,
+    return_type: Option<CSharpTypeIdentity>,
 }
 
 /// Everything a bare type name has to clear before it names one of this
@@ -2181,6 +2246,8 @@ fn enumerate_procedures<'tree>(
             Some(CSharpStaticCallable {
                 procedure,
                 parameters: parameters.into_boxed_slice(),
+                return_type: callable_return_type(callable)
+                    .and_then(|ty| type_index.resolve(ty, prepared.source())),
             })
         })();
         match type_index
@@ -2557,7 +2624,11 @@ fn callable_shape<'tree>(
             dispatch_extensibility,
             call_boundary: ProcedureCallBoundary::Direct,
             receiver_binding: Default::default(),
-            construction_return: Default::default(),
+            construction_return: if kind == ProcedureKind::Constructor {
+                brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::PreservesAllocation
+            } else {
+                brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::MayReplaceAllocation
+            },
         },
     ))
 }
@@ -2709,12 +2780,13 @@ struct LoweringContext<'tree, 'targets> {
     /// The declared return type of the procedure being lowered, when the
     /// callable spells one.
     return_type: Option<Node<'tree>>,
-    /// One value per distinct constant subscript spelling in this procedure.
+    /// One value per distinct constant subscript value in this procedure,
+    /// keyed by [`constant_subscript_value`].
     ///
     /// An element location is identified by its base and index *values*, so
-    /// two occurrences of `values[0]` must share one index value or they
-    /// address two different elements. Java canonicalizes the same way.
-    constant_index_values: HashMap<Box<str>, ValueId>,
+    /// two occurrences of `values[0]` (or `values[0]` and `values[0x0]`) must
+    /// share one index value or they address two different elements.
+    constant_index_values: HashMap<u64, ValueId>,
     /// The anchor each member name this file cannot resolve is keyed by: the
     /// name's first occurrence in this procedure (#9402).
     ///
@@ -2727,6 +2799,8 @@ struct LoweringContext<'tree, 'targets> {
     callable_type_parameters: HashSet<Box<str>>,
     session: ProcedureLoweringSession<'targets>,
     expression_values: HashMap<usize, ValueId>,
+    // Invocation typing depends on local bindings, which are stable after inventory.
+    invocation_types: std::cell::RefCell<HashMap<usize, Option<CSharpTypeIdentity>>>,
     parameters: HashMap<Box<str>, ValueId>,
     captured_bindings: HashMap<Box<str>, (ValueId, MemoryLocationId)>,
     parameter_types: HashMap<Box<str>, Box<str>>,
@@ -2770,6 +2844,15 @@ struct MemoryTarget {
     /// accessed type: a field, an auto-property or a field-like event. A
     /// store to a slot runs no accessor (#9651).
     slot: bool,
+}
+
+impl MemoryTarget {
+    fn compound_target(self) -> CompoundAssignmentTarget {
+        CompoundAssignmentTarget::Memory {
+            location: self.location,
+            kind: self.kind,
+        }
+    }
 }
 
 struct ObjectInitializerStore {
@@ -2817,6 +2900,7 @@ fn lower_procedure<'tree, 'targets>(
         spec.kind,
         SourceMappingId::new(0),
         EvidenceId::new(0),
+        spec.properties,
     );
     parts.lexical_parent = spec.lexical_parent;
     parts.properties = spec.properties;
@@ -2843,6 +2927,7 @@ fn lower_procedure<'tree, 'targets>(
         callable_type_parameters: callable_type_parameter_names(spec.callable, prepared.source()),
         session,
         expression_values: HashMap::default(),
+        invocation_types: std::cell::RefCell::default(),
         parameters: HashMap::default(),
         captured_bindings: HashMap::default(),
         parameter_types: HashMap::default(),
@@ -3066,6 +3151,45 @@ fn callable_returns_value(source: &str, spec: &ProcedureSpec<'_>) -> bool {
     }
 }
 
+/// C# array initializers (C# 12 section 17.7) on the shared array-initializer
+/// model. Each element is the already-converted value that the array stores.
+impl<'tree, 'targets> ArrayInitializerHooks<'targets> for LoweringContext<'tree, 'targets> {
+    type Element = ValueId;
+    type Error = CSharpLoweringError;
+
+    fn session(&mut self) -> &mut ProcedureLoweringSession<'targets> {
+        &mut self.session
+    }
+
+    fn element_value(
+        &mut self,
+        _builder: &mut ProcedureCfgBuilder,
+        _point: ProgramPointId,
+        element: ValueId,
+    ) -> Result<ValueId, CSharpLoweringError> {
+        Ok(element)
+    }
+
+    /// The canonical value of array position `ordinal`, the one every
+    /// constant `array[ordinal]` access shares whatever its spelling (see
+    /// [`LoweringContext::subscript_value`]), so a later constant-index read
+    /// finds the stored location.
+    fn ordinal_index_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        ordinal: usize,
+    ) -> Result<ValueId, CSharpLoweringError> {
+        let key = u64::try_from(ordinal).expect("an initializer ordinal fits in u64");
+        if let Some(value) = self.constant_index_values.get(&key) {
+            return Ok(*value);
+        }
+        let value = self.value(builder, point, SemanticValueKind::Constant)?;
+        self.constant_index_values.insert(key, value);
+        Ok(value)
+    }
+}
+
 impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     fn emit_capture_inputs(
         &mut self,
@@ -3247,7 +3371,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         builder: &mut ProcedureCfgBuilder,
         body: Node<'tree>,
     ) -> Result<(), CSharpLoweringError> {
-        try_walk_named_tree_preorder(body, true, |node| {
+        try_walk_named_tree_preorder_with_parent(body, true, |node, parent| {
             if self.session.cancellation().is_cancelled() {
                 return Err(CSharpLoweringError::Cancelled(Box::new(
                     builder.prospective_work(),
@@ -3258,7 +3382,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             // Foreach bindings are inventoried at the statement. Deconstruction
             // remains unsupported, including its declaration-expression leaves.
-            if node.parent().is_some_and(|parent| {
+            if parent.get().is_some_and(|parent| {
                 parent.kind() == "foreach_statement"
                     && parent.child_by_field_name("left") == Some(node)
             }) {
@@ -3269,7 +3393,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             let mut bindings = Vec::new();
             if !names.is_empty() && node.kind() != "foreach_statement" {
                 let declared_type = if node.kind() == "variable_declarator" {
-                    node.parent()
+                    parent
+                        .get()
                         .and_then(|parent| parent.child_by_field_name("type"))
                 } else {
                     node.child_by_field_name("type")
@@ -3443,6 +3568,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     /// later one that reads it, so a chain of `var` locals resolves in one
     /// bounded pass rather than by recursion.
     fn resolve_implicit_local_types(&mut self) {
+        // A binding change can alter earlier invocation answers, so each change
+        // drops the cache. Replacing the map (rather than `clear`, which keeps and
+        // rescans the largest capacity) keeps a reset proportional to the entries
+        // the next initializer adds.
+        self.invocation_types.take();
         for pending in std::mem::take(&mut self.implicit_locals) {
             let Some(resolved) = self.expression_type_identity(pending.initializer) else {
                 continue;
@@ -3455,6 +3585,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }) {
                 binding.type_identity = spelling;
                 binding.resolved_type = Some(resolved);
+                self.invocation_types.take();
             }
         }
         for pending in std::mem::take(&mut self.implicit_foreach_locals) {
@@ -3469,6 +3600,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }) {
                 binding.type_identity = spelling;
                 binding.resolved_type = Some(resolved);
+                self.invocation_types.take();
             }
         }
     }
@@ -3500,16 +3632,31 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     /// Follow declared member types from an exact lexical binding. The
     /// explicit stack keeps deeply nested member expressions stack-safe.
     fn expression_type_identity(&self, node: Node<'tree>) -> Option<CSharpTypeIdentity> {
-        enum Task<'tree> {
+        enum Task<'tree, 'callable> {
             Evaluate(Node<'tree>),
             Member(Node<'tree>),
             ArrayElement,
             Binary(Node<'tree>),
+            Invocation(
+                Node<'tree>,
+                &'callable CSharpStaticCallable,
+                Vec<CSharpTypeIdentity>,
+            ),
         }
         let mut tasks = vec![Task::Evaluate(node)];
         let mut values: Vec<Option<CSharpTypeIdentity>> = Vec::new();
         while let Some(task) = tasks.pop() {
             match task {
+                Task::Invocation(node, callable, identities) => {
+                    let start = values.len() - identities.len();
+                    let matches = values
+                        .drain(start..)
+                        .zip(identities)
+                        .all(|(actual, expected)| actual == Some(expected));
+                    let result = if matches { callable.return_type } else { None };
+                    self.invocation_types.borrow_mut().insert(node.id(), result);
+                    values.push(result);
+                }
                 Task::Member(name) => {
                     let owner = values.pop().expect("member operand was evaluated");
                     values.push(owner.and_then(|owner| {
@@ -3577,6 +3724,25 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     "element_access_expression" => {
                         tasks.push(Task::ArrayElement);
                         tasks.push(Task::Evaluate(current.child_by_field_name("expression")?));
+                    }
+                    "invocation_expression" => {
+                        let cached = self.invocation_types.borrow().get(&current.id()).copied();
+                        if let Some(result) = cached {
+                            values.push(result);
+                        } else if let Some((callable, arguments)) = self.static_call_shape(current)
+                        {
+                            let (nodes, identities): (Vec<_>, Vec<_>) =
+                                arguments.into_iter().unzip();
+                            tasks.push(Task::Invocation(current, callable, identities));
+                            for argument in nodes.into_iter().rev() {
+                                tasks.push(Task::Evaluate(argument));
+                            }
+                        } else {
+                            self.invocation_types
+                                .borrow_mut()
+                                .insert(current.id(), None);
+                            values.push(None);
+                        }
                     }
                     "binary_expression" => {
                         tasks.push(Task::Binary(current));
@@ -4021,6 +4187,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             node,
             scope,
             resolution,
+            None,
             vec![SemanticCallArgument::direct(
                 source,
                 ArgumentDomain::Positional,
@@ -4031,6 +4198,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             "C# implicit conversion call target is unknown",
             stack,
         )
+        .map(|(normal, _)| normal)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4041,12 +4209,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         node: Node<'tree>,
         scope: ScopeFrameId,
         resolution: CallableTargetResolution,
+        receiver: Option<ValueId>,
         arguments: Box<[SemanticCallArgument]>,
         target: ValueId,
         callee_detail: &str,
         call_detail: &str,
         stack: &mut Vec<Work<'tree>>,
-    ) -> Result<ProgramPointId, CSharpLoweringError> {
+    ) -> Result<(ProgramPointId, CallSiteId), CSharpLoweringError> {
         let normal = self.session.add_node_point(builder, node, Vec::new())?;
         let exceptional = self.session.add_node_point(builder, node, Vec::new())?;
         let callee = self
@@ -4062,10 +4231,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             SemanticEffect::CallableReference {
                 result: callee,
                 callable: CallableValue {
-                    kind: CallableReferenceKind::Function,
+                    kind: if receiver.is_some() {
+                        CallableReferenceKind::BoundMethod
+                    } else {
+                        CallableReferenceKind::Function
+                    },
                     targets: resolution.clone(),
                     target_evidence: metadata.evidence,
-                    bound_receiver: None,
+                    bound_receiver: receiver,
                     environment: None,
                 },
             },
@@ -4075,7 +4248,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             CallSiteScaffold {
                 point,
                 callee,
-                receiver: None,
+                receiver,
                 member_selection: None,
                 arguments,
                 normal_results: Box::new([]),
@@ -4100,14 +4273,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         )?;
         self.session
             .add_target_edge(builder, point, EdgeTarget::normal(normal))?;
-        self.session.add_target_edge(
-            builder,
-            point,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, point, EdgeTarget::exceptional(exceptional))?;
         self.abrupt(
             builder,
             exceptional,
@@ -4116,7 +4283,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             None,
             stack,
         )?;
-        Ok(normal)
+        Ok((normal, call_site))
     }
 
     fn local_binding_at(&self, name: &str, byte: usize) -> Option<&LocalBinding> {
@@ -4896,22 +5063,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 target: computed,
             },
         )?;
-        self.emit_assignment_flow(builder, terminal, kind, computed, target)?;
-        // The expression's value is exactly one of the two values the update
-        // already holds, so it is a copy rather than an opaque derivation.
-        let yielded = if node.kind() == "postfix_unary_expression" {
-            old
-        } else {
-            computed
-        };
-        self.append_effect(
+        self.session.append_compound_update_write(
             builder,
             terminal,
-            SemanticEffect::Assignment {
-                target: result,
-                value: yielded,
+            CompoundAssignmentTarget::Binding {
+                value: target,
+                flow: kind,
             },
+            computed,
         )?;
+        self.yield_update_value(builder, terminal, node, result, old, computed)?;
         if compound_arithmetic_can_throw(CSharpCompoundContext {
             operand: Some(operand_type),
             overflow_checks: arithmetic_overflow_checks_apply(node),
@@ -4928,6 +5089,33 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             EdgeTarget::normal(operation),
             scope,
             stack,
+        )
+    }
+
+    /// Publish an update expression's value after its write: the old value
+    /// for a postfix update, otherwise the new one. It is exactly one of the
+    /// two values the update already holds, so it is a copy rather than an
+    /// opaque derivation.
+    fn yield_update_value(
+        &self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        node: Node<'tree>,
+        result: ValueId,
+        old: ValueId,
+        new: ValueId,
+    ) -> Result<(), CSharpLoweringError> {
+        self.append_effect(
+            builder,
+            point,
+            SemanticEffect::Assignment {
+                target: result,
+                value: if node.kind() == "postfix_unary_expression" {
+                    old
+                } else {
+                    new
+                },
+            },
         )
     }
 
@@ -4982,18 +5170,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 ArgumentDomain::Positional,
             ));
         }
-        let normal = self.emit_operator_call(
-            builder,
-            operation,
-            node,
-            scope,
-            CallableTargetResolution::Unknown,
-            arguments.into_boxed_slice(),
-            computed,
-            "C# update operator callee is unknown",
-            "C# update operator call target is unknown",
-            stack,
-        )?;
+        let normal = self
+            .emit_operator_call(
+                builder,
+                operation,
+                node,
+                scope,
+                CallableTargetResolution::Unknown,
+                None,
+                arguments.into_boxed_slice(),
+                computed,
+                "C# update operator callee is unknown",
+                "C# update operator call target is unknown",
+                stack,
+            )?
+            .0;
         let binding = if left.kind() == "identifier" {
             let name =
                 nonempty_node_text(self.prepared.source(), left).expect("identifier has a name");
@@ -5001,10 +5192,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         } else {
             None
         };
-        if let Some((target, kind)) = binding {
-            self.emit_assignment_flow(builder, normal, kind, computed, target)?;
+        if let Some((value, flow)) = binding {
+            self.session.append_compound_update_write(
+                builder,
+                normal,
+                CompoundAssignmentTarget::Binding { value, flow },
+                computed,
+            )?;
         } else if let Some(store) = location {
-            self.emit_memory_store(builder, normal, store, computed)?;
+            self.session.append_compound_update_write(
+                builder,
+                normal,
+                store.compound_target(),
+                computed,
+            )?;
+            self.add_memory_identity_gap(builder, normal, store)?;
         } else {
             self.session.record_gap(
                 builder,
@@ -5016,18 +5218,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
         }
         let result = self.expression_value(builder, node, SemanticValueKind::Temporary)?;
-        self.append_effect(
-            builder,
-            normal,
-            SemanticEffect::Assignment {
-                target: result,
-                value: if node.kind() == "postfix_unary_expression" {
-                    old
-                } else {
-                    computed
-                },
-            },
-        )?;
+        self.yield_update_value(builder, normal, node, result, old, computed)?;
         self.session.add_target_edge(builder, normal, next)?;
         let operands = node
             .child_by_field_name("right")
@@ -5160,28 +5351,49 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         declaration: Option<MemberDeclaration>,
         base_value: Option<ValueId>,
     ) -> Result<Option<MemoryTarget>, CSharpLoweringError> {
-        let member = self.member_locator(name_node, declaration.as_ref())?;
         // A `static` or `const` member is one class-wide slot, addressed by
         // nothing: it has no base object for a `Field` location to name.
-        if declaration
+        if let Some(declaration) = declaration
             .as_ref()
-            .is_some_and(|declaration| declaration.is_static)
+            .filter(|declaration| declaration.is_static)
         {
-            let location = self.session.add_memory_location(
+            // A `const` is substituted at compile time from a constant
+            // initializer, so no procedure can write it: its procedure-scoped
+            // slot is complete without cross-procedure identity.
+            if self.member_declaration_is_const(declaration) {
+                let member = self.member_locator(name_node, Some(declaration))?;
+                let location = self.session.add_memory_location(
+                    builder,
+                    point,
+                    MemoryLocationKind::Static { member },
+                )?;
+                return Ok(Some(MemoryTarget {
+                    location,
+                    kind: MemoryAccessKind::Static,
+                    resolved: true,
+                    slot: false,
+                }));
+            }
+            // The declaration anchor keeps one identity for every access in
+            // this procedure; only identity across procedures is unmodeled.
+            let anchor = declaration.anchor;
+            let location = self.session.add_unmodeled_static_memory_location(
                 builder,
                 point,
-                MemoryLocationKind::Static { member },
+                anchor,
+                "C# static member identity across procedures is not modeled",
             )?;
             return Ok(Some(MemoryTarget {
                 location,
                 kind: MemoryAccessKind::Static,
-                resolved: true,
+                resolved: false,
                 slot: false,
             }));
         }
         let Some(base_value) = base_value else {
             return Ok(None);
         };
+        let member = self.member_locator(name_node, declaration.as_ref())?;
         let location = self.session.add_memory_location(
             builder,
             point,
@@ -5246,46 +5458,45 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             // `this[...]` accessor pair, and nothing here proves which one
             // runs.
             //
-            // The index must also be a constant. A location is identified by
-            // its index *value*, and only a constant subscript is
-            // canonicalized to one value across occurrences -- so claiming
-            // resolution for `values[i]` would let a store and a load address
+            // The index must also be a constant integer literal. A location
+            // is identified by its index *value*, and only such a subscript is
+            // canonicalized to one value across occurrences and spellings
+            // (`values[1]` and `values[0x1]`) -- so claiming resolution for
+            // `values[i]` or `values['a']` would let a store and a load address
             // two different elements while publishing no decline, and the
             // solver would read that disconnection as a proven absence rather
             // than as missing information. A confident wrong answer is worse
             // than an honest partial.
             resolved: self.base_is_array(base)
                 && subscript.is_some_and(|subscript| {
-                    expression_value_kind(self.prepared.source(), subscript).is_constant()
+                    constant_subscript_value(self.prepared.source(), subscript).is_some()
                 }),
             slot: false,
         }))
     }
 
-    /// The value a subscript denotes, canonicalized when it is a constant so
-    /// that every occurrence of `values[0]` names one element location.
+    /// The value a subscript denotes, canonicalized when it is a constant
+    /// integer so that every occurrence of `values[0]`, in any spelling, names
+    /// one element location.
     fn subscript_value(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
         node: Node<'tree>,
     ) -> Result<ValueId, CSharpLoweringError> {
         let kind = expression_value_kind(self.prepared.source(), node);
-        if !kind.is_constant() {
-            return self.expression_value(builder, node, kind);
-        }
-        let Some(text) = node_text(self.prepared.source(), node) else {
+        let Some(key) = constant_subscript_value(self.prepared.source(), node) else {
             return self.expression_value(builder, node, kind);
         };
         if let Some(value) = brokk_bifrost_analysis::analyzer::common::reuse_cached_expression_value(
             &self.constant_index_values,
             &mut self.expression_values,
-            text,
+            &key,
             node.id(),
         ) {
             return Ok(value);
         }
         let value = self.expression_value(builder, node, kind)?;
-        self.constant_index_values.insert(text.into(), value);
+        self.constant_index_values.insert(key, value);
         Ok(value)
     }
 
@@ -5400,6 +5611,23 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
     }
 
+    /// Whether a member declaration is a `const` field.
+    fn member_declaration_is_const(&self, declaration: &MemberDeclaration) -> bool {
+        let span = declaration.anchor.span();
+        let mut node = self
+            .prepared
+            .tree()
+            .root_node()
+            .named_descendant_for_byte_range(span.start_byte() as usize, span.end_byte() as usize);
+        while let Some(current) = node {
+            if current.kind() == "field_declaration" {
+                return has_modifier(self.prepared.source(), current, "const");
+            }
+            node = current.parent();
+        }
+        false
+    }
+
     /// Anchor a member location to its *declaration* when one is known, so two
     /// occurrences of the same member agree on one identity, and to the
     /// member name's first occurrence in this procedure otherwise.
@@ -5488,7 +5716,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         point: ProgramPointId,
         store: MemoryTarget,
     ) -> Result<(), CSharpLoweringError> {
-        if store.resolved {
+        // Static locations record their identity gap at construction.
+        if store.resolved || store.kind == MemoryAccessKind::Static {
             return Ok(());
         }
         let (capability, detail) = match store.kind {
@@ -5532,14 +5761,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .flow_kind(alias)
             .expect("a user-defined operator is published as its call by the caller");
         self.emit_assignment_flow(builder, point, kind, source, target)?;
-        let copy_type = match carry {
-            CSharpValueCarry::Transfer(TransferKind::Boxing) => Some(types.0),
-            CSharpValueCarry::Transfer(TransferKind::AggregateCopy | TransferKind::Unboxing) => {
-                Some(types.1)
-            }
-            _ => None,
-        };
-        if let Some(identity) = copy_type {
+        if let Some(identity) = carry.copied_slot_type(types) {
             self.emit_aggregate_copy_contents(builder, point, identity, source, target)?;
         }
         Ok(())
@@ -5755,10 +5977,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             Some(CompoundAssignmentTarget::Binding { value, flow })
         } else if let Some(target) = self.memory_access_target(builder, terminal, left)? {
             self.add_memory_identity_gap(builder, terminal, target)?;
-            Some(CompoundAssignmentTarget::Memory {
-                location: target.location,
-                kind: target.kind,
-            })
+            Some(target.compound_target())
         } else {
             self.session.record_gap(
                 builder,
@@ -5781,11 +6000,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     overflow_checks: arithmetic_overflow_checks_apply(node),
                 },
                 CompoundAssignment {
-                    operation,
-                    write: terminal,
-                    old,
-                    right: operand,
-                    result: computed,
+                    update: CompoundOperation {
+                        operation,
+                        write: terminal,
+                        old,
+                        right: operand,
+                        result: computed,
+                    },
                     target,
                 },
                 compute_language_defined_compound_assignment,
@@ -6606,16 +6827,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), CSharpLoweringError> {
         if let Some(value) = csharp_folded_boolean_constant(self.prepared.source(), node) {
-            let taken = if value { when_true } else { when_false };
-            self.session.add_target_edge(builder, entry, taken)?;
-            return self.record_guard(
-                builder,
-                entry,
-                GuardPredicate::ConstantBoolean { value },
-                None,
-                value.then_some(when_true),
-                (!value).then_some(when_false),
-            );
+            self.session
+                .fold_constant_condition(builder, entry, value, when_true, when_false)?;
+            return Ok(());
         }
         match (node.kind(), binary_operator(node)) {
             ("binary_expression", Some(operator @ ("&&" | "||"))) => {
@@ -6659,18 +6873,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.session.add_target_edge(
                     builder,
                     null_test,
-                    EdgeTarget {
-                        point: left_result,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
+                    EdgeTarget::conditional_true(left_result),
                 )?;
                 self.session.add_target_edge(
                     builder,
                     null_test,
-                    EdgeTarget {
-                        point: right_entry,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    EdgeTarget::conditional_false(right_entry),
                 )?;
                 stack.push(Work::Expression {
                     node: left,
@@ -6697,8 +6905,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     operand,
                     expression_value_kind(self.prepared.source(), operand),
                 )?;
-                let bound =
-                    self.establish_pattern_bindings(builder, pattern, operand, value, matched)?;
+                let bound = self.establish_pattern_bindings(
+                    builder,
+                    pattern,
+                    operand,
+                    value,
+                    matched.point,
+                )?;
                 let matched = EdgeTarget {
                     point: bound,
                     kind: matched.kind,
@@ -6849,28 +7062,29 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
     }
 
-    /// Simple type and var tests run no user conversions. Recursive and list
-    /// patterns can invoke getters, Deconstruct or indexers; retain the old
-    /// open operation boundary until those operations are lowered.
+    /// Records the open operation boundary of a pattern that
+    /// [`pattern_runs_user_operations`] reports, at a point that holds no other
+    /// call or exceptional-control gap. A switch expression's dispatch already
+    /// holds an exceptional-control gap, so it names both causes itself.
     fn pattern_operation_gaps(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
         point: ProgramPointId,
         pattern: Node<'tree>,
     ) -> Result<(), CSharpLoweringError> {
-        if brokk_bifrost_core::analyzer::tree_walk::subtree_contains(pattern, |node| {
-            matches!(
-                node.kind(),
-                "recursive_pattern" | "list_pattern" | "parenthesized_variable_designation"
-            )
-        }) {
+        if pattern_runs_user_operations(pattern) {
             for capability in [
                 SemanticCapability::Calls,
                 SemanticCapability::ExceptionalControlFlow,
             ] {
-                self.session.record_gap(builder, point, SemanticGapSubject::Point,
-                    capability, SemanticGapKind::Unsupported,
-                    "recursive, positional and list pattern operations and their exceptions are not lowered")?;
+                self.session.record_gap(
+                    builder,
+                    point,
+                    SemanticGapSubject::Point,
+                    capability,
+                    SemanticGapKind::Unsupported,
+                    PATTERN_OPERATIONS_GAP,
+                )?;
             }
         }
         Ok(())
@@ -6879,17 +7093,22 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     /// Only the selected match edge reaches these assignments. Nested property,
     /// positional and list projections need their own value producer; until it
     /// exists they retain a scoped gap rather than impersonating the whole input.
+    ///
+    /// The selected edge's guard fact covers the edge into this point, and the
+    /// point has exactly one outgoing edge, so its continuation is `Normal`.
+    /// Emitting the arm's conditional kind here would publish a second arm no
+    /// guard fact can name (#16612); switch patterns already continue this way.
     fn establish_pattern_bindings(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
         pattern: Node<'tree>,
         operand: Node<'tree>,
         value: ValueId,
-        next: EdgeTarget,
+        next: ProgramPointId,
     ) -> Result<ProgramPointId, CSharpLoweringError> {
         let bindings = csharp_local_binding_inventory(pattern, self.prepared.source(), true);
         if bindings.is_empty() {
-            return Ok(next.point);
+            return Ok(next);
         }
         let point = self.session.add_node_point(builder, pattern, Vec::new())?;
         for (name, owner, declaration) in bindings {
@@ -6961,7 +7180,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 )?;
             }
         }
-        self.session.add_target_edge(builder, point, next)?;
+        self.session
+            .add_target_edge(builder, point, EdgeTarget::normal(next))?;
         Ok(point)
     }
 
@@ -7211,16 +7431,27 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         Some((carry @ CSharpValueCarry::Transfer(_), destination)) => {
                             let transferred =
                                 self.value(builder, point, SemanticValueKind::Temporary)?;
+                            let types = (self.expression_type_identity(value_node).expect("carry source is resolved"), destination);
                             self.emit_carried_value(
                                 builder,
                                 point,
                                 carry,
                                 ValueFlowKind::Local,
-                                (self.expression_type_identity(value_node).expect("carry source is resolved"), destination),
+                                types,
                                 source,
                                 transferred,
                             )?;
-                            transferred
+                            if carry.copied_slot_type(types).is_some() {
+                                // Every carry that fills copied slots (see emit_carried_value)
+                                // defines its destination before the slot stores, so that
+                                // whole read sees an empty aggregate. Read the filled copy at
+                                // the return point.
+                                let consumed = self.value(builder, point, SemanticValueKind::Temporary)?;
+                                self.emit_assignment_flow(builder, point, ValueFlowKind::Local, transferred, consumed)?;
+                                consumed
+                            } else {
+                                transferred
+                            }
                         }
                         Some((CSharpValueCarry::Alias | CSharpValueCarry::SameTypeUnknown | CSharpValueCarry::UserDefined(_), _))
                         | None => source,
@@ -7405,23 +7636,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         next,
                         scope,
                     });
-                    EdgeTarget {
-                        point: alternative_entry,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    }
+                    EdgeTarget::conditional_false(alternative_entry)
                 } else {
-                    EdgeTarget {
-                        point: next.point,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    }
+                    EdgeTarget::conditional_false(next.point)
                 };
                 stack.push(Work::Condition {
                     node: condition,
                     entry,
-                    when_true: EdgeTarget {
-                        point: consequence_entry,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
+                    when_true: EdgeTarget::conditional_true(consequence_entry),
                     when_false: false_target,
                     scope,
                 });
@@ -7444,27 +7666,18 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         continue_target: condition_entry,
                         continue_edge_kind: ControlEdgeKind::LoopBack,
                     },
-                );
+                )?;
                 stack.push(Work::Statement {
                     node: body,
                     entry: body_entry,
-                    next: EdgeTarget {
-                        point: condition_entry,
-                        kind: ControlEdgeKind::LoopBack,
-                    },
+                    next: EdgeTarget::loop_back(condition_entry),
                     scope: loop_scope,
                 });
                 stack.push(Work::Condition {
                     node: condition,
                     entry: condition_entry,
-                    when_true: EdgeTarget {
-                        point: body_entry,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
-                    when_false: EdgeTarget {
-                        point: next.point,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_true: EdgeTarget::conditional_true(body_entry),
+                    when_false: EdgeTarget::conditional_false(next.point),
                     scope: loop_scope,
                 });
                 self.session.add_target_edge(builder, entry, EdgeTarget::normal(condition_entry))
@@ -7484,18 +7697,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         continue_target: condition_entry,
                         continue_edge_kind: ControlEdgeKind::Normal,
                     },
-                );
+                )?;
                 stack.push(Work::Condition {
                     node: condition,
                     entry: condition_entry,
-                    when_true: EdgeTarget {
-                        point: entry,
-                        kind: ControlEdgeKind::LoopBack,
-                    },
-                    when_false: EdgeTarget {
-                        point: next.point,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_true: EdgeTarget::loop_back(entry),
+                    when_false: EdgeTarget::conditional_false(next.point),
                     scope: loop_scope,
                 });
                 stack.push(Work::Statement {
@@ -7677,14 +7884,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     builder,
                     node,
                     entry,
-                    EdgeTarget {
-                        point: merge,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
-                    EdgeTarget {
-                        point: merge,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    EdgeTarget::conditional_true(merge),
+                    EdgeTarget::conditional_false(merge),
                     scope,
                     stack,
                 )
@@ -7755,14 +7956,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 stack.push(Work::Condition {
                     node: condition,
                     entry,
-                    when_true: EdgeTarget {
-                        point: consequence_entry,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
-                    when_false: EdgeTarget {
-                        point: alternative_entry,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_true: EdgeTarget::conditional_true(consequence_entry),
+                    when_false: EdgeTarget::conditional_false(alternative_entry),
                     scope,
                 });
                 Ok(())
@@ -7779,24 +7974,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 });
                 let (when_true, when_false) = match binary_operator(node) {
                     Some("&&") => (
-                        EdgeTarget {
-                            point: right_entry,
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
-                        EdgeTarget {
-                            point: next.point,
-                            kind: ControlEdgeKind::ConditionalFalse,
-                        },
+                        EdgeTarget::conditional_true(right_entry),
+                        EdgeTarget::conditional_false(next.point),
                     ),
                     Some("||" | "??") => (
-                        EdgeTarget {
-                            point: next.point,
-                            kind: ControlEdgeKind::ConditionalTrue,
-                        },
-                        EdgeTarget {
-                            point: right_entry,
-                            kind: ControlEdgeKind::ConditionalFalse,
-                        },
+                        EdgeTarget::conditional_true(next.point),
+                        EdgeTarget::conditional_false(right_entry),
                     ),
                     _ => unreachable!("guarded by short-circuit operator"),
                 };
@@ -7859,14 +8042,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 stack.push(Work::Condition {
                     node: left,
                     entry,
-                    when_true: EdgeTarget {
-                        point: next.point,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
-                    when_false: EdgeTarget {
-                        point: right_entry,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_true: EdgeTarget::conditional_true(next.point),
+                    when_false: EdgeTarget::conditional_false(right_entry),
                     scope,
                 });
                 Ok(())
@@ -7897,6 +8074,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     .find(|child| child.id() != condition.id())
                     .ok_or_else(|| missing_field(node, "binding"))?;
                 let binding_entry = self.session.add_node_point(builder, binding, Vec::new())?;
+                let result = self.expression_value(
+                    builder,
+                    node,
+                    expression_value_kind(self.prepared.source(), node),
+                )?;
+                self.session.add_gap_with_impacts_and_discharge(
+                    builder,
+                    binding_entry,
+                    SemanticGapSubject::Value(result),
+                    SemanticCapability::LocalFlow,
+                    SemanticGapImpacts::NONE,
+                    SemanticGapKind::Unsupported,
+                    SemanticGapDischarge::DataDependency,
+                    "conditional-access result is not modeled",
+                )?;
                 // The gap belongs to this access's own binding point. The
                 // entry is shared with an enclosing access when the grammar
                 // nests one inside another (`a?.b ?? c?.d` parses as
@@ -7919,14 +8111,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 stack.push(Work::Condition {
                     node: condition,
                     entry,
-                    when_true: EdgeTarget {
-                        point: binding_entry,
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
-                    when_false: EdgeTarget {
-                        point: next.point,
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    when_true: EdgeTarget::conditional_true(binding_entry),
+                    when_false: EdgeTarget::conditional_false(next.point),
                     scope,
                 });
                 Ok(())
@@ -8194,22 +8380,20 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 // C# evaluates operands left to right before the operator
                 // applies, so its fault and its user-code call follow them.
                 let operation = self.session.add_node_point(builder, node, Vec::new())?;
-                if node.kind() == "collection_expression" || array_initializer {
+                let array = self.array_initializer_plan(node);
+                // A `stackalloc` initializer builds no array object and
+                // stores nothing.
+                let unstored = match &array {
+                    Some(plan) => plan.gap,
+                    None => array_initializer.then_some("array elements are not stored"),
+                };
+                if let Some(message) = unstored {
                     let result = self.expression_value(
                         builder,
                         node,
                         expression_value_kind(self.prepared.source(), node),
                     )?;
-                    self.add_unstored_elements_gap(
-                        builder,
-                        operation,
-                        result,
-                        if array_initializer {
-                            "array elements are not stored"
-                        } else {
-                            "collection elements are not stored"
-                        },
-                    )?;
+                    self.add_unstored_elements_gap(builder, operation, result, message)?;
                 }
                 if assignment_gap {
                     self.session.record_gap(
@@ -8235,20 +8419,52 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     )?;
                 }
                 self.session.add_target_edge(builder, operation, next)?;
-                if node.kind() == "collection_expression" {
-                    self.schedule_array_collection_elements(
-                        builder, node, entry, &children, operation, scope, stack,
-                    )
-                } else {
-                    self.schedule_expressions(
+                let Some(plan) = array else {
+                    return self.schedule_expressions(
                         builder,
                         entry,
                         &children,
                         EdgeTarget::normal(operation),
                         scope,
                         stack,
-                    )
+                    );
+                };
+                let stored = match &plan.elements {
+                    Some(elements) => self.schedule_array_elements(
+                        builder,
+                        entry,
+                        elements,
+                        plan.element_type,
+                        operation,
+                        scope,
+                        stack,
+                    )?,
+                    None => {
+                        self.schedule_expressions(
+                            builder,
+                            entry,
+                            &children,
+                            EdgeTarget::normal(operation),
+                            scope,
+                            stack,
+                        )?;
+                        Vec::new()
+                    }
+                };
+                if plan.allocation {
+                    // Elements before the first spread sit at known ordinals.
+                    let stored = stored
+                        .into_iter()
+                        .map_while(|value| value)
+                        .collect::<Vec<_>>();
+                    let result = self.expression_value(
+                        builder,
+                        node,
+                        expression_value_kind(self.prepared.source(), node),
+                    )?;
+                    lower_array_initializer(self, builder, operation, result, &stored)?;
                 }
+                Ok(())
             }
             kind if is_runtime_leaf(kind) => self.session.add_target_edge(builder, entry, next),
             _ => self.unhandled_control_syntax(builder, node, entry, next),
@@ -8360,7 +8576,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target: test,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         let element_type = self.foreach_element_type_identity(iterable);
         if element_type.is_some() {
             self.implicit_abort_route(builder, node, test, scope, stack)?;
@@ -8400,14 +8616,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 "await foreach suspension and asynchronous disposal are not lowered",
             )?;
         }
-        self.session.add_target_edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: binding_entry,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, test, EdgeTarget::conditional_true(binding_entry))?;
         if binding.kind() == "identifier" {
             let name = node_text(self.prepared.source(), binding).expect("foreach identifier text");
             let target = self
@@ -8424,15 +8634,44 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 SemanticValueKind::LanguageDefined("csharp.foreach.element".into()),
             )?;
             // Match Java enhanced-for: collection, element, then the local write.
-            self.append_effect(
-                builder,
-                binding_entry,
-                SemanticEffect::ValueFlow {
-                    kind: ValueFlowKind::LanguageDefined,
-                    source,
-                    target: element,
-                },
-            )?;
+            if matches!(
+                self.expression_type_identity(iterable),
+                Some(CSharpTypeIdentity::Array { .. })
+            ) {
+                // An array iteration reads whichever element it is at, the
+                // wildcard cell that every element store also writes, so an
+                // element an initializer stored reaches the loop variable
+                // (#8685).
+                let location = self.session.add_memory_location(
+                    builder,
+                    binding_entry,
+                    MemoryLocationKind::Index {
+                        base: source,
+                        index: None,
+                        constant_index: None,
+                        identity: IndexedLocationIdentity::Element,
+                    },
+                )?;
+                self.append_effect(
+                    builder,
+                    binding_entry,
+                    SemanticEffect::MemoryLoad {
+                        kind: MemoryAccessKind::Index,
+                        location,
+                        result: element,
+                    },
+                )?;
+            } else {
+                self.append_effect(
+                    builder,
+                    binding_entry,
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::LanguageDefined,
+                        source,
+                        target: element,
+                    },
+                )?;
+            }
             self.append_effect(
                 builder,
                 binding_entry,
@@ -8477,23 +8716,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 "deconstructing foreach iteration variable is not lowered",
             )?;
         }
-        self.session.add_target_edge(
-            builder,
-            test,
-            EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, test, EdgeTarget::conditional_false(next.point))?;
         self.session
             .add_target_edge(builder, binding_entry, EdgeTarget::normal(body_entry))?;
         stack.push(Work::Statement {
             node: body,
             entry: body_entry,
-            next: EdgeTarget {
-                point: test,
-                kind: ControlEdgeKind::LoopBack,
-            },
+            next: EdgeTarget::loop_back(test),
             scope: loop_scope,
         });
         stack.push(Work::Expression {
@@ -8540,7 +8770,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 break_target: next.point,
                 break_edge_kind: next.kind,
             },
-        );
+        )?;
         let entries = sections
             .iter()
             .map(|section| self.session.add_node_point(builder, *section, Vec::new()))
@@ -8583,13 +8813,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 .find(|child| child.kind() != "when_clause" && is_pattern_syntax(child.kind()))
             {
                 self.pattern_operation_gaps(builder, dispatch, pattern)?;
-                self.establish_pattern_bindings(
-                    builder,
-                    pattern,
-                    value,
-                    input,
-                    EdgeTarget::normal(entries[index]),
-                )?
+                self.establish_pattern_bindings(builder, pattern, value, input, entries[index])?
             } else {
                 entries[index]
             };
@@ -8624,10 +8848,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.session.add_target_edge(
                 builder,
                 dispatch,
-                EdgeTarget {
-                    point: next.point,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                },
+                EdgeTarget::conditional_false(next.point),
             )?;
         }
         stack.push(Work::Expression {
@@ -8707,13 +8928,34 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             SemanticGapKind::Unsupported,
             "switch-expression pattern and when-clause selection require type refinement",
         )?;
+        // Every arm's pattern is attempted at dispatch, so its operations and
+        // their exceptions belong to dispatch too. IR validation allows one gap
+        // per scoped fact (#18662): name both exceptional causes in one gap.
+        let switch_failure =
+            "non-exhaustive switch-expression failure and filter exceptions are only bounded here";
+        let exceptional = if arms
+            .iter()
+            .any(|arm| pattern_runs_user_operations(switch_expression_arm_pattern(*arm)))
+        {
+            self.session.record_gap(
+                builder,
+                dispatch,
+                SemanticGapSubject::Point,
+                SemanticCapability::Calls,
+                SemanticGapKind::Unsupported,
+                PATTERN_OPERATIONS_GAP,
+            )?;
+            std::borrow::Cow::Owned(format!("{switch_failure}; {PATTERN_OPERATIONS_GAP}"))
+        } else {
+            std::borrow::Cow::Borrowed(switch_failure)
+        };
         self.session.record_gap(
             builder,
             dispatch,
             SemanticGapSubject::Point,
             SemanticCapability::ExceptionalControlFlow,
             SemanticGapKind::Unsupported,
-            "non-exhaustive switch-expression failure and filter exceptions are only bounded here",
+            &exceptional,
         )?;
 
         for arm in arms {
@@ -8723,18 +8965,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 value,
                 expression_value_kind(self.prepared.source(), value),
             )?;
-            let pattern = named_children(arm)
-                .into_iter()
-                .find(|child| child.kind() != "when_clause" && is_pattern_syntax(child.kind()))
-                .expect("switch-expression arm has a pattern");
-            self.pattern_operation_gaps(builder, dispatch, pattern)?;
-            let selected = self.establish_pattern_bindings(
-                builder,
-                pattern,
-                value,
-                input,
-                EdgeTarget::normal(arm_entry),
-            )?;
+            let pattern = switch_expression_arm_pattern(arm);
+            let selected =
+                self.establish_pattern_bindings(builder, pattern, value, input, arm_entry)?;
             self.session.add_target_edge(
                 builder,
                 dispatch,
@@ -8753,14 +8986,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             });
         }
         let unmatched = self.session.add_node_point(builder, node, Vec::new())?;
-        self.session.add_target_edge(
-            builder,
-            dispatch,
-            EdgeTarget {
-                point: unmatched,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, dispatch, EdgeTarget::exceptional(unmatched))?;
         self.abrupt(
             builder,
             unmatched,
@@ -8811,7 +9038,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 outer_scope: scope,
             });
             (
-                builder.push_scope(Some(scope), ScopeBinding::Cleanup { region }),
+                builder.push_scope(Some(scope), ScopeBinding::Cleanup { region })?,
                 Some(region),
             )
         } else {
@@ -8827,7 +9054,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             next.point
         };
         let normal_route = cleanup_region
-            .map(|region| builder.normal_cleanup_completion(region, normal_destination));
+            .map(|region| builder.normal_cleanup_completion(region, normal_destination))
+            .transpose()?;
 
         let catch_bodies = catches
             .iter()
@@ -8846,7 +9074,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 ScopeBinding::Handler {
                     entry: catch_entries[0],
                 },
-            )
+            )?
         } else {
             let dispatcher = self.session.add_node_point(builder, node, Vec::new())?;
             self.session.record_gap(
@@ -8871,10 +9099,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.session.add_target_edge(
                 builder,
                 dispatcher,
-                EdgeTarget {
-                    point: unmatched,
-                    kind: ControlEdgeKind::Exceptional,
-                },
+                EdgeTarget::exceptional(unmatched),
             )?;
             self.abrupt(
                 builder,
@@ -8887,7 +9112,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             builder.push_scope(
                 Some(cleanup_scope),
                 ScopeBinding::Handler { entry: dispatcher },
-            )
+            )?
         };
 
         for ((catch, catch_body), catch_entry) in
@@ -8997,7 +9222,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             body: CleanupBody::OpaqueMonitor(node),
             outer_scope: scope,
         });
-        let lock_scope = builder.push_scope(Some(scope), ScopeBinding::Cleanup { region });
+        let lock_scope = builder.push_scope(Some(scope), ScopeBinding::Cleanup { region })?;
         self.session.record_gap(
             builder,
             monitor,
@@ -9018,7 +9243,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .add_target_edge(builder, monitor, EdgeTarget::normal(body_entry))?;
         let cleanup_destination = self.session.cleanup_next_target(builder, node, next)?.point;
         let body_exit = self.session.add_node_point(builder, body, Vec::new())?;
-        let normal_route = builder.normal_cleanup_completion(region, cleanup_destination);
+        let normal_route = builder.normal_cleanup_completion(region, cleanup_destination)?;
         self.route(builder, body_exit, &normal_route, stack)?;
         stack.push(Work::Statement {
             node: body,
@@ -9132,7 +9357,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             body: cleanup_body,
             outer_scope: scope,
         });
-        let resource_scope = builder.push_scope(Some(scope), ScopeBinding::Cleanup { region });
+        let resource_scope = builder.push_scope(Some(scope), ScopeBinding::Cleanup { region })?;
         self.session.record_gap(
             builder,
             boundary,
@@ -9159,7 +9384,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             relay
         };
         let body_exit = self.session.add_node_point(builder, body, Vec::new())?;
-        let normal_route = builder.normal_cleanup_completion(region, cleanup_destination);
+        let normal_route = builder.normal_cleanup_completion(region, cleanup_destination)?;
         self.route(builder, body_exit, &normal_route, stack)?;
         stack.push(Work::Statement {
             node: body,
@@ -9193,14 +9418,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .add_allocation(builder, normal, result, AllocationKind::Object)?;
         self.session
             .add_target_edge(builder, entry, EdgeTarget::normal(normal))?;
-        self.session.add_target_edge(
-            builder,
-            entry,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, entry, EdgeTarget::exceptional(exceptional))?;
         self.session.add_target_edge(builder, normal, next)?;
         self.abrupt(
             builder,
@@ -9220,6 +9439,24 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         &self,
         node: Node<'tree>,
     ) -> Option<(ProcedureId, Vec<CSharpTypeIdentity>)> {
+        let (callable, arguments) = self.static_call_shape(node)?;
+        let mut identities = Vec::with_capacity(arguments.len());
+        for (argument, identity) in arguments {
+            if self.expression_type_identity(argument) != Some(identity) {
+                return None;
+            }
+            identities.push(identity);
+        }
+        Some((callable.procedure, identities))
+    }
+
+    fn static_call_shape(
+        &self,
+        node: Node<'tree>,
+    ) -> Option<(
+        &CSharpStaticCallable,
+        Vec<(Node<'tree>, CSharpTypeIdentity)>,
+    )> {
         let function = node.child_by_field_name("function")?;
         let (owner, name_node) = match function.kind() {
             "identifier" => (enclosing_type_node(node)?.start_byte(), function),
@@ -9301,12 +9538,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 return None;
             }
             let identity = callable.parameters[formal].1;
-            if self.expression_type_identity(first_argument_value(argument)?) != Some(identity) {
-                return None;
-            }
-            identities.push(identity);
+            identities.push((first_argument_value(argument)?, identity));
         }
-        Some((callable.procedure, identities))
+        Some((callable, identities))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9459,6 +9693,22 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         copied,
                     )?;
                     value = copied;
+                    // The copy's defining assignment precedes the slot stores
+                    // that fill it, so a whole-value read at that definition
+                    // sees an empty aggregate. Read the filled copy once more,
+                    // still before the invocation, and pass that value.
+                    if kind == TransferKind::AggregateCopy {
+                        let consumed =
+                            self.value(builder, argument_copy, SemanticValueKind::Temporary)?;
+                        self.emit_assignment_flow(
+                            builder,
+                            argument_copy,
+                            ValueFlowKind::Local,
+                            copied,
+                            consumed,
+                        )?;
+                        value = consumed;
+                    }
                 }
             }
             let semantic_argument = match csharp_call_argument_shape(argument) {
@@ -9521,14 +9771,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
         self.session
             .add_target_edge(builder, invoke, EdgeTarget::normal(normal))?;
-        self.session.add_target_edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
 
         if let Some(initializer) = object_initializer(node) {
             stack.push(Work::Expression {
@@ -9548,12 +9792,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             None,
             stack,
         )?;
-        self.session.add_dispatch_resolution_gaps(
+        self.session.add_callable_resolution_gaps_with_dispatch(
             builder,
             invoke,
             callee,
             call_site,
             &resolution,
+            if node.kind() == "constructor_initializer" {
+                constructor_chaining_dispatch()
+            } else {
+                CallTargetDispatch::Unspecified
+            },
+            "callable target requires whole-program dispatch refinement",
+            "call target requires whole-program dispatch refinement",
         )?;
 
         if !constructor && exact.is_none() {
@@ -9597,14 +9848,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             stack.push(Work::Condition {
                 node: condition,
                 entry,
-                when_true: EdgeTarget {
-                    point: conditional_entry,
-                    kind: ControlEdgeKind::ConditionalTrue,
-                },
-                when_false: EdgeTarget {
-                    point: next.point,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                },
+                when_true: EdgeTarget::conditional_true(conditional_entry),
+                when_false: EdgeTarget::conditional_false(next.point),
                 scope,
             });
             return Ok(());
@@ -9925,14 +10170,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 "implicit abort has no matching structured continuation".into(),
             ));
         };
-        self.session.add_target_edge(
-            builder,
-            operation,
-            EdgeTarget {
-                point: abort,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, operation, EdgeTarget::exceptional(abort))?;
         self.route(builder, abort, &route, stack)
     }
 
@@ -10025,48 +10264,178 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Ok(())
     }
 
+    /// The array a creation, a declarator initializer or an array-target
+    /// collection expression builds, or `None` for any other node (including
+    /// `stackalloc`, which builds no array object).
+    fn array_initializer_plan(&self, node: Node<'tree>) -> Option<ArrayInitializerPlan<'tree>> {
+        // A rectangular array (or one whose element type is not known) keeps
+        // the whole-value gap: its positions are not single ordinals, so it
+        // claims neither a fresh identity nor element stores, as before #8685.
+        const UNSTORED: ArrayInitializerPlan<'static> = ArrayInitializerPlan {
+            elements: None,
+            element_type: None,
+            allocation: false,
+            gap: Some("array elements are not stored"),
+        };
+        let rank_one_elements = |elements: Vec<Node<'tree>>, element_type| ArrayInitializerPlan {
+            elements: Some(
+                elements
+                    .into_iter()
+                    .map(|expression| ArrayElement {
+                        anchor: expression,
+                        expression: Some(expression),
+                    })
+                    .collect(),
+            ),
+            element_type,
+            allocation: true,
+            gap: None,
+        };
+        let element_of = |identity: CSharpTypeIdentity| match identity {
+            CSharpTypeIdentity::Array { element, rank: 1 } => {
+                Some(self.type_index.array_elements.borrow().keys[element])
+            }
+            _ => None,
+        };
+        match node.kind() {
+            "array_creation_expression" => {
+                let element = self
+                    .type_node_identity(node.child_by_field_name("type")?)
+                    .and_then(element_of);
+                let Some(initializer) = object_initializer(node) else {
+                    // A fresh one-dimensional array whose elements hold their
+                    // default values. A sized rectangular creation stays as
+                    // it was: no allocation and nothing to store.
+                    return element.is_some().then_some(ArrayInitializerPlan {
+                        elements: None,
+                        element_type: None,
+                        allocation: true,
+                        gap: None,
+                    });
+                };
+                Some(match element {
+                    Some(element) => rank_one_elements(named_children(initializer), Some(element)),
+                    None => UNSTORED,
+                })
+            }
+            "implicit_array_creation_expression" => {
+                let initializer = object_initializer(node)?;
+                let rank = 1 + node
+                    .children(&mut node.walk())
+                    .filter(|child| child.kind() == ",")
+                    .count();
+                if rank != 1 {
+                    return Some(UNSTORED);
+                }
+                let elements = named_children(initializer);
+                // The best common type of one type `T` is `T`. Any other mix
+                // may convert an element through a user-defined operator, so
+                // it names no destination and each element converts through
+                // the unknown conversion call.
+                let mut types = elements
+                    .iter()
+                    .map(|element| self.expression_type_identity(*element));
+                let common = types
+                    .next()
+                    .flatten()
+                    .filter(|first| types.all(|other| other == Some(*first)));
+                Some(rank_one_elements(elements, common))
+            }
+            "initializer_expression" if array_initializer_value(node) => {
+                let declared = node
+                    .parent()?
+                    .parent()?
+                    .child_by_field_name("type")
+                    .and_then(|ty| self.type_node_identity(ty))?;
+                let CSharpTypeIdentity::Array { .. } = declared else {
+                    return None;
+                };
+                Some(match element_of(declared) {
+                    Some(element) => rank_one_elements(named_children(node), Some(element)),
+                    None => UNSTORED,
+                })
+            }
+            "collection_expression" => {
+                let target = self.collection_target_type(node)?;
+                let CSharpTypeIdentity::Array { .. } = target else {
+                    return None;
+                };
+                let elements = runtime_expression_children(node)
+                    .into_iter()
+                    .map(|element| {
+                        let content = first_runtime_named_child(element)
+                            .expect("collection element has expression or spread content");
+                        ArrayElement {
+                            anchor: element,
+                            expression: (content.kind() != "spread_element").then(|| {
+                                first_runtime_named_child(content)
+                                    .expect("expression element has an expression")
+                            }),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let spread = elements.iter().any(|element| element.expression.is_none());
+                let element_type = element_of(target);
+                // `[]` may lower to a shared `Array.Empty<T>()` and `[..xs]`
+                // may be empty, so neither claims a fresh array identity. One
+                // expression element makes the array certainly fresh.
+                let allocation = element_type.is_some()
+                    && elements.iter().any(|element| element.expression.is_some());
+                Some(ArrayInitializerPlan {
+                    elements: Some(elements),
+                    element_type,
+                    allocation,
+                    // Past the first spread the positions are unknown.
+                    gap: (spread || element_type.is_none())
+                        .then_some("collection elements are not stored"),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluate an array initializer's elements left to right, converting
+    /// each expression element to the array's element type as an assignment
+    /// to an element would. Returns the converted value of every element, in
+    /// order, and `None` for a spread.
     #[allow(clippy::too_many_arguments)]
-    fn schedule_array_collection_elements(
+    fn schedule_array_elements(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
-        node: Node<'tree>,
         entry: ProgramPointId,
-        elements: &[Node<'tree>],
+        elements: &[ArrayElement<'tree>],
+        element_type: Option<CSharpTypeIdentity>,
         terminal: ProgramPointId,
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
-    ) -> Result<(), CSharpLoweringError> {
-        let Some(CSharpTypeIdentity::Array { element, .. }) = self.collection_target_type(node)
-        else {
-            unreachable!("array collection path requires an array target");
-        };
-        let element_type = self.type_index.array_elements.borrow().keys[element];
-        let spelling = self.type_index.inferred_spelling(element_type);
+    ) -> Result<Vec<Option<ValueId>>, CSharpLoweringError> {
+        let spelling = element_type.and_then(|ty| self.type_index.inferred_spelling(ty));
+        let mut converted_values = vec![None; elements.len()];
         let mut continuation = EdgeTarget::normal(terminal);
-        for element in elements.iter().rev() {
-            let content = first_runtime_named_child(*element)
-                .expect("collection element has expression or spread content");
-            if content.kind() != "spread_element" {
-                let expression = first_runtime_named_child(content)
-                    .expect("expression element has an expression");
-                let conversion = self.session.add_node_point(builder, *element, Vec::new())?;
+        for (index, element) in elements.iter().enumerate().rev() {
+            if let Some(expression) = element.expression {
+                let conversion =
+                    self.session
+                        .add_node_point(builder, element.anchor, Vec::new())?;
                 let source = self.expression_value(
                     builder,
                     expression,
                     expression_value_kind(self.prepared.source(), expression),
                 )?;
-                let converted =
-                    self.session
-                        .add_node_value(builder, *element, SemanticValueKind::Temporary)?;
+                let converted = self.session.add_node_value(
+                    builder,
+                    element.anchor,
+                    SemanticValueKind::Temporary,
+                )?;
                 let (normal, converted_result, decision) = self.decide_implicit_conversion(
                     builder,
                     conversion,
                     expression,
-                    *element,
+                    element.anchor,
                     scope,
                     source,
                     converted,
-                    Some(element_type),
+                    element_type,
                     spelling.as_deref(),
                     None,
                     None,
@@ -10084,17 +10453,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.session
                     .add_target_edge(builder, normal, continuation)?;
                 continuation = EdgeTarget::normal(conversion);
+                converted_values[index] = Some(converted);
             }
-            let element_entry = self.session.add_node_point(builder, *element, Vec::new())?;
+            let element_entry = self
+                .session
+                .add_node_point(builder, element.anchor, Vec::new())?;
             stack.push(Work::expression(
-                *element,
+                element.anchor,
                 element_entry,
                 continuation,
                 scope,
             ));
             continuation = EdgeTarget::normal(element_entry);
         }
-        self.session.add_target_edge(builder, entry, continuation)
+        self.session.add_target_edge(builder, entry, continuation)?;
+        Ok(converted_values)
     }
 
     fn collection_target_type(&self, node: Node<'tree>) -> Option<CSharpTypeIdentity> {
@@ -10151,7 +10524,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // Construction first with one Add per element covers the collection-initializer
         // order, and the last Add point covers the builder and span order, where one
         // call follows all the elements. So no consumer can conclude an order the
-        // target lacks.
+        // target lacks. The elements stay unstored in the collection's memory:
+        // an unresolved call's gap leaves its result open, not the memory it
+        // may write (`SemanticGapImpacts` for a call-site `Calls` gap is
+        // `VALUE`), so a read of the collection needs the partitioned gap.
         self.session.record_gap(
             builder,
             entry,
@@ -10163,17 +10539,51 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         self.implicit_abort_route(builder, node, entry, scope, stack)?;
         let mut continuation = next;
         for element in elements.into_iter().rev() {
+            // The element reaches the collection as the argument of an `Add`
+            // call whose target this file cannot resolve; a spread passes the
+            // enumerable it spreads. The call has the shape of any unresolved
+            // instance-method invocation, and its own exceptional edge and
+            // call-site gaps record that user code may run here.
+            let content = first_runtime_named_child(element)
+                .expect("collection element has expression or spread content");
+            let argument_node = first_runtime_named_child(content)
+                .expect("collection element content has an expression");
+            let argument = self.expression_value(
+                builder,
+                argument_node,
+                expression_value_kind(self.prepared.source(), argument_node),
+            )?;
             let add = self.session.add_node_point(builder, element, Vec::new())?;
+            let discarded =
+                self.session
+                    .add_node_value(builder, element, SemanticValueKind::Temporary)?;
+            let (normal, call_site) = self.emit_operator_call(
+                builder,
+                add,
+                element,
+                scope,
+                CallableTargetResolution::Unknown,
+                Some(result),
+                vec![SemanticCallArgument::direct(
+                    argument,
+                    ArgumentDomain::Positional,
+                )]
+                .into_boxed_slice(),
+                discarded,
+                "collection Add callee is unknown",
+                "collection Add call target is unknown",
+                stack,
+            )?;
             self.session.record_gap(
                 builder,
                 add,
-                SemanticGapSubject::Point,
-                SemanticCapability::Calls,
+                SemanticGapSubject::CallSite(call_site),
+                SemanticCapability::DynamicDispatch,
                 SemanticGapKind::Unknown,
-                "collection Add may invoke user code",
+                "collection Add may select a virtual member or extension target; dispatch requires type refinement",
             )?;
-            self.implicit_abort_route(builder, element, add, scope, stack)?;
-            self.session.add_target_edge(builder, add, continuation)?;
+            self.session
+                .add_target_edge(builder, normal, continuation)?;
             let element_entry = self.session.add_node_point(builder, element, Vec::new())?;
             stack.push(Work::expression(
                 element,
@@ -10195,7 +10605,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         label: Option<&str>,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), CSharpLoweringError> {
-        let Some(route) = builder.resolve_completion(scope, &CompletionRequest::new(kind, label))
+        let Some(route) =
+            builder.resolve_completion(scope, &CompletionRequest::new(kind, label))?
         else {
             if matches!(
                 kind,
@@ -11061,25 +11472,25 @@ fn csharp_numeric_literal_type(source: &str, node: Node<'_>) -> Option<CSharpPre
             _ => Double,
         });
     }
-    let normalized = text.replace('_', "").to_ascii_lowercase();
-    let digits = normalized.trim_end_matches(['u', 'l']);
-    let suffix = &normalized[digits.len()..];
-    let value = if let Some(hex) = digits.strip_prefix("0x") {
-        u64::from_str_radix(hex, 16).ok()?
-    } else if let Some(binary) = digits.strip_prefix("0b") {
-        u64::from_str_radix(binary, 2).ok()?
-    } else {
-        csharp_integer_literal_value(source, node)
-            .and_then(|value| u64::try_from(value).ok())
-            .or_else(|| digits.parse::<u64>().ok())?
-    };
-    match suffix {
-        "" if value <= i32::MAX as u64 => Some(Int),
-        "" | "u" if value <= u32::MAX as u64 => Some(UInt),
-        "" | "l" if value <= i64::MAX as u64 => Some(Long),
-        "" | "u" | "l" | "ul" | "lu" => Some(ULong),
-        _ => None,
+    let (value, suffix) = super::call_conversion::decode_integer_literal(text)?;
+    Some(match suffix {
+        "" if value <= i32::MAX as u64 => Int,
+        "" | "u" if value <= u32::MAX as u64 => UInt,
+        "" | "l" if value <= i64::MAX as u64 => Long,
+        _ => ULong,
+    })
+}
+
+/// The value of a constant array subscript: an integer literal in any
+/// spelling C# allows (`1`, `0x1`, `0b1`, `1_0`, `1u`, `1L`). Element
+/// locations are keyed by this value, so `values[1]` and `values[0x1]`
+/// address one element. Any other subscript, constant or not, has no value
+/// here and leaves its access unresolved.
+fn constant_subscript_value(source: &str, node: Node<'_>) -> Option<u64> {
+    if node.kind() != "integer_literal" {
+        return None;
     }
+    super::call_conversion::decode_integer_literal(node_text(source, node)?).map(|(value, _)| value)
 }
 
 fn csharp_integer_literal_value(source: &str, node: Node<'_>) -> Option<i64> {
@@ -11363,6 +11774,33 @@ fn switch_section_children(section: Node<'_>) -> (Vec<Node<'_>>, Vec<Node<'_>>) 
         }
     }
     (control, statements)
+}
+
+const PATTERN_OPERATIONS_GAP: &str =
+    "recursive, positional and list pattern operations and their exceptions are not lowered";
+
+/// Simple type and var tests run no user conversions. Recursive and list
+/// patterns can invoke getters, Deconstruct or indexers; they keep an open
+/// operation boundary until those operations are lowered. Untyped positional
+/// patterns with constant elements parse as a constant pattern whose direct
+/// child is a tuple expression; a tuple cannot itself be a C# constant.
+fn pattern_runs_user_operations(pattern: Node<'_>) -> bool {
+    brokk_bifrost_core::analyzer::tree_walk::subtree_contains(pattern, |node| {
+        matches!(
+            node.kind(),
+            "recursive_pattern" | "list_pattern" | "parenthesized_variable_designation"
+        ) || (node.kind() == "constant_pattern"
+            && named_children(node)
+                .iter()
+                .any(|child| child.kind() == "tuple_expression"))
+    })
+}
+
+fn switch_expression_arm_pattern(arm: Node<'_>) -> Node<'_> {
+    named_children(arm)
+        .into_iter()
+        .find(|child| child.kind() != "when_clause" && is_pattern_syntax(child.kind()))
+        .expect("switch-expression arm has a pattern")
 }
 
 fn switch_expression_arm_value(arm: Node<'_>) -> Option<Node<'_>> {
@@ -11803,6 +12241,80 @@ mod primary_handoff_tests {
     use std::sync::Arc;
 
     #[test]
+    fn structural_index_refusal_stops_csharp_lowering() {
+        let source = format!(
+            "class C {{ static void Run(int a) {{ {} }} }}",
+            "a = a + 1; ".repeat(100)
+        );
+        let file = ProjectFile::new(std::env::temp_dir(), "Standalone.cs");
+        let tree = brokk_bifrost_csharp::preprocessor::parse_csharp(&source).unwrap();
+        let prepared = PreparedSyntaxTree::new(
+            PreparedSyntaxSource::Exact(Arc::from(source.as_str())),
+            tree,
+            vec![0],
+            LanguageDialect::for_path(Language::CSharp, file.rel_path()),
+            PreparedSourceOrigin::Disk,
+        )
+        .with_preprocessor(Some(Arc::new(
+            brokk_bifrost_csharp::preprocessor::scan_preprocessor(&source),
+        )));
+        let cancellation = CancellationToken::default();
+        let index_work = match StructuralNodeIndex::for_source(
+            &brokk_bifrost_csharp::structural::CSHARP_STRUCTURAL_SPEC,
+            &prepared,
+            usize::MAX,
+            &SemanticBudget::producer(),
+            &cancellation,
+        )
+        .unwrap()
+        {
+            StructuralNodeIndexOutcome::Complete { work_items, .. } => work_items,
+            _ => panic!("fixture index must complete"),
+        };
+        let mut limits = SemanticBudget::default().limits();
+        limits.nested_entries = index_work - 1;
+        let limited = SemanticBudget::new(limits).unwrap();
+        let primary =
+            brokk_bifrost_csharp::declarations::parse_csharp_file(&file, &source, prepared.tree());
+        let inventory = enumerate_procedures(
+            &file,
+            &prepared,
+            &primary,
+            &SemanticBudget::producer(),
+            &cancellation,
+        )
+        .unwrap();
+        let ProcedureEnumeration::Complete { initial_work, .. } = inventory else {
+            panic!("fixture inventory must complete")
+        };
+        assert!(
+            initial_work.nested_entries < index_work,
+            "inventory {} must fit below index {}",
+            initial_work.nested_entries,
+            index_work
+        );
+        assert!(
+            matches!(
+                enumerate_procedures(&file, &prepared, &primary, &limited, &cancellation).unwrap(),
+                ProcedureEnumeration::Complete { .. }
+            ),
+            "inventory must fit before the structural refusal"
+        );
+        let outcome = CSharpSemanticLowerer
+            .lower(
+                &file,
+                &prepared,
+                &limited,
+                &cancellation,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, SemanticOutcome::ExceededBudget { partial: None, exceeded, .. } if exceeded.dimension() == brokk_bifrost_analysis::analyzer::semantic::SemanticBudgetDimension::NestedEntries)
+        );
+    }
+
+    #[test]
     fn standalone_csharp_lowering_admits_source_before_primary_construction() {
         let source = "class C { static int Run() { return 1; } }";
         let file = ProjectFile::new(std::env::temp_dir(), "Standalone.cs");
@@ -11813,8 +12325,10 @@ mod primary_handoff_tests {
             vec![0],
             LanguageDialect::for_path(Language::CSharp, file.rel_path()),
             PreparedSourceOrigin::Disk,
-            None,
-        );
+        )
+        .with_preprocessor(Some(Arc::new(
+            brokk_bifrost_csharp::preprocessor::scan_preprocessor(source),
+        )));
         let cancellation = CancellationToken::new();
         let result = CSharpSemanticLowerer
             .lower(
@@ -11856,6 +12370,58 @@ mod tests {
     use brokk_bifrost_core::text_utils::compute_line_starts;
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::Arc;
+
+    /// The shared array-initializer cap holds for C#: an over-cap initializer
+    /// still allocates its array and stores the first elements, and the rest
+    /// is one write gap on the array (#8685; Java has the same test).
+    #[test]
+    fn array_initializer_past_the_element_cap_stores_the_cap_and_leaves_a_write_gap() {
+        let elements = (0..=ARRAY_INITIALIZER_ELEMENT_CAP)
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = format!("class C {{ static void F() {{ int[] table = {{ {elements} }}; }} }}");
+        let procedures = lower(&source);
+        let [procedure] = procedures.as_slice() else {
+            panic!("one procedure");
+        };
+        let [allocation] = procedure.allocations.as_slice() else {
+            panic!("one allocation: {:?}", procedure.allocations);
+        };
+        assert_eq!(allocation.kind, AllocationKind::Array);
+        let stores = procedure
+            .points
+            .iter()
+            .flat_map(|point| point.events.iter())
+            .filter(|event| {
+                matches!(
+                    event.effect,
+                    SemanticEffect::MemoryStore {
+                        kind: MemoryAccessKind::Index,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(stores, ARRAY_INITIALIZER_ELEMENT_CAP);
+        let caps = procedure
+            .gaps
+            .iter()
+            .filter(|gap| {
+                &*gap.detail
+                    == "array initializer elements past the per-initializer cap are not stored"
+            })
+            .collect::<Vec<_>>();
+        let [gap] = caps.as_slice() else {
+            panic!("one cap gap: {:?}", procedure.gaps);
+        };
+        assert_eq!(gap.subject, SemanticGapSubject::Value(allocation.result));
+        assert_eq!(gap.capability, SemanticCapability::IndexMemory);
+        assert_eq!(
+            gap.impacts,
+            SemanticGapImpacts::single(SemanticGapImpact::HeapWrite)
+        );
+    }
 
     #[test]
     #[hardwon("#8785: pattern binders must be established only after a successful match")]
@@ -11913,6 +12479,186 @@ mod tests {
                             .map(|edge| edge.target_point),
                     );
                 }
+            }
+        }
+    }
+
+    /// #16612: the binding point after a successful pattern match has exactly
+    /// one outgoing edge. The selected edge's guard fact covers the edge into
+    /// the point, so the continuation is `Normal`; a conditional continuation
+    /// is the fact-less conditional edge guarded paths reported as a gap.
+    #[test]
+    #[hardwon(
+        "#16612: a C# `is` pattern with bindings left a fact-less conditional edge after the binding point"
+    )]
+    fn pattern_binding_point_continues_with_a_normal_edge() {
+        for (form, source) in [
+            (
+                "if",
+                "class C { static void F(object o) { if (o is string s) { } } }",
+            ),
+            (
+                "negated wrapper",
+                "class C { static void F(object o) { if (!(o is string s)) { } } }",
+            ),
+            (
+                "negated pattern",
+                "class C { static void F(object o) { if (o is not string s) { } } }",
+            ),
+            (
+                "property pattern",
+                "class C { string Text = \"\"; static void F(object o) { if (o is C { Text: var t }) { } } }",
+            ),
+            (
+                "nested type pattern",
+                "class C { string Text = \"\"; static void F(object o) { if (o is C { Text: string t }) { } } }",
+            ),
+            (
+                "conjunction",
+                "class C { static void F(object o) { if (o is string s && s.Length > 0) { } } }",
+            ),
+            (
+                "disjunction",
+                "class C { static void F(object o) { if (o is string s || s.Length > 0) { } } }",
+            ),
+            (
+                "while",
+                "class C { static void F(object o) { while (o is string s) { } } }",
+            ),
+            (
+                "switch statement",
+                "class C { static void F(object o) { switch (o) { case string s: break; } } }",
+            ),
+            (
+                "switch expression",
+                "class C { static int F(object o) { return o switch { string s => s.Length, _ => 0 }; } }",
+            ),
+        ] {
+            let procedures = lower(source);
+            let [procedure] = procedures.as_slice() else {
+                panic!("one procedure for the {form} form: {procedures:#?}");
+            };
+            let locals = procedure
+                .values
+                .iter()
+                .filter(|value| value.kind == SemanticValueKind::Local)
+                .collect::<Vec<_>>();
+            let [local] = locals.as_slice() else {
+                panic!("one pattern local for the {form} form: {locals:#?}");
+            };
+            let writes = procedure.points.iter().filter(|point| point.events.iter().any(|event| matches!(event.effect, SemanticEffect::Assignment { target, .. } if target == local.id))).collect::<Vec<_>>();
+            let [write] = writes.as_slice() else {
+                panic!("one establishment for the {form} form: {writes:#?}");
+            };
+            let incoming = procedure
+                .control_edges
+                .iter()
+                .filter(|edge| edge.target_point == write.id)
+                .collect::<Vec<_>>();
+            let [selected] = incoming.as_slice() else {
+                panic!("one selected predecessor for the {form} form: {incoming:#?}");
+            };
+            let switch_form = matches!(form, "switch statement" | "switch expression");
+            let expected_incoming = switch_form.then_some(ControlEdgeKind::SwitchCase);
+            if let Some(expected) = expected_incoming {
+                assert_eq!(selected.kind, expected, "{form}");
+            } else {
+                assert!(
+                    matches!(
+                        selected.kind,
+                        ControlEdgeKind::ConditionalTrue | ControlEdgeKind::ConditionalFalse
+                    ),
+                    "{form}: {selected:#?}"
+                );
+                assert!(
+                    procedure.guard_facts.iter().any(|guard| {
+                        guard.point == selected.source_point
+                            && [guard.true_arm, guard.false_arm]
+                                .into_iter()
+                                .flatten()
+                                .any(|arm| arm.target_point == write.id)
+                    }),
+                    "{form}: the selected edge has a guard fact: {:#?}",
+                    procedure.guard_facts
+                );
+            }
+            let outgoing = procedure
+                .control_edges
+                .iter()
+                .filter(|edge| edge.source_point == write.id)
+                .collect::<Vec<_>>();
+            let [continuation] = outgoing.as_slice() else {
+                panic!("one continuation for the {form} form: {outgoing:#?}");
+            };
+            assert_eq!(
+                continuation.kind,
+                ControlEdgeKind::Normal,
+                "{form}: the binding point continues normally: {source}"
+            );
+            if switch_form {
+                // C# publishes no switch facts, so its dispatch edges are a
+                // separate coverage gap and not this binding-point shape.
+                continue;
+            }
+            // The guarded-path reader reports every conditional edge that no
+            // guard fact names as an unlocated gap. Keep the invariant here
+            // so a later lowering change cannot reintroduce one.
+            let covered: HashSet<_> = procedure
+                .guard_facts
+                .iter()
+                .flat_map(|guard| {
+                    [guard.true_arm, guard.false_arm]
+                        .into_iter()
+                        .flatten()
+                        .map(move |arm| (guard.point, arm.target_point, arm.kind))
+                })
+                .collect();
+            for edge in procedure.control_edges.iter().filter(|edge| {
+                matches!(
+                    edge.kind,
+                    ControlEdgeKind::ConditionalTrue | ControlEdgeKind::ConditionalFalse
+                )
+            }) {
+                assert!(
+                    covered.contains(&(edge.source_point, edge.target_point, edge.kind)),
+                    "{form}: a conditional edge has no guard fact: {edge:#?}"
+                );
+            }
+        }
+
+        // A real two-way `is` decision keeps both guard arms, with or without
+        // bindings. Only the binding point's continuation becomes normal.
+        for (form, condition) in [
+            ("bound two-way", "o is string s"),
+            ("unbound two-way", "o is string"),
+        ] {
+            let source = format!(
+                "class C {{ static void F(object o) {{ if ({condition}) {{ }} else {{ }} }} }}"
+            );
+            let procedures = lower(&source);
+            let [procedure] = procedures.as_slice() else {
+                panic!("one procedure for the {form} form: {procedures:#?}");
+            };
+            let [guard] = procedure.guard_facts.as_slice() else {
+                panic!(
+                    "one guard for the {form} form: {:#?}",
+                    procedure.guard_facts
+                );
+            };
+            let true_arm = guard.true_arm.expect("the two-way decision has a true arm");
+            let false_arm = guard
+                .false_arm
+                .expect("the two-way decision has a false arm");
+            assert_ne!(true_arm.target_point, false_arm.target_point, "{form}");
+            for arm in [true_arm, false_arm] {
+                assert!(
+                    procedure.control_edges.iter().any(|edge| {
+                        edge.source_point == guard.point
+                            && edge.target_point == arm.target_point
+                            && edge.kind == arm.kind
+                    }),
+                    "{form}: the guard arm names its edge: {arm:?}"
+                );
             }
         }
     }
@@ -12132,8 +12878,10 @@ mod tests {
             compute_line_starts(source),
             LanguageDialect::Standard(Language::CSharp),
             PreparedSourceOrigin::Disk,
-            None,
         )
+        .with_preprocessor(Some(Arc::new(
+            brokk_bifrost_csharp::preprocessor::scan_preprocessor(source),
+        )))
     }
 
     #[test]
@@ -12310,7 +13058,20 @@ mod tests {
             .iter()
             .find(|call| !call.arguments.is_empty())
             .unwrap();
-        let copied = call.arguments[0].value;
+        let argument = call.arguments[0].value;
+        let copied = run
+            .points
+            .iter()
+            .flat_map(|point| &point.events)
+            .find_map(|event| match event.effect {
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::Local,
+                    source,
+                    target,
+                } if target == argument => Some(source),
+                _ => None,
+            })
+            .expect("the argument reads the copy at invocation");
         assert!(run.points.iter().flat_map(|point| &point.events).any(|event| matches!(event.effect,
             SemanticEffect::ValueFlow { kind: ValueFlowKind::Transfer(transfer), source, target }
             if transfer.kind == TransferKind::AggregateCopy && target == copied && source != target
@@ -12607,6 +13368,169 @@ mod tests {
         assert_eq!(gapped, ["r++"].into_iter().collect(), "{:?}", run.gaps);
     }
 
+    #[test]
+    #[hardwon("#18913: untyped positional patterns omitted user operation gaps")]
+    fn untyped_positional_pattern_operations_are_gapped() {
+        let source = r#"class C {
+            static int Expr(object x) => x switch { (1, 2) => 1, _ => 0 };
+            static bool Is(object x) => x is (1, 2);
+            static object BinderVar(object x) { if (x is (var a, var b)) return a; return null; }
+            static object BinderTyped(object x) { if (x is (int a, _)) return a; return null; }
+            static int Statement(object x) { switch (x) { case (1, 2): return 1; default: return 0; } }
+            static int Constant(object x) => x switch { 1 => 1, _ => 0 };
+            static bool Discard(object x) => x is _;
+            static bool Var(object x) => x is var y;
+            static bool Parenthesized(object x) => x is (1);
+            static bool Relational(object x) => x is > (1 + 2);
+        }"#;
+        let project = crate::inline_project::InlineTestProject::with_language(Language::CSharp)
+            .file("Fixture.cs", source)
+            .build();
+        let workspace = project
+            .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("Fixture.cs"),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("C# semantic materialization")
+            .available_value()
+            .cloned()
+            .expect("the artifact passes IR validation");
+        for name in [
+            "Expr",
+            "Is",
+            "Statement",
+            "Constant",
+            "Discard",
+            "Var",
+            "Parenthesized",
+            "Relational",
+        ] {
+            let procedure = artifact
+                .procedures()
+                .iter()
+                .find(|p| {
+                    p.locator()
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|s| s.name())
+                        == Some(name)
+                })
+                .unwrap();
+            let gaps = procedure
+                .gaps()
+                .iter()
+                .filter(|g| g.detail.contains(PATTERN_OPERATIONS_GAP))
+                .collect::<Vec<_>>();
+            if ["Expr", "Is", "Statement"].contains(&name) {
+                assert_eq!(gaps.len(), 2, "{name}: {gaps:?}");
+                assert_eq!(gaps[0].point, gaps[1].point, "{name}");
+                for capability in [
+                    SemanticCapability::Calls,
+                    SemanticCapability::ExceptionalControlFlow,
+                ] {
+                    assert_eq!(
+                        gaps.iter()
+                            .filter(|g| g.capability == capability
+                                && g.subject == SemanticGapSubject::Point)
+                            .count(),
+                        1,
+                        "{name}: {gaps:?}"
+                    );
+                }
+                if name == "Expr" {
+                    assert!(
+                        gaps.iter().any(|g| g
+                            .detail
+                            .starts_with("non-exhaustive switch-expression failure")),
+                        "{gaps:?}"
+                    );
+                    assert!(procedure.gaps().iter().any(|g| {
+                        g.point == gaps[0].point
+                            && g.detail
+                                .contains("switch-expression pattern and when-clause selection")
+                    }));
+                } else {
+                    assert!(gaps.iter().all(|g| &*g.detail == PATTERN_OPERATIONS_GAP));
+                }
+            } else {
+                assert!(gaps.is_empty(), "{name}: {gaps:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#18662: switch expression pattern operations duplicated the dispatch exception gap")]
+    fn switch_expression_pattern_gaps_validate_at_dispatch() {
+        let source = r#"class C {
+            static int Property(string x) => x switch { { Length: > 0 } => 1, _ => 0 };
+            static int Positional(object x) => x switch { (int first, var second) => 1, _ => 0 };
+            static int List(int[] x) => x switch { [1, ..] => 1, _ => 0 };
+            static int Two(string x) => x switch { { Length: 1 } => 1, { Length: 2 } => 2, _ => 0 };
+        }"#;
+        let project = crate::inline_project::InlineTestProject::with_language(Language::CSharp)
+            .file("Fixture.cs", source)
+            .build();
+        let workspace = project
+            .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("Fixture.cs"),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("C# semantic materialization")
+            .available_value()
+            .cloned()
+            .expect("the artifact passes IR validation");
+        for name in ["Property", "Positional", "List", "Two"] {
+            let procedure = artifact
+                .procedures()
+                .iter()
+                .find(|p| {
+                    p.locator()
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|s| s.name())
+                        == Some(name)
+                })
+                .unwrap();
+            let dispatch = procedure.gaps().iter().find(|gap| {
+                &*gap.detail == "switch-expression pattern and when-clause selection require type refinement"
+            }).expect("switch dispatch gap").point;
+            for (capability, detail) in [
+                (
+                    SemanticCapability::ExceptionalControlFlow,
+                    format!(
+                        "non-exhaustive switch-expression failure and filter exceptions are only bounded here; {PATTERN_OPERATIONS_GAP}"
+                    ),
+                ),
+                (
+                    SemanticCapability::Calls,
+                    PATTERN_OPERATIONS_GAP.to_string(),
+                ),
+            ] {
+                let gaps = procedure
+                    .gaps()
+                    .iter()
+                    .filter(|gap| {
+                        gap.point == dispatch
+                            && gap.subject == SemanticGapSubject::Point
+                            && gap.capability == capability
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(gaps.len(), 1, "{name}: {gaps:?}");
+                assert_eq!(&*gaps[0].detail, detail, "{name}");
+            }
+        }
+    }
+
     /// A conditional access nested inside another shares its entry point:
     /// `a?.b?.c` nests directly, and the grammar parses `a?.b ?? c?.d` as
     /// `(a?.b ?? c)?.d`. Each access publishes its own gap at its own binding
@@ -12657,5 +13581,57 @@ mod tests {
             let distinct = gaps.iter().collect::<std::collections::HashSet<_>>();
             assert_eq!(distinct.len(), accesses, "{name}: {gaps:?}");
         }
+        for procedure in lower(source) {
+            assert!(
+                procedure.strict_temporary_census().is_empty(),
+                "{:?}: {:?}",
+                procedure.locator,
+                procedure.strict_temporary_census()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod structural_dependency_tests {
+    use super::*;
+
+    #[test]
+    fn csharp_plain_and_trial_identity_follow_their_format() {
+        let legacy = DependencyFingerprint::hash_bytes(b"no-intrafile-dependencies");
+        let base = StructuralFormatIdentity::new(61, None);
+        let a = StructuralFormatIdentity::new(61, Some([1; 32]));
+        for trial in [false, true] {
+            let before = csharp_identity_for_format(trial, base);
+            let after = csharp_identity_for_format(trial, a);
+            let config = if trial {
+                b"csharp-intrafile-execution-defaults-v1-native-trial".as_slice()
+            } else {
+                b"csharp-intrafile-execution-defaults-v1".as_slice()
+            };
+            let old =
+                SemanticAdapterIdentity::for_adapter("csharp", adapter_version(), config, legacy);
+            assert_eq!(before.adapter, old.adapter);
+            assert_eq!(before.configuration, old.configuration);
+            assert_eq!(before.dependencies, old.dependencies);
+            assert_eq!(before.adapter, after.adapter);
+            assert_eq!(before.configuration, after.configuration);
+            assert_ne!(after.dependencies, legacy);
+            assert_ne!(
+                legacy,
+                csharp_identity_for_format(trial, StructuralFormatIdentity::new(62, None))
+                    .dependencies
+            );
+            let lowerer = CSharpSemanticLowerer { trial };
+            assert_eq!(
+                lowerer.identity().dependencies,
+                csharp_identity_for_format(trial, structural_format_identity(Language::CSharp))
+                    .dependencies
+            );
+        }
+        assert_ne!(
+            csharp_identity_for_format(false, base).configuration,
+            csharp_identity_for_format(true, base).configuration
+        );
     }
 }

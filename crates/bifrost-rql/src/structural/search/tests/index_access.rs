@@ -2,6 +2,209 @@ use super::*;
 use brokk_bifrost_test_macros::hardwon;
 
 #[test]
+#[hardwon("e386d5c8ca59: an unavailable Rust import source was reported as unsupported")]
+fn pending_rust_import_source_is_not_unsupported() {
+    let root = tempfile::tempdir().unwrap();
+    let file = ProjectFile::new(root.path().to_path_buf(), "src/lib.rs");
+    let graph = RequestLocalDirectImportGraph::from_files(vec![file.clone()]);
+    let access = DirectImportAccess::RequestLocal(&graph);
+    assert!(matches!(
+        access.imports_of(&file),
+        ImportSourceRead::Incomplete
+    ));
+    assert!(access.unsupported_languages().is_empty());
+}
+
+#[test]
+fn shared_trace_pair_dependencies_are_rebound_before_their_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = ProjectFile::new(root.clone(), "app.ts");
+    file.write("function target() {}\n").unwrap();
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        Arc::new(TestProject::new(root, Language::TypeScript)),
+        AnalyzerConfig::default(),
+    )
+    .unwrap();
+    let query =
+        CodeQuery::from_json(&json!({"match": {"kind": "function", "name": "target"}})).unwrap();
+    let provider = workspace
+        .analyzer()
+        .structural_fact_providers()
+        .into_iter()
+        .find(|provider| provider.structural_language() == Language::TypeScript)
+        .unwrap();
+    let facts = provider.structural_facts(&file).unwrap();
+    let fact_match = super::super::super::matcher::match_query(query.seed().unwrap(), &facts, 1)
+        .into_iter()
+        .next()
+        .unwrap();
+    let seed = Arc::new(SeedMatch {
+        language: Language::TypeScript,
+        native_producer: None,
+        file: file.clone(),
+        facts,
+        fact_match,
+        python_import: None,
+        memory: Default::default(),
+    });
+    let row = |value, traces| PipelineRow {
+        call_path_evidence: None,
+        value,
+        traces,
+        provenance_truncated: false,
+        row_projection: Vec::new(),
+        tracked_bytes: 0,
+    };
+    let wrap = |pair| CrossDomainValue::Correlated {
+        pair,
+        key: String::new(),
+        binding: cross_domain::CrossDomainBinding::Unique,
+    };
+    let trace = |steps| PipelineTrace {
+        window_order: None,
+        branch: Vec::new(),
+        seed: seed.clone(),
+        steps,
+        tracked_bytes: 0,
+    };
+    let inner = BudgetedArc::new_untracked(PipelinePair {
+        left: row(PipelineValue::File(file.clone()), Vec::new()),
+        right: row(PipelineValue::File(file.clone()), Vec::new()),
+    });
+    let inner_step = BudgetedArc::new_untracked(PipelineTraceStep {
+        op: Box::new(QueryStep::FileOf),
+        value: PipelineTraceValue::CrossDomain(Box::new(wrap(inner))),
+        via: None,
+    });
+    let shared_node = BudgetedArc::new_untracked(PipelineTraceStepNode {
+        parent: None,
+        step: inner_step,
+        len: 1,
+    });
+    let outer = BudgetedArc::new_untracked(PipelinePair {
+        left: row(PipelineValue::File(file.clone()), Vec::new()),
+        right: row(
+            PipelineValue::File(file.clone()),
+            vec![trace(Some(shared_node.clone()))],
+        ),
+    });
+    let outer_step = BudgetedArc::new_untracked(PipelineTraceStep {
+        op: Box::new(QueryStep::FileOf),
+        value: PipelineTraceValue::CrossDomain(Box::new(wrap(outer))),
+        via: None,
+    });
+    let tail = BudgetedArc::new_untracked(PipelineTraceStepNode {
+        parent: Some(shared_node),
+        step: outer_step,
+        len: 2,
+    });
+    let input = vec![vec![row(
+        PipelineValue::File(file),
+        vec![trace(Some(tail))],
+    )]];
+    let budget = ExecutionMemoryBudget::unlimited();
+    let (bound, _reservation) =
+        super::super::units::bind_pipeline_rows_to_budget(&input, &budget).unwrap();
+    let tail = bound[0][0].traces[0].steps.as_ref().unwrap();
+    let PipelineTraceValue::CrossDomain(outer) = &tail.step.value else {
+        panic!("outer pair")
+    };
+    let CrossDomainValue::Correlated { pair: outer, .. } = outer.as_ref() else {
+        panic!("outer pair")
+    };
+    let nested = outer.right.traces[0].steps.as_ref().unwrap();
+    assert!(std::ptr::eq(
+        nested.as_ref(),
+        tail.parent.as_ref().unwrap().as_ref()
+    ));
+
+    // Rebinding repeated rows must stop at the shared prefix rather than
+    // rediscovering the pairs or walking the prefix for every row.
+    let repeated = vec![input[0][0].clone(); 32];
+    assert_eq!(
+        super::super::units::rebind_work_for_test(&repeated),
+        (34, 2)
+    );
+    let mut probe = SemanticArtifactProbe::new();
+    assert!(!probe.row(&repeated[0]));
+    let counts = probe.walk.as_ref().unwrap().visited_counts();
+    for row in &repeated[1..] {
+        assert!(!probe.row(row));
+    }
+    assert_eq!(probe.walk.as_ref().unwrap().visited_counts(), counts);
+
+    // Ordinary operands use the original trace rebinder and pin scan, with no
+    // pair discovery or allocated pair walker.
+    let step = BudgetedArc::new_untracked(PipelineTraceStep {
+        op: Box::new(QueryStep::FileOf),
+        value: PipelineTraceValue::File(seed.file.clone()),
+        via: None,
+    });
+    let mut tail = None;
+    for len in 1..=16 {
+        tail = Some(BudgetedArc::new_untracked(PipelineTraceStepNode {
+            parent: tail,
+            step: step.clone(),
+            len,
+        }));
+    }
+    let ordinary = vec![row(PipelineValue::File(seed.file.clone()), vec![trace(tail)]); 32];
+    assert_eq!(
+        super::super::units::rebind_work_for_test(&ordinary),
+        (47, 0)
+    );
+    let witness = PipelineValue::CrossDomain(Box::new(CrossDomainValue::CodeWitness(Box::new(
+        PipelineValue::File(seed.file.clone()),
+    ))));
+    let witness_trace = PipelineTraceValue::CrossDomain(Box::new(CrossDomainValue::CodeWitness(
+        Box::new(PipelineValue::File(seed.file.clone())),
+    )));
+    let mut probe = SemanticArtifactProbe::new();
+    assert!(ordinary.iter().all(|row| !probe.row(row)));
+    assert!(!probe.value(&witness));
+    assert!(!probe.trace_value(&witness_trace));
+    assert!(probe.walk.is_none());
+
+    // Distinct pairs can share a trace prefix already rebound by an earlier
+    // row. Discovery must stop at that bound tail for every later pair.
+    let (bound_ordinary, _reservation) =
+        super::super::units::bind_pipeline_rows_to_budget(std::slice::from_ref(&ordinary), &budget)
+            .unwrap();
+    let original_tail = ordinary[0].traces[0].steps.as_ref().unwrap();
+    let rebound_tail = bound_ordinary[0][0].traces[0].steps.as_ref().unwrap();
+    let mut rebound_nodes = HashMap::default();
+    rebound_nodes.insert(
+        std::ptr::from_ref(original_tail.as_ref()),
+        rebound_tail.clone(),
+    );
+    let rebound_pairs = HashMap::default();
+    for _ in 0..32 {
+        let pair = BudgetedArc::new_untracked(PipelinePair {
+            left: row(PipelineValue::File(seed.file.clone()), Vec::new()),
+            right: row(
+                PipelineValue::File(seed.file.clone()),
+                vec![trace(Some(original_tail.clone()))],
+            ),
+        });
+        let events: Vec<_> =
+            PipelineRowWalk::unbound_pair(&pair, &rebound_nodes, &rebound_pairs).collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, PipelineWalkEvent::Pair(_)))
+                .count(),
+            1
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, PipelineWalkEvent::TraceValue(_)))
+        );
+    }
+}
+
+#[test]
 fn value_flow_registration_failures_keep_their_domain_in_mixed_queries() {
     let error = QueryAnalysisContextError::ValueFlowRegistrationInvalid {
         detail: Box::new(QueryAnalysisContextError::StaleArtifact {
@@ -31,12 +234,8 @@ fn semantic_projection_rejects_a_newer_source_than_the_retained_scan_seed() {
     let root = temp.path().canonicalize().expect("canonical root");
     let file = ProjectFile::new(root.clone(), "src/app.ts");
     file.write(original).expect("write original source");
-    let overlay = Arc::new(OverlayProject::new(Arc::new(TestProject::new(
-        root,
-        Language::TypeScript,
-    ))));
     let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
-        Arc::clone(&overlay) as Arc<dyn crate::analyzer::Project>,
+        Arc::new(TestProject::new(root, Language::TypeScript)),
         AnalyzerConfig::default(),
     )
     .expect("ephemeral workspace should build");
@@ -65,6 +264,7 @@ fn semantic_projection_rejects_a_newer_source_than_the_retained_scan_seed() {
     .expect("target structural match");
     let seed = Arc::new(SeedMatch {
         language: Language::TypeScript,
+        native_producer: None,
         file: file.clone(),
         facts,
         fact_match,
@@ -73,10 +273,13 @@ fn semantic_projection_rejects_a_newer_source_than_the_retained_scan_seed() {
     });
     let (declaration, projection_omitted) =
         enclosing_declaration_value(workspace.analyzer(), &seed, &mut HashMap::default());
-    assert!(!projection_omitted);
+    assert!(projection_omitted.is_none());
     let declaration = declaration.expect("original seed has an enclosing declaration");
 
-    assert!(overlay.set(file.abs_path(), changed.to_string()));
+    file.write(changed).expect("write the changed source");
+    // The saved edit advances the resident generation; the retained seed was
+    // captured from the preceding one.
+    let workspace = workspace.update(&BTreeSet::from([file.clone()]));
     let mut semantic = SemanticQueryContext::new(
         &workspace,
         None,
@@ -191,7 +394,7 @@ class Example { static run() { return outer(); } }
             );
             assert!(
                 indexed
-                    .profile
+                    .execution_profile()
                     .expect("indexed profile")
                     .access_path
                     .selected
@@ -334,7 +537,7 @@ fn indexed_postings_match_scan_results_in_every_structural_language() {
             indexed.work.fact_nodes,
             scan.work.fact_nodes
         );
-        let profile = indexed.profile.expect("indexed profile");
+        let profile = indexed.execution_profile().expect("indexed profile");
         assert!(
             profile.access_path.selected.starts_with("posting:"),
             "unexpected access path for {language:?}: {:?}",
@@ -410,7 +613,7 @@ fn rust_inside_decl_owner_resolution_matches_between_scan_and_postings() {
     assert_eq!(indexed.result.results.len(), 1, "{:#?}", indexed.result);
     assert!(
         indexed
-            .profile
+            .execution_profile()
             .expect("indexed profile")
             .access_path
             .selected
@@ -479,7 +682,7 @@ fn scan_only_kotlin_seed_hydrates_from_durable_facts_after_workspace_reopen() {
     )
     .expect("scan-only Kotlin prewarm");
     assert_eq!(prewarm.result.results.len(), 1, "{:#?}", prewarm.result);
-    let prewarm_profile = prewarm.profile.expect("prewarm profile");
+    let prewarm_profile = prewarm.execution_profile().expect("prewarm profile");
     assert_eq!(
         (
             prewarm_profile.cache.seed_structural_facts.extractions,
@@ -504,7 +707,7 @@ fn scan_only_kotlin_seed_hydrates_from_durable_facts_after_workspace_reopen() {
     )
     .expect("scan-only Kotlin query after reopen");
     assert_eq!(hydrated.result.results.len(), 1, "{:#?}", hydrated.result);
-    let hydrated_profile = hydrated.profile.expect("hydrated profile");
+    let hydrated_profile = hydrated.execution_profile().expect("hydrated profile");
     assert_eq!(
         hydrated_profile
             .cache
@@ -564,7 +767,7 @@ fn anchored_alternation_regex_uses_role_name_postings_and_skips_candidate_free_f
     );
     assert_eq!(indexed.result.results.len(), 1, "one sort_by call matches");
 
-    let profile = indexed.profile.expect("indexed profile");
+    let profile = indexed.execution_profile().expect("indexed profile");
     assert!(
         profile.access_path.selected.contains("role_name"),
         "callee alternation must select role-name postings: {:?}",
@@ -649,7 +852,7 @@ fn unrestricted_warm_index_verification_work_is_bounded_by_candidate_files() {
             indexed.work.scanned_source_bytes,
             target_source.len() as u64
         );
-        let profile = indexed.profile.as_ref().expect("indexed profile");
+        let profile = indexed.execution_profile().expect("indexed profile");
         assert!(profile.access_path.selected.starts_with("posting:"));
         assert_eq!(profile.access_path.cache_ready_lookups, 1);
         assert_eq!(profile.access_path.candidate_files, 1);
@@ -660,8 +863,8 @@ fn unrestricted_warm_index_verification_work_is_bounded_by_candidate_files() {
         assert!(profile.access_path.examined_fact_nodes > 0);
     }
 
-    let small_profile = &small_indexed.profile.as_ref().unwrap().access_path;
-    let wide_profile = &wide_indexed.profile.as_ref().unwrap().access_path;
+    let small_profile = &small_indexed.execution_profile().unwrap().access_path;
+    let wide_profile = &wide_indexed.execution_profile().unwrap().access_path;
     assert_eq!(
         small_indexed.work.scanned_files,
         wide_indexed.work.scanned_files
@@ -774,7 +977,7 @@ fn snapshot_import_topology_matches_request_local_and_reuses_across_requests() {
         serde_json::to_value(&built.result).expect("snapshot result"),
         serde_json::to_value(&scan.result).expect("request-local result")
     );
-    let built_profile = built.profile.expect("build profile");
+    let built_profile = built.execution_profile().expect("build profile");
     assert_eq!(built_profile.cache.direct_import_topology.lookups, 1);
     assert_eq!(built_profile.cache.direct_import_topology.misses, 1);
     assert_eq!(built_profile.cache.direct_import_topology.builds, 1);
@@ -802,7 +1005,7 @@ fn snapshot_import_topology_matches_request_local_and_reuses_across_requests() {
         serde_json::to_value(&reused.result).expect("reused result"),
         serde_json::to_value(&scan.result).expect("request-local result")
     );
-    let reused_profile = reused.profile.expect("reuse profile");
+    let reused_profile = reused.execution_profile().expect("reuse profile");
     assert_eq!(reused_profile.cache.direct_import_topology.lookups, 1);
     assert_eq!(reused_profile.cache.direct_import_topology.hits, 1);
     assert_eq!(reused_profile.cache.direct_import_topology.complete_hits, 1);
@@ -832,7 +1035,7 @@ fn snapshot_import_topology_matches_request_local_and_reuses_across_requests() {
         serde_json::to_value(&forward_reused.result).expect("snapshot forward result"),
         serde_json::to_value(&forward_scan.result).expect("request-local forward result")
     );
-    let forward_profile = forward_reused.profile.expect("forward profile");
+    let forward_profile = forward_reused.execution_profile().expect("forward profile");
     assert_eq!(forward_profile.cache.direct_import_topology.hits, 1);
     assert_eq!(forward_profile.cache.import_forward.complete_hits, 1);
 }
@@ -873,7 +1076,7 @@ fn auto_import_topology_builds_only_after_observing_reuse() {
         serde_json::to_value(&first.result).expect("first Auto result"),
         serde_json::to_value(&scan.result).expect("scan result")
     );
-    let first_profile = first.profile.expect("first Auto profile");
+    let first_profile = first.execution_profile().expect("first Auto profile");
     assert_eq!(first_profile.cache.direct_import_topology.builds, 0);
     assert_eq!(first_profile.cache.direct_import_topology.misses, 1);
     assert_eq!(first_profile.cache.direct_import_topology.fallbacks, 1);
@@ -893,7 +1096,7 @@ fn auto_import_topology_builds_only_after_observing_reuse() {
     );
     assert_eq!(
         built
-            .profile
+            .execution_profile()
             .expect("built Auto profile")
             .cache
             .direct_import_topology
@@ -915,7 +1118,7 @@ fn auto_import_topology_builds_only_after_observing_reuse() {
         serde_json::to_value(&scan.result).expect("scan result")
     );
     assert_eq!(
-        hit.profile
+        hit.execution_profile()
             .expect("hit Auto profile")
             .cache
             .direct_import_topology
@@ -926,7 +1129,7 @@ fn auto_import_topology_builds_only_after_observing_reuse() {
 
 #[cfg_attr(not(scheduled_tests), ignore = "scheduled-only")]
 #[test]
-fn snapshot_import_topology_resets_on_update_and_mutable_overlay_generation() {
+fn snapshot_import_topology_resets_on_update() {
     let temp = tempfile::tempdir().expect("temp dir");
     let root = temp.path().canonicalize().expect("canonical root");
     let consumer = ProjectFile::new(root.clone(), "bench/Consumer.java");
@@ -956,7 +1159,7 @@ fn snapshot_import_topology_resets_on_update_and_mutable_overlay_generation() {
     assert_eq!(before.result.results.len(), 1);
     assert_eq!(
         before
-            .profile
+            .execution_profile()
             .expect("initial profile")
             .cache
             .direct_import_topology
@@ -974,7 +1177,7 @@ fn snapshot_import_topology_resets_on_update_and_mutable_overlay_generation() {
             limits,
             StructuralAccessMode::IndexedRequired,
         )
-        .profile
+        .execution_profile()
         .expect("clone profile")
         .cache
         .direct_import_topology
@@ -998,7 +1201,7 @@ fn snapshot_import_topology_resets_on_update_and_mutable_overlay_generation() {
     assert_eq!(after.result.results.len(), 1);
     assert_eq!(
         after
-            .profile
+            .execution_profile()
             .expect("updated profile")
             .cache
             .direct_import_topology
@@ -1008,66 +1211,6 @@ fn snapshot_import_topology_resets_on_update_and_mutable_overlay_generation() {
     assert!(
         import_query(
             &updated,
-            "java",
-            "bench/Before.java",
-            "Before",
-            "importers_of",
-            limits,
-            StructuralAccessMode::IndexedRequired,
-        )
-        .result
-        .results
-        .is_empty()
-    );
-
-    consumer
-        .write("package bench; import bench.Before; public class Consumer {}\n")
-        .expect("restore disk consumer");
-    let overlay = Arc::new(OverlayProject::new(project));
-    let overlay_analyzer =
-        JavaAnalyzer::new(Arc::clone(&overlay) as Arc<dyn crate::analyzer::Project>);
-    assert_eq!(
-        import_query(
-            &overlay_analyzer,
-            "java",
-            "bench/Before.java",
-            "Before",
-            "importers_of",
-            limits,
-            StructuralAccessMode::IndexedRequired,
-        )
-        .result
-        .results
-        .len(),
-        1
-    );
-    assert!(overlay.set(
-        consumer.abs_path(),
-        "package bench; import bench.After; public class Consumer {}\n".to_string()
-    ));
-    let overlay_after = import_query(
-        &overlay_analyzer,
-        "java",
-        "bench/After.java",
-        "After",
-        "importers_of",
-        limits,
-        StructuralAccessMode::IndexedRequired,
-    );
-    assert_eq!(overlay_after.result.results.len(), 1);
-    assert_eq!(
-        overlay_after
-            .profile
-            .expect("revised overlay profile")
-            .cache
-            .direct_import_topology
-            .builds,
-        1,
-        "the revised overlay generation must not hit the old topology"
-    );
-    assert!(
-        import_query(
-            &overlay_analyzer,
             "java",
             "bench/Before.java",
             "Before",
@@ -1117,7 +1260,7 @@ fn multi_analyzer_owns_and_shares_one_workspace_import_topology() {
     // Since #4281, IndexedRequired reads the workspace's durable adjacency
     // before snapshot topology. Keep both lifecycle counters on the selected
     // import layer.
-    let built_profile = built.profile.expect("multi build profile");
+    let built_profile = built.execution_profile().expect("multi build profile");
     assert_eq!(
         built_profile.cache.import_reverse.hits, 1,
         "the first indexed query uses the workspace persisted import topology"
@@ -1137,7 +1280,7 @@ fn multi_analyzer_owns_and_shares_one_workspace_import_topology() {
         StructuralAccessMode::IndexedRequired,
     );
     assert_eq!(reused.result.results.len(), 1);
-    let reused_profile = reused.profile.expect("multi reuse profile");
+    let reused_profile = reused.execution_profile().expect("multi reuse profile");
     assert_eq!(
         reused_profile.cache.import_reverse.hits, 1,
         "the cloned workspace reuses its persisted import topology"
@@ -1145,90 +1288,6 @@ fn multi_analyzer_owns_and_shares_one_workspace_import_topology() {
     assert_eq!(
         reused_profile.cache.direct_import_topology.builds, 0,
         "the cloned workspace also bypasses snapshot-topology construction"
-    );
-}
-
-#[cfg_attr(not(scheduled_tests), ignore = "scheduled-only")]
-#[test]
-fn multi_analyzer_tracks_every_delegate_overlay_generation() {
-    let java_temp = tempfile::tempdir().expect("Java temp dir");
-    let java_root = java_temp.path().canonicalize().expect("Java root");
-    ProjectFile::new(java_root.clone(), "Extra.java")
-        .write("public class Extra {}\n")
-        .expect("write Java source");
-    let java_project = Arc::new(OverlayProject::new(Arc::new(TestProject::new(
-        java_root,
-        Language::Java,
-    ))));
-    let java = JavaAnalyzer::new(Arc::clone(&java_project) as Arc<dyn crate::analyzer::Project>);
-
-    let ts_temp = tempfile::tempdir().expect("TypeScript temp dir");
-    let ts_root = ts_temp.path().canonicalize().expect("TypeScript root");
-    ProjectFile::new(ts_root.clone(), "before.ts")
-        .write("export class Before {}\n")
-        .expect("write before target");
-    ProjectFile::new(ts_root.clone(), "after.ts")
-        .write("export class After {}\n")
-        .expect("write after target");
-    let consumer = ProjectFile::new(ts_root.clone(), "consumer.ts");
-    consumer
-        .write("import { Before } from './before'; export class Consumer extends Before {}\n")
-        .expect("write TypeScript consumer");
-    let ts_project = Arc::new(OverlayProject::new(Arc::new(TestProject::new(
-        ts_root,
-        Language::TypeScript,
-    ))));
-    let typescript =
-        TypescriptAnalyzer::new(Arc::clone(&ts_project) as Arc<dyn crate::analyzer::Project>);
-    let analyzer = MultiAnalyzer::new(BTreeMap::from([
-        (Language::Java, AnalyzerDelegate::new(java)),
-        (Language::TypeScript, AnalyzerDelegate::new(typescript)),
-    ]));
-    let limits = CodeQueryExecutionLimits::default();
-
-    let before = import_query(
-        &analyzer,
-        "typescript",
-        "before.ts",
-        "Before",
-        "importers_of",
-        limits,
-        StructuralAccessMode::IndexedRequired,
-    );
-    assert_eq!(before.result.results.len(), 1);
-    assert_eq!(
-        before
-            .profile
-            .expect("initial multi profile")
-            .cache
-            .direct_import_topology
-            .builds,
-        1
-    );
-
-    assert!(ts_project.set(
-        consumer.abs_path(),
-        "import { After } from './after'; export class Consumer extends After {}\n".to_string(),
-    ));
-    let after = import_query(
-        &analyzer,
-        "typescript",
-        "after.ts",
-        "After",
-        "importers_of",
-        limits,
-        StructuralAccessMode::IndexedRequired,
-    );
-    assert_eq!(after.result.results.len(), 1);
-    assert_eq!(
-        after
-            .profile
-            .expect("revised multi profile")
-            .cache
-            .direct_import_topology
-            .builds,
-        1,
-        "a non-primary delegate generation must invalidate the workspace topology"
     );
 }
 
@@ -1273,7 +1332,7 @@ fn auto_import_topology_budget_fallback_matches_request_local_response() {
         serde_json::to_value(&admitted.result).expect("admission result"),
         serde_json::to_value(&scan.result).expect("request-local result")
     );
-    let admitted_profile = admitted.profile.expect("admission profile");
+    let admitted_profile = admitted.execution_profile().expect("admission profile");
     assert_eq!(admitted_profile.cache.direct_import_topology.builds, 0);
     assert_eq!(admitted_profile.cache.direct_import_topology.fallbacks, 1);
 
@@ -1290,7 +1349,7 @@ fn auto_import_topology_budget_fallback_matches_request_local_response() {
         serde_json::to_value(&automatic.result).expect("automatic result"),
         serde_json::to_value(&scan.result).expect("request-local result")
     );
-    let profile = automatic.profile.expect("fallback profile");
+    let profile = automatic.execution_profile().expect("fallback profile");
     assert_eq!(profile.cache.direct_import_topology.lookups, 1);
     assert_eq!(profile.cache.direct_import_topology.unavailable, 1);
     assert_eq!(profile.cache.direct_import_topology.over_budget, 1);
@@ -1310,7 +1369,7 @@ fn auto_import_topology_budget_fallback_matches_request_local_response() {
         serde_json::to_value(&suppressed.result).expect("suppressed result"),
         serde_json::to_value(&scan.result).expect("request-local result")
     );
-    let suppressed = suppressed.profile.expect("suppressed profile");
+    let suppressed = suppressed.execution_profile().expect("suppressed profile");
     assert_eq!(suppressed.cache.direct_import_topology.builds, 0);
     assert_eq!(suppressed.cache.direct_import_topology.unavailable, 0);
     assert_eq!(suppressed.cache.direct_import_topology.fallbacks, 1);
@@ -1374,7 +1433,7 @@ fn late_topology_edge_limit_reuses_partial_work_for_fallback() {
         serde_json::to_value(&fallback.result).expect("fallback response"),
         serde_json::to_value(&scan.result).expect("scan response")
     );
-    let profile = fallback.profile.expect("late fallback profile");
+    let profile = fallback.execution_profile().expect("late fallback profile");
     assert_eq!(profile.cache.direct_import_topology.over_budget, 1);
     assert_eq!(profile.cache.direct_import_topology.fallbacks, 1);
     assert!(
@@ -1415,7 +1474,9 @@ fn late_topology_edge_limit_reuses_partial_work_for_fallback() {
         serde_json::to_value(&cached_fallback.result).expect("cached fallback response"),
         serde_json::to_value(&scan.result).expect("scan response")
     );
-    let cached_profile = cached_fallback.profile.expect("cached fallback profile");
+    let cached_profile = cached_fallback
+        .execution_profile()
+        .expect("cached fallback profile");
     assert_eq!(cached_profile.cache.direct_import_topology.builds, 0);
     assert_eq!(cached_profile.cache.direct_import_topology.build_edges, 0);
     assert_eq!(cached_profile.cache.direct_import_topology.unavailable, 0);
@@ -1423,7 +1484,7 @@ fn late_topology_edge_limit_reuses_partial_work_for_fallback() {
 }
 
 #[test]
-fn snapshot_index_reuses_clones_and_resets_updates_and_overlays() {
+fn snapshot_index_reuses_clones_and_resets_updates_and_project_changes() {
     let temp = tempfile::tempdir().expect("temp dir");
     let root = temp.path().canonicalize().expect("canonical root");
     let file = ProjectFile::new(root.clone(), "app.ts");
@@ -1436,7 +1497,7 @@ fn snapshot_index_reuses_clones_and_resets_updates_and_overlays() {
     assert_eq!(first.result.structural_matches().len(), 1);
     assert_eq!(
         first
-            .profile
+            .execution_profile()
             .expect("first profile")
             .access_path
             .index_builds,
@@ -1445,7 +1506,7 @@ fn snapshot_index_reuses_clones_and_resets_updates_and_overlays() {
 
     let clone = analyzer.clone();
     let reused = run_required_index(&clone, "Before");
-    let reused_profile = reused.profile.expect("clone profile");
+    let reused_profile = reused.execution_profile().expect("clone profile");
     assert_eq!(reused.result.structural_matches().len(), 1);
     assert_eq!(reused_profile.access_path.index_hits, 1);
     assert_eq!(reused_profile.access_path.index_builds, 0);
@@ -1456,7 +1517,7 @@ fn snapshot_index_reuses_clones_and_resets_updates_and_overlays() {
     assert_eq!(after.result.structural_matches().len(), 1);
     assert_eq!(
         after
-            .profile
+            .execution_profile()
             .expect("update profile")
             .access_path
             .index_builds,
@@ -1469,15 +1530,14 @@ fn snapshot_index_reuses_clones_and_resets_updates_and_overlays() {
             .is_empty()
     );
 
-    let overlay = Arc::new(OverlayProject::new(Arc::clone(&project)));
-    assert!(overlay.set(file.abs_path(), "class Overlay {}\n".to_string()));
-    let snapshot = updated.clone_with_project(overlay as Arc<dyn crate::analyzer::Project>);
-    let overlay_result = run_required_index(&snapshot, "Overlay");
-    assert_eq!(overlay_result.result.structural_matches().len(), 1);
+    file.write("class Revised {}\n").expect("revise the source");
+    let snapshot = updated.update(&BTreeSet::from([file.clone()]));
+    let revised_result = run_required_index(&snapshot, "Revised");
+    assert_eq!(revised_result.result.structural_matches().len(), 1);
     assert_eq!(
-        overlay_result
-            .profile
-            .expect("overlay profile")
+        revised_result
+            .execution_profile()
+            .expect("revised profile")
             .access_path
             .index_builds,
         1
@@ -1511,7 +1571,7 @@ fn update_all_rebuilds_postings_for_added_and_deleted_files() {
     assert_eq!(added_result.result.structural_matches().len(), 1);
     assert_eq!(
         added_result
-            .profile
+            .execution_profile()
             .expect("added profile")
             .access_path
             .index_builds,
@@ -1535,61 +1595,6 @@ fn update_all_rebuilds_postings_for_added_and_deleted_files() {
     );
 }
 
-#[test]
-fn mutable_overlay_generation_invalidates_cached_postings() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let root = temp.path().canonicalize().expect("canonical root");
-    let file = ProjectFile::new(root.clone(), "app.ts");
-    file.write("class Before {}\n").expect("write source");
-    let disk: Arc<dyn crate::analyzer::Project> =
-        Arc::new(TestProject::new(root, Language::TypeScript));
-    let overlay = Arc::new(OverlayProject::new(disk));
-    let analyzer =
-        TypescriptAnalyzer::new(Arc::clone(&overlay) as Arc<dyn crate::analyzer::Project>);
-
-    assert_eq!(
-        run_required_index(&analyzer, "Before")
-            .result
-            .structural_matches()
-            .len(),
-        1
-    );
-    assert!(overlay.set(file.abs_path(), "class After {}\n".to_string()));
-
-    assert!(
-        run_class_query(&analyzer, "Before", StructuralAccessMode::ScanOnly)
-            .result
-            .structural_matches()
-            .is_empty(),
-        "the scan path must observe the revised live overlay"
-    );
-    assert_eq!(
-        run_class_query(&analyzer, "After", StructuralAccessMode::ScanOnly)
-            .result
-            .structural_matches()
-            .len(),
-        1
-    );
-    let revised = run_required_index(&analyzer, "After");
-    assert_eq!(revised.result.structural_matches().len(), 1);
-    assert_eq!(
-        revised
-            .profile
-            .expect("revised profile")
-            .access_path
-            .index_builds,
-        1,
-        "the revised overlay generation must not hit the old posting index"
-    );
-    assert!(
-        run_required_index(&analyzer, "Before")
-            .result
-            .structural_matches()
-            .is_empty(),
-        "old negative evidence must not survive the generation change"
-    );
-}
-
 #[cfg_attr(not(scheduled_tests), ignore = "scheduled-only")]
 #[test]
 fn auto_reuses_but_does_not_build_a_whole_snapshot_for_a_narrow_scope() {
@@ -1601,14 +1606,14 @@ fn auto_reuses_but_does_not_build_a_whole_snapshot_for_a_narrow_scope() {
     let analyzer = TypescriptAnalyzer::from_project(TestProject::new(root, Language::TypeScript));
 
     let first = run_class_query(&analyzer, "App", StructuralAccessMode::Auto);
-    let first_profile = first.profile.expect("auto profile");
+    let first_profile = first.execution_profile().expect("auto profile");
     assert_eq!(first_profile.access_path.selected, "scan_only");
     assert_eq!(first_profile.access_path.index_lookups, 0);
 
     let built = run_required_index(&analyzer, "App");
     assert_eq!(
         built
-            .profile
+            .execution_profile()
             .expect("build profile")
             .access_path
             .index_builds,
@@ -1616,7 +1621,7 @@ fn auto_reuses_but_does_not_build_a_whole_snapshot_for_a_narrow_scope() {
     );
 
     let reused = run_class_query(&analyzer, "App", StructuralAccessMode::Auto);
-    let reused_profile = reused.profile.expect("reuse profile");
+    let reused_profile = reused.execution_profile().expect("reuse profile");
     assert!(reused_profile.access_path.selected.starts_with("posting:"));
     assert_eq!(reused_profile.access_path.index_hits, 1);
     assert_eq!(reused_profile.access_path.cache_ready_lookups, 1);
@@ -1637,7 +1642,11 @@ fn small_auto_scope_scans_and_records_scope() {
         run_class_query(&analyzer, "Type0", StructuralAccessMode::Auto)
     });
     assert_eq!(
-        result.profile.expect("profile").access_path.selected,
+        result
+            .execution_profile()
+            .expect("profile")
+            .access_path
+            .selected,
         "scan_only"
     );
     assert!(
@@ -1665,7 +1674,7 @@ fn ready_snapshot_index_hit_records_inventory_lookups() {
     let built = run_class_query(&analyzer, "Type0", StructuralAccessMode::EagerAuto);
     assert_eq!(
         built
-            .profile
+            .execution_profile()
             .expect("build profile")
             .access_path
             .index_builds,
@@ -1674,7 +1683,13 @@ fn ready_snapshot_index_hit_records_inventory_lookups() {
     let (hit, ledger) = crate::analyzer::capture_query_reads(&analyzer, || {
         run_class_query(&analyzer, "Type0", StructuralAccessMode::EagerAuto)
     });
-    assert_eq!(hit.profile.expect("hit profile").access_path.index_hits, 1);
+    assert_eq!(
+        hit.execution_profile()
+            .expect("hit profile")
+            .access_path
+            .index_hits,
+        1
+    );
     let keys = ledger.keys();
     assert!(
         keys.iter().any(|key| matches!(key,
@@ -1691,6 +1706,18 @@ fn ready_snapshot_index_hit_records_inventory_lookups() {
             key,
             crate::analyzer::ReadKey::Lookup {
                 kind: crate::analyzer::LookupKind::StructuralRecoveredInventory,
+                ..
+            }
+        )),
+        "{keys:?}"
+    );
+    // The empty unread-item inventory is still a read: adding an emitter
+    // must invalidate a complete negative answer.
+    assert!(
+        keys.iter().any(|key| matches!(
+            key,
+            crate::analyzer::ReadKey::Lookup {
+                kind: crate::analyzer::LookupKind::StructuralUnreadItemInventory,
                 ..
             }
         )),
@@ -1799,7 +1826,7 @@ fn occurrence_role_edit_rejects_recorded_exact_name_lookup() {
 #[hardwon(
     "#9179: a same-name edit changed structural kind or role without moving the posting path"
 )]
-fn exact_name_inventory_changes_for_source_kind_role_and_overlay_edits() {
+fn exact_name_inventory_changes_for_source_kind_role_and_content_edits() {
     let temp = tempfile::tempdir().expect("temp dir");
     let root = temp.path().canonicalize().expect("canonical root");
     let target = ProjectFile::new(root.clone(), "target.ts");
@@ -1846,15 +1873,13 @@ fn exact_name_inventory_changes_for_source_kind_role_and_overlay_edits() {
     assert_eq!(role_paths, base_paths);
     assert_ne!(role_digest, kind_digest);
 
-    let overlay = Arc::new(OverlayProject::new(project));
-    assert!(overlay.set(
-        target.abs_path(),
-        "function Target(other: number) {}\n".to_string()
-    ));
-    let overlaid = changed_role.clone_with_project(overlay as Arc<dyn crate::analyzer::Project>);
-    let (overlay_digest, overlay_paths) = inventory(&overlaid);
-    assert_eq!(overlay_paths, base_paths);
-    assert_ne!(overlay_digest, role_digest);
+    target
+        .write("function Target(other: number) {}\n")
+        .expect("write the changed declaration");
+    let revised = changed_role.update(&BTreeSet::from([target.clone()]));
+    let (revised_digest, revised_paths) = inventory(&revised);
+    assert_eq!(revised_paths, base_paths);
+    assert_ne!(revised_digest, role_digest);
 }
 
 #[test]
@@ -1907,17 +1932,17 @@ fn auto_builds_only_after_a_viable_scope_is_reused() {
     let analyzer = TypescriptAnalyzer::from_project(TestProject::new(root, Language::TypeScript));
 
     let first = run_class_query(&analyzer, "Type0", StructuralAccessMode::Auto);
-    let first_profile = first.profile.expect("first profile");
+    let first_profile = first.execution_profile().expect("first profile");
     assert_eq!(first_profile.access_path.selected, "scan_only");
     assert_eq!(first_profile.access_path.index_lookups, 0);
 
     let second = run_class_query(&analyzer, "Type0", StructuralAccessMode::Auto);
-    let second_profile = second.profile.expect("second profile");
+    let second_profile = second.execution_profile().expect("second profile");
     assert_eq!(second_profile.access_path.index_builds, 1);
     assert!(second_profile.access_path.selected.starts_with("posting:"));
 
     let third = run_class_query(&analyzer, "Type0", StructuralAccessMode::Auto);
-    let third_profile = third.profile.expect("third profile");
+    let third_profile = third.execution_profile().expect("third profile");
     assert_eq!(third_profile.access_path.index_hits, 1);
     assert_eq!(third_profile.access_path.index_builds, 0);
 }
@@ -2128,9 +2153,10 @@ fn auto_defers_its_snapshot_build_to_the_background_warm_and_scans_until_it_land
             true,
         )
         .expect("query executes")
-        .profile
+        .execution_profile()
         .expect("captured profile")
         .access_path
+        .clone()
     };
 
     // Nothing has asked for a posting index yet, so there is nothing to warm.
@@ -2163,17 +2189,12 @@ fn auto_defers_its_snapshot_build_to_the_background_warm_and_scans_until_it_land
 #[test]
 fn semantic_procedure_references_release_windows_and_reject_changed_revisions() {
     let original = "def target():\n    return 1\n";
-    let changed = "def target():\n    return 2\n";
     let temp = tempfile::tempdir().expect("temp dir");
     let root = temp.path().canonicalize().expect("canonical root");
     let file = ProjectFile::new(root.clone(), "app.py");
     file.write(original).expect("write source");
-    let overlay = Arc::new(OverlayProject::new(Arc::new(TestProject::new(
-        root,
-        Language::Python,
-    ))));
     let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
-        Arc::clone(&overlay) as Arc<dyn crate::analyzer::Project>,
+        Arc::new(TestProject::new(root, Language::Python)),
         AnalyzerConfig::default(),
     )
     .expect("workspace");
@@ -2211,14 +2232,6 @@ fn semantic_procedure_references_release_windows_and_reject_changed_revisions() 
     let before = allocation.strong_count();
     drop(snapshot);
     assert_eq!(allocation.strong_count(), before);
-    assert!(overlay.set(file.abs_path(), changed.to_owned()));
-    semantic.start_artifact_window(file.clone());
-    assert!(semantic.resolve_procedure_reference(reference).is_none());
-    semantic.release_artifact_window();
-    assert!(semantic.take_diagnostics().iter().any(|diagnostic| {
-        diagnostic.code == CodeQueryDiagnosticCode::SemanticResultsOmitted
-            && diagnostic.message.contains("source generation changed")
-    }));
 }
 
 #[test]
@@ -2296,4 +2309,884 @@ fn role_name_receipt_detects_a_new_callee_file() {
         &mut LookupMemo::new(),
     );
     assert!(!verdict.is_unchanged(), "new posting file: {verdict:?}");
+}
+
+#[test]
+#[hardwon("#14077: indexed negative seeds skipped files with unread item macros")]
+fn unread_item_files_join_indexed_negative_seed_before_elimination() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().canonicalize().expect("canonical root");
+    ProjectFile::new(root.clone(), "opaque.rs")
+        .write("emit_items! { fn hidden() {} }\n")
+        .expect("write opaque emitter");
+    ProjectFile::new(root.clone(), "ordinary.rs")
+        .write("fn visible() {}\n")
+        .expect("write ordinary source");
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        Arc::new(TestProject::new(root, Language::Rust)),
+        AnalyzerConfig::default(),
+    )
+    .expect("build workspace");
+    let query =
+        CodeQuery::from_source(r#"(language rust (function :name "hidden"))"#).expect("query");
+    let execute = |mode| {
+        execute_code_query_with_access_mode(
+            workspace.analyzer(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            mode,
+            true,
+        )
+        .expect("query execution")
+    };
+    let scan = execute(StructuralAccessMode::ScanOnly);
+    let (indexed, reads) = crate::analyzer::capture_query_reads(workspace.analyzer(), || {
+        execute(StructuralAccessMode::IndexedRequired)
+    });
+    assert!(scan.result.results.is_empty(), "{:?}", scan.result);
+    assert_eq!(
+        serde_json::to_value(&indexed.result).unwrap(),
+        serde_json::to_value(&scan.result).unwrap(),
+    );
+    assert!(
+        indexed
+            .execution_profile()
+            .expect("indexed profile")
+            .access_path
+            .selected
+            .starts_with("posting:")
+    );
+    assert!(
+        indexed
+            .result
+            .diagnostics
+            .semantic()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic.code == CodeQueryDiagnosticCode::UnsupportedStructuralFeature
+                    && diagnostic.message.contains("opaque.rs")
+            })
+    );
+    assert!(
+        reads.keys().iter().any(|key| matches!(
+            key,
+            crate::analyzer::ReadKey::Lookup {
+                kind: crate::analyzer::LookupKind::StructuralUnreadItemInventory,
+                ..
+            }
+        )),
+        "{:?}",
+        reads.keys()
+    );
+}
+
+#[test]
+#[hardwon("#14077: cold unread-item inventory replay could lose the opaque emitter")]
+fn cold_unread_item_inventory_replay_builds_the_index() {
+    use crate::analyzer::{LookupReplayLimits, NoSummaryAnswers, replay_lookup};
+
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("opaque.rs", "emit_items! { fn hidden() {} }\n")
+        .file("ordinary.rs", "fn visible() {}\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let provider = workspace
+        .analyzer()
+        .structural_fact_providers()
+        .into_iter()
+        .find(|provider| provider.structural_language() == Language::Rust)
+        .expect("Rust structural provider");
+    let identity = provider
+        .structural_content_identity()
+        .expect("content identity");
+    let cache = provider
+        .snapshot_structural_index_cache()
+        .expect("index cache");
+    let cancellation = CancellationToken::default();
+    assert!(cache.inner().get_ready(identity, &cancellation).is_none());
+    let question = crate::analyzer::LookupQuestion::StructuralUnreadItem {
+        language: Language::Rust,
+        authority: provider
+            .structural_selection_authority()
+            .expect("authority"),
+    };
+    let digest = replay_lookup(
+        &workspace,
+        crate::analyzer::LookupKind::StructuralUnreadItemInventory,
+        &question,
+        LookupReplayLimits::default(),
+        &NoSummaryAnswers,
+    )
+    .expect("cold replay must acquire this small index");
+    let index = cache
+        .inner()
+        .get_ready(identity, &cancellation)
+        .expect("replay built the index");
+    let (expected_digest, paths) = index.unread_item_inventory();
+    assert_eq!(digest, expected_digest);
+    assert_eq!(paths, vec![project.file("opaque.rs")]);
+    let query = CodeQuery::from_source(r#"(language rust (function :name "hidden"))"#).unwrap();
+    let result = execute_code_query_with_access_mode(
+        workspace.analyzer(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        StructuralAccessMode::IndexedRequired,
+        true,
+    )
+    .unwrap();
+    assert!(result.result.results.is_empty());
+    assert!(
+        result
+            .result
+            .diagnostics
+            .semantic()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic.code == CodeQueryDiagnosticCode::UnsupportedStructuralFeature
+                    && diagnostic.impact == CodeQueryDiagnosticImpact::Incomplete
+                    && diagnostic.incompleteness == brokk_bifrost_rql::Incompleteness::Content
+                    && diagnostic.message.contains("opaque.rs")
+            })
+    );
+}
+
+#[test]
+#[hardwon("#14077: unread-region scan hydrated files before budget and anchor checks")]
+fn unread_item_scan_admits_work_before_hydrating() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("opaque.rs", "emit_items! {}\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let provider = workspace
+        .analyzer()
+        .structural_fact_providers()
+        .into_iter()
+        .find(|provider| provider.structural_language() == Language::Rust)
+        .expect("Rust structural provider");
+    let before = (
+        provider.structural_extraction_count(),
+        provider.structural_hydration_count(),
+    );
+    let query = CodeQuery::from_source(r#"(language rust (function :name "hidden"))"#).unwrap();
+    let run = |limits| {
+        execute_code_query_with_access_mode(
+            workspace.analyzer(),
+            &query,
+            limits,
+            StructuralAccessMode::ScanOnly,
+            true,
+        )
+        .unwrap()
+        .result
+    };
+    let refused = run(CodeQueryExecutionLimits {
+        max_scanned_files: 0,
+        ..CodeQueryExecutionLimits::default()
+    });
+    assert!(refused.diagnostics.semantic().iter().any(|diagnostic| {
+        diagnostic.code == CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+    }));
+    assert_eq!(
+        before,
+        (
+            provider.structural_extraction_count(),
+            provider.structural_hydration_count()
+        ),
+        "a rejected file must not hydrate structural facts"
+    );
+    let anchor_negative = run(CodeQueryExecutionLimits::default());
+    assert!(anchor_negative.results.is_empty());
+    assert!(matches!(
+        anchor_negative.completion(),
+        super::super::CodeQueryCompletion::Incomplete { .. }
+    ));
+    assert!(
+        anchor_negative
+            .diagnostics
+            .semantic()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic.incompleteness == brokk_bifrost_rql::Incompleteness::Content
+            })
+    );
+    assert_eq!(
+        before,
+        (
+            provider.structural_extraction_count(),
+            provider.structural_hydration_count()
+        ),
+        "an admitted anchor-negative file must use the point census"
+    );
+}
+
+#[test]
+#[hardwon("#14077: an unpublished unsaved source was reported as corrupt")]
+fn unread_item_point_read_reports_unpublished_without_store_error() {
+    use brokk_bifrost_analysis::analyzer::structural::provider::StructuralUnreadItemPoint;
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("source.rs", "fn visible() {}\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let provider = workspace
+        .analyzer()
+        .structural_fact_providers()
+        .into_iter()
+        .find(|provider| provider.structural_language() == Language::Rust)
+        .expect("Rust structural provider");
+    let scope = crate::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+    let outcome = provider.structural_unread_item_regions_point(
+        &project.file("source.rs"),
+        "emit_unsaved_items! {}\n",
+    );
+    // #18826 fails closed when the unsaved text cannot prove the live blob
+    // identity. The point read reports Unavailable rather than inventing the
+    // decoded text's OID; either answer is still not a store error (#14077).
+    assert!(matches!(
+        outcome,
+        StructuralUnreadItemPoint::Unpublished | StructuralUnreadItemPoint::Unavailable
+    ));
+    assert!(
+        scope.store_error().is_none(),
+        "an unpublished source is not corrupt"
+    );
+}
+
+// The series-5 393.7 MiB index rejection is a performance gap, not a wrong
+// answer, so this regression pin carries no hardwon tag.
+#[test]
+fn recovered_inventory_replay_verifies_from_the_store_without_the_index() {
+    use crate::analyzer::{
+        ChangedFacts, HeadInputs, LookupMemo, LookupReplayLimits, NoSummaryAnswers, ReadKey,
+        verify_read_set,
+    };
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().canonicalize().expect("canonical root");
+    let clean = ProjectFile::new(root.clone(), "clean.ts");
+    clean.write("class Clean {}\n").expect("clean source");
+    for index in 1..MIN_AUTO_STRUCTURAL_INDEX_FILES {
+        ProjectFile::new(root.clone(), format!("file_{index}.ts"))
+            .write(format!("class Other{index} {{}}\n"))
+            .expect("write source");
+    }
+    let base = WorkspaceAnalyzer::build_ephemeral_footgun(
+        Arc::new(TestProject::new(root.clone(), Language::TypeScript)),
+        AnalyzerConfig::default(),
+    )
+    .expect("base workspace");
+    let (_, ledger) = crate::analyzer::capture_query_reads(base.analyzer(), || {
+        run_class_query(base.analyzer(), "Clean", StructuralAccessMode::EagerAuto)
+    });
+    let lookup = ledger
+        .keys()
+        .iter()
+        .find(|key| {
+            matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: crate::analyzer::LookupKind::StructuralRecoveredInventory,
+                    ..
+                }
+            )
+        })
+        .expect("recorded recovered inventory lookup")
+        .clone();
+    let digest = crate::analyzer::semantic::StableDigest::sha256(b"test inputs");
+    let inputs = HeadInputs {
+        models: digest,
+        policy_semantic_hash: digest,
+        policy_source: digest,
+        configuration: digest,
+        epoch: digest,
+    };
+    let verify = |head: &WorkspaceAnalyzer, base: &WorkspaceAnalyzer, lookup: &ReadKey| {
+        verify_read_set(
+            head,
+            &ChangedFacts::between(base, head),
+            &inputs,
+            std::slice::from_ref(lookup),
+            LookupReplayLimits::default(),
+            &NoSummaryAnswers,
+            &mut LookupMemo::new(),
+        )
+    };
+    let no_ready_index = |workspace: &WorkspaceAnalyzer| {
+        let provider = workspace
+            .analyzer()
+            .structural_fact_providers()
+            .into_iter()
+            .next()
+            .expect("structural provider");
+        let identity = provider
+            .structural_content_identity()
+            .expect("provider content identity");
+        provider
+            .snapshot_structural_index_cache()
+            .expect("snapshot cache")
+            .inner()
+            .get_ready(identity, &CancellationToken::default())
+            .is_none()
+    };
+
+    // Unchanged head: the lookup verifies from the store, and the replay must
+    // not build the posting index it used to acquire (#15246). Build fresh
+    // heads over the same root so each head's index cache starts empty; an
+    // update() clone would share the base's cache and hide the regression.
+    let fresh = || {
+        WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(TestProject::new(root.clone(), Language::TypeScript)),
+            AnalyzerConfig::default(),
+        )
+        .expect("head workspace")
+    };
+    let unchanged = fresh();
+    let verdict = verify(&unchanged, &base, &lookup);
+    assert!(
+        verdict.is_unchanged(),
+        "unchanged recovered inventory: {verdict:?}"
+    );
+    assert!(
+        no_ready_index(&unchanged),
+        "replay must not build the structural index"
+    );
+
+    // Recovery appears in an unselected clean file: the recorded lookup moves.
+    clean
+        .write("class Clean {\n")
+        .expect("introduce a recovered region");
+    let recovered = fresh();
+    let verdict = verify(&recovered, &unchanged, &lookup);
+    assert!(
+        !verdict.is_unchanged(),
+        "recovery in an unselected file must invalidate: {verdict:?}"
+    );
+    assert!(
+        no_ready_index(&recovered),
+        "replay must not build the structural index"
+    );
+}
+
+#[test]
+fn selected_seed_receipt_ignores_recovery_introduced_outside_selection() {
+    use crate::analyzer::{
+        ChangedFacts, HeadInputs, LookupMemo, LookupReplayLimits, NoSummaryAnswers, verify_read_set,
+    };
+    let owner = InlineTestProject::with_language(Language::TypeScript)
+        .file("selected.ts", "class Selected {}\n")
+        .file("outside.ts", "class Outside {}\n")
+        .build();
+    let base = owner.workspace_analyzer(AnalyzerConfig::default());
+    let provider = base
+        .analyzer()
+        .structural_fact_providers()
+        .into_iter()
+        .next()
+        .unwrap();
+    let acquired = provider
+        .snapshot_structural_index_cache()
+        .unwrap()
+        .inner()
+        .acquire(provider, &CancellationToken::default());
+    assert!(matches!(
+        acquired,
+        crate::analyzer::structural::index::StructuralIndexAcquisition::Ready { .. }
+    ));
+    let selected = [owner.file("selected.ts")];
+    let files = [selected[0].clone(), owner.file("outside.ts")];
+    let query =
+        CodeQuery::from_json(&json!({"match": {"kind": "class", "name": "Selected"}})).unwrap();
+    let mut session = CodeQueryRowFamilySession::default();
+    let (answer, ledger) = crate::analyzer::capture_query_reads(base.analyzer(), || {
+        execute_code_query_detailed_eager_index_with_row_family_session_in_scope(
+            base.analyzer(),
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            &mut session,
+            CodeQueryExecutionScope::for_seed_files(&selected, &files),
+        )
+    });
+    assert_eq!(answer.result.completion(), CodeQueryCompletion::Complete);
+    assert!(!answer.result.results.is_empty());
+    let keys = ledger.keys();
+    assert!(
+        !keys.iter().any(|key| matches!(
+            key,
+            crate::analyzer::ReadKey::Lookup {
+                kind: crate::analyzer::LookupKind::StructuralRecoveredInventory,
+                ..
+            }
+        )),
+        "{keys:?}"
+    );
+    assert_eq!(ledger.unattributed_reads(), 0);
+    owner.file("outside.ts").write("class Outside {\n").unwrap();
+    let head = base.update(&BTreeSet::from([owner.file("outside.ts")]));
+    let digest = crate::analyzer::semantic::StableDigest::sha256(b"selected receipt inputs");
+    let mut inputs = HeadInputs {
+        models: digest,
+        policy_semantic_hash: digest,
+        policy_source: digest,
+        configuration: digest,
+        epoch: digest,
+    };
+    for key in &keys {
+        match key {
+            crate::analyzer::ReadKey::Models(value) => inputs.models = *value,
+            crate::analyzer::ReadKey::Policy {
+                semantic_hash,
+                source,
+            } => {
+                inputs.policy_semantic_hash = *semantic_hash;
+                inputs.policy_source = *source;
+            }
+            crate::analyzer::ReadKey::Configuration(value) => inputs.configuration = *value,
+            crate::analyzer::ReadKey::Epoch(value) => inputs.epoch = *value,
+            _ => {}
+        }
+    }
+    let verdict = verify_read_set(
+        &head,
+        &ChangedFacts::between(&base, &head),
+        &inputs,
+        &keys,
+        LookupReplayLimits::default(),
+        &NoSummaryAnswers,
+        &mut LookupMemo::new(),
+    );
+    assert!(
+        verdict.is_unchanged(),
+        "unselected recovery must not invalidate the selected receipt: {verdict:?}"
+    );
+}
+
+#[test]
+#[hardwon("d3c6c2c5c19d: enclosing owner inventory missed selected file and identity receipts")]
+fn enclosing_decl_located_row_records_selected_file_and_identity_receipts() {
+    use crate::analyzer::CodeUnitIndex;
+    let project = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.com/saved\n")
+        .file(
+            "main.go",
+            "package main\nfunc owner() string { return \"needle\" }\n",
+        )
+        .build();
+    let analyzer = GoAnalyzer::from_project(project.project().clone());
+    let file = ProjectFile::new(project.root().to_path_buf(), "main.go");
+    let (declarations, reads) = crate::analyzer::capture_query_reads(&analyzer, || {
+        analyzer.selected_file_real_declarations(&file)
+    });
+    assert!(!declarations.expect("selected Go declarations").is_empty());
+    use crate::analyzer::read_ledger::{FactSubject, LookupQuestion, WorkspaceFactFamily};
+    assert!(
+        reads.keys().iter().any(|key| matches!(key,
+            crate::analyzer::ReadKey::File { rel_path, .. } if rel_path.as_ref() == "main.go"
+        )),
+        "missing selected file: {:?}",
+        reads.keys()
+    );
+    assert!(
+        reads.keys().iter().any(|key| matches!(key,
+            crate::analyzer::ReadKey::Lookup { question: LookupQuestion::WorkspaceFact {
+                family: WorkspaceFactFamily::WorkspaceMetadata,
+                subject: FactSubject::File { rel_path }, .. }, .. } if rel_path.as_ref() == "go.mod"
+        )),
+        "missing module identity: {:?}",
+        reads.keys()
+    );
+    assert!(
+        !reads
+            .keys()
+            .iter()
+            .any(|key| matches!(key, crate::analyzer::ReadKey::Scope { .. })),
+        "{:?}",
+        reads.keys()
+    );
+    let (owner, range) = {
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let owner = analyzer
+            .get_declarations(&file)
+            .into_iter()
+            .find(|unit| unit.identifier() == "owner")
+            .expect("indexed function");
+        let range = analyzer.ranges_of(&owner)[0];
+        (owner, range)
+    };
+    let value = PipelineValue::ReferenceSite(Box::new(ReferenceSiteValue {
+        file: file.clone(),
+        range,
+        target: DeclarationValue::new(owner, range),
+        enclosing: None,
+        usage_kind: UsageHitKind::Reference,
+        proof: UsageProof::Proven,
+        reference_facets: brokk_bifrost_core::analyzer::usages::model::facets_from_classified(None),
+    }));
+    let run = |analyzer: &dyn IAnalyzer| {
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let mut diagnostics = Vec::new();
+        let owner = enclosing_declaration_of_located_row(
+            analyzer,
+            &value,
+            &mut HashMap::default(),
+            &mut diagnostics,
+        );
+        (owner, diagnostics)
+    };
+    assert!(run(&analyzer).0.is_some());
+}
+
+#[test]
+#[hardwon("60bdf5042111: a non-owning Java delegate recorded Rust content as an absent path")]
+fn enclosing_decl_reads_only_the_owning_delegate_in_a_mixed_workspace() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "src/lib.rs",
+            "pub fn owner() -> &'static str { \"needle\" }\n",
+        )
+        .build();
+    let java = JavaAnalyzer::from_project(TestProject::new(
+        project.root().to_path_buf(),
+        Language::Java,
+    ));
+    let rust = RustAnalyzer::from_project(project.project().clone());
+    let analyzer = MultiAnalyzer::new(BTreeMap::from([
+        (Language::Java, AnalyzerDelegate::new(java)),
+        (Language::Rust, AnalyzerDelegate::new(rust)),
+    ]));
+    let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
+    let (declarations, reads) = crate::analyzer::capture_query_reads(&analyzer, || {
+        analyzer.selected_file_real_declarations(&file)
+    });
+    assert!(!declarations.expect("selected declarations").is_empty());
+    assert!(
+        reads.keys().iter().any(|key| matches!(key,
+            crate::analyzer::ReadKey::File { rel_path, .. } if rel_path.as_ref() == "src/lib.rs"
+        )),
+        "{:?}",
+        reads.keys()
+    );
+    assert!(
+        !reads
+            .keys()
+            .iter()
+            .any(|key| matches!(key, crate::analyzer::ReadKey::Scope { .. })),
+        "selected file reads must not become a language scope: {:?}",
+        reads.keys()
+    );
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["rust"], "where": ["src/lib.rs"],
+        "match": {"kind": "literal"},
+        "steps": [{"op": "literal_occurrences"}, {"op": "enclosing_decl"}]
+    }))
+    .expect("literal owner query");
+    let (result, ledger) = crate::analyzer::capture_query_reads(&analyzer, || {
+        execute_code_query_with_access_mode(
+            &analyzer,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            StructuralAccessMode::ScanOnly,
+            false,
+        )
+        .expect("mixed literal owner query execution")
+        .result
+    });
+    assert_eq!(result.results.len(), 1, "{result:?}");
+    assert!(!ledger.keys().iter().any(|key| matches!(key,
+        crate::analyzer::ReadKey::PathAbsent { rel_path, .. } if rel_path.as_ref() == "src/lib.rs"
+    )), "{:?}", ledger.keys());
+}
+
+#[test]
+#[hardwon("ec117c785330: equally small Go declarations silently selected a lexical owner")]
+fn enclosing_decl_withholds_equal_range_go_owners() {
+    let project = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.com/ties\n")
+        .file("main.go", "package main\nvar first, second = 1, 2\n")
+        .build();
+    let analyzer = GoAnalyzer::from_project(project.project().clone());
+    let file = ProjectFile::new(project.root().to_path_buf(), "main.go");
+    let _scope = AnalyzerQueryScope::new(&analyzer);
+    let declarations = analyzer
+        .selected_file_real_declarations(&file)
+        .expect("indexed Go declarations");
+    let first = declarations
+        .iter()
+        .find(|(unit, _)| unit.identifier() == "first")
+        .expect("first declaration");
+    let second = declarations
+        .iter()
+        .find(|(unit, _)| unit.identifier() == "second")
+        .expect("second declaration");
+    assert_eq!(first.1, second.1, "fixture must have tied real ranges");
+    // Byte 36 is the second initializer, not the first variable's value.
+    let range = Range {
+        start_byte: 36,
+        end_byte: 37,
+        start_line: 2,
+        end_line: 2,
+    };
+    let value = PipelineValue::ReferenceSite(Box::new(ReferenceSiteValue {
+        file: file.clone(),
+        range,
+        target: DeclarationValue::new(second.0.clone(), second.1[0]),
+        enclosing: None,
+        usage_kind: UsageHitKind::Reference,
+        proof: UsageProof::Proven,
+        reference_facets: brokk_bifrost_core::analyzer::usages::model::facets_from_classified(None),
+    }));
+    let mut diagnostics = Vec::new();
+    let mut cache = HashMap::default();
+    for _ in 0..2 {
+        assert!(
+            enclosing_declaration_of_located_row(&analyzer, &value, &mut cache, &mut diagnostics)
+                .is_none()
+        );
+    }
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diagnostic = &diagnostics[0];
+    assert_eq!(
+        diagnostic.code,
+        CodeQueryDiagnosticCode::SemanticResultsOmitted
+    );
+    assert_eq!(diagnostic.incompleteness, Incompleteness::Content);
+    assert_eq!(diagnostic.withheld_rows_path.as_deref(), Some("main.go"));
+    for unit in [&first.0, &second.0] {
+        assert!(
+            diagnostic.message.contains(&unit.fq_name().to_string()),
+            "{diagnostic:?}"
+        );
+        assert!(
+            diagnostic
+                .message
+                .contains(&unit.declaration_id().to_string()),
+            "{diagnostic:?}"
+        );
+    }
+    assert!(
+        diagnostic.message.contains(&format!("{:?}", first.1[0])),
+        "{diagnostic:?}"
+    );
+}
+
+#[test]
+#[hardwon("#13921: review found enclosing_decl returned physical, not placed, Rust declarations")]
+fn enclosing_decl_preserves_rust_file_placement() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"placed_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "#[path = \"mounted.rs\"] pub mod nested;\npub fn changed_fn() {}\n",
+        )
+        .file(
+            "src/mounted.rs",
+            "pub fn caller() { crate::changed_fn(); }\n",
+        )
+        .build();
+    let analyzer = RustAnalyzer::from_project(project.project().clone());
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["rust"], "match": {"kind":"function", "name":"changed_fn"},
+        "steps": [{"op":"enclosing_decl"}, {"op":"call_sites_to"}, {"op":"enclosing_decl"}]
+    }))
+    .unwrap();
+    let result = execute_code_query_with_access_mode(
+        &analyzer,
+        &query,
+        CodeQueryExecutionLimits::default(),
+        StructuralAccessMode::ScanOnly,
+        false,
+    )
+    .unwrap()
+    .result;
+    let names: Vec<_> = result
+        .results
+        .iter()
+        .filter_map(|row| match &row.value {
+            CodeQueryResultValue::Declaration { value } => Some(value.fq_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["placed_fixture.nested.caller"], "{result:?}");
+}
+
+#[test]
+#[hardwon("#13921: review found range-only tie check dropped the projected-name owner")]
+fn enclosing_decl_uses_unique_projected_name_in_cpp_and_go() {
+    fn inspect(analyzer: &dyn IAnalyzer, language: &str) {
+        let query = CodeQuery::from_json(&json!({
+            "languages": [language], "match": {"kind":"declaration", "name":"second"},
+            "steps": [{"op":"enclosing_decl"}]
+        }))
+        .unwrap();
+        let result = execute_code_query_with_access_mode(
+            analyzer,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            StructuralAccessMode::ScanOnly,
+            false,
+        )
+        .unwrap()
+        .result;
+        let names: Vec<_> = result
+            .results
+            .iter()
+            .filter_map(|row| match &row.value {
+                CodeQueryResultValue::Declaration { value } => Some(value.fq_name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if language == "cpp" && names.is_empty() {
+            assert!(
+                result.diagnostics.semantic().iter().any(|d| {
+                    d.code == CodeQueryDiagnosticCode::SemanticResultsOmitted
+                        && d.incompleteness == Incompleteness::Content
+                        && d.message.contains("first")
+                        && d.message.contains("second")
+                }),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(names.len(), 1, "{language}: {result:?}");
+            assert!(names[0].ends_with("second"), "{language}: {result:?}");
+            assert!(
+                !result
+                    .diagnostics
+                    .semantic()
+                    .iter()
+                    .any(|d| d.code == CodeQueryDiagnosticCode::SemanticResultsOmitted),
+                "{language}: {result:?}"
+            );
+        }
+    }
+    let cpp = InlineTestProject::with_language(Language::Cpp)
+        .file("main.cpp", "int first = 1, second = 2;\n")
+        .build();
+    inspect(&CppAnalyzer::from_project(cpp.project().clone()), "cpp");
+    let go = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.com/ties\n")
+        .file("main.go", "package main\nvar first, second = 1, 2\n")
+        .build();
+    inspect(&GoAnalyzer::from_project(go.project().clone()), "go");
+}
+
+#[test]
+#[hardwon("#13921: review found exact-range decorator lookup hid a multiply placed owner")]
+fn enclosing_decl_withholds_multiply_placed_attribute_owner() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"placed_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "#[path = \"shared.rs\"] pub mod left;\n#[path = \"shared.rs\"] pub mod right;\n",
+        )
+        .file("src/shared.rs", "#[inline]\npub fn owner() {}\n")
+        .build();
+    let analyzer = RustAnalyzer::from_project(project.project().clone());
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["rust"], "where": ["src/shared.rs"],
+        "match": {"kind":"decorator"}, "steps": [{"op":"enclosing_decl"}]
+    }))
+    .unwrap();
+    let result = execute_code_query_with_access_mode(
+        &analyzer,
+        &query,
+        CodeQueryExecutionLimits::default(),
+        StructuralAccessMode::ScanOnly,
+        false,
+    )
+    .unwrap()
+    .result;
+    assert!(result.results.is_empty(), "{result:?}");
+    assert!(
+        result.diagnostics.semantic().iter().any(|diagnostic| {
+            diagnostic.code == CodeQueryDiagnosticCode::SemanticResultsOmitted
+                && diagnostic.incompleteness == Incompleteness::Content
+                && diagnostic.message.contains("placed_fixture.left.owner")
+                && diagnostic.message.contains("placed_fixture.right.owner")
+        }),
+        "{result:?}"
+    );
+}
+
+#[test]
+#[hardwon("#16461: indexed C# class seeds omitted class-free undecided files")]
+fn csharp_scope_unseen_branches_match_scan_and_index() {
+    for class_is_undecided in [true, false] {
+        let class_source = if class_is_undecided {
+            "#if UNKNOWN\nclass Early {}\n#else\nclass Other {}\n#endif\n"
+        } else {
+            "class Early {}\n"
+        };
+        let project = InlineTestProject::with_language(Language::CSharp)
+            .file("A.cs", class_source)
+            .file(
+                "Z.cs",
+                "#if UNKNOWN\nusing One;\n#else\nusing Two;\n#endif\n",
+            )
+            .build();
+        let analyzer = language_analyzer(Language::CSharp, project.project().clone());
+        let query = CodeQuery::from_sexp("(language csharp (class))").unwrap();
+        let execute = |mode| {
+            execute_code_query_with_access_mode(
+                analyzer.as_ref(),
+                &query,
+                CodeQueryExecutionLimits::default(),
+                mode,
+                true,
+            )
+            .expect("query")
+        };
+        let scan = execute(StructuralAccessMode::ScanOnly);
+        let _build = execute(StructuralAccessMode::IndexedRequired);
+        let index = execute(StructuralAccessMode::IndexedRequired);
+        assert!(
+            scan.execution_profile()
+                .unwrap()
+                .access_path
+                .selected
+                .starts_with("scan"),
+            "{:?}",
+            scan.execution_profile()
+        );
+        assert!(
+            index
+                .execution_profile()
+                .unwrap()
+                .access_path
+                .selected
+                .starts_with("posting:"),
+            "{:?}",
+            index.execution_profile()
+        );
+        assert!(
+            index.execution_profile().unwrap().access_path.index_hits > 0,
+            "{:?}",
+            index.execution_profile()
+        );
+        assert_eq!(scan.result.completion(), index.result.completion());
+        assert_ne!(scan.result.completion(), CodeQueryCompletion::Complete);
+        let messages = |result: &DetailedCodeQueryResult| {
+            let mut messages: Vec<_> = result
+                .result
+                .diagnostics
+                .iter()
+                .map(|diagnostic| format!("{diagnostic:?}"))
+                .filter(|message| message.contains("csharp_conditional_branch_unseen"))
+                .collect();
+            messages.sort();
+            messages
+        };
+        let scan_gaps = messages(&scan);
+        let index_gaps = messages(&index);
+        assert!(
+            scan_gaps.iter().any(|gap| gap.contains("Z.cs")),
+            "{scan_gaps:?}"
+        );
+        assert_eq!(scan_gaps, index_gaps);
+    }
 }

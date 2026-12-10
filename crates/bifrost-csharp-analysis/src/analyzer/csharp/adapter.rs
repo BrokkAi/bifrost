@@ -15,12 +15,11 @@ use brokk_bifrost_core::analyzer::fq_name::FqName;
 
 use brokk_bifrost_core::analyzer::model::Language;
 
-use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{LanguageAdapter, TreeSitterAnalyzer};
+use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_csharp::adapter::{
-    CSHARP_COGNITIVE_CONFIG, CSHARP_FILE_EXTENSION, csharp_extract_call_receiver,
-    csharp_nested_owner_short_name_candidates,
+    CSHARP_COGNITIVE_CONFIG, CSHARP_FILE_EXTENSION, csharp_nested_owner_short_name_candidates,
 };
 use brokk_bifrost_csharp::declarations::parse_csharp_file;
 use brokk_bifrost_csharp::preprocessor::csharp_included_ranges;
@@ -118,7 +117,7 @@ impl CSharpAdapter {
     }
 }
 
-use brokk_bifrost_analysis::analyzer::store::csharp_compilation::CSharpRuleIndexHandle;
+use brokk_bifrost_analysis::analyzer::store::csharp_compilation::CSharpRuleIndexHandleApi;
 use brokk_bifrost_analysis::analyzer::store::{
     AnalyzerStore, GenerationId, StoreError, WorkspaceConfigurationInput, WorkspaceId,
     WorkspaceSnapshotId,
@@ -148,11 +147,13 @@ impl CSharpAdapter {
         let key = (snapshot.workspace_id.clone(), snapshot.generation);
         debug_assert_eq!(key.0, snapshot.workspace_id);
         debug_assert_eq!(key.1, snapshot.generation);
-        let count = MISSING_DECISION_COUNTS
-            .try_get_with(key, || {
-                store.csharp_missing_decision_count(&snapshot.workspace_id, snapshot.generation)
-            })
-            .map_err(|error| (*error).clone())?;
+        // A joined waiter never inherits another caller's store failure.
+        let count = brokk_bifrost_analysis::analyzer::common::caller_isolated_moka(
+            &MISSING_DECISION_COUNTS,
+            &key,
+            || store.csharp_missing_decision_count(&snapshot.workspace_id, snapshot.generation),
+        )
+        .map_err(|error| (*error).clone())?;
         if count != 0 {
             return Err(StoreError::corrupt(format!(
                 "C# workspace {:?} generation {:?} has {count} source versions without decisions",
@@ -175,14 +176,14 @@ impl CSharpAdapter {
             .expect("selected C# set has a digest");
         let rules = configuration
             .rules
-            .downcast::<CSharpRuleIndexHandle>()
+            .downcast::<std::sync::Arc<dyn CSharpRuleIndexHandleApi>>()
             .expect("C# parse configuration carries a C# rule index handle");
-        let Some(index) = rules.get(store, set, digest)? else {
-            return Ok(None);
-        };
-        index.validate(set, digest);
-        let Some(owners) =
-            index.closed_owners(&brokk_bifrost_core::path_utils::rel_path_string(file))
+        let Some(owners) = rules.closed_owners_for_path(
+            store,
+            set,
+            digest,
+            &brokk_bifrost_core::path_utils::rel_path_string(file),
+        )?
         else {
             return Ok(None);
         };
@@ -206,6 +207,16 @@ impl CSharpAdapter {
 }
 
 impl LanguageAdapter for CSharpAdapter {
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        Some(
+            brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer::new(
+                self.semantic_lowerer().as_static(),
+            ),
+        )
+    }
+
     fn canonical_source_epoch(&self, parser: &tree_sitter::Language) -> String {
         use brokk_bifrost_core::analyzer::canonical_hash::{CanonicalHasher, lower_hex_string};
         let base =
@@ -246,7 +257,7 @@ impl LanguageAdapter for CSharpAdapter {
 
     fn record_read_obligation(
         &self,
-        analyzer: &TreeSitterAnalyzer<Self>,
+        analyzer: &brokk_bifrost_analysis::analyzer::TreeSitterAnalyzerCore,
         key: &brokk_bifrost_analysis::analyzer::ReadKey,
     ) {
         use brokk_bifrost_analysis::analyzer::ReadKey;
@@ -281,9 +292,20 @@ impl LanguageAdapter for CSharpAdapter {
         generation: GenerationId,
         captured: &[WorkspaceConfigurationInput],
     ) -> Result<Option<ParseConfiguration>, StoreError> {
-        let set = store.derive_csharp_compilation_set(workspace, generation, captured)?;
+        let captured: Vec<_> = captured
+            .iter()
+            .map(|input| {
+                brokk_bifrost_analysis::analyzer::store::csharp_compilation::CSharpCapturedConfigurationInput {
+                    relative_path: &input.relative_path,
+                    content_oid: input.content_oid(),
+                    source_bytes: input.source_bytes(),
+                    file_present: input.file_present,
+                }
+            })
+            .collect();
+        let set = brokk_bifrost_analysis::analyzer::store::csharp_compilation::AnalyzerStoreCsharpApi::derive_csharp_compilation_set(store, workspace, generation, &captured)?;
         Ok(Some(ParseConfiguration {
-            rules: ParseRulesState::new(CSharpRuleIndexHandle::default()),
+            rules: ParseRulesState::new(store.new_csharp_rule_index_handle()),
             set: set.map(|set| set.id),
             output_digest: set.map(|set| set.output_digest),
         }))
@@ -297,7 +319,7 @@ impl LanguageAdapter for CSharpAdapter {
         Self::validate_decisions(store, snapshot)?;
         let set = store.csharp_selected_compilation_set(snapshot)?;
         Ok(Some(ParseConfiguration {
-            rules: ParseRulesState::new(CSharpRuleIndexHandle::default()),
+            rules: ParseRulesState::new(store.new_csharp_rule_index_handle()),
             set: set.map(|set| set.id),
             output_digest: set.map(|set| set.output_digest),
         }))
@@ -309,6 +331,7 @@ impl LanguageAdapter for CSharpAdapter {
         configuration: &ParseConfiguration,
         file: &ProjectFile,
         source: &str,
+        oid: git2::Oid,
     ) -> Result<PathParse, StoreError> {
         let owners = Self::parse_owners(store, configuration, file)?;
         let ownership = owners
@@ -337,8 +360,7 @@ impl LanguageAdapter for CSharpAdapter {
             condition_symbols: scan.decisions.referenced_symbols.iter().cloned().collect(),
             undecided_scan: Some(
                 brokk_bifrost_analysis::analyzer::store::CSharpUndecidedScan {
-                    oid: git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
-                        .expect("C# scan source hashes as a Git blob"),
+                    oid,
                     variant: ParseVariant::Digest(scan.decisions.decision_digest),
                     chains: undecided_chains,
                 },
@@ -541,10 +563,6 @@ impl LanguageAdapter for CSharpAdapter {
             .expect("C# primary producer records test classification")
     }
 
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        csharp_extract_call_receiver(reference)
-    }
-
     fn parse_file(
         &self,
         file: &ProjectFile,
@@ -560,24 +578,10 @@ impl LanguageAdapter for CSharpAdapter {
 }
 
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for CSharpAdapter {
-    fn resolution_producer_epoch(&self) -> &'static str {
-        if self.trial.is_on() {
-            brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch()
-        } else {
-            brokk_bifrost_analysis::analyzer::store::resolution::resolution_bundle_epoch(
-                Language::CSharp,
-            )
-        }
-    }
-
-    fn parse_time_semantic_lowerer(
-        &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        Some(
-            brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer::new(
-                self.semantic_lowerer().as_static(),
-            ),
-        )
+    fn resolution_producer_epoch_override(&self) -> Option<&'static str> {
+        self.trial
+            .is_on()
+            .then(brokk_bifrost_analysis::analyzer::store::resolution::csharp_trial_bundle_epoch)
     }
 
     fn requires_source_declaration_metadata_bridges(&self) -> bool {
@@ -610,7 +614,7 @@ mod trial_identity_tests {
     use brokk_bifrost_analysis::analyzer::semantic::service::{
         ProgramSemanticsLowerer, semantic_artifact_key_from_content,
     };
-    use brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter;
+    use brokk_bifrost_analysis::analyzer::store::resolution::resolution_producer_epoch;
     use brokk_bifrost_core::analyzer::config::{CSharpAnalyzerConfig, CSharpNativeTrial};
     use brokk_bifrost_core::analyzer::model::{Language, LanguageDialect};
     use brokk_bifrost_test_macros::hardwon;
@@ -638,8 +642,8 @@ mod trial_identity_tests {
             ..Default::default()
         });
         assert_ne!(
-            plain.resolution_producer_epoch(),
-            trial.resolution_producer_epoch()
+            resolution_producer_epoch(&plain),
+            resolution_producer_epoch(&trial)
         );
         let plain_lowerer = plain.semantic_lowerer();
         let trial_lowerer = trial.semantic_lowerer();
@@ -660,10 +664,12 @@ mod trial_identity_tests {
         assert_ne!(key_for(&plain_lowerer), key_for(&trial_lowerer));
         let plain_ir =
             brokk_bifrost_analysis::analyzer::store::semantic_ir::semantic_ir_producer_epoch(
+                Language::CSharp,
                 &plain_lowerer.identity(),
             );
         let trial_ir =
             brokk_bifrost_analysis::analyzer::store::semantic_ir::semantic_ir_producer_epoch(
+                Language::CSharp,
                 &trial_lowerer.identity(),
             );
         assert_ne!(plain_ir, trial_ir);

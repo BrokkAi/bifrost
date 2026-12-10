@@ -1,6 +1,36 @@
 use super::*;
 use brokk_bifrost_test_macros::hardwon;
 
+impl super::super::python_call_relations::Rows
+    for Vec<brokk_bifrost_analysis::analyzer::structural::occurrence_rows::OccurrenceRow>
+{
+    fn at(
+        &self,
+        range: brokk_bifrost_analysis::analyzer::Range,
+    ) -> Option<brokk_bifrost_analysis::analyzer::structural::occurrence_rows::OccurrenceRow> {
+        self.iter()
+            .find(|row| {
+                row.range.start_byte == range.start_byte && row.range.end_byte == range.end_byte
+            })
+            .cloned()
+    }
+
+    fn reference(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Option<brokk_bifrost_analysis::analyzer::structural::occurrence_rows::OccurrenceRow> {
+        self.iter()
+            .find(|row| {
+                row.class
+                    == brokk_bifrost_analysis::analyzer::structural::OccurrenceClass::Reference
+                    && row.range.start_byte == start
+                    && row.range.end_byte == end
+            })
+            .cloned()
+    }
+}
+
 fn search(source: &str, query: &str) -> CodeQueryResult {
     let (_project, workspace) = inline_project::python_workspace(&[("sample.py", source)]);
     execute_workspace(
@@ -149,6 +179,176 @@ fn inherited_cleanup_requires_the_original_receiver() {
         })
         .collect::<Vec<_>>();
     assert_eq!(rows, ["approved_cleanup"], "{}", result.render_text());
+}
+
+#[test]
+#[hardwon("#17699: class-qualified destructor cleanup must preserve hierarchy uncertainty")]
+fn class_qualified_cleanup_respects_hierarchy_coverage() {
+    let query = "(python-call-relations (enclosing-decl (language python (identifier))))";
+    for (bases, outcome, reason, coverage) in [
+        ("Base", "approved_cleanup", None, "complete"),
+        (
+            "Base, Missing",
+            "incomplete",
+            Some("incomplete_hierarchy"),
+            "open",
+        ),
+    ] {
+        let source = format!(
+            "class Base:\n    def __del__(self): pass\nclass Child({bases}):\n    def __del__(self):\n        Base.__del__(self)\n"
+        );
+        let result = search(&source, query);
+        let rows = result
+            .results
+            .iter()
+            .filter_map(|item| match &item.value {
+                CodeQueryResultValue::PythonHierarchyFact { value }
+                    if value.fact_kind == "call_context"
+                        && value.member_name.as_deref() == Some("__del__")
+                        && value
+                            .root
+                            .as_ref()
+                            .is_some_and(|root| root.fq_name.ends_with("Child")) =>
+                {
+                    Some((value.outcome, value.reason, value.coverage))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [(outcome, reason, coverage)],
+            "{}",
+            result.render_text()
+        );
+    }
+}
+
+#[test]
+#[hardwon("#17902: an unresolved ordinary value argument withheld a proven lifecycle receiver")]
+fn lifecycle_ignores_unresolved_non_receiver_argument() {
+    use brokk_bifrost_analysis::analyzer::structural::occurrence_rows::test_support::with_incomplete_singleton;
+    let source = "class settings:\n    DEFAULT = 1\nclass Base:\n    def __init__(self, value=None):\n        self.value = value\nclass Child(Base):\n    def __init__(self):\n        Base.__init__(self, settings.DEFAULT)\n";
+    let (project, workspace) = inline_project::python_workspace(&[("sample.py", source)]);
+    crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+    let file = project.file("sample.py");
+    let query = CodeQuery::from_source(
+        "(python-call-relations (enclosing-decl (language python (identifier))))",
+    )
+    .unwrap();
+    let offset = source.rfind("settings.DEFAULT").unwrap();
+    let (result, hits) = with_incomplete_singleton(&file, offset, || {
+        // The lazy lifecycle query need not read a value argument. Establish
+        // its incomplete target independently in the same analyzer and scope.
+        let rows =
+            brokk_bifrost_analysis::analyzer::structural::occurrence_rows::occurrences_for_file(
+                workspace.analyzer(),
+                &file,
+                &brokk_bifrost_analysis::cancellation::CancellationToken::default(),
+            )
+            .unwrap();
+        assert!(
+            rows.rows
+                .iter()
+                .any(|row| row.range.start_byte == offset && row.target.is_undecided())
+        );
+        execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &query,
+        )
+    });
+    assert!(hits > 0, "the value-argument occurrence must be resolved");
+    assert!(result.results.iter().any(|item| matches!(&item.value, CodeQueryResultValue::PythonHierarchyFact { value } if value.fact_kind == "call_lifecycle" && value.outcome == "called" && value.root.as_ref().is_some_and(|root| root.fq_name.ends_with("Child")) && value.target.as_ref().is_some_and(|target| target.display_name().ends_with("Base.__init__")))), "{}", result.render_text());
+}
+
+#[test]
+fn lifecycle_starred_receiver_argument_is_incomplete() {
+    let source = "class Base:\n    def __init__(self):\n        self.value = 1\nclass Child(Base):\n    def __init__(self, *args):\n        Base.__init__(*args)\n";
+    let result = search(
+        source,
+        "(python-call-relations (enclosing-decl (language python (identifier))))",
+    );
+    assert!(result.results.iter().any(|item| matches!(&item.value, CodeQueryResultValue::PythonHierarchyFact { value } if value.fact_kind == "call_lifecycle" && value.outcome == "incomplete" && value.root.as_ref().is_some_and(|root| root.fq_name.ends_with("Child")))), "{}", result.render_text());
+}
+
+#[test]
+fn undecided_receiver_cannot_certify_lifecycle_or_cleanup() {
+    use brokk_bifrost_analysis::analyzer::structural::occurrence_rows::test_support::with_incomplete_singleton;
+    let source = "class Parent:\n    def __init__(self):\n        self.value = 1\n    def __del__(self):\n        self.close()\nclass Child(Parent):\n    def __init__(self):\n        Parent.__init__(self)\n    def __del__(self):\n        Parent.__del__(self)\n";
+    let (project, workspace) = inline_project::python_workspace(&[("sample.py", source)]);
+    let file = project.file("sample.py");
+    let query = CodeQuery::from_source(
+        "(python-call-relations (enclosing-decl (language python (identifier))))",
+    )
+    .unwrap();
+    let run = || {
+        execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &query,
+        )
+    };
+    let control = run();
+    assert!(control.results.iter().any(|item| matches!(&item.value, CodeQueryResultValue::PythonHierarchyFact { value } if value.fact_kind == "call_context" && value.outcome == "approved_cleanup")), "{}", control.render_text());
+    for (needle, kind) in [
+        ("Parent.__init__(self)", "call_lifecycle"),
+        ("Parent.__del__(self)", "call_context"),
+    ] {
+        let offset = source.find(needle).unwrap() + needle.find("self").unwrap();
+        let (result, hits) = with_incomplete_singleton(&file, offset, run);
+        assert!(
+            hits > 0,
+            "the actual receiver argument must be resolved first"
+        );
+        assert!(result.results.iter().any(|item| matches!(&item.value, CodeQueryResultValue::PythonHierarchyFact { value } if value.fact_kind == kind && value.outcome == "incomplete")), "{}", result.render_text());
+        assert!(!result.results.iter().any(|item| matches!(&item.value, CodeQueryResultValue::PythonHierarchyFact { value } if value.fact_kind == kind && value.root.as_ref().is_some_and(|root| root.fq_name.ends_with("Child")) && (value.outcome == "missing_call" || value.outcome == "explicit_delete_call"))), "{}", result.render_text());
+    }
+
+    let analyzer = workspace.analyzer();
+    let method = analyzer
+        .all_declarations()
+        .find(|unit| unit.fq_name().ends_with("Child.__init__"))
+        .expect("child constructor");
+    let token = brokk_bifrost_analysis::cancellation::CancellationToken::default();
+    let rows = || {
+        brokk_bifrost_analysis::analyzer::structural::occurrence_rows::occurrences_for_file(
+            analyzer, &file, &token,
+        )
+        .unwrap()
+        .rows
+    };
+    let mut environment = super::super::environment::EnvironmentTraversalCache::default();
+    ensure_test_semantic_ir(&workspace);
+    let mut semantic = super::super::semantic::SemanticQueryContext::new(
+        &workspace,
+        None,
+        CodeQuerySemanticLimits::default(),
+    );
+    assert_eq!(
+        super::super::python_rule_facts::python_method_non_trivial(
+            analyzer,
+            &mut environment,
+            &mut semantic,
+            &method,
+            &rows()
+        ),
+        Some(false)
+    );
+    let needle = "Parent.__init__(self)";
+    let offset = source.find(needle).unwrap() + needle.find("self").unwrap();
+    let (incomplete_rows, hits) = with_incomplete_singleton(&file, offset, rows);
+    assert!(hits > 0);
+    assert_eq!(
+        super::super::python_rule_facts::python_method_non_trivial(
+            analyzer,
+            &mut environment,
+            &mut semantic,
+            &method,
+            &incomplete_rows
+        ),
+        None
+    );
 }
 
 #[test]

@@ -218,6 +218,64 @@ pub fn call_mcp_tool(
     )
 }
 
+/// Discover a stateless server while declaring the MCP Tasks extension.
+pub fn discover_tasks_server(
+    stdin: &mut impl Write,
+    reader: &mut impl BufRead,
+    stderr: &mut impl Read,
+) -> Value {
+    round_trip_json_line(
+        stdin,
+        reader,
+        stderr,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "server/discover",
+            "params": { "_meta": super::mcp_server::stateless_tasks_meta() }
+        }),
+    )
+}
+
+/// Poll `tasks/get` until the task reaches a terminal status, returning the
+/// terminal response. Polls faster than the advertised interval because this
+/// is a test, not a considerate client.
+pub fn poll_task_until_terminal(
+    stdin: &mut impl Write,
+    reader: &mut impl BufRead,
+    stderr: &mut impl Read,
+    task_id: &str,
+    first_id: i64,
+) -> Value {
+    let give_up_at = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut id = first_id;
+    loop {
+        let response = round_trip_json_line(
+            stdin,
+            reader,
+            stderr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tasks/get",
+                "params": { "taskId": task_id, "_meta": super::mcp_server::stateless_tasks_meta() }
+            }),
+        );
+        let status = response["result"]["status"]
+            .as_str()
+            .unwrap_or_else(|| panic!("tasks/get must report a status: {response}"));
+        if matches!(status, "completed" | "failed" | "cancelled") {
+            return response;
+        }
+        assert!(
+            std::time::Instant::now() < give_up_at,
+            "task never settled: {response}"
+        );
+        id += 1;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

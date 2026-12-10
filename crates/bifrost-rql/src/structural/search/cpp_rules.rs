@@ -14,7 +14,9 @@ use brokk_bifrost_cpp::imports::{include_path_from_node, resolve_include_targets
 use brokk_bifrost_cpp::structural::declarator_name_node;
 use tree_sitter::{Node, Tree};
 
-use super::language_rules::{LanguageRuleMatches, UndecidedSite};
+use super::language_rules::{
+    LanguageRuleMatch, LanguageRuleMatches, UndecidedSite, declaration_name_range,
+};
 
 /// Return the exact structural spans selected by one closed C/C++ relation.
 ///
@@ -31,12 +33,27 @@ pub(super) fn matches_for_file(
     };
     let root = tree.root_node();
     let mut undecided = Vec::new();
+    if matches!(rule, CppRule::MissingHeaderGuard | CppRule::InconsistentSal) {
+        let matches = match rule {
+            CppRule::MissingHeaderGuard => {
+                missing_header_guard(analyzer, file, source, root, &mut undecided)
+            }
+            CppRule::InconsistentSal => {
+                inconsistent_sal(analyzer, file, source, root, &mut undecided)
+            }
+            _ => unreachable!(),
+        };
+        return LanguageRuleMatches::decided(
+            matches,
+            undecided,
+            Language::Cpp.config_label(),
+            rule.label(),
+            file,
+        );
+    }
     let ranges = match rule {
         CppRule::DuplicateIncludeGuard => {
             duplicate_include_guard(analyzer, file, source, root, &mut undecided)
-        }
-        CppRule::MissingHeaderGuard => {
-            missing_header_guard(analyzer, file, source, root, &mut undecided)
         }
         CppRule::DeclarationHidesParameter => declaration_hides_parameter(root, source),
         CppRule::DeclarationHidesVariable => declaration_hides_variable(root, source),
@@ -51,7 +68,7 @@ pub(super) fn matches_for_file(
         CppRule::IgnoreReturnValueSal => {
             ignore_return_value_sal(analyzer, file, source, root, &mut undecided)
         }
-        CppRule::InconsistentSal => inconsistent_sal(analyzer, file, source, root, &mut undecided),
+        _ => unreachable!(),
     };
     LanguageRuleMatches::decided(
         ranges,
@@ -79,6 +96,7 @@ struct CallableContract {
     name: String,
     annotated_parameters: HashSet<usize>,
     check_return: bool,
+    name_range: Range,
 }
 
 fn node_range(node: Node<'_>) -> Range {
@@ -365,11 +383,17 @@ fn workspace_trees(
             analyzer.indexed_source(&file)
         };
         let Some(source) = source else {
-            undecided.push(UndecidedSite::in_file(&file, "the workspace file's source is unavailable"));
+            undecided.push(UndecidedSite::in_file(
+                &file,
+                "the workspace file's source is unavailable",
+            ));
             continue;
         };
         let Some(tree) = parse_tree_for_language(&file, Language::Cpp, &source) else {
-            undecided.push(UndecidedSite::in_file(&file, "the workspace file does not parse"));
+            undecided.push(UndecidedSite::in_file(
+                &file,
+                "the workspace file does not parse",
+            ));
             continue;
         };
         trees.push((file, source, tree));
@@ -414,7 +438,7 @@ fn missing_header_guard(
     source: &str,
     root: Node<'_>,
     undecided: &mut Vec<UndecidedSite>,
-) -> Vec<Range> {
+) -> Vec<LanguageRuleMatch> {
     if !is_header(file) || include_guard(root, source).is_some() {
         return Vec::new();
     }
@@ -445,7 +469,38 @@ fn missing_header_guard(
     descendants(root)
         .into_iter()
         .filter(|node| node.kind() == "class_specifier")
-        .map(node_range)
+        .filter_map(|node| {
+            let select = node_range(node);
+            let report = if node.child_by_field_name("name").is_some() {
+                declaration_name_range(node)
+            } else if let Some(body) = node.child_by_field_name("body").filter(|body| {
+                children(node)
+                    .into_iter()
+                    .filter(|child| child.end_byte() <= body.start_byte())
+                    .all(|child| !child.is_error() && !child.has_error() && !child.is_missing())
+            }) {
+                let header = source[node.start_byte()..body.start_byte()].trim_end();
+                Some(Range {
+                    start_byte: node.start_byte(),
+                    end_byte: node.start_byte() + header.len(),
+                    start_line: select.start_line,
+                    end_line: select.start_line
+                        + header.bytes().filter(|byte| *byte == b'\n').count(),
+                })
+            } else {
+                None
+            };
+            match report {
+                Some(report) => Some(LanguageRuleMatch::anchored(select, report)),
+                None => {
+                    undecided.push(UndecidedSite::at(
+                        select,
+                        "class header is missing or malformed",
+                    ));
+                    None
+                }
+            }
+        })
         .collect()
 }
 
@@ -507,6 +562,7 @@ fn callable_contract(node: Node<'_>, source: &str) -> Option<CallableContract> {
     }
     Some(CallableContract {
         name: text(name, source)?.to_owned(),
+        name_range: node_range(name),
         annotated_parameters,
         check_return: annotation_nodes(node, source)
             .iter()
@@ -601,7 +657,7 @@ fn inconsistent_sal(
     source: &str,
     root: Node<'_>,
     undecided: &mut Vec<UndecidedSite>,
-) -> Vec<Range> {
+) -> Vec<LanguageRuleMatch> {
     let mut declarations: HashMap<String, HashSet<usize>> = HashMap::default();
     for contract in workspace_contracts(analyzer, file, source, undecided) {
         if !contract.annotated_parameters.is_empty() {
@@ -622,6 +678,19 @@ fn inconsistent_sal(
                     .any(|index| !contract.annotated_parameters.contains(index))
             })
         })
-        .map(|(node, _)| node_range(node))
+        .filter_map(|(node, contract)| {
+            let select = node_range(node);
+            let name = declaration_names(node).into_iter().next();
+            if name.is_some_and(|name| !name.is_missing() && !name.is_error() && !name.has_error())
+            {
+                Some(LanguageRuleMatch::anchored(select, contract.name_range))
+            } else {
+                undecided.push(UndecidedSite::at(
+                    select,
+                    "function name is missing or malformed",
+                ));
+                None
+            }
+        })
         .collect()
 }

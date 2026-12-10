@@ -13,6 +13,7 @@ use brokk_bifrost_ruby::structural::ruby_unconditional_loop_body;
 use tree_sitter::Node;
 
 use brokk_bifrost_core::analyzer::structural::callable::CalleeSpelling;
+use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 use brokk_bifrost_ruby::syntax::is_runtime_node;
 use brokk_bifrost_ruby::syntax::{
     ruby_call_receiver, ruby_callee_spelling, ruby_callee_token, ruby_element_arguments,
@@ -43,12 +44,13 @@ use brokk_bifrost_analysis::analyzer::semantic::cfg::ScopeBinding;
 use brokk_bifrost_analysis::analyzer::semantic::cfg::ScopeFrameId;
 
 use brokk_bifrost_analysis::analyzer::semantic::lowering::ConditionTargets;
+use brokk_bifrost_analysis::analyzer::semantic::lowering::{
+    ShortCircuitKind, schedule_short_circuit_condition_with_completions,
+};
 
 use brokk_bifrost_analysis::analyzer::semantic::lowering::ProcedureWork;
 
 use brokk_bifrost_analysis::analyzer::semantic::lowering::ProcedureWorkHandler;
-
-use brokk_bifrost_analysis::analyzer::semantic::lowering::ShortCircuitKind;
 
 use brokk_bifrost_analysis::analyzer::semantic::lowering::dispatch_procedure_work;
 
@@ -57,8 +59,6 @@ use brokk_bifrost_analysis::analyzer::semantic::lowering::formal_multiplicity;
 use brokk_bifrost_analysis::analyzer::semantic::lowering::resolve_binding_value;
 
 use brokk_bifrost_analysis::analyzer::semantic::lowering::schedule_sequential_work;
-
-use brokk_bifrost_analysis::analyzer::semantic::lowering::schedule_short_circuit_condition;
 
 use brokk_bifrost_analysis::analyzer::semantic::lowering::source_anchor_between_nodes;
 
@@ -73,8 +73,8 @@ use brokk_bifrost_analysis::analyzer::semantic::inventory::{
 };
 use brokk_bifrost_analysis::analyzer::semantic::lowering::{
     CallSiteScaffold, CleanupRoutePlanner, ControlTarget, PointMetadata, ProcedureLoweringError,
-    ProcedureLoweringSession, ProcedureLoweringStart, drive_and_finish_procedure, missing_field,
-    node_text, source_anchor,
+    ProcedureLoweringSession, ProcedureLoweringStart, drive_procedure_work, finish_procedure,
+    missing_field, node_text, source_anchor,
 };
 use brokk_bifrost_analysis::analyzer::semantic::*;
 use brokk_bifrost_analysis::impl_program_semantics_provider;
@@ -131,6 +131,78 @@ fn body_components(node: Node<'_>) -> BodyComponents<'_> {
     parts
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RubyStringLiteralMode {
+    Frozen,
+    Mutable,
+    Unknown,
+}
+
+// Inspect only leading # line-comment nodes, skipping =begin blocks. With no
+// key mention, Mutable assumes --enable-frozen-string-literal is absent. Exactly
+// one canonical unquoted directive is accepted on line 1, or line 2 immediately
+// after a line 1 shebang. Any other mention or repeated mention is Unknown.
+// Scan the entire leading block so a later mention cannot be overlooked.
+fn ruby_string_literal_mode(root: Node<'_>, source: &str) -> RubyStringLiteralMode {
+    let mut directive = None;
+    let mut shebang = false;
+    let mut cursor = root.walk();
+    for comment in root.children(&mut cursor) {
+        if comment.kind() != "comment" {
+            break;
+        }
+        let Some(text) = node_text(source, comment) else {
+            continue;
+        };
+        if !text.starts_with('#') {
+            continue;
+        }
+        let position = comment.start_position();
+        if position.row == 0 && position.column == 0 && text.starts_with("#!") {
+            shebang = true;
+        }
+        let mentions_key = text
+            .as_bytes()
+            .windows(b"frozen_string_literal".len())
+            .any(|window| {
+                window
+                    .iter()
+                    .zip(b"frozen_string_literal")
+                    .all(|(&actual, &expected)| {
+                        actual.eq_ignore_ascii_case(&expected)
+                            || (expected == b'_' && actual == b'-')
+                    })
+            });
+        if !mentions_key {
+            continue;
+        }
+        let canonical = text
+            .strip_prefix('#')
+            .and_then(|text| text.split_once(':'))
+            .and_then(|(key, value)| {
+                let key = key.trim_ascii();
+                let value = value.trim_ascii();
+                let key_matches = key.eq_ignore_ascii_case("frozen_string_literal")
+                    || key.eq_ignore_ascii_case("frozen-string-literal");
+                if !key_matches {
+                    None
+                } else if value.eq_ignore_ascii_case("true") {
+                    Some(RubyStringLiteralMode::Frozen)
+                } else if value.eq_ignore_ascii_case("false") {
+                    Some(RubyStringLiteralMode::Mutable)
+                } else {
+                    None
+                }
+            });
+        let valid_line = position.row == 0 || (position.row == 1 && shebang);
+        if directive.is_some() || canonical.is_none() || !valid_line {
+            return RubyStringLiteralMode::Unknown;
+        }
+        directive = canonical;
+    }
+    directive.unwrap_or(RubyStringLiteralMode::Mutable)
+}
+
 fn body_has_rescue_or_ensure(node: Node<'_>) -> bool {
     named_children(node)
         .into_iter()
@@ -165,6 +237,16 @@ fn branch_statements(node: Node<'_>) -> Vec<Node<'_>> {
     } else {
         vec![node]
     }
+}
+
+// Heredoc bodies are grammar extras evaluated where attached; their opener
+// remains the value of the enclosing expression.
+fn ruby_result_tail<'tree>(children: &[Node<'tree>]) -> Option<Node<'tree>> {
+    children
+        .iter()
+        .rev()
+        .copied()
+        .find(|node| node.kind() != "heredoc_body")
 }
 
 fn statement_definitely_abrupt(node: Node<'_>) -> bool {
@@ -228,7 +310,7 @@ fn ruby_statement_kind(node: Node<'_>) -> Option<&'static str> {
         "while" | "until" | "while_modifier" | "until_modifier" => "while",
         "for" => "for",
         "begin" => "try",
-        "case" | "case_match" => "case",
+        "case" | "case_match" => "switch",
         _ => "expression",
     })
 }
@@ -428,6 +510,21 @@ fn assignment_target_dispatches(node: Node<'_>) -> bool {
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RubyCallBlock {
+    None,
+    Attached,
+    Pass,
+}
+
+pub(super) fn is_ruby_block_pass(argument: &SemanticCallArgument) -> bool {
+    matches!(
+        &argument.expansion,
+        CallArgumentExpansion::Direct(ArgumentDomain::LanguageDefined(domain))
+            if domain.as_ref() == "ruby.block_pass"
+    )
+}
+
 /// The values and points one ordinary Ruby call site joins.
 struct RubyMethodCall {
     invoke: ProgramPointId,
@@ -466,10 +563,11 @@ fn ruby_logical_not_operand<'tree>(source: &str, node: Node<'tree>) -> Option<No
 
 fn peel_ruby_condition_parentheses(mut node: Node<'_>) -> Node<'_> {
     while node.kind() == "parenthesized_statements" {
-        let Some(inner) = first_runtime_named_child(node) else {
+        let children = runtime_expression_children(node);
+        let [inner] = children.as_slice() else {
             break;
         };
-        node = inner;
+        node = *inner;
     }
     node
 }
@@ -518,6 +616,51 @@ fn is_short_circuit_binary(source: &str, node: Node<'_>) -> bool {
     node.child_by_field_name("operator")
         .and_then(|operator| node_text(source, operator))
         .is_some_and(|operator| matches!(operator, "&&" | "and" | "||" | "or"))
+}
+
+fn plain_string(node: Node<'_>) -> bool {
+    node.kind() == "string"
+        && named_children(node)
+            .iter()
+            .all(|part| matches!(part.kind(), "string_content" | "escape_sequence"))
+}
+
+fn ruby_static_call_receiver(node: Node<'_>) -> bool {
+    if node.kind() != "scope_resolution"
+        || !node.parent().is_some_and(|parent| {
+            parent.kind() == "call"
+                && parent
+                    .child_by_field_name("receiver")
+                    .is_some_and(|receiver| receiver.id() == node.id())
+        })
+    {
+        return false;
+    }
+    let mut stack = vec![node];
+    let mut found_constant = false;
+    while let Some(part) = stack.pop() {
+        match part.kind() {
+            "scope_resolution" => stack.extend(named_children(part)),
+            "constant" => found_constant = true,
+            _ => return false,
+        }
+    }
+    found_constant
+}
+
+/// The closing token of a Ruby regexp is its one-character delimiter
+/// followed by the option letters (`/o`, `}io`); `o` interpolates once.
+fn ruby_regex_is_once_only(source: &str, node: Node<'_>) -> bool {
+    node.child(node.child_count().saturating_sub(1))
+        .filter(|close| !close.is_named())
+        .and_then(|close| node_text(source, close))
+        .is_some_and(|close| close.chars().skip(1).any(|option| option == 'o'))
+}
+
+fn has_interpolation(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .any(|child| child.kind() == "interpolation")
 }
 
 fn is_runtime_leaf(kind: &str) -> bool {
@@ -1059,33 +1202,39 @@ impl ProgramSemanticsLowerer for RubySemanticLowerer {
         cancellation: &CancellationToken,
         _memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Result<SemanticOutcome<Vec<ProcedureSemanticsParts>>, SemanticProviderError> {
-        let (specs, mut initial_work, mut inventory_work) =
-            match enumerate_procedures(file, prepared, budget, cancellation)? {
-                ProcedureEnumeration::Complete {
-                    value,
-                    initial_work,
-                    inventory_work,
-                } => (value, initial_work, inventory_work),
-                ProcedureEnumeration::ExceededBudget { exceeded, work } => {
-                    return Ok(SemanticOutcome::ExceededBudget {
-                        partial: None,
-                        exceeded,
-                        work,
-                    });
-                }
-                ProcedureEnumeration::Cancelled { work } => {
-                    return Ok(SemanticOutcome::Cancelled {
-                        partial: None,
-                        work,
-                    });
-                }
-                ProcedureEnumeration::Unknown { work } => {
-                    return Ok(SemanticOutcome::Unknown {
-                        partial: None,
-                        work,
-                    });
-                }
-            };
+        let (
+            RubyProcedureEnumeration {
+                specs,
+                unmodeled_heredocs,
+            },
+            mut initial_work,
+            mut inventory_work,
+        ) = match enumerate_procedures(file, prepared, budget, cancellation)? {
+            ProcedureEnumeration::Complete {
+                value,
+                initial_work,
+                inventory_work,
+            } => (value, initial_work, inventory_work),
+            ProcedureEnumeration::ExceededBudget { exceeded, work } => {
+                return Ok(SemanticOutcome::ExceededBudget {
+                    partial: None,
+                    exceeded,
+                    work,
+                });
+            }
+            ProcedureEnumeration::Cancelled { work } => {
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: None,
+                    work,
+                });
+            }
+            ProcedureEnumeration::Unknown { work } => {
+                return Ok(SemanticOutcome::Unknown {
+                    partial: None,
+                    work,
+                });
+            }
+        };
 
         let mut staged_budget = budget.clone();
         staged_budget.charge_work(inventory_work);
@@ -1110,7 +1259,19 @@ impl ProgramSemanticsLowerer for RubySemanticLowerer {
                     work: inventory_work.conservative_add(*work),
                 });
             }
-            Err(RubyLoweringError::Invalid(detail)) => {
+            Err(RubyLoweringError::Memory(error, _)) => {
+                return Err(SemanticProviderError::Memory(error));
+            }
+            Err(RubyLoweringError::IndexOverflow(kind)) => {
+                let failure = SemanticProviderError::IndexOverflow(kind.into());
+                // dual-write: failure
+                brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                return Err(failure);
+            }
+            Err(
+                RubyLoweringError::Invalid(detail)
+                | RubyLoweringError::UnsupportedCallableShape(detail),
+            ) => {
                 return Err(SemanticProviderError::internal(detail));
             }
         };
@@ -1154,7 +1315,19 @@ impl ProgramSemanticsLowerer for RubySemanticLowerer {
                         work,
                     });
                 }
-                Err(RubyLoweringError::Invalid(detail)) => {
+                Err(RubyLoweringError::Memory(error, _)) => {
+                    return Err(SemanticProviderError::Memory(error));
+                }
+                Err(RubyLoweringError::IndexOverflow(kind)) => {
+                    let failure = SemanticProviderError::IndexOverflow(kind.into());
+                    // dual-write: failure
+                    brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                    return Err(failure);
+                }
+                Err(
+                    RubyLoweringError::Invalid(detail)
+                    | RubyLoweringError::UnsupportedCallableShape(detail),
+                ) => {
                     return Err(SemanticProviderError::internal(detail));
                 }
             };
@@ -1192,12 +1365,26 @@ impl ProgramSemanticsLowerer for RubySemanticLowerer {
                     work,
                 });
             }
-            Err(RubyLoweringError::Invalid(detail)) => {
+            Err(RubyLoweringError::Memory(error, _)) => {
+                return Err(SemanticProviderError::Memory(error));
+            }
+            Err(RubyLoweringError::IndexOverflow(kind)) => {
+                let failure = SemanticProviderError::IndexOverflow(kind.into());
+                // dual-write: failure
+                brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+                return Err(failure);
+            }
+            Err(
+                RubyLoweringError::Invalid(detail)
+                | RubyLoweringError::UnsupportedCallableShape(detail),
+            ) => {
                 return Err(SemanticProviderError::internal(detail));
             }
         };
         binding_work = binding_work.conservative_add(prepass_work);
 
+        let string_literal_mode =
+            ruby_string_literal_mode(prepared.tree().root_node(), prepared.source());
         brokk_bifrost_analysis::analyzer::semantic::lowering::lower_procedure_batch_with_prepass_work(
             specs.iter().zip(&bindings_by_procedure),
             SemanticWork::default(),
@@ -1209,9 +1396,11 @@ impl ProgramSemanticsLowerer for RubySemanticLowerer {
                     prepared,
                     spec,
                     RubyProcedureIndexes {
+                        string_literal_mode,
                         properties: &property_inventory,
                         local_bindings: &local_bindings.timeline,
                         function_value_targets: &function_value_targets,
+                        unmodeled_heredocs: &unmodeled_heredocs,
                     },
                     local_bindings.has_parameter_defaults,
                     staged_budget,
@@ -1247,7 +1436,40 @@ struct ProcedureSpec<'tree> {
     properties: ProcedureProperties,
 }
 
-type ProcedureEnumeration<'tree> = ProcedureInventoryOutcome<Vec<ProcedureSpec<'tree>>>;
+type ProcedureEnumeration<'tree> = ProcedureInventoryOutcome<RubyProcedureEnumeration<'tree>>;
+
+struct RubyProcedureEnumeration<'tree> {
+    specs: Vec<ProcedureSpec<'tree>>,
+    /// `heredoc_beginning` node ids whose value lowering does not derive.
+    unmodeled_heredocs: HashSet<usize>,
+}
+
+/// A heredoc's text is a grammar extra: tree-sitter-ruby attaches each
+/// `heredoc_body` after the line that holds its `heredoc_beginning`, often as
+/// a later sibling statement, so the body's interpolations are not operands
+/// of the beginning's value. Beginnings and bodies pair in document order
+/// unless a heredoc starts inside another heredoc's body, where the nested
+/// body precedes later beginnings of the outer line. Lowering does not
+/// relocate a body's interpolations to its beginning, so a beginning whose
+/// body interpolates keeps an explicit value gap, and so does every beginning
+/// when the pairing is not plain (nesting, or counts that disagree in a
+/// malformed tree). A static heredoc's value carries no operand and needs
+/// none.
+fn unmodeled_heredocs(
+    beginnings: &[Node<'_>],
+    bodies: &[Node<'_>],
+    nested: bool,
+) -> HashSet<usize> {
+    if nested || beginnings.len() != bodies.len() {
+        return beginnings.iter().map(Node::id).collect();
+    }
+    beginnings
+        .iter()
+        .zip(bodies)
+        .filter(|(_, body)| has_interpolation(**body))
+        .map(|(beginning, _)| beginning.id())
+        .collect()
+}
 
 struct ProcedureEnumerationFrame<'tree> {
     node: Node<'tree>,
@@ -1256,6 +1478,7 @@ struct ProcedureEnumerationFrame<'tree> {
     member_context: bool,
     singleton_context: bool,
     synthetic_body_scope: Option<SyntheticBodyScope>,
+    in_heredoc_body: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1274,6 +1497,10 @@ fn enumerate_procedures<'tree>(
     let mut inventory =
         ProcedureInventoryBuilder::new(file, prepared.dialect(), root, "ruby-source", budget)?;
     let mut specs = Vec::new();
+    // The preorder walk below visits named nodes in document order.
+    let mut heredoc_beginnings = Vec::new();
+    let mut heredoc_bodies = Vec::new();
+    let mut nested_heredoc = false;
     let mut stack = vec![ProcedureEnumerationFrame {
         node: root,
         lexical_parent: None,
@@ -1281,6 +1508,7 @@ fn enumerate_procedures<'tree>(
         member_context: false,
         singleton_context: false,
         synthetic_body_scope: None,
+        in_heredoc_body: false,
     }];
 
     while let Some(frame) = stack.pop() {
@@ -1290,6 +1518,15 @@ fn enumerate_procedures<'tree>(
         if let Err(stop) = inventory.charge_traversal_entry() {
             return Ok(stop.into_outcome());
         }
+        match frame.node.kind() {
+            "heredoc_beginning" => {
+                nested_heredoc |= frame.in_heredoc_body;
+                heredoc_beginnings.push(frame.node);
+            }
+            "heredoc_body" => heredoc_bodies.push(frame.node),
+            _ => {}
+        }
+        let child_in_heredoc_body = frame.in_heredoc_body || frame.node.kind() == "heredoc_body";
 
         let mut child_path = frame.declaration_path;
         let mut child_member_context = frame.member_context;
@@ -1408,11 +1645,17 @@ fn enumerate_procedures<'tree>(
                 member_context,
                 singleton_context,
                 synthetic_body_scope: synthetic,
+                in_heredoc_body: child_in_heredoc_body,
             });
         }
     }
 
-    Ok(inventory.complete(specs))
+    let unmodeled_heredocs =
+        unmodeled_heredocs(&heredoc_beginnings, &heredoc_bodies, nested_heredoc);
+    Ok(inventory.complete(RubyProcedureEnumeration {
+        specs,
+        unmodeled_heredocs,
+    }))
 }
 
 struct CallableShape<'tree> {
@@ -1518,7 +1761,11 @@ fn callable_shape<'tree>(
             invocation: immediate,
             call_boundary: ProcedureCallBoundary::Direct,
             receiver_binding: Default::default(),
-            construction_return: Default::default(),
+            construction_return: if kind == ProcedureKind::Constructor {
+                brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::PreservesAllocation
+            } else {
+                brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::MayReplaceAllocation
+            },
             // A lambda or block body is not a named member of anything, so no
             // later declaration can redefine or override the callable this
             // literal names: its dispatch is closed. Every other Ruby callable
@@ -1621,12 +1868,15 @@ enum RubyLocalStorage {
 
 struct LoweringContext<'tree, 'targets> {
     source: &'tree str,
+    string_literal_mode: RubyStringLiteralMode,
     session: ProcedureLoweringSession<'targets>,
     procedure_id: ProcedureId,
     procedure_kind: ProcedureKind,
     procedure_body_node_id: usize,
     procedure_runtime_body_node_id: usize,
     expression_values: HashMap<usize, ValueId>,
+    continuation_sources: Vec<(ProgramPointId, ValueId)>,
+    literal_materializations: HashMap<usize, ValueId>,
     properties: &'targets RubyPropertyInventory,
     parameters: HashMap<Box<str>, ValueId>,
     locals: HashMap<Box<str>, ValueId>,
@@ -1643,6 +1893,7 @@ struct LoweringContext<'tree, 'targets> {
     controls: HashMap<ScopeFrameId, Box<[RubyControlFrame]>>,
     local_bindings: &'targets LocalBindingTimeline,
     function_value_targets: &'targets RubyFunctionValueTargets,
+    unmodeled_heredocs: &'targets HashSet<usize>,
 }
 
 impl<'tree, 'targets> ProcedureWorkHandler<'tree> for LoweringContext<'tree, 'targets> {
@@ -1696,9 +1947,11 @@ impl<'tree, 'targets> ProcedureWorkHandler<'tree> for LoweringContext<'tree, 'ta
 }
 
 struct RubyProcedureIndexes<'targets> {
+    string_literal_mode: RubyStringLiteralMode,
     properties: &'targets RubyPropertyInventory,
     local_bindings: &'targets LocalBindingTimeline,
     function_value_targets: &'targets RubyFunctionValueTargets,
+    unmodeled_heredocs: &'targets HashSet<usize>,
 }
 
 fn lower_procedure<'tree, 'request>(
@@ -1715,6 +1968,7 @@ fn lower_procedure<'tree, 'request>(
         spec.kind,
         SourceMappingId::new(0),
         EvidenceId::new(0),
+        spec.properties,
     );
     parts.lexical_parent = spec.lexical_parent;
     parts.properties = spec.properties;
@@ -1747,12 +2001,15 @@ fn lower_procedure<'tree, 'request>(
     };
     let mut context = LoweringContext {
         source: prepared.source(),
+        string_literal_mode: indexes.string_literal_mode,
         session,
         procedure_id: spec.id,
         procedure_kind: spec.kind,
         procedure_body_node_id: spec.body.id(),
         procedure_runtime_body_node_id: runtime_body.id(),
         expression_values: HashMap::default(),
+        continuation_sources: Vec::new(),
+        literal_materializations: HashMap::default(),
         properties: indexes.properties,
         parameters: HashMap::default(),
         locals: HashMap::default(),
@@ -1772,6 +2029,7 @@ fn lower_procedure<'tree, 'request>(
         controls: HashMap::default(),
         local_bindings: indexes.local_bindings,
         function_value_targets: indexes.function_value_targets,
+        unmodeled_heredocs: indexes.unmodeled_heredocs,
     };
     context.controls.insert(function_scope, Box::new([]));
     context.emit_procedure_inputs(&mut builder, entry, spec.callable)?;
@@ -1849,7 +2107,7 @@ fn lower_procedure<'tree, 'request>(
                 continue_target: boundary,
                 continue_edge_kind: ControlEdgeKind::Normal,
             },
-        );
+        )?;
         context.copy_controls(function_scope, nonlocal_scope);
         context.nonlocal_cleanup_label = Some(label);
         body_parent_scope = nonlocal_scope;
@@ -1876,7 +2134,7 @@ fn lower_procedure<'tree, 'request>(
                 continue_target: normal_exit,
                 continue_edge_kind: ControlEdgeKind::Normal,
             },
-        );
+        )?;
         context.copy_controls(body_parent_scope, exit_scope);
         let redo_label = context.next_label("callable-redo");
         let redo_scope = builder.push_scope(
@@ -1888,7 +2146,7 @@ fn lower_procedure<'tree, 'request>(
                 continue_target: body_entry,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         context.extend_controls(
             exit_scope,
             redo_scope,
@@ -1953,15 +2211,28 @@ fn lower_procedure<'tree, 'request>(
             scope: body_scope,
         })
     };
-    drive_and_finish_procedure(
-        builder,
+    drive_procedure_work(
+        &mut builder,
         initial,
-        entry,
-        normal_exit,
-        exceptional_exit,
         cancellation,
         |builder, work, stack| dispatch_procedure_work(&mut context, builder, work, stack),
-    )
+    )?;
+    if !context.continuation_sources.is_empty() {
+        let (missing, reachable) = builder.values_depending_on_unproduced(entry);
+        for &(point, value) in &context.continuation_sources {
+            if reachable[point.index()] && missing.contains(&value) {
+                context.session.record_gap(
+                    &mut builder,
+                    point,
+                    SemanticGapSubject::Value(value),
+                    SemanticCapability::Values,
+                    SemanticGapKind::Unknown,
+                    "Ruby continuation source has no value producer",
+                )?;
+            }
+        }
+    }
+    finish_procedure(builder, entry, normal_exit, exceptional_exit, cancellation)
 }
 
 impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
@@ -2107,6 +2378,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         node: Node<'tree>,
         kind: SemanticValueKind,
     ) -> Result<ValueId, RubyLoweringError> {
+        let kind =
+            if self.string_literal_mode == RubyStringLiteralMode::Frozen && plain_string(node) {
+                SemanticValueKind::Constant
+            } else {
+                kind
+            };
         self.session.cached_node_value(
             builder,
             &mut self.expression_values,
@@ -2450,11 +2727,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         &mut self,
         builder: &mut ProcedureCfgBuilder,
         node: Node<'tree>,
-    ) -> Result<Option<ValueId>, RubyLoweringError> {
-        let Some(index) = (node.kind() == "integer")
-            .then(|| node_text(self.source, node))
-            .flatten()
-            .and_then(|text| text.parse::<u64>().ok())
+    ) -> Result<Option<(ValueId, u128)>, RubyLoweringError> {
+        let Some(index) =
+            ruby_integer_magnitude(node, self.source).and_then(|value| u64::try_from(value).ok())
         else {
             return Ok(None);
         };
@@ -2464,11 +2739,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             &index,
             node.id(),
         ) {
-            return Ok(Some(value));
+            return Ok(Some((value, u128::from(index))));
         }
         let value = self.expression_value(builder, node, SemanticValueKind::Constant)?;
         self.constant_index_values.insert(index, value);
-        Ok(Some(value))
+        Ok(Some((value, u128::from(index))))
     }
 
     fn add_dynamic_index_gap(
@@ -2503,7 +2778,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 first_runtime_named_child(argument).unwrap_or(argument),
                 CallArgumentExpansion::Spread(ArgumentDomain::Keyword),
             ),
-            "block_argument" | "forward_argument" => (
+            "block_argument" => (
+                first_runtime_named_child(argument).unwrap_or(argument),
+                CallArgumentExpansion::Direct(ArgumentDomain::LanguageDefined(
+                    "ruby.block_pass".into(),
+                )),
+            ),
+            "forward_argument" => (
                 first_runtime_named_child(argument).unwrap_or(argument),
                 CallArgumentExpansion::Unclassified,
             ),
@@ -2512,11 +2793,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 CallArgumentExpansion::Direct(ArgumentDomain::Positional),
             ),
         };
-        let value = self.expression_value(
-            builder,
-            value_node,
-            expression_value_kind(self.source, value_node),
-        )?;
+        let value = self.literal_operand_value(builder, value_node)?;
         let keyword = if argument.kind() == "pair" {
             argument.child_by_field_name("key").and_then(|key| {
                 if !matches!(key.kind(), "simple_symbol" | "hash_key_symbol") {
@@ -2616,15 +2893,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             "parenthesized_statements" => {
                 let children = runtime_statement_children(node);
+                if !self.expression_values.contains_key(&node.id()) {
+                    return self.schedule_statements(builder, entry, &children, next, scope, stack);
+                }
                 let terminal = self.point(builder, node, Vec::new())?;
                 let result =
                     self.expression_value(builder, node, expression_value_kind(self.source, node))?;
-                let source = if let Some(last) = children.last() {
-                    self.expression_value(
-                        builder,
-                        *last,
-                        expression_value_kind(self.source, *last),
-                    )?
+                let source = if let Some(last) = ruby_result_tail(&children) {
+                    self.expression_value(builder, last, expression_value_kind(self.source, last))?
                 } else {
                     self.value(builder, terminal, SemanticValueKind::Null)?
                 };
@@ -2768,12 +3044,56 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.assignment(builder, node, entry, next, scope, stack)
             }
             "element_reference" => self.element_reference(builder, node, entry, next, scope, stack),
+            "hash" | "array" => self.literal_expression(builder, node, entry, next, scope, stack),
+            "string"
+                if plain_string(node)
+                    && self.string_literal_mode != RubyStringLiteralMode::Mutable =>
+            {
+                let value = self.expression_value(builder, node, SemanticValueKind::Temporary)?;
+                if self.string_literal_mode == RubyStringLiteralMode::Unknown {
+                    self.session.add_gap_with_impacts_and_discharge(
+                        builder,
+                        entry,
+                        SemanticGapSubject::Value(value),
+                        SemanticCapability::LocalFlow,
+                        SemanticGapImpacts::NONE,
+                        SemanticGapKind::Unsupported,
+                        SemanticGapDischarge::DataDependency,
+                        "Ruby string literal mode is unknown",
+                    )?;
+                }
+                self.session.add_target_edge(builder, entry, next)
+            }
+            "string" if plain_string(node) => {
+                self.literal_expression(builder, node, entry, next, scope, stack)
+            }
             "identifier" => self.ambiguous_identifier(builder, node, entry, next, scope, stack),
             "instance_variable" => self.instance_variable_access(builder, node, entry, next),
             "method" | "singleton_method" | "lambda" | "block" | "do_block" => {
                 self.callable_value(builder, node, entry, next)
             }
             "super" => self.unsupported_super(builder, node, entry, next, scope, stack),
+            "bare_string" if !has_interpolation(node) => {
+                self.expression_value(builder, node, SemanticValueKind::Constant)?;
+                let children = runtime_expression_children(node);
+                self.schedule_expressions(builder, entry, &children, next, scope, stack)
+            }
+            "scope_resolution" if ruby_static_call_receiver(node) => {
+                self.expression_value(builder, node, SemanticValueKind::Constant)?;
+                let children = runtime_expression_children(node);
+                self.schedule_expressions(builder, entry, &children, next, scope, stack)
+            }
+            "string" | "bare_string" | "bare_symbol" | "delimited_symbol" | "regex"
+                if has_interpolation(node) =>
+            {
+                self.interpolated_literal(builder, node, entry, next, scope, stack)
+            }
+            "subshell" => self.subshell(builder, node, entry, next, scope, stack),
+            "chained_string" | "string_array" | "symbol_array" => {
+                self.literal_from_parts(builder, node, entry, next, scope, stack)
+            }
+            "interpolation" => self.interpolation(builder, node, entry, next, scope, stack),
+            "heredoc_beginning" => self.heredoc_beginning(builder, node, entry, next),
             _ if is_runtime_leaf(node.kind()) => {
                 let value =
                     self.expression_value(builder, node, expression_value_kind(self.source, node))?;
@@ -2781,10 +3101,294 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.session.add_target_edge(builder, entry, next)
             }
             _ => {
+                if let Some(&result) = self.expression_values.get(&node.id()) {
+                    self.session.record_gap(
+                        builder,
+                        entry,
+                        SemanticGapSubject::Value(result),
+                        SemanticCapability::Values,
+                        SemanticGapKind::Unsupported,
+                        "Ruby expression result is not modeled",
+                    )?;
+                }
                 let children = runtime_expression_children(node);
                 self.schedule_expressions(builder, entry, &children, next, scope, stack)
             }
         }
+    }
+
+    fn literal_operand_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+    ) -> Result<ValueId, RubyLoweringError> {
+        let mut aggregate = node;
+        while aggregate.kind() == "parenthesized_statements" {
+            let children = runtime_expression_children(aggregate);
+            let [inner] = children.as_slice() else { break };
+            aggregate = *inner;
+        }
+        let value =
+            self.expression_value(builder, node, expression_value_kind(self.source, node))?;
+        if self.string_literal_mode != RubyStringLiteralMode::Mutable && plain_string(aggregate) {
+            return self.expression_value(builder, aggregate, SemanticValueKind::Temporary);
+        }
+        if !matches!(aggregate.kind(), "hash" | "array") && !plain_string(aggregate) {
+            return Ok(value);
+        }
+        let node = aggregate;
+        let metadata = self.session.add_value_mapping(builder, node)?;
+        let target = self.session.add_value_with_metadata(
+            builder,
+            metadata,
+            SemanticValueKind::Temporary,
+        )?;
+        assert!(
+            self.literal_materializations
+                .insert(node.id(), target)
+                .is_none()
+        );
+        Ok(target)
+    }
+
+    fn literal_expression(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut WorkStack<'_, 'tree>,
+    ) -> Result<(), RubyLoweringError> {
+        let result =
+            self.expression_value(builder, node, expression_value_kind(self.source, node))?;
+        self.session
+            .add_allocation(builder, entry, result, AllocationKind::Object)?;
+        let terminal = self.point(builder, node, Vec::new())?;
+        if let Some(target) = self.literal_materializations.remove(&node.id()) {
+            self.append_effect(
+                builder,
+                terminal,
+                SemanticEffect::Assignment {
+                    target,
+                    value: result,
+                },
+            )?;
+        }
+        self.session.add_target_edge(builder, terminal, next)?;
+        let children = if node.kind() == "string" {
+            Vec::new()
+        } else {
+            runtime_expression_children(node)
+        };
+        let first_splat = children
+            .iter()
+            .position(|child| child.kind() == "splat_argument");
+        let mut continuation = EdgeTarget::normal(terminal);
+        let mut later_keys = HashSet::default();
+        for (ordinal, child) in children.into_iter().enumerate().rev() {
+            let store = self.point(builder, child, Vec::new())?;
+            let pair = if node.kind() == "hash" && child.kind() == "pair" {
+                child
+                    .child_by_field_name("key")
+                    .zip(child.child_by_field_name("value"))
+            } else {
+                None
+            };
+            let value_node = if node.kind() == "array" && child.kind() != "splat_argument" {
+                Some(child)
+            } else {
+                pair.map(|(_, value)| value)
+            };
+            if let Some(value_node) = value_node {
+                // Single-expression parentheses yield their inner value.
+                let mut supported_node = value_node;
+                while supported_node.kind() == "parenthesized_statements" {
+                    let children = runtime_expression_children(supported_node);
+                    let [inner] = children.as_slice() else { break };
+                    supported_node = *inner;
+                }
+                // Only forms whose lowering defines the node's own value (or
+                // records its own gap) may feed a store.
+                let supported_literal_value = is_runtime_leaf(supported_node.kind())
+                    || supported_node.kind() == "binary"
+                    || matches!(
+                        supported_node.kind(),
+                        "identifier"
+                            | "if"
+                            | "unless"
+                            | "elsif"
+                            | "if_modifier"
+                            | "unless_modifier"
+                            | "conditional"
+                            | "case"
+                            | "case_match"
+                            | "begin"
+                            | "instance_variable"
+                            | "call"
+                            | "unary"
+                            | "element_reference"
+                            | "hash"
+                            | "array"
+                            | "method"
+                            | "singleton_method"
+                            | "lambda"
+                            | "block"
+                            | "do_block"
+                            | "super"
+                    )
+                    || plain_string(supported_node);
+                if !supported_literal_value {
+                    self.session.add_partitioned_gap(
+                        builder,
+                        store,
+                        SemanticGapSubject::Value(result),
+                        SemanticCapability::IndexMemory,
+                        SemanticGapImpacts::single(SemanticGapImpact::HeapWrite),
+                        SemanticGapKind::Unsupported,
+                        "unsupported Ruby literal value is not modeled",
+                    )?;
+                }
+                let value = self.literal_operand_value(builder, value_node)?;
+                let (kind, dynamic) = if let Some((key, _)) = pair {
+                    let property = match key.kind() {
+                        "simple_symbol" | "hash_key_symbol" => {
+                            let range = ruby_semantic_identifier_range(key, self.source);
+                            self.source
+                                .get(range.start_byte..range.end_byte)
+                                .map(|s| format!("symbol:{s}"))
+                        }
+                        // Escapes such as `\xE9` insert raw bytes that the
+                        // structural decoder maps to characters, so only
+                        // escape-free strings get an exact key.
+                        "string"
+                            if named_children(key)
+                                .iter()
+                                .all(|part| part.kind() == "string_content") =>
+                        {
+                            // A quoted label (`"k": v`) is a Symbol key;
+                            // only `"k" => v` is a String key.
+                            let label = !child
+                                .children(&mut child.walk())
+                                .any(|token| !token.is_named() && token.kind() == "=>");
+                            let domain = if label { "symbol" } else { "string" };
+                            brokk_bifrost_ruby::structural::RubyStructuralSpec
+                                .string_literal_value(key, self.source)
+                                .map(|value| format!("{domain}:{value}"))
+                        }
+                        _ => None,
+                    };
+                    // Prefixes distinguish Ruby's String and Symbol key domains.
+                    if let Some(key) = property {
+                        (MemoryLocationKind::Property { base: result, key }, false)
+                    } else {
+                        let index = ruby_integer_magnitude(key, self.source);
+                        let index_value = if let Some(index) = index {
+                            let metadata = self.session.add_value_mapping(builder, key)?;
+                            Some(self.session.add_value_with_metadata(
+                                builder,
+                                metadata,
+                                SemanticValueKind::UnsignedInteger(index),
+                            )?)
+                        } else {
+                            None
+                        };
+                        (
+                            MemoryLocationKind::Index {
+                                base: result,
+                                index: index_value,
+                                constant_index: index,
+                                identity: IndexedLocationIdentity::Element,
+                            },
+                            index.is_none(),
+                        )
+                    }
+                } else if first_splat.is_some_and(|splat| splat < ordinal) {
+                    // An earlier splat expands to an unknown number of
+                    // elements, so the syntactic ordinal is not the index.
+                    (
+                        MemoryLocationKind::Index {
+                            base: result,
+                            index: None,
+                            constant_index: None,
+                            identity: IndexedLocationIdentity::Element,
+                        },
+                        true,
+                    )
+                } else {
+                    let metadata = self.session.add_value_mapping(builder, child)?;
+                    let index = self.session.add_value_with_metadata(
+                        builder,
+                        metadata,
+                        SemanticValueKind::UnsignedInteger(ordinal as u128),
+                    )?;
+                    (
+                        MemoryLocationKind::Index {
+                            base: result,
+                            index: Some(index),
+                            constant_index: Some(ordinal as u128),
+                            identity: IndexedLocationIdentity::Element,
+                        },
+                        false,
+                    )
+                };
+                // Ruby keeps the last identical exact key. All operands still run,
+                // but earlier stores cannot contribute to the completed hash.
+                let overwritten = if pair.is_some() {
+                    let exact = match &kind {
+                        MemoryLocationKind::Property { key, .. } => Some(key.clone()),
+                        MemoryLocationKind::Index {
+                            constant_index: Some(index),
+                            ..
+                        } => Some(format!("integer:{index}")),
+                        _ => None,
+                    };
+                    exact.is_some_and(|key| !later_keys.insert(key))
+                } else {
+                    false
+                };
+                let access = if matches!(kind, MemoryLocationKind::Property { .. }) {
+                    MemoryAccessKind::Property
+                } else {
+                    MemoryAccessKind::Index
+                };
+                let location = self.session.add_memory_location(builder, store, kind)?;
+                if dynamic {
+                    self.add_dynamic_index_gap(builder, store, location)?;
+                }
+                if !overwritten {
+                    self.append_effect(
+                        builder,
+                        store,
+                        SemanticEffect::MemoryStore {
+                            kind: access,
+                            location,
+                            value,
+                        },
+                    )?;
+                }
+            } else {
+                self.session.add_partitioned_gap(
+                    builder,
+                    store,
+                    SemanticGapSubject::Value(result),
+                    SemanticCapability::IndexMemory,
+                    SemanticGapImpacts::single(SemanticGapImpact::HeapWrite),
+                    SemanticGapKind::Unsupported,
+                    "expanded or unsupported Ruby literal entry is not modeled",
+                )?;
+            }
+            self.session.add_target_edge(builder, store, continuation)?;
+            let evaluation = self.point(builder, child, Vec::new())?;
+            stack.push(Work::Expression {
+                node: child,
+                entry: evaluation,
+                next: EdgeTarget::normal(store),
+                scope,
+            });
+            continuation = EdgeTarget::normal(evaluation);
+        }
+        self.session.add_target_edge(builder, entry, continuation)
     }
 
     fn emit_field_memory_load(
@@ -2852,40 +3456,86 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), RubyLoweringError> {
-        if let Some(value) = ruby_folded_boolean_constant(self.source, node) {
-            let taken = if value { when_true } else { when_false };
-            self.session.add_target_edge(builder, entry, taken)?;
-            return self.record_guard(
-                builder,
-                entry,
-                GuardPredicate::ConstantBoolean { value },
-                None,
-                value.then_some(when_true),
-                (!value).then_some(when_false),
-            );
-        }
-        if let Some(operand) = ruby_logical_not_operand(self.source, node) {
-            stack.push(Work::Condition {
-                node: operand,
-                entry,
-                when_true: when_false,
-                when_false: when_true,
-                scope,
-            });
-            return Ok(());
-        }
         if node.kind() == "parenthesized_statements" {
             let children = runtime_expression_children(node);
             if let [child] = children.as_slice() {
+                let result = self.expression_values.get(&node.id()).copied();
+                let true_end = self.guarded_result_continuation(
+                    builder,
+                    *child,
+                    result,
+                    when_true,
+                    ControlEdgeKind::ConditionalTrue,
+                )?;
+                let false_end = self.guarded_result_continuation(
+                    builder,
+                    *child,
+                    result,
+                    when_false,
+                    ControlEdgeKind::ConditionalFalse,
+                )?;
                 stack.push(Work::Condition {
                     node: *child,
                     entry,
-                    when_true,
-                    when_false,
+                    when_true: true_end,
+                    when_false: false_end,
                     scope,
                 });
                 return Ok(());
             }
+        }
+        if let Some(value) = ruby_folded_boolean_constant(self.source, node) {
+            let taken = if value { when_true } else { when_false };
+            // Literal values already have their own cached identity. A
+            // consumed negation retains an unknown value even when its control folds.
+            let taken = if matches!(node.kind(), "true" | "false") {
+                taken
+            } else {
+                let result = self.expression_values.get(&node.id()).copied();
+                self.negation_result_continuation(
+                    builder,
+                    node,
+                    result,
+                    taken,
+                    if value {
+                        ControlEdgeKind::ConditionalTrue
+                    } else {
+                        ControlEdgeKind::ConditionalFalse
+                    },
+                )?
+            };
+            // `taken` is already the selected arm, so it stands for both.
+            self.session
+                .fold_constant_condition(builder, entry, value, taken, taken)?;
+            return Ok(());
+        }
+        if let Some(operand) = ruby_logical_not_operand(self.source, node) {
+            if let Some(result) = self.expression_values.get(&node.id()).copied() {
+                self.negation_gaps(builder, entry)?;
+                self.record_negation_value_gap(builder, entry, result)?;
+                let decision = self.point(builder, node, Vec::new())?;
+                self.session.add_target_edge(builder, decision, when_true)?;
+                self.session
+                    .add_target_edge(builder, decision, when_false)?;
+                stack.push(Work::Expression {
+                    node: operand,
+                    entry,
+                    next: EdgeTarget::normal(decision),
+                    scope,
+                });
+            } else {
+                if !self.is_scalar_operator_syntax(node) {
+                    self.negation_gaps(builder, entry)?;
+                }
+                stack.push(Work::Condition {
+                    node: operand,
+                    entry,
+                    when_true: when_false,
+                    when_false: when_true,
+                    scope,
+                });
+            }
+            return Ok(());
         }
         if node.kind() == "binary" {
             let operator = node
@@ -2894,19 +3544,73 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             if let Some(operator @ ("&&" | "and" | "||" | "or")) = operator {
                 let left = required_field(node, "left")?;
                 let right = required_field(node, "right")?;
+                let unwrapped_left = peel_ruby_condition_parentheses(left);
+                let unknown_negation = ruby_logical_not_operand(self.source, unwrapped_left)
+                    .is_some()
+                    && ruby_folded_boolean_constant(self.source, unwrapped_left).is_none();
+                let result = self.expression_values.get(&node.id()).copied();
+                if unknown_negation && result.is_some() {
+                    self.expression_value(builder, left, expression_value_kind(self.source, left))?;
+                }
                 let right_entry = self.point(builder, right, Vec::new())?;
-                let kind = match operator {
-                    "&&" | "and" => ShortCircuitKind::And,
-                    "||" | "or" => ShortCircuitKind::Or,
-                    _ => unreachable!("the match arm selects Ruby boolean operators"),
+                let left_true = self.guarded_result_continuation(
+                    builder,
+                    left,
+                    result,
+                    when_true,
+                    ControlEdgeKind::ConditionalTrue,
+                )?;
+                let left_false = self.guarded_result_continuation(
+                    builder,
+                    left,
+                    result,
+                    when_false,
+                    ControlEdgeKind::ConditionalFalse,
+                )?;
+                if unknown_negation && let Some(result) = result {
+                    for completion in [left_true, left_false] {
+                        self.session.record_gap(
+                            builder,
+                            completion.point,
+                            SemanticGapSubject::Value(result),
+                            SemanticCapability::Values,
+                            SemanticGapKind::Unknown,
+                            "Ruby short-circuit left result depends on overrideable negation",
+                        )?;
+                    }
+                }
+                let right_true = self.guarded_result_continuation(
+                    builder,
+                    right,
+                    result,
+                    when_true,
+                    ControlEdgeKind::ConditionalTrue,
+                )?;
+                let right_false = self.guarded_result_continuation(
+                    builder,
+                    right,
+                    result,
+                    when_false,
+                    ControlEdgeKind::ConditionalFalse,
+                )?;
+                let kind = if matches!(operator, "&&" | "and") {
+                    ShortCircuitKind::And
+                } else {
+                    ShortCircuitKind::Or
                 };
-                schedule_short_circuit_condition(
+                schedule_short_circuit_condition_with_completions(
                     stack,
                     kind,
                     (left, entry),
                     (right, right_entry),
-                    when_true,
-                    when_false,
+                    ConditionTargets {
+                        when_true: left_true,
+                        when_false: left_false,
+                    },
+                    ConditionTargets {
+                        when_true: right_true,
+                        when_false: right_false,
+                    },
                     scope,
                     |node, entry, when_true, when_false, scope| Work::Condition {
                         node,
@@ -3195,6 +3899,109 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .map(|_| ())
     }
 
+    fn record_negation_value_gap(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        result: ValueId,
+    ) -> Result<(), RubyLoweringError> {
+        self.session.record_gap(
+            builder,
+            point,
+            SemanticGapSubject::Value(result),
+            SemanticCapability::Values,
+            SemanticGapKind::Unknown,
+            "Ruby negation may return an override-defined value",
+        )
+    }
+
+    fn negation_result_continuation(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        result: Option<ValueId>,
+        next: EdgeTarget,
+        arm_kind: ControlEdgeKind,
+    ) -> Result<EdgeTarget, RubyLoweringError> {
+        let Some(result) = result else {
+            return Ok(next);
+        };
+        let terminal = self.point(builder, node, Vec::new())?;
+        self.record_negation_value_gap(builder, terminal, result)?;
+        let exit = if matches!(
+            next.kind,
+            ControlEdgeKind::ConditionalTrue | ControlEdgeKind::ConditionalFalse
+        ) {
+            EdgeTarget::normal(next.point)
+        } else {
+            next
+        };
+        self.session.add_target_edge(builder, terminal, exit)?;
+        Ok(EdgeTarget {
+            point: terminal,
+            kind: arm_kind,
+        })
+    }
+
+    fn guarded_result_continuation(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        operand: Node<'tree>,
+        result: Option<ValueId>,
+        next: EdgeTarget,
+        arm_kind: ControlEdgeKind,
+    ) -> Result<EdgeTarget, RubyLoweringError> {
+        if result.is_none() {
+            return Ok(next);
+        }
+        let exit = if matches!(
+            next.kind,
+            ControlEdgeKind::ConditionalTrue | ControlEdgeKind::ConditionalFalse
+        ) {
+            EdgeTarget::normal(next.point)
+        } else {
+            next
+        };
+        let completion =
+            self.branch_result_continuation(builder, operand, &[operand], result, exit)?;
+        Ok(EdgeTarget {
+            point: completion.point,
+            kind: arm_kind,
+        })
+    }
+
+    fn branch_result_continuation(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        children: &[Node<'tree>],
+        result: Option<ValueId>,
+        next: EdgeTarget,
+    ) -> Result<EdgeTarget, RubyLoweringError> {
+        let Some(result) = result else {
+            return Ok(next);
+        };
+        let terminal = self.point(builder, node, Vec::new())?;
+        let value = if let Some(tail) = ruby_result_tail(children) {
+            self.expression_value(builder, tail, expression_value_kind(self.source, tail))?
+        } else {
+            self.value(builder, terminal, SemanticValueKind::Null)?
+        };
+        if !children.is_empty() {
+            self.continuation_sources.push((terminal, value));
+        }
+        self.append_effect(
+            builder,
+            terminal,
+            SemanticEffect::Assignment {
+                target: result,
+                value,
+            },
+        )?;
+        self.session.add_target_edge(builder, terminal, next)?;
+        Ok(EdgeTarget::normal(terminal))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn if_expression(
         &mut self,
@@ -3212,12 +4019,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let alternative = node.child_by_field_name("alternative");
         let consequence_nodes = consequence.map(branch_statements).unwrap_or_default();
         let alternative_nodes = alternative.map(branch_statements).unwrap_or_default();
+        let result = self.expression_values.get(&node.id()).copied();
+        let consequence_end =
+            self.branch_result_continuation(builder, node, &consequence_nodes, result, next)?;
+        let alternative_end =
+            self.branch_result_continuation(builder, node, &alternative_nodes, result, next)?;
         let consequence_entry =
-            self.prepare_statements(builder, &consequence_nodes, next, scope, stack)?;
+            self.prepare_statements(builder, &consequence_nodes, consequence_end, scope, stack)?;
         let alternative_entry =
-            self.prepare_statements(builder, &alternative_nodes, next, scope, stack)?;
-        let consequence_target = consequence_entry.map(EdgeTarget::normal).unwrap_or(next);
-        let alternative_target = alternative_entry.map(EdgeTarget::normal).unwrap_or(next);
+            self.prepare_statements(builder, &alternative_nodes, alternative_end, scope, stack)?;
+        let consequence_target = consequence_entry
+            .map(EdgeTarget::normal)
+            .unwrap_or(consequence_end);
+        let alternative_target = alternative_entry
+            .map(EdgeTarget::normal)
+            .unwrap_or(alternative_end);
         let inverted = matches!(node.kind(), "unless" | "unless_modifier");
         let condition_entry = self.point(builder, condition, Vec::new())?;
         self.session
@@ -3226,29 +4042,36 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             node: condition,
             entry: condition_entry,
             when_true: if inverted {
-                EdgeTarget {
-                    point: alternative_target.point,
-                    kind: ControlEdgeKind::ConditionalTrue,
-                }
+                EdgeTarget::conditional_true(alternative_target.point)
             } else {
-                EdgeTarget {
-                    point: consequence_target.point,
-                    kind: ControlEdgeKind::ConditionalTrue,
-                }
+                EdgeTarget::conditional_true(consequence_target.point)
             },
             when_false: if inverted {
-                EdgeTarget {
-                    point: consequence_target.point,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                }
+                EdgeTarget::conditional_false(consequence_target.point)
             } else {
-                EdgeTarget {
-                    point: alternative_target.point,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                }
+                EdgeTarget::conditional_false(alternative_target.point)
             },
             scope,
         });
+        Ok(())
+    }
+
+    fn record_unmodeled_loop_result(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+    ) -> Result<(), RubyLoweringError> {
+        if let Some(&result) = self.expression_values.get(&node.id()) {
+            self.session.record_gap(
+                builder,
+                entry,
+                SemanticGapSubject::Value(result),
+                SemanticCapability::Values,
+                SemanticGapKind::Unsupported,
+                "Ruby loop result including break values is not modeled",
+            )?;
+        }
         Ok(())
     }
 
@@ -3262,6 +4085,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), RubyLoweringError> {
+        self.record_unmodeled_loop_result(builder, node, entry)?;
         let condition = required_field(node, "condition")?;
         let body = required_field(node, "body")?;
         let condition_entry = self.point(builder, condition, Vec::new())?;
@@ -3282,7 +4106,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             condition_entry,
             body_entry,
         )?;
-        let body_scope = self.push_loop_scopes(builder, scope, next, condition_entry, body_entry);
+        let body_scope =
+            self.push_loop_scopes(builder, scope, next, condition_entry, body_entry)?;
         let inverted = matches!(node.kind(), "until" | "until_modifier");
         let body_target = EdgeTarget {
             point: body_entry,
@@ -3304,10 +4129,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack.push(Work::Statement {
             node: body,
             entry: body_entry,
-            next: EdgeTarget {
-                point: condition_entry,
-                kind: ControlEdgeKind::LoopBack,
-            },
+            next: EdgeTarget::loop_back(condition_entry),
             scope: body_scope,
         });
         stack.push(Work::Condition {
@@ -3337,6 +4159,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), RubyLoweringError> {
+        self.record_unmodeled_loop_result(builder, node, entry)?;
         let body = ruby_unconditional_loop_body(node, self.source)
             .expect("unconditional loop call has a structured block body");
         let body_entry = self.point(builder, body, Vec::new())?;
@@ -3348,20 +4171,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             return self.session.add_target_edge(
                 builder,
                 body_entry,
-                EdgeTarget {
-                    point: body_entry,
-                    kind: ControlEdgeKind::LoopBack,
-                },
+                EdgeTarget::loop_back(body_entry),
             );
         }
-        let body_scope = self.push_loop_scopes(builder, scope, next, body_entry, body_entry);
+        let body_scope = self.push_loop_scopes(builder, scope, next, body_entry, body_entry)?;
         stack.push(Work::Statement {
             node: body,
             entry: body_entry,
-            next: EdgeTarget {
-                point: body_entry,
-                kind: ControlEdgeKind::LoopBack,
-            },
+            next: EdgeTarget::loop_back(body_entry),
             scope: body_scope,
         });
         self.session
@@ -3375,7 +4192,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         break_target: EdgeTarget,
         next_target: ProgramPointId,
         redo_target: ProgramPointId,
-    ) -> ScopeFrameId {
+    ) -> Result<ScopeFrameId, RubyLoweringError> {
         let outer_label = self.next_label("loop-next");
         let outer = builder.push_scope(
             Some(parent),
@@ -3386,7 +4203,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target: next_target,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         self.copy_controls(parent, outer);
         let redo_label = self.next_label("loop-redo");
         let inner = builder.push_scope(
@@ -3398,7 +4215,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue_target: redo_target,
                 continue_edge_kind: ControlEdgeKind::LoopBack,
             },
-        );
+        )?;
         self.extend_controls(
             outer,
             inner,
@@ -3410,7 +4227,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 callable_exit: false,
             },
         );
-        inner
+        Ok(inner)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3423,6 +4240,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), RubyLoweringError> {
+        self.record_unmodeled_loop_result(builder, node, entry)?;
         let value_wrapper = required_field(node, "value")?;
         let iterable = first_runtime_named_child(value_wrapper).ok_or_else(|| {
             RubyLoweringError::Invalid("Ruby for-in wrapper has no iterable expression".into())
@@ -3446,7 +4264,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             SemanticGapKind::Unknown,
             "per-iteration destructuring and loop-variable binding require value refinement",
         )?;
-        let discharge = if builder.throw_exits_procedure(scope) {
+        let discharge = if builder.throw_exits_procedure(scope)? {
             SemanticGapDischarge::NonRejoiningExceptionalExit
         } else {
             SemanticGapDischarge::None
@@ -3464,27 +4282,18 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         self.session.add_target_edge(
             builder,
             decision,
-            EdgeTarget {
-                point: body_entry,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
+            EdgeTarget::conditional_true(body_entry),
         )?;
         self.session.add_target_edge(
             builder,
             decision,
-            EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            EdgeTarget::conditional_false(next.point),
         )?;
-        let body_scope = self.push_loop_scopes(builder, scope, next, decision, body_entry);
+        let body_scope = self.push_loop_scopes(builder, scope, next, decision, body_entry)?;
         stack.push(Work::Statement {
             node: body,
             entry: body_entry,
-            next: EdgeTarget {
-                point: decision,
-                kind: ControlEdgeKind::LoopBack,
-            },
+            next: EdgeTarget::loop_back(decision),
             scope: body_scope,
         });
         stack.push(Work::Expression {
@@ -3506,6 +4315,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), RubyLoweringError> {
+        let result = self.expression_values.get(&node.id()).copied();
+        let nil_end = self.branch_result_continuation(builder, node, &[], result, next)?;
         let clauses = named_children(node)
             .into_iter()
             .filter(|child| matches!(child.kind(), "when" | "in_clause"))
@@ -3563,44 +4374,43 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 "unmatched Ruby pattern case raises NoMatchingPatternError",
             )?;
             self.abrupt(builder, point, scope, CompletionKind::Throw, None, stack)?;
-            EdgeTarget {
-                point,
-                kind: ControlEdgeKind::Exceptional,
-            }
+            EdgeTarget::exceptional(point)
         } else {
-            next
+            nil_end
         };
 
         if let (Some(alternative), Some(alternative_entry)) = (alternative, alternative_entry) {
-            stack.push(Work::Statement {
-                node: alternative,
-                entry: alternative_entry,
-                next,
+            let children = branch_statements(alternative);
+            let completion =
+                self.branch_result_continuation(builder, alternative, &children, result, next)?;
+            self.schedule_statements(
+                builder,
+                alternative_entry,
+                &children,
+                completion,
                 scope,
-            });
+                stack,
+            )?;
         }
         for index in (0..clauses.len()).rev() {
             let clause = clauses[index];
             let clause_no_match = tests
                 .get(index + 1)
                 .and_then(|tests| tests.first())
-                .map(|(_, entry, _)| EdgeTarget {
-                    point: *entry,
-                    kind: ControlEdgeKind::Normal,
-                })
+                .map(|(_, entry, _)| EdgeTarget::normal(*entry))
                 .unwrap_or(unmatched);
             let body = clause.child_by_field_name("body");
-            if let Some(body) = body {
-                stack.push(Work::Statement {
-                    node: body,
-                    entry: body_entries[index],
-                    next,
-                    scope,
-                });
-            } else {
-                self.session
-                    .add_target_edge(builder, body_entries[index], next)?;
-            }
+            let children = body.map(branch_statements).unwrap_or_default();
+            let completion =
+                self.branch_result_continuation(builder, clause, &children, result, next)?;
+            self.schedule_statements(
+                builder,
+                body_entries[index],
+                &children,
+                completion,
+                scope,
+                stack,
+            )?;
 
             let guard = clause.child_by_field_name("guard");
             let guard_entry = guard
@@ -3726,12 +4536,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), RubyLoweringError> {
         let parts = body_components(node);
+        let result = self.expression_values.get(&node.id()).copied();
         if parts.rescues.is_empty() && parts.ensure.is_none() {
             let mut statements = parts.protected;
             if let Some(alternative) = parts.alternative {
                 statements.push(alternative);
             }
-            return self.schedule_statements(builder, entry, &statements, next, scope, stack);
+            let completion =
+                self.branch_result_continuation(builder, node, &statements, result, next)?;
+            return self.schedule_statements(builder, entry, &statements, completion, scope, stack);
         }
 
         let (cleanup_scope, cleanup_region) = if let Some(finalizer) = parts.ensure {
@@ -3744,7 +4557,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 body: finalizer,
                 outer_scope: scope,
             });
-            let cleanup_scope = builder.push_scope(Some(scope), ScopeBinding::Cleanup { region });
+            let cleanup_scope =
+                builder.push_scope(Some(scope), ScopeBinding::Cleanup { region })?;
             self.copy_controls(scope, cleanup_scope);
             (cleanup_scope, Some(region))
         } else {
@@ -3760,7 +4574,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             next.point
         };
         let normal_route = cleanup_region
-            .map(|region| builder.normal_cleanup_completion(region, normal_destination));
+            .map(|region| builder.normal_cleanup_completion(region, normal_destination))
+            .transpose()?;
 
         let protected_can_complete = parts
             .protected
@@ -3768,22 +4583,36 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .is_none_or(|statement| !statement_definitely_abrupt(*statement));
         let after_protected = if let Some(alternative) = parts.alternative {
             let alternative_entry = self.point(builder, alternative, Vec::new())?;
+            let children = branch_statements(alternative);
             if let Some(route) = &normal_route {
                 let alternative_exit = self.point(builder, alternative, Vec::new())?;
                 self.route(builder, alternative_exit, route, stack)?;
-                stack.push(Work::Statement {
-                    node: alternative,
-                    entry: alternative_entry,
-                    next: EdgeTarget::normal(alternative_exit),
-                    scope: cleanup_scope,
-                });
+                let completion = self.branch_result_continuation(
+                    builder,
+                    alternative,
+                    &children,
+                    result,
+                    EdgeTarget::normal(alternative_exit),
+                )?;
+                self.schedule_statements(
+                    builder,
+                    alternative_entry,
+                    &children,
+                    completion,
+                    cleanup_scope,
+                    stack,
+                )?;
             } else {
-                stack.push(Work::Statement {
-                    node: alternative,
-                    entry: alternative_entry,
-                    next,
-                    scope: cleanup_scope,
-                });
+                let completion =
+                    self.branch_result_continuation(builder, alternative, &children, result, next)?;
+                self.schedule_statements(
+                    builder,
+                    alternative_entry,
+                    &children,
+                    completion,
+                    cleanup_scope,
+                    stack,
+                )?;
             }
             EdgeTarget::normal(alternative_entry)
         } else if let Some(route) = normal_route.as_ref().filter(|_| protected_can_complete) {
@@ -3828,7 +4657,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         continue_target: entry,
                         continue_edge_kind: ControlEdgeKind::LoopBack,
                     },
-                );
+                )?;
                 self.extend_controls(
                     cleanup_scope,
                     retry_scope,
@@ -3861,38 +4690,35 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     )?;
                 }
                 let body = rescue.child_by_field_name("body");
-                if let Some(body) = body {
-                    if let Some(route) = &normal_route {
-                        let rescue_exit = self.point(builder, body, Vec::new())?;
-                        self.route(builder, rescue_exit, route, stack)?;
-                        stack.push(Work::Statement {
-                            node: body,
-                            entry: rescue_entry,
-                            next: EdgeTarget::normal(rescue_exit),
-                            scope: retry_scope,
-                        });
-                    } else {
-                        stack.push(Work::Statement {
-                            node: body,
-                            entry: rescue_entry,
-                            next,
-                            scope: retry_scope,
-                        });
-                    }
-                } else if let Some(route) = &normal_route {
-                    self.route(builder, rescue_entry, route, stack)?;
+                let children = body.map(branch_statements).unwrap_or_default();
+                let destination = if let Some(route) = &normal_route {
+                    let rescue_exit = self.point(builder, *rescue, Vec::new())?;
+                    self.route(builder, rescue_exit, route, stack)?;
+                    EdgeTarget::normal(rescue_exit)
                 } else {
-                    self.session.add_target_edge(builder, rescue_entry, next)?;
-                }
+                    next
+                };
+                let completion = self.branch_result_continuation(
+                    builder,
+                    *rescue,
+                    &children,
+                    result,
+                    destination,
+                )?;
+                self.schedule_statements(
+                    builder,
+                    rescue_entry,
+                    &children,
+                    completion,
+                    retry_scope,
+                    stack,
+                )?;
             }
             let unmatched = self.point(builder, node, Vec::new())?;
             self.session.add_target_edge(
                 builder,
                 dispatcher,
-                EdgeTarget {
-                    point: unmatched,
-                    kind: ControlEdgeKind::Exceptional,
-                },
+                EdgeTarget::exceptional(unmatched),
             )?;
             self.abrupt(
                 builder,
@@ -3905,11 +4731,22 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             let handler = builder.push_scope(
                 Some(cleanup_scope),
                 ScopeBinding::Handler { entry: dispatcher },
-            );
+            )?;
             self.copy_controls(cleanup_scope, handler);
             handler
         };
 
+        let after_protected = if parts.alternative.is_none() {
+            self.branch_result_continuation(
+                builder,
+                node,
+                &parts.protected,
+                result,
+                after_protected,
+            )?
+        } else {
+            after_protected
+        };
         if parts.protected.is_empty() {
             self.session
                 .add_target_edge(builder, entry, after_protected)?;
@@ -3936,6 +4773,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), RubyLoweringError> {
+        if let Some(&result) = self.expression_values.get(&node.id()) {
+            self.session.record_gap(
+                builder,
+                entry,
+                SemanticGapSubject::Value(result),
+                SemanticCapability::Values,
+                SemanticGapKind::Unsupported,
+                "Ruby rescue modifier result is not modeled",
+            )?;
+        }
         let body = required_field(node, "body")?;
         let handler = required_field(node, "handler")?;
         let dispatcher = self.point(builder, node, Vec::new())?;
@@ -3957,14 +4804,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             },
         )?;
         let unmatched = self.point(builder, node, Vec::new())?;
-        self.session.add_target_edge(
-            builder,
-            dispatcher,
-            EdgeTarget {
-                point: unmatched,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, dispatcher, EdgeTarget::exceptional(unmatched))?;
         self.abrupt(
             builder,
             unmatched,
@@ -3974,7 +4815,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             stack,
         )?;
         let body_scope =
-            builder.push_scope(Some(scope), ScopeBinding::Handler { entry: dispatcher });
+            builder.push_scope(Some(scope), ScopeBinding::Handler { entry: dispatcher })?;
         self.copy_controls(scope, body_scope);
         stack.push(Work::Expression {
             node: handler,
@@ -4297,8 +5138,24 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .collect::<Result<Vec<_>, _>>()?;
         if let Some(block) = attached_block {
             let value = self.expression_value(builder, block, SemanticValueKind::Callable)?;
-            arguments.push(SemanticCallArgument::unclassified(value));
+            arguments.push(SemanticCallArgument {
+                value,
+                expansion: CallArgumentExpansion::Direct(ArgumentDomain::LanguageDefined(
+                    "ruby.block".into(),
+                )),
+                keyword: None,
+            });
         }
+        let has_block_pass = arguments.iter().any(is_ruby_block_pass);
+        // Ruby rejects a call with both, but the parser may still accept it.
+        // The block-pass gaps include every attached-block gap.
+        let call_block = if has_block_pass {
+            RubyCallBlock::Pass
+        } else if attached_block.is_some() {
+            RubyCallBlock::Attached
+        } else {
+            RubyCallBlock::None
+        };
         let call_site = self.method_call_site(
             builder,
             RubyMethodCall {
@@ -4327,7 +5184,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             call_site,
             receiver_text,
             method,
-            attached_block.is_some(),
+            call_block,
         )?;
 
         let safe_navigation = node
@@ -4357,10 +5214,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.session.add_target_edge(
                 builder,
                 decision,
-                EdgeTarget {
-                    point: nil_result,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                },
+                EdgeTarget::conditional_false(nil_result),
             )?;
             self.session.add_target_edge(builder, nil_result, next)?;
             if let Some(receiver) = receiver_node {
@@ -4448,14 +5302,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         )?;
         self.session
             .add_target_edge(builder, invoke, EdgeTarget::normal(normal))?;
-        self.session.add_target_edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
         self.session.add_target_edge(builder, normal, next)?;
         self.route_call_exceptional(builder, exceptional, next, scope, stack)?;
         self.resolution_gaps(builder, invoke, callee, call_site, &targets)?;
@@ -4509,7 +5357,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .iter()
             .map(|operand| self.semantic_call_argument(builder, *operand))
             .collect::<Result<Vec<_>, _>>()?;
-        self.method_call_site(
+        let has_block_pass = arguments.iter().any(is_ruby_block_pass);
+        let call_site = self.method_call_site(
             builder,
             RubyMethodCall {
                 invoke,
@@ -4527,6 +5376,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             scope,
             stack,
         )?;
+        if has_block_pass {
+            self.ruby_call_gaps(builder, invoke, call_site, None, None, RubyCallBlock::Pass)?;
+        }
         Ok(invoke)
     }
 
@@ -4657,6 +5509,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 detail,
             )?;
         }
+        if let Some(result) = self.expression_values.get(&node.id()).copied() {
+            self.record_result_value_gap(
+                builder,
+                boundary,
+                result,
+                "Ruby yield result comes from an ambient block that is not emitted as a call site",
+            )?;
+        }
         self.session.add_target_edge(builder, boundary, next)?;
         self.abrupt(builder, boundary, scope, CompletionKind::Throw, None, stack)?;
         if arguments.is_empty() {
@@ -4679,10 +5539,26 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         call_site: CallSiteId,
         receiver: Option<&str>,
         method: Option<&str>,
-        has_block: bool,
+        block: RubyCallBlock,
     ) -> Result<(), RubyLoweringError> {
-        let attached_block = has_block && method != Some("define_method");
-        if attached_block {
+        let has_block_pass = block == RubyCallBlock::Pass;
+        if has_block_pass {
+            let detail = concat!(
+                "the block passed with & is produced by obj.to_proc, ",
+                "which may run user code before the callee is entered",
+            );
+            self.session.add_gap_with_impacts(
+                builder,
+                point,
+                SemanticGapSubject::CallSite(call_site),
+                SemanticCapability::Values,
+                SemanticGapImpacts::CALL_EVALUATION,
+                SemanticGapKind::Unknown,
+                detail,
+            )?;
+        }
+        let attached_block = block == RubyCallBlock::Attached && method != Some("define_method");
+        if (attached_block || has_block_pass) && method != Some("define_method") {
             self.session.add_gap_with_impacts(
                 builder,
                 point,
@@ -4711,6 +5587,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let block_transfer = attached_block.then_some(
             "an attached Ruby block may return or transfer control to its defining method",
         );
+        let block_transfer = if has_block_pass {
+            Some("a Ruby block pass may return or transfer control to its defining method")
+        } else {
+            block_transfer
+        };
         let non_local_transfer = match (call_transfer, block_transfer) {
             (Some(call), Some(block)) => Some(std::borrow::Cow::Owned(format!("{call}; {block}"))),
             (cause, None) | (None, cause) => cause.map(std::borrow::Cow::Borrowed),
@@ -4832,7 +5713,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         entry: ProgramPointId,
         next: EdgeTarget,
     ) -> Result<(), RubyLoweringError> {
-        let result = self.value(builder, entry, SemanticValueKind::Callable)?;
+        let result = self.expression_value(builder, node, SemanticValueKind::Callable)?;
         let metadata = self.metadata(entry)?;
         self.append_effect(
             builder,
@@ -4948,14 +5829,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack.push(Work::Condition {
             node,
             entry,
-            when_true: EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-            when_false: EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            when_true: EdgeTarget::conditional_true(next.point),
+            when_false: EdgeTarget::conditional_false(next.point),
             scope,
         });
         Ok(())
@@ -4974,6 +5849,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .child_by_field_name("operator")
             .and_then(|operator| node_text(self.source, operator));
         if operator == Some("defined?") {
+            self.record_operator_result_gap(builder, node, entry)?;
             self.session.record_gap(
                 builder,
                 entry,
@@ -4993,9 +5869,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             return self.session.add_target_edge(builder, entry, next);
         }
         let terminal = self.point(builder, node, Vec::new())?;
+        if !matches!(operator, Some("!" | "not")) {
+            self.record_operator_result_gap(builder, node, terminal)?;
+        }
         if matches!(operator, Some("!" | "not")) {
             if !self.is_scalar_operator_syntax(node) {
                 self.negation_gaps(builder, terminal)?;
+            }
+            if let Some(result) = self.expression_values.get(&node.id()).copied() {
+                self.record_negation_value_gap(builder, terminal, result)?;
             }
         } else if self.is_scalar_operator_syntax(node) {
             // The scalar consumer admits this syntax only after exact local
@@ -5037,6 +5919,378 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             scope,
             stack,
         )
+    }
+
+    fn record_operator_result_gap(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        point: ProgramPointId,
+    ) -> Result<(), RubyLoweringError> {
+        // Look up the reserved result first, so the literal walk below runs
+        // only for consumed results.
+        let Some(result) = self.expression_values.get(&node.id()).copied() else {
+            return Ok(());
+        };
+        // A signed literal such as `-1` already has an exact value kind.
+        if ruby_scalar_literal_value_kind(self.source, node).is_some() {
+            return Ok(());
+        }
+        self.record_result_value_gap(
+            builder,
+            point,
+            result,
+            "Ruby operator result is not represented by a value definition",
+        )
+    }
+
+    /// Record that a consumed result has no value definition, for Ruby
+    /// expressions that do not lower to an ordinary call site.
+    fn record_result_value_gap(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        result: ValueId,
+        detail: &str,
+    ) -> Result<(), RubyLoweringError> {
+        self.session.record_gap(
+            builder,
+            point,
+            SemanticGapSubject::Value(result),
+            SemanticCapability::Values,
+            SemanticGapKind::Unknown,
+            detail,
+        )?;
+        Ok(())
+    }
+
+    /// A literal with `#{}` operands derives from every interpolation's
+    /// converted value.
+    #[allow(clippy::too_many_arguments)]
+    fn interpolated_literal(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut WorkStack<'_, 'tree>,
+    ) -> Result<(), RubyLoweringError> {
+        let terminal = self.point(builder, node, Vec::new())?;
+        if !(node.kind() == "regex" && ruby_regex_is_once_only(self.source, node)) {
+            return self.interpolation_operands(builder, node, entry, terminal, next, scope, stack);
+        }
+        // A /o regexp evaluates its interpolations only on its first
+        // execution and later reuses that regexp, so the interpolations
+        // either run or are skipped. Which execution built the reused value
+        // is not modeled: the value takes no operand flows and stays unknown.
+        let result =
+            self.expression_value(builder, node, expression_value_kind(self.source, node))?;
+        self.session.record_gap(
+            builder,
+            terminal,
+            SemanticGapSubject::Value(result),
+            SemanticCapability::Values,
+            SemanticGapKind::Unknown,
+            "a Ruby /o regexp keeps the interpolations of its first execution, which is not modeled",
+        )?;
+        let decision = self.point(builder, node, Vec::new())?;
+        self.session.record_gap(
+            builder,
+            decision,
+            SemanticGapSubject::Point,
+            SemanticCapability::NormalControlFlow,
+            SemanticGapKind::Unknown,
+            "whether a Ruby /o regexp was already built by an earlier execution is not modeled",
+        )?;
+        self.session
+            .add_target_edge(builder, entry, EdgeTarget::normal(decision))?;
+        self.session
+            .add_target_edge(builder, decision, EdgeTarget::conditional_false(terminal))?;
+        let interpolations = named_children(node)
+            .into_iter()
+            .filter(|child| child.kind() == "interpolation")
+            .collect::<Vec<_>>();
+        self.session.add_target_edge(builder, terminal, next)?;
+        self.schedule_expressions_with_first_edge(
+            builder,
+            decision,
+            &interpolations,
+            EdgeTarget::normal(terminal),
+            ControlEdgeKind::ConditionalTrue,
+            scope,
+            stack,
+        )
+    }
+
+    /// A backtick or `%x` command dispatches to the overrideable Kernel#`
+    /// method with the interpolated command text, whether or not the text
+    /// interpolates. The interpolations build the command text, not the
+    /// result: the result is the command's output or an override's return
+    /// value, which lowering does not model.
+    #[allow(clippy::too_many_arguments)]
+    fn subshell(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut WorkStack<'_, 'tree>,
+    ) -> Result<(), RubyLoweringError> {
+        let terminal = self.point(builder, node, Vec::new())?;
+        let result =
+            self.expression_value(builder, node, expression_value_kind(self.source, node))?;
+        self.command_dispatch_gaps(builder, terminal, result)?;
+        let interpolations = named_children(node)
+            .into_iter()
+            .filter(|child| child.kind() == "interpolation")
+            .collect::<Vec<_>>();
+        self.session.add_target_edge(builder, terminal, next)?;
+        self.schedule_expressions(
+            builder,
+            entry,
+            &interpolations,
+            EdgeTarget::normal(terminal),
+            scope,
+            stack,
+        )
+    }
+
+    fn command_dispatch_gaps(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        result: ValueId,
+    ) -> Result<(), RubyLoweringError> {
+        self.session.record_gap(
+            builder,
+            point,
+            SemanticGapSubject::Point,
+            SemanticCapability::Calls,
+            SemanticGapKind::Unsupported,
+            "Ruby command literals dispatch through Kernel#` which is not emitted as a synthetic call site",
+        )?;
+        self.session.record_gap(
+            builder,
+            point,
+            SemanticGapSubject::Point,
+            SemanticCapability::ExceptionalControlFlow,
+            SemanticGapKind::Unknown,
+            "a Ruby command literal may raise",
+        )?;
+        self.session.record_gap(
+            builder,
+            point,
+            SemanticGapSubject::Value(result),
+            SemanticCapability::Values,
+            SemanticGapKind::Unknown,
+            "a Ruby command literal's result is the command output, which is not modeled",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn interpolation_operands(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        terminal: ProgramPointId,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut WorkStack<'_, 'tree>,
+    ) -> Result<(), RubyLoweringError> {
+        let interpolations = named_children(node)
+            .into_iter()
+            .filter(|child| child.kind() == "interpolation")
+            .collect::<Vec<_>>();
+        let result =
+            self.expression_value(builder, node, expression_value_kind(self.source, node))?;
+        let operands = interpolations
+            .iter()
+            .map(|interpolation| {
+                self.expression_value(builder, *interpolation, SemanticValueKind::Temporary)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.session
+            .append_language_defined_value_flows(builder, terminal, operands, result)?;
+        self.session.add_target_edge(builder, terminal, next)?;
+        self.schedule_expressions(
+            builder,
+            entry,
+            &interpolations,
+            EdgeTarget::normal(terminal),
+            scope,
+            stack,
+        )
+    }
+
+    /// One `#{}` part. Ruby evaluates its statements in order and converts
+    /// the last one's value with `to_s` (a String is used as is) before the
+    /// next part starts. The conversion dispatches through an overrideable
+    /// method that is not emitted as a synthetic call site, as with Ruby
+    /// operators.
+    #[allow(clippy::too_many_arguments)]
+    fn interpolation(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut WorkStack<'_, 'tree>,
+    ) -> Result<(), RubyLoweringError> {
+        let conversion = self.point(builder, node, Vec::new())?;
+        self.session.record_gap(
+            builder,
+            conversion,
+            SemanticGapSubject::Point,
+            SemanticCapability::Calls,
+            SemanticGapKind::Unknown,
+            "Ruby interpolation converts operands with to_s, which may run user code and is not emitted as a synthetic call site",
+        )?;
+        self.session.record_gap(
+            builder,
+            conversion,
+            SemanticGapSubject::Point,
+            SemanticCapability::ExceptionalControlFlow,
+            SemanticGapKind::Unknown,
+            "to_s conversion during Ruby interpolation may raise",
+        )?;
+        let result = self.expression_value(builder, node, SemanticValueKind::Temporary)?;
+        let statements = runtime_expression_children(node);
+        // A `heredoc_body` extra can attach after the statement that opens
+        // it; it is never the interpolation's value. An empty interpolation
+        // renders nil as "": no operand.
+        if let Some(&last) = statements
+            .iter()
+            .rev()
+            .find(|statement| statement.kind() != "heredoc_body")
+        {
+            let operand =
+                self.expression_value(builder, last, expression_value_kind(self.source, last))?;
+            self.session.append_language_defined_value_flows(
+                builder,
+                conversion,
+                [operand],
+                result,
+            )?;
+        }
+        self.session.add_target_edge(builder, conversion, next)?;
+        self.schedule_expressions(
+            builder,
+            entry,
+            &statements,
+            EdgeTarget::normal(conversion),
+            scope,
+            stack,
+        )
+    }
+
+    /// Adjacent string literals concatenate into one String, and `%W`/`%I`
+    /// arrays hold one String or Symbol per element. The parts are literals
+    /// themselves, so building the value dispatches nothing; it derives from
+    /// every part.
+    #[allow(clippy::too_many_arguments)]
+    fn literal_from_parts(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut WorkStack<'_, 'tree>,
+    ) -> Result<(), RubyLoweringError> {
+        // `bare_symbol` is not a runtime node elsewhere (alias and undef
+        // names), but a `%I` element is an evaluated literal.
+        let parts = named_children(node)
+            .into_iter()
+            .filter(|child| matches!(child.kind(), "string" | "bare_string" | "bare_symbol"))
+            .collect::<Vec<_>>();
+        let terminal = self.point(builder, node, Vec::new())?;
+        let result =
+            self.expression_value(builder, node, expression_value_kind(self.source, node))?;
+        let operands = parts
+            .iter()
+            .map(|part| {
+                self.expression_value(builder, *part, expression_value_kind(self.source, *part))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.session
+            .append_language_defined_value_flows(builder, terminal, operands, result)?;
+        self.session.add_target_edge(builder, terminal, next)?;
+        self.schedule_expressions(
+            builder,
+            entry,
+            &parts,
+            EdgeTarget::normal(terminal),
+            scope,
+            stack,
+        )
+    }
+
+    /// See [`unmodeled_heredocs`]: the body's interpolations are lowered
+    /// where tree-sitter attaches the body, not as operands of this value.
+    /// A backtick-quoted delimiter (`<<~`CMD``) makes the heredoc a command
+    /// literal.
+    fn heredoc_beginning(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        next: EdgeTarget,
+    ) -> Result<(), RubyLoweringError> {
+        let command = node_text(self.source, node).is_some_and(|text| text.ends_with('`'));
+        let unmodeled = self.unmodeled_heredocs.contains(&node.id());
+        if !command && !unmodeled {
+            return self.session.add_target_edge(builder, entry, next);
+        }
+        let terminal = self.point(builder, node, Vec::new())?;
+        let result =
+            self.expression_value(builder, node, expression_value_kind(self.source, node))?;
+        if command {
+            self.command_dispatch_gaps(builder, terminal, result)?;
+        }
+        if unmodeled {
+            self.session.record_gap(
+                builder,
+                terminal,
+                SemanticGapSubject::Value(result),
+                SemanticCapability::Values,
+                SemanticGapKind::Unsupported,
+                "an interpolated Ruby heredoc's body is not lowered as operands of its value",
+            )?;
+            // Ruby evaluates the body's interpolations here, but lowering
+            // places them where tree-sitter attaches the body, which can be
+            // after a `return` that uses this value.
+            self.session.record_gap(
+                builder,
+                terminal,
+                SemanticGapSubject::Point,
+                SemanticCapability::Calls,
+                SemanticGapKind::Unknown,
+                "an interpolated Ruby heredoc's body is evaluated here but lowered where its body is attached",
+            )?;
+            self.session.record_gap(
+                builder,
+                terminal,
+                SemanticGapSubject::Point,
+                SemanticCapability::ExceptionalControlFlow,
+                SemanticGapKind::Unknown,
+                "an interpolated Ruby heredoc's body may raise here but is lowered where its body is attached",
+            )?;
+            self.session.record_gap(
+                builder,
+                terminal,
+                SemanticGapSubject::Point,
+                SemanticCapability::NormalControlFlow,
+                SemanticGapKind::Unknown,
+                "an interpolated Ruby heredoc's body may transfer control here but is lowered where its body is attached",
+            )?;
+        }
+        self.session
+            .add_target_edge(builder, entry, EdgeTarget::normal(terminal))?;
+        self.session.add_target_edge(builder, terminal, next)
     }
 
     fn negation_gaps(
@@ -5204,8 +6458,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 terminal,
                 MemoryLocationKind::Index {
                     base,
-                    index,
-                    constant_index: None,
+                    index: index.map(|(value, _)| value),
+                    constant_index: index.map(|(_, magnitude)| magnitude),
                     identity: IndexedLocationIdentity::Element,
                 },
             )?;
@@ -5318,6 +6572,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 Ok::<_, RubyLoweringError>(result)
             })
             .transpose()?;
+        if node.kind() == "operator_assignment" && assignment_result.is_none() {
+            self.record_operator_result_gap(builder, node, merge.unwrap_or(terminal))?;
+        }
         if node.kind() == "operator_assignment" && !short_circuit {
             self.session.record_gap(
                 builder,
@@ -5413,18 +6670,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.session.add_target_edge(
                     builder,
                     decision,
-                    EdgeTarget {
-                        point: operator_decision.unwrap_or(right_entry),
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
+                    EdgeTarget::conditional_true(operator_decision.unwrap_or(right_entry)),
                 )?;
                 self.session.add_target_edge(
                     builder,
                     decision,
-                    EdgeTarget {
-                        point: merge.expect("safe-navigation assignment has a merge"),
-                        kind: ControlEdgeKind::ConditionalFalse,
-                    },
+                    EdgeTarget::conditional_false(
+                        merge.expect("safe-navigation assignment has a merge"),
+                    ),
                 )?;
                 decision
             } else {
@@ -5663,8 +6916,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             terminal,
             MemoryLocationKind::Index {
                 base,
-                index,
-                constant_index: None,
+                index: index.map(|(value, _)| value),
+                constant_index: index.map(|(_, magnitude)| magnitude),
                 identity: IndexedLocationIdentity::Element,
             },
         )?;
@@ -5788,18 +7041,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         )?;
         self.session
             .add_target_edge(builder, invoke, EdgeTarget::normal(normal))?;
-        self.session.add_target_edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
         self.session.add_target_edge(builder, normal, next)?;
         self.route_call_exceptional(builder, exceptional, next, scope, stack)?;
         let name = node_text(self.source, node).expect("bare identifier spans source");
-        self.ruby_call_gaps(builder, invoke, call_site, None, Some(name), false)?;
+        self.ruby_call_gaps(
+            builder,
+            invoke,
+            call_site,
+            None,
+            Some(name),
+            RubyCallBlock::None,
+        )?;
         self.resolution_gaps(builder, invoke, callee, call_site, &resolution)?;
         self.session.record_gap(
             builder,
@@ -5838,6 +7092,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 capability,
                 SemanticGapKind::Unsupported,
                 detail,
+            )?;
+        }
+        if let Some(result) = self.expression_values.get(&node.id()).copied() {
+            self.record_result_value_gap(
+                builder,
+                boundary,
+                result,
+                "Ruby super result comes from a method that is not emitted as a call site",
             )?;
         }
         self.session.add_target_edge(builder, boundary, next)?;
@@ -6049,7 +7311,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         label: Option<&str>,
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), RubyLoweringError> {
-        let Some(route) = builder.resolve_completion(scope, &CompletionRequest::new(kind, label))
+        let Some(route) =
+            builder.resolve_completion(scope, &CompletionRequest::new(kind, label))?
         else {
             if matches!(kind, CompletionKind::Break | CompletionKind::Continue) {
                 self.session.record_gap(
@@ -6243,7 +7506,7 @@ fn ruby_implicit_result_node(node: Node<'_>) -> Option<Node<'_>> {
         return runtime_statement_children(node)
             .into_iter()
             .rev()
-            .find(|child| !statement_definitely_abrupt(*child));
+            .find(|child| child.kind() != "heredoc_body" && !statement_definitely_abrupt(*child));
     }
     (!statement_definitely_abrupt(node)).then_some(node)
 }
@@ -6256,7 +7519,13 @@ fn ruby_scalar_literal_value_kind(source: &str, mut node: Node<'_>) -> Option<Se
     let mut negative = false;
     loop {
         match node.kind() {
-            "parenthesized_statements" => node = first_runtime_named_child(node)?,
+            "parenthesized_statements" => {
+                let children = runtime_expression_children(node);
+                let [inner] = children.as_slice() else {
+                    return None;
+                };
+                node = *inner;
+            }
             "unary"
                 if node
                     .child_by_field_name("operator")
@@ -6275,7 +7544,7 @@ fn ruby_scalar_literal_value_kind(source: &str, mut node: Node<'_>) -> Option<Se
     }
     match node.kind() {
         "integer" => {
-            let value = ruby_integer_literal(node_text(source, node)?)?;
+            let value = i128::try_from(ruby_integer_magnitude(node, source)?).ok()?;
             let value = if negative {
                 value.checked_neg()?
             } else {
@@ -6289,26 +7558,17 @@ fn ruby_scalar_literal_value_kind(source: &str, mut node: Node<'_>) -> Option<Se
     }
 }
 
-fn ruby_integer_literal(text: &str) -> Option<i128> {
-    let text = text.replace('_', "");
-    let (radix, digits) = if let Some(digits) = text.strip_prefix("0x") {
-        (16, digits)
-    } else if let Some(digits) = text.strip_prefix("0X") {
-        (16, digits)
-    } else if let Some(digits) = text.strip_prefix("0b") {
-        (2, digits)
-    } else if let Some(digits) = text.strip_prefix("0B") {
-        (2, digits)
-    } else if let Some(digits) = text.strip_prefix("0o") {
-        (8, digits)
-    } else if let Some(digits) = text.strip_prefix("0O") {
-        (8, digits)
-    } else if text.len() > 1 && text.starts_with('0') {
-        (8, text.as_str())
-    } else {
-        (10, text.as_str())
-    };
-    i128::from_str_radix(digits, radix).ok()
+/// The non-negative value of a Ruby `integer` token, decoded by the shared
+/// Ruby structural decoder (radix prefixes, `0d`, leading-zero octal and
+/// digit separators). Values beyond `u128` are not exact here.
+fn ruby_integer_magnitude(node: Node<'_>, source: &str) -> Option<u128> {
+    if node.kind() != "integer" {
+        return None;
+    }
+    let value =
+        brokk_bifrost_ruby::structural::RubyStructuralSpec.integer_literal_value(node, source)?;
+    assert!(!value.negative, "a Ruby integer token has no sign");
+    value.decimal?.parse().ok()
 }
 
 /// Ruby local bindings are scalar only when a literal initializer establishes
@@ -6401,15 +7661,16 @@ fn expression_value_kind(source: &str, node: Node<'_>) -> SemanticValueKind {
         return kind;
     }
     match node.kind() {
+        "bare_string" if !has_interpolation(node) => SemanticValueKind::Constant,
+        "scope_resolution" if ruby_static_call_receiver(node) => SemanticValueKind::Constant,
         "method" | "singleton_method" | "lambda" | "block" | "do_block" => {
             SemanticValueKind::Callable
         }
-        // A constant read names one compile-time constant object, and a
-        // `scope_resolution` path (`Net::HTTP`) is the same read with an
-        // explicit owner. Neither is a runtime temporary.
+        "bare_symbol" if has_interpolation(node) => SemanticValueKind::Temporary,
         "integer" | "float" | "rational" | "complex" | "true" | "false" | "nil" | "constant"
-        | "scope_resolution" | "simple_symbol" | "hash_key_symbol" | "bare_symbol"
-        | "character" => SemanticValueKind::Constant,
+        | "simple_symbol" | "hash_key_symbol" | "bare_symbol" | "character" => {
+            SemanticValueKind::Constant
+        }
         _ => SemanticValueKind::Temporary,
     }
 }
@@ -6786,15 +8047,18 @@ mod tests {
             compute_line_starts(source),
             LanguageDialect::Standard(Language::Ruby),
             PreparedSourceOrigin::Disk,
-            None,
         );
         let file = ProjectFile::new(std::env::temp_dir(), "fixture.rb");
-        let Ok(ProcedureInventoryOutcome::Complete { value: specs, .. }) = enumerate_procedures(
+        let Ok(ProcedureInventoryOutcome::Complete {
+            value: RubyProcedureEnumeration { specs, .. },
+            ..
+        }) = enumerate_procedures(
             &file,
             &prepared,
             &SemanticBudget::default(),
             &CancellationToken::default(),
-        ) else {
+        )
+        else {
             panic!("fixture procedure inventory must complete");
         };
 
@@ -6839,6 +8103,618 @@ mod tests {
         )
         .expect("fixture function-value collection must complete");
         (prepared, caller_id, lambda_id, targets)
+    }
+
+    #[test]
+    fn block_argument_grammar_boundary() {
+        forwarding_argument_boundary("def run(block)\n  sink(&block)\nend\n", "block_argument");
+    }
+
+    #[test]
+    fn anonymous_block_argument_grammar_boundary() {
+        forwarding_argument_boundary("def run(&)\n  sink(&)\nend\n", "block_argument");
+    }
+
+    #[test]
+    fn forward_argument_grammar_boundary() {
+        forwarding_argument_boundary("def run(...)\n  sink(...)\nend\n", "forward_argument");
+    }
+
+    fn forwarding_argument_boundary(source: &str, kind: &str) {
+        let (prepared, _, _, _) = function_value_targets(source);
+        let nodes = descendants_or_self_of_kind(prepared.tree().root_node(), kind);
+        assert_eq!(nodes.len(), 1);
+        let file = ProjectFile::new(std::env::temp_dir(), "fixture.rb");
+        let SemanticOutcome::Complete { value, .. } = RubySemanticLowerer
+            .lower(
+                &file,
+                &prepared,
+                &SemanticBudget::default(),
+                &CancellationToken::default(),
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap()
+        else {
+            panic!("fixture lowering must complete")
+        };
+        let caller = value
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("run"))
+            .unwrap();
+        assert_eq!(caller.call_sites.len(), 1);
+        assert_eq!(caller.call_sites[0].arguments.len(), 1);
+        if kind == "block_argument" {
+            let subject = SemanticGapSubject::CallSite(caller.call_sites[0].id);
+            for (capability, impacts) in [
+                (
+                    SemanticCapability::Values,
+                    SemanticGapImpacts::CALL_EVALUATION,
+                ),
+                (
+                    SemanticCapability::DeferredExecution,
+                    SemanticGapImpacts::DEFERRED_EFFECTS,
+                ),
+                (
+                    SemanticCapability::NonLocalControl,
+                    SemanticGapImpacts::CONTROL_FLOW,
+                ),
+            ] {
+                let gaps: Vec<_> = caller
+                    .gaps
+                    .iter()
+                    .filter(|gap| {
+                        gap.subject == subject
+                            && gap.capability == capability
+                            && (capability != SemanticCapability::Values
+                                || gap.detail.contains("obj.to_proc"))
+                    })
+                    .collect();
+                assert_eq!(gaps.len(), 1, "{capability:?}");
+                assert_eq!(gaps[0].kind, SemanticGapKind::Unknown);
+                assert_eq!(gaps[0].impacts, impacts);
+                if capability == SemanticCapability::Values {
+                    assert_eq!(gaps[0].discharge, SemanticGapDischarge::None);
+                    assert!(!brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::value_flow::is_call_target_refinement_gap(gaps[0]));
+                }
+            }
+        }
+        assert_eq!(
+            caller.call_sites[0].arguments[0].expansion,
+            if kind == "block_argument" {
+                CallArgumentExpansion::Direct(ArgumentDomain::LanguageDefined(
+                    "ruby.block_pass".into(),
+                ))
+            } else {
+                CallArgumentExpansion::Unclassified
+            }
+        );
+    }
+
+    #[test]
+    #[hardwon("#18988: call-target refinement must not discharge block-pass conversion")]
+    fn block_pass_on_proven_local_and_index_call() {
+        for (source, proven) in [
+            (
+                "def run(block)\n local = ->(x) { x }\n local.(1, &block)\nend\n",
+                true,
+            ),
+            ("def run(a, block)\n a[1, &block]\nend\n", false),
+            ("def run(block)\n define_method(:n, &block)\nend\n", false),
+        ] {
+            let (prepared, _, _, _) = function_value_targets(source);
+            let nodes = descendants_or_self_of_kind(prepared.tree().root_node(), "block_argument");
+            assert_eq!(nodes.len(), 1);
+            let file = ProjectFile::new(std::env::temp_dir(), "fixture.rb");
+            let SemanticOutcome::Complete { value, .. } = RubySemanticLowerer
+                .lower(
+                    &file,
+                    &prepared,
+                    &SemanticBudget::default(),
+                    &CancellationToken::default(),
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                )
+                .unwrap()
+            else {
+                panic!("lowering must complete")
+            };
+            let caller = value
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("run"))
+                .unwrap();
+            let site = caller
+                .call_sites
+                .iter()
+                .find(|site| site.arguments.iter().any(is_ruby_block_pass))
+                .expect("block pass call");
+            assert_eq!(
+                matches!(site.declared_targets, CallableTargetResolution::Proven(_)),
+                proven
+            );
+            let subject = SemanticGapSubject::CallSite(site.id);
+            for capability in [
+                SemanticCapability::Values,
+                SemanticCapability::DeferredExecution,
+                SemanticCapability::NonLocalControl,
+            ] {
+                let gaps: Vec<_> = caller
+                    .gaps
+                    .iter()
+                    .filter(|gap| gap.subject == subject && gap.capability == capability)
+                    .collect();
+                assert_eq!(gaps.len(), 1, "{source} {capability:?}");
+                if capability == SemanticCapability::Values {
+                    assert_eq!(gaps[0].impacts, SemanticGapImpacts::CALL_EVALUATION);
+                    assert_eq!(gaps[0].kind, SemanticGapKind::Unknown);
+                    assert_eq!(gaps[0].discharge, SemanticGapDischarge::None);
+                    assert!(gaps[0].detail.contains("obj.to_proc"));
+                    assert!(!brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::value_flow::is_call_target_refinement_gap(gaps[0]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#17795: consumed Ruby plain string values lacked a semantic definition; #18249 with #18276 then classified the fresh allocation as Constant"
+    )]
+    fn plain_string_literals_have_strict_temporary_census_coverage() {
+        const SOURCE: &str =
+            "def run(input)\n  a = \"alpha\"\n  b = 'beta'\n  sink([a, b, \"\"])\n  input\nend\n";
+        let (prepared, _, _, _) = function_value_targets(SOURCE);
+        let file = ProjectFile::new(std::env::temp_dir(), "fixture.rb");
+        let outcome = RubySemanticLowerer
+            .lower(
+                &file,
+                &prepared,
+                &SemanticBudget::default(),
+                &CancellationToken::default(),
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .expect("Ruby lowering");
+        let SemanticOutcome::Complete {
+            value: procedures, ..
+        } = outcome
+        else {
+            panic!("expected complete Ruby lowering");
+        };
+        let mut found = 0;
+        for procedure in procedures {
+            let uncovered = procedure.strict_temporary_census();
+            for value in &procedure.values {
+                let span = procedure.source_mappings[value.source.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                let text = SOURCE.get(span.start_byte() as usize..span.end_byte() as usize);
+                if matches!(text, Some("\"alpha\"" | "'beta'" | "\"\"")) {
+                    if procedure
+                        .allocations
+                        .iter()
+                        .any(|allocation| allocation.result == value.id)
+                    {
+                        assert_eq!(value.kind, SemanticValueKind::Temporary);
+                        found += 1;
+                    }
+                    assert!(
+                        !uncovered.iter().any(|read| read.value == value.id),
+                        "uncovered plain string {text:?}: {uncovered:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(found, 3, "all three literal allocation paths must run");
+    }
+
+    #[test]
+    #[hardwon("#19087: consumed Ruby operator results lacked a value definition")]
+    fn consumed_operator_results_have_value_gaps() {
+        const SOURCE: &str = "def run(obj, input, flag)\n  x = flag ? (obj + input) : nil\n  sink(x, -obj, defined?(obj), (obj += input), -1)\nend\n";
+        let (prepared, _, _, _) = function_value_targets(SOURCE);
+        let file = ProjectFile::new(std::env::temp_dir(), "fixture.rb");
+        let SemanticOutcome::Complete { value, .. } = RubySemanticLowerer
+            .lower(
+                &file,
+                &prepared,
+                &SemanticBudget::default(),
+                &CancellationToken::default(),
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .expect("Ruby lowering")
+        else {
+            panic!("expected complete lowering")
+        };
+        let procedure = value
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("run"))
+            .unwrap();
+        assert!(
+            procedure.strict_temporary_census().is_empty(),
+            "uncovered temporaries: {:?}",
+            procedure.strict_temporary_census()
+        );
+        for text in ["obj + input", "-obj", "defined?(obj)", "obj += input"] {
+            let result = procedure.values.iter().find(|value| {
+                let span = procedure.source_mappings[value.source.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                SOURCE.get(span.start_byte() as usize..span.end_byte() as usize) == Some(text)
+                    && procedure.gaps.iter().any(|gap| {
+                        gap.subject == SemanticGapSubject::Value(value.id)
+                            && gap.capability == SemanticCapability::Values
+                            && gap.kind == SemanticGapKind::Unknown
+                    })
+            });
+            assert!(result.is_some(), "missing value gap for {text}");
+            if text == "obj + input" {
+                let result = result.unwrap().id;
+                assert!(procedure.points.iter().flat_map(|point| &point.events).any(|event| matches!(event.effect, SemanticEffect::ValueFlow { source, .. } if source == result)), "operator result must feed a consumer");
+            }
+        }
+        let literal = procedure
+            .values
+            .iter()
+            .find(|value| value.kind == SemanticValueKind::SignedInteger(-1))
+            .expect("signed literal value");
+        assert!(
+            !procedure
+                .gaps
+                .iter()
+                .any(|gap| gap.subject == SemanticGapSubject::Value(literal.id)),
+            "an exact signed literal must not get an unknown-value gap"
+        );
+    }
+
+    #[test]
+    #[hardwon("#19133: consumed Ruby yield and super results lacked a value definition")]
+    fn consumed_yield_and_super_results_have_value_gaps() {
+        const SOURCE: &str = "def run(x)\n  sink(yield(x), super(x))\n  sink(yield, super)\nend\n";
+        let (prepared, _, _, _) = function_value_targets(SOURCE);
+        let file = ProjectFile::new(std::env::temp_dir(), "fixture.rb");
+        let SemanticOutcome::Complete { value, .. } = RubySemanticLowerer
+            .lower(
+                &file,
+                &prepared,
+                &SemanticBudget::default(),
+                &CancellationToken::default(),
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .expect("Ruby lowering")
+        else {
+            panic!("expected complete lowering")
+        };
+        let procedure = value
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("run"))
+            .unwrap();
+        assert!(
+            procedure.strict_temporary_census().is_empty(),
+            "uncovered temporaries: {:?}",
+            procedure.strict_temporary_census()
+        );
+        for text in ["yield(x)", "super(x)", "yield", "super"] {
+            let gapped = procedure.values.iter().any(|value| {
+                let span = procedure.source_mappings[value.source.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                SOURCE.get(span.start_byte() as usize..span.end_byte() as usize) == Some(text)
+                    && procedure.gaps.iter().any(|gap| {
+                        gap.subject == SemanticGapSubject::Value(value.id)
+                            && gap.capability == SemanticCapability::Values
+                            && gap.kind == SemanticGapKind::Unknown
+                    })
+            });
+            assert!(gapped, "missing value gap for {text}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#18639: uncertain Ruby string identity must not assert fresh allocations")]
+    fn ruby_string_literal_mode_controls_allocations() {
+        use RubyStringLiteralMode::{Frozen, Mutable, Unknown};
+        for (prefix, mode) in [
+            ("# frozen_string_literal: true\n", Frozen),
+            ("# FROZEN-STRING-LITERAL : TRUE\n", Frozen),
+            ("", Mutable),
+            ("# frozen_string_literal: false\n", Mutable),
+            ("\n# frozen_string_literal: true\n", Unknown),
+            ("=begin\nfrozen_string_literal: true\n=end\n", Mutable),
+            (
+                "# frozen_string_literal: true\n# frozen_string_literal: false\n",
+                Unknown,
+            ),
+            ("#!/usr/bin/ruby\n# frozen_string_literal: true\n", Frozen),
+            ("#!/usr/bin/ruby\n# frozen_string_literal: false\n", Mutable),
+            (
+                "# encoding: utf-8\n# frozen_string_literal: true\n",
+                Unknown,
+            ),
+            ("\u{feff}# frozen_string_literal: true\n", Frozen),
+            ("# frozen_string_literal: true\r\n", Frozen),
+            ("x = 1\n# frozen_string_literal: true\n", Mutable),
+            ("# -*- frozen_string_literal: true -*-\n", Unknown),
+            ("# frozen_string_literal: \"true\"\n", Unknown),
+            ("# frozen_string_literal: true; generated\n", Unknown),
+            (
+                "# frozen_string_literal: true\n# frozen_string_literal: true\n",
+                Unknown,
+            ),
+            (
+                "# frozen_string_literal: true\n# frozen_string_literal: false\n",
+                Unknown,
+            ),
+            ("# frozen_string_literal: \"true\n", Unknown),
+        ] {
+            let source = format!("{prefix}def run\n a = \"x\"; b = \"x\"\nend\n");
+            let (prepared, _, _, _) = function_value_targets(&source);
+            assert_eq!(
+                ruby_string_literal_mode(prepared.tree().root_node(), &source),
+                mode,
+                "{prefix:?}"
+            );
+            let file = ProjectFile::new(std::env::temp_dir(), "fixture.rb");
+            let outcome = RubySemanticLowerer
+                .lower(
+                    &file,
+                    &prepared,
+                    &SemanticBudget::default(),
+                    &CancellationToken::default(),
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                )
+                .expect("Ruby lowering");
+            let SemanticOutcome::Complete {
+                value: procedures, ..
+            } = outcome
+            else {
+                panic!("expected complete Ruby lowering")
+            };
+            let mut found = 0;
+            for procedure in procedures {
+                for value in &procedure.values {
+                    let span = procedure.source_mappings[value.source.index()]
+                        .locator
+                        .anchor()
+                        .span();
+                    if source.get(span.start_byte() as usize..span.end_byte() as usize)
+                        == Some("\"x\"")
+                    {
+                        assert_eq!(
+                            value.kind,
+                            if mode == Frozen {
+                                SemanticValueKind::Constant
+                            } else {
+                                SemanticValueKind::Temporary
+                            },
+                            "{prefix:?}"
+                        );
+                        assert_eq!(
+                            procedure.allocations.iter().any(|a| a.result == value.id),
+                            mode == Mutable,
+                            "{prefix:?}"
+                        );
+                        let gap = procedure.gaps.iter().any(|g| {
+                            g.subject == SemanticGapSubject::Value(value.id)
+                                && g.capability == SemanticCapability::LocalFlow
+                                && g.kind == SemanticGapKind::Unsupported
+                                && g.discharge == SemanticGapDischarge::DataDependency
+                        });
+                        assert_eq!(gap, mode == Unknown, "{prefix:?}");
+                        found += 1;
+                    }
+                }
+            }
+            assert_eq!(found, 2, "{prefix:?}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#18639: interpolation must not inherit frozen plain-string lowering")]
+    fn ruby_frozen_mode_does_not_make_interpolation_constant() {
+        let source = "# frozen_string_literal: true\ndef run(b)\n sink(\"a#{b}\")\nend\n";
+        let (prepared, _, _, _) = function_value_targets(source);
+        let file = ProjectFile::new(std::env::temp_dir(), "fixture.rb");
+        let outcome = RubySemanticLowerer
+            .lower(
+                &file,
+                &prepared,
+                &SemanticBudget::default(),
+                &CancellationToken::default(),
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+        let SemanticOutcome::Complete {
+            value: procedures, ..
+        } = outcome
+        else {
+            panic!("expected complete Ruby lowering")
+        };
+        let mut found = 0;
+        for procedure in procedures {
+            for value in &procedure.values {
+                let span = procedure.source_mappings[value.source.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                if source.get(span.start_byte() as usize..span.end_byte() as usize)
+                    == Some("\"a#{b}\"")
+                {
+                    assert!(!value.kind.is_constant());
+                    found += 1;
+                }
+            }
+        }
+        assert!(found > 0);
+    }
+
+    #[test]
+    #[hardwon("#18639: frozen literal operands must reach calls and aggregate stores")]
+    fn frozen_string_operands_flow_to_call_and_array() {
+        let source = "# frozen_string_literal: true\ndef run\n sink(\"secret\")\n [\"x\"]\nend\n";
+        let (prepared, _, _, _) = function_value_targets(source);
+        let file = ProjectFile::new(std::env::temp_dir(), "fixture.rb");
+        let outcome = RubySemanticLowerer
+            .lower(
+                &file,
+                &prepared,
+                &SemanticBudget::default(),
+                &CancellationToken::default(),
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .expect("Ruby lowering");
+        let SemanticOutcome::Complete {
+            value: procedures, ..
+        } = outcome
+        else {
+            panic!("expected complete Ruby lowering");
+        };
+        let mut call_found = false;
+        let mut store_found = false;
+        for procedure in procedures {
+            assert!(procedure.strict_temporary_census().is_empty());
+            let literal = |id: ValueId, expected: &str| {
+                let value = &procedure.values[id.index()];
+                let span = procedure.source_mappings[value.source.index()]
+                    .locator
+                    .anchor()
+                    .span();
+                value.kind == SemanticValueKind::Constant
+                    && source.get(span.start_byte() as usize..span.end_byte() as usize)
+                        == Some(expected)
+            };
+            call_found |= procedure.call_sites.iter().any(|call| {
+                call.arguments
+                    .iter()
+                    .any(|a| literal(a.value, "\"secret\""))
+            });
+            store_found |= procedure.points.iter().flat_map(|p| p.events.iter()).any(|event| matches!(event.effect, SemanticEffect::MemoryStore { value, .. } if literal(value, "\"x\"")));
+        }
+        assert!(
+            call_found,
+            "frozen call argument must use the literal value"
+        );
+        assert!(store_found, "frozen array element must reach its store");
+    }
+
+    #[test]
+    fn heredoc_pairing_and_interpolation_gap_points() {
+        fn gap_spans(
+            source: &str,
+            capability: SemanticCapability,
+            detail: &str,
+        ) -> Vec<(usize, usize)> {
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_ruby::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            let prepared = PreparedSyntaxTree::new(
+                PreparedSyntaxSource::Exact(Arc::<str>::from(source)),
+                tree,
+                compute_line_starts(source),
+                LanguageDialect::Standard(Language::Ruby),
+                PreparedSourceOrigin::Disk,
+            );
+            let file = ProjectFile::new(std::env::temp_dir(), "fixture.rb");
+            let outcome = RubySemanticLowerer
+                .lower(
+                    &file,
+                    &prepared,
+                    &SemanticBudget::default(),
+                    &CancellationToken::default(),
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(
+                        1024 * 1024,
+                    ),
+                )
+                .unwrap();
+            let SemanticOutcome::Complete { value, .. } = outcome else {
+                panic!("lowering must complete")
+            };
+            value
+                .iter()
+                .flat_map(|procedure| {
+                    procedure
+                        .gaps
+                        .iter()
+                        .filter(|gap| gap.capability == capability && gap.detail.contains(detail))
+                        .map(|gap| {
+                            if capability == SemanticCapability::Calls {
+                                assert_eq!(gap.kind, SemanticGapKind::Unknown);
+                            }
+                            let point = &procedure.points[gap.point.index()];
+                            let span = procedure.source_mappings[point.source.index()]
+                                .locator
+                                .anchor()
+                                .span();
+                            (
+                                span.start().byte_offset() as usize,
+                                span.end().byte_offset() as usize,
+                            )
+                        })
+                })
+                .collect()
+        }
+        let source = "def f(v)\n  render(<<~A, <<~B)\n    static\n  A\n    #{v}\n  B\nend\n";
+        let gaps = gap_spans(source, SemanticCapability::Values, "heredoc");
+        assert_eq!(
+            gaps.iter().map(|&(a, b)| &source[a..b]).collect::<Vec<_>>(),
+            ["<<~B"]
+        );
+
+        let source = "def f(v)\n  render(<<~A)\n    #{<<~B}\n      #{v}\n    B\n  A\nend\n";
+        // The grammar recovers this nested form with an error and does not lower
+        // the inner body. Inventory must still fail closed for both beginnings.
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_ruby::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let beginnings = descendants_or_self_of_kind(tree.root_node(), "heredoc_beginning")
+            .into_iter()
+            .map(|node| node.id())
+            .collect::<HashSet<_>>();
+        assert_eq!(beginnings.len(), 2);
+        let prepared = PreparedSyntaxTree::new(
+            PreparedSyntaxSource::Exact(Arc::<str>::from(source)),
+            tree,
+            compute_line_starts(source),
+            LanguageDialect::Standard(Language::Ruby),
+            PreparedSourceOrigin::Disk,
+        );
+        let file = ProjectFile::new(std::env::temp_dir(), "fixture.rb");
+        let ProcedureInventoryOutcome::Complete { value, .. } = enumerate_procedures(
+            &file,
+            &prepared,
+            &SemanticBudget::default(),
+            &CancellationToken::default(),
+        )
+        .unwrap() else {
+            panic!("inventory must complete")
+        };
+        assert_eq!(value.unmodeled_heredocs, beginnings);
+        let gaps = gap_spans(source, SemanticCapability::Values, "heredoc");
+        assert_eq!(
+            gaps.iter().map(|&(a, b)| &source[a..b]).collect::<Vec<_>>(),
+            ["<<~A"]
+        );
+
+        let source = "def f(x)\n  \"#{x}\"\nend\n";
+        let gaps = gap_spans(
+            source,
+            SemanticCapability::Calls,
+            "Ruby interpolation converts",
+        );
+        assert_eq!(
+            gaps.iter().map(|&(a, b)| &source[a..b]).collect::<Vec<_>>(),
+            ["#{x}"]
+        );
+
+        let source = "def f(x)\n  /#{x}/\n  %r{#{x}}io\nend\n";
+        let gaps = gap_spans(source, SemanticCapability::Values, "/o regexp");
+        assert_eq!(
+            gaps.iter().map(|&(a, b)| &source[a..b]).collect::<Vec<_>>(),
+            ["%r{#{x}}io"]
+        );
     }
 
     #[test]

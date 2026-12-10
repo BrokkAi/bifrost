@@ -11,9 +11,20 @@
 
 use brokk_bifrost_core::analyzer::SemanticDiagnosticIncompleteReason;
 
+/// Namespace of a PHP declaration lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhpExternalNameKind {
+    Type,
+    Function,
+    Constant,
+}
+
 /// What the indexed external surface says about one PHP name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhpExternalSymbol {
+    /// The surface cannot decide, for example because a lookup is open or a
+    /// folded-only match awaits the workspace case-insensitive lookup.
+    Unknown,
     /// Exactly one indexed declaration.
     Indexed {
         /// The overlay identity, so a later member lookup can name its owner.
@@ -53,7 +64,7 @@ pub enum PhpExternalMember {
 pub trait PhpExternalSurface {
     /// The indexed declaration for a fully qualified PHP name, in Bifrost's
     /// dotted form.
-    fn lookup_type(&self, fqn: &str) -> PhpExternalSymbol;
+    fn lookup_type(&self, fqn: &str, kind: PhpExternalNameKind) -> PhpExternalSymbol;
 
     /// The indexed member of an already-resolved external owner, including
     /// members the owner inherits.

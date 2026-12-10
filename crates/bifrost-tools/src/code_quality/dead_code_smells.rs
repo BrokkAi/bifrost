@@ -84,10 +84,6 @@ use brokk_bifrost_core::analyzer::model::ProjectFile;
 
 use brokk_bifrost_core::analyzer::model::Range;
 
-use brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer;
-
-use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
-
 use brokk_bifrost_core::hash::HashMap;
 
 use brokk_bifrost_core::hash::HashSet;
@@ -141,6 +137,36 @@ pub struct ReportDeadCodeAndUnusedAbstractionSmellsResult {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub ambiguous_paths: Vec<AmbiguousPathInput>,
+    /// Always serialized. `false` when a read behind the report failed or was
+    /// refused (`truncated` and the skipped note say so too); the caps and the
+    /// source inventory report their own shortfalls through `truncated` and
+    /// `completion` (#15918).
+    pub complete: bool,
+    pub incomplete_reason: Option<crate::searchtools::summaries::SummaryIncompleteReason>,
+}
+
+impl crate::searchtools::summaries::ReadCompleted
+    for ReportDeadCodeAndUnusedAbstractionSmellsResult
+{
+    fn reports_complete(&self) -> bool {
+        self.complete && !self.truncated && self.completion.is_complete()
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        if self.complete {
+            self.report.push('\n');
+            self.report
+                .push_str(&crate::searchtools::summaries::read_incomplete_notice(
+                    Some(reason),
+                ));
+        }
+        self.complete = false;
+        self.incomplete_reason.get_or_insert(reason);
+        self.truncated = true;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +226,28 @@ pub fn report_dead_code_and_unused_abstraction_smells(
     analyzer: &dyn IAnalyzer,
     params: ReportDeadCodeAndUnusedAbstractionSmellsParams,
 ) -> ReportDeadCodeAndUnusedAbstractionSmellsResult {
+    if let Err(message) = crate::result_incomplete::ensure_resolution(analyzer, None) {
+        return ReportDeadCodeAndUnusedAbstractionSmellsResult {
+            report: format!("Dead-code analysis incomplete: {message}"),
+            completion: SourceInventoryPreflight::acquire(analyzer).completion,
+            truncated: true,
+            ambiguous_paths: Vec::new(),
+            complete: false,
+            incomplete_reason: Some(
+                crate::searchtools::summaries::SummaryIncompleteReason::SemanticEvidenceUnavailable,
+            ),
+        };
+    }
+    crate::code_quality::with_read_completion(analyzer, || {
+        dead_code_and_unused_abstraction_smells_report(analyzer, params)
+    })
+}
+
+/// The report before its scope's read completion is folded in.
+fn dead_code_and_unused_abstraction_smells_report(
+    analyzer: &dyn IAnalyzer,
+    params: ReportDeadCodeAndUnusedAbstractionSmellsParams,
+) -> ReportDeadCodeAndUnusedAbstractionSmellsResult {
     let query_scope =
         brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(analyzer);
     let source_inventory = SourceInventoryPreflight::acquire(analyzer);
@@ -250,7 +298,7 @@ pub fn report_dead_code_and_unused_abstraction_smells(
     truncated |= candidate_selection.truncated;
     // Resolve excluded-file names once for the whole report, before either
     // native projection or precise inverse search can declare a candidate dead.
-    let outside_build_names = (|| -> brokk_bifrost_analysis::analyzer::store::Result<_> {
+    let outside_build_names = (|| -> brokk_bifrost_store::analyzer::store::Result<_> {
         let languages: HashSet<_> = candidate_selection
             .candidates
             .iter()
@@ -279,9 +327,15 @@ pub fn report_dead_code_and_unused_abstraction_smells(
             },
         )
     })();
+    let outside_build_unavailable = outside_build_names.is_err();
+    truncated |= outside_build_unavailable;
     let graph_passes = edge_passes();
     let mut scope_notes = Vec::new();
     let mut coverage_vetoes = HashMap::default();
+    let source_gaps =
+        brokk_bifrost_analysis::analyzer::selected_source_gaps::reverse_source_inventory(analyzer);
+    let present_languages = analyzer.languages();
+    let mut source_gap_incomplete = false;
     for language in candidate_selection
         .candidates
         .iter()
@@ -297,6 +351,45 @@ pub fn report_dead_code_and_unused_abstraction_smells(
             .filter(|candidate| code_unit_language(candidate) == language)
             .cloned()
             .collect::<Vec<_>>();
+        let gaps = source_gaps
+            .iter()
+            .filter(|source| {
+                brokk_bifrost_analysis::analyzer::selected_source_gaps::covers_reverse_domain(
+                    source,
+                    language,
+                    &present_languages,
+                )
+            })
+            .collect::<Vec<_>>();
+        if !gaps.is_empty() {
+            source_gap_incomplete = true;
+            // Refused reads make the report partial, as mark_read_incomplete does.
+            truncated = true;
+            for source in &gaps {
+                brokk_bifrost_analysis::analyzer::selected_source_gaps::record_refused_source_read(
+                    analyzer, source,
+                );
+            }
+            // The bounded sample lives once in the language-level note; each
+            // vetoed symbol carries only a short reason pointing at it.
+            const GAP_SAMPLE: usize = 3;
+            let sample = gaps
+                .iter()
+                .take(GAP_SAMPLE)
+                .map(|source| source.message())
+                .collect::<Vec<_>>();
+            scope_notes.push(format!(
+                "caller source coverage unavailable for {language:?}: {} refused or omitted sources can reach it (first {}: {sample:?}); {} candidates received no verdict",
+                gaps.len(),
+                sample.len(),
+                candidates.len()
+            ));
+            let reason = format!("caller source coverage unavailable for {language:?}; see note");
+            for candidate in &candidates {
+                coverage_vetoes.insert(candidate.declaration_id(), reason.clone());
+            }
+            continue;
+        }
         // Precise native candidates need the same input authority as graph
         // candidates. An unpublished caller must not disappear from admission.
         if support.dead_code().bulk.is_none()
@@ -654,6 +747,10 @@ pub fn report_dead_code_and_unused_abstraction_smells(
             completion: source_inventory.completion,
             truncated,
             ambiguous_paths,
+            complete: !outside_build_unavailable && !source_gap_incomplete,
+            incomplete_reason: (outside_build_unavailable || source_gap_incomplete).then_some(
+                crate::searchtools::summaries::SummaryIncompleteReason::SemanticEvidenceUnavailable,
+            ),
         };
     }
 
@@ -694,6 +791,10 @@ pub fn report_dead_code_and_unused_abstraction_smells(
         completion: source_inventory.completion,
         truncated,
         ambiguous_paths,
+        complete: !outside_build_unavailable && !source_gap_incomplete,
+        incomplete_reason: (outside_build_unavailable || source_gap_incomplete).then_some(
+            crate::searchtools::summaries::SummaryIncompleteReason::SemanticEvidenceUnavailable,
+        ),
     }
 }
 
@@ -757,10 +858,7 @@ fn dead_code_candidates(
                     continue;
                 }
                 if code_unit_language(&definition) == Language::Cpp
-                    && brokk_bifrost_cpp_analysis::analyzer::usages::cpp_graph::is_cpp_global_main(
-                        analyzer,
-                        &definition,
-                    )
+                    && cpp_is_main_entry_point(analyzer, &definition)
                 {
                     continue;
                 }
@@ -787,10 +885,7 @@ fn dead_code_candidates(
                     continue;
                 }
                 if code_unit_language(&declaration) == Language::Cpp
-                    && brokk_bifrost_cpp_analysis::analyzer::usages::cpp_graph::is_cpp_global_main(
-                        analyzer,
-                        &declaration,
-                    )
+                    && cpp_is_main_entry_point(analyzer, &declaration)
                 {
                     continue;
                 }
@@ -846,14 +941,11 @@ mod tests {
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_core::analyzer::project::OverlayProject;
-
     use brokk_bifrost_core::analyzer::project::Project;
 
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_core::analyzer::model::ProjectFile;
     use brokk_bifrost_test_macros::hardwon;
-    use std::sync::Arc;
 
     fn go_main_candidate(analyzer: &GoAnalyzer, file: &ProjectFile) -> CodeUnit {
         analyzer
@@ -897,7 +989,7 @@ mod tests {
             fn excluded_sources(
                 &self,
                 _analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
-            ) -> brokk_bifrost_analysis::analyzer::store::Result<
+            ) -> brokk_bifrost_store::analyzer::store::Result<
                 Vec<(brokk_bifrost_core::analyzer::model::ProjectFile, String)>,
             > {
                 Ok(Vec::new())
@@ -922,7 +1014,7 @@ mod tests {
                 _analyzer: &dyn IAnalyzer,
                 _admitted_callers: &[ProjectFile],
                 _cancellation: &CancellationToken,
-            ) -> brokk_bifrost_analysis::analyzer::store::Result<
+            ) -> brokk_bifrost_store::analyzer::store::Result<
                 SelectedWorkspaceUsageGraphProjectionOutcome,
             > {
                 unreachable!("a reported input failure must stop the projection")
@@ -998,7 +1090,8 @@ mod tests {
         let generation = store.current_generation("rust").unwrap();
         // Retain the live declaration while losing its canonical facts, as
         // the catch-up path sees after an interrupted publication.
-        store.delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .delete_rust_facts_for_test("rust");
         assert!(
             store
                 .blobs_with_rust_facts(
@@ -1009,7 +1102,8 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        store.reset_parsed_blob_transaction_starts_for_test();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .reset_parsed_blob_transaction_starts_for_test();
         let mut skipped = Vec::new();
         let (finding, reads) = capture_query_reads(&analyzer, || {
             let finding = super::bulk_graph_finding(
@@ -1021,7 +1115,9 @@ mod tests {
             )
             .expect("the dead-code product consumes freshly published Rust visibility");
             assert!(
-                store.parsed_blob_transaction_starts_for_test() > 0,
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                    .parsed_blob_transaction_starts_for_test()
+                    > 0,
                 "the capture must actually publish a parsed blob, not take a warm path"
             );
             finding
@@ -1080,7 +1176,8 @@ mod tests {
             .into_iter()
             .find(|unit| unit.identifier() == "unused")
             .unwrap();
-        store.delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .delete_rust_facts_for_test("rust");
         let mut skipped = Vec::new();
         assert!(
             crate::code_quality::dead_code_smells::bulk_graph_finding(
@@ -1181,7 +1278,7 @@ mod tests {
             fn excluded_sources(
                 &self,
                 _analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
-            ) -> brokk_bifrost_analysis::analyzer::store::Result<
+            ) -> brokk_bifrost_store::analyzer::store::Result<
                 Vec<(brokk_bifrost_core::analyzer::model::ProjectFile, String)>,
             > {
                 Ok(Vec::new())
@@ -1195,7 +1292,7 @@ mod tests {
                 analyzer: &dyn IAnalyzer,
                 admitted_callers: &[ProjectFile],
                 _cancellation: &CancellationToken,
-            ) -> brokk_bifrost_analysis::analyzer::store::Result<
+            ) -> brokk_bifrost_store::analyzer::store::Result<
                 SelectedWorkspaceUsageGraphProjectionOutcome,
             > {
                 assert_eq!(
@@ -1609,20 +1706,15 @@ mod tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "94224b15a07d: entry-point detection must use the active Go overlay package clause instead of stale disk text"
+        "94224b15a07d: entry-point detection used stale text instead of the analyzed Go package clause"
     )]
-    fn go_main_entry_point_uses_overlay_package_clause_instead_of_disk_source() {
+    fn go_main_entry_point_uses_the_analyzed_package_clause() {
         let fixture = InlineTestProject::with_language(Language::Go)
-            .file("go.mod", "module example.com/overlay\n\ngo 1.24\n")
-            .file("entry.go", "package worker\n\nfunc main() {}\n")
+            .file("go.mod", "module example.com/saved\n\ngo 1.24\n")
+            .file("entry.go", "package main\n\nfunc main() {}\n")
             .build();
-        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
+        let analyzer = GoAnalyzer::new(fixture.project_dyn());
         let file = fixture.file("entry.go");
-        assert!(overlay.set(
-            file.abs_path(),
-            "package main\n\nfunc main() {}\n".to_owned(),
-        ));
-        let analyzer = GoAnalyzer::new(overlay as Arc<dyn Project>);
         let candidate = go_main_candidate(&analyzer, &file);
         let mut skipped = Vec::new();
 
@@ -2413,11 +2505,9 @@ fn kotlin_implicit_entry_point(
         if node.kind() != "function_declaration" {
             return false;
         }
-        brokk_bifrost_jvm_analysis::analyzer::kotlin::kotlin_declaration_has_annotation(
-            node,
-            "JvmStatic",
-            source,
-        )
+        language_support_for_hook(Language::Kotlin, "declaration_has_annotation")
+            .expect("the Kotlin language support is registered")
+            .declaration_has_annotation(node, "JvmStatic", source)
     })
 }
 
@@ -2682,11 +2772,10 @@ fn analyze_candidate_usage_result(
         Language::Php => (!php_method_candidate(analyzer, candidate)).then_some("public"),
         Language::Ruby => Some("public"),
         Language::Rust => {
-            let rust = resolve_analyzer::<RustAnalyzer>(analyzer)
-                .expect("precise Rust candidates have a Rust analyzer");
-            match brokk_bifrost_rust::graph_support::is_rust_public_like_declaration(
-                rust, candidate,
-            ) {
+            match analyzer
+                .rust_public_like_declaration(candidate)
+                .expect("precise Rust candidates have a Rust analyzer")
+            {
                 Ok(is_public) => is_public.then_some("public"),
                 Err(error) => {
                     skipped.push(format!(
@@ -3125,6 +3214,9 @@ fn prove_native_candidates(
             Err("native usage graph lost selected generation authority".into())
         }
         Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Unavailable(reason)) => {
+            analyzer.record_query_failure(brokk_bifrost_store::analyzer::store::StoreError::new(
+                reason.clone(),
+            ));
             Err(format!("native usage graph unavailable: {reason}"))
         }
         Err(error) => {
@@ -3582,20 +3674,18 @@ fn rust_graph_finding(
     if usage.total > 1 {
         return None;
     }
-    // The Rust bulk proof resolves this analyzer in its preflight, so a candidate only
-    // reaches scoring once it is known to be there.
-    let rust = resolve_analyzer::<RustAnalyzer>(analyzer)
-        .expect("the Rust bulk preflight resolved the Rust analyzer");
-
     let range = analyzer
         .ranges(candidate)
         .into_iter()
         .filter(|range| !range.is_empty())
         .max_by_key(span_lines)?;
     let declaration_lines = span_lines(&range);
-    let is_public = match brokk_bifrost_rust::graph_support::is_rust_public_like_declaration(
-        rust, candidate,
-    ) {
+    // The Rust bulk proof resolves the Rust analyzer in its preflight, so a candidate only
+    // reaches scoring once it is known to be there.
+    let is_public = match analyzer
+        .rust_public_like_declaration(candidate)
+        .expect("the Rust bulk preflight resolved the Rust analyzer")
+    {
         Ok(is_public) => is_public,
         Err(error) => {
             skipped.push(format!(
@@ -4222,9 +4312,7 @@ fn csharp_public_like_declaration(
         } else {
             node
         };
-        brokk_bifrost_csharp_analysis::analyzer::usages::csharp_graph::csharp_has_modifier(
-            source, node, "private",
-        )
+        csharp_support("declaration_has_modifier").declaration_has_modifier(source, node, "private")
     })
 }
 
@@ -4232,15 +4320,27 @@ fn csharp_implicit_entry_point(
     declaration_syntax: &mut DeclarationSyntaxCache<'_>,
     candidate: &CodeUnit,
 ) -> bool {
-    use brokk_bifrost_csharp_analysis::analyzer::usages::csharp_graph::{
-        csharp_implicit_entry_point_at_declaration, csharp_main_entry_point,
-    };
     let analyzer = declaration_syntax.analyzer;
+    let support = csharp_support("is_main_entry_point");
     candidate.is_function()
-        && (csharp_main_entry_point(analyzer, candidate)
+        && (support.is_main_entry_point(analyzer, candidate)
             || declaration_node_matches(declaration_syntax, candidate, |node, source| {
-                csharp_implicit_entry_point_at_declaration(analyzer, candidate, node, source)
+                csharp_support("is_implicit_entry_point_at_declaration")
+                    .is_implicit_entry_point_at_declaration(analyzer, candidate, node, source)
             }))
+}
+
+fn csharp_support(
+    hook: &str,
+) -> &'static dyn brokk_bifrost_analysis::analyzer::languages::LanguageSupport {
+    language_support_for_hook(Language::CSharp, hook)
+        .expect("the C# language support is registered")
+}
+
+fn cpp_is_main_entry_point(analyzer: &dyn IAnalyzer, candidate: &CodeUnit) -> bool {
+    language_support_for_hook(Language::Cpp, "is_main_entry_point")
+        .expect("the C++ language support is registered")
+        .is_main_entry_point(analyzer, candidate)
 }
 
 fn cpp_public_like_declaration(

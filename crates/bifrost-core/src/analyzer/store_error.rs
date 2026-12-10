@@ -5,17 +5,25 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreErrorKind {
     Generic,
+    Busy,
+    IncompatibleEpoch,
     /// This build observed no workspace listing and cannot select a current head.
     WorkspaceListingUnavailable,
     /// A requested source language was deliberately omitted from this build.
     WorkspaceLanguageNotSelected,
     NotWritable,
+    /// A pinned workspace view cannot publish workspace heads.
+    ReadOnlyWorkspace,
     StaleGeneration,
     StaleResolution,
+    /// A prepared activation must be retried after its write deadline.
+    ActivationWriteDeadline,
     SqliteInterrupted,
     Cancelled,
     ResourceBound,
     Corrupt,
+    /// A Rust derivation disagreed with a fresh derivation and its content key is already published.
+    RustDerivationVerifyMismatch,
     /// The stored read vocabulary is newer than this reader understands.
     UnsupportedReadKey,
     /// The store is construction material and cannot publish yet.
@@ -26,6 +34,9 @@ pub enum StoreErrorKind {
     /// connection's SQLITE_LIMIT_LENGTH, or a statement's text exceeded
     /// SQLITE_LIMIT_SQL_LENGTH. Write context, when attached, names which.
     ValueTooLarge,
+    /// A concurrent in-process candidate build owns the analyzer store writer,
+    /// so demand-driven derived publication must wait for it.
+    CandidateBuildActive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +55,18 @@ impl crate::retention_budget::RetainedBytes for StoreError {
     }
 }
 
+/// A store failure belongs to the connection and request that observed it: a
+/// busy or interrupted connection, a cancelled caller, an exhausted bound, or
+/// a store another caller opened. It is never a completed answer another
+/// caller may inherit, so it is execution-dependent.
+impl crate::analyzer::reuse_verdict::CarriesReuseVerdict for StoreError {
+    fn reuse_verdict(&self) -> crate::analyzer::reuse_verdict::ReuseVerdict {
+        crate::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+            crate::analyzer::reuse_verdict::ExecutionCause::Other,
+        )
+    }
+}
+
 impl StoreError {
     /// Owned message allocation, excluding the inline error value.
     #[doc(hidden)]
@@ -57,6 +80,13 @@ impl StoreError {
             kind: StoreErrorKind::Generic,
             missing_required_source_facts: false,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn read_only_workspace() -> Self {
+        let mut error = Self::new("a read-only workspace view cannot publish workspace heads");
+        error.kind = StoreErrorKind::ReadOnlyWorkspace;
+        error
     }
 
     /// A reader named a revision that collection retired or removed. The
@@ -132,6 +162,15 @@ impl StoreError {
     }
 
     #[doc(hidden)]
+    pub fn activation_write_deadline() -> Self {
+        Self {
+            message: "semantic-pack activation preparation expired before store transaction".into(),
+            kind: StoreErrorKind::ActivationWriteDeadline,
+            missing_required_source_facts: false,
+        }
+    }
+
+    #[doc(hidden)]
     pub fn stale_resolution(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -159,6 +198,26 @@ impl StoreError {
     }
 
     #[doc(hidden)]
+    pub fn candidate_build_active() -> Self {
+        Self {
+            message:
+                "a candidate build owns the analyzer store writer, so derived rows cannot be published"
+                    .into(),
+            kind: StoreErrorKind::CandidateBuildActive,
+            missing_required_source_facts: false,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn rust_derivation_verify_mismatch(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: StoreErrorKind::RustDerivationVerifyMismatch,
+            missing_required_source_facts: false,
+        }
+    }
+
+    #[doc(hidden)]
     pub fn unsupported_read_key(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -169,6 +228,27 @@ impl StoreError {
 
     pub fn is_unsupported_read_key(&self) -> bool {
         self.kind == StoreErrorKind::UnsupportedReadKey
+    }
+
+    pub fn incompatible_epoch() -> Self {
+        Self {
+            message: "incompatible analyzer epochs; close live workspaces and reopen the store exclusively".into(),
+            kind: StoreErrorKind::IncompatibleEpoch,
+            missing_required_source_facts: false,
+        }
+    }
+
+    pub fn is_incompatible_epoch(&self) -> bool {
+        self.kind == StoreErrorKind::IncompatibleEpoch
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.kind == StoreErrorKind::Busy
+    }
+
+    #[doc(hidden)]
+    pub fn is_candidate_build_active(&self) -> bool {
+        self.kind == StoreErrorKind::CandidateBuildActive
     }
 
     pub fn kind(&self) -> StoreErrorKind {
@@ -185,6 +265,22 @@ impl StoreError {
 
     pub fn is_corrupt(&self) -> bool {
         self.kind == StoreErrorKind::Corrupt
+    }
+
+    pub fn rust_placement_proof_stop(
+        &self,
+    ) -> Option<crate::analyzer::query_read_incomplete::ProviderProofStop> {
+        use crate::analyzer::query_read_incomplete::ProviderProofStop;
+        if self.kind != StoreErrorKind::StaleResolution {
+            return None;
+        }
+        [
+            ProviderProofStop::RustPlacementGap,
+            ProviderProofStop::RustPlacementUnpublished,
+            ProviderProofStop::RustAncestorAnchorPlacementUnavailable,
+        ]
+        .into_iter()
+        .find(|stop| self.message == stop.as_str())
     }
 
     #[doc(hidden)]
@@ -281,6 +377,8 @@ impl From<rusqlite::Error> for StoreError {
             message,
             kind: if code == Some(rusqlite::ErrorCode::OperationInterrupted) {
                 StoreErrorKind::SqliteInterrupted
+            } else if code == Some(rusqlite::ErrorCode::DatabaseBusy) {
+                StoreErrorKind::Busy
             } else if matches!(
                 code,
                 Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::DiskFull)
@@ -316,6 +414,30 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     use super::{StoreError, StoreErrorKind};
+
+    #[test]
+    #[hardwon("#16064: Rust placement stops must not turn into store failures")]
+    fn rust_placement_stops_require_stale_resolution_and_exact_reason() {
+        use crate::analyzer::query_read_incomplete::ProviderProofStop;
+        for stop in [
+            ProviderProofStop::RustPlacementGap,
+            ProviderProofStop::RustPlacementUnpublished,
+            ProviderProofStop::RustAncestorAnchorPlacementUnavailable,
+        ] {
+            assert_eq!(
+                StoreError::stale_resolution(stop.as_str()).rust_placement_proof_stop(),
+                Some(stop)
+            );
+            assert_eq!(
+                StoreError::new(stop.as_str()).rust_placement_proof_stop(),
+                None
+            );
+        }
+        assert_eq!(
+            StoreError::stale_resolution("unrelated_stale_resolution").rust_placement_proof_stop(),
+            None
+        );
+    }
 
     #[hardwon("#14536: a too-big SQLite value lost its table, statement and size")]
     #[test]

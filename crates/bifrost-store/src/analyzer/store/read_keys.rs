@@ -416,6 +416,10 @@ impl ReadKeyColumns {
                     LookupQuestion::StructuralRecovered {
                         language,
                         authority,
+                    }
+                    | LookupQuestion::StructuralUnreadItem {
+                        language,
+                        authority,
                     } => {
                         columns.languages = Some(language.config_label().to_string());
                         columns.subject = Some(authority.as_bytes().to_vec());
@@ -1369,6 +1373,7 @@ pub(super) fn decode_read_key(row: &rusqlite::Row<'_>) -> Result<ReadKey> {
                     LookupKind::StructuralNameInventory
                         | LookupKind::StructuralRoleNameInventory
                         | LookupKind::StructuralRecoveredInventory
+                        | LookupKind::StructuralUnreadItemInventory
                 ) {
                     let language_label =
                         languages.as_deref().ok_or_else(|| missing("languages"))?;
@@ -1422,15 +1427,23 @@ pub(super) fn decode_read_key(row: &rusqlite::Row<'_>) -> Result<ReadKey> {
                                 language: decode_language(language_label)?,
                             }
                         }
-                        LookupKind::StructuralRecoveredInventory => {
+                        LookupKind::StructuralRecoveredInventory
+                        | LookupKind::StructuralUnreadItemInventory => {
                             if name.is_some() {
                                 return Err(StoreError::corrupt(
                                     "recovered inventory carries name",
                                 ));
                             }
-                            LookupQuestion::StructuralRecovered {
-                                authority,
-                                language: decode_language(language_label)?,
+                            if lookup_kind == LookupKind::StructuralUnreadItemInventory {
+                                LookupQuestion::StructuralUnreadItem {
+                                    authority,
+                                    language: decode_language(language_label)?,
+                                }
+                            } else {
+                                LookupQuestion::StructuralRecovered {
+                                    authority,
+                                    language: decode_language(language_label)?,
+                                }
                             }
                         }
                         _ => unreachable!(),
@@ -1803,10 +1816,12 @@ fn lookup_question_matches_kind(kind: LookupKind, question: &LookupQuestion) -> 
         LookupKind::StructuralNameInventory
             | LookupKind::StructuralRoleNameInventory
             | LookupKind::StructuralRecoveredInventory
+            | LookupKind::StructuralUnreadItemInventory
     ) || matches!(
         question,
         LookupQuestion::StructuralName { .. }
             | LookupQuestion::StructuralRecovered { .. }
+            | LookupQuestion::StructuralUnreadItem { .. }
             | LookupQuestion::StructuralRoleName { .. }
     ) {
         return matches!(
@@ -1820,6 +1835,9 @@ fn lookup_question_matches_kind(kind: LookupKind, question: &LookupQuestion) -> 
             ) | (
                 LookupKind::StructuralRecoveredInventory,
                 LookupQuestion::StructuralRecovered { .. }
+            ) | (
+                LookupKind::StructuralUnreadItemInventory,
+                LookupQuestion::StructuralUnreadItem { .. }
             )
         );
     }
@@ -1942,7 +1960,7 @@ const ALL_INDEX_FAMILIES: [IndexFamily; 9] = [
 ];
 
 /// Every derived-value lookup kind.
-const ALL_LOOKUP_KINDS: [LookupKind; 38] = [
+const ALL_LOOKUP_KINDS: [LookupKind; 39] = [
     LookupKind::CertifiedDefinitionAnswer,
     LookupKind::StoredSemanticIrPublication,
     LookupKind::SelectedReceiverProof,
@@ -1976,6 +1994,7 @@ const ALL_LOOKUP_KINDS: [LookupKind; 38] = [
     LookupKind::StructuralNameInventory,
     LookupKind::StructuralRoleNameInventory,
     LookupKind::StructuralRecoveredInventory,
+    LookupKind::StructuralUnreadItemInventory,
     LookupKind::RustCopyAbsence,
     LookupKind::RustDropSubject,
     LookupKind::RustDropInventory,
@@ -2352,6 +2371,10 @@ mod tests {
                     language: Language::Go,
                     authority: digest,
                 },
+                LookupKind::StructuralUnreadItemInventory => LookupQuestion::StructuralUnreadItem {
+                    language: Language::Go,
+                    authority: digest,
+                },
                 LookupKind::StructuralRoleNameInventory => LookupQuestion::StructuralRoleName {
                     language: Language::Go,
                     role: Role::Callee,
@@ -2575,6 +2598,12 @@ mod tests {
             fn report_verdict(&self, _: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict) {
                 panic!("unexpected capture")
             }
+            fn forward_verdict(
+                &self,
+                _: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
+            ) {
+                panic!("unexpected capture")
+            }
             fn report_reuse_refusal(&self, _: NotReusableCause) {
                 panic!("unexpected capture")
             }
@@ -2588,12 +2617,18 @@ mod tests {
                 panic!("unexpected capture")
             }
         }
-        let budget = RetentionBudget::new(1_000_000);
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
         let engine = DerivationEngine::new(&budget, Arc::new(NoCapture), Arc::new(NoInputs));
         let conn = Connection::open_in_memory().unwrap();
         for (label, subject, path, name) in [
             (
                 "derivation:rust_local_glob_name_absence:v1",
+                None,
+                Some("src/lib.rs"),
+                Some(r#"[0,["crate","exports"],"type","str"]"#),
+            ),
+            (
+                "derivation:rust_local_glob_name_absence:v2",
                 None,
                 Some("src/lib.rs"),
                 Some(r#"[0,["crate","exports"],"type","str"]"#),
@@ -2675,7 +2710,7 @@ mod tests {
         let answer = StableDigest::sha256(b"derivation answer");
         for (label, language, subject, rel_path, name) in [
             (
-                "derivation:rust_local_glob_name_absence:v2",
+                "derivation:rust_local_glob_name_absence:v3",
                 rust,
                 None,
                 Some("src/lib.rs"),
@@ -3039,6 +3074,14 @@ mod tests {
                 },
                 answer,
             ),
+            ReadKey::lookup(
+                LookupKind::StructuralUnreadItemInventory,
+                LookupQuestion::StructuralUnreadItem {
+                    language: Language::Rust,
+                    authority,
+                },
+                answer,
+            ),
         ] {
             assert_eq!(
                 decode_columns(&ReadKeyColumns::of(&key).unwrap()).unwrap(),
@@ -3061,6 +3104,24 @@ mod tests {
                 let mut malformed = ReadKeyColumns::of(&key).unwrap();
                 malformed.structural_keyword = Some(1);
                 assert!(decode_columns(&malformed).is_err());
+            }
+            if matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::StructuralUnreadItemInventory,
+                    ..
+                }
+            ) {
+                let mut malformed = ReadKeyColumns::of(&key).unwrap();
+                malformed.name = Some("unexpected".into());
+                assert!(decode_columns(&malformed).is_err());
+                assert!(!lookup_question_matches_kind(
+                    LookupKind::StructuralUnreadItemInventory,
+                    &LookupQuestion::StructuralRecovered {
+                        language: Language::Rust,
+                        authority
+                    },
+                ));
             }
         }
     }
@@ -3320,6 +3381,40 @@ mod tests {
     }
 
     #[test]
+    fn python_parent_write_fact_round_trips() {
+        let key = ReadKey::lookup(
+            LookupKind::WorkspaceFact,
+            LookupQuestion::WorkspaceFact {
+                family: WorkspaceFactFamily::PythonParentWriteOpens,
+                language: Language::Python,
+                subject: FactSubject::Whole,
+            },
+            StableDigest::sha256([0, 1]),
+        );
+        let columns = ReadKeyColumns::of(&key).unwrap();
+        assert_eq!(decode_columns(&columns).unwrap(), key);
+    }
+
+    #[test]
+    fn dependency_discovery_fact_round_trips() {
+        let key = ReadKey::lookup(
+            LookupKind::WorkspaceFact,
+            LookupQuestion::WorkspaceFact {
+                family: WorkspaceFactFamily::DependencyDiscoveryEvidence,
+                language: Language::Python,
+                subject: FactSubject::Whole,
+            },
+            StableDigest::sha256(b"discovery"),
+        );
+        let columns = ReadKeyColumns::of(&key).unwrap();
+        assert_eq!(
+            columns.workspace_fact_family,
+            Some("dependency_discovery_evidence")
+        );
+        assert_eq!(decode_columns(&columns).unwrap(), key);
+    }
+
+    #[test]
     fn a_dispatch_kind_cannot_reinterpret_another_question_shape() {
         let expected = ReadKey::lookup(
             LookupKind::Importers,
@@ -3396,6 +3491,13 @@ mod tests {
                     authority,
                 },
             ),
+            (
+                LookupKind::StructuralUnreadItemInventory,
+                LookupQuestion::StructuralUnreadItem {
+                    language: Language::Rust,
+                    authority,
+                },
+            ),
         ] {
             let key = ReadKey::lookup(kind, question, answer);
             let mut columns = ReadKeyColumns::of(&key).unwrap();
@@ -3419,6 +3521,14 @@ mod tests {
             ),
             (
                 WorkspaceFactFamily::WorkspaceFileInventory,
+                FactSubject::Whole,
+            ),
+            (
+                WorkspaceFactFamily::WorkspaceConfigurationOmissions,
+                FactSubject::Whole,
+            ),
+            (
+                WorkspaceFactFamily::WorkspaceOmissionCertification,
                 FactSubject::Whole,
             ),
             (

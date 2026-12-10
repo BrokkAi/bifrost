@@ -30,11 +30,12 @@ A query object has exactly one source:
 
 - `match`, a root pattern;
 - a set operator, `union`, `intersect`, or `except`, holding 2 to 16 complete child queries; or
+- `join`, holding independent left and right queries and their identity fields; or
 - one seed source: `occurrences`, `scopes`, `bindings`, `paths`, `generation_sites`, `exports`, `dependency_evidence`, or `configuration_facts`. Each seed source takes a filter object, and an empty object `{}` selects every row.
 
 The other top-level fields scope or shape the query:
 
-- `where` holds project-relative globs. A flat list means any glob. Nested lists mean every group, with any glob inside a group. MCP and CLI entry points normalize absolute paths and globs inside the active workspace.
+- `where` holds project-relative path entries. A flat list means any entry. Nested lists mean every group, with any entry inside a group. MCP and CLI entry points normalize absolute paths and globs inside the active workspace. An entry with no glob syntax (`*`, `?`, `[`) is a path prefix that selects the path and every path under it; a trailing `/` is ignored. An entry with glob syntax keeps the existing glob semantics.
 - `languages` holds at most 32 language labels. The labels are `java`, `go`, `cpp`, `javascript`, `typescript`, `python`, `rust`, `php`, `scala`, `csharp`, `ruby`, and `kotlin`, plus the families `jvm` (`java`, `kotlin`, `scala`) and `js-ts` (`javascript`, `typescript`). The list also accepts `c++`, `c#`, and any file extension that Bifrost indexes, such as `py`, `kts`, `tsx`, or `h`; each one selects the language that owns it. An extension selects the whole language, so `c` and `h` select every `cpp` file. Omit `languages` to search every structural adapter. `configuration_facts` rejects it. See [the label table](/reference/code-query/#languages) and [language support](/reference/languages/).
 - `inside`, `inside_decl`, and `not_inside` constrain the ancestors of a `match` root.
 - `steps` is an ordered array of at most 16 typed steps.
@@ -138,7 +139,7 @@ loop
 
 The remaining kinds are independent leaves: `call`, `concurrent_spawn`, `resource_release`, `assignment`, `field_access`, `identifier`, `jsx_element`, `jsx_attribute`, `jsx_spread_attribute`, `object_property`, `computed_property`, `spread_element`, `return`, `throw`, `catch`, `if`, `decorator`, and `block`. The [kind table](/reference/code-query/#normalized-kinds) gives a one-line meaning for each kind. `block` matches a statement list that opens a lexical scope of its own — a method body, a bare block, a loop or conditional body, a `switch` body — and never a class or interface member list. `for_loop` covers the for-each family (iteration over a collection, iterator, or range); `while_loop` covers condition-controlled loops including do-while and until. Loop forms a language cannot refine lexically — Go's single `for` construct, C-style counting `for`, and Rust's bare `loop` — remain plain `loop`, so query `loop` when every form must match. `collection_literal` covers collection display literals — array, list, set, dictionary, and tuple literals — in the adapters that classify them (JavaScript, TypeScript, Python, Java array initializers, Rust arrays and tuples); a Rust `[value; length]` repeat array is a `collection_literal` fact with no `elements` edges because its run-time size is not its spelled element count. `module` covers a module or namespace declaration that encloses other declarations — a Rust `mod`, a C# `namespace` (block or file-scoped), a C++ or PHP `namespace`, and a Ruby `module` — and is a containment parent, so `not_inside` a `module` pattern excludes everything written inside it. Languages whose module structure is not a container declaration report a capability diagnostic instead: Python has no module declaration syntax at all, and a Java `package`, Go `package`, Kotlin or Scala `package` clause names the file's module without enclosing it.
 
-Therefore `{"kind":"callable"}` matches functions, methods, constructors, and lambdas, and `{"kind":"literal"}` matches every normalized literal subtype. There is deliberately no exact-kind operator. Use a leaf kind or subtract unwanted subtypes with `not_kind`.
+Therefore `{"kind":"callable"}` matches functions, methods, constructors, and lambdas, and `{"kind":"literal"}` matches every normalized literal subtype. There is deliberately no exact-kind operator. Use a leaf kind or subtract unwanted subtypes with `not_kind`. An empty, complete query with an exact callable name can report `kind_excluded_name` when that name exists only under a sibling kind in scope; use the suggested kind or `callable`.
 
 ## Roles
 
@@ -201,6 +202,37 @@ Union and intersection merge at most sixteen provenance traces in branch order. 
 The public `limit` applies after the complete root set and common suffix. Execution budgets are shared across the request and fairly reserve work for later immediate operands. An incomplete operand sets `truncated: true` and produces a branch-labeled diagnostic rather than claiming a complete set. See the executable [Typed Set Composition](/code-query-tutorials/set-composition/) cookbook.
 
 Set composition stays inside one input domain. A code branch beside a `configuration_facts` branch is rejected before execution: configuration formats are not languages, and two rows that merely co-occur in one repository are not related.
+
+## Keyed Joins
+
+A `join` compares established keys from two independently evaluated queries:
+
+```json
+{
+  "join": {
+    "kind": "inner",
+    "on": ["id", "callee_id"],
+    "left": {"match": {"kind": "method"}, "steps": [{"op": "enclosing_decl"}]},
+    "right": {"match": {"kind": "method"}, "steps": [{"op": "enclosing_decl"}, {"op": "call_sites_from"}]}
+  }
+}
+```
+
+The supported key fields are declaration `id` and call-site `caller_id` and `callee_id`. A key must identify a named, materialized CodeUnit with complete source evidence; a callee must also have proven resolution without a boundary or reason. Unknown keys do not match. Identity is at CodeUnit granularity: if cfg-gated or duplicate source declarations collapse to one CodeUnit, each corresponding declaration row can match a call resolved to that unit.
+
+Expression sites, call arguments, and call bindings also support `site.value` as a key, including through projection aliases and pair paths. Strings compare by their decoded Unicode value; integers compare by signed decimal value, with zero normalized; booleans and null retain their own types. These types and CodeUnit identities never match each other. The Python adapter currently reports signed literals as unknown (#17305).
+
+Row filters compare a site value to typed literals such as `{"boolean": true}`, `{"site_null": true}`, or `{"string": "true"}`. The RQL spellings are `true`, `(site-null)`, and `"true"`; they remain distinct. Unknown values report incomplete, and `literal_value` continues to expose only strings. Policy packs using these predicates require `rql-typed-site-values`.
+
+Go boolean and nil spellings are shadowable identifiers; their site values remain unknown until binding proof is available. PHP and C/C++ boolean/null sites likewise remain unknown until their spellings are proven non-shadowable.
+
+Integer keys require an adapter that reports integer values: currently JavaScript/TypeScript, C#, PHP, Ruby, and Python (unsigned literals only). Other languages, including Rust and Java (#13708), report Unknown and fail closed.
+
+An unknown value and a missing written site are distinct, but neither proves a mismatch. In particular, a defaulted or otherwise unwritten argument cannot establish absence. An inner join retains known equal pairs and reports incomplete; an anti join withholds a left row with an unknown or missing key, and any such right key blocks otherwise unmatched survivors.
+
+An inner join returns `pair` rows containing the full `left` and `right` results. Field paths such as `left.id` and `right.callee_id` also work through nested pairs and projections. `left_of` and `right_of` select a side for subsequent steps. An `anti` join returns left rows only when their known key has no match in a complete right input; unknown keys or incomplete coverage withhold negative answers and report incomplete. Authored `where` filters and authorized MCP roots define the query scope for that absence. A per-seed execution slice cannot establish whole-input coverage and fails closed.
+
+Incoming workspace relations currently report incomplete when used inside a join because their refused-source coverage has not yet been fully audited. Joins and side selectors are not yet supported in policy rules (Ref #13942).
 
 ## Code And Configuration Correlation
 
@@ -1050,7 +1082,7 @@ Every diagnostic has a `code`, an `impact`, a `language`, and a `message`. The i
 - `invalid`: the query could not run as written.
 - `incomplete`: some work was skipped, unsupported, cut short, or cancelled. Positive rows stay valid, but an empty or short answer does not prove absence.
 - `declared_non_exhaustive`: the query asked for a proven subset, such as `callers` with `completeness: "proven_subset"`. The rows are proven but are not all the answers.
-- `advisory`: guidance only, such as `broad_query`.
+- `advisory`: guidance only, such as `broad_query` or `where_pattern_matched_no_files`.
 
 Diagnostics that a step emits also carry `step_index` (the 0-based position of the authored step in its `steps` array) and `step_op` (the step's operation name). Request-level diagnostics have neither.
 
@@ -1061,6 +1093,10 @@ When an authored step turns non-empty input rows into no rows, the query adds on
 - `incomplete`: this step itself emitted incomplete diagnostics. `cause_codes` lists their codes, deduplicated, in the order they first appeared. `cause_codes` is empty for the other two reasons.
 
 Its impact is always `advisory`, and it never changes the completeness of the answer.
+
+A whole query whose `where` entry matches no analyzed file in its language scope adds one `where_pattern_matched_no_files` diagnostic for that entry, whether or not it returned rows. That happens for a dead alternative inside an OR group, which silently drops the files only it could have selected. For a glob entry, the message suggests the `<entry>/**` subtree when that would match files. The diagnostic is `advisory` and never changes completeness; it is withheld when the answer is not complete.
+
+A query that reads persisted semantic IR adds `semantic_ir_still_preparing` when its language scope is still being prepared (the query did not run; retry after the workspace reports its semantic IR ready) or `semantic_ir_not_prepared` when this view cannot prepare it and rows are missing. Both are `incomplete`: an empty answer does not prove absence.
 
 The [diagnostic code table](/reference/code-query/#diagnostic-codes) lists every code with its impact and meaning.
 

@@ -24,6 +24,45 @@ mod rust_departing_tests_tests {
     use brokk_bifrost_analysis::analyzer::structural::identity_routes::test_support::rows_of_kind;
 
     use brokk_bifrost_core::analyzer::model::Language;
+
+    #[test]
+    fn incomplete_singleton_type_alias_cannot_prove_a_terminal_route() {
+        use brokk_bifrost_analysis::analyzer::structural::occurrence_rows::test_support::with_incomplete_singleton;
+        let fixture = Fixture::new(
+            Language::Rust,
+            &[(
+                "src/lib.rs",
+                "pub struct Widget;\npub type Alias = Widget;\n",
+            )],
+        );
+        let start = RouteEndpoint::Declaration(fixture.declaration("Alias"));
+        let offset = fixture.at(0, "= Widget") + 2;
+        let (routes, hits) = with_incomplete_singleton(&fixture.files[0], offset, || {
+            identity_routes_from(
+                fixture.analyzer(),
+                &start,
+                Some(&[RouteHopKind::Alias]),
+                &CancellationToken::new(),
+            )
+            .unwrap()
+        });
+        assert!(
+            hits > 0,
+            "the real alias occurrence must have one candidate"
+        );
+        assert!(
+            routes
+                .iter()
+                .any(|route| route.termination == RouteTermination::Incomplete),
+            "{routes:?}"
+        );
+        assert!(
+            routes
+                .iter()
+                .all(|route| route.termination != RouteTermination::Terminal),
+            "{routes:?}"
+        );
+    }
     /// Arity alone separates two identities whose every other component
     /// coincides: same language, same namespace, same segment kinds and
     /// spellings. This is what `generic_arity` exists to do, and it cannot be

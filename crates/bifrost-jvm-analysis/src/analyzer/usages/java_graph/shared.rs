@@ -1,4 +1,5 @@
 use crate::analyzer::usages::java_graph::build_java_edges;
+use crate::analyzer::usages::java_graph::{java_cache_omission, java_source_omission};
 
 use crate::analyzer::usages::java_graph::build_java_file_cache_evidence;
 
@@ -18,15 +19,13 @@ use brokk_bifrost_core::analyzer::usages::inverted_edges::UsageEdgeWeights;
 
 use brokk_bifrost_core::analyzer::usages::inverted_edges::UsageEdges;
 
-use brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceCacheAcquisition;
+use brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceCacheAcquisition;
 
-use brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceCacheKey;
+use brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceCacheKey;
 
-use brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceSemanticModelIdentity;
+use brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceSemanticModelIdentity;
 
-use brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceTargetKey;
-
-use brokk_bifrost_core::analyzer::usages::model::FuzzyResult;
+use brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceTargetKey;
 
 use brokk_bifrost_core::analyzer::usages::outcome::GraphFailureReason;
 
@@ -120,21 +119,22 @@ fn java_evidence_cache_key(
     file: &ProjectFile,
     overloads: &[CodeUnit],
     spec: &brokk_bifrost_jvm::java::graph::resolver::TargetSpec,
-) -> Option<(JavaUsageEvidenceCacheKey, WorkspaceContentIdentity)> {
+) -> Option<(UsageEvidenceCacheKey, WorkspaceContentIdentity)> {
     let content = analyzer.workspace_content_identity()?;
     let policy = java_resolution_policy_fingerprint(analyzer)?;
     let semantic_model_identity = analyzer
         .active_semantic_model_snapshot()
         .map(|snapshot| {
-            JavaUsageEvidenceSemanticModelIdentity::ActiveModelSet(StableDigest::sha256(
+            UsageEvidenceSemanticModelIdentity::ActiveModelSet(StableDigest::sha256(
                 snapshot.active_models().active_model_set_hash().as_bytes(),
             ))
         })
-        .unwrap_or(JavaUsageEvidenceSemanticModelIdentity::None);
+        .unwrap_or(UsageEvidenceSemanticModelIdentity::None);
     let target =
-        JavaUsageEvidenceTargetKey::from_targets(overloads, java_target_spec_fingerprint(spec));
+        UsageEvidenceTargetKey::from_targets(overloads, java_target_spec_fingerprint(spec));
     Some((
-        JavaUsageEvidenceCacheKey::new(
+        UsageEvidenceCacheKey::new(
+            Language::Java,
             content,
             file.clone(),
             target,
@@ -159,17 +159,32 @@ impl<'a> UsageQueryResolver<'a> for JavaQueryResolver<'a> {
         scan_scope: &UsageScanScope<'_>,
         max_usages: usize,
     ) -> GraphUsageOutcome {
+        brokk_bifrost_core::analyzer::usages::outcome::find_overload_usages_per_target(
+            overloads,
+            scan_scope,
+            max_usages,
+            |target| self.find_one_usage(analyzer, target, scan_scope, max_usages),
+        )
+    }
+}
+
+impl JavaQueryResolver<'_> {
+    fn find_one_usage(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        target: &CodeUnit,
+        scan_scope: &UsageScanScope<'_>,
+        max_usages: usize,
+    ) -> GraphUsageOutcome {
         let scope = AnalyzerQueryScope::new(analyzer);
         let token = scope.token();
-        let Some(target) = overloads.first() else {
-            return GraphUsageOutcome::Resolved(FuzzyResult::empty_success());
-        };
+
         let uncancelled = brokk_bifrost_core::cancellation::CancellationToken::new();
         let cancellation = scan_scope.cancellation().unwrap_or(&uncancelled);
         let target_spec_scope = brokk_bifrost_core::profiling::scope("java_graph::target_spec");
-        let Some(spec) = brokk_bifrost_jvm::java::graph::resolver::TargetSpec::from_targets(
-            self.java, overloads,
-        ) else {
+        let Some(spec) =
+            brokk_bifrost_jvm::java::graph::resolver::TargetSpec::from_target(self.java, target)
+        else {
             return GraphUsageOutcome::fallback_safe(
                 target.fq_name(),
                 GraphFailureReason::UnsupportedTargetShape("target shape is unsupported"),
@@ -192,13 +207,37 @@ impl<'a> UsageQueryResolver<'a> for JavaQueryResolver<'a> {
         files.dedup();
         drop(select_files_scope);
         let mut usages = UsageAccumulator::bounded(max_usages);
+        let mut source_failures = Vec::new();
         let mut relational_session = None;
         let return_caches = OwnedReturnTypeCaches::new(self.java.read_capability());
         for file in &files {
             let _scan_scope = brokk_bifrost_core::profiling::scope("java_graph::scan_file");
-            let cache_key = java_evidence_cache_key(analyzer, file, overloads, &spec);
+            // A warm cache entry is keyed by the analyzer generation, not by
+            // the request's view. Admit the path in the selected view first so
+            // a retained hit cannot publish a path the view refuses or serves
+            // with different bytes.
+            if let Err(reason) =
+                brokk_bifrost_jvm::java::graph::extractor::admit_selected_source(analyzer, file)
+            {
+                brokk_bifrost_core::profiling::note_with(|| {
+                    format!("Java file evidence omitted for {:?}: {reason:?}", file)
+                });
+                if let Some(failure) = java_source_omission(file, java_cache_omission(reason)) {
+                    source_failures.push(failure);
+                    continue;
+                }
+                return GraphUsageOutcome::fallback_safe(
+                    target.fq_name(),
+                    GraphFailureReason::MissingAnalyzerCapability(
+                        "a Java file has no complete semantic evidence",
+                    ),
+                    "JavaUsageGraphStrategy",
+                );
+            }
+            let cache_key =
+                java_evidence_cache_key(analyzer, file, std::slice::from_ref(target), &spec);
             if let (Some(caches), Some((key, content))) = (analyzer.snapshot_caches(), cache_key) {
-                match caches.java_usage_evidence().acquire(
+                match caches.usage_evidence().acquire(
                     analyzer,
                     key,
                     cancellation,
@@ -220,23 +259,51 @@ impl<'a> UsageQueryResolver<'a> for JavaQueryResolver<'a> {
                             cancellation,
                         );
                         match evidence {
-                            brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceBuildOutcome::Complete(_)
+                            brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceBuildOutcome::Complete(_)
                                 if scope.store_error().is_some() =>
                             {
-                                brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceBuildOutcome::Omitted(
-                                    brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceOmission::StoreProvider,
+                                brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceBuildOutcome::Omitted(
+                                    brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceOmission::QueryStoreError,
                                 )
                             }
                             evidence => evidence,
                         }
                     },
-                    || analyzer.workspace_content_matches(content),
+                    || {
+                        analyzer.workspace_content_matches(content)
+                            && brokk_bifrost_jvm::java::graph::extractor::admit_selected_source(
+                                analyzer, file,
+                            )
+                            .is_ok()
+                    },
                 ) {
-                    JavaUsageEvidenceCacheAcquisition::Ready {
+                    UsageEvidenceCacheAcquisition::Ready {
                         evidence,
                         lifecycle,
                         wait,
                     } => {
+                        if let Err(reason) =
+                            brokk_bifrost_jvm::java::graph::extractor::admit_selected_source(
+                                analyzer, file,
+                            )
+                        {
+                            brokk_bifrost_core::profiling::note_with(|| {
+                                format!("Java file evidence omitted for {:?}: {reason:?}", file)
+                            });
+                            if let Some(failure) =
+                                java_source_omission(file, java_cache_omission(reason))
+                            {
+                                source_failures.push(failure);
+                                continue;
+                            }
+                            return GraphUsageOutcome::fallback_safe(
+                                target.fq_name(),
+                                GraphFailureReason::MissingAnalyzerCapability(
+                                    "a Java file has no complete semantic evidence",
+                                ),
+                                "JavaUsageGraphStrategy",
+                            );
+                        }
                         brokk_bifrost_core::profiling::note_with(|| {
                             format!(
                                 "java usage evidence {:?}; waits={} wait_ns={}",
@@ -249,10 +316,14 @@ impl<'a> UsageQueryResolver<'a> for JavaQueryResolver<'a> {
                             break;
                         }
                     }
-                    JavaUsageEvidenceCacheAcquisition::Omitted(reason) => {
+                    UsageEvidenceCacheAcquisition::Omitted(reason) => {
                         brokk_bifrost_core::profiling::note_with(|| {
                             format!("Java file evidence omitted for {:?}: {reason:?}", file)
                         });
+                        if let Some(failure) = java_source_omission(file, reason) {
+                            source_failures.push(failure);
+                            continue;
+                        }
                         return GraphUsageOutcome::fallback_safe(
                             target.fq_name(),
                             GraphFailureReason::MissingAnalyzerCapability(
@@ -261,8 +332,8 @@ impl<'a> UsageQueryResolver<'a> for JavaQueryResolver<'a> {
                             "JavaUsageGraphStrategy",
                         );
                     }
-                    JavaUsageEvidenceCacheAcquisition::Cancelled => break,
-                    JavaUsageEvidenceCacheAcquisition::Stale => {
+                    UsageEvidenceCacheAcquisition::Cancelled => break,
+                    UsageEvidenceCacheAcquisition::Stale => {
                         brokk_bifrost_core::profiling::note_with(|| {
                             format!("Java file evidence became stale for {:?}", file)
                         });
@@ -316,6 +387,12 @@ impl<'a> UsageQueryResolver<'a> for JavaQueryResolver<'a> {
                         brokk_bifrost_core::profiling::note_with(|| {
                             format!("Java file evidence omitted for {:?}: {reason:?}", file)
                         });
+                        if let Some(failure) =
+                            java_source_omission(file, java_cache_omission(reason))
+                        {
+                            source_failures.push(failure);
+                            continue;
+                        }
                         return GraphUsageOutcome::fallback_safe(
                             target.fq_name(),
                             GraphFailureReason::MissingAnalyzerCapability(
@@ -333,7 +410,8 @@ impl<'a> UsageQueryResolver<'a> for JavaQueryResolver<'a> {
             candidate_files,
             &spec,
             &mut usages,
-            None,
+            cancellation,
+            &mut source_failures,
         );
         drop(_scala_scope);
         if !scala_complete {
@@ -352,10 +430,16 @@ impl<'a> UsageQueryResolver<'a> for JavaQueryResolver<'a> {
             candidate_files,
             target,
             &mut usages,
+            cancellation,
+            &mut source_failures,
         );
         drop(_kotlin_scope);
 
-        GraphUsageOutcome::Resolved(usages.finish(target, scan_scope.max_unproven()))
+        GraphUsageOutcome::source_incomplete(
+            target,
+            usages.finish(target, scan_scope.max_unproven()),
+            source_failures,
+        )
     }
 }
 

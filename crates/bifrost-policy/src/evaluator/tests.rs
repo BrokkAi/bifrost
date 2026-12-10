@@ -8,26 +8,34 @@ use crate::projection::{TaintOriginProjection, TaintPairProjection, TaintProject
 use crate::registry::PolicyRegistry;
 use crate::{CvssMetricValueToken, EvidenceRef};
 use brokk_bifrost_analysis::analyzer::Language;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus;
 use brokk_bifrost_analysis::analyzer::{ProjectFile, TestProject};
 use brokk_bifrost_js_ts_analysis::TypescriptAnalyzer;
-use brokk_bifrost_rql::CodeQueryResultDetail;
-use brokk_bifrost_rql::structural::search::DetailedCodeQueryEvidence;
-use brokk_bifrost_rql::structural::search::{
-    CodeQueryStableOwnerCandidate, DetailedCodeQueryIdentityCandidate,
+use brokk_bifrost_rql::structural::search::execute_code_query_detailed;
+use brokk_bifrost_rql_api::query::{CodeQuery, CodeQueryResultDetail};
+use brokk_bifrost_rql_api::structural::results::{
+    CodeQueryCallSite, CodeQueryDeclaration, CodeQueryStableOwnerCandidate,
+    DetailedCodeQueryEvidence, DetailedCodeQueryIdentityCandidate,
     DetailedCodeQueryProvenanceEvidence, DetailedCodeQueryProvenanceIdentities,
-    DetailedCodeQueryProvenanceRefEvidence, execute_code_query_detailed,
+    DetailedCodeQueryProvenanceRefEvidence,
 };
-use brokk_bifrost_rql::structural::{CodeQuery, CodeQueryCallSite, CodeQueryDeclaration};
+use brokk_bifrost_test_macros::hardwon;
 use serde_json::json;
 
 mod activated_flow_assertion;
 mod visible_policy_run;
 
 pub(super) fn projected_binding_rows() -> (Vec<UnitRowItem>, Vec<UnitRowEvidence>) {
-    use brokk_bifrost_rql::structural::search::{
-        UnitRowItemProvenance, UnitRowItemProvenanceStep, UnitRowItemRef, UnitRowItemRefValue,
-        UnitRowProvenanceRef, UnitRowProvenanceStep,
-    };
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItemProvenance;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItemProvenanceStep;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItemRef;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItemRefValue;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowProvenanceRef;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowProvenanceStep;
     let range = CodeQueryRange {
         start_line: 1,
         start_column: 1,
@@ -129,6 +137,7 @@ pub(super) fn projected_binding_rows() -> (Vec<UnitRowItem>, Vec<UnitRowEvidence
                         via: None,
                     }],
                 }],
+                source_occurrence: None,
             };
             (item, evidence)
         })
@@ -176,7 +185,7 @@ fn mixed_binding_output_keeps_rows_without_provenance() {
     "#10389: duplicate binder rows are validated before deduplication"
 )]
 fn malformed_duplicate_binding_row_marks_match_incomplete() {
-    use brokk_bifrost_rql::structural::search::UnitRowItemRefValue;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItemRefValue;
     let policy_id = PolicyId::new("test.binding-invalid-duplicate").unwrap();
     let (mut items, evidence) = projected_binding_rows();
     let UnitRowItemRefValue::Binding { range, .. } =
@@ -302,13 +311,20 @@ const CLASSIFIED_MATCH_POLICY: &str = r#"(policy
                 :add [(classification-id :taxonomy "CWE" :id "CWE-1")])]))"#;
 
 fn classified_match_run(source: &str, budget: PolicyBudget) -> PolicyRun {
+    classified_match_run_with_policy(source, budget, CLASSIFIED_MATCH_POLICY)
+}
+
+fn classified_match_run_with_policy(
+    source: &str,
+    budget: PolicyBudget,
+    policy_source: &str,
+) -> PolicyRun {
     let temp = tempfile::tempdir().expect("temp dir");
     let root = temp.path().canonicalize().expect("canonical root");
     ProjectFile::new(root.clone(), "app.ts")
         .write(source)
         .expect("write source");
     let analyzer = TypescriptAnalyzer::from_project(TestProject::new(root, Language::TypeScript));
-    let policy_source = CLASSIFIED_MATCH_POLICY;
     let registry = policy_registry("test:classified-retention", policy_source);
     let policy = registry.policies().next().unwrap();
     let context = PolicyEvaluationContext {
@@ -327,6 +343,65 @@ fn classified_match_run(source: &str, budget: PolicyBudget) -> PolicyRun {
     DefaultPolicyEvaluator::new()
         .evaluate(policy, &context, &mut budget)
         .unwrap()
+}
+
+#[test]
+fn declared_certainty_preserves_identity_proof_and_failed_findings() {
+    let declared = CLASSIFIED_MATCH_POLICY.replace(
+        ":analysis",
+        ":certainty (possible :reason \"review the match\") :analysis",
+    );
+    let baseline = classified_match_run("alpha();", PolicyBudget::default());
+    let run = classified_match_run_with_policy("alpha();", PolicyBudget::default(), &declared);
+    let original = &baseline.findings()[0];
+    let finding = &run.findings()[0];
+    assert_eq!(finding.id(), original.id());
+    assert_eq!(finding.proof(), original.proof());
+    assert_eq!(finding.completeness(), original.completeness());
+    assert_eq!(
+        finding.certainty().reasons(),
+        &[crate::CertaintyReason::PolicyDeclared {
+            reason: "review the match".into()
+        }]
+    );
+    let registry = policy_registry("test:classified-retention", &declared);
+    let policy = registry.policies().next().unwrap();
+    let mut uncapped = serde_json::to_value(finding).unwrap();
+    uncapped["certainty"] = serde_json::json!({"type": "definite"});
+    let uncapped = serde::de::DeserializeSeed::deserialize(
+        crate::finding::PolicyFindingSeed::new(&PolicyBudget::default()),
+        uncapped,
+    )
+    .unwrap();
+    let failed = failed_policy_run_with_findings(
+        policy,
+        PolicyAnalysisType::Match,
+        vec![uncapped.clone()],
+        "failure after discovery",
+        PolicyWorkReport::default(),
+        &PolicyBudget::default(),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        failed.completion(),
+        PolicyRunCompletion::Failed { .. }
+    ));
+    assert_eq!(failed.findings()[0].certainty(), finding.certainty());
+    let error = PolicyRun::try_new(
+        Some("review the match"),
+        policy.definition().metadata.id.clone(),
+        policy.semantic_hash(),
+        PolicyAnalysisType::Match,
+        PolicyRunCompletion::Complete,
+        vec![uncapped],
+        Vec::new(),
+        false,
+        PolicyWorkReport::default(),
+        &PolicyBudget::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, PolicyRunError::DeclaredCertaintyMismatch));
 }
 
 #[test]
@@ -891,6 +966,7 @@ impl TaintPolicyEvaluator for FakeTaintAdapter {
         _budget: &PolicyBudget,
     ) -> TaintProjectionPayload {
         TaintProjectionPayload {
+            gap_sites: Default::default(),
             engine: self.engine.clone(),
             scope: None,
             projections: vec![raw_taint_projection(
@@ -1066,7 +1142,12 @@ fn composed_taint_marks_all_findings_without_downgrading_complete_result() {
     assert_eq!(exact.findings().len(), 1);
     let marked = DefaultPolicyEvaluator::new()
         .with_taint(&composed)
-        .with_active_semantic_model_snapshot(Some(crate::test_support::close_match_snapshot()))
+        .with_semantic_model_input(SemanticModelInput::Activation(
+            SemanticModelActivationRead::for_test(
+                Some(crate::test_support::close_match_snapshot()),
+                SemanticModelOverlayStatus::Ready,
+            ),
+        ))
         .evaluate(policy, &context, &mut PolicyBudget::default())
         .unwrap();
     assert_eq!(marked.completion(), exact.completion());
@@ -1089,7 +1170,12 @@ fn composed_taint_marks_all_findings_without_downgrading_complete_result() {
     );
     let unmarked = DefaultPolicyEvaluator::new()
         .with_taint(&icfg)
-        .with_active_semantic_model_snapshot(Some(crate::test_support::close_match_snapshot()))
+        .with_semantic_model_input(SemanticModelInput::Activation(
+            SemanticModelActivationRead::for_test(
+                Some(crate::test_support::close_match_snapshot()),
+                SemanticModelOverlayStatus::Ready,
+            ),
+        ))
         .evaluate(policy, &context, &mut PolicyBudget::default())
         .unwrap();
     assert_eq!(unmarked.completion(), exact.completion());
@@ -1110,6 +1196,7 @@ impl TaintPolicyEvaluator for FailedBeforeProjectionTaintAdapter {
         _budget: &PolicyBudget,
     ) -> TaintProjectionPayload {
         TaintProjectionPayload {
+            gap_sites: Default::default(),
             engine: None,
             scope: None,
             projections: Vec::new(),
@@ -1206,7 +1293,9 @@ impl TypestatePolicyEvaluator for IncompleteTypestateAdapter {
         _policy: &LoadedPolicy,
         _spec: &ResolvedTypestatePolicySpec,
         _context: &PolicyEvaluationContext<'_>,
-        _subject_scope: brokk_bifrost_rql::structural::search::CodeQueryExecutionScope<'_>,
+        _subject_scope: brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope<
+            '_,
+        >,
         _budget: &PolicyBudget,
     ) -> Result<TypestateCompilationHashes, TypestateCompilationFailure> {
         Err(TypestateCompilationFailure::incomplete_many_with_work(
@@ -1399,7 +1488,9 @@ fn active_close_match_shard_preserves_typestate_completion_and_exact_only_bytes(
         .unwrap();
     let absent = DefaultPolicyEvaluator::new()
         .with_typestate(&adapter)
-        .with_active_semantic_model_snapshot(None)
+        .with_semantic_model_input(SemanticModelInput::Activation(
+            SemanticModelActivationRead::for_test(None, SemanticModelOverlayStatus::NoModels),
+        ))
         .evaluate(policy, &context, &mut PolicyBudget::default())
         .unwrap();
     assert_eq!(
@@ -1409,7 +1500,12 @@ fn active_close_match_shard_preserves_typestate_completion_and_exact_only_bytes(
 
     let marked = DefaultPolicyEvaluator::new()
         .with_typestate(&adapter)
-        .with_active_semantic_model_snapshot(Some(crate::test_support::close_match_snapshot()))
+        .with_semantic_model_input(SemanticModelInput::Activation(
+            SemanticModelActivationRead::for_test(
+                Some(crate::test_support::close_match_snapshot()),
+                SemanticModelOverlayStatus::Ready,
+            ),
+        ))
         .evaluate(policy, &context, &mut PolicyBudget::default())
         .unwrap();
     assert_eq!(marked.completion(), exact.completion());
@@ -1439,6 +1535,7 @@ fn duplicate_taint_projection_fails_but_preserves_unrelated_strong_positive() {
         &unique.pairs[0].anchor,
     );
     let batch = authority.seal_batch(TaintProjectionPayload {
+        gap_sites: Default::default(),
         engine: None,
         scope: None,
         projections: vec![duplicate.clone(), unique, duplicate],
@@ -1599,6 +1696,7 @@ fn taint_finding_that_fits_sheds_attribution_detail_instead_of_dropping() {
             policy,
             &authority,
             authority.seal_batch(TaintProjectionPayload {
+                gap_sites: Default::default(),
                 engine: None,
                 scope: None,
                 projections: vec![projection],
@@ -1690,6 +1788,7 @@ fn terminal_adapter_completion_survives_secondary_overlay_budget() {
         policy,
         &authority,
         authority.seal_batch(TaintProjectionPayload {
+            gap_sites: Default::default(),
             engine: None,
             scope: None,
             projections: vec![projection],
@@ -2046,32 +2145,75 @@ fn cvss_overlay_hash_uses_canonical_labels_and_utc_time() {
 }
 
 #[test]
+#[hardwon("#13920: kind function silently excluded Rust methods with no advisory")]
 fn step_produced_no_rows_advisory_is_dropped_from_policy_diagnostics() {
     let empty_step = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
-        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+        incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
         related: Vec::new(),
         source: None,
         code: CodeQueryDiagnosticCode::StepProducedNoRows,
         impact: CodeQueryDiagnosticImpact::Advisory,
         branch: Vec::new(),
         language: "workspace",
-        message: "step `filter` rejected all 1 input row(s)".to_string(),
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("step `filter` rejected all 1 input row(s)"),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
-        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
         ambiguity_sites: Vec::new(),
         step_index: Some(1),
         step_op: Some("filter".to_string()),
         no_rows_reason: Some(
-            brokk_bifrost_rql::structural::CodeQueryStepNoRowsReason::AllInputsFiltered,
+            brokk_bifrost_rql_api::structural::results::CodeQueryStepNoRowsReason::AllInputsFiltered,
         ),
         cause_codes: Vec::new(),
     });
-    let adapted = adapt_query_diagnostics(&[empty_step], 8, 64);
+    let mut kind_excluded = empty_step.clone();
+    kind_excluded.code = CodeQueryDiagnosticCode::KindExcludedName;
+    kind_excluded.step_index = None;
+    kind_excluded.step_op = None;
+    kind_excluded.no_rows_reason = None;
+    let adapted = adapt_query_diagnostics(&[empty_step, kind_excluded], 8, 64);
+    assert!(adapted.diagnostics.is_empty());
+    assert!(!adapted.truncated);
+    assert!(!adapted.adaptation_failed);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#13919: a dead where entry silently dropped files inside an OR group"
+)]
+fn where_pattern_advisory_is_dropped_from_policy_diagnostics() {
+    let dead_entry = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        has_non_utf8_refusal: false,
+        refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
+        call_relation_facts: None,
+        uses_omissions: Vec::new(),
+        incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
+        related: Vec::new(),
+        source: None,
+        code: CodeQueryDiagnosticCode::WherePatternMatchedNoFiles,
+        impact: CodeQueryDiagnosticImpact::Advisory,
+        branch: Vec::new(),
+        language: "workspace",
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "the `where` entry `missing/**` matches no analyzed file",
+        ),
+        exhausted_roots: Vec::new(),
+        withheld_rows_path: None,
+        origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
+        step_index: None,
+        step_op: None,
+        no_rows_reason: None,
+        cause_codes: Vec::new(),
+    });
+    let adapted = adapt_query_diagnostics(&[dead_entry], 8, 64);
     assert!(adapted.diagnostics.is_empty());
     assert!(!adapted.truncated);
     assert!(!adapted.adaptation_failed);
@@ -2082,19 +2224,20 @@ fn broad_advisory_stays_complete_and_untruncated_capability_gap_is_inconclusive(
     let broad = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
-        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+        incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
         related: Vec::new(),
         source: None,
         code: CodeQueryDiagnosticCode::BroadQuery,
         impact: CodeQueryDiagnosticImpact::Advisory,
         branch: Vec::new(),
         language: "workspace",
-        message: "broad query".to_string(),
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("broad query"),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
-        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
         ambiguity_sites: Vec::new(),
         step_index: None,
         step_op: None,
@@ -2187,189 +2330,75 @@ fn secondary_incomplete_cause_does_not_corrupt_terminal_completion() {
 
 #[test]
 #[brokk_bifrost_test_macros::hardwon(
-    "#12312: diagnostic adaptation rejection was mislabeled as retention"
+    "#12312: overlong policy prose must be rejected at the report boundary"
 )]
-fn rejected_query_diagnostic_fails_without_hiding_later_valid_diagnostics() {
-    // Any forwarded code will do; deliberately not `broad_query`, which a
-    // policy run drops before it can be rejected for its length.
-    let rejected = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-        has_non_utf8_refusal: false,
-        refusal_sites: Default::default(),
-        call_relation_facts: None,
-        uses_omissions: Vec::new(),
-        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
-        related: Vec::new(),
-        source: None,
-        code: CodeQueryDiagnosticCode::UsesTargetsAmbiguous,
-        impact: CodeQueryDiagnosticImpact::Advisory,
-        branch: Vec::new(),
-        language: "workspace",
-        message: "x".repeat(4_097),
-        exhausted_roots: Vec::new(),
-        withheld_rows_path: None,
-        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
-        ambiguity_sites: Vec::new(),
-        step_index: None,
-        step_op: None,
-        no_rows_reason: None,
-        cause_codes: Vec::new(),
-    });
-    let valid = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-        has_non_utf8_refusal: false,
-        refusal_sites: Default::default(),
-        call_relation_facts: None,
-        uses_omissions: Vec::new(),
-        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
-        related: Vec::new(),
-        source: None,
-        code: CodeQueryDiagnosticCode::ReferenceTargetsAmbiguous,
-        impact: CodeQueryDiagnosticImpact::Advisory,
-        branch: Vec::new(),
-        language: "typescript",
-        message: "later valid diagnostic".to_string(),
-        exhausted_roots: Vec::new(),
-        withheld_rows_path: None,
-        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
-        ambiguity_sites: Vec::new(),
-        step_index: None,
-        step_op: None,
-        no_rows_reason: None,
-        cause_codes: Vec::new(),
-    });
+fn policy_diagnostic_rejects_overlong_plain_prose() {
+    let result = PolicyDiagnostic::try_new(
+        PolicyDiagnosticCode::EvaluationFailure,
+        PolicyDiagnosticSeverity::Warning,
+        PolicyDiagnosticImpact::RunIncomplete,
+        "x".repeat(4_097),
+        None,
+        Vec::new(),
+        crate::RelatedLocationOmissions::Known(0),
+    );
+    assert!(matches!(result, Err(ReportValueError::ProseTooLong { .. })));
+}
 
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#6522: receipt-only cross-domain gaps remain RUN without diagnostics"
+)]
+fn require_both_receipt_only_gap_is_run_scoped() {
+    let query = CodeQuery::from_sexp(r#"(require-both :code (language javascript (function)) :configuration (configuration-facts :format json :node-kind scalar))"#).unwrap();
     let execution = adapt_match_execution(
-        &PolicyId::new("test.diagnostic-adaptation").unwrap(),
+        &PolicyId::new("test.cross-domain-gap").unwrap(),
+        &query,
+        &GapReceipt::Gap(brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown),
+        &Default::default(),
         BindingOutputClass::DirectOnly,
         false,
         None,
         Vec::new(),
         Vec::new(),
-        &[rejected.clone(), valid.clone()],
+        &[],
         CodeQueryCompletion::Complete,
         CodeQueryExecutionWork::default(),
         None,
         &PolicyBudget::default(),
     );
-    assert!(
-        matches!(execution.completion, PolicyRunCompletion::Failed { ref reasons }
-        if reasons == &[PolicyFailureReason::InternalInvariant])
-    );
-    assert!(!execution.diagnostics_truncated);
-    assert!(execution.diagnostics.iter().any(|diagnostic| matches!(
-        diagnostic.code(),
-        PolicyDiagnosticCode::EvaluationFailure
-    )
-        && diagnostic.message().contains("UsesTargetsAmbiguous")
-        && diagnostic.message().contains("ProseTooLong")));
-    assert!(!execution.diagnostics.iter().any(|diagnostic| matches!(
-        diagnostic.code(),
-        PolicyDiagnosticCode::ReportRetentionBudget
-    )));
-    let registry = policy_registry(
-        "test:adapter-weak",
-        r#"(policy :id "test.diagnostic-adaptation"
-        :name "Adapter" :message "M" :severity warning
-        :analysis (analysis :type match :selector (rql (language rust (identifier)))))"#,
-    );
-    let policy = registry.policies().next().unwrap();
-    for cap in [0, 1] {
-        let budget = PolicyBudget::builder()
-            .with_max_diagnostics(cap)
-            .unwrap()
-            .build()
-            .unwrap();
-        let raised = if cap == 0 {
-            vec![rejected.clone()]
-        } else {
-            vec![rejected.clone(), valid.clone()]
-        };
-        let execution = adapt_match_execution(
-            &PolicyId::new("test.diagnostic-adaptation").unwrap(),
-            BindingOutputClass::DirectOnly,
-            false,
-            None,
-            Vec::new(),
-            Vec::new(),
-            &raised,
-            CodeQueryCompletion::Complete,
-            CodeQueryExecutionWork::default(),
-            None,
-            &budget,
-        );
-        assert!(execution.diagnostics_truncated);
-        let run = assemble_match_run(policy, execution, &[], &[], &budget, None).unwrap();
-        assert!(
-            run.budget_refusals()
-                .iter()
-                .any(|lane| lane == "policy/diagnostics")
-        );
-    }
-    let (items, mut evidence) = projected_binding_rows();
-    evidence[0].stable_owner_candidate = Some(CodeQueryStableOwnerCandidate::Derived {
-        namespace: "INVALID".into(),
-        derivation: CodeQueryStableOwnerDerivation::CanonicalAstIdentity,
-        semantic_key: "binding:test".into(),
-    });
-    for cap in [1, 256] {
-        let budget = PolicyBudget::builder()
-            .with_max_diagnostics(cap)
-            .unwrap()
-            .build()
-            .unwrap();
-        let evaluated = adapt_match_execution(
-            &policy.definition().metadata.id,
-            BindingOutputClass::BindingOfOnly,
-            false,
-            None,
-            items.clone(),
-            evidence.clone(),
-            std::slice::from_ref(&rejected),
-            CodeQueryCompletion::Complete,
-            CodeQueryExecutionWork::default(),
-            None,
-            &budget,
-        );
-        assert_eq!(evaluated.candidates.len(), 2);
-        assert!(
-            evaluated.candidates.iter().any(|candidate| matches!(
-                candidate.evidence.anchor(),
-                MatchFindingAnchor::Weak(_)
-            ))
-        );
-        let run = assemble_match_run(policy, evaluated, &[], &[], &budget, None).unwrap();
-        assert!(
-            matches!(run.completion(), PolicyRunCompletion::Failed { reasons } if reasons == &[PolicyFailureReason::InternalInvariant])
-        );
-        assert_eq!(run.findings().len(), 1);
-        assert_eq!(
-            run.findings()[0].identity_stability(),
-            FindingIdentityStability::Strong
-        );
-        assert_eq!(run.work().semantic_omitted_findings_lower_bound(), 1);
-        assert_eq!(run.work().retention_omitted_findings_lower_bound(), 0);
-        assert!(!run.diagnostics_truncated());
-        assert!(
-            run.diagnostics()
-                .iter()
-                .any(|d| d.message().contains("UsesTargetsAmbiguous")
-                    && d.message().contains("ProseTooLong"))
-        );
-        assert!(
-            !run.diagnostic_causes()
-                .iter()
-                .any(|cause| cause.code() == "report_retention_budget")
-        );
-    }
-    let adapted = adapt_query_diagnostics(&[rejected, valid], 1, 64);
-
-    assert!(adapted.adaptation_failed);
-    assert!(!adapted.truncated);
     assert_eq!(
-        adapted.diagnostics.worst_omitted_diagnostic_severity(),
-        None
+        execution.completion.inconclusive_scope(),
+        Some(&InconclusiveScope::Run)
     );
-    assert_eq!(adapted.diagnostics.len(), 1);
-    assert_eq!(adapted.diagnostics[0].message(), "later valid diagnostic");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#6522: receipt-only reachability source gaps cannot certify absence"
+)]
+fn reachability_receipt_only_source_gap_is_run_scoped() {
+    let query = CodeQuery::from_sexp(r#"(call-reachability :sources (language rust (function :name "missing")) :sinks (language rust (call)))"#).unwrap();
+    let execution = adapt_match_execution(
+        &PolicyId::new("test.reachability-source-gap").unwrap(),
+        &query,
+        &GapReceipt::Gap(brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown),
+        &Default::default(),
+        BindingOutputClass::DirectOnly,
+        false,
+        None,
+        Vec::new(),
+        Vec::new(),
+        &[],
+        CodeQueryCompletion::Complete,
+        CodeQueryExecutionWork::default(),
+        None,
+        &PolicyBudget::default(),
+    );
+    assert_eq!(
+        execution.completion.inconclusive_scope(),
+        Some(&InconclusiveScope::Run)
+    );
 }
 
 #[test]
@@ -2390,7 +2419,8 @@ fn bounded_row_predicate_diagnostic_remains_typed_incomplete() {
     let diagnostic = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
-        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+        undecided_call_sites: Default::default(),
+        incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
         code: CodeQueryDiagnosticCode::RowPredicateUndecided,
         impact: CodeQueryDiagnosticImpact::Incomplete,
         related: Vec::new(),
@@ -2400,7 +2430,7 @@ fn bounded_row_predicate_diagnostic_remains_typed_incomplete() {
         message: message.clone(),
         exhausted_roots: Vec::new(),
         withheld_rows_path: Some("fixture.rs".into()),
-        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
         ambiguity_sites: Vec::new(),
         step_index: None,
         step_op: None,
@@ -2411,6 +2441,9 @@ fn bounded_row_predicate_diagnostic_remains_typed_incomplete() {
     });
     let execution = adapt_match_execution(
         &PolicyId::new("test.predicate-diagnostic").unwrap(),
+        &CodeQuery::from_sexp("(language rust (function))").unwrap(),
+        &GapReceipt::Gap(brokk_bifrost_rql_api::structural::results::GapAttribution::Unknown),
+        &Default::default(),
         BindingOutputClass::DirectOnly,
         false,
         None,
@@ -2434,7 +2467,7 @@ fn bounded_row_predicate_diagnostic_remains_typed_incomplete() {
         execution.diagnostics[0].code(),
         PolicyDiagnosticCode::CodeQuery { .. }
     ));
-    assert_eq!(execution.diagnostics[0].message(), message);
+    assert_eq!(execution.diagnostics[0].message(), message.as_str());
 }
 
 #[test]
@@ -2446,10 +2479,11 @@ fn retained_query_diagnostics_are_a_function_of_the_set_raised() {
         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
-            incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
-                brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
+            incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Provider,
             ),
             related: Vec::new(),
             source: None,
@@ -2457,10 +2491,10 @@ fn retained_query_diagnostics_are_a_function_of_the_set_raised() {
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: "python",
-            message: message.to_string(),
+            message: brokk_bifrost_core::bounded_prose!("{message}"),
             exhausted_roots: Vec::new(),
             withheld_rows_path: None,
-            origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+            origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
             ambiguity_sites: Vec::new(),
             step_index: None,
             step_op: None,
@@ -2472,9 +2506,9 @@ fn retained_query_diagnostics_are_a_function_of_the_set_raised() {
     // cap, including zero. Reversed producer order must keep the same sites.
     let mut subjects = (0..5).rev().map(|offset| {
         let mut value = diagnostic("call_bindings did not establish complete actual-to-formal coverage");
-        let source = brokk_bifrost_rql::structural::CodeQuerySourceSpan {
+        let source = brokk_bifrost_rql_api::structural::results::CodeQuerySourceSpan {
             path: if offset == 4 { "z.py" } else { "a.py" }.into(),
-            range: brokk_bifrost_rql::structural::CodeQueryRange {
+            range: brokk_bifrost_rql_api::structural::results::CodeQueryRange {
                 start_line: 1, start_column: offset + 1,
                 end_line: 1, end_column: offset + 2,
             },
@@ -2483,7 +2517,7 @@ fn retained_query_diagnostics_are_a_function_of_the_set_raised() {
         // Query branches retain provenance without spending policy slots.
         value.branch = vec![offset % 2];
         value.source = Some(source.clone());
-        value.related = vec![brokk_bifrost_rql::structural::CodeQueryRelatedSource {
+        value.related = vec![brokk_bifrost_rql_api::structural::results::CodeQueryRelatedSource {
             source, label: "call-binding refusal: binding=[UnresolvedTarget]; dispatch=Provider; receiver=Unknown".into(),
         }];
         value
@@ -2501,7 +2535,10 @@ fn retained_query_diagnostics_are_a_function_of_the_set_raised() {
         assert_eq!(result.truncated, baseline.truncated);
         assert_eq!(result.budget_refusals, baseline.budget_refusals);
         assert_eq!(result.adaptation_failed, baseline.adaptation_failed);
-        assert_eq!(result.diagnostics.causes(), baseline.diagnostics.causes());
+        assert_eq!(
+            result.diagnostics.causes().iter().collect::<Vec<_>>(),
+            baseline.diagnostics.causes().iter().collect::<Vec<_>>()
+        );
         let json = serde_json::to_value(&result.diagnostics[0]).unwrap();
         let primary = result.diagnostics[0].primary().expect("first refused call");
         assert_eq!(primary.path(), "a.py");
@@ -2515,13 +2552,14 @@ fn retained_query_diagnostics_are_a_function_of_the_set_raised() {
         subjects.reverse();
         let rerun = adapt_query_diagnostics(&subjects, 1, cap);
         assert_eq!(result.diagnostics, rerun.diagnostics);
+        assert_eq!(result.diagnostics.causes(), rerun.diagnostics.causes());
     }
     // A capped family keeps the original locationless summary rather than
     // attributing all its causes to one refusal. The cap decision stays the
     // same. Invalid portable paths are omissions, never adaptation errors.
     let mut mixed = subjects.clone();
     for item in &mut mixed {
-        item.message.push_str(" another reason");
+        item.message = brokk_bifrost_core::bounded_prose!("{} another reason", item.message);
     }
     mixed.extend(subjects.iter().cloned());
     let folded = adapt_query_diagnostics(&mixed, 1, 2);
@@ -2549,7 +2587,11 @@ fn retained_query_diagnostics_are_a_function_of_the_set_raised() {
         2,
     );
     let mixed_family = adapt_query_diagnostics(&[refused, other], 1, 2);
-    assert_eq!(mixed_family.diagnostics, expected.diagnostics);
+    assert_eq!(&*mixed_family.diagnostics, &*expected.diagnostics);
+    assert_eq!(
+        mixed_family.diagnostics.causes().iter().collect::<Vec<_>>(),
+        expected.diagnostics.causes().iter().collect::<Vec<_>>()
+    );
     assert_eq!(mixed_family.truncated, expected.truncated);
     assert_eq!(mixed_family.budget_refusals, expected.budget_refusals);
     let aggregate = &mixed_family.diagnostics[0];
@@ -2591,10 +2633,15 @@ fn retained_query_diagnostics_are_a_function_of_the_set_raised() {
             .collect::<Vec<_>>(),
         ["dispatch outcome=unknown", "dispatch outcome=unproven"]
     );
-    // The same set raised in another order and multiplicity is the same
-    // retained list.
+    // Unfolded output still depends on the set, while internal occurrence
+    // multiplicity remains available to a later family fold.
     let reordered = adapt_query_diagnostics(&[later, repeated.clone(), repeated], 2, 64);
-    assert_eq!(reordered.diagnostics, adapted.diagnostics);
+    assert_eq!(reordered.diagnostics[0].family_count(), 2);
+    assert_eq!(adapted.diagnostics[0].family_count(), 3);
+    assert_eq!(
+        serde_json::to_value(reordered.diagnostics.iter().collect::<Vec<_>>()).unwrap(),
+        serde_json::to_value(adapted.diagnostics.iter().collect::<Vec<_>>()).unwrap()
+    );
     assert_eq!(reordered.truncated, adapted.truncated);
 }
 
@@ -2859,6 +2906,7 @@ fn dispatch_target_finding_id_is_lever_and_position_free() {
             identities: UnitRowIdentities::None,
             source_slice_sha256: Some([0x42; 32]),
             provenance: Vec::new(),
+            source_occurrence: None,
         };
         let adapted = adapt_match_candidates(
             &PolicyId::new("test.dispatch-target-identity").unwrap(),
@@ -2940,6 +2988,7 @@ fn source_backed_analysis_terminals_require_exact_callable_row_evidence() {
                 identities: UnitRowIdentities::None,
                 source_slice_sha256: Some([0x42; 32]),
                 provenance: Vec::new(),
+                source_occurrence: None,
             },
         )
     }
@@ -2969,10 +3018,13 @@ fn source_backed_analysis_terminals_require_exact_callable_row_evidence() {
 
     // Exercise public reference projection as well as the complete persisted
     // unit boundary. The terminal deliberately removes signature endpoints.
-    use brokk_bifrost_rql::structural::search::{
-        CodeQueryFile, CodeQueryProvenance, CodeQueryProvenanceStep, CodeQueryResultRef,
-        UnitExecutionResult, UnitRow, UnitRowProvenanceStep,
-    };
+    use brokk_bifrost_rql_api::structural::results::CodeQueryFile;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryProvenance;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryProvenanceStep;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryResultRef;
+    use brokk_bifrost_rql_api::structural::search::unit_results::UnitExecutionResult;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRow;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowProvenanceStep;
     for (domain, coverages) in [
         (
             DetailedCodeQueryDomain::CallableSignature,
@@ -3063,8 +3115,10 @@ fn source_backed_analysis_terminals_require_exact_callable_row_evidence() {
                         via: None,
                     }],
                 }],
+                source_occurrence: None,
             };
             let unit = UnitExecutionResult {
+                gap_sites: Default::default(),
                 memory_reservation: None,
                 except_left_complete_empty: None,
                 rows: vec![UnitRow {
@@ -3074,6 +3128,7 @@ fn source_backed_analysis_terminals_require_exact_callable_row_evidence() {
                 }],
                 work: Default::default(),
                 budgeted_work: Default::default(),
+                gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
                 completion: CodeQueryCompletion::Complete,
                 depth_bound_status: None,
                 depth_answers: Vec::new(),
@@ -3423,6 +3478,7 @@ fn direct_call_terminal_downgrades_proven_proof_when_caller_identity_is_unavaila
     let item = CodeQueryResultItem {
         value: CodeQueryResultValue::CallSite {
             value: Box::new(CodeQueryCallSite {
+                self_recursion_bound: None,
                 site_id: Some("call-site:0-1".to_string()),
                 program_point_id: None,
                 path: "app.ts".to_string(),
@@ -3481,6 +3537,7 @@ fn direct_call_terminal_downgrades_proven_proof_when_caller_identity_is_unavaila
         source_slice_sha256: Some([7; 32]),
         provenance: Vec::new(),
         decorated_parameter: None,
+        source_occurrence: None,
         runtime_keyed_read: None,
     };
     let candidate = adapt_match_candidate(
@@ -3636,7 +3693,7 @@ fn proven_call_without_a_stable_caller_identity_is_name_based_but_keeps_strong_a
     let mut detailed = execute_code_query_detailed(
         &analyzer,
         &query,
-        brokk_bifrost_rql::structural::CodeQueryExecutionLimits::default(),
+        brokk_bifrost_rql_api::structural::results::CodeQueryExecutionLimits::default(),
         None,
     );
     assert_eq!(detailed.result.results.len(), 1);
@@ -3706,7 +3763,7 @@ fn class_declaration_finding_id(source: &str, name: &str, weak: bool) -> PolicyF
     let mut detailed = execute_code_query_detailed(
         &analyzer,
         &query,
-        brokk_bifrost_rql::structural::CodeQueryExecutionLimits::default(),
+        brokk_bifrost_rql_api::structural::results::CodeQueryExecutionLimits::default(),
         None,
     );
     assert_eq!(detailed.result.results.len(), 1, "{detailed:#?}");
@@ -3777,19 +3834,20 @@ fn advisory_ambiguity_only_lowers_findings_from_the_affected_set_branch() {
     let diagnostic = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
-        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+        incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
         related: Vec::new(),
         source: None,
         code: CodeQueryDiagnosticCode::ReferenceTargetsAmbiguous,
         impact: CodeQueryDiagnosticImpact::Advisory,
         branch: vec![0],
         language: "typescript",
-        message: "branch-local ambiguity".to_string(),
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("branch-local ambiguity"),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
-        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
         ambiguity_sites: Vec::new(),
         step_index: None,
         step_op: None,
@@ -3807,21 +3865,25 @@ fn advisory_ambiguity_only_lowers_findings_from_the_affected_set_branch() {
     let located_ambiguity = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
-        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+        incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
         related: Vec::new(),
         source: None,
         code: CodeQueryDiagnosticCode::CallRelationTargetsAmbiguous,
         impact: CodeQueryDiagnosticImpact::Advisory,
         branch: vec![0],
         language: "rust",
-        message: "dropped contributor ambiguity".to_string(),
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "dropped contributor ambiguity",
+        ),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
-        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::single_portable_path(
-            "src/dropped_contributor.rs",
-        ),
+        origin_paths:
+            brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::single_portable_path(
+                "src/dropped_contributor.rs",
+            ),
         ambiguity_sites: vec![CodeQueryAmbiguitySite {
             path: "src/dropped_contributor.rs".to_string(),
             start_byte: Some(10),
@@ -3885,7 +3947,7 @@ fn invalid_owner_candidate_forces_weak_anchor() {
         byte_span: Some(0..4),
         identities: DetailedCodeQueryProvenanceIdentities::Primary(None),
         stable_owner_candidate: Some(
-            brokk_bifrost_rql::structural::search::CodeQueryStableOwnerCandidate::Derived {
+            brokk_bifrost_rql_api::structural::results::CodeQueryStableOwnerCandidate::Derived {
                 namespace: "INVALID".to_string(),
                 derivation: CodeQueryStableOwnerDerivation::CanonicalAstIdentity,
                 semantic_key: "call:sink".to_string(),
@@ -3894,6 +3956,7 @@ fn invalid_owner_candidate_forces_weak_anchor() {
         source_slice_sha256: Some([1; 32]),
         provenance: Vec::new(),
         decorated_parameter: None,
+        source_occurrence: None,
         runtime_keyed_read: None,
     };
     assert!(matches!(OwnerCandidate::Rejected, OwnerCandidate::Rejected));
@@ -3942,6 +4005,7 @@ fn weak_key_is_domain_and_span_separated() {
         source_slice_sha256: None,
         provenance: Vec::new(),
         decorated_parameter: None,
+        source_occurrence: None,
         runtime_keyed_read: None,
     };
     let path = WorkspaceRelativePath::new("src/app.ts").expect("path");
@@ -3974,7 +4038,7 @@ fn file_anchor_never_uses_a_span() {
 #[test]
 fn budget_exhaustion_is_inconclusive_and_only_a_cycle_is_a_counterexample() {
     use super::assertion::{TerminationVerdict, termination_verdict};
-    use brokk_bifrost_rql::structural::rewrite_path::RewriteOutcome;
+    use brokk_bifrost_analysis::analyzer::structural::rewrite_path::RewriteOutcome;
 
     assert_eq!(
         termination_verdict(&RewriteOutcome::Converged {
@@ -4001,7 +4065,9 @@ fn configuration_json_fixture(body: &str) -> (tempfile::TempDir, TypescriptAnaly
     ProjectFile::new(root.clone(), "server.json")
         .write(body)
         .expect("write configuration");
-    let analyzer = TypescriptAnalyzer::from_project(TestProject::new(root, Language::TypeScript));
+    let analyzer = TypescriptAnalyzer::new(std::sync::Arc::new(
+        brokk_bifrost_analysis::FilesystemProject::new(&root).expect("filesystem project"),
+    ));
     (temp, analyzer, body.to_string())
 }
 
@@ -4079,10 +4145,12 @@ fn configuration_fact_near_miss_axes_stay_clean_zeroes() {
 #[test]
 fn modeled_python_ancestry_survives_unit_roundtrip_and_endpoint_free_projection() {
     use brokk_bifrost_analysis::analyzer::usages::python_class_hierarchy::PythonAncestryBasis;
-    use brokk_bifrost_rql::structural::search::{
-        UnitRowField, UnitRowItemProvenance, UnitRowItemProvenanceStep, UnitRowItemRef,
-        UnitRowProvenanceStep, UnitRowScalar,
-    };
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowField;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItemProvenance;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItemProvenanceStep;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItemRef;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowProvenanceStep;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowScalar;
 
     // Transport data only, not an activated runtime/member catalog. Both
     // records explicitly attest the same empty root; neither may disappear.
@@ -4254,6 +4322,7 @@ fn modeled_python_ancestry_survives_unit_roundtrip_and_endpoint_free_projection(
                             Vec::new()
                         },
                     }],
+                    source_occurrence: None,
                 };
                 // This is the actual reusable-unit serde boundary, with all scalar
                 // projections removed and no external endpoint left on the terminal.
@@ -4501,6 +4570,9 @@ fn declared_depth_completion_preserves_real_query_causes() {
     let adapt = |status, query_completion| {
         adapt_match_execution(
             &policy_id,
+            &CodeQuery::from_sexp("(language rust (function))").unwrap(),
+            &GapReceipt::from_completion(&query_completion),
+            &Default::default(),
             BindingOutputClass::DirectOnly,
             true,
             Some(status),
@@ -4597,7 +4669,7 @@ fn depth_consumer_keys_separate_shared_queries_in_both_orders() {
     let budget = PolicyBudget::default();
     let query = executable_match_query(match_policy_query(&on).unwrap(), &budget).unwrap();
     let solo = SubjectQueryBatch::new(workspace.analyzer(), [&on].into_iter(), &budget)
-        .execute(&query, &context, &budget, true);
+        .execute(&query, &context, &budget, true, false);
     assert_eq!(solo.depth_bound_status, Some(DepthBoundStatus::Reached));
     for first in [false, true] {
         let batch = SubjectQueryBatch::new(
@@ -4607,7 +4679,7 @@ fn depth_consumer_keys_separate_shared_queries_in_both_orders() {
         );
         let mut prior = [None, None];
         for opted_in in [first, !first, first, !first] {
-            let rows = batch.execute(&query, &context, &budget, opted_in);
+            let rows = batch.execute(&query, &context, &budget, opted_in, false);
             assert_eq!(
                 rows.depth_bound_status,
                 if opted_in {
@@ -4641,6 +4713,7 @@ fn depth_consumer_keys_separate_shared_queries_in_both_orders() {
                     Some(&workspace),
                     budget.query_limits(),
                     opted_in,
+                    false,
                 )
                 .unwrap();
             let product = shared.execute(
@@ -4679,25 +4752,26 @@ fn depth_consumer_keys_separate_shared_queries_in_both_orders() {
     "#11321: diagnostic retention hid work cuts and mislabeled related-location cuts"
 )]
 fn budget_telemetry_keeps_refusals_outside_the_diagnostic_cap() {
-    use brokk_bifrost_rql::structural::{
-        CodeQueryExhaustedRoot, CodeQueryRelatedSource, CodeQuerySourceSpan,
-    };
+    use brokk_bifrost_rql_api::structural::results::CodeQueryExhaustedRoot;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryRelatedSource;
+    use brokk_bifrost_rql_api::structural::results::CodeQuerySourceSpan;
     let mut diagnostic = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         uses_omissions: Vec::new(),
-        incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
-            brokk_bifrost_rql::DiagnosticExecutionCause::Budget,
+        incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+            brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget,
         ),
         code: CodeQueryDiagnosticCode::ExecutionBudgetExhausted,
         impact: CodeQueryDiagnosticImpact::Incomplete,
         branch: Vec::new(),
         language: "workspace",
-        message: "cut".to_string(),
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("cut"),
         source: None,
         related: Vec::new(),
         withheld_rows_path: None,
-        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
         ambiguity_sites: Vec::new(),
         step_index: None,
         step_op: None,
@@ -4759,6 +4833,12 @@ fn budget_telemetry_keeps_refusals_outside_the_diagnostic_cap() {
         adapted.budget_refusals,
         ["policy/related_locations_per_diagnostic"]
     );
+    // Dropping related locations is certified detail-only retention (#13204).
+    assert!(adapted.diagnostics.causes().iter().any(|cause| {
+        cause.code() == "report_retention_budget"
+            && cause.execution_cause()
+                == crate::finding::PolicyDiagnosticExecutionCause::DetailRetention
+    }));
     let loaded = crate::test_support::load_match_policy(
         r#"(policy :id "test.diagnostic-retention" :name "Diagnostic retention"
             :message "test" :severity warning
@@ -4767,6 +4847,7 @@ fn budget_telemetry_keeps_refusals_outside_the_diagnostic_cap() {
     );
     let work = PolicyWorkReport::default().with_budget_refusals(&adapted.budget_refusals);
     let run = crate::finding::PolicyRun::try_new(
+        None,
         loaded.definition().metadata.id.clone(),
         loaded.semantic_hash(),
         loaded.definition().analysis.analysis_type(),
@@ -4793,7 +4874,8 @@ fn budget_telemetry_keeps_refusals_outside_the_diagnostic_cap() {
 )]
 fn pointer_source_omissions_survive_retained_projection_and_policy_caps() {
     use brokk_bifrost_core::omission::OmissionCount;
-    use brokk_bifrost_rql::structural::search::{CodeQueryRustPointerFinding, CodeQuerySourceSpan};
+    use brokk_bifrost_rql_api::structural::results::CodeQueryRustPointerFinding;
+    use brokk_bifrost_rql_api::structural::results::CodeQuerySourceSpan;
     let registry = policy_registry(
         "test:pointer-omission",
         r#"(policy
@@ -4873,6 +4955,7 @@ fn pointer_source_omissions_survive_retained_projection_and_policy_caps() {
             identities: UnitRowIdentities::Primary(None),
             source_slice_sha256: Some([0x42; 32]),
             provenance: Vec::new(),
+            source_occurrence: None,
         };
         let candidate = adapt_match_candidate(
             &policy.definition().metadata.id,
@@ -4942,26 +5025,28 @@ fn raw_rql_typestate_partial_outside_root_is_explicitly_evaluation_scoped() {
     let diagnostic = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
-        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+        incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
         related: Vec::new(),
         source: None,
         code: CodeQueryDiagnosticCode::TypestateAnalysisPartial,
         impact: CodeQueryDiagnosticImpact::Incomplete,
         branch: Vec::new(),
         language: "workspace",
-        message: "raw typestate partial".into(),
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("raw typestate partial"),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
-        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
         ambiguity_sites: Vec::new(),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
         cause_codes: Vec::new(),
     });
-    let adapted = adapt_query_diagnostic(&diagnostic, 8, &mut PolicyDiagnostics::new()).unwrap();
+    let adapted =
+        adapt_query_diagnostic(&diagnostic, &diagnostic, 8, &mut PolicyDiagnostics::new()).unwrap();
     assert_eq!(
         serde_json::to_value(adapted.code()).unwrap(),
         serde_json::json!({
@@ -5010,10 +5095,10 @@ fn diagnostic_causes_survive_failed_run_assembly() {
     ));
     let causes = serde_json::to_value(run.diagnostic_causes()).unwrap();
     assert!(causes.as_array().unwrap().contains(&json!({
-        "code": "execution_budget_exhausted", "impact": "run_incomplete", "execution_cause": "unknown"
+        "code": "execution_budget_exhausted", "impact": "run_incomplete", "execution_cause": "unknown", "origins": [{"diagnostic_code": "execution_budget_exhausted"}]
     })));
     assert!(causes.as_array().unwrap().contains(&json!({
-        "code": "evaluation_failure", "impact": "run_failed", "execution_cause": "other"
+        "code": "evaluation_failure", "impact": "run_failed", "execution_cause": "other", "origins": [{"diagnostic_code": "evaluation_failure"}]
     })));
 }
 
@@ -5022,11 +5107,17 @@ fn diagnostic_causes_survive_failed_run_assembly() {
     "#11552: a call-path certificate erased ambiguity from another contributing set operand"
 )]
 fn call_path_certificate_preserves_contributing_branch_ambiguity() {
-    use brokk_bifrost_rql::structural::search::{
-        CallPathCoverage, CallPathEdge, CallPathEvidence, CallPathLocation, CallPathSource,
-        StaticCallPath, StaticCallProof, UnitRowItemProvenance, UnitRowItemRef,
-        UnitRowItemRefValue, UnitRowProvenanceRef,
-    };
+    use brokk_bifrost_rql_api::structural::results::CallPathCoverage;
+    use brokk_bifrost_rql_api::structural::results::CallPathEdge;
+    use brokk_bifrost_rql_api::structural::results::CallPathEvidence;
+    use brokk_bifrost_rql_api::structural::results::CallPathLocation;
+    use brokk_bifrost_rql_api::structural::results::CallPathSource;
+    use brokk_bifrost_rql_api::structural::results::StaticCallPath;
+    use brokk_bifrost_rql_api::structural::results::StaticCallProof;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItemProvenance;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItemRef;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItemRefValue;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowProvenanceRef;
     let location = |start, end| CallPathLocation {
         rel_path: "app.rs".into(),
         byte_span: start..end,
@@ -5129,23 +5220,27 @@ fn call_path_certificate_preserves_contributing_branch_ambiguity() {
                         steps: Vec::new(),
                     })
                     .collect(),
+                source_occurrence: None,
             };
             let diagnostic = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
-                incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+                incompleteness: brokk_bifrost_rql_api::structural::results::Incompleteness::Content,
                 related: Vec::new(),
                 source: None,
                 code,
                 impact: CodeQueryDiagnosticImpact::Advisory,
                 branch: vec![1],
                 language: "rust",
-                message: "another contributing query branch is ambiguous".into(),
+                message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "another contributing query branch is ambiguous",
+                ),
                 exhausted_roots: Vec::new(),
                 withheld_rows_path: None,
-                origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+                origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
                 ambiguity_sites: Vec::new(),
                 step_index: None,
                 step_op: None,
@@ -5281,7 +5376,7 @@ fn omitted_diagnostic_severity_survives_invalid_detail() {
         &message,
         &PolicyBudget::default(),
     );
-    assert_eq!(diagnostics.causes().iter().count(), 2);
+    assert_eq!(diagnostics.causes().iter().count(), 3);
 }
 
 #[test]
@@ -5295,6 +5390,7 @@ fn diagnostic_causes_preserve_product_execution_metadata_before_loss() {
                 CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     uses_omissions: Vec::new(),
                     incompleteness,
                     related: Vec::new(),
@@ -5303,10 +5399,10 @@ fn diagnostic_causes_preserve_product_execution_metadata_before_loss() {
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "rust",
-                    message: message.clone(),
+                    message: brokk_bifrost_core::bounded_prose!("{message}"),
                     exhausted_roots: Vec::new(),
                     withheld_rows_path: None,
-                    origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+                    origin_paths: brokk_bifrost_rql_api::structural::DiagnosticOriginPaths::Global,
                     ambiguity_sites: Vec::new(),
                     step_index: None,
                     step_op: None,
@@ -5317,9 +5413,9 @@ fn diagnostic_causes_preserve_product_execution_metadata_before_loss() {
             };
             let adapted = adapt_query_diagnostics(
                 &[
-                    diagnostic(brokk_bifrost_rql::Incompleteness::Content),
-                    diagnostic(brokk_bifrost_rql::Incompleteness::Operational(
-                        brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
+                    diagnostic(brokk_bifrost_rql_api::structural::results::Incompleteness::Content),
+                    diagnostic(brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                        brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Provider,
                     )),
                 ],
                 allowance,
@@ -5335,6 +5431,80 @@ fn diagnostic_causes_preserve_product_execution_metadata_before_loss() {
             assert_eq!(values.len(), 2, "{values:?}");
             assert_eq!(values[0]["execution_cause"], serde_json::Value::Null);
             assert_eq!(values[1]["execution_cause"], "provider");
+            assert!(
+                values[1]["origins"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|origin| origin["diagnostic_code"] == "semantic_analysis_partial")
+            );
+            let mut summary = PolicyDiagnostics::new();
+            let mut truncated = false;
+            retain_incomplete_summary_diagnostic(
+                &mut summary,
+                &mut truncated,
+                allowance,
+                adapted.diagnostics.causes(),
+                &[PolicyIncompleteReason::FactNodeBudget],
+                incomplete_run_diagnostic(PolicyDiagnosticCode::EvaluationFailure, "incomplete"),
+            );
+            let promoted = serde_json::to_value(summary.causes()).unwrap();
+            let provider = promoted
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|cause| {
+                    cause["code"] == "evaluation_failure" && cause["execution_cause"] == "provider"
+                })
+                .unwrap();
+            assert!(
+                provider["origins"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|origin| origin["diagnostic_code"] == "semantic_analysis_partial")
+            );
+            assert!(
+                promoted
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|cause| cause["code"] == "evaluation_failure"
+                        && cause["execution_cause"] == "budget"
+                        && !cause["origins"].as_array().unwrap().is_empty())
+            );
+            // A summary with its own code keeps that code: upstream origins
+            // attach to its entries and no evaluation_failure entry appears.
+            let mut overlay = PolicyDiagnostics::new();
+            retain_incomplete_summary_diagnostic(
+                &mut overlay,
+                &mut truncated,
+                allowance,
+                adapted.diagnostics.causes(),
+                &[PolicyIncompleteReason::OrganizationalRiskOverlayBudget],
+                incomplete_run_diagnostic(
+                    PolicyDiagnosticCode::OrganizationalRiskOverlayBudget,
+                    "incomplete",
+                ),
+            );
+            let overlay = serde_json::to_value(overlay.causes()).unwrap();
+            let overlay = overlay.as_array().unwrap();
+            assert!(
+                overlay
+                    .iter()
+                    .all(|cause| cause["code"] != "evaluation_failure"),
+                "{overlay:?}"
+            );
+            assert!(
+                overlay.iter().any(
+                    |cause| cause["code"] == "organizational_risk_overlay_budget"
+                        && cause["execution_cause"] == "provider"
+                        && cause["origins"].as_array().unwrap().iter().any(|origin| {
+                            origin["diagnostic_code"] == "semantic_analysis_partial"
+                        })
+                ),
+                "{overlay:?}"
+            );
             assert!(
                 values
                     .iter()
@@ -5527,8 +5697,8 @@ fn attribution_prefix_collision_loss_marks_surviving_subject_partial() {
 fn procedure_source_owner_provenance_is_complete_and_edit_stable() {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
-    use brokk_bifrost_rql::structural::search::UnitRowItemRefValue;
     use brokk_bifrost_rql::structural::search::execute_code_query_detailed_eager_index_workspace;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItemRefValue;
     fn evidence(source: &str, truncated: bool) -> serde_json::Value {
         let source = if truncated {
             (0..17)
@@ -5736,6 +5906,9 @@ fn match_candidate_sites_metric_is_published_only_when_measured() {
     let metric = |candidate_sites: Option<u64>| {
         let evaluated = adapt_match_execution(
             &policy_id,
+            &CodeQuery::from_sexp("(language rust (function))").unwrap(),
+            &GapReceipt::NoGap,
+            &Default::default(),
             BindingOutputClass::DirectOnly,
             false,
             None,
@@ -5932,7 +6105,7 @@ fn pointer_findings_survive_optional_guard_binding_failure() {
     use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::CompiledGuardBindings;
     use brokk_bifrost_analysis::analyzer::semantic::{CancellationToken, ProcedureHandle};
     struct FailedGuards;
-    impl brokk_bifrost_rql::MatchGuardBindingSource for FailedGuards {
+    impl brokk_bifrost_rql_api::structural::search::guards::MatchGuardBindingSource for FailedGuards {
         fn bindings_for_procedure(
             &self,
             _: &WorkspaceAnalyzer,
@@ -5959,7 +6132,7 @@ fn pointer_findings_survive_optional_guard_binding_failure() {
             None,
         );
     assert!(!baseline.result.results.is_empty(), "{baseline:#?}");
-    let resources = brokk_bifrost_rql::SemanticFlowResources::from_workspace_state(&flow)
+    let resources = brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources::from_workspace_state(&flow)
         .with_guard_bindings(Some(Arc::new(FailedGuards)));
     let guarded =
         brokk_bifrost_rql::structural::search::execute_code_query_detailed_eager_index_workspace(
@@ -5985,7 +6158,7 @@ fn pointer_findings_survive_optional_guard_binding_failure() {
     );
     assert_ne!(
         guarded.result.completion(),
-        brokk_bifrost_rql::structural::CodeQueryCompletion::Complete
+        brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
     );
 }
 
@@ -6048,4 +6221,310 @@ fn match_guard_selector_gaps_survive_compiler_transport() {
         "{evaluated:#?}"
     );
     assert_ne!(evaluated.completion, PolicyRunCompletion::Complete);
+}
+
+#[test]
+#[hardwon("#19859: unknown file attribution and cancellation must stay run-scoped")]
+fn match_completion_requires_a_row_anchor_proof_for_file_receipts() {
+    use brokk_bifrost_rql_api::structural::results::{GapAttribution, NonEmptyPaths};
+    let paths = [WorkspaceRelativePath::new("broken.py").unwrap()]
+        .into_iter()
+        .collect();
+    let receipt = GapReceipt::Gap(GapAttribution::Files(NonEmptyPaths::new(paths)));
+    let adapt = |query: &CodeQuery, gap| {
+        adapt_match_execution(
+            &PolicyId::new("test.file-gap").unwrap(),
+            query,
+            &gap,
+            &Default::default(),
+            BindingOutputClass::DirectOnly,
+            false,
+            None,
+            Vec::new(),
+            Vec::new(),
+            &[],
+            CodeQueryCompletion::Incomplete {
+                codes: vec![CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete],
+            },
+            CodeQueryExecutionWork::default(),
+            None,
+            &PolicyBudget::default(),
+        )
+        .completion
+    };
+    let local = CodeQuery::from_sexp("(language python (function))").unwrap();
+    let nonlocal =
+        CodeQuery::from_sexp("(callers (enclosing-decl (language python (function))))").unwrap();
+    assert!(matches!(
+        adapt(&local, receipt.clone()).inconclusive_scope(),
+        Some(InconclusiveScope::Files { files, truncated: false }) if files == &["broken.py"]
+    ));
+    assert!(matches!(
+        adapt(&nonlocal, receipt.clone()).inconclusive_scope(),
+        Some(InconclusiveScope::Run)
+    ));
+    assert!(matches!(
+        adapt(
+            &local,
+            receipt.union(GapReceipt::Gap(GapAttribution::Unknown))
+        )
+        .inconclusive_scope(),
+        Some(InconclusiveScope::Run)
+    ));
+    let unknown_with_causes =
+        GapReceipt::for_file(WorkspaceRelativePath::new("broken.py").unwrap())
+            .forget_file_attribution();
+    assert!(matches!(
+        unknown_with_causes,
+        GapReceipt::Gap(GapAttribution::UnknownWithCauses(_))
+    ));
+    assert!(matches!(
+        adapt(&local, unknown_with_causes).inconclusive_scope(),
+        Some(InconclusiveScope::Run)
+    ));
+    let cancelled = adapt_match_execution(
+        &PolicyId::new("test.file-gap").unwrap(),
+        &local,
+        &GapReceipt::Gap(GapAttribution::Files(NonEmptyPaths::new(
+            [WorkspaceRelativePath::new("broken.py").unwrap()]
+                .into_iter()
+                .collect(),
+        ))),
+        &Default::default(),
+        BindingOutputClass::DirectOnly,
+        false,
+        None,
+        Vec::new(),
+        Vec::new(),
+        &[],
+        CodeQueryCompletion::Cancelled,
+        CodeQueryExecutionWork::default(),
+        None,
+        &PolicyBudget::default(),
+    );
+    assert_eq!(
+        cancelled.completion.inconclusive_scope(),
+        Some(&InconclusiveScope::Run)
+    );
+}
+
+#[test]
+fn completion_samples_group_reasons_and_bound_occurrences() {
+    use brokk_bifrost_rql_api::structural::results::{GapSite, GapSiteAccumulator};
+    let partial = PolicyIncompleteReason::PartialDiscovery;
+    let capability = PolicyIncompleteReason::CapabilityIncomplete;
+    let deadline = PolicyIncompleteReason::DeadlineExceeded;
+    let mut sites = GapSiteAccumulator::default();
+    for index in 0..40 {
+        let path = WorkspaceRelativePath::new(format!("src/{index:02}.rs")).unwrap();
+        sites.record(partial, GapSite::site(path, None, "line\n\u{0}é"));
+    }
+    sites.record(
+        capability,
+        GapSite::site(
+            WorkspaceRelativePath::new("src/00.rs").unwrap(),
+            None,
+            &"é".repeat(200),
+        ),
+    );
+    sites.record(deadline, Some(GapSite::run("deadline stopped the run")));
+    let completion = completion_with_policy_sites(
+        vec![deadline, partial, capability],
+        InconclusiveScope::Run,
+        sites,
+    );
+    let json = serde_json::to_value(completion).unwrap();
+    let items = json["gap_sites"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 32);
+    assert_eq!(json["gap_sites"]["omitted_count"], 10);
+    assert!(
+        items
+            .iter()
+            .any(|item| item["reason"] == "deadline_exceeded" && item["scope"] == "run")
+    );
+    let same_file = items
+        .iter()
+        .filter(|item| item["file"] == "src/00.rs")
+        .collect::<Vec<_>>();
+    assert_eq!(same_file.len(), 2);
+    assert!(
+        same_file
+            .iter()
+            .any(|item| item["cause"].as_str().unwrap().contains("\\n"))
+    );
+    assert!(
+        same_file
+            .iter()
+            .all(|item| item["cause"].as_str().unwrap().len() <= 256)
+    );
+}
+
+#[test]
+fn directive_terminal_rejects_mismatched_or_missing_evidence() {
+    let range = CodeQueryRange {
+        start_line: 1,
+        start_column: 1,
+        end_line: 1,
+        end_column: 6,
+    };
+    let item = UnitRowItem {
+        domain: DetailedCodeQueryDomain::Directive,
+        path: "app.js".into(),
+        range: Some(range),
+        evidence: None,
+        coverage: None,
+        fields: Vec::new(),
+        projected_field_names: vec!["id".into()],
+        unknown_fields: Vec::new(),
+        terminal: Some(UnitRowItemTerminal::Directive {
+            id: "directive:app.js:abc:0:5".into(),
+            scope: UnitRowDirectiveScope::Module,
+        }),
+        provenance: Vec::new(),
+        provenance_truncated: false,
+    };
+    let evidence = UnitRowEvidence {
+        call_path_evidence: None,
+        domain: DetailedCodeQueryDomain::Directive,
+        key: DetailedCodeQueryKey::Directive {
+            id: "directive:app.js:abc:0:5".into(),
+        },
+        rel_path: "app.js".into(),
+        nonportable_native_path: false,
+        byte_span: Some(0..5),
+        stable_owner_candidate: None,
+        identities: UnitRowIdentities::None,
+        source_slice_sha256: Some([0x42; 32]),
+        provenance: Vec::new(),
+        source_occurrence: None,
+    };
+    let adapt = |item: UnitRowItem, evidence: UnitRowEvidence| {
+        adapt_match_candidates(
+            &PolicyId::new("test.directive-invariant").unwrap(),
+            BindingOutputClass::DirectOnly,
+            vec![item],
+            vec![evidence],
+            &[],
+        )
+    };
+    let valid = adapt(item.clone(), evidence.clone());
+    assert!(!valid.conversion_failed);
+    assert_eq!(valid.candidates.len(), 1);
+    let mut mismatch = evidence.clone();
+    mismatch.key = DetailedCodeQueryKey::Directive {
+        id: "directive-2".into(),
+    };
+    let bad = adapt(item.clone(), mismatch);
+    assert!(bad.conversion_failed);
+    assert!(bad.candidates.is_empty());
+    let mut shifted = evidence.clone();
+    shifted.byte_span = Some(1..6);
+    let bad = adapt(item.clone(), shifted);
+    assert!(bad.conversion_failed);
+    assert!(bad.candidates.is_empty());
+    let mut wrong_path = evidence.clone();
+    wrong_path.rel_path = "other.js".into();
+    let bad = adapt(item.clone(), wrong_path);
+    assert!(bad.conversion_failed);
+    assert!(bad.candidates.is_empty());
+    let mut missing = evidence;
+    missing.source_slice_sha256 = None;
+    let bad = adapt(item, missing);
+    assert!(bad.conversion_failed);
+    assert!(bad.candidates.is_empty());
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18519: review found cause origins depended on diagnostic detail admission"
+)]
+fn incomplete_summary_origins_do_not_depend_on_detail_admission() {
+    use crate::finding::PolicyDiagnosticExecutionCause;
+    use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause;
+
+    let mut upstream = PolicyDiagnostics::new();
+    upstream.record_typed_cause(
+        &PolicyDiagnosticCode::EvaluationFailure,
+        PolicyDiagnosticImpact::RunIncomplete,
+        PolicyDiagnosticExecutionCause::Known(Some(DiagnosticExecutionCause::Provider)),
+    );
+    let run = |limit| {
+        let mut diagnostics = PolicyDiagnostics::new();
+        // The zero-detail run reports detail retention; seed the same cause
+        // in both inventories so this compares the summary causes themselves.
+        diagnostics.record_detail_retention();
+        let mut truncated = false;
+        retain_incomplete_summary_diagnostic(
+            &mut diagnostics,
+            &mut truncated,
+            limit,
+            upstream.causes(),
+            &[PolicyIncompleteReason::FactNodeBudget],
+            incomplete_run_diagnostic(PolicyDiagnosticCode::EvaluationFailure, "incomplete"),
+        );
+        (diagnostics, truncated)
+    };
+    let (omitted, omitted_truncated) = run(0);
+    let (retained, retained_truncated) = run(1);
+    assert!(omitted_truncated && !retained_truncated);
+    assert!(omitted.is_empty());
+    assert_eq!(retained.len(), 1);
+    assert_eq!(
+        serde_json::to_vec(omitted.causes()).unwrap(),
+        serde_json::to_vec(retained.causes()).unwrap()
+    );
+}
+
+#[test]
+#[hardwon("#16266: execution and output memory refusals were confused with row caps")]
+fn memory_and_output_diagnostic_reasons() {
+    let completion = |code| CodeQueryCompletion::Incomplete { codes: vec![code] };
+    assert_eq!(
+        incomplete_reasons(&completion(
+            CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted
+        )),
+        vec![PolicyIncompleteReason::ExecutionMemoryBudget]
+    );
+    // The rendered-output helper retains its historical pipeline code.
+    assert_eq!(
+        incomplete_reasons(&completion(
+            CodeQueryDiagnosticCode::PipelineBudgetExhausted
+        )),
+        vec![PolicyIncompleteReason::PipelineRowBudget]
+    );
+}
+
+#[test]
+#[hardwon("#16266: an execution byte refusal was labelled as a pipeline row cap")]
+fn query_memory_budget_reports_its_own_reason() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    ProjectFile::new(root.clone(), "app.ts")
+        .write("export function run() { alpha(); beta(); }\n")
+        .unwrap();
+    let analyzer = TypescriptAnalyzer::from_project(TestProject::new(root, Language::TypeScript));
+    let query = CodeQuery::from_json(&json!({ "match": { "kind": "call" } })).unwrap();
+    let mut limits = PolicyBudget::default().query_limits();
+    limits.max_pipeline_bytes = 1;
+    let result = execute_code_query_detailed(&analyzer, &query, limits, None);
+    assert!(result.work.scanned_files > 0, "{result:?}");
+    assert_eq!(
+        incomplete_reasons(&result.result.completion()),
+        vec![PolicyIncompleteReason::ExecutionMemoryBudget]
+    );
+    assert!(
+        result
+            .result
+            .diagnostics
+            .iter()
+            .any(|d| d.code() == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted)
+    );
+    let mut output_limits = PolicyBudget::default().query_limits();
+    output_limits.max_rendered_output_bytes = Some(1);
+    let output = execute_code_query_detailed(&analyzer, &query, output_limits, None);
+    assert!(output.work.scanned_files > 0);
+    assert_eq!(
+        incomplete_reasons(&output.result.completion()),
+        vec![PolicyIncompleteReason::PipelineRowBudget]
+    );
 }

@@ -9,27 +9,10 @@ use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
 use brokk_bifrost_core::attribution::{ConnectionTag, classifier_statements};
 use brokk_bifrost_core::cache_db::sql_profile::connection_tag;
 use brokk_bifrost_core::retention_budget::RetainedBytes;
+pub(crate) use brokk_bifrost_store_api::reader_binding::{MainSchema, SchemaLease};
 use rusqlite::{Connection, MAIN_DB};
 use std::collections::HashSet;
 use std::sync::OnceLock;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum MainSchema {
-    /// A read-only main cannot run DDL, so no rollback can repeat a version
-    /// for a different main schema.
-    Version(i64),
-    /// A writable main can roll its own DDL back to an equal version.
-    Digest([u8; 32]),
-}
-
-/// What a connection's schema was: the main schema, and the TEMP schema without
-/// the rows the store's closed fixed-schema list creates lazily. Equality is
-/// currency; the full TEMP digest is only a cache key and lives beside it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SchemaLease {
-    main: MainSchema,
-    temp: [u8; 32],
-}
 
 /// Content-compared schema capture for both binding leases and selection-stable
 /// read memos, derived from one `temp.sqlite_schema` scan.
@@ -273,49 +256,54 @@ fn temp_digests(
     Ok((full, filtered, has_scratch_trigger, has_temp_main_shadow))
 }
 
-impl SchemaLease {
-    pub(crate) fn capture(conn: &Connection, budget: &StoreCacheBudget) -> rusqlite::Result<Self> {
-        Ok(Self::capture_with_full_temp(conn, budget)?.lease)
-    }
+pub(crate) fn capture(
+    conn: &Connection,
+    budget: &StoreCacheBudget,
+) -> rusqlite::Result<SchemaLease> {
+    Ok(capture_with_full_temp(conn, budget)?.lease)
+}
 
-    /// The lease, the digest of every TEMP row, and selection-memo safety
-    /// predicates from one scan. The full digest keys classification caches,
-    /// which must distinguish a lazily created fixed table from its absence
-    /// even though the lease does not.
-    pub(super) fn capture_with_full_temp(
-        conn: &Connection,
-        budget: &StoreCacheBudget,
-    ) -> rusqlite::Result<FullTempSchemaCapture> {
-        // Schema bookkeeping, not a read of the derivation's inputs.
-        let _classifier = classifier_statements();
-        let main = if conn.is_readonly(MAIN_DB)? {
-            MainSchema::Version(
-                conn.pragma_query_value(Some("main"), "schema_version", |row| row.get(0))?,
-            )
-        } else {
-            MainSchema::Digest(combine(
-                b"bifrost-schema-lease-main:v1",
-                scan(conn, "main")?.row_digests().iter(),
-            ))
-        };
-        let (full_temp_digest, filtered, has_scratch_trigger, has_temp_main_shadow) =
-            temp_digests(conn, budget, main)?;
-        Ok(FullTempSchemaCapture {
-            lease: Self {
-                main,
-                temp: filtered,
-            },
-            full_temp_digest,
-            has_scratch_trigger,
-            has_temp_main_shadow,
-        })
-    }
+/// The lease, the digest of every TEMP row, and selection-memo safety
+/// predicates from one scan. The full digest keys classification caches,
+/// which must distinguish a lazily created fixed table from its absence
+/// even though the lease does not.
+pub(super) fn capture_with_full_temp(
+    conn: &Connection,
+    budget: &StoreCacheBudget,
+) -> rusqlite::Result<FullTempSchemaCapture> {
+    // Schema bookkeeping, not a read of the derivation's inputs.
+    let _classifier = classifier_statements();
+    let main = if conn.is_readonly(MAIN_DB)? {
+        MainSchema::Version(
+            conn.pragma_query_value(Some("main"), "schema_version", |row| row.get(0))?,
+        )
+    } else {
+        MainSchema::Digest(combine(
+            b"bifrost-schema-lease-main:v1",
+            scan(conn, "main")?.row_digests().iter(),
+        ))
+    };
+    let (full_temp_digest, filtered, has_scratch_trigger, has_temp_main_shadow) =
+        temp_digests(conn, budget, main)?;
+    Ok(FullTempSchemaCapture {
+        lease: SchemaLease {
+            main,
+            temp: filtered,
+        },
+        full_temp_digest,
+        has_scratch_trigger,
+        has_temp_main_shadow,
+    })
+}
 
-    /// True when the connection's schema is the one this lease captured. A
-    /// connection that cannot be read has no schema to match.
-    pub(crate) fn matches(&self, conn: &Connection, budget: &StoreCacheBudget) -> bool {
-        Self::capture(conn, budget).is_ok_and(|current| current == *self)
-    }
+/// True when the connection's schema is the one `lease` captured. A
+/// connection that cannot be read has no schema to match.
+pub(crate) fn lease_matches(
+    lease: &SchemaLease,
+    conn: &Connection,
+    budget: &StoreCacheBudget,
+) -> bool {
+    capture(conn, budget).is_ok_and(|current| current == *lease)
 }
 
 #[cfg(test)]
@@ -333,19 +321,19 @@ mod tests {
         brokk_bifrost_core::cache_db::sql_profile::install_catalog_session(&conn);
         let key = LastTempKey(connection_tag(&conn).unwrap());
         conn.execute_batch("CREATE TEMP TABLE a(value)").unwrap();
-        let lease = SchemaLease::capture(&conn, &budget).unwrap();
+        let lease = capture(&conn, &budget).unwrap();
         assert!(budget.last_temp_schema(&key).is_some());
         budget.evict_classifier_regions_for_test();
         assert!(budget.last_temp_schema(&key).is_none());
         assert!(
-            lease.matches(&conn, &budget),
+            lease_matches(&lease, &conn, &budget),
             "an evicted entry is rescanned"
         );
         assert!(budget.last_temp_schema(&key).is_some());
         conn.execute_batch("CREATE TEMP VIEW v AS SELECT value FROM a")
             .unwrap();
         assert!(
-            !lease.matches(&conn, &budget),
+            !lease_matches(&lease, &conn, &budget),
             "a cached schema hides no change"
         );
     }
@@ -373,9 +361,9 @@ mod tests {
             Some(rusqlite::ErrorCode::ReadOnly)
         );
         let budget = budget();
-        let lease = SchemaLease::capture(&conn, &budget).unwrap();
+        let lease = capture(&conn, &budget).unwrap();
         assert_eq!(lease.main, MainSchema::Version(schema_version(&conn)));
-        assert!(lease.matches(&conn, &budget));
+        assert!(lease_matches(&lease, &conn, &budget));
     }
 
     #[test]
@@ -387,14 +375,14 @@ mod tests {
             .unwrap();
         let version = schema_version(&conn);
         let budget = budget();
-        let lease = SchemaLease::capture(&conn, &budget).unwrap();
+        let lease = capture(&conn, &budget).unwrap();
         assert!(matches!(lease.main, MainSchema::Digest(_)));
-        assert!(lease.matches(&conn, &budget));
+        assert!(lease_matches(&lease, &conn, &budget));
         conn.execute_batch("ROLLBACK").unwrap();
         conn.execute_batch("BEGIN; CREATE VIEW v AS SELECT value FROM b;")
             .unwrap();
         assert_eq!(schema_version(&conn), version);
-        assert!(!lease.matches(&conn, &budget));
+        assert!(!lease_matches(&lease, &conn, &budget));
         conn.execute_batch("ROLLBACK").unwrap();
     }
 }

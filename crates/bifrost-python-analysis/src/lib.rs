@@ -43,6 +43,8 @@ fn __brokk_bifrost_language_supports_v1()
 }
 #[cfg(test)]
 pub use brokk_bifrost_analysis::inline_project;
+#[cfg(test)]
+mod refusing_project;
 
 #[cfg(test)]
 #[unsafe(no_mangle)]
@@ -51,4 +53,63 @@ fn __brokk_bifrost_store_language_supports_v1()
     static TABLE: std::sync::OnceLock<brokk_bifrost_analysis::analyzer::store::StoreLanguageTable> =
         std::sync::OnceLock::new();
     TABLE.get_or_init(|| __brokk_bifrost_language_supports_v1().store_supports())
+}
+
+#[cfg(test)]
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_solver_language_hooks_v1(
+    language: brokk_bifrost_core::analyzer::Language,
+) -> Option<&'static dyn brokk_bifrost_analysis::analyzer::resolution::solver_language_hooks::SolverLanguageHooks>{
+    let _ = language;
+    None
+}
+
+// Only the standalone unit-test executable supplies this partial registry.
+#[cfg(test)]
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_language_knowledge_v1(
+    language: brokk_bifrost_core::analyzer::Language,
+) -> Option<&'static dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge> {
+    use brokk_bifrost_core::analyzer::Language;
+    match language {
+        Language::Python => Some(&brokk_bifrost_python::PythonKnowledge),
+        Language::None => None,
+        other => panic!(
+            "standalone test registry for brokk-bifrost-python-analysis does not register language knowledge for {other:?}"
+        ),
+    }
+}
+
+#[cfg(test)]
+fn prepare_python_workspace_for_test(
+    workspace: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer,
+) {
+    let token = brokk_bifrost_analysis::CancellationToken::new();
+    let outcome = workspace
+        .ensure_resolution_for_languages(
+            &[brokk_bifrost_core::analyzer::Language::Python],
+            &token,
+            &token,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[cfg(test)]
+fn prepare_python_analyzer_for_test(analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer) {
+    let token = brokk_bifrost_analysis::CancellationToken::new();
+    let outcome = analyzer.ensure_resolution_for_tool(&token, &token).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{outcome:?}"
+    );
 }

@@ -12,34 +12,6 @@ use crate::analyzer::usages::python_class_hierarchy::{
     PythonAncestryBasis, PythonModeledClassIdentity, PythonRuntimeBaseClaim,
 };
 
-impl Default for CodeQueryCandidateRef {
-    fn default() -> Self {
-        Self::ExternalRoute {
-            name: String::new(),
-        }
-    }
-}
-
-impl Default for CodeQueryTypestateFindingKind {
-    fn default() -> Self {
-        Self::TerminalExpectation {
-            expectation: String::new(),
-            actual_states: Vec::new(),
-        }
-    }
-}
-
-impl Default for CodeQueryFlowCarrierSymbol {
-    fn default() -> Self {
-        Self::Value {
-            id: String::new(),
-            site: Default::default(),
-            role: String::new(),
-            ordinal: None,
-        }
-    }
-}
-
 /// Serialize one instance of every canonical result variant.
 ///
 /// The schema comparison makes a newly added variant fail this fixture path
@@ -112,6 +84,7 @@ pub fn code_query_result_fixtures_json() -> Value {
             })
             .collect(),
     };
+    let model_provenance = ancestry_basis.claims[0].provenance.clone();
     let root = CodeQueryDeclaration {
         path: "fixture.py".to_owned(),
         language: "python",
@@ -122,6 +95,53 @@ pub fn code_query_result_fixtures_json() -> Value {
         id: Some("fixture-dict-subclass".to_owned()),
         ..Default::default()
     };
+    let item = |value| {
+        Box::new(CodeQueryResultItem {
+            value,
+            provenance: Vec::new(),
+            provenance_truncated: false,
+            row_projection: Vec::new(),
+        })
+    };
+    let occurrence_variants = vec![
+        CodeQueryOccurrenceTarget::None,
+        CodeQueryOccurrenceTarget::Resolved {
+            units: vec![root.clone()],
+        },
+        CodeQueryOccurrenceTarget::Lexical {
+            name: "fixture-local".to_owned(),
+            kind: "parameter",
+            range: CodeQueryRange {
+                start_line: 1,
+                start_column: 0,
+                end_line: 1,
+                end_column: 1,
+            },
+        },
+        CodeQueryOccurrenceTarget::Unresolved {
+            status: "incomplete",
+        },
+        CodeQueryOccurrenceTarget::NotDerived,
+    ]
+    .into_iter()
+    .fold(
+        item(CodeQueryResultValue::File {
+            value: Default::default(),
+        }),
+        |right, target| {
+            item(CodeQueryResultValue::Pair {
+                value: Box::new(CodeQueryPair {
+                    left: item(CodeQueryResultValue::Occurrence {
+                        value: Box::new(CodeQueryOccurrence {
+                            target,
+                            ..Default::default()
+                        }),
+                    }),
+                    right,
+                }),
+            })
+        },
+    );
     let values = vec![
         CodeQueryResultValue::StructuralMatch {
             value: Default::default(),
@@ -179,7 +199,10 @@ pub fn code_query_result_fixtures_json() -> Value {
             value: Default::default(),
         },
         CodeQueryResultValue::ConfigurationFact {
-            value: Default::default(),
+            value: Box::new(CodeQueryConfigurationFact {
+                value_unknown_cause: Some(ConfigurationValueUnknownCause::UnresolvedInterpolation),
+                ..Default::default()
+            }),
         },
         CodeQueryResultValue::ReferenceSite {
             value: Default::default(),
@@ -251,7 +274,11 @@ pub fn code_query_result_fixtures_json() -> Value {
             value: Default::default(),
         },
         CodeQueryResultValue::NilnessOperation {
-            value: Default::default(),
+            value: Box::new(CodeQueryNilnessOperation {
+                certainty: "possible",
+                reason: Some("nil_path_condition_undecided"),
+                ..Default::default()
+            }),
         },
         CodeQueryResultValue::SwitchCoverage {
             value: Default::default(),
@@ -345,7 +372,15 @@ pub fn code_query_result_fixtures_json() -> Value {
             }),
         },
         CodeQueryResultValue::Occurrence {
-            value: Default::default(),
+            value: Box::new(CodeQueryOccurrence {
+                target: CodeQueryOccurrenceTarget::ModeledExternal {
+                    id: "fixture-symbol".to_owned(),
+                    fq_name: "fixture.External".to_owned(),
+                    kind: crate::analyzer::semantic_model::SemanticModelSymbolKind::Class,
+                    semantic_model: Box::new(model_provenance),
+                },
+                ..Default::default()
+            }),
         },
         CodeQueryResultValue::LexicalScope {
             value: Default::default(),
@@ -392,6 +427,17 @@ pub fn code_query_result_fixtures_json() -> Value {
         CodeQueryResultValue::BranchRelation {
             value: Default::default(),
         },
+        CodeQueryResultValue::Directive {
+            value: Box::new(CodeQueryDirective {
+                id: "fixture-directive".to_owned(),
+                path: "app.ts".to_owned(),
+                language: "typescript",
+                range: CodeQueryRange::default(),
+                directive: "use server".to_owned(),
+                scope: "function",
+                enclosing_callable_ast_id: Some("fixture-callable".to_owned()),
+            }),
+        },
         CodeQueryResultValue::CppExpression {
             value: Default::default(),
         },
@@ -399,7 +445,11 @@ pub fn code_query_result_fixtures_json() -> Value {
             value: Default::default(),
         },
         CodeQueryResultValue::FailureHandlerState {
-            value: Default::default(),
+            value: Box::new(CodeQueryFailureHandlerState {
+                selection: "other",
+                try_has_else: "not_applicable",
+                ..Default::default()
+            }),
         },
         CodeQueryResultValue::StatementReachability {
             value: Default::default(),
@@ -408,7 +458,10 @@ pub fn code_query_result_fixtures_json() -> Value {
             value: Default::default(),
         },
         CodeQueryResultValue::PythonRuleFact {
-            value: Default::default(),
+            value: Box::new(CodeQueryPythonRuleFact {
+                script_module: Some("yes"),
+                ..Default::default()
+            }),
         },
         CodeQueryResultValue::RustMarkerImpl {
             value: Default::default(),
@@ -427,6 +480,50 @@ pub fn code_query_result_fixtures_json() -> Value {
         },
         CodeQueryResultValue::Guard {
             value: Default::default(),
+        },
+        CodeQueryResultValue::LockHeld {
+            value: Box::new(CodeQueryLockHeld {
+                id: "fixture-lock-hold".into(),
+                procedure_id: "fixture-lock-procedure".into(),
+                path: "lock.rs".into(),
+                language: "rust",
+                range: Default::default(),
+                site: brokk_bifrost_analysis::site_context::SiteContextView {
+                    role: brokk_bifrost_analysis::site_context::SiteRoleView::Call,
+                    ..Default::default()
+                },
+                acquire_site: brokk_bifrost_analysis::site_context::SiteContextView {
+                    role: brokk_bifrost_analysis::site_context::SiteRoleView::Call,
+                    ..Default::default()
+                },
+                lock: CodeQueryLock {
+                    site: brokk_bifrost_analysis::site_context::SiteContextView {
+                        role: brokk_bifrost_analysis::site_context::SiteRoleView::Receiver,
+                        ..Default::default()
+                    },
+                    identity: CodeQueryLockIdentity {
+                        root: Some(CodeQueryLockRoot {
+                            kind: CodeQueryLockRootKind::LocalBinding,
+                            name: "holder".into(),
+                            binding_start_byte: Some(4),
+                            binding_end_byte: Some(10),
+                        }),
+                        path: vec!["state".into()],
+                        class: Some("fixture.Holder.state".into()),
+                        inline: true,
+                        unknown_cause: None,
+                    },
+                },
+                mode: CodeQueryLockMode::Exclusive,
+                hold: CodeQueryLockHold::Unknown,
+                completeness: "incomplete",
+                cause: Some(CodeQueryLockHeldCause {
+                    kind: CodeQueryLockHoldUnknown::GuardMovedIntoCall,
+                    control_gap: None,
+                    detail: Some("fixture escape".into()),
+                    site: None,
+                }),
+            }),
         },
         CodeQueryResultValue::RewritePath {
             value: Default::default(),
@@ -451,6 +548,61 @@ pub fn code_query_result_fixtures_json() -> Value {
         },
         CodeQueryResultValue::CrossDomain {
             value: Default::default(),
+        },
+        CodeQueryResultValue::GuardedPath {
+            value: Box::new({
+                let mut row = brokk_bifrost_rql_api::structural::results::guarded_path_fixture();
+                let arm = GuardedPathArm {
+                    guards: Vec::new(),
+                    alternatives: Vec::new(),
+                    events: Vec::new(),
+                    collapsed_branches: Vec::new(),
+                    held: Vec::new(),
+                };
+                let mut held_arm = arm.clone();
+                held_arm.held.push(GuardedPathHeldValue {
+                    binding_name: Some("guard".to_owned()),
+                    place_id: "fixture-guard".to_owned(),
+                    acquired_at: GuardedPathSiteRef {
+                        file: "entry.rs".to_owned(),
+                        range: None,
+                        call_site_id: None,
+                        ast_id: None,
+                        snippet: None,
+                    },
+                    receiver_or_place: Some("lock".to_owned()),
+                    status: GuardedPathHeldStatus::Proven,
+                    proof_basis: GuardedPathHeldProofBasis::PostEventUse,
+                    detail: None,
+                });
+                row.alternatives.push(GuardedPathAlternatives {
+                    file: row.event.file.clone(),
+                    branch: row.event.range.expect("fixture event range"),
+                    join: None,
+                    after_guard: 0,
+                    arms: vec![held_arm, arm],
+                });
+                row.route_count = 2;
+                row
+            }),
+        },
+        CodeQueryResultValue::ContractCase {
+            value: Box::new(brokk_bifrost_rql_api::structural::results::contract_case_fixture()),
+        },
+        CodeQueryResultValue::Pair {
+            value: Box::new(CodeQueryPair {
+                left: item(CodeQueryResultValue::Pair {
+                    value: Box::new(CodeQueryPair {
+                        left: item(CodeQueryResultValue::File {
+                            value: Default::default(),
+                        }),
+                        right: item(CodeQueryResultValue::Declaration {
+                            value: Default::default(),
+                        }),
+                    }),
+                }),
+                right: occurrence_variants,
+            }),
         },
     ];
     let result = CodeQueryResult {
@@ -485,6 +637,7 @@ pub fn code_query_result_fixtures_json() -> Value {
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
@@ -496,7 +649,7 @@ pub fn code_query_result_fixtures_json() -> Value {
             impact: CodeQueryDiagnosticImpact::Invalid,
             branch: Vec::new(),
             language: "workspace",
-            message: "fixture diagnostic".to_owned(),
+            message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("fixture diagnostic"),
             exhausted_roots: Vec::new(),
             withheld_rows_path: None,
             step_index: None,

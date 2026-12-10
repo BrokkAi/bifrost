@@ -318,13 +318,14 @@ fn build_target_file_dependency_analyzer<'a>(
     let target_languages = graph_languages_for_paths(&revision_graph_paths(prepared));
     let image = prepared.materialize_file_dependencies(prepared.target, &target_languages)?;
     let _phase = prepared
-        .shared_cache()
-        .map(|cache| cache.enter_phase("building the target revision analyzer"));
+        .cancellation
+        .enter_phase("building the target revision analyzer");
     let analyzer = build_file_dependency_analyzer(
         &image,
         prepared.shared_cache(),
         &target_languages,
         prepared.retention_budget(),
+        &prepared.cancellation,
     )?;
     Ok(TargetFileDependencyAnalyzer::Revision {
         analyzer: Box::new(analyzer),
@@ -372,6 +373,14 @@ pub fn blast_radius_at_root(
     // parsing any unrelated ecosystem.
     let target_context = build_target_file_dependency_analyzer(&prepared, live_target_analyzer)?;
     let target_analyzer = target_context.analyzer();
+    crate::result_incomplete::ensure_resolution_allowing_cancellation(
+        target_context.analyzer(),
+        cancellation,
+    )?;
+    // The request boundary for every read below: the graph stages fold their
+    // own scopes, and a read recorded anywhere else must not leave the result
+    // reporting a complete answer (#15918).
+    let request_scope = AnalyzerQueryScope::new(target_analyzer);
 
     let paths_outside_file_graph = prepared
         .file_changes
@@ -423,15 +432,20 @@ pub fn blast_radius_at_root(
         let base_languages = graph_languages_for_paths(&base_paths);
         let base_image = prepared.materialize_file_dependencies(prepared.base, &base_languages)?;
         let _phase = prepared
-            .shared_cache()
-            .map(|cache| cache.enter_phase("building the base revision analyzer"));
+            .cancellation
+            .enter_phase("building the base revision analyzer");
         let base_workspace = build_file_dependency_analyzer(
             &base_image,
             prepared.shared_cache(),
             &base_languages,
             prepared.retention_budget(),
+            &prepared.cancellation,
         )?;
         let base_analyzer = base_workspace.analyzer();
+        crate::result_incomplete::ensure_resolution_allowing_cancellation(
+            base_workspace.analyzer(),
+            cancellation,
+        )?;
         let base_scope = AnalyzerQueryScope::new(base_analyzer);
         let base_files = resolve_seed_files(base_analyzer, &base_paths);
         let unresolved_base = base_paths
@@ -517,7 +531,7 @@ pub fn blast_radius_at_root(
     }
     let incomplete_reasons = reasons.into_iter().collect::<Vec<_>>();
 
-    Ok(BlastRadiusResult {
+    let mut result = BlastRadiusResult {
         endpoints: BlastRadiusEndpoints {
             base: prepared.base.label(),
             target: prepared.target.label(),
@@ -535,7 +549,33 @@ pub fn blast_radius_at_root(
         },
         changed_callables,
         test_scopes,
-    })
+    };
+    crate::searchtools::summaries::fold_root_read_gap(
+        &mut result,
+        &request_scope,
+        Some(cancellation),
+    );
+    Ok(result)
+}
+
+/// A read gap that no stage attributed to the file graph or to one path is
+/// reported with the existing symbol-analysis reason: the answer read
+/// incomplete evidence, and `graph_completion` stays as the traversal left it.
+impl crate::searchtools::summaries::ReadCompleted for BlastRadiusResult {
+    fn reports_complete(&self) -> bool {
+        self.analysis.incomplete_reasons.is_empty()
+    }
+
+    fn mark_read_incomplete(
+        &mut self,
+        _reason: crate::searchtools::summaries::SummaryIncompleteReason,
+    ) {
+        let reasons = &mut self.analysis.incomplete_reasons;
+        if !reasons.contains(&BlastRadiusIncompleteReason::SymbolChangesIncomplete) {
+            reasons.push(BlastRadiusIncompleteReason::SymbolChangesIncomplete);
+            reasons.sort();
+        }
+    }
 }
 
 fn collect_target_evidence(
@@ -1255,7 +1295,7 @@ mod tests {
         // The base endpoint is an immutable revision, so its image is built
         // against the repository's shared cache and takes that cache's build
         // lock. Another builder holds it for the whole request.
-        let db_path = brokk_bifrost_analysis::analyzer::store::analyzer_db_path(root);
+        let db_path = brokk_bifrost_store::analyzer::store::analyzer_db_path(root);
         fs::create_dir_all(db_path.parent().expect("the store path has a directory"))
             .expect("cache directory");
         let held = brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::acquire(
@@ -2506,6 +2546,80 @@ mod inline_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "07c84cffeaef: cancelled deferred graph preparation must retain structured cancellation"
+    )]
+    fn cancelled_java_target_graph_stays_source_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("Value.java"),
+            "class Value { int value() { return 1; } }\n",
+        )
+        .unwrap();
+        let repo = Repository::init(root).unwrap();
+        commit_all(&repo, "base");
+        fs::write(
+            root.join("Value.java"),
+            "class Value { int value() { return 2; } }\n",
+        )
+        .unwrap();
+        let project = Arc::new(FilesystemProject::new(root).unwrap());
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+        let store = workspace.store().unwrap();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let count = || {
+            concrete.conn.execute(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM resolution_fragment_interiors",
+                    [],
+                    |row| row.get::<_, usize>(0),
+                )
+                .unwrap()
+            })
+        };
+        assert_eq!(count(), 0);
+        let cancellation = CancellationToken::default();
+        cancellation.cancel();
+        let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        let result = blast_radius_at_root(
+            root,
+            Some(workspace.analyzer()),
+            BlastRadiusParams::default(),
+            &DiffAnalysisOptions::default(),
+            &cancellation,
+            &budget,
+        )
+        .unwrap();
+        assert!(
+            result
+                .analysis
+                .incomplete_reasons
+                .contains(&BlastRadiusIncompleteReason::TargetGraphCancelled)
+        );
+        assert_eq!(count(), 0, "blast published resolution");
+        let result = missing_tests::missing_tests_at_root(
+            root,
+            Some(workspace.analyzer()),
+            missing_tests::MissingTestsParams::default(),
+            &DiffAnalysisOptions::default(),
+            &cancellation,
+            &budget,
+        )
+        .unwrap();
+        assert!(
+            result
+                .analysis
+                .incomplete_reasons
+                .contains(&missing_tests::MissingTestsIncompleteReason::TargetGraphCancelled),
+            "{result:#?}"
+        );
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
     fn cancelled_target_graph_preserves_distance_zero_evidence() {
         let temp = tempfile::tempdir().expect("temporary repository");
         let root = temp.path();
@@ -2958,11 +3072,77 @@ mod inline_tests {
         .expect("immutable blast radius")
     }
 
-    fn shared_cache_connection(root: &Path) -> rusqlite::Connection {
-        rusqlite::Connection::open(brokk_bifrost_analysis::analyzer::store::analyzer_db_path(
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "95dd177dc29a: hosted historical revision was never prepared"
+    )]
+    fn hosted_historical_java_blast_radius_prepares_isolated_revision() {
+        const CHILD: &str = "BIFROST_R3_HOSTED_JAVA_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "blast_radius::tests::hosted_historical_java_blast_radius_prepares_isolated_revision", "--nocapture"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "child did not execute the hosted test: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = Repository::init(root).unwrap();
+        fs::write(
+            root.join("A.java"),
+            "class A { int value() { return 1; } }\n",
+        )
+        .unwrap();
+        commit_all(&repo, "base");
+        fs::write(
+            root.join("A.java"),
+            "class A { int value() { return 2; } }\n",
+        )
+        .unwrap();
+        let target = commit_all(&repo, "historical target");
+        fs::write(
+            root.join("A.java"),
+            "class A { int value() { return 3; } }\n",
+        )
+        .unwrap();
+        commit_all(&repo, "head");
+        let result = immutable_blast_radius(root, target);
+        assert!(
+            result.analysis.unresolved_changed_paths.is_empty(),
+            "{result:?}"
+        );
+        fs::write(
+            root.join("A.java"),
+            "class A { int value() { return 4; } }\n",
+        )
+        .unwrap();
+        crate::diff_scoring::score_diff_at_root(
             root,
-        ))
-        .expect("open the shared analyzer cache")
+            crate::diff_scoring::ScoreDiffParams {
+                base: None,
+                target: None,
+            },
+            &DiffAnalysisOptions::default(),
+            &CancellationToken::default(),
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+    }
+
+    fn shared_cache_connection(root: &Path) -> rusqlite::Connection {
+        rusqlite::Connection::open(brokk_bifrost_store::analyzer::store::analyzer_db_path(root))
+            .expect("open the shared analyzer cache")
     }
 
     use brokk_bifrost_analysis::test_support::cache_row_count_for_connection as row_count;

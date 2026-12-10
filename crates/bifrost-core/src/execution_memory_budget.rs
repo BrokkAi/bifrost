@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub const POLICY_LIMIT_ENV: &str = "BIFROST_POLICY_EXECUTION_MEMORY_LIMIT_BYTES";
@@ -95,7 +95,8 @@ pub struct RequestMemoryBudget {
     live_bytes: AtomicUsize,
     peak_bytes: AtomicUsize,
     children: Mutex<Vec<Weak<ExecutionMemoryBudget>>>,
-    evictor: OnceLock<Weak<dyn MemoryPressureEvictor>>,
+    evictors: Mutex<Vec<Weak<dyn MemoryPressureEvictor>>>,
+    reclaimable_evictors: Mutex<RequestRegistry>,
 }
 
 impl RequestMemoryBudget {
@@ -105,7 +106,8 @@ impl RequestMemoryBudget {
             live_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
             children: Mutex::new(Vec::new()),
-            evictor: OnceLock::new(),
+            evictors: Mutex::new(Vec::new()),
+            reclaimable_evictors: Mutex::new(RequestRegistry::default()),
         })
     }
     fn register(&self, child: &Arc<ExecutionMemoryBudget>) {
@@ -137,20 +139,106 @@ impl RequestMemoryBudget {
             child.reclaim_unused_credit();
         }
     }
+    /// Register optional request data without keeping its owner alive.
+    pub fn register_evictor(&self, evictor: Weak<dyn MemoryPressureEvictor>) {
+        let mut evictors = self
+            .evictors
+            .lock()
+            .expect("request memory evictors poisoned");
+        evictors.retain(|old| old.strong_count() > 0);
+        if !evictors.iter().any(|old| old.ptr_eq(&evictor)) {
+            evictors.push(evictor);
+        }
+    }
+
     pub fn set_evictor(&self, evictor: Weak<dyn MemoryPressureEvictor>) {
-        self.evictor
-            .set(evictor)
-            .expect("one request memory evictor");
+        self.register_evictor(evictor);
+    }
+
+    fn live_evictors(&self) -> Vec<Arc<dyn MemoryPressureEvictor>> {
+        let mut evictors = self
+            .evictors
+            .lock()
+            .expect("request memory evictors poisoned");
+        let mut live = Vec::new();
+        evictors.retain(|weak| {
+            if let Some(owner) = weak.upgrade() {
+                live.push(owner);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    }
+
+    fn evict_reclaimable(&self) {
+        {
+            let mut registry = self
+                .reclaimable_evictors
+                .lock()
+                .expect("request owner registry poisoned");
+            if registry.scanning {
+                return;
+            }
+            registry.scanning = true;
+            registry.pending = registry.head.take();
+            let mut cursor = registry.pending.as_mut();
+            let mut _visits = 0;
+            while let Some(link) = cursor {
+                _visits += 1;
+                link.node.scan_ceiling = link.node.max_local_id;
+                cursor = link.node.next.as_mut();
+            }
+            #[cfg(test)]
+            {
+                registry.scan_visits += _visits;
+            }
+        }
+        let _scan = RequestScan(self);
+        loop {
+            let next = {
+                let mut registry = self
+                    .reclaimable_evictors
+                    .lock()
+                    .expect("request owner registry poisoned");
+                let Some(mut link) = registry.pending.take() else {
+                    break;
+                };
+                registry.pending = link.node.next.take();
+                #[cfg(test)]
+                {
+                    registry.scan_visits += 1;
+                }
+                let next = (link.node.budget.clone(), link.node.scan_ceiling);
+                registry.inflight = Some(link);
+                next
+            };
+            if let Some(budget) = next.0.upgrade() {
+                budget.evict_reclaimable_through(next.1);
+            }
+            drop(next);
+            let mut registry = self
+                .reclaimable_evictors
+                .lock()
+                .expect("request owner registry poisoned");
+            if let Some(mut link) = registry.inflight.take() {
+                link.node.next = registry.done.take();
+                registry.done = Some(link);
+            }
+        }
     }
 
     fn evict_optional(&self) {
-        if let Some(evictor) = self.evictor.get().and_then(Weak::upgrade) {
+        // Request-wide optional owners have separate local peak baselines.
+        // Invoke outside the registration lock: callbacks release reservations.
+        for evictor in self.live_evictors() {
             evictor.evict();
         }
     }
 
     fn evict_remaining_optional(&self) {
-        if let Some(evictor) = self.evictor.get().and_then(Weak::upgrade) {
+        for evictor in self.live_evictors() {
             evictor.evict_more();
         }
     }
@@ -159,6 +247,11 @@ impl RequestMemoryBudget {
         if self.try_reserve_credit(bytes) {
             return true;
         }
+        self.reclaim_unused_credit();
+        if self.try_reserve_credit(bytes) {
+            return true;
+        }
+        self.evict_reclaimable();
         self.reclaim_unused_credit();
         if self.try_reserve_credit(bytes) {
             return true;
@@ -219,6 +312,8 @@ impl RequestMemoryBudget {
 pub enum MemoryBudgetScope {
     Policy,
     Request,
+    /// The cap on serialized result bytes of an interactive request.
+    RenderedOutput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,12 +324,23 @@ pub struct MemoryBudgetExceeded {
     pub capacity_bytes: usize,
 }
 
+impl crate::analyzer::reuse_verdict::CarriesReuseVerdict for MemoryBudgetExceeded {
+    fn reuse_verdict(&self) -> crate::analyzer::reuse_verdict::ReuseVerdict {
+        use crate::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+    }
+}
+
 impl fmt::Display for MemoryBudgetExceeded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let subject = match self.scope {
+            MemoryBudgetScope::RenderedOutput => "Rendered output limit".to_string(),
+            scope => format!("{scope:?} execution memory budget"),
+        };
         write!(
             f,
-            "{:?} execution memory budget exceeded: attempted {} bytes with {} of {} bytes live",
-            self.scope, self.attempted_bytes, self.live_bytes, self.capacity_bytes
+            "{subject} exceeded: attempted {} bytes with {} of {} bytes live",
+            self.attempted_bytes, self.live_bytes, self.capacity_bytes
         )
     }
 }
@@ -246,9 +352,11 @@ pub struct ExecutionMemoryBudget {
     shared_backed_live_bytes: AtomicUsize,
     local_only_live_bytes: AtomicUsize,
     evictors: Mutex<Vec<Weak<dyn MemoryPressureEvictor>>>,
+    reclaimable_evictors: Mutex<OwnerRegistry>,
     local_peak_bytes: AtomicUsize,
     tracks_scoped_peaks: AtomicBool,
     scoped_peaks: Mutex<Vec<Arc<ScopedMemoryPeak>>>,
+    reclaimable_sequence: AtomicU64,
     shared: Option<Arc<RequestMemoryBudget>>,
     shared_credit_bytes: AtomicUsize,
     shared_lock: Mutex<()>,
@@ -261,9 +369,11 @@ impl ExecutionMemoryBudget {
             shared_backed_live_bytes: AtomicUsize::new(0),
             local_only_live_bytes: AtomicUsize::new(0),
             evictors: Mutex::new(Vec::new()),
+            reclaimable_evictors: Mutex::new(OwnerRegistry::default()),
             local_peak_bytes: AtomicUsize::new(0),
             tracks_scoped_peaks: AtomicBool::new(false),
             scoped_peaks: Mutex::new(Vec::new()),
+            reclaimable_sequence: AtomicU64::new(0),
             shared,
             shared_credit_bytes: AtomicUsize::new(0),
             shared_lock: Mutex::new(()),
@@ -295,6 +405,363 @@ impl ExecutionMemoryBudget {
         }
     }
 
+    /// Register an optional owner under a unique removal token. All allocation
+    /// charges are admitted before the factory runs or either list is published.
+    pub fn try_register_reclaimable_owner<T: ReclaimableMemoryOwner>(
+        self: &Arc<Self>,
+        make: impl FnOnce() -> T,
+    ) -> Result<ReclaimableRegistration<T>, MemoryBudgetExceeded> {
+        let header_bytes = std::alloc::Layout::new::<[usize; 2]>()
+            .extend(std::alloc::Layout::new::<T>())
+            .map_err(|_| self.local_error(usize::MAX))?
+            .0
+            .pad_to_align()
+            .size();
+        let allocation_charge = |bytes| {
+            let rounded = crate::allocation_size::allocation_size(bytes);
+            if rounded == usize::MAX {
+                Err(self.local_error(bytes))
+            } else {
+                self.try_reserve_reclaimable_optional(rounded)
+            }
+        };
+        let header = allocation_charge(header_bytes)?;
+        let local_charge = allocation_charge(std::mem::size_of::<OwnerNode>())?;
+        let weak_budget = Arc::downgrade(self);
+        let needs_group = self.shared.as_ref().is_some_and(|shared| {
+            shared
+                .reclaimable_evictors
+                .lock()
+                .expect("request owner registry poisoned")
+                .group_mut(&weak_budget)
+                .is_none()
+        });
+        let make_group = || -> Result<RequestLink, MemoryBudgetExceeded> {
+            let charge = allocation_charge(std::mem::size_of::<RequestNode>())?;
+            Ok(RequestLink {
+                node: Box::new(RequestNode {
+                    id: 0,
+                    max_local_id: 0,
+                    scan_ceiling: 0,
+                    members: 0,
+                    budget: weak_budget.clone(),
+                    next: None,
+                }),
+                _charge: charge,
+            })
+        };
+        let mut prepared_group = if needs_group {
+            Some(make_group()?)
+        } else {
+            None
+        };
+        let owner = Arc::new(make());
+        let callback: Arc<dyn ReclaimableMemoryOwner> = owner.clone();
+        let erased: Arc<dyn std::any::Any + Send + Sync> = owner;
+        let mut link = OwnerLink {
+            node: Box::new(OwnerNode {
+                id: 0,
+                request_id: None,
+                owner: erased,
+                callback,
+                header: Some(header),
+                pins: 0,
+                evicting: false,
+                closing: false,
+                next: None,
+            }),
+            _charge: local_charge,
+        };
+        loop {
+            let mut local = self
+                .reclaimable_evictors
+                .lock()
+                .expect("owner registry poisoned");
+            let Some(id) = local.next_id.checked_add(1) else {
+                drop(local);
+                drop(link);
+                drop(prepared_group);
+                return Err(self.local_error(usize::MAX));
+            };
+            let mut request = self.shared.as_ref().map(|shared| {
+                shared
+                    .reclaimable_evictors
+                    .lock()
+                    .expect("request owner registry poisoned")
+            });
+            let existing = request
+                .as_mut()
+                .and_then(|registry| registry.group_mut(&weak_budget))
+                .map(|node| (node.id, node.members));
+            if request.is_some() && existing.is_none() && prepared_group.is_none() {
+                drop(request);
+                drop(local);
+                match make_group() {
+                    Ok(group) => {
+                        prepared_group = Some(group);
+                        continue;
+                    }
+                    Err(error) => {
+                        drop(link);
+                        return Err(error);
+                    }
+                }
+            }
+            if existing.is_some_and(|(_, count)| count == usize::MAX) {
+                drop(request);
+                drop(local);
+                drop(link);
+                drop(prepared_group);
+                return Err(self.local_error(usize::MAX));
+            }
+            let request_id = if let Some(registry) = request.as_mut() {
+                if let Some((group_id, _)) = existing {
+                    Some(group_id)
+                } else {
+                    let Some(group_id) = registry.next_id.checked_add(1) else {
+                        drop(request);
+                        drop(local);
+                        drop(link);
+                        drop(prepared_group);
+                        return Err(self.local_error(usize::MAX));
+                    };
+                    Some(group_id)
+                }
+            } else {
+                None
+            };
+            // Resolve every fallible invariant before publishing either list.
+            enum GroupTarget<'a> {
+                Existing(&'a mut RequestNode),
+                New(&'a mut RequestRegistry, RequestLink, u64),
+                None,
+            }
+            let target = match (request.as_mut(), existing, request_id) {
+                (Some(registry), Some(_), Some(_)) => GroupTarget::Existing(
+                    registry
+                        .group_mut(&weak_budget)
+                        .expect("group checked under request lock"),
+                ),
+                (Some(registry), None, Some(group_id)) => GroupTarget::New(
+                    registry,
+                    prepared_group.take().expect("group preflight completed"),
+                    group_id,
+                ),
+                (None, None, None) => GroupTarget::None,
+                _ => unreachable!("request group state checked before publication"),
+            };
+            // This unique rollback guard exists before either registration is published.
+            let token = ReclaimableRegistration {
+                budget: self.clone(),
+                id,
+                active: true,
+                _type: std::marker::PhantomData,
+            };
+            link.node.id = id;
+            link.node.request_id = request_id;
+            local.next_id = id;
+            link.node.next = local.head.take();
+            local.head = Some(link);
+            match target {
+                GroupTarget::Existing(group) => {
+                    group.members += 1;
+                    group.max_local_id = id;
+                }
+                GroupTarget::New(registry, mut group, group_id) => {
+                    group.node.id = group_id;
+                    group.node.max_local_id = id;
+                    group.node.members = 1;
+                    registry.next_id = group_id;
+                    group.node.next = registry.head.take();
+                    registry.head = Some(group);
+                }
+                GroupTarget::None => {}
+            }
+            drop(request);
+            drop(local);
+            drop(prepared_group);
+            return Ok(token);
+        }
+    }
+    fn remove_request_owner(&self, id: Option<u64>) {
+        self.remove_request_members(id, 1);
+    }
+    fn remove_request_members(&self, id: Option<u64>, count: usize) {
+        if let (Some(shared), Some(id)) = (&self.shared, id) {
+            let removed = {
+                let mut registry = shared
+                    .reclaimable_evictors
+                    .lock()
+                    .expect("request owner registry poisoned");
+                let Some(group) = registry.get_mut(id) else {
+                    return;
+                };
+                assert!(group.members >= count);
+                group.members -= count;
+                if group.members == 0 {
+                    registry.remove(id)
+                } else {
+                    None
+                }
+            };
+            drop(removed);
+        }
+    }
+
+    fn close_owner(&self, id: u64) {
+        let (removed, request_id) = {
+            let mut registry = self
+                .reclaimable_evictors
+                .lock()
+                .expect("owner registry poisoned");
+            let Some(node) = registry.get_mut(id) else {
+                return;
+            };
+            node.closing = true;
+            let request_id = node.request_id.take();
+            let removable = node.pins == 0 && !node.evicting;
+            (
+                if removable { registry.remove(id) } else { None },
+                request_id,
+            )
+        };
+        self.remove_request_owner(request_id);
+        drop(removed);
+    }
+    fn unpin_owner(&self, id: u64) {
+        let removed = {
+            let mut registry = self
+                .reclaimable_evictors
+                .lock()
+                .expect("owner registry poisoned");
+            let Some(node) = registry.get_mut(id) else {
+                return;
+            };
+            assert!(node.pins > 0);
+            node.pins -= 1;
+            if node.closing && node.pins == 0 && !node.evicting {
+                registry.remove(id)
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+    fn finish_owner_eviction(&self, id: u64, evicted: bool) -> (Option<OwnerLink>, Option<u64>) {
+        let (removed, request_id) = {
+            let mut registry = self
+                .reclaimable_evictors
+                .lock()
+                .expect("owner registry poisoned");
+            let Some(node) = registry
+                .inflight
+                .as_mut()
+                .filter(|link| link.node.id == id)
+                .map(|link| &mut link.node)
+            else {
+                return (None, None);
+            };
+            node.evicting = false;
+            if evicted {
+                node.closing = true;
+            }
+            let request_id = if node.closing {
+                node.request_id.take()
+            } else {
+                None
+            };
+            if node.closing && node.pins == 0 {
+                (registry.inflight.take(), request_id)
+            } else {
+                let mut link = registry.inflight.take().expect("claimed owner");
+                link.node.next = registry.done.take();
+                registry.done = Some(link);
+                (None, request_id)
+            }
+        };
+        (removed, request_id)
+    }
+    fn evict_reclaimable(&self) {
+        self.evict_reclaimable_through(u64::MAX);
+    }
+    fn evict_reclaimable_through(&self, ceiling: u64) {
+        {
+            let mut registry = self
+                .reclaimable_evictors
+                .lock()
+                .expect("owner registry poisoned");
+            if registry.scanning {
+                return;
+            }
+            registry.scanning = true;
+            // Split once so registrations newer than the request sweep's
+            // entry-time ceiling are left active and cannot be evicted.
+            let mut all = registry.head.take();
+            while let Some(mut link) = all {
+                #[cfg(test)]
+                {
+                    registry.scan_visits += 1;
+                }
+                all = link.node.next.take();
+                if link.node.id <= ceiling {
+                    link.node.next = registry.pending.take();
+                    registry.pending = Some(link);
+                } else {
+                    link.node.next = registry.head.take();
+                    registry.head = Some(link);
+                }
+            }
+        }
+        let mut scan = OwnerScan {
+            budget: self,
+            request_id: None,
+            removed_members: 0,
+        };
+        loop {
+            let callback = {
+                let mut registry = self
+                    .reclaimable_evictors
+                    .lock()
+                    .expect("owner registry poisoned");
+                let Some(mut link) = registry.pending.take() else {
+                    break;
+                };
+                registry.pending = link.node.next.take();
+                #[cfg(test)]
+                {
+                    registry.scan_visits += 1;
+                }
+                if link.node.closing || link.node.pins != 0 || link.node.evicting {
+                    link.node.next = registry.done.take();
+                    registry.done = Some(link);
+                    None
+                } else {
+                    link.node.evicting = true;
+                    let callback = (link.node.id, link.node.callback.clone());
+                    registry.inflight = Some(link);
+                    Some(callback)
+                }
+            };
+            let Some((id, callback)) = callback else {
+                continue;
+            };
+            let mut claim = EvictionClaim {
+                scan: &mut scan,
+                id,
+                callback: Some(callback),
+                finished: false,
+            };
+            let evicted = claim.callback.as_ref().expect("claimed callback").evict();
+            drop(claim.callback.take());
+            let (removed, request_id) = self.finish_owner_eviction(id, evicted);
+            claim.scan.record_removed(request_id);
+            claim.finished = true;
+            // Record the membership before invoking any owner destructor, so
+            // its unwind cannot strand the request group.
+            drop(removed);
+        }
+    }
+
     fn evict_optional(&self) {
         // Releasing an optional charge below a unit's starting baseline
         // would hide part of its replay peak. Relational folds run after unit
@@ -320,11 +787,20 @@ impl ExecutionMemoryBudget {
             return Ok(());
         }
         // A callback can drop reservations. Run it outside every accounting lock.
+        self.evict_reclaimable();
+        if reserve().is_ok() {
+            return Ok(());
+        }
         self.evict_optional();
         let retry = reserve();
         if let (Err(error), Some(shared)) = (&retry, &self.shared)
             && error.scope == MemoryBudgetScope::Request
         {
+            shared.reclaim_unused_credit();
+            if reserve().is_ok() {
+                return Ok(());
+            }
+            shared.evict_reclaimable();
             shared.reclaim_unused_credit();
             if reserve().is_ok() {
                 return Ok(());
@@ -350,6 +826,80 @@ impl ExecutionMemoryBudget {
         Ok(MemoryReservation {
             budget: Some(self.clone()),
             bytes,
+        })
+    }
+
+    /// An optional, fixed-size lease whose release can be accounted during an
+    /// active scoped peak. A refusal never invokes memory-pressure callbacks.
+    pub fn try_reserve_reclaimable_optional(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> Result<ReclaimableMemoryReservation, MemoryBudgetExceeded> {
+        if bytes == 0 {
+            return Ok(ReclaimableMemoryReservation {
+                budget: self.clone(),
+                bytes,
+                sequence: 0,
+            });
+        }
+        // The established order is shared_lock then scoped_peaks. Holding
+        // both makes the lease publication atomic with scope baseline capture.
+        let _guard = self
+            .shared_lock
+            .lock()
+            .expect("execution memory budget lock poisoned");
+        let sequence = self
+            .reclaimable_sequence
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or_else(|| self.local_error(bytes))?;
+        let next = self
+            .local_live_bytes()
+            .checked_add(bytes)
+            .filter(|next| *next <= self.local_capacity_bytes)
+            .ok_or_else(|| self.local_error(bytes))?;
+        let lane_next = self.shared_backed_live_bytes.load(Ordering::Relaxed) + bytes;
+        if let Some(shared) = &self.shared {
+            let credit = self.shared_credit_bytes.load(Ordering::Relaxed);
+            let needed = lane_next.saturating_sub(credit);
+            if needed > 0 {
+                let speculative = SHARED_CHUNK_BYTES.min(shared.capacity_bytes() / 16);
+                let chunk = needed
+                    .max(speculative)
+                    .min(self.local_capacity_bytes - credit);
+                let granted = if shared.try_reserve_credit(chunk) {
+                    chunk
+                } else if chunk != needed && shared.try_reserve_credit(needed) {
+                    needed
+                } else {
+                    return Err(MemoryBudgetExceeded {
+                        scope: MemoryBudgetScope::Request,
+                        attempted_bytes: bytes,
+                        live_bytes: shared.live_bytes(),
+                        capacity_bytes: shared.capacity_bytes(),
+                    });
+                };
+                self.shared_credit_bytes
+                    .store(credit + granted, Ordering::Release);
+            }
+        }
+        // A scope starting during credit admission sees neither the lease's
+        // live bytes nor its sequence; publish both under this lock.
+        let peaks = self.scoped_peaks.lock().expect("memory peak lock poisoned");
+        self.shared_backed_live_bytes
+            .store(lane_next, Ordering::SeqCst);
+        self.local_peak_bytes.fetch_max(next, Ordering::Relaxed);
+        for peak in &*peaks {
+            peak.additional_bytes.fetch_max(
+                next.saturating_sub(peak.baseline.load(Ordering::Relaxed)),
+                Ordering::Relaxed,
+            );
+        }
+        self.reclaimable_sequence.store(sequence, Ordering::Relaxed);
+        Ok(ReclaimableMemoryReservation {
+            budget: self.clone(),
+            bytes,
+            sequence,
         })
     }
 
@@ -418,8 +968,10 @@ impl ExecutionMemoryBudget {
         if self.tracks_scoped_peaks.load(Ordering::SeqCst) {
             let peaks = self.scoped_peaks.lock().expect("memory peak lock poisoned");
             for peak in &*peaks {
-                peak.additional_bytes
-                    .fetch_max(next.saturating_sub(peak.baseline), Ordering::Relaxed);
+                peak.additional_bytes.fetch_max(
+                    next.saturating_sub(peak.baseline.load(Ordering::Relaxed)),
+                    Ordering::Relaxed,
+                );
             }
         }
         Ok(())
@@ -542,7 +1094,8 @@ impl ExecutionMemoryBudget {
         // and takes this lock after the scope is registered.
         self.tracks_scoped_peaks.store(true, Ordering::SeqCst);
         let peak = Arc::new(ScopedMemoryPeak {
-            baseline: self.local_live_bytes(),
+            baseline: AtomicUsize::new(self.local_live_bytes()),
+            reclaimable_sequence: self.reclaimable_sequence.load(Ordering::Relaxed),
             additional_bytes: AtomicUsize::new(0),
         });
         peaks.push(peak.clone());
@@ -578,8 +1131,443 @@ impl Drop for ExecutionMemoryBudget {
 
 #[derive(Debug)]
 struct ScopedMemoryPeak {
-    baseline: usize,
+    baseline: AtomicUsize,
+    reclaimable_sequence: u64,
     additional_bytes: AtomicUsize,
+}
+
+/// An optional owner may decline eviction while it is internally busy.
+pub trait ReclaimableMemoryOwner: fmt::Debug + Send + Sync + 'static {
+    fn evict(&self) -> bool;
+}
+
+#[derive(Debug, Default)]
+struct OwnerRegistry {
+    next_id: u64,
+    head: Option<OwnerLink>,
+    pending: Option<OwnerLink>,
+    done: Option<OwnerLink>,
+    inflight: Option<OwnerLink>,
+    scanning: bool,
+    #[cfg(test)]
+    scan_visits: usize,
+}
+#[derive(Debug)]
+struct OwnerLink {
+    node: Box<OwnerNode>,
+    _charge: ReclaimableMemoryReservation,
+}
+struct OwnerNode {
+    id: u64,
+    request_id: Option<u64>,
+    owner: Arc<dyn std::any::Any + Send + Sync>,
+    callback: Arc<dyn ReclaimableMemoryOwner>,
+    header: Option<ReclaimableMemoryReservation>,
+    pins: usize,
+    evicting: bool,
+    closing: bool,
+    next: Option<OwnerLink>,
+}
+impl fmt::Debug for OwnerNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnerNode")
+            .field("id", &self.id)
+            .field("pins", &self.pins)
+            .field("evicting", &self.evicting)
+            .field("closing", &self.closing)
+            .finish_non_exhaustive()
+    }
+}
+#[derive(Debug, Default)]
+struct RequestRegistry {
+    next_id: u64,
+    head: Option<RequestLink>,
+    pending: Option<RequestLink>,
+    done: Option<RequestLink>,
+    inflight: Option<RequestLink>,
+    scanning: bool,
+    #[cfg(test)]
+    scan_visits: usize,
+}
+#[derive(Debug)]
+struct RequestLink {
+    node: Box<RequestNode>,
+    _charge: ReclaimableMemoryReservation,
+}
+#[derive(Debug)]
+struct RequestNode {
+    id: u64,
+    max_local_id: u64,
+    scan_ceiling: u64,
+    members: usize,
+    budget: Weak<ExecutionMemoryBudget>,
+    next: Option<RequestLink>,
+}
+
+fn owner_find(head: &mut Option<OwnerLink>, id: u64) -> Option<&mut OwnerNode> {
+    let mut cursor = head.as_mut();
+    while let Some(link) = cursor {
+        if link.node.id == id {
+            return Some(&mut link.node);
+        }
+        cursor = link.node.next.as_mut();
+    }
+    None
+}
+fn owner_remove(head: &mut Option<OwnerLink>, id: u64) -> Option<OwnerLink> {
+    let mut cursor = head;
+    loop {
+        if cursor.as_ref()?.node.id == id {
+            let mut link = cursor.take().unwrap();
+            *cursor = link.node.next.take();
+            return Some(link);
+        }
+        cursor = &mut cursor.as_mut().unwrap().node.next;
+    }
+}
+fn owner_prepend_list(head: &mut Option<OwnerLink>, mut list: Option<OwnerLink>) -> usize {
+    if list.is_none() {
+        return 0;
+    }
+    let mut visits = 1;
+    let mut tail = &mut list;
+    while tail.as_ref().unwrap().node.next.is_some() {
+        visits += 1;
+        tail = &mut tail.as_mut().unwrap().node.next;
+    }
+    tail.as_mut().unwrap().node.next = head.take();
+    *head = list;
+    visits
+}
+impl OwnerRegistry {
+    // Lookup and removal are O(M); policy receipt providers normally have one
+    // registration on a local budget. A pressure traversal itself is O(M).
+    fn get_mut(&mut self, id: u64) -> Option<&mut OwnerNode> {
+        owner_find(&mut self.head, id)
+            .or_else(|| owner_find(&mut self.pending, id))
+            .or_else(|| owner_find(&mut self.done, id))
+            .or_else(|| owner_find(&mut self.inflight, id))
+    }
+    fn remove(&mut self, id: u64) -> Option<OwnerLink> {
+        owner_remove(&mut self.head, id)
+            .or_else(|| owner_remove(&mut self.pending, id))
+            .or_else(|| owner_remove(&mut self.done, id))
+            .or_else(|| owner_remove(&mut self.inflight, id))
+    }
+    fn finish_scan(&mut self) {
+        let _visits = owner_prepend_list(&mut self.head, self.inflight.take())
+            + owner_prepend_list(&mut self.head, self.pending.take())
+            + owner_prepend_list(&mut self.head, self.done.take());
+        #[cfg(test)]
+        {
+            self.scan_visits += _visits;
+        }
+        self.scanning = false;
+    }
+}
+fn request_find(head: &mut Option<RequestLink>, id: u64) -> Option<&mut RequestNode> {
+    let mut cursor = head.as_mut();
+    while let Some(link) = cursor {
+        if link.node.id == id {
+            return Some(&mut link.node);
+        }
+        cursor = link.node.next.as_mut();
+    }
+    None
+}
+fn request_find_budget<'a>(
+    head: &'a mut Option<RequestLink>,
+    budget: &Weak<ExecutionMemoryBudget>,
+) -> Option<&'a mut RequestNode> {
+    let mut cursor = head.as_mut();
+    while let Some(link) = cursor {
+        if Weak::ptr_eq(&link.node.budget, budget) {
+            return Some(&mut link.node);
+        }
+        cursor = link.node.next.as_mut();
+    }
+    None
+}
+fn request_remove(head: &mut Option<RequestLink>, id: u64) -> Option<RequestLink> {
+    let mut cursor = head;
+    loop {
+        if cursor.as_ref()?.node.id == id {
+            let mut link = cursor.take().unwrap();
+            *cursor = link.node.next.take();
+            return Some(link);
+        }
+        cursor = &mut cursor.as_mut().unwrap().node.next;
+    }
+}
+fn request_prepend_list(head: &mut Option<RequestLink>, mut list: Option<RequestLink>) -> usize {
+    if list.is_none() {
+        return 0;
+    }
+    let mut visits = 1;
+    let mut tail = &mut list;
+    while tail.as_ref().unwrap().node.next.is_some() {
+        visits += 1;
+        tail = &mut tail.as_mut().unwrap().node.next;
+    }
+    tail.as_mut().unwrap().node.next = head.take();
+    *head = list;
+    visits
+}
+impl RequestRegistry {
+    fn get_mut(&mut self, id: u64) -> Option<&mut RequestNode> {
+        request_find(&mut self.inflight, id)
+            .or_else(|| request_find(&mut self.head, id))
+            .or_else(|| request_find(&mut self.pending, id))
+            .or_else(|| request_find(&mut self.done, id))
+    }
+    fn group_mut(&mut self, budget: &Weak<ExecutionMemoryBudget>) -> Option<&mut RequestNode> {
+        request_find_budget(&mut self.head, budget)
+            .or_else(|| request_find_budget(&mut self.pending, budget))
+            .or_else(|| request_find_budget(&mut self.done, budget))
+            .or_else(|| request_find_budget(&mut self.inflight, budget))
+    }
+    fn remove(&mut self, id: u64) -> Option<RequestLink> {
+        request_remove(&mut self.inflight, id)
+            .or_else(|| request_remove(&mut self.head, id))
+            .or_else(|| request_remove(&mut self.pending, id))
+            .or_else(|| request_remove(&mut self.done, id))
+    }
+    fn finish_scan(&mut self) {
+        let _visits = request_prepend_list(&mut self.head, self.inflight.take())
+            + request_prepend_list(&mut self.head, self.pending.take())
+            + request_prepend_list(&mut self.head, self.done.take());
+        #[cfg(test)]
+        {
+            self.scan_visits += _visits;
+        }
+        self.scanning = false;
+    }
+}
+
+struct OwnerScan<'a> {
+    budget: &'a ExecutionMemoryBudget,
+    request_id: Option<u64>,
+    removed_members: usize,
+}
+impl OwnerScan<'_> {
+    fn record_removed(&mut self, id: Option<u64>) {
+        if let Some(id) = id {
+            assert!(
+                self.request_id.is_none_or(|old| old == id),
+                "one request group per local budget"
+            );
+            self.request_id = Some(id);
+            self.removed_members += 1;
+        }
+    }
+}
+impl Drop for OwnerScan<'_> {
+    fn drop(&mut self) {
+        self.budget
+            .reclaimable_evictors
+            .lock()
+            .expect("owner registry poisoned")
+            .finish_scan();
+        self.budget
+            .remove_request_members(self.request_id, self.removed_members);
+    }
+}
+struct RequestScan<'a>(&'a RequestMemoryBudget);
+impl Drop for RequestScan<'_> {
+    fn drop(&mut self) {
+        self.0
+            .reclaimable_evictors
+            .lock()
+            .expect("request owner registry poisoned")
+            .finish_scan();
+    }
+}
+
+/// Unique registration guard. The registry may temporarily own an owner whose
+/// leases refer back to the budget. No owner or callback may own this token:
+/// its Drop breaks the cycle on ordinary return and unwind, including when a
+/// pin or callback must finish the deferred removal.
+#[derive(Debug)]
+pub struct ReclaimableRegistration<T: ReclaimableMemoryOwner> {
+    budget: Arc<ExecutionMemoryBudget>,
+    id: u64,
+    active: bool,
+    _type: std::marker::PhantomData<fn() -> T>,
+}
+#[derive(Debug)]
+pub struct ReclaimableOwnerPin<T: ReclaimableMemoryOwner> {
+    budget: Arc<ExecutionMemoryBudget>,
+    id: u64,
+    owner: Option<Arc<T>>,
+}
+/// A detached captured owner. No weak owner references are published; the
+/// Arc is dropped before the header reservation on every release path.
+#[derive(Debug)]
+pub struct ReclaimableOwned<T: ReclaimableMemoryOwner> {
+    owner: Arc<T>,
+    _header: ReclaimableMemoryReservation,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReclaimableDetachError {
+    BusyOrGone,
+}
+
+impl<T: ReclaimableMemoryOwner> ReclaimableRegistration<T> {
+    pub fn pin(&self) -> Option<ReclaimableOwnerPin<T>> {
+        if !self.active {
+            return None;
+        }
+        let mut registry = self
+            .budget
+            .reclaimable_evictors
+            .lock()
+            .expect("owner registry poisoned");
+        let node = registry.get_mut(self.id)?;
+        if node.closing || node.evicting {
+            return None;
+        }
+        let owner = Arc::downcast::<T>(node.owner.clone()).ok()?;
+        node.pins = node.pins.checked_add(1)?;
+        Some(ReclaimableOwnerPin {
+            budget: self.budget.clone(),
+            id: self.id,
+            owner: Some(owner),
+        })
+    }
+}
+impl<T: ReclaimableMemoryOwner> Drop for ReclaimableRegistration<T> {
+    fn drop(&mut self) {
+        if self.active {
+            self.budget.close_owner(self.id);
+        }
+    }
+}
+impl<T: ReclaimableMemoryOwner> std::ops::Deref for ReclaimableOwnerPin<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.owner.as_deref().expect("detached pin")
+    }
+}
+impl<T: ReclaimableMemoryOwner> std::ops::Deref for ReclaimableOwned<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.owner
+    }
+}
+impl<T: ReclaimableMemoryOwner> ReclaimableOwnerPin<T> {
+    /// On refusal this consumes and releases the pin; the registration remains active.
+    pub fn detach(
+        mut self,
+        registration: &mut ReclaimableRegistration<T>,
+    ) -> Result<ReclaimableOwned<T>, ReclaimableDetachError> {
+        if !registration.active
+            || self.id != registration.id
+            || !Arc::ptr_eq(&self.budget, &registration.budget)
+        {
+            return Err(ReclaimableDetachError::BusyOrGone);
+        }
+        let mut registry = self
+            .budget
+            .reclaimable_evictors
+            .lock()
+            .expect("owner registry poisoned");
+        let node = registry
+            .get_mut(self.id)
+            .ok_or(ReclaimableDetachError::BusyOrGone)?;
+        if node.closing || node.evicting || node.pins != 1 {
+            return Err(ReclaimableDetachError::BusyOrGone);
+        }
+        let mut link = registry.remove(self.id).expect("checked owner");
+        let header = link.node.header.take().expect("registered header");
+        let request_id = link.node.request_id;
+        registration.active = false;
+        let owner = self.owner.take().expect("live pin");
+        drop(registry);
+        self.budget.remove_request_owner(request_id);
+        drop(link);
+        Ok(ReclaimableOwned {
+            owner,
+            _header: header,
+        })
+    }
+}
+impl<T: ReclaimableMemoryOwner> Drop for ReclaimableOwnerPin<T> {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            drop(owner);
+            self.budget.unpin_owner(self.id);
+        }
+    }
+}
+
+struct EvictionClaim<'a, 'b> {
+    scan: &'a mut OwnerScan<'b>,
+    id: u64,
+    callback: Option<Arc<dyn ReclaimableMemoryOwner>>,
+    finished: bool,
+}
+impl Drop for EvictionClaim<'_, '_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            drop(self.callback.take());
+            let (removed, request_id) = self.scan.budget.finish_owner_eviction(self.id, false);
+            self.scan.record_removed(request_id);
+            drop(removed);
+        }
+    }
+}
+
+/// Fixed optional ownership. The lease is deliberately neither cloneable nor
+/// splittable: only its final owner may release the represented allocation.
+#[derive(Debug)]
+pub struct ReclaimableMemoryReservation {
+    budget: Arc<ExecutionMemoryBudget>,
+    bytes: usize,
+    sequence: u64,
+}
+
+impl ReclaimableMemoryReservation {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for ReclaimableMemoryReservation {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        let budget = &self.budget;
+        let _guard = budget
+            .shared_lock
+            .lock()
+            .expect("execution memory budget lock poisoned");
+        let peaks = budget
+            .scoped_peaks
+            .lock()
+            .expect("memory peak lock poisoned");
+        for peak in &*peaks {
+            if self.sequence <= peak.reclaimable_sequence {
+                let previous = peak.baseline.fetch_sub(self.bytes, Ordering::Relaxed);
+                assert!(
+                    previous >= self.bytes,
+                    "scope baseline contains this live lease"
+                );
+            }
+        }
+        let live = budget
+            .shared_backed_live_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel)
+            - self.bytes;
+        if let Some(shared) = &budget.shared {
+            let credit = budget.shared_credit_bytes.load(Ordering::Relaxed);
+            if live == 0 {
+                budget.trim_credit(shared, credit, 0);
+            } else if credit.saturating_sub(live) >= 2 * SHARED_CHUNK_BYTES {
+                budget.trim_credit(shared, credit, live.saturating_add(SHARED_CHUNK_BYTES));
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -668,6 +1656,12 @@ impl MemoryReservation {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+    /// Whether this reservation is admitted against the given request budget.
+    pub fn belongs_to(&self, budget: &Arc<ExecutionMemoryBudget>) -> bool {
+        self.budget
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, budget))
+    }
     pub fn take_into(&mut self, other: &mut Self) {
         self.transfer_to(self.bytes, other);
     }
@@ -725,6 +1719,594 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn reclaimable_release_adjusts_only_scopes_that_included_the_lease() {
+        let budget = ExecutionMemoryBudget::new(500, None);
+        let baseline = budget.try_reserve(40).unwrap();
+        let before_outer = budget.try_reserve_reclaimable_optional(30).unwrap();
+        let outer = budget.begin_scope_peak();
+        let before_inner = budget.try_reserve_reclaimable_optional(20).unwrap();
+        let inner = budget.begin_scope_peak();
+        drop(before_outer);
+        let first = budget.try_reserve(25).unwrap();
+        assert_eq!(outer.additional_bytes(), 45);
+        assert_eq!(inner.additional_bytes(), 25);
+        drop(before_inner);
+        let second = budget.try_reserve(10).unwrap();
+        assert_eq!(
+            outer.additional_bytes(),
+            45,
+            "post-scope lease must not reduce outer baseline"
+        );
+        assert_eq!(inner.additional_bytes(), 35);
+        drop((first, second, baseline));
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn scope_and_reclaimable_release_race_preserves_peak() {
+        for _ in 0..128 {
+            let budget = ExecutionMemoryBudget::new(200, None);
+            let baseline = budget.try_reserve(10).unwrap();
+            let lease = budget.try_reserve_reclaimable_optional(60).unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let other = Arc::clone(&barrier);
+            let thread = thread::spawn(move || {
+                other.wait();
+                drop(lease);
+            });
+            barrier.wait();
+            let peak = budget.begin_scope_peak();
+            thread.join().unwrap();
+            let required = budget.try_reserve(30).unwrap();
+            assert_eq!(peak.additional_bytes(), 30);
+            drop((required, baseline));
+            assert_eq!(budget.local_live_bytes(), 0);
+        }
+    }
+
+    #[derive(Debug)]
+    struct ReclaimTestOwner {
+        evictions: Arc<AtomicUsize>,
+    }
+    impl ReclaimableMemoryOwner for ReclaimTestOwner {
+        fn evict(&self) -> bool {
+            self.evictions.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
+
+    #[test]
+    fn reclaimable_registration_pins_and_refunds_owner_at_exact_cap() {
+        let budget = ExecutionMemoryBudget::new(4096, None);
+        let caller = budget.try_reserve(17).unwrap();
+        let evictions = Arc::new(AtomicUsize::new(0));
+        let token = budget
+            .try_register_reclaimable_owner(|| ReclaimTestOwner {
+                evictions: evictions.clone(),
+            })
+            .unwrap();
+        let pin = token.pin().unwrap();
+        let weak_owner = Arc::downgrade(pin.owner.as_ref().unwrap());
+        let scope = budget.begin_scope_peak();
+        assert!(
+            budget.try_reserve(4096 - 17).is_err(),
+            "pin makes the owner non-evictable"
+        );
+        assert_eq!(evictions.load(Ordering::SeqCst), 0);
+        drop(pin);
+        let required = budget.try_reserve(4096 - 17).unwrap();
+        assert_eq!(evictions.load(Ordering::SeqCst), 1);
+        assert!(token.pin().is_none());
+        assert!(weak_owner.upgrade().is_none());
+        assert_eq!(budget.local_live_bytes(), 4096);
+        assert_eq!(scope.additional_bytes(), 4096 - 17);
+        drop((required, token, scope));
+        assert_eq!(
+            budget.local_live_bytes(),
+            17,
+            "caller reservation survives eviction"
+        );
+        drop(caller);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn reclaimable_detach_transfers_header_and_breaks_cycles() {
+        let request = RequestMemoryBudget::new(4096);
+        let budget = ExecutionMemoryBudget::new(4096, Some(request.clone()));
+        let weak_budget = Arc::downgrade(&budget);
+        let evictions = Arc::new(AtomicUsize::new(0));
+        let mut token = budget
+            .try_register_reclaimable_owner(|| ReclaimTestOwner { evictions })
+            .unwrap();
+        let pin = token.pin().unwrap();
+        let weak_owner = Arc::downgrade(pin.owner.as_ref().unwrap());
+        let other_pin = token.pin().unwrap();
+        assert!(pin.detach(&mut token).is_err());
+        drop(other_pin);
+        let owned = token.pin().unwrap().detach(&mut token).unwrap();
+        assert!(token.pin().is_none());
+        assert_eq!(budget.local_live_bytes(), owned._header.bytes());
+        assert!(request.reclaimable_evictors.lock().unwrap().head.is_none());
+        drop((token, budget));
+        assert!(weak_budget.upgrade().is_some());
+        assert!(weak_owner.upgrade().is_some());
+        drop(owned);
+        assert!(weak_owner.upgrade().is_none());
+        assert!(weak_budget.upgrade().is_none());
+        assert_eq!(request.live_bytes(), 0);
+        let weak_request = Arc::downgrade(&request);
+        drop(request);
+        assert!(weak_request.upgrade().is_none());
+    }
+
+    #[test]
+    fn registration_drop_releases_owner_request_and_budget() {
+        let request = RequestMemoryBudget::new(4096);
+        let budget = ExecutionMemoryBudget::new(4096, Some(request.clone()));
+        let weak_budget = Arc::downgrade(&budget);
+        let token = budget
+            .try_register_reclaimable_owner(|| ReclaimTestOwner {
+                evictions: Arc::new(AtomicUsize::new(0)),
+            })
+            .unwrap();
+        let pin = token.pin().unwrap();
+        let weak_owner = Arc::downgrade(pin.owner.as_ref().unwrap());
+        drop(token);
+        assert!(
+            weak_owner.upgrade().is_some(),
+            "in-flight pin owns the header"
+        );
+        assert!(request.reclaimable_evictors.lock().unwrap().head.is_none());
+        drop(budget);
+        assert!(weak_budget.upgrade().is_some());
+        drop(pin);
+        assert!(weak_owner.upgrade().is_none());
+        assert!(weak_budget.upgrade().is_none());
+        assert_eq!(request.live_bytes(), 0);
+    }
+
+    #[test]
+    fn callback_unwind_releases_claim_and_registration_can_drop() {
+        #[derive(Debug)]
+        struct Panics;
+        impl ReclaimableMemoryOwner for Panics {
+            fn evict(&self) -> bool {
+                panic!("deliberate eviction panic")
+            }
+        }
+        let budget = ExecutionMemoryBudget::new(4096, None);
+        let weak_budget = Arc::downgrade(&budget);
+        let token = budget.try_register_reclaimable_owner(|| Panics).unwrap();
+        let pin = token.pin().unwrap();
+        let weak_owner = Arc::downgrade(pin.owner.as_ref().unwrap());
+        drop(pin);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| budget.try_reserve(4096)))
+                .is_err()
+        );
+        assert!(token.pin().is_some(), "unwind clears the claim");
+        drop((token, budget));
+        assert!(weak_owner.upgrade().is_none());
+        assert!(weak_budget.upgrade().is_none());
+    }
+
+    #[test]
+    fn reclaimable_partial_registration_refunds_and_never_publishes() {
+        let header = std::alloc::Layout::new::<[usize; 2]>()
+            .extend(std::alloc::Layout::new::<ReclaimTestOwner>())
+            .unwrap()
+            .0
+            .pad_to_align()
+            .size();
+        let capacity = 9
+            + crate::allocation_size::allocation_size(header)
+            + crate::allocation_size::allocation_size(std::mem::size_of::<OwnerNode>())
+            + crate::allocation_size::allocation_size(std::mem::size_of::<RequestNode>())
+            - 1;
+        let request = RequestMemoryBudget::new(capacity);
+        let budget = ExecutionMemoryBudget::new(capacity, Some(request.clone()));
+        let caller = budget.try_reserve(9).unwrap();
+        let made = AtomicBool::new(false);
+        let result = budget.try_register_reclaimable_owner(|| {
+            made.store(true, Ordering::SeqCst);
+            ReclaimTestOwner {
+                evictions: Arc::new(AtomicUsize::new(0)),
+            }
+        });
+        assert!(result.is_err());
+        assert!(!made.load(Ordering::SeqCst));
+        assert_eq!(budget.local_live_bytes(), 9);
+        budget.reclaim_unused_credit();
+        assert_eq!(request.live_bytes(), 9);
+        assert!(budget.reclaimable_evictors.lock().unwrap().head.is_none());
+        assert!(request.reclaimable_evictors.lock().unwrap().head.is_none());
+        let weak_budget = Arc::downgrade(&budget);
+        drop((caller, budget));
+        assert!(weak_budget.upgrade().is_none());
+        assert_eq!(request.live_bytes(), 0);
+    }
+
+    #[test]
+    fn reclaimable_request_pressure_reclaims_other_budget_inside_scopes() {
+        let request = RequestMemoryBudget::new(4096);
+        let optional = ExecutionMemoryBudget::new(4096, Some(request.clone()));
+        let evictions = Arc::new(AtomicUsize::new(0));
+        let token = optional
+            .try_register_reclaimable_owner(|| ReclaimTestOwner {
+                evictions: evictions.clone(),
+            })
+            .unwrap();
+        let scope = optional.begin_scope_peak();
+        let required = ExecutionMemoryBudget::new(4096, Some(request.clone()));
+        let grant = required.try_reserve(4096).unwrap();
+        assert_eq!(evictions.load(Ordering::SeqCst), 1);
+        assert_eq!(optional.local_live_bytes(), 0);
+        assert_eq!(scope.additional_bytes(), 0);
+        assert_eq!(request.live_bytes(), 4096);
+        drop((grant, token, scope, optional, required));
+        assert_eq!(request.live_bytes(), 0);
+    }
+
+    #[test]
+    fn reclaimable_callback_is_bounded_and_runs_outside_locks() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        #[derive(Debug)]
+        struct BlockingOwner {
+            entered: mpsc::SyncSender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+            budget: Weak<ExecutionMemoryBudget>,
+        }
+        impl ReclaimableMemoryOwner for BlockingOwner {
+            fn evict(&self) -> bool {
+                let budget = self.budget.upgrade().unwrap();
+                drop(budget.try_reserve_optional(1).unwrap());
+                self.entered.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+                true
+            }
+        }
+        let budget = ExecutionMemoryBudget::new(4096, None);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let token = budget
+            .try_register_reclaimable_owner(|| BlockingOwner {
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+                budget: Arc::downgrade(&budget),
+            })
+            .unwrap();
+        let pin = token.pin().unwrap();
+        let weak_owner = Arc::downgrade(pin.owner.as_ref().unwrap());
+        drop(pin);
+        let worker_budget = budget.clone();
+        let worker = thread::spawn(move || worker_budget.try_reserve(4096).unwrap());
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            budget.try_reserve(4096).is_err(),
+            "busy owner is visited once and not spun on"
+        );
+        drop(token);
+        assert!(weak_owner.upgrade().is_some());
+        release_tx.send(()).unwrap();
+        let grant = worker.join().unwrap();
+        assert!(weak_owner.upgrade().is_none());
+        assert_eq!(budget.local_live_bytes(), 4096);
+        drop(grant);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn reclaimable_scope_race_sees_lease_before_or_after_baseline() {
+        for _ in 0..128 {
+            let request = RequestMemoryBudget::new(256);
+            let budget = ExecutionMemoryBudget::new(256, Some(request));
+            let caller = budget.try_reserve(10).unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let other = barrier.clone();
+            let worker_budget = budget.clone();
+            let worker = thread::spawn(move || {
+                other.wait();
+                worker_budget.try_reserve_reclaimable_optional(60).unwrap()
+            });
+            barrier.wait();
+            let scope = budget.begin_scope_peak();
+            let lease = worker.join().unwrap();
+            drop(lease);
+            let required = budget.try_reserve(30).unwrap();
+            assert!([30, 60].contains(&scope.additional_bytes()));
+            drop((required, caller, scope));
+            assert_eq!(budget.local_live_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn grouped_request_registration_unlinks_only_after_last_owner() {
+        let raw_header = std::alloc::Layout::new::<[usize; 2]>()
+            .extend(std::alloc::Layout::new::<ReclaimTestOwner>())
+            .unwrap()
+            .0
+            .pad_to_align()
+            .size();
+        let header = crate::allocation_size::allocation_size(raw_header);
+        let node = crate::allocation_size::allocation_size(std::mem::size_of::<OwnerNode>());
+        let group = crate::allocation_size::allocation_size(std::mem::size_of::<RequestNode>());
+        let cap = 2 * (header + node) + group;
+        let request = RequestMemoryBudget::new(cap);
+        let budget = ExecutionMemoryBudget::new(cap, Some(request.clone()));
+        let make = || ReclaimTestOwner {
+            evictions: Arc::new(AtomicUsize::new(0)),
+        };
+        let first = budget.try_register_reclaimable_owner(make).unwrap();
+        let second = budget.try_register_reclaimable_owner(make).unwrap();
+        assert_eq!(
+            budget.local_live_bytes(),
+            cap,
+            "two owners share exactly one charged request group"
+        );
+        {
+            let registry = request.reclaimable_evictors.lock().unwrap();
+            let node = &registry.head.as_ref().unwrap().node;
+            assert_eq!(node.members, 2);
+            assert!(node.next.is_none());
+        }
+        let weak_budget = Arc::downgrade(&budget);
+        drop(first);
+        assert_eq!(
+            request
+                .reclaimable_evictors
+                .lock()
+                .unwrap()
+                .head
+                .as_ref()
+                .unwrap()
+                .node
+                .members,
+            1
+        );
+        assert!(second.pin().is_some());
+        drop((second, budget));
+        assert!(weak_budget.upgrade().is_none());
+        assert!(request.reclaimable_evictors.lock().unwrap().head.is_none());
+        assert_eq!(request.live_bytes(), 0);
+    }
+
+    #[test]
+    fn request_scan_leaves_late_group_member_untouched() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        #[derive(Debug)]
+        struct Blocking {
+            entered: mpsc::SyncSender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl ReclaimableMemoryOwner for Blocking {
+            fn evict(&self) -> bool {
+                self.entered.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+                true
+            }
+        }
+        let request = RequestMemoryBudget::new(4096);
+        let budget = ExecutionMemoryBudget::new(4096, Some(request.clone()));
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let first = budget
+            .try_register_reclaimable_owner(|| Blocking {
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            })
+            .unwrap();
+        let required = ExecutionMemoryBudget::new(4096, Some(request.clone()));
+        let thread = thread::spawn(move || required.try_reserve(4096));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let evictions = Arc::new(AtomicUsize::new(0));
+        let late = budget
+            .try_register_reclaimable_owner(|| ReclaimTestOwner {
+                evictions: evictions.clone(),
+            })
+            .unwrap();
+        release_tx.send(()).unwrap();
+        assert!(thread.join().unwrap().is_err());
+        assert!(first.pin().is_none());
+        assert!(late.pin().is_some());
+        assert_eq!(
+            evictions.load(Ordering::SeqCst),
+            0,
+            "newer local ID was not in the request sweep"
+        );
+        drop((first, late, budget));
+        assert_eq!(request.live_bytes(), 0);
+    }
+
+    #[test]
+    fn request_scan_unwind_restores_other_groups_and_refunds() {
+        #[derive(Debug)]
+        struct Panics;
+        impl ReclaimableMemoryOwner for Panics {
+            fn evict(&self) -> bool {
+                panic!("sweep panic")
+            }
+        }
+        let request = RequestMemoryBudget::new(8192);
+        let sibling = ExecutionMemoryBudget::new(8192, Some(request.clone()));
+        let sibling_token = sibling
+            .try_register_reclaimable_owner(|| ReclaimTestOwner {
+                evictions: Arc::new(AtomicUsize::new(0)),
+            })
+            .unwrap();
+        let panicking = ExecutionMemoryBudget::new(8192, Some(request.clone()));
+        let panic_token = panicking.try_register_reclaimable_owner(|| Panics).unwrap();
+        let required = ExecutionMemoryBudget::new(8192, Some(request.clone()));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| required.try_reserve(8192)))
+                .is_err()
+        );
+        assert!(panic_token.pin().is_some());
+        assert!(sibling_token.pin().is_some());
+        assert!(!request.reclaimable_evictors.lock().unwrap().scanning);
+        drop((panic_token, sibling_token, panicking, sibling, required));
+        assert!(request.reclaimable_evictors.lock().unwrap().head.is_none());
+        assert_eq!(request.live_bytes(), 0);
+    }
+
+    #[test]
+    fn owner_destructor_unwind_refunds_group_membership() {
+        #[derive(Debug)]
+        struct PanickingDrop;
+        impl ReclaimableMemoryOwner for PanickingDrop {
+            fn evict(&self) -> bool {
+                true
+            }
+        }
+        impl Drop for PanickingDrop {
+            fn drop(&mut self) {
+                panic!("owner drop panic");
+            }
+        }
+        let request = RequestMemoryBudget::new(4096);
+        let budget = ExecutionMemoryBudget::new(4096, Some(request.clone()));
+        let owner = budget
+            .try_register_reclaimable_owner(|| PanickingDrop)
+            .unwrap();
+        let required = ExecutionMemoryBudget::new(4096, Some(request.clone()));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| required.try_reserve(4096)))
+                .is_err()
+        );
+        assert!(owner.pin().is_none());
+        assert!(request.reclaimable_evictors.lock().unwrap().head.is_none());
+        assert_eq!(budget.local_live_bytes(), 0);
+        drop((owner, budget, required));
+        assert_eq!(request.live_bytes(), 0);
+    }
+
+    #[test]
+    fn declined_owners_are_visited_once_per_sweep() {
+        #[derive(Debug)]
+        struct Declines(Arc<AtomicUsize>);
+        impl ReclaimableMemoryOwner for Declines {
+            fn evict(&self) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+        }
+        let budget = ExecutionMemoryBudget::new(1 << 20, None);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let owners: Vec<_> = (0..8)
+            .map(|_| {
+                budget
+                    .try_register_reclaimable_owner(|| Declines(attempts.clone()))
+                    .unwrap()
+            })
+            .collect();
+        budget.evict_reclaimable();
+        assert_eq!(attempts.load(Ordering::SeqCst), 8);
+        assert_eq!(budget.reclaimable_evictors.lock().unwrap().scan_visits, 24);
+        budget.evict_reclaimable();
+        assert_eq!(attempts.load(Ordering::SeqCst), 16);
+        drop(owners);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn pressure_scans_visit_each_node_linearly() {
+        for n in [8, 256] {
+            let local = ExecutionMemoryBudget::new(1 << 22, None);
+            let owners: Vec<_> = (0..n)
+                .map(|_| {
+                    local
+                        .try_register_reclaimable_owner(|| ReclaimTestOwner {
+                            evictions: Arc::new(AtomicUsize::new(0)),
+                        })
+                        .unwrap()
+                })
+                .collect();
+            let pins: Vec<_> = owners.iter().map(|owner| owner.pin().unwrap()).collect();
+            local.evict_reclaimable();
+            assert_eq!(
+                local.reclaimable_evictors.lock().unwrap().scan_visits,
+                3 * n,
+                "local pinned scan"
+            );
+            drop(pins);
+            local.reclaimable_evictors.lock().unwrap().scan_visits = 0;
+            local.evict_reclaimable();
+            assert_eq!(
+                local.reclaimable_evictors.lock().unwrap().scan_visits,
+                2 * n,
+                "local successful scan"
+            );
+            drop(owners);
+            assert_eq!(local.local_live_bytes(), 0);
+
+            let request = RequestMemoryBudget::new(1 << 22);
+            let budgets: Vec<_> = (0..n)
+                .map(|_| ExecutionMemoryBudget::new(1 << 22, Some(request.clone())))
+                .collect();
+            let owners: Vec<_> = budgets
+                .iter()
+                .map(|budget| {
+                    let owner = budget
+                        .try_register_reclaimable_owner(|| ReclaimTestOwner {
+                            evictions: Arc::new(AtomicUsize::new(0)),
+                        })
+                        .unwrap();
+                    budget.reclaim_unused_credit();
+                    owner
+                })
+                .collect();
+            let pins: Vec<_> = owners.iter().map(|owner| owner.pin().unwrap()).collect();
+            request.evict_reclaimable();
+            assert_eq!(
+                request.reclaimable_evictors.lock().unwrap().scan_visits,
+                3 * n,
+                "request pinned scan"
+            );
+            drop(pins);
+            request.reclaimable_evictors.lock().unwrap().scan_visits = 0;
+            request.evict_reclaimable();
+            assert_eq!(
+                request.reclaimable_evictors.lock().unwrap().scan_visits,
+                2 * n,
+                "request successful scan"
+            );
+            drop((owners, budgets));
+            assert_eq!(request.live_bytes(), 0);
+
+            let request = RequestMemoryBudget::new(1 << 22);
+            let shared_local = ExecutionMemoryBudget::new(1 << 22, Some(request.clone()));
+            let owners: Vec<_> = (0..n)
+                .map(|_| {
+                    shared_local
+                        .try_register_reclaimable_owner(|| ReclaimTestOwner {
+                            evictions: Arc::new(AtomicUsize::new(0)),
+                        })
+                        .unwrap()
+                })
+                .collect();
+            request.evict_reclaimable();
+            assert_eq!(
+                request.reclaimable_evictors.lock().unwrap().scan_visits,
+                2,
+                "one shared-budget request group"
+            );
+            assert_eq!(
+                shared_local
+                    .reclaimable_evictors
+                    .lock()
+                    .unwrap()
+                    .scan_visits,
+                2 * n,
+                "each local member scanned once"
+            );
+            drop((owners, shared_local));
+            assert_eq!(request.live_bytes(), 0);
+        }
+    }
+
+    #[test]
     fn parses_limits() {
         assert_eq!(parse_limit_bytes("LIMIT", None, 17).unwrap(), 17);
         assert_eq!(
@@ -757,6 +2339,60 @@ mod tests {
         drop(outer_rows);
         assert_eq!(budget.local_live_bytes(), resident.bytes());
         assert_eq!(budget.local_peak_bytes(), 100);
+    }
+
+    #[test]
+    #[hardwon(
+        "#15808: request pressure must evict every optional owner during selector scoped peaks"
+    )]
+    fn request_pressure_evicts_multiple_optional_owners_during_scoped_peak() {
+        #[derive(Debug)]
+        struct OptionalOwner {
+            retained: Mutex<Option<MemoryReservation>>,
+            calls: AtomicUsize,
+        }
+        impl MemoryPressureEvictor for OptionalOwner {
+            fn evict(&self) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.retained.lock().unwrap().take();
+            }
+        }
+        let request = RequestMemoryBudget::new(100);
+        let owners = [40, 40].map(|bytes| {
+            let budget = ExecutionMemoryBudget::new(100, Some(request.clone()));
+            Arc::new(OptionalOwner {
+                retained: Mutex::new(Some(budget.try_reserve_optional(bytes).unwrap())),
+                calls: AtomicUsize::new(0),
+            })
+        });
+        for owner in &owners {
+            let evictor: Arc<dyn MemoryPressureEvictor> = owner.clone();
+            // Preserve the existing UnitBuffers entry point and deduplicate it.
+            request.set_evictor(Arc::downgrade(&evictor));
+            request.register_evictor(Arc::downgrade(&evictor));
+        }
+        assert_eq!(request.live_bytes(), 80);
+        assert_eq!(request.peak_bytes(), 80);
+        let required = ExecutionMemoryBudget::new(100, Some(request.clone()));
+        let peak = required.begin_scope_peak();
+        let rows = required
+            .try_reserve(90)
+            .expect("both optional owners release");
+        for owner in &owners {
+            assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
+            assert!(owner.retained.lock().unwrap().is_none());
+        }
+        assert_eq!(request.live_bytes(), 90);
+        assert_eq!(request.peak_bytes(), 90);
+        assert_eq!(peak.additional_bytes(), 90);
+        drop(rows);
+        assert_eq!(request.live_bytes(), 0);
+        drop(owners);
+        request.evict_optional();
+        assert!(
+            request.evictors.lock().unwrap().is_empty(),
+            "dead owners are pruned"
+        );
     }
 
     #[test]

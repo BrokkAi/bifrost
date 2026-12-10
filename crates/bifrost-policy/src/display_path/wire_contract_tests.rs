@@ -1,10 +1,9 @@
 use super::*;
-use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
-use brokk_bifrost_analysis::analyzer::Language;
 use brokk_bifrost_analysis::analyzer::semantic::{
     DeclarationLocator, DeclarationSegment, DeclarationSegmentKind, SemanticLanguage, SemanticRole,
-    SourceAnchor, SourcePosition, SourceSpan, WorkspaceMountId,
+    SourceAnchor, SourcePosition, SourceSpan, WorkspaceMountId, WorkspaceRelativePath,
 };
+use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language};
 
 #[test]
 fn absent_display_path_serializes_as_json_null() {

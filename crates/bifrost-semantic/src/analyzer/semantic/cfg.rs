@@ -1,4 +1,7 @@
 //! Private iterative construction mechanics for procedure-local CFGs.
+pub use brokk_bifrost_semantic_api::analyzer::semantic::cfg::{
+    CleanupRegionId, CompletionKind, ScopeCleanupAction,
+};
 
 use crate::analyzer::semantic::ir::{
     CleanupActionCursor, CleanupActionEntry, CleanupAnchor, CleanupAnchorPurpose,
@@ -31,11 +34,12 @@ use crate::analyzer::semantic::ControlEdge;
 
 use crate::analyzer::semantic::ControlEdgeKind;
 
+#[cfg(test)]
 use crate::analyzer::semantic::DropBehavior;
 
 use crate::analyzer::semantic::DropFact;
 
-use crate::analyzer::semantic::Evidence;
+use crate::analyzer::semantic::{Evidence, EvidenceCompleteness, ProofStatus, SourceMappingKind};
 
 use crate::analyzer::semantic::EvidenceId;
 
@@ -96,6 +100,40 @@ use crate::analyzer::semantic::ValueFlowKind;
 
 use crate::analyzer::semantic::ValueId;
 
+use crate::analyzer::semantic::construction_memory;
+
+use super::construction_memory::ConstructionReservation;
+use brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded;
+
+/// Why one builder census call or scratch admission stopped construction.
+/// A refused row census is the resident-lane stop; a refused execution-memory
+/// reservation is the typed memory stop. Neither is ever retried or followed
+/// by a fallback (#9440 H-rules).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuilderAdmissionError {
+    Rows(SemanticBudgetExceeded),
+    Memory(MemoryBudgetExceeded),
+    /// A procedure-local index cannot be represented in its stored width.
+    IndexOverflow(&'static str),
+}
+
+impl brokk_bifrost_core::analyzer::reuse_verdict::CarriesReuseVerdict for BuilderAdmissionError {
+    fn reuse_verdict(&self) -> brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict {
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        match self {
+            Self::Memory(error) => error.reuse_verdict(),
+            Self::Rows(_) => ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal),
+            Self::IndexOverflow(_) => ReuseVerdict::ExecutionDependent(ExecutionCause::Other),
+        }
+    }
+}
+
+impl From<SemanticBudgetExceeded> for BuilderAdmissionError {
+    fn from(error: SemanticBudgetExceeded) -> Self {
+        Self::Rows(error)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PendingPoint {
     events: Vec<SemanticEvent>,
@@ -134,10 +172,35 @@ pub struct ProcedureCfgBuilder {
     >,
     lifetime_coverage: HashSet<(ProgramPointId, CleanupChainNodeId)>,
     cleanup_plans: HashMap<CleanupPlanKey, ProgramPointId>,
+    /// Incoming-edge summary per target point: count and first source/kind.
+    /// Maintained in `add_point`/`add_edge` so sole-predecessor checks are
+    /// O(1) without hashing every edge.
+    predecessors: Vec<(u32, Option<(ProgramPointId, ControlEdgeKind)>)>,
     budget_snapshot: SemanticBudget,
+    /// Scratch bytes reserved from the request's execution memory: what dies
+    /// at `finish_with_work`. Grows as the builder grows; released at finish.
+    scratch_memory: ConstructionReservation,
+    /// Parts bytes reserved from the request's execution memory: what moves
+    /// into the artifact. Travels with the parts through validation and
+    /// publication; released only after the retention charge (H1) or resized
+    /// in place when retention refuses (H3).
+    parts_memory: ConstructionReservation,
+    /// Scratch bytes of the pending event vectors, which the capacity
+    /// recompute cannot read in O(1).
+    extra_scratch_bytes: u64,
+    event_scratch_bytes: u64,
+    /// Backing arrays of the per-key gap lookup lists.
+    gap_index_bytes: u64,
+    /// Heap backing for labels owned by the live scope frames.
+    scope_label_bytes: u64,
+    /// One file lowering's shared accumulator; `None` when the budget carries
+    /// no execution memory (parse-time and test producers).
+    lowering_memory:
+        Option<std::sync::Arc<std::sync::Mutex<crate::analyzer::semantic::LoweringMemory>>>,
     #[doc(hidden)]
     pub prospective_work: SemanticWork,
     traversal_work: SemanticWork,
+    semantics_sealed: bool,
 }
 
 #[doc(hidden)]
@@ -146,9 +209,12 @@ pub fn resolve_abrupt_throw(
     scope: ScopeFrameId,
     value: ValueId,
     catch_binders: &HashMap<ProgramPointId, ValueId>,
-) -> Option<(CompletionRoute, Option<SemanticEffect>)> {
-    let route =
-        builder.resolve_completion(scope, &CompletionRequest::new(CompletionKind::Throw, None))?;
+) -> Result<Option<(CompletionRoute, Option<SemanticEffect>)>, BuilderAdmissionError> {
+    let Some(route) =
+        builder.resolve_completion(scope, &CompletionRequest::new(CompletionKind::Throw, None))?
+    else {
+        return Ok(None);
+    };
     let effect = catch_binders
         .get(&route.destination().target())
         .copied()
@@ -157,14 +223,14 @@ pub fn resolve_abrupt_throw(
             source: value,
             target,
         });
-    Some((route, effect))
+    Ok(Some((route, effect)))
 }
 
 impl ProcedureCfgBuilder {
     pub(crate) fn new(
         mut parts: ProcedureSemanticsParts,
         budget: &SemanticBudget,
-    ) -> Result<Self, SemanticBudgetExceeded> {
+    ) -> Result<Self, BuilderAdmissionError> {
         assert!(
             parts.points.is_empty()
                 && parts.blocks.is_empty()
@@ -199,7 +265,7 @@ impl ProcedureCfgBuilder {
         });
         budget.check_admission(prospective_work)?;
         parts.points.clear();
-        Ok(Self {
+        let mut builder = Self {
             parts,
             points: Vec::new(),
             scopes: Vec::new(),
@@ -215,10 +281,169 @@ impl ProcedureCfgBuilder {
             gaps_by_point_capability: HashMap::default(),
             lifetime_coverage: HashSet::default(),
             cleanup_plans: HashMap::default(),
+            predecessors: Vec::new(),
             budget_snapshot: budget.clone(),
+            scratch_memory: ConstructionReservation::tracked(
+                budget.execution_memory(),
+                budget.lowering_memory().cloned(),
+            ),
+            parts_memory: ConstructionReservation::tracked(
+                budget.execution_memory(),
+                budget.lowering_memory().cloned(),
+            ),
+            extra_scratch_bytes: 0,
+            event_scratch_bytes: 0,
+            gap_index_bytes: 0,
+            scope_label_bytes: 0,
+            lowering_memory: budget.lowering_memory().cloned(),
             prospective_work,
             traversal_work: SemanticWork::default(),
-        })
+            semantics_sealed: false,
+        };
+        // The construction parts the session was started with are already
+        // retained rows of the prospective census.
+        builder.grow_parts(construction_memory::parts_census_bytes(
+            builder.prospective_work,
+        ))?;
+        Ok(builder)
+    }
+
+    /// Record a refused execution-memory reservation as the budget's stop and
+    /// return the typed memory error. A refused reservation is never retried
+    /// and never falls back to a cheaper path.
+    fn memory_stop(&self, error: MemoryBudgetExceeded) -> BuilderAdmissionError {
+        let failure = BuilderAdmissionError::Memory(error);
+        // dual-write: failure
+        brokk_bifrost_core::analyzer::carried_context::mark_budget_refusal();
+        failure
+    }
+
+    /// Grow the parts reservation by `delta` computed construction bytes.
+    fn grow_parts(&mut self, delta: u64) -> Result<(), BuilderAdmissionError> {
+        let delta = usize::try_from(delta).unwrap_or(usize::MAX);
+        if delta == 0 {
+            return Ok(());
+        }
+        self.parts_memory
+            .reserve(delta)
+            .map_err(|error| self.memory_stop(error))?;
+        Ok(())
+    }
+
+    /// Grow the scratch reservation to the builder's current scratch
+    /// footprint, computed from each scratch collection's actual capacity
+    /// plus the counted event-vector bytes. Never shrinks mid-build: the
+    /// reservation tracks the builder's high-water scratch, and
+    /// `finish_with_work` releases it.
+    fn reconcile_scratch(&mut self) -> Result<(), BuilderAdmissionError> {
+        self.reserve_scratch_target(self.scratch_live_bytes())
+    }
+
+    fn reserve_scratch_target(&mut self, actual: u64) -> Result<(), BuilderAdmissionError> {
+        let held = self.scratch_memory.bytes() as u64;
+        if actual <= held {
+            return Ok(());
+        }
+        let delta = usize::try_from(actual - held).unwrap_or(usize::MAX);
+        self.scratch_memory
+            .reserve(delta)
+            .map_err(|error| self.memory_stop(error))?;
+        Ok(())
+    }
+
+    /// Live scratch bytes, O(1) per collection: every top-level scratch
+    /// vector and map is charged at its actual capacity unless its growth is
+    /// already included in `extra_scratch_bytes`.
+    fn scratch_live_bytes(&self) -> u64 {
+        let bytes = construction_memory::capacity_bytes(
+            std::mem::size_of::<PendingPoint>(),
+            self.points.capacity(),
+        ) + construction_memory::capacity_bytes(
+            std::mem::size_of::<ScopeFrame>(),
+            self.scopes.capacity(),
+        ) + construction_memory::capacity_bytes(
+            std::mem::size_of::<PendingCleanupScope>(),
+            self.cleanup_scopes.capacity(),
+        ) + construction_memory::capacity_bytes(
+            std::mem::size_of::<(u32, Option<(ProgramPointId, ControlEdgeKind)>)>(),
+            self.predecessors.capacity(),
+        ) + construction_memory::hash_capacity_bytes(
+            std::mem::size_of::<(CleanupRegionId, ScopeFrameId)>(),
+            self.region_scopes.capacity(),
+        ) + construction_memory::hash_capacity_bytes(
+            std::mem::size_of::<(CleanupKey, ProgramPointId)>(),
+            self.cleanup_specializations.capacity(),
+        ) + construction_memory::hash_capacity_bytes(
+            std::mem::size_of::<(
+                (
+                    ProgramPointId,
+                    crate::analyzer::semantic::SemanticCapability,
+                ),
+                Vec<usize>,
+            )>(),
+            self.gaps_by_point_capability.capacity(),
+        ) + construction_memory::hash_capacity_bytes(
+            std::mem::size_of::<(CleanupPlanKey, ProgramPointId)>(),
+            self.cleanup_plans.capacity(),
+        );
+        bytes
+            .saturating_add(self.extra_scratch_bytes)
+            .saturating_add(self.event_scratch_bytes)
+            .saturating_add(self.gap_index_bytes)
+            .saturating_add(self.scope_label_bytes)
+    }
+
+    /// Charge scratch bytes for `count` pending event-vector elements.
+    fn grow_event_scratch(&mut self, count: usize) -> Result<(), BuilderAdmissionError> {
+        self.event_scratch_bytes = self
+            .event_scratch_bytes
+            .saturating_add(construction_memory::event_element_bytes(count));
+        self.reconcile_scratch()
+    }
+
+    /// Grow the scratch reservation by an exact computed delta, for scratch
+    /// growth the capacity recompute cannot see before it is allocated.
+    fn grow_scratch_bytes(&mut self, bytes: u64) -> Result<(), BuilderAdmissionError> {
+        let target = self.scratch_live_bytes().saturating_add(bytes);
+        self.reserve_scratch_target(target)?;
+        self.extra_scratch_bytes = self.extra_scratch_bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    fn reserve_cleanup_finalization(
+        &mut self,
+    ) -> Result<ConstructionReservation, BuilderAdmissionError> {
+        let (parts, temporary) = self.cleanup_chains.membership_build_bytes();
+        self.grow_parts(parts as u64)?;
+        let mut scratch = ConstructionReservation::tracked(
+            self.budget_snapshot.execution_memory(),
+            self.lowering_memory.clone(),
+        );
+        scratch
+            .reserve(temporary)
+            .map_err(|error| self.memory_stop(error))?;
+        Ok(scratch)
+    }
+
+    fn record_cleanup_census(&mut self) -> Result<(), BuilderAdmissionError> {
+        let cleanup_census = SemanticWork {
+            nested_entries: self
+                .cleanup_chains
+                .node_count()
+                .saturating_add(self.cleanup_chains.projection_entries()),
+            ..SemanticWork::default()
+        };
+        // Node and projection storage was admitted before interning. Preserve
+        // the existing row check and telemetry here without reserving the
+        // same bytes for a second time at finalization.
+        let candidate = self
+            .prospective_work
+            .checked_add(cleanup_census)
+            .unwrap_or(SemanticWork::uniform(usize::MAX));
+        self.budget_snapshot.check_admission(candidate)?;
+        self.reconcile_scratch()?;
+        self.prospective_work = candidate;
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -230,7 +455,7 @@ impl ProcedureCfgBuilder {
     /// existing chain rows never refuse; callers admit the rows they retain.
     #[doc(hidden)]
     pub fn note_cleanup_construction_step(&mut self) {
-        self.cleanup_chains.construction_steps += 1;
+        self.cleanup_chains.note_construction_step();
     }
 
     /// Record one adapter-owned traversal step that is not otherwise
@@ -249,12 +474,63 @@ impl ProcedureCfgBuilder {
         });
     }
 
+    /// Admit the fresh procedure's provenance before allocating its rows.
+    pub(crate) fn initialize_provenance(
+        &mut self,
+        locator: &SemanticLocator,
+        source_locator: Option<SemanticLocator>,
+        source: SourceMappingId,
+        evidence: EvidenceId,
+    ) -> Result<(usize, usize), BuilderAdmissionError> {
+        assert!(self.parts.source_mappings.is_empty() && self.parts.evidence_rows.is_empty());
+        let count = 1 + usize::from(source_locator.is_some());
+        let mut work = SemanticWork {
+            source_mappings: count,
+            evidence: count,
+            nested_entries: count,
+            ..SemanticWork::default()
+        }
+        .conservative_add(locator_work(locator, 1));
+        if let Some(locator) = &source_locator {
+            work = work.conservative_add(locator_work(locator, 1));
+        }
+        self.reserve(work)?;
+        self.parts.source_mappings.push(SourceMapping {
+            id: source,
+            locator: locator.clone(),
+            kind: SourceMappingKind::Exact,
+            ast_identity: None,
+        });
+        self.parts.evidence_rows.push(Evidence {
+            id: evidence,
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            sources: Box::new([source]),
+        });
+        if let Some(locator) = source_locator {
+            let source = SourceMappingId::new(1);
+            self.parts.source_mappings.push(SourceMapping {
+                id: source,
+                locator,
+                kind: SourceMappingKind::Exact,
+                ast_identity: None,
+            });
+            self.parts.evidence_rows.push(Evidence {
+                id: EvidenceId::new(1),
+                proof: ProofStatus::Proven,
+                completeness: EvidenceCompleteness::Complete,
+                sources: Box::new([source]),
+            });
+        }
+        Ok((count, count))
+    }
+
     pub(crate) fn add_source_mapping(
         &mut self,
         mapping: SourceMapping,
-    ) -> Result<SourceMappingId, SemanticBudgetExceeded> {
+    ) -> Result<SourceMappingId, BuilderAdmissionError> {
         let id = SourceMappingId::try_from_index(self.parts.source_mappings.len())
-            .expect("source-mapping count is bounded by the u32 semantic budget");
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("source-mapping"))?;
         assert_eq!(mapping.id, id, "source mappings must use dense builder IDs");
         self.reserve(SemanticWork::conservative_add(
             SemanticWork {
@@ -330,6 +606,28 @@ impl ProcedureCfgBuilder {
         &self.parts.memory_locations[id.index()]
     }
 
+    pub(crate) fn set_memory_location_value_copy(
+        &mut self,
+        id: MemoryLocationId,
+        value_copy: crate::analyzer::semantic::MemoryValueCopy,
+    ) {
+        assert!(!self.semantics_sealed, "cannot change a sealed procedure");
+        let location = &mut self.parts.memory_locations[id.index()];
+        assert!(matches!(
+            location.kind,
+            MemoryLocationKind::LexicalCell { .. }
+        ));
+        assert_eq!(
+            location.value_copy,
+            crate::analyzer::semantic::MemoryValueCopy::Unknown
+        );
+        assert_ne!(
+            value_copy,
+            crate::analyzer::semantic::MemoryValueCopy::Unknown
+        );
+        location.value_copy = value_copy;
+    }
+
     /// Event insertion position retained by a deferred obligation publisher.
     pub fn point_event_count(&self, point: ProgramPointId) -> usize {
         self.points[point.index()].events.len()
@@ -355,6 +653,134 @@ impl ProcedureCfgBuilder {
     /// Raw obligations retained so far, before final block derivation.
     pub fn gaps(&self) -> &[SemanticGap] {
         &self.parts.gaps
+    }
+
+    /// Values with an intrinsic identity, producer, or explicit value gap.
+    /// Call only after lowering has finished scheduling the procedure.
+    #[doc(hidden)]
+    pub fn produced_or_gapped_values(&self) -> HashSet<ValueId> {
+        use crate::analyzer::semantic::{SemanticGapSubject, SemanticValueKind};
+        let mut values = HashSet::default();
+        for value in &self.parts.values {
+            if !matches!(
+                value.kind,
+                SemanticValueKind::Temporary | SemanticValueKind::Callable
+            ) {
+                values.insert(value.id);
+            }
+        }
+        for call in &self.parts.call_sites {
+            values.extend(call.result);
+            values.extend(call.normal_results.iter().copied());
+            values.extend(call.thrown);
+        }
+        values.extend(
+            self.parts
+                .allocations
+                .iter()
+                .map(|allocation| allocation.result),
+        );
+        for gap in &self.parts.gaps {
+            if let SemanticGapSubject::Value(value) = gap.subject {
+                values.insert(value);
+            }
+        }
+        for point in &self.points {
+            for event in &point.events {
+                match event.effect {
+                    SemanticEffect::Assignment { target, value } if target != value => {
+                        values.insert(target);
+                    }
+                    SemanticEffect::ValueFlow { target, source, .. } if target != source => {
+                        values.insert(target);
+                    }
+                    SemanticEffect::MemoryLoad { result, .. }
+                    | SemanticEffect::CallableCreation { result, .. }
+                    | SemanticEffect::CallableReference { result, .. } => {
+                        values.insert(result);
+                    }
+                    SemanticEffect::AsyncResume {
+                        result: Some(result),
+                        ..
+                    } => {
+                        values.insert(result);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        values
+    }
+
+    /// Find values depending on an unproduced temporary through value copies.
+    #[doc(hidden)]
+    pub fn values_depending_on_unproduced(
+        &self,
+        entry: ProgramPointId,
+    ) -> (HashSet<ValueId>, Vec<bool>) {
+        use crate::analyzer::semantic::SemanticValueKind;
+        let mut outgoing = vec![Vec::new(); self.points.len()];
+        for edge in &self.parts.control_edges {
+            outgoing[edge.source_point.index()].push(edge.target_point.index());
+        }
+        let mut reachable = vec![false; self.points.len()];
+        let mut work = vec![entry.index()];
+        reachable[entry.index()] = true;
+        while let Some(point) = work.pop() {
+            for &next in &outgoing[point] {
+                if !reachable[next] {
+                    reachable[next] = true;
+                    work.push(next);
+                }
+            }
+        }
+        let defined = self.produced_or_gapped_values();
+        let mut dependents: HashMap<ValueId, Vec<ValueId>> = HashMap::default();
+        for (point, is_reachable) in self.points.iter().zip(&reachable) {
+            if !is_reachable {
+                continue;
+            }
+            for event in &point.events {
+                match event.effect {
+                    SemanticEffect::Assignment { target, value }
+                        if target != value
+                            && !self.parts.values[target.index()].kind.is_binding() =>
+                    {
+                        dependents.entry(value).or_default().push(target);
+                    }
+                    SemanticEffect::ValueFlow { source, target, .. }
+                        if source != target
+                            && !self.parts.values[target.index()].kind.is_binding() =>
+                    {
+                        dependents.entry(source).or_default().push(target);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut missing: HashSet<ValueId> = self
+            .parts
+            .values
+            .iter()
+            .filter(|value| {
+                matches!(
+                    value.kind,
+                    SemanticValueKind::Temporary | SemanticValueKind::Callable
+                ) && !defined.contains(&value.id)
+            })
+            .map(|value| value.id)
+            .collect();
+        let mut stack: Vec<ValueId> = missing.iter().copied().collect();
+        while let Some(value) = stack.pop() {
+            if let Some(targets) = dependents.get(&value) {
+                for &target in targets {
+                    if missing.insert(target) {
+                        stack.push(target);
+                    }
+                }
+            }
+        }
+        (missing, reachable)
     }
 
     /// Index writes in one pass over the pending graph.
@@ -396,7 +822,7 @@ impl ProcedureCfgBuilder {
         point: ProgramPointId,
         subject: crate::analyzer::semantic::SemanticGapSubject,
         capability: crate::analyzer::semantic::SemanticCapability,
-    ) -> Result<bool, SemanticBudgetExceeded> {
+    ) -> Result<bool, BuilderAdmissionError> {
         use crate::analyzer::semantic::SemanticGapSubject;
         let gaps = self.gaps_by_point_capability.get(&(point, capability));
         if gaps.is_some_and(|indices| {
@@ -420,10 +846,22 @@ impl ProcedureCfgBuilder {
         }) {
             return Ok(false);
         }
-        self.reserve(SemanticWork {
-            nested_entries: self.cleanup_chains.pending_membership_entries(),
-            ..SemanticWork::default()
-        })?;
+        let membership_work = self.cleanup_chains.pending_membership_entries();
+        if membership_work != 0 {
+            let candidate = self
+                .prospective_work
+                .checked_add(SemanticWork {
+                    nested_entries: membership_work,
+                    ..SemanticWork::default()
+                })
+                .unwrap_or(SemanticWork::uniform(usize::MAX));
+            self.budget_snapshot.check_admission(candidate)?;
+            let (arrays, scratch) = self.cleanup_chains.membership_build_bytes();
+            // This early membership is builder-local, even though the final
+            // arena later builds its own retained membership arrays.
+            self.grow_scratch_bytes(arrays.saturating_add(scratch) as u64)?;
+            self.prospective_work = candidate;
+        }
         // Reserving borrows the builder mutably, so the key is read again.
         Ok(self.gaps_by_point_capability[&(point, capability)]
             .iter()
@@ -453,7 +891,18 @@ impl ProcedureCfgBuilder {
         self.source_mapping(value.source)
     }
 
-    pub(crate) fn add_loop_site(&mut self, site: LoopSite) -> Result<(), SemanticBudgetExceeded> {
+    /// The source mapping and evidence one registered value was created with.
+    #[doc(hidden)]
+    pub fn value_provenance(&self, id: ValueId) -> (SourceMappingId, EvidenceId) {
+        let value = self
+            .parts
+            .values
+            .get(id.index())
+            .expect("a registered builder value exists");
+        (value.source, value.evidence)
+    }
+
+    pub(crate) fn add_loop_site(&mut self, site: LoopSite) -> Result<(), BuilderAdmissionError> {
         assert!(
             site.header.index() < self.points.len() && site.body.index() < self.points.len(),
             "loop site points exist"
@@ -473,7 +922,7 @@ impl ProcedureCfgBuilder {
     pub(crate) fn add_statement_entry(
         &mut self,
         site: StatementEntrySite,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         assert!(
             site.point.index() < self.points.len(),
             "statement entry point exists"
@@ -493,7 +942,7 @@ impl ProcedureCfgBuilder {
     pub(crate) fn add_program_point_source(
         &mut self,
         site: ProgramPointSourceSite,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         assert!(
             site.point.index() < self.points.len(),
             "source point exists"
@@ -513,9 +962,9 @@ impl ProcedureCfgBuilder {
     pub(crate) fn add_evidence(
         &mut self,
         evidence: Evidence,
-    ) -> Result<EvidenceId, SemanticBudgetExceeded> {
+    ) -> Result<EvidenceId, BuilderAdmissionError> {
         let id = EvidenceId::try_from_index(self.parts.evidence_rows.len())
-            .expect("evidence count is bounded by the u32 semantic budget");
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("evidence"))?;
         assert_eq!(evidence.id, id, "evidence rows must use dense builder IDs");
         self.reserve(SemanticWork {
             evidence: 1,
@@ -574,9 +1023,9 @@ impl ProcedureCfgBuilder {
     pub(crate) fn add_gap(
         &mut self,
         gap: SemanticGap,
-    ) -> Result<crate::analyzer::semantic::SemanticGapId, SemanticBudgetExceeded> {
+    ) -> Result<crate::analyzer::semantic::SemanticGapId, BuilderAdmissionError> {
         let id = crate::analyzer::semantic::SemanticGapId::try_from_index(self.parts.gaps.len())
-            .expect("gap count is bounded by the u32 semantic budget");
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("gap"))?;
         assert_eq!(gap.id, id, "gaps must use dense builder IDs");
         self.reserve(SemanticWork {
             gaps: 1,
@@ -584,20 +1033,52 @@ impl ProcedureCfgBuilder {
             ..SemanticWork::default()
         })?;
         let key = (gap.point, gap.capability);
+        let (len, capacity) = self
+            .gaps_by_point_capability
+            .get(&key)
+            .map_or((0, 0), |rows| (rows.len(), rows.capacity()));
+        let target = self
+            .scratch_live_bytes()
+            .saturating_add(construction_memory::hash_growth_bytes(
+                std::mem::size_of::<(
+                    (
+                        ProgramPointId,
+                        crate::analyzer::semantic::SemanticCapability,
+                    ),
+                    Vec<usize>,
+                )>(),
+                self.gaps_by_point_capability.len(),
+                self.gaps_by_point_capability.capacity(),
+                usize::from(!self.gaps_by_point_capability.contains_key(&key)),
+            ))
+            .saturating_add(construction_memory::vector_growth_bytes(
+                std::mem::size_of::<usize>(),
+                len,
+                capacity,
+            ));
+        self.reserve_scratch_target(target)?;
         self.parts.gaps.push(gap);
-        self.gaps_by_point_capability
-            .entry(key)
-            .or_default()
-            .push(id.index());
+        let rows = self.gaps_by_point_capability.entry(key).or_default();
+        rows.push(id.index());
+        self.gap_index_bytes = self
+            .gap_index_bytes
+            .saturating_sub(construction_memory::capacity_bytes(
+                std::mem::size_of::<usize>(),
+                capacity,
+            ))
+            .saturating_add(construction_memory::capacity_bytes(
+                std::mem::size_of::<usize>(),
+                rows.capacity(),
+            ));
         Ok(id)
     }
 
     pub(crate) fn add_value(
         &mut self,
         value: SemanticValue,
-    ) -> Result<crate::analyzer::semantic::ValueId, SemanticBudgetExceeded> {
+    ) -> Result<crate::analyzer::semantic::ValueId, BuilderAdmissionError> {
         let id = crate::analyzer::semantic::ValueId::try_from_index(self.parts.values.len())
-            .expect("value count is bounded by the u32 semantic budget");
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("value"))?;
         assert_eq!(value.id, id, "values must use dense builder IDs");
         let owned_text_bytes = match &value.kind {
             crate::analyzer::semantic::SemanticValueKind::LanguageDefined(name) => name.len(),
@@ -646,9 +1127,9 @@ impl ProcedureCfgBuilder {
     pub(crate) fn add_allocation(
         &mut self,
         allocation: AllocationSite,
-    ) -> Result<AllocationId, SemanticBudgetExceeded> {
+    ) -> Result<AllocationId, BuilderAdmissionError> {
         let id = AllocationId::try_from_index(self.parts.allocations.len())
-            .expect("allocation count is bounded by the u32 semantic budget");
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("allocation"))?;
         assert_eq!(allocation.id, id, "allocations must use dense builder IDs");
         let owned_text_bytes = match &allocation.kind {
             AllocationKind::LanguageDefined(name) => name.len(),
@@ -671,9 +1152,9 @@ impl ProcedureCfgBuilder {
     pub(crate) fn add_memory_location(
         &mut self,
         location: MemoryLocation,
-    ) -> Result<MemoryLocationId, SemanticBudgetExceeded> {
+    ) -> Result<MemoryLocationId, BuilderAdmissionError> {
         let id = MemoryLocationId::try_from_index(self.parts.memory_locations.len())
-            .expect("memory-location count is bounded by the u32 semantic budget");
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("memory-location"))?;
         assert_eq!(
             location.id, id,
             "memory locations must use dense builder IDs"
@@ -705,9 +1186,9 @@ impl ProcedureCfgBuilder {
     pub(crate) fn add_capture(
         &mut self,
         capture: CaptureBinding,
-    ) -> Result<CaptureId, SemanticBudgetExceeded> {
+    ) -> Result<CaptureId, BuilderAdmissionError> {
         let id = CaptureId::try_from_index(self.parts.captures.len())
-            .expect("capture count is bounded by the u32 semantic budget");
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("capture"))?;
         assert_eq!(capture.id, id, "captures must use dense builder IDs");
         let owned_text_bytes = match &capture.mode {
             CaptureMode::LanguageDefined(name) => name.len(),
@@ -727,12 +1208,89 @@ impl ProcedureCfgBuilder {
         Ok(id)
     }
 
+    pub(crate) fn certify_indexed_write(
+        &mut self,
+        location: crate::analyzer::semantic::MemoryLocationId,
+        allocation: crate::analyzer::semantic::AllocationId,
+        index: u32,
+    ) -> Result<(), crate::analyzer::semantic::lowering::ProcedureLoweringError> {
+        use crate::analyzer::semantic::lowering::ProcedureLoweringError;
+        let location_row = self
+            .parts
+            .memory_locations
+            .get(location.index())
+            .ok_or_else(|| {
+                ProcedureLoweringError::Invalid("missing indexed write location".into())
+            })?;
+        let allocation_row = self
+            .parts
+            .allocations
+            .get(allocation.index())
+            .ok_or_else(|| {
+                ProcedureLoweringError::Invalid("missing indexed write allocation".into())
+            })?;
+        let cert = crate::analyzer::semantic::CertifiedIndexedWrite::try_new(
+            location_row,
+            allocation_row,
+            index,
+        )
+        .map_err(|reason| ProcedureLoweringError::Invalid(reason.into()))?;
+        if self
+            .parts
+            .certified_indexed_writes()
+            .binary_search_by_key(&location, |row| row.location())
+            .is_ok()
+        {
+            return Err(ProcedureLoweringError::Invalid(
+                "duplicate indexed write certificate".into(),
+            ));
+        }
+        self.reserve(SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        })?;
+        self.parts
+            .insert_certified_indexed_write(cert)
+            .map_err(|reason| ProcedureLoweringError::Invalid(reason.into()))?;
+        Ok(())
+    }
+
+    pub(crate) fn certify_call_site(
+        &mut self,
+        id: crate::analyzer::semantic::CallSiteId,
+        form: crate::analyzer::semantic::ClosedCallTransferForm,
+        allocation: crate::analyzer::semantic::AllocationId,
+        builtin: crate::analyzer::semantic::ClosedCallBuiltin,
+    ) -> Result<(), crate::analyzer::semantic::lowering::ProcedureLoweringError> {
+        use crate::analyzer::semantic::lowering::ProcedureLoweringError;
+        let invalid = |reason: &'static str| ProcedureLoweringError::Invalid(reason.into());
+        let call = self
+            .parts
+            .call_sites
+            .get(id.index())
+            .filter(|call| call.id == id)
+            .ok_or_else(|| invalid("missing call"))?;
+        let certificate =
+            crate::analyzer::semantic::ClosedCallTransfer::try_new(form, allocation, builtin, call)
+                .map_err(invalid)?;
+        // A certified call retains one sparse metadata row, charged like an
+        // indexed-write certificate so lowering and hydration share a limit.
+        self.reserve(SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        })?;
+        self.parts
+            .insert_certified_call(id, certificate)
+            .map_err(invalid)?;
+        Ok(())
+    }
+
     pub(crate) fn add_call_site(
         &mut self,
         call_site: SemanticCallSite,
-    ) -> Result<crate::analyzer::semantic::CallSiteId, SemanticBudgetExceeded> {
+    ) -> Result<crate::analyzer::semantic::CallSiteId, BuilderAdmissionError> {
         let id = crate::analyzer::semantic::CallSiteId::try_from_index(self.parts.call_sites.len())
-            .expect("call-site count is bounded by the u32 semantic budget");
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("call-site"))?;
         assert_eq!(call_site.id, id, "call sites must use dense builder IDs");
         let owned_text_bytes = call_site
             .arguments
@@ -781,7 +1339,7 @@ impl ProcedureCfgBuilder {
     pub fn add_call_receiver_type_fact(
         &mut self,
         fact: CallReceiverTypeFact,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         assert!(
             fact.call_site.index() < self.parts.call_sites.len(),
             "receiver type fact must follow its published call site"
@@ -809,9 +1367,9 @@ impl ProcedureCfgBuilder {
 
     /// Retain an inert syntax projection for selected declaration admission.
     #[doc(hidden)]
-    pub fn next_guarded_pattern_projection_ordinal(&self) -> u32 {
+    pub fn next_guarded_pattern_projection_ordinal(&self) -> Result<u32, BuilderAdmissionError> {
         u32::try_from(self.parts.guarded_pattern_projections.len())
-            .expect("guarded projection count is bounded by the semantic budget")
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("guarded projection"))
     }
 
     /// Retain an inert syntax projection for selected declaration admission.
@@ -819,7 +1377,7 @@ impl ProcedureCfgBuilder {
     pub fn add_guarded_pattern_projection(
         &mut self,
         candidate: crate::analyzer::semantic::GuardedPatternProjection,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         assert_eq!(
             candidate.ordinal as usize,
             self.parts.guarded_pattern_projections.len(),
@@ -851,9 +1409,9 @@ impl ProcedureCfgBuilder {
         events: Vec<SemanticEvent>,
         source: SourceMappingId,
         evidence: EvidenceId,
-    ) -> Result<ProgramPointId, SemanticBudgetExceeded> {
+    ) -> Result<ProgramPointId, BuilderAdmissionError> {
         let id = ProgramPointId::try_from_index(self.points.len())
-            .expect("program-point count is bounded by the u32 semantic budget");
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("program-point"))?;
         self.reserve(SemanticWork {
             program_points: 1,
             events: events.len(),
@@ -861,11 +1419,26 @@ impl ProcedureCfgBuilder {
             nested_entries: 2,
             ..SemanticWork::default()
         })?;
+        self.grow_event_scratch(events.len())?;
+        let target = self
+            .scratch_live_bytes()
+            .saturating_add(construction_memory::vector_growth_bytes(
+                std::mem::size_of::<PendingPoint>(),
+                self.points.len(),
+                self.points.capacity(),
+            ))
+            .saturating_add(construction_memory::vector_growth_bytes(
+                std::mem::size_of::<(u32, Option<(ProgramPointId, ControlEdgeKind)>)>(),
+                self.predecessors.len(),
+                self.predecessors.capacity(),
+            ));
+        self.reserve_scratch_target(target)?;
         self.points.push(PendingPoint {
             events,
             source,
             evidence,
         });
+        self.predecessors.push((0, None));
         Ok(id)
     }
 
@@ -894,12 +1467,13 @@ impl ProcedureCfgBuilder {
         &mut self,
         point: ProgramPointId,
         event: SemanticEvent,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         assert!(point.index() < self.points.len(), "event point must exist");
         self.reserve(SemanticWork {
             events: 1,
             ..SemanticWork::default()
         })?;
+        self.grow_event_scratch(1)?;
         self.points[point.index()].events.push(event);
         Ok(())
     }
@@ -914,9 +1488,9 @@ impl ProcedureCfgBuilder {
     pub(crate) fn add_guard_fact(
         &mut self,
         guard: GuardFactParts,
-    ) -> Result<GuardId, SemanticBudgetExceeded> {
+    ) -> Result<GuardId, BuilderAdmissionError> {
         let id = GuardId::try_from_index(self.parts.guard_facts.len())
-            .expect("guard count is bounded by the u32 semantic budget");
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("guard"))?;
         assert_eq!(guard.id, id, "guard facts must use dense builder IDs");
         assert!(
             guard.point.index() < self.points.len(),
@@ -933,9 +1507,9 @@ impl ProcedureCfgBuilder {
     pub(crate) fn add_switch_fact(
         &mut self,
         fact: SwitchFactParts,
-    ) -> Result<SwitchFactId, SemanticBudgetExceeded> {
+    ) -> Result<SwitchFactId, BuilderAdmissionError> {
         let id = SwitchFactId::try_from_index(self.parts.switch_facts.len())
-            .expect("switch-fact count is bounded by the u32 semantic budget");
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("switch-fact"))?;
         assert_eq!(fact.id, id, "switch facts must use dense builder IDs");
         assert!(
             fact.point.index() < self.points.len(),
@@ -949,15 +1523,60 @@ impl ProcedureCfgBuilder {
         Ok(id)
     }
 
-    pub(crate) fn add_edge(&mut self, edge: ControlEdge) -> Result<(), SemanticBudgetExceeded> {
+    pub(crate) fn add_edge(&mut self, edge: ControlEdge) -> Result<(), BuilderAdmissionError> {
         self.reserve(SemanticWork {
             control_edges: 1,
             // The reverse adjacency retains one procedure-local edge ID.
             nested_entries: 1,
             ..SemanticWork::default()
         })?;
+        let predecessor = self
+            .predecessors
+            .get_mut(edge.target_point.index())
+            .expect("control-edge target point exists");
+        if predecessor.0 == 0 {
+            predecessor.1 = Some((edge.source_point, edge.kind));
+        }
+        predecessor.0 = predecessor.0.saturating_add(1);
         self.parts.control_edges.push(edge);
         Ok(())
+    }
+
+    /// Assert that `point` is reached only by one specific edge.
+    ///
+    /// A lowerer uses this at construction to prove that a point it continues
+    /// normally is not a shared entry. This is an assertion, not a fallback:
+    /// the topology contract is the lowering's own claim, and a violation is a
+    /// producer bug. Issue #16466: a pattern-success point may continue
+    /// normally only while the pattern decision is its sole predecessor.
+    ///
+    /// This check must stay O(1) per call: it reads the point's recorded
+    /// predecessor slot and never walks `parts.control_edges`.
+    #[doc(hidden)]
+    pub fn assert_sole_predecessor(
+        &self,
+        point: ProgramPointId,
+        expected_source: ProgramPointId,
+        expected_kind: ControlEdgeKind,
+    ) {
+        let (count, first) = self
+            .predecessors
+            .get(point.index())
+            .copied()
+            .expect("asserted predecessor point exists");
+        assert_eq!(
+            count, 1,
+            "expected exactly one predecessor for {point:?}, got {count} (first {first:?})"
+        );
+        let (source, kind) = first.expect("a sole predecessor has a source and kind");
+        assert_eq!(
+            source, expected_source,
+            "the sole predecessor of {point:?} is not {expected_source:?}: {source:?}"
+        );
+        assert_eq!(
+            kind, expected_kind,
+            "the sole predecessor of {point:?} has the wrong kind: {kind:?}"
+        );
     }
 
     #[doc(hidden)]
@@ -965,15 +1584,21 @@ impl ProcedureCfgBuilder {
         &mut self,
         parent: Option<ScopeFrameId>,
         binding: ScopeBinding,
-    ) -> ScopeFrameId {
+    ) -> Result<ScopeFrameId, BuilderAdmissionError> {
         if let Some(parent) = parent {
             assert!(
                 parent.index() < self.scopes.len(),
                 "scope parent must already exist"
             );
         }
-        let id = ScopeFrameId::try_from_index(self.scopes.len());
-        let inherited = parent.and_then(|parent| self.capture_cleanup_scope(parent));
+        // Scope frames have no census lane (#9440 M1): the scope's bytes are
+        // charged to the execution reservation before the frame is allocated.
+        self.reconcile_scope_scratch(&binding)?;
+        let id = ScopeFrameId::try_from_index(self.scopes.len())?;
+        let inherited = match parent {
+            Some(parent) => self.capture_cleanup_scope(parent)?,
+            None => None,
+        };
         let region = match &binding {
             ScopeBinding::Cleanup { region } => Some(*region),
             _ => None,
@@ -1016,7 +1641,70 @@ impl ProcedureCfgBuilder {
             targets,
             labeled,
         });
-        id
+        Ok(id)
+    }
+
+    /// Reserve the scratch bytes of one new scope frame before it is
+    /// allocated: the frame, its pending cleanup scope, and its possible
+    /// region entry. Scope frames carry no census lane, so this is the only
+    /// charge they get (#9440 M1).
+    fn reconcile_scope_scratch(
+        &mut self,
+        binding: &ScopeBinding,
+    ) -> Result<(), BuilderAdmissionError> {
+        // A full Vec may allocate a new doubled backing while the old one is
+        // still live. A small Vec starts with at most four elements. Charge
+        // the whole new backing before either push, not one element after it.
+        let growth = |len: usize, capacity: usize, element: usize| {
+            if len < capacity {
+                0
+            } else {
+                construction_memory::capacity_bytes(element, capacity.saturating_mul(2).max(4))
+            }
+        };
+        let label_bytes = match binding {
+            ScopeBinding::Breakable {
+                label: Some(label), ..
+            }
+            | ScopeBinding::Loop {
+                label: Some(label), ..
+            } => construction_memory::capacity_bytes(1, label.len()),
+            _ => 0,
+        };
+        let mut target = self
+            .scratch_live_bytes()
+            .saturating_add(growth(
+                self.scopes.len(),
+                self.scopes.capacity(),
+                std::mem::size_of::<ScopeFrame>(),
+            ))
+            .saturating_add(growth(
+                self.cleanup_scopes.len(),
+                self.cleanup_scopes.capacity(),
+                std::mem::size_of::<PendingCleanupScope>(),
+            ))
+            .saturating_add(label_bytes);
+        if matches!(binding, ScopeBinding::Cleanup { .. })
+            && self.region_scopes.len() == self.region_scopes.capacity()
+        {
+            target = target.saturating_add(construction_memory::hash_capacity_bytes(
+                std::mem::size_of::<(CleanupRegionId, ScopeFrameId)>(),
+                self.region_scopes
+                    .capacity()
+                    .saturating_mul(2)
+                    .saturating_add(1)
+                    .max(3),
+            ));
+        }
+        let held = self.scratch_memory.bytes() as u64;
+        if target > held {
+            let delta = usize::try_from(target - held).unwrap_or(usize::MAX);
+            self.scratch_memory
+                .reserve(delta)
+                .map_err(|error| self.memory_stop(error))?;
+        }
+        self.scope_label_bytes = self.scope_label_bytes.saturating_add(label_bytes);
+        Ok(())
     }
 
     /// Append one ordered lifecycle action to a cleanup scope.
@@ -1026,7 +1714,7 @@ impl ProcedureCfgBuilder {
         &mut self,
         scope: ScopeFrameId,
         action: ScopeCleanupAction,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         self.register_scope_cleanup_entry(
             scope,
             CleanupActionEntry {
@@ -1040,7 +1728,7 @@ impl ProcedureCfgBuilder {
         &mut self,
         scope: ScopeFrameId,
         entry: CleanupActionEntry,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         assert!(
             matches!(
                 self.scopes[scope.index()].binding,
@@ -1053,10 +1741,34 @@ impl ProcedureCfgBuilder {
             ..SemanticWork::default()
         })?;
         #[cfg(debug_assertions)]
-        self.scope_cleanup_actions
-            .entry(scope)
-            .or_default()
-            .push(entry.clone());
+        {
+            let (len, capacity) = self
+                .scope_cleanup_actions
+                .get(&scope)
+                .map_or((0, 0), |actions| (actions.len(), actions.capacity()));
+            let map = if self.scope_cleanup_actions.contains_key(&scope) {
+                0
+            } else {
+                construction_memory::hash_growth_bytes(
+                    std::mem::size_of::<(ScopeFrameId, Vec<CleanupActionEntry>)>(),
+                    self.scope_cleanup_actions.len(),
+                    self.scope_cleanup_actions.capacity(),
+                    1,
+                )
+            };
+            let vector = construction_memory::vector_growth_bytes(
+                std::mem::size_of::<CleanupActionEntry>(),
+                len,
+                capacity,
+            );
+            self.grow_scratch_bytes(map.saturating_add(vector).saturating_add(
+                super::retained_weight::cleanup_action_clone_heap_bytes(&entry),
+            ))?;
+            self.scope_cleanup_actions
+                .entry(scope)
+                .or_default()
+                .push(entry.clone());
+        }
         self.cleanup_scopes[scope.index()].actions.push(entry);
         Ok(())
     }
@@ -1066,7 +1778,7 @@ impl ProcedureCfgBuilder {
         &mut self,
         scope: ScopeFrameId,
         owner: CleanupOwnerEntry,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         assert!(matches!(
             self.scopes[scope.index()].binding,
             ScopeBinding::Cleanup { .. }
@@ -1079,8 +1791,24 @@ impl ProcedureCfgBuilder {
         Ok(())
     }
 
+    fn intern_cleanup_node(
+        &mut self,
+        node: CleanupChainNode,
+    ) -> Result<CleanupChainNodeId, BuilderAdmissionError> {
+        if let Some((_, scratch)) = self.cleanup_chains.intern_growth_bytes(&node) {
+            let clone = super::retained_weight::cleanup_node_clone_heap_bytes(&node);
+            self.grow_scratch_bytes((scratch as u64).saturating_add(clone))?;
+        }
+        self.cleanup_chains.intern(node).map_err(|_| {
+            self.memory_stop(construction_memory::construction_overflow(usize::MAX, 1))
+        })
+    }
+
     /// Freeze this scope's pending buffer. Previously captured chunks never change.
-    fn capture_cleanup_scope(&mut self, scope: ScopeFrameId) -> Option<CleanupChainNodeId> {
+    fn capture_cleanup_scope(
+        &mut self,
+        scope: ScopeFrameId,
+    ) -> Result<Option<CleanupChainNodeId>, BuilderAdmissionError> {
         let pending = &mut self.cleanup_scopes[scope.index()];
         if pending.region.is_some()
             && (!pending.started || !pending.actions.is_empty() || !pending.owners.is_empty())
@@ -1095,10 +1823,18 @@ impl ProcedureCfgBuilder {
                 actions: std::mem::take(&mut pending.actions).into_boxed_slice(),
                 owners: std::mem::take(&mut pending.owners).into_boxed_slice(),
             };
-            pending.head = Some(self.cleanup_chains.intern(node));
+            // Scope capture has no node census of its own, so admit the
+            // prospective retained-node backing separately from the already
+            // counted action and owner rows.
+            if let Some((parts, _)) = self.cleanup_chains.intern_growth_bytes(&node) {
+                self.grow_parts(parts as u64)?;
+            }
+            let head = self.intern_cleanup_node(node)?;
+            let pending = &mut self.cleanup_scopes[scope.index()];
+            pending.head = Some(head);
             pending.started = true;
         }
-        pending.head
+        Ok(self.cleanup_scopes[scope.index()].head)
     }
 
     /// Capture the immutable cleanup path through `scope`, excluding `stop_before`.
@@ -1106,19 +1842,25 @@ impl ProcedureCfgBuilder {
         &mut self,
         scope: ScopeFrameId,
         stop_before: Option<ScopeFrameId>,
-    ) -> CleanupSegment {
-        let head = self.capture_cleanup_scope(scope);
-        let stop = stop_before.and_then(|stop| self.capture_cleanup_scope(stop));
-        CleanupSegment { head, stop }
+    ) -> Result<CleanupSegment, BuilderAdmissionError> {
+        let head = self.capture_cleanup_scope(scope)?;
+        let stop = match stop_before {
+            Some(stop) => self.capture_cleanup_scope(stop)?,
+            None => None,
+        };
+        Ok(CleanupSegment { head, stop })
     }
 
     /// Capture only the entries registered in this scope.
-    pub fn capture_local_cleanup_segment(&mut self, scope: ScopeFrameId) -> CleanupSegment {
-        let head = self.capture_cleanup_scope(scope);
-        CleanupSegment {
+    pub fn capture_local_cleanup_segment(
+        &mut self,
+        scope: ScopeFrameId,
+    ) -> Result<CleanupSegment, BuilderAdmissionError> {
+        let head = self.capture_cleanup_scope(scope)?;
+        Ok(CleanupSegment {
             head,
             stop: self.cleanup_scopes[scope.index()].inherited,
-        }
+        })
     }
 
     pub fn cleanup_action(&self, cursor: CleanupActionCursor) -> &CleanupActionEntry {
@@ -1128,7 +1870,7 @@ impl ProcedureCfgBuilder {
     pub fn append_direct_incomplete(
         &mut self,
         fact: crate::analyzer::semantic::SemanticIncompleteFact,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         self.reserve(SemanticWork {
             nested_entries: 1,
             ..SemanticWork::default()
@@ -1140,7 +1882,7 @@ impl ProcedureCfgBuilder {
     pub fn append_direct_pointer_invalidation(
         &mut self,
         fact: crate::analyzer::semantic::PointerInvalidation,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         self.reserve(SemanticWork {
             nested_entries: 1,
             ..SemanticWork::default()
@@ -1154,7 +1896,28 @@ impl ProcedureCfgBuilder {
         &mut self,
         segment: CleanupSegment,
         destination: CompletionTarget,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
+        // The coverage-set growth has no census lane; reserve the walked
+        // nodes' bytes before the first insert (#9440 M1).
+        let mut walked = 0usize;
+        let mut cursor = segment.head;
+        while cursor != segment.stop {
+            let node = cursor.expect("nonempty cleanup prefix has a head");
+            if self
+                .lifetime_coverage
+                .contains(&(destination.target(), node))
+            {
+                break;
+            }
+            walked += 1;
+            cursor = self.cleanup_chains.node(node).parent;
+        }
+        self.grow_scratch_bytes(construction_memory::hash_growth_bytes(
+            std::mem::size_of::<(ProgramPointId, CleanupChainNodeId)>(),
+            self.lifetime_coverage.len(),
+            self.lifetime_coverage.capacity(),
+            walked,
+        ))?;
         let mut stop = segment.head;
         while stop != segment.stop {
             self.note_cleanup_construction_step();
@@ -1188,14 +1951,16 @@ impl ProcedureCfgBuilder {
         destination: CompletionTarget,
         purpose: CleanupAnchorPurpose,
         projection: Option<CleanupProjectionId>,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         assert!(point.index() < self.points.len());
         assert!(destination.target.index() < self.points.len());
         self.reserve(SemanticWork {
             nested_entries: 1,
             ..SemanticWork::default()
         })?;
-        let offset = |count| u32::try_from(count).expect("direct fact counts fit u32");
+        let offset = |count| {
+            u32::try_from(count).map_err(|_| BuilderAdmissionError::IndexOverflow("direct fact"))
+        };
         self.cleanup_chains.append_anchor(CleanupAnchor {
             point,
             segment,
@@ -1204,10 +1969,10 @@ impl ProcedureCfgBuilder {
             edge_kind: destination.edge_kind,
             purpose,
             projection,
-            drop_offset: offset(self.parts.drops.len()),
-            scope_end_offset: offset(self.parts.scope_ends.len()),
-            incomplete_offset: offset(self.parts.incomplete_facts.len()),
-            pointer_invalidation_offset: offset(self.parts.pointer_invalidations.len()),
+            drop_offset: offset(self.parts.drops.len())?,
+            scope_end_offset: offset(self.parts.scope_ends.len())?,
+            incomplete_offset: offset(self.parts.incomplete_facts.len())?,
+            pointer_invalidation_offset: offset(self.parts.pointer_invalidations.len())?,
         });
         Ok(())
     }
@@ -1217,7 +1982,7 @@ impl ProcedureCfgBuilder {
         &mut self,
         point: ProgramPointId,
         action: &ScopeCleanupAction,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         self.reserve(SemanticWork {
             nested_entries: 1,
             ..SemanticWork::default()
@@ -1255,7 +2020,7 @@ impl ProcedureCfgBuilder {
         &mut self,
         point: ProgramPointId,
         action: &ScopeCleanupAction,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         self.add_cleanup_action_fact(point, action)
     }
 
@@ -1266,16 +2031,18 @@ impl ProcedureCfgBuilder {
         &mut self,
         scope: ScopeFrameId,
         request: &CompletionRequest<'_>,
-    ) -> Option<CompletionRoute> {
-        let (stop, destination) = self.completion_target(scope, request)?;
-        let segment = self.capture_cleanup_segment(scope, Some(stop));
+    ) -> Result<Option<CompletionRoute>, BuilderAdmissionError> {
+        let Some((stop, destination)) = self.completion_target(scope, request) else {
+            return Ok(None);
+        };
+        let segment = self.capture_cleanup_segment(scope, Some(stop))?;
         #[cfg(debug_assertions)]
-        self.assert_live_cleanup_segment(scope, Some(stop), segment);
-        Some(CompletionRoute {
+        self.assert_live_cleanup_segment(scope, Some(stop), segment)?;
+        Ok(Some(CompletionRoute {
             destination,
             segment,
             projection: None,
-        })
+        }))
     }
 
     fn completion_target(
@@ -1310,7 +2077,51 @@ impl ProcedureCfgBuilder {
         scope: ScopeFrameId,
         stop: Option<ScopeFrameId>,
         segment: CleanupSegment,
-    ) {
+    ) -> Result<(), BuilderAdmissionError> {
+        let mut live_count = 0usize;
+        let mut cursor = Some(scope);
+        while cursor != stop {
+            let id = cursor.expect("cleanup stop is an ancestor scope");
+            let frame = &self.scopes[id.index()];
+            if matches!(frame.binding, ScopeBinding::Cleanup { .. }) {
+                live_count = live_count
+                    .saturating_add(1)
+                    .saturating_add(self.scope_cleanup_actions.get(&id).map_or(0, Vec::len));
+            }
+            cursor = frame.parent;
+        }
+        let mut node_count = 0usize;
+        let mut frozen_count = 0usize;
+        let mut cursor = segment.head;
+        while cursor != segment.stop {
+            let node = self
+                .cleanup_chains
+                .node(cursor.expect("valid cleanup segment"));
+            node_count = node_count.saturating_add(1);
+            frozen_count = frozen_count
+                .saturating_add(node.actions.len())
+                .saturating_add(usize::from(node.region.is_some()));
+            cursor = node.parent;
+        }
+        let bytes = construction_memory::capacity_bytes(
+            std::mem::size_of::<CleanupEntryRef<'_>>(),
+            live_count.saturating_mul(4),
+        )
+        .saturating_add(construction_memory::capacity_bytes(
+            std::mem::size_of::<CleanupEntryRef<'_>>(),
+            frozen_count.saturating_mul(4),
+        ))
+        .saturating_add(construction_memory::capacity_bytes(
+            std::mem::size_of::<(CleanupChainNodeId, &CleanupChainNode)>(),
+            node_count.saturating_mul(4),
+        ));
+        let mut scratch = ConstructionReservation::tracked(
+            self.budget_snapshot.execution_memory(),
+            self.lowering_memory.clone(),
+        );
+        scratch
+            .reserve(usize::try_from(bytes).unwrap_or(usize::MAX))
+            .map_err(|error| self.memory_stop(error))?;
         let mut live = Vec::new();
         let mut cursor = Some(scope);
         while cursor != stop {
@@ -1333,6 +2144,7 @@ impl ProcedureCfgBuilder {
             frozen, live,
             "frozen cleanup chain differs from live ancestor walk"
         );
+        Ok(())
     }
 
     pub fn mark_implicit_lifetime_region(&mut self, region: CleanupRegionId) {
@@ -1375,16 +2187,19 @@ impl ProcedureCfgBuilder {
     /// cleanup user code. A route that lands in a handler frame, crosses a
     /// cleanup region, or cannot resolve keeps the discharge closed.
     #[doc(hidden)]
-    pub fn throw_exits_procedure(&mut self, scope: ScopeFrameId) -> bool {
+    pub fn throw_exits_procedure(
+        &mut self,
+        scope: ScopeFrameId,
+    ) -> Result<bool, BuilderAdmissionError> {
         let Some(route) =
-            self.resolve_completion(scope, &CompletionRequest::new(CompletionKind::Throw, None))
+            self.resolve_completion(scope, &CompletionRequest::new(CompletionKind::Throw, None))?
         else {
-            return false;
+            return Ok(false);
         };
-        route.segment.is_empty()
+        Ok(route.segment.is_empty()
             && self
                 .nearest_function_throw_target(scope)
-                .is_some_and(|throw_target| route.destination().target() == throw_target)
+                .is_some_and(|throw_target| route.destination().target() == throw_target))
     }
 
     fn nearest_function_throw_target(&self, scope: ScopeFrameId) -> Option<ProgramPointId> {
@@ -1396,12 +2211,12 @@ impl ProcedureCfgBuilder {
         &mut self,
         region: CleanupRegionId,
         target: ProgramPointId,
-    ) -> CompletionRoute {
+    ) -> Result<CompletionRoute, BuilderAdmissionError> {
         let scope = self.region_scopes[&region];
-        let segment = self.capture_local_cleanup_segment(scope);
+        let segment = self.capture_local_cleanup_segment(scope)?;
         #[cfg(debug_assertions)]
-        self.assert_live_cleanup_segment(scope, self.scopes[scope.index()].parent, segment);
-        CompletionRoute {
+        self.assert_live_cleanup_segment(scope, self.scopes[scope.index()].parent, segment)?;
+        Ok(CompletionRoute {
             destination: CompletionTarget::new(
                 CompletionKind::Normal,
                 target,
@@ -1409,7 +2224,7 @@ impl ProcedureCfgBuilder {
             ),
             segment,
             projection: None,
-        }
+        })
     }
 
     pub fn normal_cleanup_completion_until(
@@ -1417,11 +2232,11 @@ impl ProcedureCfgBuilder {
         scope: ScopeFrameId,
         stop_before: ScopeFrameId,
         target: ProgramPointId,
-    ) -> CompletionRoute {
-        let segment = self.capture_cleanup_segment(scope, Some(stop_before));
+    ) -> Result<CompletionRoute, BuilderAdmissionError> {
+        let segment = self.capture_cleanup_segment(scope, Some(stop_before))?;
         #[cfg(debug_assertions)]
-        self.assert_live_cleanup_segment(scope, Some(stop_before), segment);
-        CompletionRoute {
+        self.assert_live_cleanup_segment(scope, Some(stop_before), segment)?;
+        Ok(CompletionRoute {
             destination: CompletionTarget::new(
                 CompletionKind::Normal,
                 target,
@@ -1429,7 +2244,7 @@ impl ProcedureCfgBuilder {
             ),
             segment,
             projection: None,
-        }
+        })
     }
 
     pub fn resolve_cancellation(
@@ -1437,19 +2252,51 @@ impl ProcedureCfgBuilder {
         scope: ScopeFrameId,
         target: ProgramPointId,
         live_places: &[SemanticPlace],
-    ) -> Option<CompletionRoute> {
+    ) -> Result<Option<CompletionRoute>, BuilderAdmissionError> {
         let mut cursor = Some(scope);
         let stop = loop {
-            let id = cursor?;
+            let Some(id) = cursor else {
+                return Ok(None);
+            };
             let frame = &self.scopes[id.index()];
             if matches!(frame.binding, ScopeBinding::Function { .. }) {
                 break id;
             }
             cursor = frame.parent;
         };
-        let segment = self.capture_cleanup_segment(scope, Some(stop));
+        let segment = self.capture_cleanup_segment(scope, Some(stop))?;
         #[cfg(debug_assertions)]
-        self.assert_live_cleanup_segment(scope, Some(stop), segment);
+        self.assert_live_cleanup_segment(scope, Some(stop), segment)?;
+
+        // The route iterator stages chunks and the selected vector becomes a
+        // canonical projection key. Count their maximum sizes before either
+        // allocation. Only the iterator's chunk buffer dies at this call.
+        let mut nodes = 0usize;
+        let mut actions = 0usize;
+        let mut walk = segment.head;
+        while walk != segment.stop {
+            let node = self
+                .cleanup_chains
+                .node(walk.expect("valid cleanup segment"));
+            nodes = nodes.saturating_add(1);
+            actions = actions.saturating_add(node.actions.len());
+            walk = node.parent;
+        }
+        self.grow_scratch_bytes(construction_memory::capacity_bytes(
+            std::mem::size_of::<CleanupActionCursor>(),
+            actions.saturating_mul(4),
+        ))?;
+        let mut chunks = ConstructionReservation::tracked(
+            self.budget_snapshot.execution_memory(),
+            self.lowering_memory.clone(),
+        );
+        let chunk_bytes = construction_memory::capacity_bytes(
+            std::mem::size_of::<(CleanupChainNodeId, &CleanupChainNode)>(),
+            nodes.saturating_mul(4),
+        );
+        chunks
+            .reserve(usize::try_from(chunk_bytes).unwrap_or(usize::MAX))
+            .map_err(|error| self.memory_stop(error))?;
         let mut selected = Vec::new();
         let mut entries = self.cleanup_chains.entries(segment);
         while let Some((cursor, entry)) = entries.next_action() {
@@ -1457,8 +2304,16 @@ impl ProcedureCfgBuilder {
                 selected.push(cursor);
             }
         }
-        let projection = self.cleanup_chains.intern_projection(selected);
-        Some(CompletionRoute {
+        drop(entries);
+        if let Some((parts, scratch)) = self.cleanup_chains.projection_growth_bytes(&selected) {
+            self.grow_parts(parts as u64)?;
+            self.grow_scratch_bytes(scratch as u64)?;
+        }
+        let projection = self
+            .cleanup_chains
+            .intern_projection(selected)
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("cleanup projection"))?;
+        Ok(Some(CompletionRoute {
             destination: CompletionTarget::new(
                 CompletionKind::Throw,
                 target,
@@ -1466,7 +2321,7 @@ impl ProcedureCfgBuilder {
             ),
             segment,
             projection: Some(projection),
-        })
+        }))
     }
 
     /// Project route-independent owner obligations onto shared gap-only tails.
@@ -1477,7 +2332,47 @@ impl ProcedureCfgBuilder {
         segment: CleanupSegment,
         origin_reachable: bool,
         mut keep: impl FnMut(crate::analyzer::semantic::ValueId) -> bool,
-    ) -> Result<CleanupSegment, SemanticBudgetExceeded> {
+    ) -> Result<CleanupSegment, BuilderAdmissionError> {
+        // The reverse walk first stages a vector of nodes and a separate
+        // owner vector per node. Admit those temporary allocations before
+        // cloning any owners; the guard dies after the memo is built.
+        let mut projected_nodes = 0usize;
+        let mut owner_bytes = 0u64;
+        let mut count_cursor = segment.head;
+        while count_cursor != segment.stop {
+            let id = count_cursor.expect("nonempty cleanup segment");
+            if self
+                .gap_base_projections
+                .contains_key(&(id, segment.stop, origin_reachable))
+            {
+                break;
+            }
+            let node = self.cleanup_chains.node(id);
+            projected_nodes = projected_nodes.saturating_add(1);
+            if !node.owners.is_empty() {
+                owner_bytes = owner_bytes.saturating_add(construction_memory::capacity_bytes(
+                    std::mem::size_of::<CleanupOwnerEntry>(),
+                    node.owners.len().saturating_mul(4),
+                ));
+            }
+            count_cursor = node.parent;
+        }
+        let pending_bytes = construction_memory::capacity_bytes(
+            std::mem::size_of::<(
+                (CleanupChainNodeId, Option<CleanupChainNodeId>, bool),
+                Vec<CleanupOwnerEntry>,
+            )>(),
+            projected_nodes.saturating_mul(4),
+        );
+        let mut staged = ConstructionReservation::tracked(
+            self.budget_snapshot.execution_memory(),
+            self.lowering_memory.clone(),
+        );
+        staged
+            .reserve(
+                usize::try_from(pending_bytes.saturating_add(owner_bytes)).unwrap_or(usize::MAX),
+            )
+            .map_err(|error| self.memory_stop(error))?;
         let mut cursor = segment.head;
         let mut pending = Vec::new();
         let mut head = None;
@@ -1509,13 +2404,22 @@ impl ProcedureCfgBuilder {
                 nested_entries: 1 + usize::from(!owners.is_empty()) + owners.len(),
                 ..SemanticWork::default()
             })?;
+            self.grow_scratch_bytes(construction_memory::hash_growth_bytes(
+                std::mem::size_of::<(
+                    (CleanupChainNodeId, Option<CleanupChainNodeId>, bool),
+                    Option<CleanupChainNodeId>,
+                )>(),
+                self.gap_base_projections.len(),
+                self.gap_base_projections.capacity(),
+                1,
+            ))?;
             if !owners.is_empty() {
-                head = Some(self.cleanup_chains.intern(CleanupChainNode {
+                head = Some(self.intern_cleanup_node(CleanupChainNode {
                     parent: head,
                     region: None,
                     actions: Box::new([]),
                     owners: owners.into_boxed_slice(),
-                }));
+                })?);
             }
             self.gap_base_projections.insert(key, head);
         }
@@ -1523,7 +2427,7 @@ impl ProcedureCfgBuilder {
     }
 
     /// Admit a procedure-local deferred cleanup publication descriptor.
-    pub fn reserve_deferred_cleanup_route(&mut self) -> Result<(), SemanticBudgetExceeded> {
+    pub fn reserve_deferred_cleanup_route(&mut self) -> Result<(), BuilderAdmissionError> {
         self.reserve(SemanticWork {
             nested_entries: 1,
             ..SemanticWork::default()
@@ -1535,7 +2439,44 @@ impl ProcedureCfgBuilder {
         &mut self,
         segment: CleanupSegment,
         point: ProgramPointId,
-    ) -> Result<CleanupSegment, SemanticBudgetExceeded> {
+    ) -> Result<CleanupSegment, BuilderAdmissionError> {
+        // The exit-set growth has no census lane (#9440 M1): reserve the
+        // walked chain nodes' and their owners' bytes before the first
+        // insert, mirroring the walk below.
+        let mut walked_nodes = 0usize;
+        let mut walked_owners = 0usize;
+        let mut cursor = segment.head;
+        while cursor != segment.stop {
+            let id = cursor.expect("nonempty cleanup segment");
+            if self.gap_exit_nodes.contains(&(point, id)) {
+                break;
+            }
+            walked_nodes += 1;
+            walked_owners += self.cleanup_chains.node(id).owners.len();
+            cursor = self.cleanup_chains.node(id).parent;
+        }
+        self.grow_scratch_bytes(
+            construction_memory::hash_growth_bytes(
+                std::mem::size_of::<(ProgramPointId, CleanupChainNodeId)>(),
+                self.gap_exit_nodes.len(),
+                self.gap_exit_nodes.capacity(),
+                walked_nodes,
+            )
+            .saturating_add(construction_memory::hash_growth_bytes(
+                std::mem::size_of::<(ProgramPointId, crate::analyzer::semantic::ValueId)>(),
+                self.gap_exit_owners.len(),
+                self.gap_exit_owners.capacity(),
+                walked_owners,
+            ))
+            .saturating_add(construction_memory::capacity_bytes(
+                std::mem::size_of::<CleanupOwnerEntry>(),
+                if walked_owners == 0 {
+                    0
+                } else {
+                    walked_owners.saturating_mul(2).max(4)
+                },
+            )),
+        )?;
         let mut cursor = segment.head;
         let mut owners = Vec::new();
         while cursor != segment.stop {
@@ -1563,12 +2504,12 @@ impl ProcedureCfgBuilder {
             nested_entries: 1 + owners.len(),
             ..SemanticWork::default()
         })?;
-        let head = self.cleanup_chains.intern(CleanupChainNode {
+        let head = self.intern_cleanup_node(CleanupChainNode {
             parent: None,
             region: None,
             actions: Box::new([]),
             owners: owners.into_boxed_slice(),
-        });
+        })?;
         Ok(CleanupSegment {
             head: Some(head),
             stop: None,
@@ -1595,8 +2536,10 @@ impl ProcedureCfgBuilder {
         &self,
         node: CleanupChainNodeId,
         ordinal: usize,
-    ) -> CleanupActionCursor {
-        self.cleanup_chains.action_cursor(node, ordinal)
+    ) -> Result<CleanupActionCursor, BuilderAdmissionError> {
+        self.cleanup_chains
+            .action_cursor(node, ordinal)
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("cleanup action"))
     }
     pub(crate) fn cleanup_projection(
         &self,
@@ -1625,7 +2568,7 @@ impl ProcedureCfgBuilder {
         route: &CompletionRoute,
         node: CleanupChainNodeId,
         point: ProgramPointId,
-    ) -> Result<(), SemanticBudgetExceeded> {
+    ) -> Result<(), BuilderAdmissionError> {
         self.reserve(SemanticWork {
             nested_entries: 1,
             ..SemanticWork::default()
@@ -1664,7 +2607,7 @@ impl ProcedureCfgBuilder {
         cursor: CleanupChainNodeId,
         source: SourceMappingId,
         evidence: EvidenceId,
-    ) -> Result<(ProgramPointId, bool), SemanticBudgetExceeded> {
+    ) -> Result<(ProgramPointId, bool), BuilderAdmissionError> {
         let key = cleanup_key(route, cursor);
         if let Some(point) = self.cleanup_specializations.get(&key).copied() {
             return Ok((point, false));
@@ -1712,6 +2655,7 @@ impl ProcedureCfgBuilder {
         exceptional_exit: ProgramPointId,
         cancellation: &crate::analyzer::semantic::CancellationToken,
     ) -> Result<Box<[bool]>, ReachabilitySealCancelled> {
+        self.semantics_sealed = true;
         let point_count = self.points.len();
         for (point, label) in [
             (entry, "entry"),
@@ -1809,6 +2753,12 @@ impl ProcedureCfgBuilder {
         Ok(reachable.into_boxed_slice())
     }
 
+    /// Retain the seal witness only for the final-parts test census.
+    #[doc(hidden)]
+    pub fn set_census_sealed_reachability(&mut self, reachable: Box<[bool]>) {
+        self.parts.set_census_sealed_reachability(reachable);
+    }
+
     #[doc(hidden)]
     pub fn finish_with_work(
         mut self,
@@ -1825,42 +2775,74 @@ impl ProcedureCfgBuilder {
             if cancellation.is_cancelled() {
                 return Err(FinishError::Cancelled);
             }
-            self.capture_cleanup_scope(ScopeFrameId::try_from_index(index));
+            self.capture_cleanup_scope(ScopeFrameId::try_from_index(index)?)?;
         }
-        self.reserve(SemanticWork {
-            nested_entries: self.cleanup_chains.node_count()
-                + self.cleanup_chains.projection_entries(),
-            ..SemanticWork::default()
-        })?;
-        let (blocks, points, derived_work) = derive_blocks(
-            &self.points,
-            &self.parts.control_edges,
-            &self.budget_snapshot,
-            self.prospective_work,
-            cancellation,
-        )?;
+        self.record_cleanup_census()?;
+        // Finalization borrows the pending rows and reserves every allocation
+        // before it is made (#9440 M1); the builder keeps only the parts.
+        let pending = std::mem::take(&mut self.points);
+        let rich_edges = std::mem::take(&mut self.parts.control_edges);
+        let (blocks, points, derived_work) = {
+            let mut memory = FinalizationMemory {
+                scratch: &mut self.scratch_memory,
+                parts: &mut self.parts_memory,
+            };
+            derive_blocks(
+                &pending,
+                &rich_edges,
+                &self.budget_snapshot,
+                self.prospective_work,
+                cancellation,
+                &mut memory,
+            )?
+        };
+        self.parts.control_edges = rich_edges;
+        drop(pending);
         self.prospective_work = self.prospective_work.conservative_add(derived_work);
-        self.parts.cleanup_chains = self.cleanup_chains.finish(cancellation).map_err(|error| {
-            assert_eq!(
-                error,
-                crate::analyzer::semantic::ir::CleanupChainsError::Cancelled
-            );
-            FinishError::Cancelled
-        })?;
+        {
+            let _cleanup_scratch = self.reserve_cleanup_finalization()?;
+            self.parts.cleanup_chains =
+                self.cleanup_chains.finish(cancellation).map_err(|error| {
+                    use crate::analyzer::semantic::ir::CleanupChainsError;
+                    match error {
+                        CleanupChainsError::Cancelled => FinishError::Cancelled,
+                        CleanupChainsError::IndexOverflow(kind) => FinishError::IndexOverflow(kind),
+                        other => panic!("lowering produced an invalid cleanup arena: {other:?}"),
+                    }
+                })?;
+        }
         self.parts.blocks = blocks;
         self.parts.points = points;
+        // The remaining scratch collections are dropped with the builder at
+        // return. Keep their guard until then, after the collections die.
+        // H1/H3: the parts reservation travels with the parts through
+        // validation and publication in the lowering's shared accumulator; it
+        // is released only after the retention charge, or resized in place
+        // when retention refuses.
+        if let Some(lowering) = &self.lowering_memory {
+            let mut lowering = lowering.lock().expect("lowering memory poisoned");
+            let mut parts_memory = ConstructionReservation::default();
+            std::mem::swap(&mut parts_memory, &mut self.parts_memory);
+            lowering.hand_over_parts(parts_memory);
+        }
         Ok((
             self.parts,
             self.prospective_work.conservative_add(self.traversal_work),
         ))
     }
 
-    fn reserve(&mut self, work: SemanticWork) -> Result<(), SemanticBudgetExceeded> {
+    /// The single prospective admission point for builder rows (#9440 M1):
+    /// checks the row census, then reserves the census call's computed bytes
+    /// before the caller allocates the rows it covers. A refused reservation
+    /// is a typed stop here; callers never see a partial admission.
+    fn reserve(&mut self, work: SemanticWork) -> Result<(), BuilderAdmissionError> {
         let candidate = self
             .prospective_work
             .checked_add(work)
             .unwrap_or(SemanticWork::uniform(usize::MAX));
         self.budget_snapshot.check_admission(candidate)?;
+        self.grow_parts(construction_memory::parts_census_bytes(work))?;
+        self.reconcile_scratch()?;
         self.prospective_work = candidate;
         Ok(())
     }
@@ -1921,27 +2903,13 @@ fn locator_work(locator: &SemanticLocator, copies: usize) -> SemanticWork {
 pub struct ScopeFrameId(u32);
 
 impl ScopeFrameId {
-    fn try_from_index(index: usize) -> Self {
-        Self(u32::try_from(index).expect("scope depth must fit in u32"))
+    fn try_from_index(index: usize) -> Result<Self, BuilderAdmissionError> {
+        u32::try_from(index)
+            .map(Self)
+            .map_err(|_| BuilderAdmissionError::IndexOverflow("scope frame"))
     }
 
     const fn index(self) -> usize {
-        self.0 as usize
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[doc(hidden)]
-pub struct CleanupRegionId(u32);
-
-impl CleanupRegionId {
-    #[doc(hidden)]
-    pub const fn new(raw: u32) -> Self {
-        Self(raw)
-    }
-
-    #[doc(hidden)]
-    pub const fn index(self) -> usize {
         self.0 as usize
     }
 }
@@ -1988,31 +2956,6 @@ pub enum ScopeBinding {
     Cleanup {
         region: CleanupRegionId,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[doc(hidden)]
-pub enum CompletionKind {
-    Normal,
-    Return,
-    Throw,
-    Break,
-    Continue,
-    Yield,
-}
-
-impl CompletionKind {
-    #[doc(hidden)]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Return => "return",
-            Self::Throw => "throw",
-            Self::Break => "break",
-            Self::Continue => "continue",
-            Self::Yield => "yield",
-        }
-    }
 }
 
 const COMPLETION_KINDS: [CompletionKind; 6] = [
@@ -2145,45 +3088,6 @@ impl CompletionTarget {
     }
 }
 
-/// One typed lifecycle event registered for an owned cleanup scope.
-#[allow(dead_code)] // Constructed by the dependent Rust producer in Lane C.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[doc(hidden)]
-pub enum ScopeCleanupAction {
-    Drop {
-        place: SemanticPlace,
-        behavior: DropBehavior,
-        source: SourceMappingId,
-        evidence: EvidenceId,
-    },
-    ScopeEnd {
-        place: SemanticPlace,
-        source: SourceMappingId,
-        evidence: EvidenceId,
-    },
-}
-
-#[allow(dead_code)] // Accessed by the dependent Rust producer and planner in Lane C.
-impl ScopeCleanupAction {
-    const fn place(&self) -> &SemanticPlace {
-        match self {
-            Self::Drop { place, .. } | Self::ScopeEnd { place, .. } => place,
-        }
-    }
-
-    pub(crate) const fn source(&self) -> SourceMappingId {
-        match self {
-            Self::Drop { source, .. } | Self::ScopeEnd { source, .. } => *source,
-        }
-    }
-
-    pub(crate) const fn evidence(&self) -> EvidenceId {
-        match self {
-            Self::Drop { evidence, .. } | Self::ScopeEnd { evidence, .. } => *evidence,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct CompletionRoute {
@@ -2260,10 +3164,59 @@ fn label_matches(
 pub enum FinishError {
     Cancelled,
     ExceededBudget(SemanticBudgetExceeded),
+    /// A refused execution-memory reservation: the typed memory stop.
+    Memory(MemoryBudgetExceeded),
+    IndexOverflow(&'static str),
 }
 impl From<SemanticBudgetExceeded> for FinishError {
     fn from(error: SemanticBudgetExceeded) -> Self {
         Self::ExceededBudget(error)
+    }
+}
+impl From<BuilderAdmissionError> for FinishError {
+    fn from(error: BuilderAdmissionError) -> Self {
+        match error {
+            BuilderAdmissionError::Rows(exceeded) => Self::ExceededBudget(exceeded),
+            BuilderAdmissionError::Memory(memory) => Self::Memory(memory),
+            BuilderAdmissionError::IndexOverflow(kind) => Self::IndexOverflow(kind),
+        }
+    }
+}
+
+/// The two construction reservations finalization charges, plus what it
+/// needs to record a memory stop and publish the construction peak.
+struct FinalizationMemory<'a> {
+    scratch: &'a mut ConstructionReservation,
+    parts: &'a mut ConstructionReservation,
+}
+
+impl FinalizationMemory<'_> {
+    fn grow_scratch(&mut self, bytes: u64) -> Result<(), BuilderAdmissionError> {
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.scratch.reserve(bytes).map_err(|error| {
+            let failure = BuilderAdmissionError::Memory(error);
+            // dual-write: failure
+            brokk_bifrost_core::analyzer::carried_context::mark_budget_refusal();
+            failure
+        })?;
+        Ok(())
+    }
+
+    fn grow_parts(&mut self, bytes: u64) -> Result<(), BuilderAdmissionError> {
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.parts.reserve(bytes).map_err(|error| {
+            let failure = BuilderAdmissionError::Memory(error);
+            // dual-write: failure
+            brokk_bifrost_core::analyzer::carried_context::mark_budget_refusal();
+            failure
+        })?;
+        Ok(())
     }
 }
 
@@ -2273,11 +3226,41 @@ fn derive_blocks(
     budget: &SemanticBudget,
     base_work: SemanticWork,
     cancellation: &crate::analyzer::semantic::CancellationToken,
+    memory: &mut FinalizationMemory<'_>,
 ) -> Result<(Vec<BasicBlock>, Vec<ProgramPoint>, SemanticWork), FinishError> {
     if cancellation.is_cancelled() {
         return Err(FinishError::Cancelled);
     }
     let point_count = pending.len();
+    // Admit the adjacency skeleton, its edge entries, the dedup set, the
+    // barrier flags, the assignment vector and the member-collection bound
+    // before any of them is allocated (#9440 M1).
+    memory.grow_scratch(construction_memory::capacity_bytes(
+        std::mem::size_of::<Vec<(ProgramPointId, ControlEdgeKind)>>(),
+        point_count.saturating_mul(2),
+    ))?;
+    memory.grow_scratch(
+        construction_memory::capacity_bytes(
+            std::mem::size_of::<(ProgramPointId, ControlEdgeKind)>(),
+            rich_edges.len().saturating_mul(2),
+        )
+        .saturating_add(construction_memory::capacity_bytes(
+            std::mem::size_of::<(ProgramPointId, ProgramPointId, ControlEdgeKind)>(),
+            rich_edges.len(),
+        ))
+        .saturating_add(construction_memory::capacity_bytes(
+            std::mem::size_of::<bool>(),
+            point_count,
+        ))
+        .saturating_add(construction_memory::capacity_bytes(
+            std::mem::size_of::<Option<BlockId>>(),
+            point_count,
+        ))
+        .saturating_add(construction_memory::capacity_bytes(
+            std::mem::size_of::<ProgramPointId>(),
+            point_count,
+        )),
+    )?;
     let mut outgoing = vec![Vec::new(); point_count];
     let mut incoming = vec![Vec::new(); point_count];
     let mut logical = HashSet::default();
@@ -2328,6 +3311,10 @@ fn derive_blocks(
             ..SemanticWork::default()
         });
         budget.check_admission(base_work.conservative_add(candidate))?;
+        memory.grow_parts(construction_memory::parts_census_bytes(SemanticWork {
+            blocks: 1,
+            ..SemanticWork::default()
+        }))?;
         derived_work = candidate;
         let block_id = BlockId::try_from_index(blocks.len())
             .expect("block count cannot exceed program-point count");
@@ -2345,6 +3332,10 @@ fn derive_blocks(
                 ..SemanticWork::default()
             });
             budget.check_admission(base_work.conservative_add(candidate))?;
+            memory.grow_parts(construction_memory::parts_census_bytes(SemanticWork {
+                nested_entries: 1,
+                ..SemanticWork::default()
+            }))?;
             derived_work = candidate;
             members.push(cursor);
             if barriers[cursor.index()] || outgoing[cursor.index()].len() != 1 {
@@ -2408,6 +3399,14 @@ fn is_block_barrier(effect: &crate::analyzer::semantic::SemanticEffect) -> bool 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn scope_frame_index_overflow_is_a_typed_stop() {
+        assert!(matches!(
+            super::ScopeFrameId::try_from_index(u32::MAX as usize + 1),
+            Err(super::BuilderAdmissionError::IndexOverflow("scope frame"))
+        ));
+    }
 
     use crate::analyzer::semantic::cfg::*;
 
@@ -2511,12 +3510,625 @@ mod tests {
             ProcedureKind::Function,
             SourceMappingId::new(0),
             EvidenceId::new(0),
+            ProcedureSemanticsParts::may_replace_properties(),
         );
         ProcedureCfgBuilder::new(parts, budget).expect("builder")
     }
 
     fn builder() -> ProcedureCfgBuilder {
         builder_with_budget(&SemanticBudget::default())
+    }
+
+    #[test]
+    fn preparation_and_builder_contribute_to_the_same_live_peak() {
+        let budget = SemanticBudget::producer();
+        let mut preparation = budget.construction_reservation();
+        preparation.reserve(128).unwrap();
+        let builder = builder_with_budget(&budget);
+        let builder_bytes = builder.scratch_memory.bytes() + builder.parts_memory.bytes();
+        assert!(builder_bytes > 0);
+        assert_eq!(
+            budget.lowering_memory().unwrap().lock().unwrap().peak(),
+            128 + builder_bytes
+        );
+        drop(builder);
+        drop(preparation);
+    }
+
+    #[test]
+    fn point_scratch_growth_is_admitted_before_push() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let memory = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let mut builder = builder_with_budget(&budget);
+        let before = memory.local_live_bytes();
+        builder
+            .add_point(Vec::new(), SourceMappingId::new(0), EvidenceId::new(0))
+            .unwrap();
+        let growth = memory.local_live_bytes() - before;
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::new(before + growth - 1, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let mut builder = builder_with_budget(&budget);
+        assert!(matches!(
+            builder.add_point(Vec::new(), SourceMappingId::new(0), EvidenceId::new(0)),
+            Err(BuilderAdmissionError::Memory(_))
+        ));
+        assert!(builder.points.is_empty());
+        assert!(builder.predecessors.is_empty());
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn gap_index_keeps_each_nested_bucket_charged() {
+        use crate::analyzer::semantic::{
+            CallTargetDispatch, SemanticCapability, SemanticGap, SemanticGapDischarge,
+            SemanticGapId, SemanticGapImpacts, SemanticGapKind, SemanticGapSubject,
+        };
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let gap = |index: u32| SemanticGap {
+            id: SemanticGapId::new(index),
+            point: ProgramPointId::new(index),
+            subject: SemanticGapSubject::Point,
+            capability: SemanticCapability::Values,
+            impacts: SemanticGapImpacts::NONE,
+            kind: SemanticGapKind::Unknown,
+            budget: None,
+            discharge: SemanticGapDischarge::None,
+            dispatch: CallTargetDispatch::Unspecified,
+            detail: std::sync::Arc::from(""),
+            source: SourceMappingId::new(0),
+            evidence: EvidenceId::new(0),
+        };
+        let setup = |budget: &SemanticBudget| {
+            let mut builder = builder_with_budget(budget);
+            builder.add_gap(gap(0)).unwrap();
+            builder.add_gap(gap(1)).unwrap();
+            builder
+        };
+        let memory = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let mut builder = setup(&budget);
+        let before = memory.local_live_bytes();
+        builder.add_gap(gap(2)).unwrap();
+        let growth = memory.local_live_bytes() - before;
+        let nested: u64 = builder
+            .gaps_by_point_capability
+            .values()
+            .map(|rows| {
+                construction_memory::capacity_bytes(std::mem::size_of::<usize>(), rows.capacity())
+            })
+            .sum();
+        assert_eq!(builder.gap_index_bytes, nested);
+        assert!(growth > 0);
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::new(before + growth - 1, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let mut builder = setup(&budget);
+        assert!(matches!(
+            builder.add_gap(gap(2)),
+            Err(BuilderAdmissionError::Memory(_))
+        ));
+        assert_eq!(builder.parts.gaps.len(), 2);
+        assert_eq!(builder.gaps_by_point_capability.len(), 2);
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn labeled_scope_admits_its_nested_text_before_retaining_it() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let setup = |budget: &SemanticBudget| {
+            let mut builder = builder_with_budget(budget);
+            let exit = point(&mut builder, SemanticEffect::NormalExit);
+            let root = builder
+                .push_scope(
+                    None,
+                    ScopeBinding::Function {
+                        return_target: exit,
+                        throw_target: exit,
+                    },
+                )
+                .unwrap();
+            (builder, root, exit)
+        };
+        let label = "x".repeat(8192).into_boxed_str();
+        let memory = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let (mut builder, root, exit) = setup(&budget);
+        let before = memory.local_live_bytes();
+        builder
+            .push_scope(
+                Some(root),
+                ScopeBinding::Breakable {
+                    label: Some(label.clone()),
+                    accepts_unlabeled: false,
+                    break_target: exit,
+                    break_edge_kind: ControlEdgeKind::Normal,
+                },
+            )
+            .unwrap();
+        let growth = memory.local_live_bytes() - before;
+        assert!(growth >= construction_memory::capacity_bytes(1, label.len()) as usize);
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::new(before + growth - 1, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let (mut builder, root, exit) = setup(&budget);
+        assert!(matches!(
+            builder.push_scope(
+                Some(root),
+                ScopeBinding::Breakable {
+                    label: Some(label),
+                    accepts_unlabeled: false,
+                    break_target: exit,
+                    break_edge_kind: ControlEdgeKind::Normal,
+                }
+            ),
+            Err(BuilderAdmissionError::Memory(_))
+        ));
+        assert_eq!(builder.scopes.len(), 1);
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn provenance_refusal_precedes_row_allocation() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let memory = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let mut builder = builder_with_budget(&budget);
+        let locator = builder.parts.locator.clone();
+        let before = memory.local_live_bytes();
+        builder
+            .initialize_provenance(&locator, None, SourceMappingId::new(0), EvidenceId::new(0))
+            .unwrap();
+        let growth = memory.local_live_bytes() - before;
+        assert!(growth > 0);
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::new(before + growth - 1, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let mut builder = builder_with_budget(&budget);
+        let locator = builder.parts.locator.clone();
+        assert!(matches!(
+            builder.initialize_provenance(
+                &locator,
+                None,
+                SourceMappingId::new(0),
+                EvidenceId::new(0)
+            ),
+            Err(BuilderAdmissionError::Memory(_))
+        ));
+        assert!(builder.parts.source_mappings.is_empty());
+        assert!(builder.parts.evidence_rows.is_empty());
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn walked_gap_nodes_are_admitted_before_hash_growth() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let prepare = |budget: &SemanticBudget| {
+            let mut builder = builder_with_budget(budget);
+            let exit = point(&mut builder, SemanticEffect::NormalExit);
+            let root = builder
+                .push_scope(
+                    None,
+                    ScopeBinding::Function {
+                        return_target: exit,
+                        throw_target: exit,
+                    },
+                )
+                .unwrap();
+            let mut scope = root;
+            for index in 0..12 {
+                scope = builder
+                    .push_scope(
+                        Some(scope),
+                        ScopeBinding::Cleanup {
+                            region: CleanupRegionId::new(index),
+                        },
+                    )
+                    .unwrap();
+            }
+            let segment = builder.capture_cleanup_segment(scope, Some(root)).unwrap();
+            builder.reconcile_scratch().unwrap();
+            (builder, segment, exit)
+        };
+        let memory = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let (mut builder, segment, exit) = prepare(&budget);
+        let before = memory.local_live_bytes();
+        builder.cleanup_gap_exit_segment(segment, exit).unwrap();
+        let growth = memory.local_live_bytes() - before;
+        assert!(growth > 0);
+        assert_eq!(builder.gap_exit_nodes.len(), 12);
+        assert!(builder.gap_exit_owners.is_empty());
+        assert!(builder.scratch_memory.bytes() as u64 >= builder.scratch_live_bytes());
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::new(before + growth - 1, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let (mut builder, segment, exit) = prepare(&budget);
+        assert!(matches!(
+            builder.cleanup_gap_exit_segment(segment, exit),
+            Err(BuilderAdmissionError::Memory(_))
+        ));
+        assert!(builder.gap_exit_nodes.is_empty());
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn cleanup_gap_projection_refuses_before_staging_nodes() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let prepare = |budget: &SemanticBudget| {
+            let mut builder = builder_with_budget(budget);
+            let exit = point(&mut builder, SemanticEffect::NormalExit);
+            let root = builder
+                .push_scope(
+                    None,
+                    ScopeBinding::Function {
+                        return_target: exit,
+                        throw_target: exit,
+                    },
+                )
+                .unwrap();
+            let mut scope = root;
+            for index in 0..12 {
+                scope = builder
+                    .push_scope(
+                        Some(scope),
+                        ScopeBinding::Cleanup {
+                            region: CleanupRegionId::new(index),
+                        },
+                    )
+                    .unwrap();
+            }
+            let segment = builder.capture_cleanup_segment(scope, Some(root)).unwrap();
+            builder.reconcile_scratch().unwrap();
+            (builder, segment)
+        };
+        let calibration = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(calibration.clone());
+        let (mut builder, segment) = prepare(&budget);
+        let before = calibration.local_live_bytes();
+        builder
+            .filter_cleanup_gap_segment(segment, true, |_| true)
+            .unwrap();
+        assert!(calibration.local_peak_bytes() > before);
+        assert_eq!(builder.gap_base_projections.len(), 12);
+        drop(builder);
+        assert_eq!(calibration.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::new(before, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let (mut builder, segment) = prepare(&budget);
+        assert!(matches!(
+            builder.filter_cleanup_gap_segment(segment, true, |_| true),
+            Err(BuilderAdmissionError::Memory(_))
+        ));
+        assert!(builder.gap_base_projections.is_empty());
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn cleanup_canonicalization_refuses_before_interning() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let prepare = |budget: &SemanticBudget| {
+            let mut builder = builder_with_budget(budget);
+            let exit = point(&mut builder, SemanticEffect::NormalExit);
+            let root = builder
+                .push_scope(
+                    None,
+                    ScopeBinding::Function {
+                        return_target: exit,
+                        throw_target: exit,
+                    },
+                )
+                .unwrap();
+            let scope = builder
+                .push_scope(
+                    Some(root),
+                    ScopeBinding::Cleanup {
+                        region: CleanupRegionId::new(0),
+                    },
+                )
+                .unwrap();
+            (builder, root, scope)
+        };
+        let calibration = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(calibration.clone());
+        let (mut builder, root, scope) = prepare(&budget);
+        let before = calibration.local_live_bytes();
+        builder.capture_cleanup_segment(scope, Some(root)).unwrap();
+        assert!(calibration.local_live_bytes() > before);
+        assert_eq!(builder.cleanup_chains.node_count(), 1);
+        drop(builder);
+        assert_eq!(calibration.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::new(before, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let (mut builder, root, scope) = prepare(&budget);
+        assert!(matches!(
+            builder.capture_cleanup_segment(scope, Some(root)),
+            Err(BuilderAdmissionError::Memory(_))
+        ));
+        assert_eq!(builder.cleanup_chains.node_count(), 0);
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn cancellation_projection_refuses_before_selecting_actions() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let prepare = |budget: &SemanticBudget| {
+            let mut builder = builder_with_budget(budget);
+            let exit = point(&mut builder, SemanticEffect::NormalExit);
+            let root = builder
+                .push_scope(
+                    None,
+                    ScopeBinding::Function {
+                        return_target: exit,
+                        throw_target: exit,
+                    },
+                )
+                .unwrap();
+            let scope = builder
+                .push_scope(
+                    Some(root),
+                    ScopeBinding::Cleanup {
+                        region: CleanupRegionId::new(0),
+                    },
+                )
+                .unwrap();
+            let place = SemanticPlace::MemoryLocation(MemoryLocationId::new(0));
+            builder
+                .register_scope_cleanup_action(
+                    scope,
+                    ScopeCleanupAction::ScopeEnd {
+                        place: place.clone(),
+                        source: SourceMappingId::new(0),
+                        evidence: EvidenceId::new(0),
+                    },
+                )
+                .unwrap();
+            builder.capture_cleanup_segment(scope, Some(root)).unwrap();
+            (builder, scope, exit, place)
+        };
+        let calibration = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(calibration.clone());
+        let (mut builder, scope, exit, place) = prepare(&budget);
+        let before = calibration.local_live_bytes();
+        assert!(
+            builder
+                .resolve_cancellation(scope, exit, &[place])
+                .unwrap()
+                .is_some()
+        );
+        assert!(calibration.local_live_bytes() > before);
+        assert!(builder.cleanup_chains.projection_entries() > 0);
+        drop(builder);
+        assert_eq!(calibration.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::new(before, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let (mut builder, scope, exit, place) = prepare(&budget);
+        assert!(matches!(
+            builder.resolve_cancellation(scope, exit, &[place]),
+            Err(BuilderAdmissionError::Memory(_))
+        ));
+        assert_eq!(builder.cleanup_chains.projection_entries(), 0);
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn cleanup_membership_finalization_is_admitted_before_allocation() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let prepare = |budget: &SemanticBudget| {
+            let mut builder = builder_with_budget(budget);
+            let exit = point(&mut builder, SemanticEffect::NormalExit);
+            let root = builder
+                .push_scope(
+                    None,
+                    ScopeBinding::Function {
+                        return_target: exit,
+                        throw_target: exit,
+                    },
+                )
+                .unwrap();
+            let scope = builder
+                .push_scope(
+                    Some(root),
+                    ScopeBinding::Cleanup {
+                        region: CleanupRegionId::new(0),
+                    },
+                )
+                .unwrap();
+            builder.capture_cleanup_segment(scope, Some(root)).unwrap();
+            builder
+        };
+        let calibration = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(calibration.clone());
+        let mut builder = prepare(&budget);
+        let before = calibration.local_live_bytes();
+        let scratch = builder.reserve_cleanup_finalization().unwrap();
+        assert!(calibration.local_live_bytes() > before);
+        drop(scratch);
+        drop(builder);
+        assert_eq!(calibration.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::new(before, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let mut builder = prepare(&budget);
+        assert!(matches!(
+            builder.reserve_cleanup_finalization(),
+            Err(BuilderAdmissionError::Memory(_))
+        ));
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#9440: cleanup scratch was reused for later live builder allocations"
+    )]
+    fn cleanup_scratch_remains_reserved_when_scopes_grow() {
+        let mut builder = builder();
+        let scope = builder
+            .push_scope(
+                None,
+                ScopeBinding::Cleanup {
+                    region: CleanupRegionId::new(0),
+                },
+            )
+            .unwrap();
+        builder.capture_local_cleanup_segment(scope).unwrap();
+        assert!(builder.extra_scratch_bytes > 0);
+        for index in 1..101 {
+            builder
+                .push_scope(
+                    Some(scope),
+                    ScopeBinding::Cleanup {
+                        region: CleanupRegionId::new(index),
+                    },
+                )
+                .unwrap();
+        }
+        assert!(builder.scratch_memory.bytes() as u64 >= builder.scratch_live_bytes());
+    }
+
+    #[test]
+    fn final_cleanup_census_does_not_readmit_interned_node_bytes() {
+        let mut builder = builder();
+        let scope = builder
+            .push_scope(
+                None,
+                ScopeBinding::Cleanup {
+                    region: CleanupRegionId::new(0),
+                },
+            )
+            .unwrap();
+        builder.capture_local_cleanup_segment(scope).unwrap();
+        assert_eq!(builder.cleanup_chains.node_count(), 1);
+        let parts_before = builder.parts_memory.bytes();
+        let rows_before = builder.prospective_work.nested_entries;
+        builder.record_cleanup_census().unwrap();
+        assert_eq!(builder.parts_memory.bytes(), parts_before);
+        assert_eq!(builder.prospective_work.nested_entries, rows_before + 1);
+    }
+
+    #[test]
+    fn finalization_refusal_and_unwind_release_construction_bytes() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let populate = |budget: &SemanticBudget| {
+            let mut builder = builder_with_budget(budget);
+            for effect in [
+                SemanticEffect::Entry,
+                SemanticEffect::NormalExit,
+                SemanticEffect::ExceptionalExit,
+            ] {
+                point(&mut builder, effect);
+            }
+            builder.reconcile_scratch().unwrap();
+            builder
+        };
+        let calibration = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(calibration.clone());
+        let builder = populate(&budget);
+        let before_finish = calibration.local_live_bytes();
+        assert!(before_finish > 0);
+        drop(builder);
+        assert_eq!(calibration.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::new(before_finish, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let builder = populate(&budget);
+        assert_eq!(memory.local_live_bytes(), before_finish);
+        assert!(matches!(
+            builder
+                .finish_with_work(&brokk_bifrost_core::cancellation::CancellationToken::default()),
+            Err(FinishError::Memory(_))
+        ));
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _builder = populate(&budget);
+            panic!("injected unwind");
+        }));
+        assert!(result.is_err());
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    fn scope_growth_is_admitted_before_allocating_and_releases_on_refusal() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let memory = ExecutionMemoryBudget::unlimited();
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let mut builder = builder_with_budget(&budget);
+        let initial = memory.local_live_bytes();
+        let mut parent = None;
+        for _ in 0..40 {
+            let scope = builder
+                .push_scope(
+                    parent,
+                    ScopeBinding::Function {
+                        return_target: ProgramPointId::new(0),
+                        throw_target: ProgramPointId::new(0),
+                    },
+                )
+                .unwrap();
+            assert!(builder.scratch_memory.bytes() as u64 >= builder.scratch_live_bytes());
+            parent = Some(scope);
+        }
+        let first_growth = {
+            let one_memory = ExecutionMemoryBudget::unlimited();
+            let one_budget = SemanticBudget::producer().with_execution_memory(one_memory.clone());
+            let mut one = builder_with_budget(&one_budget);
+            let before = one_memory.local_live_bytes();
+            one.push_scope(
+                None,
+                ScopeBinding::Function {
+                    return_target: ProgramPointId::new(0),
+                    throw_target: ProgramPointId::new(0),
+                },
+            )
+            .unwrap();
+            one_memory.local_live_bytes() - before
+        };
+        assert!(first_growth > 0);
+        drop(builder);
+        assert_eq!(memory.local_live_bytes(), 0);
+        let tight = ExecutionMemoryBudget::new(initial + first_growth - 1, None);
+        let tight_budget = SemanticBudget::producer().with_execution_memory(tight.clone());
+        let mut refused = builder_with_budget(&tight_budget);
+        assert!(matches!(
+            refused.push_scope(
+                None,
+                ScopeBinding::Function {
+                    return_target: ProgramPointId::new(0),
+                    throw_target: ProgramPointId::new(0),
+                }
+            ),
+            Err(BuilderAdmissionError::Memory(_))
+        ));
+        assert!(refused.scopes.is_empty());
+        assert!(refused.cleanup_scopes.is_empty());
+        drop(refused);
+        assert_eq!(tight.local_live_bytes(), 0);
     }
 
     #[test]
@@ -2527,12 +4139,14 @@ mod tests {
         let point = builder
             .add_point(Vec::new(), source, evidence)
             .expect("point");
-        let scope = builder.push_scope(
-            None,
-            ScopeBinding::Cleanup {
-                region: CleanupRegionId::new(0),
-            },
-        );
+        let scope = builder
+            .push_scope(
+                None,
+                ScopeBinding::Cleanup {
+                    region: CleanupRegionId::new(0),
+                },
+            )
+            .expect("scope admission");
         let first = ScopeCleanupAction::ScopeEnd {
             place: SemanticPlace::MemoryLocation(MemoryLocationId::new(3)),
             source,
@@ -2541,9 +4155,14 @@ mod tests {
         builder
             .register_scope_cleanup_action(scope, first.clone())
             .expect("first action");
-        let before = builder.capture_local_cleanup_segment(scope);
-        let child = builder.push_scope(Some(scope), ScopeBinding::Handler { entry: point });
-        assert_eq!(before, builder.capture_cleanup_segment(child, None));
+        let before = builder.capture_local_cleanup_segment(scope).unwrap();
+        let child = builder
+            .push_scope(Some(scope), ScopeBinding::Handler { entry: point })
+            .expect("scope admission");
+        assert_eq!(
+            before,
+            builder.capture_cleanup_segment(child, None).unwrap()
+        );
         let second = ScopeCleanupAction::ScopeEnd {
             place: SemanticPlace::MemoryLocation(MemoryLocationId::new(8)),
             source,
@@ -2552,7 +4171,7 @@ mod tests {
         builder
             .register_scope_cleanup_action(scope, second.clone())
             .expect("second action");
-        let after = builder.capture_local_cleanup_segment(scope);
+        let after = builder.capture_local_cleanup_segment(scope).unwrap();
         assert_ne!(before.head, after.head);
         let destination =
             CompletionTarget::new(CompletionKind::Normal, point, ControlEdgeKind::Normal);
@@ -2624,15 +4243,19 @@ mod tests {
         let mut builder = builder();
         let normal_exit = point(&mut builder, SemanticEffect::NormalExit);
         let exceptional_exit = point(&mut builder, SemanticEffect::ExceptionalExit);
-        let function = builder.push_scope(
-            None,
-            ScopeBinding::Function {
-                return_target: normal_exit,
-                throw_target: exceptional_exit,
-            },
-        );
+        let function = builder
+            .push_scope(
+                None,
+                ScopeBinding::Function {
+                    return_target: normal_exit,
+                    throw_target: exceptional_exit,
+                },
+            )
+            .expect("scope admission");
         let region = CleanupRegionId::new(0);
-        let cleanup = builder.push_scope(Some(function), ScopeBinding::Cleanup { region });
+        let cleanup = builder
+            .push_scope(Some(function), ScopeBinding::Cleanup { region })
+            .expect("scope admission");
         let local = SemanticPlace::MemoryLocation(MemoryLocationId::new(3));
         let retained = SemanticPlace::MemoryLocation(MemoryLocationId::new(8));
         for action in [
@@ -2669,6 +4292,7 @@ mod tests {
                 cleanup,
                 &CompletionRequest::new(CompletionKind::Return, None),
             )
+            .unwrap()
             .expect("return crosses the cleanup scope");
         assert_eq!(
             builder.cleanup_regions(&return_route).collect::<Vec<_>>(),
@@ -2685,7 +4309,9 @@ mod tests {
             ] if first == &local && second == &local && third == &retained && fourth == &retained && actual == &region
         ));
 
-        let normal_route = builder.normal_cleanup_completion(region, normal_exit);
+        let normal_route = builder
+            .normal_cleanup_completion(region, normal_exit)
+            .unwrap();
         assert_eq!(
             route_operations(&builder, &normal_route).as_slice(),
             route_operations(&builder, &return_route).as_slice()
@@ -2693,6 +4319,7 @@ mod tests {
 
         let cancellation = builder
             .resolve_cancellation(cleanup, exceptional_exit, std::slice::from_ref(&retained))
+            .unwrap()
             .expect("cancellation reaches the function boundary");
         assert_eq!(
             cancellation.destination().edge_kind(),
@@ -2713,39 +4340,49 @@ mod tests {
         let mut builder = builder();
         let normal_exit = point(&mut builder, SemanticEffect::NormalExit);
         let exceptional_exit = point(&mut builder, SemanticEffect::ExceptionalExit);
-        let function = builder.push_scope(
-            None,
-            ScopeBinding::Function {
-                return_target: normal_exit,
-                throw_target: exceptional_exit,
-            },
-        );
-        let outer = builder.push_scope(
-            Some(function),
-            ScopeBinding::Cleanup {
-                region: CleanupRegionId::new(9),
-            },
-        );
-        let shared = builder.push_scope(
-            Some(outer),
-            ScopeBinding::Cleanup {
-                region: CleanupRegionId::new(4),
-            },
-        );
+        let function = builder
+            .push_scope(
+                None,
+                ScopeBinding::Function {
+                    return_target: normal_exit,
+                    throw_target: exceptional_exit,
+                },
+            )
+            .expect("scope admission");
+        let outer = builder
+            .push_scope(
+                Some(function),
+                ScopeBinding::Cleanup {
+                    region: CleanupRegionId::new(9),
+                },
+            )
+            .expect("scope admission");
+        let shared = builder
+            .push_scope(
+                Some(outer),
+                ScopeBinding::Cleanup {
+                    region: CleanupRegionId::new(4),
+                },
+            )
+            .expect("scope admission");
         let route_without_extra_scope = builder
             .resolve_completion(
                 shared,
                 &CompletionRequest::new(CompletionKind::Return, None),
             )
+            .unwrap()
             .expect("return resolves through shared cleanup");
-        let inner = builder.push_scope(
-            Some(shared),
-            ScopeBinding::Cleanup {
-                region: CleanupRegionId::new(2),
-            },
-        );
+        let inner = builder
+            .push_scope(
+                Some(shared),
+                ScopeBinding::Cleanup {
+                    region: CleanupRegionId::new(2),
+                },
+            )
+            .expect("scope admission");
         let route_with_extra_scope = builder
             .resolve_completion(inner, &CompletionRequest::new(CompletionKind::Return, None))
+            .unwrap()
             .expect("nested return resolves through shared cleanup");
 
         let (first, first_created) = builder
@@ -2833,6 +4470,9 @@ mod tests {
                 })
                 .expect_err("owned value text must be checked before retention");
 
+            let BuilderAdmissionError::Rows(error) = error else {
+                panic!("expected row budget refusal")
+            };
             assert_eq!(error.dimension(), SemanticBudgetDimension::OwnedTextBytes);
             assert_eq!(error.limit(), limit);
             assert_eq!(error.attempted(), baseline + text_bytes);
@@ -2893,6 +4533,9 @@ mod tests {
                 })
                 .expect_err("owned argument-domain text must be checked before retention");
 
+            let BuilderAdmissionError::Rows(error) = error else {
+                panic!("expected row budget refusal")
+            };
             assert_eq!(error.dimension(), SemanticBudgetDimension::OwnedTextBytes);
             assert_eq!(error.limit(), limit);
             assert_eq!(error.attempted(), baseline + text_bytes);
@@ -2906,31 +4549,36 @@ mod tests {
         let loop_break = point(&mut builder, SemanticEffect::Entry);
         let loop_continue = point(&mut builder, SemanticEffect::Entry);
         let block_break = point(&mut builder, SemanticEffect::Entry);
-        let loop_scope = builder.push_scope(
-            None,
-            ScopeBinding::Loop {
-                label: Some("outer".into()),
-                break_target: loop_break,
-                break_edge_kind: ControlEdgeKind::Normal,
-                continue_target: loop_continue,
-                continue_edge_kind: ControlEdgeKind::LoopBack,
-            },
-        );
-        let block_scope = builder.push_scope(
-            Some(loop_scope),
-            ScopeBinding::Breakable {
-                label: Some("block".into()),
-                accepts_unlabeled: false,
-                break_target: block_break,
-                break_edge_kind: ControlEdgeKind::Normal,
-            },
-        );
+        let loop_scope = builder
+            .push_scope(
+                None,
+                ScopeBinding::Loop {
+                    label: Some("outer".into()),
+                    break_target: loop_break,
+                    break_edge_kind: ControlEdgeKind::Normal,
+                    continue_target: loop_continue,
+                    continue_edge_kind: ControlEdgeKind::LoopBack,
+                },
+            )
+            .expect("scope admission");
+        let block_scope = builder
+            .push_scope(
+                Some(loop_scope),
+                ScopeBinding::Breakable {
+                    label: Some("block".into()),
+                    accepts_unlabeled: false,
+                    break_target: block_break,
+                    break_edge_kind: ControlEdgeKind::Normal,
+                },
+            )
+            .expect("scope admission");
 
         let unlabeled = builder
             .resolve_completion(
                 block_scope,
                 &CompletionRequest::new(CompletionKind::Break, None),
             )
+            .unwrap()
             .expect("unlabeled break should resolve to the enclosing loop");
         assert_eq!(unlabeled.destination().target(), loop_break);
 
@@ -2939,6 +4587,7 @@ mod tests {
                 block_scope,
                 &CompletionRequest::new(CompletionKind::Break, Some("block")),
             )
+            .unwrap()
             .expect("matching labeled break should resolve to the block merge");
         assert_eq!(labeled.destination().target(), block_break);
     }
@@ -2952,64 +4601,79 @@ mod tests {
         let switch_merge = point(&mut builder, SemanticEffect::Entry);
         let loop_continue = point(&mut builder, SemanticEffect::Entry);
         let handler_entry = point(&mut builder, SemanticEffect::Entry);
-        let function = builder.push_scope(
-            None,
-            ScopeBinding::Function {
-                return_target: normal_exit,
-                throw_target: exceptional_exit,
-            },
-        );
-        let outer_yieldable = builder.push_scope(
-            Some(function),
-            ScopeBinding::Yieldable {
-                yield_target: outer_switch_merge,
-                yield_edge_kind: ControlEdgeKind::Normal,
-            },
-        );
-        let yieldable = builder.push_scope(
-            Some(outer_yieldable),
-            ScopeBinding::Yieldable {
-                yield_target: switch_merge,
-                yield_edge_kind: ControlEdgeKind::Normal,
-            },
-        );
-        let loop_scope = builder.push_scope(
-            Some(yieldable),
-            ScopeBinding::Loop {
-                label: None,
-                break_target: switch_merge,
-                break_edge_kind: ControlEdgeKind::Normal,
-                continue_target: loop_continue,
-                continue_edge_kind: ControlEdgeKind::LoopBack,
-            },
-        );
-        let breakable = builder.push_scope(
-            Some(loop_scope),
-            ScopeBinding::Breakable {
-                label: None,
-                accepts_unlabeled: true,
-                break_target: switch_merge,
-                break_edge_kind: ControlEdgeKind::Normal,
-            },
-        );
-        let handler = builder.push_scope(
-            Some(breakable),
-            ScopeBinding::Handler {
-                entry: handler_entry,
-            },
-        );
-        let cleanup = builder.push_scope(
-            Some(handler),
-            ScopeBinding::Cleanup {
-                region: CleanupRegionId::new(7),
-            },
-        );
+        let function = builder
+            .push_scope(
+                None,
+                ScopeBinding::Function {
+                    return_target: normal_exit,
+                    throw_target: exceptional_exit,
+                },
+            )
+            .expect("scope admission");
+        let outer_yieldable = builder
+            .push_scope(
+                Some(function),
+                ScopeBinding::Yieldable {
+                    yield_target: outer_switch_merge,
+                    yield_edge_kind: ControlEdgeKind::Normal,
+                },
+            )
+            .expect("scope admission");
+        let yieldable = builder
+            .push_scope(
+                Some(outer_yieldable),
+                ScopeBinding::Yieldable {
+                    yield_target: switch_merge,
+                    yield_edge_kind: ControlEdgeKind::Normal,
+                },
+            )
+            .expect("scope admission");
+        let loop_scope = builder
+            .push_scope(
+                Some(yieldable),
+                ScopeBinding::Loop {
+                    label: None,
+                    break_target: switch_merge,
+                    break_edge_kind: ControlEdgeKind::Normal,
+                    continue_target: loop_continue,
+                    continue_edge_kind: ControlEdgeKind::LoopBack,
+                },
+            )
+            .expect("scope admission");
+        let breakable = builder
+            .push_scope(
+                Some(loop_scope),
+                ScopeBinding::Breakable {
+                    label: None,
+                    accepts_unlabeled: true,
+                    break_target: switch_merge,
+                    break_edge_kind: ControlEdgeKind::Normal,
+                },
+            )
+            .expect("scope admission");
+        let handler = builder
+            .push_scope(
+                Some(breakable),
+                ScopeBinding::Handler {
+                    entry: handler_entry,
+                },
+            )
+            .expect("scope admission");
+        let cleanup = builder
+            .push_scope(
+                Some(handler),
+                ScopeBinding::Cleanup {
+                    region: CleanupRegionId::new(7),
+                },
+            )
+            .expect("scope admission");
 
         let route = builder
             .resolve_completion(
                 cleanup,
                 &CompletionRequest::new(CompletionKind::Yield, None),
             )
+            .unwrap()
             .expect("yield should resolve to the surrounding switch expression");
 
         assert_eq!(route.destination().kind, CompletionKind::Yield);
@@ -3041,24 +4705,28 @@ mod tests {
         let dead_normal = point(&mut builder, SemanticEffect::NormalExit);
         let dead_exceptional = point(&mut builder, SemanticEffect::ExceptionalExit);
         let dead_control = point(&mut builder, SemanticEffect::Entry);
-        let live_loop = builder.push_scope(
-            None,
-            ScopeBinding::Loop {
-                label: Some("outer".into()),
-                break_target: live_exit,
-                break_edge_kind: ControlEdgeKind::Normal,
-                continue_target: live_exit,
-                continue_edge_kind: ControlEdgeKind::LoopBack,
-            },
-        );
-        let disconnected = builder.push_scope(
-            Some(live_loop),
-            ScopeBinding::Disconnected {
-                normal_target: dead_normal,
-                exceptional_target: dead_exceptional,
-                control_target: dead_control,
-            },
-        );
+        let live_loop = builder
+            .push_scope(
+                None,
+                ScopeBinding::Loop {
+                    label: Some("outer".into()),
+                    break_target: live_exit,
+                    break_edge_kind: ControlEdgeKind::Normal,
+                    continue_target: live_exit,
+                    continue_edge_kind: ControlEdgeKind::LoopBack,
+                },
+            )
+            .expect("scope admission");
+        let disconnected = builder
+            .push_scope(
+                Some(live_loop),
+                ScopeBinding::Disconnected {
+                    normal_target: dead_normal,
+                    exceptional_target: dead_exceptional,
+                    control_target: dead_control,
+                },
+            )
+            .expect("scope admission");
 
         for (kind, label, edge_kind) in [
             (
@@ -3075,6 +4743,7 @@ mod tests {
         ] {
             let route = builder
                 .resolve_completion(disconnected, &CompletionRequest::new(kind, label))
+                .unwrap()
                 .expect("disconnected completion should resolve");
             assert_eq!(route.destination().target(), dead_control);
             assert_eq!(route.destination().edge_kind(), edge_kind);
@@ -3208,42 +4877,53 @@ mod tests {
         let mut builder = builder();
         let normal = point(&mut builder, SemanticEffect::NormalExit);
         let exceptional = point(&mut builder, SemanticEffect::ExceptionalExit);
-        let function = builder.push_scope(
-            None,
-            ScopeBinding::Function {
-                return_target: normal,
-                throw_target: exceptional,
-            },
-        );
-        let yieldable = builder.push_scope(
-            Some(function),
-            ScopeBinding::Yieldable {
-                // Match the function return target deliberately: the cleanup
-                // cache must distinguish these routes by completion kind.
-                yield_target: normal,
-                yield_edge_kind: ControlEdgeKind::Normal,
-            },
-        );
-        let outer = builder.push_scope(
-            Some(yieldable),
-            ScopeBinding::Cleanup {
-                region: CleanupRegionId::new(1),
-            },
-        );
-        let inner = builder.push_scope(
-            Some(outer),
-            ScopeBinding::Cleanup {
-                region: CleanupRegionId::new(2),
-            },
-        );
+        let function = builder
+            .push_scope(
+                None,
+                ScopeBinding::Function {
+                    return_target: normal,
+                    throw_target: exceptional,
+                },
+            )
+            .expect("scope admission");
+        let yieldable = builder
+            .push_scope(
+                Some(function),
+                ScopeBinding::Yieldable {
+                    // Match the function return target deliberately: the cleanup
+                    // cache must distinguish these routes by completion kind.
+                    yield_target: normal,
+                    yield_edge_kind: ControlEdgeKind::Normal,
+                },
+            )
+            .expect("scope admission");
+        let outer = builder
+            .push_scope(
+                Some(yieldable),
+                ScopeBinding::Cleanup {
+                    region: CleanupRegionId::new(1),
+                },
+            )
+            .expect("scope admission");
+        let inner = builder
+            .push_scope(
+                Some(outer),
+                ScopeBinding::Cleanup {
+                    region: CleanupRegionId::new(2),
+                },
+            )
+            .expect("scope admission");
         let returning = builder
             .resolve_completion(inner, &CompletionRequest::new(CompletionKind::Return, None))
+            .unwrap()
             .expect("return route");
         let throwing = builder
             .resolve_completion(inner, &CompletionRequest::new(CompletionKind::Throw, None))
+            .unwrap()
             .expect("throw route");
         let yielding = builder
             .resolve_completion(inner, &CompletionRequest::new(CompletionKind::Yield, None))
+            .unwrap()
             .expect("yield route");
 
         let (return_entry, created) = builder
@@ -3307,5 +4987,69 @@ mod tests {
         assert_eq!(exceeded.dimension(), SemanticBudgetDimension::Blocks);
         assert_eq!(exceeded.limit(), 2);
         assert_eq!(exceeded.attempted(), 3);
+    }
+
+    fn edge(
+        builder: &mut ProcedureCfgBuilder,
+        source_point: ProgramPointId,
+        target_point: ProgramPointId,
+        kind: ControlEdgeKind,
+    ) {
+        builder
+            .add_edge(ControlEdge {
+                source_point,
+                target_point,
+                kind,
+                source: SourceMappingId::new(0),
+                evidence: EvidenceId::new(0),
+            })
+            .expect("edge");
+    }
+
+    #[test]
+    fn sole_predecessor_accepts_the_recorded_edge() {
+        let mut builder = builder();
+        let source = point(&mut builder, SemanticEffect::Entry);
+        let target = point(&mut builder, SemanticEffect::NormalExit);
+        edge(
+            &mut builder,
+            source,
+            target,
+            ControlEdgeKind::ConditionalTrue,
+        );
+        builder.assert_sole_predecessor(target, source, ControlEdgeKind::ConditionalTrue);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected exactly one predecessor")]
+    fn sole_predecessor_rejects_a_second_predecessor() {
+        let mut builder = builder();
+        let first = point(&mut builder, SemanticEffect::Entry);
+        let second = point(&mut builder, SemanticEffect::Entry);
+        let target = point(&mut builder, SemanticEffect::NormalExit);
+        edge(&mut builder, first, target, ControlEdgeKind::Normal);
+        edge(&mut builder, second, target, ControlEdgeKind::Normal);
+        builder.assert_sole_predecessor(target, first, ControlEdgeKind::Normal);
+    }
+
+    #[test]
+    #[should_panic(expected = "is not")]
+    fn sole_predecessor_rejects_a_wrong_source() {
+        let mut builder = builder();
+        let source = point(&mut builder, SemanticEffect::Entry);
+        let other = point(&mut builder, SemanticEffect::Entry);
+        let target = point(&mut builder, SemanticEffect::NormalExit);
+        edge(&mut builder, source, target, ControlEdgeKind::Normal);
+        builder.assert_sole_predecessor(target, other, ControlEdgeKind::Normal);
+    }
+
+    #[test]
+    #[should_panic(expected = "wrong kind")]
+    fn sole_predecessor_rejects_a_wrong_kind() {
+        let mut builder = builder();
+        let source = point(&mut builder, SemanticEffect::Entry);
+        let target = point(&mut builder, SemanticEffect::NormalExit);
+        edge(&mut builder, source, target, ControlEdgeKind::Normal);
+        builder.assert_sole_predecessor(target, source, ControlEdgeKind::ConditionalTrue);
     }
 }

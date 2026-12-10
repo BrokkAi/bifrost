@@ -14,12 +14,11 @@ use crate::analyzer::usages::get_definition::{
     parse_tree_for_language, resolve_definition_batch_with_source,
     resolve_definition_batch_with_source_within,
 };
-use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
+use crate::analyzer::{CodeUnit, IAnalyzer, Language, ProjectFile, Range};
 use crate::cancellation::CancellationToken;
 use crate::hash::HashMap;
-use std::collections::BTreeSet;
-use crate::analyzer::{CodeUnit, IAnalyzer, Language, ProjectFile, Range};
 use crate::query::JavaRule;
+use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
 use brokk_bifrost_core::analyzer::model::SignatureMetadata;
 use brokk_bifrost_core::analyzer::structural::resolution::{
     DeclaredVisibility, MethodFamilyRelation,
@@ -28,6 +27,7 @@ use brokk_bifrost_jvm::java::graph::return_type::java_type_name_components;
 use brokk_bifrost_jvm::java::javadoc::{
     JavadocBlockFacts, JavadocTagKind, parse_block_comment, preceding_javadoc_comment,
 };
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use tree_sitter::{Node, Tree};
 
@@ -35,6 +35,7 @@ use super::documentation_tags::{NamedTag, missing_tag, unknown_tag_ranges};
 use super::field_metadata::{FieldSite, field_sites};
 use super::language_rules::{
     LanguageRuleMatch, LanguageRuleMatches, ReferenceScanCharge, RuleReferenceScans, UndecidedSite,
+    declaration_name_range,
 };
 
 const KNOWN_CHECKED_JDK_TYPES: &[&str] = &[
@@ -130,9 +131,25 @@ pub(super) fn matches_for_file(
             file,
         );
     }
+    if matches!(rule, JavaRule::ConstructorTypo | JavaRule::RawReturnType) {
+        let matches = match rule {
+            JavaRule::ConstructorTypo => constructor_typos(&tree, source, &mut undecided),
+            JavaRule::RawReturnType => {
+                raw_return_types(analyzer, file, source, &tree, &mut undecided)
+            }
+
+            _ => unreachable!(),
+        };
+        return LanguageRuleMatches::decided(
+            matches,
+            undecided,
+            Language::Java.config_label(),
+            rule.label(),
+            file,
+        );
+    }
     let ranges = match rule {
-        JavaRule::NonFinalImmutableField => {
-            non_final_immutable_fields(
+        JavaRule::NonFinalImmutableField => non_final_immutable_fields(
             analyzer,
             file,
             &tree,
@@ -141,18 +158,17 @@ pub(super) fn matches_for_file(
             scans,
             write_sites,
             &mut undecided,
-        )
-        }
+        ),
         JavaRule::NonPrivateField => non_private_fields(&tree, source, &fields),
         JavaRule::MisnamedConstant => misnamed_constants(&tree, source, &fields),
         JavaRule::MisnamedVariable => misnamed_variables(&tree, source, &fields),
         JavaRule::UnderscoreIdentifier => named_declarations(&tree, source, "_"),
         JavaRule::EnumIdentifier => named_declarations(&tree, source, "enum"),
-        JavaRule::ConstructorTypo => constructor_typos(&tree, source),
+
         JavaRule::RawConstructorInvocation => {
             raw_constructor_invocations(analyzer, file, source, &tree, &mut undecided)
         }
-        JavaRule::RawReturnType => raw_return_types(analyzer, file, source, &tree, &mut undecided),
+
         JavaRule::RawVariable => raw_variables(analyzer, file, source, &tree, &mut undecided),
         JavaRule::TypeBoundExtendsFinal => {
             type_bounds_extending_final(analyzer, file, source, &tree, &mut undecided)
@@ -213,6 +229,22 @@ fn record_decision(
     }
 }
 
+fn record_named_match(
+    node: Node<'_>,
+    matches: &mut Vec<LanguageRuleMatch>,
+    undecided: &mut Vec<UndecidedSite>,
+) {
+    let select = node_range(node);
+    if let Some(report) = declaration_name_range(node) {
+        matches.push(LanguageRuleMatch::anchored(select, report));
+    } else {
+        undecided.push(UndecidedSite::at(
+            select,
+            "declaration name is missing or malformed",
+        ));
+    }
+}
+
 fn javadoc_matches(
     analyzer: &dyn IAnalyzer,
     file: &ProjectFile,
@@ -228,8 +260,10 @@ fn javadoc_matches(
     for node in descendants(tree.root_node()) {
         match rule {
             JavaRule::UndocumentedType if is_type_declaration(node) => {
-                if undocumented_type(analyzer, &sites, node, &source) {
-                    tag_matches.push(LanguageRuleMatch::from(node_range(node)));
+                match undocumented_type(analyzer, &sites, node, &source) {
+                    Decision::Holds => record_named_match(node, &mut tag_matches, undecided),
+                    Decision::Fails => {}
+                    Decision::Undecided(reason) => undecided.push(UndecidedSite::at(node_range(node), reason)),
                 }
             }
             JavaRule::UnknownJavadocParameter if is_type_declaration(node) => {
@@ -282,12 +316,13 @@ fn javadoc_matches(
                             heuristic: None,
                         }));
                     }
-                    _ => record_decision(
-                        callable_rule_matches(analyzer, &sites, node, &source, rule),
-                        select,
-                        &mut ranges,
-                        undecided,
-                    ),
+                    _ => match callable_rule_matches(analyzer, &sites, node, &source, rule) {
+                        Decision::Holds => record_named_match(node, &mut tag_matches, undecided),
+                        Decision::Fails => {}
+                        Decision::Undecided(reason) => {
+                            undecided.push(UndecidedSite::at(select, reason))
+                        }
+                    },
                 }
             }
             _ => {}
@@ -399,12 +434,21 @@ fn non_final_immutable_fields(
     // could not be decided, each with its own cause.
     let mut mutated = vec![false; candidates.len()];
     let mut unsettled: Vec<Vec<UndecidedSite>> = candidates.iter().map(|_| Vec::new()).collect();
-    let units = candidates.iter().map(|field| &field.unit).collect::<Vec<_>>();
+    let units = candidates
+        .iter()
+        .map(|field| &field.unit)
+        .collect::<Vec<_>>();
     let writes = later_writes(&candidates, tree.root_node(), source)
         .into_iter()
         .map(|(candidate, target)| (candidate, node_range(target)))
         .collect::<Vec<_>>();
-    write_sites.resolve(analyzer, scans.cancellation, file, source, writes.iter().map(|(_, range)| *range));
+    write_sites.resolve(
+        analyzer,
+        scans.cancellation,
+        file,
+        source,
+        writes.iter().map(|(_, range)| *range),
+    );
     for (candidate, range) in writes {
         write_sites.settle(
             analyzer,
@@ -602,7 +646,10 @@ impl JavaWriteSites {
         let mut source_bytes = 0usize;
         let mut examined = 0usize;
         for file in unread.into_iter().take(max_files.saturating_add(1)) {
-            if scans.cancellation.is_some_and(CancellationToken::is_cancelled) {
+            if scans
+                .cancellation
+                .is_some_and(CancellationToken::is_cancelled)
+            {
                 return Err((
                     "reading the files that may write the field was cancelled",
                     DerivationExecutionCause::Cancelled,
@@ -694,9 +741,7 @@ fn settle_writes_in_other_files(
     unsettled: &mut [Vec<UndecidedSite>],
 ) {
     use crate::analyzer::DescendantIndexScope;
-    use crate::analyzer::usages::candidates::{
-        find_java_field_candidates_in_language_within,
-    };
+    use crate::analyzer::usages::candidates::find_java_field_candidates_in_language_within;
     if exposed.is_empty() {
         return;
     }
@@ -811,7 +856,13 @@ fn settle_writes_in_other_files(
                     ),
                 );
             };
-            write_sites.resolve(analyzer, Some(cancellation), other, &text, writes.iter().map(|(_, range)| *range));
+            write_sites.resolve(
+                analyzer,
+                Some(cancellation),
+                other,
+                &text,
+                writes.iter().map(|(_, range)| *range),
+            );
         }
         for (index, range) in writes {
             write_sites.settle(
@@ -939,24 +990,41 @@ fn named_declarations(tree: &Tree, source: &str, wanted: &str) -> Vec<Range> {
     ranges
 }
 
-fn constructor_typos(tree: &Tree, source: &str) -> Vec<Range> {
-    descendants(tree.root_node())
+fn constructor_typos(
+    tree: &Tree,
+    source: &str,
+    undecided: &mut Vec<UndecidedSite>,
+) -> Vec<LanguageRuleMatch> {
+    let mut matches = Vec::new();
+    for method in descendants(tree.root_node())
         .into_iter()
         .filter(|node| node.kind() == "method_declaration")
-        .filter(|method| {
-            let Some(name) = method.child_by_field_name("name") else {
-                return false;
-            };
-            let Some(owner) = enclosing_type(*method) else {
-                return false;
-            };
-            let Some(owner_name) = owner.child_by_field_name("name") else {
-                return false;
-            };
-            node_text(source, name) == node_text(source, owner_name)
-        })
-        .map(node_range)
-        .collect()
+    {
+        let Some(owner) = enclosing_type(method) else {
+            continue;
+        };
+        let Some(name) = method.child_by_field_name("name") else {
+            undecided.push(UndecidedSite::at(
+                node_range(method),
+                "declaration name is missing or malformed",
+            ));
+            continue;
+        };
+        if declaration_name_range(method).is_none() {
+            undecided.push(UndecidedSite::at(
+                node_range(method),
+                "declaration name is missing or malformed",
+            ));
+            continue;
+        }
+        let Some(owner_name) = owner.child_by_field_name("name") else {
+            continue;
+        };
+        if node_text(source, name) == node_text(source, owner_name) {
+            record_named_match(method, &mut matches, undecided);
+        }
+    }
+    matches
 }
 
 fn declaration_name(node: Node<'_>) -> Option<Node<'_>> {
@@ -1207,7 +1275,7 @@ fn raw_return_types(
     source: &str,
     tree: &Tree,
     undecided: &mut Vec<UndecidedSite>,
-) -> Vec<Range> {
+) -> Vec<LanguageRuleMatch> {
     let mut ranges = Vec::new();
     for method in descendants(tree.root_node()) {
         if method.kind() != "method_declaration" {
@@ -1216,12 +1284,18 @@ fn raw_return_types(
         let Some(named) = method.child_by_field_name("type").and_then(raw_named_type) else {
             continue;
         };
-        record_decision(
-            is_generic_declaration(analyzer, file, source, tree, named),
-            node_range(method),
-            &mut ranges,
-            undecided,
-        );
+        let select = node_range(method);
+        match is_generic_declaration(analyzer, file, source, tree, named) {
+            Decision::Holds if !named.is_missing() && !named.is_error() && !named.has_error() => {
+                ranges.push(LanguageRuleMatch::anchored(select, node_range(named)))
+            }
+            Decision::Holds => undecided.push(UndecidedSite::at(
+                select,
+                "return type is missing or malformed",
+            )),
+            Decision::Undecided(reason) => undecided.push(UndecidedSite::at(select, reason)),
+            Decision::Fails => {}
+        }
     }
     ranges
 }
@@ -1626,7 +1700,10 @@ fn model_type_declaration(
     let fact = &matched.record;
     let finality = if fact.is_final.is_some() {
         fact.is_final
-    } else if matched.shard.manifest.schema_version >= crate::analyzer::semantic_model::CLASS_FINALITY_MIN_SCHEMA_VERSION || fact.is_sealed {
+    } else if matched.shard.manifest.schema_version
+        >= crate::analyzer::semantic_model::CLASS_FINALITY_MIN_SCHEMA_VERSION
+        || fact.is_sealed
+    {
         None
     } else {
         match (
@@ -2004,23 +2081,31 @@ fn site_for<'a>(sites: &'a [DeclarationSite], node: Node<'_>) -> Option<&'a Decl
     sites.iter().find(|site| site.range == range)
 }
 
+fn missing_declaration_site(node: Node<'_>) -> Decision {
+    Decision::Undecided(if declaration_name_range(node).is_none() {
+        "declaration name is missing or malformed"
+    } else {
+        "declaration site is unavailable"
+    })
+}
+
 fn undocumented_type(
     _analyzer: &dyn IAnalyzer,
     sites: &[DeclarationSite],
     node: Node<'_>,
     source: &str,
-) -> bool {
-    let Some(site) = site_for(sites, node) else {
-        return false;
-    };
-    if !is_public(site) || is_generated(site, node, source) {
-        return false;
-    }
-    match documentation(node, source) {
+) -> Decision {
+    let documented = match documentation(node, source) {
         None => true,
         Some(facts) if facts.complete => !facts.acceptable_text,
         Some(_) => false,
-    }
+    };
+    Decision::from_bool(documented).and(|| {
+        let Some(site) = site_for(sites, node) else {
+            return missing_declaration_site(node);
+        };
+        Decision::from_bool(is_public(site) && !is_generated(site, node, source))
+    })
 }
 
 fn callable_rule_matches(
@@ -2030,9 +2115,6 @@ fn callable_rule_matches(
     source: &str,
     rule: JavaRule,
 ) -> Decision {
-    let Some(site) = site_for(sites, callable) else {
-        return Decision::Fails;
-    };
     let documented = match documentation(callable, source) {
         None => Decision::from_bool(rule == JavaRule::UndocumentedFunction),
         Some(documentation) if !documentation.complete => Decision::Fails,
@@ -2040,20 +2122,26 @@ fn callable_rule_matches(
             JavaRule::UndocumentedFunction => Decision::from_bool(!documentation.acceptable_text),
             JavaRule::UndocumentedReturnValue => Decision::from_bool(
                 is_non_void_method(callable)
-                    && !documentation
-                        .tags
-                        .iter()
-                        .any(|tag| tag.kind == JavadocTagKind::Return && tag.acceptable),
+                    && !documentation.tags.iter().any(|tag| tag.kind == JavadocTagKind::Return && tag.acceptable),
             ),
             JavaRule::UndocumentedException => {
-                undocumented_exception(analyzer, site, callable, &documentation, source)
+                let uncovered = uncovered_throws(callable, &documentation, source);
+                if uncovered.is_empty() {
+                    Decision::Fails
+                } else {
+                    match site_for(sites, callable) {
+                        Some(site) => undocumented_exception(analyzer, site, &uncovered, source),
+                        None => missing_declaration_site(callable),
+                    }
+                }
             }
             _ => Decision::Fails,
         },
     };
-    // Eligibility asks for the method family, which can be unproven; consult
-    // it only for a callable whose documentation would otherwise match.
-    documented.and(|| callable_is_eligible(analyzer, site, callable, source))
+    documented.and(|| match site_for(sites, callable) {
+        Some(site) => callable_is_eligible(analyzer, site, callable, source),
+        None => missing_declaration_site(callable),
+    })
 }
 
 fn undocumented_parameter(
@@ -2187,24 +2275,34 @@ fn javadoc_tag_range(
     }
 }
 
+/// Declared exceptions that no acceptable `@throws`/`@exception` tag names.
+/// This is syntax and Javadoc only, so it needs no declaration site.
+fn uncovered_throws<'tree>(
+    callable: Node<'tree>,
+    documentation: &JavadocBlockFacts,
+    source: &str,
+) -> Vec<(Node<'tree>, String)> {
+    declared_throws(callable, source)
+        .into_iter()
+        .filter(|(_, name)| {
+            !documentation.tags.iter().any(|tag| {
+                tag.kind == JavadocTagKind::Throws
+                    && tag.acceptable
+                    && type_terminal(name).is_some_and(|terminal| tag.terminal_name.as_deref() == Some(terminal))
+            })
+        })
+        .collect()
+}
+
 fn undocumented_exception(
     analyzer: &dyn IAnalyzer,
     site: &DeclarationSite,
-    callable: Node<'_>,
-    documentation: &JavadocBlockFacts,
+    uncovered: &[(Node<'_>, String)],
     source: &str,
 ) -> Decision {
     let mut unclassified = false;
-    for (type_node, name) in declared_throws(callable, source) {
-        let documented = documentation.tags.iter().any(|tag| {
-            tag.kind == JavadocTagKind::Throws
-                && tag.terminal_name.as_deref() == type_terminal(&name)
-                && tag.acceptable
-        });
-        if documented {
-            continue;
-        }
-        match exception_status(analyzer, site.unit.source(), source, type_node, &name) {
+    for (type_node, name) in uncovered {
+        match exception_status(analyzer, site.unit.source(), source, *type_node, name) {
             ExceptionStatus::Checked => return Decision::Holds,
             ExceptionStatus::Unchecked => {}
             ExceptionStatus::Unknown => unclassified = true,
@@ -2657,5 +2755,126 @@ mod tests {
         assert!(preceding_javadoc_comment(class, source).is_some());
         assert!(preceding_javadoc_comment(method, source).is_some());
         assert!(documentation(method, source).is_some_and(|facts| facts.complete));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15673: recovered declaration names must not produce body-wide findings"
+    )]
+    fn recovered_class_name_cannot_be_used_as_an_anchor() {
+        let examples = [
+            "public class { }",
+            "public class extends Parent { }",
+            "public class implements Runnable { }",
+            "public class <T> { }",
+            "public interface extends Runnable { }",
+            "public class Outer { void () {} }",
+        ];
+        let trees = examples.map(|source| parse_tree(source).expect("Java grammar"));
+        let node = trees
+            .iter()
+            .flat_map(|tree| descendants(tree.root_node()))
+            .find(|node| {
+                matches!(
+                    node.kind(),
+                    "class_declaration" | "interface_declaration" | "method_declaration"
+                ) && declaration_name_range(*node).is_none()
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "no recovered declaration: {:?}",
+                    trees
+                        .iter()
+                        .map(|tree| tree.root_node().to_sexp())
+                        .collect::<Vec<_>>()
+                )
+            });
+        let mut matches = Vec::new();
+        let mut undecided = Vec::new();
+        record_named_match(node, &mut matches, &mut undecided);
+        assert!(matches.is_empty());
+        assert_eq!(undecided.len(), 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15673: a recovered Java name must not turn a decided negative into incompleteness"
+    )]
+    fn recovered_callable_name_only_requires_an_anchor_for_possible_matches() {
+        use crate::analyzer::JavaAnalyzer;
+        use crate::analyzer::Language;
+        use super::super::tests::inline_project::InlineTestProject;
+
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Outer.java", "public class Outer {}")
+            .build();
+        let analyzer = JavaAnalyzer::from_project(project.project().clone());
+        for (source, rule, expected) in [
+            ("public class Outer { /** Explains. */ public void () {} }", JavaRule::UndocumentedFunction, false),
+            ("public class Outer { private void () {} }", JavaRule::UndocumentedFunction, true),
+            ("public class Outer { /** Explains. */ public void () {} }", JavaRule::UndocumentedReturnValue, false),
+            ("public class Outer { public int () { return 1; } }", JavaRule::UndocumentedReturnValue, false),
+            ("public class Outer { /** Explains. */ public int () { return 1; } }", JavaRule::UndocumentedReturnValue, true),
+            ("public class Outer { /** Explains. */ public void () {} }", JavaRule::UndocumentedException, false),
+            ("public class Outer { public void () {} }", JavaRule::UndocumentedFunction, true),
+            ("/** Explains. */ public class extends Parent { }", JavaRule::UndocumentedType, false),
+            ("public class extends Parent { }", JavaRule::UndocumentedType, true),
+        ] {
+            let tree = parse_tree(source).expect("Java grammar");
+            let node = descendants(tree.root_node()).into_iter().find(|node| {
+                (if rule == JavaRule::UndocumentedType { is_type_declaration(*node) } else { is_callable(*node) })
+                    && (rule == JavaRule::UndocumentedType || declaration_name_range(*node).is_none())
+            }).unwrap_or_else(|| panic!("no recovered declaration {source}: {}", tree.root_node().to_sexp()));
+            let decision = if rule == JavaRule::UndocumentedType {
+                undocumented_type(&analyzer, &[], node, source)
+            } else {
+                callable_rule_matches(&analyzer, &[], node, source, rule)
+            };
+            assert!(matches!(decision, Decision::Undecided(_)) == expected, "{source}: {decision:?}");
+            assert!(!matches!(decision, Decision::Holds), "{source}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20105: recovered Java method with every throws documented stayed inconclusive without a declaration site"
+    )]
+    fn recovered_callable_with_covered_throws_needs_no_declaration_site() {
+        use crate::analyzer::JavaAnalyzer;
+        use crate::analyzer::Language;
+        use super::super::tests::inline_project::InlineTestProject;
+
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Outer.java", "public class Outer {}")
+            .build();
+        let analyzer = JavaAnalyzer::from_project(project.project().clone());
+        let covered = "/**\n * Explains it.\n * @throws IOException when failing */";
+        for (doc, throws, expect_fails) in [
+            (covered, "IOException", true),
+            ("/**\n * Explains it.\n * @throws java.io.IOException when failing */", "IOException", true),
+            (covered, "java.io.IOException", true),
+            ("/**\n * Explains it.\n * @exception IOException when failing */", "IOException", true),
+            ("/**\n * Explains it.\n * @throws IOException when failing\n * @throws MyEx when broken */", "IOException, MyEx", true),
+            ("/**\n * Explains it.\n * @throws IOException */", "IOException", false),
+            ("/**\n * Explains it.\n * @throws IOException no */", "IOException", false),
+            ("/**\n * Explains it.\n * @throws FileNotFoundException when failing */", "IOException", false),
+            ("/** Explains it. */", "IOException", false),
+            (covered, "IOException, MyEx", false),
+            ("/** {@inheritDoc} */", "IOException", false),
+        ] {
+            let source = format!("public class Outer {{ {doc} public void () throws {throws} {{}} }}");
+            let tree = parse_tree(&source).expect("Java grammar");
+            let node = descendants(tree.root_node())
+                .into_iter()
+                .find(|node| is_callable(*node) && declaration_name_range(*node).is_none())
+                .unwrap_or_else(|| panic!("no recovered callable {source}: {}", tree.root_node().to_sexp()));
+            let decision =
+                callable_rule_matches(&analyzer, &[], node, &source, JavaRule::UndocumentedException);
+            if expect_fails {
+                assert!(matches!(decision, Decision::Fails), "{source}: {decision:?}");
+            } else {
+                assert!(matches!(decision, Decision::Undecided(_)), "{source}: {decision:?}");
+            }
+        }
     }
 }

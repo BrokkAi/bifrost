@@ -52,7 +52,7 @@ fn unsupported_typestate_reports_its_type_and_one_diagnostic() {
 }
 
 #[test]
-fn explicit_scope_refuses_typestate_with_scope_capability() {
+fn explicit_scope_admits_typestate_and_requires_adapter() {
     let (_temp, analyzer) = assembly_analyzer();
     let registry = typestate_policy();
     let policy = registry.policies().next().unwrap();
@@ -81,8 +81,8 @@ fn explicit_scope_refuses_typestate_with_scope_capability() {
     assert!(matches!(
         run.completion(),
         PolicyRunCompletion::Unsupported {
-            capability: PolicyCapability::QueryDomain { domain, reason, .. }
-        } if domain == "execution_scope" && reason == "query_source_not_scope_aware"
+            capability: PolicyCapability::TypestateEvaluation
+        }
     ));
 }
 
@@ -137,7 +137,9 @@ impl TypestatePolicyEvaluator for FailedTypestateAdapter {
         _policy: &LoadedPolicy,
         _spec: &ResolvedTypestatePolicySpec,
         _context: &PolicyEvaluationContext<'_>,
-        _subject_scope: brokk_bifrost_rql::structural::search::CodeQueryExecutionScope<'_>,
+        _subject_scope: brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope<
+            '_,
+        >,
         _budget: &PolicyBudget,
     ) -> Result<TypestateCompilationHashes, TypestateCompilationFailure> {
         Err(TypestateCompilationFailure::failed(
@@ -659,6 +661,7 @@ impl TaintPolicyEvaluator for ReferenceRichTaintAdapter {
         )
         .unwrap();
         TaintProjectionPayload {
+            gap_sites: Default::default(),
             engine: None,
             scope: None,
             projections: vec![projection],

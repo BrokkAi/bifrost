@@ -146,6 +146,7 @@ fn located_selector_gap_keeps_distinct_sites() {
         ],
     ));
     let run = PolicyRun::try_new(
+        None,
         source.policy_id().clone(),
         source.policy_hash(),
         source.analysis_type(),
@@ -282,6 +283,7 @@ fn analysis_classification_prints_every_evidence_reference() {
     )
     .unwrap();
     let run = PolicyRun::try_new(
+        None,
         run.policy_id().clone(),
         run.policy_hash(),
         run.analysis_type(),
@@ -335,6 +337,7 @@ fn related_diagnostic_prints_its_evidence_suffix() {
     )
     .unwrap();
     let run = PolicyRun::try_new(
+        None,
         source.policy_id().clone(),
         source.policy_hash(),
         source.analysis_type(),
@@ -382,7 +385,7 @@ fn exhausted_root_text_is_escaped() {
     )
     .unwrap()
     .with_exhausted_roots(vec![
-        brokk_bifrost_rql::structural::CodeQueryExhaustedRoot {
+        brokk_bifrost_rql_api::structural::results::CodeQueryExhaustedRoot {
             path: "bad\x1b[31m.rs".to_string(),
             procedure: Some("bad\x1b[2J".to_string()),
             lane: "solver/reached_states".to_string(),
@@ -393,6 +396,7 @@ fn exhausted_root_text_is_escaped() {
         },
     ]);
     let run = PolicyRun::try_new(
+        None,
         source.policy_id().clone(),
         source.policy_hash(),
         source.analysis_type(),

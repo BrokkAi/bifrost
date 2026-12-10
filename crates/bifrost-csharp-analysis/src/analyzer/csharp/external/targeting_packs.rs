@@ -44,7 +44,7 @@ const MAX_FRAMEWORK_LIST_FILES: usize = 4_096;
 /// workspace file, so the recorded path is only followed into a root listed
 /// here: `DOTNET_ROOT`, the per-user and system install locations, and a
 /// repository-local `.dotnet`, which Arcade-style repositories install into.
-pub(super) fn approved_sdk_roots(workspace_root: &Path) -> Vec<PathBuf> {
+pub(super) fn approved_sdk_roots(workspace_root: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(path) = std::env::var_os("DOTNET_ROOT").map(PathBuf::from) {
         roots.push(path);
@@ -52,7 +52,9 @@ pub(super) fn approved_sdk_roots(workspace_root: &Path) -> Vec<PathBuf> {
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         roots.push(home.join(".dotnet"));
     }
-    roots.push(workspace_root.join(".dotnet"));
+    if let Some(root) = workspace_root {
+        roots.push(root.join(".dotnet"));
+    }
     if cfg!(target_os = "macos") {
         roots.push(PathBuf::from("/usr/local/share/dotnet"));
         roots.push(PathBuf::from("/usr/local/share/dotnet/x64"));

@@ -1,4 +1,4 @@
-use git2::{ObjectType, Repository};
+use git2::Repository;
 use std::path::{Component, Path, PathBuf};
 
 pub fn parse_rev_path(input: &str) -> Option<(&str, &str)> {
@@ -7,6 +7,12 @@ pub fn parse_rev_path(input: &str) -> Option<(&str, &str)> {
         return None;
     }
     if crate::path_utils::is_windows_absolute_path(input) {
+        return None;
+    }
+    // Git revisions never begin with a separator, so a rooted spelling is a
+    // path: a Windows verbatim or UNC root (`\\?\C:\x`, `\\server\share`)
+    // has its first colon inside the root, not after a revision.
+    if rev.starts_with(['/', '\\']) {
         return None;
     }
     Some((rev, path))
@@ -26,299 +32,6 @@ pub fn resolve_git_file_path(path: &str, workspace_root: &Path) -> PathBuf {
     } else {
         normalize_path_lexically(workspace_root.join(raw))
     }
-}
-
-/// Discovers the git repository containing `abs_path` and computes the
-/// repository-relative path used to look it up inside a revision tree. Shared
-/// by [`read_git_file`] and [`git_history_path_is_file`] so both consult the
-/// same repo-discovery/canonicalization rules.
-fn discover_history_repo_relative_path(abs_path: &Path) -> Result<(Repository, PathBuf), String> {
-    if !abs_path.is_absolute() {
-        return Err(format!(
-            "git history path must be absolute after resolution: {}",
-            abs_path.display()
-        ));
-    }
-
-    let discover_from = nearest_existing_ancestor(abs_path).ok_or_else(|| {
-        format!(
-            "path is not in any git repository because no existing ancestor could be found: {}",
-            abs_path.display()
-        )
-    })?;
-    let repo = Repository::discover(&discover_from).map_err(|err| {
-        format!(
-            "path is not in any git repository: {} ({err})",
-            abs_path.display()
-        )
-    })?;
-    let workdir = repo.workdir().ok_or_else(|| {
-        format!(
-            "git repository has no working tree: {}",
-            repo.path().display()
-        )
-    })?;
-
-    let canonical_workdir = workdir.canonicalize().map_err(|err| {
-        format!(
-            "unable to canonicalize git workdir {}: {err}",
-            workdir.display()
-        )
-    })?;
-    let canonical_abs = canonicalize_allow_missing(abs_path)?;
-    let repo_rel = canonical_abs
-        .strip_prefix(&canonical_workdir)
-        .map_err(|_| {
-            format!(
-                "path is outside discovered git workdir: {} (workdir: {})",
-                abs_path.display(),
-                canonical_workdir.display()
-            )
-        })?
-        .to_path_buf();
-    Ok((repo, repo_rel))
-}
-
-/// Structured existence probe for the `#`-split boundary search in
-/// `split_git_history_source_selector` (bifrost#1216): a committed filename
-/// may itself contain `#` (e.g. `Foo.VerifyGeneratedCode#01.verified.cs`), so
-/// the CLI selector parser walks candidate anchors and needs to know which
-/// ones actually name a blob at `rev`. Unlike [`read_git_file`] this never
-/// reads blob content and never errors — any failure to discover the repo,
-/// resolve the revision, or find the path simply means "not a file", which is
-/// exactly what the caller needs to move on to the next candidate.
-pub fn git_history_path_is_file(rev: &str, abs_path: &Path) -> bool {
-    let Ok((repo, repo_rel)) = discover_history_repo_relative_path(abs_path) else {
-        return false;
-    };
-    let Ok(object) = repo.revparse_single(rev) else {
-        return false;
-    };
-    let Ok(commit) = object.peel_to_commit() else {
-        return false;
-    };
-    let Ok(tree) = commit.tree() else {
-        return false;
-    };
-    matches!(
-        tree.get_path(&repo_rel).ok().and_then(|entry| entry.kind()),
-        Some(ObjectType::Blob)
-    )
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitFileBytes {
-    content: Vec<u8>,
-    binary: bool,
-    repo_relative_path: PathBuf,
-}
-
-impl GitFileBytes {
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.content
-    }
-
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.content
-    }
-
-    pub const fn is_binary(&self) -> bool {
-        self.binary
-    }
-
-    pub fn repo_relative_path(&self) -> &Path {
-        &self.repo_relative_path
-    }
-}
-
-/// Read the exact bytes of a file at a Git revision.
-///
-/// Analyzer ingestion uses this byte-preserving API before deciding whether a
-/// source projection is safe. Text-oriented history tools should continue to
-/// call [`read_git_file`], which deliberately rejects binary blobs.
-pub fn read_git_file_bytes(rev: &str, abs_path: &Path) -> Result<GitFileBytes, String> {
-    let (repo, repo_rel) = discover_history_repo_relative_path(abs_path)?;
-
-    let object = repo
-        .revparse_single(rev)
-        .map_err(|err| format!("bad git revision `{rev}`: {err}"))?;
-    let commit = object
-        .peel_to_commit()
-        .map_err(|err| format!("git revision `{rev}` is not a commit: {err}"))?;
-    let tree = commit
-        .tree()
-        .map_err(|err| format!("unable to read tree for git revision `{rev}`: {err}"))?;
-    let entry = tree.get_path(&repo_rel).map_err(|err| {
-        format!(
-            "path `{}` is absent at git revision `{rev}`: {err}",
-            repo_rel.display()
-        )
-    })?;
-    if entry.kind() != Some(ObjectType::Blob) {
-        return Err(format!(
-            "path `{}` at git revision `{rev}` is not a file blob",
-            repo_rel.display()
-        ));
-    }
-    let blob = repo.find_blob(entry.id()).map_err(|err| {
-        format!(
-            "unable to read blob `{}` at git revision `{rev}`: {err}",
-            repo_rel.display()
-        )
-    })?;
-    Ok(GitFileBytes {
-        content: blob.content().to_vec(),
-        binary: blob.is_binary(),
-        repo_relative_path: repo_rel,
-    })
-}
-
-pub fn read_git_file(rev: &str, abs_path: &Path) -> Result<String, String> {
-    let blob = read_git_file_bytes(rev, abs_path)?;
-    if blob.is_binary() {
-        return Err(format!(
-            "path `{}` at git revision `{rev}` is binary and cannot be returned as text",
-            blob.repo_relative_path().display()
-        ));
-    }
-    // Non-UTF8 text (legacy encodings like Windows-1252/GBK) passes the binary
-    // check above; convert lossily so pinned-revision reads tolerate the same
-    // files a live session does instead of failing session startup.
-    Ok(String::from_utf8_lossy(blob.as_bytes()).into_owned())
-}
-
-pub fn list_git_files_at_revision(
-    workspace_root: &Path,
-    rev: &str,
-) -> Result<Vec<PathBuf>, String> {
-    let canonical_root = workspace_root.canonicalize().map_err(|err| {
-        format!(
-            "unable to canonicalize workspace root {}: {err}",
-            workspace_root.display()
-        )
-    })?;
-    let repo = Repository::discover(&canonical_root).map_err(|err| {
-        format!(
-            "workspace root is not in any git repository: {} ({err})",
-            workspace_root.display()
-        )
-    })?;
-    let workdir = repo.workdir().ok_or_else(|| {
-        format!(
-            "git repository has no working tree: {}",
-            repo.path().display()
-        )
-    })?;
-    let canonical_workdir = workdir.canonicalize().map_err(|err| {
-        format!(
-            "unable to canonicalize git workdir {}: {err}",
-            workdir.display()
-        )
-    })?;
-    let workspace_repo_rel = canonical_root
-        .strip_prefix(&canonical_workdir)
-        .map_err(|_| {
-            format!(
-                "workspace root is outside discovered git workdir: {} (workdir: {})",
-                workspace_root.display(),
-                canonical_workdir.display()
-            )
-        })?;
-
-    let object = repo
-        .revparse_single(rev)
-        .map_err(|err| format!("bad git revision `{rev}`: {err}"))?;
-    let commit = object
-        .peel_to_commit()
-        .map_err(|err| format!("git revision `{rev}` is not a commit: {err}"))?;
-    let tree = commit
-        .tree()
-        .map_err(|err| format!("unable to read tree for git revision `{rev}`: {err}"))?;
-
-    let root_tree = if workspace_repo_rel.as_os_str().is_empty() {
-        tree
-    } else {
-        let entry = tree.get_path(workspace_repo_rel).map_err(|err| {
-            format!(
-                "workspace root `{}` is absent at git revision `{rev}`: {err}",
-                workspace_repo_rel.display()
-            )
-        })?;
-        if entry.kind() != Some(ObjectType::Tree) {
-            return Err(format!(
-                "workspace root `{}` at git revision `{rev}` is not a tree",
-                workspace_repo_rel.display()
-            ));
-        }
-        repo.find_tree(entry.id()).map_err(|err| {
-            format!(
-                "unable to read workspace tree `{}` at git revision `{rev}`: {err}",
-                workspace_repo_rel.display()
-            )
-        })?
-    };
-
-    let mut files = Vec::new();
-    let mut stack = vec![(PathBuf::new(), root_tree)];
-    while let Some((prefix, tree)) = stack.pop() {
-        for entry in &tree {
-            let Some(name) = entry.name() else {
-                continue;
-            };
-            let rel = prefix.join(name);
-            match entry.kind() {
-                Some(ObjectType::Blob) => files.push(rel),
-                Some(ObjectType::Tree) => {
-                    let child = repo.find_tree(entry.id()).map_err(|err| {
-                        format!(
-                            "unable to read tree `{}` at git revision `{rev}`: {err}",
-                            rel.display()
-                        )
-                    })?;
-                    stack.push((rel, child));
-                }
-                _ => {}
-            }
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
-fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
-    let start = if path.is_dir() {
-        path
-    } else {
-        path.parent().unwrap_or(path)
-    };
-    start
-        .ancestors()
-        .find(|ancestor| ancestor.exists())
-        .map(Path::to_path_buf)
-}
-
-fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf, String> {
-    if let Ok(canonical) = path.canonicalize() {
-        return Ok(canonical);
-    }
-
-    let existing = nearest_existing_ancestor(path).ok_or_else(|| {
-        format!(
-            "unable to canonicalize {} because no existing ancestor could be found",
-            path.display()
-        )
-    })?;
-    let canonical_existing = existing
-        .canonicalize()
-        .map_err(|err| format!("unable to canonicalize {}: {err}", existing.display()))?;
-    let suffix = path.strip_prefix(&existing).map_err(|_| {
-        format!(
-            "unable to compute missing suffix for {} from {}",
-            path.display(),
-            existing.display()
-        )
-    })?;
-    Ok(normalize_path_lexically(canonical_existing.join(suffix)))
 }
 
 fn normalize_path_lexically(path: PathBuf) -> PathBuf {
@@ -343,10 +56,7 @@ mod tests {
 
     use git2::Signature;
 
-    use super::{
-        git_history_path_is_file, list_git_files_at_revision, parse_rev_path, read_git_file,
-        read_git_file_bytes, resolve_git_file_path,
-    };
+    use super::{parse_rev_path, resolve_git_file_path};
     use crate::gitblob::test_repo::init_repo;
 
     fn commit(repo: &git2::Repository) -> String {
@@ -360,8 +70,171 @@ mod tests {
         fs::write(path, bytes).unwrap();
     }
 
-    fn paths(rels: &[&str]) -> Vec<PathBuf> {
-        rels.iter().map(PathBuf::from).collect()
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14869: historical lookup used live paths and confused missing objects with missing entries"
+    )]
+    fn pinned_revision_tree_keeps_modes_and_distinguishes_missing_objects() {
+        use super::{
+            PinnedRevisionTree, RevisionEntryMode, RevisionOdbError, RevisionPathDecision::*,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = init_repo(root);
+        write(root, "dir/live.rs", b"old");
+        let first = commit(&repo);
+        let previous = repo
+            .find_commit(git2::Oid::from_str(&first).unwrap())
+            .unwrap();
+        let mut builder = repo.treebuilder(Some(&previous.tree().unwrap())).unwrap();
+        let executable = repo.blob(b"historical executable").unwrap();
+        let empty_tree = repo.treebuilder(None).unwrap().write().unwrap();
+        let link = repo.blob(b"dir").unwrap();
+        builder.insert("empty", empty_tree, 0o040000).unwrap();
+        builder.insert("program", executable, 0o100755).unwrap();
+        builder.insert("link", link, 0o120000).unwrap();
+        builder.insert("foreign", previous.id(), 0o160000).unwrap();
+        let signature = Signature::now("T", "t@example.com").unwrap();
+        let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "modes",
+            &tree,
+            &[&previous],
+        )
+        .unwrap();
+        let pinned = PinnedRevisionTree::open(root, "HEAD").unwrap();
+
+        fs::rename(root.join("dir"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink("moved", root.join("dir")).unwrap();
+        commit(&repo);
+        assert_ne!(
+            repo.head().unwrap().peel_to_commit().unwrap().tree_id(),
+            pinned.tree_id()
+        );
+        assert_eq!(
+            pinned.lookup(Path::new("dir/live.rs")).unwrap(),
+            File {
+                oid: repo.blob(b"old").unwrap(),
+                mode: RevisionEntryMode::Regular,
+            }
+        );
+        assert_eq!(pinned.lookup(Path::new("moved/live.rs")).unwrap(), Absent);
+        for path in ["link", "link/live.rs"] {
+            assert_eq!(pinned.lookup(Path::new(path)).unwrap(), Refused);
+        }
+        for path in ["foreign", "foreign/live.rs"] {
+            assert_eq!(pinned.lookup(Path::new(path)).unwrap(), Indeterminate);
+        }
+        assert_eq!(pinned.lookup(Path::new("empty")).unwrap(), Directory);
+        assert!(pinned.lookup(Path::new("../dir/live.rs")).is_err());
+        let inventory = pinned.inventory().unwrap();
+        assert!(
+            inventory
+                .iter()
+                .any(|entry| entry.path == b"empty" && entry.mode == RevisionEntryMode::Directory)
+        );
+        assert!(
+            inventory
+                .iter()
+                .any(|entry| entry.path == b"link" && entry.mode == RevisionEntryMode::Symlink)
+        );
+        assert!(
+            inventory
+                .iter()
+                .any(|entry| entry.path == b"foreign" && entry.mode == RevisionEntryMode::Gitlink)
+        );
+        assert_eq!(
+            pinned.read_blob(Path::new("program"), executable).unwrap(),
+            b"historical executable"
+        );
+        let missing = executable.to_string();
+        fs::remove_file(
+            repo.path()
+                .join("objects")
+                .join(&missing[..2])
+                .join(&missing[2..]),
+        )
+        .unwrap();
+        assert_eq!(
+            pinned.lookup(Path::new("program")).unwrap(),
+            File {
+                oid: executable,
+                mode: RevisionEntryMode::Executable
+            }
+        );
+        let error = pinned
+            .read_blob(Path::new("program"), executable)
+            .unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        let error = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<RevisionOdbError>()
+            .unwrap();
+        assert_eq!(error.path, Path::new("program"));
+        assert_eq!(error.operation, "load revision blob");
+    }
+
+    #[test]
+    fn pinned_revision_tree_supports_a_subdirectory_workspace() {
+        use super::{PinnedRevisionTree, RevisionEntryMode, RevisionPathDecision::*};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = init_repo(root);
+        write(root, "top.rs", b"top v1");
+        // A revision before the workspace subdirectory existed.
+        let first = commit(&repo);
+        write(root, "packages/app/src/lib.rs", b"app lib");
+        write(root, "packages/other/x.rs", b"other");
+        write(root, "top.rs", b"top v2");
+        commit(&repo);
+        let subdir = root.join("packages/app");
+
+        let pinned = PinnedRevisionTree::open(&subdir, "HEAD").unwrap();
+        // Lookups resolve inside packages/app and read exact bytes.
+        let decision = pinned.lookup(Path::new("src/lib.rs")).unwrap();
+        let File { oid, mode } = decision else {
+            panic!("src/lib.rs must be a file at HEAD: {decision:?}")
+        };
+        assert_eq!(mode, RevisionEntryMode::Regular);
+        assert_eq!(
+            pinned.read_blob(Path::new("src/lib.rs"), oid).unwrap(),
+            b"app lib"
+        );
+        // The inventory holds only paths relative to packages/app.
+        let inventory = pinned.inventory().unwrap();
+        assert_eq!(
+            inventory
+                .iter()
+                .map(|entry| entry.path.as_slice())
+                .collect::<Vec<_>>(),
+            vec![b"src".as_slice(), b"src/lib.rs".as_slice()]
+        );
+        // A `..` coordinate is invalid input, never a sibling lookup.
+        let error = pinned.lookup(Path::new("../other/x.rs")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error:?}");
+        // tree_id still names the commit's root tree.
+        assert_eq!(
+            pinned.tree_id(),
+            repo.head().unwrap().peel_to_commit().unwrap().tree_id()
+        );
+
+        // At a revision before packages/app existed, the workspace opens but
+        // every path is absent and the inventory is empty.
+        let earlier = PinnedRevisionTree::open(&subdir, &first).unwrap();
+        assert_eq!(earlier.lookup(Path::new("src/lib.rs")).unwrap(), Absent);
+        assert_eq!(earlier.lookup(Path::new("src")).unwrap(), Absent);
+        assert!(earlier.inventory().unwrap().is_empty());
+        assert_eq!(
+            earlier.lookup(Path::new("../top.rs")).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 
     /// The `rev:path` selector split must leave Windows drive paths alone and
@@ -381,6 +254,15 @@ mod tests {
         assert_eq!(parse_rev_path("C:/src/lib.rs"), None);
         // A drive-relative spelling is not drive-absolute, so it is a selector.
         assert_eq!(parse_rev_path("C:lib.rs"), Some(("C", "lib.rs")));
+        // Verbatim and UNC roots are paths whose first colon is in the root.
+        for rooted in [
+            r"\\?\C:\repo\.bifrost\cache\x.db",
+            "//?/C:/repo/src/lib.rs",
+            r"\\server\share\a:b.rs",
+            "/repo/a:b.rs",
+        ] {
+            assert_eq!(parse_rev_path(rooted), None, "split {rooted:?}");
+        }
         for malformed in ["", "HEAD", ":path", "HEAD:", ":"] {
             assert_eq!(parse_rev_path(malformed), None, "accepted {malformed:?}");
         }
@@ -420,145 +302,17 @@ mod tests {
             );
         }
     }
-
-    /// Two commits in a real repository, read back through the same chain a
-    /// `rev:path` selector takes: parse, resolve against the workspace, read.
-    /// The fixture has a non-ASCII path, a path deleted between the commits
-    /// (and from the working tree, so its absolute path is missing on disk), a
-    /// binary blob, and a non-UTF-8 text blob.
-    #[test]
-    fn git_readers_agree_with_a_two_commit_repository() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let repo = init_repo(root);
-
-        write(root, "src/lib.rs", b"v1\n");
-        write(root, "caf\u{e9}/\u{4e2d}.txt", "unicode v1\n".as_bytes());
-        write(root, "gone.txt", b"bye\n");
-        write(root, "bin.dat", &[0, 1, 2, 0xff, 0]);
-        write(root, "latin.txt", b"caf\xe9\n");
-        let first = commit(&repo);
-
-        write(root, "src/lib.rs", b"v2\n");
-        fs::remove_file(root.join("gone.txt")).unwrap();
-        write(root, "later/new.txt", b"new\n");
-        let second = commit(&repo);
-
-        let read = |rev: &str, rel: &str| read_git_file(rev, &root.join(rel));
-
-        // Revision-selected content, through the selector pipeline.
-        for (rev, expected) in [(&first, "v1\n"), (&second, "v2\n")] {
-            let selector = format!("{rev}:src/lib.rs");
-            let (parsed_rev, parsed_path) = parse_rev_path(&selector).unwrap();
-            let abs = resolve_git_file_path(parsed_path, root);
-            assert_eq!(read_git_file(parsed_rev, &abs).unwrap(), expected);
-            assert!(git_history_path_is_file(parsed_rev, &abs));
-        }
-        assert_eq!(read("HEAD", "src/lib.rs").unwrap(), "v2\n");
-        assert_eq!(read("HEAD~1", "src/lib.rs").unwrap(), "v1\n");
-        assert!(read(&first, "caf\u{e9}/missing.txt").is_err());
-        assert_eq!(
-            read(&first, "caf\u{e9}/\u{4e2d}.txt").unwrap(),
-            "unicode v1\n"
-        );
-
-        // A deleted file is readable where it existed and absent afterwards,
-        // even though its working-tree path no longer exists.
-        let gone = root.join("gone.txt");
-        assert!(!gone.exists());
-        assert_eq!(read(&first, "gone.txt").unwrap(), "bye\n");
-        assert!(git_history_path_is_file(&first, &gone));
-        let err = read(&second, "gone.txt").unwrap_err();
-        assert!(err.contains("absent at git revision"), "{err}");
-        assert!(!git_history_path_is_file(&second, &gone));
-
-        // A file added by the second commit is absent from the first.
-        assert!(read(&first, "later/new.txt").is_err());
-        assert_eq!(read(&second, "later/new.txt").unwrap(), "new\n");
-
-        // Bytes are preserved exactly; text reads convert lossily; binary
-        // blobs are refused as text.
-        let bytes = read_git_file_bytes(&first, &root.join("bin.dat")).unwrap();
-        assert_eq!(bytes.as_bytes(), &[0, 1, 2, 0xff, 0]);
-        assert!(bytes.is_binary());
-        assert_eq!(bytes.repo_relative_path(), Path::new("bin.dat"));
-        assert_eq!(bytes.into_bytes(), vec![0, 1, 2, 0xff, 0]);
-        let err = read(&first, "bin.dat").unwrap_err();
-        assert!(err.contains("is binary"), "{err}");
-        let latin = read_git_file_bytes(&first, &root.join("latin.txt")).unwrap();
-        assert!(!latin.is_binary());
-        assert_eq!(latin.as_bytes(), b"caf\xe9\n");
-        assert_eq!(read(&first, "latin.txt").unwrap(), "caf\u{fffd}\n");
-
-        // Failure modes keep their distinct causes.
-        let err = read("no-such-revision", "src/lib.rs").unwrap_err();
-        assert!(err.contains("bad git revision"), "{err}");
-        let err = read(&first, "src").unwrap_err();
-        assert!(err.contains("is not a file blob"), "{err}");
-        assert!(!git_history_path_is_file(&first, &root.join("src")));
-        assert!(!git_history_path_is_file(
-            "no-such-revision",
-            &root.join("src/lib.rs")
-        ));
-        assert!(!git_history_path_is_file(
-            &first,
-            &root.join("never/existed.txt")
-        ));
-        let err = read_git_file("HEAD", Path::new("relative/lib.rs")).unwrap_err();
-        assert!(err.contains("must be absolute"), "{err}");
-
-        // Listing: whole-tree and subdirectory workspaces, per revision.
-        assert_eq!(
-            list_git_files_at_revision(root, &first).unwrap(),
-            paths(&[
-                "bin.dat",
-                "caf\u{e9}/\u{4e2d}.txt",
-                "gone.txt",
-                "latin.txt",
-                "src/lib.rs",
-            ]),
-        );
-        assert_eq!(
-            list_git_files_at_revision(root, &second).unwrap(),
-            paths(&[
-                "bin.dat",
-                "caf\u{e9}/\u{4e2d}.txt",
-                "later/new.txt",
-                "latin.txt",
-                "src/lib.rs",
-            ]),
-        );
-        assert_eq!(
-            list_git_files_at_revision(&root.join("src"), &second).unwrap(),
-            paths(&["lib.rs"]),
-        );
-        let err = list_git_files_at_revision(&root.join("later"), &first).unwrap_err();
-        assert!(err.contains("absent at git revision"), "{err}");
-        let err = list_git_files_at_revision(&root.join("bin.dat"), &first).unwrap_err();
-        assert!(err.contains("is not a tree"), "{err}");
-        let err = list_git_files_at_revision(root, "no-such-revision").unwrap_err();
-        assert!(err.contains("bad git revision"), "{err}");
-        let err = list_git_files_at_revision(&root.join("missing-dir"), &first).unwrap_err();
-        assert!(
-            err.contains("unable to canonicalize workspace root"),
-            "{err}"
-        );
-    }
 }
 
 /// Generative tests with independent oracles: a stack machine for lexical
-/// normalization, the directory structure the test itself built for the
-/// filesystem helpers, and the bytes the test itself committed for the readers.
+/// normalization and the bytes the test itself committed for the reader.
 #[cfg(test)]
 mod git_file_properties {
     use std::path::{Component, PathBuf};
 
     use proptest::prelude::*;
 
-    use super::{
-        canonicalize_allow_missing, nearest_existing_ancestor, normalize_path_lexically,
-        read_git_file_bytes,
-    };
+    use super::{PinnedRevisionTree, RevisionPathDecision, normalize_path_lexically};
 
     fn join_tokens(root: &str, stack: &[String]) -> PathBuf {
         let mut path = PathBuf::from(root);
@@ -612,40 +366,10 @@ mod git_file_properties {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(24))]
 
-        /// On a directory tree the test built: the nearest existing ancestor
-        /// of a missing path is the deepest directory that exists, and
-        /// `canonicalize_allow_missing` is `canonicalize` of that directory
-        /// joined with the missing tail. A fully existing path canonicalizes
-        /// as `std` does.
-        #[test]
-        fn missing_tails_resolve_against_the_deepest_existing_directory(
-            existing in prop::collection::vec("[a-z]{1,3}", 0..3),
-            missing in prop::collection::vec("[a-z]{1,3}", 1..4),
-        ) {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().canonicalize().unwrap();
-            let deepest = existing.iter().fold(root.clone(), |acc, name| acc.join(name));
-            std::fs::create_dir_all(&deepest).unwrap();
-            // A missing tail whose first name matches an existing sibling would
-            // not be missing; make it distinct from every created name.
-            let missing: Vec<String> = missing.iter().map(|name| format!("m-{name}")).collect();
-            let target = missing.iter().fold(deepest.clone(), |acc, name| acc.join(name));
-
-            prop_assert_eq!(nearest_existing_ancestor(&target), Some(deepest.clone()));
-            prop_assert_eq!(canonicalize_allow_missing(&target), Ok(target.clone()));
-            prop_assert_eq!(nearest_existing_ancestor(&deepest), Some(deepest.clone()));
-            prop_assert_eq!(canonicalize_allow_missing(&deepest), Ok(deepest.clone()));
-
-            // An unnormalized spelling of the same missing path resolves the same.
-            let dotted = deepest.join(".").join(missing.join("/"));
-            prop_assert_eq!(canonicalize_allow_missing(&dotted), Ok(target));
-        }
-
         /// Bytes committed to a real repository come back unchanged. Content is
-        /// printable ASCII, newlines and NULs, so git's binary heuristic reduces
-        /// to "contains a NUL" (other control bytes can also trip it).
+        /// printable ASCII, newlines and NULs.
         #[test]
-        fn read_git_file_bytes_round_trips_committed_content(
+        fn pinned_tree_round_trips_committed_content(
             content in prop::collection::vec(
                 prop_oneof![8 => 0x20u8..0x7f, 1 => Just(b'\n'), 1 => Just(0u8)],
                 0..48,
@@ -658,10 +382,310 @@ mod git_file_properties {
             std::fs::write(root.join(&name), &content).unwrap();
             crate::gitblob::test_repo::commit_all(&repo, "fixture");
 
-            let blob = read_git_file_bytes("HEAD", &root.join(&name)).unwrap();
-            prop_assert_eq!(blob.as_bytes(), content.as_slice());
-            prop_assert_eq!(blob.is_binary(), content.contains(&0));
-            prop_assert_eq!(blob.repo_relative_path(), std::path::Path::new(&name));
+            let pinned = PinnedRevisionTree::open(root, "HEAD").unwrap();
+            let path = std::path::Path::new(&name);
+            let RevisionPathDecision::File { oid, .. } = pinned.lookup(path).unwrap() else {
+                panic!("committed path must be a file");
+            };
+            prop_assert_eq!(pinned.read_blob(path, oid).unwrap(), content);
         }
     }
+}
+
+/// Raw tree mode evidence, including entries that cannot supply source bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevisionEntryMode {
+    Regular,
+    Executable,
+    Directory,
+    Symlink,
+    Gitlink,
+    Other(i32),
+    Unknown(i32),
+}
+
+impl RevisionEntryMode {
+    pub fn from_raw(mode: i32) -> Self {
+        match mode {
+            0o100644 | 0o100664 => Self::Regular,
+            0o100755 => Self::Executable,
+            0o040000 => Self::Directory,
+            0o120000 => Self::Symlink,
+            0o160000 => Self::Gitlink,
+            0o010000 | 0o020000 | 0o060000 | 0o140000 => Self::Other(mode),
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevisionPathDecision {
+    File {
+        oid: git2::Oid,
+        mode: RevisionEntryMode,
+    },
+    Directory,
+    Refused,
+    Other,
+    Indeterminate,
+    Absent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevisionTreeEntry {
+    /// Git coordinate, with raw name bytes and slash separators.
+    pub path: Vec<u8>,
+    pub mode: RevisionEntryMode,
+    pub oid: git2::Oid,
+}
+
+#[derive(Debug)]
+pub struct RevisionOdbError {
+    pub operation: &'static str,
+    pub path: PathBuf,
+    pub cause: git2::Error,
+}
+
+impl std::fmt::Display for RevisionOdbError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} at {}: {}",
+            self.operation,
+            self.path.display(),
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for RevisionOdbError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+fn odb_error(operation: &'static str, path: &Path, cause: git2::Error) -> std::io::Error {
+    std::io::Error::other(RevisionOdbError {
+        operation,
+        path: path.to_owned(),
+        cause,
+    })
+}
+
+/// A selected repository and its resolved immutable tree. Ref movement and
+/// changes to worktree paths do not participate in lookup.
+pub struct PinnedRevisionTree {
+    repo: Repository,
+    /// The commit's root tree; cache keying keeps naming it.
+    commit_tree_id: git2::Oid,
+    /// The tree naming the approved workspace root at the pinned revision:
+    /// the commit's root tree, or the subtree beneath it when the workspace
+    /// is a checkout subdirectory. `None` when that subdirectory did not
+    /// exist at the revision, which lookup answers as absence.
+    workspace_tree_id: Option<git2::Oid>,
+}
+
+impl PinnedRevisionTree {
+    pub fn open(approved_workspace_root: &Path, revision: &str) -> std::io::Result<Self> {
+        // Discovery starts from the host-approved workspace root, which may
+        // be a subdirectory of the checkout.
+        let repo = Repository::discover(approved_workspace_root).map_err(|cause| {
+            odb_error(
+                "discover approved repository",
+                approved_workspace_root,
+                cause,
+            )
+        })?;
+        let workdir = repo.workdir().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "git repository has no working tree: {}",
+                    repo.path().display()
+                ),
+            )
+        })?;
+        // Both anchors are host-approved; canonicalize both so the prefix
+        // relation is decided on real paths, never on user suffixes.
+        let canon_workdir = workdir.canonicalize()?;
+        let canon_root = approved_workspace_root.canonicalize()?;
+        let workspace_prefix = canon_root
+            .strip_prefix(&canon_workdir)
+            .map_err(|_| crate::contained_read::refuse(approved_workspace_root))?;
+        let root_tree = repo
+            .revparse_single(revision)
+            .and_then(|object| object.peel_to_commit())
+            .and_then(|commit| commit.tree())
+            .map_err(|cause| odb_error("resolve revision tree", approved_workspace_root, cause))?;
+        let commit_tree_id = root_tree.id();
+        let mut workspace_tree_id = Some(commit_tree_id);
+        // Walk the approved prefix down the pinned tree with exact names; an
+        // empty prefix selects the commit's root tree itself.
+        let mut tree = root_tree;
+        for component in workspace_prefix.components() {
+            let Component::Normal(name) = component else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid workspace coordinate",
+                ));
+            };
+            #[cfg(unix)]
+            let bytes = {
+                use std::os::unix::ffi::OsStrExt;
+                name.as_bytes()
+            };
+            #[cfg(not(unix))]
+            let bytes = name.as_encoded_bytes();
+            let Some(entry) = tree.get_name_bytes(bytes) else {
+                // The workspace subdirectory did not exist at this
+                // historical revision: every lookup is absent.
+                workspace_tree_id = None;
+                break;
+            };
+            let mode = RevisionEntryMode::from_raw(entry.filemode_raw());
+            match mode {
+                RevisionEntryMode::Directory => {
+                    let id = entry.id();
+                    drop(entry);
+                    tree = repo
+                        .find_tree(id)
+                        .map_err(|cause| odb_error("load revision subtree", &canon_root, cause))?;
+                    workspace_tree_id = Some(id);
+                }
+                // A non-directory entry means the subdirectory did not
+                // exist as one at this revision: absence, not an error.
+                RevisionEntryMode::Regular
+                | RevisionEntryMode::Executable
+                | RevisionEntryMode::Other(_) => {
+                    workspace_tree_id = None;
+                    break;
+                }
+                RevisionEntryMode::Symlink => {
+                    return Err(crate::contained_read::refuse(approved_workspace_root));
+                }
+                RevisionEntryMode::Gitlink | RevisionEntryMode::Unknown(_) => {
+                    return Err(odb_error(
+                        "resolve workspace subtree",
+                        approved_workspace_root,
+                        git2::Error::from_str("workspace path crosses a gitlink or opaque entry"),
+                    ));
+                }
+            }
+        }
+        drop(tree);
+        Ok(Self {
+            repo,
+            commit_tree_id,
+            workspace_tree_id,
+        })
+    }
+
+    pub fn tree_id(&self) -> git2::Oid {
+        self.commit_tree_id
+    }
+
+    pub fn lookup(&self, relative: &Path) -> std::io::Result<RevisionPathDecision> {
+        use RevisionPathDecision::*;
+        let mut parts = revision_components(relative)?.into_iter().peekable();
+        let Some(tree_id) = self.workspace_tree_id else {
+            return Ok(Absent);
+        };
+        let mut tree = self
+            .repo
+            .find_tree(tree_id)
+            .map_err(|cause| odb_error("load revision tree", relative, cause))?;
+        while let Some(part) = parts.next() {
+            let Some(entry) = tree.get_name_bytes(part) else {
+                return Ok(Absent);
+            };
+            let oid = entry.id();
+            let mode = RevisionEntryMode::from_raw(entry.filemode_raw());
+            drop(entry);
+            let leaf = parts.peek().is_none();
+            match mode {
+                RevisionEntryMode::Directory => {
+                    tree = self
+                        .repo
+                        .find_tree(oid)
+                        .map_err(|cause| odb_error("load revision subtree", relative, cause))?;
+                    if leaf {
+                        return Ok(Directory);
+                    }
+                }
+                RevisionEntryMode::Symlink => return Ok(Refused),
+                RevisionEntryMode::Gitlink | RevisionEntryMode::Unknown(_) => {
+                    return Ok(Indeterminate);
+                }
+                RevisionEntryMode::Regular | RevisionEntryMode::Executable => {
+                    return Ok(if leaf { File { oid, mode } } else { Absent });
+                }
+                RevisionEntryMode::Other(_) => return Ok(if leaf { Other } else { Indeterminate }),
+            }
+        }
+        Ok(Directory)
+    }
+
+    pub fn read_blob(&self, path: &Path, oid: git2::Oid) -> std::io::Result<Vec<u8>> {
+        self.repo
+            .find_blob(oid)
+            .map(|blob| blob.content().to_vec())
+            .map_err(|cause| odb_error("load revision blob", path, cause))
+    }
+
+    pub fn inventory(&self) -> std::io::Result<Vec<RevisionTreeEntry>> {
+        let mut entries = Vec::new();
+        let Some(tree_id) = self.workspace_tree_id else {
+            return Ok(entries);
+        };
+        let mut pending = vec![(Vec::new(), tree_id)];
+        while let Some((prefix, oid)) = pending.pop() {
+            let diagnostic = PathBuf::from(String::from_utf8_lossy(&prefix).into_owned());
+            let tree = self
+                .repo
+                .find_tree(oid)
+                .map_err(|cause| odb_error("inventory revision subtree", &diagnostic, cause))?;
+            for entry in tree.iter() {
+                let mut path = prefix.clone();
+                if !path.is_empty() {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(entry.name_bytes());
+                let mode = RevisionEntryMode::from_raw(entry.filemode_raw());
+                let oid = entry.id();
+                if mode == RevisionEntryMode::Directory {
+                    pending.push((path.clone(), oid));
+                }
+                entries.push(RevisionTreeEntry { path, mode, oid });
+            }
+        }
+        entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        Ok(entries)
+    }
+}
+
+fn revision_components(path: &Path) -> std::io::Result<Vec<&[u8]>> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid revision coordinate",
+        )
+    };
+    let mut parts = Vec::new();
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            return Err(invalid());
+        };
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            part.as_bytes()
+        };
+        #[cfg(not(unix))]
+        let bytes = part.to_str().ok_or_else(invalid)?.as_bytes();
+        if bytes.contains(&0) || cfg!(windows) && bytes.contains(&b':') {
+            return Err(invalid());
+        }
+        parts.push(bytes);
+    }
+    Ok(parts)
 }

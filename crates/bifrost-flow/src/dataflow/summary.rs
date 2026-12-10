@@ -1,8 +1,7 @@
 //! Demand-driven in-memory summary tabulation.
 
 use crate::analyzer::reuse_verdict::{CarriesReuseVerdict, ReuseVerdict};
-use crate::analyzer::{IAnalyzer, ReadKey, ReadLedger, capture_query_reads};
-use brokk_bifrost_core::analyzer::memo_attribution::ReadChannels;
+use crate::analyzer::{IAnalyzer, ReadLedger, capture_query_reads};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -27,11 +26,12 @@ use super::witness::{
     WitnessEvidenceNode, WitnessStaging,
 };
 use super::{
-    DataflowEdge, DataflowRequest, DistributiveDataflowProblem, FactId, PathQuality,
-    PathQualityFrontier, SolverTermination, SolverWork, SummaryBoundary, SummaryBoundaryKind,
-    SummaryCoverage, SummaryDataflowError, SummaryDataflowResult, SummaryEdge, SummaryEntry,
-    SummaryEntryTransfer, SummaryIncomingCall, SummaryMetrics, SummaryReachedFact,
-    SummarySemanticStatus, TabulationEndSummary, WitnessRetentionLimits, call_observation_edge,
+    DataflowEdge, DataflowRequest, DistributiveDataflowProblem, FactId, MemberReadReceipt,
+    PathQuality, PathQualityFrontier, SolverTermination, SolverWork, SummaryBoundary,
+    SummaryBoundaryKind, SummaryCallCycle, SummaryCoverage, SummaryDataflowError,
+    SummaryDataflowResult, SummaryEdge, SummaryEntry, SummaryEntryTransfer, SummaryIncomingCall,
+    SummaryMetrics, SummaryReachedFact, SummarySemanticStatus, TabulationEndSummary,
+    WitnessRetentionLimits, call_observation_edge,
 };
 
 const ZERO_FACT_ID: FactId = FactId::new(0);
@@ -57,20 +57,35 @@ type CachedExitOutcome = Arc<SemanticOutcome<Arc<IcfgExitProfile>>>;
 type ExitCacheKey = (ProcedureHandle, ProgramPointId, ProgramPointId);
 type ProviderCacheLookup<T> = Result<(T, bool), SolverTermination>;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MemberReadReceipt {
-    pub keys: HashSet<ReadKey>,
-    pub channels: ReadChannels,
+/// Repeated absorption inflates counts; consumers use only whether evidence exists.
+fn absorb_reads(receipt: &mut MemberReadReceipt, reads: &ReadLedger) {
+    receipt.keys.extend(reads.keys());
+    let channels = reads.channels();
+    receipt.channels.unattributed_reads |= usize::from(channels.unattributed_reads != 0);
+    receipt.channels.reuse_refused |= channels.reuse_refused;
+    receipt.channels.store_failed |= channels.store_failed;
+    receipt.channels.join_execution_evidence(&channels);
 }
 
-impl MemberReadReceipt {
-    fn absorb(&mut self, reads: &ReadLedger) {
-        self.keys.extend(reads.keys());
-        let channels = reads.channels();
-        self.channels.unattributed_reads |= usize::from(channels.unattributed_reads != 0);
-        self.channels.execution_dependences |= usize::from(channels.execution_dependences != 0);
-        self.channels.reuse_refused |= channels.reuse_refused;
-        self.channels.store_failed |= channels.store_failed;
+#[cfg(test)]
+mod verdict_aggregation_tests {
+    use super::*;
+    use crate::analyzer::reuse_verdict::ExecutionCause;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17818: member receipt aggregation dropped verdict-only evidence"
+    )]
+    fn absorb_reads_preserves_verdict_and_causes_without_counts() {
+        let ledger = ReadLedger::new();
+        let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::ConfiguredCap);
+        ledger.join_verdict(verdict);
+        let mut receipt = MemberReadReceipt::default();
+        absorb_reads(&mut receipt, &ledger);
+        assert_eq!(receipt.channels.explicit_verdict, verdict);
+        assert_ne!(receipt.channels.verdict_causes & verdict.cause_bit(), 0);
+        assert_eq!(receipt.channels.execution_dependences, 0);
+        assert!(!receipt.channels.reuse_refused);
     }
 }
 
@@ -130,36 +145,6 @@ pub struct ReusableReachedFact<Fact> {
     pub fact: Fact,
     pub qualities: Box<[PathQuality]>,
     pub evidence: Option<Box<[QualityEvidence<Fact>]>>,
-}
-
-/// Whether a summarized callee sits in a call cycle that contains the procedure
-/// the current solve is rooted at (#2285).
-///
-/// A call cycle is a group of procedures that can call one another around, so
-/// that entering any of them can lead back to the same procedure. In call-graph
-/// terms it is a strongly connected component with more than one member, or one
-/// procedure that calls itself.
-///
-/// This matters because a reusable summary is *relative*: it carries only rows
-/// whose entry is its own procedure, and the solver skips the summarized body
-/// when it replays one. A summary therefore cannot express "this procedure
-/// calls back into the procedure you are currently solving". When the
-/// summarized callee and the solve root sit in one call cycle, replaying the
-/// summary would skip the call back into the root, so the root would silently
-/// lose its own recursive entry and every row reached through it. That is a
-/// missing fact reported as a clean result. The solver refuses such a summary
-/// and solves the callee body instead, so the answer is always the fresh one.
-///
-/// A callee in a call cycle that does *not* contain the root stays reusable:
-/// its cycle is published and replayed as one unit and cannot re-enter the
-/// root.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SummaryCallCycle {
-    /// No call cycle through this procedure reaches the solve root.
-    ExcludesRoot,
-    /// This procedure and the solve root sit in one call cycle, or the provider
-    /// cannot rule that out. Its summary is not replayable for this solve.
-    IncludesRoot,
 }
 
 /// Whether a reusable summary's validity contract covers every analyzed
@@ -836,6 +821,8 @@ struct SummaryState<'a, Fact> {
     /// active summary evidence.
     evidence_free_entries: HashSet<EntryKey>,
     caller_conversions: HashSet<CallSiteHandle>,
+    closed_call_eligible: HashSet<(CallSiteHandle, usize)>,
+    closed_call_evaluation_refused: HashSet<(CallSiteHandle, usize)>,
     /// Calls whose transfers are the analyzed arms of a sealed family.
     analyzed_family_calls: HashSet<CallSiteHandle>,
     call_cache: HashMap<(CallSiteHandle, usize), CachedCallOutcome>,
@@ -844,6 +831,8 @@ struct SummaryState<'a, Fact> {
     /// The provider's infeasible local control edges of each procedure this
     /// solve has entered, by index into `procedures`.
     infeasible_edges: HashMap<usize, Arc<[ControlEdgeId]>>,
+    guard_feasibility:
+        HashMap<usize, Arc<crate::analyzer::semantic::cfg_algorithms::ProcedureFeasibility>>,
     matched_return_cache: HashMap<MatchedReturnCacheKey, Arc<CachedMatchedReturnProjection>>,
     member_read_analyzer: Option<&'a dyn IAnalyzer>,
     member_receipts: Option<HashMap<ProcedureHandle, MemberReadReceipt>>,
@@ -879,25 +868,40 @@ where
             return work(self);
         };
         let previous = self.active_member.replace(member.clone());
-        let (result, reads) = capture_query_reads(analyzer, || work(self));
+        // The solve joins its verdict into the captures open when it returns,
+        // after this member's capture has closed. Join here what this member's
+        // own limits refused, while its capture still sees it.
+        let before = std::mem::replace(&mut self.reuse, ReuseVerdict::Content);
+        let (result, reads) = capture_query_reads(analyzer, || {
+            let result = work(self);
+            if !self.reuse.is_content() {
+                analyzer.join_reuse_verdict(self.reuse);
+            }
+            result
+        });
+        self.reuse = before.join(self.reuse);
         self.active_member = previous;
-        self.member_receipts
-            .as_mut()
-            .expect("enabled receipts")
-            .entry(member)
-            .or_default()
-            .absorb(&reads);
+        absorb_reads(
+            self.member_receipts
+                .as_mut()
+                .expect("enabled receipts")
+                .entry(member)
+                .or_default(),
+            &reads,
+        );
         result
     }
 
     fn absorb_cached_reads(&mut self, reads: &ReadLedger) {
         if let Some(member) = &self.active_member {
-            self.member_receipts
-                .as_mut()
-                .expect("enabled receipts")
-                .entry(member.clone())
-                .or_default()
-                .absorb(reads);
+            absorb_reads(
+                self.member_receipts
+                    .as_mut()
+                    .expect("enabled receipts")
+                    .entry(member.clone())
+                    .or_default(),
+                reads,
+            );
         }
     }
 
@@ -930,11 +934,14 @@ where
             reusable_entries: HashSet::default(),
             evidence_free_entries: HashSet::default(),
             caller_conversions: HashSet::default(),
+            closed_call_eligible: HashSet::default(),
+            closed_call_evaluation_refused: HashSet::default(),
             analyzed_family_calls: HashSet::default(),
             call_cache: HashMap::default(),
             exit_cache: HashMap::default(),
             call_to_return_cache: HashMap::default(),
             infeasible_edges: HashMap::default(),
+            guard_feasibility: HashMap::default(),
             matched_return_cache: HashMap::default(),
             member_read_analyzer,
             member_receipts: member_read_analyzer.map(|_| HashMap::default()),
@@ -977,6 +984,48 @@ where
         self.witness_retention_truncated = true;
     }
 
+    /// Reserve solver work. A refusal's ambient mark reaches the captures
+    /// open now, which may be a member's capture that closes before the solve
+    /// returns its termination, so its verdict joins this state's here.
+    fn reserve(
+        &mut self,
+        work: SolverWork,
+        request: &mut DataflowRequest<'_>,
+    ) -> Option<SolverTermination> {
+        let termination = request.reserve(work);
+        if let Some(termination) = termination {
+            self.reuse.join_in(termination.budget_verdict());
+        }
+        termination
+    }
+
+    fn reserve_summary_application(
+        &mut self,
+        request: &mut DataflowRequest<'_>,
+    ) -> Option<SolverTermination> {
+        self.reserve(
+            SolverWork {
+                summary_applications: 1,
+                ..SolverWork::default()
+            },
+            request,
+        )
+    }
+
+    fn reserve_coverage_rows(
+        &mut self,
+        rows: usize,
+        request: &mut DataflowRequest<'_>,
+    ) -> Option<SolverTermination> {
+        self.reserve(
+            SolverWork {
+                coverage_rows: rows,
+                ..SolverWork::default()
+            },
+            request,
+        )
+    }
+
     fn reserve_publication(
         &mut self,
         mut required: SolverWork,
@@ -985,20 +1034,24 @@ where
     ) -> Option<SolverTermination> {
         debug_assert_eq!(required.witness_relations, 0);
         if witness_relations == 0 || !self.witness_arena.is_enabled() {
-            return request.reserve(required);
+            return self.reserve(required, request);
         }
         if self.best_effort_witness_retention {
             return match request.reserve_optional_witness_relations(required, witness_relations) {
-                Ok(true) => None,
-                Ok(false) => {
+                Ok(Ok(())) => None,
+                Ok(Err(refused)) => {
+                    self.reuse.join_in(refused.reuse_verdict());
                     self.abandon_best_effort_witnesses();
                     None
                 }
-                Err(termination) => Some(termination),
+                Err(termination) => {
+                    self.reuse.join_in(termination.budget_verdict());
+                    Some(termination)
+                }
             };
         }
         required.witness_relations = witness_relations;
-        request.reserve(required)
+        self.reserve(required, request)
     }
 
     fn request_witness_staging_capacity(&self, request: &DataflowRequest<'_>) -> Option<usize> {
@@ -1227,8 +1280,9 @@ where
         Ok(None)
     }
 
-    fn activate_point_seeds(
+    fn activate_point_seeds<P: DistributiveDataflowProblem<Fact = Fact>>(
         &mut self,
+        problem: &P,
         point: &ProgramPointHandle,
         entry: EntryKey,
         quality: PathQuality,
@@ -1243,6 +1297,7 @@ where
         };
         for fact in seeds {
             if let Some(termination) = self.publish_path_outputs(
+                problem,
                 entry,
                 point.id(),
                 quality,
@@ -1304,8 +1359,10 @@ where
         }
     }
 
-    fn publish_path_outputs(
+    #[allow(clippy::too_many_arguments)]
+    fn publish_path_outputs<P: DistributiveDataflowProblem<Fact = Fact>>(
         &mut self,
+        problem: &P,
         entry: EntryKey,
         target: ProgramPointId,
         quality: PathQuality,
@@ -1322,7 +1379,7 @@ where
         let mut new_reached_states = 0;
         let mut witness_exhausted = false;
 
-        for &fact in &staged.ids {
+        for (&fact, output) in staged.ids.iter().zip(outputs) {
             if request.cancellation.is_cancelled() {
                 return Ok(Some(SolverTermination::Cancelled));
             }
@@ -1341,7 +1398,8 @@ where
             }
 
             let mut queued_evidence = None;
-            if self.witness_arena.is_enabled() && prospective.contains(quality) {
+            let terminal = problem.is_terminal_observation_without_witness(output);
+            if self.witness_arena.is_enabled() && !terminal && prospective.contains(quality) {
                 let source =
                     witness_source
                         .as_ref()
@@ -1387,6 +1445,7 @@ where
             }
             if frontier_changed
                 && self.witness_arena.is_enabled()
+                && !terminal
                 && queued_evidence.is_none()
                 && !witness_exhausted
             {
@@ -1442,6 +1501,11 @@ where
             if self.witness_arena.is_enabled() && publication.witnesses_changed {
                 self.path_witnesses
                     .insert(publication.key, publication.witnesses);
+            }
+            if problem
+                .is_terminal_observation_without_witness(&self.facts[publication.key.fact.index()])
+            {
+                continue;
             }
             let evidence = self
                 .witness_arena
@@ -1503,7 +1567,7 @@ where
         let retain_partial = !matches!(row.completeness(), EvidenceCompleteness::Complete)
             && !self.partial_edges.contains(row.as_ref());
         let new_rows = usize::from(retain_unproven) + usize::from(retain_partial);
-        if let Some(termination) = reserve_coverage_rows(new_rows, request) {
+        if let Some(termination) = self.reserve_coverage_rows(new_rows, request) {
             return Some(termination);
         }
         if retain_unproven {
@@ -1536,7 +1600,7 @@ where
         if self.boundaries.contains(&boundary) {
             return None;
         }
-        if let Some(termination) = reserve_coverage_rows(1, request) {
+        if let Some(termination) = self.reserve_coverage_rows(1, request) {
             return Some(termination);
         }
         self.boundaries.insert(boundary);
@@ -1568,10 +1632,13 @@ where
         &mut self,
         request: &mut DataflowRequest<'_>,
     ) -> Option<SolverTermination> {
-        if let Some(termination) = request.reserve(SolverWork {
-            provider_materializations: 1,
-            ..SolverWork::default()
-        }) {
+        if let Some(termination) = self.reserve(
+            SolverWork {
+                provider_materializations: 1,
+                ..SolverWork::default()
+            },
+            request,
+        ) {
             return Some(termination);
         }
         self.metrics.provider_materializations =
@@ -1747,12 +1814,26 @@ where
         let point = procedure
             .point_handle(queued.key.point)
             .ok_or_else(|| SemanticProviderError::internal("summary worklist point is stale"))?;
+        self.guard_feasibility
+            .entry(queued.key.entry.procedure)
+            .or_insert_with(|| {
+                Arc::new(
+                    crate::analyzer::semantic::cfg_algorithms::ProcedureFeasibility::new(
+                        procedure.semantics(),
+                    ),
+                )
+            });
         let fact = self.facts[queued.key.fact.index()];
 
         if queued.key.entry.entry_fact == ZERO_FACT_ID
             && queued.key.fact == ZERO_FACT_ID
-            && let Some(termination) =
-                self.activate_point_seeds(&point, queued.key.entry, queued.quality, request)?
+            && let Some(termination) = self.activate_point_seeds(
+                problem,
+                &point,
+                queued.key.entry,
+                queued.quality,
+                request,
+            )?
         {
             return Ok(Some(termination));
         }
@@ -1895,6 +1976,13 @@ where
         let semantic_call = caller.semantics().call_site(call).ok_or_else(|| {
             SemanticProviderError::internal("summary invoke event has no call row")
         })?;
+        self.infeasible_edges
+            .entry(queued.key.entry.procedure)
+            .or_insert_with(|| {
+                provider
+                    .infeasible_control_edges(caller, request.cancellation)
+                    .into()
+            });
         let origin = caller
             .call_site_handle(call)
             .ok_or_else(|| SemanticProviderError::internal("failed to scope summary invoke"))?;
@@ -1941,15 +2029,6 @@ where
             }
             None => outcome,
         };
-        if let Some(termination) = self.observe_semantic_outcome(
-            point,
-            Some(origin.clone()),
-            queued.key.entry.context,
-            outcome.as_ref(),
-            request,
-        ) {
-            return Ok(Some(termination));
-        }
         if matches!(outcome.as_ref(), SemanticOutcome::Cancelled { .. })
             || request.cancellation.is_cancelled()
         {
@@ -1961,13 +2040,79 @@ where
         // solver must not descend into the callee: the model is the call's
         // whole behavior, and mounting an intentionally opaque body would
         // open the exact gaps the model exists to close.
-        let replaced = problem.call_replaced_by_model(&origin);
+        // A model cannot discharge missing caller evaluation. Keep this
+        // separate from dispatch's content-only uncertainty and only retain
+        // evidence for reached certified occurrences.
+        let certified = origin
+            .procedure()
+            .semantics()
+            .certified_call(origin.id())
+            .is_some();
+        if certified
+            && outcome.available_value().is_some_and(|transfers| {
+                transfers.caller_evaluation
+                    != crate::analyzer::semantic::CallEvaluationStatus::Complete
+            })
+            && !self
+                .closed_call_evaluation_refused
+                .contains(&(origin.clone(), queued.key.entry.context))
+        {
+            if let Some(termination) = request.reserve(SolverWork {
+                callback_rows: 1 + self.contexts[queued.key.entry.context].calls().len(),
+                ..SolverWork::default()
+            }) {
+                return Ok(Some(termination));
+            }
+            self.closed_call_evaluation_refused
+                .insert((origin.clone(), queued.key.entry.context));
+            let boundary = SummaryBoundary::new(
+                point.clone(),
+                Some(origin.clone()),
+                SummaryBoundaryKind::Semantic(SummarySemanticStatus::Unknown),
+                &self.contexts[queued.key.entry.context],
+            );
+            if let Some(termination) = self.retain_boundary(boundary, request) {
+                return Ok(Some(termination));
+            }
+        }
+        let replaced_by_closed_call = certified
+            && crate::analyzer::semantic::icfg::closed_call_outcome(outcome.as_ref()).is_some()
+            && outcome
+                .available_value()
+                .is_some_and(|transfers| problem.call_replaced_by_closed_call(&origin, transfers));
+        if !replaced_by_closed_call
+            && let Some(termination) = self.observe_semantic_outcome(
+                point,
+                Some(origin.clone()),
+                queued.key.entry.context,
+                outcome.as_ref(),
+                request,
+            )
+        {
+            return Ok(Some(termination));
+        }
+        if replaced_by_closed_call
+            && !self
+                .closed_call_eligible
+                .contains(&(origin.clone(), queued.key.entry.context))
+        {
+            if let Some(termination) = request.reserve(SolverWork {
+                callback_rows: 1 + self.contexts[queued.key.entry.context].calls().len(),
+                ..SolverWork::default()
+            }) {
+                return Ok(Some(termination));
+            }
+            self.closed_call_eligible
+                .insert((origin.clone(), queued.key.entry.context));
+        }
+        let replaced = problem.call_replaced_by_model(&origin) || replaced_by_closed_call;
         // A model proven complete in every transfer is the call's whole
         // behavior at the derived tier (#3757): facts cross the call on the
         // caller's own continuation scaffolding, and the dispatch boundary is
         // retained for completion accounting only, so its weaker evidence
         // does not lower the quality of a path through a fully modeled call.
-        let replaced_by_proven_model = replaced && problem.call_replaced_by_proven_model(&origin);
+        let replaced_by_proven_model =
+            replaced_by_closed_call || (replaced && problem.call_replaced_by_proven_model(&origin));
         if let Some(transfers) = outcome.available_value() {
             let call_to_return_edges = if newly_materialized {
                 let mut projected_edges = Vec::new();
@@ -2069,6 +2214,26 @@ where
                         }
                     }
                 }
+                let feasibility = &self.guard_feasibility[&queued.key.entry.procedure];
+                let provider_excluded = &self.infeasible_edges[&queued.key.entry.procedure];
+                projected_edges.retain(|edge| {
+                    let kind = match edge.kind {
+                        IcfgEdgeKind::CallToNormalContinuation => {
+                            crate::analyzer::semantic::ControlEdgeKind::Normal
+                        }
+                        IcfgEdgeKind::CallToExceptionalContinuation => {
+                            crate::analyzer::semantic::ControlEdgeKind::Exceptional
+                        }
+                        _ => return true,
+                    };
+                    feasibility.allows_continuation(
+                        caller.semantics(),
+                        semantic_call.point,
+                        edge.target.id(),
+                        kind,
+                        provider_excluded,
+                    )
+                });
                 projected_edges.sort_by(compare_procedure_edges);
                 projected_edges.dedup();
                 for edge in &projected_edges {
@@ -2134,9 +2299,12 @@ where
                 }
             }
 
-            let descended: &[crate::analyzer::semantic::CallTransfer] =
-                if replaced { &[] } else { &transfers.transfers };
-            for (transfer_index, transfer) in descended.iter().enumerate() {
+            // A model replaces the callee, not a callback the callee may
+            // invoke: such an entry is still descended (#17223).
+            for (transfer_index, transfer) in transfers.transfers.iter().enumerate() {
+                if replaced && !problem.enters_unmodeled_callback(&origin, &transfer.callee) {
+                    continue;
+                }
                 let edge = ProcedureIcfgEdge {
                     source: point.clone(),
                     target: transfer.callee_entry.clone(),
@@ -2214,6 +2382,7 @@ where
                         None
                     };
                     if let Some(termination) = self.publish_path_outputs(
+                        problem,
                         queued.key.entry,
                         queued.key.point,
                         incoming_quality,
@@ -2294,7 +2463,9 @@ where
             if request.cancellation.is_cancelled() {
                 return Ok(Some(SolverTermination::Cancelled));
             }
-            if infeasible.contains(&edge_id) {
+            if infeasible.contains(&edge_id)
+                || self.guard_feasibility[&queued.key.entry.procedure].excludes_edge(edge_id)
+            {
                 continue;
             }
             if call.is_some_and(|call| {
@@ -2382,6 +2553,13 @@ where
                     .as_ref()
                     .is_some_and(|call| self.caller_conversions.contains(call)),
             )
+            .with_closed_call_eligible(
+                !self.closed_call_eligible.is_empty()
+                    && edge.origin.as_ref().is_some_and(|call| {
+                        self.closed_call_eligible
+                            .contains(&(call.clone(), entry.context))
+                    }),
+            )
             .with_summary_entry_fact(self.facts[entry.entry_fact.index()]);
         let outputs = match evaluate_transfer(
             problem,
@@ -2410,6 +2588,7 @@ where
             None
         };
         self.publish_path_outputs(
+            problem,
             entry,
             target,
             output_quality,
@@ -2678,14 +2857,15 @@ where
         }
         if strict
             && summary.reached.iter().any(|row| {
-                !reusable_row_evidence_admits(
-                    row.evidence.as_deref(),
-                    &row.qualities,
-                    &transfer.callee_entry,
-                    &entry_fact,
-                    &row.point,
-                    &row.fact,
-                )
+                !problem.is_terminal_observation_without_witness(&row.fact)
+                    && !reusable_row_evidence_admits(
+                        row.evidence.as_deref(),
+                        &row.qualities,
+                        &transfer.callee_entry,
+                        &entry_fact,
+                        &row.point,
+                        &row.fact,
+                    )
             })
         {
             self.metrics.reusable_summary_misses =
@@ -2886,6 +3066,9 @@ where
                 }
             }
             for row in &summary.reached {
+                if problem.is_terminal_observation_without_witness(&row.fact) {
+                    continue;
+                }
                 let key = PathEdgeKey {
                     entry,
                     point: row.point.id(),
@@ -3124,7 +3307,13 @@ where
                 reusable.discard_root_summary(&root);
                 return Ok(Some(SolverTermination::Cancelled));
             }
-            Err(ReusableSummaryError::Terminated(SolverTermination::ExceededBudget(_))) => {
+            Err(ReusableSummaryError::Terminated(
+                termination @ SolverTermination::ExceededBudget(_),
+            )) => {
+                // The probe falls back to the ordinary solve instead of
+                // returning this termination, so its refusal's verdict joins
+                // the root member's capture here, where its ambient mark went.
+                self.reuse.join_in(termination.budget_verdict());
                 reusable.discard_root_summary(&root);
                 self.metrics.reusable_summary_misses =
                     self.metrics.reusable_summary_misses.saturating_add(1);
@@ -3349,10 +3538,13 @@ where
             if let Some(id) = self.context_ids.get(&context) {
                 *id
             } else {
-                if let Some(termination) = request.reserve(SolverWork {
-                    callback_rows: context.calls().len(),
-                    ..SolverWork::default()
-                }) {
+                if let Some(termination) = self.reserve(
+                    SolverWork {
+                        callback_rows: context.calls().len(),
+                        ..SolverWork::default()
+                    },
+                    request,
+                ) {
                     return Ok(Some(termination));
                 }
                 if let Some(termination) = self.reserve_provider_materialization(request) {
@@ -4152,6 +4344,36 @@ where
             let projection = match projected {
                 MatchedReturnProjection::Edge {
                     edge,
+                    implicit_abort_only: _,
+                } if {
+                    let caller = incoming.origin.procedure();
+                    let feasibility = &self.guard_feasibility[&incoming.key.caller.procedure];
+                    let call = caller
+                        .semantics()
+                        .call_site(incoming.origin.id())
+                        .expect("validated call");
+                    let kind = match edge.kind {
+                        IcfgEdgeKind::NormalReturn => {
+                            crate::analyzer::semantic::ControlEdgeKind::Normal
+                        }
+                        IcfgEdgeKind::ExceptionalReturn => {
+                            crate::analyzer::semantic::ControlEdgeKind::Exceptional
+                        }
+                        _ => unreachable!("matched return kind"),
+                    };
+                    !feasibility.allows_continuation(
+                        caller.semantics(),
+                        call.point,
+                        edge.target.id(),
+                        kind,
+                        &self.infeasible_edges[&incoming.key.caller.procedure],
+                    )
+                } =>
+                {
+                    CachedMatchedReturnProjection::Absent
+                }
+                MatchedReturnProjection::Edge {
+                    edge,
                     implicit_abort_only,
                 } => {
                     CachedMatchedReturnProjection::Edge(Arc::new(SummaryEdge::from_matched_return(
@@ -4230,7 +4452,7 @@ where
                 "summary application evidence is not active",
             ));
         }
-        if let Some(termination) = reserve_summary_application(request) {
+        if let Some(termination) = self.reserve_summary_application(request) {
             return Ok(Some(termination));
         }
         let (caller, summary_entry_fact, exit_fact) = {
@@ -4330,6 +4552,7 @@ where
                     None
                 };
                 self.publish_path_outputs(
+                    problem,
                     caller,
                     target,
                     quality,
@@ -4532,6 +4755,16 @@ where
                 .collect(),
             self.boundaries.into_iter().collect(),
         );
+        let closed_call_evaluation_refused = self
+            .closed_call_evaluation_refused
+            .into_iter()
+            .map(|(call, context)| (call, self.contexts[context].clone()))
+            .collect();
+        let closed_call_eligible = self
+            .closed_call_eligible
+            .into_iter()
+            .map(|(call, context)| (call, self.contexts[context].clone()))
+            .collect();
         SummaryDataflowResult::from_parts(
             self.member_receipts,
             self.facts,
@@ -4549,6 +4782,8 @@ where
             self.reuse,
         )
         .with_caller_conversions(self.caller_conversions)
+        .with_closed_call_eligible(closed_call_eligible)
+        .with_closed_call_evaluation_refused(closed_call_evaluation_refused)
     }
 }
 
@@ -4601,6 +4836,28 @@ where
     )
 }
 
+fn report_summary_producer_work(
+    root: &ProcedureHandle,
+    before: brokk_bifrost_core::analyzer::carried_context::RustProducerWork,
+    admission_before: brokk_bifrost_core::analyzer::carried_context::SelectedAdmissionWork,
+) {
+    brokk_bifrost_core::profiling::note_with(|| {
+        let work = brokk_bifrost_core::analyzer::carried_context::current_rust_producer_meter()
+            .expect("summary solve owns a producer meter")
+            .performed()
+            .saturating_sub(before);
+        let admission =
+            brokk_bifrost_core::analyzer::carried_context::current_rust_producer_meter()
+                .expect("summary solve owns a producer meter")
+                .admission_performed()
+                .saturating_sub(admission_before);
+        format!(
+            "summary.producer_work root={} work={work:?} admission={admission:?}",
+            root.id()
+        )
+    });
+}
+
 /// Solve with an optional validated cross-query callee-summary oracle.
 pub fn solve_with_reusable_end_summaries<P, Provider, Reusable>(
     input: SummarySolveInput<'_, P::Fact>,
@@ -4615,6 +4872,19 @@ where
     Provider: IcfgProvider + ?Sized,
     Reusable: ReusableSummaryProvider<P::Fact> + ?Sized,
 {
+    let _producer_work =
+        brokk_bifrost_core::analyzer::carried_context::install_rust_producer_meter_if_absent();
+    let _selected_operations =
+        crate::analyzer::semantic::SelectedOperationScope::new(provider, request.cancellation);
+    let report_root = input.root();
+    let producer_before =
+        brokk_bifrost_core::analyzer::carried_context::current_rust_producer_meter()
+            .expect("summary solve owns a producer meter")
+            .performed();
+    let admission_before =
+        brokk_bifrost_core::analyzer::carried_context::current_rust_producer_meter()
+            .expect("summary solve owns a producer meter")
+            .admission_performed();
     let initial_work = request.budget.used();
     let initial_semantic_work = semantic_budget.used();
     let mut state = SummaryState::new(
@@ -4631,6 +4901,7 @@ where
     };
     let work = request.budget.used().saturating_sub(initial_work);
     let semantic_work = semantic_budget.used().saturating_sub(initial_semantic_work);
+    report_summary_producer_work(report_root, producer_before, admission_before);
     Ok(joined_solve_result(
         provider,
         state.finish(termination, work, semantic_work),
@@ -4659,6 +4930,19 @@ where
     Provider: IcfgProvider + ?Sized,
     Reusable: ReusableSummaryProvider<P::Fact> + ?Sized,
 {
+    let _producer_work =
+        brokk_bifrost_core::analyzer::carried_context::install_rust_producer_meter_if_absent();
+    let _selected_operations =
+        crate::analyzer::semantic::SelectedOperationScope::new(provider, request.cancellation);
+    let report_root = input.root();
+    let producer_before =
+        brokk_bifrost_core::analyzer::carried_context::current_rust_producer_meter()
+            .expect("summary solve owns a producer meter")
+            .performed();
+    let admission_before =
+        brokk_bifrost_core::analyzer::carried_context::current_rust_producer_meter()
+            .expect("summary solve owns a producer meter")
+            .admission_performed();
     let initial_work = request.budget.used();
     let initial_semantic_work = semantic_budget.used();
     let root_reuse_eligible = input.entry_facts().is_empty() && input.point_seeds().is_empty();
@@ -4693,40 +4977,11 @@ where
     };
     let work = request.budget.used().saturating_sub(initial_work);
     let semantic_work = semantic_budget.used().saturating_sub(initial_semantic_work);
+    report_summary_producer_work(report_root, producer_before, admission_before);
     Ok(joined_solve_result(
         provider,
         state.finish(termination, work, semantic_work),
     ))
-}
-
-fn reserve_summary_application(request: &mut DataflowRequest<'_>) -> Option<SolverTermination> {
-    reserve_solver_work(
-        SolverWork {
-            summary_applications: 1,
-            ..SolverWork::default()
-        },
-        request,
-    )
-}
-
-fn reserve_coverage_rows(
-    rows: usize,
-    request: &mut DataflowRequest<'_>,
-) -> Option<SolverTermination> {
-    reserve_solver_work(
-        SolverWork {
-            coverage_rows: rows,
-            ..SolverWork::default()
-        },
-        request,
-    )
-}
-
-fn reserve_solver_work(
-    work: SolverWork,
-    request: &mut DataflowRequest<'_>,
-) -> Option<SolverTermination> {
-    request.reserve(work)
 }
 
 fn canonicalize_call_transfer_set(mut set: CallTransferSet) -> CallTransferSet {

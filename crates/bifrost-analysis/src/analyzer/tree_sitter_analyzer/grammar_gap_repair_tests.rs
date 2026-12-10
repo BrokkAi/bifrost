@@ -9,7 +9,7 @@ use super::{
     CancellationToken, LanguageAdapter, ParsedFile, ProjectFile, tree_after_grammar_gap_repair,
 };
 use crate::analyzer::Language;
-use crate::analyzer::store::StoreLanguageAdapter;
+use brokk_bifrost_store::analyzer::store::StoreLanguageAdapter;
 
 /// A language whose grammar-gap repair polls the token it is given, as the Go
 /// repair does between parse rounds.
@@ -19,17 +19,18 @@ struct PollingRepair {
 }
 
 impl StoreLanguageAdapter for PollingRepair {
-    fn parse_time_semantic_lowerer(
-        &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        None
-    }
     fn language(&self) -> Language {
         Language::Python
     }
 }
 
 impl LanguageAdapter for PollingRepair {
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        None
+    }
+
     fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
         brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
             literals: &[],
@@ -42,9 +43,6 @@ impl LanguageAdapter for PollingRepair {
     }
     fn file_extension(&self) -> &'static str {
         "py"
-    }
-    fn extract_call_receiver(&self, _reference: &str) -> Option<String> {
-        None
     }
     fn parse_file(
         &self,

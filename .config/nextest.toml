@@ -220,6 +220,26 @@ filter = 'test(rust_call_targets_are_independent_of_file_batch)'
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 25 }
 
+# qualifying_union_discharge_agrees_across_258_files (#17132) proves a whole
+# execution and its file-sliced units widen on the same 257-file gap-receipt
+# capture bound. It runs 2 x (1 whole-workspace + 258 one-file unit)
+# executions over a 258-file Rust project; every unit still walks the whole
+# workspace for the diagnostic-only language pass and per-provider file counts
+# its completion depends on. The isolated merge-suite form
+# (BIFROST_PARALLELISM=1 and RAYON_NUM_THREADS=1) passed in 643.66 s on the
+# merge host, at 98% of one CPU, and 569.9 s on a 32-CPU validation host. The
+# 16-CPU CI push runner takes 403-457 s. The full merge contract-tests run
+# killed it at 600.028 s without recording its elapsed duration, so its loaded
+# duration is unknown. The analogous single-threaded #12839 projection ran
+# 582.8 s isolated; its whole-suite run timed out at 600.056 s, and its
+# measured whole-suite ratio was 1.55x. At that ratio this test is near
+# 1,000 s; twenty minutes gives that estimate 20% headroom, 1.9x the
+# merge-host pass and 2.6x the slowest CI pass. Fixture growth needs the
+# per-unit whole-workspace walk reduced, not another raise.
+[[profile.default.overrides]]
+filter = 'test(qualifying_union_discharge_agrees_across_258_files)'
+slow-timeout = { period = "60s", terminate-after = 20 }
+
 # output_budget_stop::transient_residency_boundary_scan (#11704) evaluates one
 # cold and two warm policy runs for each of 66 row limits at the #10893
 # admission edge. Serial, it took 470-520 s on the push and merge hosts and

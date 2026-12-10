@@ -109,7 +109,7 @@ pub struct GoPackageError {
     pub pos: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct GoPackage {
     pub import_path: String,
@@ -147,6 +147,56 @@ pub struct GoPackage {
     pub x_test_imports: Vec<String>,
     #[serde(default)]
     pub deps_errors: Vec<GoPackageError>,
+    // Source categories other than Go and cgo files. Declared directly so
+    // serde keeps skipping unused metadata such as Deps instead of buffering it.
+    #[serde(default)]
+    pub compiled_go_files: Vec<PathBuf>,
+    #[serde(default, rename = "CFiles")]
+    pub c_files: Vec<PathBuf>,
+    #[serde(default, rename = "CXXFiles")]
+    pub cxx_files: Vec<PathBuf>,
+    #[serde(default, rename = "MFiles")]
+    pub m_files: Vec<PathBuf>,
+    #[serde(default, rename = "HFiles")]
+    pub h_files: Vec<PathBuf>,
+    #[serde(default, rename = "FFiles")]
+    pub f_files: Vec<PathBuf>,
+    #[serde(default, rename = "SFiles")]
+    pub s_files: Vec<PathBuf>,
+    #[serde(default, rename = "SwigFiles")]
+    pub swig_files: Vec<PathBuf>,
+    #[serde(default, rename = "SwigCXXFiles")]
+    pub swig_cxx_files: Vec<PathBuf>,
+    #[serde(default, rename = "SysoFiles")]
+    pub syso_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub embed_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub test_embed_files: Vec<PathBuf>,
+    #[serde(default, rename = "XTestEmbedFiles")]
+    pub x_test_embed_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub ignored_other_files: Vec<PathBuf>,
+}
+
+impl GoPackage {
+    /// Whether cmd/go reported any source category other than Go and cgo files.
+    pub fn has_other_sources(&self) -> bool {
+        !self.compiled_go_files.is_empty()
+            || !self.c_files.is_empty()
+            || !self.cxx_files.is_empty()
+            || !self.m_files.is_empty()
+            || !self.h_files.is_empty()
+            || !self.f_files.is_empty()
+            || !self.s_files.is_empty()
+            || !self.swig_files.is_empty()
+            || !self.swig_cxx_files.is_empty()
+            || !self.syso_files.is_empty()
+            || !self.embed_files.is_empty()
+            || !self.test_embed_files.is_empty()
+            || !self.x_test_embed_files.is_empty()
+            || !self.ignored_other_files.is_empty()
+    }
 }
 
 /// One bounded discovery invocation's primary (CGO_ENABLED=0) Go tool records.

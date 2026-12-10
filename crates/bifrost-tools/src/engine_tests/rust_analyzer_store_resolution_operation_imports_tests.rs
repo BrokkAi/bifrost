@@ -1,23 +1,23 @@
 #[cfg(test)]
 mod rust_departing_tests_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::imports::AT_SITE;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::imports::AT_SITE;
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::imports::ENUMERATE;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::imports::ENUMERATE;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::imports::POINT;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::imports::POINT;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::imports::TOKEN_SITE;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::imports::TOKEN_SITE;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::imports::named_routes;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::imports::named_routes;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::imports::route_at_site;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::imports::route_at_site;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::imports::scope_routes;
     use brokk_bifrost_core::analyzer::Language;
     use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::imports::scope_routes;
     #[test]
     fn shared_import_rows_round_trip_and_seek_on_populated_store() {
         let fixture = brokk_bifrost_analysis::test_support::AnalyzerFixture::new_for_language(
@@ -27,7 +27,12 @@ mod rust_departing_tests_tests {
                 "use external::source as renamed; use unused::*; use core::option::{self as options}; use core::marker::Copy::{self as C}; fn f(_: renamed) {} mod empty { use unused_empty::*; }",
             )],
         );
-        let connection = fixture.analyzer.store().unwrap().conn.lock().unwrap();
+        let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            fixture.analyzer.store().unwrap().as_ref(),
+        )
+        .conn
+        .lock()
+        .unwrap();
         let (blob, scope) = connection.query_row("SELECT blob_id, root_scope FROM resolution_root_imports WHERE bound_name='renamed'", [],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u32>(1)?))).unwrap();
         let cancel = CancellationToken::default();
@@ -81,7 +86,7 @@ mod rust_departing_tests_tests {
                 .unwrap()
                 .unwrap();
             let route = routes.iter().find(|route| route.kind == "named").unwrap();
-            assert_eq!(route.named_path(brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::namespace_code(brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type)).unwrap(), expected);
+            assert_eq!(route.named_path(brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::namespace_code(brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type)).unwrap(), expected);
         }
         assert_eq!(
             route_at_site(&connection, blob, named.site)

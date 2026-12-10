@@ -5,6 +5,8 @@
 //! schema model, normalizes every semantic set, hashes canonical typed JSON,
 //! and then updates the bounded registry transactionally.
 
+use crate::identity::TaintCatalogHashExt;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -29,9 +31,9 @@ use brokk_bifrost_analysis::analyzer::semantic::{
 };
 use brokk_bifrost_analysis::schema_version::SchemaVersionOrigin;
 use brokk_bifrost_analysis::workspace_document::{WorkspaceRoot, read_workspace_document};
-use brokk_bifrost_rql::structural::{
-    CodeQuery, CodeQueryExecutionMode, CodeQueryResultDetail, DEFAULT_LIMIT,
-    SCHEMA_VERSION as RQL_SCHEMA_VERSION,
+use brokk_bifrost_rql_api::query::schema::CodeQueryExecutionMode;
+use brokk_bifrost_rql_api::query::{
+    CodeQuery, CodeQueryResultDetail, DEFAULT_LIMIT, SCHEMA_VERSION as RQL_SCHEMA_VERSION,
 };
 
 pub const MAX_CATALOG_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -235,13 +237,25 @@ impl TaintCatalogRegistry {
                 message: error.to_string(),
             }
         })?;
-        Ok(Self {
+        Ok(Self::new_with_workspace_root(workspace_root, limits))
+    }
+
+    /// Construct a registry retaining an already opened workspace capability.
+    ///
+    /// A tree-backed root reads workspace-relative catalog documents from the
+    /// project's pinned tree, so a caller evaluating a committed revision
+    /// resolves the catalogs its policies name in that revision.
+    pub fn new_with_workspace_root(
+        workspace_root: WorkspaceRoot,
+        limits: CatalogRegistryLimits,
+    ) -> Self {
+        Self {
             limits,
             catalogs: HashMap::new(),
             retained_entries: 0,
             retained_canonical_bytes: 0,
             workspace_root: Some(workspace_root),
-        })
+        }
     }
 
     pub fn register(
@@ -779,7 +793,7 @@ impl fmt::Display for CatalogEntryKind {
 fn normalize_and_validate_catalog(
     mut catalog: TaintCatalogDefinition,
 ) -> Result<TaintCatalogDefinition, CatalogRegistryError> {
-    if !matches!(catalog.schema_version, 1 | POLICY_DOCUMENT_SCHEMA_VERSION) {
+    if !matches!(catalog.schema_version, 1..=POLICY_DOCUMENT_SCHEMA_VERSION) {
         return Err(CatalogRegistryError::UnsupportedSchemaVersion {
             found: catalog.schema_version,
         });
@@ -919,8 +933,8 @@ fn catalog_entry_ids(
         )
 }
 
-/// Field ports are external-model write destinations only; every other port
-/// position refuses them so a catalog cannot smuggle one into an endpoint.
+/// Field ports in these positions are unsupported; sink operands and external
+/// model write destinations validate their own field-port restrictions.
 fn reject_field_port(
     kind: CatalogEntryKind,
     id: &TaintEntryId,
@@ -940,7 +954,7 @@ fn normalize_source(
     schema_version: u32,
     source: &mut TaintSourceSpec,
 ) -> Result<(), CatalogRegistryError> {
-    validate_selector(&source.id, &source.selector)?;
+    validate_selector(schema_version, &source.id, &source.selector)?;
     validate_display_name(CatalogEntryKind::Source, &source.id, &source.display_name)?;
     normalize_nonempty_set(
         CatalogEntryKind::Source,
@@ -979,7 +993,7 @@ fn normalize_sink(
     schema_version: u32,
     sink: &mut TaintSinkSpec,
 ) -> Result<(), CatalogRegistryError> {
-    validate_selector(&sink.id, &sink.selector)?;
+    validate_selector(schema_version, &sink.id, &sink.selector)?;
     validate_display_name(CatalogEntryKind::Sink, &sink.id, &sink.display_name)?;
     normalize_nonempty_set(
         CatalogEntryKind::Sink,
@@ -987,7 +1001,30 @@ fn normalize_sink(
         "categories",
         &mut sink.categories,
     )?;
-    reject_field_port(CatalogEntryKind::Sink, &sink.id, &sink.dangerous_operand)?;
+    if matches!(&sink.dangerous_operand, PolicyPort::FieldOf { .. })
+        && schema_version < super::schema::FIELD_PORT_SCHEMA_VERSION
+    {
+        return invalid_entry(
+            CatalogEntryKind::Sink,
+            &sink.id,
+            format!(
+                "dangerous_operand: field sink ports require policy schema {} or newer; catalog is pinned to {schema_version}",
+                super::schema::FIELD_PORT_SCHEMA_VERSION,
+            ),
+        );
+    }
+    if let PolicyPort::FieldOf { base, .. } = &sink.dangerous_operand
+        && !matches!(
+            base.as_ref(),
+            PolicyPort::ArgumentIndex { .. } | PolicyPort::ArgumentName { .. }
+        )
+    {
+        return invalid_entry(
+            CatalogEntryKind::Sink,
+            &sink.id,
+            "a sink field must be of an argument",
+        );
+    }
     validate_port(
         schema_version,
         CatalogEntryKind::Sink,
@@ -1021,7 +1058,7 @@ fn normalize_sanitizer(
         "categories",
         &mut sanitizer.categories,
     )?;
-    validate_selector(&sanitizer.id, &sanitizer.selector)?;
+    validate_selector(schema_version, &sanitizer.id, &sanitizer.selector)?;
     match &mut sanitizer.kind {
         TaintSanitizerKind::Transfer { input, output } => {
             reject_field_port(CatalogEntryKind::Sanitizer, &sanitizer.id, input)?;
@@ -1050,7 +1087,7 @@ fn normalize_sanitizer(
             let mut keys = HashSet::new();
             for item in requires.iter() {
                 if let TaintSanitizerCondition::ResultOf(selector) = &item.condition {
-                    validate_selector(&sanitizer.id, selector)?;
+                    validate_selector(schema_version, &sanitizer.id, selector)?;
                 }
                 if let TaintSanitizerCondition::Equals(literal) = &item.condition
                     && !matches!(
@@ -1100,7 +1137,7 @@ fn normalize_transform(
         "categories",
         &mut transform.categories,
     )?;
-    validate_selector(&transform.id, &transform.selector)?;
+    validate_selector(schema_version, &transform.id, &transform.selector)?;
     reject_field_port(CatalogEntryKind::Transform, &transform.id, &transform.input)?;
     reject_field_port(
         CatalogEntryKind::Transform,
@@ -1153,7 +1190,7 @@ fn normalize_external_model(
         "categories",
         &mut model.categories,
     )?;
-    validate_selector(&model.id, &model.selector)?;
+    validate_selector(schema_version, &model.id, &model.selector)?;
     if model.transfers.is_empty() {
         return invalid_entry(
             CatalogEntryKind::ExternalModel,
@@ -1275,6 +1312,7 @@ fn canonical_transfer_sort_key(transfer: &TaintTransferSpec) -> Vec<u8> {
 }
 
 fn validate_selector(
+    schema_version: u32,
     id: &TaintEntryId,
     selector: &PolicySelector,
 ) -> Result<(), CatalogRegistryError> {
@@ -1284,6 +1322,15 @@ fn validate_selector(
             message: "catalog selectors must be inline".to_string(),
         });
     };
+    let required_schema = super::source::required_policy_schema_for_selector(query);
+    if schema_version < required_schema {
+        return Err(CatalogRegistryError::InvalidSelector {
+            id: id.clone(),
+            message: format!(
+                "resolved-value access requires policy schema {required_schema} or newer; catalog is pinned to {schema_version}"
+            ),
+        });
+    }
     if schema.version != RQL_SCHEMA_VERSION as u32
         || schema.origin != SchemaVersionOrigin::Explicit
         || query.schema_version != RQL_SCHEMA_VERSION
@@ -2488,6 +2535,10 @@ pub(crate) fn endpoint_binding_to_port(binding: &PolicyEndpointBinding) -> Polic
         PolicyEndpointBinding::ArgumentName { name } => {
             PolicyPort::ArgumentName { name: name.clone() }
         }
+        PolicyEndpointBinding::FieldOf { base, name } => PolicyPort::FieldOf {
+            base: Box::new(endpoint_binding_to_port(base)),
+            name: name.clone(),
+        },
     }
 }
 
@@ -2535,9 +2586,7 @@ pub(crate) fn phase_accepts_port(phase: EndpointObservationPhase, port: &PolicyP
                     | EndpointObservationPhase::AfterExceptionalReturn
             )
         }
-        // Field ports exist only as external-model transfer destinations,
-        // which never carry an endpoint observation phase.
-        PolicyPort::FieldOf { .. } => false,
+        PolicyPort::FieldOf { .. } => phase == EndpointObservationPhase::BeforeCall,
     }
 }
 
@@ -2564,6 +2613,98 @@ mod tests {
             transforms: vec![],
             external_models: vec![],
         }
+    }
+
+    #[test]
+    fn sink_field_port_catalog_round_trip() {
+        let source = r#"(policy :schema-version 4 :id "test.options-object" :name "Options object" :message "Input reaches file" :severity warning
+  :analysis (analysis :type taint :mode may :call-modeling (call-modeling :unmodeled optimistic)
+    :sources (endpoint-set :entries [(source :id input :display-name "Input" :categories [input.user]
+      :selector (rql :schema-version 1 (language javascript (call :callee (name "source"))))
+      :bind return-value :labels [untrusted])])
+    :sinks (endpoint-set :entries [(sink :id file :display-name "File" :categories [sink.data]
+      :selector (rql :schema-version 1 (call-argument :formal-index 0 (call-bindings (call-shape (language javascript (call :callee (name "x")))))))
+      :dangerous-operand (field :name "file" :of (argument :index 0)) :accepts [untrusted])])))
+"#;
+        let parsed =
+            crate::parse_rqlp_source(source, crate::PolicySourceIdentity::new("test")).unwrap();
+        let crate::RqlpDocument::Policy { definition } = parsed.document() else {
+            panic!("expected policy")
+        };
+        let crate::PolicyAnalysis::Taint { spec } = &definition.analysis else {
+            panic!("expected taint")
+        };
+        let mut definition = catalog("test.field", "input", "input");
+        definition.sinks = spec.sinks.entries.clone();
+        let mut old = definition.clone();
+        old.schema_version = 3;
+        let error = TaintCatalogRegistry::new_without_workspace(Default::default())
+            .register(old)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("field sink ports require policy schema 4"),
+            "{error}"
+        );
+        let mut typed = TaintCatalogRegistry::new_without_workspace(Default::default());
+        let hash = typed.register(definition.clone()).unwrap();
+        let bytes = typed.iter().next().unwrap().canonical_json();
+        let mut wire = TaintCatalogRegistry::new_without_workspace(Default::default());
+        assert_eq!(
+            wire.register_json_bytes(CatalogSourceIdentity::new("test").unwrap(), bytes)
+                .unwrap(),
+            hash
+        );
+        assert_eq!(wire.iter().next().unwrap().canonical_json(), bytes);
+        let mut old_wire: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        old_wire["schema_version"] = serde_json::json!(3);
+        let error = TaintCatalogRegistry::new_without_workspace(Default::default())
+            .register_json_bytes(
+                CatalogSourceIdentity::new("old").unwrap(),
+                &serde_json::to_vec(&old_wire).unwrap(),
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("field sink ports require policy schema 4"),
+            "{error}"
+        );
+        definition.sources[0].bind = definition.sinks[0].dangerous_operand.clone();
+        assert!(
+            TaintCatalogRegistry::new_without_workspace(Default::default())
+                .register(definition)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn field_port_external_model_catalog_schema_three_remains_valid() {
+        let source = r#"(policy :schema-version 3 :id test.model :name "Model" :message "M" :severity warning
+          :analysis (analysis :type taint :mode may :sources (endpoint-set) :sinks (endpoint-set)
+            :external-models (endpoint-set :entries [(external-model :id store :selector (rql :schema-version 1 (call))
+              :transfers [(transfer :from (argument :index 0) :to (field :name "payload" :of (argument :index 1)) :labels [secret] :effect propagate)])])))"#;
+        let parsed =
+            crate::parse_rqlp_source(source, crate::PolicySourceIdentity::new("model")).unwrap();
+        let crate::RqlpDocument::Policy { definition } = parsed.document() else {
+            panic!("policy")
+        };
+        let crate::PolicyAnalysis::Taint { spec } = &definition.analysis else {
+            panic!("taint")
+        };
+        let mut model = catalog("test.field-model", "input", "input");
+        model.schema_version = 3;
+        model.external_models = spec.external_models.entries.clone();
+        let mut typed = TaintCatalogRegistry::new_without_workspace(Default::default());
+        let hash = typed.register(model).unwrap();
+        let bytes = typed.iter().next().unwrap().canonical_json();
+        assert_eq!(
+            TaintCatalogRegistry::new_without_workspace(Default::default())
+                .register_json_bytes(CatalogSourceIdentity::new("model").unwrap(), bytes)
+                .unwrap(),
+            hash
+        );
     }
 
     #[test]
@@ -2632,6 +2773,70 @@ mod tests {
                 );
             assert!(result.is_err(), "accepted invalid wire: {invalid}");
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "95c63f0b1e4e: first-or-latest catalog version check rejects intermediate versions"
+    )]
+    fn catalog_admits_intermediate_policy_schema_versions() {
+        for version in 1..=POLICY_DOCUMENT_SCHEMA_VERSION {
+            let mut definition = catalog("test.schema", "request", "request");
+            definition.schema_version = version;
+            assert!(
+                normalize_and_validate_catalog(definition).is_ok(),
+                "schema {version}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17997: catalogs admitted access selectors under older schema pins"
+    )]
+    fn catalog_resolved_value_access_requires_schema_five() {
+        let mut definition = catalog("test.access", "request", "request");
+        let query = CodeQuery::from_sexp("(union (resolved-value :resolves-to target :proof exact :access read (language python (decorator))) (language python (decorator)))").unwrap();
+        definition.sources[0].selector = PolicySelector::Inline {
+            schema: brokk_bifrost_analysis::schema_version::SchemaVersionResolution {
+                version: 1,
+                origin: SchemaVersionOrigin::Explicit,
+            },
+            query,
+            resolved_locators: Vec::new(),
+        };
+        for version in 1..=POLICY_DOCUMENT_SCHEMA_VERSION {
+            let mut candidate = definition.clone();
+            candidate.schema_version = version;
+            let result =
+                TaintCatalogRegistry::new_without_workspace(Default::default()).register(candidate);
+            if version < 5 {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("resolved-value access requires policy schema 5")
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+        let mut registry = TaintCatalogRegistry::new_without_workspace(Default::default());
+        registry.register(definition).unwrap();
+        let mut wire: serde_json::Value =
+            serde_json::from_slice(registry.iter().next().unwrap().canonical_json()).unwrap();
+        wire["schema_version"] = serde_json::json!(4);
+        let error = TaintCatalogRegistry::new_without_workspace(Default::default())
+            .register_json_bytes(
+                CatalogSourceIdentity::new("test.old").unwrap(),
+                &serde_json::to_vec(&wire).unwrap(),
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("resolved-value access requires policy schema 5")
+        );
     }
 
     #[test]

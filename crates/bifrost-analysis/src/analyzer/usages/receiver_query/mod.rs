@@ -291,6 +291,9 @@ pub struct ReceiverQueryService<'a> {
     pub prepared_java_files: RefCell<HashMap<ProjectFile, PreparedJavaReceiverFile>>,
     #[doc(hidden)]
     pub prepared_structural_files: RefCell<HashMap<ProjectFile, PreparedStructuralReceiverFile>>,
+    /// Language-owned keyed-entry caches live only for this query service.
+    #[doc(hidden)]
+    pub keyed_entry_caches: RefCell<HashMap<Language, Box<dyn std::any::Any>>>,
     /// Language-owned point state belongs to this service's one RQL/policy
     /// request and grows only for source files that request touches.
     receiver_request: RefCell<Option<Box<dyn crate::analyzer::languages::ReceiverRequest + 'a>>>,
@@ -308,6 +311,24 @@ pub struct PreparedStructuralReceiverFile {
     facts: Arc<FileFacts>,
     sites: ReceiverSiteIndex,
     syntax: Arc<crate::analyzer::tree_sitter_analyzer::PreparedSyntaxTree>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static RETAINED_CANCELLATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn retained_cancellations_for_test() -> usize {
+    RETAINED_CANCELLATIONS.with(std::cell::Cell::get)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_retained_cancellation(token: Option<&CancellationToken>) {
+    if token.is_some_and(CancellationToken::cancel_after_checks_tripped_for_test) {
+        RETAINED_CANCELLATIONS.with(|count| count.set(count.get() + 1));
+    }
 }
 
 impl PreparedStructuralReceiverFile {
@@ -654,6 +675,7 @@ impl<'a> ReceiverQueryService<'a> {
             prepared_files: RefCell::new(HashMap::default()),
             prepared_java_files: RefCell::new(HashMap::default()),
             prepared_structural_files: RefCell::new(HashMap::default()),
+            keyed_entry_caches: RefCell::new(HashMap::default()),
             receiver_request: RefCell::new(None),
             reads: RefCell::new(None),
         }
@@ -672,7 +694,14 @@ impl<'a> ReceiverQueryService<'a> {
         {
             let mut retained = self.receiver_request.borrow_mut();
             if let Some(request) = retained.as_mut() {
+                #[cfg(any(test, feature = "test-support"))]
+                let token = query
+                    .cancellation
+                    .cloned()
+                    .filter(|token| !token.cancel_after_checks_tripped_for_test());
                 let result = request.resolve_type(query);
+                #[cfg(any(test, feature = "test-support"))]
+                record_retained_cancellation(token.as_ref());
                 return result;
             }
         }
@@ -692,7 +721,14 @@ impl<'a> ReceiverQueryService<'a> {
         {
             let mut retained = self.receiver_request.borrow_mut();
             if let Some(request) = retained.as_mut() {
+                #[cfg(any(test, feature = "test-support"))]
+                let token = query
+                    .cancellation
+                    .cloned()
+                    .filter(|token| !token.cancel_after_checks_tripped_for_test());
                 let result = request.resolve_definition(query);
+                #[cfg(any(test, feature = "test-support"))]
+                record_retained_cancellation(token.as_ref());
                 return result;
             }
         }
@@ -1307,6 +1343,10 @@ impl<'a> ReceiverQueryService<'a> {
                                     Some(receiver_proof),
                                     ledger.remaining_budget(),
                                 )
+                            } else if let ReceiverAnalysisOutcome::Stopped { reason, cause } =
+                                member_report.receiver_identity.outcome
+                            {
+                                ReceiverAnalysisOutcome::Stopped { reason, cause }
                             } else if let ReceiverAnalysisOutcome::ExceededBudget { limit } =
                                 member_report.receiver_identity.outcome
                             {
@@ -1636,6 +1676,41 @@ impl<'a> ReceiverQueryService<'a> {
                                 return Ok(report);
                             }
                         }
+                        StructuralSyntaxLimitedOutcome::Stopped(stop) => {
+                            ledger.join(
+                                StructuralSyntaxLimitedOutcome::Stopped(stop).reuse_verdict(),
+                            );
+                            let mut report = unsupported_report(
+                                operation,
+                                file,
+                                language,
+                                range,
+                                stop.reason(),
+                                Some(index.source()),
+                            );
+                            report.site.syntax_kind = "stopped".to_string();
+                            report.analysis = match operation {
+                                ReceiverQueryOperation::MemberTargets => {
+                                    ReceiverQueryAnalysis::MemberTargets(
+                                        ReceiverAnalysisOutcome::Stopped {
+                                            reason: stop.reason(),
+                                            cause: stop.cause(),
+                                        },
+                                    )
+                                }
+                                ReceiverQueryOperation::ReceiverTargets
+                                | ReceiverQueryOperation::PointsTo => {
+                                    ReceiverQueryAnalysis::Values(
+                                        ReceiverAnalysisOutcome::Stopped {
+                                            reason: stop.reason(),
+                                            cause: stop.cause(),
+                                        },
+                                    )
+                                }
+                            };
+                            report.work = ledger.work();
+                            return Ok(report);
+                        }
                         exceeded @ StructuralSyntaxLimitedOutcome::Exceeded { .. } => {
                             ledger.join(exceeded.reuse_verdict());
                             let mut report = unsupported_report(
@@ -1643,7 +1718,9 @@ impl<'a> ReceiverQueryService<'a> {
                                 file,
                                 language,
                                 range,
-                                "receiver_source_snapshot_mismatch",
+                                exceeded
+                                    .stop_reason()
+                                    .unwrap_or("receiver_source_snapshot_mismatch"),
                                 Some(index.source()),
                             );
                             report.work = ledger.work();
@@ -1688,6 +1765,21 @@ impl<'a> ReceiverQueryService<'a> {
             .expect("structural receiver sites were prepared above");
         debug_assert!(prepared.matches(facts));
         let source = prepared.sites.source();
+        if operation == ReceiverQueryOperation::MemberTargets
+            && input == ReceiverQueryInput::ContainingSite
+            && let Some(report) = resolver.keyed_entry_member_targets(
+                self,
+                self.analyzer,
+                file,
+                source,
+                prepared.syntax.tree(),
+                range,
+                ledger,
+                cancellation,
+            )
+        {
+            return report;
+        }
         let selection_mode = match (operation, input) {
             (ReceiverQueryOperation::MemberTargets, ReceiverQueryInput::Expression) => {
                 resolver.member_target_input_mode()
@@ -2598,10 +2690,14 @@ pub fn neutral_incomplete(analysis: &mut ReceiverQueryAnalysis) {
 pub fn neutral_unsupported(analysis: &mut ReceiverQueryAnalysis, reason: &'static str) {
     match analysis {
         ReceiverQueryAnalysis::Values(outcome) => {
-            *outcome = ReceiverAnalysisOutcome::Unsupported { reason };
+            if !matches!(outcome, ReceiverAnalysisOutcome::Stopped { .. }) {
+                *outcome = ReceiverAnalysisOutcome::Unsupported { reason };
+            }
         }
         ReceiverQueryAnalysis::MemberTargets(outcome) => {
-            *outcome = ReceiverAnalysisOutcome::Unsupported { reason };
+            if !matches!(outcome, ReceiverAnalysisOutcome::Stopped { .. }) {
+                *outcome = ReceiverAnalysisOutcome::Unsupported { reason };
+            }
         }
     }
 }
@@ -2625,6 +2721,7 @@ fn replace_with_neutral_unknown<T>(outcome: &mut ReceiverAnalysisOutcome<T>) {
         ReceiverAnalysisOutcome::Unsupported { .. }
             | ReceiverAnalysisOutcome::Incomplete { .. }
             | ReceiverAnalysisOutcome::ExceededBudget { .. }
+            | ReceiverAnalysisOutcome::Stopped { .. }
     ) {
         *outcome = ReceiverAnalysisOutcome::Unknown;
     }
@@ -2643,7 +2740,10 @@ fn replace_with_neutral_exceeded<T>(
     outcome: &mut ReceiverAnalysisOutcome<T>,
     limit: ReceiverBudgetLimit,
 ) {
-    if !matches!(outcome, ReceiverAnalysisOutcome::Unsupported { .. }) {
+    if !matches!(
+        outcome,
+        ReceiverAnalysisOutcome::Unsupported { .. } | ReceiverAnalysisOutcome::Stopped { .. }
+    ) {
         *outcome = ReceiverAnalysisOutcome::ExceededBudget {
             limit: limit.as_str(),
         };
@@ -3450,6 +3550,9 @@ fn resolved_member_targets(
         ReceiverAnalysisOutcome::Unsupported { reason } => {
             ReceiverAnalysisOutcome::Unsupported { reason }
         }
+        ReceiverAnalysisOutcome::Stopped { reason, cause } => {
+            ReceiverAnalysisOutcome::Stopped { reason, cause }
+        }
         ReceiverAnalysisOutcome::ExceededBudget { limit } => {
             ReceiverAnalysisOutcome::ExceededBudget { limit }
         }
@@ -3461,6 +3564,18 @@ fn legacy_member_targets(
     member_outcome: ReceiverAnalysisOutcome<CodeUnit>,
     budget: ReceiverAnalysisBudget,
 ) -> ReceiverAnalysisOutcome<ReceiverMemberTarget> {
+    if let ReceiverAnalysisOutcome::Stopped { reason, cause } = &receiver_outcome {
+        return ReceiverAnalysisOutcome::Stopped {
+            reason,
+            cause: *cause,
+        };
+    }
+    if let ReceiverAnalysisOutcome::Stopped { reason, cause } = &member_outcome {
+        return ReceiverAnalysisOutcome::Stopped {
+            reason,
+            cause: *cause,
+        };
+    }
     if let ReceiverAnalysisOutcome::Unsupported { reason } = &receiver_outcome {
         return ReceiverAnalysisOutcome::Unsupported { reason };
     }
@@ -3507,6 +3622,9 @@ fn legacy_member_targets(
             ReceiverAnalysisOutcome::Unsupported { reason } => {
                 ReceiverAnalysisOutcome::Unsupported { reason }
             }
+            ReceiverAnalysisOutcome::Stopped { reason, cause } => {
+                ReceiverAnalysisOutcome::Stopped { reason, cause }
+            }
             ReceiverAnalysisOutcome::ExceededBudget { limit } => {
                 ReceiverAnalysisOutcome::ExceededBudget { limit }
             }
@@ -3522,6 +3640,9 @@ fn legacy_member_targets(
             ReceiverAnalysisOutcome::Unknown => ReceiverAnalysisOutcome::Unknown,
             ReceiverAnalysisOutcome::Unsupported { reason } => {
                 ReceiverAnalysisOutcome::Unsupported { reason }
+            }
+            ReceiverAnalysisOutcome::Stopped { reason, cause } => {
+                ReceiverAnalysisOutcome::Stopped { reason, cause }
             }
             ReceiverAnalysisOutcome::ExceededBudget { limit } => {
                 ReceiverAnalysisOutcome::ExceededBudget { limit }
@@ -3586,6 +3707,9 @@ pub fn unowned_workspace_member_targets(
         ReceiverAnalysisOutcome::Unknown => ReceiverAnalysisOutcome::Unknown,
         ReceiverAnalysisOutcome::Unsupported { reason } => {
             ReceiverAnalysisOutcome::Unsupported { reason }
+        }
+        ReceiverAnalysisOutcome::Stopped { reason, cause } => {
+            ReceiverAnalysisOutcome::Stopped { reason, cause }
         }
         ReceiverAnalysisOutcome::ExceededBudget { limit } => {
             ReceiverAnalysisOutcome::ExceededBudget { limit }

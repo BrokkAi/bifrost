@@ -1,8 +1,10 @@
 //! Operand receipts own selection reads; continuations bind only typed outputs.
 use super::*;
-use brokk_bifrost_rql::query::{CodeQueryPlan, CodeQueryPlanSource};
-use brokk_bifrost_rql::structural::search::{
-    CallReachabilityOperands, CallReachabilitySourceProduct, execute_call_reachability_source,
+use crate::budget::PolicyBatchBudgetReplayCaps;
+use brokk_bifrost_rql_api::engine::wrappers::execute_call_reachability_source;
+use brokk_bifrost_rql_api::query::{CodeQueryPlan, CodeQueryPlanSource};
+use brokk_bifrost_rql_api::structural::search::call_reachability_operands::{
+    CallReachabilityOperands, CallReachabilitySourceProduct,
 };
 
 fn question(query: &CodeQuery, budget: PolicyBudget, depth_opt_in: bool) -> StableDigest {
@@ -29,13 +31,13 @@ fn output_digest(rows: &UnitExecutionResult) -> StableDigest {
         .diagnostics
         .iter()
         .map(|diagnostic| match diagnostic.incompleteness {
-            brokk_bifrost_rql::Incompleteness::Content => "content",
-            brokk_bifrost_rql::Incompleteness::ConfiguredCap => "configured_cap",
-            brokk_bifrost_rql::Incompleteness::Operational(cause) => match cause {
-                brokk_bifrost_rql::DiagnosticExecutionCause::Budget => "budget",
-                brokk_bifrost_rql::DiagnosticExecutionCause::Cancelled => "cancelled",
-                brokk_bifrost_rql::DiagnosticExecutionCause::Snapshot => "snapshot",
-                brokk_bifrost_rql::DiagnosticExecutionCause::Provider => "provider",
+            brokk_bifrost_rql_api::structural::results::Incompleteness::Content => "content",
+            brokk_bifrost_rql_api::structural::results::Incompleteness::ConfiguredCap => "configured_cap",
+            brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(cause) => match cause {
+                brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget => "budget",
+                brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Cancelled => "cancelled",
+                brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Snapshot => "snapshot",
+                brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Provider => "provider",
             },
         })
         .collect();
@@ -60,6 +62,7 @@ struct OperandSlice<'a> {
     query: &'a CodeQuery,
     execution: &'a UnitQueryExecution<'a>,
     prepared: Option<&'a Arc<CallReachabilityOperands>>,
+    sample_reservations: &'a std::cell::RefCell<Vec<(Arc<MemoryReservation>, MemoryReservation)>>,
 }
 
 impl UnitSlice for OperandSlice<'_> {
@@ -68,8 +71,8 @@ impl UnitSlice for OperandSlice<'_> {
     type Prefix = Product;
     type Error = std::convert::Infallible;
     type BudgetState = (
-        brokk_bifrost_rql::structural::search::CodeQueryExecutionWork,
-        brokk_bifrost_rql::structural::CodeQueryBudgetedWork,
+        brokk_bifrost_rql_api::structural::results::CodeQueryExecutionWork,
+        brokk_bifrost_rql_api::structural::results::CodeQueryBudgetedWork,
     );
     type Allowance = CodeQueryExecutionLimits;
     type Merged = Vec<Product>;
@@ -91,12 +94,13 @@ impl UnitSlice for OperandSlice<'_> {
             None => CodeQueryExecutionScope::whole_workspace(),
         }
         .with_execution_memory_budget(Arc::clone(&self.execution.memory_budget))
-        .with_depth_bound_status(self.execution.depth_opt_in);
+        .with_depth_bound_status(self.execution.depth_opt_in)
+        .with_barrier_out_at_sinks(self.execution.barrier_out_at_sinks);
         let scope = match self.prepared {
             Some(prepared) => scope.with_call_reachability_operands(Arc::clone(prepared)),
             None => scope,
         };
-        Ok(execute_call_reachability_source(
+        let mut product = execute_call_reachability_source(
             self.execution.analyzer,
             self.execution.flow_state.clone(),
             self.execution.workspace,
@@ -104,7 +108,13 @@ impl UnitSlice for OperandSlice<'_> {
             allowance,
             self.execution.cancellation,
             scope,
-        ))
+        );
+        match reserve_live_unit_sample(&mut product.result, self.execution.memory_budget.clone()) {
+            Ok(Some(reservation)) => self.sample_reservations.borrow_mut().push(reservation),
+            Ok(None) => {}
+            Err(_) => product.result.memory_reservation = None,
+        }
+        Ok(product)
     }
 
     fn decode(
@@ -137,10 +147,18 @@ impl UnitSlice for OperandSlice<'_> {
             .reserve_decoded_rows(self.execution.memory_budget.clone())
             .map_err(|_| UnitDecodeError::GrantRefused)?;
         product.result.memory_reservation = Some(
-            reserve_unit_rows(&product.result.rows, self.execution.memory_budget.clone())
+            reserve_unit_rows_with_receipt(&product.result, self.execution.memory_budget.clone())
                 .map_err(|_| UnitDecodeError::GrantRefused)?,
         );
         Ok(product)
+    }
+    fn validate(&self, _seed: &Self::Seed, product: &Product) -> Result<(), WidenReason> {
+        product
+            .result
+            .memory_reservation
+            .as_ref()
+            .map(|_| ())
+            .ok_or(WidenReason::MergedLimitReached)
     }
     fn encode(&self, product: &Product) -> PolicyUnitProduct {
         let json = product
@@ -178,7 +196,8 @@ impl UnitSlice for OperandSlice<'_> {
         product.set_reads(reads);
     }
     fn publishable(&self, product: &Product) -> bool {
-        product.result.completion == brokk_bifrost_rql::CodeQueryCompletion::Complete
+        product.result.completion
+            == brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
             && check_exhaustive_rows(&product.result).is_ok()
             && product.encode(&self.query.plan).is_ok()
     }
@@ -214,6 +233,9 @@ fn work_metadata(rows: &UnitExecutionResult) -> UnitExecutionResult {
         rows: Vec::new(),
         work: rows.work,
         budgeted_work: rows.budgeted_work.clone(),
+        // Metadata owns no owner-proof reservation; file scope is independent.
+        gap_receipt: rows.gap_receipt.clone_without_branch_owners(),
+        gap_sites: rows.gap_sites.clone(),
         completion: rows.completion.clone(),
         depth_bound_status: rows.depth_bound_status,
         depth_answers: rows.depth_answers.clone(),
@@ -227,13 +249,13 @@ fn ordinary_query(query: &CodeQuery, plan: &CodeQueryPlan) -> CodeQuery {
     CodeQuery {
         plan: plan.clone(),
         limit: usize::MAX,
-        result_detail: brokk_bifrost_rql::query::CodeQueryResultDetail::Full,
-        execution_mode: brokk_bifrost_rql::query::CodeQueryExecutionMode::Results,
+        result_detail: brokk_bifrost_rql_api::query::CodeQueryResultDetail::Full,
+        execution_mode: brokk_bifrost_rql_api::query::schema::CodeQueryExecutionMode::Results,
         ..query.clone()
     }
 }
 
-fn operators(plan: &CodeQueryPlan) -> Vec<&brokk_bifrost_rql::query::CallReachability> {
+fn operators(plan: &CodeQueryPlan) -> Vec<&brokk_bifrost_rql_api::query::CallReachability> {
     let mut pending = vec![plan];
     let mut operators = Vec::new();
     while let Some(plan) = pending.pop() {
@@ -290,7 +312,7 @@ pub(super) fn sliced(
     seeds: &[ProjectFile],
 ) -> Result<SlicedQuery, WidenReason> {
     #[cfg(feature = "test-support")]
-    if brokk_bifrost_rql::structural::search::call_reachability_global_reference_active(
+    if brokk_bifrost_rql_api::structural::search::test_hooks::call_reachability_global_reference_active(
         execution.analyzer.project().root(),
     ) {
         return Err(WidenReason::WorkspacePreparationRequired);
@@ -334,6 +356,9 @@ pub(super) fn sliced(
             cancelled_omission = true;
             break;
         }
+        // Shared input reservations remain charged until the prepared source
+        // products for this seed have been consumed.
+        let sample_reservations = std::cell::RefCell::new(Vec::new());
         let mut prepared = Arc::new(CallReachabilityOperands::default());
         let mut source_digests = Vec::new();
         let mut source_questions = HashMap::default();
@@ -360,6 +385,7 @@ pub(super) fn sliced(
                 query: &ordinary,
                 execution,
                 prepared: Some(&prepared),
+                sample_reservations: &sample_reservations,
             };
             source_units_attempted += 1;
             let (products, omitted) = evaluate_reusable_slice_with_state(
@@ -386,8 +412,8 @@ pub(super) fn sliced(
                 continue;
             };
             empty &= product.result.rows.is_empty();
-            seed_complete &=
-                product.result.completion == brokk_bifrost_rql::CodeQueryCompletion::Complete;
+            seed_complete &= product.result.completion
+                == brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete;
             source_digests.push(output_digest(&product.result));
             operand_rows.push(work_metadata(&product.result));
             Arc::get_mut(&mut prepared)
@@ -414,11 +440,17 @@ pub(super) fn sliced(
         let complete = seed_complete;
         reuse.prefetch(
             std::slice::from_ref(&key),
-            Some(brokk_bifrost_rql::structural::unit_plan_node_count(query)),
+            Some(
+                brokk_bifrost_rql_api::structural::search::unit_results::unit_plan_node_count(
+                    query,
+                ),
+            ),
         )?;
         let slice = FileQuerySlice {
             require_seed_path: false,
             crossed_seed: std::cell::Cell::new(false),
+            sample_reservations: std::cell::RefCell::new(Vec::new()),
+            observer: None,
             query,
             execution,
             execute: |(file, grant)| {
@@ -435,6 +467,7 @@ pub(super) fn sliced(
                     )
                     .with_execution_memory_budget(Arc::clone(&execution.memory_budget))
                     .with_depth_bound_status(execution.depth_opt_in)
+                    .with_barrier_out_at_sinks(execution.barrier_out_at_sinks)
                     .with_call_reachability_operands(Arc::clone(&prepared)),
                 )
             },
@@ -493,7 +526,8 @@ pub(super) fn sliced(
         continuations,
         CodeQueryExecutionScope::whole_workspace()
             .with_execution_memory_budget(Arc::clone(&execution.memory_budget))
-            .with_depth_bound_status(execution.depth_opt_in),
+            .with_depth_bound_status(execution.depth_opt_in)
+            .with_barrier_out_at_sinks(execution.barrier_out_at_sinks),
     );
     for result in operand_rows {
         merged.work = merged.work.saturating_add(result.work);
@@ -511,7 +545,9 @@ pub(super) fn sliced(
                     .map_or(observed, |prior| prior.join(observed)),
             );
         }
-        if result.truncated || result.completion != brokk_bifrost_rql::CodeQueryCompletion::Complete
+        if result.truncated
+            || result.completion
+                != brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
         {
             merged.mark_truncated();
         }
@@ -543,7 +579,7 @@ pub(super) fn sliced(
         merged.budgeted_work.candidate_sites = None;
     }
     if cancelled_omission {
-        brokk_bifrost_rql::fold_query_read_incompleteness(
+        brokk_bifrost_rql_api::engine::wrappers::fold_query_read_incompleteness(
             &mut merged.diagnostics,
             [brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled],
         );
@@ -572,8 +608,8 @@ where
     type Prefix = UnitExecutionResult;
     type Error = std::convert::Infallible;
     type BudgetState = (
-        brokk_bifrost_rql::structural::search::CodeQueryExecutionWork,
-        brokk_bifrost_rql::structural::CodeQueryBudgetedWork,
+        brokk_bifrost_rql_api::structural::results::CodeQueryExecutionWork,
+        brokk_bifrost_rql_api::structural::results::CodeQueryBudgetedWork,
     );
     type Allowance = CodeQueryExecutionLimits;
     type Merged = Vec<UnitExecutionResult>;
@@ -671,12 +707,14 @@ mod tests {
     #[hardwon("#11552: a partial sink output must never bind as a complete operand")]
     fn operand_output_identity_includes_completeness_but_excludes_work() {
         let rows = UnitExecutionResult {
+            gap_sites: Default::default(),
             memory_reservation: None,
             except_left_complete_empty: None,
             rows: Vec::new(),
             work: Default::default(),
             budgeted_work: Default::default(),
-            completion: brokk_bifrost_rql::CodeQueryCompletion::Complete,
+            gap_receipt: brokk_bifrost_rql_api::structural::results::GapReceipt::NoGap,
+            completion: brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete,
             depth_bound_status: None,
             depth_answers: Vec::new(),
             diagnostics: Vec::new(),
@@ -687,9 +725,12 @@ mod tests {
         let mut changed = rows.clone();
         changed.work.scanned_files = 17;
         assert_eq!(complete, output_digest(&changed));
-        changed.completion = brokk_bifrost_rql::CodeQueryCompletion::Incomplete {
-            codes: vec![brokk_bifrost_rql::CodeQueryDiagnosticCode::ExecutionBudgetExhausted],
-        };
+        changed.completion =
+            brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Incomplete {
+                codes: vec![
+                    brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::ExecutionBudgetExhausted,
+                ],
+            };
         assert_ne!(complete, output_digest(&changed));
     }
 

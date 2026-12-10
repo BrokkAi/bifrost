@@ -156,7 +156,10 @@ fn vortex_bench() {}
         (field("SetupFn.func"), false),
     ];
 
-    rust.analyzer_store().delete_rust_facts_for_test("rust");
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        rust.analyzer_store().as_ref(),
+    )
+    .delete_rust_facts_for_test("rust");
     assert_eq!(
         rust.rust_files_without_facts_among(std::slice::from_ref(&file))
             .expect("missing fact probe"),

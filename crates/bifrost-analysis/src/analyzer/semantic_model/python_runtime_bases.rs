@@ -10,14 +10,86 @@ use crate::analyzer::semantic_model::{TypeFact, TypeKind, TypeRef};
 use crate::analyzer::usages::python_class_hierarchy::{
     PythonAncestryBasis, PythonHierarchyReason, PythonModeledClassIdentity, PythonRuntimeBaseClaim,
 };
-use crate::hash::HashSet;
+use crate::hash::{HashMap, HashSet};
+use brokk_bifrost_resolution_api::active_models::TypeDeclarationGroup;
 
 pub const MAX_PYTHON_HIERARCHY_VISITS: usize = 4096;
 
 pub trait PythonRuntimeClaimBudget {
+    fn cancellation(&self) -> Option<&crate::CancellationToken>;
     fn charge(&mut self, visits: usize, work: usize) -> Result<(), PythonHierarchyReason>;
-    fn has_claim(&self, key: (*const ActiveSemanticModelShard, *const TypeFact)) -> bool;
-    fn mark_claim(&mut self, key: (*const ActiveSemanticModelShard, *const TypeFact));
+    fn claim_index(&self, key: (*const ActiveSemanticModelShard, *const TypeFact))
+    -> Option<usize>;
+    fn mark_claim(&mut self, key: (*const ActiveSemanticModelShard, *const TypeFact), index: usize);
+}
+
+/// Admit a lower-ranked raw owner only when selected composition proves it
+/// is a contributor to an authored same-ID join.
+pub(super) fn type_declaration_admitted(
+    active: &ResolvedActiveSemanticModels,
+    record: &ActivatedSemanticModelRecord<TypeFact>,
+    overlay: Option<&SemanticModelOverlay>,
+    group: &mut Option<TypeDeclarationGroup>,
+    budget: &mut impl PythonRuntimeClaimBudget,
+) -> Result<bool, PythonHierarchyReason> {
+    let admitted = if let Some(group) = group {
+        active.type_declaration_admitted_in_group(record, group, &mut || budget.charge(1, 1))?
+    } else {
+        let mut built = active.type_declaration_group(
+            &record.record.id,
+            &record.shard.manifest.language,
+            &mut || budget.charge(1, 1),
+        )?;
+        let admitted =
+            active.type_declaration_admitted_after_group_scan(record, &mut built, &mut || {
+                budget.charge(1, 1)
+            })?;
+        *group = Some(built);
+        admitted
+    };
+    if admitted {
+        return Ok(true);
+    }
+    let Some(overlay) = overlay else {
+        return Ok(false);
+    };
+    budget.charge(1, 1)?;
+    let cancellation = budget.cancellation().cloned().unwrap_or_default();
+    let groups = overlay
+        .model_selected_groups(
+            "python",
+            &TypeRef::Declared {
+                id: record.record.id.clone(),
+                arguments: Vec::new(),
+                nullable: false,
+            },
+            &active.model_provider_selection(),
+            &cancellation,
+        )
+        .map_err(|error| match error {
+            crate::analyzer::semantic_model::overlay::SemanticModelOverlayBuildError::Cancelled => {
+                PythonHierarchyReason::Cancelled
+            }
+            crate::analyzer::semantic_model::overlay::SemanticModelOverlayBuildError::Open(
+                open,
+            ) => PythonHierarchyReason::ModelCatalogOpen(open),
+            _ => PythonHierarchyReason::VisitLimit,
+        })?;
+    let reference = crate::analyzer::semantic_model::overlay::ModelSymbolRef {
+        symbol_id: record.record.id.clone(),
+        provider: crate::analyzer::semantic_model::overlay::ModelProvider {
+            pack_id: record.shard.manifest.pack_id.clone(),
+            pack_version: record.shard.manifest.version.clone(),
+            pack_digest: record.shard.manifest.semantic_sha256.clone(),
+        },
+    };
+    Ok(groups.into_iter().flatten().any(|symbol| {
+        if !symbol.is_authored_joined_owner() || symbol.composed_identity().ambiguous {
+            return false;
+        }
+        let identity = symbol.composed_identity();
+        identity.representative == reference || identity.contributors.contains(&reference)
+    }))
 }
 
 fn modeled_identity(identity: &ClassIdentity) -> PythonModeledClassIdentity {
@@ -94,8 +166,10 @@ fn retain_claim(
         std::sync::Arc::as_ptr(&activated.shard),
         std::sync::Arc::as_ptr(&activated.record),
     );
-    if budget.has_claim(key) {
-        return Ok(None);
+    if let Some(index) = budget.claim_index(key) {
+        // Retention is deduplicated, but every read must adjudicate the same
+        // explicit claim again rather than interpret retained evidence as absence.
+        return Ok(Some(index));
     }
     budget.charge(declared.len(), declared.len().saturating_add(1))?;
     let mut ambiguous = false;
@@ -112,8 +186,8 @@ fn retain_claim(
         ambiguous,
         &mut || budget.charge(1, 1),
     )?;
-    budget.mark_claim(key);
     let index = basis.claims.len();
+    budget.mark_claim(key, index);
     basis.claims.push(PythonRuntimeBaseClaim {
         declared_class: PythonModeledClassIdentity {
             qualified_name: activated.record.name.clone(),
@@ -285,9 +359,16 @@ pub fn runtime_bases(
         return Err(PythonHierarchyReason::MissingRuntimeBases);
     }
     let mut failure = None;
+    let mut groups = HashMap::default();
     // Retain all contributors before checking their declaration admission.
     for (activated, index) in &records {
-        let admitted = active.type_declaration_admitted(activated, &mut || budget.charge(1, 1))?;
+        let admitted = type_declaration_admitted(
+            active,
+            activated,
+            overlay,
+            groups.entry(&activated.record.id).or_default(),
+            budget,
+        )?;
         let canonical = external_class_identity_with_visits(
             overlay,
             Language::Python,
@@ -393,7 +474,7 @@ pub fn runtime_base_claim_declared(
 
 impl From<crate::analyzer::semantic_model::FamilyOpen> for PythonHierarchyReason {
     fn from(open: crate::analyzer::semantic_model::FamilyOpen) -> Self {
-        let _cause = SemanticModelOverlay::record_open_proof(open, "model_catalog_open");
+        let _cause = SemanticModelOverlay::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ModelCatalogOpen);
         if open.is_cancellation() {
             Self::Cancelled
         } else {
@@ -402,7 +483,7 @@ impl From<crate::analyzer::semantic_model::FamilyOpen> for PythonHierarchyReason
     }
 }
 
-fn python_rows<T>(
+pub(crate) fn python_rows<T>(
     rows: crate::analyzer::store::active_models::FamilyRows<impl Iterator<Item = T>>,
 ) -> Result<impl Iterator<Item = T>, PythonHierarchyReason> {
     if let Some(open) = rows.open_for_language("python") {
@@ -419,6 +500,7 @@ mod tests {
     use crate::analyzer::read_ledger::DerivationExecutionCause;
     use crate::analyzer::semantic_model::FamilyOpen;
     use crate::analyzer::semantic_model::catalog::CatalogError;
+    use crate::hash::HashMap;
 
     use crate::analyzer::workspace::EmptyAnalyzer;
     use crate::{CancellationToken, Language, TestProject};
@@ -427,19 +509,31 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
-    struct ClaimBudget(HashSet<(*const ActiveSemanticModelShard, *const TypeFact)>);
+    struct ClaimBudget {
+        retained: HashMap<(*const ActiveSemanticModelShard, *const TypeFact), usize>,
+    }
 
     impl PythonRuntimeClaimBudget for ClaimBudget {
+        fn cancellation(&self) -> Option<&crate::CancellationToken> {
+            None
+        }
         fn charge(&mut self, _: usize, _: usize) -> Result<(), PythonHierarchyReason> {
             Ok(())
         }
 
-        fn has_claim(&self, key: (*const ActiveSemanticModelShard, *const TypeFact)) -> bool {
-            self.0.contains(&key)
+        fn claim_index(
+            &self,
+            key: (*const ActiveSemanticModelShard, *const TypeFact),
+        ) -> Option<usize> {
+            self.retained.get(&key).copied()
         }
 
-        fn mark_claim(&mut self, key: (*const ActiveSemanticModelShard, *const TypeFact)) {
-            self.0.insert(key);
+        fn mark_claim(
+            &mut self,
+            key: (*const ActiveSemanticModelShard, *const TypeFact),
+            index: usize,
+        ) {
+            self.retained.insert(key, index);
         }
     }
 
@@ -451,8 +545,9 @@ mod tests {
             &self,
             operation: &'static str,
             error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
-        ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError {
+        ) -> brokk_bifrost_store_api::model_catalog::CatalogReadError {
             brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(operation, error)
+                .into()
         }
 
         fn owned_rows(
@@ -463,14 +558,20 @@ mod tests {
                 brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
             )],
             _: &CancellationToken,
-        ) -> Result<OwnedCatalogRows, CatalogError> {
-            match *self.0.lock().unwrap() {
-                Some(open) => Err(CatalogError::FamilyOpen(open)),
-                None => Ok(OwnedCatalogRows {
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                }),
-            }
+        ) -> std::result::Result<
+            OwnedCatalogRows,
+            brokk_bifrost_store_api::model_catalog::CatalogReadError,
+        > {
+            let result: Result<OwnedCatalogRows, CatalogError> = {
+                match *self.0.lock().unwrap() {
+                    Some(open) => Err(CatalogError::FamilyOpen(open)),
+                    None => Ok(OwnedCatalogRows {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                    }),
+                }
+            };
+            result.map_err(Into::into)
         }
     }
 
@@ -535,7 +636,7 @@ mod tests {
                         DerivationExecutionCause::Provider
                     };
                     assert!(
-                        matches!(current_captured_proof_stop(), Some(QueryReadIncomplete::ProofStopped { reason: "model_catalog_open", cause: Some(actual) }) if actual == cause)
+                        matches!(current_captured_proof_stop(), Some(QueryReadIncomplete::ProofStopped { stop: actual, .. }) if actual.reason() == "model_catalog_open" && actual.cause() == Some(cause))
                     );
                     let reasons = scope.captured_read_incompleteness();
                     assert!(

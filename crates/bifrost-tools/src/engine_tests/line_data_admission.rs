@@ -55,7 +55,7 @@ mod line_data_admission_tests {
         let p = "x".repeat(17_000);
         let code = |statement: &str| statement.repeat(17_000 / statement.len() + 1);
         let rust = |source: &str| outcome(&RustAdapter::for_tests(), source);
-        let go = |source: &str| outcome(&GoAdapter, source);
+        let go = |source: &str| outcome(&GoAdapter::default(), source);
         let java = |source: &str| outcome(&JavaAdapter, source);
         let kotlin = |source: &str| outcome(&KotlinAdapter, source);
         let scala = |source: &str| outcome(&ScalaAdapter, source);
@@ -267,7 +267,7 @@ mod line_data_admission_tests {
         let mut record = |language: Language| checked.push(language);
         check(&RustAdapter::for_tests());
         record(Language::Rust);
-        check(&GoAdapter);
+        check(&GoAdapter::default());
         record(Language::Go);
         check(&JavaAdapter);
         record(Language::Java);

@@ -6,6 +6,7 @@ use crate::analyzer::resolution::{
     QualifiedMemberRegistration, ResolutionLookupSemanticRecipe, ResolutionTypeRef,
     SelectedTypedFactSource, TypedConstructionInput, TypedFactRequest,
 };
+use crate::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction;
 use std::collections::VecDeque;
 
 #[derive(Debug, Default)]
@@ -125,7 +126,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 .push("python_initializer_context_open".into());
             return Ok(family.finish(session));
         };
-        let SelectedFactOperationBlueprintConstruction::Ready(blueprint) = self
+        let ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = self
             .ready
             .collect_blueprint_in_session(context, cancel, session)?
         else {

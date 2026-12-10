@@ -25,7 +25,9 @@ fn snapshots(revision: i64) -> WorkspaceSnapshots {
     )])
 }
 
-/// A persistent store with revisions 1 and 2, head 2.
+/// A persistent store with revisions 1 and 2, head 2. The revision trigger
+/// allocates each revision's incarnation, so revision 1 is the headed slice's
+/// projection witness.
 fn store() -> (tempfile::TempDir, PathBuf, Arc<AnalyzerStore>) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("cache.db");
@@ -61,6 +63,42 @@ fn revisions(db: &Path) -> Vec<i64> {
         .query_map([], |row| row.get(0))
         .unwrap()
         .collect::<std::result::Result<_, _>>()
+        .unwrap()
+}
+
+fn retiring(db: &Path, revision: i64) -> i64 {
+    Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT retiring FROM workspace_revisions
+             WHERE workspace_id = ?1 AND revision = ?2",
+            rusqlite::params![WS, revision],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn incarnation(db: &Path, revision: i64) -> i64 {
+    Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT incarnation FROM workspace_revision_incarnations
+             WHERE workspace_id = ?1 AND revision = ?2",
+            rusqlite::params![WS, revision],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn selected_set_rows(db: &Path, revision: i64) -> i64 {
+    Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM workspace_selected_set_completeness
+             WHERE workspace_id = ?1 AND revision = ?2",
+            rusqlite::params![WS, revision],
+            |row| row.get(0),
+        )
         .unwrap()
 }
 
@@ -152,18 +190,48 @@ fn repository() -> (tempfile::TempDir, git2::Repository) {
 fn a_reader_in_flight_keeps_its_revision_until_it_is_released() {
     let (_dir, db, store) = store();
     let (root, repo) = repository();
+    let witness = incarnation(&db, 1);
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO workspace_selected_set_completeness(workspace_id, lang, generation, revision)
+             VALUES(?1, 'rust', 0, 1)",
+            [WS],
+        )
+        .unwrap();
     let reader = store.read_conn_for_workspace(&snapshots(1)).unwrap();
 
     force_gc(&db, &repo, root.path()).unwrap();
-    assert_eq!(revisions(&db), [1, 2]);
+    assert_eq!(retiring(&db, 1), 0, "the reader's lease keeps it live");
+    assert_eq!(
+        selected_set_rows(&db, 1),
+        1,
+        "the lease keeps the payload too"
+    );
     drop(reader);
     let pin = store.pin_revisions(&snapshots(1)).unwrap();
     force_gc(&db, &repo, root.path()).unwrap();
-    assert_eq!(revisions(&db), [1, 2], "a pin keeps the revision too");
+    assert_eq!(retiring(&db, 1), 0, "a pin keeps the revision too");
     drop(pin);
 
     force_gc(&db, &repo, root.path()).unwrap();
-    assert_eq!(revisions(&db), [2]);
+    // A headed slice retains its earliest revision's parent row and immutable
+    // incarnation as the projection witness (#19865). Reclamation still
+    // retires the revision itself, so a new lease is refused.
+    assert_eq!(revisions(&db), [1, 2]);
+    assert_eq!(retiring(&db, 1), 2, "the released revision is retired");
+    assert_eq!(incarnation(&db, 1), witness, "the witness remains");
+    assert_eq!(
+        selected_set_rows(&db, 1),
+        0,
+        "the retired revision's payload is reclaimed"
+    );
+    assert!(
+        store
+            .pin_revisions(&snapshots(1))
+            .unwrap_err()
+            .is_revision_retired()
+    );
 }
 
 /// Order 2: the collector marked and committed, then the reader leased and
@@ -173,6 +241,14 @@ fn a_reader_in_flight_keeps_its_revision_until_it_is_released() {
 fn a_reader_that_leases_after_the_mark_commits_is_refused() {
     let (_dir, db, store) = store();
     let (root, repo) = repository();
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO workspace_selected_set_completeness(workspace_id, lang, generation, revision)
+             VALUES(?1, 'rust', 0, 1)",
+            [WS],
+        )
+        .unwrap();
     let outcome = Rc::new(RefCell::new(None));
     {
         let (store, outcome) = (Arc::clone(&store), Rc::clone(&outcome));
@@ -183,7 +259,17 @@ fn a_reader_that_leases_after_the_mark_commits_is_refused() {
     force_gc(&db, &repo, root.path()).unwrap();
     let outcome = outcome.borrow_mut().take().expect("the hook ran");
     assert!(outcome.unwrap_err().is_revision_retired());
-    assert_eq!(revisions(&db), [2]);
+    assert_eq!(
+        revisions(&db),
+        [1, 2],
+        "the headed slice keeps its first revision as the projection witness"
+    );
+    assert_eq!(retiring(&db, 1), 2, "the refused revision is retired");
+    assert_eq!(
+        selected_set_rows(&db, 1),
+        0,
+        "the refused revision's payload is reclaimed"
+    );
 }
 
 #[test]
@@ -255,7 +341,7 @@ fn live_references_to_interval_anchor_survive_exact_payload_reclamation() {
     let reader = store.read_conn_for_workspace(&live).unwrap();
     assert_eq!(
         AnalyzerStore::selected_configuration_source_with_conn(
-            &reader,
+            &store.counted_connection(&reader),
             &live["rust"],
             "Cargo.toml"
         )

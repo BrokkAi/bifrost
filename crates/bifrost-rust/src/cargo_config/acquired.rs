@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
 
@@ -50,6 +51,36 @@ pub enum RustCargoConfigReadFailure {
 pub struct RustCargoConfigRead {
     pub label: String,
     pub state: RustCargoConfigReadState,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RustCargoConfigRead {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(
+            brokk_bifrost_core::allocation_size::allocation_size(self.label.capacity()),
+        )
+    }
+}
+
+/// Immutable read receipts shared by reconstructed configurations inside the workspace.
+#[doc(hidden)]
+pub type SharedRustCargoConfigReads =
+    Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<RustCargoConfigRead>>>;
+
+/// Charge the receipts, their labels and their Arc allocation until the last holder drops.
+#[doc(hidden)]
+pub fn charged_rust_cargo_config_reads(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    reads: Vec<RustCargoConfigRead>,
+) -> SharedRustCargoConfigReads {
+    use brokk_bifrost_core::retention_budget::{Accounted, RetainedBytes};
+    let bytes = reads
+        .retained_bytes()
+        .saturating_sub(std::mem::size_of_val(&reads))
+        .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+            std::mem::size_of::<Accounted<Vec<RustCargoConfigRead>>>()
+                + 2 * std::mem::size_of::<usize>(),
+        ));
+    Arc::new(Accounted::charged_required_with_bytes(budget, reads, bytes))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +137,76 @@ pub struct RustCargoAcquiredConfigView {
     pub local_inputs: BTreeMap<PathBuf, RustCargoLocalInputRef>,
     pub reads: Vec<RustCargoConfigRead>,
     pub complete: bool,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RustCargoAcquiredConfigView {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::hash::{allocated_vec_slot_bytes, btree_map_slot_bytes};
+        fn strings(set: &BTreeSet<String>) -> usize {
+            allocation_size(
+                set.len().saturating_mul(
+                    std::mem::size_of::<String>() + 4 * std::mem::size_of::<usize>(),
+                ),
+            )
+            .saturating_add(
+                set.iter()
+                    .map(|s| allocation_size(s.capacity()))
+                    .sum::<usize>(),
+            )
+        }
+        let owners = btree_map_slot_bytes(&self.owners).saturating_add(
+            self.owners
+                .iter()
+                .map(|(path, facts)| {
+                    allocation_size(path.capacity())
+                        .saturating_add(allocation_size(facts.workspace.capacity()))
+                        .saturating_add(
+                            facts
+                                .targets
+                                .retained_bytes()
+                                .saturating_sub(std::mem::size_of_val(&facts.targets)),
+                        )
+                        .saturating_add(
+                            facts
+                                .target_defining
+                                .retained_bytes()
+                                .saturating_sub(std::mem::size_of_val(&facts.target_defining)),
+                        )
+                        .saturating_add(strings(&facts.cfg_atoms))
+                        .saturating_add(strings(&facts.host_cfg_atoms))
+                        .saturating_add(allocated_vec_slot_bytes(&facts.local_layers))
+                        .saturating_add(
+                            facts
+                                .local_layers
+                                .iter()
+                                .map(|layer| {
+                                    allocation_size(layer.path.capacity())
+                                        .saturating_add(allocation_size(layer.base.capacity()))
+                                })
+                                .sum::<usize>(),
+                        )
+                })
+                .sum::<usize>(),
+        );
+        let inputs = btree_map_slot_bytes(&self.local_inputs).saturating_add(
+            self.local_inputs
+                .keys()
+                .map(|path| allocation_size(path.capacity()))
+                .sum::<usize>(),
+        );
+        let reads = allocated_vec_slot_bytes(&self.reads).saturating_add(
+            self.reads
+                .iter()
+                .map(|read| allocation_size(read.label.capacity()))
+                .sum::<usize>(),
+        );
+        std::mem::size_of::<Self>()
+            .saturating_add(allocation_size(self.host_triple.capacity()))
+            .saturating_add(owners)
+            .saturating_add(inputs)
+            .saturating_add(reads)
+    }
 }
 
 impl Default for RustCargoAcquiredConfigView {
@@ -195,6 +296,10 @@ impl RustCargoAcquiredConfigView {
     }
 
     pub fn digest(&self) -> [u8; 32] {
+        self.digest_with_reads(&self.reads)
+    }
+
+    pub(super) fn digest_with_reads(&self, read_rows: &[RustCargoConfigRead]) -> [u8; 32] {
         let mut hash = CanonicalHasher::new(ACQUIRED_CARGO_CONFIG_DOMAIN);
         hash.field("complete", &[u8::from(self.complete)]);
         hash.field("host.triple", self.host_triple.as_bytes());
@@ -211,7 +316,7 @@ impl RustCargoAcquiredConfigView {
             );
         }
         // Structural acquisition order is canonicalized independently of SQL row order.
-        let mut reads = self.reads.iter().collect::<Vec<_>>();
+        let mut reads = read_rows.iter().collect::<Vec<_>>();
         reads.sort_by(|a, b| a.label.cmp(&b.label));
         for read in reads {
             hash.field("read.label", read.label.as_bytes());
@@ -335,6 +440,25 @@ impl super::RustCargoConfiguration {
         view: &RustCargoAcquiredConfigView,
         snapshots: impl IntoIterator<Item = (&'a std::path::Path, git2::Oid, Option<bool>, &'a [u8])>,
     ) -> Self {
+        Self::reconstruct_acquired(view, snapshots, None)
+    }
+
+    /// Workspace-internal reconstruction using separately charged read receipts.
+    /// `reads` supplies the authoritative ordered receipts, regardless of `view.reads`.
+    #[doc(hidden)]
+    pub fn from_acquired_view_with_shared_reads<'a>(
+        view: &RustCargoAcquiredConfigView,
+        snapshots: impl IntoIterator<Item = (&'a std::path::Path, git2::Oid, Option<bool>, &'a [u8])>,
+        reads: SharedRustCargoConfigReads,
+    ) -> Self {
+        Self::reconstruct_acquired(view, snapshots, Some(reads))
+    }
+
+    fn reconstruct_acquired<'a>(
+        view: &RustCargoAcquiredConfigView,
+        snapshots: impl IntoIterator<Item = (&'a std::path::Path, git2::Oid, Option<bool>, &'a [u8])>,
+        shared_reads: Option<SharedRustCargoConfigReads>,
+    ) -> Self {
         let mut selected = BTreeMap::new();
         let mut valid = true;
         for (path, oid, present, bytes) in snapshots {
@@ -372,7 +496,17 @@ impl super::RustCargoConfiguration {
             }
             layers.insert(owner.clone(), documents);
         }
-        let mut recorded = view.clone();
+        let mut recorded = RustCargoAcquiredConfigView {
+            host_triple: view.host_triple.clone(),
+            owners: view.owners.clone(),
+            local_inputs: view.local_inputs.clone(),
+            reads: if shared_reads.is_some() {
+                Vec::new()
+            } else {
+                view.reads.clone()
+            },
+            complete: view.complete,
+        };
         if !valid || !recorded.complete {
             recorded.complete = false;
             for facts in recorded.owners.values_mut() {
@@ -386,6 +520,7 @@ impl super::RustCargoConfiguration {
         }
         Self {
             recorded: Some(recorded),
+            shared_reads,
             recorded_layers: layers,
             ..Self::default()
         }

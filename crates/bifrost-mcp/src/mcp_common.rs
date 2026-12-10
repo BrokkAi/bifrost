@@ -3,6 +3,8 @@ use crate::{
     searchtools_render::RenderOptions,
 };
 use brokk_bifrost_analysis::analyzer::common::serialized_json_len;
+use brokk_bifrost_tools::searchtools::{SkimFile, SkimFilesResult};
+use brokk_bifrost_tools::searchtools_render::RenderText;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -13,12 +15,210 @@ use std::time::{Duration, Instant};
 use crate::path_normalization::NormalizePath;
 pub(crate) use brokk_bifrost_analysis::path_utils::contains_glob_syntax;
 
+pub(crate) fn is_windows_namespace_spelling(raw: &str) -> bool {
+    if !cfg!(windows) && !raw.contains('\\') {
+        return false;
+    }
+    let path = raw.replace('\\', "/");
+    path.starts_with("//") || path.starts_with("/??/")
+}
+
+/// Refuse Windows network and device namespaces unless the spelling is inside
+/// a separately approved UNC root. This check performs no filesystem I/O.
+pub(crate) fn admit_windows_path(raw: &str, root: &Path) -> Result<(), String> {
+    if !cfg!(windows) && !raw.contains('\\') {
+        return Ok(());
+    }
+    let path = raw.replace('\\', "/");
+    if path.starts_with("/??/") || path.starts_with("//./") {
+        return Err(absolute_path_outside_workspace_error(raw, root));
+    }
+    if path.starts_with("//?/") && !path.starts_with("//?/UNC/") {
+        let tail = &path[4..];
+        if tail.as_bytes().get(1) != Some(&b':')
+            || !tail.as_bytes()[0].is_ascii_alphabetic()
+            || tail.as_bytes().get(2) != Some(&b'/')
+        {
+            return Err(absolute_path_outside_workspace_error(raw, root));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(Component::Prefix(prefix)) = Path::new(&raw.replace('/', "\\")).components().next()
+    {
+        use std::path::Prefix;
+        match prefix.kind() {
+            Prefix::Disk(_)
+            | Prefix::VerbatimDisk(_)
+            | Prefix::UNC(_, _)
+            | Prefix::VerbatimUNC(_, _) => {}
+            Prefix::DeviceNS(_) | Prefix::Verbatim(_) => {
+                return Err(absolute_path_outside_workspace_error(raw, root));
+            }
+        }
+    }
+    fn unc_parts(path: &str) -> Option<Vec<&str>> {
+        let path = path.strip_prefix("//?/UNC/").unwrap_or(path);
+        let path = path.strip_prefix("//").unwrap_or(path);
+        let parts: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
+        (parts.len() >= 2).then_some(parts)
+    }
+
+    let dangerous = path.starts_with("//");
+    if !dangerous {
+        return Ok(());
+    }
+    let refused = || absolute_path_outside_workspace_error(raw, root);
+    if path.starts_with("//?/") && !path.starts_with("//?/UNC/") {
+        return Ok(()); // Verbatim local disk.
+    }
+    let Some(root) = root.to_str() else {
+        return Err(refused());
+    };
+    let root = root.replace('\\', "/");
+    if !(root.starts_with("//?/UNC/") || (root.starts_with("//") && !root.starts_with("//?/"))) {
+        return Err(refused());
+    }
+    let Some(root_parts) = unc_parts(&root) else {
+        return Err(refused());
+    };
+    let Some(path_parts) = unc_parts(&path) else {
+        return Err(refused());
+    };
+    if root_parts
+        .iter()
+        .any(|part| *part == ".." || *part == "." || contains_glob_syntax(part))
+        || path_parts.iter().any(|part| *part == ".." || *part == ".")
+        || !path_parts.starts_with(&root_parts)
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_PATH_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn before_path_probe() {
+    #[cfg(test)]
+    FAIL_PATH_PROBE.with(|fail| assert!(!fail.get(), "filesystem probe reached"));
+}
+
+pub(crate) fn is_unc_spelling(raw: &str) -> bool {
+    if !is_windows_namespace_spelling(raw) {
+        return false;
+    }
+    let raw = raw.replace('\\', "/");
+    raw.starts_with("//?/UNC/")
+        || (raw.starts_with("//") && !raw.starts_with("//?/") && !raw.starts_with("//./"))
+}
+
 pub(crate) fn absolute_path_outside_workspace_error(raw: &str, workspace_root: &Path) -> String {
     format!(
         "absolute path is outside active workspace: {} (workspace: {})",
         raw,
         workspace_root.display()
     )
+}
+
+#[cfg(test)]
+mod windows_path_admission_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#18292: UNC and device paths must be checked before filesystem probes")]
+    fn refuses_unapproved_network_paths() {
+        let local = Path::new("C:/workspace");
+        for path in [
+            r"\\attacker\share\a",
+            r"\\?\UNC\attacker\share\a",
+            r"\\.\UNC\attacker\share",
+            r"\??\UNC\attacker\share",
+            r"\/attacker\share",
+            r"\\?\GLOBALROOT\Device\Mup\a",
+        ] {
+            assert!(admit_windows_path(path, local).is_err(), "{path}");
+        }
+        let root = Path::new(r"\\server\share\repo");
+        for path in [r"\\server\share\repo\a", r"\\?\UNC\server\share\repo\a"] {
+            assert!(admit_windows_path(path, root).is_ok(), "{path}");
+        }
+        for path in [
+            r"\\server\share\repo-other\a",
+            r"\\server\share\repo\..\outside",
+            r"\\SERVER\share\repo\a",
+        ] {
+            assert!(admit_windows_path(path, root).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#18292: unapproved UNC arguments must not trigger filesystem probes")]
+    fn tool_arguments_refuse_before_probe() {
+        FAIL_PATH_PROBE.with(|fail| fail.set(true));
+        let root = Path::new("C:/workspace");
+        let literal = crate::tool_arguments::normalize_tool_arguments(
+            "get_file_contents",
+            json!({"file_paths": [r"\\attacker\share\a"]}),
+            root,
+        );
+        let revision = crate::tool_arguments::normalize_tool_arguments(
+            "get_file_contents",
+            json!({"file_paths": [r"HEAD:\\attacker\share\a"]}),
+            root,
+        );
+        let glob = canonical_relative_glob(r"\\attacker\share\*.rs", root);
+        assert!(literal.is_err());
+        assert!(revision.is_err());
+        assert!(matches!(glob, Some(Err(_))));
+        let approved = std::panic::catch_unwind(|| {
+            canonical_relative_glob(
+                r"\\server\share\repo\*.rs",
+                Path::new(r"\\server\share\repo"),
+            )
+        });
+        FAIL_PATH_PROBE.with(|fail| fail.set(false));
+        assert!(
+            approved.is_err(),
+            "approved path must reach the filesystem seam"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[hardwon("#18292: forward slash UNC and device spellings require admission on Windows")]
+    fn forward_slash_windows_namespaces_are_refused() {
+        let root = Path::new(r"C:\workspace");
+        for path in [
+            "//attacker/share/*.rs",
+            "//?/UNC/attacker/share/a",
+            "//./UNC/attacker/share",
+        ] {
+            assert!(admit_windows_path(path, root).is_err(), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#18292: repeated Unix root separators remain local workspace paths")]
+    fn repeated_unix_root_separators_remain_local() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let file = temp.path().join("file.rs");
+        std::fs::write(&file, "fn local() {}\n").unwrap();
+        for extra in ["/", "//"] {
+            let raw = format!("{extra}{}", file.display());
+            let normalized = crate::tool_arguments::normalize_tool_arguments(
+                "get_file_contents",
+                json!({"file_paths": [raw]}),
+                Path::new("/tmp"),
+            )
+            .unwrap();
+            let expected = file.strip_prefix("/tmp").unwrap().to_string_lossy();
+            assert_eq!(normalized["file_paths"][0], expected.as_ref());
+        }
+    }
 }
 
 pub(crate) fn strip_workspace_root<'a>(
@@ -45,6 +245,10 @@ pub(crate) fn canonical_relative_glob(
     raw: &str,
     workspace_root: &Path,
 ) -> Option<Result<String, String>> {
+    if let Err(error) = admit_windows_path(raw, workspace_root) {
+        return Some(Err(error));
+    }
+    before_path_probe();
     // Inside a verbatim `\\?\` path `/` is not a separator, so a slash glob
     // appended to the canonical root (`\\?\C:\root/src/**/*.java`) would
     // parse as one component naming the whole tail. Re-spell the prefix in its
@@ -566,8 +770,15 @@ fn degrade_get_summaries_value(
                         .to_string(),
                     workspace_incomplete: None,
                     retryable_stale_generation: false,
+                    query_path_normalization: false,
+                    refills_on_retry: false,
                 });
             };
+            compact_text =
+                compact_text.map(|text| strip_compact_completion_footer(text, &compact_structured));
+            // The rerun read can be incomplete although the summaries were
+            // complete; the degraded result must say so at the top level.
+            fold_fallback_completion(&mut structured, &compact_structured);
             structured =
                 compact_only_get_summaries_value(structured, compact_structured, original_bytes);
         }
@@ -580,6 +791,26 @@ fn degrade_get_summaries_value(
         render_options.render_line_numbers,
     );
     Ok((structured, text))
+}
+
+/// Fold the completion of the `list_symbols` fallback that replaces oversized
+/// summaries into the result's own: complete only when both are, the first
+/// reason wins (as in `fold_read_completion`), and a fallback that does not say
+/// `complete: true` fails closed (#12929).
+fn fold_fallback_completion(structured: &mut Value, fallback: &Value) {
+    if fallback.get("complete").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    let Some(object) = structured.as_object_mut() else {
+        return;
+    };
+    object.insert("complete".to_string(), json!(false));
+    let has_reason = object
+        .get("incomplete_reason")
+        .is_some_and(|reason| !reason.is_null());
+    if !has_reason && let Some(reason) = fallback.get("incomplete_reason") {
+        object.insert("incomplete_reason".to_string(), reason.clone());
+    }
 }
 
 fn mark_listing_budget_degradation(structured: &mut Value, original_bytes: usize) {
@@ -616,9 +847,21 @@ fn summary_paths_for_compaction(structured: &Value) -> Vec<String> {
 
 fn compact_only_get_summaries_value(
     mut structured: Value,
-    compact_structured: Value,
+    mut compact_structured: Value,
     original_bytes: usize,
 ) -> Value {
+    compact_structured["complete"] = json!(
+        structured
+            .get("complete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    );
+    if let Some(object) = compact_structured.as_object_mut() {
+        object.remove("incomplete_reason");
+        if let Some(reason) = structured.get("incomplete_reason") {
+            object.insert("incomplete_reason".to_string(), reason.clone());
+        }
+    }
     if let Some(object) = structured.as_object_mut() {
         object.insert("summaries".to_string(), json!([]));
         object.insert("compact_symbols".to_string(), compact_structured);
@@ -657,18 +900,32 @@ fn compact_symbols_from_summaries(structured: &Value) -> Option<(Value, String)>
         let file = compact_file_from_summary(path, elements)?;
         files.push(file);
     }
-    files.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+    files.sort_by(|left, right| left.path.cmp(&right.path));
 
-    let compact = json!({
-        "truncated": false,
-        "total_files": files.len(),
-        "files": files,
-    });
-    let text = render_compact_symbols_text(&compact);
-    Some((compact, text))
+    // The outline is rebuilt from this result's own summaries, so it is exactly
+    // as complete as the result; an absent `complete` fails closed (#12929).
+    let compact = SkimFilesResult {
+        truncated: false,
+        total_files: files.len(),
+        files,
+        complete: structured
+            .get("complete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        incomplete_reason: structured
+            .get("incomplete_reason")
+            .and_then(|reason| serde_json::from_value(reason.clone()).ok()),
+        note: None,
+        ambiguous_paths: Vec::new(),
+    };
+    let text = compact.render_text(RenderOptions::default());
+    Some((
+        serde_json::to_value(compact).expect("serializable compact outline"),
+        text,
+    ))
 }
 
-fn compact_file_from_summary(path: &str, elements: &[Value]) -> Option<Value> {
+fn compact_file_from_summary(path: &str, elements: &[Value]) -> Option<SkimFile> {
     if elements.is_empty() {
         return None;
     }
@@ -714,7 +971,11 @@ fn compact_file_from_summary(path: &str, elements: &[Value]) -> Option<Value> {
             compact_symbol_label(symbol)
         ));
     }
-    (loc > 0).then(|| json!({ "path": path, "loc": loc, "lines": lines }))
+    (loc > 0).then(|| SkimFile {
+        path: path.to_owned(),
+        loc,
+        lines,
+    })
 }
 
 fn compact_symbol_depth(
@@ -752,30 +1013,77 @@ fn compact_symbol_label(symbol: &str) -> &str {
         .unwrap_or(symbol)
 }
 
-fn render_compact_symbols_text(compact: &Value) -> String {
-    compact
-        .get("files")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|file| {
-            let path = file.get("path")?.as_str()?;
-            let loc = file.get("loc")?.as_u64()?;
-            let lines = file
-                .get("lines")?
-                .as_array()?
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>();
-            Some(format!("{path} ({loc} lines)\n{}", lines.join("\n")))
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n")
+/// The trailing `Incomplete:` notice for a result JSON that reports itself
+/// incomplete. An absent `complete` is read as incomplete: fail closed (#12929).
+fn incomplete_notice(structured: &Value) -> Option<String> {
+    if structured.get("complete").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let reason = structured.get("incomplete_reason").and_then(|reason| {
+        serde_json::from_value::<brokk_bifrost_tools::searchtools::SummaryIncompleteReason>(
+            reason.clone(),
+        )
+        .ok()
+    });
+    Some(brokk_bifrost_tools::searchtools::read_incomplete_notice(
+        reason,
+    ))
+}
+
+/// Preserve the producer's rendered body, removing only its generated trailing
+/// completion notice before the budget renderer appends the folded result's.
+fn strip_compact_completion_footer(text: String, compact: &Value) -> String {
+    match incomplete_notice(compact)
+        .and_then(|notice| text.strip_suffix(&notice).map(str::trim_end))
+    {
+        Some(body) => body.to_owned(),
+        None => text,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15918: compact fallback re-render lost its file cap and ambiguous-path recovery text"
+    )]
+    fn compact_fallback_preserves_truncation_before_completion_notice() {
+        use brokk_bifrost_analysis::path_utils::AmbiguousPathInput;
+        use brokk_bifrost_tools::searchtools::SummaryIncompleteReason;
+        let fallback = SkimFilesResult {
+            files: vec![SkimFile {
+                path: "a.rs".into(),
+                loc: 1,
+                lines: vec!["fn a()".into()],
+            }],
+            truncated: true,
+            total_files: 12,
+            note: Some("Narrow file_patterns to see the rest.".into()),
+            ambiguous_paths: vec![AmbiguousPathInput {
+                input: "A.rs".into(),
+                matches: vec!["one/A.rs".into(), "two/A.rs".into()],
+            }],
+            complete: false,
+            incomplete_reason: Some(SummaryIncompleteReason::SemanticEvidenceUnavailable),
+        };
+        let rendered = fallback.render_text(RenderOptions::default());
+        let compact = serde_json::to_value(fallback).unwrap();
+        let body = strip_compact_completion_footer(rendered.clone(), &compact);
+        let mut original =
+            json!({"complete": false, "incomplete_reason": "cancelled", "summaries": []});
+        fold_fallback_completion(&mut original, &compact);
+        let result = compact_only_get_summaries_value(original, compact, 100);
+        let text = render_budgeted_get_summaries_text(&result, Some(body.clone()), true);
+        assert!(text.contains(&body));
+        assert!(text.contains("Results truncated: showing 1 of 12 files selected by recent activity when available. Results are displayed alphabetically."));
+        assert!(text.contains("Note: Narrow file_patterns to see the rest."));
+        assert!(text.contains("A.rs") && text.contains("one/A.rs") && text.contains("two/A.rs"));
+        assert!(text.ends_with(&incomplete_notice(&result).unwrap()));
+        assert_eq!(text.matches("Incomplete:").count(), 1);
+        assert!(!text.contains("structured semantic evidence was unavailable"));
+    }
 
     #[test]
     fn public_server_spec_accepts_instructions_at_character_limit_and_rejects_over() {
@@ -797,6 +1105,138 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15918: budget fallback compact symbols disagreed with folded result completion"
+    )]
+    fn compact_fallback_inherits_folded_completion_and_notice() {
+        for fallback in [
+            json!({"complete": true, "files": []}),
+            json!({"complete": false, "incomplete_reason": "semantic_evidence_unavailable", "files": []}),
+        ] {
+            let mut original =
+                json!({"complete": false, "incomplete_reason": "cancelled", "summaries": []});
+            fold_fallback_completion(&mut original, &fallback);
+            let rendered = match incomplete_notice(&fallback) {
+                Some(notice) => format!("outline\n\n{notice}"),
+                None => "outline".to_owned(),
+            };
+            let body = strip_compact_completion_footer(rendered, &fallback);
+            let result = compact_only_get_summaries_value(original, fallback, 100);
+            let compact = &result["compact_symbols"];
+            assert_eq!(compact["complete"], result["complete"]);
+            assert_eq!(compact["incomplete_reason"], result["incomplete_reason"]);
+            let text = render_budgeted_get_summaries_text(&result, Some(body), true);
+            let notice = incomplete_notice(&result).unwrap();
+            assert!(text.ends_with(&notice), "{text}");
+            assert_eq!(text.matches("Incomplete:").count(), 1);
+        }
+    }
+
+    #[test]
+    fn an_incomplete_list_symbols_fallback_makes_the_degraded_result_incomplete() {
+        let fallback = json!({
+            "truncated": false,
+            "total_files": 1,
+            "files": [],
+            "complete": false,
+            "incomplete_reason": "semantic_evidence_unavailable",
+        });
+        let mut structured = json!({ "summaries": [], "complete": true });
+        fold_fallback_completion(&mut structured, &fallback);
+        assert_eq!(structured["complete"], json!(false));
+        assert_eq!(
+            structured["incomplete_reason"],
+            json!("semantic_evidence_unavailable")
+        );
+        let notice = brokk_bifrost_tools::searchtools::read_incomplete_notice(Some(
+            brokk_bifrost_tools::searchtools::SummaryIncompleteReason::SemanticEvidenceUnavailable,
+        ));
+        let huge = "x".repeat(GET_SUMMARIES_RESPONSE_BUDGET_BYTES * 2);
+        let rendered = render_budgeted_get_summaries_text(&structured, Some(huge), true);
+        assert!(rendered.len() <= GET_SUMMARIES_RESPONSE_BUDGET_BYTES);
+        assert!(rendered.ends_with(&notice), "{rendered}");
+
+        // The first reason wins, a complete fallback changes nothing, and a
+        // fallback that does not say `complete` fails closed.
+        let mut earlier = json!({ "complete": false, "incomplete_reason": "cancelled" });
+        fold_fallback_completion(&mut earlier, &fallback);
+        assert_eq!(earlier["incomplete_reason"], json!("cancelled"));
+        let mut untouched = json!({ "complete": true });
+        fold_fallback_completion(&mut untouched, &json!({ "complete": true }));
+        assert_eq!(untouched["complete"], json!(true));
+        let mut closed = json!({ "complete": true });
+        fold_fallback_completion(&mut closed, &json!({ "files": [] }));
+        assert_eq!(closed["complete"], json!(false));
+    }
+
+    #[test]
+    fn an_incomplete_compact_outline_keeps_its_notice_through_the_text_budget() {
+        let summaries = json!([{
+            "label": "src/Thing.java",
+            "path": "src/Thing.java",
+            "elements": [
+                { "symbol": "demo.Thing", "kind": "class", "start_line": 3, "end_line": 12 }
+            ]
+        }]);
+        let notice = brokk_bifrost_tools::searchtools::read_incomplete_notice(Some(
+            brokk_bifrost_tools::searchtools::SummaryIncompleteReason::SemanticEvidenceUnavailable,
+        ));
+        let incomplete = json!({
+            "summaries": summaries,
+            "complete": false,
+            "incomplete_reason": "semantic_evidence_unavailable",
+        });
+        let (compact, text) = compact_symbols_from_summaries(&incomplete).expect("compact");
+        assert_eq!(compact["complete"], json!(false));
+        assert!(text.ends_with(&notice), "{text}");
+
+        // A complete result adds nothing; an absent `complete` fails closed.
+        let complete = json!({ "summaries": summaries, "complete": true });
+        let (_, text) = compact_symbols_from_summaries(&complete).expect("compact");
+        assert!(!text.contains("Incomplete:"), "{text}");
+        let absent = json!({ "summaries": summaries });
+        let (compact, text) = compact_symbols_from_summaries(&absent).expect("compact");
+        assert_eq!(compact["complete"], json!(false));
+        assert!(text.contains("Incomplete:"), "{text}");
+
+        // The MCP text budget truncates the outline, never the notice.
+        let huge = "x".repeat(GET_SUMMARIES_RESPONSE_BUDGET_BYTES * 2);
+        let rendered = render_budgeted_get_summaries_text(&incomplete, Some(huge), true);
+        assert!(
+            rendered.len() <= GET_SUMMARIES_RESPONSE_BUDGET_BYTES,
+            "{}",
+            rendered.len()
+        );
+        assert!(rendered.ends_with(&notice), "{rendered}");
+        assert!(rendered.contains("[truncated for MCP text budget"));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15918: moving the completion notice to the end stripped the same words out of a workspace path"
+    )]
+    fn only_the_generated_notice_footer_moves_to_the_end_of_budgeted_text() {
+        let notice = brokk_bifrost_tools::searchtools::read_incomplete_notice(Some(
+            brokk_bifrost_tools::searchtools::SummaryIncompleteReason::SemanticEvidenceUnavailable,
+        ));
+        let incomplete = json!({
+            "summaries": [],
+            "complete": false,
+            "incomplete_reason": "semantic_evidence_unavailable",
+        });
+        // A block that names the notice words in content and also ends with the
+        // generated footer: the content stays, the footer moves.
+        let compact = format!("docs/{notice}/Thing.java (3 lines)\nclass Thing\n\n{notice}");
+        let rendered = render_budgeted_get_summaries_text(&incomplete, Some(compact), true);
+        assert!(
+            rendered.starts_with(&format!("docs/{notice}/Thing.java (3 lines)")),
+            "{rendered}"
+        );
+        assert_eq!(rendered.matches(notice.as_str()).count(), 2, "{rendered}");
+        assert!(rendered.ends_with(&notice), "{rendered}");
     }
 
     #[test]
@@ -941,14 +1381,36 @@ fn render_budgeted_get_summaries_text(
     if blocks.is_empty() {
         blocks.push("No matching summaries found.".to_string());
     }
+    // The result's own read incompleteness is the last thing the text says, and
+    // the budget never cuts it: a partial outline must not read as complete.
+    // Only the generated footer a block ends with moves to the end; the same
+    // words elsewhere in a block (a workspace path, say) are content.
+    let notice = incomplete_notice(structured);
+    if let Some(notice) = &notice {
+        blocks = blocks
+            .into_iter()
+            .map(|block| match block.strip_suffix(notice.as_str()) {
+                Some(body) => body.trim_end().to_owned(),
+                None => block,
+            })
+            .filter(|block| !block.is_empty())
+            .collect();
+    }
+    let tail = notice
+        .map(|notice| format!("\n\n{notice}"))
+        .unwrap_or_default();
     let mut text = blocks.join("\n\n");
-    if text.len() > GET_SUMMARIES_RESPONSE_BUDGET_BYTES {
+    if text.len() + tail.len() > GET_SUMMARIES_RESPONSE_BUDGET_BYTES {
         let suffix = "\n\n[truncated for MCP text budget; inspect structuredContent for full compact result]";
-        let keep = GET_SUMMARIES_RESPONSE_BUDGET_BYTES.saturating_sub(suffix.len());
+        let keep = GET_SUMMARIES_RESPONSE_BUDGET_BYTES.saturating_sub(suffix.len() + tail.len());
         text.truncate(text.floor_char_boundary(keep));
         text.push_str(suffix);
     }
-    text
+    if text.is_empty() {
+        tail.trim_start().to_owned()
+    } else {
+        text + &tail
+    }
 }
 
 fn render_too_broad_json(structured: &Value) -> Vec<String> {

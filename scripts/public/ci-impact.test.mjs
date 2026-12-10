@@ -146,6 +146,30 @@ test("flow changes select query, host, policy, and Rust coverage", () => {
   ]);
 });
 
+test("rql-api source changes retain targeted RQL CI coverage", () => {
+  const rqlDecision = classifyChangeSet({
+    eventName: "pull_request",
+    changedPaths: ["crates/bifrost-rql/src/lib.rs"],
+  });
+  const apiDecision = classifyChangeSet({
+    eventName: "pull_request",
+    changedPaths: ["crates/bifrost-rql-api/src/query/domain.rs"],
+  });
+  assert.equal(apiDecision.mode, "impact");
+  assert.deepEqual(selected(apiDecision), selected(rqlDecision));
+});
+
+test("policy-api source changes retain targeted policy CI coverage", () => {
+  const policyDecision = classifyChangeSet({
+    eventName: "pull_request", changedPaths: ["crates/bifrost-policy/src/lib.rs"],
+  });
+  const apiDecision = classifyChangeSet({
+    eventName: "pull_request", changedPaths: ["crates/bifrost-policy-api/src/lib.rs"],
+  });
+  assert.equal(apiDecision.mode, "impact");
+  assert.deepEqual(selected(apiDecision), selected(policyDecision));
+});
+
 test("runtime and individual host paths select their contracts", () => {
   assert.deepEqual(
     selected(classifyChangeSet({ eventName: "pull_request", changedPaths: fixture("runtime") })),
@@ -167,6 +191,7 @@ test("ordinary analyzer and test changes select the Rust matrix only", () => {
     eventName: "pull_request",
     changedPaths: [
       "crates/bifrost-analysis/src/analyzer/javascript/semantic.rs",
+      "crates/bifrost-semantic-api/src/analyzer/semantic/ids.rs",
       "crates/bifrost-tools/src/relevance.rs",
       "crates/bifrost-test-macros/src/lib.rs",
       "tests/fixtures/testcode-js/FeaturesTest.jsx",
@@ -189,6 +214,10 @@ test("CSMI paths retain their existing components and select focused validation"
         "semantic_pack_rust",
         "semantic_pack_typescript",
       ],
+    ],
+    [
+      "crates/bifrost-semantic-api/src/analyzer/semantic_model/csmi/model.rs",
+      ["csmi", "rust", "semantic_pack_jvm", "semantic_pack_python", "semantic_pack_rust", "semantic_pack_typescript"],
     ],
     ["schemas/csmi/0.1/schema.json", ["csmi"]],
     ["schemas/csmi/0.2/schema.json", ["csmi"]],
@@ -273,7 +302,11 @@ test("legacy analyzer producer paths select their matching pinned pack lanes", (
       ["rust", "semantic_pack_jvm", "semantic_pack_python", "semantic_pack_rust", "semantic_pack_typescript"],
     ],
     [
-      "crates/bifrost-semantic/src/analyzer/semantic_model/catalog/db.rs",
+      "crates/bifrost-semantic-model/src/analyzer/semantic_model/catalog/db.rs",
+      ["rust", "semantic_pack_jvm", "semantic_pack_python", "semantic_pack_rust", "semantic_pack_typescript"],
+    ],
+    [
+      "crates/bifrost-semantic-api/src/analyzer/semantic_model/model.rs",
       ["rust", "semantic_pack_jvm", "semantic_pack_python", "semantic_pack_rust", "semantic_pack_typescript"],
     ],
     ["crates/bifrost-analysis/src/analyzer/jvm/jmod_artifact.rs", ["rust", "semantic_pack_jvm"]],

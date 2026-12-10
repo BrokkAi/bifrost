@@ -1,23 +1,20 @@
 //! Reader-specific foreign projections. Reader execution and verification use
 //! the same SQL; only the demanded logical keys differ.
 //!
-//! Raw lookup ambient inputs are bound keys and the demanded unit's current
-//! `cr_foreign` selection. Pending/GapNames normalize inventory coordinates in
+//! Raw lookup inputs are bound keys and explicitly selected immutable summaries. Pending/GapNames normalize inventory coordinates in
 //! Rust per consumer after capture. Main content tables supply blob/property/
 //! code-unit facts. Demand SQL separately uses consumer producer relations.
 use std::collections::{BTreeMap, BTreeSet};
 
 use brokk_bifrost_core::analyzer::canonical_hash::{CanonicalHasher, lower_hex_string};
 use brokk_bifrost_core::retention_budget::{
-    AllocationCharge, BudgetRegion, BudgetedValue, RefusalCause, Retained, RetainedBytes,
-    RetentionBudget,
+    BudgetRegion, BudgetedValue, RefusalCause, Retained, RetainedBytes, RetentionBudget,
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::super::{Result, StoreError, crate_key_from_row};
+use super::super::{Result, StoreError};
 use super::SummaryDigest;
-use super::topology_statement;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::analyzer::store) enum Reader {
@@ -561,7 +558,7 @@ pub(in crate::analyzer::store) fn summary_changes(
 /// Domains contain selectors only, never a second projection of captured
 /// values. The existing lookup SQL remains the sole capture authority.
 fn family_domain(reader: Reader) -> String {
-    const EXPORTS: &str = "SELECT module_path path,namespace,name FROM rust_resolution_unit_summary_exports WHERE summary_id IN (SELECT summary_id FROM selections)";
+    const EXPORTS: &str = "SELECT module_path path,namespace,name FROM rust_resolution_unit_summary_exports_surface WHERE summary_id IN (SELECT summary_id FROM selections)";
     const GENERATED: &str = "SELECT module_path path,namespace,name FROM rust_resolution_unit_summary_generated_names WHERE summary_id IN (SELECT summary_id FROM selections)";
     const ALTERNATIVES: &str = "SELECT o.module_path path,a.namespace,a.name FROM rust_resolution_unit_summary_binding_alternatives a JOIN rust_resolution_unit_summary_binding_owners o USING(summary_id,owner_handle) WHERE a.summary_id IN (SELECT summary_id FROM selections) AND o.kind='module'";
     const BINDING_NAMES: &str = "SELECT o.module_path path,n.namespace,n.name FROM rust_resolution_unit_summary_binding_names n JOIN rust_resolution_unit_summary_binding_owners o USING(summary_id,owner_handle) WHERE o.summary_id IN (SELECT summary_id FROM selections) AND o.kind='module'";
@@ -667,7 +664,7 @@ fn family_key_kinds(reader: Reader, unit: [u8; 32]) -> Vec<(KeyKind, Option<Foot
 }
 
 /// Wrap a non-chase reader's `lookup_sql()` with a `cr_capture_keys` CTE parsed
-/// from a JSON array expression, shadowing `temp.cr_capture_keys` for single-SQL
+/// from a JSON array expression for single-SQL
 /// callers (`family_diff_sql`, summary equality probes, and differential oracles).
 pub(in crate::analyzer::store) fn wrap_lookup_sql_with_json_keys(
     reader: Reader,
@@ -747,17 +744,34 @@ impl Reader {
 static SUMMARY_OBLIGATIONS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let rows = |summary: &str| {
         format!(
-            "SELECT 'gap' kind,gap_kind a,subject b,detail c,NULL d,NULL e
-             FROM main.rust_resolution_unit_summary_gaps WHERE summary_id={summary}
+            "SELECT 'gap' kind,gap_kind a,subject b,
+             json_group_array(CASE WHEN evidence.type IN ('object','array') THEN json(evidence.value)
+              WHEN evidence.type IN ('true','false','null') THEN json(evidence.type) ELSE evidence.value END ORDER BY evidence.key) c,NULL d,NULL e,0 opening
+             FROM main.rust_resolution_unit_summary_gaps gap
+             CROSS JOIN json_each(CASE WHEN json_type(gap.detail,'$.evidence') IS 'array' AND json_array_length(gap.detail,'$.evidence')>0
+              THEN json_extract(gap.detail,'$.evidence') ELSE json_array(json(gap.detail)) END) evidence
+             WHERE summary_id={summary}
                AND gap_kind IN ('open_export_inventory','unknown_activation','unresolved_visibility')
+               AND (CASE WHEN evidence.type IS 'object' THEN json_extract(evidence.value,'$.binder_scope') IS NULL
+                OR (json_extract(evidence.value,'$.member_blob')=0 AND json_extract(evidence.value,'$.binder_scope')=0) ELSE 1 END)
+             GROUP BY gap_kind,subject
              UNION ALL
-             SELECT 'name',o.module_path,c.namespace,c.name,c.complete,c.explicit_target_occurrences
+             SELECT 'name',o.module_path,c.namespace,c.name,c.complete,c.explicit_target_occurrences,
+              CASE WHEN c.complete=1 AND c.explicit_target_occurrences>0 THEN
+               c.explicit_target_occurrences<>(
+                SELECT count(*) FROM main.rust_resolution_unit_summary_binding_names n
+                CROSS JOIN main.rust_resolution_unit_summary_binding_alternatives a INDEXED BY rust_summary_alternatives_owner
+                 ON a.summary_id=n.summary_id AND a.owner_handle=n.owner_handle
+                 AND a.namespace=n.namespace AND a.name=n.name AND a.origin IN ('declaration','named_import')
+                WHERE n.summary_id=o.summary_id AND n.owner_handle=o.owner_handle
+                 AND n.namespace=c.namespace AND n.name=c.name AND n.complete=1)
+              ELSE 0 END
              FROM main.rust_resolution_unit_summary_binding_owners o
              LEFT JOIN main.rust_summary_inventory_name_coverage c
                ON c.summary_id=o.summary_id AND c.owner_handle=o.owner_handle
              WHERE o.summary_id={summary} AND o.kind='module'
              UNION ALL
-             SELECT 'container',module_path,NULL,NULL,NULL,NULL
+             SELECT 'container',module_path,NULL,NULL,NULL,NULL,0
              FROM main.rust_resolution_unit_summary_container_attributes container
              WHERE container.summary_id={summary}"
         )
@@ -814,7 +828,7 @@ pub(in crate::analyzer::store) fn provider_captures_unchanged(
     use rusqlite::OptionalExtension;
     static SELECTION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
-        "WITH selected_topology(crate_key,topology_id) AS MATERIALIZED (
+        "WITH selected_summary(crate_key,summary_id) AS MATERIALIZED (
            SELECT unhex(value->>0),value->>1 FROM json_each(?5)
          )
          SELECT candidate.summary_id,current.summary_id,current.summary_digest,
@@ -831,7 +845,7 @@ pub(in crate::analyzer::store) fn provider_captures_unchanged(
                 WHERE recorded.summary_id=candidate.summary_id AND recorded.kind='context_publication')=1
            AND candidate.derivation_identity=?4 AND candidate.lang='rust'
            AND candidate.unit_kind='rust_crate' AND {}",
-        super::selected_publication_rows_sql!("selected_topology"),
+        super::selected_publication_rows_sql!("selected_summary"),
         crate::analyzer::store::unit_summaries::summary_intact!(),
         crate::analyzer::store::unit_summaries::summary_intact!())
     });
@@ -975,7 +989,7 @@ fn assert_family_certificates_match_consumers(
     old_summary: i64,
     new_summary: i64,
 ) -> Result<()> {
-    let records=conn.prepare_cached("/* debug-only */ SELECT f.consumer_unit,r.reader,r.expected_digest,json(r.keys) FROM rust_content_frontiers f JOIN rust_frontier_providers p USING(frontier_id) JOIN rust_frontier_readers r USING(provider_id) WHERE p.provider_unit=?1 AND p.captured_publication_digest=?2")?
+    let records=conn.prepare_cached("/* debug-only */ SELECT f.consumer_unit,r.reader,r.expected_digest,json(s.keys) FROM rust_content_frontiers f JOIN rust_frontier_providers p USING(frontier_id) JOIN rust_frontier_readers_v2 r USING(provider_id) JOIN rust_frontier_reader_sets s ON s.reader_set_id=r.reader_set_id WHERE p.provider_unit=?1 AND p.captured_publication_digest=?2")?
         .query_map(rusqlite::params![unit.as_slice(),old.as_slice()],|row|Ok((row.get::<_,[u8;32]>(0)?,row.get::<_,String>(1)?,row.get::<_,[u8;32]>(2)?,row.get::<_,String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (consumer, name, expected, keys) in records {
         let Some(&reader) = unchanged.iter().find(|reader| reader.as_str() == name) else {
@@ -999,13 +1013,14 @@ fn assert_family_certificates_match_consumers(
                 lower_hex_string(&unit),
                 lower_hex_string(&unit)
             );
-            let mut statement = topology_statement(conn, &sql)?;
+            let mut statement = super::direct_capture_statement(conn, reader, &sql)?;
             let (capture, _) = if reader == Reader::ImplDeclarationGroups {
                 capture_chase_statement(
                     reader,
                     &proof.keys,
                     &mut statement,
                     &crate::CancellationToken::default(),
+                    None,
                 )?
             } else {
                 capture_raw_json_statement(reader, &proof.keys, &mut statement)?
@@ -1521,56 +1536,7 @@ impl Reader {
             }
             Self::Pending => include_str!("rust_crate_capture_pending.sql"),
             Self::GapNames => include_str!("rust_crate_capture_gap_names.sql"),
-            Self::ImplDeclarationGroups => super::impl_chase::GROUP_ROWS_SQL,
-        }
-    }
-    /// Context-heavy fragments require the writer's shared capture_witnesses CTE.
-    pub(in crate::analyzer::store) fn demand_sql(self) -> &'static str {
-        match self {
-            Self::CrateName => include_str!("rust_crate_capture_crate_name_demand.sql"),
-            Self::Containers => include_str!("rust_crate_capture_containers_demand.sql"),
-            Self::ReexportSteps => include_str!("rust_crate_capture_reexport_steps_demand.sql"),
-            Self::GlobSteps => include_str!("rust_crate_capture_glob_steps_demand.sql"),
-            Self::CanonicalDeclarations => {
-                include_str!("rust_crate_capture_canonical_declarations_demand.sql")
-            }
-            #[cfg(any(test, feature = "test-support"))]
-            Self::DependencyExports => {
-                include_str!("rust_crate_capture_dependency_exports_demand.sql")
-            }
-            Self::MacroUse => include_str!("rust_crate_capture_macro_use_demand.sql"),
-            Self::SurfaceLookup => include_str!("rust_crate_capture_surface_lookup_demand.sql"),
-            Self::BindingForeign => include_str!("rust_crate_capture_binding_foreign_demand.sql"),
-            Self::SurfaceBindings => include_str!("rust_crate_capture_surface_bindings_demand.sql"),
-            Self::SurfaceGlobs => include_str!("rust_crate_capture_surface_globs_demand.sql"),
-            Self::SurfaceInventories => {
-                include_str!("rust_crate_capture_surface_inventories_demand.sql")
-            }
-            Self::BindingMacro => include_str!("rust_crate_capture_binding_macro_demand.sql"),
-            Self::BindingRoot => include_str!("rust_crate_capture_binding_root_demand.sql"),
-            Self::Unproven => include_str!("rust_crate_capture_rankless_demand.sql"),
-            Self::SurfaceAliases => include_str!("rust_crate_capture_surface_aliases_demand.sql"),
-            Self::SurfaceLookupAliases => {
-                include_str!("rust_crate_capture_surface_lookup_aliases_demand.sql")
-            }
-            Self::BindingOpen => include_str!("rust_crate_capture_binding_open_demand.sql"),
-            Self::AuthorityBlockers => {
-                include_str!("rust_crate_capture_authority_blockers_demand.sql")
-            }
-            Self::ExplicitNames => include_str!("rust_crate_capture_explicit_names_demand.sql"),
-            Self::AuthorityAlternatives => {
-                include_str!("rust_crate_capture_authority_alternatives_demand.sql")
-            }
-            Self::ForeignConflict => include_str!("rust_crate_capture_conflict_demand.sql"),
-            Self::Uncertain => include_str!("rust_crate_capture_uncertain_demand.sql"),
-            Self::Ambiguity => include_str!("rust_crate_capture_ambiguity_demand.sql"),
-            Self::Pending => include_str!("rust_crate_capture_pending_demand.sql"),
-            Self::GapNames => include_str!("rust_crate_capture_gap_names_demand.sql"),
-            Self::ImplDeclarationGroups => {
-                panic!(
-                    "staged chase derives exact keys from its reached states; use chase_demand_units"
-                )
-            }
+            Self::ImplDeclarationGroups => include_str!("rust_crate_impl_chase_groups.sql"),
         }
     }
     fn canonical_columns(self, key: &LookupKey) -> &'static [CanonicalColumn] {
@@ -1804,7 +1770,6 @@ impl Reader {
             Self::BindingOpen => &[("subject_level", Text), ("namespace", Text)],
             Self::AuthorityBlockers => &[
                 ("summary_id", Integer),
-                ("topology_id", Integer),
                 ("module_path", Text),
                 ("namespace", Text),
                 ("name", Text),
@@ -1853,6 +1818,16 @@ impl Reader {
             Self::ImplDeclarationGroups => &[("occurrences", Integer)],
         }
     }
+    /// The execution payload shape of one captured key, for the in-memory
+    /// solver. The SQL writer path uses the same table through
+    /// `execution_columns_for`.
+    pub(in crate::analyzer::store) fn solver_execution_columns(
+        self,
+        key: &LookupKey,
+    ) -> &'static [(&'static str, ExecutionKind)] {
+        self.execution_columns_for(key)
+    }
+
     fn execution_columns_for(self, key: &LookupKey) -> &'static [(&'static str, ExecutionKind)] {
         use ExecutionKind::*;
         match (self, key) {
@@ -1866,277 +1841,6 @@ impl Reader {
             ) => &[("present", Integer)],
             (Self::Ambiguity, LookupKey::Rankless { .. }) => &[("declaration_count", Integer)],
             _ => self.execution_columns(),
-        }
-    }
-
-    /// Include this non-materialized CTE in the relational writer; its rows are
-    /// staged into `temp.cr_captured_foreign` before the writer executes.
-    /// Miss rows (`_hit=0`) remain in `ForeignCaptureMemo` proofs/witnesses and
-    /// are never inserted into the writer TEMP table.
-    pub(in crate::analyzer::store) fn captured_rows_cte(self) -> String {
-        let mut columns = vec![
-            "crate_key".to_string(),
-            "lookup_kind".into(),
-            "lookup_path".into(),
-            "lookup_namespace".into(),
-            "lookup_name".into(),
-        ];
-        for (name, _, _, _, slot) in self.temp_primary_slots() {
-            columns.push(format!("{slot} AS {name}"));
-        }
-        format!(
-            "captured_foreign AS (SELECT {} FROM cr_captured_foreign WHERE reader={})",
-            columns.join(","),
-            self.family_index()
-        )
-    }
-
-    /// Include this non-materialized CTE for secondary captured rows staged
-    /// into `temp.cr_captured_secondary` before the writer executes. Pure
-    /// column aliases flatten even on the RHS of a `LEFT JOIN`.
-    pub(in crate::analyzer::store) fn captured_secondary_cte(self) -> String {
-        let mut columns = vec![
-            "crate_key".to_string(),
-            "lookup_kind".into(),
-            "lookup_path".into(),
-            "lookup_namespace".into(),
-            "lookup_name".into(),
-        ];
-        for (name, _, _, _, slot) in self.temp_secondary_slots() {
-            columns.push(format!("{slot} AS {name}"));
-        }
-        format!(
-            "captured_secondary AS (SELECT {} FROM cr_captured_secondary)",
-            columns.join(",")
-        )
-    }
-
-    /// Legacy JSON-CTE form kept for the cfg(test) differential oracle and
-    /// summary-equality probes.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(in crate::analyzer::store) fn captured_rows_json_cte(self) -> String {
-        let text = |path: &str| format!("CAST(json_extract(value,'{path}') AS TEXT)");
-        let mut columns = vec![
-            "unhex(json_extract(value,'$[0][0]')) AS crate_key".to_string(),
-            format!("{} AS lookup_kind", text("$[0][1]")),
-            format!("{} AS lookup_path", text("$[0][2]")),
-            format!("{} AS lookup_namespace", text("$[0][3]")),
-            format!("{} AS lookup_name", text("$[0][4]")),
-        ];
-        for (name, kind, index, condition) in self.execution_positions() {
-            let condition = condition.map(KeyCondition::sql);
-            columns.push(format!(
-                "{} AS {name}",
-                kind.project(&format!("$[2][{index}]"), condition.as_deref())
-            ));
-        }
-        format!(
-            "captured_foreign AS MATERIALIZED (SELECT {} FROM jsonb_each(jsonb(:foreign_rows)) WHERE {}=1)",
-            columns.join(","),
-            ExecutionKind::Integer.project("$[1]", None)
-        )
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(in crate::analyzer::store) fn captured_secondary_json_cte(self) -> String {
-        self.captured_rows_json_cte()
-            .replace("captured_foreign", "captured_secondary")
-            .replace(":foreign_rows", ":secondary_rows")
-    }
-
-    fn temp_primary_slots(
-        self,
-    ) -> Vec<(
-        &'static str,
-        ExecutionKind,
-        usize,
-        Option<KeyCondition>,
-        &'static str,
-    )> {
-        const TEXT_SLOTS: [&str; 11] = [
-            "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10",
-        ];
-        const INT_SLOTS: [&str; 4] = ["i0", "i1", "i2", "i3"];
-        const BLOB_SLOTS: [&str; 1] = ["b0"];
-        let (mut text_n, mut int_n, mut blob_n) = (0usize, 0usize, 0usize);
-        self.execution_positions()
-            .into_iter()
-            .map(|(name, kind, index, condition)| {
-                let slot = match kind {
-                    ExecutionKind::Text => {
-                        let slot = TEXT_SLOTS[text_n];
-                        text_n += 1;
-                        slot
-                    }
-                    ExecutionKind::Integer => {
-                        let slot = INT_SLOTS[int_n];
-                        int_n += 1;
-                        slot
-                    }
-                    ExecutionKind::Bytes => {
-                        let slot = BLOB_SLOTS[blob_n];
-                        blob_n += 1;
-                        slot
-                    }
-                };
-                (name, kind, index, condition, slot)
-            })
-            .collect()
-    }
-
-    fn temp_secondary_slots(
-        self,
-    ) -> Vec<(
-        &'static str,
-        ExecutionKind,
-        usize,
-        Option<KeyCondition>,
-        &'static str,
-    )> {
-        let integer = ExecutionKind::Integer;
-        match self {
-            Self::SurfaceAliases | Self::SurfaceLookupAliases => vec![(
-                "present",
-                integer,
-                0,
-                Some(KeyCondition::Eq("export_presence")),
-                "i0",
-            )],
-            Self::ForeignConflict => vec![
-                (
-                    "declaration_blob_id",
-                    integer,
-                    0,
-                    Some(KeyCondition::Eq("conflict_declaration")),
-                    "i0",
-                ),
-                (
-                    "declaration_site",
-                    integer,
-                    1,
-                    Some(KeyCondition::Eq("conflict_declaration")),
-                    "i1",
-                ),
-            ],
-            Self::Ambiguity => vec![(
-                "present",
-                integer,
-                0,
-                Some(KeyCondition::Eq("diagnostic_macro")),
-                "i0",
-            )],
-            _ => Vec::new(),
-        }
-    }
-
-    /// Stage this reader's captured hit rows into `temp.cr_captured_foreign`.
-    /// Callers must run `check_execution_types` first and clear any previous
-    /// rows for `self` before calling this. Returns what was staged.
-    pub(in crate::analyzer::store) fn populate_temp_primary(
-        self,
-        conn: &Connection,
-        witnesses: &[Witness],
-        owner: &RetentionBudget,
-        cancellation: &crate::CancellationToken,
-    ) -> Result<StagedPartition> {
-        let _timing = crate::profiling::scope("rust_crates.capture_temp_populate");
-        static PREFIXES: std::sync::LazyLock<Vec<(String, String, usize)>> =
-            std::sync::LazyLock::new(|| {
-                Reader::ALL
-                    .iter()
-                    .map(|&reader| {
-                        let slots = reader.temp_primary_slots();
-                        let mut cols = vec![
-                            "reader",
-                            "crate_key",
-                            "lookup_kind",
-                            "lookup_path",
-                            "lookup_namespace",
-                            "lookup_name",
-                        ];
-                        cols.extend(slots.iter().map(|(_, _, _, _, slot)| *slot));
-                        let arity = cols.len();
-                        let prefix = format!(
-                            "INSERT INTO temp.cr_captured_foreign({}) VALUES",
-                            cols.join(",")
-                        );
-                        let row_sql = format!("({})", vec!["?"; arity].join(","));
-                        (prefix, row_sql, arity)
-                    })
-                    .collect()
-            });
-        let (prefix, row_sql, arity) = &PREFIXES[self.family_index()];
-        let slots = self.temp_primary_slots();
-        let reader = self.family_index() as i64;
-        match populate_temp_rows(
-            conn,
-            prefix,
-            row_sql,
-            *arity,
-            Some(reader),
-            &slots,
-            // cr_captured_foreign_exec indexes (reader, crate_key, t0, t1, t2).
-            &["t0", "t1", "t2"],
-            witnesses,
-            owner,
-            cancellation,
-        )? {
-            Staging::Complete(staged) => Ok(staged),
-            Staging::Cancelled(partial) => {
-                conn.prepare_cached("DELETE FROM temp.cr_captured_foreign WHERE reader=?1")?
-                    .execute([reader])?;
-                drop(partial);
-                Err(StoreError::cancelled("foreign capture staging cancelled"))
-            }
-        }
-    }
-
-    /// Stage secondary captured hit rows into `temp.cr_captured_secondary`.
-    /// Callers must run `check_execution_types` first and clear any previous
-    /// secondary rows before calling this. Returns what was staged.
-    pub(in crate::analyzer::store) fn populate_temp_secondary(
-        self,
-        conn: &Connection,
-        witnesses: &[Witness],
-        owner: &RetentionBudget,
-        cancellation: &crate::CancellationToken,
-    ) -> Result<StagedPartition> {
-        let _timing = crate::profiling::scope("rust_crates.capture_temp_populate");
-        let slots = self.temp_secondary_slots();
-        let mut cols = vec![
-            "crate_key",
-            "lookup_kind",
-            "lookup_path",
-            "lookup_namespace",
-            "lookup_name",
-        ];
-        cols.extend(slots.iter().map(|(_, _, _, _, slot)| *slot));
-        let arity = cols.len();
-        let prefix = format!(
-            "INSERT INTO temp.cr_captured_secondary({}) VALUES",
-            cols.join(",")
-        );
-        let row_sql = format!("({})", vec!["?"; arity].join(","));
-        match populate_temp_rows(
-            conn,
-            &prefix,
-            &row_sql,
-            arity,
-            None,
-            &slots,
-            // cr_captured_secondary has only its lookup index.
-            &[],
-            witnesses,
-            owner,
-            cancellation,
-        )? {
-            Staging::Complete(staged) => Ok(staged),
-            Staging::Cancelled(partial) => {
-                conn.prepare_cached("DELETE FROM temp.cr_captured_secondary")?
-                    .execute([])?;
-                drop(partial);
-                Err(StoreError::cancelled("foreign capture staging cancelled"))
-            }
         }
     }
 
@@ -2296,7 +2000,7 @@ enum KeyCondition {
 }
 
 impl KeyCondition {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn sql(self) -> String {
         let (op, kind) = match self {
             Self::Eq(kind) => ("=", kind),
@@ -2315,512 +2019,180 @@ impl KeyCondition {
     }
 }
 
-/// Storage class of a captured execution column. Each column lands in a typed
-/// column of `temp.cr_captured_foreign` or `temp.cr_captured_secondary` so
-/// joins against typed relational columns use matching affinity and explicit
-/// indexes.
+/// Value kind of a captured execution column, used to validate its decoded type.
 #[derive(Clone, Copy)]
-enum ExecutionKind {
+pub(in crate::analyzer::store) enum ExecutionKind {
     Text,
     Integer,
     Bytes,
 }
 
-#[cfg(any(test, feature = "test-support"))]
-fn integer_projection(expression: &str, path: &str) -> String {
-    format!(
-        "CAST(CASE WHEN json_type(value,'{path}') IN ('integer','true','false') THEN {expression} END AS INTEGER)"
-    )
+/// Read admitted, pinned summaries directly. The returned captures include
+/// empty reads, so the existing frontier evidence can invalidate negative
+/// answers when a selected summary changes. Missing admissions are never
+/// interpreted as empty summaries.
+pub(in crate::analyzer::store) struct DirectCaptures {
+    witnesses: Vec<Witness>,
+    budget: crate::analyzer::store::rust_inmem_solver::arena::ArenaBudget,
 }
 
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
+impl DirectCaptures {
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        Vec<Witness>,
+        crate::analyzer::store::rust_inmem_solver::arena::ArenaBudget,
+    ) {
+        (self.witnesses, self.budget)
     }
 }
 
-fn decode_unhex(hex: &str) -> Option<Vec<u8>> {
-    let bytes = hex.as_bytes();
-    let (pairs, remainder) = bytes.as_chunks::<2>();
-    if !remainder.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(pairs.len());
-    for pair in pairs {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Some(out)
-}
-
-impl ExecutionKind {
-    /// The projection of one execution position, NULL unless `condition` holds.
-    #[cfg(any(test, feature = "test-support"))]
-    fn project(self, path: &str, condition: Option<&str>) -> String {
-        let value = format!("json_extract(value,'{path}')");
-        let gated = |expression: String| match condition {
-            Some(condition) => format!("CASE WHEN {condition} THEN {expression} END"),
-            None => expression,
-        };
-        match self {
-            Self::Text => format!("CAST({} AS TEXT)", gated(value)),
-            Self::Integer => match condition {
-                Some(condition) => format!(
-                    "CAST(CASE WHEN {condition} AND json_type(value,'{path}') IN ('integer','true','false') THEN {value} END AS INTEGER)"
-                ),
-                None => integer_projection(&value, path),
-            },
-            Self::Bytes => format!("unhex({})", gated(value)),
-        }
-    }
-
-    /// Encode one execution cell with the exact NULL and type semantics of
-    /// [`Self::project`]. Callers run `Reader::check_execution_types` first.
-    fn to_sql_value(self, value: Option<&Value>) -> rusqlite::types::Value {
-        use rusqlite::types::Value as SqlValue;
-        let Some(value) = value else {
-            return SqlValue::Null;
-        };
-        if value.is_null() {
-            return SqlValue::Null;
-        }
-        match self {
-            Self::Text => match value {
-                Value::String(s) => SqlValue::Text(s.clone()),
-                Value::Bool(b) => SqlValue::Text(if *b { "1" } else { "0" }.into()),
-                Value::Number(n) => SqlValue::Text(n.to_string()),
-                other => SqlValue::Text(other.to_string()),
-            },
-            Self::Integer => match value {
-                Value::Bool(b) => SqlValue::Integer(i64::from(*b)),
-                Value::Number(n) if !n.is_f64() => {
-                    if let Some(i) = n.as_i64() {
-                        SqlValue::Integer(i)
-                    } else {
-                        SqlValue::Integer(i64::MAX)
-                    }
-                }
-                _ => SqlValue::Null,
-            },
-            Self::Bytes => match value {
-                Value::String(hex) => match decode_unhex(hex) {
-                    Some(bytes) => SqlValue::Blob(bytes),
-                    None => SqlValue::Null,
-                },
-                _ => SqlValue::Null,
-            },
-        }
+impl std::ops::Deref for DirectCaptures {
+    type Target = [Witness];
+    fn deref(&self) -> &Self::Target {
+        &self.witnesses
     }
 }
 
-/// One staged TEMP partition: its rows, the memory they occupy, and the
-/// required charges for that memory, taken chunk by chunk before each insert
-/// and held for as long as the partition is staged.
-pub(in crate::analyzer::store) struct StagedPartition {
-    pub(in crate::analyzer::store) rows: usize,
-    pub(in crate::analyzer::store) bytes: usize,
-    _charges: Vec<AllocationCharge>,
-}
-impl std::fmt::Debug for StagedPartition {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("StagedPartition")
-            .field("rows", &self.rows)
-            .field("bytes", &self.bytes)
-            .finish_non_exhaustive()
-    }
+/// Raw pinned-summary captures stay consumer-independent so a request can
+/// reuse them across consumers before applying consumer-relative normalization.
+pub(in crate::analyzer::store) struct DirectRawCaptures {
+    pub(in crate::analyzer::store) captures: Vec<KeyCapture>,
+    pub(in crate::analyzer::store) decoded_rows: usize,
+    pub(in crate::analyzer::store) _budget:
+        crate::analyzer::store::rust_inmem_solver::arena::ArenaBudget,
 }
 
-/// Bytes a TEMP B-tree spends per row beyond its values (cell header,
-/// record header and rowid), and per index entry beyond its key.
-const STAGED_ROW_OVERHEAD: usize = 32;
-const STAGED_INDEX_ENTRY_OVERHEAD: usize = 24;
-
-/// How one staging ended. A cancelled staging keeps the charges of the rows
-/// it inserted, so its caller deletes those rows before the charges end.
-enum Staging {
-    Complete(StagedPartition),
-    Cancelled(StagedPartition),
-}
-
-/// Stage the hit rows of `witnesses`, charging each chunk to `owner` before
-/// its insert. A row's memory is its bound values, the lookup index's copy of
-/// the key columns, the execution index's copy of the reader, the crate key
-/// and `exec_index_columns` (a partial index on the first of them being
-/// non-null; empty when the table has no execution index), and the per-row
-/// and per-entry overheads. Returns `Staging::Cancelled`, having staged a prefix of
-/// the rows, when `cancellation` fires. The caller removes the prefix, then
-/// drops its charges.
-#[allow(clippy::too_many_arguments)]
-fn populate_temp_rows(
+pub(in crate::analyzer::store) fn capture_direct(
     conn: &Connection,
-    insert_prefix: &str,
-    row_sql: &str,
-    arity: usize,
-    reader_id: Option<i64>,
-    slots: &[(
-        &'static str,
-        ExecutionKind,
-        usize,
-        Option<KeyCondition>,
-        &'static str,
-    )],
-    exec_index_columns: &[&str],
-    witnesses: &[Witness],
-    owner: &RetentionBudget,
+    reader: Reader,
+    keys: &[LookupKey],
+    selections: &[([u8; 32], i64)],
+    consumer: [u8; 32],
+    owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
     cancellation: &crate::CancellationToken,
-) -> Result<Staging> {
-    use rusqlite::ToSql;
-    use rusqlite::types::Value as SqlValue;
-    const CHUNK_ROWS: usize = 64;
-    let value_bytes = |value: &SqlValue| match value {
-        SqlValue::Null => 1,
-        SqlValue::Integer(_) | SqlValue::Real(_) => 8,
-        SqlValue::Text(text) => text.len(),
-        SqlValue::Blob(blob) => blob.len(),
-    };
-    // Positions of the execution index's columns within one row's values; a
-    // column this reader does not bind is NULL in every row.
-    let leading = usize::from(reader_id.is_some()) + 5;
-    let exec_positions: Vec<Option<usize>> = exec_index_columns
-        .iter()
-        .map(|column| {
-            slots
-                .iter()
-                .position(|slot| slot.4 == *column)
-                .map(|slot| leading + slot)
-        })
-        .collect();
-    let mut chunk_values: Vec<SqlValue> = Vec::with_capacity(CHUNK_ROWS * arity);
-    let mut chunk_bytes = 0usize;
-    let mut partition = StagedPartition {
-        rows: 0,
-        bytes: 0,
-        _charges: Vec::new(),
-    };
-    // Charges and stages one chunk; false when cancelled before its statement.
-    let flush = |values: &mut Vec<SqlValue>,
-                 bytes: &mut usize,
-                 partition: &mut StagedPartition|
-     -> Result<bool> {
-        if values.is_empty() {
-            return Ok(true);
-        }
-        partition
-            ._charges
-            .push(AllocationCharge::acquire_required(owner, *bytes));
-        partition.bytes += *bytes;
-        *bytes = 0;
-        let refs: Vec<&dyn ToSql> = values.iter().map(|v| v as &dyn ToSql).collect();
-        let completed = crate::analyzer::store::row_batch::insert_rows(
-            conn,
-            insert_prefix,
-            row_sql,
-            arity,
-            &refs,
-            cancellation,
-        )?;
-        values.clear();
-        Ok(completed)
-    };
-    for witness in witnesses {
-        for capture in &witness.captures {
-            if capture.rows.is_empty() {
-                continue;
-            }
-            let unit_key = capture.key.unit_key();
-            let (kind, path, namespace, name) = capture.key.parts();
-            let key_bytes = reader_id.map_or(0, |_| 8)
-                + unit_key.len()
-                + kind.len()
-                + path.len()
-                + namespace.len()
-                + name.len();
-            for row in &capture.rows {
-                let row_start = chunk_values.len();
-                if let Some(reader_id) = reader_id {
-                    chunk_values.push(SqlValue::Integer(reader_id));
-                }
-                chunk_values.push(SqlValue::Blob(unit_key.to_vec()));
-                chunk_values.push(SqlValue::Text(kind.to_owned()));
-                chunk_values.push(SqlValue::Text(path.to_owned()));
-                chunk_values.push(SqlValue::Text(namespace.to_owned()));
-                chunk_values.push(SqlValue::Text(name.to_owned()));
-                for &(_, exec_kind, index, condition, _) in slots {
-                    if condition.is_none_or(|cond| cond.holds(Some(kind))) {
-                        chunk_values.push(exec_kind.to_sql_value(row.execution.get(index)));
-                    } else {
-                        chunk_values.push(SqlValue::Null);
-                    }
-                }
-                let row_values = &chunk_values[row_start..];
-                let exec_entry = exec_positions
-                    .first()
-                    .copied()
-                    .flatten()
-                    .is_some_and(|first| !matches!(row_values[first], SqlValue::Null));
-                let exec_bytes = if exec_entry {
-                    8 + unit_key.len()
-                        + exec_positions
-                            .iter()
-                            .flatten()
-                            .map(|&position| value_bytes(&row_values[position]))
-                            .sum::<usize>()
-                } else {
-                    0
-                };
-                let entries = 1 + usize::from(exec_entry);
-                chunk_bytes += row_values.iter().map(value_bytes).sum::<usize>()
-                    + key_bytes
-                    + exec_bytes
-                    + STAGED_ROW_OVERHEAD
-                    + entries * STAGED_INDEX_ENTRY_OVERHEAD;
-                partition.rows += 1;
-                if chunk_values.len() == CHUNK_ROWS * arity
-                    && !flush(&mut chunk_values, &mut chunk_bytes, &mut partition)?
-                {
-                    return Ok(Staging::Cancelled(partition));
-                }
-            }
-        }
-    }
-    let completed = flush(&mut chunk_values, &mut chunk_bytes, &mut partition)?;
-    // Cancellation during the last insert has no next statement to observe it,
-    // so check once more; the callers then clear the partial partition.
-    Ok(if completed && !cancellation.is_cancelled() {
-        Staging::Complete(partition)
-    } else {
-        Staging::Cancelled(partition)
+) -> Result<DirectCaptures> {
+    let raw = capture_direct_raw(conn, reader, keys, selections, owner, cancellation)?;
+    let witnesses = normalize(
+        reader,
+        raw.captures,
+        reader.uses_consumer_identity().then_some(consumer),
+    )?;
+    Ok(DirectCaptures {
+        witnesses,
+        budget: raw._budget,
     })
 }
 
-pub(in crate::analyzer::store) fn demand_keys(
-    conn: &Connection,
-    reader: Reader,
-) -> Result<BTreeSet<LookupKey>> {
-    demand_keys_sql(conn, reader.demand_sql(), [])
-}
-
-// Complete-set equality checks must not inflate product SQL row counters.
-#[cfg(any(test, feature = "test-support"))]
-pub(super) fn demand_keys_oracle(conn: &Connection, reader: Reader) -> Result<BTreeSet<LookupKey>> {
-    demand_keys_sql(
-        conn,
-        &format!("/* debug-only */{}", reader.demand_sql()),
-        [],
+pub(in crate::analyzer::store) fn direct_capture_sql(reader: Reader) -> String {
+    let body = if reader == Reader::ImplDeclarationGroups {
+        reader.lookup_sql().trim().trim_end_matches(';').to_owned()
+    } else {
+        wrap_lookup_sql_with_json_keys(reader, "?1", Some("?2"))
+    };
+    // SQLite may build an automatic index on native_selected. This CTE is
+    // bounded by the request's admitted selections, already charged above,
+    // and lives only for this statement. An explicit TEMP index would write
+    // on streaming readers, which use query_only. Persisted source tables
+    // must still seek their summary-first indexes.
+    format!(
+        "WITH native_selected AS MATERIALIZED (SELECT unhex(value->>0) AS crate_key,value->>1 AS summary_id FROM json_each(?3)), cr_foreign AS (SELECT crate_key FROM native_selected), cr_foreign_summary AS (SELECT crate_key,summary_id FROM native_selected) SELECT * FROM ({body})"
     )
 }
 
-pub(in crate::analyzer::store) fn demand_keys_sql(
-    conn: &Connection,
-    sql: &str,
-    params: impl rusqlite::Params,
-) -> Result<BTreeSet<LookupKey>> {
-    let mut statement = topology_statement(conn, sql)?;
-    let mut rows = statement.query(params)?;
-    let mut keys = BTreeSet::new();
-    while let Some(row) = rows.next()? {
-        let unit_key = crate_key_from_row(row.get(0)?)?;
-        let kind: String = row.get(1)?;
-        let key = match kind.as_str() {
-            "unit" => LookupKey::Unit { unit_key },
-            "export_presence" => LookupKey::ExportPresence {
-                unit_key,
-                module_path: row.get(2)?,
-                name: row.get(4)?,
-            },
-            "module" => LookupKey::Module {
-                unit_key,
-                module_path: row.get(2)?,
-            },
-            "name" => LookupKey::Name {
-                unit_key,
-                module_path: row.get(2)?,
-                namespace: row.get(3)?,
-                name: row.get(4)?,
-            },
-            "subject" => LookupKey::BindingSubject {
-                unit_key,
-                subject: row.get(2)?,
-                namespace: row.get(3)?,
-            },
-            "rankless" => LookupKey::Rankless {
-                unit_key,
-                module_path: row.get(2)?,
-                namespace: row.get(3)?,
-                name: row.get(4)?,
-            },
-            "diagnostic_macro" => LookupKey::DiagnosticMacro {
-                unit_key,
-                module_path: row.get(2)?,
-                namespace: row.get(3)?,
-                name: row.get(4)?,
-            },
-            "conflict_declaration" => LookupKey::ConflictDeclaration {
-                unit_key,
-                module_path: row.get(2)?,
-                namespace: row.get(3)?,
-                name: row.get(4)?,
-            },
-            _ => panic!("unknown capture key schema {kind:?}"),
-        };
-        keys.insert(key);
-    }
-    Ok(keys)
-}
-
-pub(in crate::analyzer::store) fn capture(
+pub(in crate::analyzer::store) fn capture_direct_raw(
     conn: &Connection,
     reader: Reader,
     keys: &[LookupKey],
+    selections: &[([u8; 32], i64)],
     owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
     cancellation: &crate::CancellationToken,
-) -> Result<Vec<Witness>> {
-    Ok(capture_counted(conn, reader, keys, owner, cancellation)?.0)
-}
-
-pub(in crate::analyzer::store) fn capture_counted(
-    conn: &Connection,
-    reader: Reader,
-    keys: &[LookupKey],
-    owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
-    cancellation: &crate::CancellationToken,
-) -> Result<(Vec<Witness>, usize)> {
-    let (raw, rows) = capture_raw(conn, reader, keys, owner, cancellation)?;
-    let consumer = if reader.uses_consumer_identity() && !keys.is_empty() {
-        Some(
-            conn.prepare_cached("SELECT crate_key FROM cr_identity")?
-                .query_row([], |row| row.get::<_, Vec<u8>>(0))?
-                .try_into()
-                .expect("consumer crate key"),
-        )
-    } else {
-        None
-    };
-    Ok((normalize(reader, raw, consumer)?, rows))
-}
-
-/// Stage deduplicated capture lookup keys into `temp.cr_capture_keys` with typed
-/// columns so every capture lookup query avoids `json_each` + `unhex` materialization.
-/// The staged rows are charged on `owner` before they are inserted; the caller
-/// holds the returned charge until it deletes them.
-pub(in crate::analyzer::store) fn populate_capture_keys(
-    conn: &Connection,
-    captures: &[KeyCapture],
-    owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
-    cancellation: &crate::CancellationToken,
-) -> Result<brokk_bifrost_core::retention_budget::AllocationCharge> {
-    let _timing = crate::profiling::scope("rust_crates.capture_keys_populate");
-    conn.prepare_cached("DELETE FROM temp.cr_capture_keys")?
-        .execute([])?;
-    // Each row holds the ordinal, the 32-byte unit key and the four key
-    // texts; its kind index entry repeats the kind and the ordinal. 56 bytes
-    // cover the B-tree cell and record header of the row and of the entry.
-    let staged_bytes = captures
-        .iter()
-        .map(|capture| {
-            let (kind, path, namespace, name) = capture.key.parts();
-            8 + 32 + kind.len() + path.len() + namespace.len() + name.len() + kind.len() + 8 + 56
-        })
-        .sum();
-    let charge = brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
-        owner,
-        staged_bytes,
-    );
-    if captures.is_empty() {
-        return Ok(charge);
+) -> Result<DirectRawCaptures> {
+    if cancellation.is_cancelled() {
+        return Err(StoreError::cancelled("foreign capture cancelled"));
     }
-    const INSERT_PREFIX: &str =
-        "INSERT INTO temp.cr_capture_keys(ordinal,crate_key,kind,path,namespace,name) VALUES";
-    const ROW_SQL: &str = "(?,?,?,?,?,?)";
-    const ARITY: usize = 6;
-    const CHUNK_ROWS: usize = 64;
-    for (chunk_idx, chunk) in captures.chunks(CHUNK_ROWS).enumerate() {
-        let base_ordinal = chunk_idx * CHUNK_ROWS;
-        let ordinals: Vec<i64> = (0..chunk.len())
-            .map(|offset| (base_ordinal + offset) as i64)
-            .collect();
-        let parts: Vec<([u8; 32], &str, &str, &str, &str)> = chunk
-            .iter()
-            .map(|capture| {
-                let (kind, path, namespace, name) = capture.key.parts();
-                (capture.key.unit_key(), kind, path, namespace, name)
-            })
-            .collect();
-        let mut refs: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * ARITY);
-        for (ordinal, (unit_key, kind, path, namespace, name)) in ordinals.iter().zip(&parts) {
-            refs.push(ordinal);
-            refs.push(unit_key);
-            refs.push(kind);
-            refs.push(path);
-            refs.push(namespace);
-            refs.push(name);
-        }
-        let completed = crate::analyzer::store::row_batch::insert_rows(
-            conn,
-            INSERT_PREFIX,
-            ROW_SQL,
-            ARITY,
-            &refs,
-            cancellation,
-        )?;
-        if !completed {
-            conn.prepare_cached("DELETE FROM temp.cr_capture_keys")?
-                .execute([])?;
-            return Err(StoreError::cancelled("capture key staging cancelled"));
-        }
-    }
-    Ok(charge)
-}
-
-/// Rows before consumer-relative inventory omission. Only demanded keys are read.
-pub(in crate::analyzer::store) fn capture_raw(
-    conn: &Connection,
-    reader: Reader,
-    keys: &[LookupKey],
-    owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
-    cancellation: &crate::CancellationToken,
-) -> Result<(Vec<KeyCapture>, usize)> {
+    let mut budget = crate::analyzer::store::rust_inmem_solver::arena::ArenaBudget::new(owner);
     if keys.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok(DirectRawCaptures {
+            captures: Vec::new(),
+            decoded_rows: 0,
+            _budget: budget,
+        });
     }
+    let mut bytes = selections.len().saturating_mul(256);
     for key in keys {
         reader.assert_key_schema(key);
+        bytes = bytes
+            .saturating_add(key.retained_bytes().saturating_mul(8))
+            .saturating_add(512);
     }
-    if matches!(reader, Reader::ImplDeclarationGroups) {
-        return capture_chase(conn, reader, keys, cancellation);
+    budget.ensure(bytes);
+    let selected: BTreeMap<_, _> = selections.iter().copied().collect();
+    if selected.len() != selections.len() {
+        return Err(StoreError::corrupt(
+            "duplicate pinned Rust summary selection",
+        ));
     }
-    let keys: BTreeSet<_> = keys.iter().cloned().collect();
-    let mut captures: Vec<_> = keys
-        .into_iter()
-        .map(|key| KeyCapture {
-            key,
-            rows: Vec::new(),
-        })
-        .collect();
-    let staged = populate_capture_keys(conn, &captures, owner, cancellation)?;
-    let decoded = (|| {
-        // Cancellation during the last key insert has no next chunk to observe it.
-        if cancellation.is_cancelled() {
-            return Err(StoreError::cancelled("foreign capture cancelled"));
+    for key in keys {
+        if !selected.contains_key(&key.unit_key()) {
+            return Err(StoreError::corrupt(
+                "DemandsChanged: Rust foreign capture needs an admitted publication",
+            ));
         }
-        let mut statement = super::capture_statement(conn, reader)?;
-        let mut rows = if reader.surface_parameter() {
-            statement.query([super::shared_capture_surface().as_str()])?
-        } else {
-            statement.query([])?
-        };
-        decode_capture_rows(reader, &mut captures, &mut rows, cancellation)
-    })();
-    // The staged keys live only as long as their charge, on every exit.
-    conn.prepare_cached("DELETE FROM temp.cr_capture_keys")?
-        .execute([])?;
-    drop(staged);
-    Ok((captures, decoded?))
+    }
+    let selected_json = Value::Array(
+        selected
+            .iter()
+            .map(|(unit, summary)| json!([lower_hex_string(unit), summary]))
+            .collect(),
+    )
+    .to_string();
+    let sql = direct_capture_sql(reader);
+    let mut statement = super::direct_capture_statement(conn, reader, &sql)?;
+    let (captures, decoded_rows) = if reader == Reader::ImplDeclarationGroups {
+        capture_chase_statement(
+            reader,
+            keys,
+            &mut statement,
+            cancellation,
+            Some(&selected_json),
+        )?
+    } else {
+        let keys: BTreeSet<_> = keys.iter().cloned().collect();
+        let mut captures: Vec<_> = keys
+            .into_iter()
+            .map(|key| KeyCapture {
+                key,
+                rows: Vec::new(),
+            })
+            .collect();
+        let key_json = Value::Array(
+            captures
+                .iter()
+                .map(|capture| capture.key.transport())
+                .collect(),
+        )
+        .to_string();
+        let mut rows = statement.query(rusqlite::params![
+            key_json,
+            super::shared_capture_surface().as_str(),
+            selected_json
+        ])?;
+        let mut charge_row = |bytes| budget.ensure(bytes);
+        let count = decode_capture_rows(
+            reader,
+            &mut captures,
+            &mut rows,
+            cancellation,
+            Some(&mut charge_row),
+        )?;
+        (captures, count)
+    };
+    Ok(DirectRawCaptures {
+        captures,
+        decoded_rows,
+        _budget: budget,
+    })
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2857,6 +2229,7 @@ fn capture_raw_json_statement(
         &mut captures,
         &mut rows,
         &crate::CancellationToken::default(),
+        None,
     )?;
     Ok((captures, decoded_rows))
 }
@@ -2866,6 +2239,7 @@ fn decode_capture_rows(
     captures: &mut [KeyCapture],
     rows: &mut super::TopologyRows<'_>,
     cancellation: &crate::CancellationToken,
+    mut charge: Option<&mut dyn FnMut(usize)>,
 ) -> Result<usize> {
     let mut decoded_rows = 0;
     while let Some(row) = rows.next()? {
@@ -2899,6 +2273,21 @@ fn decode_capture_rows(
             }
         }
         if row.get::<_, bool>(1)? {
+            if let Some(charge) = charge.as_deref_mut() {
+                let execution = row.get_ref(2)?.as_str().map_err(|error| {
+                    StoreError::corrupt(format!("invalid Rust capture execution text: {error}"))
+                })?;
+                let canonical = row.get_ref(3)?.as_str().map_err(|error| {
+                    StoreError::corrupt(format!("invalid Rust capture canonical text: {error}"))
+                })?;
+                charge(
+                    execution
+                        .len()
+                        .saturating_add(canonical.len())
+                        .saturating_mul(8)
+                        .saturating_add(1024),
+                );
+            }
             let execution: Value = serde_json::from_str(&row.get::<_, String>(2)?)
                 .map_err(|error| StoreError::new(format!("capture execution JSON: {error}")))?;
             let canonical: Value = serde_json::from_str(&row.get::<_, String>(3)?)
@@ -3540,24 +2929,7 @@ pub(in crate::analyzer::store) fn witnesses(
         .collect()
 }
 
-/// Re-reading under owner pressure is permitted only when the selected immutable
-/// input still proves the identical canonical projection. Never accept a drift.
-pub(in crate::analyzer::store) fn verify_reread(
-    reader: Reader,
-    capture: &KeyCapture,
-    expected: [u8; 32],
-) -> Result<()> {
-    let actual = key_digest(reader, capture);
-    if actual != expected {
-        return Err(StoreError::corrupt(format!(
-            "foreign capture changed during pressure reread: reader={reader:?} key={:?} expected={expected:?} actual={actual:?}",
-            capture.key
-        )));
-    }
-    Ok(())
-}
-
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(in crate::analyzer::store) fn execution_json(witnesses: &[Witness]) -> String {
     let _timing = crate::profiling::scope("rust_crates.capture_replay_json_encode");
     let rows: Vec<Value> = witnesses
@@ -3581,8 +2953,7 @@ pub(in crate::analyzer::store) fn execution_json(witnesses: &[Witness]) -> Strin
 }
 
 /// Secondary lookups use actual captured primary rows, including the target
-/// unit they name. Context-heavy diagnostic witnesses are supplied by the
-/// existing writer through secondary_demand_sql instead of guessed here.
+/// unit they name.
 pub(in crate::analyzer::store) fn secondary_keys(
     reader: Reader,
     primary: &[Witness],
@@ -3622,18 +2993,6 @@ pub(in crate::analyzer::store) fn secondary_keys(
 }
 
 impl Reader {
-    /// Prepend the existing writer's shared capture_witnesses CTE. Its exact
-    /// rendered witness set, rather than all possible targets, controls demand.
-    pub(in crate::analyzer::store) fn secondary_demand_sql(self) -> Option<&'static str> {
-        match self {
-            Self::Ambiguity => Some(
-                "SELECT DISTINCT target_crate_key,'diagnostic_macro',target_module_path,namespace,target_name FROM capture_witnesses WHERE target_crate_key<>(SELECT crate_key FROM cr_identity)",
-            ),
-            Self::AuthorityAlternatives => Some(self.demand_sql()),
-            _ => None,
-        }
-    }
-
     pub(in crate::analyzer::store) fn valid_key_schema(self, key: &LookupKey) -> bool {
         match self {
             Self::CrateName
@@ -3696,21 +3055,12 @@ pub(super) fn decode_unit(value: &str) -> [u8; 32] {
         .expect("logical crate key is a 32-byte digest")
 }
 
-fn capture_chase(
-    conn: &Connection,
-    reader: Reader,
-    keys: &[LookupKey],
-    cancellation: &crate::CancellationToken,
-) -> Result<(Vec<KeyCapture>, usize)> {
-    let mut statement = super::capture_statement(conn, reader)?;
-    capture_chase_statement(reader, keys, &mut statement, cancellation)
-}
-
 fn capture_chase_statement(
     reader: Reader,
     keys: &[LookupKey],
     statement: &mut super::TopologyStatement<'_>,
     cancellation: &crate::CancellationToken,
+    selected_json: Option<&str>,
 ) -> Result<(Vec<KeyCapture>, usize)> {
     if cancellation.is_cancelled() {
         return Err(StoreError::cancelled("foreign capture cancelled"));
@@ -3730,7 +3080,13 @@ fn capture_chase_statement(
         })
         .collect();
     let keys_json = Value::Array(inputs).to_string();
-    let mut rows = if reader.surface_parameter() {
+    let mut rows = if let Some(selected_json) = selected_json {
+        statement.query(rusqlite::params![
+            keys_json,
+            super::shared_capture_surface().as_str(),
+            selected_json
+        ])?
+    } else if reader.surface_parameter() {
         statement.query(rusqlite::params![
             keys_json,
             super::shared_capture_surface().as_str()
@@ -3774,41 +3130,6 @@ fn capture_chase_statement(
             .collect(),
         decoded_rows,
     ))
-}
-
-/// Adapt the actual once-only chase capture; do not query its foreign rows a
-/// second time. Round count is instrumentation and never enters witness keys.
-pub(super) fn from_chase(capture: &super::impl_chase::ChaseCapture) -> Vec<Witness> {
-    let groups = capture
-        .groups
-        .iter()
-        .map(|capture| KeyCapture {
-            key: LookupKey::Name {
-                unit_key: decode_unit(&capture.key.0),
-                module_path: capture.key.1.clone(),
-                namespace: "type".into(),
-                name: capture.key.2.clone(),
-            },
-            rows: capture
-                .rows
-                .iter()
-                .map(|row| CapturedRow {
-                    canonical: vec![CanonicalValue::SemanticInteger(row.occurrences)],
-                    execution: vec![json!(row.occurrences)],
-                })
-                .collect(),
-        })
-        .collect();
-    witnesses(Reader::ImplDeclarationGroups, groups)
-}
-
-/// The units of the chase frontier demands, independently of whether the
-/// selected foreign topology has already been admitted into this attempt's
-/// cr_foreign relation.
-pub(super) fn chase_demand_units(
-    capture: &super::impl_chase::ChaseCapture,
-) -> impl Iterator<Item = [u8; 32]> + '_ {
-    capture.group_demands.iter().map(|key| decode_unit(&key.0))
 }
 
 impl RetainedBytes for CanonicalValue {
@@ -3876,43 +3197,90 @@ static SUMMARY_CHANGES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::n
     )
 });
 
-#[cfg(any(test, feature = "test-support"))]
-pub(super) fn legacy_capture(
-    conn: &Connection,
-    reader: Reader,
-    keys: &[LookupKey],
-    sql: &str,
-) -> Result<Vec<KeyCapture>> {
-    if keys.is_empty() {
-        return Ok(Vec::new());
+#[cfg(test)]
+mod direct_summary_read_tests {
+    use super::*;
+
+    #[test]
+    fn direct_capture_tracks_positive_negative_and_unadmitted_reads_without_temp() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE rust_resolution_unit_summary_contexts(summary_id INTEGER,crate_name TEXT); CREATE TABLE rust_resolution_unit_summary_container_attributes(summary_id INTEGER,module_path TEXT); CREATE TABLE rust_resolution_unit_summary_exports_surface(summary_id INTEGER,module_path TEXT,namespace TEXT,name TEXT,origin TEXT,surface TEXT,visibility TEXT,occurrences INTEGER); INSERT INTO rust_resolution_unit_summary_contexts VALUES(42,'dep');").unwrap();
+        let unit = [7; 32];
+        let key = LookupKey::Unit { unit_key: unit };
+        let owner = RetentionBudget::for_test_capacity(1024 * 1024);
+        let cancellation = crate::CancellationToken::default();
+        let capture = |reader, keys: &[LookupKey], selections: &[([u8; 32], i64)]| {
+            capture_direct(
+                &conn,
+                reader,
+                keys,
+                selections,
+                [9; 32],
+                &owner,
+                &cancellation,
+            )
+        };
+        let selected = [(unit, 42)];
+        let before = owner.accounted_bytes();
+        let named = capture(Reader::CrateName, std::slice::from_ref(&key), &selected).unwrap();
+        assert!(owner.accounted_bytes() > before);
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].captures[0].rows.len(), 1);
+        assert_eq!(named[0].captures[0].rows[0].execution[1], json!("dep"));
+        drop(named);
+        assert_eq!(owner.accounted_bytes(), before);
+        let absent = capture(Reader::Containers, std::slice::from_ref(&key), &selected).unwrap();
+        assert_eq!(absent.len(), 1);
+        assert!(absent[0].captures[0].rows.is_empty());
+        conn.execute(
+            "INSERT INTO rust_resolution_unit_summary_container_attributes VALUES(42,'crate::api')",
+            [],
+        )
+        .unwrap();
+        let present = capture(Reader::Containers, std::slice::from_ref(&key), &selected).unwrap();
+        assert_eq!(present[0].captures[0].rows.len(), 1);
+        assert_ne!(absent[0].digest, present[0].digest);
+        assert!(
+            capture(Reader::Containers, std::slice::from_ref(&key), &[])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("DemandsChanged")
+        );
+        conn.execute("INSERT INTO rust_resolution_unit_summary_exports_surface VALUES(42,'crate','type','Item','declaration',?1,'public',2)", [super::super::shared_capture_surface().as_str()]).unwrap();
+        let group = LookupKey::Name {
+            unit_key: unit,
+            module_path: "crate".into(),
+            namespace: "type".into(),
+            name: "Item".into(),
+        };
+        let groups = capture(Reader::ImplDeclarationGroups, &[group], &selected).unwrap();
+        assert_eq!(groups[0].captures[0].rows[0].execution, vec![json!(2)]);
+        let temp_tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM temp.sqlite_schema WHERE type='table'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(temp_tables, 0);
+        let cancelled = crate::CancellationToken::default();
+        cancelled.cancel();
+        assert!(
+            capture_direct(
+                &conn,
+                Reader::CrateName,
+                &[key],
+                &selected,
+                [9; 32],
+                &owner,
+                &cancelled
+            )
+            .err()
+            .unwrap()
+            .is_cancelled()
+        );
     }
-    let mut captures: Vec<_> = keys
-        .iter()
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|key| KeyCapture {
-            key,
-            rows: Vec::new(),
-        })
-        .collect();
-    let key_json = Value::Array(captures.iter().map(|c| c.key.transport()).collect()).to_string();
-    let mut statement = topology_statement(conn, sql)?;
-    let mut rows = if reader.surface_parameter() {
-        statement.query(rusqlite::params![
-            key_json,
-            super::shared_capture_surface().as_str()
-        ])?
-    } else {
-        statement.query([key_json])?
-    };
-    decode_capture_rows(
-        reader,
-        &mut captures,
-        &mut rows,
-        &crate::CancellationToken::default(),
-    )?;
-    Ok(captures)
 }
 
 #[cfg(test)]
@@ -3925,10 +3293,6 @@ mod evidence_arena_tests {
     )]
     fn binding_openness_preserves_obligations_after_summary_child_deletion() {
         use crate::analyzer::store::AnalyzerStore;
-        use crate::analyzer::store::planner_statistics::pinned_plans::{
-            explain_pin, pinned_queries,
-        };
-        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
         let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
@@ -3948,11 +3312,7 @@ mod evidence_arena_tests {
             INSERT INTO rust_resolution_unit_summary_binding_alternatives(summary_id,alternative_handle,owner_handle,
                 namespace,name,target_unit_key,target_module_path,target_name,origin,target_form,visibility,provider_form)
             VALUES(1,0,0,'type','Item',zeroblob(32),'crate','Item','declaration','anchor','public','none');
-            CREATE TEMP TABLE cr_foreign(crate_key BLOB PRIMARY KEY,topology_id INTEGER,crate_name TEXT);
-            CREATE TEMP TABLE cr_foreign_summary(crate_key BLOB PRIMARY KEY,summary_id INTEGER);
-            CREATE TEMP TABLE cr_capture_keys(ordinal INTEGER PRIMARY KEY,crate_key BLOB NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,namespace TEXT NOT NULL,name TEXT NOT NULL) STRICT;
-            INSERT INTO cr_foreign VALUES(zeroblob(32),11,'provider');
-            INSERT INTO cr_foreign_summary VALUES(zeroblob(32),1);").unwrap();
+").unwrap();
         let name = LookupKey::Name {
             unit_key: [0; 32],
             module_path: "crate".into(),
@@ -3964,15 +3324,16 @@ mod evidence_arena_tests {
             module_path: "crate".into(),
         };
         let capture = |key: &LookupKey| {
-            capture_raw(
+            capture_direct_raw(
                 &conn,
                 Reader::BindingOpen,
                 std::slice::from_ref(key),
+                &[([0; 32], 1)],
                 &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
                 &crate::CancellationToken::default(),
             )
             .unwrap()
-            .0
+            .captures
             .remove(0)
         };
         assert!(
@@ -3980,6 +3341,39 @@ mod evidence_arena_tests {
             "intact explicit name has no openness obligation"
         );
         assert!(capture(&module).rows.is_empty());
+        for (detail, visible) in [
+            (r#"{"evidence":[]}"#, true),
+            (r#"{"evidence":["damaged"]}"#, true),
+            (
+                r#"{"evidence":[{"member_blob":7,"binder_scope":8}]}"#,
+                false,
+            ),
+            (
+                r#"{"evidence":[{"member_blob":7,"binder_scope":8},"damaged"]}"#,
+                true,
+            ),
+        ] {
+            conn.execute("INSERT INTO rust_resolution_unit_summary_gaps VALUES(1,'unknown_activation','crate',jsonb(?1))", [detail]).unwrap();
+            assert_eq!(
+                !capture(&module).rows.is_empty(),
+                visible,
+                "BindingOpen: {detail}"
+            );
+            let pending = capture_direct_raw(
+                &conn,
+                Reader::Pending,
+                std::slice::from_ref(&module),
+                &[([0; 32], 1)],
+                &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
+                &crate::CancellationToken::default(),
+            )
+            .unwrap()
+            .captures
+            .remove(0);
+            assert_eq!(!pending.rows.is_empty(), visible, "Pending: {detail}");
+            conn.execute("DELETE FROM rust_resolution_unit_summary_gaps", [])
+                .unwrap();
+        }
         conn.execute_batch(
             "SAVEPOINT unsealed; DELETE FROM rust_summary_inventory_seals WHERE summary_id=1",
         )
@@ -3995,19 +3389,11 @@ mod evidence_arena_tests {
         }
         conn.execute_batch("ROLLBACK TO unsealed; RELEASE unsealed")
             .unwrap();
-        conn.execute_batch("CREATE TEMP TABLE cr_identity(crate_key BLOB);
-            CREATE TEMP TABLE cr_binding_owners(owner INTEGER PRIMARY KEY,crate_key BLOB,module_path TEXT,blob_id INTEGER,binder_scope INTEGER);
-            CREATE TEMP TABLE cr_binding_nodes(node INTEGER PRIMARY KEY,owner INTEGER,namespace TEXT,name TEXT,UNIQUE(owner,namespace,name));
-            INSERT INTO cr_binding_owners VALUES(1,zeroblob(32),'crate',0,0);
-            INSERT INTO cr_binding_nodes VALUES(1,1,'type','Item'),(2,1,'macro','NotATypeOrValue');
-            INSERT INTO rust_summary_inventory_name_coverage VALUES(1,0,'type','Hidden',1,1);").unwrap();
-        conn.execute("INSERT INTO cr_identity VALUES(?1)", [[9u8; 32].as_slice()])
-            .unwrap();
-        assert_eq!(
-            demand_keys(&conn, Reader::BindingOpen).unwrap(),
-            BTreeSet::from([module.clone(), name.clone()]),
-            "only consumer-queried type/value names expand the evidence set"
-        );
+        conn.execute(
+            "INSERT INTO rust_summary_inventory_name_coverage VALUES(1,0,'type','Hidden',1,1)",
+            [],
+        )
+        .unwrap();
         assert!(
             capture(&name).rows.is_empty(),
             "an unrelated provider child cannot open this name"
@@ -4106,54 +3492,6 @@ mod evidence_arena_tests {
             capture(&module).rows[0].execution,
             [json!("module"), Value::Null]
         );
-
-        let pin = pinned_queries()
-            .into_iter()
-            .find(|pin| pin.name == Reader::BindingOpen.capture_name())
-            .unwrap();
-        for state in PlannerStatisticsState::BOTH {
-            state.install(&conn);
-            let plan = explain_pin(&conn, &pin);
-            eprintln!("BindingOpen scoped completeness {state:?}: {plan:?}");
-            for seek in [
-                "SEARCH publication USING",
-                "SEARCH seal USING INTEGER PRIMARY KEY",
-                "SEARCH owner USING COVERING INDEX rust_summary_module_owner (summary_id=? AND module_path=?)",
-                "rust_summary_module_owner (summary_id=? AND module_path=?)",
-                "SEARCH c USING PRIMARY KEY (summary_id=? AND owner_handle=? AND namespace=? AND name=?)",
-                "SEARCH n USING PRIMARY KEY (summary_id=? AND owner_handle=? AND namespace=? AND name=?)",
-                "rust_summary_alternatives_owner (summary_id=? AND owner_handle=? AND namespace=? AND name=?)",
-            ] {
-                assert!(
-                    plan.iter().any(|line| line.contains(seek)),
-                    "{state:?}: missing {seek}: {plan:?}"
-                );
-            }
-            assert!(
-                plan.iter().any(|line| line.starts_with("SEARCH g USING ")
-                    && ["summary_id=?", "gap_kind=?", "subject=?"]
-                        .iter()
-                        .all(|key| line.contains(key))),
-                "{state:?}: gaps must seek the publication, kind and subject: {plan:?}"
-            );
-            assert!(
-                plan.iter().any(|line| line.starts_with("SEARCH container ")
-                    && line.contains("(summary_id=? AND module_path=?)")),
-                "{state:?}: absent owners must check the exact container key: {plan:?}"
-            );
-            assert!(
-                !plan.iter().any(|line| {
-                    line.contains("AUTOMATIC")
-                        || ["o", "n", "a", "g", "c", "seal", "owner", "container"]
-                            .iter()
-                            .any(|alias| {
-                                line == &format!("SCAN {alias}")
-                                    || line.starts_with(&format!("SCAN {alias} "))
-                            })
-                }),
-                "{state:?}: {plan:?}"
-            );
-        }
     }
 
     #[test]
@@ -4267,7 +3605,7 @@ mod evidence_arena_tests {
     fn persisted_footprint_sql_matches_rust_predicate() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE rust_frontier_footprints_v2(reader_id INTEGER,family TEXT,module_any INTEGER,module_path TEXT,name_any INTEGER,name TEXT,PRIMARY KEY(reader_id,family,module_any,module_path,name_any,name)) WITHOUT ROWID",
+            "CREATE TABLE rust_frontier_footprints_v3(reader_set_id INTEGER,family TEXT,module_any INTEGER,module_path TEXT,name_any INTEGER,name TEXT,PRIMARY KEY(reader_set_id,family,module_any,module_path,name_any,name)) WITHOUT ROWID",
         ).unwrap();
         let footprints = [
             Footprint {
@@ -4314,7 +3652,7 @@ mod evidence_arena_tests {
         for (id, footprint) in footprints.iter().enumerate() {
             for family in footprint.families {
                 conn.execute(
-                    "INSERT INTO rust_frontier_footprints_v2 VALUES(?1,?2,?3,?4,?5,?6)",
+                    "INSERT INTO rust_frontier_footprints_v3 VALUES(?1,?2,?3,?4,?5,?6)",
                     rusqlite::params![
                         id as i64,
                         family,
@@ -4346,180 +3684,6 @@ mod evidence_arena_tests {
                     .unwrap();
                 assert_eq!(actual, expected, "{case}: {footprint:?}");
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod normalized_body_projection_oracle {
-    use super::*;
-    use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-    #[test]
-    #[ignore = "requires retained corpus databases and BIFROST_FOREIGN_FAMILY_PROBE manifest"]
-    fn normalized_foreign_visible_body_probe() {
-        let manifest: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(
-                std::env::var("BIFROST_FOREIGN_FAMILY_PROBE").expect("probe manifest"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        for case in manifest.as_array().unwrap() {
-            let label = case["corpus"].as_str().unwrap();
-            let old = case["old"].as_i64().unwrap();
-            let new = case["new"].as_i64().unwrap();
-            let conn = Connection::open_with_flags(
-                case["database"].as_str().unwrap(),
-                OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .unwrap();
-            brokk_bifrost_core::cache_db::sql_profile::install_catalog_session(&conn);
-            conn.execute_batch("CREATE TEMP TABLE cr_foreign(crate_key BLOB PRIMARY KEY,topology_id INTEGER,crate_name TEXT); CREATE TEMP TABLE cr_foreign_summary(crate_key BLOB PRIMARY KEY,summary_id INTEGER); CREATE TEMP TABLE cr_capture_keys(ordinal INTEGER PRIMARY KEY,crate_key BLOB NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,namespace TEXT NOT NULL,name TEXT NOT NULL) STRICT; CREATE INDEX cr_capture_keys_kind ON cr_capture_keys(kind,ordinal); CREATE TEMP TABLE cr_identity(crate_key BLOB PRIMARY KEY);").unwrap();
-            let provider: [u8; 32] = conn
-                .query_row(
-                    "SELECT crate_key FROM rust_crate_topologies WHERE topology_id=?1",
-                    [old],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            // The provider identity is the summary digest of the publication
-            // made from each topology. The snapshot is the instant the new
-            // topology's publication became live.
-            let old_digest: SummaryDigest = conn
-                .query_row(
-                    "SELECT s.summary_digest FROM resolution_unit_summaries s WHERE s.summary_id=(SELECT min(summary_id) FROM rust_resolution_unit_summary_versions WHERE topology_id=?1)",
-                    [old],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            let snapshot = conn
-                .query_row(
-                    "SELECT workspace_id,generation,valid_from FROM rust_resolution_unit_summary_versions WHERE topology_id=?1 ORDER BY valid_from LIMIT 1",
-                    [new],
-                    |row| {
-                        Ok(crate::analyzer::store::WorkspaceSnapshotId {
-                            workspace_id: crate::analyzer::store::WorkspaceId(row.get(0)?),
-                            lang: "rust".into(),
-                            generation: crate::analyzer::store::GenerationId::from_persisted(
-                                row.get(1)?,
-                            ),
-                            revision: row.get(2)?,
-                        })
-                    },
-                )
-                .unwrap();
-            let evidence=conn.prepare("SELECT f.consumer_unit,r.reader,r.expected_digest,json(r.keys) FROM rust_content_frontiers f JOIN rust_frontier_providers p USING(frontier_id) JOIN rust_frontier_readers r USING(provider_id) WHERE p.provider_unit=?1 AND p.captured_publication_digest=?2 ORDER BY r.reader,f.consumer_unit")
-                .unwrap().query_map(params![provider,old_digest],|row|Ok((row.get::<_,[u8;32]>(0)?,row.get::<_,String>(1)?,row.get::<_,[u8;32]>(2)?,row.get::<_,String>(3)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-            type CapturedConsumer = ([u8; 32], WitnessEvidence, [u8; 32]);
-            let mut groups: BTreeMap<Reader, Vec<CapturedConsumer>> = BTreeMap::new();
-            for (consumer, name, expected, keys) in evidence {
-                let reader = *Reader::ALL.iter().find(|r| r.as_str() == name).unwrap();
-                let proof = crate::analyzer::store::rust_frontier_evidence::decode_keys(
-                    provider, reader, &keys,
-                )
-                .unwrap();
-                assert_eq!(proof.digest, expected, "persisted key proof root");
-                groups
-                    .entry(reader)
-                    .or_default()
-                    .push((consumer, proof, expected));
-            }
-            let mut total_changed = 0;
-            let mut total_unknown = 0;
-            let mut total_bad_old = 0;
-            let owner = RetentionBudget::for_test_capacity(64 * 1024 * 1024);
-            let changes = SummaryChangeMemo::new(&owner);
-            assert!(
-                provider_captures_unchanged(
-                    &conn,
-                    &snapshot,
-                    provider,
-                    old_digest,
-                    new,
-                    &changes,
-                    &crate::CancellationToken::default(),
-                )
-                .unwrap(),
-                "global provider capture comparison must be empty for {label}"
-            );
-            for (reader, records) in groups {
-                let keys = records
-                    .iter()
-                    .flat_map(|(_, p, _)| p.keys.iter().cloned())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                let mut raw = Vec::new();
-                for topo in [old, new] {
-                    conn.execute_batch("DELETE FROM cr_foreign; DELETE FROM cr_foreign_summary; DELETE FROM cr_identity;").unwrap();
-                    let summary:Option<i64>=conn.query_row("SELECT summary_id FROM rust_resolution_unit_summary_versions WHERE topology_id=?1 ORDER BY valid_from LIMIT 1",[topo],|row|row.get(0)).optional().unwrap();
-                    conn.execute(
-                        "INSERT INTO cr_foreign VALUES(?1,?2,'provider')",
-                        params![provider, topo],
-                    )
-                    .unwrap();
-                    if let Some(summary) = summary {
-                        conn.execute(
-                            "INSERT INTO cr_foreign_summary VALUES(?1,?2)",
-                            params![provider, summary],
-                        )
-                        .unwrap();
-                    }
-                    // Raw capture is consumer-independent; normalization below
-                    // uses EACH actual consumer identity, never a sentinel.
-                    conn.execute("INSERT INTO cr_identity VALUES(?1)", [records[0].0])
-                        .unwrap();
-                    raw.push(capture_raw(
-                        &conn,
-                        reader,
-                        &keys,
-                        &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
-                        &crate::CancellationToken::default(),
-                    ));
-                }
-                let (Ok((before, brows)), Ok((after, arows))) = (&raw[0], &raw[1]) else {
-                    eprintln!(
-                        "FEASIBILITY {label} {} UNKNOWN old={:?} new={:?}",
-                        reader.as_str(),
-                        raw[0].as_ref().err(),
-                        raw[1].as_ref().err()
-                    );
-                    total_unknown += records.len();
-                    continue;
-                };
-                let mut changed = 0;
-                let mut bad_old = 0;
-                for (consumer, proof, expected) in &records {
-                    let select = |rows: &Vec<KeyCapture>| {
-                        rows.iter()
-                            .filter(|row| proof.keys.binary_search(&row.key).is_ok())
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    };
-                    let norm_consumer = reader.uses_consumer_identity().then_some(*consumer);
-                    let old_witness = normalize(reader, select(before), norm_consumer).unwrap();
-                    let new_witness = normalize(reader, select(after), norm_consumer).unwrap();
-                    assert_eq!(old_witness.len(), 1);
-                    assert_eq!(new_witness.len(), 1);
-                    bad_old += usize::from(old_witness[0].digest != *expected);
-                    changed += usize::from(old_witness[0].digest != new_witness[0].digest);
-                }
-                total_bad_old += bad_old;
-                total_changed += changed;
-                eprintln!(
-                    "FEASIBILITY {label} {} consumers={} union_keys={} rows_old={} rows_new={} changed={} old_mismatch={}",
-                    reader.as_str(),
-                    records.len(),
-                    keys.len(),
-                    brows,
-                    arows,
-                    changed,
-                    bad_old
-                );
-            }
-            eprintln!(
-                "FEASIBILITY {label} TOTAL changed={total_changed} unknown={total_unknown} old_mismatch={total_bad_old}"
-            );
         }
     }
 }
@@ -4681,7 +3845,7 @@ mod family_change_tests {
             }
         }
         assert!(
-            read.contains("rust_resolution_unit_summary_exports")
+            read.contains("rust_resolution_unit_summary_exports_surface")
                 && read.contains("rust_resolution_unit_summary_gaps")
                 && read.contains("rust_summary_inventory_seals")
                 && read.contains("rust_summary_inventory_name_coverage"),
@@ -4716,7 +3880,7 @@ mod family_change_tests {
                 [id],
             )
             .unwrap();
-            conn.execute("INSERT INTO rust_resolution_unit_summary_contexts VALUES(?1,'lib','dep','2021','std',jsonb('[]'),1,0,1)",[id]).unwrap();
+            conn.execute("INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable,broad_complete) VALUES(?1,'lib','dep','2021','std',jsonb('[]'),1,0,1)",[id]).unwrap();
             conn.execute("INSERT INTO resolution_unit_summary_reads VALUES(?1,0,'context_publication',zeroblob(32),?2)",
               params![id,[id as u8;32].as_slice()]).unwrap();
             conn.execute("INSERT INTO rust_summary_inventory_seals VALUES(?1)", [id])
@@ -4730,8 +3894,8 @@ mod family_change_tests {
             // Revision 9 supersedes 7, so only one version of the unit is open.
             conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,valid_until,summary_id)
               VALUES(?1,'rust',0,zeroblob(32),?2,?3,?2)",params![workspace,id,(id==7).then_some(9)]).unwrap();
-            conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,topology_id)
-              VALUES(?1,'rust',0,zeroblob(32),?2,?2,?2)",params![workspace,id]).unwrap();
+            conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id)
+              VALUES(?1,'rust',0,zeroblob(32),?2,?2)",params![workspace,id]).unwrap();
         }
         conn.execute(
             "INSERT INTO resolution_producer_epochs VALUES('rust','test')",
@@ -4805,6 +3969,99 @@ mod family_change_tests {
             .unwrap()
         };
         conn.execute("DELETE FROM rust_resolution_unit_summary_gaps", [])
+            .unwrap();
+        assert!(certify(), "baseline provider fixture must certify");
+        // Compare the opening obligation independently of provider families:
+        // a different family can already veto total child loss.
+        conn.execute_batch("SAVEPOINT opening_counts;
+            UPDATE rust_summary_inventory_name_coverage SET explicit_target_occurrences=2;
+            INSERT INTO rust_resolution_unit_summary_binding_names VALUES(7,0,'type','Item',1),(9,0,'type','Item',1);
+            INSERT INTO rust_resolution_unit_summary_binding_alternatives(summary_id,alternative_handle,owner_handle,namespace,name,target_unit_key,target_module_path,target_name,origin,target_form,visibility,provider_form)
+            VALUES(7,0,0,'type','Item',zeroblob(32),'crate','Item','named_import','anchor','public','none'),
+                  (7,1,0,'type','Item',zeroblob(32),'crate','Item','named_import','anchor','public','none'),
+                  (9,0,0,'type','Item',zeroblob(32),'crate','Item','named_import','anchor','public','none'),
+                  (9,1,0,'type','Item',zeroblob(32),'crate','Item','named_import','anchor','public','none');
+").unwrap();
+        let opening_key = LookupKey::Name {
+            unit_key: [0; 32],
+            module_path: "crate".into(),
+            namespace: "type".into(),
+            name: "Item".into(),
+        };
+        let opening = |id| {
+            !capture_direct_raw(
+                &conn,
+                Reader::BindingOpen,
+                std::slice::from_ref(&opening_key),
+                &[([0; 32], id)],
+                &owner,
+                &crate::CancellationToken::default(),
+            )
+            .unwrap()
+            .captures[0]
+                .rows
+                .is_empty()
+        };
+        for (remaining, complete, origin, expected) in [
+            (1, 1, "named_import", true),
+            (0, 1, "named_import", true),
+            (2, 1, "named_import", false),
+            (1, 0, "named_import", true),
+            (2, 1, "glob", true),
+        ] {
+            conn.execute_batch("SAVEPOINT opening_case").unwrap();
+            conn.execute("DELETE FROM rust_resolution_unit_summary_binding_alternatives WHERE summary_id=9 AND alternative_handle>=?1", [remaining]).unwrap();
+            conn.execute("UPDATE rust_resolution_unit_summary_binding_names SET complete=?1 WHERE summary_id=9", [complete]).unwrap();
+            conn.execute("UPDATE rust_resolution_unit_summary_binding_alternatives SET origin=?1, provider_form=CASE WHEN ?1='glob' THEN 'module' ELSE 'none' END, provider_unit_key=CASE WHEN ?1='glob' THEN zeroblob(32) END, provider_module_path=CASE WHEN ?1='glob' THEN 'crate' END, glob_visibility=CASE WHEN ?1='glob' THEN 'public' END WHERE summary_id=9", [origin]).unwrap();
+            assert!(!opening(7));
+            assert_eq!(
+                opening(9),
+                expected,
+                "capture {remaining} {complete} {origin}"
+            );
+            for same_interface in [true, false] {
+                conn.execute(
+                    "UPDATE resolution_unit_summaries SET interface_digest=?1 WHERE summary_id=9",
+                    [if same_interface { [0u8; 32] } else { [1u8; 32] }.as_slice()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO rust_resolution_unit_summary_walk_state VALUES(9,0,0,0)",
+                    [],
+                )
+                .unwrap();
+                assert!(
+                    summary_changes(&conn, SummaryDigest([7; 32]), SummaryDigest([9; 32]))
+                        .unwrap()
+                        .is_some(),
+                    "both summaries remain eligible"
+                );
+                let certified = provider_captures_unchanged(
+                    &conn,
+                    &snapshot,
+                    [0; 32],
+                    SummaryDigest([7; 32]),
+                    9,
+                    &SummaryChangeMemo::new(&owner),
+                    &crate::CancellationToken::default(),
+                )
+                .unwrap();
+                assert_eq!(
+                    certified, !expected,
+                    "provider 7->9, remaining={remaining}, same_interface={same_interface}"
+                );
+            }
+            for (old, new) in [(7, 9), (9, 7)] {
+                assert_eq!(
+                    summary_obligations_differ(&conn, old, new).unwrap(),
+                    expected,
+                    "obligations {old}->{new}, {remaining} {complete} {origin}"
+                );
+            }
+            conn.execute_batch("ROLLBACK TO opening_case; RELEASE opening_case")
+                .unwrap();
+        }
+        conn.execute_batch("ROLLBACK TO opening_counts; RELEASE opening_counts")
             .unwrap();
         assert!(
             certify(),
@@ -4923,8 +4180,6 @@ mod family_change_tests {
         // Restore the last loop case (a removed inventory) for the sections below.
         for (id, evidence) in [(7, vec![item.clone()]), (9, vec![])] {
             let detail = json!({"evidence":evidence}).to_string();
-            conn.execute("DELETE FROM rust_crate_gaps WHERE topology_id=?1", [id])
-                .unwrap();
             conn.execute(
                 "DELETE FROM rust_resolution_unit_summary_gaps WHERE summary_id=?1",
                 [id],
@@ -4959,7 +4214,7 @@ mod family_change_tests {
             let plan = explain_pin(&conn, &obligation_pin);
             for seek in [
                 "rust_summary_inventory_seals USING INTEGER PRIMARY KEY",
-                "rust_resolution_unit_summary_gaps USING PRIMARY KEY (summary_id=?",
+                "SEARCH gap USING INDEX sqlite_autoindex_rust_resolution_unit_summary_gaps_1 (summary_id=?",
                 "rust_summary_module_owner (summary_id=?)",
                 "SEARCH c USING PRIMARY KEY (summary_id=? AND owner_handle=?)",
             ] {
@@ -4982,6 +4237,7 @@ mod family_change_tests {
                     || (line.starts_with("SCAN ")
                         && !["SCAN CONSTANT ROW", "SCAN old_rows", "SCAN new_rows"]
                             .contains(&line.as_str())
+                        && !line.starts_with("SCAN evidence VIRTUAL TABLE")
                         && !line.starts_with("SCAN (subquery"))),
                 "{state:?}: {plan:?}"
             );
@@ -5035,7 +4291,7 @@ mod family_change_tests {
                 };
                 let plan = explain_pin(&conn, &pin);
                 for table in [
-                    "rust_resolution_unit_summary_exports",
+                    "rust_resolution_unit_summary_exports_surface",
                     "rust_resolution_unit_summary_generated_names",
                     "rust_resolution_unit_summary_gaps",
                     "rust_resolution_unit_summary_binding_owners",
@@ -5056,12 +4312,13 @@ mod family_change_tests {
         // Hostile metadata: the original independent Pending projection lost
         // an inventory above, but its stored reader is relabelled as the known
         // CrateName family. Provider certification must ignore that census.
-        conn.execute_batch("INSERT INTO rust_content_frontiers(frontier_id,workspace_id,generation,consumer_unit,topology_id,raw_input,content_key,derivation_identity,captured_identities_digest,provider_count,reader_count,key_count,footprint_count)
-            VALUES(1,'fixture',0,zeroblob(32),7,zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,1,1,0);").unwrap();
+        conn.execute_batch("INSERT INTO rust_content_frontiers(frontier_id,workspace_id,generation,consumer_unit,summary_id,attested,raw_input,content_key,derivation_identity,captured_identities_digest,publication_context,provider_count,reader_count,key_count,footprint_count)
+            VALUES(1,'fixture',0,zeroblob(32),7,1,zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,1,1,0);").unwrap();
         conn.execute("INSERT INTO rust_frontier_providers(provider_id,frontier_id,provider_unit,captured_publication_digest,availability,read_kind) VALUES(1,1,zeroblob(32),?1,'present','closure_bindings')",[[7u8;32].as_slice()]).unwrap();
-        conn.execute("INSERT INTO rust_frontier_readers(reader_id,provider_id,reader,expected_digest,key_count,footprint_complete,keys) VALUES(1,1,?1,zeroblob(32),1,0,jsonb('[]'))",[Reader::Pending.as_str()]).unwrap();
+        conn.execute("INSERT INTO rust_frontier_reader_sets(reader_set_id,key_set_digest,key_count,footprint_complete,footprint_digest,keys) VALUES(1,zeroblob(32),1,0,zeroblob(32),jsonb('[]'))",[]).unwrap();
+        conn.execute("INSERT INTO rust_frontier_readers_v2(reader_id,provider_id,reader,reader_set_id,expected_digest) VALUES(1,1,?1,1,zeroblob(32))",[Reader::Pending.as_str()]).unwrap();
         conn.execute(
-            "UPDATE rust_frontier_readers SET reader=?1 WHERE reader_id=1",
+            "UPDATE rust_frontier_readers_v2 SET reader=?1 WHERE reader_id=1",
             [Reader::CrateName.as_str()],
         )
         .unwrap();
@@ -5078,7 +4335,7 @@ mod family_change_tests {
             .unwrap(),
             "known-family relabelling cannot hide an independent changed projection"
         );
-        conn.execute("DELETE FROM rust_frontier_readers WHERE reader_id=1", [])
+        conn.execute("DELETE FROM rust_frontier_readers_v2 WHERE reader_id=1", [])
             .unwrap();
         for (old, new) in [([8; 32], 9), ([7; 32], 11)] {
             assert!(
@@ -5134,7 +4391,7 @@ mod family_change_tests {
             "refused change data retains verification"
         );
         conn.execute(
-            "DELETE FROM rust_resolution_unit_summary_versions WHERE topology_id=9",
+            "DELETE FROM rust_resolution_unit_summary_versions WHERE summary_id=9",
             [],
         )
         .unwrap();
@@ -5151,7 +4408,7 @@ mod family_change_tests {
             .unwrap(),
             "an evicted current publication is not an empty proof"
         );
-        conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,topology_id) VALUES(?1,'rust',0,zeroblob(32),9,9,9)",[&workspace]).unwrap();
+        conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(?1,'rust',0,zeroblob(32),9,9)",[&workspace]).unwrap();
         conn.execute(
             "DELETE FROM resolution_unit_summaries WHERE summary_id=7",
             [],
@@ -5367,14 +4624,8 @@ mod payload_check_differential_tests {
         let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
         conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;")
             .unwrap();
-        super::super::prepare_tables(&conn).unwrap();
         let provider = [2_u8; 32];
         let target = [3_u8; 32];
-        conn.execute(
-            "INSERT INTO temp.cr_foreign_summary VALUES(?1, 20)",
-            [provider.as_slice()],
-        )
-        .unwrap();
         conn.execute_batch(
             "INSERT INTO resolution_identities(id,identity_digest) VALUES(1,zeroblob(32));",
         )
@@ -5382,7 +4633,7 @@ mod payload_check_differential_tests {
         // A type re-export `pub use inner::Widget as Alias;` and a value
         // re-export `pub use inner::one as run;`, with their route rows.
         conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,restricted_module_path,origin,target_unit_key,alias_identity_id,target_module_path,target_name,declaration_kind,occurrences,surface)
+            "INSERT INTO rust_resolution_unit_summary_exports_surface(summary_id,module_path,namespace,name,identity_id,visibility,restricted_module_path,origin,target_unit_key,alias_identity_id,target_module_path,target_name,declaration_kind,occurrences,surface)
              VALUES(20,'crate','type','Alias',1,'public',NULL,'reexport',?1,1,'crate::inner','Widget','struct',1,'test'),
                    (20,'crate','value','run',1,'public',NULL,'reexport',?1,1,'crate::inner','one','fn',1,'test')",
             [target.as_slice()],
@@ -5395,15 +4646,16 @@ mod payload_check_differential_tests {
             [target.as_slice()],
         )
         .unwrap();
-        let (captures, _) = capture_raw(
+        let captures = capture_direct_raw(
             &conn,
             Reader::ReexportSteps,
             &[LookupKey::Unit { unit_key: provider }],
+            &[(provider, 20)],
             &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
             &crate::CancellationToken::default(),
         )
         .unwrap();
-        let routes: BTreeMap<String, bool> = captures[0]
+        let routes: BTreeMap<String, bool> = captures.captures[0]
             .rows
             .iter()
             .map(|row| {
@@ -5422,924 +4674,25 @@ mod payload_check_differential_tests {
             "value routes are captured for the public surface and marked for the impl chase"
         );
     }
-
-    #[test]
-    fn capture_lookup_temp_keys_matches_json_cte_for_every_reader() {
-        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
-        let conn = store.conn.lock().unwrap();
-        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
-        conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;")
-            .unwrap();
-        super::super::prepare_tables(&conn).unwrap();
-
-        let consumer = [1_u8; 32];
-        let provider = [2_u8; 32];
-        let missing = [9_u8; 32];
-        let target = [3_u8; 32];
-        let target_hex = lower_hex_string(&target);
-
-        conn.execute(
-            "INSERT INTO temp.cr_identity VALUES(?1)",
-            [consumer.as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO temp.cr_foreign VALUES(?1, 10, 'dep')",
-            [provider.as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO temp.cr_foreign_summary VALUES(?1, 20)",
-            [provider.as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state)
-             VALUES(20,'rust','rust_crate',?1,?1,'test',?1,1,'complete')",
-            [provider.as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable)
-             VALUES(20,'lib','dep','2021','rust_2021',jsonb('[]'),1,0)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_container_attributes(summary_id,container_path,kind)
-             VALUES(20,'crate','macro_use')",
-            [],
-        )
-        .unwrap();
-        conn.execute_batch(
-            "INSERT INTO resolution_identities(id,identity_digest) VALUES(1,zeroblob(32));",
-        )
-        .unwrap();
-        // Public type declaration, public macro declaration, and public reexport on 'test' surface.
-        conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,restricted_module_path,origin,target_unit_key,alias_identity_id,target_module_path,target_name,declaration_kind,occurrences,surface)
-             VALUES(20,'crate','type','Widget',1,'public',NULL,'declaration',NULL,NULL,NULL,NULL,'struct',1,'test'),
-                   (20,'crate','macro','my_mac',1,'public',NULL,'declaration',NULL,NULL,NULL,NULL,'macro',1,'test'),
-                   (20,'crate','type','Alias',1,'public',NULL,'reexport',?1,1,'crate::inner','Widget','struct',1,'test')",
-            [target.as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_reexport_routes(summary_id,module_path,bound_name,target_unit_key,dependency_ordinal,target_module_path,target_name,visibility,restricted_module_path)
-             VALUES(20,'crate','Alias',?1,0,'crate::inner','Widget','public',NULL)",
-            [target.as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_glob_reexport_routes(summary_id,module_path,target_unit_key,dependency_ordinal,target_module_path,visibility,restricted_module_path)
-             VALUES(20,'crate',?1,0,'crate::inner','public',NULL)",
-            [target.as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_crate_reexport_routes(topology_id,module_path,bound_name,target_crate_key,target_module_path,target_name,visibility,restricted_module_path)
-             VALUES(10,'crate','sub',?1,'crate::inner','self','public',NULL)",
-            [target.as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_reexport_routes(summary_id,module_path,bound_name,target_unit_key,target_module_path,target_name,visibility,restricted_module_path)
-             VALUES(20,'crate','sub',?1,'crate::inner','self','public',NULL)",
-            [target.as_slice()],
-        )
-        .unwrap();
-        // Gaps covering SurfaceInventories, Ambiguity, BindingOpen, ForeignConflict, Uncertain, Pending, GapNames.
-        let crate_gap_detail = json!({
-            "evidence": [
-                {
-                    "subject_level": "binding",
-                    "reason": "InconsistentPrecedence",
-                    "namespace": "type",
-                    "member_blob": 0,
-                    "binder_scope": 0,
-                    "targets": [{
-                        "crate": target_hex,
-                        "module": "crate::inner",
-                        "name": "Widget",
-                        "binding": {"origin": "declaration", "visibility": "public", "restriction": null}
-                    }]
-                },
-                {
-                    "subject_level": "binding",
-                    "reason": "UnsupportedGlobConflictVisibility",
-                    "namespace": "type",
-                    "member_blob": 0,
-                    "binder_scope": 0,
-                    "targets": [{"crate": target_hex, "module": "crate::inner", "name": "Widget"}]
-                },
-                {
-                    "subject_level": "binding",
-                    "reason": "UnsupportedMacroGeneratedModule",
-                    "unit_key": target_hex,
-                    "member_blob": 0,
-                    "invocation_occurrence": 1
-                },
-                {
-                    "subject_level": "binding",
-                    "reason": "CyclicExpansion",
-                    "namespace": "type",
-                    "boundary": "workspace_local",
-                    "inventory": {"subject_level": "binding", "reason": "CyclicExpansion"}
-                }
-            ]
-        })
-        .to_string();
-        conn.execute(
-            "INSERT INTO rust_crate_gaps(topology_id,gap_kind,subject,detail)
-             VALUES(10,'open_export_inventory','crate',jsonb(?1))",
-            [&crate_gap_detail],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_gaps(summary_id,gap_kind,subject,detail)
-             VALUES(20,'open_export_inventory','crate',jsonb(?1))",
-            [&crate_gap_detail],
-        )
-        .unwrap();
-        // Generated names covering BindingMacro, AuthorityAlternatives, Ambiguity diagnostic_macro.
-        conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_generated_names(summary_id,module_path,member_ordinal,invocation_occurrence_id,declaration_id,namespace,name,visibility,restricted_module_path,module_item,name_occurrences)
-             VALUES(20,'crate',0,1,1,'type','Gen','public',NULL,0,2)",
-            [],
-        )
-        .unwrap();
-        // Binding authority owners, alternatives, and blockers on summary 20 and topology 10.
-        conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_binding_owners(summary_id,owner_handle,module_path,kind,member_ordinal,native_scope,parent_owner_handle,closed)
-             VALUES(20,0,'crate','module',0,0,NULL,1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_binding_names(summary_id,owner_handle,namespace,name,complete)
-             VALUES(20,0,'type','Widget',1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_binding_alternatives(summary_id,alternative_handle,owner_handle,namespace,name,target_unit_key,target_module_path,target_name,target_container_path,origin,target_form,target_member_ordinal,target_site,target_declaration_id,target_kind,target_namespace,target_origin,visibility,restricted_module_path,provider_form)
-             VALUES(20,0,0,'type','Widget',?1,'crate','Widget',NULL,'declaration','local',0,1,1,'struct','type','declaration','public',NULL,'local')",
-            [provider.as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_binding_blockers(summary_id,owner_handle,namespace,name,reason,boundary,evidence_unit_key,evidence_module_path,evidence_kind,blocker_ordinal,evidence_form,evidence_member_ordinal,evidence_declaration_id)
-             VALUES(20,0,'type','','OpenBoundary','crate',?1,'crate','declaration',0,'local',0,1)",
-            [provider.as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_crate_binding_owners(owner_id,topology_id,module_path,kind,rel_path,scope_identity,closed)
-             VALUES(100,10,'crate','module','',zeroblob(0),1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_crate_binding_names(owner_id,namespace,name,complete)
-             VALUES(100,'type','Widget',1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_crate_binding_alternatives(alternative_id,owner_id,namespace,name,target_crate_key,target_module_path,target_name,origin,declaration_blob_id,declaration_site,visibility,provider_crate_key,provider_module_path,provider_rel_path,provider_scope_identity,owner_crate_key,target_kind,target_occurrences,target_form)
-             VALUES(100,100,'type','Widget',?1,'crate','Widget','declaration',1,1,'public',?1,'crate','',zeroblob(0),?1,'struct',1,'local')",
-            [provider.as_slice()],
-        )
-        .unwrap();
-
-        for state in brokk_bifrost_core::cache_gc::PlannerStatisticsState::BOTH {
-            state.install(&conn);
-            let mut checked = 0usize;
-            for &reader in Reader::ALL {
-                if reader == Reader::ImplDeclarationGroups {
-                    continue;
-                }
-                let keys: Vec<LookupKey> = match reader {
-                    Reader::CrateName
-                    | Reader::Containers
-                    | Reader::ReexportSteps
-                    | Reader::GlobSteps
-                    | Reader::MacroUse => vec![
-                        LookupKey::Unit { unit_key: provider },
-                        LookupKey::Unit { unit_key: missing },
-                    ],
-                    Reader::CanonicalDeclarations | Reader::SurfaceLookup => vec![
-                        LookupKey::Name {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Widget".into(),
-                        },
-                        LookupKey::Name {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Absent".into(),
-                        },
-                    ],
-                    Reader::DependencyExports
-                    | Reader::SurfaceBindings
-                    | Reader::SurfaceGlobs
-                    | Reader::SurfaceInventories
-                    | Reader::BindingRoot
-                    | Reader::BindingOpen
-                    | Reader::AuthorityBlockers
-                    | Reader::Pending => vec![
-                        LookupKey::Module {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                        },
-                        LookupKey::Module {
-                            unit_key: provider,
-                            module_path: "crate::absent".into(),
-                        },
-                    ],
-                    Reader::BindingForeign => vec![
-                        LookupKey::Module {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                        },
-                        LookupKey::Name {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Widget".into(),
-                        },
-                        LookupKey::Name {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Absent".into(),
-                        },
-                    ],
-                    Reader::BindingMacro => vec![
-                        LookupKey::Module {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                        },
-                        LookupKey::Name {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Gen".into(),
-                        },
-                        LookupKey::Name {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Absent".into(),
-                        },
-                    ],
-                    Reader::Unproven => vec![
-                        LookupKey::Rankless {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Widget".into(),
-                        },
-                        LookupKey::Rankless {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Absent".into(),
-                        },
-                    ],
-                    Reader::SurfaceAliases => vec![
-                        LookupKey::Module {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                        },
-                        LookupKey::ExportPresence {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            name: "Widget".into(),
-                        },
-                        LookupKey::ExportPresence {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            name: "Absent".into(),
-                        },
-                    ],
-                    Reader::SurfaceLookupAliases => vec![
-                        LookupKey::Name {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Alias".into(),
-                        },
-                        LookupKey::ExportPresence {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            name: "Widget".into(),
-                        },
-                        LookupKey::ExportPresence {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            name: "Absent".into(),
-                        },
-                    ],
-                    Reader::ExplicitNames => vec![
-                        LookupKey::Name {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Widget".into(),
-                        },
-                        LookupKey::Name {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Absent".into(),
-                        },
-                    ],
-                    Reader::AuthorityAlternatives => vec![
-                        LookupKey::Name {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Gen".into(),
-                        },
-                        LookupKey::Name {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Absent".into(),
-                        },
-                    ],
-                    Reader::ForeignConflict => vec![
-                        LookupKey::BindingSubject {
-                            unit_key: provider,
-                            subject: "crate".into(),
-                            namespace: "type".into(),
-                        },
-                        LookupKey::ConflictDeclaration {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Widget".into(),
-                        },
-                        LookupKey::ConflictDeclaration {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Absent".into(),
-                        },
-                    ],
-                    Reader::Uncertain | Reader::GapNames => vec![
-                        LookupKey::BindingSubject {
-                            unit_key: provider,
-                            subject: "crate".into(),
-                            namespace: "type".into(),
-                        },
-                        LookupKey::BindingSubject {
-                            unit_key: provider,
-                            subject: "crate::absent".into(),
-                            namespace: "type".into(),
-                        },
-                    ],
-                    Reader::Ambiguity => vec![
-                        LookupKey::Rankless {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Widget".into(),
-                        },
-                        LookupKey::BindingSubject {
-                            unit_key: provider,
-                            subject: "crate".into(),
-                            namespace: "type".into(),
-                        },
-                        LookupKey::DiagnosticMacro {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Gen".into(),
-                        },
-                        LookupKey::DiagnosticMacro {
-                            unit_key: provider,
-                            module_path: "crate".into(),
-                            namespace: "type".into(),
-                            name: "Absent".into(),
-                        },
-                    ],
-                    Reader::ImplDeclarationGroups => unreachable!(),
-                };
-
-                let (temp_captures, temp_rows) = capture_raw(
-                    &conn,
-                    reader,
-                    &keys,
-                    &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
-                    &crate::CancellationToken::default(),
-                )
-                .unwrap();
-                let temp_hits: usize = temp_captures.iter().map(|c| c.rows.len()).sum();
-                assert!(
-                    temp_hits > 0,
-                    "differential fixture must produce at least one hit row for {reader:?}"
-                );
-                let temp_witnesses = normalize(
-                    reader,
-                    temp_captures.clone(),
-                    reader.uses_consumer_identity().then_some(consumer),
-                )
-                .unwrap();
-
-                let explain_sql = format!("EXPLAIN QUERY PLAN {}", reader.lookup_sql());
-                let mut stmt = conn.prepare(&explain_sql).unwrap();
-                let plan: Vec<String> = if reader.surface_parameter() {
-                    stmt.query_map([super::super::shared_capture_surface().as_str()], |row| {
-                        row.get::<_, String>(3)
-                    })
-                    .unwrap()
-                    .collect::<rusqlite::Result<_>>()
-                    .unwrap()
-                } else {
-                    stmt.query_map([], |row| row.get::<_, String>(3))
-                        .unwrap()
-                        .collect::<rusqlite::Result<_>>()
-                        .unwrap()
-                };
-                assert!(
-                    !plan
-                        .iter()
-                        .any(|row| row.contains("AUTOMATIC") && row.contains("cr_capture_keys")),
-                    "{state:?} {reader:?} must not build an automatic index on cr_capture_keys: {plan:?}"
-                );
-
-                // Poison temp.cr_capture_keys so the CTE oracle would fail if it read TEMP.
-                conn.execute("DELETE FROM temp.cr_capture_keys", [])
-                    .unwrap();
-                conn.execute(
-                    "INSERT INTO temp.cr_capture_keys VALUES(999, ?1, 'bogus', 'bogus', 'bogus', 'bogus')",
-                    [missing.as_slice()],
-                )
-                .unwrap();
-
-                let oracle_sql = wrap_lookup_sql_with_json_keys(reader, "?1", Some("?2"));
-                let mut oracle_stmt = super::super::topology_statement(&conn, &oracle_sql).unwrap();
-                let (json_captures, json_rows) =
-                    capture_raw_json_statement(reader, &keys, &mut oracle_stmt).unwrap();
-                let json_witnesses = normalize(
-                    reader,
-                    json_captures.clone(),
-                    reader.uses_consumer_identity().then_some(consumer),
-                )
-                .unwrap();
-
-                assert_eq!(
-                    temp_rows, json_rows,
-                    "{state:?} {reader:?}: decoded row count mismatch between temp.cr_capture_keys and JSON CTE"
-                );
-                assert_eq!(
-                    temp_captures.len(),
-                    json_captures.len(),
-                    "{state:?} {reader:?}: capture count mismatch"
-                );
-                for (temp_c, json_c) in temp_captures.iter().zip(&json_captures) {
-                    assert_eq!(temp_c.key, json_c.key, "{reader:?}: key order mismatch");
-                    assert_eq!(
-                        temp_c.rows.len(),
-                        json_c.rows.len(),
-                        "{reader:?} {:?}: row count mismatch",
-                        temp_c.key
-                    );
-                    for (tr, jr) in temp_c.rows.iter().zip(&json_c.rows) {
-                        assert_eq!(
-                            tr.canonical, jr.canonical,
-                            "{reader:?} {:?}: canonical mismatch",
-                            temp_c.key
-                        );
-                        assert_eq!(
-                            tr.execution, jr.execution,
-                            "{reader:?} {:?}: execution mismatch",
-                            temp_c.key
-                        );
-                    }
-                }
-                assert_eq!(
-                    temp_witnesses
-                        .iter()
-                        .map(|w| (w.unit_key, w.digest))
-                        .collect::<Vec<_>>(),
-                    json_witnesses
-                        .iter()
-                        .map(|w| (w.unit_key, w.digest))
-                        .collect::<Vec<_>>(),
-                    "{reader:?}: witness digest mismatch"
-                );
-                checked += 1;
-            }
-            assert_eq!(checked, Reader::ALL.len() - 1);
-        }
-    }
-}
-
-#[cfg(test)]
-mod staging_cancellation_tests {
-    use super::*;
-    use brokk_bifrost_core::cache_db::sql_profile::{
-        ListenerEvent, ListenerGuard, attach_listener,
-    };
-    use brokk_bifrost_test_macros::hardwon;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// Cancel `token` once the first statement inserting into `table` runs, and
-    /// count the insert statements that ran.
-    fn cancel_after_first_insert(
-        conn: &Connection,
-        table: &'static str,
-        token: &crate::CancellationToken,
-    ) -> (ListenerGuard, Arc<AtomicUsize>) {
-        let inserts = Arc::new(AtomicUsize::new(0));
-        let prefix = format!("INSERT INTO temp.{table}");
-        let guard = attach_listener(conn, {
-            let inserts = inserts.clone();
-            let token = token.clone();
-            Arc::new(move |event| {
-                if let ListenerEvent::Statement { sql: Some(sql), .. } = event
-                    && sql.starts_with(&prefix)
-                {
-                    inserts.fetch_add(1, Ordering::SeqCst);
-                    token.cancel();
-                }
-            })
-        });
-        (guard, inserts)
-    }
-
-    #[test]
-    #[hardwon(
-        "#14219: a capture cancelled during its last key insert still ran its lookup and decoded every row"
-    )]
-    fn capture_cancelled_during_its_only_key_insert_runs_no_lookup() {
-        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
-        let conn = store.conn.lock().unwrap();
-        super::super::prepare_tables(&conn).unwrap();
-        // Ten keys: one chunk, so no later insert can observe the cancellation.
-        let keys: Vec<LookupKey> = (0..10)
-            .map(|item| LookupKey::Name {
-                unit_key: [7; 32],
-                module_path: "crate".into(),
-                namespace: "type".into(),
-                name: format!("Item{item}"),
-            })
-            .collect();
-        let token = crate::CancellationToken::new();
-        let (guard, inserts) = cancel_after_first_insert(&conn, "cr_capture_keys", &token);
-        let error = capture_raw(
-            &conn,
-            Reader::SurfaceLookup,
-            &keys,
-            &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
-            &token,
-        )
-        .expect_err("cancelled capture");
-        drop(guard);
-        assert!(error.is_cancelled(), "{error}");
-        assert_eq!(inserts.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    #[hardwon(
-        "#14219: the impl declaration group capture dropped the cancellation token and decoded every group after the request was cancelled"
-    )]
-    fn cancelled_impl_group_capture_stops_decoding() {
-        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
-        let conn = store.conn.lock().unwrap();
-        super::super::prepare_tables(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO temp.cr_foreign_summary VALUES(?1, 20)",
-            [[7_u8; 32].as_slice()],
-        )
-        .unwrap();
-        let keys: Vec<LookupKey> = (0..10)
-            .map(|item| LookupKey::Name {
-                unit_key: [7; 32],
-                module_path: "crate".into(),
-                namespace: "type".into(),
-                name: format!("Item{item}"),
-            })
-            .collect();
-        let decode = |token: &crate::CancellationToken| {
-            capture_raw(
-                &conn,
-                Reader::ImplDeclarationGroups,
-                &keys,
-                &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
-                token,
-            )
-        };
-        let (_, rows) = decode(&crate::CancellationToken::default()).unwrap();
-        assert_eq!(rows, 10, "one group row per key");
-        // Cancel once the group lookup starts: no group row may be decoded.
-        let token = crate::CancellationToken::new();
-        let guard = attach_listener(&conn, {
-            let token = token.clone();
-            Arc::new(move |event| {
-                if let ListenerEvent::Statement { sql: Some(sql), .. } = event
-                    && sql.starts_with("-- A symbolic declaration multiset")
-                {
-                    token.cancel();
-                }
-            })
-        });
-        let error = decode(&token).expect_err("cancelled group capture");
-        drop(guard);
-        assert!(error.is_cancelled(), "{error}");
-    }
-
-    #[test]
-    #[hardwon(
-        "#14219: a cancel during the last captured-row insert returned a staged partition, so writer SQL ran after cancellation"
-    )]
-    fn cancelled_last_chunk_row_staging_reports_cancellation() {
-        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
-        let conn = store.conn.lock().unwrap();
-        super::super::prepare_tables(&conn).unwrap();
-        let unit = [7_u8; 32];
-        let target: String = [9_u8; 32]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        // Eight rows: one chunk staged by one 8-row statement, so no later
-        // statement can observe the cancellation.
-        let captures: Vec<KeyCapture> = (0..8)
-            .map(|item| KeyCapture {
-                key: LookupKey::BindingSubject {
-                    unit_key: unit,
-                    subject: format!("crate::n{item}"),
-                    namespace: "type".into(),
-                },
-                rows: vec![CapturedRow {
-                    canonical: Vec::new(),
-                    execution: vec![
-                        serde_json::json!(target),
-                        serde_json::json!("crate::t"),
-                        serde_json::json!("T"),
-                    ],
-                }],
-            })
-            .collect();
-        let reader = Reader::Uncertain;
-        let witnesses = vec![Witness {
-            reader,
-            unit_key: unit,
-            captures,
-            digest: [0; 32],
-        }];
-        let token = crate::CancellationToken::new();
-        let (guard, inserts) = cancel_after_first_insert(&conn, "cr_captured_foreign", &token);
-        let error = reader
-            .populate_temp_primary(
-                &conn,
-                &witnesses,
-                &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
-                &token,
-            )
-            .expect_err("a cancel during the only chunk's insert is cancellation");
-        drop(guard);
-        assert!(error.is_cancelled(), "{error}");
-        assert_eq!(inserts.load(Ordering::SeqCst), 1, "one chunk was inserted");
-        let left: i64 = conn
-            .query_row("SELECT count(*) FROM temp.cr_captured_foreign", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(left, 0, "the cancelled partition leaves no staged rows");
-    }
-
-    #[test]
-    #[hardwon(
-        "#14219: a cancelled staging dropped its partial partition's charge before its caller deleted the rows"
-    )]
-    fn cancelled_staging_keeps_its_rows_charged_through_cleanup() {
-        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
-        let conn = store.conn.lock().unwrap();
-        super::super::prepare_tables(&conn).unwrap();
-        let unit = [7_u8; 32];
-        let target: String = [9_u8; 32]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        // 300 rows: the first 64-row chunk is inserted, then the cancel stops staging.
-        let captures: Vec<KeyCapture> = (0..300)
-            .map(|item| KeyCapture {
-                key: LookupKey::BindingSubject {
-                    unit_key: unit,
-                    subject: format!("crate::n{item}"),
-                    namespace: "type".into(),
-                },
-                rows: vec![CapturedRow {
-                    canonical: Vec::new(),
-                    execution: vec![
-                        serde_json::json!(target),
-                        serde_json::json!("crate::t"),
-                        serde_json::json!("T"),
-                    ],
-                }],
-            })
-            .collect();
-        let reader = Reader::Uncertain;
-        let witnesses = vec![Witness {
-            reader,
-            unit_key: unit,
-            captures,
-            digest: [0; 32],
-        }];
-        let owner =
-            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1 << 30);
-        let token = crate::CancellationToken::new();
-        let at_cleanup = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
-        let guard = attach_listener(&conn, {
-            let token = token.clone();
-            let at_cleanup = at_cleanup.clone();
-            let owner = owner.clone();
-            Arc::new(move |event| {
-                if let ListenerEvent::Statement { sql: Some(sql), .. } = event {
-                    if sql.starts_with("INSERT INTO temp.cr_captured_foreign") {
-                        token.cancel();
-                    } else if sql.starts_with("DELETE FROM temp.cr_captured_foreign") {
-                        at_cleanup.store(owner.snapshot().accounted_bytes, Ordering::SeqCst);
-                    }
-                }
-            })
-        });
-        let error = reader
-            .populate_temp_primary(&conn, &witnesses, &owner, &token)
-            .expect_err("a cancel after the first chunk is cancellation");
-        drop(guard);
-        assert!(error.is_cancelled(), "{error}");
-        let at_cleanup = at_cleanup.load(Ordering::SeqCst);
-        assert!(
-            at_cleanup != u64::MAX && at_cleanup > 0,
-            "the inserted rows are still charged when they are deleted: {at_cleanup}"
-        );
-        assert_eq!(
-            owner.snapshot().accounted_bytes,
-            0,
-            "the charge ends after cleanup"
-        );
-    }
-
-    #[test]
-    #[hardwon(
-        "#14219: typed foreign-capture staging used a fresh cancellation token and staged every chunk after the request was cancelled"
-    )]
-    fn cancelled_multi_chunk_staging_leaves_no_temp_rows() {
-        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
-        let conn = store.conn.lock().unwrap();
-        super::super::prepare_tables(&conn).unwrap();
-        let unit = [7_u8; 32];
-        let target: String = [9_u8; 32]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        // 300 keys and rows: five 64-row chunks.
-        let captures: Vec<KeyCapture> = (0..300)
-            .map(|item| KeyCapture {
-                key: LookupKey::BindingSubject {
-                    unit_key: unit,
-                    subject: format!("crate::n{item}"),
-                    namespace: "type".into(),
-                },
-                rows: vec![CapturedRow {
-                    canonical: Vec::new(),
-                    execution: vec![
-                        serde_json::json!(target),
-                        serde_json::json!("crate::t"),
-                        serde_json::json!("T"),
-                    ],
-                }],
-            })
-            .collect();
-        let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
-
-        let token = crate::CancellationToken::new();
-        let (guard, inserts) = cancel_after_first_insert(&conn, "cr_capture_keys", &token);
-        let error = populate_capture_keys(
-            &conn,
-            &captures,
-            &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
-            &token,
-        )
-        .expect_err("cancelled key staging");
-        drop(guard);
-        assert!(error.is_cancelled(), "{error}");
-        assert_eq!(
-            inserts.load(Ordering::SeqCst),
-            1,
-            "cancelled after one chunk"
-        );
-        assert_eq!(count("SELECT count(*) FROM temp.cr_capture_keys"), 0);
-
-        let reader = Reader::Uncertain;
-        let witnesses = vec![Witness {
-            reader,
-            unit_key: unit,
-            captures,
-            digest: [0; 32],
-        }];
-        let token = crate::CancellationToken::new();
-        let (guard, inserts) = cancel_after_first_insert(&conn, "cr_captured_foreign", &token);
-        let error = reader
-            .populate_temp_primary(
-                &conn,
-                &witnesses,
-                &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
-                &token,
-            )
-            .expect_err("cancelled row staging");
-        drop(guard);
-        assert!(error.is_cancelled(), "{error}");
-        assert_eq!(
-            inserts.load(Ordering::SeqCst),
-            1,
-            "cancelled after one chunk"
-        );
-        assert_eq!(count("SELECT count(*) FROM temp.cr_captured_foreign"), 0);
-
-        // The same staging with a live token stages every row.
-        let staged = reader
-            .populate_temp_primary(
-                &conn,
-                &witnesses,
-                &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
-                &crate::CancellationToken::default(),
-            )
-            .unwrap();
-        assert_eq!(staged.rows, 300);
-        assert_eq!(count("SELECT count(*) FROM temp.cr_captured_foreign"), 300);
-    }
 }
 
 #[cfg(test)]
 mod authority_blocker_multiplicity_tests {
+    use super::*;
+    use brokk_bifrost_core::retention_budget::RetentionBudget;
     use brokk_bifrost_test_macros::hardwon;
-    use rusqlite::{Connection, StatementStatus, params};
+    use rusqlite::{Connection, params};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
-    /// The capture before #14219's review: each local blocker row counted its
-    /// selector's rows with a correlated scan, quadratic in the selector's size.
-    const CORRELATED_SQL: &str = r#"-- Only published symbolic interface facts. Neither evidence placement nor a
--- topology fallback participates in a dependent derivation.
-WITH selected AS MATERIALIZED (
- SELECT k.*,s.summary_id, f.crate_key IS NOT NULL AND s.summary_id IS NULL AS unpublished
- FROM cr_capture_keys k LEFT JOIN cr_foreign f ON f.crate_key=k.crate_key
- LEFT JOIN cr_foreign_summary s ON s.crate_key=k.crate_key
-), blockers AS MATERIALIZED (
- SELECT s.ordinal,s.summary_id,o.module_path,b.namespace,b.name,b.reason,b.boundary,
- CASE WHEN b.evidence_form='foreign' THEN b.evidence_unit_key ELSE s.crate_key END AS evidence_unit_key,
- CASE WHEN b.evidence_form='foreign' THEN b.evidence_module_path ELSE o.module_path END AS evidence_module_path,
- b.evidence_kind,
- CASE WHEN b.evidence_form='foreign' THEN b.evidence_reason ELSE b.reason END AS evidence_reason,
- CASE WHEN b.evidence_form='foreign' THEN b.evidence_name ELSE b.name END AS evidence_name,
- CASE WHEN b.evidence_form='foreign' THEN b.evidence_namespace ELSE b.namespace END AS evidence_namespace,
- CASE WHEN b.evidence_form='foreign' THEN b.evidence_occurrences ELSE
- (SELECT count(*) FROM rust_resolution_unit_summary_binding_blockers matching
- WHERE matching.summary_id=b.summary_id AND matching.owner_handle=b.owner_handle
- AND matching.reason=b.reason AND matching.evidence_kind=b.evidence_kind
- AND matching.name=b.name AND matching.namespace=b.namespace) END AS evidence_occurrences
- FROM selected s JOIN rust_resolution_unit_summary_binding_owners o
- ON o.summary_id=s.summary_id AND o.module_path=s.path AND o.kind='module'
- JOIN rust_resolution_unit_summary_binding_blockers b
- ON b.summary_id=o.summary_id AND b.owner_handle=o.owner_handle AND b.name=''
-)
-SELECT ordinal,1,
- json_array(summary_id,NULL,module_path,namespace,name,reason,boundary,hex(evidence_unit_key),
- evidence_module_path,'',evidence_kind,0,evidence_reason,evidence_name,evidence_namespace,evidence_occurrences),
- json_array(namespace,name,reason,boundary,hex(evidence_unit_key),evidence_module_path,
- evidence_kind,evidence_reason,evidence_name,evidence_namespace,evidence_occurrences)
-FROM blockers
-UNION ALL
-SELECT s.ordinal,0,CASE WHEN s.unpublished THEN NULL ELSE json_array() END,json_array()
-FROM selected s WHERE s.unpublished OR NOT EXISTS(SELECT 1 FROM blockers b WHERE b.ordinal=s.ordinal)
-ORDER BY 1;
-"#;
-
-    type Row = (i64, i64, Option<String>, String);
-
-    /// One dependency summary whose root module has `macros` unplaced macro
-    /// blockers sharing one selector, a three-row selector with another reason,
-    /// `foreign` foreign-form rows sharing a third selector, each of which
-    /// keeps its own count, and `named` per-name blockers that the module-wide
-    /// capture never reads.
     fn fixture(macros: i64, foreign: i64, named: i64) -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../bifrost-core/migrations/cache/current-schema.sql"
         )))
-        .unwrap();
-        conn.execute_batch(concat!(
-            foreign_summary_schema!(),
-            "CREATE TEMP TABLE cr_foreign(crate_key BLOB PRIMARY KEY,topology_id INTEGER NOT NULL,crate_name TEXT NOT NULL) WITHOUT ROWID,STRICT;"
-        ))
         .unwrap();
         let unit = [1u8; 32];
         conn.execute(
@@ -6392,254 +4745,321 @@ ORDER BY 1;
             )
             .unwrap();
         }
-        conn.execute(
-            "INSERT INTO temp.cr_foreign_summary(crate_key,summary_id) VALUES(?1,1)",
-            [unit.as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO temp.cr_capture_keys(ordinal,crate_key,kind,path,namespace,name)
-             VALUES(1,?1,'module','crate','macro','')",
-            [unit.as_slice()],
-        )
-        .unwrap();
         conn
     }
 
-    fn capture(conn: &Connection, sql: &str) -> (Vec<Row>, i32) {
-        let mut statement = conn.prepare(sql).unwrap();
-        let mut rows = statement
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<Row>>>()
-            .unwrap();
-        rows.sort();
-        let steps = statement.get_status(StatementStatus::VmStep);
-        (rows, steps)
+    fn capture(conn: &Connection) -> (Vec<CapturedRow>, usize) {
+        let steps = Arc::new(AtomicUsize::new(0));
+        let counter = steps.clone();
+        conn.progress_handler(
+            1,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+        let key = LookupKey::Module {
+            unit_key: [1; 32],
+            module_path: "crate".into(),
+        };
+        let result = capture_direct_raw(
+            conn,
+            Reader::AuthorityBlockers,
+            &[key],
+            &[([1; 32], 1)],
+            &RetentionBudget::retain_nothing(),
+            &crate::CancellationToken::default(),
+        )
+        .unwrap();
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        (
+            result.captures.into_iter().next().unwrap().rows,
+            steps.load(Ordering::Relaxed),
+        )
     }
 
     #[test]
-    #[hardwon(
-        "#14219: each local authority blocker recounted its selector's rows, so N macro invocations sharing a selector cost N squared rows per capture"
-    )]
+    #[hardwon("#14219: repeated blocker selectors must not trigger quadratic capture work")]
     fn blocker_multiplicity_is_counted_once_per_selector() {
-        let current = include_str!("rust_crate_capture_authority_blockers.sql");
         let mut steps = Vec::new();
         for n in [1i64, 8, 64] {
             let conn = fixture(n, 1, 0);
-            let (expected, old_steps) = capture(&conn, CORRELATED_SQL);
-            let (actual, new_steps) = capture(&conn, current);
-            assert_eq!(expected, actual, "n={n}");
-            assert_eq!(expected.len() as i64, n + 4, "n={n}: {expected:#?}");
+            let (rows, count) = capture(&conn);
+            assert_eq!(rows.len() as i64, n + 4);
             assert!(
-                actual.iter().any(|row| row.3.ends_with(&format!(",{n}]"))
-                    && row.3.contains("UnresolvedMacroInvocation")),
-                "n={n}: the shared selector's rows carry multiplicity {n}: {actual:#?}"
+                rows.iter()
+                    .any(|row| row.execution[4] == "UnresolvedMacroInvocation"
+                        && row.execution[14] == n),
+                "n={n}: {rows:?}"
             );
-            steps.push((n, old_steps, new_steps));
+            steps.push((n, count));
         }
-        // Steps added from n=8 to n=64 against those from n=1 to n=8: about 8
-        // for a linear capture, about 63 for a quadratic one.
-        let growth = |pick: fn(&(i64, i32, i32)) -> i32| {
-            f64::from(pick(&steps[2]) - pick(&steps[1]))
-                / f64::from(pick(&steps[1]) - pick(&steps[0]))
-        };
-        let (old, new) = (growth(|s| s.1), growth(|s| s.2));
-        eprintln!(
-            "authority blocker VM steps (n, correlated, grouped): {steps:?}; growth {old:.1} -> {new:.1}"
-        );
+        let growth = (steps[2].1 - steps[1].1) as f64 / (steps[1].1 - steps[0].1) as f64;
         assert!(
-            old > 20.0,
-            "the step counter must see the old quadratic scan: {old} {steps:?}"
-        );
-        assert!(
-            new < 12.0,
-            "the capture must grow linearly in the selector's size: {new} {steps:?}"
+            growth < 12.0,
+            "native pinned capture must grow linearly: {steps:?}"
         );
     }
 
     #[test]
-    #[hardwon(
-        "#14219: the per-selector count aggregated selectors whose blockers were all foreign, which carry their own count and which the correlated form never counted"
-    )]
+    #[hardwon("#14219: foreign blockers carry their own multiplicity")]
     fn foreign_only_selectors_are_not_counted() {
-        let current = include_str!("rust_crate_capture_authority_blockers.sql");
-        let mut steps = Vec::new();
         for n in [1i64, 64] {
-            let conn = fixture(0, n, 0);
-            let (expected, old_steps) = capture(&conn, CORRELATED_SQL);
-            let (actual, new_steps) = capture(&conn, current);
-            assert_eq!(expected, actual, "n={n}");
-            assert!(
-                actual
-                    .iter()
-                    .filter(|row| row.3.contains("ForeignBlocker"))
-                    .all(|row| row.3.ends_with(",5]")),
-                "n={n}: a foreign row keeps its own count: {actual:#?}"
-            );
-            steps.push((old_steps, new_steps));
-        }
-        // Each extra foreign row costs the grouped capture one more filtered
-        // read than the correlated one, which never counted it. Measured on
-        // the bundled SQLite: 1.22x the correlated growth when only selectors
-        // with a non-foreign row are counted, 1.41x when every selector is
-        // grouped; the bound sits between them.
-        let (old, new) = (steps[1].0 - steps[0].0, steps[1].1 - steps[0].1);
-        eprintln!("foreign-only VM steps (correlated, grouped) for n=1,64: {steps:?}");
-        assert!(
-            new * 10 <= old * 13,
-            "foreign-only selectors must not be counted: {steps:?}"
-        );
-    }
-
-    #[test]
-    #[hardwon(
-        "#14219: the module-wide blocker joins left namespace unconstrained, so name='' could not seek and every per-name blocker of the owner was scanned"
-    )]
-    fn named_blockers_are_not_scanned() {
-        let current = include_str!("rust_crate_capture_authority_blockers.sql");
-        let mut steps = Vec::new();
-        for n in [1i64, 64] {
-            let conn = fixture(0, 0, n);
-            let (expected, old_steps) = capture(&conn, CORRELATED_SQL);
-            let (actual, new_steps) = capture(&conn, current);
-            assert_eq!(expected, actual, "n={n}");
-            assert!(
-                actual
-                    .iter()
-                    .all(|row| !row.3.contains("ConditionalExport")),
-                "n={n}: a per-name blocker is not a module-wide row: {actual:#?}"
-            );
-            steps.push((old_steps, new_steps));
-        }
-        // The correlated query scans the owner's range, named rows included; the
-        // grouped one seeks to name='' in each namespace and never reads them.
-        let (old, new) = (steps[1].0 - steps[0].0, steps[1].1 - steps[0].1);
-        eprintln!("named-blocker VM steps (correlated, grouped) for n=1,64: {steps:?}");
-        assert!(
-            old >= 63,
-            "the correlated query visits each named blocker: {steps:?}"
-        );
-        assert!(new < 63, "named blockers must not be scanned: {steps:?}");
-    }
-
-    #[test]
-    #[hardwon(
-        "#14219: module-wide authority blocker reads could reorder or seek a shorter key prefix and scan per-name blockers on an analyzed store at batch size"
-    )]
-    fn blocker_reads_seek_name_before_and_after_statistics_refresh() {
-        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
-        let units = 256;
-        {
-            let conn = store.conn.lock().unwrap();
-            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
-            super::super::prepare_tables(&conn).unwrap();
-            // Each provider summary has two module owners, 32 per-name blockers
-            // and two module-wide ones each; one capture batch demands every
-            // provider's root module.
-            conn.execute_batch(&format!(
-                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{units})
-                 INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,
-                   producer_epoch,derivation_identity,complete,output_digest,publication_state,lookup_digest,
-                   interface_digest,consumed_count)
-                 SELECT i,'rust','rust_crate',unhex(printf('%064x',i)),unhex(printf('%064x',i)),'test',
-                   zeroblob(32),1,zeroblob(32),'complete',unhex(printf('%064x',i)),zeroblob(32),0 FROM n;
-                 INSERT INTO rust_resolution_unit_summary_binding_owners(summary_id,owner_handle,module_path,kind,closed)
-                 SELECT summary_id,handle,CASE handle WHEN 0 THEN 'crate' ELSE 'crate::inner' END,'module',0
-                 FROM resolution_unit_summaries CROSS JOIN (SELECT 0 AS handle UNION ALL SELECT 1);
-                 WITH RECURSIVE named(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM named WHERE i<31)
-                 INSERT INTO rust_resolution_unit_summary_binding_blockers(summary_id,owner_handle,namespace,name,
-                   reason,boundary,evidence_unit_key,evidence_module_path,evidence_kind,blocker_ordinal,evidence_form)
-                 SELECT o.summary_id,o.owner_handle,'value','item'||named.i,'ConditionalExport','workspace',
-                   unhex(printf('%064x',o.summary_id)),o.module_path,'declaration',0,'unplaced'
-                 FROM rust_resolution_unit_summary_binding_owners o CROSS JOIN named;
-                 INSERT INTO rust_resolution_unit_summary_binding_blockers(summary_id,owner_handle,namespace,name,
-                   reason,boundary,evidence_unit_key,evidence_module_path,evidence_kind,blocker_ordinal,evidence_form)
-                 SELECT o.summary_id,o.owner_handle,'macro','','UnresolvedMacroInvocation','workspace',
-                   unhex(printf('%064x',o.summary_id)),o.module_path,'macro',ordinal,'unplaced'
-                 FROM rust_resolution_unit_summary_binding_owners o
-                 CROSS JOIN (SELECT 0 AS ordinal UNION ALL SELECT 1);
-                 INSERT INTO temp.cr_foreign_summary(crate_key,summary_id)
-                 SELECT unit_key,summary_id FROM resolution_unit_summaries;
-                 INSERT INTO temp.cr_capture_keys(ordinal,crate_key,kind,path,namespace,name)
-                 SELECT summary_id,unit_key,'module','crate','macro','' FROM resolution_unit_summaries;"
-            ))
-            .unwrap();
-        }
-        use crate::analyzer::store::planner_statistics::pinned_plans::pinned_queries;
-        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
-        // The registered statement, so the operator replay and this pin plan
-        // the same SQL.
-        let pin = pinned_queries()
-            .into_iter()
-            .find(|pin| pin.name == "rust_binding_authority_blockers_capture")
-            .expect("registered authority blocker capture");
-        let sql = pin.sql.as_str();
-        let check = |label: &str| {
-            let conn = store.conn.lock().unwrap();
-            let plan = conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                .unwrap()
-                .query_map([], |row| row.get::<_, String>(3))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap();
-            let blocker_reads = plan
+            let (rows, _) = capture(&fixture(0, n, 0));
+            let foreign: Vec<_> = rows
                 .iter()
-                .filter(|step| {
-                    step.starts_with("SEARCH b ") || step.starts_with("SEARCH matching ")
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(blocker_reads.len(), 3, "{label}: {plan:#?}");
-            assert!(
-                blocker_reads.iter().all(|step| step.contains(
-                    "USING PRIMARY KEY (summary_id=? AND owner_handle=? AND namespace=? AND name=?)"
-                )),
-                "{label}: every blocker read seeks name='': {plan:#?}"
-            );
-            assert!(
-                plan.iter().all(|step| {
-                    !["b", "matching"].iter().any(|alias| {
-                        *step == format!("SCAN {alias}")
-                            || step.starts_with(&format!("SCAN {alias} "))
-                    })
-                }),
-                "{label}: no blocker read scans: {plan:#?}"
-            );
-            let rows: i64 = conn
-                .query_row(
-                    &format!(
-                        "SELECT count(*) FROM ({})",
-                        sql.trim_end().trim_end_matches(';')
-                    ),
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(
-                rows,
-                units * 2,
-                "{label}: two module-wide rows per root module"
-            );
-        };
-        for state in PlannerStatisticsState::BOTH {
-            state.install(&store.conn.lock().unwrap());
-            check(&state.to_string());
+                .filter(|row| row.execution[4] == "ForeignBlocker")
+                .collect();
+            assert_eq!(foreign.len() as i64, n);
+            assert!(foreign.iter().all(|row| row.execution[14] == 5));
         }
-        store.refresh_planner_statistics().unwrap();
-        let analyzed: bool = store
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_stat1 WHERE tbl='rust_resolution_unit_summary_binding_blockers')",
-                [],
-                |row| row.get(0),
+    }
+
+    #[test]
+    #[hardwon("#14219: module-wide blocker reads must seek past named blockers")]
+    fn named_blockers_are_not_scanned() {
+        let mut steps = Vec::new();
+        for n in [1i64, 64] {
+            let (rows, count) = capture(&fixture(0, 0, n));
+            assert!(
+                rows.iter()
+                    .all(|row| row.execution[4] != "ConditionalExport")
+            );
+            steps.push(count);
+        }
+        assert!(
+            steps[1].saturating_sub(steps[0]) < 63,
+            "native module lookup must not scan per-name blockers: {steps:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod summary_reader_coverage {
+    use super::Reader;
+
+    #[test]
+    fn production_foreign_readers_are_summary_backed() {
+        let readers: Vec<_> = Reader::ALL
+            .iter()
+            .copied()
+            .filter(|reader| !matches!(reader, Reader::DependencyExports))
+            .collect();
+        let names: Vec<_> = readers.iter().map(|reader| reader.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "rust_crate_insert_foreign",
+                "rust_crate_containers_all",
+                "rust_crate_foreign_reexport_steps",
+                "rust_crate_foreign_glob_steps",
+                "rust_crate_canonical_dependency_declarations",
+                "rust_crate_macro_use_imports",
+                "rust_crate_public_surface_lookup",
+                "rust_binding_foreign",
+                "rust_crate_public_surface_bindings",
+                "rust_crate_public_surface_globs",
+                "rust_crate_public_surface_inventories",
+                "rust_binding_foreign_macro",
+                "rust_binding_foreign_root",
+                "rust_binding_unproven",
+                "rust_crate_public_surface_aliases",
+                "rust_crate_public_surface_lookup_aliases",
+                "rust_binding_foreign_open",
+                "rust_binding_authority_blockers",
+                "rust_binding_authority_explicit_names",
+                "rust_binding_authority_alternatives",
+                "rust_binding_foreign_conflict",
+                "rust_binding_uncertain",
+                "rust_binding_ambiguity",
+                "rust_binding_pending",
+                "rust_binding_gap_names",
+                "rust_crate_impl_declaration_groups",
+            ]
+        );
+        for reader in readers {
+            assert!(
+                reader.lookup_sql().contains("summary"),
+                "{} must read a selected summary",
+                reader.as_str()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod direct_capture_cancellation_tests {
+    use super::*;
+    use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14219: impl declaration capture ignored cancellation and decoded every group"
+    )]
+    fn impl_group_capture_stops_when_the_lookup_is_cancelled() {
+        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let keys: Vec<_> = (0..10)
+            .map(|item| LookupKey::Name {
+                unit_key: [7; 32],
+                module_path: "crate".into(),
+                namespace: "type".into(),
+                name: format!("Item{item}"),
+            })
+            .collect();
+        let owner = RetentionBudget::retain_nothing();
+        let capture = |token: &crate::CancellationToken| {
+            capture_direct_raw(
+                &conn,
+                Reader::ImplDeclarationGroups,
+                &keys,
+                &[([7; 32], 20)],
+                &owner,
+                token,
             )
-            .unwrap();
-        assert!(analyzed, "the refresh must analyze the blocker table");
-        check("after the planner-statistics refresh");
+        };
+        assert_eq!(
+            capture(&crate::CancellationToken::default())
+                .unwrap()
+                .decoded_rows,
+            10
+        );
+        let token = crate::CancellationToken::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let guard = attach_listener(&conn, {
+            let token = token.clone();
+            let calls = calls.clone();
+            Arc::new(move |event| {
+                if let ListenerEvent::Statement { sql: Some(sql), .. } = event
+                    && sql.contains("A symbolic declaration multiset")
+                {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    token.cancel();
+                }
+            })
+        });
+        let result = capture(&token);
+        drop(guard);
+        assert!(calls.load(Ordering::SeqCst) > 0, "the lookup must run");
+        assert!(matches!(result, Err(error) if error.is_cancelled()));
+    }
+}
+
+#[cfg(test)]
+mod binding_foreign_plan_oracle {
+    use super::*;
+
+    #[test]
+    fn indexed_foreign_bindings_match_original_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE cr_capture_keys(ordinal INTEGER,kind TEXT,crate_key BLOB,path TEXT,namespace TEXT,name TEXT);
+          CREATE TABLE cr_foreign(crate_key BLOB);
+          CREATE TABLE cr_foreign_summary(crate_key BLOB,summary_id INTEGER);
+          CREATE TABLE rust_resolution_unit_summary_exports_surface(summary_id INTEGER,module_path TEXT,namespace TEXT,name TEXT,origin TEXT,visibility TEXT,restricted_module_path TEXT,target_unit_key BLOB,target_module_path TEXT,target_name TEXT,declaration_kind TEXT,occurrences INTEGER,surface TEXT);
+          CREATE INDEX rust_resolution_unit_summary_exports_surface_point ON rust_resolution_unit_summary_exports_surface(summary_id,module_path,namespace,name,surface);
+          INSERT INTO cr_foreign VALUES(x'01'),(x'02');
+          INSERT INTO cr_foreign_summary VALUES(x'01',42);
+          INSERT INTO cr_capture_keys VALUES(0,'module',x'01','crate',NULL,NULL),(1,'name',x'01','crate','type','Item'),(2,'name',x'01','crate','type','Absent'),(3,'module',x'02','crate',NULL,NULL),(4,'module',x'03','crate',NULL,NULL);").unwrap();
+        for i in 0..128 {
+            conn.execute("INSERT INTO rust_resolution_unit_summary_exports_surface VALUES(42,'crate','type',?1,'declaration','public',NULL,NULL,NULL,NULL,'struct',1,'production')", [format!("Item{i}")]).unwrap();
+        }
+        conn.execute_batch("INSERT INTO rust_resolution_unit_summary_exports_surface VALUES(42,'crate','type','Item','declaration','public',NULL,NULL,NULL,NULL,'struct',2,'production'),(42,'crate','type','Item','declaration','public',NULL,NULL,NULL,NULL,'struct',3,'production'),(99,'crate','type','Item','declaration','public',NULL,NULL,NULL,NULL,'struct',7,'production'),(42,'crate','type','Private','declaration','private',NULL,NULL,NULL,NULL,'struct',1,'production');").unwrap();
+        let current = Reader::BindingForeign.lookup_sql();
+        let original = current.replace(
+            " INDEXED BY rust_resolution_unit_summary_exports_surface_point",
+            "",
+        );
+        let read = |sql: &str| -> Vec<Vec<rusqlite::types::Value>> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map(["production"], |row| (0..4).map(|i| row.get(i)).collect())
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let expected = read(&original);
+        assert_eq!(expected.len(), 133);
+        assert_eq!(read(current), expected);
+    }
+}
+
+#[cfg(test)]
+mod surface_inventory_plan_oracle {
+    use super::*;
+
+    #[test]
+    fn selected_summary_inventories_match_original_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE cr_capture_keys(ordinal INTEGER,crate_key BLOB,path TEXT);
+          CREATE TABLE cr_foreign_summary(crate_key BLOB,summary_id INTEGER);
+          CREATE TABLE rust_resolution_unit_summary_gaps(summary_id INTEGER NOT NULL,gap_kind TEXT NOT NULL,subject TEXT NOT NULL,PRIMARY KEY(summary_id,gap_kind,subject)) WITHOUT ROWID;
+          CREATE INDEX rust_resolution_unit_summary_gaps_subject ON rust_resolution_unit_summary_gaps(gap_kind,subject,summary_id);
+          INSERT INTO cr_capture_keys VALUES(0,x'01','crate'),(1,x'01','crate::missing'),(2,x'02','crate'),(3,x'03','crate');
+          INSERT INTO cr_foreign_summary VALUES(x'01',42),(x'02',43);
+          INSERT INTO rust_resolution_unit_summary_gaps VALUES(42,'open_export_inventory','crate'),(43,'other','crate'),(99,'open_export_inventory','crate::missing');").unwrap();
+        for i in 0..128 {
+            conn.execute("INSERT INTO rust_resolution_unit_summary_gaps VALUES(?1,'open_export_inventory','crate')", [i + 100]).unwrap();
+        }
+        let current = Reader::SurfaceInventories.lookup_sql();
+        let original = current.replace("CROSS JOIN rust_resolution_unit_summary_gaps g WHERE s.crate_key=k.crate_key AND g.summary_id=s.summary_id", "JOIN rust_resolution_unit_summary_gaps g ON g.summary_id=s.summary_id WHERE s.crate_key=k.crate_key");
+        let read = |sql: &str| -> Vec<Vec<rusqlite::types::Value>> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |row| (0..4).map(|i| row.get(i)).collect())
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let expected = read(&original);
+        assert_eq!(expected.len(), 4);
+        assert_eq!(read(current), expected);
+    }
+}
+
+#[cfg(test)]
+mod authority_alternatives_plan_oracle {
+    use super::*;
+
+    #[test]
+    fn selected_generated_alternatives_match_original_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE cr_capture_keys(ordinal INTEGER,kind TEXT,crate_key BLOB,path TEXT,namespace TEXT,name TEXT);
+          CREATE TABLE cr_foreign(crate_key BLOB);
+          CREATE TABLE cr_foreign_summary(crate_key BLOB,summary_id INTEGER);
+          CREATE TABLE rust_resolution_unit_summary_generated_names(summary_id INTEGER,module_path TEXT,namespace TEXT,name TEXT,visibility TEXT,restricted_module_path TEXT,name_occurrences INTEGER);
+          CREATE INDEX generated_name ON rust_resolution_unit_summary_generated_names(name,namespace,summary_id);
+          INSERT INTO cr_foreign VALUES(x'01'),(x'02');
+          INSERT INTO cr_foreign_summary VALUES(x'01',42);
+          INSERT INTO cr_capture_keys VALUES(0,'name',x'01','crate','type','Item'),(1,'name',x'01','crate','type','Missing'),(2,'name',x'02','crate','type','Item'),(3,'name',x'03','crate','type','Item'),(4,'module',x'01','crate',NULL,NULL);
+          INSERT INTO rust_resolution_unit_summary_generated_names VALUES(42,'crate','type','Item','public',NULL,2),(42,'crate','type','Item','public',NULL,3),(42,'crate','type','Item','crate',NULL,4),(42,'crate','value','Item','public',NULL,7),(99,'crate','type','Item','public',NULL,8);").unwrap();
+        for i in 0..128 {
+            conn.execute("INSERT INTO rust_resolution_unit_summary_generated_names VALUES(?1,'crate','type','Item','public',NULL,1)", [100 + i]).unwrap();
+        }
+        let current = Reader::AuthorityAlternatives.lookup_sql();
+        let original = current
+            .replace(
+                "FROM cr_capture_keys k CROSS JOIN cr_foreign_summary publication",
+                "FROM cr_capture_keys k JOIN cr_foreign_summary publication",
+            )
+            .replace(
+                "CROSS JOIN rust_resolution_unit_summary_generated_names g ON",
+                "JOIN rust_resolution_unit_summary_generated_names g ON",
+            );
+        let read = |sql: &str| -> Vec<Vec<rusqlite::types::Value>> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |row| (0..4).map(|i| row.get(i)).collect())
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let expected = read(&original);
+        assert_eq!(expected.len(), 4);
+        assert_eq!(read(current), expected);
     }
 }

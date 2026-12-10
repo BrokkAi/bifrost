@@ -26,16 +26,30 @@
 
 use crate::workspace_packages::WorkspacePackageIndex;
 use brokk_bifrost_core::analyzer::ProjectFile;
+use brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo;
 use brokk_bifrost_core::analyzer::project::Project;
-use brokk_bifrost_core::hash::{HashMap, HashSet};
+use brokk_bifrost_core::cancellation::{CancellationToken, optional_is_cancelled};
+use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_core::path_normalization::NormalizePath;
+use brokk_bifrost_core::retention_budget::{
+    Accounted, AllocationCharge, BudgetRegion, RetentionBudget, SelfCharged, SharedAllocation,
+};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Core-side authority names passed to the analysis-owned recording bridge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsTsReadAuthority {
     ModulePaths,
+    IndeterminateModulePath,
+    ModulePathObservation {
+        language: brokk_bifrost_core::analyzer::Language,
+        file: ProjectFile,
+        kind: brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+    },
+    CapturedFiles {
+        files: Vec<JsTsFileEvidence>,
+    },
     UnresolvedModulePaths {
         language: brokk_bifrost_core::analyzer::Language,
         paths: Vec<ProjectFile>,
@@ -57,9 +71,152 @@ pub enum JsTsReadAuthority {
     JsxComponentOwners,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct JsTsFileEvidence {
+    pub file: ProjectFile,
+    pub state: JsTsFileState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum JsTsFileState {
+    Present([u8; 20]),
+    PresentPath,
+    Absent,
+    Unavailable,
+}
+
+pub(crate) fn capture_config_snapshot(
+    project: &dyn Project,
+    file: &ProjectFile,
+) -> (
+    std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot>>,
+    JsTsFileEvidence,
+) {
+    #[cfg(test)]
+    CONFIG_READ_COUNTS.with_borrow_mut(|counts| {
+        if let Some(counts) = counts {
+            *counts.entry(file.rel_path().to_path_buf()).or_default() += 1;
+        }
+    });
+    let result = brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+        project.read_source_snapshot_limited(file, MAX_CONFIG_BYTES as usize)
+    });
+    let state = match &result {
+        Ok(Some(snapshot)) => {
+            JsTsFileState::Present(snapshot.oid().as_bytes().try_into().expect("git object id"))
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+            ) =>
+        {
+            JsTsFileState::Absent
+        }
+        _ => JsTsFileState::Unavailable,
+    };
+    (
+        result,
+        JsTsFileEvidence {
+            file: file.clone(),
+            state,
+        },
+    )
+}
+
+thread_local! {
+    static CONFIG_EVIDENCE: std::cell::RefCell<Vec<ConfigCapture>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PRECISE_CONFIG_BOUNDARIES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// A precise fact verifies its answer on the head. Its internal memo evidence is
+// retained for later aggregate consumers, but must not enter the outer receipt.
+fn with_precise_config_answer<T>(build: impl FnOnce() -> T) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PRECISE_CONFIG_BOUNDARIES.with_borrow_mut(|boundaries| {
+                boundaries.pop().expect("precise config boundary");
+            });
+        }
+    }
+    let depth = CONFIG_EVIDENCE.with_borrow(Vec::len);
+    PRECISE_CONFIG_BOUNDARIES.with_borrow_mut(|boundaries| boundaries.push(depth));
+    let _restore = Restore;
+    brokk_bifrost_core::analyzer::project_reads::with_project_read_suppression(true, build)
+}
+
+/// One capture frame. Duplicates are dropped as they arrive, so a frame never
+/// holds more than its distinct evidence; first-occurrence order is kept.
+#[derive(Default)]
+struct ConfigCapture {
+    items: Vec<JsTsFileEvidence>,
+    seen: HashSet<JsTsFileEvidence>,
+}
+
+impl ConfigCapture {
+    fn extend(&mut self, files: &[JsTsFileEvidence]) {
+        for item in files {
+            if !self.seen.contains(item) {
+                self.seen.insert(item.clone());
+                self.items.push(item.clone());
+            }
+        }
+    }
+}
+
+fn forward_config_evidence(files: &[JsTsFileEvidence]) {
+    let boundary =
+        PRECISE_CONFIG_BOUNDARIES.with_borrow(|boundaries| boundaries.last().copied().unwrap_or(0));
+    CONFIG_EVIDENCE.with_borrow_mut(|stack| {
+        for capture in stack.iter_mut().skip(boundary) {
+            capture.extend(files);
+        }
+    });
+}
+
+fn config_evidence_bytes(files: &[JsTsFileEvidence]) -> usize {
+    std::mem::size_of_val(files)
+        + files
+            .iter()
+            .map(|item| {
+                brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(&item.file)
+            })
+            .sum::<usize>()
+}
+
+fn capture_config_evidence<T>(build: impl FnOnce() -> T) -> (T, Vec<JsTsFileEvidence>) {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONFIG_EVIDENCE.with_borrow_mut(|stack| stack.truncate(self.0));
+        }
+    }
+    let depth = CONFIG_EVIDENCE.with_borrow_mut(|stack| {
+        let depth = stack.len();
+        stack.push(ConfigCapture::default());
+        depth
+    });
+    let restore = Restore(depth);
+    let result = build();
+    let mut evidence =
+        CONFIG_EVIDENCE.with_borrow_mut(|stack| stack.pop().expect("config capture").items);
+    evidence.shrink_to_fit();
+    drop(restore);
+    (result, evidence)
+}
+
 /// Installed by an analyzer; paths include both successful and absent probes.
 /// The callback owns attribution, so this crate never constructs a capability.
 pub type JsTsConfigurationReadRecorder = Arc<dyn Fn(JsTsReadAuthority, &[PathBuf]) + Send + Sync>;
+pub type JsTsCaptureIdentity = Arc<
+    dyn Fn() -> Option<brokk_bifrost_core::analyzer::memo_attribution::CaptureIdentity>
+        + Send
+        + Sync,
+>;
+
+/// Selected source membership from the analyzer's current workspace snapshot.
+pub type JsTsSourceAdmission = Arc<dyn Fn(&ProjectFile) -> Option<bool> + Send + Sync>;
 
 /// Config file names consulted when walking up from an importing file, in priority
 /// order. `tsconfig.json` wins over `jsconfig.json` when both sit in the same directory.
@@ -74,6 +231,81 @@ const MAX_EXTENDS_DEPTH: usize = 16;
 /// keeps a hostile DAG from fanning out into exponential reads.
 const MAX_CONFIG_READS: u32 = 256;
 
+struct FillValue<T> {
+    value: Arc<Accounted<T>>,
+    observed: Option<brokk_bifrost_core::analyzer::store_error::StoreError>,
+}
+type PackagesWave = PoolSafeMemo<FillValue<WorkspacePackageIndex>>;
+type AmbientWave = PoolSafeMemo<FillValue<AmbientModules>>;
+
+fn is_ambient_source_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            brokk_bifrost_core::analyzer::Language::TypeScript
+                .extensions()
+                .contains(&extension)
+        })
+}
+
+struct AmbientModules {
+    names: HashSet<String>,
+    patterns: Vec<String>,
+    config_patterns: Vec<Pattern>,
+    config_redirecting: bool,
+    config_base_urls: Vec<PathBuf>,
+    workspace_entries: HashSet<PathBuf>,
+    paths: Vec<PathBuf>,
+    files: Vec<JsTsFileEvidence>,
+    config_files: Vec<JsTsFileEvidence>,
+    listing: brokk_bifrost_core::analyzer::project_reads::PublishedInventoryReads,
+    complete: bool,
+    recorded_capture:
+        Mutex<Option<brokk_bifrost_core::analyzer::memo_attribution::CaptureIdentity>>,
+}
+
+impl AmbientModules {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.names.capacity() * (std::mem::size_of::<String>() + 32)
+            + self.names.iter().map(String::capacity).sum::<usize>()
+            + self.patterns.capacity() * std::mem::size_of::<String>()
+            + self.patterns.iter().map(String::capacity).sum::<usize>()
+            + self.config_patterns.capacity() * std::mem::size_of::<Pattern>()
+            + self
+                .config_patterns
+                .iter()
+                .map(|pattern| match pattern {
+                    Pattern::Exact(value) => value.capacity(),
+                    Pattern::Wildcard { prefix, suffix } => prefix.capacity() + suffix.capacity(),
+                })
+                .sum::<usize>()
+            + self.config_base_urls.capacity() * std::mem::size_of::<PathBuf>()
+            + self
+                .config_base_urls
+                .iter()
+                .map(PathBuf::capacity)
+                .sum::<usize>()
+            + self.workspace_entries.capacity() * (std::mem::size_of::<PathBuf>() + 32)
+            + self
+                .workspace_entries
+                .iter()
+                .map(PathBuf::capacity)
+                .sum::<usize>()
+            + self.paths.capacity() * std::mem::size_of::<PathBuf>()
+            + self.paths.iter().map(PathBuf::capacity).sum::<usize>()
+            + config_evidence_bytes(&self.config_files)
+            + self.files.capacity() * std::mem::size_of::<JsTsFileEvidence>()
+            + self
+                .files
+                .iter()
+                .map(|item| {
+                    brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(&item.file)
+                })
+                .sum::<usize>()
+    }
+}
+
 /// Resolves non-relative specifiers for one repository root, caching parsed configs
 /// so the hot import-resolution loop parses each `tsconfig.json` at most once, and
 /// caching the workspace package index so it reads each `package.json` at most once.
@@ -82,29 +314,55 @@ const MAX_CONFIG_READS: u32 = 256;
 pub struct AliasResolver {
     root: PathBuf,
     configuration_read_recorder: Option<JsTsConfigurationReadRecorder>,
-    /// Symlink-resolved `root`, used to contain `extends` targets to the repo. Falls back
-    /// to `root` when canonicalization fails (e.g. the root was deleted out from under us).
-    canonical_root: PathBuf,
+    read_capability: Option<brokk_bifrost_core::analyzer::project_reads::ReadCapability>,
+    capture_identity: Option<JsTsCaptureIdentity>,
+    source_admission: Option<JsTsSourceAdmission>,
     /// The workspace this resolver answers for. Held rather than listed eagerly so
     /// constructing a resolver never forces a workspace walk; the listing is the
     /// project's own cached one, so the index inherits its ignore rules.
     project: Arc<dyn Project>,
     /// `directory of importing file` → nearest governing config file (if any).
-    nearest: Mutex<HashMap<PathBuf, ConfigAnswer<Option<PathBuf>>>>,
+    nearest: BudgetRegion<PathBuf, SharedAllocation<Accounted<ConfigAnswer<Option<PathBuf>>>>>,
     /// `config file path` → its fully-resolved alias map (extends already followed).
     /// `None` means the file was unreadable/unparseable or declared no usable `paths`.
-    maps: Mutex<HashMap<PathBuf, Arc<ConfigAnswer<Option<AliasMap>>>>>,
+    maps: BudgetRegion<PathBuf, SharedAllocation<Accounted<ConfigAnswer<Option<AliasMap>>>>>,
     /// Same lifetime and growth as `maps`; contains config paths consulted by resolution.
-    read_config_paths: Mutex<HashSet<PathBuf>>,
+    read_config_paths: Mutex<ConfigurationReads>,
+    budget: RetentionBudget,
     /// The workspace's own npm packages, built on the first bare specifier that no
     /// alias claims.
-    packages: OnceLock<Arc<WorkspacePackageIndex>>,
+    packages: BudgetRegion<u8, SharedAllocation<Accounted<WorkspacePackageIndex>>>,
+    /// Coalesces concurrent cold builds of `packages` even when retention is refused.
+    packages_wave: Mutex<Option<Weak<PackagesWave>>>,
+    ambient: BudgetRegion<u8, SharedAllocation<Accounted<AmbientModules>>>,
+    ambient_wave: Mutex<Option<Weak<AmbientWave>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    package_builds: std::sync::atomic::AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    ambient_builds: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+struct ConfigurationReads {
+    paths: HashSet<PathBuf>,
+    path_bytes: usize,
+    charged_bytes: usize,
+    charges: Vec<AllocationCharge>,
+}
+
+impl Drop for AliasResolver {
+    fn drop(&mut self) {
+        self.nearest.invalidate_all();
+        self.maps.invalidate_all();
+        self.packages.invalidate_all();
+        self.ambient.invalidate_all();
+    }
 }
 
 /// Hard cap on a config file's size before we read it. Real `tsconfig.json`/`jsconfig.json`
 /// files are a few KB; this only exists to stop a hostile repo from OOM-ing the analyzer
 /// with a giant (or `extends`-reachable) config.
-const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// The effective TypeScript standard-library selection for one source file.
 ///
@@ -163,6 +421,16 @@ impl TypeScriptLibrarySelection {
 struct ConfigAnswer<T> {
     value: T,
     inputs_available: bool,
+    semantic_valid: bool,
+    evidence: Vec<JsTsFileEvidence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NpmModuleOwnership {
+    Workspace,
+    External,
+    Unknown,
+    Cancelled,
 }
 
 /// A flattened alias map ready for matching. `base_dir` is the absolute directory that
@@ -170,6 +438,7 @@ struct ConfigAnswer<T> {
 #[derive(Debug, Clone)]
 struct AliasMap {
     base_dir: PathBuf,
+    base_url: Option<PathBuf>,
     entries: Vec<AliasEntry>,
 }
 
@@ -188,19 +457,54 @@ enum Pattern {
 }
 
 impl AliasResolver {
+    pub fn project(&self) -> &dyn Project {
+        self.project.as_ref()
+    }
+
     pub fn new(project: Arc<dyn Project>) -> Self {
+        Self::new_budgeted(project, &RetentionBudget::retain_nothing())
+    }
+
+    pub fn new_budgeted(project: Arc<dyn Project>, budget: &RetentionBudget) -> Self {
         let root = project.root().to_path_buf();
-        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
         Self {
             root,
             configuration_read_recorder: None,
-            canonical_root,
+            read_capability: None,
+            capture_identity: None,
+            source_admission: None,
             project,
-            nearest: Mutex::new(HashMap::default()),
-            maps: Mutex::new(HashMap::default()),
-            read_config_paths: Mutex::new(HashSet::default()),
-            packages: OnceLock::new(),
+            nearest: budget.region("jsts.alias.nearest", None),
+            maps: budget.region("jsts.alias.maps", None),
+            read_config_paths: Mutex::new(ConfigurationReads::default()),
+            budget: budget.clone(),
+            packages: budget.region("jsts.alias.packages", Some(1)),
+            packages_wave: Mutex::new(None),
+            ambient: budget.region("jsts.alias.ambient", Some(1)),
+            ambient_wave: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            package_builds: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            ambient_builds: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn inventory_build_counts_for_test(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering;
+        (
+            self.package_builds.load(Ordering::Relaxed),
+            self.ambient_builds.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn with_configuration_read_recorder_budgeted(
+        project: Arc<dyn Project>,
+        recorder: JsTsConfigurationReadRecorder,
+        budget: &RetentionBudget,
+    ) -> Self {
+        Self::new_budgeted(project, budget).with_configuration_read_recorder(recorder)
     }
 
     /// Attach the analysis-owned bridge before publishing this resolver.
@@ -212,23 +516,149 @@ impl AliasResolver {
         self
     }
 
+    pub fn with_read_capability(
+        mut self,
+        capability: brokk_bifrost_core::analyzer::project_reads::ReadCapability,
+    ) -> Self {
+        self.read_capability = Some(capability);
+        self
+    }
+
+    pub(crate) fn retention_budget(&self) -> &RetentionBudget {
+        &self.budget
+    }
+
+    pub(crate) fn has_read_capability(&self) -> bool {
+        self.read_capability.is_some()
+    }
+
+    pub(crate) fn read_capability(
+        &self,
+    ) -> Option<&brokk_bifrost_core::analyzer::project_reads::ReadCapability> {
+        if PRECISE_CONFIG_BOUNDARIES.with_borrow(Vec::is_empty) {
+            self.read_capability.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub fn with_capture_identity(mut self, capture_identity: JsTsCaptureIdentity) -> Self {
+        self.capture_identity = Some(capture_identity);
+        self
+    }
+
+    pub fn with_source_admission(mut self, source_admission: JsTsSourceAdmission) -> Self {
+        self.source_admission = Some(source_admission);
+        self
+    }
+
+    /// The outer option says whether an analyzer installed a snapshot reader.
+    pub(crate) fn source_admission(&self, file: &ProjectFile) -> Option<Option<bool>> {
+        self.source_admission.as_ref().map(|read| read(file))
+    }
+
     /// Cover a memo hit as well as a fresh core-side resolution operation.
     pub fn record_authority_read(&self, authority: JsTsReadAuthority) {
-        if let Some(recorder) = &self.configuration_read_recorder {
-            let paths = match &authority {
+        if !PRECISE_CONFIG_BOUNDARIES.with_borrow(Vec::is_empty)
+            && !matches!(
+                authority,
                 JsTsReadAuthority::ModulePathCandidates { .. }
-                | JsTsReadAuthority::LibrarySelection { .. }
-                | JsTsReadAuthority::WorkspacePackages { .. } => Vec::new(),
-                _ => self
-                    .read_config_paths
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            };
-            recorder(authority, &paths);
+                    | JsTsReadAuthority::LibrarySelection { .. }
+                    | JsTsReadAuthority::WorkspacePackages { .. }
+            )
+        {
+            return;
         }
+        if let Some(recorder) = &self.configuration_read_recorder {
+            recorder(authority, &[]);
+        }
+    }
+
+    fn replay_config_evidence(&self, files: &[JsTsFileEvidence]) {
+        forward_config_evidence(files);
+        if !files.is_empty()
+            && PRECISE_CONFIG_BOUNDARIES.with_borrow(Vec::is_empty)
+            && let Some(recorder) = &self.configuration_read_recorder
+        {
+            recorder(
+                JsTsReadAuthority::CapturedFiles {
+                    files: files.to_vec(),
+                },
+                &[],
+            );
+        }
+    }
+
+    pub fn record_indeterminate_module_path(&self) {
+        if let Some(recorder) = &self.configuration_read_recorder {
+            recorder(JsTsReadAuthority::IndeterminateModulePath, &[]);
+        }
+    }
+
+    pub(crate) fn record_module_path_observation(
+        &self,
+        language: brokk_bifrost_core::analyzer::Language,
+        file: ProjectFile,
+        kind: brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+    ) {
+        if let Some(recorder) = &self.configuration_read_recorder {
+            use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+            let authority = if kind == WorkspacePathKind::Absent {
+                JsTsReadAuthority::UnresolvedModulePaths {
+                    language,
+                    paths: vec![file],
+                }
+            } else {
+                JsTsReadAuthority::ModulePathObservation {
+                    language,
+                    file,
+                    kind,
+                }
+            };
+            recorder(authority, &[]);
+        }
+    }
+
+    pub(crate) fn record_exact_module_path_kind(
+        &self,
+        language: brokk_bifrost_core::analyzer::Language,
+        file: ProjectFile,
+        kind: brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+    ) {
+        if let Some(recorder) = &self.configuration_read_recorder {
+            recorder(
+                JsTsReadAuthority::ModulePathObservation {
+                    language,
+                    file,
+                    kind,
+                },
+                &[],
+            );
+        }
+    }
+
+    /// Record file-set probes, retaining a single batch for absent paths.
+    pub(crate) fn record_module_path_observations(
+        &self,
+        language: brokk_bifrost_core::analyzer::Language,
+        observations: Vec<(
+            ProjectFile,
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+        )>,
+    ) {
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        if !PRECISE_CONFIG_BOUNDARIES.with_borrow(Vec::is_empty) {
+            return;
+        }
+        let mut absent = Vec::new();
+        for (file, kind) in observations {
+            if kind == WorkspacePathKind::Absent {
+                absent.push(file);
+            } else {
+                self.record_module_path_observation(language, file, kind);
+            }
+        }
+        self.record_unresolved_module_paths(language, absent);
     }
 
     /// Name the exact negative probes of a module-resolution answer.
@@ -237,6 +667,9 @@ impl AliasResolver {
         language: brokk_bifrost_core::analyzer::Language,
         paths: Vec<ProjectFile>,
     ) {
+        if !PRECISE_CONFIG_BOUNDARIES.with_borrow(Vec::is_empty) {
+            return;
+        }
         if let Some(recorder) = &self.configuration_read_recorder {
             recorder(
                 JsTsReadAuthority::UnresolvedModulePaths { language, paths },
@@ -246,7 +679,29 @@ impl AliasResolver {
     }
 
     fn include_configuration_reads(&self, reads: HashSet<PathBuf>) {
-        self.read_config_paths.lock().unwrap().extend(reads);
+        if reads.is_empty() {
+            return;
+        }
+        let mut all = self.read_config_paths.lock().unwrap();
+        let mut inserted = false;
+        for path in reads {
+            let entry_bytes = path.capacity() * 2 + 64;
+            if all.paths.insert(path) {
+                inserted = true;
+                all.path_bytes = all.path_bytes.saturating_add(entry_bytes);
+            }
+        }
+        if !inserted {
+            return;
+        }
+        let table_bytes = all.paths.capacity() * (std::mem::size_of::<PathBuf>() + 32);
+        let required_bytes = table_bytes.saturating_add(all.path_bytes);
+        let delta = required_bytes.saturating_sub(all.charged_bytes);
+        if delta > 0 {
+            let charge = AllocationCharge::acquire_required_with_control(&self.budget, delta);
+            all.charged_bytes = all.charged_bytes.saturating_add(delta);
+            all.charges.push(charge);
+        }
     }
 
     /// Candidate base paths (relative to the repo root, no extension) for a non-relative
@@ -254,7 +709,8 @@ impl AliasResolver {
     /// specifier matches no alias. Extension/index resolution is left to the caller so a
     /// single source of truth (`collect_candidate_paths`) decides what exists on disk.
     pub fn candidate_bases(&self, source_file: &ProjectFile, specifier: &str) -> Vec<PathBuf> {
-        let bases = self.candidate_bases_inner(source_file, specifier);
+        let bases =
+            with_precise_config_answer(|| self.candidate_bases_inner(source_file, specifier));
         self.record_authority_read(JsTsReadAuthority::ModulePathCandidates {
             file: source_file.clone(),
             specifier: specifier.to_owned(),
@@ -271,7 +727,8 @@ impl AliasResolver {
         source_file: &ProjectFile,
         specifier: &str,
     ) -> Option<[u8; 32]> {
-        let bases = self.candidate_bases_inner(source_file, specifier);
+        let bases =
+            with_precise_config_answer(|| self.candidate_bases_inner(source_file, specifier));
         bases
             .inputs_available
             .then(|| module_path_candidates_answer(&bases.value))
@@ -287,6 +744,8 @@ impl AliasResolver {
             return ConfigAnswer {
                 value: Vec::new(),
                 inputs_available: nearest.inputs_available,
+                semantic_valid: true,
+                evidence: Vec::new(),
             };
         };
         let map = self.alias_map(&config_path);
@@ -294,57 +753,432 @@ impl AliasResolver {
         let value = map
             .value
             .as_ref()
-            .and_then(|map| {
-                best_match(&map.entries, specifier).map(|replacements| {
-                    replacements
-                        .into_iter()
-                        .filter_map(|replacement| {
-                            let absolute = map.base_dir.join(replacement).normalize();
-                            // Alias bases outside the workspace cannot select workspace targets.
-                            absolute
-                                .strip_prefix(&self.root)
-                                .ok()
-                                .map(Path::to_path_buf)
-                        })
-                        .collect()
-                })
+            .map(|map| {
+                let mut bases: Vec<_> = best_match(&map.entries, specifier)
+                    .into_iter()
+                    .flatten()
+                    .map(|replacement| map.base_dir.join(replacement).normalize())
+                    .collect();
+                if let Some(base_url) = &map.base_url {
+                    bases.push(base_url.join(specifier).normalize());
+                }
+                bases
+                    .into_iter()
+                    .filter_map(|base| base.strip_prefix(&self.root).ok().map(Path::to_path_buf))
+                    .collect()
             })
             .unwrap_or_default();
         ConfigAnswer {
             value,
             inputs_available,
+            semantic_valid: true,
+            evidence: Vec::new(),
         }
+    }
+
+    /// Classify a bare import only when workspace and config inputs exclude a
+    /// local route. A matching paths pattern or baseUrl with no resolved file
+    /// remains unknown, rather than becoming external by absence.
+    pub fn npm_module_ownership(
+        &self,
+        source_file: &ProjectFile,
+        specifier: &str,
+        language: brokk_bifrost_core::analyzer::Language,
+        cancellation: Option<&CancellationToken>,
+    ) -> NpmModuleOwnership {
+        let files = crate::imports::resolve_js_ts_module_specifier(
+            self.project.as_ref(),
+            source_file,
+            specifier,
+            language,
+            Some(self),
+        );
+        // The absence of a config is itself an input to the external proof.
+        self.record_authority_read(JsTsReadAuthority::ModulePaths);
+        if !files.is_empty() {
+            return NpmModuleOwnership::Workspace;
+        }
+        if specifier.starts_with('#') {
+            return NpmModuleOwnership::Unknown;
+        }
+        let Some((package_name, _)) = crate::imports::npm_package_of_module_specifier(specifier)
+        else {
+            return NpmModuleOwnership::Unknown;
+        };
+        let (packages, _) = self.workspace_packages();
+        match packages.declares_package(package_name) {
+            Some(true) => return NpmModuleOwnership::Workspace,
+            None => {
+                self.replay_config_evidence(&packages.manifest_evidence);
+                return NpmModuleOwnership::Unknown;
+            }
+            Some(false) => {}
+        }
+        let types_package = definitely_typed_package(package_name);
+        if packages.declares_package(&types_package) != Some(false) {
+            return NpmModuleOwnership::Unknown;
+        }
+        if !self.record_package_dependency_inputs(&packages)
+            || packages.has_non_registry_dependency(package_name) != Some(false)
+            || packages.has_non_registry_dependency(&types_package) != Some(false)
+        {
+            return NpmModuleOwnership::Unknown;
+        }
+        let nearest = self.nearest_config(source_file);
+        if !nearest.inputs_available {
+            return NpmModuleOwnership::Unknown;
+        }
+        if let Some(config) = nearest.value {
+            let map = self.alias_map(&config);
+            // This question also depends on malformed config and baseUrl, not
+            // only on the projected alias candidate list.
+            self.record_authority_read(JsTsReadAuthority::ModulePaths);
+            if !map.inputs_available
+                || !map.semantic_valid
+                || map
+                    .value
+                    .as_ref()
+                    .is_some_and(|map| best_match(&map.entries, specifier).is_some())
+            {
+                return NpmModuleOwnership::Unknown;
+            }
+        }
+        let Some(ambient) = self.ambient_modules(cancellation) else {
+            return NpmModuleOwnership::Cancelled;
+        };
+        if !ambient.complete
+            || ambient.config_redirecting
+            || ambient.config_patterns.iter().any(|pattern| {
+                config_pattern_matches(pattern, specifier)
+                    || config_pattern_matches(pattern, &types_package)
+            })
+            || ambient.config_base_urls.iter().any(|base| {
+                base_url_can_resolve(&self.root, base, specifier, &ambient.workspace_entries)
+                    || base_url_can_resolve(
+                        &self.root,
+                        base,
+                        &types_package,
+                        &ambient.workspace_entries,
+                    )
+            })
+            || ambient.names.contains(specifier)
+            || ambient
+                .patterns
+                .iter()
+                .any(|pattern| ambient_module_matches(pattern, specifier))
+        {
+            NpmModuleOwnership::Unknown
+        } else {
+            NpmModuleOwnership::External
+        }
+    }
+
+    /// Dependency ownership depends on all workspace manifests, even those
+    /// without package names. Keep the old package answer digest unchanged and
+    /// replay the existing listing and file receipts once per capture instead.
+    fn record_package_dependency_inputs(&self, packages: &WorkspacePackageIndex) -> bool {
+        forward_config_evidence(&packages.manifest_evidence);
+        if !PRECISE_CONFIG_BOUNDARIES.with_borrow(Vec::is_empty) {
+            return self
+                .project
+                .all_files_with_omissions()
+                .is_ok_and(|listing| listing.omissions().is_empty());
+        }
+        let Some(recorder) = &self.configuration_read_recorder else {
+            return true;
+        };
+        let current = self
+            .capture_identity
+            .as_ref()
+            .and_then(|identity| identity());
+        let mut recorded = packages.recorded_capture.lock().unwrap();
+        if current.is_none() || *recorded != current {
+            brokk_bifrost_core::analyzer::project_reads::replay_published_inventory_reads(
+                &packages.listing,
+            );
+            match self.project.all_files_with_omissions() {
+                Ok(listing) if listing.omissions().is_empty() => {}
+                _ => return false,
+            }
+            self.replay_config_evidence(&packages.manifest_evidence);
+            recorder(JsTsReadAuthority::ModulePaths, &[]);
+            *recorded = current;
+        }
+        true
+    }
+
+    /// A package is external only if no workspace TypeScript source supplies an
+    /// ambient declaration or augmentation. Cache one budgeted inventory per
+    /// resolver and replay the existing source-and-files authority on every hit.
+    fn ambient_modules(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<Arc<Accounted<AmbientModules>>> {
+        let inventory = if let Some(hit) = self.ambient.get(&0).or_else(|| self.ambient.revive(&0))
+        {
+            Arc::clone(hit.arc())
+        } else {
+            let wave = {
+                let mut slot = self.ambient_wave.lock().unwrap();
+                if let Some(existing) = slot.as_ref().and_then(Weak::upgrade) {
+                    existing
+                } else {
+                    let fresh = Arc::new(PoolSafeMemo::new());
+                    *slot = Some(Arc::downgrade(&fresh));
+                    fresh
+                }
+            };
+            let build = || {
+                if let Some(hit) = self.ambient.get(&0).or_else(|| self.ambient.revive(&0)) {
+                    return Some(FillValue {
+                        value: Arc::clone(hit.arc()),
+                        observed: None,
+                    });
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                self.ambient_builds
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let fill =
+                    brokk_bifrost_core::analyzer::configuration::SelectedConfigurationFill::begin(
+                        self.project.selected_failure_counter(),
+                    );
+                let (listing, listing_receipt) =
+                    brokk_bifrost_core::analyzer::project_reads::capture_published_inventory_reads(
+                        || self.project.all_files_with_omissions(),
+                    );
+                let mut inventory = AmbientModules {
+                    names: HashSet::default(),
+                    patterns: Vec::new(),
+                    config_patterns: Vec::new(),
+                    config_redirecting: false,
+                    config_base_urls: Vec::new(),
+                    workspace_entries: HashSet::default(),
+                    paths: Vec::new(),
+                    files: Vec::new(),
+                    config_files: Vec::new(),
+                    listing: listing_receipt,
+                    complete: true,
+                    recorded_capture: Mutex::new(None),
+                };
+                match listing {
+                    Ok(listing) => {
+                        let (files, omissions, _) = listing.into_parts();
+                        inventory.complete = omissions.is_empty();
+                        let ts_files = files
+                            .iter()
+                            .filter(|file| is_ambient_source_path(file.rel_path()))
+                            .collect::<Vec<_>>();
+                        inventory.paths = ts_files
+                            .iter()
+                            .map(|file| file.abs_path().to_path_buf())
+                            .collect();
+                        for file in ts_files {
+                            if optional_is_cancelled(cancellation) {
+                                return None;
+                            }
+                            #[cfg(test)]
+                            AMBIENT_SCAN_HOOK.with(|hook| {
+                                if let Some(hook) = hook.borrow().as_ref() {
+                                    hook();
+                                }
+                            });
+                            let (snapshot, evidence) =
+                                capture_config_snapshot(self.project.as_ref(), file);
+                            inventory.files.push(evidence);
+                            let Ok(Some(snapshot)) = snapshot else {
+                                inventory.complete = false;
+                                continue;
+                            };
+                            let source = snapshot.source();
+                            let Some(tree) = crate::syntax::parse_js_ts_tree(
+                                file,
+                                source,
+                                brokk_bifrost_core::analyzer::Language::TypeScript,
+                            ) else {
+                                inventory.complete = false;
+                                continue;
+                            };
+                            if tree.root_node().has_error() {
+                                inventory.complete = false;
+                                continue;
+                            }
+                            let (names, complete) = crate::diagnostics::ambient_module_declarations(
+                                tree.root_node(),
+                                source,
+                            );
+                            for name in names {
+                                if name.contains('*') {
+                                    inventory.patterns.push(name);
+                                } else {
+                                    inventory.names.insert(name);
+                                }
+                            }
+                            inventory.complete &= complete;
+                        }
+                        let mut config_reads = HashSet::default();
+                        let (config_result, config_evidence) =
+                            capture_config_evidence(|| -> Option<()> {
+                                let reader = ConfigInputReader::new(self.project.as_ref());
+                                for file in files
+                                    .iter()
+                                    .filter(|file| is_workspace_config(file.rel_path()))
+                                {
+                                    if optional_is_cancelled(cancellation) {
+                                        return None;
+                                    }
+                                    let mut budget = MAX_CONFIG_READS;
+                                    match resolve_effective(
+                                        &file.abs_path(),
+                                        &[],
+                                        &mut budget,
+                                        &reader,
+                                        &mut config_reads,
+                                    ) {
+                                        Ok(config) if config.defects.is_empty() => {
+                                            inventory.config_redirecting |=
+                                                config.proof_redirecting;
+                                            inventory.config_patterns.extend(config.proof_patterns);
+                                            inventory
+                                                .config_base_urls
+                                                .extend(config.proof_base_urls);
+                                        }
+                                        _ => inventory.complete = false,
+                                    }
+                                }
+                                if !configuration_inputs_available(
+                                    self.project.as_ref(),
+                                    &config_reads,
+                                ) {
+                                    inventory.complete = false;
+                                }
+                                Some(())
+                            });
+                        config_result?;
+                        inventory.config_files = config_evidence;
+                        inventory.paths.extend(config_reads);
+                        if !inventory.config_base_urls.is_empty() {
+                            for file in files.iter() {
+                                if optional_is_cancelled(cancellation) {
+                                    return None;
+                                }
+                                let mut current = Some(file.rel_path());
+                                while let Some(path) = current {
+                                    if !inventory.workspace_entries.insert(path.to_path_buf()) {
+                                        break;
+                                    }
+                                    current = path.parent();
+                                }
+                            }
+                        }
+                        inventory.paths.sort();
+                        inventory.paths.dedup();
+                    }
+                    Err(_) => inventory.complete = false,
+                }
+                if optional_is_cancelled(cancellation) {
+                    return None;
+                }
+                let (retain, observed) = fill.finish();
+                if observed.is_some() {
+                    inventory.complete = false;
+                }
+                let bytes = inventory.retained_bytes() + 256;
+                let inventory = Arc::new(Accounted::charged_with_bytes(
+                    &self.budget,
+                    inventory,
+                    bytes,
+                ));
+                if retain && inventory.allocation_charge().is_charged() {
+                    drop(
+                        self.ambient
+                            .insert_shared(0, SharedAllocation::new(Arc::clone(&inventory))),
+                    );
+                }
+                Some(FillValue {
+                    value: inventory,
+                    observed,
+                })
+            };
+            // A cancelled caller stops waiting on its own token; a
+            // cancelled builder publishes nothing, so a live waiter in
+            // this wave claims and runs the scan itself.
+            let keep_going = || !optional_is_cancelled(cancellation);
+            // Leave the slot to live waiters until the wave publishes.
+            let built = wave.get_or_build_while(&keep_going, build, build)?;
+            {
+                let mut slot = self.ambient_wave.lock().unwrap();
+                if slot
+                    .as_ref()
+                    .is_some_and(|current| Weak::ptr_eq(current, &Arc::downgrade(&wave)))
+                {
+                    *slot = None;
+                }
+            }
+            if let Some(error) = &built.observed {
+                brokk_bifrost_core::analyzer::configuration::SelectedConfigurationFill::replay(
+                    self.project.as_ref(),
+                    error.clone(),
+                );
+            }
+            Arc::clone(&built.value)
+        };
+        if optional_is_cancelled(cancellation) {
+            return None;
+        }
+        brokk_bifrost_core::analyzer::project_reads::replay_published_inventory_reads(
+            &inventory.listing,
+        );
+        forward_config_evidence(&inventory.files);
+        forward_config_evidence(&inventory.config_files);
+        if PRECISE_CONFIG_BOUNDARIES.with_borrow(Vec::is_empty)
+            && let Some(recorder) = &self.configuration_read_recorder
+        {
+            let current = self
+                .capture_identity
+                .as_ref()
+                .and_then(|identity| identity());
+            let mut recorded = inventory.recorded_capture.lock().unwrap();
+            // Only the same capture may reuse its own receipt. An unknown or
+            // interleaved capture records again, so evidence is never omitted.
+            if current.is_none() || *recorded != current {
+                recorder(
+                    JsTsReadAuthority::CapturedFiles {
+                        files: inventory.files.clone(),
+                    },
+                    &[],
+                );
+                self.replay_config_evidence(&inventory.config_files);
+                recorder(JsTsReadAuthority::ModulePaths, &[]);
+                *recorded = current;
+            }
+        }
+        Some(inventory)
     }
 
     /// Whether config resolution read or attempted to read this workspace file.
     pub fn read_config_path(&self, file: &ProjectFile) -> bool {
-        self.record_authority_read(JsTsReadAuthority::ModulePaths);
-        self.read_config_paths
-            .lock()
-            .unwrap()
-            .contains(&file.abs_path().normalize())
+        let path = file.abs_path().normalize();
+        self.read_config_paths.lock().unwrap().paths.contains(&path)
+            || self
+                .ambient
+                .get(&0)
+                .or_else(|| self.ambient.revive(&0))
+                .is_some_and(|inventory| {
+                    is_ambient_source_path(file.rel_path()) || inventory.paths.contains(&path)
+                })
     }
 
-    /// Candidate entry paths (relative to the repo root) for a bare `specifier`
-    /// that names one of the workspace's own npm packages, in the order the
-    /// package's manifest offers them. Empty when the specifier names no
-    /// workspace package -- which is how an external npm dependency keeps
-    /// failing closed -- and empty when the specifier carries a subpath.
-    ///
-    /// A subpath (`@scope/pkg/deep`) is refused rather than guessed: answering
-    /// it means resolving the package's `exports` subpath map, including its
-    /// pattern forms, and no workspace reference in the corpus needs one. The
-    /// boundary is pinned by a test so a later change is a deliberate one.
-    pub fn workspace_package_bases(&self, specifier: &str) -> Vec<PathBuf> {
-        let Some((package_name, subpath)) =
-            crate::imports::npm_package_of_module_specifier(specifier)
-        else {
-            return Vec::new();
-        };
-        if subpath.is_some() {
-            return Vec::new();
-        }
-        self.workspace_packages().entry_bases(package_name).to_vec()
+    /// Candidate paths according to [`WorkspacePackageIndex::bases`].
+    pub fn workspace_package_bases(
+        &self,
+        source_file: &ProjectFile,
+        specifier: &str,
+    ) -> Vec<PathBuf> {
+        self.workspace_packages().0.bases(source_file, specifier)
+    }
+
+    pub(crate) fn workspace_package_is_explicit_map(&self, specifier: &str) -> bool {
+        self.workspace_packages().0.is_explicit_map(specifier)
     }
 
     /// Return the effective built-in TypeScript libraries for `source_file`.
@@ -358,7 +1192,8 @@ impl AliasResolver {
         &self,
         source_file: &ProjectFile,
     ) -> TypeScriptLibrarySelection {
-        let selection = self.effective_library_selection_inner(source_file);
+        let selection =
+            with_precise_config_answer(|| self.effective_library_selection_inner(source_file));
         self.record_authority_read(JsTsReadAuthority::LibrarySelection {
             file: source_file.clone(),
             answer: selection
@@ -370,7 +1205,8 @@ impl AliasResolver {
 
     /// Replay the library question under the resolver's fixed configuration bounds.
     pub fn library_selection_fact_answer(&self, source_file: &ProjectFile) -> Option<[u8; 32]> {
-        let selection = self.effective_library_selection_inner(source_file);
+        let selection =
+            with_precise_config_answer(|| self.effective_library_selection_inner(source_file));
         selection
             .inputs_available
             .then(|| library_selection_answer(&selection.value))
@@ -387,65 +1223,168 @@ impl AliasResolver {
                     "no governing tsconfig could be found for TypeScript library selection",
                 ),
                 inputs_available: nearest.inputs_available,
+                semantic_valid: true,
+                evidence: Vec::new(),
             };
         };
         let mut reads = HashSet::default();
-        let value = effective_library_selection_for_config_with_reads(
-            &config_path,
-            &self.canonical_root,
-            &mut reads,
-        );
-        let inputs_available =
-            nearest.inputs_available && configuration_inputs_available(&self.root, &reads);
+        let ((value, inputs_available), evidence) = capture_config_evidence(|| {
+            let value = effective_library_selection_for_project_config_with_reads(
+                self.project.as_ref(),
+                &config_path,
+                &mut reads,
+            );
+            let inputs_available = nearest.inputs_available
+                && configuration_inputs_available(self.project.as_ref(), &reads);
+            (value, inputs_available)
+        });
+        self.replay_config_evidence(&evidence);
         self.include_configuration_reads(reads);
         ConfigAnswer {
             value,
             inputs_available,
+            semantic_valid: true,
+            evidence: Vec::new(),
         }
     }
 
     /// The workspace package index, built once per resolver on first use.
-    fn workspace_packages(&self) -> &WorkspacePackageIndex {
-        let index = self.packages.get_or_init(|| {
-            let mut reads = HashSet::default();
-            let index = match self.project.all_files_shared() {
-                Ok(files) => {
-                    WorkspacePackageIndex::build_with_reads(&self.root, &files, &mut reads)
+    fn workspace_packages(&self) -> (Arc<Accounted<WorkspacePackageIndex>>, bool) {
+        let (index, tainted) =
+            if let Some(hit) = self.packages.get(&0).or_else(|| self.packages.revive(&0)) {
+                (Arc::clone(hit.arc()), false)
+            } else {
+                let wave = {
+                    let mut slot = self.packages_wave.lock().unwrap();
+                    if let Some(existing) = slot.as_ref().and_then(Weak::upgrade) {
+                        existing
+                    } else {
+                        let fresh = Arc::new(PoolSafeMemo::new());
+                        *slot = Some(Arc::downgrade(&fresh));
+                        fresh
+                    }
+                };
+                let build = || {
+                    if let Some(hit) = self.packages.get(&0).or_else(|| self.packages.revive(&0)) {
+                        return FillValue {
+                            value: Arc::clone(hit.arc()),
+                            observed: None,
+                        };
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.package_builds
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let fill =
+                    brokk_bifrost_core::analyzer::configuration::SelectedConfigurationFill::begin(
+                        self.project.selected_failure_counter(),
+                    );
+                    let mut reads = HashSet::default();
+                    let (listing, listing_receipt) =
+                    brokk_bifrost_core::analyzer::project_reads::capture_published_inventory_reads(
+                        || self.project.all_files_with_omissions(),
+                    );
+                    let mut index = match listing {
+                        Ok(listing) => {
+                            let (files, omissions, _) = listing.into_parts();
+                            let mut index = WorkspacePackageIndex::build_with_reads(
+                                self.project.as_ref(),
+                                &files,
+                                &mut reads,
+                            );
+                            if !omissions.is_empty() {
+                                index.mark_incomplete();
+                            }
+                            index
+                        }
+                        Err(_) => WorkspacePackageIndex::default(),
+                    };
+                    index.listing = listing_receipt;
+                    self.include_configuration_reads(reads);
+                    let (retain, observed) = fill.finish();
+                    if observed.is_some() {
+                        index.mark_incomplete();
+                    }
+                    let bytes = index.retained_bytes() + 256;
+                    let index = Arc::new(Accounted::charged_with_bytes(&self.budget, index, bytes));
+                    if retain && index.allocation_charge().is_charged() {
+                        drop(
+                            self.packages
+                                .insert_shared(0, SharedAllocation::new(Arc::clone(&index))),
+                        );
+                    }
+                    FillValue {
+                        value: index,
+                        observed,
+                    }
+                };
+                let built = wave.get_or_build(build, build);
+                {
+                    let mut slot = self.packages_wave.lock().unwrap();
+                    if slot
+                        .as_ref()
+                        .is_some_and(|current| Weak::ptr_eq(current, &Arc::downgrade(&wave)))
+                    {
+                        *slot = None;
+                    }
                 }
-                // A workspace that cannot be listed has no readable manifests
-                // either; the empty index leaves every bare specifier external,
-                // which is the behavior that predates this index.
-                Err(_) => WorkspacePackageIndex::default(),
+                if let Some(error) = &built.observed {
+                    brokk_bifrost_core::analyzer::configuration::SelectedConfigurationFill::replay(
+                        self.project.as_ref(),
+                        error.clone(),
+                    );
+                }
+                (Arc::clone(&built.value), built.observed.is_some())
             };
-            self.read_config_paths.lock().unwrap().extend(reads);
-            Arc::new(index)
-        });
-        self.record_authority_read(JsTsReadAuthority::WorkspacePackages {
-            answer: index.answer(),
-        });
-        index
+        forward_config_evidence(&index.manifest_evidence);
+        if !tainted {
+            self.record_authority_read(JsTsReadAuthority::WorkspacePackages {
+                answer: index.answer(),
+            });
+        }
+        (index, tainted)
     }
 
-    /// Complete package selection answer, including an unavailable inventory.
-    pub fn workspace_package_answer(&self) -> [u8; 32] {
-        self.workspace_packages().answer()
+    /// A store-failed fill cannot certify a workspace package authority.
+    pub fn workspace_package_answer(&self) -> Option<[u8; 32]> {
+        let (index, tainted) = self.workspace_packages();
+        (!tainted).then(|| index.answer())
     }
 
     /// Nearest `tsconfig.json`/`jsconfig.json` governing `source_file`, walking up from
     /// the file's directory to the repo root. Cached per directory.
     fn nearest_config(&self, source_file: &ProjectFile) -> ConfigAnswer<Option<PathBuf>> {
         let dir = source_file.parent();
-        if let Some(cached) = self.nearest.lock().unwrap().get(&dir) {
-            return cached.clone();
+        if let Some(cached) = self.nearest.get(&dir).or_else(|| self.nearest.revive(&dir)) {
+            let result = (**cached.arc()).clone();
+            self.replay_config_evidence(&result.evidence);
+            return result;
         }
         let mut reads = HashSet::default();
-        let value = self.find_config_from(&dir, &mut reads);
+        let ((value, inputs_available), evidence) = capture_config_evidence(|| {
+            let value = self.find_config_from(&dir, &mut reads);
+            let inputs_available = configuration_inputs_available(self.project.as_ref(), &reads);
+            (value, inputs_available)
+        });
         let resolved = ConfigAnswer {
             value,
-            inputs_available: configuration_inputs_available(&self.root, &reads),
+            inputs_available,
+            semantic_valid: true,
+            evidence,
         };
+        self.replay_config_evidence(&resolved.evidence);
         self.include_configuration_reads(reads);
-        self.nearest.lock().unwrap().insert(dir, resolved.clone());
+        let bytes = 256
+            + resolved.value.as_ref().map_or(0, |p| p.capacity() * 2 + 64)
+            + config_evidence_bytes(&resolved.evidence);
+        let stored = Arc::new(Accounted::charged_with_bytes(
+            &self.budget,
+            resolved.clone(),
+            bytes,
+        ));
+        drop(
+            self.nearest
+                .insert_shared(dir, SharedAllocation::new(stored)),
+        );
         resolved
     }
 
@@ -461,7 +1400,7 @@ impl AliasResolver {
             for name in CONFIG_FILENAMES {
                 let candidate = abs_dir.join(name).normalize();
                 reads.insert(candidate.clone());
-                if candidate.is_file() {
+                if ConfigInputReader::new(self.project.as_ref()).has_config_file(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -471,21 +1410,67 @@ impl AliasResolver {
     }
 
     /// Fully-resolved alias map for a config file, following `extends`. Cached.
-    fn alias_map(&self, config_path: &Path) -> Arc<ConfigAnswer<Option<AliasMap>>> {
-        if let Some(cached) = self.maps.lock().unwrap().get(config_path) {
-            return cached.clone();
+    fn alias_map(&self, config_path: &Path) -> Arc<Accounted<ConfigAnswer<Option<AliasMap>>>> {
+        let key = config_path.to_path_buf();
+        if let Some(cached) = self.maps.get(&key).or_else(|| self.maps.revive(&key)) {
+            self.replay_config_evidence(&cached.arc().evidence);
+            return Arc::clone(cached.arc());
         }
         let mut reads = HashSet::default();
-        let value = build_alias_map(config_path, &self.canonical_root, &mut reads);
-        let resolved = Arc::new(ConfigAnswer {
-            value,
-            inputs_available: configuration_inputs_available(&self.root, &reads),
+        let (((value, semantic_valid), inputs_available), evidence) =
+            capture_config_evidence(|| {
+                let result = build_alias_map(
+                    config_path,
+                    &ConfigInputReader::new(self.project.as_ref()),
+                    &mut reads,
+                );
+                let inputs_available =
+                    configuration_inputs_available(self.project.as_ref(), &reads);
+                (result, inputs_available)
+            });
+        let bytes = value.as_ref().map_or(256, |map| {
+            512 + map.base_dir.capacity() * 2
+                + map.entries.capacity() * (std::mem::size_of::<AliasEntry>() + 32)
+                + map
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        let pattern = match &entry.pattern {
+                            Pattern::Exact(s) => s.capacity(),
+                            Pattern::Wildcard { prefix, suffix } => {
+                                prefix.capacity() + suffix.capacity()
+                            }
+                        };
+                        pattern * 2
+                            + 128
+                            + entry.replacements.capacity() * std::mem::size_of::<String>()
+                            + entry
+                                .replacements
+                                .iter()
+                                .map(|s| s.capacity() * 2 + 64)
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>()
         });
+        let bytes = bytes + config_evidence_bytes(&evidence);
+        let resolved = Arc::new(Accounted::charged_with_bytes(
+            &self.budget,
+            ConfigAnswer {
+                value,
+                inputs_available,
+                semantic_valid,
+                evidence,
+            },
+            bytes,
+        ));
+        self.replay_config_evidence(&resolved.evidence);
         self.include_configuration_reads(reads);
-        self.maps
-            .lock()
-            .unwrap()
-            .insert(config_path.to_path_buf(), resolved.clone());
+        if resolved.inputs_available {
+            drop(
+                self.maps
+                    .insert_shared(key, SharedAllocation::new(Arc::clone(&resolved))),
+            );
+        }
         resolved
     }
 }
@@ -493,42 +1478,38 @@ impl AliasResolver {
 /// Resolve a config path with the same bounded JSONC/`extends` reader used by
 /// [`AliasResolver`]. This form is for activation/discovery code that already
 /// has a config file path but does not own an `Arc<dyn Project>`.
+#[cfg(test)]
 pub fn effective_library_selection_for_config(
     config_path: &Path,
-    canonical_root: &Path,
+    root: &Path,
 ) -> TypeScriptLibrarySelection {
-    effective_library_selection_for_config_with_reads(
-        config_path,
-        canonical_root,
-        &mut HashSet::default(),
-    )
-}
-
-fn effective_library_selection_for_config_with_reads(
-    config_path: &Path,
-    canonical_root: &Path,
-    reads: &mut HashSet<PathBuf>,
-) -> TypeScriptLibrarySelection {
-    let Some(root) = canonical_root
-        .canonicalize()
-        .ok()
-        .filter(|path| path.is_dir())
-    else {
+    let Ok(project) = brokk_bifrost_core::analyzer::project::FilesystemProject::new(root) else {
         return TypeScriptLibrarySelection::incomplete(
             "TypeScript library selection root is not a readable directory",
         );
     };
-    let Some(config) = config_path
-        .canonicalize()
-        .ok()
-        .filter(|path| path.is_file() && path.starts_with(&root))
-    else {
+    effective_library_selection_for_project_config_with_reads(
+        &project,
+        config_path,
+        &mut HashSet::default(),
+    )
+}
+
+/// Resolve library selection against the supplied workspace authority.
+pub fn effective_library_selection_for_project_config_with_reads(
+    project: &dyn Project,
+    config_path: &Path,
+    reads: &mut HashSet<PathBuf>,
+) -> TypeScriptLibrarySelection {
+    let reader = ConfigInputReader::new(project);
+    let config = config_path.to_path_buf().normalize();
+    if !reader.has_config_file(&config) {
         return TypeScriptLibrarySelection::incomplete(
             "TypeScript library config is not a regular file under the workspace root",
         );
-    };
+    }
     let mut budget = MAX_CONFIG_READS;
-    match resolve_effective(&config, &[], &mut budget, &root, reads) {
+    match resolve_effective(&config, &[], &mut budget, &reader, reads) {
         Ok(effective) => effective.library_selection(),
         Err(refusal) => TypeScriptLibrarySelection::incomplete(refusal.diagnostic()),
     }
@@ -548,10 +1529,7 @@ fn best_match(entries: &[AliasEntry], specifier: &str) -> Option<Vec<String>> {
                 }
             }
             Pattern::Wildcard { prefix, suffix } => {
-                if specifier.len() >= prefix.len() + suffix.len()
-                    && specifier.starts_with(prefix.as_str())
-                    && specifier.ends_with(suffix.as_str())
-                {
+                if wildcard_matches(prefix, suffix, specifier) {
                     let matched = &specifier[prefix.len()..specifier.len() - suffix.len()];
                     let score = prefix.len();
                     if best
@@ -576,28 +1554,110 @@ fn best_match(entries: &[AliasEntry], specifier: &str) -> Option<Vec<String>> {
     )
 }
 
+fn wildcard_matches(prefix: &str, suffix: &str, value: &str) -> bool {
+    value.len() >= prefix.len() + suffix.len()
+        && value.starts_with(prefix)
+        && value.ends_with(suffix)
+}
+
+fn config_pattern_matches(pattern: &Pattern, specifier: &str) -> bool {
+    match pattern {
+        Pattern::Exact(value) => value == specifier,
+        Pattern::Wildcard { prefix, suffix } => wildcard_matches(prefix, suffix, specifier),
+    }
+}
+
+fn is_workspace_config(path: &Path) -> bool {
+    if path
+        .components()
+        .any(|part| part.as_os_str() == "node_modules")
+    {
+        return false;
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            (name.starts_with("tsconfig") || name.starts_with("jsconfig"))
+                && name.ends_with(".json")
+        })
+}
+
+fn base_url_can_resolve(
+    root: &Path,
+    base: &Path,
+    specifier: &str,
+    entries: &HashSet<PathBuf>,
+) -> bool {
+    let candidate = base.join(specifier).normalize();
+    let Ok(relative) = candidate.strip_prefix(root) else {
+        // A base outside the selected workspace cannot be excluded by its listing.
+        return true;
+    };
+    if entries.contains(relative) {
+        return true;
+    }
+    [
+        ".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json",
+    ]
+    .into_iter()
+    .any(|extension| {
+        let mut path = relative.as_os_str().to_os_string();
+        path.push(extension);
+        entries.contains(&PathBuf::from(path))
+    })
+}
+
+fn ambient_module_matches(pattern: &str, specifier: &str) -> bool {
+    let Some((prefix, suffix)) = pattern.split_once('*') else {
+        return pattern == specifier;
+    };
+    suffix.contains('*') || wildcard_matches(prefix, suffix, specifier)
+}
+
+/// Package coordinates are already parsed by the import binder; npm's
+/// DefinitelyTyped convention flattens a scoped coordinate with `__`.
+pub fn definitely_typed_package(package: &str) -> String {
+    match package
+        .strip_prefix('@')
+        .and_then(|name| name.split_once('/'))
+    {
+        Some((scope, name)) => format!("@types/{scope}__{name}"),
+        None => format!("@types/{package}"),
+    }
+}
+
 /// Parse a config file and flatten its `extends` chain into a single alias map.
-/// `canonical_root` bounds `extends` resolution to the repo (see [`existing_config_path`]).
+/// The reader bounds `extends` resolution to the workspace and its host inputs.
 /// A refused config contributes no aliases, exactly like a config without
 /// `paths`; ordinary module resolution applies to both.
 fn build_alias_map(
     config_path: &Path,
-    canonical_root: &Path,
+    reader: &ConfigInputReader<'_>,
     reads: &mut HashSet<PathBuf>,
-) -> Option<AliasMap> {
+) -> (Option<AliasMap>, bool) {
     let mut budget = MAX_CONFIG_READS;
-    let effective = resolve_effective(config_path, &[], &mut budget, canonical_root, reads).ok()?;
-    let (paths_dir, entries) = effective.paths?;
-    if entries.is_empty() {
-        return None;
-    }
-    // `paths` are resolved relative to `baseUrl` when present, otherwise relative to the
-    // directory of the config that declared `paths` (modern TS behavior).
-    let base_dir = match effective.base_url {
-        Some((dir, value)) => dir.join(value).normalize(),
-        None => paths_dir,
+    let Ok(effective) = resolve_effective(config_path, &[], &mut budget, reader, reads) else {
+        return (None, false);
     };
-    Some(AliasMap { base_dir, entries })
+    let valid = effective.defects.is_empty();
+    let base_url = effective
+        .base_url
+        .map(|(dir, value)| dir.join(value).normalize());
+    let (paths_dir, entries) = effective
+        .paths
+        .unwrap_or_else(|| (PathBuf::new(), Vec::new()));
+    if entries.is_empty() && base_url.is_none() {
+        return (None, valid);
+    }
+    let base_dir = base_url.clone().unwrap_or(paths_dir);
+    (
+        Some(AliasMap {
+            base_dir,
+            base_url,
+            entries,
+        }),
+        valid,
+    )
 }
 
 /// Why a config contributed nothing. Each kind has one fixed diagnostic with
@@ -664,6 +1724,9 @@ struct EffectiveConfig {
     paths: Option<(PathBuf, Vec<AliasEntry>)>,
     lib: Option<LibrarySetting>,
     target: Option<TargetSetting>,
+    proof_patterns: Vec<Pattern>,
+    proof_base_urls: Vec<PathBuf>,
+    proof_redirecting: bool,
     /// Every defect along the `extends` graph, in merge order.
     defects: Vec<ConfigDefect>,
 }
@@ -687,11 +1750,16 @@ impl EffectiveConfig {
     /// config and `paths` from another both survive, matching `tsc`.
     fn overlay(mut self, later: EffectiveConfig) -> EffectiveConfig {
         self.defects.extend(later.defects);
+        self.proof_patterns.extend(later.proof_patterns);
+        self.proof_base_urls.extend(later.proof_base_urls);
         EffectiveConfig {
             base_url: later.base_url.or(self.base_url),
             paths: later.paths.or(self.paths),
             lib: later.lib.or(self.lib),
             target: later.target.or(self.target),
+            proof_patterns: self.proof_patterns,
+            proof_base_urls: self.proof_base_urls,
+            proof_redirecting: self.proof_redirecting || later.proof_redirecting,
             defects: self.defects,
         }
     }
@@ -740,7 +1808,7 @@ fn resolve_effective(
     config_path: &Path,
     ancestors: &[PathBuf],
     budget: &mut u32,
-    canonical_root: &Path,
+    reader: &ConfigInputReader<'_>,
     reads: &mut HashSet<PathBuf>,
 ) -> Result<EffectiveConfig, ConfigRefusal> {
     if ancestors.len() > MAX_EXTENDS_DEPTH {
@@ -755,12 +1823,7 @@ fn resolve_effective(
     *budget -= 1;
     reads.insert(config_path.to_path_buf().normalize());
 
-    // Cap the read so a hostile repo can't OOM the analyzer with a giant config.
-    let metadata = std::fs::metadata(config_path).map_err(|_| ConfigRefusal::Unreadable)?;
-    if metadata.len() > MAX_CONFIG_BYTES {
-        return Err(ConfigRefusal::TooLarge);
-    }
-    let text = std::fs::read_to_string(config_path).map_err(|_| ConfigRefusal::Unreadable)?;
+    let text = reader.read(config_path)?;
     let value: serde_json::Value =
         serde_json::from_str(&strip_jsonc(&text)).map_err(|_| ConfigRefusal::Malformed)?;
     if !value.is_object() {
@@ -792,11 +1855,11 @@ fn resolve_effective(
         },
     };
     for target in extends {
-        let Some(path) = resolve_extends_path(&dir, &target, canonical_root, reads) else {
+        let Some(path) = resolve_extends_path(&dir, &target, reader, reads) else {
             inherited.defects.push(ConfigDefect::UnresolvedExtends);
             continue;
         };
-        match resolve_effective(&path, &chain, budget, canonical_root, reads) {
+        match resolve_effective(&path, &chain, budget, reader, reads) {
             Ok(parent) => inherited = inherited.overlay(parent),
             Err(refusal) => inherited.defects.push(ConfigDefect::Parent(refusal)),
         }
@@ -813,11 +1876,31 @@ fn resolve_effective(
         .and_then(|opts| opts.get("baseUrl"))
         .and_then(serde_json::Value::as_str)
         .map(|value| (dir.clone(), value.to_string()));
+    let proof_base_urls = own_base_url
+        .as_ref()
+        .map_or_else(Vec::new, |(dir, value)| vec![dir.join(value).normalize()]);
 
     let own_paths = compiler_options
         .and_then(|opts| opts.get("paths"))
         .and_then(parse_paths)
         .map(|entries| (dir.clone(), entries));
+    let proof_patterns = own_paths.as_ref().map_or_else(Vec::new, |(_, entries)| {
+        entries.iter().map(|entry| entry.pattern.clone()).collect()
+    });
+    let paths_malformed = compiler_options
+        .and_then(|opts| opts.get("paths"))
+        .is_some_and(|paths| {
+            paths.as_object().is_none_or(|object| {
+                object.iter().any(|(pattern, targets)| {
+                    pattern.bytes().filter(|byte| *byte == b'*').count() > 1
+                        || targets.as_array().is_none_or(|items| {
+                            items.is_empty() || items.iter().any(|item| !item.is_string())
+                        })
+                })
+            })
+        });
+    let proof_redirecting =
+        paths_malformed || config_can_redirect_bare_import(&value, compiler_options);
 
     let own_lib = compiler_options
         .and_then(|opts| opts.get("lib"))
@@ -861,6 +1944,9 @@ fn resolve_effective(
         paths: own_paths,
         lib: own_lib,
         target: own_target,
+        proof_patterns,
+        proof_base_urls,
+        proof_redirecting,
         defects: if own_compiler_options_malformed {
             vec![ConfigDefect::MalformedCompilerOptions]
         } else {
@@ -868,6 +1954,56 @@ fn resolve_effective(
         },
     };
     Ok(inherited.overlay(own))
+}
+
+/// Only options capable of redirecting the bare package away from its npm or
+/// DefinitelyTyped location stop this proof. Package-internal export choices,
+/// project output settings and the global `types` list do not do so.
+fn config_can_redirect_bare_import(
+    _value: &serde_json::Value,
+    options: Option<&serde_json::Value>,
+) -> bool {
+    let Some(options) = options else {
+        return false;
+    };
+    let invalid_base = options
+        .get("baseUrl")
+        .is_some_and(|value| !value.is_string());
+    let roots = options.get("typeRoots").is_some_and(|value| {
+        value.as_array().is_none_or(|items| {
+            items.len() != 1
+                || items[0].as_str().is_none_or(|path| {
+                    Path::new(path).to_path_buf().normalize() != Path::new("node_modules/@types")
+                })
+        })
+    });
+    let suffixes = options.get("moduleSuffixes").is_some_and(|value| {
+        value
+            .as_array()
+            .is_none_or(|items| items.len() != 1 || items[0].as_str() != Some(""))
+    });
+    let flags = ["preserveSymlinks", "noResolve"].into_iter().any(|name| {
+        options
+            .get(name)
+            .is_some_and(|value| value.as_bool() != Some(false))
+    });
+    let classic = match options.get("moduleResolution") {
+        Some(value) => value.as_str().is_none_or(|mode| {
+            !matches!(
+                mode.to_ascii_lowercase().as_str(),
+                "node" | "node10" | "node16" | "nodenext" | "bundler"
+            )
+        }),
+        None => options.get("module").is_some_and(|value| {
+            value.as_str().is_none_or(|module| {
+                !matches!(
+                    module.to_ascii_lowercase().as_str(),
+                    "commonjs" | "node16" | "node18" | "node20" | "nodenext" | "preserve" | "none"
+                )
+            })
+        }),
+    };
+    invalid_base || roots || suffixes || flags || classic
 }
 
 /// `extends` may be a single string or (TS 5.0+) an array of strings applied left to right
@@ -892,25 +2028,25 @@ fn extends_targets(value: &serde_json::Value) -> Result<Vec<String>, ()> {
 /// Resolve an `extends` specifier to a config file path. Handles relative paths
 /// (`"../tsconfig.base.json"`, with or without the `.json` suffix) and a best-effort
 /// `node_modules` lookup for package specifiers (`"@repo/tsconfig/base.json"`). Every
-/// candidate is contained to `canonical_root`, and absolute specifiers are refused
+/// candidate is contained to its authority root, and absolute specifiers are refused
 /// outright — the analyzed repo is untrusted, so `extends` must never escape it.
 fn resolve_extends_path(
     from_dir: &Path,
     specifier: &str,
-    canonical_root: &Path,
+    reader: &ConfigInputReader<'_>,
     reads: &mut HashSet<PathBuf>,
 ) -> Option<PathBuf> {
     if Path::new(specifier).is_absolute() {
         return None;
     }
     if specifier.starts_with('.') {
-        return existing_config_path(&from_dir.join(specifier), canonical_root, reads);
+        return existing_config_path(&from_dir.join(specifier), reader, reads);
     }
     // Bare/package specifier: search `node_modules` from this dir upward.
     let mut current = Some(from_dir);
     while let Some(dir) = current {
         let base = dir.join("node_modules").join(specifier);
-        if let Some(found) = existing_config_path(&base, canonical_root, reads) {
+        if let Some(found) = existing_config_path(&base, reader, reads) {
             return Some(found);
         }
         current = dir.parent();
@@ -920,39 +2056,134 @@ fn resolve_extends_path(
 
 /// Given a path that may omit the extension or point at a directory, return the concrete
 /// config file: the path as-is, with `.json` appended, or `<path>/tsconfig.json`. Only
-/// files whose symlink-resolved location stays under `canonical_root` are returned, so a
+/// files whose symlink-resolved location stays under their authority root are returned, so a
 /// malicious `extends` (`"../../../etc/passwd"`, or a repo symlink pointing out of tree)
 /// can never be read.
 fn existing_config_path(
     path: &Path,
-    canonical_root: &Path,
+    reader: &ConfigInputReader<'_>,
     reads: &mut HashSet<PathBuf>,
 ) -> Option<PathBuf> {
     let direct = path.to_path_buf().normalize();
     reads.insert(direct.clone());
-    if is_contained_file(&direct, canonical_root) {
+    if reader.has_config_file(&direct) {
         return Some(direct);
     }
     let with_json = PathBuf::from(format!("{}.json", path.to_string_lossy())).normalize();
     reads.insert(with_json.clone());
-    if is_contained_file(&with_json, canonical_root) {
+    if reader.has_config_file(&with_json) {
         return Some(with_json);
     }
     let nested = path.join("tsconfig.json").normalize();
     reads.insert(nested.clone());
-    if is_contained_file(&nested, canonical_root) {
+    if reader.has_config_file(&nested) {
         return Some(nested);
     }
     None
 }
 
-/// True when `path` is a regular file whose symlink-resolved location is inside
-/// `canonical_root`. Canonicalization resolves symlinks, so a within-tree symlink that
-/// points outside the repo is rejected too.
-fn is_contained_file(path: &Path, canonical_root: &Path) -> bool {
-    match path.canonicalize() {
-        Ok(resolved) => resolved.is_file() && resolved.starts_with(canonical_root),
-        Err(_) => false,
+/// Reads logical workspace paths through Project. For tree projects, installed
+/// node_modules are host inputs and only the explicit host root may supply them.
+struct ConfigInputReader<'a> {
+    project: &'a dyn Project,
+}
+
+impl<'a> ConfigInputReader<'a> {
+    fn new(project: &'a dyn Project) -> Self {
+        Self { project }
+    }
+
+    fn relative(&self, path: &Path) -> Option<PathBuf> {
+        let normalized = path.to_path_buf().normalize();
+        normalized
+            .strip_prefix(self.project.root())
+            .ok()
+            .map(Path::to_path_buf)
+    }
+
+    fn is_host_external(&self, relative: &Path) -> bool {
+        self.project.host_external_context().is_some()
+            && relative
+                .components()
+                .any(|part| part.as_os_str() == "node_modules")
+    }
+
+    fn host_external_config_path(&self, relative: &Path) -> Option<PathBuf> {
+        let host = self.project.host_external_context()?.host_root.as_ref()?;
+        let root = host.canonicalize().ok()?;
+        let path = host.join(relative).canonicalize().ok()?;
+        (path.starts_with(root) && path.is_file()).then_some(path)
+    }
+
+    fn has_config_file(&self, path: &Path) -> bool {
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let Some(relative) = self.relative(path) else {
+            return false;
+        };
+        let file = ProjectFile::new(self.project.root(), &relative);
+        if self.is_host_external(&relative) {
+            forward_config_evidence(&[JsTsFileEvidence {
+                file,
+                state: JsTsFileState::Unavailable,
+            }]);
+            return self.host_external_config_path(&relative).is_some();
+        }
+        // Record the actual probe, not a later snapshot of the same path.
+        let kind = brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+            self.project.lookup_literal(&relative).1
+        });
+        if CONFIG_EVIDENCE.with_borrow(|stack| !stack.is_empty()) {
+            let evidence = match kind {
+                WorkspacePathKind::File => JsTsFileEvidence {
+                    file,
+                    state: JsTsFileState::PresentPath,
+                },
+                WorkspacePathKind::Absent | WorkspacePathKind::Directory => JsTsFileEvidence {
+                    file,
+                    state: JsTsFileState::Absent,
+                },
+                _ => JsTsFileEvidence {
+                    file,
+                    state: JsTsFileState::Unavailable,
+                },
+            };
+            forward_config_evidence(&[evidence]);
+        }
+        matches!(kind, WorkspacePathKind::File)
+    }
+
+    fn read(&self, path: &Path) -> Result<String, ConfigRefusal> {
+        let relative = self.relative(path).ok_or(ConfigRefusal::Unreadable)?;
+        let file = ProjectFile::new(self.project.root(), &relative);
+        if self.is_host_external(&relative) {
+            forward_config_evidence(&[JsTsFileEvidence {
+                file,
+                state: JsTsFileState::Unavailable,
+            }]);
+            return self.host_external_config_read(&relative);
+        }
+        let (snapshot, evidence) = capture_config_snapshot(self.project, &file);
+        forward_config_evidence(&[evidence]);
+        let snapshot = snapshot
+            .map_err(|_| ConfigRefusal::Unreadable)?
+            .ok_or(ConfigRefusal::TooLarge)?;
+        Ok(snapshot.source().to_owned())
+    }
+
+    fn host_external_config_read(&self, relative: &Path) -> Result<String, ConfigRefusal> {
+        use std::io::Read;
+        let path = self
+            .host_external_config_path(relative)
+            .ok_or(ConfigRefusal::Unreadable)?;
+        let file = std::fs::File::open(path).map_err(|_| ConfigRefusal::Unreadable)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ConfigRefusal::Unreadable)?;
+        if bytes.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(ConfigRefusal::TooLarge);
+        }
+        String::from_utf8(bytes).map_err(|_| ConfigRefusal::Unreadable)
     }
 }
 
@@ -1430,25 +2661,501 @@ fn library_selection_answer(selection: &TypeScriptLibrarySelection) -> [u8; 32] 
 }
 /// Refuse a certificate when a consulted input could not be read. Missing
 /// probes are ordinary negative inputs; oversized or failed reads are not.
-fn configuration_inputs_available(root: &Path, paths: &HashSet<PathBuf>) -> bool {
-    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    paths.iter().all(|path| {
-        if !path.starts_with(root) && !path.starts_with(&canonical) {
-            return true;
-        }
-        match std::fs::metadata(path) {
-            Ok(metadata) if metadata.len() > MAX_CONFIG_BYTES => false,
-            Ok(metadata) if metadata.is_dir() => true,
-            Ok(_) => std::fs::read(path).is_ok(),
-            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-        }
+fn configuration_inputs_available(project: &dyn Project, paths: &HashSet<PathBuf>) -> bool {
+    use brokk_bifrost_core::analyzer::project_reads::{WorkspacePathKind, without_project_reads};
+    let reader = ConfigInputReader::new(project);
+    without_project_reads(|| {
+        paths.iter().all(|path| {
+            let Some(relative) = reader.relative(path) else {
+                return true;
+            };
+            // Host inputs have no workspace authority receipt; do not cache an
+            // answer that depends on an external file or an external negative probe.
+            if reader.is_host_external(&relative) {
+                return false;
+            }
+            let file = ProjectFile::new(project.root(), &relative);
+            match project.lookup_literal(&relative).1 {
+                WorkspacePathKind::Absent | WorkspacePathKind::Directory => {
+                    forward_config_evidence(&[JsTsFileEvidence {
+                        file,
+                        state: JsTsFileState::Absent,
+                    }]);
+                    true
+                }
+                WorkspacePathKind::File => {
+                    let (snapshot, mut evidence) = capture_config_snapshot(project, &file);
+                    let available = matches!(snapshot, Ok(Some(_)));
+                    if matches!(evidence.state, JsTsFileState::Absent) {
+                        evidence.state = JsTsFileState::Unavailable;
+                    }
+                    forward_config_evidence(&[evidence]);
+                    available
+                }
+                WorkspacePathKind::Other
+                | WorkspacePathKind::Refused
+                | WorkspacePathKind::Indeterminate => {
+                    forward_config_evidence(&[JsTsFileEvidence {
+                        file,
+                        state: JsTsFileState::Unavailable,
+                    }]);
+                    false
+                }
+            }
+        })
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONFIG_READ_COUNTS: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static AMBIENT_SCAN_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#18846: shared extends observations must not multiply retained evidence")]
+    fn shared_extends_evidence_is_deduplicated() {
+        let temp = tempfile::tempdir().unwrap();
+        // `FilesystemProject` stores the canonical root. On macOS the temp
+        // root spells `/var/...` while `canonicalize` yields `/private/var/...`,
+        // so every path in this test goes through the canonical root. Normalize
+        // the Windows verbatim spelling exactly as `FilesystemProject` does.
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::write(root.join("shared.json"), "{}").unwrap();
+        for dir in ["one", "two", "three"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(
+                root.join(dir).join("tsconfig.json"),
+                r#"{"extends":"../shared.json"}"#,
+            )
+            .unwrap();
+        }
+        let project = brokk_bifrost_core::analyzer::project::FilesystemProject::new(&root).unwrap();
+        let reader = ConfigInputReader::new(&project);
+        let (_, evidence) = capture_config_evidence(|| {
+            for dir in ["one", "two", "three"] {
+                let mut reads = HashSet::default();
+                let mut budget = MAX_CONFIG_READS;
+                resolve_effective(
+                    &root.join(dir).join("tsconfig.json"),
+                    &[],
+                    &mut budget,
+                    &reader,
+                    &mut reads,
+                )
+                .unwrap();
+            }
+        });
+        let distinct = evidence.iter().collect::<HashSet<_>>();
+        assert_eq!(evidence.len(), distinct.len());
+        assert_eq!(
+            evidence
+                .iter()
+                .filter(|item| item.file.rel_path() == Path::new("shared.json")
+                    && matches!(item.state, JsTsFileState::Present(_)))
+                .count(),
+            1
+        );
+        let file = ProjectFile::new(&root, "shared.json");
+        let (_, conflicting) = capture_config_evidence(|| {
+            forward_config_evidence(&[
+                JsTsFileEvidence {
+                    file: file.clone(),
+                    state: JsTsFileState::Absent,
+                },
+                JsTsFileEvidence {
+                    file,
+                    state: JsTsFileState::Unavailable,
+                },
+            ]);
+        });
+        assert_eq!(conflicting.len(), 2);
+    }
+
+    #[test]
+    fn capture_frames_never_hold_duplicate_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        let item = JsTsFileEvidence {
+            file: ProjectFile::new(&root, "shared.json"),
+            state: JsTsFileState::Absent,
+        };
+        let (_, evidence) = capture_config_evidence(|| {
+            for _ in 0..3 {
+                forward_config_evidence(std::slice::from_ref(&item));
+                // The frame's high-water mark stays at the distinct count.
+                CONFIG_EVIDENCE.with_borrow(|stack| {
+                    assert_eq!(stack.last().unwrap().items, std::slice::from_ref(&item));
+                });
+            }
+        });
+        assert_eq!(evidence, [item]);
+    }
+
+    #[test]
+    #[hardwon("#18846: config existence probes must not add content reads to extends resolution")]
+    fn config_probes_do_not_reread_extends_chain() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("tsconfig.json"),
+            r#"{"extends":"./shared.json"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("shared.json"),
+            r#"{"compilerOptions":{"paths":{"lib":["./src"]}}}"#,
+        )
+        .unwrap();
+        let project = Arc::new(
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(root.path()).unwrap(),
+        );
+        let resolver = AliasResolver::new_budgeted(project, &RetentionBudget::for_tests());
+        let source = ProjectFile::new(root.path(), "app.ts");
+        CONFIG_READ_COUNTS.with_borrow_mut(|counts| *counts = Some(Default::default()));
+        resolver.candidate_bases(&source, "lib");
+        let counts = CONFIG_READ_COUNTS.with_borrow_mut(|counts| counts.take().unwrap());
+        assert_eq!(
+            counts.get(Path::new("tsconfig.json")),
+            Some(&3),
+            "{counts:?}"
+        );
+        assert_eq!(counts.get(Path::new("shared.json")), Some(&2), "{counts:?}");
+    }
+
+    #[test]
+    #[hardwon("#18846: a failed config observation must not poison later broad receipts")]
+    fn config_unavailable_does_not_poison_later_authority() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("other")).unwrap();
+        std::fs::create_dir_all(root.path().join("good")).unwrap();
+        std::fs::write(root.path().join("other/tsconfig.json"), [0xff, 0]).unwrap();
+        std::fs::write(
+            root.path().join("good/tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"library":["./missing"]}}}"#,
+        )
+        .unwrap();
+        let project = Arc::new(
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(root.path()).unwrap(),
+        );
+        let file = ProjectFile::new(project.root(), "other/app.ts");
+        let good = ProjectFile::new(project.root(), "good/app.ts");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let budget = RetentionBudget::for_tests();
+        let resolver = AliasResolver::new_budgeted(project, &budget)
+            .with_configuration_read_recorder(Arc::new(move |authority, _| {
+                if let JsTsReadAuthority::CapturedFiles { files } = authority {
+                    recorded.lock().unwrap().extend(files);
+                }
+            }));
+        assert!(!resolver.nearest_config(&file).inputs_available);
+        assert!(resolver.nearest.get(&file.parent()).is_some());
+        seen.lock().unwrap().clear();
+        assert!(!resolver.nearest_config(&file).inputs_available);
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|item| item.state == JsTsFileState::Unavailable)
+        );
+        seen.lock().unwrap().clear();
+        resolver.npm_module_ownership(
+            &good,
+            "library",
+            brokk_bifrost_core::analyzer::Language::TypeScript,
+            None,
+        );
+        let evidence = seen.lock().unwrap();
+        assert!(
+            evidence.iter().any(
+                |item| item.file.rel_path() == Path::new("good/tsconfig.json")
+                    && matches!(item.state, JsTsFileState::Present(_))
+            ),
+            "{evidence:?}"
+        );
+        assert!(
+            evidence
+                .iter()
+                .all(|item| item.state != JsTsFileState::Unavailable),
+            "{evidence:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#18846: nested memo hits must forward their original config probes")]
+    fn config_evidence_forwards_cached_nearest_into_enclosing_capture() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("app.js"), "export {};\n").unwrap();
+        let project = Arc::new(
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(root.path()).unwrap(),
+        );
+        let file = ProjectFile::new(project.root(), "app.js");
+        let budget = RetentionBudget::for_tests();
+        let resolver = AliasResolver::new_budgeted(project, &budget);
+        assert!(resolver.nearest_config(&file).value.is_none());
+        assert!(resolver.nearest.get(&file.parent()).is_some());
+        std::fs::write(root.path().join("tsconfig.json"), "{}").unwrap();
+        let (_, captured) = capture_config_evidence(|| resolver.nearest_config(&file));
+        assert!(
+            captured
+                .iter()
+                .any(|item| item.file.rel_path() == Path::new("tsconfig.json")
+                    && item.state == JsTsFileState::Absent)
+        );
+        let (_, isolated) = capture_config_evidence(|| {
+            with_precise_config_answer(|| resolver.nearest_config(&file))
+        });
+        assert!(isolated.is_empty());
+        let nested_file = ProjectFile::new(root.path(), "child/app.js");
+        let (_, isolated_build) = capture_config_evidence(|| {
+            with_precise_config_answer(|| resolver.nearest_config(&nested_file))
+        });
+        assert!(isolated_build.is_empty());
+        let (_, built_evidence) = capture_config_evidence(|| resolver.nearest_config(&nested_file));
+        assert!(built_evidence.iter().any(|item| item.file.rel_path()
+            == Path::new("child/tsconfig.json")
+            && item.state == JsTsFileState::Absent));
+        let fresh_project = Arc::new(
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(root.path()).unwrap(),
+        );
+        let ambient_resolver = AliasResolver::new_budgeted(fresh_project, &budget);
+        let inventory = ambient_resolver.ambient_modules(None).unwrap();
+        assert!(
+            inventory
+                .config_files
+                .iter()
+                .any(|item| item.file.rel_path() == Path::new("tsconfig.json")
+                    && matches!(item.state, JsTsFileState::Present(_)))
+        );
+        let (_, nested) = capture_config_evidence(|| ambient_resolver.ambient_modules(None));
+        assert!(
+            nested
+                .iter()
+                .any(|item| item.file.rel_path() == Path::new("tsconfig.json")
+                    && matches!(item.state, JsTsFileState::Present(_)))
+        );
+    }
+
+    #[test]
+    #[hardwon("#17730: compiler options could redirect an npm typed parameter to workspace code")]
+    fn bare_import_proof_rejects_only_redirecting_config_options() {
+        for (text, expected) in [
+            (r#"{"typeRoots":["./typings"]}"#, true),
+            (r#"{"typeRoots":["./node_modules/@types"]}"#, false),
+            (r#"{"moduleSuffixes":[".native",""]}"#, true),
+            (r#"{"moduleSuffixes":[""]}"#, false),
+            (r#"{"moduleResolution":"classic"}"#, true),
+            (r#"{"module":"es2015"}"#, true),
+            (r#"{"noResolve":true}"#, true),
+            (r#"{"preserveSymlinks":true}"#, true),
+            (
+                r#"{"moduleResolution":"bundler","outDir":"dist","composite":true,"types":["node"],"customConditions":["browser"],"resolveJsonModule":true}"#,
+                false,
+            ),
+        ] {
+            let options: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(
+                config_can_redirect_bare_import(&serde_json::Value::Null, Some(&options)),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#17730: scoped DefinitelyTyped workspace and alias overrides were mistaken for registry models"
+    )]
+    fn scoped_definitely_typed_workspace_or_alias_refuses_external_proof() {
+        assert_eq!(definitely_typed_package("express"), "@types/express");
+        assert_eq!(
+            definitely_typed_package("@scope/name"),
+            "@types/scope__name"
+        );
+        for manifest in [
+            r#"{"name":"@types/scope__name"}"#,
+            r#"{"dependencies":{"@types/scope__name":"npm:other@1.0.0"}}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("app.ts"), "export const x = 1;").unwrap();
+            std::fs::write(dir.path().join("package.json"), manifest).unwrap();
+            let project =
+                brokk_bifrost_core::analyzer::project::FilesystemProject::new(dir.path()).unwrap();
+            let file = ProjectFile::new(project.root(), "app.ts");
+            let resolver = AliasResolver::new(Arc::new(project));
+            assert_eq!(
+                resolver.npm_module_ownership(
+                    &file,
+                    "@scope/name",
+                    brokk_bifrost_core::analyzer::Language::TypeScript,
+                    None
+                ),
+                NpmModuleOwnership::Unknown
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#18073: a cancelled query kept reading and parsing every workspace TS file in the cold ambient scan"
+    )]
+    fn cancelled_ambient_scan_stops_and_retry_builds_complete_inventory() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..4 {
+            std::fs::write(
+                dir.path().join(format!("{n}.ts")),
+                format!("declare module \"pkg{n}\" {{}}"),
+            )
+            .unwrap();
+        }
+        let project =
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(dir.path()).unwrap();
+        let budget = RetentionBudget::for_tests();
+        let records = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::clone(&records);
+        let resolver = AliasResolver::new_budgeted(Arc::new(project), &budget)
+            .with_configuration_read_recorder(Arc::new(move |authority, _| {
+                if matches!(authority, JsTsReadAuthority::CapturedFiles { .. }) {
+                    recorded.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        let token = CancellationToken::new();
+        let trigger = token.clone();
+        let scans = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&scans);
+        AMBIENT_SCAN_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                trigger.cancel();
+            }))
+        });
+        assert!(resolver.ambient_modules(Some(&token)).is_none());
+        AMBIENT_SCAN_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+        assert!(resolver.ambient.get(&0).is_none());
+        assert_eq!(records.load(Ordering::SeqCst), 0);
+        let inventory = resolver.ambient_modules(None).unwrap();
+        assert!(inventory.complete);
+        assert_eq!(inventory.names.len(), 4);
+        assert_eq!(records.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[hardwon(
+        "#17730: ambient inventory receipt was reread on every field and could not be skipped across captures"
+    )]
+    fn ambient_inventory_records_once_per_capture_and_again_for_new_or_unknown_captures() {
+        use brokk_bifrost_core::analyzer::memo_attribution::CaptureIdentity;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.ts"), "export const x = 1;").unwrap();
+        let project =
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(dir.path()).unwrap();
+        let budget = RetentionBudget::for_tests();
+        let captures = Arc::new(AtomicU64::new(1));
+        let records = Arc::new(AtomicUsize::new(0));
+        let capture_reader = Arc::clone(&captures);
+        let record_counter = Arc::clone(&records);
+        let resolver = AliasResolver::new_budgeted(Arc::new(project), &budget)
+            .with_capture_identity(Arc::new(move || {
+                match capture_reader.load(Ordering::SeqCst) {
+                    0 => None,
+                    id => Some(CaptureIdentity(id)),
+                }
+            }))
+            .with_configuration_read_recorder(Arc::new(move |authority, paths| {
+                if let JsTsReadAuthority::CapturedFiles { files } = authority {
+                    assert_eq!(files.len(), 1);
+                    assert!(paths.is_empty());
+                    record_counter.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        assert!(resolver.ambient_modules(None).unwrap().complete);
+        assert!(resolver.ambient_modules(None).unwrap().complete);
+        assert_eq!(records.load(Ordering::SeqCst), 1);
+        captures.store(2, Ordering::SeqCst);
+        resolver.ambient_modules(None).unwrap();
+        assert_eq!(records.load(Ordering::SeqCst), 2);
+        captures.store(0, Ordering::SeqCst);
+        resolver.ambient_modules(None).unwrap();
+        resolver.ambient_modules(None).unwrap();
+        assert_eq!(records.load(Ordering::SeqCst), 4);
+        captures.store(1, Ordering::SeqCst);
+        resolver.ambient_modules(None).unwrap();
+        assert_eq!(records.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn workspace_package_dependency_inputs_record_once_per_capture() {
+        use brokk_bifrost_core::analyzer::memo_attribution::CaptureIdentity;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"app","dependencies":{"react":"^18"}}"#,
+        )
+        .unwrap();
+        let project =
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(dir.path()).unwrap();
+        // The recorded dependency inputs are the package index's manifest
+        // paths, which an analyzer supplies from its own listing. Name that
+        // listing explicitly, as the workspace-package fixtures do, so the
+        // recorder observes one manifest instead of an empty inventory.
+        let files =
+            std::collections::BTreeSet::from([brokk_bifrost_core::analyzer::ProjectFile::new(
+                project.root(),
+                "package.json",
+            )]);
+        let packages = WorkspacePackageIndex::build_with_reads(
+            &project,
+            &files,
+            &mut std::collections::HashSet::default(),
+        );
+        let budget = RetentionBudget::for_tests();
+        let captures = Arc::new(AtomicU64::new(1));
+        let records = Arc::new(AtomicUsize::new(0));
+        let capture_reader = Arc::clone(&captures);
+        let record_counter = Arc::clone(&records);
+        let resolver = AliasResolver::new_budgeted(Arc::new(project), &budget)
+            .with_capture_identity(Arc::new(move || {
+                match capture_reader.load(Ordering::SeqCst) {
+                    0 => None,
+                    id => Some(CaptureIdentity(id)),
+                }
+            }))
+            .with_configuration_read_recorder(Arc::new(move |authority, paths| {
+                if let JsTsReadAuthority::CapturedFiles { files } = authority {
+                    assert_eq!(files.len(), 1);
+                    assert!(paths.is_empty());
+                    record_counter.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        assert!(resolver.record_package_dependency_inputs(&packages));
+        assert!(resolver.record_package_dependency_inputs(&packages));
+        assert_eq!(records.load(Ordering::SeqCst), 1);
+        captures.store(2, Ordering::SeqCst);
+        assert!(resolver.record_package_dependency_inputs(&packages));
+        assert_eq!(records.load(Ordering::SeqCst), 2);
+        captures.store(0, Ordering::SeqCst);
+        assert!(resolver.record_package_dependency_inputs(&packages));
+        assert!(resolver.record_package_dependency_inputs(&packages));
+        assert_eq!(records.load(Ordering::SeqCst), 4);
+        captures.store(1, Ordering::SeqCst);
+        assert!(resolver.record_package_dependency_inputs(&packages));
+        assert_eq!(records.load(Ordering::SeqCst), 5);
+    }
 
     fn entry(pattern: &str, replacements: &[&str]) -> AliasEntry {
         AliasEntry {
@@ -1528,6 +3235,267 @@ mod tests {
             brokk_bifrost_core::analyzer::project::FilesystemProject::new(root)
                 .expect("temporary alias-resolution root is a directory"),
         ))
+    }
+
+    #[test]
+    fn workspace_package_prefers_existing_types_before_foreign_source() {
+        use crate::imports::{
+            JsTsModuleResolution, resolve_js_ts_binder_module, resolve_js_ts_module_specifier,
+        };
+        use brokk_bifrost_core::analyzer::Language;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        let temp = tempfile::tempdir().unwrap();
+        // `FilesystemProject` stores the canonical root. On macOS the temp
+        // root spells `/var/...` while `canonicalize` yields
+        // `/private/var/...`, so spell every fixture and `ProjectFile` path
+        // through the canonical, normalized root. `normalize` also covers the
+        // Windows verbatim spelling.
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"local","module":"index.js","types":"index.d.ts","exports":{".":{"default":"./index.js","types":"./index.d.ts"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("index.js"), "export const x = 1;").unwrap();
+        std::fs::write(root.join("index.d.ts"), "export declare const x: number;").unwrap();
+        std::fs::write(root.join("app.ts"), "import {x} from 'local'; x;").unwrap();
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let resolver = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(root.clone(), "app.ts");
+        let target = ProjectFile::new(root.clone(), "index.d.ts");
+        assert_eq!(
+            resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                "local",
+                Language::TypeScript,
+                Some(&resolver)
+            ),
+            std::slice::from_ref(&target)
+        );
+        assert_eq!(
+            resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "local",
+                Language::TypeScript,
+                Some(&resolver)
+            ),
+            JsTsModuleResolution::Resolved(vec![target])
+        );
+    }
+
+    #[test]
+    #[hardwon("#18928: an earlier foreign package-map target was hidden by a later source")]
+    fn package_map_foreign_fallback_is_incomplete() {
+        use crate::imports::{
+            JsTsModuleResolution, resolve_js_ts_binder_module, resolve_js_ts_module_specifier,
+        };
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::write(root.join("package.json"), r##"{"name":"local","imports":{"#lib":["./first.mjs","./fallback.ts"]},"exports":{"./feature":["./first.mjs","./fallback.ts"]}}"##).unwrap();
+        std::fs::write(root.join("first.mjs"), "export const x = 1;").unwrap();
+        std::fs::write(root.join("fallback.ts"), "export const x = 1;").unwrap();
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let resolver = AliasResolver::new(project.clone()).with_configuration_read_recorder(
+            Arc::new(move |authority, _| recorded.lock().unwrap().push(authority)),
+        );
+        let source = ProjectFile::new(root.clone(), "app.ts");
+        for specifier in ["#lib", "local/feature"] {
+            let answer = resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                specifier,
+                Language::TypeScript,
+                Some(&resolver),
+            );
+            let JsTsModuleResolution::Unanalyzed(target) = answer else {
+                panic!("expected incomplete, got {answer:?}");
+            };
+            assert_eq!(target.target.rel_path(), Path::new("first.mjs"));
+            assert_eq!(
+                target.competing_source.unwrap().rel_path(),
+                Path::new("fallback.ts")
+            );
+            assert_eq!(
+                resolve_js_ts_module_specifier(
+                    project.as_ref(),
+                    &source,
+                    specifier,
+                    Language::TypeScript,
+                    Some(&resolver)
+                ),
+                [ProjectFile::new(root.clone(), "fallback.ts")]
+            );
+        }
+        assert!(calls.lock().unwrap().iter().any(|a| matches!(a, JsTsReadAuthority::ModulePathObservation { file, kind: brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File, .. } if file.rel_path() == Path::new("first.mjs"))));
+        std::fs::remove_file(root.join("first.mjs")).unwrap();
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let resolver = AliasResolver::new(project.clone()).with_configuration_read_recorder(
+            Arc::new(move |authority, _| recorded.lock().unwrap().push(authority)),
+        );
+        assert_eq!(
+            resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "#lib",
+                Language::TypeScript,
+                Some(&resolver)
+            ),
+            JsTsModuleResolution::Resolved(vec![ProjectFile::new(root.clone(), "fallback.ts")])
+        );
+        assert!(calls.lock().unwrap().iter().any(|a| matches!(a, JsTsReadAuthority::ModulePathObservation { file, kind: brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Absent, .. } if file.rel_path() == Path::new("first.mjs"))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#19743: later refused package targets masked the selected exact target")]
+    fn package_map_stops_after_first_exact_target() {
+        use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("unused.vue"), "outside").unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r##"{"name":"local","imports":{"#widget":["./Widget.vue","./unused.vue"]}}"##,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("Widget.vue"), "widget").unwrap();
+        std::fs::write(root.path().join("app.ts"), "export {};").unwrap();
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let link = root.path().join("unused.vue");
+        let outside_file = outside.path().join("unused.vue");
+        let aliases = AliasResolver::new(project.clone()).with_configuration_read_recorder(
+            Arc::new(move |authority, _| {
+                if matches!(
+                    authority,
+                    JsTsReadAuthority::ModulePathObservation { .. }
+                        | JsTsReadAuthority::UnresolvedModulePaths { .. }
+                ) && !link.exists()
+                {
+                    symlink(&outside_file, &link).unwrap();
+                }
+                recorded.lock().unwrap().push(authority)
+            }),
+        );
+        let source = ProjectFile::new(root.path(), "app.ts");
+        let answer = resolve_js_ts_binder_module(
+            project.as_ref(),
+            &source,
+            "#widget",
+            Language::TypeScript,
+            Some(&aliases),
+        );
+        assert!(
+            matches!(answer, JsTsModuleResolution::Unanalyzed(ref t) if t.target.rel_path() == Path::new("Widget.vue")),
+            "{answer:?}"
+        );
+        assert!(!calls.lock().unwrap().iter().any(|a| matches!(a, JsTsReadAuthority::ModulePathObservation { file, .. } if file.rel_path() == Path::new("unused.vue"))));
+    }
+
+    #[test]
+    #[hardwon(
+        "#19743: earlier unsupported package targets and extensionless exact targets were skipped"
+    )]
+    fn package_map_unsupported_and_extensionless_targets() {
+        use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("package.json"), r##"{"name":"local","imports":{"#widget":["./Widget.vue","./fallback.ts"],"#sole":"./Widget.vue","#entry":"./entry"}}"##).unwrap();
+        for name in ["Widget.vue", "fallback.ts", "entry"] {
+            std::fs::write(root.path().join(name), "export const x = 1;").unwrap();
+        }
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let aliases = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(root.path(), "app.ts");
+        for (specifier, target) in [
+            ("#widget", "Widget.vue"),
+            ("#sole", "Widget.vue"),
+            ("#entry", "entry"),
+        ] {
+            let answer = resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                specifier,
+                Language::TypeScript,
+                Some(&aliases),
+            );
+            let JsTsModuleResolution::Unanalyzed(found) = answer else {
+                panic!("{specifier}: {answer:?}")
+            };
+            assert_eq!(found.target.rel_path(), Path::new(target));
+        }
+    }
+
+    #[test]
+    #[hardwon("#19474: extensionless files were reported unresolved rather than unanalyzed")]
+    fn extensionless_relative_preserves_source_and_directory_precedence() {
+        use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::create_dir(root.join("pkg")).unwrap();
+        for name in ["entry", "foo", "foo.ts", "pkg/index.ts"] {
+            std::fs::write(root.join(name), "export const x = 1;").unwrap();
+        }
+        let project = FilesystemProject::new(&root).unwrap();
+        let source = ProjectFile::new(root.clone(), "app.ts");
+        let resolve =
+            |s| resolve_js_ts_binder_module(&project, &source, s, Language::TypeScript, None);
+        assert!(
+            matches!(resolve("./entry"), JsTsModuleResolution::Unanalyzed(t) if t.target.rel_path() == Path::new("entry"))
+        );
+        for (s, target) in [("./foo", "foo.ts"), ("./pkg", "pkg/index.ts")] {
+            assert_eq!(
+                resolve(s),
+                JsTsModuleResolution::Resolved(vec![ProjectFile::new(root.clone(), target)])
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#18928: package map redesign changed bare barriers and condition ranking")]
+    fn package_map_preserves_bare_barrier_and_condition_rank() {
+        use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::create_dir(root.join("pkg")).unwrap();
+        std::fs::write(
+            root.join("pkg/package.json"),
+            r#"{"name":"pkg","exports":{"./feature":"./feature.ts"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("package.json"), r##"{"name":"local","imports":{"#barrier":["pkg","./fallback.ts"],"#rank":{"source":["./missing.ts",{"default":"./dist.ts"}],"custom":"./src.ts"}}}"##).unwrap();
+        for path in ["fallback.ts", "dist.ts", "src.ts"] {
+            std::fs::write(root.join(path), "export const x = 1;").unwrap();
+        }
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let resolver = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(root.clone(), "app.ts");
+        let resolve = |specifier| {
+            resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                specifier,
+                Language::TypeScript,
+                Some(&resolver),
+            )
+        };
+        assert_eq!(resolve("#barrier"), JsTsModuleResolution::External);
+        assert_eq!(
+            resolve("#rank"),
+            JsTsModuleResolution::Resolved(vec![ProjectFile::new(root.clone(), "src.ts")])
+        );
     }
 
     fn deliver_in(root: &Path) -> ProjectFile {
@@ -1770,17 +3738,122 @@ mod tests {
         let resolver = resolver_for(root);
         assert_eq!(
             resolver.candidate_bases(&deliver_in(root), "@lib"),
-            [PathBuf::from("new/lib")]
+            [PathBuf::from("new/lib"), PathBuf::from("new/@lib")]
         );
         assert_eq!(
             resolver.candidate_bases(&deliver_in(root), "@/file.ts"),
-            [PathBuf::from("new/first/file.ts")]
+            [
+                PathBuf::from("new/first/file.ts"),
+                PathBuf::from("new/@/file.ts")
+            ]
+        );
+    }
+
+    #[test]
+    #[hardwon("#18300: a later alias fallback failed to record earlier missing paths")]
+    fn successful_alias_fallback_records_earlier_probes() {
+        use brokk_bifrost_core::analyzer::Language;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        use std::sync::Mutex;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().normalize();
+        std::fs::create_dir_all(root.join("actual")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@/*":["missing/*","actual/*"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("actual/value.ts"), "export const value = 1;").unwrap();
+        std::fs::write(root.join("peer.tsx"), "export const peer = 1;").unwrap();
+        std::fs::write(root.join("main.ts"), "import {value} from '@/value';").unwrap();
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let receipts = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&receipts);
+        let resolver = AliasResolver::new(project.clone()).with_configuration_read_recorder(
+            Arc::new(move |authority, _| {
+                if let JsTsReadAuthority::UnresolvedModulePaths { paths, .. } = authority {
+                    sink.lock().unwrap().extend(paths);
+                }
+            }),
+        );
+        let source = ProjectFile::new(root.clone(), "main.ts");
+        let files = crate::imports::resolve_js_ts_module_specifier(
+            project.as_ref(),
+            &source,
+            "@/value",
+            Language::TypeScript,
+            Some(&resolver),
+        );
+        assert_eq!(files.len(), 1);
+        assert!(
+            receipts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| f.rel_path() == Path::new("missing/value.ts"))
+        );
+        receipts.lock().unwrap().clear();
+        let result = crate::imports::resolve_js_ts_binder_module(
+            project.as_ref(),
+            &source,
+            "@/value",
+            Language::TypeScript,
+            Some(&resolver),
+        );
+        assert!(matches!(
+            result,
+            crate::imports::JsTsModuleResolution::Resolved(_)
+        ));
+        assert!(
+            receipts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| f.rel_path() == Path::new("missing/value.ts"))
+        );
+        receipts.lock().unwrap().clear();
+        let files = crate::imports::resolve_js_ts_module_specifier(
+            project.as_ref(),
+            &source,
+            "./peer.js",
+            Language::TypeScript,
+            Some(&resolver),
+        );
+        assert_eq!(files, [ProjectFile::new(root.clone(), "peer.tsx")]);
+        assert!(
+            receipts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| f.rel_path() == Path::new("peer.ts"))
+        );
+        receipts.lock().unwrap().clear();
+        let result = crate::imports::resolve_js_ts_binder_module(
+            project.as_ref(),
+            &source,
+            "./peer.js",
+            Language::TypeScript,
+            Some(&resolver),
+        );
+        assert!(matches!(
+            result,
+            crate::imports::JsTsModuleResolution::Resolved(_)
+        ));
+        assert!(
+            receipts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| f.rel_path() == Path::new("peer.ts"))
         );
     }
 
     #[test]
     fn extends_chain_accepts_exact_depth_limit() {
-        let dir = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        // The project canonicalizes its root, so the config path must be
+        // spelled under that root to count as a workspace file.
+        let dir = temp.path().canonicalize().unwrap().normalize();
         for depth in [15, 16, 17] {
             for index in 0..=depth {
                 let config = if index == depth {
@@ -1788,11 +3861,9 @@ mod tests {
                 } else {
                     serde_json::json!({"extends":format!("./{}.json",index+1)})
                 };
-                std::fs::write(dir.path().join(format!("{index}.json")), config.to_string())
-                    .unwrap();
+                std::fs::write(dir.join(format!("{index}.json")), config.to_string()).unwrap();
             }
-            let selection =
-                effective_library_selection_for_config(&dir.path().join("0.json"), dir.path());
+            let selection = effective_library_selection_for_config(&dir.join("0.json"), &dir);
             assert_eq!(
                 selection.is_complete(),
                 depth <= 16,
@@ -1802,6 +3873,545 @@ mod tests {
                 assert_eq!(selection.libraries(), ["es2015"]);
             }
         }
+    }
+
+    struct TreeProject {
+        root: PathBuf,
+        host: brokk_bifrost_core::analyzer::tree_identity::HostExternalContext,
+        files: std::collections::BTreeMap<PathBuf, String>,
+    }
+
+    impl Project for TreeProject {
+        fn root(&self) -> &Path {
+            &self.root
+        }
+        fn host_external_context(
+            &self,
+        ) -> Option<&brokk_bifrost_core::analyzer::tree_identity::HostExternalContext> {
+            Some(&self.host)
+        }
+        fn analyzer_languages(
+            &self,
+        ) -> std::collections::BTreeSet<brokk_bifrost_core::analyzer::Language> {
+            Default::default()
+        }
+        fn all_files(&self) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            Ok(self
+                .files
+                .keys()
+                .map(|path| ProjectFile::new(&self.root, path))
+                .collect())
+        }
+        fn analyzable_files(
+            &self,
+            _: brokk_bifrost_core::analyzer::Language,
+        ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.all_files()
+        }
+        fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+            self.files
+                .contains_key(path)
+                .then(|| ProjectFile::new(&self.root, path))
+        }
+        fn lookup_literal(
+            &self,
+            path: &Path,
+        ) -> (
+            Option<ProjectFile>,
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+        ) {
+            use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+            let file = self.file_by_rel_path(path);
+            let kind = if file.is_some() {
+                WorkspacePathKind::File
+            } else {
+                WorkspacePathKind::Absent
+            };
+            (file, kind)
+        }
+        fn read_source_snapshot_limited(
+            &self,
+            file: &ProjectFile,
+            max: usize,
+        ) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot>>
+        {
+            let source = self
+                .files
+                .get(file.rel_path())
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+            Ok((source.len() <= max).then(|| {
+                brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot::disk(source.clone())
+            }))
+        }
+    }
+
+    type PackageWaveGate = Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>;
+
+    struct FaultProject {
+        inner: TreeProject,
+        counter: brokk_bifrost_core::analyzer::configuration::SelectedFailureCounter,
+        fail: std::sync::atomic::AtomicBool,
+        failure_path: PathBuf,
+        gate: Option<PackageWaveGate>,
+    }
+
+    impl Project for FaultProject {
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+        fn host_external_context(
+            &self,
+        ) -> Option<&brokk_bifrost_core::analyzer::tree_identity::HostExternalContext> {
+            self.inner.host_external_context()
+        }
+        fn analyzer_languages(
+            &self,
+        ) -> std::collections::BTreeSet<brokk_bifrost_core::analyzer::Language> {
+            self.inner.analyzer_languages()
+        }
+        fn all_files(&self) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.all_files()
+        }
+        fn analyzable_files(
+            &self,
+            language: brokk_bifrost_core::analyzer::Language,
+        ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.analyzable_files(language)
+        }
+        fn all_files_with_omissions(
+            &self,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+        {
+            Ok(
+                brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                    Arc::new(self.all_files()?),
+                    Arc::new(Vec::new()),
+                ),
+            )
+        }
+        fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+            self.inner.file_by_rel_path(path)
+        }
+        fn lookup_literal(
+            &self,
+            path: &Path,
+        ) -> (
+            Option<ProjectFile>,
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+        ) {
+            self.inner.lookup_literal(path)
+        }
+        fn selected_failure_counter(
+            &self,
+        ) -> Option<&brokk_bifrost_core::analyzer::configuration::SelectedFailureCounter> {
+            Some(&self.counter)
+        }
+        fn read_source_snapshot_limited(
+            &self,
+            file: &ProjectFile,
+            max: usize,
+        ) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot>>
+        {
+            let failing = file.rel_path() == self.failure_path
+                && self.fail.swap(false, std::sync::atomic::Ordering::SeqCst);
+            if failing {
+                self.counter.bump();
+                if let Some(gate) = &self.gate {
+                    let (lock, wake) = &**gate;
+                    let mut state = lock.lock().unwrap();
+                    state.0 = true;
+                    wake.notify_all();
+                    while !state.1 {
+                        state = wake.wait(state).unwrap();
+                    }
+                }
+                let error = brokk_bifrost_core::analyzer::store_error::StoreError::new(
+                    "selected config failed",
+                );
+                brokk_bifrost_core::analyzer::configuration::observe_selected_store_failure(&error);
+                return Err(std::io::Error::other(error));
+            }
+            self.inner.read_source_snapshot_limited(file, max)
+        }
+    }
+
+    #[test]
+    #[hardwon("#18442: successful reprobe laundered a failed ambient fill")]
+    fn failed_fill_is_not_laundered_by_reprobe() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let project = Arc::new(FaultProject {
+            inner: TreeProject {
+                root: root.clone(),
+                host: Default::default(),
+                files: [(
+                    PathBuf::from("tsconfig.json"),
+                    r#"{"compilerOptions":{"paths":{"@/*":["src/*"]}}}"#.to_owned(),
+                )]
+                .into_iter()
+                .collect(),
+            },
+            counter: Default::default(),
+            fail: std::sync::atomic::AtomicBool::new(true),
+            failure_path: PathBuf::from("tsconfig.json"),
+            gate: None,
+        });
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        let resolver = AliasResolver::new_budgeted(project.clone(), &budget);
+        assert!(
+            !resolver
+                .ambient_modules(None)
+                .expect("ambient modules")
+                .complete
+        );
+        assert!(
+            resolver
+                .ambient_modules(None)
+                .expect("ambient modules")
+                .complete
+        );
+    }
+
+    #[test]
+    #[hardwon("#18442: unresolved-probe receipt re-resolved after a failed package fill")]
+    fn unresolved_probes_use_failed_package_selection() {
+        use brokk_bifrost_core::analyzer::Language;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let project = Arc::new(FaultProject {
+            inner: TreeProject {
+                root: root.clone(),
+                host: Default::default(),
+                files: [
+                    ("package.json", r#"{"name":"p","main":"src/index.ts"}"#),
+                    ("src/app.ts", ""),
+                    ("src/index.ts", "export const value = 1;"),
+                ]
+                .into_iter()
+                .map(|(path, text)| (PathBuf::from(path), text.to_owned()))
+                .collect(),
+            },
+            counter: Default::default(),
+            fail: std::sync::atomic::AtomicBool::new(true),
+            failure_path: PathBuf::from("package.json"),
+            gate: None,
+        });
+        let captures = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&captures);
+        let resolver = AliasResolver::new_budgeted(
+            project.clone(),
+            &RetentionBudget::for_test_capacity(1024 * 1024),
+        )
+        .with_configuration_read_recorder(Arc::new(move |authority, _| {
+            if let JsTsReadAuthority::UnresolvedModulePaths { paths, .. } = authority {
+                captured.lock().unwrap().push(paths);
+            }
+        }));
+        let source = ProjectFile::new(&root, "src/app.ts");
+        let resolve = || {
+            crate::imports::resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                "p",
+                Language::TypeScript,
+                Some(&resolver),
+            )
+        };
+        assert!(resolve().is_empty());
+        assert_eq!(*captures.lock().unwrap(), vec![Vec::<ProjectFile>::new()]);
+        assert_eq!(resolve(), vec![ProjectFile::new(&root, "src/index.ts")]);
+    }
+
+    #[test]
+    #[hardwon("#18442: wave replay must taint fills opened after the original failure")]
+    fn package_wave_replays_failure_to_both_waiters() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        let project = Arc::new(FaultProject {
+            inner: TreeProject {
+                root: dir.path().to_path_buf(),
+                host: Default::default(),
+                files: [(
+                    PathBuf::from("package.json"),
+                    r#"{"name":"p","main":"src/index.ts"}"#.to_owned(),
+                )]
+                .into_iter()
+                .collect(),
+            },
+            counter: Default::default(),
+            fail: std::sync::atomic::AtomicBool::new(true),
+            failure_path: PathBuf::from("package.json"),
+            gate: Some(gate.clone()),
+        });
+        let resolver = Arc::new(AliasResolver::new_budgeted(
+            project.clone(),
+            &RetentionBudget::for_test_capacity(1024 * 1024),
+        ));
+        std::thread::scope(|scope| {
+            let run = || {
+                let outer =
+                    brokk_bifrost_core::analyzer::configuration::SelectedConfigurationFill::begin(
+                        Some(&project.counter),
+                    );
+                let (_, tainted) = resolver.workspace_packages();
+                let (retain, observed) = outer.finish();
+                assert!(tainted);
+                assert!(!retain);
+                assert!(observed.is_some());
+            };
+            let first = scope.spawn(run);
+            let (lock, wake) = &*gate;
+            let mut state = lock.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !state.0 {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    state.1 = true;
+                    wake.notify_all();
+                    drop(state);
+                    panic!("injected package read was never reached");
+                }
+                state = wake.wait_timeout(state, remaining).unwrap().0;
+            }
+            drop(state);
+            let counter = &project.counter;
+            let second = scope.spawn(move || {
+                let fill = brokk_bifrost_core::analyzer::configuration::SelectedConfigurationFill::begin_parallel(Some(counter));
+                run();
+                assert!(!fill.finish(), "a fill joining an already failed wave must not retain");
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while resolver
+                .packages_wave
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|wave| wave.strong_count() < 2)
+            {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            wake.notify_all();
+            drop(state);
+            first.join().unwrap();
+            second.join().unwrap();
+        });
+        assert!(!resolver.workspace_packages().1);
+    }
+
+    #[test]
+    fn tree_workspace_config_manifest_and_module_use_project_contents() {
+        use brokk_bifrost_core::analyzer::Language;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("synthetic");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"lib":["dom"]}}"#,
+        )
+        .unwrap();
+        let project = Arc::new(TreeProject {
+            root: root.clone(),
+            host: Default::default(),
+            files: [
+                (
+                    "tsconfig.json",
+                    r#"{"extends":"./base.json","compilerOptions":{"paths":{"@/*":["src/*"]}}}"#,
+                ),
+                ("base.json", r#"{"compilerOptions":{"lib":["es2015"]}}"#),
+                (
+                    "package.json",
+                    r#"{"name":"workspace-pkg","main":"src/target.ts"}"#,
+                ),
+                ("src/target.ts", "export const target = 1;"),
+            ]
+            .into_iter()
+            .map(|(path, text)| (PathBuf::from(path), text.to_owned()))
+            .collect(),
+        });
+        let resolver = AliasResolver::new(project.clone());
+        let source = ProjectFile::new(&root, "src/app.ts");
+        assert_eq!(
+            resolver.effective_library_selection(&source).libraries(),
+            ["es2015"]
+        );
+        assert_eq!(
+            resolver.workspace_package_bases(&source, "workspace-pkg"),
+            [PathBuf::from("src/target.ts")]
+        );
+        assert_eq!(
+            crate::imports::resolve_js_ts_module_specifier(
+                project.as_ref(),
+                &source,
+                "./target",
+                Language::TypeScript,
+                Some(&resolver)
+            ),
+            [ProjectFile::new(&root, "src/target.ts")]
+        );
+    }
+
+    #[test]
+    fn tree_extends_uses_only_explicit_host_node_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("synthetic");
+        let host = dir.path().join("host");
+        for base in [&root, &host] {
+            std::fs::create_dir_all(base.join("node_modules/preset")).unwrap();
+        }
+        std::fs::write(
+            root.join("node_modules/preset/tsconfig.json"),
+            r#"{"compilerOptions":{"lib":["dom"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            host.join("node_modules/preset/tsconfig.json"),
+            r#"{"compilerOptions":{"lib":["es2015"]}}"#,
+        )
+        .unwrap();
+        let mut project = TreeProject {
+            root: root.clone(),
+            host: Default::default(),
+            files: [(
+                PathBuf::from("tsconfig.json"),
+                r#"{"extends":"preset/tsconfig.json"}"#.to_owned(),
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let source = ProjectFile::new(&root, "src/app.ts");
+        let resolver = AliasResolver::new(Arc::new(project));
+        assert!(!resolver.effective_library_selection(&source).is_complete());
+        project = TreeProject {
+            root: root.clone(),
+            host: brokk_bifrost_core::analyzer::tree_identity::HostExternalContext {
+                host_root: Some(host),
+                ..Default::default()
+            },
+            files: [(
+                PathBuf::from("tsconfig.json"),
+                r#"{"extends":"preset/tsconfig.json"}"#.to_owned(),
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let resolver = AliasResolver::new(Arc::new(project));
+        assert_eq!(
+            resolver.effective_library_selection(&source).libraries(),
+            ["es2015"]
+        );
+        assert!(resolver.library_selection_fact_answer(&source).is_none());
+    }
+
+    #[test]
+    fn host_preset_alias_map_is_not_memoized() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("synthetic");
+        let host = dir.path().join("host");
+        std::fs::create_dir_all(host.join("node_modules/preset")).unwrap();
+        let preset = host.join("node_modules/preset/tsconfig.json");
+        std::fs::write(
+            &preset,
+            r#"{"compilerOptions":{"paths":{"@/*":["first/*"]}}}"#,
+        )
+        .unwrap();
+        let project = TreeProject {
+            root: root.clone(),
+            host: brokk_bifrost_core::analyzer::tree_identity::HostExternalContext {
+                host_root: Some(host),
+                ..Default::default()
+            },
+            files: [(
+                PathBuf::from("tsconfig.json"),
+                r#"{"extends":"preset/tsconfig.json"}"#.to_owned(),
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let budget = RetentionBudget::for_tests();
+        let resolver = AliasResolver::new_budgeted(Arc::new(project), &budget);
+        let config = root.join("tsconfig.json");
+        let first = resolver.alias_map(&config);
+        assert!(!first.inputs_available);
+        assert!(first.value.is_some());
+        assert!(resolver.maps.get(&config).is_none());
+        std::fs::write(
+            &preset,
+            r#"{"compilerOptions":{"paths":{"@/*":["second/*"]}}}"#,
+        )
+        .unwrap();
+        let second = resolver.alias_map(&config);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            second.value.as_ref().unwrap().entries[0].replacements,
+            ["second/*"]
+        );
+        assert!(resolver.maps.get(&config).is_none());
+    }
+
+    #[test]
+    fn alias_cache_charges_and_releases_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@/*":["src/*"]}}}"#,
+        )
+        .unwrap();
+        let budget = RetentionBudget::for_tests();
+        let project = brokk_bifrost_core::analyzer::project::FilesystemProject::new(&root).unwrap();
+        let resolver = AliasResolver::new_budgeted(Arc::new(project), &budget);
+        let source = ProjectFile::new(&root, "src/app.ts");
+        assert!(!resolver.candidate_bases(&source, "@/example").is_empty());
+        assert!(budget.accounted_bytes() > 0);
+        let held = resolver.alias_map(&root.join("tsconfig.json"));
+        resolver.maps.invalidate_all();
+        drop(resolver);
+        assert!(budget.accounted_bytes() > 0);
+        drop(held);
+        budget.run_pending_tasks();
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    fn alias_cache_separates_tree_content_and_placement() {
+        let root = brokk_bifrost_core::test_support::absolute_test_root("virtual/jsts-tree");
+        let budget = RetentionBudget::for_tests();
+        let make = |path: &str, target: &str| {
+            let config = format!(r#"{{"compilerOptions":{{"paths":{{"@/*":["{target}/*"]}}}}}}"#);
+            AliasResolver::new_budgeted(
+                Arc::new(TreeProject {
+                    root: root.clone(),
+                    host: Default::default(),
+                    files: [(PathBuf::from(path), config)].into_iter().collect(),
+                }),
+                &budget,
+            )
+        };
+        let first = make("tsconfig.json", "one");
+        let second = make("tsconfig.json", "two");
+        let placed = make("nested/tsconfig.json", "one");
+        let root_source = ProjectFile::new(&root, "app.ts");
+        let nested_source = ProjectFile::new(&root, "nested/app.ts");
+        assert_eq!(
+            first.candidate_bases(&root_source, "@/file"),
+            [PathBuf::from("one/file")]
+        );
+        assert_eq!(
+            second.candidate_bases(&root_source, "@/file"),
+            [PathBuf::from("two/file")]
+        );
+        assert_eq!(
+            placed.candidate_bases(&nested_source, "@/file"),
+            [PathBuf::from("nested/one/file")]
+        );
+        drop((first, second, placed));
+        budget.run_pending_tasks();
+        assert_eq!(budget.accounted_bytes(), 0);
     }
 
     struct UnavailableProject {
@@ -1825,8 +4435,12 @@ mod tests {
         ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
             unimplemented!()
         }
-        fn file_by_rel_path(&self, _: &Path) -> Option<ProjectFile> {
-            unimplemented!()
+        fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+            use brokk_bifrost_core::analyzer::project_reads::{
+                WorkspacePathKind, workspace_path_kind,
+            };
+            (workspace_path_kind(&self.root, path) == WorkspacePathKind::File)
+                .then(|| ProjectFile::new(&self.root, path))
         }
     }
 
@@ -1835,7 +4449,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         let resolver = AliasResolver::new(Arc::new(UnavailableProject { root: root.clone() }));
-        assert!(resolver.workspace_package_bases("not-present").is_empty());
+        assert!(
+            resolver
+                .workspace_package_bases(&ProjectFile::new(&root, "src/app.ts"), "not-present")
+                .is_empty()
+        );
         std::fs::create_dir_all(root.join("src/app")).unwrap();
         std::fs::write(dir.path().join("outside.json"), OUT_OF_ROOT_CONFIG).unwrap();
         std::fs::write(

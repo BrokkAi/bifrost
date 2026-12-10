@@ -3,6 +3,7 @@ use crate::baseline::{PolicyBaselineDocument, PolicyBaselinePolicyRecord};
 use crate::definition::PolicyCategoryId;
 use crate::inline_suppression::InlineDirectiveScan;
 use crate::scope::{PolicyScopeDocument, PolicyScopeEntry};
+use crate::suppression::PolicySuppressionRecordExt;
 use crate::suppression::{PolicySuppressionDocument, PolicySuppressionRecord};
 use crate::{PolicyFinding, PolicyFindingId, PolicyId};
 
@@ -34,6 +35,11 @@ impl<'a> AcceptanceHint<'a> {
             inline,
         }
     }
+    pub(crate) fn excludes_root(&self, path: &str) -> bool {
+        self.scope
+            .is_some_and(|scope| scope.excludes_root(path, self.policy_id, self.categories))
+    }
+
     pub(crate) fn prepare(&self) -> PreparedAcceptanceHint<'_> {
         PreparedAcceptanceHint::new(
             self.policy_id,

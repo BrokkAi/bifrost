@@ -19,7 +19,6 @@ pub mod analyzer {
             brokk_bifrost_core::text_utils::compute_line_starts(source),
             LanguageDialect::Standard(Language::Go),
             PreparedSourceOrigin::Disk,
-            None,
         )
     }
 
@@ -94,14 +93,46 @@ pub use brokk_bifrost_analysis::inline_project;
 #[cfg(test)]
 #[unsafe(no_mangle)]
 fn __brokk_bifrost_store_language_supports_v1()
--> &'static brokk_bifrost_analysis::analyzer::store::StoreLanguageTable {
-    static TABLE: std::sync::OnceLock<brokk_bifrost_analysis::analyzer::store::StoreLanguageTable> =
+-> &'static brokk_bifrost_store::analyzer::store::StoreLanguageTable {
+    static TABLE: std::sync::OnceLock<brokk_bifrost_store::analyzer::store::StoreLanguageTable> =
         std::sync::OnceLock::new();
     TABLE.get_or_init(|| __brokk_bifrost_language_supports_v1().store_supports())
 }
 
-#[cfg(test)]
-mod registration_tests;
-
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+
+#[cfg(test)]
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_solver_language_hooks_v1(
+    language: brokk_bifrost_core::analyzer::Language,
+) -> Option<
+    &'static dyn brokk_bifrost_resolution::resolution::solver_language_hooks::SolverLanguageHooks,
+> {
+    match language {
+        brokk_bifrost_core::analyzer::Language::Go => Some(&GoSupport),
+        _ => None,
+    }
+}
+
+// Only the standalone unit-test executable supplies this partial registry.
+#[cfg(test)]
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_language_knowledge_v1(
+    language: brokk_bifrost_core::analyzer::Language,
+) -> Option<&'static dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge> {
+    use brokk_bifrost_core::analyzer::Language;
+    match language {
+        Language::Go => Some(&brokk_bifrost_go::GoKnowledge),
+        Language::Java => Some(&brokk_bifrost_jvm::JavaKnowledge),
+        Language::Kotlin => Some(&brokk_bifrost_jvm::KotlinKnowledge),
+        Language::Scala => Some(&brokk_bifrost_jvm::ScalaKnowledge),
+        Language::None => None,
+        other => panic!(
+            "standalone test registry for brokk-bifrost-go-analysis does not register language knowledge for {other:?}"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod registration_tests;

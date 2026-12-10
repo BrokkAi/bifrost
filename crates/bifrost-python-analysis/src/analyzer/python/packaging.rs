@@ -94,7 +94,9 @@ pub fn read_python_packaging_evidence(
             );
             break;
         }
-        if let Err(message) = check_snapshot_path_boundary(project.root(), path) {
+        if project.host_external_context().is_none()
+            && let Err(message) = check_snapshot_path_boundary(project.root(), path)
+        {
             push_gap(&mut output, path, 0..0, Gap::UnsafePath, &message);
             continue;
         }
@@ -958,7 +960,9 @@ pub fn read_python_requirements_evidence(
             );
             break;
         }
-        if let Err(message) = check_snapshot_path_boundary(project.root(), &input.path) {
+        if project.host_external_context().is_none()
+            && let Err(message) = check_snapshot_path_boundary(project.root(), &input.path)
+        {
             push_gap(&mut output, &input.path, 0..0, Gap::UnsafePath, &message);
             continue;
         }
@@ -1269,12 +1273,14 @@ mod acquisition_tests {
     struct SnapshotProject {
         root: PathBuf,
         files: BTreeMap<PathBuf, String>,
+        host_external: Option<brokk_bifrost_core::analyzer::tree_identity::HostExternalContext>,
     }
 
     impl SnapshotProject {
         fn new(files: &[(&str, &str)]) -> Self {
             Self {
                 root: std::env::temp_dir().join("packaging-snapshot-root"),
+                host_external: None,
                 files: files
                     .iter()
                     .map(|(path, source)| (PathBuf::from(path), (*source).to_owned()))
@@ -1284,6 +1290,11 @@ mod acquisition_tests {
     }
 
     impl Project for SnapshotProject {
+        fn host_external_context(
+            &self,
+        ) -> Option<&brokk_bifrost_core::analyzer::tree_identity::HostExternalContext> {
+            self.host_external.as_ref()
+        }
         fn root(&self) -> &Path {
             &self.root
         }
@@ -1308,6 +1319,44 @@ mod acquisition_tests {
         fn read_source(&self, _file: &ProjectFile) -> std::io::Result<String> {
             panic!("packaging must read the selected bounded snapshot")
         }
+        fn lookup_literal(
+            &self,
+            path: &Path,
+        ) -> (
+            Option<ProjectFile>,
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+        ) {
+            use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+            match self.file_by_rel_path(path) {
+                Some(file) => (Some(file), WorkspacePathKind::File),
+                None => (None, WorkspacePathKind::Absent),
+            }
+        }
+        fn read_source_limited(
+            &self,
+            file: &ProjectFile,
+            limit: usize,
+        ) -> std::io::Result<Option<String>> {
+            Ok(self
+                .files
+                .get(file.rel_path())
+                .filter(|source| source.len() <= limit)
+                .cloned())
+        }
+        fn read_file_snapshot(
+            &self,
+            file: &ProjectFile,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot> {
+            let source = self
+                .files
+                .get(file.rel_path())
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+            Ok(
+                brokk_bifrost_core::analyzer::project::ProjectFileSnapshot::disk(
+                    source.as_bytes().to_vec(),
+                ),
+            )
+        }
         fn read_source_snapshot_limited(
             &self,
             file: &ProjectFile,
@@ -1319,6 +1368,71 @@ mod acquisition_tests {
                 .filter(|source| source.len() <= limit)
                 .map(|source| ProjectSourceSnapshot::disk(source.clone())))
         }
+    }
+
+    #[test]
+    fn tree_declared_python_version_comes_from_the_selected_snapshot() {
+        let mut project = SnapshotProject::new(&[(".python-version", "3.11.7\n")]);
+        project.host_external = Some(Default::default());
+        let outcome = crate::analyzer::python::external::resolve_python_semantic_pack_dependencies(
+            &brokk_bifrost_core::analyzer::config::PythonAnalyzerConfig::default(),
+            &project,
+            &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default(),
+            None,
+        );
+        assert!(outcome.complete, "{:?}", outcome.diagnostics);
+        assert!(
+            outcome
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.id == "python:stdlib:declared:cpython:3.11.7")
+        );
+    }
+
+    #[test]
+    fn tree_runtime_without_a_revision_source_scanner_is_incomplete() {
+        let mut project = SnapshotProject::new(&[]);
+        project.host_external = Some(Default::default());
+        let environment = brokk_bifrost_core::analyzer::config::PythonRuntimeEnvironmentConfig {
+            source_root: "src".into(),
+            artifacts: Vec::new(),
+            declared_environment: None,
+        };
+        let report =
+            crate::analyzer::python::runtime_artifact::verify_python_runtime_artifacts_for_project(
+                &project,
+                &[environment],
+                &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default(),
+                None,
+            );
+        assert!(!report.complete());
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "python.runtime.external_inputs_unavailable")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_packaging_ignores_ambient_symlinks_at_the_synthetic_root() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("pyproject.toml")).unwrap();
+        let mut project = SnapshotProject::new(&[(
+            "pyproject.toml",
+            "[project]\nname='snapshot'\ndependencies=['foo>=1']\n",
+        )]);
+        project.root = root.path().to_owned();
+        let paths = [PathBuf::from("pyproject.toml")];
+        let limits = DependencyFileEvidenceLimits::default();
+        let live = read_python_packaging_evidence(&project, &paths, &limits, None);
+        assert!(live.gaps.iter().any(|gap| gap.kind == Gap::UnsafePath));
+        project.host_external = Some(Default::default());
+        let tree = read_python_packaging_evidence(&project, &paths, &limits, None);
+        assert!(tree.gaps.is_empty(), "{:?}", tree.gaps);
+        assert!(!tree.rows.is_empty());
     }
 
     #[test]

@@ -49,13 +49,13 @@ pub fn overlay(
         model_result_cache: brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache::new(
             budget.region("analysis.model_result", Some(128)),
         ),
-        composition_diagnostics: Vec::new(),
+        composition_sidecar: Vec::new(),
         charge: Default::default(),
         extraction_gaps: Vec::new(),
         extraction_gap_by_declaration: HashMap::default(),
         packs_naming_every_loss: Default::default(),
+        packs_requiring_loss_receipt: Default::default(),
         declaration_surface_languages: Vec::new(),
-        complete_declaration_surface_languages: Vec::new(),
         generated_function_languages: symbols
             .iter()
             .filter(|s| s.is_rule_generated_function())
@@ -65,6 +65,7 @@ pub fn overlay(
         relations: relations.into_iter().map(std::sync::Arc::new).collect(),
         symbols_by_id: HashMap::default(),
         symbols_by_name: HashMap::default(),
+        symbols_by_folded_type_name: HashMap::default(),
         symbols_by_uri: HashMap::default(),
         symbols_by_authored_path: HashMap::default(),
         symbols_by_owner: HashMap::default(),
@@ -152,7 +153,7 @@ pub fn class(qualified_name: &str, language: &str) -> SemanticModelSymbol {
         declaration_is_final: None,
         callable_surface_complete: false,
         source_completeness:
-            brokk_bifrost_semantic::analyzer::semantic_model::model::Completeness::Complete,
+            brokk_bifrost_semantic_model::analyzer::semantic_model::model::Completeness::Complete,
         values_complete: false,
         supertypes_complete: false,
         signature: None,
@@ -164,6 +165,7 @@ pub fn class(qualified_name: &str, language: &str) -> SemanticModelSymbol {
         exact_return_classes: Vec::new(),
         aliases: Vec::new(),
         type_parameter_constraints: Vec::new(),
+        declaration_type_parameter_bounds: None,
         underlying_type: None,
         value_semantics: None,
         embedded_types: Vec::new(),
@@ -178,7 +180,8 @@ pub fn class(qualified_name: &str, language: &str) -> SemanticModelSymbol {
         locator_symbol: None,
         rust_generated_scope: None,
         promoted_from: None,
-        members_state: brokk_bifrost_semantic::analyzer::semantic_model::ModelMembersState::Exact,
+        members_state:
+            brokk_bifrost_semantic_model::analyzer::semantic_model::ModelMembersState::Exact,
         location: SemanticModelLocation::Model(SemanticModelVirtualLocation {
             uri: format!("bifrost-model://v1/{qualified_name}"),
             range: SemanticModelRange {
@@ -221,7 +224,7 @@ pub fn method(
         declaration_is_final: None,
         callable_surface_complete: false,
         source_completeness:
-            brokk_bifrost_semantic::analyzer::semantic_model::model::Completeness::Complete,
+            brokk_bifrost_semantic_model::analyzer::semantic_model::model::Completeness::Complete,
         values_complete: false,
         supertypes_complete: false,
         signature: signature
@@ -235,6 +238,7 @@ pub fn method(
         exact_return_classes: Vec::new(),
         aliases: Vec::new(),
         type_parameter_constraints: Vec::new(),
+        declaration_type_parameter_bounds: None,
         underlying_type: None,
         value_semantics: None,
         embedded_types: Vec::new(),
@@ -249,7 +253,8 @@ pub fn method(
         locator_symbol: None,
         rust_generated_scope: None,
         promoted_from: None,
-        members_state: brokk_bifrost_semantic::analyzer::semantic_model::ModelMembersState::Exact,
+        members_state:
+            brokk_bifrost_semantic_model::analyzer::semantic_model::ModelMembersState::Exact,
         location: SemanticModelLocation::Model(SemanticModelVirtualLocation {
             uri: format!("bifrost-model://v1/{}", owner.qualified_name),
             range: SemanticModelRange {
@@ -333,8 +338,13 @@ pub(super) fn selected_fixture_groups(
                         owners.iter().any(|&index| {
                             let owner = &symbols[index];
                             (s.id == owner.id || s.owner_id.as_deref() == Some(owner.id.as_str()))
-                                && super::ModelProvider::from(&s.provenance)
+                                && (super::ModelProvider::from(&s.provenance)
                                     == super::ModelProvider::from(&owner.provenance)
+                                    || (owner.is_authored_joined_owner()
+                                        && owner.semantic_contributors.iter().any(|contributor| {
+                                            super::ModelProvider::from(contributor)
+                                                == super::ModelProvider::from(&s.provenance)
+                                        })))
                         })
                     })
                     .cloned()

@@ -59,6 +59,8 @@ LEFT JOIN main.resolution_semantic_sites AS interface_method_semantic
  AND interface_method_semantic.semantic_role='definition'
 "#;
 
+// Only aliases whose definition is requested can contribute a projected pair.
+// EXISTS keeps the original pair set when duplicate requests share a blob.
 pub(in crate::analyzer::store) static ALIAS_DECLARATIONS: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
         format!(
@@ -80,8 +82,23 @@ JOIN main.source_go_manifests go_source ON go_source.blob_id=source.blob_id
 JOIN alias_method_pairs pair ON pair.blob_id=mount.blob_id
  AND pair.alias_key=json_extract(request.value,'$[1]')
 ORDER BY 1,2,4"#,
-            super::super::resolution_operation::go_hierarchy::go_alias_literal_method_pairs_sql(
-                "SELECT alias.blob_id,alias.target_type_id,0,alias.declaration_id FROM json_each(?1) request JOIN temp.selected_resolution_mounts seed_mount ON seed_mount.mount_ordinal=json_extract(request.value,'$[0]') JOIN main.source_go_aliases alias ON alias.blob_id=seed_mount.blob_id WHERE alias.target_type_id IS NOT NULL"
+            super::super::resolution_operation::go_hierarchy::go_requested_alias_literal_method_pairs_sql(
+                r#"SELECT alias.blob_id,alias.target_type_id,0,alias.declaration_id,
+                        json_extract(request.value,'$[1]')
+                 FROM json_each(?1) request
+                 CROSS JOIN temp.selected_resolution_mounts seed_mount
+                   ON seed_mount.mount_ordinal=json_extract(request.value,'$[0]')
+                 CROSS JOIN main.source_go_aliases alias ON alias.blob_id=seed_mount.blob_id
+                 WHERE alias.target_type_id IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM main.resolution_package_members member
+                     INDEXED BY resolution_package_members_definition
+                   JOIN main.resolution_semantic_catalog catalog
+                     ON catalog.blob_id=member.blob_id AND catalog.local_key=member.lookup_key
+                   JOIN main.resolution_identities identity
+                     ON identity.id=catalog.shared_identity AND identity.spelling=alias.name
+                   WHERE member.blob_id=alias.blob_id AND member.namespace='type'
+                     AND member.definition_key=json_extract(request.value,'$[1]')
+                 )"#
             )
         )
     });

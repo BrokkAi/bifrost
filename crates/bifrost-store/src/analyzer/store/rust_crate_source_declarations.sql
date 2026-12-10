@@ -23,4 +23,28 @@ CROSS JOIN source_declaration_units AS mapping
  AND mapping.declaration_id = declaration.declaration_id
 CROSS JOIN code_units AS unit
   ON unit.blob_id = mapping.blob_id AND unit.unit_key = mapping.unit_key
-) WHERE true ON CONFLICT DO NOTHING;
+) AS declared WHERE declared.declaration_kind NOT IN (1,4,5) OR NOT EXISTS (
+  SELECT 1 FROM cr_gaps gap
+  WHERE gap.gap_kind='duplicate_placement'
+    AND gap.subject=declared.module_path || '::' || declared.identifier
+)
+-- A module (kind 4 inline, kind 5 external) declared once but placed from two
+-- files has no competing declaration. It stays declared, so the public
+-- surface reports it unavailable instead of absent. Only a path with a second
+-- container declaration is withdrawn as a collision.
+OR (declared.declaration_kind IN (4,5) AND NOT EXISTS (
+  SELECT 1 FROM cr_placed_source_declarations AS other
+  CROSS JOIN source_rust_declaration_properties AS other_properties
+    ON other_properties.blob_id = other.blob_id
+   AND other_properties.declaration_id = other.declaration_id
+  CROSS JOIN source_declaration_units AS other_mapping
+    ON other_mapping.blob_id = other.blob_id
+   AND other_mapping.declaration_id = other.declaration_id
+  CROSS JOIN code_units AS other_unit
+    ON other_unit.blob_id = other_mapping.blob_id AND other_unit.unit_key = other_mapping.unit_key
+  WHERE other.module_path = declared.module_path
+    AND other_unit.identifier = declared.identifier
+    AND other_properties.declaration_kind IN (1,4,5)
+    AND (other.blob_id <> declared.blob_id OR other.declaration_id <> declared.declaration_id)
+))
+ON CONFLICT DO NOTHING;

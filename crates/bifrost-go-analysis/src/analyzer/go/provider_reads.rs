@@ -26,13 +26,12 @@ use super::workspace_facts::{
     PROVIDER_ROOTS_MEMBER, PROVIDER_STANDARD_MEMBER, PROVIDER_STATE_MEMBER,
 };
 use brokk_bifrost_analysis::analyzer::semantic::StableDigest;
-use brokk_bifrost_analysis::analyzer::store::go_package_context::{
-    GoSelectedProviderPackage, go_provider_root,
-};
+use brokk_bifrost_analysis::analyzer::store::go_package_context::go_provider_root;
 use brokk_bifrost_core::contained_read::{self, ContainedRoot, NonRegularFile};
 use brokk_bifrost_core::path_normalization::NormalizePath;
 use brokk_bifrost_go::build_files::{BuildFileLimits, GoDirective, parse_go_mod};
 use brokk_bifrost_go::package_discovery::GoLocalPathDirective;
+use brokk_bifrost_resolution::store_rust_go_types::GoSelectedProviderPackage;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -145,8 +144,7 @@ const STANDARD_AUTHORITIES: &[Authority] = &[Authority::GoRootSrc];
 /// profile under which the reads are made. Cheap to build; a capability is
 /// opened per read, never kept past it.
 pub(super) struct ProviderAccess {
-    checkout: PathBuf,
-    goroot: Option<PathBuf>,
+    checkout: Option<PathBuf>,
     goroot_src: Option<PathBuf>,
     gomodcache: Option<PathBuf>,
 }
@@ -183,15 +181,14 @@ impl ModuleTree {
 }
 
 impl ProviderAccess {
-    pub(super) fn new(checkout: &Path, host: Option<&GoHostRoots>) -> Self {
+    pub(super) fn new(checkout: Option<&Path>, host: Option<&GoHostRoots>) -> Self {
         let present = |path: &PathBuf| !path.as_os_str().is_empty();
         let goroot = host
             .filter(|host| present(&host.goroot))
             .map(|host| host.goroot.clone());
         let goroot_src = goroot.as_ref().map(|goroot| goroot.join("src"));
         Self {
-            checkout: checkout.to_path_buf(),
-            goroot,
+            checkout: checkout.map(Path::to_path_buf),
             goroot_src,
             gomodcache: host
                 .filter(|host| present(&host.gomodcache))
@@ -209,7 +206,7 @@ impl ProviderAccess {
         allowed: &[Authority],
     ) -> Result<(Authority, &'a Path, &'a Path), ProviderReadError> {
         let candidates = [
-            (Authority::Checkout, Some(self.checkout.as_path())),
+            (Authority::Checkout, self.checkout.as_deref()),
             (Authority::GoRootSrc, self.goroot_src.as_deref()),
             (Authority::ModCache, self.gomodcache.as_deref()),
         ];
@@ -248,14 +245,9 @@ impl ProviderAccess {
         let (authority, base, rel) = self.authority_of(member, root, allowed)?;
         let mut capability = match authority {
             Authority::GoRootSrc => {
-                let goroot = self
-                    .goroot
-                    .as_deref()
-                    .expect("goroot_src is only present with goroot");
-                ContainedRoot::open(goroot)
-                    .map_err(|error| classify_io(goroot, error))?
-                    .open_child_dir(std::ffi::OsStr::new("src"))
-                    .map_err(|error| classify_io(base, error))?
+                // The host selects GOROOT/src as an authority; distro packages
+                // commonly install it as a symlink outside GOROOT itself.
+                ContainedRoot::open(base).map_err(|error| classify_io(base, error))?
             }
             Authority::Checkout | Authority::ModCache => {
                 ContainedRoot::open(base).map_err(|error| classify_io(base, error))?
@@ -295,7 +287,12 @@ impl ProviderAccess {
         &self,
         directive: &GoLocalPathDirective,
     ) -> Result<(), ProviderReadError> {
-        let Ok(rel) = directive.target.strip_prefix(&self.checkout) else {
+        let Some(checkout_root) = self.checkout.as_deref() else {
+            return Err(ProviderReadError::Unavailable(
+                "checkout host root is unavailable".to_owned(),
+            ));
+        };
+        let Ok(rel) = directive.target.strip_prefix(checkout_root) else {
             return Err(ProviderReadError::Refused(
                 ProviderRefusal::OutsideCheckout {
                     directive: directive.directive,
@@ -304,8 +301,8 @@ impl ProviderAccess {
                 },
             ));
         };
-        let checkout = ContainedRoot::open(&self.checkout)
-            .map_err(|error| classify_io(&self.checkout, error))?;
+        let checkout = ContainedRoot::open(checkout_root)
+            .map_err(|error| classify_io(checkout_root, error))?;
         match checkout.metadata(rel) {
             Ok(_) => {}
             Err(error)
@@ -367,7 +364,7 @@ impl ProviderAccess {
             .map_err(|error| classify_io(&directive.target, error))?;
         let mut bases = vec![directive.target.clone()];
         if resolved != rel {
-            bases.push(self.checkout.join(&resolved));
+            bases.push(checkout_root.join(&resolved));
         }
         for entry in &document.entries {
             let GoDirective::Replace {
@@ -389,6 +386,114 @@ impl ProviderAccess {
         }
         Ok(())
     }
+}
+
+/// Tree-backed counterpart of [`ProviderAccess::check_local_path_directive`].
+///
+/// A tree-backed project's `root()` is a synthetic path and its manifests live
+/// in the object database rather than on the live host checkout. Validate
+/// containment against `project.root()`, reject symlinks/non-regular manifests
+/// via `project.path_kind`, and for `go.work` `use` directives read the member
+/// `go.mod` through `project` to verify its local `replace` directives too.
+pub(super) fn check_local_path_directive_in_project(
+    project: &dyn brokk_bifrost_core::analyzer::project::Project,
+    directive: &GoLocalPathDirective,
+) -> Result<(), ProviderReadError> {
+    use brokk_bifrost_core::analyzer::model::ProjectFile;
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+
+    let project_root = project.root();
+    let Ok(rel) = directive.target.strip_prefix(project_root) else {
+        return Err(ProviderReadError::Refused(
+            ProviderRefusal::OutsideCheckout {
+                directive: directive.directive,
+                file: directive.file.clone(),
+                written: directive.written.clone(),
+            },
+        ));
+    };
+    match project.path_kind(rel) {
+        WorkspacePathKind::Absent => return Ok(()),
+        WorkspacePathKind::Refused => {
+            return Err(ProviderReadError::Refused(ProviderRefusal::Escapes {
+                path: directive.target.clone(),
+            }));
+        }
+        WorkspacePathKind::Indeterminate => {
+            return Err(ProviderReadError::Unavailable(format!(
+                "{} is unavailable in the pinned tree",
+                rel.display()
+            )));
+        }
+        WorkspacePathKind::Directory | WorkspacePathKind::File | WorkspacePathKind::Other => {}
+    }
+    let manifest = rel.join("go.mod");
+    let manifest_path = directive.target.join("go.mod");
+    match project.path_kind(&manifest) {
+        WorkspacePathKind::Absent => return Ok(()),
+        WorkspacePathKind::Refused => {
+            return Err(ProviderReadError::Refused(ProviderRefusal::Escapes {
+                path: manifest_path,
+            }));
+        }
+        WorkspacePathKind::Directory | WorkspacePathKind::Other => {
+            return Err(ProviderReadError::Refused(ProviderRefusal::NotRegular {
+                path: manifest_path,
+            }));
+        }
+        WorkspacePathKind::Indeterminate => {
+            return Err(ProviderReadError::Unavailable(format!(
+                "{} is unavailable in the pinned tree",
+                manifest.display()
+            )));
+        }
+        WorkspacePathKind::File => {}
+    }
+    if directive.directive != "use" {
+        return Ok(());
+    }
+    let limits = BuildFileLimits::default();
+    let unavailable = ProviderReadError::Unavailable;
+    let file = ProjectFile::new(project_root.to_path_buf(), manifest.clone());
+    let snapshot = project
+        .read_file_snapshot(&file)
+        .map_err(|error| unavailable(format!("{manifest_path:?}: {error}")))?;
+    let bytes = snapshot.bytes();
+    if bytes.len() > limits.max_bytes {
+        return Err(unavailable(format!(
+            "{manifest_path:?} exceeds {} bytes",
+            limits.max_bytes
+        )));
+    }
+    let source = std::str::from_utf8(bytes)
+        .map_err(|error| unavailable(format!("{manifest_path:?}: {error}")))?;
+    let document = parse_go_mod(source, &limits, || false);
+    if !document.issues.is_empty() {
+        return Err(unavailable(format!(
+            "invalid Go build file {manifest_path:?}: {:?}",
+            document.issues
+        )));
+    }
+    for entry in &document.entries {
+        let GoDirective::Replace {
+            source,
+            local: true,
+            ..
+        } = &entry.directive
+        else {
+            continue;
+        };
+        check_local_path_directive_in_project(
+            project,
+            &GoLocalPathDirective {
+                directive: "replace",
+                file: manifest.clone(),
+                written: source.value.clone(),
+                target: directive.target.join(&source.value).normalize(),
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// The provider packages of the selected domains that a read may name.
@@ -867,7 +972,7 @@ mod tests {
     impl Layout {
         fn access(&self) -> ProviderAccess {
             ProviderAccess::new(
-                &self.checkout,
+                Some(&self.checkout),
                 Some(&GoHostRoots {
                     goroot: self.goroot.clone(),
                     gomodcache: self.gomodcache.clone(),
@@ -1096,7 +1201,7 @@ mod tests {
             ProviderRefusal::Unauthorized { .. }
         ));
         // With no host profile there is no GOROOT or GOMODCACHE to authorize.
-        let no_host = ProviderAccess::new(&layout.checkout, None);
+        let no_host = ProviderAccess::new(Some(&layout.checkout), None);
         assert!(matches!(
             refused(provider_standard_directories_answer(
                 &no_host,
@@ -1387,37 +1492,33 @@ mod tests {
         ));
     }
 
-    /// `GOROOT/src` is derived from the held `GOROOT`, so a `src` that is a
-    /// link is refused whether it leads out of the installation or stays in it.
     #[cfg(unix)]
     #[test]
-    #[hardwon(
-        "#15530: GOROOT/src was opened by path, so a src link was followed as a trusted host root"
-    )]
-    fn a_goroot_src_that_is_a_link_is_refused() {
+    #[hardwon("#17558: distro GOROOT/src symlinks were refused as escaping GOROOT")]
+    fn symlinked_goroot_src_allows_reads_but_refuses_inner_escape() {
         use std::os::unix::fs::symlink;
         let layout = layout();
+        let src = layout.goroot.join("src");
+        let sibling = layout.goroot.parent().unwrap().join("shared-src");
+        std::fs::rename(&src, &sibling).unwrap();
+        symlink(&sibling, &src).unwrap();
         let access = layout.access();
         let inventory = layout.inventory();
-        let standard = names(&[layout.goroot.join("src/fmt")]);
-        let roots = names(&[layout.goroot.join("src")]);
+        let standard = names(&[src.join("fmt")]);
+        let roots = names(std::slice::from_ref(&src));
         provider_standard_directories_answer(&access, &inventory, &standard).unwrap();
         provider_roots_answer(&access, &inventory, &roots).unwrap();
-        std::fs::rename(layout.goroot.join("src"), layout.goroot.join("real-src")).unwrap();
-        for target in [layout.outside.clone(), layout.goroot.join("real-src")] {
-            let src = layout.goroot.join("src");
-            let _ = std::fs::remove_file(&src);
-            symlink(&target, &src).unwrap();
-            for result in [
-                provider_standard_directories_answer(&access, &inventory, &standard),
-                provider_roots_answer(&access, &inventory, &roots),
-            ] {
-                assert!(
-                    matches!(refused(result), ProviderRefusal::Escapes { .. }),
-                    "{target:?}"
-                );
-            }
-        }
+        symlink(
+            layout.outside.join("outside.go"),
+            sibling.join("fmt/escape.go"),
+        )
+        .unwrap();
+        assert!(matches!(
+            refused(provider_standard_directories_answer(
+                &access, &inventory, &standard
+            )),
+            ProviderRefusal::Escapes { .. }
+        ));
     }
 
     #[cfg(unix)]
@@ -1590,7 +1691,7 @@ mod tests {
         symlink(&layout.goroot, &goroot_link).unwrap();
         symlink(&layout.gomodcache, &cache_link).unwrap();
         let access = ProviderAccess::new(
-            &layout.checkout,
+            Some(&layout.checkout),
             Some(&GoHostRoots {
                 goroot: goroot_link.clone(),
                 gomodcache: cache_link.clone(),

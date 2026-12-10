@@ -264,6 +264,7 @@ fn root_source_sets_in_mounts(
                 cancellation,
                 &mut transient_languages,
             )?;
+
             crate::analyzer::resolution::seam_profile::record_root_source_horizon(matches!(
                 horizon,
                 RootSourceHorizon::Bounded(_)

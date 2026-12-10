@@ -17,6 +17,7 @@ fn exhausted_root_prose_preserves_complete_structured_attribution() {
         "work exhausted",
         &roots,
         results::MAX_DIAGNOSTIC_LIST_MESSAGE_BYTES,
+        0,
     );
     assert!(message.len() <= 3_584, "{message}");
     let shown = message
@@ -82,10 +83,110 @@ fn callable_signature_text_states_required_and_defaulted_arity() {
 }
 
 use crate::analyzer::CodeUnitIndex;
+
+#[test]
+fn missing_adapter_sites_follow_selected_seed_files_across_slices() {
+    use crate::structural::search::{execute_code_query_unit, merge_unit_rows};
+    use brokk_bifrost_rql_api::structural::results::GapSite;
+
+    let project = InlineTestProject::with_language(Language::Php)
+        .file("selected/a.php", "<?php function a() {}")
+        .file("selected/b.php", "<?php function b() {}")
+        .file("outside/c.php", "<?php function c() {}")
+        .build();
+    let analyzer = MissingFactsAnalyzer::new(
+        PhpAnalyzer::from_project(project.project().clone()),
+        crate::analyzer::structural::provider::StructuralFactsCacheOutcome::Unavailable,
+        true,
+    );
+    let files = analyzer.analyzed_files();
+    let selected = [
+        project.file("selected/a.php"),
+        project.file("selected/b.php"),
+    ];
+    let query = CodeQuery::from_sexp("(language php (function))").unwrap();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let run = |seeds: &[ProjectFile]| {
+        execute_code_query_detailed_eager_index_in_scope(
+            &analyzer,
+            &flow,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            CodeQueryExecutionScope::for_seed_files(seeds, &files),
+        )
+    };
+    let whole = run(&selected);
+    assert!(whole.result.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code() == CodeQueryDiagnosticCode::MissingStructuralAdapter
+    }));
+    let expected = whole.gap_sites.select(32);
+    assert!(matches!(expected.0.as_slice(), [item]
+        if item.group == CodeQueryDiagnosticCode::MissingStructuralAdapter
+            && matches!(&item.site, GapSite::Run { cause } if cause.contains("php"))
+            && item.occurrences == 1));
+    assert_eq!(expected.1, 0);
+    let unrestricted = execute_code_query_detailed_eager_index_in_scope(
+        &analyzer,
+        &flow,
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    let explicit = run(&files);
+    assert_eq!(
+        unrestricted.gap_sites.select(32),
+        explicit.gap_sites.select(32)
+    );
+    assert_eq!(unrestricted.gap_sites.select(32), expected);
+    let units = selected.iter().map(|file| {
+        execute_code_query_unit(
+            &analyzer,
+            &flow,
+            None,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(file), &files),
+        )
+    });
+    assert_eq!(
+        merge_unit_rows(&query, units).gap_sites.select(32),
+        expected
+    );
+}
+
 #[derive(Clone)]
 struct MissingFactsAnalyzer {
     inner: PhpAnalyzer,
     outcome: crate::analyzer::structural::provider::StructuralFactsCacheOutcome,
+    without_adapter: bool,
+    /// The project's own listing, as a built workspace would publish it, so a
+    /// plan over this fake can account for the whole inventory (#17169).
+    membership: Arc<crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership>,
+}
+
+impl MissingFactsAnalyzer {
+    fn new(
+        inner: PhpAnalyzer,
+        outcome: crate::analyzer::structural::provider::StructuralFactsCacheOutcome,
+        without_adapter: bool,
+    ) -> Self {
+        let listing = CodeUnitIndex::project(&inner)
+            .all_files_with_omissions()
+            .expect("list the test project");
+        let membership = crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership::new(
+            Some(listing),
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        );
+        Self {
+            inner,
+            outcome,
+            without_adapter,
+            membership,
+        }
+    }
 }
 
 impl CodeUnitIndex for MissingFactsAnalyzer {
@@ -136,6 +237,12 @@ impl CodeUnitIndex for MissingFactsAnalyzer {
 }
 
 impl IAnalyzer for MissingFactsAnalyzer {
+    fn generation_membership(
+        &self,
+    ) -> &Arc<crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership> {
+        &self.membership
+    }
+
     fn update_with_listing(
         &self,
         changed_files: &BTreeSet<ProjectFile>,
@@ -144,6 +251,8 @@ impl IAnalyzer for MissingFactsAnalyzer {
         Self {
             inner: IAnalyzer::update_with_listing(&self.inner, changed_files, listing),
             outcome: self.outcome,
+            without_adapter: self.without_adapter,
+            membership: Arc::clone(&self.membership),
         }
     }
 
@@ -151,11 +260,9 @@ impl IAnalyzer for MissingFactsAnalyzer {
         Self {
             inner: IAnalyzer::update_all(&self.inner),
             outcome: self.outcome,
+            without_adapter: self.without_adapter,
+            membership: Arc::clone(&self.membership),
         }
-    }
-
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        IAnalyzer::extract_call_receiver(&self.inner, reference)
     }
 
     fn is_access_expression(&self, file: &ProjectFile, start_byte: usize, end_byte: usize) -> bool {
@@ -175,7 +282,11 @@ impl IAnalyzer for MissingFactsAnalyzer {
     fn structural_fact_providers(
         &self,
     ) -> Vec<&dyn crate::analyzer::structural::StructuralFactProvider> {
-        vec![self]
+        if self.without_adapter {
+            Vec::new()
+        } else {
+            vec![self]
+        }
     }
 }
 
@@ -262,10 +373,11 @@ fn profiled_missing_facts_distinguish_unavailable_from_unknown() {
         let project = InlineTestProject::with_language(Language::Php)
             .file("main.php", "<?php function target() {}\n")
             .build();
-        let analyzer = MissingFactsAnalyzer {
-            inner: PhpAnalyzer::from_project(project.project().clone()),
+        let analyzer = MissingFactsAnalyzer::new(
+            PhpAnalyzer::from_project(project.project().clone()),
             outcome,
-        };
+            false,
+        );
         let query = CodeQuery::from_json(&json!({
             "match": {"kind": "function"}, "execution_mode": "profile"
         }))

@@ -17,36 +17,36 @@ pub(in crate::analyzer::store) const RECEIVER_CENSUS: &str = r#"
 SELECT
   summary.publication_state='complete'
   AND NOT EXISTS (
-    SELECT 1 FROM resolution_unit_summary_members m
-    LEFT JOIN source_fact_manifests facts ON facts.blob_id=m.blob_id
-    LEFT JOIN source_rust_item_manifests items ON items.blob_id=m.blob_id
-    LEFT JOIN source_rust_impl_census_files census ON census.blob_id=m.blob_id
+    SELECT 1 FROM main.resolution_unit_summary_members m
+    LEFT JOIN source_fact_manifests facts ON facts.blob_id=(SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=m.summary_id AND attachment.member_ordinal=m.member_ordinal)
+    LEFT JOIN source_rust_item_manifests items ON items.blob_id=(SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=m.summary_id AND attachment.member_ordinal=m.member_ordinal)
+    LEFT JOIN source_rust_impl_census_files census ON census.blob_id=(SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=m.summary_id AND attachment.member_ordinal=m.member_ordinal)
     WHERE m.summary_id=unit.summary_id AND (
       facts.publication_state IS NOT 'complete' OR items.facts_version IS NOT 2
       OR census.census_version IS NOT 1 OR census.boundary_count IS NOT 0
-      OR census.impl_count IS NOT (SELECT count(*) FROM source_rust_impl_items i WHERE i.blob_id=m.blob_id)
-      OR EXISTS (SELECT 1 FROM source_rust_impl_census_boundaries b WHERE b.blob_id=m.blob_id)
+      OR census.impl_count IS NOT (SELECT count(*) FROM source_rust_impl_items i WHERE i.blob_id=(SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=m.summary_id AND attachment.member_ordinal=m.member_ordinal))
+      OR EXISTS (SELECT 1 FROM source_rust_impl_census_boundaries b WHERE b.blob_id=(SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=m.summary_id AND attachment.member_ordinal=m.member_ordinal))
       OR NOT EXISTS (SELECT 1 FROM temp.selected_resolution_mounts selected
-        WHERE selected.blob_id=m.blob_id AND selected.persisted_relative_path=m.rel_path
+        WHERE selected.blob_id=(SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=m.summary_id AND attachment.member_ordinal=m.member_ordinal) AND selected.persisted_relative_path=m.rel_path
           AND selected.semantic_language='rust')))
   AND NOT EXISTS (SELECT 1 FROM rust_resolution_unit_summary_all_gaps gap WHERE gap.summary_id=unit.summary_id
     AND gap.gap_kind IN ('unsupported_manifest','unknown_activation','unplaced_module','duplicate_placement'))
-  AND NOT EXISTS (SELECT 1 FROM rust_resolution_unit_summary_trait_endpoints endpoint
+  AND NOT EXISTS (SELECT 1 FROM rust_resolution_unit_summary_trait_endpoints_surface endpoint
     WHERE endpoint.summary_id=unit.summary_id AND (endpoint.endpoint_state<>'resolved'
-      OR NOT EXISTS (SELECT 1 FROM rust_resolution_unit_summary_trait_endpoints other
+      OR NOT EXISTS (SELECT 1 FROM rust_resolution_unit_summary_trait_endpoints_surface other
         WHERE other.summary_id=endpoint.summary_id AND other.member_ordinal=endpoint.member_ordinal
           AND other.owner_module_path=endpoint.owner_module_path
-          AND other.source_relation_key=endpoint.source_relation_key
+          AND other.relation_surface_ordinal=endpoint.relation_surface_ordinal
           AND other.endpoint_role<>endpoint.endpoint_role)))
-  AND NOT EXISTS (SELECT 1 FROM resolution_unit_summary_members m
+  AND NOT EXISTS (SELECT 1 FROM temp.selected_rust_unit_members m
     JOIN source_rust_impl_items impl ON impl.blob_id=m.blob_id
     WHERE m.summary_id=unit.summary_id
-      AND NOT EXISTS (SELECT 1 FROM rust_resolution_unit_summary_inherent_impls inherent
+      AND NOT EXISTS (SELECT 1 FROM rust_resolution_unit_summary_inherent_impls_surface inherent
         WHERE inherent.summary_id=m.summary_id AND inherent.impl_member_ordinal=m.member_ordinal
-          AND inherent.impl_declaration_id=impl.declaration_id)
-      AND NOT EXISTS (SELECT 1 FROM rust_resolution_unit_summary_trait_endpoints endpoint
+          AND inherent.impl_declaration_surface_ordinal=(SELECT surface_ordinal FROM temp.surface_dense WHERE blob_id=m.blob_id AND id_space=2 AND dense_id=impl.declaration_id))
+      AND NOT EXISTS (SELECT 1 FROM rust_resolution_unit_summary_trait_endpoints_surface endpoint
         WHERE endpoint.summary_id=m.summary_id AND endpoint.member_ordinal=m.member_ordinal
-          AND endpoint.impl_declaration_id=impl.declaration_id)),
+          AND endpoint.impl_declaration_surface_ordinal=(SELECT surface_ordinal FROM temp.surface_dense WHERE blob_id=m.blob_id AND id_space=2 AND dense_id=impl.declaration_id))),
   unit.unit_key, summary.summary_digest
 FROM temp.selected_resolution_mounts owner_mount
 CROSS JOIN resolution_rust_declaration_authorities owner
@@ -54,12 +54,14 @@ CROSS JOIN resolution_rust_declaration_authorities owner
 CROSS JOIN source_rust_declaration_properties owner_property
   ON owner_property.blob_id=owner.blob_id AND owner_property.declaration_id=owner.declaration
   AND owner_property.declaration_kind IN (0,1,2)
-CROSS JOIN resolution_unit_summary_members owner_member
+CROSS JOIN temp.selected_rust_unit_members owner_member
   ON owner_member.blob_id=owner.blob_id AND owner_member.rel_path=owner_mount.persisted_relative_path
+ AND owner_member.workspace_id=owner_mount.workspace_id
+ AND owner_member.generation=owner_mount.generation AND owner_member.revision=owner_mount.revision
 CROSS JOIN selected_rust_unit_summaries unit ON unit.summary_id=owner_member.summary_id
-CROSS JOIN rust_resolution_unit_summary_exports export
+CROSS JOIN rust_resolution_unit_summary_exports_surface export
   ON export.summary_id=unit.summary_id AND export.declaration_member_ordinal=owner_member.member_ordinal
-  AND export.declaration_site=owner.source_site AND export.namespace='type' AND export.origin='declaration'
+  AND export.declaration_site_surface_ordinal=(SELECT surface_ordinal FROM temp.surface_dense WHERE blob_id=owner.blob_id AND id_space=0 AND dense_id=owner.source_site) AND export.namespace='type' AND export.origin='declaration'
 CROSS JOIN resolution_unit_summaries summary ON summary.summary_id=unit.summary_id
 WHERE owner_mount.mount_ordinal=?1 AND owner_mount.semantic_language='rust'
 "#;
@@ -68,8 +70,8 @@ WHERE owner_mount.mount_ordinal=?1 AND owner_mount.semantic_language='rust'
 // trait impl or an unresolved self type, must survive every LEFT JOIN.
 // A resolved alias is not yet a resolved nominal self type; preserve it too.
 pub(in crate::analyzer::store) const INHERENT_SUBJECTS: &str = r#"
-SELECT json_extract(request.value,'$[0]'), inherent.impl_declaration_id,
-       unresolved.impl_declaration_id, subject_mount.mount_ordinal, subject.semantic_key,
+SELECT json_extract(request.value,'$[0]'), (SELECT dense_id FROM temp.surface_dense WHERE blob_id=member.blob_id AND id_space=2 AND surface_ordinal=inherent.impl_declaration_surface_ordinal),
+       (SELECT dense_id FROM temp.surface_dense WHERE blob_id=member.blob_id AND id_space=2 AND surface_ordinal=unresolved.impl_declaration_surface_ordinal), subject_mount.mount_ordinal, subject.semantic_key,
        subject_property.declaration_kind
 FROM json_each(?1) request
 CROSS JOIN temp.selected_resolution_mounts member_mount
@@ -79,31 +81,45 @@ CROSS JOIN resolution_rust_declaration_authorities member
   ON member.blob_id=member_mount.blob_id AND member.semantic_key=json_extract(request.value,'$[2]')
 LEFT JOIN source_rust_item_body_children child
   ON child.blob_id=member.blob_id AND child.declaration_id=member.declaration
-LEFT JOIN resolution_unit_summary_members impl_member
-  ON impl_member.blob_id=member.blob_id AND impl_member.rel_path=member_mount.persisted_relative_path
-LEFT JOIN selected_rust_unit_summaries unit ON unit.summary_id=impl_member.summary_id
-LEFT JOIN rust_resolution_unit_summary_inherent_impls inherent INDEXED BY rust_summary_inherent_declaration
-  ON inherent.summary_id=unit.summary_id AND inherent.impl_member_ordinal=impl_member.member_ordinal
-  AND inherent.impl_declaration_id=child.owner_declaration_id
-LEFT JOIN rust_resolution_unit_summary_unresolved_inherent_impls unresolved
-  ON unresolved.summary_id=unit.summary_id AND unresolved.impl_member_ordinal=impl_member.member_ordinal
-  AND unresolved.impl_declaration_id=child.owner_declaration_id
+-- Qualify the path seek by selected summary IDs before checking attachments.
+-- LEFT JOIN of the attachment view would materialize it across the workspace.
+LEFT JOIN main.resolution_unit_summary_members impl_member
+  INDEXED BY resolution_unit_summary_members_path
+  ON impl_member.rel_path=member_mount.persisted_relative_path
+  AND impl_member.summary_id IN (
+    SELECT selected.summary_id FROM temp.selected_rust_unit_summaries selected
+      INDEXED BY selected_rust_unit_summaries_workspace
+    WHERE selected.workspace_id=member_mount.workspace_id
+      AND selected.generation=member_mount.generation AND selected.revision=member_mount.revision
+  )
+  AND EXISTS (
+    SELECT 1 FROM temp.selected_rust_unit_members attached
+    WHERE attached.summary_id=impl_member.summary_id AND attached.member_ordinal=impl_member.member_ordinal
+      AND attached.blob_id=member.blob_id AND attached.workspace_id=member_mount.workspace_id
+      AND attached.generation=member_mount.generation AND attached.revision=member_mount.revision
+  )
+LEFT JOIN rust_resolution_unit_summary_inherent_impls_surface inherent INDEXED BY rust_summary_inherent_surface_declaration
+  ON inherent.summary_id=impl_member.summary_id AND inherent.impl_member_ordinal=impl_member.member_ordinal
+  AND inherent.impl_declaration_surface_ordinal=(SELECT surface_ordinal FROM temp.surface_dense WHERE blob_id=member.blob_id AND id_space=2 AND dense_id=child.owner_declaration_id)
+LEFT JOIN rust_resolution_unit_summary_unresolved_inherent_impls_surface unresolved
+  ON unresolved.summary_id=impl_member.summary_id AND unresolved.impl_member_ordinal=impl_member.member_ordinal
+  AND unresolved.impl_declaration_surface_ordinal=(SELECT surface_ordinal FROM temp.surface_dense WHERE blob_id=member.blob_id AND id_space=2 AND dense_id=child.owner_declaration_id)
 LEFT JOIN selected_rust_unit_summaries foreign_unit
   ON inherent.subject_form='foreign' AND foreign_unit.unit_key=inherent.subject_unit_key
-LEFT JOIN rust_resolution_unit_summary_exports foreign_export
+LEFT JOIN rust_resolution_unit_summary_exports_surface foreign_export
   ON foreign_export.summary_id=foreign_unit.summary_id
   AND foreign_export.module_path=inherent.subject_module_path
   AND foreign_export.namespace=inherent.subject_namespace AND foreign_export.name=inherent.subject_name
   AND foreign_export.origin=inherent.subject_origin
-LEFT JOIN resolution_unit_summary_members subject_member
+LEFT JOIN main.resolution_unit_summary_members subject_member
   ON subject_member.summary_id=CASE inherent.subject_form WHEN 'local_site' THEN inherent.summary_id ELSE foreign_unit.summary_id END
   AND subject_member.member_ordinal=CASE inherent.subject_form WHEN 'local_site' THEN inherent.subject_member_ordinal ELSE foreign_export.declaration_member_ordinal END
 LEFT JOIN temp.selected_resolution_mounts subject_mount
-  ON subject_mount.blob_id=subject_member.blob_id
-  AND subject_mount.persisted_relative_path=subject_member.rel_path AND subject_mount.semantic_language='rust'
+  ON subject_mount.blob_id=(SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=subject_member.summary_id AND attachment.member_ordinal=subject_member.member_ordinal)
+  AND subject_mount.persisted_relative_path=subject_member.rel_path AND subject_mount.storage_language='rust' AND subject_mount.semantic_language='rust'
 LEFT JOIN resolution_rust_declaration_authorities subject INDEXED BY resolution_rust_declaration_authorities_source_site
-  ON subject.blob_id=subject_member.blob_id
-  AND subject.source_site=CASE inherent.subject_form WHEN 'local_site' THEN inherent.subject_site ELSE foreign_export.declaration_site END
+  ON subject.blob_id=(SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=subject_member.summary_id AND attachment.member_ordinal=subject_member.member_ordinal)
+  AND subject.source_site=(SELECT dense_id FROM temp.surface_dense WHERE blob_id=(SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=subject_member.summary_id AND attachment.member_ordinal=subject_member.member_ordinal) AND id_space=0 AND surface_ordinal=CASE inherent.subject_form WHEN 'local_site' THEN inherent.subject_site_surface_ordinal ELSE foreign_export.declaration_site_surface_ordinal END)
 LEFT JOIN source_rust_declaration_properties subject_property
   ON subject_property.blob_id=subject.blob_id AND subject_property.declaration_id=subject.declaration
 "#;

@@ -13,16 +13,6 @@ mod tests {
     };
     use brokk_bifrost_analysis::analyzer::semantic::ids::StableDigest;
     use brokk_bifrost_analysis::analyzer::semantic::invalidation::DerivedArtifactId;
-    use brokk_bifrost_analysis::analyzer::store::policy_units::{
-        PolicyUnitPartitionRow, PolicyUnitRow, PolicyUnitRowKey,
-    };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
-    };
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
-    use brokk_bifrost_analysis::analyzer::store::{
-        GenerationId, WorkspaceId, WorkspaceSnapshotId, WorkspaceSnapshots,
-    };
     use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
     use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
@@ -31,6 +21,16 @@ mod tests {
     use brokk_bifrost_core::cancellation::CancellationToken;
     use brokk_bifrost_rust::graph_support::RustSource;
     use brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer;
+    use brokk_bifrost_store::analyzer::store::policy_units::{
+        PolicyUnitPartitionRow, PolicyUnitRow, PolicyUnitRowKey,
+    };
+    use brokk_bifrost_store::analyzer::store::resolution_operation::{
+        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+    };
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    use brokk_bifrost_store::analyzer::store::{
+        GenerationId, WorkspaceId, WorkspaceSnapshotId, WorkspaceSnapshots,
+    };
 
     use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
 
@@ -181,13 +181,13 @@ mod tests {
             eprintln!("child Rust derivation counters before SQL load and replay: {before:?}");
             for operation in PRODUCTION_OPERATIONS {
                 let key = production_receipt_key(operation);
-                let row = analyzer
-                    .store()
-                    .unwrap()
-                    .policy_units_for_keys(std::slice::from_ref(&key))
-                    .unwrap()
-                    .remove(0)
-                    .expect(operation);
+                let row = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    analyzer.store().unwrap().as_ref(),
+                )
+                .policy_units_for_keys(std::slice::from_ref(&key))
+                .unwrap()
+                .remove(0)
+                .expect(operation);
                 assert_eq!(row.key, key, "{operation}");
                 assert!(!row.reads.is_empty(), "{operation}");
                 assert_eq!(
@@ -292,6 +292,7 @@ mod tests {
                             &app,
                             &targets,
                             CallRelationLimits {
+                                receiver_budget: Default::default(),
                                 max_files: usize::MAX,
                                 max_source_bytes: usize::MAX,
                                 max_candidates: usize::MAX,
@@ -337,6 +338,7 @@ mod tests {
                             &ExactCallLocation { file, call_span },
                             Arc::from(syntax.source()),
                             CallRelationLimits {
+                                receiver_budget: Default::default(),
                                 max_files: usize::MAX,
                                 max_source_bytes: usize::MAX,
                                 max_candidates: usize::MAX,
@@ -404,25 +406,26 @@ mod tests {
             .iter()
             .map(|(operation, _)| production_receipt_key(operation))
             .collect::<Vec<_>>();
-        base.store()
-            .unwrap()
-            .publish_policy_units(
-                receipts
-                    .iter()
-                    .zip(&keys)
-                    .map(|((_, reads), key)| PolicyUnitRow {
-                        seed_parse_variant: None,
-                        key: key.clone(),
-                        product_kind: "rows".into(),
-                        peak_tracked_bytes: None,
-                        product: "{\"rows\":[]}".into(),
-                        read_set_digest: *read_set_digest(reads).digest().as_bytes(),
-                        reads: reads.clone(),
-                        snapshots: vec![[1; 32]],
-                    })
-                    .collect(),
-            )
-            .unwrap();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            base.store().unwrap().as_ref(),
+        )
+        .publish_policy_units(
+            receipts
+                .iter()
+                .zip(&keys)
+                .map(|((_, reads), key)| PolicyUnitRow {
+                    seed_parse_variant: None,
+                    key: key.clone(),
+                    product_kind: "rows".into(),
+                    peak_tracked_bytes: None,
+                    product: "{\"rows\":[]}".into(),
+                    read_set_digest: *read_set_digest(reads).digest().as_bytes(),
+                    reads: reads.clone(),
+                    snapshots: vec![[1; 32]],
+                })
+                .collect(),
+        )
+        .unwrap();
         drop(base);
         drop(budget);
         let fresh_budget = RetentionBudget::for_test_capacity(64 * 1024 * 1024);
@@ -432,12 +435,12 @@ mod tests {
         let decoded = keys
             .iter()
             .map(|key| {
-                fresh
-                    .store()
-                    .unwrap()
-                    .policy_units_for_keys(std::slice::from_ref(key))
-                    .unwrap()
-                    .remove(0)
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    fresh.store().unwrap().as_ref(),
+                )
+                .policy_units_for_keys(std::slice::from_ref(key))
+                .unwrap()
+                .remove(0)
             })
             .collect::<Vec<_>>();
         for ((operation, reads), row) in receipts.iter().zip(decoded) {
@@ -566,28 +569,29 @@ mod tests {
             digest: identity.0,
         };
         let key = production_receipt_key("unit-inputs-v4");
-        base.store()
-            .unwrap()
-            .publish_policy_units(vec![PolicyUnitRow {
-                seed_parse_variant: None,
-                key: key.clone(),
-                product_kind: "rows".into(),
-                peak_tracked_bytes: None,
-                product: "{\"rows\":[]}".into(),
-                read_set_digest: *read_set_digest(std::slice::from_ref(&read))
-                    .digest()
-                    .as_bytes(),
-                reads: vec![read],
-                snapshots: vec![[1; 32]],
-            }])
-            .unwrap();
-        let loaded = base
-            .store()
-            .unwrap()
-            .policy_units_for_keys(&[key])
-            .unwrap()
-            .remove(0)
-            .unwrap();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            base.store().unwrap().as_ref(),
+        )
+        .publish_policy_units(vec![PolicyUnitRow {
+            seed_parse_variant: None,
+            key: key.clone(),
+            product_kind: "rows".into(),
+            peak_tracked_bytes: None,
+            product: "{\"rows\":[]}".into(),
+            read_set_digest: *read_set_digest(std::slice::from_ref(&read))
+                .digest()
+                .as_bytes(),
+            reads: vec![read],
+            snapshots: vec![[1; 32]],
+        }])
+        .unwrap();
+        let loaded = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            base.store().unwrap().as_ref(),
+        )
+        .policy_units_for_keys(&[key])
+        .unwrap()
+        .remove(0)
+        .unwrap();
         assert_eq!(verify(&base, &base, &loaded.reads), ReadVerdict::Unchanged);
         std::fs::write(
             project.root().join("b/src/lib.rs"),
@@ -619,28 +623,29 @@ mod tests {
                 digest: identity.0,
             };
             let old_key = production_receipt_key(retired);
-            base.store()
-                .unwrap()
-                .publish_policy_units(vec![PolicyUnitRow {
-                    seed_parse_variant: None,
-                    key: old_key.clone(),
-                    product_kind: "rows".into(),
-                    peak_tracked_bytes: None,
-                    product: "{\"rows\":[]}".into(),
-                    read_set_digest: *read_set_digest(std::slice::from_ref(&old))
-                        .digest()
-                        .as_bytes(),
-                    reads: vec![old],
-                    snapshots: vec![[1; 32]],
-                }])
-                .unwrap();
-            let old_loaded = base
-                .store()
-                .unwrap()
-                .policy_units_for_keys(&[old_key])
-                .unwrap()
-                .remove(0)
-                .unwrap();
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                base.store().unwrap().as_ref(),
+            )
+            .publish_policy_units(vec![PolicyUnitRow {
+                seed_parse_variant: None,
+                key: old_key.clone(),
+                product_kind: "rows".into(),
+                peak_tracked_bytes: None,
+                product: "{\"rows\":[]}".into(),
+                read_set_digest: *read_set_digest(std::slice::from_ref(&old))
+                    .digest()
+                    .as_bytes(),
+                reads: vec![old],
+                snapshots: vec![[1; 32]],
+            }])
+            .unwrap();
+            let old_loaded = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                base.store().unwrap().as_ref(),
+            )
+            .policy_units_for_keys(&[old_key])
+            .unwrap()
+            .remove(0)
+            .unwrap();
             assert_ne!(
                 verify(&base, &head, &old_loaded.reads),
                 ReadVerdict::Unchanged
@@ -663,6 +668,7 @@ mod tests {
         let source = std::fs::read(project.root().join("a/src/lib.rs")).unwrap();
         let manifest = std::fs::read(project.root().join("a/Cargo.toml")).unwrap();
         let sibling_manifest = std::fs::read(project.root().join("b/Cargo.toml")).unwrap();
+        let manifest_base = listed_analyzer(&project);
         std::fs::write(project.root().join("b/Cargo.toml"), "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n[dependencies]\na={path='../a',features=['extra']}\n").unwrap();
         let enabled = head.update(&BTreeSet::from([project.file("b/Cargo.toml")]));
         // A workspace member already activates every declared feature, and a
@@ -687,7 +693,7 @@ mod tests {
             [manifest.as_slice(), b"\n# unrelated comment\n"].concat(),
         )
         .unwrap();
-        let edited = head.update(&BTreeSet::from([project.file("a/Cargo.toml")]));
+        let edited = manifest_base.update(&BTreeSet::from([project.file("a/Cargo.toml")]));
         assert_ne!(
             verify(&base, &edited, &loaded.reads),
             ReadVerdict::Unchanged,
@@ -846,19 +852,22 @@ mod tests {
                 true,
                 true,
             ),
+            // src/branch/side.rs is a module of the src/lib.rs crate, not a
+            // detached root of its own (#11073), so a second placement of the
+            // subject from it leaves the subject's detached owners unchanged.
             (
                 "sibling path edge",
                 SIBLING,
                 Some("#[path = \"leaf.rs\"] mod alternate;\npub fn side() {}\n"),
-                false,
-                false,
+                true,
+                true,
             ),
             (
                 "remove sibling path edge",
                 SIBLING,
                 Some("pub fn side() {}\n"),
-                false,
-                false,
+                true,
+                true,
             ),
             (
                 "parent module edge",
@@ -939,7 +948,7 @@ mod tests {
             DerivationKind, DerivationKindId,
         };
 
-        const GLOB: &str = "derivation:rust_local_glob_name_absence:v2";
+        const GLOB: &str = "derivation:rust_local_glob_name_absence:v3";
         const FILE: &str = "derivation:rust_selected_file_unit_set:v1";
         const UNIT: &str = "derivation:rust_selected_unit_content_identity:v1";
         let source = "mod exports;\nuse crate::exports::*;\n";
@@ -984,7 +993,9 @@ mod tests {
             "{reads:?}"
         );
         let key = production_receipt_key("local-glob");
-        let store = base.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            base.store().unwrap().as_ref(),
+        );
         let unit: [u8; 32] = store
             .conn
             .execute(|conn| {
@@ -1052,41 +1063,45 @@ mod tests {
             assert!(host.counters(id).recomputed > before, "{id:?}");
         }
 
-        let historical = decoded
-            .into_iter()
-            .find_map(|read| match read {
-                ReadKey::Lookup {
-                    kind: LookupKind::Derivation(DerivationKindId(GLOB)),
-                    question: LookupQuestion::Derivation(question),
-                    digest,
-                } => {
-                    assert!(!question.rel_path.as_deref().unwrap().is_empty());
-                    assert!(!question.name.as_deref().unwrap().is_empty());
-                    Some(ReadKey::Lookup {
-                        kind: LookupKind::Derivation(DerivationKindId(
-                            "derivation:rust_local_glob_name_absence:v1",
-                        )),
+        for retired in [
+            "derivation:rust_local_glob_name_absence:v1",
+            "derivation:rust_local_glob_name_absence:v2",
+        ] {
+            let historical = decoded
+                .iter()
+                .cloned()
+                .find_map(|read| match read {
+                    ReadKey::Lookup {
+                        kind: LookupKind::Derivation(DerivationKindId(GLOB)),
                         question: LookupQuestion::Derivation(question),
                         digest,
-                    })
-                }
-                _ => None,
-            })
-            .unwrap();
-        let ReadKey::Lookup {
-            kind: LookupKind::Derivation(kind),
-            question: LookupQuestion::Derivation(question),
-            ..
-        } = &historical
-        else {
-            unreachable!("historical glob lookup");
-        };
-        let _scope = AnalyzerQueryScope::new(fresh.analyzer());
-        assert_eq!(
-            host.replay(delegate, *kind, question),
-            ReplayResult::Missing(ReplayMissing::InvalidQuestion)
-        );
-        assert!(verify(&base, &fresh, &[historical]).changed().is_some());
+                    } => {
+                        assert!(!question.rel_path.as_deref().unwrap().is_empty());
+                        assert!(!question.name.as_deref().unwrap().is_empty());
+                        Some(ReadKey::Lookup {
+                            kind: LookupKind::Derivation(DerivationKindId(retired)),
+                            question: LookupQuestion::Derivation(question),
+                            digest,
+                        })
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let ReadKey::Lookup {
+                kind: LookupKind::Derivation(kind),
+                question: LookupQuestion::Derivation(question),
+                ..
+            } = &historical
+            else {
+                unreachable!("historical glob lookup");
+            };
+            let _scope = AnalyzerQueryScope::new(fresh.analyzer());
+            assert_eq!(
+                host.replay(delegate, *kind, question),
+                ReplayResult::Missing(ReplayMissing::InvalidQuestion)
+            );
+            assert!(verify(&base, &fresh, &[historical]).changed().is_some());
+        }
     }
 
     #[test]
@@ -1126,48 +1141,49 @@ mod tests {
 
         let target: [u8; 32] = {
             let future = listed_analyzer(&project);
-            future
-                .store()
-                .unwrap()
-                .conn
-                .execute(|conn| {
-                    conn.query_row(
-                        "SELECT s.unit_key FROM resolution_unit_summaries s
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                future.store().unwrap().as_ref(),
+            )
+            .conn
+            .execute(|conn| {
+                conn.query_row(
+                    "SELECT s.unit_key FROM resolution_unit_summaries s
                  JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
                  WHERE context.crate_name='b' AND context.target_kind='lib'",
-                        [],
-                        |row| row.get(0),
-                    )
-                })
-                .unwrap()
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap()
         };
         std::fs::remove_file(project.root().join(PROVIDER)).unwrap();
         let base = listed_analyzer(&project);
-        base.store()
-            .unwrap()
-            .execute_selection_publication(move |conn| {
-                let _fixture = Fixture::new(conn);
-                assert!(
-                    !conn
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM rust_crate_versions WHERE crate_key=?1)",
-                            [target.as_slice()],
-                            |row| row.get::<_, bool>(0),
-                        )
-                        .unwrap()
-                );
-                assert_eq!(
-                    conn.execute(
-                        "UPDATE rust_resolution_unit_summary_glob_imports
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            base.store().unwrap().as_ref(),
+        )
+        .execute_selection_publication(move |conn| {
+            let _fixture = Fixture::new(conn);
+            assert!(
+                !conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM resolution_unit_summary_versions WHERE lang='rust' AND unit_key=?1 AND valid_until IS NULL)",
+                        [target.as_slice()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap()
+            );
+            assert_eq!(
+                conn.execute(
+                    "UPDATE rust_resolution_unit_summary_glob_imports
                  SET target_unit_key=?1,target_module_path='crate'
                  WHERE summary_id IN (SELECT summary_id FROM rust_resolution_unit_summary_contexts
                    WHERE crate_name='a')",
-                        [target.as_slice()],
-                    )
-                    .unwrap(),
-                    1
-                );
-            });
+                    [target.as_slice()],
+                )
+                .unwrap(),
+                1
+            );
+        });
 
         let demand = |workspace: &WorkspaceAnalyzer, path: &str, start| {
             let rust = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
@@ -1264,7 +1280,9 @@ mod tests {
             .file("shared.rs", "pub fn shared() {}\n")
             .build();
         let workspace = listed_analyzer(&project);
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         store.execute_selection_publication(|conn| {
             let _fixture = Fixture::new(conn);
             let provider: [u8; 32] = conn.query_row(
@@ -1388,30 +1406,33 @@ mod tests {
             active_model_set_hash: digest.to_string(),
             engine_epoch: digest.to_string(),
         };
-        base.store()
-            .unwrap()
-            .publish_policy_units(vec![PolicyUnitRow {
-                seed_parse_variant: None,
-                key: key.clone(),
-                product_kind: "rows".into(),
-                peak_tracked_bytes: None,
-                product: "{\"rows\":[]}".into(),
-                read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
-                reads: reads.clone(),
-                snapshots: vec![[1; 32]],
-            }])
-            .unwrap();
-        let decoded = base
-            .store()
-            .unwrap()
-            .policy_units_for_keys(&[key])
-            .unwrap()
-            .remove(0)
-            .unwrap()
-            .reads;
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            base.store().unwrap().as_ref(),
+        )
+        .publish_policy_units(vec![PolicyUnitRow {
+            seed_parse_variant: None,
+            key: key.clone(),
+            product_kind: "rows".into(),
+            peak_tracked_bytes: None,
+            product: "{\"rows\":[]}".into(),
+            read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
+            reads: reads.clone(),
+            snapshots: vec![[1; 32]],
+        }])
+        .unwrap();
+        let decoded = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            base.store().unwrap().as_ref(),
+        )
+        .policy_units_for_keys(&[key])
+        .unwrap()
+        .remove(0)
+        .unwrap()
+        .reads;
         assert_eq!(decoded, reads);
         assert_eq!(verify(&base, &base, &decoded), ReadVerdict::Unchanged);
-        let store = base.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            base.store().unwrap().as_ref(),
+        );
         let (workspace, generation, revision): (String, i64, i64) = store
             .read_conn()
             .unwrap()
@@ -1548,13 +1569,15 @@ mod tests {
     )]
     fn recipe_less_route_recording_refuses_policy_publication() {
         use brokk_bifrost_analysis::analyzer::derivation_host::AnalyzerDerivations;
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
         use brokk_bifrost_core::retention_budget::RetentionBudget;
         use brokk_bifrost_rust_analysis::analyzer::rust::route_kinds::RustFileUnits;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
 
         let project = project();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let (workspace, generation, revision): (String, i64, i64) = store
             .read_conn()
             .unwrap()
@@ -1597,7 +1620,7 @@ mod tests {
             let _scope = AnalyzerQueryScope::with_read_ledger(analyzer.analyzer(), ledger.clone());
             let _ = host.demand::<RustFileUnits>(
                 analyzer.analyzer(),
-                &inventory,
+                &*inventory,
                 &"a/src/lib.rs".to_string(),
             );
         }
@@ -1694,7 +1717,9 @@ mod tests {
             active_model_set_hash: digest.to_string(),
             engine_epoch: digest.to_string(),
         };
-        let store = base.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            base.store().unwrap().as_ref(),
+        );
         store
             .publish_policy_units(vec![PolicyUnitRow {
                 seed_parse_variant: None,
@@ -1727,6 +1752,7 @@ mod tests {
         let cargo_bytes_before = ["Cargo.toml", "app/Cargo.toml", "core/Cargo.toml"]
             .map(|path| std::fs::read(root.join(path)).unwrap());
         listing_project.set_omissions(vec![WorkspaceFileOmission {
+            link_target: None,
             path: PathBuf::from("core/src/lib.rs"),
             reason: WorkspaceFileOmissionReason::NotSupplied,
             bounded: None,
@@ -1739,13 +1765,13 @@ mod tests {
             cargo_bytes_before,
             "listing-only mutation changed Cargo bytes"
         );
-        let head_row = head
-            .store()
-            .unwrap()
-            .policy_units_for_keys(std::slice::from_ref(&key))
-            .unwrap()
-            .remove(0)
-            .expect("stored inverse receipt remains available after update");
+        let head_row = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            head.store().unwrap().as_ref(),
+        )
+        .policy_units_for_keys(std::slice::from_ref(&key))
+        .unwrap()
+        .remove(0)
+        .expect("stored inverse receipt remains available after update");
         let mut head_keys = head_row.reads.iter().collect::<Vec<_>>();
         head_keys.sort_unstable();
         let direct_keys = head_row
@@ -1919,7 +1945,9 @@ mod tests {
             active_model_set_hash: digest.to_string(),
             engine_epoch: digest.to_string(),
         };
-        let store = base.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            base.store().unwrap().as_ref(),
+        );
         store
             .publish_policy_units(vec![PolicyUnitRow {
                 seed_parse_variant: None,
@@ -2022,13 +2050,13 @@ mod tests {
             .expect("complete head inverse receipt with persistable reads");
         assert!(!head_reads.is_empty(), "empty head inverse receipt");
 
-        let head_row = head
-            .store()
-            .unwrap()
-            .policy_units_for_keys(std::slice::from_ref(&key))
-            .unwrap()
-            .remove(0)
-            .expect("persisted inverse receipt remains available after source update");
+        let head_row = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            head.store().unwrap().as_ref(),
+        )
+        .policy_units_for_keys(std::slice::from_ref(&key))
+        .unwrap()
+        .remove(0)
+        .expect("persisted inverse receipt remains available after source update");
         let mut head_row_keys = head_row.reads.iter().collect::<Vec<_>>();
         head_row_keys.sort_unstable();
         assert_eq!(

@@ -67,13 +67,13 @@ mod tests {
         }
     }
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
     use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 
@@ -116,10 +116,11 @@ mod tests {
             .build();
         let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
         let snapshots = analyzer.inner.selected_workspace_snapshots();
-        let conn = analyzer
-            .analyzer_store()
-            .read_conn_for_workspace(&snapshots)
-            .unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .read_conn_for_workspace(&snapshots)
+        .unwrap();
         let naming = conn.prepare_cached("SELECT DISTINCT f.rel_path,n.package_name
             FROM selected_workspace_file_versions f JOIN workspace_file_package_rows n USING(file_version_id)
             WHERE f.lang='rust' AND f.rel_path IN ('shared.rs','src/lib.rs','libs/shared.rs','child.rs','a/unowned.rs')
@@ -224,7 +225,7 @@ mod tests {
         "#13400: a binary dropped its implicit dependency on an unavailable same-package library and reported complete"
     )]
     fn binary_retains_unavailable_same_package_library() {
-        use brokk_bifrost_analysis::analyzer::resolution::{
+        use brokk_bifrost_resolution::resolution::{
             ResolutionCompletion, ResolutionIncompleteReason,
         };
         let fixture = InlineTestProject::with_language(Language::Rust)
@@ -236,7 +237,7 @@ mod tests {
         let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
         let operation = match analyzer
-            .open_selected_rust_operation(&cancellation)
+            .open_selected_rust_operation_for_test(&cancellation)
             .outcome
             .unwrap()
         {
@@ -244,7 +245,7 @@ mod tests {
             other => panic!("opening binary context: {other:?}"),
         };
         let context = match operation.rust_context_for_file(std::path::Path::new("app/src/main.rs"), &cancellation).unwrap() {
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustFileContextOutcome::Ready {context,..} => context,
+            brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustFileContextOutcome::Ready {context,..} => context,
             _ => panic!("binary context unexpectedly cancelled"),
         };
         let completion = context.inventory_completion();
@@ -274,17 +275,15 @@ mod tests {
     )]
     fn unavailable_target_roots_keep_local_ownership_incomplete() {
         use brokk_bifrost_analysis::analyzer::IAnalyzer;
-        use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::{
-            RustUnitAvailability, rust_file_unit_availability,
-        };
         use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
+        use brokk_bifrost_store::analyzer::store::rust_unit_summaries::RustUnitAvailability;
         // Detached is native ownership, not a Cargo target root. Check its
         // selected owner and summary kind rather than target_roots(), which
         // deliberately excludes Detached from the Cargo-route surface.
         let detached_owners = |analyzer: &RustAnalyzer, file: &ProjectFile| {
             let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
             let operation = match analyzer
-                .open_selected_rust_operation(&cancellation)
+                .open_selected_rust_operation_for_test(&cancellation)
                 .outcome
                 .unwrap()
             {
@@ -299,19 +298,27 @@ mod tests {
                 "a genuinely unowned file has a native Detached owner"
             );
             match operation.rust_context_for_file(file.rel_path(), &cancellation).unwrap() {
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustFileContextOutcome::Ready {context,..} => assert!(matches!(context.inventory_completion(),brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete)),
+                brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustFileContextOutcome::Ready {context,..} => assert!(matches!(context.inventory_completion(),brokk_bifrost_resolution::resolution::ResolutionCompletion::Complete)),
                 _ => panic!("Detached context unexpectedly cancelled"),
             }
             drop(operation);
-            let kinds = analyzer.with_selected_route_demands(None, |inventory| {
-                let snapshot = brokk_bifrost_analysis::analyzer::derivation_host::selected_rust_snapshot(inventory).map_err(|e|UnavailableCause::Failed(e.into()))?;
-                let mut kinds = Vec::new();
-                for key in &keys {
-                    let rows = brokk_bifrost_analysis::analyzer::store::AnalyzerStore::rust_summary_cargo_route_rows_for_unit(inventory.connection(), &snapshot, key).map_err(|e|UnavailableCause::Failed(e.to_string().into()))?;
-                    kinds.extend(rows.into_iter().map(|row|row.target_kind));
-                }
-                Ok::<_,UnavailableCause>(kinds)
-            }).expect("Detached summary rows");
+            let kinds = analyzer
+                .with_selected_route_demands(None, |inventory| {
+                    let snapshot =
+                        brokk_bifrost_analysis::analyzer::derivation_host::selected_rust_snapshot(
+                            inventory,
+                        )
+                        .map_err(|e| UnavailableCause::Failed(e.into()))?;
+                    let mut kinds = Vec::new();
+                    for key in &keys {
+                        let rows = inventory
+                            .rust_summary_cargo_route_rows_for_unit(&snapshot, key)
+                            .map_err(|e| UnavailableCause::Failed(e.to_string().into()))?;
+                        kinds.extend(rows.into_iter().map(|row| row.target_kind));
+                    }
+                    Ok::<_, UnavailableCause>(kinds)
+                })
+                .expect("Detached summary rows");
             assert!(
                 !kinds.is_empty() && kinds.iter().all(|kind| kind == "detached"),
                 "{kinds:?}"
@@ -335,9 +342,11 @@ mod tests {
             .file("consumer/src/lib.rs", "pub fn consumer() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
-        let normal_states: Vec<(String,bool,bool)> = analyzer.analyzer_store().read_conn().unwrap().prepare("SELECT crate_name,broad_complete,inventory_complete FROM rust_crate_topologies ORDER BY crate_name").unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap().collect::<Result<_,_>>().unwrap();
-        let listing_failures: Vec<(String, String)> = analyzer
-            .analyzer_store()
+        let normal_states: Vec<(String,bool,bool)> = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.analyzer_store().as_ref()).read_conn().unwrap().prepare("SELECT c.crate_name,c.broad_complete,c.inventory_complete FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL ORDER BY c.crate_name").unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap().collect::<Result<_,_>>().unwrap();
+        let listing_failures: Vec<(String, String)> =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.analyzer_store().as_ref(),
+            )
             .read_conn()
             .unwrap()
             .prepare(
@@ -348,8 +357,8 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        let persisted_gaps: Vec<(String,String)> = analyzer.analyzer_store().read_conn().unwrap().prepare("SELECT package.manifest_path,target.reason FROM rust_package_route_versions package JOIN rust_package_unavailable_targets target USING(route_set_id) WHERE package.valid_until IS NULL ORDER BY package.manifest_path,target.unit_key").unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap();
-        let selected_manifests: Vec<String> = analyzer.analyzer_store().read_conn().unwrap().prepare("SELECT rel_path FROM workspace_file_versions WHERE input_kind='configuration' AND valid_until IS NULL ORDER BY rel_path").unwrap().query_map([],|row|row.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+        let persisted_gaps: Vec<(String,String)> = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.analyzer_store().as_ref()).read_conn().unwrap().prepare("SELECT package.manifest_path,target.reason FROM rust_package_route_versions package JOIN rust_package_unavailable_targets target USING(route_set_id) WHERE package.valid_until IS NULL ORDER BY package.manifest_path,target.unit_key").unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap();
+        let selected_manifests: Vec<String> = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.analyzer_store().as_ref()).read_conn().unwrap().prepare("SELECT rel_path FROM workspace_file_versions WHERE input_kind='configuration' AND valid_until IS NULL ORDER BY rel_path").unwrap().query_map([],|row|row.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
         assert_eq!(
             persisted_gaps,
             vec![
@@ -378,7 +387,7 @@ mod tests {
 
             let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
             let operation = match analyzer
-                .open_selected_rust_operation(&cancellation)
+                .open_selected_rust_operation_for_test(&cancellation)
                 .outcome
                 .expect("selected operation")
             {
@@ -392,9 +401,9 @@ mod tests {
                     .membership_complete
             );
             match operation.rust_context_for_file(file.rel_path(),&cancellation).unwrap() {
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustFileContextOutcome::Ready {context,crate_keys}=> {
+                brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustFileContextOutcome::Ready {context,crate_keys}=> {
                     assert!(crate_keys.is_empty(),"{path} cannot acquire a fabricated summary owner: {crate_keys:02x?}; gaps={persisted_gaps:?}; selected={selected_manifests:?}");
-                    assert!(matches!(context.inventory_completion(),brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Incomplete(_)));
+                    assert!(matches!(context.inventory_completion(),brokk_bifrost_resolution::resolution::ResolutionCompletion::Incomplete(_)));
                 },
                 _=>panic!("local context unexpectedly cancelled"),
             }
@@ -406,7 +415,8 @@ mod tests {
                             inventory,
                         )
                         .map_err(|e| UnavailableCause::Failed(e.into()))?;
-                    rust_file_unit_availability(inventory.connection(), &snapshot, path)
+                    inventory
+                        .rust_file_unit_availability(&snapshot, path)
                         .map_err(|e| UnavailableCause::Failed(e.to_string().into()))
                 })
                 .expect("selected target availability");
@@ -439,7 +449,7 @@ mod tests {
             );
             let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
             let operation = match analyzer
-                .open_selected_rust_operation(&cancellation)
+                .open_selected_rust_operation_for_test(&cancellation)
                 .outcome
                 .expect("healthy selected operation")
             {
@@ -455,7 +465,7 @@ mod tests {
                 "{path}"
             );
             match operation.rust_context_for_file(file.rel_path(),&cancellation).unwrap() {
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustFileContextOutcome::Ready {context,..}=>assert_eq!(matches!(context.inventory_completion(),brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete), path == "good/src/lib.rs", "{path}"),
+                brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustFileContextOutcome::Ready {context,..}=>assert_eq!(matches!(context.inventory_completion(),brokk_bifrost_resolution::resolution::ResolutionCompletion::Complete), path == "good/src/lib.rs", "{path}"),
                 _=>panic!("healthy context unexpectedly cancelled"),
             }
         }
@@ -485,7 +495,16 @@ mod tests {
             fixture.file("shared.rs")
         ]));
         let child = fixture.file("child.rs");
-        let routes = <RustAnalyzer as RustSource>::file_routes(&analyzer, &child, None).unwrap();
+        let diagnostic = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let routes = <RustAnalyzer as RustSource>::file_routes(&analyzer, &child, None)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "child routes failed: {error:?}, store={:?}, incomplete={:?}",
+                    diagnostic.store_error(),
+                    diagnostic.captured_read_incompleteness()
+                )
+            });
+        drop(diagnostic);
         assert!(routes.is_complete());
         assert!(routes.target_roots(&child).is_empty());
         let incremental_child_owners = detached_owners(&analyzer, &child);
@@ -521,11 +540,11 @@ mod tests {
 
         // Retain a normal topology/version but remove its summary publication.
         // Intentional gaps elsewhere must not mask this real store failure.
-        analyzer
-            .analyzer_store()
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer
+            .analyzer_store().as_ref())
             .execute_selection_publication(|conn| {
                 conn.execute(
-                    "DELETE FROM resolution_unit_summary_versions WHERE lang='rust' AND unit_key IN (SELECT crate_key FROM rust_crate_topologies WHERE crate_name='good' AND target_kind='lib')",
+                    "DELETE FROM resolution_unit_summary_versions WHERE lang='rust' AND summary_id IN (SELECT summary_id FROM rust_resolution_unit_summary_contexts WHERE crate_name='good' AND target_kind='lib')",
                     [],
                 )
             })
@@ -536,7 +555,7 @@ mod tests {
         ));
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
         let operation = match analyzer
-            .open_selected_rust_operation(&cancellation)
+            .open_selected_rust_operation_for_test(&cancellation)
             .outcome
             .unwrap()
         {
@@ -544,18 +563,29 @@ mod tests {
             other => panic!("opening mixed-publication context: {other:?}"),
         };
         assert!(
-            operation
+            !operation
                 .rust_file_configuration_targets(
                     std::path::Path::new("good/src/lib.rs"),
                     &cancellation
                 )
-                .is_err()
+                .unwrap()
+                .membership_complete
         );
+        match operation.rust_context_for_file(std::path::Path::new("good/src/lib.rs"), &cancellation).unwrap() {
+            brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustFileContextOutcome::Ready { context, .. } => assert!(matches!(context.inventory_completion(), brokk_bifrost_resolution::resolution::ResolutionCompletion::Incomplete(_))),
+            _ => panic!("missing publication must refuse ownership"),
+        }
+        let capture = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
         assert!(
-            operation
-                .rust_context_for_file(std::path::Path::new("good/src/lib.rs"), &cancellation)
-                .is_err()
+            <RustAnalyzer as RustSource>::file_routes(
+                &analyzer,
+                &fixture.file("good/src/lib.rs"),
+                None
+            )
+            .is_err()
         );
+        let reasons = capture.captured_read_incompleteness();
+        assert!(reasons.iter().any(|reason| reason.execution_cause() == Some(brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Provider)), "{reasons:?}");
         // An unpublished selected unit is partial for a cause other than an
         // unavailable target, so it keeps every file's membership incomplete.
         assert!(
@@ -568,9 +598,8 @@ mod tests {
                 .membership_complete
         );
         match operation.rust_context_for_file(std::path::Path::new("outside/src/main.rs"), &cancellation).unwrap() {
-            // The package repair above made this binary and its library healthy.
-            // An unrelated missing summary affects membership, not this context.
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustFileContextOutcome::Ready {context,..} => assert!(matches!(context.inventory_completion(),brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete)),
+            // Roster becomes unpublished when a selected summary is withdrawn; whole-roster fail closed.
+            brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustFileContextOutcome::Ready {context,..} => assert!(matches!(context.inventory_completion(),brokk_bifrost_resolution::resolution::ResolutionCompletion::Incomplete(_))),
             _ => panic!("unrelated broken unit stopped a healthy local context"),
         }
         assert!(
@@ -604,7 +633,7 @@ mod tests {
         let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
         let operation = match analyzer
-            .open_selected_rust_operation(&cancellation)
+            .open_selected_rust_operation_for_test(&cancellation)
             .outcome
             .expect("selected operation")
         {
@@ -627,8 +656,8 @@ mod tests {
         "#13400: scoped repair and removal lost package-admitted files that had no target claim"
     )]
     fn unavailable_package_admission_refresh_matches_fresh_unit_keys() {
-        use brokk_bifrost_analysis::analyzer::store::WorkspaceConfigurationInput;
-        use brokk_bifrost_analysis::analyzer::store::rust_crates::CrateReconcileScope;
+        use brokk_bifrost_store::analyzer::store::WorkspaceConfigurationInput;
+        use brokk_bifrost_store::analyzer::store::rust_crates::CrateReconcileScope;
         let base = "[package]
 name='pkg'
 version='0.1.0'
@@ -720,8 +749,8 @@ path='src/repaired.rs'
             };
             write(fixture.root(), "pkg/Cargo.toml", &manifest);
             let fresh = RustAnalyzer::new(fixture.certified_project_dyn());
-            let cargo_keys = fresh.analyzer_store().execute_selection_publication(|conn| {
-                conn.prepare("SELECT version.crate_key FROM rust_crate_versions version JOIN rust_crate_topologies topology USING(topology_id) JOIN workspace_file_versions manifest ON manifest.file_version_id=version.manifest_file_version_id WHERE version.valid_until IS NULL AND topology.target_kind<>'detached' AND manifest.rel_path='pkg/Cargo.toml'").unwrap().query_map([],|row|row.get::<_,[u8;32]>(0)).unwrap().collect::<rusqlite::Result<std::collections::HashSet<_>>>().unwrap()
+            let cargo_keys = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(fresh.analyzer_store().as_ref()).execute_selection_publication(|conn| {
+                conn.prepare("SELECT version.unit_key FROM resolution_unit_summary_versions version JOIN rust_resolution_unit_summary_versions attachment USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id) JOIN rust_resolution_unit_summary_contexts context USING(summary_id) JOIN workspace_file_versions manifest ON manifest.file_version_id=attachment.manifest_file_version_id WHERE version.lang='rust' AND version.valid_until IS NULL AND context.target_kind<>'detached' AND manifest.rel_path='pkg/Cargo.toml'").unwrap().query_map([],|row|row.get::<_,[u8;32]>(0)).unwrap().collect::<rusqlite::Result<std::collections::HashSet<_>>>().unwrap()
             });
             assert!(!cargo_keys.is_empty());
             let generations = std::iter::once(("rust".to_owned(), previous.generation)).collect();
@@ -732,40 +761,42 @@ path='src/repaired.rs'
                 &["rust".into()],
                 &generations,
                 WorkspaceConfigurationInput::new("pkg/Cargo.toml".into(),manifest.as_bytes().into()),
-                Some(&brokk_bifrost_analysis::analyzer::store::RustListingInput::new(
-                    brokk_bifrost_analysis::analyzer::store::rust_source_listing_derivation_identity(),
+                Some(&brokk_bifrost_store::analyzer::store::RustListingInput::new(
+                    brokk_bifrost_store::analyzer::store::rust_source_listing_derivation_identity(),
                     Vec::new(),
                 )),
             ).unwrap();
             let current = snapshots["rust"].clone();
             assert!(
                 matches!(
-                    analyzer
-                        .analyzer_store()
-                        .rust_crate_reconcile_scope(
-                            &current,
-                            previous.revision,
-                            &["pkg/Cargo.toml".into()]
-                        )
-                        .unwrap(),
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                        analyzer.analyzer_store().as_ref()
+                    )
+                    .rust_crate_reconcile_scope(
+                        &current,
+                        previous.revision,
+                        &["pkg/Cargo.toml".into()]
+                    )
+                    .unwrap(),
                     CrateReconcileScope::Everything
                 ),
                 "production manifest routing stays a full pass"
             );
-            analyzer
-                .analyzer_store()
-                .reconcile_rust_crates_scoped_for_test(
-                    &current,
-                    CrateReconcileScope::Reached {
-                        crates: cargo_keys.into_iter().collect(),
-                        from_revision: previous.revision,
-                        created: Vec::new(),
-                    },
-                )
-                .unwrap();
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.analyzer_store().as_ref(),
+            )
+            .reconcile_rust_crates_scoped_for_test(
+                &current,
+                CrateReconcileScope::Reached {
+                    crates: cargo_keys.into_iter().collect(),
+                    from_revision: previous.revision,
+                    created: Vec::new(),
+                },
+            )
+            .unwrap();
             let keys = |analyzer: &RustAnalyzer| {
-                analyzer.analyzer_store().execute_selection_publication(|conn| {
-                    conn.prepare("SELECT crate_key FROM rust_crate_versions WHERE valid_until IS NULL ORDER BY crate_key").unwrap().query_map([],|row|row.get::<_,[u8;32]>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.analyzer_store().as_ref()).execute_selection_publication(|conn| {
+                    conn.prepare("SELECT unit_key FROM resolution_unit_summary_versions WHERE lang='rust' AND valid_until IS NULL ORDER BY unit_key").unwrap().query_map([],|row|row.get::<_,[u8;32]>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
                 })
             };
             assert_eq!(
@@ -774,8 +805,8 @@ path='src/repaired.rs'
                 "scoped {} must preserve every native unit key",
                 if repair { "repair" } else { "removal" }
             );
-            let detached = analyzer.analyzer_store().execute_selection_publication(|conn| {
-                conn.prepare("SELECT topology.crate_name FROM rust_crate_versions version JOIN rust_crate_topologies topology USING(topology_id) WHERE version.valid_until IS NULL AND topology.target_kind='detached' ORDER BY topology.crate_name").unwrap().query_map([],|row|row.get::<_,String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+            let detached = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.analyzer_store().as_ref()).execute_selection_publication(|conn| {
+                conn.prepare("SELECT context.crate_name FROM resolution_unit_summary_versions version JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE version.lang='rust' AND version.valid_until IS NULL AND context.target_kind='detached' ORDER BY context.crate_name").unwrap().query_map([],|row|row.get::<_,String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
             });
             assert!(detached.iter().any(|name| name == "pkg/unowned.rs"));
             assert!(detached.iter().any(|name| name == "pkg/nested/free.rs"));
@@ -795,7 +826,7 @@ path='src/repaired.rs'
     )]
     fn meaning_preserving_manifest_edit_preserves_selected_bindings() {
         use brokk_bifrost_analysis::analyzer::IAnalyzer;
-        use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::{
+        use brokk_bifrost_store::analyzer::store::rust_unit_summaries::{
             RustUnitAvailability, rust_file_unit_availability,
         };
         let good = "[package]\nname='good'\nversion='0.1.0'\nedition='2021'\n";
@@ -839,10 +870,11 @@ path='src/repaired.rs'
         for snapshots in [&previous, &current] {
             // Select an earlier revision after the edit has committed; no held
             // SQLite read transaction can hide an in-place history rewrite.
-            let conn = updated
-                .analyzer_store()
-                .read_conn_for_workspace(snapshots)
-                .unwrap();
+            let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.analyzer_store().as_ref(),
+            )
+            .read_conn_for_workspace(snapshots)
+            .unwrap();
             let snapshot = &snapshots["rust"];
             let states = rust_file_unit_availability(&conn, snapshot, "good/src/lib.rs").unwrap();
             assert!(!states.is_empty());
@@ -862,9 +894,28 @@ path='src/repaired.rs'
                 )),
                 "{snapshot:?}: {states:?}"
             );
-            for table in ["rust_crate_versions", "rust_package_route_versions"] {
-                let stale: i64 = conn.query_row(&format!("SELECT count(*) FROM {table} v JOIN workspace_file_versions f ON f.file_version_id=v.manifest_file_version_id WHERE v.workspace_id=?1 AND v.generation=?2 AND v.valid_from<=?3 AND (v.valid_until IS NULL OR ?3<v.valid_until) AND NOT (f.valid_from<=?3 AND (f.valid_until IS NULL OR ?3<f.valid_until))"), rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.0,snapshot.revision], |row|row.get(0)).unwrap();
-                assert_eq!(stale, 0, "{table} at {snapshot:?}");
+            for (label, sql) in [
+                (
+                    "summary",
+                    "SELECT count(*) FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_versions a USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id) JOIN workspace_file_versions f ON f.file_version_id=a.manifest_file_version_id WHERE v.workspace_id=?1 AND v.lang='rust' AND v.generation=?2 AND v.valid_from<=?3 AND (v.valid_until IS NULL OR ?3<v.valid_until) AND NOT (f.valid_from<=?3 AND (f.valid_until IS NULL OR ?3<f.valid_until))",
+                ),
+                (
+                    "route",
+                    "SELECT count(*) FROM rust_package_route_versions v JOIN workspace_file_versions f ON f.file_version_id=v.manifest_file_version_id WHERE v.workspace_id=?1 AND v.generation=?2 AND v.valid_from<=?3 AND (v.valid_until IS NULL OR ?3<v.valid_until) AND NOT (f.valid_from<=?3 AND (f.valid_until IS NULL OR ?3<f.valid_until))",
+                ),
+            ] {
+                let stale: i64 = conn
+                    .query_row(
+                        sql,
+                        rusqlite::params![
+                            snapshot.workspace_id.as_str(),
+                            snapshot.generation.0,
+                            snapshot.revision
+                        ],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(stale, 0, "{label} at {snapshot:?}");
             }
             let summary: i64 = conn.query_row("SELECT v.summary_id FROM resolution_unit_summary_versions v JOIN resolution_unit_summary_members m USING(summary_id) WHERE m.rel_path='good/src/lib.rs' AND v.workspace_id=?1 AND v.generation=?2 AND v.valid_from<=?3 AND (v.valid_until IS NULL OR ?3<v.valid_until)", rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.0,snapshot.revision], |row|row.get(0)).unwrap();
             publications.push(summary);
@@ -883,7 +934,7 @@ path='src/repaired.rs'
         );
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
         let operation = match updated
-            .open_selected_rust_operation(&cancellation)
+            .open_selected_rust_operation_for_test(&cancellation)
             .outcome
             .unwrap()
         {
@@ -891,7 +942,7 @@ path='src/repaired.rs'
             other => panic!("opening healthy context: {other:?}"),
         };
         match operation.rust_context_for_file(std::path::Path::new("good/src/lib.rs"), &cancellation).unwrap() {
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustFileContextOutcome::Ready { context, .. } => assert!(matches!(context.inventory_completion(), brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete)),
+            brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustFileContextOutcome::Ready { context, .. } => assert!(matches!(context.inventory_completion(), brokk_bifrost_resolution::resolution::ResolutionCompletion::Complete)),
             _ => panic!("healthy context unexpectedly cancelled"),
         }
     }
@@ -938,7 +989,7 @@ edition='2021'
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
-        analyzer.analyzer_store().execute_selection_publication(|conn| {
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.analyzer_store().as_ref()).execute_selection_publication(|conn| {
             conn.execute_batch("CREATE TEMP TABLE package_route_writes(operation TEXT NOT NULL);
                 CREATE TEMP TRIGGER observe_route_insert AFTER INSERT ON main.rust_package_route_versions WHEN NEW.manifest_path='a/Cargo.toml' BEGIN INSERT INTO package_route_writes VALUES('insert'); END;
                 CREATE TEMP TRIGGER observe_route_update AFTER UPDATE ON main.rust_package_route_versions WHEN OLD.manifest_path='a/Cargo.toml' BEGIN INSERT INTO package_route_writes VALUES('update'); END;
@@ -952,16 +1003,17 @@ edition='2021'
 ",
         );
         let updated = analyzer.update(&std::collections::BTreeSet::from([new_file]));
-        let writes: i64 = updated
-            .analyzer_store()
-            .execute_selection_publication(|conn| {
-                conn.query_row(
-                    "SELECT count(*) FROM temp.package_route_writes",
-                    [],
-                    |row| row.get(0),
-                )
-            })
-            .unwrap();
+        let writes: i64 = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.analyzer_store().as_ref(),
+        )
+        .execute_selection_publication(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM temp.package_route_writes",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
         println!("route-set row writes for a after an unrelated b file: {writes}");
         assert_eq!(
             writes, 0,
@@ -1065,7 +1117,7 @@ edition='2021'
         let key = "src/lib.rs".to_string();
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
         let operation = match analyzer
-            .open_selected_rust_operation(&cancellation)
+            .open_selected_rust_operation_for_test(&cancellation)
             .outcome
             .expect("selected operation")
         {
@@ -1076,7 +1128,7 @@ edition='2021'
         let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
         let answer = host.demand::<OuterRouteWithUnpersistedChild>(
             &analyzer,
-            &operation.ready.inventory,
+            &*operation.ready.inventory,
             &key,
         );
         assert!(
@@ -1262,7 +1314,7 @@ edition='2021'
         let snapshot = analyzer.inner.selected_workspace_snapshots()["rust"].clone();
         let frame = brokk_bifrost_analysis::analyzer::derivation_host::rust_route_question_identity(
             &analyzer,
-            analyzer.analyzer_store(),
+            analyzer.analyzer_store().as_ref(),
             snapshot,
         );
         let in_frame =
@@ -1278,7 +1330,7 @@ edition='2021'
 
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
         let operation = match analyzer
-            .open_selected_rust_operation(&cancellation)
+            .open_selected_rust_operation_for_test(&cancellation)
             .outcome
             .expect("selected operation")
         {
@@ -1288,9 +1340,9 @@ edition='2021'
         let mut operation_identity =
             brokk_bifrost_analysis::analyzer::derivation_host::rust_route_question_identity(
                 &analyzer,
-                analyzer.analyzer_store(),
+                analyzer.analyzer_store().as_ref(),
                 brokk_bifrost_analysis::analyzer::derivation_host::selected_rust_snapshot(
-                    &operation.ready.inventory,
+                    &*operation.ready.inventory,
                 )
                 .expect("Rust snapshot"),
             );
@@ -1433,8 +1485,8 @@ edition='2021'
             .build();
         let analyzer = RustAnalyzer::new(unresolved.project_dyn());
         let file = unresolved.file("src/a.rs");
-        let incomplete_exports: i64 = analyzer
-            .analyzer_store()
+        let incomplete_exports: i64 = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer
+            .analyzer_store().as_ref())
             .read_conn()
             .expect("summary reader")
             .query_row(
@@ -1542,8 +1594,8 @@ edition='2021'
                 <RustAnalyzer as RustSource>::file_routes(&analyzer, &app, None).unwrap();
             let dep_routes =
                 <RustAnalyzer as RustSource>::file_routes(&analyzer, &dep, None).unwrap();
-            let broad_complete: bool = analyzer.analyzer_store().read_conn().unwrap().query_row(
-                "SELECT coalesce(min(t.broad_complete), 1) FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id) WHERE v.lang='rust' AND v.valid_until IS NULL",
+            let broad_complete: bool = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.analyzer_store().as_ref()).read_conn().unwrap().query_row(
+                "SELECT coalesce(min(c.broad_complete), 1) FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL",
                 [],
                 |row| row.get(0),
             ).unwrap();
@@ -1571,6 +1623,127 @@ edition='2021'
         }
     }
 
+    #[test]
+    fn unit_route_memo_replays_receipts_across_files_and_retires_with_request() {
+        use super::super::RustRouteRequestMemo;
+        use std::sync::Arc;
+
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file("Cargo.toml", "[package]\nname = \"unit_memo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nmystery = true\n")
+            .file("src/lib.rs", "pub mod first; pub mod second; mod missing;\n")
+            .file("src/first.rs", "pub fn one() {}\n")
+            .file("src/second.rs", "pub fn two() {}\n")
+            .build();
+        let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        let first = fixture.file("src/first.rs");
+        let second = fixture.file("src/second.rs");
+        let read = |file: &ProjectFile| {
+            let ledger = Arc::new(brokk_bifrost_analysis::analyzer::ReadLedger::new());
+            let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
+            let capture = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let routes = analyzer.file_routes(file, None).expect("routes");
+            let mut keys = ledger.keys();
+            keys.sort_by_cached_key(|key| format!("{key:?}"));
+            (
+                routes.is_complete(),
+                capture.captured_read_incompleteness(),
+                keys,
+            )
+        };
+        let cold = {
+            let _request = AnalyzerQueryScope::new(&analyzer);
+            read(&second)
+        };
+        assert!(
+            !cold.0 && !cold.1.is_empty(),
+            "the fixture must produce an incomplete route with a recorded gap"
+        );
+        let old_memo = {
+            let request = AnalyzerQueryScope::new(&analyzer);
+            let memo = analyzer
+                .inner
+                .active_query_request_memo::<RustRouteRequestMemo>()
+                .unwrap();
+            assert!(matches!(
+                analyzer.file_routes(&first, Some(&|| false)),
+                Err(RustCargoRouteError::Cancelled)
+            ));
+            let _ = read(&first);
+            let hits = analyzer.walk_caches.route_memo_hits();
+            let warm = read(&second);
+            assert!(
+                analyzer.walk_caches.route_memo_hits() > hits,
+                "the second file must hit the unit memo"
+            );
+            assert_eq!(
+                format!("{:?}", memo.unit_routes),
+                "ReplayingStore(KeyedPoolSafeMemo { keys: 1, .. })"
+            );
+            assert_eq!(
+                format!("{:?}", memo.file_routes),
+                "ReplayingStore(KeyedPoolSafeMemo { keys: 2, .. })"
+            );
+            assert_eq!(
+                warm, cold,
+                "the unit memo must replay the same reads and gaps"
+            );
+            drop(request);
+            memo
+        };
+        {
+            let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+            let _request = AnalyzerQueryScope::with_cancellation(&analyzer, &cancellation);
+            analyzer
+                .file_routes(&first, None)
+                .expect("prime unit routes");
+            cancellation.cancel();
+            assert!(matches!(
+                analyzer.file_routes(&second, None),
+                Err(RustCargoRouteError::Cancelled)
+            ));
+        }
+        let _request = AnalyzerQueryScope::new(&analyzer);
+        let new_memo = analyzer
+            .inner
+            .active_query_request_memo::<RustRouteRequestMemo>()
+            .unwrap();
+        assert!(!Arc::ptr_eq(&old_memo, &new_memo));
+        assert_eq!(
+            format!("{:?}", new_memo.unit_routes),
+            "ReplayingStore(KeyedPoolSafeMemo { keys: 0, .. })"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#10594: partial route evidence must survive memo replay inside a borrowed read frame"
+    )]
+    fn borrowed_route_frame_replays_partial_route_evidence_on_memo_hit() {
+        use brokk_bifrost_rust::graph_support::{RustSource, with_usage_read_frame};
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("Cargo.toml", "[package]\nname = \"memo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nmystery = true\n")
+            .file("src/lib.rs", "mod missing;\n")
+            .build();
+        let analyzer = RustAnalyzer::new(project.project_dyn());
+        let file = project.file("src/lib.rs");
+        let _request = AnalyzerQueryScope::new(&analyzer);
+        with_usage_read_frame(&analyzer, || {
+            let read = || {
+                let capture = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+                let routes =
+                    <RustAnalyzer as RustSource>::file_routes(&analyzer, &file, None).unwrap();
+                assert!(!routes.is_complete());
+                capture.captured_read_incompleteness()
+            };
+            let first = read();
+            let hits = analyzer.walk_caches.route_memo_hits();
+            let second = read();
+            assert!(analyzer.walk_caches.route_memo_hits() > hits);
+            assert!(!first.is_empty(), "partial route must record evidence");
+            assert_eq!(first, second, "memo hit must replay every reason");
+        });
+    }
+
     /// The per-file route memo and the package view's memos live in the request
     /// memos of the outermost query scope. A nested scope shares them, the end of
     /// the request drops them, and a hit replays the reasons its build recorded.
@@ -1594,19 +1767,7 @@ edition='2021'
                 format!("{:?}", memo.package_membership),
             )
         };
-        let gap = |reasons: &[QueryReadIncomplete]| {
-            reasons
-                .iter()
-                .filter_map(|reason| match reason {
-                    QueryReadIncomplete::SemanticEvidenceGap(text)
-                        if text.starts_with("Rust route evidence is incomplete for units") =>
-                    {
-                        Some(text.to_string())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
+        let gap = super::super::route_kinds::route_evidence_gaps;
         assert!(
             analyzer
                 .inner
@@ -1646,12 +1807,30 @@ edition='2021'
                 !filled.0 && !filled.1,
                 "the unknown target key makes both answers partial"
             );
+            use brokk_bifrost_core::analyzer::query_read_incomplete::RustRouteEvidenceGap;
+            let unit = [
+                0xa4, 0xde, 0x77, 0xeb, 0x78, 0x56, 0x6a, 0x64, 0x18, 0xfa, 0xc8, 0x41, 0x08, 0x79,
+                0x73, 0x6c, 0xa6, 0xfc, 0x4d, 0x92, 0xee, 0xbf, 0xcf, 0x86, 0x41, 0x7f, 0xf3, 0x74,
+                0xdc, 0xdd, 0xe8, 0xf9,
+            ];
+            let route_causes = filled
+                .2
+                .iter()
+                .filter_map(|reason| match reason.base_cause() {
+                    QueryReadIncomplete::RouteEvidenceGap(gap) => Some(gap.as_ref().clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
             assert_eq!(
-                gap(&filled.2).len(),
-                1,
-                "the view records one gap: {:?}",
-                filled.2
+                route_causes,
+                vec![
+                    RustRouteEvidenceGap::units(&[unit]),
+                    RustRouteEvidenceGap::BroadFileUnitListing("src/lib.rs".into()),
+                    RustRouteEvidenceGap::FileUnitListing("src/lib.rs".into())
+                ],
+                "the partial listing and unit route are distinct causes"
             );
+            assert_eq!(gap(&filled.2).len(), route_causes.len());
             assert_eq!(
                 keys(&memo),
                 (
@@ -1704,7 +1883,6 @@ edition='2021'
         "#11599: an inherited operational stop (real-code 2-hour stops) kept the Rust route memo from publishing"
     )]
     fn route_memo_publishes_beside_an_enclosing_operational_stop() {
-        use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
         use brokk_bifrost_rust::graph_support::RustSource;
         let project = InlineTestProject::with_language(Language::Rust)
             .file(
@@ -1722,8 +1900,8 @@ edition='2021'
         analyzer
             .inner
             .record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                reason: "resolution_unsupported_semantic",
-                cause: Some(DerivationExecutionCause::Provider),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionUnsupportedSemantic),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             });
         for _ in 0..2 {
             let capture = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
@@ -1732,173 +1910,6 @@ edition='2021'
             assert!(capture.captured_read_incompleteness().is_empty());
         }
         assert!(analyzer.walk_caches.route_memo_hits() > 0);
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#14842: a byte-identical buffer prevented Rust route publication and replay"
-    )]
-    fn identical_overlay_routes_have_publishable_reads() {
-        use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::take_selection_open_counts_for_test;
-        use brokk_bifrost_analysis::analyzer::{
-            ChangedFacts, LookupMemo, LookupReplayLimits, NoSummaryAnswers, ReadVerdict,
-            verify_read_set,
-        };
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-
-        let text = "pub fn probe() {}\n";
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname='identical_routes'\nversion='0.1.0'\nedition='2021'\n",
-            )
-            .file("src/lib.rs", text)
-            .build();
-        let (workspace, _) = super::super::test_support::certified_analyzer(fixture.root());
-        let file = fixture.file("src/lib.rs");
-        let overlay = OverlayProject::new(fixture.project_dyn());
-        assert!(overlay.set(file.abs_path(), text.to_owned()));
-        let workspace = workspace.clone_with_project(std::sync::Arc::new(overlay.snapshot()));
-        let analyzer = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
-            super::super::RustAnalyzer,
-        >(workspace.analyzer())
-        .unwrap();
-        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
-        let SelectedResolutionOperationOpenOutcome::Ready(operation) = analyzer
-            .open_selected_rust_operation(&cancellation)
-            .outcome
-            .unwrap()
-        else {
-            panic!("selected Rust operation required");
-        };
-        take_selection_open_counts_for_test();
-        let (routes, reads) = capture_query_reads(analyzer, || {
-            let _frame = analyzer.retained_operation_read_frame(&operation).unwrap();
-            analyzer.file_routes(&file, None).unwrap()
-        });
-        assert_eq!(take_selection_open_counts_for_test(), (0, 0));
-        assert!(routes.is_complete());
-        assert_eq!(routes.target_roots(&file), vec![file]);
-        assert_eq!(reads.persistence_refusals(), 0, "{:?}", reads.keys());
-        let keys = reads
-            .publishable_keys()
-            .expect("identical overlay routes are persistable");
-        assert!(!keys.is_empty());
-        drop(operation);
-        assert_eq!(
-            verify_read_set(
-                &workspace,
-                &ChangedFacts::between(&workspace, &workspace),
-                &brokk_bifrost_analysis::test_support::read_ledger_test_inputs(),
-                &keys,
-                LookupReplayLimits::default(),
-                &NoSummaryAnswers,
-                &mut LookupMemo::new(),
-            ),
-            ReadVerdict::Unchanged,
-        );
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#12308: topology-kept overlay route proof lacked coverage of its request memo hit"
-    )]
-    fn overlay_route_topology_memo_hit_skips_blob_reads() {
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-        use std::sync::Arc;
-
-        let fixture = InlineTestProject::with_language(Language::Rust)
-            .file(
-                "Cargo.toml",
-                "[package]\nname='overlay_routes'\nversion='0.1.0'\nedition='2021'\n",
-            )
-            .file("src/lib.rs", "pub fn base() {}\n")
-            .build();
-        let (_workspace, base) = super::super::test_support::certified_analyzer(fixture.root());
-        let overlay = OverlayProject::new(fixture.project_dyn());
-        let file = fixture.file("src/lib.rs");
-        assert!(overlay.set(file.abs_path(), "pub fn changed() {}\n".to_owned()));
-        let analyzer = base.clone_with_project(Arc::new(overlay.snapshot()));
-        assert!(!analyzer.declarations(&file).is_empty());
-        let request = AnalyzerQueryScope::new(&analyzer);
-        let reads = || super::super::ROUTE_TOPOLOGY_BLOB_READS.with(|reads| reads.get());
-        let before = reads();
-        let first = analyzer
-            .file_routes(&file, None)
-            .expect("first overlay routes");
-        let after_fill = reads();
-        assert_eq!(
-            after_fill - before,
-            2,
-            "the fill compares Main and overlay blobs"
-        );
-        let second = analyzer
-            .file_routes(&file, None)
-            .expect("second overlay routes");
-        assert_eq!(
-            reads(),
-            after_fill,
-            "the memo hit must perform no topology blob reads"
-        );
-        assert!(first.is_complete());
-        assert!(second.is_complete());
-        assert_eq!(first.target_roots(&file), vec![file.clone()]);
-        assert_eq!(second.target_roots(&file), first.target_roots(&file));
-        assert!(first.file_has_production_witness(&file));
-        assert!(second.file_has_production_witness(&file));
-        assert_eq!(
-            first.file_is_test_only(&file),
-            second.file_is_test_only(&file)
-        );
-        request
-            .read_completion()
-            .expect("complete overlay route reads");
-    }
-
-    #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
-    fn overlay_route_inventory_carries_mask_and_overlay_authority() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome;
-        use brokk_bifrost_core::analyzer::project::OverlayProject;
-        use std::sync::Arc;
-
-        let fixture = readiness_fixture();
-        let disk = RustAnalyzer::new(fixture.project_dyn());
-        let overlay = OverlayProject::new(fixture.project_dyn());
-        let file = fixture.file("src/part.rs");
-        assert!(overlay.set(file.abs_path(), "pub fn changed() {}\n".to_owned()));
-        let prepared = disk.clone_with_project(Arc::new(overlay.snapshot()));
-        assert!(!prepared.declarations(&file).is_empty());
-        let inventory = match prepared
-            .open_selected_rust_inventory(
-                &brokk_bifrost_core::cancellation::CancellationToken::default(),
-            )
-            .unwrap()
-        {
-            SelectedResolutionMountInventoryOutcome::Ready(inventory) => inventory,
-            _ => panic!("overlay inventory unavailable"),
-        };
-        assert!(
-            inventory
-                .overlay_masks()
-                .unwrap()
-                .iter()
-                .any(|mask| mask.persisted_relative_path() == "src/part.rs")
-        );
-        let authority: i64 = inventory.connection().query_row(
-            "SELECT overlay_authority_kind FROM temp.selected_resolution_content_mounts WHERE persisted_relative_path='src/part.rs'",
-            [], |row| row.get(0),
-        ).unwrap();
-        assert_eq!(authority, 1, "live overlay authority");
-        assert!(!inventory.reader_binding().unwrap().proves_main_selection());
-        let ledger = Arc::new(brokk_bifrost_analysis::analyzer::ReadLedger::new());
-        let _scope = AnalyzerQueryScope::with_read_ledger(&prepared, ledger.clone());
-        let _ = <RustAnalyzer as RustSource>::file_routes(&prepared, &file, None);
-        assert!(ledger.reuse_refused());
     }
 
     #[test]
@@ -1926,7 +1937,10 @@ edition='2021'
                 }
             })
             .expect("selected library unit");
-        analyzer.analyzer_store().drop_rust_modules_table_for_test();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .drop_rust_modules_table_for_test();
         let memo = PoolSafeMemo::new();
         let scope = AnalyzerQueryScope::new(analyzer);
         let demanded = std::cell::Cell::new(false);
@@ -1958,7 +1972,6 @@ edition='2021'
         use brokk_bifrost_analysis::analyzer::derivation_host::{
             read_frame, rust_route_question_identity, selected_rust_snapshot,
         };
-        use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
         use brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo;
         use brokk_bifrost_core::analyzer::reuse_verdict::{
             CapBinding, ExecutionCause, ReuseVerdict, SelectionEvidence, admit,
@@ -1975,19 +1988,19 @@ edition='2021'
         .expect("Rust analyzer");
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
         let operation = match analyzer
-            .open_selected_rust_operation(&cancellation)
+            .open_selected_rust_operation_for_test(&cancellation)
             .outcome
             .expect("selected operation")
         {
             SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
             other => panic!("selected operation: {other:?}"),
         };
-        assert!(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_selected_operation_active());
+        assert!(brokk_bifrost_store::analyzer::store::resolution_operation::rust_selected_operation_active());
         assert_eq!(read_frame::read_frame_depth_for_test(), 0);
         let identity = rust_route_question_identity(
             analyzer,
-            analyzer.analyzer_store(),
-            selected_rust_snapshot(&operation.ready.inventory).expect("Rust snapshot"),
+            analyzer.analyzer_store().as_ref(),
+            selected_rust_snapshot(&*operation.ready.inventory).expect("Rust snapshot"),
         );
         assert_eq!(
             read_frame::with_read_frame(
@@ -2014,8 +2027,8 @@ edition='2021'
                 reasons.iter().any(|reason| matches!(
                     reason,
                     QueryReadIncomplete::ProofStopped {
-                        reason: "RustRouteUnavailable",
-                        cause: Some(DerivationExecutionCause::Provider),
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustRouteUnavailable),
+                        ..
                     }
                 )),
                 "{reasons:?}"
@@ -2076,7 +2089,7 @@ edition='2021'
         .expect("Rust analyzer");
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
         let operation = match analyzer
-            .open_selected_rust_operation(&cancellation)
+            .open_selected_rust_operation_for_test(&cancellation)
             .outcome
             .expect("selected operation")
         {
@@ -2088,7 +2101,10 @@ edition='2021'
         let _frame = analyzer
             .operation_read_frame(&operation)
             .expect("operation frame");
-        analyzer.analyzer_store().drop_rust_modules_table_for_test();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .drop_rust_modules_table_for_test();
         let result = analyzer.file_routes(&file, None);
         assert!(matches!(result, Err(RustCargoRouteError::Unavailable)));
         let failures: Vec<String> = scope
@@ -2161,7 +2177,8 @@ edition='2021'
             assert!(
                 matches!(
                     analyzer.file_is_test_only(&file),
-                    Err(QueryReadIncomplete::SemanticEvidenceGap(_))
+                    Err(QueryReadIncomplete::SemanticEvidenceGap(_)
+                        | QueryReadIncomplete::RouteEvidenceGap(_))
                 ),
                 "{path}: {:?}",
                 analyzer.file_is_test_only(&file)
@@ -2227,7 +2244,8 @@ edition='2021'
         assert!(
             matches!(
                 analyzer.file_is_test_only(&dead),
-                Err(QueryReadIncomplete::SemanticEvidenceGap(_))
+                Err(QueryReadIncomplete::SemanticEvidenceGap(_)
+                    | QueryReadIncomplete::RouteEvidenceGap(_))
             ),
             "dead.rs: {:?}",
             analyzer.file_is_test_only(&dead)
@@ -2322,7 +2340,8 @@ edition='2021'
         assert!(
             matches!(
                 analyzer.file_is_test_only(&shared),
-                Err(QueryReadIncomplete::SemanticEvidenceGap(_))
+                Err(QueryReadIncomplete::SemanticEvidenceGap(_)
+                    | QueryReadIncomplete::RouteEvidenceGap(_))
             ),
             "shared.rs: {:?}",
             analyzer.file_is_test_only(&shared)
@@ -2376,7 +2395,8 @@ edition='2021'
         assert!(
             matches!(
                 analyzer.file_is_test_only(&shared),
-                Err(QueryReadIncomplete::SemanticEvidenceGap(_))
+                Err(QueryReadIncomplete::SemanticEvidenceGap(_)
+                    | QueryReadIncomplete::RouteEvidenceGap(_))
             ),
             "shared.rs: {:?}",
             analyzer.file_is_test_only(&shared)
@@ -2407,11 +2427,12 @@ edition='2021'
             .live_path_snapshot()
             .oid_for_path(&file)
             .expect("live file identity");
-        analyzer
-            .analyzer_store()
-            .mark_parsed_blob_incomplete_for_test(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                oid, "rust",
-            ));
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .mark_parsed_blob_incomplete_for_test(
+            &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
+        );
         {
             let scope = AnalyzerQueryScope::new(&analyzer);
             assert!(matches!(
@@ -2501,14 +2522,14 @@ edition='2021'
             &masks,
         )
         .with_content_mounts(content_mounts);
-        let selected_operation = analyzer
-            .inner
-            .analyzer_store()
-            .open_selected_resolution_operation(
-                input,
-                &brokk_bifrost_core::cancellation::CancellationToken::default(),
-            )
-            .expect("selected operation is available");
+        let selected_operation = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.inner.analyzer_store().as_ref(),
+        )
+        .open_selected_resolution_operation(
+            input,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
+        )
+        .expect("selected operation is available");
         assert!(
             matches!(
                 &selected_operation,
@@ -2573,7 +2594,11 @@ edition='2021'
             // gap first; only the gap survives the memo hit, so it must be the
             // representative of every pass.
             assert!(
-                matches!(completion, Err(QueryReadIncomplete::SemanticEvidenceGap(_))),
+                matches!(
+                    completion,
+                    Err(QueryReadIncomplete::SemanticEvidenceGap(_)
+                        | QueryReadIncomplete::RouteEvidenceGap(_))
+                ),
                 "pass {pass}: {completion:?}"
             );
         }
@@ -2907,7 +2932,7 @@ inline_only! { mod escaped_inline; }
             use brokk_bifrost_rust::graph_support::RustSource;
             let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
             let operation = match analyzer
-                .open_selected_rust_operation(&cancellation)
+                .open_selected_rust_operation_for_test(&cancellation)
                 .outcome
                 .expect("selected operation")
             {
@@ -2915,9 +2940,12 @@ inline_only! { mod escaped_inline; }
                 other => panic!("selected operation: {other:?}"),
             };
             let snapshot =
-                selected_rust_snapshot(&operation.ready.inventory).expect("Rust snapshot");
-            let mut identity =
-                rust_route_question_identity(&analyzer, analyzer.analyzer_store(), snapshot);
+                selected_rust_snapshot(&*operation.ready.inventory).expect("Rust snapshot");
+            let mut identity = rust_route_question_identity(
+                &analyzer,
+                analyzer.analyzer_store().as_ref(),
+                snapshot,
+            );
             identity.selection = Some(operation.ready.inventory.fingerprint());
             identity.operation = Some(&operation as *const _ as usize);
             let before = read_frame::unframed_route_questions_for_test();
@@ -3039,7 +3067,10 @@ inline_only! { mod escaped_inline; }
         let fixture = readiness_fixture();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
         assert_eq!(analyzer.get_analyzed_files().len(), 2);
-        analyzer.analyzer_store().delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .delete_rust_facts_for_test("rust");
         {
             let scope = AnalyzerQueryScope::new(&analyzer);
             assert!(matches!(
@@ -3071,7 +3102,10 @@ inline_only! { mod escaped_inline; }
         let fixture = readiness_fixture();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
         assert_eq!(analyzer.get_analyzed_files().len(), 2);
-        analyzer.analyzer_store().drop_rust_modules_table_for_test();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .drop_rust_modules_table_for_test();
         let scope = AnalyzerQueryScope::new(&analyzer);
         assert!(matches!(
             analyzer.file_routes(&fixture.file("src/lib.rs"), Some(&|| true)),

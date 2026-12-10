@@ -11,8 +11,13 @@
 
 use super::EXECUTION_DEPENDENT;
 use super::{DerivationExecutionCause, Incompleteness};
+use brokk_bifrost_analysis::analyzer::semantic::SemanticIrVersionCurrent;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_core::analyzer::memo_attribution::ReadChannels;
 use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
+use brokk_bifrost_rql_api::engine::handle::BackendArc;
+pub use brokk_bifrost_rql_api::structural::search::root_allotment::CodeQueryRootAllotment;
+use brokk_bifrost_rql_api::structural::search::root_memo::TypeFlowRootMemo;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -52,20 +57,33 @@ use brokk_bifrost_analysis::analyzer::{
 use brokk_bifrost_core::complete_value_cache::{
     CompleteValueAcquisition, CompleteValueCache, CompleteValuePermit,
 };
-use brokk_bifrost_flow::dataflow::{
-    DataflowDirectionRequest, DataflowQueryPlanConfig, DataflowRequest, SolverBudget,
-    SolverBudgetDimension, SolverWork, SummaryWitnessError,
-};
-use brokk_bifrost_flow::flow_state::procedure_public_digest;
-use brokk_bifrost_flow::type_flow::{
-    AbsentMemberProof, ClassSetStatus, DynamicWriteEvidence, FeedbackLimits, FieldSlotIndex,
-    FieldSlotIndexAcquisitionKind, FieldSlotIndexMissReason, ProcedureRefinements,
-    RootExhaustedLane, RootIncompleteEvidence, TypeFlowError, TypeFlowPlanError,
-    TypeFlowRootPersistenceRejection, TypeFlowRootPersistenceStatus, TypeFlowRootResult,
-    TypeFlowSitePurpose, active_semantic_model_pack_digest,
-    solve_type_flow_for_root_with_refinements, sort_unknown_reasons,
-};
-use brokk_bifrost_flow::value_flow::{ClosureLimits, ValueFlowCache, ValueFlowCacheStatsSnapshot};
+use brokk_bifrost_flow_api::dataflow::budget::DataflowRequest;
+use brokk_bifrost_flow_api::dataflow::budget::SolverBudget;
+use brokk_bifrost_flow_api::dataflow::budget::SolverBudgetDimension;
+use brokk_bifrost_flow_api::dataflow::budget::SolverWork;
+use brokk_bifrost_flow_api::dataflow::direction::DataflowDirectionRequest;
+use brokk_bifrost_flow_api::dataflow::direction::DataflowQueryPlanConfig;
+use brokk_bifrost_flow_api::dataflow::witness::SummaryWitnessError;
+use brokk_bifrost_flow_api::flow_state::procedure_public_digest;
+use brokk_bifrost_flow_api::type_flow::error::TypeFlowError;
+use brokk_bifrost_flow_api::type_flow::error::TypeFlowPlanError;
+use brokk_bifrost_flow_api::type_flow::result::AbsentMemberProof;
+use brokk_bifrost_flow_api::type_flow::result::ClassSetStatus;
+use brokk_bifrost_flow_api::type_flow::result::FeedbackLimits;
+use brokk_bifrost_flow_api::type_flow::result::FieldSlotIndexAcquisitionKind;
+use brokk_bifrost_flow_api::type_flow::result::FieldSlotIndexMissReason;
+use brokk_bifrost_flow_api::type_flow::result::RootExhaustedLane;
+use brokk_bifrost_flow_api::type_flow::result::RootIncompleteEvidence;
+use brokk_bifrost_flow_api::type_flow::result::TypeFlowRootPersistenceRejection;
+use brokk_bifrost_flow_api::type_flow::result::TypeFlowRootPersistenceStatus;
+use brokk_bifrost_flow_api::type_flow::result::TypeFlowRootResult;
+use brokk_bifrost_flow_api::type_flow::site::DynamicWriteEvidence;
+use brokk_bifrost_flow_api::type_flow::site::TypeFlowSitePurpose;
+use brokk_bifrost_flow_api::value_flow::discovery::ClosureLimits;
+use brokk_bifrost_flow_lib::engine::FieldSlotIndex;
+use brokk_bifrost_flow_lib::engine::ProcedureRefinements;
+use brokk_bifrost_flow_lib::value_flow::provider::ValueFlowCache;
+use brokk_bifrost_flow_lib::value_flow::provider::ValueFlowCacheStatsSnapshot;
 
 /// Bound on the procedures one root's discovered closure may hold, matching
 /// the engine's own integration-test budget.
@@ -74,47 +92,9 @@ const CLOSURE_LIMITS: ClosureLimits = ClosureLimits {
 };
 const ROOT_RESULT_REPRESENTATION_VERSION: u32 = 5;
 
-/// Engine-owned limits for every product shared by class-set root solves.
-/// Selector continuations carry this value unchanged from their parent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CodeQueryRootAllotment {
-    solver: SolverWork,
-    semantic: SemanticWork,
-}
-
-impl CodeQueryRootAllotment {
-    /// Select the same shared products used by evaluation under this allotment.
-    pub fn summary_state(
-        &self,
-        workspace: &WorkspaceAnalyzer,
-        partitions: &brokk_bifrost_flow::type_flow::TypeFlowSummaryPartitions,
-    ) -> brokk_bifrost_flow::type_flow::TypeFlowSummaryState {
-        partitions.select(workspace, self.solver, self.semantic)
-    }
-
-    pub fn semantic_budget(&self) -> SemanticBudget {
-        SemanticBudget::new(self.semantic).expect("root allotment has positive semantic limits")
-    }
-
-    /// Derive root limits once from the original query, before any continuation.
-    pub fn from_execution_limits(limits: &super::CodeQueryExecutionLimits) -> Self {
-        let solver = limits.value_flow.solver_work;
-        let semantic = super::semantic::semantic_budget_limits(limits.semantic);
-        fn round(query: usize, default: usize) -> usize {
-            let limit = query.max(default);
-            let rounded = limit.checked_next_power_of_two().unwrap_or(limit);
-            assert!(rounded >= default && rounded >= query);
-            rounded
-        }
-        Self {
-            solver: solver.zip_with(SolverWork::default_limits(), round),
-            semantic: semantic.zip_with(SemanticWork::default_limits(), round),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TypeFlowCacheKey {
+    workspace_content: Option<StableDigest>,
     root: SemanticProcedureReference,
     /// Separates results if this cache is ever reused across provider builds.
     provider_behavior: IcfgProviderBehaviorIdentity,
@@ -133,23 +113,24 @@ struct TypeFlowRootMemoKey {
     workspace_content: [u8; 32],
 }
 
-/// One policy run's bounded, single-flight memo. Never retain this in
-/// FlowWorkspaceState: a service reuses that state across requests.
-#[derive(Clone)]
-pub struct TypeFlowRootMemo {
+/// The backend state behind the contract crate's `TypeFlowRootMemo` handle: one
+/// policy run's bounded, single-flight memo. Never retain this in
+/// FlowWorkspaceState: a service reuses that state across requests. The
+/// handle's clones share this one cache.
+pub(crate) struct TypeFlowRootMemoState {
     products: CompleteValueCache<TypeFlowRootMemoKey, TypeFlowRootProduct>,
 }
 
-impl Default for TypeFlowRootMemo {
-    fn default() -> Self {
-        Self {
+impl TypeFlowRootMemoState {
+    pub(crate) fn new_handle() -> TypeFlowRootMemo {
+        TypeFlowRootMemo::from_backend(BackendArc::new(Arc::new(Self {
             products: CompleteValueCache::new(
                 ROOT_MEMO_RETAINED_BYTES,
                 |_, product: &Arc<TypeFlowRootProduct>| {
                     product.retained_bytes().min(u32::MAX as usize) as u32
                 },
             ),
-        }
+        })))
     }
 }
 
@@ -418,14 +399,12 @@ fn retained_dynamic(heap: &mut RetainedHeap, values: &Vec<DynamicWriteEvidence>)
 fn retained_reference(heap: &mut RetainedHeap, value: &SemanticProcedureReference) {
     heap.add(value.key.path().as_str().len());
     heap.add_entries(1);
-    heap.add(value.locator.path().as_str().len());
+    heap.add(value.locator.retained_heap_bytes());
     heap.add_entries(1);
     let segments = value.locator.declaration().segments();
-    heap.add(std::mem::size_of_val(segments));
     heap.add_entries(segments.len());
     for segment in segments {
-        if let Some(name) = segment.name() {
-            heap.add(name.len());
+        if segment.name().is_some() {
             heap.add_entries(1);
         }
     }
@@ -742,7 +721,7 @@ pub(super) struct ReceiverDispatchQuery<'a> {
     pub(super) semantic_budget: &'a mut SemanticBudget,
     pub(super) limits: CodeQueryValueFlowLimits,
     pub(super) cancellation: &'a CancellationToken,
-    pub(super) active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    pub(super) semantic_model_input: SemanticModelInput,
 }
 
 type QueryFieldSlotInputs = (
@@ -765,8 +744,8 @@ enum RootResultPublicationOutcome {
 
 pub(super) struct TypeFlowQueryState {
     value_flow_cache: ValueFlowCache,
-    summary_partitions: brokk_bifrost_flow::type_flow::TypeFlowSummaryPartitions,
-    summary_state: Option<brokk_bifrost_flow::type_flow::TypeFlowSummaryState>,
+    summary_partitions: brokk_bifrost_flow_lib::engine::TypeFlowSummaryPartitions,
+    summary_state: Option<brokk_bifrost_flow_lib::engine::TypeFlowSummaryState>,
     allotment: CodeQueryRootAllotment,
     root_memo: Option<TypeFlowRootMemo>,
     /// Exact procedure-local derivations shared only by roots in this query.
@@ -789,8 +768,10 @@ pub(super) struct TypeFlowQueryState {
     /// Held until the diagnostics are taken so one diagnostic per code can
     /// carry the complete attribution instead of one opaque line per root.
     incomplete_roots: Vec<CodeQueryExhaustedRoot>,
+    incomplete_roots_index: super::first_seen_index::FirstSeenIndex,
     incomplete_root_cause: Incompleteness,
     semantic_exhausted_roots: Vec<CodeQueryExhaustedRoot>,
+    semantic_exhausted_roots_index: super::first_seen_index::FirstSeenIndex,
     work: CodeQueryTypeFlowWork,
     semantic_budget_exhausted: bool,
     witness_render_cache: super::PipelineRenderCache,
@@ -830,8 +811,8 @@ impl TypeFlowQueryState {
         if self.summary_state.is_none() {
             self.summary_state = Some(self.summary_partitions.select(
                 workspace,
-                self.allotment.solver,
-                self.allotment.semantic,
+                self.allotment.solver(),
+                self.allotment.semantic(),
             ));
         }
     }
@@ -855,7 +836,7 @@ impl TypeFlowQueryState {
 
     pub(super) fn new(
         value_flow_cache: ValueFlowCache,
-        summary_partitions: brokk_bifrost_flow::type_flow::TypeFlowSummaryPartitions,
+        summary_partitions: brokk_bifrost_flow_lib::engine::TypeFlowSummaryPartitions,
         allotment: CodeQueryRootAllotment,
     ) -> Self {
         let value_flow_cache = value_flow_cache.with_fresh_stats();
@@ -873,8 +854,10 @@ impl TypeFlowQueryState {
             witness_projection_cache: HashMap::default(),
             diagnostics: Vec::new(),
             incomplete_roots: Vec::new(),
+            incomplete_roots_index: Default::default(),
             incomplete_root_cause: Incompleteness::Content,
             semantic_exhausted_roots: Vec::new(),
+            semantic_exhausted_roots_index: Default::default(),
             work: CodeQueryTypeFlowWork::default(),
             semantic_budget_exhausted: false,
             witness_render_cache: super::PipelineRenderCache::default(),
@@ -1013,7 +996,7 @@ impl AbsentMemberFindingValue {
                         remainders.push(reason);
                     }
                 }
-                sort_unknown_reasons(remainders);
+                brokk_bifrost_flow_lib::engine::engine().sort_unknown_reasons(remainders);
                 merge_dynamic_write_evidence(unbounded_dynamic_writes, other_dynamic_writes);
             }
         }
@@ -1087,7 +1070,7 @@ impl TypeFlowQueryState {
         semantic_budget: &mut SemanticBudget,
         limits: CodeQueryValueFlowLimits,
         cancellation: &CancellationToken,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
     ) -> Vec<ClassSetRowValue> {
         let Some(result) = self.solve(
             workspace,
@@ -1095,7 +1078,7 @@ impl TypeFlowQueryState {
             semantic_budget,
             limits,
             cancellation,
-            active_semantic_model_snapshot,
+            semantic_model_input,
         ) else {
             return Vec::new();
         };
@@ -1125,15 +1108,28 @@ impl TypeFlowQueryState {
             semantic_budget,
             limits,
             cancellation,
-            active_semantic_model_snapshot,
+            semantic_model_input,
         } = query;
+        if language_for_file(file) == crate::analyzer::Language::Python
+            && type_flow_adapter(crate::analyzer::Language::Python).is_some_and(|adapter| {
+                adapter.call_receiver_is_module_qualifier(
+                    workspace,
+                    &procedure.handle,
+                    file,
+                    range,
+                    cancellation,
+                )
+            })
+        {
+            return ReceiverDispatchAssessment::Open;
+        }
         let Some(cached) = self.solve_live(
             workspace,
             procedure,
             semantic_budget,
             limits,
             cancellation,
-            active_semantic_model_snapshot,
+            semantic_model_input,
         ) else {
             return ReceiverDispatchAssessment::NotApplicable;
         };
@@ -1257,7 +1253,7 @@ impl TypeFlowQueryState {
         semantic_budget: &mut SemanticBudget,
         limits: CodeQueryValueFlowLimits,
         cancellation: &CancellationToken,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
     ) -> Vec<OwnedReceiverClassSet> {
         if !is_python_iterator_method(procedure) {
             return Vec::new();
@@ -1268,7 +1264,7 @@ impl TypeFlowQueryState {
             semantic_budget,
             limits,
             cancellation,
-            active_semantic_model_snapshot,
+            semantic_model_input,
         ) else {
             return Vec::new();
         };
@@ -1295,7 +1291,7 @@ impl TypeFlowQueryState {
         semantic_budget: &mut SemanticBudget,
         limits: CodeQueryValueFlowLimits,
         cancellation: &CancellationToken,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
     ) -> Vec<AbsentMemberFindingValue> {
         let Some(result) = self.solve(
             workspace,
@@ -1303,7 +1299,7 @@ impl TypeFlowQueryState {
             semantic_budget,
             limits,
             cancellation,
-            active_semantic_model_snapshot,
+            semantic_model_input,
         ) else {
             return Vec::new();
         };
@@ -1412,8 +1408,9 @@ impl TypeFlowQueryState {
                     &mut self.diagnostics,
                     CodeQueryDiagnosticCode::TypeFlowWitnessUnavailable,
                     Incompleteness::Operational(DerivationExecutionCause::Snapshot),
-                    "absent-member witness unavailable: selected parse identity unreadable"
-                        .to_owned(),
+                    brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                        "absent-member witness unavailable: selected parse identity unreadable",
+                    ),
                 );
                 continue;
             };
@@ -1445,7 +1442,9 @@ impl TypeFlowQueryState {
             &mut self.diagnostics,
             CodeQueryDiagnosticCode::TypeFlowWitnessTruncated,
             Incompleteness::Operational(DerivationExecutionCause::Budget),
-            "absent-member witness projection omitted at least 1 witness(es)".to_string(),
+            brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                "absent-member witness projection omitted at least 1 witness(es)",
+            ),
         );
     }
 
@@ -1459,7 +1458,7 @@ impl TypeFlowQueryState {
                 &mut self.diagnostics,
                 CodeQueryDiagnosticCode::TypeFlowWitnessUnavailable,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "absent-member witness unavailable: {}",
                     bounded_reason(&error.to_string())
                 ),
@@ -1470,7 +1469,7 @@ impl TypeFlowQueryState {
                 &mut self.diagnostics,
                 CodeQueryDiagnosticCode::TypeFlowWitnessTruncated,
                 Incompleteness::Operational(DerivationExecutionCause::Budget),
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "absent-member witness projection omitted at least {} step(s)",
                     public.omitted_steps_lower_bound
                 ),
@@ -1492,7 +1491,7 @@ impl TypeFlowQueryState {
         semantic_budget: &mut SemanticBudget,
         limits: CodeQueryValueFlowLimits,
         cancellation: &CancellationToken,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
     ) -> Option<CachedTypeFlowAnalysis> {
         self.select_summary_partition(workspace);
         if is_python_iterator_method(procedure) {
@@ -1502,7 +1501,7 @@ impl TypeFlowQueryState {
                 semantic_budget,
                 limits,
                 cancellation,
-                active_semantic_model_snapshot,
+                semantic_model_input,
             );
         }
         let (inputs, input_reads) = self.capture_root_inputs(
@@ -1510,7 +1509,7 @@ impl TypeFlowQueryState {
             procedure,
             semantic_budget,
             cancellation,
-            active_semantic_model_snapshot.clone(),
+            semantic_model_input.clone(),
         );
         let (adapter, provider_behavior, field_slots) = inputs?;
         // Direct queries still own the completed acquisition capture even
@@ -1521,13 +1520,19 @@ impl TypeFlowQueryState {
             .cloned()
             .unwrap_or_else(|| Arc::clone(&input_reads));
         let cache_key = TypeFlowCacheKey {
+            workspace_content: workspace
+                .analyzer()
+                .workspace_content_identity()
+                .map(|identity| StableDigest::sha256(identity.as_bytes())),
             root: SemanticProcedureReference::of(&procedure.handle),
             provider_behavior,
             field_slots: field_slots.digest(),
         };
         match self.cache.get(&cache_key).cloned() {
             Some(CachedTypeFlowAnalysis::FindingFreeRows(_))
-                if !root_sql_capture_admitted(Some(durable_capture.as_ref())) =>
+                if !root_sql_capture_admitted(Some(durable_capture.as_ref()))
+                    || cache_key.workspace_content.is_none()
+                    || !workspace.analyzer().indexed_source_inventory_is_complete() =>
             {
                 // A receipt-free durable projection needs the same recorded
                 // capture health when served from this query's local cache.
@@ -1557,7 +1562,7 @@ impl TypeFlowQueryState {
             procedure,
             semantic_budget,
             cancellation,
-            active_semantic_model_snapshot.as_deref(),
+            semantic_model_input.snapshot().map(Arc::as_ref),
         ) {
             RootProductAcquisition::Applied(result) => return result,
             RootProductAcquisition::Solve(permit) => permit,
@@ -1571,7 +1576,7 @@ impl TypeFlowQueryState {
                 provider_behavior,
                 &field_slots,
                 &procedure.handle,
-                active_semantic_model_snapshot.as_deref(),
+                semantic_model_input.snapshot().map(Arc::as_ref),
                 limits,
                 self.allotment,
             )
@@ -1595,7 +1600,8 @@ impl TypeFlowQueryState {
                     cancellation,
                 ) {
                     Ok(ClassSetRootResultLookup::Hit(_))
-                        if !root_sql_capture_admitted(Some(durable_capture.as_ref())) =>
+                        if !root_sql_capture_admitted(Some(durable_capture.as_ref()))
+                            || !workspace.analyzer().indexed_source_inventory_is_complete() =>
                     {
                         // A stop while reading is not evidence of a corrupt row.
                     }
@@ -1630,7 +1636,9 @@ impl TypeFlowQueryState {
                         let refusal = self.root_refusal(
                             CodeQueryDiagnosticCode::Cancelled,
                             DerivationExecutionCause::Cancelled,
-                            "class-set root-result hydration was cancelled".to_string(),
+                            brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                                "class-set root-result hydration was cancelled",
+                            ),
                             None,
                         );
                         self.cache.insert(cache_key, refusal);
@@ -1655,7 +1663,7 @@ impl TypeFlowQueryState {
             semantic_budget,
             limits,
             cancellation,
-            active_semantic_model_snapshot,
+            semantic_model_input,
             memo_permit,
             input_reads,
         )
@@ -1675,7 +1683,7 @@ impl TypeFlowQueryState {
         semantic_budget: &mut SemanticBudget,
         limits: CodeQueryValueFlowLimits,
         cancellation: &CancellationToken,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
     ) -> Option<CachedTypeFlowAnalysis> {
         self.select_summary_partition(workspace);
         let (inputs, input_reads) = self.capture_root_inputs(
@@ -1683,10 +1691,14 @@ impl TypeFlowQueryState {
             procedure,
             semantic_budget,
             cancellation,
-            active_semantic_model_snapshot.clone(),
+            semantic_model_input.clone(),
         );
         let (adapter, provider_behavior, field_slots) = inputs?;
         let cache_key = TypeFlowCacheKey {
+            workspace_content: workspace
+                .analyzer()
+                .workspace_content_identity()
+                .map(|identity| StableDigest::sha256(identity.as_bytes())),
             root: SemanticProcedureReference::of(&procedure.handle),
             provider_behavior,
             field_slots: field_slots.digest(),
@@ -1708,7 +1720,7 @@ impl TypeFlowQueryState {
             procedure,
             semantic_budget,
             cancellation,
-            active_semantic_model_snapshot.as_deref(),
+            semantic_model_input.snapshot().map(Arc::as_ref),
         ) {
             RootProductAcquisition::Applied(result) => return result,
             RootProductAcquisition::Solve(permit) => permit,
@@ -1723,7 +1735,7 @@ impl TypeFlowQueryState {
                     provider_behavior,
                     &field_slots,
                     &procedure.handle,
-                    active_semantic_model_snapshot.as_deref(),
+                    semantic_model_input.snapshot().map(Arc::as_ref),
                     limits,
                     self.allotment,
                 )
@@ -1739,7 +1751,7 @@ impl TypeFlowQueryState {
             semantic_budget,
             limits,
             cancellation,
-            active_semantic_model_snapshot,
+            semantic_model_input,
             memo_permit,
             input_reads,
         )
@@ -1752,7 +1764,7 @@ impl TypeFlowQueryState {
         procedure: &SemanticProcedureValue,
         semantic_budget: &mut SemanticBudget,
         cancellation: &CancellationToken,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
     ) -> (
         Option<QueryFieldSlotInputs>,
         Arc<brokk_bifrost_analysis::analyzer::ReadLedger>,
@@ -1769,7 +1781,7 @@ impl TypeFlowQueryState {
                 procedure,
                 semantic_budget,
                 cancellation,
-                active_semantic_model_snapshot.clone(),
+                semantic_model_input.clone(),
             )
         })
     }
@@ -1780,7 +1792,7 @@ impl TypeFlowQueryState {
         procedure: &SemanticProcedureValue,
         semantic_budget: &mut SemanticBudget,
         cancellation: &CancellationToken,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
     ) -> Option<QueryFieldSlotInputs> {
         // Per-class field-slot keys cover the slots and survey a root reads.
         // They subsume acquisition's build keys, but not unattributed reads.
@@ -1791,16 +1803,16 @@ impl TypeFlowQueryState {
                     &mut self.diagnostics,
                     CodeQueryDiagnosticCode::SemanticCapabilityUnsupported,
                     Incompleteness::Operational(DerivationExecutionCause::Provider),
-                    format!(
+                    brokk_bifrost_core::bounded_prose!(
                         "class-set propagation is unsupported for {}",
                         language.config_label()
                     ),
                 );
                 return None;
             };
-            let provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot(
+            let provider = WorkspaceIcfgProvider::with_semantic_model_input(
                 workspace,
-                active_semantic_model_snapshot.clone(),
+                semantic_model_input.clone(),
             );
             let provider_behavior = provider.behavior_identity();
             let field_slot_key = FieldSlotCacheKey {
@@ -1828,7 +1840,7 @@ impl TypeFlowQueryState {
                     let parent_scope = semantic_budget.scope_snapshot();
                     // Shared field slots use the same engine-owned allotment as roots.
                     let mut field_slot_budget =
-                        SemanticBudget::new_child(self.allotment.semantic, &parent_scope);
+                        SemanticBudget::new_child(self.allotment.semantic(), &parent_scope);
                     let field_slot_cache = self
                         .summary_state
                         .as_ref()
@@ -1844,7 +1856,7 @@ impl TypeFlowQueryState {
                                     workspace,
                                     adapter,
                                     provider_behavior,
-                                    active_semantic_model_snapshot.clone(),
+                                    semantic_model_input.clone(),
                                     &field_slot_cache,
                                     self.value_flow_cache.clone(),
                                     &mut field_slot_budget,
@@ -1919,7 +1931,9 @@ impl TypeFlowQueryState {
                                 code,
                                 Incompleteness::Operational(DerivationExecutionCause::Provider),
                                 "workspace",
-                                format!("class-set field index failed: {error}"),
+                                brokk_bifrost_core::bounded_prose!(
+                                    "class-set field index failed: {error}"
+                                ),
                                 Vec::new(),
                             );
                             super::replay_solver_diagnostics(
@@ -1938,7 +1952,7 @@ impl TypeFlowQueryState {
                     &mut self.diagnostics,
                     CodeQueryDiagnosticCode::SemanticProviderFailed,
                     Incompleteness::Operational(DerivationExecutionCause::Provider),
-                    refusal.to_string(),
+                    brokk_bifrost_core::bounded_prose!("{refusal}"),
                 );
             }
             if query_field_slots.index.semantic_budget_exhausted() {
@@ -1954,9 +1968,12 @@ impl TypeFlowQueryState {
                     &mut self.diagnostics,
                     CodeQueryDiagnosticCode::SemanticBudgetExhausted,
                     Incompleteness::Operational(DerivationExecutionCause::Budget),
-                    format!(
-                        "class-set field index exceeded its semantic budget: {}",
-                        detail
+                    brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(
+                        brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE,
+                        format_args!(
+                            "class-set field index exceeded its semantic budget: {}",
+                            detail
+                        ),
                     ),
                 );
             }
@@ -1982,15 +1999,15 @@ impl TypeFlowQueryState {
         semantic_budget: &mut SemanticBudget,
         limits: CodeQueryValueFlowLimits,
         cancellation: &CancellationToken,
-        active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        semantic_model_input: SemanticModelInput,
         memo_permit: Option<RootMemoPermit>,
         input_reads: Arc<brokk_bifrost_analysis::analyzer::ReadLedger>,
     ) -> Option<CachedTypeFlowAnalysis> {
         self.work.solves = self.work.solves.saturating_add(1);
-        let mut solver_budget = SolverBudget::new(self.allotment.solver);
+        let mut solver_budget = SolverBudget::new(self.allotment.solver());
         // Each root gets a fresh ledger, independent of the parent's live census.
         let mut child_budget =
-            SemanticBudget::new_child(self.allotment.semantic, &semantic_budget.scope_snapshot());
+            SemanticBudget::new_child(self.allotment.semantic(), &semantic_budget.scope_snapshot());
         #[cfg(test)]
         let solve_store_failures = self.solve_store_failures.clone();
         let (product, reads) = capture_query_reads(workspace.analyzer(), || {
@@ -2012,23 +2029,24 @@ impl TypeFlowQueryState {
                 );
             }
             let mut request = DataflowRequest::new(&mut solver_budget, cancellation);
-            let outcome = solve_type_flow_for_root_with_refinements(
-                workspace,
-                adapter,
-                &field_slots,
-                &procedure.handle,
-                active_semantic_model_snapshot,
-                CLOSURE_LIMITS,
-                FeedbackLimits::default(),
-                self.value_flow_cache.clone(),
-                self.summary_state
-                    .as_ref()
-                    .expect("partition selected before root solve")
-                    .clone(),
-                &mut child_budget,
-                &mut request,
-                &mut self.refinements,
-            );
+            let outcome = brokk_bifrost_flow_lib::engine::engine()
+                .solve_type_flow_for_root_with_refinements(
+                    workspace,
+                    adapter,
+                    &field_slots,
+                    &procedure.handle,
+                    semantic_model_input,
+                    CLOSURE_LIMITS,
+                    FeedbackLimits::default(),
+                    self.value_flow_cache.clone(),
+                    self.summary_state
+                        .as_ref()
+                        .expect("partition selected before root solve")
+                        .clone(),
+                    &mut child_budget,
+                    &mut request,
+                    &mut self.refinements,
+                );
             // Callee handles are local to the completed root solve.
             // Fold performed work and its peak into the parent without
             // importing those now-released resident admissions.
@@ -2044,7 +2062,7 @@ impl TypeFlowQueryState {
                             .summary_profile
                             .lookup_validation
                             .saturating_add(result.summary_profile.lookup_validation);
-                        let message = format!(
+                        let message = brokk_bifrost_core::bounded_prose!(
                             "rebuilt derived cache rows: class_set_summary={count} rejected restore attempts"
                         );
                         if let Some(diagnostic) = self.diagnostics.iter_mut().find(|diagnostic| {
@@ -2059,6 +2077,7 @@ impl TypeFlowQueryState {
                                     ambiguity_sites: Vec::new(),
                                     has_non_utf8_refusal: false,
                                     refusal_sites: Default::default(),
+                                    undecided_call_sites: Default::default(),
                                     call_relation_facts: None,
                                     uses_omissions: Vec::new(),
                                     incompleteness: Incompleteness::Content,
@@ -2111,7 +2130,9 @@ impl TypeFlowQueryState {
                             let refusal = self.root_refusal(
                                 CodeQueryDiagnosticCode::Cancelled,
                                 DerivationExecutionCause::Cancelled,
-                                "class-set root-result publication was cancelled".to_string(),
+                                brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                                    "class-set root-result publication was cancelled",
+                                ),
                                 None,
                             );
                             child_budget.release_resident();
@@ -2272,7 +2293,10 @@ impl TypeFlowQueryState {
             let refusal = self.root_refusal(
                 CodeQueryDiagnosticCode::SemanticBudgetExhausted,
                 DerivationExecutionCause::Budget,
-                format!("class-set root product admission failed: {exceeded}"),
+                brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(
+                    brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE,
+                    format_args!("class-set root product admission failed: {exceeded}"),
+                ),
                 RootProducerEvidence::from_product(&product),
             );
             self.cache.insert(key, refusal);
@@ -2347,7 +2371,14 @@ impl TypeFlowQueryState {
                 &mut self.diagnostics,
                 *code,
                 Incompleteness::Operational(cause),
-                message.clone(),
+                brokk_bifrost_core::bounded_output::BoundedProse::format_reserving(
+                    if *code == CodeQueryDiagnosticCode::SemanticBudgetExhausted {
+                        brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE
+                    } else {
+                        0
+                    },
+                    format_args!("{message}"),
+                ),
             );
         } else {
             if semantic_budget_exhausted {
@@ -2386,7 +2417,7 @@ impl TypeFlowQueryState {
         &mut self,
         code: CodeQueryDiagnosticCode,
         cause: DerivationExecutionCause,
-        message: String,
+        message: brokk_bifrost_core::bounded_output::BoundedProse,
         producer: Option<RootProducerEvidence>,
     ) -> CachedTypeFlowAnalysis {
         let diagnostic = incomplete_diagnostic(
@@ -2412,7 +2443,11 @@ impl TypeFlowQueryState {
         cancellation: &CancellationToken,
         snapshot: Option<&ActiveSemanticModelSnapshot>,
     ) -> RootProductAcquisition {
-        let Some(memo) = self.root_memo.as_ref() else {
+        let Some(memo) = self.root_memo.as_ref().map(|memo| {
+            memo.backend()
+                .downcast_ref::<TypeFlowRootMemoState>()
+                .expect("root memos are created by this executor")
+        }) else {
             return RootProductAcquisition::Solve(None);
         };
         let Some(identity) = workspace.analyzer().workspace_content_identity() else {
@@ -2421,7 +2456,8 @@ impl TypeFlowQueryState {
         let memo_key = TypeFlowRootMemoKey {
             root: key.clone(),
             allotment: self.allotment,
-            active_pack: active_semantic_model_pack_digest(snapshot),
+            active_pack: brokk_bifrost_flow_lib::engine::engine()
+                .active_semantic_model_pack_digest(snapshot),
             workspace_content: *identity.as_bytes(),
         };
         match memo.products.acquire(&memo_key, cancellation).0 {
@@ -2443,7 +2479,9 @@ impl TypeFlowQueryState {
                     &mut self.diagnostics,
                     CodeQueryDiagnosticCode::Cancelled,
                     Incompleteness::Operational(DerivationExecutionCause::Cancelled),
-                    "class-set root memo acquisition was cancelled".to_owned(),
+                    brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                        "class-set root memo acquisition was cancelled",
+                    ),
                 );
                 RootProductAcquisition::Applied(None)
             }
@@ -2466,7 +2504,9 @@ impl TypeFlowQueryState {
         // cannot certify operational dependence or a disk-persistence refusal.
         // Recheck this same capture after attachment acquisition below.
         let capture = workspace.analyzer().current_thread_read_ledger();
-        if !root_sql_capture_admitted(capture.as_deref()) {
+        if !root_sql_capture_admitted(capture.as_deref())
+            || !workspace.analyzer().indexed_source_inventory_is_complete()
+        {
             return RootResultPublicationOutcome::Continued;
         }
         if result.persistence_status() != TypeFlowRootPersistenceStatus::Eligible
@@ -2513,7 +2553,9 @@ impl TypeFlowQueryState {
                 }
             };
         // Attachment acquisition above can itself refuse the same capture.
-        if !root_sql_capture_admitted(capture.as_deref()) {
+        if !root_sql_capture_admitted(capture.as_deref())
+            || !workspace.analyzer().indexed_source_inventory_is_complete()
+        {
             return RootResultPublicationOutcome::Continued;
         }
         match store.publish_finding_free_class_set_root_result(persisted, cancellation) {
@@ -2546,7 +2588,11 @@ impl TypeFlowQueryState {
                 .iter()
                 .filter(|lane| matches!(lane, RootExhaustedLane::Semantic { .. })),
         );
-        extend_distinct(&mut self.semantic_exhausted_roots, entries);
+        extend_distinct(
+            &mut self.semantic_exhausted_roots,
+            &mut self.semantic_exhausted_roots_index,
+            entries,
+        );
     }
 
     /// Attribute one root that stopped before a fixed point to every lane
@@ -2568,16 +2614,22 @@ impl TypeFlowQueryState {
                 .combine(Incompleteness::Operational(cause));
         }
         let entries = exhausted_root_entries(procedure, evidence, evidence.lanes.iter());
-        extend_distinct(&mut self.incomplete_roots, entries);
+        extend_distinct(
+            &mut self.incomplete_roots,
+            &mut self.incomplete_roots_index,
+            entries,
+        );
     }
 
     pub(super) fn take_diagnostics(&mut self) -> Vec<CodeQueryDiagnostic> {
+        self.semantic_exhausted_roots_index = Default::default();
         let semantic_roots = std::mem::take(&mut self.semantic_exhausted_roots);
         if !semantic_roots.is_empty() {
             let message = render_exhausted_roots(
                 "class-set semantic input exceeded its budget",
                 &semantic_roots,
                 MAX_DIAGNOSTIC_LIST_MESSAGE_BYTES,
+                brokk_bifrost_core::bounded_output::BUDGET_ANNOTATION_RESERVE,
             );
             self.push_exhaustion_diagnostic(
                 CodeQueryDiagnosticCode::SemanticBudgetExhausted,
@@ -2586,12 +2638,14 @@ impl TypeFlowQueryState {
                 semantic_roots,
             );
         }
+        self.incomplete_roots_index = Default::default();
         let incomplete_roots = std::mem::take(&mut self.incomplete_roots);
         if !incomplete_roots.is_empty() {
             let message = render_exhausted_roots(
                 "class-set analysis retained incomplete semantic evidence",
                 &incomplete_roots,
                 MAX_DIAGNOSTIC_LIST_MESSAGE_BYTES,
+                0,
             );
             let incompleteness =
                 std::mem::replace(&mut self.incomplete_root_cause, Incompleteness::Content);
@@ -2609,7 +2663,7 @@ impl TypeFlowQueryState {
         &mut self,
         code: CodeQueryDiagnosticCode,
         incompleteness: Incompleteness,
-        message: String,
+        message: brokk_bifrost_core::bounded_output::BoundedProse,
         exhausted_roots: Vec<CodeQueryExhaustedRoot>,
     ) {
         self.diagnostics.push(incomplete_diagnostic(
@@ -2649,7 +2703,7 @@ fn root_sql_capture_admitted(capture: Option<&ReadLedger>) -> bool {
         !reads.reuse_refused()
             && reads.persistence_refusals() == 0
             && reads.ambient_verdict().is_content()
-            && reads.explicit_verdict().is_content()
+            && !reads.channels().has_noncontent_verdict()
     })
 }
 
@@ -2664,13 +2718,16 @@ fn root_result_persistence_key(
     limits: CodeQueryValueFlowLimits,
     allotment: CodeQueryRootAllotment,
 ) -> Option<FindingFreeClassSetRootKey> {
-    if workspace.store().is_none_or(|store| store.is_ephemeral()) {
+    if !workspace.analyzer().indexed_source_inventory_is_complete()
+        || workspace.store().is_none_or(|store| store.is_ephemeral())
+    {
         return None;
     }
     let owner_storage_language_key =
         workspace.semantic_artifact_storage_language_key(root.artifact().key())?;
     let workspace_content = workspace.analyzer().workspace_content_identity()?;
-    let active_pack = active_semantic_model_pack_digest(active_semantic_model_snapshot);
+    let active_pack = brokk_bifrost_flow_lib::engine::engine()
+        .active_semantic_model_pack_digest(active_semantic_model_snapshot);
     let semantics = root_result_semantics_digest(adapter, limits, allotment);
     Some(FindingFreeClassSetRootKey {
         generation: ClassSetRootResultGenerationKey {
@@ -2712,7 +2769,7 @@ fn root_result_semantics_digest(
     digest.push(&[plan_config.minimum_backward_savings_percent()]);
     for dimension in SolverBudgetDimension::ALL {
         digest.push(dimension.label().as_bytes());
-        push_usize(&mut digest, allotment.solver.get(dimension));
+        push_usize(&mut digest, allotment.solver().get(dimension));
     }
     for value in [
         limits.max_retained_relations,
@@ -2730,14 +2787,14 @@ fn root_result_semantics_digest(
     }
     for dimension in SemanticBudgetDimension::ALL {
         digest.push(dimension.label().as_bytes());
-        push_usize(&mut digest, allotment.semantic.get(dimension));
+        push_usize(&mut digest, allotment.semantic().get(dimension));
     }
     digest.finish()
 }
 
-// v18 (#10539): one event's alternatives join instead of killing each other,
-// so a root result could have lost a returned join arm's classes.
-const ROOT_RESULT_ALGORITHM_ID: &[u8] = b"type-flow-root-algorithm-v18";
+// v19 (#17327): overlays re-check procedure entry for replaced sources;
+// a cached root may have treated an unentered source as observed.
+const ROOT_RESULT_ALGORITHM_ID: &[u8] = b"type-flow-root-algorithm-v19";
 
 fn push_usize(digest: &mut LengthDelimitedDigest, value: usize) {
     digest.push(
@@ -2782,7 +2839,7 @@ fn project_class_sets(result: &TypeFlowRootResult) -> Vec<ClassSetRowValue> {
         };
         for (identity, source) in &set.classes {
             let guard_only = source.kind
-                == brokk_bifrost_flow::type_flow::SourceSiteKind::ConditionalNarrowingGuard;
+                == brokk_bifrost_analysis::analyzer::semantic::SourceSiteKind::ConditionalNarrowingGuard;
             if let Some((_, existing)) = entry
                 .classes
                 .iter_mut()
@@ -3023,10 +3080,19 @@ pub(super) fn source_range(span: SourceSpan) -> Range {
 
 fn extend_distinct(
     destination: &mut Vec<CodeQueryExhaustedRoot>,
+    index: &mut super::first_seen_index::FirstSeenIndex,
     entries: Vec<CodeQueryExhaustedRoot>,
 ) {
     for entry in entries {
-        if !destination.contains(&entry) {
+        if index
+            .find(
+                destination,
+                &entry,
+                super::first_seen_index::identity_hash,
+                PartialEq::eq,
+            )
+            .is_none()
+        {
             destination.push(entry);
         }
     }
@@ -3228,6 +3294,7 @@ mod tests {
         ProcedureHandle, SemanticBudget, SemanticBudgetDimension, SemanticRequest, SemanticWork,
         SourcePosition, SourceSpan, type_flow_adapter,
     };
+    use crate::analyzer::semantic_model::SemanticModelInput;
     use crate::analyzer::{AnalyzerConfig, Language, Range, WorkspaceAnalyzer};
     use crate::cancellation::CancellationToken;
     use crate::structural::search::tests::inline_project::{
@@ -3480,6 +3547,12 @@ mod tests {
         use brokk_bifrost_test_macros::hardwon;
         use std::sync::Arc;
 
+        fn prepared_workspace(project: &BuiltInlineTestProject) -> WorkspaceAnalyzer {
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+            workspace
+        }
+
         const CLASSES: &str = "class Item:\n    def ping(self):\n        return self\n\nclass Other:\n    pass\n\nclass Box:\n    def __init__(self):\n        alias = self\n        alias.value = Item()\n";
         const CHILDREN: &str = "from classes import Item, Box, Other\n\nclass Child(Item):\n    pass\n\nclass ExistingChild(Item):\n    def ping(self):\n        return Other()\n\nclass SubBox(Box):\n    pass\n\ndef write_child():\n    box = SubBox()\n    box.value = Item()\n    return box.value.missing\n";
         const CALLEE: &str = "from classes import Item, Other\n\ndef make():\n    return Item()\n";
@@ -3497,7 +3570,7 @@ mod tests {
                 &mut SemanticBudget::default(),
                 CodeQueryValueFlowLimits::default(),
                 &CancellationToken::default(),
-                workspace.analyzer().active_semantic_model_snapshot(),
+                SemanticModelInput::capture(workspace.analyzer()),
             );
             let Some(CachedTypeFlowAnalysis::Owned(result)) = result else {
                 panic!(
@@ -3572,7 +3645,7 @@ mod tests {
                     root,
                     &mut SemanticBudget::default(),
                     &CancellationToken::default(),
-                    workspace.analyzer().active_semantic_model_snapshot(),
+                    SemanticModelInput::capture(workspace.analyzer()),
                 )
                 .expect("head field-slot acquisition");
             HeadFieldSlotAnswers(index)
@@ -3614,7 +3687,7 @@ mod tests {
                 )
                 .file("unrelated.py", "def unrelated():\n    return 1\n")
                 .build();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let mut context = SemanticQueryContext::new(&base, None, Default::default());
             let mut state = TypeFlowQueryState::default();
             state.set_root_memo(Some(TypeFlowRootMemo::default()));
@@ -3643,7 +3716,7 @@ mod tests {
                 .file(path)
                 .write(replacement)
                 .expect("single-file mutation");
-            let head = project.workspace_analyzer(AnalyzerConfig::default());
+            let head = prepared_workspace(&project);
             let changed = ChangedFacts::between(&base, &head);
             assert!(
                 changed.is_complete(),
@@ -3899,6 +3972,7 @@ mod tests {
                     | LookupQuestion::StructuralName { .. }
                     | LookupQuestion::StructuralRoleName { .. }
                     | LookupQuestion::StructuralRecovered { .. }
+                    | LookupQuestion::StructuralUnreadItem { .. }
                     // #9737 M3: derivation questions have no persisted replay yet.
                     | LookupQuestion::Derivation(_)
                     | LookupQuestion::RustCopyAbsence { .. }
@@ -3925,7 +3999,7 @@ mod tests {
             root_path: &str,
             root_name: &str,
         ) -> (ReadVerdict, Vec<&'static str>) {
-            let head = project.workspace_analyzer(AnalyzerConfig::default());
+            let head = prepared_workspace(project);
             let changed = ChangedFacts::between(base, &head);
             assert!(changed.is_complete(), "{:?}", changed.incompleteness());
             assert_eq!(changed.changed_path_count(), 1);
@@ -4062,7 +4136,7 @@ mod tests {
         )]
         fn read_set_mutation_external_field_slots() {
             let project = field_fixture();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let root = named_root(&base, &project, "r.py", "R");
             let mut state = TypeFlowQueryState::default();
             let product = solve(&base, &mut state, &root);
@@ -4096,7 +4170,7 @@ mod tests {
                 .file("c.py", "class Item:\n    pass\n\nclass Other:\n    pass\n")
                 .file("f.py", "from c import Item, Other\n\ndef f():\n    return Item()\n")
                 .file("r.py", "from f import f\n\ndef A():\n    return f().missing\n\ndef B():\n    return f().missing\n").build();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let mut state = TypeFlowQueryState::default();
             let a = named_root(&base, &project, "r.py", "A");
             let b = named_root(&base, &project, "r.py", "B");
@@ -4135,7 +4209,7 @@ mod tests {
                 .file("src/app.ts", "import { Owner } from '@/owner';\nfunction root(value: Owner) { return value.missing; }\n")
                 .file("tsconfig.json", r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#)
                 .build();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let root = named_root(&base, &project, "src/app.ts", "root");
             let product = solve(&base, &mut TypeFlowQueryState::default(), &root);
             let negative_reads = product.reads.iter().filter(|key| matches!(key, ReadKey::PathAbsent { rel_path, .. } if rel_path.as_ref() == "src/owner.ts")).cloned().collect::<Vec<_>>();
@@ -4161,7 +4235,7 @@ mod tests {
                 !differences.is_empty(),
                 "adding the imported class must change the fresh root product"
             );
-            let head = project.workspace_analyzer(AnalyzerConfig::default());
+            let head = prepared_workspace(&project);
             let changed = ChangedFacts::between(&base, &head);
             let artifact = DerivedArtifactId::new(
                 DerivedArtifactKind::PolicyEvaluationUnit,
@@ -4187,7 +4261,7 @@ mod tests {
             let project = InlineTestProject::with_language(Language::Python).with_git()
                 .file("c.py", "class Item:\n    pass\n\nclass Other:\n    pass\n\nclass C:\n    def method(self):\n        return Item()\n")
                 .file("r.py", "from c import C\n\ndef R(value: C):\n    return value.method().missing\n").build();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let root = named_root(&base, &project, "r.py", "R");
             let product = solve(&base, &mut TypeFlowQueryState::default(), &root);
             assert!(
@@ -4207,7 +4281,7 @@ mod tests {
         #[hardwon("#2445: memory-cached field slots replay no dependency keys into root capture")]
         fn read_set_mutation_field_slot_memory_hit() {
             let project = field_fixture();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
             let root = named_root(&base, &project, "r.py", "R");
             let mut first = TypeFlowQueryState::new(
@@ -4262,7 +4336,7 @@ mod tests {
         )]
         fn read_set_mutation_external_subclass_field() {
             let project = field_fixture();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let root = named_root(&base, &project, "r.py", "R");
             let product = solve(&base, &mut TypeFlowQueryState::default(), &root);
             assert!(
@@ -4288,7 +4362,7 @@ mod tests {
                 .file("c.py", "class Other:\n    pass\n\nclass C:\n    pass\n")
                 .file("r.py", "from c import C\n\nclass Reader(C):\n    def R(self):\n        return self.attr\n")
                 .file("u.py", "marker = 0\n").build();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let root = named_root(&base, &project, "r.py", "R");
             let product = solve(&base, &mut TypeFlowQueryState::default(), &root);
             assert!(!product.reads.iter().any(|key| names_path(key, "u.py")));
@@ -4317,7 +4391,7 @@ mod tests {
                 .file("base.py", "class Item:\n    pass\n\nclass Other:\n    pass\n\nclass A:\n    def pick(self):\n        return Item()\n\nclass A2:\n    def pick(self):\n        return Other()\n")
                 .file("mid.py", "from base import A, A2\n\nclass B(A):\n    pass\n")
                 .file("r.py", "from mid import B\n\nclass Reader(B):\n    def R(self):\n        return self.pick().missing\n").build();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let _query = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(base.analyzer());
             let root = named_root(&base, &project, "r.py", "R");
             let mut state = TypeFlowQueryState::default();
@@ -4351,7 +4425,7 @@ mod tests {
                 .file("f.py", "from h import h\n\ndef f():\n    return h()\n")
                 .file("r.py", "from f import f\n\ndef A():\n    return f().missing\n\ndef B():\n    return f().missing\n")
                 .file("u.py", "marker = 0\n").build();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let _query = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(base.analyzer());
             let mut state = TypeFlowQueryState::default();
             let a = named_root(&base, &project, "r.py", "A");
@@ -4411,7 +4485,7 @@ mod tests {
                 )
                 .file("u.py", "marker = 0\n")
                 .build();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let root = named_root(&base, &project, "r.py", "R");
             let _query = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(base.analyzer());
             let mut state = TypeFlowQueryState::default();
@@ -4457,7 +4531,7 @@ mod tests {
                 )
                 .file("u.py", "marker = 0\n")
                 .build();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let root = named_root(&base, &project, "r.py", "R");
             let _query = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(base.analyzer());
             let mut state = TypeFlowQueryState::default();
@@ -4523,7 +4597,7 @@ mod tests {
                     "from pkg.mod import get\n\ndef R():\n    return get().missing\n",
                 )
                 .build();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let root = named_root(&base, &project, "r.py", "R");
             let _query = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(base.analyzer());
             let mut state = TypeFlowQueryState::default();
@@ -4570,7 +4644,7 @@ mod tests {
                 .file("leaf.py", "from c import Other\n\ndef leaf(value):\n    return value\n")
                 .file("f.py", "from leaf import leaf\n\ndef f(value):\n    return leaf(value)\n")
                 .file("r.py", "from c import Item\nfrom f import f\n\ndef A():\n    return f(Item()).missing\n\ndef B():\n    return f(Item()).missing\n").build();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let _query = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(base.analyzer());
             let mut state = TypeFlowQueryState::default();
             let a = named_root(&base, &project, "r.py", "A");
@@ -4609,7 +4683,7 @@ mod tests {
         #[test]
         fn read_set_mutation_same_query_refinement_hits() {
             let project = field_fixture();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let _query = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(base.analyzer());
             let root = named_root(&base, &project, "r.py", "R");
             let mut state = TypeFlowQueryState::default();
@@ -4639,7 +4713,7 @@ mod tests {
                 .file("base.py", "class Item:\n    pass\n\nclass Other:\n    pass\n\nclass A:\n    def method(self):\n        return Item()\n\nclass A2:\n    pass\n")
                 .file("b.py", "from base import A, A2, Other\n\nclass B(A2):\n    def method(self):\n        return Other()\n")
                 .file("r.py", "from base import A\n\ndef R(value: A):\n    return value.method().missing\n").build();
-            let base = project.workspace_analyzer(AnalyzerConfig::default());
+            let base = prepared_workspace(&project);
             let _query = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(base.analyzer());
             let root = named_root(&base, &project, "r.py", "R");
             let mut state = TypeFlowQueryState::default();
@@ -4704,6 +4778,148 @@ mod tests {
             );
         }
         #[test]
+        #[hardwon("#12614: parent-write check certified the whole Python scope")]
+        fn read_set_mutation_parent_write_fact() {
+            fn verify_parent_fact(
+                project: &BuiltInlineTestProject,
+                base: &WorkspaceAnalyzer,
+                product: &TypeFlowRootProduct,
+            ) -> ReadVerdict {
+                let reads = product
+                    .reads
+                    .iter()
+                    .filter(|key| {
+                        matches!(
+                            key,
+                            brokk_bifrost_analysis::analyzer::ReadKey::Lookup {
+                                question: LookupQuestion::WorkspaceFact {
+                                    family: WorkspaceFactFamily::PythonParentWriteOpens,
+                                    ..
+                                },
+                                ..
+                            }
+                        )
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                assert!(
+                    !reads.is_empty(),
+                    "hierarchy must record the parent-write fact: {:?}",
+                    product.reads
+                );
+                let head = prepared_workspace(project);
+                let changed = ChangedFacts::between(base, &head);
+                assert!(changed.is_complete(), "{:?}", changed.incompleteness());
+                let root = named_root(&head, project, "r.py", "R");
+                let answers = head_field_answers(&head, &root);
+                let artifact = DerivedArtifactId::new(
+                    DerivedArtifactKind::PolicyEvaluationUnit,
+                    read_set_digest(&reads).digest(),
+                );
+                verify_read_set_for_artifact(
+                    artifact,
+                    &head,
+                    &changed,
+                    &brokk_bifrost_analysis::test_support::read_ledger_test_inputs(),
+                    &reads,
+                    LookupReplayLimits::default(),
+                    &answers,
+                    &mut LookupMemo::new(),
+                )
+            }
+            let project = InlineTestProject::with_language(Language::Python).with_git()
+                .file("base.py", "class A:\n    def pick(self):\n        return self\n\nclass B:\n    pass\n")
+                .file("r.py", "from base import A\n\nclass Reader(A):\n    def R(self):\n        return self.pick().missing\n")
+                .file("other.py", "value = 1\n").build();
+            let base = prepared_workspace(&project);
+            let _query = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(base.analyzer());
+            let root = named_root(&base, &project, "r.py", "R");
+            let product = solve(&base, &mut TypeFlowQueryState::default(), &root);
+            drop(_query);
+            project.file("other.py").write("value = 2\n").unwrap();
+            assert_eq!(
+                verify_parent_fact(&project, &base, &product),
+                ReadVerdict::Unchanged
+            );
+            project
+                .file("other.py")
+                .write("from base import A, B\nA.__bases__ = (B,)\n")
+                .unwrap();
+            assert!(matches!(verify_parent_fact(&project, &base, &product),
+                ReadVerdict::Changed(changed) if matches!(changed.reason,
+                    brokk_bifrost_analysis::analyzer::invalidation::InvalidationReason::DependencyFingerprintChanged { .. })
+            ));
+
+            let imported = InlineTestProject::with_language(Language::Python).with_git()
+                .file("base.py", "class A:\n    def pick(self):\n        return self\n")
+                .file("r.py", "from base import A\n\nclass Reader(A):\n    def R(self):\n        return self.pick().missing\n")
+                .file("owner.py", "target = object()\n")
+                .file("writes.py", "from owner import target\nsetattr(target, input(), 1)\n").build();
+            let base = prepared_workspace(&imported);
+            let _query = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(base.analyzer());
+            let root = named_root(&base, &imported, "r.py", "R");
+            let product = solve(&base, &mut TypeFlowQueryState::default(), &root);
+            drop(_query);
+            imported
+                .file("owner.py")
+                .write("class target:\n    pass\n")
+                .unwrap();
+            assert!(matches!(verify_parent_fact(&imported, &base, &product),
+                ReadVerdict::Changed(changed) if matches!(changed.reason,
+                    brokk_bifrost_analysis::analyzer::invalidation::InvalidationReason::DependencyFingerprintChanged { .. })
+            ));
+
+            let refused = InlineTestProject::with_language(Language::Python).with_git()
+                .file("base.py", "class A:\n    def pick(self):\n        return self\n")
+                .file("r.py", "from base import A\n\nclass Reader(A):\n    def R(self):\n        return self.pick().missing\n")
+                .file("refused.py", "\0").build();
+            let analyzer = prepared_workspace(&refused);
+            assert!(
+                !analyzer.analyzer().known_refused_sources().is_empty(),
+                "the source must actually be refused"
+            );
+            let _query =
+                brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(analyzer.analyzer());
+            let root = named_root(&analyzer, &refused, "r.py", "R");
+            let mut state = TypeFlowQueryState::default();
+            let Some(CachedTypeFlowAnalysis::Owned(result)) = state.solve_live(
+                &analyzer,
+                &root,
+                &mut SemanticBudget::default(),
+                CodeQueryValueFlowLimits::default(),
+                &CancellationToken::default(),
+                SemanticModelInput::capture(analyzer.analyzer()),
+            ) else {
+                panic!(
+                    "refused-source hierarchy must run: {:?}",
+                    state.take_diagnostics()
+                );
+            };
+            let product = result.product;
+            assert!(
+                !product.reads.iter().any(|key| matches!(
+                    key,
+                    brokk_bifrost_analysis::analyzer::ReadKey::Lookup {
+                        question: LookupQuestion::WorkspaceFact {
+                            family: WorkspaceFactFamily::PythonParentWriteOpens,
+                            ..
+                        },
+                        ..
+                    }
+                )),
+                "refused sources must not certify the parent-write fact"
+            );
+            assert!(
+                product.reads.contains(
+                    &analyzer
+                        .analyzer()
+                        .workspace_scope_read_key(&[Language::Python])
+                ),
+                "the executed hierarchy must retain its fallback scope receipt"
+            );
+        }
+
+        #[test]
         fn read_set_mutation_callee_same_behavior() {
             check(
                 "callee_same_behavior",
@@ -4745,6 +4961,223 @@ mod tests {
         use brokk_bifrost_flow::value_flow::ValueFlowCache;
         use brokk_bifrost_test_macros::hardwon;
         use std::sync::Arc;
+
+        #[cfg(unix)]
+        #[test]
+        #[hardwon(
+            "#14723: late-refused P plus S aliased clean S in durable and local receipt-free root projections"
+        )]
+        fn reverse_equal_subset_refusal_seals_root_and_local_projection() {
+            use std::os::unix::fs::symlink;
+            let project = InlineTestProject::with_language(Language::Python)
+                .with_git()
+                .file("roots.py", "def first():\n    return 1\n")
+                .file("extra.py", "value = 1\n")
+                .build();
+            let initial = WorkspaceAnalyzer::build_persisted(
+                project.certified_project_dyn(),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            let initial_procedure = root(&initial, &project, "first");
+            let initial_models = SemanticModelInput::capture(initial.analyzer());
+            let initial_cancel = CancellationToken::default();
+            let initial_limits = CodeQueryValueFlowLimits::default();
+            let mut primed = TypeFlowQueryState::default();
+            primed.select_summary_partition(&initial);
+            let (inputs, _) = primed.capture_root_inputs(
+                &initial,
+                &initial_procedure,
+                &mut SemanticBudget::default(),
+                &initial_cancel,
+                initial_models.clone(),
+            );
+            let (initial_adapter, initial_behavior, initial_fields) = inputs.unwrap();
+            let initial_key = root_result_persistence_key(
+                &initial,
+                initial_adapter,
+                initial_behavior,
+                &initial_fields,
+                &initial_procedure.handle,
+                initial_models.snapshot().map(Arc::as_ref),
+                initial_limits,
+                primed.allotment,
+            )
+            .unwrap();
+            let attachment = initial
+                .semantic_artifact_store_attachment(initial_procedure.handle.artifact().key())
+                .unwrap()
+                .unwrap();
+            let initial_row =
+                FindingFreeClassSetRootResult::try_new(initial_key, attachment, vec![]).unwrap();
+            assert!(
+                initial
+                    .store()
+                    .unwrap()
+                    .publish_finding_free_class_set_root_result(initial_row, &initial_cancel)
+                    .unwrap()
+            );
+            assert!(matches!(
+                primed.solve(
+                    &initial,
+                    &initial_procedure,
+                    &mut SemanticBudget::default(),
+                    initial_limits,
+                    &initial_cancel,
+                    initial_models
+                ),
+                Some(CachedTypeFlowAnalysis::FindingFreeRows(_))
+            ));
+            assert_eq!(primed.work().root_result_persistence_hits, 1);
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("extra.py"), "value = 2\n").unwrap();
+            let extra = project.file("extra.py");
+            let swap = extra.abs_path();
+            let target = outside.path().join("extra.py");
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::before_next_captured_selection(
+                move || {
+                    std::fs::remove_file(&swap).unwrap();
+                    symlink(&target, &swap).unwrap();
+                },
+            );
+            let refused = initial.update(&std::collections::BTreeSet::from([extra.clone()]));
+            assert_eq!(
+                refused.analyzer().indexed_source_inventory_is_complete(),
+                refused.analyzer().indexed_source_files().complete
+            );
+            assert!(!refused.analyzer().indexed_source_inventory_is_complete());
+            let refused_projection = primed.solve(
+                &refused,
+                &initial_procedure,
+                &mut SemanticBudget::default(),
+                initial_limits,
+                &initial_cancel,
+                SemanticModelInput::capture(refused.analyzer()),
+            );
+            assert!(
+                !matches!(
+                    refused_projection,
+                    Some(CachedTypeFlowAnalysis::FindingFreeRows(_))
+                ),
+                "neither the primed durable root nor its local projection can replay in refused state"
+            );
+            assert_eq!(primed.work().root_result_persistence_hits, 1);
+            assert_eq!(primed.work().cache_hits, 0);
+            let refused_identity = refused.analyzer().workspace_content_identity().unwrap();
+            std::fs::remove_file(extra.abs_path()).unwrap();
+            let clean = refused.update(&std::collections::BTreeSet::from([extra]));
+            assert_eq!(
+                clean.analyzer().indexed_source_inventory_is_complete(),
+                clean.analyzer().indexed_source_files().complete
+            );
+            assert!(
+                clean.analyzer().indexed_source_inventory_is_complete(),
+                "deleting the refused path leaves complete S"
+            );
+            let clean_identity = clean.analyzer().workspace_content_identity().unwrap();
+            assert_ne!(
+                refused_identity, clean_identity,
+                "P_refused + S must not alias S"
+            );
+            let procedure = root(&clean, &project, "first");
+            let cancellation = CancellationToken::default();
+            let limits = CodeQueryValueFlowLimits::default();
+            let models = SemanticModelInput::capture(clean.analyzer());
+            let mut state = TypeFlowQueryState::default();
+            state.select_summary_partition(&clean);
+            let (inputs, _) = state.capture_root_inputs(
+                &clean,
+                &procedure,
+                &mut SemanticBudget::default(),
+                &cancellation,
+                models.clone(),
+            );
+            let (adapter, behavior, fields) = inputs.unwrap();
+            let clean_key = root_result_persistence_key(
+                &clean,
+                adapter,
+                behavior,
+                &fields,
+                &procedure.handle,
+                models.snapshot().map(Arc::as_ref),
+                limits,
+                state.allotment,
+            )
+            .unwrap();
+            assert!(
+                root_result_persistence_key(
+                    &refused,
+                    adapter,
+                    behavior,
+                    &fields,
+                    &procedure.handle,
+                    models.snapshot().map(Arc::as_ref),
+                    limits,
+                    state.allotment
+                )
+                .is_none()
+            );
+            let mut refused_key = clean_key.clone();
+            refused_key
+                .generation
+                .workspace_content_digest
+                .copy_from_slice(refused_identity.as_bytes());
+            assert_ne!(refused_key, clean_key);
+            let attachment = clean
+                .semantic_artifact_store_attachment(procedure.handle.artifact().key())
+                .unwrap()
+                .unwrap();
+            // Simulate an old writer's row under the refused generation. A
+            // complete S reader must never select it, even when every other
+            // generation field and the root's bytes are identical.
+            let legacy =
+                FindingFreeClassSetRootResult::try_new(refused_key.clone(), attachment, vec![])
+                    .unwrap();
+            let store = clean.store().unwrap();
+            assert!(
+                store
+                    .publish_finding_free_class_set_root_result(legacy, &cancellation)
+                    .unwrap()
+            );
+            assert!(matches!(
+                store
+                    .finding_free_class_set_root_result(
+                        &clean_key,
+                        limits.max_retained_relations,
+                        limits.max_retained_bytes,
+                        &cancellation
+                    )
+                    .unwrap(),
+                ClassSetRootResultLookup::Miss
+            ));
+            state.cache.insert(
+                super::super::TypeFlowCacheKey {
+                    workspace_content: Some(super::super::StableDigest::sha256(
+                        refused_identity.as_bytes(),
+                    )),
+                    root: super::super::SemanticProcedureReference::of(&procedure.handle),
+                    provider_behavior: behavior,
+                    field_slots: fields.digest(),
+                },
+                CachedTypeFlowAnalysis::FindingFreeRows(Arc::from([])),
+            );
+            let projection = state.solve(
+                &clean,
+                &procedure,
+                &mut SemanticBudget::default(),
+                limits,
+                &cancellation,
+                models,
+            );
+            assert!(matches!(projection, Some(CachedTypeFlowAnalysis::Owned(_))));
+            assert_eq!(
+                state.work().cache_hits,
+                0,
+                "refused local projection cannot hit clean S"
+            );
+            assert_eq!(state.work().root_result_persistence_hits, 0);
+            assert_eq!(state.work().solves, 1);
+        }
 
         #[test]
         #[hardwon("#2445: a warm missing-source memo omitted its negative path input")]
@@ -4809,7 +5242,7 @@ mod tests {
                 &mut SemanticBudget::default(),
                 CodeQueryValueFlowLimits::default(),
                 &CancellationToken::default(),
-                workspace.analyzer().active_semantic_model_snapshot(),
+                SemanticModelInput::capture(workspace.analyzer()),
             );
             let Some(CachedTypeFlowAnalysis::Owned(result)) = result else {
                 panic!("owned root: {:?}", state.take_diagnostics());
@@ -4838,6 +5271,7 @@ mod tests {
                 .file("roots.py", "from callee import make\n\ndef first():\n    return make().missing\n\ndef second():\n    return make().missing\n")
                 .build();
                 let base = project.workspace_analyzer(AnalyzerConfig::default());
+                crate::structural::search::tests::ensure_test_semantic_ir(&base);
                 let _query = AnalyzerQueryScope::new(base.analyzer());
                 let mut state = TypeFlowQueryState::default();
                 let a = root(&base, &project, "first");
@@ -4870,6 +5304,7 @@ mod tests {
                     .write(edited)
                     .expect("edit shared input");
                 let head = project.workspace_analyzer(AnalyzerConfig::default());
+                crate::structural::search::tests::ensure_test_semantic_ir(&head);
                 let changed = ChangedFacts::between(&base, &head);
                 assert!(changed.is_complete());
                 let verdict = verify_read_set_for_artifact(
@@ -4916,6 +5351,7 @@ mod tests {
                 .file("roots.py", "from classes import Item\nfrom helper import relay\n\ndef second():\n    return relay(Item()).missing\n")
                 .build();
             let base = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::structural::search::tests::ensure_test_semantic_ir(&base);
             let _query = AnalyzerQueryScope::new(base.analyzer());
             let mut context = SemanticQueryContext::new(&base, None, Default::default());
             let reference = context
@@ -4953,6 +5389,7 @@ mod tests {
                 .write("from classes import Other\n\ndef leaf(value):\n    return Other()\n")
                 .expect("summary input edit");
             let head = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::structural::search::tests::ensure_test_semantic_ir(&head);
             let verdict = verify_read_set_for_artifact(
                 DerivedArtifactId::new(
                     DerivedArtifactKind::PolicyEvaluationUnit,
@@ -4995,7 +5432,13 @@ mod tests {
             let workspace = project.workspace_analyzer(AnalyzerConfig::default());
             let procedure = root(&workspace, &project, "first");
             let mut state = TypeFlowQueryState::default();
-            state.allotment.solver.reached_states = 1;
+            state.allotment = CodeQueryRootAllotment::from_parts(
+                SolverWork {
+                    reached_states: 1,
+                    ..state.allotment.solver()
+                },
+                state.allotment.semantic(),
+            );
             let mut budget = SemanticBudget::default();
             for expected_hits in [0, 1] {
                 let outcome = state.solve_live(
@@ -5004,7 +5447,7 @@ mod tests {
                     &mut budget,
                     CodeQueryValueFlowLimits::default(),
                     &CancellationToken::default(),
-                    workspace.analyzer().active_semantic_model_snapshot(),
+                    SemanticModelInput::capture(workspace.analyzer()),
                 );
                 let Some(CachedTypeFlowAnalysis::Owned(outcome)) = outcome else {
                     panic!(
@@ -5046,7 +5489,7 @@ mod tests {
             let mut state = TypeFlowQueryState::default();
             let mut budget = SemanticBudget::default();
             let cancellation = CancellationToken::default();
-            let models = workspace.analyzer().active_semantic_model_snapshot();
+            let models = SemanticModelInput::capture(workspace.analyzer());
             assert!(matches!(
                 state.solve_live(
                     &workspace,
@@ -5240,7 +5683,7 @@ mod tests {
                     &mut SemanticBudget::default(),
                     CodeQueryValueFlowLimits::default(),
                     &CancellationToken::default(),
-                    workspace.analyzer().active_semantic_model_snapshot(),
+                    SemanticModelInput::capture(workspace.analyzer()),
                 )
             };
             let (first, fill) = capture_query_reads(workspace.analyzer(), || read(&mut state));
@@ -5276,7 +5719,7 @@ mod tests {
                     &mut SemanticBudget::default(),
                     CodeQueryValueFlowLimits::default(),
                     &CancellationToken::default(),
-                    workspace.analyzer().active_semantic_model_snapshot(),
+                    SemanticModelInput::capture(workspace.analyzer()),
                 )
             });
             assert!(matches!(
@@ -5307,7 +5750,7 @@ mod tests {
             let procedure = root(&workspace, &project, "first");
             let cancellation = CancellationToken::default();
             let limits = CodeQueryValueFlowLimits::default();
-            let models = workspace.analyzer().active_semantic_model_snapshot();
+            let models = SemanticModelInput::capture(workspace.analyzer());
             let mut state = TypeFlowQueryState::default();
             state.select_summary_partition(&workspace);
             let (inputs, _) = state.capture_root_inputs(
@@ -5324,7 +5767,7 @@ mod tests {
                 behavior,
                 &fields,
                 &procedure.handle,
-                models.as_deref(),
+                models.snapshot().map(Arc::as_ref),
                 limits,
                 state.allotment,
             )
@@ -5468,7 +5911,7 @@ mod tests {
                         &mut SemanticBudget::default(),
                         limits,
                         &cancellation,
-                        workspace.analyzer().active_semantic_model_snapshot(),
+                        SemanticModelInput::capture(workspace.analyzer()),
                     )
                 });
             assert!(!stopped_reads.reuse_refused());
@@ -5491,7 +5934,7 @@ mod tests {
                 &mut SemanticBudget::default(),
                 limits,
                 &cancellation,
-                workspace.analyzer().active_semantic_model_snapshot(),
+                SemanticModelInput::capture(workspace.analyzer()),
             );
             assert!(matches!(
                 direct_projection,
@@ -5510,7 +5953,7 @@ mod tests {
                         &mut SemanticBudget::default(),
                         limits,
                         &cancellation,
-                        workspace.analyzer().active_semantic_model_snapshot(),
+                        SemanticModelInput::capture(workspace.analyzer()),
                     )
                 });
             let Some(CachedTypeFlowAnalysis::FindingFreeRows(healthy_rows)) = healthy_projection
@@ -5547,7 +5990,7 @@ mod tests {
                         &mut SemanticBudget::default(),
                         limits,
                         &cancellation,
-                        workspace.analyzer().active_semantic_model_snapshot(),
+                        SemanticModelInput::capture(workspace.analyzer()),
                     )
                 });
             assert!(!cached_reads.reuse_refused());
@@ -5576,7 +6019,7 @@ mod tests {
             let procedure = root(&workspace, &project, "first");
             let cancellation = CancellationToken::default();
             let limits = CodeQueryValueFlowLimits::default();
-            let models = workspace.analyzer().active_semantic_model_snapshot();
+            let models = SemanticModelInput::capture(workspace.analyzer());
             let mut seed_state = TypeFlowQueryState::default();
             seed_state.select_summary_partition(&workspace);
             let (inputs, _) = seed_state.capture_root_inputs(
@@ -5593,7 +6036,7 @@ mod tests {
                 behavior,
                 &fields,
                 &procedure.handle,
-                models.as_deref(),
+                models.snapshot().map(Arc::as_ref),
                 limits,
                 seed_state.allotment,
             )
@@ -5784,7 +6227,7 @@ mod tests {
             "fixture must exercise several roots: {roots:?}"
         );
         let cancellation = CancellationToken::default();
-        let snapshot = workspace.analyzer().active_semantic_model_snapshot();
+        let snapshot = SemanticModelInput::capture(workspace.analyzer());
         let solve = |state: &mut TypeFlowQueryState, root: &super::SemanticProcedureValue| {
             state.release_file_window();
             let mut budget = SemanticBudget::default();
@@ -5830,6 +6273,55 @@ mod tests {
                 )
             )
         };
+        // Install a verdict-only product into the real root memo, then verify
+        // that the memo-hit path replays the complete evidence to its consumer.
+        {
+            use crate::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+            let mut producer = TypeFlowQueryState::default();
+            let mut product = solve(&mut producer, &roots[0]);
+            let root_key = producer.cache.keys().next().unwrap().clone();
+            drop(producer);
+            let channels = &mut Arc::get_mut(&mut product)
+                .expect("sole product owner")
+                .channels;
+            *channels = Default::default();
+            let cap = ReuseVerdict::ExecutionDependent(ExecutionCause::ConfiguredCap);
+            let carried = ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned);
+            channels.explicit_verdict = cap;
+            channels.verdict_causes = carried.cause_bit();
+            let memo = TypeFlowRootMemo::default();
+            let mut consumer = TypeFlowQueryState::default();
+            consumer.set_root_memo(Some(memo.clone()));
+            let key = super::TypeFlowRootMemoKey {
+                root: root_key,
+                allotment: consumer.allotment,
+                active_pack: brokk_bifrost_flow_lib::engine::engine()
+                    .active_semantic_model_pack_digest(snapshot.snapshot().map(Arc::as_ref)),
+                workspace_content: *workspace
+                    .analyzer()
+                    .workspace_content_identity()
+                    .unwrap()
+                    .as_bytes(),
+            };
+            let backend = memo
+                .backend()
+                .downcast_ref::<super::TypeFlowRootMemoState>()
+                .unwrap();
+            let super::CompleteValueAcquisition::Leader { permit } =
+                backend.products.acquire(&key, &cancellation).0
+            else {
+                panic!("new memo must grant a leader permit");
+            };
+            permit.publish_complete(product);
+            let (replayed, reads) =
+                capture_query_reads(workspace.analyzer(), || solve(&mut consumer, &roots[0]));
+            assert_eq!(consumer.work.root_memo_hits, 1);
+            assert_eq!(replayed.channels.explicit_verdict, cap);
+            let channels = reads.channels();
+            assert_eq!(channels.explicit_verdict, carried);
+            assert_ne!(channels.verdict_causes & cap.cause_bit(), 0);
+            assert_ne!(channels.verdict_causes & carried.cause_bit(), 0);
+        }
         let fresh = roots
             .iter()
             .map(|root| {
@@ -5956,7 +6448,7 @@ mod tests {
         roots.sort_by_key(|root| root.handle.semantics().locator().clone());
         let root = roots.first().expect("fixture root");
         let cancellation = CancellationToken::default();
-        let snapshot = workspace.analyzer().active_semantic_model_snapshot();
+        let snapshot = SemanticModelInput::capture(workspace.analyzer());
         // One policy evaluation: its own completion owner and policy scope, as
         // the coordinator installs them, around one query state on the batch's
         // shared memo. Returns the product and the owner's recorded errors.
@@ -6109,7 +6601,7 @@ mod tests {
         {
             let outer = AnalyzerQueryScope::new(workspace.analyzer());
             {
-                let _answer = AnalyzerQueryScope::independent_answer(workspace.analyzer(), None);
+                let _answer = AnalyzerQueryScope::new(workspace.analyzer());
                 workspace.analyzer().record_query_failure(
                     brokk_bifrost_analysis::analyzer::store::StoreError::new(
                         "earlier independent answer",
@@ -6258,6 +6750,10 @@ mod tests {
         budget.admit(census).unwrap();
         assert_eq!(budget.bind_replay_holder(&owner, &before), census);
         let key = TypeFlowCacheKey {
+            workspace_content: workspace
+                .analyzer()
+                .workspace_content_identity()
+                .map(|identity| StableDigest::sha256(identity.as_bytes())),
             root: product.root.clone(),
             provider_behavior: workspace.icfg_provider().behavior_identity(),
             field_slots: StableDigest::from_array([0; 32]),
@@ -6302,8 +6798,8 @@ mod tests {
     #[test]
     fn root_result_semantics_rotates_with_solver_projection_and_semantic_limits() {
         assert_eq!(
-            ROOT_RESULT_ALGORITHM_ID, b"type-flow-root-algorithm-v18",
-            "a root cached before the same-event join (#10539) may have lost a returned join arm's classes"
+            ROOT_RESULT_ALGORITHM_ID, b"type-flow-root-algorithm-v19",
+            "a root cached before #17327 may have treated an unentered replacement source as observed"
         );
         let adapter = type_flow_adapter(Language::Python).expect("Python supports type flow");
         let limits = CodeQueryValueFlowLimits::default();
@@ -6312,8 +6808,9 @@ mod tests {
         );
         let baseline = root_result_semantics_digest(adapter, limits, semantic);
 
-        let mut solver = semantic;
-        solver.solver.interned_facts -= 1;
+        let mut solver_work = semantic.solver();
+        solver_work.interned_facts -= 1;
+        let solver = CodeQueryRootAllotment::from_parts(solver_work, semantic.semantic());
         assert_ne!(
             root_result_semantics_digest(adapter, limits, solver),
             baseline
@@ -6326,8 +6823,9 @@ mod tests {
             baseline
         );
 
-        let mut semantic = semantic;
-        semantic.semantic.source_mappings -= 1;
+        let mut semantic_work = semantic.semantic();
+        semantic_work.source_mappings -= 1;
+        let semantic = CodeQueryRootAllotment::from_parts(semantic.solver(), semantic_work);
         assert_ne!(
             root_result_semantics_digest(adapter, limits, semantic),
             baseline
@@ -6693,16 +7191,19 @@ mod tests {
         let semantic = super::super::semantic::semantic_budget_limits(limits.semantic);
         let allotment = CodeQueryRootAllotment::from_execution_limits(&limits);
         for dimension in SolverBudgetDimension::ALL {
-            assert!(allotment.solver.get(dimension) >= SolverWork::default_limits().get(dimension));
-            assert!(allotment.solver.get(dimension) >= solver.get(dimension));
+            assert!(
+                allotment.solver().get(dimension) >= SolverWork::default_limits().get(dimension)
+            );
+            assert!(allotment.solver().get(dimension) >= solver.get(dimension));
         }
         for dimension in SemanticBudgetDimension::ALL {
             assert!(
-                allotment.semantic.get(dimension) >= SemanticWork::default_limits().get(dimension)
+                allotment.semantic().get(dimension)
+                    >= SemanticWork::default_limits().get(dimension)
             );
-            assert!(allotment.semantic.get(dimension) >= semantic.get(dimension));
+            assert!(allotment.semantic().get(dimension) >= semantic.get(dimension));
         }
-        assert_eq!(allotment.solver.interned_facts, usize::MAX);
-        assert_eq!(allotment.semantic.source_mappings, 2_097_152);
+        assert_eq!(allotment.solver().interned_facts, usize::MAX);
+        assert_eq!(allotment.semantic().source_mappings, 2_097_152);
     }
 }

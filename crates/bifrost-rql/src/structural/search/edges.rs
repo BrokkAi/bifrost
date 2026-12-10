@@ -193,6 +193,7 @@ pub(super) struct EdgeTraversalCache {
 pub(super) struct EdgeReportingState {
     reported: HashSet<(String, CodeQueryDiagnosticCode)>,
     reported_axes: HashSet<(Language, EdgeAxis)>,
+    reported_unowned_caller: HashSet<String>,
     reported_inactive_cfg: HashSet<(String, bool, String, Option<u32>, String)>,
     #[cfg(any(test, feature = "test-support"))]
     reported_selected_global: HashSet<(u64, SelectedGlobalIncompleteReason)>,
@@ -381,6 +382,7 @@ impl EdgeTraversalCache {
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -390,7 +392,7 @@ impl EdgeTraversalCache {
                     impact: CodeQueryDiagnosticImpact::Advisory,
                     branch: Vec::new(),
                     language: language.config_label(),
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "candidate reference site to {subject} is inactive under the selected Rust cfg ({site})"
                     ),
                     exhausted_roots: Vec::new(),
@@ -406,6 +408,42 @@ impl EdgeTraversalCache {
         let EdgeCompleteness::Incomplete { reasons } = &result.completeness else {
             return;
         };
+        if reasons.contains(&EdgeIncompleteReason::RustUnownedReverseCaller)
+            && self
+                .reporting
+                .reported_unowned_caller
+                .insert(subject.to_string())
+        {
+            diagnostics.push(super::QueryExecutionState::diagnostic(
+                analyzer,
+                CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: super::DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
+                    has_non_utf8_refusal: false,
+                    refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
+                    call_relation_facts: None,
+                    uses_omissions: Vec::new(),
+                    incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+                    related: Vec::new(),
+                    source: None,
+                    code: CodeQueryDiagnosticCode::SemanticResultsOmitted,
+                    impact: CodeQueryDiagnosticImpact::Incomplete,
+                    branch: Vec::new(),
+                    language: language.config_label(),
+                    message: brokk_bifrost_core::bounded_output::BoundedProse::format(
+                        format_args!("a Rust reverse candidate file for {subject} is compiled by no selected crate, so its references were not enumerated"),
+                    ),
+                    exhausted_roots: Vec::new(),
+                    withheld_rows_path: None,
+                    step_index: None,
+                    step_op: None,
+                    no_rows_reason: None,
+                    cause_codes: Vec::new(),
+                }),
+                None,
+            ));
+        }
         #[cfg(any(test, feature = "test-support"))]
         if self.selected_inverse.as_ref().is_some_and(|index| {
             assert_selected_inverse_outside_capture();
@@ -438,6 +476,7 @@ impl EdgeTraversalCache {
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                         incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -447,7 +486,7 @@ impl EdgeTraversalCache {
                         impact: CodeQueryDiagnosticImpact::Incomplete,
                         branch: Vec::new(),
                         language: language.config_label(),
-                        message: format!(
+                        message: brokk_bifrost_core::bounded_prose!(
                             "structural adapter for {} does not support reference-edge axis(es): {}",
                             language.config_label(),
                             axis.label()
@@ -474,6 +513,7 @@ impl EdgeTraversalCache {
                             ambiguity_sites: Vec::new(),
                             has_non_utf8_refusal: false,
                             refusal_sites: Default::default(),
+                            undecided_call_sites: Default::default(),
                             call_relation_facts: None,
                             uses_omissions: Vec::new(),
                             incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -483,7 +523,7 @@ impl EdgeTraversalCache {
                             impact: CodeQueryDiagnosticImpact::Incomplete,
                             branch: Vec::new(),
                             language: language.config_label(),
-                            message: format!(
+                            message: brokk_bifrost_core::bounded_prose!(
                                 "target {subject} is inactive under the selected Rust cfg ({site}); references under that configuration were not enumerated"
                             ),
                             exhausted_roots: Vec::new(),
@@ -496,6 +536,7 @@ impl EdgeTraversalCache {
                         None,
                     ));
                 }
+                EdgeIncompleteReason::RustUnownedReverseCaller => {}
                 EdgeIncompleteReason::NoStructuralAdapter
                 | EdgeIncompleteReason::UsageListingTruncated
                 | EdgeIncompleteReason::UsageAnalysisFailed { .. }
@@ -539,6 +580,7 @@ impl EdgeTraversalCache {
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                         incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
@@ -548,7 +590,7 @@ impl EdgeTraversalCache {
                         impact: CodeQueryDiagnosticImpact::Incomplete,
                         branch: Vec::new(),
                         language: language.config_label(),
-                        message: format!(
+                        message: brokk_bifrost_core::bounded_prose!(
                             "{subject} has an incomplete reference-edge derivation ({}); its edge rows are not the whole set",
                             incomplete_reason_label(reason)
                         ),
@@ -574,6 +616,9 @@ impl EdgeTraversalCache {
         let mut newly_reported_global = Vec::new();
         let mut subject_local = Vec::new();
         for reason in reasons {
+            if matches!(reason, EdgeIncompleteReason::RustUnownedReverseCaller) {
+                continue;
+            }
             if let Some(key) = selected_global_reason(reason) {
                 if self
                     .reporting
@@ -592,6 +637,7 @@ impl EdgeTraversalCache {
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
@@ -627,6 +673,7 @@ impl EdgeTraversalCache {
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
@@ -703,7 +750,8 @@ fn selected_global_reason(reason: &EdgeIncompleteReason) -> Option<SelectedGloba
         | EdgeIncompleteReason::InverseIndexAdmissionIncomplete
         | EdgeIncompleteReason::InverseIndexTargetUncovered
         | EdgeIncompleteReason::SelectedInverseIndexUnavailable { .. }
-        | EdgeIncompleteReason::InactiveCfgTarget(_) => None,
+        | EdgeIncompleteReason::InactiveCfgTarget(_)
+        | EdgeIncompleteReason::RustUnownedReverseCaller => None,
     }
 }
 
@@ -737,6 +785,7 @@ fn incomplete_reason_label(reason: &EdgeIncompleteReason) -> String {
         EdgeIncompleteReason::InverseIndexReferenceEnumerationIncomplete => {
             "selected inverse index reference enumeration was incomplete".to_string()
         }
+        EdgeIncompleteReason::RustUnownedReverseCaller => "a Rust reverse candidate has no selected compiling crate".to_string(),
         EdgeIncompleteReason::InverseIndexResolutionIncomplete => {
             "selected inverse index resolution was incomplete".to_string()
         }

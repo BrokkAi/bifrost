@@ -375,14 +375,14 @@ fn equal_sequences_preserve_positions_of_repeated_values() {
 
 #[test]
 fn row_diagnostics_retain_budget_and_capability_causes() {
-    use brokk_bifrost_rql::structural::CodeQueryDiagnosticCode;
+    use brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode;
     let mut rows = vec![flow_endpoint(
         "endpoint",
         "plan",
         CodeQueryFlowStatus::Complete,
     )];
     rows[0].coverage.as_mut().unwrap().extent =
-        brokk_bifrost_rql::structural::search::CodeQueryRowCoverageExtent::Incomplete {
+        brokk_bifrost_rql_api::structural::results::CodeQueryRowCoverageExtent::Incomplete {
             codes: vec![
                 CodeQueryDiagnosticCode::PipelineBudgetExhausted,
                 CodeQueryDiagnosticCode::CallShapeCoverageIncomplete,

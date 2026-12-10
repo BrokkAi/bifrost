@@ -23,7 +23,11 @@ values and errors at their database boundary through `row_error`; shared scalar
 and visitor helpers release reader locks before decoding. Store retains the
 active-model and JSON decoding extension trait.
 
-`source_storage` exposes generation-selected Ruby, Python, and Java source facts
+`source_storage` exposes generation-selected Ruby, Python, Java, Go, PHP, Scala, JavaScript/TypeScript, C++, and Rust source facts
 using core DTOs. SQL publication and decoding live in `brokk-bifrost-store`.
-Java unit hydration is parameterized by the store adapter without coupling this
+Java, Go, PHP, Scala, JavaScript/TypeScript, C++, and Rust unit hydration is parameterized by the store adapter without coupling this
 crate to SQL or a language crate.
+
+`ruby_signatures` holds the core-only RBS signature DTOs and the
+`RubySignatureStorage` contract. The caller supplies the producer identity, so
+the lever file stays in the language crate; SQL lives in `brokk-bifrost-store`.

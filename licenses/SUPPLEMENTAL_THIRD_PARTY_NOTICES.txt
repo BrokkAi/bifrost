@@ -1495,8 +1495,8 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 zlib
 ================================================================================
 
-Rust package: libz-sys@1.1.29
-Package source: https://crates.io/crates/libz-sys/1.1.29
+Rust package: libz-sys@1.1.33
+Package source: https://crates.io/crates/libz-sys/1.1.33
 Source notice: src/zlib/LICENSE
 Inclusion: compiled on targets where a suitable system zlib is unavailable
 

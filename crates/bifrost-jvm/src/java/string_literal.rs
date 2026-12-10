@@ -42,8 +42,8 @@ pub(super) fn decode(text: &str, offset: usize) -> Result<DecodedLiteral, &'stat
         return Err("java-invalid-string-delimiters");
     }
     let cooked = cook_escapes(&translated, 34)?;
-    let mut value = String::new();
-    let mut chars = Vec::new();
+    let mut value = String::with_capacity(text.len());
+    let mut chars = Vec::with_capacity(cooked.len());
     let mut i = 0;
     while i < cooked.len() {
         let (unit, source_start, mut source_end) = cooked[i];
@@ -72,14 +72,84 @@ pub(super) fn decode(text: &str, offset: usize) -> Result<DecodedLiteral, &'stat
     })
 }
 
+/// Admit every decoding buffer before constructing any of them. The returned
+/// value and mapped-character capacities transfer to the caller's admission.
+pub(super) fn decode_with_admission(
+    text: &str,
+    offset: usize,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<
+    Result<DecodedLiteral, &'static str>,
+    brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+> {
+    use brokk_bifrost_core::analyzer::structural::admission::{
+        AdmissionFrame, reserve_array, vec_bytes,
+    };
+    let translated_capacity = text
+        .len()
+        .min(MAX_PATTERN_CHARS.saturating_mul(8).saturating_add(1));
+    let mut frame = AdmissionFrame::new(admission);
+    reserve_array::<(usize, char)>(text.len(), &mut frame)?;
+    reserve_array::<(u16, usize, usize)>(translated_capacity, &mut frame)?;
+    reserve_array::<(u16, usize, usize)>(translated_capacity, &mut frame)?;
+    reserve_array::<u8>(text.len(), &mut frame)?;
+    reserve_array::<MappedChar>(translated_capacity, &mut frame)?;
+    let decoded = decode(text, offset);
+    if let Ok(decoded) = &decoded {
+        let value_bytes = vec_bytes::<u8>(decoded.value.capacity())?;
+        let map_bytes = vec_bytes::<MappedChar>(decoded.chars.capacity())?;
+        let retained = value_bytes.checked_add(map_bytes).ok_or(
+            brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded {
+                scope: brokk_bifrost_core::execution_memory_budget::MemoryBudgetScope::Request,
+                attempted_bytes: usize::MAX,
+                live_bytes: 0,
+                capacity_bytes: usize::MAX,
+            },
+        )?;
+        frame.transfer(retained);
+    }
+    Ok(decoded)
+}
+
+pub(super) fn decoded_string_literal_value_with_admission(
+    node: tree_sitter::Node<'_>,
+    source: &str,
+    admission: &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+) -> Result<Option<String>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+    use brokk_bifrost_core::analyzer::structural::admission::{AdmissionFrame, vec_bytes};
+    if node.kind() != "string_literal"
+        || node.has_error()
+        || java_string_literal_has_interpolation(node)
+    {
+        return Ok(None);
+    }
+    let Ok(text) = node.utf8_text(source.as_bytes()) else {
+        return Ok(None);
+    };
+    let mut frame = AdmissionFrame::new(admission);
+    let Ok(decoded) = decode_with_admission(text, node.start_byte(), &mut frame)? else {
+        return Ok(None);
+    };
+    let DecodedLiteral { value, chars, .. } = decoded;
+    let map_bytes = vec_bytes::<MappedChar>(chars.capacity())?;
+    drop(chars);
+    frame.release(map_bytes);
+    frame.finish();
+    Ok(Some(value))
+}
+
 /// JLS 3.3: translate `\uXXXX` escapes to UTF-16 units, keeping the original
 /// byte range of each unit.
 fn translate_unicode_escapes(
     text: &str,
     offset: usize,
 ) -> Result<Vec<(u16, usize, usize)>, &'static str> {
-    let raw: Vec<_> = text.char_indices().collect();
-    let mut translated = Vec::<(u16, usize, usize)>::new();
+    let mut raw = Vec::with_capacity(text.len());
+    raw.extend(text.char_indices());
+    let translated_capacity = text
+        .len()
+        .min(MAX_PATTERN_CHARS.saturating_mul(8).saturating_add(1));
+    let mut translated = Vec::<(u16, usize, usize)>::with_capacity(translated_capacity);
     let mut i = 0;
     let mut slashes = 0;
     let mut unicode_last = false;
@@ -108,15 +178,15 @@ fn translate_unicode_escapes(
             i += 1;
             ch.encode_utf16(&mut units)
         };
+        if translated.len() + decoded.len() > MAX_PATTERN_CHARS * 8 {
+            return Err("java-pattern-budget");
+        }
         for &unit in decoded.iter() {
             translated.push((unit, offset + begin, offset + end));
         }
         let is_slash = decoded == [b'\\' as u16];
         slashes = if is_slash { slashes + 1 } else { 0 };
         unicode_last = was_unicode;
-        if translated.len() > MAX_PATTERN_CHARS * 8 {
-            return Err("java-pattern-budget");
-        }
     }
     Ok(translated)
 }
@@ -129,7 +199,7 @@ fn cook_escapes(
     translated: &[(u16, usize, usize)],
     quote: u16,
 ) -> Result<Vec<(u16, usize, usize)>, &'static str> {
-    let mut cooked = Vec::new();
+    let mut cooked = Vec::with_capacity(translated.len());
     let mut i = 1;
     while i + 1 < translated.len() {
         let (mut unit, begin, mut end) = translated[i];
@@ -194,6 +264,23 @@ pub fn decoded_char_literal_value(node: tree_sitter::Node<'_>, source: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#9440: a supplementary character overgrew the admitted UTF-16 translation buffer")]
+    fn supplementary_character_respects_translation_budget() {
+        let limit = MAX_PATTERN_CHARS * 8;
+        let accepted = format!("{}\u{1f600}", "a".repeat(limit - 2));
+        assert_eq!(
+            translate_unicode_escapes(&accepted, 0).unwrap().len(),
+            limit
+        );
+        let rejected = format!("{}\u{1f600}", "a".repeat(limit - 1));
+        assert_eq!(
+            translate_unicode_escapes(&rejected, 0),
+            Err("java-pattern-budget")
+        );
+    }
     #[test]
     fn unicode_translation_precedes_string_escapes_and_maps_original_bytes() {
         let text = r#""\uu005cn\\u0061\uD83D\uDE00""#;

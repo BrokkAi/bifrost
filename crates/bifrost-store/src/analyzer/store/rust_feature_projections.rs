@@ -98,8 +98,6 @@ pub(super) const SELECTED_ROSTER_SQL: &str = "SELECT projection.unit_key,
     AND version.profile_digest=zeroblob(32)
     AND version.valid_from<=?4 AND (version.valid_until IS NULL OR ?4<version.valid_until)
     AND summary.unit_key=version.unit_key
-    AND EXISTS(SELECT 1 FROM rust_crate_topologies topology
-      WHERE topology.topology_id=rust_version.topology_id AND topology.crate_key=version.unit_key)
     AND summary.lang='rust' AND summary.unit_kind='rust_crate'
     AND summary.publication_state='complete' AND summary.derivation_identity=?5
     AND summary.producer_epoch=(SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='rust'))
@@ -107,13 +105,12 @@ pub(super) const SELECTED_ROSTER_SQL: &str = "SELECT projection.unit_key,
  WHERE projection.workspace_id=?1 AND projection.generation=?2 AND projection.input_digest=?3
  ORDER BY projection.unit_key";
 
-// Exact selected publication authority shared by the reconcile readers. The
-// topology id is transitional crosswalk metadata, never a payload authority.
+// Exact selected publication authority shared by the reconcile readers.
 // Bindings: ?1 workspace, ?2 generation, ?4 unified producer; ?3 is caller-owned.
 macro_rules! selected_summary_rows_sql {
     () => {
-        "SELECT version.unit_key, summary.summary_id, rust_version.topology_id,
-         summary.summary_digest, summary.output_digest, context.target_kind, context.crate_name
+        "SELECT version.unit_key, summary.summary_id,
+         summary.summary_digest, summary.output_digest, context.target_kind, context.crate_name, summary.complete
          FROM main.resolution_unit_summary_versions version
          JOIN temp.selected_workspace_revisions selection
            ON selection.workspace_id=version.workspace_id AND selection.lang=version.lang
@@ -130,8 +127,6 @@ macro_rules! selected_summary_rows_sql {
            AND version.valid_from<=selection.revision
            AND (version.valid_until IS NULL OR selection.revision<version.valid_until)
            AND summary.unit_key=version.unit_key
-           AND EXISTS(SELECT 1 FROM main.rust_crate_topologies topology
-             WHERE topology.topology_id=rust_version.topology_id AND topology.crate_key=version.unit_key)
            AND summary.lang='rust' AND summary.unit_kind='rust_crate'
            AND summary.publication_state='complete' AND summary.derivation_identity=?4
            AND summary.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')"
@@ -467,18 +462,13 @@ pub(in crate::analyzer::store) mod tests {
             [],
         )
         .unwrap();
-        conn.execute("INSERT INTO rust_crate_topologies(topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state,broad_complete)
-            VALUES(?1,?2,?3,'roster-fixture',?4,?5,'2021','std',jsonb('[]'),1,?6,'complete',1)",
-            rusqlite::params![id,[id+64;32].as_slice(),key.as_slice(),kind,format!("crate{id}"),[id+96;32].as_slice()]).unwrap();
-        conn.execute("INSERT INTO rust_crate_versions(workspace_id,lang,generation,crate_key,valid_from,topology_id)
-            VALUES(?1,'rust',?2,?3,?4,?5)",rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.get(),key.as_slice(),snapshot.revision,id]).unwrap();
         conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,interface_digest,publication_state)
             VALUES(?1,'rust','rust_crate',?2,?3,'roster-fixture',?4,1,?5,?6,'complete')",rusqlite::params![id,key.as_slice(),[id+32;32].as_slice(),identity.as_slice(),[id+100;32].as_slice(),[id+128;32].as_slice()]).unwrap();
         conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id)
             VALUES(?1,'rust',?2,?3,?4,?5)",rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.get(),key.as_slice(),snapshot.revision,id]).unwrap();
-        conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,topology_id)
-            VALUES(?1,'rust',?2,?3,?4,?5,?5)",rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.get(),key.as_slice(),snapshot.revision,id]).unwrap();
-        conn.execute("INSERT INTO rust_resolution_unit_summary_contexts VALUES(?1,?2,?3,'2021','std',jsonb('[]'),1,1,1)",rusqlite::params![id,kind,format!("crate{id}")]).unwrap();
+        conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id)
+            VALUES(?1,'rust',?2,?3,?4,?5)",rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.get(),key.as_slice(),snapshot.revision,id]).unwrap();
+        conn.execute("INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable,broad_complete) VALUES(?1,?2,?3,'2021','std',jsonb('[]'),1,1,1)",rusqlite::params![id,kind,format!("crate{id}")]).unwrap();
     }
 
     pub(in crate::analyzer::store) fn seed_discovery(
@@ -557,7 +547,6 @@ pub(in crate::analyzer::store) mod tests {
         let snapshot = roster_snapshot();
         seed_summary(&conn, &snapshot, 2, [2; 32], "detached");
         seed_discovery(&conn, &snapshot, &[([2; 32], "orphan.rs")]);
-        conn.execute("DELETE FROM rust_crate_versions", []).unwrap();
         let units = super::selected_roster(&conn, &snapshot).unwrap().unwrap();
         assert_eq!(
             units

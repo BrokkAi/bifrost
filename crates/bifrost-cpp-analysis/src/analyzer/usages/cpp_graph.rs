@@ -426,4 +426,423 @@ mod bare_implicit_this_inverted_edge_tests {
             edges.edges
         );
     }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19666: pack-call refutation is independent of requested nodes"
+    )]
+    fn zero_survivor_pack_call_refutes_graph_target() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().canonicalize().expect("canonical temp dir");
+        let file = ProjectFile::new(root.clone(), "foo.cpp");
+        file.write("void target() {}\ntemplate<class... A> void caller(A... args) { target(1, args...); }\n")
+            .expect("write foo.cpp");
+        let project = Arc::new(TestProject::new(&root, Language::Cpp));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
+                .expect("ephemeral workspace should build");
+        let analyzer = workspace.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let target = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.is_function() && unit.identifier() == "target")
+            .expect("target declaration");
+        let target_fqn = target.fq_name();
+        let nodes = HashSet::from_iter([target_fqn.clone()]);
+        let edges = build_cpp_usage_edges(analyzer, &nodes, |_| true).expect("C++ edge resolver");
+        assert_eq!(
+            edges.unproven_inbound.get(target_fqn.as_str()).copied(),
+            None
+        );
+        assert!(edges.edges.keys().all(|(_, callee)| callee != &target_fqn));
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19666: ADL pack calls retain possible associated namespace targets"
+    )]
+    fn pack_call_adl_target_has_unproven_inbound() {
+        // Rooted whole-graph scans lose name-only sites separately; see #19696.
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().canonicalize().expect("canonical temp dir");
+        let file = ProjectFile::new(root.clone(), "foo.cpp");
+        file.write("namespace ns { struct T {}; void f(T, int) {} }\nnamespace other { void f() {} template<class... A> void caller(ns::T t, A... args) { f(t, args...); } }\n").expect("write fixture");
+        let project = Arc::new(TestProject::new(&root, Language::Cpp));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
+                .expect("workspace");
+        let analyzer = workspace.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let target = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.is_function() && unit.fq_name() == "ns.f")
+            .expect("ADL target");
+        let target_fqn = target.fq_name();
+        let nodes = HashSet::from_iter([target_fqn.clone()]);
+        let edges = build_cpp_usage_edges(analyzer, &nodes, |_| true).expect("edge resolver");
+        assert_eq!(
+            edges.unproven_inbound.get(target_fqn.as_str()).copied(),
+            Some(1),
+            "{:?}",
+            edges.unproven_inbound
+        );
+        assert!(edges.edges.keys().all(|(_, callee)| callee != &target_fqn));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19696: exact ADL call loses unproven inbound in closed graph"
+    )]
+    fn repro_19696_exact_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = ProjectFile::new(root.clone(), "foo.cpp");
+        file.write(
+            "namespace ns { struct T {}; void f(T, int) {} }\nvoid caller(ns::T t) { f(t, 1); }\n",
+        )
+        .unwrap();
+        let project = Arc::new(TestProject::new(&root, Language::Cpp));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+        let analyzer = workspace.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let nodes = HashSet::from_iter(["ns.f".to_owned()]);
+        let edges = build_cpp_usage_edges(analyzer, &nodes, |_| true).unwrap();
+        assert_eq!(
+            edges.unproven_inbound.get("ns.f").copied(),
+            Some(1),
+            "{:?}",
+            edges.unproven_inbound
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19666: qualified pack calls cannot prove an arity-refuted edge"
+    )]
+    fn qualified_pack_refutes_inverted_edge() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().canonicalize().expect("canonical temp dir");
+        let file = ProjectFile::new(root.clone(), "foo.cpp");
+        file.write("namespace n { void f() {} void g(int) {} }\ntemplate<class... A> void caller(A... args) { n::f(1, args...); n::g(1); }\n").expect("write fixture");
+        let project = Arc::new(TestProject::new(&root, Language::Cpp));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
+                .expect("workspace");
+        let analyzer = workspace.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let nodes = HashSet::from_iter(["n.f".to_owned(), "n.g".to_owned(), "caller".to_owned()]);
+        let edges = build_cpp_usage_edges(analyzer, &nodes, |_| true).expect("edge resolver");
+        assert!(
+            edges
+                .edges
+                .keys()
+                .any(|(caller, callee)| caller == "caller" && callee == "n.g"),
+            "{:?}",
+            edges.edges
+        );
+        assert!(
+            edges.edges.keys().all(|(_, callee)| callee != "n.f"),
+            "{:?}",
+            edges.edges
+        );
+        assert_eq!(edges.unproven_inbound.get("n.f"), None);
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19666: bare pack calls preserve member lookup precedence"
+    )]
+    fn pack_call_member_hides_free_function() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().canonicalize().expect("canonical temp dir");
+        let file = ProjectFile::new(root.clone(), "foo.cpp");
+        file.write("void f(int) {}\nstruct C { void f(int); template<class... A> void caller(A... args) { f(1, args...); } };\n").expect("write fixture");
+        let project = Arc::new(TestProject::new(&root, Language::Cpp));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
+                .expect("workspace");
+        let analyzer = workspace.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let nodes = HashSet::from_iter(["f".to_owned(), "C.f".to_owned(), "C.caller".to_owned()]);
+        let edges = build_cpp_usage_edges(analyzer, &nodes, |_| true).expect("edge resolver");
+        assert!(
+            edges.edges.keys().all(|(_, callee)| callee != "f"),
+            "{:?}",
+            edges.edges
+        );
+        assert_eq!(
+            edges.unproven_inbound.get("C.f").copied(),
+            Some(1),
+            "{:?}",
+            edges.unproven_inbound
+        );
+    }
+    fn r1_pack_edges() -> brokk_bifrost_core::analyzer::usages::inverted_edges::UsageEdges {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().canonicalize().expect("canonical temp dir");
+        let file = ProjectFile::new(root.clone(), "foo.cpp");
+        file.write("namespace n { struct T {}; void f(T, int) {} void zero(int) {} }\nvoid zero() {}\ntemplate<class... A> void zero_caller(A... args) { zero(1, args...); }\n#define ATTRIBUTE(a,b)\nvoid compatible(int) {} void variadic(int, ...) {} template<class... T> void packed(int, T...) {} void mystery(ATTRIBUTE(int, double) int x) {}\ntemplate<class... A> void survivors(A... args) { compatible(1, args...); variadic(1, args...); packed(1, args...); mystery(1, args...); }\nvoid f(int) {}\ntemplate<class... A> void bare(n::T t, A... args) { f(t, args...); }\nnamespace a { namespace n { void relative(int) {} } template<class... T> void relative_caller(T... t) { n::relative(t...); } }\nnamespace m = a::n;\ntemplate<class... A> void alias_caller(A... args) { m::relative(1, args...); }\nstruct C { static void member(); };\ntemplate<class... A> void member_caller(A... args) { C::member(1, args...); }\n").expect("write fixture");
+        let project = Arc::new(TestProject::new(&root, Language::Cpp));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
+                .expect("workspace");
+        let analyzer = workspace.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let nodes = HashSet::from_iter(
+            [
+                "f",
+                "n.f",
+                "zero",
+                "n.zero",
+                "zero_caller",
+                "compatible",
+                "variadic",
+                "packed",
+                "mystery",
+                "survivors",
+                "a.n.relative",
+                "C.member",
+                "bare",
+                "a.relative_caller",
+                "alias_caller",
+                "member_caller",
+            ]
+            .map(str::to_owned),
+        );
+        build_cpp_usage_edges(analyzer, &nodes, |_| true).expect("edge resolver")
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#19666: r1 review - bare pack calls retain ADL targets")]
+    fn r1_bare_pack_adl() {
+        let edges = r1_pack_edges();
+        assert_eq!(
+            edges.unproven_inbound.get("n.f").copied(),
+            Some(1),
+            "{:?}",
+            edges.unproven_inbound
+        );
+        assert!(
+            edges
+                .edges
+                .keys()
+                .all(|(caller, callee)| caller != "bare" || callee != "f"),
+            "{:?}",
+            edges.edges
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19666: r1 review - relative namespace pack calls retain unproven sites"
+    )]
+    fn r1_relative_namespace_pack() {
+        let edges = r1_pack_edges();
+        assert!(
+            edges
+                .unproven_sites
+                .contains_key(&(Some("a.relative_caller".to_owned()), "relative".to_owned())),
+            "{:?}",
+            edges.unproven_sites
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19666: r1 review - namespace alias pack calls retain unproven sites"
+    )]
+    fn r1_namespace_alias_pack() {
+        let edges = r1_pack_edges();
+        assert!(
+            edges
+                .unproven_sites
+                .contains_key(&(Some("alias_caller".to_owned()), "relative".to_owned())),
+            "{:?}",
+            edges.unproven_sites
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19666: r1 review - static member pack calls retain base evidence"
+    )]
+    fn r1_static_member_pack() {
+        // The pre-existing proven edge for the refuted member is tracked by #19705.
+        let edges = r1_pack_edges();
+        assert!(
+            edges
+                .edges
+                .keys()
+                .any(|(caller, callee)| caller == "member_caller" && callee == "C.member"),
+            "{:?}",
+            edges.edges
+        );
+        assert_eq!(
+            edges.unproven_inbound.get("C.member").copied(),
+            Some(1),
+            "{:?}",
+            edges.unproven_inbound
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19666: r1 review - pack lower bounds remove refuted names with surviving candidates"
+    )]
+    fn r1_pack_fanout_refutes_small_arity() {
+        let edges = r1_pack_edges();
+        assert_eq!(
+            edges.unproven_inbound.get("zero"),
+            None,
+            "{:?}",
+            edges.unproven_inbound
+        );
+        assert_eq!(
+            edges.unproven_inbound.get("n.zero").copied(),
+            Some(1),
+            "{:?}",
+            edges.unproven_inbound
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19666: r1 review - pack fanout preserves compatible and unknown arities"
+    )]
+    fn r1_pack_survivors_remain_unproven() {
+        let edges = r1_pack_edges();
+        for name in ["compatible", "variadic", "packed", "mystery"] {
+            assert_eq!(
+                edges.unproven_inbound.get(name).copied(),
+                Some(1),
+                "{name}: {:?}",
+                edges.unproven_inbound
+            );
+            assert!(
+                edges
+                    .edges
+                    .keys()
+                    .all(|(caller, callee)| caller != "survivors" || callee != name),
+                "{:?}",
+                edges.edges
+            );
+        }
+    }
+    fn r2_edges(
+        source: &str,
+        names: &[&str],
+    ) -> brokk_bifrost_core::analyzer::usages::inverted_edges::UsageEdges {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().canonicalize().expect("root");
+        ProjectFile::new(root.clone(), "foo.cpp")
+            .write(source)
+            .expect("fixture");
+        let project = Arc::new(TestProject::new(&root, Language::Cpp));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
+                .expect("workspace");
+        let analyzer = workspace.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let nodes = HashSet::from_iter(names.iter().map(|name| (*name).to_owned()));
+        build_cpp_usage_edges(analyzer, &nodes, |_| true).expect("edge resolver")
+    }
+    #[test]
+    fn r2_nonpack_qualified_namespace() {
+        let edges = r2_edges(
+            "namespace n { void f() {} } namespace a { namespace n { void f() {} } void g() { n::f(); } }",
+            &["n.f", "a.n.f", "a.g"],
+        );
+        // Base resolves this relative qualified call to the global target; see #19709.
+        assert!(
+            edges
+                .edges
+                .keys()
+                .any(|(caller, callee)| caller == "a.g" && callee == "n.f"),
+            "{:?}",
+            edges.edges
+        );
+        assert!(
+            edges
+                .edges
+                .keys()
+                .all(|(caller, callee)| caller != "a.g" || callee == "n.f"),
+            "{:?}",
+            edges.edges
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19666: r2 review - relative qualified pack calls retain local compatible target"
+    )]
+    fn r2_pack_qualified_namespace() {
+        let edges = r2_edges(
+            "namespace n { void f() {} } namespace a { namespace n { void f(int, ...) {} } template<class... T> void g(T... t) { n::f(1, t...); } }",
+            &["n.f", "a.n.f", "a.g"],
+        );
+        assert!(
+            edges
+                .edges
+                .keys()
+                .any(|(caller, callee)| caller == "a.g" && callee == "a.n.f")
+                || edges.unproven_inbound.contains_key("a.n.f"),
+            "{:?} {:?}",
+            edges.edges,
+            edges.unproven_inbound
+        );
+        assert!(
+            !edges.unproven_inbound.contains_key("n.f")
+                && edges
+                    .edges
+                    .keys()
+                    .all(|(caller, callee)| caller != "a.g" || callee != "n.f"),
+            "{:?} {:?}",
+            edges.edges,
+            edges.unproven_inbound
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19666: r2 review - arity refutation does not depend on requested graph nodes"
+    )]
+    fn r2_pack_node_selection_independent() {
+        let source = "void f() {} namespace n { void f(int) {} } template<class... T> void g(T... t) { f(1, t...); }";
+        let one = r2_edges(source, &["f"]);
+        let two = r2_edges(source, &["f", "n.f"]);
+        assert_eq!(one.unproven_inbound.get("f"), two.unproven_inbound.get("f"));
+        assert_eq!(one.unproven_inbound.get("f"), None);
+        assert_eq!(two.unproven_inbound.get("n.f").copied(), Some(1));
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19624: parenthesized member calls disappeared from inverted edges"
+    )]
+    fn parenthesized_member_call_is_an_inverted_edge() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().canonicalize().expect("canonical temp dir");
+        let file = ProjectFile::new(root.clone(), "foo.cpp");
+        file.write("struct S { void target(int); }; void caller(S obj) { (obj.target)(1); }")
+            .expect("write fixture");
+        let project = Arc::new(TestProject::new(&root, Language::Cpp));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
+                .expect("workspace");
+        let analyzer = workspace.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let target = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.is_function() && unit.identifier() == "target")
+            .expect("target");
+        let target_fqn = target.fq_name();
+        let caller = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.is_function() && unit.identifier() == "caller")
+            .expect("caller");
+        let nodes = HashSet::from_iter([target_fqn.clone(), caller.fq_name()]);
+        let edges = build_cpp_usage_edges(analyzer, &nodes, |_| true).expect("edges");
+        assert!(
+            edges.edges.keys().any(|(_, callee)| callee == &target_fqn)
+                || edges.unproven_inbound.contains_key(target_fqn.as_str()),
+            "missing edge: {:?} {:?}",
+            edges.edges,
+            edges.unproven_inbound
+        );
+    }
 }

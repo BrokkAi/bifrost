@@ -18,13 +18,13 @@ mod rust_departing_root_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::decode_type_production;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::decode_type_production;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::insert_typed_fragment;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::insert_typed_fragment;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::tests::rust_root_test_support::begin_projection as begin_projection;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::typed::tests::rust_root_test_support::begin_projection as begin_projection;
 
     #[test]
     fn constructor_production_stage_rows_round_trip_without_components() {

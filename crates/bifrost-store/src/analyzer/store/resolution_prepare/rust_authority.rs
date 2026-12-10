@@ -3,12 +3,14 @@
 use super::super::resolution::{
     PreparedResolutionBundleRows, PreparedResolutionRow, PreparedResolutionValue,
 };
-use super::super::{Result, resolution_operation};
+use super::super::{Result, StoreError, resolution_operation};
 use crate::CancellationToken;
 use crate::analyzer::resolution::LoweredResolutionFactsWithIdentityCatalog;
 use crate::hash::HashMap;
 use brokk_bifrost_core::analyzer::parsed_file::ParsedSourceFacts;
-use brokk_bifrost_core::analyzer::rust_facts::{RustCfgCondition, RustVisibility};
+use brokk_bifrost_core::analyzer::rust_facts::{
+    RustCfgCondition, RustCfgInstruction, RustVisibility,
+};
 use brokk_bifrost_core::analyzer::rust_facts::{RustImplSourceFact, RustTypeSourceShape};
 use brokk_bifrost_core::analyzer::source_facts::SourceOccurrenceId;
 use serde_json::{Value, json};
@@ -197,33 +199,51 @@ pub(crate) fn encode_cfg(condition: &RustCfgCondition) -> String {
     .to_string()
 }
 
+/// Decode a persisted `encode_cfg` body. Readers select `json(cfg_condition)`
+/// because the column stores JSONB; any other body, including raw JSONB
+/// bytes read as text, is corrupt persisted data.
 #[doc(hidden)]
-pub fn decode_cfg(body: &str) -> RustCfgCondition {
-    let value: Value = serde_json::from_str(body).expect("stored cfg is JSON");
-    let cells = value.as_array().expect("stored cfg is an array");
+pub fn decode_cfg(body: &str) -> Result<RustCfgCondition> {
+    let corrupt = |detail: &str| {
+        StoreError::corrupt(format!(
+            "stored Rust cfg condition {body:?} is malformed: {detail}"
+        ))
+    };
+    let value: Value = serde_json::from_str(body).map_err(|error| corrupt(&error.to_string()))?;
+    let cells = value.as_array().ok_or_else(|| corrupt("not an array"))?;
     let tag = cells
         .first()
         .and_then(Value::as_str)
-        .expect("stored cfg tag");
-    assert_eq!(
-        cells.len(),
-        if matches!(tag, "always" | "unknown") {
-            1
-        } else {
-            2
-        },
-        "stored cfg arity"
-    );
-    match tag {
+        .ok_or_else(|| corrupt("missing tag"))?;
+    let arity = if matches!(tag, "always" | "unknown") {
+        1
+    } else {
+        2
+    };
+    if cells.len() != arity {
+        return Err(corrupt("wrong arity"));
+    }
+    let atom = || {
+        cells[1]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| corrupt("atom is not a string"))
+    };
+    Ok(match tag {
         "always" => RustCfgCondition::Always,
         "unknown" => RustCfgCondition::Unknown,
-        "atom" => RustCfgCondition::Atom(cells[1].as_str().expect("cfg atom").to_owned()),
-        "not" => RustCfgCondition::NotAtom(cells[1].as_str().expect("cfg atom").to_owned()),
-        "expression" => RustCfgCondition::Expression(
-            serde_json::from_value(cells[1].clone()).expect("cfg instructions"),
-        ),
-        other => panic!("unknown stored cfg tag: {other:?}"),
-    }
+        "atom" => RustCfgCondition::Atom(atom()?),
+        "not" => RustCfgCondition::NotAtom(atom()?),
+        "expression" => {
+            let program: Box<[RustCfgInstruction]> = serde_json::from_value(cells[1].clone())
+                .map_err(|error| corrupt(&error.to_string()))?;
+            if !RustCfgInstruction::is_complete_program(&program) {
+                return Err(corrupt("incomplete cfg expression"));
+            }
+            RustCfgCondition::Expression(program)
+        }
+        _ => return Err(corrupt("unknown tag")),
+    })
 }
 
 pub(crate) fn encode_visibility(visibility: &RustVisibility) -> String {
@@ -238,27 +258,32 @@ pub(crate) fn encode_visibility(visibility: &RustVisibility) -> String {
     .to_string()
 }
 
-pub(crate) fn decode_visibility(body: &str) -> RustVisibility {
-    let value: Value = serde_json::from_str(body).expect("stored visibility is JSON");
-    let cells = value.as_array().expect("stored visibility is an array");
+/// Decode a persisted `encode_visibility` body read through `json(visibility)`.
+pub(crate) fn decode_visibility(body: &str) -> Result<RustVisibility> {
+    let corrupt = |detail: &str| {
+        StoreError::corrupt(format!(
+            "stored Rust visibility {body:?} is malformed: {detail}"
+        ))
+    };
+    let value: Value = serde_json::from_str(body).map_err(|error| corrupt(&error.to_string()))?;
+    let cells = value.as_array().ok_or_else(|| corrupt("not an array"))?;
     let tag = cells
         .first()
         .and_then(Value::as_str)
-        .expect("stored visibility tag");
-    assert_eq!(
-        cells.len(),
-        if tag == "in" { 2 } else { 1 },
-        "stored visibility arity"
-    );
-    match tag {
+        .ok_or_else(|| corrupt("missing tag"))?;
+    if cells.len() != if tag == "in" { 2 } else { 1 } {
+        return Err(corrupt("wrong arity"));
+    }
+    Ok(match tag {
         "private" => RustVisibility::Private,
         "public" => RustVisibility::Public,
         "crate" => RustVisibility::Crate,
         "self" => RustVisibility::SelfModule,
         "super" => RustVisibility::SuperModule,
         "in" => RustVisibility::InPath(
-            serde_json::from_value(cells[1].clone()).expect("visibility path"),
+            serde_json::from_value(cells[1].clone())
+                .map_err(|error| corrupt(&error.to_string()))?,
         ),
-        other => panic!("unknown stored visibility tag: {other:?}"),
-    }
+        _ => return Err(corrupt("unknown tag")),
+    })
 }

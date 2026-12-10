@@ -11,7 +11,7 @@ use crate::analyzer::go::GoAnalyzer;
 use crate::analyzer::go::selected_reverse::GoSelectedReverseOutcome;
 
 use crate::analyzer::go::selected_reverse::go_selected_inverse_for_usage_scope;
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::GoReverseConfirmationMemo;
+use brokk_bifrost_analysis::analyzer::operation::go::GoReverseConfirmationMemoHandle as GoReverseConfirmationMemo;
 use brokk_bifrost_analysis::analyzer::usages::traits::GraphUsageBatchQuery;
 
 use brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeCompleteness;

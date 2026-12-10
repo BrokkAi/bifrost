@@ -1493,6 +1493,10 @@ mod tests {
         units: Vec<CodeUnit>,
         definition_reads: AtomicUsize,
         complete: bool,
+        placement_gap: bool,
+        contexts: std::sync::Mutex<
+            Vec<std::sync::Arc<crate::analyzer::i_analyzer::AnalyzerQueryContext>>,
+        >,
         ledger: std::sync::Arc<crate::analyzer::read_ledger::ReadLedger>,
     }
 
@@ -1510,6 +1514,8 @@ mod tests {
                 units,
                 definition_reads: AtomicUsize::new(0),
                 complete: true,
+                placement_gap: false,
+                contexts: std::sync::Mutex::new(Vec::new()),
                 ledger: std::sync::Arc::default(),
             }
         }
@@ -1605,6 +1611,25 @@ mod tests {
     }
 
     impl IAnalyzer for SelectorIndex {
+        fn begin_query(
+            &self,
+            context: &std::sync::Arc<crate::analyzer::i_analyzer::AnalyzerQueryContext>,
+        ) {
+            self.contexts.lock().unwrap().push(context.clone());
+        }
+        fn end_query(&self, _: &std::sync::Arc<crate::analyzer::i_analyzer::AnalyzerQueryContext>) {
+            self.contexts.lock().unwrap().pop();
+        }
+        fn record_query_incomplete(&self, reason: crate::analyzer::QueryReadIncomplete) {
+            for context in self.contexts.lock().unwrap().iter() {
+                context.record_read_incomplete(reason.clone());
+            }
+        }
+        fn record_query_failure(&self, error: brokk_bifrost_store_api::error::StoreError) {
+            for context in self.contexts.lock().unwrap().iter() {
+                context.record_store_error(error.clone());
+            }
+        }
         fn record_read(&self, key: crate::analyzer::read_ledger::ReadKey) {
             self.ledger.record(key);
         }
@@ -1620,6 +1645,12 @@ mod tests {
                 DefinitionLanguageScope, RelationalBatchOutcome, RelationalDefinitionResult,
                 RelationalDefinitionValue,
             };
+            if self.placement_gap {
+                return RelationalBatchOutcome::Failed(crate::analyzer::RelationalBatchError::proof_stopped(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementGap,
+                    "placement gap",
+                ));
+            }
             RelationalBatchOutcome::Complete(
                 requests
                     .iter()
@@ -1958,6 +1989,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[hardwon("#16064: relational placement gaps must not become store failures")]
+    fn relational_placement_gap_marks_lookup_incomplete_without_store_error() {
+        use crate::analyzer::{
+            AnalyzerDefinitionLookup, AnalyzerQueryScope, RelationalDefinitionQuery,
+        };
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{
+            ProofStop, ProviderProofStop, QueryReadIncomplete,
+        };
+        use brokk_bifrost_core::analyzer::{RelationalName, fq_name::FqName};
+        let root = tempfile::tempdir().unwrap();
+        let mut analyzer = SelectorIndex::new(root.path(), vec![]);
+        analyzer.placement_gap = true;
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let lookup = AnalyzerDefinitionLookup::new(&analyzer, Language::Rust);
+        assert!(
+            lookup
+                .query_values(
+                    Language::Rust,
+                    vec![(
+                        RelationalName::stable(FqName::new()),
+                        RelationalDefinitionQuery::ExactName
+                    )]
+                )
+                .is_empty()
+        );
+        assert!(!lookup.can_publish());
+        assert!(matches!(
+            scope.read_completion(),
+            Err(QueryReadIncomplete::ProofStopped {
+                stop: ProofStop::Provider(ProviderProofStop::RustPlacementGap),
+                ..
+            })
+        ));
+        assert!(scope.recorded_store_errors().is_empty());
     }
 
     #[test]

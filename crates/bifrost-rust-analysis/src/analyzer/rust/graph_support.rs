@@ -494,6 +494,13 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16766: partial source repair reconciled incomplete workspace inputs"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only inspection of the repaired workspace's publication witnesses"
+    )]
     fn unavailable_or_cancelled_derivation_does_not_publish_export_or_declaration_caches() {
         let fixture = InlineTestProject::with_language(Language::Rust)
             .file("src/lib.rs", "pub mod part;\n")
@@ -507,17 +514,70 @@ mod tests {
         ));
         assert!(analyzer.export_indexes.get(&file).is_none());
 
-        analyzer.analyzer_store().delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .delete_rust_facts_for_test("rust");
         {
             let scope = AnalyzerQueryScope::new(&analyzer);
             assert!(analyzer.export_index_of(&file).is_err());
-            assert!(analyzer.rust_declaration_facts_of(&file).is_err());
+            assert!(matches!(
+                analyzer.rust_declaration_facts_of(&file),
+                Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Unavailable)
+            ));
             assert!(scope.store_error().is_some());
         }
         assert!(analyzer.export_indexes.get(&file).is_none());
         assert!(analyzer.declaration_facts.get(&file).is_none());
+        let remaining = analyzer.rust_files_without_facts().unwrap();
+        assert_eq!(remaining, vec![fixture.file("src/lib.rs")]);
+        {
+            let _scope = AnalyzerQueryScope::new(&analyzer);
+            assert!(matches!(
+                analyzer.rust_declaration_facts_of(&file),
+                Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Unavailable)
+            ));
+        }
+        assert!(analyzer.declaration_facts.get(&file).is_none());
 
         analyzer.warm_usage_facts();
+        assert!(analyzer.rust_files_without_facts().unwrap().is_empty());
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        );
+        store.assert_rust_summary_integrity_for_test();
+        let conn = store.read_conn().unwrap();
+        let covered_paths: BTreeSet<String> = conn
+            .prepare(
+                "SELECT DISTINCT members.rel_path
+                 FROM resolution_unit_summary_versions AS versions
+                 JOIN workspace_heads AS heads ON heads.workspace_id=versions.workspace_id
+                  AND heads.lang=versions.lang AND heads.generation=versions.generation
+                 JOIN rust_resolution_unit_summary_versions AS attachment
+                   ON attachment.workspace_id=versions.workspace_id
+                  AND attachment.lang=versions.lang AND attachment.generation=versions.generation
+                  AND attachment.unit_key=versions.unit_key
+                  AND attachment.profile_digest=versions.profile_digest
+                  AND attachment.valid_from=versions.valid_from
+                  AND attachment.summary_id=versions.summary_id
+                 JOIN resolution_unit_summaries AS summaries USING(summary_id)
+                 JOIN resolution_unit_summary_members AS members USING(summary_id)
+                 WHERE versions.lang='rust' AND versions.valid_from<=heads.revision
+                  AND (versions.valid_until IS NULL OR heads.revision<versions.valid_until)
+                  AND summaries.publication_state='complete' AND members.blob_id IS NOT NULL",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for path in ["src/lib.rs", "src/part.rs"] {
+            assert!(
+                covered_paths.contains(path),
+                "repaired source {path} must be covered by a selected complete Rust summary: {covered_paths:?}"
+            );
+        }
+        drop(conn);
         assert!(
             analyzer
                 .export_index_of(&file)
@@ -1236,7 +1296,10 @@ pub struct MacroOnly;
             .into_iter()
             .find(|declaration| declaration.identifier() == "Tuple")
             .unwrap();
-        analyzer.analyzer_store().delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .delete_rust_facts_for_test("rust");
         assert_eq!(
             analyzer
                 .rust_files_without_facts_among(std::slice::from_ref(&file))
@@ -1420,7 +1483,10 @@ wrap! { pub trait Embedded {} }
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
         let file = fixture.file("src/lib.rs");
 
-        analyzer.analyzer_store().delete_rust_facts_for_test("rust");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .delete_rust_facts_for_test("rust");
         {
             let scope = AnalyzerQueryScope::new(&analyzer);
             assert!(matches!(

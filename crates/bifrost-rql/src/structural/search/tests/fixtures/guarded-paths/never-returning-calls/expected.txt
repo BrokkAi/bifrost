@@ -1,0 +1,22 @@
+local_case: cut rows=2 before=1 after=0
+cross_file_case: cut rows=2 before=1 after=0
+alias_case: cut rows=2 before=1 after=0
+method_case: cut rows=2 before=1 after=0
+dead_loop_case: cut rows=2 before=1 after=0
+returning_case: open rows=3 before=1 after=1
+reexport_case: cut rows=2 before=1 after=0
+returning_alias_case: open rows=3 before=1 after=1
+ambiguous_case: open rows=3 before=1 after=1
+trait_object_case: open rows=3 before=1 after=1
+generic_case: open rows=3 before=1 after=1
+async_case: open rows=3 before=1 after=1
+pointer_case: open rows=3 before=1 after=1
+closure_case: open rows=3 before=1 after=1
+never_alias_case: open rows=3 before=1 after=1
+wrapped_case: open rows=3 before=1 after=1
+unresolved_case: open rows=3 before=1 after=1
+exit_case: open rows=3 before=1 after=1
+abort_case: open rows=3 before=1 after=1
+branch guards=[(Some("flag"), Some(true))]
+held statuses=[Proven]
+incoming refined=true

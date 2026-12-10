@@ -2,13 +2,13 @@
 mod jvm_extraction_tests {
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::ActiveSearchBlob;
+    use brokk_bifrost_store::analyzer::store::ActiveSearchBlob;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use std::sync::Arc;
 
-    use brokk_bifrost_analysis::analyzer::store::CANDIDATE_ROWS_PER_CANCELLATION_POLL;
+    use brokk_bifrost_store::analyzer::store::CANDIDATE_ROWS_PER_CANCELLATION_POLL;
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
@@ -16,63 +16,61 @@ mod jvm_extraction_tests {
 
     use std::time::Duration;
 
-    use brokk_bifrost_analysis::analyzer::store::GenerationId;
+    use brokk_bifrost_store::analyzer::store::GenerationId;
 
     use brokk_bifrost_core::hash::HashMap;
 
     use brokk_bifrost_core::hash::HashSet;
 
-    use brokk_bifrost_analysis::analyzer::store::HydratedMountedCandidatePrimaryRangeRow;
+    use brokk_bifrost_store::analyzer::store::HydratedMountedCandidatePrimaryRangeRow;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_analysis::analyzer::store::MAX_LIMITED_QUERY_ROW_BYTES;
+    use brokk_bifrost_store::analyzer::store::MAX_LIMITED_QUERY_ROW_BYTES;
 
     use git2::Oid;
 
-    use brokk_bifrost_analysis::analyzer::store::PathSymbolRow;
+    use brokk_bifrost_store::analyzer::store::PathSymbolRow;
 
-    use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+    use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
 
-    use brokk_bifrost_analysis::analyzer::store::PersistedMutationCost;
+    use brokk_bifrost_store::analyzer::store::PersistedMutationCost;
 
     use brokk_bifrost_core::analyzer::model::ProjectFile;
 
-    use brokk_bifrost_analysis::analyzer::store::StoreError;
+    use brokk_bifrost_store::analyzer::store::StoreError;
 
-    use brokk_bifrost_analysis::analyzer::store::StoredCascadeCost;
+    use brokk_bifrost_store::analyzer::store::StoredCascadeCost;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow;
+    use brokk_bifrost_store::analyzer::store::WorkspaceFileRow;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceId;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots;
+    use brokk_bifrost_store::analyzer::store::WorkspaceSnapshots;
 
-    use brokk_bifrost_analysis::analyzer::store::test_support::assert_file_state_equivalent;
+    use brokk_bifrost_store::analyzer::store::test_support::assert_file_state_equivalent;
 
     use brokk_bifrost_jvm_analysis::epoch_test_support as epoch;
 
-    use brokk_bifrost_analysis::analyzer::store::tests::measured_persisted_payload_bytes;
-
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
-    use brokk_bifrost_analysis::analyzer::store::persisted_blob_mutation_cost_fallback_sql;
+    use brokk_bifrost_store::analyzer::store::persisted_blob_mutation_cost_fallback_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::persisted_blob_mutation_cost_fallback_statement;
+    use brokk_bifrost_store::analyzer::store::persisted_blob_mutation_cost_fallback_statement;
 
-    use brokk_bifrost_analysis::analyzer::store::read_blob_meta;
+    use brokk_bifrost_store::analyzer::store::read_blob_meta;
 
-    use brokk_bifrost_analysis::analyzer::store::read_unit_rows;
+    use brokk_bifrost_store::analyzer::store::read_unit_rows;
 
-    use brokk_bifrost_analysis::analyzer::store::require_current_generation;
+    use brokk_bifrost_store::analyzer::store::require_current_generation;
 
-    use brokk_bifrost_analysis::analyzer::store::usage_fact_rows_by_lang_sql;
+    use brokk_bifrost_store::analyzer::store::usage_fact_rows_by_lang_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::usize_to_i64;
+    use brokk_bifrost_store::analyzer::store::usize_to_i64;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::assert_prior_parsed_blob_invalidated;
 
@@ -116,13 +114,13 @@ mod jvm_extraction_tests {
             .sum::<usize>();
         let oid = oid_for(source.as_bytes());
         let store_path = fixture.root().join("signature-metadata-pairs.db");
-        let store = AnalyzerStore::open_persistent(&store_path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&store_path).unwrap();
         let generation = store
             .ensure_language_epoch_value("java", "signature-metadata-pairs")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 generation,
                 &JavaAdapter,
@@ -131,7 +129,7 @@ mod jvm_extraction_tests {
             .unwrap();
         drop(store);
 
-        let store = AnalyzerStore::open_persistent(&store_path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&store_path).unwrap();
         let hydrated = store
             .hydrate_file_state_with_source(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
@@ -174,7 +172,7 @@ mod jvm_extraction_tests {
         assert_eq!(pair_count, i64::try_from(expected_pair_count).unwrap());
         drop(conn);
 
-        let prepared = AnalyzerStore::prepare_parsed_blob(
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
             generation,
             &JavaAdapter,
@@ -199,7 +197,7 @@ mod jvm_extraction_tests {
                 .unwrap(),
                 PersistedMutationCost {
                     logical_rows: prepared.logical_rows().saturating_sub(1),
-                    payload_bytes: measured_persisted_payload_bytes(conn, &prepared),
+                    payload_bytes: brokk_bifrost_analysis::analyzer::store::measured_prepared_payload_bytes_for_test(conn, &prepared).unwrap(),
                 },
                 "fallback cost must include the persisted signature/metadata pair rows"
             );
@@ -255,10 +253,13 @@ mod jvm_extraction_tests {
             "Config.java",
             "class Config { static final int LIMIT = 7; int unset; }\n",
         );
-        let source = file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let oid = oid_for(source.as_bytes());
         let state = parse_state(&JavaAdapter, &file);
-        let store = AnalyzerStore::open_persistent(
+        let store = ConcreteAnalyzerStore::open_persistent(
             &temp
                 .path()
                 .join(brokk_bifrost_core::cache_db::cache_db_file_name()),
@@ -269,7 +270,7 @@ mod jvm_extraction_tests {
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 generation,
                 &JavaAdapter,
@@ -306,13 +307,13 @@ mod jvm_extraction_tests {
         );
         let state = parse_state(&JavaAdapter, &file);
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("java", "limited-content-package-row-bytes-v1")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 generation,
                 &JavaAdapter,
@@ -370,13 +371,13 @@ mod jvm_extraction_tests {
         );
         let state = parse_state(&JavaAdapter, &file);
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("java", "limited-fallback-qualifier-row-bytes-v1")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 generation,
                 &JavaAdapter,
@@ -399,7 +400,7 @@ mod jvm_extraction_tests {
         {
             let conn = store.conn.lock().unwrap();
             let _fixture =
-                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
             assert_eq!(
                 conn.execute(
                     "UPDATE blob_meta
@@ -471,13 +472,13 @@ mod jvm_extraction_tests {
         );
         let state = parse_state(&JavaAdapter, &file);
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("java", "limited-fallback-qualifier-scan-v1")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 generation,
                 &JavaAdapter,
@@ -488,7 +489,7 @@ mod jvm_extraction_tests {
         {
             let conn = store.conn.lock().unwrap();
             let _fixture =
-                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
             let top_level_count: usize = conn
                 .query_row(
                     "SELECT COUNT(*) FROM code_units
@@ -562,13 +563,13 @@ mod jvm_extraction_tests {
             "fixture should persist a supertype lookup path"
         );
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("scala", "limited-supertype-row-bytes-v1")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "scala"),
                 generation,
                 &ScalaAdapter,
@@ -637,13 +638,13 @@ mod jvm_extraction_tests {
         );
         let state = parse_state(&JavaAdapter, &file);
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("java", "limited-candidate-row-bytes-v1")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 generation,
                 &JavaAdapter,
@@ -654,7 +655,7 @@ mod jvm_extraction_tests {
         {
             let conn = store.conn.lock().unwrap();
             let _fixture =
-                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
             assert_eq!(
                 conn.execute(
                     "UPDATE code_units
@@ -696,7 +697,7 @@ mod jvm_extraction_tests {
         // reads run on checked-out read-only connections, not the writer mutex.
         let temp = tempfile::TempDir::new().unwrap();
         let db_path = temp.path().join("bifrost_cache.db");
-        let store = Arc::new(AnalyzerStore::open_persistent(&db_path).unwrap());
+        let store = Arc::new(ConcreteAnalyzerStore::open_persistent(&db_path).unwrap());
 
         // Warm the store with one committed Java blob.
         let file = write_file(
@@ -711,7 +712,7 @@ mod jvm_extraction_tests {
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 generation,
                 &JavaAdapter,
@@ -737,7 +738,7 @@ mod jvm_extraction_tests {
         // workload from growing according to thread scheduling and SQLite
         // throughput.
         let writer = {
-            let store = Arc::clone(&store);
+            let store = store.clone();
             let start = Arc::clone(&start);
             let root = temp.path().to_path_buf();
             std::thread::spawn(move || {
@@ -749,7 +750,7 @@ mod jvm_extraction_tests {
                     let extra_oid = oid_for(extra_state.source.as_bytes());
                     store
                         .write_parsed_blob_at_generation(
-                            &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                            &brokk_bifrost_store::analyzer::store::test_blob_file(),
                             &brokk_bifrost_core::gitblob::BlobKey::unvaried(extra_oid, "java"),
                             generation,
                             &JavaAdapter,
@@ -764,7 +765,7 @@ mod jvm_extraction_tests {
         // asserting the warm Widget rows are always visible.
         let mut readers = Vec::new();
         for _ in 0..READER_THREADS {
-            let store = Arc::clone(&store);
+            let store = store.clone();
             let start = Arc::clone(&start);
             let langs = langs.clone();
             let generations = generations.clone();
@@ -985,10 +986,25 @@ mod jvm_extraction_tests {
             "beta/BetaService.java",
             "package beta; class BetaService { void run() {} }\n",
         );
-        let alpha_oid = oid_for(alpha_file.read_to_string().unwrap().as_bytes());
-        let beta_oid = oid_for(beta_file.read_to_string().unwrap().as_bytes());
-        let store =
-            Arc::new(AnalyzerStore::open_persistent(&temp.path().join("cache.db")).unwrap());
+        let alpha_oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(alpha_file.root(), alpha_file.rel_path())
+                    .unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
+        let beta_oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(beta_file.root(), beta_file.rel_path())
+                    .unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
+        let store = Arc::new(
+            ConcreteAnalyzerStore::open_persistent(&temp.path().join("cache.db")).unwrap(),
+        );
         for (oid, file) in [(alpha_oid, &alpha_file), (beta_oid, &beta_file)] {
             store
                 .write_parsed_blob(
@@ -1007,7 +1023,7 @@ mod jvm_extraction_tests {
 
         std::thread::scope(|scope| {
             for expected_oid in [alpha_oid, beta_oid] {
-                let store = Arc::clone(&store);
+                let store = store.clone();
                 let generations = Arc::clone(&generations);
                 let barrier = Arc::clone(&barrier);
                 scope.spawn(move || {
@@ -1049,8 +1065,14 @@ mod jvm_extraction_tests {
             "demo/AlphaService.java",
             "package demo; class AlphaService { void run() {} }\nclass BetaWorker { void work() {} }\n",
         );
-        let oid = oid_for(file.read_to_string().unwrap().as_bytes());
-        let store = AnalyzerStore::open_persistent(&temp.path().join("cache.db")).unwrap();
+        let oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
+        let store = ConcreteAnalyzerStore::open_persistent(&temp.path().join("cache.db")).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
@@ -1144,7 +1166,7 @@ mod jvm_extraction_tests {
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path();
         let adapter = JavaAdapter;
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         for (path, source) in [
             ("src/a_b/One.java", "package a_b; class One {}\n"),
             (
@@ -1212,11 +1234,14 @@ mod jvm_extraction_tests {
             "src/demo/Example.java",
             "package demo; class Example { String name; void run() {} }\n",
         );
-        let source = file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let oid = oid_for(source.as_bytes());
         let adapter = JavaAdapter;
         let state = parse_state(&adapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
@@ -1240,6 +1265,10 @@ mod jvm_extraction_tests {
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 &adapter,
                 &file,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .expect("complete file state");
@@ -1289,11 +1318,14 @@ mod jvm_extraction_tests {
             "src/demo/NoImports.java",
             "package demo; class NoImports {}\n",
         );
-        let source = file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let oid = oid_for(source.as_bytes());
         let adapter = JavaAdapter;
         let state = parse_state(&adapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
@@ -1325,11 +1357,14 @@ mod jvm_extraction_tests {
             "src/demo/Gson.java",
             "package demo; class Gson { void fromJson() {} } class Other { void unrelated() {} }\n",
         );
-        let source = file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let oid = oid_for(source.as_bytes());
         let adapter = JavaAdapter;
         let state = parse_state(&adapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
@@ -1374,11 +1409,14 @@ mod jvm_extraction_tests {
             "src/demo/Sample.java",
             "package demo; class Sample {}\n",
         );
-        let source = file.read_to_string().unwrap();
+        let source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let oid = oid_for(source.as_bytes());
         let adapter = JavaAdapter;
         let state = parse_state(&adapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
@@ -1505,7 +1543,10 @@ mod jvm_extraction_tests {
             "package demo; class Old { void before() {} }\n",
         );
         let adapter = JavaAdapter;
-        let old_source = file.read_to_string().unwrap();
+        let old_source = String::from_utf8(
+            brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+        )
+        .unwrap();
         let old_oid = oid_for(old_source.as_bytes());
         let old_state = parse_state(&adapter, &file);
 
@@ -1514,7 +1555,7 @@ mod jvm_extraction_tests {
         let new_oid = oid_for(new_source.as_bytes());
         let new_state = parse_state(&adapter, &file);
 
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(old_oid, "java"),
@@ -1738,7 +1779,7 @@ mod jvm_extraction_tests {
             {
                 let conn = store.conn.lock().expect("store mutex");
                 let _fixture =
-                    brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+                    brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
                 conn.execute_batch("UPDATE blob_meta SET is_complete = 0")
                     .unwrap();
                 conn.execute_batch(mutation).unwrap();
@@ -1812,7 +1853,7 @@ mod jvm_extraction_tests {
     fn definition_headers_hydrate_only_the_identity_that_survives_name_narrowing() {
         let temp = tempfile::TempDir::new().unwrap();
         let adapter = JavaAdapter;
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let mut oids = Vec::new();
         let mut workspace_files = Vec::new();
         for package in ["wanted", "loser"] {
@@ -1821,7 +1862,10 @@ mod jvm_extraction_tests {
                 &format!("{package}/Sample.java"),
                 &format!("package {package}; class Sample {{}}\n"),
             );
-            let source = file.read_to_string().unwrap();
+            let source = String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap();
             let oid = oid_for(source.as_bytes());
             let state = parse_state(&adapter, &file);
             store
@@ -1960,7 +2004,7 @@ mod jvm_extraction_tests {
         );
         let state = Arc::new(parse_state(&ScalaAdapter, &file));
         let oid = oid_for(state.source.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
 
         // Commit 20f61961 recovered declarations that tree-sitter attaches to
         // malformed significant-indentation template bodies. That changed
@@ -1975,7 +2019,7 @@ mod jvm_extraction_tests {
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "scala"),
                 prior_generation,
                 &ScalaAdapter,
@@ -2012,7 +2056,7 @@ mod jvm_extraction_tests {
         // version must reuse its generation and keep the semantic state warm.
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "scala"),
                 current_generation,
                 &ScalaAdapter,
@@ -2033,6 +2077,10 @@ mod jvm_extraction_tests {
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "scala"),
                 &ScalaAdapter,
                 &file,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .expect("current-generation Scala rows should hydrate");
@@ -2057,11 +2105,17 @@ mod jvm_extraction_tests {
     fn cpp_epoch_change_hides_old_rows_without_synchronous_physical_deletion() {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(temp.path(), "Model.java", "class Model { int value; }\n");
-        let oid = oid_for(file.read_to_string().unwrap().as_bytes());
+        let oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
         // Epoch visibility is keyed by storage language independently of the parser adapter.
         let adapter = JavaAdapter;
         let state = parse_state(&adapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store.ensure_language_epoch_value("cpp", "epoch-a").unwrap();
         store
             .write_parsed_blob(
@@ -2122,16 +2176,22 @@ mod jvm_extraction_tests {
     fn repeated_epoch_string_gets_fresh_generation_without_reviving_a1_rows() {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(temp.path(), "Model.java", "class Model {}\n");
-        let oid = oid_for(file.read_to_string().unwrap().as_bytes());
+        let oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
         let state = parse_state(&JavaAdapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
 
         let a1 = store
             .ensure_language_epoch_value("java", "epoch-a")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 a1,
                 &JavaAdapter,
@@ -2167,13 +2227,19 @@ mod jvm_extraction_tests {
     fn stale_prepared_register_and_path_writes_cannot_delete_current_rows() {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(temp.path(), "Model.java", "class Model {}\n");
-        let oid = oid_for(file.read_to_string().unwrap().as_bytes());
+        let oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
         let state = Arc::new(parse_state(&JavaAdapter, &file));
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let a = store
             .ensure_language_epoch_value("java", "epoch-a")
             .unwrap();
-        let prepared = AnalyzerStore::prepare_parsed_blob(
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
             a,
             &JavaAdapter,
@@ -2185,7 +2251,7 @@ mod jvm_extraction_tests {
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 b,
                 &JavaAdapter,
@@ -2193,8 +2259,9 @@ mod jvm_extraction_tests {
             )
             .unwrap();
 
-        let (outcomes, stats) =
-            store.persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION);
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION)
+            .unwrap();
         assert_eq!(stats.failed_transaction_attempts, 1);
         assert!(outcomes[0].error.as_ref().unwrap().is_stale_generation());
         assert!(
@@ -2278,14 +2345,14 @@ mod jvm_extraction_tests {
         let file = write_file(temp.path(), "Model.java", "class Alpha {}\n");
         let oid = oid_for(b"stable-oid");
         let state_a = parse_state(&JavaAdapter, &file);
-        let writer = AnalyzerStore::open_persistent(&db).unwrap();
-        let reader = AnalyzerStore::open_persistent(&db).unwrap();
+        let writer = ConcreteAnalyzerStore::open_persistent(&db).unwrap();
+        let reader = ConcreteAnalyzerStore::open_persistent(&db).unwrap();
         let a = writer
             .ensure_language_epoch_value("java", "epoch-a")
             .unwrap();
         writer
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 a,
                 &JavaAdapter,
@@ -2297,7 +2364,7 @@ mod jvm_extraction_tests {
         let read_tx = reader_conn.transaction().unwrap();
         require_current_generation(&read_tx, "java", a).unwrap();
         let old_meta = read_blob_meta(
-            &read_tx,
+            &reader.counted_connection(&read_tx),
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
             &JavaAdapter,
             &file,
@@ -2313,7 +2380,7 @@ mod jvm_extraction_tests {
             .unwrap();
         writer
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 b,
                 &JavaAdapter,
@@ -2322,7 +2389,7 @@ mod jvm_extraction_tests {
             .unwrap();
 
         let old_units = read_unit_rows(
-            &read_tx,
+            &reader.counted_connection(&read_tx),
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
             &JavaAdapter,
             &file,
@@ -2365,13 +2432,19 @@ mod jvm_extraction_tests {
             "Many.java",
             "class A {} class B {} class C {} class D {}\n",
         );
-        let oid = oid_for(file.read_to_string().unwrap().as_bytes());
+        let oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
         let state = parse_state(&JavaAdapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let a = store.ensure_language_epoch_value("java", "a").unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 a,
                 &JavaAdapter,
@@ -2431,13 +2504,13 @@ mod jvm_extraction_tests {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(temp.path(), "Model.java", "class Model {}\n");
         let state = Arc::new(parse_state(&JavaAdapter, &file));
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         store.reset_replacement_cost_lookup_queries_for_test();
         let prepared = (0..PREPARED_BLOBS)
             .map(|index| {
                 let oid =
                     Oid::hash_object(ObjectType::Blob, format!("blob-{index}").as_bytes()).unwrap();
-                AnalyzerStore::prepare_parsed_blob(
+                ConcreteAnalyzerStore::prepare_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                     GenerationId::BOOTSTRAP,
                     &JavaAdapter,
@@ -2447,14 +2520,16 @@ mod jvm_extraction_tests {
             })
             .collect();
 
-        let (outcomes, stats) = store.persist_prepared_blobs(
-            prepared,
-            PersistBatchTargets {
-                max_blobs: 64,
-                max_rows: usize::MAX,
-                max_payload_bytes: usize::MAX,
-            },
-        );
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(
+                prepared,
+                PersistBatchTargets {
+                    max_blobs: 64,
+                    max_rows: usize::MAX,
+                    max_payload_bytes: usize::MAX,
+                },
+            )
+            .unwrap();
 
         assert_eq!(stats.transactions, 5);
         assert_eq!(stats.committed_blobs, PREPARED_BLOBS);
@@ -2476,7 +2551,7 @@ mod jvm_extraction_tests {
             write_file(temp.path(), "Replacement.java", "class Replacement {}\n");
         let old_state = parse_state(&JavaAdapter, &old_file);
         let replacement_state = Arc::new(parse_state(&JavaAdapter, &replacement_file));
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation_a = store
             .ensure_language_epoch_value("java", "replacement-query-a")
             .unwrap();
@@ -2486,7 +2561,7 @@ mod jvm_extraction_tests {
         for oid in &oids {
             store
                 .write_parsed_blob_at_generation(
-                    &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                    &brokk_bifrost_store::analyzer::store::test_blob_file(),
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(*oid, "java"),
                     generation_a,
                     &JavaAdapter,
@@ -2501,7 +2576,7 @@ mod jvm_extraction_tests {
             .iter()
             .copied()
             .map(|oid| {
-                AnalyzerStore::prepare_parsed_blob(
+                ConcreteAnalyzerStore::prepare_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                     generation_b,
                     &JavaAdapter,
@@ -2513,13 +2588,14 @@ mod jvm_extraction_tests {
 
         store.reset_replacement_cost_lookup_queries_for_test();
         store.reset_prepared_generation_lookup_queries_for_test();
-        let (outcomes, stats) =
-            store.persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION)
+            .unwrap();
 
         assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
         assert_eq!(stats.transactions, 1);
         assert_eq!(stats.committed_blobs, REPLACEMENTS);
-        let expected = AnalyzerStore::prepare_parsed_blob(
+        let expected = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oids[0], "java"),
             generation_b,
             &JavaAdapter,
@@ -2527,7 +2603,11 @@ mod jvm_extraction_tests {
         )
         .unwrap();
         let conn = store.conn.lock().expect("store mutex");
-        let expected_payload_bytes = measured_persisted_payload_bytes(&conn, &expected);
+        let expected_payload_bytes =
+            brokk_bifrost_analysis::analyzer::store::measured_prepared_payload_bytes_for_test(
+                &conn, &expected,
+            )
+            .unwrap();
         assert_eq!(
             conn.query_row(
                 "SELECT payload_bytes FROM blob_payload_costs
@@ -2560,7 +2640,7 @@ mod jvm_extraction_tests {
             "package café; class Résumé { String naïve; }\n",
         );
         let state = Arc::new(parse_state(&JavaAdapter, &file));
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation_a = store
             .ensure_language_epoch_value("java", "unicode-legacy-a")
             .unwrap();
@@ -2570,7 +2650,7 @@ mod jvm_extraction_tests {
         for oid in &oids {
             store
                 .write_parsed_blob_at_generation(
-                    &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                    &brokk_bifrost_store::analyzer::store::test_blob_file(),
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(*oid, "java"),
                     generation_a,
                     &JavaAdapter,
@@ -2578,7 +2658,7 @@ mod jvm_extraction_tests {
                 )
                 .unwrap();
         }
-        let expected = AnalyzerStore::prepare_parsed_blob(
+        let expected = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oids[0], "java"),
             generation_a,
             &JavaAdapter,
@@ -2603,7 +2683,7 @@ mod jvm_extraction_tests {
             .unwrap(),
             PersistedMutationCost {
                 logical_rows: expected.logical_rows().saturating_sub(1),
-                payload_bytes: measured_persisted_payload_bytes(&conn, &expected),
+                payload_bytes: brokk_bifrost_analysis::analyzer::store::measured_prepared_payload_bytes_for_test(&conn, &expected).unwrap(),
             },
             "SQLite length() must count UTF-8 bytes like Rust String::len"
         );
@@ -2616,7 +2696,7 @@ mod jvm_extraction_tests {
         let prepared = oids
             .iter()
             .map(|oid| {
-                AnalyzerStore::prepare_parsed_blob(
+                ConcreteAnalyzerStore::prepare_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(*oid, "java"),
                     generation_b,
                     &JavaAdapter,
@@ -2626,8 +2706,9 @@ mod jvm_extraction_tests {
             })
             .collect();
         store.reset_replacement_cost_lookup_queries_for_test();
-        let (outcomes, stats) =
-            store.persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION)
+            .unwrap();
 
         assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
         assert_eq!(stats.transactions, 1);
@@ -2646,12 +2727,12 @@ mod jvm_extraction_tests {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(temp.path(), "Model.java", "class Model {}\n");
         let state = Arc::new(parse_state(&JavaAdapter, &file));
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation_a = store
             .ensure_language_epoch_value("java", "conflicting-generation-a")
             .unwrap();
         let stale_oid = oid_for(b"conflicting stale prepared blob");
-        let stale = AnalyzerStore::prepare_parsed_blob(
+        let stale = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(stale_oid, "java"),
             generation_a,
             &JavaAdapter,
@@ -2662,7 +2743,7 @@ mod jvm_extraction_tests {
             .ensure_language_epoch_value("java", "conflicting-generation-b")
             .unwrap();
         let current_oid = oid_for(b"conflicting current prepared blob");
-        let current = AnalyzerStore::prepare_parsed_blob(
+        let current = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(current_oid, "java"),
             generation_b,
             &JavaAdapter,
@@ -2672,14 +2753,16 @@ mod jvm_extraction_tests {
 
         store.reset_replacement_cost_lookup_queries_for_test();
         store.reset_prepared_generation_lookup_queries_for_test();
-        let (outcomes, stats) = store.persist_prepared_blobs(
-            vec![current, stale],
-            PersistBatchTargets {
-                max_blobs: usize::MAX,
-                max_rows: usize::MAX,
-                max_payload_bytes: usize::MAX,
-            },
-        );
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(
+                vec![current, stale],
+                PersistBatchTargets {
+                    max_blobs: usize::MAX,
+                    max_rows: usize::MAX,
+                    max_payload_bytes: usize::MAX,
+                },
+            )
+            .unwrap();
 
         assert_eq!(stats.transactions, 1);
         assert_eq!(stats.committed_blobs, 1);
@@ -2724,13 +2807,13 @@ mod jvm_extraction_tests {
         let complete_oid = oid_for(b"complete replacement cost");
         let root_only_oid = oid_for(b"root-only replacement cost");
         let missing_oid = oid_for(b"missing replacement cost");
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("java", "mixed-replacement-costs")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(complete_oid, "java"),
                 generation,
                 &JavaAdapter,
@@ -2747,7 +2830,7 @@ mod jvm_extraction_tests {
             )
             .unwrap();
         let prepare = |oid| {
-            AnalyzerStore::prepare_parsed_blob(
+            ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 generation,
                 &JavaAdapter,
@@ -2761,7 +2844,12 @@ mod jvm_extraction_tests {
             logical_rows: complete_prepared.logical_rows(),
             // Source bytes are part of the transient insertion budget but are not
             // stored in SQLite, so physical replacement cost excludes them.
-            payload_bytes: measured_persisted_payload_bytes(&conn, &complete_prepared),
+            payload_bytes:
+                brokk_bifrost_analysis::analyzer::store::measured_prepared_payload_bytes_for_test(
+                    &conn,
+                    &complete_prepared,
+                )
+                .unwrap(),
         };
         store.reset_replacement_cost_lookup_queries_for_test();
         let requested = vec![
@@ -2848,7 +2936,7 @@ mod jvm_extraction_tests {
         let state = Arc::new(parse_state(&JavaAdapter, &file));
         let db = temp.path().join("shared-cache.db");
         let stores = (0..PRODUCERS)
-            .map(|_| Arc::new(AnalyzerStore::open_persistent(&db).unwrap()))
+            .map(|_| Arc::new(ConcreteAnalyzerStore::open_persistent(&db).unwrap()))
             .collect::<Vec<_>>();
         let writer_identity = stores[0].conn.identity();
         assert!(
@@ -2863,7 +2951,7 @@ mod jvm_extraction_tests {
         let oid = oid_for(b"shared repair source");
         let prepared = (0..PRODUCERS)
             .map(|_| {
-                AnalyzerStore::prepare_parsed_blob(
+                ConcreteAnalyzerStore::prepare_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                     generation,
                     &JavaAdapter,
@@ -2942,7 +3030,7 @@ mod jvm_extraction_tests {
         let file = write_file(temp.path(), "Model.java", "class Model {}\n");
         let state = Arc::new(parse_state(&JavaAdapter, &file));
         let make = |index| {
-            AnalyzerStore::prepare_parsed_blob(
+            ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(
                     Oid::hash_object(ObjectType::Blob, format!("blob-{index}").as_bytes()).unwrap(),
                     "java",
@@ -2956,15 +3044,17 @@ mod jvm_extraction_tests {
         let sample = make(99);
         let row_cap = sample.logical_rows().saturating_mul(2);
         let byte_cap = sample.payload_bytes().saturating_mul(2);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
-        let (_, stats) = store.persist_prepared_blobs(
-            vec![make(0), make(1), make(2)],
-            PersistBatchTargets {
-                max_blobs: 64,
-                max_rows: row_cap,
-                max_payload_bytes: byte_cap,
-            },
-        );
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        let (_, stats) = store
+            .persist_prepared_blobs(
+                vec![make(0), make(1), make(2)],
+                PersistBatchTargets {
+                    max_blobs: 64,
+                    max_rows: row_cap,
+                    max_payload_bytes: byte_cap,
+                },
+            )
+            .unwrap();
         assert_eq!(stats.transactions, 2);
         assert!(stats.peak_batch_rows <= row_cap);
         assert!(stats.peak_batch_payload_bytes <= byte_cap);
@@ -2975,8 +3065,8 @@ mod jvm_extraction_tests {
         let file = write_file(temp.path(), "Model.java", "class Model { int value; }\n");
         let state = Arc::new(parse_state(&JavaAdapter, &file));
         let oid = oid_for(b"oversized singleton");
-        let store = AnalyzerStore::open_ephemeral().unwrap();
-        let prepared = AnalyzerStore::prepare_parsed_blob(
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
             GenerationId::BOOTSTRAP,
             &JavaAdapter,
@@ -2987,14 +3077,16 @@ mod jvm_extraction_tests {
         let expected_bytes = prepared.payload_bytes();
         store.reset_parsed_blob_transaction_starts_for_test();
 
-        let (outcomes, stats) = store.persist_prepared_blobs(
-            vec![prepared],
-            PersistBatchTargets {
-                max_blobs: 1,
-                max_rows: 1,
-                max_payload_bytes: 1,
-            },
-        );
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(
+                vec![prepared],
+                PersistBatchTargets {
+                    max_blobs: 1,
+                    max_rows: 1,
+                    max_payload_bytes: 1,
+                },
+            )
+            .unwrap();
 
         assert!(outcomes[0].error.is_none());
         assert_eq!(stats.transactions, 1);
@@ -3007,6 +3099,10 @@ mod jvm_extraction_tests {
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 &JavaAdapter,
                 &file,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .expect("the complete source must publish");
@@ -3027,13 +3123,13 @@ mod jvm_extraction_tests {
         let peer_state = Arc::new(parse_state(&JavaAdapter, &peer_file));
         let replaced_oid = oid_for(b"replaced logical identity");
         let peer_oid = oid_for(b"peer logical identity");
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation_a = store
             .ensure_language_epoch_value("java", "replacement-budget-a")
             .unwrap();
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(replaced_oid, "java"),
                 generation_a,
                 &JavaAdapter,
@@ -3060,7 +3156,7 @@ mod jvm_extraction_tests {
         let generation_b = store
             .ensure_language_epoch_value("java", "replacement-budget-b")
             .unwrap();
-        let replacement = AnalyzerStore::prepare_parsed_blob(
+        let replacement = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(replaced_oid, "java"),
             generation_b,
             &JavaAdapter,
@@ -3069,7 +3165,7 @@ mod jvm_extraction_tests {
         .unwrap();
         let replacement_insert_rows = replacement.logical_rows();
         let replacement_insert_bytes = replacement.payload_bytes();
-        let peer = AnalyzerStore::prepare_parsed_blob(
+        let peer = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(peer_oid, "java"),
             generation_b,
             &JavaAdapter,
@@ -3079,14 +3175,16 @@ mod jvm_extraction_tests {
         let row_cap = replacement_insert_rows.saturating_add(peer.logical_rows());
         let byte_cap = replacement_insert_bytes.saturating_add(peer.payload_bytes());
 
-        let (outcomes, stats) = store.persist_prepared_blobs(
-            vec![replacement, peer],
-            PersistBatchTargets {
-                max_blobs: 8,
-                max_rows: row_cap,
-                max_payload_bytes: byte_cap,
-            },
-        );
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(
+                vec![replacement, peer],
+                PersistBatchTargets {
+                    max_blobs: 8,
+                    max_rows: row_cap,
+                    max_payload_bytes: byte_cap,
+                },
+            )
+            .unwrap();
 
         let replacement_outcome = outcomes
             .iter()
@@ -3141,6 +3239,14 @@ mod jvm_extraction_tests {
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(replaced_oid, "java"),
                 &JavaAdapter,
                 &replacement_file,
+                String::from_utf8(
+                    brokk_bifrost_core::contained_read::read(
+                        replacement_file.root(),
+                        replacement_file.rel_path(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap()
             .expect("replacement must be complete");
@@ -3153,7 +3259,7 @@ mod jvm_extraction_tests {
         let state = Arc::new(parse_state(&JavaAdapter, &file));
         let prepare = |text: &[u8]| {
             let oid = Oid::hash_object(ObjectType::Blob, text).unwrap();
-            let prepared = AnalyzerStore::prepare_parsed_blob(
+            let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 GenerationId::BOOTSTRAP,
                 &JavaAdapter,
@@ -3164,18 +3270,21 @@ mod jvm_extraction_tests {
         };
         let (good_a_oid, good_a) = prepare(b"good-a");
         let (bad_oid, mut bad) = prepare(b"bad");
-        bad.inject_invalid_range_for_test();
+        bad = brokk_bifrost_analysis::analyzer::store::inject_invalid_prepared_range_for_test(bad)
+            .unwrap();
         let (good_b_oid, good_b) = prepare(b"good-b");
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
 
-        let (outcomes, stats) = store.persist_prepared_blobs(
-            vec![good_a, bad, good_b],
-            PersistBatchTargets {
-                max_blobs: 64,
-                max_rows: usize::MAX,
-                max_payload_bytes: usize::MAX,
-            },
-        );
+        let (outcomes, stats) = store
+            .persist_prepared_blobs(
+                vec![good_a, bad, good_b],
+                PersistBatchTargets {
+                    max_blobs: 64,
+                    max_rows: usize::MAX,
+                    max_payload_bytes: usize::MAX,
+                },
+            )
+            .unwrap();
 
         assert!(
             store
@@ -3224,10 +3333,16 @@ mod jvm_extraction_tests {
             "src/demo/Repeat.java",
             "package demo;\nclass Repeat { int value; }\n",
         );
-        let oid = oid_for(file.read_to_string().unwrap().as_bytes());
+        let oid = oid_for(
+            String::from_utf8(
+                brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
+            )
+            .unwrap()
+            .as_bytes(),
+        );
         let adapter = JavaAdapter;
         let state = parse_state(&adapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
 
         store
             .write_parsed_blob(
@@ -3266,7 +3381,7 @@ mod jvm_extraction_tests {
 
         let dump = |file: &ProjectFile| {
             let state = parse_state(&ScalaAdapter, file);
-            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
             store
                 .write_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "scala"),
@@ -3345,7 +3460,7 @@ mod jvm_extraction_tests {
     #[test]
     fn workspace_package_fact_batch_matches_single_blob_queries() {
         let temp = tempfile::tempdir().unwrap();
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let mut oids = Vec::new();
         for (path, source) in [
             ("src/One.java", "package first.pkg; class One {}\n"),
@@ -3394,7 +3509,7 @@ mod jvm_extraction_tests {
     /// One short name, more rows than a poll interval, written across many
     /// blobs -- the shape a hot name has on a large workspace (`main` is 22k
     /// rows on the rustc tree).
-    fn store_with_repeated_short_name(blobs: usize) -> (tempfile::TempDir, AnalyzerStore) {
+    fn store_with_repeated_short_name(blobs: usize) -> (tempfile::TempDir, ConcreteAnalyzerStore) {
         let temp = tempfile::TempDir::new().unwrap();
         let file = write_file(
             temp.path(),
@@ -3403,7 +3518,7 @@ mod jvm_extraction_tests {
         );
         let adapter = JavaAdapter;
         let state = parse_state(&adapter, &file);
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let mut workspace_files = Vec::with_capacity(blobs);
         for index in 0..blobs {
             let oid = oid_for(format!("sample blob {index}").as_bytes());

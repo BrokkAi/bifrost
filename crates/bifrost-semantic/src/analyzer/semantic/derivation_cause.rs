@@ -1,6 +1,6 @@
 //! Operational classification for semantic producers.
 
-pub use brokk_bifrost_core::analyzer::derivation_cause::*;
+pub use brokk_bifrost_semantic_api::analyzer::semantic::derivation_cause::*;
 
 pub fn from_cfg_error<Node: std::fmt::Debug>(
     error: &crate::analyzer::semantic::cfg_algorithms::CfgAlgorithmError<Node>,

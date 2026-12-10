@@ -5,7 +5,7 @@ import test from "node:test";
 import { readSupportedSemanticModelSchemaVersions } from "./semantic-model-schema-versions.mjs";
 
 const MODEL_SOURCE = new URL(
-  "../../crates/bifrost-semantic/src/analyzer/semantic_model/model.rs",
+  "../../crates/bifrost-semantic-model/src/analyzer/semantic_model/model.rs",
   import.meta.url,
 );
 

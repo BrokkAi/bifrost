@@ -1,3 +1,7 @@
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus;
 use std::sync::Arc;
 
 use brokk_bifrost_analysis::analyzer::packs_document::WorkspacePacksActivation;
@@ -31,6 +35,15 @@ fn usable_incomplete_models_report_each_inactive_source_file() {
         report.clone(),
     ));
     let activation = WorkspacePacksActivation {
+        release_bundle_witness: None,
+        activation_read: SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::Partial {
+                reasons: vec![
+                    "semantic-model activation did not activate every selected pack".to_owned(),
+                ],
+            },
+        ),
         registration_evidence: Vec::new(),
         release_selection: Default::default(),
         ecosystems: Vec::new(),

@@ -789,66 +789,36 @@ impl<'store, 'input> ReverseLifecycle for JvmReverseLifecycle<'_, 'store, 'input
 impl ReverseScopedLifecycle for JvmReverseScoped<'_, '_, '_> {
     type Answer = FactResolutionAnswer;
     type Limit = std::convert::Infallible;
+    // The JVM driver runs unbounded, so each stage opens its own unbounded
+    // session, as the evaluator does.
     fn blueprint(
         &mut self,
         context: SelectedResolutionContextInputs,
     ) -> Result<ReverseBatch<SelectedFactOperationBlueprint, Self::Limit>> {
-        Ok(
-            match self
-                .operation
-                .ready
-                .collect_blueprint(context, self.cancellation)?
-            {
-                SelectedFactOperationBlueprintConstruction::Ready(blueprint) => {
-                    ReverseBatch::Ready(blueprint)
-                }
-                SelectedFactOperationBlueprintConstruction::Cancelled {
-                    cancellation_completion,
-                    ..
-                } => ReverseBatch::Cancelled {
-                    stage: ReverseCancellationStage::Blueprint,
-                    completion: cancellation_completion,
-                },
-            },
+        self.operation.ready.reverse_blueprint_in_session(
+            context,
+            self.cancellation,
+            &ResolutionSession::unbounded(),
         )
     }
     fn register(
         &mut self,
         blueprint: &SelectedFactOperationBlueprint,
     ) -> Result<ReverseBatch<(), Self::Limit>> {
-        Ok(
-            match self
-                .operation
-                .ready
-                .register_context(blueprint, self.cancellation)?
-            {
-                ContextRegistrationOutcome::Cancelled => ReverseBatch::Cancelled {
-                    stage: ReverseCancellationStage::Register,
-                    completion: cancelled_completion(),
-                },
-                _ => ReverseBatch::Ready(()),
-            },
+        self.operation.ready.reverse_register_in_session(
+            blueprint,
+            self.cancellation,
+            &ResolutionSession::unbounded(),
         )
     }
     fn locate(
         &mut self,
         locator: &SelectedSemanticLocator,
     ) -> Result<ReverseBatch<LocatedSemantics, Self::Limit>> {
-        Ok(
-            match self.operation.ready.lookup_locator(
-                &self.operation.ready.lexical_source(),
-                locator,
-                self.cancellation,
-            )? {
-                LocatedSemantic::Found(semantic) => {
-                    ReverseBatch::Ready(LocatedSemantics::Found(vec![semantic]))
-                }
-                LocatedSemantic::Missing => ReverseBatch::Ready(LocatedSemantics::Missing),
-                LocatedSemantic::Cancelled => ReverseBatch::Cancelled {
-                    stage: ReverseCancellationStage::Locator,
-                    completion: cancelled_completion(),
-                },
-            },
+        self.operation.ready.reverse_locate_in_session(
+            locator,
+            self.cancellation,
+            &ResolutionSession::unbounded(),
         )
     }
     fn with_evaluator<T>(

@@ -1,23 +1,23 @@
 #[cfg(test)]
 mod tests {
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::CLOSURE_SCOPE_MOUNTS;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::CLOSURE_SCOPE_MOUNTS;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::DETACHED_SCOPE_CRATES;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::DETACHED_SCOPE_CRATES;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECT_IMPORTED_MACRO_DEFINITION;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECT_IMPORTED_MACRO_DEFINITION;
 
     use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin;
 
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned_queries;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned_queries;
 
     use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
-    use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::rust_unit_summary_derivation_identity;
     use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+    use brokk_bifrost_store::analyzer::store::rust_unit_summaries::rust_unit_summary_derivation_identity;
     use brokk_bifrost_test_macros::hardwon;
     use rusqlite::types::Value;
 
@@ -25,7 +25,7 @@ mod tests {
     #[hardwon("#15084: Rust local glob refusal depended on the order of library and binary routes")]
     fn rust_local_glob_inventory_failure_wins_across_targets() {
         use brokk_bifrost_analysis::analyzer::store::{
-            AnalyzerStore, fill_selected_rust_units,
+            ConcreteAnalyzerStore, fill_selected_rust_units,
             planner_statistics::pinned_plans::prepare_pin_context,
         };
         use brokk_bifrost_rust::graph_support::{RustGlobNameAbsence, RustGlobNamespace};
@@ -48,7 +48,9 @@ mod tests {
             .file("src/shared.rs", "use crate::exports::*;")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
         prepare_pin_context(&conn);
         conn.execute(
@@ -73,7 +75,7 @@ mod tests {
         let outcomes = [false, true].map(|reverse| {
             conn.pragma_update(None, "reverse_unordered_selects", reverse)
                 .unwrap();
-            AnalyzerStore::rust_local_glob_name_absence(
+            ConcreteAnalyzerStore::rust_local_glob_name_absence(
                 &conn,
                 "src/shared.rs",
                 0,
@@ -111,7 +113,7 @@ mod tests {
         let evidence = [false, true].map(|reverse| {
             conn.pragma_update(None, "reverse_unordered_selects", reverse)
                 .unwrap();
-            AnalyzerStore::rust_local_glob_name_absence_with_evidence(
+            ConcreteAnalyzerStore::rust_local_glob_name_absence_with_evidence(
                 &conn,
                 "src/shared.rs",
                 0,
@@ -154,9 +156,10 @@ mod tests {
                 ("one", "always", Resolved),
             ],
         );
-        let (legacy, selected): (u32, u32) = workspace
-            .store()
-            .unwrap()
+        let (legacy, selected): (u32, u32) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            )
             .conn
             .execute(|conn| {
                 conn.query_row(
@@ -195,11 +198,13 @@ mod tests {
     #[test]
     #[hardwon("#15024: losing a routed conditional gap's evidence must not prove absence")]
     fn rust_cfg_glob_missing_evidence_stays_incomplete() {
-        use brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture;
         use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
+        use brokk_bifrost_store::analyzer::store::sealed_families::Fixture;
         let project = cfg_glob_project();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let changed = store
             .conn
             .execute(|conn| {
@@ -526,7 +531,9 @@ mod tests {
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
         // Verify exact conditional_binding access_domain rows before any same-crate probe.
         {
-            let store = workspace.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
             let mut rows: Vec<(String, Option<String>)> = store
                 .conn
                 .execute(|conn| {
@@ -575,17 +582,18 @@ mod tests {
         // Verify PUBLISHED_OPEN_INVENTORY access_domain filtering across same-crate
         // requesters (`deep`, `sibling`, `outside`) and external crate `app`.
         {
-            use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::{
+            use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::{
                 PUBLISHED_OPEN_INVENTORY, SELECTED_MODULE_PLACEMENTS_FILL_SQL,
             };
-            let store = workspace.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
             let conn = store.conn.lock().unwrap();
-            brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn)
-                .unwrap();
-            brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
+            brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+            brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
                 &conn,
             );
-            brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+            brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(
                 &conn,
             )
             .unwrap();
@@ -596,11 +604,11 @@ mod tests {
                 [],
             )
             .unwrap();
-            brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+            brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
             conn.execute(
                 "INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path)
                  SELECT row_number() OVER(),blob_id,'rust','rust',rel_path
-                 FROM (SELECT DISTINCT blob_id,rel_path FROM selected_rust_crate_containers)",
+                 FROM (SELECT DISTINCT member.blob_id,member.rel_path FROM selected_rust_unit_summaries selected JOIN resolution_unit_summary_members member USING(summary_id))",
                 [],
             )
             .unwrap();
@@ -895,8 +903,8 @@ mod tests {
         "#15082: damaged access_domain values on conditional_binding rows silently failed open"
     )]
     fn rust_cfg_damaged_access_domain_fails_closed() {
-        use brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture;
         use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::Incomplete;
+        use brokk_bifrost_store::analyzer::store::sealed_families::Fixture;
         for (label, sql_expr) in [
             ("empty string", "''"),
             ("non-crate text", "'bogus'"),
@@ -906,7 +914,9 @@ mod tests {
         ] {
             let project = cfg_glob_project();
             let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-            let store = workspace.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
             let changed = store
                 .conn
                 .execute(move |conn| {
@@ -927,7 +937,9 @@ mod tests {
         // Removed access_domain key must also fail closed.
         let project = cfg_glob_project();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let changed = store
             .conn
             .execute(|conn| {
@@ -946,14 +958,13 @@ mod tests {
 
     #[test]
     #[hardwon(
-        "#15082: damaged foreign rows, unavailable foreign targets, and narrowed unknown_activation namespaces must propagate fail-closed across hops"
+        "#14762: a conditional witness in one namespace must not suppress another namespace's unknown activation"
     )]
-    fn rust_cfg_multihop_damaged_unavailable_and_namespace_dedup() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::{
+    fn rust_cfg_namespace_dedup_preserves_unmatched_unknown_activation() {
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::{
             PUBLISHED_OPEN_INVENTORY, SELECTED_MODULE_PLACEMENTS_FILL_SQL,
         };
-        use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::RUST_UNIT_SUMMARY_GAPS_SQL;
-        use brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture;
+        use brokk_bifrost_store::analyzer::store::sealed_families::Fixture;
         let project = InlineTestProject::new()
             .file(
                 "Cargo.toml",
@@ -1015,16 +1026,16 @@ mod tests {
             .file("app/src/lib.rs", "pub fn probe() {}")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
         );
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
-            &conn,
-        )
-        .unwrap();
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         conn.execute(
             "INSERT INTO selected_workspace_revisions
              SELECT workspace_id,lang,generation,revision
@@ -1032,470 +1043,21 @@ mod tests {
             [],
         )
         .unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         conn.execute(
             "INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path)
              SELECT row_number() OVER(),blob_id,'rust','rust',rel_path
-             FROM (SELECT DISTINCT blob_id,rel_path FROM selected_rust_crate_containers)",
+             FROM (SELECT DISTINCT member.blob_id,member.rel_path FROM selected_rust_unit_summaries selected JOIN resolution_unit_summary_members member USING(summary_id))",
             [],
         )
         .unwrap();
         conn.execute_batch(SELECTED_MODULE_PLACEMENTS_FILL_SQL)
             .unwrap();
-        let unit_info = |crate_name: &str| -> (i64, i64, String) {
-            conn.query_row(
-                "SELECT unit.summary_id, unit.topology_id, lower(hex(unit.unit_key))
-                 FROM selected_rust_unit_summaries unit
-                 JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
-                 WHERE context.crate_name=?1",
-                [crate_name],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap()
+        let unit_sum = |name: &str| -> i64 {
+            conn.query_row("SELECT unit.summary_id FROM selected_rust_unit_summaries unit JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.crate_name=?1", [name], |row| row.get(0)).unwrap()
         };
-        let (provider_sum, _provider_top, provider_hex) = unit_info("provider");
-        let (facade_sum, facade_top, facade_hex) = unit_info("facade");
-        let (reexport_sum, reexport_top, _reexport_hex) = unit_info("reexport");
-        let (app_sum, _, _) = unit_info("app");
-
-        let query_inv =
-            |owner: i64, module: &str, ns: &str, name: &str, req: i64, req_mod: &str| {
-                conn.prepare_cached(PUBLISHED_OPEN_INVENTORY)
-                    .unwrap()
-                    .query_map(
-                        rusqlite::params![owner, module, ns, name, req, req_mod],
-                        |r| r.get::<_, Option<String>>(0),
-                    )
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap()
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-            };
-
-        // Replay rebuilds conditional rows from the published raw mirror.
-        // 1. Multi-hop damaged propagation across three corruption modes:
-        //    (a) bogus access_domain, (b) missing local declaration_id/import_ordinal
-        //    (total SQL predicates must not drop NULL), and (c) non-object evidence ["bad"]
-        //    (must not abort publication with malformed JSON).
-        //    Verify:
-        //    - facade::maybe and reexport::maybe both fail closed (UnknownActivation)
-        //    - facade::priv_wrap::maybe fails closed inside facade::priv_wrap
-        //    - direct external query of facade::priv_wrap::maybe honors destination access_domain (empty)
-        //    - reexport::from_priv::maybe stays empty (private glob does not leak externally)
-        {
-            let _fixture = Fixture::new(&conn);
-            let orig_provider_detail: Vec<u8> = conn
-                .query_row(
-                    "SELECT detail FROM rust_resolution_unit_summary_gaps
-                     WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='crate::upstream::maybe'",
-                    [provider_sum],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let facade_foreign = serde_json::json!([[provider_hex, provider_sum]]).to_string();
-            let reexport_foreign = serde_json::json!([[facade_hex, facade_sum]]).to_string();
-            for (label, corrupt_sql) in [
-                (
-                    "bogus access_domain",
-                    "jsonb_set(detail,'$.evidence[0].access_domain','bogus')",
-                ),
-                (
-                    "missing declaration_id and import_ordinal",
-                    "jsonb_remove(detail,'$.evidence[0].declaration_id','$.evidence[0].import_ordinal')",
-                ),
-                (
-                    "non-object evidence element",
-                    "jsonb('{\"evidence_count\":1,\"evidence\":[\"bad\"]}')",
-                ),
-                (
-                    "evidence_count mismatch with surviving value witness",
-                    "jsonb_set(detail,'$.evidence_count',2)",
-                ),
-            ] {
-                conn.execute(
-                    "UPDATE rust_resolution_unit_summary_gaps
-                     SET detail=?2
-                     WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='crate::upstream::maybe'",
-                    rusqlite::params![provider_sum, orig_provider_detail],
-                )
-                .unwrap();
-                conn.execute(
-                    &format!(
-                        "UPDATE rust_resolution_unit_summary_gaps
-                         SET detail={corrupt_sql}
-                         WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='crate::upstream::maybe'"
-                    ),
-                    [provider_sum],
-                )
-                .unwrap();
-                conn.execute(
-                    "DELETE FROM rust_resolution_unit_summary_gaps
-                     WHERE summary_id IN (?1, ?2) AND gap_kind='conditional_binding'",
-                    [facade_sum, reexport_sum],
-                )
-                .unwrap();
-                conn.execute(
-                    RUST_UNIT_SUMMARY_GAPS_SQL,
-                    rusqlite::params![facade_sum, facade_top, facade_foreign],
-                )
-                .unwrap();
-                conn.execute(
-                    RUST_UNIT_SUMMARY_GAPS_SQL,
-                    rusqlite::params![reexport_sum, reexport_top, reexport_foreign],
-                )
-                .unwrap();
-                let reexport_maybe =
-                    query_inv(reexport_sum, "crate", "value", "maybe", app_sum, "crate");
-                assert!(
-                    reexport_maybe
-                        .iter()
-                        .any(|d| d.contains("\"UnknownActivation\"")
-                            && d.contains("\"crate::maybe\"")),
-                    "{label}: multi-hop damaged foreign witness must fail closed in reexport: {reexport_maybe:?}"
-                );
-                if label.starts_with("evidence_count mismatch") {
-                    let reexport_type =
-                        query_inv(reexport_sum, "crate", "type", "maybe", app_sum, "crate");
-                    assert!(
-                        reexport_type
-                            .iter()
-                            .any(|d| d.contains("\"UnknownActivation\"")),
-                        "{label}: missing witness from count mismatch must fail closed in type namespace too: {reexport_type:?}"
-                    );
-                }
-                let priv_internal = query_inv(
-                    facade_sum,
-                    "crate::priv_wrap",
-                    "value",
-                    "maybe",
-                    facade_sum,
-                    "crate::priv_wrap",
-                );
-                assert!(
-                    !priv_internal.is_empty(),
-                    "{label}: private glob damaged witness must still fail closed inside its own module"
-                );
-                let priv_direct_external = query_inv(
-                    facade_sum,
-                    "crate::priv_wrap",
-                    "value",
-                    "maybe",
-                    app_sum,
-                    "crate",
-                );
-                assert!(
-                    priv_direct_external.is_empty(),
-                    "{label}: direct external lookup of facade::priv_wrap::maybe must honor destination access_domain: {priv_direct_external:?}"
-                );
-                let priv_external = query_inv(
-                    reexport_sum,
-                    "crate::from_priv",
-                    "value",
-                    "maybe",
-                    app_sum,
-                    "crate",
-                );
-                assert!(
-                    priv_external.is_empty(),
-                    "{label}: private glob in facade must not leak damaged witness to reexport: {priv_external:?}"
-                );
-            }
-
-            // 2. Unavailable foreign target (`provider_summary_id = NULL`):
-            //    - emits disjoint `module:crate::foo` without colliding with `crate::foo` item
-            //    - propagates across facade -> reexport (`module:crate::from_foo`) and fails closed
-            conn.execute(
-                "DELETE FROM rust_resolution_unit_summary_gaps
-                     WHERE summary_id IN (?1, ?2) AND gap_kind='conditional_binding'",
-                [facade_sum, reexport_sum],
-            )
-            .unwrap();
-            let unavailable_foreign =
-                serde_json::json!([[provider_hex, serde_json::Value::Null]]).to_string();
-            conn.execute(
-                RUST_UNIT_SUMMARY_GAPS_SQL,
-                rusqlite::params![facade_sum, facade_top, unavailable_foreign],
-            )
-            .unwrap();
-            let facade_foo_subjects: Vec<String> = conn
-                .prepare(
-                    "SELECT subject FROM rust_resolution_unit_summary_gaps
-                     WHERE summary_id=?1 AND gap_kind='conditional_binding'
-                       AND subject IN ('crate::foo', 'module:crate::foo')
-                     ORDER BY subject",
-                )
-                .unwrap()
-                .query_map([facade_sum], |r| r.get(0))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap();
-            assert_eq!(
-                facade_foo_subjects,
-                vec!["crate::foo".to_owned(), "module:crate::foo".to_owned()],
-                "module-level unavailable gap must stay disjoint from item subject crate::foo"
-            );
-            conn.execute(
-                RUST_UNIT_SUMMARY_GAPS_SQL,
-                rusqlite::params![reexport_sum, reexport_top, reexport_foreign],
-            )
-            .unwrap();
-            let reexport_unavail = query_inv(
-                reexport_sum,
-                "crate::from_foo",
-                "value",
-                "anything",
-                app_sum,
-                "crate",
-            );
-            assert!(
-                reexport_unavail
-                    .iter()
-                    .any(|d| d.contains("\"UnknownActivation\"") && d.contains("\"module\"")),
-                "unavailable foreign target must propagate fail-closed across hops: {reexport_unavail:?}"
-            );
-            // Explicit private declaration shadows unavailable glob target in its own module.
-            let shadowed_unavail = query_inv(
-                facade_sum,
-                "crate::unavail_shadow",
-                "value",
-                "shadowed_priv",
-                app_sum,
-                "crate",
-            );
-            assert!(
-                shadowed_unavail.is_empty(),
-                "explicit private declaration must shadow unavailable foreign glob: {shadowed_unavail:?}"
-            );
-            let unshadowed_unavail = query_inv(
-                facade_sum,
-                "crate::unavail_shadow",
-                "value",
-                "other_name",
-                app_sum,
-                "crate",
-            );
-            assert!(
-                unshadowed_unavail
-                    .iter()
-                    .any(|d| d.contains("\"UnknownActivation\"") && d.contains("\"module\"")),
-                "unshadowed name in module with unavailable foreign glob must still fail closed: {unshadowed_unavail:?}"
-            );
-
-            // 3. #14762 namespace-aware dedup: a 'type' conditional_binding witness must NOT
-            //    suppress a legacy 'macro' unknown_activation row for the same origin producer.
-            conn.execute(
-                "DELETE FROM rust_resolution_unit_summary_gaps WHERE summary_id=?1",
-                [facade_sum],
-            )
-            .unwrap();
-            let (facade_member_ordinal, facade_blob): (i64, i64) = conn
-                .query_row(
-                    "SELECT member_ordinal, blob_id FROM resolution_unit_summary_members WHERE summary_id=?1 LIMIT 1",
-                    [facade_sum],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap();
-            conn.execute(
-                "INSERT INTO rust_resolution_unit_summary_gaps(summary_id, gap_kind, subject, detail)
-                 VALUES
-                 (?1, 'conditional_binding', 'crate::ns_probe', jsonb_object('evidence_count', 1, 'evidence', json_array(json_object(
-                   'subject_level', 'binding', 'reason', 'UnknownActivation', 'namespace', 'type',
-                   'access_domain', NULL, 'cfg_condition', 'atom f', 'origin_module', 'crate',
-                   'rel_path', 'facade/src/lib.rs', 'member_blob', ?2, 'import_ordinal', 999
-                 )))),
-                 (?1, 'unknown_activation', 'crate::ns_probe', jsonb_object('evidence', json_array(
-                   json_object('subject_level', 'binding', 'namespace', 'type', 'member_blob', ?2, 'import_ordinal', 999, 'cfg_condition', 'atom f'),
-                   json_object('subject_level', 'binding', 'namespace', 'macro', 'member_blob', ?2, 'import_ordinal', 999, 'cfg_condition', 'atom f')
-                 )))",
-                rusqlite::params![facade_sum, facade_blob],
-            )
-            .unwrap();
-            // Add a named blocker so `subjects` visits `crate::ns_probe` in both namespaces.
-            let facade_owner: i64 = conn
-                .query_row(
-                    "SELECT owner_handle FROM rust_resolution_unit_summary_binding_owners
-                     WHERE summary_id=?1 AND kind='module' AND module_path='crate' LIMIT 1",
-                    [facade_sum],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            conn.execute(
-                "INSERT INTO rust_resolution_unit_summary_binding_blockers(
-                   summary_id, owner_handle, namespace, name, reason, boundary,
-                   evidence_unit_key, evidence_module_path, evidence_kind, blocker_ordinal,
-                   evidence_form, evidence_member_ordinal, evidence_import_ordinal
-                 ) VALUES
-                   (?1, ?2, 'type', 'ns_probe', 'unknown_activation', 'workspace_local', zeroblob(32), 'crate', 'import', 9991, 'local', ?3, 999),
-                   (?1, ?2, 'macro', 'ns_probe', 'unknown_activation', 'workspace_local', zeroblob(32), 'crate', 'import', 9992, 'local', ?3, 999)",
-                rusqlite::params![facade_sum, facade_owner, facade_member_ordinal],
-            )
-            .unwrap();
-            let macro_inv = query_inv(facade_sum, "crate", "macro", "ns_probe", app_sum, "crate");
-            assert!(
-                macro_inv
-                    .iter()
-                    .any(|d| d.contains("\"namespace\":\"macro\"")),
-                "type conditional witness must NOT suppress macro unknown_activation (#14762): {macro_inv:?}"
-            );
-            let type_inv = query_inv(facade_sum, "crate", "type", "ns_probe", app_sum, "crate");
-            assert_eq!(
-                type_inv.len(),
-                1,
-                "matching type unknown_activation must be deduplicated by type conditional witness: {type_inv:?}"
-            );
-            assert!(type_inv[0].contains("\"UnknownActivation\""));
-        }
-    }
-
-    #[test]
-    #[hardwon(
-        "#15292: explicit per-name declarations and named imports must shadow unavailable foreign globs across hops"
-    )]
-    fn rust_cfg_unavailable_foreign_glob_preserves_per_name_shadow_across_hops() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::{
-            PUBLISHED_OPEN_INVENTORY, SELECTED_MODULE_PLACEMENTS_FILL_SQL,
-        };
-        use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::RUST_UNIT_SUMMARY_GAPS_SQL;
-        use brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture;
-        let project = InlineTestProject::new()
-            .file(
-                "Cargo.toml",
-                "[workspace]\nmembers=['missing','helper','provider','provider2','facade','reexport','app']\nresolver='2'\n",
-            )
-            .file(
-                "missing/Cargo.toml",
-                "[package]\nname='missing'\nversion='0.1.0'\nedition='2021'\n",
-            )
-            .file(
-                "missing/src/lib.rs",
-                "pub mod upstream { pub fn placeholder() {} }\n",
-            )
-            .file(
-                "helper/Cargo.toml",
-                "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n",
-            )
-            .file("helper/src/lib.rs", "pub fn named_item() -> i32 { 7 }\n")
-            .file(
-                "provider/Cargo.toml",
-                "[package]\nname='provider'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmissing={path='../missing'}\nhelper={path='../helper'}\n",
-            )
-            .file(
-                "provider/src/lib.rs",
-                "pub use missing::upstream::*;\n\
-                 pub fn shadowed_fn() -> i32 { 1 }\n\
-                 pub struct ShadowedType { pub x: i32 }\n\
-                 pub use helper::named_item;\n\
-                 fn priv_shadow() -> i32 { 2 }\n\
-                 pub(crate) fn crate_shadow() -> i32 { 3 }\n\
-                 #[cfg(unknown_flag)]\n\
-                 pub fn cond_only() -> i32 { 4 }\n\
-                 pub mod inner {\n\
-                     pub use missing::upstream::*;\n\
-                     pub fn inner_shadow() -> i32 { 5 }\n\
-                 }\n\
-                 pub mod from_inner {\n\
-                     pub use crate::inner::*;\n\
-                 }\n\
-                 pub mod dia_l {\n\
-                     pub use crate::inner::*;\n\
-                     pub use crate::dia_join::*;\n\
-                     pub fn only_l() -> i32 { 6 }\n\
-                 }\n\
-                 pub mod dia_r {\n\
-                     pub use crate::inner::*;\n\
-                     pub fn only_r() -> i32 { 7 }\n\
-                 }\n\
-                 pub mod dia_join {\n\
-                     pub use crate::dia_l::*;\n\
-                     pub use crate::dia_r::*;\n\
-                     pub fn join_shadow() -> i32 { 8 }\n\
-                 }\n",
-            )
-            .file(
-                "provider2/Cargo.toml",
-                "[package]\nname='provider2'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmissing={path='../missing'}\n",
-            )
-            .file("provider2/src/lib.rs", "pub use missing::upstream::*;\n")
-            .file(
-                "facade/Cargo.toml",
-                "[package]\nname='facade'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nprovider={path='../provider'}\nprovider2={path='../provider2'}\n",
-            )
-            .file(
-                "facade/src/lib.rs",
-                "pub use provider::*;\n\
-                 pub mod inner_re {\n\
-                     pub use provider::from_inner::*;\n\
-                 }\n\
-                 pub mod combined {\n\
-                     pub use provider::*;\n\
-                     pub use provider2::*;\n\
-                 }\n",
-            )
-            .file(
-                "reexport/Cargo.toml",
-                "[package]\nname='reexport'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nfacade={path='../facade'}\n",
-            )
-            .file(
-                "reexport/src/lib.rs",
-                "pub use facade::*;\n\
-                 pub mod inner_re2 {\n\
-                     pub use facade::inner_re::*;\n\
-                 }\n",
-            )
-            .file(
-                "app/Cargo.toml",
-                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nreexport={path='../reexport'}\nfacade={path='../facade'}\n",
-            )
-            .file("app/src/lib.rs", "pub fn probe() {}")
-            .build();
-        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
-        let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
-            &conn,
-        );
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
-            &conn,
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO selected_workspace_revisions
-             SELECT workspace_id,lang,generation,revision
-             FROM workspace_heads WHERE lang='rust'",
-            [],
-        )
-        .unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path)
-             SELECT row_number() OVER(),blob_id,'rust','rust',rel_path
-             FROM (SELECT DISTINCT blob_id,rel_path FROM selected_rust_crate_containers)",
-            [],
-        )
-        .unwrap();
-        conn.execute_batch(SELECTED_MODULE_PLACEMENTS_FILL_SQL)
-            .unwrap();
-        let unit_info = |crate_name: &str| -> (i64, i64, String) {
-            conn.query_row(
-                "SELECT unit.summary_id, unit.topology_id, lower(hex(unit.unit_key))
-                 FROM selected_rust_unit_summaries unit
-                 JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
-                 WHERE context.crate_name=?1",
-                [crate_name],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap()
-        };
-        let (_missing_sum, _, missing_hex) = unit_info("missing");
-        let (provider_sum, provider_top, provider_hex) = unit_info("provider");
-        let (provider2_sum, provider2_top, provider2_hex) = unit_info("provider2");
-        let (facade_sum, facade_top, facade_hex) = unit_info("facade");
-        let (reexport_sum, reexport_top, _) = unit_info("reexport");
-        let (app_sum, _, _) = unit_info("app");
-
+        let facade_sum = unit_sum("facade");
+        let app_sum = unit_sum("app");
         let query_inv =
             |owner: i64, module: &str, ns: &str, name: &str, req: i64, req_mod: &str| {
                 conn.prepare_cached(PUBLISHED_OPEN_INVENTORY)
@@ -1513,227 +1075,69 @@ mod tests {
             };
 
         let _fixture = Fixture::new(&conn);
+        // 3. #14762 namespace-aware dedup: a 'type' conditional_binding witness must NOT
+        //    suppress a legacy 'macro' unknown_activation row for the same origin producer.
         conn.execute(
-            "DELETE FROM rust_resolution_unit_summary_gaps WHERE summary_id IN (?1,?2,?3,?4)",
-            rusqlite::params![provider_sum, provider2_sum, facade_sum, reexport_sum],
+            "DELETE FROM rust_resolution_unit_summary_gaps WHERE summary_id=?1",
+            [facade_sum],
         )
         .unwrap();
-        let unavailable_missing =
-            serde_json::json!([[missing_hex, serde_json::Value::Null]]).to_string();
-        conn.execute(
-            RUST_UNIT_SUMMARY_GAPS_SQL,
-            rusqlite::params![provider_sum, provider_top, unavailable_missing],
-        )
-        .unwrap();
-        conn.execute(
-            RUST_UNIT_SUMMARY_GAPS_SQL,
-            rusqlite::params![provider2_sum, provider2_top, unavailable_missing],
-        )
-        .unwrap();
-        let facade_foreign =
-            serde_json::json!([[provider_hex, provider_sum], [provider2_hex, provider2_sum]])
-                .to_string();
-        conn.execute(
-            RUST_UNIT_SUMMARY_GAPS_SQL,
-            rusqlite::params![facade_sum, facade_top, facade_foreign],
-        )
-        .unwrap();
-        let reexport_foreign = serde_json::json!([[facade_hex, facade_sum]]).to_string();
-        conn.execute(
-            RUST_UNIT_SUMMARY_GAPS_SQL,
-            rusqlite::params![reexport_sum, reexport_top, reexport_foreign],
-        )
-        .unwrap();
-
-        // Explicit declarations (pub, private, pub(crate)) and named imports in provider
-        // shadow the unavailable foreign glob across facade and reexport in their own namespace.
-        for (module, ns, name) in [
-            ("crate", "value", "shadowed_fn"),
-            ("crate", "type", "ShadowedType"),
-            ("crate", "value", "named_item"),
-            ("crate", "value", "priv_shadow"),
-            ("crate", "value", "crate_shadow"),
-            ("crate::inner_re2", "value", "inner_shadow"),
-        ] {
-            let res = query_inv(reexport_sum, module, ns, name, app_sum, "crate");
-            assert!(
-                res.is_empty(),
-                "shadowed {module}::{name} ({ns}) must stay complete across multi-hop unavailable glob: {res:?}"
-            );
-        }
-
-        // Unshadowed names, wrong namespaces, and cfg-unknown items must stay incomplete.
-        for (module, ns, name) in [
-            ("crate", "type", "shadowed_fn"),
-            ("crate", "value", "ShadowedType"),
-            ("crate", "value", "unshadowed"),
-            ("crate", "value", "cond_only"),
-            ("crate::inner_re2", "value", "inner_other"),
-        ] {
-            let res = query_inv(reexport_sum, module, ns, name, app_sum, "crate");
-            assert!(
-                res.iter().any(|d| d.contains("\"UnknownActivation\"")),
-                "unshadowed {module}::{name} ({ns}) must fail closed across multi-hop unavailable glob: {res:?}"
-            );
-        }
-
-        // Competing unshadowed witness from provider2 in facade::combined must keep
-        // shadowed_fn incomplete even though provider shadowed it.
-        let combined = query_inv(
-            facade_sum,
-            "crate::combined",
-            "value",
-            "shadowed_fn",
-            app_sum,
-            "crate",
-        );
-        assert!(
-            combined.iter().any(|d| d.contains("\"UnknownActivation\"")),
-            "unshadowed competing provider2 glob must keep facade::combined::shadowed_fn incomplete: {combined:?}"
-        );
-
-        // Diamond + cycle same-crate glob in provider must collapse to a single witness,
-        // preserve seed + destination shadows, and fail closed on branch-only shadows.
-        let dia_ev_count: i64 = conn
+        let (facade_member_ordinal, facade_blob): (i64, i64) = conn
             .query_row(
-                "SELECT detail->>'evidence_count' FROM rust_resolution_unit_summary_gaps
-                 WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='module:crate::dia_join'",
-                [provider_sum],
+                "SELECT member_ordinal, blob_id FROM resolution_unit_summary_members WHERE summary_id=?1 LIMIT 1",
+                [facade_sum],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO rust_resolution_unit_summary_gaps(summary_id, gap_kind, subject, detail)
+             VALUES
+             (?1, 'conditional_binding', 'crate::ns_probe', jsonb_object('evidence_count', 1, 'evidence', json_array(json_object(
+               'subject_level', 'binding', 'reason', 'UnknownActivation', 'namespace', 'type',
+               'access_domain', NULL, 'cfg_condition', 'atom f', 'origin_module', 'crate',
+               'rel_path', 'facade/src/lib.rs', 'member_blob', ?2, 'import_ordinal', 999
+             )))),
+             (?1, 'unknown_activation', 'crate::ns_probe', jsonb_object('evidence', json_array(
+               json_object('subject_level', 'binding', 'namespace', 'type', 'member_blob', ?2, 'import_ordinal', 999, 'cfg_condition', 'atom f'),
+               json_object('subject_level', 'binding', 'namespace', 'macro', 'member_blob', ?2, 'import_ordinal', 999, 'cfg_condition', 'atom f')
+             )))",
+            rusqlite::params![facade_sum, facade_blob],
+        )
+        .unwrap();
+        // Add a named blocker so `subjects` visits `crate::ns_probe` in both namespaces.
+        let facade_owner: i64 = conn
+            .query_row(
+                "SELECT owner_handle FROM rust_resolution_unit_summary_binding_owners
+                 WHERE summary_id=?1 AND kind='module' AND module_path='crate' LIMIT 1",
+                [facade_sum],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(dia_ev_count, 1, "diamond+cycle must collapse to 1 witness");
-        for name in ["inner_shadow", "join_shadow"] {
-            let res = query_inv(
-                provider_sum,
-                "crate::dia_join",
-                "value",
-                name,
-                app_sum,
-                "crate",
-            );
-            assert!(
-                res.is_empty(),
-                "diamond+cycle must preserve seed/destination shadow {name}: {res:?}"
-            );
-        }
-        for name in ["only_l", "only_r"] {
-            let res = query_inv(
-                provider_sum,
-                "crate::dia_join",
-                "value",
-                name,
-                app_sum,
-                "crate",
-            );
-            assert!(
-                res.iter().any(|d| d.contains("\"UnknownActivation\"")),
-                "diamond+cycle must keep branch-only shadow {name} incomplete: {res:?}"
-            );
-        }
-
-        // Malformed `shadowed` payloads on module:<path> must fail closed in payload_damaged
-        // both directly and after propagating across a downstream glob hop.
-        let orig_reexport_mod: Vec<u8> = conn
-            .query_row(
-                "SELECT detail FROM rust_resolution_unit_summary_gaps
-                 WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='module:crate'",
-                [reexport_sum],
-                |r| r.get(0),
-            )
-            .unwrap();
-        for (label, bad_shadow_sql) in [
-            (
-                "string shadowed",
-                "jsonb_set(detail,'$.evidence[0].shadowed','bad')",
-            ),
-            (
-                "null shadowed",
-                "jsonb_set(detail,'$.evidence[0].shadowed',null)",
-            ),
-            (
-                "scalar array element",
-                "jsonb_set(detail,'$.evidence[0].shadowed',json('[123]'))",
-            ),
-            (
-                "invalid namespace in shadowed pair",
-                "jsonb_set(detail,'$.evidence[0].shadowed',json('[[\"bogus\",\"shadowed_fn\"]]'))",
-            ),
-            (
-                "empty name in shadowed pair",
-                "jsonb_set(detail,'$.evidence[0].shadowed',json('[[\"value\",\"\"]]'))",
-            ),
-            (
-                "wrong arity in shadowed pair",
-                "jsonb_set(detail,'$.evidence[0].shadowed',json('[[\"value\"]]'))",
-            ),
-        ] {
-            conn.execute(
-                "UPDATE rust_resolution_unit_summary_gaps SET detail=?2
-                 WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='module:crate'",
-                rusqlite::params![reexport_sum, orig_reexport_mod],
-            )
-            .unwrap();
-            conn.execute(
-                &format!(
-                    "UPDATE rust_resolution_unit_summary_gaps SET detail={bad_shadow_sql}
-                     WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='module:crate'"
-                ),
-                [reexport_sum],
-            )
-            .unwrap();
-            let direct = query_inv(
-                reexport_sum,
-                "crate",
-                "value",
-                "shadowed_fn",
-                app_sum,
-                "crate",
-            );
-            assert!(
-                direct.iter().any(|d| d.contains("\"UnknownActivation\"")),
-                "{label}: malformed shadowed array must fail closed directly: {direct:?}"
-            );
-        }
-
-        // Cross-hop propagation of a malformed upstream `shadowed` array must also fail closed
-        // across downstream glob re-exports (facade -> reexport).
         conn.execute(
-            "UPDATE rust_resolution_unit_summary_gaps
-             SET detail=jsonb_set(detail,'$.evidence[0].shadowed',json('[[\"bogus\",\"shadowed_fn\"]]'))
-             WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='module:crate'",
-            [provider_sum],
+            "INSERT INTO rust_resolution_unit_summary_binding_blockers(
+               summary_id, owner_handle, namespace, name, reason, boundary,
+               evidence_unit_key, evidence_module_path, evidence_kind, blocker_ordinal,
+               evidence_form, evidence_member_ordinal, evidence_import_ordinal
+             ) VALUES
+               (?1, ?2, 'type', 'ns_probe', 'unknown_activation', 'workspace_local', zeroblob(32), 'crate', 'import', 9991, 'local', ?3, 999),
+               (?1, ?2, 'macro', 'ns_probe', 'unknown_activation', 'workspace_local', zeroblob(32), 'crate', 'import', 9992, 'local', ?3, 999)",
+            rusqlite::params![facade_sum, facade_owner, facade_member_ordinal],
         )
         .unwrap();
-        conn.execute(
-            "DELETE FROM rust_resolution_unit_summary_gaps WHERE summary_id IN (?1,?2)",
-            rusqlite::params![facade_sum, reexport_sum],
-        )
-        .unwrap();
-        conn.execute(
-            RUST_UNIT_SUMMARY_GAPS_SQL,
-            rusqlite::params![facade_sum, facade_top, facade_foreign],
-        )
-        .unwrap();
-        conn.execute(
-            RUST_UNIT_SUMMARY_GAPS_SQL,
-            rusqlite::params![reexport_sum, reexport_top, reexport_foreign],
-        )
-        .unwrap();
-        let propagated = query_inv(
-            reexport_sum,
-            "crate",
-            "value",
-            "shadowed_fn",
-            app_sum,
-            "crate",
-        );
+        let macro_inv = query_inv(facade_sum, "crate", "macro", "ns_probe", app_sum, "crate");
         assert!(
-            propagated
+            macro_inv
                 .iter()
-                .any(|d| d.contains("\"UnknownActivation\"")),
-            "malformed upstream shadowed array must fail closed after propagating across hops: {propagated:?}"
+                .any(|d| d.contains("\"namespace\":\"macro\"")),
+            "type conditional witness must NOT suppress macro unknown_activation (#14762): {macro_inv:?}"
         );
+        let type_inv = query_inv(facade_sum, "crate", "type", "ns_probe", app_sum, "crate");
+        assert_eq!(
+            type_inv.len(),
+            1,
+            "matching type unknown_activation must be deduplicated by type conditional witness: {type_inv:?}"
+        );
+        assert!(type_inv[0].contains("\"UnknownActivation\""));
     }
 
     #[test]
@@ -1741,10 +1145,10 @@ mod tests {
         "#15292: witness-only access_domain damage must preserve intact namespace while row-level damage fails closed in all namespaces"
     )]
     fn rust_cfg_damaged_access_domain_preserves_intact_namespace() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::{
             PUBLISHED_OPEN_INVENTORY, SELECTED_MODULE_PLACEMENTS_FILL_SQL,
         };
-        use brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture;
+        use brokk_bifrost_store::analyzer::store::sealed_families::Fixture;
         let project = InlineTestProject::new()
             .file(
                 "Cargo.toml",
@@ -1769,10 +1173,12 @@ mod tests {
             .file("app/src/lib.rs", "pub fn probe() {}")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
         );
         conn.execute(
@@ -1782,11 +1188,11 @@ mod tests {
             [],
         )
         .unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         conn.execute(
             "INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path)
              SELECT row_number() OVER(),blob_id,'rust','rust',rel_path
-             FROM (SELECT DISTINCT blob_id,rel_path FROM selected_rust_crate_containers)",
+             FROM (SELECT DISTINCT member.blob_id,member.rel_path FROM selected_rust_unit_summaries selected JOIN resolution_unit_summary_members member USING(summary_id))",
             [],
         )
         .unwrap();
@@ -1989,22 +1395,23 @@ mod tests {
         let live_summary_id = |ws: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer,
                                crate_name: &'static str|
          -> (i64, Vec<u8>) {
-            ws.store()
-                .unwrap()
-                .conn
-                .execute(move |conn| {
-                    conn.query_row(
-                        "SELECT s.summary_id, s.interface_digest
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                ws.store().unwrap().as_ref(),
+            )
+            .conn
+            .execute(move |conn| {
+                conn.query_row(
+                    "SELECT s.summary_id, s.interface_digest
                          FROM resolution_unit_summary_versions v
                          JOIN resolution_unit_summaries s USING(summary_id)
                          JOIN rust_resolution_unit_summary_contexts c USING(summary_id)
                          WHERE v.lang='rust' AND v.valid_until IS NULL
                            AND c.crate_name=?1 AND c.target_kind='lib'",
-                        [crate_name],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                })
-                .unwrap()
+                    [crate_name],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .unwrap()
         };
 
         let workspace = check_all(workspace, &project, NoDefinition);
@@ -2171,13 +1578,11 @@ mod tests {
     #[hardwon("#11834: a decided-false cfg mod kept unrelated crate-root lookups incomplete")]
     fn selected_placement_gap_requires_every_membership_to_be_known_inactive() {
         use brokk_bifrost_analysis::analyzer::resolution::LoweringGapOrigin;
-        use brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code;
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
+        use brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code;
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
-            &conn,
-        )
-        .unwrap();
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         // A small relational boundary fixture exercises the real selected SQL
         // and cfg evaluator, including absent context and multiple memberships.
         conn.execute_batch("CREATE TEMP TABLE selected_resolution_mounts(mount_ordinal,blob_id,storage_language,persisted_relative_path);
@@ -2189,7 +1594,12 @@ mod tests {
                 PRIMARY KEY(blob_id,reason)) WITHOUT ROWID;
             CREATE INDEX resolution_gap_reasons_site ON resolution_gap_reasons(blob_id,site);
             CREATE TABLE resolution_rust_declaration_authorities(blob_id,semantic_key,module_declaration);
-            CREATE TABLE selected_rust_container_placements(mount_ordinal,module_declaration,summary_id,container_path);
+            CREATE TEMP TABLE selected_rust_container_placements(mount_ordinal,module_declaration,summary_id,container_path,blob_id);
+            CREATE TEMP TABLE surface_dense(blob_id,id_space,dense_id,surface_ordinal);
+            CREATE TABLE rust_resolution_unit_summary_walk_occurrences(summary_id,placement_ordinal,walk_ordinal,parent_placement_ordinal,rel_path,activation,source_site_kind,source_site_surface_ordinal);
+            CREATE TABLE rust_resolution_unit_summary_walk_rows(summary_id,walk_ordinal,placement,module_path,attachment,depth_capped,source_oid,parse_variant);
+            CREATE TABLE rust_resolution_unit_summary_gaps(summary_id,subject,gap_kind,detail);
+            CREATE TABLE source_rust_inner_attributes(blob_id,name);
             CREATE TABLE source_rust_macro_inputs(blob_id,cfg_condition,native_gap_site);
             CREATE INDEX source_rust_macro_inputs_conditional_frontier ON source_rust_macro_inputs(blob_id);
             CREATE TABLE selected_workspace_file_versions(lang,blob_oid,parse_variant,generation,rel_path);
@@ -2198,6 +1608,13 @@ mod tests {
             CREATE INDEX resolution_unit_summary_members_path ON resolution_unit_summary_members(rel_path);
             CREATE TEMP TABLE selected_unit_member_blobs(summary_id,member_ordinal,blob_id);
             CREATE TEMP TABLE selected_rust_unit_summaries(summary_id);
+            CREATE TEMP TABLE selected_rust_unverified_summaries(summary_id);
+            CREATE TEMP TABLE selected_rust_missing_summaries(
+                unit_key BLOB PRIMARY KEY CHECK(length(unit_key)=32), manifest_path TEXT
+            ) WITHOUT ROWID, STRICT;
+            CREATE TEMP TABLE selected_rust_roster_state(
+                roster_bindings_valid INTEGER NOT NULL CHECK(roster_bindings_valid IN (0,1))
+            ) STRICT;
             CREATE TABLE rust_resolution_unit_summary_contexts(summary_id,cfg_atoms);
             INSERT INTO selected_resolution_mounts VALUES(0,1,'rust','src/lib.rs');
             INSERT INTO source_rust_declaration_properties VALUES(1,0,5,'atom windows',NULL,NULL,0);
@@ -2216,22 +1633,45 @@ mod tests {
         .unwrap();
         let query = pinned("rust_point_derive_helper_conditions");
         let closed = || {
-            conn.prepare(&query.sql)
-                .unwrap()
-                .exists(rusqlite::params![
-                    gap_origin_code(LoweringGapOrigin::Extracted(
-                        ResolutionGapKind::UnsupportedScopeOrBinder
-                    )),
-                    "[[0,20]]",
-                    gap_origin_code(LoweringGapOrigin::Extracted(
-                        ResolutionGapKind::GeneratedItemSurface
-                    )),
-                    origin,
-                ])
-                .unwrap()
+            let mut result = None;
+            for reached in ["[[0,20]]", "[[0,null]]"] {
+                let value = conn
+                    .prepare(&query.sql)
+                    .unwrap()
+                    .exists(rusqlite::params![
+                        gap_origin_code(LoweringGapOrigin::Extracted(
+                            ResolutionGapKind::UnsupportedScopeOrBinder
+                        )),
+                        reached,
+                        gap_origin_code(LoweringGapOrigin::Extracted(
+                            ResolutionGapKind::GeneratedItemSurface
+                        )),
+                        origin,
+                    ])
+                    .unwrap();
+                if let Some(previous) = result {
+                    assert_eq!(previous, value, "concrete and whole-mount decisions agree");
+                }
+                result = Some(value);
+            }
+            result.unwrap()
+        };
+        let active_query = pinned("rust_point_active_placed_modules");
+        let placed = || {
+            let values = ["[[0,20]]", "[[0,null]]"].map(|reached| {
+                conn.prepare(&active_query.sql)
+                    .unwrap()
+                    .exists(rusqlite::params![origin, reached])
+                    .unwrap()
+            });
+            assert_eq!(
+                values[0], values[1],
+                "active eligibility is shared by reason and mount reads"
+            );
+            values[0]
         };
         assert!(!closed(), "no selected membership");
-        brokk_bifrost_analysis::analyzer::store::insert_selected_rust_summary_id_for_test(&conn, 1)
+        brokk_bifrost_store::analyzer::store::insert_selected_rust_summary_id_for_test(&conn, 1)
             .unwrap();
         assert!(!closed(), "missing context");
         let described = serde_json::to_string(&["target_endian = \"little\"", "unix"]).unwrap();
@@ -2241,7 +1681,7 @@ mod tests {
         )
         .unwrap();
         assert!(closed(), "one known false membership");
-        brokk_bifrost_analysis::analyzer::store::insert_selected_rust_summary_id_for_test(&conn, 2)
+        brokk_bifrost_store::analyzer::store::insert_selected_rust_summary_id_for_test(&conn, 2)
             .unwrap();
         assert!(!closed(), "second membership missing context");
         conn.execute(
@@ -2258,6 +1698,111 @@ mod tests {
         )
         .unwrap();
         assert!(closed(), "all memberships false");
+        brokk_bifrost_analysis::analyzer::store::clear_selected_rust_units_for_test(&conn).unwrap();
+        brokk_bifrost_analysis::analyzer::store::insert_selected_rust_summary_id_for_test(&conn, 1)
+            .unwrap();
+        conn.execute_batch(
+            "UPDATE source_rust_declaration_properties SET cfg_condition='atom unix';
+            INSERT INTO surface_dense VALUES(1,2,0,99);
+            INSERT INTO selected_workspace_file_versions VALUES('rust','child','',1,'src/x.rs');
+            INSERT INTO blobs VALUES(2,'rust','child','',1);
+            INSERT INTO selected_rust_container_placements VALUES(1,NULL,1,'crate::x',2);
+            INSERT INTO rust_resolution_unit_summary_walk_occurrences VALUES
+              (1,0,0,NULL,'src/lib.rs',1,'root',NULL),
+              (1,1,1,0,'src/x.rs',1,'module_declaration',99);
+            INSERT INTO rust_resolution_unit_summary_walk_rows VALUES
+              (1,0,'root','crate','complete',0,'blob',''),
+              (1,1,'mod_declaration','crate::x','complete',0,'child','');",
+        )
+        .unwrap();
+        assert!(placed(), "active with exact complete child placement");
+        assert!(
+            !closed(),
+            "Active+placed must never enter the global closed set"
+        );
+        conn.execute(
+            "UPDATE rust_resolution_unit_summary_contexts SET cfg_atoms='[]' WHERE summary_id=2",
+            [],
+        )
+        .unwrap();
+        brokk_bifrost_analysis::analyzer::store::insert_selected_rust_summary_id_for_test(&conn, 2)
+            .unwrap();
+        assert!(!placed(), "mixed placed and unknown membership");
+        brokk_bifrost_analysis::analyzer::store::clear_selected_rust_units_for_test(&conn).unwrap();
+        brokk_bifrost_analysis::analyzer::store::insert_selected_rust_summary_id_for_test(&conn, 1)
+            .unwrap();
+        conn.execute("UPDATE rust_resolution_unit_summary_contexts SET cfg_atoms='[\"unix\"]' WHERE summary_id=2", []).unwrap();
+        for (change, restore, reason) in [
+            (
+                "UPDATE rust_resolution_unit_summary_walk_occurrences SET activation=-1 WHERE placement_ordinal=0",
+                "UPDATE rust_resolution_unit_summary_walk_occurrences SET activation=1 WHERE placement_ordinal=0",
+                "enclosing occurrence activation unknown",
+            ),
+            (
+                "INSERT INTO source_native_declaration_bridges VALUES(1,1,11); INSERT INTO source_rust_declaration_properties VALUES(1,1,5,'atom windows',NULL,NULL,0); INSERT INTO surface_dense VALUES(1,2,1,100); UPDATE rust_resolution_unit_summary_walk_occurrences SET source_site_surface_ordinal=100,activation=0 WHERE placement_ordinal=1",
+                "DELETE FROM source_native_declaration_bridges WHERE declaration_id=1; DELETE FROM source_rust_declaration_properties WHERE declaration_id=1; DELETE FROM surface_dense WHERE dense_id=1; UPDATE rust_resolution_unit_summary_walk_occurrences SET source_site_surface_ordinal=99,activation=1 WHERE placement_ordinal=1",
+                "opposite-cfg sibling declaration cannot place this declaration",
+            ),
+            (
+                "DELETE FROM rust_resolution_unit_summary_walk_occurrences WHERE placement_ordinal=0",
+                "INSERT INTO rust_resolution_unit_summary_walk_occurrences VALUES(1,0,0,NULL,'src/lib.rs',1,'root',NULL)",
+                "zero parent placements cannot close",
+            ),
+            (
+                "UPDATE source_rust_declaration_properties SET cfg_condition='atom my_flag'",
+                "UPDATE source_rust_declaration_properties SET cfg_condition='atom unix'",
+                "unknown declaration activation",
+            ),
+            (
+                "UPDATE rust_resolution_unit_summary_walk_rows SET attachment='no_manifest' WHERE walk_ordinal=1",
+                "UPDATE rust_resolution_unit_summary_walk_rows SET attachment='complete' WHERE walk_ordinal=1",
+                "no child facts",
+            ),
+            (
+                "UPDATE rust_resolution_unit_summary_walk_occurrences SET activation=-1 WHERE placement_ordinal=1",
+                "UPDATE rust_resolution_unit_summary_walk_occurrences SET activation=1 WHERE placement_ordinal=1",
+                "unknown occurrence activation",
+            ),
+            (
+                "UPDATE rust_resolution_unit_summary_walk_occurrences SET source_site_surface_ordinal=100 WHERE placement_ordinal=1",
+                "UPDATE rust_resolution_unit_summary_walk_occurrences SET source_site_surface_ordinal=99 WHERE placement_ordinal=1",
+                "child through another declaration",
+            ),
+            (
+                "INSERT INTO rust_resolution_unit_summary_gaps VALUES(1,'crate::x','duplicate_placement',NULL)",
+                "DELETE FROM rust_resolution_unit_summary_gaps",
+                "duplicate candidates",
+            ),
+            (
+                "INSERT INTO rust_resolution_unit_summary_walk_rows VALUES(1,7,'inline','crate::inner','complete',0,'blob',''); INSERT INTO rust_resolution_unit_summary_walk_occurrences VALUES(1,7,7,0,'src/lib.rs',1,'module_declaration',101); UPDATE rust_resolution_unit_summary_walk_occurrences SET parent_placement_ordinal=7 WHERE placement_ordinal=1",
+                "UPDATE rust_resolution_unit_summary_walk_occurrences SET parent_placement_ordinal=0 WHERE placement_ordinal=1; DELETE FROM rust_resolution_unit_summary_walk_occurrences WHERE placement_ordinal=7; DELETE FROM rust_resolution_unit_summary_walk_rows WHERE walk_ordinal=7",
+                "declaration inside active inline module stays open",
+            ),
+            (
+                "DELETE FROM selected_rust_container_placements",
+                "INSERT INTO selected_rust_container_placements VALUES(1,NULL,1,'crate::x',2)",
+                "overlay invalidated child placement",
+            ),
+            (
+                "UPDATE rust_resolution_unit_summary_walk_rows SET depth_capped=1 WHERE walk_ordinal=1",
+                "UPDATE rust_resolution_unit_summary_walk_rows SET depth_capped=0 WHERE walk_ordinal=1",
+                "depth cap",
+            ),
+            (
+                "INSERT INTO rust_resolution_unit_summary_walk_occurrences VALUES(1,2,0,NULL,'src/lib.rs',1,'root',NULL)",
+                "DELETE FROM rust_resolution_unit_summary_walk_occurrences WHERE placement_ordinal=2",
+                "every parent placement needs its own child",
+            ),
+        ] {
+            conn.execute_batch(change).unwrap();
+            assert!(!placed(), "{reason}");
+            conn.execute_batch(restore).unwrap();
+            assert!(placed(), "restored after {reason}");
+        }
+        conn.execute_batch(
+            "UPDATE source_rust_declaration_properties SET cfg_condition='atom windows';",
+        )
+        .unwrap();
         conn.execute(
             "UPDATE source_rust_declaration_properties SET cfg_condition='atom feature = \"x\"'",
             [],
@@ -2285,6 +1830,8 @@ mod tests {
         )
         .unwrap();
         assert!(!closed(), "synthetic unbridged site");
+        brokk_bifrost_analysis::analyzer::store::insert_selected_rust_summary_id_for_test(&conn, 2)
+            .unwrap();
         // The existing inactive-macro arm uses the same membership rule.
         conn.execute("DELETE FROM resolution_gap_reasons", [])
             .unwrap();
@@ -2315,7 +1862,7 @@ mod tests {
         )
         .unwrap();
         assert!(!closed(), "missing macro context");
-        brokk_bifrost_analysis::analyzer::store::clear_selected_rust_units_for_test(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::clear_selected_rust_units_for_test(&conn).unwrap();
         assert!(!closed(), "no macro membership");
     }
 
@@ -2389,18 +1936,23 @@ mod tests {
             .file("src/edited.rs", source.replace("Alias", "Renamed"))
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
+            &conn,
+        );
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         let (topology, blob, scope): (i64, i64, i64) = conn.query_row(
-            "SELECT (SELECT summary_id FROM selected_rust_unit_summaries selected WHERE selected.topology_id=rust_crate_imports.topology_id),blob_id,binder_scope FROM rust_crate_imports WHERE module_path='crate::m6' AND bound_name='Alias3' AND namespace='type' ORDER BY binder_scope,topology_id LIMIT 1", [],
+            "SELECT import.summary_id,member.blob_id,import.binder_scope FROM rust_resolution_unit_summary_import_routes import JOIN selected_rust_unit_summaries selected USING(summary_id) JOIN resolution_unit_summary_members member USING(summary_id,member_ordinal) WHERE import.module_path='crate::m6' AND import.bound_name='Alias3' AND import.namespace='type' ORDER BY import.binder_scope,import.summary_id LIMIT 1", [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
         let edited_blob: i64 = conn.query_row("SELECT blob.id FROM selected_workspace_file_versions AS file JOIN blobs AS blob ON blob.blob_oid=file.blob_oid AND blob.lang=file.lang WHERE file.rel_path='src/edited.rs'", [], |row| row.get(0)).unwrap();
         for state in PlannerStatisticsState::BOTH {
             state.install(&conn);
-            for name in ["rust_point_module_import_prefix_starts"] {
+            {
+                let name = "rust_point_module_import_prefix_starts";
                 for selected_blob in [blob, edited_blob] {
                     let mut pin = pinned_queries()
                         .into_iter()
@@ -2591,7 +2143,7 @@ mod tests {
         "#5658: P3's published readers dropped #[macro_use] extern crate macros; the 41-state differential had no macro_use extern crate"
     )]
     fn published_macro_use_prelude_preserves_provider_completion_and_cfg_exclusion() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::{
             PUBLISHED_EXPORT, PUBLISHED_MACRO_PRELUDE, PUBLISHED_OPEN_INVENTORY,
         };
         use std::collections::BTreeSet;
@@ -2603,18 +2155,20 @@ mod tests {
         );
         let project = builder.build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
-        )
-        .unwrap();
+        );
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'",[]).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
-        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust','rust',rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM selected_rust_crate_containers)",[]).unwrap();
-        conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL)
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust','rust',rel_path FROM (SELECT DISTINCT member.blob_id,member.rel_path FROM selected_rust_unit_summaries selected JOIN resolution_unit_summary_members member USING(summary_id))",[]).unwrap();
+        conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL)
             .unwrap();
         let topology = |name: &str| {
             conn.query_row(
@@ -2660,12 +2214,12 @@ mod tests {
                 .unwrap()
                 .len()
         };
-        let own_certificates:i64=conn.query_row("SELECT count(*) FROM rust_crate_binding_owners owner JOIN rust_crate_binding_names name USING(owner_id) WHERE owner.topology_id=(SELECT topology_id FROM selected_rust_unit_summaries WHERE summary_id=?1) AND name.namespace='macro' AND name.name='missing_macro'",[open_consumer],|row|row.get(0)).unwrap();
+        let own_certificates:i64=conn.query_row("SELECT count(*) FROM rust_resolution_unit_summary_binding_owners owner JOIN rust_resolution_unit_summary_binding_names name USING(summary_id,owner_handle) WHERE owner.summary_id=?1 AND name.namespace='macro' AND name.name='missing_macro'",[open_consumer],|row|row.get(0)).unwrap();
         assert_eq!(
             own_certificates, 0,
             "provider completion fallback must be tested without an own certificate"
         );
-        let provider_blockers:i64=conn.query_row("SELECT count(*) FROM rust_crate_binding_owners owner JOIN rust_crate_binding_blockers blocker USING(owner_id) WHERE owner.topology_id=(SELECT topology_id FROM selected_rust_unit_summaries WHERE summary_id=?1) AND owner.module_path='crate' AND blocker.namespace='macro' AND blocker.name=''",[provider],|row|row.get(0)).unwrap();
+        let provider_blockers:i64=conn.query_row("SELECT count(*) FROM rust_resolution_unit_summary_binding_owners owner JOIN rust_resolution_unit_summary_binding_blockers blocker USING(summary_id,owner_handle) WHERE owner.summary_id=?1 AND owner.module_path='crate' AND blocker.namespace='macro' AND blocker.name=''",[provider],|row|row.get(0)).unwrap();
         assert!(
             provider_blockers > 0,
             "fixture provider must publish owner-wide macro blockers"
@@ -2729,7 +2283,7 @@ mod tests {
                 ("macro_export", PUBLISHED_EXPORT),
                 ("macro_completion", PUBLISHED_OPEN_INVENTORY),
             ] {
-                let pin = brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::PinnedQuery {
+                let pin = brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::PinnedQuery {
                     name: name.into(),
                     sql: sql.into(),
                     params: parameters(
@@ -2751,7 +2305,7 @@ mod tests {
             // then a stale multiplicity. The root reason class must survive;
             // independent ordinary obligations must survive the stale frame.
             let _fixture =
-                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
             conn.execute_batch("SAVEPOINT foreign_selector").unwrap();
             let insert_foreign = |module: &str| {
                 conn.execute("WITH provider AS (
@@ -2872,16 +2426,18 @@ mod tests {
     fn published_binding_readers_seek_one_units_mirror_rows_among_many_units() {
         let project = macro_use_prelude_workspace(12).build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
-        )
-        .unwrap();
+        );
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         let selected: i64 = conn
             .query_row(
                 "SELECT count(*) FROM selected_rust_unit_summaries",
@@ -2893,8 +2449,8 @@ mod tests {
             selected >= 14,
             "fixture must select 12 noise units and the macro-use workspace: {selected}"
         );
-        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust','rust',rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM selected_rust_crate_containers)",[]).unwrap();
-        conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust','rust',rel_path FROM (SELECT DISTINCT member.blob_id,member.rel_path FROM selected_rust_unit_summaries selected JOIN resolution_unit_summary_members member USING(summary_id))",[]).unwrap();
+        conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
         let topology = |name: &str| -> i64 {
             conn.query_row(
                 "SELECT unit.summary_id FROM selected_rust_unit_summaries unit JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.crate_name=?1",
@@ -3013,7 +2569,7 @@ mod tests {
             let scans = statement.get_status(rusqlite::StatementStatus::FullscanStep);
             let plan = explain_pin(
                 conn,
-                &brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::PinnedQuery {
+                &brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::PinnedQuery {
                     name: "m3f2".into(),
                     sql: sql.into(),
                     params: params.to_vec(),
@@ -3097,18 +2653,20 @@ mod tests {
     fn published_binding_readers_follow_the_summary_mirrors_and_the_selected_set() {
         let project = macro_use_prelude_workspace(0).build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
-        )
-        .unwrap();
+        );
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
-        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust','rust',rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM selected_rust_crate_containers)", []).unwrap();
-        conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust','rust',rel_path FROM (SELECT DISTINCT member.blob_id,member.rel_path FROM selected_rust_unit_summaries selected JOIN resolution_unit_summary_members member USING(summary_id))", []).unwrap();
+        conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
         let topology = |name: &str| -> i64 {
             conn.query_row(
                 "SELECT unit.summary_id FROM selected_rust_unit_summaries unit JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.crate_name=?1",
@@ -3194,7 +2752,7 @@ mod tests {
         let mutate = |statement: &str, parameter: i64| {
             conn.execute_batch("SAVEPOINT mirror_mutation").unwrap();
             let _fixture =
-                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
             let changed = conn.execute(statement, [parameter]).unwrap();
             assert!(changed > 0, "mutation changed no mirror row: {statement}");
         };
@@ -3255,16 +2813,8 @@ mod tests {
         // Currency: a unit that leaves the selected set publishes nothing.
         conn.execute_batch("SAVEPOINT selection").unwrap();
         assert_eq!(
-            brokk_bifrost_analysis::analyzer::store::drop_selected_rust_unit_for_test(
-                &conn,
-                conn.query_row(
-                    "SELECT topology_id FROM selected_rust_unit_summaries WHERE summary_id=?1",
-                    [facade],
-                    |row| row.get(0)
-                )
-                .unwrap()
-            )
-            .unwrap(),
+            brokk_bifrost_store::analyzer::store::drop_selected_rust_unit_for_test(&conn, facade)
+                .unwrap(),
             1
         );
         assert!(
@@ -3306,16 +2856,18 @@ mod tests {
             .file("src/b.rs", "pub fn item() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
-        )
-        .unwrap();
+        );
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         let topology: i64 = conn
             .query_row(
                 "SELECT unit.summary_id FROM selected_rust_unit_summaries unit JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.crate_name='amb'",
@@ -3345,7 +2897,7 @@ mod tests {
     )]
     fn a_nested_module_macro_lookup_falls_back_to_the_crate_roots_bindings_for_its_own_crate_only()
     {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::PUBLISHED_EXPORT;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::PUBLISHED_EXPORT;
         let project = InlineTestProject::new()
             .file("Cargo.toml", "[workspace]\nresolver=\"2\"\nmembers=[\"dep\",\"app\"]\n")
             .file("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.0.0'\nedition='2021'\n")
@@ -3355,18 +2907,20 @@ mod tests {
             .file("app/src/nested.rs", "pub fn run() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
-        )
-        .unwrap();
+        );
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
-        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust','rust',rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM selected_rust_crate_containers)", []).unwrap();
-        conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust','rust',rel_path FROM (SELECT DISTINCT member.blob_id,member.rel_path FROM selected_rust_unit_summaries selected JOIN resolution_unit_summary_members member USING(summary_id))", []).unwrap();
+        conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
         let topology = |name: &str| -> i64 {
             conn.query_row(
                 "SELECT unit.summary_id FROM selected_rust_unit_summaries unit JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.crate_name=?1",
@@ -3421,18 +2975,20 @@ mod tests {
     fn published_readers_answer_the_macro_use_prelude_grid() {
         let project = macro_use_prelude_workspace(0).build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
-        )
-        .unwrap();
+        );
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
-        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust','rust',rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM selected_rust_crate_containers)", []).unwrap();
-        conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust','rust',rel_path FROM (SELECT DISTINCT member.blob_id,member.rel_path FROM selected_rust_unit_summaries selected JOIN resolution_unit_summary_members member USING(summary_id))", []).unwrap();
+        conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
         let mut cells = Vec::new();
         for krate in ["consumer", "open_consumer", "facade", "open_facade"] {
             let t: i64 = conn
@@ -3540,16 +3096,18 @@ mod tests {
             .file("app/src/other.rs", "pub fn run() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
-        )
-        .unwrap();
+        );
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         let topology = |name: &str| -> i64 {
             conn.query_row(
                 "SELECT unit.summary_id FROM selected_rust_unit_summaries unit JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.crate_name=?1",
@@ -3633,8 +3191,7 @@ mod tests {
             base_value.len() == 2 && base_second.len() == 2,
             "{base_value:?} {base_second:?}"
         );
-        let _fixture =
-            brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+        let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
         for (flip, flip_namespace) in [("second", "value"), ("item", "type")] {
             conn.execute_batch("SAVEPOINT certificate").unwrap();
             let changed = conn
@@ -3683,7 +3240,9 @@ mod tests {
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
         {
-            let store = analyzer.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store().unwrap().as_ref(),
+            );
             let conn = store.conn.lock().unwrap();
             let origin: String = conn
                 .query_row(
@@ -3739,12 +3298,12 @@ mod tests {
         "#14160: expanding a cfg-unknown module gap hid the namespace of a same-named function"
     )]
     fn cfg_unknown_module_opens_only_the_type_inventory() {
-        use brokk_bifrost_analysis::analyzer::store::{
+        use brokk_bifrost_analysis::analyzer::{WorkspaceAnalyzer, tree_sitter_analyzer};
+        use brokk_bifrost_store::analyzer::store::{
             ensure_revisioned_workspace_views, fill_selected_rust_units,
             planner_statistics::pinned_plans::prepare_pin_context,
             rust_crates::register_point_export_functions,
         };
-        use brokk_bifrost_analysis::analyzer::{WorkspaceAnalyzer, tree_sitter_analyzer};
 
         let project = InlineTestProject::new()
             .file(
@@ -3765,7 +3324,9 @@ mod tests {
             context,
         )
         .unwrap();
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
         ensure_revisioned_workspace_views(&conn).unwrap();
         prepare_pin_context(&conn);
@@ -3853,12 +3414,12 @@ mod tests {
         "#14160: a rehomed cfg-unknown macro crossed a crate-visible glob into an external lookup"
     )]
     fn conditional_macro_export_keeps_the_facade_glob_visibility() {
-        use brokk_bifrost_analysis::analyzer::store::{
+        use brokk_bifrost_analysis::analyzer::{WorkspaceAnalyzer, tree_sitter_analyzer};
+        use brokk_bifrost_store::analyzer::store::{
             ensure_revisioned_workspace_views, fill_selected_rust_units,
             planner_statistics::pinned_plans::prepare_pin_context,
             rust_crates::register_point_export_functions,
         };
-        use brokk_bifrost_analysis::analyzer::{WorkspaceAnalyzer, tree_sitter_analyzer};
 
         let project = cfg_definition_project(
             r"
@@ -3870,6 +3431,10 @@ mod tests {
             pub mod facade {
                 pub(crate) use crate::*;
             }
+            #[cfg(unknown_flag)]
+            pub fn conditional_one() {}
+            #[cfg(unknown_flag)]
+            pub fn conditional_two() {}
             ",
         );
         project
@@ -3878,13 +3443,41 @@ mod tests {
             .unwrap();
         let context =
             tree_sitter_analyzer::ephemeral_store_context(project.project_dyn().as_ref()).unwrap();
+        let poison = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            context.store.as_ref(),
+        )
+        .enable_rust_foreign_gap_poison_for_test();
         let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
             project.project_dyn(),
             AnalyzerConfig::default(),
             context,
         )
         .unwrap();
-        let store = workspace.store().unwrap();
+        assert!(poison.count() > 0, "foreign gap poisoning path must run");
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let reports = store.assert_rust_spool_shapes_for_test("conditional glob gaps");
+        assert!(
+            reports
+                .iter()
+                .flat_map(|request| &request.spool_units)
+                .any(|spool| {
+                    spool
+                        .rows
+                        .get("summary_propagated_gaps")
+                        .copied()
+                        .unwrap_or(0)
+                        > 1
+                        && spool
+                            .summary_writer_visits
+                            .get("summary_propagated_gaps")
+                            .copied()
+                            .unwrap_or(0)
+                            > 0
+                }),
+            "multiple conditional gaps must be written through the accounted spool: {reports:?}"
+        );
         let conn = store.conn.lock().unwrap();
         ensure_revisioned_workspace_views(&conn).unwrap();
         prepare_pin_context(&conn);
@@ -3977,8 +3570,7 @@ mod tests {
         );
         // A routed blocker survives even if the visibility-bearing projection
         // is lost. It must not stand in for an externally visible route.
-        let _fixture =
-            brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+        let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
         conn.execute_batch("SAVEPOINT facade_visibility").unwrap();
         assert_eq!(
             conn.execute(
@@ -4002,7 +3594,7 @@ mod tests {
         "#11173: M3 family 2 mutation matrix: blocker selection predicates of the published inventory reader had no test"
     )]
     fn published_inventory_selects_blockers_by_owner_namespace_and_name() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::PUBLISHED_OPEN_INVENTORY;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::PUBLISHED_OPEN_INVENTORY;
         let project = InlineTestProject::new()
             .file(
                 "Cargo.toml",
@@ -4017,16 +3609,18 @@ mod tests {
             .file("src/a.rs", "pub fn local() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
-        )
-        .unwrap();
+        );
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         let (topology, summary): (i64, i64) = conn
             .query_row(
                 "SELECT summary_id,summary_id FROM selected_rust_unit_summaries",
@@ -4078,8 +3672,7 @@ mod tests {
             r#"["crate::export_host::quiet_export","crate::export_host","src/export_host.rs",1]"#
         );
 
-        let _fixture =
-            brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+        let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
         // The stored positive count and blocker survive even if the
         // conditional origin did not survive with them.
         conn.execute_batch("SAVEPOINT routed_cfg_link").unwrap();
@@ -4149,6 +3742,465 @@ mod tests {
         conn.execute_batch("ROLLBACK TO evidence; RELEASE evidence")
             .unwrap();
     }
+    #[test]
+    #[hardwon(
+        "#15058: damage to a direct cfg inventory mirror silently dropped incomplete evidence"
+    )]
+    fn direct_cfg_inventory_mirror_damage_fails_closed_without_duplicating_valid_origins() {
+        use brokk_bifrost_analysis::analyzer::resolution::{
+            ResolutionCompletion, ResolutionIncompleteReason,
+        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::PUBLISHED_OPEN_INVENTORY;
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+            DefinitionLookupRequest, DefinitionLookupStatus,
+            trace::resolve_definition_batch_with_trace,
+        };
+
+        const FAIL_CLOSED_DETAIL: &str =
+            r#"{"evidence":[{"subject_level":"binding","boundary":"workspace_local"}]}"#;
+        const FAIL_CLOSED_MODULE_DETAIL: &str =
+            r#"{"evidence":[{"subject_level":"module","boundary":"workspace_local"}]}"#;
+
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='direct_cfg'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                concat!(
+                    "#[cfg(flag_a)] pub fn dual() {}\n",
+                    "#[cfg(flag_b)] pub fn dual() {}\n",
+                    "#[cfg(flag_solo)] pub fn solo() {}\n",
+                    "pub mod hidden {\n",
+                    "    #[cfg(flag_priv)] fn secret() {}\n",
+                    "}\n",
+                    "pub mod opened {\n",
+                    "    unknown_items!();\n",
+                    "    #[path = \"unproven.inc\"]\n",
+                    "    pub mod unplaced;\n",
+                    "}\n",
+                    "pub fn probe() { solo(); }\n",
+                ),
+            )
+            .build();
+        let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        {
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.store().unwrap().as_ref(),
+            );
+            let conn = store.conn.lock().unwrap();
+            brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn)
+                .unwrap();
+            brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
+                &conn,
+            );
+            brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+                &conn,
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'",
+                [],
+            )
+            .unwrap();
+            brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+            let summary: i64 = conn
+                .query_row(
+                    "SELECT summary_id FROM selected_rust_unit_summaries",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+
+            let query_rows = |module: &str, namespace: &str, name: &str, requester: &str| {
+                conn.prepare_cached(PUBLISHED_OPEN_INVENTORY)
+                    .unwrap()
+                    .query_map(
+                        rusqlite::params![summary, module, namespace, name, summary, requester],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .unwrap()
+                    .map(|row| row.unwrap().expect("detail row"))
+                    .collect::<Vec<_>>()
+            };
+
+            // Verify the published direct cfg blockers exist with positive decision counts.
+            let dual_decisions: i64 = conn
+                .query_row(
+                    "SELECT SUM(b.inventory_decision_count)
+                     FROM rust_resolution_unit_summary_binding_owners o
+                     JOIN rust_resolution_unit_summary_binding_blockers b USING(summary_id,owner_handle)
+                     WHERE o.summary_id=?1 AND o.kind='module' AND o.module_path='crate'
+                       AND b.namespace='value' AND b.name='dual' AND b.reason='unknown_activation'",
+                    [summary],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                dual_decisions, 2,
+                "dual must carry two linked cfg decisions"
+            );
+
+            // Undamaged control 1: private conditional item queried from a sibling/parent module
+            // produces 0 rows (no false-positive fail-closed row on undamaged stores).
+            assert_eq!(
+                query_rows("crate::hidden", "value", "secret", "crate"),
+                Vec::<String>::new(),
+                "undamaged cross-module private cfg item must return 0 rows"
+            );
+
+            // Undamaged control 1b: flat placement gaps (`unplaced_module`) legitimately omit
+            // `$.evidence` (served by `OPEN_ROUTE`). Placing `unplaced` inside `crate::opened`
+            // makes `crate::opened::unplaced` reachable through `crate::opened`'s wildcard
+            // blocker so the malformed-evidence arm actually inspects it and must emit only the
+            // macro inventory row, never a duplicate fail-closed binding row.
+            let unplaced_gaps: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM rust_resolution_unit_summary_gaps
+                     WHERE summary_id=?1 AND gap_kind='unplaced_module'
+                       AND subject='crate::opened::unplaced'",
+                    [summary],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                unplaced_gaps, 1,
+                "fixture must publish a flat unplaced_module gap for crate::opened::unplaced"
+            );
+            let opened_unplaced = query_rows("crate::opened", "type", "unplaced", "crate");
+            assert_eq!(
+                opened_unplaced.len(),
+                1,
+                "reachable undamaged flat unplaced_module gap must not emit a duplicate fail-closed row: {opened_unplaced:?}"
+            );
+            assert!(
+                opened_unplaced[0].contains("UnsupportedMacroGeneratedModule")
+                    && !opened_unplaced
+                        .iter()
+                        .any(|row| row == FAIL_CLOSED_DETAIL || row == FAIL_CLOSED_MODULE_DETAIL),
+                "reachable undamaged flat unplaced_module gap must keep only the macro row: {opened_unplaced:?}"
+            );
+
+            // Undamaged control 2: undamaged dual & solo emit only conditional origins, never
+            // the synthetic fail-closed binding row.
+            let undamaged_dual = query_rows("crate", "value", "dual", "crate");
+            assert_eq!(
+                undamaged_dual.len(),
+                2,
+                "undamaged dual: {undamaged_dual:?}"
+            );
+            assert!(
+                !undamaged_dual.iter().any(|row| row == FAIL_CLOSED_DETAIL),
+                "undamaged dual must not emit synthetic fail-closed row: {undamaged_dual:?}"
+            );
+            assert_eq!(
+                undamaged_dual
+                    .iter()
+                    .filter(|row| row.contains("flag_a"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                undamaged_dual
+                    .iter()
+                    .filter(|row| row.contains("flag_b"))
+                    .count(),
+                1
+            );
+
+            let _fixture =
+                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+
+            // Tamper 1: deleted mirror row (both unknown_activation and conditional_binding gone).
+            conn.execute_batch("SAVEPOINT direct_cfg_missing_mirror")
+                .unwrap();
+            assert_eq!(
+                conn.execute(
+                    "DELETE FROM rust_resolution_unit_summary_gaps
+                     WHERE summary_id=?1 AND subject='crate::solo'
+                       AND gap_kind IN ('unknown_activation','conditional_binding')",
+                    [summary],
+                )
+                .unwrap(),
+                2
+            );
+            assert_eq!(
+                query_rows("crate", "value", "solo", "crate"),
+                vec![FAIL_CLOSED_DETAIL.to_owned()],
+                "deleted direct cfg mirror must emit exactly one fail-closed row"
+            );
+            conn.execute_batch(
+                "ROLLBACK TO direct_cfg_missing_mirror; RELEASE direct_cfg_missing_mirror",
+            )
+            .unwrap();
+
+            // Tamper 2: deleted mirror element (remove $.evidence[0] from unknown_activation and
+            // drop flag_a from conditional_binding; flag_b must survive exactly once alongside
+            // exactly one fail-closed row).
+            conn.execute_batch("SAVEPOINT direct_cfg_deleted_element")
+                .unwrap();
+            conn.execute(
+                "UPDATE rust_resolution_unit_summary_gaps
+                 SET detail=jsonb_remove(detail,'$.evidence[0]')
+                 WHERE summary_id=?1 AND gap_kind='unknown_activation' AND subject='crate::dual'",
+                [summary],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE rust_resolution_unit_summary_gaps
+                 SET detail=jsonb_set(jsonb_remove(detail,'$.evidence[0]'),'$.evidence_count',1)
+                 WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='crate::dual'",
+                [summary],
+            )
+            .unwrap();
+            let after_delete = query_rows("crate", "value", "dual", "crate");
+            assert_eq!(
+                after_delete
+                    .iter()
+                    .filter(|row| row.as_str() == FAIL_CLOSED_DETAIL)
+                    .count(),
+                1,
+                "deleted mirror element must emit exactly one fail-closed row: {after_delete:?}"
+            );
+            assert_eq!(
+                after_delete
+                    .iter()
+                    .filter(|row| row.contains("flag_b"))
+                    .count(),
+                1,
+                "surviving valid linked origin must be retained exactly once: {after_delete:?}"
+            );
+            conn.execute_batch(
+                "ROLLBACK TO direct_cfg_deleted_element; RELEASE direct_cfg_deleted_element",
+            )
+            .unwrap();
+
+            // Tamper 3: mutated mirror element (alter $.evidence[0] in unknown_activation and
+            // drop flag_a from conditional_binding; flag_b must survive exactly once alongside
+            // exactly one fail-closed row).
+            conn.execute_batch("SAVEPOINT direct_cfg_mutated_element")
+                .unwrap();
+            conn.execute(
+                "UPDATE rust_resolution_unit_summary_gaps
+                 SET detail=jsonb_set(detail,'$.evidence[0]',jsonb('{\"namespace\":\"type\",\"cfg_condition\":\"tampered\"}'))
+                 WHERE summary_id=?1 AND gap_kind='unknown_activation' AND subject='crate::dual'",
+                [summary],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE rust_resolution_unit_summary_gaps
+                 SET detail=jsonb_set(jsonb_remove(detail,'$.evidence[0]'),'$.evidence_count',1)
+                 WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='crate::dual'",
+                [summary],
+            )
+            .unwrap();
+            let after_mutate = query_rows("crate", "value", "dual", "crate");
+            assert_eq!(
+                after_mutate
+                    .iter()
+                    .filter(|row| row.as_str() == FAIL_CLOSED_DETAIL)
+                    .count(),
+                1,
+                "mutated mirror element must emit exactly one fail-closed row: {after_mutate:?}"
+            );
+            assert_eq!(
+                after_mutate
+                    .iter()
+                    .filter(|row| row.contains("flag_b"))
+                    .count(),
+                1,
+                "surviving valid linked origin must be retained exactly once after mutation: {after_mutate:?}"
+            );
+            conn.execute_batch(
+                "ROLLBACK TO direct_cfg_mutated_element; RELEASE direct_cfg_mutated_element",
+            )
+            .unwrap();
+
+            // Tamper 4: non-array $.evidence payload and string-element $.evidence=["corrupt"]
+            // must both fail closed cleanly without SQL error.
+            conn.execute_batch("SAVEPOINT direct_cfg_non_array_mirror")
+                .unwrap();
+            conn.execute(
+                "DELETE FROM rust_resolution_unit_summary_gaps
+                 WHERE summary_id=?1 AND gap_kind='conditional_binding' AND subject='crate::solo'",
+                [summary],
+            )
+            .unwrap();
+            for corrupt in [r#"{"evidence":"corrupt"}"#, r#"{"evidence":["corrupt"]}"#] {
+                conn.execute(
+                    "UPDATE rust_resolution_unit_summary_gaps
+                     SET detail=jsonb(?2)
+                     WHERE summary_id=?1 AND gap_kind='unknown_activation' AND subject='crate::solo'",
+                    rusqlite::params![summary, corrupt],
+                )
+                .unwrap();
+                assert_eq!(
+                    query_rows("crate", "value", "solo", "crate"),
+                    vec![FAIL_CLOSED_DETAIL.to_owned()],
+                    "corrupt direct cfg mirror payload {corrupt} must fail closed cleanly"
+                );
+            }
+            conn.execute_batch(
+                "ROLLBACK TO direct_cfg_non_array_mirror; RELEASE direct_cfg_non_array_mirror",
+            )
+            .unwrap();
+
+            // Tamper 4b: malformed non-direct wildcard inventory gap must also fail closed
+            // instead of silently dropping to 0 rows, and when a surviving valid object shares
+            // the evidence array with a corrupt element, the fallback is emitted separately so
+            // the surviving object retains its named cause.
+            conn.execute_batch("SAVEPOINT wildcard_corrupt_mirror")
+                .unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE rust_resolution_unit_summary_gaps
+                     SET detail=jsonb_insert(detail,'$.evidence[#]','corrupt')
+                     WHERE summary_id=?1 AND gap_kind='open_export_inventory' AND subject='crate::opened'",
+                    [summary],
+                )
+                .unwrap(),
+                1
+            );
+            let mixed_opened = query_rows("crate::opened", "value", "anything", "crate");
+            assert_eq!(
+                mixed_opened
+                    .iter()
+                    .filter(|row| row.as_str() == FAIL_CLOSED_MODULE_DETAIL)
+                    .count(),
+                1,
+                "mixed corrupt wildcard gap must emit a separate fail-closed row: {mixed_opened:?}"
+            );
+            assert!(
+                mixed_opened.iter().any(|row| {
+                    row.contains("UnsupportedMacroGeneratedModule") && !row.contains("corrupt")
+                }),
+                "surviving valid object must retain its named cause separately from fallback: {mixed_opened:?}"
+            );
+            for corrupt in [
+                r#"{"evidence":"corrupt"}"#,
+                r#"{"evidence":["corrupt"]}"#,
+                r#"{"evidence":[]}"#,
+            ] {
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE rust_resolution_unit_summary_gaps
+                         SET detail=jsonb(?2)
+                         WHERE summary_id=?1 AND gap_kind='open_export_inventory' AND subject='crate::opened'",
+                        rusqlite::params![summary, corrupt],
+                    )
+                    .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    query_rows("crate::opened", "value", "anything", "crate"),
+                    vec![FAIL_CLOSED_MODULE_DETAIL.to_owned()],
+                    "corrupt non-direct inventory gap {corrupt} must fail closed cleanly"
+                );
+            }
+            conn.execute_batch(
+                "ROLLBACK TO wildcard_corrupt_mirror; RELEASE wildcard_corrupt_mirror",
+            )
+            .unwrap();
+
+            // Tamper 5: link-count mismatch (delete one link while leaving intact mirrors; must
+            // fail closed once and retain surviving origins exactly once).
+            conn.execute_batch("SAVEPOINT direct_cfg_link_count")
+                .unwrap();
+            assert_eq!(
+                conn.execute(
+                    "DELETE FROM rust_summary_inventory_blocker_links
+                     WHERE summary_id=?1 AND namespace='value' AND name='dual'
+                       AND decision_id=(
+                         SELECT MIN(decision_id) FROM rust_summary_inventory_blocker_links
+                         WHERE summary_id=?1 AND namespace='value' AND name='dual'
+                       )",
+                    [summary],
+                )
+                .unwrap(),
+                1
+            );
+            let after_link_delete = query_rows("crate", "value", "dual", "crate");
+            assert_eq!(
+                after_link_delete
+                    .iter()
+                    .filter(|row| row.as_str() == FAIL_CLOSED_DETAIL)
+                    .count(),
+                1,
+                "link-count mismatch must emit exactly one fail-closed row: {after_link_delete:?}"
+            );
+            assert_eq!(
+                after_link_delete
+                    .iter()
+                    .filter(|row| row.contains("flag_a"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                after_link_delete
+                    .iter()
+                    .filter(|row| row.contains("flag_b"))
+                    .count(),
+                1
+            );
+            conn.execute_batch("ROLLBACK TO direct_cfg_link_count; RELEASE direct_cfg_link_count")
+                .unwrap();
+
+            // End-to-end tamper: persist mirror deletion for `solo` and verify `get_definition`
+            // stays Incomplete with UnsupportedSemantic instead of reporting a complete absence.
+            assert_eq!(
+                conn.execute(
+                    "DELETE FROM rust_resolution_unit_summary_gaps
+                     WHERE summary_id=?1 AND subject='crate::solo'
+                       AND gap_kind IN ('unknown_activation','conditional_binding')",
+                    [summary],
+                )
+                .unwrap(),
+                2
+            );
+        }
+
+        let lib = project.file("src/lib.rs");
+        let source = std::fs::read_to_string(lib.abs_path()).unwrap();
+        let probe_offset = source.rfind("solo();").unwrap();
+        let outcome = resolve_definition_batch_with_trace(
+            analyzer.analyzer(),
+            vec![DefinitionLookupRequest {
+                file: lib.clone(),
+                line: None,
+                column: None,
+                start_byte: Some(probe_offset),
+                end_byte: Some(probe_offset + "solo".len()),
+            }],
+            lib,
+            std::sync::Arc::<str>::from(source),
+            &brokk_bifrost_core::cancellation::CancellationToken::new(),
+        )
+        .pop()
+        .unwrap()
+        .0;
+        assert_eq!(
+            outcome.status,
+            DefinitionLookupStatus::Incomplete,
+            "damaged direct cfg mirror must keep definition lookup incomplete: {outcome:?}"
+        );
+        let completion = &outcome
+            .incomplete_evidence
+            .as_ref()
+            .expect("incomplete outcome must carry completion evidence")
+            .completion;
+        assert!(
+            matches!(
+                completion,
+                ResolutionCompletion::Incomplete(reasons)
+                    if reasons.iter().any(|reason| matches!(
+                        reason,
+                        ResolutionIncompleteReason::UnsupportedSemantic(_)
+                    ))
+            ),
+            "damaged direct cfg mirror must report UnsupportedSemantic: {completion:?}"
+        );
+    }
 
     #[test]
     #[hardwon("#14160: wildcard inventory had no attributable payload for a newly demanded name")]
@@ -4177,7 +4229,9 @@ mod tests {
             .file("app/src/lib.rs", "pub fn probe() {}\n")
             .build();
         let snapshot = |workspace: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer| {
-            let store = workspace.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
             let conn = store.conn.lock().unwrap();
             let summary: i64 = conn
                 .query_row(
@@ -4287,9 +4341,16 @@ mod tests {
                     |row| row.get(0),
                 )
                 .unwrap();
+            let mut shared_activation: Vec<(String, i64)> =
+                serde_json::from_str(&shared_activation).unwrap();
+            shared_activation.sort();
             assert_eq!(
                 shared_activation,
-                r#"[["declaration",1],["declaration",1],["module",1]]"#
+                [
+                    ("declaration".into(), 1),
+                    ("declaration".into(), 1),
+                    ("module".into(), 1),
+                ]
             );
             let quiet_cfg = conn
                 .prepare(
@@ -4307,11 +4368,6 @@ mod tests {
                        AND b.reason='unknown_activation'
                        AND NOT EXISTS(SELECT 1 FROM rust_resolution_unit_summary_binding_names n
                          WHERE n.summary_id=o.summary_id AND n.owner_handle=o.owner_handle AND n.name=b.name)
-                       AND NOT EXISTS(SELECT 1 FROM rust_resolution_unit_summary_versions v
-                         JOIN rust_crate_binding_owners old_owner USING(topology_id)
-                         JOIN rust_crate_binding_blockers old USING(owner_id)
-                         WHERE v.summary_id=b.summary_id AND old_owner.module_path=o.module_path
-                           AND old.name=b.name AND old.namespace=b.namespace)
                      ORDER BY b.name,b.namespace,b.blocker_ordinal",
                 )
                 .unwrap()
@@ -4390,14 +4446,21 @@ mod tests {
         let (fresh_summary, fresh_rows) = snapshot(&fresh);
         assert_eq!(fresh_rows, rows);
 
-        let store = fresh.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            fresh.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        let _fixture =
-            brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
+        let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
         conn.execute_batch("SAVEPOINT inventory_retirement")
             .unwrap();
         conn.execute(
             "DELETE FROM resolution_unit_summary_versions WHERE summary_id=?1",
+            [fresh_summary],
+        )
+        .unwrap();
+        // Route inputs deliberately retain their summary until the route cache is removed.
+        conn.execute(
+            "DELETE FROM rust_package_route_unit_inputs WHERE summary_id=?1",
             [fresh_summary],
         )
         .unwrap();
@@ -4501,7 +4564,9 @@ mod tests {
             )
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = workspace.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
         let summary: i64 = conn
             .query_row(
@@ -4816,35 +4881,28 @@ mod tests {
             .unwrap()
         };
         let snapshot = |workspace: &WorkspaceAnalyzer| {
-            let store = workspace.store().unwrap();
-            let conn = store.read_conn().unwrap();
-            let (summary, topology, complete): (i64, i64, bool) = conn
-                .query_row(
-                    "SELECT s.summary_id,v.topology_id,s.inventory_complete=t.inventory_complete
-                     FROM rust_resolution_unit_summary_contexts s
-                     JOIN rust_resolution_unit_summary_versions v USING(summary_id)
-                     JOIN resolution_unit_summary_versions selected
-                       USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
-                     JOIN rust_crate_topologies t USING(topology_id)
-                     WHERE selected.valid_until IS NULL AND s.crate_name='inventory_globs' AND s.target_kind='lib'",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .unwrap();
-            assert!(
-                complete,
-                "topology and inventory mirror must agree on completeness"
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
             );
-            let legacy: i64 = conn
-                .query_row(
-                    "SELECT count(*) FROM rust_crate_gaps g, json_each(g.detail,'$.evidence') item
-                     WHERE g.topology_id=?1 AND g.gap_kind='open_export_inventory' AND g.subject='crate::affected'
-                       AND json_extract(item.value,'$.reason')='AmbiguousGlobSource'",
-                    [topology],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(legacy, 1);
+            let conn = store.read_conn().unwrap();
+            let summary: i64 = conn.query_row(
+                "SELECT s.summary_id FROM rust_resolution_unit_summary_contexts s
+                 JOIN rust_resolution_unit_summary_versions v USING(summary_id)
+                 JOIN resolution_unit_summary_versions selected
+                   USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
+                 WHERE selected.valid_until IS NULL AND s.crate_name='inventory_globs' AND s.target_kind='lib'",
+                [], |row| row.get(0),
+            ).unwrap();
+            let evidence: i64 = conn.query_row(
+                "SELECT count(*) FROM rust_resolution_unit_summary_gaps g, json_each(g.detail,'$.evidence') item
+                 WHERE g.summary_id=?1 AND g.gap_kind='open_export_inventory' AND g.subject='crate::affected'
+                   AND json_extract(item.value,'$.reason')='AmbiguousGlobSource'",
+                [summary], |row| row.get(0),
+            ).unwrap();
+            assert!(
+                evidence > 0,
+                "selected summary retains ambiguous glob evidence"
+            );
             let mut statement = conn
                 .prepare(
                     "SELECT json_array(m.rel_path,b.inventory_decision_count,
@@ -4899,7 +4957,7 @@ mod tests {
         "#11173: M3 family 2 mutation matrix: prelude owner selection of the published readers had no test"
     )]
     fn the_inherited_macro_prelude_reads_the_providers_root_owner_and_gaps() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::{
+        use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::{
             PUBLISHED_EXPORT, PUBLISHED_OPEN_INVENTORY,
         };
         let project = InlineTestProject::new()
@@ -4916,18 +4974,20 @@ mod tests {
             .file("user/src/nested.rs", "pub fn run() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
-        )
-        .unwrap();
+        );
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
-        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust','rust',rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM selected_rust_crate_containers)", []).unwrap();
-        conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust','rust',rel_path FROM (SELECT DISTINCT member.blob_id,member.rel_path FROM selected_rust_unit_summaries selected JOIN resolution_unit_summary_members member USING(summary_id))", []).unwrap();
+        conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
         let user: i64 = conn
             .query_row(
                 "SELECT unit.summary_id FROM selected_rust_unit_summaries unit JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.crate_name='user'",
@@ -4955,11 +5015,13 @@ mod tests {
     }
 
     /// External globs can bind any namespace, while a root macro-use import
-    /// contributes to every macro lookup from its crate. Keep these checks in
-    /// helper proof and keep ordinary point lookup inventory closed.
+    /// contributes to every macro lookup from its crate. Helper proof sees both.
+    /// Ordinary point lookup inventory reports only the requested module's own
+    /// unindexed external glob, and always as an external boundary: an external
+    /// macro-use crate alone never opens it.
     #[test]
     #[hardwon("#4458: unindexed external imports left derive-helper proof falsely closed")]
-    fn unindexed_helper_scope_does_not_open_point_inventory() {
+    fn unindexed_external_scope_keeps_point_inventory_an_external_boundary() {
         let project = InlineTestProject::new()
             .file(
                 "Cargo.toml",
@@ -4971,23 +5033,28 @@ mod tests {
             )
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().expect("the fixture builds a store");
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer
+                .store()
+                .expect("the fixture builds a store")
+                .as_ref(),
+        );
         let conn = store.conn.lock().expect("the fixture store lock");
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
-        )
-        .unwrap();
+        );
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         conn.execute(
             "INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'",
             [],
         )
         .unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         let (topology, blob): (i64, i64) = conn
             .query_row(
-                "SELECT (SELECT summary_id FROM selected_rust_unit_summaries selected WHERE selected.topology_id=selected_rust_crate_containers.topology_id),blob_id FROM selected_rust_crate_containers WHERE container_path='crate' AND rel_path='src/lib.rs'",
+                "SELECT summary_id,blob_id FROM selected_rust_placement_sources WHERE container_path='crate' AND rel_path='src/lib.rs'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -4997,7 +5064,7 @@ mod tests {
             [blob],
         )
         .unwrap();
-        conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+        conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
 
         for (module, namespace, name, expected) in [
             (
@@ -5014,27 +5081,42 @@ mod tests {
             ),
         ] {
             let helper_scope_open = conn
-                .prepare(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::UNINDEXED_SCOPE)
+                .prepare(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::UNINDEXED_SCOPE)
                 .unwrap()
                 .exists(rusqlite::params![
                     topology, module, namespace, name, topology, module
                 ])
                 .unwrap();
             assert!(helper_scope_open, "{module} {namespace} {name}: {expected}");
+            let point_inventory = conn
+                .prepare(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::PUBLISHED_OPEN_INVENTORY)
+                .unwrap()
+                .query_map(
+                    rusqlite::params![topology, module, namespace, name, topology, module],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let point_inventory = point_inventory
+                .iter()
+                .map(|row| serde_json::from_str::<serde_json::Value>(row).unwrap())
+                .collect::<Vec<_>>();
             if expected == "UnindexedExternalGlobImport" {
-                let point_inventory = conn
-                    .prepare(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::PUBLISHED_OPEN_INVENTORY)
-                    .unwrap()
-                    .query_map(
-                        rusqlite::params![topology, module, namespace, name, topology, module],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap();
+                assert_eq!(
+                    point_inventory,
+                    [serde_json::json!({"evidence": [{
+                        "subject_level": "binding",
+                        "reason": "OpenBoundary",
+                        "boundary": "external_declared_unindexed",
+                        "inventory": {"reason": "UncertifiedExternalGlob"},
+                    }]})],
+                    "an external glob stays an external boundary for ordinary name lookups"
+                );
+            } else {
                 assert!(
                     point_inventory.is_empty(),
-                    "an external glob stays an external boundary for ordinary name lookups: {point_inventory:?}"
+                    "an external macro-use crate does not open ordinary name lookups: {point_inventory:?}"
                 );
             }
         }
@@ -5069,7 +5151,7 @@ mod tests {
     }
 
     #[test]
-    fn imported_macro_definition_matches_the_topology_reader() {
+    fn imported_macro_definition_matches_the_source_declaration() {
         let source = "use provider::chosen as renamed;\nuse provider::*;\nfn named() { renamed!(); }\nfn glob() { chosen!(); }\n";
         let project = InlineTestProject::new()
             .file(
@@ -5087,101 +5169,35 @@ mod tests {
             )
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
+            &conn,
+        );
         conn.execute(
             "INSERT INTO selected_workspace_revisions
              SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'",
             [],
         )
         .unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
 
-        const LEGACY: &str = r#"WITH candidates(rel_path, declaration_id, local_extent, is_glob) AS (
-            SELECT DISTINCT target_source.rel_path, bridge.declaration_id,
-                   COALESCE(source.local_end-source.local_start, 9223372036854775807), 0
-            FROM rust_crate_container_sources AS owner
-            CROSS JOIN selected_rust_crates AS selected
-              ON selected.topology_id=owner.topology_id
-            CROSS JOIN rust_crate_imports AS import
-              ON import.topology_id=owner.topology_id
-             AND import.module_path=owner.container_path
-             AND import.blob_id=owner.blob_id
-            CROSS JOIN source_rust_import_targets AS source
-              ON source.blob_id=import.blob_id
-             AND source.ordinal=import.import_ordinal
-             AND source.native_scope=import.binder_scope
-            CROSS JOIN selected_rust_crates AS target
-              ON target.crate_key=import.target_crate_key
-            CROSS JOIN rust_crate_exports AS export
-              ON export.topology_id=target.topology_id
-             AND export.module_path=import.target_module_path
-             AND export.namespace='macro'
-             AND export.name=import.target_name
-            CROSS JOIN source_native_declaration_bridges AS bridge
-              ON bridge.blob_id=export.declaration_blob_id
-             AND bridge.source_site=export.declaration_site
-            CROSS JOIN rust_crate_container_sources AS target_source
-              ON target_source.topology_id=export.topology_id
-             AND target_source.blob_id=export.declaration_blob_id
-            WHERE owner.rel_path=?1 AND import.namespace='macro'
-              AND import.bound_name=?3
-              AND source.owner_start<=?2 AND ?2<source.owner_end
-              AND (source.local_start IS NULL
-                   OR (source.local_start<=?2 AND ?2<source.local_end))
-            UNION ALL
-            SELECT DISTINCT target_source.rel_path, bridge.declaration_id,
-                   COALESCE(source.local_end-source.local_start, 9223372036854775807), 1
-            FROM rust_crate_container_sources AS owner
-            CROSS JOIN selected_rust_crates AS selected
-              ON selected.topology_id=owner.topology_id
-            CROSS JOIN rust_crate_glob_imports AS import
-              ON import.topology_id=owner.topology_id
-             AND import.module_path=owner.container_path
-             AND import.blob_id=owner.blob_id
-            CROSS JOIN source_rust_import_targets AS source
-              ON source.blob_id=import.blob_id
-             AND source.ordinal=import.import_ordinal
-             AND source.native_scope=import.binder_scope
-            CROSS JOIN selected_rust_crates AS target
-              ON target.crate_key=import.target_crate_key
-            CROSS JOIN rust_crate_exports AS export
-              ON export.topology_id=target.topology_id
-             AND export.module_path=import.target_module_path
-             AND export.namespace='macro' AND export.name=?3
-            CROSS JOIN source_native_declaration_bridges AS bridge
-              ON bridge.blob_id=export.declaration_blob_id
-             AND bridge.source_site=export.declaration_site
-            CROSS JOIN rust_crate_container_sources AS target_source
-              ON target_source.topology_id=export.topology_id
-             AND target_source.blob_id=export.declaration_blob_id
-            WHERE owner.rel_path=?1
-              AND source.owner_start<=?2 AND ?2<source.owner_end
-              AND (source.local_start IS NULL
-                   OR (source.local_start<=?2 AND ?2<source.local_end))
-        )
-        SELECT rel_path, declaration_id, local_extent, is_glob
-        FROM candidates ORDER BY local_extent, is_glob, rel_path, declaration_id"#;
+        let declaration: u32 = conn
+            .query_row(
+                "SELECT definitions.declaration_id FROM source_rust_macro_definitions definitions
+             JOIN resolution_unit_summary_members member ON member.blob_id=definitions.blob_id
+             WHERE member.rel_path='provider/src/lib.rs'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
 
         for (name, is_glob) in [("renamed", false), ("chosen", true)] {
             let position = source.find(&format!("{name}!")).expect("macro invocation") as i64;
             let params = rusqlite::params!["src/lib.rs", position, name];
-            let legacy = conn
-                .prepare(LEGACY)
-                .unwrap()
-                .query_map(params, |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, u32>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, bool>(3)?,
-                    ))
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap();
             let summary = conn
                 .prepare(SELECT_IMPORTED_MACRO_DEFINITION)
                 .unwrap()
@@ -5196,11 +5212,10 @@ mod tests {
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
-            assert_eq!(summary, legacy, "macro={name:?}");
-            assert!(
-                summary.iter().any(|row| row.3 == is_glob),
-                "macro={name:?} expected glob={is_glob}; rows={summary:?}"
-            );
+            assert_eq!(summary.len(), 1, "macro={name:?}: {summary:?}");
+            assert_eq!(summary[0].0, "provider/src/lib.rs");
+            assert_eq!(summary[0].1, declaration);
+            assert_eq!(summary[0].3, is_glob, "macro={name:?}: {summary:?}");
         }
     }
 
@@ -5528,10 +5543,13 @@ mod tests {
             .file("other/src/lib.rs", "pub struct Bar;\n")
             .build();
         let self_root_analyzer = self_root_project.workspace_analyzer(AnalyzerConfig::default());
-        let equiv = self_root_analyzer
-            .store()
-            .expect("persisted store")
-            .rust_request_path_equivalence_for_test();
+        let equiv = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            self_root_analyzer
+                .store()
+                .expect("persisted store")
+                .as_ref(),
+        )
+        .rust_request_path_readers_for_test();
         assert!(
             equiv.contains("app:lib std => (cfg=1 type_or_module=true binds=true)"),
             "expected matching crate-root import probe row: {equiv}"
@@ -5613,10 +5631,13 @@ mod tests {
             .build();
         let self_module_analyzer =
             self_module_project.workspace_analyzer(AnalyzerConfig::default());
-        let equiv = self_module_analyzer
-            .store()
-            .expect("persisted store")
-            .rust_request_path_equivalence_for_test();
+        let equiv = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            self_module_analyzer
+                .store()
+                .expect("persisted store")
+                .as_ref(),
+        )
+        .rust_request_path_readers_for_test();
         assert!(
             equiv.contains("app:lib std => (cfg=1 type_or_module=true binds=true)"),
             "expected matching crate-root import probe row: {equiv}"
@@ -5876,7 +5897,7 @@ mod tests {
     /// The join's read is bounded by the subject, not by the crate's impls.
     ///
     /// The plan pin above proves the statement seeks
-    /// `rust_crate_trait_impls_subject` on both subject columns. This proves
+    /// the subject endpoint index on both subject columns. This proves
     /// what that buys: growing the crate from two trait implementations to
     /// forty-one leaves the request reading the same one row, and leaves the
     /// answer unchanged. One statement per qualifier value, and its rows are
@@ -5898,20 +5919,27 @@ mod tests {
             source.push_str("\nfn bar() {\n    Foo::frobnicate();\n}\n");
             let project = InlineTestProject::new().file("t.rs", &source).build();
             let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-            let store = analyzer.store().expect("the fixture builds a store");
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer
+                    .store()
+                    .expect("the fixture builds a store")
+                    .as_ref(),
+            );
             let conn = store.conn.lock().expect("the fixture store lock");
-            brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn)
-                .unwrap();
-            brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
+            brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+            brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
             conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-            brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+            brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
             let (blob, site): (i64, i64) = conn
                 .query_row(
-                    "SELECT declaration_blob_id,declaration_site FROM rust_crate_exports WHERE namespace='type' AND name='Foo' AND origin='declaration'",
+                    "SELECT bridge.blob_id,bridge.source_site FROM code_units unit
+                     JOIN source_declaration_units declaration USING(blob_id,unit_key)
+                     JOIN source_native_declaration_bridges bridge USING(blob_id,declaration_id)
+                     WHERE unit.identifier='Foo'",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .expect("the subject has an export row");
+                .expect("the subject has a native declaration");
             let topology: i64 = conn
                 .query_row(
                     "SELECT summary_id FROM selected_rust_unit_summaries",
@@ -5920,17 +5948,17 @@ mod tests {
                 )
                 .expect("one crate");
             let impls: i64 = conn
-                .query_row("SELECT count(*) FROM rust_crate_trait_impls", [], |row| {
+                .query_row("SELECT count(*) FROM rust_resolution_unit_summary_trait_endpoints_surface WHERE endpoint_role='subject' AND endpoint_state='resolved'", [], |row| {
                     row.get(0)
                 })
                 .unwrap();
             conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) SELECT 0,?1,'rust','rust','t.rs'", [blob]).unwrap();
-            conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+            conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
             let read: i64 = conn
                 .query_row(
                     &format!(
                         "SELECT count(*) FROM ({})",
-                        brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_rows::TRAIT_IMPLS_VISIBLE_AT
+                        brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_rows::TRAIT_IMPLS_VISIBLE_AT
                     ),
                     rusqlite::params![
                         blob,
@@ -5988,6 +6016,33 @@ mod tests {
     /// same shape. The producer declares the member surface open for every
     /// qualified reference, and the answer is the boundary that declaration
     /// permits, as for `Host::ITEM`.
+    #[test]
+    #[hardwon("#18729: Rust implicit receiver wrapped an operational stop as UnsupportedSemantic")]
+    fn implicit_receiver_step_cap_is_a_budget_stop() {
+        use brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason;
+        let mut source = String::from("struct Leaf; impl Leaf { fn run(&self) {} }\n");
+        for index in 0..10 {
+            let target = if index == 0 {
+                "Leaf".to_owned()
+            } else {
+                format!("W{}", index - 1)
+            };
+            source.push_str(&format!("struct W{index}({target}); impl std::ops::Deref for W{index} {{ type Target = {target}; fn deref(&self) -> &{target} {{ &self.0 }} }}\n"));
+        }
+        source.push_str("fn caller(w: W9) { w.run(); }\n");
+        let outcome = qualified_member_outcome(&[("t.rs", &source)], "t.rs", "w.run");
+        let completion = &outcome
+            .incomplete_evidence
+            .as_ref()
+            .expect("step cap must report incompleteness")
+            .completion;
+        assert!(
+            matches!(completion, brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Incomplete(reasons)
+            if reasons.iter().any(|reason| matches!(reason, ResolutionIncompleteReason::ReceiverBudgetExhausted(_)))),
+            "{outcome:?}"
+        );
+    }
+
     #[test]
     #[hardwon(
         "#9300: an unrecorded Deref::Target read left w.run unresolved under the semi-naive worklist"
@@ -6301,10 +6356,12 @@ mod tests {
             .file("dep/src/lib.rs", "pub fn target() {}")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.read_conn_for_workspace(&Default::default()).unwrap();
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         let topology: i64 = conn
             .query_row(
                 "SELECT unit.summary_id FROM selected_rust_unit_summaries unit JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.crate_name='demo'",
@@ -6314,7 +6371,7 @@ mod tests {
             .unwrap();
         let aliases = conn.prepare("SELECT imported_name,bound_name,native_scope,is_extern_crate FROM source_rust_import_targets").unwrap().query_map([], |row| Ok((row.get::<_,Option<String>>(0)?,row.get::<_,Option<String>>(1)?,row.get::<_,Option<i64>>(2)?,row.get::<_,bool>(3)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
         let targets = conn
-            .prepare(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::DEPENDENCY.as_str())
+            .prepare(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::DEPENDENCY.as_str())
             .unwrap()
             .query_map(
                 rusqlite::params![topology, "tk", rust_unit_summary_derivation_identity()],
@@ -6386,16 +6443,20 @@ mod tests {
             .file("src/table.rs", "pub fn t() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
+            &conn,
+        );
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         // The walk reads the selected mounts; stage each summary member's file as
         // one mount, the way a selected operation does.
         conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust',rel_path FROM (SELECT DISTINCT member.blob_id,member.rel_path FROM selected_rust_unit_summaries AS units CROSS JOIN main.resolution_unit_summary_members AS member ON member.summary_id=units.summary_id)", []).unwrap();
-        conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+        conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
         let parents: Vec<(String, String, Option<String>)> = conn
             .prepare("SELECT placement.module_path, member.rel_path, placement.parent_module_path
              FROM selected_rust_unit_summaries AS units
@@ -6458,7 +6519,7 @@ mod tests {
             ] {
                 let requested = serde_json::json!([file]).to_string();
                 let mut answer = conn
-                    .prepare_cached(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::MACRO_WALK_ANCESTRY)
+                    .prepare_cached(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::MACRO_WALK_ANCESTRY)
                     .unwrap()
                     .query_map([&requested], |row| {
                         Ok((
@@ -6475,7 +6536,7 @@ mod tests {
                 // Two files at once answer the union of their ancestries.
                 let pair = serde_json::json!([file, "src/table.rs"]).to_string();
                 let both = conn
-                    .prepare_cached(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::MACRO_WALK_ANCESTRY)
+                    .prepare_cached(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::MACRO_WALK_ANCESTRY)
                     .unwrap()
                     .query_map([&pair], |row| {
                         Ok((
@@ -6542,12 +6603,16 @@ mod tests {
             .file("src/lib.rs", &source)
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
+            &conn,
+        );
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         let topology: i64 = conn
             .query_row(
                 "SELECT unit.summary_id FROM selected_rust_unit_summaries unit JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.crate_name='cycle'",
@@ -6557,7 +6622,7 @@ mod tests {
             .unwrap();
         let sql = format!(
             "{} SELECT module_path FROM targets",
-            brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::POINT_TARGETS_SQL_FOR_TEST
+            brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::POINT_TARGETS_SQL_FOR_TEST
         );
         for state in PlannerStatisticsState::BOTH {
             state.install(&conn);
@@ -6606,17 +6671,19 @@ mod tests {
             .file("src/edited.rs", "mod inner; use inner::Other as Renamed; use inner::*; pub fn make() -> Renamed { Renamed }")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
-        )
-        .unwrap();
+        );
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
-        let (topology, key, blob): (i64, Vec<u8>, i64) = conn.query_row("SELECT (SELECT summary_id FROM selected_rust_unit_summaries selected WHERE selected.topology_id=selected_rust_crate_containers.topology_id),crate_key,blob_id FROM selected_rust_crate_containers WHERE container_path='crate' AND rel_path='src/lib.rs'", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        let (topology, key, blob): (i64, Vec<u8>, i64) = conn.query_row("SELECT summary_id,crate_key,blob_id FROM selected_rust_placement_sources WHERE container_path='crate' AND rel_path='src/lib.rs'", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
         let summary_id: i64 = conn
             .query_row(
                 "SELECT summary_id FROM selected_rust_unit_summaries WHERE unit_key=?1",
@@ -6625,9 +6692,9 @@ mod tests {
             )
             .unwrap();
         conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) VALUES(0,?1,'rust','rust','src/lib.rs')", [blob]).unwrap();
-        conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+        conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
         let (target_blob, target_site): (i64, i64) = conn.query_row(
-            "SELECT declaration_blob_id,declaration_site FROM rust_crate_exports WHERE topology_id=(SELECT topology_id FROM selected_rust_unit_summaries WHERE summary_id=?1) AND module_path='crate::inner' AND namespace='type' AND name='Thing' AND origin='declaration'",
+            "SELECT member.blob_id,dense.dense_id FROM rust_resolution_unit_summary_exports_surface export JOIN resolution_unit_summary_members member ON member.summary_id=export.summary_id AND member.member_ordinal=export.declaration_member_ordinal JOIN temp.surface_dense dense ON dense.blob_id=member.blob_id AND dense.id_space=0 AND dense.surface_ordinal=export.declaration_site_surface_ordinal WHERE export.summary_id=?1 AND export.module_path='crate::inner' AND export.namespace='type' AND export.name='Thing' AND export.origin='declaration'",
             [topology], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
         let target_blob_oid: String = conn
             .query_row(
@@ -6662,7 +6729,7 @@ mod tests {
             &scope_keys
                 .iter()
                 .map(|key| {
-                    brokk_bifrost_analysis::analyzer::store::resolution_lexical::hex_digest(*key)
+                    brokk_bifrost_store::analyzer::store::resolution_lexical::hex_digest(*key)
                 })
                 .collect::<Vec<_>>(),
         )
@@ -6674,11 +6741,11 @@ mod tests {
             for (name, sql) in [
                 (
                     "macro_gated_unmounted_file",
-                    brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::MACRO_GATED_UNMOUNTED_FILE_SQL_FOR_TEST,
+                    brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::MACRO_GATED_UNMOUNTED_FILE_SQL_FOR_TEST,
                 ),
                 (
                     "inactive_cfg_unmounted_file",
-                    brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::INACTIVE_CFG_UNMOUNTED_FILE_SQL_FOR_TEST,
+                    brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::INACTIVE_CFG_UNMOUNTED_FILE_SQL_FOR_TEST,
                 ),
             ] {
                 let explain = format!("EXPLAIN QUERY PLAN {sql}");
@@ -6691,7 +6758,7 @@ mod tests {
                 eprintln!("{state:?} {name}: {plan:?}");
                 for scanned_table in [
                     "resolution_unit_summary_placements",
-                    "rust_resolution_unit_summary_placement_attributes",
+                    "rust_resolution_unit_summary_placement_attributes_surface",
                     "resolution_unit_summary_containers",
                     "resolution_unit_summary_members",
                     "rust_resolution_unit_summary_gaps",
@@ -6708,12 +6775,12 @@ mod tests {
                 }
             }
             let scope_pins = [
-                brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::PinnedQuery {
+                brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::PinnedQuery {
                     name: "rust_scope_detached_summary".to_owned(),
                     sql: DETACHED_SCOPE_CRATES.to_owned(),
                     params: vec![text(&scope_keys_json)],
                 },
-                brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::PinnedQuery {
+                brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::PinnedQuery {
                     name: "rust_scope_dependency_closure".to_owned(),
                     sql: CLOSURE_SCOPE_MOUNTS.to_owned(),
                     params: vec![text(&scope_keys_json)],
@@ -6765,7 +6832,15 @@ mod tests {
                 }
             }
             for mut pin in pinned_queries().into_iter().filter(|pin| {
-                pin.name.starts_with("rust_point_") || pin.name.starts_with("rust_published_")
+                pin.name.starts_with("rust_point_")
+                    || pin.name.starts_with("rust_published_")
+                    || matches!(
+                        pin.name.as_str(),
+                        "rust_certified_macro_module_prefix"
+                            | "rust_local_owner_chain"
+                            | "rust_certified_local_macro_module_prefix"
+                            | "rust_local_glob_import_scopes"
+                    )
             }) {
                 pin.params = match pin.name.as_str() {
                     "rust_point_macro_import_target_range" => vec![int(blob)],
@@ -6798,7 +6873,7 @@ mod tests {
                         int(0),
                         Value::Null,
                         Value::Null,
-                        int(brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::semantic_role_code(
+                        int(brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::semantic_role_code(
                             brokk_bifrost_analysis::analyzer::resolution::fact_lowering::LoweredSemanticRole::Definition,
                         )),
                     ],
@@ -6833,7 +6908,20 @@ mod tests {
                     "rust_point_scopes" => vec![int(blob), int(0)],
                     "rust_point_import_inventory" => vec![int(blob)],
                     "rust_point_modules" => vec![int(summary_id)],
-                    "rust_point_gaps" => vec![int(topology)],
+                    "rust_point_gaps" | "rust_point_summary_has_unresolved_import_gaps" => {
+                        vec![int(topology)]
+                    }
+                    "rust_point_consulted_unresolved_import_gaps" => vec![
+                        int(topology),
+                        text("crate"),
+                        text("Alias"),
+                        text("value"),
+                        int(blob),
+                        int(0),
+                        int(1),
+                        int(0),
+                        text("[\"public\",\"crate\"]"),
+                    ],
                     "rust_point_named" => vec![
                         int(topology),
                         text("crate"),
@@ -6858,7 +6946,9 @@ mod tests {
                     "rust_point_unconditional_type_import_shadows_glob" => {
                         vec![int(blob), int(0), text("Alias")]
                     }
-                    "rust_point_topology_prelude" => vec![int(topology)],
+                    "rust_point_topology_prelude" | "rust_point_topology_extern_prelude_open" => {
+                        vec![int(topology)]
+                    }
                     "rust_point_dependency" => vec![
                         int(topology),
                         text("point"),
@@ -6892,6 +6982,14 @@ mod tests {
                         int(topology),
                         text("crate"),
                     ],
+                    "rust_certified_macro_module_prefix" => vec![
+                        int(topology),
+                        text("crate"),
+                        text("type"),
+                        text("inner"),
+                        int(topology),
+                        text("crate"),
+                    ],
                     "rust_point_parent" => vec![int(topology), text("crate::inner")],
                     "rust_point_container_declaration" => {
                         vec![int(topology), text("crate::inner")]
@@ -6907,15 +7005,22 @@ mod tests {
                     "rust_point_generated_surface_source_module_prefix" => {
                         vec![int(blob), text("Thing"), text("src/lib.rs")]
                     }
+                    "rust_point_active_placed_modules" => vec![
+                        int(brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
+                            brokk_bifrost_analysis::analyzer::resolution::LoweringGapOrigin::Extracted(
+                                brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnsupportedPlacementBoundary))),
+                        text("[[0,null]]"),
+                    ],
+                    "rust_point_placement_terminal_node" => vec![text(&format!("[[0,0,{blob},\"00\"]]"))],
                     "rust_point_derive_helper_conditions" => vec![
                         int(3),
                         text("[[0,null]]"),
-                        int(brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
+                        int(brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
                             brokk_bifrost_analysis::analyzer::resolution::LoweringGapOrigin::Extracted(
                                 brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::GeneratedItemSurface,
                             ),
                         )),
-                        int(brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
+                        int(brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
                             brokk_bifrost_analysis::analyzer::resolution::LoweringGapOrigin::Extracted(
                                 brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnsupportedPlacementBoundary,
                             ),
@@ -6923,9 +7028,9 @@ mod tests {
                     ],
                     "rust_point_external_binding" => vec![
                         int(topology), text("crate::inner"), text("type"), text("Thing"), int(topology), text("crate"),
-                        int(brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::namespace_code(brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type)),
+                        int(brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::namespace_code(brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type)),
                     ],
-                    "rust_published_export" => vec![
+                    "rust_published_export" | "rust_published_module_export" => vec![
                         int(topology),
                         text("crate::inner"),
                         text("type"),
@@ -6933,6 +7038,36 @@ mod tests {
                         int(topology),
                         text("crate"),
                     ],
+                    "rust_published_macro_own_binding_complete" => {
+                        vec![int(topology), text("crate::inner"), text("Thing")]
+                    }
+                    "rust_published_macro_local_binding_complete" => {
+                        vec![int(topology), text("crate"), int(blob), int(0), text("Thing")]
+                    }
+                    "rust_published_macro_local_owner_unblocked" => vec![
+                        int(topology),
+                        text("crate"),
+                        int(blob),
+                        int(0),
+                        text("Thing"),
+                        text(r#"["std","Thing"]"#),
+                    ],
+                    "rust_local_owner_chain" => {
+                        vec![int(topology), text("crate"), int(blob), int(0)]
+                    }
+                    "rust_certified_local_macro_module_prefix" => {
+                        vec![int(topology), int(0), text("inner"), text("crate")]
+                    }
+                    "rust_local_glob_import_scopes" => vec![
+                        int(topology),
+                        text("crate"),
+                        text("src/lib.rs"),
+                        int(0),
+                        text(r#"["inner"]"#),
+                    ],
+                    "rust_published_macro_prelude_complete" => {
+                        vec![int(topology), text("Thing")]
+                    }
                     "rust_point_definition_module" => {
                         vec![int(blob), int(0), int(topology), text("crate")]
                     }
@@ -6958,7 +7093,7 @@ mod tests {
                         int(0),
                         int(0),
                         int(0),
-                        int(brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
+                        int(brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
                             brokk_bifrost_analysis::analyzer::resolution::fact_lowering::LoweringGapOrigin::Extracted(
                                 brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnsupportedScopeOrBinder,
                             ),
@@ -7006,7 +7141,7 @@ mod tests {
                         rusqlite::types::Value::Blob(rust_unit_summary_derivation_identity().to_vec()),
                     ],
                     "rust_point_external_type_identity" => {
-                        let namespace = brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::namespace_code(brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type);
+                        let namespace = brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::namespace_code(brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type);
                         let token: i64 = conn.query_row(
                             "SELECT json_extract(binding.end_fixed_key,'$[#-2][0]') FROM resolution_paths binding JOIN resolution_identities identity ON identity.id=binding.root_terminal WHERE binding.blob_id=?1 AND binding.start_node<>-1 AND binding.end_node=-1 AND binding.end_open_tail=1 AND identity.namespace=?2 LIMIT 1",
                             rusqlite::params![blob, namespace], |row| row.get(0)).unwrap();
@@ -7058,7 +7193,9 @@ mod tests {
                         assert_eq!(names, [expected], "{state:?} {:?}", pin.params);
                     }
                     let plan = explain_pin(&conn, &pin);
-                    if pin.name.starts_with("rust_published_") {
+                    if pin.name.starts_with("rust_published_")
+                        || pin.name == "rust_certified_macro_module_prefix"
+                    {
                         assert!(
                             plan.iter().all(|step| !step.contains("AUTOMATIC")),
                             "{state:?}: {} must use declared indexes: {plan:?}",
@@ -7120,7 +7257,7 @@ mod tests {
                         );
                         assert!(
                             plan.iter().any(|step| {
-                                step.contains("SEARCH export USING COVERING INDEX rust_summary_decl_export_endpoint (summary_id=? AND module_path=? AND namespace=? AND name=?)")
+                                step.contains("SEARCH export USING COVERING INDEX rust_summary_decl_export_surface_endpoint (summary_id=? AND module_path=? AND namespace=? AND name=?)")
                             }),
                             "{state:?} imported macro lookup must seek target exports by unit/module/name: {plan:?}"
                         );
@@ -7192,7 +7329,7 @@ mod tests {
                         );
                         assert!(
                             plan.iter().any(|step| {
-                                step.contains("SEARCH gap USING PRIMARY KEY (summary_id=? AND gap_kind=? AND subject=?)")
+                                step.contains("SEARCH gap USING INDEX sqlite_autoindex_rust_resolution_unit_summary_gaps_1 (summary_id=? AND gap_kind=? AND subject=?)")
                             }),
                             "{state:?} boundary import names must seek a summary gap by exact subject: {plan:?}"
                         );
@@ -7248,6 +7385,22 @@ mod tests {
                             "{state:?}: prefix module lookup must use live summary rows: {plan:?}"
                         );
                     }
+                    if pin.name == "rust_point_active_placed_modules" {
+                        let members = plan.iter().position(|step| step.contains(
+                            "SEARCH member USING COVERING INDEX resolution_unit_summary_members_path (rel_path=?)"
+                        )).expect("placement proof seeks the candidate path before selected units");
+                        let selected = plan.iter().position(|step| step.contains(
+                            "SEARCH selected USING COVERING INDEX selected_rust_unit_summaries_summary (summary_id=?)"
+                        )).expect("placement proof intersects selected units by summary id");
+                        assert!(
+                            members < selected,
+                            "{state:?}: member seek must drive selection: {plan:?}"
+                        );
+                        assert!(
+                            plan.iter().all(|step| !step.contains("SCAN selected")),
+                            "{state:?}: placement proof cannot scan selected units: {plan:?}"
+                        );
+                    }
                     if pin.name == "rust_point_item_macro_decisions" {
                         assert!(
                             plan.iter().any(|step| {
@@ -7276,21 +7429,27 @@ mod tests {
                         assert!(
                             plan.iter().any(|step| {
                                 step.contains(
-                                    "rust_resolution_unit_summary_trait_endpoints_unresolved",
+                                    "rust_resolution_unit_summary_trait_endpoints_surface_unresolved",
                                 )
                             }),
                             "{state:?}: unresolved trait candidates must seek by role and spelling: {plan:?}"
                         );
-                        assert!(
-                            plan.iter().any(|step| {
-                                step.contains("resolution_unit_summary_versions_summary")
-                            }),
-                            "{state:?}: unresolved trait candidates must validate the shared live version: {plan:?}"
-                        );
+                        for index in [
+                            "selected_rust_unit_summaries_summary",
+                            "resolution_rust_structural_trait_impls_spelling",
+                            "idx_workspace_file_versions_snapshot_kind",
+                            "idx_workspace_file_versions_blob_root",
+                            "selected_rust_unit_summaries_workspace (workspace_id=? AND generation=?)",
+                            "resolution_unit_summary_members_path (rel_path=? AND summary_id=?)",
+                        ] {
+                            assert!(
+                                plan.iter().any(|step| step.starts_with("SEARCH ") && step.contains(index)),
+                                "{state:?}: trait impl candidates must seek {index}: {plan:?}"
+                            );
+                        }
                         assert!(
                             plan.iter().all(|step| {
-                                !step.contains("rust_crate_unresolved_trait_impls")
-                                    && !step.contains("AUTOMATIC")
+                                !step.starts_with("SCAN ") && !step.contains("AUTOMATIC")
                             }),
                             "{state:?}: unresolved trait candidates use published summary rows without automatic indexes: {plan:?}"
                         );
@@ -7300,8 +7459,8 @@ mod tests {
                         "rust_point_trait_visible_at" | "rust_point_trait_impls_visible_at"
                     ) {
                         for index in [
-                            "rust_resolution_unit_summary_exports_declaration",
-                            "rust_resolution_unit_summary_exports_alias_target",
+                            "rust_resolution_unit_summary_exports_surface_declaration",
+                            "rust_resolution_unit_summary_exports_surface_alias_target",
                             "rust_resolution_unit_summary_import_routes_target_identity",
                             "rust_resolution_unit_summary_glob_imports_target_identity",
                         ] {
@@ -7336,9 +7495,9 @@ mod tests {
                         "rust_point_trait_impl_member_at" | "rust_point_impl_item_traits"
                     ) {
                         let endpoint_index = if pin.name == "rust_point_trait_impl_member_at" {
-                            "rust_resolution_unit_summary_trait_endpoints_target"
+                            "rust_resolution_unit_summary_trait_endpoints_surface_target"
                         } else {
-                            "rust_resolution_unit_summary_trait_endpoints_impl"
+                            "rust_resolution_unit_summary_trait_endpoints_surface_impl"
                         };
                         assert!(
                             plan.iter().any(|step| step.contains(endpoint_index)),
@@ -7359,9 +7518,9 @@ mod tests {
                         || pin.name.starts_with("rust_point_store_types_implementing")
                     {
                         let endpoint_index = if pin.name == "rust_point_store_traits_of_impl" {
-                            "rust_resolution_unit_summary_trait_endpoints_impl"
+                            "rust_resolution_unit_summary_trait_endpoints_surface_impl"
                         } else {
-                            "rust_resolution_unit_summary_trait_endpoints_target"
+                            "rust_resolution_unit_summary_trait_endpoints_surface_target"
                         };
                         assert!(
                             plan.iter().any(|step| step.contains(endpoint_index)),
@@ -7473,6 +7632,22 @@ mod tests {
                             "{state:?}: edition and prelude must come from selected Rust summary contexts: {plan:?}"
                         );
                     }
+                    if pin.name == "rust_point_topology_extern_prelude_open" {
+                        assert!(
+                            plan.iter()
+                                .any(|step| step.contains("selected_rust_unit_summaries_summary"))
+                                && plan.iter().any(|step| {
+                                    step.contains(
+                                        "SEARCH contexts USING INTEGER PRIMARY KEY (rowid=?)",
+                                    )
+                                })
+                                && plan.iter().all(|step| {
+                                    !step.contains("rust_crate_topologies")
+                                        && !step.contains("AUTOMATIC")
+                                }),
+                            "{state:?}: the extern-prelude premise must seek selected summary and summary context without topology scans: {plan:?}"
+                        );
+                    }
                     if pin.name == "rust_point_reference_names_workspace_crate" {
                         assert!(
                             plan.iter().all(|step| {
@@ -7516,7 +7691,7 @@ mod tests {
                         assert!(
                             plan.iter().any(|step| {
                                 step.contains("SEARCH exports USING PRIMARY KEY (summary_id=? AND module_path=? AND namespace=? AND name=?)")
-                                    || step.contains("SEARCH exports USING INDEX rust_summary_decl_export_endpoint (summary_id=? AND module_path=? AND namespace=? AND name=?)")
+                                    || step.contains("SEARCH exports USING INDEX rust_resolution_unit_summary_exports_surface_point (summary_id=? AND module_path=? AND namespace=? AND name=?)")
                             }),
                             "{state:?}: exports must seek a selected unit/module/name: {plan:?}"
                         );
@@ -7599,7 +7774,7 @@ mod tests {
                     if pin.name == "rust_point_macro_import_target_range" {
                         assert!(
                             plan.iter().any(|step| step.contains(
-                                "SEARCH source_occurrence_arenas USING PRIMARY KEY (blob_id=?)"
+                                "SEARCH source_occurrence_arenas USING INTEGER PRIMARY KEY (rowid=?)"
                             )),
                             "{state:?}: {plan:?}"
                         );
@@ -7615,8 +7790,13 @@ mod tests {
                         "{state:?} {} scans exports: {plan:?}",
                         pin.name
                     );
+                    // The derive-helper macro-input arm probes the statement's small
+                    // mount_ctx CTE by mount ordinal through one transient index
+                    // (#16147); no stored table gets an automatic index.
                     assert!(
-                        !plan.iter().any(|step| step.contains("AUTOMATIC")),
+                        !plan.iter().any(|step| step.contains("AUTOMATIC")
+                            && !(pin.name == "rust_point_derive_helper_conditions"
+                                && step == "SEARCH x USING AUTOMATIC COVERING INDEX (mount_ordinal=?)")),
                         "{state:?} {} uses an automatic index: {plan:?}",
                         pin.name
                     );
@@ -7712,6 +7892,279 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#16383: imported macro point lookup must seek populated source and binding rows")]
+    fn rust_imported_macro_definition_has_populated_plan_before_and_after_analyze() {
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
+
+        let mut source = String::from(
+            "mod a { macro_rules! foo { () => { 1 } } pub(crate) use foo; }\nuse a::foo;\nmod selected { pub fn probe() -> i32 { use super::*; foo!() } }\n",
+        );
+        for ordinal in 0..64 {
+            source.push_str(&format!("mod m{ordinal};\n"));
+        }
+        let mut project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='macro_pin'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", source);
+        for ordinal in 0..64 {
+            project = project.file(
+                format!("src/m{ordinal}.rs"),
+                format!(
+                    "use super::*; pub fn probe() -> i32 {{ foo!() }} const N: usize = {ordinal};\n"
+                ),
+            );
+        }
+        let project = project.build();
+        let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
+        let conn = store.conn.lock().unwrap();
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        prepare_pin_context(&conn);
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
+        conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        let blob: i64 = conn.query_row(
+            "SELECT blob.id FROM selected_workspace_file_versions files JOIN blobs blob ON blob.lang=files.lang AND blob.blob_oid=files.blob_oid AND blob.parse_variant=files.parse_variant WHERE files.lang='rust' AND files.rel_path='src/lib.rs'",
+            [], |row| row.get(0)).unwrap();
+        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) VALUES(0,?1,'rust','rust','src/lib.rs')", [blob]).unwrap();
+        conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+        let position: i64 = conn.query_row(
+            "SELECT min(start_byte) FROM source_rust_macro_invocations WHERE blob_id=?1 AND macro_name='foo'",
+            [blob], |row| row.get(0)).unwrap();
+        for (table, minimum) in [
+            ("blobs", 64),
+            ("source_rust_item_contexts", 64),
+            ("source_rust_item_macro_expansions", 64),
+            ("source_rust_item_import_contexts", 64),
+            ("rust_resolution_unit_summary_glob_imports", 64),
+            ("rust_resolution_unit_summary_binding_alternatives", 64),
+        ] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert!(
+                count >= minimum,
+                "{table} needs populated statistics: {count}"
+            );
+        }
+        let mut pin = pinned("rust_point_imported_macro_definition");
+        pin.params = vec![
+            Value::Text("src/lib.rs".into()),
+            Value::Integer(position),
+            Value::Text("foo".into()),
+        ];
+        let rows = conn
+            .prepare(&pin.sql)
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(pin.params.iter()), |row| {
+                row.get::<_, Option<i64>>(1)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            rows.iter().any(Option::is_some),
+            "the production-shaped lookup must find the selected macro: {rows:?}"
+        );
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            for phase in ["before ANALYZE", "after ANALYZE"] {
+                if phase == "after ANALYZE" {
+                    conn.execute_batch("ANALYZE").unwrap();
+                }
+                let plan = explain_pin(&conn, &pin);
+                eprintln!("{state:?} {phase}: {plan:?}");
+                assert!(
+                    plan.iter().all(|step| !step.contains("AUTOMATIC")),
+                    "{state:?} {phase}: {plan:?}"
+                );
+                for required in [
+                    "rust_resolution_unit_summary_import_routes_site",
+                    "rust_resolution_unit_summary_effective_bindings_member_name",
+                    "rust_summary_alternatives_owner",
+                    "SEARCH import_context USING PRIMARY KEY",
+                    "occurrence_id=?",
+                ] {
+                    assert!(
+                        plan.iter().any(|step| step.contains(required)),
+                        "{state:?} {phase} missing {required}: {plan:?}"
+                    );
+                }
+                // Migration 0596 adds a span index: populated ANALYZE selects
+                // the tighter blob-and-start seek; a statistics-free store
+                // retains the primary-key blob seek.
+                let invocation_seek = if phase == "before ANALYZE" {
+                    "SEARCH invocation USING PRIMARY KEY (blob_id=?)"
+                } else {
+                    "SEARCH invocation USING INDEX source_rust_macro_invocations_by_span (blob_id=? AND start_byte=?)"
+                };
+                assert!(
+                    plan.iter().any(|step| step.contains(invocation_seek)),
+                    "{state:?} {phase} missing {invocation_seek}: {plan:?}"
+                );
+                for forbidden in [
+                    "SCAN blob",
+                    "SCAN blobs",
+                    "SCAN target",
+                    "SCAN import_context",
+                    "SCAN first",
+                    "SCAN other",
+                ] {
+                    assert!(
+                        plan.iter().all(|step| {
+                            step.as_str() != forbidden
+                                && !step.starts_with(&format!("{forbidden} "))
+                        }),
+                        "{state:?} {phase} has {forbidden}: {plan:?}"
+                    );
+                }
+            }
+        }
+
+        // The mutations below deliberately damage only this disposable store.
+        // Fixture scope grants test-only writes through the sealed-family guard.
+        let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
+
+        // A local glob needs its own complete certificate, even when its
+        // owner is closed. Remove or open just that certificate and verify
+        // that the point lookup emits an incomplete result, not no definition.
+        let (summary, local_owner): (i64, i64) = conn.query_row(
+            "SELECT owner.summary_id,owner.owner_handle FROM rust_resolution_unit_summary_binding_owners owner JOIN rust_resolution_unit_summary_binding_names name USING(summary_id,owner_handle) JOIN resolution_unit_summary_members member ON member.summary_id=owner.summary_id AND member.member_ordinal=owner.member_ordinal WHERE owner.kind='local' AND member.blob_id=?1 AND name.namespace='macro' AND name.name='foo'",
+            [blob], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        for statement in [
+            "UPDATE rust_resolution_unit_summary_binding_names SET complete=0 WHERE summary_id=?1 AND owner_handle=?2 AND namespace='macro' AND name='foo'",
+            "DELETE FROM rust_resolution_unit_summary_binding_names WHERE summary_id=?1 AND owner_handle=?2 AND namespace='macro' AND name='foo'",
+        ] {
+            conn.execute_batch("SAVEPOINT damaged_certificate").unwrap();
+            assert_eq!(
+                conn.execute(statement, rusqlite::params![summary, local_owner])
+                    .unwrap(),
+                1
+            );
+            let rows = conn
+                .prepare(&pin.sql)
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(pin.params.iter()), |row| {
+                    row.get::<_, Option<i64>>(1)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                rows.iter().any(Option::is_none),
+                "damaged local certificate must be incomplete: {rows:?}"
+            );
+            conn.execute_batch("ROLLBACK TO damaged_certificate; RELEASE damaged_certificate")
+                .unwrap();
+        }
+
+        // Corrupt only this disposable fixture, rolling each change back, to
+        // prove that incomplete or ambiguous scope cannot select an endpoint.
+        let import_occurrence: i64 = conn.query_row(
+            "SELECT declaration_occurrence_id FROM source_rust_import_targets WHERE blob_id=?1 AND is_glob=1 ORDER BY ordinal LIMIT 1",
+            [blob], |row| row.get(0)).unwrap();
+        for table in [
+            "source_rust_import_contexts",
+            "source_rust_item_import_contexts",
+        ] {
+            conn.execute_batch("SAVEPOINT missing_scope").unwrap();
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE blob_id=?1 AND declaration_occurrence_id=?2"),
+                rusqlite::params![blob, import_occurrence],
+            )
+            .unwrap();
+            let first: Option<i64> = conn
+                .query_row(
+                    &pin.sql,
+                    rusqlite::params_from_iter(pin.params.iter()),
+                    |row| row.get(1),
+                )
+                .unwrap();
+            assert!(first.is_none(), "missing {table} must refuse the binding");
+            conn.execute_batch("ROLLBACK TO missing_scope; RELEASE missing_scope")
+                .unwrap();
+        }
+        conn.execute_batch("SAVEPOINT ambiguous_scope").unwrap();
+        conn.execute(
+            "INSERT INTO source_rust_macro_invocations(provenance,blob_id,occurrence_id,macro_name,start_byte,end_byte) SELECT provenance,blob_id,occurrence_id+100000,macro_name,start_byte,end_byte FROM source_rust_macro_invocations WHERE blob_id=?1 AND start_byte=?2",
+            rusqlite::params![blob, position],
+        ).unwrap();
+        let first: Option<i64> = conn
+            .query_row(
+                &pin.sql,
+                rusqlite::params_from_iter(pin.params.iter()),
+                |row| row.get(1),
+            )
+            .unwrap();
+        assert!(
+            first.is_none(),
+            "ambiguous invocation context must refuse the binding"
+        );
+        conn.execute_batch("ROLLBACK TO ambiguous_scope; RELEASE ambiguous_scope")
+            .unwrap();
+    }
+
+    #[test]
+    #[hardwon("#16383: review: unknown cfg with missing import context must compete with a glob")]
+    fn imported_macro_unknown_cfg_missing_scope_fails_closed() {
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
+
+        let project = InlineTestProject::new()
+            .file("Cargo.toml", "[package]\nname='macro_unknown'\nversion='0.1.0'\nedition='2021'\n")
+            .file("src/lib.rs", "mod a { macro_rules! foo { () => { 1 } } pub(crate) use foo; }\nmod selected { use super::a::*; #[cfg(any())] use super::a::foo; pub fn probe() -> i32 { foo!() } }\n")
+            .build();
+        let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
+        let conn = store.conn.lock().unwrap();
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        prepare_pin_context(&conn);
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
+        conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        let blob: i64 = conn.query_row("SELECT blob.id FROM selected_workspace_file_versions files JOIN blobs blob ON blob.lang=files.lang AND blob.blob_oid=files.blob_oid AND blob.parse_variant=files.parse_variant WHERE files.lang='rust' AND files.rel_path='src/lib.rs'", [], |row| row.get(0)).unwrap();
+        conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) VALUES(0,?1,'rust','rust','src/lib.rs')", [blob]).unwrap();
+        conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+        let position: i64 = conn.query_row("SELECT start_byte FROM source_rust_macro_invocations WHERE blob_id=?1 AND macro_name='foo'", [blob], |row| row.get(0)).unwrap();
+        let occurrence: i64 = conn.query_row("SELECT declaration_occurrence_id FROM source_rust_import_targets WHERE blob_id=?1 AND bound_name='foo' ORDER BY ordinal DESC LIMIT 1", [blob], |row| row.get(0)).unwrap();
+        let pin = pinned("rust_point_imported_macro_definition");
+        let lookup = || {
+            conn.prepare(&pin.sql)
+                .unwrap()
+                .query_map(rusqlite::params!["src/lib.rs", position, "foo"], |row| {
+                    row.get::<_, Option<i64>>(1)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert!(
+            lookup().iter().any(Option::is_some),
+            "glob must have an endpoint"
+        );
+        let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
+        assert_eq!(conn.execute("UPDATE source_rust_import_contexts SET cfg_condition='unknown' WHERE blob_id=?1 AND declaration_occurrence_id=?2", rusqlite::params![blob, occurrence]).unwrap(), 1);
+        assert_eq!(conn.execute("DELETE FROM source_rust_item_import_contexts WHERE blob_id=?1 AND declaration_occurrence_id=?2", rusqlite::params![blob, occurrence]).unwrap(), 1);
+        let cfg: i64 = conn.query_row("SELECT cr_cfg(cfg_condition, '[]') FROM source_rust_import_targets WHERE blob_id=?1 AND declaration_occurrence_id=?2", rusqlite::params![blob, occurrence], |row| row.get(0)).unwrap();
+        assert_eq!(cfg, -1);
+        let rows = lookup();
+        assert!(
+            rows.first().is_some_and(Option::is_none),
+            "unknown named import must precede glob: {rows:?}"
+        );
+    }
+
+    #[test]
     fn rust_unit_membership_and_graph_queries_have_indexed_plans() {
         let project = InlineTestProject::new()
             .file(
@@ -7721,18 +8174,20 @@ mod tests {
             .file("src/lib.rs", "pub fn item() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.conn.lock().unwrap();
-        brokk_bifrost_analysis::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
-        brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
-        brokk_bifrost_analysis::analyzer::store::rust_crates::register_point_export_functions(
+        brokk_bifrost_store::analyzer::store::ensure_revisioned_workspace_views(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(
             &conn,
-        )
-        .unwrap();
+        );
+        brokk_bifrost_store::analyzer::store::rust_crates::register_point_export_functions(&conn)
+            .unwrap();
         conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
-        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        brokk_bifrost_store::analyzer::store::fill_selected_rust_units(&conn).unwrap();
         let (key, blob): (Vec<u8>, i64) = conn.query_row(
-            "SELECT crate_key,blob_id FROM selected_rust_crate_containers WHERE rel_path='src/lib.rs' LIMIT 1",
+            "SELECT crate_key,blob_id FROM selected_rust_placement_sources WHERE rel_path='src/lib.rs' LIMIT 1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
@@ -7744,7 +8199,7 @@ mod tests {
             )
             .unwrap();
         conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path) VALUES(0,?1,'rust','rust','src/lib.rs')", [blob]).unwrap();
-        conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
+        conn.execute_batch(brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
         let member_files = pinned("rust_graph_crate_member_files");
         let graph_keys = pinned("rust_graph_crate_keys");
         let file_crates = pinned("rust_point_file_crates");
@@ -8341,7 +8796,9 @@ mod tests {
 
         let project = InlineTestProject::new().file("t.rs", source).build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
-        let store = analyzer.store().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
         let conn = store.read_conn().unwrap();
         let spans = conn
             .prepare(

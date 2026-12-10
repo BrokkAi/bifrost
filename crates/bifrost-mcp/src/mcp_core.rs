@@ -352,14 +352,14 @@ pub(crate) fn workspace_tool_descriptors() -> Vec<Value> {
         ),
         mutating_tool_descriptor(
             "update_paths",
-            "Fence at least these changed workspace-relative files or directories before subsequent requests. List every changed path, including deleted paths and edited ignore files: with the file watcher off (manual update mode) nothing else detects an omitted edit, so an incomplete list gives stale answers. Git-backed callers should use `update_to_revision` instead so Bifrost derives the exact diff from Git. A directory name triggers a full refresh. With the watcher on, other changes remain automatically detected by watchers and receipt validation; this list is not exhaustive. Success publishes the named edits and returns applied_paths: the sorted, normalized names applied (the request plus watcher-delivered names; directories stay one name, deleted names are kept), an at-least list that is empty when no path scopes were supplied. Background analysis readiness is reported by normal query tools.",
+            "Fence at least these changed workspace-relative files or directories before subsequent requests. List every changed path, including created, changed and deleted paths and edited ignore files: with the file watcher off (manual update mode) nothing else detects an omitted edit to a file's content, so an incomplete list gives stale answers. Every call, including one with an empty list, also re-lists the workspace, and between calls manual-mode answers describe the workspace as of the last call: a file created or deleted since then, such as a `pom.xml`, is not seen until the next call. Git-backed callers should use `update_to_revision` instead so Bifrost derives the exact diff from Git. A directory name triggers a full refresh. With the watcher on, other changes remain automatically detected by watchers and receipt validation; this list is not exhaustive. Success publishes the named edits and returns applied_paths: the sorted, normalized names applied (the request plus watcher-delivered names; directories stay one name, deleted names are kept), an at-least list that is empty when no path scopes were supplied. Background analysis readiness is reported by normal query tools.",
             json!({
                 "type": "object",
                 "properties": {
                     "paths": {
                         "type": "array",
                         "items": { "type": "string", "minLength": 1 },
-                        "description": "Every workspace-relative changed path, including deletions. An omitted path is not re-read unless the file watcher reports it, giving stale answers. Git-backed callers should use `update_to_revision`. An empty list fences no named edits."
+                        "description": "Every workspace-relative changed path, including created paths and deletions. An omitted path's content is not re-read unless the file watcher reports it, giving stale answers. Git-backed callers should use `update_to_revision`. An empty list fences no named edits."
                     }
                 },
                 "required": ["paths"]

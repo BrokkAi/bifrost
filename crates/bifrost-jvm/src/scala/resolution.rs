@@ -28,15 +28,14 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
     ResolutionNamespace, ResolutionPackageFact, ResolutionPackageObjectExportFact,
     ResolutionPackageSegmentFact, ResolutionReferenceEnumerationGapFact,
     ResolutionReferenceOwnerFact, ResolutionRootExportFact, ResolutionRootImportAnchor,
-    ResolutionRootImportDemandFact, ResolutionRootImportDemandTarget,
-    ResolutionRootImportDemandTargetFact, ResolutionRootImportFact, ResolutionRootImportKind,
+    ResolutionRootImportDemandFact, ResolutionRootImportFact, ResolutionRootImportKind,
     ResolutionRootImportKindFact, ResolutionRootImportSegmentFact, ResolutionRootReferenceFact,
-    ResolutionRootReferenceSegmentFact, ResolutionRouteGap, ResolutionRouteOwner,
-    ResolutionScopeFact, ResolutionScopeId, ResolutionScopeInheritance, ResolutionScopeKind,
-    ResolutionSingletonRelationFact, ResolutionSingletonRelationKind, ResolutionSiteFact,
-    ResolutionSiteId, ResolutionSiteKind, ResolutionSupertypeFact, ResolutionSupertypeKind,
-    ResolutionTypeSlotFact, ResolutionTypeSlotId, ResolutionTypeSlotRole,
-    ResolutionTypeTransferFact, ResolutionTypeTransferKind, ResolutionTypeTransferValueTransform,
+    ResolutionRouteGap, ResolutionRouteOwner, ResolutionScopeFact, ResolutionScopeId,
+    ResolutionScopeInheritance, ResolutionScopeKind, ResolutionSingletonRelationFact,
+    ResolutionSingletonRelationKind, ResolutionSiteFact, ResolutionSiteId, ResolutionSiteKind,
+    ResolutionSupertypeFact, ResolutionSupertypeKind, ResolutionTypeSlotFact, ResolutionTypeSlotId,
+    ResolutionTypeSlotRole, ResolutionTypeTransferFact, ResolutionTypeTransferKind,
+    ResolutionTypeTransferValueTransform, SameNameGlobDemands,
 };
 use brokk_bifrost_core::analyzer::source_facts::{
     PrimarySourceFactCollector, SourceDeclarationId, SourceOccurrenceId, SourceOccurrenceProvenance,
@@ -498,7 +497,18 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 }
             }
             let mut cursor = node.walk();
-            let children = node.named_children(&mut cursor).collect::<Vec<_>>();
+            let mut children = node.named_children(&mut cursor).collect::<Vec<_>>();
+            // A right-associative operator selects on its right operand, so
+            // that operand is lowered before the operator reads its value.
+            if node.kind() == "infix_expression"
+                && let Some((receiver, _)) =
+                    super::graph::syntax::infix_receiver_and_argument(self.source, node)
+                && node.child_by_field_name("right") == Some(receiver)
+                && let Some(operator) = node.child_by_field_name("operator")
+            {
+                children.retain(|child| *child != operator);
+                children.push(operator);
+            }
             for child in children.into_iter().rev() {
                 stack.push(WalkItem {
                     node: child,
@@ -1638,7 +1648,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         }) {
             return;
         }
-        let Some(role) = scala_occurrence_role(node) else {
+        let Some(role) = scala_occurrence_role(node, self.source) else {
             return;
         };
         if role == OccurrenceRole::DeclarationName && is_type_parameter_name(node) {
@@ -1658,7 +1668,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                         .map(|terminal| (segments, terminal))
                 })
                 .and_then(|(segments, terminal)| {
-                    let role = scala_occurrence_role(terminal)?;
+                    let role = scala_occurrence_role(terminal, self.source)?;
                     scala_occurrence_namespace(terminal, role, self.source).map(|_| segments)
                 })
                 .is_some();
@@ -1677,7 +1687,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                                 self.intern_synthetic(node_text(terminal, self.source))
                             }),
                         namespace: terminal_identifier(chain).and_then(|terminal| {
-                            scala_occurrence_role(terminal).and_then(|role| {
+                            scala_occurrence_role(terminal, self.source).and_then(|role| {
                                 scala_occurrence_namespace(terminal, role, self.source)
                             })
                         }),
@@ -1739,9 +1749,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             }
         };
         let receiver = if role == OccurrenceRole::MemberPosition {
-            node.parent()
-                .filter(|parent| parent.kind() == "field_expression")
-                .and_then(|parent| parent.child_by_field_name("value"))
+            scala_member_receiver(node, self.source)
         } else {
             None
         };
@@ -1911,7 +1919,10 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         }
         if qualifier.is_some()
             && receiver.is_some_and(|receiver| {
-                if matches!(receiver.kind(), "call_expression" | "instance_expression") {
+                if matches!(
+                    receiver.kind(),
+                    "call_expression" | "infix_expression" | "instance_expression"
+                ) {
                     let selected_slot = self
                         .call_result_slots_by_node
                         .get(&receiver.id())
@@ -1983,7 +1994,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                     origin: if this_scope.is_some() {
                         ResolutionCallableReceiverOrigin::CurrentInstance
                     } else {
-                        scala_callable_receiver_origin(node)
+                        scala_callable_receiver_origin(node, self.source)
                     },
                 });
         }
@@ -2671,6 +2682,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             .iter()
             .map(|call| call.callee)
             .collect::<HashSet<_>>();
+        let mut candidates = SameNameGlobDemands::default();
         for &(import_site, import_scope, activation_start) in &self.wildcard_imports {
             let references = self
                 .facts
@@ -2713,26 +2725,18 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                     }
                 };
                 for &namespace in namespaces {
-                    let demand = ResolutionRootImportDemandFact {
+                    candidates.insert(ResolutionRootImportDemandFact {
                         import_site,
                         namespace,
                         name: reference.name,
-                    };
-                    if !self.facts.root_import_demands.contains(&demand) {
-                        self.facts.root_import_demands.push(demand);
-                    }
-                    let target = ResolutionRootImportDemandTargetFact {
-                        import_site,
-                        namespace,
-                        name: reference.name,
-                        target: ResolutionRootImportDemandTarget::SameNameGlob,
-                    };
-                    if !self.facts.root_import_demand_targets.contains(&target) {
-                        self.facts.root_import_demand_targets.push(target);
-                    }
+                    });
                 }
             }
         }
+        // Each wildcard selector has its own site and only this pass publishes
+        // demands for it, so first-occurrence deduplication over these
+        // candidates is the whole duplicate check.
+        self.facts.extend_unique_same_name_glob_demands(candidates);
     }
 
     fn scope_for_children(
@@ -3377,25 +3381,18 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 owner: Some(subtype),
             });
         let slot = self.projected_identity_slot(reference, ResolutionNamespace::Type);
-        self.facts
-            .root_references
-            .push(ResolutionRootReferenceFact {
-                reference,
-                root_scope: self.package_scope_for(scope),
-                anchor: ResolutionRootImportAnchor::Absolute,
-                prefix_reference: None,
-                owner_continued: false,
-            });
-        for (position, spelling) in route.iter().enumerate() {
-            let name = self.intern_synthetic(spelling);
-            self.facts
-                .root_reference_segments
-                .push(ResolutionRootReferenceSegmentFact {
-                    reference,
-                    position: u32::try_from(position).expect("Scala implicit route fits u32"),
-                    name,
-                });
-        }
+        let root = ResolutionRootReferenceFact {
+            reference,
+            root_scope: self.package_scope_for(scope),
+            anchor: ResolutionRootImportAnchor::Absolute,
+            prefix_reference: None,
+            owner_continued: false,
+        };
+        let route = route
+            .iter()
+            .map(|spelling| self.intern_synthetic(spelling))
+            .collect::<Vec<_>>();
+        self.facts.push_root_reference(root, route);
         self.facts.supertypes.push(ResolutionSupertypeFact {
             subtype,
             parent_ordinal,
@@ -4295,7 +4292,11 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                         }
                         "infix_expression" => {
                             application_nodes.push(application);
-                            infix_receiver = application.child_by_field_name("left");
+                            infix_receiver = super::graph::syntax::infix_receiver_and_argument(
+                                self.source,
+                                application,
+                            )
+                            .map(|(receiver, _)| receiver);
                             function = application.child_by_field_name("operator");
                             break;
                         }
@@ -4308,7 +4309,9 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 function
             } else {
                 application_nodes.push(node);
-                infix_receiver = node.child_by_field_name("left");
+                infix_receiver =
+                    super::graph::syntax::infix_receiver_and_argument(self.source, node)
+                        .map(|(receiver, _)| receiver);
                 node.child_by_field_name("operator")
             };
             application_nodes.reverse();
@@ -4367,12 +4370,15 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             // consumed by the shared JVM callable-result projector. The typed
             // lowerer excludes this origin from lexical declaration gaps.
             self.gap(callee, ResolutionGapKind::UnsupportedCallApplicability);
-            let receiver_node = infix_receiver.or_else(|| {
-                (function.kind() == "field_expression")
-                    .then(|| function.child_by_field_name("value"))
-                    .flatten()
-                    .filter(|_| !self.current_instance_members.contains(&callee))
-            });
+            // `this.m(x)` and `this m x` both call a member of the current
+            // instance, which carries no receiver input of its own.
+            let receiver_node = infix_receiver
+                .or_else(|| {
+                    (function.kind() == "field_expression")
+                        .then(|| function.child_by_field_name("value"))
+                        .flatten()
+                })
+                .filter(|_| !self.current_instance_members.contains(&callee));
             let call_scope = self.facts.sites[call.index()].scope;
             let receiver = receiver_node.map(|receiver_node| {
                 let input = self.expression_slot(receiver_node, call_scope);
@@ -4402,14 +4408,32 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                     receiver,
                     result: Some(result),
                 });
+            if application_nodes.iter().any(|application| {
+                application.kind() == "infix_expression"
+                    && super::graph::syntax::infix_arguments(self.source, *application)
+                        .is_some_and(|infix| infix.named)
+            }) {
+                self.gap(call, ResolutionGapKind::UnsupportedCallApplicability);
+            }
+            if application_nodes.iter().any(|application| {
+                application.kind() == "infix_expression"
+                    && super::graph::syntax::infix_arguments(self.source, *application)
+                        .is_some_and(|infix| infix.adaptable)
+            }) {
+                self.facts
+                    .engine_rule_eligibilities
+                    .push(ResolutionEngineRuleEligibilityFact {
+                        site: call,
+                        rule: ResolutionEngineRuleKind::ScalaInfixArgumentAdaptation,
+                    });
+            }
             let lists = application_nodes
                 .into_iter()
                 .map(|application| {
                     if application.kind() == "infix_expression" {
-                        application
-                            .child_by_field_name("right")
-                            .into_iter()
-                            .collect()
+                        super::graph::syntax::infix_arguments(self.source, application)
+                            .map(|infix| infix.arguments)
+                            .unwrap_or_default()
                     } else if let Some(arguments) = application.child_by_field_name("arguments") {
                         if arguments.kind() == "arguments" {
                             let mut cursor = arguments.walk();
@@ -4613,6 +4637,19 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
 
     fn finish_writes(&mut self) {
         for (node, scope) in std::mem::take(&mut self.pending_writes) {
+            if super::graph::syntax::is_infix_named_argument(node)
+                && node.parent().is_some_and(|tuple| {
+                    tuple.kind() == "tuple_expression"
+                        && tuple.parent().is_some_and(|infix| {
+                            infix.kind() == "infix_expression"
+                                && infix.child_by_field_name("right") == Some(tuple)
+                                && super::graph::syntax::infix_arguments(self.source, infix)
+                                    .is_some_and(|arguments| arguments.named)
+                        })
+                })
+            {
+                continue;
+            }
             let target = node.child_by_field_name("left").filter(|left| {
                 matches!(left.kind(), "identifier" | "operator_identifier")
                     && !left.is_missing()
@@ -6527,30 +6564,16 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             assert_eq!(existing_segments, expected_segments);
             return;
         }
-        self.facts
-            .root_references
-            .push(ResolutionRootReferenceFact {
-                reference,
-                root_scope: self.package_scope_for(scope),
-                anchor,
-                prefix_reference: (anchor == ResolutionRootImportAnchor::Lexical)
-                    .then_some(prefix_site)
-                    .flatten(),
-                owner_continued,
-            });
-        self.facts
-            .root_reference_segments
-            .extend(
-                route_segments
-                    .into_iter()
-                    .enumerate()
-                    .map(|(position, name)| ResolutionRootReferenceSegmentFact {
-                        reference,
-                        position: u32::try_from(position)
-                            .expect("Scala qualified type path fits u32"),
-                        name,
-                    }),
-            );
+        let root = ResolutionRootReferenceFact {
+            reference,
+            root_scope: self.package_scope_for(scope),
+            anchor,
+            prefix_reference: (anchor == ResolutionRootImportAnchor::Lexical)
+                .then_some(prefix_site)
+                .flatten(),
+            owner_continued,
+        };
+        self.facts.push_root_reference(root, route_segments);
     }
 
     fn add_site(
@@ -7445,6 +7468,11 @@ fn is_call_target(node: Node<'_>) -> bool {
     if super::graph::syntax::explicit_constructor_reference(node) {
         return false;
     }
+    // SLS 6.12.3: `left op right` applies the member `op` of its receiver
+    // operand, so the operator is the callee of the infix application.
+    if is_infix_operator(node) {
+        return true;
+    }
     let mut child = node;
     while let Some(parent) = child.parent() {
         if parent.kind() == "call_expression" {
@@ -7522,17 +7550,40 @@ fn bare_reference_has_no_expected_type(node: Node<'_>, source: &str) -> bool {
     false
 }
 
-fn scala_callable_receiver_origin(node: Node<'_>) -> ResolutionCallableReceiverOrigin {
-    let receiver = node
-        .parent()
-        .filter(|parent| {
-            parent.kind() == "field_expression"
-                && parent
-                    .child_by_field_name("field")
-                    .is_some_and(|field| field.id() == node.id())
-        })
-        .and_then(|selection| selection.child_by_field_name("value"));
-    match receiver {
+fn is_infix_operator(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == "infix_expression"
+            && parent
+                .child_by_field_name("operator")
+                .is_some_and(|operator| operator.id() == node.id())
+    })
+}
+
+/// The operand an expression-position member is selected on: the value of
+/// `receiver.member`, or the receiver operand of `left member right`.
+fn scala_member_receiver<'tree>(node: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+    let parent = node.parent()?;
+    match parent.kind() {
+        "field_expression"
+            if parent
+                .child_by_field_name("field")
+                .is_some_and(|field| field.id() == node.id()) =>
+        {
+            parent.child_by_field_name("value")
+        }
+        "infix_expression" if is_infix_operator(node) => {
+            super::graph::syntax::infix_receiver_and_argument(source, parent)
+                .map(|(receiver, _)| receiver)
+        }
+        _ => None,
+    }
+}
+
+fn scala_callable_receiver_origin(
+    node: Node<'_>,
+    source: &str,
+) -> ResolutionCallableReceiverOrigin {
+    match scala_member_receiver(node, source) {
         None => ResolutionCallableReceiverOrigin::Implicit,
         Some(receiver) if contains_kind(receiver, "super") => {
             ResolutionCallableReceiverOrigin::Super
@@ -7866,6 +7917,7 @@ mod tests {
     }
 
     use brokk_bifrost_core::analyzer::model::ProjectFile;
+    use brokk_bifrost_core::analyzer::resolution_facts::ResolutionRootImportDemandTarget;
     use brokk_bifrost_test_macros::hardwon;
     use tree_sitter::Parser;
 
@@ -10768,7 +10820,8 @@ object Writes {
                     text.starts_with("(using") || text.starts_with("(implicit")
                 }
         }));
-        for parameter in ["context"] {
+        {
+            let parameter = "context";
             let declared = facts
                 .identifiers
                 .iter()
@@ -10803,10 +10856,72 @@ object Writes {
             "package routes={:?}",
             facts.packages
         );
-        assert!(facts.gaps.iter().any(|gap| {
+        // `first + last` is the call `first.+(last)`: its operator is a
+        // receiver-qualified callable reference, not a rejected call shape.
+        let [operator] = references_named("+")[..] else {
+            panic!("one `+` reference: {:?}", references_named("+"));
+        };
+        assert_eq!(
+            facts.sites[operator.index()].kind,
+            ResolutionSiteKind::CallableReference
+        );
+        assert!(
+            facts
+                .calls
+                .iter()
+                .any(|call| call.callee == operator && call.receiver.is_some()),
+            "calls={:?}",
+            facts.calls
+        );
+        assert!(!facts.gaps.iter().any(|gap| {
             gap.kind == ResolutionGapKind::UnsupportedCallApplicability
                 && facts.sites[gap.site.index()].kind == ResolutionSiteKind::Call
         }));
+    }
+
+    #[test]
+    #[hardwon(
+        "#6763: an infix call on `this` gave the current instance an unsupported receiver input that `this.m(x)` does not get"
+    )]
+    fn scala_infix_call_on_this_is_a_current_instance_call_like_its_dotted_form() {
+        for (body, form) in [("this + other", "infix"), ("this.+(other)", "dotted")] {
+            let source =
+                format!("class V {{ def +(o: V): V = o; def add(other: V): V = {body} }}\n");
+            let parsed = parse(&source);
+            let facts = &parsed.resolution_facts;
+            let operator = facts
+                .identifiers
+                .iter()
+                .find(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Reference
+                        && facts.names[identifier.name.index()].spelling == "+"
+                })
+                .unwrap_or_else(|| panic!("{form}: `+` reference"))
+                .site;
+            assert_eq!(
+                facts
+                    .callable_receiver_origins
+                    .iter()
+                    .find(|origin| origin.reference == operator)
+                    .map(|origin| origin.origin),
+                Some(ResolutionCallableReceiverOrigin::CurrentInstance),
+                "{form}"
+            );
+            let call = facts
+                .calls
+                .iter()
+                .find(|call| call.callee == operator)
+                .unwrap_or_else(|| panic!("{form}: calls={:?}", facts.calls));
+            assert_eq!(call.receiver, None, "{form}: {call:?}");
+            assert!(
+                !facts
+                    .sites
+                    .iter()
+                    .any(|site| site.kind == ResolutionSiteKind::UnsupportedExpression),
+                "{form}: sites={:?}",
+                facts.sites
+            );
+        }
     }
 
     #[test]

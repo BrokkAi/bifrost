@@ -11,6 +11,7 @@ use super::{
     native_request::{PythonNativeOpen, PythonNativeRequest, open_python_native_request},
 };
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::PythonSelectedOperation;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::python_reverse::{
     PythonNativeReverseResult, PythonReverseLimits,
 };
@@ -60,8 +61,7 @@ impl GraphUsageAnalyzer for PythonNativeUsageStrategy {
                     Ok(PythonNativeOpen::Ready(request)) => {
                         let files = python.analyzed_files().into_iter().collect();
                         let scope = UsageScanScope::with_cancellation(&files, cancellation);
-                        request
-                            .operation
+                        (&*request.operation as &dyn PythonSelectedOperation<'_>)
                             .python_reverse_targets_in_scope(
                                 &request.environment,
                                 &targets,
@@ -285,12 +285,13 @@ fn find_usages_in_request(
         return GraphUsageOutcome::Resolved(FuzzyResult::empty_success());
     };
     let targets = unique_targets(overloads);
-    let result = match request.operation.python_reverse_targets_in_scope(
-        &request.environment,
-        &targets,
-        scope,
-        PythonReverseLimits::default(),
-    ) {
+    let result = match (&*request.operation as &dyn PythonSelectedOperation<'_>)
+        .python_reverse_targets_in_scope(
+            &request.environment,
+            &targets,
+            scope,
+            PythonReverseLimits::default(),
+        ) {
         Ok(result) => result,
         Err(error) => {
             return DIAGNOSTICS.failure(primary, "native_store_error", error.to_string());
@@ -312,7 +313,7 @@ fn project_usage_result(
     if cancellation.is_cancelled() {
         return DIAGNOSTICS.cancelled(primary);
     }
-    let projected = match project_reverse(python, result) {
+    let projected = match project_reverse(python, result, &cancellation) {
         Ok(answers) => answers,
         Err(error) => {
             return DIAGNOSTICS.failure(primary, "native_store_error", error.to_string());
@@ -419,6 +420,7 @@ mod tests {
         let workspace =
             WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
                 .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
         let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
         let target = python
             .top_level_declarations(&ProjectFile::new(fixture.root(), "model.py"))

@@ -1,5 +1,8 @@
 //! Scala lowering into the language-neutral executable-semantics IR.
 
+use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
+    is_spread_argument_node, spread_operand,
+};
 use brokk_bifrost_core::analyzer::tree_walk::children_by_field_name;
 
 use brokk_bifrost_semantic::analyzer::semantic::inventory::*;
@@ -51,17 +54,17 @@ use brokk_bifrost_semantic::analyzer::semantic::service::SemanticAdapterIdentity
 
 use brokk_bifrost_analysis::analyzer::semantic::*;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCollectionFlowBoundaryRoot;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCollectionFlowBoundaryRoot;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCollectionFlowEntryComponent;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCollectionFlowEntryComponent;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCollectionFlowShape;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCollectionFlowShape;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiCollectionFlowSubstitution;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCollectionFlowSubstitution;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiInputBoundaryRoot;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiInputBoundaryRoot;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiOutputBoundaryRoot;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiOutputBoundaryRoot;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::CollectionFlowContract;
 
@@ -153,7 +156,7 @@ fn scala_statement_kind(node: Node<'_>) -> Option<&'static str> {
     }
     Some(match node.kind() {
         "val_definition" | "var_definition" => "local_declaration",
-        "import_declaration" => "declaration",
+        "import_declaration" => "import",
         "return_expression" => "return",
         "throw_expression" => "throw",
         "while_expression" => "while",
@@ -678,7 +681,11 @@ fn callable_shape<'tree>(
             dispatch_extensibility,
             call_boundary: ProcedureCallBoundary::Direct,
             receiver_binding: Default::default(),
-            construction_return: Default::default(),
+            construction_return: if kind == ProcedureKind::Constructor {
+                brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::PreservesAllocation
+            } else {
+                brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::MayReplaceAllocation
+            },
         },
         attach_lexical_parent,
     ))
@@ -742,9 +749,6 @@ struct LoweringContext<'tree, 'targets, 'catalog> {
     /// `x(0)` and a load from `x(0)` name the same index operand. Java's
     /// `index_value` keeps the same interning for `a[0]`.
     constant_index_values: HashMap<Box<str>, ValueId>,
-    /// The exception binder each catch dispatcher binds the thrown value to,
-    /// for the precise single-catch shape only. Java keeps the same map.
-    catch_binders: HashMap<ProgramPointId, ValueId>,
 }
 
 /// Prepared call identities, published at the callers' existing stage boundaries.
@@ -842,6 +846,7 @@ impl ScalaCallFrame {
     }
 
     #[track_caller]
+    #[allow(clippy::too_many_arguments)]
     fn finish<'tree>(
         &self,
         context: &mut LoweringContext<'tree, '_, '_>,
@@ -850,6 +855,7 @@ impl ScalaCallFrame {
         scope: ScopeFrameId,
         stack: &mut WorkStack<'_, 'tree>,
         call_site: CallSiteId,
+        dispatch: CallTargetDispatch,
     ) -> Result<(), ScalaLoweringError> {
         context
             .session
@@ -857,10 +863,7 @@ impl ScalaCallFrame {
         context.session.add_target_edge(
             builder,
             self.invoke,
-            EdgeTarget {
-                point: self.exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
+            EdgeTarget::exceptional(self.exceptional),
         )?;
         context
             .session
@@ -878,6 +881,7 @@ impl ScalaCallFrame {
             self.callee,
             call_site,
             &self.resolution,
+            dispatch,
         )
     }
 }
@@ -972,6 +976,7 @@ fn lower_procedure<'tree>(
         spec.kind,
         SourceMappingId::new(0),
         EvidenceId::new(0),
+        spec.properties,
     );
     parts.lexical_parent = spec.lexical_parent;
     parts.properties = spec.properties;
@@ -1002,7 +1007,6 @@ fn lower_procedure<'tree>(
         receiver: None,
         cleanups: Vec::new(),
         constant_index_values: HashMap::default(),
-        catch_binders: HashMap::default(),
     };
     context.emit_procedure_inputs(&mut builder, entry, spec.callable, spec.kind)?;
     context.emit_local_bindings(&mut builder, spec.body)?;
@@ -2380,25 +2384,13 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                     let (when_true, when_false) =
                         if infix_operator(self.prepared.source(), node) == Some("&&") {
                             (
-                                EdgeTarget {
-                                    point: right_entry,
-                                    kind: ControlEdgeKind::ConditionalTrue,
-                                },
-                                EdgeTarget {
-                                    point: next.point,
-                                    kind: ControlEdgeKind::ConditionalFalse,
-                                },
+                                EdgeTarget::conditional_true(right_entry),
+                                EdgeTarget::conditional_false(next.point),
                             )
                         } else {
                             (
-                                EdgeTarget {
-                                    point: next.point,
-                                    kind: ControlEdgeKind::ConditionalTrue,
-                                },
-                                EdgeTarget {
-                                    point: right_entry,
-                                    kind: ControlEdgeKind::ConditionalFalse,
-                                },
+                                EdgeTarget::conditional_true(next.point),
+                                EdgeTarget::conditional_false(right_entry),
                             )
                         };
                     stack.push(Work::Condition {
@@ -2528,10 +2520,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 next: EdgeTarget::normal(alternative_merge),
                 scope,
             });
-            EdgeTarget {
-                point: alternative_entry,
-                kind: ControlEdgeKind::ConditionalFalse,
-            }
+            EdgeTarget::conditional_false(alternative_entry)
         } else {
             stack.push(Work::Expression {
                 node: consequence,
@@ -2539,18 +2528,12 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 next,
                 scope,
             });
-            EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            }
+            EdgeTarget::conditional_false(next.point)
         };
         stack.push(Work::Condition {
             node: condition,
             entry,
-            when_true: EdgeTarget {
-                point: consequence_entry,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
+            when_true: EdgeTarget::conditional_true(consequence_entry),
             when_false,
             scope,
         });
@@ -2593,23 +2576,14 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         stack.push(Work::Expression {
             node: body,
             entry: body_entry,
-            next: EdgeTarget {
-                point: condition_entry,
-                kind: ControlEdgeKind::LoopBack,
-            },
+            next: EdgeTarget::loop_back(condition_entry),
             scope,
         });
         stack.push(Work::Condition {
             node: condition,
             entry: condition_entry,
-            when_true: EdgeTarget {
-                point: body_entry,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
-            when_false: EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            when_true: EdgeTarget::conditional_true(body_entry),
+            when_false: EdgeTarget::conditional_false(next.point),
             scope,
         });
         Ok(())
@@ -2639,14 +2613,8 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         stack.push(Work::Condition {
             node: condition,
             entry: condition_entry,
-            when_true: EdgeTarget {
-                point: body_entry,
-                kind: ControlEdgeKind::LoopBack,
-            },
-            when_false: EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            when_true: EdgeTarget::loop_back(body_entry),
+            when_false: EdgeTarget::conditional_false(next.point),
             scope,
         });
         stack.push(Work::Expression {
@@ -2728,10 +2696,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             return self.session.add_target_edge(
                 builder,
                 dispatch,
-                EdgeTarget {
-                    point: unmatched,
-                    kind: ControlEdgeKind::Exceptional,
-                },
+                EdgeTarget::exceptional(unmatched),
             );
         }
 
@@ -2754,14 +2719,8 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             let no_match = decisions
                 .get(index + 1)
                 .copied()
-                .map(|point| EdgeTarget {
-                    point,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                })
-                .unwrap_or(EdgeTarget {
-                    point: unmatched,
-                    kind: ControlEdgeKind::ConditionalFalse,
-                });
+                .map(EdgeTarget::conditional_false)
+                .unwrap_or(EdgeTarget::conditional_false(unmatched));
             self.session.record_gap(
                 builder,
                 decisions[index],
@@ -2804,10 +2763,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 stack.push(Work::Condition {
                     node: guard_value,
                     entry: guard_entry,
-                    when_true: EdgeTarget {
-                        point: body_entries[index],
-                        kind: ControlEdgeKind::ConditionalTrue,
-                    },
+                    when_true: EdgeTarget::conditional_true(body_entries[index]),
                     when_false: no_match,
                     scope,
                 });
@@ -2866,7 +2822,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 outer_scope: scope,
             });
             (
-                builder.push_scope(Some(scope), ScopeBinding::Cleanup { region }),
+                builder.push_scope(Some(scope), ScopeBinding::Cleanup { region })?,
                 Some(region),
             )
         } else {
@@ -2882,7 +2838,8 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             next.point
         };
         let normal_route = cleanup_region
-            .map(|region| builder.normal_cleanup_completion(region, normal_destination));
+            .map(|region| builder.normal_cleanup_completion(region, normal_destination))
+            .transpose()?;
 
         let try_scope = if let Some(catch_clause) = catch_clause {
             let dispatcher = self
@@ -2897,85 +2854,28 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             } else {
                 self.session.add_target_edge(builder, catch_exit, next)?;
             }
-            // A single unguarded `case name: T =>` arm is Java's
-            // `precise_single_catch`: the handler's selection is one written
-            // type test, and the binder is a registered local. Nothing about
-            // the dispatch is unrepresented, so the arm is wired directly and
-            // the thrown value binds to the parameter, exactly as Java's
-            // `catch_binders` and `abrupt_throw` do. Any other catch shape
-            // keeps the pattern-dispatch lowering and its gaps.
-            let precise_binder = match arms.as_slice() {
-                [arm] => case_guard(*arm)
-                    .is_none()
-                    .then(|| case_pattern(*arm))
-                    .flatten()
-                    .and_then(typed_pattern_binding)
-                    .and_then(|(binder, _)| {
-                        node_text(self.prepared.source(), binder).and_then(|name| {
-                            self.local_declaration_value(name, binder.start_byte())
-                        })
-                    }),
-                _ => None,
-            };
-            if let (Some(binder), [arm]) = (precise_binder, arms.as_slice()) {
-                self.catch_binders.insert(dispatcher, binder);
-                let arm_entry = self.session.add_node_point(builder, *arm, Vec::new())?;
-                self.session.add_target_edge(
-                    builder,
-                    dispatcher,
-                    EdgeTarget {
-                        point: arm_entry,
-                        kind: ControlEdgeKind::SwitchCase,
-                    },
-                )?;
-                let unmatched = self
-                    .session
-                    .add_node_point(builder, catch_clause, Vec::new())?;
-                self.session.add_target_edge(
-                    builder,
-                    dispatcher,
-                    EdgeTarget {
-                        point: unmatched,
-                        kind: ControlEdgeKind::Exceptional,
-                    },
-                )?;
-                self.abrupt(
-                    builder,
-                    unmatched,
-                    cleanup_scope,
-                    CompletionKind::Throw,
-                    stack,
-                )?;
-                stack.push(Work::Expression {
-                    node: *arm,
-                    entry: arm_entry,
-                    next: EdgeTarget::normal(catch_exit),
-                    scope: cleanup_scope,
-                });
-            } else {
-                self.session.record_gap(
-                    builder,
-                    dispatcher,
-                    SemanticGapSubject::Point,
-                    SemanticCapability::ExceptionalControlFlow,
-                    SemanticGapKind::Unknown,
-                    "catch pattern compatibility and exception binding require type refinement",
-                )?;
-                self.case_dispatch(
-                    builder,
-                    catch_clause,
-                    &arms,
-                    dispatcher,
-                    EdgeTarget::normal(catch_exit),
-                    cleanup_scope,
-                    "an unmatched catch pattern rethrows the original exception",
-                    stack,
-                )?;
-            }
+            self.session.record_gap(
+                builder,
+                dispatcher,
+                SemanticGapSubject::Point,
+                SemanticCapability::ExceptionalControlFlow,
+                SemanticGapKind::Unknown,
+                "catch pattern compatibility and exception binding require type refinement",
+            )?;
+            self.case_dispatch(
+                builder,
+                catch_clause,
+                &arms,
+                dispatcher,
+                EdgeTarget::normal(catch_exit),
+                cleanup_scope,
+                "an unmatched catch pattern rethrows the original exception",
+                stack,
+            )?;
             builder.push_scope(
                 Some(cleanup_scope),
                 ScopeBinding::Handler { entry: dispatcher },
-            )
+            )?
         } else {
             cleanup_scope
         };
@@ -3116,26 +3016,17 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         self.session.add_target_edge(
             builder,
             decision,
-            EdgeTarget {
-                point: body_entry,
-                kind: ControlEdgeKind::ConditionalTrue,
-            },
+            EdgeTarget::conditional_true(body_entry),
         )?;
         self.session.add_target_edge(
             builder,
             decision,
-            EdgeTarget {
-                point: next.point,
-                kind: ControlEdgeKind::ConditionalFalse,
-            },
+            EdgeTarget::conditional_false(next.point),
         )?;
         stack.push(Work::Expression {
             node: body,
             entry: body_entry,
-            next: EdgeTarget {
-                point: decision,
-                kind: ControlEdgeKind::LoopBack,
-            },
+            next: EdgeTarget::loop_back(decision),
             scope,
         });
         if let Some(first_source) = first_source {
@@ -4096,14 +3987,8 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         }
         self.session
             .add_target_edge(builder, invoke, EdgeTarget::normal(normal))?;
-        self.session.add_target_edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
         self.abrupt(builder, exceptional, scope, CompletionKind::Throw, stack)?;
         Ok(Some((result, Some(normal))))
     }
@@ -4244,14 +4129,8 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             result,
         )?;
         self.session.add_target_edge(builder, invoke, next)?;
-        self.session.add_target_edge(
-            builder,
-            invoke,
-            EdgeTarget {
-                point: exceptional,
-                kind: ControlEdgeKind::Exceptional,
-            },
-        )?;
+        self.session
+            .add_target_edge(builder, invoke, EdgeTarget::exceptional(exceptional))?;
         self.abrupt(builder, exceptional, scope, CompletionKind::Throw, stack)?;
         Ok(())
     }
@@ -4715,7 +4594,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             return None;
         }
         let callable = matched.unique()?;
-        overlay.unique_complete_collection_flow(&callable.id)
+        overlay.unique_complete_collection_flow(&callable)
     }
 
     /// The exact runtime class a factory call returns, from the activated
@@ -4744,7 +4623,11 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             return None;
         }
         let owner = owner_name.path().join(".");
-        let argument_count = u32::try_from(semantic_argument_nodes(*arguments).len()).ok()?;
+        let args = semantic_argument_nodes(*arguments);
+        if args.iter().copied().any(is_spread_argument_node) {
+            return None;
+        }
+        let argument_count = u32::try_from(args.len()).ok()?;
         let matched = overlay.callable_for_application(
             SemanticModelCallableKey::new(
                 Language::Scala.config_label(),
@@ -5156,7 +5039,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             terminal,
             SemanticEffect::Throw { value: Some(value) },
         )?;
-        self.abrupt_throw(builder, terminal, scope, value, stack)?;
+        self.abrupt(builder, terminal, scope, CompletionKind::Throw, stack)?;
         stack.push(Work::Expression {
             node: argument,
             entry,
@@ -5183,7 +5066,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             terminal,
             SemanticEffect::Throw { value: Some(value) },
         )?;
-        self.abrupt_throw(builder, terminal, scope, value, stack)
+        self.abrupt(builder, terminal, scope, CompletionKind::Throw, stack)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5306,7 +5189,30 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             self.session
                 .add_allocation(builder, normal, result, AllocationKind::Object)?;
         }
-        frame.finish(self, builder, next, scope, stack, call_site)?;
+        let chaining = matches!(function.kind(), "this" | "identifier")
+            && node_text(self.prepared.source(), function) == Some("this")
+            && {
+                let mut parent = node.parent();
+                let mut auxiliary = false;
+                while let Some(owner) = parent {
+                    if matches!(owner.kind(), "function_definition" | "lambda_expression") {
+                        auxiliary = owner.kind() == "function_definition"
+                            && owner
+                                .child_by_field_name("name")
+                                .and_then(|name| node_text(self.prepared.source(), name))
+                                == Some("this");
+                        break;
+                    }
+                    parent = owner.parent();
+                }
+                auxiliary
+            };
+        let dispatch = if chaining {
+            constructor_chaining_dispatch()
+        } else {
+            CallTargetDispatch::Unspecified
+        };
+        frame.finish(self, builder, next, scope, stack, call_site, dispatch)?;
 
         if !constructor_application {
             self.session.record_gap(
@@ -5561,13 +5467,36 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 stack,
             );
         }
-        let right_associative = operator_name.is_some_and(|name| name.ends_with(':'));
-        let arguments = if right_associative {
-            vec![left]
+        let infix =
+            brokk_bifrost_jvm::scala::graph::syntax::infix_arguments(self.prepared.source(), node)
+                .expect("infix expression has operands and operator");
+        let named = infix.named;
+        let arguments = infix.arguments;
+        let evaluations = if named {
+            std::iter::once(left)
+                .chain(
+                    runtime_expression_children(right)
+                        .into_iter()
+                        .filter_map(|child| {
+                            if brokk_bifrost_jvm::scala::graph::syntax::is_infix_named_argument(
+                                child,
+                            ) {
+                                child
+                                    .child_by_field_name("right")
+                                    .or_else(|| child.child_by_field_name("value"))
+                            } else {
+                                Some(child)
+                            }
+                        }),
+                )
+                .collect()
+        } else if infix.receiver == right || right.kind() == "unit" {
+            vec![left, right]
         } else {
-            vec![right]
+            std::iter::once(left)
+                .chain(arguments.iter().copied())
+                .collect()
         };
-        let evaluations = vec![left, right];
         self.call_like_expression(
             builder,
             node,
@@ -5747,6 +5676,15 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         builder: &mut ProcedureCfgBuilder,
         argument: Node<'tree>,
     ) -> Result<SemanticCallArgument, ScalaLoweringError> {
+        if is_spread_argument_node(argument) {
+            let passed = call_argument_value_node(argument);
+            let value = self.expression_value(builder, passed, expression_value_kind(passed))?;
+            return Ok(SemanticCallArgument {
+                value,
+                expansion: CallArgumentExpansion::Spread(ArgumentDomain::Positional),
+                keyword: None,
+            });
+        }
         let Some((keyword, passed)) = named_call_argument_parts(argument) else {
             let value =
                 self.expression_value(builder, argument, expression_value_kind(argument))?;
@@ -5800,7 +5738,15 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             self.session
                 .add_allocation(builder, normal, result, AllocationKind::Object)?;
         }
-        frame.finish(self, builder, next, scope, stack, call_site)?;
+        frame.finish(
+            self,
+            builder,
+            next,
+            scope,
+            stack,
+            call_site,
+            CallTargetDispatch::Unspecified,
+        )?;
         if receiver.is_some() {
             self.session.record_gap(
                 builder,
@@ -5971,41 +5917,12 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), ScalaLoweringError> {
         let route = builder
-            .resolve_completion(scope, &CompletionRequest::new(kind, None))
+            .resolve_completion(scope, &CompletionRequest::new(kind, None))?
             .ok_or_else(|| {
                 ScalaLoweringError::Invalid(format!(
                     "{kind:?} completion has no structured continuation"
                 ))
             })?;
-        self.route(builder, from, &route, stack)
-    }
-
-    /// Route a `throw` to its structured continuation, binding the thrown
-    /// value to the destination handler's catch parameter when that handler
-    /// registered one. Java's `abrupt_throw` performs the same binding.
-    fn abrupt_throw(
-        &mut self,
-        builder: &mut ProcedureCfgBuilder,
-        from: ProgramPointId,
-        scope: ScopeFrameId,
-        value: ValueId,
-        stack: &mut WorkStack<'_, 'tree>,
-    ) -> Result<(), ScalaLoweringError> {
-        let Some((route, effect)) =
-            brokk_bifrost_analysis::analyzer::semantic::cfg::resolve_abrupt_throw(
-                builder,
-                scope,
-                value,
-                &self.catch_binders,
-            )
-        else {
-            return Err(ScalaLoweringError::Invalid(
-                "throw completion has no structured continuation".to_string(),
-            ));
-        };
-        if let Some(effect) = effect {
-            self.append_effect(builder, from, effect)?;
-        }
         self.route(builder, from, &route, stack)
     }
 
@@ -6044,13 +5961,15 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         callee: ValueId,
         call_site: CallSiteId,
         resolution: &CallableTargetResolution,
+        dispatch: CallTargetDispatch,
     ) -> Result<(), ScalaLoweringError> {
-        self.session.add_callable_resolution_gaps(
+        self.session.add_callable_resolution_gaps_with_dispatch(
             builder,
             point,
             callee,
             call_site,
             resolution,
+            dispatch,
             "callable target requires whole-program Scala dispatch refinement",
             "call target requires whole-program Scala dispatch refinement",
         )
@@ -6675,7 +6594,8 @@ fn expression_value_kind(node: Node<'_>) -> SemanticValueKind {
         | "string"
         | "symbol_literal"
         | "null_literal"
-        | "unit" => SemanticValueKind::Constant,
+        | "unit"
+        | "assignment_expression" => SemanticValueKind::Constant,
         _ => SemanticValueKind::Temporary,
     }
 }
@@ -6756,7 +6676,11 @@ fn named_call_argument_parts<'tree>(argument: Node<'tree>) -> Option<(Node<'tree
 
 /// The expression a written call argument evaluates.
 fn call_argument_value_node(argument: Node<'_>) -> Node<'_> {
-    named_call_argument_parts(argument).map_or(argument, |(_, passed)| passed)
+    if is_spread_argument_node(argument) {
+        spread_operand(argument).unwrap_or(argument)
+    } else {
+        named_call_argument_parts(argument).map_or(argument, |(_, passed)| passed)
+    }
 }
 
 fn semantic_argument_nodes(arguments: Node<'_>) -> Vec<Node<'_>> {
@@ -6882,7 +6806,9 @@ fn tuple_pattern_bindings(pattern: Node<'_>) -> Vec<Node<'_>> {
 }
 
 fn projection_is_entry_all(
-    projection: Option<&brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiProjection>,
+    projection: Option<
+        &brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiProjection,
+    >,
 ) -> bool {
     let Some(projection) = projection else {
         return false;
@@ -6899,7 +6825,9 @@ fn projection_is_entry_all(
 }
 
 fn projection_is_entry_component(
-    projection: Option<&brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiProjection>,
+    projection: Option<
+        &brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiProjection,
+    >,
     selector_kind: &str,
     selector_position: u32,
     component: &str,
@@ -7217,4 +7145,117 @@ fn is_future_like_call(source: &str, function: Node<'_>) -> bool {
     matches!(function.kind(), "identifier" | "field_expression")
         && node_text(source, function)
             .is_some_and(|text| text == "Future" || text.ends_with(".Future"))
+}
+
+#[cfg(test)]
+mod temporary_census_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::model::LanguageDialect;
+    use brokk_bifrost_core::analyzer::prepared_syntax::{
+        PreparedSourceOrigin, PreparedSyntaxSource,
+    };
+
+    #[test]
+    fn contextual_argument_grammar_boundary() {
+        argument_boundary(
+            "using xs",
+            "identifier",
+            CallArgumentExpansion::Unclassified,
+        );
+    }
+
+    fn argument_boundary(spelling: &str, kind: &str, expected: CallArgumentExpansion) {
+        let source =
+            format!("object Example {{ def caller(xs: Seq[Int]): Unit = sink({spelling}) }}");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&brokk_bifrost_jvm::scala::language::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(&source, None).unwrap();
+        assert!(
+            !tree.root_node().has_error(),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        let nodes = brokk_bifrost_analysis::analyzer::tree_walk::descendants_of_kind(
+            tree.root_node(),
+            kind,
+        );
+        assert!(!nodes.is_empty(), "{spelling}");
+        let prepared = PreparedSyntaxTree::new(
+            PreparedSyntaxSource::Exact(Arc::from(source.as_str())),
+            tree,
+            brokk_bifrost_core::text_utils::compute_line_starts(&source),
+            LanguageDialect::Standard(Language::Scala),
+            PreparedSourceOrigin::Disk,
+        );
+        let lowerer = ScalaSemanticLowerer {
+            dependencies: DependencyFingerprint::hash_bytes(b"test"),
+            semantic_model_overlay: None,
+        };
+        let file = ProjectFile::new(std::env::temp_dir(), "Example.scala");
+        let SemanticOutcome::Complete { value, .. } = lowerer
+            .lower(
+                &file,
+                &prepared,
+                &SemanticBudget::default(),
+                &CancellationToken::default(),
+                &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+            )
+            .unwrap()
+        else {
+            panic!("fixture lowering must complete")
+        };
+        let caller = value
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("caller"))
+            .unwrap();
+        assert_eq!(caller.call_sites.len(), 1);
+        assert_eq!(caller.call_sites[0].arguments.len(), 1);
+        assert_eq!(caller.call_sites[0].arguments[0].expansion, expected);
+    }
+
+    #[test]
+    fn assignment_argument_has_a_unit_value() {
+        let source = "object Example { class Holder { var stored = 0 }; def sink(u: Unit): Int = 0; def assigned(holder: Holder): Int = sink(holder.stored = 3) }";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&brokk_bifrost_jvm::scala::language::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let prepared = PreparedSyntaxTree::new(
+            PreparedSyntaxSource::Exact(Arc::from(source)),
+            tree,
+            brokk_bifrost_core::text_utils::compute_line_starts(source),
+            LanguageDialect::Standard(Language::Scala),
+            PreparedSourceOrigin::Disk,
+        );
+        let lowerer = ScalaSemanticLowerer {
+            dependencies: DependencyFingerprint::hash_bytes(b"test"),
+            semantic_model_overlay: None,
+        };
+        let file = ProjectFile::new(std::env::temp_dir(), "Example.scala");
+        let SemanticOutcome::Complete { value, .. } = lowerer
+            .lower(
+                &file,
+                &prepared,
+                &SemanticBudget::default(),
+                &CancellationToken::default(),
+                &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+            )
+            .unwrap()
+        else {
+            panic!("fixture lowering must complete")
+        };
+        let procedure = value
+            .iter()
+            .find(|p| p.locator.declaration().last_segment_name() == Some("assigned"))
+            .unwrap();
+        assert!(
+            procedure.strict_temporary_census().is_empty(),
+            "{:?}",
+            procedure.strict_temporary_census()
+        );
+    }
 }

@@ -4,6 +4,7 @@
 //! bounded, generation-local view on demand and never builds an eager
 //! whole-workspace graph.
 
+use crate::CancellationToken;
 use crate::analyzer::languages::language_support_for_hook;
 
 use crate::analyzer::read_ledger::LookupKind;
@@ -11,7 +12,7 @@ use crate::analyzer::read_ledger::ReadKey;
 
 use crate::analyzer::semantic::completeness_reason_bytes;
 
-use crate::analyzer::semantic::workspace_oracle::PreparedWorkspaceDispatchSession;
+use crate::analyzer::semantic::workspace_oracle::PreparedIcfgDispatchSession;
 use crate::analyzer::semantic::workspace_oracle::WorkspaceSemanticOracle;
 use crate::analyzer::semantic::workspace_oracle::exact_source_for_procedure;
 use crate::analyzer::semantic::workspace_oracle::semantic_locator_work;
@@ -44,6 +45,7 @@ use crate::analyzer::semantic::ProcedureHandle;
 use crate::analyzer::semantic::ProgramPointHandle;
 use crate::analyzer::semantic::ProgramPointId;
 use crate::analyzer::semantic::ProofStatus;
+use crate::analyzer::semantic::ReceiverPassing;
 use crate::analyzer::semantic::SemanticBudgetExceeded;
 use crate::analyzer::semantic::SemanticCallSite;
 use crate::analyzer::semantic::SemanticCapability;
@@ -56,6 +58,7 @@ use crate::analyzer::semantic::SemanticRequest;
 use crate::analyzer::semantic::SemanticWork;
 use crate::analyzer::semantic::StableDigest;
 use crate::analyzer::semantic::StoreAtPoint;
+use crate::analyzer::semantic::UnknownReceiverPassing;
 use crate::analyzer::semantic::UpdateEligibility;
 use crate::analyzer::semantic::ValueAtPoint;
 
@@ -225,7 +228,7 @@ impl IcfgProviderBehaviorIdentity {
         dispatch_hints: StableDigest,
         python_saved_default_safety: Option<StableDigest>,
         limits: OracleLimits,
-    ) -> Self {
+    ) -> (Self, crate::analyzer::i_analyzer::QueryReadReceipt) {
         Self::workspace_with_domains(
             workspace,
             hierarchy_expansion,
@@ -258,6 +261,7 @@ impl IcfgProviderBehaviorIdentity {
             *oracle.limits(),
             domains,
         )
+        .0
     }
 
     fn workspace_with_domains(
@@ -268,25 +272,28 @@ impl IcfgProviderBehaviorIdentity {
         python_saved_default_safety: Option<StableDigest>,
         limits: OracleLimits,
         domains: (&[u8], &[u8]),
-    ) -> Self {
+    ) -> (Self, crate::analyzer::i_analyzer::QueryReadReceipt) {
         let mut digest = LengthDelimitedDigest::new(domains.0);
         let mut read = LengthDelimitedDigest::new(domains.1);
-        let dependency_evidence: Vec<_> = Language::ALL
-            .into_iter()
-            .filter_map(|language| {
-                workspace
-                    .analyzer()
-                    .dependency_discovery_evidence(language)
-                    .map(|evidence| (language, evidence))
-            })
-            .collect();
-        let dependency_output =
-            crate::analyzer::semantic_model::dependency_discovery_output_digest(|language| {
-                dependency_evidence
-                    .iter()
-                    .find(|(candidate, _)| *candidate == language)
-                    .map(|(_, evidence)| evidence.as_ref())
-            });
+        // Isolate evaluation-level effects, including retained update or inventory
+        // failures, so they reach only consumers that replay this receipt,
+        // not whichever evaluation happens to build the provider.
+        let (dependency_output, discovery_receipt) = {
+            let evaluation = Arc::new(
+                brokk_bifrost_core::analyzer::carried_context::EvaluationExecution::default(),
+            );
+            let _evaluation = evaluation.install();
+            crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
+                workspace.analyzer(),
+                || {
+                    crate::analyzer::semantic_model::dependency_discovery_output_digest_from_boundaries(|language| {
+                        crate::analyzer::i_analyzer::record_unit_dependency_discovery_read(
+                            workspace.analyzer(), language,
+                        )
+                    })
+                },
+            )
+        };
         // Every engine input except the workspace's own content identity, into
         // both halves: each of these is something a reader of a recorded read
         // states for itself, and none of them moves because an unrelated file
@@ -393,18 +400,14 @@ impl IcfgProviderBehaviorIdentity {
                 digest.push(b"empty-workspace-dispatch-universe");
             }
         }
-        Self {
-            digest: digest.finish(),
-            read: read.finish(),
-            models: snapshot.map_or_else(
-                || workspace.analyzer().model_set_digest(None),
-                |snapshot| {
-                    crate::analyzer::i_analyzer::active_model_digest(
-                        snapshot.active_models().active_model_set_hash(),
-                    )
-                },
-            ),
-        }
+        (
+            Self {
+                digest: digest.finish(),
+                read: read.finish(),
+                models: workspace.analyzer().model_snapshot_digest(snapshot),
+            },
+            discovery_receipt,
+        )
     }
 
     pub(crate) fn frozen_ownership(
@@ -415,8 +418,8 @@ impl IcfgProviderBehaviorIdentity {
         python_saved_default_safety: Option<StableDigest>,
         limits: OracleLimits,
         table_fingerprint: StableDigest,
-    ) -> Self {
-        let base = Self::workspace_with_domains(
+    ) -> (Self, crate::analyzer::i_analyzer::QueryReadReceipt) {
+        let (base, discovery_receipt) = Self::workspace_with_domains(
             workspace,
             hierarchy_expansion,
             snapshot,
@@ -434,11 +437,14 @@ impl IcfgProviderBehaviorIdentity {
         let mut read = LengthDelimitedDigest::new(b"bifrost.icfg.frozen_ownership.v1/table-read");
         read.push(base.read.as_bytes());
         read.push(table_fingerprint.as_bytes());
-        Self {
-            digest: digest.finish(),
-            read: read.finish(),
-            models: base.models,
-        }
+        (
+            Self {
+                digest: digest.finish(),
+                read: read.finish(),
+                models: base.models,
+            },
+            discovery_receipt,
+        )
     }
 }
 
@@ -449,6 +455,98 @@ pub struct CallBoundary {
     pub origin: CallSiteHandle,
     pub dispatch: DispatchBoundary,
     pub model: CallToReturnModel,
+}
+
+/// Retain only outcome envelopes that can be discharged by a call-owned
+/// certificate. The caller must still validate the exact arm, caller-side
+/// evaluation, conversion, storage and its selected model.
+#[doc(hidden)]
+pub fn closed_call_outcome<T>(outcome: &SemanticOutcome<T>) -> Option<IcfgClosedCallOutcome> {
+    match outcome {
+        SemanticOutcome::Complete { .. } => Some(IcfgClosedCallOutcome::Complete),
+        SemanticOutcome::Unproven { .. } => Some(IcfgClosedCallOutcome::Unproven),
+        SemanticOutcome::Unknown { .. } => Some(IcfgClosedCallOutcome::Unknown),
+        SemanticOutcome::Ambiguous { .. }
+        | SemanticOutcome::Unsupported { .. }
+        | SemanticOutcome::ExceededBudget { .. }
+        | SemanticOutcome::Cancelled { .. } => None,
+    }
+}
+
+// Candidate inspection visits existing rows; only a successfully retained
+// evidence record below consumes the resident allowance.
+fn inspect_closed_call_candidate<T>(
+    budget: &mut crate::analyzer::semantic::SemanticBudget,
+    accumulated_work: &mut SemanticWork,
+    candidate_work: SemanticWork,
+    inspect: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    budget.charge_work(candidate_work);
+    *accumulated_work = accumulated_work.conservative_add(candidate_work);
+    inspect()
+}
+
+/// Structural call-arm admission shared by snapshot and summary solvers.
+pub fn closed_call_arms_admissible<'a>(
+    call: &SemanticCallSite,
+    cert: Option<&crate::analyzer::semantic::ClosedCallTransfer>,
+    has_candidates: bool,
+    coverage: CandidateCoverage,
+    mut boundaries: impl Iterator<Item = &'a DispatchBoundary>,
+    mut selected_model_eligible: impl FnMut(&DispatchBoundary) -> bool,
+) -> bool {
+    if has_candidates || coverage == CandidateCoverage::Truncated {
+        return false;
+    }
+    let Some(cert) = cert else {
+        return false;
+    };
+    let Some(first) = boundaries.next() else {
+        return false;
+    };
+    // A bare unresolved sibling cannot be attributed to a named target. Until
+    // a producer supplies that discriminator, mixed sets remain ordinary.
+    if boundaries.next().is_some() {
+        return false;
+    }
+    if matches!(
+        first.kind,
+        DispatchBoundaryKind::Unresolved | DispatchBoundaryKind::External(None)
+    ) {
+        return true;
+    }
+    if !matches!(
+        first.kind,
+        DispatchBoundaryKind::External(Some(_)) | DispatchBoundaryKind::Unmaterialized(_)
+    ) {
+        return false;
+    }
+    if coverage != CandidateCoverage::Exhaustive {
+        return false;
+    }
+    let Some(target) = first.unmaterialized_external_target() else {
+        return false;
+    };
+    matches!(first.proof, ProofStatus::Proven)
+        && target.has_resolver_owned_call_shape()
+        && target.admits_authored_summary()
+        && !target.unadmitted_receiver_deref
+        && target.receiver_adjustments.is_empty()
+        && target.receiver_adjustment_call.is_none()
+        && target.type_argument_bindings.is_none()
+        && target.python_constructor_class.is_none()
+        && !target.receiver_is_first_argument()
+        && target.call_arguments() == Some(call.arguments.as_ref())
+        && target.python_formal_call_shape_accepts_arity(target.arity()) == Some(true)
+        && cert.matches_callable(
+            call,
+            target.language(),
+            target.owner_fqn(),
+            target.member(),
+            target.has_receiver(),
+            target.arity(),
+        )
+        && selected_model_eligible(first)
 }
 
 /// Independent prerequisites, conditional on selecting one runtime member.
@@ -719,6 +817,7 @@ impl CallTransferFamilyClosure<'_> {
     pub fn analyzed_arms(&self) -> CallTransferSet {
         CallTransferSet {
             caller_conversion_may_run_user_code: false,
+            caller_evaluation: self.set.caller_evaluation,
             transfers: self
                 .set
                 .transfers
@@ -742,7 +841,9 @@ impl CallTransferFamilyClosure<'_> {
     }
 
     /// The arm's own completeness, independent of runtime selection. Its proof
-    /// stays the raw transfer's: one arm is still only a possible target.
+    /// stays the raw transfer's: an arm of a multi-arm family is still only a
+    /// possible target, while a sealed one-arm family's raw transfer is
+    /// already Proven by the capture seam.
     fn arm_completeness(&self, transfer: &CallTransfer) -> &EvidenceCompleteness {
         use crate::analyzer::semantic::DispatchFamilyMemberBody;
         let family = self
@@ -762,14 +863,26 @@ impl CallTransferFamilyClosure<'_> {
     }
 }
 
+/// Whether the provider completed caller-side evaluation checks for this
+/// occurrence. Unavailable is deliberately not proof of successful evaluation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallEvaluationStatus {
+    #[default]
+    Unavailable,
+    Complete,
+    Incomplete,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CallTransferSet {
     /// Caller-side argument evaluation is independent of any callee model.
     pub caller_conversion_may_run_user_code: bool,
+    pub caller_evaluation: CallEvaluationStatus,
     pub transfers: Box<[CallTransfer]>,
     pub boundaries: Box<[CallBoundary]>,
     pub coverage: CandidateCoverage,
-    /// Enumeration and independent member inputs; never upgrades raw edges.
+    /// Enumeration and independent member inputs; the only raw-edge upgrade is
+    /// the sealed one-arm family's own target, applied at capture.
     pub family: Option<Box<crate::analyzer::semantic::DispatchFamilyEvidence>>,
     /// Conditional transfer inputs only; ordinary raw paths do not consume them.
     pub family_inputs: Option<Box<CallTransferFamilyInputs>>,
@@ -784,6 +897,7 @@ impl CallTransferSet {
             b"bifrost-call-transfer-family-projection-v1",
             &(
                 self.caller_conversion_may_run_user_code,
+                self.caller_evaluation,
                 self.transfers.as_ref(),
                 self.boundaries.as_ref(),
                 self.coverage,
@@ -796,11 +910,13 @@ impl CallTransferSet {
     /// satisfied independent inputs.
     ///
     /// Enumeration proves the complete set of possible runtime arms, never
-    /// which arm executes: each raw transfer stays an Unproven may-target. A
-    /// consumer may use the certificate only when it analyzes every arm for
-    /// the same subject (#11296); it must still combine each arm's own
-    /// outcome, and it must keep cancelled or budget-limited enclosing
-    /// outcomes open, because this value does not carry request completion.
+    /// which arm executes: each raw transfer of a multi-arm family stays an
+    /// Unproven may-target, while a sealed one-arm family's sole transfer is
+    /// already Proven. A consumer may use the certificate only when it
+    /// analyzes every arm for the same subject (#11296); it must still combine
+    /// each arm's own outcome, and it must keep cancelled or budget-limited
+    /// enclosing outcomes open, because this value does not carry request
+    /// completion.
     #[doc(hidden)]
     pub fn family_closure(&self, call: &CallSiteHandle) -> Option<CallTransferFamilyClosure<'_>> {
         let inputs = self.family_inputs.as_deref()?;
@@ -842,7 +958,28 @@ impl CallTransferSet {
     }
 }
 
+/// A request boundary for selected native operations, including nested snapshots.
+#[doc(hidden)]
+pub struct SelectedOperationScope<'a, Provider: IcfgProvider + ?Sized>(&'a Provider);
+
+impl<'a, Provider: IcfgProvider + ?Sized> SelectedOperationScope<'a, Provider> {
+    pub fn new(provider: &'a Provider, cancellation: &CancellationToken) -> Self {
+        provider.begin_selected_operations(cancellation);
+        Self(provider)
+    }
+}
+impl<Provider: IcfgProvider + ?Sized> Drop for SelectedOperationScope<'_, Provider> {
+    fn drop(&mut self) {
+        self.0.end_selected_operations();
+    }
+}
+
 pub trait IcfgProvider: DispatchOracle {
+    /// Nest one request's native reader lifetime. Only its outermost exit
+    /// releases operations; completed answers and syntax may remain cached.
+    fn begin_selected_operations(&self, _cancellation: &CancellationToken) {}
+    fn end_selected_operations(&self) {}
+
     fn memo_dependency_reacquirer(
         &self,
     ) -> Option<&dyn crate::analyzer::semantic::MemoDependencyReacquirer> {
@@ -890,6 +1027,22 @@ pub trait IcfgProvider: DispatchOracle {
         self.call_transfers(caller, call, request)
     }
 
+    /// How the method call `call` passes its receiver to every callee it can
+    /// select. Only a complete dispatch answer whose every selected target
+    /// declares the same receiver form gets a known answer; see
+    /// [`ReceiverPassing`]. A provider that has no dispatch answer to derive it
+    /// from answers `Unknown`.
+    fn receiver_passing(
+        &self,
+        _call: &CallSiteHandle,
+        _request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticOutcome<ReceiverPassing>, SemanticProviderError> {
+        Ok(SemanticOutcome::Complete {
+            value: ReceiverPassing::Unknown(UnknownReceiverPassing::UnsupportedProvider),
+            work: SemanticWork::default(),
+        })
+    }
+
     fn snapshot(
         &self,
         root: &ProcedureHandle,
@@ -913,13 +1066,70 @@ pub trait IcfgProvider: DispatchOracle {
     }
 }
 
+// A provider may be built outside any unit. Only a consumer with a read
+// capture owns this dependency and receives its captured channels on replay.
+struct DiscoveryDependency {
+    receipt: crate::analyzer::i_analyzer::QueryReadReceipt,
+    last: Mutex<Option<DiscoveryReplayDestination>>,
+    #[cfg(test)]
+    replays: std::sync::atomic::AtomicUsize,
+}
+
+struct DiscoveryReplayDestination {
+    captures: Vec<u64>,
+    evaluation:
+        Option<std::sync::Weak<brokk_bifrost_core::analyzer::carried_context::EvaluationExecution>>,
+}
+
+impl DiscoveryDependency {
+    fn new(receipt: crate::analyzer::i_analyzer::QueryReadReceipt) -> Self {
+        Self {
+            receipt,
+            last: Mutex::new(None),
+            #[cfg(test)]
+            replays: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn replay(&self, analyzer: &dyn crate::analyzer::IAnalyzer) {
+        if !crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+            return;
+        }
+        let evaluation = brokk_bifrost_core::analyzer::carried_context::current_evaluation();
+        let mut last = self.last.lock().expect("discovery replay mutex poisoned");
+        if let Some(previous) = &*last {
+            let same_evaluation = match (&evaluation, &previous.evaluation) {
+                (Some(a), Some(b)) => b.upgrade().is_some_and(|b| Arc::ptr_eq(a, &b)),
+                (None, None) => true,
+                _ => false,
+            };
+            if same_evaluation
+                && crate::analyzer::i_analyzer::attribution_capture_identities_match(
+                    &previous.captures,
+                )
+            {
+                return;
+            }
+        }
+        let ids = crate::analyzer::i_analyzer::attribution_capture_identities();
+        self.receipt.replay(analyzer);
+        #[cfg(test)]
+        self.replays
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *last = ids.map(|captures| DiscoveryReplayDestination {
+            captures,
+            evaluation: evaluation.as_ref().map(Arc::downgrade),
+        });
+    }
+}
+
 /// One provider is tied to one [`WorkspaceAnalyzer`] generation.
 #[derive(Clone)]
 pub struct WorkspaceIcfgProvider<'a> {
     #[doc(hidden)]
     pub oracle: WorkspaceSemanticOracle<'a>,
-    active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
     behavior_identity: IcfgProviderBehaviorIdentity,
+    discovery_receipt: Arc<DiscoveryDependency>,
     #[doc(hidden)]
     pub outcome_cache: Arc<QueryLocalIcfgOutcomeCache<'a>>,
 }
@@ -929,6 +1139,56 @@ pub struct WorkspaceIcfgProvider<'a> {
 pub struct CachedCallTransferOutcome {
     reads: Arc<crate::analyzer::usages::common::QueryMemoReads>,
     outcome: SemanticOutcome<CallTransferSet>,
+    dispatch_read: DispatchReadAttribution,
+    admission: crate::analyzer::semantic::SemanticMemoAdmission,
+}
+
+/// A call's identity without retaining its artifact: the cached value is one
+/// small enum, so nothing here pins a semantic artifact.
+type ReceiverPassingCacheKey = (
+    crate::analyzer::semantic::ExactProcedureIdentity,
+    CallSiteId,
+);
+
+/// A memoized ICFG value that may be served while an artifact collector is
+/// attached.
+///
+/// A request with a collector observes every complete artifact it retains, and
+/// the bounded window behind that collector decides how long the exact
+/// allocations live. The memo cannot replay those observations: the collector
+/// has no private staging API, its window latches the first overflow, and only
+/// the observed prefix is retained. A collector-tolerant hit therefore
+/// publishes nothing and replays only the recorded reads. That is sound only
+/// while the cached value owns no allocation-scoped semantic handle (a
+/// `ProcedureHandle`, `CallSiteHandle` or `Arc<SemanticArtifact>`), because a
+/// handle would either pin an allocation the hit did not lease or become stale
+/// when the window releases it.
+///
+/// This trait is the compile-time form of that fact, and `ReceiverPassing` is
+/// its only implementor: every field is an owned flag, a boxed string or a
+/// boxed `DerefStep` slice, and the caller artifact read is recorded separately
+/// on every call. `ReceiverPassing` cannot be `Copy` because
+/// `ReceiverAdjustments::deref_steps` is a boxed slice, so this marker replaces
+/// the `Copy` bound the review suggested. A future value that owns a handle
+/// must not implement it; it needs observation replay instead.
+trait CollectorTolerantMemoValue: 'static {
+    /// Whether `request` may use the query-local memo for this value.
+    ///
+    /// An execution budget always bypasses the memo: a hit does not replay its
+    /// charge, so it would undercount execution work and traversal.
+    fn memo_usable_with_collector(request: &SemanticRequest<'_>) -> bool;
+}
+
+impl CollectorTolerantMemoValue for ReceiverPassing {
+    fn memo_usable_with_collector(request: &SemanticRequest<'_>) -> bool {
+        request.execution_budget().is_none()
+    }
+}
+
+#[derive(Clone)]
+struct CachedReceiverPassing {
+    reads: Arc<crate::analyzer::usages::common::QueryMemoReads>,
+    outcome: SemanticOutcome<ReceiverPassing>,
     dispatch_read: DispatchReadAttribution,
     admission: crate::analyzer::semantic::SemanticMemoAdmission,
 }
@@ -943,21 +1203,26 @@ pub struct CachedExitProfileOutcome {
 #[doc(hidden)]
 pub struct QueryLocalIcfgOutcomeCache<'a> {
     parent: Option<Arc<QueryLocalIcfgOutcomeCache<'a>>>,
+    operations:
+        std::rc::Rc<crate::analyzer::semantic::workspace_oracle::RequestDispatchOperations<'a>>,
     #[doc(hidden)]
     pub call_transfers: Mutex<HashMap<CallTransferCacheKey, CachedCallTransferOutcome>>,
     #[doc(hidden)]
     pub exit_profiles: Mutex<HashMap<ExitProfileCacheKey, CachedExitProfileOutcome>>,
+    receiver_passings: Mutex<HashMap<ReceiverPassingCacheKey, CachedReceiverPassing>>,
     #[doc(hidden)]
     pub dispatch_sessions:
-        Mutex<HashMap<ExactArtifactAllocation, Arc<Mutex<PreparedWorkspaceDispatchSession<'a>>>>>,
+        Mutex<HashMap<ExactArtifactAllocation, Arc<Mutex<PreparedIcfgDispatchSession<'a>>>>>,
 }
 
 impl Default for QueryLocalIcfgOutcomeCache<'_> {
     fn default() -> Self {
         Self {
             parent: None,
+            operations: std::rc::Rc::default(),
             call_transfers: Mutex::new(HashMap::default()),
             exit_profiles: Mutex::new(HashMap::default()),
+            receiver_passings: Mutex::new(HashMap::default()),
             dispatch_sessions: Mutex::new(HashMap::default()),
         }
     }
@@ -973,11 +1238,41 @@ impl<'a> QueryLocalIcfgOutcomeCache<'a> {
     /// query size.
     fn snapshot_overlay(parent: Arc<Self>) -> Self {
         Self {
+            operations: std::rc::Rc::clone(&parent.operations),
             parent: Some(parent),
             call_transfers: Mutex::new(HashMap::default()),
             exit_profiles: Mutex::new(HashMap::default()),
+            receiver_passings: Mutex::new(HashMap::default()),
             dispatch_sessions: Mutex::new(HashMap::default()),
         }
+    }
+
+    fn receiver_passing(
+        &self,
+        analyzer: &dyn crate::analyzer::IAnalyzer,
+        budget: &mut crate::analyzer::semantic::SemanticBudget,
+        key: &ReceiverPassingCacheKey,
+    ) -> Option<CachedReceiverPassing> {
+        let mut entries = self
+            .receiver_passings
+            .lock()
+            .expect("query-local ICFG receiver-passing cache mutex is not poisoned");
+        if let Some(cached) = entries.get(key)
+            && budget.admit_memo_hit(&cached.admission).is_err()
+        {
+            entries.remove(key);
+            return None;
+        }
+        let local = entries.get(key).cloned();
+        drop(entries);
+        if let Some(cached) = local.as_ref() {
+            crate::analyzer::usages::common::replay_memo_reads(&cached.reads, analyzer);
+        }
+        local.or_else(|| {
+            self.parent
+                .as_deref()
+                .and_then(|parent| parent.receiver_passing(analyzer, budget, key))
+        })
     }
 
     fn call_transfer(
@@ -1039,7 +1334,7 @@ impl<'a> QueryLocalIcfgOutcomeCache<'a> {
     fn paid_dispatch_session(
         &self,
         key: &ExactArtifactAllocation,
-    ) -> Option<Arc<Mutex<PreparedWorkspaceDispatchSession<'a>>>> {
+    ) -> Option<Arc<Mutex<PreparedIcfgDispatchSession<'a>>>> {
         let local = self
             .dispatch_sessions
             .lock()
@@ -1086,6 +1381,21 @@ impl<'a> QueryLocalIcfgOutcomeCache<'a> {
             call_transfers.entry(key).or_insert(outcome);
         }
         drop(call_transfers);
+
+        let snapshot_passings = std::mem::take(
+            &mut *snapshot
+                .receiver_passings
+                .lock()
+                .expect("snapshot ICFG receiver-passing cache mutex is not poisoned"),
+        );
+        let mut receiver_passings = self
+            .receiver_passings
+            .lock()
+            .expect("query-local ICFG receiver-passing cache mutex is not poisoned");
+        for (key, outcome) in snapshot_passings {
+            receiver_passings.entry(key).or_insert(outcome);
+        }
+        drop(receiver_passings);
 
         let snapshot_profiles = std::mem::take(
             &mut *snapshot
@@ -1139,6 +1449,18 @@ impl<'a> QueryLocalIcfgOutcomeCache<'a> {
 }
 
 impl<'a> WorkspaceIcfgProvider<'a> {
+    pub fn semantic_model_input(&self) -> &crate::analyzer::semantic_model::SemanticModelInput {
+        self.oracle.semantic_model_input()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn retained_selected_operation_count(&self) -> usize {
+        self.outcome_cache
+            .operations
+            .retained_selected_operation_count()
+    }
+
     /// Artifact pin unions per outcome map; overlapping maps must not be added.
     #[doc(hidden)]
     pub fn cached_artifact_bytes(&self) -> (u64, u64, u64) {
@@ -1211,43 +1533,57 @@ impl<'a> WorkspaceIcfgProvider<'a> {
     }
 
     pub fn new(workspace: &'a WorkspaceAnalyzer) -> Self {
-        Self::with_active_semantic_model_snapshot(
+        Self::with_semantic_model_input(
             workspace,
-            workspace.analyzer().active_semantic_model_snapshot(),
+            crate::analyzer::semantic_model::SemanticModelInput::capture(workspace.analyzer()),
         )
     }
 
-    /// Bind this provider to an active-model snapshot already captured by its
-    /// request owner.
-    ///
-    /// This keeps several semantic consumers in one request on one model
-    /// identity even if a later activation publishes a new analyzer overlay.
-    pub fn with_active_semantic_model_snapshot(
+    pub fn with_semantic_model_activation_read(
         workspace: &'a WorkspaceAnalyzer,
-        snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+        read: crate::analyzer::semantic_model::SemanticModelActivationRead,
     ) -> Self {
-        Self::with_active_semantic_model_snapshot_and_hints(
+        Self::with_semantic_model_input(
             workspace,
-            snapshot,
-            DispatchHints::empty(),
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(read),
         )
     }
 
-    /// Bind this provider to one captured active-model snapshot and one
-    /// immutable receiver-class dispatch overlay.
-    pub fn with_active_semantic_model_snapshot_and_hints(
+    pub fn with_semantic_model_activation_read_and_hints(
         workspace: &'a WorkspaceAnalyzer,
-        snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
-        dispatch_hints: DispatchHints,
+        read: crate::analyzer::semantic_model::SemanticModelActivationRead,
+        hints: DispatchHints,
     ) -> Self {
-        let oracle = WorkspaceSemanticOracle::with_dispatch_hints(
+        Self::with_semantic_model_input_and_hints(
             workspace,
-            snapshot.clone(),
-            dispatch_hints,
-        );
-        Self::from_oracle(oracle)
+            crate::analyzer::semantic_model::SemanticModelInput::Activation(read),
+            hints,
+        )
     }
 
+    pub fn with_semantic_model_input(
+        workspace: &'a WorkspaceAnalyzer,
+        input: crate::analyzer::semantic_model::SemanticModelInput,
+    ) -> Self {
+        Self::with_semantic_model_input_and_hints(workspace, input, DispatchHints::empty())
+    }
+
+    pub fn with_semantic_model_input_and_hints(
+        workspace: &'a WorkspaceAnalyzer,
+        input: crate::analyzer::semantic_model::SemanticModelInput,
+        hints: DispatchHints,
+    ) -> Self {
+        Self::from_oracle(
+            WorkspaceSemanticOracle::with_semantic_model_input_and_dispatch_hints(
+                workspace, input, hints,
+            ),
+        )
+    }
+
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "provider clones share request-local caches; selected readers keep the owner thread-affine"
+    )]
     fn from_oracle(oracle: WorkspaceSemanticOracle<'a>) -> Self {
         // Public construction entry: always register this workspace's analyzer
         // in a query scope before computing behavior identity (which reads
@@ -1258,7 +1594,7 @@ impl<'a> WorkspaceIcfgProvider<'a> {
         // analyzer's query.
         let _scope = crate::analyzer::AnalyzerQueryScope::new(oracle.workspace().analyzer());
         let snapshot = oracle.active_semantic_model_snapshot();
-        let behavior_identity = IcfgProviderBehaviorIdentity::workspace(
+        let (behavior_identity, discovery_receipt) = IcfgProviderBehaviorIdentity::workspace(
             oracle.workspace(),
             oracle.hierarchy_expansion(),
             snapshot.as_deref(),
@@ -1268,12 +1604,18 @@ impl<'a> WorkspaceIcfgProvider<'a> {
                 .map(|safety| safety.fingerprint()),
             *oracle.limits(),
         );
+        let discovery_receipt = Arc::new(DiscoveryDependency::new(discovery_receipt));
+        discovery_receipt.replay(oracle.workspace().analyzer());
         Self {
             oracle,
-            active_semantic_model_snapshot: snapshot,
             behavior_identity,
+            discovery_receipt,
             outcome_cache: Arc::new(QueryLocalIcfgOutcomeCache::default()),
         }
+    }
+
+    fn replay_discovery_dependency(&self) {
+        self.discovery_receipt.replay(self.workspace().analyzer());
     }
 
     pub const fn workspace(&self) -> &'a WorkspaceAnalyzer {
@@ -1284,33 +1626,40 @@ impl<'a> WorkspaceIcfgProvider<'a> {
         &self.oracle
     }
 
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "provider clones share request-local caches; selected readers keep the owner thread-affine"
+    )]
     fn dispatch_session(
         &self,
         artifact: &Arc<crate::analyzer::semantic::SemanticArtifact>,
-    ) -> Arc<Mutex<PreparedWorkspaceDispatchSession<'a>>> {
+    ) -> Arc<Mutex<PreparedIcfgDispatchSession<'a>>> {
         let key = ExactArtifactAllocation(Arc::clone(artifact));
         if let Some(session) = self.outcome_cache.paid_dispatch_session(&key) {
             return session;
         }
-        // Keep the global lock to one exact lookup. Calls in different
-        // artifacts can parse concurrently; calls in this artifact serialize
-        // only on their own lazy parser below.
+        // Provider clones share paid syntax. Keep the cache lock to one
+        // exact lookup; lazy acquisition uses the artifact's own mutex.
         let mut sessions = self
             .outcome_cache
             .dispatch_sessions
             .lock()
             .expect("query-local ICFG dispatch-session mutex is not poisoned");
         Arc::clone(sessions.entry(key).or_insert_with(|| {
-            Arc::new(Mutex::new(
-                self.oracle
-                    .prepare_call_dispatch_session(Arc::clone(artifact)),
-            ))
+            Arc::new(Mutex::new(self.oracle.prepare_icfg_dispatch_session(
+                Arc::clone(artifact),
+                std::rc::Rc::clone(&self.outcome_cache.operations),
+            )))
         }))
     }
 
     /// Run one snapshot against a private provider-cache fork and publish it
     /// only after the snapshot's outer semantic-budget transaction commits.
     #[doc(hidden)]
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "provider clones share request-local caches; selected readers keep the owner thread-affine"
+    )]
     pub fn with_snapshot_transaction<T>(
         &self,
         request: &mut SemanticRequest<'_>,
@@ -1319,17 +1668,21 @@ impl<'a> WorkspaceIcfgProvider<'a> {
             &mut SemanticRequest<'_>,
         ) -> Result<T, SemanticProviderError>,
     ) -> Result<T, SemanticProviderError> {
-        let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        self.replay_discovery_dependency();
+        let _selected_operations = SelectedOperationScope::new(self, request.cancellation);
+        let _producer_work =
+            brokk_bifrost_core::analyzer::carried_context::install_rust_producer_meter_if_absent();
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
             self.workspace().analyzer(),
-            self.active_semantic_model_snapshot.clone(),
+            self.oracle.semantic_model_input().clone(),
         );
         let snapshot_cache = Arc::new(QueryLocalIcfgOutcomeCache::snapshot_overlay(Arc::clone(
             &self.outcome_cache,
         )));
         let snapshot_provider = Self {
             oracle: self.oracle.clone(),
-            active_semantic_model_snapshot: self.active_semantic_model_snapshot.clone(),
             behavior_identity: self.behavior_identity,
+            discovery_receipt: self.discovery_receipt.clone(),
             outcome_cache: Arc::clone(&snapshot_cache),
         };
         let mut staged_budget = request.budget.clone();
@@ -1400,6 +1753,12 @@ impl fmt::Debug for WorkspaceIcfgProvider<'_> {
 #[doc(hidden)]
 pub struct SnapshotBuilder {
     limits: IcfgSnapshotLimits,
+    guard_feasibility: HashMap<
+        ProcedureHandle,
+        Arc<crate::analyzer::semantic::cfg_algorithms::ProcedureFeasibility>,
+    >,
+    provider_infeasible_edges:
+        HashMap<ProcedureHandle, Arc<[crate::analyzer::semantic::ControlEdgeId]>>,
     interner: HashMap<TraversalKey, IcfgNodeId>,
     traversal: Vec<TraversalKey>,
     nodes: Vec<IcfgNodeKey>,
@@ -1411,6 +1770,7 @@ pub struct SnapshotBuilder {
     /// boundary they carry, so plain edge deduplication would keep both.
     call_to_return_edges: HashSet<(IcfgNodeId, IcfgNodeId, IcfgEdgeKind)>,
     boundaries: Vec<IcfgBoundary>,
+    closed_call_evidence: Vec<IcfgClosedCallEvidence>,
     queue: VecDeque<IcfgNodeId>,
     #[doc(hidden)]
     pub exit_profiles: HashMap<
@@ -1427,6 +1787,8 @@ impl SnapshotBuilder {
     pub fn new(limits: IcfgSnapshotLimits) -> Self {
         Self {
             limits,
+            guard_feasibility: HashMap::default(),
+            provider_infeasible_edges: HashMap::default(),
             interner: HashMap::default(),
             traversal: Vec::new(),
             nodes: Vec::new(),
@@ -1434,6 +1796,7 @@ impl SnapshotBuilder {
             edge_set: HashSet::default(),
             call_to_return_edges: HashSet::default(),
             boundaries: Vec::new(),
+            closed_call_evidence: Vec::new(),
             queue: VecDeque::new(),
             exit_profiles: HashMap::default(),
             quality: SnapshotQuality::Complete,
@@ -1508,6 +1871,41 @@ impl SnapshotBuilder {
         boundary: Option<DispatchBoundaryKind>,
         request: &mut SemanticRequest<'_>,
     ) -> Result<Option<IcfgNodeId>, SemanticProviderError> {
+        let continuation_kind = match kind {
+            IcfgEdgeKind::NormalReturn | IcfgEdgeKind::CallToNormalContinuation => {
+                Some(crate::analyzer::semantic::ControlEdgeKind::Normal)
+            }
+            IcfgEdgeKind::ExceptionalReturn | IcfgEdgeKind::CallToExceptionalContinuation => {
+                Some(crate::analyzer::semantic::ControlEdgeKind::Exceptional)
+            }
+            _ => None,
+        };
+        if let (Some(origin), Some(edge_kind)) = (&origin, continuation_kind)
+            && origin.procedure() == target_key.point.procedure()
+            && let Some(call) = origin.procedure().semantics().call_site(origin.id())
+        {
+            let feasibility = self
+                .guard_feasibility
+                .entry(origin.procedure().clone())
+                .or_insert_with(|| {
+                    Arc::new(
+                        crate::analyzer::semantic::cfg_algorithms::ProcedureFeasibility::new(
+                            origin.procedure().semantics(),
+                        ),
+                    )
+                });
+            if !feasibility.allows_continuation(
+                origin.procedure().semantics(),
+                call.point,
+                target_key.point.id(),
+                edge_kind,
+                self.provider_infeasible_edges
+                    .get(origin.procedure())
+                    .map_or(&[], |edges| edges.as_ref()),
+            ) {
+                return Ok(None);
+            }
+        }
         let existing_target = self.interner.get(&target_key).copied();
         if existing_target.is_none() && self.nodes.len() >= self.limits.max_nodes {
             self.quality = SnapshotQuality::Truncated;
@@ -1606,7 +2004,12 @@ impl SnapshotBuilder {
                 .cmp(&icfg_edge_sort_key(right))
                 .then_with(|| left.boundary.cmp(&right.boundary))
         });
-        IcfgSnapshot::try_from_parts(self.nodes, self.edges, self.boundaries)
+        let snapshot = IcfgSnapshot::try_from_parts(self.nodes, self.edges, self.boundaries)?;
+        if self.closed_call_evidence.is_empty() {
+            Ok(snapshot)
+        } else {
+            snapshot.with_closed_call_evidence(self.closed_call_evidence)
+        }
     }
 }
 
@@ -1616,6 +2019,7 @@ impl DispatchOracle for WorkspaceIcfgProvider<'_> {
         call: &CallSiteHandle,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<DispatchResult>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         // A direct dispatch request has no enclosing provider transaction in
         // which newly retained syntax can be published. Keep this path
         // one-shot; call-transfer and snapshot materialization own the cache
@@ -1633,6 +2037,7 @@ impl HeapOracle for WorkspaceIcfgProvider<'_> {
         value: &ValueAtPoint,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<PointsToResult>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         self.record_artifact_read(value.point().procedure());
         self.oracle.pointees(value, request)
     }
@@ -1642,6 +2047,7 @@ impl HeapOracle for WorkspaceIcfgProvider<'_> {
         access: &AccessPathAtPoint,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<LocationResult>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         self.record_artifact_read(access.point().procedure());
         self.oracle.locations(access, request)
     }
@@ -1651,6 +2057,7 @@ impl HeapOracle for WorkspaceIcfgProvider<'_> {
         query: &AliasQuery,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<AliasResult>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         self.record_artifact_read(query.left().point().procedure());
         self.oracle.alias(query, request)
     }
@@ -1660,6 +2067,7 @@ impl HeapOracle for WorkspaceIcfgProvider<'_> {
         query: &FreshObjectPublicationQuery,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<FreshObjectPublicationResult>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         self.record_artifact_read(query.observation().procedure());
         self.oracle.fresh_object_publications(query, request)
     }
@@ -1669,12 +2077,22 @@ impl HeapOracle for WorkspaceIcfgProvider<'_> {
         store: &StoreAtPoint,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<UpdateEligibility>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         self.record_artifact_read(store.store().point().procedure());
         self.oracle.update_eligibility(store, request)
     }
 }
 
 impl IcfgProvider for WorkspaceIcfgProvider<'_> {
+    fn begin_selected_operations(&self, cancellation: &CancellationToken) {
+        self.outcome_cache
+            .operations
+            .begin(self.workspace().analyzer(), cancellation);
+    }
+    fn end_selected_operations(&self) {
+        self.outcome_cache.operations.end();
+    }
+
     fn memo_dependency_reacquirer(
         &self,
     ) -> Option<&dyn crate::analyzer::semantic::MemoDependencyReacquirer> {
@@ -1686,6 +2104,7 @@ impl IcfgProvider for WorkspaceIcfgProvider<'_> {
     }
 
     fn behavior_identity(&self) -> IcfgProviderBehaviorIdentity {
+        self.replay_discovery_dependency();
         self.behavior_identity
     }
 
@@ -1694,6 +2113,7 @@ impl IcfgProvider for WorkspaceIcfgProvider<'_> {
         procedure: &ProcedureHandle,
         cancellation: &crate::cancellation::CancellationToken,
     ) -> Vec<crate::analyzer::semantic::ControlEdgeId> {
+        self.replay_discovery_dependency();
         crate::analyzer::semantic::statement_entries::language_infeasible_control_edges(
             self.workspace(),
             procedure,
@@ -1713,6 +2133,7 @@ impl IcfgProvider for WorkspaceIcfgProvider<'_> {
         callee_exit: &ProgramPointHandle,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<IcfgExitProfile>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         let mut publication = None;
         let (outcome, reads) = crate::analyzer::usages::common::capture_memo_reads(
             crate::analyzer::usages::common::QueryMemoOwner::ExitProfile,
@@ -1757,6 +2178,7 @@ impl IcfgProvider for WorkspaceIcfgProvider<'_> {
         call: CallSiteId,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<CallTransferSet>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         self.call_transfers_in_context(caller, call, &OracleCallContext::empty(), request)
     }
 
@@ -1767,7 +2189,17 @@ impl IcfgProvider for WorkspaceIcfgProvider<'_> {
         context: &OracleCallContext,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<CallTransferSet>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         WorkspaceIcfgProvider::call_transfers_in_context(self, caller, call, context, request)
+    }
+
+    fn receiver_passing(
+        &self,
+        call: &CallSiteHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticOutcome<ReceiverPassing>, SemanticProviderError> {
+        self.replay_discovery_dependency();
+        self.receiver_passing_in_provider(call, request)
     }
 
     fn snapshot(
@@ -1776,6 +2208,7 @@ impl IcfgProvider for WorkspaceIcfgProvider<'_> {
         limits: IcfgSnapshotLimits,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<IcfgSnapshot>, SemanticProviderError> {
+        self.replay_discovery_dependency();
         self.with_snapshot_transaction(request, |provider, request| {
             provider.materialize_snapshot(root, limits, request)
         })
@@ -1800,8 +2233,10 @@ fn observed_icfg_stop<T>(
     brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
     crate::analyzer::i_analyzer::record_current_query_incomplete(
         crate::analyzer::QueryReadIncomplete::ProofStopped {
-            reason: "icfg_request_stopped",
-            cause: Some(crate::analyzer::read_ledger::DerivationExecutionCause::Budget),
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                "icfg_request_stopped",
+            ),
+            scope: crate::analyzer::QueryReadIncomplete::GLOBAL_STOP,
         },
     );
     Some(SemanticOutcome::Unknown {
@@ -1822,8 +2257,64 @@ pub(crate) fn record_artifact_read_for_workspace(
     analyzer.record_read(ReadKey::semantic_artifact(key));
 }
 
-pub(crate) fn compute_exit_profile_read_only(
-    oracle: &WorkspaceSemanticOracle<'_>,
+fn drop_proof_with_native_macros<'a>(
+    workspace: &'a WorkspaceAnalyzer,
+    operations: &crate::analyzer::semantic::workspace_oracle::dispatch::RequestDispatchOperations<
+        'a,
+    >,
+    procedure: &ProcedureHandle,
+    request: &mut SemanticRequest<'_>,
+    proof: impl FnOnce(
+        &mut SemanticRequest<'_>,
+        Option<crate::analyzer::usages::call_conversion::NativeMacroProofSession<'_>>,
+    ) -> Result<
+        crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict,
+        SemanticProviderError,
+    >,
+) -> Result<
+    crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict,
+    SemanticProviderError,
+> {
+    use crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict;
+    let language = procedure.artifact().key().language().language();
+    if language != crate::analyzer::Language::Rust {
+        return proof(request, None);
+    }
+    if request.stop_observed() {
+        return Ok(GapDischargeVerdict::RefusedByRequestLimit);
+    }
+    let analyzer = workspace.analyzer();
+    let root = analyzer.project().root();
+    if procedure.artifact().key().mount()
+        != crate::analyzer::semantic::WorkspaceMountId::from_root(root)
+    {
+        return Err(SemanticProviderError::invalid_identity(
+            "Drop proof artifact belongs to a different workspace mount",
+        ));
+    }
+    operations.with_definitions(
+        analyzer,
+        language,
+        request.cancellation,
+        |resolver, token| {
+            if request.stop_observed() {
+                return Ok(GapDischargeVerdict::RefusedByRequestLimit);
+            }
+            proof(
+                request,
+                Some(
+                    crate::analyzer::usages::call_conversion::NativeMacroProofSession {
+                        token,
+                        resolver,
+                    },
+                ),
+            )
+        },
+    )
+}
+
+pub(crate) fn compute_exit_profile_read_only<'a>(
+    oracle: &WorkspaceSemanticOracle<'a>,
     callee_entry: &ProgramPointHandle,
     callee_exit: &ProgramPointHandle,
     request: &mut SemanticRequest<'_>,
@@ -1832,11 +2323,35 @@ pub(crate) fn compute_exit_profile_read_only(
         return Ok(outcome);
     }
     record_artifact_read_for_workspace(oracle.workspace(), callee_entry.procedure());
-    compute_exit_profile_uncached(oracle, callee_entry, callee_exit, request)
+    let operations =
+        crate::analyzer::semantic::workspace_oracle::dispatch::RequestDispatchOperations::default();
+    struct OperationScope<'o, 'a>(
+        &'o crate::analyzer::semantic::workspace_oracle::dispatch::RequestDispatchOperations<'a>,
+    );
+    impl Drop for OperationScope<'_, '_> {
+        fn drop(&mut self) {
+            self.0.end();
+        }
+    }
+    let _scope = (callee_entry
+        .procedure()
+        .artifact()
+        .key()
+        .language()
+        .language()
+        == crate::analyzer::Language::Rust)
+        .then(|| {
+            operations.begin(oracle.workspace().analyzer(), request.cancellation);
+            OperationScope(&operations)
+        });
+    compute_exit_profile_uncached(oracle, &operations, callee_entry, callee_exit, request)
 }
 
-fn compute_exit_profile_uncached(
-    oracle: &WorkspaceSemanticOracle<'_>,
+fn compute_exit_profile_uncached<'a>(
+    oracle: &WorkspaceSemanticOracle<'a>,
+    operations: &crate::analyzer::semantic::workspace_oracle::dispatch::RequestDispatchOperations<
+        'a,
+    >,
     callee_entry: &ProgramPointHandle,
     callee_exit: &ProgramPointHandle,
     request: &mut SemanticRequest<'_>,
@@ -1878,12 +2393,38 @@ fn compute_exit_profile_uncached(
         for logical in procedure.semantics().logical_gaps() {
             match logical.base.control_flow_discharge() {
                 SemanticGapDischarge::InertDropGlue => {
-                    if crate::analyzer::semantic::workspace_oracle::value_flow::logical_gap_is_discharged(
-                        oracle,
+                    if crate::analyzer::semantic::workspace_oracle::value_flow::logical_gap_is_discharged_with(
                         logical,
                         procedure,
                         request,
-                        &mut inert,
+                        |request| {
+                            drop_proof_with_native_macros(
+                                oracle.workspace(),
+                                operations,
+                                procedure,
+                                request,
+                                |request, macro_proofs| {
+                                    if logical.member.is_some() {
+                                        crate::analyzer::semantic::workspace_oracle::dispatch::cleanup_member_discharges_gap_with_macro_proofs(
+                                            logical.key(),
+                                            procedure,
+                                            oracle.workspace(),
+                                            request,
+                                            macro_proofs,
+                                        )
+                                    } else {
+                                        crate::analyzer::semantic::workspace_oracle::dispatch::inert_drop_glue_discharges_gap_with_macro_proofs(
+                                            logical.base,
+                                            procedure,
+                                            oracle.workspace(),
+                                            request,
+                                            &mut inert,
+                                            macro_proofs,
+                                        )
+                                    }
+                                },
+                            )
+                        },
                     )? == crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged
                     {
                         discharged.push(logical.key());
@@ -1893,7 +2434,21 @@ fn compute_exit_profile_uncached(
                     let proven = match whole_set {
                         Some(proven) => proven,
                         None => {
-                            let proven = oracle.procedure_drops_proven_inert(procedure, request)?;
+                            let proven = drop_proof_with_native_macros(
+                                oracle.workspace(),
+                                operations,
+                                procedure,
+                                request,
+                                |request, macro_proofs| {
+                                    crate::analyzer::semantic::workspace_oracle::dispatch::cleanup_drop_obligations_discharged_with_macro_proofs(
+                                        procedure,
+                                        oracle.workspace(),
+                                        request,
+                                        macro_proofs,
+                                    )
+                                    .map(Into::into)
+                                },
+                            )? == crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged;
                             whole_set = Some(proven);
                             proven
                         }
@@ -1996,8 +2551,13 @@ impl WorkspaceIcfgProvider<'_> {
         }
         crate::analyzer::usages::common::QueryMemoOwner::ExitProfile.count_miss();
         let before = request.budget.replay_snapshot();
-        let outcome =
-            compute_exit_profile_uncached(&self.oracle, callee_entry, callee_exit, request)?;
+        let outcome = compute_exit_profile_uncached(
+            &self.oracle,
+            &self.outcome_cache.operations,
+            callee_entry,
+            callee_exit,
+            request,
+        )?;
         if cacheable_request && let Some(cached) = outcome.completed_replay() {
             *publication = Some((
                 key,
@@ -2015,6 +2575,7 @@ impl WorkspaceIcfgProvider<'_> {
         context: &OracleCallContext,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<CallTransferSet>, SemanticProviderError> {
+        let _selected_operations = SelectedOperationScope::new(self, request.cancellation);
         let mut publication = None;
         let (outcome, reads) = crate::analyzer::usages::common::capture_memo_reads(
             crate::analyzer::usages::common::QueryMemoOwner::CallTransfer,
@@ -2052,6 +2613,262 @@ impl WorkspaceIcfgProvider<'_> {
         outcome
     }
 
+    /// The request-memoized receiver-passing answer for one call; see
+    /// [`IcfgProvider::receiver_passing`].
+    ///
+    /// Reads are captured with the fill and replayed on a hit; a stop or
+    /// cancellation is never stored. An execution budget still bypasses the
+    /// memo because its charge is not replayed. An artifact collector no
+    /// longer bypasses it: the cached value is a [`CollectorTolerantMemoValue`]
+    /// that owns no allocation-scoped handle, so a hit publishes no artifact
+    /// observation to the collector and only replays the recorded reads. A
+    /// fill whose collector window has already overflowed is not memoized; it
+    /// stays a reported resource stop. `call_transfers` and `exit_profile`
+    /// keep their own collector bypass: a transfer owns call-site, procedure
+    /// and program-point handles, and an exit profile owns program-point
+    /// handles.
+    fn receiver_passing_in_provider(
+        &self,
+        call: &CallSiteHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticOutcome<ReceiverPassing>, SemanticProviderError> {
+        let _selected_operations = SelectedOperationScope::new(self, request.cancellation);
+        let mut publication = None;
+        let (outcome, reads) = crate::analyzer::usages::common::capture_memo_reads(
+            crate::analyzer::usages::common::QueryMemoOwner::ReceiverPassing,
+            self.workspace().analyzer(),
+            || {
+                let outcome = self.receiver_passing_with_memo(call, request, &mut publication);
+                if let Err(error) = &outcome {
+                    self.workspace().analyzer().join_reuse_verdict(
+                        crate::analyzer::reuse_verdict::CarriesReuseVerdict::reuse_verdict(error),
+                    );
+                }
+                outcome
+            },
+        );
+        if let (Some((key, cached, dispatch_read, admission)), Some(reads)) =
+            (publication, reads.admitted())
+        {
+            self.outcome_cache
+                .receiver_passings
+                .lock()
+                .expect("query-local ICFG receiver-passing cache mutex is not poisoned")
+                .insert(
+                    key,
+                    CachedReceiverPassing {
+                        admission,
+                        outcome: cached,
+                        dispatch_read,
+                        reads: Arc::new(reads),
+                    },
+                );
+        }
+        outcome
+    }
+
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "provider clones share request-local caches; selected readers keep the owner thread-affine"
+    )]
+    fn receiver_passing_with_memo(
+        &self,
+        call: &CallSiteHandle,
+        request: &mut SemanticRequest<'_>,
+        publication: &mut Option<(
+            ReceiverPassingCacheKey,
+            SemanticOutcome<ReceiverPassing>,
+            DispatchReadAttribution,
+            crate::analyzer::semantic::SemanticMemoAdmission,
+        )>,
+    ) -> Result<SemanticOutcome<ReceiverPassing>, SemanticProviderError> {
+        if let Some(outcome) = observed_icfg_stop(request, SemanticWork::default()) {
+            return Ok(outcome);
+        }
+        self.record_artifact_read(call.procedure());
+        // Language and receiver need only the retained call artifact, which
+        // the read above already names, so they precede any dispatch work.
+        let support = match crate::analyzer::semantic::receiver_passing::precheck(call) {
+            Ok(support) => support,
+            Err(reason) => {
+                return Ok(SemanticOutcome::Complete {
+                    value: ReceiverPassing::Unknown(reason),
+                    work: SemanticWork::default(),
+                });
+            }
+        };
+        // A plain receiver-passing value no longer bypasses the memo for an
+        // attached collector; only an execution budget does. The caller
+        // artifact was recorded above, and the key is the exact
+        // content-addressed procedure identity plus the call-site id, so a hit
+        // is current for this call's exact artifact contents.
+        let cacheable_request =
+            <ReceiverPassing as CollectorTolerantMemoValue>::memo_usable_with_collector(request);
+        let cache_key = call.exact_key();
+        let cached = cacheable_request.then(|| {
+            self.outcome_cache.receiver_passing(
+                self.workspace().analyzer(),
+                request.budget,
+                &cache_key,
+            )
+        });
+        if let Some(cached) = cached.flatten() {
+            // The lookup admitted the fill's exact dependency allocations back
+            // into this request and replayed the fill's recorded reads; an
+            // expired allocation refuses admission and recomputes instead. The
+            // hit publishes no artifact observation, so its collector window
+            // may retain fewer bytes than a miss. Receipt-mode users promote a
+            // window's lease set as allocation lifetime and physical accounting
+            // for rows that hold handles (RQL
+            // `retain_artifact_window_dependencies`, policy `solve_root`); that
+            // set is not a dependency list, and the replayed reads above name
+            // every artifact and dispatch question this answer used.
+            crate::analyzer::usages::common::QueryMemoOwner::ReceiverPassing.count_hit();
+            record_dispatch_read_attribution(self.workspace(), &cached.dispatch_read);
+            return Ok(cached.outcome);
+        }
+        crate::analyzer::usages::common::QueryMemoOwner::ReceiverPassing.count_miss();
+        let before = request.budget.replay_snapshot();
+        // Resolve through the same private-overlay discipline as call
+        // transfers: newly paid source stays private until the answer is kept.
+        let mut staged_budget = request.budget.clone();
+        let dispatch_cache = Arc::new(QueryLocalIcfgOutcomeCache::snapshot_overlay(Arc::clone(
+            &self.outcome_cache,
+        )));
+        let dispatch_provider = Self {
+            oracle: self.oracle.clone(),
+            behavior_identity: self.behavior_identity,
+            discovery_receipt: self.discovery_receipt.clone(),
+            outcome_cache: Arc::clone(&dispatch_cache),
+        };
+        let dispatch_session = dispatch_provider.dispatch_session(call.procedure().artifact());
+        let mut dispatch_session = dispatch_session
+            .lock()
+            .expect("query-local exact-artifact dispatch session is not poisoned");
+        if request.cancellation.is_cancelled() {
+            return Ok(SemanticOutcome::Cancelled {
+                partial: None,
+                work: SemanticWork::default(),
+            });
+        }
+        let retained_source_before = dispatch_session.retains_exact_source();
+        let dispatch_outcome =
+            match dispatch_session.resolve_call(call, &mut request.staged(&mut staged_budget)) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if !retained_source_before {
+                        dispatch_session.discard_exact_source();
+                    }
+                    request.budget.retain_performed_work(&staged_budget);
+                    return Err(error);
+                }
+            };
+        let dispatch_read = dispatch_read_attribution(call, &dispatch_outcome);
+        record_dispatch_read_attribution(self.workspace(), &dispatch_read);
+        let work = dispatch_outcome.work();
+        let mut outcome = match dispatch_outcome {
+            SemanticOutcome::Cancelled { .. } => SemanticOutcome::Cancelled {
+                partial: None,
+                work,
+            },
+            SemanticOutcome::ExceededBudget { exceeded, .. } => SemanticOutcome::ExceededBudget {
+                partial: None,
+                exceeded,
+                work,
+            },
+            dispatch_outcome => {
+                // An exhausted budget or a cancellation can leave dispatch
+                // Unproven with truncated coverage. That is a stop, never a
+                // completed Unknown. Dispatch's own typed ExceededBudget or
+                // Cancelled outcome was returned above and keeps its detail.
+                if let Some(stopped) = observed_icfg_stop(&request.staged(&mut staged_budget), work)
+                {
+                    request.budget.retain_performed_work(&staged_budget);
+                    if !retained_source_before {
+                        dispatch_session.discard_exact_source();
+                    }
+                    return Ok(stopped);
+                }
+                let answer = match &dispatch_outcome {
+                    SemanticOutcome::Complete { value, .. }
+                    | SemanticOutcome::Ambiguous {
+                        candidates: value, ..
+                    }
+                    | SemanticOutcome::Unproven { partial: value, .. } => {
+                        // The answer reads each selected workspace target's
+                        // receiver formal, so it depends on that artifact.
+                        for candidate in value.candidates() {
+                            self.record_artifact_read(candidate.target());
+                        }
+                        let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+                            self.workspace().analyzer(),
+                            self.oracle.semantic_model_input().clone(),
+                        );
+                        crate::analyzer::semantic::receiver_passing::classify_dispatch(
+                            self.workspace().analyzer(),
+                            support,
+                            value,
+                            request.cancellation,
+                        )
+                    }
+                    SemanticOutcome::Unknown { .. } | SemanticOutcome::Unsupported { .. } => {
+                        ReceiverPassing::Unknown(UnknownReceiverPassing::IncompleteDispatch)
+                    }
+                    SemanticOutcome::Cancelled { .. } | SemanticOutcome::ExceededBudget { .. } => {
+                        unreachable!("interrupted dispatch was returned above")
+                    }
+                };
+                SemanticOutcome::Complete {
+                    value: answer,
+                    work,
+                }
+            }
+        };
+        if request.cancellation.is_cancelled()
+            && !matches!(outcome, SemanticOutcome::Cancelled { .. })
+        {
+            outcome = SemanticOutcome::Cancelled {
+                partial: None,
+                work,
+            };
+        }
+        if matches!(outcome, SemanticOutcome::Complete { .. }) {
+            *request.budget = staged_budget;
+        } else {
+            request.budget.retain_performed_work(&staged_budget);
+            if !retained_source_before {
+                dispatch_session.discard_exact_source();
+            }
+        }
+        drop(dispatch_session);
+        if matches!(outcome, SemanticOutcome::Complete { .. }) {
+            self.outcome_cache.publish_snapshot(&dispatch_cache);
+        }
+        // A fill that observed an overflow in its collector window is a
+        // reported resource stop, not a complete answer. Do not memoize it, or
+        // a later hit would turn the stop into a completion; the caller's
+        // window still reports the overflow.
+        let collector_overflowed = request
+            .artifact_collector()
+            .is_some_and(|collector| collector.overflow().is_some());
+        if cacheable_request
+            && !collector_overflowed
+            && let Some(cached) = outcome.completed_replay()
+        {
+            *publication = Some((
+                cache_key,
+                cached,
+                dispatch_read,
+                request.budget.memo_admission_since(&before, &Arc::new(())),
+            ));
+        }
+        Ok(outcome)
+    }
+
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "provider clones share request-local caches; selected readers keep the owner thread-affine"
+    )]
     fn call_transfers_with_memo(
         &self,
         caller: &ProcedureHandle,
@@ -2069,6 +2886,9 @@ impl WorkspaceIcfgProvider<'_> {
             return Ok(outcome);
         }
         self.record_artifact_read(caller);
+        // A transfer set owns allocation-scoped call-site, procedure and
+        // program-point handles, so a collector-attached request still
+        // bypasses this memo; receiver passing is the collector-tolerant memo.
         let cacheable_request =
             request.execution_budget().is_none() && request.artifact_collector().is_none();
         let origin = caller
@@ -2105,25 +2925,10 @@ impl WorkspaceIcfgProvider<'_> {
         // An allocation lifetime gap the workspace resolver retires (#11428)
         // does not weaken this call's transfers. The proof's reads are
         // captured with this fill, so a cache hit replays them.
-        let mut allocation_lifetimes = None;
-        let mut call_evaluation_gaps = Vec::new();
         let (proof, refusal) = request.judged_with_refusal(|request| {
-        for gap in scoped_call_evaluation_gaps(caller, &semantic_call) {
-            if crate::analyzer::semantic::workspace_oracle::dispatch::resolved_allocation_lifetime_discharges_gap(
-                gap,
-                caller,
-                self.workspace(),
-                request,
-                &mut allocation_lifetimes,
-            )? != crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged
-            {
-                call_evaluation_gaps.push(gap);
-            }
-            if request.stop_observed() { break; }
-        }
-            Ok::<_, SemanticProviderError>(())
+            undischarged_call_evaluation_gaps(self.workspace(), caller, &semantic_call, request)
         });
-        proof.value?;
+        let call_evaluation_gaps = proof.value?;
         // A lifetime proof the request budget refused leaves its gap open and
         // makes this fill's answer execution-dependent: report the stop, as
         // the exit-profile fill does, so the outcome is never stored as a
@@ -2155,8 +2960,8 @@ impl WorkspaceIcfgProvider<'_> {
         )));
         let dispatch_provider = Self {
             oracle: self.oracle.clone(),
-            active_semantic_model_snapshot: self.active_semantic_model_snapshot.clone(),
             behavior_identity: self.behavior_identity,
+            discovery_receipt: self.discovery_receipt.clone(),
             outcome_cache: Arc::clone(&dispatch_cache),
         };
         let before_probe = staged_budget.used();
@@ -2232,7 +3037,11 @@ impl WorkspaceIcfgProvider<'_> {
         };
         // Persisted replay currently resolves origin-only questions. Fail closed
         // rather than record a contextual answer under that different question.
-        let dispatch_read = if context.calls().is_empty() && !context.was_truncated() {
+        let dispatch_read = if context.calls().is_empty()
+            && !crate::analyzer::semantic::workspace_oracle::call_context_truncated(
+                self.workspace().analyzer(),
+                context,
+            ) {
             dispatch_read_attribution(&origin, &dispatch_outcome)
         } else {
             DispatchReadAttribution::Unattributed(
@@ -2240,11 +3049,21 @@ impl WorkspaceIcfgProvider<'_> {
             )
         };
         record_dispatch_read_attribution(self.workspace(), &dispatch_read);
-        let conversion_effect = self.oracle.call_conversion_may_run_user_code(
+        let conversion_effect = dispatch_session.call_conversion_may_run_user_code(
             &origin,
             &dispatch_outcome,
             &mut request.staged(&mut staged_budget),
-        )?;
+        );
+        let conversion_effect = match conversion_effect {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if !retained_source_before {
+                    dispatch_session.discard_exact_source();
+                }
+                request.budget.retain_performed_work(&staged_budget);
+                return Err(error);
+            }
+        };
         let inspect_conversions = conversion_effect.available_value().copied().unwrap_or(true);
         let conversion_work = conversion_effect.work();
         let conversion_interruption = match conversion_effect {
@@ -2295,6 +3114,7 @@ impl WorkspaceIcfgProvider<'_> {
                     ..SemanticWork::default()
                 });
             }
+            let unmodeled_callbacks = dispatch.unmodeled_callbacks().to_vec();
             let super::oracle::dispatch::DispatchResultParts {
                 candidates,
                 boundaries: dispatch_boundaries,
@@ -2330,7 +3150,7 @@ impl WorkspaceIcfgProvider<'_> {
                         .unmaterialized_external_target()
                         .is_some_and(|target| {
                             supports_authored_normal_continuation_absence(target.language())
-                                && self.active_semantic_model_snapshot.as_deref().is_some_and(
+                                && self.oracle.semantic_model_input().snapshot().map(AsRef::as_ref).is_some_and(
                                     |snapshot| {
                                         snapshot.active_models().proves_normal_continuation_absent(
                                             ProcedureSummaryMemberKey::new(
@@ -2339,7 +3159,7 @@ impl WorkspaceIcfgProvider<'_> {
                                                 target.member(),
                                                 target.has_receiver(),
                                                 target.arity(),
-                                            ),
+                                            ).with_ruby_member_domain(target.ruby_is_static),
                                         )
                                     },
                                 )
@@ -2380,6 +3200,7 @@ impl WorkspaceIcfgProvider<'_> {
                     boundaries.push(CallBoundary {
                         origin: origin.clone(),
                         dispatch: DispatchBoundary {
+                            executed_external_target: None,
                             from_import_boundary: false,
             kind: boundary_kind,
                             external_callee_identity: None,
@@ -2427,6 +3248,7 @@ impl WorkspaceIcfgProvider<'_> {
                     boundaries.push(CallBoundary {
                         origin: origin.clone(),
                         dispatch: DispatchBoundary {
+                            executed_external_target: None,
                             from_import_boundary: false,
             kind: boundary_kind,
                             external_callee_identity: None,
@@ -2512,6 +3334,34 @@ impl WorkspaceIcfgProvider<'_> {
                     completeness,
                 });
             }
+            // A callee with no body here may invoke a closure it was passed,
+            // during the call or later. Enter the closure as a possible
+            // execution of the call; its exits rejoin the call's
+            // continuations. Clients decide what reaches its formals and
+            // whether their call modeling admits the entry at all.
+            const UNMODELED_CALLBACK_REASON: &str = "an unmodeled callee may invoke this callback";
+            for callback in unmodeled_callbacks {
+                let closure = callback.closure().clone();
+                let Some(entry) = closure.point_handle(closure.semantics().entry_point()) else {
+                    continue;
+                };
+                // The transfer owns its two reason strings.
+                additional_work = additional_work.conservative_add(SemanticWork {
+                    nested_entries: 1,
+                    owned_text_bytes: UNMODELED_CALLBACK_REASON.len().saturating_mul(2),
+                    ..SemanticWork::default()
+                });
+                transfers.push(CallTransfer {
+                    origin: origin.clone(),
+                    callee: closure,
+                    callee_entry: entry,
+                    argument_callable: None,
+                    normal_continuation: semantic_call.normal_continuation,
+                    exceptional_continuation: semantic_call.exceptional_continuation,
+                    proof: ProofStatus::Unproven(UNMODELED_CALLBACK_REASON.into()),
+                    completeness: EvidenceCompleteness::Partial(UNMODELED_CALLBACK_REASON.into()),
+                });
+            }
             if inspect_conversions {
                 for boundary in &mut boundaries {
                     if matches!(boundary.dispatch.completeness, EvidenceCompleteness::Complete) {
@@ -2526,6 +3376,7 @@ impl WorkspaceIcfgProvider<'_> {
             }
             let mut transfer_set = CallTransferSet {
                 caller_conversion_may_run_user_code: inspect_conversions,
+                caller_evaluation: CallEvaluationStatus::Complete,
                 transfers: transfers.into_boxed_slice(),
                 boundaries: boundaries.into_boxed_slice(),
                 coverage,
@@ -2704,10 +3555,6 @@ where
         (CallSiteHandle, OracleCallContext),
         SemanticOutcome<CallTransferSet>,
     > = HashMap::default();
-    let mut infeasible_edges: HashMap<
-        ProcedureHandle,
-        Vec<crate::analyzer::semantic::ControlEdgeId>,
-    > = HashMap::default();
     builder.work = root_work;
     builder.intern(
         TraversalKey {
@@ -2733,13 +3580,27 @@ where
             continue;
         }
         let call = invoked_call_at(&key.point)?;
-        if !infeasible_edges.contains_key(key.point.procedure()) {
-            infeasible_edges.insert(
-                key.point.procedure().clone(),
-                provider.infeasible_control_edges(key.point.procedure(), request.cancellation),
-            );
-        }
-        let infeasible = &infeasible_edges[key.point.procedure()];
+        let infeasible = Arc::clone(
+            builder
+                .provider_infeasible_edges
+                .entry(key.point.procedure().clone())
+                .or_insert_with(|| {
+                    provider
+                        .infeasible_control_edges(key.point.procedure(), request.cancellation)
+                        .into()
+                }),
+        );
+        let guard_feasibility = builder
+            .guard_feasibility
+            .entry(key.point.procedure().clone())
+            .or_insert_with(|| {
+                Arc::new(
+                    crate::analyzer::semantic::cfg_algorithms::ProcedureFeasibility::new(
+                        key.point.procedure().semantics(),
+                    ),
+                )
+            });
+        let guard_feasibility = guard_feasibility.clone();
 
         if let Some(call) = call {
             let semantic_call = key
@@ -2790,6 +3651,107 @@ where
                 }
                 if let Some(transfers) = outcome.available_value().cloned() {
                     validate_call_transfer_set(key.point.procedure(), &semantic_call, &transfers)?;
+                    if key
+                        .point
+                        .procedure()
+                        .semantics()
+                        .certified_call(call)
+                        .is_some()
+                    {
+                        let status = closed_call_outcome(&outcome);
+                        // Charge candidate/actual and selected-artifact work before
+                        // evaluating the structural predicate or streaming its key.
+                        let target = transfers
+                            .boundaries
+                            .first()
+                            .and_then(|row| row.dispatch.unmaterialized_external_target());
+                        let candidate_work = SemanticWork {
+                            nested_entries: 1usize
+                                .saturating_add(semantic_call.arguments.len())
+                                .saturating_add(transfers.transfers.len())
+                                .saturating_add(transfers.boundaries.len())
+                                .saturating_add(
+                                    target
+                                        .and_then(|target| target.python_formal_parameter_count())
+                                        .unwrap_or(0) as usize,
+                                )
+                                .saturating_add(
+                                    target
+                                        .and_then(|target| target.selected_python_artifact())
+                                        .map_or(0, |evidence| {
+                                            evidence.verified_raw_artifacts.len()
+                                        }),
+                                ),
+                            ..SemanticWork::default()
+                        };
+                        let status = inspect_closed_call_candidate(
+                            request.budget,
+                            &mut builder.work,
+                            candidate_work,
+                            || {
+                                status.filter(|_| {
+                                    !transfers.caller_conversion_may_run_user_code
+                                        && transfers.caller_evaluation
+                                            == CallEvaluationStatus::Complete
+                                        && closed_call_arms_admissible(
+                                            &semantic_call,
+                                            key.point.procedure().semantics().certified_call(call),
+                                            !transfers.transfers.is_empty(),
+                                            transfers.coverage,
+                                            transfers.boundaries.iter().map(|row| &row.dispatch),
+                                            |_| true,
+                                        )
+                                })
+                            },
+                        );
+                        if let Some(status) = status {
+                            let boundary = &transfers.boundaries[0].dispatch;
+                            let work = SemanticWork {
+                                nested_entries: 1,
+                                owned_text_bytes: std::mem::size_of::<IcfgClosedCallEvidence>()
+                                    .saturating_add(
+                                        boundary
+                                            .kind
+                                            .target_locator()
+                                            .map_or(0, |locator| locator.retained_heap_bytes()),
+                                    )
+                                    .saturating_add(completeness_reason_bytes(
+                                        &boundary.completeness,
+                                    ))
+                                    .saturating_add(match &boundary.proof {
+                                        ProofStatus::Proven => 0,
+                                        ProofStatus::Unproven(reason) => reason.len(),
+                                    }),
+                                ..SemanticWork::default()
+                            };
+                            match request.budget.admit(work) {
+                                Ok(()) => {
+                                    builder.work = builder.work.conservative_add(work);
+                                    builder.closed_call_evidence.push(IcfgClosedCallEvidence {
+                                        node,
+                                        call: semantic_call.id,
+                                        boundary: boundary.kind.clone(),
+                                        target_shape: boundary
+                                            .unmaterialized_external_target()
+                                            .map(|target| {
+                                                target.closed_call_applicability_identity()
+                                            }),
+                                        proof: boundary.proof.clone(),
+                                        completeness: boundary.completeness.clone(),
+                                        outcome: status,
+                                        caller_conversion_may_run_user_code: transfers
+                                            .caller_conversion_may_run_user_code,
+                                        caller_evaluation_complete: true,
+                                    });
+                                }
+                                Err(exceeded) => {
+                                    builder.budget_exceeded = Some(exceeded);
+                                    builder.quality =
+                                        merge_quality(builder.quality, SnapshotQuality::Truncated);
+                                }
+                            }
+                        }
+                    }
                     builder.record_dispatch_boundaries(node, &transfers.boundaries);
                     for boundary in &transfers.boundaries {
                         link_boundary_continuations(
@@ -2834,7 +3796,10 @@ where
                 .semantics()
                 .successor_edges(key.point.id())
             {
-                if is_call_scaffolding(edge, &semantic_call) || infeasible.contains(&edge_id) {
+                if is_call_scaffolding(edge, &semantic_call)
+                    || infeasible.contains(&edge_id)
+                    || guard_feasibility.excludes_edge(edge_id)
+                {
                     continue;
                 }
                 add_local_edge(&mut builder, node, &key, edge, request)?;
@@ -2846,7 +3811,7 @@ where
                 .semantics()
                 .successor_edges(key.point.id())
             {
-                if infeasible.contains(&edge_id) {
+                if infeasible.contains(&edge_id) || guard_feasibility.excludes_edge(edge_id) {
                     continue;
                 }
                 add_local_edge(&mut builder, node, &key, edge, request)?;
@@ -2904,11 +3869,36 @@ pub(crate) fn cancelled_call_transfer_outcome(
     SemanticOutcome::Cancelled { partial, work }
 }
 
+/// The same budgeted caller-evaluation proof used by ICFG materialization
+/// and other clients which need to preserve caller-side refusals.
+#[doc(hidden)]
+pub fn undischarged_call_evaluation_gaps<'a>(
+    workspace: &WorkspaceAnalyzer,
+    caller: &'a ProcedureHandle,
+    call: &SemanticCallSite,
+    request: &mut SemanticRequest<'_>,
+) -> Result<Vec<&'a SemanticGap>, SemanticProviderError> {
+    let mut allocation_lifetimes = None;
+    let mut undischarged = Vec::new();
+    for gap in scoped_call_evaluation_gaps(caller, call) {
+        if crate::analyzer::semantic::workspace_oracle::dispatch::resolved_allocation_lifetime_discharges_gap(
+            gap, caller, workspace, request, &mut allocation_lifetimes,
+        )? != crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged {
+            undischarged.push(gap);
+        }
+        if request.stop_observed() {
+            break;
+        }
+    }
+    Ok(undischarged)
+}
+
 #[doc(hidden)]
 pub fn apply_call_evaluation_gaps(gaps: &[&SemanticGap], transfers: &mut CallTransferSet) -> usize {
     if gaps.is_empty() {
         return 0;
     }
+    transfers.caller_evaluation = CallEvaluationStatus::Incomplete;
     if let Some(inputs) = &mut transfers.family_inputs {
         for member in &mut inputs.members {
             member.caller_evaluation = CallTransferInputStatus::Unavailable;
@@ -3522,6 +4512,95 @@ pub mod python_test_support;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refused_closed_call_inspection_does_not_consume_resident_budget() {
+        use super::*;
+        let mut budget = crate::analyzer::semantic::SemanticBudget::uniform(3).unwrap();
+        budget
+            .admit(SemanticWork {
+                nested_entries: 2,
+                ..SemanticWork::default()
+            })
+            .unwrap();
+        let before = budget.resident();
+        let mut accumulated_work = SemanticWork::default();
+        let outcome = SemanticOutcome::Ambiguous {
+            candidates: (),
+            work: SemanticWork::default(),
+        };
+        let inspected = inspect_closed_call_candidate(
+            &mut budget,
+            &mut accumulated_work,
+            SemanticWork {
+                nested_entries: 2,
+                ..SemanticWork::default()
+            },
+            || closed_call_outcome(&outcome),
+        );
+        assert!(inspected.is_none(), "ambiguous arms are not eligible");
+        assert_eq!(budget.resident(), before);
+        assert_eq!(budget.refusal_count(), 0);
+        assert_eq!(budget.performed().nested_entries, 4);
+        assert_eq!(accumulated_work.nested_entries, 2);
+
+        // The remaining resident capacity is still available for a retained
+        // evidence row; a genuinely over-limit admission still refuses.
+        let evidence = SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        };
+        assert!(budget.admit(evidence).is_ok());
+        assert!(budget.admit(evidence).is_err());
+        assert_eq!(budget.refusal_count(), 1);
+    }
+
+    #[test]
+    fn closed_call_outcome_distinguishes_unknown_from_operational_or_ambiguous() {
+        use super::*;
+        let work = SemanticWork::default();
+        let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+        let exceeded = budget
+            .admit(SemanticWork {
+                program_points: budget.remaining().program_points.saturating_add(1),
+                ..SemanticWork::default()
+            })
+            .unwrap_err();
+        let accepted = [
+            SemanticOutcome::Complete { value: (), work },
+            SemanticOutcome::Unproven { partial: (), work },
+            SemanticOutcome::Unknown {
+                partial: Some(()),
+                work,
+            },
+        ];
+        for outcome in &accepted {
+            assert!(closed_call_outcome(outcome).is_some());
+        }
+        let refused = [
+            SemanticOutcome::Ambiguous {
+                candidates: (),
+                work,
+            },
+            SemanticOutcome::Unsupported {
+                capability: SemanticCapability::Calls,
+                partial: Some(()),
+                work,
+            },
+            SemanticOutcome::ExceededBudget {
+                partial: Some(()),
+                exceeded,
+                work,
+            },
+            SemanticOutcome::Cancelled {
+                partial: Some(()),
+                work,
+            },
+        ];
+        for outcome in &refused {
+            assert!(closed_call_outcome(outcome).is_none());
+        }
+    }
+
     use brokk_bifrost_analysis::analyzer::semantic::ir::model::CallInvocationMode;
 
     use brokk_bifrost_analysis::analyzer::semantic::icfg::CallToReturnModel;
@@ -3555,6 +4634,123 @@ mod tests {
     use crate::analyzer::semantic::SemanticBudget;
 
     use crate::cancellation::CancellationToken;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17025: canonical-entry deadness cannot exclude an alternate callee entry"
+    )]
+    fn snapshot_links_alternate_callee_entry_and_its_successor() {
+        use super::*;
+        use crate::analyzer::semantic::ir::go_extraction_support_26::{
+            capabilities, key, minimal_procedure,
+        };
+        use crate::analyzer::semantic::*;
+
+        let key = key();
+        let mut parts = minimal_procedure(&key, ProcedureId::new(0), "alternate", 1);
+        let source = SourceMappingId::new(0);
+        let evidence = EvidenceId::new(0);
+        for id in [3, 4] {
+            parts.points.push(ProgramPoint {
+                id: ProgramPointId::new(id),
+                block: BlockId::new(0),
+                events: Box::default(),
+                source,
+                evidence,
+            });
+        }
+        parts.blocks[0].points = (0..5).map(ProgramPointId::new).collect();
+        parts
+            .control_edges
+            .retain(|edge| edge.target_point != ProgramPointId::new(1));
+        for (from, to, kind) in [
+            (0, 1, ControlEdgeKind::ConditionalTrue),
+            (0, 3, ControlEdgeKind::ConditionalFalse),
+            (3, 4, ControlEdgeKind::Normal),
+            (4, 1, ControlEdgeKind::Normal),
+        ] {
+            parts.control_edges.push(ControlEdge {
+                source_point: ProgramPointId::new(from),
+                target_point: ProgramPointId::new(to),
+                kind,
+                source,
+                evidence,
+            });
+        }
+        parts.guard_facts.push(GuardFactParts {
+            id: GuardId::new(0),
+            point: ProgramPointId::new(0),
+            subject: None,
+            predicate: GuardPredicate::ConstantBoolean { value: true },
+            true_arm: Some(GuardArm {
+                target_point: ProgramPointId::new(1),
+                kind: ControlEdgeKind::ConditionalTrue,
+            }),
+            false_arm: Some(GuardArm {
+                target_point: ProgramPointId::new(3),
+                kind: ControlEdgeKind::ConditionalFalse,
+            }),
+            source,
+            evidence,
+        });
+        let artifact = Arc::new(
+            SemanticArtifact::try_new(
+                key,
+                capabilities(&[SemanticCapability::GuardFacts]),
+                vec![parts],
+            )
+            .unwrap(),
+        );
+        let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+        let feasibility = crate::analyzer::semantic::cfg_algorithms::ProcedureFeasibility::new(
+            procedure.semantics(),
+        );
+        assert!(
+            feasibility.is_dead(ProgramPointId::new(3))
+                && feasibility.is_dead(ProgramPointId::new(4))
+        );
+        let cancellation = CancellationToken::new();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let mut builder = SnapshotBuilder::new(IcfgSnapshotLimits::default());
+        let key = |id| TraversalKey {
+            point: procedure.point_handle(ProgramPointId::new(id)).unwrap(),
+            frames: Box::new([]),
+        };
+        let (entry, _) = builder
+            .intern(key(0), &mut request, None, None)
+            .unwrap()
+            .unwrap();
+        let alternate = builder
+            .link(
+                entry,
+                key(3),
+                IcfgEdgeKind::Call,
+                None,
+                ProofStatus::Proven,
+                EvidenceCompleteness::Complete,
+                None,
+                &mut request,
+            )
+            .unwrap()
+            .expect("alternate entry remains available");
+        assert!(
+            builder
+                .link(
+                    alternate,
+                    key(4),
+                    IcfgEdgeKind::Intraprocedural(ControlEdgeKind::Normal),
+                    None,
+                    ProofStatus::Proven,
+                    EvidenceCompleteness::Complete,
+                    None,
+                    &mut request
+                )
+                .unwrap()
+                .is_some(),
+            "successor of alternate entry remains available"
+        );
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -3594,18 +4790,50 @@ mod tests {
             .point_handle(procedure.semantics().normal_exit_point())
             .unwrap();
         let exit_key = (entry.clone(), exit.clone());
+        let passing_key = (procedure.exact_identity(), CallSiteId::new(0));
         let call_key = (procedure, CallSiteId::new(0), OracleCallContext::empty());
         let mut budget = SemanticBudget::default();
         let before = budget.replay_snapshot();
         let admission = budget.memo_admission_since(&before, &Arc::new(()));
-        for owner in [QueryMemoOwner::CallTransfer, QueryMemoOwner::ExitProfile] {
+        for owner in [
+            QueryMemoOwner::CallTransfer,
+            QueryMemoOwner::ExitProfile,
+            QueryMemoOwner::ReceiverPassing,
+        ] {
             assert_memo_owner_conformance_for_test(
                 owner,
                 analyzer,
                 QueryLocalIcfgOutcomeCache::default,
                 |cache| {
                     let mut budget = SemanticBudget::default();
-                    if matches!(owner, QueryMemoOwner::CallTransfer) {
+                    if matches!(owner, QueryMemoOwner::ReceiverPassing) {
+                        if let Some(cached) =
+                            cache.receiver_passing(analyzer, &mut budget, &passing_key)
+                        {
+                            return cached.outcome.is_complete();
+                        }
+                        let (outcome, receipt) =
+                            capture_memo_reads(owner, analyzer, || SemanticOutcome::Complete {
+                                value: ReceiverPassing::direct(
+                                    crate::analyzer::semantic::ReceiverPassingMode::Shared,
+                                ),
+                                work: SemanticWork::default(),
+                            });
+                        if let Some(reads) = receipt.admitted() {
+                            cache.receiver_passings.lock().unwrap().insert(
+                                passing_key,
+                                CachedReceiverPassing {
+                                    reads: Arc::new(reads),
+                                    outcome: outcome.clone(),
+                                    admission: admission.clone(),
+                                    dispatch_read: DispatchReadAttribution::Unattributed(
+                                        DispatchReadUnattributedReason::SourceRangeUnavailable,
+                                    ),
+                                },
+                            );
+                        }
+                        outcome.is_complete()
+                    } else if matches!(owner, QueryMemoOwner::CallTransfer) {
                         if let Some(cached) = cache.call_transfer(analyzer, &mut budget, &call_key)
                         {
                             return cached.outcome.is_complete();
@@ -3663,6 +4891,7 @@ mod tests {
                 |cache| {
                     !cache.call_transfers.lock().unwrap().is_empty()
                         || !cache.exit_profiles.lock().unwrap().is_empty()
+                        || !cache.receiver_passings.lock().unwrap().is_empty()
                 },
             );
         }

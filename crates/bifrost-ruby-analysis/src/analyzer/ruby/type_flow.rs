@@ -318,7 +318,7 @@ impl TypeFlowAdapter for RubyTypeFlowAdapter {
     fn semantics_version(&self) -> AdapterSemanticsVersion {
         AdapterSemanticsVersion::hash_bytes(
             "ruby-type-flow",
-            b"ruby-type-flow-open-runtime-same-name-external-class-records-trivia-covered-reference-sites-v8",
+            b"ruby-type-flow-open-runtime-same-name-external-class-records-trivia-covered-reference-sites-v9",
         )
         .expect("adapter name is non-empty")
     }
@@ -655,7 +655,11 @@ impl TypeFlowAdapter for RubyTypeFlowAdapter {
             return ClassHierarchy::unknown();
         }
         let ruby = ruby_analyzer(workspace);
-        let ancestors = ruby.get_ancestors(unit).definite().to_vec();
+        let answer = ruby.get_ancestors(unit);
+        // An ambiguous or unresolved superclass anywhere up the chain (#7287)
+        // leaves the ancestor list open.
+        let unresolved_base = !answer.is_complete();
+        let ancestors = answer.edges;
         if ancestors
             .iter()
             .any(|ancestor| current_prepared(workspace, ancestor.source()).is_none())
@@ -668,7 +672,7 @@ impl TypeFlowAdapter for RubyTypeFlowAdapter {
                 .map(ClassIdentity::Workspace)
                 .collect(),
             descendants: brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer::incomplete(brokk_bifrost_core::analyzer::capabilities::HierarchyOpenReason::DescendantIndexUnavailable),
-            unresolved_base: false,
+            unresolved_base,
             dynamic_attributes: true,
         }
     }

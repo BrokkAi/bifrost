@@ -1,7 +1,7 @@
 #[cfg(test)]
 pub(crate) mod jvm_extraction_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
     use brokk_bifrost_analysis::analyzer::store_bridge::parsed_blob::AnalyzerStoreEngineExt;
 
     use std::sync::Arc;
@@ -34,7 +34,7 @@ pub(crate) mod jvm_extraction_tests {
 
     use git2::Oid;
 
-    use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+    use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
 
@@ -48,23 +48,23 @@ pub(crate) mod jvm_extraction_tests {
 
     use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
+    use brokk_bifrost_store::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceFileRow;
+    use brokk_bifrost_store::analyzer::store::WorkspaceFileRow;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceId;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots;
+    use brokk_bifrost_store::analyzer::store::WorkspaceSnapshots;
 
     use brokk_bifrost_analysis::analyzer::resolution::engine::cancelled_completion;
 
@@ -74,11 +74,11 @@ pub(crate) mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::site_for_identifier as site_for_identifier;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspacePackageFileRow;
+    use brokk_bifrost_store::analyzer::store::WorkspacePackageFileRow;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::nominal_reverse::NominalReverseCandidateOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::nominal_reverse::NominalReverseCandidateOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::nominal_reverse::NominalReverseConfirmed;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::nominal_reverse::NominalReverseConfirmed;
 
     #[test]
     fn selected_java_import_token_provenance_survives_remount() {
@@ -163,7 +163,8 @@ pub(crate) mod jvm_extraction_tests {
         use brokk_bifrost_jvm_analysis::analyzer::scala::adapter::ScalaAdapter;
 
         let project_root = tempfile::tempdir().unwrap();
-        let store = AnalyzerStore::open_persistent(&project_root.path().join("store.db")).unwrap();
+        let store =
+            ConcreteAnalyzerStore::open_persistent(&project_root.path().join("store.db")).unwrap();
         let project = MutableGenerationProject::new(project_root.path(), Language::Java);
         let workspace_id = WorkspaceId(
             "8585858585858585858585858585858585858585858585858585858585858585".to_owned(),
@@ -191,14 +192,14 @@ pub(crate) mod jvm_extraction_tests {
         let java_oid = Oid::hash_object(ObjectType::Blob, java_source.as_bytes()).unwrap();
         let scala_oid = Oid::hash_object(ObjectType::Blob, scala_source.as_bytes()).unwrap();
         let prepared = vec![
-            AnalyzerStore::prepare_parsed_blob(
+            ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(java_oid, "java"),
                 java_generation,
                 &JavaAdapter,
                 java_state.clone(),
             )
             .unwrap(),
-            AnalyzerStore::prepare_parsed_blob(
+            ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(scala_oid, "scala"),
                 scala_generation,
                 &ScalaAdapter,
@@ -206,7 +207,9 @@ pub(crate) mod jvm_extraction_tests {
             )
             .unwrap(),
         ];
-        let (outcomes, _) = store.persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
+        let (outcomes, _) = store
+            .persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION)
+            .unwrap();
         assert!(
             outcomes.iter().all(|outcome| outcome.error.is_none()),
             "{outcomes:?}"
@@ -495,7 +498,7 @@ pub(crate) mod jvm_extraction_tests {
         );
         assert!(matches!(
         reference.owner,
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::reverse::ReverseEnclosingUnit::MissingSource
+        brokk_bifrost_store::analyzer::store::resolution_operation::reverse::ReverseEnclosingUnit::MissingSource
     ));
         assert!(reference.owner.into_unit().is_err());
     }
@@ -535,7 +538,7 @@ pub(crate) mod jvm_extraction_tests {
         );
         assert!(matches!(
         reference.owner,
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::reverse::ReverseEnclosingUnit::NoEnclosingUnit
+        brokk_bifrost_store::analyzer::store::resolution_operation::reverse::ReverseEnclosingUnit::NoEnclosingUnit
     ));
         assert!(reference.owner.into_unit().unwrap().is_none());
     }
@@ -577,11 +580,11 @@ pub(crate) mod jvm_extraction_tests {
             .iter()
             .map(|reference| {
                 let owner = match &reference.owner {
-                    brokk_bifrost_analysis::analyzer::store::resolution_operation::reverse::ReverseEnclosingUnit::Unit(unit) => unit.fq_name(),
-                    brokk_bifrost_analysis::analyzer::store::resolution_operation::reverse::ReverseEnclosingUnit::NoEnclosingUnit => {
+                    brokk_bifrost_store::analyzer::store::resolution_operation::reverse::ReverseEnclosingUnit::Unit(unit) => unit.fq_name(),
+                    brokk_bifrost_store::analyzer::store::resolution_operation::reverse::ReverseEnclosingUnit::NoEnclosingUnit => {
                         "<no enclosing unit>".into()
                     }
-                    brokk_bifrost_analysis::analyzer::store::resolution_operation::reverse::ReverseEnclosingUnit::MissingSource => {
+                    brokk_bifrost_store::analyzer::store::resolution_operation::reverse::ReverseEnclosingUnit::MissingSource => {
                         "<missing source>".into()
                     }
                 };
@@ -645,10 +648,11 @@ pub(crate) mod jvm_extraction_tests {
         peer_source: &str,
         adapter: &A,
         prepare_peer: impl FnOnce(&mut FileState),
-        before_confirm: impl FnOnce(&AnalyzerStore, &str),
+        before_confirm: impl FnOnce(&ConcreteAnalyzerStore, &str),
     ) -> (NominalReverseConfirmed, ResolutionSiteId) {
         let project_root = tempfile::tempdir().unwrap();
-        let store = AnalyzerStore::open_persistent(&project_root.path().join("store.db")).unwrap();
+        let store =
+            ConcreteAnalyzerStore::open_persistent(&project_root.path().join("store.db")).unwrap();
         let project = MutableGenerationProject::new(project_root.path(), Language::Java);
         let workspace_id = WorkspaceId(
             "8585858585858585858585858585858585858585858585858585858585858585".to_owned(),
@@ -687,14 +691,14 @@ pub(crate) mod jvm_extraction_tests {
         let java_oid = Oid::hash_object(ObjectType::Blob, java_source.as_bytes()).unwrap();
         let peer_oid = Oid::hash_object(ObjectType::Blob, peer_source.as_bytes()).unwrap();
         let prepared = vec![
-            AnalyzerStore::prepare_parsed_blob(
+            ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(java_oid, "java"),
                 java_generation,
                 &JavaAdapter,
                 java_state.clone(),
             )
             .unwrap(),
-            AnalyzerStore::prepare_parsed_blob(
+            ConcreteAnalyzerStore::prepare_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(peer_oid, peer_storage_language),
                 peer_generation,
                 adapter,
@@ -702,7 +706,9 @@ pub(crate) mod jvm_extraction_tests {
             )
             .unwrap(),
         ];
-        let (outcomes, _) = store.persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
+        let (outcomes, _) = store
+            .persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION)
+            .unwrap();
         assert!(
             outcomes.iter().all(|outcome| outcome.error.is_none()),
             "{outcomes:?}"
@@ -796,9 +802,9 @@ pub(crate) mod jvm_extraction_tests {
             panic!("selected JVM candidate inventory must be ready");
         };
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::reverse::ReverseEvidenceOrigin;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::reverse::ReverseEvidenceOrigin;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::reverse::ReverseSubject;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::reverse::ReverseSubject;
         let target_inventory =
             ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
                 candidates.target.semantic,
@@ -869,13 +875,13 @@ pub(crate) mod jvm_extraction_tests {
     }
 
     use brokk_bifrost_analysis::analyzer::resolution::LoweredSemanticRole;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_demand::shared_contract;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_demand::shared_contract;
     use brokk_bifrost_core::analyzer::resolution_facts::FileResolutionFacts;
     use std::collections::HashSet;
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::semantic_at;
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_shared_jvm_consumer<A: LanguageAdapter>(
-        store: &AnalyzerStore,
+        store: &ConcreteAnalyzerStore,
         root: &std::path::Path,
         workspace: &WorkspaceId,
         path: &str,
@@ -885,7 +891,7 @@ pub(crate) mod jvm_extraction_tests {
         adapter: &A,
         configuration: &[WorkspaceConfigurationInput],
     ) -> (
-        brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
+        brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId,
         FileResolutionFacts,
     ) {
         let source = shared_contract::golden_source(path, source);
@@ -899,15 +905,16 @@ pub(crate) mod jvm_extraction_tests {
         let (state, facts) = parsed_operation_state(root, path, source, adapter);
         let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes()).unwrap();
         let package = state.package_name.clone();
-        let prepared = AnalyzerStore::prepare_parsed_blob(
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, storage),
             generation,
             adapter,
             state,
         )
         .unwrap();
-        let (outcomes, _) =
-            store.persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION);
+        let (outcomes, _) = store
+            .persist_prepared_blobs(vec![prepared], PersistBatchTargets::PRODUCTION)
+            .unwrap();
         assert!(
             outcomes.iter().all(|outcome| outcome.error.is_none()),
             "{outcomes:?}"
@@ -960,7 +967,8 @@ pub(crate) mod jvm_extraction_tests {
                 "package use\n{declarations}\nimport Child.selected\nobject Use {{ val answer = selected }}\n"
             );
             let root = tempfile::tempdir().unwrap();
-            let store = AnalyzerStore::open_persistent(&root.path().join("store.db")).unwrap();
+            let store =
+                ConcreteAnalyzerStore::open_persistent(&root.path().join("store.db")).unwrap();
             let project = MutableGenerationProject::new(root.path(), Language::Scala);
             let workspace = WorkspaceId(
                 "2929292929292929292929292929292929292929292929292929292929292929".to_owned(),
@@ -1091,10 +1099,10 @@ pub(crate) mod jvm_extraction_tests {
     #[test]
     fn persisted_module_anchor_without_language_policy_is_corrupt() {
         use brokk_bifrost_analysis::analyzer::resolution::SelectedSemanticLocator;
-        use brokk_bifrost_analysis::analyzer::store::StoreErrorKind;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::LocatedSemantic;
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::project_native_definition_units;
         use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+        use brokk_bifrost_store::analyzer::store::StoreErrorKind;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::LocatedSemantic;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::project_native_definition_units;
 
         let source = "class A {}";
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Java)
@@ -1102,7 +1110,7 @@ pub(crate) mod jvm_extraction_tests {
             .build();
         let root = fixture.root();
         let database = root.join("store.db");
-        let store = AnalyzerStore::open_persistent(&database).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&database).unwrap();
         let project = MutableGenerationProject::new(root, Language::Java);
         let workspace =
             WorkspaceId("3939393939393939393939393939393939393939393939393939393939393939".into());

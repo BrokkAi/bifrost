@@ -4,6 +4,8 @@ use brokk_bifrost_analysis::analyzer::semantic::lowering::field_matches;
 pub(super) use brokk_bifrost_core::analyzer::structural::adapter_helpers::first_named_child;
 use brokk_bifrost_core::analyzer::tree_walk::parent_if_field;
 
+use crate::analyzer::js_ts::semantic::values::stable_member_key;
+
 pub(in crate::analyzer::js_ts::semantic) fn declaration_container_kind(
     node: Node<'_>,
 ) -> Option<DeclarationSegmentKind> {
@@ -68,7 +70,8 @@ fn enclosing_binding(source: &str, node: Node<'_>) -> Option<EnclosingBinding> {
         let parent = value.parent()?;
         match parent.kind() {
             "parenthesized_expression" => {
-                if first_named_child(parent).is_some_and(|child| child.id() == value.id()) {
+                if first_non_extra_named_child(parent).is_some_and(|child| child.id() == value.id())
+                {
                     value = parent;
                     continue;
                 }
@@ -240,7 +243,7 @@ pub(in crate::analyzer::js_ts::semantic) fn callable_shape<'tree>(
             } else {
                 ProcedureInvocationKind::Immediate
             },
-            ..ProcedureProperties::default()
+            ..ProcedureProperties::new(brokk_bifrost_analysis::analyzer::semantic::ConstructionReturn::MayReplaceAllocation)
         },
     ))
 }
@@ -460,22 +463,6 @@ fn runtime_computed_member_name(member: Node<'_>) -> Option<Node<'_>> {
 
 pub(super) use brokk_bifrost_core::analyzer::tree_walk::named_children;
 
-pub(in crate::analyzer::js_ts::semantic) fn default_parameter_values(
-    node: Node<'_>,
-) -> Vec<Node<'_>> {
-    let Some(parameters) = node.child_by_field_name("parameters") else {
-        return Vec::new();
-    };
-    named_children(parameters)
-        .into_iter()
-        .filter_map(|parameter| match parameter.kind() {
-            "required_parameter" | "optional_parameter" => parameter.child_by_field_name("value"),
-            "assignment_pattern" => parameter.child_by_field_name("right"),
-            _ => None,
-        })
-        .collect()
-}
-
 pub(in crate::analyzer::js_ts::semantic) fn has_nested_parameter_defaults(node: Node<'_>) -> bool {
     let Some(parameters) = node.child_by_field_name("parameters") else {
         return false;
@@ -510,6 +497,14 @@ pub(in crate::analyzer::js_ts::semantic) fn declaration_initializers(
         .collect()
 }
 
+pub(in crate::analyzer::js_ts::semantic) fn if_alternative_body(alternative: Node<'_>) -> Node<'_> {
+    if alternative.kind() == "else_clause" {
+        first_non_extra_named_child(alternative).unwrap_or(alternative)
+    } else {
+        alternative
+    }
+}
+
 pub(in crate::analyzer::js_ts::semantic) fn abrupt_dependencies(node: Node<'_>) -> Vec<Node<'_>> {
     match node.kind() {
         "statement_block" | "program" => named_children(node)
@@ -522,11 +517,7 @@ pub(in crate::analyzer::js_ts::semantic) fn abrupt_dependencies(node: Node<'_>) 
                 children.push(consequence);
             }
             if let Some(alternative) = node.child_by_field_name("alternative") {
-                children.push(if alternative.kind() == "else_clause" {
-                    first_named_child(alternative).unwrap_or(alternative)
-                } else {
-                    alternative
-                });
+                children.push(if_alternative_body(alternative));
             }
             children
         }
@@ -550,7 +541,7 @@ pub(in crate::analyzer::js_ts::semantic) fn abrupt_dependencies(node: Node<'_>) 
             children
         }
         "labeled_statement" => node.child_by_field_name("body").into_iter().collect(),
-        "else_clause" => first_named_child(node).into_iter().collect(),
+        "else_clause" => first_non_extra_named_child(node).into_iter().collect(),
         "export_statement" => node
             .child_by_field_name("declaration")
             .into_iter()
@@ -602,12 +593,13 @@ pub(in crate::analyzer::js_ts::semantic) fn js_ts_local_scope(
 
 pub(in crate::analyzer::js_ts::semantic) fn body_contains_free_this(
     body: Node<'_>,
+    callable: Node<'_>,
     cancellation: &CancellationToken,
 ) -> Result<bool, LoweringCancelled> {
     brokk_bifrost_analysis::analyzer::semantic::lowering::body_contains_matching_node(
         body,
         cancellation,
-        |node| is_js_ts_nested_execution_boundary(node, body),
+        |node| is_js_ts_procedure_execution_boundary(node, body, callable),
         |node| node.kind() == "this",
     )
 }
@@ -620,6 +612,7 @@ pub(in crate::analyzer::js_ts::semantic) fn expression_value_kind(
     node: Node<'_>,
 ) -> SemanticValueKind {
     match node.kind() {
+        "class" => SemanticValueKind::Callable,
         kind if is_callable_kind(kind) => SemanticValueKind::Callable,
         "null" => SemanticValueKind::Null,
         "true" => SemanticValueKind::Boolean(true),
@@ -631,7 +624,11 @@ pub(in crate::analyzer::js_ts::semantic) fn expression_value_kind(
         "unary_expression" => {
             signed_numeric_literal_kind(source, node).unwrap_or(SemanticValueKind::Temporary)
         }
-        "string" | "template_string" | "undefined" => SemanticValueKind::Constant,
+        "string" | "template_string" | "undefined" | "regex" | "string_fragment"
+        | "escape_sequence" => SemanticValueKind::Constant,
+        "meta_property" if has_child_kind(node, "import") => {
+            SemanticValueKind::LanguageDefined("js.import_meta".into())
+        }
         _ => SemanticValueKind::Temporary,
     }
 }
@@ -774,12 +771,33 @@ pub(in crate::analyzer::js_ts::semantic) fn is_callable_kind(kind: &str) -> bool
     brokk_bifrost_js_ts::syntax::is_function_like(kind)
 }
 
+// A concise body or field value can itself be a different procedure's
+// callable. Its creation executes here, but its parameters and body do not.
+pub(in crate::analyzer::js_ts::semantic) fn is_js_ts_procedure_execution_boundary(
+    node: Node<'_>,
+    root: Node<'_>,
+    callable: Node<'_>,
+) -> bool {
+    (node.id() == root.id() && node.id() != callable.id() && is_callable_kind(node.kind()))
+        || is_js_ts_nested_execution_boundary(node, root)
+}
+
 pub(in crate::analyzer::js_ts::semantic) fn is_js_ts_nested_execution_boundary(
     node: Node<'_>,
     traversal_root: Node<'_>,
 ) -> bool {
-    // The traversal root is the current procedure's own body (a method body,
-    // a field initializer value, a static-block body), never a nested one.
+    is_js_ts_nested_execution_boundary_with_parent(node, traversal_root, || node.parent())
+}
+
+pub(in crate::analyzer::js_ts::semantic) fn is_js_ts_nested_execution_boundary_with_parent<
+    'tree,
+>(
+    node: Node<'tree>,
+    traversal_root: Node<'tree>,
+    parent: impl FnOnce() -> Option<Node<'tree>>,
+) -> bool {
+    // Callers choose how to treat the root. Some scans inspect the root
+    // expression itself even when it creates a nested callable.
     if node.id() == traversal_root.id() {
         return false;
     }
@@ -789,7 +807,7 @@ pub(in crate::analyzer::js_ts::semantic) fn is_js_ts_nested_execution_boundary(
     if node.kind() == "class_static_block" {
         return true;
     }
-    node.parent().is_some_and(|parent| match parent.kind() {
+    parent().is_some_and(|parent| match parent.kind() {
         "field_definition" | "public_field_definition" => field_matches(parent, "value", node),
         "method_definition" => !field_matches(parent, "name", node),
         _ => false,
@@ -800,6 +818,7 @@ pub(in crate::analyzer::js_ts::semantic) fn is_runtime_leaf(kind: &str) -> bool 
     matches!(
         kind,
         "identifier"
+            | "shorthand_property_identifier"
             | "property_identifier"
             | "private_property_identifier"
             | "statement_identifier"
@@ -827,6 +846,42 @@ pub(in crate::analyzer::js_ts::semantic) fn is_runtime_leaf(kind: &str) -> bool 
 
 pub(super) use brokk_bifrost_core::analyzer::tree_walk::has_child_of_kind as has_child_kind;
 
+/// TypeScript's `undefined` literal type does not read a value binding.
+pub(in crate::analyzer::js_ts::semantic) fn is_type_only_undefined(node: Node<'_>) -> bool {
+    node.kind() == "undefined"
+        && node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "literal_type")
+}
+
+/// A binding pattern whose first two elements are binders. Elisions before or
+/// between them are rejected; trailing elisions only skip ignored slots.
+pub(in crate::analyzer::js_ts::semantic) fn two_entry_binders(
+    pattern: Node<'_>,
+) -> Option<[Node<'_>; 2]> {
+    if pattern.kind() != "array_pattern" {
+        return None;
+    }
+    let mut cursor = pattern.walk();
+    let children: Vec<_> = pattern
+        .children(&mut cursor)
+        .filter(|node| node.kind() != "comment")
+        .collect();
+    let [open, first, comma, second, rest @ ..] = children.as_slice() else {
+        return None;
+    };
+    if open.kind() != "["
+        || comma.kind() != ","
+        || !is_js_ts_binding_name_kind(first.kind())
+        || !is_js_ts_binding_name_kind(second.kind())
+        || !matches!(rest, [ignored @ .., close]
+            if close.kind() == "]" && ignored.iter().all(|node| node.kind() == ","))
+    {
+        return None;
+    }
+    Some([*first, *second])
+}
+
 pub(in crate::analyzer::js_ts::semantic) fn simple_for_of_binding(
     statement: Node<'_>,
 ) -> Option<Node<'_>> {
@@ -841,11 +896,215 @@ pub(in crate::analyzer::js_ts::semantic) fn simple_for_of_binding(
         return None;
     }
     let pattern = statement.child_by_field_name("left")?;
-    let binders = named_children(pattern);
-    (pattern.kind() == "array_pattern"
-        && binders.len() == 2
-        && binders.iter().all(|binder| binder.kind() == "identifier"))
-    .then_some(pattern)
+    two_entry_binders(pattern).map(|_| pattern)
+}
+
+/// One source-ordered step in lowering a destructuring binding pattern.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::analyzer::js_ts::semantic) enum PatternWriteStep<'tree> {
+    /// A computed property key, evaluated unconditionally before its value.
+    ComputedKey(Node<'tree>),
+    /// A default value, evaluated only when the destructured element is
+    /// `undefined`.
+    Default {
+        node: Node<'tree>,
+        parent: usize,
+        output: usize,
+    },
+    /// An implicit extraction of the destructured value: an object pattern
+    /// coerces its operand, a property read runs a getter or proxy trap, an
+    /// array pattern gets an iterator, and an iterator step reads the next
+    /// element. Every one of them can throw.
+    Extract {
+        node: Node<'tree>,
+        parent: usize,
+        output: usize,
+    },
+    /// A binder that names a local to write.
+    Binder(Node<'tree>, usize),
+    /// Pattern syntax this walker cannot classify. Lowering fails closed at
+    /// this node instead of silently skipping a binder.
+    Unsupported(Node<'tree>),
+}
+
+/// The first named child of `node` that is not an extra node.
+///
+/// Tree-sitter parses comments as named extra nodes, so `named_child(0)` can
+/// return a comment that sits before the syntax a walker wants.
+fn first_non_extra_named_child(node: Node<'_>) -> Option<Node<'_>> {
+    named_children(node)
+        .into_iter()
+        .find(|child| !child.is_extra())
+}
+
+/// The named children of a pattern node in source order, without extras.
+///
+/// Comments are named extra nodes, and an extra is never an element of the
+/// pattern.
+fn pattern_children<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
+    named_children(node)
+        .into_iter()
+        .filter(|child| !child.is_extra())
+        .collect()
+}
+
+/// Decompose a binding pattern into the evaluation, extraction, and write
+/// steps of a destructuring declarator, in specification order.
+///
+/// The walk is iterative so a deeply nested pattern cannot overflow the stack.
+/// Holes in an array pattern emit nothing: the commas that spell them are not
+/// named children. A binder's write follows its key and default, and a default
+/// follows the binder it may read.
+///
+/// Destructuring is not a pure match: entering an object pattern coerces its
+/// operand, every property read can run a getter or proxy trap, entering an
+/// array pattern gets an iterator, each array element and rest element
+/// advances or drains one, and leaving an array pattern without a trailing
+/// rest steps past trailing holes and closes the iterator (`IteratorClose` can
+/// call a user `return()`). Each of those operations emits an [`Extract`] step
+/// at the point the specification performs it, so lowering can route its
+/// implicit exception to the enclosing handler or cleanup. A nested pattern's
+/// entry extraction follows the enclosing element's extraction and default.
+///
+/// [`Extract`]: PatternWriteStep::Extract
+pub(in crate::analyzer::js_ts::semantic) fn pattern_write_steps<'tree>(
+    pattern: Node<'tree>,
+) -> Vec<PatternWriteStep<'tree>> {
+    enum Pending<'tree> {
+        Visit(Node<'tree>, usize),
+        Extract(Node<'tree>, usize),
+        Close(Node<'tree>, usize),
+    }
+    let mut steps = Vec::new();
+    let mut pending = vec![Pending::Visit(pattern, 0)];
+    let mut next_slot = 1;
+    while let Some(work) = pending.pop() {
+        let (node, slot) = match work {
+            Pending::Extract(node, parent) => {
+                let output = next_slot;
+                next_slot += 1;
+                steps.push(PatternWriteStep::Extract {
+                    node,
+                    parent,
+                    output,
+                });
+                pending.push(Pending::Visit(node, output));
+                continue;
+            }
+            Pending::Close(node, parent) => {
+                let output = next_slot;
+                next_slot += 1;
+                steps.push(PatternWriteStep::Extract {
+                    node,
+                    parent,
+                    output,
+                });
+                continue;
+            }
+            Pending::Visit(node, slot) => (node, slot),
+        };
+        match node.kind() {
+            kind if is_js_ts_binding_name_kind(kind)
+                || kind == "type_identifier"
+                || kind == "shorthand_property_identifier_pattern" =>
+            {
+                steps.push(PatternWriteStep::Binder(node, slot));
+            }
+            "array_pattern" | "object_pattern" => {
+                // Pattern entry can throw, but does not change its operand.
+                let output = next_slot;
+                next_slot += 1;
+                steps.push(PatternWriteStep::Extract {
+                    node,
+                    parent: slot,
+                    output,
+                });
+                let children = pattern_children(node);
+                if node.kind() == "array_pattern"
+                    && !children
+                        .last()
+                        .is_some_and(|child| child.kind() == "rest_pattern")
+                {
+                    pending.push(Pending::Close(node, output));
+                }
+                for child in children.into_iter().rev() {
+                    if node.kind() == "array_pattern" {
+                        pending.push(if child.kind() == "rest_pattern" {
+                            Pending::Visit(child, output)
+                        } else {
+                            Pending::Extract(child, output)
+                        });
+                    } else if matches!(
+                        child.kind(),
+                        "shorthand_property_identifier_pattern" | "object_assignment_pattern"
+                    ) {
+                        pending.push(Pending::Extract(child, slot));
+                    } else {
+                        pending.push(Pending::Visit(child, slot));
+                    }
+                }
+            }
+            "pair_pattern" => {
+                let Some(value) = node.child_by_field_name("value") else {
+                    steps.push(PatternWriteStep::Unsupported(node));
+                    continue;
+                };
+                let key = node.child_by_field_name("key");
+                if let Some(key) = key {
+                    if key.kind() == "computed_property_name" {
+                        match first_non_extra_named_child(key) {
+                            Some(expression) => {
+                                steps.push(PatternWriteStep::ComputedKey(expression))
+                            }
+                            None => steps.push(PatternWriteStep::Unsupported(key)),
+                        }
+                    }
+                } else {
+                    steps.push(PatternWriteStep::Unsupported(node));
+                }
+                let output = next_slot;
+                next_slot += 1;
+                steps.push(PatternWriteStep::Extract {
+                    node,
+                    parent: slot,
+                    output,
+                });
+                pending.push(Pending::Visit(value, output));
+            }
+            "object_assignment_pattern" | "assignment_pattern" => {
+                let Some(left) = node.child_by_field_name("left") else {
+                    steps.push(PatternWriteStep::Unsupported(node));
+                    continue;
+                };
+                let output = next_slot;
+                next_slot += 1;
+                match node.child_by_field_name("right") {
+                    Some(default) => steps.push(PatternWriteStep::Default {
+                        node: default,
+                        parent: slot,
+                        output,
+                    }),
+                    None => steps.push(PatternWriteStep::Unsupported(node)),
+                }
+                pending.push(Pending::Visit(left, output));
+            }
+            "rest_pattern" => {
+                let output = next_slot;
+                next_slot += 1;
+                steps.push(PatternWriteStep::Extract {
+                    node,
+                    parent: slot,
+                    output,
+                });
+                match first_non_extra_named_child(node) {
+                    Some(inner) => pending.push(Pending::Visit(inner, output)),
+                    None => steps.push(PatternWriteStep::Unsupported(node)),
+                }
+            }
+            _ => steps.push(PatternWriteStep::Unsupported(node)),
+        }
+    }
+    steps
 }
 
 pub(in crate::analyzer::js_ts::semantic) fn short_circuit_operator(
@@ -861,43 +1120,36 @@ pub(in crate::analyzer::js_ts::semantic) fn short_circuit_operator(
         })
 }
 
-/// Whether an expression belongs to one continuous optional-chain spine.
-/// Only callee/object and transparent TypeScript wrappers are followed: an
-/// argument, computed key, or parenthesized expression starts an independent
-/// evaluation region and therefore cannot propagate a nullish skip outward.
+/// Whether a node directly carries either grammar's optional-chain token.
+pub(in crate::analyzer::js_ts) fn has_optional_chain_token(node: Node<'_>) -> bool {
+    has_child_kind(node, "?.")
+        || node.child_by_field_name("optional_chain").is_some()
+        || has_child_kind(node, "optional_chain")
+}
+
+/// Follow the continuous chain spine; parentheses end the chain.
+pub(in crate::analyzer::js_ts) fn optional_chain_step(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
+        "call_expression" | "instantiation_expression" => node.child_by_field_name("function"),
+        "member_expression" | "subscript_expression" => node.child_by_field_name("object"),
+        "non_null_expression" | "as_expression" | "satisfies_expression" | "type_assertion" => {
+            ts_type_wrapper_operand(node)
+        }
+        _ => None,
+    }
+}
+
+/// Follow only callee/object and transparent TypeScript wrappers; parentheses
+/// terminate the continuous optional chain.
 pub(in crate::analyzer::js_ts::semantic) fn continuous_optional_chain(mut node: Node<'_>) -> bool {
     loop {
-        if has_child_kind(node, "?.")
-            || node.child_by_field_name("optional_chain").is_some()
-            || has_child_kind(node, "optional_chain")
-        {
+        if has_optional_chain_token(node) {
             return true;
         }
-        node = match node.kind() {
-            "call_expression" => match node.child_by_field_name("function") {
-                Some(function) => function,
-                None => return false,
-            },
-            "member_expression" | "subscript_expression" => {
-                match node.child_by_field_name("object") {
-                    Some(object) => object,
-                    None => return false,
-                }
-            }
-            "non_null_expression" | "as_expression" | "satisfies_expression" | "type_assertion" => {
-                match ts_type_wrapper_operand(node) {
-                    Some(expression) => expression,
-                    None => return false,
-                }
-            }
-            "instantiation_expression" => match node.child_by_field_name("function") {
-                Some(function) => function,
-                None => return false,
-            },
-            // Parentheses deliberately terminate propagation. `(value?.x).y`
-            // attempts `.y` even when the nested chain produces undefined.
-            _ => return false,
+        let Some(next) = optional_chain_step(node) else {
+            return false;
         };
+        node = next;
     }
 }
 
@@ -923,15 +1175,11 @@ pub(in crate::analyzer::js_ts::semantic) fn logical_assignment_operator(
     }
 }
 
-/// An object literal whose evaluation yields an object with only data
-/// properties and the default `Object.prototype`. A property access on such an
-/// object cannot invoke an accessor or a proxy trap, and its field identities
-/// are fully declared by the literal plus in-procedure stores.
-///
-/// Spread members are plain: spreading copies enumerable own properties as
-/// data properties (source accessors run at literal evaluation, not at later
-/// accesses). A non-computed `__proto__` key replaces the prototype, and a
-/// `get`/`set` member installs an accessor, so both disqualify the literal.
+/// Whether `node` is an object literal whose members are all data properties
+/// or ordinary methods with distinct stable keys. Each key then names exactly
+/// one member, so a literal store or read of that key needs no overwrite
+/// reasoning. Duplicate, escaped, quoted and computed keys are rare; such a
+/// literal is not plain and its field reads stay unresolved.
 pub(in crate::analyzer::js_ts::semantic) fn is_plain_object_literal(
     source: &str,
     node: Node<'_>,
@@ -939,31 +1187,44 @@ pub(in crate::analyzer::js_ts::semantic) fn is_plain_object_literal(
     if node.kind() != "object" {
         return false;
     }
+    let mut keys = HashSet::default();
     named_children(node).into_iter().all(|member| {
-        match member.kind() {
-            "comment" => true,
-            "shorthand_property_identifier" | "spread_element" => true,
-            "pair" => member.child_by_field_name("key").is_some_and(|key| {
-                match key.kind() {
-                    "property_identifier" => {
-                        node_text(source, key).is_some_and(|text| text != "__proto__")
-                    }
-                    "number" => true,
-                    // String and computed keys can spell `__proto__`
-                    // indirectly; a template key can also throw during
-                    // evaluation of the literal itself.
-                    _ => false,
-                }
-            }),
+        let key = match member.kind() {
+            "comment" => return true,
+            "shorthand_property_identifier" => Some(member),
+            "pair" => member.child_by_field_name("key"),
             "method_definition" => {
                 let mut cursor = member.walk();
-                !member
+                if member
                     .children(&mut cursor)
                     .any(|child| matches!(child.kind(), "get" | "set"))
+                {
+                    return false;
+                }
+                member.child_by_field_name("name")
             }
-            _ => false,
-        }
+            _ => return false,
+        };
+        key.is_some_and(|key| {
+            is_plain_member_key(source, key)
+                && stable_member_key(source, key).is_some_and(|field| keys.insert(field))
+        })
     })
+}
+
+fn is_plain_member_key(source: &str, key: Node<'_>) -> bool {
+    match key.kind() {
+        // An escape such as `\u0078` spells the same property as `x` under a
+        // different text.
+        "property_identifier" | "shorthand_property_identifier" => {
+            node_text(source, key).is_some_and(|text| text != "__proto__" && !text.contains('\\'))
+        }
+        "number" => true,
+        // String and computed keys can spell `__proto__` or another key
+        // indirectly; a template key can also throw during evaluation of the
+        // literal itself.
+        _ => false,
+    }
 }
 
 pub(in crate::analyzer::js_ts::semantic) fn operation_can_throw_implicitly(node: Node<'_>) -> bool {
@@ -1065,4 +1326,18 @@ fn js_ts_statement_kind(node: Node<'_>) -> Option<&'static str> {
         "empty_statement" => "empty",
         _ => return None,
     })
+}
+
+/// A decoded `undefined` read is the global constant only when no lexical
+/// binding, including an undecodable one, can shadow it.
+pub(in crate::analyzer::js_ts::semantic) fn is_unbound_global_undefined(
+    source: &str,
+    node: Node<'_>,
+    lexical: &JsTsLexicalBindingIndex,
+) -> bool {
+    is_js_ts_binding_name_kind(node.kind())
+        && node_text(source, node)
+            .and_then(decoded_identifier)
+            .is_some_and(|name| name == "undefined")
+        && !lexical.is_bound_at("undefined", node.start_byte())
 }

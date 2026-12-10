@@ -8,6 +8,7 @@ pub fn call_span(source: &str, call: &str) -> Range {
 #[doc(hidden)]
 pub fn generous_limits() -> CallRelationLimits {
     CallRelationLimits {
+        receiver_budget: Default::default(),
         max_files: 1,
         max_source_bytes: usize::MAX,
         max_candidates: 100,

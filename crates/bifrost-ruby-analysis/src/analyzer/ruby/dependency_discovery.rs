@@ -1,12 +1,13 @@
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
 use brokk_bifrost_core::analyzer::canonical_hash::is_lower_sha256;
 
 use brokk_bifrost_analysis::analyzer::dependency_support::cancelled_dependency_evidence_diagnostic;
+use brokk_bifrost_analysis::analyzer::dependency_support::{
+    AmbiguousPackageVersions, PackageVersionActivation, workspace_version_activations,
+};
 
 use brokk_bifrost_analysis::analyzer::dependency_support::dependency_diagnostic as diagnostic;
 use brokk_bifrost_analysis::analyzer::dependency_support::recorded_reads_diagnostic;
@@ -25,7 +26,10 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
 
 use brokk_bifrost_analysis::analyzer::dependency_support::require_non_empty_evidence_field;
 
-use brokk_bifrost_analysis::analyzer::dependency_support::resolve_dependency_path as resolve_path;
+use brokk_bifrost_analysis::analyzer::dependency_support::{
+    WorkspaceLockfileCodes, host_external_root, read_workspace_or_external_lockfile,
+    rebase_evidence_paths,
+};
 
 use brokk_bifrost_core::path_normalization::is_canonical_spelling;
 
@@ -87,6 +91,7 @@ pub fn resolve_ruby_semantic_pack_dependencies(
     let mut metadata_inputs_considered = 0_usize;
     let mut evidence_bytes_read = 0_u64;
     let mut cancelled = false;
+    let mut configured_lock_observations = Vec::new();
 
     for configured in &config.dependency_api_evidence {
         if is_cancelled(cancellation) {
@@ -94,7 +99,13 @@ pub fn resolve_ruby_semantic_pack_dependencies(
             diagnostics.push(cancelled_diagnostic(None));
             break;
         }
-        let evidence = evidence_paths_from_root(project.root(), configured);
+        let evidence = match evidence_paths_from_project(project, configured) {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                diagnostics.push(error);
+                continue;
+            }
+        };
         metadata_inputs_considered = metadata_inputs_considered.saturating_add(1);
         if dependencies.len().saturating_add(evidence.gems.len()) > limits.max_dependencies {
             diagnostics.push(diagnostic(
@@ -107,7 +118,15 @@ pub fn resolve_ruby_semantic_pack_dependencies(
             ));
             break;
         }
-        match resolve_evidence(&evidence, limits, &mut evidence_bytes_read, cancellation) {
+        match resolve_evidence(
+            project,
+            &evidence,
+            limits,
+            &mut evidence_bytes_read,
+            cancellation,
+            &mut configured_lock_observations,
+            &mut diagnostics,
+        ) {
             Ok(mut resolved) => {
                 metadata_inputs_considered =
                     metadata_inputs_considered.saturating_add(resolved.len());
@@ -129,9 +148,10 @@ pub fn resolve_ruby_semantic_pack_dependencies(
             .filter_map(|dependency| dependency.evidence.package.as_ref())
             .map(|package| package.name.clone())
             .collect::<HashSet<_>>();
-        let (mut locked, lock_cancelled) = bundler_lock_activation_rows(
+        let (mut locked, lock_cancelled, ambiguous) = bundler_lock_activation_rows(
             project,
             &configured_archives,
+            &configured_lock_observations,
             limits,
             &mut evidence_bytes_read,
             cancellation,
@@ -139,6 +159,11 @@ pub fn resolve_ruby_semantic_pack_dependencies(
         );
         metadata_inputs_considered = metadata_inputs_considered.saturating_add(locked.len());
         dependencies.append(&mut locked);
+        brokk_bifrost_analysis::analyzer::dependency_support::block_ambiguous_packages(
+            &mut dependencies,
+            "rubygems",
+            &ambiguous,
+        );
         cancelled = lock_cancelled;
     }
 
@@ -197,11 +222,12 @@ const RUBYGEMS_ORG: &str = "https://rubygems.org";
 fn bundler_lock_activation_rows(
     project: &dyn Project,
     configured_archives: &HashSet<String>,
+    configured_lock_observations: &[(String, String, Option<()>)],
     limits: &DependencyPackLimits,
     evidence_bytes_read: &mut u64,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut BoundedDependencyDiagnostics,
-) -> (Vec<ResolvedDependency>, bool) {
+) -> (Vec<ResolvedDependency>, bool, AmbiguousPackageVersions) {
     let (selected, _, cancelled) = select_dependency_input_snapshots(
         project,
         "Bundler",
@@ -217,7 +243,7 @@ fn bundler_lock_activation_rows(
         diagnostics,
     );
     if cancelled {
-        return (Vec::new(), true);
+        return (Vec::new(), true, Vec::new());
     }
     let evidence =
         collect_ruby_dependency_evidence(&selected, &DependencyFileEvidenceLimits::default());
@@ -233,7 +259,8 @@ fn bundler_lock_activation_rows(
             ));
         }
     }
-    let mut by_gem = BTreeMap::<&str, BTreeMap<&str, Vec<&DependencyEvidence>>>::new();
+    let mut observations = Vec::new();
+    let mut raw_observations = Vec::new();
     for row in &evidence.rows {
         let condition = |kind: &str| {
             row.conditions
@@ -244,26 +271,29 @@ fn bundler_lock_activation_rows(
         if row.ecosystem != RUBYGEMS_ECOSYSTEM
             || row.kind != DependencyEvidenceKind::Locked
             || !row.complete
-            || condition("bundler.source_kind") != Some("gem")
-            || row
-                .source
-                .as_deref()
-                .map(|source| source.trim_end_matches('/'))
-                != Some(RUBYGEMS_ORG)
         {
             continue;
         }
-        let version = row
-            .exact_version
-            .as_deref()
-            .expect("a complete locked row has an exact version");
-        by_gem
-            .entry(row.package.as_str())
-            .or_default()
-            .entry(version)
-            .or_default()
-            .push(row);
+        let Some(version) = row.exact_version.as_deref() else {
+            continue;
+        };
+        let activating = (condition("bundler.source_kind") == Some("gem")
+            && row
+                .source
+                .as_deref()
+                .map(|source| source.trim_end_matches('/'))
+                == Some(RUBYGEMS_ORG))
+        .then_some(row);
+        raw_observations.push((row.package.clone(), version.to_owned(), None::<()>));
+        if activating.is_some() {
+            observations.push((row.package.as_str(), version, activating));
+        }
     }
+    raw_observations.extend_from_slice(configured_lock_observations);
+    let ambiguous =
+        brokk_bifrost_analysis::analyzer::dependency_support::ambiguous_package_versions(
+            &raw_observations,
+        );
     let checksums = evidence
         .rows
         .iter()
@@ -289,25 +319,23 @@ fn bundler_lock_activation_rows(
         })
         .collect::<LockChecksums<'_>>();
     let mut rows = Vec::new();
-    for (gem, versions) in by_gem {
-        if versions.len() > 1 {
-            // Recorded reads: decided solely from selected Gemfile.lock/gems.locked
-            // project snapshots; any prior gem's vendored archive probe records its
-            // own external reads or refuses carry.
-            diagnostics.push(recorded_reads_diagnostic(
-                "ruby.lockfile.ambiguous_activation",
-                None,
-                format!(
-                    "bundles lock gem {gem} at versions {:?}; no version activates package-scoped semantic models",
-                    versions.keys().collect::<Vec<_>>()
-                ),
-            ));
-            continue;
-        }
-        let (version, locks) = versions
-            .into_iter()
-            .next()
-            .expect("a grouped gem has a version");
+    for (gem, activation) in workspace_version_activations(observations) {
+        let (version, locks) = match activation {
+            PackageVersionActivation::Unique { version, rows } => (version, rows),
+            PackageVersionActivation::Ambiguous(versions) => {
+                // Recorded reads: decided solely from selected Gemfile.lock/gems.locked
+                // project snapshots; any prior gem's vendored archive probe records its
+                // own external reads or refuses carry.
+                diagnostics.push(recorded_reads_diagnostic(
+                    "ruby.lockfile.ambiguous_activation",
+                    None,
+                    format!(
+                        "bundles lock gem {gem} at versions {versions:?}; no version activates package-scoped semantic models"
+                    ),
+                ));
+                continue;
+            }
+        };
         let mut owners = BTreeMap::<&str, Vec<&DependencyEvidence>>::new();
         for lock in locks {
             // Platform variants of one spec are one coordinate per bundle.
@@ -342,16 +370,28 @@ fn bundler_lock_activation_rows(
             let vendored = if vendored_row {
                 None
             } else {
-                match vendored_gem_archive(
-                    project.root(),
-                    owner,
-                    gem,
-                    version,
-                    &variants,
-                    &checksums,
-                    limits,
-                    evidence_bytes_read,
-                    cancellation,
+                match host_external_root(project).map_or_else(
+                    || {
+                        refuse_external_discovery_reads();
+                        Err(diagnostic(
+                            "ruby.external_inputs_unavailable",
+                            None,
+                            "vendored gem discovery is unavailable without a host root",
+                        ))
+                    },
+                    |root| {
+                        vendored_gem_archive(
+                            root,
+                            owner,
+                            gem,
+                            version,
+                            &variants,
+                            &checksums,
+                            limits,
+                            evidence_bytes_read,
+                            cancellation,
+                        )
+                    },
                 ) {
                     Ok(archive) => archive,
                     Err(error)
@@ -359,7 +399,7 @@ fn bundler_lock_activation_rows(
                             || error.code == "ruby.evidence.cancelled" =>
                     {
                         diagnostics.push(error);
-                        return (Vec::new(), true);
+                        return (Vec::new(), true, ambiguous);
                     }
                     Err(error) => {
                         diagnostics.push(error);
@@ -393,6 +433,7 @@ fn bundler_lock_activation_rows(
             rows.push(ResolvedDependency {
                 id,
                 evidence: SemanticModelActivationEvidence {
+                    authored_block: None,
                     language: "ruby".to_owned(),
                     ecosystem: RUBYGEMS_ECOSYSTEM.to_owned(),
                     package: Some(coordinate.clone()),
@@ -410,7 +451,7 @@ fn bundler_lock_activation_rows(
             });
         }
     }
-    (rows, false)
+    (rows, false, ambiguous)
 }
 
 /// Bundler `CHECKSUMS` entries by bundle, gem, version and platform.
@@ -553,10 +594,13 @@ fn vendored_gem_archive(
 }
 
 fn resolve_evidence(
+    project: &dyn Project,
     evidence: &RubyDependencyApiEvidence,
     limits: &DependencyPackLimits,
     evidence_bytes_read: &mut u64,
     cancellation: Option<&CancellationToken>,
+    lock_observations: &mut Vec<(String, String, Option<()>)>,
+    diagnostics: &mut BoundedDependencyDiagnostics,
 ) -> Result<Vec<ResolvedDependency>, DependencyPackDiagnostic> {
     require_non_empty("ruby_version", &evidence.ruby_version)?;
     require_non_empty("platform", &evidence.platform)?;
@@ -577,27 +621,14 @@ fn resolve_evidence(
         ));
     }
 
-    let lockfile = read_external_evidence_file_with_budget(
-        "Ruby",
+    let (lockfile_bytes, lockfile_sha256) = read_configured_lockfile(
+        project,
         &evidence.lockfile_path,
         limits,
         evidence_bytes_read,
         cancellation,
     )?;
-    if lockfile.sha256() != evidence.lockfile_sha256 {
-        // Recorded reads: decided from the configured evidence and the Gemfile.lock bytes
-        // read_external_evidence_file_with_budget recorded with their digest.
-        return Err(recorded_reads_diagnostic(
-            "ruby.evidence.lockfile_digest_mismatch",
-            Some(&evidence.lockfile_path),
-            format!(
-                "Gemfile.lock digest {} does not match configured digest {}",
-                lockfile.sha256(),
-                evidence.lockfile_sha256
-            ),
-        ));
-    }
-    let lockfile_source = std::str::from_utf8(lockfile.bytes()).map_err(|_| {
+    let lockfile_source = std::str::from_utf8(&lockfile_bytes).map_err(|_| {
         // Recorded reads: decided from the configured evidence and the Gemfile.lock bytes
         // read_external_evidence_file_with_budget recorded with their digest.
         recorded_reads_diagnostic(
@@ -606,6 +637,18 @@ fn resolve_evidence(
             "Gemfile.lock must be valid UTF-8",
         )
     })?;
+    if lockfile_sha256 != evidence.lockfile_sha256 {
+        // Recorded reads: decided from the configured evidence and the Gemfile.lock bytes
+        // read_external_evidence_file_with_budget recorded with their digest.
+        return Err(recorded_reads_diagnostic(
+            "ruby.evidence.lockfile_digest_mismatch",
+            Some(&evidence.lockfile_path),
+            format!(
+                "Gemfile.lock digest {} does not match configured digest {}",
+                lockfile_sha256, evidence.lockfile_sha256
+            ),
+        ));
+    }
     let parsed_lockfile = rubund::parser::parse_lockfile(lockfile_source);
     if !parsed_lockfile.platforms.iter().any(|platform| {
         *platform == evidence.platform || (*platform == "ruby" && evidence.platform == "ruby")
@@ -641,6 +684,42 @@ fn resolve_evidence(
             ));
         }
     }
+
+    let projected = crate::analyzer::ruby::dependency_evidence::collect_configured_lock_evidence(
+        &evidence.lockfile_path,
+        lockfile_source,
+        &lockfile_sha256,
+        &DependencyFileEvidenceLimits::default(),
+    );
+    // The lockfile itself is accepted (digest, platform and Ruby version), so
+    // its versions count even if an archive check below rejects this bundle.
+    // Only a row limit can omit lock instances here: this function's Bundler
+    // parse validates the whole document, and per-entry gaps (incomplete or
+    // unknown versions, #18506) stay on the files-only evidence surface.
+    for gap in projected
+        .gaps
+        .iter()
+        .filter(|gap| gap.kind == DependencyEvidenceGapKind::Limit)
+    {
+        // Recorded reads: decided solely from the Gemfile.lock bytes
+        // read_external_evidence_file_with_budget recorded with their digest.
+        diagnostics.push(recorded_reads_diagnostic(
+            "limit.ruby_lock_rows",
+            Some(&gap.build_file),
+            gap.message.clone(),
+        ));
+    }
+    lock_observations.extend(
+        projected
+            .rows
+            .iter()
+            .filter(|row| {
+                row.ecosystem == RUBYGEMS_ECOSYSTEM
+                    && row.kind == DependencyEvidenceKind::Locked
+                    && row.complete
+            })
+            .filter_map(|row| Some((row.package.clone(), row.exact_version.clone()?, None))),
+    );
 
     // Record every approved archive-root canonicalization and directory stat so
     // a carried discovery invalidates if an approved root disappears or changes
@@ -796,6 +875,7 @@ fn resolve_evidence(
                 archive.sha256()
             ),
             evidence: SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "ruby".to_owned(),
                 ecosystem: "rubygems".to_owned(),
                 package: Some(CatalogCoordinate {
@@ -886,19 +966,47 @@ fn validate_locked_gem(
     Ok(())
 }
 
-fn evidence_paths_from_root(
-    root: &Path,
+fn read_configured_lockfile(
+    project: &dyn Project,
+    path: &Path,
+    limits: &DependencyPackLimits,
+    used: &mut u64,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(Vec<u8>, String), DependencyPackDiagnostic> {
+    read_workspace_or_external_lockfile(
+        project,
+        path,
+        limits,
+        used,
+        cancellation,
+        &WorkspaceLockfileCodes {
+            ecosystem: "Ruby",
+            path_escapes: "ruby.evidence.lockfile_path",
+            read: "ruby.evidence.lockfile_read",
+            cancelled: "ruby.evidence.cancelled",
+        },
+        |used| read_external_evidence_file_with_budget("Ruby", path, limits, used, cancellation),
+    )
+}
+
+fn evidence_paths_from_project(
+    project: &dyn Project,
     evidence: &RubyDependencyApiEvidence,
-) -> RubyDependencyApiEvidence {
-    let mut resolved = evidence.clone();
-    resolved.lockfile_path = resolve_path(root, &resolved.lockfile_path);
-    for archive_root in &mut resolved.approved_archive_roots {
-        *archive_root = resolve_path(root, archive_root);
+) -> Result<RubyDependencyApiEvidence, DependencyPackDiagnostic> {
+    fn paths(evidence: &mut RubyDependencyApiEvidence) -> (&mut PathBuf, Vec<&mut PathBuf>) {
+        let others = evidence
+            .approved_archive_roots
+            .iter_mut()
+            .chain(
+                evidence
+                    .gems
+                    .iter_mut()
+                    .map(|gem| &mut gem.gem_archive_path),
+            )
+            .collect();
+        (&mut evidence.lockfile_path, others)
     }
-    for gem in &mut resolved.gems {
-        gem.gem_archive_path = resolve_path(root, &gem.gem_archive_path);
-    }
-    resolved
+    rebase_evidence_paths(project, evidence, "ruby.external_inputs_unavailable", paths)
 }
 
 fn validate_gem_fields(gem: &RubyGemApiArtifact) -> Result<(), DependencyPackDiagnostic> {
@@ -934,6 +1042,7 @@ mod tests {
     use brokk_bifrost_analysis::analyzer::dependency_support::capture_external_discovery_reads;
     use brokk_bifrost_test_macros::hardwon;
     use std::fs;
+    use std::path::PathBuf;
 
     use tempfile::TempDir;
 
@@ -1142,6 +1251,208 @@ mod tests {
         );
 
         assert_eq!(outcome.diagnostics[0].code, "ruby.evidence.gem_not_locked");
+    }
+
+    #[test]
+    #[hardwon("#19791: configured external Bundler locks bypassed ambiguity")]
+    fn configured_external_bundler_lock_blocks_split() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock;
+        let mut fixture = EvidenceFixture::new();
+        let external = tempfile::tempdir().unwrap();
+        let lock = external.path().join("Gemfile.lock");
+        let source = std::str::from_utf8(LOCKFILE).unwrap().replace(
+            "    widget (1.2.3.pre)\n",
+            "    widget (1.2.3.pre)\n    widget (2.0.0)\n",
+        );
+        fs::write(&lock, &source).unwrap();
+        fixture.evidence().lockfile_path = lock;
+        fixture.evidence().lockfile_sha256 = sha256_hex(source.as_bytes());
+        let outcome = resolve_ruby_semantic_pack_dependencies(
+            &fixture.config,
+            &fixture.project,
+            &DependencyPackLimits::default(),
+            None,
+        );
+        let row = outcome
+            .dependencies
+            .iter()
+            .find(|row| {
+                row.evidence
+                    .package
+                    .as_ref()
+                    .is_some_and(|p| p.name == "widget")
+            })
+            .expect("configured widget row");
+        assert_eq!(
+            row.evidence.authored_block,
+            Some(AuthoredActivationBlock::AmbiguousLockedVersions {
+                versions: vec!["1.2.3.pre".into(), "2.0.0".into()]
+            })
+        );
+    }
+
+    #[test]
+    #[hardwon("#19791: rejected configured Bundler lock contributed versions")]
+    fn rejected_configured_bundler_lock_does_not_block() {
+        let mut fixture = EvidenceFixture::new();
+        let external = tempfile::tempdir().unwrap();
+        let lock = external.path().join("Gemfile.lock");
+        let source = std::str::from_utf8(LOCKFILE).unwrap().replace(
+            "    widget (1.2.3.pre)\n",
+            "    widget (1.2.3.pre)\n    widget (2.0.0)\n",
+        );
+        fs::write(&lock, &source).unwrap();
+        fixture.evidence().lockfile_path = lock;
+        let outcome = resolve_ruby_semantic_pack_dependencies(
+            &fixture.config,
+            &fixture.project,
+            &DependencyPackLimits::default(),
+            None,
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "ruby.evidence.lockfile_digest_mismatch")
+        );
+        let row = outcome
+            .dependencies
+            .iter()
+            .find(|row| {
+                row.evidence
+                    .package
+                    .as_ref()
+                    .is_some_and(|p| p.name == "widget")
+            })
+            .expect("workspace lock widget row");
+        assert!(row.evidence.authored_block.is_none());
+    }
+
+    #[test]
+    #[hardwon("#19791: Ruby GIT/PATH versions suppressed the verified vendored archive route")]
+    fn git_version_keeps_vendored_registry_archive() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock;
+        let mut fixture = EvidenceFixture::new();
+        let source = format!(
+            "GIT\n  remote: https://example.com/widget.git\n  revision: abcdef\n  specs:\n    widget (2.0.0)\n\n{}",
+            std::str::from_utf8(LOCKFILE).unwrap()
+        );
+        fs::write(fixture.project.root().join("Gemfile.lock"), source).unwrap();
+        fixture.project = TestProject::new(fixture.project.root(), Language::Ruby);
+        fixture.config.dependency_api_evidence.clear();
+        let outcome = resolve_ruby_semantic_pack_dependencies(
+            &fixture.config,
+            &fixture.project,
+            &DependencyPackLimits::default(),
+            None,
+        );
+        let row = outcome
+            .dependencies
+            .iter()
+            .find(|row| !row.artifacts.is_empty())
+            .expect("vendored registry archive");
+        assert_eq!(
+            row.artifacts[0].path(),
+            fixture.archive.canonicalize().unwrap()
+        );
+        assert_eq!(
+            row.evidence.authored_block,
+            Some(AuthoredActivationBlock::AmbiguousLockedVersions {
+                versions: vec!["1.2.3.pre".into(), "2.0.0".into()]
+            })
+        );
+    }
+
+    #[test]
+    #[hardwon("#19791: platform-rejected configured Bundler lock contributed versions")]
+    fn platform_rejected_configured_bundler_lock_does_not_block() {
+        let mut fixture = EvidenceFixture::new();
+        let external = tempfile::tempdir().unwrap();
+        let lock = external.path().join("Gemfile.lock");
+        let source = std::str::from_utf8(LOCKFILE).unwrap().replace(
+            "    widget (1.2.3.pre)\n",
+            "    widget (1.2.3.pre)\n    widget (2.0.0)\n",
+        );
+        fs::write(&lock, &source).unwrap();
+        fixture.evidence().lockfile_path = lock;
+        fixture.evidence().lockfile_sha256 = sha256_hex(source.as_bytes());
+        fixture.evidence().platform = "x86_64-linux".into();
+        let outcome = resolve_ruby_semantic_pack_dependencies(
+            &fixture.config,
+            &fixture.project,
+            &DependencyPackLimits::default(),
+            None,
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "ruby.evidence.platform_not_locked")
+        );
+        let row = outcome
+            .dependencies
+            .iter()
+            .find(|row| {
+                row.evidence
+                    .package
+                    .as_ref()
+                    .is_some_and(|p| p.name == "widget")
+            })
+            .expect("workspace lock widget row");
+        assert!(row.evidence.authored_block.is_none());
+    }
+
+    #[test]
+    #[hardwon(
+        "#19791: an archive failure discarded an accepted configured Bundler lock's versions"
+    )]
+    fn archive_rejected_configured_bundler_lock_still_blocks() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock;
+        let mut fixture = EvidenceFixture::new();
+        let external = tempfile::tempdir().unwrap();
+        let lock = external.path().join("Gemfile.lock");
+        let source = std::str::from_utf8(LOCKFILE).unwrap().replace(
+            "    widget (1.2.3.pre)\n",
+            "    widget (1.2.3.pre)\n    widget (2.0.0)\n",
+        );
+        fs::write(&lock, &source).unwrap();
+        fixture.evidence().lockfile_path = lock;
+        fixture.evidence().lockfile_sha256 = sha256_hex(source.as_bytes());
+        fixture.evidence().gems[0].gem_archive_path = external.path().join("missing.gem");
+        let outcome = resolve_ruby_semantic_pack_dependencies(
+            &fixture.config,
+            &fixture.project,
+            &DependencyPackLimits::default(),
+            None,
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "ruby.evidence.gem_archive"),
+            "{:#?}",
+            outcome.diagnostics
+        );
+        let row = outcome
+            .dependencies
+            .iter()
+            .find(|row| {
+                row.evidence
+                    .package
+                    .as_ref()
+                    .is_some_and(|p| p.name == "widget")
+            })
+            .expect("workspace lock widget row");
+        assert!(
+            row.id.contains(":vendored:"),
+            "the surviving row is the workspace vendored archive"
+        );
+        assert_eq!(
+            row.evidence.authored_block,
+            Some(AuthoredActivationBlock::AmbiguousLockedVersions {
+                versions: vec!["1.2.3.pre".into(), "2.0.0".into()]
+            })
+        );
     }
 
     #[test]

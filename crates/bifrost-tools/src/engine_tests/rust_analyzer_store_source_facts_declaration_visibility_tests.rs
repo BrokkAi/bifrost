@@ -7,14 +7,14 @@ mod rust_departing_root_tests {
 
     use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
 
-    use brokk_bifrost_analysis::analyzer::store::test_support::blob_id as rust_blob_id;
+    use brokk_bifrost_store::analyzer::store::test_support::blob_id as rust_blob_id;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
     use crate::inline_project::InlineTestProject;
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
     #[test]
     #[expect(
@@ -74,7 +74,7 @@ mod second { fn repeated() {} }
         }));
 
         let oid = oid_for(RUST_SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().expect("Rust source publication store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("Rust source publication store");
         store
             .conn
             .execute(|conn| {
@@ -88,7 +88,7 @@ mod second { fn repeated() {} }
                         AND declaration_id = NEW.declaration_id;
                  END;",
                 )?;
-                Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
             })
             .expect("install native bridge publication fault");
         let error = store
@@ -115,7 +115,7 @@ mod second { fn repeated() {} }
             .conn
             .execute(|conn| {
                 conn.execute_batch("DROP TRIGGER test_delete_native_bridge_after_insert;")?;
-                Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
             })
             .expect("remove native bridge publication fault");
         store
@@ -222,7 +222,8 @@ mod second { fn repeated() {} }
         assert!(facts.native_declaration_sources.is_empty());
 
         let oid = oid_for(b"");
-        let store = AnalyzerStore::open_ephemeral().expect("empty Rust source publication store");
+        let store =
+            ConcreteAnalyzerStore::open_ephemeral().expect("empty Rust source publication store");
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -275,7 +276,7 @@ mod second { fn repeated() {} }
                                     WHERE blob_oid = ?1 AND lang = 'rust')",
                     [&oid_text],
                 )?;
-                Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
             })
             .expect("corrupt empty Rust native bridge count");
         let conn = store

@@ -1,28 +1,26 @@
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::AnswerMap;
+use brokk_bifrost_resolution::resolution::fact_resolution::AnswerMap;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::ArgumentFormalBinding;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::ArgumentFormalBinding;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::CallTypeSubstitution;
+use brokk_bifrost_resolution::resolution::fact_resolution::CallTypeSubstitution;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::CandidateAssessment;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::CandidateAssessment;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::FactEvaluation;
+use brokk_bifrost_resolution::resolution::fact_resolution::FactEvaluation;
 
-use brokk_bifrost_analysis::analyzer::resolution::typed_fact_lowering::LoweredCallApplicabilityObligation;
+use brokk_bifrost_resolution::resolution::typed_fact_lowering::LoweredCallApplicabilityObligation;
 
-use brokk_bifrost_analysis::analyzer::resolution::typed_fact_lowering::LoweredCallableSignatureProperty;
+use brokk_bifrost_resolution::resolution::typed_fact_lowering::LoweredCallableSignatureProperty;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::MappingAssessment;
+use brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::MappingAssessment;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
+use brokk_bifrost_resolution::resolution::model::SemanticId;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::StateMap;
-
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::TypeInCallPosition;
+use brokk_bifrost_resolution::resolution::fact_resolution::StateMap;
 
 use brokk_bifrost_analysis::analyzer::store::Result;
 use brokk_bifrost_core::analyzer::structural::callable::CallableRejectionReason;
@@ -33,10 +31,6 @@ pub(crate) static GO_CALL_APPLICABILITY_ADAPTER: GoCallApplicabilityAdapter =
 pub(crate) struct GoCallApplicabilityAdapter;
 
 impl CallApplicabilityAdapter for GoCallApplicabilityAdapter {
-    fn type_in_call_position(&self) -> TypeInCallPosition {
-        TypeInCallPosition::Conversion
-    }
-
     fn has_receiver_binding_obligation(&self) -> bool {
         true
     }
@@ -49,6 +43,14 @@ impl CallApplicabilityAdapter for GoCallApplicabilityAdapter {
         signature: &LoweredCallableSignatureProperty,
     ) -> Result<Option<ResolutionCompletion>> {
         evaluation.go_receiver_binding_completion(candidate, call, signature)
+    }
+
+    fn argument_independent_receiver_calls_need_signatures(&self) -> bool {
+        true
+    }
+
+    fn assesses_singleton_runtime_receiver(&self) -> bool {
+        true
     }
 
     fn has_multivalued_call_arguments(&self) -> bool {
@@ -64,7 +66,7 @@ impl CallApplicabilityAdapter for GoCallApplicabilityAdapter {
         call: &LoweredCallApplicabilityObligation,
         signature: &LoweredCallableSignatureProperty,
     ) -> MappingAssessment {
-        brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::map_call_shape(
+        brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::map_call_shape(
             call,
             signature,
             false,

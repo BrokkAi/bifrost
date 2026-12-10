@@ -8,9 +8,9 @@ mod ruby_tests {
 
     use brokk_bifrost_ruby_analysis::analyzer::ruby::source_storage::RubySourceStorage;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
@@ -65,7 +65,7 @@ end
         }
         let oid = oid_for(SOURCE.as_bytes());
         let path = fixture.root().join("ruby-source.db");
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
@@ -74,7 +74,7 @@ end
             )
             .unwrap();
         drop(store);
-        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
         let generation = store.current_generation("ruby").unwrap();
         let metadata_links: usize = store
             .read_conn()
@@ -99,7 +99,6 @@ end
                 .load_structural_facts_rows(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
                     generation,
-                    brokk_bifrost_analysis::analyzer::structural::facts::STRUCTURAL_FACTS_VERSION
                 )
                 .unwrap(),
             Some(expected_structural)
@@ -134,7 +133,7 @@ end
             .file("empty.rb", "# empty\n")
             .file("broken.rb", "class Broken\n")
             .build();
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("ruby").unwrap();
         for (name, source, parse_error) in [
             ("empty.rb", "# empty\n", false),
@@ -163,7 +162,7 @@ end
             .build();
         let state = parse_state(&RubyAdapter, &fixture.file("main.rb"));
         let oid = oid_for(SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("ruby").unwrap();
         store
             .write_parsed_blob(
@@ -172,30 +171,73 @@ end
                 &state,
             )
             .unwrap();
-        store.conn.execute_fixture(|conn| {
-        for sql in ["UPDATE source_ruby_loads SET kind=2", "DELETE FROM source_ruby_load_constants", "UPDATE source_ruby_manifests SET has_parse_errors=1", "UPDATE blob_meta SET ruby_source_version=NULL"] {
-            assert!(conn.execute(sql, []).is_err(), "{sql}");
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.conn.execute(|conn| {
+                conn.execute(
+                    "UPDATE source_language_manifests SET has_parse_errors=1 WHERE family=7",
+                    [],
+                )
+            })
+        }));
+        assert!(rejected.is_err());
+        store
+            .conn
+            .execute_fixture(|conn| {
+                assert!(
+                    conn.execute("UPDATE blob_meta SET ruby_source_version=NULL", [])
+                        .is_err()
+                );
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
+            })
+            .unwrap();
+        // Each corruption of the arena payload must fail closed on the next read.
+        for corruption in [
+            "jsonb_set(payload_jsonb, '$[0][0]', 9)",
+            "jsonb_set(payload_jsonb, '$[1][2]', jsonb('[]'))",
+            "jsonb_set(payload_jsonb, '$[0][2]', jsonb('[\"Outer\"]'))",
+            "jsonb('{}')",
+        ] {
+            store
+                .conn
+                .execute_fixture(move |conn| {
+                    conn.execute_batch(&format!(
+                        "UPDATE source_ruby_arenas SET payload_jsonb = {corruption};"
+                    ))?;
+                    Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
+                })
+                .unwrap();
+            assert!(
+                store.ruby_source_facts(oid, generation).is_err(),
+                "corrupt arena was accepted: {corruption}"
+            );
+            store
+                .conn
+                .execute_fixture(|conn| {
+                    conn.execute("DELETE FROM blobs", [])?;
+                    Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
+                })
+                .unwrap();
+            store
+                .write_parsed_blob(
+                    &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
+                    &RubyAdapter,
+                    &state,
+                )
+                .unwrap();
         }
-        conn.execute_batch("DROP TRIGGER source_ruby_load_constants_no_delete_after_seal; DELETE FROM source_ruby_load_constants;")?;
-        Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
-    }).unwrap();
-        assert!(store.ruby_source_facts(oid, generation).is_err());
+
         store
             .conn
             .execute_fixture(|conn| {
                 conn.execute("DELETE FROM blobs", [])?;
-                for table in [
-                    "source_ruby_loads",
-                    "source_ruby_load_constants",
-                    "source_ruby_manifests",
-                ] {
+                for table in ["source_ruby_arenas", "source_ruby_manifests"] {
                     let count: i64 =
                         conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
                             row.get(0)
                         })?;
                     assert_eq!(count, 0);
                 }
-                Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
             })
             .unwrap();
         store
@@ -226,7 +268,7 @@ end
             .file("main.rb", SOURCE)
             .build();
         let state = parse_state(&RubyAdapter, &fixture.file("main.rb"));
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("ruby").unwrap();
         let oid = oid_for(SOURCE.as_bytes());
         for index in 0..33 {
@@ -265,8 +307,9 @@ end
                     params![
                         oid.to_string(),
                         generation.get(),
-                        1,
-                        brokk_bifrost_analysis::analyzer::store::source_facts::SOURCE_FACTS_VERSION
+                        brokk_bifrost_core::analyzer::ruby_facts::RUBY_SOURCE_FACTS_VERSION,
+                        brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Ruby).facts_version,
+                            brokk_bifrost_store::analyzer::store::structural_vocabulary::structural_format_identity(brokk_bifrost_core::analyzer::model::Language::Ruby).witness.as_ref().map(|w| w.as_slice())
                     ],
                     |row| row.get::<_, String>(3),
                 )
@@ -276,7 +319,7 @@ end
             let loads = conn
                 .prepare(&format!(
                     "EXPLAIN QUERY PLAN {}",
-                    brokk_bifrost_ruby_analysis::analyzer::ruby::source_storage::RUBY_LOADS_SQL
+                    brokk_bifrost_ruby_analysis::analyzer::ruby::source_storage::RUBY_IMPORTS_SQL
                 ))
                 .unwrap()
                 .query_map([blob], |row| row.get::<_, String>(3))
@@ -305,16 +348,16 @@ end
     fn ruby_cancelled_and_failed_publications_rollback_family_rows_and_retry() {
         use brokk_bifrost_core::cancellation::CancellationToken;
 
-        use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
+        use brokk_bifrost_store::analyzer::store::PersistBatchTargets;
         use std::sync::Arc;
         let fixture = InlineTestProject::with_language(Language::Ruby)
             .file("main.rb", SOURCE)
             .build();
         let state = Arc::new(parse_state(&RubyAdapter, &fixture.file("main.rb")));
         let oid = oid_for(SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store.current_generation("ruby").unwrap();
-        let prepared = AnalyzerStore::prepare_parsed_blob(
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
             &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
             generation,
             &RubyAdapter,
@@ -323,11 +366,13 @@ end
         .unwrap();
         let cancellation = CancellationToken::default();
         cancellation.cancel();
-        let (outcomes, _) = store.persist_prepared_blobs_with_cancellation(
-            vec![prepared],
-            &cancellation,
-            PersistBatchTargets::PRODUCTION,
-        );
+        let (outcomes, _) = store
+            .persist_prepared_blobs_with_cancellation(
+                vec![prepared],
+                &cancellation,
+                PersistBatchTargets::PRODUCTION,
+            )
+            .unwrap();
         assert!(outcomes[0].error.is_some());
         assert!(store.ruby_source_facts(oid, generation).is_err());
         assert_eq!(
@@ -338,14 +383,14 @@ end
         );
         store
             .conn
-            .execute(|conn| {
+            .execute_fixture(|conn| {
                 conn.execute_batch(
                     "CREATE TRIGGER reject_ruby_completion
             BEFORE UPDATE OF publication_state ON source_fact_manifests
             WHEN NEW.publication_state = 'complete'
             BEGIN SELECT RAISE(ABORT, 'injected Ruby completion failure'); END;",
                 )?;
-                Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
             })
             .unwrap();
         assert!(
@@ -366,12 +411,11 @@ end
         );
         store
             .conn
-            .execute(|conn| {
+            .execute_fixture(|conn| {
                 for table in [
                     "source_fact_manifests",
                     "source_ruby_manifests",
-                    "source_ruby_loads",
-                    "source_ruby_load_constants",
+                    "source_ruby_arenas",
                 ] {
                     let count: i64 =
                         conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -380,7 +424,7 @@ end
                     assert_eq!(count, 0, "partial publication in {table}");
                 }
                 conn.execute_batch("DROP TRIGGER reject_ruby_completion")?;
-                Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
             })
             .unwrap();
         store
@@ -434,7 +478,7 @@ end
             assert_eq!(source_facts.loads.len(), loads);
             let path = fixture.root().join("ruby-dynamic.db");
             let oid = oid_for(source.as_bytes());
-            let store = AnalyzerStore::open_persistent(&path).unwrap();
+            let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
             store
                 .write_parsed_blob(
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby"),
@@ -443,7 +487,7 @@ end
                 )
                 .unwrap();
             drop(store);
-            let store = AnalyzerStore::open_persistent(&path).unwrap();
+            let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
             let facts = store
                 .ruby_source_facts(oid, store.current_generation("ruby").unwrap())
                 .unwrap();

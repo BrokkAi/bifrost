@@ -11,9 +11,7 @@ use brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
-use brokk_bifrost_jvm::kotlin::adapter::{
-    KOTLIN_COGNITIVE_CONFIG, KOTLIN_FILE_EXTENSION, kotlin_extract_call_receiver,
-};
+use brokk_bifrost_jvm::kotlin::adapter::{KOTLIN_COGNITIVE_CONFIG, KOTLIN_FILE_EXTENSION};
 use brokk_bifrost_jvm::kotlin::declarations::parse_kotlin_file;
 use brokk_bifrost_jvm::kotlin::test_detection::kotlin_contains_tests;
 use brokk_bifrost_jvm::queries::KOTLIN_QUERY_DIRECTORY;
@@ -24,6 +22,16 @@ use tree_sitter::Tree;
 pub struct KotlinAdapter;
 
 impl LanguageAdapter for KotlinAdapter {
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        Some(
+            brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer::new(
+                &KOTLIN_SEMANTIC_LOWERER,
+            ),
+        )
+    }
+
     fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
         brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
             literals: &[
@@ -54,10 +62,6 @@ impl LanguageAdapter for KotlinAdapter {
         KOTLIN_FILE_EXTENSION
     }
 
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        kotlin_extract_call_receiver(reference)
-    }
-
     fn contains_tests(
         &self,
         _file: &ProjectFile,
@@ -85,16 +89,6 @@ static KOTLIN_SEMANTIC_LOWERER: super::semantic::KotlinSemanticLowerer =
     super::semantic::KotlinSemanticLowerer;
 
 impl StoreLanguageAdapter for KotlinAdapter {
-    fn parse_time_semantic_lowerer(
-        &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        Some(
-            brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer::new(
-                &KOTLIN_SEMANTIC_LOWERER,
-            ),
-        )
-    }
-
     fn language(&self) -> Language {
         Language::Kotlin
     }

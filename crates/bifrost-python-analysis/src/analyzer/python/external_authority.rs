@@ -10,6 +10,49 @@ use brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite;
 use brokk_bifrost_core::cancellation::CancellationToken;
 use std::sync::Arc;
 
+pub(crate) enum ExternalMemberMutation {
+    Unreplaced,
+    Replaceable,
+    Cancelled,
+}
+
+pub(crate) fn external_member_unreplaced(
+    analyzer: &dyn IAnalyzer,
+    paths: &[&[String]],
+    cancellation: &CancellationToken,
+) -> ExternalMemberMutation {
+    if cancellation.is_cancelled() {
+        return ExternalMemberMutation::Cancelled;
+    }
+    let Some(python) = resolve_analyzer::<crate::analyzer::PythonAnalyzer>(analyzer) else {
+        return ExternalMemberMutation::Replaceable;
+    };
+    for (index, canonical) in paths.iter().enumerate() {
+        if paths[..index].contains(canonical) {
+            continue;
+        }
+        for i in 1..canonical.len() {
+            if cancellation.is_cancelled() {
+                return ExternalMemberMutation::Cancelled;
+            }
+            let module = canonical[..i].join(".");
+            let member = &canonical[i];
+            let unchanged = python.cached_module_member_mutation_free(&module, member, || {
+            brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::python_workspace_module_member_mutation_free(
+                analyzer, &module, member, 200_000, &|| !cancellation.is_cancelled(),
+            )
+        });
+            if cancellation.is_cancelled() {
+                return ExternalMemberMutation::Cancelled;
+            }
+            if !unchanged {
+                return ExternalMemberMutation::Replaceable;
+            }
+        }
+    }
+    ExternalMemberMutation::Unreplaced
+}
+
 pub(crate) trait PythonRuntimeCallProof: Sized {
     fn with_python_runtime_binding(
         self,
@@ -393,7 +436,7 @@ fn environment_binding_fact(
                             let cancellation = CancellationToken::default();
                             let limits = brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default();
                             crate::analyzer::python::runtime_provider::PythonRuntimeProviderContext {
-                                store: &store, publication, workspace_root: analyzer.project().root(), limits: &limits, cancellation: &cancellation,
+                                store: &*store, publication, workspace_root: analyzer.project().root(), tree_backed: analyzer.project().host_external_context().is_some(), limits: &limits, cancellation: &cancellation,
                                 verification: verification.as_deref(),
                             }.checked_environment(checked.provider.environment_id()).ok()
                         });
@@ -490,7 +533,8 @@ enum PythonRuntimeEnvironmentCheck {
     Unselected,
     Checked {
         environment_id: i64,
-        project_config: brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiArtifactDigest,
+        project_config:
+            brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiArtifactDigest,
     },
     Refused {
         environment_id: i64,
@@ -524,19 +568,13 @@ fn resolve_python_runtime_binding_with_environment_in_snapshot(
             return PythonRuntimeBindingAttempt::Unavailable;
         };
 
-        let selected = store.with_python_runtime_acquisition(
-            publication.acquisition_id,
-            &publication.snapshot,
-            |tx| {
-                crate::analyzer::python::runtime_provider::python_runtime_provider_lookup(
-                    tx,
-                    publication.acquisition_id,
-                    &publication.snapshot,
-                    file.rel_path(),
-                    &imported.module.join("."),
-                )
-            },
-        );
+        let selected =
+            brokk_bifrost_analysis::analyzer::store_jvm_python_api::read_python_runtime_acquisition(
+                store.as_ref(),
+                publication.acquisition_id,
+                &publication.snapshot,
+                |tx| tx.python_runtime_provider_lookup(file.rel_path(), &imported.module.join(".")),
+            );
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return PythonRuntimeBindingAttempt::Cancelled;
         }
@@ -562,6 +600,7 @@ fn resolve_python_runtime_binding_with_environment_in_snapshot(
         };
         let selected_evidence =
             brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationEvidence {
+            authored_block: None,
                 language: "python".into(),
                 ecosystem: "python".into(),
                 package: candidate.purl.as_ref().map(|purl| {
@@ -575,7 +614,7 @@ fn resolve_python_runtime_binding_with_environment_in_snapshot(
                 target: None,
                 configuration: None,
                 production_input_digest: None,
-verified_raw_artifacts: (candidate.archive_sha256.clone()).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::PythonSource, &sha256)).collect(),
+verified_raw_artifacts: (candidate.archive_sha256.clone()).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::PythonSource, &sha256)).collect(),
             };
         let fallback_cancellation = CancellationToken::default();
         let verification =
@@ -584,9 +623,10 @@ verified_raw_artifacts: (candidate.archive_sha256.clone()).into_iter().map(|sha2
             brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default();
         let provider_context =
             crate::analyzer::python::runtime_provider::PythonRuntimeProviderContext {
-                store: &store,
+                store: &*store,
                 publication,
                 workspace_root: analyzer.project().root(),
+                tree_backed: analyzer.project().host_external_context().is_some(),
                 limits: &provider_limits,
                 cancellation: cancellation.unwrap_or(&fallback_cancellation),
                 verification: verification.as_deref(),
@@ -782,11 +822,11 @@ pub(crate) fn python_class_symbol_from_binding(
             };
             if declaration.type_kind == TypeKind::Class
                 && portable_symbol == identity.portable_symbol()
-                && brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::validate_identity(
+                && brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::validate_identity(
                     portable_identity,
                 )
                 .is_ok()
-                && brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::native_id(portable_identity)
+                && brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::native_id(portable_identity)
                     == declaration.id
             {
                 matching_declarations.push((shard, declaration));
@@ -921,11 +961,11 @@ pub(crate) fn python_module_value_symbol_from_binding(
                 && member.value_type.is_some()
                 && module_owner
                 && portable_symbol == identity.portable_symbol()
-                && brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::validate_identity(
+                && brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::validate_identity(
                     portable_identity,
                 )
                 .is_ok()
-                && brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::native_id(portable_identity)
+                && brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::native_id(portable_identity)
                     == member.id
             {
                 matching_declarations.push((shard, member));
@@ -1219,8 +1259,9 @@ pub mod native {
     #[derive(Clone, Debug)]
     pub struct PythonExternalEnvironmentContext {
         pub scope: brokk_bifrost_analysis::analyzer::store::python_runtime::PythonRuntimeScopeRow,
-        pub project_config:
-            Option<brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiArtifactDigest>,
+        pub project_config: Option<
+            brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiArtifactDigest,
+        >,
         pub checked: bool,
     }
 
@@ -1273,6 +1314,7 @@ pub mod native {
         GenericModel {
             canonical: Vec<String>,
             symbol: Arc<SemanticModelSymbol>,
+            family: Vec<Arc<SemanticModelSymbol>>,
             kind: PythonExternalIdentityKind,
         },
     }
@@ -1316,10 +1358,24 @@ pub mod native {
                 Self::GenericModel { symbol, .. } => Ok(symbol.clone()),
             }
         }
+
+        /// A generic callable family remains individually attributable even
+        /// when its checked imported route is still an unresolved boundary.
+        pub fn generic_callable_family(&self) -> Option<&[Arc<SemanticModelSymbol>]> {
+            match self {
+                Self::GenericModel {
+                    family,
+                    kind: PythonExternalIdentityKind::Callable,
+                    ..
+                } if family.len() > 1 => Some(family),
+                _ => None,
+            }
+        }
     }
 
     pub enum PythonExternalAuthorityResult {
         Checked(PythonExternalIdentity),
+        Replaced(PythonExternalRefusal),
         Open(PythonExternalRefusal),
         Ambiguous(PythonExternalRefusal),
         Stale(PythonExternalRefusal),
@@ -1414,6 +1470,31 @@ pub mod native {
         ) -> Self {
             self.selected_snapshot = Some(snapshot.clone());
             self
+        }
+
+        pub fn check_selected(
+            &mut self,
+            boundary: &PythonSelectedImportBoundary,
+            path: &[String],
+        ) -> Arc<PythonExternalAuthorityResult> {
+            let answer = self.check(boundary, path);
+            if let PythonExternalAuthorityResult::Checked(identity) = answer.as_ref() {
+                let continuation = if boundary.form == PythonNativeImportForm::Star {
+                    path
+                } else {
+                    &path[1..]
+                };
+                let spelling = imported_spelling(boundary, continuation);
+                match super::external_member_unreplaced(self.analyzer, &[&spelling, identity.canonical()], self.cancellation) {
+                    super::ExternalMemberMutation::Unreplaced => {}
+                    super::ExternalMemberMutation::Cancelled => return Arc::new(PythonExternalAuthorityResult::Cancelled),
+                    super::ExternalMemberMutation::Replaceable => return Arc::new(PythonExternalAuthorityResult::Replaced(self.refusal(
+                        PythonExternalRefusalKind::ProviderIncomplete,
+                        format!("module member {} or {} may be replaced by a workspace write or module escape", spelling.join("."), identity.canonical().join(".")),
+                    ))),
+                }
+            }
+            answer
         }
 
         /// `path` is the full structured attribute chain, including its bound
@@ -1574,6 +1655,18 @@ pub mod native {
             name: &str,
             member: Option<&str>,
         ) -> Option<Arc<SemanticModelSymbol>> {
+            let symbols = self.generic_model_family(name, member)?;
+            let [symbol] = symbols.as_slice() else {
+                return None;
+            };
+            Some(symbol.clone())
+        }
+
+        fn generic_model_family(
+            &self,
+            name: &str,
+            member: Option<&str>,
+        ) -> Option<Vec<Arc<SemanticModelSymbol>>> {
             use brokk_bifrost_analysis::analyzer::semantic::{
                 SemanticLanguage, UnmaterializedExternalTarget,
             };
@@ -1584,14 +1677,33 @@ pub mod native {
             }
             let overlay = self.snapshot.semantic_model_overlay()?;
             let matched = overlay.python_symbols_named(name);
-            let [symbol] = matched.records.as_slice() else {
+            if matches!(
+                matched.disposition,
+                SemanticModelOverlayDisposition::Open(_)
+            ) {
                 return None;
-            };
-            if matched.disposition != SemanticModelOverlayDisposition::Unique
+            }
+            // Name indexes also return declarations whose *terminal* name
+            // matches (for example re.Match.re when looking up module re).
+            // Only a qualified name or explicit alias can answer this route.
+            let records = matched
+                .records
+                .into_iter()
+                .filter(|symbol| {
+                    symbol.qualified_name == name
+                        || symbol.aliases.iter().any(|alias| alias == name)
+                })
+                .collect::<Vec<_>>();
+            let symbol = records.first()?;
+            let one_slot =
+                brokk_bifrost_analysis::analyzer::semantic_model::overlay::runtime_slot_family_id(
+                    &records,
+                )
+                .is_some();
+            if (records.len() != 1 && !one_slot)
                 || symbol.language != "python"
-                || (symbol.qualified_name != name
-                    && !symbol.aliases.iter().any(|alias| alias == name))
                 || symbol.provenance.ambiguous
+                || symbol.composed_identity().ambiguous
                 || symbol.provenance.active_model_set_hash
                     != self.snapshot.active_models().active_model_set_hash()
             {
@@ -1627,7 +1739,7 @@ pub mod native {
             {
                 return None;
             }
-            Some(symbol.clone())
+            Some(records)
         }
 
         fn resolve_generic_model(&self, canonical: &[String]) -> PythonExternalAuthorityResult {
@@ -1644,9 +1756,10 @@ pub mod native {
             else {
                 return refused();
             };
-            let Some(symbol) = self.generic_model_symbol(&canonical.join("."), Some(member)) else {
+            let Some(family) = self.generic_model_family(&canonical.join("."), Some(member)) else {
                 return refused();
             };
+            let symbol = &family[0];
             if symbol.kind == SemanticModelSymbolKind::Class {
                 // A declared class admits its own namespace only for this
                 // selected member, including explicitly authored aliases.
@@ -1666,7 +1779,9 @@ pub mod native {
                 }
             }
             let kind = match symbol.kind {
-                SemanticModelSymbolKind::Function if symbol.callable_family_complete => {
+                SemanticModelSymbolKind::Function
+                    if symbol.callable_family_complete || family.len() > 1 =>
+                {
                     PythonExternalIdentityKind::Callable
                 }
                 SemanticModelSymbolKind::Class => PythonExternalIdentityKind::Class,
@@ -1681,7 +1796,8 @@ pub mod native {
                     .split('.')
                     .map(str::to_owned)
                     .collect(),
-                symbol,
+                symbol: symbol.clone(),
+                family,
                 kind,
             })
         }
@@ -1730,16 +1846,38 @@ pub mod native {
                     return Cancelled;
                 }
                 let module = &canonical[..split];
-                let selection = store.with_python_runtime_acquisition(
-                    publication.acquisition_id, &publication.snapshot, |tx| {
-                        let rows = crate::analyzer::python::runtime_provider::python_runtime_provider_lookup(
-                            tx, publication.acquisition_id, &publication.snapshot, self.file.rel_path(), &module.join("."))?;
-                        let environments = rows.scopes.iter().map(|scope| {
-                            let project_config = brokk_bifrost_analysis::analyzer::store::python_runtime::python_runtime_declared_environment(tx, publication.acquisition_id.get(), scope.environment_id)?.map(|(_, digest)| digest);
-                            Ok(PythonExternalEnvironmentContext { scope: scope.clone(), project_config, checked: false })
-                        }).collect::<Result<Vec<_>, brokk_bifrost_analysis::analyzer::store::StoreError>>()?;
-                        Ok((rows, environments))
-                    });
+                let selection =
+                    brokk_bifrost_analysis::analyzer::store_jvm_python_api::read_python_runtime_acquisition(
+                        store.as_ref(),
+                        publication.acquisition_id,
+                        &publication.snapshot,
+                        |tx| {
+                            let rows = tx.python_runtime_provider_lookup(
+                                self.file.rel_path(),
+                                &module.join("."),
+                            )?;
+                            let environments = rows
+                                .scopes
+                                .iter()
+                                .map(|scope| {
+                                    let project_config = tx
+                                        .python_runtime_declared_environment(
+                                            scope.environment_id,
+                                        )?
+                                        .map(|(_, digest)| digest);
+                                    Ok(PythonExternalEnvironmentContext {
+                                        scope: scope.clone(),
+                                        project_config,
+                                        checked: false,
+                                    })
+                                })
+                                .collect::<Result<
+                                    Vec<_>,
+                                    brokk_bifrost_analysis::analyzer::store::StoreError,
+                                >>()?;
+                            Ok((rows, environments))
+                        },
+                    );
                 if self.cancellation.is_cancelled() {
                     return Cancelled;
                 }

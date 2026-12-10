@@ -30,6 +30,7 @@ use super::results::{
     CodeQueryLexicalScope, CodeQueryRange, CodeQueryResolutionCandidate,
 };
 use super::traversal_memo::{self, TraversalMemo};
+use super::{GapCapture, WorkspaceRelativePath};
 use crate::analyzer::semantic::{ContentIdentity, LengthDelimitedDigest};
 use crate::analyzer::usages::get_definition::trace::HierarchyHopRecord;
 use crate::analyzer::usages::get_definition::{
@@ -102,6 +103,13 @@ type PythonSourceSlot = (
     Arc<super::python_rule_facts::PythonSourceFile>,
 );
 
+type JsTsResolvedValueSlot = (
+    ProjectFile,
+    ContentIdentity,
+    Tree,
+    Arc<brokk_bifrost_js_ts::syntax::JsTsImportBinder>,
+);
+
 /// Callers name content with different identity functions (a facts digest, a
 /// parse-bound identity), so the slot keeps each identity it has seen instead
 /// of one canonical key, split by how far it is trusted.
@@ -131,11 +139,23 @@ type PythonVariableIndexCache = (
     Arc<super::python_variables::PythonVariableIndex>,
 );
 
+type AssignmentBindingIndex = HashMap<(usize, usize), Option<usize>>;
+type AssignmentBindingIndexSlot = (ProjectFile, ContentIdentity, Arc<AssignmentBindingIndex>);
+
+type PhpLocalValueSlot = (
+    ProjectFile,
+    std::sync::Weak<super::super::facts::FileFacts>,
+    Arc<super::local_value::FileLocalValueOracle>,
+);
+
 /// Per-request memo of derived environments plus the diagnostics already
 /// reported, so one file is derived once and one axis gap is reported once.
 #[derive(Default)]
 pub(super) struct EnvironmentTraversalCache {
     pub(super) reporting: EnvironmentReportingState,
+    pub(super) binding_uses_indexes: CaptureScopedMemo<
+        BoundedFileLru<ProjectFile, [Option<Arc<super::row_relations::BindingUsesIndex>>; 2]>,
+    >,
     files: CaptureScopedMemo<BoundedFileLru<ProjectFile, Arc<EnvironmentFileResult>>>,
     python_dynamic_scope_calls: CaptureScopedMemo<HashMap<ProjectFile, Arc<Vec<Range>>>>,
     binding_use_completeness: CaptureScopedMemo<HashMap<BindingKey, bool>>,
@@ -145,6 +165,11 @@ pub(super) struct EnvironmentTraversalCache {
     // than one file.
     python_source: CaptureScopedMemo<Option<PythonSourceSlot>>,
     python_variable_index: CaptureScopedMemo<Option<PythonVariableIndexCache>>,
+    php_local_value: CaptureScopedMemo<Option<PhpLocalValueSlot>>,
+    js_ts_resolved_value: CaptureScopedMemo<Option<JsTsResolvedValueSlot>>,
+    assignment_binding_index: CaptureScopedMemo<Option<AssignmentBindingIndexSlot>>,
+    php_assignment_tree:
+        CaptureScopedMemo<Option<(ProjectFile, ContentIdentity, Arc<tree_sitter::Tree>)>>,
     // One exact target revision, never a workspace-lived proof map.
     python_return_binding_proof: CaptureScopedMemo<
         Option<(
@@ -158,6 +183,20 @@ pub(super) struct EnvironmentTraversalCache {
     /// The request's token, observed by derivations this cache runs itself
     /// (the Python variable index) so they stop at the request's deadline.
     cancellation: Option<CancellationToken>,
+    /// The host's durable build-phase cancellation token for on-demand
+    /// Python resolution preparation inside `callable_signature` receiver
+    /// evidence.
+    build_cancellation: Option<CancellationToken>,
+    language_resolution_outcomes: HashMap<Language, ResolutionEnsureStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResolutionEnsureStatus {
+    Ready,
+    StillPreparing,
+    NotPrepared,
+    Cancelled,
+    Failed,
 }
 
 #[derive(Default)]
@@ -165,6 +204,7 @@ pub(super) struct EnvironmentReportingState {
     // A file-attributed omission cannot stand in for a workspace-wide one.
     reported: HashSet<(ProjectFile, CodeQueryDiagnosticCode, bool)>,
     reported_axes: HashSet<(Language, EnvironmentAxis)>,
+    reported_resolution_unavailable: HashSet<Language>,
 }
 
 /// All source-bearing rows must belong to the exact parsed target. A valid
@@ -227,6 +267,38 @@ fn python_dynamic_scope_calls_from_facts(facts: &super::super::facts::FileFacts)
 }
 
 impl EnvironmentTraversalCache {
+    /// Request-local single-file syntax memo, keyed by the exact facts revision.
+    pub(super) fn js_ts_resolved_value_syntax(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        content: ContentIdentity,
+        source: &str,
+    ) -> Option<(Tree, Arc<brokk_bifrost_js_ts::syntax::JsTsImportBinder>)> {
+        if let Some(hit) = self
+            .js_ts_resolved_value
+            .read(&memo_attribution(analyzer), |slot| {
+                slot.as_ref()
+                    .filter(|(cached_file, cached_content, _, _)| {
+                        cached_file == file && *cached_content == content
+                    })
+                    .map(|(_, _, tree, imports)| (tree.clone(), Arc::clone(imports)))
+            })
+        {
+            return Some(hit);
+        }
+        let tree = super::parse_tree_for_language(file, Language::TypeScript, source)
+            .filter(|tree| !tree.root_node().has_error())?;
+        let imports = Arc::new(brokk_bifrost_js_ts::syntax::compute_import_binder(
+            source, &tree,
+        ));
+        self.js_ts_resolved_value
+            .read_mut(&memo_attribution(analyzer), |slot| {
+                *slot = Some((file.clone(), content, tree.clone(), Arc::clone(&imports)))
+            });
+        Some((tree, imports))
+    }
+
     /// Qualify the target procedure's snapshot independently of file-only
     /// environment/dynamic-call caches. Missing facts are not an empty proof.
     pub(super) fn python_return_binding_proof_for(
@@ -313,6 +385,9 @@ impl EnvironmentTraversalCache {
         lines: super::python_rule_facts::SourceLines<'_>,
         environment: &EnvironmentFileResult,
     ) -> Option<Arc<super::python_variables::PythonVariableIndex>> {
+        if environment.imports_unavailable() {
+            return None;
+        }
         if let Some((cached_file, cached_content, index)) = self
             .python_variable_index
             .read(&memo_attribution(analyzer), Clone::clone)
@@ -346,6 +421,50 @@ impl EnvironmentTraversalCache {
                 *cached = Some((file.clone(), content_identity, Arc::clone(&index)))
             });
         Some(index)
+    }
+
+    pub(super) fn php_local_value_oracle_for(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        facts: &Arc<super::super::facts::FileFacts>,
+        admit_work: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Option<Arc<super::local_value::FileLocalValueOracle>> {
+        if crate::cancellation::optional_is_cancelled(self.cancellation.as_ref()) {
+            return None;
+        }
+        // IDs address this precise fact allocation, not just identical source.
+        if let Some((cached_file, cached_facts, oracle)) = self
+            .php_local_value
+            .read(&memo_attribution(analyzer), Clone::clone)
+            && &cached_file == file
+            && cached_facts
+                .upgrade()
+                .is_some_and(|cached| Arc::ptr_eq(&cached, facts))
+        {
+            return Some(oracle);
+        }
+        // Parsing, indexing and syntax walks are whole-file work. Admit the
+        // existing structural work-item measure before doing any of them.
+        if !admit_work(facts.work_item_count(), facts.source().len()) {
+            return None;
+        }
+        let tree = crate::analyzer::usages::get_definition::parse_tree_for_language(
+            file,
+            Language::Php,
+            facts.source(),
+        )?;
+        let oracle = Arc::new(super::local_value::php_local_value_oracle(
+            tree.root_node(),
+            facts.source(),
+            facts,
+            self.cancellation.as_ref(),
+        )?);
+        self.php_local_value
+            .read_mut(&memo_attribution(analyzer), |cached| {
+                *cached = Some((file.clone(), Arc::downgrade(facts), Arc::clone(&oracle)));
+            });
+        Some(oracle)
     }
 
     /// The request's shared text, line table and tree for `file`, read from
@@ -559,6 +678,108 @@ impl EnvironmentTraversalCache {
         }
     }
 
+    /// Observe the host's build-phase cancellation token for on-demand
+    /// preparation triggered by query-time receiver evidence.
+    pub(super) fn with_build_cancellation(
+        self,
+        build_cancellation: Option<&CancellationToken>,
+    ) -> Self {
+        Self {
+            build_cancellation: build_cancellation.cloned(),
+            ..self
+        }
+    }
+
+    /// Prepare Python resolution at most once per query when Python class
+    /// method receiver evidence actually needs native hierarchy or definition
+    /// lookups.
+    pub(super) fn ensure_language_resolution(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        language: Language,
+        wait_cancellation: Option<&CancellationToken>,
+    ) -> ResolutionEnsureStatus {
+        if let Some(&status) = self.language_resolution_outcomes.get(&language) {
+            return status;
+        }
+        let build = self.build_cancellation.clone().unwrap_or_default();
+        let wait = wait_cancellation
+            .or(self.cancellation.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        let status =
+            match analyzer.ensure_resolution_for_languages_for_tool(&[language], &build, &wait) {
+                Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)) => {
+                    ResolutionEnsureStatus::Ready
+                }
+                Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::StillPreparing {
+                    ..
+                }) => ResolutionEnsureStatus::StillPreparing,
+                Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared {
+                    ..
+                }) => ResolutionEnsureStatus::NotPrepared,
+                Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => {
+                    ResolutionEnsureStatus::Cancelled
+                }
+                Err(_) => ResolutionEnsureStatus::Failed,
+            };
+        self.language_resolution_outcomes.insert(language, status);
+        status
+    }
+
+    pub(super) fn report_resolution_unavailable(
+        &mut self,
+        diagnostics: &mut Vec<CodeQueryDiagnostic>,
+        language: Language,
+        status: ResolutionEnsureStatus,
+        cancellation: Option<&CancellationToken>,
+    ) {
+        if cancellation.is_some_and(CancellationToken::is_cancelled)
+            || !self
+                .reporting
+                .reported_resolution_unavailable
+                .insert(language)
+        {
+            return;
+        }
+        let reason = match status {
+            ResolutionEnsureStatus::StillPreparing => "is still being prepared",
+            ResolutionEnsureStatus::NotPrepared => "is not prepared for this snapshot",
+            ResolutionEnsureStatus::Cancelled => "preparation was cancelled",
+            ResolutionEnsureStatus::Failed => "preparation failed",
+            ResolutionEnsureStatus::Ready => unreachable!(),
+        };
+        diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: super::DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
+            has_non_utf8_refusal: false,
+            refusal_sites: Default::default(),
+            call_relation_facts: None,
+            undecided_call_sites: Default::default(),
+            uses_omissions: Vec::new(),
+            incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
+                brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
+            ),
+            related: Vec::new(),
+            source: None,
+            code: CodeQueryDiagnosticCode::SemanticProviderFailed,
+            impact: CodeQueryDiagnosticImpact::Incomplete,
+            branch: Vec::new(),
+            language: language.config_label(),
+            message: brokk_bifrost_core::bounded_prose!(
+                "{} resolution {}",
+                language.config_label(),
+                reason
+            ),
+            exhausted_roots: Vec::new(),
+            withheld_rows_path: None,
+            step_index: None,
+            step_op: None,
+            no_rows_reason: None,
+            cause_codes: Vec::new(),
+        }));
+    }
+
     /// A parallel seed branch gets fresh diagnostic suppression and local
     /// lookups while retaining the parent query's immutable shared products.
     pub(super) fn fork_empty(&self) -> Self {
@@ -566,6 +787,8 @@ impl EnvironmentTraversalCache {
             shared: self.shared.clone(),
             select_joined_scopes: self.select_joined_scopes,
             cancellation: self.cancellation.clone(),
+            build_cancellation: self.build_cancellation.clone(),
+            language_resolution_outcomes: self.language_resolution_outcomes.clone(),
             ..Self::default()
         }
     }
@@ -699,6 +922,69 @@ impl EnvironmentTraversalCache {
         }
     }
 
+    /// Index the exact binder spans for one file revision; duplicates stay ambiguous.
+    pub(super) fn assignment_binding_index_for(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        content: ContentIdentity,
+        environment: &EnvironmentFileResult,
+    ) -> Arc<AssignmentBindingIndex> {
+        if let Some((cached_file, cached_content, index)) = self
+            .assignment_binding_index
+            .read(&memo_attribution(analyzer), Clone::clone)
+            && &cached_file == file
+            && cached_content == content
+        {
+            return index;
+        }
+        let mut index = HashMap::default();
+        for (i, binding) in environment.bindings.iter().enumerate() {
+            if binding.content_identity == content {
+                index
+                    .entry((binding.range.start_byte, binding.range.end_byte))
+                    .and_modify(|value| *value = None)
+                    .or_insert(Some(i));
+            }
+        }
+        let index = Arc::new(index);
+        self.assignment_binding_index
+            .read_mut(&memo_attribution(analyzer), |cached| {
+                *cached = Some((file.clone(), content, Arc::clone(&index)));
+            });
+        index
+    }
+
+    /// One exact PHP source tree, shared by assignment rows in this file window.
+    pub(super) fn php_assignment_tree_for(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        procedure: &super::semantic::SemanticProcedureValue,
+    ) -> Option<Arc<tree_sitter::Tree>> {
+        let file = procedure.file();
+        let content = procedure.handle.artifact().key().revision().content();
+        if let Some((cached_file, cached_content, tree)) = self
+            .php_assignment_tree
+            .read(&memo_attribution(analyzer), Clone::clone)
+            && &cached_file == file
+            && cached_content == content
+        {
+            return Some(tree);
+        }
+        let tree = Arc::new(
+            crate::analyzer::usages::get_definition::parse_tree_for_language(
+                file,
+                Language::Php,
+                procedure.source_text(),
+            )?,
+        );
+        self.php_assignment_tree
+            .read_mut(&memo_attribution(analyzer), |cached| {
+                *cached = Some((file.clone(), content, Arc::clone(&tree)));
+            });
+        Some(tree)
+    }
+
     /// Derive (or replay) one file's lexical environment.
     ///
     /// `environment_for_file` takes no cancellation token because it resolves
@@ -812,6 +1098,9 @@ impl EnvironmentTraversalCache {
             let (value, built) =
                 traversal_memo::derive(&shared.traced, analyzer, file.clone(), build, |value| {
                     value.completeness.is_complete()
+                        && value.rows.iter().all(|row| {
+                            super::pipeline::occurrence_target_execution_cause(row).is_none()
+                        })
                 })
                 .ok()?;
             if built {
@@ -898,6 +1187,7 @@ impl EnvironmentTraversalCache {
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                     incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -907,7 +1197,7 @@ impl EnvironmentTraversalCache {
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: language.config_label(),
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "structural adapter for {} does not support lexical environment axis(es): {}",
                         language.config_label(),
                         axis.label()
@@ -933,21 +1223,45 @@ impl EnvironmentTraversalCache {
             {
                 continue;
             }
+            GapCapture::record_gap_site(
+                code,
+                WorkspaceRelativePath::try_from_path(file.rel_path())
+                    .ok()
+                    .and_then(|path| {
+                        super::GapSite::site(
+                            path,
+                            None,
+                            &format!("Lexical environment is incomplete for {}", axis.label()),
+                        )
+                    }),
+            );
+            let incompleteness = environment_incompleteness(reasons);
+            // Scopes and binding intervals are file-owned only on the
+            // caller's explicitly local path. Budget and provider stops do
+            // not certify that all missing rows belong to this file.
+            let _proof = (code == CodeQueryDiagnosticCode::EnvironmentDerivationIncomplete
+                && incompleteness == brokk_bifrost_rql::Incompleteness::Content)
+                .then_some(withheld_rows_path.as_deref())
+                .flatten()
+                .map(|path| {
+                    GapCapture::local_diagnostic_proof(code, WorkspaceRelativePath::new(path).ok())
+                });
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                 origin_paths: super::DiagnosticOriginPaths::single_file(file),
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
-                incompleteness: environment_incompleteness(reasons),
+                incompleteness,
                 related: Vec::new(),
                 source: None,
                 code,
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: language.config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "{} has an incomplete lexical environment ({}); its {} rows are not the whole set",
                     super::rel_path_string(file),
                     reasons
@@ -986,6 +1300,7 @@ impl EnvironmentTraversalCache {
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
             incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
@@ -995,7 +1310,7 @@ impl EnvironmentTraversalCache {
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
             language: language.config_label(),
-            message: format!(
+            message: brokk_bifrost_core::bounded_prose!(
                 "resolver for {} records only selected candidates ({}); an absent rejection row says nothing",
                 language.config_label(),
                 trace.completeness.label()
@@ -1032,7 +1347,8 @@ fn environment_incompleteness(
                 | EnvironmentIncompleteReason::FactsUnavailable
                 | EnvironmentIncompleteReason::SyntaxUnavailable
                 | EnvironmentIncompleteReason::BindingActivationUnknown
-                | EnvironmentIncompleteReason::ImportTargetUnstructured => {
+                | EnvironmentIncompleteReason::ImportTargetUnstructured
+                | EnvironmentIncompleteReason::ImportsUnavailable => {
                     Incompleteness::Operational(DiagnosticExecutionCause::Provider)
                 }
             };
@@ -1060,6 +1376,7 @@ fn incomplete_reason_label(reason: &EnvironmentIncompleteReason) -> String {
         EnvironmentIncompleteReason::BindingIdentityUnknown => {
             "a binder identity could not be proven"
         }
+        EnvironmentIncompleteReason::ImportsUnavailable => "import facts unavailable",
         EnvironmentIncompleteReason::ImportTargetUnstructured => {
             "an import records no structured target"
         }

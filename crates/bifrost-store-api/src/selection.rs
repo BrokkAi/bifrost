@@ -379,7 +379,7 @@ pub enum SelectedResolutionLocated<T> {
 #[doc(hidden)]
 pub enum ReferenceInventoryCompleteness {
     Certified,
-    Incomplete(ResolutionCompletion),
+    Incomplete(ResolutionCompletion, Vec<crate::resolution::FrozenReason>),
     Unavailable,
 }
 
@@ -388,7 +388,7 @@ pub enum ReferenceInventoryCompleteness {
 #[derive(Clone)]
 pub enum SelectedTypeOwner {
     Source(brokk_bifrost_core::analyzer::model::CodeUnit),
-    Model(brokk_bifrost_semantic::analyzer::semantic_model::ModelSymbolRef),
+    Model(brokk_bifrost_semantic_api::analyzer::semantic_model::ModelSymbolRef),
     Intrinsic(crate::resolution::universe::UniverseEntry),
     ExternalPath(Vec<String>),
 }
@@ -396,4 +396,119 @@ pub enum SelectedTypeOwner {
 pub struct BinaryOperationTypeProof {
     pub value: Option<crate::resolution::ResolutionSlotValue>,
     pub completion: crate::resolution::ResolutionCompletion,
+}
+
+/// One selected language's exact workspace snapshot and expected mount counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SelectedResolutionLanguageState {
+    storage_language: String,
+    semantic_language: brokk_bifrost_core::analyzer::Language,
+    workspace_id: String,
+    #[doc(hidden)]
+    pub generation: i64,
+    #[doc(hidden)]
+    pub revision: i64,
+    #[doc(hidden)]
+    pub expected_base_mount_count: usize,
+    #[doc(hidden)]
+    pub masked_base_mount_count: usize,
+    #[doc(hidden)]
+    pub expected_unmasked_mount_count: usize,
+}
+
+impl SelectedResolutionLanguageState {
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        storage_language: String,
+        semantic_language: brokk_bifrost_core::analyzer::Language,
+        workspace_id: String,
+        generation: i64,
+        revision: i64,
+        expected_base_mount_count: usize,
+        masked_base_mount_count: usize,
+        expected_unmasked_mount_count: usize,
+    ) -> Self {
+        Self {
+            storage_language,
+            semantic_language,
+            workspace_id,
+            generation,
+            revision,
+            expected_base_mount_count,
+            masked_base_mount_count,
+            expected_unmasked_mount_count,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn storage_language(&self) -> &str {
+        &self.storage_language
+    }
+
+    #[doc(hidden)]
+    pub const fn semantic_language(&self) -> brokk_bifrost_core::analyzer::Language {
+        self.semantic_language
+    }
+
+    /// The exact workspace snapshot this language is selected at.
+    #[doc(hidden)]
+    pub fn snapshot_id(&self) -> crate::snapshot::WorkspaceSnapshotId {
+        crate::snapshot::WorkspaceSnapshotId {
+            workspace_id: crate::snapshot::WorkspaceId(self.workspace_id.clone()),
+            lang: self.storage_language.clone(),
+            generation: crate::snapshot::GenerationId::from_persisted(self.generation),
+            revision: self.revision,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
+    #[doc(hidden)]
+    pub const fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    #[doc(hidden)]
+    pub const fn revision(&self) -> i64 {
+        self.revision
+    }
+
+    #[doc(hidden)]
+    pub const fn expected_base_mount_count(&self) -> usize {
+        self.expected_base_mount_count
+    }
+
+    #[doc(hidden)]
+    pub const fn masked_base_mount_count(&self) -> usize {
+        self.masked_base_mount_count
+    }
+
+    #[doc(hidden)]
+    pub const fn expected_unmasked_mount_count(&self) -> usize {
+        self.expected_unmasked_mount_count
+    }
+}
+
+/// Source-content evidence for one overlay or stage host, kept in replay recipes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedContentComparison {
+    pub path: Option<String>,
+    pub main_oid: Option<String>,
+    pub selected_oid: Option<String>,
+    pub removed: bool,
+}
+
+impl SelectedContentComparison {
+    pub fn unchanged(&self) -> bool {
+        !self.removed
+            && self.path.is_some()
+            && self.main_oid.as_ref().is_some_and(|oid| {
+                self.selected_oid.as_ref() == Some(oid) && Oid::from_str(oid).is_ok()
+            })
+    }
 }

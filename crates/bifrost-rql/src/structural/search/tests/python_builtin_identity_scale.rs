@@ -100,11 +100,11 @@ fn builtin_identity_walks_module_initialization_once_per_batch() {
             &builtin_query(limit),
         )
     };
-    let baseline = run(brokk_bifrost_rql::MAX_LIMIT);
+    let baseline = run(1000);
     let walk = one_walk(&workspace, &file, &source, take_visited);
     assert!(walk > 30, "one walk visits every reference: {walk}");
 
-    let result = run(brokk_bifrost_rql::MAX_LIMIT);
+    let result = run(1000);
     let rows = result.results.len();
     assert!(
         rows >= 30 * 4,
@@ -142,7 +142,7 @@ fn builtin_identity_walks_module_initialization_once_per_batch() {
     );
 
     // The walks are kept for their own request only.
-    run(brokk_bifrost_rql::MAX_LIMIT);
+    run(1000);
     assert_eq!(
         take_visited(),
         walk * walks,
@@ -167,7 +167,7 @@ fn budget_stopped_initialization_walk_is_not_shared() {
         execute_workspace(
             &workspace,
             &brokk_bifrost_flow::FlowWorkspaceState::default(),
-            &builtin_query(brokk_bifrost_rql::MAX_LIMIT),
+            &builtin_query(1000),
         )
     };
     run();
@@ -200,7 +200,7 @@ fn builtin_identity_past_its_deadline_fails_closed() {
     let source = builtin_module(6);
     let (project, workspace) = inline_project::python_workspace(&[("generated.py", &source)]);
     let file = project.file("generated.py");
-    let query = builtin_query(brokk_bifrost_rql::MAX_LIMIT);
+    let query = builtin_query(1000);
     let run = |token: &CancellationToken| {
         let response = execute_workspace_request_with_cancellation(
             &workspace,

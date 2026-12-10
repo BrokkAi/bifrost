@@ -1,38 +1,6 @@
 //! Exercise the library without cfg(test), including the process-local override.
 
-use brokk_bifrost_core::cache_db::{open_unified_connection, seal_validates};
-
-#[test]
-fn production_writer_seals_with_registered_validation() {
-    let dir = tempfile::tempdir().unwrap();
-    let conn = open_unified_connection(&dir.path().join("seal.db")).unwrap();
-    conn.execute_batch(
-        "INSERT INTO blobs(id, blob_oid, lang, generation)
-           VALUES(64, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'go', 0);
-         INSERT INTO resolution_fragment_interiors(
-           blob_id, lang, semantic_language, producer_epoch, interior_digest,
-           expected_semantic_site_count, logical_rows, payload_bytes, publication_state
-         ) VALUES(64, 'go', 'go', 'seal-test', zeroblob(32), 0, 1, 0, 'building');",
-    )
-    .unwrap();
-    assert_eq!(
-        conn.execute(
-            "UPDATE resolution_fragment_interiors SET publication_state = 'complete'
-             WHERE blob_id = 64",
-            [],
-        )
-        .unwrap(),
-        1,
-    );
-    for blob_id in [1, 63, 64, 65, 128] {
-        let sql: bool = conn
-            .query_row("SELECT bifrost_seal_validates(?1)", [blob_id], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(sql, seal_validates(blob_id));
-    }
-}
+use brokk_bifrost_core::cache_db::seal_validates;
 
 #[test]
 fn production_seal_validation_override() {

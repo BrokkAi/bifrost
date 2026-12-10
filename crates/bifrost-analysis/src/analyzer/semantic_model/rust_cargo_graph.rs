@@ -399,7 +399,7 @@ impl RustSelectedCargoGraph {
                 .saturating_add(
                     evidence.production_input_digest.as_ref().map_or(0, String::capacity)
                         + evidence.verified_raw_artifacts.iter().filter_map(|slot| slot.module.as_ref()).map(String::capacity).sum::<usize>()
-                        + evidence.verified_raw_artifacts.capacity() * std::mem::size_of::<brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact>(),
+                        + evidence.verified_raw_artifacts.capacity() * std::mem::size_of::<brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact>(),
                 )
                 .saturating_add(id.package_id.0.capacity())
                 .saturating_add(id.configuration.as_ref().map_or(0, String::capacity))
@@ -459,6 +459,7 @@ fn evidence_graph_key(
     let mut key = evidence.clone();
     // Preparation adds the generated pack's input digest after Cargo discovery.
     // Every other component of the discovery row remains the exact lookup identity.
+    key.authored_block = None;
     key.production_input_digest = None;
     key.verified_raw_artifacts.clear();
     key
@@ -470,6 +471,7 @@ mod tests {
 
     fn evidence() -> SemanticModelActivationEvidence {
         SemanticModelActivationEvidence {
+            authored_block: None,
             language: "rust".into(),
             ecosystem: "cargo".into(),
             package: None,
@@ -531,6 +533,30 @@ mod tests {
             graph.validate_evidence(&[]),
             Err(CargoGraphError::OrphanEvidence)
         );
+    }
+
+    #[test]
+    fn activation_block_does_not_orphan_cargo_graph_evidence() {
+        let row = evidence();
+        let mut graph = RustSelectedCargoGraph::from_cargo_resolve(CargoResolveView::from_rows(
+            vec![CargoSelectedPackage {
+                evidence: row.clone(),
+                package_id: CargoPackageId("one".into()),
+                artifact: tuple(),
+            }],
+            Vec::new(),
+        ))
+        .unwrap();
+        let mut blocked = row;
+        blocked.authored_block = Some(brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::AuthoredActivationBlock::ambiguous_locked_versions(vec!["1.0.0".to_owned(), "2.0.0".to_owned()]));
+        assert!(
+            graph
+                .validate_evidence(std::slice::from_ref(&blocked))
+                .is_ok()
+        );
+        assert!(graph.package_for_evidence(&blocked).is_some());
+        graph.retain_evidence(std::slice::from_ref(&blocked));
+        assert!(graph.package_for_evidence(&blocked).is_some());
     }
 
     #[test]
@@ -859,6 +885,186 @@ mod tests {
                 .iter()
                 .all(|caller| caller.ends_with("rust/dependency_discovery.rs")),
             "{callers:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod macro_effect_lookup_tests {
+    use super::*;
+    use crate::analyzer::semantic_model::SCHEMA_FEATURE_MACRO_EFFECTS;
+    use crate::analyzer::semantic_model::macro_effects::{MacroEffectLookup, lookup};
+    use crate::analyzer::semantic_model::{
+        CargoResolveView, CargoSelectedPackage, CatalogCoordinate, CatalogPackSourceKind,
+        CompilerOptions, RustCargoArtifactTuple, SemanticModelActivationEvidence, SourceFormat,
+        compile_source, runtime,
+    };
+    use std::sync::Arc;
+
+    fn evidence(version: &str) -> SemanticModelActivationEvidence {
+        SemanticModelActivationEvidence {
+            authored_block: None,
+            language: "rust".into(),
+            ecosystem: "cargo".into(),
+            package: Some(CatalogCoordinate {
+                name: "demo".into(),
+                version: Some(version.parse().unwrap()),
+            }),
+            module: None,
+            toolchain: None,
+            target: None,
+            configuration: None,
+            production_input_digest: None,
+            verified_raw_artifacts: vec![],
+        }
+    }
+
+    #[test]
+    fn lookup_keeps_versions_distinct_and_never_claims_unproved_source() {
+        let source = serde_json::json!({
+            "schema_version": SCHEMA_FEATURE_MACRO_EFFECTS,
+            "pack_id":"test.effects", "version":"1.0.0", "producer":{"name":"test","version":"1.0.0"},
+            "language":"rust", "ecosystem":"cargo", "compatibility":{"toolchains":[]}, "provenance":{"source":"test-only"},
+            "license":"MIT", "completeness":"partial", "safety":{"generated_code_only":false,"review_required":false},
+            "shards":[{"id":"effects", "activation":[{"package":{"name":"demo","version":"=1.0.0"}},{"package":{"name":"demo","version":"=1.1.0"}}],
+                "payload":{"kind":"declaration_facts","types":[],"members":[],"relations":[]},
+                "macro_effects":[{"exported_path":["fail"],"library_name":"demo","source":{"kind":"crates_io"},"cfg":{"kind":"all_outcomes"},
+                    "arms":[{"kind":"unsupported","syntax":"catch_all"}]}]}]
+        });
+        let compiled = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let evidence = [evidence("1.0.0"), evidence("1.1.0")];
+        let snapshot = runtime::test_snapshot_from_compiled_pack_with_evidences(
+            compiled,
+            evidence.to_vec(),
+            CatalogPackSourceKind::Installed,
+        );
+        let rows = evidence
+            .iter()
+            .enumerate()
+            .map(|(i, evidence)| CargoSelectedPackage {
+                evidence: evidence.clone(),
+                package_id: CargoPackageId(format!("id-{i}")),
+                artifact: RustCargoArtifactTuple {
+                    version: evidence
+                        .package
+                        .as_ref()
+                        .unwrap()
+                        .version
+                        .as_ref()
+                        .unwrap()
+                        .to_string(),
+                    resolved_features: vec![],
+                    artifact_features: vec![],
+                    target: "test".into(),
+                    toolchain: "test".into(),
+                    format_version: 1,
+                    sha256: "artifact-hash".into(),
+                    exact: true,
+                },
+            })
+            .collect();
+        let graph =
+            RustSelectedCargoGraph::from_cargo_resolve(CargoResolveView::from_rows(rows, vec![]))
+                .unwrap();
+        let path = vec!["fail".to_owned()];
+        for id in ["id-0", "id-1"] {
+            assert_eq!(
+                lookup(
+                    snapshot.active_models(),
+                    Some(&graph),
+                    &CargoPackageId(id.into()),
+                    &path
+                ),
+                MacroEffectLookup::Unavailable
+            );
+        }
+        assert_eq!(
+            lookup(
+                snapshot.active_models(),
+                Some(&graph),
+                &CargoPackageId("id-0".into()),
+                &["other".into()]
+            ),
+            MacroEffectLookup::Missing
+        );
+        assert_eq!(
+            lookup(
+                snapshot.active_models(),
+                Some(&graph),
+                &CargoPackageId("unknown".into()),
+                &path
+            ),
+            MacroEffectLookup::Unavailable
+        );
+        assert_eq!(
+            lookup(
+                snapshot.active_models(),
+                None,
+                &CargoPackageId("id-0".into()),
+                &path
+            ),
+            MacroEffectLookup::Unavailable
+        );
+        let shard = &snapshot.active_models().shards[0];
+        let row_backed = Arc::new(
+            crate::analyzer::store::active_models::ActiveSemanticModelShard {
+                metadata: shard.metadata.clone(),
+                decoded: None,
+            },
+        );
+        let active = runtime::resolved_active_models_fixture("row-backed", vec![row_backed]);
+        assert_eq!(
+            lookup(
+                &active,
+                Some(&graph),
+                &CargoPackageId("id-0".into()),
+                &["other".into()]
+            ),
+            MacroEffectLookup::Unavailable
+        );
+    }
+
+    #[test]
+    fn macro_effect_claims_change_the_active_model_set_hash() {
+        let source = serde_json::json!({
+            "schema_version": SCHEMA_FEATURE_MACRO_EFFECTS,
+            "pack_id":"test.effects", "version":"1.0.0", "producer":{"name":"test","version":"1.0.0"},
+            "language":"rust", "ecosystem":"cargo", "compatibility":{"toolchains":[]}, "provenance":{"source":"test-only"},
+            "license":"MIT", "completeness":"partial", "safety":{"generated_code_only":false,"review_required":false},
+            "shards":[{"id":"effects", "activation":[{"package":{"name":"demo","version":"=1.0.0"}}],
+                "payload":{"kind":"declaration_facts","types":[],"members":[],"relations":[]},
+                "macro_effects":[{"exported_path":["fail"],"library_name":"demo","source":{"kind":"crates_io"},"cfg":{"kind":"all_outcomes"},
+                    "arms":[{"kind":"unsupported","syntax":"catch_all"}]}]}]
+        });
+        let compile = |value: &serde_json::Value| {
+            compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(value).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap()
+        };
+        let mut changed = source.clone();
+        changed["shards"][0]["macro_effects"][0]["library_name"] = serde_json::json!("demo_other");
+        let evidence = evidence("1.0.0");
+        let first = runtime::test_snapshot_from_compiled_pack(
+            compile(&source),
+            evidence.clone(),
+            CatalogPackSourceKind::Installed,
+        );
+        let second = runtime::test_snapshot_from_compiled_pack(
+            compile(&changed),
+            evidence,
+            CatalogPackSourceKind::Installed,
+        );
+        assert_ne!(
+            first.active_models().active_model_set_hash(),
+            second.active_models().active_model_set_hash()
         );
     }
 }

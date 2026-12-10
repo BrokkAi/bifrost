@@ -5,10 +5,11 @@
 //! `PythonAnalyzer` in `analyzer/python/imports.rs`.
 
 use crate::bindings::python_direct_scope_bindings_bounded;
-use crate::declarations::{parse_python_tree, py_node_text, python_module_name};
+use crate::declarations::{parse_python_tree, py_node_text};
 use crate::graph_support::{
-    PythonSource, import_binder_from_imports, public_declarations_in_module,
-    resolve_module_code_unit, resolve_module_code_units_batch,
+    PythonImportRoots, PythonSource, UncachedImportRoots, import_binder_from_imports_with_roots,
+    resolve_module_code_unit, resolve_module_code_unit_with_roots,
+    resolve_module_code_units_batch_with_roots,
 };
 use crate::runtime_values::enclosing_execution_context;
 use crate::syntax::python_static_attribute_path;
@@ -93,9 +94,63 @@ pub fn python_local_module_alias_path_before<E, C>(
     local_name: &str,
     source: &str,
     context: &mut C,
+    imported_module_path: impl FnMut(Node<'_>, &mut C) -> Result<Option<Box<[Box<str>]>>, E>,
+    charge_step: impl FnMut(&mut C) -> Result<(), E>,
+) -> Result<Option<Box<[Box<str>]>>, E> {
+    python_local_module_alias_path_before_impl(
+        reference,
+        local_name,
+        source,
+        context,
+        imported_module_path,
+        None::<fn(Node<'_>) -> bool>,
+        charge_step,
+    )
+}
+
+/// When supplied, the filter admits each source, target and reference name.
+/// Rejected paths never enter the authored-name map. With no filter, the
+/// authored-name tracker incurs no filtering work.
+pub fn python_local_module_alias_path_before_filtered<'tree, E, C>(
+    reference: Node<'tree>,
+    local_name: &str,
+    source: &str,
+    context: &mut C,
+    imported_module_path: impl FnMut(Node<'_>, &mut C) -> Result<Option<Box<[Box<str>]>>, E>,
+    admit_name: Option<impl FnMut(Node<'tree>) -> bool>,
+    charge_step: impl FnMut(&mut C) -> Result<(), E>,
+) -> Result<Option<Box<[Box<str>]>>, E> {
+    python_local_module_alias_path_before_impl(
+        reference,
+        local_name,
+        source,
+        context,
+        imported_module_path,
+        admit_name,
+        charge_step,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn python_local_module_alias_path_before_impl<'tree, E, C>(
+    reference: Node<'tree>,
+    local_name: &str,
+    source: &str,
+    context: &mut C,
     mut imported_module_path: impl FnMut(Node<'_>, &mut C) -> Result<Option<Box<[Box<str>]>>, E>,
+    mut admit_name: Option<impl FnMut(Node<'tree>) -> bool>,
     mut charge_step: impl FnMut(&mut C) -> Result<(), E>,
 ) -> Result<Option<Box<[Box<str>]>>, E> {
+    if let Some(admit_name) = admit_name.as_mut()
+        && let Some(path) = python_static_attribute_path(reference)
+    {
+        for segment in path {
+            charge_step(context)?;
+            if !admit_name(segment) {
+                return Ok(None);
+            }
+        }
+    }
     let mut current = reference;
     let suite = loop {
         let Some(parent) = current.parent() else {
@@ -138,13 +193,23 @@ pub fn python_local_module_alias_path_before<E, C>(
                             &aliases,
                             context,
                             &mut imported_module_path,
+                            &mut admit_name,
+                            &mut charge_step,
                         )
                     })
                     .transpose()?
                     .flatten();
                 for target in targets {
+                    let admitted = if let Some(admit_name) = admit_name.as_mut() {
+                        charge_step(context)?;
+                        admit_name(target)
+                    } else {
+                        true
+                    };
                     let name = node_source_text(target, source);
-                    if let Some(module_path) = module_path.as_ref() {
+                    if let Some(module_path) = module_path.as_ref()
+                        && admitted
+                    {
                         aliases.insert(name.into(), module_path.clone());
                     } else {
                         aliases.remove(name);
@@ -198,26 +263,37 @@ pub fn python_local_module_alias_path_before<E, C>(
     Ok(aliases.get(local_name).cloned())
 }
 
-fn python_module_alias_expression_path<E, C>(
-    expression: Node<'_>,
+fn python_module_alias_expression_path<'tree, E, C>(
+    expression: Node<'tree>,
     source: &str,
     aliases: &HashMap<Box<str>, Box<[Box<str>]>>,
     context: &mut C,
     imported_module_path: &mut impl FnMut(Node<'_>, &mut C) -> Result<Option<Box<[Box<str>]>>, E>,
+    admit_name: &mut Option<impl FnMut(Node<'tree>) -> bool>,
+    charge_step: &mut impl FnMut(&mut C) -> Result<(), E>,
 ) -> Result<Option<Box<[Box<str>]>>, E> {
-    if let Some(path) = python_static_attribute_path(expression)
-        && let Some(name) = path
+    if let Some(path) = python_static_attribute_path(expression) {
+        if let Some(admit_name) = admit_name.as_mut() {
+            for segment in &path {
+                charge_step(context)?;
+                if !admit_name(*segment) {
+                    return Ok(None);
+                }
+            }
+        }
+        if let Some(name) = path
             .first()
             .map(|segment| node_source_text(*segment, source))
-        && let Some(module_path) = aliases.get(name)
-    {
-        let mut canonical = module_path.to_vec();
-        canonical.extend(path.iter().skip(1).map(|segment| {
-            node_source_text(*segment, source)
-                .to_owned()
-                .into_boxed_str()
-        }));
-        return Ok(Some(canonical.into_boxed_slice()));
+            && let Some(module_path) = aliases.get(name)
+        {
+            let mut canonical = module_path.to_vec();
+            canonical.extend(path.iter().skip(1).map(|segment| {
+                node_source_text(*segment, source)
+                    .to_owned()
+                    .into_boxed_str()
+            }));
+            return Ok(Some(canonical.into_boxed_slice()));
+        }
     }
     imported_module_path(expression, context)
 }
@@ -373,10 +449,22 @@ fn module_replacement_from_assignment(
     if left.kind() != "subscript" || right.kind() != "identifier" {
         return None;
     }
-    let (value, subscript) = (
-        left.child_by_field_name("value")?,
-        left.child_by_field_name("subscript")?,
-    );
+    let value = left.child_by_field_name("value")?;
+    let has_comma = {
+        let mut cursor = left.walk();
+        left.children(&mut cursor).any(|child| child.kind() == ",")
+    };
+    if has_comma {
+        // A trailing comma still makes this a one-element tuple key.
+        return None;
+    }
+    let mut cursor = left.walk();
+    let mut subscripts = left.children_by_field_name("subscript", &mut cursor);
+    let subscript = subscripts.next()?;
+    if subscripts.next().is_some() {
+        // `sys.modules[__name__, 'x']` is a tuple key, not the module itself.
+        return None;
+    }
     if value.kind() != "attribute"
         || subscript.kind() != "identifier"
         || node_source_text(subscript, source) != "__name__"
@@ -652,6 +740,65 @@ mod tests {
     use brokk_bifrost_core::analyzer::usages::model::ImportBinder;
     use brokk_bifrost_test_macros::hardwon;
 
+    #[test]
+    #[hardwon("#17023: absent private-name filter adds no alias traversal work")]
+    fn optional_alias_filter_preserves_unfiltered_work() {
+        let source = "def run():\n    first = pkg\n    alias = first\n    return alias.f()\n";
+        let tree = parse_python_tree(source).expect("valid Python fixture");
+        let start = source.rfind("alias.f").unwrap();
+        let reference = tree
+            .root_node()
+            .named_descendant_for_byte_range(start, start + 5)
+            .unwrap();
+        let imported = |node: Node<'_>, _: &mut usize| -> Result<Option<Box<[Box<str>]>>, ()> {
+            Ok(
+                (node.kind() == "identifier" && node_source_text(node, source) == "pkg")
+                    .then(|| vec![Box::<str>::from("pkg")].into_boxed_slice()),
+            )
+        };
+        let charge = |work: &mut usize| -> Result<(), ()> {
+            *work += 1;
+            Ok(())
+        };
+        let mut ordinary_work = 0;
+        let ordinary = python_local_module_alias_path_before(
+            reference,
+            "alias",
+            source,
+            &mut ordinary_work,
+            imported,
+            charge,
+        )
+        .unwrap();
+        let mut absent_work = 0;
+        let absent = python_local_module_alias_path_before_filtered(
+            reference,
+            "alias",
+            source,
+            &mut absent_work,
+            imported,
+            None::<fn(Node<'_>) -> bool>,
+            charge,
+        )
+        .unwrap();
+        let mut active_work = 0;
+        let active = python_local_module_alias_path_before_filtered(
+            reference,
+            "alias",
+            source,
+            &mut active_work,
+            imported,
+            Some(|_: Node<'_>| true),
+            charge,
+        )
+        .unwrap();
+        assert!(ordinary.is_some());
+        assert_eq!(ordinary, absent);
+        assert_eq!(ordinary, active);
+        assert_eq!(ordinary_work, absent_work);
+        assert!(active_work > absent_work);
+    }
+
     fn importlib_assignment_for(source: &str, importlib_local: &str) -> Option<String> {
         let tree = parse_python_tree(source).expect("valid Python fixture");
         let reference_start = source.rfind("canonical.setup").expect("reference site");
@@ -781,6 +928,8 @@ _sys.modules[__name__] = _canonical
         for near_miss in [
             "cache.modules[__name__] = _canonical\n",
             "_sys.modules[module_name] = _canonical\n",
+            "_sys.modules[__name__, 'x'] = _canonical\n",
+            "_sys.modules[__name__,] = _canonical\n",
             "_sys.modules[__name__] = build()\n",
             "def replace():\n    _sys.modules[__name__] = _canonical\n",
         ] {
@@ -839,6 +988,16 @@ pub fn module_replacement_of(
     source: &str,
     imports: &[ImportInfo],
 ) -> Option<PythonModuleReplacement> {
+    module_replacement_with_roots(python, file, source, imports, &UncachedImportRoots)
+}
+
+pub(crate) fn module_replacement_with_roots(
+    python: &dyn PythonSource,
+    file: &ProjectFile,
+    source: &str,
+    imports: &[ImportInfo],
+    roots: &dyn PythonImportRoots,
+) -> Option<PythonModuleReplacement> {
     let tree = parse_python_tree(source)?;
     let root = tree.root_node();
     let mut bindings: HashMap<String, ImportBinding> = HashMap::default();
@@ -857,7 +1016,10 @@ pub fn module_replacement_of(
         match statement.kind() {
             "import_statement" | "import_from_statement" => {
                 if let Some(imports) = statement_imports.get(&statement.start_byte()) {
-                    bindings.extend(import_binder_from_imports(python, file, imports).bindings);
+                    bindings.extend(
+                        import_binder_from_imports_with_roots(python, file, imports, roots)
+                            .bindings,
+                    );
                 }
             }
             "assignment" => {
@@ -879,9 +1041,18 @@ pub fn resolve_import_bindings(
     token: QueryToken<'_>,
     file: &ProjectFile,
 ) -> HashMap<String, CodeUnit> {
+    resolve_import_bindings_with_roots(python, token, file, &UncachedImportRoots)
+}
+
+pub fn resolve_import_bindings_with_roots(
+    python: &dyn PythonSource,
+    token: QueryToken<'_>,
+    file: &ProjectFile,
+    roots: &dyn PythonImportRoots,
+) -> HashMap<String, CodeUnit> {
     let imports = python.import_info_of(token, file);
     let mut bindings = HashMap::default();
-    for resolved in resolve_imports_batched(python, file, &imports) {
+    for resolved in resolve_imports_batched_with_roots(python, file, &imports, roots) {
         for (binding, code_unit) in resolved {
             bindings.insert(binding, code_unit);
         }
@@ -900,20 +1071,30 @@ pub fn resolve_imports_batched(
     file: &ProjectFile,
     imports: &[ImportInfo],
 ) -> Vec<Vec<(String, CodeUnit)>> {
+    resolve_imports_batched_with_roots(python, file, imports, &UncachedImportRoots)
+}
+
+fn resolve_imports_batched_with_roots(
+    python: &dyn PythonSource,
+    file: &ProjectFile,
+    imports: &[ImportInfo],
+    roots: &dyn PythonImportRoots,
+) -> Vec<Vec<(String, CodeUnit)>> {
     let primary_fqns: Vec<Option<String>> = imports
         .iter()
-        .map(|import| primary_module_fqn(python, file, import))
+        .map(|import| primary_module_fqn(python, file, import, roots))
         .collect();
     let to_resolve: Vec<String> = primary_fqns.iter().flatten().cloned().collect();
     let mut batch_results =
-        resolve_module_code_units_batch(python, Some(file), &to_resolve).into_iter();
+        resolve_module_code_units_batch_with_roots(python, Some(file), &to_resolve, roots)
+            .into_iter();
 
     imports
         .iter()
         .zip(primary_fqns.iter())
         .map(|(import, primary_fqn)| {
             let hint = primary_fqn.as_ref().map(|_| batch_results.next().unwrap());
-            resolve_import_with_hint(python, file, import, hint.as_ref())
+            resolve_import_with_hint(python, file, import, hint.as_ref(), roots)
         })
         .collect()
 }
@@ -974,10 +1155,12 @@ pub fn resolve_import_files_batched(
 /// The module FQN fast path checks first, if any -- must stay in sync with the
 /// two `resolve_module_code_unit` call sites in `resolve_import_with_hint` below, since it's what
 /// lets `resolve_import_target_files` batch-resolve them ahead of the serial fallback logic.
-fn primary_module_fqn(
+#[doc(hidden)]
+pub fn primary_module_fqn(
     python: &dyn PythonSource,
     file: &ProjectFile,
     import: &ImportInfo,
+    roots: &dyn PythonImportRoots,
 ) -> Option<String> {
     match python_import_details(import)? {
         PythonImportDetails::Import { module, alias } => Some(python_namespace_binding_module(
@@ -994,10 +1177,115 @@ fn primary_module_fqn(
             if wildcard {
                 return None;
             }
-            let resolved_module = resolve_python_module_specifier(python.project(), file, &module);
+            let resolved_module =
+                resolve_python_module_specifier_with_roots(python.project(), file, &module, roots);
             resolved_module.map(|resolved_module| format!("{resolved_module}.{name}"))
         }
     }
+}
+
+/// A bounded superset of questions implied by structured imports and possible
+/// import roots. Collection performs path math only; the resolver chooses the
+/// actual root later within the consuming file's capture.
+#[doc(hidden)]
+pub fn prefetch_module_questions(
+    file: &ProjectFile,
+    imports: &[ImportInfo],
+    byte_budget: usize,
+    keep_going: &dyn Fn() -> bool,
+) -> (Vec<String>, bool) {
+    const MAX_QUESTIONS: usize = 4096;
+    const MAX_BYTES: usize = 1024 * 1024;
+    let budget = byte_budget.min(MAX_BYTES);
+    let mut questions = Vec::new();
+    let mut bytes = 0usize;
+    let mut full = false;
+    let mut push = |question: String| {
+        let weight = question.len() + std::mem::size_of::<String>();
+        if questions.len() == MAX_QUESTIONS || bytes.saturating_add(weight) > budget {
+            full = true;
+            return false;
+        }
+        bytes += weight;
+        questions.push(question);
+        if questions.len() == MAX_QUESTIONS || bytes == budget {
+            full = true;
+            return false;
+        }
+        true
+    };
+    'imports: for import in imports {
+        if !keep_going() {
+            break;
+        }
+        match python_import_details(import) {
+            Some(PythonImportDetails::Import { module, alias }) => {
+                if !push(python_namespace_binding_module(
+                    import,
+                    alias.as_deref(),
+                    &module,
+                )) {
+                    break;
+                }
+            }
+            Some(PythonImportDetails::FromImport {
+                module,
+                name,
+                wildcard,
+                ..
+            }) => {
+                let mut add = |resolved: String| {
+                    (wildcard || push(format!("{resolved}.{name}"))) && push(resolved)
+                };
+                if !module.starts_with('.') {
+                    if !add(module) {
+                        break;
+                    }
+                    continue;
+                }
+                let Some(parent) = file.rel_path().parent() else {
+                    continue;
+                };
+                let level = module.chars().take_while(|ch| *ch == '.').count();
+                let depth = parent.components().count();
+                let initializer = file.rel_path().file_name().and_then(|name| name.to_str())
+                    == Some("__init__.py");
+                let required = level.saturating_sub(1);
+                if required > depth + usize::from(initializer) {
+                    continue;
+                }
+                // A root initializer has a synthetic __init__ component.
+                let skip = if initializer && level == 2 {
+                    0
+                } else {
+                    required
+                };
+                for root in parent.ancestors().skip(skip).take(depth + 1) {
+                    if !keep_going() {
+                        break 'imports;
+                    }
+                    let mut components =
+                        crate::declarations::python_module_components_from_root(file, root);
+                    if file.rel_path().file_name().and_then(|name| name.to_str())
+                        != Some("__init__.py")
+                    {
+                        components.pop();
+                    }
+                    if components.len() < level.saturating_sub(1) {
+                        continue;
+                    }
+                    if let Some(resolved) =
+                        resolve_python_relative_module_from_package(&components.join("."), &module)
+                        && !add(resolved)
+                    {
+                        break 'imports;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    (questions, full && byte_budget <= MAX_BYTES)
 }
 
 /// `primary_hint`, when `Some`, is the already-resolved result of this import's primary module FQN
@@ -1007,6 +1295,7 @@ fn resolve_import_with_hint(
     file: &ProjectFile,
     import: &ImportInfo,
     primary_hint: Option<&Option<CodeUnit>>,
+    roots: &dyn PythonImportRoots,
 ) -> Vec<(String, CodeUnit)> {
     if let Some(details) = python_import_details(import) {
         match details {
@@ -1016,7 +1305,12 @@ fn resolve_import_with_hint(
                     python_namespace_binding_module(import, alias.as_deref(), &module);
                 let resolved = match primary_hint {
                     Some(hint) => hint.clone(),
-                    None => resolve_module_code_unit(python, Some(file), &bound_module),
+                    None => resolve_module_code_unit_with_roots(
+                        python,
+                        Some(file),
+                        &bound_module,
+                        roots,
+                    ),
                 };
                 if let Some(module_code_unit) = resolved {
                     return vec![(binding, module_code_unit)];
@@ -1028,22 +1322,38 @@ fn resolve_import_with_hint(
                 alias,
                 wildcard,
             } => {
-                let resolved_module =
-                    resolve_python_module_specifier(python.project(), file, &module);
+                let resolved_module = resolve_python_module_specifier_with_roots(
+                    python.project(),
+                    file,
+                    &module,
+                    roots,
+                );
                 let Some(resolved_module) = resolved_module else {
                     return Vec::new();
                 };
                 if wildcard {
-                    return public_declarations_in_module(python, file, &resolved_module)
-                        .into_iter()
-                        .map(|code_unit| (code_unit.identifier().to_string(), code_unit))
-                        .collect();
+                    return resolve_module_code_unit_with_roots(
+                        python,
+                        Some(file),
+                        &resolved_module,
+                        roots,
+                    )
+                    .into_iter()
+                    .flat_map(|unit| python.direct_children(&unit))
+                    .filter(|unit| !unit.identifier().starts_with('_'))
+                    .map(|code_unit| (code_unit.identifier().to_string(), code_unit))
+                    .collect();
                 }
 
                 let binding = alias.clone().unwrap_or_else(|| name.clone());
                 let module_candidate = format!("{resolved_module}.{name}");
-                let exported =
-                    resolve_exported_name_from_module(python, Some(file), &resolved_module, &name);
+                let exported = resolve_exported_name_from_module(
+                    python,
+                    Some(file),
+                    &resolved_module,
+                    &name,
+                    roots,
+                );
                 if !exported.is_empty() {
                     return exported
                         .into_iter()
@@ -1052,7 +1362,12 @@ fn resolve_import_with_hint(
                 }
                 let resolved = match primary_hint {
                     Some(hint) => hint.clone(),
-                    None => resolve_module_code_unit(python, Some(file), &module_candidate),
+                    None => resolve_module_code_unit_with_roots(
+                        python,
+                        Some(file),
+                        &module_candidate,
+                        roots,
+                    ),
                 };
                 if let Some(code_unit) = resolved {
                     return vec![(binding, code_unit)];
@@ -1087,10 +1402,19 @@ pub fn resolve_exported_fqn(
     importer: Option<&ProjectFile>,
     fqn: &str,
 ) -> Vec<CodeUnit> {
+    resolve_exported_fqn_with_roots(python, importer, fqn, &UncachedImportRoots)
+}
+
+pub(crate) fn resolve_exported_fqn_with_roots(
+    python: &dyn PythonSource,
+    importer: Option<&ProjectFile>,
+    fqn: &str,
+    roots: &dyn PythonImportRoots,
+) -> Vec<CodeUnit> {
     let Some((module, name)) = fqn.rsplit_once('.') else {
         return Vec::new();
     };
-    resolve_exported_name_from_module(python, importer, module, name)
+    resolve_exported_name_from_module(python, importer, module, name, roots)
 }
 
 /// Resolve an unambiguous chain of explicit named reexports without
@@ -1177,17 +1501,20 @@ fn resolve_exported_name_from_module(
     importer: Option<&ProjectFile>,
     module: &str,
     name: &str,
+    roots: &dyn PythonImportRoots,
 ) -> Vec<CodeUnit> {
-    let Some(module_unit) = resolve_module_code_unit(python, importer, module) else {
+    let Some(module_unit) = resolve_module_code_unit_with_roots(python, importer, module, roots)
+    else {
         return Vec::new();
     };
-    resolve_exported_name(python, module_unit.source(), name)
+    resolve_exported_name(python, module_unit.source(), name, roots)
 }
 
 fn resolve_exported_name(
     python: &dyn PythonSource,
     module_file: &ProjectFile,
     name: &str,
+    roots: &dyn PythonImportRoots,
 ) -> Vec<CodeUnit> {
     let mut results = Vec::new();
     let mut queue = VecDeque::from([(module_file.clone(), name.to_string())]);
@@ -1198,7 +1525,7 @@ fn resolve_exported_name(
             continue;
         }
 
-        let index = python.export_index_of(&file);
+        let index = python.export_index_with_roots(&file, roots);
         if let Some(entry) = index.exports_by_name.get(&export_name) {
             match entry {
                 ExportEntry::Local { local_name } => {
@@ -1209,7 +1536,7 @@ fn resolve_exported_name(
                     imported_name,
                 } => {
                     for target_file in
-                        resolve_module_files_for_export(python, &file, module_specifier)
+                        resolve_module_files_for_export(python, &file, module_specifier, roots)
                     {
                         queue.push_back((target_file, imported_name.clone()));
                     }
@@ -1217,10 +1544,11 @@ fn resolve_exported_name(
                 ExportEntry::ReexportedModule { module_specifier } => {
                     // Terminal: the export *is* the module, so the walk stops
                     // here instead of looking the name up inside it.
-                    results.extend(resolve_module_code_unit(
+                    results.extend(resolve_module_code_unit_with_roots(
                         python,
                         Some(&file),
                         module_specifier,
+                        roots,
                     ));
                 }
                 ExportEntry::Default { local_name } => {
@@ -1235,7 +1563,7 @@ fn resolve_exported_name(
         if !export_name.starts_with('_') {
             for star in &index.reexport_stars {
                 for target_file in
-                    resolve_module_files_for_export(python, &file, &star.module_specifier)
+                    resolve_module_files_for_export(python, &file, &star.module_specifier, roots)
                 {
                     queue.push_back((target_file, export_name.clone()));
                 }
@@ -1273,28 +1601,23 @@ fn resolve_module_files_for_export(
     python: &dyn PythonSource,
     importing_file: &ProjectFile,
     module_specifier: &str,
+    roots: &dyn PythonImportRoots,
 ) -> Vec<ProjectFile> {
-    let resolved_module =
-        resolve_python_module_specifier(python.project(), importing_file, module_specifier);
+    let resolved_module = resolve_python_module_specifier_with_roots(
+        python.project(),
+        importing_file,
+        module_specifier,
+        roots,
+    );
     let Some(resolved_module) = resolved_module else {
         return Vec::new();
     };
     // Tree-sitter tells us the import syntax, but module-to-file resolution
     // is analyzer state. Use the prebuilt module code-unit map here instead
     // of the usage index so interactive definition lookup stays lightweight.
-    resolve_module_code_unit(python, Some(importing_file), &resolved_module)
+    resolve_module_code_unit_with_roots(python, Some(importing_file), &resolved_module, roots)
         .map(|unit| vec![unit.source().clone()])
         .unwrap_or_default()
-}
-
-pub fn extract_package_from_python_wildcard(import: &ImportInfo) -> Option<String> {
-    let details = python_import_details(import)?;
-    match details {
-        PythonImportDetails::FromImport {
-            module, wildcard, ..
-        } if wildcard => Some(module),
-        _ => None,
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1671,9 +1994,23 @@ pub fn resolve_python_module_specifier(
     importing_file: &ProjectFile,
     module_specifier: &str,
 ) -> Option<String> {
+    resolve_python_module_specifier_with_roots(
+        project,
+        importing_file,
+        module_specifier,
+        &UncachedImportRoots,
+    )
+}
+
+pub fn resolve_python_module_specifier_with_roots(
+    project: &dyn brokk_bifrost_core::analyzer::project::Project,
+    importing_file: &ProjectFile,
+    module_specifier: &str,
+    roots: &dyn PythonImportRoots,
+) -> Option<String> {
     if module_specifier.starts_with('.') {
         resolve_python_relative_module_from_package(
-            &python_current_package(project, importing_file),
+            &python_current_package(project, importing_file, roots),
             module_specifier,
         )
     } else {
@@ -1713,8 +2050,20 @@ pub fn resolve_python_relative_module_from_package(
 fn python_current_package(
     project: &dyn brokk_bifrost_core::analyzer::project::Project,
     source_file: &ProjectFile,
+    roots: &dyn PythonImportRoots,
 ) -> String {
-    let module = match project.selected_module_name(source_file) {
+    let fallback = || {
+        crate::declarations::python_module_components_from_root(
+            source_file,
+            &roots.effective(project, source_file),
+        )
+        .join(".")
+    };
+    let selected = match roots.prefetched_module_name(source_file) {
+        Some(name) => Ok(name),
+        None => project.selected_module_name(source_file),
+    };
+    let module = match selected {
         Ok(Some(name))
             if crate::declarations::python_module_components_from_name(source_file, &name)
                 .is_some() =>
@@ -1728,9 +2077,9 @@ fn python_current_package(
                 mounted_path = ?source_file.rel_path(),
                 "published Python module is not a suffix of its mounted path; deriving module identity from package probes"
             );
-            python_module_name(project, source_file)
+            fallback()
         }
-        Ok(None) => python_module_name(project, source_file),
+        Ok(None) => fallback(),
         Err(error) => {
             tracing::warn!(
                 file = %source_file.abs_path().display(),
@@ -1738,7 +2087,7 @@ fn python_current_package(
                 %error,
                 "cannot read published Python module; deriving module identity from package probes"
             );
-            python_module_name(project, source_file)
+            fallback()
         }
     };
     if source_file

@@ -1,5 +1,8 @@
 //! Product-facing code intelligence, quality reports, and workspace tools.
 
+// Anchor __brokk_bifrost_store_backend_v1 for hosts linking this crate.
+extern crate brokk_bifrost_store as _;
+
 pub mod blast_radius;
 pub mod code_quality;
 pub mod cyclomatic_complexity_diff;
@@ -32,6 +35,7 @@ pub mod native_resolution_test_support {
         build_selected_unscoped_usage_graph,
     };
     pub use brokk_bifrost_analysis::native_resolution_test_support::*;
+    #[cfg(test)]
     pub use brokk_bifrost_jvm_analysis::native_resolution_test_support::*;
 }
 
@@ -47,16 +51,17 @@ use brokk_bifrost_analysis::*;
 #[path = "../../../test-support/scratch_cache.rs"]
 mod scratch_cache;
 
-mod language_registry;
+#[cfg(test)]
+use brokk_bifrost_language_registry as _;
 
 #[cfg(test)]
 use brokk_bifrost_rust_analysis::analyzer;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 #[doc(hidden)]
 pub mod language_test_support;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 #[doc(hidden)]
 pub mod selection_fixture_support;
 

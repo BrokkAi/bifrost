@@ -13,7 +13,7 @@ use crate::{
 };
 use brokk_bifrost_analysis::analyzer::{Language, ProjectFile, TestProject};
 use brokk_bifrost_js_ts_analysis::TypescriptAnalyzer;
-use brokk_bifrost_rql::structural::CodeQueryDiagnosticCode;
+use brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode;
 use serde_json::Value;
 
 const POLICY: &str = r#"(policy
@@ -221,6 +221,7 @@ fn sarif_reports_diagnostics_and_incomplete_obligations() {
     )
     .unwrap();
     let mut run = PolicyRun::try_new(
+        None,
         complete.policy_id().clone(),
         complete.policy_hash(),
         complete.analysis_type(),
@@ -374,6 +375,7 @@ fn sarif_related_location_ids_start_at_one() {
     )
     .unwrap();
     let run = PolicyRun::try_new(
+        None,
         run.policy_id().clone(),
         run.policy_hash(),
         run.analysis_type(),
@@ -455,6 +457,10 @@ fn sarif_names_selected_roots_and_resident_fallback_while_preserving_legacy_byte
         .iter()
         .find(|n| n["descriptor"]["id"] == "BIFROST_POLICY_SELECTED_ROOTS")
         .expect("selected-roots Complete notification");
+    assert_eq!(
+        selected_note["message"]["text"],
+        "Bifrost reports findings whose primary location is in the selected files. Evaluation may read other files."
+    );
     assert_eq!(
         selected_note["properties"]["bifrost.scope"],
         serde_json::json!({

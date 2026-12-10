@@ -110,7 +110,15 @@ impl HandlerIdentityProof {
 /// shared result vocabulary while the language adapter supplies the exact
 /// branch range, handler-identity proof, and independent body shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureSelection {
+    Narrowed,
+    Other,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeFailureBranch {
+    pub selection: FailureSelection,
     pub handler: Range,
     pub identity: HandlerIdentityProof,
     pub shape: HandlerBodyShape,
@@ -383,14 +391,8 @@ fn csharp_throw_relation(
     else {
         return ThrowRelation::Bare;
     };
-    let expression = brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression_with(
-        expression,
-        |node| {
-            let mut cursor = node.walk();
-            node.named_children(&mut cursor)
-                .find(|child| !child.is_extra())
-        },
-    );
+    let expression =
+        brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression(expression);
     let name = named_child_kind(owner, "catch_declaration")
         .and_then(|declaration| declaration.child_by_field_name("name"));
     // C# CS0136 forbids shadowing a catch variable within its body. Callable
@@ -596,7 +598,9 @@ fn scala_direct_case_matches(case: Node<'_>, catch: Node<'_>) -> bool {
     false
 }
 
-fn has_error_ancestor(node: Node<'_>) -> bool {
+/// Whether any ancestor of `node` is a tree-sitter ERROR node, which makes
+/// the handler's enclosing syntax unreliable even when `node` itself is intact.
+pub fn has_error_ancestor(node: Node<'_>) -> bool {
     let mut ancestor = node.parent();
     while let Some(parent) = ancestor {
         if parent.is_error() {
@@ -813,7 +817,6 @@ mod tests {
                 vec![0],
                 LanguageDialect::Standard(Language::CSharp),
                 PreparedSourceOrigin::Disk,
-                None,
             );
             assert_eq!(csharp_catch_rethrow_kind(&syntax, range), expected);
         }
@@ -860,7 +863,6 @@ mod tests {
             vec![0],
             LanguageDialect::Standard(dialect),
             PreparedSourceOrigin::Disk,
-            None,
         );
         (prepared, handlers)
     }

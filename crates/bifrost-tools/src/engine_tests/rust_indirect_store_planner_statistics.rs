@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod rust_indirect_table_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::rust_tests_test_support::statistics_env_lock;
     use brokk_bifrost_core::cache_gc::planner_statistics_row_count;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::rust_tests_test_support::statistics_env_lock;
     use rusqlite::Connection;
 
     use crate::store_test_support::collection_fixtures::two_revision_collection_fixture;

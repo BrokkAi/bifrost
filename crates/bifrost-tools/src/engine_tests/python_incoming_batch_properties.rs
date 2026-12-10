@@ -59,7 +59,8 @@ mod incoming_batch_properties {
             declarations.sort();
             prop_assert_eq!(declarations.len(), 10);
             let targets: Vec<_> = selection.into_iter().map(|index| declarations[index].clone()).collect();
-            let limits = CallRelationLimits { max_files: usize::MAX, max_source_bytes: usize::MAX, max_candidates: limit };
+            let limits = CallRelationLimits {
+            receiver_budget: Default::default(), max_files: usize::MAX, max_source_bytes: usize::MAX, max_candidates: limit };
             // Non-overlapping analyzer/query lifetimes keep the singleton
             // oracle independent and exercise cold frontier replay.
             let actual = {

@@ -27,6 +27,13 @@ pub(crate) mod jvm_adapter_helper {
     #[doc(hidden)]
     pub struct LegacyJavaFixtureAdapter;
     impl LanguageAdapter for LegacyJavaFixtureAdapter {
+        fn parse_time_semantic_lowerer(
+            &self,
+        ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer>
+        {
+            None
+        }
+
         fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
             JavaAdapter.line_data_kinds()
         }
@@ -40,10 +47,6 @@ pub(crate) mod jvm_adapter_helper {
 
         fn is_anonymous_structure(&self, fq_name: &str) -> bool {
             JavaAdapter.is_anonymous_structure(fq_name)
-        }
-
-        fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-            JavaAdapter.extract_call_receiver(reference)
         }
 
         fn contains_tests(
@@ -66,17 +69,10 @@ pub(crate) mod jvm_adapter_helper {
     }
     impl StoreLanguageAdapter for LegacyJavaFixtureAdapter {
         // Test adapter.
-        fn parse_time_semantic_lowerer(
+        fn source_fact_writer(
             &self,
-        ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer>
-        {
-            None
-        }
-        fn source_fact_storage(
-            &self,
-        ) -> Option<&'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage>
-        {
-            JavaAdapter.source_fact_storage()
+        ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
+            JavaAdapter.source_fact_writer()
         }
         fn language(&self) -> Language {
             JavaAdapter.language()

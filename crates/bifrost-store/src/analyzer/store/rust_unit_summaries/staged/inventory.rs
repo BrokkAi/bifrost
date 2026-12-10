@@ -2,35 +2,72 @@
 use super::{Connection, Result, sql, walk::with_inventory_gaps};
 use rusqlite::params;
 
-const DECISIONS_SQL: &str = r#"
+// Each producer element of a gap is one mirror row, keyed by the element's canonical
+// text. Only gaps that have stage decisions get mirror rows. A NULL kind, subject or
+// element never matched a decision.
+const MIRROR_SQL: &str = r#"
 , subjects AS MATERIALIZED (
  SELECT DISTINCT gap_kind,subject
  FROM $stage.binding_inventory_decisions WHERE unit_key=?2
-), mirror AS MATERIALIZED (
- SELECT gap.gap_kind,gap.subject,item.key AS element_ordinal,json(item.value) AS detail,
-        row_number() OVER (
-          PARTITION BY gap.gap_kind,gap.subject,json(item.value) ORDER BY item.key
-        )-1 AS equal_ordinal
- FROM inventory_gaps gap
- CROSS JOIN json_each(CASE WHEN json_type(gap.detail,'$.evidence')='array'
-                           THEN json_extract(gap.detail,'$.evidence')
-                           ELSE json_array(json(gap.detail)) END) item
- WHERE EXISTS (
+)
+INSERT INTO $stage.inventory_mirror(unit_key,gap_kind,subject,detail,element_ordinal)
+SELECT ?2,gap.gap_kind,gap.subject,item.value,item.key
+FROM inventory_gaps gap
+CROSS JOIN json_each(CASE WHEN json_type(gap.detail,'$.evidence')='array'
+                          THEN json_extract(gap.detail,'$.evidence')
+                          ELSE json_array(json(gap.detail)) END) item
+WHERE gap.gap_kind IS NOT NULL AND gap.subject IS NOT NULL AND item.value IS NOT NULL
+ AND EXISTS (
    SELECT 1 FROM subjects
    WHERE subjects.gap_kind=gap.gap_kind AND subjects.subject=gap.subject
  )
-), placed AS MATERIALIZED (
- SELECT d.gap_id,placement.container_path,member.member_ordinal
- FROM $stage.binding_inventory_decisions d
+"#;
+
+// Rank each element among the identical ones of its gap. The mirror is read in its
+// primary key order, which is already the partition and rank order, so the window
+// sorts nothing; the ranked table is keyed by that rank, so a stage decision finds its
+// element with one seek however many identical elements the gap holds.
+const MIRROR_RANK_SQL: &str = r#"
+INSERT INTO $stage.inventory_mirror_ranked(
+ unit_key,gap_kind,subject,detail,equal_ordinal,element_ordinal)
+SELECT unit_key,gap_kind,subject,detail,
+       row_number() OVER (PARTITION BY gap_kind,subject,detail ORDER BY element_ordinal)-1,
+       element_ordinal
+FROM $stage.inventory_mirror WHERE unit_key=?2
+"#;
+
+// Every stage decision that matches a mirror element becomes one stored decision. The
+// k-th stage decision with a given kind, subject and text takes the k-th mirror
+// element with that text. Its id is assigned now and kept by gap id in the temp map,
+// so the decision rows and the blocker links need no second match.
+const DECISION_IDS_SQL: &str = r#"
+INSERT INTO $stage.inventory_decision_ids(unit_key,gap_id,decision_id,element_ordinal)
+SELECT ?2,d.gap_id,
+       COALESCE((SELECT max(decision_id) FROM main.rust_summary_inventory_decisions),0)
+        + row_number() OVER (ORDER BY d.row_ordinal),
+       m.element_ordinal
+FROM $stage.binding_inventory_decisions d
+CROSS JOIN $stage.inventory_mirror_ranked m
+ ON m.unit_key=?2 AND m.gap_kind=d.gap_kind AND m.subject=d.subject AND m.detail=json(d.detail)
+ AND m.equal_ordinal=d.equal_ordinal
+WHERE d.unit_key=?2
+"#;
+
+const DECISIONS_SQL: &str = r#"
+WITH placed AS MATERIALIZED (
+ SELECT source.rel_path,source.blob_id,source.source_placement,
+        placement.container_path,member.member_ordinal
+ FROM (SELECT DISTINCT rel_path,blob_id,source_placement
+       FROM $stage.binding_inventory_decisions
+       WHERE unit_key=?2 AND source_unit_key=?2) source
  CROSS JOIN main.resolution_unit_summary_members member INDEXED BY resolution_unit_summary_members_blob
-  ON member.summary_id=?1 AND member.rel_path=d.rel_path AND member.blob_id=d.blob_id
- CROSS JOIN main.rust_resolution_unit_summary_placement_attributes placement
-  ON placement.summary_id=member.summary_id AND placement.module_path=d.source_placement
+  ON member.summary_id=?1 AND member.rel_path=source.rel_path AND member.blob_id=source.blob_id
+ CROSS JOIN main.rust_resolution_unit_summary_placement_attributes_surface placement
+  ON placement.summary_id=member.summary_id AND placement.module_path=source.source_placement
  AND placement.member_ordinal=member.member_ordinal AND placement.source_kind=member.source_role
- WHERE d.unit_key=?2 AND d.source_unit_key=?2
- GROUP BY d.gap_id HAVING count(*)=1
+ GROUP BY source.rel_path,source.blob_id,source.source_placement HAVING count(*)=1
 ), attributed AS (
- SELECT d.*,m.element_ordinal,o.owner_handle,
+ SELECT d.*,ids.decision_id,ids.element_ordinal,o.owner_handle,
         p.container_path,p.member_ordinal,
         CASE
          WHEN p.member_ordinal IS NOT NULL AND d.invocation_occurrence IS NOT NULL
@@ -42,20 +79,20 @@ const DECISIONS_SQL: &str = r#"
          ELSE 'unplaced'
         END AS source_kind
  FROM $stage.binding_inventory_decisions d
- CROSS JOIN mirror m ON m.gap_kind=d.gap_kind AND m.subject=d.subject
-  AND m.detail=json(d.detail) AND m.equal_ordinal=d.equal_ordinal
+ CROSS JOIN $stage.inventory_decision_ids ids ON ids.unit_key=?2 AND ids.gap_id=d.gap_id
  LEFT JOIN main.rust_resolution_unit_summary_binding_owners o
   ON o.summary_id=?1 AND o.module_path=d.module_path AND o.kind='module'
- LEFT JOIN placed p ON p.gap_id=d.gap_id
+ LEFT JOIN placed p ON d.source_unit_key=?2 AND p.rel_path=d.rel_path
+  AND p.blob_id=d.blob_id AND p.source_placement=d.source_placement
  WHERE d.unit_key=?2
 )
 INSERT INTO main.rust_summary_inventory_decisions(
- summary_id,inventory_owner_handle,module_path,gap_kind,mirror_subject,mirror_element_ordinal,
+ decision_id,summary_id,inventory_owner_handle,module_path,gap_kind,mirror_subject,mirror_element_ordinal,
  scope_kind,subject_level,gap_namespace,source_namespace,source_unit_key,source_module_path,
  source_container_path,source_member_ordinal,source_kind,source_declaration_id,
  source_invocation_occurrence_id,source_import_ordinal,reason,boundary,decided,replay_covered,
  invocation_name,macro_name,invocation_origin,detail)
-SELECT ?1,owner_handle,module_path,gap_kind,subject,element_ordinal,
+SELECT decision_id,?1,owner_handle,module_path,gap_kind,subject,element_ordinal,
        CASE WHEN owner_handle IS NULL OR source_kind='unplaced' THEN 'unattributed'
             -- Named cfg evidence applies in each namespace carried by its
             -- exact blocker links. Its legacy mirror has no namespace field.
@@ -111,20 +148,10 @@ FROM ranked
 "#;
 
 const LINKS_SQL: &str = r#"
-, stored AS MATERIALIZED (
- SELECT decision_id,gap_kind,mirror_subject,json(detail) AS detail,
-        row_number() OVER (
-         PARTITION BY gap_kind,mirror_subject,json(detail) ORDER BY mirror_element_ordinal
-        )-1 AS equal_ordinal
- FROM main.rust_summary_inventory_decisions WHERE summary_id=?1
-)
 INSERT INTO main.rust_summary_inventory_blocker_links
-SELECT ?1,o.owner_handle,o.namespace,o.name,o.blocker_ordinal,s.decision_id
+SELECT ?1,o.owner_handle,o.namespace,o.name,o.blocker_ordinal,ids.decision_id
 FROM origins o
-CROSS JOIN $stage.binding_inventory_decisions d INDEXED BY $stage_index.binding_inventory_decisions_origin
- ON d.unit_key=?2 AND d.gap_id=o.gap_id
-CROSS JOIN stored s ON s.gap_kind=d.gap_kind AND s.mirror_subject=d.subject
- AND s.detail=json(d.detail) AND s.equal_ordinal=d.equal_ordinal
+CROSS JOIN $stage.inventory_decision_ids ids ON ids.unit_key=?2 AND ids.gap_id=o.gap_id
 "#;
 
 const COVERAGE_SQL: &str = r#"
@@ -159,6 +186,18 @@ pub(in crate::analyzer::store::rust_unit_summaries) fn blockers_insert_sql(
     ))
 }
 
+/// The statements that write the unit's decisions, in execution order. The first one
+/// reads the gap stream.
+#[cfg(any(test, feature = "test-support"))]
+pub(in crate::analyzer::store::rust_unit_summaries) fn decision_statements() -> Vec<String> {
+    vec![
+        sql(&with_inventory_gaps(MIRROR_SQL)),
+        sql(MIRROR_RANK_SQL),
+        sql(DECISION_IDS_SQL),
+        sql(DECISIONS_SQL),
+    ]
+}
+
 pub(in crate::analyzer::store::rust_unit_summaries) fn write(
     conn: &Connection,
     summary_id: i64,
@@ -166,19 +205,89 @@ pub(in crate::analyzer::store::rust_unit_summaries) fn write(
     blockers_sql: &str,
 ) -> Result<usize> {
     let ranked = ranked_blockers_sql(blockers_sql);
-    let mut written = 0;
+    // Numbering the decisions stores nothing in the summary. The scratch tables are
+    // empty for this unit: staging the attempt cleared them.
+    conn.prepare_cached(&sql(&with_inventory_gaps(MIRROR_SQL)))?
+        .execute(params![summary_id, key])?;
+    conn.prepare_cached(&sql(MIRROR_RANK_SQL))?
+        .execute(params![summary_id, key])?;
+    // Global max(decision_id) is temporary until #16062 P4.
+    super::super::with_writer_main_reads(
+        &[super::super::MainReadRule {
+            table: "rust_summary_inventory_decisions",
+            columns: Some(&["", "decision_id"]),
+        }],
+        || {
+            Ok(conn
+                .prepare_cached(&sql(DECISION_IDS_SQL))?
+                .execute(params![summary_id, key])?)
+        },
+    )?;
+    // The mirrors hold every element text of the unit and are not read again. The
+    // pass file reuses their pages for the next unit.
     for statement in [
-        sql(&with_inventory_gaps(DECISIONS_SQL)),
-        sql(&format!("{ranked} {BLOCKERS_SQL}")),
-        sql(&format!("{ranked} {ORIGINS_SQL} {LINKS_SQL}")),
-        sql(COVERAGE_SQL),
+        "DELETE FROM $stage.inventory_mirror WHERE unit_key=?1",
+        "DELETE FROM $stage.inventory_mirror_ranked WHERE unit_key=?1",
     ] {
-        written += conn
-            .prepare_cached(&statement)?
-            .execute(params![summary_id, key])?;
+        conn.prepare_cached(&sql(statement))?.execute([key])?;
     }
-    written += conn
-        .prepare_cached("INSERT INTO main.rust_summary_inventory_seals VALUES(?1)")?
-        .execute([summary_id])?;
+    let mut written = 0;
+    use super::super::{MainReadRule, with_writer_insert};
+    const PLACEMENT: MainReadRule = MainReadRule {
+        table: "rust_resolution_unit_summary_placement_attributes_surface",
+        columns: None,
+    };
+    const OWNERS: MainReadRule = MainReadRule {
+        table: "rust_resolution_unit_summary_binding_owners",
+        columns: None,
+    };
+    const MEMBERS: MainReadRule = MainReadRule {
+        table: "resolution_unit_summary_members",
+        columns: Some(&[
+            "summary_id",
+            "rel_path",
+            "blob_id",
+            "member_ordinal",
+            "source_role",
+        ]),
+    };
+    for (target, statement, readback) in [
+        (
+            "rust_summary_inventory_decisions",
+            sql(DECISIONS_SQL),
+            &[PLACEMENT, OWNERS, MEMBERS] as &'static [MainReadRule],
+        ),
+        (
+            "rust_resolution_unit_summary_binding_blockers",
+            sql(&format!("{ranked} {BLOCKERS_SQL}")),
+            &[PLACEMENT, MEMBERS] as &'static [MainReadRule],
+        ),
+        (
+            "rust_summary_inventory_blocker_links",
+            sql(&format!("{ranked} {ORIGINS_SQL} {LINKS_SQL}")),
+            &[PLACEMENT, MEMBERS] as &'static [MainReadRule],
+        ),
+        (
+            "rust_summary_inventory_name_coverage",
+            sql(COVERAGE_SQL),
+            &[OWNERS] as &'static [MainReadRule],
+        ),
+    ] {
+        written += with_writer_insert(target, readback, || {
+            Ok(conn
+                .prepare_cached(&statement)?
+                .execute(params![summary_id, key])?)
+        })?;
+    }
+    // The blocker links were the last reader of the id map.
+    conn.prepare_cached(&sql(
+        "DELETE FROM $stage.inventory_decision_ids WHERE unit_key=?1",
+    ))?
+    .execute([key])?;
+    written += with_writer_insert("rust_summary_inventory_seals", &[], || {
+        Ok(conn
+            .prepare_cached("INSERT INTO main.rust_summary_inventory_seals VALUES(?1)")?
+            .execute([summary_id])?)
+    })?;
     Ok(written)
 }

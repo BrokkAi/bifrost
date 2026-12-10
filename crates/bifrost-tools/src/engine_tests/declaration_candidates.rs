@@ -3,14 +3,53 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 use brokk_bifrost_core::analyzer::model::{CodeUnit, CodeUnitType, Language, ProjectFile};
-use brokk_bifrost_core::analyzer::project::{OverlayProject, Project, TestProject};
-use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
+use brokk_bifrost_core::analyzer::project::{Project, TestProject};
 use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
 use brokk_bifrost_python_analysis::analyzer::python::adapter::PythonAdapter;
 use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
-use brokk_bifrost_test_macros::hardwon;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+/// An immutable tree-backed project over `root` holding exactly `files`.
+///
+/// It shares `root`'s path coordinates, so two content images of one workspace
+/// can be queried side by side without touching the disk. Tests that need a
+/// *changed* image while a persisted store keeps its original rows use this;
+/// a plain saved edit uses a fresh `TestProject` over the same root instead.
+pub(super) fn image_project_at(root: &std::path::Path, files: &[(&str, &str)]) -> Arc<dyn Project> {
+    use brokk_bifrost_analysis::analyzer::tree_identity::HostExternalContext;
+    use brokk_bifrost_analysis::analyzer::tree_identity::TreeScope;
+    use brokk_bifrost_analysis::revision_input::image::RevisionImageProject;
+    use brokk_bifrost_analysis::revision_input::image::RevisionObjectDatabase;
+    use brokk_bifrost_analysis::revision_input::tree_builder::SyntheticTreeBuilder;
+    use brokk_bifrost_analysis::revision_input::tree_builder::TreeChange;
+
+    let objects = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).expect("object store"));
+    let changes = files
+        .iter()
+        .map(|(path, source)| TreeChange::UpsertBytes {
+            rel_path: std::path::PathBuf::from(path),
+            bytes: source.as_bytes().to_vec(),
+            mode: 0o100644,
+        })
+        .collect::<Vec<_>>();
+    let tree = SyntheticTreeBuilder::build(&objects, None, &changes).expect("synthetic tree");
+    Arc::new(
+        RevisionImageProject::from_tree(
+            objects,
+            tree,
+            root.to_path_buf(),
+            TreeScope::Whole,
+            HostExternalContext {
+                host_root: Some(root.to_path_buf()),
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+        )
+        .expect("immutable project"),
+    )
+}
 
 pub(super) fn java_analyzer(
     files: &[(&str, &str)],
@@ -26,20 +65,6 @@ pub(super) fn java_analyzer(
     }
     let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Java));
     (temp, TreeSitterAnalyzer::new(project, JavaAdapter))
-}
-
-fn go_analyzer(files: &[(&str, &str)]) -> (tempfile::TempDir, TreeSitterAnalyzer<GoAdapter>) {
-    let temp = tempfile::tempdir().expect("temporary project");
-    let root = temp.path().canonicalize().expect("canonical project root");
-    for (path, source) in files {
-        let file = ProjectFile::new(root.clone(), path);
-        if let Some(parent) = file.abs_path().parent() {
-            std::fs::create_dir_all(parent).expect("source directory");
-        }
-        file.write(source).expect("write Go source");
-    }
-    let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Go));
-    (temp, TreeSitterAnalyzer::new(project, GoAdapter))
 }
 
 pub(super) fn python_analyzer(
@@ -84,96 +109,6 @@ fn named(units: &[CodeUnit], kind: CodeUnitType, name: &str) -> Vec<CodeUnit> {
         .filter(|unit| unit.kind() == kind && unit.identifier() == name)
         .cloned()
         .collect()
-}
-
-#[test]
-fn persisted_and_updated_declarations_match_the_live_workspace() {
-    let (temp, analyzer) = java_analyzer(&[
-        (
-            "A.java",
-            "package demo; class Alpha extends Base { class Nested {} }\n",
-        ),
-        ("Base.java", "package demo; class Base {}\n"),
-        ("B.java", "package demo; class Beta {}\n"),
-    ]);
-    let before = analyzer.get_all_declarations();
-    assert_eq!(named(&before, CodeUnitType::Class, "Nested").len(), 1);
-
-    let package_classes = analyzer.class_declarations_in_package("demo");
-    let package_names = package_classes
-        .iter()
-        .filter(|unit| unit.is_class())
-        .map(CodeUnit::identifier)
-        .collect::<Vec<_>>();
-    assert_eq!(package_names, ["Alpha", "Beta", "Base"]);
-
-    let ranged_before = analyzer.all_declarations_with_primary_ranges();
-    assert!(
-        ranged_before
-            .iter()
-            .any(|(unit, range)| { unit.identifier() == "Alpha" && range.is_some() })
-    );
-
-    let root = temp.path().canonicalize().expect("canonical project root");
-    let changed = ProjectFile::new(root, "A.java");
-    let same_content_overlay = Arc::new(OverlayProject::new(Arc::clone(&analyzer.project)));
-    assert!(same_content_overlay.set(
-        changed.abs_path(),
-        "package demo; // same declaration identity, new blob\nclass Alpha extends Base { class Nested {} }\n".to_string()
-    ));
-    let same_content_request =
-        analyzer.clone_with_project(Arc::new(same_content_overlay.snapshot()));
-    let same_content_classes = same_content_request.class_declarations_in_package("demo");
-    let unique_content_classes = same_content_classes.iter().collect::<BTreeSet<_>>();
-    assert_eq!(
-        same_content_classes.len(),
-        unique_content_classes.len(),
-        "persisted and overlay package projections must deduplicate: {same_content_classes:?}"
-    );
-
-    let overlay = Arc::new(OverlayProject::new(Arc::clone(&analyzer.project)));
-    assert!(overlay.set(changed.abs_path(), "package demo;\n".to_string()));
-    let request = analyzer.clone_with_project(Arc::new(overlay.snapshot()));
-    assert!(request.workspace_declaration_identities_authoritative());
-    let overlaid = request.get_all_declarations();
-    assert!(
-        named(&overlaid, CodeUnitType::Class, "Alpha").is_empty(),
-        "{overlaid:?}"
-    );
-    assert!(
-        named(&overlaid, CodeUnitType::Class, "Nested").is_empty(),
-        "{overlaid:?}"
-    );
-    let ranged_overlay = request.all_declarations_with_primary_ranges();
-    assert!(
-        !ranged_overlay
-            .iter()
-            .any(|(unit, _)| unit.identifier() == "Alpha"),
-        "stale persisted declarations must be shadowed: {ranged_overlay:?}"
-    );
-    assert!(
-        !ranged_overlay
-            .iter()
-            .any(|(unit, _)| unit.source() == &changed && unit.is_class())
-    );
-
-    changed
-        .write("package demo; class Renamed extends Base { class Nested {} }\n")
-        .expect("replace source");
-    let updated = analyzer.update(&BTreeSet::from([changed]));
-    let after = updated.get_all_declarations();
-    assert!(
-        named(&after, CodeUnitType::Class, "Alpha").is_empty(),
-        "{after:?}"
-    );
-    assert_eq!(named(&after, CodeUnitType::Class, "Renamed").len(), 1);
-    assert_eq!(named(&after, CodeUnitType::Class, "Nested").len(), 1);
-    let ranged_after = updated.all_declarations_with_primary_ranges();
-    assert!(
-        ranged_after
-            .iter()
-            .any(|(unit, range)| { unit.identifier() == "Renamed" && range.is_some() })
-    );
 }
 
 #[test]
@@ -223,54 +158,6 @@ fn hierarchy_rows_retain_and_hydrate_persisted_supertypes() {
             .iter()
             .any(|name| name.contains("Serializable"))
     );
-}
-
-#[test]
-fn hierarchy_query_on_rekeyed_go_overlay_is_an_explicit_empty_result() {
-    let (_temp, analyzer) = go_analyzer(&[
-        ("go.mod", "module example.com/original\n\ngo 1.24\n"),
-        ("main.go", "package main\ntype Parent struct{}\n"),
-    ]);
-    let overlay = Arc::new(OverlayProject::new(Arc::clone(&analyzer.project)));
-    assert!(overlay.set(
-        analyzer.project.root().join("go.mod"),
-        "module example.com/rekeyed\n\ngo 1.24\n".to_string()
-    ));
-    let request = analyzer.clone_with_project(Arc::new(overlay.snapshot()));
-    assert!(!request.workspace_declaration_identities_authoritative());
-    assert!(matches!(
-        request.hierarchy_declaration_facts_by_kind(CodeUnitType::Class),
-        Some(rows) if rows.is_empty()
-    ));
-}
-
-#[test]
-#[hardwon(
-    "#8429: the non-authoritative parent lookup recorded no read, so a unit could be reused across a Cargo.toml save"
-)]
-fn definition_parent_under_a_rekeyed_cargo_overlay_records_an_unattributed_read() {
-    let (_temp, analyzer) = rust_analyzer(&[
-        (
-            "Cargo.toml",
-            "[package]\nname = \"original\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        ),
-        ("src/lib.rs", "pub trait Worker { fn run(&self); }\n"),
-    ]);
-    let member = analyzer
-        .get_all_declarations()
-        .into_iter()
-        .find(|unit| unit.identifier() == "run")
-        .expect("trait member must be indexed");
-    let overlay = Arc::new(OverlayProject::new(Arc::clone(&analyzer.project)));
-    assert!(overlay.set(
-        analyzer.project.root().join("Cargo.toml"),
-        "[package]\nname = \"rekeyed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string()
-    ));
-    let request = analyzer.clone_with_project(Arc::new(overlay.snapshot()));
-    assert!(!request.workspace_declaration_identities_authoritative());
-    let (parent, reads) = capture_query_reads(&request, || request.definition_parent_unit(&member));
-    assert_eq!(parent, None);
-    assert!(reads.unattributed_reads() > 0, "{reads:?}");
 }
 
 #[test]
@@ -376,19 +263,19 @@ fn java_nested_member_lookup_accepts_binary_owner_spelling() {
         "Outer.java",
         "package demo; public class Outer { public static class Inner { public void member() {} } }\n",
     )]);
-    initial
-        .store_context
-        .store
-        .conn
-        .execute(|conn| {
-            conn.execute_batch(
-                "CREATE TRIGGER reject_nested_member_blob
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        initial.store_context.store.as_ref(),
+    )
+    .conn
+    .execute(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER reject_nested_member_blob
                  BEFORE INSERT ON blobs
                  BEGIN SELECT RAISE(ABORT, 'retain nested member for lookup'); END;",
-            )?;
-            Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
-        })
-        .expect("install temporary publication failure");
+        )?;
+        Ok::<_, brokk_bifrost_analysis::analyzer::store::StoreError>(())
+    })
+    .expect("install temporary publication failure");
     let file = ProjectFile::new(initial.project.root().to_path_buf(), "Outer.java");
     file.write("package demo; // edited source\npublic class Outer { public static class Inner { public void member() {} } }\n")
         .expect("edit Java source");

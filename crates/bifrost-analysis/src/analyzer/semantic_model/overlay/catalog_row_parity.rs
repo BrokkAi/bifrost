@@ -19,8 +19,8 @@ use crate::analyzer::semantic_model::{
 };
 use crate::analyzer::workspace::EmptyAnalyzer;
 use crate::{Language, TestProject};
-use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements as questions;
-use brokk_bifrost_store::analyzer::store::model_catalog::CatalogRowReaderStoreExt;
+use brokk_bifrost_resolution_api::model_catalog::CatalogRowReaderStoreExt;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements as questions;
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -30,6 +30,70 @@ use std::sync::Arc;
 use tempfile::TempDir;
 
 type Snapshot = BTreeMap<(String, Vec<String>), BTreeSet<String>>;
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18114: PHP modeled type lookups must use ASCII folding in decoded and catalog-backed overlays"
+)]
+fn overlay_php_folded_type_lookup_decoded_and_rows() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    let _languages =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Php]);
+    let mut source: Value = serde_json::from_slice(include_bytes!(
+        "../../../../tests/fixtures/php-model-class-call-binding/codeigniter.json"
+    ))
+    .unwrap();
+    let mut alias = source["shards"][0]["payload"]["types"][0].clone();
+    alias["id"] = json!("t.php.alias");
+    alias["name"] = json!("CodeIgniter.HTTP.Files.MyAlias");
+    alias["type_kind"] = json!("type_alias");
+    alias["locator"]["symbol"] = json!("CodeIgniter.HTTP.Files.MyAlias");
+    source["shards"][0]["payload"]["types"]
+        .as_array_mut()
+        .unwrap()
+        .push(alias);
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (decoded, reader) = catalog_fixture_active(&[pack], "18114-php-folded");
+    let rows = metadata_only_active(&decoded, &reader);
+    assert!(rows.shards.iter().all(|shard| shard.decoded.is_none()));
+    let dir = TempDir::new().unwrap();
+    let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(dir.path(), Language::Php)));
+    for active in [&decoded, &rows] {
+        let overlay = SemanticModelOverlay::build(
+            &analyzer,
+            active,
+            &CancellationToken::new(),
+            u64::MAX,
+            &crate::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let exact = overlay.type_symbols_named_for("CodeIgniter.HTTP.Files.UploadedFile", "php");
+        let folded = overlay.type_symbols_named_for("codeigniter.http.files.uploadedfile", "php");
+        assert_eq!(exact.records.len(), 1, "{exact:?}");
+        assert_eq!(folded.records.len(), 1, "{folded:?}");
+        assert_eq!(exact.records[0].id, folded.records[0].id);
+        let exact_alias = overlay.type_symbols_named_for("CodeIgniter.HTTP.Files.MyAlias", "php");
+        let folded_alias = overlay.type_symbols_named_for("codeigniter.http.files.myalias", "php");
+        assert_eq!(exact_alias.records.len(), 1, "{exact_alias:?}");
+        assert_eq!(folded_alias.records.len(), 1, "{folded_alias:?}");
+        assert_eq!(exact_alias.records[0].id, folded_alias.records[0].id);
+    }
+}
+
+// The fixture is schema 2; newer packs forbid the old engine range.
+#[cfg(test)]
+fn upgrade_v48_fixture(source: &mut Value) {
+    source["schema_version"] = json!(48);
+    source["compatibility"]
+        .as_object_mut()
+        .expect("fixture compatibility")
+        .remove("bifrost");
+}
 
 #[cfg(test)]
 fn neutral_catalog_languages() -> crate::analyzer::languages::neutral_fixture::NeutralRulesFixture {
@@ -333,7 +397,9 @@ fn row_shards(
                 let has_callable_values = decoded.callable_values().is_some();
                 ActiveSemanticModelShard {
                     metadata: Arc::new(
-                        crate::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                        brokk_bifrost_store::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                            hidden_ids: None,
+                            standard_library_selection: None,
                             assumed_rust_toolchain: false,
                             descriptor: manifest
                                 .shards
@@ -475,6 +541,37 @@ pub(super) fn fixture_shards(
     shards: Vec<crate::analyzer::semantic_model::catalog::ValidatedShard>,
     label: &str,
 ) -> Vec<ActiveSemanticModelShard> {
+    let mut private =
+        brokk_bifrost_semantic_model::analyzer::semantic_model::model::HiddenOwnerSet::default();
+    for shard in &shards {
+        if let Some((types, _, _)) = shard.decoded.payload().declaration_facts() {
+            for fact in types
+                .iter()
+                .filter(|fact| fact.jvm_hierarchy_only.is_some())
+            {
+                private.ids.insert(fact.id.clone());
+                private.fqns.insert(fact.name.clone());
+                if let Some(inventory) = &fact.jvm_inventory {
+                    private.ids.extend(
+                        inventory
+                            .additional_members
+                            .iter()
+                            .map(|member| member.id.clone()),
+                    );
+                }
+            }
+        }
+    }
+    for shard in &shards {
+        if let Some((_, members, _)) = shard.decoded.payload().declaration_facts() {
+            for member in members {
+                if private.contains(&member.owner) {
+                    private.ids.insert(member.id.clone());
+                }
+            }
+        }
+    }
+    let private = Arc::new(private);
     shards
         .into_iter()
         .map(|shard| {
@@ -483,7 +580,9 @@ pub(super) fn fixture_shards(
             let has_callable_values = decoded.callable_values().is_some();
             ActiveSemanticModelShard {
                 metadata: Arc::new(
-                    crate::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                    brokk_bifrost_store::analyzer::store::active_models::ActiveSemanticModelShardMetadata {
+                            hidden_ids: Some(Arc::clone(&private)),
+                            standard_library_selection: None,
                         assumed_rust_toolchain: false,
                         descriptor: manifest
                             .shards
@@ -499,6 +598,7 @@ pub(super) fn fixture_shards(
                         source_kind: CatalogPackSourceKind::EphemeralWorkspace,
                         source_id: label.into(),
                         matched_evidence: SemanticModelActivationEvidence {
+            authored_block: None,
                             language: pack.manifest.language.clone(),
                             ecosystem: pack.manifest.ecosystem.clone(),
                             package: None,
@@ -530,7 +630,7 @@ fn catalog_fixture_active(
     label: &str,
 ) -> (
     Arc<ResolvedActiveSemanticModels>,
-    crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
+    crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader,
 ) {
     let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
     let mut shards = Vec::new();
@@ -577,7 +677,7 @@ fn catalog_fixture_active(
             Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
         > = Some(Arc::new(
             crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
-                original.source_reader.as_ref().unwrap().clone(),
+                Arc::new(reader.clone()),
                 &original.active_model_set_hash,
             ),
         ));
@@ -647,7 +747,7 @@ pub(crate) fn python_runtime_claim_fixture() -> Arc<ResolvedActiveSemanticModels
 
 struct CatalogParity {
     active: Arc<ResolvedActiveSemanticModels>,
-    reader: crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
+    reader: crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader,
     overlay: SemanticModelOverlay,
     analyzer: EmptyAnalyzer,
     _directory: TempDir,
@@ -720,7 +820,7 @@ fn assert_catalog_row_index_parity(
         assert_eq!(actual, expected, "{label}: owned raw {family}");
     }
     for shard in &original.shards {
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::rows::SemanticPayloadFamily;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::rows::SemanticPayloadFamily;
         for family in SemanticPayloadFamily::ALL {
             assert_eq!(
                 (&reader as &dyn brokk_bifrost_store_api::model_catalog::CatalogRowReader)
@@ -761,10 +861,10 @@ fn assert_catalog_row_index_parity(
                     .unwrap();
                 let identity = shard.row_store.unwrap();
                 let source = match identity.database {
-                    crate::analyzer::store::active_models::CatalogShardDatabase::Durable => {
+                    brokk_bifrost_store::analyzer::store::active_models::CatalogShardDatabase::Durable => {
                         "durable"
                     }
-                    crate::analyzer::store::active_models::CatalogShardDatabase::Session => {
+                    brokk_bifrost_store::analyzer::store::active_models::CatalogShardDatabase::Session => {
                         "session"
                     }
                 };
@@ -954,7 +1054,7 @@ fn assert_catalog_row_index_parity(
 fn assert_keyed_overlay_entries(
     analyzer: &dyn IAnalyzer,
     original: &Arc<ResolvedActiveSemanticModels>,
-    reader: &crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
+    reader: &crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader,
     before: &SemanticModelOverlay,
     label: &str,
 ) {
@@ -968,10 +1068,11 @@ fn assert_keyed_overlay_entries(
     )
     .unwrap();
     if let Some(rows) = &mut row_overlay.row_source {
-        Arc::make_mut(rows).cache =
-            Some(crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+        Arc::make_mut(rows).cache = Some(
+            brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
                 &crate::retention_budget::RetentionBudget::for_tests(),
-            ));
+            ),
+        );
     }
     assert_overlay_entry_parity(original, &row_active, before, &row_overlay, label);
     let mut entry_ids = BTreeSet::new();
@@ -1740,6 +1841,145 @@ fn a_non_rust_pack_declaring_std_leaves_the_rust_root_undeclared() {
 }
 
 #[test]
+fn receiverless_presence_memo_closed_and_open_questions() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+    use brokk_bifrost_core::retention_budget::RetentionBudget;
+    use brokk_bifrost_resolution_api::active_models::FamilyPresence;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen;
+    use brokk_bifrost_store_api::model_catalog::{
+        CatalogParam, CatalogReadError, CatalogRowError, CatalogRowReader, OwnedCatalogRows,
+    };
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    struct Probe {
+        calls: AtomicUsize,
+        failure: AtomicU8,
+    }
+    impl CatalogRowReader for Probe {
+        fn row_error(&self, operation: &'static str, error: CatalogRowError) -> CatalogReadError {
+            brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(operation, error)
+                .into()
+        }
+        fn owned_rows(
+            &self,
+            _: &str,
+            _: &[(&str, CatalogParam<'_>)],
+            _: &CancellationToken,
+        ) -> Result<OwnedCatalogRows, CatalogReadError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            match self.failure.load(Ordering::Relaxed) {
+                1 => return Err(CatalogError::FamilyOpen(FamilyOpen::jvm_cancelled()).into()),
+                2 => {
+                    return Err(
+                        CatalogError::FamilyOpen(FamilyOpen::jvm("injected failure")).into(),
+                    );
+                }
+                _ => {}
+            }
+            Ok(OwnedCatalogRows {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+    }
+    let mut source: Value = serde_json::from_slice(include_bytes!(
+        "../../../../testdata/semantic-model-packs/procedure-summaries-v1.json"
+    ))
+    .unwrap();
+    source["language"] = json!("rust");
+    source["ecosystem"] = json!("cargo");
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (decoded, reader) = catalog_fixture_active(&[pack], "receiverless-presence");
+    let rows = metadata_only_active(&decoded, &reader);
+    let probe = Arc::new(Probe {
+        calls: AtomicUsize::new(0),
+        failure: AtomicU8::new(0),
+    });
+    let statements = Arc::new(AtomicUsize::new(0));
+    let observed = statements.clone();
+    let _trace = attach_listener(
+        &reader.connection.lock().unwrap(),
+        Arc::new(move |event| {
+            if let ListenerEvent::Statement { .. } = event {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+    );
+    let mut selected = rows.test_with_question_reader(probe.clone());
+    let budget = RetentionBudget::for_test_capacity(64 * 1024);
+    let region = budget.region("semantic_models.presence_memo", None);
+    selected.attach_presence_memo(&region);
+    let directory = TempDir::new().unwrap();
+    let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Rust)));
+    for (member, expected) in [
+        ("wrapper", FamilyPresence::Present),
+        ("missing", FamilyPresence::Absent),
+    ] {
+        let mut cold = None;
+        for iteration in 0..2 {
+            let scope =
+                crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let before = probe.calls.load(Ordering::Relaxed);
+            let sql_before = statements.load(Ordering::Relaxed);
+            let (answer, receipt) = crate::analyzer::capture_query_reads(&analyzer, || {
+                selected.has_receiverless_procedure_summary_member("rust", "com/acme/Flows", member)
+            });
+            assert_eq!(answer, expected);
+            let delta = probe.calls.load(Ordering::Relaxed) - before;
+            assert_eq!(delta, usize::from(iteration == 0));
+            let sql_delta = statements.load(Ordering::Relaxed) - sql_before;
+            if iteration == 0 {
+                assert!(sql_delta > 0);
+            } else {
+                assert_eq!(sql_delta, 0);
+            }
+            let reads = (receipt.keys(), scope.captured_read_incompleteness());
+            if let Some(cold) = &cold {
+                assert_eq!(&reads, cold);
+            } else {
+                cold = Some(reads);
+            }
+        }
+    }
+    assert_eq!(region.stats().entries, 2);
+    let mut other = selected.clone();
+    other.active_model_set_hash = "different-selection".into();
+    other.attach_presence_memo(&region);
+    let before = probe.calls.load(Ordering::Relaxed);
+    assert_eq!(
+        other.has_receiverless_procedure_summary_member("rust", "com/acme/Flows", "missing"),
+        FamilyPresence::Absent
+    );
+    assert_eq!(probe.calls.load(Ordering::Relaxed), before + 1);
+    assert_eq!(region.stats().entries, 3);
+    for (failure, open) in [
+        (1, FamilyOpen::jvm_cancelled()),
+        (2, FamilyOpen::jvm("injected failure")),
+    ] {
+        probe.failure.store(failure, Ordering::Relaxed);
+        for _ in 0..2 {
+            let before = probe.calls.load(Ordering::Relaxed);
+            assert_eq!(
+                selected.has_receiverless_procedure_summary_member(
+                    "rust",
+                    "com/acme/Flows.class",
+                    "open"
+                ),
+                FamilyPresence::Open(open)
+            );
+            assert_eq!(probe.calls.load(Ordering::Relaxed), before + 1);
+            assert_eq!(region.stats().entries, 3);
+        }
+    }
+}
+
+#[test]
 fn row_backed_declares_type_root_memo_charges_owner_budget_and_releases_on_invalidate() {
     use crate::analyzer::semantic_model::SourceFormat;
     use crate::analyzer::semantic_model::compiler::{CompilerOptions, compile_source};
@@ -1754,9 +1994,9 @@ fn row_backed_declares_type_root_memo_charges_owner_budget_and_releases_on_inval
     let (rust, rust_reader) = catalog_fixture_active(&[pack], "rust-std-budget");
     let mut row_backed = (*metadata_only_active(&rust, &rust_reader)).clone();
 
-    let budget = RetentionBudget::new(64 * 1024);
-    let region = budget.region("semantic_models.type_root_memo", None);
-    row_backed.attach_type_root_memo(&region);
+    let budget = RetentionBudget::for_test_capacity(64 * 1024);
+    let region = budget.region("semantic_models.presence_memo", None);
+    row_backed.attach_presence_memo(&region);
 
     assert!(row_backed.declares_type_root("std"));
     assert!(!row_backed.declares_type_root("zzz"));
@@ -1781,8 +2021,8 @@ fn row_backed_declares_type_root_memo_charges_owner_budget_and_releases_on_inval
 
     // A zero-capacity budget refuses admission while answers stay exact.
     let zero_budget = RetentionBudget::new(0);
-    let zero_region = zero_budget.region("semantic_models.type_root_memo", None);
-    row_backed.attach_type_root_memo(&zero_region);
+    let zero_region = zero_budget.region("semantic_models.presence_memo", None);
+    row_backed.attach_presence_memo(&zero_region);
     assert!(row_backed.declares_type_root("std"));
     assert!(!row_backed.declares_type_root("zzz"));
     let zero_stats = zero_region.stats();
@@ -1825,7 +2065,7 @@ fn row_backed_declares_type_root_applies_declaration_guards() {
         &mutable.shards,
         SemanticModelRuntimeLimits::default(),
         &CancellationToken::new(),
-        &mut mutable.report,
+        &mut mutable.activation_report().clone(),
     )
     .unwrap();
     assert!(
@@ -1869,7 +2109,7 @@ fn row_backed_declares_type_root_applies_declaration_guards() {
         &mutable.shards,
         SemanticModelRuntimeLimits::default(),
         &CancellationToken::new(),
-        &mut mutable.report,
+        &mut mutable.activation_report().clone(),
     )
     .unwrap();
     assert!(
@@ -1926,7 +2166,7 @@ fn row_backed_declares_type_root_applies_declaration_guards() {
         &mutable.shards,
         SemanticModelRuntimeLimits::default(),
         &CancellationToken::new(),
-        &mut mutable.report,
+        &mut mutable.activation_report().clone(),
     )
     .unwrap();
     assert!(
@@ -2117,6 +2357,7 @@ fn catalog_full_ordered_selectors_preserve_activation_and_explanations() {
                         })
                     };
                 let evidence = SemanticModelActivationEvidence {
+            authored_block: None,
                     language: loaded.manifest.language.clone(),
                     ecosystem: loaded.manifest.ecosystem.clone(),
                     package: coordinate(&selector.package),
@@ -2125,10 +2366,11 @@ fn catalog_full_ordered_selectors_preserve_activation_and_explanations() {
                     target: selector.targets.first().cloned(),
                     configuration: selector.configurations.first().cloned(),
                     production_input_digest: None,
-verified_raw_artifacts: (selector.artifact_sha256.clone()).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
+verified_raw_artifacts: (selector.artifact_sha256.clone()).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
                 };
                 cases.push(vec![evidence.clone()]);
                 cases.push(vec![SemanticModelActivationEvidence {
+                    authored_block: None,
                     package: None,
                     module: None,
                     toolchain: None,
@@ -2139,10 +2381,11 @@ verified_raw_artifacts: (selector.artifact_sha256.clone()).into_iter().map(|sha2
                     ..evidence.clone()
                 }]);
                 cases.push(vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     target: Some("nonmatching-target".into()),
                     configuration: Some("nonmatching-configuration".into()),
                     production_input_digest: None,
-verified_raw_artifacts: (Some("ff".repeat(32))).into_iter().map(|sha256: String| brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
+verified_raw_artifacts: (Some("ff".repeat(32))).into_iter().map(|sha256: String| brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha256)).collect(),
                     ..evidence
                 }]);
             }
@@ -2205,7 +2448,7 @@ pub fn assert_active_group_parity(
         active,
         active
             .source_reader
-            .as_ref()
+            .as_deref()
             .expect("activated catalog reader"),
     )
 }
@@ -2213,7 +2456,7 @@ pub fn assert_active_group_parity(
 fn assert_group_parity_with_reader(
     analyzer: &dyn IAnalyzer,
     active: &ResolvedActiveSemanticModels,
-    reader: &crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
+    reader: &dyn crate::analyzer::store::model_catalog::ActivationCatalogReader,
 ) -> (usize, usize) {
     let mut type_ids = BTreeSet::new();
     let mut member_ids = BTreeSet::new();
@@ -2261,11 +2504,13 @@ fn assert_group_parity_with_reader(
 
 fn assert_active_keyed_parity(
     decoded: &ResolvedActiveSemanticModels,
-    reader: &crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
+    reader: &crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader,
 ) {
     use crate::analyzer::semantic_model::RuleTriggerKey;
     let rows = metadata_only_active(decoded, reader);
-    fn single_reader_rows<R>(family: crate::analyzer::store::active_models::FamilyRows<R>) -> R {
+    fn single_reader_rows<R>(
+        family: brokk_bifrost_store::analyzer::store::active_models::FamilyRows<R>,
+    ) -> R {
         assert!(
             family.jvm_open.is_none(),
             "the parity oracle compares single-reader paths"
@@ -2275,7 +2520,7 @@ fn assert_active_keyed_parity(
     fn records<T: Serialize>(
         records: Vec<crate::analyzer::semantic_model::ActivatedSemanticModelRecord<T>>,
     ) -> Vec<String> {
-        payloads(records.into_iter().map(|r| (r.record, r.shard)))
+        payloads(records.into_iter().map(|r| r.into_parts()))
     }
     fn matched<T: Serialize>(
         label: &str,
@@ -2686,7 +2931,15 @@ fn summary_match(
 #[doc(hidden)]
 pub fn metadata_only_active(
     decoded: &ResolvedActiveSemanticModels,
-    reader: &crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
+    reader: &crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader,
+) -> Arc<ResolvedActiveSemanticModels> {
+    metadata_only_active_with_reader(decoded, Arc::new(reader.clone()))
+}
+
+#[doc(hidden)]
+pub fn metadata_only_active_with_reader(
+    decoded: &ResolvedActiveSemanticModels,
+    reader: Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader>,
 ) -> Arc<ResolvedActiveSemanticModels> {
     let mut rows = active(
         decoded
@@ -2700,18 +2953,19 @@ pub fn metadata_only_active(
             })
             .collect(),
     );
-    rows.report = decoded.report.clone();
+    rows.set_report_for_test(decoded.activation_report().clone());
     rows.active_model_set_hash = decoded.active_model_set_hash.clone();
     rows.extraction_gaps = decoded.extraction_gaps.clone();
     rows.extraction_gaps_by_declaration = decoded.extraction_gaps_by_declaration.clone();
     rows.packs_naming_every_loss = decoded.packs_naming_every_loss.clone();
-    let reader = Arc::new(reader.clone());
+    rows.packs_requiring_loss_receipt = decoded.packs_requiring_loss_receipt.clone();
     {
         let installed_source: Option<
             Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
         > = Some(Arc::new(
             crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
-                Arc::clone(&reader),
+                Arc::clone(&reader)
+                    as Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader>,
                 &rows.active_model_set_hash,
             ),
         ));
@@ -2734,10 +2988,1721 @@ pub fn metadata_only_active(
 
 #[cfg(test)]
 #[test]
+fn constructor_index_limits_match_for_large_decoded_and_row_backings() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_resolution_api::active_models::{
+        owner_constructor_family_confined, provider_hierarchy_owners,
+    };
+
+    // 70,000 short postings crossed the former SQL-only transport allowance,
+    // although 35,000 distinct owners and all postings fit semantic limits.
+    // The second case exceeds the shared 65,536 distinct-owner limit.
+    for (count, repeated_owners, should_fit) in [(70_000usize, true, true), (65_537, false, false)]
+    {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        upgrade_v48_fixture(&mut source);
+        let payload = &mut source["shards"][0]["payload"];
+        let owner_count = if repeated_owners { count / 2 } else { count };
+        let types = payload["types"].as_array_mut().unwrap();
+        types.extend((1..owner_count).map(|number| json!({
+            "id":format!("type.synthetic.{number}"), "name":format!("com.acme.Synthetic{number}"),
+            "type_kind":"class", "visibility":"public",
+            "locator":{"kind":"artifact", "path":"fixture.class", "symbol":format!("com.acme.Synthetic{number}")}
+        })));
+        payload["members"] = Value::Array((0..count).map(|i| {
+            let number = if repeated_owners { i / 2 } else { i };
+            let owner = if number == 0 { "type.widget".to_owned() } else { format!("type.synthetic.{number}") };
+            json!({"id":format!("member.synthetic.{i}"), "owner":owner, "name":"create", "member_kind":"constructor", "visibility":"public", "locator":{"kind":"artifact", "path":"fixture.class", "symbol":"create"}})
+        }).collect());
+        payload["relations"] = json!([]);
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (mut decoded, reader) = catalog_fixture_active(&[pack], "constructor-limit-parity");
+        let mut rows = metadata_only_active(&decoded, &reader);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+        let region = budget.region_with_byte_cap("test.constructor-limit-parity", 32 * 1024 * 1024);
+        Arc::get_mut(&mut decoded)
+            .unwrap()
+            .attach_constructor_index(&region);
+        Arc::get_mut(&mut rows)
+            .unwrap()
+            .attach_constructor_index(&region);
+        let provider = decoded.shards[0].inventory_provider_id();
+        for active in [&*decoded, &*rows] {
+            let owner = provider_hierarchy_owners(active, &provider, "type.widget", "java")
+                .unwrap()
+                .remove(0);
+            let result =
+                owner_constructor_family_confined(active, &owner, &CancellationToken::new());
+            if should_fit {
+                assert!(result.unwrap());
+                assert_eq!(
+                    active.constructor_index_postings_for_test(&owner),
+                    Some(count)
+                );
+            } else {
+                assert!(result.is_err(), "over-limit inventory must remain open");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn constructor_index_counts_projected_and_private_postings_once() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_resolution_api::active_models::{
+        owner_constructor_family_confined, provider_hierarchy_owners,
+    };
+
+    for visible_count in [1, 2] {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        upgrade_v48_fixture(&mut source);
+        let payload = &mut source["shards"][0]["payload"];
+        let mut constructor = payload["members"][0].clone();
+        constructor["member_kind"] = json!("constructor");
+        let mut visible_members = Vec::new();
+        for index in 0..visible_count {
+            let mut member = constructor.clone();
+            member["id"] = json!(format!("member.visible.{index}"));
+            member["owner"] = json!("type.widget");
+            if index == 0 {
+                member["guard"] = json!({"required_targets": ["windows"]});
+            }
+            visible_members.push(member);
+        }
+        let inventory = |members: Vec<Value>| {
+            json!({
+                "callables_complete": true, "values_complete": true, "types_complete": true,
+                "supertypes_complete": true, "supertypes": [], "nested_types": [], "additional_members": members
+            })
+        };
+        let mut hidden = payload["types"][0].clone();
+        hidden["id"] = json!("type.hidden");
+        hidden["name"] = json!("com.acme.Hidden");
+        hidden["visibility"] = json!("private");
+        hidden["aliases"] = json!([]);
+        hidden["extension_surfaces"] = json!([]);
+        hidden["hierarchy"] = json!([]);
+        hidden["jvm_hierarchy_only"] = json!({"module":"java.base", "package":"com.acme", "enclosing":[], "declaration":"type.hidden"});
+        let mut private_extra = constructor.clone();
+        private_extra["id"] = json!("member.hidden.extra");
+        private_extra["owner"] = json!("type.hidden");
+        hidden["jvm_inventory"] = inventory(vec![private_extra]);
+        payload["types"][0]["hierarchy"] =
+            json!([{"hierarchy_kind":"extends", "target":{"kind":"declared", "id":"type.hidden"}}]);
+        payload["types"][0]["jvm_inventory"] = inventory(visible_members);
+        payload["types"].as_array_mut().unwrap().push(hidden);
+        constructor["id"] = json!("member.hidden.raw");
+        constructor["owner"] = json!("type.hidden");
+        payload["members"] = json!([constructor]);
+        payload["relations"] = json!([]);
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (mut decoded, reader) = catalog_fixture_active(&[pack], "constructor-posting-count");
+        let mut rows = metadata_only_active(&decoded, &reader);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+        let region =
+            budget.region_with_byte_cap("test.constructor-posting-count", 32 * 1024 * 1024);
+        Arc::get_mut(&mut decoded)
+            .unwrap()
+            .attach_constructor_index(&region);
+        Arc::get_mut(&mut rows)
+            .unwrap()
+            .attach_constructor_index(&region);
+        let provider = decoded.shards[0].inventory_provider_id();
+        for active in [&*decoded, &*rows] {
+            let owner = provider_hierarchy_owners(active, &provider, "type.widget", "java")
+                .unwrap()
+                .remove(0);
+            assert!(
+                !owner_constructor_family_confined(active, &owner, &CancellationToken::new())
+                    .unwrap()
+            );
+            assert_eq!(
+                active.constructor_index_postings_for_test(&owner),
+                Some(visible_count + 2)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn constructor_request_owned_refuses_unsealed_through_activation_source() {
+    use crate::analyzer::semantic_model::runtime::FamilyOpen;
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_resolution_api::active_models::{
+        owner_constructor_family_confined, provider_hierarchy_owners,
+    };
+    use brokk_bifrost_resolution_api::model_catalog::{
+        CatalogPackSourceKind, CatalogRowReader, ReaderBinding, RequestRowReader,
+        RequestRowReaderSource,
+    };
+
+    struct ForgedSource {
+        reader: Arc<dyn CatalogRowReader + Send + Sync>,
+        provider: String,
+        certified: bool,
+    }
+    impl std::fmt::Debug for ForgedSource {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ForgedSource").finish_non_exhaustive()
+        }
+    }
+    impl RequestRowReaderSource for ForgedSource {
+        fn reads_through_activation(&self) -> bool {
+            true
+        }
+        fn jvm_reader(
+            &self,
+            _: &ResolvedActiveSemanticModels,
+        ) -> Result<RequestRowReader, FamilyOpen> {
+            Ok(RequestRowReader {
+                derivation_extension: Default::default(),
+                certified_providers: if self.certified {
+                    [self.provider.clone()].into_iter().collect()
+                } else {
+                    Default::default()
+                },
+                inventory_generation: Some(0),
+                inventory_clock: None,
+                reader: Arc::clone(&self.reader),
+                binding: ReaderBinding([0; 32]),
+            })
+        }
+    }
+
+    for (certified, mismatch) in [(false, false), (true, false), (true, true)] {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        upgrade_v48_fixture(&mut source);
+        source["shards"][0]["payload"]["members"][0]["member_kind"] = json!("constructor");
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (decoded, reader) = catalog_fixture_active(&[pack], "constructor-unsealed-reader");
+        let mut rows = metadata_only_active(&decoded, &reader);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+        let region =
+            budget.region_with_byte_cap("test.constructor-unsealed-reader", 32 * 1024 * 1024);
+        let active = Arc::get_mut(&mut rows).unwrap();
+        for shard in &mut active.shards {
+            let shard = Arc::get_mut(shard).unwrap();
+            Arc::make_mut(&mut shard.metadata).source_kind = CatalogPackSourceKind::Installed;
+        }
+        let provider = active.shards[0].inventory_provider_id();
+        let source_reader: Arc<dyn CatalogRowReader + Send + Sync> = if mismatch {
+            Arc::new(reader.clone())
+        } else {
+            active.source_reader.as_ref().unwrap().clone()
+        };
+        active
+            .install_request_source(Some(Arc::new(ForgedSource {
+                reader: source_reader,
+                provider: provider.clone(),
+                certified,
+            })))
+            .unwrap();
+        active.attach_constructor_index(&region);
+        let owner = provider_hierarchy_owners(active, &provider, "type.widget", "java")
+            .unwrap()
+            .remove(0);
+        assert!(
+            owner_constructor_family_confined(active, &owner, &CancellationToken::new()).is_err(),
+            "uncertified or unsealed fields cannot authorize a proof (certified={certified}, mismatch={mismatch})"
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(
+            owner_constructor_family_confined(active, &owner, &cancelled)
+                .unwrap_err()
+                .is_cancellation()
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn constructor_index_refused_admission_returns_verified_result_and_recomputes() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+    use brokk_bifrost_resolution_api::active_models::{
+        owner_constructor_family_confined, provider_hierarchy_owners,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for guarded in [false, true] {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        upgrade_v48_fixture(&mut source);
+        let member = &mut source["shards"][0]["payload"]["members"][0];
+        member["member_kind"] = json!("constructor");
+        if guarded {
+            member["guard"] = json!({"required_targets": ["windows"]});
+        }
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (mut decoded, reader) =
+            catalog_fixture_active(&[pack], "constructor-refused-admission");
+        let mut rows = metadata_only_active(&decoded, &reader);
+        let provider = rows.shards[0].inventory_provider_id();
+        let owner = provider_hierarchy_owners(&rows, &provider, "type.widget", "java")
+            .unwrap()
+            .remove(0);
+        let token = CancellationToken::new();
+        assert!(
+            owner_constructor_family_confined(&rows, &owner, &token).is_err(),
+            "genuinely cacheless remains open"
+        );
+        let zero_budget =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(0);
+        let zero_region = zero_budget.region_with_byte_cap("test.constructor-refusal", 1);
+        Arc::get_mut(&mut rows)
+            .unwrap()
+            .attach_constructor_index(&zero_region);
+        Arc::get_mut(&mut decoded)
+            .unwrap()
+            .attach_constructor_index(&zero_region);
+        let decoded_owner = provider_hierarchy_owners(&decoded, &provider, "type.widget", "java")
+            .unwrap()
+            .remove(0);
+        for _ in 0..2 {
+            assert_eq!(
+                owner_constructor_family_confined(&decoded, &decoded_owner, &token).unwrap(),
+                !guarded
+            );
+            assert!(
+                decoded
+                    .constructor_index_postings_for_test(&decoded_owner)
+                    .is_none()
+            );
+        }
+        let scans = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&scans);
+        let _trace = attach_listener(
+            &reader.connection.lock().unwrap(),
+            Arc::new(move |event: ListenerEvent<'_>| {
+                if let ListenerEvent::Statement { sql: Some(sql), .. } = event
+                    && sql.contains("owner_bytes")
+                    && sql.contains("member_json")
+                {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        );
+        for attempt in 1..=2 {
+            assert_eq!(
+                owner_constructor_family_confined(&rows, &owner, &token).unwrap(),
+                !guarded
+            );
+            assert_eq!(
+                scans.load(Ordering::Relaxed),
+                attempt,
+                "refusal must recompute"
+            );
+        }
+        assert!(zero_region.stats().refused_admissions >= 4);
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(
+            owner_constructor_family_confined(&rows, &owner, &cancelled)
+                .unwrap_err()
+                .is_cancellation()
+        );
+        assert_eq!(scans.load(Ordering::Relaxed), 2);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+        let region =
+            budget.region_with_byte_cap("test.constructor-refusal-retry", 32 * 1024 * 1024);
+        Arc::get_mut(&mut rows)
+            .unwrap()
+            .attach_constructor_index(&region);
+        assert_eq!(
+            owner_constructor_family_confined(&rows, &owner, &token).unwrap(),
+            !guarded
+        );
+        assert_eq!(
+            owner_constructor_family_confined(&rows, &owner, &token).unwrap(),
+            !guarded
+        );
+        assert_eq!(
+            scans.load(Ordering::Relaxed),
+            3,
+            "admitted retry should be reused"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn constructor_index_cold_flight_waiters_retry_and_cancel_independently() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+    use brokk_bifrost_resolution_api::active_models::{
+        owner_constructor_family_confined, provider_hierarchy_owners,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for mode in ["both", "cancel-waiter", "cancel-builder"] {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        upgrade_v48_fixture(&mut source);
+        source["shards"][0]["payload"]["members"][0]["member_kind"] = json!("constructor");
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (decoded, reader) = catalog_fixture_active(&[pack], "constructor-flight");
+        let mut rows = metadata_only_active(&decoded, &reader);
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+        let region = budget.region_with_byte_cap("test.constructor-flight", 32 * 1024 * 1024);
+        Arc::get_mut(&mut rows)
+            .unwrap()
+            .attach_constructor_index(&region);
+        let provider = rows.shards[0].inventory_provider_id();
+        let owner = provider_hierarchy_owners(&rows, &provider, "type.widget", "java")
+            .unwrap()
+            .remove(0);
+        let counts = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&counts);
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let observer_gate = Arc::clone(&gate);
+        let (entered, started) = std::sync::mpsc::channel();
+        let _trace = attach_listener(
+            &reader.connection.lock().unwrap(),
+            Arc::new(move |event: ListenerEvent<'_>| {
+                if let ListenerEvent::Statement { sql: Some(sql), .. } = event
+                    && sql.contains("owner_bytes")
+                    && sql.contains("member_json")
+                    && observed.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    let _ = entered.send(());
+                    let (lock, changed) = &*observer_gate;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = changed.wait(released).unwrap();
+                    }
+                }
+            }),
+        );
+        let builder_token = CancellationToken::new();
+        let waiter_token = CancellationToken::new();
+        std::thread::scope(|scope| {
+            struct ReleaseOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+            impl Drop for ReleaseOnDrop {
+                fn drop(&mut self) {
+                    let (lock, changed) = &*self.0;
+                    *lock.lock().unwrap_or_else(|error| error.into_inner()) = true;
+                    changed.notify_all();
+                }
+            }
+            let _release = ReleaseOnDrop(Arc::clone(&gate));
+            let builder =
+                scope.spawn(|| owner_constructor_family_confined(&rows, &owner, &builder_token));
+            started
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("cold SQL must start");
+            let waiter =
+                scope.spawn(|| owner_constructor_family_confined(&rows, &owner, &waiter_token));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while rows.constructor_index_waiters_for_test() == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "waiter must join cold flight"
+                );
+                std::thread::yield_now();
+            }
+            if mode == "cancel-builder" {
+                builder_token.cancel();
+            }
+            if mode == "cancel-waiter" {
+                waiter_token.cancel();
+                assert!(waiter.join().unwrap().unwrap_err().is_cancellation());
+                let (lock, changed) = &*gate;
+                *lock.lock().unwrap() = true;
+                changed.notify_all();
+                assert!(builder.join().unwrap().unwrap());
+            } else {
+                let (lock, changed) = &*gate;
+                *lock.lock().unwrap() = true;
+                changed.notify_all();
+                let result = builder.join().unwrap();
+                if mode == "cancel-builder" {
+                    assert!(result.unwrap_err().is_cancellation());
+                } else {
+                    assert!(result.unwrap());
+                }
+                assert!(waiter.join().unwrap().unwrap());
+            }
+        });
+        let expected_scans = if mode == "cancel-builder" { 2 } else { 1 };
+        assert_eq!(counts.load(Ordering::SeqCst), expected_scans, "{mode}");
+        assert!(
+            owner_constructor_family_confined(&rows, &owner, &CancellationToken::new()).unwrap()
+        );
+        assert_eq!(
+            counts.load(Ordering::SeqCst),
+            expected_scans,
+            "{mode} warm lookup"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn constructor_index_reuses_one_scan_for_distinct_owners_and_rebuilds_after_eviction() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+    use brokk_bifrost_resolution_api::active_models::{
+        owner_constructor_family_confined, provider_hierarchy_owners,
+    };
+
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    upgrade_v48_fixture(&mut source);
+    let payload = &mut source["shards"][0]["payload"];
+    let mut second = payload["types"][0].clone();
+    second["id"] = json!("type.second");
+    second["name"] = json!("com.acme.Second");
+    second["aliases"] = json!([]);
+    payload["types"].as_array_mut().unwrap().push(second);
+    let mut first_member = payload["members"][0].clone();
+    first_member["member_kind"] = json!("constructor");
+    let mut second_member = first_member.clone();
+    second_member["id"] = json!("member.second.constructor");
+    second_member["owner"] = json!("type.second");
+    payload["members"] = json!([first_member, second_member]);
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (decoded, reader) = catalog_fixture_active(&[pack], "constructor-index");
+    let mut rows = metadata_only_active(&decoded, &reader);
+    let provider = rows.shards[0].inventory_provider_id();
+    let first = provider_hierarchy_owners(&rows, &provider, "type.widget", "java")
+        .unwrap()
+        .remove(0);
+    let second = provider_hierarchy_owners(&rows, &provider, "type.second", "java")
+        .unwrap()
+        .remove(0);
+    let token = CancellationToken::new();
+    assert!(owner_constructor_family_confined(&rows, &first, &token).is_err());
+    let zero_budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(0);
+    let zero_region = zero_budget.region_with_byte_cap("test.constructor-index-refused", 1);
+    Arc::get_mut(&mut rows)
+        .unwrap()
+        .attach_constructor_index(&zero_region);
+    assert!(owner_constructor_family_confined(&rows, &first, &token).unwrap());
+    let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+    let region = budget.region_with_byte_cap("test.constructor-index", 32 * 1024 * 1024);
+    Arc::get_mut(&mut rows)
+        .unwrap()
+        .attach_constructor_index(&region);
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = Arc::clone(&count);
+    let _trace = attach_listener(
+        &reader.connection.lock().unwrap(),
+        Arc::new(move |event: ListenerEvent<'_>| {
+            if let ListenerEvent::Statement { sql: Some(sql), .. } = event
+                && sql.contains("owner_bytes")
+                && sql.contains("member_json")
+            {
+                observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }),
+    );
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(owner_constructor_family_confined(&rows, &first, &cancelled).is_err());
+    assert!(owner_constructor_family_confined(&rows, &first, &token).unwrap());
+    assert!(owner_constructor_family_confined(&rows, &second, &token).unwrap());
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(owner_constructor_family_confined(&rows, &second, &cancelled).is_err());
+    region.invalidate_all();
+    assert!(owner_constructor_family_confined(&rows, &second, &token).unwrap());
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 2);
+    Arc::get_mut(&mut rows).unwrap().source_reader = Some(Arc::new(reader.clone()));
+    assert!(owner_constructor_family_confined(&rows, &first, &token).unwrap());
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 3);
+}
+
+#[cfg(test)]
+#[test]
+fn guarded_constructor_question_preserves_guards_across_backings() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_resolution_api::active_models::{
+        owner_constructor_family_confined, provider_hierarchy_owners,
+    };
+    let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+    let region = budget.region_with_byte_cap("test.constructor_index", 32 * 1024 * 1024);
+    for hidden in [false, true] {
+        for additional in [false, true] {
+            for guarded in [false, true] {
+                let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/testdata/semantic-model-packs/declarations-v1.json"
+                )))
+                .unwrap();
+                upgrade_v48_fixture(&mut source);
+                let payload = &mut source["shards"][0]["payload"];
+                if hidden {
+                    payload["types"][0]["jvm_hierarchy_only"] = json!({
+                        "module": "java.base", "package": "com.acme", "enclosing": [], "declaration": "type.widget"
+                    });
+                }
+                let mut constructor = payload["members"][0].clone();
+                constructor["member_kind"] = json!("constructor");
+                if guarded {
+                    constructor["guard"] = json!({"required_targets": ["windows"]});
+                }
+                if additional {
+                    payload["members"] = json!([]);
+                    payload["relations"] = json!([]);
+                    payload["types"][0]["jvm_inventory"] = json!({
+                        "callables_complete": true, "values_complete": true,
+                        "types_complete": true, "supertypes_complete": true,
+                        "supertypes": [], "nested_types": [], "additional_members": [constructor]
+                    });
+                } else {
+                    payload["members"][0] = constructor;
+                }
+                let pack = compile_source(
+                    SourceFormat::Json,
+                    &serde_json::to_vec(&source).unwrap(),
+                    &CompilerOptions::default(),
+                )
+                .unwrap();
+                let (mut decoded, reader) = catalog_fixture_active(&[pack], "guarded-constructor");
+                let mut rows = metadata_only_active(&decoded, &reader);
+                Arc::get_mut(&mut decoded)
+                    .unwrap()
+                    .attach_constructor_index(&region);
+                Arc::get_mut(&mut rows)
+                    .unwrap()
+                    .attach_constructor_index(&region);
+                let provider = decoded.shards[0].inventory_provider_id();
+                for active in [&*decoded, &*rows] {
+                    let owners =
+                        provider_hierarchy_owners(active, &provider, "type.widget", "java")
+                            .unwrap();
+                    assert_eq!(owners.len(), 1);
+                    let token = CancellationToken::new();
+                    assert_eq!(
+                        owner_constructor_family_confined(active, &owners[0], &token).unwrap(),
+                        !guarded,
+                        "confinement hidden={hidden} additional={additional} guarded={guarded}"
+                    );
+                    token.cancel();
+                    assert!(owner_constructor_family_confined(active, &owners[0], &token).is_err());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn constructor_confinement_refuses_remote_and_inactive_shards() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_resolution_api::active_models::{
+        owner_constructor_family_confined, provider_hierarchy_owners,
+    };
+    let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_tests();
+    let region = budget.region_with_byte_cap("test.constructor_index", 32 * 1024 * 1024);
+    for additional in [false, true] {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        upgrade_v48_fixture(&mut source);
+        let mut remote = source["shards"][0].clone();
+        remote["id"] = json!("declarations.remote");
+        remote["payload"]["types"][0]["id"] = json!("type.remote");
+        remote["payload"]["types"][0]["name"] = json!("com.acme.Remote");
+        remote["payload"]["types"][0]["aliases"] = json!([]);
+        let mut constructor = remote["payload"]["members"][0].clone();
+        constructor["id"] = json!("member.remote.constructor");
+        constructor["owner"] = json!("type.widget");
+        constructor["member_kind"] = json!("constructor");
+        remote["payload"]["relations"] = json!([]);
+        if additional {
+            remote["payload"]["members"] = json!([]);
+            remote["payload"]["types"][0]["jvm_inventory"] = json!({
+                "callables_complete": true, "values_complete": true, "types_complete": true,
+                "supertypes_complete": true, "supertypes": [], "nested_types": [], "additional_members": [constructor]
+            });
+        } else {
+            remote["payload"]["members"] = json!([constructor]);
+        }
+        source["shards"].as_array_mut().unwrap().push(remote);
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (mut decoded, reader) =
+            catalog_fixture_active(std::slice::from_ref(&pack), "remote-constructor");
+        let mut rows = metadata_only_active(&decoded, &reader);
+        Arc::get_mut(&mut decoded)
+            .unwrap()
+            .attach_constructor_index(&region);
+        Arc::get_mut(&mut rows)
+            .unwrap()
+            .attach_constructor_index(&region);
+        let provider = decoded.shards[0].inventory_provider_id();
+        for active in [&*decoded, &*rows] {
+            let owners =
+                provider_hierarchy_owners(active, &provider, "type.widget", "java").unwrap();
+            assert_eq!(owners.len(), 1);
+            assert!(
+                !owner_constructor_family_confined(active, &owners[0], &CancellationToken::new())
+                    .unwrap(),
+                "additional={additional}"
+            );
+        }
+        let validated = validate_pack(&pack, &DecodeLimits::default()).unwrap();
+        let mut fresh = fixture_shards(&pack, validated.shards, "partial-constructor");
+        let root = fresh
+            .drain(..)
+            .find(|shard| shard.descriptor.shard_id == "declarations.widget")
+            .unwrap();
+        let mut partial = active(vec![root]);
+        partial.attach_constructor_index(&region);
+        let owners = provider_hierarchy_owners(&partial, &provider, "type.widget", "java").unwrap();
+        assert!(
+            owner_constructor_family_confined(&partial, &owners[0], &CancellationToken::new())
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scoped_hidden_member_guard_question_is_bounded_and_preserves_ordinals() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_resolution_api::active_models::{
+        owner_has_guarded_named_member_bounded, owner_provider_members_bounded,
+        provider_hierarchy_owners,
+    };
+    for mode in [
+        "same",
+        "same-matching",
+        "same-excluded",
+        "other",
+        "alias",
+        "additional",
+        "unguarded",
+    ] {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        upgrade_v48_fixture(&mut source);
+        let payload = &mut source["shards"][0]["payload"];
+        payload["types"][0]["jvm_hierarchy_only"] = json!({
+            "module": "java.base", "package": "com.acme", "enclosing": [], "declaration": "type.widget"
+        });
+        let mut competitor = payload["members"][0].clone();
+        competitor["id"] = json!("member.widget.guarded");
+        competitor["name"] = json!(if mode.starts_with("same") || mode == "additional" {
+            "create"
+        } else {
+            "other"
+        });
+        if mode == "alias" {
+            competitor["aliases"] = json!(["create"]);
+        }
+        if mode != "unguarded" {
+            competitor["guard"] = json!({"required_targets": ["windows"]});
+        }
+        if mode == "additional" {
+            payload["types"][0]["jvm_inventory"] = json!({
+                "callables_complete": true, "values_complete": true, "types_complete": true,
+                "supertypes_complete": true, "supertypes": [], "nested_types": [], "additional_members": [competitor]
+            });
+        } else {
+            payload["members"].as_array_mut().unwrap().push(competitor);
+        }
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (mut decoded, reader) = catalog_fixture_active(&[pack], "hidden-member-guard");
+        if matches!(mode, "same-matching" | "same-excluded") {
+            let active = Arc::get_mut(&mut decoded).unwrap();
+            let shard = Arc::get_mut(&mut active.shards[0]).unwrap();
+            let metadata = Arc::get_mut(&mut shard.metadata).unwrap();
+            metadata.matched_evidence.target = Some(
+                if mode == "same-matching" {
+                    "windows"
+                } else {
+                    "linux"
+                }
+                .into(),
+            );
+        }
+        let rows = metadata_only_active(&decoded, &reader);
+        let provider = decoded.shards[0].inventory_provider_id();
+        for active in [&*decoded, &*rows] {
+            let owners =
+                provider_hierarchy_owners(active, &provider, "type.widget", "java").unwrap();
+            assert_eq!(owners.len(), 1);
+            let token = CancellationToken::new();
+            assert_eq!(
+                owner_has_guarded_named_member_bounded(active, &owners[0], "create", 8, &token)
+                    .unwrap(),
+                Some(mode.starts_with("same") || matches!(mode, "alias" | "additional")),
+                "{mode}"
+            );
+            assert!(
+                owner_has_guarded_named_member_bounded(active, &owners[0], "absent", 0, &token)
+                    .unwrap()
+                    .is_none()
+            );
+            let members = owner_provider_members_bounded(active, &owners[0], 8)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                members[0].id, "member.widget.create",
+                "filtered provider ordinal remains zero"
+            );
+            assert_eq!(members.len(), if mode == "unguarded" { 2 } else { 1 });
+            token.cancel();
+            assert!(
+                owner_has_guarded_named_member_bounded(active, &owners[0], "create", 8, &token)
+                    .is_err()
+            );
+        }
+        if mode == "same" {
+            let owner = provider_hierarchy_owners(&rows, &provider, "type.widget", "java")
+                .unwrap()
+                .pop()
+                .unwrap();
+            let shard = owner.shard.row_store.unwrap().shard_key;
+            let session = reader.session_catalog.lock().unwrap();
+            session.as_ref().unwrap().connection.execute(
+                "INSERT INTO catalog_declaration_types(shard_key,record_id,authored_path,record_json) SELECT shard_key,record_id,authored_path,record_json FROM catalog_declaration_types WHERE shard_key=?1 AND record_id=char(1)||'type.widget'", [shard],
+            ).unwrap();
+            assert!(
+                owner_has_guarded_named_member_bounded(
+                    &rows,
+                    &owner,
+                    "create",
+                    8,
+                    &CancellationToken::new()
+                )
+                .is_err()
+            );
+            session.as_ref().unwrap().connection.execute(
+                "DELETE FROM catalog_declaration_types WHERE shard_key=?1 AND record_id=char(1)||'type.widget'", [shard],
+            ).unwrap();
+            assert!(
+                owner_has_guarded_named_member_bounded(
+                    &rows,
+                    &owner,
+                    "create",
+                    8,
+                    &CancellationToken::new()
+                )
+                .is_err()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn visible_surviving_member_guard_is_provider_bound_batched_and_bounded() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+    use brokk_bifrost_resolution_api::active_models::surviving_provider_members_guarded_bounded;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for mode in [
+        "unguarded",
+        "unknown",
+        "uninterpreted",
+        "matching",
+        "excluded",
+    ] {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        upgrade_v48_fixture(&mut source);
+        let members = &mut source["shards"][0]["payload"]["members"];
+        let mut second = members[0].clone();
+        second["id"] = json!("member.widget.second");
+        second["name"] = json!("second");
+        members.as_array_mut().unwrap().push(second);
+        match mode {
+            "unknown" | "matching" | "excluded" => {
+                members[0]["guard"] = json!({"required_targets": ["windows"]})
+            }
+            "uninterpreted" => members[0]["guard"] = json!({"uninterpreted": true}),
+            _ => {}
+        }
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (mut decoded, reader) = catalog_fixture_active(&[pack], "visible-member-guard");
+        if matches!(mode, "matching" | "excluded") {
+            let active = Arc::get_mut(&mut decoded).unwrap();
+            let shard = Arc::get_mut(&mut active.shards[0]).unwrap();
+            let metadata = Arc::get_mut(&mut shard.metadata).unwrap();
+            metadata.matched_evidence.target = Some(
+                if mode == "matching" {
+                    "windows"
+                } else {
+                    "linux"
+                }
+                .into(),
+            );
+        }
+        let rows = metadata_only_active(&decoded, &reader);
+        let digest = decoded.shards[0].manifest.semantic_sha256.clone();
+        for active in [&*decoded, &*rows] {
+            let token = CancellationToken::new();
+            let both = [
+                (&*digest, "member.widget.create"),
+                (&*digest, "member.widget.second"),
+            ];
+            if mode == "excluded" {
+                assert!(
+                    surviving_provider_members_guarded_bounded(active, &both, 4, &token).is_err()
+                );
+                assert_eq!(
+                    surviving_provider_members_guarded_bounded(active, &[both[1]], 4, &token)
+                        .unwrap(),
+                    Some(false)
+                );
+            } else {
+                assert_eq!(
+                    surviving_provider_members_guarded_bounded(active, &both, 4, &token).unwrap(),
+                    Some(mode != "unguarded"),
+                    "{mode}"
+                );
+            }
+            assert!(
+                surviving_provider_members_guarded_bounded(active, &both, 1, &token)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                surviving_provider_members_guarded_bounded(
+                    active,
+                    &[(&digest, "member.absent")],
+                    4,
+                    &token
+                )
+                .is_err()
+            );
+            assert!(
+                surviving_provider_members_guarded_bounded(
+                    active,
+                    &[("foreign-provider", "member.widget.create")],
+                    4,
+                    &token
+                )
+                .is_err()
+            );
+            assert_eq!(
+                surviving_provider_members_guarded_bounded(active, &[], 0, &token).unwrap(),
+                Some(false)
+            );
+            token.cancel();
+            assert!(surviving_provider_members_guarded_bounded(active, &both, 4, &token).is_err());
+        }
+        if mode == "unguarded" {
+            let key = rows.shards[0].row_store.unwrap().shard_key;
+            let shards =
+                json!([{ "source_db": "session", "shard_key": key, "digest": digest.as_str() }])
+                    .to_string();
+            let pairs = json!([
+                [digest.as_str(), "member.widget.create"],
+                [digest.as_str(), "member.widget.second"]
+            ])
+            .to_string();
+            let sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                questions::SURVIVING_PROVIDER_MEMBERS_GUARDS
+            );
+            let plan = {
+                let connection = reader.connection.lock().unwrap();
+                let mut statement = connection.prepare(&sql).unwrap();
+                statement
+                    .query_map(
+                        rusqlite::named_params! { ":shards": shards, ":pairs": pairs, ":cap": 4 },
+                        |row| row.get::<_, String>(3),
+                    )
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            };
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("catalog_declaration_members_id")
+                        && line.contains("record_id=?")),
+                "{plan:?}"
+            );
+            let count = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&count);
+            let _trace = attach_listener(
+                &reader.connection.lock().unwrap(),
+                Arc::new(move |event: ListenerEvent<'_>| {
+                    if matches!(event, ListenerEvent::Statement { .. }) {
+                        observed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }),
+            );
+            let both = [
+                (&*digest, "member.widget.create"),
+                (&*digest, "member.widget.second"),
+            ];
+            assert_eq!(
+                surviving_provider_members_guarded_bounded(
+                    &rows,
+                    &both,
+                    4,
+                    &CancellationToken::new()
+                )
+                .unwrap(),
+                Some(false)
+            );
+            assert_eq!(
+                count.load(Ordering::Relaxed),
+                1,
+                "one reader question for both contributors"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scoped_declared_owner_never_borrows_a_foreign_provider_id() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_resolution_api::active_models::{
+        provider_hierarchy_owners, surviving_provider_members_guarded_bounded,
+    };
+
+    let mut a: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    upgrade_v48_fixture(&mut a);
+    a["pack_id"] = json!("test.provider-a");
+    let mut local = a["shards"][0]["payload"]["types"][0].clone();
+    local["id"] = json!("type.local");
+    local["name"] = json!("com.acme.Local");
+    local["aliases"] = json!([]);
+    a["shards"][0]["payload"]["types"]
+        .as_array_mut()
+        .unwrap()
+        .push(local);
+    let mut b = a.clone();
+    b["pack_id"] = json!("test.provider-b");
+    b["shards"][0]["payload"]["members"][0]["guard"] = json!({"uninterpreted": true});
+    b["shards"][0]["payload"]["types"][1]["id"] = json!("type.foreign");
+    b["shards"][0]["payload"]["types"][1]["name"] = json!("com.acme.Foreign");
+    let compile = |source: &Value| {
+        compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap()
+    };
+    let pack_a = compile(&a);
+    let pack_b = compile(&b);
+    let (decoded, reader) =
+        catalog_fixture_active(&[pack_a.clone(), pack_b], "declared-provider-boundary");
+    let rows = metadata_only_active(&decoded, &reader);
+    let owner_a = decoded
+        .shards
+        .iter()
+        .find(|shard| shard.manifest.pack_id == "test.provider-a")
+        .unwrap();
+    let owner_b = decoded
+        .shards
+        .iter()
+        .find(|shard| shard.manifest.pack_id == "test.provider-b")
+        .unwrap();
+    let provider_a = owner_a.inventory_provider_id();
+    let provider_b = owner_b.inventory_provider_id();
+    assert_ne!(provider_a, provider_b);
+    for active in [&*decoded, &*rows] {
+        assert!(
+            provider_hierarchy_owners(active, &provider_a, "type.foreign", "java")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            provider_hierarchy_owners(active, &provider_b, "type.foreign", "java")
+                .unwrap()
+                .len(),
+            1
+        );
+        let local = provider_hierarchy_owners(active, &provider_a, "type.local", "java").unwrap();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].record.name, "com.acme.Local");
+        let digest_a = owner_a.manifest.semantic_sha256.as_str();
+        let digest_b = owner_b.manifest.semantic_sha256.as_str();
+        let token = CancellationToken::new();
+        assert_eq!(
+            surviving_provider_members_guarded_bounded(
+                active,
+                &[(digest_a, "member.widget.create")],
+                4,
+                &token
+            )
+            .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            surviving_provider_members_guarded_bounded(
+                active,
+                &[(digest_b, "member.widget.create")],
+                4,
+                &token
+            )
+            .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            surviving_provider_members_guarded_bounded(
+                active,
+                &[
+                    (digest_a, "member.widget.create"),
+                    (digest_b, "member.widget.create")
+                ],
+                4,
+                &token
+            )
+            .unwrap(),
+            Some(true)
+        );
+    }
+
+    // A malformed duplicate in a decoded shard must open the question rather
+    // than select an arbitrary local record.
+    let validated = validate_pack(&pack_a, &DecodeLimits::default()).unwrap();
+    let mut fresh = fixture_shards(&pack_a, validated.shards, "duplicate-local");
+    let CompiledPayload::DeclarationFacts { types, .. } =
+        &mut fresh[0].decoded.as_mut().unwrap().payload
+    else {
+        panic!("declaration fixture")
+    };
+    let duplicate = types
+        .iter()
+        .find(|fact| fact.id == "type.local")
+        .unwrap()
+        .clone();
+    types.push(duplicate);
+    let duplicate = active(fresh);
+    assert!(provider_hierarchy_owners(&duplicate, &provider_a, "type.local", "java").is_err());
+
+    // The same duplicate corruption on the SQL backing is also open.
+    let shard = rows
+        .shards
+        .iter()
+        .find(|shard| shard.manifest.pack_id == "test.provider-a")
+        .unwrap()
+        .row_store
+        .unwrap()
+        .shard_key;
+    let session = reader.session_catalog.lock().unwrap();
+    session.as_ref().unwrap().connection.execute(
+        "INSERT INTO catalog_declaration_types(shard_key,record_id,authored_path,record_json) SELECT shard_key,record_id,authored_path,record_json FROM catalog_declaration_types WHERE shard_key=?1 AND record_id='type.local'",
+        [shard],
+    ).unwrap();
+    assert!(provider_hierarchy_owners(&rows, &provider_a, "type.local", "java").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn scoped_hierarchy_lookup_uses_one_statement_independent_of_shard_count() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+    use brokk_bifrost_resolution_api::active_models::provider_hierarchy_owners;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for count in [1, 32] {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        upgrade_v48_fixture(&mut source);
+        source["shards"][0]["payload"]["types"][0]["jvm_hierarchy_only"] = json!({
+            "module": "java.base", "package": "com.acme", "enclosing": [], "declaration": "type.widget"
+        });
+        for index in 1..count {
+            let mut shard = source["shards"][0].clone();
+            shard["id"] = json!(format!("declarations.extra{index}"));
+            let owner = &mut shard["payload"]["types"][0];
+            owner.as_object_mut().unwrap().remove("jvm_hierarchy_only");
+            owner["id"] = json!(format!("type.extra{index}"));
+            owner["name"] = json!(format!("com.acme.Extra{index}"));
+            owner["aliases"] = json!([]);
+            shard["payload"]["members"] = json!([]);
+            shard["payload"]["relations"] = json!([]);
+            source["shards"].as_array_mut().unwrap().push(shard);
+        }
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (decoded, reader) = catalog_fixture_active(&[pack], "scoped-owner-count");
+        let rows = metadata_only_active(&decoded, &reader);
+        let provider = rows.shards[0].inventory_provider_id();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let total_queries = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::clone(&queries);
+        let total_sink = Arc::clone(&total_queries);
+        let _trace = attach_listener(
+            &reader.connection.lock().unwrap(),
+            Arc::new(move |event: ListenerEvent<'_>| {
+                if let ListenerEvent::Statement { sql: Some(sql), .. } = event {
+                    total_sink.fetch_add(1, Ordering::Relaxed);
+                    if sql == questions::JVM_PROVIDER_HIERARCHY_OWNER {
+                        sink.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            provider_hierarchy_owners(&rows, &provider, "type.widget", "java")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(queries.load(Ordering::Relaxed), 1, "{count} shards");
+        assert_eq!(
+            total_queries.load(Ordering::Relaxed),
+            1,
+            "all statements, {count} shards"
+        );
+        assert!(
+            provider_hierarchy_owners(&rows, &provider, "type.absent", "java")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(queries.load(Ordering::Relaxed), 2, "{count} shards");
+        assert_eq!(
+            total_queries.load(Ordering::Relaxed),
+            2,
+            "all statements, {count} shards"
+        );
+        assert!(
+            provider_hierarchy_owners(&rows, "wrong-provider", "type.widget", "java")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            2,
+            "wrong provider must not query"
+        );
+        if count == 1 {
+            let shard = rows.shards[0].row_store.unwrap().shard_key;
+            let session = reader.session_catalog.lock().unwrap();
+            let connection = &session.as_ref().unwrap().connection;
+            connection.execute(
+                "INSERT INTO catalog_declaration_types(shard_key,record_id,authored_path,record_json) SELECT shard_key,record_id,authored_path,record_json FROM catalog_declaration_types WHERE shard_key=?1 AND record_id=char(1)||'type.widget'",
+                [shard],
+            ).unwrap();
+            assert!(provider_hierarchy_owners(&rows, &provider, "type.widget", "java").is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hierarchy_only_records_are_provider_scoped_across_backings() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_resolution_api::active_models::{
+        hierarchy_only_owners, owner_provider_members,
+    };
+
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    upgrade_v48_fixture(&mut source);
+    let payload = &mut source["shards"][0]["payload"];
+    payload["types"][0]["jvm_hierarchy_only"] = json!({
+        "module": "java.base", "package": "com.acme", "enclosing": [], "declaration": "type.widget"
+    });
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (decoded, reader) = catalog_fixture_active(&[pack], "hierarchy-only");
+    let rows = metadata_only_active(&decoded, &reader);
+    let provider = decoded.shards[0].inventory_provider_id();
+    for active in [&*decoded, &*rows] {
+        assert!(
+            active
+                .all_type_records_with_id("type.widget")
+                .rows
+                .next()
+                .is_none()
+        );
+        assert!(
+            active
+                .all_type_records_named("com.acme.Widget")
+                .rows
+                .next()
+                .is_none()
+        );
+        assert!(
+            active
+                .all_type_records_named("com.acme.LegacyWidget")
+                .rows
+                .next()
+                .is_none()
+        );
+        assert!(
+            active
+                .all_member_records_with_id("member.widget.create")
+                .rows
+                .next()
+                .is_none()
+        );
+        assert!(
+            active
+                .relations_with_id("relation.widget.navigation")
+                .records
+                .is_empty()
+        );
+        assert!(
+            hierarchy_only_owners(active, "wrong-provider", "type.widget", "java")
+                .unwrap()
+                .is_empty()
+        );
+        let owners = hierarchy_only_owners(active, &provider, "type.widget", "java").unwrap();
+        assert_eq!(owners.len(), 1);
+        let members = owner_provider_members(active, &owners[0]).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].id, "member.widget.create");
+        assert!(
+            brokk_bifrost_resolution_api::active_models::owner_provider_members_bounded(
+                active, &owners[0], 0
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            brokk_bifrost_resolution_api::active_models::owner_provider_members_bounded(
+                active, &owners[0], 1
+            )
+            .unwrap()
+            .unwrap()
+            .len(),
+            1
+        );
+        use crate::analyzer::resolution::{ExternalMemberIdentity, ExternalOwnerIdentity};
+        use brokk_bifrost_resolution_api::active_models::selected_external_descriptor;
+        let mut selected = ExternalMemberIdentity {
+            owner: ExternalOwnerIdentity {
+                provider_id: provider.clone().into(),
+                owner_fqn: "com.acme.Widget".into(),
+            },
+            hidden_owner_record_id: Some("type.widget".into()),
+            hidden_visible_lookup: None,
+            ordinal: 0,
+        };
+        assert_eq!(
+            selected_external_descriptor(active, &selected, "java").unwrap(),
+            Some((
+                decoded.shards[0].manifest.semantic_sha256.clone(),
+                "member.widget.create".into()
+            ))
+        );
+        selected.ordinal = 1;
+        assert!(
+            selected_external_descriptor(active, &selected, "java")
+                .unwrap()
+                .is_none()
+        );
+        selected.ordinal = 0;
+        selected.owner.owner_fqn = "com.acme.Wrong".into();
+        assert!(
+            selected_external_descriptor(active, &selected, "java")
+                .unwrap()
+                .is_none()
+        );
+        selected.owner.owner_fqn = "com.acme.Widget".into();
+        selected.hidden_owner_record_id = Some("wrong".into());
+        assert!(
+            selected_external_descriptor(active, &selected, "java")
+                .unwrap()
+                .is_none()
+        );
+        selected.hidden_owner_record_id = Some("type.widget".into());
+        selected.owner.provider_id = "wrong-provider".into();
+        assert!(
+            selected_external_descriptor(active, &selected, "java")
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn visible_owner_hides_inactive_private_ancestor_from_public_hierarchy() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_resolution_api::active_models::provider_hierarchy_owners;
+    let _languages = neutral_catalog_languages();
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    upgrade_v48_fixture(&mut source);
+    let mut visible_shard = source["shards"][0].clone();
+    source["shards"][0]["payload"]["types"][0]["jvm_hierarchy_only"] = json!({
+        "module": "java.base", "package": "com.acme", "enclosing": [], "declaration": "type.widget"
+    });
+    source["shards"][0]["payload"]["types"][0]["name"] = json!("com.acme.Visible.Hidden");
+    visible_shard["id"] = json!("declarations.visible");
+    let owner = &mut visible_shard["payload"]["types"][0];
+    owner["id"] = json!("type.visible");
+    owner["name"] = json!("com.acme.Visible");
+    owner["aliases"] = json!([]);
+    owner["hierarchy"] = json!([
+        {"hierarchy_kind":"extends", "target":{"kind":"declared", "id":"type.widget"}},
+        {"hierarchy_kind":"implements", "target":{"kind":"named", "name":"com.acme.Generic", "arguments":[{"kind":"declared", "id":"type.widget"}]}},
+        {"hierarchy_kind":"implements", "target":{"kind":"named", "name":"com.acme.Widget"}},
+        {"hierarchy_kind":"implements", "target":{"kind":"named", "name":"com.acme.Visible.Hidden"}},
+        {"hierarchy_kind":"implements", "target":{"kind":"named", "name":"com.acme.Base", "arguments":[{"kind":"named", "name":"com.acme.Visible.Hidden"}]}}
+    ]);
+    owner["type_parameter_constraints"] = json!([{"parameter":"t", "constraint":{"display":"com.acme.Visible.Hidden", "referenced_types":[{"kind":"named", "name":"com.acme.Visible.Hidden"}]}}]);
+    owner["callable_surface_complete"] = json!(true);
+    owner["jvm_inventory"] = json!({
+        "callables_complete": true, "values_complete": true, "types_complete": true,
+        "supertypes_complete": true, "supertypes": owner["hierarchy"].clone(),
+        "nested_types": [
+            {"name":"Hidden", "owner_fqn":"com.acme.Visible.Hidden", "visibility":"private", "is_static":true},
+            {"name":"Public", "owner_fqn":"com.acme.Visible.Public", "visibility":"public", "is_static":true}
+        ], "additional_members": []
+    });
+    let mut public_nested = visible_shard["payload"]["types"][0].clone();
+    public_nested["id"] = json!("type.visible.public");
+    public_nested["name"] = json!("com.acme.Visible.Public");
+    public_nested["hierarchy"] = json!([]);
+    public_nested
+        .as_object_mut()
+        .unwrap()
+        .remove("jvm_inventory");
+    visible_shard["payload"]["types"]
+        .as_array_mut()
+        .unwrap()
+        .push(public_nested);
+    let mut visible_member = visible_shard["payload"]["members"][0].clone();
+    visible_member["id"] = json!("member.visible.named");
+    visible_member["owner"] = json!("type.visible");
+    visible_member["signature"]["returns"] =
+        json!({"kind":"named", "name":"com.acme.Visible.Hidden"});
+    visible_shard["payload"]["members"] = json!([visible_member]);
+    visible_shard["payload"]["relations"] = json!([]);
+    source["shards"].as_array_mut().unwrap().push(visible_shard);
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (full, reader) =
+        catalog_fixture_active(std::slice::from_ref(&pack), "partial-private-target");
+    let validated = validate_pack(&pack, &DecodeLimits::default()).unwrap();
+    let mut fresh = fixture_shards(&pack, validated.shards, "partial-private-target");
+    let mut visible = fresh
+        .drain(..)
+        .find(|shard| shard.descriptor.shard_id == "declarations.visible")
+        .unwrap();
+    let loaded = full
+        .shards
+        .iter()
+        .find(|shard| shard.descriptor.shard_id == "declarations.visible")
+        .unwrap();
+    Arc::get_mut(&mut visible.metadata).unwrap().row_store = loaded.row_store;
+    let provider = visible.inventory_provider_id();
+    // The private owner and its member are in an active sibling shard. Public
+    // decoded enumeration and positional matcher indexes must omit both.
+    for shard in &full.shards {
+        if let Some((types, members, relations)) = shard.decoded().payload().declaration_facts() {
+            assert!(types.iter().all(|fact| fact.id != "type.widget"));
+            assert!(members.iter().all(|fact| fact.id != "member.widget.create"));
+            assert!(
+                relations
+                    .iter()
+                    .all(|fact| fact.id != "relation.widget.navigation")
+            );
+        }
+    }
+    assert!(
+        full.all_type_records_with_id("type.widget")
+            .rows
+            .next()
+            .is_none()
+    );
+    assert!(
+        full.all_member_records_with_id("member.widget.create")
+            .rows
+            .next()
+            .is_none()
+    );
+    assert!(
+        full.all_type_records_with_id("type.visible")
+            .rows
+            .next()
+            .is_some()
+    );
+    assert_eq!(
+        hierarchy_only_owners_for_test(&full, &provider, "type.widget").len(),
+        1
+    );
+    let partial = active(vec![visible]);
+    let partial = Arc::new(partial);
+    // A row reader's active membership must match its activation metadata.
+    // Keep the full reader above to prove the inactive private owner exists,
+    // then bind a separate snapshot containing only the selected visible shard.
+    let partial_reader = reader
+        .reopen_with_shard_keys(partial.shards.iter().map(|shard| {
+            shard
+                .row_store
+                .expect("selected shard has catalog identity")
+        }))
+        .unwrap();
+    let rows = metadata_only_active(&partial, &partial_reader);
+    let directory = TempDir::new().unwrap();
+    let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
+    for active in [&partial, &rows] {
+        let overlay = SemanticModelOverlay::build(
+            &analyzer,
+            active,
+            &CancellationToken::new(),
+            u64::MAX,
+            &RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let child = overlay
+            .symbols_with_id("type.visible")
+            .records
+            .into_iter()
+            .next()
+            .unwrap();
+        let sibling = overlay
+            .symbols_with_id("type.visible.public")
+            .records
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(overlay.jvm_hierarchy_projection_open(&child));
+        assert!(!overlay.jvm_hierarchy_projection_open(&sibling));
+        assert!(overlay.owner_surface(&child).gaps.iter().any(|gap| matches!(gap,
+            SemanticModelSurfaceGap::UnresolvedEdge(edge) if edge.defect == SemanticModelEdgeDefect::RelationsOpen
+        )));
+    }
+    for selected in [&*partial, &*rows] {
+        assert!(
+            selected
+                .all_type_records_named("com.acme.Visible.Hidden")
+                .rows
+                .next()
+                .is_none()
+        );
+        assert!(
+            selected
+                .all_type_records_named("com.acme.Visible.Public")
+                .rows
+                .next()
+                .is_some()
+        );
+        let public = selected
+            .all_type_records_with_id("type.visible")
+            .rows
+            .collect::<Vec<_>>();
+        assert_eq!(public.len(), 1);
+        assert_eq!(public[0].record.hierarchy.len(), 1);
+        assert!(
+            matches!(&public[0].record.type_parameter_constraints[0].constraint.referenced_types[0], TypeRef::Named { name, .. } if name == "com.acme.Visible.Hidden")
+        );
+        let member = selected
+            .all_member_records_with_id("member.visible.named")
+            .rows
+            .next()
+            .unwrap();
+        assert!(
+            matches!(member.record.signature.as_ref().unwrap().returns.as_ref().unwrap(), TypeRef::Named { name, .. } if name == "com.acme.Visible.Hidden")
+        );
+        assert!(!public[0].record.callable_surface_complete);
+        let inventory = public[0].record.jvm_inventory.as_ref().unwrap();
+        assert!(
+            !inventory.supertypes_complete
+                && inventory.callables_complete
+                && !inventory.types_complete
+                && inventory.values_complete
+        );
+        assert_eq!(inventory.supertypes.len(), 1);
+        assert_eq!(inventory.nested_types.len(), 1);
+        assert_eq!(inventory.nested_types[0].name, "Public");
+        let coverage =
+            brokk_bifrost_resolution_api::resolution::typed_facts::ExternalMemberCoverage {
+                callables_complete: inventory.callables_complete,
+                values_complete: inventory.values_complete,
+                types_complete: inventory.types_complete,
+                supertypes_complete: inventory.supertypes_complete,
+                member_names_only: false,
+            };
+        assert!(
+            !coverage
+                .covers(brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type)
+        );
+        assert!(
+            matches!(&public[0].record.hierarchy[0].target, TypeRef::Named { name, .. } if name == "com.acme.Widget")
+        );
+        assert!(
+            selected
+                .relations_from("type.visible")
+                .records
+                .iter()
+                .all(|relation| !relation.record.to.contains("type.widget"))
+        );
+        let original =
+            provider_hierarchy_owners(selected, &provider, "type.visible", "java").unwrap();
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0].record.hierarchy.len(), 5);
+        assert_eq!(
+            original[0]
+                .record
+                .jvm_inventory
+                .as_ref()
+                .unwrap()
+                .nested_types
+                .len(),
+            2
+        );
+        assert!(original[0].record.callable_surface_complete);
+        assert!(
+            original[0]
+                .record
+                .jvm_inventory
+                .as_ref()
+                .unwrap()
+                .supertypes_complete
+        );
+        assert!(hierarchy_only_owners_for_test(selected, &provider, "type.widget").is_empty());
+    }
+    let shard = rows.shards[0].row_store.unwrap().shard_key;
+    let session = reader.session_catalog.lock().unwrap();
+    session.as_ref().unwrap().connection.execute(
+        "UPDATE catalog_declaration_types SET record_json=json_set(record_json,'$.__jvm_hierarchy_payload.type.name','p.Wrong') WHERE shard_key=?1 AND record_id=char(1)||'type.visible'",
+        [shard],
+    ).unwrap();
+    assert!(provider_hierarchy_owners(&rows, &provider, "type.visible", "java").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_hierarchy_edges_remain_public_across_backings() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    let pack = compile_source(
+        SourceFormat::Json,
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (decoded, reader) = catalog_fixture_active(&[pack], "legacy-public-hierarchy");
+    let rows = metadata_only_active(&decoded, &reader);
+    for active in [&*decoded, &*rows] {
+        let owners = active
+            .all_type_records_with_id("type.widget")
+            .rows
+            .collect::<Vec<_>>();
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0].record.hierarchy.len(), 1);
+        assert!(
+            matches!(&owners[0].record.hierarchy[0].target, TypeRef::Named { name, .. } if name == "java.lang.Object")
+        );
+    }
+}
+
+#[cfg(test)]
+fn hierarchy_only_owners_for_test(
+    active: &ResolvedActiveSemanticModels,
+    provider: &str,
+    id: &str,
+) -> Vec<brokk_bifrost_resolution_api::active_models::ActivatedSemanticModelRecord<TypeFact>> {
+    brokk_bifrost_resolution_api::active_models::hierarchy_only_owners(active, provider, id, "java")
+        .unwrap()
+}
+
+#[cfg(test)]
+#[test]
 fn selected_external_descriptor_preserves_owner_member_ordinal_across_backings() {
     use crate::analyzer::resolution::{ExternalMemberIdentity, ExternalOwnerIdentity};
     use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
-    use crate::analyzer::store::active_models::selected_external_descriptor;
+    use brokk_bifrost_store::analyzer::store::active_models::selected_external_descriptor;
 
     // Test-only declaration fixture: public members precede additional inventory
     // members, with guards excluded before assigning provider ordinals.
@@ -2783,7 +4748,8 @@ fn selected_external_descriptor_preserves_owner_member_ordinal_across_backings()
             Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
         > = Some(Arc::new(
             crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
-                Arc::clone(&reader),
+                Arc::clone(&reader)
+                    as Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader>,
                 &rows.active_model_set_hash,
             ),
         ));
@@ -2804,9 +4770,10 @@ fn selected_external_descriptor_preserves_owner_member_ordinal_across_backings()
     assert_eq!(published.len(), 3);
     for (ordinal, member) in published.iter().enumerate() {
         let selected = ExternalMemberIdentity {
+            hidden_owner_record_id: None, hidden_visible_lookup: None,
             owner: ExternalOwnerIdentity {
                 provider_id:
-                    crate::analyzer::store::jvm_external_publication::jvm_external_provider_id(
+                    brokk_bifrost_store::analyzer::store::jvm_external_publication::jvm_external_provider_id(
                         &shard.manifest.semantic_sha256,
                     )
                     .into(),
@@ -2816,16 +4783,126 @@ fn selected_external_descriptor_preserves_owner_member_ordinal_across_backings()
         };
         let expected = Some((shard.manifest.semantic_sha256.clone(), member.id.clone()));
         assert_eq!(
-            selected_external_descriptor(&decoded, &selected)
+            selected_external_descriptor(&decoded, &selected, "java")
                 .expect("the parity oracle compares single-reader paths"),
             expected
         );
         assert_eq!(
-            selected_external_descriptor(&rows, &selected)
+            selected_external_descriptor(&rows, &selected, "java")
                 .expect("the parity oracle compares single-reader paths"),
             expected
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17104: durable JVM hierarchy rows depended on activation order"
+)]
+fn workspace_jvm_inventory_is_independent_of_shard_activation_order() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    upgrade_v48_fixture(&mut source);
+    let mut parent = source["shards"][0].clone();
+    parent["id"] = json!("base-shard");
+    parent["payload"]["types"][0]["id"] = json!("type.base");
+    parent["payload"]["types"][0]["name"] = json!("com.acme.Base");
+    parent["payload"]["types"][0]["hierarchy"] = json!([]);
+    parent["payload"]["members"] = json!([]);
+    parent["payload"]["relations"] = json!([]);
+    let child = &mut source["shards"][0]["payload"]["types"][0];
+    child["hierarchy"] =
+        json!([{"hierarchy_kind":"extends", "target":{"kind":"declared", "id":"type.base"}}]);
+    child["jvm_inventory"] = json!({
+        "callables_complete":true, "values_complete":true, "types_complete":true,
+        "supertypes_complete":true, "supertypes":child["hierarchy"].clone(),
+        "nested_types":[], "additional_members":[]
+    });
+    source["shards"].as_array_mut().unwrap().push(parent);
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (mut decoded, reader) =
+        catalog_fixture_active(&[pack], "workspace-inventory-order-independent");
+    for shard in &mut Arc::get_mut(&mut decoded).unwrap().shards {
+        Arc::make_mut(&mut Arc::get_mut(shard).unwrap().metadata).source_kind =
+            CatalogPackSourceKind::WorkspaceProduced;
+    }
+    let child = decoded
+        .shards
+        .iter()
+        .find(|shard| shard.descriptor.shard_id == "declarations.widget")
+        .unwrap();
+    let selected_reader = reader
+        .reopen_with_shard_keys([child.row_store.unwrap()])
+        .unwrap();
+    let only_child = active(vec![ActiveSemanticModelShard {
+        metadata: Arc::clone(&child.metadata),
+        decoded: child.decoded.clone(),
+    }]);
+    let first = metadata_only_active(&only_child, &selected_reader);
+    let both = metadata_only_active(&decoded, &reader);
+    assert_eq!(first.shards.len(), 1);
+    let state = |store: &brokk_bifrost_store::analyzer::store::AnalyzerStore| {
+        let conn = crate::test_support::store_read_connection(store);
+        let coverage: (i64, i64, i64, i64) = conn.query_row(
+            "SELECT callables_complete,values_complete,types_complete,supertypes_complete FROM jvm_external_owners WHERE owner_fqn='com.acme.Widget'",
+            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        ).unwrap();
+        let parents = conn.prepare("SELECT supertype_fqn FROM jvm_external_owner_supertypes WHERE owner_fqn='com.acme.Widget' ORDER BY ordinal")
+            .unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        (coverage, parents)
+    };
+    let incremental =
+        brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+    incremental
+        .publish_jvm_external_owner_inventories_from_activation(&first)
+        .unwrap();
+    assert_eq!(
+        state(&incremental),
+        ((1, 1, 1, 1), vec!["com.acme.Base".to_owned()])
+    );
+    incremental
+        .publish_jvm_external_owner_inventories_from_activation(&both)
+        .unwrap();
+    let fresh = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+    fresh
+        .publish_jvm_external_owner_inventories_from_activation(&both)
+        .unwrap();
+    assert_eq!(state(&incremental), state(&fresh));
+
+    // A standalone decoded subset has no catalog reader for inactive shards.
+    // Do not persist the child until the entire pack is available.
+    let mut child_without_catalog = ActiveSemanticModelShard {
+        metadata: Arc::clone(&child.metadata),
+        decoded: child.decoded.clone(),
+    };
+    Arc::make_mut(&mut child_without_catalog.metadata).row_store = None;
+    let decoded_subset = active(vec![child_without_catalog]);
+    let fallback = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+    fallback
+        .publish_jvm_external_owner_inventories_from_activation(&decoded_subset)
+        .unwrap();
+    let count: i64 = crate::test_support::store_read_connection(&fallback)
+        .query_row("SELECT count(*) FROM jvm_external_owners", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+    fallback
+        .publish_jvm_external_owner_inventories_from_activation(&decoded)
+        .unwrap();
+    assert_eq!(state(&fallback), state(&fresh));
 }
 
 #[cfg(test)]
@@ -2894,7 +4971,8 @@ fn workspace_jvm_inventory_publication_preserves_rows_and_digest() {
             Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
         > = Some(Arc::new(
             crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
-                Arc::clone(&reader),
+                Arc::clone(&reader)
+                    as Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader>,
                 &rows.active_model_set_hash,
             ),
         ));
@@ -2904,7 +4982,7 @@ fn workspace_jvm_inventory_publication_preserves_rows_and_digest() {
     assert!(decoded.shards.iter().all(|shard| shard.decoded.is_some()));
     assert!(rows.shards.iter().all(|shard| shard.decoded.is_none()));
     let snapshot = |activation: &ResolvedActiveSemanticModels| {
-        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+        let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
         for shard in &activation.shards {
             store
                 .publish_jvm_external_owner_inventory_from_activation(shard, activation)
@@ -2939,6 +5017,216 @@ fn workspace_jvm_inventory_publication_preserves_rows_and_digest() {
     let actual = snapshot(&rows);
     assert_eq!(expected, actual);
     assert_eq!(Sha256::digest(&expected), Sha256::digest(&actual));
+}
+
+#[cfg(test)]
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "#12820: inventory publication parity is a storage test"
+)]
+fn workspace_jvm_inventory_redacts_cross_shard_hidden_owners_per_provider() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    upgrade_v48_fixture(&mut source);
+    source["pack_id"] = json!("test.inventory-private");
+    let mut hidden_shard = source["shards"][0].clone();
+    hidden_shard["id"] = json!("declarations.hidden");
+    let hidden = &mut hidden_shard["payload"]["types"][0];
+    hidden["id"] = json!("type.hidden");
+    hidden["name"] = json!("com.acme.Widget.Hidden");
+    hidden["aliases"] = json!([]);
+    hidden["jvm_hierarchy_only"] = json!({
+        "module": "java.base", "package": "com.acme", "enclosing": [], "declaration": "type.hidden"
+    });
+    hidden_shard["payload"]["members"] = json!([]);
+    hidden_shard["payload"]["relations"] = json!([]);
+    let payload = &mut source["shards"][0]["payload"];
+    let owner = &mut payload["types"][0];
+    owner["hierarchy"] = json!([
+        {"hierarchy_kind":"extends", "target":{"kind":"named", "name":"com.acme.Widget.Hidden"}},
+        {"hierarchy_kind":"implements", "target":{"kind":"named", "name":"java.lang.Object"}}
+    ]);
+    owner["callable_surface_complete"] = json!(true);
+    owner["jvm_inventory"] = json!({
+        "callables_complete": true, "values_complete": true,
+        "types_complete": true, "supertypes_complete": true,
+        "supertypes": owner["hierarchy"].clone(),
+        "nested_types": [
+            {"name":"Hidden", "owner_fqn":"com.acme.Widget.Hidden", "visibility":"public", "is_static":true},
+            {"name":"Public", "owner_fqn":"com.acme.Widget.Public", "visibility":"public", "is_static":true}
+        ], "additional_members": []
+    });
+    let mut unaffected = owner.clone();
+    unaffected["id"] = json!("type.unaffected");
+    unaffected["name"] = json!("com.acme.Unaffected");
+    unaffected["aliases"] = json!([]);
+    unaffected["hierarchy"] = json!([]);
+    unaffected["jvm_inventory"]["supertypes"] = json!([]);
+    unaffected["jvm_inventory"]["nested_types"] = json!([]);
+    let mut nested_only = unaffected.clone();
+    nested_only["id"] = json!("type.nested-only");
+    nested_only["name"] = json!("com.acme.NestedOnly");
+    nested_only["jvm_inventory"]["nested_types"] = json!([
+        {"name":"Hidden", "owner_fqn":"com.acme.Widget.Hidden", "visibility":"public", "is_static":true}
+    ]);
+    payload["types"]
+        .as_array_mut()
+        .unwrap()
+        .extend([unaffected, nested_only]);
+    let constructor = &mut payload["members"][0];
+    constructor["id"] = json!("member.widget.ctor");
+    constructor["name"] = json!("<init>");
+    constructor["member_kind"] = json!("constructor");
+    constructor["signature"] = json!({"parameters": []});
+    constructor["callable_family_complete"] = json!(true);
+    payload["relations"] = json!([]);
+    source["shards"].as_array_mut().unwrap().push(hidden_shard);
+    let mut public_source = source.clone();
+    public_source["pack_id"] = json!("test.inventory-public");
+    public_source["shards"][1]["payload"]["types"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("jvm_hierarchy_only");
+    let compile = |source: &Value| {
+        compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap()
+    };
+    let packs = [compile(&source), compile(&public_source)];
+    let (mut decoded, reader) = catalog_fixture_active(&packs, "workspace-inventory-privacy");
+    for shard in &mut Arc::get_mut(&mut decoded).unwrap().shards {
+        Arc::make_mut(&mut Arc::get_mut(shard).unwrap().metadata).source_kind =
+            CatalogPackSourceKind::WorkspaceProduced;
+    }
+    let rows = metadata_only_active(&decoded, &reader);
+    let raw: Vec<_> = packs
+        .iter()
+        .flat_map(|pack| {
+            fixture_shards(
+                pack,
+                validate_pack(pack, &DecodeLimits::default())
+                    .unwrap()
+                    .shards,
+                "workspace-inventory-privacy-raw",
+            )
+        })
+        .filter(|shard| shard.descriptor.shard_id == "declarations.widget")
+        .map(|mut shard| {
+            Arc::make_mut(&mut shard.metadata).source_kind =
+                CatalogPackSourceKind::WorkspaceProduced;
+            shard
+        })
+        .collect();
+    assert_eq!(raw.len(), 2);
+    let snapshot = |shards: Vec<&ActiveSemanticModelShard>,
+                    active: &ResolvedActiveSemanticModels| {
+        let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+        for shard in shards {
+            store
+                .publish_jvm_external_owner_inventory_from_activation(shard, active)
+                .unwrap();
+        }
+        let conn = crate::test_support::store_read_connection(&store);
+        let coverage = |sha: &str, owner: &str| -> (i64, i64, i64, i64) {
+            conn.query_row(
+                "SELECT o.callables_complete,o.values_complete,o.types_complete,o.supertypes_complete FROM jvm_external_owners o JOIN jvm_external_provider_publications p USING(provider_id) WHERE p.semantic_sha256=?1 AND o.owner_fqn=?2",
+                [sha, owner], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).unwrap()
+        };
+        let private = &packs[0].manifest.semantic_sha256;
+        let public = &packs[1].manifest.semantic_sha256;
+        assert_eq!(coverage(private, "com.acme.Widget"), (1, 1, 0, 0));
+        assert_eq!(coverage(private, "com.acme.Unaffected"), (1, 1, 1, 1));
+        assert_eq!(coverage(private, "com.acme.NestedOnly"), (1, 1, 0, 1));
+        assert_eq!(coverage(public, "com.acme.Widget"), (1, 1, 1, 1));
+        assert_eq!(coverage(public, "com.acme.NestedOnly"), (1, 1, 1, 1));
+        for sha in [private, public] {
+            let constructor: (String, i64, i64) = conn.query_row(
+                "SELECT member_kind,signature_present,callable_family_complete FROM jvm_external_owner_members m JOIN jvm_external_provider_publications p USING(provider_id) WHERE p.semantic_sha256=?1 AND m.owner_fqn='com.acme.Widget' AND m.member_name='<init>'",
+                [sha], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!(constructor, ("constructor".into(), 1, 1));
+        }
+        let rows_for = |sha: &str, table: &str, field: &str| -> Vec<String> {
+            let sql = format!(
+                "SELECT {field} FROM {table} x JOIN jvm_external_provider_publications p USING(provider_id) WHERE p.semantic_sha256=?1 AND x.owner_fqn='com.acme.Widget' ORDER BY {field}"
+            );
+            conn.prepare(&sql)
+                .unwrap()
+                .query_map([sha], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            rows_for(private, "jvm_external_owner_supertypes", "supertype_fqn"),
+            vec!["java.lang.Object"]
+        );
+        assert_eq!(
+            rows_for(public, "jvm_external_owner_supertypes", "supertype_fqn"),
+            vec!["com.acme.Widget.Hidden", "java.lang.Object"]
+        );
+        assert_eq!(
+            rows_for(private, "jvm_external_owner_members", "member_name"),
+            vec!["<init>", "Public"]
+        );
+        assert_eq!(
+            rows_for(public, "jvm_external_owner_members", "member_name"),
+            vec!["<init>", "Hidden", "Public"]
+        );
+        let mut snapshot = Vec::new();
+        for table in [
+            "jvm_external_owners",
+            "jvm_external_owner_members",
+            "jvm_external_owner_supertypes",
+        ] {
+            let mut statement = conn
+                .prepare(&format!("SELECT * FROM {table} ORDER BY 1,2,3"))
+                .unwrap();
+            let width = statement.column_count();
+            let values = statement
+                .query_map([], |row| {
+                    (0..width)
+                        .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            snapshot.push(values);
+        }
+        snapshot
+    };
+    let expected = snapshot(raw.iter().collect(), &decoded);
+    let actual = snapshot(
+        rows.shards
+            .iter()
+            .filter(|shard| shard.descriptor.shard_id == "declarations.widget")
+            .map(AsRef::as_ref)
+            .collect(),
+        &rows,
+    );
+    assert_eq!(expected, actual);
+    let mut unverified = ActiveSemanticModelShard {
+        metadata: Arc::clone(&raw[0].metadata),
+        decoded: raw[0].decoded.clone(),
+    };
+    Arc::make_mut(&mut unverified.metadata).hidden_ids = None;
+    let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+    assert!(
+        store
+            .publish_jvm_external_owner_inventory_from_activation(&unverified, &decoded)
+            .is_err()
+    );
 }
 
 #[cfg(test)]
@@ -3014,7 +5302,7 @@ fn catalog_presence_distinguishes_absent_and_present_empty_payloads() {
     )
     .unwrap();
     assert_pack_parity(&absent, "absent-companions");
-    use brokk_bifrost_semantic::analyzer::semantic_model::catalog::rows::SemanticPayloadFamily;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::rows::SemanticPayloadFamily;
     // These companions live on the shard and distinguish absence from an
     // explicitly empty payload. Type forwards are a declaration vector;
     // an empty vector is omitted, not a present-empty companion.
@@ -3036,7 +5324,7 @@ fn catalog_presence_distinguishes_absent_and_present_empty_payloads() {
     let validated = validate_pack(&present, &DecodeLimits::default()).unwrap();
     assert_eq!(validated.shards.len(), 1);
     for family in
-        brokk_bifrost_semantic::analyzer::semantic_model::catalog::rows::SemanticPayloadFamily::ALL
+        brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::rows::SemanticPayloadFamily::ALL
     {
         assert_eq!(
             family.is_present(&validated.shards[0].decoded),
@@ -3134,8 +5422,8 @@ fn assert_overlay_entry_parity(
             "{label}: callable family"
         );
         assert_eq!(
-            format!("{:?}", decoded.collection_flows_for(&symbol.id)),
-            format!("{:?}", rows.collection_flows_for(&symbol.id)),
+            format!("{:?}", decoded.collection_flows_for(symbol)),
+            format!("{:?}", rows.collection_flows_for(symbol)),
             "{label}: collection flow"
         );
         assert_eq!(
@@ -3153,8 +5441,8 @@ fn assert_overlay_entry_parity(
             "{label}: refinement"
         );
         assert_eq!(
-            format!("{:?}", decoded.deferred_yields_for_factory(&symbol.id)),
-            format!("{:?}", rows.deferred_yields_for_factory(&symbol.id)),
+            format!("{:?}", decoded.deferred_yields_for_factory(symbol)),
+            format!("{:?}", rows.deferred_yields_for_factory(symbol)),
             "{label}: yield factory"
         );
         assert_eq!(
@@ -3320,25 +5608,19 @@ fn assert_overlay_entry_parity(
         }
     }
     for contract in decoded.deferred_yield_contracts() {
-        assert_eq!(
-            format!(
-                "{:?}",
-                decoded.deferred_yields_for(
-                    &contract.factory,
-                    &contract.resume,
-                    &contract.handle_type
-                )
-            ),
-            format!(
-                "{:?}",
-                rows.deferred_yields_for(
-                    &contract.factory,
-                    &contract.resume,
-                    &contract.handle_type
-                )
-            ),
-            "{label}: deferred scope"
-        );
+        for symbol in decoded.symbols_with_id(&contract.factory).records {
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    decoded.deferred_yields_for(&symbol, &contract.resume, &contract.handle_type)
+                ),
+                format!(
+                    "{:?}",
+                    rows.deferred_yields_for(&symbol, &contract.resume, &contract.handle_type)
+                ),
+                "{label}: deferred scope"
+            );
+        }
     }
     for pattern in [".*", "create|open|spawn", "^no_such_semantic_symbol$"] {
         let patterns = crate::analyzer::SearchSymbolPatternBatch::compile(
@@ -3400,6 +5682,836 @@ fn assert_overlay_entry_parity(
         symbols.len(),
         relations.len()
     );
+}
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17742: schema-48 Ruby hash targets changed canonical summary binding"
+)]
+fn ruby_schema_48_hash_target_keeps_legacy_binding() {
+    use crate::analyzer::semantic_model::{
+        CompilerOptions, ProcedureSummaryMemberKey, SourceFormat, compile_source,
+    };
+    let _languages =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Ruby]);
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/procedure-summaries-v1.json"
+    )))
+    .unwrap();
+    source["schema_version"] = json!(48);
+    source["language"] = json!("ruby");
+    source["ecosystem"] = json!("rubygems");
+    source["compatibility"] = json!({"toolchains": []});
+    source["shards"][0]["activation"] = json!([{"targets": [], "configurations": []}]);
+    source["shards"][0]["payload"]["summaries"][0]["target"]["path"] = json!("foo.rb");
+    source["shards"][0]["payload"]["summaries"][0]["target"]["symbol"] = json!("Foo#bar");
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (decoded, reader) = catalog_fixture_active(&[pack], "ruby-schema-48-hash");
+    let rows = metadata_only_active(&decoded, &reader);
+    for active in [&decoded, &rows] {
+        let legacy = active.procedure_summaries_for_member(ProcedureSummaryMemberKey::new(
+            "ruby", "foo", "Foo#bar", true, 1,
+        ));
+        let new_domain = active.procedure_summaries_for_member(ProcedureSummaryMemberKey::new(
+            "ruby", "Foo", "bar", true, 1,
+        ));
+        assert!(
+            legacy
+                .records
+                .iter()
+                .any(|summary| summary.record.target.symbol == "Foo#bar")
+        );
+        assert!(new_domain.records.is_empty());
+        let mut target = crate::analyzer::semantic::UnmaterializedExternalTarget::new_modeled(
+            "foo",
+            "Foo#bar",
+            crate::analyzer::semantic::SemanticLanguage::Standard(Language::Ruby),
+            1,
+            true,
+        )
+        .unwrap();
+        target.ruby_is_static = Some(false);
+        let selected = active.procedure_summaries_for_external_target(&target);
+        assert_eq!(selected.records.len(), 1);
+        assert!(
+            selected.records[0]
+                .bind_unmaterialized_call_shape(&target)
+                .is_some()
+        );
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17742: Ruby dot targets must not silently retarget across packs"
+)]
+fn ruby_dot_target_is_ambiguous_when_another_pack_adds_a_domain() {
+    use crate::analyzer::semantic::{SemanticLanguage, UnmaterializedExternalTarget};
+    use crate::analyzer::semantic_model::{
+        CompilerOptions, SemanticModelMatchDisposition, SourceFormat, compile_source,
+    };
+    let _languages =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Ruby]);
+    let original: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/ruby-member-domains.json"
+    )))
+    .unwrap();
+    let mut instance = original.clone();
+    instance["pack_id"] = json!("test.ruby.member.instance");
+    instance["shards"][0]["payload"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|member| member["id"] != "m.mustache-class-render");
+    let summaries = instance["shards"][1]["payload"]["summaries"]
+        .as_array_mut()
+        .unwrap();
+    summaries.retain(|summary| summary["id"] != "summary.mustache-class-render");
+    summaries
+        .iter_mut()
+        .find(|summary| summary["id"] == "summary.mustache-instance-render")
+        .unwrap()["target"]["symbol"] = json!("Mustache.render");
+    let mut singleton = original;
+    singleton["pack_id"] = json!("test.ruby.member.singleton");
+    singleton["shards"][0]["payload"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|member| member["id"] != "m.mustache-instance-render");
+    singleton["shards"][1]["payload"]["summaries"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|summary| summary["id"] != "summary.mustache-instance-render");
+    let compile = |source: &Value| {
+        compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap()
+    };
+    let (decoded, reader) = catalog_fixture_active(
+        &[compile(&instance), compile(&singleton)],
+        "ruby-cross-pack-domains",
+    );
+    let rows = metadata_only_active(&decoded, &reader);
+    let mut target = UnmaterializedExternalTarget::new_modeled(
+        "Mustache",
+        "render",
+        SemanticLanguage::Standard(Language::Ruby),
+        2,
+        true,
+    )
+    .unwrap();
+    target.ruby_is_static = Some(false);
+    for active in [&decoded, &rows] {
+        let matched = active.procedure_summaries_for_external_target(&target);
+        assert_eq!(matched.disposition, SemanticModelMatchDisposition::Conflict);
+        assert_eq!(
+            matched.applicability,
+            crate::analyzer::semantic_model::ProcedureSummaryApplicability::Incomplete
+        );
+    }
+    target.ruby_is_static = None;
+    for active in [&decoded, &rows] {
+        let matched = active.procedure_summaries_for_external_target(&target);
+        assert_eq!(
+            matched.applicability,
+            crate::analyzer::semantic_model::ProcedureSummaryApplicability::Incomplete
+        );
+        assert!(matched.records.is_empty());
+    }
+    target.ruby_is_static = Some(false);
+
+    // Two spellings for the same instance declaration may not be silently
+    // collapsed even when their flow claims are identical.
+    let mut aliases = instance.clone();
+    let summaries = aliases["shards"][1]["payload"]["summaries"]
+        .as_array_mut()
+        .unwrap();
+    let mut second = summaries
+        .iter()
+        .find(|summary| summary["id"] == "summary.mustache-instance-render")
+        .unwrap()
+        .clone();
+    second["id"] = json!("summary.mustache-instance-explicit");
+    second["target"]["symbol"] = json!("Mustache#render");
+    summaries.push(second);
+    let (decoded, reader) =
+        catalog_fixture_active(&[compile(&aliases)], "ruby-duplicate-spellings");
+    let rows = metadata_only_active(&decoded, &reader);
+    for active in [&decoded, &rows] {
+        let matched = active.procedure_summaries_for_external_target(&target);
+        assert_eq!(matched.disposition, SemanticModelMatchDisposition::Conflict);
+        assert_eq!(
+            matched.applicability,
+            crate::analyzer::semantic_model::ProcedureSummaryApplicability::Incomplete
+        );
+    }
+
+    // Record IDs are pack-local: a different class may reuse the owner ID
+    // and name a singleton render without adding a domain to Mustache.
+    let mut unrelated = singleton;
+    unrelated["pack_id"] = json!("test.ruby.member.unrelated");
+    let owner = unrelated["shards"][0]["payload"]["types"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|owner| owner["name"] == "Mustache")
+        .unwrap();
+    owner["name"] = json!("Other");
+    owner["locator"]["symbol"] = json!("Other");
+    for summary in unrelated["shards"][1]["payload"]["summaries"]
+        .as_array_mut()
+        .unwrap()
+    {
+        let symbol = summary["target"]["symbol"].as_str().unwrap();
+        if symbol.starts_with("Mustache") {
+            summary["target"]["symbol"] = json!(symbol.replacen("Mustache", "Other", 1));
+        }
+    }
+    let (decoded, reader) = catalog_fixture_active(
+        &[compile(&instance), compile(&unrelated)],
+        "ruby-unrelated-owner-id-collision",
+    );
+    let rows = metadata_only_active(&decoded, &reader);
+    for active in [&decoded, &rows] {
+        let key = crate::analyzer::semantic_model::ProcedureSummaryMemberKey::new(
+            "ruby", "Mustache", "render", true, 2,
+        )
+        .with_ruby_member_domain(Some(false))
+        .with_ruby_workspace_domains(
+            crate::analyzer::semantic_model::RubyWorkspaceMemberDomains::Empty,
+        );
+        let matched = active.procedure_summaries_for_member(key);
+        assert_eq!(matched.disposition, SemanticModelMatchDisposition::Unique);
+        assert_eq!(matched.records.len(), 1);
+        assert_eq!(matched.records[0].record.target.symbol, "Mustache.render");
+    }
+
+    let mut same_domain = instance;
+    let summaries = same_domain["shards"][1]["payload"]["summaries"]
+        .as_array_mut()
+        .unwrap();
+    let mut overload = summaries
+        .iter()
+        .find(|summary| summary["id"] == "summary.mustache-instance-render")
+        .unwrap()
+        .clone();
+    overload["id"] = json!("summary.mustache-instance-overload");
+    overload["target"]["symbol"] = json!("Mustache.render(data,ctx)");
+    summaries.push(overload);
+    let (decoded, reader) =
+        catalog_fixture_active(&[compile(&same_domain)], "ruby-same-domain-overloads");
+    let rows = metadata_only_active(&decoded, &reader);
+    for active in [&decoded, &rows] {
+        let key = crate::analyzer::semantic_model::ProcedureSummaryMemberKey::new(
+            "ruby", "Mustache", "render", true, 2,
+        )
+        .with_ruby_member_domain(Some(false))
+        .with_ruby_workspace_domains(
+            crate::analyzer::semantic_model::RubyWorkspaceMemberDomains::Empty,
+        );
+        let matched = active.procedure_summaries_for_member(key);
+        assert_eq!(matched.disposition, SemanticModelMatchDisposition::Unique);
+        assert!(!matched.records.is_empty());
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17742: a one-domain Ruby dot summary applied to the opposite call domain"
+)]
+fn ruby_single_domain_dot_summary_matches_only_its_domain() {
+    use crate::analyzer::semantic::{SemanticLanguage, UnmaterializedExternalTarget};
+    use crate::analyzer::semantic_model::{
+        CompilerOptions, ProcedureSummaryApplicability, ProcedureSummaryMemberKey,
+        SemanticModelMatchDisposition, SourceFormat, compile_source,
+    };
+    let _languages =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Ruby]);
+    let original: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/ruby-member-domains.json"
+    )))
+    .unwrap();
+    for is_static in [false, true] {
+        let mut source = original.clone();
+        source["pack_id"] = json!(format!("test.ruby.dot-domain.{is_static}"));
+        source["shards"][0]["payload"]["members"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|member| member["name"] != "render" || member["is_static"] == is_static);
+        let summaries = source["shards"][1]["payload"]["summaries"]
+            .as_array_mut()
+            .unwrap();
+        summaries.retain(|summary| {
+            let id = summary["id"].as_str().unwrap();
+            id != if is_static {
+                "summary.mustache-instance-render"
+            } else {
+                "summary.mustache-class-render"
+            }
+        });
+        let summary = summaries
+            .iter_mut()
+            .find(|summary| {
+                summary["target"]["symbol"]
+                    .as_str()
+                    .unwrap()
+                    .contains("render")
+            })
+            .unwrap();
+        summary["target"]["symbol"] = json!("Mustache.render");
+        summary["target"]["formals"] = json!([]);
+        summary["declared_effects"] = json!([{
+            "id": "test.ruby.dot-domain", "timing": "immediate", "certainty": "definite"
+        }]);
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (decoded, reader) = catalog_fixture_active(&[pack], "ruby-dot-single-domain");
+        let rows = metadata_only_active(&decoded, &reader);
+        for active in [&decoded, &rows] {
+            for selected in [Some(is_static), Some(!is_static), None] {
+                let key = ProcedureSummaryMemberKey::new("ruby", "Mustache", "render", true, 2)
+                    .with_ruby_member_domain(selected)
+                    .with_ruby_workspace_domains(
+                        crate::analyzer::semantic_model::RubyWorkspaceMemberDomains::Empty,
+                    );
+                let effects = active.procedure_summaries_for_member(key);
+                let mut target = UnmaterializedExternalTarget::new_modeled(
+                    "Mustache",
+                    "render",
+                    SemanticLanguage::Standard(Language::Ruby),
+                    2,
+                    true,
+                )
+                .unwrap();
+                target.ruby_is_static = selected;
+                // This fixture simulates the Ruby resolver's owner-absence proof.
+                target.resolver_owned_call_shape = true;
+                let external = active.procedure_summaries_for_external_target(&target);
+                for matched in [&effects, &external] {
+                    if selected == Some(is_static) {
+                        assert_eq!(matched.disposition, SemanticModelMatchDisposition::Unique);
+                        assert_eq!(matched.records.len(), 1);
+                        assert_eq!(
+                            matched.applicability,
+                            ProcedureSummaryApplicability::Complete
+                        );
+                        assert_eq!(matched.records[0].declared_effects().len(), 1);
+                    } else {
+                        assert!(matched.records.is_empty(), "{matched:?}");
+                        if selected.is_none() {
+                            assert_eq!(
+                                matched.applicability,
+                                ProcedureSummaryApplicability::Incomplete
+                            );
+                        }
+                    }
+                }
+            }
+            let conflicting = ProcedureSummaryMemberKey::new("ruby", "Mustache", "render", true, 2)
+                .with_ruby_member_domain(Some(is_static))
+                .with_ruby_workspace_domains(
+                    crate::analyzer::semantic_model::RubyWorkspaceMemberDomains::Both,
+                );
+            let matched = active.procedure_summaries_for_member(conflicting);
+            assert_eq!(
+                matched.applicability,
+                ProcedureSummaryApplicability::Incomplete
+            );
+            assert!(matched.records.is_empty());
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17742: exact Ruby task and allocation summaries lost their selected member domain"
+)]
+fn ruby_exact_target_preserves_domain_for_task_and_allocation_summaries() {
+    use crate::analyzer::semantic::{
+        ArgumentDomain, SemanticCallArgument, SemanticLanguage, UnmaterializedExternalTarget,
+        ValueId,
+    };
+    use crate::analyzer::semantic_model::{
+        CompiledConcurrencyEffect, CompiledSummaryEffect, CompilerOptions,
+        SemanticModelMatchDisposition, SourceFormat, compile_source,
+    };
+    let _languages =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Ruby]);
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/ruby-member-domains.json"
+    )))
+    .unwrap();
+    for summary in source["shards"][1]["payload"]["summaries"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .filter(|summary| {
+            summary["target"]["symbol"]
+                .as_str()
+                .unwrap()
+                .contains("render")
+        })
+    {
+        summary["concurrency_effects"] = json!([{
+            "kind": "task_spawn", "callable": {"kind": "parameter", "ordinal": 0}
+        }]);
+        summary["effects"] = json!([{
+            "kind": "allocation", "event": "test.fresh", "output": {"kind": "normal_return"}
+        }]);
+    }
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (decoded, reader) = catalog_fixture_active(&[pack], "ruby-exact-domain-effects");
+    let rows = metadata_only_active(&decoded, &reader);
+    for active in [&decoded, &rows] {
+        for (is_static, expected) in [(false, "Mustache#render"), (true, "Mustache::render")] {
+            let mut target = UnmaterializedExternalTarget::new_modeled(
+                "Mustache",
+                "render",
+                SemanticLanguage::Standard(Language::Ruby),
+                2,
+                true,
+            )
+            .unwrap()
+            .with_call_arguments(&[
+                SemanticCallArgument::direct(ValueId::new(0), ArgumentDomain::Positional),
+                if is_static {
+                    SemanticCallArgument::keyword(ValueId::new(1), "user")
+                } else {
+                    SemanticCallArgument::direct(ValueId::new(1), ArgumentDomain::Positional)
+                },
+            ]);
+            target.ruby_is_static = Some(is_static);
+            target.resolver_owned_call_shape = true;
+            let selected = active.procedure_summaries_for_external_target(&target);
+            assert_eq!(
+                selected.disposition,
+                SemanticModelMatchDisposition::Unique,
+                "{selected:?}"
+            );
+            let [summary] = selected.records.as_slice() else {
+                panic!("{selected:?}")
+            };
+            assert_eq!(summary.record.target.symbol, expected);
+            assert!(
+                summary
+                    .record
+                    .concurrency_effects
+                    .iter()
+                    .any(|effect| matches!(effect, CompiledConcurrencyEffect::TaskSpawn { .. }))
+            );
+            assert!(
+                summary
+                    .record
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, CompiledSummaryEffect::Allocation { .. }))
+            );
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17742: an open Ruby member-domain read left a nonreturn summary uniquely selected"
+)]
+fn ruby_open_domain_read_cannot_prove_normal_continuation_absent() {
+    use crate::analyzer::semantic_model::{
+        CatalogError, CompilerOptions, FamilyOpen, ProcedureSummaryMemberKey,
+        SemanticModelMatchDisposition, SourceFormat, compile_source,
+        procedure_match_proves_normal_continuation_absent,
+    };
+    use crate::analyzer::store::model_catalog::{CatalogRowReader, OwnedCatalogRows};
+    use brokk_bifrost_store_api::model_catalog::{CatalogParam, CatalogReadError, CatalogRowError};
+
+    struct OpenRubyMembers;
+    impl CatalogRowReader for OpenRubyMembers {
+        fn row_error(&self, operation: &'static str, error: CatalogRowError) -> CatalogReadError {
+            brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(operation, error)
+                .into()
+        }
+        fn owned_rows(
+            &self,
+            statement: &str,
+            _: &[(&str, CatalogParam<'_>)],
+            _: &CancellationToken,
+        ) -> Result<OwnedCatalogRows, CatalogReadError> {
+            if statement == questions::MEMBERS_BY_OWNER_NAME {
+                return Err(CatalogError::FamilyOpen(FamilyOpen::content_for_realm(
+                    "injected Ruby member read failure",
+                    "ruby",
+                ))
+                .into());
+            }
+            Ok(OwnedCatalogRows {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+    }
+
+    let _languages =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Ruby]);
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/ruby-member-domains.json"
+    )))
+    .unwrap();
+    let summary = source["shards"][1]["payload"]["summaries"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|summary| summary["id"] == "summary.mustache-instance-render")
+        .unwrap();
+    summary["target"]["formals"] = json!([]);
+    summary["normal_continuation_absent"] = json!(true);
+    summary["transfers"] = json!([]);
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (decoded, reader) = catalog_fixture_active(&[pack], "ruby-open-member-domain");
+    let rows = metadata_only_active(&decoded, &reader);
+    let key = ProcedureSummaryMemberKey::new("ruby", "Mustache", "render", true, 2)
+        .with_ruby_member_domain(Some(false));
+    assert!(procedure_match_proves_normal_continuation_absent(
+        &rows.procedure_summaries_for_member(key)
+    ));
+    let open = rows.test_with_question_reader(Arc::new(OpenRubyMembers));
+    let matched = open.procedure_summaries_for_member(key);
+    assert_eq!(
+        matched.records.len(),
+        1,
+        "the nonreturn claim was actually read"
+    );
+    assert!(matches!(
+        matched.disposition,
+        SemanticModelMatchDisposition::Open(_)
+    ));
+    assert!(!procedure_match_proves_normal_continuation_absent(&matched));
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17742: Ruby domain conflicts replaced cancellation or stale summary reads"
+)]
+fn ruby_summary_open_cause_survives_domain_conflict() {
+    use crate::analyzer::semantic::{SemanticLanguage, UnmaterializedExternalTarget};
+    use crate::analyzer::semantic_model::{
+        CatalogError, CompilerOptions, FamilyOpen, ProcedureSummaryMemberKey,
+        SemanticModelMatchDisposition, SourceFormat, compile_source,
+    };
+    use crate::analyzer::store::model_catalog::{CatalogRowReader, OwnedCatalogRows};
+    use brokk_bifrost_store_api::model_catalog::{CatalogParam, CatalogReadError, CatalogRowError};
+
+    struct OpenReads(FamilyOpen);
+    impl CatalogRowReader for OpenReads {
+        fn row_error(&self, operation: &'static str, error: CatalogRowError) -> CatalogReadError {
+            brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(operation, error)
+                .into()
+        }
+        fn owned_rows(
+            &self,
+            statement: &str,
+            _: &[(&str, CatalogParam<'_>)],
+            _: &CancellationToken,
+        ) -> Result<OwnedCatalogRows, CatalogReadError> {
+            let open = if statement == questions::SUMMARY_MEMBER {
+                Some(self.0)
+            } else if statement == questions::MEMBERS_BY_OWNER_NAME {
+                Some(FamilyOpen::jvm("unrelated domain read failure"))
+            } else {
+                None
+            };
+            if let Some(open) = open {
+                return Err(CatalogError::FamilyOpen(open).into());
+            }
+            Ok(OwnedCatalogRows {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+    }
+
+    let _languages =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Ruby]);
+    let original: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/ruby-member-domains.json"
+    )))
+    .unwrap();
+    let mut instance = original.clone();
+    instance["pack_id"] = json!("test.ruby.open-instance");
+    instance["shards"][0]["payload"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|member| member["id"] != "m.mustache-class-render");
+    let summaries = instance["shards"][1]["payload"]["summaries"]
+        .as_array_mut()
+        .unwrap();
+    summaries.retain(|summary| summary["id"] != "summary.mustache-class-render");
+    let summary = summaries
+        .iter_mut()
+        .find(|summary| summary["id"] == "summary.mustache-instance-render")
+        .unwrap();
+    summary["target"]["symbol"] = json!("Mustache.render");
+    summary["target"]["formals"] = json!([]);
+    let mut singleton = original;
+    singleton["pack_id"] = json!("test.ruby.open-singleton");
+    singleton["shards"][0]["payload"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|member| member["id"] != "m.mustache-instance-render");
+    singleton["shards"][1]["payload"]["summaries"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|summary| summary["id"] != "summary.mustache-instance-render");
+    let compile = |value: &Value| {
+        compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(value).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap()
+    };
+    let (decoded, reader) = catalog_fixture_active(
+        &[compile(&instance), compile(&singleton)],
+        "ruby-summary-open-cause",
+    );
+    let rows = metadata_only_active(&decoded, &reader);
+    let key = ProcedureSummaryMemberKey::new("ruby", "Mustache", "render", true, 2)
+        .with_ruby_member_domain(Some(false));
+    assert_eq!(
+        rows.procedure_summaries_for_member(key).disposition,
+        SemanticModelMatchDisposition::Conflict
+    );
+    let mut target = UnmaterializedExternalTarget::new_modeled(
+        "Mustache",
+        "render",
+        SemanticLanguage::Standard(Language::Ruby),
+        2,
+        true,
+    )
+    .unwrap();
+    target.ruby_is_static = Some(false);
+    for expected in [
+        FamilyOpen::jvm_stale_membership("stale summary"),
+        FamilyOpen::jvm_cancelled(),
+    ] {
+        let active = rows.test_with_question_reader(Arc::new(OpenReads(expected)));
+        for matched in [
+            active.procedure_summaries_for_member(key),
+            active.procedure_summaries_for_external_target(&target),
+        ] {
+            assert_eq!(
+                matched.disposition,
+                SemanticModelMatchDisposition::Open(expected)
+            );
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17742: an authored Ruby member alias crossed explicit method domains"
+)]
+fn ruby_explicit_member_aliases_stay_in_their_domain_for_both_backings() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    let _languages =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Ruby]);
+    let original: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/ruby-member-domains.json"
+    )))
+    .unwrap();
+    for both in [false, true] {
+        let mut source = original.clone();
+        let members = source["shards"][0]["payload"]["members"]
+            .as_array_mut()
+            .unwrap();
+        for member in members.iter_mut() {
+            if member["id"] == "m.mustache-instance-render" {
+                member["aliases"] = json!(["Mustache::render"]);
+            } else if member["id"] == "m.mustache-class-render" {
+                member["aliases"] = json!(["Mustache#render"]);
+            }
+        }
+        if !both {
+            members.retain(|member| member["id"] != "m.mustache-class-render");
+            source["shards"][1]["payload"]["summaries"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|summary| summary["id"] != "summary.mustache-class-render");
+        }
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (decoded, reader) = catalog_fixture_active(&[pack], "ruby-alias-domain");
+        let rows = metadata_only_active(&decoded, &reader);
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Ruby)));
+        for active in [&decoded, &rows] {
+            let overlay = SemanticModelOverlay::build(
+                &analyzer,
+                active,
+                &CancellationToken::new(),
+                u64::MAX,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            for matched in [
+                overlay.symbols_named("Mustache::render"),
+                overlay.symbols_named_for("Mustache::render", "ruby"),
+            ] {
+                let methods = matched
+                    .records
+                    .iter()
+                    .filter(|symbol| symbol.kind == SemanticModelSymbolKind::Method)
+                    .collect::<Vec<_>>();
+                if both {
+                    assert_eq!(methods.len(), 1);
+                    assert!(methods[0].is_static);
+                } else {
+                    assert!(methods.is_empty());
+                }
+            }
+            let instance = overlay.symbols_named_for("Mustache#render", "ruby");
+            let methods = instance
+                .records
+                .iter()
+                .filter(|symbol| symbol.kind == SemanticModelSymbolKind::Method)
+                .collect::<Vec<_>>();
+            assert_eq!(methods.len(), 1);
+            assert!(!methods[0].is_static);
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17742: Ruby curated and extracted members with the same signature merged across domains"
+)]
+fn ruby_composition_keeps_curated_and_extracted_domains_distinct() {
+    use crate::analyzer::semantic_model::{
+        ArtifactExtraction, ArtifactExtractionKind, AuthoredSemanticModelPack, CompilerOptions,
+        SourceFormat, compile_pack, compile_source,
+    };
+    let _languages =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Ruby]);
+    let original: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/ruby-member-domains.json"
+    )))
+    .unwrap();
+    let original_members = original["shards"][0]["payload"]["members"]
+        .as_array()
+        .unwrap();
+    let instance = original_members
+        .iter()
+        .find(|member| member["id"] == "m.mustache-instance-render")
+        .unwrap()
+        .clone();
+    for extracted_static in [false, true] {
+        let mut extracted = original.clone();
+        extracted["pack_id"] = json!("test.ruby.composed-extracted");
+        extracted["shards"].as_array_mut().unwrap().truncate(1);
+        extracted["shards"][0]["payload"]["types"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|owner| owner["name"] == "Mustache");
+        let mut member = instance.clone();
+        member["id"] = json!("member.extracted.render");
+        member["is_static"] = json!(extracted_static);
+        member["receiver"] = json!({"pointer": false});
+        extracted["shards"][0]["payload"]["members"] = json!([member]);
+        let mut extracted: AuthoredSemanticModelPack = serde_json::from_value(extracted).unwrap();
+        extracted.extraction = Some(ArtifactExtraction::single(
+            ArtifactExtractionKind::RubyGemArchive,
+            &"a".repeat(64),
+        ));
+        let extracted = compile_pack(&extracted, &CompilerOptions::default()).unwrap();
+
+        let mut curated = original.clone();
+        curated["pack_id"] = json!("test.ruby.composed-curated");
+        curated["shards"].as_array_mut().unwrap().truncate(1);
+        curated["shards"][0]["payload"]["types"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|owner| owner["name"] == "Mustache");
+        let mut member = instance.clone();
+        member["id"] = json!("member.curated.render");
+        member["is_static"] = json!(!extracted_static);
+        member["receiver"] = json!({"pointer": false});
+        member["locator"]["symbol"] = json!(if extracted_static {
+            "Mustache#render"
+        } else {
+            "Mustache::render"
+        });
+        curated["shards"][0]["payload"]["members"] = json!([member]);
+        let curated = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&curated).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+
+        let (decoded, reader) =
+            catalog_fixture_active(&[extracted, curated], "ruby-composed-domains");
+        let rows = metadata_only_active(&decoded, &reader);
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Ruby)));
+        for active in [&decoded, &rows] {
+            let overlay = SemanticModelOverlay::build(
+                &analyzer,
+                active,
+                &CancellationToken::new(),
+                u64::MAX,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            let matched = overlay.symbols_named_for("Mustache.render", "ruby");
+            let mut methods = matched
+                .records
+                .iter()
+                .filter(|symbol| symbol.kind == SemanticModelSymbolKind::Method)
+                .map(|symbol| (symbol.id.as_str(), symbol.is_static))
+                .collect::<Vec<_>>();
+            methods.sort_unstable();
+            assert_eq!(
+                methods,
+                [
+                    ("member.curated.render", !extracted_static),
+                    ("member.extracted.render", extracted_static),
+                ]
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3556,7 +6668,7 @@ fn catalog_row_search_preserves_renamed_curated_only_member() {
         &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
     )
     .unwrap();
-    let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+    let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
         &crate::retention_budget::RetentionBudget::for_tests(),
     );
     Arc::make_mut(after.row_source.as_mut().unwrap()).cache = Some(cache.clone());
@@ -3620,7 +6732,7 @@ fn catalog_row_search_preserves_renamed_curated_only_member() {
 fn catalog_row_single_contributor_search_preserves_exceptional_qualification() {
     let _languages = neutral_catalog_languages();
     use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
-    use crate::analyzer::store::cache_budget::StoreCacheBudget;
+    use brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget;
     let mut alpha: Value = serde_json::from_slice(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/testdata/semantic-model-packs/declarations-v1.json"
@@ -3672,7 +6784,7 @@ fn catalog_row_single_contributor_search_preserves_exceptional_qualification() {
             &mutable.shards,
             SemanticModelRuntimeLimits::default(),
             &CancellationToken::new(),
-            &mut mutable.report,
+            &mut mutable.activation_report().clone(),
         )
         .unwrap();
         let rows = metadata_only_active(&active, &reader);
@@ -3696,7 +6808,9 @@ fn catalog_row_single_contributor_search_preserves_exceptional_qualification() {
             &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
-        let cache = StoreCacheBudget::new(&crate::retention_budget::RetentionBudget::for_tests());
+        let cache = SemanticCompositionCacheBudget::new(
+            &crate::retention_budget::RetentionBudget::for_tests(),
+        );
         Arc::make_mut(after.row_source.as_mut().unwrap()).cache = Some(cache.clone());
         let patterns = crate::analyzer::SearchSymbolPatternBatch::compile(
             vec!["^shared[.]curated[.](?:create)$".into()],
@@ -3730,12 +6844,13 @@ pub fn assert_active_entry_parity(
     analyzer: &dyn IAnalyzer,
     active: &Arc<ResolvedActiveSemanticModels>,
 ) {
-    let row_active = metadata_only_active(
+    let row_active = metadata_only_active_with_reader(
         active,
         active
             .source_reader
             .as_ref()
-            .expect("activated catalog reader"),
+            .expect("activated catalog reader")
+            .clone(),
     );
     let mut before = SemanticModelOverlay::build(
         analyzer,
@@ -3953,7 +7068,7 @@ fn catalog_row_entries_preserve_positive_companion_records() {
          "signature":{"parameters":[{"name":"input","type":{"kind":"declared","id":"key"}}],"returns":{"kind":"named","name":"bool"}},
          "receiver":{"pointer":false},"locator":{"kind":"artifact","path":"fixture","symbol":"is_key"}}
     ],"relations":[]});
-    let mut deferred:Value = serde_json::from_slice(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"),"/../bifrost-semantic/src/analyzer/semantic_model/csmi/profiles/deferred-yield-shared-entry.json"))).unwrap();
+    let mut deferred:Value = serde_json::from_slice(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"),"/../bifrost-semantic-model/src/analyzer/semantic_model/csmi/profiles/deferred-yield-shared-entry.json"))).unwrap();
     let mut pending = vec![&mut deferred];
     while let Some(value) = pending.pop() {
         match value {
@@ -4024,11 +7139,213 @@ fn catalog_row_entries_preserve_positive_companion_records() {
     );
     assert_pack_parity(&pack, "positive-rust-companions");
 
+    // Exercise the catalog/Rust boundary for all four signature families.
+    source["schema_version"] =
+        json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+    source["compatibility"]
+        .as_object_mut()
+        .unwrap()
+        .remove("bifrost");
+    source["shards"][0]["callable_values"] = json!({"facts": [{"payload": {
+        "kind": "callback-invocation", "callable": "is_key",
+        "callback": {"root": {"phase": "input", "role": "parameter", "position": 0}},
+        "shape": {"parameters": 0, "results": 0}, "arguments": [],
+        "timing": "during-call", "modality": "may"
+    }}], "coverage": [{"family": "callback-invocations", "callable": "is_key", "status": "partial"}]});
+    let contract_pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (decoded_contracts, contract_reader) = catalog_fixture_active(
+        std::slice::from_ref(&contract_pack),
+        "contract-batch-parity",
+    );
+    let row_contracts = metadata_only_active(&decoded_contracts, &contract_reader);
+    let row_reads = composition::RowCompositionReads::new(&row_contracts, &[], &[]);
+    let scoped = composition::GroupInput::for_language(&row_reads, "rust");
+    let ids = vec!["iter".to_owned(), "is_key".to_owned()];
+    let plan = {
+        let connection = contract_reader.connection.lock().unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", composition::CONTRACTS);
+        let mut statement = connection.prepare(&sql).unwrap();
+        statement
+            .query_map(
+                rusqlite::named_params! { ":ids": serde_json::to_string(&ids).unwrap() },
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    for index in [
+        "catalog_callable_value_returned_lookup",
+        "catalog_callable_value_callback_lookup",
+    ] {
+        assert!(
+            plan.iter()
+                .any(|line| line.contains(index) && line.contains("callable=?")),
+            "{index}: {plan:#?}"
+        );
+    }
+    let signatures = scoped.contract_signatures(&ids).unwrap().unwrap();
+    let provider = ModelProvider {
+        pack_id: contract_pack.manifest.pack_id.clone(),
+        pack_version: contract_pack.manifest.version.clone(),
+        pack_digest: contract_pack.manifest.semantic_sha256.clone(),
+    };
+    for id in ids {
+        let decoded = decoded_contracts
+            .declaration_contract_signature(&id, &provider, &mut || {
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            signatures.get(&(id.clone(), provider.clone())),
+            Some(&decoded),
+            "{id}: catalog batch retains every contract family"
+        );
+    }
+
+    // A coverage claim is independent of the facts and must participate in
+    // the same agreement decision for both backing stores.
+    source["pack_id"] = json!("fixture.callable-coverage-other");
+    source["shards"][0]["callable_values"]["coverage"][0]["status"] = json!("unknown");
+    let other_pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (coverage_decoded, coverage_reader) = catalog_fixture_active(
+        &[contract_pack.clone(), other_pack.clone()],
+        "callable-coverage-disagreement",
+    );
+    let coverage_rows = metadata_only_active(&coverage_decoded, &coverage_reader);
+    let reads = composition::RowCompositionReads::new(&coverage_rows, &[], &[]);
+    let scoped = composition::GroupInput::for_language(&reads, "rust");
+    let row_signatures = scoped
+        .contract_signatures(&["is_key".to_owned()])
+        .unwrap()
+        .unwrap();
+    let providers = [&contract_pack, &other_pack].map(|pack| ModelProvider {
+        pack_id: pack.manifest.pack_id.clone(),
+        pack_version: pack.manifest.version.clone(),
+        pack_digest: pack.manifest.semantic_sha256.clone(),
+    });
+    let mut decoded_signatures = Vec::new();
+    for provider in &providers {
+        let signature = coverage_decoded
+            .declaration_contract_signature("is_key", provider, &mut || {
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row_signatures.get(&("is_key".to_owned(), provider.clone())),
+            Some(&signature)
+        );
+        decoded_signatures.push(signature);
+    }
+    assert!(
+        !brokk_bifrost_resolution_api::active_models::declaration_contracts_agree(
+            &providers,
+            |provider, _| Ok::<_, std::convert::Infallible>(
+                row_signatures
+                    .get(&("is_key".to_owned(), provider.clone()))
+                    .cloned()
+            ),
+            &mut || Ok(())
+        )
+        .unwrap(),
+        "different coverage cannot join"
+    );
+    assert_ne!(decoded_signatures[0], decoded_signatures[1]);
+
+    // One provider may have both decoded and row-backed shards. Its decoded
+    // postings must remain available while the batch reads the companion row.
+    let mut mixed_source = source.clone();
+    let mut companion = mixed_source["shards"][0].clone();
+    companion["id"] = json!("row-only-flow");
+    companion["payload"] =
+        json!({"kind":"declaration_facts", "types":[], "members":[], "relations":[]});
+    for family in [
+        "conditional_type_refinements",
+        "deferred_yields",
+        "callable_values",
+    ] {
+        companion.as_object_mut().unwrap().remove(family);
+    }
+    mixed_source["shards"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("collection_flows");
+    mixed_source["shards"]
+        .as_array_mut()
+        .unwrap()
+        .push(companion);
+    let mixed_pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&mixed_source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (full, mixed_reader) =
+        catalog_fixture_active(std::slice::from_ref(&mixed_pack), "mixed-contract-batch");
+    let mut mixed_shards = Vec::new();
+    for shard in &full.shards {
+        mixed_shards.push(ActiveSemanticModelShard {
+            metadata: Arc::clone(&shard.metadata),
+            decoded: if shard.descriptor.shard_id == "row-only-flow" {
+                None
+            } else {
+                shard.decoded.clone()
+            },
+        });
+    }
+    let mut mixed = active(mixed_shards);
+    mixed.active_model_set_hash = full.active_model_set_hash.clone();
+    let reader: Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader> =
+        Arc::new(mixed_reader);
+    mixed
+        .install_request_source(Some(Arc::new(
+            crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
+                Arc::clone(&reader),
+                &mixed.active_model_set_hash,
+            ),
+        )))
+        .unwrap();
+    mixed.source_reader = Some(reader);
+    let reads = composition::RowCompositionReads::new(&mixed, &[], &[]);
+    let scoped = composition::GroupInput::for_language(&reads, "rust");
+    let ids = vec!["iter".to_owned(), "is_key".to_owned()];
+    let signatures = scoped.contract_signatures(&ids).unwrap().unwrap();
+    let provider = ModelProvider {
+        pack_id: mixed_pack.manifest.pack_id.clone(),
+        pack_version: mixed_pack.manifest.version.clone(),
+        pack_digest: mixed_pack.manifest.semantic_sha256.clone(),
+    };
+    for id in ids {
+        let decoded = full
+            .declaration_contract_signature(&id, &provider, &mut || {
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            signatures.get(&(id.clone(), provider.clone())),
+            Some(&decoded),
+            "{id}: mixed backing retains decoded and row facts"
+        );
+    }
+
     // Reuse the independent public CSMI runtime fixture on its own eligible
     // JavaScript publication. Its activation/profile binding remains exact.
     let document: Value = serde_json::from_slice(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../bifrost-semantic/src/analyzer/semantic_model/csmi/profiles/runtime-values.fixture.json"
+        "/../bifrost-semantic-model/src/analyzer/semantic_model/csmi/profiles/runtime-values.fixture.json"
     )))
     .unwrap();
     let mut exposure = document["semanticModels"][0]["extensionFacts"][0]["payload"].clone();
@@ -4136,7 +7453,7 @@ fn catalog_row_search_parity_for_real_bundle() {
         &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
     )
     .unwrap();
-    let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+    let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
         &crate::retention_budget::RetentionBudget::for_tests(),
     );
     Arc::make_mut(after.row_source.as_mut().unwrap()).cache = Some(cache.clone());
@@ -4213,7 +7530,7 @@ fn process_cpu_seconds() -> Option<f64> {
 #[test]
 fn catalog_row_composition_cache_eviction_preserves_answers() {
     let _languages = neutral_catalog_languages();
-    use crate::analyzer::store::cache_budget::StoreCacheBudget;
+    use brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let packs = GOLDEN_PACKS
         .iter()
@@ -4248,8 +7565,9 @@ fn catalog_row_composition_cache_eviction_preserves_answers() {
         &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
     )
     .unwrap();
-    let cache =
-        StoreCacheBudget::new(&crate::retention_budget::RetentionBudget::for_test_capacity(1));
+    let cache = SemanticCompositionCacheBudget::new(
+        &crate::retention_budget::RetentionBudget::for_test_capacity(1),
+    );
     Arc::make_mut(after.row_source.as_mut().unwrap()).cache = Some(cache.clone());
     assert_overlay_entry_parity(
         &active,
@@ -4269,7 +7587,8 @@ fn catalog_row_composition_cache_eviction_preserves_answers() {
     assert!(second.search_misses > first.search_misses);
     assert_eq!(second.retained_bytes, 0);
 
-    let shared = StoreCacheBudget::new(&crate::retention_budget::RetentionBudget::for_tests());
+    let shared =
+        SemanticCompositionCacheBudget::new(&crate::retention_budget::RetentionBudget::for_tests());
     Arc::make_mut(after.row_source.as_mut().unwrap()).cache = Some(shared.clone());
     assert_overlay_entry_parity(&active, &rows, &before, &after, "retained groups");
     assert_overlay_entry_parity(&active, &rows, &before, &after, "retained search stream");
@@ -4387,7 +7706,8 @@ fn model_declarations_preserve_folded_provider_owner() {
             Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
         > = Some(Arc::new(
             crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
-                Arc::clone(&reader),
+                Arc::clone(&reader)
+                    as Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader>,
                 &selected.active_model_set_hash,
             ),
         ));
@@ -4506,7 +7826,8 @@ fn model_selected_composition_keeps_member_surfaces_per_provider() {
                 Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
             > = Some(Arc::new(
                 crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
-                    Arc::clone(&reader),
+                    Arc::clone(&reader)
+                        as Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader>,
                     &scope.active_model_set_hash,
                 ),
             ));
@@ -4545,9 +7866,11 @@ fn model_selected_composition_keeps_member_surfaces_per_provider() {
             None,
             &[],
         );
-        source.cache = Some(crate::analyzer::store::cache_budget::StoreCacheBudget::new(
-            &crate::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024),
-        ));
+        source.cache = Some(
+            brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
+                &crate::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024),
+            ),
+        );
         overlay.selected_source = Some(Arc::new(source));
         let mut selected_owners = Vec::new();
         for (index, expected) in ["First", "Second"].into_iter().enumerate() {
@@ -4569,6 +7892,25 @@ fn model_selected_composition_keeps_member_surfaces_per_provider() {
                 else {
                     panic!("{language}: selected owner {owner}");
                 };
+                // Selecting both authored providers joins their owner; the
+                // conflicting member rows retain both declarations. Extracted
+                // facets and one-provider selections remain provider-local.
+                if !extracted && selected.digest() == providers.digest() {
+                    assert_eq!(answer.owner.symbol_id, owner.symbol_id);
+                    let names = answer
+                        .members
+                        .iter()
+                        .map(|member| member.declaration.name.as_str())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    assert_eq!(names, BTreeSet::from(["First", "Second"]));
+                    assert!(
+                        answer
+                            .members
+                            .iter()
+                            .all(|member| member.declaration.provenance.ambiguous)
+                    );
+                    continue;
+                }
                 assert_eq!(answer.owner, owner);
                 assert_eq!(
                     answer
@@ -4625,8 +7967,11 @@ fn model_selected_composition_keeps_member_surfaces_per_provider() {
             )
             .unwrap();
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].iter().filter(|s| s.owner_id.is_none()).count(), 2);
-        let authority: &dyn crate::analyzer::store::resolution_operation::SelectedModelAuthority =
+        assert_eq!(
+            groups[0].iter().filter(|s| s.owner_id.is_none()).count(),
+            if extracted { 2 } else { 1 }
+        );
+        let authority: &dyn brokk_bifrost_store::analyzer::store::resolution_operation::SelectedModelAuthority =
             &overlay;
         assert_eq!(
             authority
@@ -4850,7 +8195,7 @@ fn selected_go_embedding_bound_returns_an_error_and_preserves_cancellation() {
     // Closure materialization polls fewer than 5000 times. This token reaches
     // the shared Go walk before it cancels, so a fresh hook token would fail.
     let cancellation = CancellationToken::cancel_after_checks_for_test(10_000);
-    let authority: &dyn crate::analyzer::store::resolution_operation::SelectedModelAuthority =
+    let authority: &dyn brokk_bifrost_store::analyzer::store::resolution_operation::SelectedModelAuthority =
         &overlay;
     assert!(matches!(
         authority.model_member_declarations(&owner, &selection, &cancellation),
@@ -4876,11 +8221,470 @@ fn selected_go_embedding_bound_returns_an_error_and_preserves_cancellation() {
     ));
 }
 
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16490: ambiguous curated annotations invalidated an exact extracted JVM declaration"
+)]
+fn extracted_jvm_identity_survives_ambiguous_curated_contributors() {
+    use crate::analyzer::semantic_model::{
+        ArtifactExtraction, ArtifactExtractionKind, AuthoredSemanticModelPack, CompilerOptions,
+        compile_pack,
+    };
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    source["schema_version"] =
+        json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+    source["compatibility"] = json!({});
+    source["shards"][0]["activation"] = json!([{}]);
+    let mut owner = source["shards"][0]["payload"]["types"][0].clone();
+    owner["hierarchy"] = json!([]);
+    owner["aliases"] = json!([]);
+    owner["id"] = json!("artifact.widget");
+    source["pack_id"] = json!("fixture.jvm-artifact-identity");
+    source["shards"][0]["payload"] = json!({
+        "kind":"declaration_facts", "types":[owner], "members":[], "relations":[]
+    });
+    let mut artifact: AuthoredSemanticModelPack = serde_json::from_value(source.clone()).unwrap();
+    artifact.extraction = Some(ArtifactExtraction::single(
+        ArtifactExtractionKind::JavaClassJar,
+        &"a".repeat(64),
+    ));
+    let mut packs = vec![compile_pack(&artifact, &CompilerOptions::default()).unwrap()];
+    for suffix in ["first", "second"] {
+        source["pack_id"] = json!(format!("fixture.jvm-curated-{suffix}"));
+        source["shards"][0]["payload"]["types"][0]["id"] = json!("curated.widget");
+        source["shards"][0]["payload"]["types"][0]["aliases"] =
+            json!([format!("curated.{suffix}.Widget")]);
+        let authored = serde_json::from_value(source.clone()).unwrap();
+        packs.push(compile_pack(&authored, &CompilerOptions::default()).unwrap());
+    }
+    let (active, reader) = catalog_fixture_active(&packs, "artifact-curated-ambiguity");
+    let directory = TempDir::new().unwrap();
+    let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
+    for active in [Arc::clone(&active), metadata_only_active(&active, &reader)] {
+        let overlay = SemanticModelOverlay::build(
+            &analyzer,
+            &active,
+            &CancellationToken::new(),
+            u64::MAX,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let matched = overlay.symbols_named_for("com.acme.Widget", "java");
+        let [owner] = matched.records.as_slice() else {
+            panic!("curated annotation rows fold onto the artifact: {matched:#?}");
+        };
+        assert_eq!(owner.id, "artifact.widget");
+        assert!(owner.provenance.extraction.is_some());
+        assert_eq!(owner.semantic_contributors.len(), 2, "{owner:#?}");
+        assert!(
+            owner
+                .semantic_contributors
+                .iter()
+                .all(|contributor| contributor.ambiguous),
+            "the raw curated ID conflict must be exercised: {owner:#?}"
+        );
+        assert!(!owner.composed_identity().ambiguous, "{owner:#?}");
+        // This provider contributes curated.widget, not artifact.widget. Its
+        // annotation must not make an unrelated same-spelled local record ID
+        // resolve to the artifact declaration.
+        let wrong_ref = ModelSymbolRef {
+            symbol_id: owner.id.clone(),
+            provider: ModelProvider::from(&owner.semantic_contributors[0]),
+        };
+        assert!(!SemanticModelOverlay::model_symbol_resolves_ref(
+            owner, &wrong_ref
+        ));
+        assert!(matches!(
+            overlay
+                .model_canonical_ref(
+                    &wrong_ref,
+                    &active.model_provider_selection(),
+                    &CancellationToken::new()
+                )
+                .unwrap(),
+            ModelRefMapping::Unmapped(_)
+        ));
+        assert!(
+            overlay
+                .model_member_declarations(
+                    &wrong_ref,
+                    &active.model_provider_selection(),
+                    &CancellationToken::new()
+                )
+                .unwrap()
+                .is_none()
+        );
+        let authority: &dyn brokk_bifrost_store::analyzer::store::resolution_operation::SelectedModelAuthority = &overlay;
+        let resolved = authority
+            .declared_jvm_owner("com.acme.Widget")
+            .expect("annotation ambiguity cannot reject the artifact identity");
+        assert_eq!(&*resolved.provider_id,
+            brokk_bifrost_store::analyzer::store::jvm_external_publication::jvm_external_provider_id(&owner.provenance.pack_digest));
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16490: refused Python joins ranked eagerly but became ambiguous in the row projection"
+)]
+fn refused_python_owner_join_has_ranked_backing_parity_in_both_digest_orders() {
+    let _languages = neutral_catalog_languages();
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    source["schema_version"] =
+        json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+    source["language"] = json!("python");
+    source["ecosystem"] = json!("python");
+    source["compatibility"] = json!({});
+    source["shards"][0]["activation"] = json!([{}]);
+    let owner = json!({"id":"type.ranked.widget", "name":"pkg.Widget", "type_kind":"class",
+        "visibility":"public", "locator":{"kind":"artifact", "path":"low.pyi", "symbol":"pkg.Widget"}});
+    source["shards"][0]["payload"] =
+        json!({"kind":"declaration_facts", "types":[owner], "members":[], "relations":[]});
+    source["pack_id"] = json!("fixture.python.ranked-low");
+    let low = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let mut orders = [false; 2];
+    for suffix in 0..128 {
+        let high_id = format!("fixture.python.ranked-high-{suffix}");
+        source["pack_id"] = json!(high_id);
+        source["shards"][0]["payload"]["types"][0]["locator"]["path"] = json!("high.pyi");
+        let high = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let side = usize::from(high.manifest.semantic_sha256 > low.manifest.semantic_sha256);
+        if orders[side] {
+            continue;
+        }
+        let (mut active, _reader) =
+            catalog_fixture_active(&[low.clone(), high], "refused-python-ranked");
+        for shard in &mut Arc::get_mut(&mut active).unwrap().shards {
+            let shard = Arc::get_mut(shard).unwrap();
+            let rank = if shard.manifest.pack_id == high_id {
+                EvidenceRank::VersionedCoordinate
+            } else {
+                EvidenceRank::Language
+            };
+            Arc::make_mut(&mut shard.metadata).evidence_rank = rank;
+        }
+        let directory = TempDir::new().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(
+            directory.path(),
+            Language::Python,
+        )));
+        let eager = SemanticModelOverlay::build(
+            &analyzer,
+            &active,
+            &CancellationToken::new(),
+            u64::MAX,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let eager = eager
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.id == "type.ranked.widget")
+            .map(|symbol| (**symbol).clone())
+            .collect::<Vec<_>>();
+        // The row composition driver reads the catalog even when Python's
+        // production activation also retains decoded payloads. RowOverlay's
+        // public lookup intentionally excludes those decoded-owned symbols.
+        let reads = composition::RowCompositionReads::new(&active, &[], &[]);
+        let composed = reads
+            .compose_group(
+                &analyzer,
+                &composition::CompositionGroupKey {
+                    language: "python".into(),
+                    module_namespace: false,
+                    identity: "pkg.Widget".into(),
+                },
+            )
+            .unwrap();
+        let row = composed
+            .symbols
+            .into_iter()
+            .filter(|symbol| symbol.id == "type.ranked.widget")
+            .collect::<Vec<_>>();
+        assert_eq!(row.len(), 1, "{row:#?}");
+        assert_eq!(row[0].provenance.pack_id, high_id);
+        assert_eq!(eager.len(), 1, "{eager:#?}");
+        assert_eq!(eager[0].provenance.pack_id, high_id);
+        assert!(!row[0].composed_identity().ambiguous, "{row:#?}");
+        assert_eq!(
+            canonical(&eager),
+            canonical(&row),
+            "ranked eager/row publication must agree"
+        );
+        orders[side] = true;
+        if orders.iter().all(|order| *order) {
+            break;
+        }
+    }
+    assert_eq!(orders, [true, true]);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16490: pack-local member IDs were partitioned before their unrelated owners joined"
+)]
+fn unjoined_python_member_ids_keep_ranked_backing_parity_in_both_digest_orders() {
+    let _languages = neutral_catalog_languages();
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    source["schema_version"] =
+        json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+    source["language"] = json!("python");
+    source["ecosystem"] = json!("python");
+    source["compatibility"] = json!({});
+    source["shards"][0]["activation"] = json!([{}]);
+    let owner = json!({"id":"type.ranked.low", "name":"pkg.Widget", "type_kind":"class",
+        "visibility":"public", "locator":{"kind":"artifact", "path":"low.pyi", "symbol":"pkg.Widget"}});
+    source["shards"][0]["payload"] = json!({"kind":"declaration_facts", "types":[owner], "members":[{
+            "id":"member.ranked.make", "owner":"type.ranked.low", "name":"make", "member_kind":"method", "visibility":"public",
+            "signature":{"parameters":[]}, "locator":{"kind":"artifact", "path":"low.pyi", "symbol":"pkg.Widget.make"}
+        }], "relations":[]});
+    source["pack_id"] = json!("fixture.python.ranked-low");
+    let low = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let mut orders = [false; 2];
+    for suffix in 0..128 {
+        let high_id = format!("fixture.python.ranked-high-{suffix}");
+        source["pack_id"] = json!(high_id);
+        source["shards"][0]["payload"]["types"][0]["id"] = json!("type.ranked.high");
+        source["shards"][0]["payload"]["types"][0]["name"] = json!("pkg.Other");
+        source["shards"][0]["payload"]["types"][0]["locator"]["symbol"] = json!("pkg.Other");
+        source["shards"][0]["payload"]["members"][0]["owner"] = json!("type.ranked.high");
+        source["shards"][0]["payload"]["members"][0]["locator"]["symbol"] = json!("pkg.Other.make");
+        let high = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let side = usize::from(high.manifest.semantic_sha256 > low.manifest.semantic_sha256);
+        if orders[side] {
+            continue;
+        }
+        let (mut active, _reader) =
+            catalog_fixture_active(&[low.clone(), high], "unjoined-python-member-ranked");
+        for shard in &mut Arc::get_mut(&mut active).unwrap().shards {
+            let shard = Arc::get_mut(shard).unwrap();
+            let rank = if shard.manifest.pack_id == high_id {
+                EvidenceRank::VersionedCoordinate
+            } else {
+                EvidenceRank::Language
+            };
+            Arc::make_mut(&mut shard.metadata).evidence_rank = rank;
+        }
+        let directory = TempDir::new().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(
+            directory.path(),
+            Language::Python,
+        )));
+        let eager = SemanticModelOverlay::build(
+            &analyzer,
+            &active,
+            &CancellationToken::new(),
+            u64::MAX,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let eager = eager
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.id == "member.ranked.make")
+            .map(|symbol| (**symbol).clone())
+            .collect::<Vec<_>>();
+        // The row composition driver reads the catalog even when Python's
+        // production activation also retains decoded payloads. RowOverlay's
+        // public lookup intentionally excludes those decoded-owned symbols.
+        let reads = composition::RowCompositionReads::new(&active, &[], &[]);
+        let composed = reads
+            .compose_group(
+                &analyzer,
+                &composition::CompositionGroupKey {
+                    language: "python".into(),
+                    module_namespace: false,
+                    identity: "pkg.Other".into(),
+                },
+            )
+            .unwrap();
+        let row = composed
+            .symbols
+            .into_iter()
+            .filter(|symbol| symbol.id == "member.ranked.make")
+            .collect::<Vec<_>>();
+        assert_eq!(row.len(), 1, "{row:#?}");
+        assert_eq!(row[0].provenance.pack_id, high_id);
+        assert_eq!(row[0].owner_id.as_deref(), Some("type.ranked.high"));
+        assert_eq!(eager.len(), 1, "{eager:#?}");
+        assert_eq!(eager[0].provenance.pack_id, high_id);
+        assert!(!row[0].composed_identity().ambiguous, "{row:#?}");
+        assert_eq!(
+            canonical(&eager),
+            canonical(&row),
+            "ranked eager/row publication must agree"
+        );
+        orders[side] = true;
+        if orders.iter().all(|order| *order) {
+            break;
+        }
+    }
+    assert_eq!(orders, [true, true]);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16490: selected different-ID Python owners paid a discarded combined composition before baseline facets"
+)]
+fn selected_different_owner_ids_skip_combined_composition_and_keep_facets() {
+    let _languages = neutral_catalog_languages();
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    for shared_id in [true, false] {
+        let packs = ["first", "second"].map(|provider| {
+            let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/semantic-model-packs/declarations-v1.json"
+            )))
+            .unwrap();
+            source["schema_version"] =
+                json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+            source["pack_id"] = json!(format!("fixture.python.selected-{provider}"));
+            source["language"] = json!("python");
+            source["ecosystem"] = json!("pypi");
+            source["compatibility"] = json!({});
+            source["shards"][0]["activation"] = json!([{}]);
+            let id = if shared_id {
+                "type.shared".to_owned()
+            } else {
+                format!("type.{provider}")
+            };
+            source["shards"][0]["payload"] = json!({"kind":"declaration_facts", "types":[{
+                "id":id,"name":"example.Shared","type_kind":"class","visibility":"public",
+                "locator":{"kind":"artifact","path":"shared.pyi","symbol":"example.Shared"}
+            }], "members":[], "relations":[]});
+            compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&source).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap()
+        });
+        let (active, _reader) = catalog_fixture_active(&packs, "selected-owner-precondition");
+        let directory = TempDir::new().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(
+            directory.path(),
+            Language::Python,
+        )));
+        let rows = row_entry_points::RowOverlay::new(&analyzer, &active, vec![], vec![], None, &[]);
+        let reference = TypeRef::Named {
+            name: "example.Shared".into(),
+            arguments: vec![],
+            nullable: false,
+        };
+        let selection = active.model_provider_selection();
+        let cancellation = CancellationToken::new();
+        assert_eq!(
+            row_entry_points::take_selected_combined_compositions_for_test(),
+            0
+        );
+        let groups = rows
+            .selected_groups("python", &reference, &selection, &cancellation)
+            .unwrap();
+        assert_eq!(groups.len(), 1, "expected one selected group");
+        let group = &groups[0];
+        assert!(
+            group
+                .symbols
+                .iter()
+                .all(|symbol| !symbol.composed_identity().ambiguous),
+            "{:#?}",
+            group.symbols
+        );
+        assert_eq!(
+            row_entry_points::take_selected_combined_compositions_for_test(),
+            usize::from(shared_id)
+        );
+        if shared_id {
+            assert_eq!(group.symbols.len(), 1, "{:#?}", group.symbols);
+            assert_eq!(group.symbols[0].id, "type.shared");
+            assert_eq!(group.symbols[0].composed_identity().contributors.len(), 1);
+            assert!(
+                group
+                    .sidecar
+                    .iter()
+                    .any(|entry| matches!(entry, composition::GroupSidecar::JoinedOwner(_)))
+            );
+        } else {
+            let mut ids = group
+                .symbols
+                .iter()
+                .map(|symbol| symbol.id.as_str())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_eq!(ids, ["type.first", "type.second"]);
+            assert!(
+                !group
+                    .sidecar
+                    .iter()
+                    .any(|entry| matches!(entry, composition::GroupSidecar::JoinedOwner(_)))
+            );
+            let mut expected = Vec::new();
+            for pack in &packs {
+                let facet = ModelProviderSelection::new([ModelProvider {
+                    pack_id: pack.manifest.pack_id.clone(),
+                    pack_version: pack.manifest.version.clone(),
+                    pack_digest: pack.manifest.semantic_sha256.clone(),
+                }]);
+                let facets = rows
+                    .selected_groups("python", &reference, &facet, &cancellation)
+                    .unwrap();
+                assert_eq!(facets.len(), 1);
+                assert_eq!(facets[0].symbols.len(), 1);
+                expected.extend(facets[0].symbols.iter().cloned());
+            }
+            assert_eq!(
+                row_entry_points::take_selected_combined_compositions_for_test(),
+                0
+            );
+            composition::freeze_symbol_order(&mut expected);
+            let mut actual = group.symbols.clone();
+            composition::freeze_symbol_order(&mut actual);
+            assert_eq!(
+                canonical(&actual),
+                canonical(&expected),
+                "baseline provider facets must be unchanged"
+            );
+        }
+    }
+}
+
 /// Two versions of one pack declare the same Java class, and both are selected.
-/// The JVM's unselected lookup folds them into one owner on purpose until #7605
-/// moves the JVM onto a selection; the selected view keeps each defining
-/// provider, so the same reference is Ambiguous there. Both answers come from
-/// the shared classify_model_type_owner core, fed different candidates.
+/// The unselected folded lookup and selected composition agree on the
+/// representative; selected composition retains contributor provenance.
 #[test]
 fn jvm_folded_owner_and_selected_type_owner_keep_their_contracts() {
     use crate::analyzer::semantic_model::{
@@ -4915,7 +8719,8 @@ fn jvm_folded_owner_and_selected_type_owner_keep_their_contracts() {
             Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
         > = Some(Arc::new(
             crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
-                Arc::clone(&reader),
+                Arc::clone(&reader)
+                    as Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader>,
                 &active.active_model_set_hash,
             ),
         ));
@@ -4950,32 +8755,650 @@ fn jvm_folded_owner_and_selected_type_owner_keep_their_contracts() {
             &cancellation,
         )
         .unwrap();
-    let ModelTypeOwnerAnswer::Ambiguous(owners) = selected else {
-        panic!("each selected provider stays a separate owner: {selected:?}");
+    // Same-ID authored owners now join; preserve both provider coordinates.
+    let ModelTypeOwnerAnswer::Unique { owner, declaration } = selected else {
+        panic!("same-ID selected owners must join: {selected:?}");
     };
-    let versions: BTreeSet<_> = owners
-        .iter()
-        .map(|owner| owner.provider.pack_version.as_str())
-        .collect();
+    let composed = declaration.composed_identity();
+    assert_eq!(composed.representative, owner);
+    assert_eq!(composed.contributors.len(), 1);
+    let versions = [
+        owner.provider.pack_version.as_str(),
+        composed.contributors[0].provider.pack_version.as_str(),
+    ]
+    .into_iter()
+    .collect::<BTreeSet<_>>();
     assert_eq!(versions, BTreeSet::from(["1.0.0", "2.0.0"]));
 
     // The JVM's folded lookup, reached through the shared authority trait.
-    let authority: &dyn crate::analyzer::store::resolution_operation::SelectedModelAuthority =
+    let authority: &dyn brokk_bifrost_store::analyzer::store::resolution_operation::SelectedModelAuthority =
         &overlay;
     let folded = authority
         .declared_jvm_owner(fqn)
         .expect("the unselected view folds both versions into one owner (#7605)");
-    let first = owners
-        .iter()
-        .find(|owner| owner.provider.pack_version == "1.0.0")
-        .expect("version 1.0.0 is selected");
     assert_eq!(
         &*folded.provider_id,
-        crate::analyzer::store::jvm_external_publication::jvm_external_provider_id(
-            &first.provider.pack_digest,
+        brokk_bifrost_store::analyzer::store::jvm_external_publication::jvm_external_provider_id(
+            &owner.provider.pack_digest,
         )
     );
     assert_eq!(&*folded.owner_fqn, fqn);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16723: single row-backed group ranked owners before loading their contracts"
+)]
+fn row_group_single_and_batch_agree_across_evidence_ranks() {
+    let _languages = neutral_catalog_languages();
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    source["schema_version"] =
+        json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+    source["language"] = json!("python");
+    source["ecosystem"] = json!("python");
+    source["compatibility"] = json!({});
+    source["shards"][0]["activation"] = json!([{}]);
+    let mut owner = source["shards"][0]["payload"]["types"][0].clone();
+    owner["hierarchy"] = json!([]);
+    owner["aliases"] = json!([]);
+    let member = source["shards"][0]["payload"]["members"][0].clone();
+    source["shards"][0]["payload"] =
+        json!({"kind":"declaration_facts", "types":[owner], "members":[member], "relations":[]});
+    let packs = ["fixture.rank.low", "fixture.rank.high"].map(|id| {
+        source["pack_id"] = json!(id);
+        compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap()
+    });
+    let (mut active, reader) = catalog_fixture_active(&packs, "single-batch-ranks");
+    for shard in &mut Arc::get_mut(&mut active).unwrap().shards {
+        let shard = Arc::get_mut(shard).unwrap();
+        Arc::make_mut(&mut shard.metadata).evidence_rank =
+            if shard.manifest.pack_id == "fixture.rank.high" {
+                EvidenceRank::VersionedCoordinate
+            } else {
+                EvidenceRank::Language
+            };
+    }
+    let active = metadata_only_active(&active, &reader);
+    let directory = TempDir::new().unwrap();
+    let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(
+        directory.path(),
+        Language::Python,
+    )));
+    let reads = composition::RowCompositionReads::new(&active, &[], &[]);
+    let key = composition::CompositionGroupKey {
+        language: "python".into(),
+        module_namespace: false,
+        identity: "com.acme.Widget".into(),
+    };
+    let single = reads.projection().group_symbols(&analyzer, &key).unwrap();
+    let projection = reads.projection();
+    projection
+        .prepare_group_keys(&analyzer, std::slice::from_ref(&key))
+        .unwrap();
+    let batch = projection.group_symbols(&analyzer, &key).unwrap();
+    assert_eq!(format!("{single:?}"), format!("{batch:?}"));
+    assert_eq!(
+        single.iter().filter(|s| s.owner_id.is_none()).count(),
+        2,
+        "both providers must survive ranking: {single:?}"
+    );
+}
+
+#[test]
+fn authored_same_id_owners_reconcile_across_languages() {
+    let _languages = neutral_catalog_languages();
+    use crate::analyzer::semantic_model::{
+        AuthoredSemanticModelPack, CompilerOptions, compile_pack,
+    };
+    for (language, ecosystem, analyzer_language) in [
+        ("java", "maven", Language::Java),
+        ("go", "go-module", Language::Go),
+        ("rust", "cargo", Language::Rust),
+        ("python", "pypi", Language::Python),
+    ] {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        source["schema_version"] =
+            json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+        source["pack_id"] = json!("fixture.universal-same-id");
+        source["language"] = json!(language);
+        source["ecosystem"] = json!(ecosystem);
+        source["compatibility"] = json!({});
+        source["shards"][0]["activation"] = json!([{}]);
+        let mut owner = source["shards"][0]["payload"]["types"][0].clone();
+        owner["hierarchy"] = json!([]);
+        owner["aliases"] = json!([]);
+        let member = source["shards"][0]["payload"]["members"][0].clone();
+        source["shards"][0]["payload"] = json!({
+            "kind": "declaration_facts", "types": [owner], "members": [member], "relations": []
+        });
+        let mut packs = Vec::new();
+        for version in ["1.0.0", "2.0.0"] {
+            source["version"] = json!(version);
+            if language == "go" {
+                let mut extra = member.clone();
+                extra["id"] = json!(format!("member.extra.{version}"));
+                extra["name"] = json!(format!("Extra{}", version.replace('.', "")));
+                source["shards"][0]["payload"]["members"] = json!([member, extra]);
+            }
+            let authored: AuthoredSemanticModelPack =
+                serde_json::from_value(source.clone()).unwrap();
+            packs.push(compile_pack(&authored, &CompilerOptions::default()).unwrap());
+        }
+        let (mut active, reader) = catalog_fixture_active(&packs, "universal-same-id");
+        let reader = Arc::new(reader);
+        let selected = Arc::get_mut(&mut active).unwrap();
+        selected
+            .install_request_source(Some(Arc::new(
+                crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
+                    Arc::clone(&reader)
+                        as Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader>,
+                    &selected.active_model_set_hash,
+                ),
+            )))
+            .unwrap();
+        selected.source_reader = Some(reader.clone());
+        let row_active = metadata_only_active(&active, &reader);
+        let directory = TempDir::new().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(
+            directory.path(),
+            analyzer_language,
+        )));
+        let token = CancellationToken::new();
+        for active in [&active, &row_active] {
+            let overlay = SemanticModelOverlay::build(
+                &analyzer,
+                active,
+                &token,
+                u64::MAX,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            let answer = overlay
+                .model_type_owner(
+                    language,
+                    &TypeRef::Named {
+                        name: "com.acme.Widget".into(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                    &active.model_provider_selection(),
+                    &token,
+                )
+                .unwrap();
+            let ModelTypeOwnerAnswer::Unique { owner, declaration } = answer else {
+                panic!("{language}: same-ID owners must join: {answer:?}");
+            };
+            let composed = declaration.composed_identity();
+            assert_eq!(composed.representative, owner);
+            assert_eq!(composed.contributors.len(), 1, "{language}");
+            assert!(
+                matches!(overlay.model_canonical_ref(&composed.contributors[0], &active.model_provider_selection(), &token).unwrap(),
+            ModelRefMapping::Mapped(mapped) if mapped == owner)
+            );
+            let Some(ModelOwnerAnswer::Declared(declarations)) = overlay
+                .model_member_declarations(
+                    &composed.contributors[0],
+                    &active.model_provider_selection(),
+                    &token,
+                )
+                .unwrap()
+            else {
+                panic!("{language}: contributor must resolve to the joined owner")
+            };
+            assert_eq!(declarations.owner, owner);
+            if language == "go" {
+                assert!(
+                    !declarations.joined_member_inventory_complete(),
+                    "disagreeing complete contributor inventories remain incomplete"
+                );
+                assert_eq!(declarations.members.len(), 3);
+            } else {
+                assert_eq!(declarations.members.len(), 1);
+            }
+            let member = declarations
+                .members
+                .iter()
+                .find(|member| member.declaration.name == "create")
+                .unwrap();
+            assert_eq!(member.declaration.name, "create");
+            let member_identity = member.declaration.composed_identity();
+            assert_eq!(
+                member_identity.contributors.len(),
+                1,
+                "{language}: member provenance"
+            );
+            assert!(
+                matches!(overlay.model_canonical_ref(&member_identity.contributors[0], &active.model_provider_selection(), &token).unwrap(),
+                ModelRefMapping::Mapped(mapped) if mapped == member_identity.representative)
+            );
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16723: a partial contributor's extra member cannot certify joined Go inventory"
+)]
+fn joined_go_partial_contributor_inventory_stays_incomplete() {
+    let _languages = neutral_catalog_languages();
+    use crate::analyzer::semantic_model::{
+        AuthoredSemanticModelPack, CompilerOptions, compile_pack,
+    };
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    source["schema_version"] =
+        json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+    source["language"] = json!("go");
+    source["ecosystem"] = json!("go-module");
+    source["compatibility"] = json!({});
+    source["shards"][0]["activation"] = json!([{}]);
+    let mut owner = source["shards"][0]["payload"]["types"][0].clone();
+    owner["hierarchy"] = json!([]);
+    owner["aliases"] = json!([]);
+    let member = source["shards"][0]["payload"]["members"][0].clone();
+    let mut extra = member.clone();
+    extra["id"] = json!("member.partial.extra");
+    extra["name"] = json!("PartialExtra");
+    let mut packs = Vec::new();
+    for (pack, completeness, members) in [
+        ("fixture.complete", "complete", json!([member])),
+        ("fixture.partial", "partial", json!([member, extra])),
+    ] {
+        source["pack_id"] = json!(pack);
+        source["completeness"] = json!(completeness);
+        source["shards"][0]["payload"] =
+            json!({"kind":"declaration_facts", "types":[owner], "members":members, "relations":[]});
+        let authored: AuthoredSemanticModelPack = serde_json::from_value(source.clone()).unwrap();
+        packs.push(compile_pack(&authored, &CompilerOptions::default()).unwrap());
+    }
+    let (mut active, reader) = catalog_fixture_active(&packs, "go-partial-contributor");
+    let reader = Arc::new(reader);
+    let model_hash = active.active_model_set_hash.clone();
+    Arc::get_mut(&mut active)
+        .unwrap()
+        .install_request_source(Some(Arc::new(
+            crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
+                Arc::clone(&reader)
+                    as Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader>,
+                &model_hash,
+            ),
+        )))
+        .unwrap();
+    let row_active = metadata_only_active(&active, &reader);
+    let directory = TempDir::new().unwrap();
+    let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Go)));
+    let token = CancellationToken::new();
+    for active in [&active, &row_active] {
+        let overlay = SemanticModelOverlay::build(
+            &analyzer,
+            active,
+            &token,
+            u64::MAX,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let selection = active.model_provider_selection();
+        let ModelTypeOwnerAnswer::Unique { owner, declaration } = overlay
+            .model_type_owner(
+                "go",
+                &TypeRef::Named {
+                    name: "com.acme.Widget".into(),
+                    arguments: Vec::new(),
+                    nullable: false,
+                },
+                &selection,
+                &token,
+            )
+            .unwrap()
+        else {
+            panic!("joined Go owner")
+        };
+        assert_eq!(declaration.provenance.pack_id, "fixture.complete");
+        let Some(ModelOwnerAnswer::Declared(declarations)) = overlay
+            .model_member_declarations(&owner, &selection, &token)
+            .unwrap()
+        else {
+            panic!("Go owner inventory")
+        };
+        assert!(
+            declarations
+                .members
+                .iter()
+                .any(|member| member.declaration.name == "PartialExtra"
+                    && member.member.provider.pack_id == "fixture.partial")
+        );
+        assert!(!declarations.joined_member_inventory_complete());
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16723: conflicting complete Go package inventories remain incomplete"
+)]
+fn joined_go_package_conflicting_complete_inventories_are_incomplete() {
+    let _languages = neutral_catalog_languages();
+    use crate::analyzer::semantic_model::{
+        AuthoredSemanticModelPack, CompilerOptions, compile_pack,
+    };
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    source["schema_version"] =
+        json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+    source["language"] = json!("go");
+    source["ecosystem"] = json!("go-module");
+    source["compatibility"] = json!({});
+    source["shards"][0]["activation"] = json!([{}]);
+    let mut owner = source["shards"][0]["payload"]["types"][0].clone();
+    owner["type_kind"] = json!("module");
+    owner["hierarchy"] = json!([]);
+    owner["aliases"] = json!([]);
+    let member = source["shards"][0]["payload"]["members"][0].clone();
+    let mut extra = member.clone();
+    extra["id"] = json!("member.partial.extra");
+    extra["name"] = json!("PartialExtra");
+    let mut packs = Vec::new();
+    for (pack, completeness, members) in [
+        ("fixture.complete", "complete", json!([member])),
+        ("fixture.partial", "complete", json!([member, extra])),
+    ] {
+        source["pack_id"] = json!(pack);
+        source["completeness"] = json!(completeness);
+        source["shards"][0]["payload"] =
+            json!({"kind":"declaration_facts", "types":[owner], "members":members, "relations":[]});
+        let authored: AuthoredSemanticModelPack = serde_json::from_value(source.clone()).unwrap();
+        packs.push(compile_pack(&authored, &CompilerOptions::default()).unwrap());
+    }
+    let (mut active, reader) = catalog_fixture_active(&packs, "go-partial-contributor");
+    let reader = Arc::new(reader);
+    let model_hash = active.active_model_set_hash.clone();
+    Arc::get_mut(&mut active)
+        .unwrap()
+        .install_request_source(Some(Arc::new(
+            crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
+                Arc::clone(&reader)
+                    as Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader>,
+                &model_hash,
+            ),
+        )))
+        .unwrap();
+    let row_active = metadata_only_active(&active, &reader);
+    let directory = TempDir::new().unwrap();
+    let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Go)));
+    let token = CancellationToken::new();
+    for active in [&active, &row_active] {
+        let overlay = SemanticModelOverlay::build(
+            &analyzer,
+            active,
+            &token,
+            u64::MAX,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let selection = active.model_provider_selection();
+        let groups = overlay
+            .model_selected_groups(
+                "go",
+                &TypeRef::Declared {
+                    id: "type.widget".into(),
+                    arguments: Vec::new(),
+                    nullable: false,
+                },
+                &selection,
+                &token,
+            )
+            .unwrap();
+        let declaration = groups
+            .iter()
+            .flatten()
+            .find(|symbol| symbol.id == "type.widget" && symbol.owner_id.is_none())
+            .expect("joined package");
+        let owner = ModelSymbolRef {
+            symbol_id: declaration.id.clone(),
+            provider: ModelProvider::from(&declaration.provenance),
+        };
+        let Some(ModelOwnerAnswer::Declared(declarations)) = overlay
+            .model_member_declarations(&owner, &selection, &token)
+            .unwrap()
+        else {
+            panic!("Go owner inventory")
+        };
+        assert!(
+            declarations
+                .members
+                .iter()
+                .any(|member| member.declaration.name == "PartialExtra"
+                    && member.member.provider.pack_id == "fixture.partial")
+        );
+        assert!(!declarations.joined_member_inventory_complete());
+        assert!(
+            !declarations
+                .members
+                .iter()
+                .any(|member| member.declaration.name == "Misspelled")
+        );
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "9388fcd7df45: joined inventory completeness depended on provider order of folded members"
+)]
+fn joined_go_folded_member_inventory_is_independent_of_provider_order() {
+    let _languages = neutral_catalog_languages();
+    use crate::analyzer::semantic_model::{
+        AuthoredSemanticModelPack, CompilerOptions, compile_pack,
+    };
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    source["schema_version"] =
+        json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+    source["language"] = json!("go");
+    source["ecosystem"] = json!("go-module");
+    source["compatibility"] = json!({});
+    source["shards"][0]["activation"] = json!([{}]);
+    let mut owner = source["shards"][0]["payload"]["types"][0].clone();
+    owner["hierarchy"] = json!([]);
+    owner["aliases"] = json!([]);
+    let member = source["shards"][0]["payload"]["members"][0].clone();
+    for (complete_pack, partial_pack) in [("fixture.b", "fixture.c"), ("fixture.c", "fixture.b")] {
+        let mut packs = Vec::new();
+        for (pack, completeness, members) in [
+            ("fixture.a", "complete", json!([])),
+            (complete_pack, "complete", json!([member])),
+            (partial_pack, "partial", json!([member])),
+        ] {
+            source["pack_id"] = json!(pack);
+            source["completeness"] = json!(completeness);
+            source["shards"][0]["payload"] = json!({"kind":"declaration_facts", "types":[owner], "members":members, "relations":[]});
+            let authored: AuthoredSemanticModelPack =
+                serde_json::from_value(source.clone()).unwrap();
+            packs.push(compile_pack(&authored, &CompilerOptions::default()).unwrap());
+        }
+        let (mut active, reader) = catalog_fixture_active(&packs, "go-partial-contributor");
+        let reader = Arc::new(reader);
+        let model_hash = active.active_model_set_hash.clone();
+        Arc::get_mut(&mut active)
+            .unwrap()
+            .install_request_source(Some(Arc::new(
+                crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
+                    Arc::clone(&reader)
+                        as Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader>,
+                    &model_hash,
+                ),
+            )))
+            .unwrap();
+        let row_active = metadata_only_active(&active, &reader);
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Go)));
+        let token = CancellationToken::new();
+        for active in [&active, &row_active] {
+            let overlay = SemanticModelOverlay::build(
+                &analyzer,
+                active,
+                &token,
+                u64::MAX,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            let selection = active.model_provider_selection();
+            let ModelTypeOwnerAnswer::Unique { owner, declaration } = overlay
+                .model_type_owner(
+                    "go",
+                    &TypeRef::Named {
+                        name: "com.acme.Widget".into(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                    &selection,
+                    &token,
+                )
+                .unwrap()
+            else {
+                panic!("joined Go owner")
+            };
+            assert_eq!(declaration.provenance.pack_id, "fixture.a");
+            let Some(ModelOwnerAnswer::Declared(declarations)) = overlay
+                .model_member_declarations(&owner, &selection, &token)
+                .unwrap()
+            else {
+                panic!("Go owner inventory")
+            };
+            assert_eq!(declarations.members.len(), 1);
+            let folded = &declarations.members[0];
+            assert_eq!(folded.member.provider.pack_id, "fixture.b");
+            assert_eq!(folded.declaration.semantic_contributors.len(), 1);
+            assert_eq!(
+                folded.declaration.semantic_contributors[0].pack_id,
+                "fixture.c"
+            );
+            // Another complete provider omits the member, regardless of its representative.
+            assert!(!declarations.joined_member_inventory_complete());
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "e80e95999a14: a shared representative member must not enlarge the joined inventory"
+)]
+fn joined_go_shared_representative_member_inventory_is_complete_in_both_orders() {
+    let _languages = neutral_catalog_languages();
+    use crate::analyzer::semantic_model::{
+        AuthoredSemanticModelPack, CompilerOptions, compile_pack,
+    };
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    source["schema_version"] =
+        json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+    source["language"] = json!("go");
+    source["ecosystem"] = json!("go-module");
+    source["compatibility"] = json!({});
+    source["shards"][0]["activation"] = json!([{}]);
+    let mut owner = source["shards"][0]["payload"]["types"][0].clone();
+    owner["hierarchy"] = json!([]);
+    owner["aliases"] = json!([]);
+    let member = source["shards"][0]["payload"]["members"][0].clone();
+    for (complete_pack, partial_pack) in [("fixture.a", "fixture.b"), ("fixture.b", "fixture.a")] {
+        let mut packs = Vec::new();
+        for (pack, completeness, members) in [
+            (complete_pack, "complete", json!([member])),
+            (partial_pack, "partial", json!([member])),
+        ] {
+            source["pack_id"] = json!(pack);
+            source["completeness"] = json!(completeness);
+            source["shards"][0]["payload"] = json!({"kind":"declaration_facts", "types":[owner], "members":members, "relations":[]});
+            let authored: AuthoredSemanticModelPack =
+                serde_json::from_value(source.clone()).unwrap();
+            packs.push(compile_pack(&authored, &CompilerOptions::default()).unwrap());
+        }
+        let (mut active, reader) = catalog_fixture_active(&packs, "go-partial-contributor");
+        let reader = Arc::new(reader);
+        let model_hash = active.active_model_set_hash.clone();
+        Arc::get_mut(&mut active)
+            .unwrap()
+            .install_request_source(Some(Arc::new(
+                crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
+                    Arc::clone(&reader)
+                        as Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader>,
+                    &model_hash,
+                ),
+            )))
+            .unwrap();
+        let row_active = metadata_only_active(&active, &reader);
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Go)));
+        let token = CancellationToken::new();
+        for active in [&active, &row_active] {
+            let overlay = SemanticModelOverlay::build(
+                &analyzer,
+                active,
+                &token,
+                u64::MAX,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            let selection = active.model_provider_selection();
+            let ModelTypeOwnerAnswer::Unique { owner, declaration } = overlay
+                .model_type_owner(
+                    "go",
+                    &TypeRef::Named {
+                        name: "com.acme.Widget".into(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                    &selection,
+                    &token,
+                )
+                .unwrap()
+            else {
+                panic!("joined Go owner")
+            };
+            assert_eq!(declaration.provenance.pack_id, "fixture.a");
+            let Some(ModelOwnerAnswer::Declared(declarations)) = overlay
+                .model_member_declarations(&owner, &selection, &token)
+                .unwrap()
+            else {
+                panic!("Go owner inventory")
+            };
+            assert_eq!(declarations.members.len(), 1);
+            let folded = &declarations.members[0];
+            assert_eq!(folded.member.provider.pack_id, "fixture.a");
+            assert_eq!(folded.declaration.semantic_contributors.len(), 1);
+            assert_eq!(
+                folded.declaration.semantic_contributors[0].pack_id,
+                "fixture.b"
+            );
+            assert!(declarations.joined_member_inventory_complete());
+        }
+    }
 }
 
 #[test]
@@ -5209,7 +9632,7 @@ fn target_independence_fixture(
 )]
 fn authored_target_independent_family_survives_only_target_unknown_activation() {
     let _languages = neutral_catalog_languages();
-    use brokk_bifrost_semantic::analyzer::semantic_model::{
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::{
         ApproximationReason::{
             DependencyVersionApproximate, StdlibBuildUnverified, TargetUnknown,
             ToolchainVersionUnknown,
@@ -5375,9 +9798,9 @@ mod partition_tests {
     use brokk_bifrost_store_api::model_catalog::{CatalogRowReader, OwnedCatalogRows};
 
     fn request_reader(
-        reader: &crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
+        reader: &crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader,
         activation: &ResolvedActiveSemanticModels,
-    ) -> Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader> {
+    ) -> Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader> {
         Arc::new(
             reader
                 .reopen_with_shard_keys(
@@ -5385,7 +9808,7 @@ mod partition_tests {
                         .shards
                         .iter()
                         .filter(|shard| {
-                            crate::analyzer::store::active_models::shard_owner_index(
+                            brokk_bifrost_store::analyzer::store::active_models::shard_owner_index(
                                 shard,
                                 Some(0),
                                 Some(1),
@@ -5399,12 +9822,12 @@ mod partition_tests {
 
     #[derive(Debug)]
     struct DistinctSource {
-        reader: Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>,
+        reader: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
         empty: bool,
     }
 
     struct DistinctReader {
-        reader: Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>,
+        reader: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
         empty: bool,
     }
 
@@ -5413,8 +9836,9 @@ mod partition_tests {
             &self,
             operation: &'static str,
             error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
-        ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError {
+        ) -> brokk_bifrost_store_api::model_catalog::CatalogReadError {
             brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(operation, error)
+                .into()
         }
 
         fn owned_rows(
@@ -5425,12 +9849,18 @@ mod partition_tests {
                 brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
             )],
             cancellation: &CancellationToken,
-        ) -> Result<OwnedCatalogRows, CatalogError> {
-            let mut rows = self.reader.owned_rows(statement, bindings, cancellation)?;
-            if self.empty {
-                rows.rows.clear();
-            }
-            Ok(rows)
+        ) -> std::result::Result<
+            OwnedCatalogRows,
+            brokk_bifrost_store_api::model_catalog::CatalogReadError,
+        > {
+            let result: Result<OwnedCatalogRows, CatalogError> = {
+                let mut rows = self.reader.owned_rows(statement, bindings, cancellation)?;
+                if self.empty {
+                    rows.rows.clear();
+                }
+                Ok(rows)
+            };
+            result.map_err(Into::into)
         }
     }
 
@@ -5461,10 +9891,10 @@ mod partition_tests {
     type ObservedTables = Arc<FillTableReads>;
 
     fn observe_fill_tables(
-        reader: &crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
+        reader: &crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader,
         observed: &ObservedTables,
     ) {
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements as q;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements as q;
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let connection = reader.connection.lock().unwrap();
         connection.flush_prepared_statement_cache();
@@ -5510,7 +9940,7 @@ mod partition_tests {
 
     #[derive(Debug)]
     struct ObservedSource {
-        reader: Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>,
+        reader: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
         tables: ObservedTables,
     }
 
@@ -5541,7 +9971,7 @@ mod partition_tests {
         use std::sync::Mutex;
 
         #[derive(Debug)]
-        struct Source(Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>);
+        struct Source(Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>);
         impl RequestRowReaderSource for Source {
             fn jvm_reader(
                 &self,
@@ -5558,11 +9988,12 @@ mod partition_tests {
             }
         }
         for mixed in [false, true] {
-            let mut active = mixed_active_edited(false, true, |source, version| {
-                if mixed && version == "1.0.0" {
-                    source["language"] = json!("python");
-                }
-            });
+            let (mut active, _fixture_reader) =
+                mixed_active_edited(false, true, |source, version| {
+                    if mixed && version == "1.0.0" {
+                        source["language"] = json!("python");
+                    }
+                });
             let active = Arc::get_mut(&mut active).unwrap();
             active.install_request_source(None).unwrap();
             if !mixed {
@@ -5572,11 +10003,11 @@ mod partition_tests {
                         .source_kind = CatalogPackSourceKind::Generated;
                 }
             }
-            let request = request_reader(active.source_reader.as_ref().unwrap(), active);
+            let request = request_reader(&_fixture_reader.current(), active);
             active
                 .install_request_source(Some(Arc::new(Source(request.clone()))))
                 .unwrap();
-            let activation = active.source_reader.as_ref().unwrap().clone();
+            let activation = _fixture_reader.current();
             let request_sql = Arc::new(Mutex::new(Vec::new()));
             let activation_sql = Arc::new(Mutex::new(Vec::new()));
             let capture = |sqls: Arc<Mutex<Vec<String>>>| {
@@ -5650,9 +10081,9 @@ mod partition_tests {
     #[test]
     fn search_fill_actual_and_prepared_reads_stay_in_relevance_registry() {
         let _languages = neutral_catalog_languages();
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::rows::SEARCH_FILL_TABLES;
-        let mut active = mixed_active(false, false);
-        let reader = active.source_reader.as_ref().unwrap().clone();
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::rows::SEARCH_FILL_TABLES;
+        let (mut active, _fixture_reader) = mixed_active(false, false);
+        let reader = _fixture_reader.current();
         let observed = ObservedTables::default();
         observe_fill_tables(&reader, &observed);
         Arc::get_mut(&mut active)
@@ -5662,11 +10093,11 @@ mod partition_tests {
                 tables: observed.clone(),
             })))
             .unwrap();
-        observe_fill_tables(active.source_reader.as_ref().unwrap(), &observed);
+        observe_fill_tables(&_fixture_reader.current(), &observed);
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
-        let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+        let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
             &crate::retention_budget::RetentionBudget::for_tests(),
         );
         let overlay = row_entry_points::RowOverlay::new(
@@ -5749,15 +10180,158 @@ mod partition_tests {
     }
 
     #[test]
+    fn superseded_search_inputs_private_warm_hit_replays_reads() {
+        use brokk_bifrost_core::budgeted_value_cache::GenerationLineage;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug)]
+        struct SelectionSource {
+            reader: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
+            record: Arc<AtomicBool>,
+        }
+        impl RequestRowReaderSource for SelectionSource {
+            fn jvm_reader(
+                &self,
+                _: &ResolvedActiveSemanticModels,
+            ) -> Result<RequestRowReader, FamilyOpen> {
+                if self.record.load(Ordering::Relaxed) {
+                    crate::analyzer::i_analyzer::record_request_row_selection_read(selection_key());
+                }
+                Ok(RequestRowReader {
+                    reader: self.reader.clone(),
+                    binding: ReaderBinding([1; 32]),
+                    derivation_extension: Default::default(),
+                    certified_providers: Default::default(),
+                    inventory_generation: None,
+                    inventory_clock: None,
+                })
+            }
+        }
+        fn selection_key() -> crate::analyzer::ReadKey {
+            crate::analyzer::ReadKey::Models(crate::analyzer::semantic::ids::StableDigest::sha256(
+                "private-search-selection",
+            ))
+        }
+
+        let _languages = neutral_catalog_languages();
+        let (mut active, fixture_reader) = mixed_active(false, false);
+        let selected = Arc::get_mut(&mut active).unwrap();
+        selected.install_request_source(None).unwrap();
+        let reader = request_reader(&fixture_reader.current(), selected);
+        let record = Arc::new(AtomicBool::new(true));
+        selected
+            .install_request_source(Some(Arc::new(SelectionSource {
+                reader,
+                record: record.clone(),
+            })))
+            .unwrap();
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
+        let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
+            &crate::retention_budget::RetentionBudget::for_tests(),
+        );
+        let overlay = row_entry_points::RowOverlay::new(
+            &analyzer,
+            &active,
+            Vec::new(),
+            Vec::new(),
+            Some(cache.clone()),
+            &[],
+        );
+        let owner = active
+            .request_source()
+            .unwrap()
+            .jvm_reader(&active)
+            .unwrap();
+        let key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
+            realm: None,
+            build: overlay.build_identity,
+            jvm_binding: Some(owner.binding),
+        };
+        let digest = overlay.effective_search_inputs(&key).digest();
+        let patterns =
+            crate::analyzer::SearchSymbolPatternBatch::compile(vec![".*".into()], false, None);
+        let token = CancellationToken::new();
+        let lineage = GenerationLineage::default();
+        let snapshot = cache.composed_search_inputs.install_generation(&lineage);
+        let request = crate::analyzer::OuterRequest::new();
+        let _scope =
+            crate::analyzer::AnalyzerQueryScope::with_outer_request(&analyzer, request.clone());
+        let context = Arc::new(
+            crate::analyzer::AnalyzerQueryContext::with_generation_snapshot(Some(snapshot.clone())),
+        );
+        let _generation = context.enter();
+
+        let (fresh, fresh_reads) = crate::analyzer::capture_query_reads(&analyzer, || {
+            overlay.search_symbols(&patterns, Some(&token), None)
+        });
+        assert!(fresh.1 && !fresh.0.is_empty());
+        assert!(
+            cache
+                .composed_search_inputs
+                .get_ready_in_generation(&digest, &snapshot, &token)
+                .is_some()
+        );
+        let shared_hits = cache.composed_search_inputs.observations().0;
+        record.store(false, Ordering::Relaxed);
+        let (shared_hit, shared_reads) = crate::analyzer::capture_query_reads(&analyzer, || {
+            overlay.search_symbols(&patterns, Some(&token), None)
+        });
+        assert_eq!(
+            cache.composed_search_inputs.observations().0,
+            shared_hits + 1
+        );
+        assert_eq!(fresh, shared_hit);
+        let shared_keys = fresh_reads.keys();
+        assert!(shared_keys.contains(&selection_key()));
+        assert_eq!(shared_keys, shared_reads.keys());
+        record.store(true, Ordering::Relaxed);
+        cache.composed_search_inputs.install_generation(&lineage);
+        cache.composed_search_inputs.install_generation(&lineage);
+        assert!(
+            cache
+                .composed_search_inputs
+                .acquire_in_generation(&digest, &snapshot, &token)
+                .is_none()
+        );
+
+        let (fill, fill_reads) = crate::analyzer::capture_query_reads(&analyzer, || {
+            overlay.search_symbols(&patterns, Some(&token), None)
+        });
+        let (private, hits_before) =
+            row_entry_points::private_search_inputs_for_test(&cache, &digest, &token)
+                .expect("private entry at complete-input digest");
+        record.store(false, Ordering::Relaxed);
+        let (hit, hit_reads) = crate::analyzer::capture_query_reads(&analyzer, || {
+            overlay.search_symbols(&patterns, Some(&token), None)
+        });
+        let (after, hits_after) =
+            row_entry_points::private_search_inputs_for_test(&cache, &digest, &token).unwrap();
+        assert_eq!(
+            hits_after,
+            hits_before + 2,
+            "search and inspection each hit the private cache"
+        );
+        assert!(std::ptr::eq(&*private, &*after));
+        assert_eq!(fresh, fill);
+        assert_eq!(fill, hit);
+        let keys = fill_reads.keys();
+        assert!(keys.contains(&selection_key()));
+        assert_eq!(keys, hit_reads.keys());
+        request.close();
+    }
+
+    #[test]
     fn search_fill_ignores_empty_python_shards_but_selects_declarations_and_generated_facts() {
         let _languages = neutral_catalog_languages();
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
-        let active = mixed_active_edited(false, false, |source, version| {
+        let (active, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             python_pack(source, version, false)
         });
-        let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+        let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
             &crate::retention_budget::RetentionBudget::for_tests(),
         );
         let overlay = row_entry_points::RowOverlay::new(
@@ -5829,7 +10403,7 @@ mod partition_tests {
             generated_overlay.effective_search_inputs(&jvm).digest(),
             "Python generated facts are selected even without declaration rows"
         );
-        let declared = mixed_active_edited(false, false, |source, version| {
+        let (declared, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             python_pack(source, version, true)
         });
         let declared_overlay = row_entry_points::RowOverlay::new(
@@ -5867,7 +10441,7 @@ mod partition_tests {
         assert!(
             matches!(python.payload(), CompiledPayload::DeclarationFacts { types, .. } if !types.is_empty())
         );
-        let mut active = mixed_active_edited(false, false, |source, version| {
+        let (mut active, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             python_pack(source, version, true)
         });
         let active_mut = Arc::get_mut(&mut active).unwrap();
@@ -5880,7 +10454,7 @@ mod partition_tests {
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
-        let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+        let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
             &crate::retention_budget::RetentionBudget::for_tests(),
         );
         let overlay = row_entry_points::RowOverlay::new(
@@ -5931,7 +10505,7 @@ mod partition_tests {
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
-        let working = mixed_active(false, false);
+        let (working, _fixture_reader) = mixed_active(false, false);
         let working_source = row_entry_points::RowOverlay::new(
             &analyzer,
             &working,
@@ -5947,7 +10521,7 @@ mod partition_tests {
             working_source.relations_from_scoped("member.widget.create", Some("jvm"));
         assert!(open.is_none());
         let mut relation = relations[0].as_ref().clone();
-        let active = mixed_active_edited(false, false, |source, _| {
+        let (active, _fixture_reader) = mixed_active_edited(false, false, |source, _| {
             source["shards"][0]["payload"] = generator_shard()["payload"].clone();
         });
         let digest = active.shards[0].manifest.semantic_sha256.clone();
@@ -5958,7 +10532,7 @@ mod partition_tests {
         relation.from = owner.id.clone();
         relation.to = owner.id.clone();
         relation.pre_composition_endpoints = None;
-        let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+        let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
             &crate::retention_budget::RetentionBudget::for_tests(),
         );
         let overlay = row_entry_points::RowOverlay::new(
@@ -5998,7 +10572,7 @@ mod partition_tests {
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
-        let working = mixed_active(false, false);
+        let (working, _fixture_reader) = mixed_active(false, false);
         let working_source = row_entry_points::RowOverlay::new(
             &analyzer,
             &working,
@@ -6014,7 +10588,7 @@ mod partition_tests {
             working_source.relations_from_scoped("member.widget.create", Some("jvm"));
         assert!(open.is_none());
         let mut relation = relations[0].as_ref().clone();
-        let mut active = mixed_active_edited(false, false, |source, _| {
+        let (mut active, _fixture_reader) = mixed_active_edited(false, false, |source, _| {
             source["shards"][0]["payload"] = generator_shard()["payload"].clone();
         });
         use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
@@ -6043,7 +10617,7 @@ mod partition_tests {
         relation.from = owner.id.clone();
         relation.to = owner.id.clone();
         relation.pre_composition_endpoints = None;
-        let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+        let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
             &crate::retention_budget::RetentionBudget::for_tests(),
         );
         let overlay = row_entry_points::RowOverlay::new(
@@ -6080,12 +10654,12 @@ mod partition_tests {
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
-        let mut active = mixed_active_edited(false, false, |source, version| {
+        let (mut active, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             python_pack(source, version, false)
         });
         let activation_address = Arc::as_ptr(&active);
         let relevance = active.search_fill_relevance.clone();
-        let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+        let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
             &crate::retention_budget::RetentionBudget::for_tests(),
         );
         let patterns =
@@ -6124,7 +10698,7 @@ mod partition_tests {
         // Republish the same logical Python shard with declaration content.
         // Keep this activation object and its relevance memo alive across the
         // publication, replacing only the fixture's physical view and metadata.
-        let published = mixed_active_edited(false, false, |source, version| {
+        let (published, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             python_pack(source, version, true)
         });
         let state = Arc::get_mut(&mut active).expect("no request still holds the activation");
@@ -6135,7 +10709,7 @@ mod partition_tests {
         state.shards = published.shards.clone();
         state.source_reader = published.source_reader.clone();
         state.active_model_set_hash = published.active_model_set_hash.clone();
-        state.report = published.report.clone();
+        state.set_report_for_test(published.activation_report().clone());
         state
             .install_request_source(published.request_source().cloned())
             .unwrap();
@@ -6195,7 +10769,7 @@ mod partition_tests {
     )]
     fn search_fill_relevance_distinguishes_sibling_shards() {
         for empty_first in [true, false] {
-            let active = mixed_active_edited(false, false, |source, _| {
+            let (active, _fixture_reader) = mixed_active_edited(false, false, |source, _| {
                 let mut empty = source["shards"][0].clone();
                 empty["id"] = json!(if empty_first {
                     "a.empty.generator"
@@ -6245,7 +10819,7 @@ mod partition_tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         #[derive(Debug)]
         struct ClosingSource {
-            reader: Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>,
+            reader: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
             calls: AtomicUsize,
             closing: AtomicBool,
         }
@@ -6269,13 +10843,13 @@ mod partition_tests {
                 })
             }
         }
-        let mut active = mixed_active_edited(false, false, |source, version| {
+        let (mut active, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             if version == "1.0.0" {
                 source["shards"][0]["payload"] = generator_shard()["payload"].clone();
             }
         });
         let source = Arc::new(ClosingSource {
-            reader: active.source_reader.as_ref().unwrap().clone(),
+            reader: _fixture_reader.current(),
             calls: AtomicUsize::new(0),
             closing: AtomicBool::new(true),
         });
@@ -6286,7 +10860,7 @@ mod partition_tests {
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
-        let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+        let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
             &crate::retention_budget::RetentionBudget::for_tests(),
         );
         let overlay = row_entry_points::RowOverlay::new(
@@ -6317,7 +10891,7 @@ mod partition_tests {
     fn search_fill_relevance_stops_before_or_during_cancelled_selection() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct CancellingReader {
-            reader: Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>,
+            reader: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
             token: CancellationToken,
             probes: Arc<AtomicUsize>,
         }
@@ -6326,11 +10900,11 @@ mod partition_tests {
                 &self,
                 operation: &'static str,
                 error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
-            ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError
-            {
+            ) -> brokk_bifrost_store_api::model_catalog::CatalogReadError {
                 brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(
                     operation, error,
                 )
+                .into()
             }
 
             fn owned_rows(
@@ -6341,19 +10915,25 @@ mod partition_tests {
                     brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
                 )],
                 cancellation: &CancellationToken,
-            ) -> Result<OwnedCatalogRows, CatalogError> {
-                let rows = self.reader.owned_rows(statement, bindings, cancellation)?;
-                if statement == brokk_bifrost_semantic::analyzer::semantic_model::catalog::rows::search_fill_relevance_statement() {
+            ) -> std::result::Result<
+                OwnedCatalogRows,
+                brokk_bifrost_store_api::model_catalog::CatalogReadError,
+            > {
+                let result: Result<OwnedCatalogRows, CatalogError> = {
+                    let rows = self.reader.owned_rows(statement, bindings, cancellation)?;
+                    if statement == brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::rows::search_fill_relevance_statement() {
                     self.probes.fetch_add(1, Ordering::Relaxed);
                     self.token.cancel();
                     assert!(cancellation.is_cancelled(), "relevance read must use the caller's token");
                 }
-                Ok(rows)
+                    Ok(rows)
+                };
+                result.map_err(Into::into)
             }
         }
         #[derive(Debug)]
         struct Source {
-            reader: Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>,
+            reader: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
             token: CancellationToken,
             probes: Arc<AtomicUsize>,
         }
@@ -6377,23 +10957,24 @@ mod partition_tests {
             }
         }
         for cancelled_before in [true, false] {
-            let mut active = mixed_active_edited(false, false, |source, version| {
-                if version == "1.0.0" {
-                    source["shards"][0]["payload"] = generator_shard()["payload"].clone();
-                } else {
-                    let mut sibling = source["shards"][0].clone();
-                    sibling["id"] = json!("z.later.declarations");
-                    sibling["payload"]["types"][0]["id"] = json!("type.later");
-                    sibling["payload"]["types"][0]["name"] = json!("com.acme.Later");
-                    sibling["payload"]["members"] = json!([]);
-                    sibling["payload"]["relations"] = json!([]);
-                    source["shards"].as_array_mut().unwrap().push(sibling);
-                }
-            });
+            let (mut active, _fixture_reader) =
+                mixed_active_edited(false, false, |source, version| {
+                    if version == "1.0.0" {
+                        source["shards"][0]["payload"] = generator_shard()["payload"].clone();
+                    } else {
+                        let mut sibling = source["shards"][0].clone();
+                        sibling["id"] = json!("z.later.declarations");
+                        sibling["payload"]["types"][0]["id"] = json!("type.later");
+                        sibling["payload"]["types"][0]["name"] = json!("com.acme.Later");
+                        sibling["payload"]["members"] = json!([]);
+                        sibling["payload"]["relations"] = json!([]);
+                        source["shards"].as_array_mut().unwrap().push(sibling);
+                    }
+                });
             let token = CancellationToken::new();
             let probes = Arc::new(AtomicUsize::new(0));
             let source = Arc::new(Source {
-                reader: active.source_reader.as_ref().unwrap().clone(),
+                reader: _fixture_reader.current(),
                 token: token.clone(),
                 probes: probes.clone(),
             });
@@ -6404,9 +10985,10 @@ mod partition_tests {
             let directory = TempDir::new().unwrap();
             let analyzer =
                 EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
-            let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
-                &crate::retention_budget::RetentionBudget::for_tests(),
-            );
+            let cache =
+                brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
+                    &crate::retention_budget::RetentionBudget::for_tests(),
+                );
             let overlay = row_entry_points::RowOverlay::new(
                 &analyzer,
                 &active,
@@ -6440,7 +11022,7 @@ mod partition_tests {
     #[test]
     fn scoped_selection_identity_tracks_each_fill_input_class() {
         let _languages = neutral_catalog_languages();
-        let active = mixed_active(false, false);
+        let (active, _fixture_reader) = mixed_active(false, false);
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
@@ -6505,9 +11087,9 @@ mod partition_tests {
         );
         let mut anchor = symbol.clone();
         anchor.location = SemanticModelLocation::Authored(
-            brokk_bifrost_semantic::analyzer::semantic_model::overlay::SemanticModelAuthoredAnchor {
+            brokk_bifrost_semantic_model::analyzer::semantic_model::overlay::SemanticModelAuthoredAnchor {
                 path: "Selection.java".into(), symbol: symbol.qualified_name.clone(),
-                range: brokk_bifrost_semantic::analyzer::semantic_model::overlay::SemanticModelRange {
+                range: brokk_bifrost_semantic_model::analyzer::semantic_model::overlay::SemanticModelRange {
                     start_byte: 0, end_byte: 1, start_line: 1, end_line: 1,
                 },
             },
@@ -6517,7 +11099,7 @@ mod partition_tests {
             identity(&active, vec![symbol.clone()], Vec::new(), &[anchor]),
             "anchor"
         );
-        let changed = mixed_active_edited(false, false, |source, _| {
+        let (changed, _fixture_reader) = mixed_active_edited(false, false, |source, _| {
             source["shards"][0]["payload"]["types"][0]["name"] = json!("Changed");
         });
         assert_ne!(
@@ -6539,11 +11121,11 @@ mod partition_tests {
     #[test]
     fn equal_scope_contents_share_one_search_backing() {
         let _languages = neutral_catalog_languages();
-        let active = mixed_active(false, false);
+        let (active, _fixture_reader) = mixed_active(false, false);
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
-        let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+        let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
             &crate::retention_budget::RetentionBudget::for_tests(),
         );
         let overlay = row_entry_points::RowOverlay::new(
@@ -6601,7 +11183,7 @@ mod partition_tests {
         "#9559: hierarchy lookups derived the same backing key 15994 times per request"
     )]
     fn backing_key_derivation_is_constant_at_ten_and_thousand_lookups() {
-        let active = mixed_active(false, false);
+        let (active, _fixture_reader) = mixed_active(false, false);
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
@@ -6660,13 +11242,13 @@ mod partition_tests {
         "#9559: every row owner re-read all active shards and discarded the rows it did not own"
     )]
     fn installing_distinct_owner_preserves_earlier_reader_view() {
-        let mut active = mixed_active(false, false);
+        let (mut active, _fixture_reader) = mixed_active(false, false);
         let active = Arc::get_mut(&mut active).unwrap();
         let source = active.request_source().unwrap().clone();
         active.install_request_source(None).unwrap();
-        let earlier = active.source_reader.as_ref().unwrap().clone();
+        let earlier = _fixture_reader.current();
         let membership =
-            |reader: &crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader| {
+            |reader: &crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader| {
                 reader
                     .owned_rows(
                         "SELECT source_db, shard_key FROM temp.active_shards",
@@ -6679,7 +11261,7 @@ mod partition_tests {
             };
         assert_eq!(membership(&earlier), 2);
         active.install_request_source(Some(source)).unwrap();
-        assert_eq!(membership(active.source_reader.as_ref().unwrap()), 1);
+        assert_eq!(membership(&_fixture_reader.current()), 1);
         assert_eq!(membership(&earlier), 2);
 
         // Give every shard to the request owner, so activation must execute
@@ -6691,7 +11273,7 @@ mod partition_tests {
                 .source_kind = CatalogPackSourceKind::Generated;
         }
         #[derive(Debug)]
-        struct Source(Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>);
+        struct Source(Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>);
         impl RequestRowReaderSource for Source {
             fn jvm_reader(
                 &self,
@@ -6725,7 +11307,7 @@ mod partition_tests {
             &request.connection.lock().unwrap(),
             count(request_calls.clone()),
         );
-        let activation_reader = active.source_reader.as_ref().unwrap().clone();
+        let activation_reader = _fixture_reader.current();
         let _activation_trace = attach_listener(
             &activation_reader.connection.lock().unwrap(),
             count(activation_calls.clone()),
@@ -6740,7 +11322,7 @@ mod partition_tests {
         active
             .install_request_source(Some(Arc::new(OpenSource)))
             .unwrap();
-        let open_reader = active.source_reader.as_ref().unwrap().clone();
+        let open_reader = _fixture_reader.current();
         let _open_trace = attach_listener(
             &open_reader.connection.lock().unwrap(),
             count(activation_calls.clone()),
@@ -6782,7 +11364,7 @@ mod partition_tests {
                 .as_slice(),
             })
             .unwrap();
-            let mut active = mixed_active_edited(false, false, |source, _| {
+            let (mut active, _fixture_reader) = mixed_active_edited(false, false, |source, _| {
                 source["shards"][0]["payload"] = payload["shards"][0]["payload"].clone();
                 source["safety"] = payload["safety"].clone();
             });
@@ -6818,7 +11400,104 @@ mod partition_tests {
         }
     }
 
-    fn mixed_active(empty: bool, carried: bool) -> Arc<ResolvedActiveSemanticModels> {
+    // Installation reopens the activation reader. Keep the concrete handle to
+    // that exact snapshot so SQL tampering and listeners still observe it.
+    #[derive(Clone)]
+    struct FixtureReader {
+        current: Arc<
+            std::sync::Mutex<
+                Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
+            >,
+        >,
+    }
+
+    impl FixtureReader {
+        fn current(
+            &self,
+        ) -> Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader> {
+            self.current.lock().unwrap().clone()
+        }
+    }
+
+    struct TrackedActivationReader {
+        reader: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
+        fixture: FixtureReader,
+    }
+
+    impl CatalogRowReader for TrackedActivationReader {
+        fn row_error(
+            &self,
+            operation: &'static str,
+            error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
+        ) -> brokk_bifrost_store_api::model_catalog::CatalogReadError {
+            self.reader.row_error(operation, error)
+        }
+        fn jvm_dependency_gaps(
+            &self,
+        ) -> &[brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGap]
+        {
+            self.reader.jvm_dependency_gaps()
+        }
+        fn owned_rows(
+            &self,
+            statement: &str,
+            bindings: &[(
+                &str,
+                brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
+            )],
+            cancellation: &CancellationToken,
+        ) -> Result<OwnedCatalogRows, brokk_bifrost_store_api::model_catalog::CatalogReadError>
+        {
+            self.reader.owned_rows(statement, bindings, cancellation)
+        }
+    }
+
+    impl crate::analyzer::store::model_catalog::ActivationCatalogReader for TrackedActivationReader {
+        fn reopen_with_shard_keys(
+            &self,
+            shards: &[brokk_bifrost_store::analyzer::store::active_models::CatalogShardRowIdentity],
+        ) -> Result<
+            Arc<dyn crate::analyzer::store::model_catalog::ActivationCatalogReader>,
+            CatalogError,
+        > {
+            let reader = Arc::new(self.reader.reopen_with_shard_keys(shards.iter().copied())?);
+            *self.fixture.current.lock().unwrap() = reader.clone();
+            Ok(Arc::new(Self {
+                reader,
+                fixture: self.fixture.clone(),
+            }))
+        }
+        fn query_callable_values(
+            &self,
+            query: &brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::CatalogCallableValuesQuery<'_>,
+            limits: brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::CatalogCallableValuesQueryLimits,
+            cancellation: &CancellationToken,
+        ) -> Result<
+            brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::CatalogCallableValuesQueryResult,
+            CatalogError,
+        >{
+            self.reader
+                .query_callable_values(query, limits, cancellation)
+        }
+        fn read_go_source(
+            &self,
+            request: &brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::CatalogGoSourceRequest<'_>,
+            limits: brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::CatalogGoSourceReadLimits,
+            cancellation: &CancellationToken,
+        ) -> Result<
+            Option<
+                brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::CatalogExactGoSourceSet,
+            >,
+            CatalogError,
+        >{
+            self.reader.read_go_source(request, limits, cancellation)
+        }
+    }
+
+    fn mixed_active(
+        empty: bool,
+        carried: bool,
+    ) -> (Arc<ResolvedActiveSemanticModels>, FixtureReader) {
         mixed_active_edited(empty, carried, |_, _| {})
     }
 
@@ -6828,7 +11507,7 @@ mod partition_tests {
         empty: bool,
         carried: bool,
         edit: impl Fn(&mut Value, &str),
-    ) -> Arc<ResolvedActiveSemanticModels> {
+    ) -> (Arc<ResolvedActiveSemanticModels>, FixtureReader) {
         use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
         let source: Value = serde_json::from_slice(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -6864,21 +11543,29 @@ mod partition_tests {
             };
             shard.decoded = None;
         }
+        let reader = Arc::new(reader);
+        let fixture = FixtureReader {
+            current: Arc::new(std::sync::Mutex::new(reader.clone())),
+        };
+        active.source_reader = Some(Arc::new(TrackedActivationReader {
+            reader: reader.clone(),
+            fixture: fixture.clone(),
+        }));
         {
             let installed_source: Option<
                 Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
             > = Some(Arc::new(DistinctSource {
-                reader: Arc::new(reader),
+                reader: Arc::clone(&reader),
                 empty,
             }));
             active.install_request_source(installed_source).unwrap();
         };
-        Arc::new(std::mem::take(active))
+        (Arc::new(std::mem::take(active)), fixture)
     }
 
     struct CountingSource {
         calls: std::sync::atomic::AtomicUsize,
-        reader: Option<Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>>,
+        reader: Option<Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>>,
     }
 
     impl std::fmt::Debug for CountingSource {
@@ -6920,7 +11607,7 @@ mod partition_tests {
         use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
         use std::sync::{Mutex, mpsc};
         use std::time::Duration;
-        let active = mixed_active(false, false);
+        let (active, _fixture_reader) = mixed_active(false, false);
         let capacity = Arc::new(Mutex::new(()));
         let token = crate::CancellationToken::new();
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -6929,6 +11616,7 @@ mod partition_tests {
         let (done_tx, done_rx) = mpsc::channel();
         let worker = {
             let active = active.clone();
+            let _fixture_reader = _fixture_reader.clone();
             let capacity = capacity.clone();
             let token = token.clone();
             let done = done_tx.clone();
@@ -6949,13 +11637,7 @@ mod partition_tests {
                     }
                 });
                 let _trace = attach_listener(
-                    &active
-                        .source_reader
-                        .as_ref()
-                        .unwrap()
-                        .connection
-                        .lock()
-                        .unwrap(),
+                    &_fixture_reader.current().connection.lock().unwrap(),
                     listener,
                 );
                 let result = reads
@@ -6999,7 +11681,7 @@ mod partition_tests {
     fn batch_preparation_limits_generated_closure_and_checks_cancellation() {
         use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let active = mixed_active(false, false);
+        let (active, _fixture_reader) = mixed_active(false, false);
         let reads = composition::RowCompositionReads::new(&active, &[], &[]);
         let resolver = &locations::CarriedSourceLocations;
         let mut generated = reads
@@ -7020,13 +11702,7 @@ mod partition_tests {
             })
         };
         let _trace = attach_listener(
-            &active
-                .source_reader
-                .as_ref()
-                .unwrap()
-                .connection
-                .lock()
-                .unwrap(),
+            &_fixture_reader.current().connection.lock().unwrap(),
             listener,
         );
         reads.projection().prepare_groups(resolver, &[]).unwrap();
@@ -7067,13 +11743,13 @@ mod partition_tests {
     )]
     fn indexed_binding_questions_match_ordinary_rows() {
         let _languages = neutral_catalog_languages();
-        use crate::analyzer::store::cache_budget::StoreCacheBudget;
         use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+        use brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget;
         use brokk_bifrost_store_api::cache_budget::RetainedBytes;
         use brokk_bifrost_store_api::semantic_composition::SearchCandidateKey;
         use std::sync::atomic::{AtomicUsize, Ordering};
         #[derive(Debug)]
-        struct Source(Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>);
+        struct Source(Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>);
         impl RequestRowReaderSource for Source {
             fn jvm_reader(
                 &self,
@@ -7160,8 +11836,15 @@ mod partition_tests {
             }
             compile_pack(&authored, &CompilerOptions::default()).unwrap()
         });
-        let (mut active, _) = catalog_fixture_active(&packs, "absorbed-member-relations");
+        let (mut active, reader) = catalog_fixture_active(&packs, "absorbed-member-relations");
+        let _fixture_reader = FixtureReader {
+            current: Arc::new(std::sync::Mutex::new(Arc::new(reader))),
+        };
         let selected = Arc::get_mut(&mut active).unwrap();
+        selected.source_reader = Some(Arc::new(TrackedActivationReader {
+            reader: _fixture_reader.current(),
+            fixture: _fixture_reader.clone(),
+        }));
         selected.indexes = MatcherIndexes::default();
         for (index, shard) in selected.shards.iter_mut().enumerate() {
             let shard = Arc::get_mut(shard).unwrap();
@@ -7173,7 +11856,7 @@ mod partition_tests {
             shard.decoded = None;
         }
         selected.install_request_source(None).unwrap();
-        let request_reader = request_reader(selected.source_reader.as_ref().unwrap(), selected);
+        let request_reader = request_reader(&_fixture_reader.current(), selected);
         selected
             .install_request_source(Some(Arc::new(Source(request_reader.clone()))))
             .unwrap();
@@ -7184,7 +11867,7 @@ mod partition_tests {
         let budget = crate::retention_budget::RetentionBudget::for_tests();
         let mut published =
             SemanticModelOverlay::build(&analyzer, &active, &token, u64::MAX, &budget).unwrap();
-        let cache = StoreCacheBudget::new(&budget);
+        let cache = SemanticCompositionCacheBudget::new(&budget);
         Arc::make_mut(published.row_source.as_mut().unwrap()).cache = Some(cache.clone());
         let overlay = published.row_source.as_ref().unwrap();
         let mut ordinary = overlay.as_ref().clone();
@@ -7199,13 +11882,7 @@ mod partition_tests {
             })
         };
         let _trace = attach_listener(
-            &active
-                .source_reader
-                .as_ref()
-                .unwrap()
-                .connection
-                .lock()
-                .unwrap(),
+            &_fixture_reader.current().connection.lock().unwrap(),
             listener.clone(),
         );
         let _request_trace = attach_listener(&request_reader.connection.lock().unwrap(), listener);
@@ -7295,7 +11972,7 @@ mod partition_tests {
     #[test]
     fn open_binding_does_not_publish_indexed_questions() {
         let _languages = neutral_catalog_languages();
-        use crate::analyzer::store::cache_budget::StoreCacheBudget;
+        use brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget;
         use brokk_bifrost_store_api::semantic_composition::SearchCandidateKey;
         #[derive(Debug)]
         struct UncertifiedSource;
@@ -7308,7 +11985,7 @@ mod partition_tests {
             }
         }
         for request_only in [false, true] {
-            let mut active = mixed_active_edited(false, true, |source, _| {
+            let (mut active, _fixture_reader) = mixed_active_edited(false, true, |source, _| {
                 if request_only {
                     source["language"] = json!("python");
                     source["ecosystem"] = json!("pypi");
@@ -7328,7 +12005,7 @@ mod partition_tests {
             let budget = crate::retention_budget::RetentionBudget::for_tests();
             let mut published =
                 SemanticModelOverlay::build(&analyzer, &active, &token, u64::MAX, &budget).unwrap();
-            let cache = StoreCacheBudget::new(&budget);
+            let cache = SemanticCompositionCacheBudget::new(&budget);
             Arc::make_mut(published.row_source.as_mut().unwrap()).cache = Some(cache.clone());
             let overlay = published.row_source.as_ref().unwrap();
             let mut ordinary = overlay.as_ref().clone();
@@ -7381,7 +12058,7 @@ mod partition_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         #[derive(Debug)]
         struct Source(
-            Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>,
+            Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
             Arc<std::sync::atomic::AtomicBool>,
             Arc<std::sync::atomic::AtomicU8>,
             Arc<std::sync::Mutex<Vec<u64>>>,
@@ -7415,7 +12092,7 @@ mod partition_tests {
         }
         let mut measurements = Vec::new();
         for size in [8, 128] {
-            let mut active = mixed_active_edited(false, true, |source, _| {
+            let (mut active, _fixture_reader) = mixed_active_edited(false, true, |source, _| {
                 let payload = &mut source["shards"][0]["payload"];
                 let owner = payload["types"][0].clone();
                 let member = payload["members"][0].clone();
@@ -7447,7 +12124,7 @@ mod partition_tests {
             });
             let selected = Arc::get_mut(&mut active).unwrap();
             selected.install_request_source(None).unwrap();
-            let request = request_reader(selected.source_reader.as_ref().unwrap(), selected);
+            let request = request_reader(&_fixture_reader.current(), selected);
             let record_selection = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let binding = Arc::new(std::sync::atomic::AtomicU8::new(7));
             let observed_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -7503,13 +12180,7 @@ mod partition_tests {
             let _request_trace =
                 attach_listener(&request.connection.lock().unwrap(), listener.clone());
             let _activation_trace = attach_listener(
-                &selected
-                    .source_reader
-                    .as_ref()
-                    .unwrap()
-                    .connection
-                    .lock()
-                    .unwrap(),
+                &_fixture_reader.current().connection.lock().unwrap(),
                 listener,
             );
             let directory = TempDir::new().unwrap();
@@ -7524,9 +12195,10 @@ mod partition_tests {
                 &crate::retention_budget::RetentionBudget::for_tests(),
             )
             .unwrap();
-            let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
-                &crate::retention_budget::RetentionBudget::for_tests(),
-            );
+            let cache =
+                brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
+                    &crate::retention_budget::RetentionBudget::for_tests(),
+                );
             Arc::make_mut(published.row_source.as_mut().unwrap()).cache = Some(cache.clone());
             let caller = crate::analyzer::OuterRequest::new();
             let caller_id = caller.id();
@@ -7825,7 +12497,7 @@ mod partition_tests {
         let _languages = neutral_catalog_languages();
         use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
         #[derive(Debug)]
-        struct Source(Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>);
+        struct Source(Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>);
         impl RequestRowReaderSource for Source {
             fn jvm_reader(
                 &self,
@@ -7845,7 +12517,7 @@ mod partition_tests {
         // Both packs of the fixture define every owner, so each is a
         // two-contributor group, as the JDK's classes are.
         for groups in [4, 40] {
-            let mut active = mixed_active_edited(false, true, |source, _| {
+            let (mut active, _fixture_reader) = mixed_active_edited(false, true, |source, _| {
                 let payload = &mut source["shards"][0]["payload"];
                 let owner = payload["types"][0].clone();
                 let member = payload["members"][0].clone();
@@ -7877,7 +12549,7 @@ mod partition_tests {
             });
             let selected = Arc::get_mut(&mut active).unwrap();
             selected.install_request_source(None).unwrap();
-            let request = request_reader(selected.source_reader.as_ref().unwrap(), selected);
+            let request = request_reader(&_fixture_reader.current(), selected);
             selected
                 .install_request_source(Some(Arc::new(Source(request.clone()))))
                 .unwrap();
@@ -7896,13 +12568,7 @@ mod partition_tests {
             let _request_trace =
                 attach_listener(&request.connection.lock().unwrap(), listener.clone());
             let _activation_trace = attach_listener(
-                &selected
-                    .source_reader
-                    .as_ref()
-                    .unwrap()
-                    .connection
-                    .lock()
-                    .unwrap(),
+                &_fixture_reader.current().connection.lock().unwrap(),
                 listener,
             );
             let directory = TempDir::new().unwrap();
@@ -7917,9 +12583,10 @@ mod partition_tests {
                 &crate::retention_budget::RetentionBudget::for_tests(),
             )
             .unwrap();
-            let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
-                &crate::retention_budget::RetentionBudget::for_tests(),
-            );
+            let cache =
+                brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
+                    &crate::retention_budget::RetentionBudget::for_tests(),
+                );
             Arc::make_mut(published.row_source.as_mut().unwrap()).cache = Some(cache);
             statements.lock().unwrap().clear();
             published.prefill_search_inputs(&analyzer, &token).unwrap();
@@ -7962,39 +12629,60 @@ mod partition_tests {
         assert_eq!(measurements[0], measurements[1], "{measurements:?}");
     }
 
-    /// `types` two-contributor groups, each with one member and an `extends`
-    /// edge, over a request-owned reader whose statements are recorded.
-    struct HierarchyFixture {
+    /// A row-backed activation whose JVM reader binding is either request
+    /// pinned (a selection no later request can verify) or certifiable. The
+    /// SQL listener and reader-call counter prove which production steps ran.
+    struct PrefillFixture {
         published: SemanticModelOverlay,
-        cache: crate::analyzer::store::cache_budget::StoreCacheBudget,
+        cache: brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget,
         statements: Arc<std::sync::Mutex<Vec<String>>>,
-        ids: Vec<String>,
+        reader_calls: Arc<std::sync::atomic::AtomicUsize>,
+        analyzer: EmptyAnalyzer,
         _traces: [brokk_bifrost_core::cache_db::sql_profile::ListenerGuard; 2],
-        _analyzer: EmptyAnalyzer,
         _directory: TempDir,
     }
 
-    impl HierarchyFixture {
-        fn new(types: usize) -> Self {
-            use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
-            #[derive(Debug)]
-            struct Source(Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>);
-            impl RequestRowReaderSource for Source {
-                fn jvm_reader(
-                    &self,
-                    _: &ResolvedActiveSemanticModels,
-                ) -> Result<RequestRowReader, FamilyOpen> {
-                    Ok(RequestRowReader {
-                        derivation_extension: Default::default(),
-                        reader: self.0.clone(),
-                        binding: ReaderBinding([7; 32]),
-                        certified_providers: Default::default(),
-                        inventory_generation: None,
-                        inventory_clock: None,
-                    })
-                }
+    #[derive(Debug)]
+    struct PrefillSource {
+        reader: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
+        request_owned: bool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl RequestRowReaderSource for PrefillSource {
+        fn jvm_reader(
+            &self,
+            _: &ResolvedActiveSemanticModels,
+        ) -> Result<RequestRowReader, FamilyOpen> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.request_owned {
+                crate::analyzer::i_analyzer::record_request_pinned_input();
+            } else {
+                crate::analyzer::i_analyzer::record_request_row_selection_read(
+                    crate::analyzer::ReadKey::Models(
+                        crate::analyzer::semantic::ids::StableDigest::sha256(
+                            "17037-prefill-selection",
+                        ),
+                    ),
+                );
             }
-            let mut active = mixed_active_edited(false, true, |source, _| {
+            Ok(RequestRowReader {
+                derivation_extension: Default::default(),
+                reader: self.reader.clone(),
+                binding: ReaderBinding([7; 32]),
+                certified_providers: Default::default(),
+                inventory_generation: None,
+                inventory_clock: None,
+            })
+        }
+    }
+
+    impl PrefillFixture {
+        fn new(types: usize, request_owned: bool) -> Self {
+            use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+            let reader_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (mut active, fixture_reader) = mixed_active_edited(false, true, |source, _| {
                 let payload = &mut source["shards"][0]["payload"];
                 let owner = payload["types"][0].clone();
                 let member = payload["members"][0].clone();
@@ -8026,7 +12714,259 @@ mod partition_tests {
             });
             let selected = Arc::get_mut(&mut active).unwrap();
             selected.install_request_source(None).unwrap();
-            let request = request_reader(selected.source_reader.as_ref().unwrap(), selected);
+            let request = request_reader(&fixture_reader.current(), selected);
+            selected
+                .install_request_source(Some(Arc::new(PrefillSource {
+                    reader: request.clone(),
+                    request_owned,
+                    calls: Arc::clone(&reader_calls),
+                })))
+                .unwrap();
+            let statements = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let listener = {
+                let statements = statements.clone();
+                Arc::new(move |event: ListenerEvent<'_>| {
+                    if let ListenerEvent::Statement { sql, .. } = event {
+                        statements
+                            .lock()
+                            .unwrap()
+                            .push(sql.unwrap_or_default().to_owned());
+                    }
+                })
+            };
+            let traces = [
+                attach_listener(&request.connection.lock().unwrap(), listener.clone()),
+                attach_listener(
+                    &fixture_reader.current().connection.lock().unwrap(),
+                    listener,
+                ),
+            ];
+            let directory = TempDir::new().unwrap();
+            let analyzer =
+                EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
+            let mut published = SemanticModelOverlay::build(
+                &analyzer,
+                &active,
+                &CancellationToken::new(),
+                u64::MAX,
+                &crate::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            let cache =
+                brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
+                    &crate::retention_budget::RetentionBudget::for_tests(),
+                );
+            Arc::make_mut(published.row_source.as_mut().unwrap()).cache = Some(cache.clone());
+            Self {
+                published,
+                cache,
+                statements,
+                reader_calls,
+                analyzer,
+                _traces: traces,
+                _directory: directory,
+            }
+        }
+
+        /// Run one activation prefill; return the SQL statements it issued and
+        /// the JVM reader bindings it performed.
+        fn prefill(&self) -> (usize, usize) {
+            self.statements.lock().unwrap().clear();
+            let before = self.reader_calls.load(std::sync::atomic::Ordering::Relaxed);
+            self.published
+                .prefill_search_inputs(&self.analyzer, &CancellationToken::new())
+                .unwrap();
+            let statements = std::mem::take(&mut *self.statements.lock().unwrap()).len();
+            let calls = self.reader_calls.load(std::sync::atomic::Ordering::Relaxed) - before;
+            (statements, calls)
+        }
+
+        /// The realms whose generation-cache entry a later request can read,
+        /// with the same key derivation the publisher uses.
+        fn warmed_realms(&self) -> Vec<Option<String>> {
+            let request = crate::analyzer::OuterRequest::new();
+            let _scope = crate::analyzer::AnalyzerQueryScope::with_outer_request(
+                &self.analyzer,
+                request.clone(),
+            );
+            let row = self.published.row_source.as_ref().unwrap();
+            let token = CancellationToken::new();
+            let mut warmed = Vec::new();
+            for realm in [None, Some("jvm")] {
+                let key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
+                    realm: realm.map(str::to_owned),
+                    build: row.build_identity,
+                    jvm_binding: Some(ReaderBinding([7; 32])),
+                };
+                if self
+                    .cache
+                    .composed_search_inputs
+                    .get_ready(&row.effective_search_inputs(&key).digest(), &token)
+                    .is_some()
+                {
+                    warmed.push(realm.map(str::to_owned));
+                }
+            }
+            request.close();
+            warmed
+        }
+
+        /// One real search request after the prefill: the sorted answer and the
+        /// SQL statements the request itself issued.
+        fn search(&self) -> (Vec<String>, usize, bool, usize) {
+            self.statements.lock().unwrap().clear();
+            let request = crate::analyzer::OuterRequest::new();
+            let _scope = crate::analyzer::AnalyzerQueryScope::with_outer_request(
+                &self.analyzer,
+                request.clone(),
+            );
+            let patterns =
+                crate::analyzer::SearchSymbolPatternBatch::compile(vec![".*".into()], false, None);
+            let (symbols, total, complete) = self.published.search_with_limit(&patterns, 64, None);
+            request.close();
+            let statements = std::mem::take(&mut *self.statements.lock().unwrap()).len();
+            let mut answer = symbols
+                .iter()
+                .map(|symbol| format!("{}|{}", symbol.id, symbol.qualified_name))
+                .collect::<Vec<_>>();
+            answer.sort();
+            (answer, total, complete, statements)
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17037: the activation search prefill composed and then dropped a request-owned inventory on every activation"
+    )]
+    fn request_owned_prefill_skips_composition_and_a_publishable_prefill_warms_search() {
+        let _languages = neutral_catalog_languages();
+        let request_owned = PrefillFixture::new(16, true);
+        let (statements, bindings) = request_owned.prefill();
+        assert_eq!(
+            bindings, 1,
+            "the prefill must bind the request's JVM reader before deciding"
+        );
+        assert_eq!(
+            statements, 0,
+            "a prefill that can only publish request-owned must not compose the inventory"
+        );
+        assert!(
+            request_owned.warmed_realms().is_empty(),
+            "a request-owned prefill published an entry a later request can read"
+        );
+        // A later activation repeats the decision without retrying or spinning
+        // through the composition.
+        let (statements, bindings) = request_owned.prefill();
+        assert_eq!(bindings, 1);
+        assert_eq!(statements, 0);
+        assert!(request_owned.warmed_realms().is_empty());
+        // The skipped prefill changes no answer: a real request still fills on
+        // demand and returns the complete inventory.
+        let (request_owned_answer, request_owned_total, complete, statements) =
+            request_owned.search();
+        assert!(complete, "a skipped prefill must not hide the demand fill");
+        assert!(
+            statements > 0,
+            "the search must run the production demand fill"
+        );
+        assert!(!request_owned_answer.is_empty());
+
+        let publishable = PrefillFixture::new(16, false);
+        let (statements, bindings) = publishable.prefill();
+        // The real source memoizes one derivation per request; this fake sees
+        // every bind, and a fill that proceeds binds once per realm.
+        assert!(
+            bindings >= 1,
+            "the publishable prefill must bind the request's reader"
+        );
+        assert!(
+            statements > 0,
+            "a prefill whose binding can serve later requests must still compose"
+        );
+        assert!(
+            !publishable.warmed_realms().is_empty(),
+            "a publishable prefill must publish to the generation cache"
+        );
+        let (publishable_answer, publishable_total, complete, statements) = publishable.search();
+        assert!(complete);
+        assert_eq!(
+            statements, 0,
+            "a later request must read the prefilled inventory without catalog composition"
+        );
+        assert_eq!(
+            request_owned_answer, publishable_answer,
+            "skipping the prefill must not change the search answer"
+        );
+        assert_eq!(request_owned_total, publishable_total);
+    }
+
+    /// `types` two-contributor groups, each with one member and an `extends`
+    /// edge, over a request-owned reader whose statements are recorded.
+    struct HierarchyFixture {
+        published: SemanticModelOverlay,
+        cache: brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget,
+        statements: Arc<std::sync::Mutex<Vec<String>>>,
+        ids: Vec<String>,
+        _traces: [brokk_bifrost_core::cache_db::sql_profile::ListenerGuard; 2],
+        _analyzer: EmptyAnalyzer,
+        _directory: TempDir,
+    }
+
+    impl HierarchyFixture {
+        fn new(types: usize) -> Self {
+            use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+            #[derive(Debug)]
+            struct Source(
+                Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
+            );
+            impl RequestRowReaderSource for Source {
+                fn jvm_reader(
+                    &self,
+                    _: &ResolvedActiveSemanticModels,
+                ) -> Result<RequestRowReader, FamilyOpen> {
+                    Ok(RequestRowReader {
+                        derivation_extension: Default::default(),
+                        reader: self.0.clone(),
+                        binding: ReaderBinding([7; 32]),
+                        certified_providers: Default::default(),
+                        inventory_generation: None,
+                        inventory_clock: None,
+                    })
+                }
+            }
+            let (mut active, _fixture_reader) = mixed_active_edited(false, true, |source, _| {
+                let payload = &mut source["shards"][0]["payload"];
+                let owner = payload["types"][0].clone();
+                let member = payload["members"][0].clone();
+                payload["types"] = json!(
+                    (0..types)
+                        .map(|index| {
+                            let mut owner = owner.clone();
+                            owner["id"] = json!(format!("type.{index}"));
+                            owner["name"] = json!(format!("com.acme.Widget{index}"));
+                            owner["aliases"] = json!([]);
+                            owner
+                        })
+                        .collect::<Vec<_>>()
+                );
+                payload["members"] = json!(
+                    (0..types)
+                        .map(|index| {
+                            let mut member = member.clone();
+                            member["id"] = json!(format!("member.{index}"));
+                            member["owner"] = json!(format!("type.{index}"));
+                            member["locator"] = json!({
+                                "kind": "source", "path": "com/acme/Widget.java", "symbol": "create"
+                            });
+                            member
+                        })
+                        .collect::<Vec<_>>()
+                );
+                payload["relations"] = json!([]);
+            });
+            let selected = Arc::get_mut(&mut active).unwrap();
+            selected.install_request_source(None).unwrap();
+            let request = request_reader(&_fixture_reader.current(), selected);
             selected
                 .install_request_source(Some(Arc::new(Source(request.clone()))))
                 .unwrap();
@@ -8045,13 +12985,7 @@ mod partition_tests {
             let traces = [
                 attach_listener(&request.connection.lock().unwrap(), listener.clone()),
                 attach_listener(
-                    &selected
-                        .source_reader
-                        .as_ref()
-                        .unwrap()
-                        .connection
-                        .lock()
-                        .unwrap(),
+                    &_fixture_reader.current().connection.lock().unwrap(),
                     listener,
                 ),
             ];
@@ -8067,9 +13001,10 @@ mod partition_tests {
                 &crate::retention_budget::RetentionBudget::for_tests(),
             )
             .unwrap();
-            let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
-                &crate::retention_budget::RetentionBudget::for_tests(),
-            );
+            let cache =
+                brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
+                    &crate::retention_budget::RetentionBudget::for_tests(),
+                );
             Arc::make_mut(published.row_source.as_mut().unwrap()).cache = Some(cache.clone());
             Self {
                 published,
@@ -8156,7 +13091,7 @@ mod partition_tests {
     )]
     fn standalone_batch_endpoint_failure_keeps_other_origin_complete() {
         let _languages = neutral_catalog_languages();
-        use crate::analyzer::store::semantic_composition::RepresentativeIdentity;
+        use brokk_bifrost_store::analyzer::store::semantic_composition::RepresentativeIdentity;
         use row_entry_points::{LookupOpen, rewrite_standalone_relation_sets};
         let fixture = HierarchyFixture::new(2);
         let answers = fixture.overlay().relations_from_many(&fixture.ids, None);
@@ -8234,7 +13169,7 @@ mod partition_tests {
         assert!(
             matches!(python.payload(), CompiledPayload::DeclarationFacts { types, .. } if !types.is_empty())
         );
-        let mut active = mixed_active_edited(false, false, |source, version| {
+        let (mut active, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             python_pack(source, version, true)
         });
         let active_mut = Arc::get_mut(&mut active).unwrap();
@@ -8258,13 +13193,7 @@ mod partition_tests {
         let statements = Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = statements.clone();
         let _trace = attach_listener(
-            &active
-                .source_reader
-                .as_ref()
-                .unwrap()
-                .connection
-                .lock()
-                .unwrap(),
+            &_fixture_reader.current().connection.lock().unwrap(),
             Arc::new(move |event| {
                 if let ListenerEvent::Statement { sql, .. } = event {
                     captured
@@ -8344,14 +13273,14 @@ mod partition_tests {
     )]
     fn composition_binds_request_owner_only_for_jvm_reads() {
         for available in [false, true] {
-            let mut active = mixed_active(false, false);
+            let (mut active, _fixture_reader) = mixed_active(false, false);
             Arc::get_mut(&mut active)
                 .unwrap()
                 .install_request_source(None)
                 .unwrap();
             let source = Arc::new(CountingSource {
                 calls: std::sync::atomic::AtomicUsize::new(0),
-                reader: available.then(|| Arc::clone(active.source_reader.as_ref().unwrap())),
+                reader: available.then(|| Arc::clone(&_fixture_reader.current())),
             });
             {
                 let installed_source: Option<
@@ -8393,7 +13322,7 @@ mod partition_tests {
 
     #[test]
     fn distinct_request_reader_keeps_workspace_jvm_rows_on_activation_owner() {
-        let active = mixed_active(true, false);
+        let (active, _fixture_reader) = mixed_active(true, false);
         let owners = active.question_row_owners(Some("jvm"));
         assert_eq!(owners.readers.len(), 2);
         assert!(!active.shards[0].request_owned());
@@ -8404,7 +13333,7 @@ mod partition_tests {
 
     #[test]
     fn distinct_request_reader_merges_realm_scoped_jvm_rows_once() {
-        let active = mixed_active(false, false);
+        let (active, _fixture_reader) = mixed_active(false, false);
         let rows = active.all_type_records_named("com.acme.Widget");
         assert_eq!(rows.rows.count(), 2);
     }
@@ -8428,7 +13357,7 @@ mod partition_tests {
     fn row_backed_jvm_pack(
         shards: Vec<Value>,
         source: impl FnOnce(
-            crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
+            crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader,
         ) -> Arc<dyn RequestRowReaderSource>,
     ) -> (
         Arc<ResolvedActiveSemanticModels>,
@@ -8577,11 +13506,11 @@ mod partition_tests {
                 &self,
                 operation: &'static str,
                 error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
-            ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError
-            {
+            ) -> brokk_bifrost_store_api::model_catalog::CatalogReadError {
                 brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(
                     operation, error,
                 )
+                .into()
             }
 
             fn owned_rows(
@@ -8592,11 +13521,17 @@ mod partition_tests {
                     brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
                 )],
                 _cancellation: &CancellationToken,
-            ) -> Result<OwnedCatalogRows, CatalogError> {
-                assert_eq!(statement, statements::RULES_BY_ID);
-                Err(CatalogError::FamilyOpen(FamilyOpen::jvm(
-                    "rule read failed",
-                )))
+            ) -> std::result::Result<
+                OwnedCatalogRows,
+                brokk_bifrost_store_api::model_catalog::CatalogReadError,
+            > {
+                let result: Result<OwnedCatalogRows, CatalogError> = {
+                    assert_eq!(statement, statements::RULES_BY_ID);
+                    Err(CatalogError::FamilyOpen(FamilyOpen::jvm(
+                        "rule read failed",
+                    )))
+                };
+                result.map_err(Into::into)
             }
         }
 
@@ -8640,11 +13575,11 @@ mod partition_tests {
                 &self,
                 operation: &'static str,
                 error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
-            ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError
-            {
+            ) -> brokk_bifrost_store_api::model_catalog::CatalogReadError {
                 brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(
                     operation, error,
                 )
+                .into()
             }
 
             fn owned_rows(
@@ -8655,12 +13590,18 @@ mod partition_tests {
                     brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
                 )],
                 _cancellation: &CancellationToken,
-            ) -> Result<OwnedCatalogRows, CatalogError> {
-                assert_eq!(statement, statements::RULES_BY_ID);
-                Err(CatalogError::sqlite(
-                    "read test generator rule",
-                    rusqlite::Error::QueryReturnedNoRows,
-                ))
+            ) -> std::result::Result<
+                OwnedCatalogRows,
+                brokk_bifrost_store_api::model_catalog::CatalogReadError,
+            > {
+                let result: Result<OwnedCatalogRows, CatalogError> = {
+                    assert_eq!(statement, statements::RULES_BY_ID);
+                    Err(CatalogError::sqlite(
+                        "read test generator rule",
+                        rusqlite::Error::QueryReturnedNoRows,
+                    ))
+                };
+                result.map_err(Into::into)
             }
         }
 
@@ -8702,7 +13643,7 @@ mod partition_tests {
         "#9559: request relation lookup panicked on an open JVM owner"
     )]
     fn open_jvm_owner_does_not_break_overlay_build_and_reports_open() {
-        let mut active = mixed_active(false, false);
+        let (mut active, _fixture_reader) = mixed_active(false, false);
         Arc::get_mut(&mut active)
             .unwrap()
             .install_request_source(None)
@@ -8741,7 +13682,7 @@ mod partition_tests {
     fn carried_request_source_and_uncarried_model_locations() {
         let _languages = neutral_catalog_languages();
         use locations::SemanticModelLocations;
-        let active = mixed_active(false, true);
+        let (active, _fixture_reader) = mixed_active(false, true);
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
@@ -8758,7 +13699,7 @@ mod partition_tests {
         assert_eq!(rows.len(), 1, "same-ID pack rows compose to one symbol");
         assert!(rows.iter().all(|row| matches!(&row.location, SemanticModelLocation::Authored(anchor) if anchor.path == "com/acme/Widget.java")));
 
-        let uncarried = mixed_active(false, false);
+        let (uncarried, _fixture_reader) = mixed_active(false, false);
         let shard = &uncarried.shards[1];
         assert!(shard.manifest.carried_sources.is_empty());
         let locator = Locator::Source {
@@ -8781,7 +13722,7 @@ mod partition_tests {
     /// A real-like request owner whose binding the test moves between requests.
     #[derive(Debug)]
     struct BindingSource {
-        reader: Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>,
+        reader: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
         binding: std::sync::atomic::AtomicU8,
     }
 
@@ -8819,19 +13760,147 @@ mod partition_tests {
     }
 
     #[test]
+    fn receiverless_presence_memo_bypasses_jvm_request_owner() {
+        use brokk_bifrost_resolution_api::active_models::FamilyPresence;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CountingReader {
+            inner: Arc<dyn CatalogRowReader + Send + Sync>,
+            statements: Arc<AtomicUsize>,
+        }
+        impl CatalogRowReader for CountingReader {
+            fn row_error(
+                &self,
+                operation: &'static str,
+                error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
+            ) -> brokk_bifrost_store_api::model_catalog::CatalogReadError {
+                self.inner.row_error(operation, error)
+            }
+            fn owned_rows(
+                &self,
+                statement: &str,
+                bindings: &[(
+                    &str,
+                    brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
+                )],
+                cancellation: &CancellationToken,
+            ) -> Result<OwnedCatalogRows, brokk_bifrost_store_api::model_catalog::CatalogReadError>
+            {
+                self.statements.fetch_add(1, Ordering::Relaxed);
+                self.inner.owned_rows(statement, bindings, cancellation)
+            }
+        }
+        #[derive(Debug)]
+        struct CountingBinding {
+            inner: BindingSource,
+            binds: AtomicUsize,
+            fail: AtomicBool,
+            statements: Arc<AtomicUsize>,
+        }
+        impl RequestRowReaderSource for CountingBinding {
+            fn jvm_reader(
+                &self,
+                active: &ResolvedActiveSemanticModels,
+            ) -> Result<RequestRowReader, FamilyOpen> {
+                self.binds.fetch_add(1, Ordering::Relaxed);
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(FamilyOpen::jvm("test unavailable"));
+                }
+                let mut request = self.inner.jvm_reader(active)?;
+                request.reader = Arc::new(CountingReader {
+                    inner: request.reader,
+                    statements: self.statements.clone(),
+                });
+                Ok(request)
+            }
+        }
+        let _languages = neutral_catalog_languages();
+        let mut handle = None;
+        let declarations: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        let (mut active, owners) =
+            row_backed_jvm_pack(vec![declarations["shards"][0].clone()], |reader| {
+                let source = Arc::new(CountingBinding {
+                    inner: BindingSource {
+                        reader: Arc::new(reader),
+                        binding: std::sync::atomic::AtomicU8::new(7),
+                    },
+                    binds: AtomicUsize::new(0),
+                    fail: AtomicBool::new(false),
+                    statements: Arc::new(AtomicUsize::new(0)),
+                });
+                handle = Some(source.clone());
+                source
+            });
+        assert!(owners.iter().any(|(_, request_owned)| *request_owned));
+        let source = handle.unwrap();
+        let budget =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(65536);
+        let region = budget.region("semantic_models.presence_memo", None);
+        Arc::get_mut(&mut active)
+            .unwrap()
+            .attach_presence_memo(&region);
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
+        let mut cold_keys = None;
+        for _ in 0..2 {
+            let before = source.statements.load(Ordering::Relaxed);
+            let binds = source.binds.load(Ordering::Relaxed);
+            let scope =
+                crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let (answer, reads) = crate::analyzer::capture_query_reads(&analyzer, || {
+                active.has_receiverless_procedure_summary_member("java", "missing.Owner", "missing")
+            });
+            assert_eq!(answer, FamilyPresence::Absent);
+            assert_eq!(source.binds.load(Ordering::Relaxed), binds + 1);
+            // The request reader guards currentness on each row read, so
+            // every call reads through it rather than a memoized answer.
+            assert_eq!(source.statements.load(Ordering::Relaxed) - before, 1);
+            assert!(scope.captured_read_incompleteness().is_empty());
+            let keys = reads.keys();
+            assert!(!keys.is_empty(), "bind records selection receipts");
+            if let Some(cold) = &cold_keys {
+                assert_eq!(&keys, cold);
+            } else {
+                cold_keys = Some(keys);
+            }
+        }
+        assert_eq!(region.stats().entries, 0);
+        source.fail.store(true, Ordering::Relaxed);
+        for _ in 0..2 {
+            let binds = source.binds.load(Ordering::Relaxed);
+            assert!(matches!(
+                active.has_receiverless_procedure_summary_member(
+                    "java",
+                    "missing.Owner",
+                    "missing"
+                ),
+                FamilyPresence::Open(_)
+            ));
+            assert_eq!(source.binds.load(Ordering::Relaxed), binds + 1);
+            assert_eq!(region.stats().entries, 0);
+        }
+    }
+
+    #[test]
     fn composed_search_inputs_share_only_equal_realms_and_release_independently() {
         let _languages = neutral_catalog_languages();
         for mixed in [false, true] {
-            let mut active = mixed_active_edited(false, true, |source, version| {
-                if mixed && version == "1.0.0" {
-                    source["pack_id"] = json!("acme.widget.py");
-                    source["language"] = json!("python");
-                    source["ecosystem"] = json!("pypi");
-                    source["shards"][0]["payload"]["types"][0]["hierarchy"] = json!([]);
-                    source["shards"][0]["payload"]["relations"] = json!([]);
-                }
-            });
-            let reader = active.source_reader.as_ref().unwrap().clone();
+            let (mut active, _fixture_reader) =
+                mixed_active_edited(false, true, |source, version| {
+                    if mixed && version == "1.0.0" {
+                        source["pack_id"] = json!("acme.widget.py");
+                        source["language"] = json!("python");
+                        source["ecosystem"] = json!("pypi");
+                        source["shards"][0]["payload"]["types"][0]["hierarchy"] = json!([]);
+                        source["shards"][0]["payload"]["relations"] = json!([]);
+                    }
+                });
+            let reader = _fixture_reader.current();
             Arc::get_mut(&mut active)
                 .unwrap()
                 .install_request_source(Some(Arc::new(BindingSource {
@@ -8851,9 +13920,10 @@ mod partition_tests {
                 &crate::retention_budget::RetentionBudget::for_tests(),
             )
             .unwrap();
-            let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
-                &crate::retention_budget::RetentionBudget::for_tests(),
-            );
+            let cache =
+                brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
+                    &crate::retention_budget::RetentionBudget::for_tests(),
+                );
             Arc::make_mut(published.row_source.as_mut().unwrap()).cache = Some(cache.clone());
             let inputs = &cache.composed_search_inputs;
             let (_, all_key) = super::super::test_support::assert_indexed_binding_questions(
@@ -8919,7 +13989,7 @@ mod partition_tests {
         "#10689: cross-family ranking rejected an admitted type declaration"
     )]
     fn type_declaration_admission_ignores_other_families() {
-        let active = mixed_active_edited(false, false, |source, version| {
+        let (active, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             if version == "1.0.0" {
                 source["pack_id"] = json!("acme.widget.py");
                 source["language"] = json!("python");
@@ -8948,8 +14018,8 @@ mod partition_tests {
     )]
     fn failed_jvm_read_keeps_python_search_complete() {
         let _languages = neutral_catalog_languages();
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements;
-        let mut active = mixed_active_edited(false, false, |source, version| {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements;
+        let (mut active, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             if version == "1.0.0" {
                 source["pack_id"] = json!("acme.widget.py");
                 source["language"] = json!("python");
@@ -8960,7 +14030,7 @@ mod partition_tests {
             .unwrap()
             .install_request_source(None)
             .unwrap();
-        let reader = active.source_reader.as_ref().unwrap().clone();
+        let reader = _fixture_reader.current();
         let counting = Arc::new(CountingSource {
             calls: std::sync::atomic::AtomicUsize::new(0),
             reader: None,
@@ -9031,7 +14101,7 @@ mod partition_tests {
                         .unwrap()
                         .install_request_source(None)
                         .unwrap();
-                    active.source_reader.as_ref().unwrap().clone()
+                    _fixture_reader.current()
                 }),
             }));
             Arc::get_mut(&mut active)
@@ -9050,7 +14120,7 @@ mod partition_tests {
             &crate::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap();
-        let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+        let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
             &crate::retention_budget::RetentionBudget::for_tests(),
         );
         Arc::make_mut(overlay.row_source.as_mut().unwrap()).cache = Some(cache);
@@ -9079,7 +14149,7 @@ mod partition_tests {
         // shard. The request owner's bind is still the check that the
         // request's JVM selection matches the activation; when it refuses,
         // an unscoped answer is Open, not complete.
-        let mut active = mixed_active_edited(false, false, |source, version| {
+        let (mut active, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             source["pack_id"] = json!(format!("acme.widget.py.{version}"));
             source["language"] = json!("python");
             source["ecosystem"] = json!("pypi");
@@ -9128,8 +14198,8 @@ mod partition_tests {
     )]
     fn failed_jvm_read_keeps_python_questions_complete() {
         let _languages = neutral_catalog_languages();
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements;
-        let mut active = mixed_active_edited(false, false, |source, version| {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements;
+        let (mut active, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             if version == "1.0.0" {
                 source["pack_id"] = json!("acme.widget.py");
                 source["language"] = json!("python");
@@ -9140,7 +14210,7 @@ mod partition_tests {
             .unwrap()
             .install_request_source(None)
             .unwrap();
-        let reader = active.source_reader.as_ref().unwrap().clone();
+        let reader = _fixture_reader.current();
         let counting = Arc::new(CountingSource {
             calls: std::sync::atomic::AtomicUsize::new(0),
             reader: None,
@@ -9233,7 +14303,7 @@ mod partition_tests {
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
         // A real Java symbol and relation, re-identified as generated facts
         // whose relation targets the shared type ID.
-        let working = mixed_active_edited(false, false, python_pack);
+        let (working, _fixture_reader) = mixed_active_edited(false, false, python_pack);
         let working_source = row_entry_points::RowOverlay::new(
             &analyzer,
             &working,
@@ -9261,7 +14331,7 @@ mod partition_tests {
         generated_relation.to = "type.widget".into();
         generated_relation.pre_composition_endpoints = None;
 
-        let mut active = mixed_active_edited(false, false, python_pack);
+        let (mut active, _fixture_reader) = mixed_active_edited(false, false, python_pack);
         {
             let installed_source: Option<
                 Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
@@ -9362,7 +14432,7 @@ mod partition_tests {
 
     fn decoded_family_overlay() -> (
         SemanticModelOverlay,
-        crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
+        crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader,
         TempDir,
     ) {
         use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
@@ -9426,16 +14496,19 @@ mod partition_tests {
             let mut metadata = (*record.shard.metadata).clone();
             metadata.matched_evidence.ecosystem = "jdk".into();
             metadata.matched_evidence.verified_raw_artifacts = vec![
-                brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(
-                    brokk_bifrost_semantic::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference,
-                    brokk_bifrost_semantic::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar,
+                brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(
+                    brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference,
+                    brokk_bifrost_semantic_model::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar,
                     &format!("{index:064x}"),
                 ),
             ];
-            record.shard = Arc::new(ActiveSemanticModelShard {
-                metadata: Arc::new(metadata),
-                decoded: record.shard.decoded.clone(),
-            });
+            *record = crate::analyzer::store::active_models::ActivatedSemanticModelRecord::new(
+                Arc::clone(&record.record),
+                Arc::new(ActiveSemanticModelShard {
+                    metadata: Arc::new(metadata),
+                    decoded: record.shard.decoded.clone(),
+                }),
+            );
         }
         assert_eq!(
             matches_by_family(equivalent)[0].1.disposition,
@@ -9568,8 +14641,8 @@ mod partition_tests {
     )]
     fn failed_jvm_read_keeps_python_relations_complete() {
         let _languages = neutral_catalog_languages();
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements;
-        let mut active = mixed_active_edited(false, false, |source, version| {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements;
+        let (mut active, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             if version == "1.0.0" {
                 source["pack_id"] = json!("acme.widget.py");
                 source["language"] = json!("python");
@@ -9580,7 +14653,7 @@ mod partition_tests {
             .unwrap()
             .install_request_source(None)
             .unwrap();
-        let reader = active.source_reader.as_ref().unwrap().clone();
+        let reader = _fixture_reader.current();
         let counting = Arc::new(CountingSource {
             calls: std::sync::atomic::AtomicUsize::new(0),
             reader: None,
@@ -9589,7 +14662,7 @@ mod partition_tests {
             Arc::new(OpenSource),
             Arc::new(LaterOpenSource {
                 reader: reader.clone(),
-                statement: statements::TYPES_BY_ID,
+                statement: statements::TYPES_BY_IDS,
             }),
             Arc::new(LaterOpenSource {
                 reader: reader.clone(),
@@ -9605,7 +14678,7 @@ mod partition_tests {
                         .unwrap()
                         .install_request_source(None)
                         .unwrap();
-                    active.source_reader.as_ref().unwrap().clone()
+                    _fixture_reader.current()
                 },
                 statement: statements::RELATIONS_BY_ID,
             }),
@@ -9662,7 +14735,7 @@ mod partition_tests {
 
     #[test]
     fn overlay_build_never_consults_the_request_owner() {
-        let mut active = mixed_active(false, false);
+        let (mut active, _fixture_reader) = mixed_active(false, false);
         Arc::get_mut(&mut active)
             .unwrap()
             .install_request_source(None)
@@ -9696,7 +14769,7 @@ mod partition_tests {
 
     #[test]
     fn declared_type_name_memo_follows_the_request_binding() {
-        let mut active = mixed_active(false, false);
+        let (mut active, _fixture_reader) = mixed_active(false, false);
         Arc::get_mut(&mut active)
             .unwrap()
             .install_request_source(None)
@@ -9705,7 +14778,7 @@ mod partition_tests {
             .unwrap()
             .install_request_source(None)
             .unwrap();
-        let reader = Arc::clone(active.source_reader.as_ref().expect("row-backed fixture"));
+        let reader = Arc::clone(&_fixture_reader.current());
         let source = Arc::new(BindingSource {
             reader,
             binding: std::sync::atomic::AtomicU8::new(1),
@@ -9777,7 +14850,7 @@ mod partition_tests {
     /// Like the real JVM owner, answers only inside a request scope.
     #[derive(Debug)]
     struct RequestScopedSource {
-        reader: Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>,
+        reader: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
     }
 
     impl RequestRowReaderSource for RequestScopedSource {
@@ -9803,7 +14876,7 @@ mod partition_tests {
 
     #[test]
     fn carried_helper_threads_see_the_request_owner_and_uncarried_ones_are_open() {
-        let mut active = mixed_active(false, false);
+        let (mut active, _fixture_reader) = mixed_active(false, false);
         Arc::get_mut(&mut active)
             .unwrap()
             .install_request_source(None)
@@ -9812,7 +14885,7 @@ mod partition_tests {
             .unwrap()
             .install_request_source(None)
             .unwrap();
-        let reader = Arc::clone(active.source_reader.as_ref().expect("row-backed fixture"));
+        let reader = Arc::clone(&_fixture_reader.current());
         {
             let installed_source: Option<
                 Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
@@ -9870,7 +14943,7 @@ mod partition_tests {
 
     #[derive(Debug)]
     struct LaterOpenSource {
-        reader: Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>,
+        reader: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
         statement: &'static str,
     }
 
@@ -9879,8 +14952,9 @@ mod partition_tests {
             &self,
             operation: &'static str,
             error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
-        ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError {
+        ) -> brokk_bifrost_store_api::model_catalog::CatalogReadError {
             brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(operation, error)
+                .into()
         }
 
         fn owned_rows(
@@ -9891,13 +14965,19 @@ mod partition_tests {
                 brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
             )],
             cancellation: &CancellationToken,
-        ) -> Result<OwnedCatalogRows, CatalogError> {
-            if statement.contains(self.statement.trim_end().trim_end_matches(';')) {
-                return Err(CatalogError::FamilyOpen(FamilyOpen::jvm(
-                    "JVM catalog busy",
-                )));
-            }
-            self.reader.owned_rows(statement, bindings, cancellation)
+        ) -> std::result::Result<
+            OwnedCatalogRows,
+            brokk_bifrost_store_api::model_catalog::CatalogReadError,
+        > {
+            let result: Result<OwnedCatalogRows, CatalogError> = 'catalog_read: {
+                if statement.contains(self.statement.trim_end().trim_end_matches(';')) {
+                    break 'catalog_read Err(CatalogError::FamilyOpen(FamilyOpen::jvm(
+                        "JVM catalog busy",
+                    )));
+                }
+                Ok(self.reader.owned_rows(statement, bindings, cancellation)?)
+            };
+            result.map_err(Into::into)
         }
     }
 
@@ -9926,10 +15006,10 @@ mod partition_tests {
     )]
     fn failed_jvm_statement_keeps_activation_rows() {
         let _languages = neutral_catalog_languages();
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements;
         // The activation-owned pack is Python, the JVM-owned one Java: an
         // unscoped read spans both families.
-        let mut active = mixed_active_edited(false, false, |source, version| {
+        let (mut active, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             if version == "1.0.0" {
                 source["pack_id"] = json!("acme.widget.py");
                 source["language"] = json!("python");
@@ -9940,7 +15020,7 @@ mod partition_tests {
             .unwrap()
             .install_request_source(None)
             .unwrap();
-        let reader = active.source_reader.as_ref().unwrap().clone();
+        let reader = _fixture_reader.current();
         {
             let installed_source: Option<
                 Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
@@ -9981,7 +15061,7 @@ mod partition_tests {
         "#14073: operational catalog openness admitted a retained Rust owner as complete"
     )]
     fn rust_owner_admission_preserves_operational_open_and_recovers() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let _languages = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
@@ -9992,7 +15072,7 @@ mod partition_tests {
         // positive rows remain readable. Rebinding keeps the same identity.
         #[derive(Debug)]
         struct RecoveringSource {
-            reader: Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>,
+            reader: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
             failing: Arc<AtomicBool>,
             probes: Arc<[AtomicUsize; 3]>,
             cancelled: bool,
@@ -10002,11 +15082,11 @@ mod partition_tests {
                 &self,
                 operation: &'static str,
                 error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
-            ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError
-            {
+            ) -> brokk_bifrost_store_api::model_catalog::CatalogReadError {
                 brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(
                     operation, error,
                 )
+                .into()
             }
 
             fn owned_rows(
@@ -10017,27 +15097,33 @@ mod partition_tests {
                     brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
                 )],
                 cancellation: &CancellationToken,
-            ) -> Result<OwnedCatalogRows, CatalogError> {
-                for (index, target) in [
-                    statements::TYPES_BY_ID,
-                    statements::TYPES_BY_NAME,
-                    statements::TYPES_BY_IDS,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if statement.contains(target.trim_end().trim_end_matches(';')) {
-                        self.probes[index].fetch_add(1, Ordering::Relaxed);
-                        if self.failing.load(Ordering::Relaxed) {
-                            return Err(if self.cancelled {
-                                CatalogError::Cancelled
-                            } else {
-                                CatalogError::FamilyOpen(FamilyOpen::jvm("owner read failed"))
-                            });
+            ) -> std::result::Result<
+                OwnedCatalogRows,
+                brokk_bifrost_store_api::model_catalog::CatalogReadError,
+            > {
+                let result: Result<OwnedCatalogRows, CatalogError> = 'catalog_read: {
+                    for (index, target) in [
+                        statements::TYPES_BY_ID,
+                        statements::TYPES_BY_NAME,
+                        statements::TYPES_BY_IDS,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if statement.contains(target.trim_end().trim_end_matches(';')) {
+                            self.probes[index].fetch_add(1, Ordering::Relaxed);
+                            if self.failing.load(Ordering::Relaxed) {
+                                break 'catalog_read Err(if self.cancelled {
+                                    CatalogError::Cancelled
+                                } else {
+                                    CatalogError::FamilyOpen(FamilyOpen::jvm("owner read failed"))
+                                });
+                            }
                         }
                     }
-                }
-                self.reader.owned_rows(statement, bindings, cancellation)
+                    Ok(self.reader.owned_rows(statement, bindings, cancellation)?)
+                };
+                result.map_err(Into::into)
             }
         }
         impl RequestRowReaderSource for RecoveringSource {
@@ -10062,21 +15148,22 @@ mod partition_tests {
         }
 
         for cancelled in [false, true] {
-            let mut active = mixed_active_edited(false, false, |source, version| {
-                if version == "1.0.0" {
-                    source["pack_id"] = json!("acme.widget.rust");
-                    source["language"] = json!("rust");
-                    source["ecosystem"] = json!("cargo");
-                    source["compatibility"]["toolchains"] = json!([]);
-                    source["shards"][0]["payload"]["types"][0]["name"] = json!("rust::Widget");
-                }
-            });
+            let (mut active, _fixture_reader) =
+                mixed_active_edited(false, false, |source, version| {
+                    if version == "1.0.0" {
+                        source["pack_id"] = json!("acme.widget.rust");
+                        source["language"] = json!("rust");
+                        source["ecosystem"] = json!("cargo");
+                        source["compatibility"]["toolchains"] = json!([]);
+                        source["shards"][0]["payload"]["types"][0]["name"] = json!("rust::Widget");
+                    }
+                });
             Arc::get_mut(&mut active)
                 .unwrap()
                 .install_request_source(None)
                 .unwrap();
             let source = Arc::new(RecoveringSource {
-                reader: active.source_reader.as_ref().unwrap().clone(),
+                reader: _fixture_reader.current(),
                 failing: Arc::new(AtomicBool::new(true)),
                 probes: Arc::new(std::array::from_fn(|_| AtomicUsize::new(0))),
                 cancelled,
@@ -10135,9 +15222,10 @@ mod partition_tests {
             let directory = TempDir::new().unwrap();
             let analyzer =
                 EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Rust)));
-            let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
-                &crate::retention_budget::RetentionBudget::for_tests(),
-            );
+            let cache =
+                brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
+                    &crate::retention_budget::RetentionBudget::for_tests(),
+                );
             let overlay = row_entry_points::RowOverlay::new(
                 &analyzer,
                 &active,
@@ -10152,8 +15240,9 @@ mod partition_tests {
                 .iter()
                 .find(|symbol| symbol.language == "rust")
                 .expect("the retained Rust owner remains a possible candidate");
-            let ((), receipt) =
-                crate::analyzer::common::capture_query_cache_build(&analyzer, || {
+            let ((), receipt) = crate::analyzer::common::capture_query_cache_build(
+                &analyzer,
+                || {
                     let proof =
                         crate::analyzer::i_analyzer::AnalyzerQueryScope::capturing_proof_completion(
                             &analyzer,
@@ -10168,11 +15257,12 @@ mod partition_tests {
                     assert!(
                         reasons.iter().any(|reason| matches!(reason.base_cause(),
                     crate::analyzer::QueryReadIncomplete::ProofStopped {
-                        reason: "model_owner_declaration", cause: Some(actual)
-                    } if *actual == cause)),
+                        stop: actual, ..
+                    } if actual.reason() == "model_owner_declaration" && actual.cause() == Some(cause))),
                         "{reasons:?}"
                     );
-                });
+                },
+            );
             assert!(receipt.has_execution_dependences());
             assert!(!receipt.request_memo_admissible());
             let published = SemanticModelOverlay::build(
@@ -10183,8 +15273,9 @@ mod partition_tests {
                 &crate::retention_budget::RetentionBudget::for_tests(),
             )
             .unwrap();
-            let ((), receipt) =
-                crate::analyzer::common::capture_query_cache_build(&analyzer, || {
+            let ((), receipt) = crate::analyzer::common::capture_query_cache_build(
+                &analyzer,
+                || {
                     let proof =
                         crate::analyzer::i_analyzer::AnalyzerQueryScope::capturing_proof_completion(
                             &analyzer,
@@ -10205,11 +15296,12 @@ mod partition_tests {
                     assert!(
                         reasons.iter().any(|reason| matches!(reason.base_cause(),
                     crate::analyzer::QueryReadIncomplete::ProofStopped {
-                        reason: "semantic_model_lookup_open", cause: Some(actual)
-                    } if *actual == cause)),
+                        stop: actual, ..
+                    } if actual.reason() == "semantic_model_lookup_open" && actual.cause() == Some(cause))),
                         "{reasons:?}"
                     );
-                });
+                },
+            );
             assert!(receipt.has_execution_dependences());
             assert!(!receipt.request_memo_admissible());
             assert!(source.probes[2].load(Ordering::Relaxed) > 0);
@@ -10250,7 +15342,7 @@ mod partition_tests {
         "#14073: JVM-only filtering lost operational and C# content openness"
     )]
     fn catalog_open_language_fences_distinguish_content_from_operations() {
-        use crate::analyzer::store::active_models::FamilyRows;
+        use brokk_bifrost_store::analyzer::store::active_models::FamilyRows;
         let csharp = FamilyOpen::content("C# callable surface incomplete", &["csharp"]);
         let java = FamilyOpen::content("Java content incomplete", &["java"]);
         let operational = FamilyOpen::jvm("catalog read failed");
@@ -10290,13 +15382,13 @@ mod partition_tests {
         "#9559: relation and search hydration panicked when a bound JVM reader opened"
     )]
     fn bound_reader_open_is_incomplete() {
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements;
         for statement in [
             statements::OVERLAY_RELATIONS_TO,
             statements::TYPES_BY_IDS,
             statements::MEMBER_IDS_BY_OWNERS,
         ] {
-            let mut active = mixed_active(false, false);
+            let (mut active, _fixture_reader) = mixed_active(false, false);
             Arc::get_mut(&mut active)
                 .unwrap()
                 .install_request_source(None)
@@ -10305,7 +15397,7 @@ mod partition_tests {
                 .unwrap()
                 .install_request_source(None)
                 .unwrap();
-            let reader = active.source_reader.as_ref().unwrap().clone();
+            let reader = _fixture_reader.current();
             {
                 let installed_source: Option<
                     Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
@@ -10354,8 +15446,629 @@ mod partition_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18698: JS summary census read an unrelated failed JVM shard"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18936: summary owner spellings read an unrelated failed JVM shard, so JS/Ruby procedure-summary lookups returned FamilyOpen"
+    )]
+    fn javascript_summary_census_skips_open_jvm_shards() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _languages = neutral_catalog_languages();
+        let (mut models, _reader) = mixed_active_edited(false, false, |source, version| {
+            let javascript = version == "1.0.0";
+            source["schema_version"] = json!(5);
+            source["pack_id"] = json!(if javascript {
+                "test.js.census"
+            } else {
+                "test.java.census"
+            });
+            source["language"] = json!(if javascript { "javascript" } else { "java" });
+            source["ecosystem"] = json!(if javascript { "npm" } else { "maven" });
+            source["compatibility"] = json!({"bifrost": ">=0.12.0, <1.0.0", "toolchains": []});
+            source["shards"][0]["activation"] = json!([{}]);
+            // A synthetic summary carries no reviewed pack content, so this
+            // regression stays in the public crate instead of reading the
+            // private repository-root fixture corpus.
+            source["shards"][0]["payload"] = json!({
+                "kind": "procedure_summaries",
+                "summaries": [{
+                    "id": "summary.javascript.string.trim",
+                    "target": {
+                        "path": "ecma-262",
+                        "symbol": "String.trim()",
+                        "has_receiver": true,
+                        "parameter_count": 0
+                    },
+                    "completeness": "complete",
+                    "transfers": [{
+                        "input": {"kind": "receiver"},
+                        "exit_kind": "normal",
+                        "output": {"kind": "normal_return"}
+                    }]
+                }]
+            });
+        });
+        let failing = Arc::new(CountingSource {
+            calls: AtomicUsize::new(0),
+            reader: None,
+        });
+        Arc::get_mut(&mut models)
+            .unwrap()
+            .install_request_source(Some(failing.clone()))
+            .unwrap();
+        assert_eq!(
+            models
+                .procedure_summary_owner_spellings("javascript", "String")
+                .unwrap(),
+            ["String"]
+        );
+        let mut members = Vec::new();
+        models
+            .visit_procedure_summary_targets_for_language("javascript", |_, language, targets| {
+                assert_eq!(language, "javascript");
+                members.extend(targets.map(|(_, target)| target.symbol.clone()));
+            })
+            .unwrap();
+        assert!(
+            members.iter().any(|member| member == "String.trim()"),
+            "{members:?}"
+        );
+        let key = crate::analyzer::semantic_model::ProcedureSummaryMemberKey::new(
+            "javascript",
+            "String",
+            "trim",
+            true,
+            0,
+        );
+        let matched = models.procedure_summaries_for_member(key);
+        assert_eq!(matched.disposition, SemanticModelMatchDisposition::Unique);
+        assert_eq!(matched.records.len(), 1);
+        assert_eq!(failing.calls.load(Ordering::Relaxed), 0);
+        let jvm = crate::analyzer::semantic_model::ProcedureSummaryMemberKey::new(
+            "java", "String", "trim", true, 0,
+        );
+        assert!(matches!(
+            models.procedure_summaries_for_member(jvm).disposition,
+            SemanticModelMatchDisposition::Open(_)
+        ));
+        assert!(
+            models
+                .visit_procedure_summary_targets_for_language("java", |_, _, _| {})
+                .is_err()
+        );
+        assert!(failing.calls.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18936: Ruby member-domain reads used every realm's row owners, so an unavailable JVM reader opened Ruby summary lookups"
+    )]
+    fn ruby_summary_member_domains_skip_open_jvm_shards() {
+        use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+        let _languages =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Ruby]);
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/ruby-member-domains.json"
+        )))
+        .unwrap();
+        source["shards"][0]["payload"]["members"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|member| member["id"] != "m.mustache-class-render");
+        let summaries = source["shards"][1]["payload"]["summaries"]
+            .as_array_mut()
+            .unwrap();
+        summaries.retain(|summary| summary["id"] != "summary.mustache-class-render");
+        summaries
+            .iter_mut()
+            .find(|summary| summary["id"] == "summary.mustache-instance-render")
+            .unwrap()["target"]["symbol"] = json!("Mustache.render");
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (decoded, reader) = catalog_fixture_active(&[pack], "ruby-summary-realm");
+        let mut rows = metadata_only_active(&decoded, &reader);
+        let key = crate::analyzer::semantic_model::ProcedureSummaryMemberKey::new(
+            "ruby", "Mustache", "render", true, 2,
+        )
+        .with_ruby_member_domain(Some(false))
+        .with_ruby_workspace_domains(
+            crate::analyzer::semantic_model::RubyWorkspaceMemberDomains::Empty,
+        );
+        let healthy = rows.procedure_summaries_for_member(key);
+        assert_eq!(healthy.disposition, SemanticModelMatchDisposition::Unique);
+        assert_eq!(healthy.records.len(), 1);
+        Arc::get_mut(&mut rows)
+            .unwrap()
+            .install_request_source(Some(Arc::new(OpenSource)))
+            .unwrap();
+        let failed_jvm = rows.procedure_summaries_for_member(key);
+        assert_eq!(failed_jvm.disposition, healthy.disposition);
+        assert_eq!(failed_jvm.records.len(), healthy.records.len());
+        assert_eq!(
+            failed_jvm.records[0].record.target.symbol,
+            healthy.records[0].record.target.symbol
+        );
+    }
+
+    #[test]
+    fn kotlin_summary_resolves_java_extracted_owner_alias() {
+        use crate::analyzer::semantic_model::{
+            ArtifactExtraction, ArtifactExtractionKind, AuthoredSemanticModelPack, CompilerOptions,
+            SourceFormat, compile_pack, compile_source,
+        };
+        let _languages = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+            Language::Java,
+            Language::Kotlin,
+        ]);
+        let mut java: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        upgrade_v48_fixture(&mut java);
+        let mut java: AuthoredSemanticModelPack = serde_json::from_value(java).unwrap();
+        java.extraction = Some(ArtifactExtraction::single(
+            ArtifactExtractionKind::JavaClassJar,
+            &"a".repeat(64),
+        ));
+        let java = compile_pack(&java, &CompilerOptions::default()).unwrap();
+        let mut kotlin: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/procedure-summaries-v1.json"
+        )))
+        .unwrap();
+        kotlin["pack_id"] = json!("test.kotlin.summary.realm");
+        kotlin["language"] = json!("kotlin");
+        kotlin["ecosystem"] = json!("maven");
+        kotlin["shards"][0]["activation"] = json!([{}]);
+        kotlin["shards"][0]["payload"]["summaries"] = json!([{
+            "id": "summary.widget.trim",
+            "target": {
+                "path": "com/acme/Widget.class",
+                "symbol": "com.acme.Widget.trim()",
+                "has_receiver": true,
+                "parameter_count": 0
+            },
+            "completeness": "complete",
+            "transfers": []
+        }]);
+        let kotlin = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&kotlin).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (decoded, reader) =
+            catalog_fixture_active(&[java, kotlin], "jvm-cross-language-summary");
+        let rows = metadata_only_active(&decoded, &reader);
+        let key = crate::analyzer::semantic_model::ProcedureSummaryMemberKey::new(
+            "kotlin",
+            "com.acme.LegacyWidget",
+            "trim",
+            true,
+            0,
+        );
+        let matched = rows.procedure_summaries_for_member(key);
+        assert_eq!(matched.disposition, SemanticModelMatchDisposition::Unique);
+        assert_eq!(matched.records.len(), 1);
+        assert_eq!(
+            matched.records[0].record.target.symbol,
+            "com.acme.Widget.trim()"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18364: selected provider answers ignored refused JVM rows and empty activations skipped request admission"
+    )]
+    fn selected_provider_refusal_and_realm_isolation() {
+        use brokk_bifrost_resolution_api::active_models::{
+            external_member_identity_of_record, owner_provider_members, provider_hierarchy_owners,
+            selected_external_descriptor,
+        };
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements;
+        use std::sync::atomic::Ordering;
+        let _languages = neutral_catalog_languages();
+        let (mut models, fixture) = mixed_active_edited(false, false, |source, version| {
+            if version == "1.0.0" {
+                source["pack_id"] = json!("acme.widget.rust");
+                source["language"] = json!("rust");
+                source["ecosystem"] = json!("cargo");
+            }
+        });
+        let rust_pack = models.shards[0].manifest.semantic_sha256.clone();
+        let java_pack = models.shards[1].manifest.semantic_sha256.clone();
+        let record = "member.widget.create";
+        let owner = "com.acme.Widget";
+        let mut identities = Vec::new();
+        for (language, pack) in [("rust", &rust_pack), ("java", &java_pack)] {
+            let realm = brokk_bifrost_core::analyzer::model::semantic_pack_realm(language);
+            let unscoped = models
+                .all_type_records_named(owner)
+                .rows
+                .filter(|row| {
+                    brokk_bifrost_core::analyzer::model::semantic_pack_realm(
+                        &row.shard.manifest.language,
+                    ) == realm
+                })
+                .map(|row| {
+                    (
+                        row.shard.manifest.semantic_sha256.clone(),
+                        row.record.id.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let scoped = models
+                .all_type_records_named_in_family(owner, language)
+                .rows
+                .map(|row| {
+                    (
+                        row.shard.manifest.semantic_sha256.clone(),
+                        row.record.id.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(scoped, unscoped);
+            let identity =
+                external_member_identity_of_record(&models, owner, pack, record, language)
+                    .unwrap()
+                    .expect("fixture has selected member");
+            assert_eq!(
+                selected_external_descriptor(&models, &identity, language).unwrap(),
+                Some((pack.clone(), record.into()))
+            );
+            identities.push(identity);
+        }
+        let rust_owner = models
+            .all_type_records_named_in_family(owner, "rust")
+            .rows
+            .next()
+            .unwrap();
+        let members = owner_provider_members(&models, &rust_owner).unwrap();
+        let counter = Arc::new(CountingSource {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            reader: None,
+        });
+        Arc::get_mut(&mut models)
+            .unwrap()
+            .install_request_source(Some(counter.clone()))
+            .unwrap();
+        assert_eq!(
+            external_member_identity_of_record(&models, owner, &rust_pack, record, "rust").unwrap(),
+            Some(identities[0].clone())
+        );
+        assert_eq!(
+            selected_external_descriptor(&models, &identities[0], "rust").unwrap(),
+            Some((rust_pack, record.into()))
+        );
+        assert_eq!(counter.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            owner_provider_members(&models, &rust_owner).unwrap(),
+            members
+        );
+        assert!(selected_external_descriptor(&models, &identities[1], "java").is_err());
+        let mut absent = identities[1].clone();
+        absent.owner.provider_id = "missing-provider".into();
+        assert!(selected_external_descriptor(&models, &absent, "java").is_err());
+        assert!(
+            external_member_identity_of_record(&models, owner, &java_pack, record, "java").is_err()
+        );
+        assert!(
+            external_member_identity_of_record(&models, owner, "missing-pack", record, "java")
+                .is_err()
+        );
+        assert!(provider_hierarchy_owners(&models, "missing-provider", "missing", "java").is_err());
+        Arc::get_mut(&mut models)
+            .unwrap()
+            .install_request_source(Some(Arc::new(LaterOpenSource {
+                reader: fixture.current(),
+                statement: statements::TYPES_BY_NAME,
+            })))
+            .unwrap();
+        assert!(selected_external_descriptor(&models, &identities[1], "java").is_err());
+        assert!(selected_external_descriptor(&models, &absent, "java").is_err());
+        assert!(
+            external_member_identity_of_record(&models, owner, &java_pack, record, "java").is_err()
+        );
+        assert!(
+            external_member_identity_of_record(&models, owner, "missing-pack", record, "java")
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18364: decoded provider selection returned before a row-backed JVM owner refusal"
+    )]
+    fn decoded_selected_provider_does_not_outrank_open() {
+        use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+        use brokk_bifrost_resolution_api::active_models::{
+            external_member_identity_of_record, owner_provider_members,
+            selected_external_descriptor,
+        };
+        let _languages = neutral_catalog_languages();
+        let (mut models, _) = mixed_active(false, false);
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        source["version"] = json!("1.0.0");
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (decoded, _) = catalog_fixture_active(&[pack], "18364-decoded");
+        let models_mut = Arc::get_mut(&mut models).unwrap();
+        Arc::get_mut(&mut models_mut.shards[0]).unwrap().decoded =
+            decoded.shards[0].decoded.clone();
+        models_mut.indexes = MatcherIndexes::build(
+            &models_mut.shards,
+            SemanticModelRuntimeLimits::default(),
+            &CancellationToken::new(),
+            &mut models_mut.activation_report().clone(),
+        )
+        .unwrap();
+        let digest = models.shards[0].manifest.semantic_sha256.clone();
+        let identity = external_member_identity_of_record(
+            &models,
+            "com.acme.Widget",
+            &digest,
+            "member.widget.create",
+            "java",
+        )
+        .unwrap()
+        .unwrap();
+        let owner = models
+            .all_type_records_named_in_family("com.acme.Widget", "java")
+            .rows
+            .find(|owner| owner.shard.manifest.semantic_sha256 == digest)
+            .unwrap();
+        let before = owner_provider_members(&models, &owner).unwrap();
+        Arc::get_mut(&mut models)
+            .unwrap()
+            .install_request_source(Some(Arc::new(OpenSource)))
+            .unwrap();
+        assert!(selected_external_descriptor(&models, &identity, "java").is_err());
+        assert!(
+            external_member_identity_of_record(
+                &models,
+                "com.acme.Widget",
+                &digest,
+                "member.widget.create",
+                "java"
+            )
+            .is_err()
+        );
+        assert_eq!(owner_provider_members(&models, &owner).unwrap(), before);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18364: empty activation skipped a refused JVM request source"
+    )]
+    fn empty_activation_request_binding_is_realm_scoped() {
+        use std::sync::atomic::Ordering;
+        let _languages = neutral_catalog_languages();
+        let counter = Arc::new(CountingSource {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            reader: None,
+        });
+        let mut models = active(Vec::new());
+        models
+            .install_request_source(Some(counter.clone()))
+            .unwrap();
+        let models = Arc::new(models);
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
+        let overlay = SemanticModelOverlay::build(
+            &analyzer,
+            &models,
+            &CancellationToken::new(),
+            u64::MAX,
+            &crate::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let reference = TypeRef::Named {
+            name: "com.acme.Widget".into(),
+            arguments: Vec::new(),
+            nullable: false,
+        };
+        let selection = ModelProviderSelection::new([]);
+        assert!(
+            overlay
+                .model_selected_groups("rust", &reference, &selection, &CancellationToken::new())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(counter.calls.load(Ordering::Relaxed), 0);
+        assert!(
+            overlay
+                .model_selected_groups("java", &reference, &selection, &CancellationToken::new())
+                .is_err()
+        );
+        assert_eq!(counter.calls.load(Ordering::Relaxed), 1);
+        // The descriptor and its inverse skip row questions on an empty
+        // activation, so they must ask the request owner directly.
+        use crate::analyzer::resolution::{ExternalMemberIdentity, ExternalOwnerIdentity};
+        use brokk_bifrost_resolution_api::active_models::{
+            external_member_identity_of_record, selected_external_descriptor,
+        };
+        let selected = ExternalMemberIdentity {
+            owner: ExternalOwnerIdentity {
+                provider_id: "provider".into(),
+                owner_fqn: "com.acme.Widget".into(),
+            },
+            hidden_owner_record_id: None,
+            hidden_visible_lookup: None,
+            ordinal: 0,
+        };
+        assert_eq!(
+            selected_external_descriptor(&models, &selected, "rust").unwrap(),
+            None
+        );
+        assert_eq!(
+            external_member_identity_of_record(&models, "com.acme.Widget", "pack", "m", "rust")
+                .unwrap(),
+            None
+        );
+        assert_eq!(counter.calls.load(Ordering::Relaxed), 1);
+        assert!(selected_external_descriptor(&models, &selected, "java").is_err());
+        assert!(
+            external_member_identity_of_record(&models, "com.acme.Widget", "pack", "m", "java")
+                .is_err()
+        );
+        assert_eq!(counter.calls.load(Ordering::Relaxed), 3);
+
+        // A clean empty activation makes one JVM admission;
+        // a non-JVM question never acquires that source.
+        let (_, fixture) = mixed_active(false, false);
+        let clean = Arc::new(CountingSource {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            reader: Some(fixture.current()),
+        });
+        let mut empty = active(Vec::new());
+        empty.install_request_source(Some(clean.clone())).unwrap();
+        let overlay = SemanticModelOverlay::build(
+            &analyzer,
+            &Arc::new(empty),
+            &CancellationToken::new(),
+            u64::MAX,
+            &crate::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        assert!(
+            overlay
+                .model_selected_groups("rust", &reference, &selection, &CancellationToken::new())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(clean.calls.load(Ordering::Relaxed), 0);
+        assert!(
+            overlay
+                .model_selected_groups("java", &reference, &selection, &CancellationToken::new())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(clean.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16490: Python contract agreement incorrectly depended on the JVM request reader"
+    )]
+    fn python_join_ignores_unrelated_open_jvm_reader() {
+        let _languages = neutral_catalog_languages();
+        use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        source["schema_version"] =
+            json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+        source["compatibility"] = json!({});
+        source["shards"][0]["activation"] = json!([{}]);
+        let mut packs = Vec::new();
+        for (id, language) in [
+            ("fixture.py.join-a", "python"),
+            ("fixture.py.join-b", "python"),
+            ("fixture.jvm.unrelated", "java"),
+        ] {
+            source["pack_id"] = json!(id);
+            source["language"] = json!(language);
+            source["ecosystem"] = json!(if language == "python" {
+                "pypi"
+            } else {
+                "maven"
+            });
+            source["shards"][0]["payload"] = json!({"kind":"declaration_facts", "types":[{
+                "id":"type.widget", "name":"pkg.Widget", "type_kind":"class", "visibility":"public",
+                "runtime_bases":[], "locator":{"kind":"artifact", "path":"widget.pyi", "symbol":"pkg.Widget"}
+            }], "members":[]});
+            if language != "python" {
+                source["shards"][0]["payload"]["types"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("runtime_bases");
+            }
+            packs.push(
+                compile_source(
+                    SourceFormat::Json,
+                    &serde_json::to_vec(&source).unwrap(),
+                    &CompilerOptions::default(),
+                )
+                .unwrap(),
+            );
+        }
+        let (original, reader) = catalog_fixture_active(&packs, "python-join-open-jvm");
+        let mut mixed = active(
+            original
+                .shards
+                .iter()
+                .map(|shard| ActiveSemanticModelShard {
+                    metadata: Arc::clone(&shard.metadata),
+                    decoded: None,
+                })
+                .collect(),
+        );
+        mixed.source_reader = Some(Arc::new(reader));
+        mixed
+            .install_request_source(Some(Arc::new(OpenSource)))
+            .unwrap();
+        let active = Arc::new(mixed);
+        let directory = TempDir::new().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(
+            directory.path(),
+            Language::Python,
+        )));
+        // Bind the request owner and prove that the unrelated JVM side is open.
+        let posting = active.all_type_records_with_id("type.widget");
+        assert!(posting.open_for_language("jvm").is_some());
+        let overlay = row_entry_points::RowOverlay::new(
+            &analyzer,
+            &active,
+            Vec::new(),
+            Vec::new(),
+            None,
+            &[],
+        );
+        let (candidates, open) = overlay.symbols_with_id("type.widget");
+        assert!(open.is_some());
+        assert!(
+            candidates.iter().any(|symbol| symbol.language == "python"),
+            "{candidates:?}"
+        );
+        let reads = composition::RowCompositionReads::new(&active, &[], &[]);
+        let composed = reads
+            .compose_group(
+                &analyzer,
+                &composition::CompositionGroupKey {
+                    language: "python".into(),
+                    module_namespace: false,
+                    identity: "pkg.Widget".into(),
+                },
+            )
+            .unwrap();
+        let symbols = composed.symbols;
+        assert_eq!(symbols.len(), 1, "{symbols:#?}");
+        let identity = symbols[0].composed_identity();
+        assert!(!identity.ambiguous, "{symbols:#?}");
+        assert_eq!(identity.contributors.len(), 1, "{identity:#?}");
+    }
+
+    #[test]
     fn open_split_question_is_not_retained() {
-        let mut active = mixed_active(false, true);
+        let (mut active, _fixture_reader) = mixed_active(false, true);
         Arc::get_mut(&mut active)
             .unwrap()
             .install_request_source(Some(Arc::new(OpenSource)))
@@ -10363,7 +16076,7 @@ mod partition_tests {
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
-        let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+        let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
             &crate::retention_budget::RetentionBudget::for_tests(),
         );
         let source = row_entry_points::RowOverlay::new(
@@ -10392,9 +16105,9 @@ mod partition_tests {
     )]
     fn conformance_reports_a_late_relation_read_failure() {
         let _languages = neutral_catalog_languages();
-        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements;
-        let mut active = mixed_active(false, true);
-        let reader = active.source_reader.as_ref().unwrap().clone();
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::statements;
+        let (mut active, _fixture_reader) = mixed_active(false, true);
+        let reader = _fixture_reader.current();
         Arc::get_mut(&mut active)
             .unwrap()
             .install_request_source(Some(Arc::new(LaterOpenSource {
@@ -10425,7 +16138,7 @@ mod partition_tests {
         "#9559: conformance enumerated relations after an open symbol read and panicked"
     )]
     fn conformance_stops_before_relations_when_symbols_are_incomplete() {
-        let mut active = mixed_active(false, true);
+        let (mut active, _fixture_reader) = mixed_active(false, true);
         Arc::get_mut(&mut active)
             .unwrap()
             .install_request_source(Some(Arc::new(OpenSource)))
@@ -10453,7 +16166,7 @@ mod partition_tests {
         "#9559: search panicked on an open JVM part instead of reporting an incomplete answer"
     )]
     fn open_request_search_and_enumeration_are_incomplete() {
-        let mut active = mixed_active(false, true);
+        let (mut active, _fixture_reader) = mixed_active(false, true);
         {
             let installed_source: Option<
                 Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
@@ -10496,7 +16209,7 @@ mod partition_tests {
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
-        let mut active = mixed_active_edited(false, false, |source, version| {
+        let (mut active, _fixture_reader) = mixed_active_edited(false, false, |source, version| {
             if version == "1.0.0" {
                 source["language"] = json!("rust");
                 source["ecosystem"] = json!("cargo");
@@ -10633,14 +16346,14 @@ mod partition_tests {
             crate::analyzer::SearchSymbolPatternBatch::compile(vec![".*".into()], false, None);
         // The owner symbol is read with a working owner; the open overlay
         // below must still not prove anything about it.
-        let working = mixed_active(false, false);
+        let (working, _fixture_reader) = mixed_active(false, false);
         let owner = build(&working)
             .search(&patterns)
             .into_iter()
             .find(|symbol| symbol.kind.is_type_declaration())
             .expect("the fixture declares a type");
 
-        let mut open = mixed_active(false, false);
+        let (mut open, _fixture_reader) = mixed_active(false, false);
         {
             let installed_source: Option<
                 Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
@@ -10720,12 +16433,12 @@ mod partition_tests {
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
-        let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+        let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
             &crate::retention_budget::RetentionBudget::for_tests(),
         );
         let patterns =
             crate::analyzer::SearchSymbolPatternBatch::compile(vec![".*".into()], false, None);
-        let mut active = mixed_active(false, true);
+        let (mut active, _fixture_reader) = mixed_active(false, true);
         {
             let installed_source: Option<
                 Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
@@ -10745,7 +16458,7 @@ mod partition_tests {
         );
         assert!(source.search_symbols(&patterns, None, None).1);
         let before = cache.region_stats();
-        let mut active = mixed_active(false, true);
+        let (mut active, _fixture_reader) = mixed_active(false, true);
         {
             let installed_source: Option<
                 Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
@@ -10772,7 +16485,7 @@ mod partition_tests {
 
     #[test]
     fn open_request_anchors_are_not_retained() {
-        let mut active = mixed_active(false, true);
+        let (mut active, _fixture_reader) = mixed_active(false, true);
         {
             let installed_source: Option<
                 Arc<dyn crate::analyzer::store::model_catalog::RequestRowReaderSource>,
@@ -10785,7 +16498,7 @@ mod partition_tests {
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
-        let cache = crate::analyzer::store::cache_budget::StoreCacheBudget::new(
+        let cache = brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
             &crate::retention_budget::RetentionBudget::for_tests(),
         );
         let source = row_entry_points::RowOverlay::new(
@@ -10808,7 +16521,7 @@ mod partition_tests {
 
     #[test]
     fn declared_type_names_open_under_a_real_request_owner() {
-        let mut active = mixed_active(false, true);
+        let (mut active, _fixture_reader) = mixed_active(false, true);
         let directory = TempDir::new().unwrap();
         let analyzer =
             EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
@@ -10983,8 +16696,8 @@ fn approximate_activation_withholds_exact_declaration_claims() {
     Arc::get_mut(&mut shard.metadata).unwrap().source_kind = CatalogPackSourceKind::Generated;
     for approximate in [false, true] {
         Arc::get_mut(&mut shard.metadata).unwrap().approximation = approximate.then_some(
-            brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReasons::only(
-                brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReason::TargetUnknown,
+            brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReasons::only(
+                brokk_bifrost_semantic_model::analyzer::semantic_model::ApproximationReason::TargetUnknown,
             ),
         );
         let member = super::member_symbol(
@@ -11002,4 +16715,2140 @@ fn approximate_activation_withholds_exact_declaration_claims() {
         );
         assert_eq!(member.provenance.activation.approximate, approximate);
     }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#13869: approximate std aliases duplicated contributors and raw member inventories certified receiver adjustments"
+)]
+fn approximate_std_view_shares_aliases_and_withdraws_receiver_inventory() {
+    use crate::analyzer::semantic_model::{
+        ApproximateStandardLibrarySelection, ApproximationReason, ApproximationReasons,
+        CompilerOptions, ReceiverAdjustment, ReceiverAdjustmentModelExt, SourceFormat,
+        compile_source,
+    };
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    source["schema_version"] = json!(50);
+    source["compatibility"]
+        .as_object_mut()
+        .unwrap()
+        .remove("bifrost");
+    source["language"] = json!("rust");
+    source["ecosystem"] = json!("cargo");
+    source["compatibility"]["toolchains"] = json!([]);
+    source["shards"][0]["activation"] = json!([{}]);
+    let owner = &mut source["shards"][0]["payload"]["types"][0];
+    owner["type_kind"] = json!("struct");
+    owner["aliases"] = json!([owner["name"].clone()]);
+    owner["implemented_traits_complete"] = json!(true);
+    owner["type_parameters"] = json!(["T"]);
+    owner["declaration_type_parameter_bounds"] = json!([{ "parameter": "T", "bounds": [] }]);
+    owner["value_semantics"] = json!({
+        "interior_mutability": {"kind":"absent"},
+        "storage_exclusivity": {"kind":"exclusive"}
+    });
+
+    source["shards"][0]["payload"]["members"][0]["callable_family_complete"] = json!(true);
+    source["shards"][0]["payload"]["members"][0]["exact_return_classes"] =
+        json!([{"kind":"named","name":"com.acme.Widget"}]);
+    let declarations = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let summaries = compile_source(
+        SourceFormat::Json,
+        include_bytes!(
+            "../../../../../bifrost-semantic-model/tests/fixtures/semantic-model-packs/receiver-adjustment.json"
+        ),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    for decoded_declarations in [false, true] {
+        for reason in [
+            None,
+            Some(ApproximationReason::ToolchainVersionUnknown),
+            Some(ApproximationReason::StdlibReleaseDiffers),
+        ] {
+            let approximate = reason.is_some();
+            let (original, reader) = catalog_fixture_active(
+                &[declarations.clone(), summaries.clone()],
+                "approx-std-view",
+            );
+            let mut mixed = active(
+                original
+                    .shards
+                    .iter()
+                    .map(|shard| {
+                        let mut metadata = (*shard.metadata).clone();
+                        if metadata.manifest.pack_id == declarations.manifest.pack_id {
+                            metadata.standard_library_selection =
+                                Some(ApproximateStandardLibrarySelection::Pack(
+                                    metadata.manifest.pack_id.clone(),
+                                ));
+                            metadata.approximation = reason.map(ApproximationReasons::only);
+                        }
+                        ActiveSemanticModelShard {
+                            metadata: Arc::new(metadata),
+                            decoded: (decoded_declarations
+                                && shard.manifest.pack_id == declarations.manifest.pack_id)
+                                .then(|| shard.decoded.clone().unwrap()),
+                        }
+                    })
+                    .collect(),
+            );
+            let reader = Arc::new(reader);
+            mixed.source_reader = Some(reader.clone());
+            mixed
+                .install_request_source(Some(Arc::new(
+                    crate::analyzer::store::model_catalog::ActivationRowReaderSource::new(
+                        reader,
+                        &mixed.active_model_set_hash,
+                    ),
+                )))
+                .unwrap();
+            let owners = mixed.all_type_records_named("com.acme.Widget");
+            let owners = owners.rows.collect::<Vec<_>>();
+            assert_eq!(
+                owners.len(),
+                1,
+                "decoded={decoded_declarations}, approximate={approximate}"
+            );
+            let original_shard = original
+                .shards
+                .iter()
+                .find(|shard| shard.manifest.pack_id == declarations.manifest.pack_id)
+                .unwrap();
+            assert!(Arc::ptr_eq(
+                &owners[0].shard.manifest,
+                &original_shard.manifest
+            ));
+            assert_eq!(
+                owners[0].shard.completeness(),
+                if approximate {
+                    crate::analyzer::semantic_model::Completeness::Partial
+                } else {
+                    original_shard.manifest.completeness
+                },
+            );
+            let declaration_shard = mixed
+                .shards
+                .iter()
+                .find(|shard| shard.manifest.pack_id == declarations.manifest.pack_id)
+                .unwrap();
+            if decoded_declarations {
+                let (types, _, _) = declaration_shard
+                    .decoded()
+                    .payload()
+                    .declaration_facts()
+                    .unwrap();
+                assert_eq!(
+                    types[0].declaration_type_parameter_bounds.is_none(),
+                    approximate,
+                    "decoded activation: {reason:?}"
+                );
+            } else {
+                assert!(declaration_shard.decoded.is_none(), "row-backed activation");
+            }
+            assert_eq!(
+                owners[0].record.declaration_type_parameter_bounds.is_none(),
+                approximate,
+                "activated record: decoded={decoded_declarations}, reason={reason:?}"
+            );
+            let original_types = original_shard
+                .decoded()
+                .payload()
+                .declaration_facts()
+                .unwrap()
+                .0;
+            assert!(
+                original_types[0]
+                    .declaration_type_parameter_bounds
+                    .is_some(),
+                "shared catalog fact stays known"
+            );
+            assert_eq!(owners[0].record.implemented_traits_complete, !approximate);
+            let semantics = owners[0].record.value_semantics.as_ref().unwrap();
+            assert_eq!(semantics.interior_mutability.is_some(), !approximate);
+            assert_eq!(semantics.storage_exclusivity.is_some(), !approximate);
+
+            let provider_members =
+                crate::analyzer::store::active_models::owner_provider_members(&mixed, &owners[0])
+                    .unwrap();
+            assert_eq!(provider_members[0].callable_family_complete, !approximate);
+            assert_eq!(
+                provider_members[0].exact_return_classes.is_empty(),
+                approximate
+            );
+            let mut members = mixed.all_member_records_with_id("member.widget.create");
+            let member = members.rows.next().unwrap().into_record();
+            let summary_shard = original
+                .shards
+                .iter()
+                .find(|shard| shard.manifest.pack_id == summaries.manifest.pack_id)
+                .unwrap();
+            let mut summary = (**summary_shard
+                .decoded()
+                .payload()
+                .procedure_summaries()
+                .unwrap()
+                .first()
+                .unwrap())
+            .clone();
+            let crate::analyzer::semantic_model::Locator::Artifact { path, symbol } =
+                &member.locator
+            else {
+                panic!("artifact fixture")
+            };
+            summary.target.path = path.clone();
+            summary.target.symbol = symbol.clone();
+            assert_eq!(
+                ReceiverAdjustment::from_selected(&member, &summary).is_some(),
+                !approximate
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod identity_conflict_tests {
+    use super::*;
+    use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+    use std::sync::Mutex;
+
+    /// Two Rust releases whose `type.widget` declarations differ (the row
+    /// reader marks those ambiguous), beside one Python pack that stays
+    /// decoded. The Rust shards are row-backed. Their member is also named
+    /// `type.widget`: the owner and the member are separate stored symbols the
+    /// row reader marks unambiguous, and only the identity rule, which sees
+    /// both under one raw ID, marks them.
+    fn identity_conflict_active() -> (
+        Arc<ResolvedActiveSemanticModels>,
+        crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
+    ) {
+        use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+        let source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        let packs = [
+            ("rust", "1.0.0", "public", "owners"),
+            ("rust", "2.0.0", "private", "owners"),
+            ("rust", "1.0.0", "public", "members"),
+            ("python", "1.0.0", "public", "owners"),
+        ]
+        .map(|(language, version, visibility, role)| {
+            let mut source = source.clone();
+            source["schema_version"] =
+                json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+            source["pack_id"] = json!(format!("fixture.identity-conflicts.{language}.{role}"));
+            source["version"] = json!(version);
+            source["language"] = json!(language);
+            source["ecosystem"] = json!(if language == "rust" { "cargo" } else { "pypi" });
+            source["compatibility"]["toolchains"] = json!([]);
+            source["compatibility"]
+                .as_object_mut()
+                .unwrap()
+                .remove("bifrost");
+            if language == "rust" {
+                source["shards"][0]["payload"]["types"][0]["visibility"] = json!(visibility);
+            }
+            if role == "members" {
+                // A member whose raw ID is the owner's: a separate stored
+                // symbol, in its own pack and shard.
+                let payload = &mut source["shards"][0]["payload"];
+                payload["types"][0]["id"] = json!("type.other");
+                payload["members"][0]["id"] = json!("type.widget");
+                payload["members"][0]["owner"] = json!("type.other");
+                payload["relations"][0]["from"] = json!("type.widget");
+                payload["relations"][0]["to"] = json!("type.other");
+            }
+            compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&source).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap()
+        });
+        let (mut active, reader) = catalog_fixture_active(&packs, "identity-conflicts");
+        for shard in &mut Arc::get_mut(&mut active).unwrap().shards {
+            if shard.manifest.language == "rust" {
+                Arc::get_mut(shard).unwrap().decoded = None;
+            }
+        }
+        (active, reader)
+    }
+
+    fn statement_counts(
+        reader: &crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
+    ) -> (
+        Arc<Mutex<Vec<String>>>,
+        brokk_bifrost_core::cache_db::sql_profile::ListenerGuard,
+    ) {
+        let sql = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&sql);
+        let guard = attach_listener(
+            &reader.connection.lock().unwrap(),
+            Arc::new(move |event: ListenerEvent<'_>| {
+                if let ListenerEvent::Statement {
+                    sql: Some(text), ..
+                } = event
+                {
+                    sink.lock().unwrap().push(text.to_owned());
+                }
+            }),
+        );
+        (sql, guard)
+    }
+
+    fn count(sql: &Mutex<Vec<String>>, statement: &str) -> usize {
+        sql.lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.as_str() == statement)
+            .count()
+    }
+
+    #[test]
+    fn identity_conflict_marking_by_set_reads_equals_the_per_id_reads() {
+        let _languages = neutral_catalog_languages();
+        let (active, reader) = identity_conflict_active();
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Rust)));
+        let stored = row_entry_points::RowOverlay::new(
+            &analyzer,
+            &active,
+            Vec::new(),
+            Vec::new(),
+            None,
+            &[],
+        );
+        // The stored symbols keep the provenance the row reader gave them, as
+        // in the overlay build, so the stored contributors of their IDs match
+        // them and drive their flags.
+        let mut symbols = stored.symbols_with_id_reference("type.widget");
+        assert!(
+            symbols.iter().any(|s| s.language == "rust"
+                && s.kind == SemanticModelSymbolKind::Method
+                && !s.provenance.ambiguous),
+            "the stored Rust member is unambiguous until the identity rule: {symbols:?}"
+        );
+        let rust_owner = symbols
+            .iter()
+            .find(|s| s.language == "rust" && s.kind == SemanticModelSymbolKind::Class)
+            .expect("the Rust owner is stored")
+            .clone();
+        // A generated symbol shares the ID of the stored Python one, as the
+        // generated facts of a build do. Its realm is not Rust, so only the
+        // stored Rust contributors can flip the Rust symbols.
+        let mut generated = symbols
+            .iter()
+            .find(|s| s.language == "python")
+            .expect("the Python owner is stored")
+            .clone();
+        generated.provenance.rule_id = Some("fixture-rule".into());
+        generated.provenance.pack_digest = "generated".into();
+        generated.provenance.ambiguous = false;
+        let overlay = row_entry_points::RowOverlay::new(
+            &analyzer,
+            &active,
+            vec![generated.clone()],
+            Vec::new(),
+            None,
+            &[],
+        );
+        symbols.push(generated);
+        // A symbol of the decoded Python pack: its ID is stored too, but its
+        // provenance is not a stored one, so no stored record matches it.
+        let mut decoded = rust_owner.clone();
+        decoded.language = "python".into();
+        decoded.provenance.pack_digest = "decoded".into();
+        decoded.provenance.ambiguous = false;
+        symbols.push(decoded);
+        // IDs no row declares, in both a row language and a decoded one.
+        for index in 0..10 {
+            let mut absent = rust_owner.clone();
+            absent.id = format!("absent.{index}");
+            absent.provenance.pack_digest = "absent".into();
+            absent.provenance.ambiguous = false;
+            if index % 2 == 1 {
+                absent.language = "python".into();
+            }
+            symbols.push(absent);
+        }
+        let distinct = symbols
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+        assert!(distinct >= 11, "{distinct} distinct IDs");
+
+        let (sql, trace) = statement_counts(&reader);
+        let mut expected = symbols.clone();
+        overlay.mark_identity_conflicts_reference(&mut expected);
+        // The reference reads each ID independently, hydrating contracts first.
+        assert!(count(&sql, questions::TYPES_BY_IDS) >= distinct);
+        assert!(count(&sql, questions::MEMBERS_BY_IDS) >= distinct);
+        drop(trace);
+        assert!(
+            expected.iter().any(|s| s.provenance.ambiguous)
+                && expected.iter().any(|s| !s.provenance.ambiguous),
+            "the fixture must exercise both outcomes"
+        );
+        // The stored Rust members carry the provenance the row reader gave
+        // them, so the stored contributors of the ID (the owner and the
+        // member) match them and flip their flag. Without a contributor
+        // there is no match and the flag stays as the caller had it.
+        let flipped = symbols
+            .iter()
+            .zip(&expected)
+            .filter(|(input, output)| {
+                input.language == "rust"
+                    && input.kind == SemanticModelSymbolKind::Method
+                    && input.provenance.rule_id.is_none()
+                    && !input.provenance.ambiguous
+                    && output.provenance.ambiguous
+            })
+            .count();
+        let brief = symbols
+            .iter()
+            .zip(&expected)
+            .map(|(input, output)| {
+                (
+                    input.id.as_str(),
+                    input.language.as_str(),
+                    input.kind,
+                    input.provenance.pack_id.as_str(),
+                    input.provenance.ambiguous,
+                    output.provenance.ambiguous,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(flipped >= 1, "the Rust member must flip: {brief:?}");
+        assert!(
+            expected
+                .iter()
+                .filter(|s| s.provenance.pack_digest == "decoded" || s.id.starts_with("absent."))
+                .all(|s| !s.provenance.ambiguous)
+        );
+
+        for chunk in [1, 5, distinct - 1, distinct, 256] {
+            let (sql, trace) = statement_counts(&reader);
+            let mut actual = symbols.clone();
+            overlay.mark_identity_conflicts_in_chunks(&mut actual, chunk);
+            drop(trace);
+            let flag_diff = actual
+                .iter()
+                .zip(&expected)
+                .filter(|(actual, expected)| {
+                    actual.provenance.ambiguous != expected.provenance.ambiguous
+                })
+                .map(|(actual, expected)| {
+                    (
+                        actual.id.as_str(),
+                        actual.language.as_str(),
+                        actual.kind,
+                        actual.provenance.pack_id.as_str(),
+                        actual.provenance.rule_id.as_deref(),
+                        actual.provenance.ambiguous,
+                        expected.provenance.ambiguous,
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "chunk {chunk}: {flag_diff:?}");
+            let sets = distinct.div_ceil(chunk);
+            assert_eq!(count(&sql, questions::TYPES_BY_IDS), sets, "chunk {chunk}");
+            assert_eq!(
+                count(&sql, questions::MEMBERS_BY_IDS),
+                sets,
+                "chunk {chunk}"
+            );
+            assert_eq!(count(&sql, questions::TYPES_BY_ID), 0, "chunk {chunk}");
+            assert_eq!(count(&sql, questions::MEMBERS_BY_ID), 0, "chunk {chunk}");
+        }
+
+        // Dropping the symbols of a row language first changes no other
+        // symbol's flag, so the build may retain before marking.
+        let mut marked_first = expected;
+        marked_first.retain(|s| !overlay.row_language(&s.language));
+        let mut retained_first = symbols;
+        retained_first.retain(|s| !overlay.row_language(&s.language));
+        overlay.mark_identity_conflicts(&mut retained_first);
+        assert!(!retained_first.is_empty());
+        assert_eq!(retained_first, marked_first);
+    }
+}
+
+#[test]
+fn hidden_selected_callable_binds_only_through_provider_descriptor() {
+    use crate::analyzer::resolution::{ExternalMemberIdentity, ExternalOwnerIdentity};
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_resolution_api::active_models::{
+        hierarchy_only_owners, owner_provider_members,
+    };
+
+    let _languages = neutral_catalog_languages();
+
+    let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    )))
+    .unwrap();
+    upgrade_v48_fixture(&mut source);
+    source["shards"][0]["payload"]["types"][0]["jvm_hierarchy_only"] = json!({
+        "module": "java.base", "package": "com.acme", "enclosing": [], "declaration": "type.widget"
+    });
+    let mut visible = source["shards"][0]["payload"]["types"][0].clone();
+    visible
+        .as_object_mut()
+        .unwrap()
+        .remove("jvm_hierarchy_only");
+    visible["id"] = json!("type.visible");
+    visible["name"] = json!("com.acme.Visible");
+    visible["aliases"] = json!([]);
+    visible["extension_surfaces"] = json!([]);
+    source["shards"][0]["payload"]["types"]
+        .as_array_mut()
+        .unwrap()
+        .push(visible);
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let mut module_source = source.clone();
+    module_source["shards"][0]["payload"]["types"][1]["type_kind"] = json!("module");
+    let module_pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&module_source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (module_active, _) = catalog_fixture_active(&[module_pack], "hidden-module-receiver");
+    let mut competing_source = source.clone();
+    competing_source["pack_id"] = json!("other.widget");
+    competing_source["shards"][0]["id"] = json!("declarations.other");
+    let competing_payload = &mut competing_source["shards"][0]["payload"];
+    let mut competing_type = competing_payload["types"][1].clone();
+    competing_type["id"] = json!("type.other.visible");
+    competing_payload["types"] = json!([competing_type]);
+    competing_payload["members"] = json!([]);
+    competing_payload["relations"] = json!([]);
+    let competing = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&competing_source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let mut separate_source = source.clone();
+    separate_source["shards"][0]["payload"]["types"]
+        .as_array_mut()
+        .unwrap()
+        .remove(1);
+    let separate_hidden = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&separate_source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let separate_digest = separate_hidden.manifest.semantic_sha256.clone();
+    let receiver_digest = competing.manifest.semantic_sha256.clone();
+    let (separate_active, _) = catalog_fixture_active(
+        &[separate_hidden, competing.clone()],
+        "hidden-distinct-receiver-provider",
+    );
+    let (ambiguous, _) =
+        catalog_fixture_active(&[pack.clone(), competing], "hidden-ambiguous-receiver");
+    let (decoded, reader) = catalog_fixture_active(&[pack], "hidden-selected-callable");
+    let rows = metadata_only_active(&decoded, &reader);
+    let provider = decoded.shards[0].inventory_provider_id();
+    let directory = TempDir::new().unwrap();
+    let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
+    for active in [&decoded, &rows] {
+        let overlay = SemanticModelOverlay::build(
+            &analyzer,
+            active,
+            &CancellationToken::new(),
+            u64::MAX,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let owners = hierarchy_only_owners(active, &provider, "type.widget", "java").unwrap();
+        let owner = &owners[0];
+        let members = owner_provider_members(active, owner).unwrap();
+        let member = &members[0];
+        let symbol = member_symbol(
+            &locations::CarriedSourceLocations,
+            active,
+            &owner.shard,
+            member,
+            Some(&owner.record.name),
+            false,
+        );
+        let arity = symbol
+            .structured_signature
+            .as_ref()
+            .unwrap()
+            .parameters
+            .len() as u32;
+        let key = SemanticModelCallableKey::new(
+            &symbol.language,
+            "com.acme.Visible",
+            &symbol.name,
+            symbol.has_receiver(),
+            arity,
+        );
+        let app = SemanticModelCallApplication::positional(arity);
+        let hidden_key = SemanticModelCallableKey::new(
+            &symbol.language,
+            &owner.record.name,
+            &symbol.name,
+            symbol.has_receiver(),
+            arity,
+        );
+        assert!(
+            overlay
+                .callable_for_application(hidden_key, &app)
+                .records
+                .is_empty()
+        );
+        assert!(
+            overlay
+                .callable_for_application(key, &app)
+                .records
+                .is_empty()
+        );
+        let selected = ExternalMemberIdentity {
+            owner: ExternalOwnerIdentity {
+                provider_id: provider.as_str().into(),
+                owner_fqn: owner.record.name.as_str().into(),
+            },
+            ordinal: 0,
+            hidden_owner_record_id: Some("type.widget".into()),
+            hidden_visible_lookup: Some(
+                brokk_bifrost_resolution_api::resolution::fact_source::HiddenExternalMemberLookup {
+                    receiver_owner: "com.acme.Visible".into(),
+                    receiver_record_id: "type.visible".into(),
+                    receiver_pack_digest: owner.shard.manifest.semantic_sha256.as_str().into(),
+                    member: symbol.name.as_str().into(),
+                    parameter_count: arity,
+                },
+            ),
+        };
+        let result =
+            selected_hidden_model_callable(active, &overlay, key, &selected, &app).unwrap();
+        assert_eq!(
+            result.visible_receiver_type_id.as_deref(),
+            Some("type.visible")
+        );
+        assert_ne!(
+            result.visible_receiver_type_id.as_deref(),
+            Some("type.widget")
+        );
+        // Internal classification still uses the exact hidden declaring owner.
+        assert_eq!(
+            result.matched.records[0].owner_id.as_deref(),
+            Some("type.widget")
+        );
+        assert_eq!(result.matched.records.len(), 1);
+        assert!(result.matched.unique().is_some());
+        assert_eq!(result.matched.records[0].provenance.record_id, member.id);
+        let mismatched = SemanticModelCallableKey::new(
+            &symbol.language,
+            "com.acme.Other",
+            &symbol.name,
+            symbol.has_receiver(),
+            arity,
+        );
+        assert!(
+            selected_hidden_model_callable(active, &overlay, mismatched, &selected, &app).is_none()
+        );
+        let mut missing = selected.clone();
+        missing
+            .hidden_visible_lookup
+            .as_mut()
+            .unwrap()
+            .receiver_owner = "com.acme.Missing".into();
+        let missing_key = SemanticModelCallableKey::new(
+            &symbol.language,
+            "com.acme.Missing",
+            &symbol.name,
+            true,
+            arity,
+        );
+        assert!(
+            selected_hidden_model_callable(active, &overlay, missing_key, &missing, &app).is_none()
+        );
+        let ambiguous_overlay = SemanticModelOverlay::build(
+            &analyzer,
+            &ambiguous,
+            &CancellationToken::new(),
+            u64::MAX,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        assert!(
+            selected_hidden_model_callable(&ambiguous, &ambiguous_overlay, key, &selected, &app)
+                .is_none()
+        );
+        let separate_overlay = SemanticModelOverlay::build(
+            &analyzer,
+            &separate_active,
+            &CancellationToken::new(),
+            u64::MAX,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let mut separate_selected = selected.clone();
+        let hidden_shard = separate_active
+            .shards
+            .iter()
+            .find(|shard| shard.manifest.semantic_sha256 == separate_digest)
+            .unwrap();
+        separate_selected.owner.provider_id = hidden_shard.inventory_provider_id().into();
+        let visible = separate_selected.hidden_visible_lookup.as_mut().unwrap();
+        visible.receiver_record_id = "type.other.visible".into();
+        visible.receiver_pack_digest = receiver_digest.as_str().into();
+        let separate_result = selected_hidden_model_callable(
+            &separate_active,
+            &separate_overlay,
+            key,
+            &separate_selected,
+            &app,
+        )
+        .unwrap();
+        assert_eq!(
+            separate_result.visible_receiver_type_id.as_deref(),
+            Some("type.other.visible")
+        );
+        let module_overlay = SemanticModelOverlay::build(
+            &analyzer,
+            &module_active,
+            &CancellationToken::new(),
+            u64::MAX,
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let mut module_selected = selected.clone();
+        module_selected.owner.provider_id = module_active.shards[0].inventory_provider_id().into();
+        module_selected
+            .hidden_visible_lookup
+            .as_mut()
+            .unwrap()
+            .receiver_pack_digest = module_active.shards[0]
+            .manifest
+            .semantic_sha256
+            .as_str()
+            .into();
+        assert!(
+            selected_hidden_model_callable(
+                &module_active,
+                &module_overlay,
+                key,
+                &module_selected,
+                &app
+            )
+            .is_none()
+        );
+        // The visible FQN exists, but it is not the provider/record the root proof selected.
+        let mut wrong_root = selected.clone();
+        wrong_root
+            .hidden_visible_lookup
+            .as_mut()
+            .unwrap()
+            .receiver_pack_digest = "different-provider".into();
+        assert!(selected_hidden_model_callable(active, &overlay, key, &wrong_root, &app).is_none());
+        let mut wrong_root = selected.clone();
+        wrong_root
+            .hidden_visible_lookup
+            .as_mut()
+            .unwrap()
+            .receiver_record_id = "different-record".into();
+        assert!(selected_hidden_model_callable(active, &overlay, key, &wrong_root, &app).is_none());
+        let mut wrong = selected.clone();
+        wrong.owner.provider_id = "wrong-provider".into();
+        assert!(selected_hidden_model_callable(active, &overlay, key, &wrong, &app).is_none());
+        wrong = selected.clone();
+        wrong.ordinal = 999;
+        assert!(selected_hidden_model_callable(active, &overlay, key, &wrong, &app).is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn public_ancestry_reports_redacted_jvm_hierarchy_for_all_jvm_languages() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_resolution_api::active_models::provider_hierarchy_owners;
+
+    let _languages = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+        Language::Java,
+        Language::Kotlin,
+        Language::Scala,
+    ]);
+    for language in ["java", "kotlin", "scala"] {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        upgrade_v48_fixture(&mut source);
+        source["language"] = json!(language);
+        let payload = &mut source["shards"][0]["payload"];
+        let mut hidden = payload["types"][0].clone();
+        hidden["id"] = json!("type.hidden");
+        hidden["name"] = json!("example.Hidden");
+        hidden["visibility"] = json!("private");
+        hidden["aliases"] = json!([]);
+        hidden["hierarchy"] = json!([]);
+        hidden["jvm_hierarchy_only"] =
+            json!({"module":null,"package":"example","enclosing":[],"declaration":"type.hidden"});
+        let mut child = payload["types"][0].clone();
+        child["id"] = json!("type.child");
+        child["name"] = json!("example.Child");
+        child["aliases"] = json!([]);
+        child["hierarchy"] = json!([
+            {"hierarchy_kind":"extends", "target":{"kind":"named", "name":"example.Hidden"}},
+            {"hierarchy_kind":"implements", "target":{"kind":"named", "name":"example.Generic", "arguments":[{"kind":"named", "name":"example.Hidden"}]}}
+        ]);
+        child["callable_surface_complete"] = json!(true);
+        child["jvm_inventory"] = json!({"callables_complete":true,"values_complete":true,"types_complete":true,"supertypes_complete":true,"supertypes":child["hierarchy"].clone(),"nested_types":[],"additional_members":[]});
+        let mut clean = child.clone();
+        clean["id"] = json!("type.clean");
+        clean["name"] = json!("example.Clean");
+        clean["hierarchy"] = json!([]);
+        clean["jvm_inventory"]["supertypes"] = json!([]);
+        payload["types"] = json!([hidden, child, clean]);
+        payload["members"] = json!([]);
+        payload["relations"] = json!([]);
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (decoded, reader) = catalog_fixture_active(&[pack], "public-hidden-ancestry");
+        let rows = metadata_only_active(&decoded, &reader);
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
+        for active in [&decoded, &rows] {
+            let overlay = SemanticModelOverlay::build(
+                &analyzer,
+                active,
+                &CancellationToken::new(),
+                u64::MAX,
+                &RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            let child = overlay
+                .symbols_with_id("type.child")
+                .records
+                .into_iter()
+                .next()
+                .unwrap();
+            let clean = overlay
+                .symbols_with_id("type.clean")
+                .records
+                .into_iter()
+                .next()
+                .unwrap();
+            let answer = overlay.ancestry_answer(&child);
+            assert!(
+                answer
+                    .missing
+                    .iter()
+                    .any(|reason| reason == "JVM hierarchy evidence is incomplete"),
+                "{language}: {answer:?}"
+            );
+            assert!(!format!("{answer:?}").contains("example.Hidden"));
+            assert!(matches!(
+                overlay.ancestors_of(&child).disposition,
+                SemanticModelOverlayDisposition::Open(_)
+            ));
+            assert_eq!(overlay.owner_surface(&child).gaps.iter().filter(|gap| matches!(gap, SemanticModelSurfaceGap::UnresolvedEdge(edge) if edge.defect == SemanticModelEdgeDefect::RelationsOpen)).count(), 1);
+            assert!(
+                !overlay
+                    .ancestry_answer(&clean)
+                    .missing
+                    .iter()
+                    .any(|reason| reason == "JVM hierarchy evidence is incomplete")
+            );
+            let provider = active.shards[0].inventory_provider_id();
+            let originals =
+                provider_hierarchy_owners(active, &provider, "type.child", "java").unwrap();
+            assert_eq!(originals[0].record.hierarchy.len(), 2);
+        }
+    }
+}
+
+// Fixture is the three summary shard from #14055's rust-std-sync-locks.json,
+// trimmed to the summary payload for this catalog projection regression.
+#[test]
+fn lock_acquire_catalog_questions_ignore_unrelated_summaries() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use crate::analyzer::store::model_catalog::ActivationCatalogReader;
+    use brokk_bifrost_resolution_api::active_models::FamilyPresence;
+    use brokk_bifrost_store_api::model_catalog::{
+        CatalogParam, CatalogReadError, CatalogRowError, CatalogRowReader, OwnedCatalogRows,
+    };
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountReader {
+        inner: Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
+        counts: Arc<Mutex<Vec<(AtomicBool, AtomicUsize)>>>,
+    }
+    impl CatalogRowReader for CountReader {
+        fn row_error(&self, op: &'static str, error: CatalogRowError) -> CatalogReadError {
+            self.inner.row_error(op, error)
+        }
+        fn owned_rows(
+            &self,
+            sql: &str,
+            params: &[(&str, CatalogParam<'_>)],
+            token: &CancellationToken,
+        ) -> Result<OwnedCatalogRows, CatalogReadError> {
+            let result = self.inner.owned_rows(sql, params, token)?;
+            self.counts.lock().unwrap().push((
+                AtomicBool::new(sql.contains("catalog_lock_acquire")),
+                AtomicUsize::new(result.rows.len()),
+            ));
+            Ok(result)
+        }
+    }
+    impl ActivationCatalogReader for CountReader {
+        fn reopen_with_shard_keys(
+            &self,
+            shards: &[brokk_bifrost_store::analyzer::store::active_models::CatalogShardRowIdentity],
+        ) -> Result<Arc<dyn ActivationCatalogReader>, CatalogError> {
+            self.inner
+                .reopen_with_shard_keys(shards.iter().copied())
+                .map(|reader| {
+                    Arc::new(Self {
+                        inner: Arc::new(reader),
+                        counts: self.counts.clone(),
+                    }) as Arc<dyn ActivationCatalogReader>
+                })
+        }
+        fn query_callable_values(
+            &self,
+            q: &crate::analyzer::semantic_model::catalog::CatalogCallableValuesQuery<'_>,
+            l: crate::analyzer::semantic_model::catalog::CatalogCallableValuesQueryLimits,
+            c: &CancellationToken,
+        ) -> Result<
+            crate::analyzer::semantic_model::catalog::CatalogCallableValuesQueryResult,
+            CatalogError,
+        > {
+            self.inner.query_callable_values(q, l, c)
+        }
+        fn read_go_source(
+            &self,
+            q: &crate::analyzer::semantic_model::catalog::CatalogGoSourceRequest<'_>,
+            l: crate::analyzer::semantic_model::catalog::CatalogGoSourceReadLimits,
+            c: &CancellationToken,
+        ) -> Result<
+            Option<crate::analyzer::semantic_model::catalog::CatalogExactGoSourceSet>,
+            CatalogError,
+        > {
+            self.inner.read_go_source(q, l, c)
+        }
+    }
+    let _languages = neutral_catalog_languages();
+    let mut expected = None;
+    for same_name in [false, true] {
+        for count in [0, 128, 1024] {
+            let mut source: Value =
+                serde_json::from_str(include_str!("fixtures/locks-13611.json")).unwrap();
+            let summaries = source["shards"][0]["payload"]["summaries"]
+                .as_array_mut()
+                .unwrap();
+            for i in 0..count {
+                let name = if same_name {
+                    "lock".to_owned()
+                } else {
+                    format!("unrelated{i}")
+                };
+                summaries.push(json!({"id":format!("unrelated.{i}"),"target":{"path":format!("unrelated/{i}.rs"),"symbol":format!("unrelated.Api{i}.{name}"),"has_receiver":true,"parameter_count":0},"completeness":"complete","ordinary_heap_unchanged":true,"transfers":[],"concurrency_effects":[]}));
+            }
+            let pack = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&source).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap();
+            let (original, reader) = catalog_fixture_active(&[pack], "lock-index-count");
+            let counts = Arc::new(Mutex::new(Vec::new()));
+            let active = metadata_only_active_with_reader(
+                &original,
+                Arc::new(CountReader {
+                    inner: Arc::new(reader),
+                    counts: counts.clone(),
+                }),
+            );
+            counts.lock().unwrap().clear();
+            assert!(matches!(
+                active.lock_acquire_presence("rust"),
+                FamilyPresence::Present
+            ));
+            let q1 = std::mem::take(&mut *counts.lock().unwrap());
+            let result = active.lock_acquire_families("rust", "lock", true);
+            assert!(result.jvm_open.is_none());
+            assert!(!result.rows.is_empty());
+            let q3 = std::mem::take(&mut *counts.lock().unwrap());
+            let actual = (
+                q1.len(),
+                q1.iter()
+                    .map(|row| row.1.load(Ordering::Relaxed))
+                    .sum::<usize>(),
+                q3.len(),
+                q3.iter()
+                    .map(|row| row.1.load(Ordering::Relaxed))
+                    .sum::<usize>(),
+            );
+            eprintln!("lock counts same_name={same_name} unrelated={count}: {actual:?}");
+            assert_eq!(*expected.get_or_insert(actual), actual);
+            let matched = active.procedure_summaries_for_member(
+                crate::analyzer::semantic_model::ProcedureSummaryMemberKey::new(
+                    "rust",
+                    "std.sync.Mutex",
+                    "lock",
+                    true,
+                    0,
+                ),
+            );
+            assert!(!matched.records.is_empty());
+            let ordinary = std::mem::take(&mut *counts.lock().unwrap());
+            assert_eq!(
+                ordinary.len(),
+                2,
+                "existing exact family question statement count"
+            );
+            assert!(
+                ordinary
+                    .iter()
+                    .all(|(is_lock_sql, _)| !is_lock_sql.load(Ordering::Relaxed)),
+                "non-lock question issued projection SQL"
+            );
+        }
+    }
+}
+
+#[test]
+fn uncovered_read_only_lock_index_is_open() {
+    use crate::analyzer::semantic_model::catalog::{
+        CatalogOpenMode, DurablePackSource, DurablePackSourceKind,
+    };
+    use crate::analyzer::semantic_model::runtime::{
+        SemanticModelActivationRequest, SemanticModelResolutionOutcome,
+        resolve_active_semantic_models,
+    };
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_resolution_api::active_models::FamilyPresence;
+    let _languages = neutral_catalog_languages();
+    let pack = compile_source(
+        SourceFormat::Json,
+        include_bytes!("fixtures/locks-13611.json"),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+    catalog
+        .install(
+            &pack,
+            &DurablePackSource {
+                kind: DurablePackSourceKind::Installed,
+                source_id: "lock-open".into(),
+            },
+        )
+        .unwrap();
+    let database = Connection::open(catalog.root().join("catalog.db")).unwrap();
+    // Recreate a v32 catalog with semantic rows already indexed, then upgrade
+    // the schema without running any lock backfill.
+    database.execute_batch("DROP INDEX catalog_declaration_names_ascii_folded; DROP TABLE catalog_activation_prepared; DROP TABLE catalog_activation_publication; DROP TABLE catalog_lock_acquire_members; DROP TABLE catalog_lock_acquire_indexed_shards; PRAGMA user_version=32;").unwrap();
+    drop(database);
+    drop(
+        brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::db::open(
+            catalog.root(),
+            CatalogOpenMode::ReadWrite,
+        )
+        .unwrap(),
+    );
+    let read_only = SemanticPackCatalog::open(
+        catalog.root(),
+        CatalogOpenMode::ReadOnly,
+        CatalogOptions::default(),
+    )
+    .unwrap();
+    let request = SemanticModelActivationRequest {
+        release_selection: Default::default(),
+        host_activation: crate::analyzer::semantic_model::HostActivationContext::library_none(),
+        bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+        approximate_standard_libraries: Vec::new(),
+        evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
+            language: "rust".into(),
+            ecosystem: "cargo".into(),
+            package: None,
+            module: None,
+            toolchain: None,
+            target: None,
+            configuration: Some("test.rust-std-sync-locks".into()),
+            production_input_digest: None,
+            verified_raw_artifacts: Vec::new(),
+        }],
+        controls: Vec::new(),
+        limits: Default::default(),
+    };
+    let rows =
+        match resolve_active_semantic_models(&read_only, &request, &CancellationToken::default()) {
+            SemanticModelResolutionOutcome::Ready(rows) => rows,
+            other => panic!("read-only catalog activation failed: {other:?}"),
+        };
+    assert_eq!(rows.shards().len(), 1);
+    assert!(rows.shards()[0].decoded.is_none());
+    let summaries = rows.procedure_summaries_for_member(
+        crate::analyzer::semantic_model::ProcedureSummaryMemberKey::new(
+            "rust",
+            "std.sync.Mutex",
+            "lock",
+            true,
+            0,
+        ),
+    );
+    assert!(!summaries.records.is_empty());
+    let FamilyPresence::Open(open) = rows.lock_acquire_presence("rust") else {
+        panic!("missing lock index must keep presence open");
+    };
+    assert!(open.is_index_unavailable() && open.covers("rust"));
+    let families = rows.lock_acquire_families("rust", "lock", true);
+    assert!(families.rows.is_empty());
+    assert!(
+        families
+            .open_for_language("rust")
+            .is_some_and(|reason| reason.is_index_unavailable())
+    );
+}
+
+#[test]
+fn lock_summary_without_family_identity_is_open() {
+    use crate::analyzer::semantic_model::runtime::FamilyOpen;
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use crate::analyzer::store::model_catalog::ActivationCatalogReader;
+    use brokk_bifrost_resolution_api::active_models::FamilyPresence;
+    use brokk_bifrost_store_api::model_catalog::{
+        CatalogParam, CatalogReadError, CatalogRowError, CatalogRowReader, OwnedCatalogRows,
+    };
+
+    struct FailedLockReader(
+        Arc<crate::analyzer::semantic_model::catalog::CatalogRuntimeSourceReader>,
+    );
+    impl CatalogRowReader for FailedLockReader {
+        fn row_error(&self, op: &'static str, error: CatalogRowError) -> CatalogReadError {
+            self.0.row_error(op, error)
+        }
+        fn owned_rows(
+            &self,
+            sql: &str,
+            _params: &[(&str, CatalogParam<'_>)],
+            _token: &CancellationToken,
+        ) -> Result<OwnedCatalogRows, CatalogReadError> {
+            assert_eq!(sql, questions::LOCK_ACQUIRE_PRESENCE);
+            Err(CatalogError::sqlite(
+                "test lock reader failure",
+                rusqlite::Error::QueryReturnedNoRows,
+            )
+            .into())
+        }
+    }
+    impl ActivationCatalogReader for FailedLockReader {
+        fn reopen_with_shard_keys(
+            &self,
+            shards: &[brokk_bifrost_store::analyzer::store::active_models::CatalogShardRowIdentity],
+        ) -> Result<Arc<dyn ActivationCatalogReader>, CatalogError> {
+            self.0
+                .reopen_with_shard_keys(shards.iter().copied())
+                .map(|reader| Arc::new(Self(Arc::new(reader))) as Arc<dyn ActivationCatalogReader>)
+        }
+        fn query_callable_values(
+            &self,
+            q: &crate::analyzer::semantic_model::catalog::CatalogCallableValuesQuery<'_>,
+            l: crate::analyzer::semantic_model::catalog::CatalogCallableValuesQueryLimits,
+            c: &CancellationToken,
+        ) -> Result<
+            crate::analyzer::semantic_model::catalog::CatalogCallableValuesQueryResult,
+            CatalogError,
+        > {
+            self.0.query_callable_values(q, l, c)
+        }
+        fn read_go_source(
+            &self,
+            q: &crate::analyzer::semantic_model::catalog::CatalogGoSourceRequest<'_>,
+            l: crate::analyzer::semantic_model::catalog::CatalogGoSourceReadLimits,
+            c: &CancellationToken,
+        ) -> Result<
+            Option<crate::analyzer::semantic_model::catalog::CatalogExactGoSourceSet>,
+            CatalogError,
+        > {
+            self.0.read_go_source(q, l, c)
+        }
+    }
+    let _languages = neutral_catalog_languages();
+    let mut source: Value =
+        serde_json::from_str(include_str!("fixtures/locks-13611.json")).unwrap();
+    // Valid acquisition summaries precede and follow the malformed one.
+    source["shards"][0]["payload"]["summaries"][1]["target"]["symbol"] = json!("(");
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (original, reader) = catalog_fixture_active(&[pack], "lock-missing-identity");
+    // Decoded malformed content has a distinct, realm-scoped content cause.
+    let FamilyPresence::Open(decoded_open) = original.lock_acquire_presence("rust") else {
+        panic!("malformed decoded summary must be open")
+    };
+    assert_eq!(
+        decoded_open.reason,
+        "lock-acquire family identity unavailable"
+    );
+    assert!(!decoded_open.is_execution_dependent());
+    assert!(!decoded_open.is_index_unavailable());
+    assert!(decoded_open.covers("rust"));
+    assert!(!decoded_open.covers("python"));
+    assert!(matches!(
+        original.lock_acquire_presence("python"),
+        FamilyPresence::Absent
+    ));
+    // A row-backed unmarked shard cannot distinguish malformed content from
+    // unavailable indexing, so it reports the scoped index-coverage gap.
+    let active = metadata_only_active(&original, &reader);
+    let FamilyPresence::Open(index_open) = active.lock_acquire_presence("rust") else {
+        panic!("unindexed summary must be open")
+    };
+    assert_eq!(index_open.reason, "lock-acquire index unavailable");
+    assert!(index_open.is_execution_dependent());
+    assert!(index_open.is_index_unavailable());
+    assert!(index_open.covers("rust"));
+    assert!(!index_open.covers("python"));
+    assert!(matches!(
+        active.lock_acquire_presence("python"),
+        FamilyPresence::Absent
+    ));
+    let families = active.lock_acquire_families("rust", "lock", true);
+    assert_eq!(families.open_for_language("rust"), Some(index_open));
+    assert_eq!(families.open_for_language("python"), None);
+    // Both paths are open and contribute no families from this shard. Their
+    // causes may differ: a missing index cannot distinguish malformed content
+    // from a transient index failure, so the row-backed cause is conservative.
+    for member in ["lock", "read", "write"] {
+        let decoded = original.lock_acquire_families("rust", member, true);
+        let indexed = active.lock_acquire_families("rust", member, true);
+        assert_eq!(decoded.rows, indexed.rows);
+        assert!(decoded.rows.is_empty());
+        assert!(decoded.open_for_language("rust").is_some());
+        assert!(indexed.open_for_language("rust").is_some());
+    }
+    let other = active.lock_acquire_families("python", "lock", true);
+    assert!(other.rows.is_empty());
+    assert_eq!(other.open_for_language("python"), None);
+    let failed = metadata_only_active_with_reader(
+        &original,
+        Arc::new(FailedLockReader(Arc::new(reader.clone()))),
+    );
+    let FamilyPresence::Open(read_failure) = failed.lock_acquire_presence("rust") else {
+        panic!("reader failure must leave lock presence open");
+    };
+    assert_eq!(read_failure.reason, "lock-acquire catalog read failed");
+    assert!(read_failure.is_execution_dependent());
+    assert!(!read_failure.is_cancellation() && !read_failure.is_index_unavailable());
+    assert_eq!(index_open.merge(read_failure), read_failure);
+    assert_eq!(read_failure.merge(index_open), read_failure);
+    let cancelled = FamilyOpen::jvm_cancelled();
+    assert_eq!(index_open.merge(cancelled), cancelled);
+    assert_eq!(cancelled.merge(index_open), cancelled);
+    let custom = brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen::content_for_realm("custom gap", "custom-realm");
+    assert!(custom.covers("custom-realm"));
+    assert!(!custom.covers("rust"));
+    assert!(!custom.is_execution_dependent());
+    let custom_index = brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen::index_unavailable("custom index unavailable", "custom-realm");
+    assert!(custom_index.is_index_unavailable() && custom_index.covers("custom-realm"));
+    assert!(!custom_index.covers("rust") && custom_index.is_execution_dependent());
+    let jvm = brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen::content_for_realm("JVM gap", "java");
+    assert!(jvm.covers("java") && jvm.covers("kotlin") && jvm.covers("scala") && jvm.covers("jvm"));
+    assert!(!jvm.covers("rust"));
+}
+
+#[cfg(test)]
+pub(crate) fn assert_uncovered_lock_questions_open(
+    catalog: &SemanticPackCatalog,
+    pack: &CompiledSemanticModelPack,
+) {
+    use brokk_bifrost_resolution_api::active_models::FamilyPresence;
+    let validated = validate_pack(pack, &DecodeLimits::default()).unwrap();
+    let mut shards = fixture_shards(pack, validated.shards, "lock-uncovered");
+    for shard in &mut shards {
+        Arc::get_mut(&mut shard.metadata).unwrap().source_kind = CatalogPackSourceKind::Installed;
+    }
+    let (reader, identities) = catalog
+        .runtime_source_reader_with_shard_keys(shards.iter().map(|s| {
+            (
+                s.manifest.content_sha256.as_str(),
+                s.descriptor.shard_id.as_str(),
+                s.source_kind,
+            )
+        }))
+        .unwrap();
+    for (shard, identity) in shards.iter_mut().zip(identities) {
+        Arc::get_mut(&mut shard.metadata).unwrap().row_store = Some(identity);
+    }
+    let original = active(shards);
+    let rows = metadata_only_active(&original, &reader);
+    assert!(matches!(
+        rows.lock_acquire_presence("rust"),
+        FamilyPresence::Open(_)
+    ));
+    assert!(
+        rows.lock_acquire_families("rust", "lock", true)
+            .jvm_open
+            .is_some()
+    );
+}
+
+#[test]
+fn unmarked_declaration_shard_does_not_open_lock_questions() {
+    use crate::analyzer::semantic_model::catalog::{
+        CatalogOpenMode, DurablePackSource, DurablePackSourceKind,
+    };
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    use brokk_bifrost_resolution_api::active_models::FamilyPresence;
+    let _languages = neutral_catalog_languages();
+    let lock_pack = compile_source(
+        SourceFormat::Json,
+        include_bytes!("fixtures/locks-13611.json"),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let mut source: Value = serde_json::from_slice(include_bytes!(
+        "../../../../testdata/semantic-model-packs/declarations-v1.json"
+    ))
+    .unwrap();
+    source["language"] = json!("rust");
+    let declaration_pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+    let mut shards = Vec::new();
+    for pack in [&lock_pack, &declaration_pack] {
+        catalog
+            .install(
+                pack,
+                &DurablePackSource {
+                    kind: DurablePackSourceKind::Installed,
+                    source_id: "lock-declarations".into(),
+                },
+            )
+            .unwrap();
+        shards.extend(fixture_shards(
+            pack,
+            validate_pack(pack, &DecodeLimits::default())
+                .unwrap()
+                .shards,
+            "lock-declarations",
+        ));
+    }
+    let database = Connection::open(catalog.root().join("catalog.db")).unwrap();
+    database.execute("DELETE FROM catalog_lock_acquire_indexed_shards WHERE shard_key IN (SELECT shard_key FROM catalog_semantic_rows_indexed_shards WHERE manifest_digest=?1)", [&declaration_pack.manifest.content_sha256]).unwrap();
+    drop(database);
+    let read_only = SemanticPackCatalog::open(
+        catalog.root(),
+        CatalogOpenMode::ReadOnly,
+        CatalogOptions::default(),
+    )
+    .unwrap();
+    for shard in &mut shards {
+        Arc::get_mut(&mut shard.metadata).unwrap().source_kind = CatalogPackSourceKind::Installed;
+    }
+    let (reader, identities) = read_only
+        .runtime_source_reader_with_shard_keys(shards.iter().map(|s| {
+            (
+                s.manifest.content_sha256.as_str(),
+                s.descriptor.shard_id.as_str(),
+                s.source_kind,
+            )
+        }))
+        .unwrap();
+    for (shard, identity) in shards.iter_mut().zip(identities) {
+        Arc::get_mut(&mut shard.metadata).unwrap().row_store = Some(identity);
+    }
+    let original = active(shards);
+    let rows = metadata_only_active(&original, &reader);
+    assert!(matches!(
+        rows.lock_acquire_presence("rust"),
+        FamilyPresence::Present
+    ));
+    let families = rows.lock_acquire_families("rust", "lock", true);
+    assert!(families.jvm_open.is_none());
+    assert!(!families.rows.is_empty());
+}
+
+#[test]
+fn empty_activation_with_rejected_jvm_owner_keeps_lock_questions_open() {
+    use brokk_bifrost_resolution_api::active_models::FamilyPresence;
+    use brokk_bifrost_resolution_api::model_catalog::{
+        RefusingRowReaderSource, RequestRowReaderSource,
+    };
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen;
+    let mut models = active(Vec::new());
+    assert!(matches!(
+        models.lock_acquire_presence("java"),
+        FamilyPresence::Absent
+    ));
+    let reason = FamilyOpen::jvm_stale_membership("test rejected JVM selection");
+    let source: Arc<dyn RequestRowReaderSource> = Arc::new(RefusingRowReaderSource { reason });
+    models.install_request_source(Some(source)).unwrap();
+    assert!(
+        matches!(models.lock_acquire_presence("java"), FamilyPresence::Open(open) if open == reason)
+    );
+    let families = models.lock_acquire_families("java", "lock", true);
+    assert!(families.rows.is_empty());
+    assert_eq!(families.open_for_language("java"), Some(reason));
+}
+
+#[cfg(test)]
+pub(crate) fn assert_covered_lock_questions_present(
+    catalog: &SemanticPackCatalog,
+    pack: &CompiledSemanticModelPack,
+) {
+    use brokk_bifrost_resolution_api::active_models::FamilyPresence;
+    let validated = validate_pack(pack, &DecodeLimits::default()).unwrap();
+    let mut shards = fixture_shards(pack, validated.shards, "lock-reindexed");
+    for shard in &mut shards {
+        Arc::get_mut(&mut shard.metadata).unwrap().source_kind = CatalogPackSourceKind::Installed;
+    }
+    let (reader, identities) = catalog
+        .runtime_source_reader_with_shard_keys(shards.iter().map(|s| {
+            (
+                s.manifest.content_sha256.as_str(),
+                s.descriptor.shard_id.as_str(),
+                s.source_kind,
+            )
+        }))
+        .unwrap();
+    for (shard, identity) in shards.iter_mut().zip(identities) {
+        Arc::get_mut(&mut shard.metadata).unwrap().row_store = Some(identity);
+    }
+    let original = active(shards);
+    let rows = metadata_only_active(&original, &reader);
+    assert!(matches!(
+        rows.lock_acquire_presence("rust"),
+        FamilyPresence::Present
+    ));
+    let families = rows.lock_acquire_families("rust", "lock", true);
+    assert!(families.jvm_open.is_none());
+    assert!(!families.rows.is_empty());
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16490: published runtime bases disagreed with joined sidecar coordinates when the representative abstained"
+)]
+fn joined_runtime_bases_publication_matches_sidecar_coordinates() {
+    let _languages = neutral_catalog_languages();
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    for empty in [false, true] {
+        for reverse in [false, true] {
+            let bases = if empty {
+                json!([])
+            } else {
+                json!([{"kind":"named","name":"builtins.object"}])
+            };
+            let mut packs = [true, false].map(|representative| {
+                let mut source: Value = serde_json::from_slice(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"),"/testdata/semantic-model-packs/declarations-v1.json"))).unwrap();
+                source["schema_version"] = json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+                source["pack_id"] = json!(if representative {"fixture.python.runtime-representative"} else {"fixture.python.runtime-claim"});
+                source["language"] = json!("python"); source["ecosystem"] = json!("pypi");
+                source["compatibility"] = json!({}); source["shards"][0]["activation"] = json!([{}]);
+                let mut owner = json!({"id":"type.shared","name":"example.Shared","type_kind":"class","visibility":"public",
+                    "locator":{"kind":"artifact","path":"shared.pyi","symbol":"example.Shared"}});
+                if representative { owner["aliases"] = json!(["example.SharedAlias"]); } else {owner["runtime_bases"] = bases.clone();}
+                source["shards"][0]["payload"] = json!({"kind":"declaration_facts","types":[owner],"members":[]});
+                compile_source(SourceFormat::Json,&serde_json::to_vec(&source).unwrap(),&CompilerOptions::default()).unwrap()
+            });
+            if reverse {
+                packs.reverse();
+            }
+            let (active, _reader) = catalog_fixture_active(&packs, "runtime-base-sidecar");
+            let directory = TempDir::new().unwrap();
+            let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(
+                directory.path(),
+                Language::Python,
+            )));
+            let reads = composition::RowCompositionReads::new(&active, &[], &[]);
+            let group = reads
+                .compose_group(
+                    &analyzer,
+                    &composition::CompositionGroupKey {
+                        language: "python".into(),
+                        module_namespace: false,
+                        identity: "example.Shared".into(),
+                    },
+                )
+                .unwrap();
+            let [owner] = group.symbols.as_slice() else {
+                panic!("one joined owner: {:#?}", group.symbols)
+            };
+            assert_eq!(
+                owner.provenance.pack_id,
+                "fixture.python.runtime-representative"
+            );
+            assert_eq!(owner.semantic_contributors.len(), 1);
+            assert_eq!(
+                owner.semantic_contributors[0].pack_id,
+                "fixture.python.runtime-claim"
+            );
+            let expected: Vec<TypeRef> = serde_json::from_value(bases.clone()).unwrap();
+            assert_eq!(
+                owner.python_runtime_bases,
+                Some(expected.clone()),
+                "{owner:#?}"
+            );
+            let sidecar = group
+                .sidecar
+                .iter()
+                .find_map(|entry| {
+                    if let composition::GroupSidecar::JoinedOwner(owner) = entry {
+                        Some(owner)
+                    } else {
+                        None
+                    }
+                })
+                .expect("the join path must publish a sidecar");
+            assert_eq!(sidecar.symbol_index, 0);
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17764: unrelated provider reusing a pack-local ID leaked through the raw-ID fallback"
+)]
+fn contributed_collection_flows_match_catalog_rows() {
+    use super::test_support::{class, overlay};
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    let _languages = neutral_catalog_languages();
+    for (count, disagree, standalone, representative_only, partial) in [
+        (3, false, false, false, false),
+        (3, true, false, false, false),
+        (2, true, false, false, false),
+        (4, false, true, false, false),
+        (4, true, true, false, false),
+        (3, false, false, true, false),
+        (3, false, false, false, true),
+    ] {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        source["schema_version"] =
+            json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+        source["language"] = json!("java");
+        source["ecosystem"] = json!("maven");
+        source["compatibility"] = json!({});
+        source["shards"][0]["activation"] = json!([{}]);
+        source["shards"][0]["payload"] = json!({"kind":"declaration_facts", "types": (["type.item", "type.handle", "type.key", "type.value"].iter().map(|id| json!({"id":id,"name":format!("pkg.{id}"),"type_kind":"class","visibility":"public","locator":{"kind":"artifact","path":"item.pyi","symbol":id}})).collect::<Vec<_>>()), "members":[
+            {"id":"member.item","owner":"type.item","name":"run","member_kind":"method","visibility":"public","callable_family_complete":true,"signature":{"parameters":[],"returns":{"kind":"declared","id":"type.handle"}},"receiver":{"pointer":false},"locator":{"kind":"artifact","path":"item.pyi","symbol":"pkg.Item.run"}},
+            {"id":"member.next","owner":"type.handle","name":"next","member_kind":"method","visibility":"public","callable_family_complete":true,"signature":{"parameters":[],"returns":{"kind":"tuple","elements":[{"kind":"by_ref","element":{"kind":"declared","id":"type.key"}},{"kind":"by_ref","element":{"kind":"declared","id":"type.value"}}]}},"receiver":{"pointer":false},"locator":{"kind":"artifact","path":"item.pyi","symbol":"pkg.Item.next"}}], "relations":[]});
+        let mut deferred: Value = serde_json::from_slice(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../bifrost-semantic-model/src/analyzer/semantic_model/csmi/profiles/deferred-yield-shared-entry.json"))).unwrap();
+        let mut pending = vec![&mut deferred];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::String(text) => match text.as_str() {
+                    "iter" => *text = "member.item".into(),
+                    "next" => *text = "member.next".into(),
+                    "Iter" => *text = "type.handle".into(),
+                    "Key" => *text = "type.key".into(),
+                    "Value" => *text = "type.value".into(),
+                    "Map" => *text = "type.item".into(),
+                    _ => {}
+                },
+                Value::Array(values) => pending.extend(values.iter_mut()),
+                Value::Object(values) => pending.extend(values.values_mut()),
+                _ => {}
+            }
+        }
+        let mut packs = Vec::new();
+        for i in 0..count {
+            source["completeness"] = json!(if partial && i == 1 {
+                "partial"
+            } else {
+                "complete"
+            });
+            source["shards"][0]["deferred_yields"] = json!({"yields":[{"factory":"member.item","resume":"member.next","handleType":"type.handle","payload":deferred,"coverage":"complete"}]});
+            if (representative_only && i > 0) || (standalone && disagree && i == count - 1) {
+                source["shards"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("deferred_yields");
+            } else if disagree && !standalone && i == 0 {
+                source["shards"][0]["deferred_yields"]["yields"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("coverage");
+            }
+
+            source["pack_id"] = json!(format!("fixture.flow-{i}"));
+            source["shards"][0]["collection_flows"] = json!({"flows":[{"callable":"member.item","payload":{"kind":"collection-flow","callable":"member.item","roots":[],"transfers":[],"invocations":[]},"coverage":"complete"}]});
+            if standalone && disagree && i == count - 1 {
+                source["shards"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("collection_flows");
+            } else if disagree && !standalone && i == 0 {
+                source["shards"][0]["collection_flows"]["flows"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("coverage");
+            }
+            packs.push(
+                compile_source(
+                    SourceFormat::Json,
+                    &serde_json::to_vec(&source).unwrap(),
+                    &CompilerOptions::default(),
+                )
+                .unwrap(),
+            );
+        }
+        let (active, reader) = catalog_fixture_active(&packs, "contributed-flow-parity");
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
+        let build = |active: &Arc<ResolvedActiveSemanticModels>| {
+            SemanticModelOverlay::build(
+                &analyzer,
+                active,
+                &CancellationToken::new(),
+                u64::MAX,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap()
+        };
+        let eager = build(&active);
+        let row = build(&metadata_only_active(&active, &reader));
+        let mut flows = eager.collection_flow_contracts();
+        flows.sort_by_key(|flow| flow.provenance.pack_id.clone());
+        let flow_count = if standalone && disagree {
+            count - 1
+        } else {
+            count
+        };
+        assert_eq!(flows.len(), flow_count);
+        let mut symbol = class("synthetic.joined", "java");
+        symbol.id = "member.item".into();
+        symbol.provenance = flows[0].provenance.clone();
+        symbol.semantic_contributors = flows[1..if standalone { count - 1 } else { count }]
+            .iter()
+            .map(|flow| flow.provenance.clone())
+            .collect();
+        let id = symbol.id.clone();
+        let mut symbols = vec![symbol.clone()];
+        if standalone {
+            let mut other = class("synthetic.other", "java");
+            other.id = id.clone();
+            other.provenance = flows[if flow_count == count { count - 1 } else { 0 }]
+                .provenance
+                .clone();
+            if flow_count != count {
+                other.provenance.pack_digest = "missing".into();
+            }
+            symbols.push(other);
+        }
+        let mut decoded = overlay(symbols.clone(), Vec::new());
+        let mut yields = eager.deferred_yield_contracts();
+        yields.sort_by_key(|yield_| yield_.provenance.pack_id.clone());
+        for (index, contract) in yields.iter().enumerate() {
+            decoded
+                .deferred_yields_by_scope
+                .entry((
+                    contract.factory.clone(),
+                    contract.resume.clone(),
+                    contract.handle_type.clone(),
+                ))
+                .or_default()
+                .push(index);
+        }
+        decoded.deferred_yields = yields;
+        decoded.collection_flows = flows;
+        decoded
+            .collection_flows_by_callable
+            .insert("member.item".to_owned(), (0..flow_count).collect());
+        let mut rows = overlay(symbols.clone(), Vec::new());
+        rows.row_source = row.row_source.clone();
+        let decoded_answer = decoded.collection_flows_for(&symbol);
+        let row_answer = rows.collection_flows_for(&symbol);
+        assert_eq!(format!("{decoded_answer:?}"), format!("{row_answer:?}"));
+        assert_eq!(
+            decoded_answer.disposition,
+            if disagree && !standalone {
+                SemanticModelOverlayDisposition::Conflict
+            } else {
+                SemanticModelOverlayDisposition::Unique
+            }
+        );
+        assert_eq!(
+            decoded_answer.records.len(),
+            if disagree && !standalone { count } else { 1 }
+        );
+        assert_eq!(
+            decoded.unique_complete_collection_flow(&symbol).is_some(),
+            !disagree || standalone
+        );
+        assert_eq!(
+            rows.unique_complete_collection_flow(&symbol).is_some(),
+            !disagree || standalone
+        );
+        for (decoded_yields, row_yields) in [
+            (
+                decoded.deferred_yields_for(&symbol, "member.next", "type.handle"),
+                rows.deferred_yields_for(&symbol, "member.next", "type.handle"),
+            ),
+            (
+                decoded.deferred_yields_for_factory(&symbol),
+                rows.deferred_yields_for_factory(&symbol),
+            ),
+        ] {
+            assert_eq!(format!("{decoded_yields:?}"), format!("{row_yields:?}"));
+            assert_eq!(
+                decoded_yields.disposition,
+                if (disagree && !standalone) || partial {
+                    SemanticModelOverlayDisposition::Conflict
+                } else {
+                    SemanticModelOverlayDisposition::Unique
+                }
+            );
+            assert_eq!(
+                decoded_yields.records.len(),
+                if (disagree && !standalone) || partial {
+                    count
+                } else {
+                    1
+                }
+            );
+            assert_eq!(
+                decoded_yields.records[0].provenance.pack_digest,
+                symbol.provenance.pack_digest
+            );
+        }
+        if standalone {
+            let other = &symbols[1];
+            let direct = decoded.collection_flows_for(other);
+            let row_direct = rows.collection_flows_for(other);
+            assert_eq!(format!("{direct:?}"), format!("{row_direct:?}"));
+            for (a, b) in [
+                (
+                    decoded.deferred_yields_for(other, "member.next", "type.handle"),
+                    rows.deferred_yields_for(other, "member.next", "type.handle"),
+                ),
+                (
+                    decoded.deferred_yields_for_factory(other),
+                    rows.deferred_yields_for_factory(other),
+                ),
+            ] {
+                assert_eq!(format!("{a:?}"), format!("{b:?}"));
+                assert_eq!(
+                    a.disposition,
+                    if flow_count == count {
+                        SemanticModelOverlayDisposition::Unique
+                    } else {
+                        SemanticModelOverlayDisposition::Empty
+                    }
+                );
+            }
+
+            assert_eq!(
+                direct.disposition,
+                if flow_count == count {
+                    SemanticModelOverlayDisposition::Unique
+                } else {
+                    SemanticModelOverlayDisposition::Empty
+                }
+            );
+            assert_eq!(
+                decoded.unique_complete_collection_flow(other).is_some(),
+                flow_count == count
+            );
+            assert_eq!(
+                rows.unique_complete_collection_flow(other).is_some(),
+                flow_count == count
+            );
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18377: row-backed hierarchy reported conflicting same-ID owners as unique and unambiguous"
+)]
+fn same_id_owner_contract_and_cross_kind_backing_parity() {
+    let _languages = neutral_catalog_languages();
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    let mut mismatches = Vec::new();
+    for case in 0..4 {
+        let opposite = case == 1;
+        let mut packs = [0, 1, 2].map(|i| {
+            let mut source: Value = serde_json::from_slice(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/semantic-model-packs/declarations-v1.json"))).unwrap();
+            source["schema_version"] = json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+            source["pack_id"] = json!(format!("fixture.probe.{i}"));
+            source["language"] = json!("rust"); source["ecosystem"] = json!("cargo");
+            source["compatibility"] = json!({}); source["shards"][0]["activation"] = json!([{}]);
+            let mut owner = json!({"id":if i == 2 {"type.other"} else {"type.shared"},"name":if i == 2 {"example.Other"} else {"example.Shared"},"type_kind":"class","visibility":"public", "locator":{"kind":"artifact","path":"shared.pyi","symbol":"example.Shared"}});
+            if case == 3 && i != 2 { owner["visibility"] = json!(if i == 0 {"public"} else {"private"}); }
+            if i == 0 { owner["aliases"] = json!(["example.SharedAlias"]); }
+            if i != 2 { owner["hierarchy"] = json!([{"hierarchy_kind":"extends", "target":{"kind":"named", "name":"example.Base"}}]); }
+            let mut members = vec![];
+            if i == 2 {
+                let mut member = source["shards"][0]["payload"]["members"][0].clone();
+                member["id"] = json!("type.shared"); member["owner"] = json!("type.other");
+                members.push(member);
+            }
+            source["shards"][0]["payload"] = json!({"kind":"declaration_facts","types":[owner],"members":members,"relations":[]});
+            if case == 0 && i == 1 {
+                source["shards"][0]["collection_flows"] = json!({"flows":[{"callable":"type.shared","payload":{"kind":"collection-flow","callable":"type.shared","roots":[],"transfers":[],"invocations":[]},"coverage":"complete"}]});
+            }
+            compile_source(SourceFormat::Json, &serde_json::to_vec(&source).unwrap(), &CompilerOptions::default()).unwrap()
+        });
+        if !opposite {
+            packs[2] = packs[0].clone();
+        }
+        let packs = if opposite { &packs[..] } else { &packs[..2] };
+        let (active, reader) = catalog_fixture_active(packs, "probe-18377");
+        let records = active
+            .all_type_records_with_id("type.shared")
+            .rows
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 2);
+        let signatures = records
+            .iter()
+            .map(|r| {
+                active
+                    .declaration_contract_signature(
+                        "type.shared",
+                        &composition::record_provider(r),
+                        &mut || Ok::<(), ()>(()),
+                    )
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let members = active
+            .all_member_records_with_id("type.shared")
+            .rows
+            .count();
+        assert_eq!(signatures[0] == signatures[1], case != 0);
+        assert_ne!(records[0].record, records[1].record);
+        let joins =
+            composition::same_id_owner_group_joins(&active, "type.shared", &records).unwrap();
+        assert_eq!(joins, case == 2);
+        if case == 3 {
+            let families =
+                composition::owner_declaration_families(&active, "type.shared", records.clone())
+                    .unwrap();
+            assert!(
+                families
+                    .iter()
+                    .any(|(_, matched)| matched.records.len() == 2),
+                "not ranked equal-rank distinct family: {families:?}"
+            );
+        }
+        assert_eq!(members, usize::from(opposite));
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Rust)));
+        let row_active = metadata_only_active(&active, &reader);
+        assert!(!row_active.shards.is_empty());
+        assert!(row_active.shards.iter().all(|s| s.decoded.is_none()));
+        let mut answers = Vec::new();
+        for active in [&active, &row_active] {
+            let overlay = SemanticModelOverlay::build(
+                &analyzer,
+                active,
+                &CancellationToken::new(),
+                u64::MAX,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            let answer = overlay.symbols_named("example.Shared");
+            let relations = overlay.relations_from("type.shared");
+            assert_eq!(relations.records.len(), 2, "case={case}");
+            assert_eq!(
+                relations.disposition,
+                if case == 2 {
+                    SemanticModelOverlayDisposition::Unique
+                } else {
+                    SemanticModelOverlayDisposition::Conflict
+                },
+                "case={case}"
+            );
+            assert!(
+                relations
+                    .records
+                    .iter()
+                    .all(|relation| relation.provenance.ambiguous == (case != 2)),
+                "case={case}"
+            );
+            let selected = overlay
+                .model_type_owner(
+                    "rust",
+                    &TypeRef::Named {
+                        name: "example.Shared".into(),
+                        arguments: vec![],
+                        nullable: false,
+                    },
+                    &active.model_provider_selection(),
+                    &CancellationToken::new(),
+                )
+                .unwrap();
+            if case < 2 {
+                assert_eq!(
+                    answer.disposition,
+                    SemanticModelOverlayDisposition::Conflict
+                );
+                assert_eq!(answer.records.len(), 2);
+                let ModelTypeOwnerAnswer::Ambiguous(owners) = &selected else {
+                    panic!("expected both owner providers, case={case}: {selected:?}");
+                };
+                let mut providers = owners
+                    .iter()
+                    .map(|owner| owner.provider.pack_id.as_str())
+                    .collect::<Vec<_>>();
+                providers.sort_unstable();
+                assert_eq!(providers, ["fixture.probe.0", "fixture.probe.1"]);
+            }
+            answers.push((
+                answer.disposition,
+                answer.records,
+                format!("{selected:?}"),
+                format!("{relations:?}"),
+            ));
+        }
+        if answers[0] != answers[1] {
+            mismatches.push(case);
+        }
+    }
+    assert!(mismatches.is_empty(), "divergent cases: {mismatches:?}");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16490: differing authored IDs and class identities must remain typed conflicts in either provider order"
+)]
+fn authored_owner_identity_disagreements_remain_open() {
+    let _languages = neutral_catalog_languages();
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    for case in 0..3 {
+        for reverse in [false, true] {
+            let mut packs = [0, 1].map(|i| {
+                let mut source: Value = serde_json::from_slice(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/semantic-model-packs/declarations-v1.json"))).unwrap();
+                source["schema_version"] = json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+                source["pack_id"] = json!(format!("fixture.identity.{i}"));
+                source["language"] = json!("python");
+                source["ecosystem"] = json!("pypi");
+                source["compatibility"] = json!({});
+                source["shards"][0]["activation"] = json!([{}]);
+                let mut owner = json!({"id":"type.shared", "name":"example.Shared", "type_kind":"class", "visibility":"public", "locator":{"kind":"artifact","path":"shared.pyi","symbol":"example.Shared"}});
+                if i == 1 {
+                    match case {
+                        0 => owner["id"] = json!("type.other"),
+                        1 => { owner["name"] = json!("example.Other"); owner["aliases"] = json!(["example.Shared"]); },
+                        _ => owner["type_kind"] = json!("interface"),
+                    }
+                }
+                source["shards"][0]["payload"] = json!({"kind":"declaration_facts", "types":[owner], "members":[], "relations":[]});
+                compile_source(SourceFormat::Json, &serde_json::to_vec(&source).unwrap(), &CompilerOptions::default()).unwrap()
+            });
+            if reverse {
+                packs.reverse();
+            }
+            let (active, reader) = catalog_fixture_active(&packs, "identity-disagreement");
+            let row = metadata_only_active(&active, &reader);
+            let directory = TempDir::new().unwrap();
+            let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(
+                directory.path(),
+                Language::Python,
+            )));
+            for active in [&active, &row] {
+                let overlay = SemanticModelOverlay::build(
+                    &analyzer,
+                    active,
+                    &CancellationToken::new(),
+                    u64::MAX,
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                )
+                .unwrap();
+                let answer = overlay
+                    .model_type_owner(
+                        "python",
+                        &TypeRef::Named {
+                            name: "example.Shared".into(),
+                            arguments: vec![],
+                            nullable: false,
+                        },
+                        &active.model_provider_selection(),
+                        &CancellationToken::new(),
+                    )
+                    .unwrap();
+                assert!(
+                    matches!(
+                        answer,
+                        ModelTypeOwnerAnswer::Ambiguous(_) | ModelTypeOwnerAnswer::Conflict(_)
+                    ),
+                    "case={case} reverse={reverse}: {answer:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn realm_collision_17425(
+    same_name: bool,
+    foreign: bool,
+) -> Vec<Vec<(String, String, bool, usize)>> {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    let packs: Vec<_> = (0..if foreign { 3 } else { 2 }).map(|i| {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/semantic-model-packs/declarations-v1.json"))).unwrap();
+        source["schema_version"] = json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+        let rust = i == 2;
+        source["pack_id"] = json!(format!("fixture.probe17425.{}", if rust { "a" } else if i == 0 { "b" } else { "c" }));
+        source["language"] = json!(if rust { "rust" } else { "python" });
+        source["ecosystem"] = json!(if rust { "cargo" } else { "pypi" });
+        source["compatibility"] = json!({});
+        source["shards"][0]["activation"] = json!([{}]);
+        let owner = json!({"id":"type.shared","name":if rust && !same_name { "crate::Shared" } else { "example.Shared" },"type_kind":"class","visibility":"public", "locator":{"kind":"artifact","path":"shared.pyi","symbol":"example.Shared"}});
+        source["shards"][0]["payload"] = json!({"kind":"declaration_facts","types":[owner],"members":[],"relations":[]});
+        compile_source(SourceFormat::Json, &serde_json::to_vec(&source).unwrap(), &CompilerOptions::default()).unwrap()
+    }).collect();
+    let (active, reader) = catalog_fixture_active(&packs, "probe-17425");
+    let row_active = metadata_only_active(&active, &reader);
+    let directory = TempDir::new().unwrap();
+    let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(
+        directory.path(),
+        Language::Python,
+    )));
+    [&active, &row_active]
+        .into_iter()
+        .map(|active| {
+            let overlay = SemanticModelOverlay::build(
+                &analyzer,
+                active,
+                &CancellationToken::new(),
+                u64::MAX,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            let mut answer: Vec<_> = overlay
+                .symbols_named("example.Shared")
+                .records
+                .iter()
+                .map(|s| {
+                    (
+                        s.language.clone(),
+                        s.provenance.pack_id.clone(),
+                        s.provenance.ambiguous,
+                        s.semantic_contributors.len(),
+                    )
+                })
+                .collect();
+            answer.sort();
+            answer
+        })
+        .collect()
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17425: foreign realm facts disabled an unselected Python owner join"
+)]
+fn cross_realm_distinct_fact_preserves_python_join() {
+    let _languages = neutral_catalog_languages();
+    let control = realm_collision_17425(false, false);
+    let collision = realm_collision_17425(false, true);
+    assert_eq!(control[0], control[1]);
+    assert_eq!(collision[0], control[0]);
+    assert_eq!(collision[1], control[0]);
+    assert_eq!(
+        control[0],
+        vec![("python".into(), "fixture.probe17425.b".into(), false, 1)]
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17425: identical foreign fact made mixed-backing Python owner ambiguous"
+)]
+fn cross_realm_identical_fact_preserves_python_join() {
+    let _languages = neutral_catalog_languages();
+    let collision = realm_collision_17425(true, true);
+    assert_eq!(collision[0], collision[1]);
+    assert_eq!(
+        collision[0],
+        vec![
+            ("python".into(), "fixture.probe17425.b".into(), false, 1),
+            ("rust".into(), "fixture.probe17425.a".into(), false, 0)
+        ]
+    );
+}
+
+#[test]
+fn member_publication_partitions_extracted_foreign_realm() {
+    use crate::analyzer::semantic_model::{
+        ArtifactExtraction, ArtifactExtractionKind, AuthoredSemanticModelPack, CompilerOptions,
+        compile_pack,
+    };
+    let packs: Vec<_> = (0..4).map(|i| {
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/semantic-model-packs/declarations-v1.json"))).unwrap();
+        let rust = i >= 2;
+        source["schema_version"] = json!(crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION);
+        source["pack_id"] = json!(format!("fixture.member17425.{i}"));
+        source["language"] = json!(if rust { "rust" } else { "python" });
+        source["ecosystem"] = json!(if rust { "cargo" } else { "pypi" });
+        source["compatibility"] = json!({});
+        source["shards"][0]["activation"] = json!([{}]);
+        let mut owner = source["shards"][0]["payload"]["types"][0].clone();
+        owner["id"] = json!("type.shared");
+        owner["hierarchy"] = json!([]);
+        let mut member = source["shards"][0]["payload"]["members"][0].clone();
+        member["id"] = json!("member.shared");
+        member["owner"] = json!("type.shared");
+        source["shards"][0]["payload"] = json!({"kind":"declaration_facts","types":[owner],"members":[member],"relations":[]});
+        let mut authored: AuthoredSemanticModelPack = serde_json::from_value(source).unwrap();
+        if i == 2 { authored.extraction = Some(ArtifactExtraction::single(ArtifactExtractionKind::RustdocJson, &"a".repeat(64))); }
+        compile_pack(&authored, &CompilerOptions::default()).unwrap()
+    }).collect();
+    let (active, _reader) = catalog_fixture_active(&packs, "member-17425");
+    let rows = active
+        .all_member_records_with_id("member.shared")
+        .rows
+        .collect();
+    let families = composition::MemberPublication::default()
+        .families(rows, |realm, _| Ok(realm == "python"))
+        .unwrap();
+    let python = families
+        .iter()
+        .filter(|(realm, _)| realm == "python")
+        .count();
+    let rust = families.iter().filter(|(realm, _)| realm == "rust").count();
+    assert_eq!((python, rust), (2, 1));
 }

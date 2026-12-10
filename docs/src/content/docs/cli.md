@@ -9,10 +9,6 @@ REPL. This page shows the common tasks. For every subcommand, flag, conflict
 rule, and exit status, see [CLI Reference](/reference/cli/). For environment
 variables, see [Environment Variables](/reference/environment/).
 
-The `bifrost` command does not serve the Language Server Protocol. The
-language server is the separate `bifrost-lsp` program; see
-[LSP Server](https://github.com/BrokkAi/bifrost-lsp/blob/main/docs/lsp.md).
-
 ## Run One Tool
 
 Run a single tool and print its JSON result:

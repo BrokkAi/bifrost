@@ -1,18 +1,15 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt;
+use std::collections::BTreeSet;
 
 use crate::analyzer::semantic::{
-    EvidenceCompleteness, IcfgBoundaryKind, IcfgEdgeKind, IcfgProvider, IcfgSnapshot,
-    IcfgSnapshotLimits, ProcedureHandle, ProofStatus, SemanticBudget, SemanticWork,
+    EvidenceCompleteness, IcfgEdgeKind, IcfgProvider, IcfgSnapshot, IcfgSnapshotLimits,
+    ProcedureHandle, ProofStatus, SemanticBudget, SemanticWork,
 };
 use crate::dataflow::{
-    BackwardDistributiveDataflowProblem, BackwardSnapshotDataflowError,
-    BackwardSnapshotDataflowResult, BackwardSnapshotDemand, BackwardSnapshotProblem,
+    BackwardDistributiveDataflowProblem, BackwardSnapshotDemand, BackwardSnapshotProblem,
     DataflowDirectionCapabilities, DataflowDirectionPlan, DataflowDirectionPlanningError,
     DataflowDirectionRequirements, DataflowEdge, DataflowOutput, DataflowRequest,
     DistributiveDataflowProblem, IcfgSolveInput, NoReusableSummaries, ReusableSummaryProvider,
-    SummaryBoundaryKind, SummaryDataflowError, SummaryDataflowResult, SummaryPointSeed,
-    SummarySolveInput, SummaryWitnessError, WitnessRetentionLimits, acquire_backward_snapshot,
+    SummaryPointSeed, SummarySolveInput, WitnessRetentionLimits, acquire_backward_snapshot,
     plan_snapshot_dataflow_direction, snapshot_node_ids_for_points,
     solve_backward_demands_on_snapshot, solve_with_reusable_end_summaries,
 };
@@ -20,474 +17,26 @@ use crate::dataflow::{
 pub(super) mod compose_labels;
 
 use super::{
-    BoundTypestateEvent, BoundTypestateInitialSeed, BoundTypestateTerminal, CompiledProtocol,
-    CoverageCandidatePhase, CoverageDecisionKind, DirectScalarSource, ProtocolEventId,
-    ProtocolEventOccurrence, ProtocolObservationPhase, ProtocolStateId, ProtocolStateKey,
-    ProtocolTerminalObservationSpec, ProtocolUncertaintyCause, ProtocolUncertaintyResolution,
-    ProtocolUnmatchedEventBehavior, TypestateBindingContext, TypestateBindingPlan,
-    TypestateBindingPlanHash, TypestateBindingQuality, TypestateEventBindingId,
-    TypestateEventCondition, TypestateObservationSite, TypestateProtocolHash, TypestateSubjectId,
-    TypestateSubjectKey, TypestateTerminalBindingId, direct_scalar_source,
+    BoundTypestateEvent, BoundTypestateTerminal, CompiledProtocol, CoverageCandidatePhase,
+    DirectScalarSource, ProtocolAnalysisMode, ProtocolEventId, ProtocolEventOccurrence,
+    ProtocolObservationPhase, ProtocolStateKey, ProtocolTerminalObservationSpec,
+    ProtocolUncertaintyCause, ProtocolUncertaintyResolution, ProtocolUnmatchedEventBehavior,
+    TypestateBindingPlan, TypestateBindingQuality, TypestateEventBindingId,
+    TypestateEventCondition, TypestateSubjectId, TypestateSubjectKey, TypestateTerminalBindingId,
+    direct_scalar_source,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum TypestateUncertainty {
-    AmbiguousDispatch = 0,
-    UnknownCall = 1,
-    ExternalCall = 2,
-    Escape = 3,
-    IncompleteAnalysis = 4,
-    UnmatchedEvent = 5,
-    ConditionalAlias = 6,
-}
+use brokk_bifrost_flow_api::typestate::fact::{coverage_arm, coverage_refuses_at_arm};
 
-pub const MAX_TYPESTATE_CALLBACK_FACTS: usize = 8_192;
-pub const MAX_TYPESTATE_CALLBACK_EXPANSIONS: usize = 65_536;
+pub use brokk_bifrost_flow_api::typestate::fact::{
+    MAX_TYPESTATE_CALLBACK_EXPANSIONS, MAX_TYPESTATE_CALLBACK_FACTS, TypestateBackwardDemand,
+    TypestateBackwardResult, TypestateBackwardSolveError, TypestateFact, TypestateFactKind,
+    TypestateFlowProblemError, TypestateSolveError, TypestateSummaryResult, TypestateUncertainty,
+    TypestateUncertaintySet, TypestateViolation,
+};
+
 const MAX_TYPESTATE_RETAINED_WITNESS_RELATIONS: usize = 65_536;
 const MAX_TYPESTATE_RETAINED_WITNESS_BYTES: usize = 64 * 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TypestateUncertaintySet(u8);
-
-impl TypestateUncertaintySet {
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    pub const fn contains(self, uncertainty: TypestateUncertainty) -> bool {
-        self.0 & (1 << uncertainty as u8) != 0
-    }
-
-    pub(super) const fn with(self, uncertainty: TypestateUncertainty) -> Self {
-        Self(self.0 | (1 << uncertainty as u8))
-    }
-
-    pub(super) const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TypestateFact(TypestateFactKind);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum TypestateFactKind {
-    Zero,
-    State {
-        plan: TypestateBindingPlanHash,
-        subject: TypestateSubjectId,
-        state: ProtocolStateId,
-        uncertainty: TypestateUncertaintySet,
-        abstained: bool,
-    },
-    Violation {
-        plan: TypestateBindingPlanHash,
-        subject: TypestateSubjectId,
-        violation: TypestateViolation,
-        uncertainty: TypestateUncertaintySet,
-        abstained: bool,
-    },
-    NonViolation {
-        plan: TypestateBindingPlanHash,
-        subject: TypestateSubjectId,
-        event_binding: TypestateEventBindingId,
-        uncertainty: TypestateUncertaintySet,
-        abstained: bool,
-    },
-    Terminal {
-        plan: TypestateBindingPlanHash,
-        subject: TypestateSubjectId,
-        terminal_binding: TypestateTerminalBindingId,
-        state: ProtocolStateId,
-        uncertainty: TypestateUncertaintySet,
-        abstained: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TypestateViolation {
-    event_binding: TypestateEventBindingId,
-    from: ProtocolStateId,
-    to: ProtocolStateId,
-}
-
-impl TypestateViolation {
-    pub const fn event_binding(self) -> TypestateEventBindingId {
-        self.event_binding
-    }
-
-    pub const fn from(self) -> ProtocolStateId {
-        self.from
-    }
-
-    pub const fn to(self) -> ProtocolStateId {
-        self.to
-    }
-}
-
-impl TypestateFact {
-    pub const fn zero() -> Self {
-        Self(TypestateFactKind::Zero)
-    }
-
-    const fn state(
-        plan: TypestateBindingPlanHash,
-        subject: TypestateSubjectId,
-        state: ProtocolStateId,
-    ) -> Self {
-        Self::summary_state(plan, subject, state, TypestateUncertaintySet(0), false)
-    }
-
-    pub(super) const fn summary_state(
-        plan: TypestateBindingPlanHash,
-        subject: TypestateSubjectId,
-        state: ProtocolStateId,
-        uncertainty: TypestateUncertaintySet,
-        abstained: bool,
-    ) -> Self {
-        Self(TypestateFactKind::State {
-            plan,
-            subject,
-            state,
-            uncertainty,
-            abstained,
-        })
-    }
-
-    pub(super) const fn summary_violation(
-        plan: TypestateBindingPlanHash,
-        subject: TypestateSubjectId,
-        event_binding: TypestateEventBindingId,
-        from: ProtocolStateId,
-        to: ProtocolStateId,
-        uncertainty: TypestateUncertaintySet,
-        abstained: bool,
-    ) -> Self {
-        Self(TypestateFactKind::Violation {
-            plan,
-            subject,
-            violation: TypestateViolation {
-                event_binding,
-                from,
-                to,
-            },
-            uncertainty,
-            abstained,
-        })
-    }
-
-    pub(super) const fn summary_non_violation(
-        plan: TypestateBindingPlanHash,
-        subject: TypestateSubjectId,
-        event_binding: TypestateEventBindingId,
-        uncertainty: TypestateUncertaintySet,
-        abstained: bool,
-    ) -> Self {
-        Self(TypestateFactKind::NonViolation {
-            plan,
-            subject,
-            event_binding,
-            uncertainty,
-            abstained,
-        })
-    }
-
-    pub(super) const fn summary_terminal(
-        plan: TypestateBindingPlanHash,
-        subject: TypestateSubjectId,
-        terminal_binding: TypestateTerminalBindingId,
-        state: ProtocolStateId,
-        uncertainty: TypestateUncertaintySet,
-        abstained: bool,
-    ) -> Self {
-        Self(TypestateFactKind::Terminal {
-            plan,
-            subject,
-            terminal_binding,
-            state,
-            uncertainty,
-            abstained,
-        })
-    }
-
-    pub const fn subject(self) -> Option<TypestateSubjectId> {
-        match self.0 {
-            TypestateFactKind::Zero => None,
-            TypestateFactKind::State { subject, .. }
-            | TypestateFactKind::Violation { subject, .. }
-            | TypestateFactKind::NonViolation { subject, .. }
-            | TypestateFactKind::Terminal { subject, .. } => Some(subject),
-        }
-    }
-
-    pub const fn binding_plan_hash(self) -> Option<TypestateBindingPlanHash> {
-        match self.0 {
-            TypestateFactKind::Zero => None,
-            TypestateFactKind::State { plan, .. }
-            | TypestateFactKind::Violation { plan, .. }
-            | TypestateFactKind::NonViolation { plan, .. }
-            | TypestateFactKind::Terminal { plan, .. } => Some(plan),
-        }
-    }
-
-    pub const fn protocol_state(self) -> Option<ProtocolStateId> {
-        match self.0 {
-            TypestateFactKind::Zero => None,
-            TypestateFactKind::State { state, .. } => Some(state),
-            TypestateFactKind::Violation { violation, .. } => Some(violation.to),
-            TypestateFactKind::NonViolation { .. } => None,
-            TypestateFactKind::Terminal { state, .. } => Some(state),
-        }
-    }
-
-    pub(crate) const fn state_observation(
-        self,
-    ) -> Option<(
-        TypestateSubjectId,
-        ProtocolStateId,
-        TypestateUncertaintySet,
-        bool,
-    )> {
-        match self.0 {
-            TypestateFactKind::State {
-                subject,
-                state,
-                uncertainty,
-                abstained,
-                ..
-            } => Some((subject, state, uncertainty, abstained)),
-            TypestateFactKind::Zero
-            | TypestateFactKind::Violation { .. }
-            | TypestateFactKind::NonViolation { .. }
-            | TypestateFactKind::Terminal { .. } => None,
-        }
-    }
-
-    pub const fn uncertainty(self) -> TypestateUncertaintySet {
-        match self.0 {
-            TypestateFactKind::Zero => TypestateUncertaintySet(0),
-            TypestateFactKind::State { uncertainty, .. }
-            | TypestateFactKind::Violation { uncertainty, .. }
-            | TypestateFactKind::NonViolation { uncertainty, .. }
-            | TypestateFactKind::Terminal { uncertainty, .. } => uncertainty,
-        }
-    }
-
-    pub const fn abstained(self) -> bool {
-        matches!(
-            self.0,
-            TypestateFactKind::State {
-                abstained: true,
-                ..
-            } | TypestateFactKind::Violation {
-                abstained: true,
-                ..
-            } | TypestateFactKind::NonViolation {
-                abstained: true,
-                ..
-            } | TypestateFactKind::Terminal {
-                abstained: true,
-                ..
-            }
-        )
-    }
-
-    /// A bound event applies only to a non-abstained state of its subject.
-    /// An abstained fact stays at the state where analysis stopped.
-    pub(crate) fn accepts_bound_event(self, subject: TypestateSubjectId) -> bool {
-        match self.0 {
-            TypestateFactKind::State {
-                subject: fact_subject,
-                abstained: false,
-                ..
-            } => fact_subject == subject,
-            TypestateFactKind::Zero
-            | TypestateFactKind::State { .. }
-            | TypestateFactKind::Violation { .. }
-            | TypestateFactKind::NonViolation { .. }
-            | TypestateFactKind::Terminal { .. } => false,
-        }
-    }
-
-    pub const fn violation(self) -> Option<TypestateViolation> {
-        match self.0 {
-            TypestateFactKind::Violation { violation, .. } => Some(violation),
-            TypestateFactKind::Zero
-            | TypestateFactKind::State { .. }
-            | TypestateFactKind::NonViolation { .. }
-            | TypestateFactKind::Terminal { .. } => None,
-        }
-    }
-
-    /// The event binding a non-violating observation fired on.
-    ///
-    /// Public for the same reason [`Self::terminal_observation`] is: it is the
-    /// only field that separates one `NonViolation` fact from another, and the
-    /// only one that separates a `NonViolation` fact from the zero fact, so a
-    /// caller canonicalizing observations cannot render a faithful projection
-    /// without it.
-    pub const fn non_violation_binding(self) -> Option<TypestateEventBindingId> {
-        match self.0 {
-            TypestateFactKind::NonViolation { event_binding, .. } => Some(event_binding),
-            TypestateFactKind::Zero
-            | TypestateFactKind::State { .. }
-            | TypestateFactKind::Violation { .. }
-            | TypestateFactKind::Terminal { .. } => None,
-        }
-    }
-
-    pub const fn terminal_observation(
-        self,
-    ) -> Option<(TypestateTerminalBindingId, ProtocolStateId)> {
-        match self.0 {
-            TypestateFactKind::Terminal {
-                terminal_binding,
-                state,
-                ..
-            } => Some((terminal_binding, state)),
-            TypestateFactKind::Zero
-            | TypestateFactKind::State { .. }
-            | TypestateFactKind::Violation { .. }
-            | TypestateFactKind::NonViolation { .. } => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TypestateFlowProblemError {
-    ProtocolMismatch,
-    ContextSensitiveBindingsUnsupported,
-    AnalysisRootMismatch,
-    BindingPlanMismatch,
-    InvalidEntryFact,
-    InvalidFactIdentity,
-    InvalidFindingLimits,
-    FindingBudgetExceeded,
-    FindingCancelled,
-    WitnessReconstruction(SummaryWitnessError),
-}
-
-impl fmt::Display for TypestateFlowProblemError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ProtocolMismatch => {
-                formatter.write_str("typestate binding plan was compiled for a different protocol")
-            }
-            Self::ContextSensitiveBindingsUnsupported => formatter.write_str(
-                "the summary typestate client currently accepts only root-context bindings",
-            ),
-            Self::AnalysisRootMismatch => formatter.write_str(
-                "an analysis-root terminal binding belongs to a different root procedure",
-            ),
-            Self::BindingPlanMismatch => {
-                formatter.write_str("typestate result was produced by a different binding plan")
-            }
-            Self::InvalidEntryFact => formatter
-                .write_str("typestate entry facts must be plan-branded state facts with valid IDs"),
-            Self::InvalidFactIdentity => {
-                formatter.write_str("typestate fact carries an ID from a different binding plan")
-            }
-            Self::InvalidFindingLimits => {
-                formatter.write_str("typestate finding limits are zero or exceed hard limits")
-            }
-            Self::FindingBudgetExceeded => {
-                formatter.write_str("typestate finding post-processing budget was exceeded")
-            }
-            Self::FindingCancelled => {
-                formatter.write_str("typestate finding post-processing was cancelled")
-            }
-            Self::WitnessReconstruction(error) => {
-                write!(
-                    formatter,
-                    "typestate witness reconstruction failed: {error}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for TypestateFlowProblemError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::WitnessReconstruction(error) => Some(error),
-            Self::ProtocolMismatch
-            | Self::ContextSensitiveBindingsUnsupported
-            | Self::AnalysisRootMismatch
-            | Self::BindingPlanMismatch
-            | Self::InvalidEntryFact
-            | Self::InvalidFactIdentity
-            | Self::InvalidFindingLimits
-            | Self::FindingBudgetExceeded
-            | Self::FindingCancelled => None,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub enum TypestateSolveError {
-    Contract(TypestateFlowProblemError),
-    Dataflow(SummaryDataflowError),
-}
-
-impl fmt::Display for TypestateSolveError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Contract(error) => error.fmt(formatter),
-            Self::Dataflow(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for TypestateSolveError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Contract(error) => Some(error),
-            Self::Dataflow(error) => Some(error),
-        }
-    }
-}
-
-impl From<TypestateFlowProblemError> for TypestateSolveError {
-    fn from(error: TypestateFlowProblemError) -> Self {
-        Self::Contract(error)
-    }
-}
-
-impl From<SummaryDataflowError> for TypestateSolveError {
-    fn from(error: SummaryDataflowError) -> Self {
-        Self::Dataflow(error)
-    }
-}
-
-/// A demanded typestate observation for a backward solve.
-///
-/// The fact is interpreted at `point` as an observation on the successor
-/// side of the edge. The backward client computes the finite protocol-state
-/// preimage rather than pretending that running the forward transfer over
-/// reversed edges is sound.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TypestateBackwardDemand {
-    point: crate::analyzer::semantic::ProgramPointHandle,
-    fact: TypestateFact,
-}
-
-impl TypestateBackwardDemand {
-    pub const fn new(
-        point: crate::analyzer::semantic::ProgramPointHandle,
-        fact: TypestateFact,
-    ) -> Self {
-        Self { point, fact }
-    }
-
-    pub const fn point(&self) -> &crate::analyzer::semantic::ProgramPointHandle {
-        &self.point
-    }
-
-    pub const fn fact(&self) -> TypestateFact {
-        self.fact
-    }
-}
 
 /// Plan a typestate query against one already materialized ICFG snapshot.
 ///
@@ -555,166 +104,6 @@ fn typestate_query_capabilities() -> DataflowDirectionCapabilities {
     // relation, so its bounded reverse model is complete for this client.
     capabilities.backward_reverse_semantics_complete = true;
     capabilities
-}
-
-#[derive(Debug)]
-pub enum TypestateBackwardSolveError {
-    Contract(TypestateFlowProblemError),
-    Dataflow(BackwardSnapshotDataflowError),
-}
-
-impl fmt::Display for TypestateBackwardSolveError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Contract(error) => error.fmt(formatter),
-            Self::Dataflow(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for TypestateBackwardSolveError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Contract(error) => Some(error),
-            Self::Dataflow(error) => Some(error),
-        }
-    }
-}
-
-impl From<TypestateFlowProblemError> for TypestateBackwardSolveError {
-    fn from(error: TypestateFlowProblemError) -> Self {
-        Self::Contract(error)
-    }
-}
-
-impl From<BackwardSnapshotDataflowError> for TypestateBackwardSolveError {
-    fn from(error: BackwardSnapshotDataflowError) -> Self {
-        Self::Dataflow(error)
-    }
-}
-
-/// The result of one root-scoped typestate backward solve.
-#[derive(Debug, Clone)]
-pub struct TypestateBackwardResult {
-    protocol_hash: TypestateProtocolHash,
-    binding_plan_hash: TypestateBindingPlanHash,
-    bindings_complete: bool,
-    execution_complete: bool,
-    result_complete: bool,
-    result: BackwardSnapshotDataflowResult<TypestateFact>,
-}
-
-fn all_complete(bindings: bool, execution: bool, result: bool) -> bool {
-    bindings && execution && result
-}
-
-impl TypestateBackwardResult {
-    pub const fn protocol_hash(&self) -> TypestateProtocolHash {
-        self.protocol_hash
-    }
-
-    pub const fn binding_plan_hash(&self) -> TypestateBindingPlanHash {
-        self.binding_plan_hash
-    }
-
-    pub const fn bindings_complete(&self) -> bool {
-        self.bindings_complete
-    }
-
-    pub const fn execution_complete(&self) -> bool {
-        self.execution_complete
-    }
-
-    pub const fn result(&self) -> &BackwardSnapshotDataflowResult<TypestateFact> {
-        &self.result
-    }
-
-    pub fn is_complete(&self) -> bool {
-        all_complete(
-            self.bindings_complete,
-            self.execution_complete,
-            self.result_complete,
-        )
-    }
-}
-
-/// A summary result branded with the exact protocol and binding plan that
-/// produced its run-local IDs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypestateSummaryResult {
-    protocol_hash: TypestateProtocolHash,
-    binding_plan_hash: TypestateBindingPlanHash,
-    bindings_complete: bool,
-    bindings_summary_complete: bool,
-    execution_complete: bool,
-    result_complete: bool,
-    result: SummaryDataflowResult<TypestateFact>,
-}
-
-impl TypestateSummaryResult {
-    pub const fn protocol_hash(&self) -> TypestateProtocolHash {
-        self.protocol_hash
-    }
-
-    pub const fn binding_plan_hash(&self) -> TypestateBindingPlanHash {
-        self.binding_plan_hash
-    }
-
-    pub const fn bindings_complete(&self) -> bool {
-        self.bindings_complete
-    }
-
-    /// Whether binding discovery covered every candidate needed for reuse.
-    ///
-    /// Unlike [`Self::bindings_complete`], this permits exhaustive modeled
-    /// ambiguity because multiplicity and proof remain in the summary facts.
-    pub const fn bindings_summary_complete(&self) -> bool {
-        self.bindings_summary_complete
-    }
-
-    /// Whether every solved fact is free of uncertainty and abstention.
-    pub const fn execution_complete(&self) -> bool {
-        self.execution_complete
-    }
-
-    /// Whether the solver covered its result, or reviewed bindings closed it.
-    pub const fn result_complete(&self) -> bool {
-        self.result_complete
-    }
-
-    pub const fn result(&self) -> &SummaryDataflowResult<TypestateFact> {
-        &self.result
-    }
-
-    pub fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>().saturating_add(self.result.retained_bytes())
-    }
-
-    pub fn is_complete(&self) -> bool {
-        all_complete(
-            self.bindings_complete,
-            self.execution_complete,
-            self.result_complete,
-        )
-    }
-
-    /// Whether this solve is safe to project into a reusable protocol artifact.
-    ///
-    /// Modeled ambiguity, unknown/external calls, escape, and unmatched events
-    /// remain sound summary effects. Cancellation, bounded truncation,
-    /// incomplete bindings, abstention, and explicit incomplete-analysis facts
-    /// do not.
-    pub fn is_summary_publication_complete(&self) -> bool {
-        self.bindings_summary_complete
-            && self.result.caller_conversions().is_empty()
-            && self.result_complete
-            && self.result.facts().iter().all(|fact| {
-                !fact.abstained()
-                    && !fact
-                        .uncertainty()
-                        .contains(TypestateUncertainty::IncompleteAnalysis)
-            })
-    }
 }
 
 /// Reusable finite-state transfer relation over one pre-resolved binding plan.
@@ -802,18 +191,8 @@ impl<'plan> TypestateFlowProblem<'plan> {
         facts: &[TypestateFact],
     ) -> Result<(), TypestateFlowProblemError> {
         for fact in facts {
-            let TypestateFactKind::State {
-                plan,
-                subject,
-                state,
-                ..
-            } = fact.0
-            else {
-                return Err(TypestateFlowProblemError::InvalidEntryFact);
-            };
-            if plan != self.bindings.hash()
-                || self.bindings.subject(subject).is_none()
-                || self.protocol.state_key(state).is_none()
+            if !matches!(fact.0, TypestateFactKind::State { .. })
+                || !fact.matches_plan(self.protocol, self.bindings)
             {
                 return Err(TypestateFlowProblemError::InvalidEntryFact);
             }
@@ -826,58 +205,8 @@ impl<'plan> TypestateFlowProblem<'plan> {
         demands: &[TypestateBackwardDemand],
     ) -> Result<(), TypestateFlowProblemError> {
         for demand in demands {
-            match demand.fact.0 {
-                TypestateFactKind::Zero => {}
-                TypestateFactKind::State {
-                    plan,
-                    subject,
-                    state,
-                    ..
-                }
-                | TypestateFactKind::Terminal {
-                    plan,
-                    subject,
-                    state,
-                    ..
-                } => {
-                    if plan != self.bindings.hash()
-                        || self.bindings.subject(subject).is_none()
-                        || self.protocol.state_key(state).is_none()
-                    {
-                        return Err(TypestateFlowProblemError::InvalidFactIdentity);
-                    }
-                }
-                TypestateFactKind::Violation {
-                    plan,
-                    subject,
-                    violation,
-                    ..
-                } => {
-                    if plan != self.bindings.hash()
-                        || self.bindings.subject(subject).is_none()
-                        || self
-                            .bindings
-                            .event_binding(violation.event_binding)
-                            .is_none()
-                        || self.protocol.state_key(violation.from).is_none()
-                        || self.protocol.state_key(violation.to).is_none()
-                    {
-                        return Err(TypestateFlowProblemError::InvalidFactIdentity);
-                    }
-                }
-                TypestateFactKind::NonViolation {
-                    plan,
-                    subject,
-                    event_binding,
-                    ..
-                } => {
-                    if plan != self.bindings.hash()
-                        || self.bindings.subject(subject).is_none()
-                        || self.bindings.event_binding(event_binding).is_none()
-                    {
-                        return Err(TypestateFlowProblemError::InvalidFactIdentity);
-                    }
-                }
+            if !demand.fact().matches_plan(self.protocol, self.bindings) {
+                return Err(TypestateFlowProblemError::InvalidFactIdentity);
             }
         }
         Ok(())
@@ -891,7 +220,14 @@ impl<'plan> TypestateFlowProblem<'plan> {
             .bindings
             .initial_seeds()
             .iter()
-            .filter(|binding| observation_site_procedure(binding.site()) == root)
+            .filter(|binding| {
+                binding
+                    .site()
+                    .program_point_handle()
+                    .expect("validated initial seed has a program-point site")
+                    .procedure()
+                    == root
+            })
             .map(|binding| binding.subject())
             .collect::<BTreeSet<_>>();
         for binding in self.bindings.terminal_bindings() {
@@ -911,69 +247,6 @@ impl<'plan> TypestateFlowProblem<'plan> {
             }
         }
         Ok(())
-    }
-
-    fn analysis_subjects(
-        &self,
-        root: &ProcedureHandle,
-        entry_facts: &[TypestateFact],
-    ) -> BTreeSet<TypestateSubjectId> {
-        let mut subjects = self
-            .bindings
-            .initial_seeds()
-            .iter()
-            .filter(|binding| observation_site_procedure(binding.site()) == root)
-            .map(BoundTypestateInitialSeed::subject)
-            .chain(entry_facts.iter().filter_map(|fact| fact.subject()))
-            .collect::<BTreeSet<_>>();
-        let mut pending = subjects.iter().copied().collect::<Vec<_>>();
-        while let Some(source) = pending.pop() {
-            for transfer in self.bindings.state_transfers_from(source) {
-                if subjects.insert(transfer.result) {
-                    pending.push(transfer.result);
-                }
-            }
-        }
-        subjects
-    }
-
-    fn bindings_complete(&self, subjects: &BTreeSet<TypestateSubjectId>) -> bool {
-        self.bindings_have_quality(subjects, |quality| quality.is_definitive())
-    }
-
-    fn bindings_summary_complete(&self, subjects: &BTreeSet<TypestateSubjectId>) -> bool {
-        self.bindings_have_quality(subjects, |quality| quality.is_complete())
-    }
-
-    fn bindings_have_quality(
-        &self,
-        subjects: &BTreeSet<TypestateSubjectId>,
-        is_quality: impl Fn(&TypestateBindingQuality) -> bool,
-    ) -> bool {
-        self.bindings
-            .subjects()
-            .iter()
-            .map(|binding| (binding.id(), binding.quality()))
-            .chain(
-                self.bindings
-                    .initial_seeds()
-                    .iter()
-                    .map(|binding| (binding.subject(), binding.quality())),
-            )
-            .chain(
-                self.bindings
-                    .event_bindings()
-                    .iter()
-                    .map(|binding| (binding.subject(), binding.quality())),
-            )
-            .chain(
-                self.bindings
-                    .terminal_bindings()
-                    .iter()
-                    .map(|binding| (binding.subject(), binding.quality())),
-            )
-            .filter(|(subject, _)| subjects.contains(subject))
-            .all(|(_, quality)| is_quality(quality))
     }
 
     fn summary_point_seeds(&self, root: &ProcedureHandle) -> Vec<SummaryPointSeed<TypestateFact>> {
@@ -1045,7 +318,11 @@ impl<'plan> TypestateFlowProblem<'plan> {
                     if seed.activation_edge().is_some()
                         && let Some(root) = &self.conditional_seed_root
                     {
-                        let procedure = observation_site_procedure(seed.site());
+                        let procedure = seed
+                            .site()
+                            .program_point_handle()
+                            .expect("validated initial seed has a program-point site")
+                            .procedure();
                         if procedure != root {
                             continue;
                         }
@@ -1193,6 +470,7 @@ impl<'plan> TypestateFlowProblem<'plan> {
                         && edge.boundary().is_some_and(modeled_external_boundary);
                     if call_occurrence(self.protocol, binding.event(), *stage) {
                         if event_survives_dispatch_boundary(
+                            self.protocol,
                             edge.boundary(),
                             binding,
                             modeled_boundary,
@@ -1254,6 +532,7 @@ impl<'plan> TypestateFlowProblem<'plan> {
                         && edge.boundary().is_some_and(modeled_external_boundary);
                     if call_occurrence(self.protocol, binding.event(), *stage) {
                         if event_survives_dispatch_boundary(
+                            self.protocol,
                             edge.boundary(),
                             binding,
                             modeled_boundary,
@@ -1511,8 +790,12 @@ impl<'plan> TypestateFlowProblem<'plan> {
                         true,
                     )
                 });
-            if event_survives_dispatch_boundary(edge.boundary(), binding, modeled_boundary)
-                && !self.apply_binding(facts, binding, out)
+            if event_survives_dispatch_boundary(
+                self.protocol,
+                edge.boundary(),
+                binding,
+                modeled_boundary,
+            ) && !self.apply_binding(facts, binding, out)
             {
                 return false;
             }
@@ -1620,16 +903,31 @@ impl<'plan> TypestateFlowProblem<'plan> {
             let Some(subject_binding) = self.bindings.subject(subject) else {
                 continue;
             };
-            let output_uncertainty = output_fact.uncertainty().0;
+            let output_uncertainty = output_fact.uncertainty().bits();
             let abstained_candidates: &[bool] = if output_fact.abstained() {
                 &[false, true]
             } else {
                 &[false]
             };
-            let uncertainty_candidates = (0..=u8::MAX)
-                .filter(|candidate| candidate & !output_uncertainty == 0)
-                .map(TypestateUncertaintySet)
-                .collect::<Vec<_>>();
+            let mut uncertainty_candidates = vec![TypestateUncertaintySet::empty()];
+            for uncertainty in [
+                TypestateUncertainty::AmbiguousDispatch,
+                TypestateUncertainty::UnknownCall,
+                TypestateUncertainty::ExternalCall,
+                TypestateUncertainty::Escape,
+                TypestateUncertainty::IncompleteAnalysis,
+                TypestateUncertainty::UnmatchedEvent,
+                TypestateUncertainty::ConditionalAlias,
+            ] {
+                if output_uncertainty & (1 << uncertainty as u8) != 0 {
+                    let existing = uncertainty_candidates.clone();
+                    uncertainty_candidates.extend(
+                        existing
+                            .into_iter()
+                            .map(|candidate| candidate.with(uncertainty)),
+                    );
+                }
+            }
             let mut candidates = Vec::with_capacity(
                 self.protocol
                     .states()
@@ -1692,15 +990,17 @@ impl<'plan> TypestateFlowProblem<'plan> {
                 None => {
                     return facts.map_stream(out, |fact, emit| {
                         if !fact.accepts_bound_event(binding.subject()) {
-                            emit(fact)
-                        } else {
-                            self.emit_uncertainty(
-                                fact,
-                                ProtocolUncertaintyCause::IncompleteAnalysis,
-                                &[EligibleEvent::from_binding(binding)],
-                                emit,
-                            )
+                            return emit(fact);
                         }
+                        let eligible_events = [EligibleEvent::from_binding(binding)];
+                        let eligible =
+                            incomplete_analysis_eligible(self.protocol, binding, &eligible_events);
+                        self.emit_uncertainty(
+                            fact,
+                            ProtocolUncertaintyCause::IncompleteAnalysis,
+                            eligible,
+                            emit,
+                        )
                     });
                 }
             }
@@ -1764,15 +1064,30 @@ impl<'plan> TypestateFlowProblem<'plan> {
         if (!quality.is_proven() || !quality.is_complete() || (retained_multiple && !call_site))
             && !facts.map_stream(out, |fact, emit| {
                 if !fact.accepts_bound_event(binding.subject()) {
-                    emit(fact)
-                } else {
-                    self.emit_uncertainty(
-                        fact,
-                        ProtocolUncertaintyCause::IncompleteAnalysis,
-                        &[EligibleEvent::from_binding(binding)],
-                        emit,
-                    )
+                    return emit(fact);
                 }
+                // A heap-oracle may-alias binding names a *candidate* subject,
+                // not the selected operand: its doubt is about which subject
+                // the event observed, not about the event row's proof. The
+                // helper clears the list for it only under the finding-reducing
+                // behavior; ConservativeTransition still gets its one event.
+                let eligible_events = [EligibleEvent::from_binding(binding)];
+                let eligible =
+                    incomplete_analysis_eligible(self.protocol, binding, &eligible_events);
+                let keep = self.emit_uncertainty(
+                    fact,
+                    ProtocolUncertaintyCause::IncompleteAnalysis,
+                    eligible,
+                    emit,
+                );
+                if !keep {
+                    return false;
+                }
+                // The fork itself lives in resolve_uncertainty_events: the
+                // incomplete-analysis behavior already emitted the preserved
+                // state and the single-event alternatives, including an error
+                // witness for a violation.
+                true
             })
         {
             return false;
@@ -1784,6 +1099,7 @@ impl<'plan> TypestateFlowProblem<'plan> {
         binding: &BoundTypestateEvent,
         condition: TypestateEventCondition,
     ) -> Option<bool> {
+        let index = condition.argument_index()?;
         let call = binding
             .site()
             .call_site_handle()
@@ -1794,7 +1110,7 @@ impl<'plan> TypestateFlowProblem<'plan> {
             .expect("validated event condition call site retains its semantic row");
         let argument = call_row
             .arguments
-            .get(condition.argument_index() as usize)
+            .get(index as usize)
             .expect("validated event condition retains its selected argument");
         let source = direct_scalar_source(call.procedure(), argument.value);
         match source {
@@ -2022,11 +1338,11 @@ impl<'plan> TypestateFlowProblem<'plan> {
                         if !emit(TypestateFact(TypestateFactKind::Violation {
                             plan,
                             subject,
-                            violation: TypestateViolation {
-                                event_binding: binding.binding,
-                                from: witness.from(),
-                                to: witness.to(),
-                            },
+                            violation: TypestateViolation::new(
+                                binding.binding,
+                                witness.from(),
+                                witness.to(),
+                            ),
                             uncertainty,
                             abstained,
                         })) {
@@ -2056,14 +1372,6 @@ impl<'plan> TypestateFlowProblem<'plan> {
             }
         }
     }
-}
-
-fn observation_site_procedure(site: &super::TypestateObservationSite) -> &ProcedureHandle {
-    site.program_point_handle()
-        .expect(
-            "TypestateBindingPlan::try_new validates program-point seeds with validate_seed_site",
-        )
-        .procedure()
 }
 
 /// Solve a pre-resolved typestate plan while retaining its durable identity.
@@ -2186,7 +1494,6 @@ where
     problem.validate_analysis_root(root)?;
     problem.validate_entry_facts(entry_facts)?;
     let point_seeds = problem.summary_point_seeds(root);
-    let analysis_subjects = problem.analysis_subjects(root, entry_facts);
     let mut input = SummarySolveInput::new(root, entry_facts)
         .with_point_seeds(&point_seeds)
         .with_witness_retention(witness_retention);
@@ -2201,220 +1508,13 @@ where
         semantic_budget,
         request,
     )?;
-    let execution_complete = result
-        .facts()
-        .iter()
-        .all(|fact| fact.uncertainty().is_empty() && !fact.abstained());
-    let result_complete =
-        result.is_complete() || reviewed_bindings_close_result_coverage(&result, bindings);
-    Ok(TypestateSummaryResult {
-        protocol_hash: protocol.hash(),
-        binding_plan_hash: bindings.hash(),
-        bindings_complete: problem.bindings_complete(&analysis_subjects),
-        bindings_summary_complete: problem.bindings_summary_complete(&analysis_subjects),
-        execution_complete,
-        result_complete,
+    Ok(TypestateSummaryResult::new(
+        protocol,
+        bindings,
+        root,
+        entry_facts,
         result,
-    })
-}
-
-fn reviewed_bindings_close_result_coverage(
-    result: &SummaryDataflowResult<TypestateFact>,
-    bindings: &TypestateBindingPlan,
-) -> bool {
-    if !has_reviewed_coverage_binding(bindings) {
-        return false;
-    }
-    let coverage = result.coverage();
-    let mut subjects_by_point = HashMap::<_, HashSet<_>>::new();
-    for reached in result.reached() {
-        if let Some(subject) = result.fact(reached.fact()).and_then(|fact| fact.subject()) {
-            subjects_by_point
-                .entry(reached.point().clone())
-                .or_default()
-                .insert(subject);
-        }
-    }
-    result.termination().is_fixed_point()
-        && coverage
-            .unproven_edges()
-            .iter()
-            .chain(coverage.partial_edges())
-            .all(|edge| {
-                subjects_by_point.get(edge.source()).is_none_or(|subjects| {
-                    call_boundary_closed_for_subjects(
-                        bindings,
-                        subjects,
-                        edge.origin(),
-                        edge.source(),
-                        coverage_arm(edge.kind()),
-                        true,
-                    )
-                })
-            })
-        && coverage.boundaries().iter().all(|boundary| {
-            let Some(subjects) = subjects_by_point.get(boundary.at()) else {
-                return true;
-            };
-            match boundary.kind() {
-                // A provider envelope without a call origin is procedure-wide
-                // metadata, not evidence that this subject crossed an
-                // unmodeled operation. Concrete incomplete edges and call
-                // boundaries below retain that obligation.
-                SummaryBoundaryKind::Semantic(_) if boundary.origin().is_none() => true,
-                SummaryBoundaryKind::Semantic(_) | SummaryBoundaryKind::Dispatch(_) => {
-                    call_boundary_closed_for_subjects(
-                        bindings,
-                        subjects,
-                        boundary.origin(),
-                        boundary.at(),
-                        None,
-                        true,
-                    )
-                }
-                SummaryBoundaryKind::Limit(_) | SummaryBoundaryKind::Continuation { .. } => false,
-            }
-        })
-}
-
-fn reviewed_bindings_close_backward_result_coverage(
-    result: &BackwardSnapshotDataflowResult<TypestateFact>,
-    bindings: &TypestateBindingPlan,
-) -> bool {
-    if !result.coverage().input_status().is_complete() || !has_reviewed_coverage_binding(bindings) {
-        return false;
-    }
-
-    // Backward snapshot nodes include their exact call context. Keep relevance
-    // at that granularity: aggregating by program point could let a reviewed
-    // binding reached in one context close an unrelated gap in another.
-    let snapshot = result.snapshot();
-    let mut subjects_by_node = HashMap::<_, HashSet<_>>::new();
-    for reached in result.reached() {
-        if let Some(subject) = result.fact(reached.fact()).and_then(|fact| fact.subject()) {
-            subjects_by_node
-                .entry(reached.node())
-                .or_default()
-                .insert(subject);
-        }
-    }
-
-    let mut closed_relevant_gap = false;
-    for edge_id in result
-        .coverage()
-        .unproven_edges()
-        .iter()
-        .chain(result.coverage().partial_edges())
-    {
-        let Some(edge) = snapshot.edge(*edge_id) else {
-            return false;
-        };
-        // A backward transfer consumes the fact at the original edge target.
-        // If an unmodeled boundary has no exact preimage, no fact reaches the
-        // source node, but the gap is still relevant to that demanded target.
-        let Some(subjects) = subjects_by_node.get(&edge.target) else {
-            continue;
-        };
-        let Some(point) = snapshot.node(edge.source).map(|node| node.point()) else {
-            return false;
-        };
-        closed_relevant_gap = true;
-        let context_root = snapshot
-            .node(edge.source)
-            .is_some_and(|node| node.call_context.is_empty());
-        if !call_boundary_closed_for_subjects(
-            bindings,
-            subjects,
-            edge.origin.as_ref(),
-            point,
-            coverage_arm(edge.kind),
-            context_root,
-        ) {
-            return false;
-        }
-    }
-    for boundary in result.coverage().boundaries() {
-        let mut subjects = subjects_by_node
-            .get(&boundary.at)
-            .cloned()
-            .unwrap_or_default();
-        for (_, edge) in snapshot.successor_edges(boundary.at) {
-            if edge.origin.as_ref() != boundary.origin.as_ref() {
-                continue;
-            }
-            if let Some(target_subjects) = subjects_by_node.get(&edge.target) {
-                subjects.extend(target_subjects);
-            }
-        }
-        if subjects.is_empty() {
-            continue;
-        }
-        let Some(point) = snapshot.node(boundary.at).map(|node| node.point()) else {
-            return false;
-        };
-        match &boundary.kind {
-            IcfgBoundaryKind::Dispatch(_) => {
-                closed_relevant_gap = true;
-                if !call_boundary_closed_for_subjects(
-                    bindings,
-                    &subjects,
-                    boundary.origin.as_ref(),
-                    point,
-                    None,
-                    snapshot
-                        .node(boundary.at)
-                        .is_some_and(|node| node.call_context.is_empty()),
-                ) {
-                    return false;
-                }
-            }
-            IcfgBoundaryKind::Limit(_) | IcfgBoundaryKind::Continuation { .. } => return false,
-        }
-    }
-
-    // An incomplete provider envelope alone is not enough evidence to erase a
-    // gap. At least one concrete edge or dispatch boundary relevant to this
-    // demand must have been discharged by reviewed, subject-specific coverage.
-    result.termination().is_fixed_point() && closed_relevant_gap
-}
-
-fn has_reviewed_coverage_binding(bindings: &TypestateBindingPlan) -> bool {
-    bindings
-        .initial_seeds()
-        .iter()
-        .any(BoundTypestateInitialSeed::reviewed_fresh_result)
-        || bindings
-            .event_bindings()
-            .iter()
-            .any(|binding| binding.modeled_external_effect().is_some())
-        || !bindings.call_noninterference_bindings().is_empty()
-}
-
-fn call_boundary_closed_for_subjects(
-    bindings: &TypestateBindingPlan,
-    subjects: &HashSet<TypestateSubjectId>,
-    origin: Option<&crate::analyzer::semantic::CallSiteHandle>,
-    point: &crate::analyzer::semantic::ProgramPointHandle,
-    arm: Option<CoverageCandidatePhase>,
-    context_root: bool,
-) -> bool {
-    subjects.iter().copied().all(|subject| {
-        (!coverage_refuses_at_arm(bindings, subject, origin, arm, context_root)
-            && modeled_effect_binding_at(bindings, subject, origin, point))
-            || bindings.call_is_proven_noninterfering(subject, origin, point)
-    })
-}
-
-fn coverage_arm(kind: IcfgEdgeKind) -> Option<CoverageCandidatePhase> {
-    match kind {
-        IcfgEdgeKind::NormalReturn | IcfgEdgeKind::CallToNormalContinuation => {
-            Some(CoverageCandidatePhase::AfterNormalReturn)
-        }
-        IcfgEdgeKind::ExceptionalReturn | IcfgEdgeKind::CallToExceptionalContinuation => {
-            Some(CoverageCandidatePhase::AfterExceptionalReturn)
-        }
-        IcfgEdgeKind::Call | IcfgEdgeKind::Intraprocedural(_) => None,
-    }
+    ))
 }
 
 fn coverage_phase(stage: CallStage) -> Option<CoverageCandidatePhase> {
@@ -2422,56 +1522,6 @@ fn coverage_phase(stage: CallStage) -> Option<CoverageCandidatePhase> {
         CallStage::AfterNormalReturn => Some(CoverageCandidatePhase::AfterNormalReturn),
         CallStage::AfterExceptionalReturn => Some(CoverageCandidatePhase::AfterExceptionalReturn),
         CallStage::BeforeCall | CallStage::ActualToFormal | CallStage::ReturnFlow => None,
-    }
-}
-
-fn coverage_refuses_at_arm(
-    bindings: &TypestateBindingPlan,
-    subject: TypestateSubjectId,
-    origin: Option<&crate::analyzer::semantic::CallSiteHandle>,
-    arm: Option<CoverageCandidatePhase>,
-    context_root: bool,
-) -> bool {
-    let Some(call) = origin else { return false };
-    let site = TypestateObservationSite::call_site(call.clone(), TypestateBindingContext::root());
-    let refuses = |phase| {
-        matches!(
-            bindings
-                .coverage_decision(subject, &site, phase)
-                .map(|decision| decision.kind()),
-            Some(CoverageDecisionKind::Refused { .. })
-        )
-    };
-    if !context_root {
-        return refuses(CoverageCandidatePhase::AfterNormalReturn)
-            || refuses(CoverageCandidatePhase::AfterExceptionalReturn);
-    }
-    match arm {
-        Some(phase) => refuses(phase),
-        None => {
-            refuses(CoverageCandidatePhase::AfterNormalReturn)
-                || refuses(CoverageCandidatePhase::AfterExceptionalReturn)
-        }
-    }
-}
-
-fn modeled_effect_binding_at(
-    bindings: &TypestateBindingPlan,
-    subject: TypestateSubjectId,
-    origin: Option<&crate::analyzer::semantic::CallSiteHandle>,
-    point: &crate::analyzer::semantic::ProgramPointHandle,
-) -> bool {
-    match origin {
-        Some(call) => bindings
-            .event_bindings_at_call_site_all_contexts(call)
-            .any(|binding| {
-                binding.subject() == subject && binding.modeled_external_effect().is_some()
-            }),
-        None => bindings
-            .event_bindings_at_call_program_point_all_contexts(point)
-            .any(|binding| {
-                binding.subject() == subject && binding.modeled_external_effect().is_some()
-            }),
     }
 }
 
@@ -2484,8 +1534,8 @@ impl BackwardSnapshotProblem for TypestateBackwardSnapshotProblem<'_, '_> {
     fn demands(&self, out: &mut dyn DataflowOutput<BackwardSnapshotDemand<Self::Fact>>) {
         for demand in self.demands {
             if !out.emit(BackwardSnapshotDemand::new(
-                demand.point.clone(),
-                demand.fact,
+                demand.point().clone(),
+                demand.fact(),
             )) {
                 return;
             }
@@ -2567,41 +1617,15 @@ pub fn solve_typestate_backward_on_snapshot(
     let problem = TypestateFlowProblem::try_new_for_analysis_root(protocol, bindings, root)?;
     problem.validate_analysis_root(root)?;
     problem.validate_backward_demands(demands)?;
-    let analysis_subjects = if demands
-        .iter()
-        .any(|demand| demand.fact().subject().is_none())
-    {
-        bindings
-            .subjects()
-            .iter()
-            .map(|subject| subject.id())
-            .collect()
-    } else {
-        demands
-            .iter()
-            .filter_map(|demand| demand.fact().subject())
-            .collect()
-    };
     let backward_problem = TypestateBackwardSnapshotProblem {
         problem: &problem,
         demands,
     };
     let result =
         solve_backward_demands_on_snapshot(input, &backward_problem, snapshot_work, request)?;
-    let execution_complete = result
-        .facts()
-        .iter()
-        .all(|fact| fact.uncertainty().is_empty() && !fact.abstained());
-    let result_complete =
-        result.is_complete() || reviewed_bindings_close_backward_result_coverage(&result, bindings);
-    Ok(TypestateBackwardResult {
-        protocol_hash: protocol.hash(),
-        binding_plan_hash: bindings.hash(),
-        bindings_complete: problem.bindings_complete(&analysis_subjects),
-        execution_complete,
-        result_complete,
-        result,
-    })
+    Ok(TypestateBackwardResult::new(
+        protocol, bindings, demands, result,
+    ))
 }
 
 /// Solve a root-scoped typestate query from demanded successor observations.
@@ -3048,7 +2072,46 @@ fn modeled_external_boundary(boundary: &crate::analyzer::semantic::DispatchBound
 /// callee runs rather than which declaration it is: the call is registered at
 /// this edge and executes later, so its event belongs to the deferred edge and
 /// never to the registration edge.
+/// Whether a doubtful event binding may take the incomplete-analysis fork:
+/// the protocol opted into `ConservativeFindingReducing`, the mode is May, the
+/// event is finding-reducing, and the row is not a heap-oracle may-alias.
+/// The eligible events one incomplete-analysis uncertainty offers the behavior
+/// table.
+///
+/// Only the finding-reducing behavior is narrowed: it may fork a selector- or
+/// dispatch-doubtful event, and clears the list otherwise so it cannot fork a
+/// subject, transfer or may-alias observation. Every other behavior --
+/// PreserveUncertainty, Abstain and ConservativeTransition -- gets the base
+/// one-event list unchanged, because ConservativeTransition reads it too.
+fn incomplete_analysis_eligible<'a>(
+    protocol: &CompiledProtocol,
+    binding: &BoundTypestateEvent,
+    eligible_events: &'a [EligibleEvent],
+) -> &'a [EligibleEvent] {
+    if protocol.semantics().uncertainty.incomplete_analysis
+        == crate::typestate::ProtocolUncertaintyBehavior::ConservativeFindingReducing
+        && !forks_doubtful_finding_reducing_event(protocol, binding)
+    {
+        &[]
+    } else {
+        eligible_events
+    }
+}
+
+fn forks_doubtful_finding_reducing_event(
+    protocol: &CompiledProtocol,
+    binding: &BoundTypestateEvent,
+) -> bool {
+    protocol.semantics().analysis_mode == ProtocolAnalysisMode::May
+        && protocol.semantics().uncertainty.incomplete_analysis
+            == crate::typestate::ProtocolUncertaintyBehavior::ConservativeFindingReducing
+        && !binding.alias_derived()
+        && binding.row_selector_doubt()
+        && protocol.is_finding_reducing_event(binding.event())
+}
+
 fn event_survives_dispatch_boundary(
+    protocol: &CompiledProtocol,
     boundary: Option<&crate::analyzer::semantic::DispatchBoundaryKind>,
     binding: &BoundTypestateEvent,
     modeled_boundary: bool,
@@ -3057,7 +2120,17 @@ fn event_survives_dispatch_boundary(
         None => true,
         Some(_) if modeled_boundary => true,
         Some(crate::analyzer::semantic::DispatchBoundaryKind::Deferred { .. }) => false,
-        Some(_) => binding.quality().is_definitive(),
+        // A doubtful finding-reducing event row reaches the bound-event path,
+        // where the incomplete-analysis behavior keeps the preserved state and
+        // also reports the event's possible transition. Withholding it here
+        // would abstain the very violation the row may have observed. A
+        // suppressing event, or a protocol that did not opt into the fork,
+        // keeps today's withheld/abstain path: applying it could mint a
+        // finding the protocol never had.
+        Some(_) => {
+            binding.quality().is_definitive()
+                || forks_doubtful_finding_reducing_event(protocol, binding)
+        }
     }
 }
 
@@ -3210,6 +2283,412 @@ fn point_has_exit_kind(
 
 fn is_root_context(site: &super::TypestateObservationSite) -> bool {
     site.context().runtime().calls().is_empty() && !site.context().was_truncated()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        TypestateBackwardDemand, TypestateFact, TypestateFlowProblem, TypestateFlowProblemError,
+    };
+    use crate::analyzer::semantic::{
+        AbstractObject, AccessPathRoot, ObjectCardinality, ScopedSemanticLocator, SemanticBudget,
+        SemanticRequest,
+    };
+    use crate::cancellation::CancellationToken;
+    use crate::inline_project::InlineTestProject;
+    use crate::typestate::{
+        BoundTypestateSubjectSpec, ProtocolEventKey, ProtocolExpectationKey, ProtocolSpec,
+        TypestateBindingContext, TypestateBindingPlan, TypestateBindingQuality,
+        TypestateEventBindingSpec, TypestateObjectRole, TypestateObservationSite,
+        TypestateSubjectClassKey, TypestateTerminalBindingSpec,
+    };
+    use brokk_bifrost_test_macros::hardwon;
+    use std::sync::Arc;
+
+    fn backward_identity_test_setup() -> (
+        crate::typestate::CompiledProtocol,
+        TypestateBindingPlan,
+        crate::typestate::TypestateSubjectId,
+        crate::analyzer::semantic::ProgramPointHandle,
+    ) {
+        let protocol = ProtocolSpec::from_json(
+            br#"{
+                "schema_version":1,"states":["ready"],"initial_state":"ready",
+                "accepting_states":["ready"],"error_states":[],
+                "events":[{"id":"use","observation":{"occurrence":{"type":"endpoint","phase":"at_match"}}}],
+                "transitions":[{"from":"ready","on":"use","to":"ready"}],
+                "terminal_expectations":[{"id":"done","on":{"type":"analysis_root_exit","kind":"normal"},"expected_states":["ready"]}],
+                "semantics":{"analysis_mode":"may","unmatched_event":"preserve_state",
+                    "uncertainty":{"ambiguous_dispatch":"preserve_uncertainty",
+                        "unknown_call":"preserve_uncertainty","external_call":"preserve_uncertainty",
+                        "escape":"preserve_uncertainty","incomplete_analysis":"preserve_uncertainty"}}
+            }"#,
+        )
+        .unwrap()
+        .compile()
+        .unwrap();
+        let project = InlineTestProject::with_language(crate::analyzer::Language::Rust)
+            .file("root.rs", "fn root(value: i32) { consume(value); }\n")
+            .build();
+        let workspace = project.workspace_analyzer(crate::analyzer::AnalyzerConfig::default());
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("root.rs"),
+                &mut SemanticRequest::new(
+                    &mut SemanticBudget::default(),
+                    &CancellationToken::default(),
+                ),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let procedure = artifact.procedures().first().unwrap();
+        let root = artifact.procedure_handle(procedure.id()).unwrap();
+        let locator = ScopedSemanticLocator::new(
+            Arc::clone(root.artifact()),
+            root.semantics().locator().clone(),
+        )
+        .unwrap();
+        let object = AbstractObject::new(
+            AccessPathRoot::External(locator),
+            ObjectCardinality::Unknown,
+        )
+        .unwrap();
+        let quality = TypestateBindingQuality::proven_unique();
+        let subject_a = BoundTypestateSubjectSpec::new(
+            TypestateSubjectClassKey::new("object-a").unwrap(),
+            object.clone(),
+            quality.clone(),
+        );
+        let subject_b = BoundTypestateSubjectSpec::new(
+            TypestateSubjectClassKey::new("object-b").unwrap(),
+            object,
+            quality.clone(),
+        );
+        let subject_a_key = subject_a.key().clone();
+        let subject_b_key = subject_b.key().clone();
+        let point = root.point_handle(root.semantics().entry_point()).unwrap();
+        let terminal_point = root
+            .point_handle(root.semantics().normal_exit_point())
+            .unwrap();
+        let bindings = TypestateBindingPlan::try_new(
+            &protocol,
+            vec![subject_a, subject_b],
+            vec![],
+            vec![TypestateEventBindingSpec::new(
+                ProtocolEventKey::new("use").unwrap(),
+                subject_b_key.clone(),
+                TypestateObservationSite::program_point(
+                    point.clone(),
+                    TypestateBindingContext::root(),
+                ),
+                0,
+                TypestateObjectRole::MatchedValue,
+                quality.clone(),
+            )],
+            vec![TypestateTerminalBindingSpec::new(
+                ProtocolExpectationKey::new("done").unwrap(),
+                subject_b_key,
+                TypestateObservationSite::program_point(
+                    terminal_point,
+                    TypestateBindingContext::root(),
+                ),
+                TypestateObjectRole::CurrentObject,
+                quality,
+            )],
+        )
+        .unwrap();
+        let subject_a = bindings.subject_id(&subject_a_key).unwrap();
+        (protocol, bindings, subject_a, point)
+    }
+
+    #[test]
+    #[hardwon("#15556: backward demands must reject event bindings owned by another subject")]
+    fn backward_demand_rejects_event_binding_from_another_subject() {
+        let (protocol, bindings, subject_a, point) = backward_identity_test_setup();
+        let problem = TypestateFlowProblem::try_new(&protocol, &bindings).unwrap();
+        let demand = TypestateBackwardDemand::new(
+            point,
+            TypestateFact::summary_non_violation(
+                bindings.hash(),
+                subject_a,
+                bindings.event_bindings()[0].id(),
+                crate::typestate::TypestateUncertaintySet::empty(),
+                false,
+            ),
+        );
+
+        assert_eq!(
+            problem.validate_backward_demands(&[demand]),
+            Err(TypestateFlowProblemError::InvalidFactIdentity)
+        );
+    }
+
+    #[test]
+    #[hardwon("#15556: backward demands must reject terminal bindings owned by another subject")]
+    fn backward_demand_rejects_terminal_binding_from_another_subject() {
+        let (protocol, bindings, subject_a, point) = backward_identity_test_setup();
+        let problem = TypestateFlowProblem::try_new(&protocol, &bindings).unwrap();
+        let demand = TypestateBackwardDemand::new(
+            point,
+            TypestateFact::summary_terminal(
+                bindings.hash(),
+                subject_a,
+                bindings.terminal_bindings()[0].id(),
+                protocol
+                    .state_id(&crate::typestate::ProtocolStateKey::new("ready").unwrap())
+                    .unwrap(),
+                crate::typestate::TypestateUncertaintySet::empty(),
+                false,
+            ),
+        );
+
+        assert_eq!(
+            problem.validate_backward_demands(&[demand]),
+            Err(TypestateFlowProblemError::InvalidFactIdentity)
+        );
+    }
+    /// Compile one protocol whose incomplete analysis either preserves
+    /// uncertainty or forks a finding-reducing event.
+    fn incomplete_analysis_protocol(
+        behavior: &str,
+        analysis_mode: &str,
+    ) -> crate::typestate::CompiledProtocol {
+        let spec = format!(
+            r#"{{"schema_version":1,"states":["ready","violated"],"initial_state":"ready",
+                "accepting_states":["ready"],"error_states":["violated"],
+                "events":[{{"id":"use","observation":{{"occurrence":{{"type":"endpoint","phase":"at_match"}}}}}}],
+                "transitions":[
+                    {{"from":"ready","on":"use","to":"violated"}},
+                    {{"from":"violated","on":"use","to":"violated"}}],
+                "terminal_expectations":[],
+                "semantics":{{"analysis_mode":"{analysis_mode}","unmatched_event":"preserve_state",
+                    "uncertainty":{{"ambiguous_dispatch":"preserve_uncertainty",
+                        "unknown_call":"preserve_uncertainty","external_call":"preserve_uncertainty",
+                        "escape":"preserve_uncertainty","incomplete_analysis":"{behavior}"}}}}}}"#
+        );
+        ProtocolSpec::from_json(spec.as_bytes())
+            .unwrap()
+            .compile()
+            .unwrap()
+    }
+
+    /// One non-definitive event row on one subject, as a dispatch boundary
+    /// would withhold it.
+    fn doubtful_event_plan(
+        protocol: &crate::typestate::CompiledProtocol,
+        row_selector_doubt: bool,
+        alias_derived: bool,
+    ) -> TypestateBindingPlan {
+        use crate::analyzer::semantic::{CandidateCoverage, EvidenceCompleteness, ProofStatus};
+        let project = InlineTestProject::with_language(crate::analyzer::Language::Rust)
+            .file("root.rs", "fn root(value: i32) { consume(value); }\n")
+            .build();
+        let workspace = project.workspace_analyzer(crate::analyzer::AnalyzerConfig::default());
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("root.rs"),
+                &mut SemanticRequest::new(
+                    &mut SemanticBudget::default(),
+                    &CancellationToken::default(),
+                ),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let procedure = artifact.procedures().first().unwrap();
+        let root = artifact.procedure_handle(procedure.id()).unwrap();
+        let locator = ScopedSemanticLocator::new(
+            Arc::clone(root.artifact()),
+            root.semantics().locator().clone(),
+        )
+        .unwrap();
+        let object = AbstractObject::new(
+            AccessPathRoot::External(locator),
+            ObjectCardinality::Unknown,
+        )
+        .unwrap();
+        let subject = BoundTypestateSubjectSpec::new(
+            TypestateSubjectClassKey::new("row-subject").unwrap(),
+            object,
+            TypestateBindingQuality::proven_unique(),
+        );
+        let subject_key = subject.key().clone();
+        let point = root.point_handle(root.semantics().entry_point()).unwrap();
+        let row = TypestateBindingQuality::new(
+            ProofStatus::Unproven("the test row's selector proof is absent".into()),
+            EvidenceCompleteness::Partial("the test row's selector proof is absent".into()),
+            crate::typestate::TypestateBindingMultiplicity::new(CandidateCoverage::Exhaustive, 1)
+                .unwrap(),
+        );
+        TypestateBindingPlan::try_new(
+            protocol,
+            vec![subject],
+            vec![],
+            vec![
+                TypestateEventBindingSpec::new(
+                    ProtocolEventKey::new("use").unwrap(),
+                    subject_key,
+                    TypestateObservationSite::program_point(
+                        point.clone(),
+                        TypestateBindingContext::root(),
+                    ),
+                    0,
+                    TypestateObjectRole::MatchedValue,
+                    row,
+                )
+                .with_alias_derived(alias_derived)
+                .with_row_selector_doubt(row_selector_doubt),
+            ],
+            vec![],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    #[hardwon("#14395: the incomplete-analysis fork is gated on its own protocol behavior")]
+    fn incomplete_analysis_fork_is_gated_on_the_protocol_behavior() {
+        use crate::analyzer::semantic::DispatchBoundaryKind;
+        use crate::typestate::ProtocolUncertaintyResolution;
+
+        let base = incomplete_analysis_protocol("preserve_uncertainty", "may");
+        let fork = incomplete_analysis_protocol("conservative_finding_reducing", "may");
+        let state = base
+            .state_id(&crate::typestate::ProtocolStateKey::new("ready").unwrap())
+            .unwrap();
+        let event = base
+            .event_id(&ProtocolEventKey::new("use").unwrap())
+            .unwrap();
+        assert!(base.is_finding_reducing_event(event));
+        assert_eq!(
+            base.resolve_uncertainty_events(
+                crate::typestate::ProtocolUncertaintyCause::IncompleteAnalysis,
+                state,
+                brokk_bifrost_flow_api::typestate::protocol::ProtocolObjectCardinality::Unknown,
+                std::iter::once(event),
+            ),
+            Some(ProtocolUncertaintyResolution::PreserveUncertainty { state })
+        );
+        let Some(ProtocolUncertaintyResolution::StateSet(states)) = fork
+            .resolve_uncertainty_events(
+                crate::typestate::ProtocolUncertaintyCause::IncompleteAnalysis,
+                state,
+                brokk_bifrost_flow_api::typestate::protocol::ProtocolObjectCardinality::Unknown,
+                std::iter::once(event),
+            )
+        else {
+            panic!("the fork protocol must offer the event's possible state");
+        };
+        assert!(states.states().len() > 1);
+
+        // The same non-definitive row survives a dispatch boundary only under
+        // the protocol that opted into the fork.
+        let base_bindings = doubtful_event_plan(&base, true, false);
+        assert!(!super::event_survives_dispatch_boundary(
+            &base,
+            Some(&DispatchBoundaryKind::Unresolved),
+            base_bindings.event_bindings().first().unwrap(),
+            false,
+        ));
+        let fork_protocol = incomplete_analysis_protocol("conservative_finding_reducing", "may");
+        let fork_bindings = doubtful_event_plan(&fork_protocol, true, false);
+        assert!(super::event_survives_dispatch_boundary(
+            &fork_protocol,
+            Some(&DispatchBoundaryKind::Unresolved),
+            fork_bindings.event_bindings().first().unwrap(),
+            false,
+        ));
+        let must_protocol = incomplete_analysis_protocol("conservative_finding_reducing", "must");
+        let must_bindings = doubtful_event_plan(&must_protocol, true, false);
+        assert!(!super::event_survives_dispatch_boundary(
+            &must_protocol,
+            Some(&DispatchBoundaryKind::Unresolved),
+            must_bindings.event_bindings().first().unwrap(),
+            false,
+        ));
+
+        // A doubtful subject or transfer with an exact event row is not a
+        // selector doubt: it must not fork, and its eligible set stays empty
+        // so the incomplete-analysis behavior preserves the state.
+        let subject_doubt_bindings = doubtful_event_plan(&fork_protocol, false, false);
+        let subject_doubt = subject_doubt_bindings.event_bindings().first().unwrap();
+        assert!(!subject_doubt.row_selector_doubt());
+        assert!(!super::event_survives_dispatch_boundary(
+            &fork_protocol,
+            Some(&DispatchBoundaryKind::Unresolved),
+            subject_doubt,
+            false,
+        ));
+        assert_eq!(
+            fork_protocol.resolve_uncertainty_events(
+                crate::typestate::ProtocolUncertaintyCause::IncompleteAnalysis,
+                state,
+                brokk_bifrost_flow_api::typestate::protocol::ProtocolObjectCardinality::Unknown,
+                std::iter::empty(),
+            ),
+            Some(ProtocolUncertaintyResolution::PreserveUncertainty { state })
+        );
+        let fork_eligible = [super::EligibleEvent::from_binding(
+            fork_bindings.event_bindings().first().unwrap(),
+        )];
+        assert_eq!(
+            super::incomplete_analysis_eligible(
+                &fork_protocol,
+                fork_bindings.event_bindings().first().unwrap(),
+                &fork_eligible,
+            )
+            .len(),
+            1
+        );
+        let subject_eligible = [super::EligibleEvent::from_binding(subject_doubt)];
+        assert!(
+            super::incomplete_analysis_eligible(&fork_protocol, subject_doubt, &subject_eligible,)
+                .is_empty()
+        );
+
+        // Every other behavior keeps the base one-event list. In particular
+        // ConservativeTransition reads the list, so narrow it only for the
+        // finding-reducing behavior.
+        let transition = incomplete_analysis_protocol("conservative_transition", "may");
+        let transition_bindings = doubtful_event_plan(&transition, false, false);
+        let transition_binding = transition_bindings.event_bindings().first().unwrap();
+        let transition_eligible = [super::EligibleEvent::from_binding(transition_binding)];
+        assert_eq!(
+            super::incomplete_analysis_eligible(
+                &transition,
+                transition_binding,
+                &transition_eligible,
+            )
+            .len(),
+            1
+        );
+        let Some(ProtocolUncertaintyResolution::StateSet(transition_states)) = transition
+            .resolve_uncertainty_events(
+                crate::typestate::ProtocolUncertaintyCause::IncompleteAnalysis,
+                state,
+                brokk_bifrost_flow_api::typestate::protocol::ProtocolObjectCardinality::Unknown,
+                std::iter::once(event),
+            )
+        else {
+            panic!("ConservativeTransition must offer the event's possible state");
+        };
+        assert!(transition_states.states().len() > 1);
+        let alias_transition_bindings = doubtful_event_plan(&transition, false, true);
+        let alias_transition_binding = alias_transition_bindings.event_bindings().first().unwrap();
+        let alias_transition_eligible =
+            [super::EligibleEvent::from_binding(alias_transition_binding)];
+        assert_eq!(
+            super::incomplete_analysis_eligible(
+                &transition,
+                alias_transition_binding,
+                &alias_transition_eligible,
+            )
+            .len(),
+            1
+        );
+    }
 }
 
 const fn uncertainty_kind(cause: ProtocolUncertaintyCause) -> TypestateUncertainty {

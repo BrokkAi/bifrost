@@ -101,7 +101,6 @@ These items are re-exported at `brokk_bifrost::<name>`.
 | `Project` | trait | A source of project files and their contents. |
 | `FilesystemProject` | struct | A project read from a directory. `FilesystemProject::new(root) -> std::io::Result<Self>`. |
 | `FileSetProject` | struct | A project with a fixed list of files. `FileSetProject::new(root, rel_paths)`. |
-| `OverlayProject` | struct | Wraps another project and serves in-memory buffers for some files. |
 | `MultiRootProject` | struct | A project over several directory roots. |
 | `TestProject` | struct | A small project for tests. |
 | `ProjectFile` | struct | A file path inside a project root. |

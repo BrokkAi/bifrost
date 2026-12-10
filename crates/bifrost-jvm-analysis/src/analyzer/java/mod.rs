@@ -25,7 +25,12 @@ pub use crate::analyzer::java::annotation::resolve_java_annotation_type;
 mod cache;
 mod call_applicability;
 mod call_conversion;
+pub(crate) use call_conversion::source_invocation_formals;
+mod contextual_lambda;
+pub(crate) mod invocation;
 pub(crate) use call_conversion::{declared_java_type_shape, java_type_node_shape};
+mod class_initialization;
+mod residual_conversion;
 mod workspace_facts;
 
 pub use crate::analyzer::java::call_conversion::JavaLocalAssignmentConversionProver;
@@ -41,11 +46,16 @@ pub(crate) use crate::analyzer::java::call_conversion::declared_type_node;
 
 pub(crate) use crate::analyzer::java::call_conversion::formal_shapes;
 
-pub(crate) use crate::analyzer::java::call_conversion::legacy_static_argument_type;
+pub(crate) use crate::analyzer::java::call_conversion::{
+    legacy_static_argument_type, legacy_static_argument_with_provenance,
+};
 
 pub(crate) use crate::analyzer::java::call_conversion::parse_declaring_file;
 
-pub(crate) use crate::analyzer::java::call_conversion::primitive_actual_type;
+pub(crate) use crate::analyzer::java::call_conversion::{
+    JAVA_EXPRESSION_DEPTH_LIMIT, primitive_actual_type, primitive_actual_type_from_syntax,
+    primitive_type_ref,
+};
 
 mod clones;
 pub(crate) mod diagnostics;
@@ -67,7 +77,6 @@ pub(super) mod selected_reverse;
 mod semantic;
 #[doc(hidden)]
 pub mod source_facts;
-pub(crate) mod source_publication;
 #[doc(hidden)]
 pub mod source_storage;
 #[cfg(test)]
@@ -211,7 +220,7 @@ use brokk_bifrost_core::hash::HashMap;
 
 use brokk_bifrost_core::hash::HashSet;
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::analyzer::java::imports::JavaTypeResolution;
 
@@ -255,10 +264,16 @@ type JavaImportInventoryMemo = WorkspaceAuthorityMemo<
     >,
 >;
 
-fn fresh_import_inventory() -> Arc<JavaImportInventoryMemo> {
+fn fresh_import_inventory(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+) -> Arc<JavaImportInventoryMemo> {
     Arc::new(WorkspaceAuthorityMemo::new(
         WorkspaceFactFamily::JavaImportInventory,
-        brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+        brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new_budgeted_replayable(
+            budget,
+            "java-import-inventory",
+            |_| 0,
+        ),
     ))
 }
 
@@ -268,6 +283,12 @@ use crate::analyzer::java::clones::build_clone_candidate_data;
 pub struct JavaAnalyzer {
     inner: TreeSitterAnalyzer<JavaAdapter>,
     memo_caches: Arc<JavaMemoCaches>,
+    external_root_hierarchy_index: Arc<
+        brokk_bifrost_analysis::analyzer::common::ReplayableQueryCache<
+            (),
+            cache::ExternalRootHierarchyIndexOutcome,
+        >,
+    >,
     // The inventory covers both source and external declarations. Its lifetime
     // must end whenever either input is renewed, including overlay clones.
     import_inventory: Arc<JavaImportInventoryMemo>,
@@ -288,7 +309,10 @@ impl JavaAnalyzer {
     /// (#12745). Called for every generation, including one in which no file of
     /// this language changed.
     fn renew_external_index(&mut self) {
-        self.external_index = self.external_index.updated(self.memo_caches.budget_bytes());
+        self.external_index = self.external_index.updated(
+            self.inner.analyzer_store().retention_budget(),
+            self.memo_caches.budget_bytes(),
+        );
     }
 
     pub(crate) fn read_capability(
@@ -301,9 +325,18 @@ impl JavaAnalyzer {
         brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
             let inner = self.inner.update_all_with_progress(progress);
             Self {
-                memo_caches: Arc::new(JavaMemoCaches::new(self.memo_caches.budget_bytes())),
-                import_inventory: fresh_import_inventory(),
+                memo_caches: Arc::new(JavaMemoCaches::new(
+                    self.inner.analyzer_store().retention_budget(),
+                    self.memo_caches.budget_bytes(),
+                )),
+                external_root_hierarchy_index: cache::fresh_external_root_hierarchy_index(
+                    self.inner.analyzer_store().retention_budget(),
+                ),
+                import_inventory: fresh_import_inventory(
+                    self.inner.analyzer_store().retention_budget(),
+                ),
                 external_root_descendants: hierarchy::fresh_external_root_descendants(
+                    self.inner.analyzer_store().retention_budget(),
                     self.memo_caches.budget_bytes(),
                 ),
                 java_config: self.java_config.clone(),
@@ -317,10 +350,39 @@ impl JavaAnalyzer {
                 ),
                 inner,
                 external_index: crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(
+                    self.inner.analyzer_store().retention_budget(),
                     self.memo_caches.budget_bytes(),
                 ),
             }
         })
+    }
+
+    pub(crate) fn unique_default_jdk_identity(
+        &self,
+    ) -> Option<crate::analyzer::jvm::external::SelectedJdkIdentity> {
+        let cancellation = self.active_query_cancellation().unwrap_or_default();
+        crate::analyzer::jvm::catalog_reader::unique_default_jdk_identity(
+            &self.selection_authority,
+            &cancellation,
+        )
+    }
+
+    pub(crate) fn selected_jdk_identity_for_file(
+        &self,
+        requesting_analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+    ) -> Option<crate::analyzer::jvm::external::SelectedJdkIdentity> {
+        let home = self.selected_jdk_home_for_file(file).ok()?;
+        let snapshot = requesting_analyzer.active_semantic_model_snapshot()?;
+        crate::analyzer::jvm::external::SelectedJdkIdentity::from_evidence(
+            snapshot.jdk_artifact_for_home(home)?,
+        )
+    }
+
+    pub(crate) fn identity_binder_memo(
+        &self,
+    ) -> Option<Arc<crate::analyzer::usages::get_definition::java::JavaIdentityBinderMemo>> {
+        self.inner.active_query_request_memo()
     }
 
     pub(crate) fn selected_jdk_home_for_file(
@@ -350,10 +412,11 @@ impl JavaAnalyzer {
 
     #[cfg(test)]
     pub(crate) fn relational_batch_reader_checkouts_for_test(&self) -> usize {
-        self.inner
-            .analyzer_store()
-            .relational_batch_counts_for_test()
-            .0
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            self.inner.analyzer_store().as_ref(),
+        )
+        .relational_batch_counts_for_test()
+        .0
     }
 
     // Integration tests also use the measure profile, without debug assertions.
@@ -369,6 +432,17 @@ impl JavaAnalyzer {
     pub(crate) fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
         let mut clone = self.clone();
         clone.inner = clone.inner.clone_with_project(project);
+        clone.memo_caches = Arc::new(JavaMemoCaches::new(
+            clone.inner.analyzer_store().retention_budget(),
+            self.memo_caches.budget_bytes(),
+        ));
+        clone.external_root_hierarchy_index = cache::fresh_external_root_hierarchy_index(
+            clone.inner.analyzer_store().retention_budget(),
+        );
+        clone.external_root_descendants = hierarchy::fresh_external_root_descendants(
+            self.inner.analyzer_store().retention_budget(),
+            self.memo_caches.budget_bytes(),
+        );
         clone.selection_authority = Arc::new(
             crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority {
                 config: clone.java_config.clone(),
@@ -377,10 +451,10 @@ impl JavaAnalyzer {
                 verifications: clone.inner.analyzer_store().toolchain_verifications(),
             },
         );
-        clone.import_inventory = fresh_import_inventory();
-        clone.external_root_descendants =
-            hierarchy::fresh_external_root_descendants(self.memo_caches.budget_bytes());
+        clone.import_inventory =
+            fresh_import_inventory(clone.inner.analyzer_store().retention_budget());
         clone.external_index = crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(
+            self.inner.analyzer_store().retention_budget(),
             self.memo_caches.budget_bytes(),
         );
         clone
@@ -397,6 +471,13 @@ impl JavaAnalyzer {
         );
         let mut clone = self.clone();
         clone.inner = clone.inner.clone_with_project(project);
+        clone.external_root_hierarchy_index = cache::fresh_external_root_hierarchy_index(
+            clone.inner.analyzer_store().retention_budget(),
+        );
+        clone.external_root_descendants = hierarchy::fresh_external_root_descendants(
+            self.inner.analyzer_store().retention_budget(),
+            self.memo_caches.budget_bytes(),
+        );
         clone.selection_authority = Arc::new(
             crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority {
                 config: clone.java_config.clone(),
@@ -426,14 +507,30 @@ impl JavaAnalyzer {
                 verifications: inner.analyzer_store().toolchain_verifications(),
             },
         );
+        let memo_caches = Arc::new(JavaMemoCaches::new(
+            inner.analyzer_store().retention_budget(),
+            memo_budget,
+        ));
+        let external_root_hierarchy_index =
+            cache::fresh_external_root_hierarchy_index(inner.analyzer_store().retention_budget());
+        let external_root_descendants = hierarchy::fresh_external_root_descendants(
+            inner.analyzer_store().retention_budget(),
+            memo_budget,
+        );
+        let external_index = crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(
+            inner.analyzer_store().retention_budget(),
+            memo_budget,
+        );
+        let import_inventory = fresh_import_inventory(inner.analyzer_store().retention_budget());
         Self {
             inner,
-            memo_caches: Arc::new(JavaMemoCaches::new(memo_budget)),
-            import_inventory: fresh_import_inventory(),
-            external_root_descendants: hierarchy::fresh_external_root_descendants(memo_budget),
+            memo_caches,
+            external_root_hierarchy_index,
+            import_inventory,
+            external_root_descendants,
             java_config,
             selection_authority,
-            external_index: crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(memo_budget),
+            external_index,
         }
     }
 
@@ -683,6 +780,7 @@ impl JavaAnalyzer {
                 &owner,
                 member_name,
                 &self.package_name_of(file).unwrap_or_default(),
+                crate::analyzer::jvm::external::JvmMemberKind::Method,
             ) {
                 Some(member) => (
                     BoundaryStatus::ExternalIndexed,
@@ -711,7 +809,7 @@ impl JavaAnalyzer {
         inputs.registration_current_for_owner(
             self,
             &self.external_index,
-            self.inner.analyzer_store(),
+            self.inner.analyzer_store().as_ref(),
         )
     }
 
@@ -723,7 +821,7 @@ impl JavaAnalyzer {
             self,
             &self.external_index,
             &self.java_config,
-            self.inner.analyzer_store(),
+            self.inner.analyzer_store().as_ref(),
         )
     }
 
@@ -738,7 +836,7 @@ impl JavaAnalyzer {
                 brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::JavaExternalDeclarations,
             ),
             &self.java_config,
-            self.inner.analyzer_store(),
+            self.inner.analyzer_store().as_ref(),
         )
     }
 
@@ -751,7 +849,7 @@ impl JavaAnalyzer {
                 brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::JavaExternalDeclarations,
             ),
             &self.java_config,
-            self.inner.analyzer_store(),
+            self.inner.analyzer_store().as_ref(),
         )
     }
 
@@ -765,13 +863,13 @@ impl JavaAnalyzer {
         JvmExternalDeclarations::acquired(self.external_declaration_acquisition(), packs)
     }
 
-    pub(crate) fn external_declarations_for_source_jdk(
+    pub(crate) fn external_declarations_for_jdk_identity(
         &self,
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
-        artifact_sha256: &str,
+        identity: &crate::analyzer::jvm::external::SelectedJdkIdentity,
     ) -> JvmExternalDeclarations<'_> {
         self.external_declarations(packs)
-            .select_jdk_artifact(artifact_sha256)
+            .select_jdk_identity(identity)
     }
 
     pub(crate) fn bulk_file_states(
@@ -836,21 +934,49 @@ impl JavaFileClassIndex {
 }
 
 brokk_bifrost_core::domain_memo_set! {
-    #[derive(Default)]
     struct JavaFileClassIndexMemo {
-        by_file: brokk_bifrost_core::domain_memo::ReplayingStore<
-            Mutex<HashMap<ProjectFile, Arc<JavaFileClassIndexEntry>>>,
-        >,
+        by_file: brokk_bifrost_core::domain_memo::ReplayingRegion<ProjectFile, JavaFileClassIndexEntry>,
     }
 }
 
-/// An index with the stable reasons of the build that produced it; a hit
-/// replays them.
 struct JavaFileClassIndexEntry {
     index: JavaFileClassIndex,
-    reasons: Box<[brokk_bifrost_analysis::analyzer::QueryReadIncomplete]>,
+    receipt: brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
 }
 impl brokk_bifrost_core::domain_memo::ReplayEntry for JavaFileClassIndexEntry {}
+impl brokk_bifrost_core::retention_budget::RetainedBytes for JavaFileClassIndexEntry {
+    fn retained_bytes(&self) -> usize {
+        self.receipt
+            .allocated_bytes()
+            .saturating_add(
+                self.index
+                    .classes_by_fqn
+                    .capacity()
+                    .saturating_mul(2)
+                    .saturating_mul(std::mem::size_of::<(String, Vec<CodeUnit>)>() + 1),
+            )
+            .saturating_add(
+                self.index
+                    .classes_by_fqn
+                    .iter()
+                    .map(|(name, units)| {
+                        name.capacity()
+                            .saturating_add(
+                                units
+                                    .capacity()
+                                    .saturating_mul(std::mem::size_of::<CodeUnit>()),
+                            )
+                            .saturating_add(
+                                units
+                                    .iter()
+                                    .map(|unit| unit.allocated_bytes())
+                                    .fold(0usize, usize::saturating_add),
+                            )
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+    }
+}
 
 impl JavaSource for JavaAnalyzer {
     fn creation_constructor_refused(
@@ -901,16 +1027,15 @@ impl JavaSource for JavaAnalyzer {
         let cache_fill = brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
 
         if let Some(package) = self.memo_caches.package_names.get(file) {
-            return Some(package);
+            return Some(Arc::clone(&*package));
         }
         let package: Arc<str> = Arc::from(self.inner.package_name_of(file)?);
         {
             let cache_key = file.clone();
-            let cache_value = Arc::clone(&package);
             if cache_fill.is_complete() {
                 self.memo_caches
                     .package_names
-                    .insert(cache_key, cache_value);
+                    .insert(cache_key, Arc::clone(&package));
             }
         };
         Some(package)
@@ -919,7 +1044,7 @@ impl JavaSource for JavaAnalyzer {
     fn resolved_imports(&self, file: &ProjectFile) -> Arc<HashMap<String, CodeUnit>> {
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
-        self.resolve_imports(token, file)
+        Arc::new((**self.resolve_imports(token, file)).clone())
     }
 
     fn forward_definition_fqn(&self, fqn: &str) -> Vec<CodeUnit> {
@@ -953,48 +1078,27 @@ impl JavaSource for JavaAnalyzer {
         let memo = self
             .inner
             .active_query_request_memo::<JavaFileClassIndexMemo>();
-        let index = match &memo {
-            Some(memo) => {
-                let cached = memo
-                    .by_file
-                    .lock()
-                    .expect("Java file class index memo poisoned")
-                    .get(file)
-                    .cloned();
-                match cached {
-                    Some(index) => {
-                        brokk_bifrost_analysis::analyzer::common::replay_query_read_incompleteness(
-                            &index.reasons,
-                        );
-                        return index.index.unique_class(fqn);
-                    }
-                    None => {
-                        let (built, receipt) =
-                            brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(
-                                self,
-                                || JavaFileClassIndex::build(self.inner.declarations(file)),
-                            );
-                        // Unattributed reads cannot be replayed by this lightweight memo.
-                        if receipt.has_execution_dependences() || receipt.unattributed_reads() > 0 {
-                            return built.unique_class(fqn);
-                        }
-                        let index = Arc::new(JavaFileClassIndexEntry {
-                            index: built,
-                            reasons: receipt.stable_reasons().to_vec().into_boxed_slice(),
-                        });
-                        memo.by_file
-                            .lock()
-                            .expect("Java file class index memo poisoned")
-                            .entry(file.clone())
-                            .or_insert_with(|| Arc::clone(&index))
-                            .clone()
-                    }
-                }
-            }
-            None => {
-                return JavaFileClassIndex::build(self.inner.declarations(file)).unique_class(fqn);
-            }
+        let Some(memo) = memo else {
+            return JavaFileClassIndex::build(self.inner.declarations(file)).unique_class(fqn);
         };
+        if let Some(index) = memo.by_file.peek(file) {
+            index.receipt.replay();
+            return index.index.unique_class(fqn);
+        }
+        let (built, receipt) =
+            brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(self, || {
+                JavaFileClassIndex::build(self.inner.declarations(file))
+            });
+        if receipt.has_execution_dependences() || receipt.unattributed_reads() > 0 {
+            return built.unique_class(fqn);
+        }
+        let index = memo.by_file.insert(
+            file.clone(),
+            JavaFileClassIndexEntry {
+                index: built,
+                receipt,
+            },
+        );
         index.index.unique_class(fqn)
     }
 
@@ -1138,6 +1242,14 @@ impl CodeUnitIndex for JavaAnalyzer {
 
     delegate_inner_methods! {
         fn indexed_source(&self, file: &ProjectFile) -> Option<String>;
+        fn shared_usage_parse(
+            &self,
+            file: &ProjectFile,
+            source: std::borrow::Cow<'_, str>,
+            spec_id: &'static str,
+            spec: brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec<'_>,
+            cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        ) -> Result<Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>, brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure>;
     }
 
     delegate_inner_methods! {
@@ -1195,6 +1307,7 @@ impl CodeUnitIndex for JavaAnalyzer {
 
     delegate_inner_methods! {
         fn declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit>;
+        fn declares(&self, file: &ProjectFile, unit: &CodeUnit) -> bool;
     }
 
     fn definitions(&self, fq_name: &str) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
@@ -1207,6 +1320,10 @@ impl CodeUnitIndex for JavaAnalyzer {
 
     fn direct_children_in_file(&self, code_unit: &CodeUnit) -> Vec<CodeUnit> {
         self.inner.direct_children_in_file(code_unit)
+    }
+
+    fn location_children_in_file(&self, code_unit: &CodeUnit) -> Vec<CodeUnit> {
+        self.inner.location_children_in_file(code_unit)
     }
 
     fn parent_of(&self, code_unit: &CodeUnit) -> Option<CodeUnit> {
@@ -1290,6 +1407,17 @@ impl CodeUnitIndex for JavaAnalyzer {
 }
 
 impl IAnalyzer for JavaAnalyzer {
+    fn ensure_resolution_for_tool(
+        &self,
+        build: &brokk_bifrost_analysis::CancellationToken,
+        wait: &brokk_bifrost_analysis::CancellationToken,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        self.inner.ensure_resolution_for_tool(build, wait)
+    }
+
     fn resolve_annotation_type(
         &self,
         workspace: &dyn IAnalyzer,
@@ -1305,27 +1433,6 @@ impl IAnalyzer for JavaAnalyzer {
             annotation_range,
             cancellation,
         ))
-    }
-
-    fn java_expression_lambda_result_use(
-        &self,
-        workspace: &dyn IAnalyzer,
-        snapshot: Option<&ActiveSemanticModelSnapshot>,
-        file: &ProjectFile,
-        source: &str,
-        range: Range,
-        remaining_work: &mut usize,
-        cancellation: &CancellationToken,
-    ) -> Option<JavaCallResultUse> {
-        crate::analyzer::usages::get_definition::java::lambda::java_expression_lambda_result_use(
-            workspace,
-            snapshot,
-            file,
-            source,
-            range,
-            remaining_work,
-            cancellation,
-        )
     }
 
     fn local_assignment_conversion_prover<'a>(
@@ -1361,13 +1468,9 @@ impl IAnalyzer for JavaAnalyzer {
         let source = self.inner.file_source(file)?;
         let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
             .expect("source blob hash");
-        // Analyzer clones share this cache, including across editor snapshots.
-        // A proof can depend on any file in that snapshot, not just this blob.
-        let overlay = self
-            .project()
-            .overlay_content()
-            .map(|content| content.digest());
-        let key = (oid, file.clone(), overlay);
+        // The key is the exact blob plus its coordinate: a proof depends on
+        // the file's own source, and a different blob is a different proof.
+        let key = (oid, file.clone());
         let mut fill_reuse = brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict::Content;
         let result = self.memo_caches.statement_facts.read(
             &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(self),
@@ -1377,7 +1480,7 @@ impl IAnalyzer for JavaAnalyzer {
                     return Ok::<_, ()>(rows);
                 }
                 let mut cacheable = false;
-                let entry = Arc::new(capture.try_build_weighted(|| {
+                let entry = capture.try_build_weighted(|| {
             let scope = AnalyzerQueryScope::capturing_read_incompleteness(self);
             self.inner
                 .record_read_key(self.inner.file_read_key(file, oid, brokk_bifrost_core::gitblob::ParseVariant::Empty
@@ -1526,14 +1629,12 @@ impl IAnalyzer for JavaAnalyzer {
                     brokk_bifrost_analysis::analyzer::reuse_verdict::ExecutionCause::Other,
                 );
             }
+            rows.charge_to_budget(&cache.budget);
             let rows = Arc::new(rows);
-            let bytes = rows.estimated_retained_bytes()
-                + brokk_bifrost_analysis::analyzer::cache_weight::estimate_project_file(file) as usize;
+            let bytes = std::mem::size_of::<Arc<brokk_bifrost_core::analyzer::statement_facts::StatementFactRows>>();
             Ok::<_, ()>((rows, bytes))
-                })?);
-                if cacheable {
-                    cache.insert(key, Arc::clone(&entry));
-                }
+                })?;
+                let entry = if cacheable { cache.insert(key, entry) } else { Arc::new(entry) };
                 Ok(entry)
             },
         ).ok()?;
@@ -1673,12 +1774,24 @@ impl IAnalyzer for JavaAnalyzer {
             let (inner, effects) = self
                 .inner
                 .update_with_listing_report(changed_files, listing);
-            let external_index = self.external_index.updated(self.memo_caches.budget_bytes());
+            let external_index = self.external_index.updated(
+                self.inner.analyzer_store().retention_budget(),
+                self.memo_caches.budget_bytes(),
+            );
             (
                 Self {
-                    memo_caches: Arc::new(JavaMemoCaches::new(self.memo_caches.budget_bytes())),
-                    import_inventory: fresh_import_inventory(),
+                    memo_caches: Arc::new(JavaMemoCaches::new(
+                        self.inner.analyzer_store().retention_budget(),
+                        self.memo_caches.budget_bytes(),
+                    )),
+                    external_root_hierarchy_index: cache::fresh_external_root_hierarchy_index(
+                        self.inner.analyzer_store().retention_budget(),
+                    ),
+                    import_inventory: fresh_import_inventory(
+                        self.inner.analyzer_store().retention_budget(),
+                    ),
                     external_root_descendants: hierarchy::fresh_external_root_descendants(
+                        self.inner.analyzer_store().retention_budget(),
                         self.memo_caches.budget_bytes(),
                     ),
                     java_config: self.java_config.clone(),
@@ -1703,6 +1816,13 @@ impl IAnalyzer for JavaAnalyzer {
     }
 
     fn import_analysis_provider(&self) -> Option<&dyn ImportAnalysisProvider> {
+        Some(self)
+    }
+
+    fn exact_receiver_dispatch_provider_for_file(
+        &self,
+        _file: &ProjectFile,
+    ) -> Option<&dyn brokk_bifrost_analysis::analyzer::i_analyzer::ExactReceiverDispatch> {
         Some(self)
     }
 
@@ -1741,6 +1861,7 @@ impl IAnalyzer for JavaAnalyzer {
     }
 
     delegate_inner_methods! {
+        fn workspace_scope_read_key(&self, languages: &[Language]) -> brokk_bifrost_analysis::analyzer::ReadKey;
         fn workspace_content_identities(
         &self,
     ) -> Option<brokk_bifrost_analysis::analyzer::content_identity::WorkspaceContentIdentities>;
@@ -1781,10 +1902,6 @@ impl IAnalyzer for JavaAnalyzer {
         file: &ProjectFile,
     ) -> Option<Vec<brokk_bifrost_core::analyzer::model::ParseError>> {
         self.inner.parse_errors(file)
-    }
-
-    delegate_inner_methods! {
-        fn extract_call_receiver(&self, reference: &str) -> Option<String>;
     }
 
     fn is_access_expression(&self, file: &ProjectFile, start_byte: usize, end_byte: usize) -> bool {
@@ -1957,18 +2074,19 @@ impl IAnalyzer for JavaAnalyzer {
 
 #[cfg(any(test, feature = "test-support"))]
 impl brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerTestHooks for JavaAnalyzer {
-    fn reset_java_usage_evidence_cache_stats_for_test(&self) {
+    fn reset_usage_evidence_cache_stats_for_test(&self) {
         self.inner
             .test_hooks()
-            .reset_java_usage_evidence_cache_stats_for_test();
+            .reset_usage_evidence_cache_stats_for_test();
     }
 
-    fn java_usage_evidence_cache_stats_for_test(
+    fn usage_evidence_cache_stats_for_test(
         &self,
-    ) -> brokk_bifrost_analysis::analyzer::usages::java_usage_evidence_cache::JavaUsageEvidenceCacheStats{
+    ) -> brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceCacheStats
+    {
         self.inner
             .test_hooks()
-            .java_usage_evidence_cache_stats_for_test()
+            .usage_evidence_cache_stats_for_test()
     }
 
     delegate_inner_test_hook_methods! {
@@ -2123,11 +2241,23 @@ fn statement_nested_procedure(node: tree_sitter::Node<'_>) -> bool {
 }
 
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for JavaAnalyzer {
+    fn resolution_backfill_provider(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider,
+    > {
+        Some(&self.inner)
+    }
+
     fn set_pinned_jvm_workspace_snapshots(
         &mut self,
-        snapshots: Arc<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>,
+        snapshots: Option<Arc<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>>,
+        identities: Option<
+            Arc<brokk_bifrost_analysis::analyzer::content_identity::WorkspaceContentIdentities>,
+        >,
     ) {
-        self.inner.set_pinned_jvm_workspace_snapshots(snapshots);
+        self.inner
+            .set_pinned_jvm_workspace_snapshots(snapshots, identities);
     }
 
     fn analyzer(&self) -> &dyn IAnalyzer {
@@ -2283,9 +2413,215 @@ fn java_scope_header<'tree>(statement: tree_sitter::Node<'tree>) -> Option<Scope
     }
 }
 
+struct JavaWorkspaceImportResolver<'a> {
+    java: &'a JavaAnalyzer,
+    kotlin: &'a crate::analyzer::kotlin::KotlinAnalyzer,
+}
+
+impl brokk_bifrost_analysis::analyzer::languages::WorkspaceImportResolver
+    for JavaWorkspaceImportResolver<'_>
+{
+    fn resolve_file(
+        &self,
+        _token: QueryToken<'_>,
+        file: &ProjectFile,
+        imports: &[brokk_bifrost_core::analyzer::model::ImportInfo],
+    ) -> brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedUnits {
+        // The delegate's whole-file memo records external dependency gaps.
+        let units = (**self.java.imported_code_units_of(file)).clone();
+        self.resolve_peers(file, imports, units)
+    }
+
+    fn resolve(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+        imports: &[brokk_bifrost_core::analyzer::model::ImportInfo],
+    ) -> brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedUnits {
+        let units = self
+            .java
+            .resolve_import_infos(token, imports)
+            .into_values()
+            .collect();
+        self.resolve_peers(file, imports, units)
+    }
+}
+
+impl JavaWorkspaceImportResolver<'_> {
+    fn kotlin_types<'a>(
+        &self,
+        cache: &'a mut HashMap<String, Vec<CodeUnit>>,
+        name: &str,
+    ) -> &'a [CodeUnit] {
+        cache.entry(name.to_owned()).or_insert_with(|| {
+            brokk_bifrost_jvm::realm::JvmRealmMember::forward_definition_fqn(self.kotlin, name)
+                .into_iter()
+                .filter(|unit| {
+                    unit.is_class()
+                        && !unit.is_synthetic()
+                        && unit.fq_name() == name
+                        && !brokk_bifrost_core::analyzer::capabilities::TypeAliasProvider::is_type_alias(self.kotlin, unit)
+                })
+                .collect()
+        })
+    }
+
+    fn resolve_peers(
+        &self,
+        file: &ProjectFile,
+        imports: &[brokk_bifrost_core::analyzer::model::ImportInfo],
+        units: HashSet<CodeUnit>,
+    ) -> brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedUnits {
+        use brokk_bifrost_core::analyzer::capabilities::{
+            WorkspaceImportGap, WorkspaceImportGapCause as Cause, WorkspaceImportedUnits,
+        };
+        let mut result = WorkspaceImportedUnits {
+            units,
+            gaps: Vec::new(),
+        };
+        let inventory = self.kotlin.top_level_inventory();
+        let mut lookup_cache = HashMap::default();
+        for import in imports {
+            let Some(path) = import.path.as_ref() else {
+                continue;
+            };
+            let is_static = path.is_static_member_import();
+            let owner = if is_static && !import.is_wildcard {
+                match path.segments.split_last() {
+                    Some((_, owner)) => owner,
+                    None => continue,
+                }
+            } else {
+                path.segments.as_slice()
+            };
+            if owner.is_empty() {
+                continue;
+            }
+            let name = owner.join(".");
+            // A nested Kotlin declaration has a top-level owner in the same
+            // package. Without a matching package no peer can name this path.
+            let may_have_kotlin_type = inventory.by_package.contains_key("")
+                || (1..=owner.len())
+                    .any(|end| inventory.by_package.contains_key(&owner[..end].join(".")));
+            if !is_static && import.is_wildcard {
+                if inventory.by_package.contains_key(&name) {
+                    result.gaps.push(WorkspaceImportGap {
+                        cause: Cause::KotlinPackageStar,
+                    });
+                }
+                let types = if may_have_kotlin_type {
+                    self.kotlin_types(&mut lookup_cache, &name)
+                } else {
+                    &[]
+                };
+                if !types.is_empty() {
+                    result.units.extend(types.iter().cloned());
+                    result.gaps.push(WorkspaceImportGap {
+                        cause: Cause::TypeMemberStar,
+                    });
+                }
+                continue;
+            }
+            let peer_units = if may_have_kotlin_type {
+                self.kotlin_types(&mut lookup_cache, &name)
+            } else {
+                &[]
+            };
+            let peer_found = !peer_units.is_empty();
+            result.units.extend(peer_units.iter().cloned());
+            if peer_found && is_static {
+                result.gaps.push(WorkspaceImportGap {
+                    cause: Cause::StaticKotlinMember,
+                });
+                continue;
+            }
+            let package = owner[..owner.len() - 1].join(".");
+            let kotlin_package = inventory.by_package.contains_key(&package)
+                || (may_have_kotlin_type
+                    && (1..owner.len()).any(|end| {
+                        !self
+                            .kotlin_types(&mut lookup_cache, &owner[..end].join("."))
+                            .is_empty()
+                    }));
+            if !peer_found && kotlin_package {
+                // The unit resolver omits Java static imports; the file route
+                // resolves each import's owner and retains its attribution.
+                let java_found = self
+                    .java
+                    .imported_files_from_infos(file, std::slice::from_ref(import))
+                    .is_some_and(|files| !files.is_empty());
+                if !java_found {
+                    result.gaps.push(WorkspaceImportGap {
+                        cause: Cause::UnresolvedInKotlinPackage,
+                    });
+                }
+            }
+        }
+        result
+    }
+}
+
 impl LanguageSupport for JavaSupport {
+    fn workspace_import_resolver<'a>(
+        &self,
+        workspace: &'a brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::languages::WorkspaceImportResolver + 'a>>
+    {
+        let java = workspace
+            .delegates()
+            .get(&Language::Java)?
+            .as_any()
+            .downcast_ref::<JavaAnalyzer>()?;
+        let kotlin = workspace
+            .delegates()
+            .get(&Language::Kotlin)?
+            .as_any()
+            .downcast_ref::<crate::analyzer::kotlin::KotlinAnalyzer>()?;
+        Some(Box::new(JavaWorkspaceImportResolver { java, kotlin }))
+    }
+
+    fn identity_trailing_comma_kinds(&self) -> &'static [&'static str] {
+        &["array_initializer"]
+    }
+
+    fn identity_literal_text_kinds(&self) -> &'static [&'static str] {
+        &["string_literal"]
+    }
+
+    fn supports_light_adapter(&self) -> bool {
+        true
+    }
+
+    fn light_adapter(
+        &self,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter>>
+    {
+        Some(Box::new(self::adapter::JavaAdapter))
+    }
+
     fn locals_are_definitely_assigned(&self) -> bool {
         true
+    }
+
+    fn java_expression_lambda_result_use(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        snapshot: Option<&ActiveSemanticModelSnapshot>,
+        file: &ProjectFile,
+        source: &str,
+        range: Range,
+        remaining_work: &mut usize,
+        cancellation: &CancellationToken,
+    ) -> Option<brokk_bifrost_jvm::java::structural::JavaCallResultUse> {
+        crate::analyzer::usages::get_definition::java::lambda::java_expression_lambda_result_use(
+            analyzer,
+            snapshot,
+            file,
+            source,
+            range,
+            remaining_work,
+            cancellation,
+        )
     }
 
     fn dispatch_special_call_site(
@@ -2493,7 +2829,8 @@ impl LanguageSupport for JavaSupport {
         let basis = crate::analyzer::jvm::external::jvm_dependency_basis(config, project)?;
         let under = crate::analyzer::jvm::external::JvmExternalDeclarationIndex::build_under_basis(
             config,
-            project.root(),
+            brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project),
+            crate::analyzer::jvm::external::JvmRepositoryBase::for_project(project),
             &basis,
         )?
         .gap_identity();
@@ -2512,7 +2849,8 @@ impl LanguageSupport for JavaSupport {
         Some(
             crate::analyzer::jvm::external::JvmExternalDeclarationIndex::build_under_basis(
                 config,
-                project.root(),
+                brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(project),
+                crate::analyzer::jvm::external::JvmRepositoryBase::for_project(project),
                 basis,
             )?
             .gap_identity(),
@@ -2907,6 +3245,42 @@ impl LanguageSupport for JavaSupport {
         Some(&call_conversion::CALL_ARGUMENT_CONVERSION_PROVER)
     }
 
+    fn residual_conversion_runs_no_user_code(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        source: &std::sync::Arc<str>,
+        conversion: std::ops::Range<usize>,
+    ) -> bool {
+        crate::analyzer::java::residual_conversion::call_result_conversion_runs_no_user_code(
+            analyzer, file, source, conversion,
+        )
+    }
+
+    fn class_initialization_runs_no_user_code(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        source: &std::sync::Arc<str>,
+        class: std::ops::Range<usize>,
+    ) -> bool {
+        crate::analyzer::java::class_initialization::class_initialization_runs_no_user_code(
+            analyzer, file, source, class,
+        )
+    }
+
+    fn coverage_residual_conversion_runs_no_user_code(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        source: &std::sync::Arc<str>,
+        site: brokk_bifrost_analysis::analyzer::semantic::ResidualConversionSite,
+    ) -> bool {
+        crate::analyzer::java::residual_conversion::coverage_conversion_runs_no_user_code(
+            analyzer, file, source, site,
+        )
+    }
+
     fn expand_imported_external_callee(
         &self,
         analyzer: &dyn IAnalyzer,
@@ -2988,6 +3362,22 @@ impl LanguageSupport for JavaSupport {
         checked_exceptions::uncaught_edges_of_total_handlers(analyzer, file, syntax, semantics)
     }
 
+    /// A `try` with a catch clause for `java.lang.Throwable` catches every
+    /// exception; see
+    /// [`checked_exceptions::dispatcher_handlers_are_exhaustive`].
+    fn handler_dispatcher_is_exhaustive(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        semantics: &brokk_bifrost_analysis::analyzer::semantic::ProcedureSemantics,
+        dispatcher: brokk_bifrost_analysis::analyzer::semantic::ProgramPointId,
+    ) -> bool {
+        checked_exceptions::dispatcher_handlers_are_exhaustive(
+            analyzer, file, syntax, semantics, dispatcher,
+        )
+    }
+
     /// Java keeps method names and variable names in separate namespaces (JLS
     /// 6.5.7): a local `int value = 7` does not shadow `value(item)`, and only
     /// the method-invocation path can say which overload the call reaches. A
@@ -3050,15 +3440,15 @@ impl LanguageSupport for JavaSupport {
     fn configure_dependency_workspace(
         &self,
         config: &mut brokk_bifrost_core::analyzer::config::AnalyzerConfig,
-        project_root: &std::path::Path,
+        project: &dyn brokk_bifrost_analysis::analyzer::Project,
     ) -> Result<(), brokk_bifrost_analysis::analyzer::store::StoreError> {
-        crate::analyzer::jvm::dependency_packs::configure_dependency_workspace(config, project_root)
+        crate::analyzer::jvm::dependency_packs::configure_dependency_workspace(config, project)
     }
 
     fn dependency_source_artifacts(
         &self,
         config: &brokk_bifrost_core::analyzer::config::AnalyzerConfig,
-        project_root: &std::path::Path,
+        host_root: Option<&std::path::Path>,
         outcomes: &[brokk_bifrost_analysis::analyzer::workspace::DependencyPackEcosystemOutcome],
     ) -> Option<
         brokk_bifrost_core::hash::HashMap<
@@ -3067,9 +3457,7 @@ impl LanguageSupport for JavaSupport {
         >,
     > {
         crate::analyzer::jvm::dependency_packs::prepared_jdk_artifacts_for_source_bindings(
-            config,
-            project_root,
-            outcomes,
+            config, host_root, outcomes,
         )
     }
 
@@ -3264,15 +3652,28 @@ impl LanguageSupport for JavaSupport {
     }
 }
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for JavaSupport {
+    fn contextual_function_type(
+        &self,
+        request: brokk_bifrost_resolution::resolution::language_hooks::ContextualFunctionTypeRequest<'_>,
+        source: &mut dyn brokk_bifrost_resolution::resolution::language_hooks::ContextualFunctionTypeSource,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<
+        brokk_bifrost_resolution::resolution::language_hooks::ContextualFunctionTypeRead,
+    > {
+        contextual_lambda::contextual_function_type(request, source)
+    }
+
+    fn publishes_closure_literals(&self) -> bool {
+        true
+    }
+
     fn uses_point_expression_value_slot(&self) -> bool {
         true
     }
 
     fn precedence_rules(
         &self,
-    ) -> &'static dyn brokk_bifrost_analysis::analyzer::resolution::precedence::PrecedenceRules
-    {
-        use brokk_bifrost_analysis::analyzer::resolution::precedence;
+    ) -> &'static dyn brokk_bifrost_resolution::resolution::precedence::PrecedenceRules {
+        use brokk_bifrost_resolution::resolution::precedence;
         precedence::JAVA_PRECEDENCE_RULES
     }
 
@@ -3303,7 +3704,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for JavaSuppo
         _files: &std::collections::BTreeSet<ProjectFile>,
         inputs: &mut std::collections::BTreeSet<ProjectFile>,
     ) -> std::io::Result<()> {
-        crate::analyzer::jvm::dependency_evidence::include_runtime_pins(project, inputs);
+        crate::analyzer::jvm::dependency_evidence::include_runtime_pins(project, inputs)?;
         Ok(())
     }
 
@@ -3325,10 +3726,10 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for JavaSuppo
             &selected, limits,
         )
     }
-fn call_applicability_adapter(
+    fn type_in_call_position(
         &self,
-    ) -> Option<&'static dyn brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter>{
-        Some(&call_applicability::JAVA_CALL_APPLICABILITY_ADAPTER)
+    ) -> brokk_bifrost_resolution::resolution::language_hooks::TypeInCallPosition {
+        brokk_bifrost_resolution::resolution::language_hooks::TypeInCallPosition::Nothing
     }
 }
 
@@ -3568,5 +3969,42 @@ mod receiver_query;
 impl crate::analyzer::jvm::hierarchy::JvmDerivedAnalyzer for JavaAnalyzer {
     fn request_memos(&self) -> Option<Arc<brokk_bifrost_core::domain_memo::DomainMemoRegistry>> {
         self.inner.active_query_request_registry()
+    }
+}
+
+impl brokk_bifrost_resolution::resolution::solver_language_hooks::SolverLanguageHooks
+    for JavaSupport
+{
+    fn call_applicability_adapter(
+        &self,
+    ) -> Option<&'static dyn brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter>{
+        Some(&call_applicability::JAVA_CALL_APPLICABILITY_ADAPTER)
+    }
+}
+
+#[cfg(test)]
+mod view_cache_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn project_clones_keep_external_hierarchy_memos_view_local() {
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
+            .file("Example.java", "class Example {}\n")
+            .build();
+        let analyzer = JavaAnalyzer::new(project.project_arc());
+        let overlay = analyzer.clone_with_project(project.project_arc());
+        let warm = analyzer.clone_for_index_warm(project.project_arc());
+        assert!(!Arc::ptr_eq(&analyzer.memo_caches, &overlay.memo_caches));
+        assert!(Arc::ptr_eq(&analyzer.memo_caches, &warm.memo_caches));
+        for clone in [&overlay, &warm] {
+            assert!(!Arc::ptr_eq(
+                &analyzer.external_root_hierarchy_index,
+                &clone.external_root_hierarchy_index
+            ));
+            assert!(!Arc::ptr_eq(
+                &analyzer.external_root_descendants,
+                &clone.external_root_descendants,
+            ));
+        }
     }
 }

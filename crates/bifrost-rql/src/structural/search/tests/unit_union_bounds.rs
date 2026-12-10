@@ -1,5 +1,5 @@
 use super::*;
-use crate::structural::search::units::{CodeQueryExecutionScope, execute_code_query_unit};
+use crate::structural::search::{CodeQueryExecutionScope, execute_code_query_unit};
 
 #[test]
 fn union_units_retain_an_earlier_leafs_physical_truncation() {

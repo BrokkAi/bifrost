@@ -580,6 +580,11 @@ pub struct BenchmarkSuite {
     pub(crate) sources: &'static [Source],
     /// What the source table leaves out. These gaps apply to every category.
     pub(crate) source_gaps: &'static [CoverageGap],
+    /// The procedures the analysis enters as execution roots, shared by every
+    /// category. An edition whose input arrives through a parameter or a
+    /// called method needs none; one whose handlers are reached only through
+    /// framework registration names them here.
+    pub(crate) entry_points: &'static [EntryPoint],
     /// The scored categories, in a fixed order so the artifact is byte-stable
     /// across runs.
     pub(crate) categories: &'static [CategorySpec],
@@ -647,6 +652,16 @@ pub(crate) struct CoverageGap {
     /// A CodeQuery `match` object, as JSON, that selects the left-out
     /// operations.
     pub(crate) uncovered: Option<&'static str>,
+}
+
+/// One procedure the analysis enters as an execution root without tainting
+/// any of its parameters. The sources then bind inside the entered body.
+/// Entry is an authored premise about the edition's registration convention;
+/// the policy does not prove that a framework dispatches to the procedure.
+pub(crate) struct EntryPoint {
+    /// An RQL declaration pattern, rendered inside the suite's `language`
+    /// form, that selects the entered procedures.
+    pub(crate) selector: &'static str,
 }
 
 /// One attacker-controlled source.
@@ -785,6 +800,9 @@ pub static BENCHMARK_JAVA: BenchmarkSuite = BenchmarkSuite {
     // trustbound) are not source-to-sink taint problems and are deliberately
     // out of scope.
     source_gaps: &[],
+    // Servlet handlers are ordinary methods that receive the request as a
+    // parameter, so the analysis roots them without an authored entry.
+    entry_points: &[],
     categories: &[
         // The JDBC lane (`prepareStatement` .. `addBatch`) plus the Spring
         // `JdbcTemplate` lane. The Benchmark routes 156 of its `sqli` cases
@@ -961,6 +979,17 @@ pub static BENCHMARK_PYTHON: BenchmarkSuite = BenchmarkSuite {
             uncovered: Some(r#"{"kind": "call", "callee": {"name": "request_wrapper"}}"#),
         },
     ],
+    // Every case registers its views inside `def init(app):` with
+    // `@app.route(...)`, and a view takes no parameters: it reads the
+    // module-level `request`. Nothing calls a view, so without an authored
+    // entry the analysis never enters the bodies the sources and sinks sit in
+    // (#15951). Both the GET and the POST view of a case are entered; the GET
+    // view either renders a template or delegates to the POST view.
+    entry_points: &[EntryPoint {
+        selector: r#"(function :decorators [
+              (decorator :name "route"
+                :has (call :callee (name "route") :receiver (name "app")))])"#,
+    }],
     categories: &[
         // `sqlite3.Cursor.execute(sql)`.
         CategorySpec {
@@ -1168,6 +1197,29 @@ pub fn build_policy(
             }
         }
     }
+    let mut entries = String::new();
+    let entry_endpoints = suite.languages.iter().flat_map(|language| {
+        suite
+            .entry_points
+            .iter()
+            .map(move |entry| (*language, entry))
+    });
+    for (index, (language, entry)) in entry_endpoints.enumerate() {
+        entries.push_str(&format!(
+            "          (entry-point :id entry-{index}\n\
+             \x20           :selector (rql :schema-version 1\n\
+             \x20             (language {language}\n\
+             \x20               {selector})))\n",
+            selector = entry.selector,
+        ));
+    }
+    // A suite without entries renders no `:entry-points` field, so its
+    // policies read exactly as they did before suites could declare one.
+    let entry_points = if entries.is_empty() {
+        String::new()
+    } else {
+        format!("\x20   :entry-points (endpoint-set :entries [\n{entries}          ])\n")
+    };
     let reasons = suite
         .coverage_gaps(category)
         .map(|gap| gap.reason)
@@ -1198,6 +1250,7 @@ pub fn build_policy(
         \x20   :mode may\n\
         \x20   :call-modeling (call-modeling :unmodeled {call_modeling})\n\
         \x20   :sources (endpoint-set :entries [\n{sources}          ])\n\
+        {entry_points}\
         \x20   :sinks (endpoint-set :entries [\n{sinks}          ]))\n\
         \x20 :classification (classification\n\
         \x20   :fallback (classification-id :taxonomy {taxonomy:?} :id {taxonomy_id:?})))\n",
@@ -1619,17 +1672,14 @@ fn prepare_python(
         python_declared_environment_project_config(work, &environment, &limits, None)
             .map_err(|error| format!("derive the Python projectConfig: {error:?}"))?;
 
-    let catalog = SemanticPackCatalog::open(
-        &inputs.catalog_root,
-        CatalogOpenMode::ReadOnly,
-        CatalogOptions::default(),
-    )
-    .map_err(|error| {
-        format!(
-            "open operator catalog {}: {error}",
-            inputs.catalog_root.display()
-        )
-    })?;
+    let catalog =
+        SemanticPackCatalog::open_private_snapshot(&inputs.catalog_root, CatalogOptions::default())
+            .map_err(|error| {
+                format!(
+                    "open operator catalog {}: {error}",
+                    inputs.catalog_root.display()
+                )
+            })?;
     let mut premium_pack_ids = Vec::new();
     let mut controls = Vec::new();
     for (distribution, artifact) in PYTHON_DISTRIBUTIONS.iter().zip(&artifacts) {
@@ -1670,6 +1720,7 @@ fn prepare_python(
         approximate_standard_libraries: Vec::new(),
         bifrost_version: bifrost_version()?,
         evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
             language: "python".to_owned(),
             ecosystem: "python".to_owned(),
             package: None,
@@ -2202,6 +2253,7 @@ pub struct PackSpec {
 pub struct RunResult {
     pub scoreboard: Scoreboard,
     pub label_set: LabelSet,
+    /// Pack IDs selected by runtime activation (Python includes versions).
     pub activated_pack_ids: Vec<String>,
     /// Packs that could not be compiled or registered, with the reason. A
     /// mandatory pack failing aborts the run; an optional one is recorded here
@@ -2342,6 +2394,7 @@ fn load_pack(spec: &PackSpec) -> Result<LoadedPack, String> {
     let compiled = compile_source(SourceFormat::Json, &source, &CompilerOptions::default())
         .map_err(|diagnostics| format!("compile pack {}: {diagnostics:#?}", spec.pack_id))?;
     let evidence = SemanticModelActivationEvidence {
+            authored_block: None,
         language: "java".to_owned(),
         ecosystem: spec.ecosystem.clone(),
         package: spec.package.clone(),
@@ -2443,7 +2496,6 @@ fn prepare_java(
     })?;
     let mut evidence = Vec::new();
     let mut controls = Vec::new();
-    let mut activated_pack_ids = Vec::new();
     let mut skipped_packs = Vec::new();
     for spec in &inputs.packs {
         let pack = match load_pack(spec) {
@@ -2470,11 +2522,10 @@ fn prepare_java(
         // Every shipped pack declares `safety.review_required`, so activation
         // needs an explicit compatible `Enable` control keyed by pack id --
         // matching evidence alone leaves it in `ReviewRequired` (inactive). We
-        // both supply the evidence and enable the pack, so the run resolves the
-        // full set active.
+        // supply evidence and enable the pack; the runtime still selects only
+        // shards whose activation constraints match.
         controls.push(enable_pack(&pack.pack_id));
         evidence.push(pack.evidence);
-        activated_pack_ids.push(pack.pack_id);
     }
     let request = SemanticModelActivationRequest {
         release_selection: Default::default(),
@@ -2507,7 +2558,7 @@ fn prepare_java(
         .iter()
         .find(|pack| pack.dependency_id == jdk_dependency_id)
         .expect("activate_jdk_dependency_pack refuses a run without the JDK pack");
-    activated_pack_ids.push("bifrost.jdk".to_owned());
+    let activated_pack_ids = selected_java_pack_ids(&workspace)?;
     let jdk_pack_gaps = jdk_pack.gaps;
     let unprepared_dependencies = jdk_preparation
         .failures
@@ -2525,6 +2576,25 @@ fn prepare_java(
         },
         _jdk_home: Some(jdk_home_root),
     })
+}
+
+/// Read the same published selection that the category runs consume.
+fn selected_java_pack_ids(workspace: &WorkspaceAnalyzer) -> Result<Vec<String>, String> {
+    let read = workspace
+        .current_semantic_model_activation_read()
+        .ok_or_else(|| "JVM activation did not publish a selection".to_owned())?;
+    let snapshot = read
+        .snapshot()
+        .ok_or_else(|| "JVM activation did not publish a snapshot".to_owned())?;
+    let mut ids = snapshot
+        .active_models()
+        .shards()
+        .iter()
+        .map(|shard| shard.manifest.pack_id.clone())
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
 }
 
 /// An explicit workspace `Enable` control for one pack.
@@ -2630,7 +2700,8 @@ pub fn run(config: &RunConfig) -> Result<RunResult, String> {
             .filter_map(|gap| gap.uncovered)
         {
             if !uncovered_cases.contains_key(selector) {
-                let located = locate_uncovered_cases(&workspace, &flow_state, selector);
+                let located =
+                    locate_uncovered_cases(&workspace, &flow_state, suite.languages, selector);
                 eprintln!("[owasp-progress] coverage gap {selector}: {located:?}");
                 uncovered_cases.insert(selector, located);
             }
@@ -3103,15 +3174,21 @@ enum UncoveredCases {
 fn locate_uncovered_cases(
     workspace: &WorkspaceAnalyzer,
     flow_state: &brokk_bifrost_flow::FlowWorkspaceState,
+    languages: &[&str],
     selector: &str,
 ) -> UncoveredCases {
     let matcher: serde_json::Value =
         serde_json::from_str(selector).expect("a coverage-gap selector is JSON");
     // Only the files matter, but the answer is rows; a selector whose rows
-    // exceed the largest limit comes back incomplete and fails closed.
+    // exceed the largest limit comes back incomplete and fails closed. The
+    // query is scoped to the suite's languages: a case file is never in
+    // another language, and an unsearched file in one (BenchmarkPython ships
+    // a minified jQuery that source admission refuses) would otherwise leave
+    // every selector incomplete.
     let query = crate::rql::CodeQuery::from_json(&serde_json::json!({
         "match": matcher,
-        "limit": crate::rql::query::MAX_LIMIT,
+        "languages": languages,
+        "limit": 1000,
     }))
     .expect("a coverage-gap selector is a valid CodeQuery match");
     let result = crate::rql::execute_workspace(workspace, flow_state, &query);
@@ -3159,6 +3236,83 @@ fn merge_completion(
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#16993: registration alone does not select a pinned artifact shard")]
+    fn selected_java_packs_exclude_unmatched_artifact_digest() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::acquire_active_semantic_models;
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::write(scratch.path().join("Main.java"), "class Main {}").unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(scratch.path()).unwrap());
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let digest = "a".repeat(64);
+        for (id, pin) in [
+            ("test.matched", digest.clone()),
+            ("test.unmatched", "b".repeat(64)),
+        ] {
+            let source = serde_json::json!({
+                "schema_version": 2, "pack_id": id, "version": "1.0.0",
+                "producer": {"name": "test", "version": "1.0.0"},
+                "language": "java", "ecosystem": "maven",
+                "compatibility": {"bifrost": ">=0.8.0, <1.0.0", "toolchains": [{"name": "jdk", "requirement": ">=17.0.0"}]},
+                "provenance": {"source": "test:inline", "revision": "1"},
+                "license": "Apache-2.0", "completeness": "complete",
+                "safety": {"generated_code_only": false, "review_required": false},
+                "shards": [{"id": "summaries.test", "activation": [{
+                    "package": {"name": "com.acme:external", "version": ">=1.0.0, <2.0.0"},
+                    "targets": ["jvm"], "artifact_sha256": pin
+                }], "payload": {"kind": "procedure_summaries", "summaries": [{
+                    "id": "summary.test", "target": {"path": "app.java", "symbol": "Example.clean", "has_receiver": true, "parameter_count": 1},
+                    "completeness": "complete", "transfers": [{"input": {"kind": "parameter", "ordinal": 0}, "exit_kind": "normal", "output": {"kind": "normal_return"}}]
+                }]}}]
+            });
+            let pack = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&source).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap();
+            catalog
+                .register_session_pack(
+                    &pack,
+                    &SessionPackSource {
+                        kind: SessionPackSourceKind::Embedded,
+                        source_id: id.to_owned(),
+                    },
+                )
+                .unwrap();
+        }
+        let spec = PackSpec {
+            pack_id: "test.matched".into(),
+            json_path: PathBuf::new(),
+            ecosystem: "maven".into(),
+            package: Some(CatalogCoordinate {
+                name: "com.acme:external".into(),
+                version: Some(Version::new(1, 0, 0)),
+            }),
+            artifact_sha256: Some(digest),
+            mandatory: true,
+        };
+        let evidence = SemanticModelActivationEvidence { language: "java".into(), ecosystem: spec.ecosystem, package: spec.package, module: None, toolchain: Some(jdk_toolchain()), target: Some("jvm".into()), configuration: None, production_input_digest: None, verified_raw_artifacts: spec.artifact_sha256.into_iter().map(|sha| brokk_bifrost_analysis::analyzer::semantic_model::runtime::VerifiedRawArtifact::from_sha256(brokk_bifrost_analysis::analyzer::semantic_model::dependency::DependencyArtifactRole::Reference, brokk_bifrost_analysis::analyzer::semantic_model::ExternalArtifactKind::JavaClassJar, &sha)).collect(), authored_block: None };
+        let request = SemanticModelActivationRequest { release_selection: Default::default(), host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(), approximate_standard_libraries: Vec::new(), bifrost_version: bifrost_version().unwrap(), evidence: vec![evidence], controls: vec![], limits: SemanticModelRuntimeLimits::default() };
+        let outcome = acquire_active_semantic_models(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &request,
+            &CancellationToken::new(),
+        );
+        assert!(
+            matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }),
+            "{outcome:#?}"
+        );
+        assert_eq!(
+            selected_java_pack_ids(&workspace).unwrap(),
+            vec!["test.matched"]
+        );
+    }
 
     fn obs(
         name: &str,

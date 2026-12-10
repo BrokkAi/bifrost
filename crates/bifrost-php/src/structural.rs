@@ -13,7 +13,9 @@ use brokk_bifrost_core::analyzer::structural::edges::{
 use brokk_bifrost_core::analyzer::structural::facts::{
     IntegerLiteralValue, decode_integer_literal_digits,
 };
-use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
+use brokk_bifrost_core::analyzer::structural::kinds::{
+    NormalizedKind, Role, RoleCoverageGap, RoleCoverageGaps,
+};
 use brokk_bifrost_core::analyzer::structural::materialization::{
     DeclarationMaterializationSupport, NO_MATERIALIZATION_SUPPORT,
 };
@@ -30,7 +32,9 @@ use brokk_bifrost_core::analyzer::structural::result_use::{
 use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, IdentityRouteSupport, NO_IDENTITY_ROUTE_SUPPORT, RouteHopKind,
 };
-use brokk_bifrost_core::analyzer::structural::spec::{RoleSink, StructuralSpec};
+use brokk_bifrost_core::analyzer::structural::spec::{
+    CoveredChildDisposition, LoopChildFrequency, RoleSink, StructuralSpec,
+};
 use brokk_bifrost_core::analyzer::tree_walk::first_named_child_matching;
 use brokk_bifrost_core::analyzer::tree_walk::first_named_child_of_kind as first_child_named_kind;
 use brokk_bifrost_core::analyzer::{Language, Range};
@@ -163,6 +167,9 @@ pub const PHP_KIND_TABLE: &[(&str, NormalizedKind)] = &[
         "class_constant_access_expression",
         NormalizedKind::FieldAccess,
     ),
+    ("simple_parameter", NormalizedKind::Parameter),
+    ("variadic_parameter", NormalizedKind::Parameter),
+    ("property_promotion_parameter", NormalizedKind::Parameter),
     ("function_definition", NormalizedKind::Function),
     ("method_declaration", NormalizedKind::Method),
     ("anonymous_function", NormalizedKind::Lambda),
@@ -192,7 +199,44 @@ pub const PHP_KIND_TABLE: &[(&str, NormalizedKind)] = &[
     ("variable_name", NormalizedKind::Identifier),
     ("string", NormalizedKind::StringLiteral),
     ("encapsed_string", NormalizedKind::StringLiteral),
-    ("unary_op_expression", NormalizedKind::NumericLiteral),
+    ("unary_op_expression", NormalizedKind::UnaryExpression),
+    ("update_expression", NormalizedKind::UnaryExpression),
+    (
+        "error_suppression_expression",
+        NormalizedKind::UnaryExpression,
+    ),
+    ("by_ref", NormalizedKind::UnaryExpression),
+    ("binary_expression", NormalizedKind::BinaryExpression),
+    ("cast_expression", NormalizedKind::Cast),
+    ("subscript_expression", NormalizedKind::Subscript),
+    (
+        "array_creation_expression",
+        NormalizedKind::CollectionLiteral,
+    ),
+    ("array_element_initializer", NormalizedKind::CollectionEntry),
+    ("variadic_unpacking", NormalizedKind::SpreadElement),
+    ("compound_statement", NormalizedKind::Block),
+    ("colon_block", NormalizedKind::Block),
+    ("switch_block", NormalizedKind::Block),
+    ("match_block", NormalizedKind::Block),
+    ("switch_statement", NormalizedKind::Switch),
+    ("case_statement", NormalizedKind::Case),
+    ("default_statement", NormalizedKind::Case),
+    ("match_expression", NormalizedKind::Match),
+    ("match_conditional_expression", NormalizedKind::MatchArm),
+    ("match_default_expression", NormalizedKind::MatchArm),
+    ("include_expression", NormalizedKind::Include),
+    ("include_once_expression", NormalizedKind::Include),
+    ("require_expression", NormalizedKind::Include),
+    ("require_once_expression", NormalizedKind::Include),
+    ("echo_statement", NormalizedKind::Output),
+    ("print_intrinsic", NormalizedKind::Output),
+    ("shell_command_expression", NormalizedKind::ShellCommand),
+    ("exit_statement", NormalizedKind::Exit),
+    ("break_statement", NormalizedKind::Break),
+    ("continue_statement", NormalizedKind::Continue),
+    ("conditional_expression", NormalizedKind::If),
+    ("else_if_clause", NormalizedKind::If),
     ("integer", NormalizedKind::NumericLiteral),
     ("float", NormalizedKind::NumericLiteral),
     ("boolean", NormalizedKind::BooleanLiteral),
@@ -207,7 +251,9 @@ pub const PHP_KIND_TABLE: &[(&str, NormalizedKind)] = &[
     ("do_statement", NormalizedKind::WhileLoop),
 ];
 
-use brokk_bifrost_core::analyzer::tree_walk::{expression_target_node, last_named_child};
+use brokk_bifrost_core::analyzer::tree_walk::{
+    children_iter, expression_target_node, last_named_child, named_children_iter,
+};
 
 /// Grammar steps for the shared call-callee spine. A value expression has no step.
 pub fn callee_spine_step(kind: &str) -> Option<CalleeSpineStep> {
@@ -285,13 +331,23 @@ fn add_php_assignment_names(sink: &mut RoleSink<'_>, target: Node<'_>) {
     }
 }
 
+/// The identifier token inside a PHP variable-name node.
+pub fn php_variable_name_node(node: Node<'_>) -> Option<Node<'_>> {
+    (node.kind() == "variable_name")
+        .then(|| expression_name_node(node))
+        .flatten()
+        .filter(|name| name.kind() == "name")
+}
+
 fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
     let mut current = expression_target_node(expression);
     loop {
         match current.kind() {
             "name" | "relative_scope" => return Some(current),
-            "namespace_name" | "qualified_name" => current = last_named_child(current)?,
-            "variable_name" | "named_type" => current = first_named_child(current)?,
+            "namespace_name" | "qualified_name" | "relative_name" => {
+                current = last_named_child(current)?
+            }
+            "variable_name" | "named_type" | "attribute" => current = first_named_child(current)?,
             "function_call_expression" => current = current.child_by_field_name("function")?,
             "member_call_expression" | "nullsafe_member_call_expression" => {
                 current = current.child_by_field_name("name")?;
@@ -364,7 +420,7 @@ fn php_string_literal_value(node: Node<'_>, source: &str) -> Option<String> {
     if !matches!(quote, '\'' | '"') {
         return None;
     }
-    let mut value = String::new();
+    let mut value = String::with_capacity(node.end_byte() - node.start_byte());
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         match child.kind() {
@@ -402,7 +458,8 @@ fn php_integer_literal_value(node: Node<'_>, source: &str) -> Option<IntegerLite
         return None;
     }
     let text = node_text(literal, source)?;
-    let compact = text.replace('_', "");
+    let mut compact = String::with_capacity(text.len());
+    compact.extend(text.chars().filter(|&character| character != '_'));
     let (radix, digits) = if let Some(digits) = compact
         .strip_prefix("0x")
         .or_else(|| compact.strip_prefix("0X"))
@@ -462,18 +519,58 @@ fn object_creation_arguments(node: Node<'_>) -> Option<Node<'_>> {
     first_child_named_kind(node, "arguments")
 }
 
-fn argument_value_node<'tree>(
-    argument: Node<'tree>,
-    keyword: Option<Node<'tree>>,
-) -> Option<Node<'tree>> {
-    (0..argument.named_child_count())
-        .filter_map(|index| argument.named_child(index))
-        .find(|child| {
-            !child.is_extra()
-                && keyword.is_none_or(|keyword| child.id() != keyword.id())
-                && !matches!(child.kind(), "reference_modifier" | "variadic_unpacking")
-        })
-        .map(expression_target_node)
+/// PHP grammar wraps every call operand in an `argument` node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhpCallArgumentShape {
+    Positional,
+    Named,
+    Reference,
+    Spread,
+    Placeholder,
+}
+
+pub fn php_call_argument_shape(argument: Node<'_>) -> PhpCallArgumentShape {
+    if argument.kind() == "variadic_placeholder" {
+        PhpCallArgumentShape::Placeholder
+    } else if is_spread_argument_node(argument) {
+        PhpCallArgumentShape::Spread
+    } else if argument.child_by_field_name("reference_modifier").is_some()
+        || (0..argument.named_child_count())
+            .filter_map(|i| argument.named_child(i))
+            .any(|child| child.kind() == "reference_modifier")
+    {
+        PhpCallArgumentShape::Reference
+    } else if argument.child_by_field_name("name").is_some() {
+        PhpCallArgumentShape::Named
+    } else {
+        PhpCallArgumentShape::Positional
+    }
+}
+
+/// Return the runtime expression, peeling only the unpacking wrapper.
+pub fn php_call_argument_value(argument: Node<'_>) -> Option<Node<'_>> {
+    if argument.kind() == "variadic_placeholder" {
+        return None;
+    }
+    let value = if argument.kind() == "argument" {
+        let name = argument.child_by_field_name("name");
+        (0..argument.named_child_count())
+            .filter_map(|i| argument.named_child(i))
+            .find(|child| {
+                !child.is_extra()
+                    && child.kind() != "reference_modifier"
+                    && name.is_none_or(|name| name.id() != child.id())
+            })?
+    } else {
+        argument
+    };
+    if value.kind() == "variadic_unpacking" {
+        (0..value.named_child_count())
+            .filter_map(|i| value.named_child(i))
+            .find(|child| !child.is_extra())
+    } else {
+        Some(value)
+    }
 }
 
 fn attach_argument_roles(sink: &mut RoleSink<'_>, arguments: Node<'_>) {
@@ -487,15 +584,20 @@ fn attach_argument_roles(sink: &mut RoleSink<'_>, arguments: Node<'_>) {
         if argument.kind() != "argument" {
             continue;
         }
-        let keyword = argument.child_by_field_name("name");
-        if let Some(value) = argument_value_node(argument, keyword) {
-            if let Some(keyword) = keyword {
-                sink.kwarg(keyword, value);
+        let shape = php_call_argument_shape(argument);
+        if let Some(value) = php_call_argument_value(argument).map(expression_target_node) {
+            if shape == PhpCallArgumentShape::Named {
+                sink.kwarg(
+                    argument
+                        .child_by_field_name("name")
+                        .expect("named argument has name"),
+                    value,
+                );
             } else {
                 sink.argument_maybe_named(
                     value,
                     expression_name_node(value),
-                    is_spread_argument_node(argument),
+                    shape == PhpCallArgumentShape::Spread,
                 );
             }
         }
@@ -612,7 +714,10 @@ static PHP_OCCURRENCE_ROLE_SUPPORT: OccurrenceRoleSupport = OccurrenceRoleSuppor
 fn php_role_subject<'tree>(name: Node<'tree>) -> Option<(Node<'tree>, Node<'tree>)> {
     let mut subject = name;
     let mut host = name.parent()?;
-    while matches!(host.kind(), "qualified_name" | "variable_name" | "by_ref") {
+    while matches!(
+        host.kind(),
+        "qualified_name" | "relative_name" | "variable_name" | "by_ref"
+    ) {
         subject = host;
         host = host.parent()?;
     }
@@ -892,7 +997,163 @@ static PHP_LEXICAL_ENVIRONMENT_SUPPORT: LexicalEnvironmentSupport = LexicalEnvir
     .supported(EnvironmentAxis::PackageClause)
     .supported(EnvironmentAxis::CandidateSelection);
 
+// Ignore comments and recovery placeholders when deriving positional grammar roles.
+fn php_named_children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    named_children_iter(node)
+        .filter(|child| !child.is_extra() && !child.is_missing() && !child.is_error())
+}
+
+fn php_role(sink: &mut RoleSink<'_>, role: Role, node: Option<Node<'_>>) {
+    if let Some(node) = node.filter(|n| !n.is_missing() && !n.is_error() && !n.is_extra()) {
+        if role == Role::Operator {
+            sink.role_named(role, node, node);
+            return;
+        }
+        let mut node = node;
+        while matches!(node.kind(), "expression" | "parenthesized_expression") {
+            let Some(child) = php_named_children(node).next() else {
+                break;
+            };
+            node = child;
+        }
+        attach_role_with_derived_name(sink, role, node, expression_name_node);
+    }
+}
+
+fn php_operator(node: Node<'_>) -> Option<Node<'_>> {
+    node.child_by_field_name("operator").or_else(|| {
+        children_iter(node).find(|child| {
+            !child.is_named()
+                && !child.is_extra()
+                && !child.is_missing()
+                && !matches!(child.kind(), "(" | ")" | ";" | "," | "`")
+        })
+    })
+}
+
+// The grammar nests comma sequences to the right. Parentheses remain intact:
+// only sequence nodes belonging to the written list are flattened.
+fn php_sequence_values<'tree>(
+    mut node: Node<'tree>,
+    visit: &mut impl FnMut(Node<'tree>) -> bool,
+) -> bool {
+    loop {
+        if node.kind() != "sequence_expression" {
+            return node.is_missing() || node.is_error() || node.is_extra() || visit(node);
+        }
+        let mut children = php_named_children(node).peekable();
+        let mut tail = None;
+        while let Some(child) = children.next() {
+            if children.peek().is_none() {
+                tail = Some(child);
+            } else if !visit(child) {
+                return false;
+            }
+        }
+        let Some(next) = tail else { return true };
+        node = next;
+    }
+}
+
+fn php_for_test(node: Node<'_>) -> Option<Node<'_>> {
+    let mut condition = node.child_by_field_name("condition")?;
+    if condition.has_error() || condition.is_missing() {
+        return None;
+    }
+    while condition.kind() == "sequence_expression" {
+        condition = php_named_children(condition).last()?;
+    }
+    Some(condition)
+}
+
+// Only children through the written closing parenthesis belong to the header.
+// A recovered body must not invalidate otherwise intact header operands.
+fn php_foreach_header(node: Node<'_>) -> (Option<Node<'_>>, Option<Node<'_>>) {
+    let mut iterable = None;
+    let mut binder = None;
+    let mut count = 0;
+    let mut closed = false;
+    for child in children_iter(node) {
+        if child.is_error() || child.is_missing() || child.has_error() {
+            return (None, None);
+        }
+        if child.is_extra() {
+            continue;
+        }
+        if child.kind() == ")" {
+            closed = true;
+            break;
+        }
+        if child.is_named() {
+            count += 1;
+            match count {
+                1 => iterable = Some(child),
+                2 => binder = Some(child),
+                _ => return (None, None),
+            }
+        }
+    }
+    if !closed || count != 2 {
+        return (None, None);
+    }
+    let binding = binder.and_then(|node| {
+        if node.kind() == "pair" {
+            php_named_children(node).last()
+        } else {
+            Some(node)
+        }
+    });
+    (iterable, binding)
+}
+
+fn php_entry_parts(node: Node<'_>) -> (Option<Node<'_>>, Option<Node<'_>>) {
+    if node.has_error() {
+        return (None, None);
+    }
+    let arrow = children_iter(node).find(|c| c.kind() == "=>" && !c.is_missing());
+    if let Some(arrow) = arrow {
+        (
+            php_named_children(node).find(|c| c.end_byte() <= arrow.start_byte()),
+            php_named_children(node).find(|c| c.start_byte() >= arrow.end_byte()),
+        )
+    } else {
+        (None, php_named_children(node).next())
+    }
+}
+
 impl StructuralSpec for PhpStructuralSpec {
+    fn loop_child_frequency(&self, node: Node<'_>, child: Node<'_>) -> LoopChildFrequency {
+        use LoopChildFrequency::{OncePerEntry, PerIteration, Unknown};
+        let is_field = |field| {
+            node.children_by_field_name(field, &mut node.walk())
+                .any(|n| n == child)
+        };
+        match node.kind() {
+            "for_statement" if is_field("initialize") => OncePerEntry,
+            "for_statement" if is_field("condition") || is_field("update") || is_field("body") => {
+                PerIteration
+            }
+            "foreach_statement" if is_field("body") => PerIteration,
+            "foreach_statement" => {
+                // The grammar gives the collection and binder no fields: they are
+                // the first and second non-extra named header children, respectively.
+                let body = node.child_by_field_name("body");
+                let mut header = (0..node.named_child_count())
+                    .filter_map(|i| node.named_child(i))
+                    .filter(|n| !n.is_extra() && Some(*n) != body);
+                match (header.next(), header.next(), header.next()) {
+                    (Some(collection), Some(_), None) if child == collection => OncePerEntry,
+                    (Some(_), Some(binding), None) if child == binding => PerIteration,
+                    _ => Unknown,
+                }
+            }
+            "while_statement" | "do_statement" if is_field("condition") || is_field("body") => {
+                PerIteration
+            }
+            _ => Unknown,
+        }
+    }
+
     fn language(&self) -> Language {
         Language::Php
     }
@@ -909,6 +1170,47 @@ impl StructuralSpec for PhpStructuralSpec {
         php_string_literal_value(node, source)
     }
 
+    fn try_string_literal_value(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<Option<String>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        brokk_bifrost_core::analyzer::structural::admission::try_bounded_string(
+            node.end_byte() - node.start_byte(),
+            admission,
+            || php_string_literal_value(node, source),
+        )
+    }
+
+    fn try_string_literal_value_may_be_absent(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<bool, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
+        if !(node.kind() == "string") {
+            return Ok(false);
+        }
+        match admission {
+            Some(admission) => {
+                let mut frame =
+                    brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame::new(
+                        admission,
+                    );
+                Ok(self
+                    .try_string_literal_value(node, source, Some(&mut frame))?
+                    .is_none())
+            }
+            None => Ok(php_string_literal_value(node, source).is_none()),
+        }
+    }
+
     fn supports_integer_literal_value(&self) -> bool {
         true
     }
@@ -919,7 +1221,13 @@ impl StructuralSpec for PhpStructuralSpec {
 
     fn extra_emitted_kinds(&self) -> &'static [NormalizedKind] {
         // Refinement and embedded-leaf outputs beyond the grammar kind table.
-        &[NormalizedKind::Constructor, NormalizedKind::Declaration]
+        &[
+            NormalizedKind::Constructor,
+            NormalizedKind::Declaration,
+            NormalizedKind::NumericLiteral,
+            NormalizedKind::Comparison,
+            NormalizedKind::InstanceOf,
+        ]
     }
 
     fn kind_table(&self) -> &'static [(&'static str, NormalizedKind)] {
@@ -934,7 +1242,17 @@ impl StructuralSpec for PhpStructuralSpec {
         source: &str,
         _context: &CallSiteContext,
     ) -> NormalizedKind {
-        if kind == NormalizedKind::Method
+        if kind == NormalizedKind::UnaryExpression && is_signed_numeric_unary(node) {
+            NormalizedKind::NumericLiteral
+        } else if kind == NormalizedKind::BinaryExpression {
+            match node.child_by_field_name("operator").map(|op| op.kind()) {
+                Some(op) if op.eq_ignore_ascii_case("instanceof") => NormalizedKind::InstanceOf,
+                Some("==" | "===" | "!=" | "!==" | "<>" | "<" | "<=" | ">" | ">=" | "<=>") => {
+                    NormalizedKind::Comparison
+                }
+                _ => kind,
+            }
+        } else if kind == NormalizedKind::Method
             && node
                 .child_by_field_name("name")
                 .and_then(|name| name.utf8_text(source.as_bytes()).ok())
@@ -970,6 +1288,13 @@ impl StructuralSpec for PhpStructuralSpec {
     }
 
     fn should_extract(&self, node: Node<'_>, kind: NormalizedKind) -> bool {
+        if node.kind() == "array_element_initializer"
+            && node
+                .parent()
+                .is_none_or(|p| p.kind() != "array_creation_expression")
+        {
+            return false;
+        }
         if kind == NormalizedKind::NumericLiteral {
             if node.kind() == "unary_op_expression" {
                 return is_signed_numeric_unary(node);
@@ -982,21 +1307,54 @@ impl StructuralSpec for PhpStructuralSpec {
         true
     }
 
+    fn certified_role_kinds(&self, role: Role) -> &'static [NormalizedKind] {
+        match role {
+            Role::Parameters => &[
+                NormalizedKind::Function,
+                NormalizedKind::Method,
+                NormalizedKind::Constructor,
+                NormalizedKind::Lambda,
+            ],
+            _ => &[],
+        }
+    }
+
     fn supports_kind(&self, kind: NormalizedKind) -> bool {
         matches!(
             kind,
-            NormalizedKind::Constructor | NormalizedKind::SyntaxError
+            NormalizedKind::Constructor
+                | NormalizedKind::SyntaxError
+                | NormalizedKind::NumericLiteral
+                | NormalizedKind::Comparison
+                | NormalizedKind::InstanceOf
         ) || self
             .kind_table()
             .iter()
             .any(|(_, fact_kind)| fact_kind.satisfies(kind))
     }
 
-    fn supports_role(&self, role: Role) -> bool {
-        // #2647: not yet extracted by this adapter.
-        brokk_bifrost_core::analyzer::structural::spec::supports_role_without_iterable_or_element(
-            role,
-        )
+    fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
+        use NormalizedKind::*;
+        &[
+            (Match, Role::Test),
+            (Match, Role::Body),
+            (MatchArm, Role::Element),
+            (MatchArm, Role::Value),
+            (CollectionEntry, Role::Key),
+            (CollectionEntry, Role::Value),
+            (Include, Role::Operator),
+            (Include, Role::Operand),
+            (Output, Role::Operator),
+            (Output, Role::Arg),
+            (ShellCommand, Role::Part),
+            (Exit, Role::Value),
+            (If, Role::Body),
+            (Loop, Role::Test),
+            (WhileLoop, Role::Test),
+            // A foreach header has an iterable and never has a written test.
+            (ForLoop, Role::Test),
+            (ForLoop, Role::Binding),
+        ]
     }
 
     fn occurrence_role_support(&self) -> &OccurrenceRoleSupport {
@@ -1068,7 +1426,191 @@ impl StructuralSpec for PhpStructuralSpec {
             sink.occurrence_role(node, role);
         }
 
+        if matches!(
+            kind,
+            NormalizedKind::Function
+                | NormalizedKind::Method
+                | NormalizedKind::Constructor
+                | NormalizedKind::Lambda
+        ) {
+            let list = node
+                .child_by_field_name("parameters")
+                .filter(|list| list.kind() == "formal_parameters")
+                .ok_or_else(|| RoleCoverageGaps::new(RoleCoverageGap::Recovery));
+            let gaps = if list.as_ref().is_ok_and(|list| list.has_error()) {
+                vec![RoleCoverageGap::Recovery]
+            } else {
+                Vec::new()
+            };
+            sink.covered_list(Role::Parameters, list, &gaps, |child| match child.kind() {
+                "simple_parameter" | "variadic_parameter" | "property_promotion_parameter" => {
+                    CoveredChildDisposition::Include(child)
+                }
+                _ => CoveredChildDisposition::Gap(RoleCoverageGap::UnrepresentedChild),
+            });
+        }
+
         match kind {
+            NormalizedKind::Parameter => {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(expression_name_node)
+                {
+                    sink.set_name(name);
+                }
+                attach_decorators(sink, node);
+            }
+            NormalizedKind::Match => {
+                php_role(sink, Role::Test, node.child_by_field_name("condition"));
+                php_role(sink, Role::Body, node.child_by_field_name("body"));
+            }
+            NormalizedKind::MatchArm => {
+                if let Some(list) = node.child_by_field_name("conditional_expressions") {
+                    for child in php_named_children(list) {
+                        if !sink.should_continue() {
+                            break;
+                        }
+                        php_role(sink, Role::Element, Some(child));
+                    }
+                }
+                php_role(
+                    sink,
+                    Role::Value,
+                    node.child_by_field_name("return_expression"),
+                );
+            }
+            NormalizedKind::CollectionLiteral => {
+                for child in php_named_children(node) {
+                    if !sink.should_continue() {
+                        break;
+                    }
+                    php_role(sink, Role::Element, Some(child));
+                }
+            }
+            NormalizedKind::CollectionEntry => {
+                let (key, value) = php_entry_parts(node);
+                php_role(sink, Role::Key, key);
+                php_role(sink, Role::Value, value);
+            }
+            NormalizedKind::Include => {
+                php_role(sink, Role::Operator, php_operator(node));
+                php_role(sink, Role::Operand, php_named_children(node).next());
+            }
+            NormalizedKind::Output => {
+                php_role(sink, Role::Operator, php_operator(node));
+                for child in php_named_children(node) {
+                    if !sink.should_continue() {
+                        break;
+                    }
+                    if !php_sequence_values(child, &mut |arg| {
+                        if !sink.should_continue() {
+                            return false;
+                        }
+                        php_role(sink, Role::Arg, Some(arg));
+                        true
+                    }) {
+                        break;
+                    }
+                }
+            }
+            NormalizedKind::ShellCommand => {
+                for child in php_named_children(node) {
+                    if !sink.should_continue() {
+                        break;
+                    }
+                    php_role(sink, Role::Part, Some(child));
+                }
+            }
+            NormalizedKind::Exit => {
+                php_role(sink, Role::Value, php_named_children(node).next());
+            }
+            NormalizedKind::If => {
+                php_role(sink, Role::Test, node.child_by_field_name("condition"));
+                let body = node.child_by_field_name("body");
+                php_role(sink, Role::Body, body);
+                php_role(sink, Role::Consequence, body);
+                let mut cursor = node.walk();
+                for alt in node.children_by_field_name("alternative", &mut cursor) {
+                    if !sink.should_continue() {
+                        break;
+                    }
+                    let target = if alt.kind() == "else_clause" {
+                        alt.child_by_field_name("body")
+                    } else {
+                        Some(alt)
+                    };
+                    php_role(sink, Role::Alternative, target);
+                }
+            }
+            NormalizedKind::Loop | NormalizedKind::WhileLoop => {
+                let test = if node.kind() == "for_statement" {
+                    php_for_test(node)
+                } else {
+                    node.child_by_field_name("condition")
+                };
+                php_role(sink, Role::Test, test);
+            }
+            NormalizedKind::ForLoop => {
+                let (iterable, binding) = php_foreach_header(node);
+                php_role(sink, Role::Iterable, iterable);
+                php_role(sink, Role::Binding, binding);
+            }
+            NormalizedKind::Switch => {
+                php_role(sink, Role::Test, node.child_by_field_name("condition"));
+                php_role(sink, Role::Body, node.child_by_field_name("body"));
+            }
+            NormalizedKind::Case => {
+                let value = node.child_by_field_name("value");
+                php_role(sink, Role::Test, value);
+                for child in
+                    php_named_children(node).filter(|c| value.is_none_or(|v| v.id() != c.id()))
+                {
+                    if !sink.should_continue() {
+                        break;
+                    }
+                    php_role(sink, Role::Body, Some(child));
+                }
+            }
+            NormalizedKind::Cast => {
+                php_role(sink, Role::Type, node.child_by_field_name("type"));
+                php_role(sink, Role::Value, node.child_by_field_name("value"));
+            }
+            NormalizedKind::UnaryExpression => {
+                php_role(sink, Role::Operator, php_operator(node));
+                php_role(
+                    sink,
+                    Role::Operand,
+                    node.child_by_field_name("argument")
+                        .or_else(|| php_named_children(node).next()),
+                );
+            }
+            NormalizedKind::SpreadElement => {
+                php_role(sink, Role::Value, php_named_children(node).next());
+            }
+            NormalizedKind::BinaryExpression
+            | NormalizedKind::Comparison
+            | NormalizedKind::InstanceOf => {
+                let left = node.child_by_field_name("left");
+                let right = node.child_by_field_name("right");
+                if kind == NormalizedKind::InstanceOf {
+                    php_role(sink, Role::Operand, left);
+                    php_role(sink, Role::Type, right);
+                } else {
+                    php_role(sink, Role::Left, left);
+                    php_role(sink, Role::Right, right);
+                    php_role(sink, Role::Operator, php_operator(node));
+                }
+            }
+            NormalizedKind::Subscript => {
+                let mut children = php_named_children(node);
+                php_role(sink, Role::Object, children.next());
+                for index in children {
+                    if !sink.should_continue() {
+                        break;
+                    }
+                    php_role(sink, Role::Indices, Some(index));
+                }
+            }
             NormalizedKind::Call => {
                 let function = if node.kind() == "object_creation_expression" {
                     object_creation_callee(node)
@@ -1238,17 +1780,355 @@ mod tests {
     use tree_sitter::Parser;
 
     fn parse(source: &str) -> tree_sitter::Tree {
-        let mut parser = Parser::new();
-        parser
-            .set_language(&tree_sitter_php::LANGUAGE_PHP.into())
-            .expect("PHP grammar is valid");
-        let tree = parser.parse(source, None).expect("PHP source parses");
+        let tree = parse_allow_errors(source);
         assert!(
             !tree.root_node().has_error(),
             "{}",
             tree.root_node().to_sexp()
         );
         tree
+    }
+
+    fn parse_allow_errors(source: &str) -> tree_sitter::Tree {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_php::LANGUAGE_PHP.into())
+            .expect("PHP grammar is valid");
+        parser.parse(source, None).expect("PHP source parses")
+    }
+
+    fn role_texts(
+        source: &str,
+        syntax: &str,
+        kind: super::NormalizedKind,
+        role: super::Role,
+    ) -> Vec<String> {
+        role_texts_from_tree(source, &parse(source), syntax, kind, role)
+    }
+
+    fn role_texts_from_tree(
+        source: &str,
+        tree: &tree_sitter::Tree,
+        syntax: &str,
+        kind: super::NormalizedKind,
+        role: super::Role,
+    ) -> Vec<String> {
+        use brokk_bifrost_core::analyzer::source_facts::PrimarySourceFactCollector;
+        use brokk_bifrost_core::analyzer::structural::spec::{PendingRoleTargetKind, RoleSink};
+        use brokk_bifrost_core::analyzer::tree_walk::{ParentIndex, children_iter};
+        let root = tree.root_node();
+        let mut nodes = vec![root];
+        let mut i = 0;
+        while i < nodes.len() {
+            let node = nodes[i];
+            nodes.extend(children_iter(node));
+            i += 1;
+        }
+        let node = *nodes
+            .iter()
+            .find(|n| n.kind() == syntax)
+            .expect("syntax node");
+        let parents = ParentIndex::new(root);
+        let mut facts = PrimarySourceFactCollector::new(source);
+        let mut sink = RoleSink::new(source, &mut facts, usize::MAX, None, &parents);
+        PHP_STRUCTURAL_SPEC.extract(node, kind, &mut sink);
+        sink.into_parts()
+            .2
+            .into_iter()
+            .filter(|entry| entry.role == role)
+            .map(|entry| {
+                let PendingRoleTargetKind::Node(id) = entry.target else {
+                    panic!("expected node role")
+                };
+                let target = nodes.iter().find(|n| n.id() == id).expect("role target");
+                source[target.start_byte()..target.end_byte()].to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18787: PHP unpack was omitted from structural argument roles"
+    )]
+    fn php_unpack_has_structural_spread_argument_role() {
+        use brokk_bifrost_core::analyzer::source_facts::PrimarySourceFactCollector;
+        use brokk_bifrost_core::analyzer::structural::facts::ArgumentMode;
+        use brokk_bifrost_core::analyzer::structural::spec::RoleSink;
+        use brokk_bifrost_core::analyzer::tree_walk::{ParentIndex, children_iter};
+        let source = "<?php f(...$xs);";
+        let tree = parse(source);
+        let root = tree.root_node();
+        let mut nodes = vec![root];
+        let mut index = 0;
+        while index < nodes.len() {
+            nodes.extend(children_iter(nodes[index]));
+            index += 1;
+        }
+        let call = *nodes
+            .iter()
+            .find(|node| node.kind() == "function_call_expression")
+            .unwrap();
+        let parents = ParentIndex::new(root);
+        let mut facts = PrimarySourceFactCollector::new(source);
+        let mut sink = RoleSink::new(source, &mut facts, usize::MAX, None, &parents);
+        PHP_STRUCTURAL_SPEC.extract(call, super::NormalizedKind::Call, &mut sink);
+        let roles = sink.into_parts().2;
+        assert!(
+            roles
+                .iter()
+                .any(|role| role.role == super::Role::Arg && role.mode == ArgumentMode::Spread),
+            "{roles:?}"
+        );
+    }
+
+    #[test]
+    fn foreach_header_roles_survive_body_recovery_but_reject_header_recovery() {
+        use super::{NormalizedKind as K, Role as R};
+        let source = "<?php foreach (/*a*/ $xs /*b*/ as /*c*/ $key => &$value) { $x = ; }";
+        let tree = parse_allow_errors(source);
+        assert!(tree.root_node().has_error());
+        assert_eq!(
+            role_texts_from_tree(source, &tree, "foreach_statement", K::ForLoop, R::Iterable),
+            ["$xs"]
+        );
+        assert_eq!(
+            role_texts_from_tree(source, &tree, "foreach_statement", K::ForLoop, R::Binding),
+            ["&$value"]
+        );
+
+        for source in [
+            "<?php foreach ($xs as $key => /*gap*/ ) {}",
+            "<?php foreach ($xs /*gap*/ as $value + ) {}",
+        ] {
+            let tree = parse_allow_errors(source);
+            assert!(tree.root_node().has_error());
+            assert!(
+                role_texts_from_tree(source, &tree, "foreach_statement", K::ForLoop, R::Iterable)
+                    .is_empty(),
+                "{source}"
+            );
+            assert!(
+                role_texts_from_tree(source, &tree, "foreach_statement", K::ForLoop, R::Binding)
+                    .is_empty(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn if_alternatives_expose_else_bodies_and_elseif_nodes() {
+        use super::{NormalizedKind as K, Role as R};
+        assert_eq!(
+            role_texts(
+                "<?php if ($x) {} else /*c*/ { echo 1; }",
+                "if_statement",
+                K::If,
+                R::Alternative
+            ),
+            ["{ echo 1; }"]
+        );
+        assert_eq!(
+            role_texts(
+                "<?php if ($x): echo 1; else: echo 2; endif;",
+                "if_statement",
+                K::If,
+                R::Alternative
+            ),
+            [": echo 2;"]
+        );
+        assert_eq!(
+            role_texts(
+                "<?php if ($x) {} elseif ($y) {} else {}",
+                "if_statement",
+                K::If,
+                R::Alternative
+            ),
+            ["elseif ($y) {}", "{}"]
+        );
+    }
+
+    #[test]
+    fn collection_elements_respect_role_sink_limit() {
+        use brokk_bifrost_core::analyzer::source_facts::PrimarySourceFactCollector;
+        use brokk_bifrost_core::analyzer::structural::spec::{RoleSink, RoleSinkStop};
+        use brokk_bifrost_core::analyzer::tree_walk::{ParentIndex, children_iter};
+        let source = "<?php $x = [1, 2, 3];";
+        let tree = parse(source);
+        let root = tree.root_node();
+        let mut nodes = vec![root];
+        let mut i = 0;
+        while i < nodes.len() {
+            let node = nodes[i];
+            nodes.extend(children_iter(node));
+            i += 1;
+        }
+        let collection = *nodes
+            .iter()
+            .find(|n| n.kind() == "array_creation_expression")
+            .unwrap();
+        let parents = ParentIndex::new(root);
+        let mut facts = PrimarySourceFactCollector::new(source);
+        let mut sink = RoleSink::new(source, &mut facts, 1, None, &parents);
+        PHP_STRUCTURAL_SPEC.extract(
+            collection,
+            super::NormalizedKind::CollectionLiteral,
+            &mut sink,
+        );
+        let (_, _, roles, _, _, stop) = sink.into_parts();
+        assert_eq!(roles.len(), 1);
+        assert_eq!(stop, Some(RoleSinkStop::Exceeded));
+    }
+
+    #[test]
+    fn structural_roles_follow_php_grammar() {
+        use super::{NormalizedKind as K, Role as R};
+        assert_eq!(
+            role_texts(
+                "<?php echo $a, $b, $c, $d;",
+                "echo_statement",
+                K::Output,
+                R::Arg
+            ),
+            ["$a", "$b", "$c", "$d"]
+        );
+        assert_eq!(
+            role_texts(
+                "<?php for (; $a, $b, $c; ) {}",
+                "for_statement",
+                K::Loop,
+                R::Test
+            ),
+            ["$c"]
+        );
+        assert!(
+            role_texts(
+                "<?php while (true) { break 2; }",
+                "break_statement",
+                K::Break,
+                R::Label
+            )
+            .is_empty()
+        );
+        assert!(
+            role_texts(
+                "<?php while (true) { continue 2; }",
+                "continue_statement",
+                K::Continue,
+                R::Label
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            role_texts(
+                "<?php foreach (/* c */ $xs as $k => &$v) {}",
+                "foreach_statement",
+                K::ForLoop,
+                R::Iterable
+            ),
+            ["$xs"]
+        );
+        assert_eq!(
+            role_texts(
+                "<?php foreach ($xs as $k => &$v) {}",
+                "foreach_statement",
+                K::ForLoop,
+                R::Binding
+            ),
+            ["&$v"]
+        );
+        assert_eq!(
+            role_texts(
+                "<?php $a = [/* c */ 'k' => $v];",
+                "array_element_initializer",
+                K::CollectionEntry,
+                R::Key
+            ),
+            ["'k'"]
+        );
+        assert_eq!(
+            role_texts(
+                "<?php $a = [/* c */ 'k' => $v];",
+                "array_element_initializer",
+                K::CollectionEntry,
+                R::Value
+            ),
+            ["$v"]
+        );
+        assert_eq!(
+            role_texts(
+                "<?php switch ($x) { default: break; }",
+                "switch_statement",
+                K::Switch,
+                R::Body
+            ),
+            ["{ default: break; }"]
+        );
+        assert_eq!(
+            role_texts(
+                "<?php $x = match ($v) { default => 1 };",
+                "match_expression",
+                K::Match,
+                R::Body
+            ),
+            ["{ default => 1 }"]
+        );
+        assert!(super::PHP_KIND_TABLE.contains(&("switch_block", K::Block)));
+        assert!(super::PHP_KIND_TABLE.contains(&("match_block", K::Block)));
+    }
+
+    #[test]
+    fn signed_integer_literals_are_collected_once_with_canonical_values() {
+        use brokk_bifrost_core::analyzer::source_facts::PrimarySourceFactCollector;
+        use brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollector;
+        use brokk_bifrost_core::analyzer::structural::spec::CompiledKinds;
+        use brokk_bifrost_core::analyzer::tree_walk::{ParentIndex, named_children_iter};
+
+        for (spelling, expected) in [("-42", "-42"), ("-0", "0"), ("+42", "42")] {
+            let source = format!("<?php $x = {spelling};");
+            let tree = parse(&source);
+            let root = tree.root_node();
+            let grammar = tree_sitter_php::LANGUAGE_PHP.into();
+            let kinds = CompiledKinds::compile(&grammar, super::PHP_KIND_TABLE);
+            let context = PHP_STRUCTURAL_SPEC.call_site_context(root, &source);
+            let mut source_facts = PrimarySourceFactCollector::new(&source);
+            let mut collector = StructuralFactCollector::new(
+                &PHP_STRUCTURAL_SPEC,
+                &source,
+                &context,
+                ParentIndex::new(root),
+                usize::MAX,
+                None,
+            );
+            let mut pending = vec![(root, None)];
+            while let Some((node, enclosing)) = pending.pop() {
+                let parent = collector
+                    .enter_syntax(node, enclosing, &kinds, &mut source_facts)
+                    .unwrap();
+                let mut children: Vec<_> = named_children_iter(node).collect();
+                children.reverse();
+                pending.extend(children.into_iter().map(|child| (child, parent)));
+            }
+            let rows = collector.finish(root).unwrap();
+            let numbers: Vec<_> = rows
+                .nodes()
+                .iter()
+                .filter(|node| node.kind == super::NormalizedKind::NumericLiteral)
+                .collect();
+            assert_eq!(
+                numbers.len(),
+                1,
+                "{spelling} emitted duplicate or missing numeric facts"
+            );
+            assert_eq!(
+                numbers[0]
+                    .integer_literal_value
+                    .as_ref()
+                    .and_then(|value| value.signed_decimal())
+                    .as_deref(),
+                Some(expected),
+                "{spelling}"
+            );
+        }
     }
 
     fn identifier_roles(source: &str) -> Vec<(String, Option<OccurrenceRole>)> {
@@ -1810,5 +2690,73 @@ RAW;
             );
             assert!(!PHP_STRUCTURAL_SPEC.string_literal_value_may_be_absent(literal, source));
         }
+    }
+}
+
+#[cfg(test)]
+mod literal_admission_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::structural::admission::{StructuralAdmission, vec_bytes};
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct Budget {
+        live: usize,
+        limit: usize,
+    }
+    impl StructuralAdmission for Budget {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.limit.saturating_sub(self.live) {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.limit,
+                });
+            }
+            self.live += bytes;
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+    #[test]
+    fn literal_decoder_refuses_before_allocating() {
+        let source = "<?php $x = 'abc';";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_php::LANGUAGE_PHP.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let mut literal = None;
+        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+            tree.root_node(),
+            true,
+            |node| {
+                if node.kind() == "string" {
+                    literal = Some(node);
+                }
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        let literal = literal.expect("literal fixture");
+        let mut budget = Budget { live: 0, limit: 0 };
+        assert!(
+            PHP_STRUCTURAL_SPEC
+                .try_string_literal_value(literal, source, Some(&mut budget))
+                .is_err()
+        );
+        assert_eq!(budget.live, 0);
+        budget.limit = usize::MAX;
+        let value = PHP_STRUCTURAL_SPEC
+            .try_string_literal_value(literal, source, Some(&mut budget))
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, "abc");
+        let bytes = vec_bytes::<u8>(value.capacity()).unwrap();
+        assert_eq!(budget.live, bytes);
+        drop(value);
+        budget.release(bytes);
+        assert_eq!(budget.live, 0);
     }
 }

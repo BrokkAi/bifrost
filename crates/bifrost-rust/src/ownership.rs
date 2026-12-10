@@ -20,7 +20,7 @@ use crate::lexical_scope::RustSyntaxRange;
 use crate::lexical_scope::{
     RustGlobAbsenceOracle, RustTypeAuthority, RustTypeAuthorityUnknown, RustTypeHead,
     RustTypeHeadMemo, RustTypeHeadSelection, rust_type_head_selection_at_bounded,
-    rust_type_prelude_authority_at_bounded,
+    rust_type_head_selection_at_bounded_ref, rust_type_prelude_authority_at_bounded,
 };
 use crate::prelude::rust_std_type_fact;
 use crate::syntax::{attribute_payload, unwrap_attributes};
@@ -242,6 +242,14 @@ enum StandardPathProof {
 pub enum RustStandardRoot {
     Std,
     Core,
+    Alloc,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RustStandardRootBinderEvidence {
+    pub root_file: brokk_bifrost_core::analyzer::ProjectFile,
+    pub source_oid: git2::Oid,
+    pub range: brokk_bifrost_core::analyzer::model::Range,
 }
 
 impl RustStandardRoot {
@@ -249,6 +257,7 @@ impl RustStandardRoot {
         match self {
             Self::Std => "std",
             Self::Core => "core",
+            Self::Alloc => "alloc",
         }
     }
 }
@@ -1235,6 +1244,156 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
             .ok_or(RustOwnershipIncomplete::UnsupportedType)
     }
 
+    /// Whether a type node resolves, through imports and modules, to exactly
+    /// one struct or enum declared in this file. A type alias, an external
+    /// type or an ambiguous name is not.
+    pub fn resolves_unique_nominal_declaration(&self, type_node: Node<'tree>) -> bool {
+        self.unique_nominal_candidate_index(type_node).is_ok()
+    }
+
+    /// Resolve a structured standard path while charging all proof work to
+    /// the caller. A refused charge leaves no reusable proof behind.
+    pub fn resolves_any_standard_path_charged<F, E>(
+        &self,
+        path_node: Node<'tree>,
+        expected: &[&[&str]],
+        mut charge: F,
+    ) -> Result<bool, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        let proof = self.standard_path_proof_bounded(path_node, &mut charge)?;
+        for path in expected {
+            charge(1)?;
+            if standard_path_proof_matches(&proof, path) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The nominal declaration question with the caller's work ledger.
+    pub fn resolves_unique_nominal_declaration_charged<F, E>(
+        &self,
+        type_node: Node<'tree>,
+        mut charge: F,
+    ) -> Result<bool, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        Ok(self
+            .unique_nominal_candidate_index_charged(type_node, &mut charge)?
+            .is_some())
+    }
+
+    fn unique_nominal_candidate_index_charged<F, E>(
+        &self,
+        type_node: Node<'tree>,
+        charge: &mut F,
+    ) -> Result<Option<usize>, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        let Some(path_nodes) = rust_path_segments_bounded(type_node, &mut *charge)? else {
+            return Ok(None);
+        };
+        charge(path_nodes.len())?;
+        let path = path_nodes
+            .iter()
+            .map(|node| rust_node_text(*node, self.source).to_string())
+            .collect::<Vec<_>>();
+        // A module-path census alone cannot distinguish imports, block-local
+        // items, shadowing, or visibility. Only a unique lexical selection of
+        // a module-scope item is proof here. Qualified paths and re-exports
+        // require the structured cross-file resolver and remain unproven.
+        if path.len() != 1 {
+            return Ok(None);
+        }
+        let selection = self.standard_path_head_at(type_node, &path[0], charge, &mut None)?;
+        let RustTypeHead::Item(item) = selection.head else {
+            return Ok(None);
+        };
+        let Some(parent) = item.parent() else {
+            return Ok(None);
+        };
+        let module_scope = parent.kind() == "source_file"
+            || (parent.kind() == "declaration_list"
+                && parent
+                    .parent()
+                    .is_some_and(|node| node.kind() == "mod_item"));
+        if !module_scope {
+            return Ok(None);
+        }
+        let module_path = self.lexical_module_path_charged(type_node, charge)?;
+        let Some(candidates) =
+            self.resolve_nominal_candidates_charged(&module_path, &path, charge)?
+        else {
+            return Ok(None);
+        };
+        if candidates.len() != 1
+            || self.declarations[candidates[0]].identity.source_start != item.start_byte()
+        {
+            return Ok(None);
+        }
+        Ok(Some(candidates[0]))
+    }
+
+    /// Struct or enum payload types of a uniquely resolved local nominal.
+    /// `None` means the declaration, its fields, or its generic obligations
+    /// cannot be proven from this index; callback refusal publishes no result.
+    pub fn nominal_payload_types_charged<F, E>(
+        &self,
+        type_node: Node<'tree>,
+        mut charge: F,
+    ) -> Result<Option<Vec<Node<'tree>>>, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        let mut ancestor = Some(type_node);
+        while let Some(node) = ancestor {
+            charge(1)?;
+            if matches!(node.kind(), "macro_invocation" | "token_tree") {
+                return Ok(None);
+            }
+            ancestor = node.parent();
+        }
+        let Some(index) = self.unique_nominal_candidate_index_charged(type_node, &mut charge)?
+        else {
+            return Ok(None);
+        };
+        let declaration = &self.declarations[index];
+        if declaration.generic_drop_obligation || declaration.malformed_payload {
+            return Ok(None);
+        }
+        let start = declaration.identity.source_start;
+        let mut candidate = self
+            .root
+            .descendant_for_byte_range(start, start.saturating_add(1));
+        let mut is_struct_or_enum = false;
+        while let Some(node) = candidate {
+            charge(1)?;
+            if matches!(node.kind(), "struct_item" | "enum_item") {
+                is_struct_or_enum = true;
+                break;
+            }
+            if node.kind() == "union_item" {
+                break;
+            }
+            candidate = node.parent();
+        }
+        if !is_struct_or_enum {
+            return Ok(None);
+        }
+        charge(declaration.payload_types.len())?;
+        Ok(Some(
+            declaration
+                .payload_types
+                .iter()
+                .map(|range| range.resolve(self.root))
+                .collect(),
+        ))
+    }
+
     /// Prove that one structured Rust path from the indexed tree names an
     /// exact standard-library item, accounting for lexical imports, aliases,
     /// and shadowing.
@@ -1256,13 +1415,37 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
             self.standard_path_proof_bounded(path_node, &mut charge)
                 .unwrap_or(StandardPathProof::NotProven)
         });
-        match proof {
-            StandardPathProof::NotProven => false,
-            StandardPathProof::Exact(path) => {
-                path.iter().map(String::as_str).eq(expected.iter().copied())
-            }
-            StandardPathProof::Prelude(names) => is_standard_prelude_path(expected, names),
-        }
+        standard_path_proof_matches(proof, expected)
+    }
+
+    /// The same proof with a selected glob-absence callback for every type-head
+    /// lookup it makes. With no callback this is the source-only proof, so the
+    /// cache keeps exactly the answers an existing caller would see.
+    pub fn resolves_standard_path_with_glob_absence(
+        &self,
+        path_node: Node<'tree>,
+        expected: &[&str],
+        glob_absence: Option<RustGlobAbsenceOracle<'_>>,
+    ) -> bool {
+        let Some(glob_absence) = glob_absence else {
+            return self.resolves_standard_path(path_node, expected);
+        };
+        let mut remaining = self.standard_path_work_limit;
+        let mut charge = |work: usize| {
+            remaining = remaining.checked_sub(work).ok_or(())?;
+            Ok::<_, ()>(())
+        };
+        let mut glob_absence = Some(glob_absence);
+        let proof = self
+            .standard_path_proof_with_glob_absence_bounded(
+                path_node,
+                &mut charge,
+                &mut glob_absence,
+            )
+            .unwrap_or(StandardPathProof::NotProven);
+        // A selected proof is never cached: the next source-only caller must
+        // still see the gap the glob inventory left.
+        standard_path_proof_matches(&proof, expected)
     }
 
     /// Require the existing source path proof and the selected owner's standard
@@ -1278,6 +1461,20 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
             .iter()
             .any(|root| expected.first().copied() == Some(root.name()))
             && self.resolves_standard_path(path_node, expected)
+    }
+
+    /// The same certified proof with a selected glob-absence callback.
+    pub fn resolves_certified_standard_path_with_glob_absence(
+        &self,
+        path_node: Node<'tree>,
+        expected: &[&str],
+        glob_absence: Option<RustGlobAbsenceOracle<'_>>,
+    ) -> bool {
+        self.certified_standard_roots
+            .borrow()
+            .iter()
+            .any(|root| expected.first().copied() == Some(root.name()))
+            && self.resolves_standard_path_with_glob_absence(path_node, expected, glob_absence)
     }
 
     /// Lower one guarded alternate with isolated lexical and path proof memos.
@@ -1326,6 +1523,21 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
     where
         F: FnMut(usize) -> Result<(), E>,
     {
+        self.standard_path_proof_with_glob_absence_bounded(path_node, charge, &mut None)
+    }
+
+    /// The same proof, with an optional selected glob-absence callback for the
+    /// path head, the absolute root, and the import root. The oracle is
+    /// borrowed so all three lookups share it.
+    fn standard_path_proof_with_glob_absence_bounded<F, E>(
+        &self,
+        path_node: Node<'tree>,
+        charge: &mut F,
+        glob_absence: &mut Option<RustGlobAbsenceOracle<'_>>,
+    ) -> Result<StandardPathProof, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
         #[cfg(test)]
         self.standard_path_proof_walks
             .fetch_add(1, Ordering::Relaxed);
@@ -1342,14 +1554,17 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
             return Ok(StandardPathProof::NotProven);
         };
         let absolute = rust_path_is_leading_absolute_bounded(path_node, &mut *charge)?;
-        let actual_head = self.type_head_at(path_node, first, &self.type_heads, charge)?;
+        let actual_head = self
+            .standard_path_head_at(path_node, first, charge, glob_absence)?
+            .head;
         let head = if absolute {
             // As in conditional Copy, a leading root does not erase an
             // opaque or conditionally active use site.
             if matches!(actual_head, RustTypeHead::Unknown) {
                 return Ok(StandardPathProof::NotProven);
             }
-            self.type_head_at(self.root, first, &self.type_heads, charge)?
+            self.standard_path_head_at(self.root, first, charge, glob_absence)?
+                .head
         } else {
             actual_head
         };
@@ -1366,7 +1581,8 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
                 };
                 if !is_standard_root(root)
                     || !matches!(
-                        self.type_head_at(declaration, root, &self.type_heads, charge)?,
+                        self.standard_path_head_at(declaration, root, charge, glob_absence)?
+                            .head,
                         RustTypeHead::Unbound
                     )
                 {
@@ -1385,13 +1601,60 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
         })
     }
 
+    /// One path-head selection for a standard-path proof, threading the
+    /// selected glob oracle by reference.
+    fn standard_path_head_at<F, E>(
+        &self,
+        site: Node<'tree>,
+        name: &str,
+        charge: &mut F,
+        glob_absence: &mut Option<RustGlobAbsenceOracle<'_>>,
+    ) -> Result<RustTypeHeadSelection<'tree>, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        if let Some(scope) = self.plain_scope
+            && scope.contains(site)
+        {
+            return scope.type_head_selection_with_memo_ref(
+                site,
+                name,
+                &self.type_heads,
+                charge,
+                glob_absence,
+            );
+        }
+        rust_type_head_selection_at_bounded_ref(
+            self.root,
+            self.source,
+            site,
+            name,
+            &self.type_heads,
+            charge,
+            glob_absence,
+        )
+    }
+
     fn lexical_module_path(&self, node: Node<'tree>) -> Vec<String> {
+        self.lexical_module_path_charged(node, &mut |_| Ok::<_, std::convert::Infallible>(()))
+            .expect("infallible module path walk")
+    }
+
+    fn lexical_module_path_charged<F, E>(
+        &self,
+        node: Node<'tree>,
+        charge: &mut F,
+    ) -> Result<Vec<String>, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
         let mut context = *self
             .module_context_by_node
             .get(&node.id())
             .expect("RustOwnershipIndex query nodes must come from its indexed syntax tree");
         let mut reversed = Vec::new();
         while let Some(context_id) = context {
+            charge(1)?;
             #[cfg(test)]
             self.lexical_module_context_steps
                 .fetch_add(1, Ordering::Relaxed);
@@ -1403,7 +1666,8 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
             context = module.parent;
         }
         reversed.reverse();
-        reversed
+        charge(reversed.len())?;
+        Ok(reversed)
     }
 
     /// Classify a literal transfer only when its AST category agrees with an
@@ -1835,44 +2099,75 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
         module_path: &[String],
         path: &[String],
     ) -> Option<Vec<usize>> {
+        self.resolve_nominal_candidates_charged(module_path, path, &mut |_| {
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .expect("infallible nominal lookup")
+    }
+
+    fn resolve_nominal_candidates_charged<F, E>(
+        &self,
+        module_path: &[String],
+        path: &[String],
+        charge: &mut F,
+    ) -> Result<Option<Vec<usize>>, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        charge(1)?;
         if path.is_empty() {
-            return None;
+            return Ok(None);
         }
         if path[0] == "crate" {
-            return self.by_path.get(&path[1..]).cloned();
+            let found = self.by_path.get(&path[1..]);
+            charge(found.map_or(0, Vec::len))?;
+            return Ok(found.cloned());
         }
-
         let mut aliases = Vec::new();
         for import in &self.imports {
-            if import.wildcard || import.local_name != path[0] {
-                continue;
-            }
-            if is_lexically_visible(module_path, &import.module_path) {
-                aliases.push(import);
+            charge(1)?;
+            if !import.wildcard && import.local_name == path[0] {
+                charge(import.module_path.len())?;
+                if is_lexically_visible(module_path, &import.module_path) {
+                    aliases.push(import);
+                }
             }
         }
         if aliases.len() > 1 {
-            return Some(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         if let Some(alias) = aliases.first() {
-            let mut target = resolve_relative_path(&alias.module_path, &alias.target_path)?;
+            charge(
+                alias
+                    .module_path
+                    .len()
+                    .saturating_add(alias.target_path.len())
+                    .saturating_add(path.len()),
+            )?;
+            let Some(mut target) = resolve_relative_path(&alias.module_path, &alias.target_path)
+            else {
+                return Ok(None);
+            };
             target.extend(path.iter().skip(1).cloned());
-            return self.by_path.get(&target).cloned();
+            let found = self.by_path.get(&target);
+            charge(found.map_or(0, Vec::len))?;
+            return Ok(found.cloned());
         }
-
         let mut ancestor_count = module_path.len();
         loop {
+            charge(ancestor_count.saturating_add(path.len()).saturating_add(1))?;
             let mut candidate = module_path[..ancestor_count].to_vec();
             candidate.extend(path.iter().cloned());
             if let Some(found) = self.by_path.get(&candidate) {
-                return Some(found.clone());
+                charge(found.len())?;
+                return Ok(Some(found.clone()));
             }
             if ancestor_count == 0 {
                 break;
             }
             ancestor_count -= 1;
         }
-        None
+        Ok(None)
     }
 
     fn evaluate_declaration(&self, declaration_index: usize) -> NominalState {
@@ -2180,23 +2475,42 @@ fn struct_drop_fields<'tree>(node: Node<'tree>) -> Option<Vec<(Option<Node<'tree
         return Some(Vec::new());
     };
     match body.kind() {
-        "field_declaration_list" => named_children(body)
-            .into_iter()
-            .filter(|field| field.kind() == "field_declaration")
-            .map(|field| {
-                Some((
+        "field_declaration_list" => {
+            let mut fields = Vec::new();
+            for field in named_children(body) {
+                if is_field_list_metadata(field) {
+                    continue;
+                }
+                if field.kind() != "field_declaration" {
+                    return None;
+                }
+                fields.push((
                     field.child_by_field_name("name"),
                     field.child_by_field_name("type")?,
-                ))
-            })
-            .collect(),
-        "ordered_field_declaration_list" => named_children(body)
-            .into_iter()
-            .filter(|node| is_type_node(*node))
-            .map(|ty| Some((None, ty)))
-            .collect(),
+                ));
+            }
+            Some(fields)
+        }
+        // Every remaining named child of an ordered field list is one field's
+        // type, so a type the parser could not classify still keeps its
+        // position instead of silently disappearing from drop order.
+        "ordered_field_declaration_list" => Some(
+            named_children(body)
+                .into_iter()
+                .filter(|child| !is_field_list_metadata(*child))
+                .map(|ty| (None, ty))
+                .collect(),
+        ),
         _ => None,
     }
+}
+
+/// Named children of a field list that are not field types: comments, field
+/// attributes, and visibility modifiers. Any other named child is a field
+/// (or its type), and a collector that cannot account for one must refuse the
+/// whole payload instead of returning a shorter field list.
+fn is_field_list_metadata(node: Node<'_>) -> bool {
+    node.is_extra() || matches!(node.kind(), "attributes" | "visibility_modifier")
 }
 
 fn payload_types<'tree>(node: Node<'tree>, expected_kind: &str) -> (Vec<Node<'tree>>, bool) {
@@ -2228,20 +2542,28 @@ fn collect_body_types<'tree>(
     match body.kind() {
         "field_declaration_list" => {
             for field in named_children(body) {
-                if field.kind() != "field_declaration" {
+                if is_field_list_metadata(field) {
                     continue;
                 }
-                if let Some(type_node) = field.child_by_field_name("type") {
-                    result.push(type_node);
-                } else {
+                if field.kind() != "field_declaration" {
                     *malformed = true;
+                    continue;
+                }
+                match field.child_by_field_name("type") {
+                    Some(type_node) if is_type_node(type_node) => result.push(type_node),
+                    _ => *malformed = true,
                 }
             }
         }
         "ordered_field_declaration_list" => {
             for child in named_children(body) {
+                if is_field_list_metadata(child) {
+                    continue;
+                }
                 if is_type_node(child) {
                     result.push(child);
+                } else {
+                    *malformed = true;
                 }
             }
         }
@@ -2786,6 +3108,17 @@ fn is_standard_root(name: &str) -> bool {
     matches!(name, "alloc" | "core" | "std")
 }
 
+/// Whether one proof answers the expected canonical path.
+fn standard_path_proof_matches(proof: &StandardPathProof, expected: &[&str]) -> bool {
+    match proof {
+        StandardPathProof::NotProven => false,
+        StandardPathProof::Exact(path) => {
+            path.iter().map(String::as_str).eq(expected.iter().copied())
+        }
+        StandardPathProof::Prelude(names) => is_standard_prelude_path(expected, names),
+    }
+}
+
 fn is_standard_prelude_path(expected: &[&str], names: &[String]) -> bool {
     match expected {
         ["alloc" | "std", "boxed", "Box", suffix @ ..] => {
@@ -2885,8 +3218,173 @@ pub fn rust_dereference_operand(node: Node<'_>) -> Option<Node<'_>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn standard_root_existing_hashes_match_pre_alloc_enum() {
+        use std::hash::{Hash, Hasher};
+        #[derive(Hash)]
+        enum Previous {
+            Std,
+            Core,
+        }
+        fn hash(value: impl Hash) -> u64 {
+            let mut state = std::collections::hash_map::DefaultHasher::new();
+            value.hash(&mut state);
+            state.finish()
+        }
+        assert_eq!(hash(super::RustStandardRoot::Std), hash(Previous::Std));
+        assert_eq!(hash(super::RustStandardRoot::Core), hash(Previous::Core));
+    }
     use super::*;
     use crate::test_helpers::parse_rust as parse;
+
+    #[test]
+    fn same_scope_glob_requires_type_namespace_candidate() {
+        for (source, name, expected) in [
+            (
+                "mod a { pub fn X() {} } mod b { pub struct X; } use a::X; use b::*; struct S { x: X }",
+                "X",
+                "unknown",
+            ),
+            (
+                "mod a { pub fn X() {} } mod b { pub struct X; } use b::*; use a::X; struct S { x: X }",
+                "X",
+                "unknown",
+            ),
+            (
+                "mod a { pub fn i32() {} } mod b { pub struct i32; } use a::i32; use b::*; struct S { x: i32 }",
+                "i32",
+                "unknown",
+            ),
+            (
+                "mod b { pub struct X; } use b::*; struct X; struct S { x: X }",
+                "X",
+                "item",
+            ),
+        ] {
+            let tree = parse(source);
+            let index =
+                RustOwnershipIndex::build(tree.root_node(), source, 100_000, |_| Ok::<_, ()>(()))
+                    .unwrap();
+            let mut stack = vec![tree.root_node()];
+            let mut field_type = None;
+            while let Some(node) = stack.pop() {
+                if node.kind() == "field_declaration" {
+                    field_type = node.child_by_field_name("type");
+                }
+                stack.extend(named_children(node));
+            }
+            let head = index
+                .type_head_at(
+                    field_type.expect("field"),
+                    name,
+                    &index.type_heads,
+                    &mut |_| Ok::<_, ()>(()),
+                )
+                .unwrap();
+            let actual = match head {
+                RustTypeHead::Unknown => "unknown",
+                RustTypeHead::Item(_) => "item",
+                _ => "other",
+            };
+            assert_eq!(actual, expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn local_alias_over_glob_supplies_ownership_fact() {
+        let source = "mod b { pub struct X; } use b::*; type X = (); struct S { x: X }";
+        let tree = parse(source);
+        let index =
+            RustOwnershipIndex::build(tree.root_node(), source, 100_000, |_| Ok::<_, ()>(()))
+                .unwrap();
+        let mut stack = vec![tree.root_node()];
+        let mut field_type = None;
+        while let Some(node) = stack.pop() {
+            if node.kind() == "field_declaration" {
+                field_type = node.child_by_field_name("type");
+            }
+            stack.extend(named_children(node));
+        }
+        assert_eq!(
+            index
+                .classify_type_bounded(field_type.expect("field"), |_| Ok::<_, ()>(()))
+                .unwrap(),
+            RustOwnershipClass::AggregateCopy,
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16487: an import with unknown namespace cannot outrank a same-scope glob"
+    )]
+    fn unproven_import_does_not_beat_same_scope_glob() {
+        // (source, head of the field type `Mutex`, standard path proven)
+        let cases: &[(&str, &str, bool)] = &[
+            // The walk cannot prove the namespace of an import target, even
+            // for std paths, so local and external globs remain open.
+            (
+                "mod other { pub struct Mutex; } use std::sync::Mutex; use other::*; struct Target { value: Mutex }",
+                "unknown",
+                false,
+            ),
+            (
+                "mod other { pub struct Mutex; } use other::*; use std::sync::Mutex; struct Target { value: Mutex }",
+                "unknown",
+                false,
+            ),
+            (
+                "use std::sync::Mutex; use external::*; struct Target { value: Mutex }",
+                "unknown",
+                false,
+            ),
+            (
+                "use external::*; use std::sync::Mutex; struct Target { value: Mutex }",
+                "unknown",
+                false,
+            ),
+            // A glob in an inner scope can rebind the outer explicit import.
+            (
+                "use std::sync::Mutex; mod other { pub struct Mutex; } fn f() { use other::*; struct Target { value: Mutex } }",
+                "unknown",
+                false,
+            ),
+            // A glob with no explicit import stays open.
+            (
+                "use external::*; struct Target { value: Mutex }",
+                "unknown",
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for &(source, head, proven) in cases {
+            let tree = parse(source);
+            let index =
+                RustOwnershipIndex::build(tree.root_node(), source, 100_000, |_| Ok::<_, ()>(()))
+                    .unwrap();
+            let mut stack = vec![tree.root_node()];
+            let mut field_type = None;
+            while let Some(node) = stack.pop() {
+                if node.kind() == "field_declaration" {
+                    field_type = node.child_by_field_name("type");
+                }
+                stack.extend(named_children(node));
+            }
+            let node = field_type.expect("target field");
+            let actual_head = match index
+                .type_head_at(node, "Mutex", &index.type_heads, &mut |_| Ok::<_, ()>(()))
+                .unwrap()
+            {
+                RustTypeHead::Import { path, .. } => format!("import {}", path.join("::")),
+                RustTypeHead::Unknown => "unknown".to_owned(),
+                other => format!("{other:?}"),
+            };
+            let actual_proven = index.resolves_standard_path(node, &["std", "sync", "Mutex"]);
+            if (actual_head.as_str(), actual_proven) != (head, proven) {
+                failures.push((source, head, proven, actual_head, actual_proven));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -2920,6 +3418,34 @@ mod tests {
                 assert!(index.resolves_standard_path(path, expected));
             });
             assert!(!index.resolves_standard_path(path, expected));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14438: an unread generator in a parent or sibling module does not enter the child scope"
+    )]
+    fn standard_path_lexical_guard_stops_at_the_module_boundary() {
+        for source in [
+            "macro_rules! m { () => { mod core {} } } m!(); mod child { fn f() { core::ptr::write(p, 1); } }",
+            "mod other { macro_rules! m { () => { mod core {} } } m!(); } mod child { fn f() { core::ptr::write(p, 1); } }",
+        ] {
+            let tree = parse(source);
+            let root = tree.root_node();
+            let index =
+                RustOwnershipIndex::build(root, source, 100_000, |_| Ok::<_, ()>(())).unwrap();
+            let mut pending = vec![root];
+            let mut path = None;
+            while let Some(node) = pending.pop() {
+                if node.kind() == "call_expression" {
+                    path = node.child_by_field_name("function");
+                }
+                pending.extend(named_children(node));
+            }
+            assert!(
+                index.resolves_standard_path(path.expect("child call"), &["core", "ptr", "write"]),
+                "{source}"
+            );
         }
     }
 
@@ -4203,6 +4729,212 @@ impl Owner {
             });
         assert!(result.is_err());
         assert!(charges > 0);
+    }
+    use crate::lexical_scope::RustGlobTypeName;
+
+    fn outermost_type_with_suffix<'tree>(
+        root: Node<'tree>,
+        source: &str,
+        suffix: &str,
+    ) -> Node<'tree> {
+        all_type_nodes(root)
+            .into_iter()
+            .filter(|node| rust_node_text(*node, source).ends_with(suffix))
+            .find(|node| !node.parent().is_some_and(|parent| is_type_node(parent)))
+            .unwrap_or_else(|| panic!("type ending in {suffix:?} not found"))
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16487: a glob sibling of a value import silently closed the standard path"
+    )]
+    fn standard_path_with_glob_absence_proves_through_a_glob() {
+        for (source, target_name, expected_asked) in [
+            (
+                "use local_mod::*; fn f() { let _value: std::sync::Mutex; }",
+                "std::sync::Mutex",
+                "std",
+            ),
+            (
+                "use std::sync::Mutex; fn f() { use local_mod::*; let _value: Mutex; }",
+                "Mutex",
+                "Mutex",
+            ),
+        ] {
+            let tree = parse(source);
+            let root = tree.root_node();
+            let index =
+                RustOwnershipIndex::build(root, source, 100_000, |_| Ok::<_, ()>(())).unwrap();
+            let path = if target_name.contains("::") {
+                outermost_type_with_suffix(root, source, target_name)
+            } else {
+                type_named(root, source, target_name)
+            };
+            assert!(
+                !index.resolves_standard_path(path, &["std", "sync", "Mutex"]),
+                "a source-only proof never clears a glob: {source}"
+            );
+
+            let mut asked = Vec::new();
+            let mut oracle = |_: usize, key: &RustGlobTypeName| {
+                asked.push(key.name.clone());
+                true
+            };
+            assert!(
+                index.resolves_standard_path_with_glob_absence(
+                    path,
+                    &["std", "sync", "Mutex"],
+                    Some(&mut oracle)
+                ),
+                "{source}"
+            );
+            assert_eq!(asked, [expected_asked], "{source}");
+            assert!(
+                !index.resolves_standard_path(path, &["std", "sync", "Mutex"]),
+                "a selected proof must not leak into the source-only cache: {source}"
+            );
+
+            let mut deny_oracle = |_: usize, key: &RustGlobTypeName| key.name != expected_asked;
+            assert!(
+                !index.resolves_standard_path_with_glob_absence(
+                    path,
+                    &["std", "sync", "Mutex"],
+                    Some(&mut deny_oracle)
+                ),
+                "a denied {expected_asked} glob name fails closed: {source}"
+            );
+        }
+
+        // Preserve #16545 on master verbatim in PR 1: a same-scope import next
+        // to a glob stays OpenGlobInventory; PR 2 owns closing same-scope globs
+        // for import candidates under the R10 pair.
+        let same_scope = "use std::sync::Mutex; use local_mod::*; fn f() { let _value: Mutex; }";
+        let tree = parse(same_scope);
+        let root = tree.root_node();
+        let index =
+            RustOwnershipIndex::build(root, same_scope, 100_000, |_| Ok::<_, ()>(())).unwrap();
+        let path = type_named(root, same_scope, "Mutex");
+        let mut allow_all = |_: usize, _: &RustGlobTypeName| true;
+        assert!(
+            !index.resolves_standard_path_with_glob_absence(
+                path,
+                &["std", "sync", "Mutex"],
+                Some(&mut allow_all)
+            ),
+            "PR 1 keeps #16545 same-scope import+glob refusal intact"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16487: a value-only binding next to a glob acquired a standard identity"
+    )]
+    fn standard_path_with_glob_absence_stays_closed_for_value_only_bindings() {
+        let source = "use local_mod::*; fn Mutex() {} fn f() { Mutex(); }";
+        let tree = parse(source);
+        let root = tree.root_node();
+        let index = RustOwnershipIndex::build(root, source, 100_000, |_| Ok::<_, ()>(())).unwrap();
+        let mut path = None;
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if node.kind() == "call_expression"
+                && let Some(function) = node.child_by_field_name("function")
+            {
+                path = Some(function);
+            }
+            pending.extend(named_children(node));
+        }
+        let path = path.expect("value-only call");
+        let mut oracle = |_: usize, _: &RustGlobTypeName| true;
+        assert!(!index.resolves_standard_path_with_glob_absence(
+            path,
+            &["std", "sync", "Mutex"],
+            Some(&mut oracle)
+        ));
+        let mut oracle = |_: usize, _: &RustGlobTypeName| false;
+        assert!(!index.resolves_standard_path_with_glob_absence(
+            path,
+            &["std", "sync", "Mutex"],
+            Some(&mut oracle)
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16487: an absolute standard root was proved without clearing the glob"
+    )]
+    fn standard_path_with_glob_absence_proves_an_absolute_root() {
+        let source = "use local_mod::*; fn f() { let _value: ::std::sync::Mutex; }";
+        let tree = parse(source);
+        let root = tree.root_node();
+        let index = RustOwnershipIndex::build(root, source, 100_000, |_| Ok::<_, ()>(())).unwrap();
+        let path = outermost_type_with_suffix(root, source, "std::sync::Mutex");
+        assert!(!index.resolves_standard_path(path, &["std", "sync", "Mutex"]));
+        let mut oracle = |_: usize, _: &RustGlobTypeName| true;
+        assert!(index.resolves_standard_path_with_glob_absence(
+            path,
+            &["std", "sync", "Mutex"],
+            Some(&mut oracle)
+        ));
+        let mut oracle = |_: usize, key: &RustGlobTypeName| key.name != "std";
+        assert!(!index.resolves_standard_path_with_glob_absence(
+            path,
+            &["std", "sync", "Mutex"],
+            Some(&mut oracle)
+        ));
+        // Certification is still an assumption of the certified predicate.
+        let mut oracle = |_: usize, _: &RustGlobTypeName| true;
+        assert!(!index.resolves_certified_standard_path_with_glob_absence(
+            path,
+            &["std", "sync", "Mutex"],
+            Some(&mut oracle)
+        ));
+        index.with_lexical_no_items_guards(&[], &[RustStandardRoot::Std], || {
+            let mut oracle = |_: usize, _: &RustGlobTypeName| true;
+            assert!(index.resolves_certified_standard_path_with_glob_absence(
+                path,
+                &["std", "sync", "Mutex"],
+                Some(&mut oracle)
+            ));
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16486: a derived item made the rest of its scope unusable to a standard path"
+    )]
+    fn guarded_builtin_derive_clears_a_standard_path() {
+        let source = "#[derive(Clone, Default)] struct Mutex; fn f() { let _v: std::sync::Mutex; }";
+        let tree = parse(source);
+        let root = tree.root_node();
+        let index = RustOwnershipIndex::build(root, source, 100_000, |_| Ok::<_, ()>(())).unwrap();
+        let path = type_named(root, source, "std::sync::Mutex");
+        let derive = {
+            let mut pending = vec![root];
+            let mut found = None;
+            while let Some(node) = pending.pop() {
+                if node.kind() == "struct_item"
+                    && node
+                        .child_by_field_name("name")
+                        .is_some_and(|name| rust_node_text(name, source) == "Mutex")
+                {
+                    found = Some(node);
+                }
+                pending.extend(named_children(node));
+            }
+            found.expect("derived struct")
+        };
+        assert!(
+            !index.resolves_standard_path(path, &["std", "sync", "Mutex"]),
+            "without a guard the derived item still closes the scope"
+        );
+        index.with_lexical_no_items_guards(&[derive], &[], || {
+            assert!(index.resolves_standard_path(path, &["std", "sync", "Mutex"]));
+        });
+        assert!(
+            !index.resolves_standard_path(path, &["std", "sync", "Mutex"]),
+            "the base proof is restored after the guarded lowering"
+        );
     }
 }
 

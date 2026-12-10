@@ -365,6 +365,9 @@ pub fn route_relations_for_file(
     file: &ProjectFile,
     cancellation: &CancellationToken,
 ) -> Result<RouteRelationsFileResult, RoutesCancelled> {
+    if cancellation.is_cancelled() {
+        return Err(RoutesCancelled);
+    }
     let language = language_for_file(file);
     let Some(spec) = structural_spec_for(language) else {
         return Ok(unavailable(
@@ -403,6 +406,22 @@ pub fn route_relations_for_file(
     if needs_occurrences {
         let occurrences =
             occurrences_for_file(analyzer, file, cancellation).map_err(|_| RoutesCancelled)?;
+        // Routes have source CodeUnit endpoints only. A modeled import or
+        // alias target cannot be omitted while claiming complete coverage.
+        let withheld_import = occurrences.rows.iter().any(|row| {
+            row.role == OccurrenceRole::ImportTarget && row.target.source_projection_incomplete()
+        });
+        if withheld_import {
+            for relation in site_relations {
+                if support.supports_relation(relation) {
+                    super::note_once(&mut incomplete_site_relations, relation);
+                }
+            }
+            super::note_once(
+                &mut reasons,
+                RouteRelationIncompleteReason::OccurrenceRowsIncomplete,
+            );
+        }
         for relation in site_relations {
             if support.supports_relation(relation)
                 && (!occurrences
@@ -425,17 +444,24 @@ pub fn route_relations_for_file(
             .and_then(|provider| provider.structural_facts(file));
         match facts {
             Some(facts) => {
+                let tree = parse_tree_for_language(file, language, facts.source());
+                let (source_exports, surface) = match tree.as_ref() {
+                    Some(tree) => spec
+                        .source_exports(tree.root_node(), facts.source(), &mut || {
+                            !cancellation.is_cancelled()
+                        })
+                        .ok_or(RoutesCancelled)?,
+                    None => (None, CuratedExportSurface::Absent),
+                };
                 let unclassified = site_relation_rows(
                     spec,
                     file,
                     &facts,
-                    language,
+                    (tree.as_ref(), &surface),
                     &occurrences.rows,
                     support,
                     &mut rows,
                 );
-                let source_exports = parse_tree_for_language(file, language, facts.source())
-                    .and_then(|tree| spec.source_export_facts(tree.root_node(), facts.source()));
                 let source_incomplete = source_exports
                     .as_ref()
                     .is_some_and(|exports| !exports.complete);
@@ -494,6 +520,22 @@ pub fn route_relations_for_file(
         }
         // Alias declarations (type aliases) also read the occurrence rows.
         if support.supports_relation(RouteHopKind::Alias) {
+            if let Some(provider) = analyzer.type_alias_provider()
+                && occurrences.rows.iter().any(|row| {
+                    row.role == OccurrenceRole::TypeOperand
+                        && row.target.source_projection_incomplete()
+                        && row
+                            .enclosing
+                            .as_ref()
+                            .is_some_and(|unit| provider.is_type_alias(unit))
+                })
+            {
+                super::note_once(&mut incomplete_declaration_relations, RouteHopKind::Alias);
+                super::note_once(
+                    &mut reasons,
+                    RouteRelationIncompleteReason::OccurrenceRowsIncomplete,
+                );
+            }
             if analyzer.type_alias_provider().is_some()
                 && !occurrences.completeness.covers(OccurrenceRole::TypeOperand)
             {
@@ -512,6 +554,9 @@ pub fn route_relations_for_file(
         incomplete_declaration_relations.push(RouteHopKind::DeclarationDefinitionPeer);
     }
 
+    if cancellation.is_cancelled() {
+        return Err(RoutesCancelled);
+    }
     Ok(RouteRelationsFileResult {
         rows,
         incomplete_site_relations,
@@ -550,19 +595,12 @@ fn site_relation_rows(
     spec: &dyn StructuralSpec,
     file: &ProjectFile,
     facts: &FileFacts,
-    language: crate::analyzer::Language,
+    syntax: (Option<&tree_sitter::Tree>, &CuratedExportSurface),
     occurrence_rows: &[OccurrenceRow],
     support: &super::routes::IdentityRouteSupport,
     rows: &mut Vec<RouteRelationRow>,
 ) -> Vec<EndpointKey> {
-    let tree = parse_tree_for_language(file, language, facts.source());
-    // The file's curated export surface (Python's `__all__`) decides which of
-    // its imports forward identity onward, so the adapter reads it once here
-    // rather than per token.
-    let surface = tree.as_ref().map_or(CuratedExportSurface::Absent, |tree| {
-        spec.curated_export_surface(tree.root_node(), facts.source())
-    });
-
+    let (tree, surface) = syntax;
     // The nearest enclosing Import-kind fact of each import-role token: the
     // pairing key between an alias binder and the target it respells.
     let import_fact_of = |node: u32| -> Option<u32> {
@@ -591,12 +629,11 @@ fn site_relation_rows(
     let mut unclassified = Vec::new();
     for &(row, _, units) in &target_rows {
         let classified = tree
-            .as_ref()
             .and_then(|tree| {
                 tree.root_node()
                     .descendant_for_byte_range(row.range.start_byte, row.range.end_byte)
             })
-            .and_then(|token| spec.indirection_relation(token, facts.source(), &surface));
+            .and_then(|token| spec.indirection_relation(token, facts.source(), surface));
         if classified.is_none() {
             unclassified.push(EndpointKey::Site(file.clone(), row.range));
         }
@@ -1244,6 +1281,13 @@ pub(super) mod tests {
             _: &ProjectFile,
         ) -> Vec<crate::analyzer::ImportInfo> {
             self.imports.clone()
+        }
+        fn import_info_of_checked(
+            &self,
+            _: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+            _: &ProjectFile,
+        ) -> Option<Vec<crate::analyzer::ImportInfo>> {
+            Some(self.imports.clone())
         }
     }
     impl IAnalyzer for MetadataAnalyzer {

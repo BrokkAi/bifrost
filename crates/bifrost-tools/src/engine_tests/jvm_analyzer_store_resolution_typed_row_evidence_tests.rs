@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod jvm_extraction_tests {
-    use brokk_bifrost_analysis::analyzer::store::resolution_typed::TypedRowEvidence;
+    use brokk_bifrost_store::analyzer::store::resolution_typed::TypedRowEvidence;
 
     use brokk_bifrost_analysis::native_resolution_test_support::SelectedTypedFactSource;
     use brokk_bifrost_analysis::native_resolution_test_support::SharedNameInterner;
@@ -10,7 +10,7 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_typed::FRONTIER_SOURCE_READY_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_typed::FRONTIER_SOURCE_READY_SQL;
 
     use brokk_bifrost_analysis::analyzer::resolution::typed_fact_lowering::LoweredIntrinsicSeed;
 
@@ -26,23 +26,23 @@ mod jvm_extraction_tests {
 
     use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedResolutionMountOrdinal;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_typed::SelectedResolutionTypedSource;
+    use brokk_bifrost_store::analyzer::store::resolution_typed::SelectedResolutionTypedSource;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
 
-    use brokk_bifrost_analysis::analyzer::store::StoreError;
+    use brokk_bifrost_store::analyzer::store::StoreError;
 
     use brokk_bifrost_analysis::analyzer::resolution::fact_source::TypedFactPageVisitor;
 
     use brokk_bifrost_analysis::analyzer::resolution::fact_source::TypedFactReadOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution::TypedFactRelation;
+    use brokk_bifrost_store::analyzer::store::resolution::TypedFactRelation;
 
     use brokk_bifrost_analysis::analyzer::resolution::fact_source::TypedFactRequest;
 
     use rusqlite::types::Value;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_typed::shared_request_probe;
+    use brokk_bifrost_store::analyzer::store::resolution_typed::shared_request_probe;
 
     use brokk_bifrost_core::analyzer::model::Language;
 
@@ -60,11 +60,11 @@ mod jvm_extraction_tests {
     )]
     fn selected_stage_type_components_match_prepared_java_rows() {
         use brokk_bifrost_analysis::analyzer::resolution::lower_resolution_facts_for_selection;
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
         use brokk_bifrost_core::analyzer::resolution_facts::{
             ResolutionTypeComponentKind, ResolutionTypeConstructorKind,
         };
         use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
 
         let java = "class Cell { void ping() {} } class App { void run(Cell[] cells) { cells[0].ping(); } }";
         let state = brokk_bifrost_analysis::analyzer::store::resolution_selection::selection_test_support::parsed_fixture_state(
@@ -131,7 +131,7 @@ mod jvm_extraction_tests {
         // Admission is manual: no production path admits Java to the selected stage.
         stage.with_owned_temp_transaction(|connection| {
             connection.execute("INSERT INTO temp.selected_resolution_stage_producers(producer_id,host_ordinal,bridge_identity,content_digest) VALUES(1,?1,zeroblob(32),zeroblob(32))", [host])?;
-            assert!(brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::insert_typed_fragment(
+            assert!(brokk_bifrost_store::analyzer::store::resolution_stage::typed::insert_typed_fragment(
                 connection, 1, SelectedResolutionMountOrdinal::new(host), lowered.typed(), &CancellationToken::new(),
             )?);
             Ok(SelectedResolutionTempTransaction::Commit(()))
@@ -162,7 +162,7 @@ mod jvm_extraction_tests {
         let origin = LoweringGapOrigin::Extracted(ResolutionGapKind::UnsupportedHierarchyTraversal);
         let gaps = selection.connection().prepare(
             "SELECT mount.mount_ordinal, gap.reason, gap.site FROM temp.selected_resolution_mounts mount JOIN main.resolution_gap_reasons gap ON gap.blob_id=mount.blob_id WHERE gap.origin=?1 ORDER BY mount.mount_ordinal,gap.reason"
-        ).unwrap().query_map([brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(origin)], |row| {
+        ).unwrap().query_map([brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(origin)], |row| {
             let mount: u32 = row.get(0)?;
             Ok(SelectedGapReasonProvenance::new(
                 BindingFragmentId::at_ordinal(mount), SemanticId::local(mount,row.get(1)?),
@@ -253,7 +253,7 @@ mod jvm_extraction_tests {
                     // authorities; this is not isolated readiness corruption.
                     let writer = fixture.store.conn.lock().unwrap();
                     let _fixture =
-                        brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(
+                        brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(
                             &writer,
                         );
                     assert_eq!(
@@ -283,7 +283,7 @@ mod jvm_extraction_tests {
                     };
                     let writer = fixture.store.conn.lock().unwrap();
                     let _fixture =
-                        brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(
+                        brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(
                             &writer,
                         );
                     let sql = if damage == "missing" {
@@ -313,9 +313,9 @@ mod jvm_extraction_tests {
     }
     #[test]
     fn invocation_role_reader_is_keyed_under_both_statistics_states() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::plan_rows;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::plan_rows;
 
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
         for statistics in PlannerStatisticsState::BOTH {
@@ -347,9 +347,9 @@ mod jvm_extraction_tests {
     }
     #[test]
     fn frontier_source_visibility_pin_is_keyed_under_both_statistics_states() {
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
 
-        use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::plan_rows;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::plan_rows;
 
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
         use rusqlite::StatementStatus;
@@ -383,15 +383,16 @@ mod jvm_extraction_tests {
                     for step in &plan {
                         if step.starts_with("SCAN ") {
                             assert!(
-                                marker_count <= 2 && step == "SCAN java_marker LEFT-JOIN",
+                                marker_count <= 2 && step == "SCAN marker LEFT-JOIN",
                                 "{statistics:?}, markers={marker_count}: {plan:?}"
                             );
                         }
                     }
                     if marker_count > 2 {
                         assert!(
-                            plan.iter().any(|step| step
-                                .starts_with("SEARCH java_marker USING INTEGER PRIMARY KEY")),
+                            plan.iter()
+                                .any(|step| step
+                                    .starts_with("SEARCH marker USING INTEGER PRIMARY KEY")),
                             "{statistics:?}, markers={marker_count}: {plan:?}"
                         );
                     }
@@ -424,7 +425,7 @@ mod jvm_extraction_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn actual_mixed_intrinsic_reader_retains_stage_evidence_on_stop_and_cancel() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionTempTransaction;
 
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::custom_source(
             1,
@@ -506,7 +507,7 @@ mod jvm_extraction_tests {
         );
         selection.with_owned_temp_transaction(|connection| {
             connection.execute("INSERT INTO temp.selected_resolution_stage_producers(producer_id,host_ordinal,bridge_identity,content_digest) VALUES(1,?1,zeroblob(32),zeroblob(32))", [host])?;
-            assert!(brokk_bifrost_analysis::analyzer::store::resolution_stage::typed::insert_typed_fragment(
+            assert!(brokk_bifrost_store::analyzer::store::resolution_stage::typed::insert_typed_fragment(
                 connection, 1, SelectedResolutionMountOrdinal::new(host), &fragment, &CancellationToken::new(),
             )?);
             Ok(SelectedResolutionTempTransaction::Commit(()))

@@ -12,3 +12,5 @@
 # Replaced the string literal:
 # resolution-bundle-cpp-v28-compact-identity-digests-9628-8387-ranked-synthetic-names-opaque-guard-implication-6902-2026-10
 11570-slice2a-token-files
+8380-canonical-completion-reasons
+18801-cpp-parameter-pack-expansion

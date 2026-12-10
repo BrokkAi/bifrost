@@ -33,7 +33,7 @@ pub use coverage::{
     RelationalObligationKind,
 };
 pub(crate) use coverage::{FilePartitionedCoverage, FilePartitionedInput};
-pub(crate) use eval::evaluate_plan_ir_with_budget_and_file_inputs;
+pub(crate) use eval::evaluate_plan_ir_with_owner_inputs;
 pub use eval::{
     MAX_VIOLATION_REPRESENTATIVE_TUPLES, RelationalAssertionEvaluation,
     RelationalAssertionEvaluationError, RelationalAssertionViolation, RelationalEvaluationWork,
@@ -52,7 +52,8 @@ pub use ir::{
 };
 pub use lower::lower_relational_assertion_plan;
 pub(crate) use lower::{
-    prove_prepared_relational_source_keys, relational_file_partitioning_is_proved,
+    OwnerJoinProof, prove_owner_join, prove_prepared_relational_source_keys,
+    relational_file_partitioning_is_proved,
 };
 pub(crate) use occurrence::lower_occurrence_assert;
 pub use validate::{RelationalAssertionPlanError, validate_limits, validate_plan_ir};

@@ -96,6 +96,29 @@ pub fn formal_parameter_slots_for_owner_with_nodes<'tree>(
         .map(|(layout, nodes)| layout.slots.into_iter().zip(nodes).collect())
 }
 
+/// Written formal slots, even when Rust configuration can change their positions.
+#[doc(hidden)]
+pub enum WrittenFormalParameterSlots<'tree> {
+    Layout(Vec<(FormalParameterSlot, Node<'tree>)>),
+    ConfigurationDependent(Vec<(FormalParameterSlot, Node<'tree>)>),
+}
+
+#[doc(hidden)]
+pub fn written_formal_parameter_slots_for_owner<'tree>(
+    language: Language,
+    owner: Node<'tree>,
+    source: &str,
+) -> Option<WrittenFormalParameterSlots<'tree>> {
+    let (layout, nodes, cfg) =
+        written_formal_parameter_slots_for_owner_bounded(language, owner, source, || true)?;
+    let slots = layout.slots.into_iter().zip(nodes).collect();
+    Some(if cfg {
+        WrittenFormalParameterSlots::ConfigurationDependent(slots)
+    } else {
+        WrittenFormalParameterSlots::Layout(slots)
+    })
+}
+
 /// Metered form of [`formal_parameter_slots_for_owner`] for receiver
 /// resolution. Every syntax node or child inspected by parameter/decorator
 /// discovery must first pass `scope_step`; `None` therefore means either the
@@ -111,12 +134,53 @@ pub fn formal_parameter_slots_for_owner_bounded(
         .map(|(layout, _)| layout)
 }
 
+/// Parameter slots with their exact nodes, with a preflight over the Rust
+/// parameter syntax that also accounts for the shared helper's local scans.
+#[doc(hidden)]
+pub fn rust_formal_parameter_slots_with_nodes_bounded<'tree>(
+    owner: Node<'tree>,
+    source: &str,
+    mut scope_step: impl FnMut() -> bool,
+) -> Option<(FormalParameterLayout, Vec<Node<'tree>>)> {
+    if let Some(parameters) = owner.child_by_field_name("parameters") {
+        for _ in parameters.start_byte()..parameters.end_byte() {
+            if !scope_step() {
+                return None;
+            }
+        }
+        let mut pending = vec![parameters];
+        while let Some(node) = pending.pop() {
+            if !scope_step() {
+                return None;
+            }
+            for child in node.named_children(&mut node.walk()) {
+                if !scope_step() {
+                    return None;
+                }
+                pending.push(child);
+            }
+        }
+    }
+    formal_parameter_slots_for_owner_with_nodes_bounded(Language::Rust, owner, source, scope_step)
+}
+
 fn formal_parameter_slots_for_owner_with_nodes_bounded<'tree>(
     language: Language,
     owner: Node<'tree>,
     source: &str,
     mut scope_step: impl FnMut() -> bool,
 ) -> Option<(FormalParameterLayout, Vec<Node<'tree>>)> {
+    let (layout, nodes, cfg) =
+        written_formal_parameter_slots_for_owner_bounded(language, owner, source, &mut scope_step)?;
+    (!cfg).then_some((layout, nodes))
+}
+
+fn written_formal_parameter_slots_for_owner_bounded<'tree>(
+    language: Language,
+    owner: Node<'tree>,
+    source: &str,
+    mut scope_step: impl FnMut() -> bool,
+) -> Option<(FormalParameterLayout, Vec<Node<'tree>>, bool)> {
     if !scope_step() || !is_parameter_owner(language, owner.kind()) {
         return None;
     }
@@ -131,19 +195,16 @@ fn formal_parameter_slots_for_owner_with_nodes_bounded<'tree>(
     };
     let declarations =
         parameter_declarations_for_owner_with_step(language, owner, source, &mut scope_step)?;
-    if language == Language::Rust {
-        let mut has_cfg_formal = declarations.iter().any(|declaration| {
+    let has_cfg_formal = language == Language::Rust
+        && (declarations.iter().any(|declaration| {
             brokk_bifrost_rust::syntax::node_has_cfg_attribute(declaration.declaration, source)
-        });
-        if !has_cfg_formal && let Some(parameters) = owner.child_by_field_name("parameters") {
-            has_cfg_formal = brokk_bifrost_rust::syntax::rust_parameter_list_has_cfg_attribute(
-                parameters, source,
-            );
-        }
-        if has_cfg_formal {
-            return None;
-        }
-    }
+        }) || owner
+            .child_by_field_name("parameters")
+            .is_some_and(|parameters| {
+                brokk_bifrost_rust::syntax::rust_parameter_list_has_cfg_attribute(
+                    parameters, source,
+                )
+            }));
 
     let mut slots: Vec<(FormalParameterSlot, Node<'tree>)> = Vec::new();
     for declaration in declarations {
@@ -188,6 +249,7 @@ fn formal_parameter_slots_for_owner_with_nodes_bounded<'tree>(
             python_binding,
         },
         nodes,
+        has_cfg_formal,
     ))
 }
 
@@ -2919,7 +2981,12 @@ fn is_binding_leaf(language: Language, kind: &str) -> bool {
         Language::Java => matches!(kind, "identifier" | "this"),
         Language::Scala => matches!(kind, "identifier" | "operator_identifier"),
         Language::JavaScript | Language::TypeScript => {
-            matches!(kind, "identifier" | "shorthand_property_identifier_pattern")
+            // `undefined` is a legal binding name in JS/TS; tree-sitter parses
+            // that token as its own node kind instead of `identifier` (#17176).
+            matches!(
+                kind,
+                "identifier" | "shorthand_property_identifier_pattern" | "undefined"
+            )
         }
         // Kotlin spells every binding name `simple_identifier`; it has no
         // plain `identifier` leaf (that kind is the dotted qualified name used

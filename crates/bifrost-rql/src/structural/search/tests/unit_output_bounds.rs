@@ -1,5 +1,5 @@
 use super::*;
-use crate::structural::search::units::{
+use crate::structural::search::{
     CodeQueryExecutionScope, execute_code_query_unit, merge_unit_rows, plan_seed_files,
 };
 use brokk_bifrost_test_macros::hardwon;
@@ -98,6 +98,7 @@ fn budget_telemetry_preserves_legacy_incoming_admission_causes() {
             scope.token(),
             &target,
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_files: files,
                 max_source_bytes: bytes,
                 max_candidates: 16,
@@ -172,6 +173,7 @@ fn budget_telemetry_preserves_legacy_outgoing_candidate_refusal() {
             scope.token(),
             &caller,
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_files: 1,
                 max_source_bytes: usize::MAX,
                 max_candidates: limit,
@@ -302,6 +304,7 @@ fn budget_telemetry_offsets_each_in_file_batch_target() {
         &caller,
         &targets,
         CallRelationLimits {
+            receiver_budget: Default::default(),
             max_candidates: 10,
             max_files: 100,
             max_source_bytes: usize::MAX,
@@ -592,7 +595,7 @@ fn rust_reverse_in_file_cap_is_reported_per_entered_file() {
         whole.completion,
         CodeQueryCompletion::Incomplete { .. }
     ));
-    let site_ids = |items: Vec<&crate::structural::search::units::UnitRowItem>| {
+    let site_ids = |items: Vec<&crate::structural::search::UnitRowItem>| {
         let mut ids: Vec<_> = items
             .into_iter()
             .map(|item| serde_json::to_string(item).unwrap())

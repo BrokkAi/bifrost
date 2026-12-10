@@ -24,7 +24,7 @@ hops(blob_id, scope, node) AS (
     AND path.end_lead_identity IS NULL AND path.end_lead_local IS NULL AND path.end_node>=0
 ), parents AS (
   SELECT DISTINCT hops.blob_id, hops.scope, node.source_scope AS parent_scope
-  FROM hops JOIN main.resolution_node_catalog AS node
+  FROM hops CROSS JOIN main.resolution_node_catalog AS node
     ON node.blob_id=hops.blob_id AND node.local_key=hops.node
   WHERE node.source_scope IS NOT NULL AND node.source_scope<>hops.scope
 ), seeds(blob_id, scope, module_scope) AS (
@@ -40,8 +40,8 @@ hops(blob_id, scope, node) AS (
   SELECT * FROM seeds
   UNION
   SELECT owners.blob_id, parents.parent_scope, owners.module_scope FROM owners
-  JOIN parents ON parents.blob_id=owners.blob_id AND parents.scope=owners.scope
-  JOIN main.source_rust_module_scopes AS module
+  CROSS JOIN parents ON parents.blob_id=owners.blob_id AND parents.scope=owners.scope
+  CROSS JOIN main.source_rust_module_scopes AS module
     ON module.blob_id=owners.blob_id AND module.ordinal=owners.module_scope
   WHERE owners.scope IS NOT module.resolution_scope
 )
@@ -53,6 +53,6 @@ SELECT DISTINCT owners.blob_id, owners.scope,
                 ON head.blob_id=body.blob_id AND head.local_key=body.scope_head_node_key
               WHERE head.blob_id=owners.blob_id AND head.source_scope=owners.scope) AS member_body
 FROM owners
-JOIN main.source_rust_module_scopes AS module
+CROSS JOIN main.source_rust_module_scopes AS module
   ON module.blob_id=owners.blob_id AND module.ordinal=owners.module_scope
 LEFT JOIN parents ON parents.blob_id=owners.blob_id AND parents.scope=owners.scope

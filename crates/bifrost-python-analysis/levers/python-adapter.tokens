@@ -12,3 +12,18 @@
 # Replaced the numbered literal `python-value-semantics-v58`.
 11570-slice2a-token-files
 12128-memory-interference-at-await
+15952-python-frame-read-call-site-gap
+16963-python-exact-constant-infeasibility
+16963-call-site-disposition-local-transfer
+17023-python-mangled-slot-ordinals
+16963-fresh-container-element-reads
+16963-python-constant-prologue
+17347-pr-a-python-dict-comprehension
+16962-python-nested-capture-proof
+17474-shared-const-eval-java-python-jsts
+17421-python-module-comprehension-lambda-captures
+16564-python-overload-slot-family
+16756-python-final-dispatch
+18304-python-module-variable-slots
+18798-python-module-attribute-value-discharge
+19370-python-module-namespace-value

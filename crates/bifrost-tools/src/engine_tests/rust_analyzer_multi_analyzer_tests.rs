@@ -71,8 +71,8 @@ mod rust_departing_tests_tests {
         );
         assert!(
             std::ptr::eq(
-                analyzer.snapshot_caches.java_usage_evidence(),
-                updated.snapshot_caches.java_usage_evidence()
+                analyzer.snapshot_caches.usage_evidence(),
+                updated.snapshot_caches.usage_evidence()
             ),
             "JVM usage evidence is keyed by content and must carry forward"
         );

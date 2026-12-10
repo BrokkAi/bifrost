@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryEvidence;
+use brokk_bifrost_analysis::analyzer::semantic_model::DependencyBoundaryEvidence;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCompleteness;
 
@@ -36,7 +36,7 @@ use brokk_bifrost_core::analyzer::model::SemanticDiagnosticReport;
 
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
 use brokk_bifrost_php::external_surface::{
-    PhpExternalMember, PhpExternalSurface, PhpExternalSymbol,
+    PhpExternalMember, PhpExternalNameKind, PhpExternalSurface, PhpExternalSymbol,
 };
 
 pub(crate) fn collect_php_semantic_diagnostics(
@@ -106,7 +106,22 @@ fn php_members_in_owner_closure<'a>(
 pub(crate) const PHP_GLOBAL_NAMESPACE_OWNER: &str =
     crate::analyzer::php::source_artifact::PHP_GLOBAL_NAMESPACE;
 
-/// PHP declarations in the overlay whose qualified name is exactly `fqn`.
+fn php_name_kind(
+    kind: SemanticModelSymbolKind,
+) -> brokk_bifrost_core::analyzer::model::DeclarationNameKind {
+    use brokk_bifrost_core::analyzer::model::DeclarationNameKind;
+    match kind {
+        SemanticModelSymbolKind::Module => DeclarationNameKind::Namespace,
+        SemanticModelSymbolKind::Function => DeclarationNameKind::Function,
+        SemanticModelSymbolKind::Method | SemanticModelSymbolKind::Constructor => {
+            DeclarationNameKind::Method
+        }
+        kind if kind.is_type_declaration() => DeclarationNameKind::Type,
+        _ => DeclarationNameKind::Value,
+    }
+}
+
+/// PHP declarations in the overlay whose qualified name answers `fqn`.
 ///
 /// Matching on the qualified name keeps a terminal-name posting for an
 /// unrelated symbol from answering a fully qualified question, and filtering
@@ -114,13 +129,52 @@ pub(crate) const PHP_GLOBAL_NAMESPACE_OWNER: &str =
 fn php_overlay_symbols_named(
     overlay: &SemanticModelOverlay,
     fqn: &str,
-) -> Vec<Arc<SemanticModelSymbol>> {
-    overlay
-        .symbols_named_for(fqn, "php")
-        .records
-        .into_iter()
-        .filter(|symbol| symbol.language == "php" && symbol.qualified_name == fqn)
-        .collect()
+) -> Option<Vec<Arc<SemanticModelSymbol>>> {
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayDisposition;
+    use brokk_bifrost_core::analyzer::model::{
+        DeclarationNameKind, declaration_name_folds_ascii_case,
+    };
+    let exact = overlay.symbols_named_for(fqn, "php");
+    if matches!(exact.disposition, SemanticModelOverlayDisposition::Open(_)) {
+        return None;
+    }
+    if fqn == PHP_GLOBAL_NAMESPACE_OWNER {
+        return Some(
+            exact
+                .records
+                .into_iter()
+                .filter(|symbol| symbol.language == "php" && symbol.qualified_name == fqn)
+                .collect(),
+        );
+    }
+    let folded = overlay.type_symbols_named_for(fqn, "php");
+    if matches!(folded.disposition, SemanticModelOverlayDisposition::Open(_)) {
+        return None;
+    }
+    let mut records = folded.records;
+    records.extend(exact.records.into_iter().filter(|symbol| {
+        !matches!(
+            php_name_kind(symbol.kind),
+            DeclarationNameKind::Type | DeclarationNameKind::Namespace
+        )
+    }));
+    Some(
+        records
+            .into_iter()
+            .filter(|symbol| {
+                symbol.language == "php"
+                    && (symbol.qualified_name == fqn
+                        || (declaration_name_folds_ascii_case("php", php_name_kind(symbol.kind))
+                            && symbol.qualified_name.eq_ignore_ascii_case(fqn)))
+            })
+            .collect(),
+    )
+}
+
+fn php_folded_only_unique(records: &[Arc<SemanticModelSymbol>], fqn: &str) -> bool {
+    // #18036 must establish folded workspace absence before a differently
+    // spelled model can bind. Keep all conflicts, including exact matches.
+    matches!(records, [symbol] if symbol.qualified_name != fqn)
 }
 
 /// What the activated packs say about one PHP type name.
@@ -144,10 +198,18 @@ pub(crate) fn php_overlay_type(
     let Some(overlay) = overlay else {
         return PhpOverlayType::Unknown;
     };
-    let records = php_overlay_symbols_named(overlay, fqn)
+    let Some(records) = php_overlay_symbols_named(overlay, fqn) else {
+        return PhpOverlayType::Unknown;
+    };
+    let records = records
         .into_iter()
-        .filter(|symbol| symbol.kind != SemanticModelSymbolKind::Module)
+        .filter(|symbol| {
+            symbol.kind.is_type_declaration() && symbol.kind != SemanticModelSymbolKind::Module
+        })
         .collect::<Vec<_>>();
+    if php_folded_only_unique(&records, fqn) {
+        return PhpOverlayType::Unknown;
+    }
     match records.as_slice() {
         [symbol] if !symbol.provenance.ambiguous => PhpOverlayType::Indexed(symbol.id.clone()),
         _ => PhpOverlayType::Unknown,
@@ -168,7 +230,20 @@ pub(crate) fn php_overlay_member(
     let Some(overlay) = overlay else {
         return PhpOverlayMember::Unknown;
     };
-    let owners = php_overlay_symbols_named(overlay, owner);
+    let Some(owners) = php_overlay_symbols_named(overlay, owner) else {
+        return PhpOverlayMember::Unknown;
+    };
+    let owners = owners
+        .into_iter()
+        .filter(|symbol| {
+            symbol.kind.is_type_declaration()
+                && (symbol.kind != SemanticModelSymbolKind::Module
+                    || symbol.qualified_name == PHP_GLOBAL_NAMESPACE_OWNER)
+        })
+        .collect::<Vec<_>>();
+    if php_folded_only_unique(&owners, owner) {
+        return PhpOverlayMember::Unknown;
+    }
     let [owner_symbol] = owners.as_slice() else {
         // Nothing publishes the owner, or two packs disagree about it.
         return PhpOverlayMember::Unknown;
@@ -208,7 +283,7 @@ pub(crate) fn php_overlay_member(
 /// the narrow window PHP's collector reads.
 struct AnalyzerPhpExternalSurface {
     overlay: Option<Arc<SemanticModelOverlay>>,
-    evidence: Option<Arc<DependencyDiscoveryEvidence>>,
+    evidence: Option<DependencyBoundaryEvidence>,
 }
 
 impl AnalyzerPhpExternalSurface {
@@ -224,17 +299,42 @@ impl AnalyzerPhpExternalSurface {
 }
 
 impl PhpExternalSurface for AnalyzerPhpExternalSurface {
-    fn lookup_type(&self, fqn: &str) -> PhpExternalSymbol {
+    fn lookup_type(&self, fqn: &str, kind: PhpExternalNameKind) -> PhpExternalSymbol {
         let Some(overlay) = &self.overlay else {
             return PhpExternalSymbol::Absent;
         };
-        let records = php_overlay_symbols_named(overlay, fqn);
-        // A namespace scaffold is not a type a reference can name.
-        let records = records
-            .into_iter()
-            .filter(|symbol| symbol.kind != SemanticModelSymbolKind::Module)
-            .collect::<Vec<_>>();
-        Self::classify(&records)
+        match kind {
+            PhpExternalNameKind::Type => {
+                let Some(records) = php_overlay_symbols_named(overlay, fqn) else {
+                    return PhpExternalSymbol::Unknown;
+                };
+                let records = records
+                    .into_iter()
+                    .filter(|symbol| {
+                        symbol.kind.is_type_declaration()
+                            && symbol.kind != SemanticModelSymbolKind::Module
+                    })
+                    .collect::<Vec<_>>();
+                if php_folded_only_unique(&records, fqn) {
+                    return PhpExternalSymbol::Unknown;
+                }
+                Self::classify(&records)
+            }
+            PhpExternalNameKind::Function | PhpExternalNameKind::Constant => {
+                use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayDisposition;
+                let mut matched = overlay.symbols_named_for(fqn, "php");
+                if matches!(
+                    matched.disposition,
+                    SemanticModelOverlayDisposition::Open(_)
+                ) {
+                    return PhpExternalSymbol::Unknown;
+                }
+                matched.records.retain(|symbol| {
+                    symbol.qualified_name == fqn && symbol.kind != SemanticModelSymbolKind::Module
+                });
+                Self::classify(&matched.records)
+            }
+        }
     }
 
     fn lookup_member(&self, owner_id: &str, member: &str) -> PhpExternalMember {
@@ -288,12 +388,22 @@ impl PhpExternalSurface for AnalyzerPhpExternalSurface {
         // namespace below it, so walk back toward the root.
         let mut candidate = namespace_fq;
         loop {
-            let covered = php_overlay_symbols_named(overlay, candidate)
+            let Some(records) = php_overlay_symbols_named(overlay, candidate) else {
+                return false;
+            };
+            let records = records
                 .into_iter()
-                .any(|symbol| {
-                    symbol.kind == SemanticModelSymbolKind::Module
-                        && symbol.provenance.completeness == SemanticModelCompleteness::Complete
-                });
+                .filter(|symbol| symbol.kind == SemanticModelSymbolKind::Module)
+                .collect::<Vec<_>>();
+            if records
+                .iter()
+                .any(|symbol| symbol.qualified_name != candidate)
+            {
+                return false;
+            }
+            let covered = records.iter().any(|symbol| {
+                symbol.provenance.completeness == SemanticModelCompleteness::Complete
+            });
             if covered {
                 return true;
             }
@@ -311,12 +421,211 @@ impl PhpExternalSurface for AnalyzerPhpExternalSurface {
     }
 
     fn discovery_incomplete_reasons(&self) -> Vec<SemanticDiagnosticIncompleteReason> {
-        dependency_discovery_incomplete_reasons(self.evidence.as_deref())
+        dependency_discovery_incomplete_reasons(self.evidence.as_ref())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18114: PHP modeled names need kind-aware case handling without unsound folded-only binding"
+    )]
+    fn php_modeled_case_lookup_preserves_workspace_shadowing_boundary() {
+        use super::{PhpOverlayType, php_overlay_type};
+        use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+            class, method, overlay,
+        };
+        let owner = class("PDO", "php");
+        let method = method(&owner, "pdo.method", "prepare", None);
+        let mut constant = method.clone();
+        constant.id = "pdo.constant".into();
+        constant.name = "ATTR_CASE".into();
+        constant.kind = SemanticModelSymbolKind::Constant;
+        let selected = std::sync::Arc::new(overlay(vec![owner.clone(), method, constant], vec![]));
+        let surface = super::AnalyzerPhpExternalSurface {
+            overlay: Some(selected.clone()),
+            evidence: None,
+        };
+        use brokk_bifrost_php::external_surface::{
+            PhpExternalNameKind, PhpExternalSurface, PhpExternalSymbol,
+        };
+        assert_eq!(
+            surface.lookup_type("pdo", PhpExternalNameKind::Type),
+            PhpExternalSymbol::Unknown
+        );
+        assert!(matches!(
+            php_overlay_type(Some(&selected), "PDO"),
+            PhpOverlayType::Indexed(_)
+        ));
+        for name in ["pdo", "Pdo"] {
+            assert_eq!(
+                php_overlay_type(Some(&selected), name),
+                PhpOverlayType::Unknown
+            );
+        }
+        let mut other = class("pdo", "php");
+        other.provenance.pack_id = "other.pack".into();
+        let conflicting = overlay(vec![owner, other], vec![]);
+        assert_eq!(
+            php_overlay_type(Some(&conflicting), "PDO"),
+            PhpOverlayType::Unknown
+        );
+        let surface = super::AnalyzerPhpExternalSurface {
+            overlay: Some(std::sync::Arc::new(conflicting)),
+            evidence: None,
+        };
+        assert_eq!(
+            surface.lookup_type("PDO", PhpExternalNameKind::Type),
+            PhpExternalSymbol::Ambiguous
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18114: PHP type aliases must retain exact lookup and gate folded-only references"
+    )]
+    fn php_type_alias_exact_and_folded_gate() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+            class, overlay,
+        };
+        use brokk_bifrost_php::external_surface::{
+            PhpExternalNameKind, PhpExternalSurface, PhpExternalSymbol,
+        };
+        let mut alias = class("MyAlias", "php");
+        alias.kind = SemanticModelSymbolKind::TypeAlias;
+        let selected = std::sync::Arc::new(overlay(vec![alias], vec![]));
+        assert!(matches!(
+            super::php_overlay_type(Some(&selected), "MyAlias"),
+            super::PhpOverlayType::Indexed(_)
+        ));
+        assert_eq!(
+            super::php_overlay_type(Some(&selected), "myalias"),
+            super::PhpOverlayType::Unknown
+        );
+        let surface = super::AnalyzerPhpExternalSurface {
+            overlay: Some(selected),
+            evidence: None,
+        };
+        assert_eq!(
+            surface.lookup_type("myalias", PhpExternalNameKind::Type),
+            PhpExternalSymbol::Unknown
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18114: a namespace scaffold must not compete with a class owner"
+    )]
+    fn php_namespace_scaffold_does_not_hide_class_member() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+            class, method, overlay,
+        };
+        let mut namespace = class("Vendor.Foo", "php");
+        namespace.kind = SemanticModelSymbolKind::Module;
+        let owner = class("Vendor.FOO", "php");
+        let member = method(&owner, "class.run", "run", None);
+        let selected = overlay(vec![namespace, owner, member], vec![]);
+        assert_eq!(
+            super::php_overlay_member(Some(&selected), "Vendor.FOO", "run"),
+            super::PhpOverlayMember::Indexed("class.run".into())
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18114: a folded class must not compete with an exact function lookup"
+    )]
+    fn php_function_lookup_does_not_admit_folded_class() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+            class, method, overlay,
+        };
+        use brokk_bifrost_php::external_surface::{
+            PhpExternalNameKind, PhpExternalSurface, PhpExternalSymbol,
+        };
+        let owner = class("Vendor", "php");
+        let mut function = method(&owner, "vendor.foo.function", "foo", None);
+        function.kind = SemanticModelSymbolKind::Function;
+        function.qualified_name = "Vendor.foo".into();
+        let type_symbol = class("Vendor.Foo", "php");
+        let selected = std::sync::Arc::new(overlay(vec![owner, function, type_symbol], vec![]));
+        let surface = super::AnalyzerPhpExternalSurface {
+            overlay: Some(selected),
+            evidence: None,
+        };
+        assert_eq!(
+            surface.lookup_type("Vendor.foo", PhpExternalNameKind::Function),
+            PhpExternalSymbol::Indexed {
+                id: "vendor.foo.function".into()
+            }
+        );
+        assert_eq!(
+            surface.lookup_type("Vendor.FOO", PhpExternalNameKind::Type),
+            PhpExternalSymbol::Unknown
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18114: exact function and constant queries retain all non-module producer kinds"
+    )]
+    fn php_exact_non_type_lookup_retains_producer_kinds() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+            class, overlay,
+        };
+        use brokk_bifrost_php::external_surface::{
+            PhpExternalNameKind, PhpExternalSurface, PhpExternalSymbol,
+        };
+        let selected = std::sync::Arc::new(overlay(vec![class("Vendor.foo", "php")], vec![]));
+        let surface = super::AnalyzerPhpExternalSurface {
+            overlay: Some(selected),
+            evidence: None,
+        };
+        for kind in [PhpExternalNameKind::Function, PhpExternalNameKind::Constant] {
+            assert_eq!(
+                surface.lookup_type("Vendor.foo", kind),
+                PhpExternalSymbol::Indexed {
+                    id: "type.Vendor.foo".into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18114: complete duplicate namespace scaffolds remain covered unless a folded variant exists"
+    )]
+    fn php_namespace_coverage_accepts_exact_duplicates_but_not_folded_variants() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbolKind;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+            class, overlay,
+        };
+        use brokk_bifrost_php::external_surface::PhpExternalSurface;
+        let mut first = class("Vendor.Widget", "php");
+        first.kind = SemanticModelSymbolKind::Module;
+        let mut second = first.clone();
+        second.id = "second.namespace".into();
+        second.provenance.pack_id = "second.pack".into();
+        let surface = super::AnalyzerPhpExternalSurface {
+            overlay: Some(std::sync::Arc::new(overlay(
+                vec![first.clone(), second.clone()],
+                vec![],
+            ))),
+            evidence: None,
+        };
+        assert!(surface.namespace_surface_is_complete("Vendor.Widget"));
+        second.name = "widget".into();
+        second.qualified_name = "Vendor.widget".into();
+        let surface = super::AnalyzerPhpExternalSurface {
+            overlay: Some(std::sync::Arc::new(overlay(vec![first, second], vec![]))),
+            evidence: None,
+        };
+        assert!(!surface.namespace_surface_is_complete("Vendor.Widget"));
+    }
 
     use crate::analyzer::php::diagnostics::collect_php_semantic_diagnostics;
 
@@ -357,7 +666,11 @@ mod tests {
             rel_path: &str,
         ) -> brokk_bifrost_core::analyzer::model::SemanticDiagnosticReport {
             let file = self.file(rel_path);
-            let source = file.read_to_string().expect("read source");
+            let source = self
+                .analyzer
+                .project()
+                .read_source(&file)
+                .expect("read source");
             collect_php_semantic_diagnostics(&self.analyzer, &file, &source)
         }
     }

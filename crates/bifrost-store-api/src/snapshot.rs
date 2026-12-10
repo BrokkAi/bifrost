@@ -74,6 +74,56 @@ impl GenerationId {
 #[doc(hidden)]
 pub type WorkspaceSnapshots = HashMap<String, WorkspaceSnapshotId>;
 
+/// The producer authority expected for one storage language during a seed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SeedWorkspaceEpochs {
+    pub lang: String,
+    pub analysis: String,
+    pub resolution: String,
+    pub semantic_ir: Option<String>,
+}
+
+/// A reason a set of snapshots could not be adopted as workspace heads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PublishWorkspaceHeadsRefusal {
+    InvalidSnapshot(WorkspaceSnapshotId),
+    HeadAlreadyExists(WorkspaceSnapshotId),
+    RevisionMissingOrRetiring(WorkspaceSnapshotId),
+    /// The revision's generation is no longer the language's current
+    /// analysis generation, so current-head discovery would not select it.
+    StaleGeneration(WorkspaceSnapshotId),
+}
+
+/// Why the source cannot be copied into the requested workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SeedWorkspaceRefusal {
+    InvalidSource,
+    SameWorkspace,
+    DestinationNotEmpty { table: String },
+    SourceMissingOrRetiring(WorkspaceSnapshotId),
+    StaleGeneration(WorkspaceSnapshotId),
+    ProducerEpochMismatch { lang: String },
+    IncompleteSelection(WorkspaceSnapshotId),
+    StaleLanguageContext { lang: String },
+    PendingCandidate,
+    SkippedFamilyWouldReadEmpty { table: String },
+    InconsistentSource { table: String },
+}
+
+/// A successful headless seed holds the new revisions against collection.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum SeedWorkspaceOutcome {
+    Seeded {
+        snapshots: WorkspaceSnapshots,
+        pin: crate::revision_pins::RevisionPin,
+    },
+    Refused(SeedWorkspaceRefusal),
+}
+
 /// Workspace snapshots whose source enumeration the producing analyzer
 /// observed complete. The definition-inventory enumerator reads at exactly
 /// these snapshots, so a completeness fact cannot be paired with another
@@ -131,4 +181,18 @@ pub struct PinnedWorkspaceInputRow {
     pub rel_path: String,
     pub blob_oid: Oid,
     pub file_present: Option<bool>,
+}
+
+impl WorkspaceSnapshotId {
+    #[doc(hidden)]
+    pub fn as_pinned_ref(
+        &self,
+    ) -> brokk_bifrost_core::analyzer::pinned_reads::PinnedSnapshotRef<'_> {
+        brokk_bifrost_core::analyzer::pinned_reads::PinnedSnapshotRef {
+            workspace_id: self.workspace_id.as_str(),
+            lang: &self.lang,
+            generation: self.generation.get(),
+            revision: self.revision,
+        }
+    }
 }

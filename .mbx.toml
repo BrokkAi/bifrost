@@ -3,6 +3,12 @@
 default = "mold@2.42.1"
 
 [linker.profiles.dev]
-# Bundled LLD avoids mold's synthetic $got symbols in large debug binaries.
+# Bundled LLD avoids mold's synthetic $got symbols in unstripped dev/measure binaries.
+x86_64-unknown-linux-gnu = "rust-lld"
+aarch64-unknown-linux-gnu = "rust-lld"
+
+[linker.profiles.measure]
+# Measure keeps .symtab (strip = "debuginfo"), so mold 2.42.1 still emits ~444k
+# synthetic $got labels (+166 MB per binary). Use bundled rust-lld here as well.
 x86_64-unknown-linux-gnu = "rust-lld"
 aarch64-unknown-linux-gnu = "rust-lld"

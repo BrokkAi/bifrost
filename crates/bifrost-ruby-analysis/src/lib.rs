@@ -51,3 +51,28 @@ fn __brokk_bifrost_store_language_supports_v1()
         std::sync::OnceLock::new();
     TABLE.get_or_init(|| __brokk_bifrost_language_supports_v1().store_supports())
 }
+
+#[cfg(test)]
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_solver_language_hooks_v1(
+    language: brokk_bifrost_core::analyzer::Language,
+) -> Option<&'static dyn brokk_bifrost_analysis::analyzer::resolution::solver_language_hooks::SolverLanguageHooks>{
+    let _ = language;
+    None
+}
+
+// Only the standalone unit-test executable supplies this partial registry.
+#[cfg(test)]
+#[unsafe(no_mangle)]
+fn __brokk_bifrost_language_knowledge_v1(
+    language: brokk_bifrost_core::analyzer::Language,
+) -> Option<&'static dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge> {
+    use brokk_bifrost_core::analyzer::Language;
+    match language {
+        Language::Ruby => Some(&brokk_bifrost_ruby::RubyKnowledge),
+        Language::None => None,
+        other => panic!(
+            "standalone test registry for brokk-bifrost-ruby-analysis does not register language knowledge for {other:?}"
+        ),
+    }
+}

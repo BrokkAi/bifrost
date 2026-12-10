@@ -1,4 +1,5 @@
 //! Shared snapshot, publication, and complete-cache mechanics for language lowerers.
+use crate::analyzer::semantic::ids::SemanticIrVersionCurrent;
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -20,47 +21,21 @@ use brokk_bifrost_core::retention_budget::{
 
 use brokk_bifrost_core::complete_value_cache::CompleteValueWait;
 
-use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSourceOrigin;
-
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 
 use brokk_bifrost_core::analyzer::model::LanguageDialect;
 
-use brokk_bifrost_core::analyzer::project::OverlayRevision;
-
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 
-use crate::analyzer::semantic::AdapterSemanticsVersion;
-
-use crate::analyzer::semantic::AllocationSite;
-
-use crate::analyzer::semantic::BasicBlock;
-
-use crate::analyzer::semantic::CaptureBinding;
-
-use crate::analyzer::semantic::ConfigurationFingerprint;
+use super::retained_weight::{self, ProcedureRows, SharedAllocations, heap};
 
 use super::ContentIdentity;
 
-use crate::analyzer::semantic::ControlEdge;
-
-use crate::analyzer::semantic::DependencyFingerprint;
-
-use crate::analyzer::semantic::Evidence;
-
-use crate::analyzer::semantic::MemoryLocation;
-
 use super::OverlaySnapshotId;
-
-use crate::analyzer::semantic::PointerInvalidation;
-
-use crate::analyzer::semantic::ProcedureId;
 
 use crate::analyzer::semantic::ProcedureSemantics;
 
 use crate::analyzer::semantic::ProcedureSemanticsParts;
-
-use crate::analyzer::semantic::ProgramPoint;
 
 use crate::analyzer::semantic::SemanticArtifact;
 
@@ -68,17 +43,9 @@ use crate::analyzer::semantic::SemanticArtifactBuildError;
 
 use crate::analyzer::semantic::SemanticArtifactKey;
 
-use crate::analyzer::semantic::SemanticCallSite;
-
 use crate::analyzer::semantic::SemanticCapabilities;
 
-use crate::analyzer::semantic::SemanticEvent;
-
-use crate::analyzer::semantic::SemanticGap;
-
 use crate::analyzer::semantic::SemanticIrVersion;
-
-use crate::analyzer::semantic::SemanticLocator;
 
 use crate::analyzer::semantic::SemanticOutcome;
 
@@ -86,11 +53,7 @@ use crate::analyzer::semantic::SemanticProviderError;
 
 use crate::analyzer::semantic::SemanticRequest;
 
-use crate::analyzer::semantic::SemanticValue;
-
 use crate::analyzer::semantic::SemanticWork;
-
-use crate::analyzer::semantic::SourceMapping;
 
 use crate::analyzer::semantic::SourceRevision;
 
@@ -109,6 +72,45 @@ impl RetainedBytes for ProvenancedArtifactKey {
         self.artifact
             .retained_bytes()
             .saturating_add(size_of::<crate::analyzer::semantic::StableDigest>())
+    }
+}
+
+/// A lowerer's private classification, separate from the unchanged public error.
+#[doc(hidden)]
+pub struct LoweringFailure {
+    pub error: SemanticProviderError,
+    pub deterministic: bool,
+}
+
+impl LoweringFailure {
+    pub fn deterministic(error: SemanticProviderError) -> Self {
+        Self {
+            error,
+            deterministic: true,
+        }
+    }
+}
+
+impl From<SemanticProviderError> for LoweringFailure {
+    fn from(error: SemanticProviderError) -> Self {
+        Self {
+            error,
+            deterministic: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedLoweringFailure {
+    detail: Box<str>,
+    work: SemanticWork,
+}
+
+impl RetainedBytes for CachedLoweringFailure {
+    fn retained_bytes(&self) -> usize {
+        brokk_bifrost_core::allocation_size::allocation_size(size_of::<Self>()).saturating_add(
+            brokk_bifrost_core::allocation_size::allocation_size(self.detail.len()),
+        )
     }
 }
 
@@ -428,6 +430,28 @@ impl CompleteSemanticArtifactCache {
         }
     }
 
+    /// Complete the artifact flight with a source-derived failure. This uses
+    /// the artifact's own region and wakes concurrent waiters even when owner
+    /// budget pressure prevents retention.
+    #[doc(hidden)]
+    pub fn publish_deterministic_failure(
+        &self,
+        permit: BudgetedValuePermit<ProvenancedArtifactKey, CachedSemanticArtifact>,
+        error: &SemanticProviderError,
+        work: SemanticWork,
+    ) {
+        let SemanticProviderError::Internal(detail) = error else {
+            unreachable!("classified lowering failure must preserve its internal error");
+        };
+        permit.publish_complete(CachedSemanticArtifact {
+            artifact: None,
+            failure: Some(Box::new(CachedLoweringFailure {
+                detail: detail.clone(),
+                work,
+            })),
+        });
+    }
+
     /// Drop every artifact and fence every running build, forgetting the live
     /// identities too, so an invalidated instance cannot be reused (#3377).
     #[doc(hidden)]
@@ -462,9 +486,12 @@ impl CompleteSemanticArtifactCache {
         key: &ProvenancedArtifactKey,
         cancellation: &crate::analyzer::semantic::CancellationToken,
     ) -> Option<Arc<SemanticArtifact>> {
-        self.inner
-            .get_ready(key, cancellation)
-            .map(|value| Arc::clone(value.arc()))
+        self.inner.get_ready(key, cancellation).and_then(|value| {
+            value
+                .artifact
+                .as_ref()
+                .map(|artifact| Arc::clone(artifact.arc()))
+        })
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -540,12 +567,6 @@ impl RetainedBytes for SourceBlobKey {
     }
 }
 
-impl RetainedBytes for ContentIdentity {
-    fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-    }
-}
-
 impl SourceContentIdentityMemo {
     pub fn new(budget: &RetentionBudget) -> Self {
         Self {
@@ -566,145 +587,451 @@ impl SourceContentIdentityMemo {
     }
 }
 
-/// Convert the artifact's exact retained-work census and fixed cache overhead
-/// into the base portion of its conservative byte weight. Source bytes are
-/// intentionally absent: the prepared source is not owned by
-/// `SemanticArtifact`.
+/// The wrapper row, the shared body allocation and everything the body
+/// retains, without the derived indexes weighed beside it. Weights follow the
+/// retained allocations (see `retained_weight`), not the row census.
 #[doc(hidden)]
-pub fn retained_artifact_base_bytes(artifact: &SemanticArtifact) -> u64 {
-    fn rows(count: usize, row_size: usize) -> u64 {
-        (count as u64).saturating_mul(row_size as u64)
-    }
-
-    let locator_index_entry = size_of::<SemanticLocator>()
-        .saturating_add(size_of::<ProcedureId>())
-        .saturating_add(size_of::<usize>() * 2);
-    let pointer_invalidation_rows = artifact
-        .procedures()
-        .iter()
-        .fold(0usize, |rows, procedure| {
-            rows.saturating_add(procedure.pointer_invalidations().len())
-                .saturating_add(
-                    procedure
-                        .guarded_alternate()
-                        .map_or(0, |alternate| alternate.pointer_invalidations().len()),
-                )
-        });
-    ((size_of::<Arc<SemanticArtifact>>()
-        + size_of::<SemanticArtifact>()
-        + size_of::<SemanticArtifactKey>()) as u64)
-        .saturating_add(retained_work_bytes(
-            &artifact.work(),
-            pointer_invalidation_rows,
-        ))
-        .saturating_add(rows(
-            artifact.work().procedures,
-            size_of::<ProcedureSemantics>(),
-        ))
-        .saturating_add(rows(artifact.work().procedures, locator_index_entry))
-        .max(1)
+///
+/// Memoized on the shared body: every ownership projection over the same body
+/// weighs it again, and the body never changes.
+pub fn frozen_procedure_row_bytes(procedure: &ProcedureSemantics) -> u64 {
+    procedure.rows_weight_with(|| {
+        #[cfg(any(test, feature = "test-support"))]
+        BODY_WALKS.with(|walks| walks.set(walks.get() + 1));
+        let (_, standalone) = procedure_rows_bytes(procedure, &mut SharedAllocations::default());
+        standalone
+    })
 }
 
-fn retained_work_bytes(work: &SemanticWork, pointer_invalidation_rows: usize) -> u64 {
-    fn rows(count: usize, row_size: usize) -> u64 {
-        (count as u64).saturating_mul(row_size as u64)
-    }
-    let nested_entries = work
-        .nested_entries
-        .saturating_sub(pointer_invalidation_rows);
-    0u64.saturating_add(rows(work.blocks, size_of::<BasicBlock>()))
-        .saturating_add(rows(work.program_points, size_of::<ProgramPoint>()))
-        .saturating_add(rows(work.values, size_of::<SemanticValue>()))
-        .saturating_add(rows(work.allocations, size_of::<AllocationSite>()))
-        .saturating_add(rows(work.call_sites, size_of::<SemanticCallSite>()))
-        .saturating_add(rows(work.memory_locations, size_of::<MemoryLocation>()))
-        .saturating_add(rows(work.captures, size_of::<CaptureBinding>()))
-        .saturating_add(rows(work.source_mappings, size_of::<SourceMapping>()))
-        .saturating_add(rows(work.evidence, size_of::<Evidence>()))
-        .saturating_add(rows(work.gaps, size_of::<SemanticGap>()))
-        .saturating_add(rows(work.events, size_of::<SemanticEvent>()))
-        .saturating_add(rows(work.control_edges, size_of::<ControlEdge>()))
-        .saturating_add(rows(
-            nested_entries,
-            size_of::<SemanticLocator>().saturating_mul(2).max(64),
-        ))
-        // Pointer invalidations are stored as a flat typed slice; charge their
-        // concrete row size, including the target enum's value identity.
-        .saturating_add(rows(
-            pointer_invalidation_rows,
-            size_of::<PointerInvalidation>(),
-        ))
-        .saturating_add((work.owned_text_bytes as u64).saturating_mul(2))
-        .saturating_add(work.source_bytes as u64)
-}
-
-/// Row storage of one frozen native body copied into a demand view.
-#[doc(hidden)]
-pub fn frozen_procedure_row_bytes(procedure: &ProcedureSemantics, census: SemanticWork) -> u64 {
-    retained_work_bytes(&census, procedure.pointer_invalidations().len())
-        .saturating_add(size_of::<ProcedureSemantics>() as u64)
+/// One body's wrapper row, the shared body allocation and everything it
+/// retains, charging each shared allocation its rows reach once. Returns the
+/// contribution to the enclosing weight and the body's standalone weight.
+fn procedure_rows_bytes(
+    procedure: &ProcedureSemantics,
+    shared: &mut SharedAllocations,
+) -> (u64, u64) {
+    let fixed = (size_of::<ProcedureSemantics>() as u64).saturating_add(heap(
+        crate::analyzer::semantic::ir::artifact::PROCEDURE_BODY_ALLOCATION_BYTES,
+    ));
+    let (body_shared, standalone) = ProcedureRows::of_body(procedure).heap_bytes(shared);
+    (
+        fixed.saturating_add(body_shared),
+        fixed.saturating_add(standalone),
+    )
 }
 
 /// Conservative retained size of a decoded procedure, including nested rows.
 pub fn procedure_parts_retained_bytes(parts: &ProcedureSemanticsParts) -> usize {
-    let work = crate::analyzer::semantic::measure_procedure_work(parts);
-    let (headers, invalidations) = parts.retained_layout();
-    let bytes = (headers as u64).saturating_add(retained_work_bytes(&work, invalidations));
+    let (headers, _) = parts.retained_layout();
+    let mut shared = SharedAllocations::default();
+    let (body, _) = ProcedureRows::of_parts(parts).heap_bytes(&mut shared);
+    let mut bytes = (headers as u64).saturating_add(body);
+    if let Some((alternate, candidates)) = parts.candidate_macro_alternate_parts() {
+        shared.begin_body();
+        let (alternate, _) = ProcedureRows::of_parts(alternate).heap_bytes(&mut shared);
+        bytes = bytes
+            .saturating_add(alternate)
+            .saturating_add(retained_weight::array(candidates));
+    }
     usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
-/// Convert the artifact's retained rows and derived indexes into a conservative
-/// byte weight. Fixed rows use their concrete Rust size; nested entries reserve
-/// at least twice a `SemanticLocator`, and owned text is doubled to cover the
-/// independently cloned Moka key. Hash-map bucket, boxed payload, allocator,
-/// and Arc allocation overhead are included explicitly.
+pub(crate) fn procedure_parts_weighing_scratch_bytes(parts: &ProcedureSemanticsParts) -> u64 {
+    let mut visits = SharedAllocations::counting();
+    ProcedureRows::of_parts(parts).heap_bytes(&mut visits);
+    if let Some((alternate, _)) = parts.candidate_macro_alternate_parts() {
+        visits.begin_body();
+        ProcedureRows::of_parts(alternate).heap_bytes(&mut visits);
+    }
+    visits.scratch_bytes()
+}
+
+/// Count every possible allocation identity reached by the existing weighing
+/// walk before admitting its tables. The counting walk uses no tables and is
+/// independent of whether the retained-weight memo is already populated.
+pub(crate) fn artifact_weighing_scratch_bytes(artifact: &SemanticArtifact) -> u64 {
+    fn visit(artifact: &SemanticArtifact, visits: &mut SharedAllocations) {
+        for procedure in artifact.procedures() {
+            visits.begin_body();
+            ProcedureRows::of_body(procedure).heap_bytes(visits);
+            if let Some(alternate) = procedure.guarded_alternate() {
+                visits.begin_body();
+                ProcedureRows::of_body(alternate).heap_bytes(visits);
+            }
+        }
+        for (header, cause) in artifact.unavailable_slots() {
+            visits.begin_body();
+            retained_weight::locator(&header.locator, visits);
+            retained_weight::semantic_error(&cause.failure, visits);
+        }
+        if let Some(base) = artifact.base_allocation() {
+            base.procedures_by_locator_retained_bytes(visits);
+        }
+        artifact.for_each_retained_candidate_arena(|arena| visit(arena, visits));
+    }
+    let mut visits = SharedAllocations::counting();
+    visit(artifact, &mut visits);
+    visits.scratch_bytes()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static ALTERNATE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BODY_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread walked a procedure body to weigh its rows or its
+/// derived indexes, for tests that check a body's weight is memoized.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn body_weight_walks_on_this_thread() -> usize {
+    BODY_WALKS.with(std::cell::Cell::get)
+}
+
+/// How many times this thread walked guarded alternates to weigh them, for
+/// tests that check a weight is memoized.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn guarded_alternate_walks_on_this_thread() -> usize {
+    ALTERNATE_WALKS.with(std::cell::Cell::get)
+}
+
+/// What the artifact's guarded alternates retain: each alternate's wrapper,
+/// rows, derived indexes and candidate records. Immutable after construction,
+/// so it is computed once per artifact.
+fn guarded_alternates_bytes(artifact: &SemanticArtifact) -> u64 {
+    artifact.guarded_alternates_weight_with(|| {
+        #[cfg(any(test, feature = "test-support"))]
+        ALTERNATE_WALKS.with(|walks| walks.set(walks.get() + 1));
+        let mut shared = SharedAllocations::default();
+        artifact.procedures().iter().fold(0u64, |bytes, procedure| {
+            let Some((alternate, candidates)) =
+                procedure.candidate_macro_alternate().or_else(|| {
+                    procedure
+                        .guarded_alternate()
+                        .map(|alternate| (alternate, &[][..]))
+                })
+            else {
+                return bytes;
+            };
+            shared.begin_body();
+            let (rows, _) = ProcedureRows::of_body(alternate).heap_bytes(&mut shared);
+            bytes
+                .saturating_add(procedure.guarded_alternate_wrapper_bytes())
+                .saturating_add(rows)
+                .saturating_add(procedure_index_bytes(alternate))
+                .saturating_add(retained_weight::array(candidates))
+        })
+    })
+}
+
+/// The strings an artifact key owns, each its own allocation: the path and the
+/// adapter name. Every artifact, ownership projections included, holds its own
+/// clone of its key.
+#[doc(hidden)]
+pub fn artifact_key_heap_bytes(key: &SemanticArtifactKey) -> u64 {
+    retained_weight::text(key.path().as_str())
+        .saturating_add(retained_weight::text(key.adapter().name()))
+}
+
+/// One artifact allocation and what only it holds, without its shared base
+/// container and without a retained arena child: its own header and key, any
+/// query source, its guarded alternates and their candidate records. Only the
+/// alternates are memoized: the source and the evidence can still be attached
+/// before the artifact is shared.
+fn artifact_exclusive_bytes(artifact: &SemanticArtifact) -> u64 {
+    let key = artifact.key();
+    let alternates = guarded_alternates_bytes(artifact);
+    let source_bytes = artifact.work().source_bytes;
+    // The holder's pointer, then the allocation, which includes the key.
+    (size_of::<Arc<SemanticArtifact>>() as u64)
+        .saturating_add(heap(size_of::<SemanticArtifact>() + 2 * size_of::<usize>()))
+        // Each artifact owns its own `Arc<ArtifactCachePins>`: two counters
+        // and the pin count.
+        .saturating_add(heap(
+            std::mem::size_of_val(artifact.cache_pins.as_ref()) + 2 * size_of::<usize>(),
+        ))
+        .saturating_add(artifact_key_heap_bytes(key))
+        .saturating_add(if source_bytes == 0 {
+            0
+        } else {
+            // An `Arc<str>`: two counters, then the text.
+            heap(source_bytes.saturating_add(2 * size_of::<usize>()))
+        })
+        .saturating_add(alternates)
+        .saturating_add(heap(artifact.guarded_slice_retained_bytes() as usize))
+        .saturating_add(match artifact.candidate_evidence_retained_bytes() {
+            0 => 0,
+            // An `Arc` allocation: two counters, then the evidence.
+            bytes => heap(bytes.saturating_add(2 * size_of::<usize>())),
+        })
+        .saturating_add(heap(artifact.alternate_extents_retained_bytes() as usize))
+}
+
+/// Conservative retained weight of one artifact allocation with the base
+/// container it holds, without a retained arena child. An ownership
+/// projection has no base container and weighs its own demand rows.
 #[doc(hidden)]
 pub fn retained_artifact_bytes(key: &SemanticArtifactKey, artifact: &SemanticArtifact) -> u64 {
     // `key` is intentionally used here as an invariant check: the cache must
     // weigh the same immutable identity embedded in the artifact.
     debug_assert_eq!(key, artifact.key());
+    artifact_own_retained_bytes(artifact)
+}
+
+/// One artifact's own allocation and the rows it holds itself, without a
+/// retained candidate arena child.
+fn artifact_own_retained_bytes(artifact: &SemanticArtifact) -> u64 {
     if let Some(bytes) = artifact.ownership_projection_retained_bytes() {
         return bytes;
     }
+    artifact_exclusive_bytes(artifact).saturating_add(artifact_held_base_bytes(artifact))
+}
+
+fn artifact_held_base_bytes(artifact: &SemanticArtifact) -> u64 {
     artifact
-        .procedures()
-        .iter()
-        .fold(
-            retained_artifact_base_bytes(artifact)
-                .saturating_add(artifact.lexical_children_index_retained_bytes())
-                .saturating_add(artifact.call_source_extents_retained_bytes()),
-            |bytes, procedure| {
-                let alternate_bytes = procedure.guarded_alternate().map_or(0, |alternate| {
-                    procedure
-                        .guarded_alternate_wrapper_bytes()
-                        .saturating_add(alternate.call_indexes_retained_bytes())
-                        .saturating_add(alternate.cleanup_chains().index_retained_bytes() as u64)
-                        .saturating_add(alternate.callable_selection_dominance_reserved_bytes())
-                        .saturating_add(alternate.value_identity_index_retained_bytes())
-                });
-                bytes
-                    .saturating_add(alternate_bytes)
-                    .saturating_add(procedure.call_indexes_retained_bytes())
-                    .saturating_add(procedure.cleanup_chains().index_retained_bytes() as u64)
-                    .saturating_add(procedure.callable_selection_dominance_reserved_bytes())
-                    .saturating_add(procedure.call_gap_index_reserved_bytes())
-                    .saturating_add(procedure.value_identity_index_retained_bytes())
-            },
-        )
-        .max(1)
+        .base_allocation()
+        .map_or(0, |base| artifact_base_retained_bytes(base))
 }
 
 pub fn semantic_artifact_retained_bytes(artifact: &SemanticArtifact) -> u64 {
-    retained_artifact_bytes(artifact.key(), artifact)
-        .saturating_add(artifact.candidate_evidence_retained_bytes() as u64)
-        .saturating_add(artifact.candidate_arena_retained_bytes())
+    artifact_own_retained_bytes(artifact).saturating_add(artifact.candidate_arena_retained_bytes())
+}
+
+/// Bytes of one shared base container: its procedure table with each body's
+/// rows and derived indexes, its locator and lexical indexes and its call
+/// extents. Root and guarded child over the same container charge it once.
+#[doc(hidden)]
+pub fn artifact_base_retained_bytes(base: &crate::analyzer::semantic::ArtifactBase) -> u64 {
+    base.weight_with(|| weigh_artifact_base(base))
+}
+
+fn weigh_artifact_base(base: &crate::analyzer::semantic::ArtifactBase) -> u64 {
+    let table = base.procedure_table();
+    let table_bytes = std::mem::size_of_val(table);
+    // One ledger covers every body and the locator index, so a path or
+    // declaration allocation shared by several rows is charged once.
+    let mut shared = SharedAllocations::default();
+    let mut rows = 0u64;
+    for slot in table {
+        match slot {
+            crate::analyzer::semantic::ir::ProcedureSlot::Available(procedure) => {
+                #[cfg(any(test, feature = "test-support"))]
+                BODY_WALKS.with(|walks| walks.set(walks.get() + 1));
+                shared.begin_body();
+                let (body_shared, standalone) = procedure_rows_bytes(procedure, &mut shared);
+                procedure.rows_weight_with(|| standalone);
+                rows = rows
+                    .saturating_add(body_shared)
+                    .saturating_add(procedure_index_bytes(procedure));
+                rows = rows.saturating_add(
+                    size_of::<crate::analyzer::semantic::ir::ProcedureSlot>()
+                        .saturating_sub(size_of::<ProcedureSemantics>()) as u64,
+                );
+            }
+            crate::analyzer::semantic::ir::ProcedureSlot::Unavailable(unavailable) => {
+                let crate::analyzer::semantic::ir::UnavailableProcedure { header, cause } =
+                    unavailable.as_ref();
+                rows = rows.saturating_add(heap(size_of::<
+                    crate::analyzer::semantic::ir::UnavailableProcedure,
+                >()));
+                rows = rows.saturating_add(
+                    size_of::<crate::analyzer::semantic::ir::ProcedureSlot>() as u64,
+                );
+                rows = rows.saturating_add(
+                    retained_weight::locator(&header.locator, &mut shared).shared(),
+                );
+                shared.begin_body();
+                rows = rows.saturating_add(
+                    retained_weight::semantic_error(&cause.failure, &mut shared).shared(),
+                );
+            }
+        }
+    }
+    // One allocation: the container and the Arc's two counters.
+    heap(size_of::<crate::analyzer::semantic::ArtifactBase>() + 2 * size_of::<usize>())
+        .saturating_add(heap(table_bytes).saturating_sub(table_bytes as u64))
+        .saturating_add(retained_weight::array(
+            base.go_predeclared_builtin_assumptions(),
+        ))
+        .saturating_add(base.procedures_by_locator_retained_bytes(&mut shared))
+        .saturating_add(base.lexical_children_index_retained_bytes())
+        .saturating_add(base.call_source_extents_retained_bytes())
+        .saturating_add(rows)
+}
+
+pub(crate) fn procedure_index_bytes(procedure: &ProcedureSemantics) -> u64 {
+    procedure.index_weight_with(|| {
+        #[cfg(any(test, feature = "test-support"))]
+        BODY_WALKS.with(|walks| walks.set(walks.get() + 1));
+        procedure
+            .call_indexes_retained_bytes()
+            .saturating_add(procedure.cleanup_chains().index_retained_bytes() as u64)
+            .saturating_add(procedure.callable_selection_dominance_reserved_bytes())
+            .saturating_add(procedure.call_gap_index_reserved_bytes())
+            .saturating_add(procedure.used_values_index_reserved_bytes())
+            .saturating_add(procedure.value_identity_index_retained_bytes())
+    })
+}
+
+/// What an artifact weighs beyond its shared base container, excluding any
+/// retained arena child: the part only this allocation holds. For an artifact
+/// with no sharing, `exclusive + base` equals its whole own weight.
+#[doc(hidden)]
+pub fn artifact_exclusive_retained_bytes(artifact: &SemanticArtifact) -> u64 {
+    if let Some(bytes) = artifact.ownership_projection_retained_bytes() {
+        return bytes;
+    }
+    artifact_exclusive_bytes(artifact)
 }
 
 impl SemanticArtifact {
+    /// Admission for the temporary allocation-identity sets used by the
+    /// retention-weight walk. Parse-time and query production use this same
+    /// computed reservation before recording the construction peak.
+    #[doc(hidden)]
+    pub fn reserve_publication_scratch(
+        &self,
+        budget: &crate::analyzer::semantic::SemanticBudget,
+    ) -> Result<
+        super::ArtifactConstructionReservation,
+        brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+    > {
+        let bytes = artifact_weighing_scratch_bytes(self);
+        let mut scratch = budget.construction_reservation();
+        scratch.reserve(usize::try_from(bytes).unwrap_or(usize::MAX))?;
+        Ok(scratch)
+    }
+
+    /// Complete the construction-to-retention hand-over for one producer.
+    /// The execution charge remains on a request-owned artifact when
+    /// retention refuses or when the producer intentionally stays local.
+    fn hand_over_construction(
+        &mut self,
+        lowering: &Arc<Mutex<super::LoweringMemory>>,
+        baseline: usize,
+    ) -> Result<(), SemanticProviderError> {
+        let mut lowering = lowering.lock().expect("lowering memory poisoned");
+        if self.charge.is_charged() {
+            lowering.release_parts_since(baseline);
+        } else {
+            let pinned_base = self
+                .base_allocation()
+                .filter(|base| base.pin().is_some())
+                .map_or(0, |base| artifact_base_retained_bytes(base));
+            let retained =
+                usize::try_from(semantic_artifact_retained_bytes(self).saturating_sub(pinned_base))
+                    .expect("live artifact size fits usize");
+            lowering
+                .resize_parts_since(baseline, retained)
+                .map_err(|error| {
+                    let failure = SemanticProviderError::Memory(error);
+                    // dual-write: failure
+                    brokk_bifrost_core::analyzer::carried_context::mark_budget_refusal();
+                    failure
+                })?;
+            *self
+                .construction_reservation
+                .lock()
+                .expect("construction reservation poisoned") =
+                Some(lowering.take_parts_since(baseline));
+        }
+        Ok(())
+    }
+
+    /// Charge a freshly published root as two independent parts: the shared
+    /// base container, whose own pin it hands to the container, and what the
+    /// root holds alone. A guarded child that outlives the root keeps the
+    /// container charged, and the root's exclusive bytes are released when the
+    /// root drops. Both are charged or neither.
+    #[doc(hidden)]
+    pub fn charge_published_root(&mut self, budget: &RetentionBudget) {
+        let base = self.base_retained_bytes();
+        let exclusive = semantic_artifact_retained_bytes(self).saturating_sub(base);
+        let (charge, pin) =
+            AllocationCharge::acquire_over_shared(budget, base as usize, exclusive as usize);
+        self.exclusive_credit = if charge.is_charged() {
+            artifact_exclusive_retained_bytes(self).min(charge.bytes())
+        } else {
+            0
+        };
+        self.charge = charge;
+        if let Some(pin) = pin {
+            self.pin_base(pin);
+        }
+    }
+
+    /// Charge a guarded candidate child, or a demand ownership projection. A
+    /// child's base container carries its own
+    /// charge in `budget` when the root published it there, and holds it until
+    /// the container's last holder, this child included, drops. The child then
+    /// pays only for what it holds alone. A child over a base whose charge is
+    /// absent or belongs to another budget pays its whole standalone weight: a
+    /// charge is dropped only on proven shared identity.
     #[doc(hidden)]
     pub fn charge_guarded_arena(&mut self, budget: &RetentionBudget) {
-        self.charge =
-            AllocationCharge::acquire(budget, semantic_artifact_retained_bytes(self) as usize);
+        // The new acquire runs before an old charge drops, so charging twice
+        // needs room for both (#16225).
+        debug_assert!(!self.charge.is_charged(), "an artifact is charged once");
+        let base_pinned = self.base_is_pinned_to(budget);
+        let bytes = if base_pinned {
+            artifact_exclusive_retained_bytes(self)
+        } else {
+            // An ownership projection shares its original body with the native
+            // base container. The container's own charge, held while the
+            // projection holds its native artifact, already pays for it.
+            semantic_artifact_retained_bytes(self)
+                .saturating_sub(self.original_body_bytes_charged_by_base(budget))
+        };
+        let charge = AllocationCharge::acquire(budget, bytes as usize);
+        self.exclusive_credit = if base_pinned && charge.is_charged() {
+            artifact_exclusive_retained_bytes(self).min(charge.bytes())
+        } else {
+            0
+        };
+        self.charge = charge;
+    }
+}
+
+impl super::ArtifactConstructionScope {
+    fn weighing_scratch(
+        &self,
+        artifact: &SemanticArtifact,
+    ) -> Result<super::construction_memory::ConstructionReservation, SemanticProviderError> {
+        let bytes = artifact_weighing_scratch_bytes(artifact);
+        let mut scratch = super::construction_memory::ConstructionReservation::tracked(
+            self.execution.as_ref(),
+            Some(Arc::clone(&self.lowering)),
+        );
+        scratch
+            .reserve(usize::try_from(bytes).unwrap_or(usize::MAX))
+            .map_err(|error| {
+                let failure = SemanticProviderError::Memory(error);
+                // dual-write: failure
+                brokk_bifrost_core::analyzer::carried_context::mark_budget_refusal();
+                failure
+            })?;
+        Ok(scratch)
+    }
+
+    /// Transfer this producer's parts after its retention attempt.
+    #[doc(hidden)]
+    pub fn hand_over(&self, artifact: &mut SemanticArtifact) -> Result<(), SemanticProviderError> {
+        let _scratch = self.weighing_scratch(artifact)?;
+        artifact.hand_over_construction(&self.lowering, self.baseline)
+    }
+
+    /// Weigh, attempt retention and hand over while the weighing scratch is
+    /// still admitted. A refusal leaves a request-owned reservation.
+    #[doc(hidden)]
+    pub fn charge_guarded_and_hand_over(
+        &self,
+        artifact: &mut SemanticArtifact,
+        retention: &RetentionBudget,
+    ) -> Result<(), SemanticProviderError> {
+        let _scratch = self.weighing_scratch(artifact)?;
+        artifact.charge_guarded_arena(retention);
+        artifact.hand_over_construction(&self.lowering, self.baseline)
     }
 }
 
@@ -737,9 +1064,37 @@ impl SemanticArtifact {
             } else {
                 AllocationAccounting::OutsideBudget
             };
-            let estimated_bytes = retained_artifact_bytes(artifact.key(), &artifact)
-                .saturating_add(artifact.candidate_evidence_retained_bytes() as u64);
+            let estimated_bytes = artifact_exclusive_retained_bytes(&artifact);
             let retained_candidate = artifact.retained_candidate_arena_for_test();
+            if let Some(base) = artifact.base_allocation() {
+                // Classify the container by who actually charges it, never by
+                // which artifact happened to reach it: its own pin, else the
+                // standalone charge of a charged guarded child, which includes
+                // the base when no pin covers it. A charged artifact over an
+                // unpinned base is such a child, and a root reaches its
+                // retained arena child, so every visitor agrees.
+                let standalone_child_pays = |child: &SemanticArtifact| {
+                    child.charge.is_charged() && child.shares_base_with(&artifact)
+                };
+                let base_accounting = if base.pin().is_some()
+                    || standalone_child_pays(&artifact)
+                    || retained_candidate
+                        .as_deref()
+                        .is_some_and(standalone_child_pays)
+                {
+                    AllocationAccounting::AlreadyBudgeted
+                } else {
+                    AllocationAccounting::OutsideBudget
+                };
+                census.record_arc_allocation(
+                    Arc::clone(base),
+                    family,
+                    FamilyLifetime::Persistent,
+                    "semantic-artifact-base",
+                    artifact_base_retained_bytes(base),
+                    base_accounting,
+                );
+            }
             census.record_arc_allocation(
                 Arc::clone(&artifact),
                 family,
@@ -765,45 +1120,15 @@ impl SelfCharged for SemanticArtifact {
     fn allocation_charge(&self) -> &AllocationCharge {
         &self.charge
     }
-}
 
-impl RetainedBytes for SemanticArtifactKey {
-    fn retained_bytes(&self) -> usize {
-        size_of::<Self>().saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
-            self.path().as_str().len(),
-        ))
+    fn shared_pin_drops_with_owner(&self) -> bool {
+        self.base_is_exclusively_owned()
     }
 }
 
 /// Snapshot-stable adapter identity. Only intrafile extraction inputs belong
 /// here; workspace dispatch generations are ICFG state and deliberately absent.
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct SemanticAdapterIdentity {
-    #[doc(hidden)]
-    pub adapter: AdapterSemanticsVersion,
-    #[doc(hidden)]
-    pub configuration: ConfigurationFingerprint,
-    #[doc(hidden)]
-    pub dependencies: DependencyFingerprint,
-}
-
-impl SemanticAdapterIdentity {
-    #[doc(hidden)]
-    pub fn for_adapter(
-        adapter_name: &str,
-        adapter_version: &[u8],
-        configuration: &[u8],
-        dependencies: DependencyFingerprint,
-    ) -> Self {
-        Self {
-            adapter: AdapterSemanticsVersion::hash_bytes(adapter_name, adapter_version)
-                .expect("adapter name is non-empty"),
-            configuration: ConfigurationFingerprint::hash_bytes(configuration),
-            dependencies,
-        }
-    }
-}
+pub use brokk_bifrost_semantic_api::analyzer::semantic::service::SemanticAdapterIdentity;
 
 /// The private boundary implemented by one real language lowering adapter.
 ///
@@ -844,6 +1169,19 @@ pub trait ProgramSemanticsLowerer: Send + Sync {
         cancellation: &crate::analyzer::semantic::CancellationToken,
         _memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Result<SemanticOutcome<Vec<ProcedureSemanticsParts>>, SemanticProviderError>;
+
+    /// Preserve explicit content-failure classification for in-memory reuse.
+    fn lower_classified(
+        &self,
+        file: &ProjectFile,
+        prepared: &PreparedSyntaxTree,
+        budget: &crate::analyzer::semantic::SemanticBudget,
+        cancellation: &crate::analyzer::semantic::CancellationToken,
+        memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Result<SemanticOutcome<Vec<ProcedureSemanticsParts>>, LoweringFailure> {
+        self.lower(file, prepared, budget, cancellation, memory_owner)
+            .map_err(Into::into)
+    }
 }
 
 /// A language's stateless lowerer, handed to blob preparation so a blob's
@@ -1006,39 +1344,24 @@ pub fn semantic_artifact_key_for_prepared(
     content: ContentIdentity,
     identity: SemanticAdapterIdentity,
 ) -> Result<SemanticArtifactKey, SemanticProviderError> {
-    let overlay_revision = match prepared.origin() {
-        PreparedSourceOrigin::Disk => None,
-        PreparedSourceOrigin::Overlay => Some(prepared.overlay_revision().ok_or_else(|| {
-            SemanticProviderError::internal(
-                "prepared overlay source is missing its atomic revision token",
-            )
-        })?),
-    };
-    semantic_artifact_key_from_content(
-        file,
-        prepared.dialect(),
-        content,
-        overlay_revision,
-        identity,
-    )
+    semantic_artifact_key_from_content(file, prepared.dialect(), content, None, identity)
 }
 
+/// Bind a key to `content` and, when an artifact persisted before #16342 M2
+/// names one, a legacy overlay source snapshot.
 #[doc(hidden)]
 pub fn semantic_artifact_key_from_content(
     file: &ProjectFile,
     dialect: LanguageDialect,
     content: ContentIdentity,
-    overlay_revision: Option<OverlayRevision>,
+    overlay_snapshot: Option<OverlaySnapshotId>,
     identity: SemanticAdapterIdentity,
 ) -> Result<SemanticArtifactKey, SemanticProviderError> {
     let path = WorkspaceRelativePath::try_from_path(file.rel_path())
         .map_err(|error| SemanticProviderError::invalid_identity(error.to_string()))?;
-    let revision = match overlay_revision {
+    let revision = match overlay_snapshot {
         None => SourceRevision::Disk { content },
-        Some(revision) => SourceRevision::Overlay {
-            content,
-            snapshot: OverlaySnapshotId::hash_bytes(revision.get().to_le_bytes()),
-        },
+        Some(snapshot) => SourceRevision::Overlay { content, snapshot },
     };
     Ok(SemanticArtifactKey::new(
         WorkspaceMountId::from_root(file.root()),
@@ -1058,18 +1381,24 @@ pub fn publish_lowered(
     retention_budget: &RetentionBudget,
     key: SemanticArtifactKey,
     capabilities: SemanticCapabilities,
+    base_publication: Option<crate::analyzer::semantic::StableDigest>,
+    construction_peak: Option<u64>,
     lowered: SemanticOutcome<Vec<ProcedureSemanticsParts>>,
     source_work: SemanticWork,
     started_work: SemanticWork,
     mut staged_budget: crate::analyzer::semantic::SemanticBudget,
     request: &mut SemanticRequest<'_>,
 ) -> Result<SemanticOutcome<Arc<SemanticArtifact>>, SemanticProviderError> {
+    staged_budget.share_construction_from(request.budget);
     macro_rules! publish_parts {
         ($parts:expr, $work:expr) => {{
             let publication = match publish(
                 retention_budget,
                 key.clone(),
                 capabilities.clone(),
+                base_publication,
+                construction_peak,
+                request.budget.lowering_memory().cloned(),
                 $parts,
                 &mut staged_budget,
                 request.cancellation,
@@ -1325,20 +1654,63 @@ enum Publication {
     Cancelled,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish(
     retention_budget: &RetentionBudget,
     key: SemanticArtifactKey,
     capabilities: SemanticCapabilities,
+    base_publication: Option<crate::analyzer::semantic::StableDigest>,
+    construction_peak: Option<u64>,
+    lowering_memory: Option<Arc<Mutex<super::LoweringMemory>>>,
     parts: Vec<ProcedureSemanticsParts>,
     budget: &mut crate::analyzer::semantic::SemanticBudget,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
 ) -> Result<Publication, SemanticProviderError> {
-    match SemanticArtifact::try_new_with_budget(key, capabilities, parts, budget, cancellation) {
+    let built = if construction_peak.is_some() {
+        SemanticArtifact::try_new_with_prepaid_validation(
+            key,
+            capabilities,
+            parts,
+            budget,
+            cancellation,
+        )
+    } else {
+        SemanticArtifact::try_new_with_budget(key, capabilities, parts, budget, cancellation)
+    };
+    match built {
         Ok(mut artifact) => {
-            artifact.charge = AllocationCharge::acquire(
-                retention_budget,
-                semantic_artifact_retained_bytes(&artifact) as usize,
-            );
+            let _weighing_scratch = if construction_peak.is_some() {
+                let bytes = artifact_weighing_scratch_bytes(&artifact);
+                budget
+                    .ensure_decode_reservation(usize::try_from(bytes).unwrap_or(usize::MAX))
+                    .map_err(SemanticProviderError::Memory)?;
+                None
+            } else {
+                Some(
+                    artifact
+                        .reserve_publication_scratch(budget)
+                        .map_err(SemanticProviderError::Memory)?,
+                )
+            };
+            // SQLite hydration preserves its recorded peak. A fresh build
+            // samples after validation and index construction, immediately
+            // before retention takes ownership of the published artifact.
+            let peak = construction_peak.unwrap_or_else(|| {
+                lowering_memory.as_ref().map_or(0, |lowering| {
+                    u64::try_from(lowering.lock().expect("lowering memory poisoned").peak())
+                        .expect("construction peak fits u64")
+                })
+            });
+            artifact.set_construction_peak(peak);
+            if let Some(row_digest) = base_publication {
+                artifact.bind_base_publication(row_digest);
+            }
+            // H1/H3: take retention before releasing execution, or move the
+            // resized execution reservation into the request-owned artifact.
+            artifact.charge_published_root(retention_budget);
+            if let Some(lowering) = lowering_memory {
+                artifact.hand_over_construction(&lowering, 0)?;
+            }
             let artifact = Arc::new(artifact);
             budget.track_resident_artifact(&artifact);
             Ok(Publication::Artifact(artifact))
@@ -1347,6 +1719,13 @@ fn publish(
         Err(SemanticArtifactBuildError::Invalid(error)) => {
             Err(SemanticProviderError::invalid_artifact(error))
         }
+        Err(SemanticArtifactBuildError::IndexOverflow(error)) => {
+            let failure = SemanticProviderError::IndexOverflow(error.to_string().into());
+            // dual-write: failure
+            brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+            Err(failure)
+        }
+        Err(SemanticArtifactBuildError::Memory(error)) => Err(SemanticProviderError::Memory(error)),
         Err(SemanticArtifactBuildError::ExceededBudget(exceeded)) => {
             Ok(Publication::Exceeded(exceeded))
         }
@@ -1433,37 +1812,83 @@ pub const SEMANTIC_MATERIALIZATION_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// The mutex serializes reference creation/destruction with census reads,
 /// including delayed physical reclamation after logical eviction.
 #[doc(hidden)]
-pub struct CachedSemanticArtifact(Option<SharedAllocation<SemanticArtifact>>);
+pub struct CachedSemanticArtifact {
+    artifact: Option<SharedAllocation<SemanticArtifact>>,
+    failure: Option<Box<CachedLoweringFailure>>,
+}
 
 impl CachedSemanticArtifact {
     #[doc(hidden)]
     pub fn new(artifact: &Arc<SemanticArtifact>) -> Self {
         let mut pins = artifact.cache_pins.lock();
         *pins += 1;
-        Self(Some(SharedAllocation::new(Arc::clone(artifact))))
+        Self {
+            artifact: Some(SharedAllocation::new(Arc::clone(artifact))),
+            failure: None,
+        }
     }
 
     pub fn arc(&self) -> &Arc<SemanticArtifact> {
-        self.0
+        self.artifact
             .as_ref()
-            .expect("cache artifact is live until drop")
+            .expect("cache entry holds an artifact")
             .arc()
+    }
+
+    #[doc(hidden)]
+    pub fn is_failure(&self) -> bool {
+        self.failure.is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn failure(&self) -> Option<(SemanticProviderError, SemanticWork)> {
+        let failure = self.failure.as_ref()?;
+        // Reconstructing the error repeats its execution-dependence mark.
+        Some((
+            SemanticProviderError::internal(failure.detail.to_string()),
+            failure.work,
+        ))
     }
 }
 
 impl RetainedBytes for CachedSemanticArtifact {
     fn retained_bytes(&self) -> usize {
-        self.0
-            .as_ref()
-            .expect("cache artifact is live until drop")
-            .retained_bytes()
+        match (&self.artifact, &self.failure) {
+            (Some(artifact), None) => artifact.retained_bytes().saturating_add(
+                size_of::<Self>().saturating_sub(size_of::<SharedAllocation<SemanticArtifact>>()),
+            ),
+            (None, Some(failure)) => size_of::<Self>().saturating_add(failure.retained_bytes()),
+            _ => unreachable!("cache entry has exactly one value"),
+        }
     }
 
     fn eviction_bytes(&self) -> usize {
-        self.0
-            .as_ref()
-            .expect("cache artifact is live until drop")
-            .eviction_bytes()
+        match (&self.artifact, &self.failure) {
+            (Some(artifact), None) => artifact.eviction_bytes().saturating_add(
+                size_of::<Self>().saturating_sub(size_of::<SharedAllocation<SemanticArtifact>>()),
+            ),
+            (None, Some(failure)) => size_of::<Self>().saturating_add(failure.retained_bytes()),
+            _ => unreachable!("cache entry has exactly one value"),
+        }
+    }
+
+    fn reclaimable_bytes_as_resident(
+        &self,
+        entry_charge: u64,
+        backing: u64,
+        already_selected_shared: usize,
+        owner_accounted: &Arc<std::sync::atomic::AtomicU64>,
+    ) -> Option<(u64, bool)> {
+        self.artifact.reclaimable_bytes_as_resident(
+            entry_charge,
+            backing,
+            already_selected_shared,
+            owner_accounted,
+        )
+    }
+
+    fn residency_charge(&self) -> Option<&brokk_bifrost_core::retention_budget::AllocationCharge> {
+        self.artifact.residency_charge()
     }
 }
 
@@ -1489,7 +1914,9 @@ impl std::ops::Deref for CachedSemanticArtifact {
 
 impl Drop for CachedSemanticArtifact {
     fn drop(&mut self) {
-        let artifact = self.0.take().expect("cache artifact drops once");
+        let Some(artifact) = self.artifact.take() else {
+            return;
+        };
         let counter = Arc::clone(&artifact.arc().cache_pins);
         let mut pins = counter.lock();
         *pins -= 1;
@@ -1497,35 +1924,9 @@ impl Drop for CachedSemanticArtifact {
     }
 }
 
-/// Shared retained-byte model for a concrete standard-library hash table.
-/// Census scratch itself uses exact boxed slots instead of this payload model.
-pub fn retained_hash_table_bytes<T>(capacity: usize) -> usize {
-    if capacity == 0 {
-        return 0;
-    }
-    let Some(buckets) = capacity
-        .saturating_mul(8)
-        .div_ceil(7)
-        .checked_next_power_of_two()
-    else {
-        return usize::MAX;
-    };
-    buckets
-        .saturating_mul(size_of::<T>() + 1)
-        .saturating_add(16)
-}
-
-/// Allocation and temporary traversal storage share the caller's existing
-/// retention allowance. Refusal is terminal for the lifetime of this census.
-pub trait RetentionCensusSink {
-    fn allocation(&mut self, identity: usize, bytes: usize) -> bool;
-    fn exclusive(&mut self, bytes: usize);
-    fn reserve_scratch(&mut self, bytes: usize) -> bool;
-    fn release_scratch(&mut self, bytes: usize);
-    fn is_refused(&self) -> bool;
-    fn refuse(&mut self);
-    fn weak_allocation(&mut self, identity: usize, bytes: usize);
-}
+pub use brokk_bifrost_semantic_api::analyzer::semantic::service::{
+    RetentionCensusSink, retained_hash_table_bytes,
+};
 
 /// Exact boxed traversal storage, funded before allocation. The previous box
 /// remains charged until the replacement has been populated and installed.
@@ -1605,6 +2006,7 @@ impl<T> RetentionScratch<T> {
 pub trait ArtifactRetentionVisitor: RetentionCensusSink {
     fn artifact(&mut self, artifact: &Arc<SemanticArtifact>);
     fn relation(&mut self, relation: &crate::analyzer::semantic::OracleRelationHandle);
+    fn call_result(&mut self, _result: &crate::analyzer::semantic::CallResultHandle) {}
     fn shared_allocation(&mut self, identity: usize, bytes: impl FnOnce() -> usize) -> bool {
         if self.is_refused() {
             return false;
@@ -1638,14 +2040,27 @@ pub trait ArtifactRetentionVisitor: RetentionCensusSink {
         }
     }
     fn locator(&mut self, locator: &crate::analyzer::semantic::SemanticLocator) {
-        self.owned_slice(locator.path().as_str().as_bytes());
+        let (identity, bytes) = locator.retained_path_allocation();
+        if self.allocation(identity, bytes) {
+            let path = locator.path().as_str();
+            self.allocation(
+                path.as_ptr() as usize,
+                crate::analyzer::semantic::ids::conservative_locator_allocation_bytes(path.len()),
+            );
+        }
         self.declaration(locator.declaration());
     }
     fn declaration(&mut self, declaration: &crate::analyzer::semantic::DeclarationLocator) {
-        if self.owned_slice(declaration.segments()) {
+        let (identity, bytes) = declaration.retained_allocation();
+        if self.allocation(identity, bytes) {
             for segment in declaration.segments() {
                 if let Some(name) = segment.name() {
-                    self.owned_slice(name.as_bytes());
+                    self.allocation(
+                        name.as_ptr() as usize,
+                        crate::analyzer::semantic::ids::conservative_locator_allocation_bytes(
+                            name.len(),
+                        ),
+                    );
                 }
             }
         }
@@ -1700,12 +2115,25 @@ enum RetainedArtifactTask {
 /// All pending traversal slots are prepaid through that same sink.
 pub struct RetainedArtifactWalker<'a, S: RetentionCensusSink> {
     sink: &'a mut S,
+    owner: Option<&'a brokk_bifrost_core::retention_budget::RetentionBudget>,
     pending: RetentionScratch<RetainedArtifactTask>,
 }
 impl<'a, S: RetentionCensusSink> RetainedArtifactWalker<'a, S> {
     pub fn new(sink: &'a mut S) -> Self {
         Self {
             sink,
+            owner: None,
+            pending: RetentionScratch::default(),
+        }
+    }
+    /// Exclude allocations already charged to this exact owner.
+    pub fn excluding_owner(
+        sink: &'a mut S,
+        owner: &'a brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Self {
+        Self {
+            sink,
+            owner: Some(owner),
             pending: RetentionScratch::default(),
         }
     }
@@ -1729,6 +2157,9 @@ impl<'a, S: RetentionCensusSink> RetainedArtifactWalker<'a, S> {
 impl<S: RetentionCensusSink> RetentionCensusSink for RetainedArtifactWalker<'_, S> {
     fn allocation(&mut self, identity: usize, bytes: usize) -> bool {
         self.sink.allocation(identity, bytes)
+    }
+    fn visit_credited_allocation(&mut self, identity: usize) -> bool {
+        self.sink.visit_credited_allocation(identity)
     }
     fn exclusive(&mut self, bytes: usize) {
         self.sink.exclusive(bytes);
@@ -1756,18 +2187,51 @@ impl<S: RetentionCensusSink> ArtifactRetentionVisitor for RetainedArtifactWalker
         }
         // Preserve the existing semantic artifact owner's byte model, but walk
         // retained candidate arenas independently so aliased arenas count once.
-        let bytes = retained_artifact_bytes(artifact.key(), artifact)
-            .saturating_add(artifact.candidate_evidence_retained_bytes() as u64);
-        if self.allocation(
-            Arc::as_ptr(artifact) as usize,
-            usize::try_from(bytes).unwrap_or(usize::MAX),
-        ) {
-            // These concrete control allocations are not part of the stored
-            // artifact row-weight estimate. Other receipts can share them.
-            self.allocation(
-                Arc::as_ptr(&artifact.cache_pins) as usize,
-                std::mem::size_of_val(artifact.cache_pins.as_ref()) + 2 * size_of::<usize>(),
-            );
+        // The shared base container is its own allocation, counted once by
+        // identity however many artifacts reach it.
+        if let Some(base) = artifact.base_allocation() {
+            let credit = if self
+                .owner
+                .is_some_and(|owner| artifact.base_is_pinned_to(owner))
+            {
+                artifact.base_charged_bytes()
+            } else {
+                0
+            };
+            let bytes = artifact_base_retained_bytes(base).saturating_sub(credit);
+            if bytes > 0 {
+                self.allocation(
+                    Arc::as_ptr(base) as usize,
+                    usize::try_from(bytes).unwrap_or(usize::MAX),
+                );
+            }
+            // The container's own charge has its own control allocation, which
+            // the artifact's charge no longer covers.
+            if let Some(pin) = base.pin() {
+                let (identity, bytes) = pin.retained_control_allocation();
+                self.allocation(identity, bytes);
+            }
+        }
+        // This frozen credit never exceeds exclusive bytes in the same-owner
+        // lease. The lease lives in the artifact, which every holder keeps alive.
+        let credit = if self
+            .owner
+            .is_some_and(|owner| artifact.allocation_charge().exclusive_is_charged_to(owner))
+        {
+            artifact.exclusive_credit
+        } else {
+            0
+        };
+        let bytes = artifact_exclusive_retained_bytes(artifact).saturating_sub(credit);
+        let identity = Arc::as_ptr(artifact) as usize;
+        let expand = if bytes == 0 && self.owner.is_some() {
+            self.visit_credited_allocation(identity)
+        } else {
+            self.allocation(identity, usize::try_from(bytes).unwrap_or(usize::MAX))
+        };
+        if expand {
+            // The cache-pins allocation is part of the artifact's own weight.
+            // This control allocation is not: other receipts can share it.
             if let Some((identity, bytes)) =
                 artifact.allocation_charge().retained_control_allocation()
             {
@@ -1793,6 +2257,12 @@ pub struct ArtifactRetentionCensus {
     artifacts: brokk_bifrost_core::hash::HashMap<usize, (Arc<SemanticArtifact>, u64)>,
     arenas: brokk_bifrost_core::hash::HashMap<usize, usize>,
     shared_allocations: brokk_bifrost_core::hash::HashMap<usize, usize>,
+    /// The distinct base containers of the census artifacts, by address. Each
+    /// is held by an artifact of this census, so its address cannot be reused
+    /// while the census runs. They are artifact-budget allocations, reported
+    /// with the artifact records, never with the shared ones.
+    bases: brokk_bifrost_core::hash::HashMap<usize, u64>,
+    base_bytes: u64,
     artifact_bytes: u64,
     arena_bytes: u64,
     shared_bytes: u64,
@@ -1824,9 +2294,23 @@ impl ArtifactRetentionCensus {
     pub fn artifact(&mut self, artifact: &Arc<SemanticArtifact>) {
         let identity = Arc::as_ptr(artifact) as usize;
         if let std::collections::hash_map::Entry::Vacant(entry) = self.artifacts.entry(identity) {
-            let bytes = semantic_artifact_retained_bytes(artifact);
+            // An artifact weighs the same whatever the census visited before it:
+            // its own bytes and its retained arena child's, without the shared
+            // base container. The container is its own allocation, recorded
+            // once under its own address, so an artifact pointer keeps one
+            // weight across overlapping censuses.
+            let bytes = semantic_artifact_retained_bytes(artifact)
+                .saturating_sub(artifact.base_retained_bytes());
             entry.insert((Arc::clone(artifact), bytes));
             self.artifact_bytes = self.artifact_bytes.saturating_add(bytes);
+            if let Some(base) = artifact.base_allocation()
+                && let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.bases.entry(Arc::as_ptr(base) as usize)
+            {
+                let base_bytes = artifact_base_retained_bytes(base);
+                entry.insert(base_bytes);
+                self.base_bytes = self.base_bytes.saturating_add(base_bytes);
+            }
         }
     }
 
@@ -1878,11 +2362,20 @@ impl ArtifactRetentionCensus {
     }
 
     /// Reuse the first census's artifact weights without walking those artifacts again.
+    ///
+    /// An artifact keeps one weight in every census, whatever was visited before
+    /// it. A base container shared by several artifacts is its own record under
+    /// its own address, once, and belongs to the artifact budget with them.
     pub fn artifact_allocation_records(&mut self) -> impl Iterator<Item = (usize, u64)> + '_ {
         self.drain_relations();
         self.artifacts
             .iter()
             .map(|(identity, (_, bytes))| (*identity, *bytes))
+            .chain(
+                self.bases
+                    .iter()
+                    .map(|(identity, bytes)| (*identity, *bytes)),
+            )
     }
 
     /// Non-artifact shared allocations. The caller must retain their owners
@@ -1895,19 +2388,24 @@ impl ArtifactRetentionCensus {
             .map(|(identity, bytes)| (*identity, *bytes))
     }
 
+    /// The artifacts' weight with each distinct base container once.
     pub fn artifact_bytes(&mut self) -> u64 {
         self.drain_relations();
-        self.artifact_bytes
+        self.artifact_bytes.saturating_add(self.base_bytes)
     }
     pub fn retained_bytes(&mut self) -> u64 {
         self.drain_relations();
         self.artifact_bytes
+            .saturating_add(self.base_bytes)
             .saturating_add(self.arena_bytes)
             .saturating_add(self.shared_bytes)
     }
 }
 
 impl RetentionCensusSink for ArtifactRetentionCensus {
+    fn visit_credited_allocation(&mut self, identity: usize) -> bool {
+        self.shared_allocation(identity, || 0)
+    }
     fn exclusive(&mut self, bytes: usize) {
         self.shared_bytes = self.shared_bytes.saturating_add(bytes as u64);
     }
@@ -1948,11 +2446,22 @@ pub enum CandidateProcedureSelection<T> {
     Alternate(T),
 }
 
+/// Query-local domain from which the selected partial-flow product was built.
+/// This is not part of the persisted semantic representation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PartialFlowOrigin {
+    #[default]
+    FileLocal,
+    Workspace,
+}
+
 #[derive(Clone)]
 pub struct SelectedCandidateProcedure<T> {
     pub side: CandidateProcedureSide,
     pub procedure: super::ProcedureHandle,
     pub flows: super::partial_flow::ProcedurePartialFlows,
+    pub origin: PartialFlowOrigin,
     pub admissions: T,
 }
 
@@ -2065,6 +2574,7 @@ pub fn select_candidate_procedure<T>(
             side,
             procedure: handle,
             flows,
+            origin: PartialFlowOrigin::FileLocal,
             admissions,
         },
     ))
@@ -2104,19 +2614,715 @@ pub fn candidate_macro_refusal_detail(refusals: &[CandidateMacroRefusalEvidence]
         .join("; ")
 }
 
+/// Allocation census for model activation evidence.
+pub trait SemanticModelActivationEvidenceRetention {
+    fn retained_allocations(&self, census: &mut impl ArtifactRetentionVisitor);
+}
+
+impl SemanticModelActivationEvidenceRetention for brokk_bifrost_semantic_api::analyzer::semantic_model::runtime::SemanticModelActivationEvidence {
+    /// Visit owned children; the enclosing retained owner pays inline storage
+    /// and calls this leaf only once for that owner.
+    #[doc(hidden)]
+    fn retained_allocations(
+        &self,
+        census: &mut impl crate::analyzer::semantic::service::ArtifactRetentionVisitor,
+    ) {
+        let Self {
+            authored_block,
+            language,
+            ecosystem,
+            package,
+            module,
+            toolchain,
+            target,
+            configuration,
+            verified_raw_artifacts,
+            production_input_digest,
+        } = self;
+        if let Some(brokk_bifrost_semantic_api::analyzer::semantic_model::runtime::AuthoredActivationBlock::AmbiguousLockedVersions { versions }) = authored_block {
+            census.owned_vec(versions);
+            for version in versions { census.owned_string(version); }
+        }
+        census.owned_vec(verified_raw_artifacts);
+        for input in verified_raw_artifacts {
+            if let Some(module) = &input.module {
+                census.owned_string(module);
+            }
+        }
+        census.owned_string(language);
+        census.owned_string(ecosystem);
+        for coordinate in [package, module, toolchain].into_iter().flatten() {
+            let brokk_bifrost_semantic_api::analyzer::semantic_model::CatalogCoordinate { name, version } = coordinate;
+            census.owned_string(name);
+            if let Some(version) = version {
+                // semver 1.0.28 src/identifier.rs:105-137 stores 0..=8 bytes
+                // inline, otherwise len plus a base-128 length prefix. Its
+                // allocation identity is opaque: conservatively charge both
+                // nonempty components exclusively, including inline contents.
+                // This upper bound must be rechecked if the dependency changes.
+                for text in [version.pre.as_str(), version.build.as_str()] {
+                    if !text.is_empty() {
+                        census
+                            .exclusive(text.len().saturating_add(usize::BITS.div_ceil(7) as usize));
+                    }
+                }
+            }
+        }
+        for text in [target, configuration, production_input_digest]
+            .into_iter()
+            .flatten()
+        {
+            census.owned_string(text);
+        }
+    }
+}
+
+/// Allocation census for an admitted receiver adjustment.
+pub trait ReceiverAdjustmentRetention {
+    fn retained_allocations(&self, census: &mut impl ArtifactRetentionVisitor);
+}
+impl ReceiverAdjustmentRetention
+    for brokk_bifrost_semantic_api::analyzer::semantic_model::runtime::ReceiverAdjustment
+{
+    fn retained_allocations(&self, census: &mut impl ArtifactRetentionVisitor) {
+        let (member, path, symbol, model, content, _) = self.parts();
+        for text in [member, path, symbol, model, content] {
+            census.owned_slice(text.as_bytes());
+        }
+    }
+}
+
+pub trait TypeRefRetentionExt {
+    fn retained_allocations(
+        &self,
+        census: &mut impl crate::analyzer::semantic::service::ArtifactRetentionVisitor,
+    );
+}
+
+impl TypeRefRetentionExt for brokk_bifrost_semantic_api::analyzer::semantic_model::TypeRef {
+    /// Deep owned type payload using only prepaid iterative traversal storage.
+    /// The enclosing value or collection pays this type's inline storage.
+    #[doc(hidden)]
+    fn retained_allocations(
+        &self,
+        census: &mut impl crate::analyzer::semantic::service::ArtifactRetentionVisitor,
+    ) {
+        use crate::analyzer::semantic::service::RetentionScratch;
+        let mut pending = RetentionScratch::default();
+        pending.push(self, census);
+        while !census.is_refused() {
+            let Some(ty) = pending.pop() else {
+                break;
+            };
+            match ty {
+                Self::Unknown => {}
+                Self::Projection {
+                    owner,
+                    trait_type,
+                    name,
+                    arguments,
+                } => {
+                    census.owned_string(name);
+                    if census.owned_box(owner.as_ref()) {
+                        pending.push(owner.as_ref(), census);
+                    }
+                    if let Some(trait_type) = trait_type
+                        && census.owned_box(trait_type.as_ref())
+                    {
+                        pending.push(trait_type.as_ref(), census);
+                    }
+                    if census.owned_vec(arguments) {
+                        pending.extend(arguments, census);
+                    }
+                }
+                Self::Named {
+                    name, arguments, ..
+                } => {
+                    census.owned_string(name);
+                    if census.owned_vec(arguments) {
+                        pending.extend(arguments, census);
+                    }
+                }
+                Self::Declared { id, arguments, .. } => {
+                    census.owned_string(id);
+                    if census.owned_vec(arguments) {
+                        pending.extend(arguments, census);
+                    }
+                }
+                Self::TypeParameter { name } => census.owned_string(name),
+                Self::Array { element }
+                | Self::ByRef { element, .. }
+                | Self::Pointer { element }
+                | Self::Slice { element }
+                | Self::Channel { element, .. } => {
+                    if census.owned_box(element.as_ref()) {
+                        pending.push(element.as_ref(), census);
+                    }
+                }
+                Self::FixedArray { element, length } => {
+                    census.owned_string(length);
+                    if census.owned_box(element.as_ref()) {
+                        pending.push(element.as_ref(), census);
+                    }
+                }
+                Self::Map { key, value } => {
+                    if census.owned_box(key.as_ref()) {
+                        pending.push(key.as_ref(), census);
+                    }
+                    if census.owned_box(value.as_ref()) {
+                        pending.push(value.as_ref(), census);
+                    }
+                }
+                Self::Wildcard { bound, .. } => {
+                    if let Some(bound) = bound
+                        && census.owned_box(bound.as_ref())
+                    {
+                        pending.push(bound.as_ref(), census);
+                    }
+                }
+                Self::Tuple { elements } => {
+                    if census.owned_vec(elements) {
+                        pending.extend(elements, census);
+                    }
+                }
+                Self::Function { parameters, result } => {
+                    if census.owned_vec(parameters) {
+                        for parameter in parameters {
+                            if let Some(name) = &parameter.name {
+                                census.owned_string(name);
+                            }
+                            pending.push(&parameter.r#type, census);
+                        }
+                    }
+                    if let Some(result) = result
+                        && census.owned_box(result.as_ref())
+                    {
+                        pending.push(result.as_ref(), census);
+                    }
+                }
+            }
+        }
+        pending.release(census);
+    }
+}
 #[cfg(test)]
-mod allocated_bytes_refusing_pins {
+mod cached_semantic_artifact_reclaim_forwarding {
     use super::*;
 
     #[test]
-    fn resident_work_and_registration_payload_keep_master_bytes() {
-        // Resident admission and both protocol/taint artifact registrations use
-        // this raw census. Text doubles and source bytes stay unrounded.
-        let work = SemanticWork {
-            owned_text_bytes: 64,
-            source_bytes: 17,
-            ..SemanticWork::default()
+    fn publication_transfers_or_rolls_back_precharged_parts() {
+        use crate::analyzer::semantic::{
+            AdapterSemanticsVersion, ConfigurationFingerprint, ContentIdentity,
+            DependencyFingerprint, SemanticArtifactKey, SemanticBudget, SemanticIrVersion,
+            SemanticLanguage, SourceRevision, StableDigest, WorkspaceMountId,
+            WorkspaceRelativePath,
         };
-        assert_eq!(retained_work_bytes(&work, 0), 145);
+        use brokk_bifrost_core::execution_memory_budget::{
+            ExecutionMemoryBudget, MemoryReservation,
+        };
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"handover"),
+            WorkspaceRelativePath::new("root.rs").unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"handover"),
+            },
+            AdapterSemanticsVersion::new("handover", StableDigest::sha256(b"handover")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"handover-schema")),
+            ConfigurationFingerprint::hash_bytes(b"handover"),
+            DependencyFingerprint::hash_bytes(b"handover"),
+        );
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        for retention in [true, false] {
+            let memory = ExecutionMemoryBudget::new(8 * 1024 * 1024, None);
+            let mut budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+            let mut parts = MemoryReservation::new(memory.clone());
+            parts.reserve(4 * 1024 * 1024).unwrap();
+            budget.adopt_decode_reservation(parts).unwrap();
+            let lowering = budget.lowering_memory().cloned();
+            let owner =
+                RetentionBudget::for_test_capacity(if retention { 8 * 1024 * 1024 } else { 0 });
+            let result = publish(
+                &owner,
+                key.clone(),
+                Default::default(),
+                None,
+                None,
+                lowering,
+                vec![],
+                &mut budget,
+                &cancellation,
+            )
+            .unwrap();
+            let Publication::Artifact(artifact) = result else {
+                panic!("publication should complete")
+            };
+            if retention {
+                assert!(artifact.charge.is_charged());
+                assert_eq!(memory.local_live_bytes(), 0);
+            } else {
+                assert!(!artifact.charge.is_charged());
+                assert_eq!(
+                    memory.local_live_bytes() as u64,
+                    semantic_artifact_retained_bytes(&artifact)
+                );
+            }
+            drop(artifact);
+            assert_eq!(memory.local_live_bytes(), 0);
+        }
+        // Unwind both before and after retention takes its charge. Until the
+        // hand-over, the construction reservation must still be live.
+        for charge_retention in [false, true] {
+            let memory = ExecutionMemoryBudget::new(8 * 1024 * 1024, None);
+            let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+            let scope = budget.construction_scope();
+            let mut parts = MemoryReservation::new(memory.clone());
+            parts.reserve(4 * 1024 * 1024).unwrap();
+            budget.adopt_decode_reservation(parts).unwrap();
+            let owner = RetentionBudget::for_test_capacity(8 * 1024 * 1024);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut artifact =
+                    SemanticArtifact::try_new(key.clone(), Default::default(), vec![]).unwrap();
+                if charge_retention {
+                    artifact.charge_published_root(&owner);
+                    assert!(artifact.charge.is_charged());
+                    assert!(owner.accounted_bytes() > 0);
+                }
+                assert_eq!(memory.local_live_bytes(), 4 * 1024 * 1024);
+                panic!("injected handover failure");
+            }));
+            assert!(result.is_err());
+            assert_eq!(owner.accounted_bytes(), 0);
+            drop(scope);
+            assert_eq!(memory.local_live_bytes(), 0);
+        }
+
+        // A direct producer can run inside another construction. Transferring
+        // the child must not take or release the parent's already-held parts.
+        let memory = ExecutionMemoryBudget::new(8 * 1024 * 1024, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let parent = budget.construction_scope();
+        let mut parent_parts = MemoryReservation::new(memory.clone());
+        parent_parts.reserve(1024).unwrap();
+        budget.adopt_decode_reservation(parent_parts).unwrap();
+        let child = budget.construction_scope();
+        let mut child_parts = super::super::construction_memory::ConstructionReservation::tracked(
+            budget.execution_memory(),
+            budget.lowering_memory().cloned(),
+        );
+        child_parts.reserve(4 * 1024 * 1024).unwrap();
+        budget
+            .lowering_memory()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .hand_over_parts(child_parts);
+        let mut artifact =
+            SemanticArtifact::try_new(key.clone(), Default::default(), vec![]).unwrap();
+        child.hand_over(&mut artifact).unwrap();
+        let retained = semantic_artifact_retained_bytes(&artifact) as usize;
+        assert_eq!(memory.local_live_bytes(), 1024 + retained);
+        drop(child);
+        drop(artifact);
+        assert_eq!(memory.local_live_bytes(), 1024);
+        drop(parent);
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        // Validation refuses before allocating its immutable artifact index.
+        let memory = ExecutionMemoryBudget::new(1, None);
+        let mut budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let scope = budget.construction_scope();
+        assert!(matches!(
+            SemanticArtifact::try_new_with_budget(
+                key.clone(),
+                Default::default(),
+                vec![],
+                &mut budget,
+                &cancellation,
+            ),
+            Err(SemanticArtifactBuildError::Memory(_))
+        ));
+        drop(scope);
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        // SQLite already paid for its recorded construction peak. Validation
+        // reuses that admission instead of stacking another reservation.
+        let memory = ExecutionMemoryBudget::new(8192, None);
+        let mut budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let mut decoded = MemoryReservation::new(memory.clone());
+        decoded.reserve(8192).unwrap();
+        budget.adopt_decode_reservation(decoded).unwrap();
+        let lowered = budget.lowering_memory().cloned();
+        let result = publish(
+            &RetentionBudget::for_test_capacity(8 * 1024 * 1024),
+            key.clone(),
+            Default::default(),
+            None,
+            Some(123),
+            lowered,
+            vec![],
+            &mut budget,
+            &cancellation,
+        )
+        .unwrap();
+        assert!(matches!(result, Publication::Artifact(_)));
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::new(1, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let scope = budget.construction_scope();
+        let mut parts = MemoryReservation::new(memory.clone());
+        parts.reserve(1).unwrap();
+        budget.adopt_decode_reservation(parts).unwrap();
+        let mut artifact =
+            SemanticArtifact::try_new(key.clone(), Default::default(), vec![]).unwrap();
+        assert!(matches!(
+            scope.hand_over(&mut artifact),
+            Err(SemanticProviderError::Memory(_))
+        ));
+        drop(scope);
+        assert_eq!(memory.local_live_bytes(), 0);
+
+        let memory = ExecutionMemoryBudget::new(1, None);
+        let mut budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let mut parts = MemoryReservation::new(memory.clone());
+        parts.reserve(1).unwrap();
+        budget.adopt_decode_reservation(parts).unwrap();
+        let lowering = budget.lowering_memory().cloned();
+        let failure = publish(
+            &RetentionBudget::for_test_capacity(0),
+            key,
+            Default::default(),
+            None,
+            None,
+            lowering,
+            vec![],
+            &mut budget,
+            &cancellation,
+        );
+        assert!(matches!(failure, Err(SemanticProviderError::Memory(_))));
+        budget.release_decode_reservation();
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18175: held artifacts retain owner charges after cache eviction"
+    )]
+    fn credited_artifact_outlives_eviction() {
+        use crate::analyzer::semantic::{
+            AdapterSemanticsVersion, ConfigurationFingerprint, ContentIdentity,
+            DependencyFingerprint, SemanticArtifactKey, SemanticIrVersion, SemanticLanguage,
+            SourceRevision, StableDigest, WorkspaceMountId, WorkspaceRelativePath,
+        };
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"18175"),
+            WorkspaceRelativePath::try_from_path(std::path::Path::new("root.rs")).unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"18175"),
+            },
+            AdapterSemanticsVersion::new("root", StableDigest::sha256(b"18175")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"schema")),
+            ConfigurationFingerprint::hash_bytes(b"18175"),
+            DependencyFingerprint::hash_bytes(b"18175"),
+        );
+        for holder_first in [false, true] {
+            let owner = RetentionBudget::for_test_capacity(1024 * 1024);
+            let mut artifact =
+                SemanticArtifact::try_new(key.clone(), Default::default(), vec![]).unwrap();
+            artifact.charge_published_root(&owner);
+            let charged = owner.accounted_bytes();
+            assert!(charged > 0);
+            let artifact = Arc::new(artifact);
+            let region = owner.region::<u64, CachedSemanticArtifact>("18175-held", None);
+            drop(region.insert(1, CachedSemanticArtifact::new(&artifact)));
+            if holder_first {
+                drop(artifact);
+                assert!(owner.accounted_bytes() >= charged);
+                region.invalidate_all();
+            } else {
+                region.invalidate_all();
+                owner.run_pending_tasks();
+                assert_eq!(owner.accounted_bytes(), charged);
+                drop(artifact);
+            }
+            owner.run_pending_tasks();
+            assert_eq!(owner.accounted_bytes(), 0);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18175: guarded standalone lease can include a base pinned later"
+    )]
+    fn guarded_lease_does_not_credit_exclusive_after_base_pin() {
+        use crate::analyzer::semantic::{
+            AdapterSemanticsVersion, ConfigurationFingerprint, ContentIdentity,
+            DependencyFingerprint, SemanticArtifactKey, SemanticIrVersion, SemanticLanguage,
+            SourceRevision, StableDigest, WorkspaceMountId, WorkspaceRelativePath,
+        };
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"18175-guard"),
+            WorkspaceRelativePath::try_from_path(std::path::Path::new("guard.rs")).unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"guard"),
+            },
+            AdapterSemanticsVersion::new("guard", StableDigest::sha256(b"guard")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"schema")),
+            ConfigurationFingerprint::hash_bytes(b"guard"),
+            DependencyFingerprint::hash_bytes(b"guard"),
+        );
+        let owner = RetentionBudget::for_test_capacity(1024 * 1024);
+        let foreign = RetentionBudget::for_test_capacity(1024 * 1024);
+        let mut guarded =
+            SemanticArtifact::try_new(key.clone(), Default::default(), vec![]).unwrap();
+        guarded.charge_guarded_arena(&owner);
+        assert!(guarded.allocation_charge().is_charged());
+        assert_eq!(guarded.base_charged_bytes(), 0);
+        let guarded = Arc::new(guarded);
+        let identity = Arc::as_ptr(&guarded) as usize;
+        let expected = artifact_exclusive_retained_bytes(&guarded) as usize;
+        let census = |budget: &RetentionBudget| {
+            let mut sink = ArtifactRetentionCensus::default();
+            let mut walker = RetainedArtifactWalker::excluding_owner(&mut sink, budget);
+            walker.artifact(&guarded);
+            walker.artifact(&guarded);
+            walker.finish();
+            sink.shared_allocations[&identity]
+        };
+        assert_eq!(census(&owner), expected);
+        assert_eq!(census(&foreign), expected);
+        let (charge, pin) = AllocationCharge::acquire_over_shared(
+            &owner,
+            guarded.base_retained_bytes() as usize,
+            0,
+        );
+        guarded.pin_base(pin.unwrap());
+        assert!(guarded.base_is_pinned_to(&owner));
+        assert_eq!(census(&owner), expected);
+        drop(charge);
+
+        let mut early = SemanticArtifact::try_new(key, Default::default(), vec![]).unwrap();
+        let (pin_charge, pin) =
+            AllocationCharge::acquire_over_shared(&owner, early.base_retained_bytes() as usize, 0);
+        early.pin_base(pin.unwrap());
+        early.charge_guarded_arena(&owner);
+        assert!(early.exclusive_credit > 0);
+        let before = artifact_exclusive_retained_bytes(&early);
+        early.attach_candidate_evidence(Arc::new(vec![0u8; 4096]), 4096, 4096);
+        let early = Arc::new(early);
+        let measure = |budget: &RetentionBudget| {
+            let mut sink = ArtifactRetentionCensus::default();
+            let mut walker = RetainedArtifactWalker::excluding_owner(&mut sink, budget);
+            walker.artifact(&early);
+            walker.finish();
+            sink.shared_allocations[&(Arc::as_ptr(&early) as usize)] as u64
+        };
+        let now = artifact_exclusive_retained_bytes(&early);
+        assert_eq!(measure(&owner), now - before);
+        assert!(measure(&owner) >= 4096);
+        assert_eq!(measure(&foreign), now);
+        drop(pin_charge);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18175: credited roots still descend into retained arenas and charge later storage"
+    )]
+    fn credited_roots_visit_children_and_later_storage_once() {
+        use crate::analyzer::semantic::{
+            AdapterSemanticsVersion, ConfigurationFingerprint, ContentIdentity,
+            DependencyFingerprint, SemanticArtifactKey, SemanticIrVersion, SemanticLanguage,
+            SourceRevision, StableDigest, WorkspaceMountId, WorkspaceRelativePath,
+        };
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"18175-child"),
+            WorkspaceRelativePath::try_from_path(std::path::Path::new("child.rs")).unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"child"),
+            },
+            AdapterSemanticsVersion::new("child", StableDigest::sha256(b"child")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"schema")),
+            ConfigurationFingerprint::hash_bytes(b"child"),
+            DependencyFingerprint::hash_bytes(b"child"),
+        );
+        let owner = RetentionBudget::for_test_capacity(1024 * 1024);
+        let foreign = RetentionBudget::for_test_capacity(1024 * 1024);
+        let make = || SemanticArtifact::try_new(key.clone(), Default::default(), vec![]).unwrap();
+        let mut root = make();
+        root.charge_published_root(&owner);
+        let mut child = make();
+        child.charge_published_root(&foreign);
+        let child = Arc::new(child);
+        let root = Arc::new(root);
+        root.canonical_candidate_arena(Arc::clone(&child));
+        let root_id = Arc::as_ptr(&root) as usize;
+        let child_id = Arc::as_ptr(&child) as usize;
+        for _ in 0..3 {
+            let mut sink = ArtifactRetentionCensus::default();
+            let mut walker = RetainedArtifactWalker::excluding_owner(&mut sink, &owner);
+            walker.artifact(&root);
+            walker.artifact(&root);
+            walker.finish();
+            assert_eq!(sink.shared_allocations[&root_id], 0);
+            assert_eq!(
+                sink.shared_allocations[&child_id],
+                artifact_exclusive_retained_bytes(&child) as usize
+            );
+            assert!(
+                sink.shared_allocations.len() >= 4,
+                "child base and control allocations are counted"
+            );
+        }
+        let mut shared_root = make();
+        shared_root.charge_published_root(&owner);
+        let mut shared_child = SemanticArtifact::try_new_over_shared_base(
+            &shared_root,
+            [],
+            &mut crate::analyzer::semantic::SemanticBudget::producer(),
+            &brokk_bifrost_core::cancellation::CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(shared_child.shares_base_with(&shared_root));
+        shared_child.charge_guarded_arena(&owner);
+        let shared_root = Arc::new(shared_root);
+        let shared_child = Arc::new(shared_child);
+        shared_root.canonical_candidate_arena(Arc::clone(&shared_child));
+        let base_id = Arc::as_ptr(shared_root.base_allocation().unwrap()) as usize;
+        let mut sink = ArtifactRetentionCensus::default();
+        let mut walker = RetainedArtifactWalker::excluding_owner(&mut sink, &foreign);
+        walker.artifact(&shared_root);
+        walker.artifact(&shared_root);
+        walker.finish();
+        assert_eq!(
+            sink.shared_allocations[&base_id] as u64,
+            shared_root.base_retained_bytes()
+        );
+        assert_eq!(
+            sink.shared_allocations[&(Arc::as_ptr(&shared_child) as usize)] as u64,
+            artifact_exclusive_retained_bytes(&shared_child)
+        );
+
+        let mut later = make();
+        later.charge_published_root(&owner);
+        later.attach_candidate_evidence(Arc::new(vec![0u8; 4096]), 4096, 4096);
+        let later = Arc::new(later);
+        let mut sink = ArtifactRetentionCensus::default();
+        let mut walker = RetainedArtifactWalker::excluding_owner(&mut sink, &owner);
+        walker.artifact(&later);
+        walker.finish();
+        assert!(sink.shared_allocations[&(Arc::as_ptr(&later) as usize)] >= 4096);
+    }
+
+    #[test]
+    fn cached_semantic_artifact_forwards_reclaim_hooks() {
+        use crate::analyzer::semantic::{
+            AdapterSemanticsVersion, ConfigurationFingerprint, ContentIdentity,
+            DependencyFingerprint, SemanticArtifactKey, SemanticIrVersion, SemanticLanguage,
+            SourceRevision, StableDigest, WorkspaceMountId, WorkspaceRelativePath,
+        };
+        use brokk_bifrost_core::retention_budget::{
+            AllocationCharge, RetentionBudget, assert_wrapper_reclaim_forwarding,
+        };
+        let budget = RetentionBudget::for_test_capacity(64 * 1024);
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"forward"),
+            WorkspaceRelativePath::try_from_path(std::path::Path::new("forward.rs")).unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"forward"),
+            },
+            AdapterSemanticsVersion::new("forward", StableDigest::sha256(b"forward")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"forward-schema")),
+            ConfigurationFingerprint::hash_bytes(b"forward"),
+            DependencyFingerprint::hash_bytes(b"forward"),
+        );
+        let mut artifact = SemanticArtifact::try_new(key, Default::default(), vec![]).unwrap();
+        artifact.charge = AllocationCharge::acquire(&budget, 4_096);
+        let artifact = Arc::new(artifact);
+        let wrapped = CachedSemanticArtifact::new(&artifact);
+        assert_wrapper_reclaim_forwarding(&budget, wrapped, Some(artifact), 4_096);
+    }
+
+    #[test]
+    fn published_semantic_artifact_credits_base_pin_only_when_unshared() {
+        use crate::analyzer::semantic::{
+            AdapterSemanticsVersion, ConfigurationFingerprint, ContentIdentity,
+            DependencyFingerprint, SemanticArtifactKey, SemanticIrVersion, SemanticLanguage,
+            SourceRevision, StableDigest, WorkspaceMountId, WorkspaceRelativePath,
+        };
+        use brokk_bifrost_core::retention_budget::{
+            BudgetedValue, ENTRY_OVERHEAD_BYTES, RefusalCause, RetainedBytes, RetentionBudget,
+        };
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"published-base-pin"),
+            WorkspaceRelativePath::try_from_path(std::path::Path::new("root.rs")).unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"root"),
+            },
+            AdapterSemanticsVersion::new("root", StableDigest::sha256(b"root")).unwrap(),
+            SemanticIrVersion::from_digest(StableDigest::sha256(b"root-schema")),
+            ConfigurationFingerprint::hash_bytes(b"root"),
+            DependencyFingerprint::hash_bytes(b"root"),
+        );
+        let mut artifact = SemanticArtifact::try_new(key, Default::default(), vec![]).unwrap();
+        let base_bytes = artifact.base_retained_bytes();
+        assert!(base_bytes > 0, "artifact base must have nonzero weight");
+        let budget = RetentionBudget::for_test_capacity(64 * 1024);
+        artifact.charge_published_root(&budget);
+        assert_eq!(artifact.base_charged_bytes(), base_bytes);
+        let exclusive_bytes = artifact.charge.bytes();
+        let child_base = artifact
+            .clone_base_for_test()
+            .expect("published root has a base container");
+        let artifact = Arc::new(artifact);
+        let wrapped = CachedSemanticArtifact::new(&artifact);
+        let entry_charge =
+            (std::mem::size_of::<u64>() + wrapped.retained_bytes() + ENTRY_OVERHEAD_BYTES) as u64;
+        let region = budget.region::<u64, CachedSemanticArtifact>("semantic-root-base-pin", None);
+        drop(region.insert(1, wrapped));
+        drop(artifact);
+        budget.run_pending_tasks();
+
+        // A candidate whose deficit exceeds entry_charge + exclusive_bytes
+        // requires freeing the base container too.
+        struct Blob(usize);
+        impl RetainedBytes for Blob {
+            fn retained_bytes(&self) -> usize {
+                self.0
+            }
+        }
+        let free_room = budget
+            .capacity_bytes()
+            .saturating_sub(budget.occupied_bytes());
+        let need_base_bytes = (free_room + entry_charge + exclusive_bytes + (base_bytes / 2).max(1))
+            .saturating_sub((std::mem::size_of::<u64>() + ENTRY_OVERHEAD_BYTES) as u64)
+            as usize;
+        let blobs = budget.region::<u64, Blob>("blobs", None);
+
+        // While a guarded child shares the base container, the root cannot free
+        // `base_bytes`, so the admission refuses atomically with zero evictions.
+        let refused = blobs.insert(1, Blob(need_base_bytes));
+        assert!(matches!(
+            refused,
+            BudgetedValue::RequestOwned {
+                cause: RefusalCause::NoCapacity,
+                ..
+            }
+        ));
+        assert_eq!(budget.eviction_count(), 0);
+        assert!(region.get(&1).is_some());
+
+        // Once the guarded child drops, the resident root is the sole owner of
+        // its base container, so reclaim credits `base_bytes` and admits.
+        drop(child_base);
+        let admitted = blobs.insert(1, Blob(need_base_bytes));
+        assert!(matches!(admitted, BudgetedValue::Retained(_)));
+        assert!(region.get(&1).is_none());
+        assert_eq!(budget.eviction_count(), 1);
     }
 }

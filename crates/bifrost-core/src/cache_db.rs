@@ -15,12 +15,14 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
 pub mod publication_lineage;
+pub mod seal_validation;
 pub mod sql_profile;
 mod staged_import;
 
 use publication_lineage::mint_publication_nonce;
 use staged_import::import_newest_older_store;
 
+use crate::path_normalization::NormalizePath;
 use sql_profile::ConnectionRole;
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -38,7 +40,7 @@ fn unsafe_no_fsync() -> bool {
 
 /// Whether this blob receives the full publication consistency checks (#6390).
 /// Tests and test-support always validate; production samples one blob in 64.
-/// The environment override is read once and shared with the SQL seal function.
+/// The environment override is read once per process.
 pub fn seal_validates(blob_id: i64) -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
     cfg!(any(test, feature = "test-support"))
@@ -47,21 +49,6 @@ pub fn seal_validates(blob_id: i64) -> bool {
                 == Some(std::ffi::OsStr::new("all"))
         })
         || blob_id % 64 == 0
-}
-
-/// Install `bifrost_seal_validates`, which the publication-state seal triggers
-/// call. Store writers register it when they open; a harness that plans
-/// production write SQL on another connection registers it the same way.
-pub fn register_seal_validation(conn: &Connection) -> rusqlite::Result<()> {
-    use rusqlite::functions::FunctionFlags;
-    conn.create_scalar_function(
-        "bifrost_seal_validates",
-        1,
-        FunctionFlags::SQLITE_UTF8
-            | FunctionFlags::SQLITE_DETERMINISTIC
-            | FunctionFlags::SQLITE_INNOCUOUS,
-        |context| Ok(seal_validates(context.get::<i64>(0)?)),
-    )
 }
 
 /// SQLite synchronous setting for cache stores; see `unsafe_no_fsync`.
@@ -86,21 +73,45 @@ pub const LEGACY_CACHE_DB_FILE_NAME: &str = "bifrost_cache.db";
 #[cfg(test)]
 const LEGACY_SEMANTIC_DB_FILE_NAME: &str = "semantic_cache.db";
 pub const LEGACY_ANALYZER_DB_FILE_NAME: &str = "analyzer_cache.db";
+/// Legacy stores removed during unified-store initialization.
+pub(crate) const LEGACY_CLEANUP_DB_FILE_NAMES: &[&str] = &[LEGACY_ANALYZER_DB_FILE_NAME];
 /// The store file and the SQLite sidecars that belong to it.
 pub const STORE_FILE_SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 pub(crate) const INITIAL_BUILD_LOCK_SUFFIX: &str = ".initial-build.lock";
 /// Sidecar whose inode serializes summary passes across processes.
 pub const SUMMARY_PASS_LOCK_SUFFIX: &str = ".summary-pass.lock";
 
+/// The holder record and its mark that `AnalyzerCacheBuildLock` keeps beside
+/// its lock. They are not lock authority, so retirement may remove them first.
+const BUILD_LOCK_HOLDER_SUFFIXES: [&str; 2] = [
+    crate::cache_gc::BUILD_LOCK_HOLDER_SUFFIX,
+    crate::cache_gc::BUILD_LOCK_HOLDER_MARK_SUFFIX,
+];
+/// Every file `AnalyzerCacheBuildLock` keeps beside its anchor, in removal
+/// order: the holder files before the lock that guards them.
+const BUILD_LOCK_SIDECAR_SUFFIXES: [&str; 3] = {
+    let [holder, holder_mark] = BUILD_LOCK_HOLDER_SUFFIXES;
+    [holder, holder_mark, INITIAL_BUILD_LOCK_SUFFIX]
+};
+/// Every lock sidecar a store owns beside its SQLite files. The summary-pass
+/// and analyzer-build locks are the store's cross-process authority: only
+/// retirement of the whole store unlinks them, after the database itself.
+const STORE_LOCK_SIDECAR_SUFFIXES: [&str; 4] = {
+    let [holder, holder_mark] = BUILD_LOCK_HOLDER_SUFFIXES;
+    [
+        holder,
+        holder_mark,
+        SUMMARY_PASS_LOCK_SUFFIX,
+        INITIAL_BUILD_LOCK_SUFFIX,
+    ]
+};
+
 // Ownership includes lock files, but SQLite copy/removal operations must keep
 // using STORE_FILE_SUFFIXES: unlinking a live lock would split its authority.
 fn open_store_file_suffixes() -> impl Iterator<Item = &'static str> {
-    STORE_FILE_SUFFIXES.into_iter().chain([
-        INITIAL_BUILD_LOCK_SUFFIX,
-        crate::cache_gc::BUILD_LOCK_HOLDER_SUFFIX,
-        crate::cache_gc::BUILD_LOCK_HOLDER_MARK_SUFFIX,
-        SUMMARY_PASS_LOCK_SUFFIX,
-    ])
+    STORE_FILE_SUFFIXES
+        .into_iter()
+        .chain(STORE_LOCK_SIDECAR_SUFFIXES)
 }
 /// Name prefix of a store copy staged for an upgrade, and of its SQLite
 /// sidecars. Nothing else in a cache directory starts with it.
@@ -113,16 +124,15 @@ const ALLOW_NETWORK_CACHE_ENV: &str = "BIFROST_ALLOW_UNSAFE_NETWORK_CACHE";
 /// The version the baseline script creates. Versions below it are gone: the
 /// migrations that produced them were folded into the baseline, so a store
 /// older than this cannot be carried forward and is refused.
-const BASELINE_MIGRATION_VERSION: i64 = 125;
-// Version 25 belonged to a rejected local relational-key experiment. Skipping
-// it prevents an old experimental v25 store from being mistaken for this
-// schema; the version sequence is intentionally monotonic, not contiguous.
-/// #2771 starts the native cache lineage from an empty store. Schema 125
-/// distinguishes nominal and receiver projection outputs on qualified routes.
-/// Once #2771 lands, this floor must not advance for compatible migrations.
-const FIRST_NATIVE_CACHE_VERSION: i64 = 125;
-const CURRENT_MIGRATION_VERSION: i64 =
-    POST_BASELINE_MIGRATIONS[POST_BASELINE_MIGRATIONS.len() - 1].version;
+const BASELINE_MIGRATION_VERSION: i64 = 589;
+/// #15587 M2b squashed the migration chain and audited codec-only enum CHECKs.
+/// M2c folds satellite tables at the pre-release cache floor; no rows are backfilled.
+/// Stores below this floor are rebuildable derived state and are discarded.
+const FIRST_NATIVE_CACHE_VERSION: i64 = 589;
+const CURRENT_MIGRATION_VERSION: i64 = match POST_BASELINE_MIGRATIONS.last() {
+    Some(migration) => migration.version,
+    None => BASELINE_MIGRATION_VERSION,
+};
 const _: () = assert!(CURRENT_MIGRATION_VERSION >= FIRST_NATIVE_CACHE_VERSION);
 pub const OPTIONAL_FACT_KIND_CPP_CLASS_TEMPLATE: i64 = 1;
 pub const OPTIONAL_FACT_KIND_RUBY_METHOD_DISPATCH_MODE: i64 = 2;
@@ -131,123 +141,31 @@ pub const OPTIONAL_FACT_KIND_SCALA_EXPORT: i64 = 4;
 pub const OPTIONAL_FACT_KIND_MATERIALIZATION_RECORD: i64 = 5;
 pub const OPTIONAL_FACT_KIND_SIGNATURE_METADATA_SIGNATURE: i64 = 6;
 const BASELINE_CACHE_STATE_VERSIONS: (i64, i64, i64) = (1, 1, 10);
-const BASELINE_SCHEMA_SQL: &str = include_str!("../migrations/cache/0125-baseline.sql");
+const BASELINE_SCHEMA_SQL: &str = include_str!("../migrations/cache/0589-baseline.sql");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CacheMigration {
     version: i64,
     sql: &'static str,
-}
-
-/// Test-only fixture for exercising the real upgrade from the last schema without
-/// configuration presence. Callers own the connection and may insert legacy rows.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn test_connection_through_262() -> Connection {
-    test_connection_through_migration(262)
-}
-
-/// A populated migration test starts with the last schema before raw derivation identities.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn test_connection_through_405() -> Connection {
-    test_connection_through_migration(405)
-}
-
-/// #12385 M2: the migration that clears the JVM external projection, so providers
-/// keyed by their input artifact SHA re-project with method bounds. Tests name it
-/// through this constant so a renumber at landing moves one line.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub const JVM_METHOD_BOUNDS_MIGRATION_VERSION: i64 = 489;
-
-/// Apply one registered migration's SQL to an open store, the step an upgrade across
-/// that migration takes. Lowering `user_version` instead would replay every later
-/// migration over a schema that already has them.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn test_apply_migration(conn: &Connection, version: i64) {
-    let migration = POST_BASELINE_MIGRATIONS
-        .iter()
-        .find(|migration| migration.version == version)
-        .expect("registered cache migration");
-    conn.execute_batch(migration.sql)
-        .expect("apply registered migration");
-}
-
-/// Real prerequisite schema for receiver-proof codec upgrade/downgrade tests.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn test_connection_through_490() -> Connection {
-    test_connection_through_migration(490)
-}
-
-/// Pre-structural-trait-impl schema for populated admission upgrade tests.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn test_connection_before_structural_trait_impls() -> Connection {
-    let previous = POST_BASELINE_MIGRATIONS
-        .iter()
-        .rfind(|migration| migration.version < 460)
-        .unwrap()
-        .version;
-    test_connection_through_migration(previous)
-}
-
-/// Registered predecessor of #12385's generic-surface migration. A store at
-/// this version holds JVM inventory rows without the generic-surface columns.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn test_pre_jvm_generic_surfaces_migration_version() -> i64 {
-    let index = POST_BASELINE_MIGRATIONS
-        .iter()
-        .position(|migration| {
-            migration
-                .sql
-                .contains("-- #12385: project external JVM generic declarations")
-        })
-        .expect("registered JVM generic-surface migration");
-    POST_BASELINE_MIGRATIONS[index - 1].version
-}
-
-/// Registered predecessor of the JVM purge, the first of step 3d's two
-/// migrations. A store at this version has the generic-surface JVM columns.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn test_pre_lookup_question_shapes_migration_version() -> i64 {
-    let index = POST_BASELINE_MIGRATIONS
-        .iter()
-        .position(|migration| {
-            migration
-                .sql
-                .contains("-- #9559 step 3d rotates the jvm-external-projection identity.")
-        })
-        .expect("registered JVM purge migration");
-    POST_BASELINE_MIGRATIONS[index - 1].version
-}
-
-/// Registered predecessor of #13317's reloadable frontier evidence migration.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn test_pre_reloadable_frontier_evidence_migration_version() -> i64 {
-    let index = POST_BASELINE_MIGRATIONS
-        .iter()
-        .position(|migration| {
-            migration
-                .sql
-                .contains("CREATE TABLE rust_content_frontiers (")
-        })
-        .expect("registered reloadable frontier evidence migration");
-    POST_BASELINE_MIGRATIONS[index - 1].version
+    foreign_key_precheck: Option<&'static [&'static str]>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_connection_through_migration(version: i64) -> Connection {
+    assert!(
+        version >= BASELINE_MIGRATION_VERSION,
+        "schema {version} is below the squashed baseline"
+    );
     disable_sqlite_memory_statistics();
     let mut conn = Connection::open_in_memory().expect("open test cache");
     configure_connection(&mut conn).expect("configure test cache");
     conn.execute_batch(BASELINE_SCHEMA_SQL)
         .expect("create baseline schema");
+    let tx = conn
+        .transaction()
+        .expect("begin fixture publication lineage");
+    mint_publication_nonce(&tx).expect("mint fixture publication lineage");
+    tx.commit().expect("commit fixture publication lineage");
     for migration in POST_BASELINE_MIGRATIONS
         .iter()
         .filter(|m| m.version <= version)
@@ -260,1465 +178,121 @@ pub fn test_connection_through_migration(version: i64) -> Connection {
     conn
 }
 
-#[cfg(any(test, feature = "test-support"))]
-type SchemaObjectSql = (String, String);
-
-#[cfg(any(test, feature = "test-support"))]
-type SchemaDefinitionsByType =
-    std::collections::BTreeMap<String, std::collections::BTreeMap<String, SchemaObjectSql>>;
-
-#[cfg(any(test, feature = "test-support"))]
-fn schema_definitions_by_type(conn: &Connection) -> Result<SchemaDefinitionsByType> {
-    let mut by_type = SchemaDefinitionsByType::new();
-    for (object_type, name, raw_sql) in raw_schema_object_definitions(conn)? {
-        let normalized = normalize_schema_sql(&raw_sql);
-        by_type
-            .entry(object_type)
-            .or_default()
-            .insert(name, (raw_sql, normalized));
-    }
-    Ok(by_type)
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn table_columns(conn: &Connection, table: &str, include_generated: bool) -> Result<Vec<String>> {
-    let sql = if include_generated {
-        "SELECT name FROM pragma_table_xinfo(?1) WHERE hidden IN (0, 2, 3) ORDER BY cid"
-    } else {
-        "SELECT name FROM pragma_table_xinfo(?1) WHERE hidden = 0 ORDER BY cid"
-    };
-    let mut statement = conn
-        .prepare(sql)
-        .map_err(|err| format!("cache DB table_xinfo error for {table}: {err}"))?;
-    statement
-        .query_map([table], |row| row.get(0))
-        .map_err(|err| format!("cache DB table_xinfo query error for {table}: {err}"))?
-        .collect::<std::result::Result<Vec<String>, _>>()
-        .map_err(|err| format!("cache DB table_xinfo row error for {table}: {err}"))
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn table_is_without_rowid(conn: &Connection, table: &str) -> Result<bool> {
-    conn.query_row(
-        "SELECT wr != 0 FROM pragma_table_list(?1) WHERE schema = 'main' AND name = ?1",
-        [table],
-        |row| row.get(0),
-    )
-    .map_err(|err| format!("cache DB table_list error for {table}: {err}"))
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn table_has_integer_primary_key(conn: &Connection, table: &str) -> Result<bool> {
-    let mut statement = conn
-        .prepare("SELECT type FROM pragma_table_xinfo(?1) WHERE pk > 0")
-        .map_err(|err| format!("cache DB table_xinfo pk error for {table}: {err}"))?;
-    let pk_types = statement
-        .query_map([table], |row| row.get::<_, String>(0))
-        .map_err(|err| format!("cache DB table_xinfo pk query error for {table}: {err}"))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|err| format!("cache DB table_xinfo pk row error for {table}: {err}"))?;
-    Ok(pk_types.len() == 1 && pk_types[0].eq_ignore_ascii_case("INTEGER"))
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn unshadowed_rowid_alias(
-    target_columns: &[String],
-    source_columns: &[String],
-) -> Option<&'static str> {
-    ["_rowid_", "rowid", "oid"].into_iter().find(|alias| {
-        !target_columns
-            .iter()
-            .chain(source_columns.iter())
-            .any(|col| col.eq_ignore_ascii_case(alias))
-    })
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn has_sqlite_sequence(conn: &Connection) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence')",
-        [],
-        |row| row.get(0),
-    )
-    .map_err(|err| format!("cache DB sqlite_sequence check error: {err}"))
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn create_table_sql_uses_autoincrement(create_table_sql: &str) -> Result<bool> {
-    let probe = Connection::open_in_memory()
-        .map_err(|err| format!("cache DB autoincrement probe open error: {err}"))?;
-    probe
-        .execute_batch(create_table_sql)
-        .map_err(|err| format!("cache DB autoincrement probe create error: {err}"))?;
-    has_sqlite_sequence(&probe)
-}
-
-#[cfg(any(test, feature = "test-support"))]
-struct RewindPragmaGuard<'a> {
-    conn: &'a mut Connection,
-    prior_foreign_keys: bool,
-    prior_legacy_alter_table: bool,
-    restored: bool,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl<'a> RewindPragmaGuard<'a> {
-    fn enter(conn: &'a mut Connection) -> Result<Self> {
-        let prior_foreign_keys: bool = conn
-            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
-            .map_err(|err| format!("read foreign_keys pragma error: {err}"))?;
-        let prior_legacy_alter_table: bool = conn
-            .pragma_query_value(None, "legacy_alter_table", |row| row.get(0))
-            .map_err(|err| format!("read legacy_alter_table pragma error: {err}"))?;
-        let guard = Self {
-            conn,
-            prior_foreign_keys,
-            prior_legacy_alter_table,
-            restored: false,
-        };
-        guard
-            .conn
-            .pragma_update(None, "foreign_keys", false)
-            .map_err(|err| format!("disable foreign_keys for schema rewind error: {err}"))?;
-        guard
-            .conn
-            .pragma_update(None, "legacy_alter_table", true)
-            .map_err(|err| format!("enable legacy_alter_table for schema rewind error: {err}"))?;
-        Ok(guard)
-    }
-
-    fn restore(mut self) -> Result<()> {
-        self.restored = true;
-        let legacy_result = self
-            .conn
-            .pragma_update(None, "legacy_alter_table", self.prior_legacy_alter_table)
-            .map_err(|err| format!("restore legacy_alter_table pragma error: {err}"));
-        let fk_result = self
-            .conn
-            .pragma_update(None, "foreign_keys", self.prior_foreign_keys)
-            .map_err(|err| format!("restore foreign_keys pragma error: {err}"));
-        legacy_result.and(fk_result)
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Drop for RewindPragmaGuard<'_> {
-    fn drop(&mut self) {
-        if !self.restored {
-            let _ =
-                self.conn
-                    .pragma_update(None, "legacy_alter_table", self.prior_legacy_alter_table);
-            let _ = self
-                .conn
-                .pragma_update(None, "foreign_keys", self.prior_foreign_keys);
-        }
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn rewind_schema_in_transaction(
-    conn: &mut Connection,
-    target_conn: &Connection,
-    target_version: i64,
-) -> Result<()> {
-    use rusqlite::OptionalExtension;
-    use std::collections::BTreeSet;
-
-    let target_defs = schema_definitions_by_type(target_conn)?;
-    let current_defs = schema_definitions_by_type(conn)?;
-    let tx = conn
-        .transaction()
-        .map_err(|err| format!("cache DB rewind transaction error: {err}"))?;
-
-    // Drop added or modified dependent objects before tables: triggers, views, indexes.
-    for (object_type, drop_keyword) in
-        [("trigger", "TRIGGER"), ("view", "VIEW"), ("index", "INDEX")]
-    {
-        if let Some(current_objects) = current_defs.get(object_type) {
-            let target_objects = target_defs.get(object_type);
-            for (name, (_, current_norm)) in current_objects {
-                let matches_target = target_objects
-                    .and_then(|map| map.get(name))
-                    .is_some_and(|(_, target_norm)| target_norm == current_norm);
-                if !matches_target {
-                    tx.execute_batch(&format!(
-                        "DROP {drop_keyword} IF EXISTS {};",
-                        quote_sqlite_identifier(name)
-                    ))
-                    .map_err(|err| {
-                        format!("cache DB rewind drop {object_type} {name} error: {err}")
-                    })?;
-                }
-            }
-        }
-    }
-
-    // Drop tables introduced after target_version.
-    if let Some(current_tables) = current_defs.get("table") {
-        let target_tables = target_defs.get("table");
-        for name in current_tables.keys() {
-            if !target_tables.is_some_and(|map| map.contains_key(name)) {
-                tx.execute_batch(&format!("DROP TABLE {};", quote_sqlite_identifier(name)))
-                    .map_err(|err| format!("cache DB rewind drop table {name} error: {err}"))?;
-            }
-        }
-    }
-
-    // Rebuild tables whose definition changed (e.g., added columns or constraint edits),
-    // preserving common ordinary target columns (copying from ordinary or generated
-    // source columns), implicit rowids when applicable, and sqlite_sequence high-water marks.
-    if let (Some(target_tables), Some(current_tables)) =
-        (target_defs.get("table"), current_defs.get("table"))
-    {
-        let route_input_intervals = "rust_package_route_input_versions";
-        let discard_route_input_witnesses = current_tables.contains_key(route_input_intervals)
-            && !target_tables.contains_key(route_input_intervals);
-        for (name, (target_raw, target_norm)) in target_tables {
-            let Some((_, current_norm)) = current_tables.get(name) else {
-                continue;
-            };
-            if current_norm == target_norm {
-                continue;
-            }
-            let target_ordinary = table_columns(target_conn, name, false)?;
-            let target_all = table_columns(target_conn, name, true)?;
-            let current_selectable = table_columns(&tx, name, true)?;
-            let current_selectable_set: BTreeSet<&str> =
-                current_selectable.iter().map(String::as_str).collect();
-            let common_columns: Vec<String> = target_ordinary
-                .into_iter()
-                .filter(|col| current_selectable_set.contains(col.as_str()))
-                .collect();
-            let implicit_rowid_alias = if !table_is_without_rowid(target_conn, name)?
-                && !table_is_without_rowid(&tx, name)?
-                && !table_has_integer_primary_key(target_conn, name)?
-            {
-                unshadowed_rowid_alias(&target_all, &current_selectable)
-            } else {
-                None
-            };
-            let saved_seq: Option<i64> = if has_sqlite_sequence(&tx)? {
-                tx.query_row(
-                    "SELECT seq FROM sqlite_sequence WHERE name = ?1",
-                    [name],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|err| format!("cache DB read sqlite_sequence error for {name}: {err}"))?
-            } else {
-                None
-            };
-            let target_uses_autoincrement =
-                saved_seq.is_some() && create_table_sql_uses_autoincrement(target_raw)?;
-
-            let temp_name = format!("__bifrost_rewind_{name}");
-            let quoted_name = quote_sqlite_identifier(name);
-            let quoted_temp = quote_sqlite_identifier(&temp_name);
-            tx.execute_batch(&format!(
-                "ALTER TABLE {quoted_name} RENAME TO {quoted_temp};"
-            ))
-            .map_err(|err| format!("cache DB rewind rename table {name} error: {err}"))?;
-            tx.execute_batch(target_raw)
-                .map_err(|err| format!("cache DB rewind recreate table {name} error: {err}"))?;
-
-            let mut col_exprs: Vec<String> = Vec::new();
-            if let Some(rowid_alias) = implicit_rowid_alias {
-                col_exprs.push(rowid_alias.to_string());
-            }
-            col_exprs.extend(
-                common_columns
-                    .iter()
-                    .map(|col| quote_sqlite_identifier(col)),
-            );
-            // Independent route input intervals have no legacy route_set_id.
-            // Their witnesses are disposable and the older writer rebuilds them.
-            let discard_rows = discard_route_input_witnesses
-                && matches!(
-                    name.as_str(),
-                    "rust_package_route_input_reads"
-                        | "rust_package_route_source_inputs"
-                        | "rust_package_route_unit_inputs"
-                );
-            if !discard_rows && !col_exprs.is_empty() {
-                let cols_csv = col_exprs.join(", ");
-                tx.execute_batch(&format!(
-                    "INSERT INTO {quoted_name} ({cols_csv}) SELECT {cols_csv} FROM {quoted_temp};"
-                ))
-                .map_err(|err| format!("cache DB rewind copy table {name} error: {err}"))?;
-            }
-
-            if target_uses_autoincrement && let Some(saved_seq) = saved_seq {
-                let current_seq: Option<i64> = tx
-                    .query_row(
-                        "SELECT seq FROM sqlite_sequence WHERE name = ?1",
-                        [name],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|err| {
-                        format!("cache DB read rebuilt sqlite_sequence error for {name}: {err}")
-                    })?;
-                match current_seq {
-                    Some(current) => {
-                        tx.execute(
-                            "UPDATE sqlite_sequence SET seq = ?1 WHERE name = ?2",
-                            rusqlite::params![saved_seq.max(current), name],
-                        )
-                        .map_err(|err| {
-                            format!("cache DB update sqlite_sequence error for {name}: {err}")
-                        })?;
-                    }
-                    None => {
-                        tx.execute(
-                            "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
-                            rusqlite::params![name, saved_seq],
-                        )
-                        .map_err(|err| {
-                            format!("cache DB insert sqlite_sequence error for {name}: {err}")
-                        })?;
-                    }
-                }
-            }
-
-            tx.execute_batch(&format!("DROP TABLE {quoted_temp};"))
-                .map_err(|err| {
-                    format!("cache DB rewind drop temp table {temp_name} error: {err}")
-                })?;
-        }
-    }
-
-    // Recreate tables that existed at target_version and were later dropped.
-    if let Some(target_tables) = target_defs.get("table") {
-        let current_tables = current_defs.get("table");
-        for (name, (target_raw, _)) in target_tables {
-            if !current_tables.is_some_and(|map| map.contains_key(name)) {
-                tx.execute_batch(target_raw)
-                    .map_err(|err| format!("cache DB rewind create table {name} error: {err}"))?;
-            }
-        }
-    }
-
-    // Recreate any missing indexes, views, and triggers from target_version (including
-    // those dropped when their owning table was rebuilt).
-    let after_tables = schema_definitions_by_type(&tx)?;
-    for object_type in ["index", "view", "trigger"] {
-        if let Some(target_objects) = target_defs.get(object_type) {
-            let existing_objects = after_tables.get(object_type);
-            for (name, (target_raw, _)) in target_objects {
-                if !existing_objects.is_some_and(|map| map.contains_key(name)) {
-                    tx.execute_batch(target_raw).map_err(|err| {
-                        format!("cache DB rewind create {object_type} {name} error: {err}")
-                    })?;
-                }
-            }
-        }
-    }
-
-    tx.pragma_update(None, "user_version", target_version)
-        .map_err(|err| format!("cache DB rewind set user_version error: {err}"))?;
-    tx.commit()
-        .map_err(|err| format!("cache DB rewind commit error: {err}"))
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn rewind_schema_to_reference(
-    conn: &mut Connection,
-    target_conn: &Connection,
-    target_version: i64,
-) {
-    assert!(
-        conn.is_autocommit(),
-        "test_rewind_schema_to_migration requires an autocommit connection (no active transaction)"
-    );
-    let current_version =
-        cache_migration_version(conn).expect("read current cache DB user_version");
-    assert!(
-        current_version >= target_version,
-        "cannot rewind cache DB from version {current_version} to newer version {target_version}"
-    );
-
-    let guard = RewindPragmaGuard::enter(conn).expect("configure pragmas for schema rewind");
-    let rewind_result = rewind_schema_in_transaction(guard.conn, target_conn, target_version);
-    guard
-        .restore()
-        .expect("restore pragmas after schema rewind");
-
-    rewind_result.expect("rewind cache DB schema to target migration");
-    assert_eq!(
-        cache_migration_version(conn).expect("read rewound cache DB user_version"),
-        target_version
-    );
-    assert_eq!(
-        schema_object_definitions(conn).expect("read rewound cache DB schema"),
-        schema_object_definitions(target_conn).expect("read target cache DB schema"),
-        "rewound cache DB schema must match migration {target_version}"
-    );
-}
-
-/// Rewind an open cache DB's schema back to registered migration `target_version`,
-/// preserving rows in tables that existed at `target_version`.
+/// Install current production tables (including their explicit indexes) or named
+/// schema objects into a reduced fixture whose parent tables are already present.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn test_rewind_schema_to_migration(conn: &mut Connection, target_version: i64) {
-    assert!(
-        target_version == BASELINE_MIGRATION_VERSION
-            || POST_BASELINE_MIGRATIONS
-                .iter()
-                .any(|migration| migration.version == target_version),
-        "cache DB rewind target version {target_version} is not a registered migration"
-    );
-    let target_conn = test_connection_through_migration(target_version);
-    rewind_schema_to_reference(conn, &target_conn, target_version);
-}
-
-/// Exercise registered forward SQL with FK enforcement still enabled, unlike normal upgrades.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn test_migrate_with_foreign_keys_enabled(conn: &mut Connection) {
-    assert!(
-        conn.pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
+pub fn test_install_schema_objects(conn: &Connection, names: &[&str]) {
+    let current = Connection::open_in_memory().unwrap();
+    current.execute_batch(CURRENT_FRESH_SCHEMA_SQL).unwrap();
+    for name in names {
+        let mut statement = current.prepare(
+            "SELECT sql FROM sqlite_schema WHERE (name=?1 OR (tbl_name=?1 AND type='index')) AND sql IS NOT NULL ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, name"
+        ).unwrap();
+        let definitions = statement
+            .query_map([name], |row| row.get::<_, String>(0))
             .unwrap()
-    );
-    assert!(matches!(
-        migrate_locked(conn, false).expect("upgrade with foreign keys enabled"),
-        LockedMigrationOutcome::Complete
-    ));
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(!definitions.is_empty(), "unknown schema object {name}");
+        for sql in definitions {
+            conn.execute_batch(&sql).unwrap();
+        }
+    }
 }
 
-/// Forward migrations after the schema 125 import floor. Reader-breaking
+// Rows must satisfy their old references before this migration removes them.
+const RESOLUTION_FK_PRECHECK_TABLES: &[&str] = &[
+    "python_binding_guards",
+    "python_binding_imports",
+    "python_binding_predicates",
+    "python_member_operations",
+    "python_member_sites",
+    "python_module_registry_writes",
+    "resolution_binary_operations",
+    "resolution_binding_directives",
+    "resolution_binding_events",
+    "resolution_binding_observations",
+    "resolution_binding_scopes",
+    "resolution_binding_slots",
+    "resolution_call_arguments",
+    "resolution_callable_parameter_semantics",
+    "resolution_closure_literals",
+    "resolution_closure_members",
+    "resolution_compilation_imports",
+    "resolution_declared_type_arguments",
+    "resolution_extension_receivers",
+    "resolution_function_shape_parameters",
+    "resolution_function_shapes",
+    "resolution_generic_formal_defaults",
+    "resolution_generic_formals",
+    "resolution_generic_type_alias_parameters",
+    "resolution_go_package_imports",
+    "resolution_invocation_roles",
+    "resolution_jvm_alias_owner_segments",
+    "resolution_jvm_aliases",
+    "resolution_macro_type_candidates",
+    "resolution_macro_type_elements",
+    "resolution_member_owner_properties",
+    "resolution_named_argument_labels",
+    "resolution_package_members",
+    "resolution_package_object_exports",
+    "resolution_package_references",
+    "resolution_package_route_segments",
+    "resolution_package_routes",
+    "resolution_reference_execution_contexts",
+    "resolution_reference_package_contexts",
+    "resolution_singleton_relations",
+    "resolution_type_arguments",
+    "resolution_type_components",
+    "resolution_type_productions",
+    "resolution_underlying_types",
+];
+
+/// Forward migrations after the squashed cache import floor. Reader-breaking
 /// additions are fenced by versioned store files and the user_version check.
+#[rustfmt::skip]
 const POST_BASELINE_MIGRATIONS: &[CacheMigration] = &[
     CacheMigration {
-        version: 126,
-        sql: include_str!("../migrations/cache/0126-policy-evaluation-per-policy.sql"),
+        version: 592,
+        sql: include_str!("../migrations/cache/0592-drop-last-grandfathered-triggers.sql"),
+        foreign_key_precheck: None,
     },
     CacheMigration {
-        version: 127,
-        sql: include_str!("../migrations/cache/0127-source-seal-validation-in-writer.sql"),
+        version: 593,
+        sql: include_str!("../migrations/cache/0593-drop-resolution-intra-blob-fks.sql"),
+        foreign_key_precheck: Some(RESOLUTION_FK_PRECHECK_TABLES),
     },
     CacheMigration {
-        version: 128,
-        sql: include_str!("../migrations/cache/0128-structural-facts-jsonb.sql"),
+        version: 594,
+        sql: include_str!("../migrations/cache/0594-java-sealed-class.sql"),
+        foreign_key_precheck: None,
     },
     CacheMigration {
-        version: 129,
-        sql: include_str!("../migrations/cache/0129-native-go-context.sql"),
+        version: 595,
+        sql: include_str!("../migrations/cache/0595-semantic-pack-active-generation.sql"),
+        foreign_key_precheck: None,
     },
     CacheMigration {
-        version: 130,
-        sql: include_str!("../migrations/cache/0130-native-jvm-context.sql"),
+        version: 596,
+        sql: include_str!("../migrations/cache/0596-rust-roster-epochs-and-summary-attempts.sql"),
+        foreign_key_precheck: None,
     },
+    // COMPATIBLE (#17487): NULL means the module state was not recorded.
     CacheMigration {
-        version: 131,
-        sql: include_str!("../migrations/cache/0131-native-binding-admission.sql"),
+        version: 597,
+        sql: include_str!("../migrations/cache/0597-rust-module-implicit-prelude.sql"),
+        foreign_key_precheck: None,
     },
     CacheMigration {
-        version: 132,
-        sql: include_str!("../migrations/cache/0132-native-pointer-transfers.sql"),
+        version: 598,
+        sql: include_str!("../migrations/cache/0598-module-member-mutation-facts.sql"),
+        foreign_key_precheck: None,
     },
     CacheMigration {
-        version: 133,
-        sql: include_str!("../migrations/cache/0133-native-address-operands.sql"),
-    },
-    CacheMigration {
-        version: 134,
-        sql: include_str!("../migrations/cache/0134-native-go-membership-digest.sql"),
-    },
-    CacheMigration {
-        version: 135,
-        sql: include_str!("../migrations/cache/0135-go-external-package-provenance.sql"),
-    },
-    CacheMigration {
-        version: 136,
-        sql: include_str!("../migrations/cache/0136-native-type-components.sql"),
-    },
-    CacheMigration {
-        version: 137,
-        sql: include_str!("../migrations/cache/0137-go-source-package-authority.sql"),
-    },
-    CacheMigration {
-        version: 138,
-        sql: include_str!("../migrations/cache/0138-python-runtime-providers.sql"),
-    },
-    CacheMigration {
-        version: 139,
-        sql: include_str!("../migrations/cache/0139-native-declared-type-arguments.sql"),
-    },
-    CacheMigration {
-        version: 140,
-        sql: include_str!("../migrations/cache/0140-dependency-file-evidence.sql"),
-    },
-    CacheMigration {
-        version: 141,
-        sql: include_str!("../migrations/cache/0141-native-type-argument-fk-index.sql"),
-    },
-    CacheMigration {
-        version: 142,
-        sql: include_str!("../migrations/cache/0142-policy-unit-content-identity.sql"),
-    },
-    CacheMigration {
-        version: 143,
-        sql: include_str!("../migrations/cache/0143-parse-completeness.sql"),
-    },
-    CacheMigration {
-        version: 144,
-        sql: include_str!("../migrations/cache/0144-structural-recovered-regions.sql"),
-    },
-    CacheMigration {
-        version: 145,
-        sql: include_str!("../migrations/cache/0145-native-declared-type-arguments.sql"),
-    },
-    CacheMigration {
-        version: 146,
-        sql: include_str!("../migrations/cache/0146-native-kotlin-jvm-facts.sql"),
-    },
-    CacheMigration {
-        version: 147,
-        sql: include_str!("../migrations/cache/0147-resolved-file-import-edges.sql"),
-    },
-    CacheMigration {
-        version: 148,
-        sql: include_str!("../migrations/cache/0148-incremental-file-import-edges.sql"),
-    },
-    CacheMigration {
-        version: 149,
-        sql: include_str!("../migrations/cache/0149-structured-import-candidate-dependencies.sql"),
-    },
-    CacheMigration {
-        version: 150,
-        sql: include_str!("../migrations/cache/0150-import-ordinal-edge-facts.sql"),
-    },
-    CacheMigration {
-        version: 151,
-        sql: include_str!("../migrations/cache/0151-name-granular-import-dependencies.sql"),
-    },
-    CacheMigration {
-        version: 152,
-        sql: include_str!("../migrations/cache/0152-import-edge-pair-reconciliation.sql"),
-    },
-    CacheMigration {
-        version: 153,
-        sql: include_str!("../migrations/cache/0153-rust-import-input-digests.sql"),
-    },
-    CacheMigration {
-        version: 154,
-        sql: include_str!("../migrations/cache/0154-cpp-base-access.sql"),
-    },
-    CacheMigration {
-        version: 155,
-        sql: include_str!("../migrations/cache/0155-rust-crate-member-paths.sql"),
-    },
-    CacheMigration {
-        version: 156,
-        sql: include_str!("../migrations/cache/0156-target-scoped-rust-gap-candidates.sql"),
-    },
-    CacheMigration {
-        version: 157,
-        sql: include_str!("../migrations/cache/0157-resolution-unit-summaries.sql"),
-    },
-    CacheMigration {
-        version: 158,
-        sql: include_str!("../migrations/cache/0158-rust-module-self-imports.sql"),
-    },
-    CacheMigration {
-        version: 159,
-        sql: include_str!("../migrations/cache/0159-rust-generated-attribute-surfaces.sql"),
-    },
-    CacheMigration {
-        version: 160,
-        sql: include_str!("../migrations/cache/0160-kotlin-package-reference-choice.sql"),
-    },
-    CacheMigration {
-        version: 161,
-        sql: include_str!("../migrations/cache/0161-shared-package-reference-token.sql"),
-    },
-    CacheMigration {
-        version: 162,
-        sql: include_str!("../migrations/cache/0162-generic-formal-positions.sql"),
-    },
-    CacheMigration {
-        version: 163,
-        sql: include_str!("../migrations/cache/0163-kotlin-scala-named-argument-labels.sql"),
-    },
-    CacheMigration {
-        version: 164,
-        sql: include_str!("../migrations/cache/0164-php-include-path-kinds.sql"),
-    },
-    CacheMigration {
-        version: 165,
-        sql: include_str!("../migrations/cache/0165-semantic-ir-rows.sql"),
-    },
-    CacheMigration {
-        version: 166,
-        sql: include_str!("../migrations/cache/0166-rust-reason-owner-source-site-index.sql"),
-    },
-    CacheMigration {
-        version: 167,
-        sql: include_str!("../migrations/cache/0167-semantic-ir-partial-flows.sql"),
-    },
-    CacheMigration {
-        version: 168,
-        sql: include_str!("../migrations/cache/0168-rust-derive-helper-attributes.sql"),
-    },
-    CacheMigration {
-        version: 169,
-        sql: include_str!("../migrations/cache/0169-go-rename-import-declaration-range.sql"),
-    },
-    CacheMigration {
-        version: 170,
-        sql: include_str!("../migrations/cache/0170-go-package-unit-key.sql"),
-    },
-    CacheMigration {
-        version: 171,
-        sql: include_str!(
-            "../migrations/cache/0171-semantic-ir-partial-flow-crossed-calls-and-relation-proof.sql"
-        ),
-    },
-    CacheMigration {
-        version: 172,
-        sql: include_str!("../migrations/cache/0172-root-import-activation-ordinal.sql"),
-    },
-    CacheMigration {
-        version: 173,
-        sql: include_str!("../migrations/cache/0173-rust-unit-summary-rows.sql"),
-    },
-    CacheMigration {
-        version: 174,
-        sql: include_str!("../migrations/cache/0174-jvm-external-owner-inventory.sql"),
-    },
-    CacheMigration {
-        version: 175,
-        sql: include_str!("../migrations/cache/0175-contextual-callable-parameter-lists.sql"),
-    },
-    CacheMigration {
-        version: 176,
-        sql: include_str!("../migrations/cache/0176-policy-evaluation-completion-labels.sql"),
-    },
-    CacheMigration {
-        version: 177,
-        sql: include_str!("../migrations/cache/0177-resolution-member-owner-name.sql"),
-    },
-    CacheMigration {
-        version: 178,
-        sql: include_str!("../migrations/cache/0178-semantic-ir-residual-conversion.sql"),
-    },
-    CacheMigration {
-        version: 179,
-        sql: include_str!("../migrations/cache/0179-generic-formal-defaults.sql"),
-    },
-    CacheMigration {
-        version: 180,
-        sql: include_str!("../migrations/cache/0180-executable-scope-owners.sql"),
-    },
-    CacheMigration {
-        version: 181,
-        sql: include_str!("../migrations/cache/0181-type-constructor-productions.sql"),
-    },
-    CacheMigration {
-        version: 182,
-        sql: include_str!("../migrations/cache/0182-summary-profile-validity.sql"),
-    },
-    CacheMigration {
-        version: 183,
-        sql: include_str!("../migrations/cache/0183-go-struct-field-tags.sql"),
-    },
-    CacheMigration {
-        version: 184,
-        sql: include_str!("../migrations/cache/0184-rust-macro-input-cfg.sql"),
-    },
-    CacheMigration {
-        version: 185,
-        sql: include_str!("../migrations/cache/0185-static-type-object-transfers.sql"),
-    },
-    CacheMigration {
-        version: 186,
-        sql: include_str!("../migrations/cache/0186-jvm-alias-member-index.sql"),
-    },
-    CacheMigration {
-        version: 187,
-        sql: include_str!("../migrations/cache/0187-rust-crate-public-module-reachability.sql"),
-    },
-    CacheMigration {
-        version: 188,
-        sql: include_str!("../migrations/cache/0188-declaration-access-boundaries.sql"),
-    },
-    CacheMigration {
-        version: 189,
-        sql: include_str!("../migrations/cache/0189-root-import-publication.sql"),
-    },
-    CacheMigration {
-        version: 190,
-        sql: include_str!("../migrations/cache/0190-shared-summary-placements.sql"),
-    },
-    CacheMigration {
-        version: 191,
-        sql: include_str!("../migrations/cache/0191-policy-semantic-replay-jsonb.sql"),
-    },
-    CacheMigration {
-        version: 192,
-        sql: include_str!("../migrations/cache/0192-rust-macro-input-name.sql"),
-    },
-    CacheMigration {
-        version: 193,
-        sql: include_str!("../migrations/cache/0193-class-set-owner-storage-identity.sql"),
-    },
-    CacheMigration {
-        version: 194,
-        sql: include_str!("../migrations/cache/0194-rust-canonical-binding-targets.sql"),
-    },
-    CacheMigration {
-        version: 195,
-        sql: include_str!("../migrations/cache/0195-rust-binding-authority.sql"),
-    },
-    CacheMigration {
-        version: 196,
-        sql: include_str!("../migrations/cache/0196-python-environment-summaries.sql"),
-    },
-    CacheMigration {
-        version: 197,
-        sql: include_str!("../migrations/cache/0197-rust-expanding-attribute-contexts.sql"),
-    },
-    CacheMigration {
-        version: 198,
-        sql: include_str!("../migrations/cache/0198-jvm-package-private-visibility.sql"),
-    },
-    CacheMigration {
-        version: 199,
-        sql: include_str!("../migrations/cache/0199-temporal-binding-inputs.sql"),
-    },
-    CacheMigration {
-        version: 200,
-        sql: include_str!("../migrations/cache/0200-python-reverse-inputs.sql"),
-    },
-    CacheMigration {
-        version: 201,
-        sql: include_str!("../migrations/cache/0201-python-member-inputs.sql"),
-    },
-    CacheMigration {
-        version: 202,
-        sql: include_str!("../migrations/cache/0202-python-member-operations.sql"),
-    },
-    CacheMigration {
-        version: 203,
-        sql: include_str!("../migrations/cache/0203-csharp-compilation-membership.sql"),
-    },
-    CacheMigration {
-        version: 204,
-        sql: include_str!("../migrations/cache/0204-rust-inherent-impl-subjects.sql"),
-    },
-    CacheMigration {
-        version: 205,
-        sql: include_str!("../migrations/cache/0205-shared-package-member-names.sql"),
-    },
-    CacheMigration {
-        version: 206,
-        sql: include_str!("../migrations/cache/0206-go-domain-contexts.sql"),
-    },
-    CacheMigration {
-        version: 207,
-        sql: include_str!("../migrations/cache/0207-native-visibility-definition-kinds.sql"),
-    },
-    CacheMigration {
-        version: 208,
-        sql: include_str!("../migrations/cache/0208-workspace-source-refusals.sql"),
-    },
-    CacheMigration {
-        version: 209,
-        sql: include_str!("../migrations/cache/0209-python-environment-source-inputs.sql"),
-    },
-    CacheMigration {
-        version: 210,
-        sql: include_str!("../migrations/cache/0210-cpp-namespace-aliases.sql"),
-    },
-    CacheMigration {
-        version: 211,
-        sql: include_str!("../migrations/cache/0211-procedure-dispatch-site-ordinal.sql"),
-    },
-    CacheMigration {
-        version: 212,
-        sql: include_str!("../migrations/cache/0212-declaration-read-identity.sql"),
-    },
-    CacheMigration {
-        version: 213,
-        sql: include_str!("../migrations/cache/0213-drop-redundant-reverse-gap-site-index.sql"),
-    },
-    CacheMigration {
-        version: 215,
-        sql: include_str!("../migrations/cache/0215-sample-seal-validation.sql"),
-    },
-    CacheMigration {
-        version: 216,
-        sql: include_str!("../migrations/cache/0216-rust-unresolved-impl-half-declarations.sql"),
-    },
-    CacheMigration {
-        version: 217,
-        sql: include_str!("../migrations/cache/0217-csharp-compilation-metadata.sql"),
-    },
-    CacheMigration {
-        version: 218,
-        sql: include_str!("../migrations/cache/0218-policy-unit-snapshots.sql"),
-    },
-    CacheMigration {
-        version: 219,
-        sql: include_str!("../migrations/cache/0219-deferred-member-selection.sql"),
-    },
-    CacheMigration {
-        version: 220,
-        sql: include_str!("../migrations/cache/0220-workspace-fact-reads.sql"),
-    },
-    CacheMigration {
-        version: 221,
-        sql: include_str!("../migrations/cache/0221-compilation-imports.sql"),
-    },
-    CacheMigration {
-        version: 222,
-        sql: include_str!("../migrations/cache/0222-field-slot-exact-result-sources.sql"),
-    },
-    CacheMigration {
-        version: 223,
-        sql: include_str!("../migrations/cache/0223-overload-discriminator.sql"),
-    },
-    CacheMigration {
-        version: 224,
-        sql: include_str!("../migrations/cache/0224-csharp-compilation-symbols.sql"),
-    },
-    CacheMigration {
-        version: 225,
-        sql: include_str!("../migrations/cache/0225-blob-parse-variant.sql"),
-    },
-    CacheMigration {
-        version: 226,
-        sql: include_str!("../migrations/cache/0226-csharp-compilation-using-extent.sql"),
-    },
-    CacheMigration {
-        version: 227,
-        sql: include_str!("../migrations/cache/0227-csharp-open-membership.sql"),
-    },
-    CacheMigration {
-        version: 228,
-        sql: include_str!("../migrations/cache/0228-csharp-file-version-decisions.sql"),
-    },
-    CacheMigration {
-        version: 229,
-        sql: include_str!("../migrations/cache/0229-csharp-undecided-chains.sql"),
-    },
-    CacheMigration {
-        version: 231,
-        sql: include_str!("../migrations/cache/0231-policy-evaluation-replay-evidence.sql"),
-    },
-    CacheMigration {
-        version: 233,
-        sql: include_str!("../migrations/cache/0233-policy-unit-typed-partition.sql"),
-    },
-    CacheMigration {
-        version: 236,
-        sql: include_str!("../migrations/cache/0236-policy-unit-prefix-product.sql"),
-    },
-    CacheMigration {
-        version: 240,
-        sql: include_str!("../migrations/cache/0240-policy-unit-output-product.sql"),
-    },
-    // #9177 extends the declaration question family without retiring old keys.
-    CacheMigration {
-        version: 243,
-        sql: include_str!("../migrations/cache/0243-declaration-candidates.sql"),
-    },
-    CacheMigration {
-        version: 250,
-        sql: include_str!("../migrations/cache/0250-resolution-reference-package-contexts.sql"),
-    },
-    CacheMigration {
-        version: 252,
-        sql: include_str!("../migrations/cache/0252-rust-copy-absence-census.sql"),
-    },
-    CacheMigration {
-        version: 256,
-        sql: include_str!("../migrations/cache/0256-directional-channel-components.sql"),
-    },
-    CacheMigration {
-        version: 260,
-        sql: include_str!("../migrations/cache/0260-python-import-module-operands.sql"),
-    },
-    CacheMigration {
-        version: 261,
-        sql: include_str!("../migrations/cache/0261-python-module-registry-writes.sql"),
-    },
-    CacheMigration {
-        version: 262,
-        sql: include_str!("../migrations/cache/0262-python-source-root-spellings.sql"),
-    },
-    CacheMigration {
-        version: 264,
-        sql: include_str!("../migrations/cache/0264-candidate-fq-publication-witness.sql"),
-    },
-    // #8870: Java reference execution contexts are part of resolution bundles.
-    CacheMigration {
-        version: 269,
-        sql: include_str!("../migrations/cache/0269-java-reference-execution-contexts.sql"),
-    },
-    CacheMigration {
-        version: 273,
-        sql: include_str!("../migrations/cache/0273-structural-role-coverage.sql"),
-    },
-    CacheMigration {
-        version: 274,
-        sql: include_str!("../migrations/cache/0274-member-type-coverage.sql"),
-    },
-    // #9002 publishes each reference's root prefix on its site row.
-    CacheMigration {
-        version: 275,
-        sql: include_str!("../migrations/cache/0275-resolution-site-prefix.sql"),
-    },
-    CacheMigration {
-        version: 276,
-        sql: include_str!("../migrations/cache/0276-configuration-input-presence.sql"),
-    },
-    CacheMigration {
-        version: 277,
-        sql: include_str!("../migrations/cache/0277-semantic-ir-footprint-coverage.sql"),
-    },
-    CacheMigration {
-        version: 278,
-        sql: include_str!("../migrations/cache/0278-semantic-ir-call-control-coverage.sql"),
-    },
-    CacheMigration {
-        version: 279,
-        sql: include_str!("../migrations/cache/0279-semantic-ir-publication-row-digest.sql"),
-    },
-    // #9559: sealed provider-publication certificates for the JVM external
-    // inventory.
-    CacheMigration {
-        version: 280,
-        sql: include_str!("../migrations/cache/0280-jvm-external-provider-publications.sql"),
-    },
-    CacheMigration {
-        version: 281,
-        sql: include_str!("../migrations/cache/0281-rust-route-question-lookups.sql"),
-    },
-    CacheMigration {
-        version: 282,
-        sql: include_str!("../migrations/cache/0282-resolution-identity-recipe-generation.sql"),
-    },
-    CacheMigration {
-        version: 283,
-        sql: include_str!("../migrations/cache/0283-csharp-compilation-open-reasons.sql"),
-    },
-    CacheMigration {
-        version: 284,
-        sql: include_str!("../migrations/cache/0284-rust-crate-inactive-placements.sql"),
-    },
-    CacheMigration {
-        version: 285,
-        sql: include_str!("../migrations/cache/0285-structural-role-name-inventory.sql"),
-    },
-    CacheMigration {
-        version: 286,
-        sql: include_str!("../migrations/cache/0286-g3-guarded-pattern-projections.sql"),
-    },
-    // Compatible: additive rows and columns; versioned filenames exclude mixed-version writers.
-    CacheMigration {
-        version: 290,
-        sql: include_str!("../migrations/cache/0290-semantic-ir-static-type-classes.sql"),
-    },
-    // Compatible: only adds the crate derivation's reverse path-probe table.
-    CacheMigration {
-        version: 291,
-        sql: include_str!("../migrations/cache/0291-rust-crate-path-probes.sql"),
-    },
-    // Compatible: nullable inventory columns read as unknown; versioned filenames exclude
-    // mixed-version writers.
-    CacheMigration {
-        version: 292,
-        sql: include_str!("../migrations/cache/0292-definition-index-inventory.sql"),
-    },
-    // Compatible: preserves compilation IDs and child rows in version-suffixed stores.
-    CacheMigration {
-        version: 295,
-        sql: include_str!("../migrations/cache/0295-csharp-compilation-instances.sql"),
-    },
-    // Compatible: preserves all existing general-ledger rows and IDs.
-    CacheMigration {
-        version: 299,
-        sql: include_str!("../migrations/cache/0299-rust-inventory-name-reads.sql"),
-    },
-    // Compatible upgrade: extern alias facts preserve all existing rows and IDs.
-    CacheMigration {
-        version: 302,
-        sql: include_str!("../migrations/cache/0302-extern-alias-facts.sql"),
-    },
-    // Compatible: preserves existing symbol environments with an empty open set.
-    CacheMigration {
-        version: 303,
-        sql: include_str!("../migrations/cache/0303-csharp-named-open-symbols.sql"),
-    },
-    // Compatible: indexes only; no rows or answer meanings change (#11173).
-    CacheMigration {
-        version: 311,
-        sql: include_str!("../migrations/cache/0311-rust-unit-summary-context-lookups.sql"),
-    },
-    // Compatible: separate guarded rows leave all existing publications unchanged.
-    CacheMigration {
-        version: 314,
-        sql: include_str!("../migrations/cache/0314-candidate-macro-semantic-ir.sql"),
-    },
-    // Rebuilds derived JVM inventories; source declaration facts remain intact.
-    CacheMigration {
-        version: 315,
-        sql: include_str!("../migrations/cache/0315-jvm-external-member-abstract.sql"),
-    },
-    // Compatible: per-file surface products do not change sealed fact rows.
-    CacheMigration {
-        version: 316,
-        sql: include_str!("../migrations/cache/0316-surface-relations.sql"),
-    },
-    CacheMigration {
-        version: 323,
-        sql: include_str!("../migrations/cache/0323-rust-summary-representations.sql"),
-    },
-    CacheMigration {
-        version: 324,
-        sql: include_str!("../migrations/cache/0324-csharp-compound-visibility.sql"),
-    },
-    CacheMigration {
-        version: 325,
-        sql: include_str!("../migrations/cache/0325-csharp-friend-attributes.sql"),
-    },
-    // #11183 M2: purges every unit summary (all are re-derived under new
-    // derivation versions) and rebuilds the shared summary tables on surface
-    // coordinates, without dense per-file coordinates.
-    CacheMigration {
-        version: 334,
-        sql: include_str!("../migrations/cache/0334-unit-summary-surface-coordinates.sql"),
-    },
-    CacheMigration {
-        version: 338,
-        sql: include_str!("../migrations/cache/0338-cleanup-chains.sql"),
-    },
-    // Compatible: the four Rust binding-authority summary tables have no writer or reader
-    // before this migration (empty, unread by any build); they are recreated with dense
-    // child coordinates and name-form foreign references (#11173 M2b).
-    CacheMigration {
-        version: 345,
-        sql: include_str!("../migrations/cache/0345-rust-binding-authority-dense-children.sql"),
-    },
-    // Compatible: adds a lookup digest equal to the existing summary digest and an
-    // empty consumed-unit relation, so every existing summary stays reusable
-    // (#11173).
-    CacheMigration {
-        version: 346,
-        sql: include_str!("../migrations/cache/0346-unit-summary-consumed-units.sql"),
-    },
-    // Compatible: the topology column subject_rank was never filled or read by any build, and
-    // the two inherent-impl summary tables have no writer or reader before this migration
-    // (empty, unread by any build); they are recreated with dense child coordinates and the
-    // name-form subject (#11173 M2b slice 3).
-    CacheMigration {
-        version: 361,
-        sql: include_str!("../migrations/cache/0361-rust-inherent-impl-name-form.sql"),
-    },
-    // #11482: the selection-authority reads each aggregate evaluation consumed.
-    CacheMigration {
-        version: 369,
-        sql: include_str!("../migrations/cache/0369-policy-evaluation-selection-reads.sql"),
-    },
-    // Compatible: recreates two derived Rust summary tables without the coordinates of
-    // another unit's rows (a foreign `mod` declaration id, a foreign route counter); the
-    // Rust derivation version moves with it, so every summary is derived again (#11173).
-    CacheMigration {
-        version: 379,
-        sql: include_str!("../migrations/cache/0379-rust-summary-foreign-name-form.sql"),
-    },
-    // Compatible: adds two nullable member columns. Older binaries insert member
-    // rows without a column list, but versioned filenames exclude mixed-version
-    // writers, so none writes to a migrated store. Imported rows read NULL, which
-    // never matches the liveness check, so their summaries re-derive (#11183
-    // M2-key: Go/Python members record the consumed input, a surface fingerprint
-    // or no-facts OID, so liveness can compare it with the selected blob's input).
-    CacheMigration {
-        version: 382,
-        sql: include_str!("../migrations/cache/0382-unit-summary-member-inputs.sql"),
-    },
-    // Compatible: adds nullable columns to two derived Rust topology tables, naming the
-    // item that declares each end of a trait impl; the Rust crate derivation version moves
-    // with it, so every topology is derived again with them filled (#11173).
-    CacheMigration {
-        version: 396,
-        sql: include_str!("../migrations/cache/0396-rust-trait-impl-declaring-names.sql"),
-    },
-    // Compatible: versioned store files exclude mixed-version writers. Rebuild
-    // the parent without cascading child rows; legacy question columns stay empty.
-    CacheMigration {
-        version: 402,
-        sql: include_str!("../migrations/cache/0402-policy-unit-operands.sql"),
-    },
-    // #11607: the view an evaluation's selection reads were taken over, and the
-    // tree part of a JVM dependency selection.
-    CacheMigration {
-        version: 404,
-        sql: include_str!("../migrations/cache/0404-evaluation-selection-tree-part.sql"),
-    },
-    // Compatible: a nullable source-fact column. Existing rows read NULL, which
-    // leaves their derive surfaces open until the bumped Rust source-facts
-    // version republishes them.
-    CacheMigration {
-        version: 405,
-        sql: include_str!("../migrations/cache/0405-rust-builtin-derives.sql"),
-    },
-    CacheMigration {
-        version: 409,
-        sql: include_str!("../migrations/cache/0409-cleanup-owner-gap-subject.sql"),
-    },
-    // #11251: source-anchored candidate records (anchor, base call, realization).
-    CacheMigration {
-        version: 410,
-        sql: include_str!("../migrations/cache/0410-candidate-macro-records.sql"),
-    },
-    // #11535: independent publication lineages for newly created stores.
-    CacheMigration {
-        version: 411,
-        sql: include_str!("../migrations/cache/0411-store-publication-lineage.sql"),
-    },
-    CacheMigration {
-        version: 414,
-        sql: include_str!("../migrations/cache/0414-rust-unresolved-impl-reasons.sql"),
-    },
-    // COMPATIBLE: index-only; older readers are unaffected and SQLite maintains
-    // the index for rows written by an older daemon. Working number: 0418.
-    CacheMigration {
-        version: 418,
-        sql: include_str!("../migrations/cache/0418-python-member-any-writes.sql"),
-    },
-    // Compatible: discard derived certificates and their descendants before changing
-    // equality-only versions to raw lever identities. Durable input rows survive.
-    CacheMigration {
-        version: 419,
-        sql: include_str!("../migrations/cache/0419-derivation-identities.sql"),
-    },
-    // Reader-breaking discharge code 14; versioned files and transactional
-    // user_version fencing exclude older readers. Existing rows remain intact.
-    CacheMigration {
-        version: 420,
-        sql: include_str!("../migrations/cache/0420-rust-drop-inventory-read-keys.sql"),
-    },
-    // #12128: reader-breaking, fenced by user_version.
-    CacheMigration {
-        version: 421,
-        sql: include_str!("../migrations/cache/0421-rust-async-body-execution.sql"),
-    },
-    // BREAKING: older Rust gap decoders reject the new typed cycle-edge cause.
-    // user_version and rust-crate-derivation identity fence retained products.
-    CacheMigration {
-        version: 422,
-        sql: include_str!("../migrations/cache/0422-rust-dev-cycle-gap.sql"),
-    },
-    // Compatible: independent per-unit discovery output; old readers ignore it.
-    CacheMigration {
-        version: 423,
-        sql: include_str!("../migrations/cache/0423-rust-feature-projections.sql"),
-    },
-    // Compatible: existing candidates retain NULL and discharge nothing (#9925).
-    CacheMigration {
-        version: 424,
-        sql: include_str!("../migrations/cache/0424-guarded-pattern-gap-link.sql"),
-    },
-    // COMPATIBLE: withdraw derived JVM projections and add nullable generic metadata.
-    CacheMigration {
-        version: 425,
-        sql: include_str!("../migrations/cache/0425-jvm-external-generic-surfaces.sql"),
-    },
-    // #12413: compatible nullable scalar, fenced by evaluation engine v6.
-    CacheMigration {
-        version: 426,
-        sql: include_str!("../migrations/cache/0426-policy-evaluation-cut-hint.sql"),
-    },
-    // Compatible additive runtime binary operations; old facts rederive by lever.
-    CacheMigration {
-        version: 427,
-        sql: include_str!("../migrations/cache/0427-binary-operations.sql"),
-    },
-    // BREAKING: macro type candidates require selected identity certification.
-    CacheMigration {
-        version: 447,
-        sql: include_str!("../migrations/cache/0447-rust-macro-type-candidates.sql"),
-    },
-    // COMPATIBLE: new tables only; older readers never read them.
-    CacheMigration {
-        version: 448,
-        sql: include_str!("../migrations/cache/0448-ruby-workspace-signatures.sql"),
-    },
-    // Compatible-additive: older binaries ignore the new per-file table.
-    CacheMigration {
-        version: 460,
-        sql: include_str!("../migrations/cache/0460-rust-structural-trait-impls.sql"),
-    },
-    // COMPATIBLE: additive certificate and invalidation triggers. Older binaries never
-    // open this versioned file (filename plus TooFarAhead), so only this binary writes it.
-    CacheMigration {
-        version: 466,
-        sql: include_str!("../migrations/cache/0466-selected-set-completeness.sql"),
-    },
-    // Compatible: clear derived JVM rows under the rotated projection identity (#12445, #12245).
-    CacheMigration {
-        version: 467,
-        sql: include_str!("../migrations/cache/0467-clear-jvm-external-inventory.sql"),
-    },
-    // Compatible: shared lookup relaxation and JVM inventory generation.
-    CacheMigration {
-        version: 468,
-        sql: include_str!("../migrations/cache/0468-summary-lookup-question-shapes.sql"),
-    },
-    // Compatible additive: bounded-tree listing record; older certificates read as no record.
-    CacheMigration {
-        version: 469,
-        sql: include_str!("../migrations/cache/0469-rust-listing-bounded-tree.sql"),
-    },
-    // Compatible-additive: old readers ignore the counters; old writers fire
-    // the persistent invalidation triggers, including across shared-cache processes.
-    CacheMigration {
-        version: 480,
-        sql: include_str!("../migrations/cache/0480-workspace-selection-epochs.sql"),
-    },
-    // FINAL 0482 assigned after the pre-Ready master merge.
-    // Compatible: preserve facts; installed triggers also cover older writers.
-    CacheMigration {
-        version: 482,
-        sql: include_str!("../migrations/cache/0482-selected-publication-witnesses.sql"),
-    },
-    // COMPATIBLE: additive source-only rows, refreshed through the Rust salt.
-    CacheMigration {
-        version: 483,
-        sql: include_str!("../migrations/cache/0483-rust-macro-argument-keys.sql"),
-    },
-    // Stores that already applied 0467 still hold projections without method
-    // bounds, so M2 needs its own clear above that migration.
-    // #12385 M2; COMPATIBLE: clears a derived cache. JAR-route providers are
-    // keyed by input artifact SHA and are never re-projected, so this clear lets
-    // an upgraded store receive known bounds just like a fresh store. Clear
-    // publications first because inventory seal triggers guard the row deletes.
-    CacheMigration {
-        version: 489,
-        sql: include_str!("../migrations/cache/0489-jvm-external-method-bounds.sql"),
-    },
-    CacheMigration {
-        version: 490,
-        sql: include_str!("../migrations/cache/0490-implicit-root-candidates.sql"),
-    },
-    CacheMigration {
-        version: 491,
-        sql: include_str!("../migrations/cache/0491-selected-receiver-proof-reads.sql"),
-    },
-    // #7314: raw visibility accounting must exclude retired producer interiors.
-    CacheMigration {
-        version: 492,
-        sql: include_str!("../migrations/cache/0492-active-epoch-declaration-visibility.sql"),
-    },
-    // BREAKING: scoped JVM provider keys; user_version fences older readers.
-    CacheMigration {
-        version: 493,
-        sql: include_str!("../migrations/cache/0493-jvm-provider-aliases.sql"),
-    },
-    // BREAKING: old guard predicate decoders reject tags 11/12; versioned
-    // cache files and user_version fence old readers. The rebuild retains rows.
-    CacheMigration {
-        version: 496,
-        sql: include_str!("../migrations/cache/0496-guard-value-comparisons.sql"),
-    },
-    // Impl enclosing scopes and include invocations (#11183).
-    CacheMigration {
-        version: 500,
-        sql: include_str!("../migrations/cache/0500-rust-impl-scopes-and-include-invocations.sql"),
-    },
-    // Compatible additive actual-borrow columns (#13672); coordinated Ready migration.
-    CacheMigration {
-        version: 512,
-        sql: include_str!("../migrations/cache/0512-actual-borrow-columns.sql"),
-    },
-    // Compatible additive: nullable macro path columns; older boundaries read as uncertifiable.
-    CacheMigration {
-        version: 514,
-        sql: include_str!("../migrations/cache/0514-rust-census-macro-paths.sql"),
-    },
-    // BREAKING: creating-realization capture obligation, fenced by user_version.
-    CacheMigration {
-        version: 516,
-        sql: include_str!("../migrations/cache/0516-creating-realization-captures.sql"),
-    },
-    // BREAKING: versioned store files and user_version exclude older writers.
-    CacheMigration {
-        version: 517,
-        sql: include_str!("../migrations/cache/0517-rust-package-target-routes.sql"),
-    },
-    // BREAKING: function shapes carry the bound a closure parameter's type is read from.
-    CacheMigration {
-        version: 518,
-        sql: include_str!("../migrations/cache/0518-rust-function-shapes.sql"),
-    },
-    // BREAKING: older writers do not maintain the per-unit claim projection.
-    CacheMigration {
-        version: 531,
-        sql: include_str!("../migrations/cache/0531-rust-incremental-target-claims.sql"),
-    },
-    // COMPATIBLE: indexes and planner statistics only; existing writers can maintain them.
-    CacheMigration {
-        version: 532,
-        sql: include_str!("../migrations/cache/0532-resolution-fragment-cascade-indexes.sql"),
-    },
-    // BREAKING #13639: older readers do not retain producer-attested AST point aliases.
-    CacheMigration {
-        version: 533,
-        sql: include_str!("../migrations/cache/0533-program-point-source-sites.sql"),
-    },
-    // COMPATIBLE: bindings and receipts cascade on teardown by older binaries.
-    // Missing receipts and stale manifest versions fail closed on selection.
-    CacheMigration {
-        version: 534,
-        sql: include_str!("../migrations/cache/0534-rust-unit-manifest-bindings.sql"),
-    },
-    // COMPATIBLE #14451 (migration 0542): one additive column that defaults to open. An older
-    // binary reads no new column; its topology inserts omit the column and so
-    // read as open, which withholds Drop and Copy absence for qualified
-    // standard macro roots (fail closed) until a current binary re-derives the
-    // topology. Bifrost has no minimum-compatibility fence; this is the whole
-    // older-binary behavior.
-    CacheMigration {
-        version: 542,
-        sql: include_str!("../migrations/cache/0542-rust-topology-extern-prelude.sql"),
-    },
-    // COMPATIBLE (#11173 M5, 0543): two columns on derived Rust summary rows
-    // (declaration_kind, exact_fqn/fqn_ambiguous). Old rows are withdrawn and rederived by
-    // token. Fence: an older binary opens its own versioned cache file and refuses this
-    // newer user_version as DatabaseTooFarAhead.
-    CacheMigration {
-        version: 543,
-        sql: include_str!("../migrations/cache/0543-rust-summary-symbolic-facts.sql"),
-    },
-    // COMPATIBLE (0544): a covering reverse index and two nullable input-value
-    // columns; old rows hold NULL and fail a carried-reuse check closed (#11173). Fence: an
-    // older binary opens its own versioned cache file and refuses this newer user_version as
-    // DatabaseTooFarAhead.
-    CacheMigration {
-        version: 544,
-        sql: include_str!("../migrations/cache/0544-unit-summary-consumed-reverse.sql"),
-    },
-    // COMPATIBLE (0545): one defaulted column on the Rust summary export rows
-    // and a swap of its two partial unique indexes; older INSERTs take the default and no key
-    // collides. Fence: an older binary opens its own versioned cache file and refuses this
-    // newer user_version as DatabaseTooFarAhead.
-    CacheMigration {
-        version: 545,
-        sql: include_str!("../migrations/cache/0545-rust-summary-export-surface.sql"),
-    },
-    // BREAKING (#11187, 0546): withdraws every Rust unit summary (old gap
-    // evidence cannot be translated), adds the gap reference relation, and rebuilds two
-    // summary tables to add locality CHECKs (the export rebuild keeps 0543's declaration_kind,
-    // 0545's surface column and its unique indexes). It also rebuilds policy_read_keys and
-    // class_set_summary_reads to admit macro inventory decided keys, preserving legacy NULL
-    // keys for unsupported-key decoding to reject on reuse. Older binaries open their own v<version>
-    // cache file and refuse this one as DatabaseTooFarAhead. The Rust unit-summary derivation
-    // version moves with it (no per-file product reads the rebuilt tables, so the resolution
-    // bundle epoch does not).
-    CacheMigration {
-        version: 546,
-        sql: include_str!("../migrations/cache/0546-rust-summary-gap-references.sql"),
-    },
-    // BREAKING user_version fence: old writers cannot populate Rust interfaces.
-    // The Rust summary derivation lever excludes old NULL-interface summaries;
-    // migration 0547 preserves all rows and other languages retain output_digest.
-    CacheMigration {
-        version: 547,
-        sql: include_str!("../migrations/cache/0547-rust-unit-summary-interface.sql"),
-    },
-    // BREAKING: Rust topology foreign coordinates become nullable symbolic references.
-    // All Rust derivations are withdrawn; old binaries refuse user_version 0548.
-    CacheMigration {
-        version: 548,
-        sql: include_str!("../migrations/cache/0548-rust-symbolic-topology-references.sql"),
-    },
-    // COMPATIBLE (#13317): typed durable Rust frontier proofs reload after eviction/reopen.
-    CacheMigration {
-        version: 549,
-        sql: include_str!("../migrations/cache/0549-rust-reloadable-frontier-evidence.sql"),
-    },
-    // COMPATIBLE #15006:
-    // additive tables for never-reused workspace revision high-water marks,
-    // explicit crash-recovery records for `update_to_revision` candidates, and
-    // their Rust feature-projection backup rows. Older binaries ignore these
-    // tables; on open, the high-water mark advances from max live
-    // `workspace_revisions.revision` and recovery discards only explicit
-    // `pending_candidate_revisions` rows whose OS owner lock is free.
-    CacheMigration {
-        version: 550,
-        sql: include_str!("../migrations/cache/0550-update-to-revision-candidate-isolation.sql"),
-    },
-    // COMPATIBLE (#14196): persist partial-unit scope and workspace root dir on
-    // `rust_crate_topologies` for path-scoped Rust route completeness.
-    CacheMigration {
-        version: 551,
-        sql: include_str!("../migrations/cache/0551-rust-broad-partial-scope.sql"),
-    },
-    // COMPATIBLE (#11173): additive recipe; absent state is Unknown and forces full derivation.
-    CacheMigration {
-        version: 552,
-        sql: include_str!("../migrations/cache/0552-rust-summary-walk-state.sql"),
-    },
-    // COMPATIBLE (#11173): additive walk evidence; missing receipts remain unavailable.
-    CacheMigration {
-        version: 553,
-        sql: include_str!("../migrations/cache/0553-rust-summary-walk-rows.sql"),
-    },
-    // COMPATIBLE (#11173): additive durable Rust manifest-set digest; missing/never_computed is unavailable.
-    CacheMigration {
-        version: 554,
-        sql: include_str!("../migrations/cache/0554-rust-summary-manifest-set.sql"),
-    },
-    // COMPATIBLE (#15280): legacy peak-bearing products are recomputed.
-    CacheMigration {
-        version: 556,
-        sql: include_str!("../migrations/cache/0556-policy-unit-peak-tracked-bytes.sql"),
-    },
-    // BREAKING: route input intervals and exact publication coverage require a new writer.
-    CacheMigration {
-        version: 558,
-        sql: include_str!("../migrations/cache/0558-rust-package-route-input-intervals.sql"),
-    },
-    // COMPATIBLE (#14875): additive nullable extern-crate macro_use scope columns; legacy NULL fails closed to All.
-    CacheMigration {
-        version: 560,
-        sql: include_str!("../migrations/cache/0560-rust-extern-macro-use-scope.sql"),
-    },
-    // COMPATIBLE (#15125): additive nullable per-reader footprint digest;
-    // legacy NULL rows miss and regenerate (never match), and current-producer
-    // rows with NULL footprint_digest fail StoreError::corrupt.
-    CacheMigration {
-        version: 562,
-        sql: include_str!("../migrations/cache/0562-rust-frontier-footprint-digest.sql"),
-    },
-    // BREAKING (#13570 slice b; migration 0563): reclaiming
-    // header state, `workspace_revisions.retiring` and AUTOINCREMENT headers. Older binaries
-    // open their own `v<version>` file and refuse this one as DatabaseTooFarAhead.
-    CacheMigration {
-        version: 563,
-        sql: include_str!("../migrations/cache/0563-closed-version-reclaim.sql"),
-    },
-    // COMPATIBLE (#14160): the new Rust producer seals its own inventory decisions.
-    CacheMigration {
-        version: 564,
-        sql: include_str!("../migrations/cache/0564-rust-summary-inventory-decisions.sql"),
-    },
-    // COMPATIBLE (#15545): drop the Rust gap reference endpoint index.
-    CacheMigration {
-        version: 567,
-        sql: include_str!("../migrations/cache/0567-drop-rust-gap-references-endpoint-index.sql"),
-    },
-    // COMPATIBLE (#11173): additive placement products and revision coverage.
-    CacheMigration {
-        version: 568,
-        sql: include_str!("../migrations/cache/0568-rust-per-placement-root-routes.sql"),
-    },
-    // COMPATIBLE (#15546): add the primary-key-ordered Rust frontier footprint table.
-    CacheMigration {
-        version: 569,
-        sql: include_str!("../migrations/cache/0569-rust-frontier-footprints-pk-order.sql"),
+        version: 599,
+        sql: include_str!("../migrations/cache/0599-rust-legacy-topology-retirement.sql"),
+        foreign_key_precheck: Some(&["rust_resolution_unit_summary_versions"]),
     },
 ];
 
@@ -1745,8 +319,8 @@ static CURRENT_SCHEMA_OBJECTS: Lazy<Vec<(String, String, String)>> = Lazy::new(|
 // in-memory database on every process start. The regression test below derives
 // the value through SQLite and forces this constant to move with a migration.
 pub(crate) const CURRENT_SCHEMA_OBJECTS_SHA256: [u8; 32] = [
-    106, 16, 78, 207, 105, 136, 191, 239, 129, 250, 125, 241, 237, 251, 230, 208, 90, 37, 148, 118,
-    211, 56, 228, 211, 249, 130, 192, 63, 2, 89, 79, 195,
+    69, 196, 126, 94, 251, 81, 181, 206, 0, 84, 231, 39, 6, 27, 112, 158, 36, 207, 120, 178, 105,
+    27, 194, 15, 203, 183, 46, 159, 70, 22, 117, 41,
 ];
 pub const SQLITE_MIN_VERSION: (u32, u32, u32) = (3, 43, 0);
 // One primary-repository cache is intentionally shared by every linked worktree.
@@ -1836,6 +410,12 @@ pub fn cache_db_file_name_for_version(version: i64) -> String {
 /// The schema version this build reads and writes.
 pub fn cache_db_schema_version() -> i64 {
     CURRENT_MIGRATION_VERSION
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn test_cache_schema_floor() -> i64 {
+    BASELINE_MIGRATION_VERSION
 }
 
 /// The schema version a store file name declares, or `None` when the name is
@@ -1977,7 +557,6 @@ fn open_store_connection(
     disable_sqlite_memory_statistics();
     let mut conn = open_owned_sqlite(db_path, flags)?;
     if !flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) {
-        register_seal_validation(&conn)?;
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
     }
     sql_profile::install(&conn, role);
@@ -2181,7 +760,9 @@ pub fn open_store_file_paths() -> Vec<PathBuf> {
 /// files, and ancestor names for the lease directory. Only a name match needs
 /// an identity check, so symlinked directories and relative paths are recognized
 /// without hiding a same-named file elsewhere. A hard link or symlink to a store
-/// file under a different name is not recognized; Bifrost never creates one.
+/// file under a different name is not recognized here, because this runs for
+/// every walk entry. The contained read ([`OpenStoreReadGuard::is_open_store_identity`])
+/// compares inode identity with no name test, and refuses such a link.
 pub fn is_open_store_file(path: &Path) -> bool {
     open_store_read_guard().is_open_store_file(path)
 }
@@ -2210,6 +791,15 @@ impl OpenStoreReadGuard {
                         .any(|ancestor| {
                             store.db.exists()
                                 && (ancestor == dir.as_path()
+                                    // The registry stores the canonicalized
+                                    // spelling, while a classified path arrives
+                                    // normalized: on Windows, canonicalize
+                                    // yields `\\?\C:\...` and normalize collapses
+                                    // it to `C:\...`. Compare one spelling so a
+                                    // lease path whose directory does not exist
+                                    // yet is still owned.
+                                    || ancestor.to_path_buf().normalize()
+                                        == dir.to_path_buf().normalize()
                                     || file_identity(ancestor).is_some_and(|identity| {
                                         file_identity(dir).as_ref() == Some(&identity)
                                     }))
@@ -2294,11 +884,157 @@ impl OpenStoreReadGuard {
         })
     }
 
+    /// Whether the contained file `rel_path` is a registered store's lease
+    /// directory content or one of its database or sidecar files, by `(dev,
+    /// ino)`. No name is compared first: a hard link or symlink under another
+    /// name is the same inode, and a read through it releases the store's
+    /// POSIX locks all the same (#13703, #15494).
+    #[cfg(unix)]
+    pub(crate) fn is_open_store_identity(
+        &self,
+        checkout: &crate::contained_read::ContainedRoot,
+        rel_path: &Path,
+        dev: u64,
+        ino: u64,
+    ) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let live: Vec<&OpenStore> = self.0.iter().filter(|store| store.db.exists()).collect();
+        if live.is_empty() {
+            return false;
+        }
+        let joined = checkout.root().join(rel_path);
+        if live.iter().any(|store| {
+            std::iter::once(&store.lease_dir)
+                .chain(store.staging_dirs.iter().map(|entry| &entry.dir))
+                .any(|dir| joined.starts_with(dir))
+        }) {
+            return true;
+        }
+        // A lease or staging directory reached through a renamed, linked or
+        // relative spelling is recognized by the identity of each ancestor.
+        let directory_identities: Vec<FileIdentity> = live
+            .iter()
+            .flat_map(|store| {
+                std::iter::once(&store.lease_dir)
+                    .chain(store.staging_dirs.iter().map(|entry| &entry.dir))
+                    .filter_map(|dir| file_identity(dir))
+            })
+            .collect();
+        if !directory_identities.is_empty()
+            && rel_path.ancestors().any(|ancestor| {
+                contained_path_identity(checkout, ancestor)
+                    .is_some_and(|identity| directory_identities.contains(&identity))
+            })
+        {
+            return true;
+        }
+        let candidate = (dev, ino);
+        if live.iter().any(|store| {
+            store
+                .files
+                .iter()
+                .chain(
+                    store
+                        .staging_dirs
+                        .iter()
+                        .flat_map(|entry| entry.sidecars.iter()),
+                )
+                .any(|file| file_identity(file) == Some(candidate))
+        }) {
+            return true;
+        }
+        // Cross-process discovery: another process may create a marked primary
+        // or numbered fallback staging directory after this process opened the
+        // store. Keep ordinary workspace paths syscall-free by checking the
+        // `<db_name>.rust-summary-staging` prefix in memory first.
+        let Some(name) = rel_path.file_name() else {
+            return false;
+        };
+        live.iter().any(|store| {
+            let prefix = store.staging_prefix.as_encoded_bytes();
+            let prefix_matches = rel_path.ancestors().any(|ancestor| {
+                ancestor
+                    .file_name()
+                    .is_some_and(|component| component.as_encoded_bytes().starts_with(prefix))
+            });
+            if !prefix_matches {
+                return false;
+            }
+            (0..=RUST_SUMMARY_STAGING_FALLBACK_LIMIT).any(|attempt| {
+                let staged = rust_summary_staging_directory_candidate(&store.db, attempt);
+                let ancestor_match = joined.starts_with(&staged)
+                    || rel_path
+                        .ancestors()
+                        .filter(|ancestor| ancestor.file_name() == staged.file_name())
+                        .any(|ancestor| {
+                            contained_path_identity(checkout, ancestor).is_some_and(|identity| {
+                                file_identity(&staged).as_ref() == Some(&identity)
+                            })
+                        });
+                if ancestor_match {
+                    return std::fs::symlink_metadata(&staged).is_ok()
+                        && has_rust_summary_staging_marker(&staged).unwrap_or(false);
+                }
+                let sidecars = rust_summary_staging_ownership_sidecar_paths(&staged);
+                let sidecar_name_match = sidecars
+                    .iter()
+                    .any(|sidecar| sidecar.file_name() == Some(name));
+                if !sidecar_name_match {
+                    return false;
+                }
+                sidecars
+                    .iter()
+                    .any(|sidecar| file_identity(sidecar).as_ref() == Some(&candidate))
+                    && std::fs::symlink_metadata(&staged).is_ok()
+                    && has_rust_summary_staging_marker(&staged).unwrap_or(false)
+            })
+        })
+    }
+
+    /// The check Linux replaces with pinning the inode first
+    /// ([`crate::contained_read::ContainedRoot::open_regular_file_if_allowed`]).
+    #[cfg(all(unix, not(target_os = "linux")))]
     pub(crate) fn is_open_store_contained(
         &self,
         checkout: &crate::contained_read::ContainedRoot,
         rel_path: &Path,
         metadata: &cap_std::fs::Metadata,
+    ) -> bool {
+        use cap_std::fs::MetadataExt;
+        self.is_open_store_identity(checkout, rel_path, metadata.dev(), metadata.ino())
+    }
+
+    /// Whether the contained file described by an already-taken `metadata`
+    /// stamp is a registered store's content. On unix the stamp's identity is
+    /// authoritative; elsewhere the path-aware check is. This check never
+    /// precedes an open on Linux: a caller that is about to open the file must
+    /// pin the inode first with
+    /// [`crate::contained_read::ContainedRoot::open_regular_file_if_allowed`].
+    pub(crate) fn is_open_store_metadata(
+        &self,
+        checkout: &crate::contained_read::ContainedRoot,
+        rel_path: &Path,
+        metadata: &cap_std::fs::Metadata,
+    ) -> bool {
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt;
+            self.is_open_store_identity(checkout, rel_path, metadata.dev(), metadata.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            self.is_open_store_contained(checkout, rel_path, metadata)
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn is_open_store_contained(
+        &self,
+        checkout: &crate::contained_read::ContainedRoot,
+        rel_path: &Path,
+        _metadata: &cap_std::fs::Metadata,
     ) -> bool {
         let joined = checkout.root().join(rel_path);
         if self.0.iter().any(|store| {
@@ -2330,7 +1066,6 @@ impl OpenStoreReadGuard {
             }
             #[cfg(not(unix))]
             {
-                let _ = metadata;
                 checkout.canonical_path(rel_path).ok()
             }
         };
@@ -3266,8 +2001,15 @@ fn warn_about_abandoned_cache_dir_stores(db_path: &Path) {
 
 fn prepare_cache_db_path(db_path: &Path) -> Result<PathBuf> {
     warn_about_abandoned_cache_dir_stores(db_path);
-    if let Some(project_dir) = project_dir_for_cache(db_path) {
-        migrate_legacy_project_cache(project_dir)?;
+    let project_dir = project_dir_for_cache(db_path)
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            db_path
+                .parent()
+                .and_then(crate::gitblob::fallback_project_dir)
+        });
+    if let Some(project_dir) = project_dir {
+        migrate_legacy_project_cache(&project_dir)?;
     }
     if let Some(parent) = db_path.parent() {
         let parent = prepare_cache_dir(parent)?;
@@ -3311,7 +2053,10 @@ fn collect_abandoned_staged_copies(cache_dir: &Path) -> Result<()> {
     }
     let upgrade_lock = open_upgrade_lock(cache_dir)?;
     match upgrade_lock.try_lock() {
-        Ok(()) => remove_abandoned_staged_copies(cache_dir),
+        Ok(()) => {
+            let _guard = HeldFileLock::new(upgrade_lock, cache_dir.join(UPGRADE_LOCK_FILE_NAME));
+            remove_abandoned_staged_copies(cache_dir)
+        }
         Err(std::fs::TryLockError::WouldBlock) => Ok(()),
         Err(std::fs::TryLockError::Error(err)) => {
             Err(format!("cache DB I/O error locking upgrades: {err}"))
@@ -3388,6 +2133,12 @@ fn refuse_pre_native_import(conn: &Connection, source: &Path) -> Result<()> {
 /// per-lineage counters (as the historical foreign-store fixtures show), so a store can
 /// declare a version whose migrations happen to apply without producing this
 /// build's schema. Compare the whole schema, then let SQLite check the pages.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn test_verify_upgraded_store(conn: &Connection, source: &Path) -> Result<()> {
+    verify_upgraded_store(conn, source)
+}
+
 fn verify_upgraded_store(conn: &Connection, source: &Path) -> Result<()> {
     let version = cache_migration_version(conn)?;
     if version != CURRENT_MIGRATION_VERSION {
@@ -3796,8 +2547,6 @@ fn install_busy_timeout(conn: &Connection) -> Result<()> {
 }
 
 fn configure_connection_after_busy_timeout(conn: &mut Connection) -> Result<()> {
-    register_seal_validation(conn)
-        .map_err(|err| format!("cache DB seal validation registration error: {err}"))?;
     let writer_page_cache_kib = writer_page_cache_kib()?;
     if conn.path().is_some_and(|path| !path.is_empty()) {
         // Page size is an optional performance tuning choice. Initialize it
@@ -4123,6 +2872,105 @@ pub fn reject_lock_file_aliases(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// An already acquired file lock, explicitly unlocked before its handle closes.
+#[doc(hidden)]
+pub struct HeldFileLock {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl HeldFileLock {
+    pub fn new(file: File, path: PathBuf) -> Self {
+        Self {
+            file: Some(file),
+            path,
+        }
+    }
+
+    pub fn file(&self) -> &File {
+        self.file.as_ref().expect("held lock has a file")
+    }
+
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.path = path;
+    }
+
+    pub fn release(mut self) -> std::io::Result<()> {
+        let file = self.file.take().expect("held lock has a file");
+        let result = file.unlock();
+        drop(file);
+        result
+    }
+}
+
+impl Drop for HeldFileLock {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            if let Err(error) = file.unlock() {
+                crate::profiling::note_with(|| {
+                    format!("failed to unlock {}: {error}", self.path.display())
+                });
+            }
+            drop(file);
+        }
+    }
+}
+
+/// Whether the held lock no longer identifies the named sidecar. Store retirement
+/// can unlink it or NFS can rename it while open, so callers must reopen it.
+#[doc(hidden)]
+pub fn held_lock_file_was_unlinked(
+    file: &File,
+    #[cfg_attr(not(unix), allow(unused_variables))] path: &Path,
+) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file
+            .metadata()
+            .map_err(|error| format!("cache lock I/O error: {error}"))?;
+        if metadata.nlink() == 0 {
+            return Ok(true);
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(path_metadata) if path_metadata.file_type().is_symlink() => Err(format!(
+                "refusing to follow symlinked cache lock {}",
+                path.display()
+            )),
+            Ok(path_metadata) => {
+                Ok(path_metadata.dev() != metadata.dev() || path_metadata.ino() != metadata.ino())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(format!(
+                "cache lock I/O error inspecting {}: {error}",
+                path.display()
+            )),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        // SAFETY: this structure consists of integer fields, so zero is valid.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: file keeps the handle alive, and info is writable output.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(format!(
+                "cache lock I/O error: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(info.nNumberOfLinks == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(false)
+    }
+}
+
 fn reject_symlink(path: &Path, label: &str) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
@@ -4260,86 +3108,6 @@ fn migrate_locked(
     check_supported_migration_version(&tx, CURRENT_MIGRATION_VERSION)?;
 
     let schema_objects = user_schema_objects(&tx)?;
-    // A pre-publication F store already used schema version 325 for its C#
-    // migrations. Later master migrations 0315, 0316 and 0323 sort below that
-    // version, so repair the missing JVM, surface and summary schema before the
-    // normal shape check. The public migrate path sees such a store at 325 on
-    // the non-rebuild pass, before it applies 0334, so the repair cannot be
-    // limited to the rebuild pass. Running it there is safe: migrate disables
-    // foreign keys whenever user_version is below the current version, and a
-    // store already at the current version is repaired on the rebuild pass,
-    // which also disables them.
-    // Migration 0315 invalidates its derived JVM inventory; all repairs leave
-    // source facts and the independent C# friend-attribute family intact.
-    let legacy_f_schema = if user_version >= 325
-        && (user_version < CURRENT_MIGRATION_VERSION || rebuild_invalid_schema)
-    {
-        tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='resolution_csharp_friend_attributes')
-                AND EXISTS(SELECT 1 FROM pragma_table_info('resolution_fragment_interiors') WHERE name='expected_csharp_friend_attribute_count')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(|err| format!("cache DB SQLite error: {err}"))?
-    } else {
-        false
-    };
-    let legacy_f_schema_missing_jvm_abstract = legacy_f_schema
-        && tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='jvm_external_owner_members')
-                    AND NOT EXISTS(SELECT 1 FROM pragma_table_info('jvm_external_owner_members') WHERE name='is_abstract')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(|err| format!("cache DB SQLite error: {err}"))?;
-    let legacy_f_schema_missing_surface_relations = legacy_f_schema
-        && tx
-            .query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='surface_sets')
-                    AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='surface_ids')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(|err| format!("cache DB SQLite error: {err}"))?;
-    let legacy_f_schema_missing_summary_representations = legacy_f_schema
-        && tx
-            .query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='resolution_unit_summary_input_files')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(|err| format!("cache DB SQLite error: {err}"))?;
-    if legacy_f_schema_missing_jvm_abstract {
-        let migration = POST_BASELINE_MIGRATIONS
-            .iter()
-            .find(|migration| migration.version == 315)
-            .expect("migration 0315 is registered");
-        tx.execute_batch(migration.sql).map_err(|err| {
-            format!("cache DB migration error applying legacy version 315: {err}")
-        })?;
-    }
-    // F stores used user_version 325 before master introduced migration 0316.
-    // Run the absent compatible migration in place so existing C# friend rows
-    // survive instead of treating the lower-numbered schema addition as done.
-    if legacy_f_schema_missing_surface_relations {
-        let migration = POST_BASELINE_MIGRATIONS
-            .iter()
-            .find(|migration| migration.version == 316)
-            .expect("migration 0316 is registered");
-        tx.execute_batch(migration.sql).map_err(|err| {
-            format!("cache DB migration error applying legacy version 316: {err}")
-        })?;
-    }
-    if legacy_f_schema_missing_summary_representations {
-        let migration = POST_BASELINE_MIGRATIONS
-            .iter()
-            .find(|migration| migration.version == 323)
-            .expect("migration 0323 is registered");
-        tx.execute_batch(migration.sql).map_err(|err| {
-            format!("cache DB migration error applying legacy version 323: {err}")
-        })?;
-    }
     let below_floor = user_version < BASELINE_MIGRATION_VERSION
         && (user_version != 0 || !schema_objects.is_empty());
     let current_schema_invalid =
@@ -4363,50 +3131,25 @@ fn migrate_locked(
         debug_assert!(user_schema_objects(&tx)?.is_empty());
         tx.execute_batch(BASELINE_SCHEMA_SQL)
             .map_err(|err| format!("cache DB baseline creation error: {err}"))?;
+        mint_publication_nonce(&tx)?;
         tx.pragma_update(None, "user_version", BASELINE_MIGRATION_VERSION)
             .map_err(|err| format!("cache DB baseline version error: {err}"))?;
         start_collection_cadence(&tx)?;
         user_version = BASELINE_MIGRATION_VERSION;
     }
 
-    for migration in POST_BASELINE_MIGRATIONS
+    if POST_BASELINE_MIGRATIONS
         .iter()
-        .filter(|migration| migration.version > user_version)
+        .any(|migration| migration.version > user_version)
     {
-        let version = migration.version;
-        // Earlier M6a3 drafts assigned the friend-attribute schema to 0313.
-        // Those stores report schema 313 but already contain both objects
-        // added by 0325, so only advance the version for this duplicate step.
-        let legacy_friend_attributes_already_present = if version == 325 {
-            let has_table: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='resolution_csharp_friend_attributes')",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|err| format!("cache DB SQLite error: {err}"))?;
-            let has_column: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('resolution_fragment_interiors') WHERE name='expected_csharp_friend_attribute_count')",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|err| format!("cache DB SQLite error: {err}"))?;
-            has_table && has_column
-        } else {
-            false
-        };
-        if !legacy_friend_attributes_already_present {
-            let _scope = crate::profiling::scope_with(|| format!("cache_db.migration.{version}"));
-            tx.execute_batch(migration.sql).map_err(|err| {
-                format!("cache DB migration error applying version {version}: {err}")
-            })?;
-            if version == 532 {
-                sample_cascade_index_statistics(&tx)?;
-            }
-        }
-        tx.pragma_update(None, "user_version", version)
-            .map_err(|err| format!("cache DB migration error setting version {version}: {err}"))?;
+        preserve_migration_planner_statistics(&tx, || {
+            apply_pending_migrations(
+                &tx,
+                POST_BASELINE_MIGRATIONS
+                    .iter()
+                    .filter(|migration| migration.version > user_version),
+            )
+        })?;
     }
 
     validate_foreign_keys(&tx)?;
@@ -4418,37 +3161,100 @@ fn migrate_locked(
     Ok(LockedMigrationOutcome::Complete)
 }
 
-fn sample_cascade_index_statistics(conn: &Connection) -> Result<()> {
-    // Partial statistics would suppress the full repair on writer open.
-    if crate::cache_gc::planner_statistics_row_count(conn)? == 0 {
-        return Ok(());
+fn apply_pending_migrations<'a>(
+    tx: &Transaction<'_>,
+    migrations: impl IntoIterator<Item = &'a CacheMigration>,
+) -> Result<()> {
+    for migration in migrations {
+        if let Some(tables) = migration.foreign_key_precheck {
+            validate_foreign_keys_for_tables(tx, tables)?;
+        }
+        let version = migration.version;
+        let _scope = crate::profiling::scope_with(|| format!("cache_db.migration.{version}"));
+        tx.execute_batch(migration.sql)
+            .map_err(|err| format!("cache DB migration error applying version {version}: {err}"))?;
+        tx.pragma_update(None, "user_version", version)
+            .map_err(|err| format!("cache DB migration error setting version {version}: {err}"))?;
     }
-    let previous_limit: i64 = conn
-        .pragma_query_value(None, "analysis_limit", |row| row.get(0))
-        .map_err(|err| format!("cache DB migration 532 analysis_limit: {err}"))?;
-    conn.pragma_update(
-        None,
-        "analysis_limit",
-        crate::cache_gc::PLANNER_ANALYSIS_LIMIT,
-    )
-    .map_err(|err| format!("cache DB migration 532 analysis_limit: {err}"))?;
-    let sample = conn.execute_batch(
-        "ANALYZE resolution_path_endpoint_headers_blob;
-         ANALYZE rust_crate_root_references_blob;
-         ANALYZE rust_crate_unresolved_trait_impls_impl;
-         ANALYZE policy_units_seed_blob;
-         ANALYZE rust_crate_binding_alternatives_declaration_blob;
-         ANALYZE rust_crate_binding_owners_blob;
-         ANALYZE rust_crate_binding_provenance_blob;
-         ANALYZE rust_crate_container_members_blob;
-         ANALYZE rust_crate_glob_imports_blob;
-         ANALYZE rust_crate_imports_blob;
-         ANALYZE rust_crate_inactive_placements_blob;",
-    );
-    let restore = conn.pragma_update(None, "analysis_limit", previous_limit);
-    sample
-        .and(restore)
-        .map_err(|err| format!("cache DB migration 532 planner statistics: {err}"))
+    Ok(())
+}
+
+/// Preserve planner statistics lost by table rebuilds: open-time repair skips
+/// stores that still have other statistics. Restore only absent (table, index)
+/// keys; retain batch-written rows, and restore index samples only when its
+/// schema SQL is unchanged. Table-level rows survive while the table exists.
+fn preserve_migration_planner_statistics(
+    tx: &Transaction<'_>,
+    apply: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let mut snapshots = Vec::new();
+    for stat in ["sqlite_stat1", "sqlite_stat4"] {
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1)",
+                [stat],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("cache DB planner statistics inspection error: {err}"))?;
+        if exists {
+            tx.execute_batch(&format!(
+                "CREATE TEMP TABLE __bifrost_backup_{stat} AS SELECT * FROM main.{stat};"
+            ))
+            .map_err(|err| format!("cache DB planner statistics snapshot error: {err}"))?;
+            snapshots.push(stat);
+        }
+    }
+    if !snapshots.is_empty() {
+        tx.execute_batch("CREATE TEMP TABLE __bifrost_backup_indexes AS SELECT name,tbl_name,sql FROM main.sqlite_schema WHERE type='index';")
+            .map_err(|err| format!("cache DB planner index snapshot error: {err}"))?;
+    }
+    apply()?;
+    let mut restored = false;
+    for stat in &snapshots {
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1)",
+                [stat],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("cache DB planner statistics inspection error: {err}"))?;
+        if !exists {
+            continue;
+        }
+        // Materialize the candidates before inserting, so every STAT4 sample
+        // for an absent key is restored rather than only the first sample.
+        tx.execute_batch(&format!("CREATE TEMP TABLE __bifrost_restore_{stat} AS
+            SELECT old.* FROM temp.__bifrost_backup_{stat} old
+            WHERE EXISTS(SELECT 1 FROM main.sqlite_schema t WHERE t.type='table' AND t.name=old.tbl)
+              AND (old.idx IS NULL OR old.idx=old.tbl OR EXISTS(
+                  SELECT 1 FROM temp.__bifrost_backup_indexes before
+                  JOIN main.sqlite_schema after ON after.type='index' AND after.name=before.name
+                    AND after.tbl_name=before.tbl_name AND after.sql IS before.sql
+                  WHERE before.name=old.idx AND before.tbl_name=old.tbl))
+              AND NOT EXISTS(SELECT 1 FROM main.{stat} now WHERE now.tbl=old.tbl AND now.idx IS old.idx);"))
+            .map_err(|err| format!("cache DB planner statistics restore error: {err}"))?;
+        let inserted = tx
+            .execute(
+                &format!("INSERT INTO main.{stat} SELECT * FROM temp.__bifrost_restore_{stat}"),
+                [],
+            )
+            .map_err(|err| format!("cache DB planner statistics restore error: {err}"))?;
+        restored |= inserted > 0;
+        tx.execute_batch(&format!("DROP TABLE temp.__bifrost_restore_{stat};"))
+            .map_err(|err| format!("cache DB planner statistics cleanup error: {err}"))?;
+    }
+    for stat in snapshots {
+        tx.execute_batch(&format!("DROP TABLE temp.__bifrost_backup_{stat};"))
+            .map_err(|err| format!("cache DB planner statistics cleanup error: {err}"))?;
+    }
+    tx.execute_batch("DROP TABLE IF EXISTS temp.__bifrost_backup_indexes;")
+        .map_err(|err| format!("cache DB planner index cleanup error: {err}"))?;
+    if restored {
+        // Reload the connection's planner state without recomputing statistics.
+        tx.execute_batch("ANALYZE sqlite_schema;")
+            .map_err(|err| format!("cache DB planner statistics reload error: {err}"))?;
+    }
+    Ok(())
 }
 
 /// Start a new store's collection cadence at its creation time.
@@ -4576,7 +3382,9 @@ fn delete_legacy_cache_files(db_path: &Path) {
     let Some(parent) = db_path.parent() else {
         return;
     };
-    delete_legacy_cache_if_idle(&parent.join(LEGACY_ANALYZER_DB_FILE_NAME));
+    for name in LEGACY_CLEANUP_DB_FILE_NAMES {
+        delete_legacy_cache_if_idle(&parent.join(name));
+    }
 }
 
 fn delete_legacy_cache_if_idle(legacy_path: &Path) {
@@ -4644,14 +3452,10 @@ pub fn rust_summary_staging_ownership_lock_path(directory: &Path) -> PathBuf {
 }
 
 /// The three sibling ownership files created by `AnalyzerCacheBuildLock` for
-/// `directory`: lock, holder record, and holder mark lock.
+/// `directory`: holder record, holder mark lock, and lock.
 pub fn rust_summary_staging_ownership_sidecar_paths(directory: &Path) -> [PathBuf; 3] {
     let anchor = rust_summary_staging_ownership_anchor(directory);
-    [
-        store_file_with_suffix(&anchor, INITIAL_BUILD_LOCK_SUFFIX),
-        store_file_with_suffix(&anchor, crate::cache_gc::BUILD_LOCK_HOLDER_SUFFIX),
-        store_file_with_suffix(&anchor, crate::cache_gc::BUILD_LOCK_HOLDER_MARK_SUFFIX),
-    ]
+    BUILD_LOCK_SIDECAR_SUFFIXES.map(|suffix| store_file_with_suffix(&anchor, suffix))
 }
 
 /// Keeps a staging directory and its ownership sidecars registered in
@@ -4833,8 +3637,8 @@ fn remove_idle_rust_summary_staging_directory(store: &Path, directory: &Path) ->
         .write(true)
         .open(&lock_path)
         .map_err(|error| format!("cache DB I/O error opening {lock_path:?}: {error}"))?;
-    match ownership.try_lock() {
-        Ok(()) => {}
+    let _ownership = match ownership.try_lock() {
+        Ok(()) => HeldFileLock::new(ownership, lock_path.clone()),
         Err(std::fs::TryLockError::WouldBlock) => {
             eprintln!("Bifrost cache retirement deferred for {store:?}: busy {lock_path:?}");
             return Ok(false);
@@ -4842,7 +3646,7 @@ fn remove_idle_rust_summary_staging_directory(store: &Path, directory: &Path) ->
         Err(std::fs::TryLockError::Error(error)) => {
             return Err(format!("cache DB I/O error locking {lock_path:?}: {error}"));
         }
-    }
+    };
 
     let mut databases = std::collections::BTreeSet::new();
     let mut sidecars = Vec::new();
@@ -4951,11 +3755,7 @@ fn remove_idle_rust_summary_staging_directory(store: &Path, directory: &Path) ->
     // The caller holds the database's idle claim and any summary-pass lease.
     // With no live pass or spool able to reach this lock and with ownership
     // held here, unlinking the old inode cannot split staging ownership.
-    for suffix in [
-        crate::cache_gc::BUILD_LOCK_HOLDER_SUFFIX,
-        crate::cache_gc::BUILD_LOCK_HOLDER_MARK_SUFFIX,
-        INITIAL_BUILD_LOCK_SUFFIX,
-    ] {
+    for suffix in BUILD_LOCK_SIDECAR_SUFFIXES {
         remove_retired_cache_file(&store_file_with_suffix(&anchor, suffix))?;
     }
     Ok(true)
@@ -4967,6 +3767,24 @@ fn remove_retired_cache_file(path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("cache DB I/O error removing {path:?}: {error}")),
     }
+}
+
+#[cfg(test)]
+type BeforeRetirementLockHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_RETIREMENT_LOCK: std::cell::RefCell<Option<BeforeRetirementLockHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_before_retirement_lock(path: &Path) {
+    BEFORE_RETIREMENT_LOCK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(path);
+        }
+    });
 }
 
 /// Delete a store only while holding both its analyzer-build lock and an
@@ -4990,8 +3808,10 @@ fn delete_store_if_idle(store: &Path) -> Result<bool> {
         .write(true)
         .open(&lock_path)
         .map_err(|err| format!("cache DB I/O error opening {}: {err}", lock_path.display()))?;
-    match build_lock.try_lock() {
-        Ok(()) => {}
+    #[cfg(test)]
+    run_before_retirement_lock(&lock_path);
+    let build_lock = match build_lock.try_lock() {
+        Ok(()) => HeldFileLock::new(build_lock, lock_path.clone()),
         Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
         Err(std::fs::TryLockError::Error(error)) => {
             return Err(format!(
@@ -4999,6 +3819,10 @@ fn delete_store_if_idle(store: &Path) -> Result<bool> {
                 lock_path.display()
             ));
         }
+    };
+
+    if held_lock_file_was_unlinked(build_lock.file(), &lock_path)? {
+        return Ok(false);
     }
 
     let mut connection = open_store_connection(
@@ -5051,29 +3875,39 @@ fn delete_store_if_idle(store: &Path) -> Result<bool> {
     };
 
     // A summary pass keeps this lease even between main-database transactions
-    // and while waiting for staging ownership. Keep the lease inode for any
-    // callers already waiting on it, and hold the claim through database unlink.
+    // and while waiting for staging ownership. Hold the claim through database
+    // unlink so no pass can overlap staging removal.
     let summary_lock_path = store_file_with_suffix(store, SUMMARY_PASS_LOCK_SUFFIX);
     reject_lock_file_aliases(&summary_lock_path, "summary pass lock")?;
-    let _summary_claim = match std::fs::OpenOptions::new()
+    let summary_claim = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&summary_lock_path)
     {
-        Ok(file) => match file.try_lock() {
-            Ok(()) => Some(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                eprintln!(
-                    "Bifrost cache retirement deferred for {store:?}: busy {summary_lock_path:?}"
-                );
-                return Ok(false);
+        Ok(file) => {
+            #[cfg(test)]
+            run_before_retirement_lock(&summary_lock_path);
+            match file.try_lock() {
+                Ok(()) => {
+                    let guard = HeldFileLock::new(file, summary_lock_path.clone());
+                    if held_lock_file_was_unlinked(guard.file(), &summary_lock_path)? {
+                        return Ok(false);
+                    }
+                    Some(guard)
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    eprintln!(
+                        "Bifrost cache retirement deferred for {store:?}: busy {summary_lock_path:?}"
+                    );
+                    return Ok(false);
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(format!(
+                        "cache DB I/O error locking {summary_lock_path:?}: {error}"
+                    ));
+                }
             }
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(format!(
-                    "cache DB I/O error locking {summary_lock_path:?}: {error}"
-                ));
-            }
-        },
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(format!(
@@ -5087,22 +3921,29 @@ fn delete_store_if_idle(store: &Path) -> Result<bool> {
 
     // On Unix, keep the SQLite claim live through unlink. On Windows, the
     // delete claim denies new reads and writes while permitting deletion.
-    // Delete the database last so a sidecar error leaves authoritative data.
+    // Delete the database after its SQLite sidecars so an error there leaves
+    // authoritative data.
     crate::cache_gc::remove_gc_claim_release_markers(store).map_err(|error| {
         format!(
             "cache DB I/O error removing GC markers for {}: {error}",
             store.display()
         )
     })?;
-    for suffix in [
-        crate::cache_gc::BUILD_LOCK_HOLDER_SUFFIX,
-        crate::cache_gc::BUILD_LOCK_HOLDER_MARK_SUFFIX,
-        "-wal",
-        "-shm",
-        "-journal",
-        "",
-    ] {
+    for suffix in BUILD_LOCK_HOLDER_SUFFIXES
+        .into_iter()
+        .chain(["-wal", "-shm", "-journal", ""])
+    {
         remove_retired_cache_file(&store_file_with_suffix(store, suffix))?;
+    }
+    // The store is now proven retired: the database is gone, and every live
+    // opener would have held a claim this function holds. Unlink the lease
+    // locks while still holding them, the analyzer-build lock, the outermost
+    // claim, last. A summary lease absent at claim time is left alone: one
+    // there now belongs to a store recreated since the database unlink. A
+    // pass that waited on the retired inode sees it unlinked and relocks the
+    // path's current file.
+    if summary_claim.is_some() {
+        remove_retired_cache_file(&summary_lock_path)?;
     }
     remove_retired_cache_file(&lock_path)?;
     #[cfg(windows)]
@@ -5111,7 +3952,8 @@ fn delete_store_if_idle(store: &Path) -> Result<bool> {
     drop(exclusive);
     #[cfg(not(windows))]
     drop(connection);
-    build_lock.unlock().map_err(|error| {
+    drop(summary_claim);
+    build_lock.release().map_err(|error| {
         format!(
             "cache DB I/O error unlocking {}: {error}",
             lock_path.display()
@@ -5337,6 +4179,23 @@ fn validate_foreign_keys(conn: &Connection) -> Result<()> {
             row.get(0)
         })
         .map_err(|err| format!("cache DB SQLite error: {err}"))?;
+    foreign_key_validation_result(violations)
+}
+
+fn validate_foreign_keys_for_tables(conn: &Connection, tables: &[&str]) -> Result<()> {
+    let mut statement = conn
+        .prepare_cached("SELECT COUNT(*) FROM pragma_foreign_key_check(?1)")
+        .map_err(|err| format!("cache DB SQLite error: {err}"))?;
+    let mut violations = 0_i64;
+    for table in tables {
+        violations += statement
+            .query_row([table], |row| row.get::<_, i64>(0))
+            .map_err(|err| format!("cache DB SQLite error: {err}"))?;
+    }
+    foreign_key_validation_result(violations)
+}
+
+fn foreign_key_validation_result(violations: i64) -> Result<()> {
     if violations == 0 {
         Ok(())
     } else {
@@ -5372,6 +4231,29 @@ fn parse_sqlite_version(version: &str) -> Option<(u32, u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19654: inherited descriptors kept released file locks alive"
+    )]
+    fn held_file_lock_releases_with_inherited_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        for release in [false, true] {
+            let path = dir.path().join(format!("{release}.lock"));
+            let file = std::fs::File::create(&path).unwrap();
+            file.try_lock().unwrap();
+            let inherited = file.try_clone().unwrap();
+            let guard = super::HeldFileLock::new(file, path.clone());
+            if release {
+                guard.release().unwrap();
+            } else {
+                drop(guard);
+            }
+            let probe = std::fs::File::open(path).unwrap();
+            probe.try_lock().unwrap();
+            drop(inherited);
+        }
+    }
     use std::collections::HashSet;
     use std::fs;
     use std::path::Path;
@@ -5381,21 +4263,234 @@ mod tests {
     use super::*;
     use crate::path_normalization::NormalizePath;
 
-    // These tests assert earlier migrations' data effects before 0419 deliberately
-    // withdraws the derived families. Finish with migrate() after those assertions.
-    fn apply_migrations_before_derivation_identities(conn: &Connection) {
-        let version = cache_migration_version(conn).unwrap();
-        conn.pragma_update(None, "foreign_keys", false).unwrap();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|m| m.version > version && m.version < 419)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-            conn.pragma_update(None, "user_version", migration.version)
-                .unwrap();
-        }
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        validate_foreign_keys(conn).unwrap();
+    #[test]
+    fn migration_precheck_observes_earlier_pending_migrations() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF; PRAGMA user_version=586;
+            CREATE TABLE parent(id INTEGER PRIMARY KEY);
+            CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));",
+        )
+        .unwrap();
+        let migrations = [
+            CacheMigration {
+                version: 587,
+                sql: "INSERT INTO child VALUES(1,99);",
+                foreign_key_precheck: None,
+            },
+            CacheMigration {
+                version: 588,
+                sql: "CREATE TABLE unexpected_marker(id INTEGER);",
+                foreign_key_precheck: Some(&["child"]),
+            },
+        ];
+        let tx = conn.transaction().unwrap();
+        let error = apply_pending_migrations(&tx, &migrations).unwrap_err();
+        assert_eq!(
+            error,
+            "cache DB migration foreign key validation failed with 1 violation(s)"
+        );
+        assert_eq!(cache_migration_version(&tx).unwrap(), 587);
+        let marker_count: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name='unexpected_marker'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(marker_count, 0, "second migration must not execute");
+        tx.rollback().unwrap();
+        assert_eq!(cache_migration_version(&conn).unwrap(), 586);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM child", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn migration_statistics_restore_only_missing_unchanged_indexes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE kept(x); CREATE INDEX kept_index ON kept(x); INSERT INTO kept VALUES(1),(2);
+            CREATE TABLE changed(x,y); CREATE INDEX changed_index ON changed(x); INSERT INTO changed VALUES(1,2);
+            CREATE TABLE removed(x); CREATE INDEX removed_index ON removed(x); INSERT INTO removed VALUES(1);
+            CREATE TABLE rewritten(x); CREATE INDEX rewritten_index ON rewritten(x); INSERT INTO rewritten VALUES(1);
+            ANALYZE;").unwrap();
+        let kept: String = conn
+            .query_row(
+                "SELECT stat FROM sqlite_stat1 WHERE idx='kept_index'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO sqlite_stat1 VALUES('kept', NULL, CAST(x'ff' AS TEXT));
+            INSERT INTO sqlite_stat4 SELECT tbl, idx, CAST(x'ff' AS TEXT), nlt, ndlt, sample
+                FROM sqlite_stat4 WHERE idx='kept_index' LIMIT 1;",
+        )
+        .unwrap();
+        let stat4: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_stat4 WHERE idx='kept_index'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stat4 > 0, "STAT4 coverage");
+        conn.execute_batch("INSERT INTO sqlite_stat1 VALUES(123, NULL, '1'); INSERT INTO sqlite_stat1 VALUES('kept', 456, '1');
+            INSERT INTO sqlite_stat1 VALUES(CAST(x'ff' AS TEXT), NULL, '1');
+            INSERT INTO sqlite_stat1 VALUES('kept', CAST(x'ff' AS TEXT), '1');")
+            .unwrap();
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let observed_reloads = Arc::clone(&reloads);
+        let _listener = sql_profile::attach_statement_listener(
+            &conn,
+            Arc::new(move |event| {
+                if let sql_profile::ListenerEvent::Statement { sql: Some(sql), .. } = event
+                    && sql
+                        .trim()
+                        .trim_end_matches(';')
+                        .eq_ignore_ascii_case("ANALYZE sqlite_schema")
+                {
+                    observed_reloads.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        );
+        let tx = conn.transaction().unwrap();
+        preserve_migration_planner_statistics(&tx, || {
+            tx.execute_batch("DROP TABLE kept; CREATE TABLE kept(x); CREATE INDEX kept_index ON kept(x);
+                DROP INDEX changed_index; CREATE INDEX changed_index ON changed(y);
+                DROP TABLE removed;
+                DELETE FROM sqlite_stat1 WHERE idx='rewritten_index';
+                INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES('rewritten','rewritten_index','7 3');")
+                .map_err(|err| err.to_string())?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            tx.query_row(
+                "SELECT stat FROM sqlite_stat1 WHERE idx='kept_index'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            kept
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT count(*) FROM sqlite_stat4 WHERE idx='kept_index'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            stat4
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT count(*) FROM sqlite_stat1 WHERE tbl='kept' AND idx IS NULL AND hex(stat)='FF'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1,
+            "invalid UTF-8 STAT1 payload must survive byte-for-byte"
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT count(*) FROM sqlite_stat4 WHERE idx='kept_index' AND hex(neq)='FF'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1,
+            "invalid UTF-8 STAT4 payload must survive byte-for-byte"
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT count(*) FROM sqlite_stat1 WHERE idx IN ('changed_index','removed_index')",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT stat FROM sqlite_stat1 WHERE idx='rewritten_index'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "7 3"
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT count(*) FROM sqlite_stat1 WHERE typeof(tbl)='integer' AND tbl=123",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1,
+            "unrelated numeric-key statistics must not block migration"
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT count(*) FROM sqlite_stat1 WHERE typeof(idx)='integer' AND idx=456",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0,
+            "numeric-index statistics removed by the rebuild must not be restored"
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT count(*) FROM sqlite_stat1 WHERE hex(tbl)='FF' AND idx IS NULL",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1,
+            "unrelated invalid UTF-8 keys must not block migration"
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT count(*) FROM sqlite_stat1 WHERE hex(idx)='FF'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0,
+            "invalid index keys removed by the rebuild must not be restored"
+        );
+        assert_eq!(
+            reloads.load(Ordering::Relaxed),
+            1,
+            "restored stats must reload on this connection"
+        );
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn migration_does_not_create_missing_statistics() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        preserve_migration_planner_statistics(&tx, || {
+            tx.execute_batch("CREATE TABLE no_stats(x)")
+                .map_err(|err| err.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+        let count: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name IN ('sqlite_stat1','sqlite_stat4')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        tx.commit().unwrap();
     }
 
     #[cfg(unix)]
@@ -5583,6 +4678,51 @@ mod tests {
         assert!(!is_open_store_file(&root.join("missing")));
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15494: store files and the lease directory under another name passed the name test"
+    )]
+    fn contained_identity_recognizes_store_aliases_without_comparing_names() {
+        use cap_std::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let db = root.join("local.db");
+        let _conn = open_unified_connection(&db).unwrap();
+        let lease_dir = crate::cache_leases::lease_dir(&db);
+        std::fs::create_dir_all(&lease_dir).unwrap();
+        std::fs::write(lease_dir.join("record.json"), "{}").unwrap();
+        let unrelated = root.join("source.rs");
+        std::fs::write(&unrelated, "fn source() {}\n").unwrap();
+        // A hard link to each store file and links to the lease directory,
+        // none sharing a basename with what they name.
+        let mut aliases = Vec::new();
+        for (index, suffix) in STORE_FILE_SUFFIXES.iter().enumerate() {
+            let target = store_file_with_suffix(&db, suffix);
+            if target.exists() {
+                let alias = format!("hard-link-{index}.rs");
+                std::fs::hard_link(&target, root.join(&alias)).unwrap();
+                aliases.push(alias);
+            }
+        }
+        std::os::unix::fs::symlink(&lease_dir, root.join("renamed")).unwrap();
+        std::fs::hard_link(lease_dir.join("record.json"), root.join("record-link.rs")).unwrap();
+        let checkout = crate::contained_read::ContainedRoot::open(&root).unwrap();
+        let guard = open_store_read_guard();
+        let judged = |rel: &str| {
+            let metadata = checkout.metadata(Path::new(rel)).unwrap();
+            guard.is_open_store_identity(&checkout, Path::new(rel), metadata.dev(), metadata.ino())
+        };
+        assert!(aliases.len() >= 2, "{aliases:?}");
+        for alias in &aliases {
+            assert!(judged(alias), "{alias}");
+        }
+        assert!(judged("renamed/record.json"), "a renamed lease directory");
+        assert!(!judged("source.rs"));
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#13570: revision lease records were discovered as workspace inputs"
@@ -5654,102 +4794,6 @@ mod tests {
             ));
         }
         drop(lease);
-    }
-
-    #[test]
-    fn populated_jvm_provider_alias_migration_withdraws_inventory() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 493) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.execute_batch(
-            "INSERT INTO jvm_external_owners(provider_id, owner_fqn, callables_complete, values_complete, types_complete, supertypes_complete, type_parameters_jsonb)
-             VALUES('artifact', 'example.Owner', 1, 1, 1, 1, jsonb('[]'));
-             INSERT INTO jvm_external_owner_supertypes(provider_id, owner_fqn, supertype_fqn, ordinal, type_arguments_jsonb)
-             VALUES('artifact', 'example.Owner', 'java.lang.Object', 0, jsonb('[]'));
-             INSERT INTO jvm_external_provider_publications VALUES('artifact', 'catalog', zeroblob(32), zeroblob(32), 1, 0, 1);",
-        ).unwrap();
-        conn.execute_batch(include_str!(
-            "../migrations/cache/0493-jvm-provider-aliases.sql"
-        ))
-        .unwrap();
-        validate_foreign_keys(&conn).unwrap();
-        for table in [
-            "jvm_external_provider_publications",
-            "jvm_external_owners",
-            "jvm_external_owner_members",
-            "jvm_external_owner_supertypes",
-        ] {
-            let count: i64 = conn
-                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(count, 0, "{table}");
-        }
-        conn.execute_batch(
-            "BEGIN;
-             INSERT INTO jvm_external_owners(provider_id, owner_fqn, callables_complete, values_complete, types_complete, supertypes_complete, type_parameters_jsonb)
-             VALUES('scoped', 'example.Owner', 1, 1, 1, 1, jsonb('[]'));
-             INSERT INTO jvm_external_owner_supertypes(provider_id, owner_fqn, supertype_fqn, ordinal, type_arguments_jsonb)
-             VALUES('scoped', 'example.Owner', 'java.lang.Object', 0, jsonb('[]'));
-             INSERT INTO jvm_external_provider_publications(provider_id, semantic_sha256, source_identity, publication_state, projection_identity, projected_rows_sha256, owner_count, member_count, supertype_count)
-             VALUES('scoped', 'artifact', 'catalog', 'sealed', zeroblob(32), zeroblob(32), 1, 0, 1);
-             COMMIT;
-             DELETE FROM jvm_external_provider_publications WHERE provider_id='scoped';",
-        ).unwrap();
-        validate_foreign_keys(&conn).unwrap();
-        let remaining: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM jvm_external_owner_supertypes",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(remaining, 0);
-    }
-
-    #[test]
-    fn cut_hint_migration_preserves_populated_evaluation_rows() {
-        for foreign_keys in [false, true] {
-            let conn = create_current_baseline_without_migration();
-            for migration in POST_BASELINE_MIGRATIONS
-                .iter()
-                .filter(|migration| migration.version < 426)
-            {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            conn.pragma_update(None, "foreign_keys", foreign_keys)
-                .unwrap();
-            let hash = "a".repeat(64);
-            conn.execute("INSERT INTO policy_evaluations(evaluation_id,base_tree_oid,options_digest,configuration_fingerprint,active_model_set_hash,engine_epoch,resolved_commit,published_at) VALUES(1,?1,?2,?2,?2,?2,?1,1)", rusqlite::params!["b".repeat(40), hash]).unwrap();
-            conn.execute("INSERT INTO policy_evaluation_policies(evaluation_id,policy_id,source_hash,semantic_hash,completion,completion_detail,qualified,qualification_detail,diagnostics) VALUES(1,'test.cut-hint',?1,?1,'complete','\"complete\"',1,'','[]')", [&hash]).unwrap();
-            conn.execute("INSERT INTO policy_evaluation_identities(evaluation_id,policy_id,finding_id) VALUES(1,'test.cut-hint',?1)", [[7_u8; 32].as_slice()]).unwrap();
-            conn.execute_batch(
-                POST_BASELINE_MIGRATIONS
-                    .iter()
-                    .find(|migration| migration.version == 426)
-                    .unwrap()
-                    .sql,
-            )
-            .unwrap();
-            let row: (Option<Vec<u8>>, Vec<u8>) = conn.query_row("SELECT cut_hint_digest,finding_id FROM policy_evaluations JOIN policy_evaluation_identities USING(evaluation_id)", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-            assert_eq!(row, (None, vec![7; 32]));
-            conn.execute(
-                "UPDATE policy_evaluations SET cut_hint_digest = ?1",
-                [[9_u8; 32].as_slice()],
-            )
-            .unwrap();
-            let digest: Vec<u8> = conn
-                .query_row(
-                    "SELECT cut_hint_digest FROM policy_evaluations",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(digest, [9; 32]);
-            validate_foreign_keys(&conn).unwrap();
-        }
     }
 
     #[test]
@@ -5840,360 +4884,6 @@ mod tests {
     }
 
     #[test]
-    #[hardwon("#10952: Rust inventory Name reads were rejected by general ledger CHECKs")]
-    fn migration_299_preserves_every_existing_read_family() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 299) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        // Isolate the rebuilt ledgers from owner setup, as in migration_279.
-        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
-        let fixtures = [
-            (
-                "lookup",
-                "'derivation:rust_broad_file_units:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_call_site_resolution:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_crate_name_units:v2'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_file_units:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_forward_scope_witness:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_package_units:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_route_directory:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_route_index:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_selected_units_known:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_selection_content:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_selection_content:v2'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_target_reachability:v2'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_unit_dependents:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_unit_inputs:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_unit_inputs:v2'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_unit_naming:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_unit_package_rows:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_unit_routes:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:rust_unit_set:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'derivation:unit_summary:v1'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            ("index", "'definition_exact'", "index_key", "x'01'"),
-            (
-                "index",
-                "'definition_normalized_tail'",
-                "index_key",
-                "x'01'",
-            ),
-            ("index", "'definition_identifier'", "index_key", "x'01'"),
-            ("index", "'reference_identifier'", "index_key", "x'01'"),
-            ("index", "'import_path_segment'", "index_key", "x'01'"),
-            ("index", "'package_membership'", "index_key", "x'01'"),
-            ("index", "'supertype'", "index_key", "x'01'"),
-            ("index", "'supertype_lookup_path'", "index_key", "x'01'"),
-            ("index", "'path_symbol'", "index_key", "x'01'"),
-            (
-                "lookup",
-                "'certified_definition_answer'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'stored_semantic_ir_publication'",
-                "languages,rel_path,subject,digest,parse_variant_kind",
-                "'rust','a.rs',zeroblob(32),zeroblob(32),'empty'",
-            ),
-            (
-                "lookup",
-                "'resolved_name'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'definitions'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'identifier_candidates'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'short_name_candidates'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'declaration_facts'",
-                "rel_path,name,digest,decl_kind",
-                "'a.rs','Thing',zeroblob(32),'function'",
-            ),
-            (
-                "lookup",
-                "'declaration_candidates'",
-                "rel_path,name,digest,decl_kind",
-                "'a.rs','Thing',zeroblob(32),'function'",
-            ),
-            (
-                "lookup",
-                "'signature_metadata'",
-                "rel_path,name,digest,decl_kind",
-                "'a.rs','Thing',zeroblob(32),'function'",
-            ),
-            (
-                "lookup",
-                "'callers'",
-                "rel_path,name,digest,decl_kind",
-                "'a.rs','Thing',zeroblob(32),'function'",
-            ),
-            (
-                "lookup",
-                "'callees'",
-                "rel_path,name,digest,decl_kind",
-                "'a.rs','Thing',zeroblob(32),'function'",
-            ),
-            (
-                "lookup",
-                "'usages'",
-                "rel_path,name,digest,decl_kind",
-                "'a.rs','Thing',zeroblob(32),'function'",
-            ),
-            (
-                "lookup",
-                "'importers'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'reference_candidates'",
-                "rel_path,name,digest,decl_kind",
-                "'a.rs','Thing',zeroblob(32),'function'",
-            ),
-            (
-                "lookup",
-                "'descendants'",
-                "rel_path,name,digest,decl_kind",
-                "'a.rs','Thing',zeroblob(32),'function'",
-            ),
-            (
-                "lookup",
-                "'dispatch'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'procedure_dispatch'",
-                "rel_path,subject,start_byte,end_byte,digest,site_ordinal",
-                "'a.rs',zeroblob(32),0,1,zeroblob(32),0",
-            ),
-            (
-                "lookup",
-                "'procedure_summary'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'workspace_fact'",
-                "languages,workspace_fact_family,digest",
-                "'rust','test',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'structural_name_inventory'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'structural_role_name_inventory'",
-                "rel_path,name,digest,structural_role,structural_keyword",
-                "'a.rs','Thing',zeroblob(32),'call',0",
-            ),
-            (
-                "lookup",
-                "'structural_recovered_inventory'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'rust_copy_absence'",
-                "subject,digest,copy_owning_unit,copy_target_unit,copy_module_path,copy_target_identity_digest,copy_census_version,copy_config_digest,copy_producer_digest",
-                "zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),'a',zeroblob(32),1,zeroblob(32),zeroblob(32)",
-            ),
-            (
-                "lookup",
-                "'external_selection'",
-                "rel_path,name,digest",
-                "'a.rs','Thing',zeroblob(32)",
-            ),
-            (
-                "file",
-                "NULL",
-                "languages,rel_path,blob_oid",
-                "'rust','a.rs','1111111111111111111111111111111111111111'",
-            ),
-            ("path_absent", "NULL", "languages,rel_path", "'rust','a.rs'"),
-            ("scope", "NULL", "languages,digest", "'rust',zeroblob(32)"),
-            ("models", "NULL", "digest", "zeroblob(32)"),
-            ("configuration", "NULL", "digest", "zeroblob(32)"),
-            ("epoch", "NULL", "digest", "zeroblob(32)"),
-            (
-                "policy",
-                "NULL",
-                "subject,digest",
-                "zeroblob(32),zeroblob(32)",
-            ),
-            ("index", "'definitions'", "index_key", "x'01'"),
-            ("artifact", "'semantic_ir'", "subject", "zeroblob(32)"),
-        ];
-        for table in ["policy_read_keys", "class_set_summary_reads"] {
-            for (id, (kind, family, columns, values)) in fixtures.iter().enumerate() {
-                if table == "class_set_summary_reads" && *family == "'rust_copy_absence'" {
-                    continue; // This ledger has never admitted the Copy question.
-                }
-                let (ids, ids_values) = if table == "policy_read_keys" {
-                    ("read_id", format!("{}", id + 100))
-                } else {
-                    ("summary_id,read_ordinal", format!("44,{id}"))
-                };
-                let sql = format!(
-                    "INSERT INTO {table}({ids},key_digest,kind,family,{columns}) VALUES({ids_values},randomblob(32),'{kind}',{family},{values})"
-                );
-                conn.execute_batch(&sql)
-                    .unwrap_or_else(|err| panic!("{sql}: {err}"));
-            }
-        }
-        let rows = |table: &str| {
-            let mut stmt = conn
-                .prepare(&format!("SELECT * FROM {table} ORDER BY 1,2"))
-                .unwrap();
-            let width = stmt.column_count();
-            stmt.query_map([], |row| {
-                (0..width)
-                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-        };
-        let before = [rows("policy_read_keys"), rows("class_set_summary_reads")];
-        conn.execute_batch(
-            POST_BASELINE_MIGRATIONS
-                .iter()
-                .find(|m| m.version == 299)
-                .unwrap()
-                .sql,
-        )
-        .unwrap();
-        assert_eq!(
-            before,
-            [rows("policy_read_keys"), rows("class_set_summary_reads")]
-        );
-    }
-
-    #[test]
     #[hardwon("#10952: Rust inventory Name questions require aligned Rust-only ledger checks")]
     fn migration_299_inventory_name_checks_in_both_ledgers() {
         let conn = Connection::open_in_memory().unwrap();
@@ -6255,121 +4945,6 @@ mod tests {
         }
     }
 
-    #[test]
-    #[hardwon("#9559: summary receipts rejected name-only provider inventory questions")]
-    fn lookup_shape_migration_preserves_rows_and_admits_name_only_lookup() {
-        let predecessor = test_pre_lookup_question_shapes_migration_version();
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|m| m.version <= predecessor)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
-        conn.execute_batch("INSERT INTO class_set_summary_reads(summary_id,read_ordinal,key_digest,kind,digest) VALUES(1,0,zeroblob(32),'models',zeroblob(32))").unwrap();
-        let insert = "INSERT INTO class_set_summary_reads(summary_id,read_ordinal,key_digest,kind,family,name,digest) VALUES(1,1,randomblob(32),'lookup','derivation:jvm_external_provider_inventory:v1','provider',zeroblob(32))";
-        assert!(conn.execute_batch(insert).is_err());
-        conn.execute_batch(
-            POST_BASELINE_MIGRATIONS
-                .iter()
-                .find(|m| {
-                    m.sql
-                        .contains("CREATE TABLE jvm_external_inventory_generation(")
-                })
-                .unwrap()
-                .sql,
-        )
-        .unwrap();
-        let generation: i64 = conn
-            .query_row(
-                "SELECT generation FROM jvm_external_inventory_generation WHERE id=0",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(generation, 0);
-        conn.execute_batch(insert).unwrap();
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM class_set_summary_reads WHERE kind='models' AND digest=zeroblob(32)", [], |row| row.get(0)).unwrap();
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn publication_read_columns_reject_malformed_rows_in_both_general_ledgers() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(CURRENT_FRESH_SCHEMA_SQL).unwrap();
-        // These isolated CHECK probes have no owning summary row.
-        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
-        for table in ["policy_read_keys", "class_set_summary_reads"] {
-            let prefix = if table == "policy_read_keys" {
-                ""
-            } else {
-                "summary_id,read_ordinal,"
-            };
-            let values = if table == "policy_read_keys" {
-                ""
-            } else {
-                "1,0,"
-            };
-            let insert = |extra_columns: &str, extra_values: &str| {
-                format!(
-                    "INSERT INTO {table}({prefix}key_digest,kind,family,languages,rel_path,subject,digest,parse_variant_kind{extra_columns}) VALUES({values}zeroblob(32),'lookup','stored_semantic_ir_publication','raw-go','src/a.go',zeroblob(32),zeroblob(32),'empty'{extra_values})"
-                )
-            };
-            conn.execute_batch(&insert("", "")).unwrap();
-            conn.execute_batch(&format!("DELETE FROM {table}")).unwrap();
-            for (columns, values) in [
-                (",parse_variant_digest", ",zeroblob(32)"),
-                (",blob_oid", ",'0123456789012345678901234567890123456789'"),
-                (",name", ",'unrelated'"),
-            ] {
-                assert!(
-                    conn.execute_batch(&insert(columns, values)).is_err(),
-                    "{table} {columns}"
-                );
-            }
-            let other =
-                insert("", "").replace("'stored_semantic_ir_publication'", "'procedure_summary'");
-            assert!(conn.execute_batch(&other).is_err(), "{table} other family");
-        }
-    }
-
-    #[test]
-    fn migration_279_preserves_existing_general_ledger_rows() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 279)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        // Preserve the ledger rows independently of their owners in this DDL test.
-        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
-        conn.execute_batch("INSERT INTO policy_read_keys(key_digest,kind,digest) VALUES(zeroblob(32),'models',zeroblob(32));
-            INSERT INTO class_set_summary_reads(summary_id,read_ordinal,key_digest,kind,digest) VALUES(1,0,zeroblob(32),'models',zeroblob(32));").unwrap();
-        conn.execute_batch(
-            POST_BASELINE_MIGRATIONS
-                .iter()
-                .find(|migration| migration.version == 279)
-                .unwrap()
-                .sql,
-        )
-        .unwrap();
-        for table in ["policy_read_keys", "class_set_summary_reads"] {
-            let count: i64 = conn
-                .query_row(
-                    &format!(
-                        "SELECT COUNT(*) FROM {table} WHERE kind='models' AND digest=zeroblob(32)"
-                    ),
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(count, 1, "{table}");
-        }
-    }
     use brokk_bifrost_test_macros::hardwon;
     // The EXPLAIN QUERY PLAN pins below run their assertions once against a
     // database with no planner statistics and once with the statistics
@@ -6523,385 +5098,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn residual_conversion_migration_preserves_gap_rows_and_bounds() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 178)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 177).unwrap();
-        conn.execute(
-            "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', 0)",
-            ["a".repeat(40)],
-        )
-        .unwrap();
-        let blob_id = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO semantic_ir_publications(blob_id, lang, producer_epoch,
-             content_digest, source_bytes, outcome, procedure_count, logical_rows,
-             payload_bytes, go_predeclared_builtins, publication_state)
-             VALUES(?1, 'rust', 'fixture', zeroblob(32), 0, 0, 1, 1, 0, jsonb('[]'), 'complete')",
-            [blob_id],
-        )
-        .unwrap();
-        let insert = "INSERT INTO semantic_ir_gaps(blob_id, procedure, gap, point,
-             subject, capability, impacts, kind, discharge, detail, source, evidence)
-             VALUES(?1, 0, ?2, 0, 0, 12, 1, 1, ?3, 0, 0, 0)";
-        conn.execute(insert, rusqlite::params![blob_id, 0, 12])
-            .unwrap();
-        assert!(
-            conn.execute(insert, rusqlite::params![blob_id, 1, 13])
-                .is_err()
-        );
-        conn.execute_batch(include_str!(
-            "../migrations/cache/0178-semantic-ir-residual-conversion.sql"
-        ))
-        .unwrap();
-        conn.execute(insert, rusqlite::params![blob_id, 1, 13])
-            .unwrap();
-        assert!(
-            conn.execute(insert, rusqlite::params![blob_id, 2, 14])
-                .is_err()
-        );
-        let rows = conn
-            .prepare("SELECT gap, discharge FROM semantic_ir_gaps ORDER BY gap")
-            .unwrap()
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(rows, vec![(0, 12), (1, 13)]);
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap(),
-            0
-        );
-        conn.execute(
-            "DELETE FROM semantic_ir_publications WHERE blob_id = ?1",
-            [blob_id],
-        )
-        .unwrap();
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM semantic_ir_gaps", [], |row| row
-                .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn bounded_tree_listing_upgrade_keeps_exact_certificates() {
-        // A store from before 0469 holds exact-rows certificates. The upgrade
-        // reads them as certificates with no bounded-tree record.
-        let conn = test_connection_through_migration(447);
-        conn.pragma_update(None, "foreign_keys", false).unwrap();
-        conn.execute(
-            "INSERT INTO rust_source_listing_certificates
-             (workspace_id,lang,generation,revision,derivation_identity,complete)
-             VALUES ('w','rust',1,1,zeroblob(32),0)",
-            [],
-        )
-        .unwrap();
-        let migration = POST_BASELINE_MIGRATIONS
-            .iter()
-            .find(|migration| migration.version == 469)
-            .expect("bounded-tree listing migration");
-        conn.execute_batch(migration.sql).unwrap();
-        let (tree, digest): (Option<Vec<u8>>, Option<Vec<u8>>) = conn
-            .query_row(
-                "SELECT bounded_tree_oid, materialized_digest
-                 FROM rust_source_listing_certificates",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!((tree, digest), (None, None));
-        let materialized: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM rust_source_listing_materialized",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(materialized, 0);
-        // The record's constraints: a 20-byte tree id and a 32-byte digest.
-        assert!(
-            conn.execute(
-                "UPDATE rust_source_listing_certificates
-                 SET bounded_tree_oid = zeroblob(7), materialized_digest = zeroblob(32)",
-                [],
-            )
-            .is_err(),
-            "a tree id is 20 or 32 bytes"
-        );
-        conn.execute(
-            "UPDATE rust_source_listing_certificates
-             SET bounded_tree_oid = zeroblob(20), materialized_digest = zeroblob(32)",
-            [],
-        )
-        .unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        conn.execute(
-            "INSERT INTO rust_source_listing_materialized
-             VALUES ('w','rust',1,1,'materialized','src/lib.rs')",
-            [],
-        )
-        .unwrap();
-        assert!(
-            conn.execute(
-                "INSERT INTO rust_source_listing_materialized
-                 VALUES ('w','rust',1,1,'nonsense','src/x.rs')",
-                [],
-            )
-            .is_err(),
-            "the role is one of the three kinds"
-        );
-    }
-
-    #[test]
-    #[hardwon("#9925: guarded-pattern migration omitted the candidate gap column")]
-    fn guarded_pattern_gap_upgrade_preserves_both_namespaces() {
-        // Start after the registered prerequisites, retaining raw identities
-        // and the historical publication lineage through 0423.
-        let conn = test_connection_through_migration(423);
-        // The historical constructor mints in 0264; 0411 preserves that installed
-        // lineage. A NULL-only constructor mint must not run on this existing store.
-        let nonce = publication_lineage::require_publication_nonce(&conn).unwrap();
-        for (table, column) in [
-            ("csharp_compilation_sets", "derivation_identity"),
-            ("go_context_selections", "derivation_identity"),
-            ("jvm_context_revisions", "derivation_identity"),
-            ("resolution_unit_summaries", "derivation_identity"),
-            ("rust_source_listing_certificates", "derivation_identity"),
-            ("jvm_external_provider_publications", "projection_identity"),
-            ("rust_crate_reconciliations", "derivation_identity"),
-        ] {
-            assert_eq!(
-                conn.query_row(
-                    "SELECT type FROM pragma_table_info(?1) WHERE name = ?2",
-                    rusqlite::params![table, column],
-                    |row| row.get::<_, String>(0),
-                )
-                .unwrap(),
-                "BLOB",
-                "pre-422 raw identity in {table}"
-            );
-        }
-        let before = schema_object_definitions(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', 0)",
-            ["a".repeat(40)],
-        )
-        .unwrap();
-        let blob = conn.last_insert_rowid();
-        conn.execute("INSERT INTO semantic_ir_publications(blob_id, lang, producer_epoch, content_digest, source_bytes, outcome, procedure_count, logical_rows, payload_bytes, go_predeclared_builtins, publication_state) VALUES(?1, 'rust', 'fixture', zeroblob(32), 0, 0, 0, 2, 4, jsonb('[]'), 'complete')", [blob]).unwrap();
-        let tables = [
-            "semantic_ir_guarded_pattern_projections",
-            "candidate_macro_semantic_ir_guarded_pattern_projections",
-        ];
-        for table in tables {
-            for ordinal in [0, 1] {
-                conn.execute(
-                    &format!("INSERT INTO {table} VALUES(?1, 0, ?2, 0, 0, 0, 0, 0, 1, 0)"),
-                    rusqlite::params![blob, ordinal],
-                )
-                .unwrap();
-            }
-        }
-        let (migration_version, migration_sql) = POST_BASELINE_MIGRATIONS
-            .iter()
-            .find(|migration| migration.version == 424)
-            .map(|migration| (migration.version, migration.sql))
-            .expect("guarded-pattern gap migration");
-        assert!(
-            conn.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))
-                .unwrap()
-        );
-        conn.execute_batch(migration_sql)
-            .expect("apply guarded-pattern gap migration with foreign keys enabled");
-        conn.pragma_update(None, "user_version", migration_version)
-            .unwrap();
-        assert_eq!(cache_migration_version(&conn).unwrap(), migration_version);
-        assert_eq!(
-            publication_lineage::require_publication_nonce(&conn).unwrap(),
-            nonce
-        );
-        for table in tables {
-            assert_eq!(
-                conn.query_row(
-                    &format!("SELECT count(*) FROM {table} WHERE gap IS NULL"),
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap(),
-                2
-            );
-            conn.execute(&format!("UPDATE {table} SET gap = 7 WHERE ordinal = 0"), [])
-                .unwrap();
-            assert_eq!(
-                conn.query_row(
-                    &format!("SELECT gap FROM {table} WHERE ordinal = 0"),
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap(),
-                7
-            );
-            assert!(
-                conn.execute(&format!("UPDATE {table} SET gap = 7 WHERE ordinal = 1"), [])
-                    .is_err()
-            );
-            assert!(
-                conn.execute(
-                    &format!("UPDATE {table} SET gap = -1 WHERE ordinal = 1"),
-                    []
-                )
-                .is_err()
-            );
-            assert_eq!(
-                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
-                    .get::<_, i64>(0))
-                    .unwrap(),
-                2
-            );
-        }
-        // Reverse in migration order, retaining the legacy rows and schema.
-        for (table, index) in [
-            (tables[1], "candidate_macro_semantic_ir_guarded_pattern_gap"),
-            (tables[0], "semantic_ir_guarded_pattern_gap"),
-        ] {
-            conn.execute_batch(&format!(
-                "DROP INDEX {index}; ALTER TABLE {table} DROP COLUMN gap;"
-            ))
-            .unwrap();
-            assert_eq!(
-                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
-                    .get::<_, i64>(0))
-                    .unwrap(),
-                2
-            );
-        }
-        assert_eq!(schema_object_definitions(&conn).unwrap(), before);
-    }
-
-    #[test]
-    fn candidate_macro_migration_preserves_rows_and_publication_lifetime() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 314) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.execute(
-            "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', 0)",
-            ["a".repeat(40)],
-        )
-        .unwrap();
-        let blob = conn.last_insert_rowid();
-        conn.execute("INSERT INTO semantic_ir_publications(blob_id, lang, producer_epoch, content_digest, source_bytes, outcome, procedure_count, logical_rows, payload_bytes, go_predeclared_builtins, publication_state) VALUES(?1, 'rust', 'fixture', zeroblob(32), 0, 0, 0, 2, 4, jsonb('[]'), 'complete')", [blob]).unwrap();
-        conn.execute(
-            "INSERT INTO semantic_ir_texts VALUES(?1, 0, 'base')",
-            [blob],
-        )
-        .unwrap();
-        let before = raw_schema_object_definitions(&conn).unwrap();
-        let candidate_macro_migration = POST_BASELINE_MIGRATIONS
-            .iter()
-            .find(|migration| migration.version == 314)
-            .unwrap();
-        conn.execute_batch(candidate_macro_migration.sql).unwrap();
-        let after = raw_schema_object_definitions(&conn).unwrap();
-        for object in before {
-            assert!(
-                after.contains(&object),
-                "existing object changed: {object:?}"
-            );
-        }
-        assert_eq!(
-            conn.query_row(
-                "SELECT text FROM semantic_ir_texts WHERE blob_id=?1",
-                [blob],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
-            "base"
-        );
-        let guarded_tables = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'candidate_macro_semantic_ir_*' ORDER BY name").unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-        assert_eq!(guarded_tables.len(), 50);
-        for guarded in &guarded_tables {
-            if guarded == "candidate_macro_semantic_ir_candidates" {
-                continue;
-            }
-            let base = guarded.strip_prefix("candidate_macro_").unwrap();
-            let columns = |name: &str| {
-                conn.prepare(&format!(
-                    "SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info('{name}')"
-                ))
-                .unwrap()
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, i64>(4)?,
-                    ))
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-            };
-            assert_eq!(columns(guarded), columns(base), "{guarded}");
-        }
-        conn.execute(
-            "INSERT INTO candidate_macro_semantic_ir_texts VALUES(?1, 0, 'alternate')",
-            [blob],
-        )
-        .unwrap();
-        conn.execute(
-            "DELETE FROM semantic_ir_publications WHERE blob_id=?1",
-            [blob],
-        )
-        .unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM candidate_macro_semantic_ir_texts",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        conn.execute("INSERT INTO semantic_ir_publications(blob_id, lang, producer_epoch, content_digest, source_bytes, outcome, procedure_count, logical_rows, payload_bytes, go_predeclared_builtins, publication_state) VALUES(?1, 'rust', 'fixture', zeroblob(32), 0, 0, 0, 1, 0, jsonb('[]'), 'complete')", [blob]).unwrap();
-        conn.execute(
-            "INSERT INTO candidate_macro_semantic_ir_texts VALUES(?1, 0, 'alternate')",
-            [blob],
-        )
-        .unwrap();
-        conn.execute("DELETE FROM blobs WHERE id=?1", [blob])
-            .unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM candidate_macro_semantic_ir_texts",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap(),
-            0
-        );
-    }
-
     fn current_rust_connection() -> Connection {
         let mut connection = Connection::open_in_memory().expect("open in-memory cache DB");
         configure_connection(&mut connection).expect("configure cache DB");
@@ -6909,13 +5105,17 @@ mod tests {
         connection
     }
 
-    fn seal_rust_source_manifest(conn: &Connection, blob_id: i64) -> rusqlite::Result<usize> {
-        conn.execute(
+    fn seal_rust_source_manifest(
+        conn: &Connection,
+        blob_id: i64,
+    ) -> std::result::Result<usize, crate::analyzer::store_error::StoreError> {
+        seal_validation::validate_source_fact_seal(conn, blob_id)?;
+        Ok(conn.execute(
             "UPDATE source_fact_manifests
                 SET publication_state = 'complete'
               WHERE blob_id = ?1",
             [blob_id],
-        )
+        )?)
     }
 
     #[cfg(unix)]
@@ -6937,22 +5137,18 @@ mod tests {
         tempfile::NamedTempFile::new_in(directory).is_err()
     }
 
-    #[path = "closed_version_reclaim_migration.rs"]
-    mod closed_version_reclaim_migration;
+    #[path = "child_seal_triggers.rs"]
+    mod child_seal_triggers;
     #[path = "cpp_class_templates.rs"]
     mod cpp_class_templates;
-    #[path = "csharp_compilation_migration.rs"]
-    mod csharp_compilation_migration;
     #[path = "foreign_key_lookup_plans.rs"]
     mod foreign_key_lookup_plans;
-    #[path = "policy_unit_operands.rs"]
-    mod policy_unit_operands;
     #[path = "resolution_schema.rs"]
     mod resolution_schema;
-    #[path = "rust_crate_rows.rs"]
-    mod rust_crate_rows;
     #[path = "rust_item_macros.rs"]
     mod rust_item_macros;
+    #[path = "rust_topology_retirement.rs"]
+    mod rust_topology_retirement;
     #[path = "workspace_fact_family.rs"]
     mod workspace_fact_family;
 
@@ -7275,6 +5471,171 @@ mod tests {
         lock.unlock().unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14407: symlink swaps must not cause stale lock retries to spin")]
+    fn symlinked_lock_path_is_rejected_after_open() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("original.lock");
+        let path = temp.path().join("cache.lock");
+        let file = File::create(&original).unwrap();
+        file.try_lock().unwrap();
+        symlink(&original, &path).unwrap();
+        let error = held_lock_file_was_unlinked(&file, &path).unwrap_err();
+        assert!(
+            error.contains("refusing to follow symlinked cache lock"),
+            "{error}"
+        );
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14407: NFS silly-renamed lock inodes retain a link after retirement")]
+    fn renamed_lock_no_longer_matches_sidecar() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lease.lock");
+        let file = File::create(&path).unwrap();
+        file.try_lock().unwrap();
+        assert!(!held_lock_file_was_unlinked(&file, &path).unwrap());
+        std::fs::rename(&path, temp.path().join(".nfs-retired")).unwrap();
+        assert_eq!(file.metadata().unwrap().nlink(), 1);
+        assert!(held_lock_file_was_unlinked(&file, &path).unwrap());
+        File::create(&path).unwrap();
+        assert!(held_lock_file_was_unlinked(&file, &path).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14407: PR #17637 retirement must not claim an unlinked lock inode")]
+    fn retirement_rejects_unlinked_claims() {
+        for (suffix, renamed) in [INITIAL_BUILD_LOCK_SUFFIX, SUMMARY_PASS_LOCK_SUFFIX]
+            .into_iter()
+            .flat_map(|suffix| [(suffix, false), (suffix, true)])
+        {
+            let temp = tempfile::tempdir().unwrap();
+            // Retirement canonicalizes the store's directory before naming
+            // its locks, and macOS temp directories sit behind the
+            // /var -> /private/var link. Name the store canonically, or the
+            // hook never matches and nothing replaces the lock.
+            let store = temp.path().canonicalize().unwrap().join("cache.db");
+            Connection::open(&store)
+                .unwrap()
+                .execute_batch("CREATE TABLE t(x);")
+                .unwrap();
+            let path = store_file_with_suffix(&store, suffix);
+            std::fs::write(&path, b"").unwrap();
+            let target = path.clone();
+            let replaced = std::rc::Rc::new(std::cell::Cell::new(false));
+            let hook_replaced = std::rc::Rc::clone(&replaced);
+            BEFORE_RETIREMENT_LOCK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |path| {
+                    if path == target {
+                        hook_replaced.set(true);
+                        if renamed {
+                            std::fs::rename(path, path.with_extension("nfs-retired")).unwrap();
+                        } else {
+                            std::fs::remove_file(path).unwrap();
+                        }
+                        std::fs::write(path, b"").unwrap();
+                    }
+                }));
+            });
+            let result = delete_store_if_idle(&store);
+            BEFORE_RETIREMENT_LOCK.with(|hook| *hook.borrow_mut() = None);
+            assert!(
+                replaced.get(),
+                "hook never replaced {path:?} (renamed: {renamed})"
+            );
+            assert!(!result.unwrap());
+            assert!(store.exists());
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14407: the version-store sweeper retired a database but orphaned its summary-pass lock"
+    )]
+    fn version_sweep_unlinks_lock_sidecars_only_with_their_retired_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path().canonicalize().unwrap();
+        // Sub-floor versions are sweep candidates whatever their age.
+        let create_store = |version: i64, sidecars: &[&str]| {
+            let store = cache_dir.join(cache_db_file_name_for_version(version));
+            Connection::open(&store)
+                .unwrap()
+                .execute_batch("CREATE TABLE obsolete(value TEXT) STRICT;")
+                .unwrap();
+            for suffix in sidecars {
+                std::fs::write(store_file_with_suffix(&store, suffix), b"").unwrap();
+            }
+            store
+        };
+        let idle = create_store(100, &STORE_LOCK_SIDECAR_SUFFIXES);
+        // A pass that opened the lease before retirement and waits on it. Unix
+        // only: Windows keeps an open file's name until its last handle closes.
+        #[cfg(unix)]
+        let waiter = File::open(store_file_with_suffix(&idle, SUMMARY_PASS_LOCK_SUFFIX)).unwrap();
+        // Every lock sidecar is missing; retirement must not trip on NotFound.
+        let bare = create_store(101, &[]);
+        let opened = create_store(102, &STORE_LOCK_SIDECAR_SUFFIXES);
+        let reader = Connection::open(&opened).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        reader
+            .query_row("SELECT count(*) FROM obsolete", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        let leased = create_store(103, &STORE_LOCK_SIDECAR_SUFFIXES);
+        let lease = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(store_file_with_suffix(&leased, SUMMARY_PASS_LOCK_SUFFIX))
+            .unwrap();
+        lease.try_lock().unwrap();
+
+        let assert_retired = |store: &Path| {
+            for suffix in STORE_FILE_SUFFIXES
+                .into_iter()
+                .chain(STORE_LOCK_SIDECAR_SUFFIXES)
+            {
+                let path = store_file_with_suffix(store, suffix);
+                assert!(!path.try_exists().unwrap(), "retirement left {path:?}");
+            }
+        };
+        let mut removed = sweep_disused_version_stores(&cache_dir).unwrap();
+        removed.sort();
+        assert_eq!(removed, [idle.clone(), bare.clone()]);
+        #[cfg(unix)]
+        assert!(
+            held_lock_file_was_unlinked(
+                &waiter,
+                &store_file_with_suffix(&idle, SUMMARY_PASS_LOCK_SUFFIX)
+            )
+            .unwrap()
+        );
+        assert_retired(&idle);
+        assert_retired(&bare);
+        for store in [&opened, &leased] {
+            assert!(store.try_exists().unwrap(), "sweep removed live {store:?}");
+            for suffix in STORE_LOCK_SIDECAR_SUFFIXES {
+                let path = store_file_with_suffix(store, suffix);
+                assert!(path.try_exists().unwrap(), "sweep unlinked live {path:?}");
+            }
+        }
+
+        drop(reader);
+        drop(lease);
+        let mut removed = sweep_disused_version_stores(&cache_dir).unwrap();
+        removed.sort();
+        assert_eq!(removed, [opened.clone(), leased.clone()]);
+        assert_retired(&opened);
+        assert_retired(&leased);
+    }
+
     #[test]
     #[hardwon(
         "33617a10c849: version-keyed cache databases orphaned their staging, and sharing one directory exposed caller-owned directories"
@@ -7343,7 +5704,7 @@ mod tests {
         for path in [&store, &staging, &lock] {
             assert!(!path.try_exists().unwrap(), "retirement left {path:?}");
         }
-        assert!(summary_path.try_exists().unwrap());
+        assert!(!summary_path.try_exists().unwrap());
         assert_eq!(std::fs::read(unrelated_file).unwrap(), b"caller data");
     }
 
@@ -7897,15 +6258,16 @@ mod tests {
         let mut interrupted = leave_interrupted_upgrade(&root, "Ab12Cd");
         interrupted.extend(leave_interrupted_upgrade(&root, "Ef34Gh"));
         std::fs::create_dir(root.join("semantic-packs")).unwrap();
+        let future = cache_db_file_name_for_version(CURRENT_MIGRATION_VERSION + 1);
         let bystanders: Vec<(PathBuf, String)> = [
             ".gitignore",
-            "bifrost_cache.v150.db",
-            "bifrost_cache.v150.db-wal",
+            &future,
+            &format!("{future}-wal"),
             "bifrost_cache.db.schema14.bak",
             "catalog.db",
             "catalog.db-wal",
             "semantic-packs/catalog.db",
-            "bifrost_cache.v150.db.initial-build.lock",
+            &format!("{future}{INITIAL_BUILD_LOCK_SUFFIX}"),
             &format!("{}{INITIAL_BUILD_LOCK_SUFFIX}", cache_db_file_name()),
         ]
         .iter()
@@ -7989,49 +6351,6 @@ mod tests {
             .expect("importer thread panicked")
             .unwrap_err();
         assert!(error.contains("SQLite error"), "{error}");
-    }
-
-    #[test]
-    fn persistent_writer_registers_seal_validation() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = open_unified_connection(&dir.path().join("seal.db")).unwrap();
-        conn.execute_batch(
-            "INSERT INTO blobs(id, blob_oid, lang, generation)
-               VALUES(64, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'go', 0);
-             INSERT INTO resolution_fragment_interiors(
-               blob_id, lang, semantic_language, producer_epoch, interior_digest,
-               expected_semantic_site_count, logical_rows, payload_bytes, publication_state
-             ) VALUES(64, 'go', 'go', 'seal-test', zeroblob(32), 0, 1, 0, 'building');",
-        )
-        .unwrap();
-        assert_eq!(
-            conn.execute(
-                "UPDATE resolution_fragment_interiors SET publication_state = 'complete'
-                 WHERE blob_id = 64",
-                [],
-            )
-            .unwrap(),
-            1,
-        );
-        let validates: bool = conn
-            .query_row("SELECT bifrost_seal_validates(1)", [], |row| row.get(0))
-            .unwrap();
-        assert!(validates, "test builds validate even unsampled blobs");
-        // A raw connection must fail loudly, including for an empty UPDATE.
-        let raw = Connection::open(dir.path().join("seal.db")).unwrap();
-        let error = raw
-            .execute(
-                "UPDATE resolution_fragment_interiors SET publication_state = 'complete'
-             WHERE blob_id = 65",
-                [],
-            )
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("no such function: bifrost_seal_validates"),
-            "{error}"
-        );
     }
 
     fn open_in_memory_cache() -> Connection {
@@ -8251,20 +6570,6 @@ mod tests {
             [blob_id],
         )
         .unwrap();
-        assert!(
-            conn.execute(
-                "UPDATE unit_signature_parameters SET name = 'other' WHERE blob_id = ?1",
-                [blob_id]
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "DELETE FROM unit_signature_parameters WHERE blob_id = ?1",
-                [blob_id]
-            )
-            .is_err()
-        );
         conn.execute("DELETE FROM blobs WHERE id = ?1", [blob_id])
             .unwrap();
         assert_eq!(
@@ -8359,7 +6664,7 @@ mod tests {
             .unwrap();
         for table in [
             "source_declaration_visibility_manifests",
-            "source_declaration_visibilities",
+            "source_declarations",
             "source_native_declaration_bridges",
             "source_declaration_metadata_bridges",
         ] {
@@ -8454,8 +6759,7 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO source_declaration_visibilities(blob_id, declaration_id, visibility)
-             VALUES(?1, 0, 'public')",
+            "UPDATE source_declarations SET visibility = 'public' WHERE blob_id = ?1 AND declaration_id = 0",
             [canonical_blob],
         )
         .unwrap();
@@ -8569,8 +6873,7 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO source_declaration_visibilities(blob_id, declaration_id, visibility)
-             VALUES(?1, 0, 'public')",
+            "UPDATE source_declarations SET visibility = 'public' WHERE blob_id = ?1 AND declaration_id = 0",
             [canonical_blob],
         )
         .unwrap();
@@ -8641,17 +6944,6 @@ mod tests {
             [incomplete_blob],
         )
         .unwrap();
-        assert!(
-            conn.execute(
-                "INSERT INTO source_declaration_visibility_manifests(
-                   blob_id, facts_version, visibility_count,
-                   native_bridge_count, metadata_bridge_count
-                 ) VALUES(?1, 1, 0, 0, 0)",
-                [incomplete_blob],
-            )
-            .is_err(),
-            "the family marker must reject an uncovered nonsynthetic metadata row"
-        );
         let (visibility, available): (Option<String>, i64) = conn
             .query_row(
                 "SELECT callable_declared_visibility, metadata_available
@@ -8730,8 +7022,7 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO source_declaration_visibilities(blob_id, declaration_id, visibility)
-             VALUES(?1, 0, 'public')",
+            "UPDATE source_declarations SET visibility = 'public' WHERE blob_id = ?1 AND declaration_id = 0",
             [blob_id],
         )
         .unwrap();
@@ -8762,14 +7053,15 @@ mod tests {
             rusqlite::params![blob_id, vec![5_u8; 32]],
         )
         .unwrap();
+        let error = seal_validation::validate_resolution_fragment_seal(&conn, blob_id).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            crate::analyzer::store_error::StoreErrorKind::Corrupt
+        );
         assert!(
-            conn.execute(
-                "UPDATE resolution_fragment_interiors SET publication_state = 'complete'
-                 WHERE blob_id = ?1",
-                [blob_id],
-            )
-            .is_err(),
-            "native completion must reject a bridge whose source site is absent"
+            error
+                .to_string()
+                .contains("source native declaration bridge does not name a definition site")
         );
     }
 
@@ -8937,48 +7229,6 @@ mod tests {
         );
         assert!(
             conn.execute(
-                "UPDATE unit_signature_metadata_signatures
-                    SET signature_ordinal = 0
-                  WHERE blob_id = ?1 AND unit_key = 1 AND metadata_ordinal = 0",
-                [blob_id],
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "DELETE FROM unit_signature_metadata_signatures
-                  WHERE blob_id = ?1 AND unit_key = 1 AND metadata_ordinal = 0",
-                [blob_id],
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "UPDATE unit_signatures SET text = 'changed'
-                  WHERE blob_id = ?1 AND unit_key = 1 AND ordinal = 0",
-                [blob_id],
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "UPDATE unit_signature_metadata SET label = 'changed'
-                  WHERE blob_id = ?1 AND unit_key = 1 AND ordinal = 0",
-                [blob_id],
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO unit_signature_metadata(
-                   blob_id, lang, unit_key, ordinal, label, parameters
-                 ) VALUES(?1, 'java', 1, 1, 'extra', '[]')",
-                [blob_id],
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
                 "UPDATE blob_meta SET signature_metadata_count = 2
                   WHERE blob_id = ?1",
                 [blob_id],
@@ -9046,1555 +7296,11 @@ mod tests {
     }
 
     #[test]
-    #[hardwon("#5664: Go summary retirement left members and containers orphaned during upgrades")]
-    fn go_domain_migration_withdraws_v1_contexts_and_summary_rows() {
-        // #6291: later compatible migrations must not move this regression's
-        // starting schema past 0206 or replace the Go upgrade it exercises.
-        let go_domain_migration = POST_BASELINE_MIGRATIONS
-            .iter()
-            .find(|migration| migration.version == 206)
-            .expect("Go domain migration remains in the compatible chain");
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < go_domain_migration.version)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.execute_batch("INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064d',0),'go',0,1);
-          INSERT INTO go_context_selections VALUES(1,printf('%064d',0),'go',0,1,zeroblob(32),1);
-          INSERT INTO go_context_publications VALUES(1,1,zeroblob(32),0,jsonb('[]'));
-          INSERT INTO go_context_heads VALUES(1,1);
-          INSERT INTO go_package_instances(context_id,tool_import_path,package_name,for_test,provider_directory,provider_digest,complete,gaps,unit_key)
-            VALUES(1,'example.test/root','root','','',zeroblob(32),0,jsonb('[]'),randomblob(32));
-          INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_version,complete,publication_state)
-            VALUES(1,'go','go_package',randomblob(32),randomblob(32),'test',1,0,'building');
-          INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,profile_digest)
-            VALUES(printf('%064d',0),'go',0,randomblob(32),1,1,zeroblob(32));").unwrap();
-        conn.execute_batch("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(1,printf('%040d',1),'go',0);
-          INSERT INTO resolution_unit_summary_members VALUES(1,0,1,'main.go','source');
-          INSERT INTO resolution_unit_summary_containers VALUES(1,'',NULL);
-          INSERT INTO resolution_unit_summary_placements(summary_id,container_path,member_ordinal,scope_ordinal) VALUES(1,'',0,0);
-          INSERT INTO resolution_unit_summary_dependencies VALUES(1,0,zeroblob(32),zeroblob(32),'external',NULL);
-          INSERT INTO resolution_unit_summary_dependency_names VALUES(1,'normal','dep',0);
-          INSERT INTO resolution_unit_summary_imports(summary_id,blob_id,import_id,kind,import_definition_key,dependency_ordinal,state) VALUES(1,1,0,'named',0,0,'resolved');
-          INSERT INTO resolution_unit_summary_reads VALUES(1,0,'epoch',zeroblob(32),zeroblob(32));
-          INSERT INTO resolution_unit_summary_gaps VALUES(1,'test','',jsonb('{}'));").unwrap();
-        validate_foreign_keys(&conn).unwrap();
-        // Match migrate(): historical DDL cannot rely on cascading FK actions.
-        conn.pragma_update(None, "foreign_keys", false).unwrap();
-        conn.execute_batch(go_domain_migration.sql).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for table in [
-            "go_context_selections",
-            "go_context_publications",
-            "go_package_instances",
-            "go_package_files",
-            "go_package_imports",
-            "go_context_domain_modules",
-            "resolution_unit_summary_versions",
-            "resolution_unit_summaries",
-            "resolution_unit_summary_members",
-            "resolution_unit_summary_containers",
-            "resolution_unit_summary_placements",
-            "resolution_unit_summary_dependencies",
-            "resolution_unit_summary_dependency_names",
-            "resolution_unit_summary_imports",
-            "resolution_unit_summary_reads",
-            "resolution_unit_summary_gaps",
-        ] {
-            let count: i64 = conn
-                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(count, 0, "migration must withdraw v1 {table}");
-        }
-        validate_foreign_keys(&conn).unwrap();
-    }
-
-    #[test]
-    fn shared_summary_placement_migration_and_foreign_keys() {
-        let mut conn = create_current_baseline_without_migration();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 190)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        let header = "INSERT INTO resolution_unit_summaries(summary_id, lang, unit_kind, unit_key, summary_digest, producer_epoch, derivation_version, complete, publication_state) VALUES(?1,?2,?3,zeroblob(32),?4,'test',1,0,'building')";
-        conn.execute(
-            header,
-            rusqlite::params![1, "go", "go_package", [1u8; 32].as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            header,
-            rusqlite::params![2, "rust", "rust_crate", [2u8; 32].as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO blobs(blob_oid,lang,generation) VALUES(?1,'rust',0)",
-            [seeded_oid("shared-summary-member")],
-        )
-        .unwrap();
-        let blob = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO resolution_unit_summary_members VALUES(2,0,?1,'src/lib.rs','declared')",
-            [blob],
-        )
-        .unwrap();
-        conn.execute_batch("INSERT INTO rust_resolution_unit_summary_containers VALUES(2,'crate','module','root');
-            INSERT INTO rust_resolution_unit_summary_placements VALUES(2,'crate',0,'declared',0,NULL,NULL);
-            INSERT INTO rust_resolution_unit_summary_root_routes(summary_id,member_ordinal,module_path,route_key,reference_source_site,target_unit_key,target_module_path,target_name) VALUES(2,0,'crate',1,1,zeroblob(32),'crate','Item');").unwrap();
-        conn.pragma_update(
-            None,
-            "user_version",
-            POST_BASELINE_MIGRATIONS
-                .iter()
-                .rfind(|migration| migration.version < 190)
-                .unwrap()
-                .version,
-        )
-        .unwrap();
-        // Preserve the Go row through the placement migration and its successors.
-        // Migration 0206 deliberately withdraws the old Go summary family.
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| (190..206).contains(&migration.version))
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 205).unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT group_concat(lang) FROM resolution_unit_summaries",
-                [],
-                |row| row.get::<_, String>(0)
-            )
-            .unwrap(),
-            "go"
-        );
-        for old in [
-            "rust_resolution_unit_summary_containers",
-            "rust_resolution_unit_summary_placements",
-            "rust_resolution_unit_summary_dependency_names",
-        ] {
-            assert!(
-                !conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)",
-                        [old],
-                        |row| row.get::<_, bool>(0)
-                    )
-                    .unwrap()
-            );
-        }
-        conn.execute(
-            header,
-            rusqlite::params![2, "rust", "rust_crate", [2u8; 32].as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resolution_unit_summary_members VALUES(2,0,?1,'src/lib.rs','declared')",
-            [blob],
-        )
-        .unwrap();
-        conn.execute_batch("INSERT INTO resolution_unit_summary_containers VALUES(2,'',NULL);
-            INSERT INTO resolution_unit_summary_placements(summary_id,container_path,member_ordinal,scope_ordinal) VALUES(2,'',0,0);
-            INSERT INTO rust_resolution_unit_summary_container_attributes(summary_id,container_path,kind) VALUES(2,'','module');
-            INSERT INTO rust_resolution_unit_summary_placement_attributes(summary_id,container_path,member_ordinal,placement,source_kind) VALUES(2,'',0,'root','declared');
-            INSERT INTO resolution_unit_summary_dependencies VALUES(2,0,zeroblob(32),zeroblob(32),'external',NULL);
-            INSERT INTO rust_resolution_unit_summary_root_routes(summary_id,member_ordinal,module_path,route_key,reference_source_site,target_unit_key,target_module_path,target_name) VALUES(2,0,'crate',1,1,zeroblob(32),'crate','Item');
-            INSERT INTO resolution_unit_summary_dependency_names VALUES(2,'normal','first',0),(2,'normal','alias',0),(2,'dev','first',NULL);").unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT module_path FROM rust_unit_summary_containers WHERE summary_id=2",
-                [],
-                |row| row.get::<_, String>(0)
-            )
-            .unwrap(),
-            "crate"
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_unit_summary_placements(summary_id,container_path,member_ordinal,scope_ordinal) VALUES(2,'missing',0,0)",
-                []
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_unit_summary_placements(summary_id,container_path,member_ordinal,scope_ordinal) VALUES(2,'',1,0)",
-                []
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_unit_summary_containers VALUES(2,'child',NULL)",
-                []
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_unit_summary_dependency_names VALUES(2,'normal','first',1)",
-                []
-            )
-            .is_err()
-        );
-        conn.execute(
-            "DELETE FROM resolution_unit_summary_containers WHERE summary_id=2",
-            [],
-        )
-        .unwrap();
-        for table in [
-            "resolution_unit_summary_placements",
-            "rust_resolution_unit_summary_container_attributes",
-            "rust_resolution_unit_summary_placement_attributes",
-            "rust_resolution_unit_summary_root_routes",
-        ] {
-            assert_eq!(
-                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
-                    .get::<_, i64>(0))
-                    .unwrap(),
-                0
-            );
-        }
-        conn.execute(
-            "DELETE FROM resolution_unit_summaries WHERE summary_id=2",
-            [],
-        )
-        .unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_unit_summary_dependency_names",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        validate_foreign_keys(&conn).unwrap();
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_unit_summaries WHERE lang='go'",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        validate_foreign_keys(&conn).unwrap();
-    }
-
-    #[test]
-    fn executable_scope_owner_migration_preserves_children_and_scope_kinds() {
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 180)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.execute(
-            "INSERT INTO blobs(blob_oid,lang,generation) VALUES(?1,'rust',0)",
-            [seeded_oid("executable-scope-migration")],
-        )
-        .unwrap();
-        let blob = conn.last_insert_rowid();
-        conn.execute("INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,expected_semantic_site_count,logical_rows,payload_bytes,publication_state) VALUES(?1,'rust','rust','test',zeroblob(32),0,1,0,'building')", [blob]).unwrap();
-        conn.execute(
-            "INSERT INTO resolution_member_scope_properties VALUES(?1,1,10)",
-            [blob],
-        )
-        .unwrap();
-        conn.execute("INSERT INTO resolution_member_owner_properties(blob_id,definition_semantic_key,owner_definition_semantic_key,owner_scope_head_node_key,member_kind,member_access,qualifier_compatibility) VALUES(?1,2,1,10,'method','instance','runtime_only')", [blob]).unwrap();
-        conn.pragma_update(None, "user_version", 179).unwrap();
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT scope_kind FROM resolution_member_scope_properties WHERE blob_id=?1",
-                [blob],
-                |row| row.get::<_, String>(0)
-            )
-            .unwrap(),
-            "type_body"
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_member_owner_properties WHERE blob_id=?1",
-                [blob],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            1
-        );
-        conn.execute("INSERT INTO resolution_member_scope_properties VALUES(?1,2,11,'executable'),(?1,2,12,'executable')", [blob]).unwrap();
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_member_scope_properties VALUES(?1,1,13,'type_body')",
-                [blob]
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_member_scope_properties VALUES(?1,3,11,'executable')",
-                [blob]
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_member_scope_properties VALUES(?1,3,14,'block')",
-                [blob]
-            )
-            .is_err()
-        );
-        validate_foreign_keys(&conn).unwrap();
-        conn.execute("DELETE FROM blobs WHERE id=?1", [blob])
-            .unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_member_scope_properties",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_member_owner_properties",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        assert!(current_schema_is_valid(&conn).unwrap());
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#5141: semantic language was incorrectly constrained to the owner blob dialect"
-    )]
-    fn class_set_storage_identity_migration_preserves_owned_rows_and_constraints() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 193)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 192).unwrap();
-        let blob_id = insert_visibility_blob_fixture(&conn, "class-set-owner-migration", None, 1);
-        conn.execute_batch(&format!(
-            "INSERT INTO class_set_root_result_generations VALUES(
-               41, 'java', zeroblob(32), zeroblob(32), zeroblob(32),
-               zeroblob(32), zeroblob(32), 1, 0);
-             INSERT INTO class_set_finding_free_root_results VALUES(
-               42, 41, zeroblob(32), 'Owner.java', {blob_id}, 'java',
-               'complete', 0, 1, 17, zeroblob(32), 0);
-             INSERT INTO class_set_finding_free_root_rows(
-               result_id, row_ordinal, rel_path, start_byte, start_line,
-               start_byte_column, end_byte, end_line, end_byte_column,
-               member, atom_kind, class_name, class_set_status
-             ) VALUES(42, 0, 'Owner.java', 0, 0, 0, 1, 0, 1,
-                      'member', 'workspace', 'Owner', 'known');
-             INSERT INTO class_set_procedure_surfaces(
-               surface_id, surface_digest, procedure_lineage, owner_rel_path,
-               owner_blob_id, lang, artifact_public_identity, artifact_content_identity,
-               schema_version, local_structure_digest, behavior_read_digest,
-               carrier_semantics_digest, direct_calls_digest, call_count, binding_count,
-               entered_count, lexical_child_count, read_count, completion, published_at,
-               exact_behavior_digest, exact_provenance_digest
-             ) VALUES(43, zeroblob(32), zeroblob(32), 'Owner.java', {blob_id}, 'java',
-                      zeroblob(32), zeroblob(32), 1, zeroblob(32), zeroblob(32),
-                      zeroblob(32), zeroblob(32), 0, 0, 0, 1, 0, 'complete', 0,
-                      zeroblob(32), zeroblob(32));
-             INSERT INTO class_set_procedure_surface_lexical_children VALUES(
-               43, 0, zeroblob(32), 'Owner.java', 'java',
-               zeroblob(32), zeroblob(32), zeroblob(32));
-             INSERT INTO class_set_summaries(
-               summary_id, lookup_digest, procedure_lineage, owner_rel_path, owner_blob_id,
-               lang, artifact_public_identity, artifact_content_identity, schema_version,
-               semantics_digest, context_digest, behavior_read_digest, dependency_digest,
-               carrier_digest, field_slots_digest, entry_fact_ordinal, fact_count,
-               exit_count, reached_count, dependency_count, read_count, charge_count,
-               completion, budget_mode, output_digest, content_digest, published_at,
-               root_surface_digest, direct_calls_digest
-             ) VALUES(44, zeroblob(32), zeroblob(32), 'Owner.java', {blob_id}, 'java',
-                      zeroblob(32), zeroblob(32), 1, zeroblob(32), zeroblob(32),
-                      zeroblob(32), zeroblob(32), zeroblob(32), zeroblob(32),
-                      0, 1, 1, 0, 0, 0, 1, 'complete', 'exhaustive',
-                      zeroblob(32), zeroblob(32), 0, zeroblob(32), zeroblob(32));
-             INSERT INTO class_set_summary_charges VALUES(44, 'fact', 1);"
-        ))
-        .unwrap();
-
-        // Migration 211 discards every class-set summary and surface, so the
-        // rows this test follows stop at the chain before it. As in `migrate`,
-        // a rebuilt parent must not cascade into its children.
-        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| (193..211).contains(&migration.version))
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-
-        for (table, key, id) in [
-            ("class_set_finding_free_root_results", "result_id", 42),
-            ("class_set_procedure_surfaces", "surface_id", 43),
-            ("class_set_summaries", "summary_id", 44),
-        ] {
-            let owner: (i64, String) = conn
-                .query_row(
-                    &format!("SELECT owner_blob_id, lang FROM {table} WHERE {key} = ?1"),
-                    [id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap();
-            assert_eq!(owner, (blob_id, "java".into()));
-        }
-        assert_eq!(
-            conn.query_row(
-                "SELECT payload_text_bytes FROM class_set_finding_free_root_results WHERE result_id = 42",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            21
-        );
-        for table in [
-            "class_set_finding_free_root_rows",
-            "class_set_procedure_surface_lexical_children",
-            "class_set_summary_charges",
-        ] {
-            assert_eq!(
-                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap(),
-                1
-            );
-        }
-        assert!(
-            conn.execute(
-                "UPDATE class_set_summaries SET root_surface_digest = NULL",
-                []
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "UPDATE class_set_summaries SET direct_calls_digest = NULL",
-                []
-            )
-            .is_err()
-        );
-
-        // A dialect-specific physical owner must coexist with a coarse semantic
-        // language. The root generation still enforces its semantic language.
-        conn.execute(
-            "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'typescript:ts', 0)",
-            [seeded_oid("class-set-typescript-owner")],
-        )
-        .unwrap();
-        let ts_blob_id = conn.last_insert_rowid();
-        conn.execute(
-            "UPDATE class_set_procedure_surfaces SET owner_blob_id = ?1, lang = 'typescript'",
-            [ts_blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE class_set_summaries SET owner_blob_id = ?1, lang = 'typescript'",
-            [ts_blob_id],
-        )
-        .unwrap();
-        assert!(conn
-            .execute(
-                "UPDATE class_set_finding_free_root_results SET owner_blob_id = ?1, lang = 'typescript'",
-                [ts_blob_id],
-            )
-            .is_err());
-        conn.execute(
-            "UPDATE class_set_root_result_generations SET lang = 'typescript'",
-            [],
-        )
-        .expect_err("a live result must keep its generation language");
-        conn.execute_batch(
-            "DELETE FROM class_set_finding_free_root_results;
-             UPDATE class_set_root_result_generations SET lang = 'typescript';",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO class_set_finding_free_root_results VALUES(
-               42, 41, zeroblob(32), 'subject.ts', ?1, 'typescript',
-               'complete', 0, 0, 13, zeroblob(32), 0)",
-            [ts_blob_id],
-        )
-        .unwrap();
-        validate_foreign_keys(&conn).unwrap();
-        conn.execute("DELETE FROM blobs WHERE id = ?1", [ts_blob_id])
-            .unwrap();
-        for table in [
-            "class_set_finding_free_root_results",
-            "class_set_finding_free_root_rows",
-            "class_set_procedure_surfaces",
-            "class_set_procedure_surface_lexical_children",
-            "class_set_summaries",
-            "class_set_summary_charges",
-        ] {
-            assert_eq!(
-                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap(),
-                0
-            );
-        }
-        validate_foreign_keys(&conn).unwrap();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version >= 211)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        assert!(current_schema_is_valid(&conn).unwrap());
-    }
-
-    #[test]
-    fn rust_summary_export_surface_migration_preserves_populated_exports() {
-        let mut conn = create_current_baseline_without_migration();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 545) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        let summary = 71;
-        conn.execute(
-            "INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(71,?1,'rust',0)",
-            [seeded_oid("rust")],
-        )
-        .unwrap();
-        conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,member_count,output_digest,publication_state) VALUES(71,'rust','rust_crate',?1,?1,'preserved',?1,1,1,?1,'complete')",
-            [[71u8; 32].as_slice()]).unwrap();
-        // Two exports share every column but their origin: a declaration (unique on its
-        // placement) and an alias (unique on its target), the two partial unique keys.
-        conn.execute_batch("INSERT INTO resolution_unit_summary_members VALUES(71,0,71,'src/lib.rs','source',NULL,NULL);
-            INSERT INTO resolution_unit_summary_containers VALUES(71,'',NULL);
-            INSERT INTO rust_resolution_unit_summary_container_attributes(summary_id,container_path,kind) VALUES(71,'','module');
-            INSERT INTO resolution_unit_summary_dependencies VALUES(71,0,zeroblob(32),zeroblob(32),'workspace',NULL);
-            INSERT INTO resolution_identities(id,identity_digest) VALUES(1,zeroblob(32)),(2,x'0100000000000000000000000000000000000000000000000000000000000000');
-            INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_member_ordinal,declaration_site,declaration_kind)
-              VALUES(71,'crate','type','Item',1,'public','declaration',0,10,'struct');
-            INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,alias_dependency_ordinal,target_unit_key,alias_identity_id,target_module_path,target_name)
-              VALUES(71,'crate','type','Alias',2,'public','reexport',0,zeroblob(32),1,'crate','Item');").unwrap();
-        validate_foreign_keys(&conn).unwrap();
-        let rows = |conn: &Connection| -> Vec<(i64, String, String, i64)> {
-            conn.prepare("SELECT rowid,name,origin,identity_id FROM rust_resolution_unit_summary_exports ORDER BY rowid").unwrap()
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap()
-                .collect::<rusqlite::Result<_>>().unwrap()
-        };
-        let before = rows(&conn);
-        assert_eq!(before.len(), 2);
-        let migration = POST_BASELINE_MIGRATIONS
-            .iter()
-            .find(|m| m.version == 545)
-            .expect("0545 is registered");
-        // Applied like the real upgrade: in one transaction with foreign keys checked after.
-        let tx = conn.transaction().unwrap();
-        tx.execute_batch(migration.sql).unwrap();
-        validate_foreign_keys(&tx).unwrap();
-        tx.commit().unwrap();
-        assert_eq!(
-            rows(&conn),
-            before,
-            "row ids and values survive the column and index swap"
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM rust_resolution_unit_summary_exports WHERE surface = 'test'",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            2,
-            "existing rows take the default surface"
-        );
-        // An older writer names no surface and still writes the test surface.
-        conn.execute("INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_member_ordinal,declaration_site,declaration_kind) VALUES(?1,'crate','value','older',1,'public','declaration',0,11,'function')", [summary]).unwrap();
-        // The key still rejects a duplicate on one surface and admits the same placement on another.
-        conn.execute("INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_member_ordinal,declaration_site,declaration_kind) VALUES(?1,'crate','type','Item',1,'public','declaration',0,10,'struct')", [summary]).expect_err("a duplicate declaration on the test surface");
-        conn.execute("INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_member_ordinal,declaration_site,surface,declaration_kind) VALUES(?1,'crate','type','Item',1,'public','declaration',0,10,'production','struct')", [summary]).expect("the same declaration on the production surface");
-        conn.execute("INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,alias_dependency_ordinal,target_unit_key,alias_identity_id,target_module_path,target_name,surface) VALUES(?1,'crate','type','Alias',2,'public','reexport',0,zeroblob(32),1,'crate','Item','production')", [summary]).expect("the same alias on the production surface");
-        conn.execute("INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_member_ordinal,declaration_site,surface,declaration_kind) VALUES(?1,'crate','type','Other',1,'public','declaration',0,12,'other','struct')", [summary]).expect_err("the surface is a closed set");
-        validate_foreign_keys(&conn).unwrap();
-        // The store is at 0545; the schema check is against the chain's end, so apply the
-        // later migrations (0546 withdraws these Rust rows) before comparing.
-        for later in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version > 545) {
-            conn.execute_batch(later.sql).unwrap();
-        }
-        assert!(current_schema_is_valid(&conn).unwrap());
-    }
-
-    #[test]
-    fn python_environment_migration_preserves_existing_summary_family() {
-        let mut conn = create_current_baseline_without_migration();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 196) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        for (id, lang, kind, path, profile) in [
-            (71, "rust", "rust_crate", "src/lib.rs", [0u8; 32]),
-            (93, "go", "go_package", "main.go", [9u8; 32]),
-        ] {
-            conn.execute(
-                "INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(?1,?2,?3,0)",
-                rusqlite::params![id, seeded_oid(lang), lang],
-            )
-            .unwrap();
-            conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_version,complete,member_count,output_digest,publication_state) VALUES(?1,?2,?3,?4,?4,'preserved',3,1,1,?4,'complete')",
-                rusqlite::params![id,lang,kind,[id as u8;32].as_slice()]).unwrap();
-            conn.execute(
-                "INSERT INTO resolution_unit_summary_members VALUES(?1,0,?1,?2,'source')",
-                rusqlite::params![id, path],
-            )
-            .unwrap();
-            conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,valid_until,summary_id) VALUES(?1,?2,4,?3,?4,7,NULL,?5)",
-                rusqlite::params!["w".repeat(64),lang,[id as u8;32].as_slice(),profile.as_slice(),id]).unwrap();
-            conn.execute(
-                "INSERT INTO resolution_unit_summary_containers VALUES(?1,'',NULL)",
-                [id],
-            )
-            .unwrap();
-        }
-        // Exercise the transitive FK to versions, a generated column, and rowid tables.
-        conn.execute_batch("INSERT INTO rust_crate_topologies VALUES(17,zeroblob(32),zeroblob(32),'preserved','lib','example','2021','std',jsonb('[]'),1,zeroblob(32),'complete');
-            INSERT INTO rust_resolution_unit_summary_contexts VALUES(71,'lib','example','2021','std',jsonb('[]'),1,0);
-            INSERT INTO rust_resolution_unit_summary_container_attributes(summary_id,container_path,kind) VALUES(71,'','module');
-            INSERT INTO rust_resolution_unit_summary_binding_completeness VALUES(71,0,1,'complete','');").unwrap();
-        conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,topology_id) VALUES(?1,'rust',4,?2,7,71,17)",
-            rusqlite::params!["w".repeat(64),[71u8;32].as_slice()]).unwrap();
-        validate_foreign_keys(&conn).unwrap();
-        // Compare every old relation, including generated values and implicit rowids.
-        let tables = conn.prepare("SELECT name,sql FROM sqlite_master WHERE type='table' AND substr(name, 1, 7) COLLATE NOCASE <> 'sqlite_' ORDER BY name").unwrap()
-            .query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?))).unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
-        let read = |connection: &Connection, name: &str, definition: &str| {
-            let fields = if definition.contains("WITHOUT ROWID") {
-                "*"
-            } else {
-                "rowid,*"
-            };
-            let mut statement = connection
-                .prepare(&format!("SELECT {fields} FROM {name} ORDER BY 1,2"))
-                .unwrap();
-            let columns = statement.column_count();
-            statement
-                .query_map([], |row| {
-                    (0..columns)
-                        .map(|i| row.get::<_, Value>(i))
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-        };
-        let before: Vec<_> = tables
-            .iter()
-            .map(|(name, sql)| read(&conn, name, sql))
-            .collect();
-        let indexes = conn.prepare("SELECT name,sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name").unwrap()
-            .query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?))).unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
-        conn.pragma_update(None, "user_version", 195).unwrap();
-        conn.execute_batch("SAVEPOINT python_environment_preservation")
-            .unwrap();
-        // Check preservation at the Python environment migration boundary.
-        // Later migration 0206 deliberately retires the Go rows seeded above.
-        let migration = POST_BASELINE_MIGRATIONS
-            .iter()
-            .find(|m| m.version == 196)
-            .unwrap();
-        conn.execute_batch(migration.sql).unwrap();
-        for ((name, sql), expected) in tables.iter().zip(before) {
-            assert_eq!(
-                read(&conn, name, sql),
-                expected,
-                "changed rows or ids in {name}"
-            );
-        }
-        for (name, expected) in indexes {
-            let actual: String = conn
-                .query_row(
-                    "SELECT sql FROM sqlite_master WHERE type='index' AND name=?1",
-                    [&name],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(actual, expected, "changed index {name}");
-        }
-        validate_foreign_keys(&conn).unwrap();
-        // Restore the 0195 fixture so the production upgrader also exercises
-        // the entire populated-store path through 0206 in its own transaction.
-        conn.execute_batch(
-            "ROLLBACK TO python_environment_preservation; RELEASE python_environment_preservation",
-        )
-        .unwrap();
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_unit_summaries WHERE lang='go'",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_unit_summary_members WHERE summary_id=71",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            // Migration 0334 withdraws every unit summary so the surface-coordinate
-            // family is re-derived under the new derivation versions.
-            0
-        );
-        validate_foreign_keys(&conn).unwrap();
-        assert!(current_schema_is_valid(&conn).unwrap());
-        // Exactly the approved new kind and profile authority are admitted.
-        conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state) VALUES(101,'python','python_environment',zeroblob(32),?1,'native',zeroblob(32),0,'building')", [[101u8;32].as_slice()]).unwrap();
-        conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id) VALUES(?1,'python',4,zeroblob(32),?2,7,101)",rusqlite::params!["w".repeat(64),[5u8;32].as_slice()]).unwrap();
-        for lang in ["rust", "java", "kotlin", "scala"] {
-            assert!(conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id) VALUES(?1,?2,4,zeroblob(32),?3,7,101)",rusqlite::params!["w".repeat(64),lang,[5u8;32].as_slice()]).is_err());
-        }
-        validate_foreign_keys(&conn).unwrap();
-    }
-
-    #[test]
-    fn csharp_compilation_metadata_migration_withdraws_old_sets_and_selections() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 217)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.execute_batch(
-            "INSERT INTO workspace_revisions(workspace_id,lang,generation,revision)
-             VALUES(printf('%064d',0),'csharp',1,1);
-             INSERT INTO csharp_compilation_sets(set_id,workspace_id,lang,generation,
-                 derivation_version,input_digest,output_digest,membership_complete,gaps)
-             VALUES(1,printf('%064d',0),'csharp',1,1,zeroblob(32),zeroblob(32),1,jsonb('[]'));
-             INSERT INTO csharp_compilations(compilation_id,set_id,project_path,references_complete,transitive_flow)
-             VALUES(1,1,'App.csproj',1,1),(2,1,'Lib.csproj',1,1);
-             INSERT INTO csharp_compilation_items(compilation_id,ordinal,set_id,kind,rel_path)
-             VALUES(1,0,1,'include','App.cs');
-             INSERT INTO csharp_project_references(from_compilation_id,target_compilation_id) VALUES(1,2);
-             INSERT INTO csharp_compilation_selections(workspace_id,lang,generation,revision,set_id)
-             VALUES(printf('%064d',0),'csharp',1,1,1);"
-        ).unwrap();
-        conn.execute_batch(
-            POST_BASELINE_MIGRATIONS
-                .iter()
-                .find(|migration| migration.version == 217)
-                .unwrap()
-                .sql,
-        )
-        .unwrap();
-        for table in [
-            "csharp_compilation_sets",
-            "csharp_compilations",
-            "csharp_compilation_items",
-            "csharp_project_references",
-            "csharp_compilation_selections",
-        ] {
-            let count: i64 = conn
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(count, 0, "withdraw v1 relation {table}");
-        }
-        validate_foreign_keys(&conn).unwrap();
-        // The assertions above isolate migration 217. The current-schema check
-        // also needs every migration added after it.
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version > 217)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        assert!(current_schema_shape_is_valid(&conn).unwrap());
-    }
-
-    #[test]
-    fn unresolved_impl_declaration_migration_rebuilds_and_constrains_resolved_halves() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 216) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.execute(
-            "INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(1,?1,'rust',0)",
-            [seeded_oid("unresolved-impl-declaration-migration")],
-        )
-        .unwrap();
-        conn.execute_batch(
-            "INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,expected_semantic_site_count,logical_rows,payload_bytes,publication_state)
-             VALUES(1,'rust','rust','test',zeroblob(32),0,1,0,'building');
-             INSERT INTO rust_crate_topologies VALUES(1,zeroblob(32),zeroblob(32),'test','lib','example','2021','std',jsonb('[]'),1,zeroblob(32),'complete');
-             INSERT INTO rust_crate_unresolved_trait_impls VALUES(1,'subject','Alias',1,1,'src/lib.rs',NULL,'resolved','crate');",
-        )
-        .unwrap();
-        conn.execute_batch(
-            POST_BASELINE_MIGRATIONS
-                .iter()
-                .find(|m| m.version == 216)
-                .unwrap()
-                .sql,
-        )
-        .unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM rust_crate_unresolved_trait_impls",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0,
-            "legacy halves lack declaration identities and must be re-derived"
-        );
-        let mut insert = conn.prepare(
-            "INSERT INTO rust_crate_unresolved_trait_impls VALUES(1,'subject','Alias',1,1,'src/lib.rs',NULL,?1,'crate',?2,?3,?4,'crate')",
-        ).unwrap();
-        for (reason, blob, site, path) in [
-            ("resolved", None, None, None),
-            ("resolved", Some(1), None, Some("src/lib.rs")),
-            ("resolved", Some(1), Some(1), None),
-            ("unbound", Some(1), Some(1), Some("src/lib.rs")),
-            ("unbound", None, Some(1), None),
-            ("bound_without_declaration", None, None, Some("src/lib.rs")),
-            ("resolved", Some(1), Some(-1), Some("src/lib.rs")),
-            (
-                "resolved",
-                Some(1),
-                Some(4_294_967_296_i64),
-                Some("src/lib.rs"),
-            ),
-            ("resolved", Some(1), Some(1), Some("")),
-        ] {
-            let error = insert
-                .execute(rusqlite::params![reason, blob, site, path])
-                .unwrap_err();
-            assert!(
-                error.to_string().contains("CHECK constraint failed"),
-                "{reason:?}, {blob:?}, {site:?}, {path:?}: {error}"
-            );
-        }
-        let error = insert
-            .execute(rusqlite::params!["resolved", 2, 1, "src/lib.rs"])
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("FOREIGN KEY constraint failed"),
-            "{error}"
-        );
-        insert
-            .execute(rusqlite::params![
-                "resolved",
-                1,
-                4_294_967_295_i64,
-                "src/lib.rs"
-            ])
-            .unwrap();
-        insert
-            .execute(rusqlite::params![
-                "unbound",
-                None::<i64>,
-                None::<i64>,
-                None::<&str>
-            ])
-            .unwrap();
-        validate_foreign_keys(&conn).unwrap();
-    }
-
-    #[test]
-    fn prefix_product_upgrade_rebuilds_policy_units() {
-        // A store at 0233, before 0236 paired prefix partitions with the
-        // prefix product, holds a prefix unit that stored rows.
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 236) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 233).unwrap();
-        conn.execute_batch(
-            "INSERT INTO policy_units(policy_semantic_hash,family,partition_kind,seed_rel_path,seed_blob_oid,configuration_fingerprint,active_model_set_hash,engine_epoch,completion,budget_mode,product_kind,product,read_set_digest,published_at,prefix_cut_digest,prefix_input_digest)
-             VALUES(hex(zeroblob(32)),'match','prefix','a.java','1111111111111111111111111111111111111111',hex(zeroblob(32)),hex(zeroblob(32)),hex(zeroblob(32)),'complete','exhaustive','rows',jsonb('{}'),zeroblob(32),1,hex(zeroblob(32)),hex(zeroblob(32)));
-             INSERT INTO policy_units(policy_semantic_hash,family,partition_kind,seed_rel_path,seed_blob_oid,configuration_fingerprint,active_model_set_hash,engine_epoch,completion,budget_mode,product_kind,product,read_set_digest,published_at)
-             VALUES(hex(zeroblob(32)),'match','seed','b.java','2222222222222222222222222222222222222222',hex(zeroblob(32)),hex(zeroblob(32)),hex(zeroblob(32)),'complete','exhaustive','rows',jsonb('{\"retained\":true}'),zeroblob(32),1);
-             INSERT INTO policy_read_keys(key_digest,kind,languages,rel_path,blob_oid) VALUES(zeroblob(32),'file','java','a.java','1111111111111111111111111111111111111111');
-             INSERT INTO policy_unit_reads(unit_id,read_id) VALUES(1,1),(2,1);
-             INSERT INTO policy_unit_snapshots(unit_id,content_identity,attestation) VALUES(1,zeroblob(32),1),(2,zeroblob(32),1);
-             INSERT INTO policy_evaluations(base_tree_oid,policy_set_digest,options_digest,configuration_fingerprint,active_model_set_hash,engine_epoch,resolved_commit,published_at,effective_grant,census_files,census_bytes,evidence_complete)
-             VALUES('3333333333333333333333333333333333333333',hex(zeroblob(32)),hex(zeroblob(32)),hex(zeroblob(32)),hex(zeroblob(32)),hex(zeroblob(32)),'4444444444444444444444444444444444444444',1,'{\"files\":7}',3,4,1);
-             INSERT INTO policy_evaluation_policies(evaluation_id,policy_id,source_hash,semantic_hash,completion,completion_detail,qualified,qualification_detail,diagnostics,effective_grant,census_files,census_bytes)
-             VALUES(1,'test',hex(zeroblob(32)),hex(zeroblob(32)),'complete','\"complete\"',1,'','[]','{\"files\":5}',2,9);
-             INSERT INTO policy_evaluation_units(evaluation_id,policy_id,unit_id) VALUES(1,'test',1),(1,'test',2);
-             INSERT INTO policy_evaluation_identities(evaluation_id,policy_id,finding_id) VALUES(1,'test',zeroblob(32));"
-        ).unwrap();
-        let original_product: Vec<u8> = conn
-            .query_row(
-                "SELECT product FROM policy_units WHERE unit_id = 2",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        migrate(&mut conn).unwrap();
-        validate_foreign_keys(&conn).unwrap();
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert_eq!(
-            conn.query_row("SELECT unit_id FROM policy_units", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            2
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM policy_units WHERE unit_id = 1",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.query_row("SELECT product FROM policy_units", [], |r| r
-                .get::<_, Vec<u8>>(0))
-                .unwrap(),
-            original_product
-        );
-        for table in [
-            "policy_unit_reads",
-            "policy_unit_snapshots",
-            "policy_evaluation_units",
-        ] {
-            assert_eq!(
-                conn.query_row(&format!("SELECT unit_id FROM {table}"), [], |r| r
-                    .get::<_, i64>(0))
-                    .unwrap(),
-                2,
-                "{table}"
-            );
-        }
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM policy_evaluation_identities",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(
-            conn.query_row("SELECT effective_grant FROM policy_evaluations", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .unwrap(),
-            "{\"files\":7}"
-        );
-        conn.execute_batch(
-            "INSERT INTO policy_units(policy_semantic_hash,family,partition_kind,seed_rel_path,seed_blob_oid,configuration_fingerprint,active_model_set_hash,engine_epoch,completion,budget_mode,product_kind,product,read_set_digest,published_at,prefix_cut_digest,prefix_input_digest)
-             VALUES(hex(zeroblob(32)),'match','prefix','a.java','1111111111111111111111111111111111111111',hex(zeroblob(32)),hex(zeroblob(32)),hex(zeroblob(32)),'complete','exhaustive','prefix',jsonb('{}'),zeroblob(32),1,hex(zeroblob(32)),hex(zeroblob(32)));"
-        ).unwrap();
-    }
-
-    fn seed_classset_and_policy_receipts(conn: &Connection) {
-        let blob_id =
-            insert_visibility_blob_fixture(conn, "declaration-candidate-upgrade", None, 1);
-        conn.execute_batch(&format!(
-            "INSERT INTO class_set_procedure_surfaces(
-               surface_id, surface_digest, procedure_lineage, owner_rel_path,
-               owner_blob_id, lang, artifact_public_identity, artifact_content_identity,
-               schema_version, local_structure_digest, behavior_read_digest,
-               carrier_semantics_digest, direct_calls_digest, call_count, binding_count,
-               entered_count, lexical_child_count, read_count, completion, published_at,
-               exact_behavior_digest, exact_provenance_digest
-             ) VALUES(43, zeroblob(32), zeroblob(32), 'Owner.java', {blob_id}, 'java',
-                      zeroblob(32), zeroblob(32), 1, zeroblob(32), zeroblob(32),
-                      zeroblob(32), zeroblob(32), 0, 0, 0, 0, 0, 'complete', 0,
-                      zeroblob(32), zeroblob(32));
-             INSERT INTO class_set_summaries(
-               summary_id, lookup_digest, procedure_lineage, owner_rel_path, owner_blob_id,
-               lang, artifact_public_identity, artifact_content_identity, schema_version,
-               semantics_digest, context_digest, behavior_read_digest, dependency_digest,
-               carrier_digest, field_slots_digest, entry_fact_ordinal, fact_count,
-               exit_count, reached_count, dependency_count, read_count, charge_count,
-               completion, budget_mode, output_digest, content_digest, published_at,
-               root_surface_digest, direct_calls_digest
-             ) VALUES(44, zeroblob(32), zeroblob(32), 'Owner.java', {blob_id}, 'java',
-                      zeroblob(32), zeroblob(32), 1, zeroblob(32), zeroblob(32),
-                      zeroblob(32), zeroblob(32), zeroblob(32), zeroblob(32),
-                      0, 1, 1, 0, 0, 1, 1, 'complete', 'exhaustive',
-                      zeroblob(32), zeroblob(32), 0, zeroblob(32), zeroblob(32));
-             INSERT INTO class_set_summary_reads(
-               summary_id, read_ordinal, key_digest, kind, languages, rel_path, blob_oid
-             ) VALUES(44, 0, zeroblob(32), 'file', 'java', 'Owner.java',
-                      '1111111111111111111111111111111111111111');
-             INSERT INTO policy_read_keys(
-               read_id, key_digest, kind, languages, rel_path, blob_oid
-             ) VALUES(55, zeroblob(32), 'file', 'java', 'Owner.java',
-                      '1111111111111111111111111111111111111111');
-             INSERT INTO policy_units(
-               unit_id, policy_semantic_hash, family, partition_kind, seed_rel_path,
-               seed_blob_oid, configuration_fingerprint, active_model_set_hash,
-               engine_epoch, completion, budget_mode, product_kind, product,
-               read_set_digest, published_at
-             ) VALUES(66, hex(zeroblob(32)), 'match', 'seed', 'Owner.java',
-                      '1111111111111111111111111111111111111111', hex(zeroblob(32)),
-                      hex(zeroblob(32)), hex(zeroblob(32)), 'complete', 'exhaustive',
-                      'rows', jsonb('{{}}'), zeroblob(32), 0);
-             INSERT INTO policy_unit_reads(unit_id, read_id) VALUES(66, 55);"
-        ))
-        .unwrap();
-        validate_foreign_keys(conn).unwrap();
-    }
-
-    #[test]
-    fn declaration_candidate_family_upgrade_preserves_both_read_tables() {
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 243) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 242).unwrap();
-        seed_classset_and_policy_receipts(&conn);
-        let rows = |conn: &Connection, table: &str, order: &str| {
-            let mut statement = conn
-                .prepare(&format!("SELECT * FROM {table} ORDER BY {order}"))
-                .unwrap();
-            let width = statement.column_count();
-            statement
-                .query_map([], |row| {
-                    (0..width)
-                        .map(|index| row.get::<_, rusqlite::types::Value>(index))
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-        };
-        let rows_with_columns = |conn: &Connection, table: &str, order: &str, columns: &str| {
-            let mut statement = conn
-                .prepare(&format!("SELECT {columns} FROM {table} ORDER BY {order}"))
-                .unwrap();
-            let width = statement.column_count();
-            statement
-                .query_map([], |row| {
-                    (0..width)
-                        .map(|index| row.get::<_, rusqlite::types::Value>(index))
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-        };
-        let old_columns = [
-            "class_set_summary_reads",
-            "policy_read_keys",
-            "policy_unit_reads",
-        ]
-        .map(|table| {
-            conn.prepare(&format!("SELECT * FROM {table} LIMIT 0"))
-                .unwrap()
-                .column_names()
-                .join(", ")
-        });
-        let before = [
-            rows(&conn, "class_set_summary_reads", "summary_id, read_ordinal"),
-            rows(&conn, "policy_read_keys", "read_id"),
-            rows(&conn, "policy_unit_reads", "unit_id, read_id"),
-        ];
-        migrate(&mut conn).unwrap();
-        validate_foreign_keys(&conn).unwrap();
-        let after = [
-            rows(&conn, "class_set_summary_reads", "summary_id, read_ordinal"),
-            rows(&conn, "policy_read_keys", "read_id"),
-            rows(&conn, "policy_unit_reads", "unit_id, read_id"),
-        ];
-        for (index, (old_table, new_table)) in before.iter().zip(&after).enumerate() {
-            assert_eq!(old_table.len(), new_table.len());
-            let table = [
-                "class_set_summary_reads",
-                "policy_read_keys",
-                "policy_unit_reads",
-            ][index];
-            let order = ["summary_id, read_ordinal", "read_id", "unit_id, read_id"][index];
-            let retained = rows_with_columns(&conn, table, order, &old_columns[index]);
-            assert_eq!(old_table, &retained);
-            if index < 2 {
-                assert_eq!(conn.query_row(
-                    &format!("SELECT COUNT(*) FROM {table} WHERE structural_role IS NOT NULL OR structural_keyword IS NOT NULL"),
-                    [], |row| row.get::<_, i64>(0)).unwrap(), 0);
-            }
-        }
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        for (table, id_column, id) in [
-            ("class_set_summary_reads", "summary_id", 44),
-            ("policy_read_keys", "read_id", 55),
-            ("policy_unit_reads", "read_id", 55),
-        ] {
-            assert_eq!(
-                conn.query_row(
-                    &format!("SELECT COUNT(*) FROM {table} WHERE {id_column} = ?1"),
-                    [id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap(),
-                1,
-                "{table} lost its read row or link"
-            );
-        }
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM class_set_summary_reads AS reads
-                 JOIN class_set_summaries AS owners USING(summary_id)
-                 WHERE reads.summary_id = 44",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM policy_unit_reads AS membership
-                 JOIN policy_read_keys AS keys USING(read_id)
-                 JOIN policy_units AS owners USING(unit_id)
-                 WHERE membership.unit_id = 66 AND membership.read_id = 55",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            1
-        );
-        conn.execute_batch(
-            "INSERT INTO class_set_summary_reads(
-               summary_id, read_ordinal, key_digest, kind, family, rel_path,
-               name, digest, decl_kind
-             ) VALUES(44, 1, randomblob(32), 'lookup', 'declaration_candidates',
-                      'Owner.java', 'Owner.run', zeroblob(32), 'function');
-             INSERT INTO policy_read_keys(
-               read_id, key_digest, kind, family, rel_path, name, digest, decl_kind
-             ) VALUES(56, randomblob(32), 'lookup', 'declaration_candidates',
-                      'Owner.java', 'Owner.run', zeroblob(32), 'function');",
-        )
-        .unwrap();
-        assert!(current_schema_is_valid(&conn).unwrap());
-    }
-
-    #[test]
-    fn typed_policy_unit_keys_and_upgrade_clear_dependents() {
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 233) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 231).unwrap();
-        conn.execute_batch(
-            "INSERT INTO policy_units(policy_semantic_hash, family, partition_kind, seed_rel_path,
-               seed_blob_oid, partition_digest, configuration_fingerprint, active_model_set_hash,
-               engine_epoch, completion, budget_mode, product_kind, product, read_set_digest, published_at)
-             VALUES(hex(zeroblob(32)), 'match', 'seed', 'a.java',
-               '1111111111111111111111111111111111111111', '', hex(zeroblob(32)),
-               hex(zeroblob(32)), hex(zeroblob(32)), 'complete', 'exhaustive', 'rows', jsonb('{}'), zeroblob(32), 1);
-             INSERT INTO policy_read_keys(key_digest, kind, languages, rel_path, blob_oid)
-               VALUES(zeroblob(32), 'file', 'java', 'a.java', '1111111111111111111111111111111111111111');
-             INSERT INTO policy_unit_reads(unit_id, read_id) VALUES(1, 1);
-             INSERT INTO policy_unit_snapshots(unit_id, content_identity, attestation)
-               VALUES(1, zeroblob(32), 1);
-             INSERT INTO policy_evaluations(base_tree_oid, policy_set_digest, options_digest,
-               configuration_fingerprint, active_model_set_hash, engine_epoch, resolved_commit, published_at,
-               effective_grant, census_files, census_bytes, evidence_complete)
-               VALUES('2222222222222222222222222222222222222222', hex(zeroblob(32)),
-               hex(zeroblob(32)), hex(zeroblob(32)), hex(zeroblob(32)), hex(zeroblob(32)),
-               '3333333333333333333333333333333333333333', 1, '{\"files\":7}', 3, 4, 1);
-             INSERT INTO policy_evaluation_policies(evaluation_id, policy_id, source_hash,
-               semantic_hash, completion, completion_detail, qualified, qualification_detail, diagnostics,
-               effective_grant, census_files, census_bytes)
-               VALUES(1, 'test', hex(zeroblob(32)), hex(zeroblob(32)), 'complete',
-                 '\"complete\"', 1, '', '[]', '{\"files\":5}', 2, 9);
-             INSERT INTO policy_evaluation_units(evaluation_id, policy_id, unit_id) VALUES(1, 'test', 1);
-             INSERT INTO policy_evaluation_identities(evaluation_id, policy_id, finding_id)
-               VALUES(1, 'test', zeroblob(32));",
-        ).unwrap();
-        // The production path: a populated 0231 store migrates to the
-        // current schema, which validates foreign keys and the schema hash.
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT effective_grant, census_files, census_bytes, evidence_complete
-                 FROM policy_evaluations",
-                [],
-                |r| Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?
-                )),
-            )
-            .unwrap(),
-            ("{\"files\":7}".to_owned(), 3, 4, 1)
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT effective_grant, census_files, census_bytes FROM policy_evaluation_policies",
-                [],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
-            )
-            .unwrap(),
-            ("{\"files\":5}".to_owned(), 2, 9)
-        );
-        for table in [
-            "policy_units",
-            "policy_unit_reads",
-            "policy_unit_snapshots",
-            "policy_evaluation_units",
-        ] {
-            let count: i64 = conn
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(count, 0, "{table}");
-        }
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM policy_evaluations", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM policy_evaluation_identities",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            1
-        );
-        // Each typed partition stores its own product kind (0240 pairs an
-        // output partition with the output product).
-        for (kind, field1, field2, product) in [
-            ("root", "root_locator", "root_compilation", "root"),
-            (
-                "prefix",
-                "prefix_cut_digest",
-                "prefix_input_digest",
-                "prefix",
-            ),
-            ("output", "anchor_locator", "compilation_digest", "output"),
-        ] {
-            let sql = format!(
-                "INSERT INTO policy_units(policy_semantic_hash,family,partition_kind,seed_rel_path,seed_blob_oid,configuration_fingerprint,active_model_set_hash,engine_epoch,completion,budget_mode,product_kind,product,read_set_digest,published_at,{field1},{field2}) VALUES(hex(zeroblob(32)),'match',?1,'a.java','1111111111111111111111111111111111111111',hex(zeroblob(32)),hex(zeroblob(32)),hex(zeroblob(32)),'complete','exhaustive',?2,jsonb('{{}}'),zeroblob(32),1,?3,?4)"
-            );
-            for value in ["a".repeat(64), "b".repeat(64)] {
-                conn.execute(
-                    &sql,
-                    rusqlite::params![kind, product, "c".repeat(64), value],
-                )
-                .unwrap();
-            }
-            assert!(
-                conn.execute(
-                    &sql,
-                    rusqlite::params![kind, product, "c".repeat(64), "b".repeat(64)]
-                )
-                .is_err()
-            );
-            assert!(
-                conn.execute(&sql, rusqlite::params![kind, product, "", "d".repeat(64)])
-                    .is_err()
-            );
-            assert!(
-                conn.execute(
-                    &sql,
-                    rusqlite::params![kind, product, "C".repeat(64), "d".repeat(64)]
-                )
-                .is_err()
-            );
-        }
-        for (kind, field, product) in [
-            ("seed", "", "rows"),
-            ("binding", "binding_digest", "rows"),
-            ("assert_file", "subjects_digest", "assert_file"),
-            ("selector", "selector_digest", "selector"),
-            ("whole", "", "rows"),
-        ] {
-            let field_sql = if field.is_empty() {
-                String::new()
-            } else {
-                format!(",{field}")
-            };
-            let value_sql = if field.is_empty() {
-                String::new()
-            } else {
-                format!(",'{}'", "a".repeat(64))
-            };
-            let (path, oid) = if kind == "whole" {
-                ("", "")
-            } else {
-                ("other.java", "1111111111111111111111111111111111111111")
-            };
-            let sql = format!(
-                "INSERT INTO policy_units(policy_semantic_hash,family,partition_kind,seed_rel_path,seed_blob_oid,configuration_fingerprint,active_model_set_hash,engine_epoch,completion,budget_mode,product_kind,product,read_set_digest,published_at{field_sql}) VALUES(hex(zeroblob(32)),'match',?1,?2,?3,hex(zeroblob(32)),hex(zeroblob(32)),hex(zeroblob(32)),'complete','exhaustive',?4,jsonb('{{}}'),zeroblob(32),1{value_sql})"
-            );
-            conn.execute(&sql, rusqlite::params![kind, path, oid, product])
-                .unwrap();
-            let invalid = if kind == "binding" {
-                "subjects_digest"
-            } else {
-                "binding_digest"
-            };
-            let bad = conn
-                .execute(
-                    &format!(
-                        "UPDATE policy_units SET {invalid} = ?1 WHERE unit_id = last_insert_rowid()"
-                    ),
-                    ["b".repeat(64)],
-                )
-                .unwrap_err();
-            assert!(
-                bad.to_string().contains("CHECK constraint failed"),
-                "{kind}: {bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn rust_inactive_placement_key_keeps_candidate_paths_and_mount_sites() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(CURRENT_FRESH_SCHEMA_SQL).unwrap();
-        conn.execute_batch(
-            "INSERT INTO rust_crate_topologies(
-            topology_id, topology_digest, crate_key, producer_epoch, target_kind,
-            crate_name, edition, prelude, cfg_atoms, inventory_complete,
-            export_surface_digest, publication_state)
-            VALUES(1,zeroblob(32),zeroblob(32),'test','lib','fixture',
-                   '2021','std',jsonb('[]'),0,zeroblob(32),'complete');",
-        )
-        .unwrap();
-        let insert = "INSERT INTO rust_crate_inactive_placements VALUES
-            (1,'crate::foo',?1,'mod_declaration',?2,?3,0,NULL,?4)
-            ON CONFLICT(topology_id,module_path,rel_path,placement,mount_blob_id,mount_start_byte,scope_ordinal)
-            DO UPDATE SET activation = CASE WHEN activation=-1 OR excluded.activation=-1 THEN -1 ELSE 0 END";
-        for (path, mount, start, activation) in [
-            ("src/foo.rs", 10, 20, 0),
-            ("src/foo/mod.rs", 10, 20, 0),
-            ("src/foo.rs", 10, 21, 0),
-            ("src/foo.rs", 10, 20, -1),
-        ] {
-            conn.execute(insert, rusqlite::params![path, mount, start, activation])
-                .unwrap();
-        }
-        let rows: Vec<(String, i64, i64)> = conn
-            .prepare(
-                "SELECT rel_path,mount_start_byte,activation
-             FROM rust_crate_inactive_placements ORDER BY rel_path,mount_start_byte",
-            )
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .map(|row| row.unwrap())
-            .collect();
-        assert_eq!(
-            rows,
-            vec![
-                ("src/foo.rs".into(), 20, -1),
-                ("src/foo.rs".into(), 21, 0),
-                ("src/foo/mod.rs".into(), 20, 0),
-            ]
-        );
-        let broad_count: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM rust_crate_broad_placements WHERE topology_id=1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(broad_count, 3);
-    }
-
-    #[test]
-    #[hardwon("#9871: populated version-272 structural facts made migration 273 discard the cache")]
-    fn structural_role_coverage_upgrades_populated_and_empty_272_stores() {
-        for populated in [true, false] {
-            let mut conn = create_current_baseline_without_migration();
-            for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version <= 272) {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            conn.pragma_update(None, "user_version", 272).unwrap();
-            if populated {
-                let blob_id =
-                    insert_visibility_blob_fixture(&conn, "role-coverage-upgrade", Some(1), 1);
-                insert_empty_visibility_source(&conn, blob_id);
-                conn.execute(
-                    "INSERT INTO source_structural_facts(blob_id,nodes,roles,occurrence_roles)
-                     VALUES(?1,jsonb('[]'),jsonb('[]'),jsonb('[]'))",
-                    [blob_id],
-                )
-                .unwrap();
-            }
-            migrate(&mut conn).unwrap();
-            assert_eq!(
-                cache_migration_version(&conn).unwrap(),
-                CURRENT_MIGRATION_VERSION
-            );
-            assert!(current_schema_shape_is_valid(&conn).unwrap());
-            assert_eq!(
-                schema_object_definitions_sha256(&conn).unwrap(),
-                CURRENT_SCHEMA_OBJECTS_SHA256
-            );
-            verify_upgraded_store(&conn, Path::new("version-272-fixture")).unwrap();
-            let rows: Vec<(String, String, String, bool)> = conn
-                .prepare(
-                    "SELECT nodes,roles,occurrence_roles,role_coverage='[]'
-                 FROM structural_source_facts",
-                )
-                .unwrap()
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect();
-            assert_eq!(
-                rows,
-                if populated {
-                    vec![("[]".into(), "[]".into(), "[]".into(), true)]
-                } else {
-                    vec![]
-                }
-            );
-            let byte_identical: bool = conn.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM source_structural_facts WHERE role_coverage != jsonb('[]'))",
-                [], |r| r.get(0),
-            ).unwrap();
-            assert!(byte_identical);
-            assert!(
-                conn.pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
-                    .unwrap()
-            );
-            // Reopening a migrated store must skip the historical migration.
-            migrate(&mut conn).unwrap();
-        }
-    }
-
-    #[test]
-    fn rust_drop_inventory_receipt_migration_preserves_rows_and_checks_columns() {
-        for fresh in [false, true] {
-            let conn = create_current_baseline_without_migration();
-            for migration in POST_BASELINE_MIGRATIONS
-                .iter()
-                .filter(|m| fresh || m.version < 420)
-            {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            if !fresh {
-                conn.execute("INSERT INTO policy_read_keys(key_digest,kind,languages,rel_path) VALUES(zeroblob(32),'path_absent','rust','missing.rs')", []).unwrap();
-                conn.execute_batch(include_str!(
-                    "../migrations/cache/0420-rust-drop-inventory-read-keys.sql"
-                ))
-                .unwrap();
-                assert_eq!(
-                    conn.query_row(
-                        "SELECT rel_path FROM policy_read_keys WHERE kind='path_absent'",
-                        [],
-                        |r| r.get::<_, String>(0)
-                    )
-                    .unwrap(),
-                    "missing.rs"
-                );
-            }
-            // This test exercises receipt CHECKs independently of summary ownership.
-            conn.pragma_update(None, "foreign_keys", false).unwrap();
-            let fields = [
-                "drop_owning_unit",
-                "drop_module_path",
-                "drop_identity_digest",
-                "drop_config_digest",
-                "drop_proof_version",
-            ];
-            for table in ["policy_read_keys", "class_set_summary_reads"] {
-                let prefix = if table == "class_set_summary_reads" {
-                    "summary_id,read_ordinal,"
-                } else {
-                    ""
-                };
-                let values = if table == "class_set_summary_reads" {
-                    "1,1,"
-                } else {
-                    ""
-                };
-                let insert = format!(
-                    "INSERT INTO {table}({prefix}key_digest,kind,family,digest,rel_path,blob_oid,start_byte,end_byte,{}) VALUES({values}randomblob(32),'lookup',?1,zeroblob(32),'src/lib.rs',hex(zeroblob(20)),0,1,?2,?3,?4,?5,?6)",
-                    fields.join(",")
-                );
-                let valid = [
-                    rusqlite::types::Value::Blob(vec![1; 32]),
-                    rusqlite::types::Value::Text("crate".into()),
-                    rusqlite::types::Value::Blob(vec![2; 32]),
-                    rusqlite::types::Value::Blob(vec![3; 32]),
-                    rusqlite::types::Value::Integer(1),
-                ];
-                for missing in 0..5 {
-                    let mut parameters =
-                        vec![rusqlite::types::Value::Text("rust_drop_inventory".into())];
-                    parameters.extend(valid.iter().cloned());
-                    parameters[missing + 1] = rusqlite::types::Value::Null;
-                    assert!(
-                        conn.execute(&insert, rusqlite::params_from_iter(&parameters))
-                            .is_err(),
-                        "{table}: {}",
-                        fields[missing]
-                    );
-                    let mut foreign =
-                        vec![rusqlite::types::Value::Text("rust_drop_subject".into())];
-                    foreign.extend(std::iter::repeat_n(rusqlite::types::Value::Null, 5));
-                    foreign[missing + 1] = valid[missing].clone();
-                    assert!(
-                        conn.execute(&insert, rusqlite::params_from_iter(&foreign))
-                            .is_err(),
-                        "{table}: foreign {}",
-                        fields[missing]
-                    );
-                }
-                let mut parameters =
-                    vec![rusqlite::types::Value::Text("rust_drop_inventory".into())];
-                parameters.extend(valid);
-                conn.execute(&insert, rusqlite::params_from_iter(&parameters))
-                    .unwrap();
-            }
-        }
-    }
-
-    #[test]
     fn surface_migration_cascades_sets_and_ordinals() {
         let conn = open_in_memory_cache();
         conn.execute_batch(
             "INSERT INTO blobs(id, blob_oid, lang) VALUES(1, '0000000000000000000000000000000000000001', 'go');
-             INSERT INTO surface_sets VALUES(1, 1, 0, 1, 1, 'test', 1, zeroblob(32), zeroblob(32));
+             INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,go_source_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES(1, 1, 0, 1, 1, 'test', 1, zeroblob(32), zeroblob(32));
              INSERT INTO surface_ids VALUES(1, 0, 12, 0);",
         ).unwrap();
         assert!(
@@ -10602,7 +7308,7 @@ mod tests {
                 .is_err()
         );
         conn.execute_batch(
-            "INSERT INTO surface_sets VALUES(2, 1, 0, 1, 1, 'test', 1, randomblob(32), zeroblob(32));
+            "INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,go_source_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES(2, 1, 0, 1, 1, 'test', 1, randomblob(32), zeroblob(32));
              INSERT INTO surface_ids VALUES(2, 0, 12, 0);",
         ).unwrap();
         conn.execute("DELETE FROM surface_sets WHERE set_id = 1", [])
@@ -10617,7 +7323,7 @@ mod tests {
             0
         );
         conn.execute_batch(
-            "INSERT INTO surface_sets VALUES(1, 1, 0, 1, 1, 'test', 1, zeroblob(32), zeroblob(32));
+            "INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,go_source_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES(1, 1, 0, 1, 1, 'test', 1, zeroblob(32), zeroblob(32));
              INSERT INTO surface_ids VALUES(1, 0, 12, 0);
              DELETE FROM blobs WHERE id = 1;",
         )
@@ -10630,109 +7336,6 @@ mod tests {
                 0
             );
         }
-    }
-
-    #[test]
-    fn surface_summary_migration_clears_every_obsolete_child() {
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 334) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        // Disable integrity checks to seed every child independently, including
-        // orphan rows. The migration must purge these explicitly with FKs off.
-        conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;")
-            .unwrap();
-        let tables = [
-            "python_unit_summary_export_names",
-            "python_unit_summary_imports",
-            "python_unit_summary_providers",
-            "python_unit_summary_roots",
-            "python_unit_summary_spellings",
-            "python_unit_summary_surfaces",
-            "resolution_unit_summary_containers",
-            "resolution_unit_summary_dependencies",
-            "resolution_unit_summary_dependency_names",
-            "resolution_unit_summary_exports",
-            "resolution_unit_summary_gaps",
-            "resolution_unit_summary_imports",
-            "resolution_unit_summary_members",
-            "resolution_unit_summary_placements",
-            "resolution_unit_summary_reads",
-            "resolution_unit_summary_versions",
-            "rust_resolution_unit_summary_binding_completeness",
-            "rust_resolution_unit_summary_container_attributes",
-            "rust_resolution_unit_summary_contexts",
-            "rust_resolution_unit_summary_effective_bindings",
-            "rust_resolution_unit_summary_exports",
-            "rust_resolution_unit_summary_file_naming",
-            "rust_resolution_unit_summary_gaps",
-            "rust_resolution_unit_summary_generated_names",
-            "rust_resolution_unit_summary_glob_imports",
-            "rust_resolution_unit_summary_glob_reexport_routes",
-            "rust_resolution_unit_summary_import_route_provenance",
-            "rust_resolution_unit_summary_import_routes",
-            "rust_resolution_unit_summary_macro_decisions",
-            "rust_resolution_unit_summary_placement_attributes",
-            "rust_resolution_unit_summary_reexport_routes",
-            "rust_resolution_unit_summary_root_routes",
-            "rust_resolution_unit_summary_trait_endpoints",
-            "rust_resolution_unit_summary_versions",
-            "resolution_unit_summary_input_files",
-            "rust_resolution_unit_summary_binding_owners",
-            "rust_resolution_unit_summary_binding_names",
-            "rust_resolution_unit_summary_binding_alternatives",
-            "rust_resolution_unit_summary_binding_blockers",
-            "rust_resolution_unit_summary_inherent_impls",
-            "rust_resolution_unit_summary_unresolved_inherent_impls",
-            "rust_resolution_unit_summary_public_surface_gaps",
-            "rust_resolution_unit_summary_inactive_placements",
-            "resolution_unit_summaries",
-        ];
-        for table in tables {
-            let columns: Vec<(String, String)> = conn
-                .prepare(&format!("PRAGMA table_info({table})"))
-                .unwrap()
-                .query_map([], |row| Ok((row.get(1)?, row.get(2)?)))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap();
-            let names = columns
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            let values = columns
-                .iter()
-                .map(|(_, kind)| match kind.as_str() {
-                    "INTEGER" => "1",
-                    "BLOB" => "zeroblob(32)",
-                    "TEXT" => "'fixture'",
-                    other => panic!("unexpected summary column type {other}"),
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            conn.execute_batch(&format!("INSERT INTO {table}({names}) VALUES({values});"))
-                .unwrap();
-        }
-        conn.execute_batch("PRAGMA ignore_check_constraints=OFF;")
-            .unwrap();
-        conn.pragma_update(None, "user_version", 325).unwrap();
-        migrate(&mut conn).unwrap();
-        for table in tables {
-            let count: i64 = conn
-                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(count, 0, "obsolete rows in {table}");
-        }
-        assert!(
-            !conn
-                .prepare("PRAGMA foreign_key_check")
-                .unwrap()
-                .exists([])
-                .unwrap()
-        );
     }
 
     #[test]
@@ -10767,201 +7370,100 @@ mod tests {
     }
 
     #[test]
-    fn symbolic_summary_facts_migration_upgrades_old_store() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 543) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.execute_batch(
-            "PRAGMA foreign_keys=OFF;
-            INSERT INTO rust_resolution_unit_summary_generated_names
-            VALUES(1,'crate',0,0,0,'type','X','public',NULL,0);",
-        )
-        .unwrap();
-        conn.execute_batch(
-            POST_BASELINE_MIGRATIONS
-                .iter()
-                .find(|migration| migration.version == 543)
-                .unwrap()
-                .sql,
-        )
-        .unwrap();
-        let count: i64 = conn
-            .query_row(
-                "SELECT count(declaration_kind) FROM rust_resolution_unit_summary_exports",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 0);
-        let generated: (Option<String>, i64) = conn
-            .query_row(
-                "SELECT exact_fqn,fqn_ambiguous FROM rust_resolution_unit_summary_generated_names",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(generated, (None, 0), "old generated FQN is unknown");
-        for conflict in ["", " ON CONFLICT DO NOTHING"] {
-            assert!(conn.execute_batch(&format!(
-                "INSERT INTO rust_resolution_unit_summary_generated_names
-                (summary_id,module_path,member_ordinal,invocation_occurrence_id,declaration_id,namespace,name,visibility,module_item,exact_fqn,fqn_ambiguous)
-                VALUES(1,'crate',0,0,0,'type','X','public',0,'X',1){conflict}"
-            )).is_err());
-            assert!(conn.execute_batch(&format!(
-                "INSERT INTO rust_resolution_unit_summary_exports
-                (summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_kind)
-                VALUES(1,'crate','type','X',1,'public','declaration','invalid'){conflict}"
-            )).is_err());
-        }
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "08bc3dc37b6f: deleting workspace revisions with a selected manifest binding failed its foreign key"
-    )]
-    fn manifest_binding_migration_preserves_selected_configuration() {
-        let previous = POST_BASELINE_MIGRATIONS
-            .windows(2)
-            .find(|pair| {
-                pair[1]
-                    .sql
-                    .contains("CREATE TABLE rust_unit_manifest_bindings")
-            })
-            .expect("registered additive manifest binding migration")[0]
-            .version;
-        let mut conn = test_connection_through_migration(previous);
-        conn.execute_batch(
-            "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064x', 1), 'rust', 0, 1);
-             INSERT INTO workspace_heads VALUES(printf('%064x', 1), 'rust', 0, 1);
-             INSERT INTO workspace_file_versions
-                (file_version_id, workspace_id, lang, generation, rel_path, blob_oid,
-                 input_kind, valid_from, file_present)
-             VALUES(1, printf('%064x', 1), 'rust', 0, 'Cargo.toml', printf('%040x', 1),
-                    'configuration', 1, 1);",
-        )
-        .unwrap();
-
-        migrate(&mut conn).unwrap();
-        assert!(current_schema_is_valid(&conn).unwrap());
-        let manifest: String = conn.query_row(
-            "SELECT rel_path FROM workspace_file_versions WHERE file_version_id=1 AND file_present=1",
-            [], |row| row.get(0),
-        ).unwrap();
-        assert_eq!(manifest, "Cargo.toml");
-        let bindings: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM rust_unit_manifest_bindings",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(bindings, 0, "discovery owns backfill");
-        let receipts: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM rust_unit_manifest_binding_receipts",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(receipts, 0, "only discovery can certify a roster");
-
-        conn.execute_batch(
-            "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064x', 1), 'rust', 0, 2);
-             INSERT INTO rust_unit_manifest_bindings
-               (workspace_id, lang, generation, unit_key, valid_from, valid_until, manifest_file_version_id)
-             VALUES (printf('%064x', 1), 'rust', 0, zeroblob(32), 1, NULL, 1),
-                    (printf('%064x', 1), 'rust', 0, CAST(printf('%032x', 1) AS BLOB), 2, NULL, NULL);
-             INSERT INTO rust_unit_manifest_binding_receipts VALUES
-                (printf('%064x', 1), 'rust', 0, 1, 'cargo', zeroblob(32)),
-                (printf('%064x', 1), 'rust', 0, 2, 'detached', zeroblob(32));",
-        )
-        .unwrap();
-        // An older writer deletes the workspace parents without first
-        // removing the binding or receipt rows.
-        conn.execute_batch(
-            "DELETE FROM workspace_heads WHERE workspace_id = printf('%064x', 1);
-             DELETE FROM workspace_revisions WHERE workspace_id = printf('%064x', 1);",
-        )
-        .unwrap();
-        let survivors: (i64, i64, i64, i64) = conn.query_row(
-            "SELECT (SELECT count(*) FROM workspace_file_versions),
-                    (SELECT count(*) FROM rust_unit_manifest_binding_receipts),
-                    (SELECT count(*) FROM rust_unit_manifest_bindings WHERE manifest_file_version_id IS NOT NULL),
-                    (SELECT count(*) FROM rust_unit_manifest_bindings WHERE manifest_file_version_id IS NULL)",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        ).unwrap();
-        assert_eq!(survivors, (0, 0, 0, 0));
-        validate_foreign_keys(&conn).unwrap();
-    }
-
-    #[test]
-    #[hardwon("#11173: a store already at 0549 skipped the lower-numbered walk-state migration")]
-    fn rust_summary_walk_state_upgrades_0549_store_and_invalidates_on_header_update() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("cache.sqlite3");
-        {
-            let mut conn = Connection::open(&path).unwrap();
-            configure_connection(&mut conn).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version <= 549) {
-                conn.execute_batch(migration.sql).unwrap();
+    fn semantic_construction_sizes_upgrade_and_fresh_schema() {
+        for upgraded in [false, true] {
+            let mut conn = if upgraded {
+                create_current_baseline_without_migration()
+            } else {
+                open_in_memory_cache()
+            };
+            conn.execute_batch("PRAGMA foreign_keys=OFF;
+                INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(1,'1111111111111111111111111111111111111111','rust',0);
+                INSERT INTO semantic_ir_publications(blob_id,lang,producer_epoch,content_digest,source_bytes,outcome,procedure_count,logical_rows,payload_bytes,publication_state,go_predeclared_builtins,texts,declaration_segments,locators)
+                VALUES(1,'rust','test',zeroblob(32),0,0,0,0,0,'building',jsonb('[]'),jsonb('[]'),jsonb('[]'),jsonb('[]'));").unwrap();
+            if upgraded {
+                conn.pragma_update(None, "user_version", BASELINE_MIGRATION_VERSION)
+                    .unwrap();
+                migrate(&mut conn).unwrap();
+                verify_upgraded_store(&conn, Path::new("semantic-upgrade")).unwrap();
             }
-            conn.pragma_update(None, "user_version", 549).unwrap();
-            conn.execute_batch("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state,output_digest)
-                VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'fixture',zeroblob(32),1,'complete',zeroblob(32));").unwrap();
+            for column in ["construction_peak", "decoded_reservation_bytes"] {
+                let value: Option<i64> = conn
+                    .query_row(
+                        &format!("SELECT {column} FROM semantic_ir_publications WHERE blob_id=1"),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(value, None);
+                assert!(
+                    conn.execute(
+                        &format!("UPDATE semantic_ir_publications SET {column}=-1 WHERE blob_id=1"),
+                        []
+                    )
+                    .is_err()
+                );
+                conn.execute(
+                    &format!("UPDATE semantic_ir_publications SET {column}=1 WHERE blob_id=1"),
+                    [],
+                )
+                .unwrap();
+            }
         }
-        // Exercise the production open/upgrade path, not an unconditional DDL
-        // replay: only versions above the recorded 0549 may be applied.
-        let conn = open_unified_connection(&path).unwrap();
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_unit_summaries",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            1
-        );
-        validate_foreign_keys(&conn).unwrap();
-        let known = |conn: &Connection| {
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM rust_resolution_unit_summary_walk_state WHERE summary_id=1)",[],|row|row.get::<_,bool>(0)).unwrap()
-        };
-        let missing: (Option<bool>, Option<bool>, Option<bool>) = conn
-            .query_row(
-                "SELECT walk.forced,walk.walk_unbounded,walk.depth_capped
-             FROM resolution_unit_summaries summary
-             LEFT JOIN rust_resolution_unit_summary_walk_state walk USING(summary_id)
-             WHERE summary.summary_id=1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(
-            missing,
-            (None, None, None),
-            "an upgraded historical summary has Unknown walk state"
-        );
-        conn.execute_batch("INSERT INTO rust_resolution_unit_summary_walk_state VALUES(1,1,1,0);")
-            .unwrap();
-        assert!(known(&conn));
-        // An old writer knows the header but cannot replace this new child.
-        conn.execute_batch(
-            "UPDATE resolution_unit_summaries SET complete=complete WHERE summary_id=1;",
-        )
-        .unwrap();
-        assert!(
-            !known(&conn),
-            "a header update without a replacement recipe must become Unknown"
-        );
-        conn.execute_batch("INSERT INTO rust_resolution_unit_summary_walk_state VALUES(1,0,0,1); DELETE FROM resolution_unit_summaries WHERE summary_id=1;").unwrap();
-        assert!(!known(&conn));
-        validate_foreign_keys(&conn).unwrap();
+    }
+
+    #[test]
+    fn module_member_mutation_facts_upgrade_and_fresh_schema() {
+        for upgraded in [false, true] {
+            let conn = if upgraded {
+                let conn = create_current_baseline_without_migration();
+                for migration in POST_BASELINE_MIGRATIONS {
+                    conn.execute_batch(migration.sql).unwrap();
+                }
+                conn.pragma_update(None, "user_version", CURRENT_MIGRATION_VERSION)
+                    .unwrap();
+                verify_upgraded_store(&conn, Path::new("mutation-facts-upgrade")).unwrap();
+                conn
+            } else {
+                open_in_memory_cache()
+            };
+            conn.execute_batch(
+                r#"INSERT INTO blobs(id,blob_oid,lang) VALUES(1,'1111111111111111111111111111111111111111','javascript');
+                 INSERT INTO module_member_mutation_facts(blob_id,dialect,producer_epoch,facts,payload_bytes)
+                 VALUES(1,'javascript','epoch',jsonb('{"events":[]}'),0);"#,
+            ).unwrap();
+            let value: String = conn
+                .query_row(
+                    "SELECT json(facts) FROM module_member_mutation_facts WHERE blob_id=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(value, "{\"events\":[]}");
+            assert!(
+                conn.execute(
+                    "UPDATE module_member_mutation_facts SET facts=jsonb('[]') WHERE blob_id=1",
+                    [],
+                )
+                .is_err()
+            );
+            assert!(
+                conn.execute(
+                    "UPDATE module_member_mutation_facts SET payload_bytes=-1 WHERE blob_id=1",
+                    [],
+                )
+                .is_err()
+            );
+            conn.execute("DELETE FROM blobs WHERE id=1", []).unwrap();
+            let remaining: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM module_member_mutation_facts",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining, 0);
+        }
     }
 
     #[test]
@@ -10974,250 +7476,6 @@ mod tests {
             schema_object_definitions_sha256(&conn).unwrap(),
             CURRENT_SCHEMA_OBJECTS_SHA256
         );
-    }
-
-    #[test]
-    #[hardwon("#15545: dropping the gap endpoint index must preserve existing summary rows")]
-    fn rust_gap_endpoint_index_migration_preserves_rows_and_table_pages() {
-        const TABLE: &str = "rust_resolution_unit_summary_gap_references";
-        const INDEX: &str = "rust_resolution_unit_summary_gap_references_endpoint";
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version <= 564)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 564).unwrap();
-        conn.execute_batch(
-            "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state)
-             VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'fixture',zeroblob(32),0,'building');
-             INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,rel_path,source_role)
-             VALUES(1,0,'src/lib.rs','production');
-             INSERT INTO rust_resolution_unit_summary_gaps VALUES(1,'open_export_inventory','crate',jsonb('{}'));
-             WITH RECURSIVE fixture(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM fixture WHERE n<3000)
-             INSERT INTO rust_resolution_unit_summary_gap_references(summary_id,gap_kind,subject,evidence_ordinal,ref_role,ref_ordinal,ref_form,member_ordinal,coordinate_kind,coordinate,unit_key,module_path,kind,namespace,name,origin,macro_name,reason,replay_covered,decided,occurrences)
-             SELECT 1,'open_export_inventory','crate',n,'inventory',0,'local',0,'invocation',n,zeroblob(32),'crate','macro_invocation','macro','macro_'||n,'invocation','macro_'||n,'UnsupportedMacroGeneratedModule',0,0,1
-             FROM fixture;",
-        )
-        .unwrap();
-
-        let index_exists = |conn: &Connection| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
-                [INDEX],
-                |row| row.get::<_, bool>(0),
-            )
-            .unwrap()
-        };
-        let pages = |conn: &Connection, name| {
-            conn.query_row(
-                "SELECT count(*), coalesce(sum(pgsize),0) FROM dbstat WHERE name=?1",
-                [name],
-                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
-            )
-            .unwrap()
-        };
-        let rows = |conn: &Connection| {
-            let mut stmt = conn
-                .prepare(&format!("SELECT * FROM {TABLE} ORDER BY summary_id,gap_kind,subject,evidence_ordinal,ref_role,ref_ordinal"))
-                .unwrap();
-            let column_count = stmt.column_count();
-            stmt.query_map([], |row| {
-                (0..column_count)
-                    .map(|column| row.get::<_, rusqlite::types::Value>(column))
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-        };
-        assert!(index_exists(&conn));
-        let index_pages = pages(&conn, INDEX);
-        assert!(index_pages.0 > 0 && index_pages.1 > 0, "{index_pages:?}");
-        let table_pages = pages(&conn, TABLE);
-        let before = rows(&conn);
-        assert_eq!(before.len(), 3000);
-
-        migrate(&mut conn).unwrap();
-        assert!(
-            !index_exists(&conn),
-            "the obsolete endpoint index survived upgrade"
-        );
-        // SQLite drops only the index B-tree without rebuilding the WITHOUT ROWID table.
-        assert_eq!(pages(&conn, INDEX), (0, 0));
-        assert_eq!(pages(&conn, TABLE), table_pages);
-        assert!(
-            rows(&conn) == before,
-            "gap reference rows changed during upgrade"
-        );
-        verify_upgraded_store(&conn, Path::new("gap-references-0564")).unwrap();
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-    }
-
-    /// Every Rust unit summary and its children, in a store at the version before 0538.
-    /// One row per child table, written with the generic fixture values, so no cascade or
-    /// default can hide a table the migration forgets to clear.
-    #[test]
-    fn rust_summary_gap_reference_migration_withdraws_rust_summaries_and_only_those() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("cache.sqlite3");
-        let predecessor_version = POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 546)
-            .map(|migration| migration.version)
-            .max()
-            .expect("a migration immediately before 0546");
-        let shared = [
-            "resolution_unit_summary_consumed_units",
-            "resolution_unit_summary_containers",
-            "resolution_unit_summary_dependencies",
-            "resolution_unit_summary_dependency_names",
-            "resolution_unit_summary_exports",
-            "resolution_unit_summary_gaps",
-            "resolution_unit_summary_imports",
-            "resolution_unit_summary_input_files",
-            "resolution_unit_summary_members",
-            "resolution_unit_summary_placements",
-            "resolution_unit_summary_reads",
-        ];
-        let rust_tables: Vec<String> = {
-            let mut conn = Connection::open(&path).unwrap();
-            configure_connection(&mut conn).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            for migration in POST_BASELINE_MIGRATIONS
-                .iter()
-                .filter(|migration| migration.version < 546)
-            {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            conn.pragma_update(None, "user_version", predecessor_version)
-                .unwrap();
-            conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;")
-                .unwrap();
-            // A Go summary that must survive, with one child in a shared table.
-            conn.execute_batch(
-                "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state)
-                 VALUES(2,'go','go_package',zeroblob(32),x'0000000000000000000000000000000000000000000000000000000000000002','kept',zeroblob(32),1,zeroblob(32),'complete');",
-            )
-            .unwrap();
-            let insert_one_row = |table: &str| {
-                let columns: Vec<(String, String)> = conn
-                    .prepare(&format!("PRAGMA table_info({table})"))
-                    .unwrap()
-                    .query_map([], |row| Ok((row.get(1)?, row.get(2)?)))
-                    .unwrap()
-                    .collect::<rusqlite::Result<_>>()
-                    .unwrap();
-                let names = columns
-                    .iter()
-                    .map(|(name, _)| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let values = columns
-                    .iter()
-                    .map(|(name, kind)| match (name.as_str(), kind.as_str()) {
-                        // The recorded input value: its CHECK ties the kind to the value.
-                        ("input_value_kind", _) => "'absent'",
-                        ("input_value", _) => "NULL",
-                        (_, "INTEGER") => "1",
-                        (_, "BLOB") => "zeroblob(32)",
-                        (_, "TEXT") => "'fixture'",
-                        (_, other) => panic!("unexpected summary column type {other}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                conn.execute_batch(&format!("INSERT INTO {table}({names}) VALUES({values});"))
-                    .unwrap();
-            };
-            insert_one_row("resolution_unit_summary_members");
-            conn.execute_batch(
-                "UPDATE resolution_unit_summary_members SET summary_id = 2, blob_id = NULL;",
-            )
-            .unwrap();
-            conn.execute_batch(
-                "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state)
-                 VALUES(1,'rust','rust_crate',zeroblob(32),x'0000000000000000000000000000000000000000000000000000000000000001','withdrawn',zeroblob(32),1,zeroblob(32),'complete');",
-            )
-            .unwrap();
-            let rust_tables: Vec<String> = conn
-                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'rust_resolution_unit_summary_%' ORDER BY name")
-                .unwrap()
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap();
-            for table in shared
-                .iter()
-                .map(|table| table.to_string())
-                .chain(rust_tables.iter().cloned())
-            {
-                insert_one_row(&table);
-            }
-            // The Rust version rows name the Rust language; the generic value does not.
-            conn.execute_batch(
-                "INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,valid_until,summary_id)
-                 VALUES('w','rust',1,zeroblob(32),zeroblob(32),1,NULL,1);
-                 UPDATE rust_resolution_unit_summary_versions SET lang='rust', workspace_id='w', generation=1, unit_key=zeroblob(32), valid_from=1;",
-            )
-            .unwrap();
-            rust_tables
-        };
-
-        let mut conn = Connection::open(&path).unwrap();
-        configure_connection(&mut conn).unwrap();
-        migrate(&mut conn).unwrap();
-
-        let count = |table: &str| -> i64 {
-            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                row.get(0)
-            })
-            .unwrap()
-        };
-        for table in &rust_tables {
-            assert_eq!(
-                count(table),
-                0,
-                "{table} still holds a withdrawn Rust summary row"
-            );
-        }
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_unit_summaries WHERE lang = 'rust'",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        assert_eq!(count("resolution_unit_summary_versions"), 0);
-        for table in shared {
-            assert_eq!(
-                count(&format!("{table} WHERE summary_id = 1")),
-                0,
-                "{table} still holds a row of the withdrawn Rust summary"
-            );
-        }
-        // Another language's summary and its child are untouched.
-        assert_eq!(count("resolution_unit_summaries"), 1);
-        assert_eq!(
-            count("resolution_unit_summary_members WHERE summary_id = 2"),
-            1
-        );
-        assert_eq!(count("rust_resolution_unit_summary_gap_references"), 0);
-        validate_foreign_keys(&conn).unwrap();
-        assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
-        );
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert!(current_schema_shape_is_valid(&conn).unwrap());
     }
 
     #[test]
@@ -11315,277 +7573,15 @@ mod tests {
         assert!(unnamed("target", "NULL,NULL,NULL,NULL,NULL").is_err());
     }
 
-    /// 0538 rebuilds the export table that 0537 gave a `surface` column. The column, its
-    /// default and CHECK, and both surface-keyed unique indexes must come out of the chain
-    /// exactly as 0537 left them. The rows themselves do not survive: 0538 withdraws every
-    /// Rust unit summary, so a `production` row written before it is gone afterwards.
-    #[test]
-    fn export_surface_column_and_indexes_survive_the_gap_reference_migration() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 546)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        let index_sql = |conn: &Connection, name: &str| -> String {
-            conn.query_row(
-                "SELECT sql FROM sqlite_master WHERE name = ?1",
-                [name],
-                |row| row.get(0),
-            )
-            .unwrap()
-        };
-        let indexes = [
-            "rust_summary_decl_export_endpoint",
-            "rust_summary_alias_export_endpoint",
-            "rust_resolution_unit_summary_exports_module",
-        ];
-        let from_0484: Vec<String> = indexes.iter().map(|name| index_sql(&conn, name)).collect();
-        for sql in &from_0484 {
-            assert!(
-                sql.contains("surface)"),
-                "0545 keys the index by surface: {sql}"
-            );
-        }
-        conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
-        let export = |surface: &str| {
-            format!(
-                "INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_member_ordinal,declaration_site,surface,declaration_kind)
-                 VALUES(1,'crate','type','A',1,'public','declaration',0,3,'{surface}','struct');"
-            )
-        };
-        conn.execute_batch(&export("production")).unwrap();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version >= 546)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        for (name, before) in indexes.iter().zip(&from_0484) {
-            assert_eq!(&index_sql(&conn, name), before, "{name} differs from 0545");
-        }
-        let (default, not_null): (String, i64) = conn
-            .query_row(
-                "SELECT dflt_value, \"notnull\" FROM pragma_table_info('rust_resolution_unit_summary_exports') WHERE name = 'surface'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!((default.as_str(), not_null), ("'test'", 1));
-        // Withdrawn, as every Rust summary row is.
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM rust_resolution_unit_summary_exports",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        validate_foreign_keys(&conn).unwrap();
-        // The key still includes the surface: one row per surface, no duplicate within one.
-        conn.execute_batch(&export("production")).unwrap();
-        conn.execute_batch(&export("test")).unwrap();
-        assert!(
-            conn.execute_batch(&export("test")).is_err(),
-            "duplicate within one surface"
-        );
-        assert!(
-            conn.execute_batch(&export("other")).is_err(),
-            "surface CHECK"
-        );
-        assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
-        );
-    }
-
-    #[test]
-    #[hardwon("481bc04d0739: macro lookup keys could not persist in both read-key owners")]
-    fn macro_inventory_key_migration_preserves_legacy_and_admits_decided_in_both_owners() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        configure_connection(&mut conn).unwrap();
-        conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version <= 491) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.execute_batch("INSERT INTO policy_read_keys(read_id,key_digest,kind,family,rel_path,name,subject,digest)
-            VALUES(1,zeroblob(32),'lookup','rust_macro_invocations','crate','unknown',zeroblob(32),zeroblob(32)),
-                  (100,x'0200000000000000000000000000000000000000000000000000000000000000','models',NULL,NULL,NULL,NULL,zeroblob(32))").unwrap();
-        // Both rebuilt ledgers are populated, so the upgrade must keep every row.
-        conn.pragma_update(None, "foreign_keys", false).unwrap();
-        conn.execute_batch("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(71,'1111111111111111111111111111111111111111','java',0);
-            INSERT INTO class_set_procedure_surfaces(
-               surface_id, surface_digest, procedure_lineage, owner_rel_path,
-               owner_blob_id, lang, artifact_public_identity, artifact_content_identity,
-               schema_version, local_structure_digest, behavior_read_digest,
-               carrier_semantics_digest, direct_calls_digest, call_count, binding_count,
-               entered_count, lexical_child_count, read_count, completion, published_at,
-               exact_behavior_digest, exact_provenance_digest
-             ) VALUES(43, zeroblob(32), zeroblob(32), 'Owner.java', 71, 'java',
-                      zeroblob(32), zeroblob(32), 1, zeroblob(32), zeroblob(32),
-                      zeroblob(32), zeroblob(32), 0, 0, 0, 0, 0, 'complete', 0,
-                      zeroblob(32), zeroblob(32));
-            INSERT INTO class_set_summaries(
-               summary_id, lookup_digest, procedure_lineage, owner_rel_path, owner_blob_id,
-               lang, artifact_public_identity, artifact_content_identity, schema_version,
-               semantics_digest, context_digest, behavior_read_digest, dependency_digest,
-               carrier_digest, field_slots_digest, entry_fact_ordinal, fact_count,
-               exit_count, reached_count, dependency_count, read_count, charge_count,
-               completion, budget_mode, output_digest, content_digest, published_at,
-               root_surface_digest, direct_calls_digest
-             ) VALUES(1, zeroblob(32), zeroblob(32), 'Owner.java', 71, 'java',
-                      zeroblob(32), zeroblob(32), 1, zeroblob(32), zeroblob(32),
-                      zeroblob(32), zeroblob(32), zeroblob(32), zeroblob(32),
-                      0, 1, 1, 0, 0, 2, 1, 'complete', 'exhaustive',
-                      zeroblob(32), zeroblob(32), 0, zeroblob(32), zeroblob(32));
-            INSERT INTO class_set_summary_reads(summary_id,read_ordinal,key_digest,kind,digest)
-            VALUES(1,0,zeroblob(32),'models',zeroblob(32)),
-                  (1,1,x'0200000000000000000000000000000000000000000000000000000000000000','models',zeroblob(32))").unwrap();
-        // 0468 admits a name-only JVM inventory lookup. The later 0538 rebuild
-        // must copy that shape unchanged and keep admitting it after upgrade.
-        conn.execute_batch("INSERT INTO policy_read_keys(read_id,key_digest,kind,family,name,digest)
-            VALUES(101,x'0300000000000000000000000000000000000000000000000000000000000000','lookup','derivation:jvm_external_provider_inventory:v1','provider',zeroblob(32));
-            INSERT INTO class_set_summary_reads(summary_id,read_ordinal,key_digest,kind,family,name,digest)
-            VALUES(1,100,x'0300000000000000000000000000000000000000000000000000000000000000','lookup','derivation:jvm_external_provider_inventory:v1','provider',zeroblob(32));
-            UPDATE class_set_summaries SET read_count=3 WHERE summary_id=1;").unwrap();
-        // A store through 0491 can hold all three selected-receiver questions.
-        // 0538 must retain every typed field and ordinary dispatch site as it
-        // widens only the macro-inventory CHECK on both ledgers.
-        conn.execute_batch("WITH questions(id,question) AS (VALUES
-                (201,'owner_application'),(202,'current_instance_transfer'),(203,'base_receiver_context'))
-            INSERT INTO policy_read_keys(read_id,key_digest,kind,family,languages,rel_path,blob_oid,
-                parse_variant_kind,digest,selected_receiver_question,selected_resolution_epoch,
-                selected_application_digest,selected_receiver_digest,selected_transfer_rule_digest,selected_reference_digest)
-            SELECT id,unhex(printf('%064x',id)),'lookup','selected_receiver_proof','rust','src/lib.rs',
-                printf('%040d',1),'empty',zeroblob(32),question,'selected-epoch',
-                CASE WHEN question<>'base_receiver_context' THEN zeroblob(32) END,
-                CASE WHEN question='current_instance_transfer' THEN zeroblob(32) END,
-                CASE WHEN question='current_instance_transfer' THEN zeroblob(32) END,
-                CASE WHEN question='base_receiver_context' THEN zeroblob(32) END FROM questions;
-            INSERT INTO policy_read_keys(read_id,key_digest,kind,family,languages,rel_path,name,subject,start_byte,end_byte,site_ordinal,digest)
-            VALUES(204,unhex(printf('%064x',204)),'lookup','procedure_dispatch','rust','src/lib.rs','call',zeroblob(32),0,1,7,zeroblob(32));
-            INSERT INTO class_set_summary_reads(summary_id,read_ordinal,key_digest,kind,family,languages,rel_path,name,blob_oid,subject,
-                parse_variant_kind,start_byte,end_byte,digest,site_ordinal,selected_receiver_question,selected_resolution_epoch,
-                selected_application_digest,selected_receiver_digest,selected_transfer_rule_digest,selected_reference_digest)
-            SELECT 1,read_id,key_digest,kind,family,languages,rel_path,name,blob_oid,subject,
-                parse_variant_kind,start_byte,end_byte,digest,site_ordinal,selected_receiver_question,selected_resolution_epoch,
-                selected_application_digest,selected_receiver_digest,selected_transfer_rule_digest,selected_reference_digest
-            FROM policy_read_keys WHERE read_id BETWEEN 201 AND 204;
-            UPDATE class_set_summaries SET read_count=7 WHERE summary_id=1;").unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        let receipt_rows = |conn: &Connection| {
-            [("policy_read_keys", "read_id"), ("class_set_summary_reads", "read_ordinal")]
-                .map(|(table, id)| {
-                    let mut statement=conn.prepare(&format!("SELECT {id},key_digest,kind,family,languages,rel_path,name,blob_oid,subject,
-                        parse_variant_kind,start_byte,end_byte,digest,site_ordinal,selected_receiver_question,selected_resolution_epoch,
-                        selected_application_digest,selected_receiver_digest,selected_transfer_rule_digest,selected_reference_digest
-                        FROM {table} WHERE {id} BETWEEN 201 AND 204 ORDER BY {id}")).unwrap();
-                    let width=statement.column_count();
-                    statement.query_map([],|row| (0..width).map(|column| row.get::<_,rusqlite::types::Value>(column)).collect::<rusqlite::Result<Vec<_>>>()).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
-                })
-        };
-        let receipts_before = receipt_rows(&conn);
-        let counts = |conn: &Connection| -> (i64, i64) {
-            let count = |table: &str| {
-                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
-                    .unwrap()
-            };
-            (count("policy_read_keys"), count("class_set_summary_reads"))
-        };
-        let before = counts(&conn);
-        assert_eq!(before, (7, 7));
-        conn.pragma_update(None, "user_version", 491).unwrap();
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            counts(&conn),
-            before,
-            "the rebuild keeps every row of both ledgers"
-        );
-        assert_eq!(
-            receipt_rows(&conn),
-            receipts_before,
-            "0491 selected questions, dispatch sites and ledger identities survive the full upgrade"
-        );
-        validate_foreign_keys(&conn).unwrap();
-        verify_upgraded_store(&conn, Path::new("populated-0491-read-ledgers")).unwrap();
-        conn.execute_batch("INSERT INTO class_set_summary_reads(summary_id,read_ordinal,key_digest,kind,family,name,digest)
-            VALUES(1,101,x'0400000000000000000000000000000000000000000000000000000000000000','lookup','derivation:jvm_external_provider_inventory:v1','next-provider',zeroblob(32));").unwrap();
-        let legacy: Option<i64> = conn
-            .query_row(
-                "SELECT site_ordinal FROM policy_read_keys WHERE read_id=1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(legacy, None);
-        // These inserts isolate each owner's CHECK from unrelated product fixtures.
-        conn.pragma_update(None, "foreign_keys", false).unwrap();
-        for decided in [0, 1, 2] {
-            for (table, identity) in [
-                ("policy_read_keys", "read_id"),
-                ("class_set_summary_reads", "summary_id,read_ordinal"),
-            ] {
-                let ids = if table == "policy_read_keys" {
-                    "?1"
-                } else {
-                    "1,?1"
-                };
-                let sql = format!("INSERT INTO {table}({identity},key_digest,kind,family,rel_path,name,subject,digest,site_ordinal)
-                    VALUES({ids},?2,'lookup','rust_macro_invocations','crate','unknown',zeroblob(32),zeroblob(32),?3)");
-                let result = conn.execute(
-                    &sql,
-                    rusqlite::params![decided + 2, vec![decided as u8 + 1; 32], decided],
-                );
-                assert_eq!(result.is_ok(), decided < 2, "{table}: {result:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn rust_summary_gap_reference_store_is_fenced_from_the_previous_binary() {
-        let predecessor_version = POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 546)
-            .map(|migration| migration.version)
-            .max()
-            .expect("a migration immediately before 0546");
-        // A previous binary opens only its own versioned file. A store this migration
-        // wrote declares a version above the previous binary's current one, and
-        // `newer_migration_version_is_refused_without_mutating_cache` shows that a
-        // store above a binary's current version is refused (DatabaseTooFarAhead).
-        assert!(546 > predecessor_version);
-        assert_ne!(
-            cache_db_file_name_for_version(predecessor_version),
-            cache_db_file_name_for_version(546)
-        );
-        assert_eq!(
-            store_file_version(&cache_db_file_name_for_version(546)),
-            Some(546)
-        );
-    }
-
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#10979: producer A-B-A and REPLACE returned the same epoch over different rows"
     )]
     fn selected_producer_sequences_cover_sql_write_paths() {
         let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 482) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
         conn.execute_batch(
             "INSERT INTO resolution_producer_epochs VALUES('python', 'A');
              INSERT INTO semantic_ir_producer_epochs VALUES('rust', 'A');",
-        )
-        .unwrap();
-        conn.execute_batch(
-            POST_BASELINE_MIGRATIONS
-                .iter()
-                .find(|m| m.version == 482)
-                .unwrap()
-                .sql,
         )
         .unwrap();
         for (table, kind, lang) in [
@@ -11600,32 +7596,32 @@ mod tests {
                 )
                 .unwrap()
             };
-            assert_eq!(sequence(), 0, "backfilled {kind}");
+            assert_eq!(sequence(), 1, "initial publication {kind}");
             let upsert = format!(
                 "INSERT INTO {table} VALUES(?1, ?2)
                  ON CONFLICT(lang) DO UPDATE SET producer_epoch=excluded.producer_epoch"
             );
             conn.execute(&upsert, [lang, "A"]).unwrap();
-            assert_eq!(sequence(), 0, "unchanged {kind} upsert");
+            assert_eq!(sequence(), 1, "unchanged {kind} upsert");
             conn.execute(&upsert, [lang, "B"]).unwrap();
             conn.execute(
                 &format!("UPDATE {table} SET producer_epoch='A' WHERE lang=?1"),
                 [lang],
             )
             .unwrap();
-            assert_eq!(sequence(), 2, "{kind} A-B-A");
+            assert_eq!(sequence(), 3, "{kind} A-B-A");
             conn.execute_batch("SAVEPOINT producer_rollback").unwrap();
             conn.execute(&format!("DELETE FROM {table} WHERE lang=?1"), [lang])
                 .unwrap();
-            assert_eq!(sequence(), 3, "{kind} tombstone");
+            assert_eq!(sequence(), 4, "{kind} tombstone");
             conn.execute_batch("ROLLBACK TO producer_rollback; RELEASE producer_rollback")
                 .unwrap();
-            assert_eq!(sequence(), 2, "{kind} rollback");
+            assert_eq!(sequence(), 3, "{kind} rollback");
             conn.execute(&format!("DELETE FROM {table} WHERE lang=?1"), [lang])
                 .unwrap();
             conn.execute(&format!("INSERT INTO {table} VALUES(?1, 'A')"), [lang])
                 .unwrap();
-            assert_eq!(sequence(), 4, "{kind} delete/reinsert");
+            assert_eq!(sequence(), 5, "{kind} delete/reinsert");
             for recursive in [false, true] {
                 conn.pragma_update(None, "recursive_triggers", recursive)
                     .unwrap();
@@ -11690,51 +7686,14 @@ mod tests {
     }
 
     #[test]
-    fn incremental_claim_projection_upgrades_a_0517_store() {
-        let mut conn = test_connection_through_migration(517);
-        assert!(!table_exists(&conn, "rust_workspace_claimed_paths").unwrap());
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert!(current_schema_is_valid(&conn).unwrap());
-        for table in [
-            "rust_workspace_claimed_paths",
-            "rust_package_route_active_attempts",
-            "rust_package_route_input_versions",
-            "rust_package_route_publications",
-            "rust_package_route_unit_inputs",
-            "rust_package_route_input_reads",
-            "rust_package_route_source_inputs",
-        ] {
-            assert!(
-                table_exists(&conn, table).unwrap(),
-                "missing upgraded relation {table}"
-            );
-        }
-    }
-
-    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#10979: rebuilding a deleted workspace reused revision one in the same generation"
     )]
     fn selected_revision_incarnations_survive_rebuild_and_rollback() {
         let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 482) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
         let workspace = "a".repeat(64);
         let insert = "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1, 'python', 0, 1)";
         conn.execute(insert, [&workspace]).unwrap();
-        conn.execute_batch(
-            POST_BASELINE_MIGRATIONS
-                .iter()
-                .find(|m| m.version == 482)
-                .unwrap()
-                .sql,
-        )
-        .unwrap();
         let witness = || {
             conn.query_row(
                 "SELECT incarnation FROM workspace_revision_incarnations
@@ -11745,7 +7704,7 @@ mod tests {
             .unwrap()
         };
         let backfilled = witness();
-        assert_eq!(backfilled, 0);
+        assert!(backfilled > 0);
         conn.execute(
             "UPDATE workspace_revisions SET revision=revision WHERE workspace_id=?1",
             [&workspace],
@@ -11858,1637 +7817,6 @@ mod tests {
     }
 
     #[test]
-    fn rust_interface_migration_preserves_populated_summaries_and_foreign_keys() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        configure_connection(&mut conn).unwrap();
-        conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 547) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 546).unwrap();
-        for (id, lang, kind) in [(1_i64, "rust", "rust_crate"), (2, "go", "go_package")] {
-            conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,lookup_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state)
-                VALUES(?1,?2,?3,zeroblob(32),?4,?4,'old',zeroblob(32),1,?4,'complete')",
-                rusqlite::params![id, lang, kind, vec![id as u8;32]]).unwrap();
-        }
-        conn.execute("INSERT INTO resolution_unit_summary_consumed_units VALUES(2,zeroblob(32),?1,1,1,0,0,0,0,0)", [vec![1_u8;32]]).unwrap();
-        test_apply_migration(&conn, 547);
-        conn.pragma_update(None, "user_version", 547).unwrap();
-        validate_foreign_keys(&conn).unwrap();
-        let rows: Vec<(i64, Option<Vec<u8>>)> = conn.prepare("SELECT summary_id,interface_digest FROM resolution_unit_summaries ORDER BY summary_id").unwrap()
-            .query_map([], |r| Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
-        assert_eq!(
-            rows,
-            [(1, None), (2, Some(vec![2; 32]))],
-            "0539 preserves Rust NULLs and backfills unchanged non-Rust outputs"
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT consumed_summary_id FROM resolution_unit_summary_consumed_units",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            1
-        );
-        assert!(
-            conn.execute(
-                "UPDATE resolution_unit_summaries SET interface_digest=x'00' WHERE summary_id=1",
-                []
-            )
-            .is_err()
-        );
-        // Re-derivation after the version fence is exercised by the tools
-        // previous_summary_version_rederives_summary_representations test.
-    }
-
-    #[test]
-    fn consumed_unit_migration_keeps_existing_summaries_reusable() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("cache.sqlite3");
-        let predecessor_version = POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 346)
-            .map(|migration| migration.version)
-            .max()
-            .expect("a migration immediately before 0346");
-        {
-            let mut conn = Connection::open(&path).unwrap();
-            configure_connection(&mut conn).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            for migration in POST_BASELINE_MIGRATIONS
-                .iter()
-                .filter(|migration| migration.version < 346)
-            {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            conn.pragma_update(None, "user_version", predecessor_version)
-                .unwrap();
-            // Two summaries written before 0346, with distinct digests. They are Go
-            // summaries because migration 0538 withdraws every Rust unit summary.
-            for (id, digest) in [(1_i64, [7u8; 32]), (2, [8; 32])] {
-                conn.execute(
-                    "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_version,complete,output_digest,publication_state)
-                     VALUES(?1,'go','go_package',zeroblob(32),?2,'preserved',1,1,?2,'complete')",
-                    rusqlite::params![id, digest.as_slice()],
-                )
-                .unwrap();
-            }
-        }
-
-        let mut conn = Connection::open(&path).unwrap();
-        configure_connection(&mut conn).unwrap();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|m| m.version >= 346 && m.version < 419)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-            conn.pragma_update(None, "user_version", migration.version)
-                .unwrap();
-        }
-
-        // Every existing summary consumed nothing beyond its direct
-        // dependencies, so its lookup digest is its summary digest and its
-        // consumed set is empty. None is withdrawn.
-        let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = conn
-            .prepare("SELECT summary_id, summary_digest, lookup_digest FROM resolution_unit_summaries ORDER BY summary_id")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            rows,
-            vec![(1, vec![7; 32], vec![7; 32]), (2, vec![8; 32], vec![8; 32])]
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_unit_summary_consumed_units",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        migrate(&mut conn).unwrap();
-        // 0419 deliberately withdraws the derived summaries after 0346 preserved them.
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_unit_summaries",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        assert!(current_schema_shape_is_valid(&conn).unwrap());
-        assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
-        );
-    }
-
-    #[test]
-    fn csharp_visibility_migrations_upgrade_a_persistent_314_store() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("cache.sqlite3");
-        {
-            let mut conn = Connection::open(&path).unwrap();
-            configure_connection(&mut conn).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            for migration in POST_BASELINE_MIGRATIONS
-                .iter()
-                .filter(|migration| migration.version <= 314)
-            {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            conn.pragma_update(None, "user_version", 314).unwrap();
-        }
-
-        let mut conn = Connection::open(&path).unwrap();
-        configure_connection(&mut conn).unwrap();
-        assert!(!table_exists(&conn, "resolution_csharp_friend_attributes").unwrap());
-        migrate(&mut conn).unwrap();
-
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert!(current_schema_shape_is_valid(&conn).unwrap());
-        assert!(table_exists(&conn, "resolution_csharp_friend_attributes").unwrap());
-        assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
-        );
-    }
-
-    const RUST_WALK_EVIDENCE_TABLES: &[&str] = &[
-        "rust_resolution_unit_summary_dependencies",
-        "rust_resolution_unit_summary_dropped_edges",
-        "rust_resolution_unit_summary_path_question_results",
-        "rust_resolution_unit_summary_path_questions",
-        "rust_resolution_unit_summary_walk_occurrences",
-        "rust_resolution_unit_summary_walk_receipts",
-        "rust_resolution_unit_summary_walk_rows",
-        "rust_resolution_unit_summary_walk_scopes",
-    ];
-
-    #[test]
-    fn rust_walk_evidence_upgrade_preserves_summaries_and_clears_evidence_by_owner() {
-        let temp = tempfile::tempdir().unwrap();
-        let predecessor = last_migration_before(553);
-        let source = temp
-            .path()
-            .join(cache_db_file_name_for_version(predecessor));
-        {
-            let mut conn = Connection::open(&source).unwrap();
-            configure_connection(&mut conn).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            for migration in POST_BASELINE_MIGRATIONS
-                .iter()
-                .filter(|migration| migration.version <= predecessor)
-            {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            conn.pragma_update(None, "user_version", predecessor)
-                .unwrap();
-            conn.execute_batch(
-                "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state)
-                 VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'walk-fixture',zeroblob(32),0,'building'),
-                       (2,'rust','rust_crate',randomblob(32),randomblob(32),'walk-fixture',zeroblob(32),0,'building');
-                 INSERT INTO rust_resolution_unit_summary_walk_state VALUES(1,0,1,0),(2,1,0,1);",
-            )
-            .unwrap();
-        }
-        let path = temp.path().join(cache_db_file_name());
-        let mut upgraded = open_unified_connection(&path).unwrap();
-        verify_upgraded_store(&upgraded, &source).unwrap();
-        let fresh = open_in_memory_cache();
-        assert_eq!(
-            schema_object_definitions(&upgraded).unwrap(),
-            schema_object_definitions(&fresh).unwrap(),
-        );
-        assert_eq!(
-            upgraded
-                .query_row(
-                    "SELECT count(*) FROM resolution_unit_summaries WHERE producer_epoch='walk-fixture'",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap(),
-            2,
-            "both old summaries must survive the production upgrade",
-        );
-        let evidence_ids = |conn: &Connection, table: &str| {
-            conn.prepare(&format!(
-                "SELECT summary_id FROM {table} ORDER BY summary_id"
-            ))
-            .unwrap()
-            .query_map([], |row| row.get::<_, i64>(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-        };
-        for table in RUST_WALK_EVIDENCE_TABLES {
-            assert!(evidence_ids(&upgraded, table).is_empty(), "{table}");
-        }
-        const WALK_STATE: &str = "rust_resolution_unit_summary_walk_state";
-        assert_eq!(evidence_ids(&upgraded, WALK_STATE), [1, 2]);
-
-        let tx = upgraded.transaction().unwrap();
-        tx.execute_batch(
-            "INSERT INTO rust_resolution_unit_summary_walk_rows(summary_id,walk_ordinal,module_path,rel_path,placement,activation,frontier,depth_capped,source_oid,attachment,multiplicity)
-             SELECT summary_id,0,'crate','lib.rs','root',1,0,0,printf('%040x',1),'no_blob',1 FROM resolution_unit_summaries
-             UNION ALL
-             SELECT summary_id,1,'crate','included.rs','include',1,0,0,printf('%040x',2),'no_blob',1 FROM resolution_unit_summaries;
-             INSERT INTO rust_resolution_unit_summary_walk_occurrences(summary_id,placement_ordinal,walk_ordinal,parent_placement_ordinal,rel_path,path_role,source_site_kind,declaring_path,declaring_role,source_site_surface_ordinal,depth,activation)
-             SELECT summary_id,1,1,0,'included.rs','include','include_invocation','lib.rs','declared',0,1,1 FROM resolution_unit_summaries;
-             INSERT INTO rust_resolution_unit_summary_walk_occurrences(summary_id,placement_ordinal,walk_ordinal,rel_path,path_role,source_site_kind,depth,activation)
-             SELECT summary_id,0,0,'lib.rs','declared','root',0,1 FROM resolution_unit_summaries;
-             INSERT INTO rust_resolution_unit_summary_dependencies
-             SELECT summary_id,0,'dependency','normal',NULL,'unassigned' FROM resolution_unit_summaries;
-             INSERT INTO rust_resolution_unit_summary_dropped_edges
-             SELECT summary_id,0,'Cargo.toml','dep/Cargo.toml','dependency' FROM resolution_unit_summaries;
-             INSERT INTO rust_resolution_unit_summary_path_questions
-             SELECT summary_id,0,'walk','exact','included.rs',1,'covered' FROM resolution_unit_summaries;
-             INSERT INTO rust_resolution_unit_summary_path_question_results
-             SELECT summary_id,'walk','exact','included.rs','included.rs' FROM resolution_unit_summaries;
-             INSERT INTO rust_resolution_unit_summary_walk_scopes(summary_id,rel_path,source_role,placement_ordinal,scope_ordinal,scope_kind,source_oid,parse_variant)
-             SELECT summary_id,'lib.rs','declared',0,0,'module',printf('%040x',1),x'' FROM resolution_unit_summaries;
-             INSERT INTO rust_resolution_unit_summary_walk_scopes(summary_id,rel_path,source_role,placement_ordinal,scope_ordinal,scope_kind,source_oid,parse_variant,scope_surface_ordinal,parent_rel_path,parent_source_role,parent_placement_ordinal,parent_scope_ordinal)
-             SELECT summary_id,'lib.rs','declared',0,1,'enum',printf('%040x',1),x'',1,'lib.rs','declared',0,0 FROM resolution_unit_summaries;
-             INSERT INTO rust_resolution_unit_summary_walk_receipts
-             SELECT summary_id,1,1,'fixture','Cargo.toml','','lib.rs','target',NULL,1,1,NULL,2,2,2,1,1,1,1,
-                    zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),
-                    zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32)
-             FROM resolution_unit_summaries;",
-        )
-        .unwrap();
-        tx.commit().unwrap();
-        for column in [
-            "walk_digest",
-            "occurrence_digest",
-            "module_scope_digest",
-            "enum_scope_digest",
-            "question_digest",
-            "dependency_digest",
-            "dropped_edge_digest",
-            "witness_seal",
-        ] {
-            let result = upgraded.execute(
-                &format!(
-                    "UPDATE rust_resolution_unit_summary_walk_receipts
-                          SET {column}=zeroblob(31) WHERE summary_id=1"
-                ),
-                [],
-            );
-            assert!(
-                matches!(result, Err(rusqlite::Error::SqliteFailure(error, _))
-                    if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
-                "expected a digest width CHECK for {column}",
-            );
-        }
-        for invalid_scope in [
-            "scope_kind='declaration'",
-            "scope_ordinal=2,scope_kind='module'",
-            "parent_rel_path=NULL,parent_source_role=NULL,parent_placement_ordinal=NULL,parent_scope_ordinal=NULL",
-            "parent_placement_ordinal=1",
-            "parent_scope_ordinal=1",
-            "parent_rel_path='included.rs'",
-            "parent_source_role='include'",
-        ] {
-            let result = upgraded.execute(
-                &format!(
-                    "UPDATE rust_resolution_unit_summary_walk_scopes
-                          SET {invalid_scope} WHERE summary_id=1 AND scope_ordinal=1"
-                ),
-                [],
-            );
-            assert!(
-                matches!(result, Err(rusqlite::Error::SqliteFailure(error, _))
-                    if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
-                "expected a scope CHECK for {invalid_scope}",
-            );
-        }
-        for (path, role, placement) in [
-            ("missing.rs", "declared", 2),
-            ("other.rs", "declared", 0),
-            ("lib.rs", "include", 0),
-        ] {
-            let result = upgraded.execute(
-                "INSERT INTO rust_resolution_unit_summary_walk_scopes(
-                    summary_id,rel_path,source_role,placement_ordinal,scope_ordinal,scope_kind,source_oid,parse_variant
-                 ) VALUES(1,?1,?2,?3,0,'module',printf('%040x',3),x'')",
-                rusqlite::params![path, role, placement],
-            );
-            assert!(
-                matches!(result, Err(rusqlite::Error::SqliteFailure(error, _))
-                    if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
-                "a scope must match its placement's path and role: {path} {role} {placement}",
-            );
-        }
-
-        let tx = upgraded.transaction().unwrap();
-        // Placement 1 exists, but has no module scope to parent the enum.
-        tx.execute(
-            "UPDATE rust_resolution_unit_summary_walk_scopes
-             SET rel_path='included.rs',source_role='include',placement_ordinal=1,
-                 parent_rel_path='included.rs',parent_source_role='include',parent_placement_ordinal=1
-             WHERE summary_id=1 AND scope_ordinal=1",
-            [],
-        )
-        .unwrap();
-        assert!(
-            matches!(tx.commit(), Err(rusqlite::Error::SqliteFailure(error, _))
-                if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
-            "the deferred scope-parent FK must reject an absent module at commit",
-        );
-
-        upgraded
-            .execute(
-                "UPDATE resolution_unit_summaries SET producer_epoch='replacement' WHERE summary_id=1",
-                [],
-            )
-            .unwrap();
-        for table in RUST_WALK_EVIDENCE_TABLES {
-            let ids = evidence_ids(&upgraded, table);
-            assert!(
-                !ids.is_empty() && ids.iter().all(|&id| id == 2),
-                "{table}: {ids:?}"
-            );
-        }
-        assert_eq!(evidence_ids(&upgraded, WALK_STATE), [2]);
-        let tx = upgraded.transaction().unwrap();
-        tx.execute(
-            "DELETE FROM resolution_unit_summaries WHERE summary_id=2",
-            [],
-        )
-        .unwrap();
-        for table in RUST_WALK_EVIDENCE_TABLES {
-            assert!(evidence_ids(&tx, table).is_empty(), "{table}");
-        }
-        assert!(evidence_ids(&tx, WALK_STATE).is_empty());
-        tx.rollback().unwrap();
-        validate_foreign_keys(&upgraded).unwrap();
-
-        // Rewind the populated evidence schema and preserve the older recipe.
-        // The helper drops dependent SQL objects before rebuilding any table.
-        test_rewind_schema_to_migration(&mut upgraded, predecessor);
-        assert_eq!(evidence_ids(&upgraded, WALK_STATE), [2]);
-        let state: (bool, bool, bool) = upgraded
-            .query_row(
-                "SELECT forced,walk_unbounded,depth_capped FROM rust_resolution_unit_summary_walk_state WHERE summary_id=2",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(state, (true, false, true));
-        validate_foreign_keys(&upgraded).unwrap();
-    }
-
-    /// The #12385 migrations that clear the JVM external projection: M1 adds the
-    /// generic-surface columns, M2 re-projects with method bounds. Tests name them
-    /// here so a renumber at landing moves one line.
-    const JVM_GENERIC_SURFACES_VERSION: i64 = 425;
-    const JVM_METHOD_BOUNDS_VERSION: i64 = super::JVM_METHOD_BOUNDS_MIGRATION_VERSION;
-
-    fn last_migration_before(version: i64) -> i64 {
-        POST_BASELINE_MIGRATIONS
-            .iter()
-            .map(|migration| migration.version)
-            .filter(|&candidate| candidate < version)
-            .max()
-            .expect("a migration precedes the JVM projection clear")
-    }
-
-    #[test]
-    fn jvm_projection_clears_populated_jvm_inventory() {
-        for (clearing, foreign_keys) in [JVM_GENERIC_SURFACES_VERSION, JVM_METHOD_BOUNDS_VERSION]
-            .into_iter()
-            .flat_map(|clearing| [(clearing, false), (clearing, true)])
-        {
-            let mut conn = Connection::open_in_memory().unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            for migration in POST_BASELINE_MIGRATIONS
-                .iter()
-                .filter(|migration| migration.version < clearing)
-            {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            conn.pragma_update(None, "foreign_keys", foreign_keys)
-                .unwrap();
-            conn.execute_batch("INSERT INTO jvm_external_owners(provider_id,owner_fqn,callables_complete,values_complete,types_complete,supertypes_complete) VALUES('provider','Owner',1,1,1,1);
-INSERT INTO jvm_external_owner_members(provider_id,owner_fqn,ordinal,member_name,member_kind,visibility,is_static,signature_present,callable_family_complete,parameters_jsonb) VALUES('provider','Owner',0,'method','method','public',1,1,1,jsonb('[]'));
-INSERT INTO jvm_external_owner_supertypes(provider_id,owner_fqn,supertype_fqn,ordinal) VALUES('provider','Owner','Parent',0);
-INSERT INTO jvm_external_provider_publications VALUES('provider','source',zeroblob(32),zeroblob(32),1,1,1);").unwrap();
-            conn.pragma_update(None, "user_version", last_migration_before(clearing))
-                .unwrap();
-            migrate(&mut conn).unwrap();
-            for table in [
-                "jvm_external_provider_publications",
-                "jvm_external_owners",
-                "jvm_external_owner_members",
-                "jvm_external_owner_supertypes",
-            ] {
-                let count: i64 = conn
-                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                        row.get(0)
-                    })
-                    .unwrap();
-                assert_eq!(count, 0, "{clearing} {table}");
-            }
-            validate_foreign_keys(&conn).unwrap();
-            assert!(current_schema_shape_is_valid(&conn).unwrap());
-        }
-    }
-
-    /// A store that ran migration 0425 and then projected rows under the
-    /// previous projection identity must lose them at the JVM purge (#12445):
-    /// until #12245 the JVM read does not enforce identity. A store from
-    /// before 0425 reaches the purge with the tables already empty. Each
-    /// migration is applied alone so a foreign key violation names its step.
-    #[test]
-    #[hardwon(
-        "#12445: JVM rows projected after migration 0425 survived the upgrade that rotates the projection identity"
-    )]
-    fn jvm_purge_clears_rows_projected_after_generic_surfaces_migration() {
-        let purge = POST_BASELINE_MIGRATIONS
-            .iter()
-            .find(|migration| migration.version == 467)
-            .expect("JVM purge migration");
-        assert!(purge.sql.contains("DELETE FROM jvm_external_owners"));
-        for start in [
-            JVM_GENERIC_SURFACES_VERSION - 1,
-            JVM_GENERIC_SURFACES_VERSION,
-        ] {
-            for foreign_keys in [false, true] {
-                let label = format!("start={start} FK={foreign_keys}");
-                let conn = Connection::open_in_memory().unwrap();
-                conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-                for migration in POST_BASELINE_MIGRATIONS
-                    .iter()
-                    .filter(|migration| migration.version <= start)
-                {
-                    conn.execute_batch(migration.sql).unwrap();
-                }
-                conn.pragma_update(None, "foreign_keys", foreign_keys)
-                    .unwrap();
-                if start < JVM_GENERIC_SURFACES_VERSION {
-                    conn.execute_batch("INSERT INTO jvm_external_owners VALUES('provider','Owner',1,1,1,1);
-INSERT INTO jvm_external_owner_members(provider_id,owner_fqn,ordinal,member_name,member_kind,visibility,is_static,signature_present,callable_family_complete,parameters_jsonb) VALUES('provider','Owner',0,'method','method','public',1,1,1,jsonb('[]'));
-INSERT INTO jvm_external_owner_supertypes VALUES('provider','Owner','Parent',0);
-INSERT INTO jvm_external_provider_publications VALUES('provider','source',zeroblob(32),zeroblob(32),1,1,1);").unwrap();
-                } else {
-                    // As master's binary writes after 0425: generic columns set.
-                    conn.execute_batch("INSERT INTO jvm_external_owners(provider_id,owner_fqn,callables_complete,values_complete,types_complete,supertypes_complete,type_parameters_jsonb) VALUES('provider','Owner',1,1,1,1,jsonb('[{\"name\":\"T\",\"bounds\":{\"state\":\"unknown\"}}]'));
-INSERT INTO jvm_external_owner_members(provider_id,owner_fqn,ordinal,member_name,member_kind,visibility,is_static,signature_present,callable_family_complete,parameters_jsonb,type_parameters_jsonb) VALUES('provider','Owner',0,'method','method','public',1,1,1,jsonb('[]'),jsonb('[]'));
-INSERT INTO jvm_external_owner_supertypes(provider_id,owner_fqn,supertype_fqn,ordinal,type_arguments_jsonb) VALUES('provider','Owner','Parent',0,jsonb('[]'));
-INSERT INTO jvm_external_provider_publications VALUES('provider','source',zeroblob(32),zeroblob(32),1,1,1);").unwrap();
-                }
-                validate_foreign_keys(&conn).unwrap();
-                let rows = |conn: &Connection| -> i64 {
-                    [
-                        "jvm_external_provider_publications",
-                        "jvm_external_owners",
-                        "jvm_external_owner_members",
-                        "jvm_external_owner_supertypes",
-                    ]
-                    .iter()
-                    .map(|table| {
-                        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                            row.get::<_, i64>(0)
-                        })
-                        .unwrap()
-                    })
-                    .sum()
-                };
-                assert!(rows(&conn) > 0, "{label}");
-                for migration in POST_BASELINE_MIGRATIONS
-                    .iter()
-                    .filter(|migration| migration.version > start)
-                {
-                    conn.execute_batch(migration.sql).unwrap();
-                    validate_foreign_keys(&conn)
-                        .unwrap_or_else(|error| panic!("{label} v{}: {error}", migration.version));
-                    // 0425 and 0467 both withdraw every JVM row.
-                    if migration.version == 425 || migration.version == 467 {
-                        assert_eq!(rows(&conn), 0, "{label} v{}", migration.version);
-                    }
-                }
-                // The purge precedes the generation triggers (0468), so the
-                // rows it deleted did not advance the generation.
-                let generation: i64 = conn
-                    .query_row(
-                        "SELECT generation FROM jvm_external_inventory_generation WHERE id=0",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(generation, 0, "{label}");
-            }
-        }
-    }
-
-    #[test]
-    fn csharp_friend_migrations_preserve_a_persistent_315_jvm_row() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("cache.sqlite3");
-        {
-            let mut conn = Connection::open(&path).unwrap();
-            configure_connection(&mut conn).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            for migration in POST_BASELINE_MIGRATIONS
-                .iter()
-                .filter(|migration| migration.version <= 315)
-            {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            conn.execute(
-                "INSERT INTO jvm_external_owners(provider_id,owner_fqn,callables_complete,values_complete,types_complete,supertypes_complete) VALUES('provider', 'example.Owner', 1, 1, 1, 1)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO jvm_external_owner_members(provider_id,owner_fqn,ordinal,member_name,member_kind,visibility,is_static,signature_present,callable_family_complete,non_overridable,parameters_jsonb,return_type_jsonb,is_abstract) VALUES('provider','example.Owner',0,'run','method','public',0,1,1,NULL,jsonb('[]'),NULL,1)",
-                [],
-            )
-            .unwrap();
-            conn.pragma_update(None, "user_version", 315).unwrap();
-        }
-
-        let mut conn = Connection::open(&path).unwrap();
-        configure_connection(&mut conn).unwrap();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|migration| {
-            migration.version > 315 && migration.version < JVM_GENERIC_SURFACES_VERSION
-        }) {
-            conn.execute_batch(migration.sql).unwrap();
-            conn.pragma_update(None, "user_version", migration.version)
-                .unwrap();
-        }
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            last_migration_before(JVM_GENERIC_SURFACES_VERSION)
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT is_abstract FROM jvm_external_owner_members WHERE provider_id='provider' AND owner_fqn='example.Owner' AND member_name='run'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            1
-        );
-
-        // Earlier friend migrations preserve the row; the lookup-shape upgrade
-        // intentionally withdraws all JVM inventory before first-use rebuild.
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM jvm_external_owner_members",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-
-        conn.execute(
-            "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'csharp', 0)",
-            ["b".repeat(40)],
-        )
-        .unwrap();
-        let blob_id = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,expected_semantic_site_count,logical_rows,payload_bytes,publication_state) VALUES(?1,'csharp','csharp','315-upgrade',zeroblob(32),0,1,0,'building')",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resolution_csharp_friend_attributes(blob_id,site,scope,name_segments,identity_state,parse_state,has_public_key) VALUES(?1,0,0,'[]','unresolved','non_constant',0)",
-            [blob_id],
-        )
-        .unwrap();
-        drop(conn);
-
-        let mut conn = Connection::open(&path).unwrap();
-        configure_connection(&mut conn).unwrap();
-        migrate(&mut conn).unwrap();
-        assert!(current_schema_shape_is_valid(&conn).unwrap());
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM resolution_csharp_friend_attributes",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
-        );
-    }
-
-    #[test]
-    fn actual_borrow_migration_upgrades_a_populated_comparison_cache() {
-        let migration = POST_BASELINE_MIGRATIONS
-            .iter()
-            .find(|migration| migration.sql.contains("ADD COLUMN actual_borrow"))
-            .unwrap();
-        let predecessor = POST_BASELINE_MIGRATIONS
-            .iter()
-            .rfind(|candidate| candidate.version < migration.version)
-            .unwrap()
-            .version;
-        let mut conn = Connection::open_in_memory().unwrap();
-        configure_connection(&mut conn).unwrap();
-        conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-        for earlier in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|candidate| candidate.version < migration.version)
-        {
-            conn.execute_batch(earlier.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", predecessor)
-            .unwrap();
-        conn.execute(
-            "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', 0)",
-            ["f".repeat(40)],
-        )
-        .unwrap();
-        let blob = conn.last_insert_rowid();
-        conn.execute("INSERT INTO semantic_ir_publications(blob_id, lang, producer_epoch, content_digest, source_bytes, outcome, procedure_count, logical_rows, payload_bytes, go_predeclared_builtins, publication_state) VALUES(?1, 'rust', 'actual-borrow-upgrade', zeroblob(32), 0, 0, 0, 2, 0, jsonb('[]'), 'complete')", [blob]).unwrap();
-        let tables = ["semantic_ir_values", "candidate_macro_semantic_ir_values"];
-        for table in tables {
-            conn.execute(&format!("INSERT INTO {table}(blob_id, procedure, value, kind, source, evidence) VALUES(?1, 0, 0, 6, 0, 0)"), [blob]).unwrap();
-            assert!(
-                conn.prepare(&format!("SELECT actual_borrow FROM {table}"))
-                    .is_err()
-            );
-        }
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        for table in tables {
-            let row = conn
-                .query_row(
-                    &format!("SELECT value, actual_borrow FROM {table} WHERE blob_id=?1"),
-                    [blob],
-                    |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)),
-                )
-                .unwrap();
-            assert_eq!(row, (0, 0), "old row keeps Unknown: {table}");
-            conn.execute(
-                &format!("UPDATE {table} SET actual_borrow=1 WHERE blob_id=?1"),
-                [blob],
-            )
-            .unwrap();
-            assert!(
-                conn.execute(
-                    &format!("UPDATE {table} SET actual_borrow=4 WHERE blob_id=?1"),
-                    [blob]
-                )
-                .is_err()
-            );
-        }
-        assert!(current_schema_shape_is_valid(&conn).unwrap());
-        validate_foreign_keys(&conn).unwrap();
-        migrate(&mut conn).unwrap();
-    }
-
-    #[test]
-    fn guard_value_comparison_migration_preserves_legacy_rows() {
-        let migration = POST_BASELINE_MIGRATIONS
-            .iter()
-            .find(|migration| {
-                migration
-                    .sql
-                    .contains("CREATE TABLE semantic_ir_guard_facts_value_comparisons")
-            })
-            .unwrap();
-        let predecessor = POST_BASELINE_MIGRATIONS
-            .iter()
-            .rfind(|candidate| candidate.version < migration.version)
-            .unwrap()
-            .version;
-        for foreign_keys in [false, true] {
-            let mut conn = Connection::open_in_memory().unwrap();
-            configure_connection(&mut conn).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            for earlier in POST_BASELINE_MIGRATIONS
-                .iter()
-                .filter(|candidate| candidate.version < migration.version)
-            {
-                conn.execute_batch(earlier.sql).unwrap();
-            }
-            conn.pragma_update(None, "user_version", predecessor)
-                .unwrap();
-            conn.execute(
-                "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', 0)",
-                ["e".repeat(40)],
-            )
-            .unwrap();
-            let blob = conn.last_insert_rowid();
-            conn.execute("INSERT INTO semantic_ir_publications(blob_id, lang, producer_epoch, content_digest, source_bytes, outcome, procedure_count, logical_rows, payload_bytes, go_predeclared_builtins, publication_state) VALUES(?1, 'rust', 'guard-comparison-migration', zeroblob(32), 0, 0, 0, 22, 0, jsonb('[]'), 'complete')", [blob]).unwrap();
-            let tables = [
-                "semantic_ir_guard_facts",
-                "candidate_macro_semantic_ir_guard_facts",
-            ];
-            let insert = |table: &str| {
-                format!(
-                    "INSERT INTO {table}(blob_id, procedure, guard, point, subject, predicate, flag, relation, constant, operand_a, operand_b, digest, true_target, true_kind, false_target, false_kind, source, evidence) VALUES(?1, 0, ?2, 3, NULL, ?2, 1, 2, 5, 6, 7, -1, 8, 1, 9, 2, 10, 11)"
-                )
-            };
-            let rows = |conn: &Connection, table: &str| {
-                let mut statement = conn
-                    .prepare(&format!(
-                        "SELECT * FROM {table} ORDER BY blob_id, procedure, guard"
-                    ))
-                    .unwrap();
-                let columns = statement.column_count();
-                statement
-                    .query_map([], |row| {
-                        (0..columns)
-                            .map(|column| row.get::<_, rusqlite::types::Value>(column))
-                            .collect::<rusqlite::Result<Vec<_>>>()
-                    })
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap()
-            };
-            for table in tables {
-                for tag in 0..=10 {
-                    conn.execute(&insert(table), rusqlite::params![blob, tag])
-                        .unwrap();
-                }
-                assert!(
-                    conn.execute(&insert(table), rusqlite::params![blob, 11])
-                        .is_err()
-                );
-            }
-            let value_tables = ["semantic_ir_values", "candidate_macro_semantic_ir_values"];
-            for table in value_tables {
-                conn.execute(&format!("INSERT INTO {table}(blob_id, procedure, value, kind, source, evidence) VALUES(?1, 0, 0, 6, 0, 0)"), [blob]).unwrap();
-            }
-            let before = tables.map(|table| rows(&conn, table));
-            conn.pragma_update(None, "foreign_keys", foreign_keys)
-                .unwrap();
-            migrate(&mut conn).unwrap();
-            assert_eq!(
-                tables.map(|table| rows(&conn, table)),
-                before,
-                "legacy rows changed with foreign_keys={foreign_keys}"
-            );
-            for table in value_tables {
-                let old_borrow: u32 = conn
-                    .query_row(
-                        &format!("SELECT actual_borrow FROM {table} WHERE blob_id=?1"),
-                        [blob],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(old_borrow, 0, "old value rows retain Unknown borrowing");
-                assert!(
-                    conn.execute(
-                        &format!("UPDATE {table} SET actual_borrow=4 WHERE blob_id=?1"),
-                        [blob]
-                    )
-                    .is_err()
-                );
-            }
-            assert!(current_schema_shape_is_valid(&conn).unwrap());
-            validate_foreign_keys(&conn).unwrap();
-            for table in tables {
-                for tag in [11, 12] {
-                    conn.execute(&insert(table), rusqlite::params![blob, tag])
-                        .unwrap();
-                }
-                assert!(
-                    conn.execute(&insert(table), rusqlite::params![blob, 13])
-                        .is_err()
-                );
-                assert!(
-                    conn.execute(&insert(table), rusqlite::params![blob, 0])
-                        .is_err()
-                );
-                assert!(
-                    conn.execute(&insert(table), rusqlite::params![blob + 1, 0])
-                        .is_err()
-                );
-            }
-            assert_eq!(
-                conn.execute("DELETE FROM blobs WHERE id=?1", [blob])
-                    .unwrap(),
-                1
-            );
-            for table in tables {
-                assert!(rows(&conn, table).is_empty());
-            }
-        }
-    }
-
-    #[test]
-    #[hardwon("#10879: widening implicit-drop discharge must preserve both populated gap tables")]
-    fn implicit_drop_discharge_migration_preserves_populated_gap_tables() {
-        let predecessor_version = POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 419)
-            .map(|migration| migration.version)
-            .max()
-            .unwrap();
-        for foreign_keys in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
-            let path = temp.path().join("cache.sqlite3");
-            let mut conn = Connection::open(&path).unwrap();
-            configure_connection(&mut conn).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            for migration in POST_BASELINE_MIGRATIONS
-                .iter()
-                .filter(|migration| migration.version < 419)
-            {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            conn.pragma_update(None, "user_version", predecessor_version)
-                .unwrap();
-            conn.execute(
-                "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', 0)",
-                ["d".repeat(40)],
-            )
-            .unwrap();
-            let blob = conn.last_insert_rowid();
-            conn.execute("INSERT INTO semantic_ir_publications(blob_id, lang, producer_epoch, content_digest, source_bytes, outcome, procedure_count, logical_rows, payload_bytes, go_predeclared_builtins, publication_state) VALUES(?1, 'rust', 'implicit-drop-migration', zeroblob(32), 0, 0, 0, 4, 0, jsonb('[]'), 'complete')", [blob]).unwrap();
-            let tables = ["semantic_ir_gaps", "candidate_macro_semantic_ir_gaps"];
-            let insert = |table: &str| {
-                format!(
-                    "INSERT INTO {table}(blob_id, procedure, gap, point, subject, capability, impacts, kind, discharge, detail, source, evidence) VALUES(?1, 0, ?2, 3, 1, 8, 124, 1, ?3, 7, 2, 4)"
-                )
-            };
-            let rows = |conn: &Connection, table: &str| {
-                let mut statement = conn
-                    .prepare(&format!(
-                        "SELECT * FROM {table} ORDER BY blob_id, procedure, gap"
-                    ))
-                    .unwrap();
-                let columns = statement.column_count();
-                statement
-                    .query_map([], |row| {
-                        (0..columns)
-                            .map(|column| row.get::<_, rusqlite::types::Value>(column))
-                            .collect::<rusqlite::Result<Vec<_>>>()
-                    })
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap()
-            };
-            for table in tables {
-                conn.execute(&insert(table), rusqlite::params![blob, 0, 0])
-                    .unwrap();
-                conn.execute(&insert(table), rusqlite::params![blob, 1, 13])
-                    .unwrap();
-                assert!(
-                    conn.execute(&insert(table), rusqlite::params![blob, 2, 14])
-                        .is_err()
-                );
-            }
-            let before = tables.map(|table| rows(&conn, table));
-            conn.pragma_update(None, "foreign_keys", foreign_keys)
-                .unwrap();
-            validate_foreign_keys(&conn).unwrap();
-            migrate(&mut conn).unwrap();
-            assert_eq!(
-                cache_migration_version(&conn).unwrap(),
-                CURRENT_MIGRATION_VERSION
-            );
-            assert!(current_schema_shape_is_valid(&conn).unwrap());
-            assert_eq!(
-                tables.map(|table| rows(&conn, table)),
-                before,
-                "initial foreign_keys={foreign_keys}"
-            );
-            assert!(
-                conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, bool>(0))
-                    .unwrap()
-            );
-            validate_foreign_keys(&conn).unwrap();
-            for table in tables {
-                conn.execute(&insert(table), rusqlite::params![blob, 2, 14])
-                    .unwrap();
-                // The current schema also admits the creating-realization
-                // capture obligation; the next unassigned code stays invalid.
-                let maximum_discharge = 16;
-                conn.execute(
-                    &insert(table),
-                    rusqlite::params![blob, 3, maximum_discharge],
-                )
-                .unwrap();
-                assert!(
-                    conn.execute(
-                        &insert(table),
-                        rusqlite::params![blob, 4, maximum_discharge + 1]
-                    )
-                    .is_err()
-                );
-                assert!(
-                    conn.execute(&insert(table), rusqlite::params![blob + 1, 0, 0])
-                        .is_err()
-                );
-                assert!(conn.execute(&format!("INSERT INTO {table}(blob_id, procedure, gap, point, subject, capability, impacts, kind, discharge, detail, source, evidence, segment_head) VALUES(?1, 0, 4, 3, 8, 8, 124, 1, 0, 7, 2, 4, 999)"), [blob]).is_err());
-            }
-            for enabled in [false, true] {
-                conn.pragma_update(None, "foreign_keys", enabled).unwrap();
-                validate_foreign_keys(&conn).unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn csharp_friend_attributes_survive_missed_0315_in_a_legacy_325_store() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("cache.sqlite3");
-        {
-            let mut conn = Connection::open(&path).unwrap();
-            configure_connection(&mut conn).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            for migration in POST_BASELINE_MIGRATIONS.iter().filter(|migration| {
-                migration.version <= 314 || matches!(migration.version, 324 | 325)
-            }) {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            conn.execute(
-                "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'csharp', 0)",
-                ["c".repeat(40)],
-            )
-            .unwrap();
-            let blob_id = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,expected_semantic_site_count,logical_rows,payload_bytes,publication_state) VALUES(?1,'csharp','csharp','legacy-325',zeroblob(32),0,1,0,'building')",
-                [blob_id],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO resolution_csharp_friend_attributes(blob_id,site,scope,name_segments,identity_state,parse_state,has_public_key) VALUES(?1,0,0,'[]','unresolved','non_constant',0)",
-                [blob_id],
-            )
-            .unwrap();
-            conn.pragma_update(None, "user_version", 325).unwrap();
-        }
-
-        let mut conn = Connection::open(&path).unwrap();
-        configure_connection(&mut conn).unwrap();
-        migrate(&mut conn).unwrap();
-
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert!(current_schema_shape_is_valid(&conn).unwrap());
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM resolution_csharp_friend_attributes",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('jvm_external_owner_members') WHERE name='is_abstract'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
-        );
-    }
-
-    #[test]
-    #[hardwon("c6495c3f86bd: legacy v325 stores skipped lower-numbered migration 0316")]
-    fn surface_relations_migrate_legacy_325_store_without_dropping_friend_facts() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("cache.sqlite3");
-        {
-            let mut conn = Connection::open(&path).unwrap();
-            configure_connection(&mut conn).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            for migration in POST_BASELINE_MIGRATIONS.iter().filter(|migration| {
-                migration.version <= 315 || matches!(migration.version, 324 | 325)
-            }) {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            conn.execute(
-                "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'csharp', 0)",
-                ["d".repeat(40)],
-            )
-            .unwrap();
-            let blob_id = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,expected_semantic_site_count,logical_rows,payload_bytes,publication_state) VALUES(?1,'csharp','csharp','legacy-325',zeroblob(32),0,1,0,'building')",
-                [blob_id],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO resolution_csharp_friend_attributes(blob_id,site,scope,name_segments,identity_state,parse_state,has_public_key) VALUES(?1,0,0,'[]','unresolved','non_constant',0)",
-                [blob_id],
-            )
-            .unwrap();
-            conn.pragma_update(None, "user_version", 325).unwrap();
-        }
-
-        let mut conn = Connection::open(&path).unwrap();
-        configure_connection(&mut conn).unwrap();
-        migrate(&mut conn).unwrap();
-
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert!(current_schema_shape_is_valid(&conn).unwrap());
-        assert!(table_exists(&conn, "surface_sets").unwrap());
-        assert!(table_exists(&conn, "surface_ids").unwrap());
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM resolution_csharp_friend_attributes",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
-        );
-    }
-
-    #[test]
-    fn csharp_visibility_migrations_accept_a_legacy_313_friend_attribute_store() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("cache.sqlite3");
-        {
-            let mut conn = Connection::open(&path).unwrap();
-            configure_connection(&mut conn).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            for migration in POST_BASELINE_MIGRATIONS
-                .iter()
-                .filter(|migration| migration.version <= 311)
-            {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            // This is the same friend-attribute schema shipped in an earlier
-            // M6a3 draft as migration 0313.
-            conn.execute_batch(include_str!(
-                "../migrations/cache/0325-csharp-friend-attributes.sql"
-            ))
-            .unwrap();
-            conn.execute(
-                "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'csharp', 0)",
-                ["a".repeat(40)],
-            )
-            .unwrap();
-            let blob_id = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,expected_semantic_site_count,logical_rows,payload_bytes,publication_state) VALUES(?1,'csharp','csharp','legacy',zeroblob(32),0,1,0,'building')",
-                [blob_id],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO resolution_csharp_friend_attributes(blob_id,site,scope,name_segments,identity_state,parse_state,has_public_key) VALUES(?1,0,0,'[]','unresolved','non_constant',0)",
-                [blob_id],
-            )
-            .unwrap();
-            conn.pragma_update(None, "user_version", 313).unwrap();
-        }
-
-        let mut conn = Connection::open(&path).unwrap();
-        configure_connection(&mut conn).unwrap();
-        migrate(&mut conn).unwrap();
-
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert!(current_schema_shape_is_valid(&conn).unwrap());
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM resolution_csharp_friend_attributes",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
-        );
-    }
-
-    #[test]
-    fn guarded_pattern_projection_migration_upgrades_an_existing_store() {
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 286)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.execute(
-            "INSERT INTO semantic_ir_producer_epochs(lang, producer_epoch) VALUES ('rust', 'existing-v285')",
-            [],
-        )
-        .unwrap();
-        conn.pragma_update(None, "user_version", 285).unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name = 'semantic_ir_guarded_pattern_projections'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            0
-        );
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT producer_epoch FROM semantic_ir_producer_epochs WHERE lang = 'rust'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap(),
-            "existing-v285"
-        );
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
-        );
-    }
-
-    #[test]
-    #[hardwon(
-        "#11535: independent stores reused allocator authority and NULL construction could publish"
-    )]
-    fn publication_witness_migration_backfills_and_exhaustion_aborts() {
-        use rusqlite::functions::FunctionFlags;
-        use rusqlite::hooks::Action;
-        type PublicationEvents = Arc<Mutex<Vec<(Action, i64)>>>;
-        // blob_meta is WITHOUT ROWID, so update_hook cannot observe it.
-        // Calibrate the linked SQLite's TEMP-before-main AFTER trigger order
-        // on actual 0264 failures before trusting a zero-event BEFORE refusal.
-        // The observer only records Rust events, which survive SQL rollback.
-        fn observe_valid_publications(conn: &Connection, seed: &str) -> PublicationEvents {
-            let events = Arc::new(Mutex::new(Vec::new()));
-            for (name, action) in [
-                ("bifrost_test_publication_insert", Action::SQLITE_INSERT),
-                ("bifrost_test_publication_update", Action::SQLITE_UPDATE),
-            ] {
-                let captured = Arc::clone(&events);
-                conn.create_scalar_function(
-                    name,
-                    1,
-                    FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
-                    move |context| {
-                        captured.lock().unwrap().push((action, context.get(0)?));
-                        Ok(0_i64)
-                    },
-                )
-                .unwrap();
-            }
-            conn.execute_batch(
-                "CREATE TEMP TRIGGER test_publication_insert
-                 AFTER INSERT ON main.blob_meta BEGIN
-                   SELECT bifrost_test_publication_insert(NEW.blob_id);
-                 END;
-                 CREATE TEMP TRIGGER test_publication_update
-                 AFTER UPDATE OF is_complete ON main.blob_meta
-                 WHEN OLD.is_complete=0 AND NEW.is_complete=1 BEGIN
-                   SELECT bifrost_test_publication_update(NEW.blob_id);
-                 END;",
-            )
-            .unwrap();
-            // Fixture OIDs keep the first 20 bytes, so distinguish the action
-            // before the shared seed instead of after its truncated prefix.
-            let inserted = insert_visibility_blob_fixture(conn, &format!("insert-{seed}"), None, 1);
-            assert!(
-                events
-                    .lock()
-                    .unwrap()
-                    .contains(&(Action::SQLITE_INSERT, inserted))
-            );
-            let completed =
-                insert_visibility_blob_fixture(conn, &format!("complete-{seed}"), None, 0);
-            events.lock().unwrap().clear();
-            conn.execute(
-                "UPDATE blob_meta SET is_complete=1 WHERE blob_id=?1",
-                [completed],
-            )
-            .unwrap();
-            assert!(
-                events
-                    .lock()
-                    .unwrap()
-                    .contains(&(Action::SQLITE_UPDATE, completed))
-            );
-            events.lock().unwrap().clear();
-            events
-        }
-        const COMPLETE_INSERT: &str =
-            "INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,
-            stored_unit_count,range_count,signature_count,signature_metadata_count,
-            supertype_count,child_count,import_statement_count,type_identifier_count,is_complete)
-            VALUES(?1,'java',0,'',0,0,0,0,0,0,0,0,1)";
-        const DROP_OBSERVERS: &str = "DROP TRIGGER temp.test_publication_insert;
-                                    DROP TRIGGER temp.test_publication_update;";
-
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 264) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        let a = insert_visibility_blob_fixture(&conn, "witness-a", None, 1);
-        let b = insert_visibility_blob_fixture(&conn, "witness-b", None, 1);
-        let incomplete = insert_visibility_blob_fixture(&conn, "witness-c", None, 0);
-        conn.execute_batch(
-            POST_BASELINE_MIGRATIONS
-                .iter()
-                .find(|migration| migration.version == 264)
-                .unwrap()
-                .sql,
-        )
-        .unwrap();
-        let witnesses: (i64, i64, Option<i64>) = conn
-            .query_row(
-                "SELECT (SELECT publication_witness FROM blob_meta WHERE blob_id = ?1),
-                        (SELECT publication_witness FROM blob_meta WHERE blob_id = ?2),
-                        (SELECT publication_witness FROM blob_meta WHERE blob_id = ?3)",
-                rusqlite::params![a, b, incomplete],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(witnesses, (a, b, None));
-        let (nonce_size, next): (i64, i64) = conn
-            .query_row(
-                "SELECT length(store_nonce), next_witness FROM blob_publication_witness_sequence",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!((nonce_size, next), (16, a.max(b) + 1));
-        let historical_events = observe_valid_publications(&conn, "historical-hook-control");
-        conn.execute(
-            "UPDATE blob_publication_witness_sequence SET next_witness = 9223372036854775807",
-            [],
-        )
-        .unwrap();
-        let error = conn
-            .execute(
-                "UPDATE blob_meta SET is_complete = 1 WHERE blob_id = ?1",
-                [incomplete],
-            )
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("publication witness exhausted"),
-            "{error}"
-        );
-        let unchanged: (i64, Option<i64>) = conn
-            .query_row(
-                "SELECT is_complete, publication_witness FROM blob_meta WHERE blob_id = ?1",
-                [incomplete],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(unchanged, (0, None));
-        assert!(
-            historical_events
-                .lock()
-                .unwrap()
-                .contains(&(Action::SQLITE_UPDATE, incomplete)),
-            "linked SQLite must expose the actual AFTER-rollback completion for calibration"
-        );
-        historical_events.lock().unwrap().clear();
-        conn.execute(
-            "INSERT INTO blobs(blob_oid,lang,generation) VALUES(?1,'java',0)",
-            [seeded_oid("historical-exhausted-insert")],
-        )
-        .unwrap();
-        let exhausted_insert = conn.last_insert_rowid();
-        let error = conn
-            .execute(COMPLETE_INSERT, [exhausted_insert])
-            .unwrap_err();
-        assert_eq!(
-            error.sqlite_error_code(),
-            Some(rusqlite::ErrorCode::ConstraintViolation)
-        );
-        assert!(
-            historical_events
-                .lock()
-                .unwrap()
-                .contains(&(Action::SQLITE_INSERT, exhausted_insert)),
-            "linked SQLite must expose the actual AFTER-rollback insert for calibration"
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM blob_meta WHERE blob_id=?1",
-                [exhausted_insert],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT next_witness FROM blob_publication_witness_sequence",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            i64::MAX
-        );
-        conn.execute_batch(DROP_OBSERVERS).unwrap();
-        conn.execute("DELETE FROM blob_publication_witness_sequence", [])
-            .unwrap();
-        let error = conn
-            .execute(
-                "UPDATE blob_meta SET is_complete = 1 WHERE blob_id = ?1",
-                [incomplete],
-            )
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("publication witness exhausted"),
-            "{error}"
-        );
-        let unchanged: (i64, Option<i64>) = conn
-            .query_row(
-                "SELECT is_complete, publication_witness FROM blob_meta WHERE blob_id = ?1",
-                [incomplete],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(unchanged, (0, None));
-        conn.execute(
-            "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'java', 0)",
-            [seeded_oid("missing-sequence-insert")],
-        )
-        .unwrap();
-        let new_blob = conn.last_insert_rowid();
-        let error = conn.execute(
-            "INSERT INTO blob_meta(blob_id, lang, contains_tests, content_package,
-             stored_unit_count, range_count, signature_count, signature_metadata_count,
-             supertype_count, child_count, import_statement_count, type_identifier_count, is_complete)
-             VALUES(?1, 'java', 0, '', 0, 0, 0, 0, 0, 0, 0, 0, 1)",
-            [new_blob],
-        ).unwrap_err();
-        assert!(
-            error.to_string().contains("publication witness exhausted"),
-            "{error}"
-        );
-        // The new compatible migration preserves the actual installed lineage
-        // and consumed history, then protects it even without recursive triggers.
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 411) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        let retired = insert_visibility_blob_fixture(&conn, "retired-clock-history", None, 1);
-        conn.execute("DELETE FROM blobs WHERE id = ?1", [retired])
-            .unwrap();
-        let before: (Vec<u8>, i64) = conn
-            .query_row(
-                "SELECT store_nonce,next_witness FROM blob_publication_witness_sequence",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        conn.execute_batch(
-            POST_BASELINE_MIGRATIONS
-                .iter()
-                .find(|m| m.version == 411)
-                .unwrap()
-                .sql,
-        )
-        .unwrap();
-        for recursive in [false, true] {
-            conn.pragma_update(None, "recursive_triggers", recursive)
-                .unwrap();
-            for sql in [
-                "DELETE FROM blob_publication_witness_sequence",
-                "UPDATE blob_publication_witness_sequence SET store_nonce = NULL",
-                "UPDATE blob_publication_witness_sequence SET store_nonce = randomblob(16)",
-                "UPDATE blob_publication_witness_sequence SET next_witness = next_witness - 1",
-                "UPDATE OR REPLACE blob_publication_witness_sequence SET id = 2",
-                "INSERT OR REPLACE INTO blob_publication_witness_sequence VALUES(1,randomblob(16),1)",
-                "REPLACE INTO blob_publication_witness_sequence VALUES(1,randomblob(16),1)",
-            ] {
-                assert!(conn.execute(sql, []).is_err(), "accepted reset: {sql}");
-            }
-            let after: (Vec<u8>, i64) = conn
-                .query_row(
-                    "SELECT store_nonce,next_witness FROM blob_publication_witness_sequence",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap();
-            assert_eq!(after, before);
-        }
-        let early_events = observe_valid_publications(&conn, "early-hook-control");
-        let early_completion =
-            insert_visibility_blob_fixture(&conn, "early-exhausted-completion", None, 0);
-        conn.execute(
-            "INSERT INTO blobs(blob_oid,lang,generation) VALUES(?1,'java',0)",
-            [seeded_oid("early-exhausted-insert")],
-        )
-        .unwrap();
-        let early_insert = conn.last_insert_rowid();
-        early_events.lock().unwrap().clear();
-        conn.execute(
-            "UPDATE blob_publication_witness_sequence SET next_witness=9223372036854775807",
-            [],
-        )
-        .unwrap();
-        assert_eq!(
-            publication_lineage::require_publication_nonce(&conn)
-                .unwrap()
-                .as_slice(),
-            before.0.as_slice()
-        );
-
-        let error = conn
-            .execute(
-                "UPDATE blob_meta SET is_complete=1 WHERE blob_id=?1",
-                [early_completion],
-            )
-            .unwrap_err();
-        assert_eq!(
-            error.sqlite_error_code(),
-            Some(rusqlite::ErrorCode::ConstraintViolation)
-        );
-        assert_eq!(
-            *early_events.lock().unwrap(),
-            Vec::<(Action, i64)>::new(),
-            "exhausted completion must refuse before any row notification"
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT is_complete,publication_witness FROM blob_meta WHERE blob_id=?1",
-                [early_completion],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
-            )
-            .unwrap(),
-            (0, None)
-        );
-        early_events.lock().unwrap().clear();
-        let error = conn.execute(COMPLETE_INSERT, [early_insert]).unwrap_err();
-        assert_eq!(
-            error.sqlite_error_code(),
-            Some(rusqlite::ErrorCode::ConstraintViolation)
-        );
-        assert_eq!(
-            *early_events.lock().unwrap(),
-            Vec::<(Action, i64)>::new(),
-            "exhausted insert must refuse before any row notification"
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM blob_meta WHERE blob_id=?1",
-                [early_insert],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT next_witness FROM blob_publication_witness_sequence",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            i64::MAX
-        );
-        conn.execute_batch(DROP_OBSERVERS).unwrap();
-
-        // A canonical NULL template is not a published store and is never
-        // repaired merely by opening it. SQL and typed readers both refuse.
-        let temp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(temp.path()).unwrap();
-        let path = root.join("unminted.db");
-        std::fs::File::create(&path).unwrap();
-        build_store_template(&path).unwrap();
-        assert!(open_unified_connection_with_template_dir(&path, None).is_err());
-        let mut conn = Connection::open(&path).unwrap();
-        register_seal_validation(&conn).unwrap();
-        assert!(matches!(
-            publication_lineage::require_publication_nonce(&conn),
-            Err(publication_lineage::PublicationLineageError::Unminted)
-        ));
-        assert!(
-            conn.execute(
-                "UPDATE blob_publication_witness_sequence SET next_witness=2",
-                []
-            )
-            .is_err()
-        );
-        let incomplete = insert_visibility_blob_fixture(&conn, "unminted-completion", None, 0);
-        assert!(
-            conn.execute(
-                "UPDATE blob_meta SET is_complete=1 WHERE blob_id=?1",
-                [incomplete]
-            )
-            .is_err()
-        );
-        conn.execute(
-            "INSERT INTO blobs(blob_oid,lang,generation) VALUES(?1,'java',0)",
-            [seeded_oid("unminted-insert")],
-        )
-        .unwrap();
-        let new_blob = conn.last_insert_rowid();
-        assert!(
-            conn.execute(
-                "INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,
-             stored_unit_count,range_count,signature_count,signature_metadata_count,
-             supertype_count,child_count,import_statement_count,type_identifier_count,is_complete)
-             VALUES(?1,'java',0,'',0,0,0,0,0,0,0,0,1)",
-                [new_blob],
-            )
-            .is_err()
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT is_complete FROM blob_meta WHERE blob_id=?1",
-                [incomplete],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM blob_meta WHERE blob_id=?1",
-                [new_blob],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT next_witness FROM blob_publication_witness_sequence",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            1
-        );
-        {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .unwrap();
-            mint_publication_nonce(&tx).unwrap();
-            assert!(mint_publication_nonce(&tx).is_err());
-            tx.rollback().unwrap();
-        }
-        assert!(matches!(
-            publication_lineage::require_publication_nonce(&conn),
-            Err(publication_lineage::PublicationLineageError::Unminted)
-        ));
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
-        let nonce = mint_publication_nonce(&tx).unwrap();
-        tx.commit().unwrap();
-        conn.execute(
-            "UPDATE blob_meta SET is_complete=1 WHERE blob_id=?1",
-            [incomplete],
-        )
-        .unwrap();
-        assert_eq!(
-            publication_lineage::require_publication_nonce(&conn).unwrap(),
-            nonce
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT next_witness FROM blob_publication_witness_sequence",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            2
-        );
-    }
-
-    #[test]
     fn complete_blob_fq_rows_are_sealed_and_cascade_remains_legal() {
         let conn = create_current_baseline_without_migration();
         for migration in POST_BASELINE_MIGRATIONS {
@@ -13520,20 +7848,6 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
                 |r| r.get(0),
             )
             .unwrap();
-        for sql in [
-            "INSERT INTO code_unit_fq_segments VALUES(?1,'java',0,1,'type','B')",
-            "INSERT OR REPLACE INTO code_unit_fq_segments VALUES(?1,'java',0,0,'type','B')",
-            "UPDATE code_unit_fq_segments SET segment='B' WHERE blob_id=?1",
-            "DELETE FROM code_unit_fq_segments WHERE blob_id=?1",
-        ] {
-            let error = conn.execute(sql, [blob]).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("sealed FQ segments are immutable"),
-                "{sql}: {error}"
-            );
-        }
         conn.execute(
             "UPDATE blob_meta SET is_complete=0 WHERE blob_id=?1",
             [blob],
@@ -13577,438 +7891,6 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
             )
             .unwrap();
         assert!(third > second);
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#6214: existing JVM package visibility labels must migrate to the reader's canonical label"
-    )]
-    fn jvm_package_private_visibility_migration_rewrites_legacy_label() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version <= 196) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.execute(
-            "INSERT INTO jvm_external_owners(provider_id,owner_fqn,callables_complete,values_complete,types_complete,supertypes_complete) VALUES('provider','example.Owner',1,1,1,1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO jvm_external_owner_members(provider_id,owner_fqn,ordinal,member_name,member_kind,visibility,is_static,signature_present,callable_family_complete,parameters_jsonb) VALUES('provider','example.Owner',0,'ordinary','method','package',0,0,0,jsonb('[]'))",
-            [],
-        )
-        .unwrap();
-        conn.pragma_update(None, "user_version", 196).unwrap();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version > 196 && migration.version <= 198)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 198).unwrap();
-        let visibility: String = conn
-            .query_row(
-                "SELECT visibility FROM jvm_external_owner_members WHERE provider_id='provider' AND owner_fqn='example.Owner' AND ordinal=0",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(visibility, "package_private");
-    }
-
-    #[test]
-    fn root_import_publication_migration_applies_to_fresh_and_188_stores() {
-        let fresh = open_in_memory_cache();
-        let mut upgraded = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version <= 188) {
-            upgraded.execute_batch(migration.sql).unwrap();
-        }
-        upgraded.pragma_update(None, "user_version", 188).unwrap();
-        migrate(&mut upgraded).unwrap();
-        for conn in [&fresh, &upgraded] {
-            for table in [
-                "resolution_root_imports",
-                "resolution_root_import_segments",
-                "resolution_root_import_demands",
-            ] {
-                assert!(table_exists(conn, table).unwrap(), "missing {table}");
-                let fks = conn
-                    .prepare(&format!("PRAGMA foreign_key_list({table})"))
-                    .unwrap()
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(2)?, row.get::<_, String>(6)?))
-                    })
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap();
-                assert_eq!(
-                    fks,
-                    vec![(
-                        "resolution_fragment_interiors".to_owned(),
-                        "CASCADE".to_owned()
-                    )]
-                );
-            }
-            assert!(current_schema_is_valid(conn).unwrap());
-            conn.pragma_update(None, "foreign_keys", false).unwrap();
-            let insert = "INSERT INTO resolution_root_import_demands
-                (blob_id, import_site, namespace, name, target_kind, target_reference, target_name)
-                VALUES(-1, 1, 1, 'bound', ?1, ?2, ?3)";
-            for (kind, reference, name) in [
-                (None, None, None),
-                (Some("same_name_glob"), None, None),
-                (Some("named_reference"), Some(2), Some("source")),
-            ] {
-                conn.execute(insert, rusqlite::params![kind, reference, name])
-                    .unwrap();
-                conn.execute(
-                    "DELETE FROM resolution_root_import_demands WHERE blob_id=-1",
-                    [],
-                )
-                .unwrap();
-            }
-            for name in [None, Some("")] {
-                assert!(
-                    conn.execute(insert, rusqlite::params!["named_reference", 2, name])
-                        .is_err()
-                );
-            }
-            conn.pragma_update(None, "foreign_keys", true).unwrap();
-        }
-    }
-
-    #[test]
-    fn jvm_external_owner_inventory_migration_applies_to_fresh_and_173_stores() {
-        let fresh = open_in_memory_cache();
-        assert_eq!(
-            cache_migration_version(&fresh).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        for table in [
-            "jvm_external_owners",
-            "jvm_external_owner_members",
-            "jvm_external_owner_supertypes",
-        ] {
-            assert!(table_exists(&fresh, table).unwrap(), "missing {table}");
-        }
-
-        let mut upgraded = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version <= 173)
-        {
-            upgraded.execute_batch(migration.sql).unwrap();
-        }
-        upgraded.pragma_update(None, "user_version", 173).unwrap();
-        assert!(!table_exists(&upgraded, "jvm_external_owners").unwrap());
-
-        migrate(&mut upgraded).unwrap();
-
-        assert_eq!(
-            cache_migration_version(&upgraded).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        for table in [
-            "jvm_external_owners",
-            "jvm_external_owner_members",
-            "jvm_external_owner_supertypes",
-        ] {
-            assert!(table_exists(&upgraded, table).unwrap(), "missing {table}");
-        }
-    }
-
-    #[test]
-    fn contextual_callable_parameter_lists_migration_applies_to_fresh_and_174_stores() {
-        let fresh = open_in_memory_cache();
-        assert_eq!(
-            cache_migration_version(&fresh).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        let column = fresh
-            .query_row(
-                "SELECT \"notnull\", dflt_value FROM pragma_table_info('resolution_callable_parameter_lists') WHERE name = 'contextual'",
-                [],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
-            .unwrap();
-        assert_eq!(column, (1, "0".to_owned()));
-
-        let mut upgraded = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version <= 174)
-        {
-            upgraded.execute_batch(migration.sql).unwrap();
-        }
-        upgraded.pragma_update(None, "user_version", 174).unwrap();
-        assert_eq!(
-            upgraded
-                .query_row(
-                    "SELECT COUNT(*) FROM pragma_table_info('resolution_callable_parameter_lists') WHERE name = 'contextual'",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap(),
-            0
-        );
-
-        migrate(&mut upgraded).unwrap();
-
-        assert_eq!(
-            cache_migration_version(&upgraded).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert_eq!(
-            upgraded
-                .query_row(
-                    "SELECT \"notnull\", dflt_value FROM pragma_table_info('resolution_callable_parameter_lists') WHERE name = 'contextual'",
-                    [],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-                )
-                .unwrap(),
-            (1, "0".to_owned())
-        );
-    }
-
-    #[test]
-    fn php_include_path_migration_preserves_existing_source_imports() {
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < CURRENT_MIGRATION_VERSION)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", CURRENT_MIGRATION_VERSION - 1)
-            .unwrap();
-
-        let blob_id = insert_visibility_blob_fixture(&conn, "php-include-path-migration", None, 1);
-        conn.execute(
-            "INSERT INTO source_fact_manifests(
-               blob_id, facts_version, source_bytes, occurrence_count,
-               declaration_count, declaration_unit_count, node_count, role_count,
-               occurrence_role_count, logical_rows, payload_bytes, publication_state
-             ) VALUES(?1, 1, 3, 0, 0, 0, 0, 0, 0, 1, 0, 'building')",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO source_imports(
-               blob_id, import_id, statement, is_wildcard, is_global, path_kind,
-               declaration_occurrence_id, declaration_start_byte, declaration_end_byte
-             ) VALUES(?1, 0, 'Foo', 0, 0, 'namespace', 0, 0, 3)",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO source_import_segments(blob_id, import_id, ordinal, segment)
-             VALUES(?1, 0, 0, 'Foo')",
-            [blob_id],
-        )
-        .unwrap();
-
-        migrate(&mut conn).unwrap();
-
-        let preserved: (String, String, String) = conn
-            .query_row(
-                "SELECT imports.statement, imports.path_kind, segments.segment
-                 FROM source_imports AS imports
-                 JOIN source_import_segments AS segments
-                   USING(blob_id, import_id)
-                 WHERE imports.blob_id = ?1 AND imports.import_id = 0",
-                [blob_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(preserved, ("Foo".into(), "namespace".into(), "Foo".into()));
-
-        for path_kind in ["file_include", "dynamic_include"] {
-            assert_eq!(
-                conn.execute(
-                    "UPDATE source_imports SET path_kind = ?1
-                     WHERE blob_id = ?2 AND import_id = 0",
-                    rusqlite::params![path_kind, blob_id],
-                )
-                .unwrap(),
-                1
-            );
-        }
-        assert!(current_schema_is_valid(&conn).unwrap());
-        validate_foreign_keys(&conn).unwrap();
-    }
-
-    #[test]
-    fn migration_157_allows_shared_package_tokens_and_preserves_rows() {
-        let mut conn = create_schema_through_146();
-        conn.execute(
-            "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'scala', 0)",
-            [seeded_oid("scala-import-migration")],
-        )
-        .unwrap();
-        let blob_id = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO resolution_fragment_interiors(
-               blob_id, lang, semantic_language, producer_epoch, interior_digest,
-               expected_semantic_site_count, logical_rows, payload_bytes, publication_state
-             ) VALUES(?1, 'scala', 'scala', 'test', zeroblob(32), 0, 1, 0, 'building')",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resolution_semantic_catalog(
-               blob_id, local_key, identity_digest,
-               import_source_site, import_start_byte, import_end_byte, import_route_kind
-             ) VALUES(?1, 0, zeroblob(32), 0, 0, 1, 'single_type'),
-                      (?1, 1, randomblob(32), NULL, NULL, NULL, NULL)",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resolution_type_components(
-               blob_id, container_slot, constructor, kind, component_slot
-             ) VALUES(?1, 0, 0, 0, 1)",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resolution_node_catalog(blob_id,local_key,identity_digest)
-             VALUES(?1,0,randomblob(32))",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resolution_package_references(
-               blob_id,token_key,domain_key,reference_key,source_site,
-               root_scope_key,namespace,lookup_key
-             ) VALUES(?1,1,1,1,0,0,'type',1)",
-            [blob_id],
-        )
-        .unwrap();
-
-        migrate(&mut conn).unwrap();
-
-        let foreign_keys: i64 = conn
-            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(foreign_keys, 1);
-        assert_eq!(
-            conn.query_row(
-                "SELECT import_route_kind FROM resolution_semantic_catalog
-                 WHERE blob_id=?1 AND local_key=0",
-                [blob_id],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap(),
-            "single_type"
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_type_components WHERE blob_id=?1",
-                [blob_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            1,
-            "rebuilding the semantic catalog must preserve its children"
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT choice_key FROM resolution_package_references WHERE blob_id=?1",
-                [blob_id],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .unwrap(),
-            None,
-            "older package rows retain their authority without a Kotlin choice"
-        );
-        for index in [
-            "resolution_package_references_domain",
-            "resolution_package_references_lookup",
-            "resolution_package_references_scope",
-        ] {
-            assert_eq!(
-                conn.query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
-                    [index],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap(),
-                1,
-                "migration must restore index {index}"
-            );
-        }
-        conn.execute(
-            "UPDATE resolution_package_references SET choice_key=0 WHERE blob_id=?1",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resolution_semantic_catalog(
-               blob_id, local_key, identity_digest,
-               import_source_site, import_start_byte, import_end_byte, import_route_kind
-             ) VALUES(?1, 2, randomblob(32), 2, 4, 9, 'named'),
-                      (?1, 3, randomblob(32), 3, 10, 15, 'star')",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resolution_package_references(
-               blob_id,token_key,domain_key,reference_key,choice_key,source_site,
-               root_scope_key,namespace,lookup_key
-             ) VALUES(?1,1,1,2,0,1,0,'type',1)",
-            [blob_id],
-        )
-        .unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_package_references
-                 WHERE blob_id=?1 AND token_key=1",
-                [blob_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            2,
-            "one grouped token must retain a package-reference row per site"
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_package_references(
-                   blob_id,token_key,domain_key,reference_key,choice_key,source_site,
-                   root_scope_key,namespace,lookup_key
-                 ) VALUES(?1,0,1,2,NULL,1,0,'type',1)",
-                [blob_id],
-            )
-            .is_err(),
-            "one source reference and namespace must remain unique"
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT choice_key FROM resolution_package_references WHERE blob_id=?1 AND reference_key=1",
-                [blob_id],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .unwrap(),
-            Some(0)
-        );
-        assert!(
-            conn.execute(
-                "UPDATE resolution_package_references SET choice_key=999 WHERE blob_id=?1",
-                [blob_id],
-            )
-            .is_err(),
-            "choice_key must reference a semantic catalog key"
-        );
-
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_semantic_catalog
-                 WHERE blob_id=?1 AND import_route_kind IN ('named', 'star')",
-                [blob_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            2
-        );
     }
 
     #[test]
@@ -14167,87 +8049,6 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
     }
 
     #[test]
-    fn migration_141_widens_import_kinds_and_preserves_catalog_children() {
-        let mut conn = create_schema_through_140();
-        conn.execute(
-            "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'scala', 0)",
-            [seeded_oid("scala-import-migration")],
-        )
-        .unwrap();
-        let blob_id = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO resolution_fragment_interiors(
-               blob_id, lang, semantic_language, producer_epoch, interior_digest,
-               expected_semantic_site_count, logical_rows, payload_bytes, publication_state
-             ) VALUES(?1, 'scala', 'scala', 'test', zeroblob(32), 0, 1, 0, 'building')",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resolution_semantic_catalog(
-               blob_id, local_key, identity_digest,
-               import_source_site, import_start_byte, import_end_byte, import_route_kind
-             ) VALUES(?1, 0, zeroblob(32), 0, 0, 1, 'single_type'),
-                      (?1, 1, randomblob(32), NULL, NULL, NULL, NULL)",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resolution_type_components(
-               blob_id, container_slot, constructor, kind, component_slot
-             ) VALUES(?1, 0, 0, 0, 1)",
-            [blob_id],
-        )
-        .unwrap();
-
-        migrate(&mut conn).unwrap();
-
-        let foreign_keys: i64 = conn
-            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(foreign_keys, 1);
-        assert_eq!(
-            conn.query_row(
-                "SELECT import_route_kind FROM resolution_semantic_catalog
-                 WHERE blob_id=?1 AND local_key=0",
-                [blob_id],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap(),
-            "single_type"
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_type_components WHERE blob_id=?1",
-                [blob_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            1,
-            "rebuilding the semantic catalog must preserve its children"
-        );
-
-        conn.execute(
-            "INSERT INTO resolution_semantic_catalog(
-               blob_id, local_key, identity_digest,
-               import_source_site, import_start_byte, import_end_byte, import_route_kind
-             ) VALUES(?1, 2, randomblob(32), 2, 4, 9, 'named'),
-                      (?1, 3, randomblob(32), 3, 10, 15, 'star')",
-            [blob_id],
-        )
-        .unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_semantic_catalog
-                 WHERE blob_id=?1 AND import_route_kind IN ('named', 'star')",
-                [blob_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            2
-        );
-    }
-    #[test]
     fn python_runtime_member_checks_reject_nullable_verified_mutations() {
         let (conn, acquisition_id, environment_id, artifact_id, _) =
             python_runtime_mutation_fixture();
@@ -14269,14 +8070,6 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
         .unwrap();
 
         let invalid_members = [
-            (
-                "bytes_matched with a NULL match flag",
-                "bytes_matched",
-                Some("/site/module.py"),
-                Some(digest.as_str()),
-                Some(digest.as_str()),
-                None,
-            ),
             (
                 "match flag 1 with a NULL installed digest",
                 "unresolved",
@@ -14533,51 +8326,120 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
     }
 
     #[test]
-    #[hardwon(
-        "#3708+7224070fdeb7: incomplete aggregate cache evidence was promoted without per-policy completion and provenance"
-    )]
-    fn v125_aggregate_policy_evidence_is_not_promoted_to_v126() {
-        let conn = create_current_baseline_without_migration();
+    fn rust_implicit_prelude_upgrade_preserves_unrecorded_module() {
+        let mut conn = test_connection_through_migration(596);
         conn.execute_batch(
-            "INSERT INTO policy_evaluations(
-               base_tree_oid, policy_set_digest, options_digest,
-               configuration_fingerprint, active_model_set_hash, engine_epoch,
-               resolved_commit, published_at
-             ) VALUES(
-               '2222222222222222222222222222222222222222',
-               'aa11bb22cc33dd44ee55ff66007788990011223344556677889900aabbccddee',
-               'bb11bb22cc33dd44ee55ff66007788990011223344556677889900aabbccddee',
-               'cc11bb22cc33dd44ee55ff66007788990011223344556677889900aabbccddee',
-               'dd11bb22cc33dd44ee55ff66007788990011223344556677889900aabbccddee',
-               'ee11bb22cc33dd44ee55ff66007788990011223344556677889900aabbccddee',
-               '3333333333333333333333333333333333333333', 100
-             );
-             INSERT INTO policy_evaluation_identities(evaluation_id, policy_id, finding_id)
-             VALUES((SELECT evaluation_id FROM policy_evaluations), 'test.policy', zeroblob(32));",
+            "INSERT INTO blobs(id, blob_oid, lang, generation) VALUES(1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'rust', 0);
+             INSERT INTO blob_meta(blob_id, lang, contains_tests, content_package, stored_unit_count, range_count, signature_count, signature_metadata_count, supertype_count, child_count, import_statement_count, type_identifier_count, source_facts_version, is_complete) VALUES(1, 'rust', 0, '', 0, 0, 0, 0, 0, 0, 0, 0, 1, 0);
+             INSERT INTO source_fact_manifests(blob_id, facts_version, source_bytes, occurrence_count, declaration_count, declaration_unit_count, node_count, role_count, occurrence_role_count, logical_rows, payload_bytes, publication_state)
+               VALUES(1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 0, 'building');
+             INSERT INTO source_declarations(blob_id, declaration_id, occurrence_id, start_byte, end_byte, start_line, end_line, provenance)
+               VALUES(1, 1, 0, 0, 1, 1, 1, 0);
+             INSERT INTO source_rust_declaration_properties(blob_id, declaration_id, visibility, cfg_condition) VALUES(1, 1, 'private', 'true');
+             INSERT INTO source_rust_manifests(blob_id, module_facts_version, root_occurrence_id, root_start_byte, root_end_byte, root_provenance, item_facts_version, logical_rows, payload_bytes, macro_facts_version, type_forms_version, macro_contexts_version, census_version, impl_count, boundary_count, arguments_version) VALUES(1, 1, 0, 0, 1, 0, 2, 1, 0, 1, 1, 1, 1, 0, 0, 1);
+             INSERT INTO source_rust_module_declarations(blob_id, declaration_id, module_name, macro_use, test_gated) VALUES(1, 1, 'm', 0, 0);"
+        ).unwrap();
+        migrate(&mut conn).unwrap();
+        verify_upgraded_store(&conn, Path::new("rust-module-implicit-prelude")).unwrap();
+        let state: Option<i64> = conn.query_row(
+            "SELECT implicit_prelude FROM source_rust_module_declarations WHERE blob_id=1 AND declaration_id=1",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(state, None);
+    }
+
+    #[test]
+    fn structural_format_pairs_preserve_untagged_rows_and_fence_incompatible_readers() {
+        use rusqlite::types::Value;
+
+        const TAG: i64 = 1_i64 << 62;
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_connection(&mut conn).unwrap();
+        migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO analysis_epochs(lang, epoch, generation) VALUES('java', 'same', 0)",
+            [],
         )
         .unwrap();
-        for migration in POST_BASELINE_MIGRATIONS {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM policy_evaluations", [], |row| row
-                .get::<_, i64>(0))
-                .unwrap(),
-            0,
-            "legacy aggregate evidence lacks per-policy completion and provenance"
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM policy_evaluation_identities",
-                [],
-                |row| row.get::<_, i64>(0)
+        let add_blob = |conn: &Connection, oid: &str, version: i64| {
+            conn.execute(
+                "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'java', 0)",
+                [oid],
             )
-            .unwrap(),
-            0
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            conn.execute("INSERT INTO blob_meta(blob_id, lang, contains_tests, content_package, stored_unit_count, range_count, signature_count, signature_metadata_count, supertype_count, child_count, import_statement_count, type_identifier_count, source_facts_version, is_complete) VALUES(?1, 'java', 0, '', 0, 0, 0, 0, 0, 0, 0, 0, ?2, 1)", rusqlite::params![id, version]).unwrap();
+            id
+        };
+        let old = add_blob(&conn, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 61);
+        conn.execute("INSERT INTO source_fact_manifests(blob_id, facts_version, source_bytes, occurrence_count, declaration_count, declaration_unit_count, node_count, role_count, occurrence_role_count, logical_rows, payload_bytes, publication_state) VALUES(?1, 61, 12, 0, 0, 0, 0, 0, 0, 1, 0, 'building')", [old]).unwrap();
+        conn.execute("INSERT INTO source_structural_facts(blob_id, nodes, roles, occurrence_roles) VALUES(?1, jsonb('[123]'), jsonb('[]'), jsonb('[]'))", [old]).unwrap();
+        conn.execute(
+            "UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1",
+            [old],
+        )
+        .unwrap();
+
+        verify_upgraded_store(&conn, Path::new("structural-format-current")).unwrap();
+        let preserved: (i64, Option<Vec<u8>>, String) = conn.query_row(
+            "SELECT m.facts_version, m.structural_format_identity, json(s.nodes) FROM source_fact_manifests m JOIN source_structural_facts s USING(blob_id) WHERE m.blob_id=?1",
+            [old], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(preserved, (61, None, "[123]".to_owned()));
+        assert!(
+            check_supported_migration_version(&conn, CURRENT_MIGRATION_VERSION - 1)
+                .unwrap_err()
+                .contains("DatabaseTooFarAhead")
         );
+
+        let tagged = add_blob(&conn, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", TAG + 61);
+        let insert = "INSERT INTO source_fact_manifests(blob_id, facts_version, structural_format_identity, source_bytes, occurrence_count, declaration_count, declaration_unit_count, node_count, role_count, occurrence_role_count, logical_rows, payload_bytes, publication_state) VALUES(?1, ?2, ?3, 12, 0, 0, 0, 0, 0, 0, 1, 0, 'building')";
+        for (version, identity) in [
+            (61, Value::Blob(vec![1; 32])),
+            (TAG, Value::Blob(vec![1; 32])),
+            (TAG + 61, Value::Null),
+            (TAG + 61, Value::Blob(vec![1; 31])),
+            (TAG + 61, Value::Blob(vec![1; 33])),
+            (TAG + 61, Value::Text("x".repeat(32))),
+        ] {
+            assert!(
+                conn.execute(insert, rusqlite::params![tagged, version, identity])
+                    .is_err(),
+                "accepted bad version {version}"
+            );
+        }
+        conn.execute(insert, rusqlite::params![tagged, TAG + 61, vec![1_u8; 32]])
+            .unwrap();
+        // Deliberately valid JSONB with an incompatible positional layout. The
+        // old predicate must refuse it before a structural decoder sees it.
+        conn.execute("INSERT INTO source_structural_facts(blob_id, nodes, roles, occurrence_roles) VALUES(?1, jsonb('[999]'), jsonb('[]'), jsonb('[]'))", [tagged]).unwrap();
+        conn.execute(
+            "UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1",
+            [tagged],
+        )
+        .unwrap();
+        let old_sql = "SELECT count(*) FROM structural_source_manifests facts JOIN blob_meta meta ON meta.blob_id=facts.blob_id WHERE facts.blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang='java' AND parse_variant=x'') AND facts.facts_version=?2 AND meta.is_complete=1 AND EXISTS (SELECT 1 FROM blobs active_blob LEFT JOIN analysis_epochs active_epoch ON active_epoch.lang=active_blob.lang WHERE active_blob.id=meta.blob_id AND active_blob.generation=COALESCE(active_epoch.generation, 0)) AND EXISTS (SELECT 1 FROM source_fact_readiness visibility WHERE visibility.blob_id=meta.blob_id AND visibility.available=1)";
+        let count = |version| -> i64 {
+            conn.query_row(
+                old_sql,
+                rusqlite::params!["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", version],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
         assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
+            count(TAG + 61),
+            1,
+            "same-generation tagged row is otherwise readable"
+        );
+        assert_eq!(count(61), 0, "old reader refuses before decoding");
+        assert!(conn.execute("UPDATE source_fact_manifests SET structural_format_identity=zeroblob(32) WHERE blob_id=?1", [tagged]).is_err());
+        assert!(
+            conn.execute(
+                "UPDATE source_fact_manifests SET facts_version=61 WHERE blob_id=?1",
+                [tagged]
+            )
+            .is_err()
         );
     }
 
@@ -14585,144 +8447,9 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
         let mut conn = Connection::open_in_memory().unwrap();
         configure_connection(&mut conn).unwrap();
         conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-        conn
-    }
-
-    #[test]
-    fn binary_operation_migration_preserves_populated_store_and_checks_operator_codes() {
-        let mut conn = create_current_baseline_without_migration();
-        let binary = POST_BASELINE_MIGRATIONS
-            .iter()
-            .find(|migration| migration.version == 427)
-            .expect("binary migration is registered");
-        assert!(
-            binary
-                .sql
-                .contains("CREATE TABLE resolution_binary_operations")
-        );
-        let previous = POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 427)
-            .collect::<Vec<_>>();
-        for migration in &previous {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(
-            None,
-            "user_version",
-            previous.last().expect("prior migration").version,
-        )
-        .unwrap();
-        conn.execute("INSERT INTO blobs(blob_oid, lang, generation) VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'rust', 0)", []).unwrap();
-        let blob = conn.last_insert_rowid();
-        conn.execute("INSERT INTO resolution_fragment_interiors(blob_id, lang, semantic_language, producer_epoch, interior_digest, expected_semantic_site_count, logical_rows, payload_bytes, publication_state) VALUES(?1, 'rust', 'rust', 'old-binary-producer', zeroblob(32), 0, 4, 0, 'building')", [blob]).unwrap();
-        for key in 0..3 {
-            let mut digest = [0u8; 32];
-            digest[0] = key as u8;
-            conn.execute("INSERT INTO resolution_semantic_catalog(blob_id,local_key,identity_digest) VALUES(?1,?2,?3)", rusqlite::params![blob,key,digest]).unwrap();
-        }
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT producer_epoch FROM resolution_fragment_interiors WHERE blob_id=?1",
-                [blob],
-                |row| row.get::<_, String>(0)
-            )
-            .unwrap(),
-            "old-binary-producer"
-        );
-        for operator in 0..10 {
-            conn.execute(
-                "INSERT INTO resolution_binary_operations VALUES(?1,0,1,2,?2,0)",
-                rusqlite::params![blob, operator],
-            )
-            .unwrap();
-            assert_eq!(conn.query_row("SELECT left_slot,right_slot,operator FROM resolution_binary_operations WHERE blob_id=?1", [blob], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?))).unwrap(), (1,2,operator));
-            conn.execute(
-                "DELETE FROM resolution_binary_operations WHERE blob_id=?1",
-                [blob],
-            )
-            .unwrap();
-        }
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_binary_operations VALUES(?1,0,1,2,10,0)",
-                [blob]
-            )
-            .is_err()
-        );
-        for reference in 0..3 {
-            conn.execute(
-                "INSERT INTO resolution_binary_operations VALUES(?1,0,1,2,0,?2)",
-                rusqlite::params![blob, reference],
-            )
-            .unwrap();
-            assert_eq!(
-                conn.query_row(
-                    "SELECT right_reference FROM resolution_binary_operations WHERE blob_id=?1",
-                    [blob],
-                    |row| row.get::<_, i64>(0)
-                )
-                .unwrap(),
-                reference
-            );
-            conn.execute(
-                "DELETE FROM resolution_binary_operations WHERE blob_id=?1",
-                [blob],
-            )
-            .unwrap();
-        }
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_binary_operations VALUES(?1,0,1,2,0,3)",
-                [blob]
-            )
-            .is_err()
-        );
-        conn.execute(
-            "INSERT INTO resolution_binary_operations VALUES(?1,0,1,2,0,0)",
-            [blob],
-        )
-        .unwrap();
-        assert!(current_schema_is_valid(&conn).unwrap());
-        assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
-        );
-        conn.execute("DELETE FROM blobs WHERE id=?1", [blob])
-            .unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_binary_operations",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-    }
-
-    fn create_schema_through_140() -> Connection {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version <= 140)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 140).unwrap();
-        conn
-    }
-
-    fn create_schema_through_146() -> Connection {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version <= 146)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 146).unwrap();
+        let tx = conn.transaction().unwrap();
+        mint_publication_nonce(&tx).unwrap();
+        tx.commit().unwrap();
         conn
     }
 
@@ -14731,63 +8458,6 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
         connection
             .execute_batch("CREATE TABLE legacy_cache(value TEXT) STRICT;")
             .unwrap();
-    }
-
-    #[test]
-    fn rust_feature_projection_upgrade_preserves_inputs_and_cascades() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 423)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        let workspace = "a".repeat(64);
-        conn.execute(
-            "INSERT INTO rust_crate_reconciliations(workspace_id,generation,revision,derivation_identity) VALUES(?1,1,1,zeroblob(32))",
-            [&workspace],
-        )
-        .unwrap();
-        conn.execute_batch(include_str!(
-            "../migrations/cache/0423-rust-feature-projections.sql"
-        ))
-        .unwrap();
-        validate_foreign_keys(&conn).unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT revision FROM rust_crate_reconciliations WHERE workspace_id=?1",
-                [&workspace],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            1
-        );
-        conn.execute(
-            "INSERT INTO rust_feature_discoveries VALUES(?1,1,zeroblob(32),1)",
-            [&workspace],
-        )
-        .unwrap();
-        conn.execute("INSERT INTO rust_feature_projections VALUES(?1,1,zeroblob(32),zeroblob(32),zeroblob(32),0,'activation_not_established','Cargo.toml','')", [&workspace]).unwrap();
-        conn.execute("INSERT INTO rust_feature_projection_packages VALUES(?1,1,zeroblob(32),zeroblob(32),'Cargo.toml',jsonb('[\"on\"]'),0)", [&workspace]).unwrap();
-        validate_foreign_keys(&conn).unwrap();
-        conn.execute(
-            "DELETE FROM rust_crate_reconciliations WHERE workspace_id=?1",
-            [&workspace],
-        )
-        .unwrap();
-        for table in [
-            "rust_feature_discoveries",
-            "rust_feature_projections",
-            "rust_feature_projection_packages",
-        ] {
-            assert_eq!(
-                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
-                    .get::<_, i64>(0))
-                    .unwrap(),
-                0
-            );
-        }
-        validate_foreign_keys(&conn).unwrap();
     }
 
     /// A workspace whose `.bifrost` parent cannot be written must say how to
@@ -14971,277 +8641,6 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
     }
 
     #[test]
-    #[hardwon(
-        "#12128: widening async execution kinds must preserve populated IR with foreign keys enabled"
-    )]
-    fn async_body_upgrade_preserves_populated_ir_with_foreign_keys_on_and_off() {
-        for foreign_keys in [false, true] {
-            let conn = create_current_baseline_without_migration();
-            for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 421) {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            conn.pragma_update(None, "foreign_keys", foreign_keys)
-                .unwrap();
-            conn.execute_batch("INSERT INTO blobs(id,blob_oid,lang) VALUES(1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','rust');
-                INSERT INTO semantic_ir_publications(blob_id,lang,producer_epoch,content_digest,source_bytes,outcome,procedure_count,logical_rows,payload_bytes,go_predeclared_builtins,publication_state)
-                VALUES(1,'rust','test',zeroblob(32),1,0,1,1,1,jsonb('[]'),'building');").unwrap();
-            for prefix in ["semantic_ir", "candidate_macro_semantic_ir"] {
-                conn.execute_batch(&format!("INSERT INTO {prefix}_procedures(blob_id,procedure,locator,kind,is_async,is_generator,is_static,is_synthetic,invocation,dispatch_extensibility,call_boundary,receiver_binding,construction_return,source,evidence)
-                    VALUES(1,0,0,0,1,0,0,0,1,0,0,0,0,0,0);
-                    INSERT INTO {prefix}_gaps(blob_id,procedure,gap,point,subject,capability,impacts,kind,discharge,detail,source,evidence)
-                    VALUES(1,0,0,0,0,23,15,1,0,0,0,0);
-                    INSERT INTO {prefix}_events(blob_id,procedure,point,ordinal,effect,source,evidence) VALUES(1,0,0,0,0,0,0);
-                    INSERT INTO {prefix}_footprint_coverage VALUES(1,0,1,1,NULL);
-                    INSERT INTO {prefix}_footprint_coverage_classes VALUES(1,0,1,1,NULL);" )).unwrap();
-            }
-            let rows = |conn: &Connection| {
-                let mut result = Vec::new();
-                for prefix in ["semantic_ir", "candidate_macro_semantic_ir"] {
-                    for suffix in [
-                        "procedures",
-                        "gaps",
-                        "events",
-                        "footprint_coverage",
-                        "footprint_coverage_classes",
-                    ] {
-                        let mut stmt = conn
-                            .prepare(&format!("SELECT * FROM {prefix}_{suffix} ORDER BY 1,2"))
-                            .unwrap();
-                        let width = stmt.column_count();
-                        result.push(
-                            stmt.query_map([], |row| {
-                                (0..width)
-                                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
-                                    .collect::<rusqlite::Result<Vec<_>>>()
-                            })
-                            .unwrap()
-                            .collect::<rusqlite::Result<Vec<_>>>()
-                            .unwrap(),
-                        );
-                    }
-                }
-                result
-            };
-            let before = rows(&conn);
-            let tx = conn.unchecked_transaction().unwrap();
-            tx.execute_batch(include_str!(
-                "../migrations/cache/0421-rust-async-body-execution.sql"
-            ))
-            .unwrap();
-            tx.commit().unwrap();
-            assert_no_async_body_scratch_relations(&conn);
-            assert_eq!(before, rows(&conn), "foreign_keys={foreign_keys}");
-            validate_foreign_keys(&conn).unwrap();
-            for prefix in ["semantic_ir", "candidate_macro_semantic_ir"] {
-                conn.execute_batch(&format!(
-                    "UPDATE {prefix}_procedures SET invocation=2;
-                    UPDATE {prefix}_gaps SET subject=9,discharge=15;
-                    UPDATE {prefix}_gaps SET subject=10;
-                    UPDATE {prefix}_events SET effect=21;"
-                ))
-                .unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn cleanup_gap_subject_upgrade_from_real_m1_schema() {
-        let conn = create_current_baseline_without_migration();
-        // Every migration that precedes 0409, whatever master adds below it.
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 409) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        assert!(
-            conn.prepare("SELECT segment_head FROM semantic_ir_gaps")
-                .is_err()
-        );
-        conn.execute_batch(include_str!(
-            "../migrations/cache/0409-cleanup-owner-gap-subject.sql"
-        ))
-        .unwrap();
-        conn.execute_batch(include_str!(
-            "../migrations/cache/0410-candidate-macro-records.sql"
-        ))
-        .unwrap();
-        // Compare against the current shape after replaying every later migration.
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version > 410) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
-        );
-        validate_foreign_keys(&conn).unwrap();
-    }
-
-    #[test]
-    fn candidate_records_upgrade_from_real_m2_schema() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 410) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        assert!(
-            conn.prepare("SELECT anchor_start FROM candidate_macro_semantic_ir_candidates")
-                .is_err()
-        );
-        conn.execute_batch(include_str!(
-            "../migrations/cache/0410-candidate-macro-records.sql"
-        ))
-        .unwrap();
-        // Compare against the current shape after replaying every later migration.
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version > 410) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
-        );
-        validate_foreign_keys(&conn).unwrap();
-        // The alternate call is present exactly for a runtime-call realization.
-        for (realization, alternate, accepted) in [
-            ("call", "7", true),
-            ("call", "NULL", false),
-            ("intrinsic", "NULL", true),
-            ("intrinsic", "7", false),
-            ("lexical_no_items_introduced", "NULL", true),
-            ("other", "NULL", false),
-        ] {
-            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
-            let inserted = conn.execute(
-                &format!(
-                    "INSERT INTO candidate_macro_semantic_ir_candidates VALUES (1, 0, {}, 9, 2, '{realization}', {alternate})",
-                    if accepted { "3" } else { "4" }
-                ),
-                [],
-            );
-            assert_eq!(inserted.is_ok(), accepted, "{realization}/{alternate}");
-            if accepted {
-                conn.execute_batch("DELETE FROM candidate_macro_semantic_ir_candidates")
-                    .unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn cleanup_chains_upgrade_from_real_pre_m1_schema() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 338) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        let count: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name LIKE '%cleanup_nodes'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 0);
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version >= 338)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        assert_eq!(
-            schema_object_definitions_sha256(&conn).unwrap(),
-            CURRENT_SCHEMA_OBJECTS_SHA256
-        );
-        validate_foreign_keys(&conn).unwrap();
-        for prefix in ["semantic_ir_", "candidate_macro_semantic_ir_"] {
-            for relation in [
-                "cleanup_nodes",
-                "cleanup_actions",
-                "cleanup_owners",
-                "cleanup_anchors",
-                "cleanup_projections",
-                "cleanup_projection_members",
-            ] {
-                conn.prepare(&format!("SELECT * FROM {prefix}{relation}"))
-                    .unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn output_product_migration_preserves_other_units_and_links() {
-        let conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version <= 236)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.execute_batch(
-            "INSERT INTO policy_read_keys(read_id,key_digest,kind,digest)
-               VALUES(1,zeroblob(32),'models',zeroblob(32));
-             INSERT INTO policy_evaluations(evaluation_id,base_tree_oid,options_digest,
-               configuration_fingerprint,active_model_set_hash,engine_epoch,
-               resolved_commit,published_at)
-               VALUES(1,printf('%040x',0),printf('%064x',0),printf('%064x',0),
-                 printf('%064x',0),printf('%064x',0),printf('%040x',0),1);
-             INSERT INTO policy_evaluation_policies(evaluation_id,policy_id,source_hash,
-               semantic_hash,completion,completion_detail,qualified,qualification_detail,diagnostics)
-               VALUES(1,'test',printf('%064x',0),printf('%064x',0),'complete','{}',1,'','[]');
-             INSERT INTO policy_units(unit_id,policy_semantic_hash,family,partition_kind,
-               seed_rel_path,seed_blob_oid,prefix_cut_digest,prefix_input_digest,
-               anchor_locator,compilation_digest,configuration_fingerprint,
-               active_model_set_hash,engine_epoch,completion,budget_mode,product_kind,
-               read_set_digest,published_at,product)
-               VALUES
-               (1,printf('%064x',0),'taint','output','sink.rs',printf('%040x',0),
-                 '','',printf('%064x',0),printf('%064x',0),printf('%064x',0),
-                 printf('%064x',0),printf('%064x',0),'complete','exhaustive','rows',
-                 zeroblob(32),1,jsonb('{\"old\":true}')),
-               (2,printf('%064x',0),'taint','prefix','source.rs',printf('%040x',0),
-                 printf('%064x',0),printf('%064x',0),'','',printf('%064x',0),
-                 printf('%064x',0),printf('%064x',0),'complete','exhaustive','prefix',
-                 zeroblob(32),1,jsonb('{\"keep\":true}'));
-             INSERT INTO policy_unit_reads VALUES(1,1),(2,1);
-             INSERT INTO policy_unit_snapshots VALUES(1,zeroblob(32),1),(2,zeroblob(32),1);
-             INSERT INTO policy_evaluation_units VALUES(1,'test',1),(1,'test',2);",
-        )
-        .unwrap();
-        conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
-        conn.execute_batch(include_str!(
-            "../migrations/cache/0240-policy-unit-output-product.sql"
-        ))
-        .unwrap();
-        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-        validate_foreign_keys(&conn).unwrap();
-        for (table, expected) in [
-            ("policy_units", 2),
-            ("policy_unit_reads", 2),
-            ("policy_unit_snapshots", 2),
-            ("policy_evaluation_units", 2),
-        ] {
-            let count: i64 = conn
-                .query_row(&format!("SELECT unit_id FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(count, expected, "{table} retained only the prefix link");
-        }
-        let product: String = conn
-            .query_row(
-                "SELECT json(product) FROM policy_units WHERE unit_id=2",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(product, "{\"keep\":true}");
-        assert_eq!(
-            conn.prepare("PRAGMA index_list(policy_units)")
-                .unwrap()
-                .query_map([], |row| row.get::<_, String>(1))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-                .len(),
-            2
-        );
-    }
-
-    #[test]
     fn empty_subfloor_versions_are_recreated_at_the_current_schema() {
         for version in [62, 116] {
             let mut conn = Connection::open_in_memory().unwrap();
@@ -15256,680 +8655,6 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
             );
             assert!(current_schema_is_valid(&conn).unwrap());
         }
-    }
-
-    #[test]
-    #[hardwon(
-        "#8837: legacy empty probes had no evidence of presence and could replay stale C# membership"
-    )]
-    fn configuration_presence_migration_validates_only_content_proven_rows() {
-        let mut conn = create_current_baseline_without_migration();
-        let before_presence = POST_BASELINE_MIGRATIONS
-            .iter()
-            .map(|m| m.version)
-            .filter(|version| *version < 276)
-            .max()
-            .expect("a migration precedes configuration presence");
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 276) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", before_presence)
-            .unwrap();
-        conn.execute(
-            "INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES('0000000000000000000000000000000000000000000000000000000000000000','csharp',1,1)",
-            [],
-        )
-        .unwrap();
-        conn.execute_batch(
-            "INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,valid_from)
-             VALUES('0000000000000000000000000000000000000000000000000000000000000000','csharp',1,'configuration','empty.props','e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',1),
-                   ('0000000000000000000000000000000000000000000000000000000000000000','csharp',1,'configuration','nonempty.props','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',1);",
-        )
-        .unwrap();
-        migrate(&mut conn).unwrap();
-        let rows = conn
-            .prepare("SELECT rel_path,file_present FROM workspace_file_versions ORDER BY rel_path")
-            .unwrap()
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(
-            rows,
-            [
-                ("empty.props".into(), None),
-                ("nonempty.props".into(), Some(1))
-            ]
-        );
-        assert!(conn.execute(
-            "INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,valid_from)
-             VALUES('0000000000000000000000000000000000000000000000000000000000000000','csharp',1,'configuration','new.props','e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',1)", [],
-        ).is_err());
-        assert!(conn.execute(
-            "INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,valid_from,file_present)
-             VALUES('0000000000000000000000000000000000000000000000000000000000000000','csharp',1,'configuration','new.props','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',1,0)", [],
-        ).is_err());
-        assert!(conn.execute(
-            "UPDATE workspace_file_versions SET file_present=NULL WHERE rel_path='nonempty.props'", [],
-        ).is_err());
-    }
-
-    #[test]
-    fn csharp_open_membership_migration_preserves_populated_compilations() {
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 227) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 226).unwrap();
-        conn.execute_batch("INSERT INTO csharp_compilation_sets(set_id,workspace_id,lang,generation,derivation_version,input_digest,output_digest,membership_complete,gaps)
-         VALUES(1,'workspace','csharp',1,4,zeroblob(32),zeroblob(32),0,jsonb('[[\"old_gap\",\"App/App.csproj\",\"unknown\"]]'));
-         INSERT INTO csharp_compilations(compilation_id,set_id,project_path,references_complete,transitive_flow,global_usings_complete,internals_visible_to_complete,global_usings,internals_visible_to)
-         VALUES(1,1,'App/App.csproj',1,1,1,1,jsonb('[]'),jsonb('[]')),(2,1,'Lib/Lib.csproj',1,1,1,1,jsonb('[]'),jsonb('[]'));
-         INSERT INTO csharp_compilation_items(compilation_id,ordinal,set_id,kind,rel_path,excluded_trees) VALUES(1,0,1,'default_tree','App',jsonb('[\"App/obj\"]'));
-         INSERT INTO csharp_project_references VALUES(1,2);
-         INSERT INTO csharp_compilation_symbols VALUES(1,'DEBUG','sdk');").unwrap();
-        apply_migrations_before_derivation_identities(&conn);
-        for (table, expected) in [
-            ("csharp_compilations", 2),
-            ("csharp_compilation_items", 1),
-            ("csharp_project_references", 1),
-            ("csharp_compilation_symbols", 1),
-        ] {
-            assert_eq!(
-                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
-                    .get::<_, i64>(0))
-                    .unwrap(),
-                expected
-            );
-        }
-        assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_table_info('csharp_compilation_sets') WHERE name='membership_complete'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
-        conn.execute_batch("INSERT INTO csharp_compilation_items(compilation_id,ordinal,set_id,kind,rel_path,excluded_trees,gap_indices)
-            VALUES(1,1,1,'open_tree','App/Generated',jsonb('[]'),jsonb('[0]'));").unwrap();
-        assert!(!conn.query_row("SELECT membership_complete FROM csharp_compilation_membership_coverage WHERE compilation_id=1",[],|r|r.get::<_,bool>(0)).unwrap());
-        assert!(conn.execute("INSERT INTO csharp_compilation_items(compilation_id,ordinal,set_id,kind,rel_path) VALUES(1,2,1,'open','App/X.cs')",[]).is_err());
-        assert!(conn.execute("UPDATE csharp_compilations SET inventory_open=0, inventory_gap_indices=jsonb('[0]') WHERE compilation_id=1", []).is_err());
-        validate_foreign_keys(&conn).unwrap();
-        migrate(&mut conn).unwrap();
-        assert!(current_schema_is_valid(&conn).unwrap());
-    }
-
-    #[test]
-    fn field_slot_source_migration_preserves_existing_atoms() {
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 222) {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 221).unwrap();
-        conn.execute_batch("INSERT INTO class_set_field_slot_indexes VALUES(
-            1,'python',zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,
-            zeroblob(32),1,1,0,0,'complete',0,0,0);
-            INSERT INTO class_set_field_slots VALUES(1,0,'external',NULL,'Owner',NULL,'owner','item');
-            INSERT INTO class_set_field_slot_atoms VALUES(1,0,0,'unknown',NULL,NULL,NULL,NULL,
-            'field_slot_incomplete','app.py',0,0,0,1,0,1,'unknown');").unwrap();
-        migrate(&mut conn).unwrap();
-        let row: (String, String, i64) = conn.query_row(
-            "SELECT source_kind, unknown_reason, source_end_byte FROM class_set_field_slot_atoms",
-            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
-        assert_eq!(row, ("unknown".into(), "field_slot_incomplete".into(), 1));
-        assert!(current_schema_is_valid(&conn).unwrap());
-    }
-    #[test]
-    fn compilation_import_migration_preserves_roots_and_cascades_both_levels() {
-        let mut upgraded = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 221) {
-            upgraded.execute_batch(migration.sql).unwrap();
-        }
-        let previous = POST_BASELINE_MIGRATIONS
-            .iter()
-            .rfind(|m| m.version < 221)
-            .unwrap()
-            .version;
-        upgraded
-            .pragma_update(None, "user_version", previous)
-            .unwrap();
-        let fresh = open_in_memory_cache();
-        let seed = |conn: &Connection| {
-            conn.execute_batch(
-                "INSERT INTO blobs(id,blob_oid,lang,generation)
-                 VALUES(1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','csharp',0);
-                 INSERT INTO resolution_fragment_interiors(
-                   blob_id,lang,semantic_language,producer_epoch,interior_digest,
-                   expected_semantic_site_count,logical_rows,payload_bytes,publication_state)
-                 VALUES(1,'csharp','csharp','test',zeroblob(32),0,3,0,'building');
-                 INSERT INTO resolution_root_imports(blob_id,import_site,root_scope,anchor,kind)
-                 VALUES(1,1,0,'lexical','glob'),(1,2,0,'lexical','glob');",
-            )
-            .unwrap();
-        };
-        seed(&upgraded);
-        migrate(&mut upgraded).unwrap();
-        seed(&fresh);
-        for conn in [&fresh, &upgraded] {
-            assert!(current_schema_is_valid(conn).unwrap());
-            assert_eq!(
-                conn.query_row("SELECT COUNT(*) FROM resolution_root_imports", [], |r| r
-                    .get::<_, i64>(0))
-                    .unwrap(),
-                2
-            );
-            assert_eq!(conn.query_row("SELECT expected_compilation_import_count FROM resolution_fragment_interiors WHERE blob_id=1", [], |r| r.get::<_,i64>(0)).unwrap(),0);
-            assert_eq!(
-                conn.query_row(
-                    "SELECT COUNT(*) FROM resolution_compilation_imports",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap(),
-                0
-            );
-            conn.execute(
-                "INSERT INTO resolution_compilation_imports VALUES(1,1),(1,2)",
-                [],
-            )
-            .unwrap();
-            assert!(
-                conn.execute("INSERT INTO resolution_compilation_imports VALUES(1,1)", [])
-                    .is_err()
-            );
-            assert!(
-                conn.execute("INSERT INTO resolution_compilation_imports VALUES(1,3)", [])
-                    .is_err()
-            );
-            let sites = conn.prepare("SELECT import_site FROM resolution_compilation_imports WHERE blob_id=?1 ORDER BY import_site").unwrap().query_map([1], |r| r.get::<_,i64>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-            assert_eq!(sites, [1, 2]);
-            let plan = conn.prepare("EXPLAIN QUERY PLAN SELECT import_site FROM resolution_compilation_imports WHERE blob_id=?1 ORDER BY import_site").unwrap().query_map([1], |r| r.get::<_,String>(3)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-            assert!(
-                plan.iter()
-                    .any(|line| line.contains("USING PRIMARY KEY (blob_id=?)")),
-                "{plan:?}"
-            );
-            validate_foreign_keys(conn).unwrap();
-            conn.execute(
-                "DELETE FROM resolution_root_imports WHERE blob_id=1 AND import_site=1",
-                [],
-            )
-            .unwrap();
-            assert_eq!(
-                conn.query_row(
-                    "SELECT COUNT(*) FROM resolution_compilation_imports",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap(),
-                1
-            );
-            conn.execute(
-                "DELETE FROM resolution_fragment_interiors WHERE blob_id=1",
-                [],
-            )
-            .unwrap();
-            for table in ["resolution_root_imports", "resolution_compilation_imports"] {
-                assert_eq!(
-                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
-                        .get::<_, i64>(0))
-                        .unwrap(),
-                    0,
-                    "{table}"
-                );
-            }
-            validate_foreign_keys(conn).unwrap();
-        }
-    }
-
-    #[test]
-    fn structural_trait_impl_migration_preserves_populated_interiors() {
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 460)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        let previous_version = POST_BASELINE_MIGRATIONS
-            .iter()
-            .rfind(|migration| migration.version < 460)
-            .unwrap()
-            .version;
-        conn.pragma_update(None, "user_version", previous_version)
-            .unwrap();
-        conn.execute(
-            "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', 0)",
-            [seeded_oid("structural-trait-impl-upgrade")],
-        )
-        .unwrap();
-        let blob = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO resolution_fragment_interiors(
-               blob_id, lang, semantic_language, producer_epoch, interior_digest,
-               expected_semantic_site_count, expected_trait_implementation_count,
-               logical_rows, payload_bytes, publication_state
-             ) VALUES(?1, 'rust', 'rust', 'before-structural-trait-impls', zeroblob(32),
-                      0, 2, 3, 0, 'complete')",
-            [blob],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resolution_trait_implementations(
-               blob_id, relation_key, side, position, terminal_spelling,
-               impl_site, impl_start_byte, impl_end_byte
-             ) VALUES(?1, 0, 'subject', 0, 'Example', 0, 0, 32),
-                     (?1, 0, 'trait', 0, 'Display', 0, 0, 32)",
-            [blob],
-        )
-        .unwrap();
-
-        migrate(&mut conn).unwrap();
-
-        let manifest = conn
-            .query_row(
-                "SELECT producer_epoch, expected_trait_implementation_count,
-                        expected_structural_trait_impl_count, publication_state
-                 FROM resolution_fragment_interiors WHERE blob_id = ?1",
-                [blob],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            manifest,
-            (
-                "before-structural-trait-impls".to_owned(),
-                2,
-                0,
-                "complete".to_owned()
-            )
-        );
-        let existing_rows: Vec<(String, String, i64, i64, i64)> = conn
-            .prepare(
-                "SELECT side, terminal_spelling, impl_site, impl_start_byte, impl_end_byte
-                 FROM resolution_trait_implementations WHERE blob_id = ?1 ORDER BY side",
-            )
-            .unwrap()
-            .query_map([blob], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            existing_rows,
-            vec![
-                ("subject".to_owned(), "Example".to_owned(), 0, 0, 32),
-                ("trait".to_owned(), "Display".to_owned(), 0, 0, 32),
-            ]
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM resolution_rust_structural_trait_impls",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        validate_foreign_keys(&conn).unwrap();
-        assert!(current_schema_is_valid(&conn).unwrap());
-    }
-
-    #[test]
-    fn deferred_member_selection_migration_preserves_existing_calls() {
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 219)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        let previous_version = POST_BASELINE_MIGRATIONS
-            .iter()
-            .rfind(|migration| migration.version < 219)
-            .unwrap()
-            .version;
-        conn.pragma_update(None, "user_version", previous_version)
-            .unwrap();
-        conn.execute("INSERT INTO blobs(blob_oid, lang, generation) VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'go', 0)", []).unwrap();
-        let blob = conn.last_insert_rowid();
-        conn.execute("INSERT INTO semantic_ir_publications(blob_id, lang, producer_epoch, content_digest, source_bytes, outcome, procedure_count, logical_rows, payload_bytes, go_predeclared_builtins, publication_state) VALUES(?1, 'go', 'before-member-selection', zeroblob(32), 17, 0, 1, 2, 0, jsonb('[]'), 'complete')", [blob]).unwrap();
-        conn.execute("INSERT INTO semantic_ir_call_sites(blob_id, procedure, call_site, point, invocation_mode, execution_timing, callee, receiver, result, thrown, normal_results, target_resolution, targets, target_evidence, normal_continuation, normal_target, exceptional_continuation, exceptional_target, source, evidence) VALUES(?1, 0, 0, 3, 0, 0, 1, 2, NULL, 5, jsonb('[6,7]'), 2, NULL, 0, 0, 4, 1, NULL, 0, 0)", [blob]).unwrap();
-        migrate(&mut conn).unwrap();
-        let actual = conn.query_row("SELECT point, receiver, thrown, json(normal_results), member, receiver_place_kind, receiver_place_locator, receiver_place_location, receiver_pointer_depth FROM semantic_ir_call_sites WHERE blob_id = ?1 AND procedure = 0 AND call_site = 0", [blob], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3)?, (4..9).map(|index| row.get::<_, Option<i64>>(index)).collect::<rusqlite::Result<Vec<_>>>()?))).unwrap();
-        assert_eq!(actual, (3, 2, 5, "[6,7]".to_owned(), vec![None; 5]));
-        validate_foreign_keys(&conn).unwrap();
-        assert!(current_schema_is_valid(&conn).unwrap());
-        conn.execute("DELETE FROM blobs WHERE id = ?1", [blob])
-            .unwrap();
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM semantic_ir_call_sites", [], |row| row
-                .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn pointer_transfer_migration_preserves_rows_indexes_and_cascade() {
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 129)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 128).unwrap();
-        conn.execute("INSERT INTO blobs(blob_oid, lang, generation) VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'go', 0)", []).unwrap();
-        let blob = conn.last_insert_rowid();
-        conn.execute("INSERT INTO resolution_fragment_interiors(blob_id, lang, semantic_language, producer_epoch, interior_digest, expected_semantic_site_count, logical_rows, payload_bytes, publication_state) VALUES(?1, 'go', 'go', 'pointer-test', zeroblob(32), 0, 2, 0, 'building')", [blob]).unwrap();
-        conn.execute(
-            "INSERT INTO resolution_type_transfers VALUES(?1, 1, 2, 3, 0, 0, 0, 0, NULL)",
-            [blob],
-        )
-        .unwrap();
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT value_transform FROM resolution_type_transfers WHERE blob_id=?1 AND rule=2",
-                [blob],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        for code in [4, 5, 6, 7, 8] {
-            conn.execute(
-                "INSERT INTO resolution_type_transfers VALUES(?1, 1, ?2, 3, 0, 0, 0, ?2, NULL)",
-                rusqlite::params![blob, code],
-            )
-            .unwrap();
-        }
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_type_transfers VALUES(?1, 1, 9, 3, 0, 0, 0, 9, NULL)",
-                [blob]
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_type_transfers VALUES(?1, 99, 2, 3, 0, 0, 0, 0, NULL)",
-                [blob]
-            )
-            .is_err()
-        );
-        assert!(current_schema_is_valid(&conn).unwrap());
-        conn.execute("DELETE FROM blobs WHERE id=?1", [blob])
-            .unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM resolution_type_transfers",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn generic_type_alias_migration_adds_validated_relational_rows() {
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 139)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 138).unwrap();
-        conn.execute(
-            "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', 0)",
-            ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
-        )
-        .unwrap();
-        let blob = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO resolution_fragment_interiors(
-               blob_id, lang, semantic_language, producer_epoch, interior_digest,
-               expected_semantic_site_count, logical_rows, payload_bytes, publication_state
-             ) VALUES(?1, 'rust', 'rust', 'alias-test', zeroblob(32), 0, 1, 0, 'building')",
-            [blob],
-        )
-        .unwrap();
-        for key in 1..=5 {
-            conn.execute(
-                "INSERT INTO resolution_semantic_catalog(blob_id, local_key, identity_digest)
-                 VALUES(?1, ?2, randomblob(32))",
-                rusqlite::params![blob, key],
-            )
-            .unwrap();
-        }
-
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        conn.execute(
-            "INSERT INTO resolution_type_arguments
-               (blob_id, application_slot, ordinal, argument_slot, indirection_delta,
-                reference_indirection_delta)
-             VALUES(?1, 1, 0, 2, 1, 1)",
-            [blob],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resolution_generic_type_alias_parameters
-               (blob_id, alias_definition, ordinal, parameter_definition, target_slot,
-                indirection_delta, reference_indirection_delta)
-             VALUES(?1, 3, 0, 4, 5, 0, 0)",
-            [blob],
-        )
-        .unwrap();
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_type_arguments
-               (blob_id, application_slot, ordinal, argument_slot, indirection_delta,
-                reference_indirection_delta)
-             VALUES(?1, 1, -1, 2, 0, 0)",
-                [blob],
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO resolution_generic_type_alias_parameters
-               (blob_id, alias_definition, ordinal, parameter_definition, target_slot,
-                indirection_delta, reference_indirection_delta)
-             VALUES(?1, 3, 1, 4, 5, 0, 0)",
-                [blob],
-            )
-            .is_err()
-        );
-        assert!(current_schema_is_valid(&conn).unwrap());
-
-        conn.execute("DELETE FROM blobs WHERE id=?1", [blob])
-            .unwrap();
-        for table in [
-            "resolution_type_arguments",
-            "resolution_generic_type_alias_parameters",
-        ] {
-            let count: i64 = conn
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(count, 0, "{table} cascades with its blob");
-        }
-    }
-
-    #[test]
-    #[hardwon(
-        "77a06ad02155: adding lexical import scopes must migrate existing cache blobs without loss"
-    )]
-    fn rust_import_scope_migration_preserves_baseline_blobs() {
-        let mut conn = create_current_baseline_without_migration();
-        conn.pragma_update(None, "user_version", BASELINE_MIGRATION_VERSION)
-            .unwrap();
-        conn.execute(
-            "INSERT INTO blobs(blob_oid, lang, generation) VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'rust', 0)",
-            [],
-        ).unwrap();
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-        assert!(current_schema_is_valid(&conn).unwrap());
-        conn.prepare("SELECT native_scope FROM source_rust_import_targets")
-            .unwrap();
-        conn.prepare("SELECT macro_use_scope, macro_use_names FROM source_rust_import_targets")
-            .unwrap();
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-    }
-
-    #[test]
-    fn rust_extern_macro_use_scope_migration_preserves_pre_migration_extern_crate_as_null() {
-        use crate::analyzer::rust_facts::{
-            RustExternMacroUseScope, decode_rust_extern_macro_use_scope,
-        };
-
-        let mut conn = create_current_baseline_without_migration();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 560)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 559).unwrap();
-
-        conn.execute(
-            "INSERT INTO analysis_epochs(lang, epoch, generation) VALUES('rust', 'test', 0)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO blobs(blob_oid, lang, generation)
-             VALUES('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'rust', 0)",
-            [],
-        )
-        .unwrap();
-        let blob_id = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO blob_meta(
-               blob_id, lang, contains_tests, content_package,
-               stored_unit_count, range_count, signature_count,
-               signature_metadata_count, supertype_count, child_count,
-               import_statement_count, type_identifier_count, is_complete
-             ) VALUES(?1, 'rust', 0, '', 0, 0, 0, 0, 0, 0, 0, 0, 1)",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO source_fact_manifests(
-               blob_id, facts_version, source_bytes, occurrence_count,
-               declaration_count, declaration_unit_count, node_count, role_count,
-               occurrence_role_count, logical_rows, payload_bytes, publication_state
-             ) VALUES(?1, 1, 24, 0, 0, 0, 0, 0, 0, 1, 0, 'building')",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO source_imports(
-               blob_id, import_id, statement, is_wildcard, is_global, is_macro_use,
-               identifier, alias, path_kind, declaration_occurrence_id, target_occurrence_id,
-               alias_occurrence_id, declaration_start_byte, declaration_end_byte,
-               target_start_byte, target_end_byte, alias_start_byte, alias_end_byte
-             ) VALUES(?1, 0, 'extern crate dep as item;', 0, 0, 0, 'dep', 'item',
-                      'extern_crate', 1, 2, 3, 0, 24, 13, 16, 20, 24)",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO source_import_segments(blob_id, import_id, ordinal, segment)
-             VALUES(?1, 0, 0, 'dep')",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO source_rust_import_contexts(
-               blob_id, declaration_occurrence_id, owner_module, visibility, cfg_condition,
-               native_scope, declaration_start_byte, declaration_end_byte
-             ) VALUES(?1, 1, '', 'private', 'unknown_build_flag', 0, 0, 24)",
-            [blob_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO rust_import_targets(
-               blob_id, lang, ordinal, source_import_id, source_context_occurrence_id,
-               module_path, bound_name, imported_name, is_glob, visibility,
-               owner_module, owner_start, owner_end, cfg_condition,
-               is_extern_crate, is_macro_use, leading_absolute
-             ) VALUES(?1, 'rust', 0, 0, 1, '', 'item', NULL, NULL, NULL,
-                      NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
-            [blob_id],
-        )
-        .unwrap();
-
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        assert!(current_schema_is_valid(&conn).unwrap());
-
-        let (is_extern, is_macro_use, scope, names): (i64, i64, Option<i64>, Option<String>) = conn
-            .query_row(
-                "SELECT is_extern_crate, is_macro_use, macro_use_scope, json(macro_use_names)
-                 FROM source_rust_import_targets
-                 WHERE blob_id = ?1 AND ordinal = 0",
-                [blob_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
-        assert_eq!((is_extern, is_macro_use, scope, names), (1, 0, None, None));
-        assert_eq!(
-            decode_rust_extern_macro_use_scope(true, false, scope, None).unwrap(),
-            RustExternMacroUseScope::All,
-            "legacy NULL macro_use_scope on extern crate must fail closed to All"
-        );
-        assert!(
-            conn.execute(
-                "UPDATE source_rust_import_contexts SET macro_use_scope = 3 WHERE blob_id = ?1",
-                [blob_id],
-            )
-            .is_err(),
-            "macro_use_scope CHECK must reject values outside 0..=2"
-        );
-        assert!(
-            conn.execute(
-                "UPDATE source_rust_import_contexts SET macro_use_names = jsonb('{}') WHERE blob_id = ?1",
-                [blob_id],
-            )
-            .is_err(),
-            "macro_use_names CHECK must reject non-array JSONB"
-        );
     }
 
     #[test]
@@ -17053,6 +9778,47 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: a squashed baseline rebuild skipped the publication nonce"
+    )]
+    fn baseline_rebuild_mints_a_durable_publication_nonce() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rebuild.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        configure_connection(&mut conn).unwrap();
+        conn.execute_batch("CREATE TABLE obsolete(value INTEGER);")
+            .unwrap();
+        assert_eq!(cache_migration_version(&conn).unwrap(), 0);
+        migrate(&mut conn).unwrap();
+        let nonce = publication_lineage::require_publication_nonce(&conn).unwrap();
+        assert_eq!(
+            cache_migration_version(&conn).unwrap(),
+            CURRENT_MIGRATION_VERSION
+        );
+        assert!(
+            !user_schema_objects(&conn)
+                .unwrap()
+                .iter()
+                .any(|(_, name)| name == "obsolete")
+        );
+        let blob = insert_visibility_blob_fixture(&conn, "baseline-nonce", None, 1);
+        let witness: i64 = conn
+            .query_row(
+                "SELECT publication_witness FROM blob_meta WHERE blob_id=?1",
+                [blob],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(witness > 0);
+        drop(conn);
+        let reopened = open_unified_connection(&path).unwrap();
+        assert_eq!(
+            publication_lineage::require_publication_nonce(&reopened).unwrap(),
+            nonce
+        );
+    }
+
+    #[test]
     fn incomplete_pre_migration_cache_is_rebuilt() {
         let mut conn = Connection::open_in_memory().unwrap();
         configure_connection(&mut conn).unwrap();
@@ -17117,6 +9883,22 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
     }
 
     #[test]
+    #[hardwon("#15021: existing active membership needs a generation during cache upgrade")]
+    fn active_generation_migration_backfills_existing_publication() {
+        let conn = create_current_baseline_without_migration();
+        conn.execute("INSERT INTO semantic_pack_active_state(singleton, active_set_digest, updated_at) VALUES(1, ?1, 17)", ["a".repeat(64)]).unwrap();
+        for migration in POST_BASELINE_MIGRATIONS {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        let row: (String, i64, i64, i64) = conn.query_row("SELECT active_set_digest, updated_at, length(lineage), generation FROM semantic_pack_active_state", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap();
+        assert_eq!(row, ("a".repeat(64), 17, 16, 1));
+        assert_eq!(
+            schema_object_definitions(&conn).unwrap(),
+            *CURRENT_SCHEMA_OBJECTS
+        );
+    }
+
+    #[test]
     fn pre_migration_cache_with_unrecognized_view_is_rebuilt() {
         let mut conn = create_current_baseline_without_migration();
         conn.execute_batch("CREATE VIEW legacy_view AS SELECT 1 AS value;")
@@ -17140,40 +9922,6 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
             CURRENT_MIGRATION_VERSION
         );
         assert!(current_schema_is_valid(&conn).unwrap());
-    }
-
-    #[test]
-    fn symbolic_topology_migration_refuses_pre_0510_binary_without_mutating_store() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("mj-data").join("cache.sqlite3");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut conn = Connection::open(&path).unwrap();
-        configure_connection(&mut conn).unwrap();
-        conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-        conn.pragma_update(None, "user_version", BASELINE_MIGRATION_VERSION)
-            .unwrap();
-        for migration in POST_BASELINE_MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version <= 548)
-        {
-            test_apply_migration(&conn, migration.version);
-        }
-        conn.pragma_update(None, "user_version", 548).unwrap();
-        assert_eq!(cache_migration_version(&conn).unwrap(), 548);
-        conn.execute(
-            "INSERT INTO blobs(blob_oid,lang) VALUES(?1,'rust')",
-            ["f".repeat(40)],
-        )
-        .unwrap();
-        drop(conn);
-        let before = std::fs::read(&path).unwrap();
-        let conn = Connection::open(&path).unwrap();
-        // The production guard, with the last migration known by the preceding binary.
-        let error = check_supported_migration_version(&conn, 547).unwrap_err();
-        assert!(error.contains("DatabaseTooFarAhead"), "{error}");
-        assert!(error.contains("user_version 548 exceeds 547"), "{error}");
-        drop(conn);
-        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]
@@ -17746,358 +10494,9 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
         let busy_timeout_ms: i64 = conn
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .unwrap();
-
         assert!(
             busy_timeout_ms >= 60_000,
             "shared-cache writers need a substantial serialization budget, got {busy_timeout_ms}ms"
         );
-    }
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#12358: legal dev-dependency cycles forced library crates incomplete and made every Rust route partial"
-    )]
-    fn dev_cycle_gap_upgrade_preserves_populated_rows_and_foreign_keys() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA foreign_keys=ON;
-            CREATE TABLE rust_crate_topologies(topology_id INTEGER PRIMARY KEY);
-            INSERT INTO rust_crate_topologies VALUES(7);
-            CREATE TABLE rust_crate_gaps(
-                topology_id INTEGER NOT NULL,
-                gap_kind TEXT NOT NULL CHECK(gap_kind IN ('external_dependency','unsupported_manifest','inactive_placement','unknown_activation','unplaced_module','duplicate_placement','unresolved_import','unresolved_reexport','open_export_inventory','unresolved_visibility','unresolved_trait_impl')),
-                subject TEXT NOT NULL,
-                detail BLOB NOT NULL CHECK(json_valid(detail,8) AND json_type(detail)='object'),
-                PRIMARY KEY(topology_id,gap_kind,subject),
-                FOREIGN KEY(topology_id) REFERENCES rust_crate_topologies(topology_id) ON DELETE CASCADE
-            ) WITHOUT ROWID, STRICT;
-            INSERT INTO rust_crate_gaps VALUES(7,'external_dependency','old',jsonb('{\"preserved\":true}'));
-            PRAGMA user_version=419;").unwrap();
-        let tx = conn.transaction().unwrap();
-        tx.execute_batch(include_str!(
-            "../migrations/cache/0422-rust-dev-cycle-gap.sql"
-        ))
-        .unwrap();
-        tx.pragma_update(None, "user_version", 422).unwrap();
-        validate_foreign_keys(&tx).unwrap();
-        tx.commit().unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT json(detail) FROM rust_crate_gaps WHERE subject='old'",
-                [],
-                |row| row.get::<_, String>(0)
-            )
-            .unwrap(),
-            "{\"preserved\":true}"
-        );
-        conn.execute("INSERT INTO rust_crate_gaps VALUES(7,'dev_dependency_cycle_edge_dropped','b',jsonb('{}'))",[]).unwrap();
-        assert!(conn.execute("INSERT INTO rust_crate_gaps VALUES(99,'dev_dependency_cycle_edge_dropped','bad',jsonb('{}'))",[]).is_err());
-        validate_foreign_keys(&conn).unwrap();
-        conn.execute("DELETE FROM rust_crate_topologies WHERE topology_id=7", [])
-            .unwrap();
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM rust_crate_gaps", [], |row| row
-                .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn rewind_schema_preserves_sequence_rowids_and_generated_columns() {
-        let target_conn = Connection::open_in_memory().unwrap();
-        target_conn
-            .execute_batch(
-                "CREATE TABLE seq_t (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL);
-                 CREATE TABLE non_auto_t (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
-                 CREATE TABLE gap_t (label TEXT NOT NULL);
-                 CREATE TABLE oid_t (oid TEXT NOT NULL);
-                 CREATE TABLE gen_t (base TEXT NOT NULL, derived TEXT NOT NULL);
-                 PRAGMA user_version = 1;",
-            )
-            .unwrap();
-
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             CREATE TABLE seq_t (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, extra INTEGER);
-             CREATE TABLE non_auto_t (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, extra INTEGER);
-             CREATE TABLE gap_t (label TEXT NOT NULL, extra INTEGER);
-             CREATE TABLE oid_t (oid TEXT NOT NULL, extra INTEGER);
-             CREATE TABLE gen_t (base TEXT NOT NULL, derived TEXT GENERATED ALWAYS AS (base || '_v2') VIRTUAL, extra INTEGER);
-             INSERT INTO seq_t (label, extra) VALUES ('a', 1), ('b', 2), ('c', 3);
-             DELETE FROM seq_t WHERE id = 3;
-             INSERT INTO non_auto_t (label, extra) VALUES ('x', 1), ('y', 2);
-             DELETE FROM non_auto_t WHERE id = 2;
-             INSERT INTO gap_t (_rowid_, label, extra) VALUES (10, 'first', 1), (42, 'second', 2);
-             INSERT INTO oid_t (_rowid_, oid, extra) VALUES (7, 'o1', 1), (19, 'o2', 2);
-             INSERT INTO gen_t (base, extra) VALUES ('alpha', 99);
-             PRAGMA user_version = 2;",
-        )
-        .unwrap();
-
-        rewind_schema_to_reference(&mut conn, &target_conn, 1);
-
-        let seq_rows: Vec<(i64, String)> = conn
-            .prepare("SELECT id, label FROM seq_t ORDER BY id")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(seq_rows, vec![(1, "a".to_string()), (2, "b".to_string())]);
-        let seq_val: i64 = conn
-            .query_row(
-                "SELECT seq FROM sqlite_sequence WHERE name = 'seq_t'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(seq_val, 3);
-        conn.execute("INSERT INTO seq_t (label) VALUES ('d')", [])
-            .unwrap();
-        assert_eq!(conn.last_insert_rowid(), 4);
-
-        let non_auto_rows: Vec<(i64, String)> = conn
-            .prepare("SELECT id, label FROM non_auto_t ORDER BY id")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(non_auto_rows, vec![(1, "x".to_string())]);
-        let non_auto_seq_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_sequence WHERE name = 'non_auto_t'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(non_auto_seq_count, 0);
-
-        let gap_rows: Vec<(i64, String)> = conn
-            .prepare("SELECT _rowid_, label FROM gap_t ORDER BY _rowid_")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            gap_rows,
-            vec![(10, "first".to_string()), (42, "second".to_string())]
-        );
-
-        let oid_rows: Vec<(i64, String)> = conn
-            .prepare("SELECT _rowid_, oid FROM oid_t ORDER BY _rowid_")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            oid_rows,
-            vec![(7, "o1".to_string()), (19, "o2".to_string())]
-        );
-
-        let gen_rows: Vec<(String, String)> = conn
-            .prepare("SELECT base, derived FROM gen_t")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            gen_rows,
-            vec![("alpha".to_string(), "alpha_v2".to_string())]
-        );
-
-        assert!(
-            conn.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))
-                .unwrap()
-        );
-        assert!(
-            !conn
-                .pragma_query_value(None, "legacy_alter_table", |row| row.get::<_, bool>(0))
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn migration_0551_backfills_broad_partial_scope_for_existing_rows() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE rust_crate_topologies(
-                topology_id INTEGER PRIMARY KEY,
-                broad_complete INTEGER NOT NULL DEFAULT 0 CHECK(broad_complete IN (0, 1))
-            ) STRICT;
-            INSERT INTO rust_crate_topologies(topology_id, broad_complete) VALUES (1, 0), (2, 1);
-            PRAGMA user_version = 550;",
-        )
-        .unwrap();
-        let tx = conn.transaction().unwrap();
-        tx.execute_batch(include_str!(
-            "../migrations/cache/0551-rust-broad-partial-scope.sql"
-        ))
-        .unwrap();
-        tx.pragma_update(None, "user_version", 551).unwrap();
-        tx.commit().unwrap();
-        let rows: Vec<(i64, String, String)> = conn
-            .prepare("SELECT topology_id, broad_partial_scope, workspace_root_dir FROM rust_crate_topologies ORDER BY topology_id")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<std::result::Result<_, _>>()
-            .unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                (1, "global".to_string(), String::new()),
-                (2, "none".to_string(), String::new()),
-            ]
-        );
-    }
-
-    const LEGACY_RUST_FRONTIER_FIXTURE_SQL: &str = "INSERT INTO rust_crate_topologies(
-                    topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,
-                    edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state
-                 ) VALUES(1,zeroblob(32),zeroblob(32),'fixture','lib','consumer',
-                    '2021','std',jsonb('[]'),1,zeroblob(32),'complete');
-                 INSERT INTO rust_content_frontiers(
-                    frontier_id,workspace_id,generation,consumer_unit,topology_id,
-                    raw_input,content_key,derivation_identity,captured_identities_digest,
-                    provider_count,reader_count,key_count,footprint_count
-                 ) VALUES(1,'0000000000000000000000000000000000000000000000000000000000000000',0,
-                    zeroblob(32),1,zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,1,1,1);
-                 INSERT INTO rust_frontier_providers(
-                    provider_id,frontier_id,provider_unit,captured_publication_digest,availability,read_kind
-                 ) VALUES(1,1,zeroblob(32),zeroblob(32),'present','closure_bindings');
-                 INSERT INTO rust_frontier_readers(
-                    reader_id,provider_id,reader,expected_digest,key_count,footprint_complete,keys
-                 ) VALUES(1,1,'rust_crate_containers_all',zeroblob(32),1,1,jsonb('[]'));
-                 INSERT INTO rust_frontier_footprints(
-                    reader_id,ordinal,family,module_any,module_path,name_any,name
-                 ) VALUES(1,0,'containers',1,'',1,'');";
-
-    #[test]
-    fn rust_frontier_footprint_digest_upgrades_populated_pre_0562_store_with_null_sentinel() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("cache.sqlite3");
-        {
-            let mut conn = Connection::open(&path).unwrap();
-            configure_connection(&mut conn).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            let pre_0562_version = POST_BASELINE_MIGRATIONS
-                .iter()
-                .filter(|migration| migration.version < 562)
-                .map(|migration| migration.version)
-                .max()
-                .expect("a migration before 0562");
-            for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 562) {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            conn.pragma_update(None, "user_version", pre_0562_version)
-                .unwrap();
-            conn.execute_batch(LEGACY_RUST_FRONTIER_FIXTURE_SQL)
-                .unwrap();
-        }
-
-        let conn = open_unified_connection(&path).unwrap();
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        verify_upgraded_store(&conn, &path).unwrap();
-        validate_foreign_keys(&conn).unwrap();
-
-        let legacy_digest: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT footprint_digest FROM rust_frontier_readers WHERE reader_id=1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(
-            legacy_digest.is_none(),
-            "legacy upgraded rows must retain NULL footprint_digest (never backfilled)"
-        );
-        assert!(
-            conn.execute(
-                "UPDATE rust_frontier_readers SET footprint_digest=zeroblob(31) WHERE reader_id=1",
-                [],
-            )
-            .is_err(),
-            "CHECK constraint must reject non-32-byte footprint_digest"
-        );
-        assert_eq!(
-            conn.execute(
-                "UPDATE rust_frontier_readers SET footprint_digest=zeroblob(32) WHERE reader_id=1",
-                [],
-            )
-            .unwrap(),
-            1
-        );
-    }
-
-    #[test]
-    #[hardwon("#15546: upgrading a populated store must leave legacy footprint leaves untouched")]
-    fn rust_frontier_footprints_pk_order_0569_upgrades_populated_store() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("cache.sqlite3");
-        {
-            let mut conn = Connection::open(&path).unwrap();
-            configure_connection(&mut conn).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-            let pre_0569_migrations = POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 569);
-            for migration in pre_0569_migrations.clone() {
-                conn.execute_batch(migration.sql).unwrap();
-            }
-            let pre_0569_version = pre_0569_migrations.map(|m| m.version).max().unwrap();
-            conn.pragma_update(None, "user_version", pre_0569_version)
-                .unwrap();
-            conn.execute_batch(LEGACY_RUST_FRONTIER_FIXTURE_SQL)
-                .unwrap();
-        }
-
-        let conn = open_unified_connection(&path).unwrap();
-        assert_eq!(
-            cache_migration_version(&conn).unwrap(),
-            CURRENT_MIGRATION_VERSION
-        );
-        verify_upgraded_store(&conn, &path).unwrap();
-        validate_foreign_keys(&conn).unwrap();
-        let count = |sql| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
-        assert_eq!(count("SELECT count(*) FROM rust_frontier_footprints"), 1);
-        assert_eq!(
-            count(
-                "SELECT count(*) FROM rust_frontier_footprints
-            WHERE (reader_id,ordinal,family,module_any,module_path,name_any,name) =
-                  (1,0,'containers',1,'',1,'')"
-            ),
-            1
-        );
-        assert_eq!(count("SELECT count(*) FROM rust_frontier_footprints_v2"), 0);
-
-        let insert = "INSERT INTO rust_frontier_footprints_v2 VALUES(1,?1,?2,?3,?4,?5)";
-        assert_eq!(
-            conn.execute(insert, rusqlite::params!["containers", 1, "", 1, ""])
-                .unwrap(),
-            1
-        );
-        for (family, module_any, module, name_any, name) in [
-            ("unknown", 0, "crate", 0, "Thing"),
-            ("containers", 2, "", 0, "Thing"),
-            ("containers", 1, "crate", 0, "Thing"),
-            ("containers", 0, "crate", 2, ""),
-            ("containers", 0, "crate", 1, "Thing"),
-        ] {
-            let error = conn
-                .execute(
-                    insert,
-                    rusqlite::params![family, module_any, module, name_any, name],
-                )
-                .unwrap_err();
-            assert_eq!(
-                error.sqlite_error().unwrap().extended_code,
-                rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
-            );
-        }
     }
 }

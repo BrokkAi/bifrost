@@ -41,6 +41,310 @@ const LEGACY_REVISION: &str = "2025-11-25";
 const STATELESS_REVISION: &str = common::mcp_server::STATELESS_REVISION;
 const AGENTS_GUIDANCE_URI: &str = "bifrost://agent-guidance/agents.md";
 
+#[test]
+fn query_code_results_explain_and_profile_match_their_advertised_schema() {
+    let workspace = InlineTestProject::new()
+        .file("app.py", "def example():\n    return 1\n")
+        .build();
+    let mut session =
+        WireSession::rooted_with_toolset(LEGACY_REVISION, workspace.root(), "core|extended");
+    session.initialize(1, json!({}));
+    let tools =
+        session.round_trip(json!({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}}));
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    let query = tools
+        .iter()
+        .find(|tool| tool["name"] == "query_code")
+        .unwrap();
+    let schema = jsonschema::draft202012::new(&query["outputSchema"]).unwrap();
+    let continuation = tools
+        .iter()
+        .find(|tool| tool["name"] == "query_code_diagnostics")
+        .unwrap();
+    assert!(continuation["outputSchema"].is_object());
+    for (index, mode) in ["results", "explain", "profile"].into_iter().enumerate() {
+        let mut arguments = json!({"match":{"kind":"callable", "name":"example"}});
+        if mode != "results" {
+            arguments["execution_mode"] = json!(mode);
+        }
+        let response = session.round_trip(json!({"jsonrpc":"2.0", "id": index + 3, "method":"tools/call", "params":{"name":"query_code", "arguments":arguments}}));
+        let structured = &response["result"]["structuredContent"];
+        let violations: Vec<_> = schema
+            .iter_errors(structured)
+            .map(|e| e.to_string())
+            .collect();
+        assert!(
+            violations.is_empty(),
+            "{mode}: {violations:?}; response {response}"
+        );
+        if mode == "explain" {
+            assert!(structured.get("diagnostic_inventory").is_none());
+        } else {
+            let result = if mode == "profile" {
+                assert_eq!(structured["format"], "bifrost_code_query_profile/v3");
+                &structured["result"]
+            } else {
+                structured
+            };
+            assert_eq!(result["diagnostic_inventory"]["status"], "complete");
+            assert!(result["diagnostic_summary"].is_array());
+            assert!(result["answer_completion"]["type"].is_string());
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn query_code_compact_and_full_provenance_on_wire() {
+    let workspace = InlineTestProject::new()
+        .file("app.py", "def example():\n    return 1\n")
+        .file("full.json", r#"{"match":{"kind":"callable","name":"example"},"steps":[{"op":"enclosing_decl"}],"result_detail":"full"}"#)
+        .build();
+    let mut session =
+        WireSession::rooted_with_toolset(LEGACY_REVISION, workspace.root(), "core|extended");
+    session.initialize(1, json!({}));
+    for (id, mode, profile) in [
+        (2, "compact", false),
+        (3, "full", false),
+        (4, "compact", true),
+        (5, "full", true),
+    ] {
+        let mut args = json!({"match":{"kind":"callable", "name":"example"}, "steps":[{"op":"enclosing_decl"}]});
+        if mode == "full" {
+            args["result_detail"] = json!("full");
+        }
+        if profile {
+            args["execution_mode"] = json!("profile");
+        }
+        let response = session.round_trip(json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":"query_code", "arguments":args}}));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let structured = &response["result"]["structuredContent"];
+        let result = if profile {
+            &structured["result"]
+        } else {
+            structured
+        };
+        let rows = result["results"].as_array().unwrap();
+        assert!(!rows.is_empty(), "{response}");
+        if mode == "full" {
+            assert!(
+                rows.iter()
+                    .any(|row| row["provenance"].as_array().is_some_and(|p| !p.is_empty())),
+                "{response}"
+            );
+        } else {
+            assert!(rows.iter().all(|row| row.get("provenance").is_none()));
+            assert!(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("provenance: 1 path"),
+                "{response}"
+            );
+        }
+    }
+    // Join pairs nest whole result items; compact strips their operands too.
+    let operand =
+        json!({"match":{"kind":"callable", "name":"example"}, "steps":[{"op":"enclosing_decl"}]});
+    for (id, full) in [(7, false), (8, true)] {
+        let mut args =
+            json!({"join":{"kind":"inner", "on":["id", "id"], "left":operand, "right":operand}});
+        if full {
+            args["result_detail"] = json!("full");
+        }
+        let response = session.round_trip(json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":"query_code", "arguments":args}}));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let rows = response["result"]["structuredContent"]["results"]
+            .as_array()
+            .unwrap();
+        assert!(!rows.is_empty(), "{response}");
+        for row in rows {
+            assert_eq!(row["result_type"], "pair", "{response}");
+            for side in ["left", "right"] {
+                let provenance = row[side].get("provenance");
+                if full {
+                    assert!(
+                        provenance
+                            .and_then(Value::as_array)
+                            .is_some_and(|p| !p.is_empty()),
+                        "{response}"
+                    );
+                } else {
+                    assert!(provenance.is_none(), "{response}");
+                }
+            }
+        }
+    }
+    let response = session.round_trip(json!({"jsonrpc":"2.0", "id":6, "method":"tools/call", "params":{"name":"query_code", "arguments":{"query_file":"full.json"}}}));
+    let rows = response["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row["provenance"].as_array().is_some_and(|p| !p.is_empty())),
+        "{response}"
+    );
+    session.finish();
+}
+
+#[test]
+fn query_code_compact_preserves_provenance_truncation() {
+    let calls = "    target();\n".repeat(20);
+    let source = format!("pub fn target() {{}}\npub fn caller() {{\n{calls}}}\n");
+    let workspace = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"mcp_provenance\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", source)
+        .build();
+    let mut session =
+        WireSession::rooted_with_toolset(LEGACY_REVISION, workspace.root(), "core|extended");
+    session.initialize(1, json!({}));
+    for (id, full) in [(2, false), (3, true)] {
+        let mut args = json!({"match":{"kind":"callable", "name":"target"}, "where":["src/lib.rs"], "languages":["rust"], "steps":[{"op":"enclosing_decl"}, {"op":"call_sites_to"}, {"op":"enclosing_decl"}]});
+        if full {
+            args["result_detail"] = json!("full");
+        }
+        let response = session.round_trip(json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":"query_code", "arguments":args}}));
+        let rows = response["result"]["structuredContent"]["results"]
+            .as_array()
+            .unwrap();
+        assert!(!rows.is_empty(), "{response}");
+        let truncated = rows
+            .iter()
+            .find(|row| row["provenance_truncated"] == true)
+            .expect("fixture must exceed the provenance path limit");
+        if full {
+            assert!(!truncated["provenance"].as_array().unwrap().is_empty());
+        } else {
+            assert!(truncated.get("provenance").is_none());
+        }
+    }
+    session.finish();
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#13950: every diagnostic cursor page must conform to its advertised stdio schema"
+)]
+fn query_code_diagnostic_pages_match_advertised_wire_schemas() {
+    // The Rust selected-reverse fixture in native_call_projection uses this
+    // nested macro shape to produce one typed open-site diagnostic per line.
+    // A little over one production page is enough to exercise continuation.
+    let mut source =
+        String::from("pub fn target() {}\npub fn caller() { target(); }\npub fn generated() {\n");
+    for _ in 0..20 {
+        source.push_str(
+            "    wrapper::run! { x => include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\")) }\n",
+        );
+    }
+    source.push_str("}\n");
+    let workspace = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"mcp_diagnostic_pages\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", source)
+        .build();
+    let mut session =
+        WireSession::rooted_with_toolset(LEGACY_REVISION, workspace.root(), "core|extended");
+    session.initialize(1, json!({}));
+    let listed =
+        session.round_trip(json!({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let schema_for = |name: &str| {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        jsonschema::draft202012::new(&tool["outputSchema"]).unwrap()
+    };
+    let query_schema = schema_for("query_code");
+    let page_schema = schema_for("query_code_diagnostics");
+    let response = session.round_trip(json!({
+        "jsonrpc":"2.0", "id":3, "method":"tools/call",
+        "params":{"name":"query_code", "arguments":{
+            "match":{"kind":"callable", "name":"target"},
+            "where":["src/lib.rs"], "languages":["rust"],
+            "steps":[{"op":"enclosing_decl"}, {"op":"call_sites_to"}],
+            "result_detail":"full"
+        }}
+    }));
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let first = &response["result"]["structuredContent"];
+    assert!(
+        !first["results"].as_array().unwrap().is_empty(),
+        "{response}"
+    );
+    let errors: Vec<_> = query_schema
+        .iter_errors(first)
+        .map(|error| error.to_string())
+        .collect();
+    assert!(errors.is_empty(), "query schema: {errors:?}; {response}");
+    let total = first["diagnostic_inventory"]["total_records"]
+        .as_u64()
+        .unwrap() as usize;
+    assert!(
+        total > 15,
+        "fixture must exceed the production page size: {response}"
+    );
+    assert_eq!(first["diagnostic_inventory"]["status"], "more");
+    assert_eq!(first["diagnostics"].as_array().unwrap().len(), 15);
+    assert!(!first["diagnostic_summary"].as_array().unwrap().is_empty());
+    let completion = first["answer_completion"].clone();
+    let mut seen = HashSet::new();
+    let mut recovered = 0usize;
+    let mut page = first.clone();
+    let mut id = 4;
+    let mut cursors = HashSet::new();
+    loop {
+        assert_eq!(page["diagnostic_inventory"]["total_records"], total);
+        assert_eq!(page["answer_completion"], completion);
+        for diagnostic in page["diagnostics"].as_array().unwrap() {
+            assert!(
+                seen.insert(diagnostic.to_string()),
+                "duplicate diagnostic: {diagnostic}"
+            );
+            recovered += 1;
+        }
+        assert_eq!(
+            page["diagnostic_page"]["remaining"].as_u64().unwrap() as usize,
+            total - recovered
+        );
+        match page["diagnostic_inventory"]["status"].as_str().unwrap() {
+            "complete" => {
+                assert!(page["diagnostic_page"]["next_cursor"].is_null());
+                break;
+            }
+            "more" => {
+                let cursor = page["diagnostic_page"]["next_cursor"]
+                    .as_str()
+                    .expect("more diagnostics require a cursor")
+                    .to_owned();
+                assert!(cursors.insert(cursor.clone()), "cursor loop");
+                let response = session
+                    .round_trip(json!({"jsonrpc":"2.0", "id":id, "method":"tools/call",
+                    "params":{"name":"query_code_diagnostics", "arguments":{"cursor":cursor}}}));
+                assert_eq!(response["result"]["isError"], false, "{response}");
+                page = response["result"]["structuredContent"].clone();
+                let errors: Vec<_> = page_schema
+                    .iter_errors(&page)
+                    .map(|error| error.to_string())
+                    .collect();
+                assert!(
+                    errors.is_empty(),
+                    "continuation schema: {errors:?}; {response}"
+                );
+                assert!(page.get("results").is_none());
+                id += 1;
+            }
+            status => panic!("unexpected inventory status {status}"),
+        }
+    }
+    assert_eq!(recovered, total);
+    assert_eq!(seen.len(), total);
+    assert!(!cursors.is_empty());
+    session.finish();
+}
+
 // This crate's published suite owns its fixtures. Reaching into the private
 // root `tests/fixtures/` tree would make the projected public tree fail to
 // compile, so the dynamic-eval sample is checked in beside these tests.
@@ -479,6 +783,100 @@ fn update_paths_fence_emits_schema_valid_wire() {
     session.finish();
 }
 
+/// `bifrost --mcp lsp` lists exactly one tool, `lsp`, with the input schema of
+/// Claude Code 2.1.330's built-in LSP tool, and answers with text only (#16113).
+#[test]
+fn lsp_toolset_lists_exactly_the_lsp_tool_and_answers_text_only() {
+    let workspace = InlineTestProject::new()
+        .file("Alpha.java", "class Alpha { void run() {} }\n")
+        .file(
+            "Beta.java",
+            "class Beta { void call(Alpha alpha) { alpha.run(); } }\n",
+        )
+        .build();
+    let mut session = WireSession::rooted_with_toolset(LEGACY_REVISION, workspace.root(), "lsp");
+    session.initialize(1, json!({}));
+
+    let tools = session.round_trip(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}
+    }));
+    let listed = tools["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(listed.len(), 1, "{tools}");
+    let lsp = &listed[0];
+    assert_eq!(lsp["name"], "lsp", "{tools}");
+    assert_eq!(
+        lsp["inputSchema"],
+        json!({
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": [
+                        "goToDefinition", "findReferences", "hover", "documentSymbol",
+                        "workspaceSymbol", "goToImplementation", "prepareCallHierarchy",
+                        "incomingCalls", "outgoingCalls"
+                    ],
+                    "description": "The LSP operation to perform"
+                },
+                "filePath": {
+                    "type": "string",
+                    "description": "The absolute or relative path to the file"
+                },
+                "line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The line number (1-based, as shown in editors)"
+                },
+                "character": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The character offset (1-based, as shown in editors)"
+                },
+                "query": {
+                    "type": "string",
+                    "description": "The symbol name or partial name to search for (workspaceSymbol only). Most language servers return no results for an empty query, so always provide it when using workspaceSymbol."
+                }
+            },
+            "required": ["operation", "filePath", "line", "character"]
+        }),
+        "{lsp}"
+    );
+    assert!(lsp.get("outputSchema").is_none(), "{lsp}");
+
+    let call = |id: i64, arguments: Value| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "lsp", "arguments": arguments}
+        })
+    };
+    let answered = session.round_trip(call(
+        3,
+        json!({"operation": "goToDefinition", "filePath": "Beta.java", "line": 1, "character": 45}),
+    ));
+    assert_eq!(answered["result"]["isError"], false, "{answered}");
+    assert!(
+        answered["result"].get("structuredContent").is_none(),
+        "{answered}"
+    );
+    assert_eq!(
+        answered["result"]["content"],
+        json!([{"type": "text", "text": "Defined in Alpha.java:1:20"}]),
+        "{answered}"
+    );
+
+    let missing = session.round_trip(call(
+        4,
+        json!({"operation": "hover", "filePath": "Missing.java", "line": 1, "character": 1}),
+    ));
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+    assert_eq!(
+        missing["result"]["content"][0]["text"], "File does not exist: Missing.java",
+        "{missing}"
+    );
+
+    session.finish();
+}
+
 fn search_symbols_call(id: i64, pattern: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -534,12 +932,12 @@ struct WireSession {
 impl WireSession {
     /// A server given its workspace on the command line.
     fn rooted(revision: &'static str, root: &Path) -> Self {
+        Self::rooted_with_toolset(revision, root, "searchtools")
+    }
+
+    fn rooted_with_toolset(revision: &'static str, root: &Path, toolset: &str) -> Self {
         let mut command = Command::new(common::mcp_server::mcp_server_binary());
-        command
-            .arg("--root")
-            .arg(root)
-            .arg("--mcp")
-            .arg("searchtools");
+        command.arg("--root").arg(root).arg("--mcp").arg(toolset);
         Self::spawn(revision, command)
     }
 
@@ -557,6 +955,9 @@ impl WireSession {
     fn spawn(revision: &'static str, mut command: Command) -> Self {
         let ignore_home = common::ignore_home::IsolatedChildIgnoreHome::new();
         ignore_home.apply(&mut command);
+        // Tests must not depend on host JDK discovery (#14290), as in
+        // `common::mcp_server::mcp_server_command`.
+        command.env("JAVA_HOME", "");
         // Functional calls retry typed initial preparation in round_trip;
         // this budget bounds their subsequent analyzer execution.
         command.env(

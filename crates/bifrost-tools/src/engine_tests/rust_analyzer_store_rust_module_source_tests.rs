@@ -4,25 +4,26 @@ mod rust_module_source_tests {
     //!
     //! These tests deliberately use the SQL publication boundary rather than the
     //! legacy module DTOs.  A malformed row must be rejected before the source
-    //! manifest becomes complete, and a completed publication must remain
-    //! immutable.
+    //! manifest becomes complete.
 
-    use brokk_bifrost_analysis::analyzer::store::test_support::blob_id;
+    use brokk_bifrost_store::analyzer::store::test_support::blob_id;
 
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState;
 
     use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
 
     use crate::inline_project::InlineTestProject;
-    use brokk_bifrost_rust_analysis::analyzer::rust::source_publication::SOURCE_STORAGE;
+    use brokk_bifrost_analysis::analyzer::store::{
+        SourceFactWriterKind, source_facts::source_fact_family_cost,
+    };
     use brokk_bifrost_test_macros::hardwon;
     use git2::Oid;
     use rusqlite::Connection;
@@ -44,7 +45,7 @@ other! { }
     );
     const UTF8_MODULE_PATH: &str = concat!("u", "\u{fc}", "mlaut/target.rs");
 
-    fn published_module_fixture() -> (AnalyzerStore, Oid, FileState) {
+    fn published_module_fixture() -> (ConcreteAnalyzerStore, Oid, FileState) {
         let fixture = InlineTestProject::new()
             .file("src/lib.rs", MODULE_SOURCE)
             .build();
@@ -75,7 +76,7 @@ other! { }
         );
 
         let oid = oid_for(MODULE_SOURCE.as_bytes());
-        let store = AnalyzerStore::open_ephemeral().expect("ephemeral analyzer store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("ephemeral analyzer store");
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -93,9 +94,11 @@ other! { }
             .source_facts
             .as_ref()
             .expect("Rust fixture has canonical source facts");
-        let (expected_rows, _) = (SOURCE_STORAGE.cost)(facts).expect("Rust family is published");
+        let (expected_rows, _) = source_fact_family_cost(SourceFactWriterKind::Rust, facts)
+            .expect("Rust family is published");
         let id = store.conn.execute(move |conn| blob_id(conn, oid));
-        let actual_rows: usize = store
+        // M3a folds both marker rows into the manifest, so count logical item rows without them.
+        let (actual_rows, item_facts_version, census_version): (usize, i64, i64) = store
         .conn
         .execute(move |conn| {
             conn.query_row(
@@ -109,20 +112,31 @@ other! { }
                         + (SELECT COUNT(*) FROM source_rust_module_inventory WHERE blob_id = manifest.blob_id)
                         + (SELECT COUNT(*) FROM source_rust_module_routes WHERE blob_id = manifest.blob_id)
                         + (SELECT COUNT(*) FROM source_rust_module_route_gates WHERE blob_id = manifest.blob_id)
-                        + item.logical_rows
+                        + item.logical_rows - 2,
+                        rust_manifest.item_facts_version,
+                        rust_manifest.census_version
                    FROM source_fact_manifests AS manifest
                    JOIN source_rust_item_manifests AS item ON item.blob_id = manifest.blob_id
+                   JOIN source_rust_manifests AS rust_manifest ON rust_manifest.blob_id = manifest.blob_id
                   WHERE manifest.blob_id = ?1",
                 [id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
         })
         .expect("Rust extension families are persisted");
+        assert_eq!(
+            item_facts_version, 2,
+            "item marker is included in logical_rows"
+        );
+        assert_eq!(
+            census_version, 1,
+            "census marker is included in logical_rows"
+        );
         assert_eq!(actual_rows, expected_rows);
     }
 
     fn assert_seal_rejects<F>(
-        store: &AnalyzerStore,
+        store: &ConcreteAnalyzerStore,
         oid: Oid,
         expected_errors: &'static [&'static str],
         mutate: F,
@@ -132,7 +146,7 @@ other! { }
         let expected = store
             .rust_usage_facts(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"))
             .expect("canonical module publication before rollback test");
-        store.conn.execute(move |conn| {
+        store.conn.execute_fixture(move |conn| {
             let id = blob_id(conn, oid);
             conn.execute_batch(
                 "SAVEPOINT rust_module_integrity_fault;
@@ -146,13 +160,13 @@ other! { }
             )
             .expect("reopen source manifest inside test savepoint");
             mutate(conn, id);
-            let error = conn
-                .execute(
-                    "UPDATE source_fact_manifests SET publication_state = 'complete'
-                 WHERE blob_id = ?1",
-                    [id],
-                )
-                .expect_err("malformed canonical module rows must not seal");
+            let error =
+                brokk_bifrost_core::cache_db::seal_validation::validate_source_fact_seal(conn, id)
+                    .expect_err("malformed canonical module rows must not seal");
+            assert_eq!(
+                error.kind(),
+                brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Corrupt
+            );
             assert!(
                 expected_errors
                     .iter()
@@ -354,105 +368,136 @@ other! { }
     }
 
     #[test]
-    #[hardwon(
-        "#3737: source-fact validation moved out of seal triggers while sealed module rows stayed immutable"
-    )]
+    #[hardwon("#15658: sealed Rust module facts remain immutable under the writer authorizer")]
     #[expect(
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
-    fn canonical_module_facts_are_immutable_after_seal() {
+    fn canonical_module_facts_are_guarded_after_seal() {
         let (store, oid, _) = published_module_fixture();
         let conn = store.read_conn().unwrap();
         let id = blob_id(&conn, oid);
         drop(conn);
-        store.conn.execute(move |conn| {
-        let statements = [
-            "INSERT INTO source_rust_module_manifests(blob_id, facts_version, root_occurrence_id, root_start_byte, root_end_byte, root_provenance)
-             SELECT blob_id, facts_version, root_occurrence_id, root_start_byte, root_end_byte, root_provenance FROM source_rust_module_manifests WHERE blob_id = ?1",
-            "INSERT INTO source_rust_module_declarations(blob_id, declaration_id, module_name, body_occurrence_id, path_attribute, macro_use, test_gated, body_start_byte, body_end_byte, body_provenance)
-             SELECT blob_id, declaration_id, module_name, body_occurrence_id, path_attribute, macro_use, test_gated, body_start_byte, body_end_byte, body_provenance FROM source_rust_module_declarations WHERE blob_id = ?1 LIMIT 1",
-            "INSERT INTO source_rust_macro_invocations(blob_id, occurrence_id, macro_name, start_byte, end_byte, provenance)
-             SELECT blob_id, occurrence_id, macro_name, start_byte, end_byte, provenance FROM source_rust_macro_invocations WHERE blob_id = ?1 LIMIT 1",
-            "INSERT INTO source_rust_module_scopes(blob_id, ordinal, parent_ordinal, declaration_id, module_name, imports_macros, resolution_scope)
-             SELECT blob_id, ordinal, parent_ordinal, declaration_id, module_name, imports_macros, resolution_scope FROM source_rust_module_scopes WHERE blob_id = ?1 LIMIT 1",
-            "INSERT INTO source_rust_module_inventory(blob_id, ordinal, parent_scope_ordinal, declaration_id, module_name)
-             SELECT blob_id, ordinal, parent_scope_ordinal, declaration_id, module_name FROM source_rust_module_inventory WHERE blob_id = ?1 LIMIT 1",
-            "INSERT INTO source_rust_module_routes(blob_id, ordinal, scope_ordinal, declaration_id, imports_macros)
-             SELECT blob_id, ordinal, scope_ordinal, declaration_id, imports_macros FROM source_rust_module_routes WHERE blob_id = ?1 LIMIT 1",
-            "INSERT INTO source_rust_module_route_gates(blob_id, route_ordinal, gate_ordinal, invocation_occurrence_id)
-             SELECT blob_id, route_ordinal, gate_ordinal, invocation_occurrence_id FROM source_rust_module_route_gates WHERE blob_id = ?1 LIMIT 1",
-        ];
-        for statement in statements {
-            let error = conn
-                .execute(statement, [id])
-                .expect_err("sealed canonical module insert unexpectedly succeeded");
-            assert!(error.to_string().contains("immutable"), "{error}");
-        }
+        let assert_denied = |statement: &str| {
+            let statement = statement.to_owned();
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store
+                    .conn
+                    .execute(move |conn| conn.execute(&statement, [id]))
+            }))
+            .expect_err("sealed-family writer unexpectedly allowed a write");
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&'static str>().copied())
+                .unwrap_or("non-string panic");
+            assert!(message.contains("sealed family"), "{message}");
+            assert!(message.contains("expected"), "{message}");
+        };
+        let assert_trigger_rejected = |statement: &str| {
+            let statement = statement.to_owned();
+            let error = store
+                .conn
+                .execute(move |conn| conn.execute(&statement, [id]))
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("sealed source fact manifest is immutable"),
+                "{error}"
+            );
+        };
 
-        let updates = [
-            "UPDATE source_fact_manifests SET rust_import_context_count = rust_import_context_count WHERE blob_id = ?1",
-            "UPDATE source_fact_manifests SET rust_declaration_property_count = rust_declaration_property_count WHERE blob_id = ?1",
-            "UPDATE source_fact_manifests SET rust_constructor_field_count = rust_constructor_field_count WHERE blob_id = ?1",
-            "UPDATE source_rust_module_manifests SET facts_version = facts_version WHERE blob_id = ?1",
-            "UPDATE source_rust_module_declarations SET module_name = module_name
-             WHERE blob_id = ?1 AND declaration_id = (SELECT MIN(declaration_id)
-             FROM source_rust_module_declarations WHERE blob_id = ?1)",
-            "UPDATE source_rust_macro_invocations SET macro_name = macro_name
-             WHERE blob_id = ?1 AND occurrence_id = (SELECT MIN(occurrence_id)
-             FROM source_rust_macro_invocations WHERE blob_id = ?1)",
-            "UPDATE source_rust_module_scopes SET module_name = module_name
-             WHERE blob_id = ?1 AND ordinal = (SELECT MIN(ordinal)
-             FROM source_rust_module_scopes WHERE blob_id = ?1)",
-            "UPDATE source_rust_module_inventory SET module_name = module_name
-             WHERE blob_id = ?1 AND ordinal = (SELECT MIN(ordinal)
-             FROM source_rust_module_inventory WHERE blob_id = ?1)",
-            "UPDATE source_rust_module_routes SET imports_macros = imports_macros
-             WHERE blob_id = ?1 AND ordinal = (SELECT MIN(ordinal)
-             FROM source_rust_module_routes WHERE blob_id = ?1)",
-            "UPDATE source_rust_module_route_gates SET gate_ordinal = gate_ordinal
-             WHERE blob_id = ?1 AND route_ordinal = (SELECT MIN(route_ordinal)
-             FROM source_rust_module_route_gates WHERE blob_id = ?1)
-               AND gate_ordinal = (SELECT MIN(gate_ordinal)
-             FROM source_rust_module_route_gates WHERE blob_id = ?1)",
-        ];
-        for statement in updates {
-            let error = conn
-                .execute(statement, [id])
-                .expect_err("sealed canonical module update unexpectedly succeeded");
-            assert!(error.to_string().contains("immutable"), "{error}");
-        }
+        {
+            let statements = [
+                "INSERT INTO source_rust_manifests(
+                   blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,
+                   item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,
+                   macro_contexts_version,census_version,impl_count,boundary_count,arguments_version)
+                 SELECT blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,
+                   item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,
+                   macro_contexts_version,census_version,impl_count,boundary_count,arguments_version
+                 FROM source_rust_manifests WHERE blob_id = ?1",
+                "INSERT INTO source_rust_module_declarations(blob_id, declaration_id, module_name, body_occurrence_id, path_attribute, macro_use, test_gated, body_start_byte, body_end_byte, body_provenance)
+                 SELECT blob_id, declaration_id, module_name, body_occurrence_id, path_attribute, macro_use, test_gated, body_start_byte, body_end_byte, body_provenance FROM source_rust_module_declarations WHERE blob_id = ?1 LIMIT 1",
+                "INSERT INTO source_rust_macro_invocations(blob_id, occurrence_id, macro_name, start_byte, end_byte, provenance)
+                 SELECT blob_id, occurrence_id, macro_name, start_byte, end_byte, provenance FROM source_rust_macro_invocations WHERE blob_id = ?1 LIMIT 1",
+                "INSERT INTO source_rust_module_scopes(blob_id, ordinal, parent_ordinal, declaration_id, module_name, imports_macros, resolution_scope)
+                 SELECT blob_id, ordinal, parent_ordinal, declaration_id, module_name, imports_macros, resolution_scope FROM source_rust_module_scopes WHERE blob_id = ?1 LIMIT 1",
+                "INSERT INTO source_rust_module_inventory(blob_id, ordinal, parent_scope_ordinal, declaration_id, module_name)
+                 SELECT blob_id, ordinal, parent_scope_ordinal, declaration_id, module_name FROM source_rust_module_inventory WHERE blob_id = ?1 LIMIT 1",
+                "INSERT INTO source_rust_module_routes(blob_id, ordinal, scope_ordinal, declaration_id, imports_macros)
+                 SELECT blob_id, ordinal, scope_ordinal, declaration_id, imports_macros FROM source_rust_module_routes WHERE blob_id = ?1 LIMIT 1",
+                "INSERT INTO source_rust_module_route_gates(blob_id, route_ordinal, gate_ordinal, invocation_occurrence_id)
+                 SELECT blob_id, route_ordinal, gate_ordinal, invocation_occurrence_id FROM source_rust_module_route_gates WHERE blob_id = ?1 LIMIT 1",
+            ];
+            for statement in statements {
+                assert_denied(statement);
+            }
 
-        let deletes = [
-            "DELETE FROM source_rust_module_manifests WHERE blob_id = ?1",
-            "DELETE FROM source_rust_module_declarations
-             WHERE blob_id = ?1 AND declaration_id = (SELECT MIN(declaration_id)
-             FROM source_rust_module_declarations WHERE blob_id = ?1)",
-            "DELETE FROM source_rust_macro_invocations
-             WHERE blob_id = ?1 AND occurrence_id = (SELECT MIN(occurrence_id)
-             FROM source_rust_macro_invocations WHERE blob_id = ?1)",
-            "DELETE FROM source_rust_module_scopes
-             WHERE blob_id = ?1 AND ordinal = (SELECT MIN(ordinal)
-             FROM source_rust_module_scopes WHERE blob_id = ?1)",
-            "DELETE FROM source_rust_module_inventory
-             WHERE blob_id = ?1 AND ordinal = (SELECT MIN(ordinal)
-             FROM source_rust_module_inventory WHERE blob_id = ?1)",
-            "DELETE FROM source_rust_module_routes
-             WHERE blob_id = ?1 AND ordinal = (SELECT MIN(ordinal)
-             FROM source_rust_module_routes WHERE blob_id = ?1)",
-            "DELETE FROM source_rust_module_route_gates
-             WHERE blob_id = ?1 AND route_ordinal = (SELECT MIN(route_ordinal)
-             FROM source_rust_module_route_gates WHERE blob_id = ?1)
-               AND gate_ordinal = (SELECT MIN(gate_ordinal)
-             FROM source_rust_module_route_gates WHERE blob_id = ?1)",
-        ];
-        for statement in deletes {
-            let error = conn
-                .execute(statement, [id])
-                .expect_err("sealed canonical module delete unexpectedly succeeded");
-            assert!(error.to_string().contains("immutable"), "{error}");
+            let retained_trigger_updates = [
+                "UPDATE source_fact_manifests SET rust_import_context_count = rust_import_context_count WHERE blob_id = ?1",
+                "UPDATE source_fact_manifests SET rust_declaration_property_count = rust_declaration_property_count WHERE blob_id = ?1",
+                "UPDATE source_fact_manifests SET rust_constructor_field_count = rust_constructor_field_count WHERE blob_id = ?1",
+            ];
+            for statement in retained_trigger_updates {
+                assert_trigger_rejected(statement);
+            }
+
+            let updates = [
+                "UPDATE source_rust_manifests SET module_facts_version = module_facts_version WHERE blob_id = ?1",
+                "UPDATE source_rust_module_declarations SET module_name = module_name
+                 WHERE blob_id = ?1 AND declaration_id = (SELECT MIN(declaration_id)
+                 FROM source_rust_module_declarations WHERE blob_id = ?1)",
+                "UPDATE source_rust_macro_invocations SET macro_name = macro_name
+                 WHERE blob_id = ?1 AND occurrence_id = (SELECT MIN(occurrence_id)
+                 FROM source_rust_macro_invocations WHERE blob_id = ?1)",
+                "UPDATE source_rust_module_scopes SET module_name = module_name
+                 WHERE blob_id = ?1 AND ordinal = (SELECT MIN(ordinal)
+                 FROM source_rust_module_scopes WHERE blob_id = ?1)",
+                "UPDATE source_rust_module_inventory SET module_name = module_name
+                 WHERE blob_id = ?1 AND ordinal = (SELECT MIN(ordinal)
+                 FROM source_rust_module_inventory WHERE blob_id = ?1)",
+                "UPDATE source_rust_module_routes SET imports_macros = imports_macros
+                 WHERE blob_id = ?1 AND ordinal = (SELECT MIN(ordinal)
+                 FROM source_rust_module_routes WHERE blob_id = ?1)",
+                "UPDATE source_rust_module_route_gates SET gate_ordinal = gate_ordinal
+                 WHERE blob_id = ?1 AND route_ordinal = (SELECT MIN(route_ordinal)
+                 FROM source_rust_module_route_gates WHERE blob_id = ?1)
+                   AND gate_ordinal = (SELECT MIN(gate_ordinal)
+                 FROM source_rust_module_route_gates WHERE blob_id = ?1)",
+            ];
+            for statement in updates {
+                assert_denied(statement);
+            }
+
+            let deletes = [
+                "DELETE FROM source_rust_manifests WHERE blob_id = ?1",
+                "DELETE FROM source_rust_module_declarations
+                 WHERE blob_id = ?1 AND declaration_id = (SELECT MIN(declaration_id)
+                 FROM source_rust_module_declarations WHERE blob_id = ?1)",
+                "DELETE FROM source_rust_macro_invocations
+                 WHERE blob_id = ?1 AND occurrence_id = (SELECT MIN(occurrence_id)
+                 FROM source_rust_macro_invocations WHERE blob_id = ?1)",
+                "DELETE FROM source_rust_module_scopes
+                 WHERE blob_id = ?1 AND ordinal = (SELECT MIN(ordinal)
+                 FROM source_rust_module_scopes WHERE blob_id = ?1)",
+                "DELETE FROM source_rust_module_inventory
+                 WHERE blob_id = ?1 AND ordinal = (SELECT MIN(ordinal)
+                 FROM source_rust_module_inventory WHERE blob_id = ?1)",
+                "DELETE FROM source_rust_module_routes
+                 WHERE blob_id = ?1 AND ordinal = (SELECT MIN(ordinal)
+                 FROM source_rust_module_routes WHERE blob_id = ?1)",
+                "DELETE FROM source_rust_module_route_gates
+                 WHERE blob_id = ?1 AND route_ordinal = (SELECT MIN(route_ordinal)
+                 FROM source_rust_module_route_gates WHERE blob_id = ?1)
+                   AND gate_ordinal = (SELECT MIN(gate_ordinal)
+                 FROM source_rust_module_route_gates WHERE blob_id = ?1)",
+            ];
+            for statement in deletes {
+                assert_denied(statement);
+            }
         }
-    });
     }
 
     #[test]
@@ -632,7 +677,8 @@ broken! { mod malformed_module; let = ; }
 
         let oid = oid_for(source.as_bytes());
         let path = fixture.root().join("raw-module-source.db");
-        let store = AnalyzerStore::open_persistent(&path).expect("persistent analyzer store");
+        let store =
+            ConcreteAnalyzerStore::open_persistent(&path).expect("persistent analyzer store");
         store
             .write_parsed_blob(
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
@@ -642,7 +688,8 @@ broken! { mod malformed_module; let = ; }
             .expect("raw module source facts publish");
         drop(store);
 
-        let reopened = AnalyzerStore::open_persistent(&path).expect("reopen persistent store");
+        let reopened =
+            ConcreteAnalyzerStore::open_persistent(&path).expect("reopen persistent store");
         assert_eq!(
             reopened
                 .rust_usage_facts(&brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"))

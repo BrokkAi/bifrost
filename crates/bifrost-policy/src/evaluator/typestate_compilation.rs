@@ -4,6 +4,7 @@ use super::*;
 pub(crate) enum TypestateCompilationFailure {
     Incomplete {
         reasons: Box<[PolicyIncompleteReason]>,
+        diagnostic: Option<CodeQueryDiagnosticCode>,
         message: Box<str>,
         work: Box<PolicyWorkReport>,
     },
@@ -24,6 +25,19 @@ impl TypestateCompilationFailure {
         reasons.dedup();
         Self::Incomplete {
             reasons: reasons.into_boxed_slice(),
+            diagnostic: None,
+            message: message.into(),
+            work: Box::new(work),
+        }
+    }
+
+    pub(crate) fn binding_plan_budget(
+        message: impl Into<Box<str>>,
+        work: PolicyWorkReport,
+    ) -> Self {
+        Self::Incomplete {
+            reasons: vec![PolicyIncompleteReason::PartialDiscovery].into_boxed_slice(),
+            diagnostic: Some(CodeQueryDiagnosticCode::TypestateBindingPlanBudgetExhausted),
             message: message.into(),
             work: Box::new(work),
         }

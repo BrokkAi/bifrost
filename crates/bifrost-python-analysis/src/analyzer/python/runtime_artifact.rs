@@ -19,21 +19,21 @@ use brokk_bifrost_python::distribution::normalize_distribution_name;
 
 use crate::analyzer::python::external::python_module_components_from_relative;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiArtifactDigest;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiArtifactDigest;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiArtifactSelector;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiArtifactSelector;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiDigestAlgorithm;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiDigestAlgorithm;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits;
 
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExactArtifact;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExactArtifact;
 
 pub use brokk_bifrost_core::analyzer::config::PYTHON_DECLARED_PROJECT_CONFIG_CANONICALIZATION_URI;
 use brokk_bifrost_core::analyzer::config::{
     PythonRuntimeArtifactConfig, PythonRuntimeEnvironmentConfig,
 };
-use brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_artifact_while;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact_while;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Read};
@@ -73,7 +73,7 @@ impl PythonRuntimeArtifactIdentity {
                 value: archive_sha256.to_owned(),
             }],
         };
-        brokk_bifrost_semantic::analyzer::semantic_model::csmi::python::validate_python_artifact(
+        brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::validate_python_artifact(
             &selector,
         )
         .ok()?;
@@ -868,6 +868,13 @@ pub fn python_production_summary_profile(
     let (authority, roots, ordered) = if let Some(runtime) =
         runtime.filter(|runtime| runtime.declared_environment.is_some())
     {
+        if project.host_external_context().is_some() {
+            brokk_bifrost_analysis::analyzer::dependency_support::refuse_external_discovery_reads();
+            return Err(PythonDeclaredEnvironmentError::Incomplete(
+                "declared Python runtime verification cannot acquire revision source roots"
+                    .to_owned(),
+            ));
+        }
         let (checked, _, _) =
             acquire_python_declared_environment(project.root(), runtime, limits, cancellation)?;
         let digest = brokk_bifrost_core::analyzer::canonical_hash::parse_lower_sha256(
@@ -919,7 +926,7 @@ pub fn python_declared_environment_project_config(
     limits: &DependencyPackLimits,
     cancellation: Option<&CancellationToken>,
 ) -> Result<
-    brokk_bifrost_semantic::analyzer::semantic_model::csmi::CsmiArtifactDigest,
+    brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiArtifactDigest,
     PythonDeclaredEnvironmentError,
 > {
     Ok(
@@ -1058,7 +1065,7 @@ pub(crate) fn acquire_python_declared_environment(
         }
         content.sort_unstable();
         let bytes =
-            brokk_bifrost_semantic::analyzer::semantic_model::csmi::canonical_json(&content)
+            brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::canonical_json(&content)
                 .map_err(|error| Error::Canonicalization(error.to_string()))?;
         inventories.push(PythonDeclaredRootInventory {
             ordinal: slot.ordinal,
@@ -1082,6 +1089,35 @@ pub(crate) fn acquire_python_declared_environment(
 
 /// Verify each configured wheel against its explicit installed root. This
 /// reads exact bytes and metadata only; it never imports or executes a wheel.
+/// Verify only when the workspace and external inputs share a live filesystem.
+/// Revision source roots must not be verified against the host checkout.
+pub(crate) fn verify_python_runtime_artifacts_for_project(
+    project: &dyn brokk_bifrost_core::analyzer::project::Project,
+    environments: &[PythonRuntimeEnvironmentConfig],
+    limits: &DependencyPackLimits,
+    cancellation: Option<&CancellationToken>,
+) -> PythonRuntimeArtifactReport {
+    if project.host_external_context().is_none() {
+        return verify_python_runtime_artifacts(project.root(), environments, limits, cancellation);
+    }
+    brokk_bifrost_analysis::analyzer::dependency_support::refuse_external_discovery_reads();
+    let mut report = PythonRuntimeArtifactReport {
+        declared_environments: vec![None; environments.len().min(limits.max_dependencies)],
+        ..PythonRuntimeArtifactReport::default()
+    };
+    report.degrade(PythonRuntimeAcquisition::ScopeIncomplete);
+    push_diagnostic(
+        &mut report,
+        limits,
+        "python.runtime.external_inputs_unavailable",
+        None,
+        None,
+        None,
+        "Python runtime verification cannot acquire revision source roots".to_owned(),
+    );
+    report
+}
+
 pub fn verify_python_runtime_artifacts(
     workspace_root: &Path,
     environments: &[PythonRuntimeEnvironmentConfig],

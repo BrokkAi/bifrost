@@ -34,6 +34,7 @@ object Use {
                 brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
             )
             .expect("build constructor-write workspace");
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let request = brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest {
             file: fixture.file("Use.scala"),
             line: Some(8),

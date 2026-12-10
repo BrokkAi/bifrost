@@ -10,7 +10,8 @@ use crate::analyzer::read_ledger::reason as derivation_reason;
 use crate::analyzer::reuse_verdict::{CarriesReuseVerdict, ReuseVerdict};
 use crate::analyzer::semantic::cfg_algorithms::{
     CfgAlgorithmBudget, CfgAlgorithmRequest, DenseBidirectionalGraph, FeasibleSuccessors,
-    forward_reachability_with_filtered_successors, forward_reachability_with_successors,
+    TryReachabilityError, forward_reachability_with_successors,
+    try_forward_reachability_with_filtered_successors,
 };
 
 use crate::analyzer::semantic::type_flow::{
@@ -29,7 +30,9 @@ use crate::analyzer::{ProjectFile, WorkspaceAnalyzer};
 use crate::cancellation::CancellationToken;
 use crate::hash::{HashMap, HashSet};
 use crate::text_utils::{compute_line_starts, line_column_for_offset};
+use brokk_bifrost_core::analyzer::prepared_syntax::StatementOccurrences;
 use brokk_bifrost_core::analyzer::tree_walk::node_range;
+use brokk_bifrost_core::retention_budget::Accounted;
 pub use brokk_bifrost_semantic::analyzer::semantic::statement_entries::*;
 use tree_sitter::Node;
 
@@ -177,6 +180,88 @@ fn rust_infeasible_edges(
     excluded.sort_unstable();
     excluded
 }
+
+/// For each statement of one file whose source text occurs at least twice, the
+/// number of earlier statements of the file whose text is byte-identical. A
+/// statement with unique text has occurrence 0 and no entry.
+///
+/// The walk is syntax only, so the table does not depend on verdicts, on which
+/// procedures were assessed or complete, or on which rows a query keeps. That
+/// is what lets a finding anchor use the occurrence as an ordinal: a sibling
+/// that is withheld cannot shift it.
+///
+/// The table counts every node the grammar classifies as a statement, except
+/// the body of a `nested_procedure` node, which is a procedure's entry and not
+/// one of its statements (as `assess_statements` excludes it). Whether a node
+/// is a procedure of a given kind is decided per procedure, so the walk cannot
+/// tell which statements lie in a callable: statements outside any callable,
+/// such as Python module level, count too. Every statement a per-procedure
+/// walk enumerates is counted.
+///
+/// Text is compared only among statements of equal byte length. Tree nodes are
+/// nested or disjoint, so a chain of nested statements has distinct lengths
+/// and is never hashed; statements with one span share their text without
+/// being compared. Returns `None` when cancelled.
+fn statement_occurrence_table(
+    syntax: &PreparedSyntaxTree,
+    roles: &ProcedureSyntaxRoles,
+    cancellation: Option<&CancellationToken>,
+) -> Option<StatementOccurrences> {
+    let source = syntax.source().as_bytes();
+    // (node, is the body of the enclosing `nested_procedure` node)
+    let mut stack = vec![(syntax.tree().root_node(), false)];
+    let mut statements = Vec::new();
+    while let Some((node, is_body)) = stack.pop() {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        if !is_body && (roles.statement_kind)(node).is_some() {
+            statements.push((node.start_byte(), node.end_byte()));
+        }
+        let body = if (roles.nested_procedure)(node) {
+            node.child_by_field_name("body")
+        } else {
+            None
+        };
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            stack.push((child, body.is_some_and(|body| body.id() == child.id())));
+        }
+    }
+    statements.sort_unstable();
+    let mut by_length = HashMap::<usize, Vec<usize>>::default();
+    for (index, (start, end)) in statements.iter().enumerate() {
+        by_length.entry(end - start).or_default().push(index);
+    }
+    // Occurrence by statement index, for statements whose text repeats.
+    let mut repeated = HashMap::<usize, u32>::default();
+    for indices in by_length.values().filter(|indices| indices.len() > 1) {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        let mut by_text = HashMap::<&[u8], Vec<usize>>::default();
+        for &index in indices {
+            let (start, end) = statements[index];
+            by_text.entry(&source[start..end]).or_default().push(index);
+        }
+        for same_text in by_text.into_values().filter(|same| same.len() > 1) {
+            for (occurrence, index) in (0_u32..).zip(same_text) {
+                repeated.insert(index, occurrence);
+            }
+        }
+    }
+    Some(StatementOccurrences::new(
+        statements
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (start, end))| {
+                repeated
+                    .get(&index)
+                    .map(|occurrence| (*start, *end, *occurrence))
+            }),
+    ))
+}
+
 /// Prepared syntax validated against one procedure's artifact snapshot, with
 /// the syntax roles of the procedure's language.
 pub(crate) struct ProcedureSyntax {
@@ -249,16 +334,23 @@ impl ProcedureSyntax {
             });
         let syntax = match syntax {
             Some(StructuralSyntaxLimitedOutcome::Available(syntax)) => syntax,
-            Some(StructuralSyntaxLimitedOutcome::Exceeded { .. }) => {
+            Some(
+                outcome @ (StructuralSyntaxLimitedOutcome::Exceeded { .. }
+                | StructuralSyntaxLimitedOutcome::Stopped(_)),
+            ) => {
                 brokk_bifrost_core::profiling::note_with(|| {
                     format!(
-                        "policy.units unbounded origin={}:{} cause=budget:source",
+                        "policy.units unbounded origin={}:{} cause={:?}:{}",
                         file!(),
-                        line!()
+                        line!(),
+                        outcome.stop_cause().unwrap_or(brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Budget),
+                        outcome.stop_reason().unwrap_or("source")
                     )
                 });
                 return Err(ProcedureSyntaxOpen {
-                    reason: derivation_reason::SOURCE_BUDGET_EXHAUSTED,
+                    reason: outcome
+                        .stop_reason()
+                        .unwrap_or(derivation_reason::SOURCE_BUDGET_EXHAUSTED),
                     reuse: crate::analyzer::i_analyzer::execution_dependent(workspace.analyzer()),
                 });
             }
@@ -376,9 +468,30 @@ pub(crate) fn build_statement_assessments(
     procedure: &ProcedureHandle,
     cancellation: Option<&CancellationToken>,
 ) -> (StatementAssessments, ReuseVerdict) {
+    let mut drop_budget = crate::analyzer::semantic::SemanticBudget::default();
+    assess_with_drop_budget(workspace, procedure, cancellation, &mut drop_budget)
+}
+
+fn assess_with_drop_budget(
+    workspace: &WorkspaceAnalyzer,
+    procedure: &ProcedureHandle,
+    cancellation: Option<&CancellationToken>,
+    drop_budget: &mut crate::analyzer::semantic::SemanticBudget,
+) -> (StatementAssessments, ReuseVerdict) {
     let mut reuse = ReuseVerdict::Content;
-    let assessments = assess_statements(workspace, procedure, cancellation, &mut reuse);
+    let assessments =
+        assess_statements(workspace, procedure, cancellation, &mut reuse, drop_budget);
     (assessments, reuse)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn statement_assessments_with_drop_budget_for_test(
+    workspace: &WorkspaceAnalyzer,
+    procedure: &ProcedureHandle,
+    drop_budget: &mut crate::analyzer::semantic::SemanticBudget,
+) -> (StatementAssessments, ReuseVerdict) {
+    assess_with_drop_budget(workspace, procedure, None, drop_budget)
 }
 
 fn assess_statements(
@@ -386,6 +499,7 @@ fn assess_statements(
     procedure: &ProcedureHandle,
     cancellation: Option<&CancellationToken>,
     reuse: &mut ReuseVerdict,
+    drop_budget: &mut crate::analyzer::semantic::SemanticBudget,
 ) -> StatementAssessments {
     let prepared = match ProcedureSyntax::prepare(workspace, procedure, cancellation) {
         Ok(prepared) => prepared,
@@ -423,8 +537,18 @@ fn assess_statements(
         .unwrap_or(procedure_node);
 
     let line_starts = compute_line_starts(syntax.source());
+    let Some(occurrences) = syntax.statement_occurrences(|| {
+        let table = statement_occurrence_table(syntax, grammar, cancellation)?;
+        Some(Accounted::charged_required(
+            workspace.retention_budget(),
+            table,
+        ))
+    }) else {
+        return unavailable(derivation_reason::CANCELLED);
+    };
     let mut stack = vec![procedure_node];
     let mut candidates = Vec::new();
+    let mut candidate_nodes = Vec::new();
     let mut span_counts = HashMap::<SourceSpan, usize>::default();
     while let Some(node) = stack.pop() {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -437,7 +561,9 @@ fn assess_statements(
             && let Some(kind) = (grammar.statement_kind)(node)
         {
             let span = source_span_for_node(node);
-            *span_counts.entry(span).or_default() += 1;
+            let same_span = span_counts.entry(span).or_default();
+            let same_span_before = *same_span;
+            *same_span += 1;
             let (start_line, start_column) =
                 line_column_for_offset(syntax.source(), &line_starts, node.start_byte());
             let (end_line, end_column) =
@@ -456,8 +582,18 @@ fn assess_statements(
                     kind,
                     verdict: StatementVerdict::Open(derivation_reason::SYNTAX_RECOVERY),
                     region_first: None,
+                    // Statements with one span are nested nodes, enumerated
+                    // parent first here and in the table: the k-th takes the
+                    // k-th entry of that span, so each keeps its own
+                    // occurrence. A statement with unique text has none.
+                    source_occurrence: occurrences.occurrence(
+                        node.start_byte(),
+                        node.end_byte(),
+                        same_span_before,
+                    ),
                 },
             ));
+            candidate_nodes.push(node);
         }
         let mut cursor = node.walk();
         stack.extend(node.named_children(&mut cursor));
@@ -474,23 +610,76 @@ fn assess_statements(
             Vec::new()
         },
     );
-    let (potential, suffix, uncertain, source_order) = match control_projection(
-        workspace,
-        procedure,
-        (syntax, &index),
-        procedure_node,
-        &feasible,
+    let (potential, suffix, uncertain, source_order, pending_cleanup_gaps) =
+        match control_projection(
+            workspace,
+            procedure,
+            (syntax, &index),
+            procedure_node,
+            &feasible,
+            cancellation.unwrap_or(&uncancelled),
+            &mut request,
+            reuse,
+        ) {
+            Ok(projection) => projection,
+            Err(reason) => return unavailable(reason),
+        };
+    let mut drop_request = crate::analyzer::semantic::SemanticRequest::new(
+        drop_budget,
         cancellation.unwrap_or(&uncancelled),
-        &mut request,
-        reuse,
-    ) {
-        Ok(projection) => projection,
-        Err(reason) => return unavailable(reason),
+    );
+    let mut inert_drop_memo = None;
+    let active_cancellation = workspace.analyzer().active_query_cancellation();
+    let proof_cancelled = || {
+        let token = cancellation.unwrap_or(&uncancelled);
+        token.is_cancelled()
+            || token.soft_deadline_passed()
+            || active_cancellation
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled() || token.soft_deadline_passed())
     };
-    let certain = match forward_reachability_with_filtered_successors(
+    let certain = match try_forward_reachability_with_filtered_successors(
         &feasible,
         semantics.entry_point(),
-        |point| !uncertain[point.index()],
+        &mut |point: ProgramPointId| {
+            if uncertain[point.index()] {
+                return Ok(false);
+            }
+            for &gap_index in &pending_cleanup_gaps[point.index()] {
+                for logical in semantics.logical_gaps_of(&semantics.gaps()[gap_index]) {
+                    if proof_cancelled() {
+                        reuse.join_in(crate::analyzer::i_analyzer::execution_dependent(
+                            workspace.analyzer(),
+                        ));
+                        return Err(reason::CANCELLED);
+                    }
+                    let verdict = crate::analyzer::semantic::workspace_oracle::value_flow::logical_gap_is_discharged(
+                        &workspace.semantic_oracle_provider(), logical, procedure, &mut drop_request, &mut inert_drop_memo,
+                    );
+                    if proof_cancelled() {
+                        reuse.join_in(crate::analyzer::i_analyzer::execution_dependent(
+                            workspace.analyzer(),
+                        ));
+                        return Err(reason::CANCELLED);
+                    }
+                    let verdict = verdict.map_err(|_| "cleanup proof unavailable")?;
+                    if drop_request.stop_observed()
+                        || matches!(verdict,
+                            crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::RefusedByRequestBudget(_)
+                            | crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::RefusedByRequestLimit)
+                    {
+                        reuse.join_in(crate::analyzer::i_analyzer::execution_dependent(
+                            workspace.analyzer(),
+                        ));
+                        return Err("cleanup proof stopped");
+                    }
+                    if verdict != crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        },
         |edge| {
             control_edge_proves_route(semantics, semantics.control_edges()[edge.index()].evidence)
         },
@@ -498,9 +687,10 @@ fn assess_statements(
         &mut request,
     ) {
         Ok(reachable) => reachable,
-        Err(error) => {
+        Err(TryReachabilityError::Algorithm(error)) => {
             return unavailable(execution_open_reason(workspace.analyzer(), error, reuse));
         }
+        Err(TryReachabilityError::Callback(reason)) => return unavailable(reason),
     };
     let may_reach = match forward_reachability_with_successors(
         &feasible,
@@ -552,12 +742,10 @@ fn assess_statements(
                         StatementVerdict::Open(derivation_reason::SOURCE_IDENTITY_MISMATCH)
                     }
                     Ok(entries) => {
-                        // The walk includes a point before checking whether its
-                        // continuation is certain; a statement at that point
-                        // must not inherit a Reachable proof from membership.
-                        if entries.iter().any(|point| {
-                            certain.contains(semantics, *point) && !uncertain[point.index()]
-                        }) {
+                        if entries
+                            .iter()
+                            .any(|point| certain.contains(semantics, *point))
+                        {
                             StatementVerdict::Reachable
                         } else if entries
                             .iter()
@@ -577,17 +765,27 @@ fn assess_statements(
         // Region first is a projection of the existing reachability verdicts.
         // The CFG supplies only predecessor identity, bridged over points with
         // no visible statement owner; it never supplies a second control proof.
+        // Structural succession supplies the predecessor the CFG lacks after an
+        // abrupt exit: an unreachable `return` has no normal successor, yet the
+        // statement after it continues the same unreachable region.
+        let structural = structural_predecessors(&candidate_nodes);
+        // Only a statement whose span names it alone owns its entries, as in
+        // the reachability pass; any other has no predecessor set.
+        let spans = candidates
+            .iter()
+            .map(|(span, malformed, _)| (!malformed && span_counts[span] == 1).then_some(*span))
+            .collect::<Vec<_>>();
+        let mut predecessors = RegionPredecessors {
+            graph: &feasible,
+            index: &index,
+            spans: &spans,
+            owners: &entry_owners,
+            structural: &structural,
+            memo: vec![None; candidates.len()],
+        };
         let mut first = Vec::with_capacity(candidates.len());
-        for (ordinal, (span, _, _)) in candidates.iter().enumerate() {
-            match region_first_for_statement(
-                &feasible,
-                &index,
-                *span,
-                &entry_owners,
-                ordinal,
-                &rows,
-                &mut request,
-            ) {
+        for ordinal in 0..candidates.len() {
+            match region_first_for_statement(&mut predecessors, ordinal, &rows, &mut request) {
                 Ok(verdict) => first.push(verdict),
                 Err(error) => {
                     return unavailable(execution_open_reason(workspace.analyzer(), error, reuse));
@@ -607,71 +805,147 @@ fn assess_statements(
     }
 }
 
+/// For each statement candidate, the nearest earlier candidate among its
+/// syntax siblings: the statement it follows in its block. Siblings that are
+/// not statements, such as attributes, comments and items, are passed over.
+/// This is structural succession only; it never becomes a control edge.
+fn structural_predecessors(candidates: &[Node<'_>]) -> Vec<Option<usize>> {
+    let ordinals = candidates
+        .iter()
+        .enumerate()
+        .map(|(ordinal, node)| (node.id(), ordinal))
+        .collect::<HashMap<_, _>>();
+    candidates
+        .iter()
+        .map(|node| {
+            let mut sibling = node.prev_named_sibling();
+            while let Some(previous) = sibling {
+                if let Some(ordinal) = ordinals.get(&previous.id()) {
+                    return Some(*ordinal);
+                }
+                sibling = previous.prev_named_sibling();
+            }
+            None
+        })
+        .collect()
+}
+
+type RegionFirstError =
+    crate::analyzer::semantic::cfg_algorithms::CfgAlgorithmError<ProgramPointId>;
+
+/// The statement predecessors of each candidate, computed on demand: its
+/// visible CFG predecessors, bridged over points with no visible statement
+/// owner, and its structural predecessor. `None` is an unavailable
+/// predecessor set: the statement has no producer entry, or its span does not
+/// identify it uniquely.
+struct RegionPredecessors<'a, G> {
+    graph: &'a G,
+    index: &'a StatementEntryIndex,
+    spans: &'a [Option<SourceSpan>],
+    owners: &'a HashMap<ProgramPointId, Vec<usize>>,
+    structural: &'a [Option<usize>],
+    memo: Vec<Option<Option<Vec<usize>>>>,
+}
+
+impl<G: DenseBidirectionalGraph<Node = ProgramPointId, Edge = ControlEdgeId>>
+    RegionPredecessors<'_, G>
+{
+    fn of(
+        &mut self,
+        ordinal: usize,
+        request: &mut CfgAlgorithmRequest<'_>,
+    ) -> Result<Option<Vec<usize>>, RegionFirstError> {
+        if let Some(predecessors) = &self.memo[ordinal] {
+            return Ok(predecessors.clone());
+        }
+        let Some(Ok(entries)) = self.spans[ordinal].map(|span| self.index.at_span(span)) else {
+            self.memo[ordinal] = Some(None);
+            return Ok(None);
+        };
+        let mut predecessors = self.structural[ordinal].into_iter().collect::<Vec<_>>();
+        let mut pending = entries.to_vec();
+        let mut seen = HashSet::default();
+        while let Some(point) = pending.pop() {
+            if !seen.insert(point) {
+                continue;
+            }
+            request.visit_node::<ProgramPointId>()?;
+            for (_, source) in self.graph.predecessors(point) {
+                request.visit_node::<ProgramPointId>()?;
+                if let Some(owners) = self.owners.get(&source) {
+                    let others = owners.iter().copied().filter(|owner| *owner != ordinal);
+                    let before = predecessors.len();
+                    predecessors.extend(others);
+                    if predecessors.len() != before {
+                        continue;
+                    }
+                }
+                pending.push(source);
+            }
+        }
+        predecessors.sort_unstable();
+        predecessors.dedup();
+        self.memo[ordinal] = Some(Some(predecessors.clone()));
+        Ok(Some(predecessors))
+    }
+}
+
 /// Classify an unreachable statement from its existing verdict and those of
-/// its visible CFG predecessors. An unreachable predecessor wins (not first),
-/// otherwise any Open predecessor makes this Open; otherwise this is first.
+/// its predecessors: the visible CFG predecessors and the structural one, the
+/// statement it follows in its block. Executable CFG edges stop at an abrupt
+/// exit, while structural succession continues through unreachable code, so
+/// an unreachable `return` and the statements after it form one region.
+///
+/// First names the earliest proven-unreachable statement of a region. An
+/// unreachable predecessor makes this not first. Otherwise the walk continues
+/// backward through Open predecessors: an unreachable statement behind them
+/// may begin the same region, so the answer is Open, as it is for an
+/// unavailable predecessor set. A statement behind which every path stops at
+/// a reachable statement or at the procedure start is first, even when an
+/// Open statement precedes it: that statement can never be reported as first.
 /// A candidate whose own reachability is Open cannot claim to be first.
 fn region_first_for_statement<
     G: DenseBidirectionalGraph<Node = ProgramPointId, Edge = ControlEdgeId>,
 >(
-    graph: &G,
-    index: &StatementEntryIndex,
-    span: SourceSpan,
-    owners: &HashMap<ProgramPointId, Vec<usize>>,
+    predecessors: &mut RegionPredecessors<'_, G>,
     ordinal: usize,
     rows: &[StatementAssessment],
     request: &mut CfgAlgorithmRequest<'_>,
-) -> Result<
-    Option<RegionFirstVerdict>,
-    crate::analyzer::semantic::cfg_algorithms::CfgAlgorithmError<ProgramPointId>,
-> {
+) -> Result<Option<RegionFirstVerdict>, RegionFirstError> {
     match rows[ordinal].verdict {
         StatementVerdict::Reachable => return Ok(None),
         StatementVerdict::Open(_) => return Ok(Some(RegionFirstVerdict::Open)),
         StatementVerdict::Unreachable => {}
     }
-    let Ok(entries) = index.at_span(span) else {
+    let Some(immediate) = predecessors.of(ordinal, request)? else {
         return Ok(Some(RegionFirstVerdict::Open));
     };
-    let mut pending = entries.to_vec();
+    if immediate
+        .iter()
+        .any(|predecessor| rows[*predecessor].verdict == StatementVerdict::Unreachable)
+    {
+        return Ok(Some(RegionFirstVerdict::NotFirst));
+    }
+    let mut pending = immediate;
+    pending.retain(|predecessor| matches!(rows[*predecessor].verdict, StatementVerdict::Open(_)));
     let mut seen = HashSet::default();
-    let mut unreachable_predecessor = false;
-    let mut open_predecessor = false;
-    while let Some(point) = pending.pop() {
-        if !seen.insert(point) {
+    while let Some(statement) = pending.pop() {
+        if !seen.insert(statement) {
             continue;
         }
         request.visit_node::<ProgramPointId>()?;
-        for (_, source) in graph.predecessors(point) {
-            request.visit_node::<ProgramPointId>()?;
-            if let Some(predecessors) = owners.get(&source) {
-                let mut found_other = false;
-                for predecessor in predecessors
-                    .iter()
-                    .copied()
-                    .filter(|owner| *owner != ordinal)
-                {
-                    found_other = true;
-                    match rows[predecessor].verdict {
-                        StatementVerdict::Unreachable => unreachable_predecessor = true,
-                        StatementVerdict::Open(_) => open_predecessor = true,
-                        StatementVerdict::Reachable => {}
-                    }
-                }
-                if found_other {
-                    continue;
-                }
+        let Some(earlier) = predecessors.of(statement, request)? else {
+            return Ok(Some(RegionFirstVerdict::Open));
+        };
+        for predecessor in earlier.into_iter().filter(|earlier| *earlier != ordinal) {
+            match rows[predecessor].verdict {
+                StatementVerdict::Unreachable => return Ok(Some(RegionFirstVerdict::Open)),
+                StatementVerdict::Open(_) => pending.push(predecessor),
+                StatementVerdict::Reachable => {}
             }
-            pending.push(source);
         }
     }
-    Ok(Some(if unreachable_predecessor {
-        RegionFirstVerdict::NotFirst
-    } else if open_predecessor {
-        RegionFirstVerdict::Open
-    } else {
-        RegionFirstVerdict::First
-    }))
+    Ok(Some(RegionFirstVerdict::First))
 }
 
 /// Potential control destinations and points whose normal continuation is
@@ -682,6 +956,7 @@ type ControlProjection = (
     Vec<usize>,
     Vec<bool>,
     Vec<ProgramPointId>,
+    Vec<Vec<usize>>,
 );
 
 // The verdict sink is the eighth input; bundling unrelated inputs to dodge the
@@ -723,36 +998,7 @@ fn control_projection(
     let mut potential = vec![Vec::new(); ordered_points.len()];
     let mut suffix = vec![ordered_points.len(); ordered_points.len()];
     let mut uncertain = vec![false; ordered_points.len()];
-    // This proof is already provided by LanguageSupport and used by the
-    // workspace oracle. It consumes the same exact prepared source and span;
-    // the answer is memoized only for this procedure assessment.
-    let mut drop_budget = crate::analyzer::semantic::SemanticBudget::default();
-    let mut drop_request =
-        crate::analyzer::semantic::SemanticRequest::new(&mut drop_budget, request.cancellation);
-    let mut inert_drop_gaps = std::collections::HashSet::new();
-    let mut inert_drop_memo = None;
-    if rust {
-        for logical in semantics.logical_gaps() {
-            let verdict =
-                crate::analyzer::semantic::workspace_oracle::value_flow::logical_gap_is_discharged(
-                    &workspace.semantic_oracle_provider(),
-                    logical,
-                    procedure,
-                    &mut drop_request,
-                    &mut inert_drop_memo,
-                )
-                .map_err(|_| "cleanup proof unavailable")?;
-            if drop_request.stop_observed() {
-                reuse.join_in(crate::analyzer::i_analyzer::execution_dependent(
-                    workspace.analyzer(),
-                ));
-                return Err("cleanup proof stopped");
-            }
-            if verdict == crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged {
-                inert_drop_gaps.insert(logical.key());
-            }
-        }
-    }
+    let mut pending_cleanup_gaps = vec![Vec::new(); ordered_points.len()];
     let macro_points = semantics
         .gaps()
         .iter()
@@ -763,7 +1009,7 @@ fn control_projection(
         semantics.normal_exit_point(),
         semantics.exceptional_exit_point(),
     ];
-    for gap in semantics.gaps() {
+    for (gap_index, gap) in semantics.gaps().iter().enumerate() {
         request
             .visit_node::<ProgramPointId>()
             .map_err(|error| execution_open_reason(workspace.analyzer(), error, reuse))?;
@@ -808,15 +1054,8 @@ fn control_projection(
                 .map(|(_, target)| target)
                 .collect::<Vec<_>>();
             targets.extend(exits);
-            (
-                targets,
-                ordered_points.len(),
-                semantics.logical_gaps_of(gap).all(|logical| {
-                    logical
-                        .key()
-                        .is_discharged_by(|key| inert_drop_gaps.contains(&key))
-                }),
-            )
+            pending_cleanup_gaps[origin.index()].push(gap_index);
+            (targets, ordered_points.len(), true)
         } else if gap.capability == SemanticCapability::ExceptionalControlFlow
             && gap.subject.is_point_or_value(semantics.cleanup_chains())
             && matches!(
@@ -931,7 +1170,13 @@ fn control_projection(
         targets.sort_unstable();
         targets.dedup();
     }
-    Ok((potential, suffix, uncertain, ordered_points))
+    Ok((
+        potential,
+        suffix,
+        uncertain,
+        ordered_points,
+        pending_cleanup_gaps,
+    ))
 }
 
 /// Rust has no goto. An unknown expansion can continue normally, return or
@@ -1138,8 +1383,10 @@ pub(crate) mod tests {
             ),
             (
                 QueryReadIncomplete::ProofStopped {
-                    reason: "depth_limit",
-                    cause: None,
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                        "depth_limit",
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 },
                 None,
             ),
@@ -1160,8 +1407,8 @@ pub(crate) mod tests {
         ] {
             cases.push((
                 QueryReadIncomplete::ProofStopped {
-                    reason: "depth_limit",
-                    cause: Some(cause),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable, cause),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 },
                 Some(cause),
             ));

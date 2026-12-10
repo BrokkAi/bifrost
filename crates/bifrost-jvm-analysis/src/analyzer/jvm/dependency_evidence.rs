@@ -35,7 +35,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use brokk_bifrost_analysis::analyzer::semantic_model::{
     DependencyCondition, DependencyEvidence, DependencyEvidenceGap, DependencyEvidenceGapKind,
@@ -76,7 +76,7 @@ pub(crate) fn is_jvm_runtime_pin(path: &Path) -> bool {
 pub(crate) fn include_runtime_pins(
     project: &dyn brokk_bifrost_core::analyzer::project::Project,
     inputs: &mut BTreeSet<ProjectFile>,
-) {
+) -> std::io::Result<()> {
     use brokk_bifrost_analysis::analyzer::store::workspace_inputs::metadata_ancestor_directories;
     let directories = metadata_ancestor_directories(
         inputs
@@ -85,11 +85,14 @@ pub(crate) fn include_runtime_pins(
     );
     for directory in directories {
         for name in RUNTIME_FILES {
-            if let Some(file) = project.file_by_rel_path(&directory.join(name)) {
-                inputs.insert(file);
-            }
+            brokk_bifrost_analysis::analyzer::store::workspace_inputs::admit_optional_metadata_rel(
+                project,
+                &directory.join(name),
+                inputs,
+            )?;
         }
     }
+    Ok(())
 }
 
 pub(super) struct Input<'a> {
@@ -414,6 +417,36 @@ struct EffectiveModel<'a> {
     unknown_managed: BTreeMap<ManagedKey, usize>,
 }
 
+/// The workspace-relative pom that Maven loads for a pom's `<parent>` from its
+/// `<relativePath>`, which defaults to `../pom.xml`. `None` when the element is
+/// empty (Maven then does not look locally) or the path leaves the workspace.
+fn local_parent_pom_path(directory: &Path, parent: &XmlNode) -> Option<PathBuf> {
+    let relative = match parent.child("relativePath") {
+        Some(element) => element.text.trim(),
+        None => "../pom.xml",
+    };
+    (!relative.is_empty())
+        .then(|| normalize_relative_path_from(directory, Path::new(relative)))
+        .flatten()
+        .map(|path| {
+            if path.file_name().is_some_and(|name| name == POM) {
+                path
+            } else {
+                path.join(POM)
+            }
+        })
+}
+
+/// The local parent pom each of `inputs` names, for those that parse as Maven
+/// projects and name one.
+pub(super) fn local_parent_pom_paths(inputs: &[Input<'_>]) -> Vec<PathBuf> {
+    inputs
+        .iter()
+        .filter_map(parse_pom)
+        .filter_map(|pom| local_parent_pom_path(pom.directory(), pom.node.child("parent")?))
+        .collect()
+}
+
 impl<'a> EffectiveModel<'a> {
     fn new(poms: &'a [Pom<'a>], index: usize, gaps: &mut Vec<DependencyEvidenceGap>) -> Self {
         let mut chain = vec![index];
@@ -427,28 +460,12 @@ impl<'a> EffectiveModel<'a> {
                 text("artifactId"),
                 text("version")
             );
-            // An empty `<relativePath/>` tells Maven not to look locally.
-            let relative = match parent.child("relativePath") {
-                Some(element) => element.text.trim(),
-                None => "../pom.xml",
-            };
-            let located = (!relative.is_empty())
-                .then(|| normalize_relative_path_from(child.directory(), Path::new(relative)))
-                .flatten()
-                .map(|path| {
-                    if path.file_name().is_some_and(|name| name == POM) {
-                        path
-                    } else {
-                        path.join(POM)
-                    }
+            let located = local_parent_pom_path(child.directory(), parent).and_then(|path| {
+                poms.iter().position(|candidate| {
+                    candidate.input.path == path
+                        && candidate.coordinates() == Some((text("groupId"), text("artifactId")))
                 })
-                .and_then(|path| {
-                    poms.iter().position(|candidate| {
-                        candidate.input.path == path
-                            && candidate.coordinates()
-                                == Some((text("groupId"), text("artifactId")))
-                    })
-                });
+            });
             match located {
                 Some(found) if chain.contains(&found) || chain.len() >= MAX_MODEL_DEPTH => {
                     gaps.push(gap(
@@ -1427,4 +1444,130 @@ pub fn maven_dependency_version_matches(
         .as_deref()
         .map(|version| range.matches_exact(version))
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14869: refused runtime metadata was dropped by the JVM hook"
+    )]
+    fn runtime_pin_hook_propagates_unowned_metadata_refusal() {
+        use brokk_bifrost_core::analyzer::project::MultiRootProject;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("child")).unwrap();
+        std::fs::write(root.join(".java-version"), "21").unwrap();
+        let project =
+            MultiRootProject::with_common_anchor(root.clone(), [root.join("child")]).unwrap();
+        let mut inputs =
+            std::collections::BTreeSet::from([brokk_bifrost_core::analyzer::ProjectFile::new(
+                &root,
+                "child/pom.xml",
+            )]);
+        let error = super::include_runtime_pins(&project, &mut inputs).unwrap_err();
+        assert!(
+            brokk_bifrost_core::contained_read::refusal(&error).is_some(),
+            "{error:?}"
+        );
+    }
+
+    use super::*;
+
+    /// Maven's own `ComparableVersionTest` orderings, an oracle independent
+    /// of this port.
+    #[test]
+    fn maven_version_order_matches_comparable_version() {
+        let qualifiers = [
+            "1-alpha2snapshot",
+            "1-alpha2",
+            "1-alpha-123",
+            "1-beta-2",
+            "1-beta123",
+            "1-m2",
+            "1-m11",
+            "1-rc",
+            "1-cr2",
+            "1-rc123",
+            "1-SNAPSHOT",
+            "1",
+            "1-sp",
+            "1-sp2",
+            "1-sp123",
+            "1-abc",
+            "1-def",
+            "1-pom-1",
+            "1-1-snapshot",
+            "1-1",
+            "1-2",
+            "1-123",
+        ];
+        let numbers = [
+            "2.0", "2.0.a", "2-1", "2.0.2", "2.0.123", "2.1.0", "2.1-a", "2.1b", "2.1-c", "2.1-1",
+            "2.1.0.1", "2.2", "2.123", "11.a2", "11.a11", "11.b2", "11.b11", "11.m2", "11.m11",
+            "11", "11.a", "11b", "11c", "11m",
+        ];
+        for ordered in [&qualifiers[..], &numbers[..]] {
+            for (index, left) in ordered.iter().enumerate() {
+                for right in &ordered[index + 1..] {
+                    let (low, high) = (
+                        MavenVersion::parse(left).unwrap(),
+                        MavenVersion::parse(right).unwrap(),
+                    );
+                    assert!(low < high, "{left} < {right}");
+                }
+            }
+        }
+        for (left, right) in [
+            ("1", "1.0.0"),
+            ("1-ga", "1"),
+            ("1.0-final", "1.0"),
+            ("1-cr1", "1-rc1"),
+            ("1a1", "1-alpha-1"),
+            ("1.0.RELEASE", "1.0"),
+        ] {
+            assert_eq!(
+                MavenVersion::parse(left).unwrap(),
+                MavenVersion::parse(right).unwrap(),
+                "{left} = {right}"
+            );
+        }
+    }
+
+    #[test]
+    fn maven_ranges_accept_interval_unions_and_comparators() {
+        let cases = [
+            ("[1.0,2.0)", "1.5", true),
+            ("[1.0,2.0)", "2.0", false),
+            ("[1.0,2.0)", "2.0-rc1", true),
+            ("(,1.0],[1.2,)", "1.1", false),
+            ("(,1.0],[1.2,)", "1.2.1", true),
+            ("[1.2.3]", "1.2.3.0", true),
+            ("<10.2.10", "10.2.9", true),
+            ("<10.2.10", "10.2.10", false),
+            (">=2.0 <2.17.1 || [2.3.0]", "2.3", true),
+        ];
+        for (range, version, expected) in cases {
+            let parsed = MavenVersionRange::parse(MAVEN_ECOSYSTEM, range).unwrap();
+            assert_eq!(
+                parsed.matches(&MavenVersion::parse(version).unwrap()),
+                expected,
+                "{version} in {range}"
+            );
+        }
+        for invalid in [
+            "1.0",
+            "[1.0,2.0",
+            "[1.0][2.0]",
+            "[1.0],",
+            "(1.0)",
+            "[2.0,1.0]",
+            "",
+        ] {
+            assert!(
+                MavenVersionRange::parse(MAVEN_ECOSYSTEM, invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 }

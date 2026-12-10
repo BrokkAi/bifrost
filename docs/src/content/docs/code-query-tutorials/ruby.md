@@ -3,7 +3,7 @@ title: Ruby
 description: Query Ruby keyword calls, blocks, imports, qualified classes, and precision boundaries with query_code.
 ---
 
-> Last verified end to end: 2026-10-01 (`query_code` schema version 1).
+> Last verified end to end: 2026-12-04 (`query_code` schema version 1).
 
 For exact inbound and outbound symbol edges, proof tiers, and adapter-specific caveats, see [Reference Traversal](/code-query-tutorials/reference-traversal/).
 
@@ -37,6 +37,13 @@ def helper
 end
 
 missing = nil
+```
+
+<!-- code-query-fixture:ruby/blocks.rb -->
+```ruby
+def load_item(items)
+  items.fetch("key") { |missing| missing }
+end
 ```
 
 <!-- code-query-fixture:ruby/graph/a.rb -->
@@ -518,6 +525,35 @@ Only fully static strings provide a `module` role. The interpolated `plugins/#{t
       "path": "ruby/app.rb",
       "start_line": 10,
       "text": "->(value) { return value }"
+    }
+  ],
+  "truncated": false
+}
+```
+
+<!-- code-query-case:block-role:rql -->
+```lisp
+(language ruby (call :callee (name "fetch") :block (lambda)))
+```
+
+<!-- code-query-case:block-role:json -->
+```json
+{"languages":["ruby"],"match":{"kind":"call","callee":{"name":"fetch"},"block":{"kind":"lambda"}}}
+```
+
+<!-- code-query-case:block-role:expected -->
+```json
+{
+  "results": [
+    {
+      "enclosing_symbol": "load_item",
+      "end_line": 2,
+      "kind": "call",
+      "language": "ruby",
+      "path": "ruby/blocks.rb",
+      "result_type": "structural_match",
+      "start_line": 2,
+      "text": "items.fetch(\"key\") { |missing| missing }"
     }
   ],
   "truncated": false

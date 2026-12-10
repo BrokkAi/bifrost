@@ -28,11 +28,11 @@ use brokk_bifrost_analysis::CancellationToken;
 use brokk_bifrost_core::execution_memory_budget::{
     ExecutionMemoryBudget, MemoryBudgetExceeded, MemoryReservation,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
-use brokk_bifrost_rql::structural::CodeQueryRowFieldUnknownReason;
-use brokk_bifrost_rql::structural::search::UnitRowItem;
+use brokk_bifrost_rql_api::structural::rows::CodeQueryRowScalarType;
+use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowItem;
 
 use crate::definition::{
     AssertCardinality, PolicyAssertId, RowBindingName, RowGroupName, RowLiteral,
@@ -46,9 +46,10 @@ use super::coverage::{
 };
 use super::ir::{
     DEFAULT_MAX_REPRESENTATIVE_TUPLES, IrAggregate, IrAggregateOp, IrColumn, IrCompareOp,
-    IrJoinKind, IrOperand, IrOrderedSequence, IrPredicate, IrRelationId, IrRelationOp,
+    IrJoinKind, IrOperand, IrOrderedSequence, IrPredicate, IrRelationId, IrRelationOp, IrSchema,
     RelationalPlanIr, RowScalar, index_of_column, row_literal_type,
 };
+use super::lower::OwnerJoinProof;
 
 /// One row of one binding that contributed to a violated group, addressed by
 /// its index into that binding's executed row set.
@@ -158,7 +159,6 @@ pub enum RelationalAssertionEvaluationError {
     RowFieldUnavailable {
         binding: String,
         field: String,
-        reason: CodeQueryRowFieldUnknownReason,
     },
     /// The plan could not be lowered or did not validate. A decoded policy is
     /// validated at load, so this is an internal invariant failure.
@@ -186,16 +186,10 @@ impl std::fmt::Display for RelationalAssertionEvaluationError {
             Self::RowField { binding, field } => {
                 write!(formatter, "binding `{binding}` has no field `{field}`")
             }
-            Self::RowFieldUnavailable {
-                binding,
-                field,
-                reason,
-            } => {
-                write!(
-                    formatter,
-                    "binding `{binding}` field `{field}` has unavailable evidence: {reason:?}"
-                )
-            }
+            Self::RowFieldUnavailable { binding, field } => write!(
+                formatter,
+                "binding `{binding}` field `{field}` has unavailable evidence"
+            ),
             Self::InvalidPlan { message } => {
                 write!(formatter, "invalid relational plan: {message}")
             }
@@ -226,6 +220,8 @@ struct EvalTuple {
     // Independent of coverage and kept across every operator, including rows
     // omitted from the bounded representative list.
     may_reasons: Vec<CertaintyReason>,
+    /// Owner-specific completeness on the final certified group only.
+    owner_exhaustive: Option<bool>,
 }
 
 /// One materialized relation.
@@ -248,7 +244,7 @@ struct EvalRelation {
     /// because that is the solve a reader has to look at, and the relation's
     /// own coverage names only the left side (#3205).
     witness_partition: CoveragePartition,
-    /// Typed evidence that one or more input rows were omitted because a
+    /// Whether input rows were omitted because a
     /// referenced field was unavailable. This is separate from coverage:
     /// filters and joins can still retain sound rows from the known subset,
     /// while aggregate values over that subset are not witnesses.
@@ -273,7 +269,7 @@ impl EvalRelation {
 #[derive(Debug, Clone)]
 struct FilePartitionedEvalState {
     file_coverage: Option<FilePartitionedCoverage>,
-    unknown_inputs_by_file: BTreeMap<Arc<str>, UnknownInputEvidence>,
+    unknown_inputs_by_file: BTreeSet<Arc<str>>,
     global_unknown_inputs: UnknownInputEvidence,
 }
 
@@ -281,29 +277,27 @@ impl FilePartitionedEvalState {
     fn new(file_coverage: Option<FilePartitionedCoverage>) -> Self {
         Self {
             file_coverage,
-            unknown_inputs_by_file: BTreeMap::new(),
+            unknown_inputs_by_file: BTreeSet::new(),
             global_unknown_inputs: UnknownInputEvidence::default(),
         }
     }
 
-    fn record_unknown(&mut self, file: Option<Arc<str>>, reason: CodeQueryRowFieldUnknownReason) {
+    fn record_unknown(&mut self, file: Option<Arc<str>>) {
         if let Some(coverage) = &mut self.file_coverage {
             coverage.restrict(file.clone(), field_unavailable_coverage());
         }
         match file {
-            Some(file) => self
-                .unknown_inputs_by_file
-                .entry(file)
-                .or_default()
-                .push(reason),
-            None => self.global_unknown_inputs.push(reason),
+            Some(file) => {
+                self.unknown_inputs_by_file.insert(file);
+            }
+            None => self.global_unknown_inputs.push(),
         }
     }
 
     fn has_unknown_inputs(&self, file: Option<&str>) -> bool {
         !self.global_unknown_inputs.is_empty()
             || match file {
-                Some(file) => self.unknown_inputs_by_file.contains_key(file),
+                Some(file) => self.unknown_inputs_by_file.contains(file),
                 None => !self.unknown_inputs_by_file.is_empty(),
             }
     }
@@ -317,12 +311,8 @@ impl FilePartitionedEvalState {
         }
         self.global_unknown_inputs
             .extend(&right.global_unknown_inputs);
-        for (file, evidence) in &right.unknown_inputs_by_file {
-            self.unknown_inputs_by_file
-                .entry(file.clone())
-                .or_default()
-                .extend(evidence);
-        }
+        self.unknown_inputs_by_file
+            .extend(right.unknown_inputs_by_file.iter().cloned());
         self
     }
 }
@@ -358,6 +348,15 @@ fn scalar_heap_bytes(value: &RowScalar) -> usize {
                 + values.iter().map(String::capacity).sum::<usize>()
         }
         RowScalar::IntegerList(values) => values.capacity() * size_of::<u64>(),
+        RowScalar::SiteValue(value) => match value {
+            brokk_bifrost_rql_api::structural::results::SiteConstant::Str(value)
+            | brokk_bifrost_rql_api::structural::results::SiteConstant::Int {
+                magnitude: value,
+                ..
+            } => value.len(),
+            brokk_bifrost_rql_api::structural::results::SiteConstant::Bool(_)
+            | brokk_bifrost_rql_api::structural::results::SiteConstant::Null => 0,
+        },
         RowScalar::Integer(_) | RowScalar::Boolean(_) => 0,
     }
 }
@@ -429,26 +428,27 @@ fn scoped_value(tuple: &EvalTuple, index: usize, same_file: bool) -> ScopedValue
     )
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct UnknownInputEvidence {
-    reasons: Vec<CodeQueryRowFieldUnknownReason>,
+    present: bool,
+}
+
+#[cfg(test)]
+pub(super) fn unknown_input_marker_size() -> usize {
+    std::mem::size_of::<UnknownInputEvidence>()
 }
 
 impl UnknownInputEvidence {
-    fn push(&mut self, reason: CodeQueryRowFieldUnknownReason) {
-        if !self.reasons.contains(&reason) {
-            self.reasons.push(reason);
-        }
+    fn push(&mut self) {
+        self.present = true;
     }
 
     fn extend(&mut self, other: &Self) {
-        for reason in &other.reasons {
-            self.push(*reason);
-        }
+        self.present |= other.present;
     }
 
     const fn is_empty(&self) -> bool {
-        self.reasons.is_empty()
+        !self.present
     }
 }
 
@@ -499,15 +499,33 @@ pub(crate) fn evaluate_plan_ir_with_budget_and_file_inputs(
     memory_budget: Arc<ExecutionMemoryBudget>,
     file_inputs: Option<&HashMap<&str, FilePartitionedInput<'_>>>,
 ) -> EvalResult<RelationalAssertionEvaluation> {
+    evaluate_plan_ir_with_owner_inputs(plan, inputs, cancellation, memory_budget, file_inputs, None)
+}
+
+pub(crate) fn evaluate_plan_ir_with_owner_inputs(
+    plan: &RelationalPlanIr,
+    inputs: &[RelationalInput<'_>],
+    cancellation: Option<&CancellationToken>,
+    memory_budget: Arc<ExecutionMemoryBudget>,
+    file_inputs: Option<&HashMap<&str, FilePartitionedInput<'_>>>,
+    owner_proof: Option<&OwnerJoinProof>,
+) -> EvalResult<RelationalAssertionEvaluation> {
+    // A syntactically eligible plan alone is not evidence. With no certified
+    // owner receipt, keep the original coverage transfer rules unchanged.
+    let owner_proof = owner_proof.filter(|_| {
+        file_inputs.is_some_and(|inputs| inputs.values().any(|input| input.owner_gaps.is_some()))
+    });
     let mut state = EvalState {
         memory_budget,
         limits: plan.limits,
         comparisons: 0,
         limit_exceeded: false,
+        relation_wide_limit_exceeded: false,
         memory_budget_refused: false,
         work: RelationalEvaluationWork::default(),
         cancellation,
         file_inputs,
+        owner_proof,
     };
     match evaluate_plan(plan, inputs, &mut state) {
         Err(RelationalAssertionEvaluationError::Cancelled) => {
@@ -673,10 +691,16 @@ fn evaluate_plan(
                 .file_partitioned
                 .as_ref()
                 .and_then(|partitioned| partitioned.file_coverage.as_ref());
-            let exhaustive = file_coverage.map_or_else(
-                || relation.coverage.is_exhaustive(),
-                |coverage| coverage.file_is_exhaustive(row_file),
-            );
+            let exhaustive = if let Some(owner_exhaustive) = tuple.owner_exhaustive {
+                owner_exhaustive
+                    && !state.relation_wide_limit_exceeded
+                    && !state.memory_budget_refused
+            } else {
+                file_coverage.map_or_else(
+                    || relation.coverage.is_exhaustive(),
+                    |coverage| coverage.file_is_exhaustive(row_file),
+                )
+            };
 
             if let Some(kind) =
                 verdict_obligation(assertion, aggregates, witnessed, exhaustive, bounded)
@@ -701,8 +725,11 @@ fn evaluate_plan(
                         (witness_reasons, witness_partition)
                     }
                     RelationalObligationKind::AbsenceRequiresExhaustiveCoverage => {
-                        let file_coverage =
-                            file_coverage.map(|coverage| coverage.effective_for_file(row_file));
+                        let file_coverage = if tuple.owner_exhaustive.is_some() {
+                            None
+                        } else {
+                            file_coverage.map(|coverage| coverage.effective_for_file(row_file))
+                        };
                         let coverage = file_coverage.as_ref().unwrap_or(&relation.coverage);
                         let mut reasons = coverage.incomplete_reasons();
                         reasons.extend(witness_reasons);
@@ -755,7 +782,8 @@ fn evaluate_plan(
     state.check_cancelled()?;
     let exhaustive = inputs.iter().all(|input| input.coverage.is_exhaustive())
         && evaluated_exhaustively
-        && !state.limit_exceeded;
+        && !state.limit_exceeded
+        && !state.memory_budget_refused;
     let mut incomplete_reasons = inputs
         .iter()
         .flat_map(|input| input.coverage.incomplete_reasons())
@@ -763,6 +791,9 @@ fn evaluate_plan(
         .collect::<Vec<_>>();
     if state.limit_exceeded {
         incomplete_reasons.push(PolicyIncompleteReason::PipelineRowBudget);
+    }
+    if state.memory_budget_refused {
+        incomplete_reasons.push(PolicyIncompleteReason::ExecutionMemoryBudget);
     }
     incomplete_reasons.sort();
     incomplete_reasons.dedup();
@@ -859,12 +890,34 @@ struct EvalState<'a> {
     limits: super::ir::IrLimits,
     comparisons: usize,
     limit_exceeded: bool,
+    /// A cut that may have omitted rows from more than one group. A group's
+    /// own value cap sets only `limit_exceeded` and its `rows.truncated` bit.
+    relation_wide_limit_exceeded: bool,
     memory_budget_refused: bool,
     work: RelationalEvaluationWork,
     file_inputs: Option<&'a HashMap<&'a str, FilePartitionedInput<'a>>>,
+    owner_proof: Option<&'a OwnerJoinProof>,
 }
 
 impl EvalState<'_> {
+    fn owner_source_exhaustive(
+        &self,
+        binding: &str,
+        coverage: &RelationCoverage,
+        owner: Option<&str>,
+    ) -> bool {
+        if self.relation_wide_limit_exceeded || self.memory_budget_refused {
+            return false;
+        }
+        coverage.is_exhaustive()
+            || owner.is_some_and(|owner| {
+                self.file_inputs
+                    .and_then(|inputs| inputs.get(binding))
+                    .and_then(|input| input.owner_gaps)
+                    .is_some_and(|gaps| !gaps.contains(owner))
+            })
+    }
+
     fn check_cancelled(&self) -> EvalResult<()> {
         if self
             .cancellation
@@ -882,12 +935,19 @@ impl EvalState<'_> {
     ) -> RelationCoverage {
         self.memory_budget_refused = true;
         brokk_bifrost_core::analyzer::carried_context::mark_budget_refusal();
-        self.truncate_relation(coverage, file_partitioned)
+        if let Some(coverage) = file_partitioned
+            .as_mut()
+            .and_then(|p| p.file_coverage.as_mut())
+        {
+            coverage.restrict(None, RelationCoverage::memory_budget());
+        }
+        coverage.meet(RelationCoverage::memory_budget())
     }
 
     /// Record that a bound truncated a relation, and degrade its coverage.
     fn truncate(&mut self, coverage: RelationCoverage) -> RelationCoverage {
         self.limit_exceeded = true;
+        self.relation_wide_limit_exceeded = true;
         coverage.meet(RelationCoverage::row_budget())
     }
 
@@ -1065,6 +1125,7 @@ fn evaluate_relation(
                     witness_sound: tuple.witness_sound,
                     witness_gap: tuple.witness_gap.clone(),
                     may_reasons: tuple.may_reasons.clone(),
+                    owner_exhaustive: tuple.owner_exhaustive,
                 };
                 if reservation.reserve(eval_tuple_bytes(&projected)).is_err() {
                     coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
@@ -1080,7 +1141,7 @@ fn evaluate_relation(
                 coverage,
                 witness_reasons: source.witness_reasons.clone(),
                 witness_partition: source.witness_partition.clone(),
-                unknown_inputs: source.unknown_inputs.clone(),
+                unknown_inputs: source.unknown_inputs,
                 file_partitioned,
                 _memory_reservation: reservation,
                 aggregate_contributors: None,
@@ -1088,9 +1149,17 @@ fn evaluate_relation(
         }
         IrRelationOp::Filter { input, predicates } => {
             let source = input_relation(*input)?;
+            let schema = &plan
+                .relation(*input)
+                .expect("validated filter input")
+                .schema;
+            let has_site_comparison = predicates
+                .iter()
+                .any(|predicate| predicate_reads_site(schema, predicate));
             let mut reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
             let mut coverage = source.coverage.clone();
             let mut file_partitioned = source.file_partitioned.clone();
+            let mut unknown_inputs = source.unknown_inputs;
             let mut witness_reasons = source.witness_reasons.clone();
             let mut witness_partition = source.witness_partition.clone();
             let grouped_incomplete = !source.coverage.is_exhaustive()
@@ -1107,7 +1176,28 @@ fn evaluate_relation(
             let mut tuples = Vec::new();
             for tuple in &source.tuples {
                 state.check_cancelled()?;
-                if predicates_match(source, tuple, predicates)? {
+                let mut missing = false;
+                let mut matches = true;
+                if has_site_comparison {
+                    for predicate in predicates {
+                        if predicate_has_missing_site(schema, source, tuple, predicate) {
+                            missing = true;
+                        } else if !predicates_match(source, tuple, std::slice::from_ref(predicate))?
+                        {
+                            matches = false;
+                            break;
+                        }
+                    }
+                } else {
+                    matches = predicates_match(source, tuple, predicates)?;
+                }
+                if matches && missing {
+                    unknown_inputs.push();
+                    coverage = coverage.meet(field_unavailable_coverage());
+                    if let Some(partitioned) = &mut file_partitioned {
+                        partitioned.record_unknown(tuple.row_file.clone());
+                    }
+                } else if matches {
                     if reservation.reserve(eval_tuple_bytes(tuple)).is_err() {
                         coverage =
                             state.truncate_relation_for_memory(coverage, &mut file_partitioned);
@@ -1125,7 +1215,7 @@ fn evaluate_relation(
                 coverage,
                 witness_reasons,
                 witness_partition,
-                unknown_inputs: source.unknown_inputs.clone(),
+                unknown_inputs,
                 file_partitioned,
                 _memory_reservation: reservation,
                 aggregate_contributors: None,
@@ -1137,8 +1227,10 @@ fn evaluate_relation(
             kind,
             on,
         } => evaluate_join(
+            plan,
             input_relation(*left)?,
             input_relation(*right)?,
+            id,
             *kind,
             on,
             state,
@@ -1148,10 +1240,13 @@ fn evaluate_relation(
             by,
             aggregates,
         } => evaluate_group(
+            plan,
             input_relation(*input)?,
+            id,
             by,
             aggregates,
             binding_order,
+            inputs,
             state,
         ),
     }
@@ -1216,10 +1311,10 @@ fn load_rows(
         for column in &layout {
             match row_field(item, binding, &column.name) {
                 Ok(value) => values.push(value),
-                Err(RelationalAssertionEvaluationError::RowFieldUnavailable { reason, .. }) => {
-                    unknown_inputs.push(reason);
+                Err(RelationalAssertionEvaluationError::RowFieldUnavailable { .. }) => {
+                    unknown_inputs.push();
                     if let Some(partitioned) = &mut file_partitioned {
-                        partitioned.record_unknown(row_file.clone(), reason);
+                        partitioned.record_unknown(row_file.clone());
                     }
                     unavailable = true;
                     break;
@@ -1247,6 +1342,7 @@ fn load_rows(
             witness_sound: true,
             witness_gap: None,
             may_reasons: row_may_reasons(item, undecided_selections),
+            owner_exhaustive: None,
         };
         if reservation.reserve(eval_tuple_bytes(&tuple)).is_err() {
             coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
@@ -1272,12 +1368,30 @@ fn load_rows(
 }
 
 fn evaluate_join(
+    plan: &RelationalPlanIr,
     left: &EvalRelation,
     right: &EvalRelation,
+    relation_id: IrRelationId,
     kind: IrJoinKind,
     on: &[super::ir::IrEquiKey],
     state: &mut EvalState<'_>,
 ) -> EvalResult<EvalRelation> {
+    let IrRelationOp::Join {
+        left: left_id,
+        right: right_id,
+        ..
+    } = &plan.relation(relation_id).expect("validated join").op
+    else {
+        unreachable!()
+    };
+    let left_schema = &plan
+        .relation(*left_id)
+        .expect("validated left input")
+        .schema;
+    let right_schema = &plan
+        .relation(*right_id)
+        .expect("validated right input")
+        .schema;
     let keys = on
         .iter()
         .map(|key| {
@@ -1293,21 +1407,64 @@ fn evaluate_join(
             })?;
             // Two row-file-scoped ids are equal only within one file.
             let same_file = left.scoped[left_index] && right.scoped[right_index];
-            Ok((left_index, right_index, same_file))
+            let left_site = left_schema
+                .field(&key.left)
+                .is_some_and(|field| field.scalar_type == CodeQueryRowScalarType::SiteValue);
+            let right_site = right_schema
+                .field(&key.right)
+                .is_some_and(|field| field.scalar_type == CodeQueryRowScalarType::SiteValue);
+            Ok((left_index, right_index, same_file, left_site, right_site))
         })
         .collect::<EvalResult<Vec<_>>>()?;
-    let mut unknown_inputs = left.unknown_inputs.clone();
+    let mut unknown_inputs = left.unknown_inputs;
     unknown_inputs.extend(&right.unknown_inputs);
-    let mut file_partitioned = left
-        .file_partitioned
-        .clone()
-        .zip(right.file_partitioned.as_ref())
+    let left_missing = |tuple: &EvalTuple| {
+        keys.iter()
+            .any(|&(index, _, _, site, _)| site && tuple.values[index].is_none())
+    };
+    let right_missing = |tuple: &EvalTuple| {
+        keys.iter()
+            .any(|&(_, index, _, _, site)| site && tuple.values[index].is_none())
+    };
+    let left_has_site = keys.iter().any(|&(_, _, _, site, _)| site);
+    let right_has_site = keys.iter().any(|&(_, _, _, _, site)| site);
+    let left_has_missing = left_has_site && left.tuples.iter().any(left_missing);
+    let right_has_missing = right_has_site && right.tuples.iter().any(right_missing);
+    if left_has_missing || right_has_missing {
+        unknown_inputs.push();
+    }
+    let left_coverage = if left_has_missing {
+        left.coverage.clone().meet(field_unavailable_coverage())
+    } else {
+        left.coverage.clone()
+    };
+    let right_coverage = if right_has_missing {
+        right.coverage.clone().meet(field_unavailable_coverage())
+    } else {
+        right.coverage.clone()
+    };
+    let mut right_unknown = right.unknown_inputs;
+    if right_has_missing {
+        right_unknown.push();
+    }
+    let mut right_partitioned = right.file_partitioned.clone();
+    if right_has_missing && let Some(partitioned) = &mut right_partitioned {
+        partitioned.record_unknown(None);
+    }
+    let mut left_partitioned = left.file_partitioned.clone();
+    if left_has_missing && let Some(partitioned) = &mut left_partitioned {
+        for tuple in left.tuples.iter().filter(|tuple| left_missing(tuple)) {
+            partitioned.record_unknown(tuple.row_file.clone());
+        }
+    }
+    let mut file_partitioned = left_partitioned
+        .zip(right_partitioned.as_ref())
         .map(|(left, right)| left.join(right, kind));
 
     // Anti joins and unmatched left-join rows are present because nothing
     // matched them. That is only a fact about the world when the right relation
     // held every row that exists.
-    let right_is_exhaustive = right.coverage.is_exhaustive();
+    let right_is_exhaustive = right_coverage.is_exhaustive();
     let mut witness_reasons = left.witness_reasons.clone();
     let mut witness_partition = left.witness_partition.clone();
     match kind {
@@ -1315,13 +1472,13 @@ fn evaluate_join(
             witness_reasons.extend(right.witness_reasons.iter().copied());
             witness_partition = witness_partition.union(right.witness_partition.clone());
             if !right_is_exhaustive {
-                witness_reasons.extend(right.coverage.incomplete_reasons());
-                witness_partition = witness_partition.union(right.coverage.partition().clone());
+                witness_reasons.extend(right_coverage.incomplete_reasons());
+                witness_partition = witness_partition.union(right_coverage.partition().clone());
             }
         }
         IrJoinKind::Anti if !right_is_exhaustive => {
-            witness_reasons.extend(right.coverage.incomplete_reasons());
-            witness_partition = witness_partition.union(right.coverage.partition().clone());
+            witness_reasons.extend(right_coverage.incomplete_reasons());
+            witness_partition = witness_partition.union(right_coverage.partition().clone());
         }
         _ => {
             witness_reasons.extend(right.witness_reasons.iter().copied());
@@ -1333,11 +1490,11 @@ fn evaluate_join(
 
     let mut coverage = match kind {
         IrJoinKind::Inner | IrJoinKind::Left | IrJoinKind::Semi => {
-            left.coverage.clone().meet(right.coverage.clone())
+            left_coverage.clone().meet(right_coverage.clone())
         }
         // Missing right rows can remove a retained anti-join row, which the
         // witness rule handles. Coverage of the left bounds what is omitted.
-        IrJoinKind::Anti => left.coverage.clone(),
+        IrJoinKind::Anti => left_coverage.clone(),
     };
 
     let (layout, scoped) = match kind {
@@ -1357,9 +1514,14 @@ fn evaluate_join(
     let mut right_index: HashMap<Vec<ScopedValue>, Vec<&EvalTuple>> = HashMap::new();
     for right_tuple in &right.tuples {
         state.check_cancelled()?;
+        if right_has_site && right_missing(right_tuple) {
+            continue;
+        }
         let key = keys
             .iter()
-            .map(|&(_, right_index, same_file)| scoped_value(right_tuple, right_index, same_file))
+            .map(|&(_, right_index, same_file, _, _)| {
+                scoped_value(right_tuple, right_index, same_file)
+            })
             .collect::<Vec<_>>();
         let entry = right_index.entry(key);
         let entry_bytes = match &entry {
@@ -1374,7 +1536,7 @@ fn evaluate_join(
         {
             // Absence against a partially indexed right side is not evidence.
             let coverage = state.truncate_relation_for_memory(
-                left.coverage.clone().meet(right.coverage.clone()),
+                left_coverage.clone().meet(right_coverage.clone()),
                 &mut file_partitioned,
             );
             return Ok(EvalRelation {
@@ -1397,6 +1559,9 @@ fn evaluate_join(
     let mut joined = Vec::new();
     'left: for tuple in &left.tuples {
         state.check_cancelled()?;
+        if left_has_site && left_missing(tuple) {
+            continue;
+        }
         // This is a plan-wide one-unit-per-left-key-probe budget. The lookup
         // replaces the old per-pair comparison loop, while output remains
         // independently bounded by max_joined_rows below.
@@ -1409,7 +1574,7 @@ fn evaluate_join(
 
         let key = keys
             .iter()
-            .map(|&(left_index, _, same_file)| scoped_value(tuple, left_index, same_file))
+            .map(|&(left_index, _, same_file, _, _)| scoped_value(tuple, left_index, same_file))
             .collect::<Vec<_>>();
         let matches = right_index.get(&key);
         let matched = matches.is_some();
@@ -1447,6 +1612,7 @@ fn evaluate_join(
                         right_tuple.witness_gap.clone(),
                     ),
                     may_reasons: merge_may_reasons([tuple, *right_tuple]),
+                    owner_exhaustive: None,
                 };
                 if joined_reservation
                     .reserve(eval_tuple_bytes(&joined_tuple))
@@ -1478,8 +1644,35 @@ fn evaluate_join(
             let mut witness_sound = tuple.witness_sound;
             let mut witness_gap = tuple.witness_gap.clone();
             if matches!(kind, IrJoinKind::Anti | IrJoinKind::Left) {
-                if let Some(coverage) = right
-                    .file_partitioned
+                if let Some(proof) = state.owner_proof.filter(|proof| proof.join == relation_id) {
+                    let owner = left.index_of(&proof.left_owner).and_then(|index| {
+                        match &tuple.values[index] {
+                            Some(RowScalar::StableId(owner)) => Some(owner.as_str()),
+                            _ => None,
+                        }
+                    });
+                    if !right_unknown.is_empty()
+                        || !state.owner_source_exhaustive(
+                            &proof.right_owner.qualifier,
+                            &right_coverage,
+                            owner,
+                        )
+                    {
+                        witness_sound = false;
+                        let mut gap = if right_unknown.is_empty() {
+                            right_coverage.clone()
+                        } else {
+                            right_coverage.clone().meet(field_unavailable_coverage())
+                        };
+                        if state.relation_wide_limit_exceeded {
+                            gap = gap.meet(RelationCoverage::row_budget());
+                        }
+                        if state.memory_budget_refused {
+                            gap = gap.meet(RelationCoverage::memory_budget());
+                        }
+                        witness_gap = meet_witness_gap(witness_gap, Some(Arc::new(gap)));
+                    }
+                } else if let Some(coverage) = right_partitioned
                     .as_ref()
                     .and_then(|partitioned| partitioned.file_coverage.as_ref())
                 {
@@ -1512,6 +1705,7 @@ fn evaluate_join(
                 },
                 witness_sound,
                 witness_gap,
+                owner_exhaustive: None,
             };
             if joined_reservation
                 .reserve(eval_tuple_bytes(&joined_tuple))
@@ -1540,13 +1734,27 @@ fn evaluate_join(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_group(
+    plan: &RelationalPlanIr,
     input: &EvalRelation,
+    relation_id: IrRelationId,
     by: &[IrColumn],
     aggregates: &[IrAggregate],
     binding_order: &HashMap<String, usize>,
+    inputs: &HashMap<&str, &RelationalInput<'_>>,
     state: &mut EvalState<'_>,
 ) -> EvalResult<EvalRelation> {
+    let IrRelationOp::Group {
+        input: input_id, ..
+    } = &plan.relation(relation_id).expect("validated group").op
+    else {
+        unreachable!()
+    };
+    let schema = &plan
+        .relation(*input_id)
+        .expect("validated group input")
+        .schema;
     let key_indices = by
         .iter()
         .map(|column| {
@@ -1557,9 +1765,30 @@ fn evaluate_group(
             })
         })
         .collect::<EvalResult<Vec<_>>>()?;
+    let has_site_demands = by.iter().any(|column| column_is_site(schema, column))
+        || aggregates.iter().any(|aggregate| {
+            aggregate
+                .value
+                .iter()
+                .chain(aggregate.sets.iter().flat_map(|(a, b)| [a, b]))
+                .chain(aggregate.sequences.iter().flat_map(|sequence| {
+                    [
+                        &sequence.left.position,
+                        &sequence.left.value,
+                        &sequence.right.position,
+                        &sequence.right.value,
+                    ]
+                }))
+                .any(|column| column_is_site(schema, column))
+                || aggregate
+                    .predicates
+                    .iter()
+                    .any(|predicate| predicate_reads_site(schema, predicate))
+        });
 
     let mut coverage = input.coverage.clone();
     let mut file_partitioned = input.file_partitioned.clone();
+    let mut unknown_inputs = input.unknown_inputs;
     let mut witness_reasons = input.witness_reasons.clone();
     if !input.unknown_inputs.is_empty() {
         witness_reasons.push(PolicyIncompleteReason::CapabilityIncomplete);
@@ -1574,6 +1803,37 @@ fn evaluate_group(
         let mut grouped: HashMap<Vec<ScopedValue>, GroupRows<'_>> = HashMap::new();
         for tuple in &input.tuples {
             state.check_cancelled()?;
+            let missing_key = has_site_demands
+                && by
+                    .iter()
+                    .any(|column| column_has_missing_site(schema, input, tuple, column));
+            let missing_fold = has_site_demands
+                && aggregates.iter().any(|aggregate| {
+                    aggregate
+                        .value
+                        .iter()
+                        .chain(aggregate.sets.iter().flat_map(|(a, b)| [a, b]))
+                        .chain(aggregate.sequences.iter().flat_map(|sequence| {
+                            [
+                                &sequence.left.position,
+                                &sequence.left.value,
+                                &sequence.right.position,
+                                &sequence.right.value,
+                            ]
+                        }))
+                        .any(|column| column_has_missing_site(schema, input, tuple, column))
+                        || aggregate.predicates.iter().any(|predicate| {
+                            predicate_has_missing_site(schema, input, tuple, predicate)
+                        })
+                });
+            if missing_key || missing_fold {
+                unknown_inputs.push();
+                coverage = coverage.meet(field_unavailable_coverage());
+                if let Some(partitioned) = &mut file_partitioned {
+                    partitioned.record_unknown(tuple.row_file.clone());
+                }
+                continue;
+            }
             let key_bytes = key_indices
                 .iter()
                 .map(|&index| {
@@ -1652,6 +1912,11 @@ fn evaluate_group(
             Vec::new()
         }
     };
+    if !unknown_inputs.is_empty() {
+        witness_reasons.push(PolicyIncompleteReason::CapabilityIncomplete);
+        witness_reasons.sort();
+        witness_reasons.dedup();
+    }
     if any_group_truncated {
         witness_reasons.push(PolicyIncompleteReason::PipelineRowBudget);
         witness_reasons.sort();
@@ -1752,16 +2017,41 @@ fn evaluate_group(
                     .all(|tuple| tuple.row_file.as_ref() == Some(*file))
             })
             .cloned();
-        let has_unknown_inputs = input.file_partitioned.as_ref().map_or_else(
-            || !input.unknown_inputs.is_empty(),
-            |partitioned| partitioned.has_unknown_inputs(row_file.as_deref()),
-        );
-        let has_unproved_file = input.file_partitioned.is_some() && row_file.is_none();
+        let owner_proof = state.owner_proof.filter(|proof| proof.group == relation_id);
+        let owner_exhaustive = owner_proof.map(|proof| {
+            let owner_index = input.index_of(&proof.left_owner);
+            let owner = owner_index.and_then(|index| {
+                let first = match rows.tuples.first()?.values.get(index)? {
+                    Some(RowScalar::StableId(owner)) => owner.as_str(),
+                    _ => return None,
+                };
+                rows.tuples.iter().all(|tuple| matches!(tuple.values.get(index), Some(Some(RowScalar::StableId(value))) if value == first)).then_some(first)
+            });
+            let Some(owner) = owner else {
+                return coverage.is_exhaustive() && unknown_inputs.is_empty();
+            };
+            [&proof.left_owner.qualifier, &proof.right_owner.qualifier]
+                .iter()
+                .all(|binding| inputs.get(binding.as_str()).is_some_and(|source| {
+                    state.owner_source_exhaustive(binding, &source.coverage, Some(owner))
+                }))
+                && unknown_inputs.is_empty()
+        });
+        let has_unknown_inputs = if owner_proof.is_some() {
+            !unknown_inputs.is_empty()
+        } else {
+            file_partitioned.as_ref().map_or_else(
+                || !unknown_inputs.is_empty(),
+                |partitioned| partitioned.has_unknown_inputs(row_file.as_deref()),
+            )
+        };
+        let has_unproved_file =
+            owner_proof.is_none() && file_partitioned.is_some() && row_file.is_none();
         let witness_sound = !has_unknown_inputs
             && !has_unproved_file
             && !rows.truncated
             && rows.tuples.iter().all(|tuple| tuple.witness_sound);
-        let witness_gap = if input.file_partitioned.is_some() && !witness_sound {
+        let witness_gap = if file_partitioned.is_some() && !witness_sound {
             let mut gap = rows.tuples.iter().fold(None, |gap, tuple| {
                 meet_witness_gap(gap, tuple.witness_gap.clone())
             });
@@ -1794,6 +2084,7 @@ fn evaluate_group(
             witness_sound,
             witness_gap,
             may_reasons: merge_may_reasons(rows.tuples.iter().copied()),
+            owner_exhaustive,
         };
         // The key values have moved into the output tuple.
         scratch_reservation.release(key_bytes);
@@ -1824,7 +2115,7 @@ fn evaluate_group(
         coverage,
         witness_reasons,
         witness_partition: input.witness_partition.clone(),
-        unknown_inputs: input.unknown_inputs.clone(),
+        unknown_inputs,
         file_partitioned,
         _memory_reservation: reservation,
         aggregate_contributors: Some(aggregate_contributors),
@@ -2069,6 +2360,55 @@ fn ordered_sequence(
 /// Every comparison against an absent value is false, including `ne`: a policy
 /// that means "absent" writes `is-null`, so an unread field never satisfies a
 /// test written about read ones.
+fn column_is_site(schema: &IrSchema, column: &IrColumn) -> bool {
+    schema
+        .field(column)
+        .is_some_and(|field| field.scalar_type == CodeQueryRowScalarType::SiteValue)
+}
+
+fn predicate_reads_site(schema: &IrSchema, predicate: &IrPredicate) -> bool {
+    match predicate {
+        IrPredicate::Compare { left, right, .. } => {
+            column_is_site(schema, left)
+                || matches!(right, IrOperand::Column(column) if column_is_site(schema, column))
+        }
+        IrPredicate::InSet { column, .. } | IrPredicate::ResolvedIdentitySet { column, .. } => {
+            column_is_site(schema, column)
+        }
+        IrPredicate::IsNull { .. } => false,
+    }
+}
+
+fn column_has_missing_site(
+    schema: &IrSchema,
+    relation: &EvalRelation,
+    tuple: &EvalTuple,
+    column: &IrColumn,
+) -> bool {
+    column_is_site(schema, column)
+        && relation
+            .index_of(column)
+            .is_some_and(|index| tuple.values[index].is_none())
+}
+
+fn predicate_has_missing_site(
+    schema: &IrSchema,
+    relation: &EvalRelation,
+    tuple: &EvalTuple,
+    predicate: &IrPredicate,
+) -> bool {
+    match predicate {
+        IrPredicate::Compare { left, right, .. } => {
+            column_has_missing_site(schema, relation, tuple, left)
+                || matches!(right, IrOperand::Column(column) if column_has_missing_site(schema, relation, tuple, column))
+        }
+        IrPredicate::InSet { column, .. } | IrPredicate::ResolvedIdentitySet { column, .. } => {
+            column_has_missing_site(schema, relation, tuple, column)
+        }
+        IrPredicate::IsNull { .. } => false,
+    }
+}
+
 fn predicates_match(
     relation: &EvalRelation,
     tuple: &EvalTuple,
@@ -2216,6 +2556,18 @@ fn scalar_matches_literal(actual: &RowScalar, expected: &RowLiteral) -> bool {
         (RowScalar::IntegerList(actual), RowLiteral::IntegerList(expected)) => actual == expected,
         (RowScalar::Integer(actual), RowLiteral::Integer(expected)) => actual == expected,
         (RowScalar::Boolean(actual), RowLiteral::Boolean(expected)) => actual == expected,
+        (
+            RowScalar::SiteValue(brokk_bifrost_rql_api::structural::results::SiteConstant::Str(
+                actual,
+            )),
+            RowLiteral::String(expected),
+        ) => actual.as_ref() == expected,
+        (
+            RowScalar::SiteValue(brokk_bifrost_rql_api::structural::results::SiteConstant::Bool(
+                actual,
+            )),
+            RowLiteral::Boolean(expected),
+        ) => actual == expected,
         _ => false,
     }
 }
@@ -2225,18 +2577,17 @@ fn row_field(
     binding: &RowBindingName,
     field: &str,
 ) -> EvalResult<Option<RowScalar>> {
+    if row.field_is_unknown(field) {
+        return Err(RelationalAssertionEvaluationError::RowFieldUnavailable {
+            binding: binding.as_str().to_string(),
+            field: field.to_string(),
+        });
+    }
     row.field(field)
         .map(|value| value.map(RowScalar::from))
-        .map_err(|error| match error.unknown_reason() {
-            Some(reason) => RelationalAssertionEvaluationError::RowFieldUnavailable {
-                binding: binding.as_str().to_string(),
-                field: field.to_string(),
-                reason,
-            },
-            None => RelationalAssertionEvaluationError::RowField {
-                binding: binding.as_str().to_string(),
-                field: field.to_string(),
-            },
+        .map_err(|_| RelationalAssertionEvaluationError::RowField {
+            binding: binding.as_str().to_string(),
+            field: field.to_string(),
         })
 }
 
@@ -2254,7 +2605,7 @@ fn row_may_reasons(
     row: &UnitRowItem,
     undecided_selections: &[(String, String)],
 ) -> Vec<CertaintyReason> {
-    use brokk_bifrost_rql::structural::search::UnitRowScalar;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowScalar;
     let field = |name| {
         row.fields
             .iter()
@@ -2308,4 +2659,61 @@ fn merge_may_reasons<'a>(tuples: impl IntoIterator<Item = &'a EvalTuple>) -> Vec
     reasons.sort();
     reasons.dedup();
     reasons
+}
+
+#[cfg(test)]
+#[test]
+fn site_constant_literals_remain_typed_in_relational_predicates() {
+    use brokk_bifrost_rql_api::structural::results::SiteConstant;
+    let truth = RowScalar::SiteValue(SiteConstant::Bool(true));
+    let text = RowScalar::SiteValue(SiteConstant::Str("true".into()));
+    assert!(scalar_matches_literal(&truth, &RowLiteral::Boolean(true)));
+    assert!(!scalar_matches_literal(
+        &truth,
+        &RowLiteral::String("true".into())
+    ));
+    assert!(scalar_matches_literal(
+        &text,
+        &RowLiteral::String("true".into())
+    ));
+    assert!(!scalar_matches_literal(&text, &RowLiteral::Boolean(true)));
+}
+
+#[cfg(test)]
+mod nilness_certainty_tests {
+    use super::*;
+    use brokk_bifrost_rql_api::structural::DetailedCodeQueryDomain;
+    use brokk_bifrost_rql_api::structural::search::unit_rows::{UnitRowField, UnitRowScalar};
+
+    #[test]
+    fn possible_nilness_reason_is_may_evidence() {
+        let row = UnitRowItem {
+            domain: DetailedCodeQueryDomain::NilnessOperation,
+            path: "main.go".into(),
+            range: None,
+            evidence: None,
+            coverage: None,
+            fields: vec![
+                UnitRowField {
+                    name: "certainty".into(),
+                    value: UnitRowScalar::ConstrainedEnum("possible".into()),
+                },
+                UnitRowField {
+                    name: "reason".into(),
+                    value: UnitRowScalar::ConstrainedEnum("nil_path_condition_undecided".into()),
+                },
+            ],
+            projected_field_names: Vec::new(),
+            unknown_fields: Vec::new(),
+            terminal: None,
+            provenance: Vec::new(),
+            provenance_truncated: false,
+        };
+        assert_eq!(
+            row_may_reasons(&row, &[]),
+            vec![CertaintyReason::MayEvidence {
+                reason: "nil_path_condition_undecided".into()
+            }]
+        );
+    }
 }

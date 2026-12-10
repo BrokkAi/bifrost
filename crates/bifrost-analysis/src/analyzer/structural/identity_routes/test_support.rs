@@ -17,6 +17,9 @@ impl Fixture {
     #[doc(hidden)]
     pub fn new(language: Language, files: &[(&str, &str)]) -> Self {
         let (project, workspace, project_files, sources) = workspace_fixture(language, files);
+        if language == Language::Python {
+            crate::test_support::prepare_python_resolution_for_test(&workspace);
+        }
         Self {
             _project: project,
             workspace,

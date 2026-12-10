@@ -4,7 +4,7 @@ mod ruby_extraction_tests {
 
     use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
     use std::sync::Arc;
 
@@ -101,8 +101,9 @@ mod ruby_extraction_tests {
         let project: Arc<dyn Project> = Arc::new(
             brokk_bifrost_core::analyzer::project::TestProject::new(&root, Language::Cpp),
         );
-        let store = AnalyzerStore::open_persistent(std::path::Path::new(&database)).unwrap();
-        let context = store_context_from_store(project.as_ref(), store, false);
+        let store =
+            ConcreteAnalyzerStore::open_persistent(std::path::Path::new(&database)).unwrap();
+        let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
         let parses = Arc::new(AtomicUsize::new(0));
         let progress_parses = Arc::clone(&parses);
         let analyzer: TreeSitterAnalyzer<CppAdapter> =
@@ -145,8 +146,11 @@ mod ruby_extraction_tests {
                     .map(|projection| unit_names(projection.declarations.clone())),
             );
             let scope = AnalyzerQueryScope::new(&analyzer);
-            let facts =
-                analyzer.canonical_cpp_source_facts(&file, language, &moka::sync::Cache::new(1));
+            let cache = analyzer
+                .analyzer_store()
+                .retention_budget()
+                .region("test.cpp.source_admission", None);
+            let facts = analyzer.canonical_cpp_source_facts(&file, language, &cache);
             canonical.insert(path, facts.is_some());
             let reason = match scope.read_completion() {
                 Ok(()) => {
@@ -158,10 +162,11 @@ mod ruby_extraction_tests {
                     assert!(facts.is_none());
                     Some("StructureUnavailable".to_owned())
                 }
-                Err(
-                    QueryReadIncomplete::SemanticEvidenceUnavailable(reason)
-                    | QueryReadIncomplete::SemanticEvidenceGap(reason),
-                ) => {
+                Err(QueryReadIncomplete::SemanticEvidenceUnavailable(reason)) => {
+                    assert!(facts.is_none());
+                    Some(reason.into_string())
+                }
+                Err(QueryReadIncomplete::SemanticEvidenceGap(reason)) => {
                     assert!(facts.is_none());
                     Some(reason.into_string())
                 }
@@ -173,13 +178,13 @@ mod ruby_extraction_tests {
             let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes()).unwrap();
             published.insert(
                 path,
-                analyzer
-                    .store_context
-                    .store
-                    .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
-                        oid, language,
-                    ))
-                    .unwrap(),
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    analyzer.store_context.store.as_ref(),
+                )
+                .contains_parsed_blob(&brokk_bifrost_core::gitblob::BlobKey::unvaried(
+                    oid, language,
+                ))
+                .unwrap(),
             );
         }
         // Exercise ordinary SQL-backed consumers, without a new per-reader guard.

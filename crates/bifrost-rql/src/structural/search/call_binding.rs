@@ -32,6 +32,7 @@ use super::*;
 use crate::analyzer::store::resolution_operation::native_units::{
     NativeInvocationOutcome, ProjectedNativeModelMemberSelection,
 };
+use brokk_bifrost_rql_api::structural::results::GapCapture;
 
 use crate::analyzer::languages::SourceCallableApplication;
 use crate::analyzer::lexical_definitions::{
@@ -68,6 +69,57 @@ use brokk_bifrost_core::analyzer::structural::callable::{
 
 use super::dispatch::DispatchSiteAnswer;
 
+const BINDING_BASE: &str = "call_bindings did not establish complete actual-to-formal coverage (dispatch outcome={}, coverage={}, target_count={}, binding coverage={})";
+const SELECTOR_BASE: &str = "call_bindings established an exact declared target and actual-to-formal mapping, but exact selector proof remains unavailable (dispatch outcome={}, coverage={}, target_count={})";
+const MAX_TARGET_COUNT_DIGITS: usize = usize::MAX.ilog10() as usize + 1;
+const BINDING_BASE_MAX: usize = BINDING_BASE.len() - 8
+    + "exceeded_budget".len()
+    + "exhaustive".len()
+    + MAX_TARGET_COUNT_DIGITS
+    + "unsupported".len();
+const SELECTOR_BASE_MAX: usize = SELECTOR_BASE.len() - 6
+    + "exceeded_budget".len()
+    + "exhaustive".len()
+    + MAX_TARGET_COUNT_DIGITS;
+pub(super) const REFUSAL_BASE_RESERVE: usize = if BINDING_BASE_MAX > SELECTOR_BASE_MAX {
+    BINDING_BASE_MAX + 1
+} else {
+    SELECTOR_BASE_MAX + 1
+};
+
+struct RefusalReasonItem<'a> {
+    label: &'static str,
+    value: &'a dyn std::fmt::Debug,
+}
+impl std::fmt::Debug for RefusalReasonItem<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The old overflow items were Debug-formatted Strings, including
+        // quotes and escapes. Allocate only for an item actually rendered.
+        let item = format!("{}={:?}", self.label, self.value);
+        std::fmt::Debug::fmt(&item, f)
+    }
+}
+
+#[cfg(test)]
+mod refusal_reason_item_tests {
+    use super::RefusalReasonItem;
+
+    #[test]
+    fn overflow_reason_item_matches_old_string_debug() {
+        let value = "quote \" and newline\n";
+        for label in ["binding", "dispatch", "receiver"] {
+            let item = RefusalReasonItem {
+                label,
+                value: &value,
+            };
+            assert_eq!(
+                format!("{item:?}"),
+                format!("{:?}", format!("{label}={value:?}"))
+            );
+        }
+    }
+}
+
 // Preserve fitting diagnostics exactly; on overflow each upstream diagnostic
 // remains one whole detail record with an exact omission count.
 struct LookupDiagnosticList<'a>(&'a [DefinitionLookupDiagnostic]);
@@ -85,7 +137,7 @@ impl std::fmt::Display for LookupDiagnosticList<'_> {
 fn incomplete_lookup_diagnostic_message(
     header: &'static str,
     diagnostics: &[DefinitionLookupDiagnostic],
-) -> String {
+) -> brokk_bifrost_core::bounded_output::BoundedProse {
     brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
         format_args!("{header}{}", LookupDiagnosticList(diagnostics)),
         format_args!("{header}detail_kind=DefinitionLookupDiagnostic"),
@@ -99,10 +151,10 @@ fn incomplete_lookup_diagnostic_message(
 /// selected executable procedure. Layout reuse never retains this certificate.
 pub(super) struct SourceCallableBindingEvidence {
     binding: crate::analyzer::resolution::lexical_definition::LexicalDefinition,
-    call_key: brokk_bifrost_flow::value_flow::DurableCallSiteKey,
+    call_key: brokk_bifrost_flow_api::value_flow::model::DurableCallSiteKey,
     call_context: usize,
     call: crate::analyzer::semantic::CallSiteHandle,
-    target_key: brokk_bifrost_flow::value_flow::DurableProcedureKey,
+    target_key: brokk_bifrost_analysis::analyzer::semantic::DurableProcedureKey,
     target: super::semantic::SemanticProcedureValue,
     layout: crate::analyzer::usages::call_relations::SourceCallableLayout,
 }
@@ -452,7 +504,7 @@ impl CallBindingDispatch {
         source_target: Option<&CodeUnit>,
         model_target_id: Option<&str>,
         source_procedure: Option<(
-            &brokk_bifrost_flow::value_flow::DurableProcedureKey,
+            &brokk_bifrost_analysis::analyzer::semantic::DurableProcedureKey,
             &crate::analyzer::semantic::SemanticLocator,
         )>,
     ) -> Self {
@@ -554,7 +606,15 @@ fn selects_whole_target(
             DispatchCompleteness::Partial,
             Some(crate::analyzer::semantic::DispatchBoundaryPartialCause::ExternalBodyUnavailable),
         ) => true,
-        (DispatchCompleteness::Partial, None) => false,
+        (
+            DispatchCompleteness::Partial,
+            Some(crate::analyzer::semantic::DispatchBoundaryPartialCause::ConsultedImportGap)
+            | Some(crate::analyzer::semantic::DispatchBoundaryPartialCause::FieldCallableTargetsNotEnumerated)
+            | Some(crate::analyzer::semantic::DispatchBoundaryPartialCause::ReceiverPrefixBound)
+            | Some(crate::analyzer::semantic::DispatchBoundaryPartialCause::Execution(_))
+            | Some(crate::analyzer::semantic::DispatchBoundaryPartialCause::ExecutionWithConsultedImportGap(_))
+            | None,
+        ) => false,
     }
 }
 
@@ -567,7 +627,12 @@ fn receiver_proof_can_close_dispatch(
         && answer
             .arms
             .iter()
-            .all(|arm| arm.proof == DispatchProof::Proven)
+            // #18194 demotes the statically bound body of an open member
+            // call to Unproven before this exact-receiver proof runs. That
+            // demotion is the same possible-override residual an exact
+            // constructor receiver is allowed to close here; any other
+            // Unproven arm still keeps the dispatch open.
+            .all(|arm| arm.proof == DispatchProof::Proven || arm.override_demoted)
         && matches!(
             answer.status,
             DispatchStatus::Resolved | DispatchStatus::Unproven
@@ -768,6 +833,9 @@ enum ModelCallBinding {
         pack_id: String,
         receiver_type_id: Option<String>,
         possible_family: bool,
+        /// Known signatures have unpassed formals, whose defaults and names
+        /// are not certified by a runtime-slot identity.
+        runtime_slot_unpassed: bool,
     },
     Conflict,
     Incomplete {
@@ -795,6 +863,7 @@ fn possible_family_binding_diagnostic(file: &ProjectFile) -> CodeQueryDiagnostic
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness: Incompleteness::Content,
@@ -804,9 +873,10 @@ fn possible_family_binding_diagnostic(file: &ProjectFile) -> CodeQueryDiagnostic
         impact: CodeQueryDiagnosticImpact::Incomplete,
         branch: Vec::new(),
         language: crate::analyzer::common::language_for_file(file).config_label(),
-        message: "call_bindings semantic model callable family is not certified complete; \
-                  the call binds its known members as a possible identity"
-            .to_owned(),
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+            "call_bindings semantic model callable family is not certified complete; \
+                  the call binds its known members as a possible identity",
+        ),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
         step_index: None,
@@ -1038,6 +1108,8 @@ fn model_call_binding_for_receiver_target(
         return ModelCallBinding::Unavailable;
     };
     let modeled_key = ModeledProcedureKey {
+        ruby_is_static: None,
+        ruby_workspace_source_path: None,
         language: Language::Python.config_label().to_owned(),
         owner: declaring_owner.qualified_name.clone(),
         member: member_name.to_owned(),
@@ -1142,6 +1214,10 @@ fn model_call_binding(
         return ModelCallBinding::Unavailable;
     };
     let modeled_key = ModeledProcedureKey {
+        ruby_is_static: identity
+            .and_then(|identity| identity.ruby_is_static())
+            .or_else(|| unmaterialized.and_then(|target| target.ruby_is_static)),
+        ruby_workspace_source_path: None,
         language: language.to_owned(),
         owner: owner.to_owned(),
         member: member.to_owned(),
@@ -1171,6 +1247,8 @@ fn model_call_binding_for_external_dispatch(
 ) -> ModelCallBinding {
     let identity = target.identity();
     let modeled_key = ModeledProcedureKey {
+        ruby_is_static: identity.ruby_is_static(),
+        ruby_workspace_source_path: None,
         language: identity.language().config_label().to_owned(),
         owner: identity.owner_fqn().to_owned(),
         member: identity.member().to_owned(),
@@ -1205,6 +1283,9 @@ fn model_call_binding_for_external_shape(
     shape: &CallShapeValue,
     bindings: &mut CallBindingCache,
 ) -> ModelCallBinding {
+    if modeled_key.language == "ruby" && modeled_key.ruby_is_static.is_none() {
+        return ModelCallBinding::Unavailable;
+    }
     let implicit_receiver = implicit_receiver
         || (modeled_key.language == Language::Python.config_label()
             && modeled_key.member == "__init__"
@@ -1219,10 +1300,57 @@ fn model_call_binding_for_external_shape(
         &modeled_key.member,
         modeled_key.has_receiver,
         modeled_key.parameter_count,
-    );
+    )
+    .with_ruby_member_domain(modeled_key.ruby_is_static);
+    // Decide the receiver convention from the whole owner/member family
+    // before applying call arguments. Stub extraction retains `self`/`cls`
+    // in the signature, while authored models may store it separately.
+    let slot_family = (modeled_key.has_receiver
+        && shape.report.outcome.receiver_range.is_some()
+        && Language::from_config_label(&modeled_key.language)
+            .and_then(crate::analyzer::languages::language_support)
+            .is_some_and(|support| support.member_name_is_one_runtime_callable()))
+    .then(|| overlay.callable_family_members_for_target(key))
+    .flatten();
+    let slot_receiver_first = slot_family.as_ref().is_some_and(|records| {
+        crate::analyzer::semantic_model::overlay::runtime_slot_family_id(records).is_some()
+            && records.iter().all(|record| {
+                record.provenance.producer == crate::analyzer::semantic_model::model::PYTHON_STUB_PRODUCER_NAME
+                    && record.provenance.extraction.as_ref().is_some_and(|extraction| {
+                        extraction.kind == crate::analyzer::semantic_model::ArtifactExtractionKind::PythonStub
+                    })
+                    && record.receiver.is_none()
+                    && record.structured_signature().and_then(|signature| signature.parameters.first())
+                        .is_some_and(|parameter| matches!(parameter.name.as_deref(), Some("self" | "cls")))
+            })
+    });
+    if slot_receiver_first && let Some(descriptor) = selected_descriptor {
+        // A record-specific proof cannot borrow a different provider's
+        // receiver convention. An untranslatable descriptor stays open.
+        let Some(active) = analyzer.active_semantic_model_snapshot() else {
+            return ModelCallBinding::Unavailable;
+        };
+        let Some((provider, record)) =
+            crate::analyzer::store::active_models::selected_external_descriptor(
+                active.active_models(),
+                descriptor,
+                &modeled_key.language,
+            )
+            .ok()
+            .flatten()
+        else {
+            return ModelCallBinding::Unavailable;
+        };
+        if !slot_family.as_ref().is_some_and(|family| {
+            family.iter().any(|symbol| {
+                symbol.provenance.pack_digest == provider && symbol.provenance.record_id == record
+            })
+        }) {
+            return ModelCallBinding::Unavailable;
+        }
+    }
+    let receiver_is_first_argument = receiver_is_first_argument || slot_receiver_first;
     let mut application = structured_model_application(shape);
-    // The receiver of a reduced-form extension call is the first positional
-    // actual of the declared signature.
     if receiver_is_first_argument
         && let SemanticModelCallApplication::Written {
             positional_count, ..
@@ -1237,6 +1365,12 @@ fn model_call_binding_for_external_shape(
     else {
         return ModelCallBinding::Unavailable;
     };
+    let visible_receiver_type_id = selected.visible_receiver_type_id;
+    if selected_descriptor.is_some_and(|descriptor| descriptor.hidden_owner_record_id.is_some())
+        && visible_receiver_type_id.is_none()
+    {
+        return ModelCallBinding::Unavailable;
+    }
     let mut matched = selected.matched;
     let mut model_callable_id = selected.family_id;
     // An overload family that no model certifies complete still answers the
@@ -1258,7 +1392,9 @@ fn model_call_binding_for_external_shape(
     }
     // A known subset of an open family cannot certify invocation form.
     let mut certified_shape = shape.clone();
-    if possible_family {
+    let runtime_slot_layout =
+        matched.disposition == SemanticModelCallableDisposition::RuntimeSlotLayout;
+    if possible_family || runtime_slot_layout {
         certified_shape.fixed_array_invocation = None;
     }
     let shape = &certified_shape;
@@ -1404,7 +1540,11 @@ fn model_call_binding_for_external_shape(
             };
             let receiver_type_id = modeled_key
                 .has_receiver
-                .then(|| symbol.owner_id.clone())
+                .then(|| {
+                    visible_receiver_type_id
+                        .clone()
+                        .or_else(|| symbol.owner_id.clone())
+                })
                 .flatten();
             ModelCallBinding::Unique {
                 python_constructor: false,
@@ -1423,7 +1563,8 @@ fn model_call_binding_for_external_shape(
                 possible_family,
             }
         }
-        SemanticModelCallableDisposition::CompatibleLayout
+        SemanticModelCallableDisposition::RuntimeSlotLayout
+        | SemanticModelCallableDisposition::CompatibleLayout
         | SemanticModelCallableDisposition::Conflict => {
             // Only the same-owner overloads narrowed above reach selection as
             // a conflict.
@@ -1451,13 +1592,122 @@ fn model_call_binding_for_external_shape(
             else {
                 return ModelCallBinding::Conflict;
             };
-            if !selects_by_argument_types {
+            if runtime_slot_layout || !selects_by_argument_types {
+                let (mut layout, formal_layout_id) = if runtime_slot_layout {
+                    (
+                        model_formal_layout(signature, shape),
+                        model_common_layout_id(&model_callable_id, shape.report.arguments.len()),
+                    )
+                } else {
+                    use crate::analyzer::semantic_model::{
+                        SemanticModelArgumentBinding, bind_semantic_model_arguments,
+                    };
+
+                    let unavailable = || ModelCallBinding::ConversionUnavailable {
+                        model_id: None,
+                        pack_id: Some(pack_id.clone()),
+                        reason: ConversionUnknown::SignatureApplicability,
+                        semantic_model_provenance: None,
+                    };
+                    let mut consensus = signature.clone();
+                    let mut ordinals = None;
+                    let mut signatures = Vec::with_capacity(matched.records.len());
+                    for candidate in &matched.records {
+                        let Some(candidate_signature) = candidate.structured_signature() else {
+                            return unavailable();
+                        };
+                        let SemanticModelArgumentBinding::Exact { parameter_ordinals } =
+                            bind_semantic_model_arguments(candidate_signature, &application)
+                        else {
+                            return unavailable();
+                        };
+                        if ordinals
+                            .as_ref()
+                            .is_some_and(|known| *known != parameter_ordinals)
+                        {
+                            return unavailable();
+                        }
+                        ordinals = Some(parameter_ordinals);
+                        assert_eq!(
+                            consensus.parameters.len(),
+                            candidate_signature.parameters.len()
+                        );
+                        for (slot, other) in consensus
+                            .parameters
+                            .iter_mut()
+                            .zip(&candidate_signature.parameters)
+                        {
+                            if slot.name != other.name {
+                                slot.name = None;
+                            }
+                        }
+                        signatures.push(
+                            serde_json::to_vec(candidate_signature)
+                                .expect("model signatures are serializable"),
+                        );
+                    }
+                    // A keyword must also bind through the names we can publish.
+                    if !matches!(bind_semantic_model_arguments(&consensus, &application),
+                    SemanticModelArgumentBinding::Exact { parameter_ordinals } if Some(&parameter_ordinals) == ordinals.as_ref())
+                    {
+                        return unavailable();
+                    }
+                    let layout = model_formal_layout(&consensus, shape);
+                    let slots = crate::analyzer::semantic::call_binding::OrdinaryFormalSlots::of(
+                        &layout, false,
+                    );
+                    let Some((positional_count, named_labels, _)) = application.written() else {
+                        return unavailable();
+                    };
+                    let actual_ordinals = (0..positional_count)
+                        .map(|position| {
+                            slots
+                                .slot_for(None, Some(position), false)
+                                .map(|(index, _)| index)
+                        })
+                        .chain(named_labels.iter().map(|name| {
+                            slots
+                                .slot_for(Some(name), None, false)
+                                .map(|(index, _)| index)
+                        }))
+                        .collect::<Option<Vec<_>>>();
+                    if actual_ordinals != ordinals {
+                        return unavailable();
+                    }
+                    signatures.sort_unstable();
+                    signatures.dedup();
+                    let mut digest =
+                        LengthDelimitedDigest::new(b"bifrost.code_query.model_family_layout.v1");
+                    digest.push(model_callable_id.as_bytes());
+                    for encoded in signatures {
+                        digest.push(&encoded);
+                    }
+                    (layout, digest.finish().to_string())
+                };
                 let receiver_type_id = modeled_key
                     .has_receiver
-                    .then(|| symbol.owner_id.clone())
+                    .then(|| {
+                        visible_receiver_type_id
+                            .clone()
+                            .or_else(|| symbol.owner_id.clone())
+                    })
                     .flatten();
+                let mut runtime_slot_unpassed = false;
+                if runtime_slot_layout {
+                    // A slot proves positional ordinals only. An omitted
+                    // signature may change names, defaults and even the
+                    // existence of any unpassed formal.
+                    let written =
+                        shape.report.arguments.len() + usize::from(receiver_is_first_argument);
+                    runtime_slot_unpassed = layout.slots.len() > written;
+                    layout.slots.truncate(written);
+                    for slot in &mut layout.slots {
+                        slot.names.clear();
+                        slot.default_range = None;
+                    }
+                }
                 return ModelCallBinding::CompatibleLayout {
-                    layout: model_formal_layout(signature, shape),
+                    layout,
                     receiver: model_receiver_binding(
                         modeled_key.has_receiver,
                         receiver_is_first_argument,
@@ -1466,10 +1716,11 @@ fn model_call_binding_for_external_shape(
                     ),
                     key: Box::new(modeled_key),
                     model_callable_id: model_callable_id.clone(),
-                    formal_layout_id: model_signature_id(&model_callable_id, signature),
+                    formal_layout_id,
                     pack_id,
                     receiver_type_id,
                     possible_family,
+                    runtime_slot_unpassed,
                 };
             }
             let candidates = matched
@@ -1508,7 +1759,9 @@ fn model_call_binding_for_external_shape(
                         return ModelCallBinding::Unavailable;
                     };
                     let receiver_type_id = if modeled_key.has_receiver {
-                        selected_symbol.owner_id.clone()
+                        visible_receiver_type_id
+                            .clone()
+                            .or_else(|| selected_symbol.owner_id.clone())
                     } else {
                         None
                     };
@@ -1652,6 +1905,8 @@ fn model_python_constructor_binding(
     let signature = initializer.structured_signature()?;
     let parameter_count = u32::try_from(signature.parameters.len()).ok()?;
     let modeled_key = ModeledProcedureKey {
+        ruby_is_static: None,
+        ruby_workspace_source_path: None,
         language: Language::Python.config_label().to_owned(),
         owner: declaring_class.qualified_name.clone(),
         member: "__init__".to_owned(),
@@ -1745,7 +2000,9 @@ fn python_constructor_initializer(
             std::sync::Arc::clone(class),
         ));
     }
-    if class.provenance.completeness != SemanticModelCompleteness::Complete {
+    if class.provenance.completeness != SemanticModelCompleteness::Complete
+        || !overlay.joined_member_inventory_complete(class)
+    {
         return None;
     }
     let mro = python_constructor_class_mro(overlay, &class.id)?;
@@ -1773,6 +2030,9 @@ fn python_constructor_initializer(
         initializers.sort_by(|left, right| left.id.cmp(&right.id));
         initializers.dedup_by(|left, right| left.id == right.id);
         if initializers.is_empty() {
+            if !overlay.joined_member_inventory_complete(declaring_class) {
+                return None;
+            }
             continue;
         }
         let [initializer] = initializers.as_slice() else {
@@ -2041,20 +2301,26 @@ fn model_provenance_for_source_target(
     else {
         return SourceTargetModelProvenance::Absent;
     };
-    let model_callable_id = overlay.callable_family_id_for_target(SemanticModelCallableKey::new(
-        &key.language,
-        &key.owner,
-        &key.member,
-        key.has_receiver,
-        key.parameter_count,
-    ));
-    let matched = overlay.callable_for_target(SemanticModelCallableKey::new(
-        &key.language,
-        &key.owner,
-        &key.member,
-        key.has_receiver,
-        key.parameter_count,
-    ));
+    let model_callable_id = overlay.callable_family_id_for_target(
+        SemanticModelCallableKey::new(
+            &key.language,
+            &key.owner,
+            &key.member,
+            key.has_receiver,
+            key.parameter_count,
+        )
+        .with_ruby_member_domain(key.ruby_is_static),
+    );
+    let matched = overlay.callable_for_target(
+        SemanticModelCallableKey::new(
+            &key.language,
+            &key.owner,
+            &key.member,
+            key.has_receiver,
+            key.parameter_count,
+        )
+        .with_ruby_member_domain(key.ruby_is_static),
+    );
     let incomplete_provenance = matched
         .records
         .first()
@@ -2063,6 +2329,12 @@ fn model_provenance_for_source_target(
         return match matched.disposition {
             SemanticModelCallableDisposition::Empty => SourceTargetModelProvenance::Absent,
             SemanticModelCallableDisposition::Unique => unreachable!("unique match has a record"),
+            SemanticModelCallableDisposition::RuntimeSlotLayout => {
+                SourceTargetModelProvenance::Incomplete {
+                    model_id: None,
+                    provenance: None,
+                }
+            }
             SemanticModelCallableDisposition::CompatibleLayout => {
                 SourceTargetModelProvenance::Incomplete {
                     model_id: None,
@@ -2179,6 +2451,7 @@ fn unmaterialized_target_has_key(
         && target.member() == key.member
         && target.has_receiver() == key.has_receiver
         && target.arity() == key.parameter_count
+        && target.ruby_is_static == key.ruby_is_static
 }
 
 fn authored_summary_selector_proof(
@@ -2186,14 +2459,24 @@ fn authored_summary_selector_proof(
     key: &ModeledProcedureKey,
 ) -> Option<CallBindingSelectorProof> {
     let active = analyzer.active_semantic_models()?;
-    let matched = active.procedure_summaries_for_member(ProcedureSummaryMemberKey::new(
-        &key.language,
-        &key.owner,
-        &key.member,
-        key.has_receiver,
-        key.parameter_count,
-    ));
-    if matched.disposition != SemanticModelMatchDisposition::Unique {
+    let matched = crate::analyzer::semantic_model::procedure_summaries_with_workspace_domain(
+        analyzer,
+        &active,
+        crate::analyzer::i_analyzer::current_query_cancellation().as_ref(),
+        ProcedureSummaryMemberKey::new(
+            &key.language,
+            &key.owner,
+            &key.member,
+            key.has_receiver,
+            key.parameter_count,
+        )
+        .with_ruby_member_domain(key.ruby_is_static)
+        .with_ruby_workspace_source_path(key.ruby_workspace_source_path.as_deref()),
+    );
+    if matched.applicability
+        != crate::analyzer::semantic_model::ProcedureSummaryApplicability::Complete
+        || matched.disposition != SemanticModelMatchDisposition::Unique
+    {
         return None;
     }
     let selected = matched.records.first()?;
@@ -2253,11 +2536,27 @@ fn resolver_declaration_selector(
     let Some(active) = analyzer.active_semantic_models() else {
         return false;
     };
+    let records = active.all_member_records_with_id(record_id);
+    if let Some(open) = records.open_for_language("rust") {
+        let _cause = crate::analyzer::semantic_model::SemanticModelOverlay::record_open_proof(
+            open,
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolverDeclarationSelectorMember,
+        );
+        return false;
+    }
+    let records = records.rows.collect::<Vec<_>>();
+    let [selected] = records.as_slice() else {
+        return false;
+    };
+    // The member's provider owns the declaration row on the single-provider
+    // path. A joined owner maps that contributor reference through the one
+    // selected authority to its proven representative before reading the raw
+    // fact; an unmapped or conflicted reference fails closed.
     let owners = active.all_type_records_named(&key.owner);
     if let Some(open) = owners.open_for_language("rust") {
         let _cause = crate::analyzer::semantic_model::SemanticModelOverlay::record_open_proof(
             open,
-            "resolver_declaration_selector_owner",
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolverDeclarationSelectorOwner,
         );
         return false;
     }
@@ -2267,28 +2566,58 @@ fn resolver_declaration_selector(
             owner.shard.manifest.semantic_sha256 == pack_digest && owner.record.name == key.owner
         })
         .collect::<Vec<_>>();
-    let [owner] = owners.as_slice() else {
-        return false;
+    let owner_fact = match owners.as_slice() {
+        [owner] => owner.record.clone(),
+        _ => {
+            let Some(overlay) = analyzer.semantic_model_overlay_read().published() else {
+                return false;
+            };
+            let provider = crate::analyzer::semantic_model::overlay::ModelProvider {
+                pack_id: selected.shard.manifest.pack_id.clone(),
+                pack_version: selected.shard.manifest.version.clone(),
+                pack_digest: selected.shard.manifest.semantic_sha256.clone(),
+            };
+            let contributor = crate::analyzer::semantic_model::overlay::ModelSymbolRef {
+                symbol_id: selected.record.owner.clone(),
+                provider,
+            };
+            let selection = active.model_provider_selection();
+            let cancellation = brokk_bifrost_core::CancellationToken::new();
+            let Ok(crate::analyzer::semantic_model::overlay::ModelRefMapping::Mapped(mapped)) =
+                overlay.model_canonical_ref(&contributor, &selection, &cancellation)
+            else {
+                return false;
+            };
+            let Some(symbol) = overlay
+                .symbols_with_id(&mapped.symbol_id)
+                .records
+                .into_iter()
+                .find(|symbol| {
+                    symbol.owner_id.is_none()
+                        && crate::analyzer::semantic_model::overlay::ModelProvider::from(
+                            &symbol.provenance,
+                        ) == mapped.provider
+                })
+            else {
+                return false;
+            };
+            let Some(fact) =
+                brokk_bifrost_analysis::analyzer::semantic_model::overlay::owner_declaration(
+                    &active, &symbol,
+                )
+            else {
+                return false;
+            };
+            fact
+        }
     };
     // Generic inherent impl conditions are not represented by today's pack.
-    if !owner.record.type_parameters.is_empty() {
+    if !owner_fact.type_parameters.is_empty() {
         return false;
     }
-    let records = active.all_member_records_with_id(record_id);
-    if let Some(open) = records.open_for_language("rust") {
-        let _cause = crate::analyzer::semantic_model::SemanticModelOverlay::record_open_proof(
-            open,
-            "resolver_declaration_selector_member",
-        );
-        return false;
-    }
-    let records = records.rows.collect::<Vec<_>>();
-    let [selected] = records.as_slice() else {
-        return false;
-    };
     selected.shard.manifest.semantic_sha256 == pack_digest
         && selected.shard.manifest.language == key.language
-        && selected.record.owner == owner.record.id
+        && selected.record.owner == owner_fact.id
         && selected.record.name == key.member
         && selected.record.implemented_trait.is_none()
         && selected.record.receiver.is_some() == key.has_receiver
@@ -2426,6 +2755,7 @@ mod authored_override_residual_tests {
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: Incompleteness::Content,
@@ -2438,7 +2768,9 @@ mod authored_override_residual_tests {
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: "rust",
-                    message: "call_bindings did not establish complete coverage".into(),
+                    message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                        "call_bindings did not establish complete coverage",
+                    ),
                     exhausted_roots: Vec::new(),
                     withheld_rows_path: None,
                     step_index: None,
@@ -2531,6 +2863,11 @@ mod authored_override_residual_tests {
             }],
             unnamed_boundaries: vec![DispatchBoundaryClass::Unresolved],
             has_unnamed_external_import_boundary: false,
+            has_consulted_import_gap: false,
+            has_receiver_prefix_bound: false,
+            has_operational_stop: false,
+            callee_binding: None,
+            residual_proven_external: false,
         };
         for status in [DispatchStatus::Unknown, DispatchStatus::Unproven] {
             let mut answer = answer(status);
@@ -2548,6 +2885,8 @@ mod authored_override_residual_tests {
                 exact_external_target: None,
                 unmaterialized_target: None,
                 proof: DispatchProof::Proven,
+                override_demoted: false,
+                static_member: false,
                 completeness: DispatchCompleteness::Partial,
                 boundary_kind: Some(DispatchBoundaryClass::External),
                 boundary_reason: None,
@@ -2580,6 +2919,19 @@ fn model_signature_id(
     digest.finish().to_string()
 }
 
+/// Identify the shared binding shape without attributing any signature's
+/// argument or return types to the runtime slot.
+fn model_common_layout_id(model_id: &str, positional_count: usize) -> String {
+    let mut digest = LengthDelimitedDigest::new(b"bifrost.code_query.model_layout.v1");
+    digest.push(model_id.as_bytes());
+    digest.push(
+        &u64::try_from(positional_count)
+            .expect("argument count fits u64")
+            .to_be_bytes(),
+    );
+    digest.finish().to_string()
+}
+
 pub(super) const fn semantic_model_origin_label(origin: SemanticModelOriginKind) -> &'static str {
     match origin {
         SemanticModelOriginKind::WorkspaceSource => "workspace_source",
@@ -2599,11 +2951,23 @@ pub(super) const fn semantic_model_proof_label(proof: SemanticModelProof) -> &'s
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static BINDING_ARGUMENT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_binding_argument_lookups() -> usize {
+    BINDING_ARGUMENT_LOOKUPS.with(|count| count.replace(0))
+}
+
 /// One row of one call site's binding report.
 #[derive(Debug, Clone)]
 pub(super) struct CallBindingValue {
     pub(super) site: CallBindingSiteValue,
     pub(super) index: usize,
+    /// Index in the shape argument table, resolved once for the whole call.
+    pub(super) argument_index: Option<u32>,
 }
 
 impl CallBindingValue {
@@ -2632,8 +2996,8 @@ fn push_refusal_subject(
         diagnostic.related.clear();
         diagnostic.has_non_utf8_refusal = true;
         if let Some(reason) = reason {
-            diagnostic.message.push('\n');
-            diagnostic.message.push_str(&reason);
+            diagnostic.message =
+                brokk_bifrost_core::bounded_prose!("{}\n{reason}", diagnostic.message);
         }
     }
     diagnostics.push(diagnostic);
@@ -2645,6 +3009,7 @@ pub(super) fn call_binding_expansions(
     semantic: Option<&mut SemanticQueryContext<'_>>,
     indexed: &mut IndexedDeclarations,
     bindings: &mut CallBindingCache,
+    selected: Option<&std::sync::Arc<[crate::analyzer::Range]>>,
     occurrence_cache: &mut OccurrenceTraversalCache,
     environment_cache: &mut EnvironmentTraversalCache,
     identity_request: CallBindingIdentityRequest,
@@ -2654,6 +3019,15 @@ pub(super) fn call_binding_expansions(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
     let file = shape.report.outcome.file.clone();
+    let language = crate::analyzer::common::language_for_file(&file);
+    if matches!(
+        language,
+        Language::Python | Language::JavaScript | Language::TypeScript
+    ) {
+        brokk_bifrost_analysis::analyzer::i_analyzer::record_unit_dependency_discovery_read(
+            analyzer, language,
+        );
+    }
     let mut semantic = semantic;
     let program_point_id = identity_request
         .needs_program_point()
@@ -2666,11 +3040,32 @@ pub(super) fn call_binding_expansions(
                 .map(|(_, program_point)| program_point)
         })
         .flatten();
-    let lookup = shape
-        .report
-        .outcome
-        .callee_range
-        .and_then(|range| bindings.resolved_call_target(analyzer, &file, range, cancellation));
+    let lookup = shape.report.outcome.callee_range.and_then(|range| {
+        bindings.resolved_selected_call_target(analyzer, &file, range, selected, cancellation)
+    });
+    // The language resolver may independently certify one declaration and
+    // application even when its inherited dispatch frontier remains open.
+    // Bind that proof without promoting the dispatch answer.
+    let binding_external_dispatch = lookup.as_ref().and_then(|lookup| {
+        if lookup.structure_unavailable || lookup.truncated || lookup.unproven_link_unit {
+            return None;
+        }
+        let proof = lookup.binding_external_call.as_ref()?;
+        let identity = lookup.external_callee_identity.as_ref()?;
+        if proof.canonical_callee() != format!("{}.{}", identity.owner_fqn(), identity.member()) {
+            return None;
+        }
+        Some(crate::analyzer::usages::call_relations::ResolverOwnedExternalCallDispatch {
+            implicit_receiver: proof.implicit_receiver,
+            identity: identity.clone(),
+            parameter_count: proof.parameter_count(),
+            has_receiver: proof.has_receiver(),
+            receiver_is_first_argument: proof.call_application()
+                == crate::analyzer::usages::get_definition::CallApplicationKind::ExtensionArgument,
+            selected_external_descriptor: proof.external_member_identity().cloned(),
+            type_argument_bindings: proof.type_argument_bindings.clone(),
+        })
+    });
     let fixed_source = lookup.as_ref().and_then(|lookup| {
         (lookup.outcome.status == DefinitionLookupStatus::Resolved
             && !lookup.structure_unavailable
@@ -2691,7 +3086,7 @@ pub(super) fn call_binding_expansions(
             .flatten()
     });
     let shape = &certified_shape;
-    let resolved = resolve_call_target(analyzer, shape, bindings, cancellation);
+    let resolved = resolve_call_target(analyzer, shape, bindings, selected, cancellation);
     let mut native_resolution_gap = None;
     let mut incomplete_callee_diagnostics = None;
     let mut native_selected = false;
@@ -2867,13 +3262,42 @@ pub(super) fn call_binding_expansions(
         signature_id = None;
         source_target = None;
     }
+    // A static member selected through its type has no dynamic receiver
+    // dispatch: subclasses cannot replace the body `Owner.member` names.
+    // The resolver's open-receiver evidence and the resulting incomplete
+    // callee lookup therefore cannot weaken an otherwise exact dispatch
+    // answer for this target. Rotate the policy-substrate lever when this
+    // projection changes for unchanged inputs.
+    let python_js_ts = matches!(
+        crate::analyzer::common::language_for_file(&file),
+        Language::Python | Language::JavaScript | Language::TypeScript
+    );
+    let dispatch_target_is_static = python_js_ts
+        && source_target.is_some()
+        && dispatch_answer.as_ref().is_some_and(|answer| {
+            !answer.arms.is_empty() && answer.arms.iter().all(|arm| arm.static_member)
+        });
+    // Python lowering records the static property on the declaration, not on
+    // the semantic procedure, so its call binding reads the target's own
+    // modifier metadata. Only Python pays that read.
+    let python_target_is_static = crate::analyzer::common::language_for_file(&file)
+        == Language::Python
+        && source_target.as_ref().is_some_and(|target| {
+            let entries = analyzer.signature_metadata(target);
+            !entries.is_empty()
+                && entries.iter().all(|metadata| {
+                    metadata.callable_modifiers_recorded() && metadata.callable_is_static()
+                })
+        });
+    let selected_target_is_static = dispatch_target_is_static || python_target_is_static;
     // An exact macro-derived call whose resolver-owned external dispatch
     // proves one target is decided by that proof, not by the generic callee
     // lookup. The lookup may still be Incomplete for the same call; its
     // diagnostics stay attached below as information and no longer withhold
     // the proven binding. Every other shape keeps the Incomplete gate.
-    let incomplete_lookup_withholds_binding =
-        incomplete_callee_diagnostics.is_some() && resolver_owned_external_dispatch.is_none();
+    let incomplete_lookup_withholds_binding = incomplete_callee_diagnostics.is_some()
+        && resolver_owned_external_dispatch.is_none()
+        && binding_external_dispatch.is_none();
     let has_semantic = dispatch_answer.is_some();
     let mut dispatch =
         dispatch_answer
@@ -2885,7 +3309,7 @@ pub(super) fn call_binding_expansions(
                 // keeps the result incomplete.
                 CallBindingDispatch::from_answer(answer, source_target.as_ref(), None, None)
             });
-    if incomplete_callee_diagnostics.is_some() {
+    if incomplete_callee_diagnostics.is_some() && !selected_target_is_static {
         dispatch.keep_open_for_receiver_evidence();
     }
     let receiver_assessment = if crate::analyzer::common::language_for_file(&file)
@@ -2963,6 +3387,7 @@ pub(super) fn call_binding_expansions(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                     incompleteness: Incompleteness::Content,
@@ -2972,7 +3397,7 @@ pub(super) fn call_binding_expansions(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: crate::analyzer::common::language_for_file(&file).config_label(),
-                    message: "call_bindings found incomplete or conflicting semantic-model provenance for an exact source target".to_owned(),
+                    message: brokk_bifrost_core::bounded_output::BoundedProse::fixed("call_bindings found incomplete or conflicting semantic-model provenance for an exact source target"),
                 exhausted_roots: Vec::new(),
                     withheld_rows_path: None,
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
@@ -3081,8 +3506,14 @@ pub(super) fn call_binding_expansions(
                 .unwrap_or(ModelCallBinding::Unavailable),
         )
     } else {
-        external_model_arm
-            .map(|arm| model_call_binding(analyzer, arm, shape, bindings))
+        binding_external_dispatch
+            .as_ref()
+            .map(|target| {
+                model_call_binding_for_external_dispatch(analyzer, target, shape, bindings)
+            })
+            .or_else(|| {
+                external_model_arm.map(|arm| model_call_binding(analyzer, arm, shape, bindings))
+            })
             .or_else(|| {
                 resolver_owned_external_dispatch.as_ref().map(|target| {
                     model_call_binding_for_external_dispatch(analyzer, target, shape, bindings)
@@ -3094,7 +3525,8 @@ pub(super) fn call_binding_expansions(
         && (!native_selected
             || native_external_model_arm
             || receiver_proof_model
-            || resolver_owned_external_dispatch.is_some())
+            || resolver_owned_external_dispatch.is_some()
+            || binding_external_dispatch.is_some())
         && let Some(model_binding) = resolved_model_call_binding
     {
         match model_binding {
@@ -3205,6 +3637,7 @@ pub(super) fn call_binding_expansions(
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: Incompleteness::Content,
@@ -3214,7 +3647,7 @@ pub(super) fn call_binding_expansions(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: crate::analyzer::common::language_for_file(&file).config_label(),
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "call_bindings model signature conversion is unavailable: {reason:?}"
                     ),
                     exhausted_roots: Vec::new(),
@@ -3234,9 +3667,17 @@ pub(super) fn call_binding_expansions(
                 pack_id: resolved_pack_id,
                 receiver_type_id: resolved_receiver_type_id,
                 possible_family,
+                runtime_slot_unpassed,
             } => {
                 if possible_family {
                     diagnostics.push(possible_family_binding_diagnostic(&file));
+                }
+                if runtime_slot_unpassed {
+                    let mut diagnostic = possible_family_binding_diagnostic(&file);
+                    diagnostic.message = brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                        "call_bindings runtime slot does not certify unpassed formals or defaults",
+                    );
+                    diagnostics.push(diagnostic);
                 }
                 model_static_selector_proven = dispatch_answer
                     .as_ref()
@@ -3270,6 +3711,7 @@ pub(super) fn call_binding_expansions(
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
+                    undecided_call_sites: Default::default(),
                     call_relation_facts: None,
                     uses_omissions: Vec::new(),
                     incompleteness: Incompleteness::Content,
@@ -3279,7 +3721,7 @@ pub(super) fn call_binding_expansions(
                     impact: CodeQueryDiagnosticImpact::Incomplete,
                     branch: Vec::new(),
                     language: crate::analyzer::common::language_for_file(&file).config_label(),
-                    message: format!(
+                    message: brokk_bifrost_core::bounded_prose!(
                         "call_bindings semantic model callable is incomplete: {reason:?}"
                     ),
                     exhausted_roots: Vec::new(),
@@ -3444,13 +3886,12 @@ pub(super) fn call_binding_expansions(
                 semantic_target_id = None;
             }
             ([], 0) => {
-                terminal = Some(
-                    "call_bindings semantic model callable is incomplete: ApplicationMismatch"
-                        .to_owned(),
-                )
+                terminal = Some(brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "call_bindings semantic model callable is incomplete: ApplicationMismatch",
+                ))
             }
             _ => {
-                terminal = Some(format!(
+                terminal = Some(brokk_bifrost_core::bounded_prose!(
                     "call_bindings model signature conversion is unavailable: {}",
                     match family.outcome {
                         Some(NativeInvocationOutcome::Ambiguous) => "AmbiguousBinding",
@@ -3471,6 +3912,7 @@ pub(super) fn call_binding_expansions(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: Incompleteness::Content,
@@ -3502,6 +3944,7 @@ pub(super) fn call_binding_expansions(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: Incompleteness::Content,
@@ -3511,7 +3954,9 @@ pub(super) fn call_binding_expansions(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: crate::analyzer::common::language_for_file(&file).config_label(),
-                message: "call_bindings native invocation has open content evidence".to_owned(),
+                message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "call_bindings native invocation has open content evidence",
+                ),
                 exhausted_roots: Vec::new(),
                 withheld_rows_path: None,
                 step_index: None,
@@ -3608,7 +4053,7 @@ pub(super) fn call_binding_expansions(
                 // constructor proof already checked the class's complete
                 // initializer and surface; do not let open type-flow evidence
                 // for the module qualifier erase that independent proof.
-                if !python_constructor_selector_proven {
+                if !python_constructor_selector_proven && !selected_target_is_static {
                     dispatch.keep_open_for_receiver_evidence();
                 }
             }
@@ -3648,7 +4093,7 @@ pub(super) fn call_binding_expansions(
                     if semantic_target_id.is_none() && target_ids.len() == 1 {
                         semantic_target_id = target_ids.first().cloned();
                     }
-                } else {
+                } else if !selected_target_is_static {
                     dispatch.keep_open_for_receiver_evidence();
                 }
             }
@@ -3702,6 +4147,7 @@ pub(super) fn call_binding_expansions(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
             incompleteness: original_gap.incompleteness(),
@@ -3725,6 +4171,7 @@ pub(super) fn call_binding_expansions(
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
             call_relation_facts: None,
             uses_omissions: Vec::new(),
             incompleteness: original_reasons.incompleteness(),
@@ -3843,6 +4290,10 @@ pub(super) fn call_binding_expansions(
     // Conversion proof is independent of exact argument mapping. Its typed
     // uncertainty travels on the conversion field and is charged only when a
     // consumer reads that field, not when a policy selects the binding itself.
+    report.enclosing_callable = dispatch_answer
+        .as_ref()
+        .and_then(|answer| answer.enclosing_callable())
+        .map(Arc::from);
     let report = Arc::new(report);
     // Publish the resolved member owner only for a call whose typed binder did
     // not classify the qualifier as a scope. An unestablished receiver may
@@ -3913,6 +4364,9 @@ pub(super) fn call_binding_expansions(
     } else {
         dispatch_incompleteness
     };
+    let enclosing_callable = dispatch_answer
+        .as_ref()
+        .and_then(|answer| answer.enclosing_callable());
     if has_semantic && (!binding_is_complete || !selector.exact) && !diagnostic_terminal_decided {
         // Keep the old reason message as the diagnostic identity. Per-site facts
         // travel in the existing source evidence and are bounded by the policy
@@ -3935,57 +4389,94 @@ pub(super) fn call_binding_expansions(
             start_byte: shape.report.outcome.range.start_byte,
             end_byte: shape.report.outcome.range.end_byte,
         };
+        let binding_reasons = report.rows.iter().map(|row| row.reason).collect::<Vec<_>>();
+        let dispatch_reasons = dispatch_answer
+            .as_ref()
+            .map(|answer| &answer.coverage_reasons);
+        let receiver_reasons = dispatch_answer.as_ref().map(|answer| {
+            answer
+                .call_contexts
+                .iter()
+                .map(|context| &context.member_receiver_preparation)
+                .collect::<Vec<_>>()
+        });
+        let reason_items =
+            binding_reasons
+                .iter()
+                .map(|item| RefusalReasonItem {
+                    label: "binding",
+                    value: item,
+                })
+                .chain(
+                    dispatch_reasons
+                        .into_iter()
+                        .flatten()
+                        .map(|item| RefusalReasonItem {
+                            label: "dispatch",
+                            value: item,
+                        }),
+                )
+                .chain(receiver_reasons.as_ref().into_iter().flatten().map(|item| {
+                    RefusalReasonItem {
+                        label: "receiver",
+                        value: item,
+                    }
+                }))
+                .collect::<Vec<_>>();
         let refusal_subjects = vec![CodeQueryRelatedSource {
             source: refusal_source.clone(),
-            label: format!(
-                "call-binding refusal: binding={:?}; dispatch={:?}; receiver={:?}",
-                report.rows.iter().map(|row| row.reason).collect::<Vec<_>>(),
-                dispatch_answer
-                    .as_ref()
-                    .map(|answer| &answer.coverage_reasons),
-                dispatch_answer.as_ref().map(|answer| answer
-                    .call_contexts
-                    .iter()
-                    .map(|context| &context.member_receiver_preparation)
-                    .collect::<Vec<_>>()),
-            ),
+            label: brokk_bifrost_core::bounded_output::bounded_diagnostic_items_reserving(
+                REFUSAL_BASE_RESERVE,
+                format_args!("call-binding refusal: binding={binding_reasons:?}; dispatch={dispatch_reasons:?}; receiver={receiver_reasons:?}"),
+                format_args!("call-binding refusal: detail_kind=BindingDispatchReceiver"),
+                reason_items.iter(),
+            ).into_string(),
         }];
         if has_semantic && !binding_is_complete && !diagnostic_terminal_decided {
             push_refusal_subject(
                 super::QueryExecutionState::diagnostic(
                     analyzer,
-                    CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                        origin_paths: DiagnosticOriginPaths::single_file(&file),
-                        ambiguity_sites: Vec::new(),
-                        has_non_utf8_refusal: false,
-                        refusal_sites: if refusal_subject_limit.is_some() {
-                            std::collections::BTreeSet::from([shape.report.outcome.site_id.clone()])
-                        } else {
-                            Default::default()
+                    CodeQueryDiagnostic::new_with_gap_callable(
+                        CodeQueryDiagnostic {
+                            origin_paths: DiagnosticOriginPaths::single_file(&file),
+                            ambiguity_sites: Vec::new(),
+                            has_non_utf8_refusal: false,
+                            refusal_sites: if refusal_subject_limit.is_some() {
+                                std::collections::BTreeSet::from([shape
+                                    .report
+                                    .outcome
+                                    .site_id
+                                    .clone()])
+                            } else {
+                                Default::default()
+                            },
+                            undecided_call_sites: Default::default(),
+                            call_relation_facts: None,
+                            uses_omissions: Vec::new(),
+                            incompleteness: binding_incompleteness,
+                            related: refusal_subjects.clone(),
+                            source: Some(refusal_source.clone()),
+                            code: CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                            impact: CodeQueryDiagnosticImpact::Incomplete,
+                            branch: Vec::new(),
+                            language: crate::analyzer::common::language_for_file(&file)
+                                .config_label(),
+                            message: brokk_bifrost_core::bounded_prose!(
+                                "call_bindings did not establish complete actual-to-formal coverage (dispatch outcome={}, coverage={}, target_count={}, binding coverage={})",
+                                dispatch.status.label(),
+                                dispatch.coverage_status.label(),
+                                dispatch.target_count,
+                                report.coverage.label(),
+                            ),
+                            exhausted_roots: Vec::new(),
+                            withheld_rows_path: None,
+                            step_index: None,
+                            step_op: None,
+                            no_rows_reason: None,
+                            cause_codes: Vec::new(),
                         },
-                        call_relation_facts: None,
-                        uses_omissions: Vec::new(),
-                        incompleteness: binding_incompleteness,
-                        related: refusal_subjects.clone(),
-                        source: Some(refusal_source.clone()),
-                        code: CodeQueryDiagnosticCode::SemanticAnalysisPartial,
-                        impact: CodeQueryDiagnosticImpact::Incomplete,
-                        branch: Vec::new(),
-                        language: crate::analyzer::common::language_for_file(&file).config_label(),
-                        message: format!(
-                            "call_bindings did not establish complete actual-to-formal coverage (dispatch outcome={}, coverage={}, target_count={}, binding coverage={})",
-                            dispatch.status.label(),
-                            dispatch.coverage_status.label(),
-                            dispatch.target_count,
-                            report.coverage.label(),
-                        ),
-                        exhausted_roots: Vec::new(),
-                        withheld_rows_path: None,
-                        step_index: None,
-                        step_op: None,
-                        no_rows_reason: None,
-                        cause_codes: Vec::new(),
-                    }),
+                        enclosing_callable.clone(),
+                    ),
                     binding_incompleteness.execution_cause(),
                 ),
                 refusal_subject_limit,
@@ -3993,46 +4484,65 @@ pub(super) fn call_binding_expansions(
                 diagnostics,
             );
         } else if has_semantic && !selector.exact && !diagnostic_terminal_decided {
+            // The binding is complete, but the independent dynamic dispatch
+            // proof is open. Keep this provenance before diagnostics merge.
+            let dispatch_proof = ((source_target.is_some() || semantic_target_id.is_some())
+                && formal_layout_id.is_some()
+                && native_resolution_gap.is_none()
+                && binding_incompleteness == Incompleteness::Content)
+                .then(GapCapture::dispatch_diagnostic_proof);
             push_refusal_subject(
                 super::QueryExecutionState::diagnostic(
                     analyzer,
-                    CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                        origin_paths: DiagnosticOriginPaths::single_file(&file),
-                        ambiguity_sites: Vec::new(),
-                        has_non_utf8_refusal: false,
-                        refusal_sites: if refusal_subject_limit.is_some() {
-                            std::collections::BTreeSet::from([shape.report.outcome.site_id.clone()])
-                        } else {
-                            Default::default()
+                    CodeQueryDiagnostic::new_with_gap_callable(
+                        CodeQueryDiagnostic {
+                            origin_paths: DiagnosticOriginPaths::single_file(&file),
+                            ambiguity_sites: Vec::new(),
+                            has_non_utf8_refusal: false,
+                            refusal_sites: if refusal_subject_limit.is_some() {
+                                std::collections::BTreeSet::from([shape
+                                    .report
+                                    .outcome
+                                    .site_id
+                                    .clone()])
+                            } else {
+                                Default::default()
+                            },
+                            undecided_call_sites: Default::default(),
+                            call_relation_facts: None,
+                            uses_omissions: Vec::new(),
+                            incompleteness: binding_incompleteness,
+                            related: refusal_subjects.clone(),
+                            source: Some(refusal_source.clone()),
+                            code: CodeQueryDiagnosticCode::CallBindingDispatchPartial,
+                            impact: CodeQueryDiagnosticImpact::Incomplete,
+                            branch: Vec::new(),
+                            language: crate::analyzer::common::language_for_file(&file)
+                                .config_label(),
+                            message: brokk_bifrost_core::bounded_prose!(
+                                "call_bindings established an exact declared target and actual-to-formal mapping, but exact selector proof remains unavailable (dispatch outcome={}, coverage={}, target_count={})",
+                                dispatch.status.label(),
+                                dispatch.coverage_status.label(),
+                                dispatch.target_count,
+                            ),
+                            exhausted_roots: Vec::new(),
+                            withheld_rows_path: None,
+                            step_index: None,
+                            step_op: None,
+                            no_rows_reason: None,
+                            cause_codes: Vec::new(),
                         },
-                        call_relation_facts: None,
-                        uses_omissions: Vec::new(),
-                        incompleteness: binding_incompleteness,
-                        related: refusal_subjects.clone(),
-                        source: Some(refusal_source.clone()),
-                        code: CodeQueryDiagnosticCode::CallBindingDispatchPartial,
-                        impact: CodeQueryDiagnosticImpact::Incomplete,
-                        branch: Vec::new(),
-                        language: crate::analyzer::common::language_for_file(&file).config_label(),
-                        message: format!(
-                            "call_bindings established an exact declared target and actual-to-formal mapping, but exact selector proof remains unavailable (dispatch outcome={}, coverage={}, target_count={})",
-                            dispatch.status.label(),
-                            dispatch.coverage_status.label(),
-                            dispatch.target_count,
-                        ),
-                        exhausted_roots: Vec::new(),
-                        withheld_rows_path: None,
-                        step_index: None,
-                        step_op: None,
-                        no_rows_reason: None,
-                        cause_codes: Vec::new(),
-                    }),
+                        enclosing_callable.clone(),
+                    ),
                     binding_incompleteness.execution_cause(),
                 ),
                 refusal_subject_limit,
                 file.rel_path().to_str().is_some(),
                 diagnostics,
             );
+            if let Some(proof) = &dispatch_proof {
+                proof.retained();
+            }
         }
     }
     let site = CallBindingSiteValue {
@@ -4110,10 +4620,34 @@ pub(super) fn call_binding_expansions(
     sites
         .into_iter()
         .flat_map(|site| {
+            #[cfg(test)]
+            BINDING_ARGUMENT_LOOKUPS.with(|count| count.set(count.get() + 1));
+            let arguments: HashMap<_, _> = site
+                .shape
+                .report
+                .arguments
+                .iter()
+                .enumerate()
+                .map(|(index, argument)| (argument.id.as_str(), index))
+                .collect();
+            let indices: Vec<_> = site
+                .report
+                .rows
+                .iter()
+                .map(|row| {
+                    row.argument_id.as_deref().map(|id| {
+                        let ordinal = *arguments
+                            .get(id)
+                            .expect("a binding names an argument of its own shape");
+                        u32::try_from(ordinal).expect("shape argument ordinals fit in u32")
+                    })
+                })
+                .collect();
             (0..site.report.rows.len()).map(move |index| {
                 pipeline_expansion(PipelineValue::CallBinding(Box::new(CallBindingValue {
                     site: site.clone(),
                     index,
+                    argument_index: indices[index],
                 })))
             })
         })
@@ -4209,22 +4743,23 @@ fn resolve_call_target(
     analyzer: &dyn IAnalyzer,
     shape: &CallShapeValue,
     bindings: &mut CallBindingCache,
+    selected: Option<&std::sync::Arc<[crate::analyzer::Range]>>,
     cancellation: Option<&CancellationToken>,
 ) -> ResolvedCallTarget {
     let outcome = &shape.report.outcome;
     let Some(callee_range) = outcome.callee_range else {
         return ResolvedCallTarget::Unresolved;
     };
-    let Some(mut lookup) =
-        bindings.resolved_call_target(analyzer, &outcome.file, callee_range, cancellation)
-    else {
+    let Some(mut lookup) = bindings.resolved_selected_call_target(
+        analyzer,
+        &outcome.file,
+        callee_range,
+        selected,
+        cancellation,
+    ) else {
         return ResolvedCallTarget::Unresolved;
     };
-    let native_selected = matches!(
-        lookup.authority,
-        DefinitionResolutionAuthority::NativeJavaSelected
-            | DefinitionResolutionAuthority::NativeGoSelected
-    );
+    let native_selected = lookup.authority.is_native_selected();
     let status = lookup.outcome.status;
     let native_incomplete = lookup.unique_incomplete_native_source_candidate().is_some();
     let mut incomplete_lookup = (status == DefinitionLookupStatus::Incomplete || native_incomplete)

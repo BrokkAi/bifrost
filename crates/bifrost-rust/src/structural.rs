@@ -1,5 +1,646 @@
 //! Rust structural spec for `query_code`.
 
+#[cfg(test)]
+#[test]
+fn callee_provenance_admission_covers_aliases_and_nested_bounds() {
+    use brokk_bifrost_core::analyzer::structural::admission::{StructuralAdmission, vec_bytes};
+    use brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop;
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct Budget {
+        live: usize,
+        peak: usize,
+        limit: usize,
+    }
+    impl StructuralAdmission for Budget {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.limit.saturating_sub(self.live) {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.limit,
+                });
+            }
+            self.live += bytes;
+            self.peak = self.peak.max(self.live);
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+    let source = "fn f<F: std::ops::Fn(i32) + Send>(f: F) { let a = f; let b = a; b(1); }";
+    let tree = parse_rust_tree_for_test(source).expect("valid Rust syntax");
+    assert!(!tree.root_node().has_error());
+    let mut call = None;
+    brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(tree.root_node(), true, |node| {
+        if node.kind() == "call_expression" {
+            call = Some(node);
+        }
+        brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+    });
+    let call = call.expect("call expression");
+    let mut budget = Budget {
+        live: 0,
+        peak: 0,
+        limit: usize::MAX,
+    };
+    let fact = RUST_STRUCTURAL_SPEC
+        .callee_provenance(call, source, &mut |_| Ok(()), Some(&mut budget))
+        .expect("admitted provenance")
+        .expect("Rust provenance");
+    assert_eq!(fact.bounds, ["std::ops::Fn", "Send"]);
+    let retained = vec_bytes::<String>(fact.bounds.capacity()).unwrap()
+        + fact
+            .bounds
+            .iter()
+            .map(|path| vec_bytes::<u8>(path.capacity()).unwrap())
+            .sum::<usize>();
+    assert_eq!(budget.live, retained);
+    let peak = budget.peak;
+    drop(fact);
+    budget.release(retained);
+    for limit in [0, peak - 1] {
+        budget.limit = limit;
+        assert!(matches!(
+            RUST_STRUCTURAL_SPEC.callee_provenance(
+                call,
+                source,
+                &mut |_| Ok(()),
+                Some(&mut budget)
+            ),
+            Err(StructuralFactCollectorStop::Memory(_))
+        ));
+        assert_eq!(budget.live, 0);
+    }
+    assert!(matches!(
+        RUST_STRUCTURAL_SPEC.callee_provenance(
+            call,
+            source,
+            &mut |_| Err(StructuralFactCollectorStop::Cancelled),
+            Some(&mut budget)
+        ),
+        Err(StructuralFactCollectorStop::Cancelled)
+    ));
+    assert_eq!(budget.live, 0);
+    budget.limit = 0;
+    assert!(matches!(
+        RUST_STRUCTURAL_SPEC.call_site_context_limited_with_admission(tree.root_node(), source, usize::MAX, None, Some(&mut budget)),
+        Err(brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop::Memory(_))
+    ));
+    let cancelled = brokk_bifrost_core::CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        RUST_STRUCTURAL_SPEC.call_site_context_limited_with_admission(tree.root_node(), source, usize::MAX, Some(&cancelled), Some(&mut budget)),
+        Err(brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop::Cancelled)
+    ));
+    assert_eq!(budget.live, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn canonical_context_reservation_releases_on_refusal() {
+    use brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission;
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct Budget {
+        live: usize,
+        peak: usize,
+        limit: usize,
+    }
+    impl StructuralAdmission for Budget {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.limit.saturating_sub(self.live) {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.limit,
+                });
+            }
+            self.live += bytes;
+            self.peak = self.peak.max(self.live);
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+    let source = "fn f(v: i32) { match v { x | x => x.abs() } }";
+    let tree = parse_rust_tree_for_test(source).expect("valid Rust syntax");
+    let mut budget = Budget {
+        live: 0,
+        peak: 0,
+        limit: usize::MAX,
+    };
+    let context = prepare_rust_call_site_context(tree.root_node(), source, None, Some(&mut budget))
+        .expect("context fits");
+    assert!(budget.live > 0);
+    let peak = budget.peak;
+    drop(context);
+    budget.release(budget.live);
+    budget.limit = peak - 1;
+    assert!(matches!(
+        prepare_rust_call_site_context(tree.root_node(), source, None, Some(&mut budget)),
+        Err(crate::lexical_scope::RustPreparationStop::Memory(_))
+    ));
+    assert_eq!(budget.live, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn literal_decoder_admits_and_releases_string_backing() {
+    use brokk_bifrost_core::analyzer::structural::admission::{StructuralAdmission, vec_bytes};
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct Budget {
+        live: usize,
+        limit: usize,
+    }
+    impl StructuralAdmission for Budget {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.limit.saturating_sub(self.live) {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.limit,
+                });
+            }
+            self.live += bytes;
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+    let source = r##"fn f() { let a = "a\n\u{123}z"; let b = r#"raw"#; }"##;
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(source, None).unwrap();
+    assert!(!tree.root_node().has_error());
+    let mut literals = Vec::new();
+    brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(tree.root_node(), true, |node| {
+        if matches!(node.kind(), "string_literal" | "raw_string_literal") {
+            literals.push(node);
+        }
+        brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+    });
+    assert_eq!(literals.len(), 2);
+    let mut budget = Budget { live: 0, limit: 0 };
+    assert!(
+        RUST_STRUCTURAL_SPEC
+            .try_string_literal_value(literals[0], source, Some(&mut budget))
+            .is_err()
+    );
+    assert_eq!(budget.live, 0);
+    budget.limit = usize::MAX;
+    for (literal, expected) in literals.into_iter().zip(["a\n\u{123}z", "raw"]) {
+        let value = RUST_STRUCTURAL_SPEC
+            .try_string_literal_value(literal, source, Some(&mut budget))
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, expected);
+        let with_ranges =
+            crate::cargo_routes::rust_static_string_literal_with_ranges(literal, source).unwrap();
+        assert_eq!(with_ranges.value, expected);
+        for (decoded, original) in with_ranges.ranges {
+            assert_eq!(&value[decoded], &source[original]);
+        }
+        let bytes = vec_bytes::<u8>(value.capacity()).unwrap();
+        assert_eq!(budget.live, bytes);
+        drop(value);
+        budget.release(bytes);
+        assert_eq!(budget.live, 0);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_forest_propagates_hook_memory_refusal() {
+    use brokk_bifrost_core::analyzer::structural::spec::{
+        EmbeddedSyntaxForest, EmbeddedSyntaxStop, EmbeddedSyntaxTree, StructuralSpec,
+    };
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct RefusingSpec;
+    impl StructuralSpec for RefusingSpec {
+        fn language(&self) -> brokk_bifrost_core::analyzer::Language {
+            brokk_bifrost_core::analyzer::Language::Rust
+        }
+        fn kind_table(&self) -> &'static [(&'static str, NormalizedKind)] {
+            &[]
+        }
+        fn occurrence_role_support(&self) -> &OccurrenceRoleSupport {
+            RUST_STRUCTURAL_SPEC.occurrence_role_support()
+        }
+        fn lexical_environment_support(&self) -> &LexicalEnvironmentSupport {
+            RUST_STRUCTURAL_SPEC.lexical_environment_support()
+        }
+        fn materialization_support(&self) -> &DeclarationMaterializationSupport {
+            RUST_STRUCTURAL_SPEC.materialization_support()
+        }
+        fn reference_edge_support(&self) -> &ReferenceEdgeSupport {
+            RUST_STRUCTURAL_SPEC.reference_edge_support()
+        }
+        fn identity_route_support(&self) -> &IdentityRouteSupport {
+            RUST_STRUCTURAL_SPEC.identity_route_support()
+        }
+        fn extract(&self, _node: Node<'_>, _kind: NormalizedKind, _sink: &mut RoleSink<'_>) {}
+        fn embedded_syntax_kinds(&self) -> &'static [&'static str] {
+            &["source_file"]
+        }
+        fn embedded_syntax(
+            &self,
+            _node: tree_sitter::Node<'_>,
+            _source: &str,
+            _admission: &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+        ) -> Result<Vec<EmbeddedSyntaxTree>, MemoryBudgetExceeded> {
+            Err(MemoryBudgetExceeded {
+                scope: MemoryBudgetScope::Request,
+                attempted_bytes: 5,
+                live_bytes: 3,
+                capacity_bytes: 7,
+            })
+        }
+    }
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse("fn f() {}", None).unwrap();
+    assert!(matches!(
+        EmbeddedSyntaxForest::parse(&RefusingSpec, tree.root_node(), "fn f() {}", 100, None),
+        Err(EmbeddedSyntaxStop::Memory(MemoryBudgetExceeded {
+            attempted_bytes: 5,
+            ..
+        }))
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_forest_records_wrapped_operand_bytes() {
+    use brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxForest;
+    let source = "fn f() { vec![a, b]; }";
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(source, None).unwrap();
+    let forest =
+        EmbeddedSyntaxForest::parse(&RUST_STRUCTURAL_SPEC, tree.root_node(), source, 100, None)
+            .unwrap();
+    assert_eq!(forest.trees().len(), 2);
+    for fragment in forest.trees() {
+        assert_eq!(fragment.wrapped_bytes, "fn __bifrost_frag() { a }".len());
+        assert_eq!(fragment.root().byte_range().len(), 1);
+    }
+
+    let source = "fn f() { println!(\"{value}\"); }";
+    let tree = parser.parse(source, None).unwrap();
+    let forest =
+        EmbeddedSyntaxForest::parse(&RUST_STRUCTURAL_SPEC, tree.root_node(), source, 100, None)
+            .unwrap();
+    let capture = forest
+        .trees()
+        .iter()
+        .find(|fragment| &source[fragment.root().byte_range()] == "value")
+        .expect("format capture is present in the forest");
+    assert_eq!(capture.wrapped_bytes, "fn __bifrost_frag() { value }".len());
+}
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#17822: dense macro fragment scratch must be admitted before native parsing"
+)]
+fn embedded_forest_dense_fragment_refuses_scratch_and_succeeds_with_capacity() {
+    use brokk_bifrost_core::analyzer::structural::spec::{
+        EmbeddedSyntaxAdmission, EmbeddedSyntaxForest, EmbeddedSyntaxStop, ForestAdmission,
+    };
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct Limit {
+        live: usize,
+        reject: Option<usize>,
+        hit: bool,
+    }
+    impl EmbeddedSyntaxAdmission for Limit {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if self.reject == Some(bytes) {
+                self.hit = true;
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.live,
+                });
+            }
+            self.live += bytes;
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+    let operand = format!("{}x{}", "(".repeat(128), ")".repeat(128));
+    let source = format!("fn f() {{ vec![{operand}]; }}");
+    let tree = parse_rust_tree_for_test(&source).unwrap();
+    let n = "fn __bifrost_frag() {  }".len() + operand.len();
+    let mut limit = Limit {
+        live: 0,
+        reject: Some(crate::macro_matcher::rust_fragment_scratch_bytes(n)),
+        hit: false,
+    };
+    assert!(matches!(
+        EmbeddedSyntaxForest::parse_with_admission(
+            &RUST_STRUCTURAL_SPEC,
+            tree.root_node(),
+            &source,
+            5000,
+            None,
+            &mut limit
+        ),
+        Err(EmbeddedSyntaxStop::Memory(_))
+    ));
+    assert!(limit.hit);
+    assert_eq!(limit.live, 0);
+    limit.reject = None;
+    {
+        let mut frame = ForestAdmission::new(&mut limit);
+        let forest = EmbeddedSyntaxForest::parse_with_admission(
+            &RUST_STRUCTURAL_SPEC,
+            tree.root_node(),
+            &source,
+            5000,
+            None,
+            &mut frame,
+        )
+        .unwrap();
+        assert!(!forest.trees().is_empty());
+        assert!(
+            forest
+                .trees()
+                .iter()
+                .any(|t| t.root().descendant_count() > 128)
+        );
+        drop(forest);
+    }
+    assert_eq!(limit.live, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_forest_releases_admissions_on_refusal() {
+    use brokk_bifrost_core::analyzer::structural::spec::{
+        EmbeddedSyntaxAdmission, EmbeddedSyntaxForest, EmbeddedSyntaxStop,
+    };
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct Limit {
+        live: usize,
+        successes: usize,
+        capacity: usize,
+    }
+    impl EmbeddedSyntaxAdmission for Limit {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes > self.capacity - self.live {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.capacity,
+                });
+            }
+            self.live += bytes;
+            self.successes += usize::from(bytes != 0);
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+    let source = "fn f() { vec![a, b, c, d]; }";
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(source, None).unwrap();
+    let mut limit = Limit {
+        live: 0,
+        successes: 0,
+        capacity: 512,
+    };
+    assert!(matches!(
+        EmbeddedSyntaxForest::parse_with_admission(
+            &RUST_STRUCTURAL_SPEC,
+            tree.root_node(),
+            source,
+            100,
+            None,
+            &mut limit
+        ),
+        Err(EmbeddedSyntaxStop::Memory(_))
+    ));
+    assert!(limit.successes > 0, "the refusal follows a live allocation");
+    assert_eq!(limit.live, 0, "refusal releases every earlier admission");
+    let cancellation = brokk_bifrost_core::CancellationToken::default();
+    cancellation.cancel();
+    assert!(matches!(
+        EmbeddedSyntaxForest::parse_with_admission(
+            &RUST_STRUCTURAL_SPEC,
+            tree.root_node(),
+            source,
+            100,
+            Some(&cancellation),
+            &mut limit
+        ),
+        Err(EmbeddedSyntaxStop::Cancelled)
+    ));
+    assert_eq!(
+        limit.live, 0,
+        "cancellation releases the traversal admission"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_forest_refuses_later_native_fragment_before_parse_and_unwinds() {
+    use crate::macro_matcher::rust_fragment_retained_bytes;
+    use brokk_bifrost_core::analyzer::structural::spec::{
+        EmbeddedSyntaxAdmission, EmbeddedSyntaxForest, EmbeddedSyntaxStop,
+    };
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct Refuse {
+        live: usize,
+        first: usize,
+        reject: usize,
+        saw_first: bool,
+    }
+    impl EmbeddedSyntaxAdmission for Refuse {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes == self.reject {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.live,
+                });
+            }
+            self.saw_first |= bytes == self.first;
+            self.live += bytes;
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .unwrap();
+    for (source, first, rejected) in [
+        ("fn f() { vec![a, bb]; }", "a", "bb"),
+        ("fn f() { println!(\"{value}\"); }", "\"{value}\"", "value"),
+    ] {
+        let tree = parser.parse(source, None).unwrap();
+        let bytes = |fragment: &str| {
+            rust_fragment_retained_bytes("fn __bifrost_frag() {  }".len() + fragment.len())
+        };
+        let mut admission = Refuse {
+            live: 0,
+            first: bytes(first),
+            reject: bytes(rejected),
+            saw_first: false,
+        };
+        assert!(matches!(
+            EmbeddedSyntaxForest::parse_with_admission(
+                &RUST_STRUCTURAL_SPEC, tree.root_node(), source, 100, None, &mut admission
+            ),
+            Err(EmbeddedSyntaxStop::Memory(error)) if error.attempted_bytes == bytes(rejected)
+        ));
+        assert!(admission.saw_first, "the first fragment was admitted");
+        assert_eq!(
+            admission.live, 0,
+            "refusal releases prior tree and buffer charges"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_forest_refuses_preliminary_list_parse_without_fallback() {
+    use crate::macro_matcher::rust_fragment_retained_bytes;
+    use brokk_bifrost_core::analyzer::structural::spec::{
+        EmbeddedSyntaxAdmission, EmbeddedSyntaxForest, EmbeddedSyntaxStop,
+    };
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct RefuseList {
+        live: usize,
+        reject: usize,
+        attempts: usize,
+    }
+    impl EmbeddedSyntaxAdmission for RefuseList {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if bytes == self.reject {
+                self.attempts += 1;
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.live,
+                });
+            }
+            self.live += bytes;
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .unwrap();
+    for (source, operand) in [
+        ("fn f() { vec![a]; }", "a"),
+        ("fn f() { info!(\"x\"); }", "\"x\""),
+    ] {
+        let tree = parser.parse(source, None).unwrap();
+        let wrapped = format!("fn __bifrost_list() {{ let _ = [{operand}\n]; }}");
+        let mut admission = RefuseList {
+            live: 0,
+            reject: rust_fragment_retained_bytes(wrapped.len()),
+            attempts: 0,
+        };
+        assert!(matches!(
+            EmbeddedSyntaxForest::parse_with_admission(
+                &RUST_STRUCTURAL_SPEC,
+                tree.root_node(),
+                source,
+                100,
+                None,
+                &mut admission
+            ),
+            Err(EmbeddedSyntaxStop::Memory(_))
+        ));
+        assert_eq!(
+            admission.attempts, 1,
+            "memory refusal must not fall back to another parse"
+        );
+        assert_eq!(admission.live, 0);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_forest_refuses_format_parser_scratch_and_releases_prior_charges() {
+    use crate::macro_matcher::rust_fragment_retained_bytes;
+    use brokk_bifrost_core::analyzer::structural::spec::{
+        EmbeddedSyntaxAdmission, EmbeddedSyntaxForest, EmbeddedSyntaxStop, forest_vec_bytes,
+    };
+    use brokk_bifrost_core::execution_memory_budget::{MemoryBudgetExceeded, MemoryBudgetScope};
+    struct RefuseFormat {
+        live: usize,
+        operand: usize,
+        reject: usize,
+        saw_operand: bool,
+    }
+    impl EmbeddedSyntaxAdmission for RefuseFormat {
+        fn reserve(&mut self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
+            if self.saw_operand && bytes == self.reject {
+                return Err(MemoryBudgetExceeded {
+                    scope: MemoryBudgetScope::Request,
+                    attempted_bytes: bytes,
+                    live_bytes: self.live,
+                    capacity_bytes: self.live,
+                });
+            }
+            self.saw_operand |= bytes == self.operand;
+            self.live += bytes;
+            Ok(())
+        }
+        fn release(&mut self, bytes: usize) {
+            self.live -= bytes;
+        }
+    }
+    let source = "fn f() { println!(\"alpha {value}\"); }";
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(source, None).unwrap();
+    let mut admission = RefuseFormat {
+        live: 0,
+        operand: rust_fragment_retained_bytes("fn __bifrost_frag() { \"alpha {value}\" }".len()),
+        reject: forest_vec_bytes::<char>("alpha {value}".chars().count()).unwrap(),
+        saw_operand: false,
+    };
+    assert!(
+        matches!(EmbeddedSyntaxForest::parse_with_admission(&RUST_STRUCTURAL_SPEC, tree.root_node(), source, 100, None, &mut admission), Err(EmbeddedSyntaxStop::Memory(error)) if error.attempted_bytes == admission.reject)
+    );
+    assert!(admission.saw_operand);
+    assert_eq!(admission.live, 0);
+}
+
 use brokk_bifrost_core::analyzer::model::AmbientUseRole;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     CalleeSpineStep, attach_role_with_derived_name, attach_terminal_callee, field_name_in_parent,
@@ -21,11 +662,11 @@ use brokk_bifrost_core::analyzer::structural::materialization::{
     DeclarationMaterializationSupport, NO_MATERIALIZATION_SUPPORT,
 };
 use brokk_bifrost_core::analyzer::structural::occurrences::{
-    OccurrenceRole, OccurrenceRoleSupport,
+    Namespace, OccurrenceRole, OccurrenceRoleSupport,
 };
 use brokk_bifrost_core::analyzer::structural::resolution::{
     BindingActivation, BindingKind, DEEP_LEXICAL_ENVIRONMENT_SUPPORT_WITH_REJECTIONS,
-    HoistingClass, LexicalEnvironmentSupport,
+    HoistingClass, LexicalEnvironmentSupport, ScopeFormation, default_scope_formation,
 };
 use brokk_bifrost_core::analyzer::structural::result_use::{
     CallResultUse, CallResultUseIndex, CallResultUseOpenReason, CallResultUseSite,
@@ -34,7 +675,9 @@ use brokk_bifrost_core::analyzer::structural::result_use::{
 use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, DEEP_IDENTITY_AXES, IdentityRouteSupport, RouteHopKind,
 };
-use brokk_bifrost_core::analyzer::structural::spec::{RoleSink, StructuralSpec};
+use brokk_bifrost_core::analyzer::structural::spec::{
+    LoopChildFrequency, RoleSink, StructuralSpec,
+};
 use brokk_bifrost_core::analyzer::{Language, Range};
 use tree_sitter::Node;
 
@@ -570,6 +1213,33 @@ pub fn rust_method_call_parts(function: Node<'_>) -> Option<(Node<'_>, Node<'_>)
         .map(|receiver| (receiver, member))
 }
 
+/// Whether a named syntax node is not an extra such as a comment.
+pub fn rust_non_extra_node(node: &Node<'_>) -> bool {
+    !node.is_extra()
+}
+
+/// Whether a reference expression spells a raw address rather than a borrow.
+pub fn rust_reference_is_raw(node: Node<'_>) -> bool {
+    (0..node.child_count())
+        .any(|index| node.child(index).is_some_and(|child| child.kind() == "raw"))
+}
+
+/// The written call arguments, excluding extras such as comments. Attributes
+/// can remove an argument, so their presence leaves the arity unknown.
+pub fn rust_call_arguments(arguments: Node<'_>) -> Option<Vec<Node<'_>>> {
+    let mut cursor = arguments.walk();
+    let mut actuals = arguments.named_children(&mut cursor).collect::<Vec<_>>();
+    if actuals
+        .iter()
+        .any(|argument| crate::syntax::outer_attributes(*argument).next().is_some())
+    {
+        None
+    } else {
+        actuals.retain(rust_non_extra_node);
+        Some(actuals)
+    }
+}
+
 fn is_numeric_literal_node(node: Node<'_>) -> bool {
     matches!(node.kind(), "integer_literal" | "float_literal")
 }
@@ -899,9 +1569,18 @@ fn rust_pattern_occurrence_role(
 ) -> Option<OccurrenceRole> {
     Some(match parent_kind {
         "parameter" | "let_declaration" | "let_condition" | "for_expression"
-            if field == Some("pattern") =>
+            if field == Some("pattern") && direct =>
         {
             OccurrenceRole::Binder
+        }
+        // A scoped path in pattern position (`E::Variant`, `Local::A`,
+        // `std::cmp::Ordering::Less`) is a value path. Only a pattern that is
+        // the identifier itself can bind; the terminal segment of a path can
+        // never introduce a binding (#16682).
+        "parameter" | "let_declaration" | "let_condition" | "for_expression"
+            if field == Some("pattern") =>
+        {
+            OccurrenceRole::PatternPosition
         }
         "closure_parameters" | "ref_pattern" | "reference_pattern" | "mut_pattern"
         | "or_pattern" | "tuple_pattern" | "slice_pattern" | "captured_pattern" => {
@@ -914,7 +1593,8 @@ fn rust_pattern_occurrence_role(
         "match_pattern" if field == Some("condition") => OccurrenceRole::ValueReference,
         "match_pattern" if direct => OccurrenceRole::Binder,
         "match_pattern" => OccurrenceRole::PatternPosition,
-        "field_pattern" if field == Some("pattern") => OccurrenceRole::Binder,
+        "field_pattern" if field == Some("pattern") && direct => OccurrenceRole::Binder,
+        "field_pattern" if field == Some("pattern") => OccurrenceRole::PatternPosition,
         "field_pattern" if shorthand => OccurrenceRole::Binder,
         "field_pattern" if field == Some("name") => OccurrenceRole::MemberPosition,
         "tuple_struct_pattern" => match field {
@@ -1124,13 +1804,21 @@ impl<'tree> brokk_bifrost_core::analyzer::structural::spec::StructuralFileHooks<
             (),
             brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop,
         >,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
     ) -> Result<
         Option<CalleeProvenanceFact>,
         brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop,
     > {
-        rust_callee_provenance_with(node, source, charge, &mut |site, charge| {
-            self.scope.local_binding_at(site, charge)
-        })
+        rust_callee_provenance_with(
+            node,
+            source,
+            charge,
+            &mut |site, charge| self.scope.local_binding_at(site, charge),
+            admission,
+            brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop::Memory,
+        )
         .map(Some)
     }
 }
@@ -1139,14 +1827,61 @@ impl<'tree> brokk_bifrost_core::analyzer::structural::spec::StructuralFileHooks<
 // Keep it on the persisted structural node array alongside other call facts:
 // every call-shape read already loads that node, avoiding another join or a
 // query-time reparse. STRUCTURAL_FACTS_VERSION invalidates old array layouts.
+#[cfg(test)]
 fn rust_callee_provenance<E>(
     call: Node<'_>,
     source: &str,
     charge: &mut dyn FnMut(usize) -> Result<(), E>,
 ) -> Result<CalleeProvenanceFact, E> {
-    rust_callee_provenance_with(call, source, charge, &mut |site, charge| {
-        crate::lexical_scope::rust_value_binding_at_bounded(site, source, charge)
-    })
+    rust_callee_provenance_with(
+        call,
+        source,
+        charge,
+        &mut |site, charge| {
+            crate::lexical_scope::rust_value_binding_at_bounded(site, source, charge)
+        },
+        None,
+        |_| unreachable!("unbounded callee admission"),
+    )
+}
+
+struct RustCalleeMemory<'a, E> {
+    frame: Option<brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame<'a>>,
+    error: fn(brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded) -> E,
+}
+
+impl<E> RustCalleeMemory<'_, E> {
+    fn push<T>(&mut self, values: &mut Vec<T>, value: T) -> Result<(), E> {
+        if let Some(frame) = &mut self.frame {
+            brokk_bifrost_core::analyzer::structural::admission::try_push(values, value, frame)
+                .map_err(self.error)
+        } else {
+            values.push(value);
+            Ok(())
+        }
+    }
+
+    fn reserve_string(&mut self, bytes: usize) -> Result<(), E> {
+        if let Some(frame) = &mut self.frame {
+            brokk_bifrost_core::analyzer::structural::admission::reserve_array::<u8>(bytes, frame)
+                .map_err(self.error)?;
+        }
+        Ok(())
+    }
+
+    fn finish(self, fact: &CalleeProvenanceFact) -> Result<(), E> {
+        if let Some(frame) = self.frame {
+            use brokk_bifrost_core::analyzer::structural::admission::vec_bytes;
+            let mut retained = vec_bytes::<String>(fact.bounds.capacity()).map_err(self.error)?;
+            for path in &fact.bounds {
+                retained = retained
+                    .checked_add(vec_bytes::<u8>(path.capacity()).map_err(self.error)?)
+                    .expect("admitted callee bounds fit");
+            }
+            frame.transfer(retained);
+        }
+        Ok(())
+    }
 }
 
 fn rust_callee_provenance_with<'tree, E>(
@@ -1157,6 +1892,30 @@ fn rust_callee_provenance_with<'tree, E>(
         Node<'tree>,
         &mut dyn FnMut(usize) -> Result<(), E>,
     ) -> Result<Option<Node<'tree>>, E>,
+    admission: Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
+    error: fn(brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded) -> E,
+) -> Result<CalleeProvenanceFact, E> {
+    let mut memory = RustCalleeMemory {
+        frame: admission
+            .map(brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame::new),
+        error,
+    };
+    let fact = rust_callee_provenance_in(call, source, charge, lookup, &mut memory)?;
+    memory.finish(&fact)?;
+    Ok(fact)
+}
+
+fn rust_callee_provenance_in<'tree, E>(
+    call: Node<'tree>,
+    source: &str,
+    charge: &mut dyn FnMut(usize) -> Result<(), E>,
+    lookup: &mut impl FnMut(
+        Node<'tree>,
+        &mut dyn FnMut(usize) -> Result<(), E>,
+    ) -> Result<Option<Node<'tree>>, E>,
+    memory: &mut RustCalleeMemory<'_, E>,
 ) -> Result<CalleeProvenanceFact, E> {
     let Some(function) = call.child_by_field_name("function") else {
         return Ok(rust_unknown_callee_provenance());
@@ -1199,19 +1958,21 @@ fn rust_callee_provenance_with<'tree, E>(
             && let Some(value) = binding.child_by_field_name("value")
             && value.kind() != "closure_expression"
         {
-            aliases.push((binding, callee));
+            memory.push(&mut aliases, (binding, callee))?;
             callee = rust_callee_value(value, charge)?;
             continue;
         }
         break Some(binding);
     };
-    let fact = rust_binding_callee_provenance(callee, binding, source, charge)?;
+    let fact = rust_binding_callee_provenance(callee, binding, source, charge, memory)?;
     if fact.provenance == CalleeProvenance::Unknown || aliases.is_empty() {
         return Ok(fact);
     }
     // A write to an alias or to its source can replace the value between the
     // initializer and the call, including from a later loop iteration.
-    aliases.extend(binding.map(|binding| (binding, callee)));
+    if let Some(binding) = binding {
+        memory.push(&mut aliases, (binding, callee))?;
+    }
     for (binding, occurrence) in aliases {
         if rust_binding_may_be_written_with(binding, occurrence, source, charge, lookup)? {
             return Ok(rust_unknown_callee_provenance());
@@ -1301,31 +2062,20 @@ fn rust_binding_may_be_written_with<'tree, E>(
         }
     };
     if !mutable && let Some(pattern) = binding.child_by_field_name("pattern") {
-        let mut patterns = vec![pattern];
-        while let Some(node) = patterns.pop() {
-            charge(1)?;
-            if matches!(node.kind(), "mut_pattern" | "mutable_specifier") {
-                mutable = true;
-                break;
-            }
-            let mut cursor = node.walk();
-            patterns.extend(node.named_children(&mut cursor));
-        }
+        mutable = rust_pattern_contains_bounded(pattern, charge, |node| {
+            matches!(node.kind(), "mut_pattern" | "mutable_specifier")
+        })?;
     }
     if !mutable {
         return Ok(false);
     }
-    let mut stack = Vec::new();
-    if binding.kind() == "let_declaration" {
+    let (root, after_binding) = if binding.kind() == "let_declaration" {
         // A let is in effect from its end to the end of its block.
-        let block = crate::syntax::parent_outside_attributes(binding)
-            .expect("a let declaration has an enclosing block");
-        let mut cursor = block.walk();
-        stack.extend(
-            block
-                .named_children(&mut cursor)
-                .filter(|statement| statement.start_byte() >= binding.end_byte()),
-        );
+        (
+            crate::syntax::parent_outside_attributes(binding)
+                .expect("a let declaration has an enclosing block"),
+            Some(binding.end_byte()),
+        )
     } else if let Some(body) = nearest_ancestor(binding, |kind| {
         matches!(
             kind,
@@ -1334,10 +2084,20 @@ fn rust_binding_may_be_written_with<'tree, E>(
     })
     .and_then(|callable| callable.child_by_field_name("body"))
     {
-        stack.push(body);
-    }
+        (body, None)
+    } else {
+        return Ok(false);
+    };
+    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, try_walk_tree_preorder};
     let name = crate::declarations::rust_node_text(occurrence, source);
-    while let Some(node) = stack.pop() {
+    let mut written = false;
+    try_walk_tree_preorder(root, true, |node| {
+        if node == root && after_binding.is_some() {
+            return Ok(WalkControl::Continue);
+        }
+        if !node.is_named() || after_binding.is_some_and(|start| node.start_byte() < start) {
+            return Ok(WalkControl::SkipChildren);
+        }
         charge(1)?;
         let named_use = match node.kind() {
             "self" => true,
@@ -1353,13 +2113,15 @@ fn rust_binding_may_be_written_with<'tree, E>(
         {
             match lookup(node, charge)? {
                 Some(selected) if selected.id() != binding.id() => {}
-                _ => return Ok(true),
+                _ => {
+                    written = true;
+                    return Ok(WalkControl::Break);
+                }
             }
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    Ok(false)
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(written)
 }
 
 /// Whether a value use may write the binding it names: an assignment target,
@@ -1447,20 +2209,35 @@ fn rust_pattern_borrows_mutably<E>(
     pattern: Node<'_>,
     charge: &mut dyn FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    let mut stack = vec![pattern];
-    while let Some(node) = stack.pop() {
-        charge(1)?;
-        if node.kind() == "ref_pattern"
+    rust_pattern_contains_bounded(pattern, charge, |node| {
+        node.kind() == "ref_pattern"
             && node
                 .named_child(0)
                 .is_some_and(|inner| inner.kind() == "mut_pattern")
-        {
-            return Ok(true);
+    })
+}
+
+/// Scan named pattern nodes in preorder without a heap stack.
+fn rust_pattern_contains_bounded<E>(
+    pattern: Node<'_>,
+    charge: &mut dyn FnMut(usize) -> Result<(), E>,
+    mut predicate: impl FnMut(Node<'_>) -> bool,
+) -> Result<bool, E> {
+    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, try_walk_tree_preorder};
+    let mut found = false;
+    try_walk_tree_preorder(pattern, true, |node| {
+        if node != pattern && !node.is_named() {
+            return Ok(WalkControl::SkipChildren);
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    Ok(false)
+        charge(1)?;
+        if predicate(node) {
+            found = true;
+            Ok(WalkControl::Break)
+        } else {
+            Ok(WalkControl::Continue)
+        }
+    })?;
+    Ok(found)
 }
 
 /// Classify the value binding `callee` selected; `None` is a named item.
@@ -1469,6 +2246,7 @@ fn rust_binding_callee_provenance<E>(
     binding: Option<Node<'_>>,
     source: &str,
     charge: &mut dyn FnMut(usize) -> Result<(), E>,
+    memory: &mut RustCalleeMemory<'_, E>,
 ) -> Result<CalleeProvenanceFact, E> {
     let mut fact = rust_unknown_callee_provenance();
     let Some(binding) = binding else {
@@ -1568,11 +2346,10 @@ fn rust_binding_callee_provenance<E>(
     };
     if matches!(ty.kind(), "dynamic_type" | "abstract_type") {
         if let Some(bounds) = ty.child_by_field_name("trait") {
-            fact.bounds = rust_callee_bound_paths(bounds, source, charge)?;
+            rust_callee_bound_paths(bounds, source, charge, memory, &mut fact.bounds)?;
         }
     } else if ty.kind() == "type_identifier" {
         let type_name = crate::declarations::rust_node_text(ty, source);
-        let mut bound_nodes = Vec::new();
         let mut generic = false;
         if let Some(formals) = callable.child_by_field_name("type_parameters") {
             let mut cursor = formals.walk();
@@ -1585,7 +2362,7 @@ fn rust_binding_callee_provenance<E>(
                 {
                     generic = true;
                     if let Some(bounds) = parameter.child_by_field_name("bounds") {
-                        bound_nodes.push(bounds);
+                        rust_callee_bound_paths(bounds, source, charge, memory, &mut fact.bounds)?;
                     }
                 }
             }
@@ -1605,13 +2382,9 @@ fn rust_binding_callee_provenance<E>(
                             && crate::declarations::rust_node_text(left, source) == type_name
                     }) && let Some(bounds) = predicate.child_by_field_name("bounds")
                     {
-                        bound_nodes.push(bounds);
+                        rust_callee_bound_paths(bounds, source, charge, memory, &mut fact.bounds)?;
                     }
                 }
-            }
-            for bounds in bound_nodes {
-                fact.bounds
-                    .extend(rust_callee_bound_paths(bounds, source, charge)?);
             }
             if !fact.bounds.is_empty() {
                 fact.shape = if fact.bounds.iter().any(|path| {
@@ -1717,36 +2490,61 @@ fn rust_callee_bound_paths<E>(
     bounds: Node<'_>,
     source: &str,
     charge: &mut dyn FnMut(usize) -> Result<(), E>,
-) -> Result<Vec<String>, E> {
-    let mut result = Vec::new();
-    let mut stack = vec![bounds];
-    while let Some(node) = stack.pop() {
+    memory: &mut RustCalleeMemory<'_, E>,
+    result: &mut Vec<String>,
+) -> Result<(), E> {
+    use brokk_bifrost_core::analyzer::tree_walk::{
+        WalkControl, try_walk_named_children_preorder_control,
+    };
+    try_walk_named_children_preorder_control(bounds, |node| {
+        if node != bounds
+            && node.parent().is_some_and(|parent| {
+                parent.kind() == "function_type"
+                    && parent.child_by_field_name("trait") != Some(node)
+            })
+        {
+            return Ok(WalkControl::SkipChildren);
+        }
         charge(1)?;
         match node.kind() {
-            "function_type" => {
-                if let Some(head) = node.child_by_field_name("trait") {
-                    stack.push(head);
-                }
-            }
+            "function_type" => Ok(WalkControl::Continue),
             "type_identifier" | "scoped_type_identifier" | "generic_type" => {
-                if let Some(path) = crate::declarations::rust_nominal_type_path(node, source) {
-                    charge(path.len())?;
-                    result.push(path.join("::"));
+                let mut count = 0usize;
+                let mut bytes = 0usize;
+                let found =
+                    crate::declarations::visit_rust_nominal_type_path(node, source, &mut |part| {
+                        bytes += part.len() + usize::from(count != 0) * 2;
+                        count += 1;
+                        Ok::<_, E>(())
+                    })?;
+                if found {
+                    charge(count)?;
+                    memory.reserve_string(bytes)?;
+                    let mut path = String::with_capacity(bytes);
+                    crate::declarations::visit_rust_nominal_type_path(node, source, &mut |part| {
+                        if !path.is_empty() {
+                            path.push_str("::");
+                        }
+                        path.push_str(part);
+                        Ok::<_, E>(())
+                    })?;
+                    memory.push(result, path)?;
                 }
+                Ok(WalkControl::SkipChildren)
             }
             "trait_bounds"
             | "bounded_type"
             | "higher_ranked_trait_bound"
             | "removed_trait_bound" => {
-                for index in (0..node.named_child_count()).rev() {
+                for _ in 0..node.named_child_count() {
                     charge(1)?;
-                    stack.push(node.named_child(index).expect("indexed bound"));
                 }
+                Ok(WalkControl::Continue)
             }
-            _ => {}
+            _ => Ok(WalkControl::SkipChildren),
         }
-    }
-    Ok(result)
+    })?;
+    Ok(())
 }
 
 // The canonical builder has no query-work stop in its return type. In
@@ -1755,15 +2553,35 @@ fn prepare_rust_call_site_context(
     root: Node<'_>,
     source: &str,
     cancellation: Option<&brokk_bifrost_core::CancellationToken>,
-) -> Result<CallSiteContext, crate::lexical_scope::RustPreparationCancelled> {
+    admission: Option<
+        &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+    >,
+) -> Result<CallSiteContext, crate::lexical_scope::RustPreparationStop> {
     use crate::lexical_scope::{RustCanonicalPatternIndex, RustPatternName, RustPreparationWork};
+    use brokk_bifrost_core::analyzer::structural::admission::AdmissionFrame;
     use brokk_bifrost_core::analyzer::structural::spec::BindingCandidateVerdict;
-    let mut work = RustPreparationWork::new(cancellation);
+    let mut frame = admission.map(AdmissionFrame::new);
+    let mut work = RustPreparationWork::new(
+        cancellation,
+        frame.as_mut().map(|frame| frame as &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission),
+    );
     let index = RustCanonicalPatternIndex::prepare(root, source, &mut work)?;
     let mut verdicts = brokk_bifrost_core::hash::HashMap::default();
-    let mut stack = vec![(root, false, false)];
+    let mut primary_method_calls = brokk_bifrost_core::hash::HashSet::default();
+    let mut stack = Vec::new();
+    work.push(&mut stack, (root, false, false))?;
     while let Some((node, inherited_strict, binder)) = stack.pop() {
         work.charge(1)?;
+        if node.kind() == "call_expression"
+            && node
+                .child_by_field_name("function")
+                .and_then(rust_method_call_parts)
+                .is_some()
+            && !node.has_error()
+            && !node.is_missing()
+        {
+            work.insert_set(&mut primary_method_calls, node.id())?;
+        }
         let shorthand = node.kind() == "shorthand_field_identifier";
         if binder && (inherited_strict || shorthand) {
             let verdict = match index.classify(node) {
@@ -1771,7 +2589,7 @@ fn prepare_rust_call_site_context(
                 RustPatternName::ValueItem => BindingCandidateVerdict::ValueItem,
                 RustPatternName::Unknown => BindingCandidateVerdict::Open,
             };
-            verdicts.insert(node.id(), verdict);
+            work.insert(&mut verdicts, node.id(), verdict)?;
         }
         // This is the same boundary rule as rust_binding_needs_strict_selection,
         // folded once per ancestor rather than walked anew by each binder.
@@ -1800,7 +2618,7 @@ fn prepare_rust_call_site_context(
                         true,
                         child.kind() == "shorthand_field_identifier",
                     ) == Some(OccurrenceRole::Binder);
-                    stack.push((child, child_strict, binder));
+                    work.push(&mut stack, (child, child_strict, binder))?;
                 }
                 if !cursor.goto_next_sibling() {
                     break;
@@ -1809,13 +2627,71 @@ fn prepare_rust_call_site_context(
         }
     }
     work.charge(0)?;
+    if let Some(frame) = frame {
+        use brokk_bifrost_core::allocation_size::hash_table_heap_bytes;
+        let retained = hash_table_heap_bytes(
+            verdicts.capacity(),
+            std::mem::size_of::<(usize, BindingCandidateVerdict)>(),
+        ) + hash_table_heap_bytes(
+            primary_method_calls.capacity(),
+            std::mem::size_of::<usize>(),
+        ) + hash_table_heap_bytes(
+            index.test_scopes.capacity(),
+            std::mem::size_of::<(usize, bool)>(),
+        );
+        frame.transfer(retained);
+    }
     Ok(CallSiteContext::with_binding_candidate_verdicts(verdicts)
-        .with_test_attribute_scopes(index.test_scopes))
+        .with_test_attribute_scopes(index.test_scopes)
+        .with_primary_method_calls(primary_method_calls))
 }
 
 impl StructuralSpec for RustStructuralSpec {
+    fn scope_formation(&self, kind: NormalizedKind) -> ScopeFormation {
+        if kind == NormalizedKind::Module {
+            ScopeFormation::BindingScope
+        } else {
+            default_scope_formation(kind)
+        }
+    }
+
+    fn scope_formation_needs_syntax(&self, kind: NormalizedKind) -> bool {
+        kind == NormalizedKind::Module
+    }
+
+    fn scope_node_opens_scope(&self, node: Node<'_>, kind: NormalizedKind) -> bool {
+        kind != NormalizedKind::Module || node.child_by_field_name("body").is_some()
+    }
+
+    fn scope_stops_binding_lookup(
+        &self,
+        kind: NormalizedKind,
+        _namespace: Option<Namespace>,
+    ) -> bool {
+        kind == NormalizedKind::Module
+    }
+    fn boolean_literal_is_reserved(&self) -> bool {
+        true
+    }
+
+    fn null_literal_is_reserved(&self) -> bool {
+        true
+    }
+
+    fn loop_child_frequency(&self, loop_node: Node<'_>, child: Node<'_>) -> LoopChildFrequency {
+        use LoopChildFrequency::{OncePerEntry, PerIteration, Unknown};
+        let is_field = |field| loop_node.child_by_field_name(field) == Some(child);
+        match loop_node.kind() {
+            "for_expression" if is_field("value") => OncePerEntry,
+            "for_expression" if is_field("pattern") || is_field("body") => PerIteration,
+            "while_expression" if is_field("condition") || is_field("body") => PerIteration,
+            "loop_expression" if is_field("body") => PerIteration,
+            _ => Unknown,
+        }
+    }
+
     fn call_site_context(&self, root: Node<'_>, source: &str) -> CallSiteContext {
-        prepare_rust_call_site_context(root, source, None)
+        prepare_rust_call_site_context(root, source, None, None)
             .expect("canonical Rust preparation without cancellation")
     }
 
@@ -1831,8 +2707,30 @@ impl StructuralSpec for RustStructuralSpec {
     > {
         // The surrounding query collector owns its allowance. Rust syntax
         // preparation is complete and can stop only for cancellation.
-        prepare_rust_call_site_context(root, source, cancellation)
-            .map_err(|crate::lexical_scope::RustPreparationCancelled| brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop::Cancelled)
+        prepare_rust_call_site_context(root, source, cancellation, None)
+            .map_err(|stop| match stop {
+                crate::lexical_scope::RustPreparationStop::Cancelled => brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop::Cancelled,
+                crate::lexical_scope::RustPreparationStop::Memory(error) => brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop::Memory(error),
+            })
+    }
+
+    fn call_site_context_limited_with_admission(
+        &self,
+        root: Node<'_>,
+        source: &str,
+        _max_work_items: usize,
+        cancellation: Option<&brokk_bifrost_core::CancellationToken>,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<
+        CallSiteContext,
+        brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop,
+    > {
+        prepare_rust_call_site_context(root, source, cancellation, admission).map_err(|stop| match stop {
+            crate::lexical_scope::RustPreparationStop::Cancelled => brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop::Cancelled,
+            crate::lexical_scope::RustPreparationStop::Memory(error) => brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop::Memory(error),
+        })
     }
 
     fn supports_unsafe_context(&self) -> bool {
@@ -1865,11 +2763,24 @@ impl StructuralSpec for RustStructuralSpec {
             (),
             brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop,
         >,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
     ) -> Result<
         Option<CalleeProvenanceFact>,
         brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop,
     > {
-        rust_callee_provenance(node, source, charge).map(Some)
+        rust_callee_provenance_with(
+            node,
+            source,
+            charge,
+            &mut |site, charge| {
+                crate::lexical_scope::rust_value_binding_at_bounded(site, source, charge)
+            },
+            admission,
+            brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollectorStop::Memory,
+        )
+        .map(Some)
     }
 
     fn embedded_syntax_kinds(&self) -> &'static [&'static str] {
@@ -1879,46 +2790,142 @@ impl StructuralSpec for RustStructuralSpec {
         &self,
         node: Node<'_>,
         source: &str,
-    ) -> Vec<brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxTree> {
+        admission: &mut dyn brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxAdmission,
+    ) -> Result<
+        Vec<brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxTree>,
+        brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+    > {
         if node.kind() != "token_tree" {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let Some(invocation) = node
             .parent()
             .filter(|parent| parent.kind() == "macro_invocation")
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let Some(operands) = crate::macro_matcher::parse_macro_operands(invocation, source) else {
-            return Vec::new();
+        let Some(operands) =
+            crate::macro_matcher::parse_macro_operands_for_forest(invocation, source, admission)?
+        else {
+            return Ok(Vec::new());
         };
+        let operand_bytes = brokk_bifrost_core::analyzer::structural::spec::forest_vec_bytes::<
+            crate::macro_matcher::ParsedMacroOperand,
+        >(operands.capacity())?;
+        let path = invocation
+            .child_by_field_name("macro")
+            .expect("parsed invocation has a path");
+        let path_capacity = path
+            .descendant_count()
+            .checked_mul(4)
+            .ok_or_else(crate::macro_matcher::fragment_allocation_overflow)?;
+        let path_bytes = brokk_bifrost_core::analyzer::structural::spec::forest_vec_bytes::<
+            Node<'_>,
+        >(path_capacity)?;
+        let argument_bytes = brokk_bifrost_core::analyzer::structural::spec::forest_vec_bytes::<
+            crate::format_args::RustFormatMacroArgument,
+        >(operands.len())?;
+        admission.reserve(argument_bytes)?;
+        let mut possible_name_bytes = 0usize;
+        for operand in &operands {
+            let node = operand.node();
+            if node.kind() == "assignment_expression"
+                && let Some(left) = node.child_by_field_name("left")
+                && left.kind() == "identifier"
+                && node.child_by_field_name("right").is_some()
+            {
+                let bytes = brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+                    left.end_byte() - left.start_byte(),
+                );
+                possible_name_bytes = possible_name_bytes
+                    .checked_add(bytes)
+                    .ok_or_else(crate::macro_matcher::fragment_allocation_overflow)?;
+                admission.reserve(bytes)?;
+            }
+        }
+        admission.reserve(path_bytes)?;
         let arguments =
             crate::format_args::macro_arguments_from_operands(invocation, source, &operands);
-        let named = arguments
+        admission.release(path_bytes);
+        assert_eq!(
+            arguments.capacity(),
+            operands.len(),
+            "argument collection uses its exact iterator length"
+        );
+        let actual_name_bytes = arguments
             .iter()
-            .filter_map(|argument| argument.name.as_deref())
-            .collect::<Vec<_>>();
+            .filter_map(|argument| argument.name.as_ref())
+            .map(|name| brokk_bifrost_core::allocation_size::conservative_heap_bytes(name.len()))
+            .try_fold(0usize, usize::checked_add)
+            .ok_or_else(crate::macro_matcher::fragment_allocation_overflow)?;
+        assert!(actual_name_bytes <= possible_name_bytes);
+        admission.release(possible_name_bytes - actual_name_bytes);
+        assert_eq!(
+            operands.len(),
+            arguments.len(),
+            "each operand has one argument"
+        );
+        let mut named = Vec::new();
+        for argument in &arguments {
+            if let Some(name) = argument.name.as_deref() {
+                brokk_bifrost_core::analyzer::structural::spec::forest_vec_reserve(
+                    &mut named, 1, admission,
+                )?;
+                named.push(name);
+            }
+        }
+        admission.reserve(path_bytes)?;
         let format_index =
             crate::format_args::rust_macro_format_operand(invocation, source, &arguments);
-        let mut captures = format_index
-            .and_then(|index| operands.get(index))
-            .map(|operand| {
-                crate::format_args::rust_format_capture_trees(operand.node(), source, &named)
-            })
-            .unwrap_or_default();
-        let mut trees = operands
-            .into_iter()
-            .zip(arguments)
-            .map(|(operand, argument)| {
+        admission.release(path_bytes);
+        let mut captures = match format_index.and_then(|index| operands.get(index)) {
+            Some(operand) => crate::format_args::rust_format_capture_trees(
+                operand.node(),
+                source,
+                &named,
+                admission,
+            )?,
+            None => Vec::new(),
+        };
+        let named_bytes = brokk_bifrost_core::analyzer::structural::spec::forest_vec_bytes::<&str>(
+            named.capacity(),
+        )?;
+        drop(named);
+        admission.release(named_bytes);
+        let capture_bytes = brokk_bifrost_core::analyzer::structural::spec::forest_vec_bytes::<
+            brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxTree,
+        >(captures.capacity())?;
+        let mut trees = Vec::new();
+        brokk_bifrost_core::analyzer::structural::spec::forest_vec_reserve(
+            &mut trees,
+            operands.len(),
+            admission,
+        )?;
+        for (operand, argument) in operands.into_iter().zip(arguments) {
+            trees.push(
                 brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxTree {
                     anchor: node.id(),
                     range: argument.value_range,
+                    wrapped_bytes: crate::macro_matcher::wrapped_fragment_len(
+                        operand.binding.fragment,
+                        operand.binding.end_byte - operand.binding.start_byte,
+                    ),
                     tree: operand.tree,
-                }
-            })
-            .collect::<Vec<_>>();
+                },
+            );
+        }
+        admission.release(operand_bytes);
+        admission.release(argument_bytes);
+        admission.release(actual_name_bytes);
+        brokk_bifrost_core::analyzer::structural::spec::forest_vec_reserve(
+            &mut trees,
+            captures.len(),
+            admission,
+        )?;
         trees.append(&mut captures);
-        trees
+        drop(captures);
+        admission.release(capture_bytes);
+        Ok(trees)
     }
 
     fn language(&self) -> Language {
@@ -2003,6 +3010,15 @@ impl StructuralSpec for RustStructuralSpec {
         }
     }
 
+    fn string_literal_has_no_str_value(&self, spelling: &str) -> bool {
+        // Recognize only spellings known to have no `str` value. Unknown or
+        // malformed spellings remain incomplete.
+        spelling.starts_with('\'')
+            || ["b'", "b\"", "br\"", "br#", "c\"", "cr\"", "cr#"]
+                .iter()
+                .any(|prefix| spelling.starts_with(prefix))
+    }
+
     fn string_literal_value(&self, node: Node<'_>, source: &str) -> Option<String> {
         match node.kind() {
             "string_literal" | "raw_string_literal" => {
@@ -2016,6 +3032,25 @@ impl StructuralSpec for RustStructuralSpec {
             _ => None,
         }
     }
+    fn try_string_literal_value(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        admission: Option<
+            &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
+        >,
+    ) -> Result<Option<String>, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded>
+    {
+        if !matches!(node.kind(), "string_literal" | "raw_string_literal") || node.has_error() {
+            return Ok(None);
+        }
+        brokk_bifrost_core::analyzer::structural::admission::try_bounded_string(
+            node.end_byte() - node.start_byte(),
+            admission,
+            || self.string_literal_value(node, source),
+        )
+    }
+
     fn extra_emitted_kinds(&self) -> &'static [NormalizedKind] {
         // Refinement and embedded-leaf outputs beyond the grammar kind table.
         &[NormalizedKind::ConcurrentSpawn, NormalizedKind::Method]
@@ -2029,9 +3064,14 @@ impl StructuralSpec for RustStructuralSpec {
         &self,
         node: Node<'_>,
         source: &str,
-        _context: &CallSiteContext,
+        context: &CallSiteContext,
     ) -> Option<CallSiteFacts> {
         if node.kind() == "call_expression" {
+            if context.is_primary_method_call(node.id()) {
+                let mut facts = CallSiteFacts::unrefined();
+                facts.callee_name_fixed_by_method_syntax = true;
+                return Some(facts);
+            }
             let function = node.child_by_field_name("function")?;
             return matches!(
                 call_function_target(function).kind(),
@@ -2709,6 +3749,44 @@ use brokk_bifrost_core::analyzer::source_facts::PrimarySourceFactCollector;
 use brokk_bifrost_core::analyzer::tree_walk::ParentIndex;
 
 #[test]
+fn structural_role_stops_when_occurrence_id_is_unrepresentable() {
+    use brokk_bifrost_core::analyzer::source_facts::{
+        SourceOccurrenceId, SourceOccurrenceProvenance, SourceOccurrenceSink,
+    };
+    use brokk_bifrost_core::analyzer::structural::spec::RoleSinkStop;
+
+    struct FullSourceArena;
+    impl SourceOccurrenceSink for FullSourceArena {
+        fn intern_node(&mut self, _: Node<'_>) -> SourceOccurrenceId {
+            unreachable!("the fallible insertion is used")
+        }
+
+        fn try_intern_node(&mut self, _: Node<'_>) -> Option<SourceOccurrenceId> {
+            None
+        }
+
+        fn intern_subspan_bytes(
+            &mut self,
+            _: usize,
+            _: usize,
+            _: SourceOccurrenceProvenance,
+        ) -> SourceOccurrenceId {
+            unreachable!("no span is inserted")
+        }
+    }
+
+    let source = "fn f() {}";
+    let tree = parse_rust_tree_for_test(source).unwrap();
+    let parents = ParentIndex::new(tree.root_node());
+    let mut facts = FullSourceArena;
+    let mut sink = RoleSink::new(source, &mut facts, 32, None, &parents);
+    sink.role(Role::Element, tree.root_node());
+    let (_, _, roles, _, _, stop) = sink.into_parts();
+    assert!(roles.is_empty());
+    assert_eq!(stop, Some(RoleSinkStop::IndexOverflow));
+}
+
+#[test]
 fn collection_elements_exclude_attributes_and_target_expression_payloads() {
     for source in [
         "fn f() { let values = [#[Marker] first(), second()]; }",
@@ -2800,6 +3878,43 @@ mod binding_activation_tests {
         }
         found.sort_unstable_by_key(|node| node.start_byte());
         found
+    }
+
+    #[test]
+    fn method_name_certificate_requires_primary_valid_method_syntax() {
+        for (expression, expected) in [
+            ("x.m()", true),
+            ("(x).m()", true),
+            ("x.m::<T>()", true),
+            ("x.r#try()", true),
+            ("(x.m)()", false),
+            ("T::m()", false),
+            ("<T as Tr>::m()", false),
+            ("m()", false),
+            ("m::<T>()", false),
+            ("x.m(@)", false),
+        ] {
+            let source = format!("fn f() {{ {expression}; }}");
+            let tree = parse_rust_tree_for_test(&source).unwrap();
+            let root = tree.root_node();
+            let context = RUST_STRUCTURAL_SPEC.call_site_context(root, &source);
+            let call = nodes_of_kind(root, "call_expression")[0];
+            if expression == "x.m(@)" {
+                assert!(call.has_error(), "{}", root.to_sexp());
+            }
+            let certified = RUST_STRUCTURAL_SPEC
+                .call_site_facts(call, &source, &context)
+                .is_some_and(|facts| facts.callee_name_fixed_by_method_syntax);
+            assert_eq!(certified, expected, "{expression}: {}", root.to_sexp());
+            // A separate tree with identical bytes is not the primary tree.
+            let operand = parse_rust_tree_for_test(&source).unwrap();
+            let embedded_call = nodes_of_kind(operand.root_node(), "call_expression")[0];
+            assert!(
+                !RUST_STRUCTURAL_SPEC
+                    .call_site_facts(embedded_call, &source, &context)
+                    .is_some_and(|facts| facts.callee_name_fixed_by_method_syntax)
+            );
+        }
     }
 
     #[test]
@@ -3656,6 +4771,28 @@ mod parameter_tests {
                 expected == OccurrenceRole::Binder
             );
         }
+    }
+
+    #[test]
+    fn golden_method_name_certificate_grammar_boundary() {
+        let source = include_str!("../tests/fixtures/rust-method-name-certificate/source.rs");
+        let parsed = parse_rust_fixture(source);
+        let facts = parsed.source_facts.as_ref().unwrap();
+        let mut rendered = String::new();
+        for node in facts.structural.nodes() {
+            if node.kind.satisfies(NormalizedKind::Call) {
+                let text = occurrence_text(source, &facts.occurrences, node.occurrence);
+                let certified = node
+                    .call_site
+                    .as_ref()
+                    .is_some_and(|site| site.callee_name_fixed_by_method_syntax);
+                rendered.push_str(&format!("{text}: {certified}\n"));
+            }
+        }
+        assert_eq!(
+            rendered,
+            include_str!("../tests/fixtures/rust-method-name-certificate/expected.txt")
+        );
     }
 
     #[test]

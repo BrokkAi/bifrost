@@ -12,10 +12,23 @@ use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 pub struct JavascriptKnowledge;
 
 impl LanguageKnowledge for JavascriptKnowledge {
+    fn runtime_reads(
+        &self,
+        root: tree_sitter::Node<'_>,
+        source: &str,
+        max_facts: usize,
+    ) -> Option<brokk_bifrost_core::analyzer::language_knowledge::RuntimeReadFacts> {
+        Some(crate::syntax::extract_js_ts_runtime_reads(root, source, max_facts).into())
+    }
+
     fn unmarked_member_stores(
         &self,
     ) -> brokk_bifrost_core::analyzer::language_knowledge::UnmarkedMemberStores {
         brokk_bifrost_core::analyzer::language_knowledge::UnmarkedMemberStores::Followable
+    }
+
+    fn named_member_reads_carry_base_taint(&self) -> bool {
+        true
     }
 
     fn declared_type_is_referent_immutable(&self, _canonical_type: &str) -> bool {
@@ -83,10 +96,23 @@ impl LanguageKnowledge for JavascriptKnowledge {
 pub struct TypescriptKnowledge;
 
 impl LanguageKnowledge for TypescriptKnowledge {
+    fn runtime_reads(
+        &self,
+        root: tree_sitter::Node<'_>,
+        source: &str,
+        max_facts: usize,
+    ) -> Option<brokk_bifrost_core::analyzer::language_knowledge::RuntimeReadFacts> {
+        Some(crate::syntax::extract_js_ts_runtime_reads(root, source, max_facts).into())
+    }
+
     fn unmarked_member_stores(
         &self,
     ) -> brokk_bifrost_core::analyzer::language_knowledge::UnmarkedMemberStores {
         brokk_bifrost_core::analyzer::language_knowledge::UnmarkedMemberStores::Followable
+    }
+
+    fn named_member_reads_carry_base_taint(&self) -> bool {
+        true
     }
 
     fn declared_type_is_referent_immutable(&self, _canonical_type: &str) -> bool {

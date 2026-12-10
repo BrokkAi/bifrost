@@ -129,7 +129,7 @@ use brokk_bifrost_core::analyzer::project::Project;
 use brokk_bifrost_core::hash::HashMap;
 
 use brokk_bifrost_core::hash::HashSet;
-use brokk_bifrost_semantic::analyzer::semantic_model::{AssemblyReference, TypeForwardFact};
+use brokk_bifrost_semantic_model::analyzer::semantic_model::{AssemblyReference, TypeForwardFact};
 use goblin::pe::PE;
 use semver::Version;
 use serde_json::Value;
@@ -139,9 +139,105 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use walkdir::WalkDir;
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct ExternalIndexKey {
+    pub dependency: brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest,
+    pub artifact: brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest,
+    pub producer: &'static str,
+}
+
+type SharedIndexRegion = brokk_bifrost_core::retention_budget::BudgetRegion<
+    brokk_bifrost_analysis::analyzer::common::BudgetedKey<ExternalIndexKey>,
+    brokk_bifrost_core::retention_budget::SharedAllocation<CSharpExternalDeclarationIndex>,
+>;
+
+pub(super) struct SharedExternalIndexes {
+    owner: u64,
+    region: SharedIndexRegion,
+    build_lock: std::sync::Mutex<()>,
+}
+
+fn shared_index_registry()
+-> &'static std::sync::Mutex<std::collections::HashMap<u64, std::sync::Weak<SharedExternalIndexes>>>
+{
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, std::sync::Weak<SharedExternalIndexes>>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+impl SharedExternalIndexes {
+    pub fn for_budget(budget: &brokk_bifrost_core::retention_budget::RetentionBudget) -> Arc<Self> {
+        let mut registry = shared_index_registry()
+            .lock()
+            .expect("C# external index registry poisoned");
+        if let Some(existing) = registry
+            .get(&budget.owner_id())
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return existing;
+        }
+        let shared = Arc::new(Self {
+            owner: budget.owner_id(),
+            region: budget.region_with_byte_cap("csharp.external_index.shared", 64 * 1024 * 1024),
+            build_lock: std::sync::Mutex::new(()),
+        });
+        registry.insert(shared.owner, Arc::downgrade(&shared));
+        shared
+    }
+
+    pub fn lock_build(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.build_lock
+            .lock()
+            .expect("C# external index build lock poisoned")
+    }
+
+    pub fn get(&self, key: &ExternalIndexKey) -> Option<Arc<CSharpExternalDeclarationIndex>> {
+        let key = brokk_bifrost_analysis::analyzer::common::BudgetedKey::lookup(key.clone());
+        self.region
+            .get(&key)
+            .or_else(|| self.region.revive(&key))
+            .map(|value| Arc::clone(value.arc()))
+    }
+
+    pub fn insert(&self, key: ExternalIndexKey, index: Arc<CSharpExternalDeclarationIndex>) {
+        use brokk_bifrost_core::retention_budget::SelfCharged;
+        if index.allocation_charge().is_charged() {
+            let key = brokk_bifrost_analysis::analyzer::common::BudgetedKey::new(
+                key,
+                std::mem::size_of::<ExternalIndexKey>(),
+            );
+            drop(self.region.insert_shared(
+                key,
+                brokk_bifrost_core::retention_budget::SharedAllocation::new(index),
+            ));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn evict_all(&self) {
+        self.region.invalidate_all();
+    }
+}
+
+impl Drop for SharedExternalIndexes {
+    fn drop(&mut self) {
+        self.region.invalidate_all();
+        let mut registry = shared_index_registry()
+            .lock()
+            .expect("C# external index registry poisoned");
+        if registry
+            .get(&self.owner)
+            .is_some_and(|value| value.strong_count() == 0)
+        {
+            registry.remove(&self.owner);
+        }
+    }
+}
+
 const CSHARP_PACK_PRODUCER_VERSION: u32 = 1;
 
-fn csharp_pack_producer_version() -> &'static str {
+pub(super) fn csharp_pack_producer_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
         format!(
@@ -454,6 +550,7 @@ impl CSharpExternalType {
 
 #[derive(Debug, Clone)]
 pub struct CSharpExternalDeclarationIndex {
+    retention_charge: brokk_bifrost_core::retention_budget::LazyRetentionCharge,
     types: HashMap<String, Vec<CSharpExternalType>>,
     /// Every namespace the indexed assemblies declare an externally visible
     /// type in. A `using` directive naming a namespace absent from here
@@ -499,6 +596,7 @@ enum ExternalSurface {
 impl Default for CSharpExternalDeclarationIndex {
     fn default() -> Self {
         Self {
+            retention_charge: Default::default(),
             types: HashMap::default(),
             namespaces: HashSet::default(),
             static_methods_by_namespace: HashMap::default(),
@@ -511,6 +609,138 @@ impl Default for CSharpExternalDeclarationIndex {
 }
 
 impl CSharpExternalDeclarationIndex {
+    pub(super) fn ensure_retention_charge(
+        &self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> bool {
+        self.retention_charge.ensure_charged(budget.owner_id(), || {
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+                budget,
+                self.estimated_retained_bytes(),
+            )
+        })
+    }
+    /// Allocated storage retained by this immutable index, including its Arc.
+    pub fn estimated_retained_bytes(&self) -> usize {
+        use brokk_bifrost_analysis::analyzer::store::cache_budget::RetainedHeap;
+        fn string(heap: &mut RetainedHeap, value: &str) {
+            heap.add_allocation(value.len());
+        }
+        fn strings(heap: &mut RetainedHeap, values: &Vec<String>) {
+            heap.vec(values);
+            for value in values {
+                heap.add_allocation(value.capacity());
+            }
+        }
+        fn decoded(heap: &mut RetainedHeap, value: &DecodedType) {
+            match value {
+                DecodedType::Named { name, arguments } => {
+                    heap.add_allocation(name.capacity());
+                    heap.vec(arguments);
+                    for argument in arguments {
+                        decoded(heap, argument);
+                    }
+                }
+                DecodedType::Array { element, .. }
+                | DecodedType::Pointer(element)
+                | DecodedType::ByRef(element) => {
+                    heap.add_allocation(std::mem::size_of::<DecodedType>());
+                    decoded(heap, element);
+                }
+                DecodedType::Void | DecodedType::TypeParameter { .. } => {}
+            }
+        }
+        fn source(heap: &mut RetainedHeap, value: &CSharpExternalDeclarationSource) {
+            let CSharpExternalDeclarationSource::Assembly { path, .. } = value;
+            heap.add_allocation(path.capacity());
+        }
+        let mut heap = RetainedHeap::allocated();
+        heap.add_allocation(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>());
+        heap.map(&self.types);
+        for (name, types) in &self.types {
+            heap.add_allocation(name.capacity());
+            heap.vec(types);
+            for ty in types {
+                heap.add_allocation(ty.fqn.capacity());
+                heap.add_allocation(ty.namespace.capacity());
+                heap.add_allocation(ty.short_name.capacity());
+                strings(&mut heap, &ty.type_parameters);
+                strings(&mut heap, &ty.interfaces);
+                if let Some(base) = &ty.base {
+                    decoded(&mut heap, base);
+                }
+                heap.vec(&ty.interface_refs);
+                for value in &ty.interface_refs {
+                    decoded(&mut heap, value);
+                }
+                if let Some(value) = &ty.nested_owner {
+                    heap.add_allocation(value.capacity());
+                }
+                heap.vec(&ty.omitted_members);
+                for (name, _, _) in &ty.omitted_members {
+                    heap.add_allocation(name.capacity());
+                }
+                source(&mut heap, &ty.source);
+                heap.vec(&ty.members);
+                for member in &ty.members {
+                    heap.add_allocation(member.owner_fqn.capacity());
+                    heap.add_allocation(member.name.capacity());
+                    strings(&mut heap, &member.type_parameters);
+                    strings(&mut heap, &member.parameter_types);
+                    if let Some(value) = &member.return_type {
+                        heap.add_allocation(value.capacity());
+                    }
+                    if let Some(value) = &member.return_type_ref {
+                        decoded(&mut heap, value);
+                    }
+                    heap.vec(&member.parameter_type_refs);
+                    for value in &member.parameter_type_refs {
+                        decoded(&mut heap, value);
+                    }
+                    source(&mut heap, &member.source);
+                }
+            }
+        }
+        heap.hash_set(&self.namespaces);
+        for value in &self.namespaces {
+            heap.add_allocation(value.capacity());
+        }
+        heap.map(&self.static_methods_by_namespace);
+        for (namespace, methods) in &self.static_methods_by_namespace {
+            heap.add_allocation(namespace.capacity());
+            heap.hash_set(methods);
+            for value in methods {
+                heap.add_allocation(value.capacity());
+            }
+        }
+        heap.vec(&self.production_diagnostics);
+        for diagnostic in &self.production_diagnostics {
+            heap.add_allocation(diagnostic.code.capacity());
+            heap.add_allocation(diagnostic.message.capacity());
+            if let Some(value) = &diagnostic.location {
+                heap.add_allocation(value.capacity());
+            }
+            if let Some(value) = &diagnostic.source_entry {
+                string(&mut heap, value);
+            }
+            if let Some(value) = &diagnostic.declaration {
+                heap.add_allocation(value.capacity());
+            }
+        }
+        heap.vec(&self.forwarding_packs);
+        for pack in &self.forwarding_packs {
+            heap.add_allocation(pack.name.capacity());
+            heap.add_allocation(pack.version.capacity());
+            if let Some(value) = &pack.culture {
+                heap.add_allocation(value.capacity());
+            }
+            if let Some(value) = &pack.public_key_token {
+                heap.add_allocation(value.capacity());
+            }
+        }
+        heap.total()
+    }
+
     pub fn build_for_project(config: &CSharpAnalyzerConfig, project: &dyn Project) -> Self {
         Self::build_from_discovery(Self::discover(config, project))
     }
@@ -821,6 +1051,12 @@ impl CSharpExternalDeclarationIndex {
             }
             self.types.entry(ty.fqn.clone()).or_default().push(ty);
         }
+    }
+}
+
+impl brokk_bifrost_core::retention_budget::SelfCharged for CSharpExternalDeclarationIndex {
+    fn allocation_charge(&self) -> &brokk_bifrost_core::retention_budget::AllocationCharge {
+        self.retention_charge.allocation_charge()
     }
 }
 
@@ -1837,7 +2073,8 @@ pub fn resolve_csharp_semantic_pack_dependencies(
     cancellation: Option<&CancellationToken>,
 ) -> DependencyDiscoveryOutcome {
     use brokk_bifrost_analysis::analyzer::dependency_support::{
-        refuse_external_discovery_reads, report_external_discovery_read,
+        host_external_root, refuse_external_discovery_reads, report_external_discovery_read,
+        resolve_host_external_path,
     };
     use brokk_bifrost_analysis::analyzer::semantic_model::{
         ExternalDiscoveryRead, UnverifiableDiscoveryRead,
@@ -1863,37 +2100,45 @@ pub fn resolve_csharp_semantic_pack_dependencies(
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return csharp_cancelled_discovery();
     }
+    let host_root = host_external_root(project);
     let mut assemblies: Vec<_> = config
         .assembly_paths
         .iter()
-        .map(|path| ResolvedCSharpAssembly {
-            path: brokk_bifrost_analysis::analyzer::dependency_support::resolve_dependency_path(
-                project.root(),
-                path,
-            ),
-            package_name: None,
-            package_version: None,
-            target: None,
-            configuration: None,
-            role: DotNetAssetRole::Explicit,
-            project_reference: false,
-            assembly_name: None,
-            framework_reference: None,
+        .filter_map(|path| {
+            Some(ResolvedCSharpAssembly {
+                path: resolve_host_external_path(project, path)?,
+                package_name: None,
+                package_version: None,
+                target: None,
+                configuration: None,
+                role: DotNetAssetRole::Explicit,
+                project_reference: false,
+                assembly_name: None,
+                framework_reference: None,
+            })
         })
         .collect();
-    let (assets_files, traversal) = project_assets_files(project.root());
-    let sdk_roots = targeting_packs::approved_sdk_roots(project.root());
+    let (assets_files, traversal) = host_root.map(project_assets_files).unwrap_or_default();
+    let sdk_roots = targeting_packs::approved_sdk_roots(host_root);
     let metadata_inputs_considered = config
         .assembly_paths
         .len()
         .saturating_add(assets_files.len());
-    let mut diagnostic_messages: Vec<_> =
-        traversal.diagnostic(project.root()).into_iter().collect();
+    let mut diagnostic_messages: Vec<_> = host_root
+        .and_then(|root| traversal.diagnostic(root))
+        .into_iter()
+        .collect();
+    if host_root.is_none() {
+        diagnostic_messages.push(
+            "Workspace .NET dependency inputs are unavailable without a host root".to_owned(),
+        );
+    }
     for assets in assets_files {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return csharp_cancelled_discovery();
         }
-        let resolution = assemblies_from_assets(&assets, &sdk_roots);
+        let workspace_override = project.host_external_context().and(host_root);
+        let resolution = assemblies_from_assets(&assets, &sdk_roots, workspace_override);
         assemblies.extend(resolution.assemblies);
         diagnostic_messages.extend(resolution.diagnostics);
     }
@@ -1987,7 +2232,7 @@ impl DependencyPackAdapter for CSharpDependencyPackAdapter {
     }
 
     fn production_schema_version(&self) -> u32 {
-        brokk_bifrost_semantic::analyzer::semantic_model::FENCED_COMPLETENESS_MIN_SCHEMA_VERSION
+        brokk_bifrost_semantic_model::analyzer::semantic_model::FENCED_COMPLETENESS_MIN_SCHEMA_VERSION
     }
 
     fn produce(
@@ -1999,6 +2244,7 @@ impl DependencyPackAdapter for CSharpDependencyPackAdapter {
     ) -> DependencyPackProduction {
         let Some(artifact) = artifacts.first().filter(|_| artifacts.len() == 1) else {
             return DependencyPackProduction {
+                loss_report: Default::default(),
                 pack: None,
                 diagnostics: vec![ProducerDiagnostic {
                     severity: ProducerDiagnosticSeverity::Error,
@@ -2016,6 +2262,7 @@ impl DependencyPackAdapter for CSharpDependencyPackAdapter {
             .and_then(|declared| assembly_identity_mismatch(artifact.exact(), declared))
         {
             return DependencyPackProduction {
+                loss_report: Default::default(),
                 pack: None,
                 diagnostics: vec![diagnostic],
                 suppressed_diagnostics: SuppressedDiagnostics::default(),
@@ -2043,6 +2290,7 @@ impl DependencyPackAdapter for CSharpDependencyPackAdapter {
             pack.producer = self.producer();
         }
         DependencyPackProduction {
+            loss_report: Default::default(),
             pack: production.pack,
             diagnostics: production.diagnostics,
             suppressed_diagnostics: production.suppressed_diagnostics,
@@ -2050,7 +2298,7 @@ impl DependencyPackAdapter for CSharpDependencyPackAdapter {
     }
 }
 
-brokk_bifrost_semantic::implement_external_artifact_pack_producer!(
+brokk_bifrost_semantic_model::implement_external_artifact_pack_producer!(
     CSharpAssemblyPackProducer,
     produce
 );
@@ -2294,6 +2542,7 @@ impl CSharpAssemblyPackProducer {
                 tuple_fields: None,
                 implemented_traits_complete: false,
                 generic_trait_impls_complete: false,
+                jvm_hierarchy_only: None,
                 jvm_inventory: Some(
                     brokk_bifrost_analysis::analyzer::semantic_model::JvmOwnerInventory {
                         enclosing_type_parameters: Vec::new(),
@@ -2336,6 +2585,8 @@ impl CSharpAssemblyPackProducer {
                 has_explicit_type_terms: false,
                 type_parameters: ty.type_parameters.clone(),
                 type_parameter_constraints: Vec::new(),
+                enclosing_type_parameters: Vec::new(),
+                declaration_type_parameter_bounds: None,
                 underlying_type: None,
                 value_semantics: None,
                 embedded_types: Vec::new(),
@@ -2436,6 +2687,8 @@ impl CSharpAssemblyPackProducer {
                     parameter_types: &parameter_types,
                     parameter_variadics: &[],
                     extension_receiver: None,
+                    method_type_parameters: &[],
+                    type_parameter_bounds: &[],
                     return_type: returns.as_ref(),
                 });
                 members.push(MemberFact {
@@ -2550,6 +2803,7 @@ impl CSharpAssemblyPackProducer {
             );
             let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
             return ArtifactProduction {
+                loss_report: Default::default(),
                 artifact_sha256: Some(artifact.sha256().to_owned()),
                 pack: None,
                 completeness: Completeness::Partial,
@@ -2577,13 +2831,13 @@ impl CSharpAssemblyPackProducer {
         .classify();
         let pack = AuthoredSemanticModelPack {
             extraction: Some(
-                brokk_bifrost_semantic::analyzer::semantic_model::ArtifactExtraction::from_artifact(
+                <brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtraction as brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactExtractionExt>::from_artifact(
                     request.artifact_kind,
                     artifact,
                 ),
             ),
             schema_version: if completeness == Completeness::Fenced {
-                brokk_bifrost_semantic::analyzer::semantic_model::FENCED_COMPLETENESS_MIN_SCHEMA_VERSION
+                brokk_bifrost_semantic_model::analyzer::semantic_model::FENCED_COMPLETENESS_MIN_SCHEMA_VERSION
             } else {
                 brokk_bifrost_analysis::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION
             },
@@ -2622,9 +2876,11 @@ impl CSharpAssemblyPackProducer {
                 deferred_yields: None,
                 conditional_type_refinements: None,
                 callable_values: None,
+                macro_effects: None,
             }],
         };
         ArtifactProduction {
+            loss_report: Default::default(),
             artifact_sha256: Some(artifact.sha256().to_owned()),
             pack: Some(pack),
             completeness,
@@ -2917,6 +3173,7 @@ fn resolved_csharp_dependency(assembly: ResolvedCSharpAssembly) -> ResolvedDepen
     ResolvedDependency {
         id,
         evidence: SemanticModelActivationEvidence {
+            authored_block: None,
             language: "csharp".to_owned(),
             ecosystem: if package.is_some() { "nuget" } else { "dotnet" }.to_owned(),
             package,
@@ -3000,7 +3257,11 @@ struct CSharpAssetsResolution {
     diagnostics: Vec<String>,
 }
 
-fn assemblies_from_assets(path: &Path, sdk_roots: &[PathBuf]) -> CSharpAssetsResolution {
+fn assemblies_from_assets(
+    path: &Path,
+    sdk_roots: &[PathBuf],
+    workspace_override: Option<&Path>,
+) -> CSharpAssetsResolution {
     let Ok(meta) = fs::metadata(path) else {
         return CSharpAssetsResolution {
             diagnostics: vec![format!("could not inspect {}", path.display())],
@@ -3030,9 +3291,8 @@ fn assemblies_from_assets(path: &Path, sdk_roots: &[PathBuf]) -> CSharpAssetsRes
             ..CSharpAssetsResolution::default()
         };
     };
-    let workspace_root = path
-        .parent()
-        .and_then(Path::parent)
+    let workspace_root = workspace_override
+        .or_else(|| path.parent().and_then(Path::parent))
         .and_then(|root| super::input_identity::canonicalize(root).ok());
     let approved_package_roots = approved_package_roots(workspace_root.as_deref());
     let folders = root
@@ -5264,7 +5524,7 @@ pub struct CSharpTypeCandidates {
     reference: String,
     namespace: String,
     usings: Vec<String>,
-    aliases: Arc<HashMap<String, String>>,
+    aliases: Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, String>>>,
 }
 impl CSharpTypeCandidates {
     pub(crate) fn index(&self) -> &CSharpExternalDeclarationIndex {
@@ -5276,7 +5536,7 @@ impl CSharpTypeCandidates {
         reference: String,
         namespace: String,
         usings: Vec<String>,
-        aliases: Arc<HashMap<String, String>>,
+        aliases: Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, String>>>,
     ) -> Self {
         Self {
             index,

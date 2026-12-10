@@ -3,11 +3,11 @@ mod rust_departing_wave2_capsule_authentication_tests_tests {
 
     use brokk_bifrost_core::cancellation::CancellationToken;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionContentPublicationOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_publication::prepare_resolution_capsule;
+    use brokk_bifrost_store::analyzer::store::resolution_publication::prepare_resolution_capsule;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_publication::verify_capsule_artifact;
+    use brokk_bifrost_store::analyzer::store::resolution_publication::verify_capsule_artifact;
     use brokk_bifrost_test_macros::hardwon;
     #[test]
     #[hardwon(
@@ -18,11 +18,11 @@ mod rust_departing_wave2_capsule_authentication_tests_tests {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn capsule_verification_authenticates_fresh_cached_and_reordered_artifacts() {
-        use brokk_bifrost_analysis::analyzer::store::resolution_publication::CapsuleArtifactVerification::Cancelled as Cancelled;
+        use brokk_bifrost_store::analyzer::store::resolution_publication::CapsuleArtifactVerification::Cancelled as Cancelled;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_publication::CapsuleArtifactVerification::Mismatch as Mismatch;
+        use brokk_bifrost_store::analyzer::store::resolution_publication::CapsuleArtifactVerification::Mismatch as Mismatch;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_publication::CapsuleArtifactVerification::Verified as Verified;
+        use brokk_bifrost_store::analyzer::store::resolution_publication::CapsuleArtifactVerification::Verified as Verified;
         crate::engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::with_dense_selected_macro_fixture(
             |store, owner, fixtures| {
                 let fixture = fixtures.into_iter().last().unwrap();

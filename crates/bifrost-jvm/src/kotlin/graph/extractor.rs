@@ -18,7 +18,7 @@ use super::KotlinGraphSource;
 use crate::kotlin::graph::resolver::{
     KotlinNameResolver, KotlinResolutionCtx, ReceiverTargetMatch, TargetKind, TargetSpec,
     binding_type_fq_name, kotlin_callable_arities, nearest_enclosing_member_unit,
-    receiver_is_same_owner, receiver_matches_target,
+    receiver_is_same_owner, receiver_matches_target, receiver_type_fq_name, type_unit,
 };
 use crate::kotlin::graph::{
     hits, kotlin_constructed_type_components, kotlin_navigation_receiver_identifier,
@@ -92,6 +92,11 @@ pub struct ScanCtx<'a> {
     /// Which scope kinds each open frame opened, so the walk's exit callback
     /// unwinds exactly what its matching enter pushed.
     pending_exits: Vec<ScopeExit>,
+    constructor_competitors: HashMap<usize, bool>,
+    callable_competitors: HashMap<(usize, Option<usize>), bool>,
+    global_competitors: HashMap<(Option<usize>, bool), bool>,
+    named_declarations: Option<Vec<CodeUnit>>,
+    ancestor_cache: HashMap<String, Option<Vec<String>>>,
 }
 
 struct ScopeExit {
@@ -181,6 +186,11 @@ pub fn scan_parsed_file(
         declared_type_cache: HashMap::default(),
         class_scope_depths: Vec::new(),
         pending_exits: Vec::new(),
+        constructor_competitors: HashMap::default(),
+        callable_competitors: HashMap::default(),
+        global_competitors: HashMap::default(),
+        named_declarations: None,
+        ancestor_cache: HashMap::default(),
     };
     walk(root, token, &mut ctx, &mut type_parameters);
 }
@@ -338,7 +348,42 @@ fn record_constructor_reference(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
         .resolve_type_components(&components, token.start_byte())
         .is_some_and(|resolved| resolved == owner)
     {
-        hits::push_hit(token, ctx);
+        // Zero-parameter primary constructors need not have an indexed unit;
+        // they cannot coexist with another known zero-parameter constructor.
+        let known_zero_parameters = ctx.spec.callable_arities.as_ref().is_some_and(|arities| {
+            !arities.is_empty()
+                && arities
+                    .iter()
+                    .all(|arity| arity.total() == 0 && !arity.is_repeated())
+        });
+        let competing = (arity == 0 && !known_zero_parameters)
+            || *ctx.constructor_competitors.entry(arity).or_insert_with(|| {
+                let Some(owner) = ctx.spec.owner.as_ref() else {
+                    return true;
+                };
+                ctx.graph
+                    .structural_members(owner.fq(), &ctx.spec.member_name)
+                    .iter()
+                    .filter(|candidate| {
+                        let metadata = ctx.graph.index.signature_metadata(candidate);
+                        candidate.is_function()
+                            && (metadata.is_empty()
+                                || metadata.iter().any(|entry| entry.callable_is_constructor()))
+                            && (*candidate != &ctx.spec.target
+                                && (candidate.signature().is_none()
+                                    || candidate.signature() != ctx.spec.target.signature()))
+                    })
+                    .any(|candidate| {
+                        let arities = kotlin_callable_arities(ctx.graph, candidate);
+                        arities.is_empty()
+                            || arities.iter().any(|candidate| candidate.accepts(arity))
+                    })
+            });
+        if competing {
+            hits::push_unproven_hit(token, ctx);
+        } else {
+            hits::push_hit(token, ctx);
+        }
     }
 }
 
@@ -356,6 +401,169 @@ fn constructed_type_components<'tree>(
         return None;
     }
     Some((terminal, components))
+}
+
+/// Indexed top-level and extension callables are conservatively considered
+/// regardless of visibility. Unindexed star-imported and default-imported
+/// library scopes contribute no same-name competitor.
+fn callable_has_competitor(
+    node: Node<'_>,
+    arity: Option<usize>,
+    receiver: Option<&str>,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    if ctx.spec.kind != TargetKind::Function {
+        return false;
+    }
+    let mut competing = ctx.names.explicit_import_competes(ctx.spec);
+    if receiver.is_none() {
+        let mut scope = node;
+        let mut cursor = node;
+        while let Some(parent) = cursor.parent() {
+            if matches!(
+                parent.kind(),
+                "function_declaration" | "secondary_constructor" | "lambda_literal"
+            ) {
+                scope = parent;
+            }
+            if matches!(parent.kind(), "class_body" | "source_file") {
+                break;
+            }
+            cursor = parent;
+        }
+        competing |= ctx.bindings.is_shadowed(&ctx.spec.member_name);
+        // A bare name in a lambda may bind to an unknown implicit receiver.
+        let mut ancestor = node.parent();
+        while let Some(current) = ancestor {
+            if current.kind() == "lambda_literal" {
+                competing = true;
+                break;
+            }
+            ancestor = current.parent();
+        }
+        // Local declarations are not indexed; scan the enclosing function once.
+        let key = (scope.start_byte(), arity);
+        competing |= *ctx.callable_competitors.entry(key).or_insert_with(|| {
+            let mut stack = vec![scope];
+            while let Some(current) = stack.pop() {
+                if current.id() != scope.id()
+                    && matches!(
+                        current.kind(),
+                        "function_declaration" | "parameter" | "variable_declaration"
+                    )
+                    && first_named_child_of_kind(current, "simple_identifier")
+                        .is_some_and(|name| node_text(name, ctx.source) == ctx.spec.member_name)
+                {
+                    return true;
+                }
+                stack.extend(brokk_bifrost_core::analyzer::tree_walk::named_children(
+                    current,
+                ));
+            }
+            false
+        });
+    }
+    let mut owners = if let Some(receiver) = receiver {
+        vec![receiver.to_string()]
+    } else {
+        ctx.enclosing_owner_fq_names(node)
+    };
+    if let Some(owner) = &ctx.spec.owner {
+        owners.push(owner.fq_name());
+    }
+    competing |= owner_members_compete(owners, arity, ctx);
+    // A top-level function without an extension receiver cannot be called
+    // through an explicit receiver.
+    let explicit_receiver = receiver.is_some();
+    if let Some(global) = ctx.global_competitors.get(&(arity, explicit_receiver)) {
+        return competing || *global;
+    }
+    let named_declarations = take_named_declarations(ctx);
+    let global = named_declarations.iter().any(|candidate| {
+        let top_level = !explicit_receiver && ctx.graph.index.parent_of(candidate).is_none();
+        let extension = ctx
+            .graph
+            .index
+            .signature_metadata(candidate)
+            .iter()
+            .any(|metadata| metadata.extension_receiver_type().is_some());
+        (top_level || extension) && is_competitor(candidate, arity, ctx)
+    });
+    ctx.named_declarations = Some(named_declarations);
+    ctx.global_competitors
+        .insert((arity, explicit_receiver), global);
+    competing || global
+}
+
+/// The indexed declarations named like the target, read once per file scan
+/// and only when a site first needs them.
+fn take_named_declarations(ctx: &mut ScanCtx<'_>) -> Vec<CodeUnit> {
+    ctx.named_declarations
+        .take()
+        .unwrap_or_else(|| ctx.graph.definitions_by_identifier(&ctx.spec.member_name))
+}
+
+/// Whether a member of `owners` or of their ancestors could be selected
+/// instead of the target. An owner whose hierarchy is not known complete
+/// counts as competing.
+fn owner_members_compete(owners: Vec<String>, arity: Option<usize>, ctx: &mut ScanCtx<'_>) -> bool {
+    let mut competing = false;
+    let mut all_owners = owners.clone();
+    for owner in owners {
+        let ancestors = ctx.ancestor_cache.entry(owner.clone()).or_insert_with(|| {
+            let unit = type_unit(ctx.graph, &owner)?;
+            let hierarchy = ctx.graph.hierarchy?;
+            let answer = hierarchy.get_ancestors(&unit);
+            answer.is_complete().then(|| {
+                answer
+                    .edges
+                    .into_iter()
+                    .map(|unit| unit.fq_name())
+                    .collect()
+            })
+        });
+        if let Some(ancestors) = ancestors {
+            all_owners.extend(ancestors.iter().cloned());
+        } else {
+            competing = true;
+        }
+    }
+    let named_declarations = take_named_declarations(ctx);
+    competing |= named_declarations.iter().any(|candidate| {
+        ctx.graph
+            .index
+            .parent_of(candidate)
+            .is_some_and(|owner| all_owners.contains(&owner.fq_name()))
+            && is_competitor(candidate, arity, ctx)
+    });
+    ctx.named_declarations = Some(named_declarations);
+    competing
+}
+
+fn is_competitor(candidate: &CodeUnit, arity: Option<usize>, ctx: &ScanCtx<'_>) -> bool {
+    if candidate == &ctx.spec.target {
+        return false;
+    }
+    // Valid Kotlin requires a visible same-signature member in a subtype to override.
+    if candidate.signature().is_some()
+        && candidate.signature() == ctx.spec.target.signature()
+        && (candidate.fq_name() == ctx.spec.fq_name
+            || ctx.graph.index.parent_of(candidate).is_some_and(|owner| {
+                ctx.spec
+                    .declaration_owner_fq_names
+                    .contains(&owner.fq_name())
+            }))
+    {
+        return false;
+    }
+    if candidate.is_field() || candidate.is_class() {
+        return true;
+    }
+    if !candidate.is_function() {
+        return false;
+    }
+    let arities = kotlin_callable_arities(ctx.graph, candidate);
+    arity.is_none_or(|arity| arities.is_empty() || arities.iter().any(|a| a.accepts(arity)))
 }
 
 /// Record a reference to a function: a call, a callable reference, or a
@@ -419,7 +627,15 @@ fn record_member_access(
     let Some(receiver) = kotlin_navigation_receiver(navigation) else {
         return;
     };
+    let receiver_fqn = receiver_type_fq_name(receiver, token, ctx, 0);
     match receiver_matches_target(receiver, token, ctx) {
+        ReceiverTargetMatch::Matched
+            if ctx.spec.kind == TargetKind::Function
+                && (receiver_fqn.is_none()
+                    || callable_has_competitor(member, arity, receiver_fqn.as_deref(), ctx)) =>
+        {
+            hits::push_unproven_hit(member, ctx)
+        }
         ReceiverTargetMatch::Matched if receiver_is_same_owner(receiver, ctx) => {
             hits::push_self_receiver_hit(member, ctx)
         }
@@ -448,7 +664,11 @@ fn record_bare_reference(token: Node<'_>, ctx: &mut ScanCtx<'_>, arity: Option<u
             )
             .is_some_and(|resolved| resolved == ctx.spec.fq_name)
         {
-            hits::push_hit(token, ctx);
+            if callable_has_competitor(token, arity, None, ctx) {
+                hits::push_unproven_hit(token, ctx);
+            } else {
+                hits::push_hit(token, ctx);
+            }
         }
         return;
     }
@@ -459,7 +679,11 @@ fn record_bare_reference(token: Node<'_>, ctx: &mut ScanCtx<'_>, arity: Option<u
     let owners = ctx.enclosing_owner_fq_names(token);
     if let Some(found) = nearest_enclosing_member_unit(&owners, &ctx.spec.member_name, arity, ctx) {
         if found.fq_name() == ctx.spec.fq_name {
-            hits::push_self_receiver_hit(token, ctx);
+            if callable_has_competitor(token, arity, None, ctx) {
+                hits::push_unproven_hit(token, ctx);
+            } else {
+                hits::push_self_receiver_hit(token, ctx);
+            }
         }
         // The nearest enclosing owner that declares the name is the one the
         // reference binds to; a further-out one cannot also answer it.
@@ -474,7 +698,11 @@ fn record_bare_reference(token: Node<'_>, ctx: &mut ScanCtx<'_>, arity: Option<u
         )
         .is_some_and(|resolved| resolved == ctx.spec.fq_name)
     {
-        hits::push_hit(token, ctx);
+        if callable_has_competitor(token, arity, None, ctx) {
+            hits::push_unproven_hit(token, ctx);
+        } else {
+            hits::push_hit(token, ctx);
+        }
     }
 }
 
@@ -533,7 +761,18 @@ fn record_override_declaration(declaration: Node<'_>, ctx: &mut ScanCtx<'_>) {
             .iter()
             .any(|arity| ctx.spec.accepts_arity(arity.total()))
     {
-        hits::push_override_declaration_hit(name_node, ctx);
+        let arity = if arities.len() == 1 {
+            arities.iter().next().map(|arity| arity.total())
+        } else {
+            None
+        };
+        // Which base member an override implements depends on inherited
+        // declarations and signatures, not on call-site scopes.
+        if owner_members_compete(vec![owner.fq_name()], arity, ctx) {
+            hits::push_unproven_hit(name_node, ctx);
+        } else {
+            hits::push_override_declaration_hit(name_node, ctx);
+        }
     }
 }
 

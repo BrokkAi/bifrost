@@ -1,15 +1,15 @@
 #[cfg(test)]
 mod tests {
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::codec;
     use brokk_bifrost_analysis::native_resolution_test_support::SemanticId;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::codec;
 
     use brokk_bifrost_analysis::analyzer::resolution::fact_lowering::LoweringGapOrigin;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::frontier_completion::QUALIFIED_GAP_REMAINS_SQL;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::frontier_completion::QUALIFIED_GAP_REMAINS_SQL;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_stage::frontier_completion::effective_gap_remains_sql;
+    use brokk_bifrost_store::analyzer::store::resolution_stage::frontier_completion::effective_gap_remains_sql;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code;
+    use brokk_bifrost_store::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code;
 
     #[test]
     #[expect(

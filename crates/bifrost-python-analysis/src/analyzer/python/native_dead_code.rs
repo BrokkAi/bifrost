@@ -15,6 +15,7 @@ use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 use brokk_bifrost_core::analyzer::usages::model::FuzzyResult;
 use brokk_bifrost_core::cancellation::CancellationToken;
 
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::PythonSelectedOperation;
 pub(super) fn reason_is_scope(reason: &EdgeIncompleteReason) -> bool {
     matches!(reason, EdgeIncompleteReason::UsageAnalysisFailed { reason_kind, .. }
         if super::query_reason_is_scope(reason_kind))
@@ -49,7 +50,6 @@ pub(super) fn usage_result(result: FuzzyResult) -> FuzzyResult {
     }
 }
 
-#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 pub(super) fn coverage(
     analyzer: &dyn IAnalyzer,
     candidates: &[CodeUnit],
@@ -66,8 +66,7 @@ pub(super) fn coverage(
             return Err(StoreError::new("selected Python coverage cancelled"));
         }
     };
-    let Some((obligations, _)) = request
-        .operation
+    let Some((obligations, _)) = (&*request.operation as &dyn PythonSelectedOperation<'_>)
         .python_graph_input_evidence(&request.environment, &cancellation)?
     else {
         return Err(StoreError::new(
@@ -91,26 +90,17 @@ pub(super) fn coverage(
     // Unknown names nominate no reverse targets. Ask the retained source
     // inventory directly, including for fields handled by precise reverse.
     // effect=0 is a read; writes/deletes are deliberately not included.
-    let reads = request.operation.ready().inventory.connection().prepare_cached(
-        "SELECT mounts.persisted_relative_path,site.start_byte,site.end_byte,op.name_kind,
-                (SELECT json_group_array(spelling) FROM python_member_operation_names names WHERE names.operation=op.id)
-         FROM temp.selected_resolution_mounts mounts
-         JOIN resolution_unit_summary_members member ON member.summary_id=?1
-          AND member.rel_path=mounts.persisted_relative_path
-         JOIN temp.selected_unit_member_paths selected_member
-          ON selected_member.summary_id=member.summary_id
-         AND selected_member.member_ordinal=member.member_ordinal
-         AND selected_member.mount_blob_id=mounts.blob_id
-         JOIN python_member_operations op ON op.blob_id=mounts.blob_id AND op.effect=0 AND op.name_kind<>0
-         JOIN python_member_sites site ON site.blob_id=op.blob_id AND site.site=op.site
-         WHERE mounts.storage_language='python'
-         ORDER BY mounts.persisted_relative_path,op.site")?
-        .query_map([request.environment.summary], |row| Ok((row.get::<_,String>(0)?, row.get::<_,usize>(1)?,row.get::<_,usize>(2)?,row.get::<_,u8>(3)?,row.get::<_,String>(4)?)))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    for (path, start, end, name_kind, names) in reads {
-        let prefixes: Vec<String> = serde_json::from_str(&names).map_err(|error| {
-            StoreError::corrupt(format!("invalid dynamic member names: {error}"))
-        })?;
+    let reads = (&*request.operation as &dyn PythonSelectedOperation<'_>)
+        .inventory()
+        .python_unknown_name_reads(request.environment.summary)?;
+    for read in reads {
+        let (path, start, end, name_kind, prefixes) = (
+            read.persisted_relative_path,
+            read.start_byte,
+            read.end_byte,
+            read.name_kind,
+            read.names,
+        );
         let file = ProjectFile::new(analyzer.project().root(), &path);
         let source = python.indexed_source(&file).ok_or_else(|| {
             StoreError::new(format!("unknown-name read source unavailable: {file}"))

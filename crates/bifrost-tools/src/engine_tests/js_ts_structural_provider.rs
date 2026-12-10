@@ -86,7 +86,7 @@ mod js_ts_extraction_tests {
         else {
             panic!("source should fit its exact byte budget");
         };
-        assert_eq!(snapshot.as_ref(), source);
+        assert_eq!(snapshot.source(), source);
         assert_eq!(provider.structural_extraction_count(), before);
     }
     #[test]

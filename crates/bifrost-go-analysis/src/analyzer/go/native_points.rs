@@ -1,22 +1,43 @@
 //! Go selected-context point resolver used by production queries.
 
+use brokk_bifrost_analysis::analyzer::operation::SelectedOperationExt;
+use brokk_bifrost_analysis::analyzer::operation::go::GoSelectedOperation;
+
 use crate::analyzer::go::GoAnalyzer;
+use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
-use brokk_bifrost_analysis::analyzer::resolution::SemanticId;
+#[cfg(any(test, feature = "test-support"))]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedNativeTypes;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedLocalDeclarationOutcome;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedSourceDeclarationCandidateOutcome;
-use brokk_bifrost_core::analyzer::model::{CodeUnit, Language};
+use brokk_bifrost_core::analyzer::model::{CodeUnit, Language, ProjectFile};
+use brokk_bifrost_resolution::resolution::SemanticId;
 
-use brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion;
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionSlotValue;
 use brokk_bifrost_core::cancellation::CancellationToken;
+use brokk_bifrost_resolution::resolution::ResolutionCompletion;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MODEL_BINDING_STOP: std::cell::Cell<Option<brokk_bifrost_resolution::resolution::ResolutionIncompleteReason>> = const { std::cell::Cell::new(None) };
+    static TEST_MODEL_BINDING_OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_NONMODEL_BINDING_STOP: std::cell::Cell<Option<brokk_bifrost_resolution::resolution::ResolutionIncompleteReason>> = const { std::cell::Cell::new(None) };
+    static TEST_NONMODEL_BINDING_OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_TYPE_BINDING_STOP: std::cell::Cell<Option<brokk_bifrost_resolution::resolution::ResolutionIncompleteReason>> = const { std::cell::Cell::new(None) };
+    static TEST_TYPE_BINDING_OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+use brokk_bifrost_resolution::resolution::model::ResolutionSlotValue;
 
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
 use brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery;
 
 use brokk_bifrost_analysis::analyzer::native_points::adapt_definition_answer;
+use brokk_bifrost_analysis::analyzer::native_points::{
+    NativePointOpen, native_operation_outcome, record_native_point_failure,
+    retained_native_point_result,
+};
 
 use brokk_bifrost_analysis::analyzer::native_points::adapt_type_answer;
 
@@ -24,16 +45,16 @@ use brokk_bifrost_analysis::analyzer::native_points::unavailable_definition;
 
 use brokk_bifrost_analysis::analyzer::native_points::unavailable_type;
 
-use brokk_bifrost_analysis::analyzer::resolution::batch::ForwardCandidateArtifactCache;
+use brokk_bifrost_resolution::operation::go::ForwardCandidateArtifactCacheHandle as ForwardCandidateArtifactCache;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::{
+use brokk_bifrost_resolution::resolution::fact_resolution::{
     GoReceiverOverrideSidecar, ReceiverOverrideLanguage, SelectedReceiverSlotOverride,
     SelectedSlotEvidence,
 };
 
-use brokk_bifrost_analysis::analyzer::resolution::batch::ResolutionBatchMetrics;
+use brokk_bifrost_resolution::resolution::batch::ResolutionBatchMetrics;
 
-use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
+use brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator;
 
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
 
@@ -54,9 +75,7 @@ use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResol
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation;
-
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::FullSelectedOperation;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
@@ -105,16 +124,62 @@ pub(crate) struct GoNativeDefinitionResolution {
     pub(crate) model_member_selection:
         Option<Box<brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::ProjectedNativeModelMemberSelection>>,
     pub(crate) outcome: DefinitionLookupOutcome,
-    #[allow(dead_code)] // Consumed by Go call-target evidence when native routing is promoted.
     pub(crate) call_application: CallApplicationKind,
     pub(crate) exact_external_call: Option<ExactExternalCallProof>,
     pub(crate) external_callee_identity: Option<ResolverOwnedExternalCalleeIdentity>,
 }
 
+fn historical_cross_package_function(unit: &CodeUnit, source: &ProjectFile) -> bool {
+    unit.is_function() && !unit.owner_is_type_scope() && unit.source().parent() != source.parent()
+}
+
+pub(crate) fn downgrade_uncertified_historical_import(
+    value: &mut GoNativeDefinitionResolution,
+    source: &ProjectFile,
+    eligible: &[CodeUnit],
+) {
+    value.selected_callable_result_count = None;
+    value.source_member_evidence = None;
+    value.native_resolution = None;
+    value.model_member_selection = None;
+    value.call_application = CallApplicationKind::Unknown;
+    value.exact_external_call = None;
+    value.external_callee_identity = None;
+    value.outcome.selected_sites.clear();
+    value.outcome.inventory_evidence = None;
+    value.outcome.modeled_definitions.clear();
+    value.outcome.lexical_definition = None;
+    // Retain only incoming imported functions independently supported by the
+    // route; same-directory and non-function units have separate authority.
+    value
+        .outcome
+        .definitions
+        .retain(|unit| !historical_cross_package_function(unit, source) || eligible.contains(unit));
+    if matches!(
+        value.outcome.status,
+        DefinitionLookupStatus::Resolved
+            | DefinitionLookupStatus::Ambiguous
+            | DefinitionLookupStatus::NoDefinition
+            | DefinitionLookupStatus::UnresolvableImportBoundary
+            | DefinitionLookupStatus::Incomplete
+    ) {
+        value.outcome.status = DefinitionLookupStatus::Incomplete;
+    }
+    value.outcome.diagnostics.retain_mut(|diagnostic| {
+        diagnostic.claim = None;
+        !brokk_bifrost_analysis::analyzer::usages::get_definition::is_adjudicated_answer_diagnostic_kind(&diagnostic.kind)
+    });
+    value.outcome.diagnostics.push(DefinitionLookupDiagnostic {
+        claim: None,
+        kind: "go-package-incomplete".into(),
+        message: "the historical import route cannot certify this target".into(),
+    });
+}
+
 /// The legacy receiver-candidate call shape, from certified native bindings.
 /// This names an external call without proving a method body or dispatch closure.
 pub(crate) fn declared_external_receiver_call(
-    operation: &mut SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn GoSelectedOperation<'_>,
     prepared: GoPreparedImportContext,
     query: BoundedReceiverQuery<'_>,
 ) -> brokk_bifrost_analysis::analyzer::store::Result<
@@ -177,7 +242,7 @@ pub(crate) fn declared_external_receiver_call(
             .child_by_field_name("arguments")
             .filter(|arguments| !arguments.has_error() && !arguments.is_missing())?;
         let go = brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(query.analyzer)?;
-        let scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(query.analyzer);
+        let scope = AnalyzerQueryScope::new(query.analyzer);
         let support =
             crate::analyzer::usages::get_definition::go::AnalyzerGoDefinitionProvider::bounded(
                 go,
@@ -418,13 +483,13 @@ struct GoPointFileContext {
 #[derive(Debug)]
 pub(crate) struct GoSelectedModelImportAuthority {
     pub context: brokk_bifrost_analysis::analyzer::store::go_package_context::GoContextIdentity,
-    pub mount: brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedResolutionMountOrdinal,
+    pub mount: brokk_bifrost_resolution::resolution::local_identity::SelectedResolutionMountOrdinal,
     pub binder: SemanticId,
     pub import: GoSelectedExternalImport,
 }
 
 pub(crate) struct GoImportedPointerFormalAuthority {
-    pub canonical: brokk_bifrost_analysis::analyzer::resolution::CanonicalTypeIdentity,
+    pub canonical: brokk_bifrost_resolution::resolution::CanonicalTypeIdentity,
     pub import: GoSelectedModelImportAuthority,
 }
 
@@ -1128,7 +1193,7 @@ fn attach_go_package_incomplete(outcome: &mut DefinitionLookupOutcome, package: 
 fn go_declaration_definition(
     site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
     definitions: Vec<(
-        brokk_bifrost_analysis::analyzer::resolution::model::SemanticId,
+        brokk_bifrost_resolution::resolution::model::SemanticId,
         brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeDefinition,
     )>,
 ) -> Option<DefinitionLookupOutcome> {
@@ -1170,7 +1235,7 @@ struct GoNativeDefinitionEvidence {
     selected_callable_result_count: Option<usize>,
     source_member_evidence: Option<Box<[brokk_bifrost_analysis::analyzer::usages::get_definition::SourceMemberCallEvidence]>>,
     model_selection: Option<Box<brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::ProjectedNativeModelMemberSelection>>,
-    answer: brokk_bifrost_analysis::analyzer::resolution::fact_resolution::FactResolutionAnswer,
+    answer: brokk_bifrost_resolution::resolution::fact_resolution::FactResolutionAnswer,
     receiver_application: Option<CallApplicationKind>,
     operand_role: GoCallOperandRole,
 }
@@ -1204,41 +1269,26 @@ enum GoDefinitionOperation<T> {
 }
 
 fn go_definition_operation<T>(
+    analyzer: &dyn IAnalyzer,
     site: &ResolvedReferenceSite,
     result: brokk_bifrost_analysis::analyzer::store::Result<
         BoundedResolution<SelectedResolutionOperationOutcome<T>>,
     >,
 ) -> GoDefinitionOperation<T> {
     match result {
-        Ok(BoundedResolution::Complete {
-            value: SelectedResolutionOperationOutcome::Native(value),
-            work,
-        }) => GoDefinitionOperation::Native { value, work },
-        Ok(BoundedResolution::Complete {
-            value: SelectedResolutionOperationOutcome::Unavailable(reason),
-            work,
-        }) => GoDefinitionOperation::Failed(Box::new(BoundedResolution::Complete {
-            value: (
-                unavailable_definition(site, "native_unavailable", format!("{reason:?}")),
-                None,
-            ),
-            work,
-        })),
-        Ok(BoundedResolution::Complete {
-            value: SelectedResolutionOperationOutcome::Stale(reason),
-            work,
-        }) => GoDefinitionOperation::Failed(Box::new(BoundedResolution::Complete {
-            value: (
-                unavailable_definition(site, "native_stale", format!("{reason:?}")),
-                None,
-            ),
-            work,
-        })),
-        Ok(BoundedResolution::Complete {
-            value: SelectedResolutionOperationOutcome::Cancelled(_),
-            work,
-        })
-        | Ok(BoundedResolution::Cancelled { work }) => {
+        Ok(BoundedResolution::Complete { value, work }) => match native_operation_outcome(value) {
+            NativePointOpen::Ready(value) => GoDefinitionOperation::Native { value, work },
+            NativePointOpen::Unavailable { kind, message } => {
+                GoDefinitionOperation::Failed(Box::new(BoundedResolution::Complete {
+                    value: (unavailable_definition(site, kind, message), None),
+                    work,
+                }))
+            }
+            NativePointOpen::Cancelled => {
+                GoDefinitionOperation::Failed(Box::new(BoundedResolution::Cancelled { work }))
+            }
+        },
+        Ok(BoundedResolution::Cancelled { work }) => {
             GoDefinitionOperation::Failed(Box::new(BoundedResolution::Cancelled { work }))
         }
         Ok(BoundedResolution::Exceeded { limit, work }) => {
@@ -1247,13 +1297,13 @@ fn go_definition_operation<T>(
         Ok(BoundedResolution::Unavailable { reason, work }) => {
             GoDefinitionOperation::Failed(Box::new(BoundedResolution::Unavailable { reason, work }))
         }
-        Err(error) => GoDefinitionOperation::Failed(Box::new(BoundedResolution::Complete {
-            value: (
-                unavailable_definition(site, "native_store_error", error.to_string()),
-                None,
-            ),
-            work: ReceiverAnalysisWork::default(),
-        })),
+        Err(error) => {
+            let (kind, message) = record_native_point_failure(analyzer, error);
+            GoDefinitionOperation::Failed(Box::new(BoundedResolution::Complete {
+                value: (unavailable_definition(site, kind, message), None),
+                work: ReceiverAnalysisWork::default(),
+            }))
+        }
     }
 }
 
@@ -1414,10 +1464,18 @@ fn go_generic_instantiation_callee_reference_at(
     false
 }
 
+#[cfg(any(test, feature = "test-support"))]
+type ConcretePointOperationForTest<'a> =
+    brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<
+        'a,
+        'a,
+    >;
 #[doc(hidden)]
 pub struct GoNativePointRequest<'a> {
     go: &'a GoAnalyzer,
-    operation: SelectedResolutionOperation<'a, 'a>,
+    operation: Box<dyn FullSelectedOperation<'a> + 'a>,
+    #[cfg(any(test, feature = "test-support"))]
+    oracle_operation_for_test: Option<Box<ConcretePointOperationForTest<'a>>>,
     base_profile: [u8; 32],
     overlay: Option<
         Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
@@ -1439,13 +1497,22 @@ struct GoPointPhaseNanos {
 }
 
 #[doc(hidden)]
-pub enum GoNativePointRequestOpen<'a> {
-    Ready(Box<GoNativePointRequest<'a>>),
-    Unavailable { kind: &'static str, message: String },
-    Cancelled,
-}
+pub type GoNativePointRequestOpen<'a> = NativePointOpen<Box<GoNativePointRequest<'a>>>;
 
 impl<'a> GoNativePointRequest<'a> {
+    /// Join the verdict of a store-created resolution session into the
+    /// current captures, where its ambient marks went, and return its value.
+    /// Call it right after the store call, while those captures are open.
+    fn join_store_session<T>(
+        &self,
+        judged: brokk_bifrost_core::analyzer::reuse_verdict::Judged<T>,
+    ) -> T {
+        if !judged.reuse.is_content() {
+            self.go.inner.join_reuse_verdict(judged.reuse);
+        }
+        judged.value
+    }
+
     /// One selected explicit-binding type and its exact modeled import binder.
     pub(crate) fn selected_imported_pointer_formal(
         &mut self,
@@ -1461,7 +1528,7 @@ impl<'a> GoNativePointRequest<'a> {
             no_application_source,
         ) {
             BoundedResolution::Complete { value, work } => {
-                let Some(canonical @ brokk_bifrost_analysis::analyzer::resolution::CanonicalTypeIdentity::Nominal {
+                let Some(canonical @ brokk_bifrost_resolution::resolution::CanonicalTypeIdentity::Nominal {
                     indirection: 1, ..
                 }) = value.canonical else {
                     return Ok(BoundedResolution::Complete { value: None, work });
@@ -1515,9 +1582,9 @@ impl<'a> GoNativePointRequest<'a> {
     ) -> Option<brokk_bifrost_analysis::analyzer::semantic_model::overlay::ModelSymbolRef> {
         use brokk_bifrost_analysis::analyzer::semantic::{ArgumentDomain, CallArgumentExpansion};
         use brokk_bifrost_analysis::analyzer::semantic_model::overlay::{
-            ModelProvider, ModelSymbolRef, SemanticModelCallApplication,
-            SemanticModelCallableDisposition, SemanticModelCallableKey,
-            SemanticModelOverlayDisposition,
+            ModelOwnerAnswer, ModelProvider, ModelRefMapping, ModelSymbolRef,
+            SemanticModelCallApplication, SemanticModelCallableDisposition,
+            SemanticModelCallableKey, SemanticModelOverlayDisposition,
         };
         let GoExternalPackageProvenance::SemanticModel {
             symbol_id,
@@ -1548,9 +1615,27 @@ impl<'a> GoNativePointRequest<'a> {
         let [owner] = owner.records.as_slice() else {
             return None;
         };
-        if owner.provenance.pack_id != *pack_id
-            || owner.provenance.pack_digest != *pack_digest
-            || owner.provenance.record_id != *record_id
+        let active = overlay.active_models()?;
+        let shards = active.shards();
+        let shard = shards.iter().find(|shard| {
+            shard.manifest.pack_id == *pack_id && shard.manifest.semantic_sha256 == *pack_digest
+        })?;
+        let contributor = ModelSymbolRef {
+            symbol_id: record_id.clone(),
+            provider: ModelProvider {
+                pack_id: shard.manifest.pack_id.clone(),
+                pack_version: shard.manifest.version.clone(),
+                pack_digest: shard.manifest.semantic_sha256.clone(),
+            },
+        };
+        let selection = active.model_provider_selection();
+        let ModelRefMapping::Mapped(owner_ref) = overlay
+            .model_canonical_ref(&contributor, &selection, cancellation)
+            .ok()?
+        else {
+            return None;
+        };
+        if owner_ref != owner.composed_identity().representative
             || owner.qualified_name != import.import.import_path
         {
             return None;
@@ -1563,10 +1648,21 @@ impl<'a> GoNativePointRequest<'a> {
             return None;
         };
         if member.owner_id.as_deref() != Some(symbol_id)
-            || member.provenance.pack_id != *pack_id
-            || member.provenance.pack_digest != *pack_digest
             || member.provenance.completeness
                 != brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelCompleteness::Complete
+        {
+            return None;
+        }
+        let Some(ModelOwnerAnswer::Declared(declarations)) = overlay
+            .model_member_declarations(&owner_ref, &selection, cancellation)
+            .ok()?
+        else {
+            return None;
+        };
+        if !declarations
+            .members
+            .iter()
+            .any(|entry| entry.member == member.composed_identity().representative)
         {
             return None;
         }
@@ -1579,7 +1675,7 @@ impl<'a> GoNativePointRequest<'a> {
                 target.arity(),
             ),
             &SemanticModelCallApplication::positional(target.arity()),
-            Some((pack_digest, &member.provenance.record_id)),
+            Some((&member.provenance.pack_digest, &member.provenance.record_id)),
         );
         if application.disposition != SemanticModelCallableDisposition::Unique
             || application
@@ -1590,10 +1686,17 @@ impl<'a> GoNativePointRequest<'a> {
         {
             return None;
         }
-        Some(ModelSymbolRef {
+        let reference = ModelSymbolRef {
             symbol_id: member.id.clone(),
             provider: ModelProvider::from(&member.provenance),
-        })
+        };
+        match overlay
+            .model_canonical_ref(&reference, &selection, cancellation)
+            .ok()?
+        {
+            ModelRefMapping::Mapped(reference) => Some(reference),
+            _ => None,
+        }
     }
 
     pub(crate) fn selected_model_import_at_qualifier(
@@ -1611,8 +1714,7 @@ impl<'a> GoNativePointRequest<'a> {
                 work: Default::default(),
             });
         };
-        let Some(context) = self
-            .operation
+        let Some(context) = (&*self.operation as &dyn GoSelectedOperation<'_>)
             .go_context_for_file(&self.base_profile, &path)?
         else {
             return Ok(BoundedResolution::Complete {
@@ -1633,8 +1735,7 @@ impl<'a> GoNativePointRequest<'a> {
             qualifier.end_byte,
         );
         let mut metrics = SelectedResolutionContextMetrics;
-        let answer = self
-            .operation
+        let answer = (&mut *self.operation as &mut dyn GoSelectedOperation<'_>)
             .resolve_native_reference_units_bounded_for_go_request(
                 prepared.context.clone(),
                 None,
@@ -1645,6 +1746,7 @@ impl<'a> GoNativePointRequest<'a> {
                 self.forward_candidate_artifacts.entry(path).or_default(),
                 &mut self.point_metrics,
             )?;
+        let answer = self.join_store_session(answer);
         Ok(answer.map(|value| {
             let SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(answer)) = value else {
                 return None;
@@ -1655,7 +1757,7 @@ impl<'a> GoNativePointRequest<'a> {
             let [binder] = answer.answer.binding().targets() else {
                 return None;
             };
-            let mount = brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedResolutionMountOrdinal::new(binder.ordinal()?);
+            let mount = brokk_bifrost_resolution::resolution::local_identity::SelectedResolutionMountOrdinal::new(binder.ordinal()?);
             let import = prepared.context.demand.modeled_imports.get(&(mount, *binder))?.clone();
             if !matches!(import.provenance, GoExternalPackageProvenance::SemanticModel { .. }) {
                 return None;
@@ -1672,14 +1774,16 @@ impl<'a> GoNativePointRequest<'a> {
         brokk_bifrost_analysis::analyzer::store::resolution_operation::go_named::GoImportDiagnosticView,
     >>{
         let path = brokk_bifrost_core::path_utils::rel_path_string(file);
-        let Some(selected) = self
-            .operation
+        let Some(selected) = (&*self.operation as &dyn GoSelectedOperation<'_>)
             .go_context_for_file(&self.base_profile, &path)?
         else {
             return Ok(None);
         };
-        self.operation
-            .go_import_diagnostic_view(selected.context_id, &path, cancellation)
+        (&*self.operation as &dyn GoSelectedOperation<'_>).go_import_diagnostic_view(
+            selected.context_id,
+            &path,
+            cancellation,
+        )
     }
 
     pub(crate) fn resolve_local_declaration(
@@ -1690,7 +1794,7 @@ impl<'a> GoNativePointRequest<'a> {
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         BoundedResolution<SelectedLocalDeclarationOutcome>,
     > {
-        self.operation
+        (&mut *self.operation as &mut dyn GoSelectedOperation<'_>)
             .resolve_local_declaration_bounded(locator, budget, cancellation)
     }
 
@@ -1702,7 +1806,7 @@ impl<'a> GoNativePointRequest<'a> {
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         BoundedResolution<SelectedSourceDeclarationCandidateOutcome>,
     > {
-        self.operation
+        (&mut *self.operation as &mut dyn GoSelectedOperation<'_>)
             .resolve_source_declaration_candidate_bounded(locator, budget, cancellation)
     }
 
@@ -1735,8 +1839,7 @@ impl<'a> GoNativePointRequest<'a> {
                 }
             });
         };
-        let result = self
-            .operation
+        let result = (&mut *self.operation as &mut dyn GoSelectedOperation<'_>)
             .resolve_native_reference_units_bounded_for_go_request(
                 prepared.context,
                 None,
@@ -1747,6 +1850,7 @@ impl<'a> GoNativePointRequest<'a> {
                 self.forward_candidate_artifacts.entry(path).or_default(),
                 &mut self.point_metrics,
             )?;
+        let result = self.join_store_session(result);
         let (located, work) = match result {
             BoundedResolution::Complete {
                 value: SelectedResolutionOperationOutcome::Native(value),
@@ -1839,17 +1943,16 @@ impl<'a> GoNativePointRequest<'a> {
         &self,
         target: &brokk_bifrost_core::analyzer::model::CodeUnit,
         cancellation: &CancellationToken,
-    ) -> brokk_bifrost_analysis::analyzer::store::Result<
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::go_method_family::GoMethodFamily,
+    ) -> brokk_bifrost_store::analyzer::store::Result<
+        brokk_bifrost_store::analyzer::store::resolution_operation::go_method_family::GoMethodFamily,
     >{
-        use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_rows::GoReverseCandidateOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::GoReverseCandidateOutcome;
         let path = brokk_bifrost_core::path_utils::rel_path_string(target.source());
-        let (context, profile) = self
-            .operation
+        let (context, profile) = (&*self.operation as &dyn GoSelectedOperation<'_>)
             .go_contexts_for_file(&self.base_profile, &path)?
             .pop()
             .expect("target belongs to a context");
-        match self.operation.go_reverse_candidate_sites(
+        match (&*self.operation as &dyn GoSelectedOperation<'_>).go_reverse_candidate_sites(
             target,
             context.context_id,
             true,
@@ -1859,10 +1962,10 @@ impl<'a> GoNativePointRequest<'a> {
             GoReverseCandidateOutcome::Ready(candidates) => Ok(candidates.family),
             GoReverseCandidateOutcome::TargetUncovered(reason)
             | GoReverseCandidateOutcome::Unavailable(reason) => Err(
-                brokk_bifrost_analysis::analyzer::store::StoreError::new(reason),
+                brokk_bifrost_store::analyzer::store::StoreError::new(reason),
             ),
             GoReverseCandidateOutcome::Cancelled => Err(
-                brokk_bifrost_analysis::analyzer::store::StoreError::new("family query cancelled"),
+                brokk_bifrost_store::analyzer::store::StoreError::new("family query cancelled"),
             ),
         }
     }
@@ -1909,27 +2012,18 @@ impl<'a> GoNativePointRequest<'a> {
                 message: "selected Go package/import base profile is unavailable".into(),
             });
         };
-        let operation = match brokk_bifrost_analysis::analyzer::native_points::open_native_point_operation_with_input(&go.inner, cancellation, |input| input.with_model_authority(overlay.clone().map(|overlay| overlay as Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>)))? {
-            SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
-            SelectedResolutionOperationOpenOutcome::Unavailable(reason) => {
-                return Ok(GoNativePointRequestOpen::Unavailable {
-                    kind: "native_unavailable",
-                    message: format!("{reason:?}"),
-                });
-            }
-            SelectedResolutionOperationOpenOutcome::Stale(reason) => {
-                return Ok(GoNativePointRequestOpen::Unavailable {
-                    kind: "native_stale",
-                    message: format!("{reason:?}"),
-                });
-            }
-            SelectedResolutionOperationOpenOutcome::Cancelled => {
-                return Ok(GoNativePointRequestOpen::Cancelled);
-            }
-        };
-        Ok(GoNativePointRequestOpen::Ready(Box::new(Self {
+        let epoch = brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::resolution_epoch(go);
+        if !go.summary_context_ready(go.inner.analyzer_store(), epoch)? {
+            return Ok(GoNativePointRequestOpen::Unavailable {
+                kind: "resolution_not_prepared",
+                message: "Go summaries have not been prepared for the selected view".into(),
+            });
+        }
+        Ok(NativePointOpen::from(brokk_bifrost_analysis::analyzer::native_points::open_native_point_operation_with_input(&go.inner, cancellation, |input| input.with_go_summaries_ready().with_model_authority(overlay.clone().map(|overlay| overlay as Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>)))?).map(|operation| Box::new(Self {
             go,
             operation,
+            #[cfg(any(test, feature = "test-support"))]
+            oracle_operation_for_test: None,
             base_profile,
             overlay,
             files: HashMap::default(),
@@ -1954,8 +2048,7 @@ impl<'a> GoNativePointRequest<'a> {
         let opened = Self::open(go, overlay, cancellation)?;
         if let GoNativePointRequestOpen::Ready(request) = &opened {
             let path = brokk_bifrost_core::path_utils::rel_path_string(file);
-            if request
-                .operation
+            if (&*request.operation as &dyn GoSelectedOperation<'_>)
                 .go_context_for_file(&request.base_profile, &path)?
                 .is_none()
             {
@@ -1968,47 +2061,22 @@ impl<'a> GoNativePointRequest<'a> {
         Ok(opened)
     }
 
-    fn open_for_query(
-        query: BoundedReceiverQuery<'a>,
-        profile: &mut Option<GoPointWorkProfile>,
-    ) -> brokk_bifrost_analysis::analyzer::store::Result<GoNativePointRequestOpen<'a>> {
-        let Some(go) = resolve_analyzer::<GoAnalyzer>(query.analyzer) else {
-            return Ok(GoNativePointRequestOpen::Unavailable {
-                kind: "native_analyzer_unavailable",
-                message: "Go analyzer is unavailable".into(),
-            });
-        };
-        let cancellation = query.cancellation.cloned().unwrap_or_default();
-        let open_started = profile.as_ref().map(|_| Instant::now());
-        // The delegate owns the store, but a composite analyzer may own the
-        // overlay authority. Include overlay acquisition in the open interval.
-        let opened = Self::open_for_file(
-            go,
-            query.file,
-            super::selected_go_model_overlay(query.analyzer),
-            &cancellation,
-        );
-        let open_nanos = open_started.map_or(0, |started| started.elapsed().as_nanos());
-        if let Some(profile) = profile {
-            profile.open_nanos = open_nanos;
-        }
-        opened
-    }
-
     /// The selected operation and Go context the unit-summary differential test
     /// uses as the incumbent readers' oracle.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
-    pub fn oracle_for_test(
-        &mut self,
-        path: &str,
-    ) -> (&mut SelectedResolutionOperation<'a, 'a>, i64) {
-        let context = self
-            .operation
+    pub fn oracle_for_test(&mut self, path: &str) -> (&mut ConcretePointOperationForTest<'a>, i64) {
+        if self.oracle_operation_for_test.is_none() {
+            let operation = self.concrete_operation_for_test();
+            operation.initialize_go_base_profile(&self.base_profile);
+            self.oracle_operation_for_test = Some(operation);
+        }
+        let operation = self.oracle_operation_for_test.as_mut().unwrap();
+        let context = operation
             .go_context_for_file(&self.base_profile, path)
             .expect("select oracle context")
             .expect("oracle source belongs to a context");
-        (&mut self.operation, context.context_id)
+        (operation, context.context_id)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2069,13 +2137,14 @@ impl<'a> GoNativePointRequest<'a> {
         let Some(anchor) = go_point_receiver_anchor(query.site, tree, query.source) else {
             return Ok(None);
         };
-        let Some(slot) = self.operation.go_point_receiver_slot(
-            file_context.context.demand.context_id,
-            path,
-            query.site.focus_start_byte,
-            query.site.focus_end_byte,
-            cancellation,
-        )?
+        let Some(slot) = (&*self.operation as &dyn GoSelectedOperation<'_>)
+            .go_point_receiver_slot(
+                file_context.context.demand.context_id,
+                path,
+                query.site.focus_start_byte,
+                query.site.focus_end_byte,
+                cancellation,
+            )?
         else {
             return Ok(None);
         };
@@ -2088,7 +2157,7 @@ impl<'a> GoNativePointRequest<'a> {
             binding_reference,
         ) = if let Some(binding) = anchor.binding.as_ref() {
             let Some((package_id, source_role, binding_anchor)) =
-                self.operation.go_point_binding_type_anchor(
+                (&*self.operation as &dyn GoSelectedOperation<'_>).go_point_binding_type_anchor(
                     file_context.context.demand.context_id,
                     path,
                     binding.declaration_start_byte,
@@ -2110,13 +2179,14 @@ impl<'a> GoNativePointRequest<'a> {
                     reference_bindings,
                     typed_slots,
                     ..
-                } = self.operation.resolve_go_receiver_anchor_member(
-                    file_context.context.demand.context_id,
-                    package_id,
-                    &source_role,
-                    &binding_anchor,
-                    cancellation,
-                )?
+                } = (&*self.operation as &dyn GoSelectedOperation<'_>)
+                    .resolve_go_receiver_anchor_member(
+                        file_context.context.demand.context_id,
+                        package_id,
+                        &source_role,
+                        &binding_anchor,
+                        cancellation,
+                    )?
                 else {
                     return Ok(None);
                 };
@@ -2140,7 +2210,7 @@ impl<'a> GoNativePointRequest<'a> {
             }
         } else if let Some(owner_type_name) = anchor.owner_type_name.as_deref() {
             let Some((package_id, source_role, selected_anchor)) =
-                self.operation.go_point_receiver_type_anchor(
+                (&*self.operation as &dyn GoSelectedOperation<'_>).go_point_receiver_type_anchor(
                     file_context.context.demand.context_id,
                     path,
                     anchor.kind,
@@ -2164,17 +2234,14 @@ impl<'a> GoNativePointRequest<'a> {
             let (call_start, call_end) = anchor
                 .owner_call_reference
                 .expect("a Go receiver anchor has a type name or call-result anchor");
-            let Some(call_reference) = self.operation.go_point_call_reference_at(
-                path,
-                call_start,
-                call_end,
-                cancellation,
-            )?
+            let Some(call_reference) = (&*self.operation as &dyn GoSelectedOperation<'_>)
+                .go_point_call_reference_at(path, call_start, call_end, cancellation)?
             else {
                 return Ok(None);
             };
-            let Some((package_id, source_role, call_anchor)) =
-                self.operation.go_point_callable_result_anchor(
+            let Some((package_id, source_role, call_anchor)) = (&*self.operation
+                as &dyn GoSelectedOperation<'_>)
+                .go_point_callable_result_anchor(
                     file_context.context.demand.context_id,
                     path,
                     call_reference,
@@ -2183,28 +2250,24 @@ impl<'a> GoNativePointRequest<'a> {
             else {
                 return Ok(None);
             };
-            let Some(call_types) = self.operation.go_receiver_anchor_types(
-                file_context.context.demand.context_id,
-                package_id,
-                &source_role,
-                &call_anchor,
-                cancellation,
-            )?
+            let Some(call_types) = (&*self.operation as &dyn GoSelectedOperation<'_>)
+                .go_receiver_anchor_types(
+                    file_context.context.demand.context_id,
+                    package_id,
+                    &source_role,
+                    &call_anchor,
+                    cancellation,
+                )?
             else {
                 return Ok(None);
             };
-            let Some(owner_type_name) = self
-                .operation
+            let Some(owner_type_name) = (&*self.operation as &dyn GoSelectedOperation<'_>)
                 .go_point_type_name(call_types.receiver_type.identity(), cancellation)?
             else {
                 return Ok(None);
             };
-            let Some(result_slot) = self.operation.go_point_callable_result_slot(
-                path,
-                call_reference,
-                0,
-                cancellation,
-            )?
+            let Some(result_slot) = (&*self.operation as &dyn GoSelectedOperation<'_>)
+                .go_point_callable_result_slot(path, call_reference, 0, cancellation)?
             else {
                 return Ok(None);
             };
@@ -2216,13 +2279,13 @@ impl<'a> GoNativePointRequest<'a> {
             let mut chain_slots = call_types.typed_slots.into_vec();
             chain_slots.push((
                 result_slot,
-                brokk_bifrost_analysis::analyzer::resolution::model::ResolutionSlotValue::runtime(
+                brokk_bifrost_resolution::resolution::model::ResolutionSlotValue::runtime(
                     call_types.receiver_type,
                     false,
                 ),
             ));
             let Some((member_package_id, member_source_role, selected_anchor)) =
-                self.operation.go_point_receiver_type_anchor(
+                (&*self.operation as &dyn GoSelectedOperation<'_>).go_point_receiver_type_anchor(
                     file_context.context.demand.context_id,
                     path,
                     anchor.kind,
@@ -2251,7 +2314,7 @@ impl<'a> GoNativePointRequest<'a> {
             member_result_type,
             reference_bindings,
             typed_slots,
-        } = self.operation.resolve_go_receiver_anchor_member(
+        } = (&*self.operation as &dyn GoSelectedOperation<'_>).resolve_go_receiver_anchor_member(
             file_context.context.demand.context_id,
             package_id,
             &source_role,
@@ -2261,35 +2324,36 @@ impl<'a> GoNativePointRequest<'a> {
         else {
             return Ok(None);
         };
-        let Some(query_reference) = self.operation.go_point_reference_at(
-            path,
-            query.site.focus_start_byte,
-            query.site.focus_end_byte,
-            cancellation,
-        )?
+        let Some(query_reference) = (&*self.operation as &dyn GoSelectedOperation<'_>)
+            .go_point_reference_at(
+                path,
+                query.site.focus_start_byte,
+                query.site.focus_end_byte,
+                cancellation,
+            )?
         else {
             return Ok(None);
         };
         let query_result_slot = if let Some(result_type) = member_result_type {
-            self.operation
+            (&*self.operation as &dyn GoSelectedOperation<'_>)
                 .go_point_callable_result_slot(path, query_reference, 0, cancellation)?
                 .map(|slot| (slot, result_type))
         } else {
             None
         };
-        let Some(anchor_reference) = self.operation.go_point_reference_at(
-            path,
-            anchor.reference_start_byte,
-            anchor.reference_end_byte,
-            cancellation,
-        )?
+        let Some(anchor_reference) = (&*self.operation as &dyn GoSelectedOperation<'_>)
+            .go_point_reference_at(
+                path,
+                anchor.reference_start_byte,
+                anchor.reference_end_byte,
+                cancellation,
+            )?
         else {
             return Ok(None);
         };
         if let Some((start_byte, end_byte, definition)) = binding_reference {
-            let Some(reference) =
-                self.operation
-                    .go_point_reference_at(path, start_byte, end_byte, cancellation)?
+            let Some(reference) = (&*self.operation as &dyn GoSelectedOperation<'_>)
+                .go_point_reference_at(path, start_byte, end_byte, cancellation)?
             else {
                 return Ok(None);
             };
@@ -2357,7 +2421,8 @@ impl<'a> GoNativePointRequest<'a> {
         self.files.clear();
         self.file_context_reads.clear();
         self.forward_candidate_artifacts.clear();
-        self.operation.discard_go_request_derived_state();
+        (&mut *self.operation as &mut dyn GoSelectedOperation<'_>)
+            .discard_go_request_derived_state();
     }
 
     #[cfg(test)]
@@ -2405,18 +2470,16 @@ impl<'a> GoNativePointRequest<'a> {
 
     #[cfg(test)]
     pub(crate) fn snapshot_hits_for_test(&self) -> usize {
-        self.go
-            .inner
-            .store_context
-            .store
-            .cache_budget
-            .go_prepared_context_hits_for_test()
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            self.go.inner.store_context.store.as_ref(),
+        )
+        .cache_budget
+        .go_prepared_context_hits_for_test()
     }
 
     #[cfg(test)]
     pub(crate) fn assert_demand_deadline_at_preparation_boundary_for_test(&self, path: &str) {
-        let selected = self
-            .operation
+        let selected = (&*self.operation as &dyn GoSelectedOperation<'_>)
             .go_context_for_file(&self.base_profile, path)
             .unwrap()
             .unwrap();
@@ -2507,21 +2570,19 @@ impl<'a> GoNativePointRequest<'a> {
         if cancellation.is_cancelled() {
             return Ok(None);
         }
-        let Some(selected) = self
-            .operation
+        let Some(selected) = (&*self.operation as &dyn GoSelectedOperation<'_>)
             .go_context_for_file(&self.base_profile, path)?
         else {
             return Ok(None);
         };
-        let GoPreparedImportContextOutcome::Ready(context) = self
-            .operation
+        let GoPreparedImportContextOutcome::Ready(context) = (&*self.operation
+            as &dyn GoSelectedOperation<'_>)
             .go_file_import_context(selected.context_id, path, cancellation)?
         else {
             return Ok(None);
         };
-        let selected_imports =
-            self.operation
-                .go_selected_external_imports(selected.context_id, path, cancellation)?;
+        let selected_imports = (&*self.operation as &dyn GoSelectedOperation<'_>)
+            .go_selected_external_imports(selected.context_id, path, cancellation)?;
         if cancellation.is_cancelled() {
             return Ok(None);
         }
@@ -2540,6 +2601,7 @@ impl<'a> GoNativePointRequest<'a> {
 
     fn revalidate_answer<T>(
         &mut self,
+        analyzer: &dyn IAnalyzer,
         answer: BoundedResolution<T>,
         cancellation: &CancellationToken,
         unavailable: impl FnOnce(&'static str, String) -> T,
@@ -2547,35 +2609,24 @@ impl<'a> GoNativePointRequest<'a> {
         let BoundedResolution::Complete { value, work } = answer else {
             return answer;
         };
-        let failed =
-            match self
-                .operation
-                .finish_native(value, &ResolutionCompletion::Complete, cancellation)
-            {
-                Ok(SelectedResolutionOperationOutcome::Native(value)) => {
-                    return BoundedResolution::Complete { value, work };
-                }
-                Ok(SelectedResolutionOperationOutcome::Cancelled(_)) => {
-                    return BoundedResolution::Cancelled { work };
-                }
-                Ok(SelectedResolutionOperationOutcome::Stale(reason)) => {
-                    ("native_stale", format!("{reason:?}"))
-                }
-                Ok(SelectedResolutionOperationOutcome::Unavailable(reason)) => {
-                    ("native_unavailable", format!("{reason:?}"))
-                }
-                Err(error) => ("native_store_error", error.to_string()),
-            };
-        BoundedResolution::Complete {
-            value: unavailable(failed.0, failed.1),
-            work,
+        let result = (&mut *self.operation as &mut dyn GoSelectedOperation<'_>)
+            .finish_native(value, &ResolutionCompletion::Complete, cancellation)
+            .map(native_operation_outcome);
+        let result = retained_native_point_result(analyzer, result);
+        match result {
+            NativePointOpen::Ready(value) => BoundedResolution::Complete { value, work },
+            NativePointOpen::Unavailable { kind, message } => BoundedResolution::Complete {
+                value: unavailable(kind, message),
+                work,
+            },
+            NativePointOpen::Cancelled => BoundedResolution::Cancelled { work },
         }
     }
 
     pub(crate) fn go_static_type_member(
         &mut self,
         query: BoundedReceiverQuery<'_>,
-        receiver: brokk_bifrost_analysis::analyzer::resolution::ResolutionTypeRef,
+        receiver: brokk_bifrost_resolution::resolution::ResolutionTypeRef,
         member_name: &str,
         receiver_addressable: bool,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<BoundedResolution<Option<brokk_bifrost_analysis::analyzer::store::resolution_operation::go_receiver_anchor::GoStaticTypeMember>>>{
@@ -2586,9 +2637,10 @@ impl<'a> GoNativePointRequest<'a> {
         let Some(context) = self.file_context(&path, &cancellation)? else {
             return Ok(session.finish(None));
         };
-        let lookup = self.operation.go_static_member_lookup(member_name);
+        let lookup =
+            (&*self.operation as &dyn GoSelectedOperation<'_>).go_static_member_lookup(member_name);
         Ok(
-            match self.operation.go_static_type_member(
+            match (&mut *self.operation as &mut dyn GoSelectedOperation<'_>).go_static_type_member(
                 context.context,
                 &path,
                 receiver,
@@ -2634,11 +2686,8 @@ impl<'a> GoNativePointRequest<'a> {
         };
         use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
         let session = ResolutionSession::bounded(budget, Some(cancellation));
-        let projected = self.operation.selected_hierarchy_definition_units(
-            &[definition],
-            cancellation,
-            &session,
-        );
+        let projected = (&*self.operation as &dyn GoSelectedOperation<'_>)
+            .selected_hierarchy_definition_units(&[definition], cancellation, &session);
         let unit = match projected {
             Ok(SelectedNativeDefinitions::Ready(definitions)) => match definitions.as_slice() {
                 [(_, SelectedNativeDefinition::Unit(unit))] => Some(unit.clone()),
@@ -2650,7 +2699,7 @@ impl<'a> GoNativePointRequest<'a> {
                 None
             }
             Err(error) => {
-                self.go.record_query_failure(error);
+                record_native_point_failure(self.go, error);
                 None
             }
         };
@@ -2671,6 +2720,7 @@ impl<'a> GoNativePointRequest<'a> {
     ) -> BoundedResolution<TypeLookupOutcome> {
         let answer = self.resolve_type_inner(query, None, None, evidence);
         self.revalidate_answer(
+            query.analyzer,
             answer,
             &query.cancellation.cloned().unwrap_or_default(),
             |kind, message| unavailable_type(query.site, kind, message),
@@ -2682,6 +2732,7 @@ impl<'a> GoNativePointRequest<'a> {
         query: BoundedReceiverQuery<'_>,
     ) -> BoundedResolution<Option<GoAggregateOwner>> {
         let mut selected_owner = None;
+        let mut selected_type_object = false;
         let answer = self.resolve_type_with_evidence(query, |evidence| {
             if let SelectedNativeTypes::Ready {
                 nominal,
@@ -2689,12 +2740,18 @@ impl<'a> GoNativePointRequest<'a> {
                 ..
             } = &evidence.value_types
             {
-                selected_owner = selected_nominal_leaf_owner(evidence, nominal, external_owners);
+                selected_type_object = evidence.query_result_slot.is_none();
+                selected_owner = if selected_type_object {
+                    selected_nominal_type_object_owner(evidence, nominal, external_owners)
+                } else {
+                    selected_nominal_leaf_owner(evidence, nominal, external_owners)
+                };
             }
         });
         match answer {
             BoundedResolution::Complete { value, work } => BoundedResolution::Complete {
-                value: (value.status == TypeLookupStatus::Resolved)
+                value: (value.status == TypeLookupStatus::Resolved
+                    || (selected_type_object && value.status == TypeLookupStatus::NoType))
                     .then_some(selected_owner)
                     .flatten(),
                 work,
@@ -2715,16 +2772,15 @@ impl<'a> GoNativePointRequest<'a> {
         member: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::ModelSymbolRef,
         cancellation: &CancellationToken,
     ) -> Option<(
-        Vec<Option<brokk_bifrost_analysis::analyzer::resolution::CanonicalTypeIdentity>>,
+        Vec<Option<brokk_bifrost_resolution::resolution::CanonicalTypeIdentity>>,
         usize,
     )> {
-        match self
-            .operation
+        match (&*self.operation as &dyn GoSelectedOperation<'_>)
             .go_selected_callable_result_types(member, cancellation)
         {
             Ok(answer) => answer,
             Err(error) => {
-                self.go.record_query_failure(error);
+                record_native_point_failure(self.go, error);
                 None
             }
         }
@@ -2799,7 +2855,7 @@ impl<'a> GoNativePointRequest<'a> {
             ..query
         };
         use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::{
-            SelectedNativeDefinition, SelectedNativeDefinitions, project_native_definition_units,
+            SelectedNativeDefinition, SelectedNativeDefinitions,
         };
         let locator = SelectedSemanticLocator::for_declaration_range(
             "go",
@@ -2807,13 +2863,20 @@ impl<'a> GoNativePointRequest<'a> {
             binding.start_byte,
             binding.end_byte,
         );
-        let lookup = match self.operation.declaration_at_range_bounded(
-            &locator,
-            query.budget,
-            &cancellation,
-            project_native_definition_units,
-            SelectedNativeDefinitions::Cancelled,
-        ) {
+        let lookup = match (&mut *self.operation as &mut dyn GoSelectedOperation<'_>)
+            .declaration_at_range_bounded(
+                &locator,
+                query.budget,
+                &cancellation,
+                |operation, definitions, cancellation, session| {
+                    operation.selected_hierarchy_definition_units(
+                        definitions,
+                        cancellation,
+                        session,
+                    )
+                },
+                SelectedNativeDefinitions::Cancelled,
+            ) {
             Ok(Some(lookup)) => lookup,
             Ok(None) => {
                 return BoundedResolution::Complete {
@@ -2822,7 +2885,7 @@ impl<'a> GoNativePointRequest<'a> {
                 };
             }
             Err(error) => {
-                query.analyzer.record_query_failure(error);
+                record_native_point_failure(query.analyzer, error);
                 return BoundedResolution::Complete {
                     value: empty(),
                     work: syntax_work,
@@ -2967,18 +3030,18 @@ impl<'a> GoNativePointRequest<'a> {
 
     fn canonical_declared_type_shape(
         &self,
-        shape: &brokk_bifrost_analysis::analyzer::resolution::FactProjectedTypeShape,
+        shape: &brokk_bifrost_resolution::resolution::FactProjectedTypeShape,
         nominal: &[(SemanticId, [u8; 32])],
-        intrinsic: &[brokk_bifrost_analysis::analyzer::resolution::FactIntrinsicTypeDescriptor],
+        intrinsic: &[brokk_bifrost_resolution::resolution::FactIntrinsicTypeDescriptor],
         external_owners: &[(
             SemanticId,
-            brokk_bifrost_analysis::analyzer::resolution::ExternalOwnerIdentity,
+            brokk_bifrost_resolution::resolution::ExternalOwnerIdentity,
         )],
-    ) -> Option<brokk_bifrost_analysis::analyzer::resolution::CanonicalTypeIdentity> {
-        use brokk_bifrost_analysis::analyzer::resolution::{
-            canonical_projected_type_identity, local_identity::SharedNameInterner,
-        };
-        let names = self.operation.ready().shared_names();
+    ) -> Option<brokk_bifrost_resolution::resolution::CanonicalTypeIdentity> {
+        use brokk_bifrost_resolution::resolution::canonical_projected_type_identity;
+        let names = (&*self.operation as &dyn GoSelectedOperation<'_>)
+            .inventory()
+            .shared_names();
         canonical_projected_type_identity(shape, |identity| {
             if let Some((_, digest)) = nominal.iter().find(|(owner, _)| *owner == identity) {
                 return Some(*digest);
@@ -2992,14 +3055,13 @@ impl<'a> GoNativePointRequest<'a> {
                 .iter()
                 .find(|descriptor| descriptor.identity() == identity)
                 .and_then(|descriptor| {
-                    brokk_bifrost_analysis::analyzer::resolution::universe::lookup(
+                    brokk_bifrost_resolution::resolution::universe::lookup(
                         Language::Go,
                         brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type,
                         descriptor.spelling(),
                     )
                 })?;
-            (brokk_bifrost_analysis::analyzer::resolution::universe::identity_digest(universe)
-                == digest)
+            (brokk_bifrost_resolution::resolution::universe::identity_digest(universe) == digest)
                 .then_some(digest)
         })
     }
@@ -3009,9 +3071,8 @@ impl<'a> GoNativePointRequest<'a> {
         query: BoundedReceiverQuery<'_>,
         call: brokk_bifrost_core::analyzer::model::Range,
         ordinal: u32,
-    ) -> BoundedResolution<
-        Option<brokk_bifrost_analysis::analyzer::resolution::CanonicalTypeIdentity>,
-    > {
+    ) -> BoundedResolution<Option<brokk_bifrost_resolution::resolution::CanonicalTypeIdentity>>
+    {
         let unknown = || BoundedResolution::Complete {
             value: None,
             work: Default::default(),
@@ -3058,16 +3119,17 @@ impl<'a> GoNativePointRequest<'a> {
         let path = brokk_bifrost_core::path_utils::rel_path_string(query.file);
         let selected =
             (|| -> brokk_bifrost_analysis::analyzer::store::Result<Option<SemanticId>> {
-                let Some(reference) = self.operation.go_point_reference_at(
-                    &path,
-                    name.start_byte(),
-                    name.end_byte(),
-                    &cancellation,
-                )?
+                let Some(reference) = (&*self.operation as &dyn GoSelectedOperation<'_>)
+                    .go_point_reference_at(
+                        &path,
+                        name.start_byte(),
+                        name.end_byte(),
+                        &cancellation,
+                    )?
                 else {
                     return Ok(None);
                 };
-                self.operation.go_point_callable_result_slot(
+                (&*self.operation as &dyn GoSelectedOperation<'_>).go_point_callable_result_slot(
                     &path,
                     reference,
                     ordinal,
@@ -3078,7 +3140,7 @@ impl<'a> GoNativePointRequest<'a> {
             Ok(Some(slot)) => slot,
             Ok(None) => return unknown(),
             Err(error) => {
-                query.analyzer.record_query_failure(error);
+                record_native_point_failure(query.analyzer, error);
                 return unknown();
             }
         };
@@ -3118,9 +3180,10 @@ impl<'a> GoNativePointRequest<'a> {
                 }
             },
         );
-        let answer = self.revalidate_answer(answer, &cancellation, |kind, message| {
-            unavailable_type(&callee_site, kind, message)
-        });
+        let answer =
+            self.revalidate_answer(query.analyzer, answer, &cancellation, |kind, message| {
+                unavailable_type(&callee_site, kind, message)
+            });
         let canonical = evidence.and_then(|(shape, nominal, intrinsic, external)| {
             self.canonical_declared_type_shape(&shape, &nominal, &intrinsic, &external)
         });
@@ -3152,6 +3215,7 @@ impl<'a> GoNativePointRequest<'a> {
             before_finish(self);
         }
         self.revalidate_answer(
+            query.analyzer,
             answer,
             &query.cancellation.cloned().unwrap_or_default(),
             |kind, message| unavailable_type(query.site, kind, message),
@@ -3190,8 +3254,9 @@ impl<'a> GoNativePointRequest<'a> {
                 };
             }
             Err(error) => {
+                let (kind, message) = record_native_point_failure(query.analyzer, error);
                 return BoundedResolution::Complete {
-                    value: unavailable_type(query.site, "native_store_error", error.to_string()),
+                    value: unavailable_type(query.site, kind, message),
                     work: ReceiverAnalysisWork::default(),
                 };
             }
@@ -3241,18 +3306,14 @@ impl<'a> GoNativePointRequest<'a> {
             })
             .and_then(go_point_argument_value_anchor);
         let expression_value = if let Some((start, end)) = expression_anchor {
-            match self
-                .operation
+            match (&*self.operation as &dyn GoSelectedOperation<'_>)
                 .go_point_expression_value_slot_at(&path, start, end, &cancellation)
             {
                 Ok(slot) => slot,
                 Err(error) => {
+                    let (kind, message) = record_native_point_failure(query.analyzer, error);
                     return BoundedResolution::Complete {
-                        value: unavailable_type(
-                            query.site,
-                            "native_store_error",
-                            error.to_string(),
-                        ),
+                        value: unavailable_type(query.site, kind, message),
                         work: ReceiverAnalysisWork::default(),
                     };
                 }
@@ -3274,21 +3335,21 @@ impl<'a> GoNativePointRequest<'a> {
             ..query
         };
         let receiver_overlay = if let Some(tree) = query.tree.or(parsed_tree.as_ref()) {
-            match self.point_receiver_slot_type_overlay(
-                &path,
-                &file_context,
-                selected_query,
-                tree,
-                &cancellation,
+            match brokk_bifrost_analysis::analyzer::usages::common::memo_store_result(
+                &self.go.inner,
+                self.point_receiver_slot_type_overlay(
+                    &path,
+                    &file_context,
+                    selected_query,
+                    tree,
+                    &cancellation,
+                ),
             ) {
                 Ok(overlay) => overlay,
                 Err(error) => {
+                    let (kind, message) = record_native_point_failure(query.analyzer, error);
                     return BoundedResolution::Complete {
-                        value: unavailable_type(
-                            query.site,
-                            "native_store_error",
-                            error.to_string(),
-                        ),
+                        value: unavailable_type(query.site, kind, message),
                         work: ReceiverAnalysisWork::default(),
                     };
                 }
@@ -3334,8 +3395,7 @@ impl<'a> GoNativePointRequest<'a> {
             .then(brokk_bifrost_core::cache_db::sql_profile::totals_with_rows)
             .flatten();
         let native_started = self.record_work.then(Instant::now);
-        let native = self
-            .operation
+        let native = (&mut *self.operation as &mut dyn GoSelectedOperation<'_>)
             .resolve_native_reference_types_bounded_for_go_request(
                 file_context.context,
                 expression_value,
@@ -3359,13 +3419,26 @@ impl<'a> GoNativePointRequest<'a> {
         }
         match native {
             Ok(BoundedResolution::Complete { value, work }) => {
-                match value {
-                    SelectedResolutionOperationOutcome::Native(
-                        SelectedResolutionLocated::Found(answer),
-                    ) => {
+                match native_operation_outcome(value) {
+                    NativePointOpen::Ready(SelectedResolutionLocated::Found(answer)) => {
+                        #[cfg(test)]
+                        let mut answer = answer;
+                        #[cfg(test)]
+                        TEST_TYPE_BINDING_STOP.with(|stop| {
+                            if let Some(reason) = stop.get() {
+                                TEST_TYPE_BINDING_OBSERVATIONS
+                                    .with(|count| count.set(count.get() + 1));
+                                answer.answer.combine_binding_completion(
+                                    &ResolutionCompletion::incomplete([reason]),
+                                );
+                            }
+                        });
                         evidence(&answer);
                         match answer.value_types {
                         brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeTypes::Cancelled => {
+                            brokk_bifrost_analysis::analyzer::native_points::join_selected_binding_stop(
+                                query.analyzer, answer.answer.binding().completion(), &[],
+                            );
                             BoundedResolution::Cancelled { work }
                         }
                         // A whole expression's type anchor retains TypeReference
@@ -3391,22 +3464,23 @@ impl<'a> GoNativePointRequest<'a> {
                                             && parent.child_by_field_name("type") == Some(selected)
                                     })
                                 }) {
-                                    adapt_type_answer(query.site, brokk_bifrost_core::analyzer::model::Language::Go, answer)
+                                    adapt_type_answer(query.analyzer, query.site, brokk_bifrost_core::analyzer::model::Language::Go, answer)
                                 } else {
+                                    brokk_bifrost_analysis::analyzer::native_points::join_selected_binding_stop(
+                                        query.analyzer, answer.answer.binding().completion(), &[],
+                                    );
                                     go_type_name_site_outcome(query.site)
                                 },
                                 work,
                             }
                         }
                         _ => BoundedResolution::Complete {
-                            value: adapt_type_answer(query.site, brokk_bifrost_core::analyzer::model::Language::Go, answer),
+                            value: adapt_type_answer(query.analyzer, query.site, brokk_bifrost_core::analyzer::model::Language::Go, answer),
                             work,
                         },
                     }
                     }
-                    SelectedResolutionOperationOutcome::Native(
-                        SelectedResolutionLocated::Missing(_),
-                    ) => {
+                    NativePointOpen::Ready(SelectedResolutionLocated::Missing(_)) => {
                         let value =
                             go_interface_method_owner_type(query, self.go).unwrap_or_else(|| {
                                 let type_parameter_declaration =
@@ -3439,29 +3513,11 @@ impl<'a> GoNativePointRequest<'a> {
                             });
                         BoundedResolution::Complete { value, work }
                     }
-                    SelectedResolutionOperationOutcome::Unavailable(reason) => {
-                        BoundedResolution::Complete {
-                            value: unavailable_type(
-                                query.site,
-                                "native_unavailable",
-                                format!("{reason:?}"),
-                            ),
-                            work,
-                        }
-                    }
-                    SelectedResolutionOperationOutcome::Stale(reason) => {
-                        BoundedResolution::Complete {
-                            value: unavailable_type(
-                                query.site,
-                                "native_stale",
-                                format!("{reason:?}"),
-                            ),
-                            work,
-                        }
-                    }
-                    SelectedResolutionOperationOutcome::Cancelled(_) => {
-                        BoundedResolution::Cancelled { work }
-                    }
+                    NativePointOpen::Unavailable { kind, message } => BoundedResolution::Complete {
+                        value: unavailable_type(query.site, kind, message),
+                        work,
+                    },
+                    NativePointOpen::Cancelled => BoundedResolution::Cancelled { work },
                 }
             }
             Ok(BoundedResolution::Exceeded { limit, work }) => {
@@ -3471,10 +3527,13 @@ impl<'a> GoNativePointRequest<'a> {
                 BoundedResolution::Unavailable { reason, work }
             }
             Ok(BoundedResolution::Cancelled { work }) => BoundedResolution::Cancelled { work },
-            Err(error) => BoundedResolution::Complete {
-                value: unavailable_type(query.site, "native_store_error", error.to_string()),
-                work: ReceiverAnalysisWork::default(),
-            },
+            Err(error) => {
+                let (kind, message) = record_native_point_failure(query.analyzer, error);
+                BoundedResolution::Complete {
+                    value: unavailable_type(query.site, kind, message),
+                    work: ReceiverAnalysisWork::default(),
+                }
+            }
         }
     }
 
@@ -3522,16 +3581,10 @@ impl<'a> GoNativePointRequest<'a> {
                 );
             }
             Err(error) => {
+                let (kind, message) = record_native_point_failure(query.analyzer, error);
                 return (
                     BoundedResolution::Complete {
-                        value: (
-                            unavailable_definition(
-                                query.site,
-                                "native_store_error",
-                                error.to_string(),
-                            ),
-                            None,
-                        ),
+                        value: (unavailable_definition(query.site, kind, message), None),
                         work: ReceiverAnalysisWork::default(),
                     },
                     Vec::new(),
@@ -3565,25 +3618,22 @@ impl<'a> GoNativePointRequest<'a> {
             .then(|| crate::analyzer::usages::get_definition::go::parse_go_tree(query.source))
             .flatten();
         let receiver_overlay = if let Some(tree) = query.tree.or(parsed_tree.as_ref()) {
-            match self.point_receiver_slot_type_overlay(
-                &path,
-                &file_context,
-                query,
-                tree,
-                &cancellation,
+            match brokk_bifrost_analysis::analyzer::usages::common::memo_store_result(
+                &self.go.inner,
+                self.point_receiver_slot_type_overlay(
+                    &path,
+                    &file_context,
+                    query,
+                    tree,
+                    &cancellation,
+                ),
             ) {
                 Ok(overlay) => overlay,
                 Err(error) => {
+                    let (kind, message) = record_native_point_failure(query.analyzer, error);
                     return (
                         BoundedResolution::Complete {
-                            value: (
-                                unavailable_definition(
-                                    query.site,
-                                    "native_store_error",
-                                    error.to_string(),
-                                ),
-                                None,
-                            ),
+                            value: (unavailable_definition(query.site, kind, message), None),
                             work: ReceiverAnalysisWork::default(),
                         },
                         Vec::new(),
@@ -3600,13 +3650,12 @@ impl<'a> GoNativePointRequest<'a> {
             query.site.focus_start_byte,
             query.site.focus_end_byte,
         );
-        let declaration = self.operation.declaration_at_range_bounded(
+        let declaration = (&mut *self.operation as &mut dyn GoSelectedOperation<'_>).declaration_at_range_bounded(
             &declaration_locator,
             query.budget,
             &cancellation,
             |ready, definitions, cancellation, session| {
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::project_native_definition_units(
-                    ready,
+                ready.selected_hierarchy_definition_units(
                     definitions,
                     cancellation,
                     session,
@@ -3615,7 +3664,7 @@ impl<'a> GoNativePointRequest<'a> {
             brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeDefinitions::Cancelled,
         );
         if let Some(result) = declaration.transpose() {
-            match go_definition_operation(query.site, result) {
+            match go_definition_operation(query.analyzer, query.site, result) {
                 GoDefinitionOperation::Native {
                     value: definitions,
                     work,
@@ -3707,8 +3756,7 @@ impl<'a> GoNativePointRequest<'a> {
             .flatten();
         let native_started = self.record_work.then(Instant::now);
         let mut selected_callable_result_count = None;
-        let native = self
-            .operation
+        let native = (&mut *self.operation as &mut dyn GoSelectedOperation<'_>)
             .resolve_native_reference_units_bounded_for_go_request_with_reader(
                 file_context.context,
                 receiver_overlay,
@@ -3720,20 +3768,21 @@ impl<'a> GoNativePointRequest<'a> {
                 &mut self.point_metrics,
                 &mut |operation, selected| {
                     use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::{SelectedNativeDefinition, SelectedNativeDefinitions};
-                    if selected.answer.binding().completion() != &brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete {
+                    if selected.answer.binding().completion() != &brokk_bifrost_resolution::resolution::ResolutionCompletion::Complete {
                         return Ok(());
                     }
                     if let SelectedNativeDefinitions::Ready(rows) = &selected.definitions
                         && let [(identity, SelectedNativeDefinition::Unit(unit))] = rows.as_slice()
                         && unit.is_function()
                         && let Some((counts, completion)) = operation.selected_callable_signature_result_counts(&[*identity])?
-                        && completion == brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete
+                        && completion == brokk_bifrost_resolution::resolution::ResolutionCompletion::Complete
                     {
                         selected_callable_result_count = counts.into_iter().find_map(|(key, count)| (key == *identity).then_some(count));
                     }
                     Ok(())
                 },
             );
+        let native = native.map(|judged| self.join_store_session(judged));
         if let Some(started) = native_started {
             self.phase_nanos.native_resolution += started.elapsed().as_nanos();
             if let (Some(before), Some(after)) = (
@@ -3743,7 +3792,7 @@ impl<'a> GoNativePointRequest<'a> {
                 self.phase_nanos.native_sql += after.2 - before.2;
             }
         }
-        let result = match go_definition_operation(query.site, native) {
+        let result = match go_definition_operation(query.analyzer, query.site, native) {
             GoDefinitionOperation::Native {
                 value: SelectedResolutionLocated::Found(answer),
                 mut work,
@@ -3812,7 +3861,7 @@ impl<'a> GoNativePointRequest<'a> {
                                 definition: definition.clone(),
                                 kind: owner.kind(),
                                 call_application: if owner.kind() != brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::Field
-                                    && owner.route_kind() == brokk_bifrost_analysis::analyzer::resolution::FactMemberRouteKind::Member {
+                                    && owner.route_kind() == brokk_bifrost_resolution::resolution::FactMemberRouteKind::Member {
                                     CallApplicationKind::BoundReceiver
                                 } else {
                                     CallApplicationKind::Unknown
@@ -3830,6 +3879,7 @@ impl<'a> GoNativePointRequest<'a> {
                                 } else {
                                     brokk_bifrost_analysis::analyzer::semantic::ReceiverOwnerRelation::Unknown
                                 },
+                                declared_receiver: None,
                                 field_anchor,
                             });
                         }
@@ -3844,7 +3894,7 @@ impl<'a> GoNativePointRequest<'a> {
                         .filter(|member| member.selected)
                         .map(|member| member.route_kind)
                         .collect::<Vec<_>>();
-                    use brokk_bifrost_analysis::analyzer::resolution::FactMemberRouteKind;
+                    use brokk_bifrost_resolution::resolution::FactMemberRouteKind;
                     let operand_role = if members.is_empty() {
                         GoCallOperandRole::Unknown
                     } else if members.iter().all(|route| *route == FactMemberRouteKind::Member) {
@@ -3859,6 +3909,18 @@ impl<'a> GoNativePointRequest<'a> {
                     let native_answer = answer.answer.clone();
                     let model_selection = answer.model_member_selection.clone().filter(|selection| selection.native_target_count == 0 || selection.candidates.iter().any(|candidate| candidate.selected && !candidate.rejected));
                     let outcome = if model_selection.is_some() {
+                        #[cfg(test)]
+                        let mut answer = answer;
+                        #[cfg(test)]
+                        TEST_MODEL_BINDING_STOP.with(|stop| {
+                            if let Some(reason) = stop.get() {
+                                TEST_MODEL_BINDING_OBSERVATIONS.with(|count| count.set(count.get() + 1));
+                                answer.answer.combine_binding_completion(&ResolutionCompletion::incomplete([reason]));
+                            }
+                        });
+                        brokk_bifrost_analysis::analyzer::native_points::join_selected_binding_stop(
+                            query.analyzer, answer.answer.binding().completion(), &[],
+                        );
                         DefinitionLookupOutcome {
                             selected_sites: Vec::new(),
                             inventory_evidence: None,
@@ -3873,6 +3935,16 @@ impl<'a> GoNativePointRequest<'a> {
                             diagnostics: answer.named_reasons.iter().map(|(kind, message)| DefinitionLookupDiagnostic { kind: (*kind).into(), message: message.clone(), claim: None }).collect(),
                         }
                     } else {
+                        #[cfg(test)]
+                        let mut answer = answer;
+                        #[cfg(test)]
+                        TEST_NONMODEL_BINDING_STOP.with(|stop| {
+                            if let Some(reason) = stop.get() {
+                                TEST_NONMODEL_BINDING_OBSERVATIONS.with(|count| count.set(count.get() + 1));
+                                answer.answer.combine_binding_completion(&ResolutionCompletion::incomplete([reason]));
+                                answer.definitions = brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeDefinitions::Unavailable;
+                            }
+                        });
                         adapt_definition_answer(query.analyzer, query.site, brokk_bifrost_core::analyzer::model::Language::Go, answer)
                     };
                     BoundedResolution::Complete {
@@ -3963,8 +4035,7 @@ impl<'a> GoNativePointRequest<'a> {
             selector.base.end_byte(),
         );
         let mut metrics = SelectedResolutionContextMetrics;
-        let base = self
-            .operation
+        let base = (&mut *self.operation as &mut dyn GoSelectedOperation<'_>)
             .resolve_native_reference_units_bounded_for_go_request(
                 prepared.context.clone(),
                 None,
@@ -3975,6 +4046,7 @@ impl<'a> GoNativePointRequest<'a> {
                 self.forward_candidate_artifacts.entry(path).or_default(),
                 &mut self.point_metrics,
             )?;
+        let base = self.join_store_session(base);
         let (value, work) = match base {
             BoundedResolution::Complete { value, work } => (value, work),
             BoundedResolution::Exceeded { limit, work } => {
@@ -3995,14 +4067,14 @@ impl<'a> GoNativePointRequest<'a> {
                 return None;
             };
             if answer.answer.binding().completion()
-                != &brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion::Complete
+                != &brokk_bifrost_resolution::resolution::model::ResolutionCompletion::Complete
             {
                 return None;
             }
             let [definition] = answer.answer.binding().targets() else {
                 return None;
             };
-            let ordinal = brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedResolutionMountOrdinal::new(
+            let ordinal = brokk_bifrost_resolution::resolution::local_identity::SelectedResolutionMountOrdinal::new(
                 definition.ordinal()?,
             );
             let provider = prepared
@@ -4103,6 +4175,7 @@ impl<'a> GoNativePointRequest<'a> {
     ) -> BoundedResolution<GoNativeDefinitionResolution> {
         let result = self.resolve_definition_with_evidence_inner(query);
         self.revalidate_answer(
+            query.analyzer,
             result,
             &query.cancellation.cloned().unwrap_or_default(),
             |kind, message| GoNativeDefinitionResolution {
@@ -4368,7 +4441,9 @@ impl<'a> GoNativePointRequest<'a> {
                         work: go_add_resolution_work(prior_work, work),
                     }
                 }
-                Err(error) => sibling_query_error = Some(error),
+                Err(error) => {
+                    sibling_query_error = Some(record_native_point_failure(query.analyzer, error))
+                }
             }
         }
         if let Some(tree) = query.tree.or(parsed_tree.as_ref())
@@ -4386,17 +4461,20 @@ impl<'a> GoNativePointRequest<'a> {
                 .context
                 .demand
                 .context_id;
-            match self.operation.go_point_package_with_unselected_source(
-                context_id,
-                &path,
-                &query.cancellation.cloned().unwrap_or_default(),
-            ) {
+            match (&*self.operation as &dyn GoSelectedOperation<'_>)
+                .go_point_package_with_unselected_source(
+                    context_id,
+                    &path,
+                    &query.cancellation.cloned().unwrap_or_default(),
+                ) {
                 Ok(Some(package)) => attach_go_package_incomplete(value, &package),
                 Ok(None) => {}
-                Err(error) => sibling_query_error = Some(error),
+                Err(error) => {
+                    sibling_query_error = Some(record_native_point_failure(query.analyzer, error))
+                }
             }
         }
-        if let Some(error) = sibling_query_error {
+        if let Some((kind, message)) = sibling_query_error {
             let work = match &native {
                 BoundedResolution::Complete { work, .. } => *work,
                 BoundedResolution::Exceeded { .. }
@@ -4406,10 +4484,7 @@ impl<'a> GoNativePointRequest<'a> {
                 }
             };
             native = BoundedResolution::Complete {
-                value: (
-                    unavailable_definition(query.site, "native_store_error", error.to_string()),
-                    None,
-                ),
+                value: (unavailable_definition(query.site, kind, message), None),
                 work,
             };
         }
@@ -4465,7 +4540,7 @@ impl<'a> GoNativePointRequest<'a> {
             BoundedResolution::Complete { value: (_, Some(evidence)), .. } => Some(Box::new(
                 brokk_bifrost_analysis::analyzer::usages::get_definition::NativeResolutionCompletion {
                     completion: evidence.answer.completion().clone(),
-                    identities: self.operation.ready.context_identities.clone(),
+                    identities: (&*self.operation as &dyn GoSelectedOperation<'_>).context_identities().clone(),
                 }
             )),
             _ => None,
@@ -4540,8 +4615,8 @@ impl<'a> GoNativePointRequest<'a> {
                     };
                 }
                 Err(error) => {
-                    value.outcome =
-                        unavailable_definition(query.site, "native_store_error", error.to_string());
+                    let (kind, message) = record_native_point_failure(query.analyzer, error);
+                    value.outcome = unavailable_definition(query.site, kind, message);
                     value.call_application = CallApplicationKind::Unknown;
                 }
             }
@@ -4561,7 +4636,7 @@ impl<'a> GoNativePointRequest<'a> {
             let path = brokk_bifrost_core::path_utils::rel_path_string(query.file);
             if let Some(file_context) = self.files.get(&path) {
                 match declared_external_receiver_call(
-                    &mut self.operation,
+                    &mut *self.operation as &mut dyn GoSelectedOperation<'_>,
                     file_context.context.clone(),
                     BoundedReceiverQuery {
                         tree: Some(tree),
@@ -4615,11 +4690,8 @@ impl<'a> GoNativePointRequest<'a> {
                         };
                     }
                     Err(error) => {
-                        value.outcome = unavailable_definition(
-                            query.site,
-                            "native_store_error",
-                            error.to_string(),
-                        )
+                        let (kind, message) = record_native_point_failure(query.analyzer, error);
+                        value.outcome = unavailable_definition(query.site, kind, message)
                     }
                 }
             }
@@ -4686,9 +4758,76 @@ impl<'a> GoNativePointRequest<'a> {
                 }
             }
         }
+        // A native-selected source member can bypass the import projection.
+        // Recheck historical package routes for every displayed candidate,
+        // including candidates from an ambiguous or incomplete native answer.
+        let route_check = match (&answer, query.tree.or(parsed_tree.as_ref())) {
+            (BoundedResolution::Complete { value, work }, Some(tree))
+                if !value.outcome.definitions.is_empty()
+                    && matches!(self.go.project().build_authority(), brokk_bifrost_core::analyzer::project::ProjectBuildAuthority::MissingRevision) =>
+            {
+                let candidates: Vec<_> = value.outcome.definitions.iter()
+                    .filter(|unit| historical_cross_package_function(unit, query.file))
+                    .cloned().collect();
+                if candidates.is_empty() {
+                    None
+                } else {
+                let session = brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession::bounded(
+                    query.budget.remaining_after(work), query.cancellation,
+                );
+                let authoritative = crate::analyzer::usages::get_definition::go::go_historical_native_import_target_authoritative(
+                    BoundedReceiverQuery { tree: Some(tree), ..query },
+                    self.go,
+                    &session,
+                    &candidates,
+                );
+                Some((*work, session.finish(authoritative)))
+                }
+            }
+            _ => None,
+        };
+        if let Some((prior_work, checked)) = route_check {
+            match checked {
+                BoundedResolution::Complete {
+                    value: authoritative,
+                    work,
+                } => {
+                    if let BoundedResolution::Complete { value, work: total } = &mut answer {
+                        *total = go_add_resolution_work(prior_work, work);
+                        if let Some(proof) = authoritative
+                            && !proof.authoritative
+                        {
+                            downgrade_uncertified_historical_import(
+                                value,
+                                query.file,
+                                &proof.eligible,
+                            );
+                        }
+                    }
+                }
+                BoundedResolution::Exceeded { limit, work } => {
+                    answer = BoundedResolution::Exceeded {
+                        limit,
+                        work: go_add_resolution_work(prior_work, work),
+                    }
+                }
+                BoundedResolution::Unavailable { reason, work } => {
+                    answer = BoundedResolution::Unavailable {
+                        reason,
+                        work: go_add_resolution_work(prior_work, work),
+                    }
+                }
+                BoundedResolution::Cancelled { work } => {
+                    answer = BoundedResolution::Cancelled {
+                        work: go_add_resolution_work(prior_work, work),
+                    }
+                }
+            }
+        }
         // Model/import projections can complete after an unavailable native
         // path; the final request boundary must still revalidate its publication.
         self.revalidate_answer(
+            query.analyzer,
             answer,
             &query.cancellation.cloned().unwrap_or_default(),
             |kind, message| GoNativeDefinitionResolution {
@@ -4709,7 +4848,7 @@ impl<'a> GoNativePointRequest<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoAggregateOwner {
     Source(brokk_bifrost_core::analyzer::model::CodeUnit),
-    ExternalModel(brokk_bifrost_analysis::analyzer::resolution::ExternalOwnerIdentity),
+    ExternalModel(brokk_bifrost_resolution::resolution::ExternalOwnerIdentity),
 }
 
 pub(super) fn no_application_source(
@@ -4729,15 +4868,14 @@ pub(super) fn read_application_source(
 ) -> Option<super::type_identity_proof::GoSelectedApplicationSource> {
     let file = unit.source();
     let path = brokk_bifrost_core::path_utils::rel_path_string(file);
-    let selected_oid = match request
-        .operation
+    let selected_oid = match (&*request.operation as &dyn GoSelectedOperation<'_>)
         .mount_table()
         .blob_oid_for_path("go", &path)
     {
         Ok(Some(oid)) => oid,
         Ok(None) => return None,
         Err(error) => {
-            request.go.record_query_failure(error);
+            record_native_point_failure(request.go, error);
             return None;
         }
     };
@@ -4795,24 +4933,64 @@ fn go_nominal_type_digests(
 
 fn selected_nominal_leaf_owner(
     types: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedNativeReferenceTypes,
-    nominal: &[(
-        SemanticId,
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeDefinition,
-    )],
+    nominal: &[(SemanticId, brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeDefinition)],
     external_owners: &[(
         SemanticId,
-        brokk_bifrost_analysis::analyzer::resolution::ExternalOwnerIdentity,
+        brokk_bifrost_resolution::resolution::ExternalOwnerIdentity,
     )],
 ) -> Option<GoAggregateOwner> {
-    use brokk_bifrost_analysis::analyzer::resolution::{
-        FactProjectedTypeNodeForm, ResolutionSlotValue,
-    };
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeDefinition;
+    use brokk_bifrost_resolution::resolution::ResolutionSlotValue;
     let slot = types.query_result_slot?;
     let [frontier] = types.answer.projected_frontiers() else {
         return None;
     };
     let [ResolutionSlotValue::Runtime { ty, .. }] = frontier.possible_values() else {
+        return None;
+    };
+    selected_proven_nominal_owner(types, nominal, external_owners, slot, ty)
+}
+
+// An elided literal has no value expression at its boundary. Its structured
+// component type may instead select an exact type-object frontier.
+fn selected_nominal_type_object_owner(
+    types: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedNativeReferenceTypes,
+    nominal: &[(SemanticId, brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeDefinition)],
+    external_owners: &[(
+        SemanticId,
+        brokk_bifrost_resolution::resolution::ExternalOwnerIdentity,
+    )],
+) -> Option<GoAggregateOwner> {
+    use brokk_bifrost_resolution::resolution::ResolutionSlotValue;
+    if types.query_result_slot.is_some()
+        || !types.answer.site_metadata().is_some_and(|metadata| {
+            metadata.site_kind()
+                == brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::TypeReference
+        })
+    {
+        return None;
+    }
+    let [frontier] = types.answer.projected_frontiers() else {
+        return None;
+    };
+    let [ResolutionSlotValue::TypeObject(ty, None)] = frontier.possible_values() else {
+        return None;
+    };
+    selected_proven_nominal_owner(types, nominal, external_owners, frontier.slot(), ty)
+}
+
+fn selected_proven_nominal_owner(
+    types: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedNativeReferenceTypes,
+    nominal: &[(SemanticId, brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeDefinition)],
+    external_owners: &[(
+        SemanticId,
+        brokk_bifrost_resolution::resolution::ExternalOwnerIdentity,
+    )],
+    slot: SemanticId,
+    ty: &brokk_bifrost_resolution::resolution::ResolutionTypeRef,
+) -> Option<GoAggregateOwner> {
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedNativeDefinition;
+    use brokk_bifrost_resolution::resolution::FactProjectedTypeNodeForm;
+    let [frontier] = types.answer.projected_frontiers() else {
         return None;
     };
     let [shape] = types.answer.projected_type_shapes() else {
@@ -4982,7 +5160,8 @@ impl GoPointWorkProfile {
             | BoundedResolution::Unavailable { work, .. }
             | BoundedResolution::Cancelled { work } => work,
         };
-        let candidate_cache = request.operation.go_point_candidate_read_stats();
+        let candidate_cache =
+            (&*request.operation as &dyn GoSelectedOperation<'_>).go_point_candidate_read_stats();
         let total_nanos = self
             .total_started
             .expect("point work logging starts a request timer")
@@ -5078,44 +5257,74 @@ pub(crate) fn resolve_go_definition_with_evidence_bounded(
     query: BoundedReceiverQuery<'_>,
     after_open: impl FnOnce(),
 ) -> BoundedResolution<GoNativeDefinitionResolution> {
-    let _model_scope =
-        match brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::pin_selected_model_snapshot(
-            query.analyzer,
-        ) {
-            Ok(scope) => scope,
-            Err(_) => {
-                return unavailable_go_definition_open(
-                    query,
-                    "native_model_authority_stale",
-                    "Go model snapshot conflicts with the outer overlay".into(),
-                );
+    with_go_point_request(
+        query,
+        after_open,
+        |kind, message| unavailable_go_definition_open(query, kind, message),
+        |request, profile| {
+            let result = request.resolve_definition_with_evidence(query);
+            if let Some(profile) = profile {
+                profile.report_definition(request, &result);
             }
-        };
+            result
+        },
+    )
+}
+
+/// The point-request lifecycle that the Go definition and type questions share:
+/// pin the selected model, open one request for the query's file, record the
+/// pinned model dependency, then let `run` answer and report its work profile.
+fn with_go_point_request<'a, T>(
+    query: BoundedReceiverQuery<'a>,
+    after_open: impl FnOnce(),
+    unavailable: impl Fn(&'static str, String) -> BoundedResolution<T>,
+    run: impl FnOnce(&mut GoNativePointRequest<'a>, Option<GoPointWorkProfile>) -> BoundedResolution<T>,
+) -> BoundedResolution<T> {
+    let Ok(_model_scope) =
+        brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::pin_selected_model_snapshot(
+            query.analyzer,
+        )
+    else {
+        return unavailable(
+            "native_stale",
+            "Go model snapshot conflicts with the outer overlay".into(),
+        );
+    };
+    let Some(go) = resolve_analyzer::<GoAnalyzer>(query.analyzer) else {
+        return unavailable(
+            "native_analyzer_unavailable",
+            "Go analyzer is unavailable".into(),
+        );
+    };
     let mut profile = GoPointWorkProfile::start(query);
-    let opened = GoNativePointRequest::open_for_query(query, &mut profile);
+    let cancellation = query.cancellation.cloned().unwrap_or_default();
+    let open_started = profile.as_ref().map(|_| Instant::now());
+    // The delegate owns the store, but a composite analyzer may own the
+    // overlay authority. Include overlay acquisition in the open interval.
+    let opened = GoNativePointRequest::open_for_file(
+        go,
+        query.file,
+        super::selected_go_model_overlay(query.analyzer),
+        &cancellation,
+    );
+    if let (Some(profile), Some(started)) = (profile.as_mut(), open_started) {
+        profile.open_nanos = started.elapsed().as_nanos();
+    }
+    let opened = retained_native_point_result(query.analyzer, opened);
     let mut request = match opened {
-        Ok(GoNativePointRequestOpen::Ready(request)) => request,
-        Ok(GoNativePointRequestOpen::Unavailable { kind, message }) => {
-            return unavailable_go_definition_open(query, kind, message);
-        }
-        Ok(GoNativePointRequestOpen::Cancelled) => {
+        NativePointOpen::Ready(request) => request,
+        NativePointOpen::Unavailable { kind, message } => return unavailable(kind, message),
+        NativePointOpen::Cancelled => {
             return BoundedResolution::Cancelled {
                 work: ReceiverAnalysisWork::default(),
             };
-        }
-        Err(error) => {
-            return unavailable_go_definition_open(query, "native_store_error", error.to_string());
         }
     };
     after_open();
     // The selected operation consumes this authority during resolution. The
     // input capture above is read-free; record the pinned model dependency here.
     let _ = query.analyzer.semantic_model_overlay_read().published();
-    let result = request.resolve_definition_with_evidence(query);
-    if let Some(profile) = profile {
-        profile.report_definition(&request, &result);
-    }
-    result
+    run(&mut request, profile)
 }
 
 pub(crate) fn unavailable_go_definition_open(
@@ -5559,51 +5768,21 @@ pub(crate) fn resolve_go_type_bounded(
     query: BoundedReceiverQuery<'_>,
     after_open: impl FnOnce(),
 ) -> BoundedResolution<TypeLookupOutcome> {
-    let _model_scope =
-        match brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::pin_selected_model_snapshot(
-            query.analyzer,
-        ) {
-            Ok(scope) => scope,
-            Err(_) => {
-                return BoundedResolution::Complete {
-                    value: unavailable_type(
-                        query.site,
-                        "native_model_authority_stale",
-                        "Go model snapshot conflicts with the outer overlay".into(),
-                    ),
-                    work: ReceiverAnalysisWork::default(),
-                };
+    with_go_point_request(
+        query,
+        after_open,
+        |kind, message| BoundedResolution::Complete {
+            value: unavailable_type(query.site, kind, message),
+            work: ReceiverAnalysisWork::default(),
+        },
+        |request, profile| {
+            let result = request.resolve_type(query);
+            if let Some(profile) = profile {
+                profile.report_type(request, &result);
             }
-        };
-    let mut profile = GoPointWorkProfile::start(query);
-    let opened = GoNativePointRequest::open_for_query(query, &mut profile);
-    let mut request = match opened {
-        Ok(GoNativePointRequestOpen::Ready(request)) => request,
-        Ok(GoNativePointRequestOpen::Unavailable { kind, message }) => {
-            return BoundedResolution::Complete {
-                value: unavailable_type(query.site, kind, message),
-                work: ReceiverAnalysisWork::default(),
-            };
-        }
-        Ok(GoNativePointRequestOpen::Cancelled) => {
-            return BoundedResolution::Cancelled {
-                work: ReceiverAnalysisWork::default(),
-            };
-        }
-        Err(error) => {
-            return BoundedResolution::Complete {
-                value: unavailable_type(query.site, "native_store_error", error.to_string()),
-                work: ReceiverAnalysisWork::default(),
-            };
-        }
-    };
-    after_open();
-    let _ = query.analyzer.semantic_model_overlay_read().published();
-    let result = request.resolve_type(query);
-    if let Some(profile) = profile {
-        profile.report_type(&request, &result);
-    }
-    result
+            result
+        },
+    )
 }
 
 #[cfg(test)]
@@ -5622,9 +5801,513 @@ fn go_type_name_site_outcome(site: &ResolvedReferenceSite) -> TypeLookupOutcome 
 /// The production Go point and type resolver.
 pub(crate) struct GoNativeRolloutPoints;
 
+fn bounded_keyed_owner_type<'tree>(
+    key: tree_sitter::Node<'tree>,
+    mut budget: brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget,
+    cancellation: Option<&CancellationToken>,
+) -> BoundedResolution<Option<tree_sitter::Node<'tree>>> {
+    use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+    use brokk_bifrost_go::shape::{self, CompositeLiteralContainerStep};
+    budget.max_hierarchy_order_work = budget
+        .max_hierarchy_order_work
+        .min(budget.max_hierarchy_order_steps);
+    let session = ResolutionSession::bounded(budget, cancellation);
+    let owner = (|| {
+        let path = shape::composite_literal_owner_path_for_key_with_scope(key, || {
+            session.hierarchy_order_step()
+        })?;
+        let mut owner = path.type_node;
+        for step in path.steps {
+            owner = match step {
+                CompositeLiteralContainerStep::ElementOrValue => {
+                    shape::go_container_element_or_value_type_with_scope(owner, || {
+                        session.hierarchy_order_step()
+                    })?
+                }
+                CompositeLiteralContainerStep::MapKey => {
+                    shape::go_map_key_type_with_scope(owner, || session.hierarchy_order_step())?
+                }
+            };
+        }
+        Some(owner)
+    })();
+    session.finish(owner)
+}
+
+#[derive(Default)]
+struct GoKeyedMemberCache {
+    owners: HashMap<(String, String, String), Arc<GoKeyedMemberOwner>>,
+}
+
+struct GoKeyedMemberOwner {
+    owner: Arc<brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol>,
+    fields: super::external_field_memory::GoDirectFieldIndex,
+}
+
+pub(crate) fn map_go_definition_evidence(
+    result: BoundedResolution<GoNativeDefinitionResolution>,
+) -> BoundedResolution<(
+    DefinitionLookupOutcome,
+    brokk_bifrost_analysis::analyzer::usages::get_definition::CallEvidence,
+)> {
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::CallEvidence;
+    result.map(|value| {
+        let mut evidence = CallEvidence {
+            authority: brokk_bifrost_analysis::analyzer::languages::StructuralReceiverResolver::definition_authority(&GoNativeRolloutPoints),
+            source_member_evidence: value.source_member_evidence,
+            native_resolution: value.native_resolution,
+            model_member_selection: value.model_member_selection,
+            call_application: value.call_application,
+            external_callee_identity: value.external_callee_identity,
+            ..CallEvidence::default()
+        };
+        if let Some(proof) = value.exact_external_call {
+            evidence.call_application = proof.call_application();
+            evidence.dispatch_extensibility = proof.dispatch_extensibility();
+            evidence.exact_external_call = Some(proof);
+        }
+        (value.outcome, evidence)
+    })
+}
+
 impl brokk_bifrost_analysis::analyzer::languages::StructuralReceiverResolver
     for GoNativeRolloutPoints
 {
+    #[allow(clippy::too_many_arguments)]
+    fn keyed_entry_member_targets(
+        &self,
+        service: &brokk_bifrost_analysis::analyzer::usages::receiver_query::ReceiverQueryService<
+            '_,
+        >,
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+        file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+        source: &str,
+        tree: &tree_sitter::Tree,
+        range: brokk_bifrost_core::analyzer::model::Range,
+        ledger: &mut brokk_bifrost_analysis::analyzer::usages::receiver_query::ReceiverWorkLedger,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<
+        Result<
+            brokk_bifrost_analysis::analyzer::usages::receiver_query::ReceiverQueryReport,
+            brokk_bifrost_analysis::analyzer::usages::receiver_query::ReceiverQueryError,
+        >,
+    > {
+        use brokk_bifrost_analysis::analyzer::usages::receiver_query::{
+            CompatibilityOutcome, ReceiverQueryAnalysis, ReceiverQueryOperation,
+            ReceiverQueryReport, budget_report, charge_bounded_resolution, site,
+            unavailable_report,
+        };
+        use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisOutcome;
+        let mut entry = tree
+            .root_node()
+            .descendant_for_byte_range(range.start_byte, range.end_byte)?;
+        while entry.start_byte() == range.start_byte
+            && entry.end_byte() == range.end_byte
+            && entry.kind() != "keyed_element"
+        {
+            entry = entry.parent()?;
+        }
+        if entry.kind() != "keyed_element"
+            || entry.start_byte() != range.start_byte
+            || entry.end_byte() != range.end_byte
+        {
+            return None;
+        }
+        let operation = ReceiverQueryOperation::MemberTargets;
+        let mut key = entry.child_by_field_name("key")?;
+        while key.kind() == "literal_element" {
+            key = key.named_child(0)?;
+        }
+        let report_site = site(
+            file,
+            brokk_bifrost_core::analyzer::model::Language::Go,
+            range,
+            source,
+            "collection_entry",
+            Some(source[key.start_byte()..key.end_byte()].to_owned()),
+        );
+        let member_range = brokk_bifrost_core::analyzer::model::Range {
+            start_byte: key.start_byte(),
+            end_byte: key.end_byte(),
+            start_line: key.start_position().row,
+            end_line: key.end_position().row,
+        };
+        let mut report = ReceiverQueryReport {
+            operation,
+            site: report_site.clone(),
+            analysis: ReceiverQueryAnalysis::MemberTargets(ReceiverAnalysisOutcome::Incomplete {
+                candidates: Vec::new(),
+            }),
+            member_range: Some(member_range),
+            work: ledger.work(),
+            candidates_truncated: false,
+            semantic_unsupported: None,
+            definition_diagnostics: Vec::new(),
+            possible_candidates_suppressed: false,
+            points_to: None,
+        };
+        if entry
+            .parent()
+            .and_then(|body| body.parent())
+            .filter(|node| node.kind() == "composite_literal")
+            .and_then(|literal| literal.child_by_field_name("type"))
+            .is_some_and(|ty| {
+                matches!(
+                    ty.kind(),
+                    "map_type" | "slice_type" | "array_type" | "implicit_length_array_type"
+                )
+            })
+        {
+            report.definition_diagnostics.push(brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupDiagnostic {
+                kind: "go_collection_key".to_owned(),
+                message: "keyed entry belongs to a non-struct collection".to_owned(),
+                claim: None,
+            });
+            return Some(Ok(report));
+        }
+        if key.kind() != "identifier" && key.kind() != "field_identifier" {
+            return Some(Ok(report));
+        }
+        let reference_site =
+            brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite {
+                path: brokk_bifrost_core::path_utils::rel_path_string(file),
+                text: source[key.start_byte()..key.end_byte()].to_owned(),
+                range: member_range,
+                focus_start_byte: key.start_byte(),
+                focus_end_byte: key.end_byte(),
+            };
+        let query = BoundedReceiverQuery {
+            analyzer,
+            file,
+            source,
+            tree: Some(tree),
+            site: &reference_site,
+            budget: ledger.remaining_budget(),
+            cancellation,
+        };
+        let evidence = match charge_bounded_resolution(
+            ledger,
+            resolve_go_definition_with_evidence_bounded(query, || {}),
+        ) {
+            Ok(CompatibilityOutcome::Complete(value)) => value,
+            Ok(CompatibilityOutcome::Exceeded(limit)) => {
+                // dual-write: ledger
+                analyzer.mark_execution_dependent();
+                return Some(Ok(budget_report(
+                    operation,
+                    report_site,
+                    ledger.work(),
+                    limit,
+                )));
+            }
+            Ok(CompatibilityOutcome::Unavailable(reason)) => {
+                return Some(Ok(unavailable_report(
+                    operation,
+                    report_site,
+                    ledger.work(),
+                    reason,
+                )));
+            }
+            Err(error) => {
+                // dual-write: ledger
+                analyzer.mark_execution_dependent();
+                return Some(Err(error));
+            }
+        };
+        report.work = ledger.work();
+        report.definition_diagnostics = evidence.outcome.diagnostics.clone();
+        let mut targets = Vec::new();
+        if evidence.outcome.status == brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::Resolved
+            && let Some(members) = &evidence.source_member_evidence
+        {
+            for member in members.iter() {
+                if member.kind == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::Field
+                    && member.receiver_owner_relation == brokk_bifrost_analysis::analyzer::semantic::ReceiverOwnerRelation::Direct
+                    && evidence.outcome.definitions.contains(&member.definition)
+                {
+                    targets.push(brokk_bifrost_analysis::analyzer::usages::receiver_query::ReceiverMemberTarget::Workspace {
+                        receiver: None, member: member.definition.clone(),
+                    });
+                }
+            }
+        }
+        if targets.len() == 1 && evidence.outcome.definitions.len() == 1 {
+            report.analysis = ReceiverQueryAnalysis::MemberTargets(
+                ReceiverAnalysisOutcome::single_precise_or_ambiguous(
+                    targets,
+                    ledger.remaining_budget(),
+                ),
+            );
+        } else {
+            let remaining = ledger.remaining_budget();
+            let owner_type = match charge_bounded_resolution(
+                ledger,
+                bounded_keyed_owner_type(key, remaining, cancellation),
+            ) {
+                Ok(CompatibilityOutcome::Complete(owner)) => owner,
+                Ok(CompatibilityOutcome::Exceeded(limit)) => {
+                    // dual-write: ledger
+                    analyzer.mark_execution_dependent();
+                    return Some(Ok(budget_report(
+                        operation,
+                        report_site,
+                        ledger.work(),
+                        limit,
+                    )));
+                }
+                Ok(CompatibilityOutcome::Unavailable(reason)) => {
+                    return Some(Ok(unavailable_report(
+                        operation,
+                        report_site,
+                        ledger.work(),
+                        reason,
+                    )));
+                }
+                Err(error) => {
+                    // dual-write: ledger
+                    analyzer.mark_execution_dependent();
+                    return Some(Err(error));
+                }
+            };
+            let Some(owner_type) = owner_type else {
+                report.work = ledger.work();
+                return Some(Ok(report));
+            };
+            // Explicit literals have an allocation/value anchor. Elided literals
+            // instead resolve the structurally selected container component type.
+            let owner_node = entry
+                .parent()
+                .and_then(|body| body.parent())
+                .filter(|literal| literal.kind() == "composite_literal")
+                .unwrap_or_else(|| owner_type.child_by_field_name("name").unwrap_or(owner_type));
+            let remaining = ledger.remaining_budget();
+            if remaining.max_hierarchy_order_work == 0 || remaining.max_hierarchy_order_steps == 0 {
+                let refusal = BoundedResolution::<()>::Exceeded {
+                    limit: brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit::HierarchyOrderSteps,
+                    work: ReceiverAnalysisWork::default(),
+                };
+                if let Err(error) = charge_bounded_resolution(ledger, refusal) {
+                    return Some(Err(error));
+                }
+                // dual-write: ledger
+                analyzer.mark_execution_dependent();
+                return Some(Ok(budget_report(operation, report_site, ledger.work(), brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit::HierarchyOrderSteps)));
+            }
+            let owner_range = brokk_bifrost_core::analyzer::model::Range {
+                start_byte: owner_node.start_byte(),
+                end_byte: owner_node.end_byte(),
+                start_line: owner_node.start_position().row,
+                end_line: owner_node.end_position().row,
+            };
+            let owner_site =
+                brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite {
+                    path: brokk_bifrost_core::path_utils::rel_path_string(file),
+                    text: source
+                        .get(owner_type.start_byte()..owner_type.end_byte())
+                        .unwrap_or_default()
+                        .chars()
+                        .take(256)
+                        .collect(),
+                    range: owner_range,
+                    focus_start_byte: owner_node.start_byte(),
+                    focus_end_byte: owner_node.end_byte(),
+                };
+            let query = BoundedReceiverQuery {
+                analyzer,
+                file,
+                source,
+                tree: Some(tree),
+                site: &owner_site,
+                budget: ledger.remaining_budget(),
+                cancellation,
+            };
+            let owner = with_go_point_request(
+                query,
+                || {},
+                |reason, _| BoundedResolution::Unavailable {
+                    reason,
+                    work: ReceiverAnalysisWork::default(),
+                },
+                |request, _| request.composite_literal_nominal_owner(query),
+            );
+            let owner = match charge_bounded_resolution(ledger, owner) {
+                Ok(CompatibilityOutcome::Complete(owner)) => owner,
+                Ok(CompatibilityOutcome::Exceeded(limit)) => {
+                    // dual-write: ledger
+                    analyzer.mark_execution_dependent();
+                    return Some(Ok(budget_report(
+                        operation,
+                        report_site,
+                        ledger.work(),
+                        limit,
+                    )));
+                }
+                Ok(CompatibilityOutcome::Unavailable(reason)) => {
+                    return Some(Ok(unavailable_report(
+                        operation,
+                        report_site,
+                        ledger.work(),
+                        reason,
+                    )));
+                }
+                Err(error) => {
+                    // dual-write: ledger
+                    analyzer.mark_execution_dependent();
+                    return Some(Err(error));
+                }
+            };
+            if let Some(GoAggregateOwner::ExternalModel(identity)) = owner {
+                let remaining = ledger.remaining_budget();
+                if remaining.max_hierarchy_order_work == 0
+                    || remaining.max_hierarchy_order_steps == 0
+                {
+                    let limit = brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit::HierarchyOrderSteps;
+                    if let Err(error) = charge_bounded_resolution(
+                        ledger,
+                        BoundedResolution::<()>::Exceeded {
+                            limit,
+                            work: ReceiverAnalysisWork::default(),
+                        },
+                    ) {
+                        return Some(Err(error));
+                    }
+                    // dual-write: ledger
+                    analyzer.mark_execution_dependent();
+                    return Some(Ok(budget_report(
+                        operation,
+                        report_site,
+                        ledger.work(),
+                        limit,
+                    )));
+                }
+                let Some(overlay) = analyzer.semantic_model_overlay_read().published() else {
+                    report.work = ledger.work();
+                    return Some(Ok(report));
+                };
+                let cache_key = (
+                    identity.provider_id.to_string(),
+                    identity.owner_fqn.to_string(),
+                    overlay.active_model_set_hash().to_owned(),
+                );
+                let cached = {
+                    let mut caches = service.keyed_entry_caches.borrow_mut();
+                    let cache = caches
+                        .entry(brokk_bifrost_core::analyzer::model::Language::Go)
+                        .or_insert_with(|| Box::new(GoKeyedMemberCache::default()))
+                        .downcast_mut::<GoKeyedMemberCache>()
+                        .expect("Go keyed-entry cache has its own language slot");
+                    cache.owners.get(&cache_key).cloned()
+                };
+                let cached = if let Some(cached) = cached {
+                    Some(cached)
+                } else if let Some(active) = analyzer.active_semantic_model_snapshot() {
+                    let cancellation = cancellation.cloned().unwrap_or_default();
+                    let selection = active.active_models().model_provider_selection();
+                    if let Ok(owner) = super::external_field_memory::selected_go_struct_owner(
+                        &overlay,
+                        &selection,
+                        &identity.owner_fqn,
+                        &cancellation,
+                    ) && owner.provenance.pack_digest == identity.provider_id.as_ref()
+                    {
+                        let remaining = ledger.remaining_budget();
+                        let limit = remaining
+                            .max_hierarchy_order_work
+                            .min(remaining.max_hierarchy_order_steps);
+                        let (fields, visited) =
+                            super::external_field_memory::selected_go_direct_fields_bounded(
+                                &overlay,
+                                &selection,
+                                &owner,
+                                limit,
+                                &cancellation,
+                            );
+                        let work = ReceiverAnalysisWork {
+                            hierarchy_order_steps: visited,
+                            ..ReceiverAnalysisWork::default()
+                        };
+                        let resolution = match fields {
+                            Err(super::external_field_memory::GoExternalFieldGap::BudgetExhausted) => BoundedResolution::Exceeded {
+                                limit: brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit::HierarchyOrderSteps, work,
+                            },
+                            Err(super::external_field_memory::GoExternalFieldGap::Cancelled) => BoundedResolution::Cancelled { work },
+                            result => BoundedResolution::Complete { value: result.ok(), work },
+                        };
+                        let fields = match charge_bounded_resolution(ledger, resolution) {
+                            Ok(CompatibilityOutcome::Complete(fields)) => fields,
+                            Ok(CompatibilityOutcome::Exceeded(limit)) => {
+                                // dual-write: ledger
+                                analyzer.mark_execution_dependent();
+                                return Some(Ok(budget_report(
+                                    operation,
+                                    report_site,
+                                    ledger.work(),
+                                    limit,
+                                )));
+                            }
+                            Ok(CompatibilityOutcome::Unavailable(reason)) => {
+                                return Some(Ok(unavailable_report(
+                                    operation,
+                                    report_site,
+                                    ledger.work(),
+                                    reason,
+                                )));
+                            }
+                            Err(error) => {
+                                // dual-write: ledger
+                                analyzer.mark_execution_dependent();
+                                return Some(Err(error));
+                            }
+                        };
+                        fields.map(|fields| {
+                            let cached = Arc::new(GoKeyedMemberOwner { owner, fields });
+                            let mut caches = service.keyed_entry_caches.borrow_mut();
+                            let cache = caches
+                                .get_mut(&brokk_bifrost_core::analyzer::model::Language::Go)
+                                .expect("Go cache slot was created above")
+                                .downcast_mut::<GoKeyedMemberCache>()
+                                .expect("Go keyed-entry cache has its own language slot");
+                            cache.owners.insert(cache_key, Arc::clone(&cached));
+                            cached
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(cached) = cached
+                    && let Some(member) = cached.fields.get(&reference_site.text)
+                {
+                    let target = brokk_bifrost_analysis::analyzer::usages::receiver_query::ReceiverMemberTarget::SemanticModel {
+                        receiver: Box::new(cached.owner.as_ref().into()), member: Box::new(member.as_ref().into()),
+                        receiver_proof: brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverIdentityProof::ExactValueAnalysis,
+                    };
+                    report.analysis = ReceiverQueryAnalysis::MemberTargets(
+                        ReceiverAnalysisOutcome::single_precise_or_ambiguous(
+                            vec![target],
+                            ledger.remaining_budget(),
+                        ),
+                    );
+                    report.definition_diagnostics.clear();
+                }
+            }
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Some(Err(brokk_bifrost_analysis::analyzer::usages::receiver_query::ReceiverQueryError::Cancelled));
+            }
+            report.work = ledger.work();
+        }
+
+        Some(Ok(report))
+    }
+
+    fn definition_authority(
+        &self,
+    ) -> brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionResolutionAuthority
+    {
+        brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionResolutionAuthority::NativeGoSelected
+    }
+
     fn reuses_request_scoped_native_points(&self) -> bool {
         true
     }
@@ -5641,6 +6324,16 @@ impl brokk_bifrost_analysis::analyzer::languages::StructuralReceiverResolver
         query: BoundedReceiverQuery<'_>,
     ) -> BoundedResolution<DefinitionLookupOutcome> {
         resolve_go_definition_bounded(query, || {})
+    }
+
+    fn resolve_definition_with_call_evidence_bounded(
+        &self,
+        query: BoundedReceiverQuery<'_>,
+    ) -> BoundedResolution<(
+        DefinitionLookupOutcome,
+        brokk_bifrost_analysis::analyzer::usages::get_definition::CallEvidence,
+    )> {
+        map_go_definition_evidence(resolve_go_definition_with_evidence_bounded(query, || {}))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -5686,8 +6379,7 @@ impl brokk_bifrost_analysis::analyzer::languages::ReceiverRequest for GoNativePo
 /// selection around each lazy answer instead of retaining a thread-bound guard.
 pub(super) struct GoScopedReceiverRequest<'a> {
     pub(super) analyzer: &'a dyn IAnalyzer,
-    pub(super) snapshot:
-        Option<Arc<brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot>>,
+    pub(super) semantic_model_input: SemanticModelInput,
     pub(super) request: Box<GoNativePointRequest<'a>>,
 }
 
@@ -5696,12 +6388,21 @@ impl brokk_bifrost_analysis::analyzer::languages::ReceiverRequest for GoScopedRe
         &mut self,
         query: BoundedReceiverQuery<'_>,
     ) -> BoundedResolution<TypeLookupOutcome> {
-        let _scope = match brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_compatible_selected_model_snapshot(self.analyzer, self.snapshot.clone()) {
+        let _scope = match AnalyzerQueryScope::with_compatible_semantic_model_input(
+            self.analyzer,
+            self.semantic_model_input.clone(),
+        ) {
             Ok(scope) => scope,
-            Err(_) => return BoundedResolution::Complete {
-                value: unavailable_type(query.site, "native_model_authority_stale", "Go receiver request conflicts with the outer model selection".into()),
-                work: ReceiverAnalysisWork::default(),
-            },
+            Err(_) => {
+                return BoundedResolution::Complete {
+                    value: unavailable_type(
+                        query.site,
+                        "native_stale",
+                        "Go receiver request conflicts with the outer model selection".into(),
+                    ),
+                    work: ReceiverAnalysisWork::default(),
+                };
+            }
         };
         brokk_bifrost_analysis::analyzer::languages::ReceiverRequest::resolve_type(
             self.request.as_mut(),
@@ -5713,9 +6414,19 @@ impl brokk_bifrost_analysis::analyzer::languages::ReceiverRequest for GoScopedRe
         &mut self,
         query: BoundedReceiverQuery<'_>,
     ) -> BoundedResolution<DefinitionLookupOutcome> {
-        let _scope = match brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_compatible_selected_model_snapshot(self.analyzer, self.snapshot.clone()) {
+        let _scope = match AnalyzerQueryScope::with_compatible_semantic_model_input(
+            self.analyzer,
+            self.semantic_model_input.clone(),
+        ) {
             Ok(scope) => scope,
-            Err(_) => return unavailable_go_definition_open(query, "native_model_authority_stale", "Go receiver request conflicts with the outer model selection".into()).map(|value| value.outcome),
+            Err(_) => {
+                return unavailable_go_definition_open(
+                    query,
+                    "native_stale",
+                    "Go receiver request conflicts with the outer model selection".into(),
+                )
+                .map(|value| value.outcome);
+            }
         };
         brokk_bifrost_analysis::analyzer::languages::ReceiverRequest::resolve_definition(
             self.request.as_mut(),
@@ -5729,11 +6440,23 @@ impl brokk_bifrost_analysis::analyzer::languages::ReceiverRequest for GoScopedRe
 pub fn activate_receiver_models_for_test(
     analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
 ) -> brokk_bifrost_analysis::analyzer::semantic_model::SemanticPackCatalog {
+    activate_receiver_models_for_test_with_read(analyzer).0
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn activate_receiver_models_for_test_with_read(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+) -> (
+    brokk_bifrost_analysis::analyzer::semantic_model::SemanticPackCatalog,
+    SemanticModelActivationRead,
+) {
     use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelSymbolKind;
     use brokk_bifrost_analysis::analyzer::semantic_model::{
         AuthoredSemanticModelPack, CatalogOptions, CompilerOptions, SemanticModelActivationRequest,
         SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome, SemanticPackCatalog,
-        SessionPackSource, SessionPackSourceKind, acquire_active_semantic_models, compile_pack,
+        SessionPackSource, SessionPackSourceKind, acquire_active_semantic_models_with_read,
+        compile_pack,
     };
     use serde_json::json;
     let declarations = brokk_bifrost_analysis::analyzer::semantic_model::overlay::go_extra_support_0::go_external_receiver_test_overlay();
@@ -5791,6 +6514,7 @@ pub fn activate_receiver_models_for_test(
         bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
         evidence: vec![
             brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationEvidence {
+                authored_block: None,
                 language: "go".into(),
                 ecosystem: "go-module".into(),
                 package: None,
@@ -5805,15 +6529,31 @@ pub fn activate_receiver_models_for_test(
         controls: Vec::new(),
         limits: SemanticModelRuntimeLimits::default(),
     };
-    assert!(matches!(
-        acquire_active_semantic_models(
-            analyzer,
-            &catalog,
-            None,
-            &activation,
-            &brokk_bifrost_core::cancellation::CancellationToken::new()
-        ),
-        SemanticModelRuntimeOutcome::Ready { .. }
-    ));
-    catalog
+    let (outcome, read) = acquire_active_semantic_models_with_read(
+        analyzer,
+        &catalog,
+        None,
+        &activation,
+        &brokk_bifrost_core::cancellation::CancellationToken::new(),
+    );
+    assert!(matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }));
+    (catalog, read)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl<'a> GoNativePointRequest<'a> {
+    fn concrete_operation_for_test(
+        &self,
+    ) -> Box<
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<
+            'a,
+            'a,
+        >,
+    > {
+        let captured = self.operation.captured_input_for_test();
+        match brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(self.go.inner.analyzer_store().as_ref()).open_selected_resolution_operation(captured.input(), &CancellationToken::new()).unwrap() {
+brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => operation,
+outcome => panic!("inspection operation: {outcome:?}"),
+}
+    }
 }

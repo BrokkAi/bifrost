@@ -646,6 +646,8 @@ call-site row carries its receiver and argument binding identities.
       },
       "result_type": "failure_handler_state",
       "rethrow_kind": "caught_variable",
+      "selection": "not_applicable",
+      "try_has_else": "not_applicable",
       "verdict": "nonempty"
     },
     {
@@ -701,6 +703,8 @@ call-site row carries its receiver and argument binding identities.
       },
       "result_type": "failure_handler_state",
       "rethrow_kind": "none",
+      "selection": "not_applicable",
+      "try_has_else": "not_applicable",
       "verdict": "empty"
     }
   ],

@@ -16,12 +16,25 @@ use rusqlite::{Transaction, params};
 
 use crate::CancellationToken;
 
-use super::{Result, check_cancelled};
+use super::{Result, StoreError, check_cancelled};
 
 /// The source declaration visibility family is independently versioned from
 /// the common source-facts manifest.
 pub(super) const SOURCE_DECLARATION_VISIBILITY_VERSION: i64 =
     brokk_bifrost_core::analyzer::source_facts::SOURCE_DECLARATION_VISIBILITY_VERSION;
+
+/// Return visibility labels indexed by source declaration, validating the
+/// optional family before its values are written with declaration rows.
+pub(super) fn labels_by_declaration(facts: &ParsedSourceFacts) -> Vec<Option<&str>> {
+    let mut labels = vec![None; facts.occurrences.declaration_count()];
+    if let Some(visibilities) = facts.declaration_visibilities.as_ref() {
+        validate_inputs(facts, visibilities);
+        for fact in visibilities {
+            labels[fact.declaration.index()] = Some(fact.visibility.label());
+        }
+    }
+    labels
+}
 
 /// Return the logical rows and textual payload owned by the optional source
 /// declaration visibility family. Common source publication accounts for the
@@ -37,7 +50,8 @@ pub(super) fn source_declaration_visibility_cost(
 
     validate_inputs(facts, visibilities);
     (
-        1usize.saturating_add(visibilities.len()),
+        // Visibility labels live on the declaration rows.
+        1,
         visibilities
             .iter()
             .map(|fact| fact.visibility.label().len())
@@ -76,9 +90,9 @@ pub(super) fn insert_source_declaration_metadata_bridges_tx(
     Ok(())
 }
 
-/// Insert one complete source declaration visibility family while the common
-/// source manifest is still building. The common source seal follows this
-/// function, so all family rows are covered by the same transaction.
+/// Record the source declaration visibility family manifest and validate its
+/// stored rows while the common source manifest is still building. Visibility
+/// values are written with the declaration rows.
 pub(super) fn insert_source_declaration_visibility_facts_tx(
     tx: &Transaction<'_>,
     blob_id: i64,
@@ -93,23 +107,24 @@ pub(super) fn insert_source_declaration_visibility_facts_tx(
     validate_inputs(facts, visibilities);
     check_cancelled(cancellation)?;
 
-    let mut visibility_rows = Vec::new();
-    for fact in visibilities {
-        check_cancelled(cancellation)?;
-        visibility_rows.push((
-            blob_id,
-            i64::from(fact.declaration.get()),
-            fact.visibility.label(),
-        ));
+    if !visibilities.is_empty()
+        && tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM blob_meta WHERE blob_id = ?1 AND declaration_visibility_version IS NOT NULL)",
+            [blob_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(StoreError::corrupt(format!(
+            "source declaration visibility row has no blob requirement (blob {blob_id})"
+        )));
     }
-    super::insert_rows(
+
+    validate_visibility_manifest(
         tx,
-        "INSERT INTO source_declaration_visibilities(
-           blob_id, declaration_id, visibility
-         ) VALUES",
-        "(?, ?, ?)",
-        &visibility_rows,
-        cancellation,
+        blob_id,
+        visibilities.len(),
+        facts.native_declaration_sources.len(),
+        metadata_links.len(),
     )?;
 
     check_cancelled(cancellation)?;
@@ -126,6 +141,136 @@ pub(super) fn insert_source_declaration_visibility_facts_tx(
             super::usize_to_i64(metadata_links.len())?,
         ],
     )?;
+    Ok(())
+}
+
+// These are the former unconditional trigger predicates, evaluated against the
+// stored rows immediately before the visibility marker is inserted.
+fn validate_visibility_manifest(
+    tx: &Transaction<'_>,
+    blob_id: i64,
+    visibility_count: usize,
+    native_bridge_count: usize,
+    metadata_bridge_count: usize,
+) -> Result<()> {
+    let counts = [
+        super::usize_to_i64(visibility_count)?,
+        super::usize_to_i64(native_bridge_count)?,
+        super::usize_to_i64(metadata_bridge_count)?,
+    ];
+    if tx.query_row(
+        r#"SELECT EXISTS (
+    SELECT 1 FROM source_declaration_visibility_manifests
+    WHERE blob_id = ?1
+  )"#,
+        params![blob_id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(StoreError::corrupt(format!(
+            "source declaration visibility marker is immutable (blob {blob_id})"
+        )));
+    }
+    if tx.query_row(
+        r#"SELECT ?2 <> (
+    SELECT COUNT(*) FROM source_declaration_visibilities
+    WHERE blob_id = ?1
+  )"#,
+        params![blob_id, counts[0]],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(StoreError::corrupt(format!(
+            "source declaration visibility count is inconsistent (blob {blob_id})"
+        )));
+    }
+    if tx.query_row(
+        r#"SELECT ?2 <> (
+    SELECT COUNT(*) FROM source_native_declaration_bridges
+    WHERE blob_id = ?1
+  )"#,
+        params![blob_id, counts[1]],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(StoreError::corrupt(format!(
+            "source native declaration bridge count is inconsistent (blob {blob_id})"
+        )));
+    }
+    if tx.query_row(
+        r#"SELECT ?2 <> (
+    SELECT COUNT(*) FROM source_declaration_metadata_bridges
+    WHERE blob_id = ?1
+  )"#,
+        params![blob_id, counts[2]],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(StoreError::corrupt(format!(
+            "source declaration metadata bridge count is inconsistent (blob {blob_id})"
+        )));
+    }
+    if tx.query_row(
+        r#"SELECT EXISTS (
+    SELECT 1
+    FROM unit_signature_metadata AS metadata
+    JOIN code_units AS unit
+      ON unit.blob_id = metadata.blob_id
+     AND unit.unit_key = metadata.unit_key
+    WHERE metadata.blob_id = ?1
+      AND unit.synthetic = 0
+      AND NOT EXISTS (
+        SELECT 1
+        FROM source_declaration_metadata_bridges AS bridge
+        WHERE bridge.blob_id = metadata.blob_id
+          AND bridge.unit_key = metadata.unit_key
+          AND bridge.metadata_ordinal = metadata.ordinal
+      )
+  )"#,
+        params![blob_id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(StoreError::corrupt(format!(
+            "source declaration metadata bridge coverage is incomplete (blob {blob_id})"
+        )));
+    }
+    if tx.query_row(
+        r#"SELECT EXISTS (
+    SELECT 1
+    FROM source_declaration_metadata_bridges AS bridge
+    JOIN code_units AS unit
+      ON unit.blob_id = bridge.blob_id AND unit.unit_key = bridge.unit_key
+    LEFT JOIN source_declaration_visibilities AS visibility
+      ON visibility.blob_id = bridge.blob_id
+     AND visibility.declaration_id = bridge.declaration_id
+    WHERE bridge.blob_id = ?1
+      AND unit.synthetic = 0
+      AND visibility.declaration_id IS NULL
+  )"#,
+        params![blob_id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(StoreError::corrupt(format!(
+            "source declaration metadata visibility is missing (blob {blob_id})"
+        )));
+    }
+    if tx.query_row(
+        r#"SELECT EXISTS (
+    SELECT 1
+    FROM source_declaration_metadata_bridges AS bridge
+    JOIN code_units AS unit
+      ON unit.blob_id = bridge.blob_id AND unit.unit_key = bridge.unit_key
+    JOIN source_declaration_visibilities AS visibility
+      ON visibility.blob_id = bridge.blob_id
+     AND visibility.declaration_id = bridge.declaration_id
+    WHERE bridge.blob_id = ?1
+      AND unit.synthetic = 0
+    GROUP BY bridge.blob_id, bridge.unit_key, bridge.metadata_ordinal
+    HAVING COUNT(DISTINCT visibility.visibility) <> 1
+  )"#,
+        params![blob_id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(StoreError::corrupt(format!(
+            "source declaration metadata visibility conflicts (blob {blob_id})"
+        )));
+    }
     Ok(())
 }
 
@@ -215,5 +360,27 @@ fn validate_metadata_links(
             "source declaration metadata bridge has duplicate link {:?}",
             (declaration, unit_key, metadata_ordinal)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::store::AnalyzerStore;
+
+    #[test]
+    fn visibility_marker_rejects_uncovered_nonsynthetic_metadata() -> Result<()> {
+        let directory = tempfile::tempdir().unwrap();
+        let store = AnalyzerStore::open_persistent(&directory.path().join("visibility.db"))?;
+        store.conn.execute_fixture(|conn| -> Result<()> {
+            conn.pragma_update(None, "foreign_keys", false)?;
+            let tx = conn.transaction()?;
+            tx.execute("INSERT INTO code_units(blob_id,lang,unit_key,kind,short_name,identifier,content_qualifier,synthetic,is_type_alias,in_declarations,in_definition_lookup) VALUES(1,'java',1,0,'missing','missing','',0,0,1,1)", [])?;
+            tx.execute("INSERT INTO unit_signature_metadata(blob_id,lang,unit_key,ordinal,label,parameters,callable_declared_visibility) VALUES(1,'java',1,0,'missing','[]','private')", [])?;
+            let error = validate_visibility_manifest(&tx, 1, 0, 0, 0).unwrap_err();
+            assert!(error.to_string().contains("source declaration metadata bridge coverage is incomplete"), "{error}");
+            Ok(())
+        })?;
+        Ok(())
     }
 }

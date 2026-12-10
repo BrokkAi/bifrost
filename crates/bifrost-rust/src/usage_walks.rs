@@ -75,7 +75,9 @@ use crate::usage::{
     rust_mod_item_has_macro_use,
 };
 use crate::usage_queries::{RustImportBinding, RustUsageQueries};
-use brokk_bifrost_core::analyzer::rust_facts::{RUST_OCCURRENCE_CODE, RUST_OCCURRENCE_MACRO};
+use brokk_bifrost_core::analyzer::rust_facts::{
+    RUST_OCCURRENCE_CODE, RUST_OCCURRENCE_MACRO, RustMacroUseForm,
+};
 
 fn is_include_macro_path(name: &str) -> bool {
     name == "include" || name.ends_with("::include")
@@ -377,13 +379,7 @@ type ReadPartition = Arc<ErasedCapturedReads>;
 fn clone_read_recipe(
     reads: &CapturedMemoReads<OpaqueReadReceipt>,
 ) -> CapturedMemoReads<OpaqueReadReceipt> {
-    CapturedMemoReads {
-        runtime_cache_touched: reads.runtime_cache_touched,
-        keys: Arc::clone(&reads.keys),
-        channels: reads.channels,
-        first_refusal: reads.first_refusal.clone(),
-        first_execution_refusal: reads.first_execution_refusal.clone(),
-    }
+    reads.clone()
 }
 
 pub(crate) struct CycleCompletions<K> {
@@ -618,6 +614,29 @@ impl<K, T> RetainedBytes for WalkSlot<K, T> {
         match self {
             Self::Owner(fill) => fill.eviction_bytes(),
             Self::Settled { .. } => self.retained_bytes(),
+        }
+    }
+    fn reclaimable_bytes_as_resident(
+        &self,
+        entry_charge: u64,
+        backing: u64,
+        already_selected_shared: usize,
+        owner_accounted: &Arc<std::sync::atomic::AtomicU64>,
+    ) -> Option<(u64, bool)> {
+        match self {
+            Self::Owner(fill) => fill.reclaimable_bytes_as_resident(
+                entry_charge,
+                backing,
+                already_selected_shared,
+                owner_accounted,
+            ),
+            Self::Settled { .. } => None,
+        }
+    }
+    fn residency_charge(&self) -> Option<&brokk_bifrost_core::retention_budget::AllocationCharge> {
+        match self {
+            Self::Owner(fill) => fill.residency_charge(),
+            Self::Settled { .. } => None,
         }
     }
 }
@@ -953,7 +972,7 @@ where
                 let content = cold_recipe.channels.execution_dependences == 0
                     && !cold_recipe.channels.reuse_refused
                     && !cold_recipe.channels.store_failed
-                    && cold_recipe.channels.explicit_verdict.is_content()
+                    && !cold_recipe.channels.has_noncontent_verdict()
                     && cold_recipe.first_execution_refusal.is_none();
                 if !content || !current(&completion) {
                     uncached = Some(Walked::request_state(WalkState::settled(value, completion)));
@@ -1118,6 +1137,10 @@ pub struct RustWalkCaches {
         ReplayingWalkCache<ProjectFile, Vec<crate::usage_includes::RustIncludeRoute>>,
 }
 
+fn inline_payload_weight<K, T>(_: &K, _: &T) -> u32 {
+    std::mem::size_of::<T>() as u32
+}
+
 impl RustWalkCaches {
     pub fn new(budget: &RetentionBudget) -> Self {
         Self {
@@ -1145,17 +1168,17 @@ impl RustWalkCaches {
             closure_dynamic_includes: ReplayingWalkCache::new(
                 budget,
                 "rust.walk.closure_dynamic_includes",
-                |_, _| 0,
+                inline_payload_weight,
             ),
             site_crate_unmodeled_macro_expansions: ReplayingWalkCache::new(
                 budget,
                 "rust.walk.site_crate_unmodeled_macro_expansions",
-                |_, _| 0,
+                inline_payload_weight,
             ),
             macro_escape_kind: ReplayingWalkCache::new(
                 budget,
                 "rust.walk.macro_escape_kind",
-                |_, _| 0,
+                inline_payload_weight,
             ),
             include_named: ReplayingWalkCache::new(
                 budget,
@@ -1313,7 +1336,10 @@ impl Drop for DependencyCapture<'_> {
 /// Cheap to construct: everything expensive is behind a cache on the analyzer,
 /// and the only per-walker state is the cycle bookkeeping the alias recursion
 /// needs.
-pub struct RustUsageWalks<'a> {
+///
+/// Owner evidence and its replaying request state, shared by native consumers
+/// and the legacy walker.
+pub struct RustOwnerProof<'a> {
     analyzer: &'a dyn RustFactSource,
     /// Proof that the request scope this walker serves is open. The walker is
     /// a per-query object whose lifetime is inside the scope's, so it carries
@@ -1341,6 +1367,10 @@ pub struct RustUsageWalks<'a> {
     /// work, and the truncated answer it was holding must not be memoized for
     /// the rest of the generation.
     keep_going: Option<&'a dyn Fn() -> bool>,
+}
+
+pub struct RustUsageWalks<'a> {
+    proof: RustOwnerProof<'a>,
     /// The alias recursion's cycle state. The v1 builds reached a fixed point
     /// by iterating the whole workspace; a recursion has to close its own
     /// cycles, which is what [`CycleWalk`] does.
@@ -1710,51 +1740,38 @@ fn declared_value_for_identity<T: Clone>(
         .map(|(_, value)| value.clone())
 }
 
-impl<'a> RustUsageWalks<'a> {
-    pub fn new(
-        analyzer: &'a dyn RustFactSource,
-        token: QueryToken<'a>,
-    ) -> Result<Self, RustCargoRouteError> {
-        Self::with_progress(analyzer, token, None)
-    }
+/// The crates every Rust 2018+ crate sees in its extern prelude without a
+/// manifest dependency: the standard-library crates the compiler ships.
+pub fn rust_sysroot_extern_prelude_name(name: &str) -> bool {
+    matches!(name, "std" | "core" | "alloc" | "proc_macro" | "test")
+}
 
-    /// The request-scope proof this walker was built with (issue #2414 step 3).
-    pub fn token(&self) -> QueryToken<'a> {
-        self.token
-    }
-
-    /// The cancellable constructor. The walks themselves are the longer
-    /// unbounded region, so the predicate is kept and polled by every loop
-    /// below rather than being consumed here.
+impl<'a> RustOwnerProof<'a> {
     pub fn new_while(
         analyzer: &'a dyn RustFactSource,
         token: QueryToken<'a>,
         keep_going: &'a dyn Fn() -> bool,
+        certified: bool,
     ) -> Result<Self, RustCargoRouteError> {
-        Self::with_progress(analyzer, token, Some(keep_going))
+        Ok(Self::with_progress(
+            analyzer,
+            token,
+            Some(keep_going),
+            certified,
+        ))
     }
-
-    /// Macro identity used by a primitive proof requires strict Main topology.
-    pub fn new_certified_while(
-        analyzer: &'a dyn RustFactSource,
-        token: QueryToken<'a>,
-        keep_going: &'a dyn Fn() -> bool,
-    ) -> Result<Self, RustCargoRouteError> {
-        let mut walks = Self::with_progress(analyzer, token, Some(keep_going))?;
-        walks.files = RustPackageFileIndex::certified(analyzer, token, Some(keep_going));
-        Ok(walks)
-    }
-
-    /// A walk starts from the publication currently visible to the caller.
-    /// Missing canonical facts are an explicit route error; this constructor
-    /// never performs an unbounded parser catch-up inline.
     fn with_progress(
         analyzer: &'a dyn RustFactSource,
         token: QueryToken<'a>,
         keep_going: Option<&'a dyn Fn() -> bool>,
-    ) -> Result<Self, RustCargoRouteError> {
-        let files = RustPackageFileIndex::new(analyzer, token, keep_going);
-        Ok(Self {
+        certified: bool,
+    ) -> Self {
+        let files = if certified {
+            RustPackageFileIndex::certified(analyzer, token, keep_going)
+        } else {
+            RustPackageFileIndex::new(analyzer, token, keep_going)
+        };
+        Self {
             analyzer,
             token,
             queries: RustUsageQueries::new(analyzer),
@@ -1765,26 +1782,8 @@ impl<'a> RustUsageWalks<'a> {
             caches: Arc::clone(analyzer.walk_caches()),
             reads: analyzer.read_capability(),
             keep_going,
-            alias_walk: RefCell::new(CycleWalk::default()),
-            binding_walk: RefCell::new(CycleWalk::default()),
-            computations: Cell::new(0),
-            target_binding_visits: Cell::new(0),
-        })
-    }
-
-    fn note_provisional(&self, key: WalkDependency) {
-        for capture in self.dependencies.borrow_mut().iter_mut() {
-            capture.insert(key.clone());
         }
     }
-
-    fn settle_dependencies(&self, keys: impl IntoIterator<Item = WalkDependency>) {
-        let keys = keys.into_iter().collect::<HashSet<_>>();
-        for capture in self.dependencies.borrow_mut().iter_mut() {
-            capture.retain(|key| !keys.contains(key));
-        }
-    }
-
     fn observe(&self, completion: LeafCompletion) -> Vec<QueryReadIncomplete> {
         let (next, reasons) = self.observed.get().observe_leaf(completion);
         self.observed.set(next);
@@ -1832,10 +1831,6 @@ impl<'a> RustUsageWalks<'a> {
             .map(|(value, _)| value)
     }
 
-    pub fn package_files(&self) -> &RustPackageFileIndex<'a> {
-        &self.files
-    }
-
     /// The request asked this walk to stop.
     ///
     /// Every loop that can visit an unbounded number of candidates polls this,
@@ -1844,41 +1839,6 @@ impl<'a> RustUsageWalks<'a> {
     pub fn cancelled(&self) -> bool {
         self.keep_going.is_some_and(|keep_going| !keep_going())
     }
-
-    /// Whether this demand has observed only closed route reads.
-    pub fn has_closed_reads(&self) -> bool {
-        self.observed.get().is_closed()
-    }
-
-    /// How many times a cycle-closing recursion body ran on this walker. The
-    /// #1809 regression pin: on a cyclic module graph this used to grow
-    /// exponentially in the number of modules.
-    pub fn recursion_computations(&self) -> usize {
-        self.computations.get()
-    }
-
-    /// Number of binding records considered by import target expansion.
-    pub fn import_target_binding_visits(&self) -> usize {
-        self.target_binding_visits.get()
-    }
-
-    pub fn queries(&self) -> &RustUsageQueries<'a> {
-        &self.queries
-    }
-
-    /// Number of files whose persisted import rows this walk has decoded.
-    /// Cyclic fixed-point rounds should reuse one query-scoped decode per file.
-    pub fn import_binding_computations(&self) -> u64 {
-        self.queries.import_binding_computations()
-    }
-
-    // ------------------------------------------------------------ routes
-    // The Cargo route questions, asked per file. An answer that may omit units
-    // is flagged `is_complete() == false` and the analyzer has already recorded
-    // the route evidence gap on the query scope, so the enclosing result is
-    // incomplete. These methods decide only what a walk does meanwhile: a
-    // positive keeps its meaning, and a negative or universal claim drawn from
-    // a partial answer does not close a scope or reject a candidate.
 
     /// The routes of the units that hold `file`.
     ///
@@ -1914,34 +1874,6 @@ impl<'a> RustUsageWalks<'a> {
                 RustFileRoutes::with_completeness(Vec::new(), false)
             }
         }
-    }
-
-    /// Coverage is derived from the typed route products this walker observed.
-    /// A hit observes its own completion before returning its value.
-    pub fn routes_are_complete(&self) -> bool {
-        self.observed.get().is_closed()
-    }
-
-    pub(crate) fn walk_caches(&self) -> &RustWalkCaches {
-        &self.caches
-    }
-
-    fn capture_cycle(&self, build: &mut dyn FnMut()) -> CapturedCycleStep {
-        let (completion, reads) = internal_memo_partitions::capture(&self.reads, || {
-            self.analyzer.capture_walk_completion(build)
-        });
-        CapturedCycleStep {
-            completion,
-            reads: vec![Arc::new(reads)],
-        }
-    }
-
-    fn forward_partitions(&self, parts: &[ReadPartition]) {
-        ReplayingMemoEntry::from_parts(
-            (),
-            internal_memo_partitions::recipe(parts.iter().map(Arc::as_ref)),
-        )
-        .replay(&self.reads.memo_attribution());
     }
 
     pub(crate) fn cached_walk<K, T, E>(
@@ -2007,6 +1939,340 @@ impl<'a> RustUsageWalks<'a> {
             Ok::<_, std::convert::Infallible>(WalkFill::settled(compute()))
         })
         .unwrap_or_else(|never| match never {})
+    }
+
+    /// Membership in the analyzed-file set, from the package listing of the
+    /// units that name `file`. A positive answer keeps its meaning. A negative
+    /// from an incomplete answer is unknown and reads as a member: the callers
+    /// use this to drop candidates, and dropping one on missing evidence would
+    /// close a scope. A route error reads the same way; the source has recorded
+    /// it on the query scope (which rejects the enclosing result) unless the
+    /// request was cancelled, which the walk's own polling reports.
+    pub fn is_analyzed(&self, file: &ProjectFile) -> bool {
+        self.analyzed_candidate(file).value
+    }
+
+    fn analyzed_candidate(&self, file: &ProjectFile) -> RustRoutedAnswer<bool> {
+        match source_membership_with_completion(self.analyzer, file) {
+            SelectedSourceMembership::Selected(_) => self
+                .route_read(|| self.files.contains(file))
+                .map(|answer| RustRoutedAnswer {
+                    value: answer.value || !answer.complete,
+                    complete: answer.complete,
+                })
+                .unwrap_or_else(|_| RustRoutedAnswer::incomplete(true)),
+            SelectedSourceMembership::Absent => RustRoutedAnswer::complete(false),
+            SelectedSourceMembership::Unavailable => {
+                self.observed.set(self.observed.get().observe_open());
+                RustRoutedAnswer::incomplete(false)
+            }
+        }
+    }
+
+    /// The files that back the module named `package`.
+    ///
+    /// Two sources, matching the two maps `RustModuleFiles` built: the files
+    /// whose path-derived package IS this module, and the files that declare a
+    /// module of this fq name. The second lookup goes through the store's
+    /// short-name index rather than `definitions(fq_name)`, because
+    /// `definitions` keeps one declaration per fq name and two files can
+    /// legitimately declare the same module path (see Surprises).
+    pub fn files_in_module_package(&self, package: &str) -> Walked<Vec<ProjectFile>> {
+        self.cached_walk(
+            |c| &c.module_files,
+            &package.to_string(),
+            || {
+                let mut files = self
+                    .route_read(|| self.files.files_in_package(package))
+                    .map(|answer| answer.value)
+                    .unwrap_or_default();
+                if let Some(short_name) = package.rsplit('.').next().filter(|name| !name.is_empty())
+                {
+                    files.extend(
+                        self.module_declarations_named(short_name)
+                            .get(package)
+                            .into_iter()
+                            .flatten()
+                            .cloned(),
+                    );
+                }
+                files.sort();
+                files.dedup();
+                Ok::<_, std::convert::Infallible>(WalkFill::settled(files))
+            },
+        )
+        .unwrap_or_else(|never| match never {})
+    }
+
+    fn module_declarations_named(&self, short_name: &str) -> Walked<ModuleDeclarations> {
+        self.cached_walk_value(
+            |c| &c.module_declarations,
+            &short_name.to_string(),
+            || {
+                self.caches
+                    .module_declaration_lookups
+                    .fetch_add(1, AtomicOrdering::Relaxed);
+                let mut by_package: HashMap<String, Vec<ProjectFile>> = HashMap::default();
+                for declaration in self.analyzer.lookup_candidates_by_identifier(short_name) {
+                    if !declaration.is_module() || !self.is_analyzed(declaration.source()) {
+                        continue;
+                    }
+                    by_package
+                        .entry(declaration.fq_name())
+                        .or_default()
+                        .push(declaration.source().clone());
+                }
+                by_package
+            },
+        )
+    }
+
+    pub fn files_for_module(&self, module: &ModuleKey) -> Walked<Vec<ProjectFile>> {
+        self.files_in_module_package(&module.package())
+    }
+
+    /// Possible declaring files, from the indexed parent module and the
+    /// physical path. Check their source availability for coverage. A candidate
+    /// does not witness any owner root.
+    fn parent_candidates_of(&self, file: &ProjectFile) -> RustRoutedAnswer<Vec<ProjectFile>> {
+        let identity = self.queries.path_identity_of(file);
+        let module = self.queries.module_key_of(file, &identity.package);
+        let mut candidates = path_parent_candidates(file);
+        let mut complete = true;
+        if let Some(parent) = module.parent() {
+            let indexed = self.files_for_module(&parent);
+            complete = indexed.is_closed();
+            candidates.extend(indexed.iter().cloned());
+        }
+        candidates.retain(|candidate| candidate != file);
+        candidates.sort();
+        candidates.dedup();
+        RustRoutedAnswer {
+            value: candidates,
+            complete,
+        }
+    }
+
+    /// The crate roots that own `file`, through any chain of `mod name;` edges.
+    pub fn owner_roots_of(
+        &self,
+        file: &ProjectFile,
+    ) -> Result<Walked<Vec<ProjectFile>>, RustCargoRouteError> {
+        self.cached_walk(
+            |c| &c.owner_roots,
+            file,
+            || {
+                let admission = self.analyzed_candidate(file);
+                let mut ownership_open = !admission.complete;
+                let mut roots = Vec::new();
+                if admission.value {
+                    let routes = self.file_routes(file);
+                    let (mut witnessed, complete) = routes.owner_roots(file);
+                    ownership_open |= !complete;
+                    let identity = self.queries.path_identity_of(file);
+                    if complete && identity.package == identity.crate_root_package {
+                        roots.push(file.clone());
+                    }
+                    let (detached, detached_complete) = routes.detached_owners();
+                    ownership_open |= !detached_complete;
+                    for (root, active) in detached {
+                        let identity = self.queries.path_identity_of(root);
+                        if *active && identity.package == identity.crate_root_package {
+                            witnessed.push(root.clone());
+                        } else {
+                            ownership_open = true;
+                        }
+                    }
+                    for root in witnessed {
+                        if matches!(
+                            source_membership_with_completion(self.analyzer, &root),
+                            SelectedSourceMembership::Selected(_)
+                        ) {
+                            roots.push(root);
+                        } else {
+                            ownership_open = true;
+                        }
+                    }
+
+                    let parents = self.parent_candidates_of(file);
+                    ownership_open |= !parents.complete;
+                    for parent in parents.value {
+                        if self.cancelled() {
+                            return Err(RustCargoRouteError::Cancelled);
+                        }
+                        ownership_open |= !self.analyzed_candidate(&parent).complete;
+                    }
+                }
+                if self.cancelled() {
+                    return Err(RustCargoRouteError::Cancelled);
+                }
+                roots.sort();
+                roots.dedup();
+                // A found root does not close ownership: another target that
+                // owns this module may sit outside the selection.
+                if ownership_open {
+                    self.analyzer
+                        .replay_route_failure(&[QueryReadIncomplete::SemanticEvidenceGap(
+                        format!(
+                            "Rust module ownership is incomplete in the selected sources for {:?}",
+                            workspace_relative_slash_path(file.rel_path())
+                        )
+                        .into_boxed_str()
+                        .into(),
+                    )]);
+                }
+                Ok(WalkFill::settled(roots))
+            },
+        )
+    }
+}
+
+impl<'a> std::ops::Deref for RustUsageWalks<'a> {
+    type Target = RustOwnerProof<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.proof
+    }
+}
+
+impl<'a> RustUsageWalks<'a> {
+    pub fn new(
+        analyzer: &'a dyn RustFactSource,
+        token: QueryToken<'a>,
+    ) -> Result<Self, RustCargoRouteError> {
+        Self::with_progress(analyzer, token, None)
+    }
+
+    /// The request-scope proof this walker was built with (issue #2414 step 3).
+    pub fn token(&self) -> QueryToken<'a> {
+        self.token
+    }
+
+    /// The cancellable constructor. The walks themselves are the longer
+    /// unbounded region, so the predicate is kept and polled by every loop
+    /// below rather than being consumed here.
+    pub fn new_while(
+        analyzer: &'a dyn RustFactSource,
+        token: QueryToken<'a>,
+        keep_going: &'a dyn Fn() -> bool,
+    ) -> Result<Self, RustCargoRouteError> {
+        Self::with_progress(analyzer, token, Some(keep_going))
+    }
+
+    /// Macro identity used by a primitive proof requires strict Main topology.
+    pub fn new_certified_while(
+        analyzer: &'a dyn RustFactSource,
+        token: QueryToken<'a>,
+        keep_going: &'a dyn Fn() -> bool,
+    ) -> Result<Self, RustCargoRouteError> {
+        Ok(Self::from_proof(RustOwnerProof::with_progress(
+            analyzer,
+            token,
+            Some(keep_going),
+            true,
+        )))
+    }
+
+    /// A walk starts from the publication currently visible to the caller.
+    /// Missing canonical facts are an explicit route error; this constructor
+    /// never performs an unbounded parser catch-up inline.
+    fn with_progress(
+        analyzer: &'a dyn RustFactSource,
+        token: QueryToken<'a>,
+        keep_going: Option<&'a dyn Fn() -> bool>,
+    ) -> Result<Self, RustCargoRouteError> {
+        Ok(Self::from_proof(RustOwnerProof::with_progress(
+            analyzer, token, keep_going, false,
+        )))
+    }
+
+    fn from_proof(proof: RustOwnerProof<'a>) -> Self {
+        Self {
+            proof,
+            alias_walk: RefCell::new(CycleWalk::default()),
+            binding_walk: RefCell::new(CycleWalk::default()),
+            computations: Cell::new(0),
+            target_binding_visits: Cell::new(0),
+        }
+    }
+
+    fn note_provisional(&self, key: WalkDependency) {
+        for capture in self.dependencies.borrow_mut().iter_mut() {
+            capture.insert(key.clone());
+        }
+    }
+
+    fn settle_dependencies(&self, keys: impl IntoIterator<Item = WalkDependency>) {
+        let keys = keys.into_iter().collect::<HashSet<_>>();
+        for capture in self.dependencies.borrow_mut().iter_mut() {
+            capture.retain(|key| !keys.contains(key));
+        }
+    }
+
+    pub fn package_files(&self) -> &RustPackageFileIndex<'a> {
+        &self.files
+    }
+
+    /// Whether this demand has observed only closed route reads.
+    pub fn has_closed_reads(&self) -> bool {
+        self.observed.get().is_closed()
+    }
+
+    /// How many times a cycle-closing recursion body ran on this walker. The
+    /// #1809 regression pin: on a cyclic module graph this used to grow
+    /// exponentially in the number of modules.
+    pub fn recursion_computations(&self) -> usize {
+        self.computations.get()
+    }
+
+    /// Number of binding records considered by import target expansion.
+    pub fn import_target_binding_visits(&self) -> usize {
+        self.target_binding_visits.get()
+    }
+
+    pub fn queries(&self) -> &RustUsageQueries<'a> {
+        &self.queries
+    }
+
+    /// Number of files whose persisted import rows this walk has decoded.
+    /// Cyclic fixed-point rounds should reuse one query-scoped decode per file.
+    pub fn import_binding_computations(&self) -> u64 {
+        self.queries.import_binding_computations()
+    }
+
+    // ------------------------------------------------------------ routes
+    // The Cargo route questions, asked per file. An answer that may omit units
+    // is flagged `is_complete() == false` and the analyzer has already recorded
+    // the route evidence gap on the query scope, so the enclosing result is
+    // incomplete. These methods decide only what a walk does meanwhile: a
+    // positive keeps its meaning, and a negative or universal claim drawn from
+    // a partial answer does not close a scope or reject a candidate.
+
+    /// Coverage is derived from the typed route products this walker observed.
+    /// A hit observes its own completion before returning its value.
+    pub fn routes_are_complete(&self) -> bool {
+        self.observed.get().is_closed()
+    }
+
+    pub(crate) fn walk_caches(&self) -> &RustWalkCaches {
+        &self.caches
+    }
+
+    fn capture_cycle(&self, build: &mut dyn FnMut()) -> CapturedCycleStep {
+        let (completion, reads) = internal_memo_partitions::capture(&self.reads, || {
+            self.analyzer.capture_walk_completion(build)
+        });
+        CapturedCycleStep {
+            completion,
+            reads: vec![Arc::new(reads)],
+        }
+    }
+
+    fn forward_partitions(&self, parts: &[ReadPartition]) {
+        ReplayingMemoEntry::from_parts(
+            (),
+            internal_memo_partitions::recipe(parts.iter().map(Arc::as_ref)),
+        )
+        .replay(&self.reads.memo_attribution());
     }
 
     /// The Cargo target roots that hold `file`. A positive list; a partial
@@ -2093,7 +2359,8 @@ impl<'a> RustUsageWalks<'a> {
                             "Rust route reachability is incomplete for {:?}",
                             workspace_relative_slash_path(file.rel_path())
                         )
-                        .into_boxed_str(),
+                        .into_boxed_str()
+                        .into(),
                     )];
                     self.analyzer.replay_route_failure(&fallback);
                     self.observed.set(self.observed.get().observe_aborted());
@@ -2181,31 +2448,6 @@ impl<'a> RustUsageWalks<'a> {
             })
     }
 
-    /// Membership in the analyzed-file set, from the package listing of the
-    /// units that name `file`. A positive answer keeps its meaning. A negative
-    /// from an incomplete answer is unknown and reads as a member: the callers
-    /// use this to drop candidates, and dropping one on missing evidence would
-    /// close a scope. A route error reads the same way; the source has recorded
-    /// it on the query scope (which rejects the enclosing result) unless the
-    /// request was cancelled, which the walk's own polling reports.
-    pub fn is_analyzed(&self, file: &ProjectFile) -> bool {
-        self.analyzed_candidate(file).value
-    }
-
-    fn analyzed_candidate(&self, file: &ProjectFile) -> RustRoutedAnswer<bool> {
-        match source_membership_with_completion(self.analyzer, file) {
-            SelectedSourceMembership::Selected(_) => self
-                .route_read(|| self.files.contains(file))
-                .map(|answer| RustRoutedAnswer {
-                    value: answer.value || !answer.complete,
-                    complete: answer.complete,
-                })
-                .unwrap_or_else(|_| RustRoutedAnswer::incomplete(true)),
-            SelectedSourceMembership::Absent => RustRoutedAnswer::complete(false),
-            SelectedSourceMembership::Unavailable => RustRoutedAnswer::incomplete(false),
-        }
-    }
-
     // ---------------------------------------------------------------- layer 1
     // Module-file resolution. `RustModuleFiles::by_package` was the analyzed
     // file listing bucketed by package name, which `RustPackageFileIndex`
@@ -2214,72 +2456,10 @@ impl<'a> RustUsageWalks<'a> {
     // index; both need the analyzed-set filter, because the store can offer a
     // declaration from a path that is no longer analyzed.
 
-    /// The files that back the module named `package`.
-    ///
-    /// Two sources, matching the two maps `RustModuleFiles` built: the files
-    /// whose path-derived package IS this module, and the files that declare a
-    /// module of this fq name. The second lookup goes through the store's
-    /// short-name index rather than `definitions(fq_name)`, because
-    /// `definitions` keeps one declaration per fq name and two files can
-    /// legitimately declare the same module path (see Surprises).
-    pub fn files_in_module_package(&self, package: &str) -> Walked<Vec<ProjectFile>> {
-        self.cached_walk(
-            |c| &c.module_files,
-            &package.to_string(),
-            || {
-                let mut files = self
-                    .route_read(|| self.files.files_in_package(package))
-                    .map(|answer| answer.value)
-                    .unwrap_or_default();
-                if let Some(short_name) = package.rsplit('.').next().filter(|name| !name.is_empty())
-                {
-                    files.extend(
-                        self.module_declarations_named(short_name)
-                            .get(package)
-                            .into_iter()
-                            .flatten()
-                            .cloned(),
-                    );
-                }
-                files.sort();
-                files.dedup();
-                Ok::<_, std::convert::Infallible>(WalkFill::settled(files))
-            },
-        )
-        .unwrap_or_else(|never| match never {})
-    }
-
     /// An empty open package is unknown, never authoritative absence.
     fn module_package_is_provably_empty(&self, package: &str) -> bool {
         let files = self.files_in_module_package(package);
         files.is_closed() && files.is_empty()
-    }
-
-    fn module_declarations_named(&self, short_name: &str) -> Walked<ModuleDeclarations> {
-        self.cached_walk_value(
-            |c| &c.module_declarations,
-            &short_name.to_string(),
-            || {
-                self.caches
-                    .module_declaration_lookups
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                let mut by_package: HashMap<String, Vec<ProjectFile>> = HashMap::default();
-                for declaration in self.analyzer.lookup_candidates_by_identifier(short_name) {
-                    if !declaration.is_module() || !self.is_analyzed(declaration.source()) {
-                        continue;
-                    }
-                    by_package
-                        .entry(declaration.fq_name())
-                        .or_default()
-                        .push(declaration.source().clone());
-                }
-                by_package
-            },
-        )
-    }
-
-    pub fn files_for_module(&self, module: &ModuleKey) -> Walked<Vec<ProjectFile>> {
-        self.files_in_module_package(&module.package())
     }
 
     fn module_candidate_files(
@@ -2349,7 +2529,9 @@ impl<'a> RustUsageWalks<'a> {
             |c| &c.module_probes,
             &relative_module,
             || {
-                let files = rust_module_files_at(file, &relative_module);
+                let files = rust_module_files_at(file, &relative_module, |candidate| {
+                    self.analyzer.workspace_file_exists(candidate)
+                });
                 self.caches
                     .module_probe_computations
                     .fetch_add(1, AtomicOrdering::Relaxed);
@@ -2692,8 +2874,8 @@ impl<'a> RustUsageWalks<'a> {
     /// standard-library extern crate, a declared available Cargo dependency, or
     /// a crate root reachable from `file` (which already scopes a package's own
     /// library name to non-library targets).
-    fn is_in_extern_prelude(&self, file: &ProjectFile, first: &str) -> bool {
-        matches!(first, "std" | "core" | "alloc" | "proc_macro" | "test")
+    pub fn is_in_extern_prelude(&self, file: &ProjectFile, first: &str) -> bool {
+        rust_sysroot_extern_prelude_name(first)
             || self.has_available_declared_dependency(file, first) == Some(true)
             || self.resolve_crate_root_file(file, first).is_some()
     }
@@ -2701,7 +2883,7 @@ impl<'a> RustUsageWalks<'a> {
     /// Whether any crate root owning `file` declares `extern crate X as <first>;`
     /// (binding `<first>` at crate root to a different crate or `self`), or
     /// whether crate-root bindings cannot be read (failing closed to `true`).
-    fn crate_root_has_extern_crate_alias_for(
+    pub fn crate_root_has_extern_crate_alias_for(
         &self,
         file: &ProjectFile,
         first: &str,
@@ -2970,99 +3152,6 @@ impl<'a> RustUsageWalks<'a> {
     }
 
     // -------------------------------------------------------------- layer 1b
-    /// Possible declaring files, from the indexed parent module and the
-    /// physical path. Check their source availability for coverage. A candidate
-    /// does not witness any owner root.
-    fn parent_candidates_of(&self, file: &ProjectFile) -> RustRoutedAnswer<Vec<ProjectFile>> {
-        let identity = self.queries.path_identity_of(file);
-        let module = self.queries.module_key_of(file, &identity.package);
-        let mut candidates = path_parent_candidates(file);
-        let mut complete = true;
-        if let Some(parent) = module.parent() {
-            let indexed = self.files_for_module(&parent);
-            complete = indexed.is_closed();
-            candidates.extend(indexed.iter().cloned());
-        }
-        candidates.retain(|candidate| candidate != file);
-        candidates.sort();
-        candidates.dedup();
-        RustRoutedAnswer {
-            value: candidates,
-            complete,
-        }
-    }
-
-    /// The crate roots that own `file`, through any chain of `mod name;` edges.
-    pub fn owner_roots_of(
-        &self,
-        file: &ProjectFile,
-    ) -> Result<Walked<Vec<ProjectFile>>, RustCargoRouteError> {
-        self.cached_walk(
-            |c| &c.owner_roots,
-            file,
-            || {
-                let admission = self.analyzed_candidate(file);
-                let mut ownership_open = !admission.complete;
-                let mut roots = Vec::new();
-                if admission.value {
-                    let routes = self.file_routes(file);
-                    let (mut witnessed, complete) = routes.owner_roots(file);
-                    ownership_open |= !complete;
-                    let identity = self.queries.path_identity_of(file);
-                    if complete && identity.package == identity.crate_root_package {
-                        roots.push(file.clone());
-                    }
-                    let (detached, detached_complete) = routes.detached_owners();
-                    ownership_open |= !detached_complete;
-                    for (root, active) in detached {
-                        let identity = self.queries.path_identity_of(root);
-                        if *active && identity.package == identity.crate_root_package {
-                            witnessed.push(root.clone());
-                        } else {
-                            ownership_open = true;
-                        }
-                    }
-                    for root in witnessed {
-                        if matches!(
-                            source_membership_with_completion(self.analyzer, &root),
-                            SelectedSourceMembership::Selected(_)
-                        ) {
-                            roots.push(root);
-                        } else {
-                            ownership_open = true;
-                        }
-                    }
-
-                    let parents = self.parent_candidates_of(file);
-                    ownership_open |= !parents.complete;
-                    for parent in parents.value {
-                        if self.cancelled() {
-                            return Err(RustCargoRouteError::Cancelled);
-                        }
-                        ownership_open |= !self.analyzed_candidate(&parent).complete;
-                    }
-                }
-                if self.cancelled() {
-                    return Err(RustCargoRouteError::Cancelled);
-                }
-                roots.sort();
-                roots.dedup();
-                // A found root does not close ownership: another target that
-                // owns this module may sit outside the selection.
-                if ownership_open {
-                    self.analyzer
-                        .replay_route_failure(&[QueryReadIncomplete::SemanticEvidenceGap(
-                        format!(
-                            "Rust module ownership is incomplete in the selected sources for {:?}",
-                            workspace_relative_slash_path(file.rel_path())
-                        )
-                        .into_boxed_str(),
-                    )]);
-                }
-                Ok(WalkFill::settled(roots))
-            },
-        )
-    }
 
     /// The transitive Cargo dependency closure of target root `root`, including
     /// `root`, under the dependency classes each target kind may use. Empty is
@@ -3429,6 +3518,20 @@ impl<'a> RustUsageWalks<'a> {
             }
         }
         Ok(false)
+    }
+
+    /// Whether `file`'s own root makes it a `macro_use` module when another
+    /// file mounts it (#15837): the same classifier as the stored form, over
+    /// the same root inner attributes, read from the file's syntax. A file with
+    /// no syntax may be anything, so it is a possible `macro_use` module.
+    fn root_macro_use_form_of(&self, file: &ProjectFile) -> RustMacroUseForm {
+        let Some(prepared) = self.analyzer.prepared_syntax(self.token, file) else {
+            return RustMacroUseForm::Possible;
+        };
+        RustMacroUseForm::of_inner_attributes(&crate::facts::rust_root_inner_attributes(
+            prepared.tree().root_node(),
+            prepared.source(),
+        ))
     }
 
     fn file_may_reexport_macro_via_use(
@@ -4436,6 +4539,10 @@ impl<'a> RustUsageWalks<'a> {
             if self.cancelled() {
                 return Err(RustCargoRouteError::Cancelled);
             }
+            brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+                brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::ImporterCandidates,
+                1,
+            );
             if self.is_analyzed(&candidate) {
                 analyzed.push(candidate);
             }
@@ -4459,6 +4566,10 @@ impl<'a> RustUsageWalks<'a> {
                     if self.cancelled() {
                         return Err(RustCargoRouteError::Cancelled);
                     }
+                    brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+                        brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::ImporterCandidates,
+                        1,
+                    );
                     for binding in self.queries.import_bindings_of(&candidate)?.iter() {
                         if binding_names_module_component(binding, last)
                             && self.binding_could_reach_module(&candidate, binding, module)?
@@ -4474,6 +4585,10 @@ impl<'a> RustUsageWalks<'a> {
                     if self.cancelled() {
                         return Err(RustCargoRouteError::Cancelled);
                     }
+                    brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+                        brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::ImporterCandidates,
+                        1,
+                    );
                     let path = self.queries.path_identity_of(&candidate);
                     if self
                         .queries
@@ -4571,6 +4686,10 @@ impl<'a> RustUsageWalks<'a> {
             if self.cancelled() {
                 return Err(RustCargoRouteError::Cancelled);
             }
+            brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+                brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::ImporterCandidates,
+                1,
+            );
             let file_module = self.queries.module_key_of(
                 &candidate,
                 &self.queries.path_identity_of(&candidate).package,
@@ -4666,6 +4785,10 @@ impl<'a> RustUsageWalks<'a> {
                     if self.cancelled() {
                         break;
                     }
+                    brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+                        brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::ImporterCandidates,
+                        1,
+                    );
                     // Use the normal current-entry lookup and replay. A
                     // miss leaves the full-file cache empty.
                     if let Ok(cached) = self.caches.forward_import_edges.get_or_try_fill(
@@ -4731,11 +4854,21 @@ impl<'a> RustUsageWalks<'a> {
     ) -> Result<Vec<ProjectFile>, RustCargoRouteError> {
         let targets = self.files_for_module(module);
         let mut candidates = self.module_importer_candidates(module, targets.first())?;
-        candidates.retain(|candidate| self.is_analyzed(candidate));
+        candidates.retain(|candidate| {
+            brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+                brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::ImporterCandidates,
+                1,
+            );
+            self.is_analyzed(candidate)
+        });
         candidates.sort();
         candidates.dedup();
         let mut importers = Vec::new();
         for candidate in candidates.into_iter().take_while(|_| !self.cancelled()) {
+            brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+                brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::ImporterCandidates,
+                1,
+            );
             if self
                 .forward_import_edges_of(&candidate)?
                 .iter()
@@ -4765,6 +4898,10 @@ impl<'a> RustUsageWalks<'a> {
             if self.cancelled() {
                 return Err(RustCargoRouteError::Cancelled);
             }
+            brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
+                brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::ImporterCandidates,
+                1,
+            );
             edges.extend(
                 self.forward_import_edges_of(&importer)?
                     .iter()
@@ -5620,7 +5757,11 @@ impl<'a> RustUsageWalks<'a> {
     ) -> Result<Vec<String>, RustCargoRouteError> {
         let mut unenumerated = Vec::new();
         for (root, binding) in self.macro_use_extern_crate_bindings(file)? {
-            if matches!(binding.path.as_slice(), [name] if matches!(name.as_str(), "std" | "core" | "alloc"))
+            if let [name] = binding.path.as_slice()
+                && matches!(name.as_str(), "std" | "core" | "alloc")
+                && !self
+                    .analyzer
+                    .selected_declares_non_standard_dependency(&root, name)?
             {
                 continue;
             }
@@ -5859,7 +6000,7 @@ impl<'a> RustUsageWalks<'a> {
                                 file: file.clone(),
                                 module: owner.clone(),
                             };
-                            let imports_macros = rust_mod_item_has_macro_use(child, source);
+                            let declared_macro_use = rust_mod_item_has_macro_use(child, source);
                             if let Some(body) = child.child_by_field_name("body") {
                                 edges.push(RustMacroScopeEdge {
                                     parent,
@@ -5869,7 +6010,11 @@ impl<'a> RustUsageWalks<'a> {
                                     },
                                     declaration_start: child.start_byte(),
                                     visibility_start: child.end_byte(),
-                                    imports_macros,
+                                    macro_use: if declared_macro_use {
+                                        RustMacroUseForm::Yes
+                                    } else {
+                                        RustMacroUseForm::No
+                                    },
                                 });
                                 pending.push((body, child_module));
                                 continue;
@@ -5878,6 +6023,15 @@ impl<'a> RustUsageWalks<'a> {
                                 if child_file == file || !self.owners_intersect(file, child_file)? {
                                     continue;
                                 }
+                                // The child file's own root can make the mount a
+                                // `macro_use` one (#15837); a root that may is a
+                                // possible import, which a macro visibility proof
+                                // must not rule out and a target must not use.
+                                let macro_use = if declared_macro_use {
+                                    RustMacroUseForm::Yes
+                                } else {
+                                    self.root_macro_use_form_of(child_file)
+                                };
                                 edges.push(RustMacroScopeEdge {
                                     parent: parent.clone(),
                                     child: RustMacroScopeKey {
@@ -5886,7 +6040,7 @@ impl<'a> RustUsageWalks<'a> {
                                     },
                                     declaration_start: child.start_byte(),
                                     visibility_start: child.end_byte(),
-                                    imports_macros,
+                                    macro_use,
                                 });
                             }
                         }
@@ -5946,7 +6100,7 @@ impl<'a> RustUsageWalks<'a> {
                                     },
                                     declaration_start: declared.declaration_start_byte,
                                     visibility_start: declared.visibility_start_byte,
-                                    imports_macros: declared.imports_macros,
+                                    macro_use: declared.macro_use,
                                 });
                                 // Shared target-dir submodules (e.g. `tests/common/mod.rs`
                                 // mounted as `mod common;` from `tests/t.rs`) keep their
@@ -5963,7 +6117,7 @@ impl<'a> RustUsageWalks<'a> {
                                         },
                                         declaration_start: declared.declaration_start_byte,
                                         visibility_start: declared.visibility_start_byte,
-                                        imports_macros: declared.imports_macros,
+                                        macro_use: declared.macro_use,
                                     });
                                 }
                             }
@@ -5984,7 +6138,7 @@ impl<'a> RustUsageWalks<'a> {
                             },
                             declaration_start: declaration.declaration_start_byte,
                             visibility_start: declaration.visibility_start_byte,
-                            imports_macros: declaration.imports_macros,
+                            macro_use: declaration.macro_use,
                         });
                     }
                 }
@@ -6019,14 +6173,14 @@ impl<'a> RustUsageWalks<'a> {
                         })
                         .then_with(|| left.declaration_start.cmp(&right.declaration_start))
                         .then_with(|| left.visibility_start.cmp(&right.visibility_start))
-                        .then_with(|| left.imports_macros.cmp(&right.imports_macros))
+                        .then_with(|| left.macro_use.cmp(&right.macro_use))
                 });
                 edges.dedup_by(|left, right| {
                     left.parent == right.parent
                         && left.child == right.child
                         && left.declaration_start == right.declaration_start
                         && left.visibility_start == right.visibility_start
-                        && left.imports_macros == right.imports_macros
+                        && left.macro_use == right.macro_use
                 });
                 if self.cancelled() {
                     return Err(RustCargoRouteError::Cancelled);
@@ -6060,6 +6214,7 @@ impl<'a> RustUsageWalks<'a> {
         else {
             return Ok(None);
         };
+        let mut possible = None;
         let mut visited = HashSet::default();
         let mut pending = vec![(
             RustMacroScopeKey {
@@ -6078,27 +6233,44 @@ impl<'a> RustUsageWalks<'a> {
             if self.cancelled() {
                 return Err(RustCargoRouteError::Cancelled);
             }
-            if !visited.insert((scope.clone(), visible_after)) {
+            let arrived_possibly = matches!(
+                arrival_route,
+                RustMacroInvocationRoute::PossibleMacroUseModule { .. }
+            );
+            if !visited.insert((scope.clone(), visible_after, arrived_possibly)) {
                 continue;
             }
             let shadow_start =
                 self.macro_shadow_start(declaration, &scope, &identity.name, visible_after)?;
             if scope == *caller_scope && visible_after <= caller_byte && caller_byte < shadow_start
             {
+                // A certain route wins over a possible one; keep looking
+                // until one is found or the walk ends.
+                if arrived_possibly {
+                    possible.get_or_insert(arrival_route);
+                    continue;
+                }
                 return Ok(Some(arrival_route));
             }
             for edge in self.macro_scope_edges_into(&scope)? {
-                if edge.imports_macros && edge.visibility_start < shadow_start {
-                    pending.push((
-                        edge.parent.clone(),
-                        edge.visibility_start,
+                if edge.macro_use != RustMacroUseForm::No && edge.visibility_start < shadow_start {
+                    let route = if edge.macro_use == RustMacroUseForm::Possible || arrived_possibly
+                    {
+                        RustMacroInvocationRoute::PossibleMacroUseModule {
+                            declaration_start: edge.declaration_start,
+                            visibility_start: edge.visibility_start,
+                            parent: edge.parent.clone(),
+                            child: edge.child,
+                        }
+                    } else {
                         RustMacroInvocationRoute::MacroUseModule {
                             declaration_start: edge.declaration_start,
                             visibility_start: edge.visibility_start,
-                            parent: edge.parent,
+                            parent: edge.parent.clone(),
                             child: edge.child,
-                        },
-                    ));
+                        }
+                    };
+                    pending.push((edge.parent, edge.visibility_start, route));
                 }
             }
             for edge in self.macro_scope_edges_out_of(&scope)? {
@@ -6108,7 +6280,7 @@ impl<'a> RustUsageWalks<'a> {
                 }
             }
         }
-        Ok(None)
+        Ok(possible)
     }
 
     /// Scope edges whose child is `scope`. An inline module's parent is in the
@@ -6266,7 +6438,8 @@ impl<'a> RustUsageWalks<'a> {
                             self.macro_scope_edges_into(&scope)?
                                 .into_iter()
                                 .filter(|edge| {
-                                    edge.imports_macros && edge.visibility_start < shadow_start
+                                    edge.macro_use != RustMacroUseForm::No
+                                        && edge.visibility_start < shadow_start
                                 })
                                 .map(|edge| (edge.parent, edge.visibility_start)),
                         );
@@ -8225,5 +8398,45 @@ mod reachable_labels_properties {
             }
             assert!(provisional_edges.get() > 0, "no nested dependency edge was traversed");
         }
+    }
+
+    #[test]
+    fn walk_slot_owner_forwards_reclaim_hooks() {
+        use brokk_bifrost_core::retention_budget::{
+            RetentionBudget, SharedAllocation, assert_wrapper_reclaim_forwarding,
+        };
+        let budget = RetentionBudget::for_test_capacity(64 * 1024);
+        let mut fill: WalkEntry<u64, u64> = ReplayingMemoEntry::from_parts_weighted(
+            WalkValues {
+                values: vec![(1, WalkState::Provisional(42))],
+                graph: None,
+            },
+            brokk_bifrost_core::analyzer::memo_attribution::CapturedMemoReads::flat(
+                Arc::from([]),
+                false,
+                Default::default(),
+                None,
+                None,
+            ),
+            4_096,
+        );
+        fill.charge_allocated(&budget, OpaqueReadReceipt::retained_bytes);
+        let fill = Arc::new(fill);
+        let wrapped = WalkSlot::Owner(SharedAllocation::new(Arc::clone(&fill)));
+        assert_wrapper_reclaim_forwarding(&budget, wrapped, Some(fill), 4_096);
+    }
+}
+
+#[cfg(test)]
+mod inline_payload_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_walks_charge_their_payload() {
+        assert!(inline_payload_weight(&(), &false) as usize >= std::mem::size_of::<bool>());
+        assert!(
+            inline_payload_weight(&(), &MacroEscapeKind::MayExportCrossCrate) as usize
+                >= std::mem::size_of::<MacroEscapeKind>()
+        );
     }
 }

@@ -83,6 +83,13 @@ impl fmt::Display for LeverState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LeverIdentity([u8; 32]);
 
+impl LeverIdentity {
+    /// The full digest used when storing a lever identity as a binary value.
+    pub const fn into_bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+
 impl fmt::Display for LeverIdentity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0
@@ -417,8 +424,17 @@ mod tests {
             let text = std::fs::read_to_string(path).unwrap();
             let tokens = LeverTokens::parse(&text)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            // Structural formats begin at the legacy global version. Their first
+            // change token turns on the language-specific manifest witness.
+            let uses_global_baseline = path.parent()
+                == Some(crates.join("bifrost-store-api/levers").as_path())
+                && path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("structural-facts-"))
+                && tokens.state() == LeverState::initial();
             assert!(
-                !tokens.tokens().is_empty(),
+                uses_global_baseline || !tokens.tokens().is_empty(),
                 "{}: a lever file keeps at least one token line; compact with --keep 1 or more",
                 path.display()
             );

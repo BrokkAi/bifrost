@@ -62,16 +62,51 @@ mod python_extraction_tests {
         crate::engine_tests::python_analyzer_semantic_workspace_oracle_dispatch::runtime_fixture::activate(
             &mut fixture, "external.py", &["subprocess"], "run", &["command", "shell"],
         );
-        let lookup = CallRelationService::dispatch_at_bounded(
-            fixture.analyzer.analyzer(),
-            AnalyzerQueryScope::new(fixture.analyzer.analyzer()).token(),
-            &ExactCallLocation {
-                file: ProjectFile::new(fixture.project_root(), "src/external.py"),
-                call_span: call_span(source, "subprocess.run(command, shell=True)"),
-            },
-            Arc::from(source),
-            generous_limits(),
-            None,
+        let analyzer = fixture.analyzer.analyzer();
+        let snapshot = analyzer
+            .peek_active_semantic_model_snapshot()
+            .expect("activated snapshot");
+        let overlay = snapshot
+            .semantic_model_overlay()
+            .expect("published external index");
+        let symbols = overlay.symbols_named_for("run", "python");
+        assert!(
+            symbols
+                .records
+                .iter()
+                .any(|symbol| symbol.qualified_name == "subprocess.run"),
+            "exact called symbol must be indexed: {symbols:?}"
+        );
+        let models_digest = analyzer.model_snapshot_digest(Some(&snapshot));
+        let without_overlay = brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot::for_test_with_active_models_only(Arc::clone(snapshot.active_models()));
+        assert_eq!(
+            snapshot.active_models().active_model_set_hash(),
+            without_overlay.active_models().active_model_set_hash()
+        );
+        assert_ne!(
+            models_digest,
+            analyzer.model_snapshot_digest(Some(&without_overlay))
+        );
+        let (lookup, reads) =
+            brokk_bifrost_analysis::analyzer::capture_query_reads(analyzer, || {
+                CallRelationService::dispatch_at_bounded(
+                    analyzer,
+                    AnalyzerQueryScope::new(analyzer).token(),
+                    &ExactCallLocation {
+                        file: ProjectFile::new(fixture.project_root(), "src/external.py"),
+                        call_span: call_span(source, "subprocess.run(command, shell=True)"),
+                    },
+                    Arc::from(source),
+                    generous_limits(),
+                    None,
+                )
+            });
+        assert!(
+            reads.keys().contains(
+                &brokk_bifrost_analysis::analyzer::read_ledger::ReadKey::Models(models_digest)
+            ),
+            "exact call must record the published model index: {:?}",
+            reads.keys()
         );
 
         assert_eq!(
@@ -191,6 +226,7 @@ mod python_residency_tests {
             .build();
         let workspace = project
             .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+        crate::engine_tests::prepare_python_resolution(&workspace);
         let analyzer = workspace.analyzer();
         let target = analyzer
             .get_definitions("app.Service.update")
@@ -199,6 +235,7 @@ mod python_residency_tests {
             .unwrap();
         let scope = AnalyzerQueryScope::new(analyzer);
         let limits = CallRelationLimits {
+            receiver_budget: Default::default(),
             max_files: usize::MAX,
             max_source_bytes: usize::MAX,
             max_candidates: 4096,

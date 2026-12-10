@@ -1,11 +1,4 @@
 pub(crate) use crate::analyzer::cpp::adapter::CppAdapter;
-use crate::analyzer::cpp::cache::weight_code_unit_set_by_file;
-use crate::analyzer::cpp::cache::weight_code_unit_vec_by_file;
-use crate::analyzer::cpp::cache::weight_include_reachability;
-use crate::analyzer::cpp::cache::weight_project_file_set;
-use crate::analyzer::cpp::cache::weight_reconcile_candidates;
-use crate::analyzer::cpp::cache::weight_reconciled_groups;
-use crate::analyzer::cpp::cache::weight_source_using_index;
 use crate::analyzer::cpp::clones::build_clone_candidate_data;
 pub(crate) use crate::analyzer::cpp::identity::cpp_callable_definitions_share_identity_evidence;
 pub(crate) use crate::analyzer::cpp::identity::cpp_callable_definitions_share_identity_evidence_with_visibility;
@@ -51,6 +44,7 @@ use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
 use brokk_bifrost_analysis::analyzer::read_ledger::{FactSubject, ReadKey, WorkspaceFactFamily};
 use brokk_bifrost_analysis::analyzer::semantic::ids::StableDigest;
 use brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter;
+use brokk_bifrost_analysis::analyzer::structural::identity::wrapper_content;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::AnalyzerStoreContext;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::BuildProgress;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::BulkFileStateSource;
@@ -82,15 +76,12 @@ use brokk_bifrost_core::analyzer::model::Range;
 use brokk_bifrost_core::analyzer::model::SignatureMetadata;
 use brokk_bifrost_core::analyzer::model::TestAssertionSmell;
 use brokk_bifrost_core::analyzer::model::TestAssertionWeights;
-use brokk_bifrost_core::analyzer::pool_memo::KeyedPoolSafeMemo;
-use brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo;
 use brokk_bifrost_core::analyzer::project::Project;
 use brokk_bifrost_core::analyzer::query_batch::LimitedQueryRows;
 use brokk_bifrost_core::analyzer::query_token::QueryScope;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
+use brokk_bifrost_core::analyzer::tree_walk::first_named_child_matching;
 use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
-use brokk_bifrost_core::analyzer::weighted_cache::build_weighted_cache;
-use brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_vec_by_unit;
 use brokk_bifrost_core::hash::HashMap;
 use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_cpp::adapter::parse_cpp_file_with_object_macro_fields;
@@ -124,7 +115,6 @@ pub use brokk_bifrost_cpp::identity::{
 use brokk_bifrost_cpp::imports::{IncludeTargetIndex, resolve_include_targets_with_index};
 pub use brokk_bifrost_cpp::structural::{CppCallResultUseIndex, cpp_call_result_use};
 use brokk_bifrost_cpp::test_detection::detect_cpp_test_assertion_smells;
-use moka::sync::Cache;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, OnceLock};
@@ -149,30 +139,32 @@ mod projection;
 pub mod provenance_facts;
 pub mod range_facts;
 mod semantic;
-pub(crate) mod source_publication;
-pub(crate) mod source_publication_context;
 #[doc(hidden)]
 pub mod source_storage;
 mod structural;
 #[cfg(test)]
 mod tests;
 
-type IncludeTargetSnapshot = (Arc<IncludeTargetIndex>, Option<StableDigest>);
+type IncludeTargetSnapshot = (
+    Arc<brokk_bifrost_core::retention_budget::Accounted<IncludeTargetIndex>>,
+    Option<StableDigest>,
+);
 type ReverseIncludeIndex = HashMap<ProjectFile, Arc<HashSet<ProjectFile>>>;
 
-type CallMacroHazards = Arc<CachedFileRead<HashMap<(usize, usize), bool>>>;
+type CallMacroHazards = HashMap<(usize, usize), bool>;
 
-/// A snapshot-derived value and the evidence that prevents a complete answer.
-/// Keeping them in one weighted entry makes eviction and invalidation atomic.
-struct CachedFileRead<T> {
-    value: Arc<T>,
+struct BudgetedFileRead<T> {
+    value: Arc<brokk_bifrost_core::retention_budget::Accounted<T>>,
     reads: Arc<[ReadKey]>,
     channels: ReadChannels,
     incompleteness: Box<[brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete]>,
 }
 
-impl<T> CachedFileRead<T> {
-    fn replay(&self, analyzer: &CppAnalyzer) -> Arc<T> {
+impl<T> BudgetedFileRead<T> {
+    fn replay(
+        &self,
+        analyzer: &CppAnalyzer,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<T>> {
         brokk_bifrost_analysis::analyzer::replay_query_read_receipt(
             analyzer,
             self.reads.iter().cloned(),
@@ -182,6 +174,33 @@ impl<T> CachedFileRead<T> {
             analyzer.record_query_incomplete(reason.clone());
         }
         Arc::clone(&self.value)
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::retention_budget::SelfCharged;
+        let mut bytes = usize::try_from(self.value.allocation_charge().bytes())
+            .unwrap_or(usize::MAX)
+            .saturating_add(allocation_size(
+                self.reads
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ReadKey>())
+                    + 2 * std::mem::size_of::<usize>(),
+            ))
+            .saturating_add(allocation_size(self.incompleteness.len().saturating_mul(
+                std::mem::size_of::<
+                    brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete,
+                >(),
+            )));
+        for key in self.reads.iter() {
+            bytes = bytes.saturating_add(
+                brokk_bifrost_analysis::analyzer::common::allocated_read_key_bytes(key),
+            );
+        }
+        for reason in &self.incompleteness {
+            bytes = bytes.saturating_add(reason.allocated_payload_bytes());
+        }
+        bytes
     }
 }
 type CAssignmentCandidateKey = (
@@ -197,88 +216,141 @@ struct MacroComposedField {
     source: Arc<brokk_bifrost_cpp::source_facts::CppFileSourceFacts>,
 }
 
+struct ReconciledDefinitionView {
+    _group: Arc<brokk_bifrost_core::retention_budget::Accounted<CppReconciledGroup>>,
+    index: Arc<CppReconciledDefinitionIndex>,
+}
+
+impl std::ops::Deref for ReconciledDefinitionView {
+    type Target = CppReconciledDefinitionIndex;
+    fn deref(&self) -> &Self::Target {
+        &self.index
+    }
+}
+
 #[derive(Clone)]
 pub struct CppAnalyzer {
     inner: TreeSitterAnalyzer<CppAdapter>,
     memo_budget: u64,
-    canonical_source_facts: Cache<
-        (
-            brokk_bifrost_analysis::analyzer::store::GenerationId,
-            brokk_bifrost_core::gitblob::BlobKey,
-            ProjectFile,
-        ),
-        Arc<brokk_bifrost_cpp::source_facts::CppFileSourceFacts>,
-    >,
-    imported_code_units: WorkspaceAuthorityMemo<
-        Cache<ProjectFile, Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>>,
+    canonical_source_facts: source_storage::CanonicalCppSourceCache,
+    imported_code_units: brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<
+        ProjectFile,
+        HashSet<CodeUnit>,
     >,
     /// Owner-specific fields materialized from object-like macros in the
     /// owner's include closure. This remains an analyzer overlay because the
     /// donor macro and consuming aggregate live in different parsed blobs.
-    macro_composed_fields_by_file: Cache<ProjectFile, Arc<CachedFileRead<Vec<MacroComposedField>>>>,
+    macro_composed_fields_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+        ProjectFile,
+        BudgetedFileRead<Vec<MacroComposedField>>,
+    >,
     /// Structured facts shared by C++ semantic lowering and assignment
     /// candidates. The cache is per file and byte bounded so a policy query
     /// does not re-walk the translation unit for every procedure.
-    file_facts_by_file: Cache<ProjectFile, Arc<CachedFileRead<semantic::CppFileFacts>>>,
+    file_facts_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+        ProjectFile,
+        BudgetedFileRead<semantic::CppFileFacts>,
+    >,
     /// Structured call-resolution macro hazards, computed once over a
     /// translation unit and reused by every procedure candidate in it.
-    call_macro_hazards_by_file: Cache<ProjectFile, CallMacroHazards>,
+    call_macro_hazards_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+        ProjectFile,
+        BudgetedFileRead<CallMacroHazards>,
+    >,
     /// Query-lifetime statement rows are retained per file so a policy with
     /// several structural seeds parses each translation unit only once. The
     /// weighted cap keeps this file-derived cache bounded by the analyzer
     /// memo budget.
-    statement_facts_by_file: Cache<
-        ProjectFile,
-        Arc<CachedFileRead<brokk_bifrost_core::analyzer::statement_facts::StatementFactRows>>,
+    statement_facts_by_file: brokk_bifrost_core::retention_budget::BudgetRegion<
+        brokk_bifrost_analysis::analyzer::common::BudgetedKey<ProjectFile>,
+        brokk_bifrost_core::retention_budget::SharedAllocation<
+            brokk_bifrost_core::analyzer::statement_facts::StatementFactRows,
+        >,
     >,
     /// C assignment syntax candidates are requested by more than one
     /// relation binding. Retain one completed answer per immutable procedure
     /// artifact so the prepared tree and semantic joins are not repeated.
-    c_assignment_candidates_by_procedure: Cache<
-        CAssignmentCandidateKey,
-        Arc<CachedFileRead<expression_branch_facts::CAssignmentCandidates>>,
+    c_assignment_candidates_by_procedure:
+        brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+            CAssignmentCandidateKey,
+            BudgetedFileRead<expression_branch_facts::CAssignmentCandidates>,
+        >,
+    cpp_overwritten_candidates_by_procedure: WorkspaceAuthorityMemo<
+        brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+            CAssignmentCandidateKey,
+            OverwrittenLocalCandidates,
+        >,
     >,
-    cpp_overwritten_candidates_by_procedure:
-        WorkspaceAuthorityMemo<Cache<CAssignmentCandidateKey, Arc<OverwrittenLocalCandidates>>>,
-    referencing_files: WorkspaceAuthorityMemo<Cache<ProjectFile, Arc<HashSet<ProjectFile>>>>,
-    direct_ancestors: Cache<CodeUnit, Arc<CachedFileRead<Vec<CodeUnit>>>>,
-    visible_type_units_by_file: Cache<ProjectFile, Arc<CachedFileRead<Vec<CodeUnit>>>>,
+    referencing_files: WorkspaceAuthorityMemo<
+        brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+            ProjectFile,
+            HashSet<ProjectFile>,
+        >,
+    >,
+    direct_ancestors: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+        CodeUnit,
+        BudgetedFileRead<Vec<CodeUnit>>,
+    >,
+    visible_type_units_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+        ProjectFile,
+        BudgetedFileRead<Vec<CodeUnit>>,
+    >,
     /// The per-file structured using index behind
     /// [`CppSource::source_using_index`]. Memoized here rather than on
     /// `VisibilityIndex` because a fresh visibility index is built per usage
     /// query, and rebuilding this index per query re-walked a 9.5 MB
     /// amalgamation's AST once per candidate (issue #1927).
-    source_using_index_by_file: Cache<ProjectFile, Arc<CachedFileRead<SourceUsingIndex>>>,
+    source_using_index_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+        ProjectFile,
+        BudgetedFileRead<SourceUsingIndex>,
+    >,
     /// The immutable analyzer generation and reference root determine the
     /// language and source-only guard proof without evaluating that proof
     /// before a cache lookup.
-    unconditional_include_reachability:
-        WorkspaceAuthorityMemo<Cache<(ProjectFile, ProjectFile, ProjectFile), bool>>,
+    unconditional_include_reachability: WorkspaceAuthorityMemo<
+        brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+            (ProjectFile, ProjectFile, ProjectFile),
+            bool,
+        >,
+    >,
     /// The declaration-strength answer behind
     /// [`CppSource::cached_class_declaration_strength`]. Memoized here rather
     /// than per query for the same reason as `source_using_index_by_file`: the
     /// C++ inverse scan asks it once per declaration seed, and on a translation
     /// unit the parser could not fully recover each ask re-derives the
     /// export-macro recovery shapes from the file's `ERROR` subtrees (#1496).
-    class_declaration_strength:
-        WorkspaceAuthorityMemo<Cache<CodeUnit, CppClassDeclarationStrength>>,
+    class_declaration_strength: WorkspaceAuthorityMemo<
+        brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+            CodeUnit,
+            CppClassDeclarationStrength,
+        >,
+    >,
     /// The per-file embedded export-macro class recovery behind
     /// [`CppSource::recovered_export_class_index`], memoized here for the same
     /// reason as `source_using_index_by_file` (#1496).
     recovered_export_class_index_by_file:
-        Cache<ProjectFile, Arc<CachedFileRead<CppRecoveredExportClassIndex>>>,
+        brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+            ProjectFile,
+            BudgetedFileRead<CppRecoveredExportClassIndex>,
+        >,
     /// The per-file namespaces parse recovery dropped, behind
     /// [`CppSource::orphaned_namespace_scopes`]. Both lookup directions derive
     /// every lexical scope in a file through it, so it is memoized here for
     /// the same reason as `source_using_index_by_file` (#1537).
-    orphaned_namespace_scopes_by_file:
-        Cache<ProjectFile, Arc<CachedFileRead<OrphanedNamespaceScopeIndex>>>,
+    orphaned_namespace_scopes_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+        ProjectFile,
+        BudgetedFileRead<OrphanedNamespaceScopeIndex>,
+    >,
     /// The C reading of a header blob, when the store holds one (#1970). See
     /// [`projection::CppCReading`]. `None` is a real, memoized answer: it says
     /// the two readings of that blob agree, so every question about the C view
     /// is answered from the file's own row-set.
-    c_readings_by_file:
-        WorkspaceAuthorityMemo<Cache<ProjectFile, Option<Arc<projection::CppCReading>>>>,
+    c_readings_by_file: WorkspaceAuthorityMemo<
+        brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+            ProjectFile,
+            Option<Arc<brokk_bifrost_core::retention_budget::Accounted<projection::CppCReading>>>,
+        >,
+    >,
     /// The per-file answer behind [`Self::header_language_attribution`].
     ///
     /// The attribution reads only the compile database and the transitive
@@ -288,8 +360,12 @@ pub struct CppAnalyzer {
     /// visited AST node, and each ask normalized the path of the file and of
     /// every translation unit reaching it: 9.6 percent of the BehaviorTree
     /// `integer_sequence` query was this one per-file question (#1496).
-    header_language_attribution_by_file:
-        WorkspaceAuthorityMemo<Cache<ProjectFile, HeaderLanguageAttribution>>,
+    header_language_attribution_by_file: WorkspaceAuthorityMemo<
+        brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+            ProjectFile,
+            HeaderLanguageAttribution,
+        >,
+    >,
     /// The object-like field-list macro events of one file, in source order.
     ///
     /// [`Self::build_macro_composed_fields`] collects these for every file in
@@ -297,13 +373,19 @@ pub struct CppAnalyzer {
     /// was walked, and each of its macro replacements re-parsed, once per
     /// owner whose closure reached it: 11.6 percent of the BehaviorTree
     /// `integer_sequence` query, for 161 distinct files (#1496).
-    object_macro_field_events_by_file:
-        Cache<ProjectFile, Arc<CachedFileRead<Vec<ObjectMacroFieldEvent>>>>,
+    object_macro_field_events_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+        ProjectFile,
+        BudgetedFileRead<Vec<ObjectMacroFieldEvent>>,
+    >,
     /// Every callable declaration sharing one member identifier, bucketed by
     /// owner terminal. The identifier-index store read and the bucketing pass
     /// that produce it are what #1908 stopped repeating per queried fq name.
-    reconcile_candidates_by_identifier:
-        WorkspaceAuthorityMemo<Cache<String, Arc<CppReconcileCandidates>>>,
+    reconcile_candidates_by_identifier: WorkspaceAuthorityMemo<
+        brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+            String,
+            CppReconcileCandidates,
+        >,
+    >,
     /// #1134 resolution-time identity-reconciliation overlay. Maps the canonical
     /// `fq_name` a header declaration carries to the provisional out-of-line
     /// member definition `CodeUnit`s whose per-file identity extraction could not
@@ -315,14 +397,24 @@ pub struct CppAnalyzer {
     /// exactly that pair, so the old per-fq key never hit for a bare identifier
     /// whose namesakes have distinct owners: 1,277 distinct keys, 1,277
     /// identical rebuilds (#1908). See `reconciled_definitions`.
-    reconciled_definitions_by_group:
-        WorkspaceAuthorityMemo<Cache<CppReconcileGroupKey, Arc<CppReconciledGroup>>>,
-    include_target_index: Arc<
-        WorkspaceAuthorityMemo<
-            brokk_bifrost_analysis::analyzer::common::QueryCacheCell<IncludeTargetSnapshot>,
+    reconciled_definitions_by_group: WorkspaceAuthorityMemo<
+        brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+            CppReconcileGroupKey,
+            CppReconciledGroup,
         >,
     >,
-    reverse_include_index: WorkspaceAuthorityMemo<Arc<PoolSafeMemo<ReverseIncludeIndex>>>,
+    include_target_index: Arc<
+        WorkspaceAuthorityMemo<
+            brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<
+                brokk_bifrost_analysis::analyzer::common::ReplayableQueryCacheValue<
+                    IncludeTargetSnapshot,
+                >,
+            >,
+        >,
+    >,
+    reverse_include_index: WorkspaceAuthorityMemo<
+        Arc<brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<ReverseIncludeIndex>>,
+    >,
     /// The transitive answer over [`Self::reverse_include_index`]: for a
     /// header, every workspace translation unit (`.c`/`.cc`/`.cpp`/`.cxx`)
     /// whose include closure reaches it. Built once over the whole include
@@ -331,18 +423,29 @@ pub struct CppAnalyzer {
     /// `reverse_include_index` does -- as bitsets over the graph's SCC
     /// condensation, which is what took envoy's build from 1,362 s to seconds
     /// (#2899). Backs [`Self::header_language_attribution`].
-    transitive_reverse_tu_index:
-        WorkspaceAuthorityMemo<Arc<PoolSafeMemo<TransitiveReverseTuIndex>>>,
+    transitive_reverse_tu_index: WorkspaceAuthorityMemo<
+        Arc<brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<TransitiveReverseTuIndex>>,
+    >,
     /// Byte-bounded outcomes and read receipts, separated by test-filter
     /// variant (#1748). Cold builds do not wait behind another query's deadline.
     direct_descendant_index: WorkspaceAuthorityMemo<
         Arc<brokk_bifrost_analysis::analyzer::common::ReplayableDescendantMemo>,
     >,
+    pinned_compile_probe: std::sync::OnceLock<
+        brokk_bifrost_analysis::analyzer::workspace_authority::PinnedInputProbe,
+    >,
+    #[cfg(test)]
+    pinned_probe_count: Arc<std::sync::atomic::AtomicUsize>,
     compile_contexts: WorkspaceAuthorityMemo<
-        Arc<brokk_bifrost_analysis::analyzer::common::QueryCacheCell<Arc<CppCompileContexts>>>,
+        Arc<brokk_bifrost_analysis::analyzer::common::BudgetedArcCell<CppCompileContexts>>,
     >,
     external_header_closures: WorkspaceAuthorityMemo<
-        Arc<KeyedPoolSafeMemo<ProjectFile, external::ReachedExternalHeaders>>,
+        brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache<
+            brokk_bifrost_analysis::analyzer::common::BudgetedKey<ProjectFile>,
+            brokk_bifrost_core::retention_budget::SharedAllocation<
+                brokk_bifrost_core::retention_budget::Accounted<external::ReachedExternalHeaders>,
+            >,
+        >,
     >,
     #[cfg(any(test, feature = "test-support"))]
     authoritative_visibility_build_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -437,6 +540,11 @@ impl ForwardQueryProvider for CppAnalyzer {
 }
 
 impl CppAnalyzer {
+    pub(crate) fn retention_budget(
+        &self,
+    ) -> &brokk_bifrost_core::retention_budget::RetentionBudget {
+        self.inner.analyzer_store().retention_budget()
+    }
     #[doc(hidden)]
     pub fn inner(&self) -> &TreeSitterAnalyzer<CppAdapter> {
         &self.inner
@@ -455,54 +563,80 @@ impl CppAnalyzer {
         })
     }
 
-    /// Share snapshot-deterministic file reads, including their incompleteness.
-    /// Cancellation, store failures and ambiguous semantic failures stay local
-    /// to this attempt. Replay stable reasons into every reader's own scopes.
-    fn cached_complete_read<K, T>(
+    fn cached_budgeted_read<K, T>(
         &self,
-        cache: &Cache<K, Arc<CachedFileRead<T>>>,
+        cache: &brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+            K,
+            BudgetedFileRead<T>,
+        >,
         key: &K,
         read: impl FnOnce() -> T,
-    ) -> Arc<T>
+        weigh: impl FnOnce(&T) -> usize,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<T>>
     where
         K: Eq + std::hash::Hash + Clone + Send + Sync + 'static,
         T: Default + Send + Sync + 'static,
     {
-        // Master's replayable fill refuses to cache an execution-dependent,
-        // cancelled or snapshot-crossing build; the entry also keeps this
-        // build's read keys so a warm hit replays them into the reader.
-        match cache.try_get_with_by_ref(key, || {
+        use brokk_bifrost_core::retention_budget::{Accounted, SelfCharged};
+        if let Some(hit) = cache.get(key) {
+            return hit.replay(self);
+        }
+        let filled =
             brokk_bifrost_analysis::analyzer::common::replayable_query_cache_fill(self, || {
                 let scope = AnalyzerQueryScope::capturing_read_incompleteness(self);
                 let (value, reads) = capture_query_reads(self, read);
-                Arc::new(CachedFileRead {
-                    value: Arc::new(value),
+                let bytes = brokk_bifrost_core::allocation_size::allocation_size(
+                    std::mem::size_of::<Accounted<T>>() + 2 * std::mem::size_of::<usize>(),
+                )
+                .saturating_add(weigh(&value));
+                BudgetedFileRead {
+                    value: Arc::new(Accounted::charged_with_bytes(
+                        self.retention_budget(),
+                        value,
+                        bytes,
+                    )),
                     reads: reads.keys().into(),
                     channels: reads.channels(),
                     incompleteness: scope.captured_read_incompleteness().into_boxed_slice(),
-                })
-            })
-        }) {
-            Ok(value) => value.replay(self),
-            Err(value) => {
-                if let Some(reason) = value
+                }
+            });
+        match filled {
+            Ok(entry) => {
+                if entry.value.allocation_charge().is_charged() {
+                    cache.insert(key.clone(), entry).replay(self)
+                } else {
+                    entry.replay(self)
+                }
+            }
+            Err(entry) => {
+                if let Some(reason) = entry
                     .incompleteness
                     .iter()
                     .find(|reason| reason.is_execution_dependent())
                 {
                     self.record_query_incomplete(reason.clone());
-                    Arc::default()
+                    Arc::new(Accounted::charged_with_bytes(
+                        self.retention_budget(),
+                        T::default(),
+                        std::mem::size_of::<Accounted<T>>().saturating_add(128),
+                    ))
                 } else {
-                    value.as_ref().replay(self)
+                    entry.replay(self)
                 }
             }
         }
     }
 
-    fn macro_composed_fields(&self, file: &ProjectFile) -> Arc<Vec<MacroComposedField>> {
-        self.cached_complete_read(&self.macro_composed_fields_by_file, file, || {
-            self.build_macro_composed_fields(file)
-        })
+    fn macro_composed_fields(
+        &self,
+        file: &ProjectFile,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<MacroComposedField>>> {
+        self.cached_budgeted_read(
+            &self.macro_composed_fields_by_file,
+            file,
+            || self.build_macro_composed_fields(file),
+            cache::macro_composed_fields_bytes,
+        )
     }
 
     pub(crate) fn file_facts_for(
@@ -511,10 +645,13 @@ impl CppAnalyzer {
         source: &str,
         root: tree_sitter::Node<'_>,
         is_c_source: bool,
-    ) -> Arc<semantic::CppFileFacts> {
-        self.cached_complete_read(&self.file_facts_by_file, file, || {
-            semantic::CppFileFacts::build(source, root, is_c_source)
-        })
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<semantic::CppFileFacts>> {
+        self.cached_budgeted_read(
+            &self.file_facts_by_file,
+            file,
+            || semantic::CppFileFacts::build(source, root, is_c_source),
+            semantic::CppFileFacts::estimated_retained_bytes,
+        )
     }
 
     pub(crate) fn c_assignment_candidates_for(
@@ -522,9 +659,13 @@ impl CppAnalyzer {
         workspace: &WorkspaceAnalyzer,
         procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
         cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-    ) -> Arc<expression_branch_facts::CAssignmentCandidates> {
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            expression_branch_facts::CAssignmentCandidates,
+        >,
+    > {
         let key = (procedure.artifact().materialization_id(), procedure.id());
-        self.cached_complete_read(&self.c_assignment_candidates_by_procedure, &key, || {
+        self.cached_budgeted_read(&self.c_assignment_candidates_by_procedure, &key, || {
             let value = expression_branch_facts::build_c_assignment_candidates(
                 workspace,
                 procedure,
@@ -541,7 +682,7 @@ impl CppAnalyzer {
                 brokk_bifrost_analysis::analyzer::i_analyzer::join_execution_dependence(self);
             }
             value
-        })
+        }, |value| brokk_bifrost_core::allocation_size::allocation_size(value.rows.capacity().saturating_mul(std::mem::size_of::<expression_branch_facts::CAssignmentCandidate>())))
     }
 
     pub(crate) fn cpp_overwritten_candidates_for(
@@ -549,58 +690,51 @@ impl CppAnalyzer {
         workspace: &WorkspaceAnalyzer,
         procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
         cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-    ) -> Arc<OverwrittenLocalCandidates> {
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<OverwrittenLocalCandidates>> {
         let key = (procedure.artifact().materialization_id(), procedure.id());
-        match self.cpp_overwritten_candidates_by_procedure.read(
+        self.cpp_overwritten_candidates_by_procedure.read(
             &memo_attribution(self),
             |memo| {
-                memo.try_get_with_by_ref(&key, || {
-                    let filled =
-                        brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
-                            self,
-                            || {
-                                let scope = AnalyzerQueryScope::new(self);
-                                let value =
-                                    expression_branch_facts::build_cpp_overwritten_local_candidates(
-                                        workspace,
-                                        procedure,
-                                        cancellation,
-                                    );
-                                // The candidates carry their verdict by their
-                                // stop reason. The fill runs inside the cache's
-                                // capture, so the verdict joins it beside the
-                                // ambient mark.
-                                if !expression_branch_facts::candidate_reason_reuse_verdict(
-                                    value.reason,
-                                )
-                                .is_content()
-                                {
-                                    brokk_bifrost_analysis::analyzer::i_analyzer::join_execution_dependence(self);
-                                }
-                                scope.read_completion().map(|()| Arc::new(value))
-                            },
-                        );
-                    match filled {
-                        Ok(value) => value.map_err(Err),
-                        Err(value) => Err(value),
+                if let Some(value) = memo.get(&key) { return value; }
+                let result = brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(
+                    self,
+                    || {
+                        let scope = AnalyzerQueryScope::new(self);
+                        let value =
+                            expression_branch_facts::build_cpp_overwritten_local_candidates(
+                                workspace,
+                                procedure,
+                                cancellation,
+                            );
+                        // The candidates carry their verdict by their
+                        // stop reason. The fill runs inside the cache's
+                        // capture, so the verdict joins it beside the
+                        // ambient mark.
+                        if !expression_branch_facts::candidate_reason_reuse_verdict(value.reason)
+                            .is_content()
+                        {
+                            brokk_bifrost_analysis::analyzer::i_analyzer::join_execution_dependence(
+                                self,
+                            );
+                        }
+                        scope.read_completion().map(|()| value)
+                    },
+                );
+                let (value, retain) = match result {
+                    Ok(Ok(value)) => (value, true),
+                    Err(Ok(value)) => (value, false),
+                    Ok(Err(reason)) | Err(Err(reason)) => {
+                        self.record_query_incomplete(reason);
+                        (OverwrittenLocalCandidates { rows: Vec::new(), complete: false, reason: Some(brokk_bifrost_analysis::analyzer::read_ledger::reason::QUERY_INCOMPLETE) }, false)
                     }
-                })
+                };
+                if retain { memo.insert(key, value) } else {
+                    let bytes = cache::overwritten_candidates_bytes(&value).saturating_add(128);
+                    Arc::new(brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(memo.budget(), value, bytes))
+                }
             },
             |_| AuthorityInputs::SourceOf(&[Language::Cpp]),
-        ) {
-            Ok(value) => value,
-            Err(attempt) => {
-                match attempt.as_ref() {
-                    Ok(value) => Arc::clone(value),
-                    Err(reason) => {
-                        self.record_query_incomplete(reason.clone());
-                        Arc::new(OverwrittenLocalCandidates {
-                        rows: Vec::new(), complete: false, reason: Some(brokk_bifrost_analysis::analyzer::read_ledger::reason::QUERY_INCOMPLETE),
-                    })
-                    }
-                }
-            }
-        }
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -613,18 +747,29 @@ impl CppAnalyzer {
         function_like_macros: &HashSet<Box<str>>,
         artifact: &brokk_bifrost_analysis::analyzer::semantic::SemanticArtifact,
         cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-    ) -> Arc<HashMap<(usize, usize), bool>> {
-        self.cached_complete_read(&self.call_macro_hazards_by_file, file, || {
-            expression_branch_facts::build_file_call_macro_hazards(
-                self,
-                source,
-                root,
-                is_c_source,
-                function_like_macros,
-                artifact,
-                cancellation,
-            )
-        })
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<CallMacroHazards>> {
+        self.cached_budgeted_read(
+            &self.call_macro_hazards_by_file,
+            file,
+            || {
+                expression_branch_facts::build_file_call_macro_hazards(
+                    self,
+                    source,
+                    root,
+                    is_c_source,
+                    function_like_macros,
+                    artifact,
+                    cancellation,
+                )
+            },
+            |value| {
+                brokk_bifrost_core::allocation_size::allocation_size(
+                    value
+                        .capacity()
+                        .saturating_mul(2 * std::mem::size_of::<((usize, usize), bool)>() + 1),
+                )
+            },
+        )
     }
 
     pub(crate) fn statement_facts_for(
@@ -632,9 +777,38 @@ impl CppAnalyzer {
         file: &ProjectFile,
         source: &str,
     ) -> Arc<brokk_bifrost_core::analyzer::statement_facts::StatementFactRows> {
-        self.cached_complete_read(&self.statement_facts_by_file, file, || {
-            brokk_bifrost_cpp::source_facts::parse_statement_fact_rows(source)
-        })
+        use brokk_bifrost_analysis::analyzer::common::BudgetedKey;
+        use brokk_bifrost_core::retention_budget::SharedAllocation;
+        let lookup = BudgetedKey::lookup(file.clone());
+        if let Some(hit) = self
+            .statement_facts_by_file
+            .get(&lookup)
+            .or_else(|| self.statement_facts_by_file.revive(&lookup))
+        {
+            return Arc::clone(hit.arc());
+        }
+        let result =
+            brokk_bifrost_analysis::analyzer::common::replayable_query_cache_fill(self, || {
+                Arc::new(brokk_bifrost_cpp::source_facts::parse_statement_fact_rows(
+                    source,
+                ))
+            });
+        match result {
+            Ok(value) => {
+                if value.charge_to_budget(self.retention_budget()) {
+                    let key = BudgetedKey::new(
+                        file.clone(),
+                        file.allocated_heap_bytes().saturating_add(128),
+                    );
+                    drop(
+                        self.statement_facts_by_file
+                            .insert_shared(key, SharedAllocation::new(Arc::clone(&value))),
+                    );
+                }
+                value
+            }
+            Err(value) => value,
+        }
     }
 
     /// Return the exact scalar types the C/C++ producer can prove for one
@@ -664,16 +838,13 @@ impl CppAnalyzer {
     }
 
     fn all_macro_composed_fields(&self) -> Vec<MacroComposedField> {
-        self.inner
-            .get_analyzed_files()
-            .into_iter()
-            .flat_map(|file| {
-                self.macro_composed_fields(&file)
-                    .as_ref()
-                    .clone()
-                    .into_iter()
-            })
-            .collect()
+        self.with_cpp_import_walk(None, || {
+            self.inner
+                .get_analyzed_files()
+                .into_iter()
+                .flat_map(|file| (**self.macro_composed_fields(&file)).clone().into_iter())
+                .collect()
+        })
     }
 
     fn extend_with_macro_composed_fields(
@@ -693,14 +864,16 @@ impl CppAnalyzer {
         &self,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> Option<Vec<MacroComposedField>> {
-        let mut fields = Vec::new();
-        for file in self.inner.get_analyzed_files() {
-            if cancellation.is_cancelled() {
-                return None;
+        self.with_cpp_import_walk(Some(cancellation), || {
+            let mut fields = Vec::new();
+            for file in self.inner.get_analyzed_files() {
+                if cancellation.is_cancelled() {
+                    return None;
+                }
+                fields.extend(self.macro_composed_fields(&file).iter().cloned());
             }
-            fields.extend(self.macro_composed_fields(&file).iter().cloned());
-        }
-        Some(fields)
+            Some(fields)
+        })
     }
 
     fn macro_composed_fields_for_owner_name(
@@ -743,6 +916,7 @@ impl CppAnalyzer {
         owner_files.sort();
         owner_files.dedup();
 
+        self.with_cpp_import_walk(Some(cancellation), || {
         let mut fields = Vec::new();
         for file in owner_files {
             if cancellation.is_cancelled() {
@@ -751,6 +925,7 @@ impl CppAnalyzer {
             fields.extend(self.macro_composed_fields(&file).iter().cloned());
         }
         Ok(fields)
+        })
     }
 
     /// The object-like field-list macro events `file` declares, in source
@@ -766,23 +941,31 @@ impl CppAnalyzer {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Arc<Vec<ObjectMacroFieldEvent>> {
-        self.cached_complete_read(&self.object_macro_field_events_by_file, file, || {
-            let (prepared, cause) =
-                brokk_bifrost_analysis::analyzer::i_analyzer::capture_read_execution_cause(
-                    self,
-                    || {
-                        self.inner
-                            .prepared_syntax_limited(token, file, usize::MAX)
-                            .expect("an unbounded syntax read cannot exceed its source limit")
-                    },
-                );
-            let Some((_, prepared)) = prepared else {
-                self.record_query_incomplete(match cause {
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<ObjectMacroFieldEvent>>> {
+        self.cached_budgeted_read(
+            &self.object_macro_field_events_by_file,
+            file,
+            || {
+                let (prepared, cause) =
+                    brokk_bifrost_analysis::analyzer::i_analyzer::capture_read_execution_cause(
+                        self,
+                        || {
+                            match self.inner.prepared_syntax_limited(token, file, usize::MAX) {
+                                Ok(prepared) => prepared,
+                                Err(brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedStop::Exceeded(_)) => {
+                                    unreachable!("an unbounded syntax read cannot exceed its source limit")
+                                }
+                                Err(brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedStop::Stopped(_)) => None,
+                            }
+                        },
+                    );
+                let Some((_, prepared)) = prepared else {
+                    self.record_query_incomplete(match cause {
                     Some(cause) => {
                         brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                            reason: "cpp_source_unavailable",
-                            cause: Some(cause),
+                            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::CppSourceUnavailable, cause),
+                            scope:
+                                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GLOBAL_STOP,
                         }
                     }
                     None => {
@@ -791,10 +974,15 @@ impl CppAnalyzer {
                         )
                     }
                 });
-                return Vec::new();
-            };
-            collect_cpp_object_macro_field_events(prepared.tree().root_node(), prepared.source())
-        })
+                    return Vec::new();
+                };
+                collect_cpp_object_macro_field_events(
+                    prepared.tree().root_node(),
+                    prepared.source(),
+                )
+            },
+            cache::object_macro_field_events_bytes,
+        )
     }
 
     fn macro_composed_field_owner_name(
@@ -966,6 +1154,7 @@ impl CppAnalyzer {
             cpp_facts,
             declaration_units,
         ));
+        assert!(source.charge_required_to_budget(self.retention_budget()));
         let owners = owner_declarations()
             .into_iter()
             .filter(|unit| unit.is_class())
@@ -1074,120 +1263,171 @@ impl CppAnalyzer {
     }
 
     fn from_inner(inner: TreeSitterAnalyzer<CppAdapter>, memo_budget: u64) -> Self {
+        let budget = inner.analyzer_store().retention_budget().clone();
         let analyzer = Self {
             inner,
             memo_budget,
-            canonical_source_facts: build_weighted_cache(
-                memo_budget / 8,
-                |_, facts: &Arc<brokk_bifrost_cpp::source_facts::CppFileSourceFacts>| {
-                    facts.estimated_retained_bytes().min(u32::MAX as usize) as u32
-                },
+            canonical_source_facts: budget.region_with_byte_cap("cpp.canonical_source_facts", memo_budget / 32),
+            imported_code_units: brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(
+                &budget,
+                "cpp.imported_code_units",
+                memo_budget / 32,
+                |file: &ProjectFile| file.allocated_heap_bytes().saturating_add(128),
             ),
-            imported_code_units: WorkspaceAuthorityMemo::new(
-                WorkspaceFactFamily::CppImportedCodeUnits,
-                build_weighted_cache(memo_budget / 4, weight_code_unit_set_by_file),
+            macro_composed_fields_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                &budget, "cpp.macro_composed_fields", memo_budget / 32,
+                |file: &ProjectFile| file.allocated_heap_bytes().saturating_add(128), BudgetedFileRead::allocated_bytes,
             ),
-            macro_composed_fields_by_file: cache::build_file_read_cache(
-                memo_budget / 8,
-                cache::weight_macro_composed_field_vec_by_file,
+            file_facts_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                &budget, "cpp.file_facts", memo_budget / 32,
+                |file: &ProjectFile| file.allocated_heap_bytes().saturating_add(128),
+                BudgetedFileRead::allocated_bytes,
             ),
-            file_facts_by_file: cache::build_file_read_cache(
-                memo_budget / 8,
-                cache::weight_cpp_file_facts,
+            call_macro_hazards_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                &budget, "cpp.call_macro_hazards", memo_budget / 32,
+                |file: &ProjectFile| file.allocated_heap_bytes().saturating_add(128),
+                BudgetedFileRead::allocated_bytes,
             ),
-            call_macro_hazards_by_file: cache::build_file_read_cache(
-                memo_budget / 8,
-                cache::weight_call_macro_hazards,
-            ),
-            statement_facts_by_file: cache::build_file_read_cache(
-                memo_budget / 8,
-                cache::weight_statement_fact_rows,
-            ),
-            c_assignment_candidates_by_procedure: cache::build_file_read_cache(
-                memo_budget / 8,
-                cache::weight_c_assignment_candidates,
+            statement_facts_by_file: budget.region_with_byte_cap("cpp.statement_facts_by_file", memo_budget / 32),
+            c_assignment_candidates_by_procedure: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                &budget, "cpp.c_assignment_candidates", memo_budget / 32,
+                |_| std::mem::size_of::<CAssignmentCandidateKey>() + 128,
+                BudgetedFileRead::allocated_bytes,
             ),
             cpp_overwritten_candidates_by_procedure: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppOverwrittenCandidates,
-                build_weighted_cache(memo_budget / 8, cache::weight_cpp_overwritten_candidates),
+                brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                    &budget, "cpp.overwritten_candidates", memo_budget / 32,
+                    |_| std::mem::size_of::<CAssignmentCandidateKey>() + 64,
+                    cache::overwritten_candidates_bytes,
+                ),
             ),
             referencing_files: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppReferencingFiles,
-                build_weighted_cache(memo_budget / 8, weight_project_file_set),
+                brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                    &budget, "cpp.referencing_files", memo_budget / 32,
+                    |file: &ProjectFile| file.allocated_heap_bytes().saturating_add(128),
+                    |files: &HashSet<ProjectFile>| {
+                        brokk_bifrost_core::allocation_size::allocation_size(files.capacity().saturating_mul(2 * std::mem::size_of::<ProjectFile>() + 1))
+                            .saturating_add(files.iter().fold(0usize, |bytes, file| bytes.saturating_add(file.allocated_heap_bytes())))
+                    },
+                ),
             ),
-            direct_ancestors: cache::build_file_read_cache(
-                memo_budget / 8,
-                weight_code_unit_vec_by_unit,
+            direct_ancestors: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                &budget, "cpp.direct_ancestors", memo_budget / 32,
+                |unit: &CodeUnit| unit.allocated_bytes().saturating_add(128),
+                BudgetedFileRead::allocated_bytes,
             ),
-            visible_type_units_by_file: cache::build_file_read_cache(
-                memo_budget / 8,
-                weight_code_unit_vec_by_file,
+            visible_type_units_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                &budget, "cpp.visible_type_units", memo_budget / 32,
+                |file: &ProjectFile| file.allocated_heap_bytes().saturating_add(128),
+                BudgetedFileRead::allocated_bytes,
             ),
-            source_using_index_by_file: cache::build_file_read_cache(
-                memo_budget / 8,
-                weight_source_using_index,
+            source_using_index_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                &budget, "cpp.source_using_index", memo_budget / 32,
+                |file: &ProjectFile| file.allocated_heap_bytes().saturating_add(128),
+                BudgetedFileRead::allocated_bytes,
             ),
             unconditional_include_reachability: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppIncludeReachability,
-                build_weighted_cache(memo_budget / 8, weight_include_reachability),
+                brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                    &budget, "cpp.unconditional_include_reachability", memo_budget / 32,
+                    |(a,b,c): &(ProjectFile, ProjectFile, ProjectFile)| a.allocated_heap_bytes().saturating_add(b.allocated_heap_bytes()).saturating_add(c.allocated_heap_bytes()).saturating_add(128),
+                    |_| 0,
+                ),
             ),
             class_declaration_strength: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppClassDeclarationStrength,
-                build_weighted_cache(memo_budget / 8, cache::weight_class_declaration_strength),
+                brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                    &budget, "cpp.class_declaration_strength", memo_budget / 32,
+                    |unit: &CodeUnit| unit.allocated_bytes().saturating_add(64), |_| 0,
+                ),
             ),
-            recovered_export_class_index_by_file: cache::build_file_read_cache(
-                memo_budget / 8,
-                cache::weight_recovered_export_class_index,
+            recovered_export_class_index_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                &budget, "cpp.recovered_export_class_index", memo_budget / 32,
+                |file: &ProjectFile| file.allocated_heap_bytes().saturating_add(128), BudgetedFileRead::allocated_bytes,
             ),
-            orphaned_namespace_scopes_by_file: cache::build_file_read_cache(
-                memo_budget / 8,
-                cache::weight_orphaned_namespace_scopes,
+            orphaned_namespace_scopes_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                &budget, "cpp.orphaned_namespace_scopes", memo_budget / 32,
+                |file: &ProjectFile| file.allocated_heap_bytes().saturating_add(128), BudgetedFileRead::allocated_bytes,
             ),
             c_readings_by_file: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppHeaderReadings,
-                build_weighted_cache(memo_budget / 8, cache::weight_c_reading),
+                brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                    &budget, "cpp.c_readings", memo_budget / 32,
+                    |file: &ProjectFile| file.allocated_heap_bytes().saturating_add(128),
+                    |value: &Option<Arc<brokk_bifrost_core::retention_budget::Accounted<projection::CppCReading>>>| value.as_ref().map_or(0, |reading| reading.allocated_bytes()),
+                ),
             ),
             header_language_attribution_by_file: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppHeaderLanguageAttribution,
-                build_weighted_cache(memo_budget / 8, cache::weight_header_language_attribution),
+                brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                    &budget, "cpp.header_language_attribution", memo_budget / 32,
+                    |file: &ProjectFile| file.allocated_heap_bytes().saturating_add(128), |_| 0,
+                ),
             ),
-            object_macro_field_events_by_file: cache::build_file_read_cache(
-                memo_budget / 8,
-                cache::weight_object_macro_field_events,
+            object_macro_field_events_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                &budget, "cpp.object_macro_field_events", memo_budget / 32,
+                |file: &ProjectFile| file.allocated_heap_bytes().saturating_add(128), BudgetedFileRead::allocated_bytes,
             ),
             reconcile_candidates_by_identifier: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppReconcileCandidates,
-                build_weighted_cache(memo_budget / 8, weight_reconcile_candidates),
+                brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                    &budget, "cpp.reconcile_candidates", memo_budget / 32,
+                    |key: &String| brokk_bifrost_core::allocation_size::allocation_size(key.capacity()).saturating_add(128),
+                    CppReconcileCandidates::allocated_bytes,
+                ),
             ),
             reconciled_definitions_by_group: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppReconciledDefinitions,
-                build_weighted_cache(memo_budget / 8, weight_reconciled_groups),
+                brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                    &budget, "cpp.reconciled_definitions", memo_budget / 32,
+                    |key: &CppReconcileGroupKey| brokk_bifrost_core::allocation_size::allocation_size(key.member_identifier.capacity()).saturating_add(key.owner_terminal.as_ref().map_or(0, |s| brokk_bifrost_core::allocation_size::allocation_size(s.capacity()))).saturating_add(128),
+                    CppReconciledGroup::allocated_bytes,
+                ),
             ),
             include_target_index: Arc::new(WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppIncludeTargets,
-                brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new(),
+                brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(
+                    &budget, "cpp.include_target_index", memo_budget / 32,
+                    |value: &brokk_bifrost_analysis::analyzer::common::ReplayableQueryCacheValue<IncludeTargetSnapshot>| value.value().0.allocated_bytes() + value.allocated_receipt_bytes(),
+                ),
             )),
             reverse_include_index: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppReverseIncludes,
-                Arc::new(PoolSafeMemo::new()),
+                Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(
+                    &budget, "cpp.reverse_include_index", memo_budget / 32, imports::reverse_include_index_bytes,
+                )),
             ),
             transitive_reverse_tu_index: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppTransitiveReverseTranslationUnits,
-                Arc::new(PoolSafeMemo::new()),
+                Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(
+                    &budget, "cpp.transitive_reverse_tu_index", memo_budget / 32, TransitiveReverseTuIndex::allocated_bytes,
+                )),
             ),
             direct_descendant_index: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppDirectDescendants,
                 Arc::new(
-                    brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo(),
+                    brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo(
+                        &budget,
+                        "cpp.direct_descendant_index",
+                    ),
                 ),
             ),
+            pinned_compile_probe: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            pinned_probe_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             compile_contexts: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppCompileContexts,
-                Arc::new(brokk_bifrost_analysis::analyzer::common::QueryCacheCell::new()),
+                Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(
+                    &budget, "cpp.compile_contexts", memo_budget / 32, CppCompileContexts::allocated_bytes,
+                )),
             ),
             external_header_closures: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::CppExternalHeaderClosures,
-                Arc::new(KeyedPoolSafeMemo::new()),
+                brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache::new(
+                    budget.region_with_byte_cap("cpp.external_header_closures", memo_budget / 32),
+                ),
             ),
             #[cfg(any(test, feature = "test-support"))]
             authoritative_visibility_build_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1233,15 +1473,16 @@ impl CppAnalyzer {
     /// definition that (identifier, owner terminal) pair yields, indexed by the
     /// canonical fq name it belongs under. This query is then a map lookup.
     ///
-    /// Both use `try_get_with_by_ref`: a stopped build returns its typed
-    /// incompleteness to every waiter and publishes nothing. A truncated
+    /// Neither single-flights: each caller that misses builds for itself, so
+    /// one request's stopped build never reaches another request. A stopped
+    /// build returns its typed incompleteness and publishes nothing. A truncated
     /// candidate set or a truncated group is
     /// indistinguishable from an identifier with fewer namesakes, and every
-    /// later reader would silently lose definitions. That is moka's form of the
+    /// later reader would silently lose definitions. That is the memo form of the
     /// complete-or-nothing contract `PoolSafeMemo::get_or_build_while` carries
     /// (#1748), and `visible_type_units_while` already applies it one layer
     /// down.
-    fn reconciled_definitions(&self, fq_name: &str) -> Arc<CppReconciledDefinitionIndex> {
+    fn reconciled_definitions(&self, fq_name: &str) -> ReconciledDefinitionView {
         self.reconciled_definitions_with_cancellation(fq_name, None)
     }
 
@@ -1249,19 +1490,24 @@ impl CppAnalyzer {
         &self,
         fq_name: &str,
         request_cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-    ) -> Arc<CppReconciledDefinitionIndex> {
+    ) -> ReconciledDefinitionView {
         static EMPTY: OnceLock<Arc<CppReconciledDefinitionIndex>> = OnceLock::new();
-        self.reconciled_group_with_cancellation(fq_name, request_cancellation)
+        let group = self.reconciled_group_with_cancellation(fq_name, request_cancellation);
+        let index = group
             .by_name
             .get(fq_name)
-            .map_or_else(|| Arc::clone(EMPTY.get_or_init(Arc::default)), Arc::clone)
+            .map_or_else(|| Arc::clone(EMPTY.get_or_init(Arc::default)), Arc::clone);
+        ReconciledDefinitionView {
+            _group: group,
+            index,
+        }
     }
 
     fn reconciled_group_with_cancellation(
         &self,
         fq_name: &str,
         request_cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-    ) -> Arc<CppReconciledGroup> {
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<CppReconciledGroup>> {
         self.reconciled_group_for_key(cpp_reconcile_group_key(fq_name), request_cancellation)
     }
 
@@ -1269,9 +1515,16 @@ impl CppAnalyzer {
         &self,
         key: Option<CppReconcileGroupKey>,
         request_cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-    ) -> Arc<CppReconciledGroup> {
-        static EMPTY: OnceLock<Arc<CppReconciledGroup>> = OnceLock::new();
-        let empty = || Arc::clone(EMPTY.get_or_init(Arc::default));
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<CppReconciledGroup>> {
+        let empty = || {
+            Arc::new(
+                brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(
+                    self.retention_budget(),
+                    CppReconciledGroup::default(),
+                    128,
+                ),
+            )
+        };
         let Some(key) = key else {
             return empty();
         };
@@ -1292,9 +1545,9 @@ impl CppAnalyzer {
             }
             !cancelled
         };
-        let candidates = self.reconcile_candidates_by_identifier.read(&memo_attribution(self), |memo| memo.try_get_with_by_ref(
-            key.member_identifier.as_str(),
-            || {
+        let candidates = self.reconcile_candidates_by_identifier.read(&memo_attribution(self), |memo| {
+            if let Some(cached) = memo.get(&key.member_identifier) { return Ok(cached); }
+            let built = (|| {
                 let scope = AnalyzerQueryScope::new(self);
                 #[cfg(any(test, feature = "test-support"))]
                 self.reconcile_candidate_scan_count
@@ -1338,15 +1591,14 @@ impl CppAnalyzer {
                 };
                 let candidates = cpp_reconcile_candidates_from_units(units, &keep_going);
                 scope.read_completion()?;
-                candidates
-                    .map(Arc::new)
-                    .ok_or(brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete::Cancelled)
-            },
-        ), |_| AuthorityInputs::SourceOf(&[Language::Cpp]));
+                candidates.ok_or(brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete::Cancelled)
+            })()?;
+            Ok::<_, brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete>(memo.insert(key.member_identifier.clone(), built))
+        }, |_| AuthorityInputs::SourceOf(&[Language::Cpp]));
         let candidates = match candidates {
             Ok(candidates) => candidates,
             Err(reason) => {
-                self.record_query_incomplete((*reason).clone());
+                self.record_query_incomplete(reason);
                 return empty();
             }
         };
@@ -1358,7 +1610,10 @@ impl CppAnalyzer {
         let groups = self.reconciled_definitions_by_group.read(
             &memo_attribution(self),
             |memo| {
-                memo.try_get_with_by_ref(&key, || {
+                if let Some(value) = memo.get(&key) {
+                    return Ok(value);
+                }
+                let result = (|| {
                     // This builder runs on a cache miss, inside whatever request
                     // scope the caller opened; nesting one here makes the syntax
                     // reads below provable without changing what they memoize
@@ -1373,17 +1628,20 @@ impl CppAnalyzer {
                         &on_candidate,
                     );
                     scope.read_completion()?;
-                    groups.map(Arc::new).ok_or(
+                    groups.ok_or(
                     brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete::Cancelled,
                 )
-                })
+                })()?;
+                Ok::<_, brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete>(
+                    memo.insert(key.clone(), result),
+                )
             },
             |_| AuthorityInputs::SourceOf(&[Language::Cpp]),
         );
         match groups {
             Ok(groups) => groups,
             Err(reason) => {
-                self.record_query_incomplete((*reason).clone());
+                self.record_query_incomplete(reason);
                 empty()
             }
         }
@@ -1607,6 +1865,20 @@ impl CppAnalyzer {
             .collect()
     }
 
+    fn observe_compile_context_inputs(&self) {
+        brokk_bifrost_analysis::analyzer::workspace_authority::observe_pinned_authority_inputs(
+            self,
+            &self.pinned_compile_probe,
+            || self.inner.pins_source_against_live_disk(),
+            || {
+                #[cfg(test)]
+                self.pinned_probe_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.compile_context_authority_inputs()
+            },
+        );
+    }
+
     fn compile_context_authority_inputs(&self) -> AuthorityInputs<'static> {
         match workspace_authority_file_input(self, Language::Cpp, "compile_commands.json") {
             Some(key) => AuthorityInputs::SourceAndFiles {
@@ -1618,24 +1890,43 @@ impl CppAnalyzer {
     }
 
     fn record_compile_context_inputs(&self) {
+        if self.inner.pins_source_against_live_disk()
+            && brokk_bifrost_core::analyzer::carried_context::current_evaluation().is_none()
+            && !brokk_bifrost_analysis::analyzer::read_attribution_records_reads(|| {
+                self.read_ledger_attached()
+            })
+        {
+            return;
+        }
         if let Some(key) =
             workspace_authority_file_input(self, Language::Cpp, "compile_commands.json")
         {
             self.record_read(key);
+        } else {
+            self.record_unattributed_read();
         }
     }
 
-    fn compile_contexts(&self) -> Arc<CppCompileContexts> {
+    fn compile_contexts(
+        &self,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<CppCompileContexts>> {
         self.record_compile_context_inputs();
+        self.observe_compile_context_inputs();
         self.compile_contexts.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_query_cache_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
                     self,
                     memo,
                     || {
                         CppCompileContexts::load_with_io_error(self.inner.project(), |error| {
-                            if error.kind() != std::io::ErrorKind::NotFound {
+                            if brokk_bifrost_core::analyzer::project_reads::pinned_bytes_unavailable(error) {
+                                self.record_query_incomplete(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(
+                                    ProjectFile::new(self.inner.project().root(), "compile_commands.json"),
+                                ));
+                            } else if brokk_bifrost_core::analyzer::project_reads::pinned_path_not_file(error) {
+                                // A proven directory has no compile database.
+                            } else if error.kind() != std::io::ErrorKind::NotFound {
                                 self.record_query_failure(
                                     brokk_bifrost_analysis::analyzer::store::StoreError::new(
                                         format!("C++ compile contexts IO: {error}"),
@@ -1654,7 +1945,7 @@ impl CppAnalyzer {
         &self,
         file: &ProjectFile,
     ) -> brokk_bifrost_cpp::compile_context::CppCompileContextView {
-        self.compile_contexts().shared_contexts_for(file)
+        CppCompileContexts::shared_contexts_for(&self.compile_contexts(), file)
     }
 
     pub(crate) fn resolve_external_include(
@@ -1683,8 +1974,8 @@ impl CppAnalyzer {
             self.inner.record_query_incomplete(match cause {
                 Some(cause) => {
                     brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                        reason: "cpp_source_unavailable",
-                        cause: Some(cause),
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::CppSourceUnavailable, cause),
+                        scope: brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GLOBAL_STOP,
                     }
                 }
                 None => {
@@ -1749,17 +2040,6 @@ impl CppAnalyzer {
 
     brokk_bifrost_analysis::delegate_inner_methods! {
         pub(crate) fn active_query_cancellation(&self) -> Option<crate::CancellationToken>;
-    }
-
-    fn external_header_closure_cell(
-        &self,
-        file: &ProjectFile,
-    ) -> Arc<PoolSafeMemo<external::ReachedExternalHeaders>> {
-        self.external_header_closures.read(
-            &memo_attribution(self),
-            |memo| memo.cell(file),
-            |_| AuthorityInputs::Unnamed,
-        )
     }
 
     fn record_external_header_closure_build(&self) {
@@ -2083,10 +2363,8 @@ impl CppAnalyzer {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn unconditional_include_reachability_cache_len_for_test(&self) -> u64 {
-        self.unconditional_include_reachability.account(|memo| {
-            memo.run_pending_tasks();
-            memo.entry_count() as usize
-        }) as u64
+        self.unconditional_include_reachability
+            .account(|memo| memo.region().stats().entries) as u64
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2259,7 +2537,7 @@ impl CppAnalyzer {
 
 /// The memoized C++ products [`brokk_bifrost_cpp`]'s free functions resolve
 /// through. Every method answers from an accessor `CppAnalyzer` already had, so
-/// the bounded caches, two `OnceLock`s and two `PoolSafeMemo`s stay here and no
+/// the budgeted caches stay here and no
 /// function on the other side of the crate line can reach past this surface.
 impl CppSource for CppAnalyzer {
     fn declaration_source_facts(
@@ -2375,11 +2653,16 @@ impl CppSource for CppAnalyzer {
             })
     }
 
-    fn include_target_index(&self) -> Arc<IncludeTargetIndex> {
+    fn include_target_index(
+        &self,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<IncludeTargetIndex>> {
         CppAnalyzer::include_target_index(self)
     }
 
-    fn visible_type_units(&self, file: &ProjectFile) -> Arc<Vec<CodeUnit>> {
+    fn visible_type_units(
+        &self,
+        file: &ProjectFile,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>> {
         CppAnalyzer::visible_type_units(self, file)
     }
 
@@ -2387,7 +2670,7 @@ impl CppSource for CppAnalyzer {
         &self,
         file: &ProjectFile,
         keep_going: &dyn Fn() -> bool,
-    ) -> Option<Arc<Vec<CodeUnit>>> {
+    ) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>>> {
         CppAnalyzer::visible_type_units_while(self, file, keep_going)
     }
 
@@ -2395,13 +2678,18 @@ impl CppSource for CppAnalyzer {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Arc<SourceUsingIndex> {
-        self.cached_complete_read(&self.source_using_index_by_file, file, || {
-            #[cfg(any(test, feature = "test-support"))]
-            self.source_using_index_build_count
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            build_source_using_index(self, token, file)
-        })
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<SourceUsingIndex>> {
+        self.cached_budgeted_read(
+            &self.source_using_index_by_file,
+            file,
+            || {
+                #[cfg(any(test, feature = "test-support"))]
+                self.source_using_index_build_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                build_source_using_index(self, token, file)
+            },
+            cache::source_using_index_bytes,
+        )
     }
 
     fn file_source(&self, file: &ProjectFile) -> Option<String> {
@@ -2414,8 +2702,8 @@ impl CppSource for CppAnalyzer {
             self.record_query_incomplete(match cause {
                 Some(cause) => {
                     brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                        reason: "cpp_source_unavailable",
-                        cause: Some(cause),
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::CppSourceUnavailable, cause),
+                        scope: brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GLOBAL_STOP,
                     }
                 }
                 None => {
@@ -2455,9 +2743,13 @@ impl CppSource for CppAnalyzer {
         donor_source: &ProjectFile,
         reference_file: &ProjectFile,
     ) -> Option<bool> {
+        self.observe_compile_context_inputs();
         self.unconditional_include_reachability.read(
             &memo_attribution(self),
-            |memo| memo.get(&(first.clone(), donor_source.clone(), reference_file.clone())),
+            |memo| {
+                memo.get(&(first.clone(), donor_source.clone(), reference_file.clone()))
+                    .map(|value| **value)
+            },
             |_| self.compile_context_authority_inputs(),
         )
     }
@@ -2476,6 +2768,7 @@ impl CppSource for CppAnalyzer {
             return;
         }
 
+        self.observe_compile_context_inputs();
         self.unconditional_include_reachability.read(
             &memo_attribution(self),
             |memo| {
@@ -2492,26 +2785,36 @@ impl CppSource for CppAnalyzer {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Arc<CppRecoveredExportClassIndex> {
-        self.cached_complete_read(&self.recovered_export_class_index_by_file, file, || {
-            let Some(prepared) = self.prepared_syntax(token, file) else {
-                return CppRecoveredExportClassIndex::default();
-            };
-            CppRecoveredExportClassIndex::build(prepared.tree().root_node(), prepared.source())
-        })
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<CppRecoveredExportClassIndex>> {
+        self.cached_budgeted_read(
+            &self.recovered_export_class_index_by_file,
+            file,
+            || {
+                let Some(prepared) = self.prepared_syntax(token, file) else {
+                    return CppRecoveredExportClassIndex::default();
+                };
+                CppRecoveredExportClassIndex::build(prepared.tree().root_node(), prepared.source())
+            },
+            CppRecoveredExportClassIndex::allocated_bytes,
+        )
     }
 
     fn orphaned_namespace_scopes(
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Arc<OrphanedNamespaceScopeIndex> {
-        self.cached_complete_read(&self.orphaned_namespace_scopes_by_file, file, || {
-            let Some(prepared) = self.prepared_syntax(token, file) else {
-                return OrphanedNamespaceScopeIndex::default();
-            };
-            OrphanedNamespaceScopeIndex::build(prepared.tree().root_node(), prepared.source())
-        })
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<OrphanedNamespaceScopeIndex>> {
+        self.cached_budgeted_read(
+            &self.orphaned_namespace_scopes_by_file,
+            file,
+            || {
+                let Some(prepared) = self.prepared_syntax(token, file) else {
+                    return OrphanedNamespaceScopeIndex::default();
+                };
+                OrphanedNamespaceScopeIndex::build(prepared.tree().root_node(), prepared.source())
+            },
+            OrphanedNamespaceScopeIndex::allocated_bytes,
+        )
     }
 
     fn cached_class_declaration_strength(
@@ -2520,7 +2823,7 @@ impl CppSource for CppAnalyzer {
     ) -> Option<CppClassDeclarationStrength> {
         self.class_declaration_strength.read(
             &memo_attribution(self),
-            |memo| memo.get(candidate),
+            |memo| memo.get(candidate).map(|value| **value),
             |_| AuthorityInputs::SourceOf(&[Language::Cpp]),
         )
     }
@@ -2539,7 +2842,9 @@ impl CppSource for CppAnalyzer {
 
         self.class_declaration_strength.read(
             &memo_attribution(self),
-            |memo| memo.insert(candidate.clone(), strength),
+            |memo| {
+                memo.insert(candidate.clone(), strength);
+            },
             |_| AuthorityInputs::SourceOf(&[Language::Cpp]),
         );
     }
@@ -2744,9 +3049,7 @@ impl CodeUnitIndex for CppAnalyzer {
             match self.inner.declarations_for_files_answer(files) {
                 LookupOutcome::Found(mut units) => {
                     for file in files {
-                        if self.inner.live_snapshot().oid_for_path(file).is_none()
-                            && !self.inner.project().has_overlay(file)
-                        {
+                        if self.inner.live_snapshot().oid_for_path(file).is_none() {
                             continue;
                         }
                         let Some(dependencies) = self.macro_field_dependency_files(file) else {
@@ -2818,6 +3121,14 @@ impl CodeUnitIndex for CppAnalyzer {
                 .map(|field| field.unit.clone()),
         );
         declarations
+    }
+
+    fn declares(&self, file: &ProjectFile, unit: &CodeUnit) -> bool {
+        self.inner.declares(file, unit)
+            || self
+                .macro_composed_fields(file)
+                .iter()
+                .any(|field| &field.unit == unit)
     }
 
     fn materialization_records(
@@ -3047,6 +3358,17 @@ impl CodeUnitIndex for CppAnalyzer {
 }
 
 impl IAnalyzer for CppAnalyzer {
+    fn ensure_resolution_for_tool(
+        &self,
+        build: &brokk_bifrost_analysis::CancellationToken,
+        wait: &brokk_bifrost_analysis::CancellationToken,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        self.inner.ensure_resolution_for_tool(build, wait)
+    }
+
     brokk_bifrost_analysis::forward_query_read_ledger!();
 
     brokk_bifrost_analysis::delegate_inner_procedure_fact_methods!();
@@ -3205,6 +3527,12 @@ impl IAnalyzer for CppAnalyzer {
 
     brokk_bifrost_analysis::delegate_inner_methods! {
         fn active_query_cancellation(&self) -> Option<crate::CancellationToken>;
+    }
+
+    fn active_query_semantic_model_input(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput> {
+        self.inner.active_query_semantic_model_input()
     }
 
     fn active_query_semantic_model_overlay_read(
@@ -3407,7 +3735,7 @@ impl IAnalyzer for CppAnalyzer {
                             if cancellation.is_cancelled() {
                                 return brokk_bifrost_core::analyzer::definition_lookup::RelationalBatchOutcome::Cancelled;
                             }
-                            self.macro_composed_fields(file).as_ref().clone()
+                            self.macro_composed_fields(file).as_ref().to_vec()
                         }
                         brokk_bifrost_core::analyzer::definition_lookup::RelationalDefinitionQuery::ExactName
                         | brokk_bifrost_core::analyzer::definition_lookup::RelationalDefinitionQuery::StructuralChildren
@@ -3659,9 +3987,7 @@ impl IAnalyzer for CppAnalyzer {
         )
     }
 
-    brokk_bifrost_analysis::delegate_inner_methods! {
-        fn extract_call_receiver(&self, reference: &str) -> Option<String>;
-    }
+    brokk_bifrost_analysis::delegate_inner_methods! {}
 
     brokk_bifrost_analysis::delegate_inner_methods! {
         fn is_access_expression(&self, file: &ProjectFile, start_byte: usize, end_byte: usize) -> bool;
@@ -3856,6 +4182,10 @@ impl IAnalyzer for CppAnalyzer {
 #[cfg(any(test, feature = "test-support"))]
 impl brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerTestHooks for CppAnalyzer {
     brokk_bifrost_analysis::delegate_inner_test_hook_methods! {
+        fn override_claim_receipt_for_test(&self, language: brokk_bifrost_analysis::analyzer::Language, receipt: Option<bool>);
+    }
+
+    brokk_bifrost_analysis::delegate_inner_test_hook_methods! {
         fn reset_relational_definition_batch_call_count_for_test(&self);
     }
 
@@ -3970,6 +4300,113 @@ impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
 }
 
 impl LanguageSupport for CppSupport {
+    fn identity_trailing_comma_kinds(&self) -> &'static [&'static str] {
+        &["initializer_list"]
+    }
+
+    fn identity_keeps_child_wrapper(&self, node: tree_sitter::Node<'_>) -> Option<bool> {
+        let (child, kinds): (_, &[&str]) = match node.kind() {
+            // `decltype((e))` and a `return (e);` that deduces a
+            // `decltype(auto)` type (leading, trailing, lambda or conversion
+            // operator) yield a reference for an id-expression or member
+            // access. Return statements keep these parentheses in every
+            // function rather than detect each deducing declaration form.
+            "decltype" | "return_statement" => (
+                first_named_child_matching(node, |child| !child.is_extra()),
+                &[
+                    "identifier",
+                    "qualified_identifier",
+                    "template_function",
+                    "field_expression",
+                ],
+            ),
+            "call_expression" => (
+                node.child_by_field_name("function"),
+                // Parentheses suppress ADL for an unqualified name and the
+                // expansion of a function-like macro named by the final
+                // token, which a qualified name can also end with.
+                &["identifier", "qualified_identifier", "template_function"],
+            ),
+            "pointer_expression"
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "&") =>
+            {
+                (
+                    node.child_by_field_name("argument"),
+                    &["qualified_identifier"],
+                )
+            }
+            _ => return Some(false),
+        };
+        Some(
+            wrapper_content(child, self.identity_transparent_wrapper_kinds())?
+                .is_some_and(|content| kinds.contains(&content.kind())),
+        )
+    }
+
+    fn header_body_files_are_related(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+        left: &ProjectFile,
+        right: &ProjectFile,
+    ) -> bool {
+        crate::analyzer::cpp::identity::cpp_header_body_files_are_related(
+            analyzer, token, left, right,
+        )
+    }
+
+    fn is_main_entry_point(&self, analyzer: &dyn IAnalyzer, candidate: &CodeUnit) -> bool {
+        crate::analyzer::usages::cpp_graph::is_cpp_global_main(analyzer, candidate)
+    }
+
+    fn macro_lexical_definition(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        root: tree_sitter::Node<'_>,
+        source: &str,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Option<brokk_bifrost_analysis::analyzer::lexical_definitions::LexicalDefinition> {
+        crate::analyzer::usages::cpp_graph::macro_lexical::macro_lexical_definition(
+            analyzer, file, root, source, start_byte, end_byte,
+        )
+    }
+
+    fn macro_lexical_references(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        root: tree_sitter::Node<'_>,
+        source: &str,
+        max_references: usize,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> brokk_bifrost_cpp::graph::resolver::MacroLexicalReferences {
+        crate::analyzer::usages::cpp_graph::macro_lexical::macro_lexical_references(
+            analyzer,
+            file,
+            root,
+            source,
+            max_references,
+            cancelled,
+        )
+    }
+
+    fn macro_lexical_candidate_files(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        definition_file: &ProjectFile,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Vec<ProjectFile> {
+        crate::analyzer::usages::cpp_graph::macro_lexical::macro_lexical_candidate_files(
+            analyzer,
+            definition_file,
+            cancellation,
+        )
+    }
+
     fn prepare_call_result_use(
         &self,
         root: tree_sitter::Node<'_>,
@@ -4100,20 +4537,23 @@ impl LanguageSupport for CppSupport {
         cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
     ) -> Option<HashSet<ProjectFile>> {
         let cpp = resolve_analyzer::<CppAnalyzer>(analyzer)?;
-        let mut reached = HashSet::default();
-        let mut visited: HashSet<ProjectFile> = seed_files.iter().cloned().collect();
-        let mut queue: VecDeque<ProjectFile> = seed_files.iter().cloned().collect();
-        while let Some(included_file) = queue.pop_front() {
-            if cancellation.is_some_and(|token| token.is_cancelled()) {
-                break;
-            }
-            for includer in cpp.referencing_files_of(&included_file) {
-                if visited.insert(includer.clone()) {
-                    reached.insert(includer.clone());
-                    queue.push_back(includer);
+        let reached = cpp.with_cpp_import_walk(cancellation, || {
+            let mut reached = HashSet::default();
+            let mut visited: HashSet<ProjectFile> = seed_files.iter().cloned().collect();
+            let mut queue: VecDeque<ProjectFile> = seed_files.iter().cloned().collect();
+            while let Some(included_file) = queue.pop_front() {
+                if cancellation.is_some_and(|token| token.is_cancelled()) {
+                    break;
+                }
+                for includer in cpp.referencing_files_of(&included_file) {
+                    if visited.insert(includer.clone()) {
+                        reached.insert(includer.clone());
+                        queue.push_back(includer);
+                    }
                 }
             }
-        }
+            reached
+        });
         let Some(member) = cpp_spelled_member_identifier(analyzer, target) else {
             return Some(reached);
         };
@@ -4258,7 +4698,10 @@ impl LanguageSupport for CppSupport {
         token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
         candidate: brokk_bifrost_core::analyzer::model::CodeUnit,
         operation: brokk_bifrost_analysis::navigation::NavigationOperation,
-    ) -> Vec<brokk_bifrost_analysis::analyzer::usages::get_definition::NavigationTarget> {
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::usages::get_definition::AssociatedNavigationTargets,
+        brokk_bifrost_core::analyzer::capabilities::Cancelled,
+    > {
         use brokk_bifrost_core::analyzer::query_token::QueryScope;
         let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(analyzer);
         let mut context =
@@ -4267,14 +4710,14 @@ impl LanguageSupport for CppSupport {
                 scope.token(),
             );
         let reference_file = candidate.source().clone();
-        crate::analyzer::usages::get_definition::cpp::select_navigation_targets(
+        let selection = crate::analyzer::usages::get_definition::cpp::select_navigation_targets(
             &mut context,
             token,
             &reference_file,
             &[candidate],
             operation,
-        )
-        .targets
+        );
+        Ok(selection.into())
     }
 
     fn definition_navigation_selection(
@@ -4682,6 +5125,14 @@ impl DeadCodeBulkProof for CppDeadCodeBulk {
 }
 
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for CppAnalyzer {
+    fn resolution_backfill_provider(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider,
+    > {
+        Some(&self.inner)
+    }
+
     fn analyzer(&self) -> &dyn IAnalyzer {
         self
     }

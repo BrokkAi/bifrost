@@ -53,7 +53,7 @@ use brokk_bifrost_core::analyzer::model::ProjectFile;
 
 use brokk_bifrost_core::text_utils::compute_line_starts;
 
-use brokk_bifrost_core::text_utils::identifier_span_at_offset;
+use brokk_bifrost_core::text_utils::identifier_bounds_at;
 
 use brokk_bifrost_core::text_utils::line_column_for_offset;
 
@@ -157,12 +157,59 @@ pub fn rename_symbol(
     selection: RenameSelection,
     new_name: &str,
 ) -> Result<RenameResult, RenameFailure> {
+    if let Err(stop) = crate::result_incomplete::ensure_resolution_outcome(analyzer, None) {
+        let kind = match stop {
+            crate::result_incomplete::ResolutionPrepStop::TimeBudget
+            | crate::result_incomplete::ResolutionPrepStop::Cancelled => "cancelled",
+            crate::result_incomplete::ResolutionPrepStop::Unavailable(_) => "incomplete_analysis",
+        };
+        return Err(RenameFailure {
+            kind,
+            message: stop.to_string(),
+        });
+    }
     let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(analyzer);
     let source = read_source(project, &file)?;
     let line_starts = compute_line_starts(&source);
     let cursor = rename_cursor_for_selection(file, source, line_starts, selection)?;
     let old_name = cursor.identifier.to_string();
+    let cursor_language = language_for_file(&cursor.file);
+    if is_backtick_identifier(&cursor.content[cursor.start..cursor.end])
+        && let Some(failure) = escaped_identifier_refusal(cursor_language)
+    {
+        return Err(failure);
+    }
     let target = resolve_rename_target(analyzer, cursor.as_ref())?;
+    let mut cache = FileContentCache::default();
+    let target_language = language_for_file(target.source());
+    if let Some(failure) = escaped_identifier_refusal(target_language) {
+        let quoted = if target_language == Language::Scala {
+            is_backtick_identifier(target.identifier())
+        } else {
+            // Read through the cache the declaration edit uses, so the refusal
+            // and the edit see the same bytes.
+            let source = &cache.ensure(project, target.source())?.body;
+            let range =
+                code_unit_declaration_name_range(analyzer, target.source(), source, &target)
+                    .ok_or_else(|| RenameFailure {
+                        kind: "not_found",
+                        message: format!(
+                            "could not find identifier `{}` inside declaration range",
+                            target.identifier()
+                        ),
+                    })?;
+            let spelling = source
+                .get(range.start_byte..range.end_byte)
+                .ok_or_else(|| RenameFailure {
+                    kind: "not_found",
+                    message: "declaration identifier range is not valid UTF-8".to_string(),
+                })?;
+            is_backtick_identifier(spelling)
+        };
+        if quoted {
+            return Err(failure);
+        }
+    }
     if !can_rename_target(&target) {
         return Err(RenameFailure {
             kind: "unsupported",
@@ -204,13 +251,16 @@ pub fn rename_symbol(
     );
     let hits = rename_usage_hits(query)?;
 
-    let mut cache = FileContentCache::default();
     let mut edits_by_file: HashMap<ProjectFile, Vec<EditCandidate>> = HashMap::new();
 
     for hit in hits {
         let (start, end) = {
             let entry = cache.ensure(project, &hit.file)?;
-            if entry.body.get(hit.start_offset..hit.end_offset) == Some(old_name.as_str()) {
+            if entry
+                .body
+                .get(hit.start_offset..hit.end_offset)
+                .is_some_and(|text| identifiers_equal(&hit.file, text, &old_name))
+            {
                 (hit.start_offset, hit.end_offset)
             } else {
                 identifier_in_hit(
@@ -270,6 +320,35 @@ pub fn rename_symbol(
     Ok(result)
 }
 
+fn canonical_identifier<'a>(file: &ProjectFile, spelling: &'a str) -> &'a str {
+    brokk_bifrost_analysis::analyzer::languages::language_knowledge(language_for_file(file))
+        .map_or(spelling, |knowledge| {
+            knowledge.canonical_identifier(spelling)
+        })
+}
+
+fn identifiers_equal(file: &ProjectFile, left: &str, right: &str) -> bool {
+    canonical_identifier(file, left) == canonical_identifier(file, right)
+}
+
+fn is_backtick_identifier(spelling: &str) -> bool {
+    spelling.len() >= 2 && spelling.starts_with('`') && spelling.ends_with('`')
+}
+
+fn escaped_identifier_refusal(language: Language) -> Option<RenameFailure> {
+    let (language, issue) = match language {
+        Language::Kotlin => ("Kotlin", "#18829"),
+        Language::Scala => ("Scala", "#18786"),
+        _ => return None,
+    };
+    Some(RenameFailure {
+        kind: "unsupported",
+        message: format!(
+            "{language} backtick identifier equivalence is not supported by rename; see {issue}"
+        ),
+    })
+}
+
 fn read_source(project: &dyn Project, file: &ProjectFile) -> Result<String, RenameFailure> {
     project.read_source(file).map_err(|err| RenameFailure {
         kind: "read_failed",
@@ -314,18 +393,63 @@ fn rename_cursor_for_selection(
             )?
         }
     };
-    let (start, end) =
-        identifier_span_at_offset(&content, byte_offset).ok_or_else(|| RenameFailure {
-            kind: "not_found",
-            message: "no identifier at rename location".to_string(),
-        })?;
-    let identifier = content
-        .get(start..end)
-        .ok_or_else(|| RenameFailure {
-            kind: "invalid_location",
-            message: "identifier range is not valid UTF-8".to_string(),
-        })?
-        .to_string();
+    let language = language_for_file(&file);
+    // Kotlin, Scala and C# escape whole identifiers (`name`, @name); take the
+    // grammar's identifier leaf so the selection and edits cover the escape.
+    let identifier_kinds: &[&str] = match language {
+        Language::Kotlin => &["simple_identifier", "type_identifier"],
+        Language::Scala => &["identifier", "type_identifier"],
+        Language::CSharp => &["identifier"],
+        _ => &[],
+    };
+    let ast_span = if !identifier_kinds.is_empty() && byte_offset < content.len() {
+        brokk_bifrost_analysis::analyzer::usages::get_definition::parse_tree_for_language(
+            &file, language, &content,
+        )
+        .and_then(|tree| {
+            let node = tree
+                .root_node()
+                .named_descendant_for_byte_range(byte_offset, byte_offset + 1)?;
+            (identifier_kinds.contains(&node.kind()) && node.named_child_count() == 0)
+                .then_some((node.start_byte(), node.end_byte()))
+        })
+    } else {
+        None
+    };
+    let (start, end) = match ast_span {
+        Some(span) => span,
+        None => {
+            let (mut start, end) = identifier_bounds_at(&content, byte_offset, language)
+                .ok_or_else(|| RenameFailure {
+                    kind: "not_found",
+                    message: "no identifier at rename location".to_string(),
+                })?;
+            // The shared scanner returns whole tokens, including prefixes that are not
+            // part of the name rename edits: Rust's raw `r#`, the JavaScript and
+            // TypeScript private `#`, and Ruby's `@`/`@@` variable sigils. Dropping
+            // them keeps the selection the old ASCII scanner made, so a bare new name
+            // cannot remove the prefix. JavaScript `$` is an ordinary name character.
+            let token = &content[start..end];
+            start += match language {
+                Language::Rust if token.starts_with("r#") => 2,
+                Language::JavaScript | Language::TypeScript if token.starts_with('#') => 1,
+                Language::Ruby => token.bytes().take_while(|&byte| byte == b'@').count(),
+                _ => 0,
+            };
+            if start == end {
+                return Err(RenameFailure {
+                    kind: "not_found",
+                    message: "no identifier at rename location".to_string(),
+                });
+            }
+            (start, end)
+        }
+    };
+    let identifier = content.get(start..end).ok_or_else(|| RenameFailure {
+        kind: "invalid_location",
+        message: "identifier range is not valid UTF-8".to_string(),
+    })?;
+    let identifier = canonical_identifier(&file, identifier).to_string();
 
     Ok(RenameCursor {
         file,
@@ -397,7 +521,11 @@ fn resolve_rename_target(
         .into_iter()
         .next()
         .expect("definition count checked");
-    if source_identifier_for_target(&target) != cursor.identifier {
+    if !identifiers_equal(
+        cursor.file,
+        source_identifier_for_target(&target),
+        cursor.identifier,
+    ) {
         return Err(RenameFailure {
             kind: "not_found",
             message: "resolved definition identifier does not match selected token".to_string(),
@@ -467,7 +595,13 @@ fn declaration_target_at_span(
     let declarations = analyzer.declarations(cursor.file);
     let mut matches = declarations
         .iter()
-        .filter(|code_unit| source_identifier_for_target(code_unit) == cursor.identifier)
+        .filter(|code_unit| {
+            identifiers_equal(
+                cursor.file,
+                source_identifier_for_target(code_unit),
+                cursor.identifier,
+            )
+        })
         .filter(|code_unit| {
             context
                 .name_ranges(analyzer, code_unit)
@@ -584,7 +718,11 @@ fn edit_for_byte_range(
     new_name: &str,
 ) -> Result<EditCandidate, RenameFailure> {
     let entry = cache.ensure(project, file)?;
-    if entry.body.get(start_byte..end_byte) != Some(old_name) {
+    if !entry
+        .body
+        .get(start_byte..end_byte)
+        .is_some_and(|text| identifiers_equal(file, text, old_name))
+    {
         let (line, column) = line_column_for_offset(&entry.body, &entry.line_starts, start_byte);
         return Err(RenameFailure {
             kind: "stale_location",
@@ -695,7 +833,10 @@ fn identifier_in_hit(
         if node.start_byte() >= start
             && node.end_byte() <= end
             && node.kind().contains("identifier")
-            && entry.body.get(node.byte_range()) == Some(old_name)
+            && entry
+                .body
+                .get(node.byte_range())
+                .is_some_and(|text| identifiers_equal(file, text, old_name))
         {
             let range = (node.start_byte(), node.end_byte());
             if found.is_some_and(|previous| previous != range) {
@@ -737,6 +878,7 @@ mod tests {
             scanned_source_bytes: 0,
             source_byte_refusal: None,
             unavailable_sources: Vec::new(),
+            refused_sources: Vec::new(),
             candidate_files_sample: None,
             result,
             proof_authority: Default::default(),

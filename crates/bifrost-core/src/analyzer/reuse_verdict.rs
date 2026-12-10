@@ -17,6 +17,9 @@ pub enum ExecutionCause {
     /// (#14322). The request reads one snapshot of it, so the answer holds for
     /// the rest of that request and for no other.
     RequestPinned,
+    /// The answer is valid for this snapshot, but an input refused durable or
+    /// cross-edit reuse. This is not an operational failure.
+    ReuseRefused,
     /// Any other execution dependence: a provider or store failure, a fixed
     /// work limit, a deadline, a cancellation, a generation change. Finer causes
     /// are later, additive work.
@@ -44,6 +47,18 @@ impl ReuseVerdict {
         *self = self.join(other);
     }
 
+    /// Bit for each independently observed cause, preserving evidence lost by max joins.
+    pub const fn cause_bit(self) -> u8 {
+        match self {
+            Self::Content => 0,
+            Self::ExecutionDependent(ExecutionCause::ConfiguredCap) => 1,
+            Self::ExecutionDependent(ExecutionCause::BudgetRefusal) => 2,
+            Self::ExecutionDependent(ExecutionCause::RequestPinned) => 4,
+            Self::ExecutionDependent(ExecutionCause::Other) => 8,
+            Self::ExecutionDependent(ExecutionCause::ReuseRefused) => 0x20,
+        }
+    }
+
     pub const fn is_content(self) -> bool {
         matches!(self, Self::Content)
     }
@@ -60,31 +75,23 @@ impl ReuseVerdict {
     /// The verdict the ambient execution-dependence counts imply: `budget` of
     /// the `execution` dependences were refused budget charges and `pinned`
     /// were request-pinned inputs.
-    pub const fn from_counts(execution: usize, budget: usize, pinned: usize) -> Self {
+    pub const fn from_counts(
+        execution: usize,
+        budget: usize,
+        pinned: usize,
+        refused: usize,
+    ) -> Self {
         if execution == 0 {
             Self::Content
-        } else if budget.saturating_add(pinned) < execution {
+        } else if budget.saturating_add(pinned).saturating_add(refused) < execution {
             Self::ExecutionDependent(ExecutionCause::Other)
+        } else if refused > 0 {
+            Self::ExecutionDependent(ExecutionCause::ReuseRefused)
         } else if pinned > 0 {
             Self::ExecutionDependent(ExecutionCause::RequestPinned)
         } else {
             Self::ExecutionDependent(ExecutionCause::BudgetRefusal)
         }
-    }
-
-    /// Debug builds stop when `self`, an explicit verdict, is stricter than
-    /// `ambient`, the one today's counts imply. A weaker explicit verdict is
-    /// expected while producers migrate; a stricter one is a dependence the
-    /// ambient channel missed, which would persist an execution-dependent
-    /// answer, or a migration error.
-    #[track_caller]
-    pub fn debug_assert_not_stricter_than(self, ambient: Self) {
-        // Configured caps have no legacy execution count; admission checks their binding.
-        debug_assert!(
-            self == Self::ExecutionDependent(ExecutionCause::ConfiguredCap)
-                || self.join(ambient) == ambient,
-            "explicit reuse verdict {self:?} is stricter than the ambient {ambient:?}"
-        );
     }
 
     pub const fn cause(self) -> Option<ExecutionCause> {
@@ -224,17 +231,102 @@ impl<T> CarriesReuseVerdict for Judged<T> {
     }
 }
 
+/// How long a memo store keeps an entry relative to the execution that built
+/// it. An entry may be retained only if its execution dependence cannot differ
+/// between its builder and any later reader of the store; every store declares
+/// its scope where it admits an entry, through
+/// [`super::memo_attribution::ReplayingMemoEntry::retainable_in`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoRetentionScope {
+    /// Read only by the unit that built the entry, in its one execution. Its
+    /// own later reads see the same budget, limits, providers and
+    /// cancellation, so every execution dependence holds for them; dropping
+    /// the entry would only rebuild it on each read. A hit replays the
+    /// dependence, so the reader stays execution-dependent. A store failure
+    /// is not kept: a later read may succeed.
+    Unit,
+    /// Shared by the units of one request or run, whose remaining budgets may
+    /// differ. A configured cap or a request-pinned read is constant for the
+    /// run, as are other execution-dependent results without a distinct budget
+    /// refusal. A refused budget charge describes only its builder (#7262);
+    /// store failures may recover on a later read. Cancellation is not distinct
+    /// from other execution dependence in the read channels.
+    Run,
+    /// Outlives the request: a warm, analyzer or process-lifetime store. No
+    /// execution dependence holds for a later request.
+    Process,
+}
+
+impl super::memo_attribution::ReadChannels {
+    /// Whether a store of `scope` other than `Process`, which the entry
+    /// answers, may keep a capture with these channels; see
+    /// [`MemoRetentionScope`]. Never reads profiling-only refusal origins, so
+    /// the decision does not change with profiling.
+    pub(crate) fn retainable_in_scope(&self, scope: MemoRetentionScope) -> bool {
+        match scope {
+            MemoRetentionScope::Unit => !self.store_failed,
+            MemoRetentionScope::Run => self.holds_for_run(),
+            MemoRetentionScope::Process => unreachable!("answered by the entry"),
+        }
+    }
+
+    /// Budget refusals are unit-specific; other causes retain master behavior.
+    fn holds_for_run(&self) -> bool {
+        use super::memo_attribution::CARRIED_ONLY_BUDGET_BIT;
+        let budget = ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal).cause_bit();
+        !self.store_failed
+            && self.budget_dependences == 0
+            && self.verdict_causes & (budget | CARRIED_ONLY_BUDGET_BIT) == 0
+            && self.explicit_verdict.cause() != Some(ExecutionCause::BudgetRefusal)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [ReuseVerdict; 5] = [
+    const ALL: [ReuseVerdict; 6] = [
         ReuseVerdict::Content,
         ReuseVerdict::ExecutionDependent(ExecutionCause::ConfiguredCap),
         ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal),
         ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned),
+        ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused),
         ReuseVerdict::ExecutionDependent(ExecutionCause::Other),
     ];
+
+    #[test]
+    fn refused_join_and_count_evidence() {
+        use crate::analyzer::memo_attribution::ReadChannels;
+        let refused = ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused);
+        for (other, expected) in [
+            (ExecutionCause::Other, ExecutionCause::Other),
+            (ExecutionCause::RequestPinned, ExecutionCause::ReuseRefused),
+            (ExecutionCause::BudgetRefusal, ExecutionCause::ReuseRefused),
+        ] {
+            let other_verdict = ReuseVerdict::ExecutionDependent(other);
+            assert_eq!(
+                refused.join(other_verdict),
+                ReuseVerdict::ExecutionDependent(expected)
+            );
+            let channels = ReadChannels {
+                verdict_causes: refused.cause_bit() | other_verdict.cause_bit(),
+                ..Default::default()
+            };
+            assert!(channels.has_verdict_cause(ExecutionCause::ReuseRefused));
+            assert!(channels.has_verdict_cause(other));
+        }
+        for (counts, expected) in [
+            ((1, 0, 0, 1), ExecutionCause::ReuseRefused),
+            ((2, 0, 1, 1), ExecutionCause::ReuseRefused),
+            ((2, 1, 0, 1), ExecutionCause::ReuseRefused),
+            ((2, 0, 0, 1), ExecutionCause::Other),
+        ] {
+            assert_eq!(
+                ReuseVerdict::from_counts(counts.0, counts.1, counts.2, counts.3),
+                ReuseVerdict::ExecutionDependent(expected)
+            );
+        }
+    }
 
     // The ledger and the policy split rely on these laws: a join that is not
     // a semilattice would make the persisted decision depend on the order in

@@ -62,7 +62,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken as McpCancellationToken;
@@ -140,6 +140,10 @@ struct NamedWorkspaceRouter {
     watch_files: bool,
     /// The one host context every named workspace's service is built with.
     host_activation: Arc<HostActivationContext>,
+    /// Whether the resolved toolset advertises a semantic tool; every named
+    /// workspace service passes it through to hosted activation.
+    advertises_semantic_tools: bool,
+    advertises_resolution_tools: bool,
 }
 
 impl NamedWorkspaceRouter {
@@ -147,6 +151,8 @@ impl NamedWorkspaceRouter {
         workspaces: Vec<NamedWorkspace>,
         watch_files: bool,
         host: Arc<HostActivationContext>,
+        advertises_semantic_tools: bool,
+        advertises_resolution_tools: bool,
     ) -> Result<Self, String> {
         if workspaces.is_empty() {
             return Err("named workspace mode requires at least one workspace".to_string());
@@ -184,7 +190,13 @@ impl NamedWorkspaceRouter {
                 ));
             }
             let service = if index == 0 {
-                Some(Arc::new(new_workspace_service(&root, watch_files, &host)?))
+                Some(Arc::new(new_workspace_service(
+                    &root,
+                    watch_files,
+                    &host,
+                    advertises_semantic_tools,
+                    advertises_resolution_tools,
+                )?))
             } else {
                 None
             };
@@ -201,6 +213,8 @@ impl NamedWorkspaceRouter {
             by_name,
             watch_files,
             host_activation: host,
+            advertises_semantic_tools,
+            advertises_resolution_tools,
         })
     }
 
@@ -230,6 +244,8 @@ impl NamedWorkspaceRouter {
                 &entry.root,
                 self.watch_files,
                 &self.host_activation,
+                self.advertises_semantic_tools,
+                self.advertises_resolution_tools,
             )?));
         }
         Ok(Arc::clone(
@@ -269,16 +285,39 @@ fn new_workspace_service(
     root: &Path,
     watch_files: bool,
     host: &Arc<HostActivationContext>,
+    advertises_semantic_tools: bool,
+    advertises_resolution_tools: bool,
 ) -> Result<SearchToolsService, String> {
     let host = Arc::clone(host);
     if watch_files {
-        SearchToolsService::new_deferred_with_host_activation_context(root.to_path_buf(), host)
-    } else {
-        SearchToolsService::new_deferred_manual_with_host_activation_context(
+        SearchToolsService::new_deferred_with_host_activation_context_and_semantic_tool_advertisement(
             root.to_path_buf(),
             host,
+            advertises_semantic_tools,
+            advertises_resolution_tools,
+        )
+    } else {
+        SearchToolsService::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(
+            root.to_path_buf(),
+            host,
+            advertises_semantic_tools,
+            advertises_resolution_tools,
         )
     }
+}
+
+/// Whether the resolved toolset advertises any tool that reads persisted
+/// semantic IR. Only such a hosted resident server pre-installs it.
+fn advertises_semantic_tools(spec: &McpServerSpec) -> bool {
+    ["run_policy", "explain_policy", "flow_query", "query_code"]
+        .into_iter()
+        .any(|name| spec.tool_names.contains(name))
+}
+
+fn advertises_resolution_tools(spec: &McpServerSpec) -> bool {
+    spec.tool_names
+        .iter()
+        .any(|name| crate::searchtools_service::tool_requires_resolution(name))
 }
 
 fn validate_workspace_name(name: &str) -> Result<(), String> {
@@ -551,10 +590,12 @@ pub const MCP_TASK_TTL_ENV: &str = "BIFROST_MCP_TASK_TTL_MS";
 /// batch work, so they get their own bound: large policy runs fit in ten
 /// minutes, and rmcp's manager additionally retains the terminal result for
 /// one further TTL window so a poller always gets to observe it. The TTL is
-/// also the execution deadline -- the task's cancellation token expires at
-/// `created + ttl` -- so "the manager marks the task failed" and "the
-/// analyzer actually stops" are the same moment, not two drifting timers.
+/// also the work deadline. The manager gets a one-second grace to record
+/// the terminal result after the work deadline.
 const DEFAULT_TASK_TTL: Duration = Duration::from_secs(600);
+
+/// Time reserved for the task manager to record a terminal result.
+const TASK_PUBLISH_GRACE: Duration = Duration::from_secs(1);
 
 /// Suggested `tasks/get` polling interval advertised on every task handle.
 const TASK_POLL_INTERVAL_MS: u64 = 1_000;
@@ -563,9 +604,9 @@ const TASK_POLL_INTERVAL_MS: u64 = 1_000;
 ///
 /// Deliberately narrow: `run_policy` is the one registry tool whose runtime
 /// scales with the whole corpus times the policy count, which is the batch
-/// shape MCP Tasks exists for. Navigation tools stay synchronous by design --
-/// waiting out cold initialization is the intended readiness model, not a
-/// reason to hand back a task handle.
+/// shape MCP Tasks exists for. Navigation tools stay synchronous by design:
+/// while the workspace is still preparing they answer `workspace_not_ready`
+/// at once, so a task handle would add nothing.
 fn task_eligible_tool(name: &str) -> bool {
     name == "run_policy"
 }
@@ -595,11 +636,11 @@ fn mcp_task_ttl() -> Duration {
 ///
 /// Each task is bound at creation to the workspace generation it was
 /// authorized under; every later `tasks/*` call re-checks that generation, so
-/// a handle can never cross a workspace rebind. Entries expire on the same
-/// clock as rmcp's own terminal retention (two TTL windows past creation) and
-/// are swept opportunistically, which bounds the map without a background
-/// sweeper -- the same policy `rmcp::task_manager::TaskManager` applies to
-/// the tasks themselves.
+/// a handle can never cross a workspace rebind. Entries expire two handle
+/// TTL windows after recording and are swept opportunistically, which bounds
+/// the map without a background sweeper. That clock is only a memory bound:
+/// rmcp can retain a task that settled late for longer, so a handle without a
+/// record is refused as unknown rather than passed through.
 #[derive(Default)]
 struct TaskScopes {
     entries: Mutex<HashMap<String, (WorkspaceRequestScope, Instant)>>,
@@ -730,6 +771,77 @@ impl RequestOutcome {
         } else {
             Self::Failed
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryExecutionOutcome {
+    Completed,
+    Cancelled,
+    TimedOut,
+}
+
+impl QueryExecutionOutcome {
+    fn capture(
+        response: &crate::rql::CodeQueryResponse,
+        cancellation: &crate::CancellationToken,
+    ) -> Self {
+        let cancelled = cancellation.is_cancelled();
+        if cancellation.is_timed_out() {
+            Self::TimedOut
+        } else if cancelled
+            || response.result().is_some_and(|result| {
+                matches!(
+                    result.completion(),
+                    crate::rql::CodeQueryCompletion::Cancelled
+                )
+            })
+        {
+            Self::Cancelled
+        } else {
+            Self::Completed
+        }
+    }
+
+    fn progress_status(self, failed: bool) -> Option<RequestOutcome> {
+        match self {
+            Self::Cancelled | Self::TimedOut => Some(RequestOutcome::Cancelled),
+            Self::Completed if failed => Some(RequestOutcome::Failed),
+            Self::Completed => None,
+        }
+    }
+}
+
+/// The deadline and worker must agree which side owns the answer before any
+/// diagnostic inventory can be retained.
+#[derive(Default)]
+struct PresentationHandoff(AtomicU8);
+
+impl PresentationHandoff {
+    const RUNNING: u8 = 0;
+    const PRESENTING: u8 = 1;
+    const ABANDONED: u8 = 2;
+
+    fn claim_presentation(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::RUNNING,
+                Self::PRESENTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn abandon(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::RUNNING,
+                Self::ABANDONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 }
 
@@ -1028,9 +1140,56 @@ impl ProgressReporter {
     }
 }
 
+/// Adapt shared native descriptors to the paged MCP query contract. The CLI
+/// uses this same view when displaying the MCP tool list.
+pub fn mcp_tool_descriptors(native: &[Value]) -> Vec<Value> {
+    let has_continuation = native
+        .iter()
+        .any(|item| item.get("name").and_then(Value::as_str) == Some("query_code_diagnostics"));
+    let mut tools = Vec::with_capacity(native.len() + 1);
+    for original in native {
+        let mut descriptor = original.clone();
+        if descriptor.get("name").and_then(Value::as_str) == Some("query_code") {
+            if !has_continuation {
+                let mut continuation = crate::mcp_common::tool_descriptor(
+                    "query_code_diagnostics",
+                    "Continue a frozen query_code diagnostic inventory using its next_cursor. On named-workspace servers, supply the same workspace as the query. This does not rerun the query or return result rows.",
+                    json!({"type":"object", "properties":{"cursor":{"type":"string", "description":"Opaque next_cursor from query_code or a prior diagnostic page."}}, "required":["cursor"], "additionalProperties":false}),
+                );
+                continuation["outputSchema"] =
+                    crate::output_schemas::mcp_query_output_schema_for("query_code_diagnostics")
+                        .unwrap();
+                tools.push(continuation);
+            }
+            let object = descriptor
+                .as_object_mut()
+                .expect("query descriptor is an object");
+            let description = object
+                .get("description")
+                .and_then(Value::as_str)
+                .expect("query description")
+                .to_owned();
+            let note = "MCP results and profile page diagnostics; use query_code_diagnostics to continue. Explain is planning-only, with no diagnostic inventory.";
+            let updated = if description.contains(" Example: ") {
+                description.replacen(" Example: ", &format!(" {note} Example: "), 1)
+            } else {
+                format!("{description} {note}")
+            };
+            object.insert("description".to_owned(), Value::String(updated));
+            object.insert(
+                "outputSchema".to_owned(),
+                crate::output_schemas::mcp_query_output_schema_for("query_code").unwrap(),
+            );
+        }
+        tools.push(descriptor);
+    }
+    tools
+}
+
 /// Bifrost's `ServerHandler`. One instance serves one stdio connection.
 pub struct BifrostMcpHandler {
     service: Arc<SearchToolsService>,
+    diagnostic_registries: crate::diagnostic_paging::DiagnosticRegistries,
     named_workspaces: Option<Arc<NamedWorkspaceRouter>>,
     instructions: String,
     build_identity: String,
@@ -1108,9 +1267,10 @@ impl BifrostMcpHandler {
         // Converting the registry's hand-written descriptors into the SDK's
         // `Tool` here turns a malformed descriptor into a startup error naming
         // the offender, instead of wire garbage a client has to diagnose.
+        let host_descriptors = mcp_tool_descriptors(&spec.tool_descriptors);
         let descriptors = match &named_workspaces {
-            Some(router) => named_workspace_descriptors(&spec.tool_descriptors, router)?,
-            None => spec.tool_descriptors.clone(),
+            Some(router) => named_workspace_descriptors(&host_descriptors, router)?,
+            None => host_descriptors,
         };
         let tools = descriptors
             .iter()
@@ -1125,6 +1285,12 @@ impl BifrostMcpHandler {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut tool_names = spec.tool_names.clone();
+        tool_names.extend(descriptors.iter().filter_map(|descriptor| {
+            descriptor
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }));
         if named_workspaces.is_some() {
             tool_names.remove("activate_workspace");
             tool_names.remove("get_active_workspace");
@@ -1132,6 +1298,7 @@ impl BifrostMcpHandler {
 
         Ok(Self {
             service,
+            diagnostic_registries: Default::default(),
             instructions: named_workspaces.as_ref().map_or_else(
                 || Ok(spec.instructions.clone()),
                 |router| router.instructions(&spec.instructions),
@@ -1664,9 +1831,17 @@ impl BifrostMcpHandler {
             self.revoke_client_roots(binding, state)?;
         }
 
-        self.reconcile_codex_sandbox_workspace(binding, state, meta)?;
+        if let Err(mut error) = self.reconcile_codex_sandbox_workspace(binding, state, meta) {
+            if name == "query_code_diagnostics" && state.binding == WorkspaceBinding::Unbound {
+                error.data = Some(json!({"reason":"revoked_cursor"}));
+            }
+            return Err(error);
+        }
 
         if state.binding == WorkspaceBinding::Unbound {
+            if name == "query_code_diagnostics" {
+                return Err(diagnostic_cursor_revoked());
+            }
             if self.service.workspace_binding_capacity_exhausted() {
                 return Err(map_service_failure(
                     self.service.workspace_activation_not_ready(),
@@ -1691,9 +1866,13 @@ impl BifrostMcpHandler {
             }
         }
 
-        let arguments = match normalize_tool_arguments(name, arguments, &workspace_root) {
-            Ok(arguments) => arguments,
-            Err(message) => return Ok(PreparedToolCall::Reply(tool_error_result(message))),
+        let arguments = if name == "query_code" {
+            arguments
+        } else {
+            match normalize_tool_arguments(name, arguments, &workspace_root) {
+                Ok(arguments) => arguments,
+                Err(message) => return Ok(PreparedToolCall::Reply(tool_error_result(message))),
+            }
         };
         let run_policy_preflight = if name == "run_policy" {
             match self.service.preflight_run_policy(&arguments) {
@@ -1743,10 +1922,14 @@ impl BifrostMcpHandler {
         let root = service
             .active_workspace_root()
             .ok_or_else(unbound_workspace_error)?;
-        let arguments = match normalize_tool_arguments(name, arguments, &root) {
-            Ok(arguments) => arguments,
-            Err(message) => {
-                return Ok((service, PreparedToolCall::Reply(tool_error_result(message))));
+        let arguments = if name == "query_code" {
+            arguments
+        } else {
+            match normalize_tool_arguments(name, arguments, &root) {
+                Ok(arguments) => arguments,
+                Err(message) => {
+                    return Ok((service, PreparedToolCall::Reply(tool_error_result(message))));
+                }
             }
         };
         let run_policy_preflight = if name == "run_policy" {
@@ -1881,6 +2064,7 @@ impl BifrostMcpHandler {
         let _execution_phase = bifrost_cancellation.enter_phase(format!("executing {name}"));
 
         let request_cancelled = mcp_cancellation.clone();
+        let presentation_client_cancellation = mcp_cancellation.clone();
         let bridge_token = bifrost_cancellation.clone();
         let request_finished = McpCancellationToken::new();
         let bridge_guard = request_finished.clone().drop_guard();
@@ -1899,56 +2083,206 @@ impl BifrostMcpHandler {
         let execution_name = name.clone();
         let execution_cancellation = bifrost_cancellation.clone();
         let execution_service = Arc::clone(&service);
+        let presentation_scope = workspace_scope.unwrap_or(WorkspaceRequestScope {
+            workspace_id: 0,
+            generation: service.workspace_generation(),
+        });
+        let diagnostic_registry = if name == "query_code_diagnostics" {
+            let cursor = arguments
+                .get("cursor")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            self.diagnostic_registries.cursor(
+                presentation_scope.workspace_id,
+                service.retention_budget(),
+                cursor,
+            )
+        } else {
+            self.diagnostic_registries
+                .workspace(presentation_scope.workspace_id, service.retention_budget())
+        };
+        let workspace_name = self.named_workspaces.as_ref().map(|router| {
+            router
+                .entries
+                .iter()
+                .find(|entry| entry.id == presentation_scope.workspace_id)
+                .expect("named workspace scope has a configured name")
+                .name
+                .clone()
+        });
+        // A panic is returned, not unwound: this task is detached when the
+        // request is cancelled or times out, and an unwind would then never
+        // reach a caller. The catch covers the whole body, guards and profiling
+        // scopes included: a panic in one of their drops must not escape it.
+        // Once query execution returns a result, its presentation must finish
+        // even if the request deadline fires: it may be a useful partial answer.
+        let (presentation_started_tx, mut presentation_started_rx) =
+            tokio::sync::watch::channel(None);
+        let handoff = Arc::new(PresentationHandoff::default());
+        let worker_handoff = Arc::clone(&handoff);
         let mut output = tokio::task::spawn_blocking(move || {
-            // Keep both the analyzer slot and the revocation registration until
-            // cooperative cancellation has actually unwound the blocking work.
-            // A timed-out client call must not free capacity for another scan
-            // while its original scan is still consuming CPU.
-            let _permit = permit;
-            let _in_flight = in_flight;
-            let _bridge_guard = bridge_guard;
-            let _execution_scope = profiling::scope(execution_label);
-            // Per-statement request histograms (BIFROST_SQL_PROFILE); the
-            // request-local table is written beside the SQL profile file.
-            let _sql_scope =
-                brokk_bifrost_analysis::cache_db::sql_profile::request_scope(&execution_name);
-            // The reader seam's per-request boundary (BIFROST_SEAM_PROFILE).
-            // It is a no-op unless that variable names an output file.
-            let _seam_scope = brokk_bifrost_analysis::seam_profile::request_scope(&execution_name);
-            // The reference-seed repetition boundary (BIFROST_SEED_KEY_PROFILE),
-            // a no-op on the same terms.
-            let _seed_key_scope =
-                brokk_bifrost_analysis::seed_key_profile::call_scope(&execution_name);
-            let _cold_execution_scope =
-                cold_workspace.then(|| profiling::scope("mcp_cold.first_tool_execution"));
-            let output = execution_service.call_tool_output_with_transport_timings_and_preflight(
-                &execution_name,
-                arguments,
-                render_options,
-                Some(&execution_cancellation),
-                transport_timings,
-                suppression_preflight,
-            )?;
-            let output = if execution_name == "get_summaries" {
-                fit_get_summaries_output_to_budget(
-                    execution_service.as_ref(),
-                    output,
-                    render_options,
-                )?
-            } else {
-                output
-            };
-            // run_policy reports carry a hash of the request id so a policy
-            // report in a log can be tied back to the call that produced it
-            // without the raw id, which is client-controlled, ever being
-            // logged. Shared with the fallback host so both emit the same
-            // value for the same wire id.
-            Ok::<_, crate::SearchToolsServiceError>(if execution_name == "run_policy" {
-                attach_run_policy_correlation(output, request_correlation_id.as_deref())
-            } else {
-                output
+            crate::panic_retirement::catch_blocking("MCP tool execution", move || {
+                // Keep both the analyzer slot and the revocation registration until
+                // cooperative cancellation has actually unwound the blocking work.
+                // A timed-out client call must not free capacity for another scan
+                // while its original scan is still consuming CPU.
+                let _permit = permit;
+                let _in_flight = in_flight;
+                let _bridge_guard = bridge_guard;
+                let _execution_scope = profiling::scope(execution_label);
+                // Per-statement request histograms (BIFROST_SQL_PROFILE); the
+                // request-local table is written beside the SQL profile file.
+                let _sql_scope =
+                    brokk_bifrost_analysis::cache_db::sql_profile::request_scope(&execution_name);
+                // The reader seam's per-request boundary (BIFROST_SEAM_PROFILE).
+                // It is a no-op unless that variable names an output file.
+                let _seam_scope =
+                    brokk_bifrost_analysis::seam_profile::request_scope(&execution_name);
+                // The reference-seed repetition boundary (BIFROST_SEED_KEY_PROFILE),
+                // a no-op on the same terms.
+                let _seed_key_scope =
+                    brokk_bifrost_analysis::seed_key_profile::call_scope(&execution_name);
+                let _cold_execution_scope =
+                    cold_workspace.then(|| profiling::scope("mcp_cold.first_tool_execution"));
+                {
+                    if execution_name == "query_code_diagnostics" {
+                        let outcome = (|| {
+                            let parsed: DiagnosticContinuationArgs =
+                                serde_json::from_value(arguments).map_err(|error| {
+                                    ErrorData::invalid_params(
+                                        format!(
+                                            "invalid diagnostic continuation arguments: {error}"
+                                        ),
+                                        Some(json!({"reason":"malformed_cursor"})),
+                                    )
+                                })?;
+                            let cursor = &parsed.cursor;
+                            let page = diagnostic_registry
+                                .get_cancellable(
+                                    cursor,
+                                    presentation_scope.workspace_id,
+                                    presentation_scope.generation,
+                                    &|| execution_cancellation.is_cancelled(),
+                                )
+                                .map_err(|error| {
+                                    if error == crate::diagnostic_paging::CursorError::Cancelled {
+                                        ErrorData::internal_error(
+                                            "the tool call was cancelled",
+                                            None,
+                                        )
+                                    } else {
+                                        ErrorData::invalid_params(
+                                            "diagnostic cursor is invalid or unavailable",
+                                            Some(json!({"reason":error.label()})),
+                                        )
+                                    }
+                                })?;
+                            if execution_cancellation.is_cancelled() {
+                                return Err(ErrorData::internal_error(
+                                    "the tool call was cancelled",
+                                    None,
+                                ));
+                            }
+                            let structured = serde_json::to_value(page)
+                                .expect("diagnostic page is serializable");
+                            if execution_cancellation.is_cancelled() {
+                                return Err(ErrorData::internal_error(
+                                    "the tool call was cancelled",
+                                    None,
+                                ));
+                            }
+                            let text =
+                                render_diagnostic_page(&structured, &execution_cancellation)?;
+                            if execution_cancellation.is_cancelled() {
+                                return Err(ErrorData::internal_error(
+                                    "the tool call was cancelled",
+                                    None,
+                                ));
+                            }
+                            Ok(crate::ToolOutput::Structured {
+                                structured,
+                                rendered_text: Some(text),
+                            })
+                        })();
+                        return Ok::<_, crate::SearchToolsServiceError>(outcome);
+                    }
+                    let full_detail = std::cell::Cell::new(false);
+                    let output = execution_service.call_tool_output_with_detail(
+                        &execution_name,
+                        arguments,
+                        render_options,
+                        Some(&execution_cancellation),
+                        transport_timings,
+                        suppression_preflight,
+                        &full_detail,
+                    )?;
+                    if execution_name == "query_code"
+                        && let crate::ToolOutput::QueryResponse(response) = &output
+                    {
+                        if !worker_handoff.claim_presentation() {
+                            return Ok(Err(ErrorData::internal_error(
+                                "the tool call was cancelled",
+                                None,
+                            )));
+                        }
+                        presentation_started_tx.send_replace(Some(QueryExecutionOutcome::capture(
+                            response,
+                            &execution_cancellation,
+                        )));
+                    }
+                    let output = if execution_name == "get_summaries" {
+                        fit_get_summaries_output_to_budget(
+                            execution_service.as_ref(),
+                            output,
+                            render_options,
+                        )?
+                    } else {
+                        output
+                    };
+                    let output = match output {
+                        crate::ToolOutput::QueryResponse(response)
+                            if execution_name == "query_code" =>
+                        {
+                            let (structured, text) =
+                                match crate::diagnostic_paging::response::present(
+                                    &response,
+                                    &diagnostic_registry,
+                                    presentation_scope.workspace_id,
+                                    presentation_scope.generation,
+                                    workspace_name.as_deref(),
+                                    full_detail.get(),
+                                    &|| presentation_client_cancellation.is_cancelled(),
+                                ) {
+                                    Ok(output) => output,
+                                    Err(_) => {
+                                        return Ok(Err(ErrorData::internal_error(
+                                            "the tool call was cancelled",
+                                            None,
+                                        )));
+                                    }
+                                };
+                            crate::ToolOutput::Structured {
+                                structured,
+                                rendered_text: Some(text),
+                            }
+                        }
+                        output => output,
+                    };
+                    // run_policy reports carry a hash of the request id so a policy
+                    // report in a log can be tied back to the call that produced it
+                    // without the raw id, which is client-controlled, ever being
+                    // logged. Shared with the fallback host so both emit the same
+                    // value for the same wire id.
+                    Ok::<_, crate::SearchToolsServiceError>(Ok(if execution_name == "run_policy" {
+                        attach_run_policy_correlation(output, request_correlation_id.as_deref())
+                    } else {
+                        output
+                    }))
+                }
             })
         });
+        let mut presenting_query_result = false;
+        let mut watch_presentation = name == "query_code";
         let mut build_ticks = tokio::time::interval(Duration::from_millis(100));
         build_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let output = loop {
@@ -1981,13 +2315,24 @@ impl BifrostMcpHandler {
                     progress.unwrap().workspace_tick(&service).await;
                 }
                 output = &mut output => {
-                    if let Some(progress) = progress { progress.workspace(&service, if bifrost_cancellation.is_cancelled() { Some(RequestOutcome::Cancelled) }
-                        else if matches!(&output, Err(_) | Ok(Err(_))) { Some(RequestOutcome::Failed) }
-                        else { None }).await; }
-                    break output.map_err(|error| {
-                    ErrorData::internal_error(format!("MCP tool execution panicked: {error}"), None)
-                })?;
+                    if let Some(progress) = progress {
+                        let failed = matches!(&output, Err(_) | Ok(Err(_)) | Ok(Ok(Err(_))) | Ok(Ok(Ok(Err(_)))));
+                        let captured = *presentation_started_rx.borrow();
+                        let status = captured.map_or_else(
+                            || if bifrost_cancellation.is_cancelled() { Some(RequestOutcome::Cancelled) } else if failed { Some(RequestOutcome::Failed) } else { None },
+                            |outcome| outcome.progress_status(failed),
+                        );
+                        progress.workspace(&service, status).await;
+                    }
+                    break crate::panic_retirement::awaited("MCP tool execution", output)?;
                 },
+                changed = presentation_started_rx.changed(), if watch_presentation && !presenting_query_result => {
+                    if changed.is_ok() {
+                        presenting_query_result = presentation_started_rx.borrow_and_update().is_some();
+                    } else {
+                        watch_presentation = false;
+                    }
+                }
                 () = async {
                     match request_budget {
                         Some(request_budget) => tokio::time::sleep_until(
@@ -1996,7 +2341,13 @@ impl BifrostMcpHandler {
                         .await,
                         None => std::future::pending().await,
                     }
-                } => {
+                }, if !presenting_query_result => {
+                    // Only one side can claim the response. If the worker won,
+                    // wait for presentation even when its watch update is pending.
+                    if name == "query_code" && !handoff.abandon() {
+                        presenting_query_result = true;
+                        continue;
+                    }
                     bifrost_cancellation.cancel();
                     // The truthful last phase for this request: its analyzer
                     // work is now cooperatively cancelling. Sent before the
@@ -2018,6 +2369,9 @@ impl BifrostMcpHandler {
         // computed against a scope the client has since revoked would leak the
         // old workspace, so the result is discarded in favor of a retry hint.
         if workspace_scope.is_some_and(|scope| scope.generation != service.workspace_generation()) {
+            if name == "query_code_diagnostics" {
+                return Err(diagnostic_cursor_revoked());
+            }
             return Err(ErrorData::resource_not_found(
                 "workspace changed while the tool call was running; retry the request",
                 None,
@@ -2025,7 +2379,18 @@ impl BifrostMcpHandler {
         }
 
         match output {
-            Ok(output) => Ok(tool_success_result(output)),
+            Ok(Ok(output)) => Ok(tool_success_result(output)),
+            Ok(Err(error)) if bifrost_cancellation.is_timed_out() => {
+                let phase = bifrost_cancellation
+                    .deadline_phase()
+                    .expect("the request entered execution");
+                Ok(deadline_result(
+                    IncompleteStage::Execution,
+                    &phase,
+                    Some(error.message.as_ref()),
+                ))
+            }
+            Ok(Err(error)) => Err(error),
             // The worker can observe its deadline and return before the host
             // timer wins the select. Only a recorded token timeout projects
             // that failure; a late internal error alone is still an error.
@@ -2042,7 +2407,10 @@ impl BifrostMcpHandler {
                     Some(&error.message),
                 ))
             }
-            Err(error) if error.code == SearchToolsServiceErrorCode::UnknownTool => {
+            Err(error)
+                if error.code == SearchToolsServiceErrorCode::UnknownTool
+                    || error.query_path_normalization =>
+            {
                 Ok(tool_error_result(error.message))
             }
             Err(error) => Err(map_service_failure(error)),
@@ -2081,6 +2449,9 @@ impl BifrostMcpHandler {
         }
 
         let ttl = mcp_task_ttl();
+        let created_at = Instant::now();
+        let deadline = created_at + ttl;
+        let handle_ttl = ttl.saturating_add(TASK_PUBLISH_GRACE);
         let service = Arc::clone(&self.service);
         let analyzer_pool = Arc::clone(&self.analyzer_pool);
         let in_flight = Arc::clone(&self.in_flight);
@@ -2090,7 +2461,7 @@ impl BifrostMcpHandler {
         let task_name = name.clone();
         let task = self.task_manager.spawn(
             TaskOptions::new()
-                .with_ttl_ms(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX))
+                .with_ttl_ms(u64::try_from(handle_ttl.as_millis()).unwrap_or(u64::MAX))
                 .with_poll_interval_ms(TASK_POLL_INTERVAL_MS)
                 .with_status_message(format!("{name}: created")),
             move |task_context| {
@@ -2104,6 +2475,7 @@ impl BifrostMcpHandler {
                     suppression_preflight,
                     workspace_scope,
                     ttl,
+                    deadline,
                     request_correlation_id,
                     task_context,
                     progress,
@@ -2111,7 +2483,7 @@ impl BifrostMcpHandler {
             },
         );
         self.task_scopes
-            .record(task.task_id.clone(), workspace_scope, ttl);
+            .record(task.task_id.clone(), workspace_scope, handle_ttl);
         eprintln!(
             "bifrost: created MCP task tool={name} task_id={}",
             escape_terminal_text(&task.task_id)
@@ -2125,12 +2497,16 @@ impl BifrostMcpHandler {
     /// The scope map records the workspace generation each task was created
     /// under; a differing current generation means the client rebound or
     /// revoked its workspace, and the handle must never carry results across
-    /// that boundary. An unknown handle falls through so rmcp's manager can
-    /// answer with its own unknown-task error, which leaks nothing about
-    /// whether the id ever existed here.
+    /// that boundary. A handle without a record fails closed with the same
+    /// unknown-task error rmcp's manager gives for an id it never issued, so
+    /// the answer leaks nothing about whether the id ever existed here. Every
+    /// issued handle is recorded before it is returned to the client.
     fn check_task_authorization(&self, task_id: &str) -> Result<(), ErrorData> {
         let Some(scope) = self.task_scopes.lookup(task_id) else {
-            return Ok(());
+            return Err(ErrorData::invalid_params(
+                format!("unknown task: {task_id}"),
+                None,
+            ));
         };
         if scope.generation != self.service.workspace_generation() {
             // Stop the underlying work before refusing. A handle that is
@@ -2273,8 +2649,7 @@ async fn await_analyzer_admission(
 /// workspace-generation re-checks -- under task-mode bounds.
 ///
 /// The TTL is the deadline: the Bifrost cancellation token expires at
-/// `created + ttl`, the same moment rmcp's manager would mark an unfinished
-/// task `failed`, so the analyzer actually stops when the handle dies.
+/// `created + ttl`; rmcp gets an extra second to record the terminal result.
 /// `tasks/cancel` is bridged into the same token, and the in-flight
 /// registration means a workspace rebind cancels this work exactly as it
 /// cancels a synchronous call's. Guards move into the blocking closure so
@@ -2291,6 +2666,7 @@ async fn run_tool_as_task(
     suppression_preflight: Option<PreparedRunPolicyPreflight>,
     workspace_scope: WorkspaceRequestScope,
     ttl: Duration,
+    deadline: Instant,
     request_correlation_id: Option<String>,
     task_context: TaskContext,
     mut progress: Option<ProgressReporter>,
@@ -2308,13 +2684,15 @@ async fn run_tool_as_task(
         suppression_preflight,
         workspace_scope,
         ttl,
+        deadline,
         request_correlation_id,
         task_context,
         &progress,
     )
     .await;
-    // The terminal task result must not overtake a progress notification the
-    // task already queued for this transport.
+    // The terminal result must not overtake queued progress. Progress and
+    // tasks/get replies share the stdio transport, so a stalled progress send
+    // also means the client is not reading replies.
     if let Some(progress) = &progress {
         progress.finish().await;
     }
@@ -2332,12 +2710,16 @@ async fn run_tool_as_task_inner(
     suppression_preflight: Option<PreparedRunPolicyPreflight>,
     workspace_scope: WorkspaceRequestScope,
     ttl: Duration,
+    deadline: Instant,
     request_correlation_id: Option<String>,
     task_context: TaskContext,
     progress: &Option<ProgressReporter>,
 ) -> Result<CallToolResult, TaskExit> {
-    let deadline = Instant::now() + ttl;
-    let cancellation = crate::CancellationToken::default().with_deadline(deadline);
+    // Tasks skip the synchronous query_code presentation (diagnostic paging
+    // and compact provenance), so only non-query tools may run here.
+    assert!(task_eligible_tool(&name), "{name} is not task-eligible");
+    let explicit_cancellation = crate::CancellationToken::default();
+    let cancellation = explicit_cancellation.clone().with_deadline(deadline);
 
     // tasks/cancel flows into both cancellation domains: the async token
     // unparks admission waits, the Bifrost token stops the analyzer.
@@ -2364,35 +2746,72 @@ async fn run_tool_as_task_inner(
 
     task_context.set_status_message(format!("{name}: waiting for workspace readiness"));
     let readiness_service = Arc::clone(&service);
-    let readiness_cancellation = cancellation.clone();
+    let readiness_cancellation = explicit_cancellation;
     let mut readiness = tokio::task::spawn_blocking(move || {
-        readiness_service
-            .wait_workspace_ready_until(&|| readiness_cancellation.is_cancelled(), Some(deadline))
+        crate::panic_retirement::catch_blocking("task readiness wait", || {
+            readiness_service.wait_workspace_ready_until(
+                &|| readiness_cancellation.is_cancelled(),
+                Some(deadline),
+            )
+        })
     });
     let mut build_ticks = tokio::time::interval(Duration::from_millis(100));
     build_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let ready = loop {
         tokio::select! {
-            result = &mut readiness => break result.map_err(|error| {
-                TaskExit::Error(ErrorData::internal_error(format!("task readiness wait panicked: {error}"), None))
-            })?,
+            result = &mut readiness => break crate::panic_retirement::awaited_in_task(
+                "task readiness wait",
+                result,
+            )
+            .map_err(TaskExit::Error)?,
             _ = build_ticks.tick(), if progress.is_some() => {
                 progress.as_ref().unwrap().workspace_tick(&service).await;
             }
         }
     };
-    if let Some(progress) = progress {
-        progress
-            .workspace(
-                &service,
-                ready
-                    .as_ref()
-                    .err()
-                    .map(|_| RequestOutcome::after_error(cancellation.is_cancelled())),
-            )
-            .await;
+    enum ReadinessOutcome {
+        Cancelled,
+        Revoked,
+        Ready,
+        NotReady,
+        Failed(crate::SearchToolsServiceError),
     }
-    ready.map_err(|error| task_exit(&task_context, map_service_failure(error)))?;
+    let outcome = if task_context.is_cancel_requested() {
+        ReadinessOutcome::Cancelled
+    } else if service.workspace_generation() != workspace_scope.generation {
+        ReadinessOutcome::Revoked
+    } else {
+        match ready {
+            Ok(()) => ReadinessOutcome::Ready,
+            Err(error) if error.code == SearchToolsServiceErrorCode::DeadlineExceeded => {
+                ReadinessOutcome::NotReady
+            }
+            Err(error) => ReadinessOutcome::Failed(error),
+        }
+    };
+    if let Some(progress) = progress {
+        let status = match &outcome {
+            ReadinessOutcome::Ready | ReadinessOutcome::NotReady => None,
+            ReadinessOutcome::Cancelled => Some(RequestOutcome::Cancelled),
+            ReadinessOutcome::Revoked | ReadinessOutcome::Failed(_) => Some(RequestOutcome::Failed),
+        };
+        progress.workspace(&service, status).await;
+    }
+    match outcome {
+        ReadinessOutcome::Ready => {}
+        ReadinessOutcome::NotReady => {
+            let phase = service
+                .workspace_build_progress(service.workspace_generation())
+                .and_then(|snapshot| snapshot.phase)
+                .unwrap_or_else(|| "preparing workspace analyzer".to_owned());
+            return Ok(workspace_not_ready_result(&phase, false));
+        }
+        ReadinessOutcome::Cancelled => return Err(TaskExit::Cancelled),
+        ReadinessOutcome::Revoked => return Err(TaskExit::Error(workspace_revoked_error())),
+        ReadinessOutcome::Failed(error) => {
+            return Err(task_exit(&task_context, map_service_failure(error)));
+        }
+    }
 
     task_context.set_status_message(format!("{name}: waiting for analyzer admission"));
     let admission = tokio::time::timeout(
@@ -2429,30 +2848,39 @@ async fn run_tool_as_task_inner(
     let execution_service = Arc::clone(&service);
     let execution_cancellation = cancellation.clone();
     let execution_name = name.clone();
+    // The TTL branch below drops this handle while the work keeps running, so
+    // a panic is returned, not unwound, and the catch covers the whole body:
+    // see `catch_blocking`.
     let mut output = tokio::task::spawn_blocking(move || {
-        // Held until cooperative cancellation has actually unwound the
-        // blocking work: the analyzer slot, the revocation registration, and
-        // the cancel bridge must not disappear while the scan still runs.
-        let _permit = permit;
-        let _in_flight = in_flight_guard;
-        let _finished_guard = finished_guard;
-        let _sql_scope =
-            brokk_bifrost_analysis::cache_db::sql_profile::request_scope(&execution_name);
-        // The reader seam's per-request boundary, as in `execute_tool`.
-        let _seam_scope = brokk_bifrost_analysis::seam_profile::request_scope(&execution_name);
-        let _seed_key_scope = brokk_bifrost_analysis::seed_key_profile::call_scope(&execution_name);
-        let output = execution_service.call_tool_output_with_transport_timings_and_preflight(
-            &execution_name,
-            arguments,
-            render_options,
-            Some(&execution_cancellation),
-            TransportTimings::default(),
-            suppression_preflight,
-        )?;
-        Ok::<_, crate::SearchToolsServiceError>(if execution_name == "run_policy" {
-            attach_run_policy_correlation(output, request_correlation_id.as_deref())
-        } else {
-            output
+        crate::panic_retirement::catch_blocking("MCP task execution", move || {
+            // Held until cooperative cancellation has actually unwound the
+            // blocking work: the analyzer slot, the revocation registration, and
+            // the cancel bridge must not disappear while the scan still runs.
+            let _permit = permit;
+            let _in_flight = in_flight_guard;
+            let _finished_guard = finished_guard;
+            let _sql_scope =
+                brokk_bifrost_analysis::cache_db::sql_profile::request_scope(&execution_name);
+            // The reader seam's per-request boundary, as in `execute_tool`.
+            let _seam_scope = brokk_bifrost_analysis::seam_profile::request_scope(&execution_name);
+            let _seed_key_scope =
+                brokk_bifrost_analysis::seed_key_profile::call_scope(&execution_name);
+            {
+                let output = execution_service
+                    .call_tool_output_with_transport_timings_and_preflight(
+                        &execution_name,
+                        arguments,
+                        render_options,
+                        Some(&execution_cancellation),
+                        TransportTimings::default(),
+                        suppression_preflight,
+                    )?;
+                Ok::<_, crate::SearchToolsServiceError>(if execution_name == "run_policy" {
+                    attach_run_policy_correlation(output, request_correlation_id.as_deref())
+                } else {
+                    output
+                })
+            }
         })
     });
     let output = tokio::select! {
@@ -2471,12 +2899,10 @@ async fn run_tool_as_task_inner(
                 ),
             ));
         },
-        output = &mut output => output.map_err(|error| {
-            TaskExit::Error(ErrorData::internal_error(
-                format!("MCP task execution panicked: {error}"),
-                None,
-            ))
-        })?,
+        output = &mut output => {
+            crate::panic_retirement::awaited_in_task("MCP task execution", output)
+                .map_err(TaskExit::Error)?
+        },
     };
 
     // The result must never leak a scope the client revoked mid-run.
@@ -2486,7 +2912,10 @@ async fn run_tool_as_task_inner(
 
     match output {
         Ok(output) => Ok(tool_success_result(output)),
-        Err(error) if error.code == SearchToolsServiceErrorCode::UnknownTool => {
+        Err(error)
+            if error.code == SearchToolsServiceErrorCode::UnknownTool
+                || error.query_path_normalization =>
+        {
             Ok(tool_error_result(error.message))
         }
         Err(error) => Err(task_exit(&task_context, map_service_failure(error))),
@@ -2615,13 +3044,71 @@ fn incomplete_result(
     result
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiagnosticContinuationArgs {
+    cursor: String,
+}
+
+fn render_diagnostic_page(
+    value: &Value,
+    cancellation: &crate::CancellationToken,
+) -> Result<String, ErrorData> {
+    struct CancellableWriter<'a> {
+        bytes: Vec<u8>,
+        cancellation: &'a crate::CancellationToken,
+    }
+    impl std::io::Write for CancellableWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            for chunk in bytes.chunks(16 * 1024) {
+                if self.cancellation.is_cancelled() {
+                    return Err(std::io::Error::other("diagnostic page cancelled"));
+                }
+                self.bytes.extend_from_slice(chunk);
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = CancellableWriter {
+        bytes: Vec::new(),
+        cancellation,
+    };
+    if let Err(error) = serde_json::to_writer(&mut writer as &mut dyn std::io::Write, value) {
+        if cancellation.is_cancelled() {
+            return Err(ErrorData::internal_error(
+                "the tool call was cancelled",
+                None,
+            ));
+        }
+        panic!("diagnostic page serialization failed: {error}");
+    }
+    Ok(String::from_utf8(writer.bytes).expect("JSON is UTF-8"))
+}
+
+fn diagnostic_cursor_revoked() -> ErrorData {
+    ErrorData::invalid_params(
+        "diagnostic cursor workspace was revoked",
+        Some(json!({"reason":"revoked_cursor"})),
+    )
+}
+
 fn unbound_workspace_error() -> ErrorData {
     ErrorData::internal_error(UNBOUND_WORKSPACE_MESSAGE, None)
 }
 
 pub(crate) fn map_service_failure(error: crate::SearchToolsServiceError) -> ErrorData {
     let incomplete = error.workspace_incomplete;
+    let retryable_refusal = error.code == SearchToolsServiceErrorCode::SnapshotInstallRefused
+        && error.retryable_stale_generation;
     let mut mapped = map_service_error(error.code, error.message);
+    if retryable_refusal {
+        // Only a refusal the bounded retry could not clear: other refusals
+        // (a pending-candidate cause, a cleared manual retry) stay untagged.
+        mapped.data = Some(json!({"kind": "snapshot_install_refused", "retryable": true}));
+    }
     if let Some(incomplete) = incomplete {
         mapped.data = Some(json!({"io.bifrost/workspace-incomplete": incomplete}));
     }
@@ -2975,18 +3462,20 @@ impl ServerHandler for BifrostMcpHandler {
         if name == "__bifrost_retention_census" {
             let arguments = request.arguments.map_or_else(|| json!({}), Value::Object);
             let service = Arc::clone(&self.service);
-            let output = tokio::task::spawn_blocking(move || {
-                service.call_tool_output_with_cancellation(
-                    "__bifrost_retention_census",
-                    arguments,
-                    RenderOptions::default(),
-                    None,
-                )
-            })
-            .await
-            .map_err(|error| {
-                ErrorData::internal_error(format!("retention census panicked: {error}"), None)
-            })?
+            let output = crate::panic_retirement::awaited(
+                "retention census",
+                tokio::task::spawn_blocking(move || {
+                    crate::panic_retirement::catch_blocking("retention census", || {
+                        service.call_tool_output_with_cancellation(
+                            "__bifrost_retention_census",
+                            arguments,
+                            RenderOptions::default(),
+                            None,
+                        )
+                    })
+                })
+                .await,
+            )?
             .map_err(map_service_failure)?;
             return Ok(tool_success_result(output).into());
         }
@@ -3016,18 +3505,20 @@ impl ServerHandler for BifrostMcpHandler {
             // Two concurrent calls here would otherwise occupy both workers and
             // stop the serve loop from reading the transport at all.
             let service = Arc::clone(&self.service);
-            let output = tokio::task::spawn_blocking(move || {
-                service.call_tool_output_with_cancellation(
-                    "list_policies",
-                    arguments,
-                    RenderOptions::default(),
-                    None,
-                )
-            })
-            .await
-            .map_err(|error| {
-                ErrorData::internal_error(format!("list_policies panicked: {error}"), None)
-            })?
+            let output = crate::panic_retirement::awaited(
+                "list_policies",
+                tokio::task::spawn_blocking(move || {
+                    crate::panic_retirement::catch_blocking("list_policies", || {
+                        service.call_tool_output_with_cancellation(
+                            "list_policies",
+                            arguments,
+                            RenderOptions::default(),
+                            None,
+                        )
+                    })
+                })
+                .await,
+            )?
             .map_err(map_service_failure)?;
             return Ok(tool_success_result(output).into());
         }
@@ -3054,6 +3545,9 @@ impl ServerHandler for BifrostMcpHandler {
             let mut state = self.workspace.lock().await;
             if self.client_roots_binding_is_stale(&state) {
                 self.revoke_client_roots(&self.service.as_ref(), &mut state)?;
+            }
+            if name == "query_code_diagnostics" && state.binding == WorkspaceBinding::Unbound {
+                return Err(ErrorData::invalid_params("diagnostic cursor workspace was revoked", Some(json!({"reason":"revoked_cursor"}))));
             }
             if let Some(input_required) = self
                 .activate_workspace_over_mrtr(&self.service.as_ref(), &mut state, &request, &context)?
@@ -3108,6 +3602,7 @@ impl ServerHandler for BifrostMcpHandler {
         // connection workspace lock while observing service locks.
         let _serial_guard = serial.then_some(state).flatten();
 
+
         let progress = ProgressReporter::from_request(
             &context,
             &service,
@@ -3155,30 +3650,24 @@ impl ServerHandler for BifrostMcpHandler {
         // Observe initial construction without waiting for it. Scheduling and
         // installation contention share the normal request budget; durable
         // workers above retain their blocking preparation path.
-        if !matches!(name.as_str(), "get_active_workspace" | "activate_workspace") {
+        if !matches!(name.as_str(), "get_active_workspace" | "activate_workspace" | "query_code_diagnostics") {
             // Observation can install a finished build under synchronous
             // service locks. Keep that work off the transport runtime.
             let readiness_service = Arc::clone(&service);
             let observation = tokio::task::spawn_blocking(move || {
                 // The request can stop waiting before this shared install
-                // finishes. Report any panic even when nobody awaits the job.
-                crate::panic_report::report_panics("workspace readiness observation", || {
+                // finishes; a panic then still retires a hosted server (see
+                // `catch_blocking`) and is otherwise reported by the awaiter.
+                crate::panic_retirement::catch_blocking("workspace readiness observation", || {
                     readiness_service.observe_or_start_workspace()
-                })
-                .map_err(|panic| {
-                    let message = panic.to_string();
-                    eprintln!("{message}");
-                    ErrorData::internal_error(message, None)
                 })
             });
             let observed = await_workspace_observation(
                 async {
-                    observation.await.map_err(|error| {
-                        ErrorData::internal_error(
-                            format!("workspace readiness observation task failed: {error}"),
-                            None,
-                        )
-                    })?
+                    crate::panic_retirement::awaited(
+                        "workspace readiness observation",
+                        observation.await,
+                    )
                 },
                 request_budget,
                 &context.ct,
@@ -3302,6 +3791,7 @@ impl ServerHandler for BifrostMcpHandler {
             if is_readiness_probe {
                 return Err(map_service_failure(service.workspace_busy("workspace binding changed before observing readiness")));
             }
+            if name == "query_code_diagnostics" { return Err(diagnostic_cursor_revoked()); }
             return Err(ErrorData::resource_not_found(
                 "workspace changed before the tool call could start; retry the request",
                 None,
@@ -3346,6 +3836,13 @@ impl ServerHandler for BifrostMcpHandler {
         // Unlike the previous serial path, another call can now change Codex's
         // per-call grant during that gap. Discard a snapshot whose binding was
         // not the one authorized above, after draining any progress delivery.
+        // A retirement reply owns the process exit and must reach the client
+        // as is; a rebind must not replace it with a retry hint (#15242).
+        if let Err(error) = &response
+            && crate::panic_retirement::is_retirement_error(error)
+        {
+            return Err(error.clone());
+        }
         if is_readiness_probe && workspace_scope.is_some_and(|scope| scope.generation != service.workspace_generation()) {
             return Err(map_service_failure(service.workspace_busy("workspace binding changed while observing readiness")));
         }
@@ -3482,6 +3979,12 @@ fn install_protocol_diagnostics(level: Option<&OsStr>) -> Result<(), String> {
 /// The `--hosted-resident` launch option: this process serves one resident
 /// workspace for the hosted service (#15007). Call it before constructing any
 /// service; `BIFROST_HOSTED_RESIDENT=1` is the environment equivalent.
+///
+/// In this mode a panic during a request retires the process: the request gets
+/// a typed error, then the process exits with code 70 once that reply is
+/// flushed. Other in-flight requests die with it, and the client must restart
+/// the server on exit 70 or end of file. See
+/// [`brokk_bifrost_core::hosted_resident`].
 pub fn enable_hosted_resident() -> Result<(), String> {
     brokk_bifrost_core::hosted_resident::configure(true).map(|_| ())
 }
@@ -3542,15 +4045,41 @@ pub fn run_stdio_server_with_host_activation_context(
     // client-provided workspace.
     let accepts_client_roots = root.is_none();
     let watch_files = stdio_file_watching_enabled()?;
+    // The deferred build thread copies the advertisement when it is spawned,
+    // so the resolved toolset must be known before construction starts it.
+    let advertises_semantic_tools = advertises_semantic_tools(spec);
+    let advertises_resolution_tools = advertises_resolution_tools(spec);
     let service = match (root, watch_files) {
         (Some(root), true) => {
-            SearchToolsService::new_deferred_with_host_activation_context(root, host)?
+            SearchToolsService::new_deferred_with_host_activation_context_and_semantic_tool_advertisement(
+                root,
+                host,
+                advertises_semantic_tools,
+            advertises_resolution_tools,
+            )?
         }
         (Some(root), false) => {
-            SearchToolsService::new_deferred_manual_with_host_activation_context(root, host)?
+            SearchToolsService::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(
+                root,
+                host,
+                advertises_semantic_tools,
+            advertises_resolution_tools,
+            )?
         }
-        (None, true) => SearchToolsService::new_unbound_with_host_activation_context(host),
-        (None, false) => SearchToolsService::new_unbound_manual_with_host_activation_context(host),
+        (None, true) => {
+            SearchToolsService::new_unbound_with_host_activation_context_and_semantic_tool_advertisement(
+                host,
+                advertises_semantic_tools,
+            advertises_resolution_tools,
+            )
+        }
+        (None, false) => {
+            SearchToolsService::new_unbound_manual_with_host_activation_context_and_semantic_tool_advertisement(
+                host,
+                advertises_semantic_tools,
+            advertises_resolution_tools,
+            )
+        }
     };
     let service = match diff_snapshot_object_dir {
         Some(dir) => service.with_diff_snapshot_object_dir(dir),
@@ -3593,7 +4122,13 @@ pub fn run_named_workspace_stdio_server_with_host_activation_context(
     host: Arc<HostActivationContext>,
 ) -> Result<(), String> {
     let watch_files = stdio_file_watching_enabled()?;
-    let router = Arc::new(NamedWorkspaceRouter::new(workspaces, watch_files, host)?);
+    let router = Arc::new(NamedWorkspaceRouter::new(
+        workspaces,
+        watch_files,
+        host,
+        advertises_semantic_tools(spec),
+        advertises_resolution_tools(spec),
+    )?);
     let service = router.primary_service();
     run_stdio_server_impl(
         service,
@@ -3641,6 +4176,12 @@ fn run_stdio_server_impl(
         // tokio's default of 512, each of which fans out onto rayon.
         .max_blocking_threads(ANALYZER_POOL_CAPACITY + RUNTIME_WORKER_THREADS)
         .thread_name("bifrost-mcp")
+        // Every tool call runs on the blocking pool, and policy lowering and
+        // evaluation need the CLI's product stack (#4573). Tokio's 2 MiB
+        // default overflowed there on the Go cross-package `run_policy`
+        // fixture (#17725); this sizes the blocking pool as well as the
+        // workers.
+        .thread_stack_size(brokk_bifrost_runtime::POLICY_HOST_STACK_BYTES)
         .build()
         .map_err(|error| format!("Failed to start the MCP runtime: {error}"))?;
 
@@ -3650,13 +4191,19 @@ fn run_stdio_server_impl(
     // polling bootstrap on the Windows process main stack overflowed on a
     // first task-capable run_policy call (#4488).
     let session = runtime.spawn(async move {
-        let running = handler
-            .serve(RootsOrderedTransport::new(
-                ResponseTimingTransport::new(
-                    rmcp::transport::stdio().into_transport(),
-                    response_timings,
+        // Outermost, so a hosted-resident retirement reply has been written
+        // and flushed by every inner layer before the process exits.
+        let running = crate::panic_retirement::RetireOnPanic(handler)
+            .serve(crate::panic_retirement::RetireAfterReplyTransport::new(
+                RootsOrderedTransport::new(
+                    ResponseTimingTransport::new(
+                        crate::panic_retirement::DropWhileRetiringTransport::new(
+                            rmcp::transport::stdio().into_transport(),
+                        ),
+                        response_timings,
+                    ),
+                    roots_revocations,
                 ),
-                roots_revocations,
             ))
             .await
             .map_err(|error| format!("MCP initialization failed: {error}"))?;
@@ -3722,6 +4269,8 @@ mod named_workspace_tests {
             entries,
             watch_files: false,
             host_activation: HostActivationContext::library_none(),
+            advertises_semantic_tools: true,
+            advertises_resolution_tools: true,
         }
     }
 
@@ -3745,6 +4294,8 @@ mod named_workspace_tests {
                 )],
                 false,
                 HostActivationContext::library_none(),
+                false,
+                false,
             )
             .expect("named router"),
         );
@@ -3829,6 +4380,70 @@ mod named_workspace_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13950: paging discovery belongs to MCP, not native Python tools"
+    )]
+    fn native_and_mcp_query_descriptors_match_their_execution_surfaces() {
+        let native = crate::mcp_registry::resolve_server_spec_for_render_options(
+            "extended",
+            McpRenderOptions::default(),
+        )
+        .unwrap();
+        let query = native
+            .tool_descriptors
+            .iter()
+            .find(|item| item["name"] == "query_code")
+            .unwrap();
+        assert!(query.get("outputSchema").is_none());
+        assert!(
+            !query["description"]
+                .as_str()
+                .unwrap()
+                .contains("query_code_diagnostics")
+        );
+        assert!(
+            !native
+                .tool_descriptors
+                .iter()
+                .any(|item| item["name"] == "query_code_diagnostics")
+        );
+        let service = Arc::new(SearchToolsService::new_unbound_manual());
+        let host = BifrostMcpHandler::new(
+            service,
+            None,
+            McpRenderOptions::default(),
+            &native,
+            "test",
+            true,
+            Arc::new(RootsRevocations::default()),
+            Arc::new(OutboundResponseTimings::default()),
+        )
+        .unwrap();
+        let tools = serde_json::to_value(&host.tools).unwrap();
+        let query = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == "query_code")
+            .unwrap();
+        assert!(query.get("outputSchema").is_some());
+        assert!(
+            query["description"]
+                .as_str()
+                .unwrap()
+                .contains("query_code_diagnostics")
+        );
+        let continuation = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == "query_code_diagnostics")
+            .unwrap();
+        assert!(continuation.get("outputSchema").is_some());
+        assert!(host.tool_names.contains("query_code_diagnostics"));
+    }
+
+    #[test]
     fn named_tool_schemas_require_a_configured_workspace() {
         let descriptors = crate::mcp_core::symbol_tool_descriptors(true);
         let routed =
@@ -3840,6 +4455,20 @@ mod named_workspace_tests {
         assert_eq!(search["inputSchema"]["required"][0], "workspace");
         assert_eq!(
             search["inputSchema"]["properties"]["workspace"]["enum"],
+            json!(["api", "ui"])
+        );
+        let extended = mcp_tool_descriptors(&crate::mcp_extended::extended_tool_descriptors());
+        let routed = named_workspace_descriptors(&extended, &schema_router()).unwrap();
+        let continuation = routed
+            .iter()
+            .find(|descriptor| descriptor["name"] == "query_code_diagnostics")
+            .unwrap();
+        assert_eq!(
+            continuation["inputSchema"]["required"],
+            json!(["workspace", "cursor"])
+        );
+        assert_eq!(
+            continuation["inputSchema"]["properties"]["workspace"]["enum"],
             json!(["api", "ui"])
         );
     }
@@ -3870,6 +4499,232 @@ mod analyzer_admission_budget_tests {
     use super::*;
     use crate::mcp_common::{DEFAULT_INTERACTIVE_REQUEST_BUDGET, DEFAULT_POLICY_REQUEST_BUDGET};
     use brokk_bifrost_test_macros::hardwon;
+
+    #[tokio::test]
+    async fn query_code_bad_absolute_path_is_a_tool_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let outside = root.parent().unwrap().join("outside-query-path.rs");
+        let raw = outside.to_string_lossy().into_owned();
+        let service = {
+            let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+            Arc::new(SearchToolsService::new_manual_ephemeral(root.clone()).unwrap())
+        };
+        let spec = crate::mcp_registry::resolve_server_spec("searchtools").unwrap();
+        let handler = BifrostMcpHandler::new(
+            service,
+            None,
+            McpRenderOptions::default(),
+            &spec,
+            "test",
+            false,
+            Arc::new(RootsRevocations::default()),
+            Arc::new(OutboundResponseTimings::default()),
+        )
+        .unwrap();
+        let (server_transport, _client_transport) = tokio::io::duplex(4096);
+        let server = rmcp::service::serve_directly(handler, server_transport, None);
+        let request =
+            serde_json::from_value(json!({"name":"query_code", "arguments":{"where":[raw]}}))
+                .unwrap();
+        let context = RequestContext::new(
+            rmcp::model::NumberOrString::Number(1),
+            server.peer().clone(),
+        );
+        let response = server.service().call_tool(request, context).await.unwrap();
+        let CallToolResponse::Complete(response) = response else {
+            panic!("expected a completed result")
+        };
+        let wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["isError"], true);
+        // The service names its workspace by the normalized root spelling:
+        // on Windows the canonical root is verbatim (`\\?\C:\`), the
+        // workspace root is not.
+        let workspace_root = {
+            use crate::path_normalization::NormalizePath;
+            root.clone().normalize()
+        };
+        assert_eq!(
+            wire["content"][0]["text"],
+            crate::mcp_common::absolute_path_outside_workspace_error(&raw, &workspace_root)
+        );
+        server.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[hardwon("#13950: diagnostic continuation uses normal cancellable admission")]
+    async fn diagnostic_continuation_cancels_while_waiting_for_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = {
+            let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+            Arc::new(SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap())
+        };
+        let spec = crate::mcp_registry::resolve_server_spec("core|extended").unwrap();
+        let handler = BifrostMcpHandler::new(
+            service,
+            None,
+            McpRenderOptions::default(),
+            &spec,
+            "test",
+            false,
+            Arc::new(RootsRevocations::default()),
+            Arc::new(OutboundResponseTimings::default()),
+        )
+        .unwrap();
+        let (server_transport, _client_transport) = tokio::io::duplex(4096);
+        let server = rmcp::service::serve_directly(handler, server_transport, None);
+        let cancellation = McpCancellationToken::new();
+        let mut permits = Vec::new();
+        for _ in 0..ANALYZER_POOL_CAPACITY {
+            match server.service().analyzer_pool.acquire(&cancellation).await {
+                Admission::Granted(permit) => permits.push(permit),
+                _ => panic!("free analyzer slot should be admitted"),
+            }
+        }
+        let request = serde_json::from_value(
+            json!({"name":"query_code_diagnostics", "arguments":{"cursor":"bad"}}),
+        )
+        .unwrap();
+        let context = RequestContext::new(
+            rmcp::model::NumberOrString::Number(1),
+            server.peer().clone(),
+        );
+        context.ct.cancel();
+        let error = server
+            .service()
+            .call_tool(request, context)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            "the tool call was cancelled while waiting for analyzer capacity"
+        );
+        drop(permits);
+        let generation = server.service().service.workspace_generation();
+        let registry = server
+            .service()
+            .diagnostic_registries
+            .workspace(0, server.service().service.retention_budget());
+        let snapshot = crate::diagnostic_paging::Snapshot {
+            records: (0..=crate::diagnostic_paging::PAGE_SIZE)
+                .map(|i| format!("{{\"record\":{i}}}"))
+                .collect(),
+            runs: Vec::new(),
+            completion: "{\"type\":\"incomplete\",\"codes\":[]}".into(),
+            workspace_id: 0,
+            generation,
+        };
+        let cursor = registry
+            .insert(
+                snapshot,
+                crate::diagnostic_paging::PAGE_SIZE,
+                uuid::Uuid::new_v4().simple().to_string(),
+            )
+            .unwrap();
+        let request = serde_json::from_value(
+            json!({"name":"query_code_diagnostics", "arguments":{"cursor":cursor}}),
+        )
+        .unwrap();
+        let context = RequestContext::new(
+            rmcp::model::NumberOrString::Number(2),
+            server.peer().clone(),
+        );
+        let result = server.service().call_tool(request, context).await.unwrap();
+        let CallToolResponse::Complete(result) = result else {
+            panic!("continuation must complete");
+        };
+        let wire = serde_json::to_value(result).unwrap();
+        let structured = &wire["structuredContent"];
+        assert_eq!(
+            structured["diagnostics"],
+            json!([{"record":crate::diagnostic_paging::PAGE_SIZE}])
+        );
+        assert_eq!(structured["diagnostic_inventory"]["status"], "complete");
+        assert_eq!(wire["content"][0]["text"], structured.to_string());
+        let request = serde_json::from_value(
+            json!({"name":"query_code_diagnostics", "arguments":{"cursor":"bad"}}),
+        )
+        .unwrap();
+        let context = RequestContext::new(
+            rmcp::model::NumberOrString::Number(3),
+            server.peer().clone(),
+        );
+        let error = server
+            .service()
+            .call_tool(request, context)
+            .await
+            .unwrap_err();
+        assert_eq!(error.data.unwrap()["reason"], "malformed_cursor");
+        for arguments in [
+            json!({"cursor":"bad", "extra":true}),
+            json!({"cursor":"bad", "workspace":"api"}),
+        ] {
+            let request = serde_json::from_value(
+                json!({"name":"query_code_diagnostics", "arguments":arguments}),
+            )
+            .unwrap();
+            let context = RequestContext::new(
+                rmcp::model::NumberOrString::Number(4),
+                server.peer().clone(),
+            );
+            let error = server
+                .service()
+                .call_tool(request, context)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(error.message.contains("unknown field"), "{error:?}");
+        }
+        server.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[hardwon("#13950: withdrawing Codex sandbox metadata revokes the diagnostic cursor")]
+    async fn diagnostic_cursor_metadata_withdrawal_is_typed_revoked() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = Arc::new(SearchToolsService::new_unbound_manual());
+        let root = service
+            .bind_client_workspace(temp.path().to_path_buf())
+            .unwrap();
+        let spec = crate::mcp_registry::resolve_server_spec("core|extended").unwrap();
+        let handler = BifrostMcpHandler::new(
+            Arc::clone(&service),
+            None,
+            McpRenderOptions::default(),
+            &spec,
+            "test",
+            true,
+            Arc::new(RootsRevocations::default()),
+            Arc::new(OutboundResponseTimings::default()),
+        )
+        .unwrap();
+        let (server_transport, _client_transport) = tokio::io::duplex(4096);
+        let server = rmcp::service::serve_directly(handler, server_transport, None);
+        let mut state = server.service().workspace.lock().await;
+        state.negotiated = Some(NegotiatedConnection {
+            client_supports_roots: false,
+            peer: server.peer().clone(),
+        });
+        state.binding = WorkspaceBinding::CodexSandbox {
+            cwd_uri: "file:///workspace".to_owned(),
+            root,
+        };
+        let result = server.service().prepare_tool_call(
+            &service.as_ref(),
+            &mut state,
+            "query_code_diagnostics",
+            json!({"cursor":"x"}),
+            &Default::default(),
+        );
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("withdrawn authorization must fail"),
+        };
+        assert_eq!(error.data.unwrap()["reason"], "revoked_cursor");
+        assert_eq!(state.binding, WorkspaceBinding::Unbound);
+        drop(state);
+        server.cancel().await.unwrap();
+    }
 
     #[tokio::test]
     #[hardwon("#13391: retryable roots binding errors spent the MRTR activation nonce")]
@@ -4048,6 +4903,11 @@ mod analyzer_admission_budget_tests {
         };
 
         for (tool_name, cold_workspace, fallback) in [
+            (
+                "query_code_diagnostics",
+                false,
+                DEFAULT_INTERACTIVE_REQUEST_BUDGET,
+            ),
             ("get_summaries", true, DEFAULT_INTERACTIVE_REQUEST_BUDGET),
             ("search_symbols", false, DEFAULT_INTERACTIVE_REQUEST_BUDGET),
             ("run_policy", false, DEFAULT_POLICY_REQUEST_BUDGET),
@@ -4113,6 +4973,41 @@ mod explanation_generation_tests {
     use super::*;
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13950: a query finishing after the host deadline published an unreachable diagnostic inventory"
+    )]
+    fn deadline_wins_handoff_before_diagnostic_inventory_is_retained() {
+        let budget =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
+        let registry = crate::diagnostic_paging::DiagnosticRegistry::new(&budget);
+        let handoff = PresentationHandoff::default();
+        assert!(handoff.abandon());
+        let response = deadline_result(IncompleteStage::Execution, "executing query", None);
+        assert!(response.is_error.unwrap_or(false));
+        let wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            wire["_meta"]["io.bifrost/incomplete"]["completion"]["reasons"][0],
+            "deadline_exceeded"
+        );
+        if handoff.claim_presentation() {
+            let snapshot = crate::diagnostic_paging::Snapshot {
+                records: vec!["{}".to_owned(), "{}".to_owned()],
+                runs: Vec::new(),
+                completion: "{}".to_owned(),
+                workspace_id: 1,
+                generation: 1,
+            };
+            registry
+                .insert(snapshot, 1, "test-answer".to_owned())
+                .unwrap();
+        }
+        assert_eq!(budget.accounted_bytes(), 0);
+        let worker_wins = PresentationHandoff::default();
+        assert!(worker_wins.claim_presentation());
+        assert!(!worker_wins.abandon());
+    }
+
+    #[test]
     fn stale_explanation_pin_has_machine_readable_wire_details() {
         let requested = "0".repeat(64).parse().unwrap();
         let current = "1".repeat(64).parse().unwrap();
@@ -4137,6 +5032,74 @@ mod hosted_resident_tests {
     use super::*;
     use crate::analyzer::store::analyzer_db_path;
     use crate::analyzer::{Language, TestProject};
+
+    #[test]
+    fn hosted_tool_advertisement_controls_resolution_preinstallation() {
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let pure_spec = crate::mcp_registry::resolve_server_spec("text").unwrap();
+        let symbol_spec = crate::mcp_registry::resolve_server_spec("symbol").unwrap();
+        assert!(!advertises_resolution_tools(&pure_spec));
+        assert!(advertises_resolution_tools(&symbol_spec));
+        let custom = McpServerSpec {
+            instructions: String::new(),
+            tool_names: [
+                "search_symbols".to_owned(),
+                "get_symbols".to_owned(),
+                "get_skeleton".to_owned(),
+            ]
+            .into_iter()
+            .collect(),
+            tool_descriptors: Vec::new(),
+        };
+        assert!(!advertises_resolution_tools(&custom));
+        for advertised in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            std::fs::write(
+                root.join("Model.java"),
+                "class Model { int value() { return 1; } }\n",
+            )
+            .unwrap();
+            git2::Repository::init(&root).unwrap();
+            let service = SearchToolsService::new_unbound_manual_with_host_activation_context_and_semantic_tool_advertisement(
+                crate::analyzer::semantic_model::HostActivationContext::library_none(), false, advertised,
+            );
+            service.bind_client_workspace(root.clone()).unwrap();
+            service.wait_workspace_ready(&|| false).unwrap();
+            let connection = rusqlite::Connection::open(analyzer_db_path(&root)).unwrap();
+            let count: usize = connection
+                .query_row(
+                    "SELECT count(*) FROM resolution_fragment_interiors",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if advertised {
+                assert!(count > 0, "resolution-capable session installs its bundles");
+                connection
+                    .execute(
+                        "UPDATE resolution_fragment_interiors SET producer_epoch='obsolete'",
+                        [],
+                    )
+                    .unwrap();
+                let error = service
+                    .call_tool_value(
+                        "get_definitions_by_location",
+                        json!({"references": [{"path": "Model.java", "line": 1, "column": 7}]}),
+                    )
+                    .unwrap_err();
+                let wire = serde_json::to_value(map_service_failure(error)).unwrap();
+                assert_eq!(
+                    wire["data"]["io.bifrost/workspace-incomplete"]["reason"],
+                    "resolution_not_prepared",
+                    "{wire:#}"
+                );
+            } else {
+                assert_eq!(count, 0, "pure source session stays source-only");
+            }
+        }
+    }
 
     /// The hosted resident server's stale-generation refusal (#15007) reaches
     /// the wire as an internal error with a retryable workspace-incomplete
@@ -4299,6 +5262,32 @@ mod progress_delivery_tests {
     }
 
     #[test]
+    fn query_progress_keeps_execution_outcome_when_deadline_fires_during_presentation() {
+        let response = crate::rql::CodeQueryResponse::Results(Default::default());
+        let token = crate::CancellationToken::default();
+        let outcome = QueryExecutionOutcome::capture(&response, &token);
+        assert_eq!(outcome, QueryExecutionOutcome::Completed);
+        let expired = token
+            .clone()
+            .with_deadline(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(expired.is_cancelled());
+        assert!(token.is_timed_out());
+        assert_eq!(
+            QueryExecutionOutcome::capture(&response, &token),
+            QueryExecutionOutcome::TimedOut
+        );
+        assert!(outcome.progress_status(false).is_none());
+        assert!(matches!(
+            outcome.progress_status(true),
+            Some(RequestOutcome::Failed)
+        ));
+        assert!(matches!(
+            QueryExecutionOutcome::capture(&response, &token).progress_status(false),
+            Some(RequestOutcome::Cancelled)
+        ));
+    }
+
+    #[test]
     fn named_workspace_services_share_the_one_host_context() {
         let first = tempfile::tempdir().expect("first workspace");
         let second = tempfile::tempdir().expect("second workspace");
@@ -4310,6 +5299,8 @@ mod progress_delivery_tests {
             ],
             false,
             Arc::clone(&host),
+            false,
+            false,
         )
         .expect("named router");
         assert!(Arc::ptr_eq(
@@ -4318,5 +5309,91 @@ mod progress_delivery_tests {
         ));
         let (_, lazily_built) = router.service("two").expect("second workspace");
         assert!(Arc::ptr_eq(lazily_built.host_activation_context(), &host));
+    }
+}
+
+#[cfg(test)]
+mod task_authorization_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[tokio::test]
+    #[hardwon(
+        "#19493: a task scope record that expired while rmcp still held the task let tasks/* skip the workspace-generation check"
+    )]
+    async fn task_handles_without_a_live_scope_record_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = {
+            let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+            Arc::new(SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap())
+        };
+        let spec = crate::mcp_registry::resolve_server_spec("searchtools").unwrap();
+        let handler = BifrostMcpHandler::new(
+            service,
+            None,
+            McpRenderOptions::default(),
+            &spec,
+            "test",
+            false,
+            Arc::new(RootsRevocations::default()),
+            Arc::new(OutboundResponseTimings::default()),
+        )
+        .unwrap();
+        let current = WorkspaceRequestScope {
+            workspace_id: 0,
+            generation: handler.service.workspace_generation(),
+        };
+        let spawn = || {
+            handler
+                .task_manager
+                .spawn(TaskOptions::new(), |_| {
+                    Box::pin(async { Ok(CallToolResult::success(Vec::new())) })
+                })
+                .task_id
+        };
+        let unknown =
+            |task_id: &str| ErrorData::invalid_params(format!("unknown task: {task_id}"), None);
+
+        // rmcp still holds the task, but its scope record has already expired.
+        let expired = spawn();
+        handler
+            .task_scopes
+            .record(expired.clone(), current, Duration::ZERO);
+        assert!(handler.task_manager.get_task(&expired).is_ok());
+        assert_eq!(
+            handler.check_task_authorization(&expired),
+            Err(unknown(&expired))
+        );
+
+        let never_issued = "never-issued-task";
+        assert_eq!(
+            handler.check_task_authorization(never_issued),
+            Err(unknown(never_issued))
+        );
+        // The fail-closed answer is the one rmcp gives for an id it never issued.
+        assert_eq!(
+            handler.task_manager.get_task(never_issued).unwrap_err(),
+            unknown(never_issued)
+        );
+
+        let live = spawn();
+        handler
+            .task_scopes
+            .record(live.clone(), current, Duration::from_secs(600));
+        assert_eq!(handler.check_task_authorization(&live), Ok(()));
+
+        let revoked = spawn();
+        handler.task_scopes.record(
+            revoked.clone(),
+            WorkspaceRequestScope {
+                generation: current.generation + 1,
+                ..current
+            },
+            Duration::from_secs(600),
+        );
+        assert_eq!(
+            handler.check_task_authorization(&revoked),
+            Err(workspace_revoked_error())
+        );
     }
 }

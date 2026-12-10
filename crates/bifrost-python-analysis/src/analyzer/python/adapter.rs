@@ -5,6 +5,7 @@
 //! with `pub(crate)` fields that cannot leave this crate.
 
 use brokk_bifrost_analysis::analyzer::cognitive_complexity;
+use brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter;
 
 use brokk_bifrost_core::analyzer::model::CodeUnit;
 
@@ -13,9 +14,7 @@ use brokk_bifrost_core::analyzer::model::Language;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
-use brokk_bifrost_python::adapter::{
-    PYTHON_COGNITIVE_CONFIG, PYTHON_FILE_EXTENSION, python_extract_call_receiver,
-};
+use brokk_bifrost_python::adapter::{PYTHON_COGNITIVE_CONFIG, PYTHON_FILE_EXTENSION};
 use brokk_bifrost_python::declarations::{
     module_code_unit, parse_python_file, python_module_fq, python_module_name,
 };
@@ -68,7 +67,7 @@ impl PythonAdapter {
 impl PythonAdapter {
     fn module_components_with_conn(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
         file: &ProjectFile,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<Vec<String>> {
         if let Some(name) = self.project().selected_module_name_with_conn(conn, file)? {
@@ -86,7 +85,7 @@ impl PythonAdapter {
         // packaging inputs. Both paths must use the caller's existing read.
         struct Inputs<'a> {
             project: &'a dyn brokk_bifrost_core::analyzer::project::Project,
-            conn: &'a rusqlite::Connection,
+            conn: &'a dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
         }
         impl brokk_bifrost_python::declarations::PythonImportRootInputs for Inputs<'_> {
             fn contains(&self, path: &std::path::Path) -> bool {
@@ -138,6 +137,38 @@ impl PythonAdapter {
 }
 
 impl LanguageAdapter for PythonAdapter {
+    fn resolve_package_anchor_with_path_module(
+        &self,
+        anchor: brokk_bifrost_core::analyzer::model::PackageAnchor,
+        content_qualifier: &str,
+        file: &ProjectFile,
+        path_module: Option<&CodeUnit>,
+    ) -> Option<brokk_bifrost_core::analyzer::fq_name::FqName> {
+        if anchor == (brokk_bifrost_core::analyzer::model::PackageAnchor::OwnModule { pop: 0 })
+            && let Some(unit) = path_module
+        {
+            return Some(unit.fq().clone());
+        }
+        self.resolve_package_anchor(anchor, content_qualifier, file)
+    }
+
+    fn workspace_file_package_anchor(
+        &self,
+    ) -> Option<brokk_bifrost_core::analyzer::model::PackageAnchor> {
+        // The subprocess upgrade test writes a real pre-hook projection.
+        #[cfg(test)]
+        if std::env::var_os("BIFROST_18986_OLD_ROOT").is_some() {
+            return None;
+        }
+        Some(brokk_bifrost_core::analyzer::model::PackageAnchor::OwnModule { pop: 0 })
+    }
+    // #8580: Python lowering reads inputs outside the file, so parse-time publication is unavailable.
+    fn parse_time_semantic_lowerer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+        None
+    }
+
     fn for_project(
         &self,
         project: std::sync::Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
@@ -176,10 +207,6 @@ impl LanguageAdapter for PythonAdapter {
         python_tree_contains_tests(tree.root_node(), source)
     }
 
-    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
-        python_extract_call_receiver(reference)
-    }
-
     fn parse_file(
         &self,
         file: &ProjectFile,
@@ -195,18 +222,10 @@ impl LanguageAdapter for PythonAdapter {
 }
 
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAdapter {
-    // #8580: Python lowering reads inputs outside the file, so parse-time publication is unavailable.
-    fn parse_time_semantic_lowerer(
+    fn source_fact_writer(
         &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::service::ParseTimeSemanticLowerer> {
-        None
-    }
-
-    fn source_fact_storage(
-        &self,
-    ) -> Option<&'static brokk_bifrost_analysis::analyzer::store::source_facts::SourceFactStorage>
-    {
-        Some(&crate::analyzer::python::source_publication::SOURCE_STORAGE)
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
+        Some(brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind::Python)
     }
     fn python_source_facts_version(&self) -> Option<i64> {
         Some(brokk_bifrost_core::analyzer::python_facts::PYTHON_SOURCE_FACTS_VERSION)
@@ -232,7 +251,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAda
     }
     fn hydrate_content_qualifier_with_conn(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
         _content_qualifier: &str,
         file: &ProjectFile,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<String> {
@@ -262,7 +281,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAda
     }
     fn hydrate_package_anchor_with_conn(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
         anchor: brokk_bifrost_core::analyzer::model::PackageAnchor,
         qualifier: &str,
         file: &ProjectFile,
@@ -311,7 +330,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAda
     }
     fn synthesize_hydrated_units_with_conn(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
         file: &ProjectFile,
         source: &str,
         state: &mut brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState,
@@ -348,7 +367,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAda
     }
     fn hydrate_path_synthetic_module_unit_with_conn(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
         file: &ProjectFile,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<CodeUnit>> {
         let components = self.module_components_with_conn(conn, file)?;
@@ -368,6 +387,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAda
 #[cfg(test)]
 mod published_module_read_tests {
     use super::*;
+    use brokk_bifrost_analysis::analyzer::QueryScope;
     use brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter;
     use brokk_bifrost_core::analyzer::model::PackageAnchor;
     use brokk_bifrost_core::analyzer::project::{Project, TestProject};
@@ -398,6 +418,25 @@ mod published_module_read_tests {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.inner.file_by_rel_path(path)
         }
+        fn observe_rel_path(
+            &self,
+            path: &Path,
+        ) -> brokk_bifrost_core::analyzer::project_reads::PathObservation {
+            self.probes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.observe_rel_path(path)
+        }
+        fn lookup_literal(
+            &self,
+            path: &Path,
+        ) -> (
+            Option<ProjectFile>,
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+        ) {
+            self.probes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.lookup_literal(path)
+        }
         fn selected_module_name(&self, _file: &ProjectFile) -> std::io::Result<Option<String>> {
             self.name.map(|name| Some(name.to_owned())).ok_or_else(|| {
                 std::io::Error::new(
@@ -405,6 +444,281 @@ mod published_module_read_tests {
                     "selected module read denied",
                 )
             })
+        }
+    }
+
+    #[test]
+    fn declaration_free_files_publish_module_anchors() {
+        use crate::analyzer::python::PythonAnalyzer;
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerQueryScope, WorkspaceAnalyzer, multi_analyzer::resolve_analyzer,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("pkg/__init__.py", "from .hub import value\n")
+            .file("pkg/empty/__init__.py", "")
+            .file("pkg/plain.py", "# no declarations\n")
+            .file("pkg/broken.py", "from .hub import (\n")
+            .file("pkg/hub.py", "value = 1\n")
+            .build();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let project = Arc::new(PublishedModuleProject {
+            inner: fixture.project().clone(),
+            name: None,
+            probes: Arc::clone(&probes),
+        });
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, Default::default()).unwrap();
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+        probes.store(0, Ordering::Relaxed);
+        for (path, name) in [
+            ("pkg/__init__.py", "pkg"),
+            ("pkg/empty/__init__.py", "pkg.empty"),
+            ("pkg/plain.py", "pkg.plain"),
+            ("pkg/broken.py", "pkg.broken"),
+        ] {
+            assert_eq!(
+                python
+                    .inner
+                    .adapter()
+                    .project()
+                    .selected_module_name(&fixture.file(path))
+                    .unwrap()
+                    .as_deref(),
+                Some(name),
+                "{path}"
+            );
+        }
+        let modules = python.inner.path_synthetic_modules_for_test().unwrap();
+        assert_eq!(
+            probes.load(Ordering::Relaxed),
+            0,
+            "module hydration must not probe packaging roots"
+        );
+        assert_eq!(
+            python.inner.path_synthetic_module_hydrations_for_test(),
+            modules.len()
+        );
+        assert_eq!(
+            brokk_bifrost_python::imports::resolve_python_module_specifier(
+                python.inner.adapter().project(),
+                &fixture.file("pkg/__init__.py"),
+                ".hub"
+            ),
+            Some("pkg.hub".to_owned())
+        );
+        assert_eq!(
+            probes.load(Ordering::Relaxed),
+            0,
+            "relative imports must not probe packaging roots"
+        );
+        for name in ["pkg", "pkg.empty", "pkg.plain", "pkg.broken"] {
+            assert_eq!(
+                modules.iter().filter(|unit| unit.fq_name() == name).count(),
+                1,
+                "{name}"
+            );
+        }
+        assert!(scope.store_error().is_none(), "{:?}", scope.store_error());
+        assert!(scope.captured_read_incompleteness().is_empty());
+    }
+
+    #[test]
+    fn declaration_anchor_survives_edits_and_move() {
+        use crate::analyzer::python::PythonAnalyzer;
+        use brokk_bifrost_analysis::analyzer::tree_identity::{HostExternalContext, TreeScope};
+        use brokk_bifrost_analysis::analyzer::{
+            WorkspaceAnalyzer, multi_analyzer::resolve_analyzer,
+        };
+        use brokk_bifrost_analysis::revision_input::image::{
+            RevisionImageProject, RevisionObjectDatabase,
+        };
+        use brokk_bifrost_analysis::revision_input::tree_builder::{
+            SyntheticTreeBuilder, TreeChange,
+        };
+        use std::sync::Arc;
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("pkg/__init__.py", "")
+            .file("pkg/item.py", "# empty\n")
+            .build();
+        let mut workspace = fixture.workspace_analyzer(Default::default());
+        let file = fixture.file("pkg/item.py");
+        let objects = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let changes = [
+            ("pkg/__init__.py", ""),
+            ("pkg/item.py", "def item(): pass\n"),
+        ]
+        .into_iter()
+        .map(|(path, source)| TreeChange::UpsertBytes {
+            rel_path: path.into(),
+            bytes: source.as_bytes().to_vec(),
+            mode: 0o100644,
+        })
+        .collect::<Vec<_>>();
+        let tree = SyntheticTreeBuilder::build(&objects, None, &changes).unwrap();
+        let image: Arc<dyn Project> = Arc::new(
+            RevisionImageProject::from_tree(
+                objects,
+                tree,
+                fixture.root().to_path_buf(),
+                TreeScope::Whole,
+                HostExternalContext {
+                    host_root: Some(fixture.root().to_path_buf()),
+                    ..Default::default()
+                },
+                Vec::new(),
+                None,
+            )
+            .unwrap(),
+        );
+        let overlay = workspace.clone_with_project(Arc::clone(&image));
+        let fresh_image =
+            WorkspaceAnalyzer::build_ephemeral_footgun(image, Default::default()).unwrap();
+        let modules = |workspace: &WorkspaceAnalyzer| {
+            let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+            let mut names = python
+                .inner
+                .fetch_file_state(&file)
+                .unwrap()
+                .declarations
+                .iter()
+                .map(CodeUnit::fq_name)
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        assert_eq!(modules(&overlay), modules(&fresh_image));
+        assert!(modules(&overlay).contains(&"pkg.item".to_owned()));
+        drop(overlay);
+        for source in ["def item(): pass\n", "# empty again\n"] {
+            file.write(source).unwrap();
+            workspace = workspace.update(&BTreeSet::from([file.clone()]));
+            let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+            assert_eq!(
+                python
+                    .inner
+                    .adapter()
+                    .project()
+                    .selected_module_name(&file)
+                    .unwrap()
+                    .as_deref(),
+                Some("pkg.item")
+            );
+            let modules = python.inner.path_synthetic_modules_for_test().unwrap();
+            assert_eq!(
+                modules
+                    .iter()
+                    .filter(|unit| unit.fq_name() == "pkg.item")
+                    .count(),
+                1
+            );
+        }
+        let moved = fixture.file("pkg/moved.py");
+        std::fs::rename(file.abs_path(), moved.abs_path()).unwrap();
+        workspace = workspace.update(&BTreeSet::from([file, moved.clone()]));
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        assert_eq!(
+            python
+                .inner
+                .adapter()
+                .project()
+                .selected_module_name(&moved)
+                .unwrap()
+                .as_deref(),
+            Some("pkg.moved")
+        );
+        let modules = python.inner.path_synthetic_modules_for_test().unwrap();
+        assert_eq!(
+            modules
+                .iter()
+                .filter(|unit| unit.fq_name() == "pkg.moved")
+                .count(),
+            1
+        );
+        assert!(modules.iter().all(|unit| unit.fq_name() != "pkg.item"));
+        let fresh = fixture.workspace_analyzer(Default::default());
+        let fresh_python = resolve_analyzer::<PythonAnalyzer>(fresh.analyzer()).unwrap();
+        let mut current = modules.iter().map(CodeUnit::fq_name).collect::<Vec<_>>();
+        let mut expected = fresh_python
+            .inner
+            .path_synthetic_modules_for_test()
+            .unwrap()
+            .iter()
+            .map(CodeUnit::fq_name)
+            .collect::<Vec<_>>();
+        current.sort();
+        expected.sort();
+        assert_eq!(current, expected);
+    }
+
+    #[test]
+    fn declaration_free_anchor_upgrades_a_warm_store() {
+        use crate::analyzer::python::PythonAnalyzer;
+        use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        use std::sync::Arc;
+
+        fn open(root: &Path, db: &Path) -> WorkspaceAnalyzer {
+            let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Python));
+            let store = Arc::new(AnalyzerStore::open_persistent(db).unwrap());
+            let context = store_context_from_store(project.as_ref(), store, false);
+            WorkspaceAnalyzer::build_with_store_context_for_test(
+                project,
+                Default::default(),
+                context,
+            )
+            .unwrap()
+        }
+        fn name(workspace: &WorkspaceAnalyzer, file: &ProjectFile) -> Option<String> {
+            let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+            python
+                .inner
+                .adapter()
+                .project()
+                .selected_module_name(file)
+                .unwrap()
+        }
+        if let Some(root) = std::env::var_os("BIFROST_18986_OLD_ROOT") {
+            let root = std::path::PathBuf::from(root);
+            let db = std::path::PathBuf::from(std::env::var_os("BIFROST_18986_OLD_DB").unwrap());
+            let workspace = open(&root, &db);
+            assert_eq!(
+                name(&workspace, &ProjectFile::new(root, "pkg/empty.py")),
+                None
+            );
+            return;
+        }
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("pkg/__init__.py", "")
+            .file("pkg/empty.py", "from .hub import value\n")
+            .file("pkg/hub.py", "value = 1\n")
+            .build();
+        let dbdir = tempfile::tempdir().unwrap();
+        let db = dbdir.path().join("warm.db");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "analyzer::python::adapter::published_module_read_tests::declaration_free_anchor_upgrades_a_warm_store"])
+            .env("BIFROST_18986_OLD_ROOT", fixture.root())
+            .env("BIFROST_18986_OLD_DB", &db)
+            .output().unwrap();
+        assert!(
+            child.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let warm = open(fixture.root(), &db);
+        let fresh = fixture.workspace_analyzer(Default::default());
+        for path in ["pkg/__init__.py", "pkg/empty.py", "pkg/hub.py"] {
+            let file = fixture.file(path);
+            assert_eq!(name(&warm, &file), name(&fresh, &file), "{path}");
+            assert!(name(&warm, &file).is_some(), "{path}");
         }
     }
 
@@ -447,7 +761,7 @@ mod published_module_read_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#7347: Python hydration hooks nested a read on the single connection store"
+        "#7347: Python hydration hooks nested a read on the single connection store; #19104: import reads failed on corrupt package identity; #19758: checked imports failed on corrupt package identity"
     )]
     fn python_store_hydration_on_pooled_store() {
         // This regression now runs on the pooled store.
@@ -455,9 +769,9 @@ mod published_module_read_tests {
         use crate::inline_project::InlineTestProject;
         use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
         use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
-        use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
         use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
         use brokk_bifrost_core::hash::HashMap;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
 
         let source =
             "from .other import value\nclass Widget:\n    def render(self): return value\n";
@@ -474,7 +788,7 @@ mod published_module_read_tests {
             .build();
         let context = store_context_from_store(
             project.project_dyn().as_ref(),
-            AnalyzerStore::open_ephemeral().unwrap(),
+            std::sync::Arc::new(AnalyzerStore::open_ephemeral().unwrap()),
             false,
         );
         let store = context.store.clone();
@@ -493,11 +807,57 @@ mod published_module_read_tests {
         let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python");
         let keyed = [(file.clone(), key.clone())];
         let generations = HashMap::from_iter([("python".to_owned(), generation)]);
+        // A corrupt selected module is relevant to package identity, not the
+        // import rows of the same parsed blob.
+        let corrupt_adapter = PythonAdapter {
+            project: Some(std::sync::Arc::new(PublishedModuleProject {
+                inner: TestProject::new(project.project_dyn().root(), Language::Python),
+                name: Some("other.tool"),
+                probes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })),
+        };
+        assert_eq!(
+            store
+                .hydrate_import_infos_by_key(&keyed, &generations, &corrupt_adapter)
+                .unwrap()[&file]
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .hydrate_import_facts_by_key(&keyed, &generations, &corrupt_adapter)
+                .unwrap_err()
+                .is_corrupt()
+        );
+        // #19758: checked imports do not consult the corrupt selected module,
+        // but package facts must still report the corruption.
+        let mut corrupt_inner = python.inner.clone();
+        corrupt_inner.adapter = std::sync::Arc::new(corrupt_adapter);
+        let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(python);
+        assert_eq!(
+            corrupt_inner
+                .import_info_of_checked(scope.token(), &file)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .hydrate_canonical_import_facts_by_key(
+                    &keyed,
+                    &generations,
+                    corrupt_inner.adapter(),
+                )
+                .unwrap_err()
+                .is_corrupt()
+        );
         let sources = HashMap::from_iter([(file.clone(), source.to_owned())]);
         let disk_root = tempfile::tempdir().unwrap();
         let disk_context = store_context_from_store(
             project.project_dyn().as_ref(),
-            AnalyzerStore::open_persistent(&disk_root.path().join("control.db")).unwrap(),
+            std::sync::Arc::new(
+                AnalyzerStore::open_persistent(&disk_root.path().join("control.db")).unwrap(),
+            ),
             false,
         );
         let disk_store = disk_context.store.clone();
@@ -541,7 +901,7 @@ mod published_module_read_tests {
             )
             .unwrap()
             .unwrap();
-        let bulk = store
+        let bulk = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
             .hydrate_file_states(&entries, &key, adapter, &sources)
             .unwrap();
         let keyed_states = store
@@ -564,7 +924,6 @@ mod published_module_read_tests {
         }
         // Point and set queries hydrate both content declarations and path-only
         // module units while their relational read transaction is open.
-        use brokk_bifrost_analysis::analyzer::store::relational_query::RelationalStoreOutcome;
         use brokk_bifrost_core::analyzer::{
             DefinitionLanguageScope, RelationalDefinitionQuery, RelationalDefinitionRequest,
             RelationalDefinitionValue,
@@ -600,9 +959,10 @@ mod published_module_read_tests {
                     requests,
                     &brokk_bifrost_core::CancellationToken::default(),
                     &brokk_bifrost_analysis::analyzer::store::CandidateFqMemo::default(),
-                    |_| {},
+                    &mut |_| {},
                 )
                 .unwrap();
+            use brokk_bifrost_store::analyzer::store::relational_query::RelationalStoreOutcome;
             let RelationalStoreOutcome::Complete { values, .. } = outcome else {
                 panic!("uncancelled definition hydration must complete");
             };
@@ -704,18 +1064,19 @@ mod published_module_read_tests {
                 .unwrap()
                 .is_empty()
         );
-        let units = store
-            .read_source_transaction("python", generation, |conn| {
-                brokk_bifrost_analysis::analyzer::store::read_source_unit_map(
-                    conn,
-                    &key,
-                    adapter,
-                    &file,
-                    &|| true,
-                )
-            })
-            .unwrap()
-            .unwrap();
+        let units =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .read_source_transaction("python", generation, |conn| {
+                    brokk_bifrost_store::analyzer::store::read_source_unit_map(
+                        conn,
+                        &key,
+                        adapter,
+                        &file,
+                        &|| true,
+                    )
+                })
+                .unwrap()
+                .unwrap();
         assert!(
             units
                 .values()

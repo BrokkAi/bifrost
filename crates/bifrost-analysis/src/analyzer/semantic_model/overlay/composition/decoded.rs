@@ -96,16 +96,16 @@ impl CompositionReads for SelectedDecodedReads<'_> {
                 .flatten()
             {
                 check_composition_cancellation(Some(self.cancellation))?;
-                let (owner, member) = crate::analyzer::semantic::oracle::dispatch::authored_procedure_target_identity(
-                    &record.target.path, &record.target.symbol).expect("validated procedure target");
+                let (owner, member) = crate::analyzer::semantic::oracle::dispatch::authored_procedure_target_identity_for_pack(
+                    &shard.manifest.language, shard.manifest.schema_version, &record.target.path, &record.target.symbol).expect("validated procedure target");
                 if owners.iter().any(|name| name == owner.as_ref())
                     && member == key.member
                     && record.target.has_receiver == key.has_receiver
                 {
-                    records.push(ActivatedSemanticModelRecord {
-                        shard: Arc::clone(shard),
-                        record: Arc::clone(record),
-                    });
+                    records.push(ActivatedSemanticModelRecord::new(
+                        Arc::clone(record),
+                        Arc::clone(shard),
+                    ));
                 }
             }
         }

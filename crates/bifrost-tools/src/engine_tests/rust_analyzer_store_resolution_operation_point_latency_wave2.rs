@@ -20,25 +20,25 @@ mod rust_departing_wave2_root_tests {
 
     use brokk_bifrost_rust::selected_context::RustSelectedManifestMount;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::SelectedMountCallerTrace;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::SelectedMountCallerTrace;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustContextOutcome;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustContextOutcome;
 
     use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::begin_production_selected_sql_trace;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::begin_production_selected_sql_trace;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::checkpoint_production_selected_sql_trace;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::checkpoint_production_selected_sql_trace;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::finish_production_selected_sql_trace;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::finish_production_selected_sql_trace;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::rust_root_test_support::site_for_identifier as site_for_identifier;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::rust_root_test_support::site_for_identifier;
 
     use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
     /// The three R2.3 work axes for one point request.
@@ -136,7 +136,7 @@ mod rust_departing_wave2_root_tests {
     }
 
     #[doc(hidden)]
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::heap_pin_bytes;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::heap_pin_bytes;
 
     fn heap_pin_fixture(files: usize, profiles: usize) -> RustRootResolutionOperationFixture {
         assert!(profiles >= 4 && profiles.is_multiple_of(2));
@@ -253,7 +253,7 @@ mod rust_departing_wave2_root_tests {
         let cancellation = CancellationToken::default();
         let mut operation = fixture.open_ready(&cancellation);
         let mounts = operation.mount_table().mount_count();
-        let _ = brokk_bifrost_analysis::analyzer::store::resolution_operation::take_rebaser_identities_at_handback_for_test();
+        let _ = brokk_bifrost_store::analyzer::store::resolution_operation::take_rebaser_identities_at_handback_for_test();
         operation
             .resolve_rust_reference_for_caller_bounded(
                 Path::new(RUST_ROOT_CONSUMER_PATH),
@@ -264,7 +264,7 @@ mod rust_departing_wave2_root_tests {
                 &mut ResolutionBatchMetrics::default(),
             )
             .expect("the whole-workspace point request answers");
-        let identities = brokk_bifrost_analysis::analyzer::store::resolution_operation::take_rebaser_identities_at_handback_for_test();
+        let identities = brokk_bifrost_store::analyzer::store::resolution_operation::take_rebaser_identities_at_handback_for_test();
         (files, profiles / 2, mounts, identities)
     });
         eprintln!(
@@ -292,7 +292,7 @@ mod rust_departing_wave2_root_tests {
     )]
     fn rust_whole_workspace_point_retained_bytes_are_bounded_by_shared_name_cache() {
         fn statement_storage_release(
-            reader: brokk_bifrost_analysis::analyzer::store::ReaderGuard<'_>,
+            reader: brokk_bifrost_store::analyzer::store::ReaderGuard<'_>,
         ) -> (usize, i64) {
             // Called only after original retained bytes have been captured. This
             // diagnostic measures Rust destructor releases, not SQLite C memory,
@@ -345,7 +345,7 @@ mod rust_departing_wave2_root_tests {
         let cancellation = CancellationToken::default();
         let shared_names = fixture.store.resolution_shared_name_cache().clone();
         let cache_before = shared_names.allocated_bytes();
-        let static_sql_before = brokk_bifrost_analysis::analyzer::store::resolution_selection::selected_static_sql_capacities();
+        let static_sql_before = brokk_bifrost_store::analyzer::store::resolution_selection::selected_static_sql_capacities();
         let before = heap_pin_bytes();
         let operation = fixture.open_ready(&cancellation);
         let request_reader_handle =
@@ -394,14 +394,14 @@ mod rust_departing_wave2_root_tests {
         let retained = heap_pin_bytes() - before;
         let cache_growth = shared_names.allocated_bytes() - cache_before;
         let raw_outside_shared = retained - cache_growth;
-        let diagnostic_reader = fixture.store.active_read_conn().unwrap();
+        let diagnostic_reader = fixture.store.retained_resolution_read_conn().unwrap();
         assert_eq!(
             unsafe { diagnostic_reader.handle() as usize },
             request_reader_handle,
             "statement storage attribution must inspect the completed request's SQLite reader"
         );
         let request_statements = statement_storage_release(diagnostic_reader);
-        let static_sql_after = brokk_bifrost_analysis::analyzer::store::resolution_selection::selected_static_sql_capacities();
+        let static_sql_after = brokk_bifrost_store::analyzer::store::resolution_selection::selected_static_sql_capacities();
         eprintln!("static SQL allocation ownership files={files} profiles={profiles}: before={static_sql_before:?}, after={static_sql_after:?}");
         let statement_growth = request_statements.1 - control_statements.1;
         let static_sql_growth: i64 = static_sql_before
@@ -463,7 +463,7 @@ mod rust_departing_wave2_root_tests {
                 range.end_byte,
             );
             let cancellation = CancellationToken::default();
-            begin_production_selected_sql_trace(&fixture.store);
+            let _trace_scope = begin_production_selected_sql_trace(&fixture.store);
             let mut operation = fixture.open_ready(&cancellation);
             let _open = checkpoint_production_selected_sql_trace();
             let answer = operation
@@ -532,7 +532,7 @@ mod rust_departing_wave2_root_tests {
                 range.end_byte,
             );
             let cancellation = CancellationToken::default();
-            begin_production_selected_sql_trace(&fixture.store);
+            let _trace_scope = begin_production_selected_sql_trace(&fixture.store);
             let mut operation = fixture.open_ready(&cancellation);
             let _open = checkpoint_production_selected_sql_trace();
             let mount_callers = SelectedMountCallerTrace::begin();
@@ -594,9 +594,9 @@ mod rust_departing_wave2_root_tests {
     /// is on the four reads asked the same question that cannot possibly answer.
     #[test]
     fn an_intrinsic_owner_opens_only_the_blobs_that_seed_it() {
-        use brokk_bifrost_analysis::analyzer::store::resolution::TypedFactRelation;
+        use brokk_bifrost_store::analyzer::store::resolution::TypedFactRelation;
 
-        use brokk_bifrost_analysis::analyzer::store::resolution_typed::shared_request_probe;
+        use brokk_bifrost_store::analyzer::store::resolution_typed::shared_request_probe;
 
         const CANNOT_ANSWER: [TypedFactRelation; 4] = [
             TypedFactRelation::DeclarationVisibilityDefinition,

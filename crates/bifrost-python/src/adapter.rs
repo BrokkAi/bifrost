@@ -30,11 +30,6 @@ pub static PYTHON_COGNITIVE_CONFIG: LazyLock<cognitive_complexity::Config> =
         ..cognitive_complexity::Config::empty()
     });
 
-pub fn python_extract_call_receiver(reference: &str) -> Option<String> {
-    brokk_bifrost_core::analyzer::common::extract_call_reference_parts(reference, &["."])
-        .map(|(receiver, _)| receiver.to_string())
-}
-
 /// Python data literals. Bytes and implicit concatenation use the same grammar
 /// nodes; replacement fields remain executable structure.
 pub const PYTHON_LINE_DATA_KINDS: brokk_bifrost_core::analyzer::tree_walk::LineDataKinds =

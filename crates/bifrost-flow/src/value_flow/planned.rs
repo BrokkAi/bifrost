@@ -576,7 +576,10 @@ pub fn plan_value_flow_direction_with_requirements(
 ) -> Result<ValueFlowDirectionPlan, ValueFlowDirectionPlanError> {
     let bindings = bind_observations(plan, snapshot)?;
     let mut capabilities = DataflowDirectionCapabilities::current();
-    capabilities.backward_reverse_semantics_complete = plan.discovery_complete();
+    // The backward solver refuses activation probes (`has_edge_kills`), so an
+    // Auto plan must not choose a direction that cannot answer.
+    capabilities.backward_reverse_semantics_complete =
+        plan.discovery_complete() && !plan.has_activation_probes();
     let requirements = output_requirements
         .with_bounded_snapshot(true)
         .with_complete_reverse_semantics(true);

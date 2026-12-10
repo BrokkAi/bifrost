@@ -30,13 +30,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub(super) trait WalkUnits {
     /// The live summary id of `unit_key`, or `None` when it is unavailable.
     fn fetch(&mut self, unit_key: [u8; 32]) -> Result<Option<i64>>;
-    /// Membership of an own endpoint. Foreign walking is shared; the
-    /// test-only legacy leg supplies its independent local row source.
+    /// Membership of an endpoint in the current unit's staged rows.
     fn own_export_present(
         &mut self,
         conn: &Connection,
         unit_key: [u8; 32],
-        _topology_id: i64,
         namespace: &str,
         target: (&str, &str),
     ) -> Result<bool> {
@@ -57,38 +55,16 @@ impl WalkUnits for super::ForeignReader<'_> {
     }
 }
 
-#[cfg(test)]
-pub(super) struct LegacyWalkUnits<'a, T>(pub(super) &'a mut T);
-#[cfg(test)]
-impl<T: WalkUnits> WalkUnits for LegacyWalkUnits<'_, T> {
-    fn fetch(&mut self, key: [u8; 32]) -> Result<Option<i64>> {
-        self.0.fetch(key)
-    }
-    fn note(&mut self, key: [u8; 32], kind: ReadKind) {
-        self.0.note(key, kind);
-    }
-    fn own_export_present(
-        &mut self,
-        conn: &Connection,
-        _unit_key: [u8; 32],
-        topology_id: i64,
-        namespace: &str,
-        target: (&str, &str),
-    ) -> Result<bool> {
-        Ok(conn.prepare_cached("/* debug-only */ SELECT EXISTS(SELECT 1 FROM main.rust_crate_exports WHERE topology_id=?1 AND module_path=?2 AND namespace=?3 AND name=?4)")?
-            .query_row(params![topology_id,target.0,namespace,target.1],|row|row.get(0))?)
-    }
-}
-
-pub(crate) const ENDPOINT_ROW_SQL: &str = "SELECT 1 FROM main.rust_resolution_unit_summary_exports
+pub(crate) const ENDPOINT_ROW_SQL: &str =
+    "SELECT 1 FROM main.rust_resolution_unit_summary_exports_surface
     WHERE summary_id = ?1 AND module_path = ?2 AND namespace = ?3 AND name = ?4
       AND visibility = 'public'
     LIMIT 1";
 
 /// The modules of one summary where a public alias row names the target.
 pub(crate) const ALIAS_MODULES_SQL: &str = "SELECT exports.module_path
-    FROM main.rust_resolution_unit_summary_exports AS exports
-      INDEXED BY rust_resolution_unit_summary_exports_alias_target
+    FROM main.rust_resolution_unit_summary_exports_surface AS exports
+      INDEXED BY rust_resolution_unit_summary_exports_surface_alias_target
     WHERE exports.target_unit_key = ?1 AND exports.target_module_path = ?2
       AND exports.target_name = ?3 AND exports.namespace = ?4
       AND exports.alias_identity_id = ?5 AND exports.summary_id = ?6
@@ -97,7 +73,7 @@ pub(crate) const ALIAS_MODULES_SQL: &str = "SELECT exports.module_path
 
 pub(crate) const MODULE_ROWS_SQL: &str = "SELECT module_path, name, origin, target_unit_key,
         target_module_path, target_name
-    FROM main.rust_resolution_unit_summary_exports
+    FROM main.rust_resolution_unit_summary_exports_surface
     WHERE summary_id = ?1 AND namespace = 'type' AND visibility = 'public'";
 
 /// Named re-export routes: a crate-root or `self` alias need not have an export row.
@@ -288,13 +264,11 @@ impl ExportWalk {
     /// the first direct dependency that publicly exposes it. `None` means the
     /// target is unproven: its unit is unavailable or lacks the name, or no direct
     /// dependency exposes it.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn export_target(
         &mut self,
         conn: &Connection,
         units: &mut impl WalkUnits,
         unit_key: [u8; 32],
-        topology_id: i64,
         namespace: &str,
         target: ([u8; 32], String, String),
         dependency_ordinals: &HashMap<[u8; 32], usize>,
@@ -305,7 +279,6 @@ impl ExportWalk {
             let published = units.own_export_present(
                 conn,
                 unit_key,
-                topology_id,
                 namespace,
                 (&target_module_path, &target_name),
             )?;
@@ -458,17 +431,6 @@ mod tests {
     struct Units(HashMap<[u8; 32], i64>);
 
     impl WalkUnits for Units {
-        fn own_export_present(
-            &mut self,
-            conn: &Connection,
-            unit_key: [u8; 32],
-            topology_id: i64,
-            namespace: &str,
-            target: (&str, &str),
-        ) -> Result<bool> {
-            LegacyWalkUnits(self).own_export_present(conn, unit_key, topology_id, namespace, target)
-        }
-
         fn fetch(&mut self, unit_key: [u8; 32]) -> Result<Option<i64>> {
             Ok(self.0.get(&unit_key).copied())
         }
@@ -500,7 +462,7 @@ mod tests {
             ("ok", "reexport", a),
         ] {
             conn.execute(
-                "INSERT INTO rust_resolution_unit_summary_exports(
+                "INSERT INTO rust_resolution_unit_summary_exports_surface(
                    summary_id, module_path, namespace, name, identity_id, visibility, origin,
                    target_unit_key, alias_identity_id, target_module_path, target_name)
                  VALUES(1, 'crate', 'type', ?1, 1, 'public', ?2, ?3, 1, 'crate', 'event')",
@@ -558,7 +520,7 @@ mod tests {
         }
         // The export row at `shadowed` publishes a module-less target in `a`.
         conn.execute(
-            "INSERT INTO rust_resolution_unit_summary_exports(
+            "INSERT INTO rust_resolution_unit_summary_exports_surface(
                summary_id, module_path, namespace, name, identity_id, visibility, origin,
                target_unit_key, alias_identity_id, target_module_path, target_name)
              VALUES(1, 'crate', 'type', 'shadowed', 1, 'public', 'reexport', ?1, 1, 'crate', 'item')",

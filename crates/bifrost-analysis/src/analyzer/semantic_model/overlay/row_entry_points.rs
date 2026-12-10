@@ -2,20 +2,167 @@
 
 use super::*;
 use crate::analyzer::store::active_models::FamilyRows;
-use crate::analyzer::store::cache_budget::StoreCacheBudget;
 use crate::analyzer::store::model_catalog::semantic_catalog_question;
 use crate::analyzer::store::semantic_composition::{
     ComposedGroupCacheKey, CompositionDiscoveryCacheKey, CompositionLookup,
     RequestSourceAnchorsKey, SearchCandidate, SearchCandidateStream, SearchGroup,
 };
-use brokk_bifrost_semantic::analyzer::semantic_model::catalog::{
+use brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::{
     CatalogError, statements as questions,
 };
-use brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen;
 use brokk_bifrost_store_api::catalog_params as named_params;
 use brokk_bifrost_store_api::model_catalog::{CatalogParam, CatalogRowError, CatalogValueType};
 use brokk_bifrost_store_api::semantic_composition::SemanticOverlayBuildIdentity;
 use composition::{CompositionGroupKey, RowCompositionReads};
+
+/// Raw IDs answered together by one pair of set reads when marking identity
+/// conflicts: large enough that the reads are few, small enough that the
+/// records one projection retains stay bounded.
+const IDENTITY_CONFLICT_CHUNK: usize = 256;
+
+type SearchInputsCache = brokk_bifrost_core::budgeted_value_cache::GenerationScopedValueCache<
+    [u8; 32],
+    crate::analyzer::store::semantic_composition::ComposedSearchInputs,
+>;
+
+/// A stale snapshot may still finish a request, but its fills belong only to
+/// that request and remain under the same owner budget.
+///
+/// `closed` is set under the `close_guard` mutex, which also orders private
+/// inserts against close. Acquisition reads `closed` only under the cache's
+/// flight-map lock and never takes `close_guard`, so a follower's wait for a
+/// leader blocks neither close nor another digest.
+struct RequestSearchInputs {
+    cache: SearchInputsCache,
+    close_guard: std::sync::Mutex<()>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl RequestSearchInputs {
+    fn new(cache: &SemanticCompositionCacheBudget) -> Self {
+        Self {
+            cache: SearchInputsCache::new(
+                cache.owner().region("request.composed-search-inputs", None),
+            ),
+            close_guard: std::sync::Mutex::new(()),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    fn insert(
+        &self,
+        digest: [u8; 32],
+        value: crate::analyzer::store::semantic_composition::ComposedSearchInputs,
+        owner: &crate::retention_budget::RetentionBudget,
+    ) -> crate::retention_budget::BudgetedValue<
+        crate::analyzer::store::semantic_composition::ComposedSearchInputs,
+    > {
+        let _guard = self
+            .close_guard
+            .lock()
+            .expect("request search region poisoned");
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            crate::retention_budget::BudgetedValue::request_only_charged(value, owner)
+        } else {
+            self.cache.insert_for_request(digest, value, owner)
+        }
+    }
+    fn retire(&self) {
+        let _guard = self
+            .close_guard
+            .lock()
+            .expect("request search region poisoned");
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.cache.invalidate_all();
+    }
+    fn acquire(
+        &self,
+        digest: &[u8; 32],
+        cancellation: &crate::CancellationToken,
+    ) -> Option<
+        brokk_bifrost_core::budgeted_value_cache::BudgetedValueAcquisition<
+            brokk_bifrost_core::budgeted_value_cache::GenerationKey<[u8; 32]>,
+            crate::analyzer::store::semantic_composition::ComposedSearchInputs,
+        >,
+    > {
+        self.cache
+            .acquire_unless_closed(digest, cancellation, &self.closed)
+    }
+    fn key(
+        cache: &SemanticCompositionCacheBudget,
+    ) -> brokk_bifrost_core::analyzer::outer_request::RequestEntryKey {
+        brokk_bifrost_core::analyzer::outer_request::RequestEntryKey::ComposedSearchInputs {
+            region: cache.composed_search_inputs.region().namespace(),
+        }
+    }
+    fn current(cache: &SemanticCompositionCacheBudget) -> Option<Arc<Self>> {
+        crate::analyzer::current_outer_request()?
+            .resource::<Self, std::convert::Infallible>(Self::key(cache), || {
+                Ok(Arc::new(Self::new(cache)))
+            })
+            .ok()
+    }
+}
+impl brokk_bifrost_core::analyzer::outer_request::RequestResource for RequestSearchInputs {
+    fn close(&self) {
+        self.retire();
+    }
+}
+impl Drop for RequestSearchInputs {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+fn ready_search_inputs(
+    cache: &SemanticCompositionCacheBudget,
+    key: &[u8; 32],
+    cancellation: &crate::CancellationToken,
+) -> Option<
+    crate::retention_budget::BudgetedValue<
+        crate::analyzer::store::semantic_composition::ComposedSearchInputs,
+    >,
+> {
+    let snapshot = crate::analyzer::i_analyzer::current_generation_snapshot();
+    debug_assert!(
+        !crate::analyzer::i_analyzer::current_resident_generation_required() || snapshot.is_some(),
+        "resident search input access lacks a lineage"
+    );
+    let shared = match snapshot {
+        Some(snapshot) => {
+            cache
+                .composed_search_inputs
+                .get_ready_in_generation(key, &snapshot, cancellation)
+        }
+        None => cache.composed_search_inputs.get_ready(key, cancellation),
+    };
+    shared.or_else(|| {
+        let request = crate::analyzer::current_outer_request()?;
+        let private =
+            request.resource_if_present::<RequestSearchInputs>(&RequestSearchInputs::key(cache))?;
+        private.cache.get_ready(key, cancellation)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn private_search_inputs_for_test(
+    cache: &SemanticCompositionCacheBudget,
+    key: &[u8; 32],
+    cancellation: &crate::CancellationToken,
+) -> Option<(
+    crate::retention_budget::BudgetedValue<
+        crate::analyzer::store::semantic_composition::ComposedSearchInputs,
+    >,
+    u64,
+)> {
+    let request = crate::analyzer::current_outer_request()?;
+    let private =
+        request.resource_if_present::<RequestSearchInputs>(&RequestSearchInputs::key(cache))?;
+    let value = private.cache.get_ready(key, cancellation)?;
+    Some((value, private.cache.observations().0))
+}
 
 #[derive(Default)]
 struct BackingKeyMemo {
@@ -326,7 +473,7 @@ fn debug_assert_search_spellings(candidates: &SearchGroup, symbols: &[SemanticMo
 #[derive(Debug, Clone)]
 pub(super) struct RowOverlay {
     pub(super) active: Arc<ResolvedActiveSemanticModels>,
-    pub(super) cache: Option<StoreCacheBudget>,
+    pub(super) cache: Option<SemanticCompositionCacheBudget>,
     pub(super) build_identity: SemanticOverlayBuildIdentity,
     anchors: locations::SourceLocationInputs,
     generated: Vec<SemanticModelSymbol>,
@@ -352,6 +499,16 @@ impl EffectiveSearchInputs {
         }
         digest.finalize().into()
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SELECTED_COMBINED_COMPOSITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_selected_combined_compositions_for_test() -> usize {
+    SELECTED_COMBINED_COMPOSITIONS.with(|count| count.replace(0))
 }
 
 impl RowOverlay {
@@ -440,7 +597,7 @@ impl RowOverlay {
         active: &Arc<ResolvedActiveSemanticModels>,
         generated: Vec<SemanticModelSymbol>,
         generated_relations: Vec<SemanticModelRelation>,
-        cache: Option<StoreCacheBudget>,
+        cache: Option<SemanticCompositionCacheBudget>,
         eager_symbols: &[SemanticModelSymbol],
     ) -> Self {
         let mut result = Self {
@@ -718,7 +875,7 @@ impl RowOverlay {
                 cancellation,
             )?
             .into_iter()
-            .flatten()
+            .flat_map(|group| group.symbols.clone())
             .collect())
     }
 
@@ -800,7 +957,7 @@ impl RowOverlay {
         reference: &TypeRef,
         selection: &ModelProviderSelection,
         cancellation: &crate::CancellationToken,
-    ) -> Result<Vec<Vec<SemanticModelSymbol>>, SemanticModelOverlayBuildError> {
+    ) -> Result<Vec<HeldGroup>, SemanticModelOverlayBuildError> {
         let anchor_open = LookupOpen::default();
         let anchors = self.anchor_view_scoped(&anchor_open, Some(language));
         if let Some(open) = anchor_open.get() {
@@ -900,7 +1057,7 @@ impl RowOverlay {
                 }
             }
         };
-        let mut symbols = Vec::new();
+        let mut selected_groups = Vec::new();
         for key in keys.iter() {
             if cancellation.is_cancelled() {
                 return Err(SemanticModelOverlayBuildError::Cancelled);
@@ -919,53 +1076,97 @@ impl RowOverlay {
                         selected_question("GROUP_OWNERS", key, reads.group_owners(&anchors, key))?;
                     let mut facets = HashSet::default();
                     let mut groups = Vec::new();
-                    // Partition before the shared kernel: both representative and
-                    // endpoint reads see at most one extracted defining provider.
-                    // Selected curated contributors remain available to every facet.
                     let has_extracted = owners.iter().any(|s| s.provenance.extraction.is_some());
-                    for owner in owners
-                        .iter()
-                        .filter(|s| !has_extracted || s.provenance.extraction.is_some())
-                    {
-                        let provider = ModelProvider::from(&owner.provenance);
-                        let input = self.selected_reads(
-                            language,
-                            selection,
-                            Some(&owner.provenance),
-                            cancellation,
-                        );
-                        let facet_reads = composition::GroupProjection::new(input.as_ref());
-                        let seed = CompositionGroupKey {
-                            language: owner.language.clone(),
-                            module_namespace: owner.kind == SemanticModelSymbolKind::Module,
-                            identity: owner.qualified_name.clone(),
-                        };
-                        let facet_owners = selected_question(
-                            "GROUP_OWNERS",
-                            &seed,
-                            facet_reads.group_owners(&anchors, &seed),
+                    // JoinedOwner requires the same raw owner ID in distinct
+                    // providers. Different-ID aliases can only publish facets.
+                    let shared_owner_id_across_providers = !has_extracted
+                        && owners.iter().enumerate().any(|(position, owner)| {
+                            owners[position + 1..].iter().any(|other| {
+                                owner.id == other.id
+                                    && (owner.provenance.pack_id != other.provenance.pack_id
+                                        || owner.provenance.pack_version
+                                            != other.provenance.pack_version
+                                        || owner.provenance.pack_digest
+                                            != other.provenance.pack_digest)
+                            })
+                        });
+                    let joined = if shared_owner_id_across_providers {
+                        #[cfg(test)]
+                        SELECTED_COMBINED_COMPOSITIONS.with(|count| count.set(count.get() + 1));
+                        let group = selected_question(
+                            "SELECTED_GROUP",
+                            key,
+                            reads.compose_group(&anchors, key),
                         )?;
-                        let facet_key =
-                            composition::group_key(&facet_owners.iter().collect::<Vec<_>>());
-                        if facets.insert((provider.clone(), facet_key.clone())) {
-                            groups.push(selected_question(
-                                "SELECTED_GROUP",
-                                &facet_key,
-                                facet_reads.compose_group(&anchors, &facet_key),
-                            )?);
+                        // Use the kernel's actual join outcome, including attached
+                        // contracts. Non-joining groups retain the baseline provider
+                        // facets rather than gaining cross-provider ambiguity.
+                        group
+                            .sidecar
+                            .iter()
+                            .any(|entry| matches!(entry, composition::GroupSidecar::JoinedOwner(_)))
+                            .then_some(group)
+                    } else {
+                        None
+                    };
+                    if let Some(group) = joined {
+                        groups.push(group);
+                    } else {
+                        // Partition before the shared kernel: both representative and
+                        // endpoint reads see at most one extracted defining provider.
+                        // Selected curated contributors remain available to every facet.
+                        for owner in owners
+                            .iter()
+                            .filter(|s| !has_extracted || s.provenance.extraction.is_some())
+                        {
+                            let provider = ModelProvider::from(&owner.provenance);
+                            let input = self.selected_reads(
+                                language,
+                                selection,
+                                Some(&owner.provenance),
+                                cancellation,
+                            );
+                            let facet_reads = composition::GroupProjection::new(input.as_ref());
+                            let seed = CompositionGroupKey {
+                                language: owner.language.clone(),
+                                module_namespace: owner.kind == SemanticModelSymbolKind::Module,
+                                identity: owner.qualified_name.clone(),
+                            };
+                            let facet_owners = selected_question(
+                                "GROUP_OWNERS",
+                                &seed,
+                                facet_reads.group_owners(&anchors, &seed),
+                            )?;
+                            let facet_key =
+                                composition::group_key(&facet_owners.iter().collect::<Vec<_>>());
+                            if facets.insert((provider.clone(), facet_key.clone())) {
+                                groups.push(selected_question(
+                                    "SELECTED_GROUP",
+                                    &facet_key,
+                                    facet_reads.compose_group(&anchors, &facet_key),
+                                )?);
+                            }
                         }
                     }
                     let mut groups = groups.into_iter();
                     let mut group = groups.next().expect("discovered group has an owner");
-                    for other in groups {
+                    for mut other in groups {
                         check_selected_cancellation(cancellation)?;
                         let offset = group.symbols.len();
+                        for entry in &mut other.sidecar {
+                            match entry {
+                                composition::GroupSidecar::Diagnostic(_) => {}
+                                composition::GroupSidecar::JoinedOwner(owner) => {
+                                    owner.symbol_index += offset;
+                                }
+                            }
+                        }
                         group
                             .source_indices
                             .extend(other.source_indices.into_iter().map(|i| i + offset));
                         group.symbols.extend(other.symbols);
                         group.relations.extend(other.relations);
-                        group.diagnostics.extend(other.diagnostics);
+                        group.sidecar.extend(other.sidecar);
                     }
                     self.augment_selected_group(
                         &key.language,
@@ -980,12 +1181,12 @@ impl RowOverlay {
                     }
                 }
             };
-            symbols.push(group.symbols.clone());
+            selected_groups.push(group);
         }
         if cancellation.is_cancelled() {
             return Err(SemanticModelOverlayBuildError::Cancelled);
         }
-        Ok(symbols)
+        Ok(selected_groups)
     }
 
     fn augment_selected_group(
@@ -1001,7 +1202,7 @@ impl RowOverlay {
             return Err(open.into());
         }
         let hook =
-            brokk_bifrost_semantic::analyzer::semantic_model::overlay::model_composition_language(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::overlay::model_composition_language(
                 language,
             );
         let original = symbols.len();
@@ -1301,9 +1502,10 @@ impl RowOverlay {
             });
             if let Some(value) = self.active().request_source().and_then(|source| {
                 let owner = source.jvm_reader(self.active()).ok()?;
-                let cache = &self.cache.as_ref()?.composed_search_inputs;
+                let cache = self.cache.as_ref()?;
                 [None, Some("jvm")].into_iter().find_map(|realm| {
-                    cache.get_ready(
+                    ready_search_inputs(
+                        cache,
                         &self.memoized_search_digest(&owner, realm)?,
                         &crate::CancellationToken::new(),
                     )
@@ -1364,7 +1566,108 @@ impl RowOverlay {
             .any(|shard| shard.decoded.is_none() && shard.manifest.language == language)
     }
 
+    /// Mark the symbols whose raw ID is also declared by another contributor
+    /// (another shard, member or owner record, or a generated symbol). The IDs
+    /// are answered in chunks, each with the set reads of one fresh projection,
+    /// and the generated symbols are indexed by ID once, so the cost is linear
+    /// in the symbols plus one pair of set reads per chunk.
     pub(super) fn mark_identity_conflicts(&self, symbols: &mut [SemanticModelSymbol]) {
+        self.mark_identity_conflicts_in_chunks(symbols, IDENTITY_CONFLICT_CHUNK);
+    }
+
+    pub(super) fn mark_identity_conflicts_in_chunks(
+        &self,
+        symbols: &mut [SemanticModelSymbol],
+        chunk_size: usize,
+    ) {
+        assert!(chunk_size > 0);
+        let anchors = locations::SourceAnchorView {
+            activation: &self.anchors,
+            request: None,
+        };
+        let reads = RowCompositionReads::activation_only(
+            self.active(),
+            &self.generated,
+            &self.generated_relations,
+        );
+        let generated = reads.generated_symbols_by_id();
+        let mut by_id = std::collections::BTreeMap::<&str, Vec<usize>>::new();
+        for (index, symbol) in symbols.iter().enumerate() {
+            by_id.entry(symbol.id.as_str()).or_default().push(index);
+        }
+        let ids = by_id.keys().copied().collect::<Vec<_>>();
+        let mut marked = Vec::new();
+        for chunk in ids.chunks(chunk_size) {
+            // One projection per chunk bounds the raw records it retains.
+            let projection = reads.projection();
+            let chunk_ids = chunk.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+            activation_owner_question(
+                &reads,
+                "TYPES_BY_IDS/MEMBERS_BY_IDS",
+                &chunk_ids,
+                projection.hydrate_ids(&chunk_ids),
+            );
+            for id in chunk {
+                // The chunk uses the hydrated set reads; a point read here
+                // would defeat the purpose and change the statement count.
+                // Generated symbols are part of the same projection.
+                let mut all = activation_owner_question(
+                    &reads,
+                    "TYPES_BY_ID/MEMBERS_BY_ID",
+                    id,
+                    projection.stored_symbols(&anchors, id),
+                );
+                all.extend(
+                    generated
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .map(|s| (*s).clone()),
+                );
+                let matches = by_id[id]
+                    .iter()
+                    .filter_map(|&index| {
+                        all.iter()
+                            .position(|other| other.provenance == symbols[index].provenance)
+                            .map(|other| (index, other))
+                    })
+                    .collect::<Vec<_>>();
+                composition::mark_symbol_identity_conflicts_with(&mut all);
+                for (index, other) in matches {
+                    marked.push((index, all[other].provenance.ambiguous));
+                }
+            }
+        }
+        for (index, ambiguous) in marked {
+            symbols[index].provenance.ambiguous = ambiguous;
+        }
+    }
+
+    /// The stored and generated symbols with this raw ID, as one point read.
+    #[cfg(test)]
+    pub(super) fn symbols_with_id_reference(&self, id: &str) -> Vec<SemanticModelSymbol> {
+        let anchors = locations::SourceAnchorView {
+            activation: &self.anchors,
+            request: None,
+        };
+        let reads = RowCompositionReads::activation_only(
+            self.active(),
+            &self.generated,
+            &self.generated_relations,
+        );
+        activation_owner_question(
+            &reads,
+            "TYPES_BY_ID/MEMBERS_BY_ID",
+            id,
+            reads.symbols_with_id(&anchors, id),
+        )
+    }
+
+    /// The per-ID form that [`Self::mark_identity_conflicts`] replaced: one
+    /// point read pair and one scan of the symbols for each distinct ID. It is
+    /// the oracle of the equivalence test.
+    #[cfg(test)]
+    pub(super) fn mark_identity_conflicts_reference(&self, symbols: &mut [SemanticModelSymbol]) {
         let anchors = locations::SourceAnchorView {
             activation: &self.anchors,
             request: None,
@@ -1392,7 +1695,7 @@ impl RowOverlay {
                         .map(|other| (index, other))
                 })
                 .collect::<Vec<_>>();
-            mark_symbol_identity_conflicts(&mut all);
+            composition::mark_symbol_identity_conflicts_with(&mut all);
             for (index, other) in matches {
                 symbols[index].provenance.ambiguous = all[other].provenance.ambiguous;
             }
@@ -1519,7 +1822,7 @@ impl RowOverlay {
                 id,
                 projection.symbols_with_id(anchors, id),
             );
-            mark_symbol_identity_conflicts(&mut symbols);
+            composition::mark_symbol_identity_conflicts_with(&mut symbols);
             symbols.retain(|s| self.row_language(&s.language));
             symbols_by_id.push(symbols);
         }
@@ -1683,7 +1986,8 @@ impl RowOverlay {
             return None;
         }
         let owner = source.jvm_reader(self.active()).ok()?;
-        let value = self.cache.as_ref()?.composed_search_inputs.get_ready(
+        let value = ready_search_inputs(
+            self.cache.as_ref()?,
             &self.memoized_search_digest(&owner, realm)?,
             &crate::CancellationToken::new(),
         )?;
@@ -1780,6 +2084,64 @@ impl RowOverlay {
         self.symbols_named_scoped(name, None)
     }
 
+    pub(super) fn folded_type_symbols_named(&self, name: &str, language: &str) -> LookupRows {
+        use brokk_bifrost_core::analyzer::model::{
+            DeclarationNameKind, declaration_name_folds_ascii_case,
+        };
+        assert!(declaration_name_folds_ascii_case(
+            language,
+            DeclarationNameKind::Type
+        ));
+        let realm = Some(brokk_bifrost_core::analyzer::model::semantic_pack_realm(
+            language,
+        ));
+        let (rows, open) = self.symbols_for_lookup(
+            CompositionLookup::FoldedTypeName {
+                language: language.to_owned(),
+                name: name.to_ascii_lowercase(),
+            },
+            |open| {
+                let reads = self.reads_for_realm(realm);
+                let mut ids = self.candidate_ids_with_reads(
+                    &reads,
+                    open,
+                    "TYPE_SPELLINGS_FOLDED",
+                    questions::TYPE_SPELLINGS_FOLDED,
+                    (name, language),
+                    named_params! { ":name": name, ":language": language },
+                );
+                ids.extend(
+                    self.generated
+                        .iter()
+                        .filter(|s| {
+                            s.language == language
+                                && folded_type_symbol(s)
+                                && (s.name.eq_ignore_ascii_case(name)
+                                    || s.qualified_name.eq_ignore_ascii_case(name)
+                                    || s.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)))
+                        })
+                        .map(|s| s.id.clone()),
+                );
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            },
+            realm,
+        );
+        (
+            rows.into_iter()
+                .filter(|s| {
+                    s.language == language
+                        && folded_type_symbol(s)
+                        && (s.name.eq_ignore_ascii_case(name)
+                            || s.qualified_name.eq_ignore_ascii_case(name)
+                            || s.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)))
+                })
+                .collect(),
+            open,
+        )
+    }
+
     pub(super) fn symbols_named_scoped(&self, name: &str, realm: Option<&str>) -> LookupRows {
         let (rows, open) = self.symbols_for_lookup(
             CompositionLookup::Name(name.to_owned()),
@@ -1830,6 +2192,21 @@ impl RowOverlay {
                         questions::MEMBERS_BY_OWNER_NAME,
                         (owner, member),
                         named_params! { ":owner": owner, ":name": member },
+                    ));
+                }
+                // Ruby's explicit member-domain names are synthesized on the
+                // projected symbol. Discover the owner/member through existing
+                // catalog rows; the final alias filter checks the domain.
+                if let Some((owner, member, _)) =
+                    crate::analyzer::semantic::oracle::dispatch::split_ruby_member_domain(name)
+                {
+                    ids.extend(self.candidate_ids_with_reads(
+                        &reads,
+                        open,
+                        "MEMBERS_QUALIFIED",
+                        questions::MEMBERS_QUALIFIED,
+                        (owner, member),
+                        named_params! { ":owner_name": owner, ":member": member },
                     ));
                 }
                 ids.extend(
@@ -2699,6 +3076,43 @@ impl RowOverlay {
         })
     }
 
+    /// Whether a fill that captured `receipt` may be published to the
+    /// generation cache and served to a request other than the one that built
+    /// it. This is the one admission rule for the publisher below and for the
+    /// activation search prefill: the publisher keeps any other fill
+    /// request-owned, so it dies with the request that built it.
+    fn fill_serves_later_requests(
+        receipt: &crate::analyzer::common::QueryCacheBuildReceipt,
+    ) -> bool {
+        receipt.is_complete()
+    }
+
+    /// Whether an activation search prefill under this request could publish a
+    /// value a later request may read. Binds the request's JVM reader, the
+    /// fill's first step, and asks [`Self::fill_serves_later_requests`] of its
+    /// binding receipt. The fill replays that receipt, so a binding the rule
+    /// refuses can never yield a publishable fill; a fill that proceeds does
+    /// not derive its reader twice. A failed bind proves nothing: the reader
+    /// does not memoize transient failures, so the fill is left to bind again.
+    pub(super) fn prefill_search_inputs_serve_later_requests(
+        &self,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> bool {
+        let Some(source) = self.active().request_source() else {
+            return false;
+        };
+        if source.reads_through_activation() {
+            return false;
+        }
+        let (owner, receipt) = crate::analyzer::common::capture_current_query_cache_build(|| {
+            source.jvm_reader(self.active())
+        });
+        if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+            return false;
+        }
+        owner.is_err() || Self::fill_serves_later_requests(&receipt)
+    }
+
     pub(super) fn with_search_symbols<T>(
         &self,
         patterns: &crate::analyzer::SearchSymbolPatternBatch,
@@ -2741,30 +3155,57 @@ impl RowOverlay {
         let cancellation = cancellation.unwrap_or(&default_cancellation);
         let reads = std::cell::OnceCell::new();
         let frozen;
+        let mut private = None;
         let acquisition = self.cache.as_ref().and_then(|cache| {
-            Some(
-                cache
-                    .composed_search_inputs
-                    .acquire(
-                        &self.memoized_search_digest_with_scope(&owner, realm, || {
-                            if reads.get().is_none() {
-                                reads
-                                    .set(self.search_reads_for_realm(realm, Some(cancellation))?)
-                                    .ok()
-                                    .expect("empty selection cell");
-                            }
-                            Some(
-                                reads
-                                    .get()
-                                    .expect("resolved selection")
-                                    .canonical_identity(),
-                            )
-                        })?,
-                        cancellation,
-                    )
-                    .0,
-            )
+            let digest = self.memoized_search_digest_with_scope(&owner, realm, || {
+                if reads.get().is_none() {
+                    reads
+                        .set(self.search_reads_for_realm(realm, Some(cancellation))?)
+                        .ok()
+                        .expect("empty selection cell");
+                }
+                Some(
+                    reads
+                        .get()
+                        .expect("resolved selection")
+                        .canonical_identity(),
+                )
+            })?;
+            let snapshot = crate::analyzer::i_analyzer::current_generation_snapshot();
+            debug_assert!(
+                !crate::analyzer::i_analyzer::current_resident_generation_required()
+                    || snapshot.is_some(),
+                "resident search input admission lacks a lineage"
+            );
+            match snapshot {
+                Some(snapshot) => match cache.composed_search_inputs.acquire_in_generation(
+                    &digest,
+                    &snapshot,
+                    cancellation,
+                ) {
+                    Some((acquisition, _)) => Some(acquisition),
+                    None => {
+                        let request_cache = RequestSearchInputs::current(cache)
+                            .unwrap_or_else(|| Arc::new(RequestSearchInputs::new(cache)));
+                        let result = request_cache.acquire(&digest, cancellation);
+                        if matches!(&result, Some(BudgetedValueAcquisition::Leader { .. })) {
+                            cache
+                                .composed_search_inputs
+                                .record_refill_after_retire(&digest, &snapshot);
+                        }
+                        private = Some(request_cache);
+                        result
+                    }
+                },
+                None => Some(
+                    cache
+                        .composed_search_inputs
+                        .acquire(&digest, cancellation)
+                        .0,
+                ),
+            }
         });
+        let observed_fill = matches!(&acquisition, Some(BudgetedValueAcquisition::Leader { .. }));
         let value = match acquisition {
             Some(BudgetedValueAcquisition::Cached { value }) => value,
             Some(BudgetedValueAcquisition::Cancelled | BudgetedValueAcquisition::Rejected) => {
@@ -2842,15 +3283,37 @@ impl RowOverlay {
                             .as_any()
                             .downcast_ref::<crate::analyzer::common::QueryCacheBuildReceipt>()
                             .expect("search inputs carry an analyzer receipt");
-                        if receipt.is_complete() {
-                            permit.publish_complete(value)
+                        if Self::fill_serves_later_requests(receipt) {
+                            let cache = self.cache.as_ref().expect("cache acquisition");
+                            let request_cache = private
+                                .get_or_insert_with(|| {
+                                    RequestSearchInputs::current(cache).unwrap_or_else(|| {
+                                        Arc::new(RequestSearchInputs::new(cache))
+                                    })
+                                })
+                                .clone();
+                            let digest = *permit.key().key();
+                            permit.publish_complete_with_fallback(value, cache.owner(), |value| {
+                                request_cache.insert(digest, value, cache.owner())
+                            })
                         } else {
                             // Refusing dependency reuse does not invalidate
                             // this request's complete catalog answer.
-                            permit.publish_request_owned(value)
+                            permit.publish_request_owned_accounted(
+                                value,
+                                self.cache.as_ref().expect("cache acquisition").owner(),
+                            )
                         }
                     }
-                    None => crate::retention_budget::BudgetedValue::request_only(value),
+                    None => match &self.cache {
+                        Some(cache) => {
+                            crate::retention_budget::BudgetedValue::request_only_charged(
+                                value,
+                                cache.owner(),
+                            )
+                        }
+                        None => crate::retention_budget::BudgetedValue::request_only(value),
+                    },
                     _ => unreachable!("handled acquisition"),
                 }
             }
@@ -2875,10 +3338,21 @@ impl RowOverlay {
             .collect::<Vec<_>>();
         records.sort_by_cached_key(|symbol| composition::owned_symbol_source_key(symbol));
         records.dedup_by(|a, b| a == b);
-        consume(
+        let result = consume(
             records.into_iter().map(SearchSymbolRef::Borrowed).collect(),
             !cancellation.is_cancelled(),
-        )
+        );
+        if observed_fill && let Some(cache) = &self.cache {
+            brokk_bifrost_core::profiling::note_with(|| {
+                let (hits, fills, refusals, prevented, reclaimed, outstanding, refills) =
+                    cache.composed_search_inputs.observations();
+                format!(
+                    "generation_search_inputs hits={hits} fill_leaders={fills} retired_refusals={refusals} retired_hit_preventions={prevented} reclaimed_entry_bytes={reclaimed} outstanding_retired_entry_bytes={outstanding} refill_after_retire={refills}"
+                )
+            });
+        }
+        drop(private);
+        result
     }
 
     /// All inputs are fixed by SearchCandidateKey: frozen overlay build,
@@ -3324,7 +3798,7 @@ impl RowOverlay {
         );
         let mut diagnostics = groups
             .iter()
-            .flat_map(|g| g.diagnostics.iter().cloned())
+            .flat_map(|g| g.diagnostics().cloned())
             .collect::<Vec<_>>();
         composition::normalize_diagnostics(&mut diagnostics);
         diagnostics.into_iter().map(Arc::new).collect()
@@ -4074,7 +4548,7 @@ fn check_selected_cancellation(
     Ok(())
 }
 
-fn selected_question<T>(
+pub(super) fn selected_question<T>(
     question: &'static str,
     key: impl std::fmt::Debug,
     result: Result<T, CatalogError>,
@@ -4090,7 +4564,8 @@ fn selected_question<T>(
 fn lookup_language(lookup: &CompositionLookup) -> Option<&str> {
     match lookup {
         CompositionLookup::SelectedId { language, .. }
-        | CompositionLookup::SelectedName { language, .. } => Some(language.as_str()),
+        | CompositionLookup::SelectedName { language, .. }
+        | CompositionLookup::FoldedTypeName { language, .. } => Some(language.as_str()),
         CompositionLookup::OwnerIdentity(key) => Some(key.language.as_str()),
         _ => None,
     }

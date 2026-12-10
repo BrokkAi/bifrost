@@ -225,6 +225,10 @@ pub(crate) fn coarse_index_for_test(path: &Path) -> CoarseIndexGuard {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct IgnoreInputs {
     inputs: Vec<(PathBuf, Option<FileIdentity>)>,
+    // The Git-visible environment this receipt was captured under. Plain data
+    // fixed at capture start, not a memo: `valid()` refuses the receipt once
+    // the live environment differs, and a witness hashes it.
+    git_env: Option<GitEnvironment>,
     index: Option<IndexReceipt>,
     selection: Option<RepositorySelection>,
     // Gitfile values are opaque: libgit2 canonicalizes aliases they contain.
@@ -398,9 +402,10 @@ impl super::WorkspaceEnumeration {
     pub(super) fn candidate_directories(
         self,
         root: &Path,
+        owned: super::AnalyzerOwnedPaths,
         include: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
     ) -> io::Result<BTreeSet<PathBuf>> {
-        let traversal = self.candidate_walk(root, include)?;
+        let traversal = self.candidate_walk(root, owned, include)?;
         let mut directories = BTreeSet::from([root.to_path_buf()]);
         for entry in traversal.builder.build() {
             let entry = entry.map_err(io::Error::other)?;
@@ -444,6 +449,7 @@ impl super::WorkspaceEnumeration {
     pub(super) fn candidate_walk(
         self,
         root: &Path,
+        owned: super::AnalyzerOwnedPaths,
         include: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
     ) -> io::Result<WorkspaceCandidateWalk> {
         let native = self == Self::Git;
@@ -463,7 +469,6 @@ impl super::WorkspaceEnumeration {
         let filter_failure = Arc::clone(&failure);
         let pruned_parents = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
         let filter_parents = Arc::clone(&pruned_parents);
-        let owned = super::AnalyzerOwnedPaths::new(root);
         let mut builder = super::workspace_walk_builder(root);
         builder
             .follow_links(false)
@@ -473,10 +478,7 @@ impl super::WorkspaceEnumeration {
             .filter_entry(move |entry| {
                 #[cfg(test)]
                 PREFLIGHT_WALK_ENTRIES.with(|count| count.set(count.get() + 1));
-                if entry.file_name() == std::ffi::OsStr::new(".git")
-                    || owned.contains(entry.path())
-                    || !include(entry)
-                {
+                if owned.contains(entry.path()) || !include(entry) {
                     return false;
                 }
                 if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
@@ -531,6 +533,7 @@ fn timestamp_bound(nanos: i128) -> Result<SystemTime, Arc<io::Error>> {
 /// Success grants no certificate; the update owns the strict final check.
 pub(super) fn preflight(
     root: &Path,
+    owned: &super::AnalyzerOwnedPaths,
     enumeration: super::WorkspaceEnumeration,
     receipt: Option<&InputReceipt>,
     changed: &BTreeSet<crate::analyzer::ProjectFile>,
@@ -613,7 +616,7 @@ pub(super) fn preflight(
     }
     if !scopes.is_empty() {
         let candidates = enumeration
-            .candidate_directories(root, move |entry| {
+            .candidate_directories(root, owned.clone(), move |entry| {
                 scopes
                     .iter()
                     .any(|scope| scope.starts_with(entry.path()) || entry.path().starts_with(scope))
@@ -763,6 +766,11 @@ pub(super) fn preflight(
     Ok(acquisition)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static WITNESS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl IgnoreInputs {
     pub(super) fn paths(&self) -> impl Iterator<Item = &Path> {
         self.inputs.iter().map(|(path, _)| path.as_path())
@@ -849,6 +857,104 @@ impl IgnoreInputs {
         self.racy_pre_known_proxy
     }
 
+    pub(super) fn witness_environment_is_current(&self) -> bool {
+        self.git_env.is_some_and(|captured| {
+            captured.witness_eligible && current_git_environment() == captured
+        })
+    }
+
+    /// The ignore-inputs witness of one finished receipt: its identity when
+    /// the receipt may certify one, else None. Only the listing value and the
+    /// update decision use it; reuse and confirmation compare
+    /// [`Self::identity_digest`]. Two values certify the same inputs only when
+    /// both are `Some` and equal.
+    ///
+    /// None when the environment injects configuration from sources the
+    /// receipt does not sample (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`),
+    /// or when the live environment no longer equals the captured one.
+    pub(super) fn witness(&self, git: bool, rules: [u8; 32]) -> Option<[u8; 32]> {
+        #[cfg(test)]
+        WITNESS_CALLS.with(|calls| calls.set(calls.get() + 1));
+        self.witness_environment_is_current()
+            .then(|| self.identity_digest(git, rules))
+            .flatten()
+    }
+
+    /// A digest of everything this receipt says the listing's ignore decisions
+    /// depend on, whether or not the environment lets it certify a witness.
+    /// None only for a receipt that captured no environment.
+    ///
+    /// It covers the rules digest of the matcher, the enumeration mode, the
+    /// whole process environment the receipt was captured under, the
+    /// repository selection, gitfile discovery root, realpath witnesses, every
+    /// recorded input with its full stat identity, the proxies of pre-known
+    /// inputs and the Git index membership digest (never its stat state).
+    /// It is process-local and in-memory: nothing persists it.
+    ///
+    /// A pre-known proxy contributes its requested path and its existing
+    /// ancestor, not the ancestor's stat identity: `renew` resamples that
+    /// identity, and a symlinked dotfile's home directory changes it on
+    /// unrelated churn. What the proxy protects is covered by `inputs` (the
+    /// file's own identity) and `realpath_witnesses` (the link target), and
+    /// `finish` already refuses a capture whose proxy moved during the read.
+    pub(super) fn identity_digest(&self, git: bool, rules: [u8; 32]) -> Option<[u8; 32]> {
+        use crate::analyzer::canonical_hash::CanonicalHasher;
+        let environment = self.git_env?;
+        fn path(hash: &mut CanonicalHasher, path: &Path) {
+            hash.value(path.as_os_str().as_encoded_bytes());
+        }
+        fn selection(hash: &mut CanonicalHasher, value: &RepositorySelection) {
+            path(hash, &value.git_dir);
+            path(hash, &value.common_dir);
+            path(hash, &value.workdir);
+        }
+        let mut hash = CanonicalHasher::new(b"workspace-ignore-inputs-witness-v1");
+        hash.field("enumeration", &[u8::from(git)]);
+        hash.field("rules", &rules);
+        hash.field("environment", &environment.digest);
+        hash.value(&[u8::from(self.selection.is_some())]);
+        if let Some(value) = &self.selection {
+            selection(&mut hash, value);
+        }
+        hash.value(&[u8::from(self.gitfile_discovery_root.is_some())]);
+        if let Some(value) = &self.gitfile_discovery_root {
+            path(&mut hash, value);
+        }
+        let mut realpaths = self.realpath_witnesses.iter().collect::<Vec<_>>();
+        realpaths.sort_unstable();
+        hash.sequence("realpaths", &realpaths, |hash, (source, target)| {
+            path(hash, source);
+            path(hash, target);
+        });
+        let mut inputs = self.inputs.iter().collect::<Vec<_>>();
+        inputs.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0).then_with(|| {
+                a.1.as_ref()
+                    .map(FileIdentity::digest)
+                    .cmp(&b.1.as_ref().map(FileIdentity::digest))
+            })
+        });
+        hash.sequence("inputs", &inputs, |hash, (name, identity)| {
+            path(hash, name);
+            hash.value(&[u8::from(identity.is_some())]);
+            if let Some(identity) = identity {
+                hash.value(&identity.digest());
+            }
+        });
+        let proxies = self.pre_known_proxies.iter().collect::<Vec<_>>();
+        hash.sequence("proxies", &proxies, |hash, (requested, (ancestor, _))| {
+            path(hash, requested);
+            path(hash, ancestor);
+        });
+        hash.value(&[u8::from(self.index.is_some())]);
+        if let Some(index) = &self.index {
+            selection(&mut hash, &index.selection);
+            path(&mut hash, &index.path);
+            hash.value(&index.digest);
+        }
+        Some(hash.finish())
+    }
+
     pub(crate) fn same_inputs(&self, other: &Self) -> bool {
         // Parallel discovery order is not part of the receipt. Each receipt's
         // valid() has already checked every duplicate observation individually.
@@ -869,6 +975,12 @@ impl IgnoreInputs {
     }
 
     pub(crate) fn valid(&self) -> io::Result<bool> {
+        if self
+            .git_env
+            .is_some_and(|captured| captured != current_git_environment())
+        {
+            return Ok(false);
+        }
         for (path, before) in &self.inputs {
             if &stat_identity(path)? != before {
                 return Ok(false);
@@ -1164,8 +1276,10 @@ pub(crate) fn git(
         &BoundedProcessRequest {
             program: "git".into(),
             args: args.iter().map(Into::into).collect(),
-            env: vec![("GIT_OPTIONAL_LOCKS".into(), "0".into())],
-            clear_env: false,
+            // The same hardened environment as `git status`, so a receipt's
+            // `git config` and `git var` read what status reads.
+            env: crate::gitblob::hardened_git_environment(),
+            clear_env: true,
             cwd: root.to_path_buf(),
             stdin: None,
             timeout: Duration::from_secs(30),
@@ -1444,7 +1558,7 @@ pub(crate) struct GitPreInputs {
     pub filter_drivers: Vec<String>,
 }
 
-type GitPreInputsCacheKey = (PathBuf, Vec<(std::ffi::OsString, std::ffi::OsString)>);
+type GitPreInputsCacheKey = (PathBuf, [u8; 32]);
 
 /// A count cap rather than a charge to the warm process's byte budget: that
 /// budget (`StoreCacheBudget`) lives in the store crate, and an entry holds
@@ -1458,26 +1572,77 @@ type GitPreInputsCacheEntry = (GitPreInputsCacheKey, SystemTime, GitPreInputs);
 
 static GIT_PRE_INPUT_CACHE: OnceLock<Mutex<VecDeque<GitPreInputsCacheEntry>>> = OnceLock::new();
 
-/// The requested root, spelled exactly as given, and the environment that
-/// selects or supplies configuration the receipt does not record as a file:
-/// the home and XDG locations, and every `GIT_CONFIG*` variable, which covers
-/// `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`,
-/// `GIT_CONFIG_PARAMETERS` and the injected `GIT_CONFIG_COUNT`,
-/// `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` entries. No lexical
-/// normalization of the root: `..` after a symlink can name another location,
-/// and the entry's realpath witness re-checks only the spelling that captured
-/// it.
+/// The requested root, spelled exactly as given, and the digest of the whole
+/// process environment. Git consults variables no allow-list can complete
+/// (`PATH` picks the git binary and its default system config, `GIT_EXEC_PATH`
+/// its runtime, `GIT_CONFIG*`, home and XDG fallbacks, repository and pathspec
+/// overrides), so every variable is part of the key. No lexical normalization
+/// of the root: `..` after a symlink can name another location, and the
+/// entry's realpath witness re-checks only the spelling that captured it.
 fn git_pre_inputs_cache_key(root: &Path) -> GitPreInputsCacheKey {
-    let mut environment = std::env::vars_os()
-        .filter(|(name, _)| {
-            name.to_str().is_some_and(|name| {
-                matches!(name, "HOME" | "USERPROFILE" | "XDG_CONFIG_HOME")
-                    || name.starts_with("GIT_CONFIG")
-            })
-        })
-        .collect::<Vec<_>>();
-    environment.sort_unstable();
-    (root.to_path_buf(), environment)
+    (root.to_path_buf(), current_git_environment().digest)
+}
+
+/// The Git environment a receipt was captured under. Identity and witness
+/// eligibility are separate: `digest` hashes the whole process environment and
+/// every reuse, confirmation and validity check compares it, so any changed
+/// variable refuses reuse. It is process-local and never persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GitEnvironment {
+    digest: [u8; 32],
+    /// False when the environment injects configuration from sources the
+    /// receipt cannot sample as files (`GIT_CONFIG_COUNT` pairs and
+    /// `GIT_CONFIG_PARAMETERS`, which an external parent can change without
+    /// any watched file moving): the receipt keeps its own identity, but no
+    /// witness certifies it. `GIT_CONFIG_GLOBAL`, `_SYSTEM` and `_NOSYSTEM`
+    /// name files the receipt samples, so they stay eligible.
+    witness_eligible: bool,
+}
+
+/// Variables whose presence makes a receipt ineligible for a witness.
+const UNSAMPLED_CONFIG_VARIABLES: [&[u8]; 2] = [b"GIT_CONFIG_COUNT", b"GIT_CONFIG_PARAMETERS"];
+
+fn git_environment_of(
+    environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    case_insensitive: bool,
+) -> GitEnvironment {
+    // Raw OsString bytes, never lossy. Windows names are case-insensitive, so
+    // they sort by folded name first; Unix sorts by raw bytes.
+    let mut pairs = environment.into_iter().collect::<Vec<_>>();
+    if case_insensitive {
+        pairs.sort_by_cached_key(|(name, value)| {
+            (
+                name.to_ascii_uppercase().into_encoded_bytes(),
+                name.as_encoded_bytes().to_vec(),
+                value.as_encoded_bytes().to_vec(),
+            )
+        });
+    } else {
+        pairs.sort_unstable();
+    }
+    let witness_eligible = !pairs.iter().any(|(name, _)| {
+        let bytes = if case_insensitive {
+            name.to_ascii_uppercase().into_encoded_bytes()
+        } else {
+            name.as_encoded_bytes().to_vec()
+        };
+        UNSAMPLED_CONFIG_VARIABLES.contains(&bytes.as_slice())
+    });
+    let mut hash =
+        crate::analyzer::canonical_hash::CanonicalHasher::new(b"workspace-git-environment-v2");
+    // `value` length-prefixes each field, so ("A", "BC") != ("AB", "C").
+    hash.sequence("environment", &pairs, |hash, (name, value)| {
+        hash.value(name.as_encoded_bytes());
+        hash.value(value.as_encoded_bytes());
+    });
+    GitEnvironment {
+        digest: hash.finish(),
+        witness_eligible,
+    }
+}
+
+fn current_git_environment() -> GitEnvironment {
+    git_environment_of(std::env::vars_os(), cfg!(windows))
 }
 
 /// Reuse a recent pre-input receipt only when its capture was outside the
@@ -1516,7 +1681,10 @@ pub(crate) fn git_pre_inputs(root: &Path) -> io::Result<GitPreInputs> {
 }
 
 fn capture_git_pre_inputs(root: &Path) -> io::Result<GitPreInputs> {
-    let mut inputs = IgnoreInputs::default();
+    let mut inputs = IgnoreInputs {
+        git_env: Some(current_git_environment()),
+        ..IgnoreInputs::default()
+    };
     // Keep the requested spelling: canonicalizing it first would lose a root
     // alias whose retarget changes the selected subtree within one repository.
     inputs.record_realpath(root.to_path_buf())?;
@@ -1804,6 +1972,18 @@ pub(crate) fn git_receipt(
 // home_dir() is HOME on Unix but USERPROFILE on Windows, so record the files
 // that resolver reads rather than the Git path's home() candidate.
 pub(crate) fn walk_globals(root: &Path, inputs: &mut IgnoreInputs) -> io::Result<()> {
+    // A fallback receipt arrives with the environment its Git capture saw.
+    // The walk must read under that same environment.
+    let environment = current_git_environment();
+    if inputs
+        .git_env
+        .is_some_and(|captured| captured != environment)
+    {
+        return Err(io::Error::other(
+            "Git environment changed between receipt captures",
+        ));
+    }
+    inputs.git_env = Some(environment);
     inputs.record_pre_known(walk_home()?.join(".gitconfig"))?;
     inputs.record_pre_known(walk_xdg()?.join("git/config"))?;
     if let Some(path) = ignore::gitignore::gitconfig_excludes_path() {
@@ -1815,7 +1995,23 @@ pub(crate) fn walk_globals(root: &Path, inputs: &mut IgnoreInputs) -> io::Result
     // root rule is pre-known because it can change before the walk starts;
     // descendant rules are captured by the walk's directory observations.
     inputs.record_pre_known(root.join(".gitignore"))?;
-    inputs.record_pre_known(root.join(".git/info/exclude"))?;
+    let dot_git = root.join(".git");
+    let non_directory = match std::fs::metadata(&dot_git) {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if non_directory {
+        inputs.record_pre_known(dot_git.clone())?;
+    }
+    // ignore 0.4.27 dir.rs:273-280, 941-984 does not resolve gitfiles
+    // with workspace_walk_builder's require_git(false) (project.rs:2611).
+    // If require_git becomes true, resolve and track the common-dir exclude.
+    if let Err(error) = inputs.record_pre_known(dot_git.join("info/exclude"))
+        && !(error.kind() == io::ErrorKind::NotADirectory && non_directory)
+    {
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -1849,5 +2045,344 @@ mod windows_tests {
         assert!(
             inputs.names_changed_input(&BTreeSet::from([ProjectFile::new(root, ".bifrostignore")]))
         );
+    }
+}
+
+#[cfg(test)]
+mod witness_tests {
+    use super::*;
+    use crate::analyzer::project::IgnoreTestEnvironment;
+    use brokk_bifrost_test_macros::hardwon;
+
+    fn env(pairs: &[(&str, &str)], case_insensitive: bool) -> GitEnvironment {
+        git_environment_of(
+            pairs
+                .iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect::<Vec<(std::ffi::OsString, std::ffi::OsString)>>(),
+            case_insensitive,
+        )
+    }
+
+    #[test]
+    #[hardwon(
+        "#19773: a variable Git consults (PATH selects the git binary and its default system config) must reach the environment identity"
+    )]
+    fn every_variable_changes_the_environment_digest() {
+        let base = env(&[], false);
+        for name in [
+            "PATH",
+            "GIT_EXEC_PATH",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "USERPROFILE",
+            "GIT_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_WORK_TREE",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_CONFIG",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "AN_UNRELATED_VARIABLE",
+        ] {
+            let one = env(&[(name, "one")], false);
+            let two = env(&[(name, "two")], false);
+            assert!(one.witness_eligible, "{name}");
+            assert_ne!(one, base, "{name} is skipped");
+            assert_ne!(one, two, "{name} value is ignored");
+            assert_eq!(one, env(&[(name, "one")], false));
+        }
+    }
+
+    #[test]
+    #[hardwon("#19773: raw concatenation of environment pairs made distinct environments equal")]
+    fn environment_pairs_are_framed_and_order_independent() {
+        assert_ne!(env(&[("A", "BC")], false), env(&[("AB", "C")], false));
+        assert_ne!(
+            env(&[("A", "B"), ("C", "D")], false),
+            env(&[("A", "BC"), ("", "D")], false)
+        );
+        assert_eq!(
+            env(&[("A", "1"), ("B", "2"), ("C", "3")], false),
+            env(&[("C", "3"), ("A", "1"), ("B", "2")], false)
+        );
+        assert_eq!(
+            env(&[("A", "1"), ("b", "2")], true),
+            env(&[("b", "2"), ("A", "1")], true)
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#19773: GIT_CONFIG_COUNT and GIT_CONFIG_PARAMETERS inject configuration from unwatched sources and must not certify a witness"
+    )]
+    fn unsampled_configuration_is_not_witness_eligible_but_still_identifies() {
+        let zero = env(&[("GIT_CONFIG_COUNT", "0")], false);
+        let injected = env(
+            &[
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "core.excludesFile"),
+                ("GIT_CONFIG_VALUE_0", "/x"),
+            ],
+            false,
+        );
+        assert!(!zero.witness_eligible);
+        assert!(!injected.witness_eligible);
+        assert!(!env(&[("GIT_CONFIG_PARAMETERS", "'a.b=c'")], false).witness_eligible);
+        assert_ne!(zero, injected, "injected pairs are part of the identity");
+        assert_ne!(zero, env(&[], false));
+        // The sampled override files stay eligible.
+        for name in [
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+        ] {
+            assert!(env(&[(name, "x")], false).witness_eligible, "{name}");
+        }
+        assert!(!env(&[("Git_Config_Count", "1")], true).witness_eligible);
+        assert!(
+            env(&[("Git_Config_Count", "1")], false).witness_eligible,
+            "Windows names are case-insensitive"
+        );
+    }
+
+    #[test]
+    #[hardwon("#19773: Windows mixed-case environment names were dropped from the identity")]
+    fn windows_names_sort_folded_and_hash_raw() {
+        assert_ne!(
+            env(&[("Git_Config_Global", "one")], true),
+            env(&[("Git_Config_Global", "two")], true)
+        );
+        assert_ne!(
+            env(&[("Home", "h")], true),
+            env(&[], true),
+            "mixed-case names are hashed"
+        );
+        // Names equal after folding order by the raw name, then the value.
+        assert_eq!(
+            env(&[("Path", "1"), ("PATH", "2")], true),
+            env(&[("PATH", "2"), ("Path", "1")], true)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[hardwon("#19773: a non-UTF-8 Git variable name or value was dropped from the witness")]
+    fn non_utf8_names_and_values_are_hashed() {
+        use std::os::unix::ffi::OsStrExt;
+        let value = std::ffi::OsStr::from_bytes(b"\xff\xfe");
+        let other = std::ffi::OsStr::from_bytes(b"\xff\xfd");
+        let build = |value: &std::ffi::OsStr| {
+            git_environment_of(
+                [(std::ffi::OsString::from("HOME"), value.to_os_string())],
+                false,
+            )
+        };
+        assert_ne!(build(value), build(other));
+        assert_ne!(build(value), env(&[], false));
+        let named = git_environment_of(
+            [(
+                std::ffi::OsStr::from_bytes(b"GIT_CONFIG_\xff").to_os_string(),
+                std::ffi::OsString::from("x"),
+            )],
+            false,
+        );
+        assert_ne!(named, env(&[], false));
+    }
+
+    fn inputs() -> IgnoreInputs {
+        IgnoreInputs {
+            git_env: Some(current_git_environment()),
+            ..IgnoreInputs::default()
+        }
+    }
+
+    fn selection(tag: &str) -> RepositorySelection {
+        RepositorySelection {
+            git_dir: format!("{tag}/git").into(),
+            common_dir: format!("{tag}/common").into(),
+            workdir: format!("{tag}/work").into(),
+        }
+    }
+
+    #[test]
+    #[hardwon("#19773: an identity that omits part of the receipt certifies changed ignore inputs")]
+    fn identity_covers_every_receipt_field() {
+        // Hold the shared environment lock: the receipt hashes the live
+        // environment, and a concurrent test must not change it mid-test.
+        let temp = tempfile::tempdir().unwrap();
+        let _environment = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let rules = [3; 32];
+        let witness = |inputs: &IgnoreInputs| inputs.identity_digest(true, rules);
+        let base = inputs();
+        let base_witness = witness(&base).expect("hashed environment");
+        assert_eq!(witness(&inputs()), Some(base_witness));
+        assert_eq!(
+            base.witness(true, rules),
+            Some(base_witness),
+            "an eligible receipt's witness is its identity"
+        );
+        // The rules digest and the enumeration mode.
+        assert_ne!(base.identity_digest(true, [4; 32]), Some(base_witness));
+        assert_ne!(base.identity_digest(false, rules), Some(base_witness));
+        // Every receipt field, one at a time.
+        let mut changed = inputs();
+        changed.selection = Some(selection("a"));
+        let selected = witness(&changed).unwrap();
+        assert_ne!(selected, base_witness);
+        changed.selection = Some(selection("b"));
+        assert_ne!(witness(&changed), Some(selected));
+        let mut changed = inputs();
+        changed.gitfile_discovery_root = Some("root".into());
+        assert_ne!(witness(&changed), Some(base_witness));
+        let mut changed = inputs();
+        changed.realpath_witnesses = vec![("a".into(), "b".into())];
+        let one = witness(&changed).unwrap();
+        assert_ne!(one, base_witness);
+        changed.realpath_witnesses = vec![("a".into(), "c".into())];
+        assert_ne!(witness(&changed), Some(one));
+        let mut changed = inputs();
+        changed.inputs = vec![("rule".into(), None)];
+        let absent = witness(&changed).unwrap();
+        assert_ne!(absent, base_witness);
+        changed.inputs = vec![(
+            "rule".into(),
+            Some(stat_identity(Path::new(".")).unwrap().unwrap()),
+        )];
+        assert_ne!(witness(&changed), Some(absent));
+        // Discovery order of the inputs is not part of the witness.
+        let (a, b) = (PathBuf::from("a"), PathBuf::from("b"));
+        let mut forward = inputs();
+        forward.inputs = vec![(a.clone(), None), (b.clone(), None)];
+        let mut backward = inputs();
+        backward.inputs = vec![(b, None), (a, None)];
+        assert_eq!(witness(&forward), witness(&backward));
+        // A pre-known proxy contributes its requested path and ancestor.
+        let identity = stat_identity(Path::new(".")).unwrap().unwrap();
+        let mut changed = inputs();
+        changed
+            .pre_known_proxies
+            .insert("dir".into(), ("ancestor".into(), identity.clone()));
+        let proxied = witness(&changed).unwrap();
+        assert_ne!(proxied, base_witness);
+        changed
+            .pre_known_proxies
+            .insert("dir".into(), ("elsewhere".into(), identity));
+        assert_ne!(witness(&changed), Some(proxied));
+        // The index: path, selection and membership digest.
+        let index = |digest: u8, path: &str, tag: &str| IndexReceipt {
+            selection: selection(tag),
+            path: path.into(),
+            state: Mutex::new(None),
+            digest: [digest; 32],
+        };
+        let mut changed = inputs();
+        changed.index = Some(index(1, "index", "a"));
+        let indexed = witness(&changed).unwrap();
+        assert_ne!(indexed, base_witness);
+        for other in [
+            index(2, "index", "a"),
+            index(1, "other", "a"),
+            index(1, "index", "b"),
+        ] {
+            changed.index = Some(other);
+            assert_ne!(witness(&changed), Some(indexed));
+        }
+        // The index's stat state is not part of the witness.
+        changed.index = Some(IndexReceipt {
+            state: Mutex::new(stat_identity(Path::new(".")).unwrap()),
+            ..index(1, "index", "a")
+        });
+        assert_eq!(witness(&changed), Some(indexed));
+    }
+
+    #[test]
+    #[hardwon(
+        "#19773: a receipt captured under another environment must never certify or be reused"
+    )]
+    fn witness_requires_the_captured_environment_to_be_current_and_certifiable() {
+        let temp = tempfile::tempdir().unwrap();
+        let _environment = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let mut uncaptured = inputs();
+        uncaptured.git_env = None;
+        assert_eq!(uncaptured.witness(true, [0; 32]), None);
+        assert_eq!(uncaptured.identity_digest(true, [0; 32]), None);
+        let mut stale = inputs();
+        stale.git_env = Some(GitEnvironment {
+            digest: [9; 32],
+            witness_eligible: true,
+        });
+        assert_eq!(stale.witness(true, [0; 32]), None);
+        assert!(
+            !stale.valid().unwrap(),
+            "a changed environment refuses reuse"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#19773: witness eligibility leaked into identity, so GIT_CONFIG_COUNT made every confirmation fail"
+    )]
+    fn ineligible_environment_keeps_identity_but_no_witness() {
+        let temp = tempfile::tempdir().unwrap();
+        let _environment = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let rules = [3; 32];
+        let name = "GIT_CONFIG_COUNT";
+        let previous = std::env::var_os(name);
+        unsafe { std::env::set_var(name, "0") };
+        let (first, second) = (inputs(), inputs());
+        let observed = (
+            first.witness(true, rules),
+            first.identity_digest(true, rules),
+            second.identity_digest(true, rules),
+            first.valid().unwrap(),
+        );
+        match previous {
+            Some(previous) => unsafe { std::env::set_var(name, previous) },
+            None => unsafe { std::env::remove_var(name) },
+        }
+        assert_eq!(observed.0, None, "injected configuration cannot certify");
+        assert!(observed.1.is_some());
+        assert_eq!(observed.1, observed.2, "two passes agree");
+        assert!(observed.3, "the unchanged environment is still valid");
+        assert_ne!(
+            observed.1,
+            inputs().identity_digest(true, rules),
+            "the injected variable is part of the identity"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#19773: PATH selects the git binary and its default system config, so changing it must refuse reuse"
+    )]
+    fn changing_any_variable_changes_identity_and_refuses_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let _environment = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let rules = [3; 32];
+        let captured = inputs();
+        let before = captured.identity_digest(true, rules).unwrap();
+        for name in ["PATH", "GIT_EXEC_PATH", "AN_UNRELATED_VARIABLE"] {
+            let previous = std::env::var_os(name);
+            let mut changed = previous.clone().unwrap_or_default();
+            changed.push("-changed");
+            unsafe { std::env::set_var(name, &changed) };
+            let moved = inputs().identity_digest(true, rules).unwrap();
+            let valid = captured.valid().unwrap();
+            let witness = captured.witness(true, rules);
+            match previous {
+                Some(previous) => unsafe { std::env::set_var(name, previous) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+            assert_ne!(moved, before, "{name}");
+            assert!(!valid, "{name} left the receipt reusable");
+            assert_eq!(witness, None, "{name} left a stale witness");
+        }
+        assert!(captured.valid().unwrap());
+        assert_eq!(captured.identity_digest(true, rules), Some(before));
     }
 }

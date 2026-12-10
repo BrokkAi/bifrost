@@ -2,21 +2,21 @@
 mod jvm_extraction_tests {
     use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
 
-    use brokk_bifrost_analysis::analyzer::store::source_facts::declaration_visibility_tests::JAVA_SOURCE;
+    use brokk_bifrost_store::analyzer::store::source_facts::declaration_visibility_tests::JAVA_SOURCE;
 
-    use brokk_bifrost_analysis::analyzer::store::source_facts::declaration_visibility_tests::VisibilitySnapshot;
+    use brokk_bifrost_store::analyzer::store::source_facts::declaration_visibility_tests::VisibilitySnapshot;
 
-    use brokk_bifrost_analysis::analyzer::store::source_facts::declaration_visibility_tests::assert_metadata_read_plan;
+    use brokk_bifrost_store::analyzer::store::source_facts::declaration_visibility_tests::assert_metadata_read_plan;
 
-    use brokk_bifrost_analysis::analyzer::store::source_facts::declaration_visibility_tests::assert_source_visibility_properties;
+    use brokk_bifrost_store::analyzer::store::source_facts::declaration_visibility_tests::assert_source_visibility_properties;
 
-    use brokk_bifrost_analysis::analyzer::store::source_facts::declaration_visibility_tests::blob_id;
+    use brokk_bifrost_store::analyzer::store::source_facts::declaration_visibility_tests::blob_id;
 
-    use brokk_bifrost_analysis::analyzer::store::source_facts::declaration_visibility_tests::by_declaration_visibility;
+    use brokk_bifrost_store::analyzer::store::source_facts::declaration_visibility_tests::by_declaration_visibility;
 
-    use brokk_bifrost_analysis::analyzer::store::source_facts::declaration_visibility_tests::visibility_snapshot;
+    use brokk_bifrost_store::analyzer::store::source_facts::declaration_visibility_tests::visibility_snapshot;
 
-    use brokk_bifrost_analysis::analyzer::store::source_facts::declaration_visibility_tests::visibility_workspace;
+    use brokk_bifrost_store::analyzer::store::source_facts::declaration_visibility_tests::visibility_workspace;
 
     use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
     use brokk_bifrost_core::hash::HashMap as CoreHashMap;
@@ -27,13 +27,13 @@ mod jvm_extraction_tests {
     use brokk_bifrost_jvm_analysis::analyzer::java::adapter::JavaAdapter;
 
     #[cfg(test)]
-    use brokk_bifrost_analysis::analyzer::store::test_blob_oid as oid_for;
+    use brokk_bifrost_store::analyzer::store::test_blob_oid as oid_for;
 
     use brokk_bifrost_analysis::analyzer::store::test_support::parse_state;
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
 
-    use brokk_bifrost_analysis::analyzer::store::stored_unit_keys;
+    use brokk_bifrost_store::analyzer::store::stored_unit_keys;
 
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState;
@@ -47,7 +47,8 @@ mod jvm_extraction_tests {
         assert_source_visibility_properties(&state);
         let oid = oid_for(JAVA_SOURCE.as_bytes());
         let path = fixture.root().join("java-declaration-visibility.db");
-        let store = AnalyzerStore::open_persistent(&path).expect("open Java visibility store");
+        let store =
+            ConcreteAnalyzerStore::open_persistent(&path).expect("open Java visibility store");
         let generation = store.current_generation("java").expect("Java generation");
         let mut stale_projection = state.clone();
         for (unit, alternatives) in &mut stale_projection.signature_metadata {
@@ -67,7 +68,7 @@ mod jvm_extraction_tests {
         }
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 generation,
                 &JavaAdapter,
@@ -98,7 +99,8 @@ mod jvm_extraction_tests {
         }
         drop(store);
 
-        let reopened = AnalyzerStore::open_persistent(&path).expect("reopen Java visibility store");
+        let reopened =
+            ConcreteAnalyzerStore::open_persistent(&path).expect("reopen Java visibility store");
         let generation = reopened
             .current_generation("java")
             .expect("reopened Java generation");
@@ -136,11 +138,11 @@ mod jvm_extraction_tests {
         assert!(state.source_declaration_metadata.is_empty());
         assert!(facts.native_declaration_sources.is_empty());
         let oid = oid_for(b"empty-java-visibility");
-        let store = AnalyzerStore::open_ephemeral().expect("empty Java visibility store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("empty Java visibility store");
         let generation = store.current_generation("java").expect("Java generation");
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 generation,
                 &JavaAdapter,
@@ -215,12 +217,13 @@ mod jvm_extraction_tests {
                     .expect("fixture has a native bridge with source visibility");
                 facts.native_declaration_sources.remove(native_index);
             }
-            let store = AnalyzerStore::open_ephemeral().expect("failed Java publication store");
+            let store =
+                ConcreteAnalyzerStore::open_ephemeral().expect("failed Java publication store");
             let oid = oid_for(format!("failed-{missing}-java-visibility").as_bytes());
             let generation = store.current_generation("java").expect("Java generation");
             let error = store
                 .write_parsed_blob_at_generation(
-                    &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                    &brokk_bifrost_store::analyzer::store::test_blob_file(),
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                     generation,
                     &JavaAdapter,
@@ -278,12 +281,12 @@ mod jvm_extraction_tests {
     )]
     fn legacy_visibility_rows_cannot_override_a_canonical_java_publication() {
         let (_fixture, _file, state) = java_fixture();
-        let store = AnalyzerStore::open_ephemeral().expect("legacy projection store");
+        let store = ConcreteAnalyzerStore::open_ephemeral().expect("legacy projection store");
         let oid = oid_for(b"legacy-does-not-win-java-visibility");
         let generation = store.current_generation("java").expect("Java generation");
         store
             .write_parsed_blob_at_generation(
-                &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                &brokk_bifrost_store::analyzer::store::test_blob_file(),
                 &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                 generation,
                 &JavaAdapter,
@@ -322,7 +325,7 @@ mod jvm_extraction_tests {
              ) VALUES(?1, ?2, ?3)",
                     params![id, semantic_key, stale],
                 )?;
-                Ok::<(), brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                Ok::<(), brokk_bifrost_store::analyzer::store::StoreError>(())
             })
             .expect("inject controlled stale legacy row");
         let conn = store
@@ -346,12 +349,12 @@ mod jvm_extraction_tests {
         use brokk_bifrost_core::cancellation::CancellationToken;
         for corruption in ["marker", "source", "property", "version"] {
             let (fixture, file, state) = java_fixture();
-            let store = AnalyzerStore::open_ephemeral().expect("corruption test store");
+            let store = ConcreteAnalyzerStore::open_ephemeral().expect("corruption test store");
             let oid = oid_for(format!("corrupt-{corruption}-java-visibility").as_bytes());
             let generation = store.current_generation("java").expect("Java generation");
             store
                 .write_parsed_blob_at_generation(
-                    &brokk_bifrost_analysis::analyzer::store::test_blob_file(),
+                    &brokk_bifrost_store::analyzer::store::test_blob_file(),
                     &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java"),
                     generation,
                     &JavaAdapter,
@@ -394,7 +397,7 @@ mod jvm_extraction_tests {
                     &snapshots,
                     &requests,
                     &CancellationToken::default(),
-                    &brokk_bifrost_analysis::analyzer::store::CandidateFqMemo::default(),
+                    &brokk_bifrost_store::analyzer::store::CandidateFqMemo::default(),
                     |_| {},
                 )
             };
@@ -417,8 +420,7 @@ mod jvm_extraction_tests {
                  PRAGMA foreign_keys = ON;"
                 ),
                 "property" => format!(
-                    "DROP TRIGGER source_declaration_visibilities_no_delete_after_seal;
-                 DELETE FROM source_declaration_visibilities
+                    "UPDATE source_declarations SET visibility = NULL
                   WHERE blob_id = {id}
                     AND declaration_id = (SELECT declaration_id
                                             FROM source_declaration_metadata_bridges
@@ -438,9 +440,9 @@ mod jvm_extraction_tests {
             };
             store
                 .conn
-                .execute(move |conn| {
+                .execute_fixture(move |conn| {
                     conn.execute_batch(&sql)?;
-                    Ok::<(), brokk_bifrost_analysis::analyzer::store::StoreError>(())
+                    Ok::<(), brokk_bifrost_store::analyzer::store::StoreError>(())
                 })
                 .expect("apply controlled visibility corruption");
             assert!(
@@ -661,11 +663,11 @@ mod jvm_extraction_tests {
         snapshot
     }
     fn assert_reader_coherence(
-        store: &AnalyzerStore,
+        store: &ConcreteAnalyzerStore,
         file: &brokk_bifrost_core::analyzer::model::ProjectFile,
         state: &FileState,
         oid: git2::Oid,
-        generation: brokk_bifrost_analysis::analyzer::store::GenerationId,
+        generation: brokk_bifrost_store::analyzer::store::GenerationId,
     ) {
         let expected = &state.signature_metadata;
         let hydrated = store

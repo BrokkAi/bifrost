@@ -235,10 +235,13 @@ impl CallRelationProvider for GoNativeCallRelations {
                 brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget::default(),
             cancellation: request.cancellation,
         };
-        let resolution =
-            crate::analyzer::usages::get_definition::go::resolve_go_definition_for_special_dispatch(
-                query,
-            );
+        let resolution = brokk_bifrost_analysis::analyzer::usages::get_definition::definition_resolution_from_bounded(
+            crate::analyzer::go::native_points::map_go_definition_evidence(
+                crate::analyzer::go::native_points::resolve_go_definition_with_evidence_bounded(query, || {}),
+            ),
+            brokk_bifrost_core::analyzer::model::Language::Go,
+            brokk_bifrost_analysis::analyzer::languages::StructuralReceiverResolver::definition_authority(&crate::analyzer::go::native_points::GoNativeRolloutPoints),
+        );
         let mut lookup =
             brokk_bifrost_analysis::analyzer::usages::call_relations::dispatch_selected_call(
                 request.analyzer,

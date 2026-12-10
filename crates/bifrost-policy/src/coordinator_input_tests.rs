@@ -320,6 +320,7 @@ fn weak_head_finding_keeps_weak_diff_identity() {
     .unwrap();
     assert_eq!(weak.identity_stability(), FindingIdentityStability::Weak);
     let run = PolicyRun::try_new(
+        None,
         source_run.policy_id().clone(),
         source_run.policy_hash(),
         PolicyAnalysisType::Match,
@@ -683,10 +684,10 @@ fn completed_unqualified_persisted_base_is_not_admitted() {
     let evidence = replay_evidence(
         effective_grant(
             PolicyBatchBudget::default(),
-            certified_source_census(&workspace, &subtree).unwrap(),
+            certified_source_census(&workspace, &subtree, None).unwrap(),
         ),
         PolicyRegistryLimits::default(),
-        certified_source_census(&workspace, &subtree).unwrap(),
+        certified_source_census(&workspace, &subtree, None).unwrap(),
     );
     let row = PolicyEvaluationRow {
         cut_hint_digest: None,
@@ -824,11 +825,11 @@ fn persisted_base_replays_only_while_its_selection_reads_hold() {
         WorkspaceUnitInputs::of(&workspace, None, None),
     );
     key.base_tree_oid = subtree.tree_id().to_string();
-    let census = certified_source_census(&workspace, &subtree).unwrap();
+    let census = certified_source_census(&workspace, &subtree, None).unwrap();
     let evidence = replay_evidence(
         effective_grant(PolicyBatchBudget::default(), census),
         PolicyRegistryLimits::default(),
-        certified_source_census(&workspace, &subtree).unwrap(),
+        certified_source_census(&workspace, &subtree, None).unwrap(),
     );
     // The reads a Go evaluation consumed, as the authority answers them now.
     let read = |name: &str, answer: Option<StableDigest>| {
@@ -988,9 +989,11 @@ fn persisted_base_replays_only_while_its_selection_reads_hold() {
             .unwrap()
             .store()
             .clone();
-        analyzer_store.conn.execute(move |conn| {
-            assert!(conn.execute(change, []).unwrap() > 0, "{change}");
-        });
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer_store.as_ref())
+            .conn
+            .execute(move |conn| {
+                assert!(conn.execute(change, []).unwrap() > 0, "{change}");
+            });
         assert!(
             replay(&workspace).is_none(),
             "{change}: same names, changed discovery state"
@@ -1099,7 +1102,9 @@ fn stored_evaluation_row_is_not_served_under_a_bumped_icfg_pair() {
         assert_ne!(&current, other);
     }
 
-    let store = workspace.store().expect("persisted store");
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().expect("persisted store").as_ref(),
+    );
     assert!(
         store
             .policy_evaluation_for_key(&current, &[0; 32])
@@ -1131,7 +1136,7 @@ fn stored_evaluation_row_is_not_served_under_a_bumped_icfg_pair() {
     let diagnostic = PolicyDiagnostic::try_new(
         PolicyDiagnosticCode::CodeQuery {
             code: crate::finding::PolicyCodeQueryDiagnostic::try_from(
-                brokk_bifrost_rql::CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                brokk_bifrost_rql_api::structural::results::CodeQueryDiagnosticCode::SemanticAnalysisPartial,
             )
             .unwrap(),
         },
@@ -1304,8 +1309,8 @@ fn invalid_enum_newline_is_escaped_in_report_diagnostic() {
 /// then evaluates again with one unrelated tracked file edited at the head.
 mod export_determined_base_reuse {
     use super::*;
-    use brokk_bifrost_analysis::analyzer::WorkspaceFactFamily;
     use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, LookupQuestion, ReadKey};
+    use brokk_bifrost_analysis::analyzer::{FactSubject, WorkspaceFactFamily};
 
     static ENVIRONMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1328,7 +1333,7 @@ mod export_determined_base_reuse {
         crate::test_support::evaluation_options("2026-07-27").with_diff_base("HEAD".to_owned())
     }
 
-    fn base_state(root: &Path) -> IncrementalBaseState {
+    fn base_outcome(root: &Path) -> PolicyBatchOutcome {
         evaluate_policy_files_with_limits(
             root,
             &[PathBuf::from("policy.rqlp")],
@@ -1338,9 +1343,13 @@ mod export_determined_base_reuse {
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
         .unwrap()
-        .incremental()
-        .expect("incremental review")
-        .base()
+    }
+
+    fn base_state(root: &Path) -> IncrementalBaseState {
+        base_outcome(root)
+            .incremental()
+            .expect("incremental review")
+            .base()
     }
 
     /// The evaluation row the last run stored for the base tree.
@@ -1399,6 +1408,209 @@ mod export_determined_base_reuse {
         std::fs::write(path, content).unwrap();
     }
 
+    fn discovery_taint_policy(language: &str) -> String {
+        format!(
+            r#"(policy :schema-version 1 :id "test.taint" :name "Taint" :message "M" :severity warning
+          :analysis (analysis :type taint :mode may :call-modeling (call-modeling :unmodeled optimistic)
+            :sources (endpoint-set :entries [(source :id src :display-name "source" :categories [input.user]
+              :selector (rql :schema-version 1 (language {language} (call :callee (name "source"))))
+              :bind return-value :labels [attacker-controlled])])
+            :sinks (endpoint-set :entries [(sink :id sink :display-name "sink" :categories [data.sensitive]
+              :selector (rql :schema-version 1 (language {language} (call :callee (name "sink"))))
+              :dangerous-operand (argument :index 0) :accepts [attacker-controlled])])))"#
+        )
+    }
+
+    #[test]
+    fn discovery_provider_diff_base_replays() {
+        let policy = discovery_taint_policy("javascript");
+        let root = commit_repo(&[
+            ("policy.rqlp", &policy),
+            (
+                "package.json",
+                "{\"name\":\"fixture\",\"version\":\"1.0.0\"}",
+            ),
+            (
+                "app.js",
+                "function source() { return 1; }\nfunction sink(x) {}\nfunction run() { sink(source()); }\n",
+            ),
+        ]);
+        assert_eq!(base_state(root.path()), IncrementalBaseState::Evaluated);
+        let row = stored_row(root.path());
+        assert!(
+            !families(&row).contains(&WorkspaceFactFamily::DependencyDiscoveryEvidence),
+            "{row:?}"
+        );
+        touch(root.path(), "app.js", "// head edit\n");
+        assert_eq!(base_state(root.path()), IncrementalBaseState::Reused);
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn unit_discovery_count(root: &Path) -> (i64, i64) {
+        let workspace = WorkspaceAnalyzer::build_persisted(
+            Arc::new(owned_policy_project(root).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        store.read_conn().unwrap().query_row(
+            "SELECT count(*), count(*) FILTER (WHERE k.workspace_fact_family='unit_dependency_discovery_evidence' AND k.languages='javascript') FROM policy_unit_reads r JOIN policy_read_keys k ON k.read_id=r.read_id",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap()
+    }
+
+    fn taint_discovery_fixture() -> tempfile::TempDir {
+        let policy = discovery_taint_policy("javascript").replace(
+            r#"(language javascript (call :callee (name "sink")))"#,
+            r#"(language javascript (call-argument :formal-index 0 (call-bindings (call-shape (call :callee (name "sink"))))))"#,
+        );
+        commit_repo(&[
+            ("policy.rqlp", &policy),
+            (
+                "package.json",
+                "{\"name\":\"fixture\",\"version\":\"1.0.0\"}",
+            ),
+            (
+                "app.js",
+                "function source() { return process.argv[2]; }\nfunction sink(x) { console.log(x); }\nfunction run() { const raw = source(); sink(raw); }\nrun();\n",
+            ),
+        ])
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#18614: taint compilation replay promoted unit discovery into diff-base selection"
+    )]
+    fn discovery_taint_compilation_preserves_unit_receipt_and_reuses_base() {
+        let root = taint_discovery_fixture();
+        let (cold, reads) = crate::taint_policy::with_taint_compilation_reads_for_test(|| {
+            base_outcome(root.path())
+        });
+        assert!(
+            !cold.report().runs()[0].findings().is_empty(),
+            "the source reaches the sink"
+        );
+        assert_eq!(
+            cold.report().runs()[0].engine().map(|engine| engine.name()),
+            Some("icfg")
+        );
+        assert!(
+            reads.iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    question: LookupQuestion::WorkspaceFact {
+                        family: WorkspaceFactFamily::UnitDependencyDiscoveryEvidence,
+                        language: Language::JavaScript,
+                        subject: FactSubject::Whole,
+                    },
+                    ..
+                }
+            )),
+            "taint compilation must retain discovery: {reads:?}"
+        );
+        assert_eq!(
+            cold.incremental().unwrap().base(),
+            IncrementalBaseState::Evaluated
+        );
+        assert!(
+            !families(&stored_row(root.path()))
+                .contains(&WorkspaceFactFamily::DependencyDiscoveryEvidence)
+        );
+        touch(root.path(), "app.js", "// head edit\n");
+        assert_eq!(base_state(root.path()), IncrementalBaseState::Reused);
+    }
+
+    #[test]
+    fn persisted_call_binding_unit_replay_keeps_discovery_out_of_evaluation() {
+        let policy = r#"(policy :schema-version 1 :id "test.discovery-replay" :name "Discovery replay" :message "Target" :severity warning :analysis (analysis :type assertion (bind :name calls :query (rql :schema-version 1 (call-bindings (call-shape (call :callee "target"))))) (group :name by-call :by (calls.id) (aggregate :name violations :op count)) (assert :group by-call :value violations :cardinality (exactly 0))))"#;
+        let root = commit_repo(&[
+            ("policy.rqlp", policy),
+            (
+                "package.json",
+                "{\"name\":\"fixture\",\"version\":\"1.0.0\"}",
+            ),
+            (
+                "app.js",
+                "function target(x) { return x; }\nfunction run() { return target(1); }\n",
+            ),
+        ]);
+        let cold = base_outcome(root.path());
+        assert!(!cold.report().runs()[0].findings().is_empty());
+        assert!(
+            unit_discovery_count(root.path()).1 > 0,
+            "the first run published discovery-bearing units: {:?}",
+            unit_discovery_count(root.path())
+        );
+        let workspace = WorkspaceAnalyzer::build_persisted(
+            Arc::new(owned_policy_project(root.path()).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        store.execute_selection_publication(|conn| {
+            assert!(conn.execute("DELETE FROM policy_evaluations", []).unwrap() > 0);
+        });
+        drop(workspace);
+        let replayed = base_outcome(root.path());
+        assert_eq!(
+            replayed.incremental().unwrap().base(),
+            IncrementalBaseState::Evaluated
+        );
+        let run = &replayed.incremental().unwrap().policies()[0];
+        assert!(
+            run.base_units_reused > 0,
+            "the base must replay a persisted unit: {run:?}"
+        );
+        assert!(unit_discovery_count(root.path()).1 > 0);
+        assert!(
+            !families(&stored_row(root.path()))
+                .contains(&WorkspaceFactFamily::DependencyDiscoveryEvidence)
+        );
+        touch(root.path(), "app.js", "// head edit\n");
+        assert_eq!(base_state(root.path()), IncrementalBaseState::Reused);
+    }
+
+    #[test]
+    fn discovery_rust_direct_diff_base_still_refuses() {
+        let policy = discovery_taint_policy("rust");
+        let root = commit_repo(&[
+            ("policy.rqlp", &policy),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "use external::source;\nfn sink(_: i32) {}\nfn run() { sink(source()); }\n",
+            ),
+        ]);
+        assert_eq!(base_state(root.path()), IncrementalBaseState::Evaluated);
+        let row = stored_row(root.path());
+        assert!(
+            row.selection_reads.iter().any(|read| matches!(
+                &read.key,
+                ReadKey::Lookup {
+                    question: LookupQuestion::WorkspaceFact {
+                        family: WorkspaceFactFamily::DependencyDiscoveryEvidence,
+                        language: Language::Rust,
+                        subject: FactSubject::Whole
+                    },
+                    ..
+                }
+            )),
+            "{row:?}"
+        );
+        touch(root.path(), "src/lib.rs", "// head edit\n");
+        assert_eq!(base_state(root.path()), IncrementalBaseState::Evaluated);
+    }
+
     const POLICY: &str = r#"(policy :schema-version 1 :id "test.persisted" :name "Persisted" :message "M" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (function :name "Target"))))"#;
     const PROJECT: &str = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>"#;
 
@@ -1442,9 +1654,9 @@ mod export_determined_base_reuse {
         );
     }
 
-    /// An uninitialized submodule contributes no listing omission and an
-    /// initialized one an unknown omission, so the export is not a function of
-    /// its tree and its row is not admitted as an export.
+    /// A pinned revision tree treats every gitlink as opaque without probing
+    /// the live checkout for an initialized submodule, so its listing is not a
+    /// function of the tree and no certified base row is stored for reuse.
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#11607: a tree holding a gitlink was admitted as an export although its listing depends on the checkout"
@@ -1472,17 +1684,16 @@ mod export_determined_base_reuse {
         run_git(root.path(), &["commit", "-m", "gitlink"]);
         std::fs::create_dir_all(root.path().join("vendored")).unwrap();
         assert_eq!(base_state(root.path()), IncrementalBaseState::Evaluated);
-        let row = stored_row(root.path());
         assert!(
-            families(&row).contains(&WorkspaceFactFamily::CSharpCompilationConfiguration),
-            "{:?}",
-            row.selection_reads
+            base_row(root.path()).is_none(),
+            "a tree holding a gitlink must not store a reusable base row"
         );
-        assert_eq!(row.selection_view, SelectionView::Worktree);
-        // The head is the base tree, so the checkout-dependent read still holds.
-        assert_eq!(base_state(root.path()), IncrementalBaseState::Reused);
+        // The head is the base tree, yet nothing certified exists to reuse.
+        assert_eq!(base_state(root.path()), IncrementalBaseState::Evaluated);
+        assert!(base_row(root.path()).is_none());
         touch(root.path(), "Other.cs", "// an unrelated edit\n");
         assert_eq!(base_state(root.path()), IncrementalBaseState::Evaluated);
+        assert!(base_row(root.path()).is_none());
     }
 
     /// An initialized submodule is an export that is not a function of its
@@ -1515,7 +1726,9 @@ mod export_determined_base_reuse {
             let workspace = revision.workspace();
             let inventory = workspace.analyzer().source_file_inventory();
             let analyzer = workspace.analyzer();
-            let store = workspace.store().unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
             let snapshot = store
                 .workspace_snapshots_for_current_languages(
                     &brokk_bifrost_analysis::analyzer::store::WorkspaceId::for_root(export.root()),
@@ -1693,7 +1906,7 @@ mod export_determined_base_reuse {
         );
     }
 
-    const JAVA_POLICY: &str = r#"(policy :schema-version 1 :id "test.persisted" :name "Persisted" :message "M" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (call :callee "add"))))"#;
+    const JAVA_POLICY: &str = r#"(policy :schema-version 1 :id "test.persisted" :name "Persisted" :message "M" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (call-sites-from (enclosing-decl (call :callee "add"))))))"#;
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -1708,7 +1921,25 @@ mod export_determined_base_reuse {
             .path()
             .join(".m2/repository/com/example/lib/1.0/lib-1.0.jar");
         std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
-        std::fs::write(&jar, b"not a jar").unwrap();
+        let write_jar = || {
+            use brokk_bifrost_jvm_analysis::analyzer::jvm::external::{
+                TestClassFile, TestClassMethod, write_test_class_jar,
+            };
+            write_test_class_jar(
+                &jar,
+                &[TestClassFile {
+                    internal_name: "com/example/Lib",
+                    super_internal_name: "java/lang/Object",
+                    methods: &[TestClassMethod {
+                        name: "add",
+                        descriptor: "()V",
+                        is_static: false,
+                    }],
+                    private_nested: false,
+                }],
+            );
+        };
+        write_jar();
         let (old_home, old_java) = (std::env::var_os("HOME"), std::env::var_os("JAVA_HOME"));
         // SAFETY: the lock above serializes every test that reads these.
         unsafe {
@@ -1723,13 +1954,24 @@ mod export_determined_base_reuse {
             ),
             (
                 "src/A.java",
-                "import java.util.List;\nclass A { void f(List<String> l) { l.add(\"x\"); } }\n",
+                "import com.example.Lib;\nclass A { void f(Lib l) { l.add(); } }\n",
             ),
             ("src/Other.java", "class Other { void g() {} }\n"),
         ]);
         let outcome = std::panic::catch_unwind(|| {
             assert_eq!(base_state(root.path()), IncrementalBaseState::Evaluated);
             let row = stored_row(root.path());
+            assert!(
+                row.selection_reads.iter().any(|read| matches!(
+                    read.key,
+                    ReadKey::Lookup {
+                        kind: LookupKind::ExternalSelection,
+                        ..
+                    }
+                )),
+                "dependency selection must be recorded: {:?}",
+                row.selection_reads
+            );
             let gaps = row
                 .selection_reads
                 .iter()
@@ -1765,7 +2007,7 @@ mod export_determined_base_reuse {
                 IncrementalBaseState::Evaluated,
                 "the environment part changed"
             );
-            std::fs::write(&jar, b"not a jar").unwrap();
+            write_jar();
             // A changed JDK.
             // SAFETY: as above.
             unsafe { std::env::set_var("JAVA_HOME", home.path().join("no-such-jdk")) };
@@ -1784,4 +2026,419 @@ mod export_determined_base_reuse {
         }
         outcome.unwrap();
     }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18309+a15184ef2db9: empty exclusion glob made password-in-configuration-file inconclusive"
+)]
+fn configuration_exclusions_refresh_on_in_memory_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    std::fs::write(path.join("main.py"), "print(1)\n").unwrap();
+    #[cfg(unix)]
+    std::fs::create_dir(path.join("empty-target")).unwrap();
+    std::fs::write(path.join("config.json"), r#"{"password":"secret"}"#).unwrap();
+    let policy = r#"(policy :schema-version 1 :id "test.config-exclusions" :name "Config" :message "Secret" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (except (except (where "**/*.json" "**/*.yaml" (configuration-facts :format [json yaml] :node-kind member :role object_member :scalar-kind string :key ["password" "passwd" "pwd" "secret" "token"])) (configuration-facts :format [json yaml] :node-kind member :role object_member :scalar-kind string :key ["password" "passwd" "pwd" "secret" "token"] :value "")) (union (where "**/package.json" (configuration-facts :format json :node-kind member)) (where "**/*.template.json" (configuration-facts :format json :node-kind member)))))))"#;
+    std::fs::write(path.join("policy.rqlp"), policy).unwrap();
+    let project = Arc::new(
+        brokk_bifrost_analysis::analyzer::FilesystemProject::new(path.to_path_buf()).unwrap(),
+    );
+    let mut workspace =
+        WorkspaceAnalyzer::build_persisted(project, AnalyzerConfig::default()).unwrap();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let run = |workspace: &WorkspaceAnalyzer, complete: bool| {
+        let outcome = evaluate_policy_files_with_analyzer(
+            path,
+            &[PathBuf::from("policy.rqlp")],
+            workspace,
+            &flow,
+            &crate::test_support::evaluation_options("2026-07-27"),
+            None,
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let runs = outcome.report().runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].completion().is_exhaustive(),
+            complete,
+            "{:?}",
+            runs[0]
+        );
+        if complete {
+            assert_eq!(runs[0].findings().len(), 1, "{:?}", runs[0]);
+        }
+    };
+    // The first complete answer has an empty configuration seed.
+    std::fs::write(path.join("empty.rqlp"), r#"(policy :schema-version 1 :id "test.empty-config" :name "Empty" :message "M" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (where "**/*.template.json" (configuration-facts :format json :node-kind member)))))"#).unwrap();
+    // Full refresh recaptures listing membership for the next evaluation.
+    let empty = evaluate_policy_files_with_analyzer(
+        path,
+        &[PathBuf::from("empty.rqlp")],
+        &workspace,
+        &flow,
+        &crate::test_support::evaluation_options("2026-07-27"),
+        None,
+        &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+    )
+    .unwrap();
+    assert!(
+        empty.report().runs()[0].completion().is_complete(),
+        "{:?}",
+        empty.report()
+    );
+    assert!(empty.report().runs()[0].findings().is_empty());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("empty-target", path.join("linked-directory")).unwrap();
+        workspace = workspace.update_all();
+        let evaluate = |workspace: &WorkspaceAnalyzer| {
+            evaluate_policy_files_with_analyzer(
+                path,
+                &[PathBuf::from("empty.rqlp")],
+                workspace,
+                &flow,
+                &crate::test_support::evaluation_options("2026-07-27"),
+                None,
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap()
+        };
+        let warm = evaluate(&workspace);
+        let fresh_project = Arc::new(
+            brokk_bifrost_analysis::analyzer::FilesystemProject::new(path.to_path_buf()).unwrap(),
+        );
+        let fresh_workspace =
+            WorkspaceAnalyzer::build_persisted(fresh_project, AnalyzerConfig::default()).unwrap();
+        let fresh = evaluate(&fresh_workspace);
+        let warm_run = &warm.report().runs()[0];
+        let fresh_run = &fresh.report().runs()[0];
+        assert!(!warm_run.completion().is_exhaustive());
+        assert_eq!(warm_run.completion(), fresh_run.completion());
+        let codes_and_messages = |run: &brokk_bifrost_policy_api::PolicyRun| {
+            run.diagnostics()
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        format!("{:?}", diagnostic.code()),
+                        diagnostic.message().to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let warm_diagnostics = codes_and_messages(warm_run);
+        assert!(
+            warm_diagnostics
+                .iter()
+                .any(|(code, _)| code.contains("PathDerivationIncomplete")),
+            "{warm_diagnostics:?}"
+        );
+        assert_eq!(warm_diagnostics, codes_and_messages(fresh_run));
+        std::fs::remove_file(path.join("linked-directory")).unwrap();
+        workspace = workspace.update_all();
+    }
+    std::fs::write(path.join("x.template.json"), r#"{"password":"excluded"}"#).unwrap();
+    workspace = workspace.update_all();
+    let added = evaluate_policy_files_with_analyzer(
+        path,
+        &[PathBuf::from("empty.rqlp")],
+        &workspace,
+        &flow,
+        &crate::test_support::evaluation_options("2026-07-27"),
+        None,
+        &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+    )
+    .unwrap();
+    assert!(added.report().runs()[0].completion().is_complete());
+    assert_eq!(added.report().runs()[0].findings().len(), 1);
+    std::fs::remove_file(path.join("x.template.json")).unwrap();
+    workspace = workspace.update_all();
+    run(&workspace, true);
+    run(&workspace, true);
+    for name in ["settings.template.json", "package.json"] {
+        std::fs::write(path.join(name), r#"{"password":"#).unwrap();
+        workspace = workspace.update_all();
+        run(&workspace, false);
+        std::fs::write(path.join(name), r#"{"password":"excluded"}"#).unwrap();
+        workspace = workspace.update_all();
+        run(&workspace, true);
+    }
+    for name in ["settings.template.json", "package.json"] {
+        std::fs::remove_file(path.join(name)).unwrap();
+        workspace = workspace.update_all();
+        run(&workspace, true);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#18470: omission-only changes reused an empty configuration answer"
+)]
+fn omission_getters_invalidate_replayed_reads_without_changing_file_only_reads() {
+    use brokk_bifrost_analysis::analyzer::semantic::ids::StableDigest;
+    use brokk_bifrost_analysis::analyzer::semantic::read_ledger::{
+        FactSubject, WorkspaceFactFamily,
+    };
+    use brokk_bifrost_analysis::analyzer::{
+        ChangedFacts, HeadInputs, LookupKind, LookupMemo, LookupQuestion, LookupReplayLimits,
+        NoSummaryAnswers, ReadKey, capture_query_reads, verify_read_set,
+    };
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("main.py"), "print(1)\n").unwrap();
+    std::fs::create_dir(root.path().join("target")).unwrap();
+    let project = Arc::new(
+        brokk_bifrost_analysis::analyzer::FilesystemProject::new(root.path().to_path_buf())
+            .unwrap(),
+    );
+    let base = WorkspaceAnalyzer::build_persisted(project, AnalyzerConfig::default()).unwrap();
+    let (_, omission_reads) = capture_query_reads(base.analyzer(), || {
+        base.analyzer()
+            .project()
+            .all_files_with_omissions()
+            .unwrap()
+    });
+    let listings_before_certification = base.analyzer().project().workspace_file_listing_count();
+    let (_, certification_reads) = capture_query_reads(base.analyzer(), || {
+        base.analyzer()
+            .project()
+            .configuration_listing_omissions_complete()
+    });
+    assert_eq!(
+        base.analyzer().project().workspace_file_listing_count(),
+        listings_before_certification,
+        "certification-only capture must not acquire a listing"
+    );
+    let (_, file_reads) = capture_query_reads(base.analyzer(), || {
+        base.analyzer().project().all_files().unwrap()
+    });
+    let is_omission = |key: &ReadKey| {
+        matches!(
+            key,
+            ReadKey::Lookup {
+                question: LookupQuestion::WorkspaceFact {
+                    family: WorkspaceFactFamily::WorkspaceConfigurationOmissions,
+                    ..
+                },
+                ..
+            }
+        )
+    };
+    assert!(
+        omission_reads.keys().iter().any(is_omission),
+        "{:?}, unattributed={}",
+        omission_reads.keys(),
+        omission_reads.unattributed_reads()
+    );
+    let is_certification = |key: &ReadKey| {
+        matches!(
+            key,
+            ReadKey::Lookup {
+                question: LookupQuestion::WorkspaceFact {
+                    family: WorkspaceFactFamily::WorkspaceOmissionCertification,
+                    ..
+                },
+                ..
+            }
+        )
+    };
+    assert!(
+        certification_reads.keys().iter().any(is_certification),
+        "{:?}",
+        certification_reads.keys()
+    );
+    assert!(
+        !certification_reads.keys().iter().any(is_omission),
+        "{:?}",
+        certification_reads.keys()
+    );
+    assert_eq!(certification_reads.keys().len(), 1);
+
+    // This empty seed is the production path that consults certification.
+    // It keeps the full omission-set key while listing exactly once.
+    let query = brokk_bifrost_rql::structural::CodeQuery::from_source(
+        r#"(where "**/*.template.json" (configuration-facts :format json :node-kind member))"#,
+    )
+    .unwrap();
+    let before_seed = base.analyzer().project().workspace_file_listing_count();
+    let (answer, seed_reads) = capture_query_reads(base.analyzer(), || {
+        brokk_bifrost_rql::structural::search::execute(base.analyzer(), &query)
+    });
+    assert!(answer.results.is_empty(), "{:?}", answer.results);
+    assert!(!answer.truncated, "{answer:?}");
+    assert!(
+        answer
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.impact()
+                != brokk_bifrost_rql::structural::search::CodeQueryDiagnosticImpact::Incomplete),
+        "{answer:?}"
+    );
+    assert!(
+        seed_reads.keys().iter().any(is_omission),
+        "{:?}",
+        seed_reads.keys()
+    );
+    assert!(
+        seed_reads.keys().iter().any(is_certification),
+        "{:?}",
+        seed_reads.keys()
+    );
+    assert_eq!(
+        base.analyzer().project().workspace_file_listing_count() - before_seed,
+        1,
+        "empty configuration seed must acquire exactly one listing"
+    );
+    assert!(
+        !file_reads.keys().iter().any(is_omission),
+        "{:?}",
+        file_reads.keys()
+    );
+    assert!(
+        !file_reads.keys().iter().any(is_certification),
+        "{:?}",
+        file_reads.keys()
+    );
+    assert!(!file_reads.keys().is_empty());
+    let (_, captured_listing) =
+        brokk_bifrost_core::analyzer::project_reads::capture_published_inventory_reads(|| {
+            base.analyzer()
+                .project()
+                .all_files_with_omissions()
+                .unwrap()
+        });
+    let (_, replayed) = capture_query_reads(base.analyzer(), || {
+        brokk_bifrost_core::analyzer::project_reads::replay_published_inventory_reads(
+            &captured_listing,
+        );
+    });
+    assert!(
+        replayed.keys().iter().any(is_omission),
+        "{:?}",
+        replayed.keys()
+    );
+    // Exercise the real request-local listing cache, including a proven hit.
+    let cell = brokk_bifrost_analysis::analyzer::WorkspaceFileListingCell::default();
+    let (first_listing, _) = capture_query_reads(base.analyzer(), || {
+        cell.listing(base.analyzer().project()).unwrap()
+    });
+    let (cached_listing, cached_reads) = capture_query_reads(base.analyzer(), || {
+        cell.listing(base.analyzer().project()).unwrap()
+    });
+    assert!(Arc::ptr_eq(first_listing.files(), cached_listing.files()));
+    assert!(Arc::ptr_eq(
+        first_listing.omissions(),
+        cached_listing.omissions()
+    ));
+    assert!(
+        cached_reads.keys().iter().any(is_omission),
+        "{:?}",
+        cached_reads.keys()
+    );
+    let (_, suppressed) = capture_query_reads(base.analyzer(), || {
+        brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+            base.analyzer()
+                .project()
+                .all_files_with_omissions()
+                .unwrap();
+            base.analyzer()
+                .project()
+                .configuration_listing_omissions_complete();
+        });
+    });
+    assert!(suppressed.keys().is_empty(), "{:?}", suppressed.keys());
+    let digest = StableDigest::sha256(b"test non-source inputs");
+    let inputs = HeadInputs {
+        models: digest,
+        policy_semantic_hash: digest,
+        policy_source: digest,
+        configuration: digest,
+        epoch: digest,
+    };
+    let verify = |head: &WorkspaceAnalyzer, keys: &[ReadKey]| {
+        verify_read_set(
+            head,
+            &ChangedFacts::between(&base, head),
+            &inputs,
+            keys,
+            LookupReplayLimits::default(),
+            &NoSummaryAnswers,
+            &mut LookupMemo::new(),
+        )
+    };
+    std::fs::create_dir(root.path().join("unrelated-empty-dir")).unwrap();
+    let unchanged = base.update_all();
+    assert!(verify(&unchanged, &omission_reads.keys()).is_unchanged());
+    let (_, omissions, _) = base
+        .analyzer()
+        .project()
+        .all_files_with_omissions()
+        .unwrap()
+        .into_parts();
+    let false_certificate = ReadKey::lookup(
+        LookupKind::WorkspaceFact,
+        LookupQuestion::WorkspaceFact {
+            family: WorkspaceFactFamily::WorkspaceConfigurationOmissions,
+            language: brokk_bifrost_analysis::analyzer::Language::None,
+            subject: FactSubject::Whole,
+        },
+        StableDigest::from_array(
+            brokk_bifrost_core::analyzer::project_reads::workspace_omission_digest(
+                false, &omissions,
+            ),
+        ),
+    );
+    assert!(!verify(&unchanged, &[false_certificate]).is_unchanged());
+    let false_bit = ReadKey::lookup(
+        LookupKind::WorkspaceFact,
+        LookupQuestion::WorkspaceFact {
+            family: WorkspaceFactFamily::WorkspaceOmissionCertification,
+            language: brokk_bifrost_analysis::analyzer::Language::None,
+            subject: FactSubject::Whole,
+        },
+        StableDigest::from_array(
+            brokk_bifrost_core::analyzer::project_reads::workspace_omission_certification_digest(
+                false,
+            ),
+        ),
+    );
+    assert!(!verify(&unchanged, &[false_bit]).is_unchanged());
+    std::os::unix::fs::symlink("target", root.path().join("link")).unwrap();
+    let with_link = unchanged.update_all();
+    assert!(!verify(&with_link, &omission_reads.keys()).is_unchanged());
+    assert!(!verify(&with_link, &cached_reads.keys()).is_unchanged());
+    let changed_link = ChangedFacts::between(&base, &with_link);
+    let before_verify = with_link
+        .analyzer()
+        .project()
+        .workspace_file_listing_count();
+    let certification_verdict = verify_read_set(
+        &with_link,
+        &changed_link,
+        &inputs,
+        &certification_reads.keys(),
+        LookupReplayLimits::default(),
+        &NoSummaryAnswers,
+        &mut LookupMemo::new(),
+    );
+    assert!(certification_verdict.is_unchanged());
+    assert_eq!(
+        with_link
+            .analyzer()
+            .project()
+            .workspace_file_listing_count(),
+        before_verify,
+        "certification verification must not acquire a listing"
+    );
+    assert!(verify(&with_link, &file_reads.keys()).is_unchanged());
+    let (_, after_files) = capture_query_reads(with_link.analyzer(), || {
+        with_link.analyzer().project().all_files().unwrap()
+    });
+    assert_eq!(file_reads.keys(), after_files.keys());
+    std::fs::remove_file(root.path().join("link")).unwrap();
+    std::os::unix::fs::symlink("main.py", root.path().join("secret.json")).unwrap();
+    let with_file_link = with_link.update_all();
+    assert!(!verify(&with_file_link, &omission_reads.keys()).is_unchanged());
+    assert!(verify(&with_file_link, &file_reads.keys()).is_unchanged());
 }

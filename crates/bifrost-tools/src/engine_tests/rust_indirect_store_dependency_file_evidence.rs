@@ -1,18 +1,18 @@
 #[cfg(test)]
 mod rust_indirect_table_tests {
 
-    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
     use brokk_bifrost_analysis::analyzer::workspace_authority::QueryEvidenceReadRecorder;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots;
+    use brokk_bifrost_store::analyzer::store::WorkspaceSnapshots;
 
-    use brokk_bifrost_analysis::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
+    use brokk_bifrost_store::analyzer::store::workspace_inputs::WorkspaceConfigurationInput;
 
-    use brokk_bifrost_analysis::analyzer::store::WorkspaceId;
+    use brokk_bifrost_store::analyzer::store::WorkspaceId;
 
     #[test]
     fn selected_dependency_rows_are_indexed_and_revisions_keep_old_evidence() {
-        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
         let generation = store
             .ensure_language_epoch_value("rust", "static-evidence-pin")
             .unwrap();
@@ -100,13 +100,15 @@ mod rust_indirect_table_tests {
         );
         assert_eq!(before, read(first));
         let conn = store.conn.lock().unwrap();
-        let query =
-            brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned(
-                "selected_dependency_file_evidence",
-            );
+        let query = brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned(
+            "selected_dependency_file_evidence",
+        );
         for state in brokk_bifrost_core::cache_gc::PlannerStatisticsState::BOTH {
             state.install(&conn);
-            let plan = brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::explain_pin(&conn, &query);
+            let plan =
+                brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::explain_pin(
+                    &conn, &query,
+                );
             assert!(
                 plan.iter()
                     .any(|line| line.contains("SEARCH dependency_file_evidence USING PRIMARY KEY")),

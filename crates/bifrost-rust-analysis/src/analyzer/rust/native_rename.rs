@@ -5,6 +5,7 @@
 //! The production Rust language support registers this exact provider.
 
 use crate::analyzer::rust::RustAnalyzer;
+use brokk_bifrost_analysis::analyzer::operation::RustSelectedOperation;
 use brokk_bifrost_analysis::analyzer::rename::exact::{
     ExactRenameEditIssue, ExactRenameHooks, RenameAssemblyIssue, RenameAssemblyLimits,
     RenameEditCoordinateSegments, RenameSourceIssue, admit_selected_native_source,
@@ -18,15 +19,15 @@ use brokk_bifrost_analysis::analyzer::rename::RenameEdit;
 
 use brokk_bifrost_analysis::analyzer::rename::RenameResult;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::{
+use brokk_bifrost_resolution::resolution::model::{
     ExactCompletionAccumulator, ResolutionCompletion, ResolutionIncompleteReason,
 };
 
-use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
+use brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
@@ -63,6 +64,7 @@ use brokk_bifrost_core::analyzer::project::Project;
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 
 use brokk_bifrost_core::analyzer::resolution_facts::{ResolutionNamespace, ResolutionSiteKind};
+use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
 use brokk_bifrost_core::path_utils::rel_path_string;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -234,21 +236,21 @@ fn selected_rust_binding_world_with_candidates(
     let input = rust
         .selected_resolution_operation_input(snapshots, &languages, masks)
         .with_content_mounts(content_mounts.clone());
-    let operation = match rust
+    let operation: Box<dyn RustSelectedOperation<'_> + '_> = match rust
         .inner
         .analyzer_store()
-        .open_selected_resolution_operation(input, cancellation)
+        .open_selected_operation(input, cancellation)
     {
-        Ok(SelectedResolutionOperationOpenOutcome::Ready(operation)) => *operation,
-        Ok(SelectedResolutionOperationOpenOutcome::Unavailable(reason)) => {
+        Ok(SelectedOperationOpenOutcome::Ready(operation)) => operation,
+        Ok(SelectedOperationOpenOutcome::Unavailable(reason)) => {
             return RustBindingWorldOutcome::Unavailable(format!(
                 "selected operation unavailable: {reason:?}"
             ));
         }
-        Ok(SelectedResolutionOperationOpenOutcome::Stale(reason)) => {
+        Ok(SelectedOperationOpenOutcome::Stale(reason)) => {
             return RustBindingWorldOutcome::Stale(format!("selected operation stale: {reason:?}"));
         }
-        Ok(SelectedResolutionOperationOpenOutcome::Cancelled) => {
+        Ok(SelectedOperationOpenOutcome::Cancelled) => {
             return RustBindingWorldOutcome::Cancelled;
         }
         Err(error) => {
@@ -299,21 +301,21 @@ fn selected_rust_binding_world_with_candidates(
         let point_input = rust
             .selected_resolution_operation_input(snapshots, &languages, masks)
             .with_content_mounts(content_mounts.clone());
-        let point = match rust
+        let point: Box<dyn RustSelectedOperation<'_> + '_> = match rust
             .inner
             .analyzer_store()
-            .open_selected_resolution_operation(point_input, cancellation)
+            .open_selected_operation(point_input, cancellation)
         {
-            Ok(SelectedResolutionOperationOpenOutcome::Ready(point)) => *point,
-            Ok(SelectedResolutionOperationOpenOutcome::Cancelled) => {
+            Ok(SelectedOperationOpenOutcome::Ready(point)) => point,
+            Ok(SelectedOperationOpenOutcome::Cancelled) => {
                 return RustBindingWorldOutcome::Cancelled;
             }
-            Ok(SelectedResolutionOperationOpenOutcome::Unavailable(reason)) => {
+            Ok(SelectedOperationOpenOutcome::Unavailable(reason)) => {
                 return RustBindingWorldOutcome::Unavailable(format!(
                     "selected rename point open: {reason:?}"
                 ));
             }
-            Ok(SelectedResolutionOperationOpenOutcome::Stale(reason)) => {
+            Ok(SelectedOperationOpenOutcome::Stale(reason)) => {
                 return RustBindingWorldOutcome::Stale(format!(
                     "selected rename point open: {reason:?}"
                 ));
@@ -421,15 +423,20 @@ fn rust_counterfactual_files(
             .map_err(|error| error.to_string())?;
         let mut edits = file_edits.edits.clone();
         edits.sort_by_key(|edit| (edit.start_byte, edit.end_byte));
-        check_exact_rename_edits(&original, &edits, &result.old_name, new_name).map_err(
-            |issue| match issue {
-                ExactRenameEditIssue::Overlap => "rename edits overlap".to_owned(),
-                ExactRenameEditIssue::InexactReplacement(edit) => format!(
-                    "rename edit is not an exact {:?} -> {:?} identifier replacement: {edit:?}",
-                    result.old_name, new_name
-                ),
-            },
-        )?;
+        check_exact_rename_edits(
+            &original,
+            &edits,
+            &result.old_name,
+            new_name,
+            Some(&brokk_bifrost_rust::RustKnowledge),
+        )
+        .map_err(|issue| match issue {
+            ExactRenameEditIssue::Overlap => "rename edits overlap".to_owned(),
+            ExactRenameEditIssue::InexactReplacement(edit) => format!(
+                "rename edit is not an exact {:?} -> {:?} identifier replacement: {edit:?}",
+                result.old_name, new_name
+            ),
+        })?;
         let mut hypothetical = original.clone();
         for edit in edits.iter().rev() {
             hypothetical.replace_range(edit.start_byte..edit.end_byte, &edit.new_text);
@@ -492,6 +499,7 @@ fn rust_rename_position_states(
                     site.file().rel_path().display()
                 )
             })?;
+        let spelling = strip_raw_identifier_prefix(spelling);
         if spelling != old_name && spelling != new_name {
             continue;
         }
@@ -765,7 +773,7 @@ pub(crate) fn validate_selected_rust_rename(
                     "rust",
                     rel_path_string(site.file()),
                     metadata.site(),
-                    brokk_bifrost_analysis::analyzer::resolution::fact_lowering::LoweredSemanticRole::Reference,
+                    brokk_bifrost_resolution::resolution::fact_lowering::LoweredSemanticRole::Reference,
                 )
             })
         })

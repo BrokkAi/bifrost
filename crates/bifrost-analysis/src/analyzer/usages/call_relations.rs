@@ -1,9 +1,13 @@
 //! Analyzer-owned call relations shared by query traversal and LSP call hierarchy.
 
+use brokk_bifrost_core::execution_memory_budget::{
+    ExecutionMemoryBudget, MemoryPressureEvictor, MemoryReservation,
+};
 use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::Weak;
 
 /// One caller file's speculative native answers, keyed by the exact callee
 /// byte range of each retained reverse site. The owning language's
@@ -34,6 +38,7 @@ use super::UsageHitKind;
 use super::UsageProof;
 use super::UsageProofAuthority;
 use super::UsageQueryCompletion;
+use super::common::RequestMemoEntry;
 use super::proof_rank;
 use brokk_bifrost_core::analyzer::usages::model::CallRelationKind;
 
@@ -52,8 +57,6 @@ use crate::analyzer::lexical_definitions::PythonMethodBinding;
 use crate::analyzer::lexical_definitions::formal_parameter_slots;
 use crate::analyzer::lexical_definitions::formal_parameter_slots_for_owner_bounded;
 
-use crate::analyzer::read_ledger::ReadLedger;
-
 use crate::analyzer::semantic::ContentIdentity;
 use crate::analyzer::semantic::ResolverOwnedExternalCalleeIdentity;
 use crate::analyzer::semantic::{ProcedureId, SemanticArtifactKey};
@@ -70,8 +73,6 @@ use crate::analyzer::structural::resolution::BoundaryStatus;
 
 use crate::analyzer::usages::call_binding::OrdinaryFormalSlots;
 use crate::analyzer::usages::call_binding::canonical_parameter_name;
-
-use crate::analyzer::usages::call_shape::call_shapes_in_file;
 
 use crate::analyzer::usages::get_definition::CallApplicationKind;
 use crate::analyzer::usages::get_definition::CallSiteSyntax;
@@ -104,14 +105,13 @@ use crate::analyzer::usages::python_class_hierarchy::PythonHierarchyOutcome;
 
 use crate::analyzer::AnalyzerQueryScope;
 use crate::analyzer::CodeUnit;
+use crate::analyzer::CodeUnitType;
 use crate::analyzer::DispatchExtensibility;
 use crate::analyzer::IAnalyzer;
 use crate::analyzer::Language;
 use crate::analyzer::ProjectFile;
 use crate::analyzer::QueryScope;
 use crate::analyzer::Range;
-use crate::analyzer::capture_query_reads;
-use crate::analyzer::replay_query_reads;
 
 use crate::cancellation::CancellationToken;
 
@@ -274,6 +274,9 @@ pub struct CallDispatchLookup {
     pub model_member_selection: Option<Box<crate::analyzer::store::resolution_operation::native_units::ProjectedNativeModelMemberSelection>>,
     #[doc(hidden)]
     pub status: Option<DefinitionLookupStatus>,
+    /// Every definition candidate survived projection into the dispatch frontier.
+    #[doc(hidden)]
+    pub selector_candidate_projection_complete: bool,
     /// The refined external-root evidence for a
     /// [`DefinitionLookupStatus::UnresolvableImportBoundary`] status, shared
     /// with the resolution trace (#1474). `None` for every other status.
@@ -287,6 +290,9 @@ pub struct CallDispatchLookup {
     /// (for example a local binder), rather than failing to reach a target.
     #[doc(hidden)]
     pub adjudicated_no_target: bool,
+    /// The resolver identified a lexical value binder, not a direct callable.
+    #[doc(hidden)]
+    pub adjudicated_value_binding: bool,
     /// The exact resolver proved this call expression is not an applicable
     /// call at all: its callee names a declaration an activated Go model
     /// publishes, and positive declaration facts rule out a callable with
@@ -295,6 +301,9 @@ pub struct CallDispatchLookup {
     /// dispatch is a complete empty target set, not an unreached one.
     #[doc(hidden)]
     pub adjudicated_non_callable: bool,
+    /// A consulted or competing Rust import gap left this call demand open (#14999).
+    #[doc(hidden)]
+    pub consulted_import_gap: bool,
     /// Receiver-application evidence produced by the same exact language
     /// resolution that populated the dispatch boundaries.
     #[doc(hidden)]
@@ -327,12 +336,25 @@ pub struct CallDispatchLookup {
     /// Whether the selected member belongs directly to the receiver type.
     #[doc(hidden)]
     pub receiver_owner_relation: crate::analyzer::semantic::ReceiverOwnerRelation,
+    /// The receiver form the one selected member declares, retained from the
+    /// same resolution; see [`crate::analyzer::semantic::DeclaredReceiver`].
+    #[doc(hidden)]
+    pub declared_receiver: Option<crate::analyzer::semantic::DeclaredReceiver>,
     #[doc(hidden)]
     pub truncated: bool,
     #[doc(hidden)]
     pub cancelled: bool,
     #[doc(hidden)]
     pub budget_exhausted: bool,
+    /// The typed execution cause behind an `Incomplete` status, taken from
+    /// the resolver's incomplete evidence, native completion reasons included.
+    /// `None` for deterministic content gaps and non-operational statuses.
+    /// Missing evidence for an incomplete or unavailable lookup defaults to `Provider`.
+    #[doc(hidden)]
+    pub incomplete_cause: Option<crate::analyzer::read_ledger::DerivationExecutionCause>,
+    /// The dispatch-specific operational cause; deterministic resolution limits remain content.
+    #[doc(hidden)]
+    pub dispatch_execution_cause: Option<crate::analyzer::read_ledger::DerivationExecutionCause>,
     #[doc(hidden)]
     pub diagnostics: Vec<String>,
     /// Kinds of the definition-lookup diagnostics behind `status`, sorted and
@@ -394,10 +416,190 @@ impl ResolverOwnedExternalCallDispatch {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! { static SCALAR_DISPATCH_SESSION_HIGH_WATER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn scalar_dispatch_session_high_water_for_test() -> usize {
+    SCALAR_DISPATCH_SESSION_HIGH_WATER.with(|peak| peak.replace(0))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! { static SELECTOR_UNKNOWN_SITE: std::cell::Cell<Option<Range>> = const { std::cell::Cell::new(None) }; }
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_unknown_selector_site_for_test<T>(span: Range, f: impl FnOnce() -> T) -> T {
+    SELECTOR_UNKNOWN_SITE.with(|site| {
+        let old = site.replace(Some(span));
+        let result = f();
+        site.set(old);
+        result
+    })
+}
+
+#[derive(Clone, Debug)]
+struct SelectorAmbiguity {
+    exhaustive: bool,
+    external_names: Vec<String>,
+}
+
+impl SelectorAmbiguity {
+    fn may_match(&self, names: &HashSet<String>) -> bool {
+        names.is_empty()
+            || !self.exhaustive
+            || self.external_names.iter().any(|name| names.contains(name))
+    }
+}
+
 impl CallDispatchLookup {
+    fn selector_ambiguity(&self) -> Option<SelectorAmbiguity> {
+        if self.status != Some(DefinitionLookupStatus::Ambiguous) {
+            return None;
+        }
+        let mut exhaustive = self.native_resolution.as_ref().is_some_and(|native| {
+            matches!(
+                native.completion,
+                brokk_bifrost_store_api::resolution::ResolutionCompletion::Complete
+            )
+        }) && self.selector_candidate_projection_complete
+            && !self.selector_unknown()
+            && !self.consulted_import_gap
+            && (!self.targets.is_empty() || !self.boundaries.is_empty());
+        let mut external_names = Vec::new();
+        for boundary in &self.boundaries {
+            if let CallDispatchBoundaryKind::External {
+                external_callee_identity: Some(identity),
+                ..
+            } = boundary
+            {
+                external_names.push(format!("{}.{}", identity.owner_fqn(), identity.member()));
+            } else {
+                exhaustive = false;
+            }
+        }
+        Some(SelectorAmbiguity {
+            exhaustive,
+            external_names,
+        })
+    }
+
+    fn proves_workspace_target(&self) -> bool {
+        self.status == Some(DefinitionLookupStatus::Resolved)
+            && !self.cancelled
+            && !self.truncated
+            && !self.budget_exhausted
+            && self.boundaries.is_empty()
+            && self.targets.len() == 1
+            && self.targets[0].proof == UsageProof::Proven
+            && matches!(
+                self.targets[0].definition.kind(),
+                CodeUnitType::Function | CodeUnitType::Field
+            )
+    }
+
+    /// A resolved local binder names a value; value-flow calls are outside the selector.
+    fn proves_adjudicated_local_value(&self) -> bool {
+        self.status == Some(DefinitionLookupStatus::Resolved)
+            && !self.cancelled
+            && !self.truncated
+            && !self.budget_exhausted
+            && self.adjudicated_no_target
+            && (self.adjudicated_value_binding
+                || self.diagnostic_kinds.iter().any(|kind| {
+                    kind.as_ref() == super::get_definition::LOCAL_VARIABLE_REFERENCE_DIAGNOSTIC_KIND
+                }))
+            && self.targets.is_empty()
+            && self.boundaries.as_slice()
+                == [CallDispatchBoundaryKind::Unresolved(
+                    DefinitionLookupStatus::Resolved,
+                )]
+    }
+
+    fn selector_boundary_names(&self) -> Vec<String> {
+        if !matches!(
+            self.status,
+            Some(
+                DefinitionLookupStatus::Resolved
+                    | DefinitionLookupStatus::UnresolvableImportBoundary
+            )
+        ) {
+            return Vec::new();
+        }
+        self.boundaries
+            .iter()
+            .filter_map(|boundary| match boundary {
+                CallDispatchBoundaryKind::External {
+                    external_callee_identity: Some(identity),
+                    ..
+                } => Some(format!("{}.{}", identity.owner_fqn(), identity.member())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn selector_unknown(&self) -> bool {
+        if self.cancelled || self.truncated || self.budget_exhausted {
+            return true;
+        }
+        // Ambiguity and named boundaries retain candidates for target-specific
+        // comparison; every other status needs a positive proof to stay quiet.
+        match self.status {
+            Some(DefinitionLookupStatus::Resolved) => {
+                !(self.unique_external_call().is_some()
+                    || self.proves_workspace_target()
+                    || self.proves_adjudicated_local_value())
+            }
+            Some(DefinitionLookupStatus::UnresolvableImportBoundary) => {
+                self.boundaries.is_empty()
+                    || self.boundaries.iter().any(|boundary| {
+                        !matches!(
+                            boundary,
+                            CallDispatchBoundaryKind::External {
+                                external_callee_identity: Some(_),
+                                ..
+                            }
+                        )
+                    })
+            }
+            Some(DefinitionLookupStatus::Ambiguous) => false,
+            Some(
+                DefinitionLookupStatus::Unavailable
+                | DefinitionLookupStatus::Incomplete
+                | DefinitionLookupStatus::Cancelled
+                | DefinitionLookupStatus::NotAReference
+                | DefinitionLookupStatus::NoDefinition
+                | DefinitionLookupStatus::UnsupportedLanguage
+                | DefinitionLookupStatus::InvalidLocation
+                | DefinitionLookupStatus::NotFound
+                | DefinitionLookupStatus::ExceededBudget(_),
+            )
+            | None => true,
+        }
+    }
+
     fn resolver_owned_external_call(&self) -> Option<ResolverOwnedExternalCallDispatch> {
-        if self.status != Some(DefinitionLookupStatus::Resolved)
-            || !self.targets.is_empty()
+        if self.status != Some(DefinitionLookupStatus::Resolved) {
+            return None;
+        }
+        self.unique_external_call()
+    }
+
+    fn resolver_proven_static_external_call(&self) -> Option<ResolverOwnedExternalCallDispatch> {
+        if self.status != Some(DefinitionLookupStatus::UnresolvableImportBoundary)
+            || !self
+                .exact_external_call
+                .as_ref()?
+                .resolver_proves_static_external_call()
+        {
+            return None;
+        }
+        self.unique_external_call()
+    }
+
+    fn unique_external_call(&self) -> Option<ResolverOwnedExternalCallDispatch> {
+        if !self.targets.is_empty()
             || self.boundaries.len() != 1
             || self.cancelled
             || self.truncated
@@ -426,6 +628,281 @@ impl CallDispatchLookup {
             type_argument_bindings: proof.type_argument_bindings.clone(),
         })
     }
+}
+
+/// The exact callee-token answer the first dispatch resolved, together with
+/// the receipt of that lookup. Request-local: it is produced beside one
+/// `CallDispatchLookup` and consumed by the immediately following source
+/// projection.
+///
+/// It exists so `static_call_proof` does not re-resolve the same callee token
+/// cold when the dispatch already answered it. Using it is only sound for the
+/// exact question it answered, so the carrier keeps the request, the source
+/// identity it was resolved against and the capture that received the receipt;
+/// a consumer that cannot prove all three takes the existing lookup instead.
+/// Request identity of the analyzer state that produced one carrier.
+///
+/// The check is deliberately O(1): the outer request is unique per request and
+/// a request is pinned to one analyzer snapshot, so the request pointer plus
+/// the analysis generation identify the producing state without visiting the
+/// workspace. A later request (or a different generation) refuses and takes the
+/// cold lookup. `DispatchCalleeBinding`'s empty clone already keeps carriers
+/// from escaping through caches.
+#[derive(Clone)]
+struct CalleeBindingAuthority {
+    outer_request: Option<Arc<brokk_bifrost_core::analyzer::outer_request::OuterRequest>>,
+    analysis_generation: u64,
+}
+
+impl CalleeBindingAuthority {
+    fn capture(analyzer: &dyn IAnalyzer) -> Self {
+        Self {
+            outer_request: crate::analyzer::i_analyzer::current_outer_request(),
+            analysis_generation: analyzer.project().analysis_generation(),
+        }
+    }
+
+    fn permits(&self, analyzer: &dyn IAnalyzer) -> bool {
+        // Both sides must name the same concrete request. A requestless
+        // producer or consumer always takes the cold lookup: analyzer
+        // generations are not unique across analyzers (they can both be 0), so
+        // generation equality alone cannot prove the same snapshot. The
+        // pointer identity is unique per request; nothing here computes or
+        // reads workspace content.
+        let (Some(current), Some(producer)) = (
+            crate::analyzer::i_analyzer::current_outer_request(),
+            self.outer_request.as_ref(),
+        ) else {
+            return false;
+        };
+        Arc::ptr_eq(&current, producer)
+            && self.analysis_generation == analyzer.project().analysis_generation()
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct CalleeTokenBinding {
+    outcome: CallTargetLookupOutcome,
+    request: super::get_definition::DefinitionLookupRequest,
+    file: ProjectFile,
+    callee_range: Range,
+    /// The live indexed-source identity the first-pass lookup read when this
+    /// carrier was produced. Consumption resolves the current identity through
+    /// the same path and accepts only when it equals this one.
+    source_oid: git2::Oid,
+    receipt: crate::analyzer::i_analyzer::QueryReadReceipt,
+    /// The pass-1 build was seeded from retained `ScalarDefinitionMemo` state,
+    /// whose own reads are not part of `receipt`. Those reads were published
+    /// when their fills ran, so a consumer in that capture chain is covered; a
+    /// consumer in a different capture must take the cold lookup (#16417).
+    reused_retained_memo_state: bool,
+    /// Capture the receipt was published into (stamped by source projection
+    /// after the dispatch fill closed and forwarded).
+    published_in: Option<brokk_bifrost_core::analyzer::memo_attribution::CaptureIdentity>,
+    /// Request and analyzer snapshot that produced this answer. A carrier that
+    /// survived a copy must not answer outside them.
+    authority: CalleeBindingAuthority,
+}
+
+impl std::fmt::Debug for CalleeTokenBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalleeTokenBinding")
+            .field("file", &self.file)
+            .field("callee_range", &self.callee_range)
+            .field("request", &self.request)
+            .field(
+                "reused_retained_memo_state",
+                &self.reused_retained_memo_state,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// One-shot hook run immediately after a cross-capture carrier reads the
+    /// live source, before any decision to accept it. Tests use it to cancel in
+    /// that window and to observe whether a receipt was replayed too early.
+    static AFTER_CALLEE_BINDING_SOURCE_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_after_callee_binding_source_read_hook_for_test<T>(
+    hook: impl FnOnce() + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AFTER_CALLEE_BINDING_SOURCE_READ.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    AFTER_CALLEE_BINDING_SOURCE_READ.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _restore = Restore;
+    run()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn run_after_callee_binding_source_read_hook_for_test() {
+    AFTER_CALLEE_BINDING_SOURCE_READ.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn run_after_callee_binding_source_read_hook_for_test() {}
+
+impl CalleeTokenBinding {
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        analyzer: &dyn IAnalyzer,
+        outcome: CallTargetLookupOutcome,
+        request: super::get_definition::DefinitionLookupRequest,
+        file: ProjectFile,
+        callee_range: Range,
+        source_oid: git2::Oid,
+        receipt: crate::analyzer::i_analyzer::QueryReadReceipt,
+        reused_retained_memo_state: bool,
+    ) -> Self {
+        Self {
+            outcome,
+            request,
+            file,
+            callee_range,
+            source_oid,
+            receipt,
+            reused_retained_memo_state,
+            published_in: None,
+            authority: CalleeBindingAuthority::capture(analyzer),
+        }
+    }
+
+    /// Record the capture the producing dispatch published the receipt into.
+    /// Source projection runs after that dispatch's fill closed and forwarded,
+    /// so the then-current capture is the one that already has the reads.
+    #[doc(hidden)]
+    pub fn mark_published(&mut self, analyzer: &dyn IAnalyzer) {
+        self.published_in =
+            crate::analyzer::workspace_authority::memo_attribution(analyzer).capture_identity();
+    }
+
+    /// Whether the pass-1 build could use retained scalar-memo state.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub const fn reused_retained_memo_state_for_test(&self) -> bool {
+        self.reused_retained_memo_state
+    }
+
+    /// The exact callee token this carrier answers, for conformance tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub const fn callee_range_for_test(&self) -> Range {
+        self.callee_range
+    }
+
+    /// The source identity the carrier will compare, for conformance tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub const fn source_oid_for_test(&self) -> git2::Oid {
+        self.source_oid
+    }
+
+    /// The marginal lookup receipt this carrier owns, for conformance tests
+    /// that compare it with the cold second-pass receipt.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn receipt_for_test(&self) -> crate::analyzer::i_analyzer::QueryReadReceipt {
+        self.receipt.clone()
+    }
+
+    /// Consume this carrier for the exact source call awaiting a static proof.
+    ///
+    /// `Some(outcome)` means the caller may use the dispatch's own answer.
+    /// `None` means the carrier cannot stand in for the lookup: the caller
+    /// replays nothing extra and takes the existing cold lookup, which
+    /// reproduces the full receipt.
+    #[doc(hidden)]
+    pub fn consume_for_static_proof(
+        self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        callee_range: Range,
+        single_source_observation: bool,
+        is_rust_macro_invocation: bool,
+    ) -> Option<CallTargetLookupOutcome> {
+        if is_rust_macro_invocation
+            || !single_source_observation
+            || self.file != *file
+            || self.callee_range.start_byte != callee_range.start_byte
+            || self.callee_range.end_byte != callee_range.end_byte
+            || self.request != request_for_callee_range(file, callee_range)
+            || self.outcome.outcome.status == DefinitionLookupStatus::Cancelled
+        {
+            return None;
+        }
+        if !self.authority.permits(analyzer) {
+            // A copy retained by a cache can outlive the request and snapshot
+            // that produced it. Its callee answer is stale even when the
+            // calling file's bytes are unchanged; the cold lookup must read
+            // the current workspace.
+            return None;
+        }
+        let current_capture =
+            crate::analyzer::workspace_authority::memo_attribution(analyzer).capture_identity();
+        let cross_capture = current_capture != self.published_in;
+        if cross_capture {
+            // The receipt was not published into this capture. A marginal
+            // receipt may only stand in when its build did not lean on
+            // retained memo state; otherwise fall back to the cold lookup.
+            if self.reused_retained_memo_state {
+                return None;
+            }
+        }
+        // Resolve the live source identity once, through the same path the
+        // cold lookup's `indexed_source` read uses. That call records exactly
+        // the read it returns, so the answer and the recorded read cannot
+        // disagree. A carrier whose recorded identity no longer matches takes
+        // the cold lookup without recording the source read; a rejected
+        // carrier must not leak its receipt into the consumer's capture.
+        #[cfg(any(test, feature = "test-support"))]
+        note_callee_binding_source_check_for_test();
+        let source_identity = analyzer.record_indexed_source_read(file, self.source_oid);
+        run_after_callee_binding_source_read_hook_for_test();
+        source_identity?;
+        if cross_capture {
+            self.receipt.replay(analyzer);
+        }
+        Some(self.outcome)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Carrier source checks on this thread, so a warm cache hit can prove it
+    /// never consulted the carrier's source identity.
+    static CALLEE_BINDING_SOURCE_CHECKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn note_callee_binding_source_check_for_test() {
+    CALLEE_BINDING_SOURCE_CHECKS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn callee_binding_source_checks_for_test() -> usize {
+    CALLEE_BINDING_SOURCE_CHECKS.with(std::cell::Cell::get)
 }
 
 /// Inputs for a language-owned exact-call dispatch extension. The framework
@@ -521,6 +998,8 @@ pub struct CallDispatchLanguageRequest<'a> {
     #[doc(hidden)]
     pub tree: &'a tree_sitter::Tree,
     pub macro_inventory: Option<&'a brokk_bifrost_rust::macro_matcher::MacroDefinitionInventory>,
+    pub macro_source: Option<&'a super::prepared_macro_source::PreparedMacroSource>,
+    pub macro_proof_request: Option<&'a dyn super::call_conversion::ConversionProofRequest>,
     #[doc(hidden)]
     pub call_span: &'a Range,
     /// Adapter-authored selection for a call without a written callee.
@@ -552,40 +1031,25 @@ use brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxStop;
 /// in request-private regions of the analyzer owner's retention budget, which
 /// invalidate when the request closes or drops; eviction under pressure means
 /// another parse.
+#[derive(Default)]
 struct RequestDispatchSyntax {
-    /// One region per retention owner; `None` once the request has closed,
-    /// so a session still parsing then keeps nothing.
-    regions: Mutex<Option<Vec<DispatchSyntaxRegion>>>,
+    regions: crate::analyzer::request_private_regions::RequestPrivateRegions<
+        ParsedDispatchSyntaxKey,
+        ParsedDispatchSyntax,
+    >,
     // How many files were parsed under the memo; no answer depends on it.
     parses: std::sync::atomic::AtomicUsize,
 }
 
-type DispatchSyntaxRegion = (
-    brokk_bifrost_core::retention_budget::RetentionBudget,
-    brokk_bifrost_core::retention_budget::BudgetRegion<
-        ParsedDispatchSyntaxKey,
-        ParsedDispatchSyntax,
-    >,
-);
-
-impl Default for RequestDispatchSyntax {
-    fn default() -> Self {
-        Self {
-            regions: Mutex::new(Some(Vec::new())),
-            parses: std::sync::atomic::AtomicUsize::default(),
-        }
-    }
-}
-
 impl brokk_bifrost_core::analyzer::outer_request::RequestResource for RequestDispatchSyntax {
     fn close(&self) {
-        self.invalidate();
+        self.regions.close();
     }
 }
 
 impl Drop for RequestDispatchSyntax {
     fn drop(&mut self) {
-        self.invalidate();
+        self.regions.close();
     }
 }
 
@@ -601,19 +1065,6 @@ impl RequestDispatchSyntax {
             .ok()
     }
 
-    fn invalidate(&self) {
-        let closed = self
-            .regions
-            .lock()
-            .expect("request dispatch syntax poisoned")
-            .take();
-        for (_, region) in closed.into_iter().flatten() {
-            region.invalidate_all();
-        }
-    }
-
-    /// This request's private region of `analyzer`'s retention owner; `None`
-    /// when the analyzer has no active query or the request has closed.
     fn region(
         &self,
         analyzer: &dyn IAnalyzer,
@@ -623,24 +1074,8 @@ impl RequestDispatchSyntax {
             ParsedDispatchSyntax,
         >,
     > {
-        let registry = analyzer.owned_lookup_memo()?;
-        let budget = registry.owner();
-        let mut regions = self
-            .regions
-            .lock()
-            .expect("request dispatch syntax poisoned");
-        let regions = regions.as_mut()?;
-        if let Some((_, region)) = regions.iter().find(|(owner, _)| owner.ptr_eq(budget)) {
-            return Some(region.clone());
-        }
-        let region = budget.region("request-dispatch-syntax", None);
-        regions.push((budget.clone(), region.clone()));
-        Some(region)
+        self.regions.region(analyzer, "request-dispatch-syntax")
     }
-
-    /// Keep `parsed` unless the request has closed. The check and the insert
-    /// hold the lock `invalidate` takes, so no entry lands after it. A closed
-    /// request or a refused admission hands the parse back request-owned.
     fn insert(
         &self,
         region: &brokk_bifrost_core::retention_budget::BudgetRegion<
@@ -650,15 +1085,7 @@ impl RequestDispatchSyntax {
         key: ParsedDispatchSyntaxKey,
         parsed: ParsedDispatchSyntax,
     ) -> brokk_bifrost_core::retention_budget::BudgetedValue<ParsedDispatchSyntax> {
-        let regions = self
-            .regions
-            .lock()
-            .expect("request dispatch syntax poisoned");
-        if regions.is_some() {
-            region.insert(key, parsed)
-        } else {
-            brokk_bifrost_core::retention_budget::BudgetedValue::request_only(parsed)
-        }
+        self.regions.insert(region, key, parsed)
     }
 }
 
@@ -698,6 +1125,7 @@ struct ParsedDispatchSyntax {
     primary: tree_sitter::Tree,
     forest: EmbeddedSyntaxForest,
     source_bytes: usize,
+    js_ts_imports: Option<Box<brokk_bifrost_js_ts::syntax::JsTsImportBinder>>,
     receipt: crate::analyzer::common::QueryCacheBuildReceipt,
 }
 
@@ -724,6 +1152,10 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for ParsedDispatchSynta
                     )
                 })
                 .sum::<usize>()
+            + self.js_ts_imports.as_deref().map_or(
+                0,
+                brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes,
+            )
             + self.receipt.allocated_bytes()
     }
 }
@@ -735,6 +1167,7 @@ enum CallDispatchSyntax {
     Session {
         primary: tree_sitter::Tree,
         forest: EmbeddedSyntaxForest,
+        js_ts_imports: Option<Box<brokk_bifrost_js_ts::syntax::JsTsImportBinder>>,
     },
     /// A macro language's prepared source and its complete embedded forest.
     Macro {
@@ -763,6 +1196,8 @@ impl CallDispatchSyntax {
         source: &str,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Option<Self>, EmbeddedSyntaxStop> {
+        #[cfg(any(test, feature = "test-support"))]
+        super::get_definition::test_support::record_dispatch_parse();
         let support = crate::analyzer::languages::language_support(language);
         if let Some(support) = support
             && let Some(backing) = support.prepared_macro_source(analyzer, file, cancellation)?
@@ -826,7 +1261,17 @@ impl CallDispatchSyntax {
                 200_000,
                 cancellation,
             )?;
-            Ok(Some(Self::Session { primary, forest }))
+            let js_ts_imports = matches!(language, Language::JavaScript | Language::TypeScript)
+                .then(|| {
+                    Box::new(brokk_bifrost_js_ts::syntax::compute_import_binder(
+                        source, &primary,
+                    ))
+                });
+            Ok(Some(Self::Session {
+                primary,
+                forest,
+                js_ts_imports,
+            }))
         };
         let Some((memo, region, key)) = memo else {
             return parse();
@@ -836,13 +1281,18 @@ impl CallDispatchSyntax {
             && receipt.unattributed_reads() == 0
             && !cancellation.is_some_and(CancellationToken::is_cancelled);
         Ok(match parsed? {
-            Some(Self::Session { primary, forest }) if publish => Some(Self::Request(memo.insert(
+            Some(Self::Session {
+                primary,
+                forest,
+                js_ts_imports,
+            }) if publish => Some(Self::Request(memo.insert(
                 &region,
                 key,
                 ParsedDispatchSyntax {
                     primary,
                     forest,
                     source_bytes: source.len(),
+                    js_ts_imports,
                     receipt,
                 },
             ))),
@@ -869,12 +1319,27 @@ impl CallDispatchSyntax {
         }
     }
 
+    fn js_ts_imports(&self) -> Option<&brokk_bifrost_js_ts::syntax::JsTsImportBinder> {
+        match self {
+            Self::Session { js_ts_imports, .. } => js_ts_imports.as_deref(),
+            Self::Request(parsed) => parsed.js_ts_imports.as_deref(),
+            Self::Macro { .. } => None,
+        }
+    }
+
     fn macro_inventory(
         &self,
         tree: &tree_sitter::Tree,
     ) -> Option<&brokk_bifrost_rust::macro_matcher::MacroDefinitionInventory> {
         match self {
             Self::Macro { source, .. } => Some(source.macro_inventory(tree).as_ref()),
+            Self::Session { .. } | Self::Request(_) => None,
+        }
+    }
+
+    fn macro_source(&self) -> Option<&super::prepared_macro_source::PreparedMacroSource> {
+        match self {
+            Self::Macro { source, .. } => Some(&**source),
             Self::Session { .. } | Self::Request(_) => None,
         }
     }
@@ -895,7 +1360,10 @@ fn stopped_dispatch_syntax(
 ) -> CallDispatchLookup {
     CallDispatchLookup {
         cancelled: matches!(stop, EmbeddedSyntaxStop::Cancelled),
-        budget_exhausted: matches!(stop, EmbeddedSyntaxStop::Exceeded),
+        budget_exhausted: matches!(
+            stop,
+            EmbeddedSyntaxStop::Exceeded | EmbeddedSyntaxStop::Memory(_)
+        ),
         diagnostics: vec![format!(
             "exact call dispatch syntax preparation stopped: {stop:?}"
         )],
@@ -911,6 +1379,50 @@ enum CallDispatchParse {
 
 #[doc(hidden)]
 pub type CompletedExpansion = Option<(ExactExternalCallProof, ResolverOwnedExternalCalleeIdentity)>;
+
+/// Request-local state allocated only when a caller requests a carrier.
+#[derive(Default)]
+pub(crate) struct CalleeBindingCapture {
+    pub(crate) source_oid: Option<git2::Oid>,
+    pub(crate) binding: Option<Box<CalleeTokenBinding>>,
+}
+
+struct CppDispatchBatch {
+    lookups: HashMap<(usize, usize), CallDispatchLookup>,
+    receipt: crate::analyzer::i_analyzer::QueryReadReceipt,
+}
+
+enum CppAutomaticPrefetch {
+    NotTried,
+    Ready {
+        spans: Vec<(usize, usize)>,
+        preparation: Box<crate::analyzer::i_analyzer::QueryReadReceipt>,
+        batches: HashMap<usize, CppDispatchBatch>,
+        retained_bytes: usize,
+    },
+    Unavailable,
+}
+
+#[doc(hidden)]
+pub const MAX_CPP_AUTOMATIC_PREFETCH_SITES: usize = 8192;
+
+/// Request-scoped record of C++ batches discarded by a retention owner.
+#[derive(Clone, Default)]
+#[doc(hidden)]
+pub struct CppDispatchBatchLoss(Arc<std::sync::Mutex<HashSet<ProjectFile>>>);
+
+impl CppDispatchBatchLoss {
+    #[doc(hidden)]
+    pub fn contains(&self, file: &ProjectFile) -> bool {
+        self.0.lock().expect("C++ batch loss lock").contains(file)
+    }
+    fn record(&self, file: &ProjectFile) {
+        self.0
+            .lock()
+            .expect("C++ batch loss lock")
+            .insert(file.clone());
+    }
+}
 
 /// A serial exact-dispatch session for one immutable source snapshot.
 ///
@@ -935,7 +1447,15 @@ pub struct CallDispatchSession {
     /// cache. The cache is deliberately owned by the file session rather than
     /// the analyzer, so it cannot grow with the workspace or cross queries.
     cpp_dispatch_cache: HashMap<(usize, usize), CallDispatchLookup>,
-    cpp_dispatch_prefetched: bool,
+    cpp_automatic: CppAutomaticPrefetch,
+    cpp_batch_loss: Option<CppDispatchBatchLoss>,
+    #[cfg(any(test, feature = "test-support"))]
+    cpp_limit_rebuilds: usize,
+    binding_cpp_active: bool,
+    // Binding dispatch uses source-ordered, content-defined chunks. Each
+    // populated chunk has its own receipt; no other chunk inherits its reads.
+    binding_cpp_calls: Vec<(usize, usize)>,
+    binding_cpp_receipts: Vec<Option<Arc<super::common::RequestReadState>>>,
     /// Whole-call spans the caller announced it will dispatch through this
     /// session. The next call that reaches the definition resolver resolves
     /// their callee ranges in its own batch (see [`Self::expect_calls`]).
@@ -957,10 +1477,12 @@ pub struct CallDispatchSession {
     special_dispatch_memos: SpecialDispatchMemos,
 }
 
-const MAX_CPP_DISPATCH_PREFETCH_SITES: usize = 1024;
+pub const MAX_CPP_DISPATCH_PREFETCH_SITES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CallRelationLimits {
+    pub receiver_budget:
+        brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget,
     pub max_files: usize,
     pub max_source_bytes: usize,
     /// Maximum dispatch targets per exact call, or syntactic incoming candidates
@@ -972,6 +1494,7 @@ pub struct CallRelationLimits {
 
 fn unbounded_call_relation_limits(max_files: usize, max_candidates: usize) -> CallRelationLimits {
     CallRelationLimits {
+        receiver_budget: Default::default(),
         max_files,
         max_source_bytes: usize::MAX,
         max_candidates,
@@ -1010,6 +1533,7 @@ pub enum CallRelationDiagnosticCode {
     ExternalBoundary,
     InactiveCfgTarget,
     InactiveCfgSite,
+    SourceAdmissionRefused,
 }
 
 /// Presentation coordinates are deliberately excluded from answer identity.
@@ -1136,6 +1660,8 @@ pub enum CallRelationCompletionReasonKind {
     Unclassified,
     OverlayFrontierUnknown,
     InactiveCfgTarget,
+    RustUnownedReverseCaller,
+    ProviderPublicationChanged,
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CallRelationCompletionReason {
@@ -1169,18 +1695,24 @@ impl CallRelationCompletion {
                     ResolutionIncompleteReason::CyclicExpansion(_) => {
                         (Kind::CyclicExpansion, None, None)
                     }
+                    ResolutionIncompleteReason::ProviderPublicationChanged(id) => {
+                        (Kind::ProviderPublicationChanged, Some(id), None)
+                    }
                     ResolutionIncompleteReason::CyclicPrefixDependency(id) => {
                         (Kind::CyclicPrefixDependency, Some(id), None)
                     }
                     ResolutionIncompleteReason::InconsistentPrecedence(id) => {
                         (Kind::InconsistentPrecedence, Some(id), None)
                     }
-                    ResolutionIncompleteReason::OpenBoundary { semantic, status } => {
-                        (Kind::OpenBoundary, Some(semantic), Some(status))
-                    }
+                    ResolutionIncompleteReason::OpenBoundary {
+                        semantic, status, ..
+                    } => (Kind::OpenBoundary, Some(semantic), Some(status)),
                     ResolutionIncompleteReason::StoredGap { semantic: id, .. }
                     | ResolutionIncompleteReason::UnsupportedSemantic(id) => {
                         (Kind::UnsupportedSemantic, Some(id), None)
+                    }
+                    ResolutionIncompleteReason::RustUnownedReverseCaller(id) => {
+                        (Kind::RustUnownedReverseCaller, Some(id), None)
                     }
                     ResolutionIncompleteReason::ReceiverBudgetExhausted(id) => {
                         (Kind::ReceiverBudgetExhausted, Some(id), None)
@@ -1289,6 +1821,7 @@ pub enum CallRelationInventoryReason {
     ForwardMetadataIncomplete,
     InverseIndexReferenceEnumerationIncomplete,
     InverseIndexResolutionIncomplete,
+    RustUnownedReverseCaller,
     InverseIndexOpenSite {
         reason_kind: String,
         file: String,
@@ -1339,6 +1872,7 @@ impl From<&crate::analyzer::structural::reference_edges::EdgeIncompleteReason>
                 Self::InverseIndexReferenceEnumerationIncomplete
             }
             Reason::InverseIndexResolutionIncomplete => Self::InverseIndexResolutionIncomplete,
+            Reason::RustUnownedReverseCaller => Self::RustUnownedReverseCaller,
             Reason::InverseIndexOpenSite(site) => Self::InverseIndexOpenSite {
                 reason_kind: site.reason_kind.clone(),
                 file: site.file.clone(),
@@ -1835,6 +2369,11 @@ pub enum CallRelationDiagnosticPayload {
         line: Option<u32>,
         cfg_predicate: String,
     },
+    SourceAdmissionRefused {
+        path: String,
+        class: crate::analyzer::selected_source_gaps::RefusedSourceClass,
+        owner: Option<crate::analyzer::Language>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2268,7 +2807,7 @@ impl CallRelationDiagnostic {
         diagnostic
     }
 
-    pub fn message(&self) -> String {
+    pub fn message(&self) -> brokk_bifrost_core::bounded_output::BoundedProse {
         let message = self.fact_message();
         if self.incomplete_reads.is_empty() {
             message
@@ -2289,7 +2828,7 @@ impl CallRelationDiagnostic {
         }
     }
 
-    fn fact_message(&self) -> String {
+    fn fact_message(&self) -> brokk_bifrost_core::bounded_output::BoundedProse {
         use CallRelationDiagnosticPayload::*;
         let loc = || {
             self.location
@@ -2298,54 +2837,86 @@ impl CallRelationDiagnostic {
         };
         let range = || loc().range.expect("diagnostic presentation range");
         match &self.facts.payload {
+            SourceAdmissionRefused { path, class, owner } => match owner {
+                Some(owner) if path.is_empty() => brokk_bifrost_core::bounded_prose!(
+                    "source admission refused for {owner:?}: {class:?}"
+                ),
+                Some(owner) => brokk_bifrost_core::bounded_prose!(
+                    "source admission refused {path} ({owner:?}): {class:?}"
+                ),
+                None => {
+                    brokk_bifrost_core::bounded_prose!("source admission refused {path}: {class:?}")
+                }
+            },
             IncomingScanGrantRefused {
                 target,
                 path,
                 limit,
-            } => format!("incoming call scan grant refused {limit:?} for {target} in {path}"),
-            BudgetFileOmitted => format!("call relation budget omitted {}", loc().file),
-            BudgetOmitted { subject } => format!("call relation budget omitted {subject}"),
-            SourceBudgetRefused { target } => format!(
+            } => brokk_bifrost_core::bounded_prose!(
+                "incoming call scan grant refused {limit:?} for {target} in {path}"
+            ),
+            BudgetFileOmitted => {
+                brokk_bifrost_core::bounded_prose!("call relation budget omitted {}", loc().file)
+            }
+            BudgetOmitted { subject } => {
+                brokk_bifrost_core::bounded_prose!("call relation budget omitted {subject}")
+            }
+            SourceBudgetRefused { target } => brokk_bifrost_core::bounded_prose!(
                 "call relation source-byte budget refused {} for {target}",
                 loc().file.rel_path().display()
             ),
             SourceBudgetTruncated { target } => {
-                format!("call relation source-byte budget truncated candidate files for {target}")
+                brokk_bifrost_core::bounded_prose!(
+                    "call relation source-byte budget truncated candidate files for {target}"
+                )
             }
             FileBudgetTruncated { target } => {
-                format!("call relation file budget truncated candidate files for {target}")
+                brokk_bifrost_core::bounded_prose!(
+                    "call relation file budget truncated candidate files for {target}"
+                )
             }
             RetainedCandidates { target, limit } => {
-                format!("call relation retained the first {limit} call candidates for {target}")
+                brokk_bifrost_core::bounded_prose!(
+                    "call relation retained the first {limit} call candidates for {target}"
+                )
             }
             NavigationTruncated { target } => {
-                format!("call relation target navigation was truncated for {target}")
+                brokk_bifrost_core::bounded_prose!(
+                    "call relation target navigation was truncated for {target}"
+                )
             }
-            ParseFailed => format!("failed to parse {}", loc().file),
-            IndexedSourceUnavailable => format!("indexed source is unavailable for {}", loc().file),
+            ParseFailed => brokk_bifrost_core::bounded_prose!("failed to parse {}", loc().file),
+            IndexedSourceUnavailable => brokk_bifrost_core::bounded_prose!(
+                "indexed source is unavailable for {}",
+                loc().file
+            ),
             DeclarationRangeUnavailable { target } => {
-                format!("declaration range is unavailable for {target}")
+                brokk_bifrost_core::bounded_prose!("declaration range is unavailable for {target}")
             }
-            OutgoingAmbiguous { target, count } => format!(
+            OutgoingAmbiguous { target, count } => brokk_bifrost_core::bounded_prose!(
                 "call targets for {target} were ambiguous at {count} candidate site{}; all candidates are unproven",
                 if *count == 1 { "" } else { "s" }
             ),
-            OutgoingOmitted { target, count } => format!(
+            OutgoingOmitted { target, count } => brokk_bifrost_core::bounded_prose!(
                 "omitted {count} unresolved call candidate{} for {target}",
                 if *count == 1 { "" } else { "s" }
             ),
-            IncomingOmitted { target, count } => format!(
+            IncomingOmitted { target, count } => brokk_bifrost_core::bounded_prose!(
                 "omitted {count} incoming call candidate{} for {target} because exact caller or call syntax was unavailable",
                 if *count == 1 { "" } else { "s" }
             ),
             UnprovenOmitted { target, count } => {
-                format!("omitted {count} unproven call candidates for {target}")
+                brokk_bifrost_core::bounded_prose!(
+                    "omitted {count} unproven call candidates for {target}"
+                )
             }
             TooManyCandidates {
                 target,
                 total,
                 limit,
-            } => format!("found {total} call candidates for {target}, retaining the first {limit}"),
+            } => brokk_bifrost_core::bounded_prose!(
+                "found {total} call candidates for {target}, retaining the first {limit}"
+            ),
             IncomingAmbiguous { target, signature } | IncomingUnproven { target, signature } => {
                 let target_file = loc().file.rel_path().to_string_lossy().replace('\\', "/");
                 let sites = self
@@ -2360,58 +2931,102 @@ impl CallRelationDiagnostic {
                     })
                     .collect::<Vec<_>>();
                 if matches!(&self.facts.payload, IncomingAmbiguous { .. }) {
-                    format!(
-                        "incoming call target identity was ambiguous for {target} {signature:?} in {target_file} at {sites:?}; all candidates are unproven"
+                    brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                        format_args!(
+                            "incoming call target identity was ambiguous for {target} {signature:?} in {target_file} at {sites:?}; all candidates are unproven"
+                        ),
+                        format_args!(
+                            "incoming call target identity was ambiguous for {target} {signature:?} in {target_file}; all candidates are unproven"
+                        ),
+                        sites.iter(),
                     )
                 } else {
-                    format!(
-                        "incoming call target identity was unproven for {target} {signature:?} in {target_file} at {sites:?}"
+                    brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                        format_args!(
+                            "incoming call target identity was unproven for {target} {signature:?} in {target_file} at {sites:?}"
+                        ),
+                        format_args!(
+                            "incoming call target identity was unproven for {target} {signature:?} in {target_file}"
+                        ),
+                        sites.iter(),
                     )
                 }
             }
             UsageIncomplete { diagnostics } => {
-                format!("Usage analysis is incomplete: {diagnostics:?}")
+                brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                    format_args!("Usage analysis is incomplete: {diagnostics:?}"),
+                    format_args!("Usage analysis is incomplete"),
+                    diagnostics.iter(),
+                )
             }
             Failure { reason } => match reason {
-                CallRelationFailure::Unavailable => "selected call relation is unavailable".into(),
-                CallRelationFailure::Stale => "selected call relation is stale".into(),
-                CallRelationFailure::StoreError => "selected call relation failed".into(),
+                CallRelationFailure::Unavailable => {
+                    brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                        "selected call relation is unavailable",
+                    )
+                }
+                CallRelationFailure::Stale => {
+                    brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                        "selected call relation is stale",
+                    )
+                }
+                CallRelationFailure::StoreError => {
+                    brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                        "selected call relation failed",
+                    )
+                }
                 CallRelationFailure::InputUnavailable => {
-                    "call relation input is unavailable".into()
+                    brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                        "call relation input is unavailable",
+                    )
                 }
                 CallRelationFailure::Upstream { kind } => {
-                    format!("call relation analysis failed: {kind}")
+                    brokk_bifrost_core::bounded_prose!("call relation analysis failed: {kind}")
                 }
             },
             RustInventory { completion } => {
-                format!("caller source reference inventory: {completion:?}")
+                brokk_bifrost_core::bounded_prose!(
+                    "caller source reference inventory: {completion:?}"
+                )
             }
-            RustShape { coverage } => format!("call shape is {coverage:?} at {:?}", range()),
-            GoShape { coverage } => format!("Go call shape is {coverage:?} at {:?}", range()),
+            RustShape { coverage } => {
+                brokk_bifrost_core::bounded_prose!("call shape is {coverage:?} at {:?}", range())
+            }
+            GoShape { coverage } => {
+                brokk_bifrost_core::bounded_prose!("Go call shape is {coverage:?} at {:?}", range())
+            }
             RustStructuredReferenceUnavailable => {
-                format!("call has no structured callee reference at {:?}", range())
+                brokk_bifrost_core::bounded_prose!(
+                    "call has no structured callee reference at {:?}",
+                    range()
+                )
             }
-            RustReferenceUnavailable => format!("call has no native reference at {:?}", range()),
+            RustReferenceUnavailable => {
+                brokk_bifrost_core::bounded_prose!("call has no native reference at {:?}", range())
+            }
             RustCanonicalOwnerUnavailable => {
-                format!("call has no canonical owner at {:?}", range())
+                brokk_bifrost_core::bounded_prose!("call has no canonical owner at {:?}", range())
             }
-            RustTargetUnavailable => format!(
+            RustTargetUnavailable => brokk_bifrost_core::bounded_prose!(
                 "call at {:?} has no complete callable unit projection",
                 range()
             ),
-            GoStructuredReferenceUnavailable => format!(
+            GoStructuredReferenceUnavailable => brokk_bifrost_core::bounded_prose!(
                 "Go call has no structured callee reference at {:?}",
                 range()
             ),
             GoSelectedReferenceUnavailable => {
-                format!("call has no selected native reference at {:?}", loc().range)
+                brokk_bifrost_core::bounded_prose!(
+                    "call has no selected native reference at {:?}",
+                    loc().range
+                )
             }
-            GoCanonicalOwnerUnavailable => format!(
+            GoCanonicalOwnerUnavailable => brokk_bifrost_core::bounded_prose!(
                 "call has no canonical owner at {}..{}",
                 range().start_byte,
                 range().end_byte
             ),
-            GoTargetUnavailable => format!(
+            GoTargetUnavailable => brokk_bifrost_core::bounded_prose!(
                 "call at {}..{} has one or more targets without a callable workspace unit",
                 range().start_byte,
                 range().end_byte
@@ -2421,69 +3036,118 @@ impl CallRelationDiagnostic {
                 namespace,
                 targets,
                 completion,
-            } => format!(
-                "call at {}..{} has no workspace target and no exact external proof; site kind {site_kind:?}, namespace {namespace:?}, targets {targets:?}, completion {completion:?}",
-                range().start_byte,
-                range().end_byte
+            } => brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!(
+                    "call at {}..{} has no workspace target and no exact external proof; site kind {site_kind:?}, namespace {namespace:?}, targets {targets:?}, completion {completion:?}",
+                    range().start_byte,
+                    range().end_byte
+                ),
+                format_args!(
+                    "call at {}..{} has no workspace target and no exact external proof; site kind {site_kind:?}, namespace {namespace:?}, completion {completion:?}",
+                    range().start_byte,
+                    range().end_byte
+                ),
+                targets.iter(),
             ),
-            NativeUnavailable { reason } => format!("{reason:?}"),
-            NativeStale { reason } => format!("{reason:?}"),
-            RustAmbiguous { targets } => format!(
-                "native call at {:?} has ambiguous canonical targets: {targets:?}",
-                range()
-            ),
+            NativeUnavailable { reason } => brokk_bifrost_core::bounded_prose!("{reason:?}"),
+            NativeStale { reason } => brokk_bifrost_core::bounded_prose!("{reason:?}"),
+            RustAmbiguous { targets } => {
+                brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                    format_args!(
+                        "native call at {:?} has ambiguous canonical targets: {targets:?}",
+                        range()
+                    ),
+                    format_args!(
+                        "native call at {:?} has ambiguous canonical targets",
+                        range()
+                    ),
+                    targets.iter(),
+                )
+            }
             RustSelectedAmbiguous { targets } => {
-                format!(
-                    "selected Rust call for {} at {} {:?} has ambiguous targets: {targets:?}",
-                    self.context,
-                    crate::path_utils::rel_path_string(&loc().file),
-                    range()
+                brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                    format_args!(
+                        "selected Rust call for {} at {} {:?} has ambiguous targets: {targets:?}",
+                        self.context,
+                        crate::path_utils::rel_path_string(&loc().file),
+                        range()
+                    ),
+                    format_args!(
+                        "selected Rust call for {} at {} {:?} has ambiguous targets",
+                        self.context,
+                        crate::path_utils::rel_path_string(&loc().file),
+                        range()
+                    ),
+                    targets.iter(),
                 )
             }
             RustIncomplete {
                 completion,
                 receivers,
-            } => format!(
-                "call resolution at {:?}: {completion:?}; receiver dispositions: {receivers:?}",
-                range()
+            } => brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!(
+                    "call resolution at {:?}: {completion:?}; receiver dispositions: {receivers:?}",
+                    range()
+                ),
+                format_args!("RustIncomplete call relation evidence"),
+                receivers.iter(),
             ),
             RustSelectedIncomplete {
                 completion,
                 receivers,
-            } => format!(
-                "selected Rust call for {} at {} {:?} has incomplete call-target evidence: {completion:?}; receiver dispositions: {receivers:?}",
-                self.context,
-                crate::path_utils::rel_path_string(&loc().file),
-                range()
+            } => brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!(
+                    "selected Rust call for {} at {} {:?} has incomplete call-target evidence: {completion:?}; receiver dispositions: {receivers:?}",
+                    self.context,
+                    crate::path_utils::rel_path_string(&loc().file),
+                    range()
+                ),
+                format_args!("RustSelectedIncomplete call relation evidence"),
+                receivers.iter(),
             ),
-            RustExternalTerminal => format!(
+            RustExternalTerminal => brokk_bifrost_core::bounded_prose!(
                 "native call at {:?} reaches a declared external terminal",
                 range()
             ),
             RustCandidateBound { .. } => {
-                format!("call at {:?} exceeds its candidate bound", range())
+                brokk_bifrost_core::bounded_prose!(
+                    "call at {:?} exceeds its candidate bound",
+                    range()
+                )
             }
             RustBudget { limit, work } => {
-                format!("native outgoing resolution exceeded {limit:?} after {work:?}")
+                brokk_bifrost_core::bounded_prose!(
+                    "native outgoing resolution exceeded {limit:?} after {work:?}"
+                )
             }
             GoBudget { limit, work } => {
-                format!("native Go outgoing resolution exceeded {limit:?} after {work:?}")
+                brokk_bifrost_core::bounded_prose!(
+                    "native Go outgoing resolution exceeded {limit:?} after {work:?}"
+                )
             }
             RustIncomingBudget { limits } => {
-                format!("selected Rust incoming call projection exceeded limits {limits:?}")
+                brokk_bifrost_core::bounded_prose!(
+                    "selected Rust incoming call projection exceeded limits {limits:?}"
+                )
             }
-            RustIncomingOmitted { lane, count } => format!(
+            RustIncomingOmitted { lane, count } => brokk_bifrost_core::bounded_prose!(
                 "{count} incoming call sites kept unproven because the {lane} budget stopped their binding recheck"
             ),
             RustTargetNotCallable { target } => {
-                format!("native call target is not callable: {target:?}")
+                brokk_bifrost_core::bounded_prose!("native call target is not callable: {target:?}")
             }
-            GoAmbiguous { targets } => format!(
-                "Go call at {}..{} has ambiguous canonical targets: {targets:?}",
-                range().start_byte,
-                range().end_byte
-            ),
-            GoCandidateBound { .. } => format!(
+            GoAmbiguous { targets } => {
+                brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                    format_args!(
+                        "Go call at {}..{} has ambiguous canonical targets: {targets:?}",
+                        range().start_byte,
+                        range().end_byte
+                    ),
+                    format_args!("GoAmbiguous call relation evidence"),
+                    targets.iter(),
+                )
+            }
+            GoCandidateBound { .. } => brokk_bifrost_core::bounded_prose!(
                 "Go call at {}..{} exceeds its candidate bound",
                 range().start_byte,
                 range().end_byte
@@ -2491,28 +3155,47 @@ impl CallRelationDiagnostic {
             GoIncomplete {
                 completion,
                 receivers,
-            } => format!(
-                "call resolution at {}..{}: {completion:?}; receiver dispositions: {receivers:?}",
-                range().start_byte,
-                range().end_byte
+            } => brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!(
+                    "call resolution at {}..{}: {completion:?}; receiver dispositions: {receivers:?}",
+                    range().start_byte,
+                    range().end_byte
+                ),
+                format_args!("GoIncomplete call relation evidence"),
+                receivers.iter(),
             ),
             GoExternalReceiver { target } => {
-                format!("external Go receiver member {target} has no indexed declaration")
+                brokk_bifrost_core::bounded_prose!(
+                    "external Go receiver member {target} has no indexed declaration"
+                )
             }
             GoIncomingBudget { target } => {
-                format!("native Go incoming-call budget omitted {target}")
+                brokk_bifrost_core::bounded_prose!(
+                    "native Go incoming-call budget omitted {target}"
+                )
             }
             JavaIncomingBudget { target } => {
-                format!("native Java incoming-call budget omitted {target}")
+                brokk_bifrost_core::bounded_prose!(
+                    "native Java incoming-call budget omitted {target}"
+                )
             }
             RustFactsUnavailable => {
-                format!("structured Rust facts are unavailable in {}", loc().file)
+                brokk_bifrost_core::bounded_prose!(
+                    "structured Rust facts are unavailable in {}",
+                    loc().file
+                )
             }
             GoFactsUnavailable => {
-                format!("Go structural call facts are unavailable: {}", loc().file)
+                brokk_bifrost_core::bounded_prose!(
+                    "Go structural call facts are unavailable: {}",
+                    loc().file
+                )
             }
             JavaFactsUnavailable => {
-                format!("Java structural call facts are unavailable: {}", loc().file)
+                brokk_bifrost_core::bounded_prose!(
+                    "Java structural call facts are unavailable: {}",
+                    loc().file
+                )
             }
             RustOwnerUnavailable { enclosing }
             | GoOwnerUnavailable { enclosing }
@@ -2522,49 +3205,74 @@ impl CallRelationDiagnostic {
                     GoOwnerUnavailable { .. } => "Go",
                     _ => "Java",
                 };
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "selected {language} call at {} {:?} has no callable owner; enclosing: {enclosing:?}",
                     crate::path_utils::rel_path_string(&loc().file),
                     range()
                 )
             }
             GoSourceUnavailable => {
-                format!("selected Go call source is unavailable: {}", loc().file)
+                brokk_bifrost_core::bounded_prose!(
+                    "selected Go call source is unavailable: {}",
+                    loc().file
+                )
             }
-            GoSourceStale => format!("selected Go call source changed: {}", loc().file),
+            GoSourceStale => brokk_bifrost_core::bounded_prose!(
+                "selected Go call source changed: {}",
+                loc().file
+            ),
             GoStructuralSourceStale => {
-                format!("selected Go structural source changed: {}", loc().file)
+                brokk_bifrost_core::bounded_prose!(
+                    "selected Go structural source changed: {}",
+                    loc().file
+                )
             }
             JavaSourceUnavailable => {
-                format!("selected Java call source is unavailable: {}", loc().file)
+                brokk_bifrost_core::bounded_prose!(
+                    "selected Java call source is unavailable: {}",
+                    loc().file
+                )
             }
-            JavaSourceStale => format!("selected Java call source changed: {}", loc().file),
+            JavaSourceStale => brokk_bifrost_core::bounded_prose!(
+                "selected Java call source changed: {}",
+                loc().file
+            ),
             JavaStructuralSourceStale => {
-                format!("selected Java structural source changed: {}", loc().file)
+                brokk_bifrost_core::bounded_prose!(
+                    "selected Java structural source changed: {}",
+                    loc().file
+                )
             }
-            JavaParseFailed => format!("cannot parse selected Java call source: {}", loc().file),
+            JavaParseFailed => brokk_bifrost_core::bounded_prose!(
+                "cannot parse selected Java call source: {}",
+                loc().file
+            ),
             JavaDispatchUnenumerable { target } => {
-                format!("Java dispatch can reach {target} without a selected inverse row")
+                brokk_bifrost_core::bounded_prose!(
+                    "Java dispatch can reach {target} without a selected inverse row"
+                )
             }
             JavaWithoutInvocation { target } => {
-                format!("no projected Java invocation certifies callers of {target}")
+                brokk_bifrost_core::bounded_prose!(
+                    "no projected Java invocation certifies callers of {target}"
+                )
             }
-            JavaBindingCount { count, enclosing } => format!(
+            JavaBindingCount { count, enclosing } => brokk_bifrost_core::bounded_prose!(
                 "selected Java binding target count is {count:?} at {} {:?}; enclosing: {enclosing:?}",
                 crate::path_utils::rel_path_string(&loc().file),
                 range()
             ),
-            JavaCallerIncomplete { kind } => format!(
+            JavaCallerIncomplete { kind } => brokk_bifrost_core::bounded_prose!(
                 "Java caller identity is incomplete at {:?}: {kind}",
                 range()
             ),
-            RustInventoryIncomplete { target, reason } => format!(
+            RustInventoryIncomplete { target, reason } => brokk_bifrost_core::bounded_prose!(
                 "selected Rust reverse call inventory for {target} is incomplete: {reason:?}"
             ),
-            GoInventoryIncomplete { target, reason } => format!(
+            GoInventoryIncomplete { target, reason } => brokk_bifrost_core::bounded_prose!(
                 "selected Go incoming-call inventory is incomplete for {target}: {reason:?}"
             ),
-            JavaInventoryIncomplete { target, reason } => format!(
+            JavaInventoryIncomplete { target, reason } => brokk_bifrost_core::bounded_prose!(
                 "selected Java incoming-call inventory is incomplete for {target}: {reason:?}"
             ),
             RustInactiveCfgTarget {
@@ -2577,7 +3285,7 @@ impl CallRelationDiagnostic {
                     Some(l) => format!("{file}:{l}"),
                     None => file.clone(),
                 };
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "target {target} is inactive under the selected Rust cfg (#[cfg({cfg_predicate})] at {loc}); callers under that configuration were not enumerated"
                 )
             }
@@ -2591,7 +3299,7 @@ impl CallRelationDiagnostic {
                     Some(l) => format!("{file}:{l}"),
                     None => file.clone(),
                 };
-                format!(
+                brokk_bifrost_core::bounded_prose!(
                     "candidate call site to {target} at {loc} is inactive under the selected Rust cfg (#[cfg({cfg_predicate})])"
                 )
             }
@@ -2669,6 +3377,16 @@ pub struct CallRelationResult {
     /// `extern "C"` function, a test function, or a Go `init`, `//export` or
     /// `TestX` function has no named caller and can still be Complete.
     pub caller_inventory: CallerInventoryCoverage,
+    /// The provider certified the inventory before selected-source refusals.
+    pub inventory_incomplete_only_by_source_refusals: bool,
+    /// All inventory gaps are deterministic content refusals.
+    pub inventory_incomplete_only_by_content_refusals: bool,
+    /// Refusal identities retained independently of diagnostic caps.
+    pub source_refusal_identities: Vec<(
+        String,
+        crate::analyzer::selected_source_gaps::RefusedSourceClass,
+        Option<crate::analyzer::Language>,
+    )>,
     pub sites: Vec<CallSite>,
     pub dispatch_candidates: Vec<DispatchCandidateSite>,
     /// Exact source sites whose target is a named external terminal leaf.
@@ -2685,6 +3403,58 @@ pub struct CallRelationResult {
     pub work: CallRelationWork,
     /// Request-local telemetry; a refusal need not consume any work.
     pub budget_refusals: Vec<CallRelationBudgetRefusal>,
+}
+
+fn add_source_refusal_diagnostics(
+    analyzer: &dyn IAnalyzer,
+    target: &CodeUnit,
+    result: &mut CallRelationResult,
+    sources: &[&crate::analyzer::selected_source_gaps::RefusedSource],
+    cancellation: Option<&CancellationToken>,
+) {
+    for source in sources {
+        // Refusal reads can reopen sources; stop at the deadline. The caller
+        // publishes the answer as cancelled.
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            break;
+        }
+        result
+            .source_refusal_identities
+            .push((source.path.clone(), source.class, source.owner));
+        crate::analyzer::selected_source_gaps::record_refused_source_read(analyzer, source);
+        result.diagnostics.push(CallRelationDiagnostic::new(
+            CallRelationDiagnosticCode::SourceAdmissionRefused,
+            CallRelationDiagnosticPayload::SourceAdmissionRefused {
+                path: source.path.clone(),
+                class: source.class,
+                owner: source.owner,
+            }
+            .at(&source.file, None),
+            target.fq_name().to_string(),
+        ));
+    }
+    sort_incoming_diagnostics(&mut result.diagnostics);
+    CallRelationDiagnostic::deduplicate(&mut result.diagnostics);
+}
+
+fn sort_incoming_diagnostics(diagnostics: &mut [CallRelationDiagnostic]) {
+    diagnostics.sort_by(
+        |left, right| match (&left.facts.payload, &right.facts.payload) {
+            (
+                CallRelationDiagnosticPayload::SourceAdmissionRefused {
+                    path: left_path,
+                    class: left_class,
+                    owner: left_owner,
+                },
+                CallRelationDiagnosticPayload::SourceAdmissionRefused {
+                    path: right_path,
+                    class: right_class,
+                    owner: right_owner,
+                },
+            ) => (left_path, left_class, left_owner).cmp(&(right_path, right_class, right_owner)),
+            _ => left.cmp(right),
+        },
+    );
 }
 
 impl CallRelationResult {
@@ -3015,8 +3785,7 @@ fn strip_json_coordinates(text: &str, max_nested_json: u8) -> String {
             _ => {}
         }
     }
-    root.sort_all_objects();
-    serde_json::to_string(&root).unwrap_or_else(|_| text.to_owned())
+    brokk_bifrost_core::sorted_json::key_sorted_json(root)
 }
 
 fn canonical_incomplete_read_digest(read: &crate::analyzer::QueryReadIncomplete) -> [u8; 32] {
@@ -3040,13 +3809,22 @@ fn canonical_incomplete_read_digest(read: &crate::analyzer::QueryReadIncomplete)
         Read::Cancelled => {
             hasher.field("kind", &[0]);
         }
+        Read::BudgetRefusal => {
+            hasher.field("kind", &[10]);
+        }
         Read::InternalInvariant(reason) => {
             hasher.field("kind", &[1]);
             hasher.field("reason", reason.as_bytes());
         }
-        Read::ProofStopped { reason, cause } => {
+        Read::ProofStopped { stop, scope } => {
+            let reason = stop.reason();
+            let cause = stop.cause();
             hasher.field("kind", &[2]);
             hasher.field("reason", reason.as_bytes());
+            // A global stop hashes exactly as before this scope existed.
+            if *scope == crate::analyzer::ProofStopScope::PerSiteResolutionLimit {
+                hasher.field("scope", &[1]);
+            }
             let cause_tag = match cause {
                 None => 0,
                 Some(Cause::Cancelled) => 1,
@@ -3074,6 +3852,10 @@ fn canonical_incomplete_read_digest(read: &crate::analyzer::QueryReadIncomplete)
         Read::SemanticEvidenceGap(text) => {
             hasher.field("kind", &[7]);
             hasher.field("text", strip_json_coordinates(text, 4).as_bytes());
+        }
+        Read::RouteEvidenceGap(gap) => {
+            hasher.field("kind", &[10]);
+            hasher.field("route_gap", gap.canonical_encoding().as_bytes());
         }
         Read::SemanticEvidenceUnavailable(text) => {
             hasher.field("kind", &[8]);
@@ -3163,6 +3945,27 @@ pub fn call_relation_answer_digest(
             CallerInventoryCoverage::Incomplete => 2,
         }],
     );
+    if !result.source_refusal_identities.is_empty() {
+        hasher.field(
+            "inventory_only_source_refusals",
+            &[result.inventory_incomplete_only_by_source_refusals as u8],
+        );
+        hasher.field(
+            "inventory_only_content_refusals",
+            &[result.inventory_incomplete_only_by_content_refusals as u8],
+        );
+        let mut refusal_identities = result.source_refusal_identities.clone();
+        refusal_identities.sort();
+        refusal_identities.dedup();
+        for (path, class, owner) in refusal_identities {
+            hasher.field("refused_path", path.as_bytes());
+            hasher.field("refused_class", &[class.identity_tag()]);
+            hasher.field("refused_owner_present", &[u8::from(owner.is_some())]);
+            if let Some(owner) = owner {
+                hasher.field("refused_owner", owner.config_label().as_bytes());
+            }
+        }
+    }
     // Presentation coordinates never participate in semantic read identity (#8407).
     let mut diagnostics = result
         .diagnostics
@@ -3192,6 +3995,7 @@ pub fn call_relation_answer_digest(
             CallRelationDiagnosticCode::ScanGrantRefused(CallRelationScanLimit::SourceBytes) => 8,
             CallRelationDiagnosticCode::InactiveCfgTarget => 9,
             CallRelationDiagnosticCode::InactiveCfgSite => 10,
+            CallRelationDiagnosticCode::SourceAdmissionRefused => 11,
         };
         hasher.field("diagnostic", &[tag]);
         hasher.field("reason", reason.unwrap_or("").as_bytes());
@@ -3254,19 +4058,273 @@ struct CallTargetOutcomeAuthority {
     active_model_set_hash: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-struct SharedRustCallTargetPrefetch {
-    targets: HashMap<Range, CallTargetLookupOutcome>,
-    reads: Vec<Arc<ReadLedger>>,
+/// One request-local call-target answer and the complete receipt of the work
+/// that produced it.
+///
+/// A shared entry either binds one exact site (`selected_batch == None`, an
+/// independently captured on-demand result) or belongs to exactly one sorted
+/// selected batch. The two shared namespaces never mix: a site lookup replays
+/// only its own entry, and a batch lookup replays exactly the receipt of the
+/// complete selected set that was prefetched (#16206, #16417).
+#[derive(Clone)]
+struct CallTargetEntry {
+    /// The outcome payload is shared, never deep-copied: the publishing query,
+    /// the shared batch/site entry and every importer hold the same allocation,
+    /// so the optional-budget charge covers exactly one payload per site.
+    target: RequestMemoEntry<Arc<CallTargetLookupOutcome>>,
+    preparation: Option<Arc<super::common::RequestReadState>>,
+    selected_batch: Option<Arc<[Range]>>,
+    /// The optional-budget charge of the shared copy this entry came from.
+    /// Imported entries keep it, so evicting the shared map cannot release
+    /// bytes while a consumer still holds the receipts and ranges.
+    charge: Option<Arc<SharedCallTargetCharge>>,
+}
+
+/// One shared publication's optional-budget reservation. Shared entries and
+/// every imported clone hold this owner, so the reservation is released only
+/// when the last holder drops.
+#[derive(Debug)]
+struct SharedCallTargetCharge {
+    _retained: MemoryReservation,
+}
+
+/// The receipts one entry replays, recorded so a receipt shared by every
+/// member of one prefetched batch reaches a consuming capture at most once.
+///
+/// The handles are weak on purpose. A live `Weak` pins the `ArcInner`, so the
+/// allocator cannot recycle its address while it is tracked (no ABA), but it
+/// keeps no strong reference: the receipt payload and the optional-budget
+/// reservation behind it drop with the last real owner instead of lingering
+/// in this query's replay tracker.
+#[derive(Clone)]
+struct ReplayedCallTargetReceipt {
+    reads: std::sync::Weak<super::common::RequestReadState>,
+    preparation: Option<std::sync::Weak<super::common::RequestReadState>>,
+}
+
+impl ReplayedCallTargetReceipt {
+    fn of(
+        reads: &Arc<super::common::RequestReadState>,
+        preparation: Option<&Arc<super::common::RequestReadState>>,
+    ) -> Self {
+        Self {
+            reads: Arc::downgrade(reads),
+            preparation: preparation.map(Arc::downgrade),
+        }
+    }
+
+    /// Whether this record is the live receipt pair the caller holds. A dead
+    /// weak cannot be the caller's live `Arc`, so it never matches.
+    fn matches(
+        &self,
+        reads: &Arc<super::common::RequestReadState>,
+        preparation: Option<&Arc<super::common::RequestReadState>>,
+    ) -> bool {
+        self.reads.strong_count() > 0
+            && std::sync::Weak::ptr_eq(&self.reads, &Arc::downgrade(reads))
+            && self.preparation.as_ref().map(std::sync::Weak::as_ptr)
+                == preparation.map(Arc::as_ptr)
+    }
+}
+
+/// One hash key per receipt pair: the addresses the weak handles pin. A
+/// preparation address is never null, so zero is an unambiguous "none".
+fn replay_receipt_key(
+    reads: &Arc<super::common::RequestReadState>,
+    preparation: Option<&Arc<super::common::RequestReadState>>,
+) -> (usize, usize) {
+    (
+        Arc::as_ptr(reads) as usize,
+        preparation.map_or(0, |preparation| Arc::as_ptr(preparation) as usize),
+    )
+}
+
+/// Receipts already replayed into one consuming capture, probed by address in
+/// O(1) however many batches that capture consumes.
+type ReplayedCallTargetReceipts = HashMap<(usize, usize), ReplayedCallTargetReceipt>;
+
+/// How many consuming captures one query keeps replay records for. Captures
+/// nest and close, and an identity comes from a counter, so a recycled address
+/// can never alias one. Dropping an older record releases every weak handle it
+/// held and can only repeat a replay (sound), never skip one.
+const MAX_TRACKED_REPLAY_CAPTURES: usize = 16;
+
+impl CallTargetEntry {
+    /// Shared publication requires every receipt the result consumed to admit
+    /// reuse: the answer's own completion and the preparation around it.
+    fn receipts_admitted(&self) -> bool {
+        self.target.reads.admitted().is_some()
+            && self
+                .preparation
+                .as_ref()
+                .is_none_or(|preparation| preparation.admitted().is_some())
+    }
+
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + 2 * std::mem::size_of::<usize>()
+            + self.target.value.retained_heap_bytes()
+            + receipt_retained_bytes(self.target.reads.as_ref())
+            + self.preparation.as_ref().map_or(0, |preparation| {
+                receipt_retained_bytes(preparation.as_ref())
+            })
+    }
+}
+
+impl std::fmt::Debug for CallTargetEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallTargetEntry")
+            .field("value", &self.target.value)
+            .field("has_preparation", &self.preparation.is_some())
+            .field("selected_batch", &self.selected_batch)
+            .field("has_charge", &self.charge.is_some())
+            .finish()
+    }
+}
+
+fn receipt_retained_bytes(reads: &super::common::RequestReadState) -> usize {
+    brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(reads)
+}
+
+/// One exact selected batch: the complete sorted range set plus one entry per
+/// range. Every entry carries the batch's own receipt, so a hit replays the
+/// complete selected request and nothing else.
+#[derive(Debug)]
+struct SharedRustCallTargetBatch {
+    ranges: Arc<[Range]>,
+    entries: HashMap<Range, CallTargetEntry>,
+}
+
+#[derive(Debug, Default)]
+struct SharedRustCallTargetFile {
+    /// Independently captured per-site answers. These are the only entries a
+    /// scalar lookup may replay; a selected batch never stands in for one.
+    sites: HashMap<Range, CallTargetEntry>,
+    /// Exact selected batches keyed by their complete sorted range set.
+    batches: HashMap<Arc<[Range]>, Arc<SharedRustCallTargetBatch>>,
+}
+
+type SharedRustCallTargetFiles = HashMap<ProjectFile, SharedRustCallTargetFile>;
+
+#[derive(Debug)]
+struct CallTargetBatchEvictor {
+    prefetches: Weak<Mutex<SharedRustCallTargetFiles>>,
+}
+
+impl MemoryPressureEvictor for CallTargetBatchEvictor {
+    fn evict(&self) {
+        if let Some(prefetches) = self.prefetches.upgrade() {
+            *prefetches
+                .lock()
+                .expect("call-target outcome cache lock poisoned") = HashMap::default();
+        }
+    }
 }
 
 /// One selected file batch, retained only by the requesting query.
 #[doc(hidden)]
 pub struct PrefetchedCallTargets {
     #[doc(hidden)]
+    pub source_available: bool,
+    #[doc(hidden)]
     pub targets: Vec<(Range, CallTargetLookupOutcome)>,
     #[doc(hidden)]
-    pub reads: Arc<ReadLedger>,
+    pub reads: crate::analyzer::i_analyzer::QueryReadReceipt,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static PREFETCH_HAND_BACK_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CPP_CHUNK_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Receipts actually replayed into a consuming capture, so a test can pin
+    /// that one batch receipt is walked once instead of once per member.
+    static SELECTED_RECEIPT_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_selected_receipt_replay_for_test() {
+    SELECTED_RECEIPT_REPLAYS.with(|slot| slot.set(slot.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+fn selected_receipt_replays_for_test() -> usize {
+    SELECTED_RECEIPT_REPLAYS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_selected_receipt_replays_for_test() {
+    SELECTED_RECEIPT_REPLAYS.with(|slot| slot.set(0));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// One hash probe per replay check, so a test can pin that the tracker
+    /// costs O(consumed receipts), never a scan over earlier batches.
+    static REPLAY_TRACKER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_replay_tracker_probe_for_test() {
+    REPLAY_TRACKER_PROBES.with(|slot| slot.set(slot.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+fn replay_tracker_probes_for_test() -> usize {
+    REPLAY_TRACKER_PROBES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_replay_tracker_probes_for_test() {
+    REPLAY_TRACKER_PROBES.with(|slot| slot.set(0));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Entry copies made by an admitted batch publication. The outcome
+    /// payload is an `Arc` clone, never a deep copy.
+    static PUBLICATION_OUTCOME_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_publication_outcome_clone_for_test() {
+    PUBLICATION_OUTCOME_CLONES.with(|slot| slot.set(slot.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+fn publication_outcome_clones_for_test() -> usize {
+    PUBLICATION_OUTCOME_CLONES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_publication_outcome_clones_for_test() {
+    PUBLICATION_OUTCOME_CLONES.with(|slot| slot.set(0));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Ranges one query-local batch assembly handled, so a test can pin that
+    /// joining covered and remainder entries costs one step per range and
+    /// nothing when the exact batch is already retained.
+    static ASSEMBLY_RANGE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_assembly_range_step_for_test() {
+    ASSEMBLY_RANGE_STEPS.with(|slot| slot.set(slot.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+fn assembly_range_steps_for_test() -> usize {
+    ASSEMBLY_RANGE_STEPS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_assembly_range_steps_for_test() {
+    ASSEMBLY_RANGE_STEPS.with(|slot| slot.set(0));
 }
 
 /// Exact Rust call-target answers shared only by one policy compilation.
@@ -3274,29 +4332,60 @@ pub struct PrefetchedCallTargets {
 /// The cache namespace captures the analyzed content, selected-resolution
 /// generation, and active model set. It is request-owned and never persisted.
 #[doc(hidden)]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CallTargetOutcomeCache {
     authority: CallTargetOutcomeAuthority,
-    prefetches: Arc<Mutex<HashMap<ProjectFile, Arc<SharedRustCallTargetPrefetch>>>>,
+    prefetches: Arc<Mutex<SharedRustCallTargetFiles>>,
+    memory_budget: Arc<ExecutionMemoryBudget>,
+    _evictor: Arc<dyn MemoryPressureEvictor>,
+}
+
+impl std::fmt::Debug for CallTargetOutcomeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallTargetOutcomeCache")
+            .field("authority", &self.authority)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CallTargetOutcomeCache {
     /// Create the cache only when this analyzer can attest the workspace
     /// snapshot its call-target answers will describe.
     #[doc(hidden)]
-    pub fn for_policy_compilation(analyzer: &dyn IAnalyzer) -> Option<Self> {
+    pub fn for_policy_compilation(
+        analyzer: &dyn IAnalyzer,
+        memory_budget: Arc<ExecutionMemoryBudget>,
+    ) -> Option<Self> {
         let workspace = analyzer.workspace_content_identity()?;
         let active_model_set_hash = analyzer
             .active_semantic_models()
             .map(|models| models.active_model_set_hash().to_owned());
+        let prefetches = Arc::new(Mutex::new(HashMap::default()));
+        let evictor: Arc<dyn MemoryPressureEvictor> = Arc::new(CallTargetBatchEvictor {
+            prefetches: Arc::downgrade(&prefetches),
+        });
+        memory_budget.register_evictor(Arc::downgrade(&evictor));
+        if let Some(request) = memory_budget.shared() {
+            // A separate child keeps selector peak baselines stable, while
+            // request pressure can still release these optional copies.
+            request.register_evictor(Arc::downgrade(&evictor));
+        }
         Some(Self {
             authority: CallTargetOutcomeAuthority {
                 workspace,
                 analysis_generation: analyzer.project().analysis_generation(),
                 active_model_set_hash,
             },
-            prefetches: Arc::new(Mutex::new(HashMap::default())),
+            prefetches,
+            memory_budget,
+            _evictor: evictor,
         })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn retained_bytes_for_test(&self) -> usize {
+        self.memory_budget.local_live_bytes()
     }
 
     #[doc(hidden)]
@@ -3316,32 +4405,222 @@ impl CallTargetOutcomeCache {
                 == active_models.map(|models| models.active_model_set_hash())
     }
 
-    fn get_prefetch(&self, file: &ProjectFile) -> Option<Arc<SharedRustCallTargetPrefetch>> {
+    /// The independently captured receipt of one exact site. A site is never
+    /// served from a selected batch: that receipt can include the reads and
+    /// gaps of its peers.
+    fn get_site(&self, file: &ProjectFile, range: Range) -> Option<CallTargetEntry> {
+        let prefetches = self
+            .prefetches
+            .lock()
+            .expect("call-target outcome cache lock poisoned");
+        let site = prefetches.get(file)?.sites.get(&range)?;
+        debug_assert!(
+            site.selected_batch.is_none(),
+            "an on-demand shared hit must use its own site receipt"
+        );
+        debug_assert!(
+            site.charge.is_some(),
+            "a published site keeps its optional-budget charge"
+        );
+        Some(site.clone())
+    }
+
+    /// Whether the shared scalar namespace holds this exact token and receipt.
+    /// Non-filling: it neither resolves nor promotes anything, and it performs
+    /// no identity work. The owner admitted this cache against the workspace
+    /// when the query acquired it; the old hit path relies on that admission
+    /// too, so re-validating here would only add a workspace-wide identity
+    /// computation to the first shared peek of each file.
+    fn has_call_target(&self, file: &ProjectFile, callee_range: Range) -> bool {
         self.prefetches
             .lock()
             .expect("call-target outcome cache lock poisoned")
             .get(file)
-            .cloned()
+            .and_then(|prefetch| prefetch.sites.get(&callee_range))
+            .is_some_and(|site| site.selected_batch.is_none())
     }
 
-    fn insert_prefetch(
+    /// Only the exact selected batch whose complete sorted set is the
+    /// requesting query's set is reusable; a larger or different batch never
+    /// stands in for it.
+    fn get_batch(
         &self,
         file: &ProjectFile,
-        targets: HashMap<Range, CallTargetLookupOutcome>,
-        reads: Arc<ReadLedger>,
-    ) {
+        ranges: &[Range],
+    ) -> Option<Vec<(Range, CallTargetEntry)>> {
+        let prefetches = self
+            .prefetches
+            .lock()
+            .expect("call-target outcome cache lock poisoned");
+        let batch = prefetches.get(file)?.batches.get(ranges)?;
+        debug_assert_eq!(
+            batch.ranges.as_ref(),
+            ranges,
+            "a shared batch is keyed by its complete sorted site set"
+        );
+        Some(
+            batch
+                .ranges
+                .iter()
+                .map(|range| {
+                    (
+                        *range,
+                        batch
+                            .entries
+                            .get(range)
+                            .expect("a published batch has every entry")
+                            .clone(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// An exact singleton batch is an independently captured result for the
+    /// one site it names: it has no peer whose reads or gaps its receipt could
+    /// include, so the native singleton refinement may adopt it.
+    fn get_singleton_batch(&self, file: &ProjectFile, range: Range) -> Option<CallTargetEntry> {
+        let prefetches = self
+            .prefetches
+            .lock()
+            .expect("call-target outcome cache lock poisoned");
+        let batch = prefetches
+            .get(file)?
+            .batches
+            .get(std::slice::from_ref(&range))?;
+        assert_eq!(batch.ranges.len(), 1);
+        assert_eq!(batch.ranges[0], range);
+        let entry = batch.entries.get(&range)?.clone();
+        debug_assert_eq!(
+            entry.selected_batch.as_deref(),
+            Some(std::slice::from_ref(&range)),
+            "a singleton batch entry belongs to exactly that batch"
+        );
+        Some(entry)
+    }
+
+    /// Publish one independently captured site result. The reservation covers
+    /// the payload, its receipts and the map metadata; a refused admission
+    /// publishes nothing. The returned owner keeps the charge alive while the
+    /// publisher or an importer still holds the entry.
+    fn insert_site(
+        &self,
+        file: &ProjectFile,
+        range: Range,
+        mut entry: CallTargetEntry,
+    ) -> Option<Arc<SharedCallTargetCharge>> {
+        assert!(
+            entry.selected_batch.is_none(),
+            "the shared scalar namespace holds only independent site receipts"
+        );
+        assert!(
+            entry.charge.is_none(),
+            "a shared publication owns its own charge"
+        );
+        let bytes = entry
+            .retained_bytes()
+            .saturating_add(4 * (std::mem::size_of::<(Range, CallTargetEntry)>() + 1))
+            .saturating_add(std::mem::size_of::<SharedRustCallTargetFile>());
+        let Ok(retained) = self.memory_budget.try_reserve_optional(bytes) else {
+            return None;
+        };
+        let charge = Arc::new(SharedCallTargetCharge {
+            _retained: retained,
+        });
         let mut prefetches = self
             .prefetches
             .lock()
             .expect("call-target outcome cache lock poisoned");
-        let prefetch = Arc::make_mut(prefetches.entry(file.clone()).or_insert_with(|| {
-            Arc::new(SharedRustCallTargetPrefetch {
-                targets: HashMap::default(),
-                reads: Vec::new(),
+        let file = prefetches.entry(file.clone()).or_default();
+        if file.sites.contains_key(&range) {
+            return None;
+        }
+        entry.charge = Some(Arc::clone(&charge));
+        file.sites.insert(range, entry);
+        Some(charge)
+    }
+
+    /// Publish one admitted exact selected batch. `ranges` is the complete
+    /// sorted set the batch was resolved for, and every entry must share the
+    /// batch's own receipt: a locally assembled group of mixed receipts is
+    /// never published.
+    ///
+    /// The entries are inspected by reference. The optional reservation is
+    /// taken over the borrowed payloads, and only an admitted publication
+    /// clones them into the shared copy, so a refusal clones nothing.
+    fn insert_batch(
+        &self,
+        file: &ProjectFile,
+        ranges: &[Range],
+        entries: &[(Range, &CallTargetEntry)],
+    ) -> Option<Arc<SharedCallTargetCharge>> {
+        assert_eq!(
+            ranges.len(),
+            entries.len(),
+            "a selected batch has one entry per range"
+        );
+        let first = entries[0].1;
+        assert!(
+            entries.iter().all(|(_, entry)| {
+                Arc::ptr_eq(&entry.target.reads, &first.target.reads)
+                    && entry.preparation.as_ref().map(Arc::as_ptr)
+                        == first.preparation.as_ref().map(Arc::as_ptr)
+            }),
+            "one selected batch shares one receipt"
+        );
+        assert!(
+            entries.iter().all(|(_, entry)| entry.charge.is_none()),
+            "a shared publication owns its own charge"
+        );
+        let bytes = entries
+            .iter()
+            .fold(0usize, |bytes, (_, entry)| {
+                bytes
+                    .saturating_add(std::mem::size_of::<CallTargetEntry>())
+                    .saturating_add(2 * std::mem::size_of::<usize>())
+                    .saturating_add(entry.target.value.retained_heap_bytes())
+                    .saturating_add(4 * (std::mem::size_of::<(Range, CallTargetEntry)>() + 1))
             })
-        }));
-        prefetch.targets.extend(targets);
-        prefetch.reads.push(reads);
+            .saturating_add(receipt_retained_bytes(first.target.reads.as_ref()))
+            .saturating_add(first.preparation.as_ref().map_or(0, |preparation| {
+                receipt_retained_bytes(preparation.as_ref())
+            }))
+            .saturating_add(ranges.len().saturating_mul(std::mem::size_of::<Range>()))
+            .saturating_add(std::mem::size_of::<SharedRustCallTargetBatch>())
+            .saturating_add(std::mem::size_of::<SharedRustCallTargetFile>())
+            .saturating_add(4 * (std::mem::size_of::<Arc<SharedRustCallTargetBatch>>() + 1));
+        let Ok(retained) = self.memory_budget.try_reserve_optional(bytes) else {
+            return None;
+        };
+        let charge = Arc::new(SharedCallTargetCharge {
+            _retained: retained,
+        });
+        let mut prefetches = self
+            .prefetches
+            .lock()
+            .expect("call-target outcome cache lock poisoned");
+        let file = prefetches.entry(file.clone()).or_default();
+        let ranges: Arc<[Range]> = Arc::from(ranges);
+        if file.batches.contains_key(&ranges) {
+            return None;
+        }
+        // Admission succeeded: this is the only place a publication copies the
+        // retained outcomes.
+        let entries = entries
+            .iter()
+            .map(|(range, entry)| {
+                #[cfg(test)]
+                note_publication_outcome_clone_for_test();
+                let mut entry = (*entry).clone();
+                entry.charge = Some(Arc::clone(&charge));
+                (*range, entry)
+            })
+            .collect::<HashMap<_, _>>();
+        file.batches.insert(
+            Arc::clone(&ranges),
+            Arc::new(SharedRustCallTargetBatch { ranges, entries }),
+        );
+        Some(charge)
     }
 }
 
@@ -3364,28 +4643,54 @@ pub struct SourceCallableLayout {
     pub application: SourceCallableApplication,
 }
 
+#[derive(Clone)]
+struct CapturedExternalDispatch {
+    macro_call: Option<ResolverOwnedExternalCallDispatch>,
+    static_call: Option<ResolverOwnedExternalCallDispatch>,
+    complete: bool,
+    unknown: bool,
+    ambiguity: Option<SelectorAmbiguity>,
+    proven_workspace: bool,
+    boundary_names: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct CallBindingCache {
-    reads: Option<super::common::RequestReadState>,
     conversions: super::call_conversion::CallConversionCache,
-    formals: HashMap<(CodeUnit, usize), Option<FormalParameterLayout>>,
+    formals: HashMap<(CodeUnit, usize), RequestMemoEntry<Option<FormalParameterLayout>>>,
     source_layouts: HashMap<
         (ProjectFile, SemanticArtifactKey, ProcedureId, Range),
-        Option<SourceCallableLayout>,
+        RequestMemoEntry<Option<SourceCallableLayout>>,
     >,
-    source_trees: HashMap<ProjectFile, (Arc<str>, tree_sitter::Tree)>,
-    python_receiver_is_class: HashMap<(ProjectFile, usize, usize), Option<bool>>,
+    source_trees: HashMap<ProjectFile, RequestMemoEntry<(Arc<str>, tree_sitter::Tree)>>,
+    python_receiver_is_class: HashMap<(ProjectFile, usize, usize), RequestMemoEntry<Option<bool>>>,
     /// Exact callee ranges demanded by this query, including narrow on-demand
     /// misses after a candidate batch. No entry promises whole-file coverage.
-    call_targets: HashMap<(ProjectFile, Range), CallTargetLookupOutcome>,
-    /// Exact per-file call-dispatch sessions used by structural selectors.
-    /// Each session owns one source snapshot and parser tree only for this
-    /// query, so retained state is bounded by the active query's file set.
-    call_dispatch_sessions: HashMap<ProjectFile, CallDispatchSession>,
+    call_targets: HashMap<(ProjectFile, Range), CallTargetEntry>,
+    selected_call_targets: HashMap<(ProjectFile, Range), CallTargetEntry>,
+    selected_call_batches: HashMap<ProjectFile, Arc<[Range]>>,
+    /// File preparation is shared; site answers retain their own receipts.
+    call_dispatch_sessions: HashMap<ProjectFile, RequestMemoEntry<CallDispatchSession>>,
+    /// Prepared targeted-selector syntax belongs to one file window only.
+    targeted_dispatch_session: Option<(ProjectFile, RequestMemoEntry<CallDispatchSession>)>,
+    /// Chunk-scoped selector outcomes must never affect independent scalar queries.
+    targeted_dispatches: HashMap<(ProjectFile, Range), RequestMemoEntry<CapturedExternalDispatch>>,
     /// Exact external call-site dispatch answers already requested by this
     /// query, keyed by the immutable file and whole-call range.
-    call_dispatches: HashMap<(ProjectFile, Range), Option<ResolverOwnedExternalCallDispatch>>,
+    call_dispatches: HashMap<(ProjectFile, Range), RequestMemoEntry<CapturedExternalDispatch>>,
+    /// Sites withheld when their selector batch could not retain a receipt.
+    withheld_external_dispatches: HashSet<(ProjectFile, Range)>,
     shared_call_targets: Option<CallTargetOutcomeCache>,
+    /// The consuming capture of the cache operation in flight, by identity.
+    /// Every member of one prefetched batch holds the same full receipt, and
+    /// call binding resolves each row twice, so the receipt must reach one
+    /// capture once, not once per member.
+    consuming_capture: Option<u64>,
+    /// Receipts already replayed into recently seen consuming captures, by
+    /// address in a per-capture hash map: no linear scan and no strong owner.
+    replayed_captures: Vec<(u64, ReplayedCallTargetReceipts)>,
+    #[cfg(any(test, feature = "test-support"))]
+    target_lookup_probe: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl CallBindingCache {
@@ -3394,12 +4699,27 @@ impl CallBindingCache {
         analyzer: &dyn IAnalyzer,
         operation: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let previous = self.reads.take();
+        self.capture_entry(analyzer, operation).0
+    }
+
+    fn capture_entry<T>(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        operation: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Option<Arc<super::common::RequestReadState>>) {
+        // The ledger that was current before this operation is the capture the
+        // operation's reads ultimately reach. A nested capture's own ledger is
+        // what its parent operation forwards into, so restoring the previous
+        // identity keeps each level's dedupe scoped to its own capture.
+        let enclosing_capture = self.consuming_capture;
+        self.consuming_capture = analyzer
+            .current_thread_read_ledger()
+            .map(|ledger| ledger.capture_identity().0);
         let (value, reads) = super::common::capture_mutable_memo_reads(
             super::common::QueryMemoOwner::CallBinding,
             analyzer,
             self,
-            previous.as_ref(),
+            None,
             |cache| {
                 let shared = cache.shared_call_targets.take();
                 if let Some(shared) = &shared {
@@ -3409,13 +4729,115 @@ impl CallBindingCache {
                         .expect("call-target outcome cache lock poisoned")
                         .clear();
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                let probe = cache.target_lookup_probe.take();
                 *cache = Self::default();
                 cache.shared_call_targets = shared;
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    cache.target_lookup_probe = probe;
+                }
             },
             |cache| operation(cache),
         );
-        self.reads = reads;
-        value
+        self.consuming_capture = enclosing_capture;
+        (value, reads.map(Arc::new))
+    }
+
+    /// The value and own receipts of one cached entry, cloned so the cache can
+    /// record the replay without holding a borrow of the map it reads.
+    fn entry_replay_parts(
+        targets: &HashMap<(ProjectFile, Range), CallTargetEntry>,
+        key: &(ProjectFile, Range),
+    ) -> Option<(
+        CallTargetLookupOutcome,
+        Arc<super::common::RequestReadState>,
+        Option<Arc<super::common::RequestReadState>>,
+    )> {
+        let entry = targets.get(key)?;
+        Some((
+            (*entry.target.value).clone(),
+            Arc::clone(&entry.target.reads),
+            entry.preparation.clone(),
+        ))
+    }
+
+    /// The receipts of one cached entry, cloned so the cache can record a
+    /// replay without holding a borrow of the map it reads.
+    fn entry_receipt_parts(
+        targets: &HashMap<(ProjectFile, Range), CallTargetEntry>,
+        key: &(ProjectFile, Range),
+    ) -> Option<(
+        Arc<super::common::RequestReadState>,
+        Option<Arc<super::common::RequestReadState>>,
+    )> {
+        let entry = targets.get(key)?;
+        Some((Arc::clone(&entry.target.reads), entry.preparation.clone()))
+    }
+
+    /// Whether one cached entry's capture covers only this exact site, so it
+    /// can stand in for the site without importing a peer's reads or gaps.
+    fn entry_is_captured_for_one_site(entry: &CallTargetEntry, range: Range) -> bool {
+        match &entry.selected_batch {
+            None => true,
+            Some(batch) => batch.len() == 1 && batch[0] == range,
+        }
+    }
+
+    /// Replay one entry's receipt at most once per consuming capture.
+    ///
+    /// Every member of a freshly prefetched selected batch holds the same full
+    /// receipt, and call binding resolves a row twice; replaying per member
+    /// walks the receipt's keys O(N) times even though the capture already
+    /// recorded them. A different capture always receives its own full replay,
+    /// and without a consuming capture nothing is skipped.
+    fn replay_in_consuming_capture(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        reads: &Arc<super::common::RequestReadState>,
+        preparation: Option<&Arc<super::common::RequestReadState>>,
+    ) {
+        let Some(capture) = self.consuming_capture else {
+            if let Some(preparation) = preparation {
+                preparation.replay(analyzer);
+            }
+            reads.replay(analyzer);
+            return;
+        };
+        let index = match self
+            .replayed_captures
+            .iter()
+            .position(|(seen, _)| *seen == capture)
+        {
+            Some(index) => index,
+            None => {
+                if self.replayed_captures.len() >= MAX_TRACKED_REPLAY_CAPTURES {
+                    self.replayed_captures.remove(0);
+                }
+                self.replayed_captures.push((capture, HashMap::default()));
+                self.replayed_captures.len() - 1
+            }
+        };
+        let key = replay_receipt_key(reads, preparation);
+        let replayed = &mut self.replayed_captures[index].1;
+        #[cfg(test)]
+        note_replay_tracker_probe_for_test();
+        if replayed
+            .get(&key)
+            .is_some_and(|seen| seen.matches(reads, preparation))
+        {
+            return;
+        }
+        // The weak handles pin the addresses without keeping the payload or
+        // its charge alive; the table stays a hash probe per consumed
+        // receipt however many batches this capture reads.
+        replayed.insert(key, ReplayedCallTargetReceipt::of(reads, preparation));
+        #[cfg(test)]
+        note_selected_receipt_replay_for_test();
+        if let Some(preparation) = preparation {
+            preparation.replay(analyzer);
+        }
+        reads.replay(analyzer);
     }
 
     /// Attach compilation-local Rust call-target outcomes, when available.
@@ -3534,27 +4956,50 @@ impl CallBindingCache {
         unit: &CodeUnit,
         actual_count: usize,
     ) -> Option<FormalParameterLayout> {
-        self.formals
-            .entry((unit.clone(), actual_count))
-            .or_insert_with(|| formal_slots_for_unit(analyzer, unit, actual_count))
-            .clone()
+        let key = (unit.clone(), actual_count);
+        if let Some(entry) = self.formals.get(&key) {
+            return entry.replay(analyzer);
+        }
+        let (value, reads) = self.capture_entry(analyzer, |_| {
+            formal_slots_for_unit(analyzer, unit, actual_count)
+        });
+        if let Some(reads) = reads {
+            self.formals.insert(
+                key,
+                RequestMemoEntry {
+                    value: value.clone(),
+                    reads,
+                },
+            );
+        }
+        value
     }
 
-    fn source_tree<'a>(
-        &'a mut self,
+    fn source_tree(
+        &mut self,
         analyzer: &dyn IAnalyzer,
         file: &ProjectFile,
         exact_source: &str,
-    ) -> Option<&'a tree_sitter::Tree> {
+    ) -> Option<tree_sitter::Tree> {
         if !self.source_trees.contains_key(file) {
-            let (source, tree, _) = prepare_callable_source(analyzer, file)?;
+            let (prepared, reads) =
+                self.capture_entry(analyzer, |_| prepare_callable_source(analyzer, file));
+            let (source, tree, _) = prepared?;
             if source != exact_source {
                 return None;
             }
-            self.source_trees
-                .insert(file.clone(), (Arc::<str>::from(source), tree));
+            if let Some(reads) = reads {
+                self.source_trees.insert(
+                    file.clone(),
+                    RequestMemoEntry {
+                        value: (Arc::<str>::from(source), tree.clone()),
+                        reads,
+                    },
+                );
+            }
+            return Some(tree);
         }
-        let (source, tree) = self.source_trees.get(file)?;
+        let (source, tree) = self.source_trees.get(file)?.replay(analyzer);
         (source.as_ref() == exact_source).then_some(tree)
     }
 
@@ -3606,53 +5051,69 @@ impl CallBindingCache {
             procedure,
             callable_range,
         );
-        let cached = self.source_layouts.get(&key).cloned();
         let Some(tree) = self.source_tree(analyzer, file, exact_source) else {
             return SourceCallableResult::Unavailable;
         };
-        if let Some(layout) = cached {
+        if let Some(layout) = self
+            .source_layouts
+            .get(&key)
+            .map(|entry| entry.replay(analyzer))
+        {
             return layout.map_or(
                 SourceCallableResult::Unavailable,
                 SourceCallableResult::Found,
             );
         }
-        let support = language_support_for_hook(language, "source_callable_application");
         let stop = Cell::new(None);
-        let mut charged = || {
-            if stop.get().is_some() {
-                return false;
-            }
-            match scope_step() {
-                Ok(()) => true,
-                Err(reason) => {
-                    stop.set(Some(reason));
-                    false
+        let (answer, reads) = self.capture_entry(analyzer, |_| {
+            let support = language_support_for_hook(language, "source_callable_application");
+            let mut charged = || {
+                if stop.get().is_some() {
+                    return false;
                 }
-            }
-        };
-        let owner = node_for_exact_range_with_step(tree.root_node(), &callable_range, &mut charged);
-        let answer = owner
-            .and_then(|owner| {
-                support
-                    .and_then(|support| support.source_callable_application(owner, &mut charged))
-                    .map(|application| (owner, application))
-            })
-            .and_then(|(owner, application)| {
-                formal_parameter_slots_for_owner_bounded(
-                    language,
-                    owner,
-                    exact_source,
-                    &mut charged,
-                )
-                .map(|layout| SourceCallableLayout {
-                    layout,
-                    application,
+                match scope_step() {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        stop.set(Some(reason));
+                        false
+                    }
+                }
+            };
+            let owner =
+                node_for_exact_range_with_step(tree.root_node(), &callable_range, &mut charged);
+            owner
+                .and_then(|owner| {
+                    support
+                        .and_then(|support| {
+                            support.source_callable_application(owner, &mut charged)
+                        })
+                        .map(|application| (owner, application))
                 })
-            });
+                .and_then(|(owner, application)| {
+                    formal_parameter_slots_for_owner_bounded(
+                        language,
+                        owner,
+                        exact_source,
+                        &mut charged,
+                    )
+                    .map(|layout| SourceCallableLayout {
+                        layout,
+                        application,
+                    })
+                })
+        });
         if let Some(reason) = stop.get() {
             return SourceCallableResult::Stopped(reason);
         }
-        self.source_layouts.insert(key, answer.clone());
+        if let Some(reads) = reads {
+            self.source_layouts.insert(
+                key,
+                RequestMemoEntry {
+                    value: answer.clone(),
+                    reads,
+                },
+            );
+        }
         answer.map_or(
             SourceCallableResult::Unavailable,
             SourceCallableResult::Found,
@@ -3767,10 +5228,12 @@ impl CallBindingCache {
     pub fn has_call_target_for_test(&self, file: &ProjectFile, callee_range: Range) -> bool {
         self.call_targets
             .contains_key(&(file.clone(), callee_range))
+            || self
+                .selected_call_targets
+                .contains_key(&(file.clone(), callee_range))
     }
 
-    /// Resolve this exact callee range. Pipeline consumers batch their selected
-    /// candidates first; other consumers and late misses demand only this site.
+    /// Resolve this exact callee independently of any selected batch.
     pub fn resolved_call_target(
         &mut self,
         analyzer: &dyn IAnalyzer,
@@ -3783,9 +5246,102 @@ impl CallBindingCache {
         })
     }
 
-    /// Resolve every not-yet-cached callee range of one file in one resolver
-    /// batch, so a consumer that needs many sites of the file pays the
-    /// resolver setup once. Outcomes live only in this query-local cache.
+    /// Whether this capture already holds a completed callee answer for the
+    /// exact token, locally or in the shared prefetch. Non-filling: it builds
+    /// nothing and promotes nothing, so a caller can choose between a carried
+    /// first-pass answer and the existing hit path without paying for a lookup.
+    pub fn has_completed_call_target(&self, file: &ProjectFile, callee_range: Range) -> bool {
+        self.call_targets
+            .contains_key(&(file.clone(), callee_range))
+            || self
+                .shared_call_targets
+                .as_ref()
+                .is_some_and(|shared| shared.has_call_target(file, callee_range))
+    }
+
+    /// Take the admitted shared prefetch for a test that starts from a warm
+    /// shared cache and an empty capture, so the peek's cost is isolated.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn take_shared_call_targets_for_test(&mut self) -> Option<CallTargetOutcomeCache> {
+        self.shared_call_targets.take()
+    }
+
+    /// Return an identity handle only for this exact sorted selected batch.
+    pub fn selected_call_batch(
+        &self,
+        file: &ProjectFile,
+        selected: &[Range],
+    ) -> Option<Arc<[Range]>> {
+        self.selected_call_batches
+            .get(file)
+            .filter(|batch| batch.as_ref() == selected)
+            .cloned()
+    }
+
+    /// Consume a site from the exact selection whose batch was prefetched.
+    /// A missing or mismatched selection resolves the site independently.
+    pub fn resolved_selected_call_target(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        callee_range: Range,
+        selected: Option<&Arc<[Range]>>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<CallTargetLookupOutcome> {
+        self.with_read_capture(analyzer, |cache| {
+            let matching = !cancellation.is_some_and(CancellationToken::is_cancelled)
+                && selected.is_some_and(|selected| {
+                    cache
+                        .selected_call_batches
+                        .get(file)
+                        .is_some_and(|batch| Arc::ptr_eq(batch, selected))
+                });
+            let key = (file.clone(), callee_range);
+            if matching
+                && let Some((value, reads, preparation)) =
+                    Self::entry_replay_parts(&cache.selected_call_targets, &key)
+            {
+                cache.replay_in_consuming_capture(analyzer, &reads, preparation.as_ref());
+                return Some(value);
+            }
+            cache.resolved_call_target_with_memo(analyzer, file, callee_range, cancellation)
+        })
+    }
+
+    /// Resolve one reached selector row, reusing only an exact singleton
+    /// receipt captured for that one site. The cold path is the ordinary
+    /// scalar cold path.
+    pub fn resolved_call_target_with_exact_shared_batch(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        callee_range: Range,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<CallTargetLookupOutcome> {
+        self.with_read_capture(analyzer, |cache| {
+            if !cache
+                .call_targets
+                .contains_key(&(file.clone(), callee_range))
+            {
+                cache.load_shared_singleton_call_target(analyzer, file, callee_range, cancellation);
+            }
+            cache.resolved_call_target_with_memo(analyzer, file, callee_range, cancellation)
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_target_lookup_probe_for_test(
+        &mut self,
+        probe: Option<Arc<std::sync::atomic::AtomicU64>>,
+    ) {
+        self.target_lookup_probe = probe;
+    }
+
+    /// Resolve exactly the selected set as one file batch, including a site
+    /// previously cached by a different batch or by an on-demand lookup. Each
+    /// site keeps its own receipt; the batch itself is the whole sorted set.
     pub fn prefetch_call_targets_in_file(
         &mut self,
         analyzer: &dyn IAnalyzer,
@@ -3794,17 +5350,290 @@ impl CallBindingCache {
         cancellation: Option<&CancellationToken>,
     ) {
         self.with_read_capture(analyzer, |cache| {
-            cache.load_shared_call_targets(analyzer, file, cancellation);
-            let mut ranges = ranges
-                .into_iter()
-                .filter(|range| !cache.call_targets.contains_key(&(file.clone(), *range)))
-                .collect::<Vec<_>>();
+            let mut ranges = ranges.into_iter().collect::<Vec<_>>();
             ranges.sort();
             ranges.dedup();
-            if !ranges.is_empty() {
-                cache.prefetch_call_targets_uncached(analyzer, file, ranges, cancellation);
+            if !ranges.is_empty()
+                && !cache.replay_selected_batch(analyzer, file, &ranges, cancellation)
+            {
+                cache.fill_selected_batch(analyzer, file, &ranges, cancellation);
             }
         });
+    }
+
+    /// Import the exact shared selected batch whose complete sorted set is
+    /// this request's set, then replay its receipt once for the prefetch
+    /// operation itself. A larger or different batch is never adopted.
+    fn replay_selected_batch(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        ranges: &[Range],
+        cancellation: Option<&CancellationToken>,
+    ) -> bool {
+        if ranges.is_empty() || cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return false;
+        }
+        if !self.contains_selected_batch(file, ranges)
+            && let Some(entries) = self
+                .shared_call_targets
+                .as_ref()
+                .and_then(|cache| cache.get_batch(file, ranges))
+        {
+            self.evict_selected_batch(file);
+            let selected = entries
+                .first()
+                .expect("a shared selected batch is nonempty")
+                .1
+                .selected_batch
+                .as_ref()
+                .expect("a shared batch entry belongs to its batch")
+                .clone();
+            self.selected_call_batches
+                .insert(file.clone(), Arc::clone(&selected));
+            for (range, entry) in entries {
+                self.selected_call_targets
+                    .insert((file.clone(), range), entry);
+            }
+        }
+        if self.contains_selected_batch(file, ranges) {
+            // Replay every site's own receipt for the prefetch operation. A
+            // homogeneous batch still reaches the capture once thanks to the
+            // per-capture tracker; an assembled batch of earlier scalar
+            // lookups plus a remainder keeps one receipt per site, and every
+            // one of them must reach the capture.
+            for range in ranges {
+                let key = (file.clone(), *range);
+                if let Some((reads, preparation)) =
+                    Self::entry_receipt_parts(&self.selected_call_targets, &key)
+                {
+                    self.replay_in_consuming_capture(analyzer, &reads, preparation.as_ref());
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn contains_selected_batch(&self, file: &ProjectFile, ranges: &[Range]) -> bool {
+        let Some(selected) = self.selected_call_batches.get(file) else {
+            return false;
+        };
+        if selected.as_ref() != ranges {
+            return false;
+        }
+        ranges.iter().all(|range| {
+            self.selected_call_targets
+                .get(&(file.clone(), *range))
+                .is_some_and(|entry| {
+                    entry
+                        .selected_batch
+                        .as_ref()
+                        .is_some_and(|batch| Arc::ptr_eq(batch, selected))
+                })
+        })
+    }
+
+    fn evict_selected_batch(&mut self, file: &ProjectFile) {
+        if let Some(selected) = self.selected_call_batches.remove(file) {
+            for range in selected.iter() {
+                let key = (file.clone(), *range);
+                debug_assert!(
+                    self.selected_call_targets.get(&key).is_none_or(|entry| {
+                        entry
+                            .selected_batch
+                            .as_ref()
+                            .is_none_or(|batch| Arc::ptr_eq(batch, &selected))
+                    }),
+                    "one file retains at most one selected batch"
+                );
+                if self.selected_call_targets.get(&key).is_some_and(|entry| {
+                    entry
+                        .selected_batch
+                        .as_ref()
+                        .is_some_and(|batch| Arc::ptr_eq(batch, &selected))
+                }) {
+                    self.selected_call_targets.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn retain_selected_batch(
+        &mut self,
+        file: &ProjectFile,
+        ranges: &[Range],
+        outcomes: Vec<CallTargetLookupOutcome>,
+        preparation: Option<Arc<super::common::RequestReadState>>,
+        reads: Arc<super::common::RequestReadState>,
+        cancellation: Option<&CancellationToken>,
+    ) {
+        if cancellation.is_some_and(CancellationToken::is_cancelled)
+            || outcomes
+                .iter()
+                .any(|outcome| outcome.outcome.status == DefinitionLookupStatus::Cancelled)
+        {
+            return;
+        }
+        assert_eq!(ranges.len(), outcomes.len());
+        self.evict_selected_batch(file);
+        let selected: Arc<[Range]> = Arc::from(ranges);
+        self.selected_call_batches
+            .insert(file.clone(), Arc::clone(&selected));
+        let entries = ranges
+            .iter()
+            .copied()
+            .zip(outcomes)
+            .map(|(range, value)| {
+                (
+                    range,
+                    CallTargetEntry {
+                        target: RequestMemoEntry {
+                            value: Arc::new(value),
+                            reads: Arc::clone(&reads),
+                        },
+                        preparation: preparation.clone(),
+                        selected_batch: Some(Arc::clone(&selected)),
+                        charge: None,
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        self.selected_call_targets.extend(
+            entries
+                .into_iter()
+                .map(|(range, entry)| ((file.clone(), range), entry)),
+        );
+    }
+
+    /// Publish the local selected batch only when the batch completion and
+    /// every preparation it consumed admit shared reuse, the entries share the
+    /// one fill's receipts, and no answer is a request-only stop. A refused or
+    /// mixed batch keeps its receipts in this query and publishes nothing.
+    /// The query's own entries keep the published charge, so eviction from the
+    /// shared map cannot release bytes this query still holds.
+    fn publish_selected_batch(&mut self, file: &ProjectFile, ranges: &[Range]) {
+        if language_for_file(file) != Language::Rust || !self.contains_selected_batch(file, ranges)
+        {
+            return;
+        }
+        // Inspect and price the retained entries by reference: admission and
+        // the optional reservation both run before anything is copied.
+        let charge = {
+            let Some(shared) = self.shared_call_targets.as_ref() else {
+                return;
+            };
+            let entries = ranges
+                .iter()
+                .map(|range| {
+                    self.selected_call_targets
+                        .get(&(file.clone(), *range))
+                        .map(|entry| (*range, entry))
+                })
+                .collect::<Option<Vec<_>>>();
+            let Some(entries) = entries else {
+                return;
+            };
+            let first = entries[0].1;
+            let homogeneous = entries.iter().all(|(_, entry)| {
+                Arc::ptr_eq(&entry.target.reads, &first.target.reads)
+                    && entry.preparation.as_ref().map(Arc::as_ptr)
+                        == first.preparation.as_ref().map(Arc::as_ptr)
+            });
+            let reusable = entries.iter().all(|(_, entry)| {
+                entry.receipts_admitted()
+                    && !matches!(
+                        entry.target.value.outcome.status,
+                        DefinitionLookupStatus::Cancelled
+                            | DefinitionLookupStatus::ExceededBudget(_)
+                            | DefinitionLookupStatus::Unavailable
+                    )
+            });
+            if !homogeneous || !reusable {
+                return;
+            }
+            let Some(charge) = shared.insert_batch(file, ranges, &entries) else {
+                return;
+            };
+            charge
+        };
+        for range in ranges {
+            if let Some(entry) = self.selected_call_targets.get_mut(&(file.clone(), *range)) {
+                entry.charge = Some(Arc::clone(&charge));
+            }
+        }
+    }
+
+    fn fill_selected_batch(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        ranges: &[Range],
+        cancellation: Option<&CancellationToken>,
+    ) {
+        let (source, preparation) = self.capture_entry(analyzer, |_| {
+            analyzer.indexed_source(file).map(Arc::<str>::from)
+        });
+        let Some(source) = source else {
+            return;
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(probe) = &self.target_lookup_probe {
+            probe.fetch_add(
+                u64::try_from(ranges.len()).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        let (outcomes, reads) = self.capture_entry(analyzer, |_| {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            let requests = ranges
+                .iter()
+                .map(|range| request_for_callee_range(file, *range))
+                .collect();
+            let mut outcomes = resolve_call_target_batch_with_source(
+                analyzer,
+                scope.token(),
+                requests,
+                file.clone(),
+                Arc::clone(&source),
+                cancellation,
+            );
+            if language_for_file(file) == Language::Python
+                && let Some(tree) = parse_tree_for_language(file, Language::Python, &source)
+            {
+                let evidence = ExternalCalleeFileEvidence::default();
+                let mut session = super::get_definition::ScalarCallTargetSession::new(analyzer);
+                for (range, outcome) in ranges.iter().zip(&mut outcomes) {
+                    *outcome = expand_python_call_target_identity(
+                        analyzer,
+                        file,
+                        &ExternalCalleeSite {
+                            source: &source,
+                            tree: &tree,
+                            callee_start_byte: range.start_byte,
+                            file_evidence: &evidence,
+                        },
+                        outcome.clone(),
+                        &mut session,
+                    );
+                }
+            }
+            outcomes
+        });
+        if let (Some(preparation), Some(reads)) = (preparation, reads) {
+            self.retain_selected_batch(
+                file,
+                ranges,
+                outcomes,
+                Some(preparation),
+                reads,
+                cancellation,
+            );
+            if !cancellation.is_some_and(CancellationToken::is_cancelled) {
+                self.publish_selected_batch(file, ranges);
+            }
+        }
     }
 
     fn resolved_call_target_with_memo(
@@ -3818,17 +5647,84 @@ impl CallBindingCache {
             .call_targets
             .contains_key(&(file.clone(), callee_range))
         {
-            self.load_shared_call_targets(analyzer, file, cancellation);
+            self.load_shared_scalar_call_target(analyzer, file, callee_range, cancellation);
         }
-        if !self
-            .call_targets
-            .contains_key(&(file.clone(), callee_range))
+        let key = (file.clone(), callee_range);
+        if let Some((value, reads, preparation)) =
+            Self::entry_replay_parts(&self.call_targets, &key)
         {
-            self.prefetch_call_targets_uncached(analyzer, file, vec![callee_range], cancellation);
+            self.replay_in_consuming_capture(analyzer, &reads, preparation.as_ref());
+            return Some(value);
         }
-        self.call_targets
-            .get(&(file.clone(), callee_range))
-            .cloned()
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(probe) = &self.target_lookup_probe {
+            probe.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let (target, reads) = self.capture_entry(analyzer, |_| {
+            let source = analyzer.indexed_source(file).map(Arc::<str>::from)?;
+            let scope = AnalyzerQueryScope::new(analyzer);
+            let mut outcome = resolve_call_target_batch_with_source(
+                analyzer,
+                scope.token(),
+                vec![request_for_callee_range(file, callee_range)],
+                file.clone(),
+                Arc::clone(&source),
+                cancellation,
+            )
+            .into_iter()
+            .next()?;
+            if language_for_file(file) == Language::Python
+                && let Some(tree) = parse_tree_for_language(file, Language::Python, &source)
+            {
+                let evidence = ExternalCalleeFileEvidence::default();
+                let mut session = super::get_definition::ScalarCallTargetSession::new(analyzer);
+                outcome = expand_python_call_target_identity(
+                    analyzer,
+                    file,
+                    &ExternalCalleeSite {
+                        source: &source,
+                        tree: &tree,
+                        callee_start_byte: callee_range.start_byte,
+                        file_evidence: &evidence,
+                    },
+                    outcome,
+                    &mut session,
+                );
+            }
+            Some(outcome)
+        });
+        if let (Some(value), Some(reads)) = (&target, reads)
+            && !cancellation.is_some_and(CancellationToken::is_cancelled)
+            && value.outcome.status != DefinitionLookupStatus::Cancelled
+        {
+            let mut entry = CallTargetEntry {
+                target: RequestMemoEntry {
+                    value: Arc::new(value.clone()),
+                    reads,
+                },
+                preparation: None,
+                selected_batch: None,
+                charge: None,
+            };
+            // A current-request-only refusal keeps its value and receipt
+            // locally and publishes nothing; a shared site entry replays only
+            // this one site's own work. The published charge stays with the
+            // query's own entry too, so shared eviction cannot release bytes
+            // this query still holds.
+            if language_for_file(file) == Language::Rust
+                && entry.receipts_admitted()
+                && !matches!(
+                    entry.target.value.outcome.status,
+                    DefinitionLookupStatus::ExceededBudget(_) | DefinitionLookupStatus::Unavailable
+                )
+                && let Some(shared) = &self.shared_call_targets
+                && let Some(charge) = shared.insert_site(file, callee_range, entry.clone())
+            {
+                entry.charge = Some(charge);
+            }
+            self.call_targets.insert(key, entry);
+        }
+        target
     }
 
     /// The exact external callee proved by the production resolver for this
@@ -3847,8 +5743,8 @@ impl CallBindingCache {
 
     /// Resolve a whole call through the shared exact-dispatch path and return
     /// its one resolver-owned external identity with the proven formal arity.
-    /// The per-file session keeps parsing and Rust's macro visibility walk
-    /// query-local while reusing the exact source snapshot across call sites.
+    /// Reads and completion are forwarded to the enclosing query. The returned
+    /// identity alone does not certify that the captured reads were complete.
     pub fn resolved_external_call_dispatch(
         &mut self,
         analyzer: &dyn IAnalyzer,
@@ -3857,8 +5753,326 @@ impl CallBindingCache {
         cancellation: Option<&CancellationToken>,
     ) -> Option<ResolverOwnedExternalCallDispatch> {
         self.with_read_capture(analyzer, |cache| {
-            cache.resolved_external_call_dispatch_with_memo(analyzer, file, call_span, cancellation)
+            cache
+                .resolved_external_call_dispatch_with_memo(analyzer, file, call_span, cancellation)
+                .and_then(|selection| selection.macro_call)
         })
+    }
+
+    /// Batch exact selector dispatches within one file. A chunk shares one
+    /// receipt: if any read is incomplete, no site in that chunk proves an
+    /// external identity. Individual lookup outcomes are never substituted.
+    pub fn prefetch_complete_external_dispatches(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        spans: &[Range],
+        cancellation: Option<&CancellationToken>,
+    ) {
+        for chunk in spans.chunks(MAX_CPP_DISPATCH_PREFETCH_SITES) {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return;
+            }
+            let previous = self.targeted_dispatch_session.take();
+            let (session, preparation) = if let Some((_, entry)) =
+                previous.filter(|(previous_file, _)| previous_file == file)
+            {
+                (Some(entry.value), Some(entry.reads))
+            } else {
+                self.capture_entry(analyzer, |_| {
+                    let source = Arc::<str>::from(analyzer.indexed_source(file)?);
+                    let mut session = CallRelationService::dispatch_session_retained_across_calls(
+                        file.clone(),
+                        source,
+                    );
+                    session.prepare_binding_syntax(analyzer, cancellation);
+                    Some(session)
+                })
+            };
+            let (Some(mut session), Some(preparation)) = (session, preparation) else {
+                self.withhold_targeted_chunk(file, chunk);
+                continue;
+            };
+            let (selections, reads) = self.capture_entry(analyzer, |_| {
+                preparation.replay(analyzer);
+                session.expect_calls(chunk.iter().copied());
+                let scope = AnalyzerQueryScope::new(analyzer);
+                let mut selections = Vec::with_capacity(chunk.len());
+                for span in chunk {
+                    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        return None;
+                    }
+                    let lookup = session.dispatch_at_bounded(
+                        analyzer,
+                        scope.token(),
+                        span,
+                        100,
+                        cancellation,
+                    );
+                    selections.push(CapturedExternalDispatch {
+                        macro_call: lookup.resolver_owned_external_call(),
+                        static_call: lookup.resolver_proven_static_external_call(),
+                        complete: false,
+                        ambiguity: lookup.selector_ambiguity(),
+                        proven_workspace: lookup.proves_workspace_target()
+                            || lookup.proves_adjudicated_local_value(),
+                        boundary_names: lookup.selector_boundary_names(),
+                        unknown: lookup.selector_unknown() || {
+                            #[cfg(any(test, feature = "test-support"))]
+                            {
+                                SELECTOR_UNKNOWN_SITE.with(|site| site.get() == Some(*span))
+                            }
+                            #[cfg(not(any(test, feature = "test-support")))]
+                            {
+                                false
+                            }
+                        },
+                    });
+                }
+                if matches!(&session.parse, CallDispatchParse::Ready(Err(_))) {
+                    return None;
+                }
+                Some(selections)
+            });
+            // Resolver outcomes belong to the just-captured chunk. Retain only
+            // the source and prepared syntax across independently receipted batches.
+            session.expected_calls.clear();
+            session.callee_outcomes.clear();
+            session.discard_prefetched();
+            session.special_dispatch_memos = SpecialDispatchMemos::default();
+            if preparation
+                .admitted()
+                .is_some_and(|reads| reads.is_complete(analyzer))
+                && !matches!(&session.parse, CallDispatchParse::Ready(Err(_)))
+                && !cancellation.is_some_and(CancellationToken::is_cancelled)
+            {
+                self.targeted_dispatch_session = Some((
+                    file.clone(),
+                    RequestMemoEntry {
+                        value: session,
+                        reads: preparation,
+                    },
+                ));
+            }
+            let (Some(selections), Some(reads)) = (selections, reads) else {
+                self.withhold_targeted_chunk(file, chunk);
+                continue;
+            };
+            let complete = reads
+                .admitted()
+                .is_some_and(|reads| reads.is_complete(analyzer));
+            for (span, mut selection) in chunk.iter().zip(selections) {
+                selection.complete = complete && !selection.unknown;
+                // The latest chunk decision for a span replaces an earlier one.
+                self.withheld_external_dispatches
+                    .remove(&(file.clone(), *span));
+                self.targeted_dispatches.insert(
+                    (file.clone(), *span),
+                    RequestMemoEntry {
+                        value: selection,
+                        reads: Arc::clone(&reads),
+                    },
+                );
+            }
+        }
+    }
+
+    fn withhold_targeted_chunk(&mut self, file: &ProjectFile, chunk: &[Range]) {
+        for span in chunk {
+            let key = (file.clone(), *span);
+            self.targeted_dispatches.remove(&key);
+            self.withheld_external_dispatches.insert(key);
+        }
+    }
+
+    /// Release the scalar session an external callee selector opened for `file`.
+    pub fn release_untargeted_external_session(&mut self, file: &ProjectFile) {
+        self.call_dispatch_sessions.remove(file);
+    }
+
+    /// Close the targeted selector's file window and discard unconsumed sites.
+    pub fn release_targeted_external_session(&mut self) {
+        self.targeted_dispatch_session = None;
+        self.targeted_dispatches.clear();
+        self.withheld_external_dispatches.clear();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn targeted_dispatch_count_for_test(&self) -> usize {
+        self.targeted_dispatches.len() + self.withheld_external_dispatches.len()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn has_prepared_external_session_for_test(&self, file: &ProjectFile) -> bool {
+        self.targeted_dispatch_session
+            .as_ref()
+            .is_some_and(|(prepared, _)| prepared == file)
+    }
+
+    /// A static external function with complete site-specific reads.
+    pub fn complete_external_call_dispatch(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        call_span: Range,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<ResolverOwnedExternalCallDispatch> {
+        self.complete_external_dispatch_selection(analyzer, file, call_span, cancellation)?
+            .static_call
+    }
+
+    /// A macro dispatch meeting the original resolved-status and receipt requirements.
+    pub fn complete_macro_external_call_dispatch(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        call_span: Range,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<ResolverOwnedExternalCallDispatch> {
+        self.complete_external_dispatch_selection(analyzer, file, call_span, cancellation)?
+            .macro_call
+    }
+
+    /// Resolve a targeted selector while surfacing site-level uncertainty.
+    pub fn targeted_external_call_dispatch(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        call_span: Range,
+        cancellation: Option<&CancellationToken>,
+        macro_call: bool,
+        target_names: &HashSet<String>,
+    ) -> Option<ResolverOwnedExternalCallDispatch> {
+        self.targeted_external_call_dispatch_with_exclusion(
+            analyzer,
+            file,
+            call_span,
+            cancellation,
+            macro_call,
+            target_names,
+        )
+        .0
+    }
+
+    /// Also report a proven different workspace or named external target.
+    pub fn targeted_external_call_dispatch_with_exclusion(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        call_span: Range,
+        cancellation: Option<&CancellationToken>,
+        macro_call: bool,
+        target_names: &HashSet<String>,
+    ) -> (Option<ResolverOwnedExternalCallDispatch>, bool) {
+        let key = (file.clone(), call_span);
+        // Entries stay until the file window closes, so every row naming the
+        // same call span gets the chunk's decision regardless of row order.
+        let withheld = self.withheld_external_dispatches.contains(&key);
+        let cached = self
+            .targeted_dispatches
+            .get(&key)
+            .map(|entry| (entry.value.clone(), entry.reads.clone()));
+        let (selection, receipt_complete) = if withheld {
+            (None, false)
+        } else if let Some((selection, reads)) = cached {
+            // The chunk receipt was certified at prefetch time. Replay it into
+            // this consuming capture once, rather than rebuilding it per row.
+            let previous = self.consuming_capture;
+            self.consuming_capture = analyzer
+                .current_thread_read_ledger()
+                .map(|ledger| ledger.capture_identity().0);
+            self.replay_in_consuming_capture(analyzer, &reads, None);
+            self.consuming_capture = previous;
+            (Some(selection), true)
+        } else {
+            let (selection, reads) = self.capture_entry(analyzer, |cache| {
+                cache.resolved_external_call_dispatch_with_memo(
+                    analyzer,
+                    file,
+                    call_span,
+                    cancellation,
+                )
+            });
+            let complete = reads
+                .as_ref()
+                .and_then(|reads| reads.admitted())
+                .is_some_and(|reads| reads.is_complete(analyzer));
+            (selection, complete)
+        };
+        let complete = selection
+            .as_ref()
+            .is_some_and(|selection| selection.complete && !selection.unknown)
+            && receipt_complete
+            && !cancellation.is_some_and(CancellationToken::is_cancelled);
+        if !complete {
+            analyzer.record_query_incomplete(
+                crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    "targeted external call dispatch is incomplete".into(),
+                ),
+            );
+            return (None, false);
+        }
+        let selection = selection.expect("complete dispatch has a selection");
+        if selection
+            .ambiguity
+            .as_ref()
+            .is_some_and(|ambiguity| ambiguity.may_match(target_names))
+        {
+            analyzer.record_query_incomplete(
+                crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    "targeted external call dispatch is ambiguous".into(),
+                ),
+            );
+            return (None, false);
+        }
+        let ambiguity_excludes = selection
+            .ambiguity
+            .as_ref()
+            .is_some_and(|ambiguity| !ambiguity.may_match(target_names));
+        let different_boundary = !selection.boundary_names.is_empty()
+            && !target_names.is_empty()
+            && selection
+                .boundary_names
+                .iter()
+                .all(|name| !target_names.contains(name));
+        let selected = if macro_call {
+            selection.macro_call
+        } else {
+            selection.static_call
+        };
+        if selected.is_none() && !selection.boundary_names.is_empty() && !different_boundary {
+            analyzer.record_query_incomplete(
+                crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    "targeted external boundary has no exact call proof".into(),
+                ),
+            );
+        }
+        (
+            selected,
+            selection.proven_workspace || different_boundary || ambiguity_excludes,
+        )
+    }
+
+    fn complete_external_dispatch_selection(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        call_span: Range,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<CapturedExternalDispatch> {
+        let (selection, reads) = self.capture_entry(analyzer, |cache| {
+            cache.resolved_external_call_dispatch_with_memo(analyzer, file, call_span, cancellation)
+        });
+        let selection = selection?;
+        if cancellation.is_some_and(CancellationToken::is_cancelled)
+            || !reads?.admitted()?.is_complete(analyzer)
+            || !selection.complete
+        {
+            return None;
+        }
+        Some(selection)
     }
 
     fn resolved_external_call_dispatch_with_memo(
@@ -3867,91 +6081,241 @@ impl CallBindingCache {
         file: &ProjectFile,
         call_span: Range,
         cancellation: Option<&CancellationToken>,
-    ) -> Option<ResolverOwnedExternalCallDispatch> {
+    ) -> Option<CapturedExternalDispatch> {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return None;
         }
         let key = (file.clone(), call_span);
         if let Some(dispatch) = self.call_dispatches.get(&key) {
-            return dispatch.clone();
+            return Some(dispatch.replay(analyzer));
         }
-        let source = Arc::<str>::from(analyzer.indexed_source(file)?);
-        let session = self
-            .call_dispatch_sessions
-            .entry(file.clone())
-            .or_insert_with(|| {
-                CallRelationService::dispatch_session(file.clone(), Arc::clone(&source))
-            });
-        assert_eq!(
-            session.exact_source.as_ref(),
-            source.as_ref(),
-            "one call-binding query retains one exact source snapshot per file"
-        );
-        let query_scope = AnalyzerQueryScope::new(analyzer);
-        let dispatch = session
-            .dispatch_at_bounded(analyzer, query_scope.token(), &call_span, 100, cancellation)
-            .resolver_owned_external_call();
-        if !cancellation.is_some_and(CancellationToken::is_cancelled) {
-            self.call_dispatches.insert(key, dispatch.clone());
-        }
-        dispatch
-    }
-
-    fn load_shared_call_targets(
-        &mut self,
-        analyzer: &dyn IAnalyzer,
-        file: &ProjectFile,
-        cancellation: Option<&CancellationToken>,
-    ) {
-        if language_for_file(file) == Language::Rust
-            && !cancellation.is_some_and(CancellationToken::is_cancelled)
-            && let Some(prefetch) = self
-                .shared_call_targets
-                .as_ref()
-                .and_then(|cache| cache.get_prefetch(file))
+        let session = self.call_dispatch_sessions.remove(file);
+        let (mut session, preparation) = if let Some(entry) = session {
+            (Some(entry.value), Some(entry.reads))
+        } else {
+            let (prepared, deferred) =
+                crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(analyzer, || {
+                    self.capture_entry(analyzer, |_| {
+                        let source = Arc::<str>::from(analyzer.indexed_source(file)?);
+                        let mut session =
+                            CallRelationService::dispatch_session_retained_across_calls(
+                                file.clone(),
+                                source,
+                            );
+                        session.prepare_binding_syntax(analyzer, cancellation);
+                        Some(session)
+                    })
+                });
+            if prepared.0.is_none() || prepared.1.is_none() {
+                deferred.replay(analyzer);
+            }
+            prepared
+        };
+        let mut session = session.take()?;
+        if let Ok(index) = session
+            .binding_cpp_calls
+            .binary_search(&(call_span.start_byte, call_span.end_byte))
         {
-            for reads in &prefetch.reads {
-                replay_query_reads(analyzer, reads);
+            let chunk = index / MAX_CPP_DISPATCH_PREFETCH_SITES;
+            if session.binding_cpp_receipts[chunk].is_none() {
+                let start = chunk * MAX_CPP_DISPATCH_PREFETCH_SITES;
+                let end =
+                    (start + MAX_CPP_DISPATCH_PREFETCH_SITES).min(session.binding_cpp_calls.len());
+                let spans = session.binding_cpp_calls[start..end].to_vec();
+                let ((_, receipt), deferred) =
+                    crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
+                        analyzer,
+                        || {
+                            self.capture_entry(analyzer, |_| {
+                                let scope = AnalyzerQueryScope::new(analyzer);
+                                session.prefetch_cpp_spans(
+                                    analyzer,
+                                    scope.token(),
+                                    spans,
+                                    None,
+                                    100,
+                                    cancellation,
+                                    CallRelationWork::default(),
+                                );
+                                #[cfg(any(test, feature = "test-support"))]
+                                if CPP_CHUNK_FAILURE.with(|slot| slot.replace(false)) {
+                                    analyzer.record_query_incomplete(
+                                        crate::analyzer::QueryReadIncomplete::StoreFailure(
+                                            brokk_bifrost_store_api::error::StoreError::new(
+                                                "injected C++ chunk failure",
+                                            ),
+                                        ),
+                                    );
+                                }
+                            })
+                        },
+                    );
+                let Some(receipt) = receipt else {
+                    if let Some(preparation) = &preparation {
+                        preparation.replay(analyzer);
+                    }
+                    deferred.replay(analyzer);
+                    return None;
+                };
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    if let Some(preparation) = &preparation {
+                        preparation.replay(analyzer);
+                    }
+                    deferred.replay(analyzer);
+                    return None;
+                }
+                session.binding_cpp_receipts[chunk] = Some(receipt);
             }
-            if let Some(ledger) = crate::analyzer::i_analyzer::innermost_read_ledger() {
-                debug_assert!(
-                    prefetch
-                        .reads
-                        .iter()
-                        .all(|reads| reads.keys().iter().all(|key| ledger.keys().contains(key))),
-                    "a shared prefetch hit must replay all retained inputs"
-                );
+        }
+        let (dispatch, reads) = self.capture_entry(analyzer, |_| {
+            if let Some(preparation) = &preparation {
+                preparation.replay(analyzer);
             }
-            self.call_targets.extend(
-                prefetch
-                    .targets
-                    .iter()
-                    .map(|(range, outcome)| ((file.clone(), *range), outcome.clone())),
+            if let Ok(index) = session
+                .binding_cpp_calls
+                .binary_search(&(call_span.start_byte, call_span.end_byte))
+            {
+                let chunk = index / MAX_CPP_DISPATCH_PREFETCH_SITES;
+                session.binding_cpp_receipts[chunk]
+                    .as_ref()
+                    .expect("prefetched chunk receipt")
+                    .replay(analyzer);
+            }
+            let query_scope = AnalyzerQueryScope::new(analyzer);
+            let lookup = session.dispatch_at_bounded(
+                analyzer,
+                query_scope.token(),
+                &call_span,
+                100,
+                cancellation,
+            );
+            CapturedExternalDispatch {
+                macro_call: lookup.resolver_owned_external_call(),
+                static_call: lookup.resolver_proven_static_external_call(),
+                complete: false,
+                unknown: lookup.selector_unknown(),
+                ambiguity: lookup.selector_ambiguity(),
+                proven_workspace: lookup.proves_workspace_target()
+                    || lookup.proves_adjudicated_local_value(),
+                boundary_names: lookup.selector_boundary_names(),
+            }
+        });
+        let mut dispatch = dispatch;
+        dispatch.complete = !dispatch.unknown
+            && reads
+                .as_ref()
+                .and_then(|r| r.admitted())
+                .is_some_and(|r| r.is_complete(analyzer))
+            && preparation
+                .as_ref()
+                .and_then(|r| r.admitted())
+                .is_some_and(|r| r.is_complete(analyzer))
+            && !matches!(&session.parse, CallDispatchParse::Ready(Err(_)));
+        if !cancellation.is_some_and(CancellationToken::is_cancelled)
+            && !matches!(&session.parse, CallDispatchParse::Ready(Err(_)))
+            && let (Some(reads), Some(preparation)) = (reads, preparation)
+        {
+            self.call_dispatch_sessions.insert(
+                file.clone(),
+                RequestMemoEntry {
+                    value: session,
+                    reads: preparation,
+                },
+            );
+            #[cfg(any(test, feature = "test-support"))]
+            SCALAR_DISPATCH_SESSION_HIGH_WATER
+                .with(|peak| peak.set(peak.get().max(self.call_dispatch_sessions.len())));
+            self.call_dispatches.insert(
+                key,
+                RequestMemoEntry {
+                    value: dispatch.clone(),
+                    reads,
+                },
             );
         }
+        Some(dispatch)
     }
 
-    fn retain_call_targets(
+    /// Adopt the shared independently captured receipt of one exact site. A
+    /// selected batch never stands in for a scalar site (#16206).
+    fn load_shared_scalar_call_target(
         &mut self,
+        _analyzer: &dyn IAnalyzer,
         file: &ProjectFile,
-        targets: Vec<(Range, CallTargetLookupOutcome)>,
-        reads: Arc<ReadLedger>,
+        range: Range,
         cancellation: Option<&CancellationToken>,
     ) {
-        if language_for_file(file) == Language::Rust
-            && !cancellation.is_some_and(CancellationToken::is_cancelled)
-            && targets
-                .iter()
-                .all(|(_, outcome)| outcome.outcome.status != DefinitionLookupStatus::Cancelled)
-            && let Some(shared) = &self.shared_call_targets
+        if language_for_file(file) != Language::Rust
+            || cancellation.is_some_and(CancellationToken::is_cancelled)
         {
-            shared.insert_prefetch(file, targets.iter().cloned().collect(), reads);
+            return;
         }
-        self.call_targets.extend(
-            targets
-                .into_iter()
-                .map(|(range, outcome)| ((file.clone(), range), outcome)),
-        );
+        let entry = self
+            .shared_call_targets
+            .as_ref()
+            .and_then(|cache| cache.get_site(file, range));
+        if let Some(entry) = entry {
+            self.call_targets.insert((file.clone(), range), entry);
+        }
+    }
+
+    /// Adopt a shared exact singleton receipt for one native refinement site.
+    /// A singleton batch has no peer, so its receipt is that one site's own
+    /// work; a shared per-site entry is the same thing captured on demand.
+    fn load_shared_singleton_call_target(
+        &mut self,
+        _analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        range: Range,
+        cancellation: Option<&CancellationToken>,
+    ) {
+        if language_for_file(file) != Language::Rust
+            || cancellation.is_some_and(CancellationToken::is_cancelled)
+        {
+            return;
+        }
+        let entry = self
+            .shared_call_targets
+            .as_ref()
+            .and_then(|cache| cache.get_site(file, range))
+            .or_else(|| {
+                self.shared_call_targets
+                    .as_ref()
+                    .and_then(|cache| cache.get_singleton_batch(file, range))
+            });
+        if let Some(entry) = entry {
+            self.call_targets.insert((file.clone(), range), entry);
+        }
+    }
+
+    /// Add one complete request set's entries to the query-local selected
+    /// namespace while keeping each site's own receipt.
+    ///
+    /// `entries` are the receipts this request may consume: earlier
+    /// independently captured per-site results and this request's remainder
+    /// batch. A multi-site batch is never relabelled as a smaller set, and the
+    /// mixed group is never published to the shared cache.
+    fn assemble_selected_batch(
+        &mut self,
+        file: &ProjectFile,
+        ranges: &[Range],
+        entries: HashMap<Range, CallTargetEntry>,
+    ) {
+        if ranges.is_empty() || self.contains_selected_batch(file, ranges) {
+            return;
+        }
+        if ranges.iter().any(|range| !entries.contains_key(range)) {
+            return;
+        }
+        self.evict_selected_batch(file);
+        let selected: Arc<[Range]> = Arc::from(ranges);
+        self.selected_call_batches
+            .insert(file.clone(), Arc::clone(&selected));
+        for (range, mut entry) in entries {
+            entry.selected_batch = Some(Arc::clone(&selected));
+            self.selected_call_targets
+                .insert((file.clone(), range), entry);
+        }
     }
 
     /// Resolve exactly the callee rows selected by the requesting pipeline.
@@ -3963,11 +6327,225 @@ impl CallBindingCache {
         candidates: impl IntoIterator<Item = (ProjectFile, Range)>,
         cancellation: Option<&CancellationToken>,
     ) -> brokk_bifrost_store_api::error::Result<()> {
-        self.with_read_capture(workspace.analyzer(), |cache| {
-            cache.prefetch_selected_call_targets_with_memo(workspace, candidates, cancellation)
+        let analyzer = workspace.analyzer();
+        self.with_read_capture(analyzer, |cache| {
+            let mut files = HashMap::<ProjectFile, Vec<Range>>::default();
+            for (file, range) in candidates {
+                files.entry(file).or_default().push(range);
+            }
+            cache.prefetch_selected_sets_with_memo(workspace, files, cancellation)
         })
     }
 
+    /// Prefetch the binding step's remainder after validating this selector's
+    /// local memo. Its earlier source-exact Shape set already owns its reads,
+    /// so each site keeps the receipt it was captured with.
+    pub fn prefetch_missing_selected_call_targets(
+        &mut self,
+        workspace: &crate::analyzer::WorkspaceAnalyzer,
+        candidates: impl IntoIterator<Item = (ProjectFile, Range)>,
+        cancellation: Option<&CancellationToken>,
+    ) -> brokk_bifrost_store_api::error::Result<()> {
+        let analyzer = workspace.analyzer();
+        self.with_read_capture(analyzer, |cache| {
+            let mut requested = HashMap::<ProjectFile, Vec<Range>>::default();
+            for (file, range) in candidates {
+                requested.entry(file).or_default().push(range);
+            }
+            let mut files = requested.into_iter().collect::<Vec<_>>();
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, ranges) in &mut files {
+                ranges.sort();
+                ranges.dedup();
+            }
+            files.retain(|(_, ranges)| !ranges.is_empty());
+            let mut remainder = HashMap::<ProjectFile, Vec<Range>>::default();
+            let mut complete = Vec::new();
+            for (file, ranges) in files {
+                if cache.contains_selected_batch(&file, &ranges)
+                    || cache.replay_selected_batch(analyzer, &file, &ranges, cancellation)
+                {
+                    continue;
+                }
+                // Only an independently captured per-site result covers a
+                // requested site. A shape batch shares one receipt across its
+                // callees, so a filtered survivor is resolved again instead of
+                // relabelling that multi-site receipt as the smaller set.
+                let mut missing = Vec::new();
+                let mut covered = Vec::new();
+                for range in &ranges {
+                    let key = (file.clone(), *range);
+                    let entry = cache.call_targets.get(&key).or_else(|| {
+                        cache.selected_call_targets.get(&key).filter(|entry| {
+                            CallBindingCache::entry_is_captured_for_one_site(entry, *range)
+                        })
+                    });
+                    match entry {
+                        Some(entry) => covered.push((*range, entry.clone())),
+                        None => missing.push(*range),
+                    }
+                }
+                complete.push((file.clone(), ranges, covered));
+                if !missing.is_empty() {
+                    remainder.insert(file, missing);
+                }
+            }
+            if !remainder.is_empty() {
+                cache.prefetch_selected_sets_with_memo(
+                    workspace,
+                    remainder.clone(),
+                    cancellation,
+                )?;
+            }
+            // The binding step consumes the complete request set. A prefetch
+            // that already retained exactly that set needs no assembly, so
+            // skip it before copying anything; otherwise join the per-site
+            // entries with the remainder batch's entries by key, one step per
+            // range.
+            for (file, ranges, covered) in complete {
+                if cache.contains_selected_batch(&file, &ranges) {
+                    continue;
+                }
+                let mut entries = HashMap::default();
+                for (range, entry) in covered {
+                    #[cfg(test)]
+                    note_assembly_range_step_for_test();
+                    entries.insert(range, entry);
+                }
+                if let Some(missing) = remainder.get(&file) {
+                    let retained = cache.contains_selected_batch(&file, missing);
+                    for range in missing {
+                        #[cfg(test)]
+                        note_assembly_range_step_for_test();
+                        if !retained || entries.contains_key(range) {
+                            continue;
+                        }
+                        if let Some(entry) =
+                            cache.selected_call_targets.get(&(file.clone(), *range))
+                        {
+                            entries.insert(*range, entry.clone());
+                        }
+                    }
+                }
+                cache.assemble_selected_batch(&file, &ranges, entries);
+            }
+            Ok(())
+        })
+    }
+
+    /// Resolve and retain the given per-file selected sets. Each file keeps
+    /// one exact batch with its own complete receipt pair.
+    fn prefetch_selected_sets_with_memo(
+        &mut self,
+        workspace: &crate::analyzer::WorkspaceAnalyzer,
+        files: HashMap<ProjectFile, Vec<Range>>,
+        cancellation: Option<&CancellationToken>,
+    ) -> brokk_bifrost_store_api::error::Result<()> {
+        let analyzer = workspace.analyzer();
+        let mut files = files.into_iter().collect::<Vec<_>>();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, ranges) in &mut files {
+            ranges.sort();
+            ranges.dedup();
+        }
+        files.retain(|(_, ranges)| !ranges.is_empty());
+        files.retain(|(file, ranges)| {
+            !self.replay_selected_batch(analyzer, file, ranges, cancellation)
+        });
+        let uncancelled = CancellationToken::default();
+        let token = cancellation.unwrap_or(&uncancelled);
+        let semantic_model_input =
+            crate::analyzer::semantic_model::SemanticModelInput::capture(analyzer);
+        let mut languages = HashSet::default();
+        for (file, _) in &files {
+            if languages.insert(file.language())
+                && let Some(support) =
+                    language_support_for_hook(file.language(), "prefetch_selected_call_targets")
+                && let Some(result) = support.prefetch_selected_call_targets(
+                    workspace,
+                    &files,
+                    token,
+                    semantic_model_input.clone(),
+                )
+            {
+                #[cfg(any(test, feature = "test-support"))]
+                let result = if PREFETCH_HAND_BACK_FAILURE.with(|slot| slot.replace(false)) {
+                    assert!(
+                        !self.selected_call_targets.is_empty(),
+                        "a batch must be imported before the injected failure"
+                    );
+                    Err(brokk_bifrost_store_api::error::StoreError::new(
+                        "injected prefetch handback failure",
+                    ))
+                } else {
+                    result
+                };
+                for (file, answer) in super::common::memo_store_result(analyzer, result)? {
+                    let index = files
+                        .binary_search_by(|(candidate, _)| candidate.cmp(&file))
+                        .expect("worker returned an unselected file");
+                    let ranges = &files[index].1;
+                    if answer.targets.len() != ranges.len()
+                        || answer
+                            .targets
+                            .iter()
+                            .zip(ranges)
+                            .any(|((range, _), expected)| range != expected)
+                    {
+                        continue;
+                    }
+                    if !answer.source_available {
+                        continue;
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(probe) = &self.target_lookup_probe {
+                        probe.fetch_add(
+                            u64::try_from(answer.targets.len()).unwrap_or(u64::MAX),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                    // The worker already forwarded this receipt to the prefetch
+                    // caller. Capture its retained copy behind an advisory
+                    // boundary to avoid forwarding the same channels twice.
+                    let ((_, reads), _) =
+                        crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
+                            analyzer,
+                            || self.capture_entry(analyzer, |_| answer.reads.replay(analyzer)),
+                        );
+                    let Some(reads) = reads else {
+                        continue;
+                    };
+                    // The worker receipt already includes source preparation as
+                    // well as the batch answers.
+                    self.retain_selected_batch(
+                        &file,
+                        ranges,
+                        answer
+                            .targets
+                            .into_iter()
+                            .map(|(_, outcome)| outcome)
+                            .collect(),
+                        None,
+                        reads,
+                        cancellation,
+                    );
+                    if !cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        self.publish_selected_batch(&file, ranges);
+                    }
+                }
+            }
+        }
+        for (file, ranges) in files {
+            if !self.contains_selected_batch(&file, &ranges) {
+                self.fill_selected_batch(analyzer, &file, &ranges, cancellation);
+            }
+        }
+        Ok(())
+    }
+
+    /// Return aggregate setup and candidate receipts while retaining each
+    /// file's exact selected batch with its own complete receipt pair.
+    ///
     /// Split receipts are never reconstructed from merged-only cache entries.
     /// None refuses classification, including any existing selected target hit.
     pub fn prefetch_selected_call_targets_with_receipts(
@@ -3983,76 +6561,93 @@ impl CallBindingCache {
         let analyzer = workspace.analyzer();
         let mut files: HashMap<ProjectFile, Vec<Range>> = HashMap::default();
         for (file, range) in candidates {
-            if self.call_targets.contains_key(&(file.clone(), range)) {
-                return None;
-            }
             files.entry(file).or_default().push(range);
         }
-        // Stable file order also stabilizes receipt reason order.
         let mut files = files.into_iter().collect::<Vec<_>>();
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut setups = Vec::new();
-        let mut unions = Vec::new();
-        let mut targets = Vec::new();
-        for (file, mut ranges) in files {
+        for (_, ranges) in &mut files {
             ranges.sort();
             ranges.dedup();
-            let (source, source_reads) = QueryReadReceipt::capture(analyzer, || {
-                analyzer.indexed_source(&file).map(Arc::<str>::from)
-            });
-            setups.push(source_reads);
-            let source = source?;
-            let requests = ranges
+        }
+        // A merged-only hit cannot reconstruct the API's split receipt. A
+        // different batch is recomputed with the complete selected set.
+        if !files.is_empty()
+            && files
                 .iter()
-                .map(|range| request_for_callee_range(&file, *range))
-                .collect();
-            let scope = AnalyzerQueryScope::new(analyzer);
+                .all(|(file, ranges)| self.contains_selected_batch(file, ranges))
+        {
+            return None;
+        }
+        let mut setups = Vec::new();
+        let mut unions = Vec::new();
+        let mut batches = Vec::new();
+        for (file, ranges) in files {
+            let ((source, source_reads), preparation) = self.capture_entry(analyzer, |_| {
+                QueryReadReceipt::capture(analyzer, || {
+                    analyzer.indexed_source(&file).map(Arc::<str>::from)
+                })
+            });
+            let source = source?;
+            let preparation = preparation?;
+            setups.push(source_reads);
             let support = language_support_for_hook(
                 language_for_file(&file),
                 "resolve_call_targets_with_receipts",
             )?;
-            let (mut outcomes, setup, union) = support.resolve_call_targets_with_receipts(
-                analyzer,
-                scope.token(),
-                requests,
-                file.clone(),
-                Arc::clone(&source),
-                cancellation,
-            )?;
+            let (result, reads) = self.capture_entry(analyzer, |_| {
+                let scope = AnalyzerQueryScope::new(analyzer);
+                let requests = ranges
+                    .iter()
+                    .map(|range| request_for_callee_range(&file, *range))
+                    .collect();
+                let (mut outcomes, setup, union) = support.resolve_call_targets_with_receipts(
+                    analyzer,
+                    scope.token(),
+                    requests,
+                    file.clone(),
+                    Arc::clone(&source),
+                    cancellation,
+                )?;
+                let (_, expansion) = QueryReadReceipt::capture(analyzer, || {
+                    if language_for_file(&file) == Language::Python
+                        && let Some(tree) =
+                            parse_tree_for_language(&file, Language::Python, &source)
+                    {
+                        let evidence = ExternalCalleeFileEvidence::default();
+                        let mut session =
+                            super::get_definition::ScalarCallTargetSession::new(analyzer);
+                        for (range, outcome) in ranges.iter().zip(&mut outcomes) {
+                            *outcome = expand_python_call_target_identity(
+                                analyzer,
+                                &file,
+                                &ExternalCalleeSite {
+                                    source: &source,
+                                    tree: &tree,
+                                    callee_start_byte: range.start_byte,
+                                    file_evidence: &evidence,
+                                },
+                                outcome.clone(),
+                                &mut session,
+                            );
+                        }
+                    }
+                });
+                Some((outcomes, setup, union, expansion))
+            });
+            let (outcomes, setup, union, expansion) = result?;
+            let reads = reads?;
+            if cancellation.is_some_and(CancellationToken::is_cancelled)
+                || outcomes
+                    .iter()
+                    .any(|outcome| outcome.outcome.status == DefinitionLookupStatus::Cancelled)
+            {
+                return None;
+            }
+            assert_eq!(ranges.len(), outcomes.len());
             setups.push(setup);
             unions.push(union);
-            let (_, expansion) = QueryReadReceipt::capture(analyzer, || {
-                if language_for_file(&file) == Language::Python
-                    && let Some(tree) = parse_tree_for_language(&file, Language::Python, &source)
-                {
-                    let evidence = ExternalCalleeFileEvidence::default();
-                    let mut definition_session =
-                        super::get_definition::ScalarCallTargetSession::new(analyzer);
-                    for (range, outcome) in ranges.iter().zip(&mut outcomes) {
-                        *outcome = expand_python_call_target_identity(
-                            analyzer,
-                            &file,
-                            &ExternalCalleeSite {
-                                source: &source,
-                                tree: &tree,
-                                callee_start_byte: range.start_byte,
-                                file_evidence: &evidence,
-                            },
-                            outcome.clone(),
-                            &mut definition_session,
-                        );
-                    }
-                }
-            });
             unions.push(expansion);
-            assert_eq!(ranges.len(), outcomes.len());
-            // Keep these local: shared entries retain only merged receipts.
-            targets.extend(
-                ranges
-                    .into_iter()
-                    .zip(outcomes)
-                    .map(|(range, outcome)| ((file.clone(), range), outcome)),
-            );
+            batches.push((file, ranges, outcomes, preparation, reads));
         }
         let (_, setup) = QueryReadReceipt::capture(analyzer, || {
             for receipt in setups {
@@ -4064,129 +6659,19 @@ impl CallBindingCache {
                 receipt.replay(analyzer);
             }
         });
-        // Publish only after every file and its receipts succeeded. Refusal
-        // must not leave answers whose admission receipts were discarded.
-        self.with_read_capture(analyzer, |cache| {
-            setup.replay(analyzer);
-            union.replay(analyzer);
-            cache.call_targets.extend(targets);
-        });
-        Some((setup, union))
-    }
-
-    fn prefetch_selected_call_targets_with_memo(
-        &mut self,
-        workspace: &crate::analyzer::WorkspaceAnalyzer,
-        candidates: impl IntoIterator<Item = (ProjectFile, Range)>,
-        cancellation: Option<&CancellationToken>,
-    ) -> brokk_bifrost_store_api::error::Result<()> {
-        let analyzer = workspace.analyzer();
-        let mut files = Vec::<(ProjectFile, Vec<Range>)>::new();
-        let mut indices = HashMap::default();
-        for (file, range) in candidates {
-            let next = files.len();
-            let index = *indices.entry(file.clone()).or_insert_with(|| {
-                self.load_shared_call_targets(analyzer, &file, cancellation);
-                files.push((file, Vec::new()));
-                next
-            });
-            if !self
-                .call_targets
-                .contains_key(&(files[index].0.clone(), range))
-            {
-                files[index].1.push(range);
-            }
-        }
-        for (_, ranges) in &mut files {
-            ranges.sort();
-            ranges.dedup();
-        }
-        files.retain(|(_, ranges)| !ranges.is_empty());
-        let uncancelled = CancellationToken::default();
-        let token = cancellation.unwrap_or(&uncancelled);
-        let snapshot = analyzer.active_semantic_model_snapshot();
-        let mut languages = HashSet::default();
-        for (file, _) in &files {
-            if languages.insert(file.language())
-                && let Some(support) =
-                    language_support_for_hook(file.language(), "prefetch_selected_call_targets")
-                && let Some(result) = support.prefetch_selected_call_targets(
-                    workspace,
-                    &files,
-                    token,
-                    snapshot.clone(),
-                )
-            {
-                for (file, answer) in result? {
-                    self.retain_call_targets(&file, answer.targets, answer.reads, cancellation);
-                }
-            }
-        }
-        // Unsupported languages and single-connection stores retain the same
-        // serial resolver. A late or unattempted range never widens the batch.
-        for (file, ranges) in files {
-            let missing = ranges
-                .into_iter()
-                .filter(|range| !self.call_targets.contains_key(&(file.clone(), *range)))
-                .collect::<Vec<_>>();
-            if !missing.is_empty() {
-                self.prefetch_call_targets_uncached(analyzer, &file, missing, cancellation);
-            }
-        }
-        Ok(())
-    }
-
-    fn prefetch_call_targets_uncached(
-        &mut self,
-        analyzer: &dyn IAnalyzer,
-        file: &ProjectFile,
-        ranges: Vec<Range>,
-        cancellation: Option<&CancellationToken>,
-    ) {
-        let (targets, reads) = capture_query_reads(analyzer, || {
-            let Some(source) = analyzer.indexed_source(file).map(Arc::<str>::from) else {
-                return Vec::new();
-            };
-            let requests = ranges
-                .iter()
-                .map(|range| request_for_callee_range(file, *range))
-                .collect();
-            let scope = AnalyzerQueryScope::new(analyzer);
-            let mut outcomes = resolve_call_target_batch_with_source(
-                analyzer,
-                scope.token(),
-                requests,
-                file.clone(),
-                Arc::clone(&source),
+        // Split receipts stay query-local: they are never shared, so a later
+        // consumer cannot rebuild them from a merged-only entry.
+        for (file, ranges, outcomes, preparation, reads) in batches {
+            self.retain_selected_batch(
+                &file,
+                &ranges,
+                outcomes,
+                Some(preparation),
+                reads,
                 cancellation,
             );
-            if language_for_file(file) == Language::Python
-                && let Some(tree) = parse_tree_for_language(file, Language::Python, &source)
-            {
-                let file_evidence = ExternalCalleeFileEvidence::default();
-                let mut definition_session =
-                    super::get_definition::ScalarCallTargetSession::new(analyzer);
-                for (range, outcome) in ranges.iter().zip(&mut outcomes) {
-                    *outcome = expand_python_call_target_identity(
-                        analyzer,
-                        file,
-                        &ExternalCalleeSite {
-                            source: &source,
-                            tree: &tree,
-                            callee_start_byte: range.start_byte,
-                            file_evidence: &file_evidence,
-                        },
-                        outcome.clone(),
-                        &mut definition_session,
-                    );
-                }
-            }
-            assert_eq!(outcomes.len(), ranges.len());
-            ranges.into_iter().zip(outcomes).collect()
-        });
-        // Cancelled ranges retain their explicit terminal outcomes locally;
-        // they are never published to a later selector's shared cache.
-        self.retain_call_targets(file, targets, reads, cancellation);
+        }
+        Some((setup, union))
     }
 }
 
@@ -4419,6 +6904,7 @@ fn refine_incoming_call_targets(
     diagnostics: &mut Vec<CallRelationDiagnostic>,
 ) -> (Vec<CallSite>, bool) {
     let mut cache = CallBindingCache::default();
+    let mut selected_batches = HashMap::default();
     // Resolve the selected sites once per file, without scanning other calls.
     // Stable group order keeps bounded resolver admission deterministic.
     {
@@ -4432,12 +6918,16 @@ fn refine_incoming_call_targets(
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 break;
             }
-            cache.prefetch_call_targets_uncached(
+            let selected = group.iter().map(|(_, range)| *range).collect::<Vec<_>>();
+            cache.prefetch_call_targets_in_file(
                 analyzer,
                 group[0].0,
-                group.iter().map(|(_, range)| *range).collect(),
+                selected.iter().copied(),
                 cancellation,
             );
+            if let Some(batch) = cache.selected_call_batch(group[0].0, &selected) {
+                selected_batches.insert(group[0].0.clone(), batch);
+            }
         }
     }
     let mut retained = Vec::with_capacity(sites.len());
@@ -4449,29 +6939,30 @@ fn refine_incoming_call_targets(
             break;
         }
         let mut complete_ambiguity = false;
-        let matches_target =
-            match cache.resolved_call_target(analyzer, &site.file, site.callee_range, cancellation)
-            {
-                Some(outcome) if outcome.exact_external_call.is_some() => Some(false),
-                Some(outcome) => {
-                    truncated |= outcome.truncated;
-                    let certain = !outcome.structure_unavailable
-                        && !outcome.unproven_link_unit
-                        && !outcome.truncated;
-                    let resolution = resolve_outgoing_call_candidate(
-                        analyzer,
-                        outcome.outcome.status,
-                        outcome.outcome.definitions,
-                    );
-                    complete_ambiguity =
-                        certain && resolution.ambiguous && resolution.fully_retained;
-                    (certain
-                        && resolution.proof == Some(UsageProof::Proven)
-                        && resolution.omitted == 0)
-                        .then(|| resolution.callees.contains(target))
-                }
-                None => None,
-            };
+        let matches_target = match cache.resolved_selected_call_target(
+            analyzer,
+            &site.file,
+            site.callee_range,
+            selected_batches.get(&site.file),
+            cancellation,
+        ) {
+            Some(outcome) if outcome.exact_external_call.is_some() => Some(false),
+            Some(outcome) => {
+                truncated |= outcome.truncated;
+                let certain = !outcome.structure_unavailable
+                    && !outcome.unproven_link_unit
+                    && !outcome.truncated;
+                let resolution = resolve_outgoing_call_candidate(
+                    analyzer,
+                    outcome.outcome.status,
+                    outcome.outcome.definitions,
+                );
+                complete_ambiguity = certain && resolution.ambiguous && resolution.fully_retained;
+                (certain && resolution.proof == Some(UsageProof::Proven) && resolution.omitted == 0)
+                    .then(|| resolution.callees.contains(target))
+            }
+            None => None,
+        };
         match matches_target {
             Some(false) => continue,
             Some(true) => {}
@@ -4556,7 +7047,238 @@ pub fn append_incoming_projection_omission(
     );
 }
 
+fn cpp_call_index(facts: &crate::analyzer::structural::FileFacts) -> Vec<(usize, usize)> {
+    let mut calls = super::call_shape::call_site_ranges_in_file(facts)
+        .into_iter()
+        .map(|range| (range.start_byte, range.end_byte))
+        .collect::<Vec<_>>();
+    calls.sort_unstable();
+    calls.dedup();
+    calls
+}
+
+fn cpp_call_index_limited(
+    facts: &crate::analyzer::structural::FileFacts,
+    cap: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let mut distinct = HashSet::default();
+    for range in super::call_shape::call_site_ranges(facts) {
+        #[cfg(any(test, feature = "test-support"))]
+        if super::get_definition::test_support::cpp_omits_site(range.start_byte) {
+            continue;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        super::get_definition::test_support::record_cpp_index_visit();
+        if distinct.insert((range.start_byte, range.end_byte)) && distinct.len() > cap {
+            return None;
+        }
+    }
+    let mut spans = distinct.into_iter().collect::<Vec<_>>();
+    spans.sort_unstable();
+    Some(spans)
+}
+
+fn cpp_lookup_cache_bytes(cache: &HashMap<(usize, usize), CallDispatchLookup>) -> usize {
+    let mut bytes = brokk_bifrost_core::hash::allocated_table_slot_bytes::<(
+        (usize, usize),
+        CallDispatchLookup,
+    )>(cache.capacity());
+    for lookup in cache.values() {
+        bytes = bytes
+            .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                &lookup.targets,
+            ))
+            .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                &lookup.boundaries,
+            ))
+            .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                &lookup.diagnostics,
+            ))
+            .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                &lookup.diagnostic_kinds,
+            ));
+        for target in &lookup.targets {
+            bytes = bytes
+                .saturating_add(target.definition.retained_bytes())
+                .saturating_add(
+                    target
+                        .native_incomplete_source_reason
+                        .as_ref()
+                        .map_or(0, |s| s.len()),
+                );
+        }
+        for boundary in &lookup.boundaries {
+            bytes = bytes.saturating_add(match boundary {
+                CallDispatchBoundaryKind::External {
+                    callee_text,
+                    normalized_static_owner,
+                    external_callee_identity,
+                    ..
+                } => {
+                    callee_text.as_ref().map_or(0, |s| s.len())
+                        + normalized_static_owner.as_ref().map_or(0, |s| s.len())
+                        + external_callee_identity
+                            .as_ref()
+                            .map_or(0, |identity| identity.retained_heap_bytes())
+                }
+                CallDispatchBoundaryKind::UnresolvedWithTarget {
+                    callee_text,
+                    normalized_static_owner,
+                    ..
+                } => callee_text.len() + normalized_static_owner.as_ref().map_or(0, |s| s.len()),
+                CallDispatchBoundaryKind::UnresolvedReason(reason) => reason.len(),
+                _ => 0,
+            });
+        }
+        bytes = bytes.saturating_add(
+            lookup
+                .go_selector_member
+                .as_ref()
+                .map_or(0, |s| s.capacity()),
+        );
+        for diagnostic in &lookup.diagnostics {
+            bytes = bytes.saturating_add(diagnostic.capacity());
+        }
+        for kind in &lookup.diagnostic_kinds {
+            bytes = bytes.saturating_add(kind.len());
+        }
+        bytes = bytes.saturating_add(super::get_definition::call_evidence_retained_heap_bytes(
+            &lookup.source_member_evidence,
+            &None,
+            &lookup.native_resolution,
+            &lookup.model_member_selection,
+            &lookup.exact_external_call,
+            &None,
+        ));
+    }
+    bytes
+}
+
+fn cpp_automatic_retained_bytes(
+    spans: &Vec<(usize, usize)>,
+    preparation: &crate::analyzer::i_analyzer::QueryReadReceipt,
+    batches: &HashMap<usize, CppDispatchBatch>,
+) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    super::get_definition::test_support::record_cpp_retained_census();
+    let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::default();
+    heap.vec(spans);
+    heap.add(std::mem::size_of_val(preparation));
+    preparation.retained_heap(&mut heap);
+    let mut bytes = brokk_bifrost_core::hash::allocated_table_slot_bytes::<(usize, CppDispatchBatch)>(
+        batches.capacity(),
+    );
+    for batch in batches.values() {
+        batch.receipt.retained_heap(&mut heap);
+        bytes = bytes.saturating_add(cpp_lookup_cache_bytes(&batch.lookups));
+    }
+    heap.total().saturating_add(bytes)
+}
+
+impl Drop for CallDispatchSession {
+    fn drop(&mut self) {
+        self.record_lost_cpp_batch();
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static SKIP_CPP_DISPATCH_PREFETCH_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct SkipCppDispatchPrefetchForTest(bool);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for SkipCppDispatchPrefetchForTest {
+    fn drop(&mut self) {
+        SKIP_CPP_DISPATCH_PREFETCH_FOR_TEST.with(|flag| flag.set(self.0));
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn skip_cpp_dispatch_prefetch_for_test() -> SkipCppDispatchPrefetchForTest {
+    SkipCppDispatchPrefetchForTest(
+        SKIP_CPP_DISPATCH_PREFETCH_FOR_TEST.with(|flag| flag.replace(true)),
+    )
+}
+
 impl CallDispatchSession {
+    pub(crate) fn record_lost_cpp_batch(&self) {
+        if let (Some(loss), CppAutomaticPrefetch::Ready { .. }) =
+            (&self.cpp_batch_loss, &self.cpp_automatic)
+        {
+            loss.record(&self.file);
+        }
+    }
+
+    /// Attach the request owner that records lost automatic batches.
+    #[doc(hidden)]
+    pub fn track_cpp_batch_loss(&mut self, loss: CppDispatchBatchLoss) {
+        self.cpp_batch_loss = Some(loss);
+    }
+
+    fn prepare_binding_syntax(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        cancellation: Option<&CancellationToken>,
+    ) {
+        if self.language != Language::None && matches!(self.parse, CallDispatchParse::Uninitialized)
+        {
+            self.parse = CallDispatchParse::Ready(CallDispatchSyntax::parse(
+                analyzer,
+                &self.file,
+                self.language,
+                &self.exact_source,
+                cancellation,
+            ));
+        }
+        if self.language == Language::Cpp {
+            self.binding_cpp_active = true;
+            if let Some(facts) = analyzer
+                .structural_fact_providers()
+                .into_iter()
+                .find_map(|provider| provider.structural_facts(&self.file))
+                && facts.source_identity()
+                    == ContentIdentity::hash_bytes(self.exact_source.as_bytes())
+            {
+                // One span-only arena walk per prepared file. Full call-shape
+                // reports are unnecessary for dispatch; each demanded chunk
+                // resolves only its own at-most-1024 structured call spans.
+                self.binding_cpp_calls = cpp_call_index(&facts);
+                self.binding_cpp_receipts = vec![
+                    None;
+                    self.binding_cpp_calls
+                        .len()
+                        .div_ceil(MAX_CPP_DISPATCH_PREFETCH_SITES)
+                ];
+            }
+        }
+    }
+
+    /// Uses the already prepared source snapshot; no per-call file parse or
+    /// import-binder walk is needed for namespace mutation authority.
+    pub(crate) fn js_ts_nested_module_root(
+        &self,
+        span: &Range,
+    ) -> Option<Option<(String, String)>> {
+        if !matches!(self.language, Language::JavaScript | Language::TypeScript) {
+            return Some(None);
+        }
+        let CallDispatchParse::Ready(Ok(Some(syntax))) = &self.parse else {
+            return None;
+        };
+        brokk_bifrost_js_ts::syntax::nested_module_call_root(
+            syntax.primary().root_node(),
+            &self.exact_source,
+            span.start_byte,
+            span.end_byte,
+            syntax.js_ts_imports()?,
+        )
+    }
+
     pub(crate) fn source_admission(&self) -> (&Arc<()>, usize) {
         (&self.admission, self.exact_source.len())
     }
@@ -4593,8 +7315,14 @@ impl CallDispatchSession {
     /// Conservative live footprint of this prepared file dispatch session.
     #[doc(hidden)]
     pub fn retained_bytes(&self) -> usize {
+        let automatic = match &self.cpp_automatic {
+            CppAutomaticPrefetch::Ready { retained_bytes, .. } => *retained_bytes,
+            _ => 0,
+        };
         self.retained_syntax_bytes()
             .saturating_add(self.special_dispatch_memos.named_retained_bytes())
+            .saturating_add(automatic)
+            .saturating_add(cpp_lookup_cache_bytes(&self.cpp_dispatch_cache))
     }
 
     pub(crate) fn retained_syntax_bytes(&self) -> usize {
@@ -4602,17 +7330,31 @@ impl CallDispatchSession {
             self.exact_source.len(),
         )
         .saturating_add(self.file.retained_bytes())
+        .saturating_add(match &self.parse {
+            CallDispatchParse::Ready(Ok(Some(CallDispatchSyntax::Session {
+                js_ts_imports: Some(imports),
+                ..
+            }))) => brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(
+                imports.as_ref(),
+            ),
+            _ => 0,
+        })
     }
 
     pub(crate) fn discard_optional_special_memos(&mut self) {
         self.special_dispatch_memos.discard_named();
     }
 
-    /// Batch the first C/C++ dispatch window against the same exact source
-    /// snapshot used by this session. The current call is always included,
-    /// even when the structural fact arena has already reached the prefetch
-    /// cap. A missing or stale facts snapshot simply leaves the ordinary
-    /// single-call path in charge.
+    pub(crate) fn discard_optional_retention(&mut self) {
+        self.discard_optional_special_memos();
+        if matches!(&self.cpp_automatic, CppAutomaticPrefetch::Ready { .. }) {
+            self.record_lost_cpp_batch();
+            self.cpp_automatic = CppAutomaticPrefetch::Unavailable;
+        }
+    }
+
+    /// Batch a small complete file once per candidate limit. Operationally
+    /// failed fills are delivered once and never retained or retried.
     fn prefetch_cpp_dispatches(
         &mut self,
         analyzer: &dyn IAnalyzer,
@@ -4620,32 +7362,162 @@ impl CallDispatchSession {
         current_span: &Range,
         max_candidates: usize,
         cancellation: Option<&CancellationToken>,
+        source_work: CallRelationWork,
     ) -> Option<CallDispatchLookup> {
-        self.cpp_dispatch_prefetched = true;
-        let facts = analyzer
-            .structural_fact_providers()
-            .into_iter()
-            .find_map(|provider| provider.structural_facts(&self.file))?;
-        if facts.source_identity() != ContentIdentity::hash_bytes(self.exact_source.as_bytes()) {
+        use super::common::{QueryMemoOwner, capture_mutable_memo_reads};
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        let state = std::mem::replace(&mut self.cpp_automatic, CppAutomaticPrefetch::Unavailable);
+        let (spans, preparation, mut batches, retained_bytes) = match state {
+            CppAutomaticPrefetch::Unavailable => return None,
+            CppAutomaticPrefetch::Ready {
+                spans,
+                preparation,
+                batches,
+                retained_bytes,
+            } => (spans, preparation, batches, retained_bytes),
+            CppAutomaticPrefetch::NotTried => {
+                #[cfg(any(test, feature = "test-support"))]
+                let cap = super::get_definition::test_support::cpp_prefetch_cap(
+                    MAX_CPP_AUTOMATIC_PREFETCH_SITES,
+                );
+                #[cfg(not(any(test, feature = "test-support")))]
+                let cap = MAX_CPP_AUTOMATIC_PREFETCH_SITES;
+                let mut index = None;
+                let ((_, admitted), preparation) =
+                    QueryReadReceipt::capture_deferred(analyzer, || {
+                        capture_mutable_memo_reads(
+                            QueryMemoOwner::DispatchPrefetch,
+                            analyzer,
+                            &mut index,
+                            None,
+                            |index| *index = None,
+                            |index| {
+                                *index = analyzer
+                                    .structural_fact_providers()
+                                    .into_iter()
+                                    .find_map(|provider| provider.structural_facts(&self.file))
+                                    .filter(|facts| {
+                                        facts.source_identity()
+                                            == ContentIdentity::hash_bytes(
+                                                self.exact_source.as_bytes(),
+                                            )
+                                    })
+                                    .and_then(|facts| cpp_call_index_limited(&facts, cap));
+                                #[cfg(any(test, feature = "test-support"))]
+                                super::get_definition::test_support::fail_cpp_index_if_requested(
+                                    analyzer,
+                                );
+                            },
+                        )
+                    });
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    self.cpp_automatic = CppAutomaticPrefetch::NotTried;
+                    return None;
+                }
+                let spans = index?;
+                admitted.as_ref()?;
+                let batches = HashMap::default();
+                let retained_bytes = cpp_automatic_retained_bytes(&spans, &preparation, &batches);
+                (spans, Box::new(preparation), batches, retained_bytes)
+            }
+        };
+        let key = (current_span.start_byte, current_span.end_byte);
+        if spans.binary_search(&key).is_err() {
+            self.cpp_automatic = CppAutomaticPrefetch::Ready {
+                spans,
+                preparation,
+                batches,
+                retained_bytes,
+            };
             return None;
         }
-
-        let current_key = (current_span.start_byte, current_span.end_byte);
-        let mut spans = call_shapes_in_file(
-            &facts,
-            &self.file,
-            MAX_CPP_DISPATCH_PREFETCH_SITES.saturating_sub(1),
-        )
-        .into_iter()
-        .map(|shape| (shape.outcome.range.start_byte, shape.outcome.range.end_byte))
-        .collect::<Vec<_>>();
-        spans.push(current_key);
-        spans.sort_unstable();
-        spans.dedup();
-        if spans.len() <= 1 {
-            return None;
+        preparation.replay(analyzer);
+        if let Some(batch) = batches.get(&max_candidates) {
+            batch.receipt.replay(analyzer);
+            let answer = batch.lookups.get(&key).cloned().map(|mut lookup| {
+                lookup.work.scanned_files = 0;
+                lookup.work.scanned_source_bytes = 0;
+                lookup
+            });
+            self.cpp_automatic = CppAutomaticPrefetch::Ready {
+                spans,
+                preparation,
+                batches,
+                retained_bytes,
+            };
+            return answer;
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if !batches.is_empty() {
+            self.cpp_limit_rebuilds += 1;
+        }
+        let ((answer, admitted), receipt) = QueryReadReceipt::capture_deferred(analyzer, || {
+            capture_mutable_memo_reads(
+                QueryMemoOwner::DispatchPrefetch,
+                analyzer,
+                self,
+                None,
+                |session| session.cpp_dispatch_cache.clear(),
+                |session| {
+                    session.prefetch_cpp_spans(
+                        analyzer,
+                        token,
+                        spans.clone(),
+                        Some(key),
+                        max_candidates,
+                        cancellation,
+                        source_work,
+                    );
+                    session.cpp_dispatch_cache.get(&key).cloned()
+                },
+            )
+        });
+        receipt.replay(analyzer);
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            self.cpp_dispatch_cache = HashMap::default();
+            self.cpp_automatic = CppAutomaticPrefetch::NotTried;
+            return answer;
+        }
+        if admitted.is_none() || answer.is_none() {
+            self.cpp_dispatch_cache = HashMap::default();
+            return answer;
+        }
+        batches.insert(
+            max_candidates,
+            CppDispatchBatch {
+                lookups: std::mem::take(&mut self.cpp_dispatch_cache),
+                receipt,
+            },
+        );
+        let retained_bytes = cpp_automatic_retained_bytes(&spans, &preparation, &batches);
+        self.cpp_automatic = CppAutomaticPrefetch::Ready {
+            spans,
+            preparation,
+            batches,
+            retained_bytes,
+        };
+        answer
+    }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn cpp_limit_rebuilds_for_test(&self) -> usize {
+        self.cpp_limit_rebuilds
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefetch_cpp_spans(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        token: QueryToken<'_>,
+        spans: Vec<(usize, usize)>,
+        charged_span: Option<(usize, usize)>,
+        max_candidates: usize,
+        cancellation: Option<&CancellationToken>,
+        source_work: CallRelationWork,
+    ) {
+        #[cfg(any(test, feature = "test-support"))]
+        super::get_definition::test_support::record_dispatch_batch_size(&self.file, spans.len());
         let ranges = spans
             .iter()
             .map(|&(start_byte, end_byte)| Range {
@@ -4655,30 +7527,83 @@ impl CallDispatchSession {
                 end_line: 0,
             })
             .collect::<Vec<_>>();
-        let lookups = CallRelationService::dispatch_many_at_bounded(
+        let syntax = match &self.parse {
+            CallDispatchParse::Ready(Ok(Some(syntax))) => Some(syntax),
+            _ => None,
+        };
+        let lookups = CallRelationService::dispatch_many_at_bounded_with_syntax(
             analyzer,
             token,
             &self.file,
             &ranges,
             Arc::clone(&self.exact_source),
             CallRelationLimits {
+                receiver_budget: Default::default(),
                 max_files: 1,
                 max_source_bytes: usize::MAX,
                 max_candidates,
             },
             cancellation,
+            syntax,
         );
         for (key, mut lookup) in spans.into_iter().zip(lookups) {
             // The batch shares one parse/source scan. The triggering call
             // owns that first source charge; later projections retain only
             // their per-call resolver work, matching the serial session.
-            if key != current_key {
-                lookup.work.scanned_files = 0;
-                lookup.work.scanned_source_bytes = 0;
-            }
+            lookup.work.scanned_files = if Some(key) == charged_span {
+                source_work.scanned_files
+            } else {
+                0
+            };
+            lookup.work.scanned_source_bytes = if Some(key) == charged_span {
+                source_work.scanned_source_bytes
+            } else {
+                0
+            };
             self.cpp_dispatch_cache.insert(key, lookup);
         }
-        self.cpp_dispatch_cache.get(&current_key).cloned()
+    }
+
+    /// Classify one exact call using the syntax already held by this session.
+    /// This never initializes syntax or visits the procedure's semantic rows.
+    pub(crate) fn is_field_callable(&self, call_span: &Range) -> Option<bool> {
+        let CallDispatchParse::Ready(Ok(Some(syntax))) = &self.parse else {
+            return None;
+        };
+        let Some(support) = language_support_for_hook(self.language, "field_callable_dispatch")
+        else {
+            return Some(false);
+        };
+        if !support.field_callable_dispatch() {
+            return Some(false);
+        }
+        let tree = syntax.tree(call_span);
+        let mut node = tree
+            .root_node()
+            .named_descendant_for_byte_range(call_span.start_byte, call_span.end_byte)?;
+        loop {
+            if node.start_byte() != call_span.start_byte || node.end_byte() != call_span.end_byte {
+                return None;
+            }
+            if matches!(node.kind(), "call_expression" | "macro_invocation") {
+                return Some(support.field_callable_syntax(node));
+            }
+            node = node.parent()?;
+        }
+    }
+
+    /// Prepare the same source syntax for a supplied lookup that has no session.
+    pub(crate) fn prepare_field_callable_syntax(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        cancellation: &CancellationToken,
+        call_span: &Range,
+    ) -> Result<Option<bool>, EmbeddedSyntaxStop> {
+        self.prepare_binding_syntax(analyzer, Some(cancellation));
+        match &self.parse {
+            CallDispatchParse::Ready(Err(stop)) => Err(*stop),
+            _ => Ok(self.is_field_callable(call_span)),
+        }
     }
 
     /// Announce whole-call spans this session will be asked to dispatch.
@@ -4710,6 +7635,9 @@ impl CallDispatchSession {
             cancellation,
             None,
             None,
+            None,
+            None,
+            None,
         )
     }
 
@@ -4721,14 +7649,17 @@ impl CallDispatchSession {
         call_span: &Range,
         max_candidates: usize,
         cancellation: Option<&CancellationToken>,
-        definition_session: Option<&mut super::get_definition::ScalarCallTargetSession<'a>>,
+        definition_session: Option<
+            &mut (dyn super::get_definition::DefinitionDispatchSession + 'a),
+        >,
         member_selection: Option<&crate::analyzer::semantic::DeferredMemberSelection>,
+        macro_budget: Option<&mut crate::analyzer::semantic::SemanticBudget>,
+        macro_proof_token: Option<QueryToken<'_>>,
+        mut capture: Option<&mut CalleeBindingCapture>,
     ) -> CallDispatchLookup {
-        let mut fallback_session = super::get_definition::ScalarCallTargetSession::new(analyzer);
-        let mut definition_session = Some(match definition_session {
-            Some(session) => session,
-            None => &mut fallback_session,
-        });
+        if let Some(capture) = capture.as_mut() {
+            capture.binding = None;
+        }
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             self.discard_optional_special_memos();
             return CallDispatchLookup {
@@ -4737,9 +7668,6 @@ impl CallDispatchSession {
             };
         }
         let call_key = (call_span.start_byte, call_span.end_byte);
-        if let Some(lookup) = self.cpp_dispatch_cache.get(&call_key) {
-            return lookup.clone();
-        }
         if max_candidates == 0 {
             return CallDispatchLookup {
                 budget_exhausted: true,
@@ -4749,6 +7677,13 @@ impl CallDispatchSession {
                 )],
                 ..CallDispatchLookup::default()
             };
+        }
+
+        if self.binding_cpp_active
+            && max_candidates == 100
+            && let Some(lookup) = self.cpp_dispatch_cache.get(&call_key)
+        {
+            return lookup.clone();
         }
 
         let parse_was_uninitialized = matches!(self.parse, CallDispatchParse::Uninitialized);
@@ -4789,14 +7724,21 @@ impl CallDispatchSession {
                 work,
             );
         };
+        #[cfg(any(test, feature = "test-support"))]
+        if SKIP_CPP_DISPATCH_PREFETCH_FOR_TEST.with(std::cell::Cell::get) {
+            // The automatic prefetch slot replaced the old prefetched flag;
+            // Unavailable keeps every call on the single-call path.
+            self.cpp_automatic = CppAutomaticPrefetch::Unavailable;
+        }
         if self.language == Language::Cpp
-            && !self.cpp_dispatch_prefetched
+            && !self.binding_cpp_active
             && let Some(lookup) = self.prefetch_cpp_dispatches(
                 analyzer,
                 token,
                 call_span,
                 max_candidates,
                 cancellation,
+                work,
             )
         {
             return lookup;
@@ -4805,23 +7747,56 @@ impl CallDispatchSession {
             unreachable!("a parsed C/C++ dispatch session retains its syntax tree");
         };
         let tree = syntax.tree(call_span);
+        let mut fallback_session = None;
+        let mut definition_session = Some(match definition_session {
+            Some(session) => session,
+            None => fallback_session.insert(super::get_definition::ScalarCallTargetSession::new(
+                analyzer,
+            )),
+        });
         let special_dispatch_memos = &mut self.special_dispatch_memos;
-        let language_request = CallDispatchLanguageRequest {
-            analyzer,
-            token,
-            file: &self.file,
-            source: &self.exact_source,
-            tree,
-            macro_inventory: syntax.macro_inventory(tree),
-            call_span,
-            member_selection,
-            cancellation,
-            work,
-            special_dispatch_memos,
+        let mut dispatch_special =
+            |macro_proof_request: Option<&dyn super::call_conversion::ConversionProofRequest>| {
+                let language_request = CallDispatchLanguageRequest {
+                    analyzer,
+                    token: macro_proof_request.map_or(token, |proof| proof.token()),
+                    file: &self.file,
+                    source: &self.exact_source,
+                    tree,
+                    macro_inventory: syntax.macro_inventory(tree),
+                    macro_source: syntax.macro_source(),
+                    macro_proof_request,
+                    call_span,
+                    member_selection,
+                    cancellation,
+                    work,
+                    special_dispatch_memos,
+                };
+                language_support_for_hook(self.language, "call_relation_provider")
+                    .and_then(|support| support.dispatch_special_call_site(language_request))
+            };
+        let lookup = if let Some(budget) = macro_budget {
+            let fallback_cancellation = CancellationToken::new();
+            let proof = super::call_conversion::CallConversionProofContext::new(
+                macro_proof_token.unwrap_or(token),
+                cancellation.unwrap_or(&fallback_cancellation),
+                budget,
+                definition_session
+                    .as_deref_mut()
+                    .expect("dispatch owns its definition session"),
+            );
+            let mut lookup = dispatch_special(Some(
+                &proof as &dyn super::call_conversion::ConversionProofRequest,
+            ));
+            if proof.exceeded().is_some() {
+                let lookup = lookup.get_or_insert_with(CallDispatchLookup::default);
+                lookup.budget_exhausted = true;
+            }
+            lookup
+        } else {
+            dispatch_special(None)
         };
-        if let Some(lookup) = language_support_for_hook(self.language, "call_relation_provider")
-            .and_then(|support| support.dispatch_special_call_site(language_request))
-        {
+        if let Some(lookup) = lookup {
             if lookup.cancelled || lookup.budget_exhausted {
                 self.discard_optional_special_memos();
             }
@@ -4847,6 +7822,7 @@ impl CallDispatchSession {
         // an earlier batch resolved for an announced call answers that call,
         // and only the post-resolution steps below run per call.
         let callee_key = (callee_range.start_byte, callee_range.end_byte);
+        let mut binding_receipt: Option<super::get_definition::CallTargetLookupReceipt> = None;
         let (outcome, cancelled) = if let Some(outcome) = self.callee_outcomes.get(&callee_key) {
             if self.prefetched_callees.contains(&callee_key) {
                 // Speculation does not pay source/call work. This lookup runs
@@ -4884,6 +7860,11 @@ impl CallDispatchSession {
                     }
                 }
             }
+            #[cfg(any(test, feature = "test-support"))]
+            super::get_definition::test_support::record_dispatch_batch_size(
+                &self.file,
+                references.len(),
+            );
             if crate::profiling::enabled() {
                 crate::profiling::note(format!(
                     "call_dispatch.batch file={} requests={}",
@@ -4901,6 +7882,10 @@ impl CallDispatchSession {
                 &references,
                 cancellation,
                 definition_session.as_deref_mut(),
+                // A sidecar answers one exact callee question, so it is only
+                // captured when this batch is exactly that one request.
+                (capture.is_some() && self.language == Language::Rust && references.len() == 1)
+                    .then_some(&mut binding_receipt),
             );
             let cancelled =
                 batch.cancelled || cancellation.is_some_and(CancellationToken::is_cancelled);
@@ -4938,6 +7923,35 @@ impl CallDispatchSession {
             work,
             ..CallDispatchLookup::default()
         };
+        if let Some(receipt) = binding_receipt
+            && !cancelled
+            && self.language == Language::Rust
+            && outcome.outcome.status != DefinitionLookupStatus::Cancelled
+        {
+            let capture = capture.expect("a receipt requires a carrier destination");
+            // Hash the held exact source only once a carrier is actually
+            // built: other languages, special dispatches and early exits
+            // never pay the full-file pass. The hash is cached for the
+            // rest of this source window.
+            let exact_source = &self.exact_source;
+            let source_oid = *capture.source_oid.get_or_insert_with(|| {
+                git2::Oid::hash_object(git2::ObjectType::Blob, exact_source.as_bytes())
+                    .expect("hashing an in-memory source blob")
+            });
+            // The consumer proves the exact request again from its structural
+            // call site; storing the plain callee request means a point-range
+            // or otherwise different first-pass question can never match.
+            capture.binding = Some(Box::new(CalleeTokenBinding::new(
+                analyzer,
+                outcome.clone(),
+                request_for_callee_range(&self.file, callee_range),
+                self.file.clone(),
+                callee_range,
+                source_oid,
+                receipt.receipt,
+                receipt.reused_retained_memo_state,
+            )));
+        }
         if outcome.outcome.status == DefinitionLookupStatus::UnresolvableImportBoundary {
             lookup.boundary = Some(call_target_boundary_evidence(
                 analyzer, &self.file, &outcome,
@@ -5024,7 +8038,10 @@ fn refine_selector_call_target_at_call(
 
 impl CallRelationService {
     #[doc(hidden)]
-    pub fn dispatch_session(file: ProjectFile, exact_source: Arc<str>) -> CallDispatchSession {
+    pub fn dispatch_session_retained_across_calls(
+        file: ProjectFile,
+        exact_source: Arc<str>,
+    ) -> CallDispatchSession {
         CallDispatchSession {
             admission: Arc::new(()),
             language: language_for_file(&file),
@@ -5033,13 +8050,30 @@ impl CallRelationService {
             parse: CallDispatchParse::Uninitialized,
             file_evidence: ExternalCalleeFileEvidence::default(),
             cpp_dispatch_cache: HashMap::default(),
-            cpp_dispatch_prefetched: false,
+            cpp_automatic: CppAutomaticPrefetch::NotTried,
+            cpp_batch_loss: None,
+            #[cfg(any(test, feature = "test-support"))]
+            cpp_limit_rebuilds: 0,
+            binding_cpp_active: false,
+            binding_cpp_calls: Vec::new(),
+            binding_cpp_receipts: Vec::new(),
             expected_calls: Vec::new(),
             callee_outcomes: HashMap::default(),
             prefetched_callees: HashSet::default(),
             prefetched_expansions: HashMap::default(),
             special_dispatch_memos: SpecialDispatchMemos::default(),
         }
+    }
+
+    /// Open a session for one demand, without speculative C++ dispatch.
+    #[doc(hidden)]
+    pub fn dispatch_session_for_one_call(
+        file: ProjectFile,
+        exact_source: Arc<str>,
+    ) -> CallDispatchSession {
+        let mut session = Self::dispatch_session_retained_across_calls(file, exact_source);
+        session.cpp_automatic = CppAutomaticPrefetch::Unavailable;
+        session
     }
 
     /// Resolve one exact whole-call span against one exact source snapshot.
@@ -5087,6 +8121,29 @@ impl CallRelationService {
         limits: CallRelationLimits,
         cancellation: Option<&CancellationToken>,
     ) -> Vec<CallDispatchLookup> {
+        Self::dispatch_many_at_bounded_with_syntax(
+            analyzer,
+            token,
+            file,
+            call_spans,
+            exact_source,
+            limits,
+            cancellation,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_many_at_bounded_with_syntax(
+        analyzer: &dyn IAnalyzer,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+        call_spans: &[Range],
+        exact_source: Arc<str>,
+        limits: CallRelationLimits,
+        cancellation: Option<&CancellationToken>,
+        prepared: Option<&CallDispatchSyntax>,
+    ) -> Vec<CallDispatchLookup> {
         let repeated = |lookup: CallDispatchLookup| vec![lookup; call_spans.len()];
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return repeated(CallDispatchLookup {
@@ -5122,22 +8179,28 @@ impl CallRelationService {
                 work,
             ));
         }
-        let syntax = match CallDispatchSyntax::parse(
-            analyzer,
-            file,
-            language,
-            &exact_source,
-            cancellation,
-        ) {
-            Ok(syntax) => syntax,
-            Err(stop) => return repeated(stopped_dispatch_syntax(&stop, work)),
-        };
-        let Some(syntax) = syntax else {
-            return repeated(unresolved_dispatch_lookup(
-                DefinitionLookupStatus::NotFound,
-                format!("failed to parse {file} for exact call dispatch"),
-                work,
-            ));
+        let parsed;
+        let syntax = if let Some(syntax) = prepared {
+            syntax
+        } else {
+            parsed = match CallDispatchSyntax::parse(
+                analyzer,
+                file,
+                language,
+                &exact_source,
+                cancellation,
+            ) {
+                Ok(syntax) => syntax,
+                Err(stop) => return repeated(stopped_dispatch_syntax(&stop, work)),
+            };
+            let Some(syntax) = &parsed else {
+                return repeated(unresolved_dispatch_lookup(
+                    DefinitionLookupStatus::NotFound,
+                    format!("failed to parse {file} for exact call dispatch"),
+                    work,
+                ));
+            };
+            syntax
         };
         let mut lookups = vec![None; call_spans.len()];
         let mut resolvable = Vec::with_capacity(call_spans.len());
@@ -5153,6 +8216,8 @@ impl CallRelationService {
                         source: &exact_source,
                         tree,
                         macro_inventory: syntax.macro_inventory(tree),
+                        macro_source: syntax.macro_source(),
+                        macro_proof_request: None,
                         call_span,
                         member_selection: None,
                         cancellation,
@@ -5196,6 +8261,7 @@ impl CallRelationService {
             &references,
             cancellation,
             Some(&mut definition_session),
+            None,
         );
         // One memo for the whole file: every site below classifies its callee
         // against the same exact source and admitted syntax forest.
@@ -5359,7 +8425,9 @@ impl CallRelationService {
                 indices.push(index);
             }
         }
-        let mut finder = UsageFinder::new().with_unproven_limit(max_unproven);
+        let mut finder = UsageFinder::new()
+            .with_source_gaps_reported_by_caller()
+            .with_unproven_limit(max_unproven);
         if let Some(cancellation) = cancellation {
             finder = finder.with_cancellation(cancellation.clone());
         }
@@ -5381,13 +8449,54 @@ impl CallRelationService {
                 query,
             ));
         }
+        let is_cancelled = || cancellation.is_some_and(CancellationToken::is_cancelled);
+        // A cancelled request reads no refusal inventory.
+        let sources = if is_cancelled() {
+            Vec::new()
+        } else {
+            crate::analyzer::selected_source_gaps::reverse_source_inventory(analyzer)
+        };
+        let languages = analyzer.languages();
         targets
             .iter()
             .zip(answers)
             .map(|(target, answer)| {
-                let result = answer
-                    .expect("every incoming target has an answer")
-                    .with_diagnostic_limits(limits);
+                let mut result = answer.expect("every incoming target has an answer");
+                let needs_refusal_check =
+                    !result.cancelled && Self::incoming_preflight(target, limits).is_none();
+                if needs_refusal_check && !is_cancelled() {
+                    let gaps = sources
+                        .iter()
+                        .filter(|source| {
+                            crate::analyzer::selected_source_gaps::covers_reverse_domain(
+                                source,
+                                language_for_file(target.source()),
+                                &languages,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if !gaps.is_empty() {
+                        result.inventory_incomplete_only_by_source_refusals =
+                            result.caller_inventory == CallerInventoryCoverage::Complete;
+                        result.inventory_incomplete_only_by_content_refusals = result.inventory_incomplete_only_by_source_refusals && gaps.iter().all(|source| matches!(source.class, crate::analyzer::selected_source_gaps::RefusedSourceClass::Content(_)));
+                        result.caller_inventory = CallerInventoryCoverage::Incomplete;
+                        add_source_refusal_diagnostics(
+                            analyzer,
+                            target,
+                            &mut result,
+                            &gaps,
+                            cancellation,
+                        );
+                    }
+                }
+                // Checked when the answer is published, after the refusal
+                // pass: a request cancelled before or during it has no
+                // certified inventory.
+                if needs_refusal_check && is_cancelled() {
+                    result.cancelled = true;
+                    result.caller_inventory = CallerInventoryCoverage::Incomplete;
+                }
+                let result = result.with_diagnostic_limits(limits);
                 record_call_relation_read(
                     analyzer,
                     crate::analyzer::read_ledger::LookupKind::Callers,
@@ -5469,6 +8578,9 @@ impl CallRelationService {
     ) -> Option<Vec<CallRelationResult>> {
         let provider = language_support_for_hook(language_for_file(file), "call_relation_provider")
             .and_then(|support| support.call_relation_provider())?;
+        if !provider.supports_incoming_in_file() {
+            return None;
+        }
         if forward_axis_gate(analyzer, file, analyzer.project().analysis_generation()).is_some() {
             // The language has no forward producer, so a forward answer would
             // be an Incomplete file with no rows instead of an in-file form.
@@ -5485,6 +8597,59 @@ impl CallRelationService {
                 indices.push(index);
             }
         }
+        let mut indexed_source = None;
+        if !admitted.is_empty() && !cancellation.is_some_and(CancellationToken::is_cancelled) {
+            // The point API reads retained in-memory sets; the list API clones
+            // and sorts all selected denials.
+            let possible_gap = analyzer.selected_source_admission_refused(file.rel_path())
+                != Some(false)
+                || analyzer.languages().into_iter().any(|language| {
+                    analyzer.selected_path_evidence_denied(language, file.rel_path())
+                })
+                || {
+                    let source = analyzer.indexed_source(file);
+                    let missing = source.is_none();
+                    indexed_source = Some(source);
+                    missing
+                };
+            if possible_gap {
+                let sources =
+                    crate::analyzer::selected_source_gaps::reverse_source_inventory(analyzer);
+                let matching = sources
+                    .iter()
+                    .filter(|source| &source.file == file)
+                    .collect::<Vec<_>>();
+                if !matching.is_empty() {
+                    for &index in &indices {
+                        let target = &targets[index];
+                        // No provider projected this file, so nothing certified
+                        // the rest of its inventory (for example unenumerable
+                        // dispatch to the target): the refusal is not known to
+                        // be the only gap, and the answer fails closed.
+                        let mut result = CallRelationResult {
+                            caller_inventory: CallerInventoryCoverage::Incomplete,
+                            ..CallRelationResult::default()
+                        };
+                        add_source_refusal_diagnostics(
+                            analyzer,
+                            target,
+                            &mut result,
+                            &matching,
+                            cancellation,
+                        );
+                        answers[index] = Some(result);
+                    }
+                    // Checked when publishing: a request cancelled before or
+                    // during the refusal pass falls through to the ordinary
+                    // cancellation answer below.
+                    if !cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        return Some(Self::stamp_in_file_answers(
+                            provider, targets, answers, limits,
+                        ));
+                    }
+                }
+            }
+        }
         if !admitted.is_empty() {
             // Admit bytes before deriving occurrences or resolving the file.
             // As in the reverse projection, a refused source has no sites and
@@ -5493,8 +8658,8 @@ impl CallRelationService {
             {
                 None
             } else {
-                analyzer
-                    .indexed_source(file)
+                indexed_source
+                    .unwrap_or_else(|| analyzer.indexed_source(file))
                     .map(|source| source.len())
                     .filter(|&bytes| bytes > limits.max_source_bytes)
             };
@@ -5568,8 +8733,45 @@ impl CallRelationService {
                 admitted.len(),
                 "an in-file answer per admitted target"
             );
-            for (index, answer) in indices.into_iter().zip(projected) {
+            use crate::analyzer::selected_source_gaps::RefusedSourceClass;
+            let file_language = language_for_file(file);
+            let sources = if analyzer
+                .source_publication_incomplete_languages()
+                .contains(&file_language)
+            {
+                crate::analyzer::selected_source_gaps::reverse_source_inventory(analyzer)
+                    .into_iter()
+                    .filter(|source| {
+                        source.class == RefusedSourceClass::UnpublishedSource
+                            && source.language_wide()
+                            && source.owner == Some(file_language)
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let matching = sources.iter().collect::<Vec<_>>();
+            for (&index, mut answer) in indices.iter().zip(projected) {
+                if !matching.is_empty() {
+                    answer.caller_inventory = CallerInventoryCoverage::Incomplete;
+                    add_source_refusal_diagnostics(
+                        analyzer,
+                        &targets[index],
+                        &mut answer,
+                        &matching,
+                        cancellation,
+                    );
+                }
                 answers[index] = Some(answer);
+            }
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                for index in indices {
+                    answers[index] = Some(CallRelationResult {
+                        caller_inventory: CallerInventoryCoverage::Incomplete,
+                        cancelled: true,
+                        ..CallRelationResult::default()
+                    });
+                }
             }
         }
         Some(Self::stamp_in_file_answers(
@@ -5762,6 +8964,7 @@ impl CallRelationService {
                 token,
                 target,
                 CallRelationLimits {
+                    receiver_budget: limits.receiver_budget,
                     max_files: limits.max_files.saturating_sub(work.scanned_files),
                     max_source_bytes: limits
                         .max_source_bytes
@@ -5818,6 +9021,9 @@ impl CallRelationService {
             cancelled,
             diagnostics,
             caller_inventory: CallerInventoryCoverage::Unknown,
+            inventory_incomplete_only_by_source_refusals: false,
+            inventory_incomplete_only_by_content_refusals: false,
+            source_refusal_identities: Vec::new(),
             proof_authority: UsageProofAuthority::Legacy,
             work,
             budget_refusals,
@@ -6140,6 +9346,7 @@ impl CallRelationService {
             &candidates,
             cancellation,
             None,
+            None,
         );
         let mut sites = Vec::new();
         let mut syntax_cache = CallSyntaxCache::default();
@@ -6239,6 +9446,9 @@ impl CallRelationService {
             cancelled,
             diagnostics,
             caller_inventory: CallerInventoryCoverage::Unknown,
+            inventory_incomplete_only_by_source_refusals: false,
+            inventory_incomplete_only_by_content_refusals: false,
+            source_refusal_identities: Vec::new(),
             proof_authority: UsageProofAuthority::Legacy,
             work: CallRelationWork {
                 scanned_files: 1,
@@ -6306,7 +9516,8 @@ fn resolve_call_references_with_source<'a>(
     tree: &tree_sitter::Tree,
     references: &[Range],
     cancellation: Option<&CancellationToken>,
-    definition_session: Option<&mut super::get_definition::ScalarCallTargetSession<'a>>,
+    definition_session: Option<&mut (dyn super::get_definition::DefinitionDispatchSession + 'a)>,
+    binding_receipt: Option<&mut Option<super::get_definition::CallTargetLookupReceipt>>,
 ) -> CallReferenceResolutionBatch {
     let requests = references
         .iter()
@@ -6320,23 +9531,61 @@ fn resolve_call_references_with_source<'a>(
         })
         .collect();
     let outcomes = match definition_session {
-        Some(session) => session.resolve(
-            token,
-            requests,
-            file.clone(),
-            source,
-            primary_tree,
-            cancellation,
-        ),
-        None => resolve_call_target_batch_with_source_tree(
-            analyzer,
-            token,
-            requests,
-            file.clone(),
-            source,
-            Some(primary_tree.clone()),
-            cancellation,
-        ),
+        Some(session) => match binding_receipt {
+            Some(binding) => session.resolve_with_binding_receipt(
+                token,
+                requests,
+                file.clone(),
+                source,
+                primary_tree,
+                cancellation,
+                binding,
+            ),
+            None => session.resolve(
+                token,
+                requests,
+                file.clone(),
+                source,
+                primary_tree,
+                cancellation,
+            ),
+        },
+        None => match binding_receipt {
+            Some(binding) => {
+                let (outcomes, receipt) =
+                    crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
+                        analyzer,
+                        || {
+                            resolve_call_target_batch_with_source_tree(
+                                analyzer,
+                                token,
+                                requests,
+                                file.clone(),
+                                source,
+                                Some(primary_tree.clone()),
+                                cancellation,
+                            )
+                        },
+                    );
+                // Publish the marginal reads now; the cold carrier has no
+                // retained memo state, so the receipt is transitive.
+                receipt.replay(analyzer);
+                *binding = Some(super::get_definition::CallTargetLookupReceipt {
+                    receipt,
+                    reused_retained_memo_state: false,
+                });
+                outcomes
+            }
+            None => resolve_call_target_batch_with_source_tree(
+                analyzer,
+                token,
+                requests,
+                file.clone(),
+                source,
+                Some(primary_tree.clone()),
+                cancellation,
+            ),
+        },
     };
     let resolved = references.iter().copied().zip(outcomes).collect::<Vec<_>>();
     CallReferenceResolutionBatch {
@@ -6469,13 +9718,13 @@ fn retain_external_callable_boundary(outcome: &mut CallTargetLookupOutcome) {
     }
 }
 
-fn expand_imported_external_callee_with_prefetched(
-    analyzer: &dyn IAnalyzer,
+fn expand_imported_external_callee_with_prefetched<'a>(
+    analyzer: &'a dyn IAnalyzer,
     file: &ProjectFile,
     mut outcome: CallTargetLookupOutcome,
     site: Option<&ExternalCalleeSite<'_>>,
     prefetched: Option<&CompletedExpansion>,
-    definition_session: Option<&mut super::get_definition::ScalarCallTargetSession<'_>>,
+    definition_session: Option<&mut (dyn super::get_definition::DefinitionDispatchSession + 'a)>,
 ) -> ExpandedExternalCallee {
     if crate::analyzer::languages::language_knowledge(language_for_file(file))
         .is_some_and(|rules| rules.external_callee_expansion_requires_receiver_binding())
@@ -6494,13 +9743,7 @@ fn expand_imported_external_callee_with_prefetched(
             outcome,
         };
     }
-    if matches!(language_for_file(file), Language::Java | Language::Go)
-        && matches!(
-            outcome.authority,
-            super::get_definition::DefinitionResolutionAuthority::NativeJavaSelected
-                | super::get_definition::DefinitionResolutionAuthority::NativeGoSelected
-        )
-    {
+    if outcome.authority.owns_external_callee_proofs() {
         return ExpandedExternalCallee {
             resolver_proven_identity: outcome.exact_external_call.is_some()
                 || outcome.external_callee_identity.is_some(),
@@ -6619,12 +9862,12 @@ fn expand_imported_external_callee_with_prefetched(
 /// Apply the same Python identity adapter used by exact call dispatch to the
 /// resolver-backed call-target cache. RQL call-shape consumers share this
 /// cache and otherwise bypassed the adapter entirely.
-fn expand_python_call_target_identity(
-    analyzer: &dyn IAnalyzer,
+fn expand_python_call_target_identity<'a>(
+    analyzer: &'a dyn IAnalyzer,
     file: &ProjectFile,
     site: &ExternalCalleeSite<'_>,
     outcome: CallTargetLookupOutcome,
-    definition_session: &mut super::get_definition::ScalarCallTargetSession<'_>,
+    definition_session: &mut (dyn super::get_definition::DefinitionDispatchSession + 'a),
 ) -> CallTargetLookupOutcome {
     expand_imported_external_callee_with_prefetched(
         analyzer,
@@ -6748,6 +9991,8 @@ fn apply_call_target_outcome(
         dispatch_extensibility,
         exact_external_call,
         external_callee_identity,
+        selection_callable: _,
+        binding_external_call: _,
         structure_unavailable,
         unproven_link_unit,
         truncated,
@@ -6834,8 +10079,34 @@ fn apply_call_target_outcome(
     );
 }
 
-/// The arguments are the outcome plus the four independent facts the caller
-/// already proved about it; a struct would only rename them.
+#[derive(Debug, PartialEq, Eq)]
+enum RustBoundaryClass {
+    External,
+    UnknownTarget,
+    Neutral,
+}
+
+fn rust_boundary_class(
+    entitlements: &[super::get_definition::RustClosedWorld],
+) -> RustBoundaryClass {
+    use super::get_definition::RustClosedWorld;
+    let mut class = RustBoundaryClass::Neutral;
+    for entitlement in entitlements {
+        match entitlement {
+            RustClosedWorld::ProvedExternalBoundary
+            | RustClosedWorld::ModelBackedExternal
+            | RustClosedWorld::ExactExternalCallable => return RustBoundaryClass::External,
+            RustClosedWorld::UnsupportedSurface | RustClosedWorld::InactiveSelection => {
+                class = RustBoundaryClass::UnknownTarget
+            }
+            RustClosedWorld::NotAReference
+            | RustClosedWorld::Adjudicated
+            | RustClosedWorld::SelectionComplete => {}
+        }
+    }
+    class
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_dispatch_outcome_with_flags(
     lookup: &mut CallDispatchLookup,
@@ -6856,7 +10127,7 @@ fn apply_dispatch_outcome_with_flags(
     let DefinitionLookupOutcome {
         selected_sites: _,
         inventory_evidence: _,
-        incomplete_evidence: _,
+        incomplete_evidence,
         modeled_definitions,
         status,
         mut definitions,
@@ -6864,6 +10135,46 @@ fn apply_dispatch_outcome_with_flags(
         diagnostics,
         reference,
     } = outcome;
+    lookup.incomplete_cause = match status {
+        DefinitionLookupStatus::Unavailable => Some(
+            incomplete_evidence
+                .as_ref()
+                .and_then(|evidence| evidence.execution_cause())
+                .unwrap_or(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+        ),
+        DefinitionLookupStatus::Incomplete => incomplete_evidence.as_ref().map_or(
+            Some(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+            |evidence| evidence.execution_cause(),
+        ),
+        _ => None,
+    };
+    lookup.dispatch_execution_cause = match status {
+        DefinitionLookupStatus::Unavailable => Some(
+            incomplete_evidence
+                .as_ref()
+                .and_then(|evidence| evidence.execution_cause())
+                .unwrap_or(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+        ),
+        DefinitionLookupStatus::Incomplete => incomplete_evidence
+            .as_ref()
+            .and_then(|evidence| evidence.dispatch_execution_cause()),
+        DefinitionLookupStatus::ExceededBudget(_) => {
+            Some(crate::analyzer::read_ledger::DerivationExecutionCause::Budget)
+        }
+        DefinitionLookupStatus::Cancelled => {
+            Some(crate::analyzer::read_ledger::DerivationExecutionCause::Cancelled)
+        }
+        _ => None,
+    };
+    let consulted_import_gap = incomplete_evidence.as_ref().is_some_and(|evidence| {
+        evidence.reasons.iter().any(|reason| {
+            matches!(
+                reason,
+                super::get_definition::DefinitionLookupReason::ConsultedImportGap
+            )
+        })
+    });
+    lookup.consulted_import_gap |= consulted_import_gap;
     let native_java_ambiguity_is_complete = diagnostics
         .iter()
         .any(|diagnostic| diagnostic.kind == "ambiguous_definition")
@@ -6879,34 +10190,85 @@ fn apply_dispatch_outcome_with_flags(
     // here and retain either one bindable identity or none (#1978, #2598).
     // Kotlin's dotted syntax additionally requires the external-member
     // resolver provenance carried alongside the lookup (#2781).
-    let external_callee_text: Option<Box<str>> = exact_external_callee.or_else(|| {
-        reference
-            .as_ref()
-            .and_then(|reference| {
-                canonical_external_callee(
-                    &reference.text,
-                    language,
-                    site,
-                    resolver_proven_external_identity,
-                )
-            })
-            .map(Box::<str>::from)
-    });
+    // A native member-family answer can retain a declaration even when an
+    // unindexed ancestor leaves dispatch open. The structured inventory claim
+    // is a positive candidate, not an exhaustive call selection. Carry it via
+    // the existing partial boundary alongside the unresolved status below.
+    let open_native_member = (status == DefinitionLookupStatus::Incomplete
+        && matches!(
+            language,
+            Language::Java | Language::Kotlin | Language::Scala
+        ))
+    .then(|| {
+        diagnostics.iter().find_map(|diagnostic| {
+            if diagnostic.kind != "native_external_member_inventory" {
+                return None;
+            }
+            let claim = diagnostic.claim.as_ref()?;
+            let [subject] = claim.subjects.as_slice() else {
+                return None;
+            };
+            (claim.kind == super::get_definition::UnindexedClaimKind::ExternalBoundary
+                && claim.role == super::get_definition::ClaimSubjectRole::Member
+                && reference.as_ref().is_some_and(|site| site.text == *subject)
+                && external_callee_identity.as_ref().is_some_and(|identity| {
+                    format!("{}.{}", identity.owner_fqn(), identity.member()) == *subject
+                }))
+            .then(|| Box::<str>::from(subject.as_str()))
+        })
+    })
+    .flatten();
+    let external_callee_text: Option<Box<str>> = exact_external_callee
+        .or_else(|| open_native_member.clone())
+        .or_else(|| {
+            reference
+                .as_ref()
+                .and_then(|reference| {
+                    canonical_external_callee(
+                        &reference.text,
+                        language,
+                        site,
+                        resolver_proven_external_identity,
+                    )
+                })
+                .map(Box::<str>::from)
+        });
     let normalized_static_owner = normalized_static_owner.or_else(|| {
         external_callee_text
             .as_deref()
             .and_then(|callee_text| java_normalized_static_owner(callee_text, language, site))
     });
     let unproven_target_identity = structure_unavailable || unproven_link_unit;
-    let partial_external_boundary = diagnostics
+    let rust_entitlements = diagnostics
         .iter()
-        .any(|diagnostic| diagnostic.kind == PARTIAL_IMPORT_BOUNDARY_DIAGNOSTIC);
+        .filter_map(|diagnostic| {
+            super::get_definition::rust_closed_world_for_diagnostic_kind(&diagnostic.kind)
+        })
+        .collect::<Vec<_>>();
+    let non_external_rust_boundary =
+        rust_boundary_class(&rust_entitlements) != RustBoundaryClass::External;
+    let partial_external_boundary = open_native_member.is_some()
+        || diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == PARTIAL_IMPORT_BOUNDARY_DIAGNOSTIC);
     let partial_unresolved_import = diagnostics
         .iter()
         .any(|diagnostic| diagnostic.kind == PARTIAL_IMPORT_UNRESOLVED_DIAGNOSTIC);
     let import_bindings_truncated = diagnostics
         .iter()
         .any(|diagnostic| diagnostic.kind == IMPORT_BINDINGS_TRUNCATED_DIAGNOSTIC);
+    lookup.adjudicated_value_binding |= lexical_definition.as_ref().is_some_and(|definition| {
+        use brokk_bifrost_core::analyzer::model::DeclarationKind;
+        matches!(
+            definition.kind,
+            DeclarationKind::Parameter
+                | DeclarationKind::ReceiverParameter
+                | DeclarationKind::LocalVariable
+                | DeclarationKind::LambdaParameter
+                | DeclarationKind::PatternVariable
+                | DeclarationKind::Field
+        )
+    });
     lookup.adjudicated_no_target |= lexical_definition.is_some()
         || diagnostics
             .iter()
@@ -6921,6 +10283,11 @@ fn apply_dispatch_outcome_with_flags(
         );
     }
     lookup.status = Some(status);
+    lookup.selector_candidate_projection_complete = modeled_definitions.is_empty()
+        && lexical_definition.is_none()
+        && !structure_unavailable
+        && !unproven_link_unit
+        && !navigation_targets_truncated;
     lookup.diagnostic_kinds.extend(
         diagnostics
             .iter()
@@ -7000,7 +10367,7 @@ fn apply_dispatch_outcome_with_flags(
     };
     debug_assert!(
         native_incomplete_source_reason.is_none()
-            || (matches!(language, Language::Java | Language::Go)
+            || (authority.is_native_selected()
                 && status == DefinitionLookupStatus::Incomplete
                 && modeled_definitions.is_empty()
                 && lexical_definition.is_none()
@@ -7035,7 +10402,23 @@ fn apply_dispatch_outcome_with_flags(
                 normalized_static_owner,
             ));
         }
+        DefinitionLookupStatus::Ambiguous if consulted_import_gap => {
+            lookup.boundaries.push(unresolved_call_boundary(
+                status,
+                external_callee_text,
+                normalized_static_owner,
+            ));
+        }
         DefinitionLookupStatus::Resolved | DefinitionLookupStatus::Ambiguous => {}
+        DefinitionLookupStatus::UnresolvableImportBoundary
+            if language == Language::Rust && non_external_rust_boundary =>
+        {
+            lookup
+                .boundaries
+                .push(CallDispatchBoundaryKind::UnresolvedReason(
+                    format!("Rust target is unknown: {rust_entitlements:?}").into_boxed_str(),
+                ));
+        }
         DefinitionLookupStatus::UnresolvableImportBoundary => {
             lookup.boundaries.push(CallDispatchBoundaryKind::External {
                 from_import_boundary: true,
@@ -7090,7 +10473,11 @@ fn apply_dispatch_outcome_with_flags(
         | DefinitionLookupStatus::InvalidLocation
         | DefinitionLookupStatus::NotFound => lookup.boundaries.push(unresolved_call_boundary(
             status,
-            external_callee_text,
+            if open_native_member.is_some() {
+                None
+            } else {
+                external_callee_text
+            },
             normalized_static_owner,
         )),
     }
@@ -7098,14 +10485,14 @@ fn apply_dispatch_outcome_with_flags(
 
 /// Let the language that owns a resolved call refine target proof from its
 /// structured receiver evidence.
-fn refine_resolved_call_target_proofs(
+fn refine_resolved_call_target_proofs<'a>(
     lookup: &mut CallDispatchLookup,
     language: Language,
-    analyzer: &dyn IAnalyzer,
+    analyzer: &'a dyn IAnalyzer,
     token: QueryToken<'_>,
     file: &ProjectFile,
     site: &ExternalCalleeSite<'_>,
-    definition_session: Option<&mut super::get_definition::ScalarCallTargetSession<'_>>,
+    definition_session: Option<&mut (dyn super::get_definition::DefinitionDispatchSession + 'a)>,
 ) {
     if lookup.status != Some(DefinitionLookupStatus::Resolved) || lookup.targets.is_empty() {
         return;
@@ -7690,62 +11077,73 @@ fn python_receiver_resolves_to_class(
 ) -> Option<bool> {
     let key = (file.clone(), receiver.start_byte, receiver.end_byte);
     if let Some(is_class) = cache.python_receiver_is_class.get(&key) {
-        return *is_class;
+        return is_class.replay(analyzer);
     }
-    let source = analyzer.indexed_source(file).map(Arc::<str>::from);
-    let is_class = source
-        .clone()
-        .and_then(|source| {
-            resolve_definition_batch_with_source(
-                analyzer,
-                vec![DefinitionLookupRequest {
-                    file: file.clone(),
-                    line: None,
-                    column: None,
-                    start_byte: Some(receiver.start_byte),
-                    end_byte: Some(receiver.end_byte),
-                }],
-                file.clone(),
-                source,
-            )
-            .into_iter()
-            .next()
-        })
-        .and_then(|outcome| match outcome.status {
-            DefinitionLookupStatus::Resolved => {
-                Some(outcome.definitions.iter().any(CodeUnit::is_class))
-            }
-            // The resolver identified what the name binds to and answered that
-            // it is a local binder no analyzer publishes as a CodeUnit -- a
-            // parameter, or a variable assigned in this body. That is an
-            // adjudicated answer, not a miss, and a local binder is not the
-            // class-reference spelling `Class.method(instance)` needs. The
-            // known boundary is a local that holds a class object, such as
-            // `alias = Store` followed by `alias.put(store, key)`; deciding
-            // that needs value flow, and nothing here pretends to have it.
-            DefinitionLookupStatus::NoDefinition
-                if outcome.diagnostics.iter().any(|diagnostic| {
-                    diagnostic.kind == LOCAL_VARIABLE_REFERENCE_DIAGNOSTIC_KIND
-                }) =>
-            {
-                Some(false)
-            }
-            _ => None,
-        })
-        .or_else(|| {
-            // The resolver adjudicates names. A receiver that is not a name --
-            // a call expression such as `make_store().put(key)` -- has no
-            // definition to look up, but its own syntax is the answer: a
-            // call's value is the callable's return value, an instance, never
-            // the class-reference spelling `Class.method(instance)` needs.
-            // Reaching this binding at all means the production resolver
-            // already attributed the member through that receiver's proven
-            // return type (#2495). The known boundary is a callable returning
-            // a class object, which is the same value-flow boundary as a
-            // local holding one.
-            python_receiver_is_call_expression(file, receiver, source.as_deref()).then_some(false)
-        });
-    cache.python_receiver_is_class.insert(key, is_class);
+    let (is_class, reads) = cache.capture_entry(analyzer, |_| {
+        let source = analyzer.indexed_source(file).map(Arc::<str>::from);
+        source
+            .clone()
+            .and_then(|source| {
+                resolve_definition_batch_with_source(
+                    analyzer,
+                    vec![DefinitionLookupRequest {
+                        file: file.clone(),
+                        line: None,
+                        column: None,
+                        start_byte: Some(receiver.start_byte),
+                        end_byte: Some(receiver.end_byte),
+                    }],
+                    file.clone(),
+                    source,
+                )
+                .into_iter()
+                .next()
+            })
+            .and_then(|outcome| match outcome.status {
+                DefinitionLookupStatus::Resolved => {
+                    Some(outcome.definitions.iter().any(CodeUnit::is_class))
+                }
+                // The resolver identified what the name binds to and answered that
+                // it is a local binder no analyzer publishes as a CodeUnit -- a
+                // parameter, or a variable assigned in this body. That is an
+                // adjudicated answer, not a miss, and a local binder is not the
+                // class-reference spelling `Class.method(instance)` needs. The
+                // known boundary is a local that holds a class object, such as
+                // `alias = Store` followed by `alias.put(store, key)`; deciding
+                // that needs value flow, and nothing here pretends to have it.
+                DefinitionLookupStatus::NoDefinition
+                    if outcome.diagnostics.iter().any(|diagnostic| {
+                        diagnostic.kind == LOCAL_VARIABLE_REFERENCE_DIAGNOSTIC_KIND
+                    }) =>
+                {
+                    Some(false)
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                // The resolver adjudicates names. A receiver that is not a name --
+                // a call expression such as `make_store().put(key)` -- has no
+                // definition to look up, but its own syntax is the answer: a
+                // call's value is the callable's return value, an instance, never
+                // the class-reference spelling `Class.method(instance)` needs.
+                // Reaching this binding at all means the production resolver
+                // already attributed the member through that receiver's proven
+                // return type (#2495). The known boundary is a callable returning
+                // a class object, which is the same value-flow boundary as a
+                // local holding one.
+                python_receiver_is_call_expression(file, receiver, source.as_deref())
+                    .then_some(false)
+            })
+    });
+    if let Some(reads) = reads {
+        cache.python_receiver_is_class.insert(
+            key,
+            RequestMemoEntry {
+                value: is_class,
+                reads,
+            },
+        );
+    }
     is_class
 }
 
@@ -8093,6 +11491,7 @@ pub mod registry_fixture_support {
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
                     .expect("crate version parses"),
                 evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                     language: "kotlin".to_owned(),
                     ecosystem: "maven".to_owned(),
                     package: Some(crate::analyzer::semantic_model::CatalogCoordinate {
@@ -8136,6 +11535,18 @@ pub mod registry_fixture_support {
                     .published()
                     .is_some()
             );
+
+            let cancellation = CancellationToken::new();
+            assert!(matches!(
+                analyzer
+                    .ensure_resolution_for_languages(
+                        &[Language::Kotlin],
+                        &cancellation,
+                        &cancellation,
+                    )
+                    .unwrap(),
+                crate::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ));
 
             Self {
                 _temp: temp,
@@ -8237,6 +11648,102 @@ pub fn native_incoming_preflight(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17890: ambiguous external selector candidates must not silently exclude a target"
+    )]
+    fn selector_ambiguity_requires_exhaustive_exclusion() {
+        use super::*;
+        let names = HashSet::from_iter(["pkg.target".to_owned()]);
+        let external = |member| CallDispatchBoundaryKind::External {
+            from_import_boundary: true,
+            callee_text: None,
+            normalized_static_owner: None,
+            external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(
+                Language::Rust,
+                "pkg",
+                member,
+            )),
+        };
+        let mut lookup = CallDispatchLookup {
+            status: Some(DefinitionLookupStatus::Ambiguous),
+            selector_candidate_projection_complete: true,
+            boundaries: vec![external("target"), external("other")],
+            native_resolution: Some(Box::new(
+                super::super::get_definition::NativeResolutionCompletion {
+                    completion: brokk_bifrost_store_api::resolution::ResolutionCompletion::Complete,
+                    identities: Default::default(),
+                },
+            )),
+            ..Default::default()
+        };
+        assert!(lookup.selector_ambiguity().unwrap().may_match(&names));
+        lookup.boundaries.remove(0);
+        assert!(!lookup.selector_ambiguity().unwrap().may_match(&names));
+        assert!(
+            lookup
+                .selector_ambiguity()
+                .unwrap()
+                .may_match(&HashSet::default())
+        );
+        lookup.selector_candidate_projection_complete = false;
+        assert!(lookup.selector_ambiguity().unwrap().may_match(&names));
+        lookup.native_resolution = None;
+        assert!(lookup.selector_ambiguity().unwrap().may_match(&names));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17890: unsupported Rust import boundaries silently excluded targeted calls"
+    )]
+    fn targeted_import_boundary_requires_a_proven_identity() {
+        use super::*;
+        let mut lookup = CallDispatchLookup {
+            status: Some(DefinitionLookupStatus::UnresolvableImportBoundary),
+            boundaries: vec![CallDispatchBoundaryKind::UnresolvedReason(
+                "Rust target is unknown".into(),
+            )],
+            ..Default::default()
+        };
+        assert!(lookup.selector_unknown());
+        lookup.boundaries = vec![CallDispatchBoundaryKind::External {
+            from_import_boundary: true,
+            callee_text: None,
+            normalized_static_owner: None,
+            external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(
+                Language::Rust,
+                "other",
+                "call",
+            )),
+        }];
+        assert!(!lookup.selector_unknown());
+        assert_eq!(lookup.selector_boundary_names(), ["other.call"]);
+        lookup.exact_external_call =
+            Some(ExactExternalCallProof::rust_external_call("other.call", 0));
+        assert!(!lookup.selector_unknown());
+        assert!(lookup.resolver_proven_static_external_call().is_some());
+        for status in [
+            DefinitionLookupStatus::NoDefinition,
+            DefinitionLookupStatus::NotFound,
+            DefinitionLookupStatus::NotAReference,
+            DefinitionLookupStatus::UnsupportedLanguage,
+        ] {
+            lookup.status = Some(status);
+            assert!(lookup.selector_unknown(), "{status:?} must remain unknown");
+        }
+        lookup.status = None;
+        assert!(lookup.selector_unknown());
+        lookup.status = Some(DefinitionLookupStatus::Resolved);
+        lookup.exact_external_call = None;
+        lookup.boundaries = vec![CallDispatchBoundaryKind::Unresolved(
+            DefinitionLookupStatus::Resolved,
+        )];
+        assert!(lookup.selector_unknown());
+        lookup.adjudicated_no_target = true;
+        lookup.adjudicated_value_binding = true;
+        assert!(!lookup.selector_unknown());
+    }
+
     use super::*;
 
     use crate::analyzer::CodeUnitType;
@@ -8251,6 +11758,27 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn provider_stop_digest_preserves_legacy_bytes() {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+        let read = crate::analyzer::QueryReadIncomplete::ProofStopped {
+            stop: ProofStop::Provider(ProviderProofStop::ResolutionOpenBoundary),
+            scope: crate::analyzer::QueryReadIncomplete::GLOBAL_STOP,
+        };
+        assert_eq!(
+            canonical_incomplete_read_digest(&read),
+            [
+                0xda, 0xd2, 0x93, 0x94, 0x0a, 0x00, 0xd9, 0x78, 0x25, 0x36, 0x53, 0x58, 0x4b, 0x3b,
+                0x0a, 0x2b, 0xbc, 0xf6, 0x5b, 0x1b, 0x0e, 0xaa, 0xb8, 0xbc, 0x65, 0x97, 0x4a, 0x4b,
+                0x95, 0x82, 0x0e, 0xe8,
+            ]
+        );
+        assert_eq!(
+            format!("{read:?}"),
+            "ProofStopped { reason: \"resolution_open_boundary\", cause: Some(Provider) }"
+        );
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#15442: retained dispatch syntax omitted its seed memo charges"
     )]
@@ -8259,7 +11787,10 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let file = ProjectFile::new(temp.path(), "src/lib.rs");
-        let mut session = CallRelationService::dispatch_session(file, Arc::from("fn a() {}"));
+        let mut session = CallRelationService::dispatch_session_retained_across_calls(
+            file,
+            Arc::from("fn a() {}"),
+        );
         let syntax = session.retained_bytes();
 
         session.special_dispatch_memos.insert_named(
@@ -8391,6 +11922,75 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13970: refusal metadata changed clean caller and callee receipt identities"
+    )]
+    fn clean_call_relation_digest_keeps_pre_refusal_encoding() {
+        use crate::analyzer::canonical_hash::CanonicalHasher;
+        use std::hash::Hash;
+        #[allow(dead_code)]
+        #[derive(Hash)]
+        enum LegacyPayload {
+            BudgetOmitted { subject: String },
+            BudgetFileOmitted,
+        }
+        #[derive(Hash)]
+        struct LegacyFacts {
+            subject: String,
+            scan_limits: Option<CallRelationLimits>,
+            payload: LegacyPayload,
+            omitted_count: Option<usize>,
+            ambiguous_count: Option<usize>,
+            configured_limit: Option<usize>,
+        }
+        let context = "target".to_string();
+        let diagnostic = CallRelationDiagnostic::new(
+            CallRelationDiagnosticCode::BudgetExhausted,
+            CallRelationDiagnosticPayload::BudgetOmitted {
+                subject: context.clone(),
+            },
+            context.clone(),
+        );
+        let mut fact_hasher =
+            CallRelationFactHasher(CanonicalHasher::new(b"bifrost-call-diagnostic-facts:v1"));
+        LegacyFacts {
+            subject: context.clone(),
+            scan_limits: None,
+            payload: LegacyPayload::BudgetOmitted {
+                subject: context.clone(),
+            },
+            omitted_count: None,
+            ambiguous_count: None,
+            configured_limit: None,
+        }
+        .hash(&mut fact_hasher);
+        let old_facts = fact_hasher.0.finish();
+        assert_eq!(
+            diagnostic.facts.answer_digest(),
+            old_facts,
+            "the old payload discriminant is unchanged"
+        );
+        let mut old = CanonicalHasher::new(CALL_RELATION_ANSWER_DOMAIN);
+        old.field("proof_authority", &[0]);
+        old.field("truncated", &[0]);
+        old.field("cancelled", &[0]);
+        old.field("caller_inventory", &[0]);
+        old.field("diagnostic", &[0]);
+        old.field("reason", b"");
+        old.field("context", context.as_bytes());
+        old.field("facts", &old_facts);
+        old.field("count", &u64::MAX.to_be_bytes());
+        let result = CallRelationResult {
+            diagnostics: vec![diagnostic],
+            ..CallRelationResult::default()
+        };
+        assert_eq!(
+            call_relation_answer_digest(&result),
+            crate::analyzer::semantic::StableDigest::from_array(old.finish())
+        );
+    }
+
+    #[test]
     fn call_relation_answer_digest_has_v3_domain() {
         use crate::analyzer::canonical_hash::CanonicalHasher;
         let mut legacy_domain =
@@ -8411,7 +12011,6 @@ mod tests {
     )]
     fn call_relation_answer_digest_tracks_incomplete_reads_without_coordinates() {
         use crate::analyzer::QueryReadIncomplete as Read;
-        use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
         let budget =
             brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
         let make = |reads: Vec<Read>| CallRelationResult {
@@ -8442,8 +12041,8 @@ mod tests {
             r#"{"evidence":"{\"evidence\":[{\"invocation\":{\"column\":19,\"line\":101,\"path\":\"src/lib.rs\",\"spelling\":\"m!()\"}}]}","producer":"UnsupportedMacroGeneratedModule"}"#.into(),
         )]);
         let provider_stop = make(vec![Read::ProofStopped {
-            reason: "resolution_unsupported_semantic",
-            cause: Some(Cause::Provider),
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ResolutionUnsupportedSemantic),
+            scope: Read::GLOBAL_STOP,
         }]);
         assert_eq!(
             call_relation_answer_digest(&content_gap),
@@ -8468,6 +12067,1301 @@ mod tests {
     }
 
     #[test]
+    fn call_relation_digest_tracks_omitted_route_gap_units() {
+        use crate::analyzer::QueryReadIncomplete as Read;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::RustRouteEvidenceGap;
+        let mut units: Vec<[u8; 32]> = (0u16..200)
+            .map(|n| {
+                let mut key = [0; 32];
+                key[..2].copy_from_slice(&n.to_be_bytes());
+                key
+            })
+            .collect();
+        let first = RustRouteEvidenceGap::units(&units);
+        units[199][1] = 200;
+        let second = RustRouteEvidenceGap::units(&units);
+        assert_eq!(
+            first.render(),
+            second.render(),
+            "changed key must be omitted from bounded text"
+        );
+        assert_ne!(
+            canonical_incomplete_read_digest(&Read::RouteEvidenceGap(Box::new(first))),
+            canonical_incomplete_read_digest(&Read::RouteEvidenceGap(Box::new(second)))
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15808: a transient native store failure poisoned overlapping pooled call targets"
+    )]
+    fn transient_call_target_batches_do_not_poison_overlapping_replay() {
+        use crate::analyzer::read_ledger::DerivationExecutionCause;
+        use crate::analyzer::usages::get_definition::{
+            DefinitionLookupReason, DefinitionResolution,
+        };
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer};
+
+        let (shared, _prefetches) = test_shared_call_target_cache(16 * 1024 * 1024);
+        let file = ProjectFile::new(std::env::temp_dir(), "overlap.rs");
+        let range = |start_byte| Range {
+            start_byte,
+            end_byte: start_byte + 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let (a, b, c) = (range(1), range(2), range(3));
+        let outcome = |status| {
+            CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+                DefinitionLookupOutcome {
+                    selected_sites: Vec::new(),
+                    inventory_evidence: None,
+                    incomplete_evidence: None,
+                    status,
+                    modeled_definitions: Vec::new(),
+                    reference: None,
+                    definitions: Vec::new(),
+                    lexical_definition: None,
+                    diagnostics: Vec::new(),
+                },
+            ))
+        };
+        let good = outcome(DefinitionLookupStatus::NotFound);
+        let analyzer = MultiAnalyzer::default();
+        let mut fill = CallBindingCache::default();
+        let (value, reads) = fill.capture_entry(&analyzer, |_| good.clone());
+        let reads = reads.expect("an admitted fill retains a receipt");
+        let selected: Arc<[Range]> = Arc::from([a, b].as_slice());
+        let entry = CallTargetEntry {
+            target: RequestMemoEntry {
+                value: Arc::new(value),
+                reads: Arc::clone(&reads),
+            },
+            preparation: None,
+            selected_batch: Some(Arc::clone(&selected)),
+            charge: None,
+        };
+        shared.insert_batch(&file, &[a, b], &[(a, &entry), (b, &entry)]);
+        assert!(shared.get_batch(&file, &[a, b]).is_some());
+        assert!(
+            shared.get_site(&file, a).is_none(),
+            "a selected batch never stands in for an independent site receipt"
+        );
+
+        // A failed fill is rolled back by the request capture before it can be
+        // retained or published, and the store error joins its receipt.
+        let _scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let (_, failed_reads) = fill.capture_entry(&analyzer, |_| {
+            let result: brokk_bifrost_store_api::error::Result<()> = Err(
+                brokk_bifrost_store_api::error::StoreError::new("injected native store failure"),
+            );
+            assert!(super::super::common::memo_store_result(&analyzer, result).is_err());
+            outcome(DefinitionLookupStatus::Unavailable)
+        });
+        assert!(
+            failed_reads.is_none(),
+            "a store failure rolls its fill back"
+        );
+        drop(_scope);
+        assert!(
+            shared.get_batch(&file, &[b, c]).is_none(),
+            "a failed request publishes no partial batch"
+        );
+        assert!(
+            !shared.prefetches.lock().unwrap()[&file]
+                .batches
+                .contains_key(&Arc::<[Range]>::from([b, c].as_slice()))
+        );
+        assert!(shared.get_site(&file, c).is_none());
+
+        // An overlapping set keeps its own payload and receipt instead of
+        // interning the first batch's differing outcome.
+        let mut gap = outcome(DefinitionLookupStatus::Incomplete);
+        gap.outcome
+            .add_incomplete_reason(DefinitionLookupReason::Execution(
+                DerivationExecutionCause::Provider,
+            ));
+        let (value, reads) = fill.capture_entry(&analyzer, |_| gap.clone());
+        let reads = reads.expect("a reproducible gap is admitted");
+        let selected: Arc<[Range]> = Arc::from([a, c].as_slice());
+        let gap_entry = CallTargetEntry {
+            target: RequestMemoEntry {
+                value: Arc::new(value),
+                reads: Arc::clone(&reads),
+            },
+            preparation: None,
+            selected_batch: Some(Arc::clone(&selected)),
+            charge: None,
+        };
+        shared.insert_batch(&file, &[a, c], &[(a, &gap_entry), (c, &gap_entry)]);
+        {
+            let first = shared.get_batch(&file, &[a, b]).expect("first batch");
+            let second = shared.get_batch(&file, &[a, c]).expect("overlapping batch");
+            assert_eq!(
+                first[0].1.target.value.outcome.status,
+                DefinitionLookupStatus::NotFound
+            );
+            assert_eq!(
+                second[0].1.target.value.outcome.status,
+                DefinitionLookupStatus::Incomplete
+            );
+            assert!(
+                !Arc::ptr_eq(&first[0].1.target.reads, &second[0].1.target.reads),
+                "overlapping sets keep their own receipts"
+            );
+        }
+
+        // The exact hit replays the batch's own answer, not the overlap's.
+        let mut replay =
+            CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+        let _scope = AnalyzerQueryScope::for_advisory_read(&analyzer);
+        assert!(replay.replay_selected_batch(&analyzer, &file, &[a, b], None));
+        assert_eq!(
+            replay.selected_call_targets[&(file.clone(), a)]
+                .target
+                .value
+                .outcome
+                .status,
+            DefinitionLookupStatus::NotFound
+        );
+        drop(_scope);
+
+        // Eviction releases the shared map's references, but this query still
+        // holds the imported receipts, so their optional charge stays until it
+        // drops them (see the dedicated charge-lifetime test).
+        shared._evictor.evict();
+        assert_eq!(shared.prefetches.lock().unwrap().capacity(), 0);
+        assert!(shared.memory_budget.local_live_bytes() > 0);
+        drop(replay);
+        assert_eq!(shared.memory_budget.local_live_bytes(), 0);
+    }
+
+    fn test_shared_call_target_cache(
+        capacity: usize,
+    ) -> (
+        CallTargetOutcomeCache,
+        Arc<Mutex<SharedRustCallTargetFiles>>,
+    ) {
+        let prefetches = Arc::new(Mutex::new(HashMap::default()));
+        let evictor: Arc<dyn MemoryPressureEvictor> = Arc::new(CallTargetBatchEvictor {
+            prefetches: Arc::downgrade(&prefetches),
+        });
+        (
+            CallTargetOutcomeCache {
+                authority: CallTargetOutcomeAuthority {
+                    workspace: WorkspaceContentIdentity::unattested(),
+                    analysis_generation: 0,
+                    active_model_set_hash: None,
+                },
+                prefetches: Arc::clone(&prefetches),
+                memory_budget: ExecutionMemoryBudget::new(capacity, None),
+                _evictor: evictor,
+            },
+            prefetches,
+        )
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "c40ec6841284: a refused optional reservation still published part of a call-target batch"
+    )]
+    fn optional_budget_refusal_publishes_no_partial_batch() {
+        use crate::analyzer::MultiAnalyzer;
+        use crate::analyzer::usages::get_definition::DefinitionResolution;
+
+        let (shared, prefetches) = test_shared_call_target_cache(1);
+        let file = ProjectFile::new(std::env::temp_dir(), "refused.rs");
+        let range = |start_byte| Range {
+            start_byte,
+            end_byte: start_byte + 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let (a, b) = (range(1), range(2));
+        let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+            DefinitionLookupOutcome {
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                status: DefinitionLookupStatus::NotFound,
+                modeled_definitions: Vec::new(),
+                reference: None,
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            },
+        ));
+        let analyzer = MultiAnalyzer::default();
+        let mut fill = CallBindingCache::default();
+        let (value, reads) = fill.capture_entry(&analyzer, |_| outcome.clone());
+        let reads = reads.expect("an admitted fill retains a receipt");
+        let selected: Arc<[Range]> = Arc::from([a, b].as_slice());
+        let entry = CallTargetEntry {
+            target: RequestMemoEntry {
+                value: Arc::new(value),
+                reads,
+            },
+            preparation: None,
+            selected_batch: Some(Arc::clone(&selected)),
+            charge: None,
+        };
+        // Both publications are refused by the optional budget: no outcome
+        // payload, no receipt, and no batch key becomes visible.
+        shared.insert_batch(&file, &[a, b], &[(a, &entry), (b, &entry)]);
+        shared.insert_site(&file, a, {
+            let mut site = entry.clone();
+            site.selected_batch = None;
+            site
+        });
+        assert!(shared.get_batch(&file, &[a, b]).is_none());
+        assert!(shared.get_site(&file, a).is_none());
+        assert!(prefetches.lock().unwrap().get(&file).is_none());
+        assert_eq!(shared.memory_budget.local_live_bytes(), 0);
+
+        // The requesting query still keeps its own answers and receipts.
+        let mut local = CallBindingCache::default();
+        let (_, local_reads) = local.capture_entry(&analyzer, |_| outcome.clone());
+        assert!(local_reads.is_some());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "c40ec6841284: batch publication copied outcomes before optional admission"
+    )]
+    fn refused_publication_clones_no_outcomes() {
+        use crate::analyzer::MultiAnalyzer;
+        use crate::analyzer::usages::common::{QueryMemoOwner, with_memo_fill_refusal_for_test};
+        use crate::analyzer::usages::get_definition::DefinitionResolution;
+
+        let analyzer = MultiAnalyzer::default();
+        let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+            DefinitionLookupOutcome {
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                status: DefinitionLookupStatus::NotFound,
+                modeled_definitions: Vec::new(),
+                reference: None,
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            },
+        ));
+        let range = |start_byte| Range {
+            start_byte,
+            end_byte: start_byte + 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let (a, b) = (range(1), range(2));
+        let publish = |capacity: usize, refuse_fill: bool| {
+            let (shared, _prefetches) = test_shared_call_target_cache(capacity);
+            let file = ProjectFile::new(std::env::temp_dir(), "publication_clone.rs");
+            let mut cache =
+                CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+            let (value, reads) = if refuse_fill {
+                with_memo_fill_refusal_for_test(QueryMemoOwner::CallBinding, || {
+                    cache.capture_entry(&analyzer, |_| outcome.clone())
+                })
+            } else {
+                cache.capture_entry(&analyzer, |_| outcome.clone())
+            };
+            let reads = reads.expect("the fill keeps its request-local receipt");
+            cache.retain_selected_batch(
+                &file,
+                &[a, b],
+                vec![value.clone(), value],
+                None,
+                reads,
+                None,
+            );
+            reset_publication_outcome_clones_for_test();
+            cache.publish_selected_batch(&file, &[a, b]);
+            (
+                publication_outcome_clones_for_test(),
+                shared.get_batch(&file, &[a, b]).is_some(),
+                shared.memory_budget.local_live_bytes(),
+            )
+        };
+        assert_eq!(
+            publish(16 * 1024 * 1024, true),
+            (0, false, 0),
+            "a non-admissible batch copies nothing and reserves nothing"
+        );
+        assert_eq!(
+            publish(1, false),
+            (0, false, 0),
+            "a refused optional reservation copies nothing and publishes nothing"
+        );
+        let (clones, published, charged) = publish(16 * 1024 * 1024, false);
+        assert_eq!(
+            clones, 2,
+            "an admitted batch copies each retained outcome once"
+        );
+        assert!(published);
+        assert!(charged > 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16206: an exact singleton refinement adopted a batch receipt with sibling reads"
+    )]
+    fn exact_singleton_adopts_only_single_site_receipts() {
+        use crate::analyzer::MultiAnalyzer;
+        use crate::analyzer::usages::get_definition::DefinitionResolution;
+
+        let (shared, _prefetches) = test_shared_call_target_cache(16 * 1024 * 1024);
+        let file = ProjectFile::new(std::env::temp_dir(), "singleton.rs");
+        let range = |start_byte| Range {
+            start_byte,
+            end_byte: start_byte + 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let (a, b) = (range(1), range(2));
+        let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+            DefinitionLookupOutcome {
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                status: DefinitionLookupStatus::NotFound,
+                modeled_definitions: Vec::new(),
+                reference: None,
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            },
+        ));
+        let analyzer = MultiAnalyzer::default();
+        let mut fill = CallBindingCache::default();
+        let (value, reads) = fill.capture_entry(&analyzer, |_| outcome.clone());
+        let reads = reads.expect("an admitted fill retains a receipt");
+        let selected: Arc<[Range]> = Arc::from([a, b].as_slice());
+        let mut entry = CallTargetEntry {
+            target: RequestMemoEntry {
+                value: Arc::new(value),
+                reads: Arc::clone(&reads),
+            },
+            preparation: None,
+            selected_batch: Some(Arc::clone(&selected)),
+            charge: None,
+        };
+        shared.insert_batch(&file, &[a, b], &[(a, &entry), (b, &entry)]);
+
+        // A site inside a two-site batch is not an independent singleton: the
+        // refinement path must not adopt its receipt.
+        let mut cache =
+            CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+        cache.load_shared_singleton_call_target(&analyzer, &file, a, None);
+        assert!(
+            cache.call_targets.is_empty(),
+            "a non-singleton batch never feeds a scalar site"
+        );
+
+        // An independently captured site entry is exactly one site's work.
+        entry.selected_batch = None;
+        shared.insert_site(&file, b, entry.clone());
+        cache.load_shared_singleton_call_target(&analyzer, &file, b, None);
+        assert!(Arc::ptr_eq(
+            &cache.call_targets[&(file.clone(), b)].target.reads,
+            &entry.target.reads
+        ));
+        assert!(shared.get_batch(&file, &[b]).is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16206: a shared batch receipt was walked once per consuming member"
+    )]
+    fn one_selected_batch_receipt_replays_once_per_consuming_capture() {
+        use crate::analyzer::ReadKey;
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::usages::get_definition::DefinitionResolution;
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer};
+
+        let (shared, _prefetches) = test_shared_call_target_cache(16 * 1024 * 1024);
+        let file = ProjectFile::new(std::env::temp_dir(), "replay_once.rs");
+        let range = |start_byte| Range {
+            start_byte,
+            end_byte: start_byte + 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let ranges = [range(1), range(2), range(3)];
+        let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+            DefinitionLookupOutcome {
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                status: DefinitionLookupStatus::NotFound,
+                modeled_definitions: Vec::new(),
+                reference: None,
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            },
+        ));
+        let analyzer = MultiAnalyzer::default();
+        let keys = [
+            ReadKey::PathAbsent {
+                language: Language::Rust,
+                rel_path: "one.rs".into(),
+            },
+            ReadKey::PathAbsent {
+                language: Language::Rust,
+                rel_path: "two.rs".into(),
+            },
+        ];
+        let mut fill = CallBindingCache::default();
+        let (value, reads) = fill.capture_entry(&analyzer, |_| {
+            for key in &keys {
+                analyzer.record_read(key.clone());
+            }
+            outcome.clone()
+        });
+        let reads = reads.expect("an admitted fill retains a receipt");
+        let selected: Arc<[Range]> = Arc::from(ranges.as_slice());
+        let entry = CallTargetEntry {
+            target: RequestMemoEntry {
+                value: Arc::new(value),
+                reads,
+            },
+            preparation: None,
+            selected_batch: Some(Arc::clone(&selected)),
+            charge: None,
+        };
+        shared.insert_batch(
+            &file,
+            &ranges,
+            &ranges
+                .iter()
+                .map(|range| (*range, &entry))
+                .collect::<Vec<_>>(),
+        );
+
+        let _scope = AnalyzerQueryScope::for_advisory_read(&analyzer);
+        let mut cache =
+            CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+        reset_selected_receipt_replays_for_test();
+        // The prefetch imports the batch and resolves the prefetch operation
+        // itself; every row is then resolved twice, all in one capture.
+        let (answers, receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            assert!(cache.replay_selected_batch(&analyzer, &file, &ranges, None));
+            let handle = cache
+                .selected_call_batch(&file, &ranges)
+                .expect("the imported batch is the selected set");
+            assert!(Arc::ptr_eq(&handle, &selected));
+            let mut answers = Vec::new();
+            for _ in 0..2 {
+                for range in &ranges {
+                    answers.push(cache.resolved_selected_call_target(
+                        &analyzer,
+                        &file,
+                        *range,
+                        Some(&handle),
+                        None,
+                    ));
+                }
+            }
+            answers
+        });
+        assert!(answers.iter().all(Option::is_some));
+        assert_eq!(
+            selected_receipt_replays_for_test(),
+            1,
+            "one batch receipt reaches one consuming capture once, not once per member or lookup"
+        );
+        assert_eq!(
+            receipt.captured_keys().len(),
+            keys.len(),
+            "the capture records the receipt's own keys"
+        );
+
+        // A different capture receives its own full replay.
+        let (_, fresh) = QueryReadReceipt::capture(&analyzer, || {
+            let handle = cache
+                .selected_call_batch(&file, &ranges)
+                .expect("the local batch keeps its handle");
+            for range in &ranges {
+                assert!(
+                    cache
+                        .resolved_selected_call_target(
+                            &analyzer,
+                            &file,
+                            *range,
+                            Some(&handle),
+                            None,
+                        )
+                        .is_some()
+                );
+            }
+        });
+        assert_eq!(
+            selected_receipt_replays_for_test(),
+            2,
+            "a different consuming capture gets the full replay"
+        );
+        assert_eq!(receipt.digest(), fresh.digest(), "receipts stay exact");
+        assert_eq!(receipt.captured_keys().len(), fresh.captured_keys().len());
+        assert_eq!(receipt.incomplete_reasons(), fresh.incomplete_reasons());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17890: selector chunk receipts were replayed once per row"
+    )]
+    fn external_selector_replays_shared_receipt_once_per_capture() {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer};
+        let analyzer = MultiAnalyzer::default();
+        let mut cache = CallBindingCache::default();
+        let file = ProjectFile::new(std::env::temp_dir(), "selector-replay.rs");
+        let (_, reads) = cache.capture_entry(&analyzer, |_| ());
+        let reads = reads.expect("captured receipt");
+        let spans = (0..4)
+            .map(|n| Range {
+                start_byte: n,
+                end_byte: n + 1,
+                start_line: 0,
+                end_line: 0,
+            })
+            .collect::<Vec<_>>();
+        reset_selected_receipt_replays_for_test();
+        reset_replay_tracker_probes_for_test();
+        let _scope = AnalyzerQueryScope::for_advisory_read(&analyzer);
+        for _ in 0..2 {
+            for span in &spans {
+                cache.targeted_dispatches.insert(
+                    (file.clone(), *span),
+                    RequestMemoEntry {
+                        value: CapturedExternalDispatch {
+                            macro_call: None,
+                            static_call: None,
+                            complete: true,
+                            unknown: false,
+                            ambiguity: None,
+                            proven_workspace: true,
+                            boundary_names: Vec::new(),
+                        },
+                        reads: Arc::clone(&reads),
+                    },
+                );
+            }
+            let _receipt = QueryReadReceipt::capture_deferred(&analyzer, || {
+                for span in &spans {
+                    let (_, excluded) = cache.targeted_external_call_dispatch_with_exclusion(
+                        &analyzer,
+                        &file,
+                        *span,
+                        None,
+                        false,
+                        &HashSet::default(),
+                    );
+                    assert!(excluded);
+                }
+            });
+        }
+        assert_eq!(
+            selected_receipt_replays_for_test(),
+            2,
+            "one replay per consuming capture"
+        );
+        assert_eq!(
+            replay_tracker_probes_for_test(),
+            8,
+            "one constant-time probe per row"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16206: the replay tracker scanned every receipt already seen in the capture"
+    )]
+    fn replay_tracker_checks_are_linear_in_consumed_batches() {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::usages::get_definition::DefinitionResolution;
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer};
+
+        let analyzer = MultiAnalyzer::default();
+        let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+            DefinitionLookupOutcome {
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                status: DefinitionLookupStatus::NotFound,
+                modeled_definitions: Vec::new(),
+                reference: None,
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            },
+        ));
+        let run = |batches: usize| {
+            let mut cache = CallBindingCache::default();
+            let mut windows = Vec::new();
+            for index in 0..batches {
+                let file = ProjectFile::new(
+                    std::env::temp_dir(),
+                    format!("tracker_{batches}_{index}.rs"),
+                );
+                let range = Range {
+                    start_byte: index,
+                    end_byte: index + 1,
+                    start_line: 0,
+                    end_line: 0,
+                };
+                let (value, reads) = cache.capture_entry(&analyzer, |_| outcome.clone());
+                let reads = reads.expect("an admitted fill retains a receipt");
+                cache.retain_selected_batch(&file, &[range], vec![value], None, reads, None);
+                windows.push((file, range));
+            }
+            reset_selected_receipt_replays_for_test();
+            reset_replay_tracker_probes_for_test();
+            let _scope = AnalyzerQueryScope::for_advisory_read(&analyzer);
+            let _receipt = QueryReadReceipt::capture_deferred(&analyzer, || {
+                // Every batch is consumed twice: the first pass replays its own
+                // receipt, the second is an in-capture hit.
+                for _ in 0..2 {
+                    for (file, range) in &windows {
+                        let handle = cache
+                            .selected_call_batch(file, std::slice::from_ref(range))
+                            .expect("local batch");
+                        assert!(
+                            cache
+                                .resolved_selected_call_target(
+                                    &analyzer,
+                                    file,
+                                    *range,
+                                    Some(&handle),
+                                    None,
+                                )
+                                .is_some()
+                        );
+                    }
+                }
+            });
+            (
+                replay_tracker_probes_for_test(),
+                selected_receipt_replays_for_test(),
+            )
+        };
+        assert_eq!(
+            run(1),
+            (2, 1),
+            "one hash probe per replay check, one replay per receipt"
+        );
+        assert_eq!(
+            run(32),
+            (64, 32),
+            "one hash probe per consumed receipt, never a scan over earlier batches"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16206: the replay tracker kept a strong receipt reference after its last consumer"
+    )]
+    fn replayed_receipts_hold_no_strong_reference_or_charge() {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::usages::get_definition::DefinitionResolution;
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer};
+
+        let (shared, _prefetches) = test_shared_call_target_cache(16 * 1024 * 1024);
+        let file = ProjectFile::new(std::env::temp_dir(), "tracker_lifetime.rs");
+        let range = |start_byte| Range {
+            start_byte,
+            end_byte: start_byte + 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let (a, b) = (range(1), range(2));
+        let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+            DefinitionLookupOutcome {
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                status: DefinitionLookupStatus::NotFound,
+                modeled_definitions: Vec::new(),
+                reference: None,
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            },
+        ));
+        let analyzer = MultiAnalyzer::default();
+        let mut fill = CallBindingCache::default();
+        let (value, reads) = fill.capture_entry(&analyzer, |_| outcome.clone());
+        let reads = reads.expect("an admitted fill retains a receipt");
+        let selected: Arc<[Range]> = Arc::from([a].as_slice());
+        let entry = CallTargetEntry {
+            target: RequestMemoEntry {
+                value: Arc::new(value),
+                reads: Arc::clone(&reads),
+            },
+            preparation: None,
+            selected_batch: Some(Arc::clone(&selected)),
+            charge: None,
+        };
+        assert!(shared.insert_batch(&file, &[a], &[(a, &entry)]).is_some());
+        // Publication borrowed the entry; drop the local owner so only the
+        // receipt observer below holds it strongly.
+        drop(entry);
+        assert!(shared.memory_budget.local_live_bytes() > 0);
+
+        let _scope = AnalyzerQueryScope::for_advisory_read(&analyzer);
+        let mut query =
+            CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+        let _capture = QueryReadReceipt::capture_deferred(&analyzer, || {
+            assert!(query.replay_selected_batch(&analyzer, &file, &[a], None));
+            let handle = query
+                .selected_call_batch(&file, &[a])
+                .expect("the imported batch is the selected set");
+            assert!(
+                query
+                    .resolved_selected_call_target(&analyzer, &file, a, Some(&handle), None)
+                    .is_some()
+            );
+        });
+        // Replace the query's local batch: the imported entry and its strong
+        // receipt reference drop, but this capture's tracker record stays.
+        let (replacement, replacement_reads) = query.capture_entry(&analyzer, |_| outcome.clone());
+        let replacement_reads = replacement_reads.expect("an admitted fill retains a receipt");
+        query.retain_selected_batch(
+            &file,
+            &[b],
+            vec![replacement],
+            None,
+            replacement_reads,
+            None,
+        );
+        // Evict the shared publication as memory pressure would.
+        shared._evictor.evict();
+        assert_eq!(shared.prefetches.lock().unwrap().capacity(), 0);
+        assert_eq!(
+            shared.memory_budget.local_live_bytes(),
+            0,
+            "the charge dies with the last strong owner"
+        );
+        assert_eq!(
+            Arc::strong_count(&reads),
+            1,
+            "only this test holds the receipt strongly"
+        );
+        let tracked = query
+            .replayed_captures
+            .iter()
+            .flat_map(|(_, receipts)| receipts.values())
+            .find(|tracked| std::sync::Weak::ptr_eq(&tracked.reads, &Arc::downgrade(&reads)))
+            .expect("the tracker recorded the batch receipt")
+            .reads
+            .clone();
+        assert_eq!(tracked.strong_count(), 1);
+        drop(reads);
+        assert_eq!(tracked.strong_count(), 0);
+        assert!(
+            tracked.upgrade().is_none(),
+            "the receipt payload drops with its last owner, not with the tracker"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16206: an assembled selected batch replayed only its first site's receipt"
+    )]
+    fn assembled_batch_replays_every_sites_own_receipt() {
+        use crate::analyzer::ReadKey;
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::usages::get_definition::DefinitionResolution;
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer};
+
+        let analyzer = MultiAnalyzer::default();
+        let file = ProjectFile::new(std::env::temp_dir(), "assembled.rs");
+        let range = |start_byte| Range {
+            start_byte,
+            end_byte: start_byte + 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let (a, b) = (range(1), range(2));
+        let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+            DefinitionLookupOutcome {
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                status: DefinitionLookupStatus::NotFound,
+                modeled_definitions: Vec::new(),
+                reference: None,
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            },
+        ));
+        let key = |site: &str| ReadKey::PathAbsent {
+            language: Language::Rust,
+            rel_path: format!("{site}.rs").into(),
+        };
+        let gap = |site: &str| {
+            crate::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
+                format!("{site} site gap").into(),
+            )
+        };
+        let mut cache = CallBindingCache::default();
+        let (value_a, reads_a) = cache.capture_entry(&analyzer, |_| {
+            analyzer.record_read(key("first"));
+            analyzer.record_query_incomplete(gap("first"));
+            outcome.clone()
+        });
+        let reads_a = reads_a.expect("an admitted fill retains a receipt");
+        let (value_b, reads_b) = cache.capture_entry(&analyzer, |_| {
+            analyzer.record_read(key("second"));
+            analyzer.record_query_incomplete(gap("second"));
+            outcome.clone()
+        });
+        let reads_b = reads_b.expect("an admitted fill retains a receipt");
+        let site_entry = |value, reads| CallTargetEntry {
+            target: RequestMemoEntry {
+                value: Arc::new(value),
+                reads,
+            },
+            preparation: None,
+            selected_batch: None,
+            charge: None,
+        };
+        cache
+            .call_targets
+            .insert((file.clone(), a), site_entry(value_a, Arc::clone(&reads_a)));
+        cache
+            .call_targets
+            .insert((file.clone(), b), site_entry(value_b, Arc::clone(&reads_b)));
+        // The binding prefetch assembles the complete set from earlier scalar
+        // lookups; the two members keep different receipts.
+        cache.assemble_selected_batch(
+            &file,
+            &[a, b],
+            [
+                (a, cache.call_targets[&(file.clone(), a)].clone()),
+                (b, cache.call_targets[&(file.clone(), b)].clone()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(
+            cache.selected_call_batch(&file, &[a, b]).as_deref(),
+            Some(&[a, b][..])
+        );
+
+        let _scope = AnalyzerQueryScope::for_advisory_read(&analyzer);
+        let (_, expected) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            reads_a.replay(&analyzer);
+            reads_b.replay(&analyzer);
+        });
+        let (_, actual) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            assert!(cache.replay_selected_batch(&analyzer, &file, &[a, b], None));
+        });
+        let mut expected_keys = expected.captured_keys();
+        expected_keys.sort();
+        let mut actual_keys = actual.captured_keys();
+        actual_keys.sort();
+        assert_eq!(
+            actual_keys, expected_keys,
+            "every assembled site's keys reach the capture"
+        );
+        assert_eq!(actual.incomplete_reasons(), expected.incomplete_reasons());
+        assert_eq!(actual.digest(), expected.digest());
+        assert!(actual.incomplete_reasons().contains(&gap("first")));
+        assert!(actual.incomplete_reasons().contains(&gap("second")));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16479: a filtered callee's batch receipt leaked into a narrowed binding lookup"
+    )]
+    fn filtered_shape_sites_never_import_the_dropped_callees_receipt() {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::usages::get_definition::DefinitionResolution;
+        use crate::analyzer::{AnalyzerConfig, ReadKey, TestProject, WorkspaceAnalyzer};
+
+        let root = tempfile::tempdir().expect("temporary workspace");
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(TestProject::new(root.path().to_path_buf(), Language::None)),
+            AnalyzerConfig::default(),
+        )
+        .expect("workspace");
+        let analyzer = workspace.analyzer();
+        let file = ProjectFile::new(root.path(), "filtered");
+        let range = |start_byte| Range {
+            start_byte,
+            end_byte: start_byte + 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let (a, b) = (range(1), range(2));
+        let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+            DefinitionLookupOutcome {
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                status: DefinitionLookupStatus::NotFound,
+                modeled_definitions: Vec::new(),
+                reference: None,
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            },
+        ));
+        let dropped_read = ReadKey::PathAbsent {
+            language: Language::None,
+            rel_path: "dropped.py".into(),
+        };
+        let dropped_gap =
+            crate::analyzer::QueryReadIncomplete::SemanticEvidenceGap("dropped callee gap".into());
+        let (value, reads) = {
+            let mut fill = CallBindingCache::default();
+            fill.capture_entry(analyzer, |_| {
+                analyzer.record_read(dropped_read.clone());
+                analyzer.record_query_incomplete(dropped_gap.clone());
+                outcome.clone()
+            })
+        };
+        let reads = reads.expect("an admitted fill retains a receipt");
+        // One shape prefetch batch resolves both callees and shares its receipt
+        // (including the dropped callee's read and gap) across them.
+        let mut cache = CallBindingCache::default();
+        cache.retain_selected_batch(
+            &file,
+            &[a, b],
+            vec![outcome.clone(), value],
+            None,
+            Arc::clone(&reads),
+            None,
+        );
+        let (_, shape) = QueryReadReceipt::capture_deferred(analyzer, || {
+            let handle = cache
+                .selected_call_batch(&file, &[a, b])
+                .expect("shape batch");
+            for range in [a, b] {
+                assert!(
+                    cache
+                        .resolved_selected_call_target(analyzer, &file, range, Some(&handle), None,)
+                        .is_some()
+                );
+            }
+        });
+        assert!(shape.captured_keys().contains(&dropped_read));
+        assert!(shape.incomplete_reasons().contains(&dropped_gap));
+
+        // A filter drops b. The narrowed prefetch must never relabel the
+        // multi-site batch receipt as the survivor's singleton receipt.
+        let (_, narrowed) = QueryReadReceipt::capture_deferred(analyzer, || {
+            cache
+                .prefetch_missing_selected_call_targets(&workspace, [(file.clone(), a)], None)
+                .expect("prefetch");
+        });
+        assert!(
+            cache.selected_call_batch(&file, &[a]).is_none(),
+            "a multi-site batch receipt is never relabelled as a singleton"
+        );
+        assert!(
+            !narrowed.captured_keys().contains(&dropped_read),
+            "the narrowed prefetch imports no dropped callee reads"
+        );
+        assert!(
+            !narrowed.incomplete_reasons().contains(&dropped_gap),
+            "the narrowed prefetch imports no dropped callee gaps"
+        );
+
+        // A different capture resolving the surviving site records nothing of
+        // the dropped callee's receipt either.
+        let (_, lookup) = QueryReadReceipt::capture_deferred(analyzer, || {
+            let _ = cache.resolved_selected_call_target(analyzer, &file, a, None, None);
+        });
+        assert!(!lookup.captured_keys().contains(&dropped_read));
+        assert!(!lookup.incomplete_reasons().contains(&dropped_gap));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16206: importers deep-copied a shared call-target outcome instead of sharing it"
+    )]
+    fn importers_share_one_published_outcome_payload() {
+        use crate::analyzer::MultiAnalyzer;
+        use crate::analyzer::usages::get_definition::DefinitionResolution;
+
+        let (shared, _prefetches) = test_shared_call_target_cache(16 * 1024 * 1024);
+        let file = ProjectFile::new(std::env::temp_dir(), "shared_payload.rs");
+        let range = |start_byte| Range {
+            start_byte,
+            end_byte: start_byte + 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let (a, b) = (range(1), range(2));
+        let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+            DefinitionLookupOutcome {
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                status: DefinitionLookupStatus::NotFound,
+                modeled_definitions: Vec::new(),
+                reference: None,
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            },
+        ));
+        let analyzer = MultiAnalyzer::default();
+        let mut fill = CallBindingCache::default();
+        let (value_a, reads) = fill.capture_entry(&analyzer, |_| outcome.clone());
+        let reads = reads.expect("an admitted fill retains a receipt");
+        let value_b = value_a.clone();
+        let selected: Arc<[Range]> = Arc::from([a, b].as_slice());
+        let entry = |value, reads| CallTargetEntry {
+            target: RequestMemoEntry {
+                value: Arc::new(value),
+                reads,
+            },
+            preparation: None,
+            selected_batch: Some(Arc::clone(&selected)),
+            charge: None,
+        };
+        let entry_a = entry(value_a, Arc::clone(&reads));
+        let entry_b = entry(value_b, Arc::clone(&reads));
+        assert!(
+            shared
+                .insert_batch(&file, &[a, b], &[(a, &entry_a), (b, &entry_b)])
+                .is_some()
+        );
+        let charged = shared.memory_budget.local_live_bytes();
+        assert!(charged > 0);
+
+        let mut first =
+            CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+        let mut second =
+            CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+        assert!(first.replay_selected_batch(&analyzer, &file, &[a, b], None));
+        assert!(second.replay_selected_batch(&analyzer, &file, &[a, b], None));
+        let published = shared.get_batch(&file, &[a, b]).expect("published batch");
+        let published_a = Arc::clone(&published[0].1.target.value);
+        drop(published);
+        let first_a = Arc::clone(&first.selected_call_targets[&(file.clone(), a)].target.value);
+        let second_a = Arc::clone(
+            &second.selected_call_targets[&(file.clone(), a)]
+                .target
+                .value,
+        );
+        assert!(
+            Arc::ptr_eq(&first_a, &second_a),
+            "two importers share the published outcome payload"
+        );
+        assert!(
+            Arc::ptr_eq(&first_a, &published_a),
+            "importers share the publisher's payload, not a deep copy"
+        );
+
+        // One publication charge covers that one payload and stays alive until
+        // the last importer drops.
+        shared._evictor.evict();
+        assert_eq!(shared.prefetches.lock().unwrap().capacity(), 0);
+        assert_eq!(shared.memory_budget.local_live_bytes(), charged);
+        drop(first);
+        assert_eq!(shared.memory_budget.local_live_bytes(), charged);
+        drop(second);
+        assert_eq!(shared.memory_budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16479: joining a prefetched set scanned and copied earlier sites quadratically"
+    )]
+    fn batch_assembly_costs_one_step_per_range() {
+        use crate::analyzer::usages::get_definition::DefinitionResolution;
+        use crate::analyzer::{AnalyzerConfig, TestProject, WorkspaceAnalyzer};
+
+        let root = tempfile::tempdir().expect("temporary workspace");
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(TestProject::new(root.path().to_path_buf(), Language::None)),
+            AnalyzerConfig::default(),
+        )
+        .expect("workspace");
+        let analyzer = workspace.analyzer();
+        let file = ProjectFile::new(root.path(), "assembly");
+        let range = |start_byte| Range {
+            start_byte,
+            end_byte: start_byte + 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let ranges = [range(1), range(2), range(3), range(4)];
+        let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+            DefinitionLookupOutcome {
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                status: DefinitionLookupStatus::NotFound,
+                modeled_definitions: Vec::new(),
+                reference: None,
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            },
+        ));
+        let candidates = || {
+            ranges
+                .iter()
+                .map(|range| (file.clone(), *range))
+                .collect::<Vec<_>>()
+        };
+
+        // A prefetch that already retained exactly this set skips the join
+        // before copying anything.
+        let mut complete = CallBindingCache::default();
+        let (value, reads) = complete.capture_entry(analyzer, |_| outcome.clone());
+        let reads = reads.expect("an admitted fill retains a receipt");
+        let selected: Arc<[Range]> = Arc::from(ranges.as_slice());
+        complete.retain_selected_batch(
+            &file,
+            &ranges,
+            vec![value; ranges.len()],
+            None,
+            reads,
+            None,
+        );
+        assert_eq!(selected.as_ref(), ranges.as_slice());
+        reset_assembly_range_steps_for_test();
+        complete
+            .prefetch_missing_selected_call_targets(&workspace, candidates(), None)
+            .expect("prefetch");
+        assert_eq!(
+            assembly_range_steps_for_test(),
+            0,
+            "a complete set skips the join entirely"
+        );
+
+        // A mixed set joins earlier per-site entries with the remainder by
+        // key: one step per range, never a scan over a growing vector.
+        let mut mixed = CallBindingCache::default();
+        for range in &ranges[..2] {
+            let (value, reads) = mixed.capture_entry(analyzer, |_| outcome.clone());
+            let reads = reads.expect("an admitted fill retains a receipt");
+            mixed.call_targets.insert(
+                (file.clone(), *range),
+                CallTargetEntry {
+                    target: RequestMemoEntry {
+                        value: Arc::new(value),
+                        reads,
+                    },
+                    preparation: None,
+                    selected_batch: None,
+                    charge: None,
+                },
+            );
+        }
+        reset_assembly_range_steps_for_test();
+        mixed
+            .prefetch_missing_selected_call_targets(&workspace, candidates(), None)
+            .expect("prefetch");
+        assert_eq!(
+            assembly_range_steps_for_test(),
+            ranges.len(),
+            "one keyed step per range"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "c40ec6841284: imported call-target receipts released their optional charge on shared eviction"
+    )]
+    fn imported_call_target_receipts_stay_charged_until_the_last_consumer_drops() {
+        use crate::analyzer::usages::get_definition::DefinitionResolution;
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer};
+
+        let (shared, _prefetches) = test_shared_call_target_cache(16 * 1024 * 1024);
+        let file = ProjectFile::new(std::env::temp_dir(), "charged.rs");
+        let range = |start_byte| Range {
+            start_byte,
+            end_byte: start_byte + 1,
+            start_line: 0,
+            end_line: 0,
+        };
+        let (a, b, c) = (range(1), range(2), range(3));
+        let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+            DefinitionLookupOutcome {
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                status: DefinitionLookupStatus::NotFound,
+                modeled_definitions: Vec::new(),
+                reference: None,
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            },
+        ));
+        let analyzer = MultiAnalyzer::default();
+        let mut fill = CallBindingCache::default();
+        let (value, reads) = fill.capture_entry(&analyzer, |_| outcome.clone());
+        let reads = reads.expect("an admitted fill retains a receipt");
+        let selected: Arc<[Range]> = Arc::from([a, b].as_slice());
+        let entry = CallTargetEntry {
+            target: RequestMemoEntry {
+                value: Arc::new(value),
+                reads: Arc::clone(&reads),
+            },
+            preparation: None,
+            selected_batch: Some(Arc::clone(&selected)),
+            charge: None,
+        };
+        assert!(
+            shared
+                .insert_batch(&file, &[a, b], &[(a, &entry), (b, &entry)])
+                .is_some(),
+            "the batch is admitted"
+        );
+        let (value, reads) = fill.capture_entry(&analyzer, |_| outcome.clone());
+        let reads = reads.expect("an admitted fill retains a receipt");
+        let site = CallTargetEntry {
+            target: RequestMemoEntry {
+                value: Arc::new(value),
+                reads,
+            },
+            preparation: None,
+            selected_batch: None,
+            charge: None,
+        };
+        assert!(
+            shared.insert_site(&file, c, site).is_some(),
+            "the site is admitted"
+        );
+        let charged = shared.memory_budget.local_live_bytes();
+        assert!(charged > 0, "publication charges the optional budget");
+
+        let _scope = AnalyzerQueryScope::for_advisory_read(&analyzer);
+        let mut query =
+            CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+        assert!(query.replay_selected_batch(&analyzer, &file, &[a, b], None));
+        assert!(query.selected_call_targets.contains_key(&(file.clone(), a)));
+        query.load_shared_scalar_call_target(&analyzer, &file, c, None);
+        assert!(query.call_targets.contains_key(&(file.clone(), c)));
+        drop(_scope);
+
+        // Eviction drops only the shared map's references. The query still
+        // holds the imported receipts and ranges, so their charge survives.
+        shared._evictor.evict();
+        assert_eq!(shared.prefetches.lock().unwrap().capacity(), 0);
+        assert_eq!(
+            shared.memory_budget.local_live_bytes(),
+            charged,
+            "imported receipts stay charged after shared eviction"
+        );
+        drop(query);
+        assert_eq!(
+            shared.memory_budget.local_live_bytes(),
+            0,
+            "the last consumer releases the charge"
+        );
+    }
+
+    #[test]
     fn split_prefetch_refuses_a_merged_only_cache_hit() {
         use crate::analyzer::{AnalyzerConfig, TestProject, WorkspaceAnalyzer};
         let root = tempfile::tempdir().expect("temporary workspace");
@@ -8484,7 +13378,7 @@ mod tests {
         )
         .expect("workspace");
         let mut cache = CallBindingCache::default();
-        cache.call_targets.insert((file.clone(), range), CallTargetLookupOutcome::from_resolution(
+        let (value, reads) = cache.capture_entry(workspace.analyzer(), |_| CallTargetLookupOutcome::from_resolution(
             crate::analyzer::usages::get_definition::DefinitionResolution::from(DefinitionLookupOutcome {
                 selected_sites: Vec::new(),
                 inventory_evidence: None,
@@ -8493,6 +13387,18 @@ mod tests {
                 modeled_definitions: Vec::new(), reference: None, definitions: Vec::new(), lexical_definition: None, diagnostics: Vec::new(),
             })
         ));
+        cache.call_targets.insert(
+            (file.clone(), range),
+            CallTargetEntry {
+                target: RequestMemoEntry {
+                    value: Arc::new(value),
+                    reads: reads.expect("test entry is admitted"),
+                },
+                preparation: None,
+                selected_batch: None,
+                charge: None,
+            },
+        );
         assert!(
             cache
                 .prefetch_selected_call_targets_with_receipts(&workspace, [(file, range)], None)
@@ -8516,10 +13422,14 @@ mod tests {
                 .collect(),
             unproven_total_by_overload: [(target.clone(), 1)].into_iter().collect(),
             diagnostics: vec![crate::analyzer::usages::UsageAnalysisDiagnostic {
+                callsite_cap: None,
                 fq_name: target.fq_name().to_string(),
                 strategy: "native".to_string(),
                 reason_kind: "unsupported_reference".to_string(),
                 reason: "Another call cannot be resolved".to_string(),
+                execution_cause: Some(
+                    brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Provider,
+                ),
             }],
         };
         let (hits, truncated, diagnostics) = call_hits(result, &target);
@@ -8566,6 +13476,7 @@ mod tests {
                         receiver_preparation: None,
                         receiver_owner_relation:
                             crate::analyzer::semantic::ReceiverOwnerRelation::Unknown,
+                        declared_receiver: None,
                         field_anchor: None,
                     },
                 ]
@@ -8590,6 +13501,8 @@ mod tests {
             dispatch_extensibility: None,
             exact_external_call: None,
             external_callee_identity: None,
+            selection_callable: false,
+            binding_external_call: None,
             structure_unavailable: false,
             unproven_link_unit: false,
             truncated: false,
@@ -8637,6 +13550,8 @@ mod tests {
             dispatch_extensibility: None,
             exact_external_call: None,
             external_callee_identity: None,
+            selection_callable: false,
+            binding_external_call: None,
             structure_unavailable,
             unproven_link_unit: false,
             truncated,
@@ -8697,6 +13612,328 @@ mod tests {
                     DefinitionLookupStatus::Ambiguous
                 )),
             "{truncated:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16000: guarded paths crossed diverging calls and proved held values from unreachable uses"
+    )]
+    fn dispatch_keeps_the_typed_cause_of_an_incomplete_resolution() {
+        use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
+        use crate::analyzer::usages::get_definition::{
+            DefinitionLookupEvidence, DefinitionLookupReason,
+        };
+        use brokk_bifrost_store_api::resolution::{
+            ResolutionCompletion, ResolutionIncompleteReason as Native, SemanticId,
+        };
+        let semantic = SemanticId::for_test("budgeted origin");
+        let cause_of = |status, evidence| {
+            let mut lookup = CallDispatchLookup::default();
+            apply_dispatch_outcome(
+                &mut lookup,
+                DefinitionLookupOutcome {
+                    selected_sites: Vec::new(),
+                    inventory_evidence: None,
+                    incomplete_evidence: evidence,
+                    modeled_definitions: Vec::new(),
+                    status,
+                    reference: None,
+                    definitions: Vec::new(),
+                    lexical_definition: None,
+                    diagnostics: Vec::new(),
+                },
+                2,
+                Language::Rust,
+            );
+            lookup.incomplete_cause
+        };
+        let native = |reason| {
+            Some(DefinitionLookupEvidence {
+                completion: ResolutionCompletion::incomplete([reason]),
+                reasons: Vec::new(),
+                snapshot_stops: Vec::new(),
+                frozen_reasons: Vec::new(),
+            })
+        };
+        let executed = |cause| {
+            Some(DefinitionLookupEvidence {
+                completion: ResolutionCompletion::Complete,
+                reasons: vec![DefinitionLookupReason::Execution(cause)],
+                snapshot_stops: Vec::new(),
+                frozen_reasons: Vec::new(),
+            })
+        };
+        let incomplete = DefinitionLookupStatus::Incomplete;
+        // Native receiver and time budgets, and the budget cause the imported
+        // callee expansion records, are budget exhaustion.
+        assert_eq!(
+            cause_of(
+                incomplete,
+                native(Native::ReceiverBudgetExhausted(semantic))
+            ),
+            Some(Cause::Budget)
+        );
+        assert_eq!(
+            cause_of(incomplete, native(Native::TimeBudgetExceeded(semantic))),
+            Some(Cause::Budget)
+        );
+        assert_eq!(
+            cause_of(incomplete, executed(Cause::Budget)),
+            Some(Cause::Budget)
+        );
+        assert_eq!(
+            cause_of(incomplete, native(Native::Cancelled)),
+            Some(Cause::Cancelled)
+        );
+        // Unclassified native gaps and missing evidence fail closed to Provider.
+        assert_eq!(
+            cause_of(incomplete, native(Native::UnsupportedSemantic(semantic))),
+            Some(Cause::Provider)
+        );
+        assert_eq!(cause_of(incomplete, None), Some(Cause::Provider));
+        assert_eq!(
+            cause_of(DefinitionLookupStatus::Unavailable, None),
+            Some(Cause::Provider)
+        );
+        assert_eq!(cause_of(DefinitionLookupStatus::Resolved, None), None);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17939: dispatch must retain operational stops without reclassifying deterministic limits"
+    )]
+    fn dispatch_stop_cause_distinguishes_operational_and_content() {
+        use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
+        use crate::analyzer::usages::get_definition::{
+            DefinitionLookupEvidence, DefinitionLookupReason,
+        };
+        use brokk_bifrost_store_api::resolution::{
+            ResolutionCompletion, ResolutionIncompleteReason as Native, SemanticId,
+        };
+        let cause_of = |status, evidence| {
+            let mut lookup = CallDispatchLookup::default();
+            apply_dispatch_outcome(
+                &mut lookup,
+                DefinitionLookupOutcome {
+                    selected_sites: Vec::new(),
+                    inventory_evidence: None,
+                    incomplete_evidence: evidence,
+                    modeled_definitions: Vec::new(),
+                    status,
+                    reference: None,
+                    definitions: Vec::new(),
+                    lexical_definition: None,
+                    diagnostics: Vec::new(),
+                },
+                2,
+                Language::Rust,
+            );
+            lookup.dispatch_execution_cause
+        };
+        let evidence = |reasons, completion| {
+            Some(DefinitionLookupEvidence {
+                completion,
+                reasons,
+                snapshot_stops: Vec::new(),
+                frozen_reasons: Vec::new(),
+            })
+        };
+        let incomplete = DefinitionLookupStatus::Incomplete;
+        assert_eq!(
+            cause_of(
+                DefinitionLookupStatus::Cancelled,
+                evidence(
+                    vec![DefinitionLookupReason::Execution(Cause::Cancelled)],
+                    ResolutionCompletion::Complete
+                )
+            ),
+            Some(Cause::Cancelled)
+        );
+        assert_eq!(cause_of(incomplete, None), None);
+        assert_eq!(
+            cause_of(
+                incomplete,
+                evidence(Vec::new(), ResolutionCompletion::Complete)
+            ),
+            None
+        );
+        assert_eq!(
+            cause_of(DefinitionLookupStatus::Unavailable, None),
+            Some(Cause::Provider)
+        );
+        assert_eq!(
+            cause_of(
+                DefinitionLookupStatus::ExceededBudget(
+                    brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit::TotalWork
+                ),
+                None
+            ),
+            Some(Cause::Budget)
+        );
+        assert_eq!(
+            cause_of(
+                incomplete,
+                evidence(
+                    vec![DefinitionLookupReason::ConsultedImportGap],
+                    ResolutionCompletion::Complete
+                )
+            ),
+            None
+        );
+        assert_eq!(
+            cause_of(
+                incomplete,
+                evidence(
+                    vec![DefinitionLookupReason::Execution(Cause::Provider)],
+                    ResolutionCompletion::Complete
+                )
+            ),
+            Some(Cause::Provider)
+        );
+        assert_eq!(
+            cause_of(
+                incomplete,
+                evidence(
+                    vec![
+                        DefinitionLookupReason::ConsultedImportGap,
+                        DefinitionLookupReason::Execution(Cause::Budget)
+                    ],
+                    ResolutionCompletion::Complete
+                )
+            ),
+            Some(Cause::Budget)
+        );
+        let semantic = SemanticId::for_test("dispatch stop");
+        assert_eq!(
+            cause_of(
+                incomplete,
+                evidence(
+                    Vec::new(),
+                    ResolutionCompletion::incomplete([Native::UnsupportedSemantic(semantic)])
+                )
+            ),
+            Some(Cause::Provider)
+        );
+        assert_eq!(
+            cause_of(
+                incomplete,
+                evidence(
+                    Vec::new(),
+                    ResolutionCompletion::incomplete([Native::ReceiverBudgetExhausted(semantic)])
+                )
+            ),
+            Some(Cause::Budget)
+        );
+        assert_eq!(
+            cause_of(
+                incomplete,
+                evidence(
+                    Vec::new(),
+                    ResolutionCompletion::incomplete([Native::CyclicPrefixDependency(semantic)])
+                )
+            ),
+            Some(Cause::Provider)
+        );
+        assert_eq!(
+            cause_of(
+                incomplete,
+                evidence(
+                    Vec::new(),
+                    ResolutionCompletion::incomplete([Native::Unclassified(semantic)])
+                )
+            ),
+            Some(Cause::Provider)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#18729: unaudited semantic stops made dispatch reusable")]
+    fn dispatch_uncertified_semantic_stops_are_not_reusable() {
+        use crate::analyzer::i_analyzer::QueryReadIncomplete;
+        use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
+        use crate::analyzer::usages::get_definition::{
+            DefinitionLookupEvidence, DefinitionLookupReason,
+        };
+        use brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop;
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
+        use brokk_bifrost_core::analyzer::structural::resolution::ResolutionGapOrigin;
+        use brokk_bifrost_store_api::resolution::{
+            FrozenLabel, FrozenReason, ResolutionCompletion, ResolutionIncompleteReason as Native,
+            SemanticId, SemanticLabel,
+        };
+        let semantic = SemanticId::for_test("unaudited budget producer");
+        let assemble = |evidence: DefinitionLookupEvidence| {
+            let strict = evidence.execution_cause();
+            let mut lookup = CallDispatchLookup::default();
+            apply_dispatch_outcome(
+                &mut lookup,
+                DefinitionLookupOutcome {
+                    selected_sites: Vec::new(),
+                    inventory_evidence: None,
+                    incomplete_evidence: Some(evidence),
+                    modeled_definitions: Vec::new(),
+                    status: DefinitionLookupStatus::Incomplete,
+                    reference: None,
+                    definitions: Vec::new(),
+                    lexical_definition: None,
+                    diagnostics: Vec::new(),
+                },
+                2,
+                Language::Python,
+            );
+            (lookup.dispatch_execution_cause, strict)
+        };
+        assert_eq!(
+            assemble(DefinitionLookupEvidence {
+                completion: ResolutionCompletion::incomplete([Native::UnsupportedSemantic(
+                    semantic
+                )]),
+                reasons: Vec::new(),
+                snapshot_stops: Vec::new(),
+                frozen_reasons: vec![FrozenReason {
+                    semantic,
+                    label: SemanticLabel::Unlisted
+                }],
+            }),
+            (Some(Cause::Provider), Some(Cause::Provider))
+        );
+        assert_eq!(
+            assemble(DefinitionLookupEvidence {
+                completion: ResolutionCompletion::incomplete([Native::UnsupportedSemantic(
+                    semantic
+                )]),
+                reasons: Vec::new(),
+                snapshot_stops: Vec::new(),
+                frozen_reasons: vec![FrozenReason {
+                    semantic,
+                    label: SemanticLabel::Frozen(FrozenLabel::ReceiverStepCycle)
+                }],
+            }),
+            (None, Some(Cause::Provider))
+        );
+        assert_eq!(
+            assemble(DefinitionLookupEvidence {
+                completion: ResolutionCompletion::incomplete([
+                    Native::UnsupportedSemantic(semantic),
+                    Native::StoredGap {
+                        semantic: SemanticId::for_test("literal"),
+                        origin: ResolutionGapOrigin::Extracted(
+                            ResolutionGapKind::UnsupportedLiteralReceiver
+                        )
+                    },
+                ]),
+                reasons: vec![DefinitionLookupReason::QueryRead {
+                    semantic,
+                    cause: QueryReadIncomplete::ProofStopped {
+                        stop: ProofStop::Content("depth_limit"),
+                        scope: QueryReadIncomplete::GLOBAL_STOP,
+                    }
+                }],
+                snapshot_stops: Vec::new(),
+                frozen_reasons: Vec::new(),
+            }),
+            (None, None)
         );
     }
 
@@ -9005,3 +14242,71 @@ mod tests {
 #[doc(hidden)]
 #[path = "owner_memo_tests.rs"]
 pub mod owner_memo_tests;
+
+#[cfg(test)]
+mod rust_entitlement_tests {
+    use super::super::get_definition::RustClosedWorld;
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#15892: external proof wins mixed diagnostics; absent proof refuses")]
+    fn boundary_class_table() {
+        use RustClosedWorld::*;
+        for entitlement in [
+            NotAReference,
+            Adjudicated,
+            InactiveSelection,
+            SelectionComplete,
+            ProvedExternalBoundary,
+            ModelBackedExternal,
+            ExactExternalCallable,
+            UnsupportedSurface,
+        ] {
+            let expected = match entitlement {
+                ProvedExternalBoundary | ModelBackedExternal | ExactExternalCallable => {
+                    RustBoundaryClass::External
+                }
+                UnsupportedSurface | InactiveSelection => RustBoundaryClass::UnknownTarget,
+                NotAReference | Adjudicated | SelectionComplete => RustBoundaryClass::Neutral,
+            };
+            assert_eq!(rust_boundary_class(&[entitlement]), expected);
+            let kind = match entitlement {
+                NotAReference => "rust_non_reference_syntax",
+                Adjudicated => "macro_matcher_failed",
+                InactiveSelection => "InactiveCfgPlacement",
+                SelectionComplete => "no_indexed_definition",
+                ProvedExternalBoundary => "unindexed_import_boundary",
+                ModelBackedExternal => "rust_model_backed_external_callable",
+                ExactExternalCallable => "rust_exact_external_callable",
+                UnsupportedSurface => "unsupported_generated_surface_boundary",
+            };
+            let mut outcome = super::super::get_definition::boundary_unchecked(
+                "test".into(),
+                super::super::get_definition::UnindexedClaim::external_boundary(
+                    "dep",
+                    super::super::get_definition::ClaimSubjectRole::Any,
+                ),
+            );
+            outcome.diagnostics[0].kind = kind.into();
+            let mut lookup = CallDispatchLookup::default();
+            apply_dispatch_outcome(&mut lookup, outcome, 10, Language::Rust);
+            assert_eq!(
+                lookup
+                    .boundaries
+                    .iter()
+                    .any(|b| matches!(b, CallDispatchBoundaryKind::External { .. })),
+                expected == RustBoundaryClass::External
+            );
+        }
+        assert_eq!(rust_boundary_class(&[]), RustBoundaryClass::Neutral);
+        assert_eq!(
+            rust_boundary_class(&[ProvedExternalBoundary, UnsupportedSurface]),
+            RustBoundaryClass::External
+        );
+        assert_eq!(
+            rust_boundary_class(&[UnsupportedSurface, ProvedExternalBoundary]),
+            RustBoundaryClass::External
+        );
+    }
+}

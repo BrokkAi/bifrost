@@ -343,8 +343,11 @@ pub fn materialization_for_file(
         match provider.structural_syntax_limited(file, 1_048_576, None) {
             StructuralSyntaxLimitedOutcome::Available(syntax) => {
                 let prepared = syntax.prepared();
-                if let Some(source_exports) =
-                    spec.source_export_facts(prepared.tree().root_node(), prepared.source())
+                // This entry point has no cancellation token or step budget.
+                if let Some((Some(source_exports), _)) =
+                    spec.source_exports(prepared.tree().root_node(), prepared.source(), &mut || {
+                        true
+                    })
                 {
                     exports.extend(source_exports.exports.into_iter().map(|export| ExportRow {
                         file: file.clone(),
@@ -376,6 +379,7 @@ pub fn materialization_for_file(
                 }
             }
             StructuralSyntaxLimitedOutcome::Exceeded { .. }
+            | StructuralSyntaxLimitedOutcome::Stopped(_)
             | StructuralSyntaxLimitedOutcome::Cancelled
             | StructuralSyntaxLimitedOutcome::Unavailable => super::note_once(
                 &mut reasons,

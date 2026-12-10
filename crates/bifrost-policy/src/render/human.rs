@@ -1,7 +1,8 @@
 //! Deterministic, terminal-safe human policy-report rendering.
 
-use std::fmt;
 use std::io::{self, Write};
+
+use brokk_bifrost_policy_api::escape_terminal_text;
 
 use crate::display_path::TaintDisplayPath;
 use crate::{PolicyDiffReview, PolicyIncrementalReview, PolicyRunScope, PolicyRunScopeKind};
@@ -30,10 +31,7 @@ use super::super::{
     TaintSourceEvidence, TypestateViolationEvidence,
 };
 
-use super::{
-    BoundedWriter, PolicyRenderError, ensure_supported_schema, map_io_error,
-    should_escape_text_character,
-};
+use super::{BoundedWriter, PolicyRenderError, ensure_supported_schema, map_io_error};
 
 #[cfg(test)]
 mod human_run_summary_tests;
@@ -259,7 +257,7 @@ fn report_analysis_complete(report: &PolicyReportDocument) -> bool {
         && report
             .runs()
             .iter()
-            .all(|run| run.completion().is_exhaustive() && !run.diagnostics_truncated())
+            .all(|run| run.completion().is_exhaustive())
         && report.diagnostics().is_empty()
         && !report.diagnostics_truncated()
 }
@@ -328,6 +326,18 @@ fn write_verbose_dependency_models<W: Write>(
             )
             .map_err(map_io_error)?;
         }
+        if !decision.summary_matches_complete() {
+            writeln!(
+                output,
+                "    Summary matches incomplete: {}.",
+                escape_terminal_text(
+                    decision
+                        .summary_matches_incomplete_reason()
+                        .unwrap_or("read_incomplete")
+                ),
+            )
+            .map_err(map_io_error)?;
+        }
         if decision.summary_matches_truncated() {
             writeln!(output, "    Summary matches truncated.").map_err(map_io_error)?;
         }
@@ -381,7 +391,7 @@ fn write_concise_report<W: Write>(
         }) {
             writeln!(
                 output,
-                "  Selected-roots coverage: zero findings applies only to the reported positive seed files, not unselected roots."
+                "  Selected-roots coverage: findings are reported by primary location in the selected files."
             )
             .map_err(map_io_error)?;
         }
@@ -561,9 +571,13 @@ fn write_concise_report<W: Write>(
                 "    ",
                 diagnostic.omitted_related_locations_lower_bound(),
             )?;
-            if diagnostic.family_count() > 1 {
-                writeln!(output, "    Occurrences: {}", diagnostic.family_count())
-                    .map_err(map_io_error)?;
+            if diagnostic.rendered_family_count() > 1 {
+                writeln!(
+                    output,
+                    "    Occurrences: {}",
+                    diagnostic.rendered_family_count()
+                )
+                .map_err(map_io_error)?;
             }
             if let Some(primary) = diagnostic.primary() {
                 write!(output, "    Location: ").map_err(map_io_error)?;
@@ -599,6 +613,7 @@ fn write_concise_report<W: Write>(
                 write_run_scope(output, scope)?;
             }
             writeln!(output).map_err(map_io_error)?;
+            write_gap_sites(output, run.completion())?;
         }
         if run.diagnostics_truncated() {
             warning_count = warning_count.saturating_add(1);
@@ -677,6 +692,19 @@ fn write_concise_report<W: Write>(
             },
         )
         .map_err(map_io_error)?;
+        let incomplete_evidence = review
+            .decisions()
+            .iter()
+            .filter(|decision| !decision.summary_matches_complete())
+            .count();
+        if incomplete_evidence > 0 {
+            writeln!(
+                output,
+                "  Summary evidence incomplete for {incomplete_evidence} pack{}; its match counts are withheld.",
+                plural_suffix(incomplete_evidence),
+            )
+            .map_err(map_io_error)?;
+        }
         if !review.decisions().is_empty() || review.decisions_truncated() {
             writeln!(output, "  Details: --verbose or --format json").map_err(map_io_error)?;
         }
@@ -1910,6 +1938,10 @@ fn write_endpoint_binding<W: Write>(
         PolicyEndpointBinding::ArgumentName { name } => {
             write!(output, "argument {}", escape_terminal_text(name))
         }
+        PolicyEndpointBinding::FieldOf { base, name } => {
+            write!(output, "field {} of ", escape_terminal_text(name)).map_err(map_io_error)?;
+            return write_endpoint_binding(output, base);
+        }
     }
     .map_err(map_io_error)
 }
@@ -2237,6 +2269,7 @@ fn write_cvss_variant_detail<W: Write>(
             components,
             metrics,
             provenance,
+            ..
         } => {
             writeln!(
                 output,
@@ -2269,6 +2302,7 @@ fn write_cvss_variant_detail<W: Write>(
             missing_base_metrics,
             reasons,
             provenance,
+            ..
         } => {
             writeln!(
                 output,
@@ -3085,6 +3119,14 @@ fn write_certainty_detail<W: Write>(
                 write!(output, "analyzer ambiguity {}", escape_terminal_text(code),)
                     .map_err(map_io_error)?
             }
+            CertaintyReason::PolicyDeclared { reason } => {
+                write!(
+                    output,
+                    "policy declared possible: {}",
+                    escape_terminal_text(reason)
+                )
+                .map_err(map_io_error)?;
+            }
             CertaintyReason::MayEvidence { reason } => {
                 write!(output, "may evidence {}", escape_terminal_text(reason))
                     .map_err(map_io_error)?;
@@ -3188,6 +3230,7 @@ fn write_query_result_detail<W: Write>(
     result: &PolicyQueryResultRef,
 ) -> Result<(), PolicyRenderError> {
     match result {
+        PolicyQueryResultRef::Directive { .. } => {}
         PolicyQueryResultRef::Procedure { source_owner } => {
             write_optional_stable_identity(output, Some(source_owner))?;
         }
@@ -3600,7 +3643,10 @@ fn write_classification<W: Write>(
     output: &mut BoundedWriter<W>,
     classification: &FindingClassification,
 ) -> Result<(), PolicyRenderError> {
-    let FindingClassification::Classified { broad, refinements } = classification else {
+    let FindingClassification::Classified {
+        broad, refinements, ..
+    } = classification
+    else {
         return writeln!(output, "  classification: unclassified").map_err(map_io_error);
     };
     write!(
@@ -3695,8 +3741,8 @@ fn write_run_diagnostics<W: Write>(
         )?;
         // A folded entry stands for every diagnostic of its reason family, so
         // the count is the only place that census survives the cap (#2356).
-        if diagnostic.family_count() > 1 {
-            write!(output, " [x{}]", diagnostic.family_count()).map_err(map_io_error)?;
+        if diagnostic.rendered_family_count() > 1 {
+            write!(output, " [x{}]", diagnostic.rendered_family_count()).map_err(map_io_error)?;
         }
         if let Some(primary) = diagnostic.primary() {
             write!(output, " at ").map_err(map_io_error)?;
@@ -3911,6 +3957,76 @@ fn write_run_obligation<W: Write>(
     writeln!(output, ")").map_err(map_io_error)
 }
 
+fn write_gap_sites<W: Write>(
+    output: &mut BoundedWriter<W>,
+    completion: &PolicyRunCompletion,
+) -> Result<(), PolicyRenderError> {
+    if let PolicyRunCompletion::Inconclusive {
+        gap_sites: Some(sites),
+        ..
+    } = completion
+    {
+        for item in &sites.items {
+            match item {
+                brokk_bifrost_policy_api::PolicyGapSite::Run {
+                    reason,
+                    cause,
+                    occurrences,
+                } => {
+                    write!(
+                        output,
+                        "    (run): {}: {}",
+                        reason.label(),
+                        escape_terminal_text(cause.trim_end())
+                    )
+                    .map_err(map_io_error)?;
+                    if *occurrences > 1 {
+                        write!(output, " x{occurrences}").map_err(map_io_error)?;
+                    }
+                }
+                brokk_bifrost_policy_api::PolicyGapSite::Site {
+                    reason,
+                    file,
+                    location,
+                    cause,
+                    occurrences,
+                } => {
+                    write!(output, "    {}", escape_terminal_text(file)).map_err(map_io_error)?;
+                    if let Some(location) = location {
+                        if let (Some(start), Some(end)) = (location.start_line, location.end_line) {
+                            write!(output, ":{start}-{end}").map_err(map_io_error)?;
+                        }
+                        if let Some(callable) = &location.callable {
+                            write!(output, " [{}]", escape_terminal_text(callable))
+                                .map_err(map_io_error)?;
+                        }
+                    }
+                    write!(
+                        output,
+                        ": {}: {}",
+                        reason.label(),
+                        escape_terminal_text(cause.trim_end())
+                    )
+                    .map_err(map_io_error)?;
+                    if *occurrences > 1 {
+                        write!(output, " x{occurrences}").map_err(map_io_error)?;
+                    }
+                }
+            }
+            writeln!(output).map_err(map_io_error)?;
+        }
+        if sites.omitted_count > 0 {
+            writeln!(
+                output,
+                "    ... and {} more gap observations omitted",
+                sites.omitted_count
+            )
+            .map_err(map_io_error)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_run_completion<W: Write>(
     output: &mut BoundedWriter<W>,
     run: &PolicyRun,
@@ -3942,10 +4058,11 @@ fn write_run_completion<W: Write>(
         return writeln!(output).map_err(map_io_error);
     }
     if run.completion().is_reliable() {
-        writeln!(output, "; non-exhaustive").map_err(map_io_error)
+        writeln!(output, "; non-exhaustive").map_err(map_io_error)?;
     } else {
-        writeln!(output, "; non-clean").map_err(map_io_error)
+        writeln!(output, "; non-clean").map_err(map_io_error)?;
     }
+    write_gap_sites(output, run.completion())
 }
 
 fn write_complete_run_scope<W: Write>(
@@ -3976,8 +4093,8 @@ fn write_complete_run_scope<W: Write>(
 }
 
 /// The scope a run states beside its completion: a range-scoped run names the
-/// procedure ranges it examined, a selected-roots run names its exact positive
-/// seed files, and a workspace run states any resident-fallback attribution and
+/// procedure ranges it examined, a selected-roots run names the files selected
+/// for reporting, and a workspace run states any resident-fallback attribution and
 /// widening reasons.
 fn write_run_scope<W: Write>(
     output: &mut BoundedWriter<W>,
@@ -4649,29 +4766,6 @@ fn write_location<W: Write>(
     Ok(())
 }
 
-/// Render untrusted analyzer, filesystem, or operational text without letting
-/// control or bidirectional-control characters affect terminal output.
-pub fn escape_terminal_text(value: &str) -> EscapedTerminalText<'_> {
-    EscapedTerminalText(value)
-}
-
-/// Display wrapper returned by [`escape_terminal_text`].
-pub struct EscapedTerminalText<'a>(&'a str);
-
-impl fmt::Display for EscapedTerminalText<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut run_start = 0;
-        for (index, character) in self.0.char_indices() {
-            if should_escape_text_character(character) {
-                formatter.write_str(&self.0[run_start..index])?;
-                write!(formatter, "\\u{{{:X}}}", u32::from(character))?;
-                run_start = index + character.len_utf8();
-            }
-        }
-        formatter.write_str(&self.0[run_start..])
-    }
-}
-
 const fn identity_stability(value: FindingIdentityStability) -> &'static str {
     match value {
         FindingIdentityStability::Strong => "strong",
@@ -4702,6 +4796,7 @@ const fn query_result_kind(value: &PolicyQueryResultRef) -> &'static str {
         PolicyQueryResultRef::Export { .. } => "export",
         PolicyQueryResultRef::CrossDomain { .. } => "cross_domain",
         PolicyQueryResultRef::PythonHierarchyFact { .. } => "python_hierarchy_fact",
+        PolicyQueryResultRef::Directive { .. } => "directive",
         PolicyQueryResultRef::StructuralMatch { .. } => "structural_match",
         PolicyQueryResultRef::Binding { .. } => "binding",
         PolicyQueryResultRef::LexicalScope { .. } => "lexical_scope",
@@ -4755,6 +4850,7 @@ const fn diagnostic_impact(value: PolicyDiagnosticImpact) -> &'static str {
 
 const fn match_result_domain(value: MatchResultDomain) -> &'static str {
     match value {
+        MatchResultDomain::Directive => "directive",
         MatchResultDomain::StructuralMatch => "structural_match",
         MatchResultDomain::Declaration => "declaration",
         MatchResultDomain::File => "file",
@@ -4863,6 +4959,7 @@ fn report_diagnostic_code(value: super::super::PolicyReportDiagnosticCode) -> &'
         Code::BaselineAuditRetentionExceeded => "baseline-audit-retention-exceeded",
         Code::PacksLoadFailed => "packs-load-failed",
         Code::PackActivationFailed => "pack-activation-failed",
+        Code::StdlibModelsUnavailable => "stdlib-models-unavailable",
         Code::BuiltinPolicyPackRejected => "builtin-policy-pack-rejected",
         Code::BuiltinPolicyRejected => "builtin-policy-rejected",
         Code::IdentifierTyposIncomplete => "identifier-typos-incomplete",

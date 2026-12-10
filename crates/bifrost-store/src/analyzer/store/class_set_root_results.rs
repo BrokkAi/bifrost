@@ -1,16 +1,17 @@
 //! Normalized persistence for complete finding-free RQL class-set projections.
 
+pub use brokk_bifrost_store_api::class_set_root_results::*;
+
 use brokk_bifrost_core::gitblob::ParseVariant;
-use std::cmp::Ordering;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use rusqlite::{TransactionBehavior, params};
-use sha2::Sha256;
 
 use super::class_set_summaries::ClassSetSummaryAttachment;
 use super::{AnalyzerStore, PARSED_BLOB_COMPLETE_CONDITION, Result, StoreError};
 use crate::CancellationToken;
+#[cfg(any(test, feature = "test-support"))]
 use crate::analyzer::Language;
 use crate::analyzer::semantic::{SourcePosition, SourceSpan, UnknownReason};
 
@@ -44,234 +45,6 @@ macro_rules! generation_and_root_params {
     };
 }
 
-pub type ClassSetRootResultDigest = [u8; 32];
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ClassSetRootResultGenerationKey {
-    pub language: Language,
-    pub workspace_content_digest: ClassSetRootResultDigest,
-    pub provider_behavior_digest: ClassSetRootResultDigest,
-    pub active_pack_digest: ClassSetRootResultDigest,
-    pub field_slots_digest: ClassSetRootResultDigest,
-    pub semantics_digest: ClassSetRootResultDigest,
-    pub representation_version: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FindingFreeClassSetRootKey {
-    pub generation: ClassSetRootResultGenerationKey,
-    pub root_public_digest: ClassSetRootResultDigest,
-    pub owner_storage_language_key: crate::analyzer::semantic::StorageLanguageKey,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PersistedClassSetStatus {
-    Known,
-    Partial,
-    NoInformation,
-    Inconclusive,
-}
-
-impl PersistedClassSetStatus {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Known => "known",
-            Self::Partial => "partial",
-            Self::NoInformation => "no_information",
-            Self::Inconclusive => "inconclusive",
-        }
-    }
-
-    pub fn from_label(label: &str) -> Option<Self> {
-        match label {
-            "known" => Some(Self::Known),
-            "partial" => Some(Self::Partial),
-            "no_information" => Some(Self::NoInformation),
-            "inconclusive" => Some(Self::Inconclusive),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PersistedClassSetAtom {
-    WorkspaceClass(Box<str>),
-    ExternalClass(Box<str>),
-    Unknown(UnknownReason),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PersistedClassSetRootRow {
-    pub ordinal: u32,
-    pub relative_path: PathBuf,
-    pub span: SourceSpan,
-    pub member: Box<str>,
-    pub atom: PersistedClassSetAtom,
-    pub status: PersistedClassSetStatus,
-    pub guard_only: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FindingFreeClassSetRootResult {
-    pub key: FindingFreeClassSetRootKey,
-    pub attachment: ClassSetSummaryAttachment,
-    pub rows: Vec<PersistedClassSetRootRow>,
-    content_digest: ClassSetRootResultDigest,
-    payload_text_bytes: usize,
-    retained_bytes: usize,
-}
-
-impl FindingFreeClassSetRootResult {
-    /// Build the canonical persisted representation from stable projected rows.
-    ///
-    /// Input ordinals are ignored. Rows are sorted by their complete rendered
-    /// payload and assigned dense ordinals, so callers do not duplicate store
-    /// ordering or digest rules.
-    pub fn try_new(
-        key: FindingFreeClassSetRootKey,
-        attachment: ClassSetSummaryAttachment,
-        mut rows: Vec<PersistedClassSetRootRow>,
-    ) -> Result<Self> {
-        validate_key_and_attachment(&key, &attachment)?;
-        if rows.len() > MAX_CLASS_SET_ROOT_ROWS {
-            return Err(StoreError::resource_bound(format!(
-                "class-set root row count exceeds {MAX_CLASS_SET_ROOT_ROWS}"
-            )));
-        }
-        for row in &rows {
-            validate_row(row)?;
-        }
-        rows.sort_by(row_payload_order);
-        if rows
-            .windows(2)
-            .any(|pair| row_payload_order(&pair[0], &pair[1]).is_eq())
-        {
-            return Err(StoreError::new(
-                "class-set root result contains duplicate projected rows",
-            ));
-        }
-        for (ordinal, row) in rows.iter_mut().enumerate() {
-            row.ordinal = u32::try_from(ordinal).map_err(|_| {
-                StoreError::resource_bound("class-set root result ordinal exceeds u32")
-            })?;
-        }
-        Self::try_from_canonical_rows(key, attachment, rows, None)
-    }
-
-    pub const fn content_digest(&self) -> &ClassSetRootResultDigest {
-        &self.content_digest
-    }
-
-    pub const fn payload_text_bytes(&self) -> usize {
-        self.payload_text_bytes
-    }
-
-    pub const fn retained_bytes(&self) -> usize {
-        self.retained_bytes
-    }
-
-    fn try_from_canonical_rows(
-        key: FindingFreeClassSetRootKey,
-        attachment: ClassSetSummaryAttachment,
-        rows: Vec<PersistedClassSetRootRow>,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<Self> {
-        ensure_optional_cancellation(cancellation)?;
-        validate_key_and_attachment(&key, &attachment)?;
-        if rows.len() > MAX_CLASS_SET_ROOT_ROWS {
-            return Err(StoreError::resource_bound(format!(
-                "class-set root row count exceeds {MAX_CLASS_SET_ROOT_ROWS}"
-            )));
-        }
-        for (ordinal, row) in rows.iter().enumerate() {
-            ensure_optional_cancellation(cancellation)?;
-            validate_row(row)?;
-            if usize::try_from(row.ordinal).ok() != Some(ordinal) {
-                return Err(StoreError::new(
-                    "class-set root result ordinals are not dense",
-                ));
-            }
-        }
-        if rows
-            .windows(2)
-            .any(|pair| !row_payload_order(&pair[0], &pair[1]).is_lt())
-        {
-            return Err(StoreError::new(
-                "class-set root result rows are not canonical",
-            ));
-        }
-        let payload_text_bytes = payload_text_bytes(&attachment, &rows, cancellation)?;
-        let retained_bytes = retained_bytes(rows.len(), payload_text_bytes)?;
-        let mut result = Self {
-            key,
-            attachment,
-            rows,
-            content_digest: [0; 32],
-            payload_text_bytes,
-            retained_bytes,
-        };
-        result.content_digest = result.canonical_content_digest(cancellation)?;
-        Ok(result)
-    }
-
-    fn canonical_content_digest(
-        &self,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<ClassSetRootResultDigest> {
-        let mut hash = RootResultDigest::new(b"bifrost-class-set-root-result-store-v1");
-        let generation = &self.key.generation;
-        hash.text(generation.language.config_label());
-        hash.bytes(&generation.workspace_content_digest);
-        hash.bytes(&generation.provider_behavior_digest);
-        hash.bytes(&generation.active_pack_digest);
-        hash.bytes(&generation.field_slots_digest);
-        hash.bytes(&generation.semantics_digest);
-        hash.u64(u64::from(generation.representation_version));
-        hash.bytes(&self.key.root_public_digest);
-        hash.text(&self.attachment.rel_path);
-        hash.text(&self.attachment.blob_oid);
-        hash.text(self.attachment.language.config_label());
-        hash.u64(self.rows.len() as u64);
-        for row in &self.rows {
-            ensure_optional_cancellation(cancellation)?;
-            hash.u64(u64::from(row.ordinal));
-            hash.text(path_text(&row.relative_path)?);
-            hash.span(row.span);
-            hash.text(&row.member);
-            match &row.atom {
-                PersistedClassSetAtom::WorkspaceClass(class) => {
-                    hash.tag(0);
-                    hash.text(class);
-                }
-                PersistedClassSetAtom::ExternalClass(class) => {
-                    hash.tag(1);
-                    hash.text(class);
-                }
-                PersistedClassSetAtom::Unknown(reason) => {
-                    hash.tag(2);
-                    hash.text(&reason.to_string());
-                }
-            }
-            hash.text(row.status.label());
-            hash.tag(u8::from(row.guard_only));
-        }
-        Ok(hash.finish())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClassSetRootResultRejection {
-    Validation,
-    ResourceBound,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClassSetRootResultLookup {
-    Hit(Box<FindingFreeClassSetRootResult>),
-    Miss,
-    Rejected(ClassSetRootResultRejection),
-}
-
 /// Stable normalized schema-54 state for process-level integration tests.
 ///
 /// SQLite row IDs are deliberately absent: equality compares the persisted
@@ -297,10 +70,6 @@ pub struct FindingFreeClassSetRootResultSnapshot {
     pub result: FindingFreeClassSetRootResult,
     pub published_at: u64,
 }
-
-pub const MAX_CLASS_SET_ROOT_ROWS: usize = 262_144;
-pub const MAX_CLASS_SET_ROOT_RETAINED_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CLASS_SET_ROOT_TEXT_BYTES: usize = MAX_CLASS_SET_ROOT_RETAINED_BYTES;
 
 pub(crate) static CLASS_SET_ROOT_RESULT_HEADER_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -336,8 +105,25 @@ pub(crate) const CLASS_SET_ROOT_RESULT_ROWS_SQL: &str =
             row_ordinal,rel_path,start_byte,start_line,start_byte_column,
             end_byte,end_line,end_byte_column,member,atom_kind,class_name,
             unknown_reason,class_set_status,guard_class,guard_only
-     FROM class_set_finding_free_root_rows
-     WHERE result_id=?1 ORDER BY row_ordinal LIMIT ?2";
+     FROM (SELECT json_extract(entry.value,'$[0]') AS row_ordinal,
+            json_extract(entry.value,'$[1]') AS rel_path,
+            json_extract(entry.value,'$[2]') AS start_byte,
+            json_extract(entry.value,'$[3]') AS start_line,
+            json_extract(entry.value,'$[4]') AS start_byte_column,
+            json_extract(entry.value,'$[5]') AS end_byte,
+            json_extract(entry.value,'$[6]') AS end_line,
+            json_extract(entry.value,'$[7]') AS end_byte_column,
+            json_extract(entry.value,'$[8]') AS member,
+            json_extract(entry.value,'$[9]') AS atom_kind,
+            json_extract(entry.value,'$[10]') AS class_name,
+            json_extract(entry.value,'$[11]') AS unknown_reason,
+            json_extract(entry.value,'$[12]') AS class_set_status,
+            json_extract(entry.value,'$[13]') AS guard_class,
+            json_extract(entry.value,'$[14]') AS guard_only
+           FROM class_set_finding_free_root_results AS parent,
+                json_each(parent.rows_jsonb) AS entry
+           WHERE parent.result_id=?1)
+     ORDER BY row_ordinal LIMIT ?2";
 
 pub(crate) const PRUNE_OLD_CLASS_SET_ROOT_RESULT_GENERATIONS_SQL: &str =
     "DELETE FROM class_set_root_result_generations
@@ -797,7 +583,9 @@ fn load_result(
             StoreError::corrupt(format!("invalid persisted class-set root result: {error}"))
         }
     })?;
-    if result.payload_text_bytes != text_bytes || result.retained_bytes != expected_retained_bytes {
+    if result.payload_text_bytes() != text_bytes
+        || result.retained_bytes() != expected_retained_bytes
+    {
         return Err(StoreError::corrupt(
             "class-set root-result payload size is corrupt",
         ));
@@ -805,7 +593,7 @@ fn load_result(
     let content_digest = content_digest.ok_or_else(|| {
         StoreError::corrupt("class-set root-result content digest size is corrupt")
     })?;
-    if result.content_digest != digest(content_digest, "content")? {
+    if *result.content_digest() != digest(content_digest, "content")? {
         return Err(StoreError::corrupt(
             "class-set root-result content digest is corrupt",
         ));
@@ -822,6 +610,19 @@ fn load_rows(
 ) -> Result<Vec<PersistedClassSetRootRow>> {
     let limit = i64::try_from(expected_count.saturating_add(1))
         .map_err(|_| StoreError::resource_bound("class-set root row limit exceeds i64"))?;
+    // Header count, text and retained-byte admission completed before JSONB access.
+    super::class_set_jsonb::admit_and_validate(
+        conn,
+        "class_set_finding_free_root_results",
+        "result_id",
+        result_id,
+        &[("rows_jsonb", 15, expected_count)],
+        // Control characters expand up to 6 bytes (\u00XX) in JSON / SQLite JSONB.
+        expected_text_bytes
+            .saturating_mul(6)
+            .saturating_add(expected_count.saturating_mul(1024))
+            .saturating_add(1024),
+    )?;
     let mut statement = conn.prepare_cached(CLASS_SET_ROOT_RESULT_ROWS_SQL)?;
     let mut query = statement.query(params![result_id, limit])?;
     let mut rows = Vec::new();
@@ -956,11 +757,12 @@ fn insert_result(
             owner_blob_id,
             result.key.generation.language.config_label(),
             result.rows.len(),
-            result.payload_text_bytes,
-            result.content_digest.as_slice(),
+            result.payload_text_bytes(),
+            result.content_digest().as_slice(),
         ],
     )?;
     let result_id = conn.last_insert_rowid();
+    let mut payload = Vec::with_capacity(result.rows.len());
     for row in &result.rows {
         ensure_not_cancelled(cancellation)?;
         let (atom_kind, class_name, unknown_reason, guard_class) = match &row.atom {
@@ -975,32 +777,31 @@ fn insert_result(
             }
             PersistedClassSetAtom::Unknown(reason) => ("unknown", None, Some(reason.label()), None),
         };
-        conn.execute(
-            "INSERT INTO class_set_finding_free_root_rows(
-               result_id,row_ordinal,rel_path,start_byte,start_line,start_byte_column,
-               end_byte,end_line,end_byte_column,member,atom_kind,class_name,
-               unknown_reason,class_set_status,guard_class,guard_only)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-            params![
-                result_id,
-                row.ordinal,
-                path_text(&row.relative_path)?,
-                row.span.start().byte_offset(),
-                row.span.start().line(),
-                row.span.start().byte_column(),
-                row.span.end().byte_offset(),
-                row.span.end().line(),
-                row.span.end().byte_column(),
-                &row.member,
-                atom_kind,
-                class_name,
-                unknown_reason,
-                row.status.label(),
-                guard_class,
-                row.guard_only,
-            ],
-        )?;
+        payload.push(serde_json::json!([
+            row.ordinal,
+            path_text(&row.relative_path)?,
+            row.span.start().byte_offset(),
+            row.span.start().line(),
+            row.span.start().byte_column(),
+            row.span.end().byte_offset(),
+            row.span.end().line(),
+            row.span.end().byte_column(),
+            &row.member,
+            atom_kind,
+            class_name,
+            unknown_reason,
+            row.status.label(),
+            guard_class,
+            i64::from(row.guard_only),
+        ]));
     }
+    let payload = serde_json::to_string(&payload)
+        .map_err(|error| StoreError::new(format!("encode class-set root rows: {error}")))?;
+    conn.execute(
+        "UPDATE class_set_finding_free_root_results SET rows_jsonb=jsonb(?1), rows_jsonb_bytes=length(jsonb(?1))
+         WHERE result_id=?2",
+        params![payload, result_id],
+    )?;
     Ok(())
 }
 
@@ -1070,161 +871,6 @@ fn live_owner_blob_id(
     })
 }
 
-fn validate_key_and_attachment(
-    key: &FindingFreeClassSetRootKey,
-    attachment: &ClassSetSummaryAttachment,
-) -> Result<()> {
-    validate_generation_key(&key.generation)?;
-    if attachment.language != key.generation.language
-        || attachment.storage_language_key != key.owner_storage_language_key
-        || attachment.rel_path.is_empty()
-        || !super::valid_workspace_relative_path(Path::new(&attachment.rel_path))
-        || git2::Oid::from_str(&attachment.blob_oid).is_err()
-    {
-        return Err(StoreError::new(
-            "class-set root-result owner attachment is invalid",
-        ));
-    }
-    let parsed_oid = git2::Oid::from_str(&attachment.blob_oid)
-        .map_err(|error| StoreError::new(format!("invalid owner blob identity: {error}")))?;
-    if parsed_oid.to_string() != attachment.blob_oid {
-        return Err(StoreError::new(
-            "class-set root-result owner blob identity is not canonical",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_generation_key(key: &ClassSetRootResultGenerationKey) -> Result<()> {
-    if key.language == Language::None || key.representation_version == 0 {
-        return Err(StoreError::new(
-            "class-set root-result generation key is invalid",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_row(row: &PersistedClassSetRootRow) -> Result<()> {
-    if !super::valid_workspace_relative_path(&row.relative_path) || row.member.is_empty() {
-        return Err(StoreError::new("class-set root-result row is invalid"));
-    }
-    match &row.atom {
-        PersistedClassSetAtom::Unknown(_) if row.guard_only => {
-            Err(StoreError::new("guard-only evidence requires a class atom"))
-        }
-        PersistedClassSetAtom::Unknown(UnknownReason::DynamicFieldWrite) => Err(StoreError::new(
-            "dynamic field write evidence is request-local",
-        )),
-        PersistedClassSetAtom::WorkspaceClass(class)
-        | PersistedClassSetAtom::ExternalClass(class)
-        | PersistedClassSetAtom::Unknown(UnknownReason::UnmodeledGuard { class })
-            if class.is_empty() =>
-        {
-            Err(StoreError::new("class-set root-result class name is empty"))
-        }
-        _ => Ok(()),
-    }
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .filter(|_| super::valid_workspace_relative_path(path))
-        .ok_or_else(|| StoreError::new("class-set root-result path is not portable"))
-}
-
-fn row_payload_order(
-    left: &PersistedClassSetRootRow,
-    right: &PersistedClassSetRootRow,
-) -> Ordering {
-    left.relative_path
-        .to_str()
-        .expect("the left root-result path was validated")
-        .cmp(
-            right
-                .relative_path
-                .to_str()
-                .expect("the right root-result path was validated"),
-        )
-        .then_with(|| left.span.cmp(&right.span))
-        .then_with(|| left.member.cmp(&right.member))
-        .then_with(|| left.atom.cmp(&right.atom))
-        .then_with(|| left.status.cmp(&right.status))
-        .then_with(|| left.guard_only.cmp(&right.guard_only))
-}
-
-fn payload_text_bytes(
-    attachment: &ClassSetSummaryAttachment,
-    rows: &[PersistedClassSetRootRow],
-    cancellation: Option<&CancellationToken>,
-) -> Result<usize> {
-    ensure_optional_cancellation(cancellation)?;
-    let attachment_bytes = attachment
-        .rel_path
-        .len()
-        .checked_add(attachment.blob_oid.len())
-        .and_then(|bytes| bytes.checked_add(attachment.storage_language_key.as_str().len()))
-        .ok_or_else(|| {
-            StoreError::resource_bound("class-set root-result text size overflows usize")
-        })?;
-    rows.iter().try_fold(attachment_bytes, |total, row| {
-        ensure_optional_cancellation(cancellation)?;
-        let atom_bytes = match &row.atom {
-            PersistedClassSetAtom::WorkspaceClass(class)
-            | PersistedClassSetAtom::ExternalClass(class) => class.len(),
-            PersistedClassSetAtom::Unknown(reason) => {
-                reason.label().len()
-                    + match reason {
-                        UnknownReason::UnmodeledGuard { class } => class.len(),
-                        _ => 0,
-                    }
-            }
-        };
-        [
-            path_text(&row.relative_path)?.len(),
-            row.member.len(),
-            atom_kind(&row.atom).len(),
-            atom_bytes,
-            row.status.label().len(),
-        ]
-        .into_iter()
-        .try_fold(total, |total, bytes| {
-            total.checked_add(bytes).ok_or_else(|| {
-                StoreError::resource_bound("class-set root-result text size overflows usize")
-            })
-        })
-    })
-}
-
-fn retained_bytes(row_count: usize, text_bytes: usize) -> Result<usize> {
-    if text_bytes > MAX_CLASS_SET_ROOT_TEXT_BYTES {
-        return Err(StoreError::resource_bound(format!(
-            "class-set root-result text exceeds {MAX_CLASS_SET_ROOT_TEXT_BYTES} bytes"
-        )));
-    }
-    let bytes = row_count
-        .checked_mul(std::mem::size_of::<PersistedClassSetRootRow>())
-        .and_then(|fixed| fixed.checked_add(text_bytes))
-        .and_then(|bytes| bytes.checked_add(std::mem::size_of::<FindingFreeClassSetRootResult>()))
-        .and_then(|bytes| bytes.checked_mul(2))
-        .ok_or_else(|| {
-            StoreError::resource_bound("class-set root-result retained size overflows usize")
-        })?;
-    if bytes > MAX_CLASS_SET_ROOT_RETAINED_BYTES {
-        return Err(StoreError::resource_bound(format!(
-            "class-set root-result retained size exceeds {MAX_CLASS_SET_ROOT_RETAINED_BYTES} bytes"
-        )));
-    }
-    Ok(bytes)
-}
-
-fn atom_kind(atom: &PersistedClassSetAtom) -> &'static str {
-    match atom {
-        PersistedClassSetAtom::WorkspaceClass(_) => "workspace",
-        PersistedClassSetAtom::ExternalClass(_) => "external",
-        PersistedClassSetAtom::Unknown(_) => "unknown",
-    }
-}
-
 fn bounded_count(value: i64, max: usize, name: &str) -> Result<usize> {
     super::class_set_bounded_count(value, max, name, "root-result")
 }
@@ -1290,54 +936,6 @@ fn snapshot_generation_key(
 fn snapshot_published_at(value: i64) -> Result<u64> {
     u64::try_from(value)
         .map_err(|_| StoreError::corrupt("class-set root-result publication time is corrupt"))
-}
-
-fn ensure_not_cancelled(cancellation: &CancellationToken) -> Result<()> {
-    super::ensure_store_not_cancelled(cancellation, "class-set root-result operation cancelled")
-}
-
-fn ensure_optional_cancellation(cancellation: Option<&CancellationToken>) -> Result<()> {
-    match cancellation {
-        Some(cancellation) => ensure_not_cancelled(cancellation),
-        None => Ok(()),
-    }
-}
-
-struct RootResultDigest(Sha256);
-
-impl RootResultDigest {
-    fn new(domain: &[u8]) -> Self {
-        Self(super::new_sha256_with_length_prefixed_domain(domain))
-    }
-
-    fn bytes(&mut self, value: &[u8]) {
-        super::update_sha256_with_length_prefix(&mut self.0, value);
-    }
-
-    fn text(&mut self, value: &str) {
-        super::update_sha256_with_length_prefixed_text(&mut self.0, value);
-    }
-
-    fn tag(&mut self, value: u8) {
-        super::update_sha256_with_length_prefixed_byte(&mut self.0, value);
-    }
-
-    fn u64(&mut self, value: u64) {
-        super::update_sha256_with_length_prefixed_u64(&mut self.0, value);
-    }
-
-    fn span(&mut self, span: SourceSpan) {
-        self.u64(u64::from(span.start().byte_offset()));
-        self.u64(u64::from(span.start().line()));
-        self.u64(u64::from(span.start().byte_column()));
-        self.u64(u64::from(span.end().byte_offset()));
-        self.u64(u64::from(span.end().line()));
-        self.u64(u64::from(span.end().byte_column()));
-    }
-
-    fn finish(self) -> ClassSetRootResultDigest {
-        brokk_bifrost_core::analyzer::canonical_hash::finish_sha256(self.0)
-    }
 }
 
 #[cfg(test)]
@@ -1458,6 +1056,57 @@ mod tests {
         ephemeral_store_with_complete_python_blob(BLOB, 0)
     }
 
+    #[test]
+    #[hardwon("#14696: persisted class-set ICFG results under the old provider domain must miss")]
+    fn prepublication_fence_provider_domain_misses_persisted_root() {
+        use crate::analyzer::semantic::ids::LengthDelimitedDigest;
+        use brokk_bifrost_core::lever_tokens::LeverTokens;
+        use brokk_bifrost_semantic::analyzer::semantic::icfg::workspace_icfg_provider_behavior_domain;
+
+        let tokens = LeverTokens::parse(include_str!(
+            "../../../../bifrost-semantic/levers/workspace-icfg-provider.tokens"
+        ))
+        .unwrap();
+        let old_domain = format!(
+            "bifrost-icfg-provider/workspace-behavior/{}",
+            tokens.identity_before_last_token("workspace-icfg-provider/behavior")
+        );
+        let provider_digest = |domain| {
+            let mut digest = LengthDelimitedDigest::new(domain);
+            digest.push(b"fixed workspace and provider inputs");
+            *digest.finish().as_bytes()
+        };
+        let store = store_with_blob();
+        let mut legacy = result(1);
+        legacy.key.generation.provider_behavior_digest = provider_digest(old_domain.as_bytes());
+        // Build again with the historical key so digest and row content agree.
+        let legacy =
+            FindingFreeClassSetRootResult::try_new(legacy.key, legacy.attachment, legacy.rows)
+                .unwrap();
+        let mut current = legacy.key.clone();
+        current.generation.provider_behavior_digest =
+            provider_digest(workspace_icfg_provider_behavior_domain());
+
+        let cancellation = CancellationToken::new();
+        assert!(
+            store
+                .publish_finding_free_class_set_root_result(legacy.clone(), &cancellation)
+                .unwrap()
+        );
+        assert!(matches!(
+            store
+                .finding_free_class_set_root_result(&legacy.key, 8, usize::MAX, &cancellation)
+                .unwrap(),
+            ClassSetRootResultLookup::Hit(_)
+        ));
+        assert!(matches!(
+            store
+                .finding_free_class_set_root_result(&current, 8, usize::MAX, &cancellation)
+                .unwrap(),
+            ClassSetRootResultLookup::Miss
+        ));
+    }
+
     fn insert_complete_storage_blob(store: &AnalyzerStore, oid: &str, storage_key: &str) {
         let conn = store.conn.lock().unwrap();
         conn.execute(
@@ -1530,6 +1179,123 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#15587: declared JSONB byte sizes are bounded before any payload is read")]
+    fn oversized_declared_jsonb_bytes_are_rejected_before_payload_access() {
+        let store = store_with_blob();
+        let expected = result(1);
+        store
+            .publish_finding_free_class_set_root_result(expected.clone(), &CancellationToken::new())
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        // The payload is also unparseable: only a pre-decode scalar bound can
+        // produce the size-specific error rather than a shape error.
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints=ON;
+             UPDATE class_set_finding_free_root_results
+             SET rows_jsonb=X'FF', rows_jsonb_bytes=1099511627776;",
+        )
+        .unwrap();
+        let error = load_result(
+            &conn,
+            &expected.key,
+            MAX_CLASS_SET_ROOT_ROWS,
+            MAX_CLASS_SET_ROOT_RETAINED_BYTES,
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert!(error.is_corrupt(), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("class-set JSONB byte size exceeds admitted bound"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#15587: root JSONB must fail closed after scalar admission")]
+    fn root_jsonb_corruption_and_scalar_admission() {
+        let store = store_with_blob();
+        let expected = result(1);
+        store
+            .publish_finding_free_class_set_root_result(expected.clone(), &CancellationToken::new())
+            .unwrap();
+        assert_eq!(
+            load(&store, &expected.key).unwrap(),
+            ClassSetRootResultLookup::Hit(Box::new(expected.clone()))
+        );
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints=ON;
+             UPDATE class_set_finding_free_root_results
+             SET rows_jsonb=X'FF', row_count=262145;",
+        )
+        .unwrap();
+        let error = load_result(
+            &conn,
+            &expected.key,
+            MAX_CLASS_SET_ROOT_ROWS,
+            MAX_CLASS_SET_ROOT_RETAINED_BYTES,
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert!(error.is_resource_bound(), "{error}");
+        conn.execute(
+            "UPDATE class_set_finding_free_root_results SET row_count=?1",
+            [expected.rows.len()],
+        )
+        .unwrap();
+        assert!(
+            load_result(
+                &conn,
+                &expected.key,
+                MAX_CLASS_SET_ROOT_ROWS,
+                MAX_CLASS_SET_ROOT_RETAINED_BYTES,
+                &CancellationToken::new(),
+            )
+            .unwrap_err()
+            .is_corrupt()
+        );
+        conn.execute(
+            "UPDATE class_set_finding_free_root_results SET payload_text_bytes=?1",
+            [MAX_CLASS_SET_ROOT_RETAINED_BYTES + 1],
+        )
+        .unwrap();
+        assert!(
+            load_result(
+                &conn,
+                &expected.key,
+                MAX_CLASS_SET_ROOT_ROWS,
+                MAX_CLASS_SET_ROOT_RETAINED_BYTES,
+                &CancellationToken::new(),
+            )
+            .unwrap_err()
+            .is_resource_bound()
+        );
+        drop(conn);
+        store
+            .publish_finding_free_class_set_root_result(expected.clone(), &CancellationToken::new())
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch(
+            "UPDATE class_set_finding_free_root_results
+             SET rows_jsonb=jsonb_set(rows_jsonb,'$[0][9]','future_atom'), rows_jsonb_bytes=length(jsonb_set(rows_jsonb,'$[0][9]','future_atom'));",
+        )
+        .unwrap();
+        assert!(
+            load_result(
+                &conn,
+                &expected.key,
+                MAX_CLASS_SET_ROOT_ROWS,
+                MAX_CLASS_SET_ROOT_RETAINED_BYTES,
+                &CancellationToken::new(),
+            )
+            .unwrap_err()
+            .is_corrupt()
+        );
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#15587: a persisted guard_only outside {0,1} was read as a boolean instead of failing closed"
     )]
@@ -1550,15 +1316,12 @@ mod tests {
         );
         {
             let conn = store.conn.lock().unwrap();
-            conn.execute_batch("PRAGMA ignore_check_constraints=ON")
-                .unwrap();
-            conn.execute(
-                "UPDATE class_set_finding_free_root_rows SET guard_only=2 WHERE row_ordinal=(SELECT MIN(row_ordinal) FROM class_set_finding_free_root_rows)",
-                [],
+            conn.execute_batch(
+                "UPDATE class_set_finding_free_root_results
+                 SET rows_jsonb = jsonb_set(rows_jsonb, '$[0][14]', 2),
+                     rows_jsonb_bytes = length(jsonb_set(rows_jsonb, '$[0][14]', 2));",
             )
             .unwrap();
-            conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
-                .unwrap();
         }
         // The public lookup reports a corrupt persisted row as a validation
         // rejection (fail closed), never as a hit; the decoder's own error is
@@ -1652,8 +1415,9 @@ mod tests {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT unknown_reason,guard_class FROM class_set_finding_free_root_rows
-             WHERE unknown_reason='unmodeled_guard'",
+                "SELECT json_extract(entry.value,'$[11]'),json_extract(entry.value,'$[13]')
+                 FROM class_set_finding_free_root_results, json_each(rows_jsonb) AS entry
+                 WHERE json_extract(entry.value,'$[11]')='unmodeled_guard'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -1919,7 +1683,6 @@ mod tests {
                     "class_set_root_result_header",
                     "sqlite_autoindex_class_set_root_result_generations_1",
                 ),
-                ("class_set_root_result_rows", "USING PRIMARY KEY"),
                 (
                     "prune_old_class_set_root_result_generations",
                     "class_set_root_result_generations_recent",
@@ -1933,6 +1696,16 @@ mod tests {
                     &["AUTOMATIC", "TEMP B-TREE", "CO-ROUTINE", "SCAN "],
                 );
             }
+            // The rows live in the parent's JSONB: the plan seeks the parent by
+            // primary key and then traverses json_each, ordering the decoded
+            // positional rows by ordinal.
+            assert_pinned_query_uses_index(
+                &conn,
+                state,
+                "class_set_root_result_rows",
+                "SEARCH parent USING INTEGER PRIMARY KEY",
+                &["AUTOMATIC"],
+            );
         }
     }
 
@@ -2074,8 +1847,8 @@ mod tests {
             .execute_batch(
                 "UPDATE class_set_finding_free_root_results
                    SET payload_text_bytes=length(CAST(owner_rel_path AS BLOB)) + 40;
-                 UPDATE class_set_finding_free_root_rows
-                   SET member=CAST(X'80' AS TEXT) WHERE row_ordinal=0;",
+                 UPDATE class_set_finding_free_root_results
+                   SET rows_jsonb=jsonb_set(rows_jsonb,'$[0][8]',CAST(X'80' AS TEXT));",
             )
             .unwrap();
         assert_eq!(

@@ -74,6 +74,27 @@ pub enum RustCfgInstruction {
     Unknown,
 }
 
+impl RustCfgInstruction {
+    /// Whether `program` is a complete postfix expression: no instruction
+    /// pops an operand that is not there, and exactly one value remains.
+    /// Evaluators assume this shape, so decoders of persisted programs check it.
+    pub fn is_complete_program(program: &[Self]) -> bool {
+        let mut depth = 0usize;
+        for instruction in program {
+            let operands = match instruction {
+                Self::Atom(_) | Self::KeyValue { .. } | Self::Unknown => 0,
+                Self::Not => 1,
+                Self::All(count) | Self::Any(count) => *count,
+            };
+            let Some(remaining) = depth.checked_sub(operands) else {
+                return false;
+            };
+            depth = remaining + 1;
+        }
+        depth == 1
+    }
+}
+
 impl RustVisibility {
     /// Owned buffers for pure cache charges; source-admission estimates stay raw.
     pub fn allocated_retained_bytes(&self) -> usize {
@@ -792,6 +813,86 @@ pub struct RustInnerAttributeSourceFact {
     pub arguments: Vec<String>,
 }
 
+/// Whether a module file's own root carries `macro_use` (#15837). `#![macro_use]`
+/// at the top of `m.rs` is `#[macro_use] mod m;` to rustc, so the module's
+/// `macro_rules!` definitions stay in scope after the `mod m;` item.
+///
+/// This is the one definition of that predicate. The Rust classifier is
+/// [`RustMacroUseForm::of_inner_attributes`]; its single SQL form, over
+/// `source_rust_inner_attributes`, is `root_macro_use_form_sql` in the store's
+/// `resolution_selection.rs`, and its codes are the discriminants below.
+/// `Possible` is a `cfg_attr` that may add `macro_use` (a nested `cfg_attr`
+/// argument is not visible in the top-level arguments, so it counts): the
+/// attribute is neither assumed nor ignored, and a reader that meets it must
+/// report an unknown answer. The variants are ordered so the strongest
+/// attribute of a file wins under `max`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum RustMacroUseForm {
+    #[default]
+    No = 0,
+    Possible = 1,
+    Yes = 2,
+}
+
+impl RustMacroUseForm {
+    pub fn of_inner_attribute(attribute: &RustInnerAttributeSourceFact) -> Self {
+        match attribute.name.as_str() {
+            "macro_use" => Self::Yes,
+            "cfg_attr"
+                if attribute
+                    .arguments
+                    .iter()
+                    .any(|argument| matches!(argument.as_str(), "macro_use" | "cfg_attr")) =>
+            {
+                Self::Possible
+            }
+            _ => Self::No,
+        }
+    }
+
+    /// The strongest form among a file's root inner attributes.
+    pub fn of_inner_attributes(attributes: &[RustInnerAttributeSourceFact]) -> Self {
+        attributes
+            .iter()
+            .map(Self::of_inner_attribute)
+            .max()
+            .unwrap_or(Self::No)
+    }
+
+    /// Decode a code produced by the SQL form.
+    pub fn from_code(code: i64) -> Option<Self> {
+        match code {
+            0 => Some(Self::No),
+            1 => Some(Self::Possible),
+            2 => Some(Self::Yes),
+            _ => None,
+        }
+    }
+
+    /// Whether a `macro_use` mount descends into the file. `outer` is the
+    /// route's persisted flag, which already includes its owner's chain; the
+    /// owner scope's own flag gates the file attribute, because `mod a { mod m;
+    /// }` keeps m's macros inside `a` and no further.
+    pub fn of_mount(outer: bool, owner_imports_macros: bool, root: Self) -> Self {
+        if outer {
+            Self::Yes
+        } else if owner_imports_macros {
+            root
+        } else {
+            Self::No
+        }
+    }
+}
+
+/// A module's own implicit-prelude attribute, before ancestor placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustImplicitPrelude {
+    Enabled,
+    Disabled,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustModuleDeclarationSourceFact {
     pub declaration: SourceDeclarationId,
@@ -800,6 +901,7 @@ pub struct RustModuleDeclarationSourceFact {
     pub path_attribute: Option<String>,
     pub macro_use: bool,
     pub test_gated: bool,
+    pub implicit_prelude: RustImplicitPrelude,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1207,6 +1309,11 @@ pub struct RustModuleRouteFacts {
     /// The item-position `macro_rules!` definitions captured by the coordinated
     /// primary producer, with source-derived ranges materialized on readback.
     pub item_macros: Vec<RustRulesItemMacroDefinition>,
+    /// Whether this file's own root inner attributes make it a `macro_use`
+    /// module when another file mounts it. Read from the child blob, never
+    /// merged into the mounting file's persisted flags: those are sealed to
+    /// the outer attribute of that file's own declarations.
+    pub root_macro_use: RustMacroUseForm,
 }
 
 impl RustModuleRouteFacts {
@@ -2147,6 +2254,85 @@ pub struct RustUsageFacts {
     pub module_routes: RustModuleRouteFacts,
     /// The file's `include!` invocations, in source order.
     pub include_edges: Vec<RustIncludeEdgeFact>,
+}
+
+/// Reference implementation for the persisted alias projection.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn rust_trait_import_aliases<'a>(
+    facts: &'a RustUsageFacts,
+    spelling: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    facts.import_targets.iter().filter_map(move |target| {
+        (target.imported_name.as_deref() == Some(spelling))
+            .then_some(target.bound_name.as_deref())
+            .flatten()
+            .filter(|bound| *bound != spelling)
+    })
+}
+
+impl RustUsageFacts {
+    /// Owned buffers of immutable selected usage facts, excluding the inline value.
+    pub fn allocated_retained_bytes(&self) -> usize {
+        use crate::allocation_size::allocation_size;
+        use crate::hash::allocated_vec_slot_bytes;
+        let string = |s: &String| allocation_size(s.capacity());
+        allocated_vec_slot_bytes(&self.exports)
+            + self
+                .exports
+                .iter()
+                .map(|e| {
+                    e.exported_name.as_ref().map_or(0, string)
+                        + string(&e.source_path)
+                        + e.imported_name.as_ref().map_or(0, string)
+                })
+                .sum::<usize>()
+            + allocated_vec_slot_bytes(&self.import_targets)
+            + self
+                .import_targets
+                .iter()
+                .map(|i| {
+                    allocated_vec_slot_bytes(&i.module_path)
+                        + i.module_path.iter().map(string).sum::<usize>()
+                        + i.bound_name.as_ref().map_or(0, string)
+                        + i.imported_name.as_ref().map_or(0, string)
+                        + i.visibility.allocated_retained_bytes()
+                        + i.cfg_condition.allocated_retained_bytes()
+                        + string(&i.owner_module)
+                })
+                .sum::<usize>()
+            + allocated_vec_slot_bytes(&self.modules)
+            + self
+                .modules
+                .iter()
+                .map(|m| string(&m.module_name) + m.cfg_condition.allocated_retained_bytes())
+                .sum::<usize>()
+            + allocated_vec_slot_bytes(&self.identifier_occurrences)
+            + self
+                .identifier_occurrences
+                .iter()
+                .map(|i| string(&i.identifier))
+                .sum::<usize>()
+            + self.module_routes.allocated_retained_bytes()
+            + allocated_vec_slot_bytes(&self.include_edges)
+            + self
+                .include_edges
+                .iter()
+                .map(|e| {
+                    string(&e.relative_path)
+                        + string(&e.file_name)
+                        + allocated_vec_slot_bytes(&e.host_bindings)
+                        + e.host_bindings
+                            .iter()
+                            .map(|b| {
+                                string(&b.local_name)
+                                    + string(&b.module_specifier)
+                                    + b.imported_name.as_ref().map_or(0, string)
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
 }
 
 /// The `visibility` column of `rust_import_targets`.

@@ -50,6 +50,7 @@ pub struct WorkStager {
     execution: Option<SemanticExecutionBudget>,
     artifact_collector: Option<SemanticArtifactCollector>,
     refusal_mark: Option<crate::analyzer::semantic::SemanticBudgetRefusalMark>,
+    heap_ancestry: crate::analyzer::semantic::HeapAncestry,
 }
 
 impl WorkStager {
@@ -61,7 +62,13 @@ impl WorkStager {
             execution: request.execution_budget().cloned(),
             artifact_collector: request.artifact_collector().cloned(),
             refusal_mark: request.refusal_mark().cloned(),
+            heap_ancestry: request.heap_ancestry().clone(),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn heap_ancestry(&self) -> &crate::analyzer::semantic::HeapAncestry {
+        &self.heap_ancestry
     }
 
     #[doc(hidden)]
@@ -69,12 +76,12 @@ impl WorkStager {
         &'a mut self,
         cancellation: &'a brokk_bifrost_core::CancellationToken,
     ) -> SemanticRequest<'a> {
-        let request = match &self.execution {
-            Some(execution) => {
-                SemanticRequest::with_execution_budget(&mut self.budget, cancellation, execution)
-            }
-            None => SemanticRequest::new(&mut self.budget, cancellation),
-        };
+        let request = SemanticRequest::from_ancestry(
+            &mut self.budget,
+            cancellation,
+            self.execution.as_ref(),
+            self.heap_ancestry.clone(),
+        );
         let request = match &self.refusal_mark {
             Some(mark) => request.observing_refusals_since(mark.clone()),
             None => request,

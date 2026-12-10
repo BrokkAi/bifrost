@@ -1,6 +1,6 @@
 use super::*;
 use crate::analyzer::Language;
-use crate::analyzer::semantic::{SemanticRole, SourcePosition, SourceSpan};
+use crate::analyzer::semantic::{DurableValueIdentity, SemanticRole, SourcePosition, SourceSpan};
 
 #[test]
 fn distinct_binding_ordinals_keep_distinct_checkout_independent_fingerprints() {

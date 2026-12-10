@@ -22,8 +22,10 @@ use crate::cancellation::CancellationToken;
 use brokk_bifrost_analysis::analyzer::semantic::type_flow::{
     ClassIdentity, MemberAccessKind, MemberLookup, type_flow_adapter,
 };
+use brokk_bifrost_core::analyzer::structural::routes::CuratedExportSurface;
 use brokk_bifrost_core::analyzer::tree_walk::children_by_field_name;
-use brokk_bifrost_flow::type_flow::{ClassSetStatus, TypeFlowSitePurpose};
+use brokk_bifrost_flow_api::type_flow::result::ClassSetStatus;
+use brokk_bifrost_flow_api::type_flow::site::TypeFlowSitePurpose;
 use brokk_bifrost_python::declarations::{
     PythonParameterSplat, python_parameter_label_node, python_parameter_splat,
 };
@@ -182,6 +184,7 @@ pub(super) struct PythonSourceFile {
     text: Arc<str>,
     line_starts: std::sync::OnceLock<Vec<usize>>,
     tree: std::sync::OnceLock<Result<Arc<tree_sitter::Tree>, &'static str>>,
+    exports: std::sync::OnceLock<CuratedExportSurface>,
 }
 
 impl PythonSourceFile {
@@ -190,6 +193,7 @@ impl PythonSourceFile {
             text: Arc::from(text),
             line_starts: std::sync::OnceLock::new(),
             tree: std::sync::OnceLock::new(),
+            exports: std::sync::OnceLock::new(),
         }
     }
 
@@ -226,6 +230,22 @@ impl PythonSourceFile {
             } else {
                 Ok(tree)
             }
+        })
+    }
+
+    /// Resolve the module surface once for all declaration rows of this file.
+    fn exports(&self, analyzer: &dyn IAnalyzer, file: &ProjectFile) -> &CuratedExportSurface {
+        self.exports.get_or_init(|| {
+            let Ok(tree) = self.complete_tree() else {
+                return CuratedExportSurface::Unreadable;
+            };
+            let parsed = brokk_bifrost_python::declarations::parse_python_file(
+                analyzer.project(),
+                file,
+                &self.text,
+                tree,
+            );
+            brokk_bifrost_python::python_curated_exports(&parsed.resolution_facts)
         })
     }
 }
@@ -343,6 +363,7 @@ pub(super) fn make_row(
             is_override: None,
             is_property_accessor: None,
             entry_point: None,
+            script_module: None,
             public_method_count: None,
             has_inheritance: None,
             has_subclasses: None,
@@ -455,6 +476,322 @@ impl PythonTriState {
             Self::Unknown => "unknown",
         }
     }
+}
+
+fn script_module_candidate(
+    analyzer: &dyn IAnalyzer,
+    cache: &mut EnvironmentTraversalCache,
+    file: &ProjectFile,
+) -> Option<bool> {
+    if file.rel_path().file_name().and_then(|name| name.to_str()) == Some("__init__.py") {
+        return Some(false);
+    }
+    let source = cache.python_source_file(analyzer, file)?;
+    let tree = source.complete_tree().ok()?;
+    let root = tree.root_node();
+    // Bytes literals and f-strings in docstring position are not docstrings.
+    if !python_first_docstring_expression(root)
+        .ok()?
+        .is_some_and(|expression| python_docstring_literal(expression, source.text()))
+    {
+        return Some(false);
+    }
+    Some(named_children(root).into_iter().any(|node| {
+        node.kind() == "if_statement"
+            && super::python_imports::python_if_is_name_eq_main(node, source.text())
+    }))
+}
+
+fn wildcard_may_name_package(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    import: &crate::analyzer::ImportInfo,
+    candidate: &ProjectFile,
+) -> bool {
+    let Some(path) = &import.path else {
+        return false;
+    };
+    let parent_name = candidate
+        .rel_path()
+        .parent()
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str());
+    if path
+        .segments
+        .last()
+        .is_some_and(|segment| Some(segment.trim_start_matches('.')) == parent_name)
+    {
+        return true;
+    }
+    let Some(PythonImportDetails::FromImport { module, .. }) = python_import_details(import) else {
+        return false;
+    };
+    if !module.starts_with('.') {
+        return false;
+    }
+    let Some(package) = brokk_bifrost_python::imports::resolve_python_module_specifier(
+        analyzer.project(),
+        file,
+        &module,
+    ) else {
+        return false;
+    };
+    let components =
+        brokk_bifrost_python::declarations::python_project_module_components(candidate);
+    let candidate_package = components[..components.len().saturating_sub(1)].join(".");
+    package == candidate_package
+        || (!package.is_empty() && candidate_package.ends_with(&format!(".{package}")))
+}
+
+pub(super) fn classify_script_modules(
+    context: &mut super::python_import_cycles::PythonImportCycleContext<'_>,
+    cache: &mut EnvironmentTraversalCache,
+    rows: &[PipelineRow],
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+) -> HashMap<ProjectFile, &'static str> {
+    let analyzer = context.analyzer;
+    let cancellation = context.cancellation;
+    let mut results = HashMap::default();
+    let mut candidates = Vec::new();
+    for row in rows {
+        if let PipelineValue::Declaration(declaration) = &row.value {
+            let file = declaration.unit.source();
+            if file.language() == Language::Python && !results.contains_key(file) {
+                let value = match script_module_candidate(analyzer, cache, file) {
+                    Some(false) => "no",
+                    Some(true) => {
+                        candidates.push(file.clone());
+                        "unknown"
+                    }
+                    None => "unknown",
+                };
+                results.insert(file.clone(), value);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return results;
+    }
+    if brokk_bifrost_analysis::analyzer::read_attribution_records_reads(|| {
+        analyzer.read_ledger_attached()
+    }) {
+        analyzer.record_read(analyzer.workspace_scope_read_key(&[Language::Python]));
+    }
+    let files = analyzer.analyzed_files_for_language(Language::Python);
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return results;
+    }
+    let provider = files
+        .first()
+        .and_then(|file| analyzer.import_analysis_provider_for_file(file));
+    let imports = provider.and_then(|provider| provider.import_infos_for_files(&files));
+    use brokk_bifrost_analysis::analyzer::selected_source_gaps::{
+        covers_reverse_domain, record_refused_source_read, reverse_source_inventory,
+    };
+    let languages = analyzer.languages();
+    let mut gap_messages = std::collections::BTreeSet::new();
+    for source in reverse_source_inventory(analyzer) {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return results;
+        }
+        if covers_reverse_domain(&source, Language::Python, &languages) {
+            record_refused_source_read(analyzer, &source);
+            gap_messages.insert(source.message());
+        }
+    }
+    // The shared inventory omits binary refusals, but a binary Python file
+    // (e.g. a NUL-byte pkg/__init__.py) still decides what its package's
+    // imports load. It has no reusable file evidence, so the read is
+    // unattributed.
+    for (language, refused) in analyzer.known_refused_sources() {
+        use brokk_bifrost_core::analyzer::query_batch::{
+            KnownNonIndexedReason, SourceAdmissionRefusalCode,
+        };
+        if language == Language::Python
+            && matches!(
+                refused.reason(),
+                KnownNonIndexedReason::SourceAdmissionRefused {
+                    code: SourceAdmissionRefusalCode::Binary,
+                    ..
+                }
+            )
+        {
+            if brokk_bifrost_analysis::analyzer::read_attribution_records_reads(|| {
+                analyzer.read_ledger_attached()
+            }) {
+                analyzer.record_unattributed_read();
+            }
+            gap_messages.insert(format!(
+                "source admission refused {} as binary; it was not searched",
+                brokk_bifrost_analysis::analyzer::selected_source_gaps::bounded_path_text(
+                    &brokk_bifrost_core::path_utils::rel_path_string(&ProjectFile::new(
+                        analyzer.project().root(),
+                        refused.path(),
+                    ))
+                )
+            ));
+        }
+    }
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return results;
+    }
+    if !gap_messages.is_empty() {
+        // A hidden Python source leaves every candidate unknown: it may import
+        // a candidate, and it can also change what a visible import binds (a
+        // hidden pkg/__init__.py can define `command`, so `from pkg import
+        // command` need not load pkg/command.py even though the path resolver
+        // names it), so visible edges cannot prove "no" either.
+        const GAP_REASON: &str = "python_script_module: source inventory incomplete";
+        if !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.starts_with(GAP_REASON))
+        {
+            let messages = gap_messages.iter().collect::<Vec<_>>();
+            let mut diagnostic = incomplete_diagnostic(
+                CodeQueryDiagnosticCode::SourceAdmissionRefused,
+                Incompleteness::Content,
+                "python",
+                brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                    format_args!("{GAP_REASON}: {messages:?}"),
+                    format_args!("{GAP_REASON}"),
+                    messages.iter(),
+                ),
+                Vec::new(),
+            );
+            diagnostic.set_origin_paths(DiagnosticOriginPaths::for_language(Language::Python));
+            diagnostics.push(diagnostic);
+        }
+        return results;
+    }
+    if cancellation.is_some_and(CancellationToken::is_cancelled)
+        || !imports
+            .as_ref()
+            .is_some_and(|imports| files.iter().all(|file| imports.contains_key(file)))
+    {
+        return results;
+    }
+    let provider = provider.expect("complete imports require a provider");
+    let imports = imports.expect("complete imports require facts");
+    let mut stems: HashMap<&str, Vec<usize>> = HashMap::default();
+    let mut packages: HashMap<(std::path::PathBuf, String), Vec<usize>> = HashMap::default();
+    let mut unknown = vec![false; candidates.len()];
+    for (index, candidate) in candidates.iter().enumerate() {
+        let Some(stem) = candidate
+            .rel_path()
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+        else {
+            unknown[index] = true;
+            continue;
+        };
+        stems.entry(stem).or_default().push(index);
+        let components =
+            brokk_bifrost_python::declarations::python_project_module_components(candidate);
+        let package = components[..components.len().saturating_sub(1)].join(".");
+        let parent = candidate
+            .rel_path()
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""));
+        packages
+            .entry((parent.to_path_buf(), package))
+            .or_default()
+            .push(index);
+    }
+    // An interrupted walk reports every candidate unknown: which importers it
+    // reached first depends on map order, so partial verdicts are not stable.
+    let interrupted = |mut results: HashMap<ProjectFile, &'static str>| {
+        for candidate in &candidates {
+            results.insert(candidate.clone(), "unknown");
+        }
+        results
+    };
+    for (file, file_imports) in &imports {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return interrupted(results);
+        }
+        for import in file_imports {
+            let mut designated = std::collections::HashSet::new();
+            if let Some(path) = &import.path {
+                for segment in &path.segments {
+                    if let Some(indices) = stems.get(segment.trim_start_matches('.')) {
+                        designated.extend(indices.iter().copied());
+                    }
+                }
+            } else {
+                for name in [import.identifier.as_deref(), import.alias.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(indices) = stems.get(name) {
+                        designated.extend(indices.iter().copied());
+                    }
+                }
+            }
+            if import.is_wildcard {
+                for indices in packages.values() {
+                    if wildcard_may_name_package(analyzer, file, import, &candidates[indices[0]]) {
+                        designated.extend(indices.iter().copied());
+                    }
+                }
+            }
+            if designated.is_empty() {
+                continue;
+            }
+            if context.budget.import_edges_resolved >= context.limits.max_pipeline_rows {
+                super::python_import_cycles::report_script_module_budget_exhausted(
+                    diagnostics,
+                    "edge",
+                    context,
+                );
+                return interrupted(results);
+            }
+            context.budget.import_edges_resolved =
+                context.budget.import_edges_resolved.saturating_add(1);
+            let targets = provider.imported_files_from_infos(file, std::slice::from_ref(import));
+            for index in designated {
+                let candidate = &candidates[index];
+                let Some(targets) = &targets else {
+                    unknown[index] = true;
+                    continue;
+                };
+                if targets.contains(candidate) {
+                    results.insert(candidate.clone(), "no");
+                    continue;
+                }
+                let stem = candidate
+                    .rel_path()
+                    .file_stem()
+                    .and_then(|stem| stem.to_str());
+                if import.is_wildcard {
+                    if targets.is_empty()
+                        || targets.iter().any(|target| {
+                            target.rel_path().file_name().and_then(|name| name.to_str())
+                                == Some("__init__.py")
+                                && target.rel_path().parent() == candidate.rel_path().parent()
+                        })
+                    {
+                        unknown[index] = true;
+                    }
+                } else if targets.is_empty()
+                    || !targets.iter().any(|target| {
+                        target.rel_path().file_stem().and_then(|name| name.to_str()) == stem
+                    })
+                {
+                    unknown[index] = true;
+                }
+            }
+        }
+    }
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return interrupted(results);
+    }
+    // Dynamic imports, sys.modules/sys.path aliasing and symlinked module names are not considered.
+    for (index, candidate) in candidates.iter().enumerate() {
+        if !unknown[index] && results.get(candidate) != Some(&"no") {
+            results.insert(candidate.clone(), "yes");
+        }
+    }
+    results
 }
 
 #[derive(Default)]
@@ -612,10 +949,11 @@ fn python_class_test_scope(
         let Some(provider) = analyzer.python_class_hierarchy_provider_for(unit) else {
             return PythonTriState::Unknown;
         };
-        let hierarchy = provider.class_hierarchy(unit, None);
-        let Some(premise) = hierarchy_premise(analyzer, unit, &hierarchy) else {
+        let hierarchy = provider.declaration_base_hierarchy(unit, None);
+        let Some(mut premise) = hierarchy_premise(analyzer, unit, &hierarchy) else {
             return PythonTriState::Unknown;
         };
+        premise.fact_kind = "declaration_hierarchy";
         premises.push(premise);
         if hierarchy.outcome != PythonHierarchyOutcome::Complete {
             return PythonTriState::Unknown;
@@ -1221,7 +1559,7 @@ pub(super) mod find_exact_node_descents {
     }
 }
 
-fn python_first_docstring_expression(scope: Node<'_>) -> Result<Option<Node<'_>>, ()> {
+pub(super) fn python_first_docstring_expression(scope: Node<'_>) -> Result<Option<Node<'_>>, ()> {
     let body = match scope.kind() {
         "module" => scope,
         "class_definition" | "function_definition" => scope.child_by_field_name("body").ok_or(())?,
@@ -1242,13 +1580,44 @@ fn python_first_docstring_expression(scope: Node<'_>) -> Result<Option<Node<'_>>
     };
     let mut expression = *expression;
     while expression.kind() == "parenthesized_expression" {
-        let children = named_children(expression);
+        // Comments may sit inside the parentheses of a multiline docstring.
+        let children = named_children(expression)
+            .into_iter()
+            .filter(|child| child.kind() != "comment")
+            .collect::<Vec<_>>();
         let [child] = children.as_slice() else {
             return Ok(None);
         };
         expression = *child;
     }
     Ok(matches!(expression.kind(), "string" | "concatenated_string").then_some(expression))
+}
+
+pub(super) fn python_docstring_literal(expression: Node<'_>, source: &str) -> bool {
+    let parts = if expression.kind() == "concatenated_string" {
+        named_children(expression)
+    } else {
+        vec![expression]
+    };
+    !parts.is_empty()
+        && parts.into_iter().all(|part| {
+            if part.kind() != "string" {
+                return false;
+            }
+            let mut cursor = part.walk();
+            let Some(start) = part
+                .children(&mut cursor)
+                .find(|child| child.kind() == "string_start")
+            else {
+                return false;
+            };
+            node_text(source, start).is_some_and(|token| {
+                token
+                    .bytes()
+                    .take_while(u8::is_ascii_alphabetic)
+                    .all(|byte| !matches!(byte.to_ascii_lowercase(), b'b' | b'f'))
+            }) && python_is_string_constant(part)
+        })
 }
 
 fn python_code_line_count(scope: Node<'_>) -> usize {
@@ -1389,9 +1758,14 @@ fn python_property_decorator(definition: Node<'_>, source: &str) -> Option<bool>
     }
 }
 
-fn python_scope_is_public(analyzer: &dyn IAnalyzer, unit: &CodeUnit) -> Option<bool> {
+fn python_scope_is_public(
+    analyzer: &dyn IAnalyzer,
+    unit: &CodeUnit,
+    source: &PythonSourceFile,
+) -> Option<bool> {
     let mut current = unit.clone();
     let mut visited = HashSet::default();
+    let mut ancestor = false;
     loop {
         if !visited.insert(current.clone()) {
             return None;
@@ -1405,10 +1779,32 @@ fn python_scope_is_public(analyzer: &dyn IAnalyzer, unit: &CodeUnit) -> Option<b
                 .all(|component| !component.starts_with('_')),
             );
         }
+        if ancestor && current.is_function() {
+            return Some(false);
+        }
         if current.terminal_name().starts_with('_') {
             return Some(false);
         }
-        current = analyzer.parent_of(&current)?;
+        let parent = analyzer.parent_of(&current)?;
+        if parent.is_module() || parent.is_file_scope() {
+            if !brokk_bifrost_python::declarations::python_project_module_components(
+                parent.source(),
+            )
+            .iter()
+            .all(|component| !component.starts_with('_'))
+            {
+                return Some(false);
+            }
+            return match source.exports(analyzer, unit.source()) {
+                CuratedExportSurface::Absent => Some(true),
+                CuratedExportSurface::Listed(names) => {
+                    Some(names.contains(current.terminal_name()))
+                }
+                CuratedExportSurface::PartiallyListed(_) | CuratedExportSurface::Unreadable => None,
+            };
+        }
+        current = parent;
+        ancestor = true;
     }
 }
 
@@ -1426,19 +1822,50 @@ pub(super) fn python_definition_node<'tree>(
     } else {
         return None;
     };
-    let target_range = range.start_byte..range.end_byte;
-    find_exact_node(tree.root_node(), &target_range, &[kind]).or_else(|| {
-        if !unit.is_function() {
-            return None;
-        }
-        named_children(find_exact_node(
-            tree.root_node(),
-            &target_range,
-            &["decorated_definition"],
-        )?)
-        .into_iter()
-        .find(|child| child.kind() == "function_definition")
+    python_definition_at(tree.root_node(), &(range.start_byte..range.end_byte), kind)
+}
+
+/// The class or def of `kind` whose range is exactly `range`. A decorated
+/// definition's range is its `decorated_definition` wrapper, so the wrapper is
+/// unwrapped for classes and defs alike (#15717).
+fn python_definition_at<'tree>(
+    root: Node<'tree>,
+    range: &std::ops::Range<usize>,
+    kind: &str,
+) -> Option<Node<'tree>> {
+    find_exact_node(root, range, &[kind]).or_else(|| {
+        named_children(find_exact_node(root, range, &["decorated_definition"])?)
+            .into_iter()
+            .find(|child| child.kind() == kind)
     })
+}
+
+/// The range a declaration-level Python rule row is reported at: the name of
+/// a class or def, which sits on its header line even when decorators come
+/// first, and the first line of a module. A finding's primary region decides
+/// which edits touch it, so it must not cover the body or the file (#15627).
+///
+/// A module has no header, so its first line stands for the place a module
+/// docstring would begin. An empty first line gives an empty range at the start
+/// of the file, which still renders on line 1.
+///
+/// `None` when a recovered parse left a class or def without a name.
+pub(super) fn python_declaration_header_anchor(
+    definition: Node<'_>,
+    source: &str,
+) -> Option<std::ops::Range<usize>> {
+    match definition.kind() {
+        "module" => {
+            let first_line = source.split('\n').next().unwrap_or_default();
+            Some(0..first_line.trim_end_matches('\r').len())
+        }
+        "class_definition" | "function_definition" => definition
+            .child_by_field_name("name")
+            .map(|name| name.byte_range()),
+        kind => {
+            panic!("a Python declaration row is anchored on a module, class or def, not {kind}")
+        }
+    }
 }
 
 pub(super) fn python_range_for_unit(analyzer: &dyn IAnalyzer, unit: &CodeUnit) -> Option<Range> {
@@ -1450,7 +1877,7 @@ pub(super) fn python_method_non_trivial(
     environment_cache: &mut EnvironmentTraversalCache,
     semantic: &mut SemanticQueryContext<'_>,
     method: &CodeUnit,
-    occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    occurrences: &dyn super::python_call_relations::Rows,
 ) -> Option<bool> {
     let range = python_range_for_unit(analyzer, method)?;
     let python_source = environment_cache.python_source_file(analyzer, method.source())?;
@@ -1523,7 +1950,7 @@ fn python_method_delegates_same_name(
     method_name: &str,
     receiver: Option<&(String, std::ops::Range<usize>)>,
     source: &str,
-    occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+    occurrences: &dyn super::python_call_relations::Rows,
 ) -> Option<bool> {
     if statement.kind() != "expression_statement" {
         return Some(false);
@@ -1554,7 +1981,7 @@ fn python_method_delegates_same_name(
     {
         let super_name = object.child_by_field_name("function")?;
         let row = python_reference_at(occurrences, super_name)?;
-        return python_builtin_super_identity(row);
+        return python_builtin_super_identity(&row);
     }
 
     let Some((receiver_name, receiver_range)) = receiver else {
@@ -1571,22 +1998,21 @@ fn python_method_delegates_same_name(
         return Some(false);
     }
     let argument_row = python_reference_at(occurrences, argument)?;
-    if !python_reference_is_parameter(argument_row, receiver_range) {
+    if argument_row.target.is_undecided() {
+        return None;
+    }
+    if !python_reference_is_parameter(&argument_row, receiver_range) {
         return Some(false);
     }
     let class_row = python_reference_at(occurrences, object)?;
-    python_reference_is_class(class_row)
+    python_reference_is_class(&class_row)
 }
 
-fn python_reference_at<'a>(
-    rows: &'a [crate::analyzer::structural::occurrence_rows::OccurrenceRow],
+fn python_reference_at(
+    rows: &dyn super::python_call_relations::Rows,
     node: Node<'_>,
-) -> Option<&'a crate::analyzer::structural::occurrence_rows::OccurrenceRow> {
-    rows.iter().find(|row| {
-        row.class == crate::analyzer::structural::OccurrenceClass::Reference
-            && row.range.start_byte == node.start_byte()
-            && row.range.end_byte == node.end_byte()
-    })
+) -> Option<crate::analyzer::structural::occurrence_rows::OccurrenceRow> {
+    rows.reference(node.start_byte(), node.end_byte())
 }
 
 fn python_builtin_super_identity(
@@ -1874,10 +2300,12 @@ fn python_method_override_answer(
                 DerivationExecutionCause::Provider,
             ));
         };
-        let answer = provider.method_override(unit, cancellation);
-        premises.push(override_premise(analyzer, unit, &answer).ok_or(
+        let answer = provider.declaration_method_override(unit, cancellation);
+        let mut premise = override_premise(analyzer, unit, &answer).ok_or(
             PythonRuleFactFailure::content("override_premise_anchor_unavailable"),
-        )?);
+        )?;
+        premise.fact_kind = "declaration_override";
+        premises.push(premise);
         match answer.outcome {
             PythonOverrideOutcome::Overrides | PythonOverrideOutcome::NoOverride => {
                 Ok(Some(answer))
@@ -1905,7 +2333,8 @@ fn report_rule_fact_incomplete(
     reason: &'static str,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) {
-    let message = format!("{namespace}: {reason} at {}", rel_path_string(file));
+    let message =
+        brokk_bifrost_core::bounded_prose!("{namespace}: {reason} at {}", rel_path_string(file));
     if diagnostics.iter().any(|diagnostic| {
         diagnostic.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial
             && diagnostic.language == "python"
@@ -1918,6 +2347,7 @@ fn report_rule_fact_incomplete(
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness,
@@ -1971,6 +2401,7 @@ pub(super) fn documentation_expansions(
     analyzer: &dyn IAnalyzer,
     environment_cache: &mut EnvironmentTraversalCache,
     declaration: &DeclarationValue,
+    script_module: &'static str,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
@@ -1991,7 +2422,6 @@ pub(super) fn documentation_expansions(
         );
         return Vec::new();
     };
-    let anchor = declaration.range.start_byte..declaration.range.end_byte;
     let source = python_source.text();
     let Ok(tree) = python_source.complete_tree() else {
         report_documentation_incomplete(
@@ -2011,7 +2441,9 @@ pub(super) fn documentation_expansions(
         );
         return Vec::new();
     };
-    let Some(public) = python_scope_is_public(analyzer, unit) else {
+    let anchor = python_declaration_header_anchor(node, source)
+        .expect("a complete Python tree names every class and def");
+    let Some(public) = python_scope_is_public(analyzer, unit, &python_source) else {
         let mut fact = make_row(
             Incompleteness::Content,
             "documentation",
@@ -2023,10 +2455,11 @@ pub(super) fn documentation_expansions(
             "none",
             false,
             Some(format!(
-                "{PYTHON_DOCUMENTATION_REASON}: enclosing scope unavailable"
+                "{PYTHON_DOCUMENTATION_REASON}: public scope or module exports unavailable"
             )),
         );
         fact.row.lines_of_code = Some(python_code_line_count(node));
+        fact.row.script_module = Some(script_module);
         return vec![pipeline_expansion(PipelineValue::PythonRuleFact(Box::new(
             fact,
         )))];
@@ -2171,6 +2604,7 @@ pub(super) fn documentation_expansions(
                         fact.row.is_property_accessor = is_property_accessor;
                         fact.row.test_scope = Some(test_scope.label());
                         fact.row.entry_point = Some(entry_point.label());
+                        fact.row.script_module = Some(script_module);
                         return vec![pipeline_expansion(PipelineValue::PythonRuleFact(Box::new(
                             fact,
                         )))];
@@ -2208,7 +2642,6 @@ pub(super) fn documentation_expansions(
     } else {
         "issue"
     };
-    let anchor = declaration.range.start_byte..declaration.range.end_byte;
     let mut fact = make_row(
         incompleteness,
         "documentation",
@@ -2231,6 +2664,7 @@ pub(super) fn documentation_expansions(
     fact.row.is_property_accessor = is_property_accessor;
     fact.row.test_scope = Some(test_scope.label());
     fact.row.entry_point = Some(entry_point.label());
+    fact.row.script_module = Some(script_module);
     vec![pipeline_expansion(PipelineValue::PythonRuleFact(Box::new(
         fact,
     )))]
@@ -2322,7 +2756,6 @@ pub(super) fn useless_class_expansions(
     }
     let file = unit.source();
     let python_source = environment_cache.python_source_file(analyzer, file);
-    let anchor = declaration.range.start_byte..declaration.range.end_byte;
     let Some(python_source) = python_source else {
         report_useless_class_incomplete(
             Incompleteness::Operational(DerivationExecutionCause::Provider),
@@ -2363,6 +2796,8 @@ pub(super) fn useless_class_expansions(
         );
         return Vec::new();
     };
+    let anchor =
+        python_declaration_header_anchor(class, source).expect("the class name was just read");
 
     let mut incompleteness = Incompleteness::Content;
     let mut reason = None;
@@ -2378,7 +2813,7 @@ pub(super) fn useless_class_expansions(
         complete = false;
         reason.get_or_insert("enclosing_scope_unavailable");
     }
-    let scope_is_public = python_scope_is_public(analyzer, unit);
+    let scope_is_public = python_scope_is_public(analyzer, unit, &python_source);
     if scope_is_public.is_none() {
         complete = false;
         reason.get_or_insert("public_scope_unavailable");
@@ -2556,8 +2991,17 @@ pub(super) fn overly_complex_delete_expansions(
     }
 
     let file = unit.source();
-    let anchor = declaration.range.start_byte..declaration.range.end_byte;
     let python_source = environment_cache.python_source_file(analyzer, file);
+    // The method's name. Without a parse that finds it the row is open and
+    // never a finding, and keeps the whole declaration.
+    let header_anchor = python_source.as_deref().and_then(|python_source| {
+        let tree = python_source.tree().ok()?;
+        let definition = python_definition_node(tree, unit, &declaration.range)?;
+        python_declaration_header_anchor(definition, python_source.text())
+    });
+    let anchor = header_anchor
+        .clone()
+        .unwrap_or(declaration.range.start_byte..declaration.range.end_byte);
     let mut incompleteness = Incompleteness::Content;
     let mut reason = None;
     let mut hierarchy_premises = Vec::new();
@@ -2631,6 +3075,10 @@ pub(super) fn overly_complex_delete_expansions(
     };
 
     let complete = complexity.is_some();
+    debug_assert!(
+        !complete || header_anchor.is_some(),
+        "a complete destructor row is anchored on its name"
+    );
     let mut fact = make_row(
         incompleteness,
         "overly_complex_delete",
@@ -4321,13 +4769,22 @@ pub(super) fn iterator_return_protocol_expansions(
                         None,
                     )
                 } else if let ClassIdentity::Workspace(class_unit) = &class
-                    && let Some(class_anchor) = python_range_for_unit(analyzer, class_unit)
+                    && let Some(class_range) = python_range_for_unit(analyzer, class_unit)
                 {
                     let class_file = class_unit.source();
-                    if let Some(class_source) =
-                        environment_cache.python_source_file(analyzer, class_file)
-                    {
-                        let anchor = class_anchor.start_byte..class_anchor.end_byte;
+                    // The class's name; a class whose source or name is
+                    // unavailable cannot be anchored.
+                    let class_source = environment_cache
+                        .python_source_file(analyzer, class_file)
+                        .and_then(|class_source| {
+                            let tree = class_source.tree().ok()?;
+                            let definition =
+                                python_definition_node(tree, class_unit, &class_range)?;
+                            let anchor =
+                                python_declaration_header_anchor(definition, class_source.text())?;
+                            Some((class_source, anchor))
+                        });
+                    if let Some((class_source, anchor)) = class_source {
                         make_row(
                             Incompleteness::Content,
                             "iterator_return_protocol",
@@ -4422,63 +4879,63 @@ fn python_iterator_return_facts(
 ) -> (std::ops::Range<usize>, Option<bool>) {
     let span = procedure.locator.anchor().span();
     let procedure_range = span.start_byte() as usize..span.end_byte() as usize;
-    if is_generator {
-        return (procedure_range, Some(false));
-    }
     let source = python_source.text();
-    let Ok(tree) = python_source.complete_tree() else {
-        return (procedure_range, None);
+    // A recovered parse still finds the def and its name, which is all the
+    // generator verdict needs; the receiver verdict below needs a complete one.
+    let tree = python_source.tree().ok();
+    let function = tree.and_then(|tree| {
+        python_definition_at(tree.root_node(), &procedure_range, "function_definition")
+    });
+    // The method's name. Without a def to read it from, the row keeps the
+    // whole procedure.
+    let anchor = function
+        .and_then(|function| python_declaration_header_anchor(function, source))
+        .unwrap_or(procedure_range);
+    if is_generator {
+        return (anchor, Some(false));
+    }
+    let (Some(tree), Some(function)) = (tree, function) else {
+        return (anchor, None);
     };
-    let function = find_exact_node(tree.root_node(), &procedure_range, &["function_definition"])
-        .or_else(|| {
-            let decorated = find_exact_node(
-                tree.root_node(),
-                &procedure_range,
-                &["decorated_definition"],
-            )?;
-            named_children(decorated)
-                .into_iter()
-                .find(|child| child.kind() == "function_definition")
-        });
-    let Some(function) = function else {
-        return (procedure_range, None);
-    };
+    if tree.root_node().has_error() {
+        return (anchor, None);
+    }
     let Some(parameters) = function.child_by_field_name("parameters") else {
-        return (procedure_range, None);
+        return (anchor, None);
     };
     let Some(receiver) = named_children(parameters)
         .into_iter()
         .find_map(|parameter| parameter_name(parameter, source))
     else {
-        return (procedure_range, None);
+        return (anchor, None);
     };
     let Some(return_node) = tree
         .root_node()
         .named_descendant_for_byte_range(return_range.start, return_range.end)
     else {
-        return (procedure_range, None);
+        return (anchor, None);
     };
     if return_node.start_byte() != return_range.start || return_node.end_byte() != return_range.end
     {
-        return (procedure_range, None);
+        return (anchor, None);
     }
     let expression = if return_node.kind() == "return_statement" {
         let expressions = named_children(return_node);
         let [expression] = expressions.as_slice() else {
-            return (procedure_range, Some(false));
+            return (anchor, Some(false));
         };
         *expression
     } else {
         return_node
     };
     let Some(expression) = unwrap_parenthesized(expression) else {
-        return (procedure_range, None);
+        return (anchor, None);
     };
     let returns_receiver = Some(
         expression.kind() == "identifier"
             && node_text(source, expression) == Some(receiver.as_str()),
     );
-    (procedure_range, returns_receiver)
+    (anchor, returns_receiver)
 }
 
 /// The builtin spelling of an occurrence row that the builtin-identity step
@@ -4740,7 +5197,7 @@ fn report_uninitialized_variable_incomplete(
     row: &crate::analyzer::structural::occurrence_rows::OccurrenceRow,
     reason: impl std::fmt::Display,
 ) {
-    let message = format!(
+    let message = brokk_bifrost_core::bounded_prose!(
         "{PYTHON_UNINITIALIZED_VARIABLE_REASON}: {} at {}:{} ({reason})",
         row.effective_spelling(),
         super::rel_path_string(&row.file),
@@ -4758,6 +5215,7 @@ fn report_uninitialized_variable_incomplete(
         ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
+        undecided_call_sites: Default::default(),
         call_relation_facts: None,
         uses_omissions: Vec::new(),
         incompleteness,
@@ -4943,7 +5401,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
         .events
         .iter()
         .filter(|event| {
-            let brokk_bifrost_flow::flow_state::FlowSubject::Binding { value } = &event.subject
+            let brokk_bifrost_flow_api::flow_state::FlowSubject::Binding { value } = &event.subject
             else {
                 return false;
             };
@@ -4965,7 +5423,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
                         })
                     })
             });
-            event.event_class == brokk_bifrost_flow::flow_state::StateEventClass::Read
+            event.event_class == brokk_bifrost_flow_lib::flow_state::StateEventClass::Read
                 && event.site.file == row.file
                 && (event.site.ast_id.as_deref() == Some(occurrence_ast_id.as_str())
                     || (event.site.range.start_byte <= row.range.start_byte
@@ -4985,7 +5443,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
         );
         return Vec::new();
     };
-    let brokk_bifrost_flow::flow_state::FlowSubject::Binding { value } = &read.subject else {
+    let brokk_bifrost_flow_api::flow_state::FlowSubject::Binding { value } = &read.subject else {
         report_uninitialized_variable_incomplete(
             diagnostics,
             Incompleteness::Content,
@@ -5044,9 +5502,12 @@ pub(super) fn uninitialized_variable_expansions<'a>(
     let read_failure_is_handled =
         derivation.binding_read_failure_is_handled(&procedure.handle, read.event);
     let uncancelled = CancellationToken::new();
-    let mut request = brokk_bifrost_flow::flow_state::FlowStateRequest::new(
+    let mut request = brokk_bifrost_flow_lib::flow_state::FlowStateRequest::new(
         cancellation.unwrap_or(&uncancelled),
-        brokk_bifrost_flow::flow_state::FlowStateRequestMemos::new(workspace.retention_budget()),
+        brokk_bifrost_flow_lib::flow_state::FlowStateRequestMemos::new(
+            workspace.retention_budget(),
+        ),
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
     );
     let initialization =
         derivation.binding_initialization_at_read(&procedure.handle, read.event, &mut request);
@@ -5055,9 +5516,11 @@ pub(super) fn uninitialized_variable_expansions<'a>(
     }
 
     match initialization {
-        brokk_bifrost_flow::flow_state::BindingInitializationAnswer::Proven
-        | brokk_bifrost_flow::flow_state::BindingInitializationAnswer::Unreachable => Vec::new(),
-        brokk_bifrost_flow::flow_state::BindingInitializationAnswer::MayBeUninitialized => {
+        brokk_bifrost_flow_api::flow_state::BindingInitializationAnswer::Proven
+        | brokk_bifrost_flow_api::flow_state::BindingInitializationAnswer::Unreachable => {
+            Vec::new()
+        }
+        brokk_bifrost_flow_api::flow_state::BindingInitializationAnswer::MayBeUninitialized => {
             let fact = make_row(
                 Incompleteness::Content,
                 "undefined_placeholder_variable",
@@ -5074,8 +5537,8 @@ pub(super) fn uninitialized_variable_expansions<'a>(
                 fact,
             )))]
         }
-        brokk_bifrost_flow::flow_state::BindingInitializationAnswer::Open { reasons } => {
-            use brokk_bifrost_flow::flow_state::FlowStateIncompleteReason as Reason;
+        brokk_bifrost_flow_api::flow_state::BindingInitializationAnswer::Open { reasons } => {
+            use brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason as Reason;
             let incompleteness = reasons
                 .iter()
                 .fold(Incompleteness::Content, |cause, reason| {
@@ -5104,11 +5567,13 @@ pub(super) fn uninitialized_variable_expansions<'a>(
                         Reason::AxisUnsupported(_)
                         | Reason::ControlProjectionRejected { .. }
                         | Reason::ModeledControlProjectionIncomplete { .. }
+                        | Reason::GoPanicTerminatorUnproven
                         | Reason::LoweringGap { .. }
                         | Reason::PropertyBaseNotCanonical { .. }
                         | Reason::SelectedPropertyEndpointUnavailable { .. }
                         | Reason::BindingWithoutEstablishment { .. }
-                        | Reason::BindingStateNotClosed { .. } => Incompleteness::Content,
+                        | Reason::BindingStateNotClosed { .. }
+                        | Reason::PropertyAxesNotDerived => Incompleteness::Content,
                     })
                 });
             report_uninitialized_variable_incomplete(
@@ -5548,6 +6013,7 @@ pub(super) fn tuple_return_group_expansions(
         Some(PYTHON_TUPLE_GROUP_REASON.to_string()),
     );
     if let Some(facts) = procedure_return_facts(analyzer, traversal, procedure) {
+        value.incompleteness = facts.incompleteness;
         let tuple_count = facts.tuple_arities.len();
         let distinct_tuple_arities = facts
             .tuple_arities
@@ -5693,7 +6159,7 @@ pub(super) fn tuple_return_assignment_expansions(
         end_line: call_range.end_line,
     };
     let (target, cause) = exact_local_dispatch_target(semantic, &seed.file, dispatch_range);
-    value.incompleteness = value.incompleteness.combine(cause);
+    value.incompleteness = cause.combine(value.incompleteness);
     let Some((target_id, unit)) = target else {
         return vec![pipeline_expansion(PipelineValue::PythonRuleFact(Box::new(
             value,
@@ -5714,6 +6180,7 @@ pub(super) fn tuple_return_assignment_expansions(
             value,
         )))];
     };
+    value.incompleteness = cause.combine(facts.incompleteness);
     value.row.tuple_return_count = Some(facts.tuple_arities.len());
     value.row.annotated = Some(facts.annotated);
     value.row.is_async = Some(facts.is_async);
@@ -6099,7 +6566,7 @@ fn raise_operand(raise: Node<'_>) -> Option<Node<'_>> {
         .or_else(|| raise.named_child(0))
 }
 
-fn unwrap_parenthesized(mut node: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn unwrap_parenthesized(mut node: Node<'_>) -> Option<Node<'_>> {
     while node.kind() == "parenthesized_expression" {
         node = node.named_child(0)?;
     }

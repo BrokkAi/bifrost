@@ -20,3 +20,19 @@
 10979-csharp-source-producer-identity
 12745-jvm-external-receipt-carry
 12804-csharp-input-identity
+8685-csharp-array-initializer-stores
+# 16612: a C# pattern binding point continues with a Normal edge, not a second guard arm.
+16612-csharp-is-binding-normal-edge
+# 17507: a by-value C# struct argument is read whole after its copied slots, before the invocation.
+17507-csharp-by-value-struct-taint
+# 17582: a C# struct returned by value is read whole after its copied slots, and exact static calls carry their declared return type.
+17582-csharp-struct-return-filled-copy
+# 18662: a C# switch expression names its failure and pattern-operation exceptions in one dispatch gap.
+18662-csharp-switch-expression-one-exception-gap
+18304-csharp-static-memory-gap
+17795-nonrust-value-repairs
+
+# 18913: an untyped positional pattern such as `(1, 2)` (parsed as a constant tuple) now records the pattern-operation gap.
+18913-csharp-untyped-positional-pattern-gap
+19036-constructor-preserves-allocation
+19291-constructor-chaining-special-dispatch

@@ -17,11 +17,10 @@ exclude = ["tests/**"]
 name = "brokk_bifrost_php"
 
 [dependencies]
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5" }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0" }
 mago-allocator = "=1.43.0"
 mago-database = "=1.43.0"
 mago-phpdoc-syntax = "=1.43.0"
-regex = "1.12.2"
 serde_json = "1.0.145"
 tree-sitter = "0.25.10"
 # tree-sitter-php is a grammar generation behind the fleet's 0.25 line. It is
@@ -33,6 +32,7 @@ workspace-hack.workspace = true
 
 [dev-dependencies]
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
+tempfile = "3.23.0"
 
 [lints]
 workspace = true

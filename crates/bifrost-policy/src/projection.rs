@@ -8,6 +8,7 @@
 //! boundary; it is deliberately not described as a proof that a solver really
 //! exhausted its state space.
 
+use crate::finding_identity::PolicyFindingIdExt;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -154,6 +155,7 @@ impl<'a> TaintProjectionAuthority<'a> {
             diagnostics_truncated,
             work,
             authored_arm_closures,
+            gap_sites,
         } = payload;
         TaintProjectionBatch {
             seal: self.seal.clone(),
@@ -165,6 +167,7 @@ impl<'a> TaintProjectionAuthority<'a> {
             diagnostics_truncated,
             work,
             authored_arm_closures,
+            gap_sites,
         }
     }
 }
@@ -636,6 +639,9 @@ impl<'de> de::Visitor<'de> for TypestateProjectedFindingVisitor<'_> {
 /// Unsealed taint adapter output. The production evaluator binds this payload
 /// to its freshly minted authority before validation and assembly.
 pub(crate) struct TaintProjectionPayload {
+    pub(crate) gap_sites: brokk_bifrost_rql_api::structural::results::GapSiteAccumulator<
+        crate::PolicyIncompleteReason,
+    >,
     /// The engine that answered the policy, or `None` when the run failed or
     /// was refused before an engine was chosen.
     pub(crate) engine: Option<crate::taint_policy::TaintEngine>,
@@ -669,6 +675,9 @@ pub(crate) struct TypestateProjectionPayload {
 /// downgrades it for every rejection, omission, weak anchor, truncation, and
 /// report budget event observed during projection and retention.
 pub(crate) struct TaintProjectionBatch {
+    gap_sites: brokk_bifrost_rql_api::structural::results::GapSiteAccumulator<
+        crate::PolicyIncompleteReason,
+    >,
     seal: ProjectionSeal,
     pub(crate) engine: Option<crate::taint_policy::TaintEngine>,
     pub(crate) scope: Option<crate::PolicyRunScope>,
@@ -757,6 +766,7 @@ pub(crate) fn validate_taint_batch(
     if batch.seal != authority.seal {
         return Err(ProjectionAuthorityError::AuthorityMismatch);
     }
+    let mut sites = batch.gap_sites;
     let mut completion = batch.completion;
     batch.work.record_diagnostic_refusals(&batch.diagnostics);
     let mut diagnostics = batch.diagnostics;
@@ -764,7 +774,7 @@ pub(crate) fn validate_taint_batch(
     if normalize_policy_diagnostics_bounded(&mut diagnostics, budget.max_diagnostics()) {
         batch.work.record_budget_refusal("policy/diagnostics");
         diagnostics_truncated = true;
-        completion.mark_inconclusive(PolicyIncompleteReason::ReportRetentionBudget);
+        completion.reflect_truncated_diagnostics(&diagnostics);
     }
     for projection in &mut batch.projections {
         projection.pairs.sort_by(|left, right| {
@@ -877,6 +887,10 @@ pub(crate) fn validate_taint_batch(
                             );
                         }
                         if projection.anchor.stability() == FindingIdentityStability::Weak {
+                            sites.record(
+                                PolicyIncompleteReason::StableAnchorUnavailable,
+                                weak_anchor_site(&projection.report.primary),
+                            );
                             record_weak_anchor(
                                 &mut diagnostics,
                                 &mut diagnostics_truncated,
@@ -906,7 +920,7 @@ pub(crate) fn validate_taint_batch(
         }
     }
     if diagnostics_truncated {
-        completion.mark_inconclusive(PolicyIncompleteReason::ReportRetentionBudget);
+        completion.reflect_truncated_diagnostics(&diagnostics);
     }
     for projection in &projections {
         omitted_finding_ids.remove(&PolicyFindingId::from_taint_anchor(
@@ -927,6 +941,7 @@ pub(crate) fn validate_taint_batch(
     );
     // A surviving sibling ID cannot cancel an actual refused record.
     work.add_retention_omitted_findings(retention_omitted_records);
+    completion = completion_with_projection_sites(completion, sites);
     Ok(ValidatedTaintProjectionBatch {
         projections,
         completion,
@@ -945,6 +960,7 @@ pub(crate) fn validate_typestate_batch(
     if batch.seal != authority.seal {
         return Err(ProjectionAuthorityError::AuthorityMismatch);
     }
+    let mut sites = brokk_bifrost_rql_api::structural::results::GapSiteAccumulator::default();
     let mut completion = batch.completion;
     batch.work.record_diagnostic_refusals(&batch.diagnostics);
     let mut diagnostics = batch.diagnostics;
@@ -952,7 +968,7 @@ pub(crate) fn validate_typestate_batch(
     if normalize_policy_diagnostics_bounded(&mut diagnostics, budget.max_diagnostics()) {
         batch.work.record_budget_refusal("policy/diagnostics");
         diagnostics_truncated = true;
-        completion.mark_inconclusive(PolicyIncompleteReason::ReportRetentionBudget);
+        completion.reflect_truncated_diagnostics(&diagnostics);
     }
     let (unique_projections, conflicting_projections) =
         reject_duplicate_typestate_envelopes(authority, batch.projections);
@@ -1017,6 +1033,10 @@ pub(crate) fn validate_typestate_batch(
                     );
                 }
                 if projection.anchor.stability() == FindingIdentityStability::Weak {
+                    sites.record(
+                        PolicyIncompleteReason::StableAnchorUnavailable,
+                        weak_anchor_site(&projection.report.primary),
+                    );
                     record_weak_anchor(
                         &mut diagnostics,
                         &mut diagnostics_truncated,
@@ -1057,7 +1077,7 @@ pub(crate) fn validate_typestate_batch(
         }
     }
     if diagnostics_truncated {
-        completion.mark_inconclusive(PolicyIncompleteReason::ReportRetentionBudget);
+        completion.reflect_truncated_diagnostics(&diagnostics);
     }
     for projection in &projections {
         omitted_finding_ids.remove(&PolicyFindingId::from_typestate_anchor(
@@ -1090,6 +1110,7 @@ pub(crate) fn validate_typestate_batch(
         }
         subjects.retain_finding_counts(&original_counts, &retained_counts);
     }
+    completion = completion_with_projection_sites(completion, sites);
     Ok(ValidatedTypestateProjectionBatch {
         projections,
         completion,
@@ -2116,7 +2137,7 @@ fn validate_taint_facts(
     for source_fact in facts.source_facts.iter().cloned() {
         let source_endpoint = source_fact.source_endpoint.clone();
         // A projected origin endpoint is either a declared source or a
-        // declared entry point; both are source-shaped endpoints (#2692).
+        // declared parameter entry point; execution-only roots cannot mint facts.
         let source = authority
             .spec
             .sources
@@ -2406,7 +2427,7 @@ fn record_rejection(
         PolicyIncompleteReason::BatchFindingLimit
         | PolicyIncompleteReason::ProjectionScenarioMembershipBudget => {
             crate::finding::PolicyDiagnosticExecutionCause::Known(Some(
-                brokk_bifrost_rql::DiagnosticExecutionCause::Budget,
+                brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget,
             ))
         }
         _ => crate::finding::PolicyDiagnosticExecutionCause::Other,
@@ -2434,6 +2455,42 @@ fn record_rejection(
         diagnostics.record_omitted_severity(PolicyDiagnosticSeverity::Warning);
         *diagnostics_truncated = true;
     }
+}
+
+fn completion_with_projection_sites(
+    completion: PolicyRunCompletion,
+    sites: brokk_bifrost_rql_api::structural::results::GapSiteAccumulator<PolicyIncompleteReason>,
+) -> PolicyRunCompletion {
+    match completion {
+        PolicyRunCompletion::Inconclusive { reasons, scope, .. } => {
+            let sites = sites.map_groups(|reason| reasons.contains(reason).then_some(*reason));
+            crate::evaluator::completion_with_policy_sites(reasons, scope, sites)
+        }
+        other => other,
+    }
+}
+
+fn weak_anchor_site(
+    location: &PolicySourceLocation,
+) -> Option<brokk_bifrost_rql_api::structural::results::GapSite> {
+    use brokk_bifrost_rql_api::structural::results::{GapSite, GapSiteLocation};
+    let path =
+        brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath::new(location.path())
+            .ok()?;
+    let lines = location.region().and_then(|region| {
+        let start = u32::try_from(region.start_line()).ok()?;
+        let end = if region.end_column() == 1 && region.end_line() > region.start_line() {
+            region.end_line() - 1
+        } else {
+            region.end_line()
+        };
+        Some((start, u32::try_from(end).ok()?))
+    });
+    GapSite::site(
+        path,
+        GapSiteLocation::new(None, lines),
+        "A finding lacks an exact stable source anchor.",
+    )
 }
 
 fn record_weak_anchor(
@@ -2761,6 +2818,7 @@ mod tests {
         work: PolicyWorkReport,
     ) -> TaintProjectionBatch {
         authority.seal_batch(TaintProjectionPayload {
+            gap_sites: Default::default(),
             engine: None,
             scope: None,
             projections,
@@ -2770,6 +2828,62 @@ mod tests {
             work,
             authored_arm_closures: Vec::new(),
         })
+    }
+
+    #[test]
+    fn taint_seal_preserves_gap_site_in_completion() {
+        use brokk_bifrost_rql_api::structural::results::{GapSite, GapSiteAccumulator};
+        let registry = registry(&[("test:target", taint_policy("test.target"))]);
+        let authority =
+            TaintProjectionAuthority::from_loaded(registry.policies().next().unwrap()).unwrap();
+        let reason = crate::PolicyIncompleteReason::PartialDiscovery;
+        let mut sites = GapSiteAccumulator::default();
+        sites.record(
+            reason,
+            GapSite::site(
+                WorkspaceRelativePath::new("src/test.rs").unwrap(),
+                None,
+                "A call could not be resolved.",
+            ),
+        );
+        let batch = authority.seal_batch(TaintProjectionPayload {
+            gap_sites: sites,
+            engine: None,
+            scope: None,
+            projections: Vec::new(),
+            completion: PolicyRunCompletion::inconclusive(vec![reason]).unwrap(),
+            diagnostics: Vec::new().into(),
+            diagnostics_truncated: false,
+            work: PolicyWorkReport::default(),
+            authored_arm_closures: Vec::new(),
+        });
+        let validated = validate_taint_batch(&authority, batch, &PolicyBudget::default()).unwrap();
+        let value = serde_json::to_value(validated.completion).unwrap();
+        assert_eq!(value["gap_sites"]["items"][0]["file"], "src/test.rs");
+        assert_eq!(value["scope"]["type"], "run");
+    }
+
+    #[test]
+    fn weak_anchor_site_uses_inclusive_last_line() {
+        use brokk_bifrost_rql_api::structural::results::GapSite;
+        let location = PolicySourceLocation::span_from_coordinates(
+            WorkspaceRelativePath::new("src/test.rs").unwrap(),
+            0,
+            10,
+            2,
+            1,
+            4,
+            1,
+        )
+        .unwrap();
+        let Some(GapSite::Site {
+            location: Some(region),
+            ..
+        }) = weak_anchor_site(&location)
+        else {
+            panic!("placed weak anchor expected");
+        };
+        assert_eq!((region.start_line, region.end_line), (Some(2), Some(3)));
     }
 
     fn taint_pair(

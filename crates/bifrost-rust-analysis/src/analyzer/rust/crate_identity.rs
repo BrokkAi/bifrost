@@ -56,6 +56,19 @@ use crate::analyzer::semantic_model::SemanticModelSymbol;
 use crate::analyzer::semantic_model::SemanticModelSymbolKind;
 use brokk_bifrost_rust::diagnostics::{RustCrateSurface, RustPathPublication};
 
+/// Expand a resolver-selected canonical import with an AST-selected suffix.
+/// The import identifies the binding's origin, not necessarily its terminal.
+pub(crate) fn expand_import_reference(subject: &str, suffix: &[String]) -> Option<Vec<String>> {
+    let path = brokk_bifrost_analysis::analyzer::semantic_model::rust_qualified_path::RustQualifiedPath::parse(subject)?;
+    Some(
+        path.segments()
+            .iter()
+            .map(|segment| (*segment).to_owned())
+            .chain(suffix.iter().cloned())
+            .collect(),
+    )
+}
+
 /// The activated overlay, read as a Cargo crate index.
 #[derive(Clone, Copy)]
 #[doc(hidden)]

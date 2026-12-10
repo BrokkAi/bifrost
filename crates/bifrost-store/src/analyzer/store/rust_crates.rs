@@ -1,4 +1,8 @@
 //! Content-addressed Cargo crate reconciliation with query-local SQL scheduling.
+pub use brokk_bifrost_store_api::rust_crates::{
+    RustUnitManifestBinding, RustUnitManifestBindingFailure, SelectedRustTopologyCoverage,
+};
+
 #[path = "rust_declaration_placements.rs"]
 #[doc(hidden)]
 pub mod declaration_placements;
@@ -19,7 +23,9 @@ use std::path::PathBuf;
 
 use std::sync::Mutex;
 
-use brokk_bifrost_core::analyzer::rust_facts::decode_rust_cfg_condition;
+use brokk_bifrost_core::analyzer::rust_facts::{
+    RustCfgCondition, RustCfgInstruction, decode_rust_cfg_condition,
+};
 use brokk_bifrost_core::retention_budget::{
     BudgetRegion, BudgetedValue, RetainedBytes, RetentionBudget,
 };
@@ -35,9 +41,10 @@ use brokk_bifrost_rust::selected_context::RustCargoEdition;
 use brokk_bifrost_rust::selected_context::RustCrateTarget;
 use brokk_bifrost_rust::selected_context::RustSelectedActivation;
 use brokk_bifrost_rust::selected_context::RustSelectedManifestMount;
-use brokk_bifrost_rust::selected_context::rust_crate_targets;
 use brokk_bifrost_rust::selected_context::{
-    ManifestPartialScope, rust_broad_target_discovery_completeness, rust_manifest_partial_scope,
+    ManifestPartialScope, cargo_manifest_documents,
+    rust_broad_target_discovery_completeness_with_workspace_failures_and_check,
+    rust_manifest_partial_scope,
 };
 
 use git2::Oid;
@@ -66,29 +73,221 @@ use super::require_workspace_projection_incarnation;
 
 use crate::analyzer::pool_memo::install_on_dedicated_build_pool;
 
-pub(super) const REPLACED_BLOB_ID_SQL: &str = "SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND generation = ?3 AND parse_variant = ?4 AND (EXISTS(SELECT 1 FROM rust_crate_container_sources WHERE blob_id = blobs.id) OR EXISTS(SELECT 1 FROM resolution_unit_summary_members WHERE blob_id = blobs.id) OR EXISTS(SELECT 1 FROM rust_placement_root_route_seals WHERE blob_id = blobs.id))";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CargoDiscoveryPhase {
+    Broad,
+    Targets,
+}
+
+#[cfg(feature = "test-support")]
+type ReconcileCountsForTest = Option<(String, Vec<(usize, usize)>)>;
+
+#[cfg(feature = "test-support")]
+static RECONCILE_COUNTS_FOR_TEST: std::sync::Mutex<ReconcileCountsForTest> =
+    std::sync::Mutex::new(None);
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn observe_rust_reconcile_counts_for_test(workspace: &WorkspaceId) {
+    *RECONCILE_COUNTS_FOR_TEST.lock().unwrap() = Some((workspace.as_str().to_owned(), Vec::new()));
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn take_rust_reconcile_counts_for_test() -> Vec<(usize, usize)> {
+    RECONCILE_COUNTS_FOR_TEST
+        .lock()
+        .unwrap()
+        .take()
+        .map_or_else(Vec::new, |(_, counts)| counts)
+}
+
+#[cfg(test)]
+thread_local! {
+    static CANCEL_CARGO_DISCOVERY_PHASE: std::cell::Cell<Option<(CargoDiscoveryPhase, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+fn check_cargo_discovery(
+    cancellation: &crate::CancellationToken,
+    phase: CargoDiscoveryPhase,
+) -> std::result::Result<(), String> {
+    #[cfg(test)]
+    CANCEL_CARGO_DISCOVERY_PHASE.with(|slot| {
+        if let Some((wanted, remaining)) = slot.get()
+            && wanted == phase
+        {
+            if remaining == 1 {
+                slot.set(None);
+                cancellation.cancel();
+            } else {
+                slot.set(Some((wanted, remaining - 1)));
+            }
+        }
+    });
+    #[cfg(not(test))]
+    let _ = phase;
+    if cancellation.is_cancelled() {
+        Err("cancelled".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) const REPLACED_BLOB_ID_SQL: &str = "SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND generation = ?3 AND parse_variant = ?4";
+pub(super) const DETACHED_FAILURE_SCOPES_SQL: &str = "SELECT context.broad_partial_scope,context.workspace_root_dir
+ FROM temp.selected_rust_unit_summaries unit
+ JOIN main.rust_resolution_unit_summary_contexts context USING(summary_id)
+ WHERE unit.summary_id IN (SELECT value FROM json_each(?1) WHERE value IS NOT NULL)
+   AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries unverified WHERE unverified.summary_id=unit.summary_id)
+   AND (context.broad_complete=0 OR unit.summary_id IN (SELECT value FROM json_each(?2)))";
 pub(super) const REINSERT_BLOB_SQL: &str =
     "INSERT INTO blobs(id, blob_oid, lang, generation, parse_variant) VALUES(?1, ?2, ?3, ?4, ?5)";
 
-pub(super) const INSERT_NAMING_SQL: &str =
-    "INSERT INTO rust_crate_file_naming VALUES(?1,?2,jsonb(?3),jsonb(?4))";
+pub(super) static MODULE_WALK_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let activation = include_str!("rust_crate_item_activation.sql");
+    // An include's own cfg and all enclosing item macro decisions govern its
+    // expansion, just as they govern declarations inside an item macro.
+    let include_activation = r#"CASE
+      WHEN EXISTS (SELECT 1 FROM source_rust_item_macro_expansions AS invocation
+        CROSS JOIN temp.rust_module_walk_admitted AS admitted
+          ON admitted.blob_id=invocation.blob_id
+         AND admitted.invocation_occurrence_id=invocation.invocation_occurrence_id
+        WHERE invocation.blob_id=edge.blob_id
+          AND invocation.invocation_start_byte < edge.include_start
+          AND edge.include_start < invocation.invocation_end_byte
+          AND cr_cfg(admitted.decoration_cfg, ?2)=0) THEN 0
+      WHEN edge.invocation_occurrence_id IS NOT NULL
+           AND COALESCE(cr_cfg(include_input.cfg_condition, ?2), -1) <> 1
+        THEN COALESCE(cr_cfg(include_input.cfg_condition, ?2), -1)
+      WHEN EXISTS (SELECT 1 FROM source_rust_item_macro_expansions AS invocation
+        WHERE invocation.blob_id=edge.blob_id
+          AND invocation.invocation_start_byte < edge.include_start
+          AND edge.include_start < invocation.invocation_end_byte
+          AND NOT EXISTS (SELECT 1 FROM temp.rust_module_walk_admitted AS admitted
+            WHERE admitted.blob_id=invocation.blob_id
+              AND admitted.invocation_occurrence_id=invocation.invocation_occurrence_id)) THEN -1
+      ELSE COALESCE((SELECT CASE WHEN SUM(cr_cfg(admitted.decoration_cfg, ?2)=0)>0 THEN 0
+                        ELSE MIN(cr_cfg(admitted.decoration_cfg, ?2)) END
+        FROM source_rust_item_macro_expansions AS invocation
+        CROSS JOIN temp.rust_module_walk_admitted AS admitted
+          ON admitted.blob_id=invocation.blob_id
+         AND admitted.invocation_occurrence_id=invocation.invocation_occurrence_id
+        WHERE invocation.blob_id=edge.blob_id
+          AND invocation.invocation_start_byte < edge.include_start
+          AND edge.include_start < invocation.invocation_end_byte), 1)
+      END"#;
+    include_str!("rust_crate_module_walk.sql")
+        .replace(
+            "{inline_item_activation}",
+            &activation.replace("{item}", "declarations"),
+        )
+        .replace(
+            "{enum_item_activation}",
+            &activation.replace("{item}", "declaration"),
+        )
+        .replace("{include_item_activation}", include_activation)
+});
 
-pub(super) const INSERT_MODULE_SQL: &str =
-    "INSERT INTO rust_crate_containers VALUES(?1, ?2, 'module', ?3)";
+const MODULE_WALK_ADMITTED_SCHEMA: &str =
+    "CREATE TEMP TABLE IF NOT EXISTS rust_module_walk_admitted(
+    blob_id INTEGER NOT NULL, invocation_occurrence_id INTEGER NOT NULL,
+    decoration_cfg TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS temp.rust_module_walk_admitted_key
+    ON rust_module_walk_admitted(blob_id, invocation_occurrence_id);";
 
-pub(super) const MODULE_WALK_SQL: &str = include_str!("rust_crate_module_walk.sql");
+/// Stage one pass, rolling back all batches on error or unwind. Clearing before
+/// the savepoint prevents a rollback from restoring an earlier pass's rows.
+fn stage_module_walk_admitted<'a>(
+    conn: &Connection,
+    decisions: impl IntoIterator<Item = (i64, i64, &'a str)>,
+) -> Result<()> {
+    conn.execute_batch(MODULE_WALK_ADMITTED_SCHEMA)?;
+    clear_module_walk_admitted(conn)?;
+    conn.execute_batch("SAVEPOINT rust_module_walk_admitted_stage")?;
+    let mut savepoint = ModuleWalkStageSavepoint { conn, active: true };
+    let mut rows = Vec::with_capacity(super::row_batch::ROWS_PER_STATEMENT[0]);
+    let cancellation = crate::CancellationToken::default();
+    let insert = |rows: &[_]| -> Result<()> {
+        assert!(super::row_batch::insert_typed_rows(
+            conn,
+            "INSERT INTO temp.rust_module_walk_admitted(blob_id,invocation_occurrence_id,decoration_cfg) VALUES",
+            "(?,?,?)",
+            rows,
+            &cancellation,
+        )?);
+        Ok(())
+    };
+    for decision in decisions {
+        rows.push(decision);
+        if rows.len() == super::row_batch::ROWS_PER_STATEMENT[0] {
+            insert(&rows)?;
+            rows.clear();
+        }
+    }
+    insert(&rows)?;
+    conn.execute_batch("RELEASE rust_module_walk_admitted_stage")?;
+    savepoint.active = false;
+    Ok(())
+}
 
-pub(super) const ITEM_MACRO_DECISIONS_SQL: &str =
-    include_str!("rust_crate_item_macro_decisions.sql");
+struct ModuleWalkStageSavepoint<'a> {
+    conn: &'a Connection,
+    active: bool,
+}
+impl Drop for ModuleWalkStageSavepoint<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.conn.execute_batch(
+                "ROLLBACK TO rust_module_walk_admitted_stage; RELEASE rust_module_walk_admitted_stage",
+            );
+        }
+    }
+}
 
-#[cfg(any(test, feature = "test-support"))]
-pub(super) use brokk_bifrost_core::cache_gc::DELETE_UNBOUND_TOPOLOGIES_SQL;
+#[cfg(test)]
+fn stage_module_walk_fixture(conn: &Connection, admitted: &str) -> Result<()> {
+    let decisions: Vec<serde_json::Value> = serde_json::from_str(admitted).unwrap();
+    stage_module_walk_admitted(
+        conn,
+        decisions.iter().map(|row| {
+            (
+                row[0].as_i64().unwrap(),
+                row[1].as_i64().unwrap(),
+                row[2].as_str().unwrap(),
+            )
+        }),
+    )
+}
+
+fn clear_module_walk_admitted(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.prepare_cached("DELETE FROM temp.rust_module_walk_admitted")?
+        .execute([])
+}
+
+struct ModuleWalkAdmittedGuard<'a>(&'a Connection);
+impl Drop for ModuleWalkAdmittedGuard<'_> {
+    fn drop(&mut self) {
+        // A failed cleanup prevents connection reuse through the baseline proof;
+        // every subsequent walk also clears before staging its first pass.
+        let _ = clear_module_walk_admitted(self.0);
+    }
+}
+
+pub(super) static ITEM_MACRO_DECISIONS_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        super::resolution_selection::expand_root_macro_use_form(include_str!(
+            "rust_crate_item_macro_decisions.sql"
+        ))
+    });
 
 #[path = "rust_crate_derivation.rs"]
 #[doc(hidden)]
 pub mod derivation;
+#[path = "rust_derivation_verify/mod.rs"]
+pub mod derivation_verify;
 #[path = "rust_crate_walk_evidence.rs"]
-mod walk_evidence;
+pub(super) mod walk_evidence;
 
 use super::rust_unit_summaries::declared_inputs;
 
@@ -97,6 +296,41 @@ type CrateKey = [u8; 32];
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static FAIL_NEXT_RECONCILE_AS_STALE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Simulate a cancelled pass at the boundary where discovery is complete
+    /// enough to publish provisionally but the pass has not settled its
+    /// results. No completion certificate may be written on that path.
+    static CANCEL_NEXT_RUST_SETTLEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static FORCED_SUMMARY_FAILURES: Mutex<BTreeSet<CrateKey>> = Mutex::new(BTreeSet::new());
+// Kept after the pending set is consumed, so the test-only differential oracle
+// can admit the live topologies whose summary turn the fixture forced to fail.
+#[cfg(any(test, feature = "test-support"))]
+static FORCED_SUMMARY_FAILED: Mutex<BTreeSet<CrateKey>> = Mutex::new(BTreeSet::new());
+
+/// Make the next summary barrier report a failed turn for these units: their
+/// topology publication still commits, but no version is opened at the pass
+/// revision, so the scheduler hands them over as unavailable. The set is
+/// consumed per unit and exists only in test builds; production has no hook.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fail_next_rust_summary_for_test(keys: impl IntoIterator<Item = CrateKey>) {
+    let keys = keys.into_iter().collect::<BTreeSet<_>>();
+    *FORCED_SUMMARY_FAILED
+        .lock()
+        .expect("forced summary failures poisoned") = keys.clone();
+    *FORCED_SUMMARY_FAILURES
+        .lock()
+        .expect("forced summary failures poisoned") = keys;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn take_forced_summary_failure(key: &CrateKey) -> bool {
+    FORCED_SUMMARY_FAILURES
+        .lock()
+        .expect("forced summary failures poisoned")
+        .remove(key)
 }
 
 #[cfg(feature = "test-support")]
@@ -209,6 +443,13 @@ pub fn missing_fact_publication_for_test() -> MissingFactPublicationGuard {
     MissingFactPublicationGuard(previous)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn missing_fact_publication_is_forced() -> bool {
+    *MISSING_FACT_PUBLICATION
+        .lock()
+        .expect("publication input override lock")
+}
+
 pub(super) fn source_fact_publication(conn: &Connection, blob: i64) -> Result<Option<String>> {
     #[cfg(any(test, feature = "test-support"))]
     if *MISSING_FACT_PUBLICATION
@@ -217,9 +458,12 @@ pub(super) fn source_fact_publication(conn: &Connection, blob: i64) -> Result<Op
     {
         return Ok(None);
     }
+    let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+        crate::analyzer::Language::Rust,
+    );
     Ok(conn
-        .prepare_cached("SELECT publication_state FROM source_fact_manifests WHERE blob_id=?1")?
-        .query_row([blob], |row| row.get(0))
+        .prepare_cached("SELECT publication_state FROM source_fact_manifests WHERE blob_id=?1 AND facts_version=?2 AND structural_format_identity IS ?3")?
+        .query_row(params![blob, identity.facts_version, identity.witness.as_ref().map(|w| w.as_slice())], |row| row.get(0))
         .optional()?)
 }
 
@@ -243,6 +487,7 @@ pub struct RustContentConsumerQueryEvent {
     pub changed: Vec<[u8; 32]>,
     pub certified: Vec<[u8; 32]>,
     pub candidates: Vec<[u8; 32]>,
+    pub missing_frontiers_scanned: bool,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -333,6 +578,24 @@ pub fn legacy_cargo_discovery() -> Option<LegacyCargoDiscovery> {
     *LEGACY_CARGO_DISCOVERY.lock().unwrap()
 }
 
+#[cfg(any(test, feature = "test-support"))]
+static LEGACY_CRATE_KEY_DERIVATION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Process-wide fixture setting: derive crate keys with the recipe before
+/// #16761 (manifest, kind and normalized crate name), so an isolated upgrade
+/// test can populate a warm store under the identity it replaces.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_legacy_crate_key_derivation(enabled: bool) {
+    LEGACY_CRATE_KEY_DERIVATION.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn legacy_crate_key_derivation() -> bool {
+    LEGACY_CRATE_KEY_DERIVATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[doc(hidden)]
 pub struct Member {
     #[doc(hidden)]
@@ -358,7 +621,7 @@ struct Gap {
 
 // The configuration values are JSON arrays of scalar strings. Targets,
 // dependency kinds, identity, availability and prior outputs are separate rows.
-const STAGED_TARGET_SQL: &str = "SELECT crate_key,manifest_path,root_path,target_kind,crate_name,edition,cfg,features,inventory_complete,manifest_version,inventory_error,features_complete,extern_prelude_open,compile_role,target_triple,configuration_directory FROM temp.rust_schedule_targets WHERE unit_id = ?1";
+const STAGED_TARGET_SQL: &str = "SELECT crate_key,manifest_path,root_path,target_kind,crate_name,target_name,edition,cfg,features,inventory_complete,manifest_version,inventory_error,features_complete,extern_prelude_open,compile_role,target_triple,configuration_directory FROM temp.rust_schedule_targets WHERE unit_id = ?1";
 const STAGED_DEPENDENCIES_SQL: &str = "SELECT extern_name,kind,dependency_key FROM temp.rust_schedule_dependencies WHERE crate_key = ?1 ORDER BY ordinal";
 const WAVE_UNIT_SQL: &str = "SELECT wave.unit_id, wave.forced, targets.admission_reason
                                 FROM temp.rust_schedule_wave_order AS ordered
@@ -368,7 +631,7 @@ const WAVE_UNIT_SQL: &str = "SELECT wave.unit_id, wave.forced, targets.admission
 const LIVE_AVAILABILITY_SQL: &str =
     "/* debug-only */ SELECT 1 FROM temp.rust_schedule_live WHERE crate_key = ?1";
 const LIVE_DIRECT_SELECTION_SQL: &str =
-    "SELECT topology_id FROM temp.rust_schedule_live WHERE crate_key = ?1";
+    "SELECT unit_id,summary_id FROM temp.rust_schedule_live WHERE crate_key = ?1";
 // Both topology derivation and narrow verification use this exact forcing
 // rule. A cyclic component cannot observe a peer's carried publication.
 const RUST_VISIBLE_TOPOLOGY_PREDICATE: &str = "NOT EXISTS (
@@ -379,14 +642,14 @@ const RUST_VISIBLE_TOPOLOGY_PREDICATE: &str = "NOT EXISTS (
  WHERE own.crate_key=?1 AND dependency.crate_key=live.crate_key)";
 static RUST_VISIBLE_TOPOLOGIES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
-        "SELECT live.crate_key,live.topology_id FROM temp.rust_schedule_live live WHERE {RUST_VISIBLE_TOPOLOGY_PREDICATE}"
+        "SELECT live.crate_key,live.unit_id,live.summary_id FROM temp.rust_schedule_live live WHERE {RUST_VISIBLE_TOPOLOGY_PREDICATE}"
     )
 });
 // Keep the point form only as the existing planner/visibility test oracle.
 #[cfg(any(test, feature = "test-support"))]
 static RUST_VISIBLE_TOPOLOGY_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
-        "SELECT live.topology_id FROM temp.rust_schedule_live live WHERE live.crate_key=?2 AND {RUST_VISIBLE_TOPOLOGY_PREDICATE}"
+        "SELECT live.unit_id FROM temp.rust_schedule_live live WHERE live.crate_key=?2 AND {RUST_VISIBLE_TOPOLOGY_PREDICATE}"
     )
 });
 
@@ -394,7 +657,7 @@ pub(super) const RUST_SCHEDULE_SCHEMA_SQL: &str = "
 CREATE TEMP TABLE IF NOT EXISTS rust_schedule_targets(
  unit_id INTEGER PRIMARY KEY, crate_key BLOB NOT NULL UNIQUE,
  manifest_path TEXT NOT NULL, root_path TEXT NOT NULL, target_kind TEXT NOT NULL,
- crate_name TEXT NOT NULL, edition TEXT NOT NULL,
+ crate_name TEXT NOT NULL, target_name TEXT NOT NULL DEFAULT '', edition TEXT NOT NULL,
  cfg TEXT NOT NULL CHECK(json_valid(cfg)), features TEXT NOT NULL CHECK(json_valid(features)),
  inventory_complete INTEGER NOT NULL, manifest_version INTEGER, inventory_error TEXT,
  features_complete INTEGER NOT NULL, extern_prelude_open INTEGER NOT NULL,
@@ -406,7 +669,7 @@ CREATE TEMP TABLE IF NOT EXISTS rust_schedule_targets(
  reached INTEGER NOT NULL DEFAULT 0, pending INTEGER NOT NULL DEFAULT 0,
  admission_reason TEXT CHECK(admission_reason IN (
    'owner','scc_peer','interface_moved_dependent','interface_unknown_dependent',
-   'proof_missing','proof_failed','proof_unknown','full_pass'))
+   'summary_available_dependent','proof_missing','proof_failed','proof_unknown','full_pass'))
 ) STRICT;
 CREATE INDEX IF NOT EXISTS temp.rust_schedule_targets_pending ON rust_schedule_targets(pending, unit_id);
 CREATE TEMP TABLE IF NOT EXISTS rust_schedule_dependencies(
@@ -415,22 +678,30 @@ CREATE TEMP TABLE IF NOT EXISTS rust_schedule_dependencies(
  PRIMARY KEY(crate_key, ordinal)
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX IF NOT EXISTS temp.rust_schedule_dependencies_dependency ON rust_schedule_dependencies(dependency_key);
-CREATE TEMP TABLE IF NOT EXISTS rust_schedule_previous(crate_key BLOB PRIMARY KEY, topology_id INTEGER NOT NULL, summary_id INTEGER NOT NULL) WITHOUT ROWID, STRICT;
-CREATE TEMP TABLE IF NOT EXISTS rust_schedule_live(crate_key BLOB PRIMARY KEY, topology_id INTEGER NOT NULL) WITHOUT ROWID, STRICT;
+CREATE TEMP TABLE IF NOT EXISTS rust_schedule_previous(crate_key BLOB PRIMARY KEY, unit_id INTEGER NOT NULL, summary_id INTEGER, content_witness BLOB NOT NULL CHECK(length(content_witness)=32)) WITHOUT ROWID, STRICT;
+-- One stable identity space for Cargo and detached units for this pass only.
+CREATE TEMP TABLE IF NOT EXISTS rust_schedule_unit_handles(unit_id INTEGER PRIMARY KEY, crate_key BLOB NOT NULL UNIQUE) STRICT;
+-- unit_id is a pass-local handle; summary_id identifies the publication.
+-- NULL means the pass advertises the unit as unavailable, even while its row
+-- keeps the unit live for readiness.
+CREATE TEMP TABLE IF NOT EXISTS rust_schedule_live(crate_key BLOB PRIMARY KEY, unit_id INTEGER NOT NULL, summary_id INTEGER) WITHOUT ROWID, STRICT;
+-- The last summary id this pass advertised for a unit. It survives the live row
+-- a pending unit deletes, so a later barrier can report an unavailable-to-
+-- available transition even though the unit was not visible while pending.
+CREATE TEMP TABLE IF NOT EXISTS rust_schedule_prior(crate_key BLOB PRIMARY KEY, summary_id INTEGER) WITHOUT ROWID, STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_schedule_unavailable(crate_key BLOB PRIMARY KEY, manifest_version INTEGER NOT NULL) WITHOUT ROWID, STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_schedule_reached(crate_key BLOB PRIMARY KEY) WITHOUT ROWID, STRICT;
-CREATE TEMP TABLE IF NOT EXISTS rust_schedule_detached(topology_id INTEGER PRIMARY KEY) STRICT;
+CREATE TEMP TABLE IF NOT EXISTS rust_schedule_detached(unit_id INTEGER PRIMARY KEY) STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_schedule_blocked(crate_key BLOB PRIMARY KEY) WITHOUT ROWID, STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_schedule_wave(unit_id INTEGER PRIMARY KEY, forced INTEGER NOT NULL) STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_schedule_wave_order(ordinal INTEGER PRIMARY KEY, unit_id INTEGER NOT NULL) STRICT;
-CREATE TEMP TABLE IF NOT EXISTS rust_schedule_outputs(crate_key BLOB PRIMARY KEY, topology_id INTEGER NOT NULL) WITHOUT ROWID, STRICT;
+CREATE TEMP TABLE IF NOT EXISTS rust_schedule_outputs(crate_key BLOB PRIMARY KEY, unit_id INTEGER NOT NULL, summary_id INTEGER, content_witness BLOB NOT NULL CHECK(length(content_witness)=32)) WITHOUT ROWID, STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_schedule_moved(crate_key BLOB PRIMARY KEY, admission_reason TEXT NOT NULL) WITHOUT ROWID, STRICT;
 -- Last selection inspected during this pass, filled only for derived units.
-CREATE TEMP TABLE IF NOT EXISTS rust_schedule_content_selections(crate_key BLOB PRIMARY KEY, topology_id INTEGER NOT NULL) WITHOUT ROWID, STRICT;
+CREATE TEMP TABLE IF NOT EXISTS rust_schedule_content_selections(crate_key BLOB PRIMARY KEY, content_witness BLOB NOT NULL CHECK(length(content_witness)=32)) WITHOUT ROWID, STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_schedule_content_detached(crate_key BLOB PRIMARY KEY, path TEXT NOT NULL) WITHOUT ROWID, STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_schedule_next(ordinal INTEGER PRIMARY KEY, crate_key BLOB NOT NULL UNIQUE, admission_reason TEXT NOT NULL DEFAULT 'scc_peer') STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_schedule_pending_order(ordinal INTEGER PRIMARY KEY, unit_id INTEGER NOT NULL UNIQUE) STRICT;
-CREATE TEMP TABLE IF NOT EXISTS rust_schedule_retire(crate_key BLOB PRIMARY KEY, opened INTEGER NOT NULL) WITHOUT ROWID, STRICT;
 CREATE TEMP TABLE IF NOT EXISTS rust_schedule_dropped_dev_dependencies(
  crate_key BLOB NOT NULL, extern_name TEXT NOT NULL, from_manifest TEXT NOT NULL,
  to_manifest TEXT NOT NULL, test_applicability TEXT NOT NULL CHECK(test_applicability='test_cfg'),
@@ -470,8 +741,8 @@ const RUST_FORCE_COMPONENT_SQL: &str = "SELECT component.component_id
 fn stage_crate(conn: &Connection, ordinal: i64, item: &PreparedCrate) -> Result<()> {
     let target = &item.target;
     conn.prepare_cached("INSERT INTO temp.rust_schedule_targets
-        (unit_id,crate_key,manifest_path,root_path,target_kind,crate_name,edition,cfg,features,inventory_complete,manifest_version,inventory_error,features_complete,extern_prelude_open,compile_role,target_triple,configuration_directory)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)")?.execute( params![ordinal, item.key.as_slice(), stable_path(&target.manifest_path), stable_path(&target.root_path), target_kind(target.kind), target.name, edition(target.edition), serde_json::to_string(&target.cfg_atoms).expect("cfg string sets serialize"), serde_json::to_string(&target.features).expect("feature string sets serialize"), target.inventory_complete, item.manifest_version, item.inventory_error, target.features_complete, target.extern_prelude_open, compile_role(&target.compile), compile_triple(&target.compile), stable_path(&target.configuration_directory)])?;
+        (unit_id,crate_key,manifest_path,root_path,target_kind,crate_name,target_name,edition,cfg,features,inventory_complete,manifest_version,inventory_error,features_complete,extern_prelude_open,compile_role,target_triple,configuration_directory)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)")?.execute( params![ordinal, item.key.as_slice(), stable_path(&target.manifest_path), stable_path(&target.root_path), target_kind(target.kind), target.name, target.target_name, edition(target.edition), serde_json::to_string(&target.cfg_atoms).expect("cfg string sets serialize"), serde_json::to_string(&target.features).expect("feature string sets serialize"), target.inventory_complete, item.manifest_version, item.inventory_error, target.features_complete, target.extern_prelude_open, compile_role(&target.compile), compile_triple(&target.compile), stable_path(&target.configuration_directory)])?;
     for (ordinal, (name, kind, dependency)) in item.dependencies.iter().enumerate() {
         conn.prepare_cached("INSERT INTO temp.rust_schedule_dependencies VALUES(?1,?2,?3,?4,?5)")?
             .execute(params![
@@ -513,6 +784,7 @@ fn read_staged_crate(conn: &Connection, id: i64, forced: bool) -> Result<Prepare
         root,
         kind,
         name,
+        target_name,
         edition_value,
         cfg,
         features,
@@ -535,18 +807,19 @@ fn read_staged_crate(conn: &Connection, id: i64, forced: bool) -> Result<Prepare
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
-                row.get::<_, bool>(8)?,
-                row.get::<_, Option<i64>>(9)?,
-                row.get::<_, Option<String>>(10)?,
-                row.get::<_, bool>(11)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, bool>(9)?,
+                row.get::<_, Option<i64>>(10)?,
+                row.get::<_, Option<String>>(11)?,
                 row.get::<_, bool>(12)?,
-                match row.get::<_, Option<String>>(13)?.as_deref() {
+                row.get::<_, bool>(13)?,
+                match row.get::<_, Option<String>>(14)?.as_deref() {
                     Some("host") => RustCompileContext::Host,
-                    Some("target") => RustCompileContext::Target(row.get(14)?),
+                    Some("target") => RustCompileContext::Target(row.get(15)?),
                     None => RustCompileContext::Unavailable,
                     Some(role) => unreachable!("staged compile role is checked: {role}"),
                 },
-                row.get::<_, String>(15)?,
+                row.get::<_, String>(16)?,
             ))
         })?;
     let key = crate_key_from_row(key)?;
@@ -590,6 +863,7 @@ fn read_staged_crate(conn: &Connection, id: i64, forced: bool) -> Result<Prepare
                 _ => unreachable!("only Cargo targets are staged"),
             },
             name,
+            target_name,
             edition: match edition_value.as_str() {
                 "2015" => RustCargoEdition::Rust2015,
                 "2018" => RustCargoEdition::Rust2018,
@@ -729,7 +1003,11 @@ impl S1SelectedBindings {
     }
 
     fn declaration(&self, forced: bool) -> declared_inputs::Declaration {
-        let counts = active_placement_counts(&self.export.walk.rows);
+        let counts = active_placement_counts(
+            &self.export.walk.rows,
+            &self.export.walk.enum_claims,
+            &self.export.walk.rejected_paths,
+        );
         let inactive = inactive_placements(&self.export.walk.rows, &counts)
             .filter_map(|(row, _)| Some((row.path.clone()?, row.blob?)));
         declared_inputs::Declaration {
@@ -901,7 +1179,6 @@ pub fn walk_receipt_raw_digests_for_test(
         Vec<u8>,
         i64,
         i64,
-        i64,
         [u8; 32],
         String,
         String,
@@ -911,16 +1188,17 @@ pub fn walk_receipt_raw_digests_for_test(
         bool,
     )> = conn
         .prepare_cached(
-            "SELECT version.unit_key,version.summary_id,rust.topology_id,version.generation,
-                    frontier.raw_input,topology.edition,json(topology.cfg_atoms),topology.broad_complete,
-                    topology.broad_partial_scope,topology.workspace_root_dir,
-                    topology.extern_prelude_open
+            "SELECT version.unit_key,version.summary_id,version.generation,
+                    frontier.raw_input,context.edition,json(context.cfg_atoms),context.broad_complete,
+                    context.broad_partial_scope,context.workspace_root_dir,
+                    context.extern_prelude_open
              FROM resolution_unit_summary_versions AS version
              JOIN rust_resolution_unit_summary_versions AS rust
-               USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from)
-             JOIN rust_crate_topologies AS topology ON topology.topology_id=rust.topology_id
-             JOIN rust_content_frontiers AS frontier ON frontier.topology_id=rust.topology_id
-              AND frontier.consumer_unit=version.unit_key AND frontier.generation=version.generation
+               USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
+             JOIN rust_resolution_unit_summary_contexts AS context USING(summary_id)
+             JOIN rust_content_frontiers AS frontier ON frontier.summary_id=version.summary_id
+              AND frontier.workspace_id=version.workspace_id AND frontier.consumer_unit=version.unit_key
+              AND frontier.generation=version.generation
              WHERE version.lang='rust' AND version.valid_until IS NULL
              ORDER BY version.unit_key",
         )?
@@ -936,7 +1214,6 @@ pub fn walk_receipt_raw_digests_for_test(
                 row.get(7)?,
                 row.get(8)?,
                 row.get(9)?,
-                row.get(10)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -944,7 +1221,6 @@ pub fn walk_receipt_raw_digests_for_test(
     for (
         unit,
         summary,
-        topology,
         generation,
         raw,
         edition,
@@ -965,10 +1241,11 @@ pub fn walk_receipt_raw_digests_for_test(
         };
         let naming: HashMap<String, (String, String)> = conn
             .prepare_cached(
-                "SELECT rel_path,json(package_components),json(root_components)
-                 FROM rust_crate_file_naming WHERE topology_id=?1",
+                "SELECT member.rel_path,json(naming.package_components),json(naming.root_components)
+                 FROM rust_resolution_unit_summary_file_naming naming
+                 JOIN resolution_unit_summary_members member USING(summary_id,member_ordinal) WHERE naming.summary_id=?1",
             )?
-            .query_map([topology], |row| {
+            .query_map([summary], |row| {
                 Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -1126,6 +1403,7 @@ impl SelectedS1Context {
 /// S2 will use an opaque identity here when the portable product is activated.
 pub(super) struct S1InteriorIdentity {
     summary_id: i64,
+    source_frontier: Option<i64>,
     lookup: CrateKey,
     legacy_context: CrateKey,
     unit: CrateKey,
@@ -1136,6 +1414,10 @@ pub(super) struct S1InteriorIdentity {
 impl S1InteriorIdentity {
     pub(super) fn unit(&self) -> CrateKey {
         self.unit
+    }
+
+    pub(super) fn source_frontier(&self) -> Option<i64> {
+        self.source_frontier
     }
 
     pub(super) fn matches_declared_inputs(
@@ -1177,7 +1459,9 @@ impl S1InteriorIdentity {
 
 struct AttestedS1Frontier {
     interior: S1InteriorIdentity,
+    content: derivation::TopologyDigest,
     reads: Vec<derivation::TopologyRead>,
+    global_proof: Option<(i64, Box<super::rust_frontier_evidence::FrontierCandidate>)>,
     /// The attested summary has no walk receipt (an old writer's header
     /// update dropped it). The hit then computes its evidence once so the
     /// barrier can restore the receipt for the summary it accepts.
@@ -1208,29 +1492,92 @@ pub fn take_s1_events_for_test(store: &AnalyzerStore) -> Vec<S1Event> {
 
 #[derive(Debug)]
 enum S1ReuseRefusal {
+    CorruptGlobalEvidence,
     MissingAttestation,
     UnverifiableFrontier,
     PlacedSourcesChanged,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the attempt-local owned frontier is kept inline to avoid another uncharged heap allocation"
+)]
 enum S1Lookup {
     Attested(AttestedS1Frontier),
     Miss,
     Refused(S1ReuseRefusal),
-    VerifiedLegacyTopology(derivation::VerifiedFrontier),
 }
 
 enum S1WaveOutcome {
     Attested(AttestedS1Frontier),
-    StagedExport(Vec<derivation::TopologyRead>),
-    Refused(S1ReuseRefusal, Vec<derivation::TopologyRead>),
-    VerifiedLegacyTopology(Vec<derivation::TopologyRead>),
+    StagedExport([u8; 32], Vec<derivation::TopologyRead>),
+    Refused(S1ReuseRefusal, [u8; 32], Vec<derivation::TopologyRead>),
+}
+
+/// An attempt-local scheduler identity, never a persisted summary ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PassUnitId(pub(super) i64);
+
+fn schedule_pass_unit_id(schedule: &Connection, key: &CrateKey) -> Result<PassUnitId> {
+    if let Some(id) = schedule
+        .prepare_cached("SELECT unit_id FROM temp.rust_schedule_unit_handles WHERE crate_key=?1")?
+        .query_row([key.as_slice()], |row| row.get::<_, i64>(0))
+        .optional()?
+    {
+        return Ok(PassUnitId(id));
+    }
+    let id = schedule
+        .prepare_cached(
+            "INSERT INTO temp.rust_schedule_unit_handles(unit_id,crate_key)
+         SELECT COALESCE(MAX(unit_id),-1)+1,?1 FROM temp.rust_schedule_unit_handles
+         RETURNING unit_id",
+        )?
+        .query_row([key.as_slice()], |row| row.get::<_, i64>(0))?;
+    debug_assert!(id >= 0);
+    Ok(PassUnitId(id))
+}
+
+#[test]
+fn cargo_and_detached_units_share_stable_pass_handles() {
+    let schedule = Connection::open_in_memory().unwrap();
+    schedule.execute_batch(RUST_SCHEDULE_SCHEMA_SQL).unwrap();
+    let cargo_a = [1u8; 32];
+    let cargo_b = [2u8; 32];
+    schedule
+        .execute(
+            "INSERT INTO temp.rust_schedule_unit_handles VALUES(0,?1),(1,?2)",
+            params![cargo_a, cargo_b],
+        )
+        .unwrap();
+    assert_eq!(
+        schedule_pass_unit_id(&schedule, &cargo_b).unwrap(),
+        PassUnitId(1)
+    );
+    let detached_a = [3u8; 32];
+    let detached_b = [4u8; 32];
+    assert_eq!(
+        schedule_pass_unit_id(&schedule, &detached_a).unwrap(),
+        PassUnitId(2)
+    );
+    assert_eq!(
+        schedule_pass_unit_id(&schedule, &detached_b).unwrap(),
+        PassUnitId(3)
+    );
+    assert_eq!(
+        schedule_pass_unit_id(&schedule, &detached_a).unwrap(),
+        PassUnitId(2)
+    );
+    assert_eq!(
+        schedule_pass_unit_id(&schedule, &cargo_a).unwrap(),
+        PassUnitId(0)
+    );
 }
 
 struct DerivedCrate {
     outcome: S1WaveOutcome,
     key: CrateKey,
-    topology_id: i64,
+    pass_unit_id: PassUnitId,
+    content_witness: [u8; 32],
 }
 
 type SummaryLanguage =
@@ -1256,6 +1603,25 @@ fn admit_next_rust_units(schedule: &Connection) -> Result<()> {
                         JOIN temp.rust_schedule_targets target USING(crate_key) ORDER BY next.ordinal;
                     DELETE FROM temp.rust_schedule_next;")?;
     Ok(())
+}
+
+fn admit_newly_available_consumers(
+    schedule: &Connection,
+    force_exports: &mut BTreeSet<CrateKey>,
+) -> Result<()> {
+    force_exports.extend(
+        schedule
+            .prepare_cached(
+                "SELECT peers.crate_key FROM temp.rust_schedule_next next
+             JOIN temp.rust_schedule_targets target USING(crate_key)
+             JOIN temp.unit_schedule_components component USING(unit_id)
+             JOIN temp.unit_schedule_components member ON member.component_id=component.component_id
+             JOIN temp.rust_schedule_targets peers ON peers.unit_id=member.unit_id",
+            )?
+            .query_map([], |row| row.get::<_, CrateKey>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    );
+    admit_next_rust_units(schedule)
 }
 
 /// Which crates one reconcile pass derives.
@@ -1315,6 +1681,8 @@ struct WalkRow {
     parent_path: Option<String>,
     frontier: bool,
     depth_capped: bool,
+    /// An active or unknown file mount revisits an ancestor of this walk.
+    cycle: bool,
     /// The files every placement the walk folded into this row names: `#[path]`
     /// and `include!` targets and the default candidates of `mod name;`.
     path_candidates: Vec<String>,
@@ -1400,6 +1768,7 @@ struct OccurrenceRow {
     parent_path: Option<String>,
     frontier: bool,
     depth: i64,
+    cycle: bool,
     path_candidates: Vec<String>,
 }
 
@@ -1427,6 +1796,7 @@ impl OccurrenceRow {
             parent_path: row.get(8)?,
             frontier: row.get(9)?,
             depth: row.get(10)?,
+            cycle: row.get(16)?,
             path_candidates,
         })
     }
@@ -1525,6 +1895,7 @@ impl WalkGrouper {
             parent_path,
             frontier,
             depth,
+            cycle,
             path_candidates,
         } = OccurrenceRow::from_row(walked)?;
         assert!(
@@ -1549,6 +1920,7 @@ impl WalkGrouper {
             parent_path,
             frontier,
             depth_capped: capped,
+            cycle: cycle && activation != 0,
             path_candidates: Vec::new(),
         };
         let key: WalkGroupKey = (
@@ -1569,6 +1941,7 @@ impl WalkGrouper {
             self.candidates.push(BTreeSet::new());
             self.rows.len() - 1
         });
+        self.rows[group].cycle |= cycle && activation != 0;
         if self.discarded {
             self.candidates[group].extend(path_candidates);
             return Ok(());
@@ -1688,14 +2061,122 @@ impl WalkGrouper {
 // A file placed under different module paths supplies distinct modules. Only
 // active non-include placements of the same module path conflict; includes
 // contribute to their host module rather than declaring another placement.
-fn active_placement_counts(rows: &[WalkRow]) -> HashMap<&str, usize> {
-    placement_counts(rows.iter().map(|row| {
+fn active_placement_counts<'a>(
+    rows: &'a [WalkRow],
+    enum_claims: &'a [(String, i64, i64, String)],
+    rejected_paths: &'a BTreeMap<String, String>,
+) -> HashMap<&'a str, usize> {
+    let mut counts = placement_counts(rows.iter().map(|row| {
         (
             row.module_path.as_str(),
             row.placement.as_str(),
             row.activation,
         )
-    }))
+    }));
+    for (path, _, _, _) in enum_claims {
+        *counts.entry(path.as_str()).or_insert(0) += 1;
+    }
+    for path in rejected_paths.keys() {
+        counts.insert(path, 2);
+    }
+    // A module inside a colliding path is rejected with it. The collision set
+    // is taken before propagation; a propagated row's descendants are also
+    // descendants of the collision, so one pass over the rows is complete.
+    let collisions: HashSet<&str> = counts
+        .iter()
+        .filter_map(|(&path, &n)| (n > 1).then_some(path))
+        .collect();
+    if !collisions.is_empty() {
+        for row in rows {
+            if strict_ancestors(&row.module_path).any(|path| {
+                #[cfg(test)]
+                count_collision_probe();
+                collisions.contains(path)
+            }) {
+                counts.insert(&row.module_path, 2);
+            }
+        }
+    }
+    counts
+}
+
+/// The colliding paths of `counts` not yet in `rejected_paths`, each with the
+/// file that declares it: the first row of that module path when it has a
+/// file, else the first enum claim of the path, else the first row in walk
+/// order that declares an ancestor of the path and has a file.
+fn newly_rejected_sources(
+    rows: &[WalkRow],
+    enum_claims: &[(String, i64, i64, String)],
+    rejected_paths: &BTreeMap<String, String>,
+    counts: &HashMap<&str, usize>,
+) -> Vec<(String, String)> {
+    let paths: Vec<&str> = counts
+        .iter()
+        .filter(|&(path, &count)| count > 1 && !rejected_paths.contains_key(*path))
+        .map(|(&path, _)| path)
+        .collect();
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut first_row: HashMap<&str, &WalkRow> = HashMap::new();
+    let mut first_placed_row: HashMap<&str, usize> = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        first_row.entry(&row.module_path).or_insert(row);
+        if row.path.is_some() {
+            first_placed_row.entry(&row.module_path).or_insert(index);
+        }
+    }
+    let mut first_claim: HashMap<&str, &String> = HashMap::new();
+    for (claim, _, _, file) in enum_claims {
+        first_claim.entry(claim).or_insert(file);
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            #[cfg(test)]
+            count_collision_probe();
+            let file = first_row
+                .get(path)
+                .and_then(|row| row.path.as_ref())
+                .or_else(|| first_claim.get(path).copied())
+                .or_else(|| {
+                    strict_ancestors(path)
+                        .filter_map(|ancestor| {
+                            #[cfg(test)]
+                            count_collision_probe();
+                            first_placed_row.get(ancestor).copied()
+                        })
+                        .min()
+                        .and_then(|index| rows[index].path.as_ref())
+                })
+                .expect("duplicate path has a declaration source");
+            (path.to_owned(), file.clone())
+        })
+        .collect()
+}
+
+/// Every proper prefix of `path` that is followed by `::`, shortest first:
+/// each `p` with `path.strip_prefix(p)` starting with `::`. Overlapping
+/// separators (`:::`) and an empty prefix are included, so this is exactly
+/// that string predicate without testing each candidate prefix.
+fn strict_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    let bytes = path.as_bytes();
+    (0..bytes.len().saturating_sub(1))
+        .filter(move |&end| bytes[end] == b':' && bytes[end + 1] == b':')
+        // `:` is ASCII, so `end` is a character boundary.
+        .map(move |end| &path[..end])
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Collision and declaration-source lookups made by the module walk's
+    /// duplicate-container rejection, for the linear-work test.
+    static COLLISION_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_collision_probe() {
+    COLLISION_PROBES.with(|probes| probes.set(probes.get() + 1));
 }
 
 /// The active declared placements of each module path, from each row's module
@@ -1729,6 +2210,13 @@ fn inactive_placements<'a>(
 /// invocation cannot create a module, either because the local matcher proves
 /// it expands to no item or source macro scope proves its name unavailable.
 #[derive(Debug, PartialEq, Eq)]
+enum ItemMacroDecisionKind {
+    Passthrough,
+    NoRoute,
+    UnprovenActivation,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct ItemMacroDecision {
     blob_id: i64,
     invocation_occurrence_id: i64,
@@ -1736,7 +2224,7 @@ struct ItemMacroDecision {
     /// replay, encoded like an item's `cfg_condition`. The empty `any()` cfg
     /// expression is the closed route for a proven invisible invocation.
     decoration_cfg: String,
-    no_route: bool,
+    kind: ItemMacroDecisionKind,
 }
 
 // Pass-owned inputs only: selected source snapshots and cfg are immutable during
@@ -1745,6 +2233,10 @@ struct ItemMacroDecision {
 struct PreparedModuleWalk {
     rows: Vec<WalkRow>,
     gates: Vec<ItemMacroDecision>,
+    // Active enum declarations, deduplicated by their source identity.
+    enum_claims: Vec<(String, i64, i64, String)>,
+    // A duplicate remains rejected even if its macro provider disappears.
+    rejected_paths: BTreeMap<String, String>,
     /// The final pass's occurrences, which the walk evidence records, or
     /// `None` when the pass had more than `WALK_OCCURRENCE_LIMIT`.
     occurrences: Option<Vec<WalkOccurrence>>,
@@ -1754,6 +2246,19 @@ impl RetainedBytes for PreparedModuleWalk {
         std::mem::size_of::<Self>()
             + self.rows.capacity() * std::mem::size_of::<WalkRow>()
             + self.gates.capacity() * std::mem::size_of::<ItemMacroDecision>()
+            + self.enum_claims.capacity() * std::mem::size_of::<(String, i64, i64, String)>()
+            + self
+                .enum_claims
+                .iter()
+                .map(|(path, _, _, file)| path.capacity() + file.capacity())
+                .sum::<usize>()
+            + self
+                .rejected_paths
+                .iter()
+                .map(|(path, file)| {
+                    path.capacity() + file.capacity() + std::mem::size_of::<(String, String)>()
+                })
+                .sum::<usize>()
             + self.occurrences.as_ref().map_or(0, Vec::capacity)
                 * std::mem::size_of::<WalkOccurrence>()
             + self
@@ -1808,9 +2313,10 @@ impl Drop for ModuleWalkMemo {
 /// Warm-path cost counters for tests, kept per workspace so tests running in
 /// parallel never mix their samples: certificates staged, then VM steps of the
 /// family-shortcut membership, the carried-candidate selection, the
-/// proven-owners statement and the provider family comparisons.
+/// proven-owners statement and the provider family comparisons, then the
+/// candidates the detached-root selection decided and the live rows it read.
 #[cfg(any(test, feature = "test-support"))]
-static WARM_PATH_STATS: std::sync::LazyLock<Mutex<HashMap<String, [u64; 5]>>> =
+static WARM_PATH_STATS: std::sync::LazyLock<Mutex<HashMap<String, [u64; 7]>>> =
     std::sync::LazyLock::new(Default::default);
 #[cfg(any(test, feature = "test-support"))]
 pub(super) const WARM_CERTIFICATES: usize = 0;
@@ -1822,6 +2328,10 @@ pub(super) const WARM_CARRIED_STEPS: usize = 2;
 pub(super) const WARM_PROVEN_STEPS: usize = 3;
 #[cfg(any(test, feature = "test-support"))]
 pub(super) const WARM_FAMILY_DIFF_STEPS: usize = 4;
+#[cfg(any(test, feature = "test-support"))]
+pub(super) const WARM_DETACHED_CANDIDATES: usize = 5;
+#[cfg(any(test, feature = "test-support"))]
+pub(super) const WARM_DETACHED_LIVE_READS: usize = 6;
 
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn note_warm_path_stat(workspace_id: &str, counter: usize, value: u64) {
@@ -1833,11 +2343,11 @@ pub(super) fn note_warm_path_stat(workspace_id: &str, counter: usize, value: u64
 }
 
 /// Takes this workspace's warm-path counters (certificates, membership steps,
-/// carried selection steps, proven owners steps, family comparison steps)
-/// since the last call.
+/// carried selection steps, proven owners steps, family comparison steps,
+/// decided detached candidates, detached live-row reads) since the last call.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn take_warm_path_stats_for_test(workspace_id: &str) -> [u64; 5] {
+pub fn take_warm_path_stats_for_test(workspace_id: &str) -> [u64; 7] {
     WARM_PATH_STATS
         .lock()
         .unwrap()
@@ -1871,9 +2381,409 @@ impl FreshCarriedSummaries {
     }
 }
 
+/// Whether an output moved from an explicitly unavailable handoff to an
+/// admitted publication. Such a move must re-derive dependents even when the
+/// interface digest is unchanged: they recorded an unavailable provider.
+/// Refresh only the scheduler's live summary slot. Used for carried units
+/// that `publish_ready_carried` republished outside the wave outputs; their
+/// output and prior rows keep the wave-scoped accounting.
+type SchedulerSlots = BTreeMap<CrateKey, Option<super::rust_unit_summaries::AdmittedSummarySlot>>;
+
+#[cfg(any(test, feature = "test-support"))]
+static LIVE_SUMMARY_INVARIANT_CHECKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn live_summary_invariant_checks_for_test() -> usize {
+    LIVE_SUMMARY_INVARIANT_CHECKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn apply_barrier_live_summary_ids(
+    schedule: &Connection,
+    summary_ids: &SchedulerSlots,
+) -> Result<()> {
+    let mut live = schedule
+        .prepare_cached("UPDATE temp.rust_schedule_live SET summary_id=?1 WHERE crate_key=?2")?;
+    for (key, slot) in summary_ids {
+        note_admitted_slot(schedule, key, *slot)?;
+        live.execute(params![slot.map(|slot| slot.summary_id), key.as_slice()])?;
+        debug_assert_live_summary_invariant(schedule);
+    }
+    Ok(())
+}
+
+#[cfg(any(test, debug_assertions, feature = "test-support"))]
+fn ensure_schedule_admission_proofs(schedule: &Connection) -> Result<()> {
+    schedule.execute_batch("CREATE TEMP TABLE IF NOT EXISTS rust_schedule_admitted_proofs(crate_key BLOB NOT NULL,unit_id INTEGER NOT NULL,summary_id INTEGER NOT NULL,content_witness BLOB NOT NULL,frontier_id INTEGER,PRIMARY KEY(crate_key,unit_id,summary_id)) WITHOUT ROWID, STRICT")?;
+    Ok(())
+}
+
+/// Record the summary-side admission that authorized a scheduler slot.
+fn note_admitted_slot(
+    schedule: &Connection,
+    key: &CrateKey,
+    slot: Option<super::rust_unit_summaries::AdmittedSummarySlot>,
+) -> Result<()> {
+    #[cfg(any(test, debug_assertions, feature = "test-support"))]
+    if let Some(slot) = slot {
+        ensure_schedule_admission_proofs(schedule)?;
+        schedule
+            .prepare_cached(
+                "INSERT OR REPLACE INTO temp.rust_schedule_admitted_proofs VALUES(?1,?2,?3,?4,?5)",
+            )?
+            .execute(params![
+                key.as_slice(),
+                slot.pass_unit_id.0,
+                slot.summary_id,
+                slot.content_witness.as_slice(),
+                slot.frontier_id
+            ])?;
+    }
+    #[cfg(not(any(test, debug_assertions, feature = "test-support")))]
+    let _ = (schedule, key, slot);
+    Ok(())
+}
+
+/// Assert against recorded admissions even on the scheduler's private connection.
+fn debug_assert_live_summary_invariant(schedule: &Connection) {
+    #[cfg(any(test, debug_assertions, feature = "test-support"))]
+    {
+        ensure_schedule_admission_proofs(schedule).expect("create scheduler admission proofs");
+        let invalid: i64 = schedule
+            .prepare_cached(
+                "SELECT count(*) FROM temp.rust_schedule_live AS live
+                 WHERE live.summary_id IS NOT NULL
+                   AND NOT EXISTS (
+                     SELECT 1 FROM temp.rust_schedule_admitted_proofs proof
+                     WHERE proof.crate_key=live.crate_key AND proof.unit_id=live.unit_id
+                       AND proof.summary_id=live.summary_id)",
+            )
+            .expect("prepare live summary invariant")
+            .query_row([], |row| row.get(0))
+            .expect("check live summary invariant");
+        assert_eq!(invalid, 0, "invalid live summary slots: {invalid}");
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let checked: usize = schedule
+                .prepare_cached(
+                    "SELECT count(*) FROM temp.rust_schedule_live WHERE summary_id IS NOT NULL",
+                )
+                .expect("prepare checked live summary count")
+                .query_row([], |row| row.get(0))
+                .expect("count checked live summary slots");
+            LIVE_SUMMARY_INVARIANT_CHECKS.fetch_add(checked, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(any(test, debug_assertions, feature = "test-support")))]
+    let _ = schedule;
+}
+
+fn summary_availability_moved(prior: Option<i64>, admitted: Option<i64>) -> bool {
+    prior.is_none() && admitted.is_some()
+}
+
+/// Record the barrier's admitted publications on the scheduler connection:
+/// the wave output rows, their live rows and the pass's prior availability.
+fn apply_barrier_summary_ids(schedule: &Connection, summary_ids: &SchedulerSlots) -> Result<()> {
+    let mut output = schedule
+        .prepare_cached("UPDATE temp.rust_schedule_outputs SET summary_id=?1 WHERE crate_key=?2")?;
+    let mut live = schedule
+        .prepare_cached("UPDATE temp.rust_schedule_live SET summary_id=?1 WHERE crate_key=?2")?;
+    let mut prior = schedule.prepare_cached(
+        "INSERT INTO temp.rust_schedule_prior(crate_key,summary_id) VALUES(?1,?2)
+         ON CONFLICT(crate_key) DO UPDATE SET summary_id=excluded.summary_id",
+    )?;
+    for (key, slot) in summary_ids {
+        note_admitted_slot(schedule, key, *slot)?;
+        let summary = slot.map(|slot| slot.summary_id);
+        output.execute(params![summary, key.as_slice()])?;
+        live.execute(params![summary, key.as_slice()])?;
+        debug_assert_live_summary_invariant(schedule);
+        prior.execute(params![key.as_slice(), summary])?;
+    }
+    Ok(())
+}
+
+/// The summary id this pass last advertised for each unit, `None` when the
+/// unit was never available in this pass. Read from the scheduler connection,
+/// which owns `temp.rust_schedule_prior`.
+fn prior_summaries(
+    schedule: &Connection,
+    keys: &[CrateKey],
+) -> Result<BTreeMap<CrateKey, Option<i64>>> {
+    let encoded = serde_json::to_string(
+        &keys
+            .iter()
+            .map(brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string)
+            .collect::<Vec<_>>(),
+    )
+    .expect("prior summary keys serialize");
+    let mut prior = keys
+        .iter()
+        .map(|key| (*key, None))
+        .collect::<BTreeMap<_, _>>();
+    let mut statement = schedule.prepare_cached(
+        "SELECT unhex(requested.value), recorded.summary_id
+         FROM json_each(?1) AS requested
+         LEFT JOIN temp.rust_schedule_prior AS recorded ON recorded.crate_key=unhex(requested.value)",
+    )?;
+    for row in statement.query_map([encoded], |row| {
+        Ok((row.get::<_, CrateKey>(0)?, row.get::<_, Option<i64>>(1)?))
+    })? {
+        let (key, summary) = row?;
+        prior.insert(key, summary);
+    }
+    Ok(prior)
+}
+
+/// The publication each output of a settled summary barrier admitted, read on
+/// the writer connection that owns `temp.rust_unit_summary_units`.
+///
+/// Failed and refused turns are explicitly unavailable: their units are
+/// excluded even when an older version is still current at this point. A turn
+/// deferred behind another unit's topology work keeps its already-admitted
+/// same-revision publication only when the scheduler still selects the topology
+/// that publication is attached to. If the deferral changed the selected
+/// topology, the prior summary belongs to a different topology and is handed
+/// off as unavailable (NULL), matching SELECTED_PUBLICATION_SQL.
+fn admitted_summary_ids(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    language: &dyn super::unit_summaries::UnitSummaryLanguage,
+    producer_epoch: &str,
+    keys: &[CrateKey],
+    unadmitted: &BTreeSet<CrateKey>,
+) -> Result<BTreeMap<CrateKey, Option<super::rust_unit_summaries::AdmittedSummarySlot>>> {
+    let _ = producer_epoch;
+    let mut admitted = keys
+        .iter()
+        .map(|key| (*key, None))
+        .collect::<BTreeMap<_, _>>();
+    let current =
+        super::rust_unit_summaries::current_summaries_for(conn, snapshot, language, keys)?;
+    let encoded = serde_json::to_string(
+        &keys
+            .iter()
+            .map(brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string)
+            .collect::<Vec<_>>(),
+    )
+    .expect("barrier output keys serialize");
+    let mut statement = conn.prepare_cached(
+        "SELECT crate_key,pending,attempted FROM temp.rust_unit_summary_units
+         WHERE crate_key IN (SELECT unhex(value) FROM json_each(?1))",
+    )?;
+    for row in statement.query_map([encoded], |row| {
+        Ok((
+            row.get::<_, CrateKey>(0)?,
+            row.get::<_, bool>(1)?,
+            row.get::<_, bool>(2)?,
+        ))
+    })? {
+        let (key, pending, attempted) = row?;
+        if unadmitted.contains(&key) {
+            continue;
+        }
+        if !barrier_unit_ready(pending, attempted) {
+            continue;
+        }
+        let slot = current.get(&key).copied().flatten();
+        *admitted
+            .get_mut(&key)
+            .expect("a barrier publication belongs to one output") = slot;
+    }
+    Ok(admitted)
+}
+
+pub(super) const DETACHED_INCOMPLETE_WALKS_SQL: &str = "WITH input AS MATERIALIZED (
+                       SELECT value->>0 AS pass_unit_id,value->>1 AS summary_id FROM json_each(?1)
+                     )
+                     SELECT requested.pass_unit_id,requested.summary_id FROM input requested WHERE NOT (
+                       WITH selected AS MATERIALIZED (SELECT requested.pass_unit_id AS pass_unit_id,requested.summary_id AS summary_id)
+                     SELECT NOT EXISTS(
+                       SELECT 1 FROM selected
+                       JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+                       WHERE context.target_kind = 'detached' AND context.broad_complete = 0)
+                     AND NOT EXISTS(
+                       SELECT 1 FROM selected LEFT JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+                       WHERE selected.summary_id IS NULL OR context.summary_id IS NULL)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM selected JOIN resolution_unit_summary_members member USING(summary_id)
+                       LEFT JOIN source_rust_item_manifests manifest ON manifest.blob_id=member.blob_id
+                       WHERE member.blob_id IS NULL OR manifest.blob_id IS NULL)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM selected
+                       JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+                       JOIN resolution_unit_summary_members active USING(summary_id)
+                       JOIN blobs blob ON blob.id=active.blob_id AND blob.lang='rust'
+                       JOIN source_rust_item_macro_expansions expansion ON expansion.blob_id=blob.id
+                       JOIN source_rust_item_contexts macro_context ON macro_context.blob_id=expansion.blob_id AND macro_context.occurrence_id=expansion.context_occurrence_id
+                       LEFT JOIN source_rust_macro_inputs input ON input.blob_id=expansion.blob_id AND input.invocation_occurrence_id=expansion.invocation_occurrence_id
+                       WHERE (expansion.source_position IN (0,1) OR macro_context.context_kind IN (0,1))
+                         AND CASE WHEN input.cfg_condition IS NULL THEN -1 ELSE cr_cfg(input.cfg_condition,json(context.cfg_atoms)) END=-1
+                         AND NOT EXISTS (
+                           SELECT 1 FROM rust_resolution_unit_summary_inactive_placements inactive
+                           JOIN resolution_unit_summary_input_files file ON file.summary_id=inactive.summary_id
+                             AND file.input_ordinal=inactive.input_file_ordinal AND file.rel_path=active.rel_path
+                           JOIN surface_sets sets ON sets.blob_id=blob.id AND sets.list_digest=?2
+                           JOIN surface_ids ids ON ids.set_id=sets.set_id AND ids.id_space=7 AND ids.surface_ordinal=inactive.module_scope_surface_ordinal
+                           JOIN source_rust_module_scopes scope ON scope.blob_id=blob.id AND scope.ordinal=ids.dense_id
+                           JOIN source_rust_module_declarations decl ON decl.blob_id=scope.blob_id AND decl.declaration_id=scope.declaration_id
+                           WHERE inactive.summary_id=selected.summary_id AND inactive.activation=0
+                             AND expansion.invocation_start_byte>=decl.body_start_byte
+                             AND expansion.invocation_end_byte<=decl.body_end_byte))
+                     AND NOT EXISTS(
+                       SELECT 1 FROM rust_resolution_unit_summary_gaps gap JOIN selected USING(summary_id)
+                       WHERE gap.gap_kind = 'open_export_inventory'
+                         AND json_extract(gap.detail,'$.kind')='macro_invocation'
+                         AND json_extract(gap.detail,'$.reason')='UnsupportedMacroGeneratedModule')
+                     AND NOT EXISTS(
+                       SELECT 1 FROM rust_resolution_unit_summary_gaps gap JOIN selected USING(summary_id)
+                       WHERE gap.gap_kind='unknown_activation' AND NOT COALESCE((
+                         json_type(gap.detail,'$.evidence')='array'
+                         AND json_array_length(gap.detail,'$.evidence')>0
+                         AND NOT EXISTS (
+                           SELECT 1 FROM json_each(gap.detail,'$.evidence') evidence
+                           WHERE CASE WHEN evidence.type<>'object' THEN 1 ELSE NOT COALESCE((
+                             (json_extract(evidence.value,'$.subject_level') IN ('binding','module')
+                               AND json_type(evidence.value,'$.member_blob')='integer'
+                               AND json_type(evidence.value,'$.import_ordinal')='integer'
+                               AND EXISTS (
+                                 SELECT 1 FROM source_rust_import_targets imports
+                                 WHERE imports.blob_id=json_extract(evidence.value,'$.member_blob')
+                                   AND imports.ordinal=json_extract(evidence.value,'$.import_ordinal')
+                                   AND imports.is_extern_crate=0))
+                             OR (json_extract(evidence.value,'$.subject_level')='binding'
+                               AND json_type(evidence.value,'$.member_blob')='integer'
+                               AND json_type(evidence.value,'$.declaration_id')='integer'
+                               AND EXISTS (
+                                 SELECT 1 FROM source_rust_items item
+                                 JOIN source_declarations decl ON decl.blob_id=item.blob_id AND decl.declaration_id=item.declaration_id
+                                 JOIN source_rust_item_manifests manifest ON manifest.blob_id=item.blob_id
+                                 JOIN source_rust_item_syntax syntax ON syntax.blob_id=decl.blob_id AND syntax.occurrence_id=decl.occurrence_id
+                                 JOIN source_rust_item_contexts item_scope ON item_scope.blob_id=item.blob_id AND item_scope.occurrence_id=item.context_occurrence_id
+                                 JOIN resolution_unit_summary_members member ON member.summary_id=selected.summary_id AND member.blob_id=item.blob_id
+                                 WHERE item.blob_id=json_extract(evidence.value,'$.member_blob')
+                                   AND item.declaration_id=json_extract(evidence.value,'$.declaration_id')
+                                   AND syntax.has_error=0
+                                   AND item_scope.expanding_attribute_starts IS NOT NULL
+                                   AND json_array_length(item_scope.expanding_attribute_starts)=0
+                                   AND NOT EXISTS (
+                                     SELECT 1 FROM source_rust_item_contexts nested INDEXED BY source_rust_item_contexts_by_span
+                                     WHERE nested.blob_id=decl.blob_id
+                                       AND nested.start_byte>=decl.start_byte AND nested.start_byte<=decl.end_byte
+                                       AND nested.end_byte<=decl.end_byte
+                                       AND (nested.expanding_attribute_starts IS NULL OR json_array_length(nested.expanding_attribute_starts)<>0))
+                                   AND NOT EXISTS (
+                                     SELECT 1 FROM source_rust_module_declarations module
+                                     CROSS JOIN source_declarations child ON child.blob_id=module.blob_id AND child.declaration_id=module.declaration_id
+                                     WHERE module.blob_id=decl.blob_id
+                                       AND child.start_byte>=decl.start_byte AND child.end_byte<=decl.end_byte)
+                                   AND NOT EXISTS (
+                                     SELECT 1 FROM rust_include_edges edge INDEXED BY rust_include_edges_by_span WHERE edge.blob_id=decl.blob_id
+                                       AND edge.include_start>=decl.start_byte AND edge.include_start<decl.end_byte)
+                                   AND NOT EXISTS (
+                                     SELECT 1 FROM source_rust_item_macro_expansions expansion INDEXED BY source_rust_item_macro_expansions_by_span WHERE expansion.blob_id=decl.blob_id
+                                       AND expansion.invocation_start_byte>=decl.start_byte AND expansion.invocation_start_byte<=decl.end_byte AND expansion.invocation_end_byte<=decl.end_byte)
+                                   AND NOT EXISTS (
+                                     SELECT 1 FROM source_rust_macro_invocations invocation INDEXED BY source_rust_macro_invocations_by_span WHERE invocation.blob_id=decl.blob_id
+                                       AND invocation.start_byte>=decl.start_byte AND invocation.start_byte<=decl.end_byte AND invocation.end_byte<=decl.end_byte)))
+                             OR (json_extract(evidence.value,'$.subject_level')='binding'
+                               AND EXISTS (
+                                 SELECT 1 FROM rust_resolution_unit_summary_walk_receipts receipt
+                                 JOIN rust_resolution_unit_summary_walk_rows root USING(summary_id)
+                                 JOIN blobs blob ON blob.blob_oid=root.source_oid AND blob.lang='rust' AND blob.parse_variant=root.parse_variant
+                                 JOIN surface_sets sets ON sets.blob_id=blob.id AND sets.list_digest=?2
+                                 JOIN surface_ids ids ON ids.set_id=sets.set_id AND ids.id_space=7 AND ids.surface_ordinal=root.scope_surface_ordinal
+                                 JOIN source_rust_module_scopes scope ON scope.blob_id=blob.id AND scope.ordinal=ids.dense_id
+                                 JOIN source_rust_module_declarations decl ON decl.blob_id=scope.blob_id AND decl.declaration_id=scope.declaration_id
+                                 JOIN source_rust_item_manifests item_manifest ON item_manifest.blob_id=blob.id
+                                 WHERE receipt.summary_id=selected.summary_id AND receipt.sealed=1
+                                   AND root.module_path=gap.subject AND root.placement='inline'
+                                   AND root.activation=-1 AND root.frontier=1 AND root.depth_capped=0 AND root.attachment='complete'
+                                   AND receipt.walk_count=(SELECT count(*) FROM rust_resolution_unit_summary_walk_rows w WHERE w.summary_id=receipt.summary_id)
+                                   AND receipt.occurrence_count=(SELECT count(*) FROM rust_resolution_unit_summary_walk_occurrences o WHERE o.summary_id=receipt.summary_id)
+                                   AND EXISTS (SELECT 1 FROM rust_resolution_unit_summary_walk_occurrences o WHERE o.summary_id=root.summary_id AND o.walk_ordinal=root.walk_ordinal)
+                                   AND NOT EXISTS (
+                                     WITH RECURSIVE descendants(ordinal) AS (
+                                       SELECT placement_ordinal FROM rust_resolution_unit_summary_walk_occurrences WHERE summary_id=root.summary_id AND walk_ordinal=root.walk_ordinal
+                                       UNION ALL SELECT child.placement_ordinal FROM rust_resolution_unit_summary_walk_occurrences child
+                                         JOIN descendants parent ON child.parent_placement_ordinal=parent.ordinal WHERE child.summary_id=root.summary_id)
+                                     SELECT 1 FROM descendants d JOIN rust_resolution_unit_summary_walk_occurrences o ON o.summary_id=root.summary_id AND o.placement_ordinal=d.ordinal
+                                      JOIN rust_resolution_unit_summary_walk_rows w ON w.summary_id=o.summary_id AND w.walk_ordinal=o.walk_ordinal
+                                     WHERE w.placement<>'inline' OR w.depth_capped<>0 OR w.attachment<>'complete')
+                                   AND decl.body_start_byte IS NOT NULL AND decl.body_end_byte IS NOT NULL
+                                   AND NOT EXISTS (SELECT 1 FROM source_rust_item_macro_expansions expansion INDEXED BY source_rust_item_macro_expansions_by_span
+                                     WHERE expansion.blob_id=blob.id AND expansion.invocation_start_byte>=decl.body_start_byte
+                                       AND expansion.invocation_start_byte<=decl.body_end_byte AND expansion.invocation_end_byte<=decl.body_end_byte)
+                                   AND ((json_type(evidence.value,'$.member_blob')='integer'
+                                     AND json_type(evidence.value,'$.declaration_id')='integer'
+                                     AND json_extract(evidence.value,'$.member_blob')=blob.id
+                                     AND json_extract(evidence.value,'$.declaration_id')=decl.declaration_id)
+                                    OR (json_type(evidence.value,'$.member_blob') IS NULL
+                                     AND json_type(evidence.value,'$.declaration_id') IS NULL
+                                     AND json_extract(evidence.value,'$.activation')=-1
+                                     AND json_extract(evidence.value,'$.namespace')='type'
+                                     AND json_extract(evidence.value,'$.path')=root.rel_path
+                                     AND EXISTS (SELECT 1 FROM json_each(gap.detail,'$.evidence') partner
+                                       WHERE CASE WHEN partner.type='object' THEN
+                                         json_type(partner.value,'$.member_blob')='integer'
+                                         AND json_type(partner.value,'$.declaration_id')='integer'
+                                         AND json_extract(partner.value,'$.member_blob')=blob.id
+                                         AND json_extract(partner.value,'$.declaration_id')=decl.declaration_id
+                                       ELSE 0 END)))))
+                           ),0) END
+                         )
+                       ),0)))";
+
+/// Detached units whose structured walk cannot certify file ownership.
+/// The receipt writer uses these identities to scope incomplete discovery; a
+/// missing summary or receipt is an unknown boundary, not an empty walk.
+pub(super) fn incomplete_detached_walks(
+    conn: &Connection,
+    selected: &str,
+) -> Result<Vec<(i64, Option<i64>)>> {
+    let rows = conn
+        .prepare_cached(DETACHED_INCOMPLETE_WALKS_SQL)?
+        .query_map(
+            params![
+                selected,
+                super::surface_relations::surface_list_digest("rust").as_slice()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Keys a barrier touched that it did not already carry into it. Refresh work
+/// is per-barrier: a pass's accumulated touched set must not be replayed on
+/// every later wave.
+#[cfg(test)]
+fn newly_touched_keys<'a>(
+    before: &BTreeSet<CrateKey>,
+    keys: impl Iterator<Item = &'a CrateKey>,
+) -> Vec<CrateKey> {
+    keys.filter(|key| !before.contains(*key)).copied().collect()
+}
+
+/// Pending and unattempted turns cannot lend an earlier publication to a
+/// dependent, even when the pass-local unit handle remains unchanged.
+fn barrier_unit_ready(pending: bool, attempted: bool) -> bool {
+    !pending && attempted
+}
+
 struct SummaryBarrier {
     state: super::unit_summaries::UnitSummaryPassState,
     moved: Vec<(CrateKey, &'static str)>,
+    /// The publication the barrier admitted for every output, `None` when the
+    /// turn failed, was refused or was withdrawn. Dependents must treat `None`
+    /// as unavailable; it never falls back to an older superseded summary.
+    summary_ids: SchedulerSlots,
+    /// Summary slots for scheduled units that `publish_ready_carried` touched
+    /// outside the wave outputs. They refresh only `rust_schedule_live`; the
+    /// output/prior maps and retention accounting stay output-scoped.
+    live_summary_ids: SchedulerSlots,
     fresh_carried: Option<FreshCarriedSummaries>,
 }
 
@@ -1885,6 +2795,7 @@ struct ReverificationSelections {
 
 struct ReverificationUnit {
     topology: Option<i64>,
+    summary: Option<i64>,
     pending: Option<bool>,
     cyclic: Option<i64>,
 }
@@ -1909,7 +2820,8 @@ impl ReverificationSelections {
         }
         let encoded = serde_json::to_string(&missing).expect("unit keys serialize");
         let mut selections = schedule.prepare_cached(
-            "SELECT unhex(requested.value), live.topology_id, target.pending, component.component_id
+            "SELECT unhex(requested.value), live.unit_id, live.summary_id, target.pending,
+                    component.component_id
              FROM json_each(?1) AS requested
              LEFT JOIN temp.rust_schedule_live AS live ON live.crate_key=unhex(requested.value)
              LEFT JOIN temp.rust_schedule_targets AS target ON target.crate_key=unhex(requested.value)
@@ -1920,18 +2832,24 @@ impl ReverificationSelections {
         let mut missing_selected = Vec::new();
         while let Some(row) = rows.next()? {
             let unit: CrateKey = row.get(0)?;
-            let topology = row.get(1)?;
-            if let Some(id) = topology
-                && !self.identities.contains_key(&id)
+            let topology: Option<i64> = row.get(1)?;
+            let summary: Option<i64> = row.get(2)?;
+            if let Some(summary) = summary
+                && !self.identities.contains_key(&summary)
             {
-                missing_selected.push((unit, id));
+                missing_selected.push((
+                    unit,
+                    topology.expect("a live summary has a compatibility topology"),
+                    Some(summary),
+                ));
             }
             self.units.insert(
                 unit,
                 ReverificationUnit {
                     topology,
-                    pending: row.get(2)?,
-                    cyclic: row.get(3)?,
+                    summary,
+                    pending: row.get(3)?,
+                    cyclic: row.get(4)?,
                 },
             );
         }
@@ -1951,7 +2869,7 @@ impl ReverificationSelections {
 
     fn content(&self, key: CrateKey) -> Option<derivation::TopologyDigest> {
         self.units[&key]
-            .topology
+            .summary
             .and_then(|id| self.identities.get(&id).map(|p| p.context_publication))
     }
 
@@ -1960,12 +2878,12 @@ impl ReverificationSelections {
         let hidden = self.units[&consumer]
             .cyclic
             .is_some_and(|group| provider.cyclic == Some(group));
-        let selected = provider
-            .topology
-            .filter(|id| !hidden && self.identities.contains_key(id));
+        let summary = provider.summary.filter(|_| !hidden);
+        let selected = provider.topology.filter(|_| !hidden && summary.is_some());
         derivation::TopologyRead {
             unit_key: key,
             selected,
+            summary: selected.and(summary),
             availability: if selected.is_some() {
                 derivation::TopologyAvailability::Present
             } else if provider.pending.is_some() || provider.topology.is_some() {
@@ -1976,6 +2894,11 @@ impl ReverificationSelections {
             kind: super::unit_summaries::ReadKind::ClosureBindings,
         }
     }
+}
+
+#[derive(Default)]
+struct MissingFrontierCensus {
+    scanned: bool,
 }
 
 struct ContentConsumerVerification {
@@ -1995,7 +2918,7 @@ impl AnalyzerStore {
         snapshot: &WorkspaceSnapshotId,
     ) -> BTreeMap<String, String> {
         let conn = self.read_conn().unwrap();
-        let mut statement = conn.prepare_cached("SELECT t.crate_key,t.crate_name,t.target_kind,hex(t.cfg_atoms),hex(t.topology_digest) FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id) WHERE v.valid_until IS NULL ORDER BY t.crate_key").unwrap();
+        let mut statement = conn.prepare_cached("SELECT v.unit_key,c.crate_name,c.target_kind,hex(c.cfg_atoms),hex(r.digest) FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts c USING(summary_id) JOIN resolution_unit_summary_reads r USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND r.kind='context_publication' ORDER BY v.unit_key").unwrap();
         statement
             .query_map([], |row| {
                 Ok((
@@ -2069,6 +2992,7 @@ impl AnalyzerStore {
         schedule: &Connection,
         changed: &[CrateKey],
         fresh_carried: &str,
+        census: &mut MissingFrontierCensus,
         budget: &super::cache_budget::StoreCacheBudget,
         cancellation: &crate::CancellationToken,
         request_connections: &RequestCrateConnections,
@@ -2091,7 +3015,7 @@ impl AnalyzerStore {
                     .collect::<Vec<_>>(),
             )
             .expect("changed unit keys serialize");
-            let candidates = source
+            let mut candidates = source
                 .prepare_cached(SQL_RUST_CONTENT_CONSUMERS)?
                 .query_map(
                     params![
@@ -2104,6 +3028,27 @@ impl AnalyzerStore {
                     |row| row.get::<_, [u8; 32]>(0),
                 )?
                 .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+            // Existing missing frontiers are handled in the first changed wave.
+            // Later publications belong to this pass; carried owners replay
+            // their frontier, and later provider changes reach consumers through
+            // the reverse dependency indexes.
+            let missing_frontiers = if !census.scanned {
+                source
+                    .prepare_cached(SQL_RUST_CONTENT_MISSING_FRONTIERS)?
+                    .query_map(
+                        params![
+                            snapshot.workspace_id.as_str(),
+                            snapshot.generation.0,
+                            super::rust_frontier_evidence::producer_identity().as_slice(),
+                            derivation_identity(),
+                        ],
+                        |row| row.get::<_, [u8; 32]>(0),
+                    )?
+                    .collect::<rusqlite::Result<BTreeSet<_>>>()?
+            } else {
+                BTreeSet::new()
+            };
+            candidates.extend(missing_frontiers.iter().copied());
             #[cfg(any(test, feature = "test-support"))]
             if self
                 .cache_budget
@@ -2129,6 +3074,7 @@ impl AnalyzerStore {
                         changed: changed.to_vec(),
                         certified,
                         candidates: candidates.iter().copied().collect(),
+                        missing_frontiers_scanned: !census.scanned,
                     });
             }
             if candidates.is_empty() {
@@ -2174,23 +3120,26 @@ impl AnalyzerStore {
                         },
                     )?
                     .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-                let retirement_candidates: BTreeSet<_> = owners
-                    .values()
-                    .filter(|(_, kind, _)| kind != "detached")
-                    .map(|(topology, _, _)| *topology)
+                let retirement_candidates: Vec<_> = owners
+                    .iter()
+                    .filter(|(_, (_, kind, _))| kind != "detached")
+                    .map(|(key, _)| {
+                        brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(key)
+                    })
                     .collect();
                 let retiring = if retirement_candidates.is_empty() {
                     BTreeSet::new()
                 } else {
                     schedule
                         .prepare_cached(
-                            "SELECT topology_id FROM temp.rust_schedule_detached
-                             WHERE topology_id IN (SELECT value FROM json_each(?1))",
+                            "SELECT handles.crate_key FROM temp.rust_schedule_detached detached
+                             JOIN temp.rust_schedule_unit_handles handles ON handles.unit_id=detached.unit_id
+                             WHERE handles.crate_key IN (SELECT unhex(value) FROM json_each(?1))",
                         )?
                         .query_map(
                             [serde_json::to_string(&retirement_candidates)
-                                .expect("retirement candidate ids serialize")],
-                            |row| row.get::<_, i64>(0),
+                                .expect("retirement candidate keys serialize")],
+                            |row| row.get::<_, CrateKey>(0),
                         )?
                         .collect::<rusqlite::Result<BTreeSet<_>>>()?
                 };
@@ -2200,7 +3149,6 @@ impl AnalyzerStore {
             // while verifying one consumer. Optional eviction must be able to
             // release them before the next consumer reloads its evidence.
             let changes = derivation::foreign_capture::SummaryChangeMemo::new(&budget.owner);
-            let mut staging = derivation::ForeignVerificationStaging::new(source, &budget.owner);
             let mut proofs = BTreeMap::new();
             let mut moved = Vec::new();
             for consumer in candidates {
@@ -2226,7 +3174,7 @@ impl AnalyzerStore {
                                 .execute([consumer.as_slice()])?;
                             continue;
                         }
-                        if retiring.contains(topology) {
+                        if retiring.contains(&consumer) {
                             continue;
                         } // Explicitly staged Cargo retirement.
                         return Err(StoreError::corrupt(format!(
@@ -2234,6 +3182,11 @@ impl AnalyzerStore {
                         )));
                     }
                     Some(false) => {}
+                }
+                if missing_frontiers.contains(&consumer) {
+                    // A hot entry cannot replace a missing durable proof.
+                    moved.push((consumer, "proof_missing"));
+                    continue;
                 }
                 let content = selections.content(consumer);
                 let acquired = if let Some(content) = content {
@@ -2281,7 +3234,6 @@ impl AnalyzerStore {
                         derivation::FrontierSelection {
                             identities: Some(&selections.identities),
                             changes: Some(&changes),
-                            staging: Some(&mut staging),
                             publications_verified: true,
                             read: &mut |key| Ok(selections.read(consumer, key)),
                         },
@@ -2322,6 +3274,9 @@ impl AnalyzerStore {
         drop(snapshot_tx);
         if let Some((dedicated, baseline)) = dedicated.finish_read(baseline)? {
             request_connections.recycle(dedicated, baseline);
+        }
+        if !cancellation.is_cancelled() {
+            census.scanned = true;
         }
         Ok(verification)
     }
@@ -2375,12 +3330,14 @@ impl<'a> DedicatedCrateDerivationConnection<'a> {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         super::ensure_revisioned_workspace_views(&self.conn)?;
         self.conn.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS rust_schedule_live(crate_key BLOB PRIMARY KEY, topology_id INTEGER NOT NULL) WITHOUT ROWID, STRICT;
+            "CREATE TEMP TABLE IF NOT EXISTS rust_schedule_live(crate_key BLOB PRIMARY KEY, unit_id INTEGER NOT NULL, summary_id INTEGER) WITHOUT ROWID, STRICT;
              DELETE FROM temp.rust_schedule_live;
+             CREATE TEMP TABLE IF NOT EXISTS rust_schedule_prior(crate_key BLOB PRIMARY KEY, summary_id INTEGER) WITHOUT ROWID, STRICT;
+             DELETE FROM temp.rust_schedule_prior;
              CREATE TEMP TABLE IF NOT EXISTS rust_schedule_known(crate_key BLOB PRIMARY KEY);
              DELETE FROM temp.rust_schedule_known;",
         )?;
-        derivation::prepare_tables(&self.conn)?;
+        self.conn.execute_batch(MODULE_WALK_ADMITTED_SCHEMA)?;
         Ok(())
     }
 
@@ -2537,60 +3494,38 @@ impl RequestCrateConnections {
     }
 }
 
-/// The selected publications that own or claim a Rust source.
-#[doc(hidden)]
-pub struct SelectedRustTopologyCoverage {
-    pub owners: Vec<([u8; 32], bool)>,
-    pub unavailable_claims: Vec<([u8; 32], [u8; 32], String)>,
-}
-
-impl RetainedBytes for SelectedRustTopologyCoverage {
-    fn retained_bytes(&self) -> usize {
-        self.owners.retained_bytes() + self.unavailable_claims.retained_bytes()
-    }
-}
-
 #[doc(hidden)]
 pub fn selected_rust_topology_coverage(
     conn: &Connection,
     path: &str,
 ) -> Result<Option<SelectedRustTopologyCoverage>> {
-    // Reconciliation can publish crate versions before it publishes their unit
-    // summaries. The staged unit epoch covers those summaries; check the file's
-    // live crate versions as well, within the same held WAL read snapshot.
-    // Compare the persisted owners before applying the overlay's unplacements.
+    // A summary is the only placement authority. An eligible roster unit
+    // without an admitted summary has unknown placements, so no file coverage
+    // can be certified while one is missing; this replaces the legacy
+    // container-source/topology comparison.
     let publication_matches: bool = conn
         .prepare_cached(
-            "WITH published AS (
-               SELECT DISTINCT crates.topology_id
-               FROM main.rust_crate_container_sources AS source
-               CROSS JOIN temp.selected_rust_crates AS crates USING (topology_id)
-               WHERE source.rel_path = ?1
-             ), staged AS (
-               SELECT DISTINCT units.topology_id
-               FROM main.rust_crate_container_sources AS source
-               CROSS JOIN temp.selected_rust_unit_summaries AS units USING (topology_id)
-               WHERE source.rel_path = ?1
-             )
-             SELECT NOT EXISTS (
-                SELECT topology_id FROM published EXCEPT SELECT topology_id FROM staged
-             ) AND NOT EXISTS (
-                SELECT topology_id FROM staged EXCEPT SELECT topology_id FROM published
-             )",
+            "SELECT NOT EXISTS(
+               SELECT 1 FROM temp.selected_rust_roster_bindings AS binding
+               WHERE binding.eligible=1
+                 AND NOT EXISTS(
+                   SELECT 1 FROM temp.selected_rust_unit_summaries AS units
+                   WHERE units.unit_key=binding.unit_key))",
         )?
-        .query_row([path], |row| row.get(0))?;
+        .query_row([], |row| row.get(0))?;
     if !publication_matches {
         return Ok(None);
     }
     let owners = conn
         .prepare_cached(
-            "SELECT DISTINCT crates.crate_key, crates.broad_complete
+            "SELECT DISTINCT units.unit_key, contexts.broad_complete
          FROM temp.selected_resolution_mounts AS mount
          CROSS JOIN temp.selected_rust_container_placements AS placement USING (mount_ordinal)
          CROSS JOIN temp.selected_rust_unit_summaries AS units USING (summary_id)
-         CROSS JOIN temp.selected_rust_crates AS crates ON crates.topology_id = units.topology_id
+         CROSS JOIN main.rust_resolution_unit_summary_contexts AS contexts
+           ON contexts.summary_id=units.summary_id
          WHERE mount.persisted_relative_path = ?1 AND mount.storage_language = 'rust'
-         ORDER BY crates.crate_key, crates.broad_complete",
+         ORDER BY units.unit_key, contexts.broad_complete",
         )?
         .query_map([path], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2616,23 +3551,20 @@ pub fn selected_rust_topology_coverage(
     }))
 }
 
+/// One staged roster binding. `eligible` stays optional while reading history:
+/// a pre-migration row stores NULL. Rotating an open interval compares it
+/// unequal to every recorded eligibility, so the first reconcile replaces it;
+/// historical verification instead treats it as unrecorded, compatible with
+/// the discovered value but never certifying one to a reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ManifestBinding {
+    manifest_file_version_id: Option<i64>,
+    eligible: Option<bool>,
+}
+
 enum ManifestBindingRoster {
-    Cargo(BTreeMap<CrateKey, i64>),
+    Cargo(BTreeMap<CrateKey, ManifestBinding>),
     Detached(BTreeSet<CrateKey>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RustUnitManifestBinding {
-    Bound(i64),
-    Detached,
-    FailClosed(RustUnitManifestBindingFailure),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RustUnitManifestBindingFailure {
-    Unpublished,
-    Missing,
-    Mismatched,
 }
 
 pub(super) const RUST_MANIFEST_BINDING_NEWER_RECEIPT_SQL: &str =
@@ -2641,7 +3573,7 @@ pub(super) const RUST_MANIFEST_BINDING_NEWER_RECEIPT_SQL: &str =
        AND revision > ?3 AND roster = ?4
      LIMIT 1";
 pub(super) const RUST_MANIFEST_BINDING_OPEN_SQL: &str =
-    "SELECT binding_id, unit_key, valid_from, manifest_file_version_id
+    "SELECT binding_id, unit_key, valid_from, manifest_file_version_id, eligible
      FROM rust_unit_manifest_bindings INDEXED BY rust_unit_manifest_bindings_open
      WHERE workspace_id = ?1 AND generation = ?2 AND valid_until IS NULL";
 
@@ -2649,7 +3581,7 @@ pub(super) const RUST_MANIFEST_BINDING_OPEN_SQL: &str =
 // before the revision is the only candidate, so test its end after the seek.
 pub(super) const RUST_UNIT_MANIFEST_BINDING_SQL: &str =
     "SELECT binding.binding_id, binding.manifest_file_version_id,
-            file.file_version_id IS NOT NULL
+            file.file_version_id IS NOT NULL, binding.eligible
      FROM rust_unit_manifest_binding_receipts AS receipt
      LEFT JOIN rust_unit_manifest_bindings AS binding ON binding.binding_id = (
          SELECT candidate.binding_id FROM rust_unit_manifest_bindings AS candidate
@@ -2670,11 +3602,13 @@ pub(super) const RUST_UNIT_MANIFEST_BINDING_SQL: &str =
 /// Read discovery's binding at the selected coordinates. Summary publication
 /// can source `manifest_file_version_id` here independently of topology.
 /// The caller supplies its selected kind because a unit key is opaque and a
-/// NULL file version is valid only for a detached unit. Availability still
-/// requires its own publication proof. Read at a revision whose discovery
-/// published the requested roster under the current derivation identity.
-/// Upgraded stores gain receipts on the first reconcile. Older retained
-/// revisions without a receipt fail closed as `Unpublished`.
+/// NULL file version is valid only for a detached unit, which is always
+/// eligible. A Cargo binding reports its recorded eligibility; a binding that
+/// predates the `eligible` column fails closed instead of guessing.
+/// Availability still requires its own publication proof. Read at a revision
+/// whose discovery published the requested roster under the current derivation
+/// identity. Upgraded stores gain receipts on the first reconcile. Older
+/// retained revisions without a receipt fail closed as `Unpublished`.
 pub fn rust_unit_manifest_binding(
     conn: &Connection,
     workspace_id: &WorkspaceId,
@@ -2704,24 +3638,87 @@ pub fn rust_unit_manifest_binding(
                     row.get::<_, Option<i64>>(0)?,
                     row.get::<_, Option<i64>>(1)?,
                     row.get::<_, bool>(2)?,
+                    row.get::<_, Option<bool>>(3)?,
                 ))
             },
         )
         .optional()?;
     Ok(match row {
         None => FailClosed(Unpublished),
-        Some((None, _, _)) => FailClosed(Missing),
-        Some((_, None, _)) if detached => Detached,
-        Some((_, Some(manifest), true)) if !detached => Bound(manifest),
+        Some((None, _, _, _)) => FailClosed(Missing),
+        Some((_, None, _, Some(true))) if detached => Detached,
+        Some((_, Some(manifest), true, Some(eligible))) if !detached => Bound {
+            manifest_file_version_id: manifest,
+            eligible,
+        },
         Some(_) => FailClosed(Mismatched),
     })
 }
 
 impl AnalyzerStore {
+    /// Record one manifest-binding roster's discovery completeness.
+    ///
+    /// Discovery publishes its receipt provisionally (`0`), because parts of a
+    /// roster's membership are not known until the pass has run its module
+    /// walks. The same upsert certifies the roster at the end of the pass: the
+    /// provisional row already exists, so the conflict branch rewrites only
+    /// `discovery_complete`. Nothing here rotates bindings or intervals.
+    fn record_manifest_binding_receipt(
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        roster: &str,
+        discovery_complete: bool,
+        failures: &[RosterFailure],
+    ) -> Result<()> {
+        conn.prepare_cached(
+            "INSERT INTO rust_unit_manifest_binding_receipts
+               (workspace_id, lang, generation, revision, roster, derivation_identity,
+                discovery_complete)
+             VALUES(?1, 'rust', ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(workspace_id, lang, generation, revision, roster,
+                         derivation_identity)
+             DO UPDATE SET discovery_complete = excluded.discovery_complete",
+        )?
+        .execute(params![
+            snapshot.workspace_id.as_str(),
+            snapshot.generation.0,
+            snapshot.revision,
+            roster,
+            derivation_identity(),
+            discovery_complete
+        ])?;
+        conn.prepare_cached("DELETE FROM rust_unit_manifest_binding_receipt_failures WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3 AND roster=?4 AND derivation_identity=?5")?
+            .execute(params![snapshot.workspace_id.as_str(), snapshot.generation.0, snapshot.revision, roster, derivation_identity()])?;
+        if !discovery_complete {
+            let fallback = [RosterFailure::global("unscoped")];
+            let failures = if failures.is_empty() {
+                &fallback[..]
+            } else {
+                failures
+            };
+            let mut insert = conn.prepare_cached("INSERT OR IGNORE INTO rust_unit_manifest_binding_receipt_failures(workspace_id,lang,generation,revision,roster,derivation_identity,scope_path,category) VALUES(?1,'rust',?2,?3,?4,?5,?6,?7)")?;
+            for failure in failures {
+                insert.execute(params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.generation.0,
+                    snapshot.revision,
+                    roster,
+                    derivation_identity(),
+                    failure.scope_path,
+                    failure.category
+                ])?;
+            }
+            debug_assert!(!failures.is_empty());
+        }
+        Ok(())
+    }
+
     fn publish_manifest_bindings<T: Send + 'static>(
         &self,
         snapshot: &WorkspaceSnapshotId,
         active: Option<package_routes::ActiveAttempt>,
+        discovery_complete: bool,
+        failures: Vec<RosterFailure>,
         read_roster: impl FnOnce() -> Result<(ManifestBindingRoster, T)> + Send + 'static,
     ) -> Result<T> {
         let snapshot = snapshot.clone();
@@ -2745,25 +3742,24 @@ impl AnalyzerStore {
             let (roster, staged) = read_roster()?;
             let detached = matches!(&roster, ManifestBindingRoster::Detached(_));
             let mut roster: BTreeMap<_, _> = match roster {
-                ManifestBindingRoster::Cargo(rows) => {
-                    rows.into_iter().map(|(key, manifest)| (key, Some(manifest))).collect()
-                }
-                ManifestBindingRoster::Detached(rows) => {
-                    rows.into_iter().map(|key| (key, None)).collect()
-                }
+                ManifestBindingRoster::Cargo(rows) => rows,
+                ManifestBindingRoster::Detached(rows) => rows
+                    .into_iter()
+                    .map(|key| {
+                        (
+                            key,
+                            ManifestBinding {
+                                manifest_file_version_id: None,
+                                eligible: Some(true),
+                            },
+                        )
+                    })
+                    .collect(),
             };
             #[cfg(debug_assertions)]
             let staged_cargo = (!detached).then(|| roster.clone());
             let producer = derivation_identity();
             let roster_kind = if detached { "detached" } else { "cargo" };
-            let record_receipt = || -> Result<()> {
-                tx.prepare_cached(
-                    "INSERT INTO rust_unit_manifest_binding_receipts
-                       (workspace_id, lang, generation, revision, roster, derivation_identity)
-                     VALUES(?1, 'rust', ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
-                )?.execute(params![workspace, generation, revision, roster_kind, producer])?;
-                Ok(())
-            };
             // An unchanged roster still advances its history. Check every
             // producer of this roster. The other roster's receipts describe
             // separate intervals and cannot establish newer history here.
@@ -2773,21 +3769,47 @@ impl AnalyzerStore {
                 // A later publication exists. Verify this revision's bindings
                 // without rewriting intervals visible to later readers.
                 let mut historical = tx.prepare_cached(
-                    "SELECT unit_key, manifest_file_version_id
+                    "SELECT unit_key, manifest_file_version_id, eligible
                      FROM rust_unit_manifest_bindings
                      WHERE workspace_id = ?1 AND generation = ?2 AND valid_from <= ?3
                        AND (valid_until IS NULL OR valid_until > ?3)",
                 )?;
                 let mut published = BTreeMap::new();
                 for row in historical.query_map(params![workspace, generation, revision], |row| {
-                    Ok((row.get::<_, CrateKey>(0)?, row.get::<_, Option<i64>>(1)?))
+                    Ok((
+                        row.get::<_, CrateKey>(0)?,
+                        ManifestBinding {
+                            manifest_file_version_id: row.get(1)?,
+                            eligible: row.get(2)?,
+                        },
+                    ))
                 })? {
-                    let (key, manifest) = row?;
-                    if manifest.is_none() == detached || roster.contains_key(&key) {
-                        published.insert(key, manifest);
+                    let (key, binding) = row?;
+                    if binding.manifest_file_version_id.is_none() == detached
+                        || roster.contains_key(&key)
+                    {
+                        published.insert(key, binding);
                     }
                 }
-                if published != roster {
+                // Historical verification cannot rotate the interval, so a
+                // pre-migration NULL eligibility is unrecorded here: it agrees
+                // with whichever eligibility discovery found, but it still
+                // never certifies one to a reader (readers fail closed on
+                // NULL). Keys and manifest versions must still agree exactly.
+                let disagrees = published.len() != roster.len()
+                    || roster.iter().any(|(key, staged)| {
+                        let Some(staged_eligible) = staged.eligible else {
+                            return true;
+                        };
+                        published.get(key).is_none_or(|published| {
+                            published.manifest_file_version_id
+                                != staged.manifest_file_version_id
+                                || published
+                                    .eligible
+                                    .is_some_and(|eligible| eligible != staged_eligible)
+                        })
+                    });
+                if disagrees {
                     return Err(StoreError::new(format!(
                         "Rust manifest binding publication at revision {revision} of workspace {workspace} \
                          generation {generation} is older than the published bindings and disagrees with \
@@ -2795,21 +3817,40 @@ impl AnalyzerStore {
                     )));
                 }
                 drop(historical);
-                record_receipt()?;
+                Self::record_manifest_binding_receipt(
+                    &tx,
+                    &snapshot,
+                    roster_kind,
+                    discovery_complete,
+                    &failures,
+                )?;
                 tx.commit()?;
                 return Ok(staged);
             }
             let open = tx.prepare_cached(RUST_MANIFEST_BINDING_OPEN_SQL)?
                 .query_map(params![workspace, generation], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, CrateKey>(1)?, row.get::<_, i64>(2)?, row.get::<_, Option<i64>>(3)?))
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, CrateKey>(1)?,
+                        row.get::<_, i64>(2)?,
+                        ManifestBinding {
+                            manifest_file_version_id: row.get(3)?,
+                            eligible: row.get(4)?,
+                        },
+                    ))
                 })?.collect::<rusqlite::Result<Vec<_>>>()?;
             let mut bindings_changed = false;
-            for (binding_id, key, opened, manifest) in open {
-                if manifest.is_none() != detached && !roster.contains_key(&key) {
+            for (binding_id, key, opened, binding) in open {
+                if binding.manifest_file_version_id.is_none() != detached
+                    && !roster.contains_key(&key)
+                {
                     continue;
                 }
                 debug_assert!(opened <= revision, "open interval must have a publication receipt");
-                if roster.get(&key) == Some(&manifest) {
+                // A pre-migration NULL eligibility compares unequal to every
+                // staged binding, so the first reconcile rotates it instead
+                // of carrying an uncertified interval forward.
+                if roster.get(&key) == Some(&binding) {
                     roster.remove(&key);
                     continue;
                 }
@@ -2821,14 +3862,23 @@ impl AnalyzerStore {
                      WHERE binding_id = ?1 AND valid_until IS NULL",
                 )?.execute(params![binding_id, revision])?, 1);
             }
-            let rows: Vec<_> = roster.into_iter().map(|(key, manifest)| {
-                (workspace, generation, key, revision, manifest)
+            let rows: Vec<_> = roster.into_iter().map(|(key, binding)| {
+                (
+                    workspace,
+                    generation,
+                    key,
+                    revision,
+                    binding.manifest_file_version_id,
+                    binding
+                        .eligible
+                        .expect("a staged manifest binding records eligibility"),
+                )
             }).collect();
             super::row_batch::insert_typed_rows(
                 &tx,
                 "INSERT INTO rust_unit_manifest_bindings
-                    (workspace_id, lang, generation, unit_key, valid_from, manifest_file_version_id) VALUES",
-                "(?, 'rust', ?, ?, ?, ?)",
+                    (workspace_id, lang, generation, unit_key, valid_from, manifest_file_version_id, eligible) VALUES",
+                "(?, 'rust', ?, ?, ?, ?, ?)",
                 &rows,
                 &crate::CancellationToken::default(),
             )?;
@@ -2844,25 +3894,35 @@ impl AnalyzerStore {
             #[cfg(debug_assertions)]
             if let Some(staged_cargo) = staged_cargo {
                 let published = tx.prepare_cached(
-                    "/* debug-only */ SELECT unit_key, manifest_file_version_id
+                    "/* debug-only */ SELECT unit_key, manifest_file_version_id, eligible
                      FROM rust_unit_manifest_bindings
                      WHERE workspace_id = ?1 AND generation = ?2 AND valid_until IS NULL
                        AND manifest_file_version_id IS NOT NULL",
                 )?.query_map(params![workspace, generation], |row| {
-                    Ok((row.get::<_, CrateKey>(0)?, row.get::<_, Option<i64>>(1)?))
+                    Ok((
+                        row.get::<_, CrateKey>(0)?,
+                        ManifestBinding {
+                            manifest_file_version_id: row.get(1)?,
+                            eligible: row.get(2)?,
+                        },
+                    ))
                 })?.collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
                 debug_assert_eq!(published, staged_cargo, "staged and published Cargo binding");
             }
-            record_receipt()?;
+            Self::record_manifest_binding_receipt(
+                &tx,
+                &snapshot,
+                roster_kind,
+                discovery_complete,
+                &failures,
+            )?;
             tx.commit()?;
             Ok(staged)
         })
     }
 }
 
-/// Recorded exact-path absence probe callback for non-`.rs` `#[path]` / `include!` targets.
-pub type NonRsModuleProbe<'a> =
-    &'a (dyn Fn(&Path) -> brokk_bifrost_core::analyzer::project::ProjectPathAbsence + Sync);
+pub use brokk_bifrost_store_api::rust_crates::NonRsModuleProbe;
 
 fn is_ignore_rule_file_path(path: &str) -> bool {
     Path::new(path)
@@ -2872,25 +3932,24 @@ fn is_ignore_rule_file_path(path: &str) -> bool {
 
 /// Live partial (`broad_complete = 0`) crates in `snapshot` with their
 /// `broad_partial_scope` and non-`.rs` / non-`Cargo.toml` probe keys in
-/// `rust_crate_path_probes`, so warm reopen can re-probe only those exact keys
+/// admitted summary path probes, so warm reopen can re-probe only those exact keys
 /// and re-derive only crates whose non-`.rs` probe status changed offline.
 const SQL_LIVE_PARTIAL_NON_RS_PROBED_CRATE_KEYS: &str =
-    "SELECT v.crate_key, t.broad_partial_scope, p.probe_key
-     FROM rust_crate_versions v
-     JOIN rust_crate_topologies t USING(topology_id)
-     JOIN rust_crate_path_probes p USING(topology_id)
-     WHERE v.workspace_id = ?1
-       AND v.lang = 'rust'
-       AND v.generation = ?2
-       AND v.valid_until IS NULL
-       AND t.broad_complete = 0
+    "SELECT unit.unit_key, context.broad_partial_scope, p.probe_key
+     FROM temp.selected_rust_roster_bindings binding
+     JOIN temp.selected_rust_unit_summaries unit USING(unit_key)
+     JOIN main.rust_resolution_unit_summary_contexts context USING(summary_id)
+     JOIN main.rust_resolution_unit_summary_path_probes p USING(summary_id)
+     WHERE binding.eligible=1 AND unit.workspace_id=?1 AND unit.generation=?2
+       AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries u WHERE u.summary_id=unit.summary_id)
+       AND context.broad_complete = 0
        AND p.probe_key NOT LIKE '%.rs'
        AND p.probe_key != 'cargo.toml'
        AND p.probe_key NOT LIKE '%/cargo.toml'";
 
 impl AnalyzerStore {
     /// Whether `probe_key` (already case-folded via `rust_case_fold_key`) is
-    /// recorded in `rust_crate_path_probes` for any live crate in `snapshot`.
+    /// recorded in an admitted summary for any selected crate in `snapshot`.
     #[doc(hidden)]
     #[expect(
         clippy::disallowed_methods,
@@ -2901,17 +3960,21 @@ impl AnalyzerStore {
         snapshot: &WorkspaceSnapshotId,
         probe_key: &str,
     ) -> Result<bool> {
-        let conn = self.read_conn()?;
+        let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), snapshot.clone())]);
+        let conn = self.read_conn_for_workspace(&snapshots)?;
+
+        if super::rust_roster_state(&conn, snapshot)? != super::RustRosterState::CertifiedComplete {
+            return Ok(true);
+        }
         let exists: bool = conn
             .prepare_cached(
                 "SELECT EXISTS(
-                    SELECT 1 FROM rust_crate_path_probes AS probes
-                    JOIN rust_crate_versions AS versions USING(topology_id)
-                    WHERE probes.probe_key = ?3
-                      AND versions.workspace_id = ?1
-                      AND versions.lang = 'rust'
-                      AND versions.generation = ?2
-                      AND versions.valid_until IS NULL
+                    SELECT 1 FROM main.rust_resolution_unit_summary_path_probes probes
+                    JOIN temp.selected_rust_unit_summaries unit USING(summary_id)
+                    JOIN temp.selected_rust_roster_bindings binding USING(unit_key)
+                    WHERE probes.probe_key = ?3 AND binding.eligible=1
+                      AND unit.workspace_id=?1 AND unit.generation=?2
+                      AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries u WHERE u.summary_id=unit.summary_id)
                 )",
             )?
             .query_row(
@@ -2936,19 +3999,23 @@ impl AnalyzerStore {
         &self,
         snapshot: &WorkspaceSnapshotId,
     ) -> Result<bool> {
-        let conn = self.read_conn()?;
+        let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), snapshot.clone())]);
+        let conn = self.read_conn_for_workspace(&snapshots)?;
+
+        if super::rust_roster_state(&conn, snapshot)? != super::RustRosterState::CertifiedComplete {
+            return Ok(true);
+        }
         let exists: bool = conn
             .prepare_cached(
                 "SELECT EXISTS(
                     SELECT 1
-                    FROM rust_crate_versions v
-                    JOIN rust_crate_topologies t USING(topology_id)
-                    JOIN rust_crate_path_probes p USING(topology_id)
-                    WHERE v.workspace_id = ?1
-                      AND v.lang = 'rust'
-                      AND v.generation = ?2
-                      AND v.valid_until IS NULL
-                      AND t.broad_complete = 0
+                    FROM temp.selected_rust_roster_bindings binding
+                    JOIN temp.selected_rust_unit_summaries unit USING(unit_key)
+                    JOIN main.rust_resolution_unit_summary_contexts context USING(summary_id)
+                    JOIN main.rust_resolution_unit_summary_path_probes p USING(summary_id)
+                    WHERE binding.eligible=1 AND unit.workspace_id=?1 AND unit.generation=?2
+                      AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries u WHERE u.summary_id=unit.summary_id)
+                      AND context.broad_complete = 0
                       AND p.probe_key NOT LIKE '%.rs'
                       AND p.probe_key != 'cargo.toml'
                       AND p.probe_key NOT LIKE '%/cargo.toml'
@@ -2976,9 +4043,14 @@ impl AnalyzerStore {
         &self,
         snapshot: &WorkspaceSnapshotId,
         non_rs_probe: NonRsModuleProbe<'_>,
-    ) -> Result<(HashSet<CrateKey>, Vec<String>)> {
+    ) -> Result<(HashSet<CrateKey>, Vec<String>, bool)> {
         use brokk_bifrost_core::analyzer::project::ProjectPathAbsence;
-        let conn = self.read_conn()?;
+        let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), snapshot.clone())]);
+        let conn = self.read_conn_for_workspace(&snapshots)?;
+
+        if super::rust_roster_state(&conn, snapshot)? != super::RustRosterState::CertifiedComplete {
+            return Ok((HashSet::new(), Vec::new(), true));
+        }
         let mut stmt = conn.prepare_cached(SQL_LIVE_PARTIAL_NON_RS_PROBED_CRATE_KEYS)?;
         let mut by_crate: HashMap<CrateKey, (String, Vec<String>)> = HashMap::new();
         for row in stmt.query_map(
@@ -3024,15 +4096,30 @@ impl AnalyzerStore {
                 _ => {}
             }
         }
-        Ok((invalidated_crates, invalidated_paths))
+        Ok((invalidated_crates, invalidated_paths, false))
     }
 }
 
 impl AnalyzerStore {
+    /// Take the file groups actually resolved by the root-route publisher.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn take_rust_root_route_measurements_for_test(&self) -> Vec<([u8; 32], String)> {
+        self.conn.execute(|_| {
+            super::rust_placement_root_routes::take_rust_root_route_measurements_for_test()
+        })
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn fail_next_rust_crate_reconcile_as_stale_for_test(&self) {
         FAIL_NEXT_RECONCILE_AS_STALE.with(|pending| assert!(!pending.replace(true)));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn cancel_next_rust_settlement_for_test(&self) {
+        CANCEL_NEXT_RUST_SETTLEMENT.with(|pending| assert!(!pending.replace(true)));
     }
 
     #[cfg(feature = "test-support")]
@@ -3154,7 +4241,16 @@ impl AnalyzerStore {
         );
         if feature_current {
             if let Some(probe) = non_rs_probe {
-                let (invalidated, _) = self.invalidated_non_rs_probed_crates(snapshot, probe)?;
+                let (invalidated, _, unknown) =
+                    self.invalidated_non_rs_probed_crates(snapshot, probe)?;
+                if unknown {
+                    return self.reconcile_rust_crates_in_scope(
+                        snapshot,
+                        incarnation,
+                        CrateReconcileScope::Everything,
+                        non_rs_probe,
+                    );
+                }
                 if !invalidated.is_empty() {
                     return self.reconcile_rust_crates_in_scope(
                         snapshot,
@@ -3224,6 +4320,9 @@ impl AnalyzerStore {
             generation: snapshot.generation,
             revision: previous_revision,
         };
+        // The scoped admission applies the same equality in the writer
+        // transaction and is authoritative; this early exit only skips deriving
+        // a scope that the admission would refuse.
         let certificate_differs = {
             let conn = self.read_conn()?;
             super::rust_listing_certificate_at(&conn, &previous)?
@@ -3260,7 +4359,16 @@ impl AnalyzerStore {
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         if let Some(probe) = non_rs_probe {
-            let (_, invalidated_paths) = self.invalidated_non_rs_probed_crates(snapshot, probe)?;
+            let (_, invalidated_paths, unknown) =
+                self.invalidated_non_rs_probed_crates(&previous, probe)?;
+            if unknown {
+                return self.reconcile_rust_crates_in_scope(
+                    snapshot,
+                    incarnation,
+                    CrateReconcileScope::Everything,
+                    non_rs_probe,
+                );
+            }
             changed_paths.extend(invalidated_paths);
         }
         self.reconcile_rust_crates_after_changes_with_probe(
@@ -3270,24 +4378,6 @@ impl AnalyzerStore {
             &changed_paths,
             non_rs_probe,
         )
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: writer checks for publication beyond the carry predecessor"
-    )]
-    fn has_later_rust_crate_publication(&self, snapshot: &WorkspaceSnapshotId) -> Result<bool> {
-        Ok(self
-            .read_conn()?
-            .prepare_cached(SQL_RUST_CRATE_LATER_PUBLICATION)?
-            .query_row(
-                params![
-                    snapshot.workspace_id.as_str(),
-                    snapshot.generation.0,
-                    snapshot.revision
-                ],
-                |row| row.get(0),
-            )?)
     }
 
     /// Keep shared crate summaries current even when topology rows already
@@ -3313,6 +4403,11 @@ impl AnalyzerStore {
         snapshot: &WorkspaceSnapshotId,
         incarnation: WorkspaceProjectionIncarnation,
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
+        if !self.candidate_context_is_reversible(snapshot)? {
+            // A fully accepted predecessor is usable without opportunistic
+            // repairs. The candidate has no revision to own those writes.
+            return Ok(Default::default());
+        }
         {
             use super::unit_summaries::UnitSummaryLanguage as _;
             let conn = self.read_conn()?;
@@ -3360,24 +4455,22 @@ impl AnalyzerStore {
         {
             let conn = self
                 .read_conn()
-                .expect("open the Rust summary differential reader");
-            super::rust_unit_summaries::assert_differential(&conn, snapshot);
+                .expect("open the Rust summary integrity reader");
+            super::rust_unit_summaries::assert_summary_integrity(&conn, snapshot);
         }
         Ok(report)
     }
 
-    /// Check the complete topology/summary differential for current Rust heads.
-    /// Integration tests use the same member, export and dependency assertions
-    /// as the automatic unit-test check after reconciliation.
+    /// Check the summary attachment and child census for current Rust heads.
     #[cfg(feature = "test-support")]
     #[expect(
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
-    pub fn assert_rust_summary_differential_for_test(&self) {
+    pub fn assert_rust_summary_integrity_for_test(&self) {
         let conn = self
             .read_conn()
-            .expect("open the Rust summary differential reader");
+            .expect("open the Rust summary integrity reader");
         let snapshots = conn
             .prepare_cached(
                 "SELECT heads.workspace_id, heads.generation, heads.revision
@@ -3401,10 +4494,10 @@ impl AnalyzerStore {
             .expect("collect current Rust workspace heads");
         assert!(
             !snapshots.is_empty(),
-            "the Rust differential requires a published workspace head"
+            "the Rust integrity check requires a published workspace head"
         );
         for snapshot in snapshots {
-            super::rust_unit_summaries::assert_differential(&conn, &snapshot);
+            super::rust_unit_summaries::assert_summary_integrity(&conn, &snapshot);
         }
     }
 
@@ -3451,19 +4544,18 @@ impl AnalyzerStore {
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
         assert_eq!(snapshot.lang, "rust");
         assert_eq!(previous.workspace_id, snapshot.workspace_id);
-        let covered = {
+        let admitted = {
             let conn = self.read_conn()?;
             require_workspace_projection_incarnation(&conn, snapshot, incarnation)?;
-            package_routes::covered_base(&conn, previous)?
-        };
-        if previous.generation != snapshot.generation
-            || !covered
-            || self.has_later_rust_crate_publication(previous)?
-        {
             // The analyzer can advance its file selection even when crate
             // reconcile fails. Scoped changes are relative to that selection,
-            // while carry uses the open crate rows. Require a completed
-            // predecessor with no later route or binding publication.
+            // while carry uses the open crate rows. Require a finished
+            // predecessor with no later route or binding publication and an
+            // unchanged listing certificate. The same admission runs again in
+            // the writer transaction.
+            package_routes::admit_scoped_base(&conn, previous, snapshot)?
+        };
+        if !admitted {
             return self.reconcile_rust_crates_in_scope(
                 snapshot,
                 incarnation,
@@ -3509,9 +4601,8 @@ impl AnalyzerStore {
         )
     }
 
-    /// An edit that keeps a manifest's identity (a comment, metadata or a
-    /// profile) publishes a new file version without deriving a crate.
-    /// Relink its topology interval so earlier snapshots keep their bindings.
+    /// A meaning-preserving manifest edit advances the binding without
+    /// rederiving the unit. Keep the old summary interval for pinned readers.
     fn relink_meaning_preserving_manifests(
         &self,
         snapshot: &WorkspaceSnapshotId,
@@ -3521,43 +4612,43 @@ impl AnalyzerStore {
         self.execute_selection_publication(move |conn| -> Result<()> {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             active.require_current(&tx, &snapshot)?;
-            let _owner = super::sealed_families::Scope::new(
-                &tx,
-                super::sealed_families::Owner::CrateTopology,
-            );
-            let bindings = params![
-                snapshot.workspace_id.as_str(),
-                snapshot.generation.0,
-                snapshot.revision
-            ];
-            let crates = tx
-                .prepare_cached(SQL_RELINK_CRATE_MANIFESTS)?
-                .query_map(bindings, |row| {
-                    Ok((
-                        row.get::<_, [u8; 32]>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (key, opened, topology, manifest) in crates {
-                end_open_crate_version(&tx, &snapshot, &key, opened)?;
-                tx.prepare_cached(SQL_RUST_CRATE_VERSIONS_17)?
-                    .execute(params![
-                        snapshot.workspace_id.as_str(),
-                        snapshot.generation.0,
-                        key,
-                        snapshot.revision,
-                        manifest,
-                        topology
-                    ])?;
-            }
-            #[cfg(any(test, debug_assertions, feature = "test-support"))]
-            drop(_owner);
+            relink_summary_manifests(&tx, &snapshot)?;
             tx.commit()?;
             Ok(())
         })
+    }
+
+    /// Can a source-identical candidate keep its existing Rust context?
+    /// An empty scoped worklist is usable only with current route/feature
+    /// authority and no invalidated host path probes.
+    #[doc(hidden)]
+    #[expect(clippy::disallowed_methods, reason = "#12820: writer preflight")]
+    pub fn rust_candidate_context_unchanged(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        changed_paths: &[String],
+        probe: NonRsModuleProbe<'_>,
+    ) -> Result<bool> {
+        {
+            let conn = self.read_conn()?;
+            if package_routes::current_publication_finished(&conn, snapshot)?.is_none()
+                || !matches!(
+                    super::rust_feature_projections::certificate(&conn, snapshot)?,
+                    super::rust_feature_projections::RustFeatureCertificate::Current(_)
+                        | super::rust_feature_projections::RustFeatureCertificate::NoSelectedUnits
+                )
+            {
+                return Ok(false);
+            }
+        }
+        let (invalidated, _, unknown) = self.invalidated_non_rs_probed_crates(snapshot, probe)?;
+        Ok(!unknown
+            && invalidated.is_empty()
+            && matches!(
+                self.rust_crate_reconcile_scope(snapshot, snapshot.revision, changed_paths)?,
+                CrateReconcileScope::Reached { crates, created, .. }
+                    if crates.is_empty() && created.is_empty()
+            ))
     }
 
     /// Resolve changed paths to their placements and path-set dependencies.
@@ -3795,14 +4886,94 @@ impl AnalyzerStore {
         scope: CrateReconcileScope,
         non_rs_probe: Option<NonRsModuleProbe<'_>>,
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
+        if !self.candidate_context_is_reversible(snapshot)? {
+            return Err(StoreError::stale_generation(
+                "Rust reconciliation requires a new candidate revision",
+            ));
+        }
+        let head_parsed_seq = if matches!(scope, CrateReconcileScope::Everything) {
+            self.head_parsed_seq_for(snapshot)?
+        } else {
+            None
+        };
         let outcome =
             self.reconcile_rust_crates_in_scope_body(snapshot, incarnation, scope, non_rs_probe);
+        if outcome.is_ok()
+            && let Some(observed) = head_parsed_seq
+        {
+            self.record_head_summary_attempt(snapshot, observed)?;
+        }
         #[cfg(any(test, feature = "test-support"))]
         if outcome.is_ok() {
             let conn = self.read_conn()?;
-            super::rust_unit_summaries::assert_differential(&conn, snapshot);
+            super::rust_unit_summaries::assert_summary_integrity(&conn, snapshot);
         }
         outcome
+    }
+
+    /// The parsed-content sequence of the reconciliation row, when the row is
+    /// this exact revision. A historical pass has no head row to record.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); the recording decision must not produce answers"
+    )]
+    fn head_parsed_seq_for(&self, snapshot: &WorkspaceSnapshotId) -> Result<Option<i64>> {
+        let conn = self.read_conn()?;
+        Ok(conn
+            .prepare_cached(
+                "SELECT head_parsed_seq FROM main.rust_crate_reconciliations
+                 WHERE workspace_id=?1 AND generation=?2 AND revision=?3",
+            )?
+            .query_row(
+                params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.generation.0,
+                    snapshot.revision
+                ],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Exercise the same capture and conditional record as a full pass.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn record_head_summary_attempt_for_test(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        observed_parsed_seq: i64,
+    ) -> Result<()> {
+        self.record_head_summary_attempt(snapshot, observed_parsed_seq)
+    }
+
+    /// Record a completed full summary pass for `head`. The update requires the
+    /// parsed-content sequence observed before the pass, so a blob published
+    /// meanwhile is not covered by this attempt and retries on its own.
+    fn record_head_summary_attempt(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        observed_parsed_seq: i64,
+    ) -> Result<()> {
+        let snapshot = snapshot.clone();
+        let identity = derivation_identity();
+        self.execute_selection_publication(move |conn| {
+            conn.prepare_cached(
+                "UPDATE main.rust_crate_reconciliations
+                 SET summary_attempted_revision=?3,
+                     summary_attempted_derivation_identity=?4,
+                     summary_attempted_seq=head_parsed_seq
+                 WHERE workspace_id=?1 AND generation=?2 AND revision=?3
+                   AND head_parsed_seq=?5",
+            )?
+            .execute(params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.0,
+                snapshot.revision,
+                identity.as_slice(),
+                observed_parsed_seq
+            ])?;
+            Ok(())
+        })
     }
 
     fn reconcile_rust_crates_in_scope_body(
@@ -4019,6 +5190,13 @@ impl AnalyzerStore {
         if let Err(error) = cleanup {
             super::rust_unit_summaries::staged::report_cleanup_error(&error, &cleanup_state);
         }
+        #[cfg(feature = "test-support")]
+        if let Ok(report) = &outcome
+            && let Some((workspace, counts)) = RECONCILE_COUNTS_FOR_TEST.lock().unwrap().as_mut()
+            && workspace == snapshot.workspace_id.as_str()
+        {
+            counts.push((report.rebound_count, report.derived));
+        }
         crate::profiling::note_with(|| format!("rust_crates.summary_outcome: {outcome:?}"));
         outcome
     }
@@ -4056,6 +5234,13 @@ impl AnalyzerStore {
         let placement_incarnation = {
             let conn = self.read_conn_for_workspace(&snapshots)?;
             super::rust_placement_root_routes::revision_incarnation(&conn, snapshot)?
+        };
+        // Preserve the requested base even if another admission check later
+        // chooses a full pass: its uncertified receipts still require global
+        // path recovery.
+        let requested_previous = match &scope {
+            CrateReconcileScope::Reached { from_revision, .. } => Some(*from_revision),
+            CrateReconcileScope::Everything => None,
         };
         let (previous_roster, repair_roster) =
             if let CrateReconcileScope::Reached { from_revision, .. } = &scope {
@@ -4104,21 +5289,34 @@ impl AnalyzerStore {
                 bytes,
             )
         });
-        let (route_publication, active, scope) = {
+        let (route_publication, active, scope, incomplete_previous) = {
             let snapshot = snapshot.clone();
             self.execute_selection_publication(move |conn| {
                 let tx =
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 // A same-revision retry can have prior topology writes but no
                 // valid coverage. Start full when scoped coverage has expired.
+                let incomplete_previous = if let Some(revision) = requested_previous {
+                    !previous_recovery_completed(
+                        &tx,
+                        &WorkspaceSnapshotId {
+                            revision,
+                            ..snapshot.clone()
+                        },
+                    )?
+                } else {
+                    false
+                };
                 let scope = match &scope {
+                    _ if incomplete_previous => CrateReconcileScope::Everything,
                     CrateReconcileScope::Reached { from_revision, .. }
-                        if !package_routes::covered_base(
+                        if !package_routes::admit_scoped_base(
                             &tx,
                             &WorkspaceSnapshotId {
                                 revision: *from_revision,
                                 ..snapshot.clone()
                             },
+                            &snapshot,
                         )? =>
                     {
                         CrateReconcileScope::Everything
@@ -4134,7 +5332,7 @@ impl AnalyzerStore {
                 #[cfg(any(test, debug_assertions, feature = "test-support"))]
                 drop(_owner);
                 tx.commit()?;
-                Ok::<_, StoreError>((base, active, scope))
+                Ok::<_, StoreError>((base, active, scope, incomplete_previous))
             })?
         };
         if matches!(scope, CrateReconcileScope::Reached { .. }) {
@@ -4148,6 +5346,22 @@ impl AnalyzerStore {
         };
         let prelude_timing = crate::profiling::scope("rust_crates.reconcile.inputs");
         let witnesses = package_routes::route_inputs::open_witness_spool()?;
+        macro_rules! take_or_cancel {
+            ($result:expr) => {
+                match $result {
+                    Ok(value) => value,
+                    Err(_) if cancellation.is_cancelled() => {
+                        return Ok(ControlFlow::Continue(
+                            super::unit_summaries::UnitSummaryReconciliation {
+                                cancelled: true,
+                                ..report
+                            },
+                        ));
+                    }
+                    Err(error) => return Err(StoreError::new(error)),
+                }
+            };
+        }
         let (
             crates,
             paths,
@@ -4160,9 +5374,13 @@ impl AnalyzerStore {
             failed_manifests,
             manifest_paths,
             manifest_map,
+            cargo_manifests,
+            workspace_failures,
             mut target_map,
             selected_inputs,
+            roster_inputs_complete,
             discovery_inputs_complete,
+            cargo_failures,
         ) = {
             let selected = self.read_conn_for_workspace(&snapshots)?;
             let conn = selected.unchecked_transaction()?;
@@ -4198,6 +5416,45 @@ impl AnalyzerStore {
                 &super::dependency_file_evidence::NonQueryEvidenceReadRecorder,
             )?
             .unwrap_or_else(RustCargoConfiguration::unknown_acquired);
+            let failed_workspace_manifests: BTreeSet<PathBuf> = inventory_errors
+                .iter()
+                .filter(|error| {
+                    matches!(
+                        error.category,
+                        CargoInventoryErrorCategory::WorkspaceManifestSemantics
+                    )
+                })
+                .map(|error| error.path.clone())
+                .collect();
+            let needs_workspace_check = !failed_workspace_manifests.is_empty()
+                || manifests.iter().any(|manifest| {
+                    manifest
+                        .facts
+                        .dependencies
+                        .iter()
+                        .any(|dependency| dependency.workspace_inherited)
+                });
+            let workspace = if needs_workspace_check {
+                Some(take_or_cancel!(brokk_bifrost_rust::selected_context::RustTargetConfigurationWorkspace::new_with_check(
+                    manifests.clone(), &mut || if cancellation.is_cancelled() { Err("cancelled".to_owned()) } else { Ok(()) },
+                )))
+            } else {
+                None
+            };
+            let workspace_failures = match &workspace {
+                Some(workspace) => take_or_cancel!(workspace.workspace_failures(
+                    &configuration,
+                    &failed_workspace_manifests,
+                    &mut || {
+                        if cancellation.is_cancelled() {
+                            Err("cancelled".to_owned())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                )),
+                None => Default::default(),
+            };
             let epoch: String = conn
                 .prepare_cached(SQL_ANALYSIS_EPOCHS_4)?
                 .query_row([], |row| row.get(0))?;
@@ -4229,18 +5486,26 @@ impl AnalyzerStore {
                 snapshot,
                 super::rust_source_listing_derivation_identity(),
             )?;
-            let failed_manifests = inventory_errors
+            let failed_manifests: BTreeSet<PathBuf> = inventory_errors
                 .iter()
                 .filter(|error| {
                     !matches!(error.category, CargoInventoryErrorCategory::Configuration)
                 })
                 .map(|error| error.path.clone())
                 .collect();
-            let discovery_complete = rust_broad_target_discovery_completeness(
-                &manifest_map,
-                &source_paths,
-                &configuration,
-                &failed_manifests,
+            let generic_failed_manifests = failed_manifests
+                .difference(&failed_workspace_manifests)
+                .cloned()
+                .collect();
+            let discovery_complete = take_or_cancel!(
+                rust_broad_target_discovery_completeness_with_workspace_failures_and_check(
+                    &manifest_map,
+                    &source_paths,
+                    &configuration,
+                    &generic_failed_manifests,
+                    &workspace_failures,
+                    &mut || check_cargo_discovery(&cancellation, CargoDiscoveryPhase::Broad),
+                )
             );
             let omission_affected = listing_failures.as_deref().map(|failures| {
                 brokk_bifrost_rust::selected_context::rust_listing_failures_affect_cargo(
@@ -4249,25 +5514,36 @@ impl AnalyzerStore {
                     failures,
                 )
             });
-            let discovery_inputs_complete = listing_failures.as_ref().is_some_and(Vec::is_empty)
+            // The roster/receipt certificate covers membership: which manifests,
+            // targets and source files exist. Cargo configuration cannot add or
+            // remove any of those; it only changes cfg/rustflags/features
+            // activation, which each unit reports separately through
+            // `RustUnitConfiguration` and its broad-placement scope. Keep the
+            // configuration conjunct only in `discovery_inputs_complete`, where
+            // the conservative route-publication proof still wants it.
+            let roster_inputs_complete = listing_failures.as_ref().is_some_and(Vec::is_empty)
+                && discovery_complete.values().all(|complete| *complete)
+                && workspace_failures.failed_roots().is_empty();
+            let discovery_inputs_complete = roster_inputs_complete
                 && manifests.iter().all(|manifest| {
                     configuration.acquisition_is_complete(
                         manifest.relative_path.parent().expect("manifest directory"),
                     )
-                })
-                && discovery_complete.values().all(|complete| *complete);
+                });
             let broad_targets: HashMap<_, _> = manifests
                 .iter()
                 .map(|manifest| {
                     (
                         manifest.relative_path.clone(),
                         discovery_complete[&manifest.relative_path]
+                            && !workspace_failures.affects_manifest(&manifest.relative_path)
                             && !omission_affected
                                 .as_ref()
                                 .is_some_and(|affected| affected[&manifest.relative_path]),
                     )
                 })
                 .collect();
+            let cargo_manifests = cargo_manifest_documents(&manifest_map);
             let manifest_partial_scopes: HashMap<_, _> = manifests
                 .iter()
                 .map(|manifest| {
@@ -4278,6 +5554,7 @@ impl AnalyzerStore {
                             &manifest.relative_path,
                             &manifest_map,
                             &failed_manifests,
+                            &cargo_manifests,
                         ),
                     )
                 })
@@ -4286,17 +5563,59 @@ impl AnalyzerStore {
                 .iter()
                 .map(|(path, oid)| Ok((PathBuf::from(path), Oid::from_str(oid)?)))
                 .collect::<Result<Vec<_>>>()?;
-            let discover_targets = rust_crate_targets;
+            // A rejected owner may make an inherited package edition
+            // unprovable. Do not let that one member abort target discovery
+            // for unrelated workspaces; its sources remain partial below.
+            let discoverable_manifests = manifests
+                .into_iter()
+                .filter(|manifest| {
+                    !workspace_failures.affects_manifest(&manifest.relative_path)
+                        || workspace
+                            .as_ref()
+                            .expect("affected workspace was checked")
+                            .check_target_editions(&manifest.relative_path)
+                            .is_ok()
+                })
+                .collect();
+            drop(workspace);
             #[cfg(any(test, feature = "test-support"))]
-            let discover_targets: fn(_, _, &_) -> _ = match legacy_cargo_discovery() {
-                Some(LegacyCargoDiscovery::DependencyNamesAndTables) => {
-                    brokk_bifrost_rust::selected_context::rust_crate_targets_with_legacy_dependencies
-                }
-                _ => discover_targets,
+            let targets = if legacy_cargo_discovery()
+                == Some(LegacyCargoDiscovery::DependencyNamesAndTables)
+            {
+                brokk_bifrost_rust::selected_context::rust_crate_targets_with_legacy_dependencies_and_check(
+                    target_paths,
+                    discoverable_manifests,
+                    &configuration,
+                    &mut || check_cargo_discovery(&cancellation, CargoDiscoveryPhase::Targets),
+                )
+            } else {
+                brokk_bifrost_rust::selected_context::rust_crate_targets_with_workspace_failures_and_check(
+                    target_paths,
+                    discoverable_manifests,
+                    &configuration,
+                    &workspace_failures,
+                    &mut || check_cargo_discovery(&cancellation, CargoDiscoveryPhase::Targets),
+                )
             };
-            let targets = discover_targets(target_paths, manifests, &configuration);
-            let targets = match targets {
+            #[cfg(not(any(test, feature = "test-support")))]
+            let targets =
+                brokk_bifrost_rust::selected_context::rust_crate_targets_with_workspace_failures_and_check(
+                    target_paths,
+                    discoverable_manifests,
+                    &configuration,
+                    &workspace_failures,
+                    &mut || check_cargo_discovery(&cancellation, CargoDiscoveryPhase::Targets),
+                );
+            let mut targets = match targets {
                 Ok(targets) => targets,
+                Err(_) if cancellation.is_cancelled() => {
+                    return Ok(ControlFlow::Continue(
+                        super::unit_summaries::UnitSummaryReconciliation {
+                            cancelled: true,
+                            ..report
+                        },
+                    ));
+                }
                 Err(error) => {
                     inventory_errors.push(CargoInventoryError {
                         path: PathBuf::new(),
@@ -4306,6 +5625,16 @@ impl AnalyzerStore {
                     Vec::new()
                 }
             };
+            for target in &mut targets {
+                if let Some(error) = workspace_failures.error_for_manifest(&target.manifest_path) {
+                    target.inventory_complete = false;
+                    target.features_complete = false;
+                    target.dependencies.clear();
+                    target.dropped_dev_dependencies.clear();
+                    target.extern_prelude_open = true;
+                    target.inventory_error = Some(format!("invalid Cargo workspace: {error}"));
+                }
+            }
             let mut target_map = package_routes::TargetMap {
                 boundaries: manifest_paths.clone(),
                 manifests: manifest_versions
@@ -4381,6 +5710,56 @@ impl AnalyzerStore {
                     }
                 })
                 .collect::<Vec<_>>();
+            let mut cargo_failures = BTreeSet::new();
+            match &listing_failures {
+                None => {
+                    cargo_failures.insert(RosterFailure::global("listing"));
+                }
+                Some(failures) => {
+                    for (path, _) in failures {
+                        cargo_failures.insert(RosterFailure {
+                            scope_path: path.clone(),
+                            category: "listing",
+                        });
+                    }
+                }
+            }
+            for error in &inventory_errors {
+                let failure = match error.category {
+                    CargoInventoryErrorCategory::ManifestSyntax
+                    | CargoInventoryErrorCategory::ManifestSemantics => {
+                        RosterFailure::manifest(&error.path, "manifest")
+                    }
+                    CargoInventoryErrorCategory::WorkspaceManifestSemantics => {
+                        RosterFailure::manifest(&error.path, "workspace")
+                    }
+                    CargoInventoryErrorCategory::MissingSource => {
+                        RosterFailure::manifest(&error.path, "missing_source")
+                    }
+                    CargoInventoryErrorCategory::Configuration => {
+                        RosterFailure::global("configuration")
+                    }
+                    CargoInventoryErrorCategory::TargetInventory => {
+                        RosterFailure::global("target_inventory")
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    CargoInventoryErrorCategory::LegacyNonManifestSyntax => {
+                        RosterFailure::global("unscoped")
+                    }
+                };
+                cargo_failures.insert(failure);
+            }
+            for (manifest, complete) in &broad_targets {
+                if !complete {
+                    cargo_failures.insert(RosterFailure::manifest(manifest, "manifest"));
+                }
+            }
+            for root in workspace_failures.failed_roots().keys() {
+                cargo_failures.insert(RosterFailure::manifest(root, "workspace"));
+            }
+            if !discovery_inputs_complete && cargo_failures.is_empty() {
+                cargo_failures.insert(RosterFailure::global("unscoped"));
+            }
             let selected_inputs =
                 declared_inputs::selected_snapshot_inputs(&conn, snapshot, listing_failures)?;
             (
@@ -4395,11 +5774,23 @@ impl AnalyzerStore {
                 failed_manifests,
                 manifest_paths,
                 manifest_map,
+                cargo_manifests,
+                workspace_failures,
                 target_map,
                 selected_inputs,
+                roster_inputs_complete,
                 discovery_inputs_complete,
+                cargo_failures.into_iter().collect::<Vec<_>>(),
             )
         };
+        if cancellation.is_cancelled() {
+            return Ok(ControlFlow::Continue(
+                super::unit_summaries::UnitSummaryReconciliation {
+                    cancelled: true,
+                    ..report
+                },
+            ));
+        }
         let unpublished_roots = if let CrateReconcileScope::Reached { crates, .. } = &scope {
             let unpublished = previous_roster
                 .iter()
@@ -4457,7 +5848,7 @@ impl AnalyzerStore {
             .iter()
             .map(|item| super::rust_unit_summaries::SummaryInventoryUnit {
                 key: item.key,
-                topology_id: None,
+                pass_unit_id: None,
                 selected_digest: None,
                 inventory_complete: item.target.inventory_complete
                     && item.inventory_error.is_none(),
@@ -4473,20 +5864,61 @@ impl AnalyzerStore {
         for (ordinal, item) in crates.into_iter().enumerate() {
             stage_crate(&schedule, ordinal as i64, &item)?;
         }
+        schedule.execute_batch(
+            "INSERT INTO temp.rust_schedule_unit_handles(unit_id,crate_key)
+             SELECT unit_id,crate_key FROM temp.rust_schedule_targets",
+        )?;
+        if cancellation.is_cancelled() {
+            return Ok(ControlFlow::Continue(
+                super::unit_summaries::UnitSummaryReconciliation {
+                    cancelled: true,
+                    ..report
+                },
+            ));
+        }
         // STAGED_TARGET_SQL reads the same exact manifest ID. This receipt
         // certifies only the discovered Cargo roster and manifest bindings.
         // Ownership claims and topology workers can still fail.
-        let schedule = self.publish_manifest_bindings(snapshot, Some(active), move || {
-            let roster = schedule
-                .prepare_cached(
-                    "SELECT crate_key, manifest_version FROM temp.rust_schedule_targets
-                     UNION ALL
-                     SELECT crate_key, manifest_version FROM temp.rust_schedule_unavailable",
-                )?
-                .query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok((ManifestBindingRoster::Cargo(roster), schedule))
-        })?;
+        let cargo_discovery_complete = roster_inputs_complete && inventory_errors.is_empty();
+        let schedule = self.publish_manifest_bindings(
+            snapshot,
+            Some(active),
+            cargo_discovery_complete,
+            cargo_failures.clone(),
+            move || {
+                let mut roster = BTreeMap::new();
+                for (eligible, sql) in [
+                    (
+                        true,
+                        "SELECT crate_key, manifest_version FROM temp.rust_schedule_targets",
+                    ),
+                    (
+                        false,
+                        "SELECT crate_key, manifest_version FROM temp.rust_schedule_unavailable",
+                    ),
+                ] {
+                    for row in schedule.prepare_cached(sql)?.query_map([], |row| {
+                        Ok((row.get::<_, CrateKey>(0)?, row.get::<_, i64>(1)?))
+                    })? {
+                        let (key, manifest) = row?;
+                        assert!(
+                            roster
+                                .insert(
+                                    key,
+                                    ManifestBinding {
+                                        manifest_file_version_id: Some(manifest),
+                                        eligible: Some(eligible),
+                                    },
+                                )
+                                .is_none(),
+                            "a crate is both an eligible Cargo target and deliberately \
+                             unavailable: {key:?}"
+                        );
+                    }
+                }
+                Ok((ManifestBindingRoster::Cargo(roster), schedule))
+            },
+        )?;
         // Cargo roster authority is independent of topology and unavailable
         // walks. Publish the roster before walking so a failed walk cannot
         // erase an established binding.
@@ -4509,6 +5941,14 @@ impl AnalyzerStore {
             JOIN temp.rust_schedule_targets AS owner ON owner.crate_key = edges.crate_key
             JOIN temp.rust_schedule_targets AS dependency ON dependency.crate_key = edges.dependency_key;")?;
         unit_schedule::build(&schedule)?;
+        // An unfinished previous pass has no trusted ownership boundary.
+        // The full-pass branch below seeds every selected path.
+        #[cfg(any(test, feature = "test-support"))]
+        if incomplete_previous {
+            BROADENED_PATH_SEEDS.with(|count| count.set(count.get() + paths.len()));
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = incomplete_previous;
         let mut selected_digests = HashMap::new();
         let (from_revision, created) = match scope {
             CrateReconcileScope::Everything => {
@@ -4539,6 +5979,8 @@ impl AnalyzerStore {
                     UPDATE temp.rust_schedule_targets SET reached = 1, pending = 1,
                         admission_reason = COALESCE(admission_reason,'scc_peer')
                     WHERE crate_key IN (SELECT crate_key FROM temp.rust_schedule_reached);")?;
+                let mut conflicting_units = BTreeSet::new();
+                let mut retained_proofs = HashMap::new();
                 {
                     let previous = WorkspaceSnapshotId {
                         revision: from_revision,
@@ -4580,38 +6022,119 @@ impl AnalyzerStore {
                         )
                         .expect("known unit keys serialize")
                     ])?;
-                    let mut digest_query = source.prepare_cached(
-                        "SELECT topology_digest FROM rust_crate_topologies WHERE topology_id=?1",
-                    )?;
+                    let mut admission_query = source.prepare_cached(concat!(
+                        "SELECT ",
+                        super::rust_unit_summaries::selected_content_publication_sql!("?1", "?2"),
+                    ))?;
+                    let mut witness_query = source.prepare_cached(SQL_RETAINED_FRONTIER_WITNESS)?;
                     while let Some(row) = rows.next()? {
                         let key: CrateKey = row.get(0)?;
-                        let topology_id: i64 = row.get(1)?;
-                        let topology_digest: CrateKey =
-                            digest_query.query_row([topology_id], |row| row.get(0))?;
-                        selected_digests.insert(key, topology_digest);
+                        let summary_id: i64 = row.get(1)?;
+                        let non_conflicted: bool = row.get(2)?;
+                        let pass_unit_id = schedule_pass_unit_id(&schedule, &key)?.0;
+                        if !non_conflicted {
+                            conflicting_units.insert(key);
+                            continue;
+                        }
+                        let witness: Option<(i64, CrateKey)> = witness_query
+                            .query_row(
+                                params![
+                                    summary_id,
+                                    snapshot.workspace_id.as_str(),
+                                    snapshot.generation.0,
+                                    key.as_slice()
+                                ],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )
+                            .optional()?;
+                        let Some((frontier_id, content_witness)) = witness else {
+                            conflicting_units.insert(key);
+                            continue;
+                        };
+                        let admitted: bool = admission_query
+                            .query_row(params![summary_id, content_witness.as_slice()], |row| {
+                                row.get(0)
+                            })?;
+                        selected_digests.insert(key, content_witness);
+                        if admitted {
+                            retained_proofs.insert(
+                                key,
+                                super::rust_unit_summaries::AdmittedSummarySlot {
+                                    pass_unit_id: PassUnitId(pass_unit_id),
+                                    summary_id,
+                                    content_witness,
+                                    frontier_id: Some(frontier_id),
+                                },
+                            );
+                        }
                         schedule
                             .prepare_cached(
-                                "INSERT INTO temp.rust_schedule_previous VALUES(?1,?2,?3)",
+                                "INSERT INTO temp.rust_schedule_previous VALUES(?1,?2,?3,?4)",
                             )?
-                            .execute(params![key, topology_id, row.get::<_, i64>(2)?])?;
+                            .execute(params![
+                                key,
+                                pass_unit_id,
+                                admitted.then_some(summary_id),
+                                content_witness
+                            ])?;
+                    }
+                }
+                // A conflicting attachment or an absent or ambiguous
+                // independent witness needs a fresh worker. A mismatched
+                // summary instead leaves a live topology with no summary.
+                if !conflicting_units.is_empty() {
+                    let mut insert = schedule.prepare_cached(
+                        "INSERT OR IGNORE INTO temp.rust_schedule_reached VALUES(?1)",
+                    )?;
+                    for unit in conflicting_units {
+                        insert.execute([unit.as_slice()])?;
+                    }
+                    schedule.execute_batch("INSERT OR IGNORE INTO temp.rust_schedule_reached
+                    SELECT peers.crate_key FROM temp.rust_schedule_reached seeds
+                    JOIN temp.rust_schedule_targets target ON target.crate_key=seeds.crate_key
+                    JOIN temp.unit_schedule_components component USING(unit_id)
+                    JOIN temp.unit_schedule_components member ON member.component_id=component.component_id
+                    JOIN temp.rust_schedule_targets peers ON peers.unit_id=member.unit_id;
+                    UPDATE temp.rust_schedule_targets SET reached=1,pending=1,
+                      admission_reason=COALESCE(admission_reason,'proof_unknown')
+                    WHERE crate_key IN (SELECT crate_key FROM temp.rust_schedule_reached);")?;
+                }
+                {
+                    let mut live = schedule.prepare_cached("SELECT crate_key FROM temp.rust_schedule_previous
+                        WHERE summary_id IS NOT NULL
+                          AND crate_key NOT IN (SELECT crate_key FROM temp.rust_schedule_reached)
+                          AND crate_key NOT IN (SELECT crate_key FROM temp.rust_schedule_unavailable)")?;
+                    for key in live.query_map([], |row| row.get::<_, CrateKey>(0))? {
+                        let key = key?;
+                        note_admitted_slot(&schedule, &key, retained_proofs.get(&key).copied())?;
                     }
                 }
                 schedule.execute_batch("INSERT INTO temp.rust_schedule_live
-                    SELECT crate_key,topology_id FROM temp.rust_schedule_previous WHERE crate_key NOT IN (SELECT crate_key FROM temp.rust_schedule_reached);
+                    SELECT crate_key,unit_id,summary_id FROM temp.rust_schedule_previous
+                    WHERE crate_key NOT IN (SELECT crate_key FROM temp.rust_schedule_reached)
+                      AND crate_key NOT IN (SELECT crate_key FROM temp.rust_schedule_unavailable);
+                    INSERT INTO temp.rust_schedule_prior
+                    SELECT crate_key,summary_id FROM temp.rust_schedule_previous;
                     INSERT INTO temp.rust_schedule_detached
-                    SELECT previous.topology_id FROM temp.rust_schedule_previous AS previous
+                    SELECT previous.unit_id FROM temp.rust_schedule_previous AS previous
                     JOIN temp.rust_schedule_reached USING(crate_key)
                     WHERE NOT EXISTS (SELECT 1 FROM temp.rust_schedule_targets AS targets WHERE targets.crate_key = previous.crate_key);")?;
+                debug_assert_live_summary_invariant(&schedule);
                 (Some(from_revision), created)
             }
         };
+        // A carried provider starts the pass with the publication of its
+        // CURRENT selected topology, not the previous topology's summary that
+        // happened to be recorded at from_revision. The attachment topology
+        // equality is the same one every reader applies; a provider whose
+        // current topology has no publication stays explicitly NULL.
         schedule.prepare_cached("INSERT INTO temp.rust_schedule_pending_order(unit_id) SELECT unit_id FROM temp.rust_schedule_targets WHERE pending = 1 ORDER BY unit_id")?.execute( [])?;
         let summary_order = schedule
             .prepare_cached(unit_schedule::ORDER_SQL)?
             .query_map([], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let carried = schedule
-            .prepare_cached("SELECT targets.crate_key,live.topology_id,targets.pending FROM temp.rust_schedule_targets AS targets
+            .prepare_cached("SELECT targets.crate_key,live.unit_id,targets.pending FROM temp.rust_schedule_targets AS targets
                 LEFT JOIN temp.rust_schedule_live AS live USING(crate_key)")?
             .query_map([], |row| {
                 Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, bool>(2)?))
@@ -4622,64 +6145,120 @@ impl AnalyzerStore {
             })
             .collect::<Result<HashMap<_, _>>>()?;
         for unit in &mut inventory {
-            (unit.topology_id, unit.pending) = *carried
+            let (handle, pending) = *carried
                 .get(&unit.key)
                 .expect("selected targets have staged scheduling state");
-            unit.selected_digest = unit.topology_id.map(|_| selected_digests[&unit.key]);
+            unit.pass_unit_id = handle.map(PassUnitId);
+            unit.pending = pending;
+            unit.selected_digest = unit.pass_unit_id.map(|_| selected_digests[&unit.key]);
         }
         drop(carried);
-        let (carried_detached, carried_detached_paths) = {
+        // A missing eligible publication supplies no ownership absence proof.
+        // Bound recovery by its selected Cargo manifest directory when known;
+        // a detached or unreadable manifest has no such bound.
+        let mut missing = Vec::new();
+        let mut failure_scopes = Vec::new();
+        if let Some(previous_revision) = from_revision {
+            let previous = WorkspaceSnapshotId {
+                revision: previous_revision,
+                ..snapshot.clone()
+            };
+            let previous_snapshots = WorkspaceSnapshots::from_iter([("rust".into(), previous)]);
+            let source = self.read_conn_for_workspace(&previous_snapshots)?;
+            let roster_valid: bool = source.prepare_cached(
+                "SELECT COALESCE((SELECT roster_bindings_valid FROM temp.selected_rust_roster_state),0)",
+            )?.query_row([], |row| row.get(0))?;
+            if !roster_valid {
+                return Err(StoreError::stale_resolution(
+                    "Rust recovery roster is unavailable",
+                ));
+            }
+            let mut query = source.prepare_cached(super::RUST_MISSING_ELIGIBLE_SUMMARY_SQL)?;
+            missing = query
+                .query_map([], |row| {
+                    Ok((row.get::<_, CrateKey>(0)?, row.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let incomplete: bool = source.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM main.rust_unit_manifest_binding_receipts WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3 AND derivation_identity=?4 AND roster IN ('cargo','detached') AND discovery_complete=0)",
+            )?.query_row(params![snapshot.workspace_id.as_str(),snapshot.generation.0,previous_revision,derivation_identity()], |row| row.get(0))?;
+            if incomplete {
+                failure_scopes.extend(super::rust_roster_failure_scopes(
+                    &source,
+                    &WorkspaceSnapshotId {
+                        revision: previous_revision,
+                        ..snapshot.clone()
+                    },
+                )?);
+            }
+        }
+        // The current Cargo receipt was committed with these failure scopes.
+        // Read that same carrier, rather than reconstructing a narrower list
+        // from manifest parse errors alone.
+        if !cargo_discovery_complete {
             let source = self.read_conn_for_workspace(&snapshots)?;
-            // Legacy discovery still identifies detached roots. Summary
-            // staging uses the selected key and a matching summary context.
+            failure_scopes.extend(super::rust_roster_failure_scopes(&source, snapshot)?);
+        }
+        let mut recovery_seeds = missing_summary_recovery_seeds(&paths, &missing);
+        recovery_seeds.extend(failure_scope_recovery_seeds(&paths, &failure_scopes));
+        recovery_seeds.sort();
+        recovery_seeds.dedup();
+        let (carried_detached, carried_detached_paths, recovered_detached_summaries) = {
+            let source = self.read_conn_for_workspace(&snapshots)?;
+            // Recover detached roots from the exact selected summary and
+            // its context; unavailable summaries are routed through repair.
             let selected: String = schedule
                 .prepare_cached(
-                    "SELECT json_group_array(json_array(hex(crate_key),topology_id,recover)) FROM (
-                   SELECT crate_key,topology_id,0 AS recover FROM temp.rust_schedule_live
+                    "SELECT json_group_array(json_array(hex(crate_key),unit_id,summary_id,recover)) FROM (
+                   SELECT crate_key,unit_id,summary_id,0 AS recover FROM temp.rust_schedule_live
                    UNION ALL
-                   SELECT previous.crate_key,previous.topology_id,1
+                   SELECT previous.crate_key,previous.unit_id,previous.summary_id,1
                    FROM temp.rust_schedule_detached
-                   JOIN temp.rust_schedule_previous AS previous USING(topology_id)
+                   JOIN temp.rust_schedule_previous AS previous USING(unit_id)
                  )",
                 )?
                 .query_row([], |row| row.get(0))?;
             let mut selections = Vec::new();
-            let mut paths = BTreeMap::new();
+            let mut carried_paths = BTreeMap::new();
+            // Previous summaries of roots routed through recovery seed the
+            // files their published placement recorded.
+            let mut recovered = Vec::new();
             for row in source
                 .prepare_cached(
-                    "WITH selected(unit_key,topology_id,recover) AS (
-                       SELECT unhex(value->>0),value->>1,value->>2 FROM json_each(?1)
-                     ) SELECT selected.topology_id,selected.unit_key,topology.crate_name,
-                            CASE WHEN selected.recover=0 THEN (SELECT context.crate_name || ' [' || context.target_kind || ']'
-                             FROM resolution_unit_summary_versions versions
-                             JOIN rust_resolution_unit_summary_versions attachment
-                               USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
-                             JOIN resolution_unit_summaries summary USING(summary_id)
-                             JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
-                             WHERE versions.workspace_id=?2 AND versions.lang='rust'
-                               AND versions.generation=?3 AND versions.profile_digest=zeroblob(32)
-                               AND versions.valid_from<=?4 AND (versions.valid_until IS NULL OR ?4<versions.valid_until)
-                               AND versions.unit_key=selected.unit_key AND attachment.topology_id=selected.topology_id
-                               AND summary.publication_state='complete' AND context.target_kind='detached') END
-                     FROM selected JOIN rust_crate_topologies topology USING(topology_id)
-                     WHERE topology.target_kind='detached'",
+                    "WITH selected(unit_key,pass_unit_id,summary_id,recover) AS (
+                       SELECT unhex(value->>0),value->>1,value->>2,value->>3 FROM json_each(?1)
+                     ) SELECT selected.pass_unit_id,selected.unit_key,context.crate_name,
+                            CASE WHEN selected.recover=0 THEN context.crate_name || ' [' || context.target_kind || ']' END,
+                            selected.summary_id
+                     FROM selected
+                     JOIN resolution_unit_summary_versions versions ON versions.workspace_id=?2 AND versions.lang='rust'
+                       AND versions.generation=?3 AND versions.profile_digest=zeroblob(32)
+                       AND versions.valid_from<=?4 AND (versions.valid_until IS NULL OR ?4<versions.valid_until)
+                       AND versions.unit_key=selected.unit_key AND versions.summary_id=selected.summary_id
+                     JOIN rust_resolution_unit_summary_versions attachment
+                       USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
+                     JOIN resolution_unit_summaries summary USING(summary_id)
+                     JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+                     WHERE context.target_kind='detached'
+                       AND summary.publication_state='complete'",
                 )?
                 .query_map(
                     params![selected,
-                        snapshot.workspace_id.as_str(), snapshot.generation.0, snapshot.revision],
+                        snapshot.workspace_id.as_str(), snapshot.generation.0, from_revision.unwrap_or(snapshot.revision)],
                     |row| Ok((row.get::<_, i64>(0)?, row.get::<_, CrateKey>(1)?,
-                        row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)),
+                        row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, i64>(4)?)),
                 )?
             {
-                let (topology_id, key, path, label) = row?;
+                let (pass_unit_id, key, path, label, summary_id) = row?;
                 if let Some(label) = label {
                     selections.push(super::rust_unit_summaries::SummarySelection {
                         key,
-                        topology_id,
+                        pass_unit_id: PassUnitId(pass_unit_id),
                         detached_label: Some(label),
                         selected_digest: Some(selected_digests[&key]),
+                        content_witness: Some(selected_digests[&key]),
                     });
-                    paths.insert(key, PathBuf::from(path));
+                    carried_paths.insert(key, PathBuf::from(path));
                 } else {
                     // Explicitly reached roots and survivors without a receipt
                     // both need their existing detached ownership revisited.
@@ -4687,52 +6266,27 @@ impl AnalyzerStore {
                         .execute(params![key, path])?;
                     schedule.prepare_cached("DELETE FROM temp.rust_schedule_live WHERE crate_key=?1")?
                         .execute([key])?;
+                    recovered.push(summary_id);
                 }
             }
-            // Detached roots whose compatibility version is still live but whose
-            // summary attachment is missing are absent from selected_summary_rows_sql!().
-            // Route them through detached recovery so carried parents cannot absorb them.
-            if from_revision.is_some() {
-                for row in source
-                    .prepare_cached(
-                        "SELECT versions.crate_key, topology.crate_name
-                         FROM rust_crate_versions versions
-                         JOIN rust_crate_topologies topology USING(topology_id)
-                         WHERE versions.workspace_id=?1 AND versions.lang='rust'
-                           AND versions.generation=?2 AND versions.valid_until IS NULL
-                           AND topology.target_kind='detached'
-                           AND NOT EXISTS (
-                             SELECT 1 FROM resolution_unit_summary_versions summary_versions
-                             JOIN rust_resolution_unit_summary_versions attachment
-                               USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
-                             JOIN resolution_unit_summaries summary USING(summary_id)
-                             WHERE summary_versions.workspace_id=?1 AND summary_versions.lang='rust'
-                               AND summary_versions.generation=?2 AND summary_versions.profile_digest=zeroblob(32)
-                               AND summary_versions.valid_from<=?3
-                               AND (summary_versions.valid_until IS NULL OR ?3<summary_versions.valid_until)
-                               AND summary_versions.unit_key=versions.crate_key
-                               AND attachment.topology_id=versions.topology_id
-                               AND summary.publication_state='complete'
-                           )",
-                    )?
-                    .query_map(
-                        params![
-                            snapshot.workspace_id.as_str(),
-                            snapshot.generation.0,
-                            snapshot.revision
-                        ],
-                        |row| Ok((row.get::<_, CrateKey>(0)?, row.get::<_, String>(1)?)),
-                    )?
-                {
-                    let (key, path) = row?;
-                    schedule
-                        .prepare_cached(
-                            "INSERT OR IGNORE INTO temp.rust_schedule_content_detached VALUES(?1,?2)",
-                        )?
-                        .execute(params![key, path])?;
+            // Opaque detached keys can be mapped back only through selected
+            // paths. A missing summary cannot name its old member paths, so
+            // recovery_seeds separately broadens the selection conservatively.
+            let missing_detached: HashSet<_> = missing
+                .iter()
+                .filter(|(_, manifest)| manifest.is_none())
+                .map(|(key, _)| *key)
+                .collect();
+            if !missing_detached.is_empty() {
+                for (path, _) in &paths {
+                    let key = detached_key(Path::new(path));
+                    if missing_detached.contains(&key) {
+                        schedule.prepare_cached("INSERT OR IGNORE INTO temp.rust_schedule_content_detached VALUES(?1,?2)")?
+                            .execute(params![key, path])?;
+                    }
                 }
             }
-            (selections, paths)
+            (selections, carried_paths, recovered)
         };
         drop(selected_digests);
         let carried_detached_keys = carried_detached_paths.keys().copied().collect::<Vec<_>>();
@@ -4749,6 +6303,7 @@ impl AnalyzerStore {
             super::unit_summaries::initialize_staging(conn)?;
             super::rust_unit_summaries::stage_inventory(conn, &inventory, &summary_order)?;
             super::rust_unit_summaries::attach_selections(conn, &carried_detached)?;
+            super::rust_unit_summaries::stage_scheduler_slots(conn, &schedule)?;
             let configuration_directory = detached_configuration_directory();
             let staged = detached_paths_for_stage
                 .iter()
@@ -4765,7 +6320,7 @@ impl AnalyzerStore {
             super::rust_feature_projections::stage(conn, &staged)?;
             let language = publication_language.lock().unwrap();
             // Carried handles come from selected summaries and do not require
-            // a legacy rust_crate_versions row. Discovery already schedules
+            // a legacy bookkeeping row. Discovery already schedules
             // unpublished summary handles for the scoped publication barrier.
             // Hydration also selects the folded path map needed by fresh workers.
             let unknown =
@@ -4809,7 +6364,7 @@ impl AnalyzerStore {
                 schedule
                     .prepare_cached(
                         "INSERT OR IGNORE INTO temp.rust_schedule_detached
-                     SELECT live.topology_id FROM temp.rust_schedule_live live
+                     SELECT live.unit_id FROM temp.rust_schedule_live live
                      JOIN json_each(?1) keys ON live.crate_key=unhex(keys.value)
                      WHERE NOT EXISTS(SELECT 1 FROM temp.rust_schedule_targets target
                                       WHERE target.crate_key=live.crate_key)",
@@ -4892,6 +6447,7 @@ impl AnalyzerStore {
         let mut derived_count = 0;
         drop(previous_roster_charge);
         let mut force_exports = BTreeSet::new();
+        let mut missing_frontier_census = MissingFrontierCensus::default();
         loop {
             if cancellation.is_cancelled() {
                 summary_state.report.cancelled = true;
@@ -4941,8 +6497,18 @@ impl AnalyzerStore {
                         &retry_cancellation,
                     )?;
                 }
+                super::rust_unit_summaries::record_carried_delta(
+                    conn,
+                    &publication_snapshot,
+                    producer.as_ref(),
+                    &mut summary_state,
+                )?;
                 Ok::<_, StoreError>(summary_state)
             })?;
+            let live_refreshes = std::mem::take(&mut summary_state.live_refreshes);
+            if !live_refreshes.is_empty() {
+                apply_barrier_live_summary_ids(&schedule.lock().unwrap(), &live_refreshes)?;
+            }
             if summary_state.report.cancelled {
                 return Ok(ControlFlow::Continue(summary_state.report));
             }
@@ -4970,6 +6536,7 @@ impl AnalyzerStore {
                     conn.prepare_cached("INSERT OR IGNORE INTO temp.rust_schedule_pending_order(unit_id) SELECT unit_id FROM temp.rust_schedule_targets WHERE crate_key=?1")?.execute([key.as_slice()])?;
                 }
             }
+            let frontier_wave = request_budget.rust_staged_memory.frontier_wave();
             let wave_count = {
                 let conn = schedule.lock().unwrap();
                 if conn.prepare_cached("SELECT NOT EXISTS(SELECT 1 FROM temp.rust_schedule_targets WHERE pending = 1)")?.query_row(
@@ -5069,14 +6636,22 @@ impl AnalyzerStore {
                         carried_context.run(|| {
                             let derive =
                                 || -> Result<()> {
-                                    let (item, admission_reason) = {
+                                    let (item, admission_reason, pass_unit_id) = {
                                         let conn = schedule.lock().unwrap();
                                         let (id, forced, reason) = conn
                                             .prepare_cached(WAVE_UNIT_SQL)?
                                             .query_row([ordinal as i64], |row| {
                                                 Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?, row.get::<_, String>(2)?))
                                             })?;
-                                        (read_staged_crate(&conn, id, forced)?, reason)
+                                        let item = read_staged_crate(&conn, id, forced)?;
+                                        let handle = PassUnitId(id);
+                                        #[cfg(debug_assertions)]
+                                        {
+                                            let mapped: i64 = conn.prepare_cached("SELECT unit_id FROM temp.rust_schedule_unit_handles WHERE crate_key=?1")?
+                                                .query_row([item.key.as_slice()], |row| row.get(0))?;
+                                            debug_assert_eq!(PassUnitId(mapped), handle);
+                                        }
+                                        (item, reason, handle)
                                     };
                                     crate::profiling::note_with(|| format!(
                                         "rust_crates.admission unit={} name={} kind={} reason={admission_reason}",
@@ -5085,12 +6660,14 @@ impl AnalyzerStore {
                                     ));
                                     let derived = self.derive_rust_crate(
                                         &item,
+                                        pass_unit_id,
                                         &snapshots,
                                         active,
                                         &epoch,
                                         Some(&schedule),
                                         &scheduled,
                                         force_exports.contains(&item.key),
+                                        false,
                                         &naming,
                                         &selected_inputs,
                                         broad_targets
@@ -5107,16 +6684,18 @@ impl AnalyzerStore {
                                         required_summary_products.contains(&item.key),
                                         non_rs_probe,
                                     )?;
+                                    debug_assert_eq!(derived.pass_unit_id, pass_unit_id);
                                     outcomes
                                         .lock()
                                         .unwrap()
                                         .insert(derived.key, derived.outcome);
                                     schedule.lock().unwrap().prepare_cached(
-                                    "INSERT INTO temp.rust_schedule_outputs VALUES(?1,?2)"
+                                    "INSERT INTO temp.rust_schedule_outputs(crate_key,unit_id,summary_id,content_witness) VALUES(?1,?2,NULL,?3)"
                                 )?.execute(
                                     params![
                                         derived.key.as_slice(),
-                                        derived.topology_id
+                                        derived.pass_unit_id.0,
+                                        derived.content_witness
                                     ],
                                 )?;
                                     Ok(())
@@ -5138,8 +6717,17 @@ impl AnalyzerStore {
                 }
                 let message = format!("crate derivation wave failed: {non_cancelled:?}");
                 return Err(
-                    if non_cancelled.iter().any(StoreError::is_stale_generation) {
+                    if non_cancelled.iter().any(|error| {
+                        error.kind() == super::StoreErrorKind::RustDerivationVerifyMismatch
+                    }) {
+                        StoreError::rust_derivation_verify_mismatch(message)
+                    } else if non_cancelled.iter().any(StoreError::is_stale_generation) {
                         StoreError::stale_generation(message)
+                    } else if non_cancelled
+                        .iter()
+                        .any(StoreError::is_missing_required_source_facts)
+                    {
+                        StoreError::missing_required_source_facts(message)
                     } else {
                         StoreError::new(message)
                     },
@@ -5148,12 +6736,15 @@ impl AnalyzerStore {
             let conn = schedule.lock().unwrap();
             conn.execute_batch(
                 "DELETE FROM temp.rust_schedule_moved;
-                INSERT INTO temp.rust_schedule_live SELECT * FROM (
-SELECT * FROM temp.rust_schedule_outputs
-) WHERE true ON CONFLICT(crate_key) DO UPDATE SET topology_id=excluded.topology_id;",
+                INSERT INTO temp.rust_schedule_live(crate_key,unit_id,summary_id)
+                SELECT outputs.crate_key,outputs.unit_id,outputs.summary_id
+                FROM temp.rust_schedule_outputs AS outputs
+                WHERE true ON CONFLICT(crate_key) DO UPDATE SET unit_id=excluded.unit_id,
+                    summary_id=excluded.summary_id;",
             )?;
+            debug_assert_live_summary_invariant(&conn);
             let mut outcomes = outcomes.into_inner().unwrap();
-            let outputs = conn.prepare_cached("SELECT outputs.crate_key,outputs.topology_id FROM temp.rust_schedule_outputs AS outputs
+            let outputs = conn.prepare_cached("SELECT outputs.crate_key,outputs.unit_id FROM temp.rust_schedule_outputs AS outputs
                 JOIN temp.rust_schedule_targets AS targets USING(crate_key) ORDER BY targets.unit_id")?
                 .query_map([], |row| Ok((row.get::<_, CrateKey>(0)?, row.get::<_, i64>(1)?)))?
                 .map(|row| {
@@ -5173,15 +6764,24 @@ SELECT * FROM temp.rust_schedule_outputs
                 .query_map([], |row| row.get::<_, Vec<u8>>(0))?
                 .map(|key| crate_key_from_row(key?))
                 .collect::<Result<Vec<_>>>()?;
+            let prior = if from_revision.is_some() {
+                prior_summaries(
+                    &conn,
+                    &outputs.iter().map(|(key, _, _)| *key).collect::<Vec<_>>(),
+                )?
+            } else {
+                BTreeMap::new()
+            };
             let outputs = outputs
                 .into_iter()
-                .map(|(key, topology_id, outcome)| {
+                .map(|(key, pass_unit_id, outcome)| {
                     (
                         super::rust_unit_summaries::SummarySelection {
                             key,
-                            topology_id,
+                            pass_unit_id: PassUnitId(pass_unit_id),
                             detached_label: None,
                             selected_digest: None,
+                            content_witness: None,
                         },
                         outcome,
                     )
@@ -5190,16 +6790,22 @@ SELECT * FROM temp.rust_schedule_outputs
             let SummaryBarrier {
                 state: next_state,
                 moved,
+                summary_ids,
+                live_summary_ids,
                 fresh_carried,
             } = self.publish_rust_summary_barrier(
                 snapshot,
                 summary_state,
                 outputs,
                 pending,
+                prior,
                 language.clone(),
                 cancellation.clone(),
             )?;
+            drop(frontier_wave);
             summary_state = next_state;
+            apply_barrier_summary_ids(&conn, &summary_ids)?;
+            apply_barrier_live_summary_ids(&conn, &live_summary_ids)?;
             if summary_state.report.cancelled {
                 return Ok(ControlFlow::Continue(summary_state.report));
             }
@@ -5210,7 +6816,7 @@ SELECT * FROM temp.rust_schedule_outputs
             conn.execute_batch("UPDATE temp.rust_schedule_targets SET pending = 0 WHERE unit_id IN (SELECT unit_id FROM temp.rust_schedule_wave);")?;
             if from_revision.is_some() {
                 conn.execute_batch("INSERT OR IGNORE INTO temp.rust_schedule_content_selections
-                    SELECT previous.crate_key,previous.topology_id FROM temp.rust_schedule_outputs outputs
+                    SELECT previous.crate_key,previous.content_witness FROM temp.rust_schedule_outputs outputs
                     JOIN temp.rust_schedule_previous previous USING(crate_key);")?;
                 let changed = changed_s1_capture_authorities(&conn)?;
                 let ContentConsumerVerification {
@@ -5224,6 +6830,7 @@ SELECT * FROM temp.rust_schedule_outputs
                             &conn,
                             &changed,
                             keys,
+                            &mut missing_frontier_census,
                             request_budget,
                             &cancellation,
                             &request_connections,
@@ -5252,9 +6859,14 @@ SELECT * FROM temp.rust_schedule_outputs
                     let eligible = writer.prepare_cached(&format!(
                         "SELECT units.crate_key,({dependencies_current}) FROM temp.rust_unit_summary_units units
                         JOIN temp.rust_unit_summary_carried carried USING(unit_id)
-                        JOIN main.rust_crate_topologies topology USING(topology_id)
+                        JOIN main.resolution_unit_summary_reads context
+                          ON context.summary_id=carried.summary_id
+                         AND context.kind='context_publication'
+                         AND context.digest=carried.topology_digest
                         WHERE units.attempted=0 AND units.pending=0
-                          AND carried.topology_digest=topology.topology_digest
+                          AND (SELECT count(*) FROM main.resolution_unit_summary_reads recorded
+                               WHERE recorded.summary_id=carried.summary_id
+                                 AND recorded.kind='context_publication')=1
                           AND units.crate_key IN (SELECT unhex(value) FROM json_each(?9))"))?
                         .query_map(params![proof_snapshot.workspace_id.as_str(), "rust",proof_snapshot.generation.0,
                             rusqlite::types::Null,proof_snapshot.revision,
@@ -5329,6 +6941,13 @@ SELECT * FROM temp.rust_schedule_outputs
                         let key: CrateKey = row.get(0)?;
                         let reason: String = row.get(1)?;
                         schedule_moved_dependents(&source, &conn, snapshot, &key, &reason)?;
+                        if reason == "summary_available_dependent" {
+                            // A consumer already visited in this pass may have
+                            // exported against the unavailable slot. Its old
+                            // topology witness cannot prove the new surface.
+                            admit_newly_available_consumers(&conn, &mut force_exports)?;
+                            continue;
+                        }
                         conn.execute_batch("INSERT INTO temp.rust_schedule_next(crate_key)
                     SELECT * FROM (
 SELECT peers.crate_key FROM temp.rust_schedule_next AS next
@@ -5370,13 +6989,14 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             // units or a missing prior projection, in this one statement.
             let live = schedule
                 .prepare_cached(
-                    "SELECT live.topology_id, previous.crate_key IS NOT NULL
+                    "SELECT hex(live.crate_key),live.unit_id,live.summary_id,previous.crate_key IS NOT NULL
                  FROM temp.rust_schedule_live live
                  LEFT JOIN temp.rust_schedule_previous previous
-                   ON previous.crate_key=live.crate_key AND previous.topology_id=live.topology_id",
+                   ON previous.crate_key=live.crate_key AND previous.unit_id=live.unit_id
+                  AND previous.summary_id=live.summary_id",
                 )?
                 .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+                    Ok((row.get::<_, String>(0)?,row.get::<_, i64>(1)?,row.get::<_, Option<i64>>(2)?,row.get::<_, bool>(3)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let selected = serde_json::to_string(&live).expect("topology identities serialize");
@@ -5400,7 +7020,10 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 },
             )? {
                 let (key, kind, name, path, broad_complete) = row?;
-                if kind == "detached" {
+                if kind.is_empty() {
+                    package_topologies_complete = false;
+                    target_map.note_unknown_owner(&key);
+                } else if kind == "detached" {
                     detached_roots.push((key, PathBuf::from(name)));
                 } else {
                     package_topologies_complete &= broad_complete;
@@ -5427,18 +7050,151 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 }
             }
         }
+        let unavailable_manifests = inventory_errors
+            .iter()
+            .filter(|error| {
+                matches!(
+                    error.category,
+                    CargoInventoryErrorCategory::ManifestSyntax
+                        | CargoInventoryErrorCategory::ManifestSemantics
+                        | CargoInventoryErrorCategory::WorkspaceManifestSemantics
+                        | CargoInventoryErrorCategory::MissingSource
+                )
+            })
+            .map(|error| (error.path.clone(), error.diagnostic.clone()))
+            .collect();
+        // Reuse the same detached input construction for an ordinary reached
+        // root and for a summary-only regeneration after frontier reuse.
+        let prepare_detached = |path: &str| -> Result<PreparedCrate> {
+            let root_path = PathBuf::from(path);
+            let nearest_manifest = root_path
+                .parent()
+                .into_iter()
+                .flat_map(Path::ancestors)
+                .map(|directory| directory.join("Cargo.toml"))
+                .find(|manifest| manifest_paths.contains(manifest));
+            let workspace_error = nearest_manifest
+                .as_deref()
+                .and_then(|manifest| workspace_failures.error_for_manifest(manifest));
+            // Detached files use the selected broad root profile. Their
+            // source directory is not a separately acquired Cargo build owner.
+            let configuration_directory = detached_configuration_directory();
+            let cfg_atoms = configuration.cfg_atoms(&configuration_directory);
+            let extern_prelude_open = configuration.has_extern_flags(&configuration_directory);
+            let compile = configuration.compile_context(&configuration_directory);
+            let (edition, edition_error) =
+                match brokk_bifrost_rust::selected_context::rust_detached_edition(
+                    &root_path,
+                    &manifest_map,
+                    &unavailable_manifests,
+                    &mut |_| true,
+                ) {
+                    Ok(brokk_bifrost_rust::selected_context::RustSelectedBuildOutcome::Ready(
+                        edition,
+                    )) => (edition, None),
+                    Ok(brokk_bifrost_rust::selected_context::RustSelectedBuildOutcome::Stopped) => {
+                        unreachable!("progress is always live")
+                    }
+                    Err(cause) => {
+                        // The edition is unknown: inventory_error and
+                        // inventory_complete=false record that fact. The NOT NULL
+                        // column still needs a value. Readers that do not gate on
+                        // completeness (prelude, derives, edition helpers) can still
+                        // publish edition-dependent results; #12943 adds the unit
+                        // Unavailable carrier that prevents that publication.
+                        (
+                            brokk_bifrost_rust::selected_context::DETACHED_DEFAULT_EDITION,
+                            Some(cause),
+                        )
+                    }
+                };
+            let target = RustCrateTarget {
+                root_unavailable: None,
+                manifest_path: root_path.clone(),
+                root_path: root_path.clone(),
+                kind: RustCallerTargetKind::Detached,
+                name: path.to_owned(),
+                target_name: path.to_owned(),
+                edition,
+                cfg_atoms,
+                features: BTreeSet::new(),
+                features_complete: workspace_error.is_none(),
+                feature_projection: Vec::new(),
+                configuration_directory,
+                compile,
+                dependencies: Vec::new(),
+                dropped_dev_dependencies: Vec::new(),
+                inventory_complete: edition_error.is_none() && workspace_error.is_none(),
+                inventory_error: edition_error.clone().or_else(|| {
+                    workspace_error.map(|error| format!("invalid Cargo workspace: {error}"))
+                }),
+                extern_prelude_open: extern_prelude_open || workspace_error.is_some(),
+            };
+            Ok(PreparedCrate {
+                key: crate_key(&target),
+                manifest_version: None,
+                inventory_error: {
+                    let errors: Vec<_> = edition_error
+                        .into_iter()
+                        .chain(
+                            workspace_error
+                                .map(|error| format!("invalid Cargo workspace: {error}")),
+                        )
+                        .chain(
+                            inventory_errors
+                                .iter()
+                                .filter(|error| {
+                                    if matches!(
+                                        error.category,
+                                        CargoInventoryErrorCategory::WorkspaceManifestSemantics
+                                    ) {
+                                        let nearest = target
+                                            .root_path
+                                            .parent()
+                                            .into_iter()
+                                            .flat_map(Path::ancestors)
+                                            .map(|directory| directory.join("Cargo.toml"))
+                                            .find(|manifest| manifest_paths.contains(manifest));
+                                        nearest.as_ref().is_some_and(|manifest| {
+                                            *manifest == error.path
+                                                || workspace_failures.affects_manifest(manifest)
+                                        })
+                                    } else {
+                                        error.affects_detached(&target.root_path, &manifest_paths)
+                                    }
+                                })
+                                .map(|error| {
+                                    format!("{}: {}", error.path.display(), error.diagnostic)
+                                }),
+                        )
+                        .collect();
+                    (!errors.is_empty()).then(|| format!("{errors:?}"))
+                },
+                dependencies: Vec::new(),
+                forced: false,
+                target,
+            })
+        };
         let detached_timing = crate::profiling::scope("rust_crates.reconcile.detached");
         // Seed previous placements of reached crates as well as new files: an
         // edit can leave a previously placed file detached without creating it.
-        // Cargo placements also absorb carried detached roots. This cannot
-        // cascade: retiring a detached topology adds no Cargo placements.
+        // Cargo placements also absorb carried detached roots, and the files
+        // such a root placed are decided again. This cannot cascade: retiring
+        // a detached topology adds no Cargo placements.
         let (mut detached_paths, retired_detached_keys) = {
             let conn = schedule.lock().unwrap();
             conn.prepare_cached("CREATE TEMP TABLE IF NOT EXISTS rust_schedule_paths(path TEXT PRIMARY KEY) WITHOUT ROWID")?.execute( [])?;
             conn.prepare_cached("DELETE FROM temp.rust_schedule_paths")?
                 .execute([])?;
+            // A NULL previous summary supplies no placement census. Visit all
+            // selected files so neither detached discovery nor its recursive
+            // member expansion can mistake unavailable ownership for absence.
+            let unknown_previous: bool = conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM temp.rust_schedule_previous WHERE summary_id IS NULL)",
+            )?.query_row([], |row| row.get(0))?;
             if let Some(previous_revision) = from_revision
                 && !repair_roster
+                && !unknown_previous
             {
                 let source = self.read_conn_for_workspace(&snapshots)?;
                 target_map.reseed_released_admissions(
@@ -5474,17 +7230,21 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 }
                 let mut query = conn.prepare_cached(
                     "SELECT previous.summary_id FROM temp.rust_schedule_previous AS previous
-                     JOIN temp.rust_schedule_reached USING(crate_key)",
+                     JOIN temp.rust_schedule_reached USING(crate_key)
+                     WHERE previous.summary_id IS NOT NULL",
                 )?;
                 for id in query.query_map([], |row| row.get::<_, i64>(0))? {
-                    for path in source
-                        .prepare_cached(PREVIOUS_MEMBER_PATHS_SQL)?
-                        .query_map([id?], |row| row.get::<_, String>(0))?
-                    {
-                        conn.prepare_cached(
-                            "INSERT OR IGNORE INTO temp.rust_schedule_paths VALUES(?1)",
-                        )?
-                        .execute([path?])?;
+                    let id = id?;
+                    for sql in [PREVIOUS_MEMBER_PATHS_SQL, CARGO_UNCERTAIN_CLAIM_PATHS_SQL] {
+                        for path in source
+                            .prepare_cached(sql)?
+                            .query_map([id], |row| row.get::<_, String>(0))?
+                        {
+                            conn.prepare_cached(
+                                "INSERT OR IGNORE INTO temp.rust_schedule_paths VALUES(?1)",
+                            )?
+                            .execute([path?])?;
+                        }
                     }
                 }
             } else {
@@ -5498,19 +7258,45 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 "CREATE TEMP TABLE rust_schedule_cargo_paths(path TEXT PRIMARY KEY) WITHOUT ROWID;",
             )?;
             let mut cargo = conn.prepare_cached(
-                "SELECT topology_id FROM temp.rust_schedule_live
+                "SELECT summary_id FROM temp.rust_schedule_live
                  WHERE crate_key IN
                    (SELECT crate_key FROM temp.rust_schedule_targets WHERE reached = 1)",
             )?;
-            for id in cargo.query_map([], |row| row.get::<_, i64>(0))? {
+            let mut unavailable_cargo = false;
+            for id in cargo.query_map([], |row| row.get::<_, Option<i64>>(0))? {
+                let Some(id) = id? else {
+                    unavailable_cargo = true;
+                    continue;
+                };
                 for path in source
-                    .prepare_cached(SQL_RUST_CRATE_MODULES_5)?
-                    .query_map([id?], |row| row.get::<_, String>(0))?
+                    .prepare_cached(PREVIOUS_MEMBER_PATHS_SQL)?
+                    .query_map([id], |row| row.get::<_, String>(0))?
                 {
                     conn.prepare_cached(
                         "INSERT OR IGNORE INTO temp.rust_schedule_cargo_paths VALUES(?1)",
                     )?
                     .execute([path?])?;
+                }
+                for path in source
+                    .prepare_cached(CARGO_UNCERTAIN_CLAIM_PATHS_SQL)?
+                    .query_map([id], |row| row.get::<_, String>(0))?
+                {
+                    conn.prepare_cached(
+                        "INSERT OR IGNORE INTO temp.rust_schedule_paths VALUES(?1)",
+                    )?
+                    .execute([path?])?;
+                }
+            }
+            if unavailable_cargo {
+                // Unknown membership cannot establish that a path is detached.
+                package_topologies_complete = false;
+                #[cfg(any(test, feature = "test-support"))]
+                BROADENED_PATH_SEEDS.with(|count| count.set(count.get() + paths.len()));
+                for (path, _) in &paths {
+                    conn.prepare_cached(
+                        "INSERT OR IGNORE INTO temp.rust_schedule_paths VALUES(?1)",
+                    )?
+                    .execute([path])?;
                 }
             }
             // Look up detached roots by the placed paths, so the cost follows
@@ -5534,64 +7320,14 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                             path?,
                             derivation_identity()
                         ],
-                        |row| row.get::<_, i64>(0),
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, CrateKey>(1)?)),
                     )?
                 {
-                    absorbed.push(id?);
-                }
-            }
-            if !absorbed.is_empty() {
-                conn.prepare_cached(
-                    "DELETE FROM temp.rust_schedule_live
-                     WHERE topology_id IN (SELECT value FROM json_each(?1))",
-                )?
-                .execute([serde_json::to_string(&absorbed).expect("topology ids serialize")])?;
-            }
-            let mut retired_detached_keys = if carried_detached_keys.is_empty() {
-                Vec::new()
-            } else {
-                let staged: Vec<String> = carried_detached_keys
-                    .iter()
-                    .map(brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string)
-                    .collect();
-                conn.prepare_cached(
-                    "SELECT unhex(value) FROM json_each(?1)
-                     WHERE NOT EXISTS (
-                       SELECT 1 FROM temp.rust_schedule_live WHERE crate_key = unhex(value)
-                     )",
-                )?
-                .query_map(
-                    [serde_json::to_string(&staged).expect("carried detached keys serialize")],
-                    |row| row.get::<_, Vec<u8>>(0),
-                )?
-                .map(|row| crate_key_from_row(row?))
-                .collect::<Result<Vec<_>>>()?
-            };
-            self.select_workspace_snapshots(&mut source, &snapshots)?;
-            let mut query = conn.prepare_cached("SELECT live.crate_key,live.topology_id,
-                EXISTS(SELECT 1 FROM temp.rust_schedule_reached reached WHERE reached.crate_key=live.crate_key),
-                CASE WHEN ?1 THEN EXISTS(SELECT 1 FROM temp.rust_schedule_targets target WHERE target.crate_key=live.crate_key) ELSE 0 END
-                FROM temp.rust_schedule_live live")?;
-            let has_recipe_repairs = !detached_recipe_repairs.is_empty();
-            for row in query.query_map([has_recipe_repairs], |row| {
-                Ok((
-                    row.get::<_, [u8; 32]>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, bool>(3)?,
-                ))
-            })? {
-                let (key, id, produced_here, cargo) = row?;
-                let paths = if produced_here {
-                    // Own worker products are still the producer's staging input
-                    // until M6c-1 relocates them. A missing publication cannot
-                    // authorize reading another unit's topology payload.
-                    source
-                        .prepare_cached(SQL_RUST_CRATE_MODULES_5)?
-                        .query_map([id], |row| row.get::<_, String>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                } else {
-                    source
+                    let (_summary_id, key) = id?;
+                    absorbed
+                        .push(brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&key));
+                    // The files an absorbed root placed lose that placer.
+                    for member in source
                         .prepare_cached(SELECTED_MEMBER_PATHS_SQL)?
                         .query_map(
                             params![
@@ -5602,33 +7338,91 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                             ],
                             |row| row.get::<_, String>(0),
                         )?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                for path in paths {
-                    // Full discovery can publish this root alongside a detached
-                    // parent that includes it. Only Cargo placement absorbs it.
-                    if cargo {
-                        if let Some(key) = detached_recipe_repairs.remove(&path) {
-                            retired_detached_keys.push(key);
-                        }
-                    } else if detached_recipe_repairs.contains_key(&path) {
-                        continue;
+                    {
+                        conn.prepare_cached(
+                            "INSERT OR IGNORE INTO temp.rust_schedule_paths VALUES(?1)",
+                        )?
+                        .execute([member?])?;
                     }
-                    conn.prepare_cached("DELETE FROM temp.rust_schedule_paths WHERE path = ?1")?
-                        .execute([path])?;
                 }
             }
-            // Recovery revisits an already selected detached root, even when
-            // another detached topology also places its file. Cargo ownership
-            // and selected file presence are still checked by the detached walk.
+            if !absorbed.is_empty() {
+                conn.prepare_cached(
+                    "DELETE FROM temp.rust_schedule_live
+                     WHERE crate_key IN (SELECT unhex(value) FROM json_each(?1))",
+                )?
+                .execute([
+                    serde_json::to_string(&absorbed).expect("absorbed unit keys serialize")
+                ])?;
+            }
+            self.select_workspace_snapshots(&mut source, &snapshots)?;
+            // Recovery revisits an already selected detached root. Its live
+            // row is gone, so the selection decides it again like a new file,
+            // with the files its previous topology placed.
             conn.execute_batch(
                 "INSERT OR IGNORE INTO temp.rust_schedule_paths
                 SELECT path FROM temp.rust_schedule_content_detached;",
             )?;
-            let detached_paths = conn
+            for id in &recovered_detached_summaries {
+                for path in source
+                    .prepare_cached(PREVIOUS_MEMBER_PATHS_SQL)?
+                    .query_map([id], |row| row.get::<_, String>(0))?
+                {
+                    conn.prepare_cached(
+                        "INSERT OR IGNORE INTO temp.rust_schedule_paths VALUES(?1)",
+                    )?
+                    .execute([path?])?;
+                }
+            }
+            for path in &recovery_seeds {
+                conn.prepare_cached("INSERT OR IGNORE INTO temp.rust_schedule_paths VALUES(?1)")?
+                    .execute([path])?;
+            }
+            let seeds = conn
                 .prepare_cached("SELECT path FROM temp.rust_schedule_paths ORDER BY path")?
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut retired_detached_keys = Vec::new();
+            let detached_paths = self.select_detached_roots(
+                &conn,
+                &source,
+                snapshot,
+                &paths,
+                seeds,
+                &target_map,
+                &mut detached_recipe_repairs,
+                &mut retired_detached_keys,
+                &prepare_detached,
+                &module_walks,
+                &cancellation,
+            )?;
+            let Some(detached_paths) = detached_paths else {
+                summary_state.report.cancelled = true;
+                return Ok(ControlFlow::Continue(summary_state.report));
+            };
+            if !carried_detached_keys.is_empty() {
+                let staged: Vec<String> = carried_detached_keys
+                    .iter()
+                    .map(brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string)
+                    .collect();
+                for key in conn
+                    .prepare_cached(
+                        "SELECT unhex(value) FROM json_each(?1)
+                     WHERE NOT EXISTS (
+                       SELECT 1 FROM temp.rust_schedule_live WHERE crate_key = unhex(value)
+                     )",
+                    )?
+                    .query_map(
+                        [
+                            serde_json::to_string(&staged)
+                                .expect("carried detached keys serialize"),
+                        ],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )?
+                {
+                    retired_detached_keys.push(crate_key_from_row(key?)?);
+                }
+            }
             (detached_paths, retired_detached_keys)
         };
         if !retired_detached_keys.is_empty() {
@@ -5655,6 +7449,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     "rust_discovery_feature_packages",
                     "rust_discovery_features",
                     "rust_summary_walk_inputs",
+                    "rust_summary_placed_inputs",
                     "rust_summary_probe_inputs",
                     "rust_summary_expected_reads",
                     "rust_unit_summary_proven_owners",
@@ -5721,8 +7516,23 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     .binary_search_by(|(selected, _)| selected.cmp(path))
                     .is_ok()
         });
+        // Keep the paths used to discover these roots for any summary-only
+        // retry. A retry may have no admitted summary, so its identity must
+        // come from this pass's discovery rather than a topology lookup.
+        let mut detached_retry_paths: BTreeMap<CrateKey, PathBuf> =
+            detached_roots.into_iter().collect();
+        detached_retry_paths.extend(
+            carried_detached_paths
+                .iter()
+                .map(|(key, path)| (*key, path.clone())),
+        );
+        detached_retry_paths.extend(
+            detached_paths
+                .iter()
+                .map(|path| (detached_key(Path::new(path)), PathBuf::from(path))),
+        );
         let detached_keys = {
-            let candidates: HashSet<_> = detached_roots.into_iter().map(|(key, _)| key).collect();
+            let candidates: HashSet<_> = detached_retry_paths.keys().copied().collect();
             let schedule = schedule.lock().unwrap();
             let mut keys =
                 schedule.prepare_cached("SELECT crate_key FROM temp.rust_schedule_live")?;
@@ -5733,14 +7543,30 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     detached.insert(key);
                 }
             }
-            detached.extend(detached_paths.iter().map(|path| {
-                crate_key_for_target(Path::new(path), RustCallerTargetKind::Detached, path)
-            }));
+            detached.extend(
+                detached_paths
+                    .iter()
+                    .map(|path| detached_key(Path::new(path))),
+            );
             detached
         };
-        self.publish_manifest_bindings(snapshot, Some(active), move || {
-            Ok((ManifestBindingRoster::Detached(detached_keys), ()))
-        })?;
+        // A detached receipt is written only after `select_detached_roots`
+        // succeeded, so every discovered detached binding is eligible. Its
+        // discovery is provisional: detached root membership also depends on
+        // the roots' own module walks, which run during derivation below, so
+        // publishing `1` here would assert a roster that a partial walk can
+        // still falsify. The final publication transaction certifies it once
+        // every membership input is known; an early return, cancellation or
+        // error leaves this `0`.
+        let detached_receipt_keys = detached_keys.clone();
+        self.publish_manifest_bindings(
+            snapshot,
+            Some(active),
+            false,
+            vec![RosterFailure::global("in_progress")],
+            move || Ok((ManifestBindingRoster::Detached(detached_keys), ())),
+        )?;
+        let detached_frontier_wave = request_budget.rust_staged_memory.frontier_wave();
         let mut detached_outputs = Vec::new();
         let mut attested_detached = BTreeMap::new();
         let mut derive_detached = |item: &PreparedCrate, force_export, require_summary_products| {
@@ -5750,15 +7576,19 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 &item.target.root_path,
                 &manifest_map,
                 &failed_manifests,
+                &cargo_manifests,
             );
+            let pass_unit_id = schedule_pass_unit_id(&schedule.lock().unwrap(), &item.key)?;
             let result = self.derive_rust_crate(
                 item,
+                pass_unit_id,
                 &snapshots,
                 active,
                 &epoch,
                 None,
                 &HashSet::new(),
                 force_export,
+                false,
                 &naming,
                 &selected_inputs,
                 true,
@@ -5770,116 +7600,27 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 require_summary_products,
                 non_rs_probe,
             )?;
+            debug_assert_eq!(result.pass_unit_id, pass_unit_id);
             derived_count += 1;
             schedule
                 .lock()
                 .unwrap()
-                .prepare_cached("INSERT INTO temp.rust_schedule_live(crate_key,topology_id) VALUES(?1,?2) ON CONFLICT(crate_key) DO UPDATE SET topology_id=excluded.topology_id")?
+                .prepare_cached("INSERT INTO temp.rust_schedule_live(crate_key,unit_id,summary_id) VALUES(?1,?2,NULL) ON CONFLICT(crate_key) DO UPDATE SET unit_id=excluded.unit_id,summary_id=NULL")?
                 .execute(params![
                     result.key.as_slice(),
-                    result.topology_id
+                    result.pass_unit_id.0
                 ])?;
+            debug_assert_live_summary_invariant(&schedule.lock().unwrap());
             Ok::<_, StoreError>((
                 super::rust_unit_summaries::SummarySelection {
                     key: result.key,
-                    topology_id: result.topology_id,
+                    pass_unit_id: result.pass_unit_id,
                     detached_label: Some(format!("{} [detached]", item.target.name)),
                     selected_digest: None,
+                    content_witness: None,
                 },
                 result.outcome,
             ))
-        };
-
-        let unavailable_manifests = inventory_errors
-            .iter()
-            .filter(|error| {
-                matches!(
-                    error.category,
-                    CargoInventoryErrorCategory::ManifestSyntax
-                        | CargoInventoryErrorCategory::ManifestSemantics
-                        | CargoInventoryErrorCategory::MissingSource
-                )
-            })
-            .map(|error| (error.path.clone(), error.diagnostic.clone()))
-            .collect();
-        // Reuse the same detached input construction for an ordinary reached
-        // root and for a summary-only regeneration after frontier reuse.
-        let prepare_detached = |path: &str| -> Result<PreparedCrate> {
-            let root_path = PathBuf::from(path);
-            // Detached files use the selected broad root profile. Their
-            // source directory is not a separately acquired Cargo build owner.
-            let configuration_directory = detached_configuration_directory();
-            let cfg_atoms = configuration.cfg_atoms(&configuration_directory);
-            let extern_prelude_open = configuration.has_extern_flags(&configuration_directory);
-            let compile = configuration.compile_context(&configuration_directory);
-            let (edition, edition_error) =
-                match brokk_bifrost_rust::selected_context::rust_detached_edition(
-                    &root_path,
-                    &manifest_map,
-                    &unavailable_manifests,
-                    &mut |_| true,
-                ) {
-                    Ok(brokk_bifrost_rust::selected_context::RustSelectedBuildOutcome::Ready(
-                        edition,
-                    )) => (edition, None),
-                    Ok(brokk_bifrost_rust::selected_context::RustSelectedBuildOutcome::Stopped) => {
-                        unreachable!("progress is always live")
-                    }
-                    Err(cause) => {
-                        // The edition is unknown: inventory_error and
-                        // inventory_complete=false record that fact. The NOT NULL
-                        // column still needs a value. Readers that do not gate on
-                        // completeness (prelude, derives, edition helpers) can still
-                        // publish edition-dependent results; #12943 adds the unit
-                        // Unavailable carrier that prevents that publication.
-                        (
-                            brokk_bifrost_rust::selected_context::DETACHED_DEFAULT_EDITION,
-                            Some(cause),
-                        )
-                    }
-                };
-            let target = RustCrateTarget {
-                root_unavailable: None,
-                manifest_path: root_path.clone(),
-                root_path: root_path.clone(),
-                kind: RustCallerTargetKind::Detached,
-                name: path.to_owned(),
-                edition,
-                cfg_atoms,
-                features: BTreeSet::new(),
-                features_complete: true,
-                feature_projection: Vec::new(),
-                configuration_directory,
-                compile,
-                dependencies: Vec::new(),
-                dropped_dev_dependencies: Vec::new(),
-                inventory_complete: edition_error.is_none(),
-                inventory_error: edition_error.clone(),
-                extern_prelude_open,
-            };
-            Ok(PreparedCrate {
-                key: crate_key(&target),
-                manifest_version: None,
-                inventory_error: {
-                    let errors: Vec<_> = edition_error
-                        .into_iter()
-                        .chain(
-                            inventory_errors
-                                .iter()
-                                .filter(|error| {
-                                    error.affects_detached(&target.root_path, &manifest_paths)
-                                })
-                                .map(|error| {
-                                    format!("{}: {}", error.path.display(), error.diagnostic)
-                                }),
-                        )
-                        .collect();
-                    (!errors.is_empty()).then(|| format!("{errors:?}"))
-                },
-                dependencies: Vec::new(),
-                forced: false,
-                target,
-            })
         };
         for path in detached_paths {
             if cancellation.is_cancelled() {
@@ -5921,38 +7662,32 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         let close_timing = crate::profiling::scope("rust_crates.reconcile.close_versions");
         let summary_snapshot = snapshot.clone();
         let snapshot = snapshot.clone();
-        {
-            let conn = schedule.lock().unwrap();
-            let source = self.read_conn_for_workspace(&snapshots)?;
-            let mut query = source.prepare_cached(SQL_RUST_CRATE_VERSIONS_6)?;
-            for row in query.query_map(
-                params![snapshot.workspace_id.as_str(), snapshot.generation.0],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
-            )? {
-                let (key, opened) = row?;
-                if !conn
-                    .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM temp.rust_schedule_live WHERE crate_key = ?1)",
-                    )?
-                    .query_row([&key], |row| row.get::<_, bool>(0))?
-                {
-                    conn.prepare_cached("INSERT INTO temp.rust_schedule_retire VALUES(?1,?2)")?
-                        .execute(params![key, opened])?;
-                }
-            }
-        }
         if !detached_outputs.is_empty() {
-            summary_state = self
-                .publish_rust_summary_barrier(
-                    &summary_snapshot,
-                    summary_state,
-                    detached_outputs,
-                    Vec::new(),
-                    language.clone(),
-                    cancellation.clone(),
+            let prior = if from_revision.is_some() {
+                prior_summaries(
+                    &schedule.lock().unwrap(),
+                    &detached_outputs
+                        .iter()
+                        .map(|(selection, _)| selection.key)
+                        .collect::<Vec<_>>(),
                 )?
-                .state;
+            } else {
+                BTreeMap::new()
+            };
+            let barrier = self.publish_rust_summary_barrier(
+                &summary_snapshot,
+                summary_state,
+                detached_outputs,
+                Vec::new(),
+                prior,
+                language.clone(),
+                cancellation.clone(),
+            )?;
+            summary_state = barrier.state;
+            apply_barrier_summary_ids(&schedule.lock().unwrap(), &barrier.summary_ids)?;
+            apply_barrier_live_summary_ids(&schedule.lock().unwrap(), &barrier.live_summary_ids)?;
         }
+        drop(detached_frontier_wave);
         if summary_state.report.cancelled || cancellation.is_cancelled() {
             summary_state.report.cancelled = true;
             return Ok(ControlFlow::Continue(summary_state.report));
@@ -5960,6 +7695,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         // Detached units run after the Cargo scheduler. Retry their rejected
         // attestations once here with the exporter forced, so this turn can
         // only supply a fresh topology witness to the barrier.
+        let detached_retry_frontier_wave = request_budget.rust_staged_memory.frontier_wave();
         let mut detached_retries = Vec::new();
         for key in std::mem::take(&mut summary_state.s1_replay_refusals) {
             assert!(summary_state.needs_topology.remove(&key));
@@ -5976,17 +7712,31 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             }
         }
         if !detached_retries.is_empty() {
-            summary_state = self
-                .publish_rust_summary_barrier(
-                    &summary_snapshot,
-                    summary_state,
-                    detached_retries,
-                    Vec::new(),
-                    language.clone(),
-                    cancellation.clone(),
+            let prior = if from_revision.is_some() {
+                prior_summaries(
+                    &schedule.lock().unwrap(),
+                    &detached_retries
+                        .iter()
+                        .map(|(selection, _)| selection.key)
+                        .collect::<Vec<_>>(),
                 )?
-                .state;
+            } else {
+                BTreeMap::new()
+            };
+            let barrier = self.publish_rust_summary_barrier(
+                &summary_snapshot,
+                summary_state,
+                detached_retries,
+                Vec::new(),
+                prior,
+                language.clone(),
+                cancellation.clone(),
+            )?;
+            summary_state = barrier.state;
+            apply_barrier_summary_ids(&schedule.lock().unwrap(), &barrier.summary_ids)?;
+            apply_barrier_live_summary_ids(&schedule.lock().unwrap(), &barrier.live_summary_ids)?;
         }
+        drop(detached_retry_frontier_wave);
         if summary_state.report.cancelled || cancellation.is_cancelled() {
             summary_state.report.cancelled = true;
             return Ok(ControlFlow::Continue(summary_state.report));
@@ -6018,8 +7768,16 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                         &carried_cancellation,
                     )?;
                 }
+                super::rust_unit_summaries::record_carried_delta(
+                    conn,
+                    &carried_snapshot,
+                    publication_language.lock().unwrap().as_ref(),
+                    &mut summary_state,
+                )?;
                 Ok::<_, StoreError>(summary_state)
             })?;
+            let live_refreshes = std::mem::take(&mut summary_state.live_refreshes);
+            apply_barrier_live_summary_ids(&schedule.lock().unwrap(), &live_refreshes)?;
             if summary_state.report.cancelled || cancellation.is_cancelled() {
                 summary_state.report.cancelled = true;
                 return Ok(ControlFlow::Continue(summary_state.report));
@@ -6030,30 +7788,11 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             if summary_state.needs_topology.is_empty() {
                 break;
             }
-            let source = self.read_conn_for_workspace(&snapshots)?;
+            let retry_frontier_wave = request_budget.rust_staged_memory.frontier_wave();
             let mut retry_outputs = Vec::new();
             let deferred = std::mem::take(&mut summary_state.needs_topology);
             for key in deferred {
-                let detached_path: Option<String> = source
-                    .prepare_cached(
-                        "SELECT topology.crate_name FROM rust_crate_versions version
-                     JOIN rust_crate_topologies topology USING(topology_id)
-                     WHERE version.workspace_id=?1 AND version.generation=?2
-                       AND version.crate_key=?3 AND version.valid_from<=?4
-                       AND (version.valid_until IS NULL OR ?4<version.valid_until)
-                       AND topology.target_kind='detached'",
-                    )?
-                    .query_row(
-                        params![
-                            snapshot.workspace_id.as_str(),
-                            snapshot.generation.get(),
-                            key.as_slice(),
-                            snapshot.revision
-                        ],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let Some(path) = detached_path else {
+                let Some(path) = detached_retry_paths.get(&key) else {
                     // A late Cargo deferral remains unavailable through the
                     // existing owner failure; it is not a detached fallback.
                     summary_state.needs_topology.insert(key);
@@ -6063,7 +7802,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     summary_state.report.cancelled = true;
                     break;
                 }
-                let item = prepare_detached(&path)?;
+                let item = prepare_detached(&stable_path(path))?;
                 assert_eq!(
                     item.key, key,
                     "detached regeneration keeps its logical owner"
@@ -6084,8 +7823,21 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             if retry_outputs.is_empty() || summary_state.report.cancelled {
                 break;
             }
+            let prior = if from_revision.is_some() {
+                prior_summaries(
+                    &schedule.lock().unwrap(),
+                    &retry_outputs
+                        .iter()
+                        .map(|(selection, _)| selection.key)
+                        .collect::<Vec<_>>(),
+                )?
+            } else {
+                BTreeMap::new()
+            };
             let SummaryBarrier {
                 state: next_state,
+                summary_ids,
+                live_summary_ids,
                 fresh_carried,
                 ..
             } = self.publish_rust_summary_barrier(
@@ -6093,10 +7845,14 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 summary_state,
                 retry_outputs,
                 Vec::new(),
+                prior,
                 language.clone(),
                 cancellation.clone(),
             )?;
+            drop(retry_frontier_wave);
             summary_state = next_state;
+            apply_barrier_summary_ids(&schedule.lock().unwrap(), &summary_ids)?;
+            apply_barrier_live_summary_ids(&schedule.lock().unwrap(), &live_summary_ids)?;
             // As at M5's initial detached barrier, no content verification
             // follows this detached-only drain. If that phase is added later,
             // it must consume the certificate before any further publication.
@@ -6109,10 +7865,19 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             summary_state.report.cancelled = true;
             return Ok(ControlFlow::Continue(summary_state.report));
         }
+        // The detached receipt is provisional at this point. Reporting
+        // cancellation before the settlement publication leaves it `0`, just
+        // as a cancellation observed inside that publication would.
+        #[cfg(any(test, feature = "test-support"))]
+        if CANCEL_NEXT_RUST_SETTLEMENT.with(|pending| pending.replace(false)) {
+            summary_state.report.cancelled = true;
+            return Ok(ControlFlow::Continue(summary_state.report));
+        }
         let statements = self.statement_counter();
         let publication_language = language.clone();
         let finish_cancellation = cancellation.clone();
-        let mut report = self.execute_selection_publication(move |conn| {
+        summary_state.scheduler_updates.clear();
+        let (mut report, settlement_ids) = self.execute_selection_publication(move |conn| {
             let _trace = super::unit_summaries::StatementCount::register(conn, &statements);
             summary_state.report.units = conn
                 .prepare_cached("SELECT count(*) FROM temp.unit_summary_order")?
@@ -6128,7 +7893,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             )?;
             if summary_state.report.cancelled || finish_cancellation.is_cancelled() {
                 summary_state.report.cancelled = true;
-                return Ok::<_, StoreError>(summary_state.report);
+                return Ok::<_, StoreError>((summary_state.report, BTreeMap::new()));
             }
             super::unit_summaries::settle_pass(
                 conn,
@@ -6146,8 +7911,38 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     summary_state.needs_topology
                 )));
             }
-            Ok::<_, StoreError>(summary_state.report)
+            let keys = summary_state
+                .scheduler_updates
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            let unadmitted = summary_state
+                .scheduler_updates
+                .iter()
+                .filter_map(|(key, success)| (!success).then_some(*key))
+                .collect();
+            let settlement_ids = if keys.is_empty() {
+                BTreeMap::new()
+            } else {
+                admitted_summary_ids(
+                    conn,
+                    &summary_snapshot,
+                    producer.as_ref(),
+                    summary_state
+                        .producer_epoch
+                        .as_deref()
+                        .expect("staged Rust units require an epoch"),
+                    &keys,
+                    &unadmitted,
+                )?
+            };
+            let mut settlement_ids = settlement_ids;
+            for (key, slot) in summary_state.live_refreshes {
+                settlement_ids.entry(key).or_insert(slot);
+            }
+            Ok::<_, StoreError>((summary_state.report, settlement_ids))
         })?;
+        apply_barrier_summary_ids(&schedule.lock().unwrap(), &settlement_ids)?;
         // Only a fully completed pass may certify its live set. Per-unit
         // publications are sealed independently and survive an aborted pass;
         // retirement and the revision/feature certificates must wait for retry.
@@ -6155,24 +7950,116 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             report.cancelled = true;
             return Ok(ControlFlow::Continue(report));
         }
-        let (package_inputs, roster_complete) = {
+        let (package_inputs, roster_complete, incomplete_detached) = {
             let selected = self.read_conn_for_workspace(&snapshots)?;
             let source = selected.unchecked_transaction()?;
             active.require_current(&source, &snapshot)?;
-            target_map.finish_inputs(
+            let (package_inputs, roster_complete) = target_map.finish_inputs(
                 &schedule.lock().unwrap(),
                 &source,
                 &snapshot,
                 &paths,
                 walk_inputs,
                 &witnesses,
-            )?
+            )?;
+            // Detached root membership also depends on the roots' own module
+            // walks: a walk that cannot read a `#[path]` target hides that
+            // module's claim and leaves the claimed file looking like a
+            // separate root. Each live topology records its walk's
+            // completeness as `broad_complete`, the same proof the Cargo
+            // ownership walks expose above.
+            let detached_topologies: String = schedule
+                .lock()
+                .unwrap()
+                .prepare_cached(
+                    "SELECT json_group_array(json_array(live.unit_id,live.summary_id))
+                     FROM temp.rust_schedule_live AS live
+                     WHERE live.crate_key IN (SELECT unhex(value) FROM json_each(?1))",
+                )?
+                .query_row(
+                    [serde_json::to_string(
+                        &detached_receipt_keys
+                            .iter()
+                            .map(brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string)
+                            .collect::<Vec<_>>(),
+                    )
+                    .expect("detached receipt keys serialize")],
+                    |row| row.get(0),
+                )?;
+            let incomplete_detached = incomplete_detached_walks(&source, &detached_topologies)?;
+            (package_inputs, roster_complete, incomplete_detached)
         };
         let route_inputs_complete = discovery_inputs_complete
             && roster_complete
             && package_topologies_complete
             && walks_complete
             && inventory_errors.is_empty();
+        // The detached receipt certifies root membership. Every input that can
+        // claim a listed file is in the route-input aggregate: the listing and
+        // Cargo target discovery (`discovery_inputs_complete`), the Cargo
+        // ownership walks (`package_topologies_complete`), the
+        // unavailable-target walks (`walks_complete`) and the Cargo roster
+        // inputs (`roster_complete`). The roots' own walks are the remaining
+        // membership input, so requiring them too makes this certificate the
+        // complement of the whole positive claim set instead of another
+        // predicate a later producer could outgrow.
+        // The detached receipt certifies root membership, so it takes the
+        // membership-only roster proof. Configuration acquisition gaps remain
+        // with the per-unit activation proof above.
+        let detached_certificate_complete = roster_inputs_complete
+            && roster_complete
+            && package_topologies_complete
+            && walks_complete
+            && inventory_errors.is_empty()
+            && incomplete_detached.is_empty();
+        let mut detached_failures = cargo_failures;
+        if !detached_certificate_complete {
+            let (summary_ids, missing): (String, i64) = schedule.lock().unwrap()
+                .prepare_cached("SELECT json_group_array(summary_id),count(*) FILTER (WHERE summary_id IS NULL) FROM temp.rust_schedule_live")?
+                .query_row([], |row| Ok((row.get(0)?,row.get(1)?)))?;
+            if missing != 0 || !roster_complete || !walks_complete {
+                detached_failures.push(RosterFailure::global("walk"));
+            }
+            if incomplete_detached
+                .iter()
+                .any(|(_, summary)| summary.is_none())
+            {
+                detached_failures.push(RosterFailure::global("walk"));
+            }
+            let incomplete_ids = serde_json::to_string(
+                &incomplete_detached
+                    .iter()
+                    .filter_map(|(_, summary)| *summary)
+                    .collect::<Vec<_>>(),
+            )
+            .expect("incomplete summary ids serialize");
+            let selected = self.read_conn_for_workspace(&snapshots)?;
+            let mut scopes = selected.prepare_cached(DETACHED_FAILURE_SCOPES_SQL)?;
+            for row in scopes.query_map(params![&summary_ids, &incomplete_ids], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (scope, directory) = row?;
+                detached_failures.push(if scope == "manifest" {
+                    RosterFailure {
+                        scope_path: directory,
+                        category: "walk",
+                    }
+                } else {
+                    RosterFailure::global("walk")
+                });
+            }
+            let (expected, admitted): (i64, i64) = selected.prepare_cached(
+                "SELECT (SELECT count(DISTINCT value) FROM json_each(?1) WHERE value IS NOT NULL),
+                        (SELECT count(DISTINCT unit.summary_id) FROM temp.selected_rust_unit_summaries unit
+                         WHERE unit.summary_id IN (SELECT value FROM json_each(?1) WHERE value IS NOT NULL)
+                           AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries unverified WHERE unverified.summary_id=unit.summary_id))"
+            )?.query_row([&summary_ids], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            if expected != admitted || detached_failures.is_empty() {
+                detached_failures.push(RosterFailure::global("unscoped"));
+            }
+            detached_failures.sort();
+            detached_failures.dedup();
+        }
         let live_count: usize = schedule
             .lock()
             .unwrap()
@@ -6194,6 +8081,26 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         #[cfg(any(test, feature = "test-support"))]
         let publication_memory = request_budget.rust_staged_memory.clone();
         let statements = self.statement_counter();
+        let retirement_snapshot = snapshot.clone();
+        let expected_retirements = self.execute_selection_publication(move |conn| {
+            conn.prepare_cached(EXPECTED_RUST_SUMMARY_RETIREMENTS_SQL)?
+                .query_map(
+                    params![
+                        retirement_snapshot.workspace_id.as_str(),
+                        retirement_snapshot.generation.get(),
+                        retirement_snapshot.revision
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, CrateKey>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<BTreeSet<_>>>()
+                .map_err(StoreError::from)
+        })?;
         #[cfg(test)]
         {
             use super::workspace_inputs::projection_incarnation_tests::{
@@ -6202,18 +8109,24 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             before_crate_publication(PublicationBoundary::Routes);
             check_route_publication_failure()?;
         }
+        let retention = request_budget.owner.clone();
+        let scoped_fallback = from_revision.is_some();
         let report = self.execute_rust_claim_publication(move |conn| {
             if cancellation.is_cancelled() {
                 report.cancelled = true;
-                return Ok(report);
+                return Ok(ControlFlow::Continue(report));
             }
             let language = language.lock().unwrap();
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             active.require_current(&tx, &snapshot)?;
+            let candidate_owner = super::candidate_isolation::rust_final_publication_owner(&tx, &snapshot)?;
             let retirements = {
                 let _trace = super::unit_summaries::StatementCount::register(&tx, &statements);
                 super::unit_summaries::retire_unsettled(&tx, &snapshot, language.as_ref(), &report)?
             };
+            if retirements.retired_versions != expected_retirements {
+                return Err(package_routes::PublicationBase::stale(&snapshot));
+            }
             let _owner = super::sealed_families::Scope::new(
                 &tx,
                 super::sealed_families::Owner::CrateTopology,
@@ -6250,23 +8163,54 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 Some(publication_memory.clone()),
             );
             let schedule = schedule.into_inner().unwrap();
-            {
-                let mut query = schedule
-                    .prepare_cached("SELECT crate_key,opened FROM temp.rust_schedule_retire")?;
-                for row in query.query_map([], |row| {
-                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
-                })? {
-                    let (key, opened) = row?;
-                    end_open_crate_version(&tx, &snapshot, &key, opened)?;
+            if !package_routes::summary_set_matches(&tx, &snapshot, &schedule)? {
+                let stale = package_routes::PublicationBase::stale(&snapshot);
+                if !scoped_fallback {
+                    return Err(stale);
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                drop(trace);
+                #[cfg(any(test, debug_assertions, feature = "test-support"))]
+                drop(_owner);
+                // Roll back retirements before cleaning the abandoned pass. A
+                // fresh full pass is safe only while this attempt still owns
+                // the same head, generation and projection incarnation.
+                tx.rollback()?;
+                let retry = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if active.require_current(&retry, &snapshot).is_err() {
+                    return Err(stale);
+                }
+                let _retry_owner = super::sealed_families::Scope::new(
+                    &retry,
+                    super::sealed_families::Owner::CrateTopology,
+                );
+                active.clear(&retry, &snapshot)?;
+                #[cfg(any(test, debug_assertions, feature = "test-support"))]
+                drop(_retry_owner);
+                retry.commit()?;
+                super::unit_summaries::clear_pass(conn, language.as_ref())?;
+                return Ok(ControlFlow::Break(report));
             }
-            if !package_routes::topology_set_matches(&tx, &snapshot, &schedule)? {
-                return Err(package_routes::PublicationBase::stale(&snapshot));
+            if candidate_owner.is_none() {
+                route_publication.advance(&tx, &snapshot, active)?;
             }
-            route_publication.advance(&tx, &snapshot, active)?;
             target_map.publish(&tx, &snapshot, &package_inputs, &paths, &witnesses)?;
-            package_routes::finish_publication(&tx, &snapshot, route_inputs_complete)?;
-            active.clear(&tx, &snapshot)?;
+            if candidate_owner.is_none() {
+                package_routes::finish_publication(&tx, &snapshot, route_inputs_complete)?;
+                // Certify the provisional detached receipt in the transaction
+                // that clears the active attempt. A reader that joins "no
+                // active attempt at this revision" with the receipts must never
+                // see a settled revision whose detached roster is still
+                // provisional; a cancellation or error rolls both back.
+                Self::record_manifest_binding_receipt(
+                    &tx,
+                    &snapshot,
+                    "detached",
+                    detached_certificate_complete,
+                    &detached_failures,
+                )?;
+                active.clear(&tx, &snapshot)?;
+            }
             #[cfg(debug_assertions)]
             {
                 let scheduled = schedule
@@ -6298,35 +8242,108 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 );
             }
             let staged_features = super::rust_feature_projections::staged_rows(&tx)?;
-            #[cfg(any(test, feature = "test-support"))]
-            // The outer pass trace already names these statements in the
-            // request totals; this one only feeds the feature counter.
-            let feature_trace = StatementTrace::with_memory(&tx, feature_counter, None);
-            super::rust_feature_projections::publish(
-                &tx,
-                &snapshot,
-                &feature_input_digest,
-                &staged_features,
-            )?;
+            if candidate_owner.is_none() {
+                #[cfg(any(test, feature = "test-support"))]
+                let _feature_trace = StatementTrace::with_memory(&tx, feature_counter, None);
+                super::rust_feature_projections::publish(
+                    &tx, &snapshot, &feature_input_digest, &staged_features,
+                )?;
+            }
 
-            #[cfg(any(test, feature = "test-support"))]
-            drop(feature_trace);
             #[cfg(any(test, feature = "test-support"))]
             drop(trace);
             #[cfg(any(test, debug_assertions, feature = "test-support"))]
             drop(_owner);
-            super::rust_placement_root_routes::publish(
-                &tx, &snapshot, placement_incarnation, &cancellation,
-            )?;
+            // A fenced candidate defers the feature certificate and route
+            // marker that root routes read, so it publishes root routes in
+            // the staged final publication below instead (#15966).
+            if candidate_owner.is_none() {
+                match super::rust_placement_root_routes::publish(
+                    &tx, &snapshot, placement_incarnation, &cancellation, &retention,
+                )? {
+                    super::rust_placement_root_routes::RootRoutePublication::Settled => {}
+                    super::rust_placement_root_routes::RootRoutePublication::Cancelled => {
+                        report.cancelled = true;
+                        return Ok(ControlFlow::Continue(report));
+                    }
+                }
+            }
             if cancellation.is_cancelled() {
                 report.cancelled = true;
-                return Ok(report);
+                return Ok(ControlFlow::Continue(report));
             }
             tx.commit()?;
+            if let Some(owner) = candidate_owner {
+                let publication_snapshot = snapshot.clone();
+                let publication_cancellation = cancellation.clone();
+                let publication_retention = retention.clone();
+                super::candidate_isolation::stage_final_publication(owner, move |tx| {
+                    active.require_current(tx, &publication_snapshot)?;
+                    {
+                        // Root-route publication opens its own sealed-family
+                        // owner, so this scope ends before it runs.
+                        let _publication_owner = super::sealed_families::Scope::new(
+                            tx,
+                            super::sealed_families::Owner::CrateTopology,
+                        );
+                        route_publication.advance(tx, &publication_snapshot, active)?;
+                        package_routes::finish_publication(
+                            tx,
+                            &publication_snapshot,
+                            route_inputs_complete,
+                        )?;
+                        // Same ordering as the direct publication above: the
+                        // certificate commits with the active attempt's clear.
+                        Self::record_manifest_binding_receipt(
+                            tx,
+                            &publication_snapshot,
+                            "detached",
+                            detached_certificate_complete,
+                            &detached_failures,
+                        )?;
+                        active.clear(tx, &publication_snapshot)?;
+                        super::rust_feature_projections::publish(
+                            tx,
+                            &publication_snapshot,
+                            &feature_input_digest,
+                            &staged_features,
+                        )?;
+                    }
+                    // A cancelled publication fails the candidate commit, so
+                    // the revision never installs without its root routes.
+                    // Cancellation can also arrive while publication withholds
+                    // coverage, so the token is checked after it settles too.
+                    match super::rust_placement_root_routes::publish(
+                        tx,
+                        &publication_snapshot,
+                        placement_incarnation,
+                        &publication_cancellation,
+                        &publication_retention,
+                    )? {
+                        super::rust_placement_root_routes::RootRoutePublication::Settled
+                            if !publication_cancellation.is_cancelled() =>
+                        {
+                            Ok(())
+                        }
+                        super::rust_placement_root_routes::RootRoutePublication::Settled
+                        | super::rust_placement_root_routes::RootRoutePublication::Cancelled => {
+                            Err(StoreError::cancelled(format!(
+                                "Rust root-route publication for {publication_snapshot:?} \
+                                 cancelled at candidate commit"
+                            )))
+                        }
+                    }
+                });
+            }
             retirements.record(&mut report);
             let _trace = super::unit_summaries::StatementCount::register(conn, &statements);
             super::unit_summaries::finish_report(conn, &snapshot, language.as_ref(), report)
+                .map(ControlFlow::Continue)
         })?;
+        let report = match report {
+            ControlFlow::Continue(report) => report,
+            ControlFlow::Break(report) => return Ok(ControlFlow::Break(report)),
+        };
         if report.cancelled {
             return Ok(ControlFlow::Continue(report));
         }
@@ -6349,12 +8366,14 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn publish_rust_summary_barrier(
         &self,
         snapshot: &WorkspaceSnapshotId,
         mut state: super::unit_summaries::UnitSummaryPassState,
         outputs: Vec<(super::rust_unit_summaries::SummarySelection, S1WaveOutcome)>,
         pending: Vec<CrateKey>,
+        prior_summaries: BTreeMap<CrateKey, Option<i64>>,
         publication_language: SummaryLanguage,
         cancellation: crate::CancellationToken,
     ) -> Result<SummaryBarrier> {
@@ -6381,7 +8400,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             // topology key, so coordinate-only output changes stop here.
             let topologies: Vec<i64> = outputs
                 .iter()
-                .map(|(selection, _)| selection.topology_id)
+                .map(|(selection, _)| selection.pass_unit_id.0)
                 .collect();
             let mut previous = Vec::with_capacity(outputs.len());
             let mut owners = BTreeSet::new();
@@ -6401,22 +8420,24 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             // Attested hits whose summary lost its receipt, by attested summary.
             let mut backfills = BTreeMap::new();
             let mut wave_topology_reads = HashMap::new();
+            let mut produced_witness = HashMap::new();
             let mut all_topologies = Vec::with_capacity(outputs.len());
             let mut selections = Vec::with_capacity(outputs.len());
-            for (selection, outcome) in outputs {
+            for (mut selection, outcome) in outputs {
                 use super::unit_summaries::RustTopologyWitness;
                 let unit = selection.key;
-                all_topologies.push(selection.topology_id);
-                selections.push(selection);
+                all_topologies.push(selection.pass_unit_id.0);
                 let reads = match outcome {
                     S1WaveOutcome::Attested(hit) => {
                         if hit.receipt_absent {
                             backfills.insert(unit, hit.interior.summary_id);
                         }
+                        selection.content_witness = Some(hit.content.0);
                         attestations.insert(unit, hit.interior);
                         RustTopologyWitness::S1Verified(hit.reads)
                     }
-                    S1WaveOutcome::Refused(reason, reads) => {
+                    S1WaveOutcome::Refused(reason, witness, reads) => {
+                        produced_witness.insert(unit, witness);
                         crate::profiling::note_with(|| {
                             format!("rust_crates.s1_reuse_refused unit={unit:?} reason={reason:?}")
                         });
@@ -6426,22 +8447,15 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                         }
                         RustTopologyWitness::Produced(reads)
                     }
-                    S1WaveOutcome::VerifiedLegacyTopology(reads) => {
-                        crate::profiling::note_with(|| {
-                            format!("rust_crates.s1_legacy_topology_verified unit={unit:?}")
-                        });
-                        #[cfg(any(test, feature = "test-support"))]
-                        if let Some(budget) = &state.witness_budget {
-                            budget
-                                .rust_s1_events
-                                .lock()
-                                .unwrap()
-                                .push(S1Event::LegacyTopologyVerified(unit));
-                        }
-                        RustTopologyWitness::S1Verified(reads)
+                    S1WaveOutcome::StagedExport(witness, reads) => {
+                        produced_witness.insert(unit, witness);
+                        RustTopologyWitness::Produced(reads)
                     }
-                    S1WaveOutcome::StagedExport(reads) => RustTopologyWitness::Produced(reads),
                 };
+                if let Some(witness) = produced_witness.remove(&unit) {
+                    selection.content_witness = Some(witness);
+                }
+                selections.push(selection);
                 match &reads {
                     RustTopologyWitness::Produced(_) => {
                         state.report.rust_produced_owners.insert(unit);
@@ -6469,12 +8483,15 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 return Ok(SummaryBarrier {
                     state,
                     moved: Vec::new(),
+                    summary_ids: BTreeMap::new(),
+                    live_summary_ids: BTreeMap::new(),
                     fresh_carried: None,
                 });
             }
             // Attach the existing topology for attested units. Let the single
             // shared lookup decide whether they need ordinary invalidation.
             let attached = super::rust_unit_summaries::attach_selections(conn, &selections)?;
+            let output_keys = attached.iter().map(|&(_, key)| key).collect::<Vec<_>>();
             let units = attached.iter().map(|&(id, _)| id).collect::<Vec<_>>();
             let scheduled = attached.iter()
                 .filter_map(|&(id, key)| (!attestations.contains_key(&key)).then_some(id))
@@ -6484,10 +8501,26 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 .query_row([], |row| row.get(0))?;
             state.invalidate_scheduled_units(conn, &scheduled)?;
             super::rust_unit_summaries::note_attempted(conn, &units)?;
-            for (id, key) in attached {
+            let mut unadmitted = BTreeSet::new();
+            for &(id, key) in &attached {
                 if cancellation.is_cancelled() {
                     state.report.cancelled = true;
                     break;
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                if take_forced_summary_failure(&key) {
+                    // A real failed turn: the topology published, but no
+                    // summary version opens at this revision. The settlement
+                    // closes the unit's older version when the pass ends.
+                    state.report.failed.push((
+                        format!(
+                            "rust unit {}",
+                            brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&key)
+                        ),
+                        "fixture forced summary failure".to_owned(),
+                    ));
+                    unadmitted.insert(key);
+                    continue;
                 }
                 if let Some(reads) = wave_topology_reads.remove(&key) {
                     assert!(
@@ -6496,12 +8529,28 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     );
                 }
                 if let Some(hit) = attestations.remove(&key) {
-                    let failures = state.report.failed.len();
-                    state.publish_attested_s1(
-                        conn, &snapshot, language, &cancellation, &statements, id, hit,
+                    super::rust_unit_summaries::stage_exact_carried(
+                        conn, &snapshot, id, Some(hit.summary_id), hit.source_frontier,
                     )?;
+                    let failures = state.report.failed.len();
+                    let publication = state.publish_attested_s1(
+                        conn, &snapshot, language, &cancellation, &statements, id, hit,
+                    );
+                    match publication {
+                        Ok(()) => {}
+                        Err(error) if error.is_cancelled() => {
+                            state.report.cancelled = true;
+                            break;
+                        }
+                        Err(error) => return Err(error),
+                    }
                     if state.needs_topology.contains(&key) {
                         state.s1_replay_refusals.insert(key);
+                    }
+                    if state.needs_topology.contains(&key)
+                        || state.report.failed.len() != failures
+                    {
+                        unadmitted.insert(key);
                     }
                     if let Some(attested) = backfills.remove(&key) {
                         let accepted = !state.needs_topology.contains(&key)
@@ -6531,9 +8580,23 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                         });
                     }
                 } else {
-                    state.publish_scheduled_unit(
+                    let failures = state.report.failed.len();
+                    let publication = state.publish_scheduled_unit(
                         conn, &snapshot, language, &cancellation, &statements, id,
-                    )?;
+                    );
+                    match publication {
+                        Ok(()) => {}
+                        Err(error) if error.is_cancelled() => {
+                            state.report.cancelled = true;
+                            break;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    if state.needs_topology.contains(&key)
+                        || state.report.failed.len() != failures
+                    {
+                        unadmitted.insert(key);
+                    }
                 }
                 if state.report.cancelled {
                     break;
@@ -6543,6 +8606,8 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 return Ok(SummaryBarrier {
                     state,
                     moved: Vec::new(),
+                    summary_ids: BTreeMap::new(),
+                    live_summary_ids: BTreeMap::new(),
                     fresh_carried: None,
                 });
             }
@@ -6553,6 +8618,43 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 &mut state.report,
                 state.fence,
             )?;
+            let mut summary_ids = admitted_summary_ids(
+                conn,
+                &snapshot,
+                language,
+                state
+                    .producer_epoch
+                    .as_deref()
+                    .expect("a prepared Rust owner has a producer epoch"),
+                &output_keys,
+                &unadmitted,
+            )?;
+            // This connection owns the family barrier's exact-publication
+            // rows. Refresh every settled output before comparing provider
+            // families; the separate scheduler connection is refreshed after
+            // this barrier returns. An unavailable output clears its slot.
+            for &(unit_id, key) in &attached {
+                let summary = summary_ids
+                    .get_mut(&key)
+                    .expect("each attached output has a publication slot");
+                if let Some(slot) = *summary {
+                    if !super::rust_unit_summaries::stage_exact_carried(
+                        conn, &snapshot, unit_id, Some(slot.summary_id), None,
+                    )? {
+                        *summary = None;
+                    }
+                } else {
+                    super::rust_unit_summaries::stage_exact_carried(
+                        conn, &snapshot, unit_id, None, None,
+                    )?;
+                }
+                if summary.is_none() {
+                    // Deferrals and dependency waits retain their prior identity;
+                    // a completed absent handoff withdraws it.
+                    conn.prepare_cached("UPDATE temp.unit_summary_order SET publication_available=0, published_summary_id=CASE WHEN ?2 OR EXISTS(SELECT 1 FROM temp.rust_unit_summary_units WHERE unit_id=?1 AND (pending=1 OR attempted=0)) THEN published_summary_id ELSE NULL END WHERE unit_id=?1")?
+                        .execute(params![unit_id, state.needs_topology.contains(&key)])?;
+                }
+            }
             let mut moved = Vec::new();
             for (key, previous) in previous {
                 match super::unit_summaries::interface_cutoff(
@@ -6573,6 +8675,23 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     }
                 }
             }
+            // A unit that was unavailable and is now admitted must reach its
+            // dependents even when its interface digest did not change: those
+            // dependents recorded an unavailable provider, not that interface.
+            let mut moved_positions = HashMap::new();
+            for (position, (key, _)) in moved.iter().enumerate() {
+                moved_positions.entry(*key).or_insert(position);
+            }
+            for (key, prior) in prior_summaries {
+                if summary_availability_moved(prior, summary_ids.get(&key).copied().flatten().map(|slot| slot.summary_id)) {
+                    if let Some(&position) = moved_positions.get(&key) {
+                        moved[position].1 = "summary_available_dependent";
+                    } else {
+                        moved_positions.insert(key, moved.len());
+                        moved.push((key, "summary_available_dependent"));
+                    }
+                }
+            }
             let moved_keys = moved.iter().map(|(key, _)| *key).collect::<Vec<_>>();
             super::rust_unit_summaries::nominate_missing_consumed_readers(
                 conn,
@@ -6590,6 +8709,8 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 return Ok(SummaryBarrier {
                     state,
                     moved: Vec::new(),
+                    summary_ids: BTreeMap::new(),
+                    live_summary_ids: BTreeMap::new(),
                     fresh_carried: None,
                 });
             }
@@ -6687,6 +8808,8 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     return Ok(SummaryBarrier {
                         state,
                         moved: Vec::new(),
+                        summary_ids: BTreeMap::new(),
+                        live_summary_ids: BTreeMap::new(),
                         fresh_carried: None,
                     });
                 }
@@ -6721,7 +8844,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     .collect();
                 if !super::row_batch::insert_typed_rows(
                     conn,
-                    "INSERT OR IGNORE INTO temp.rust_unit_summary_family_certificates(provider_unit,old_digest,topology_id) VALUES",
+                    "INSERT OR IGNORE INTO temp.rust_unit_summary_family_certificates(provider_unit,old_digest,summary_id) VALUES",
                     "(?,?,?)",
                     &rows,
                     &cancellation,
@@ -6731,6 +8854,8 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     return Ok(SummaryBarrier {
                     state,
                     moved: Vec::new(),
+                    summary_ids: BTreeMap::new(),
+                    live_summary_ids: BTreeMap::new(),
                     fresh_carried: None,
                 });
                 }
@@ -6825,6 +8950,8 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 return Ok(SummaryBarrier {
                     state,
                     moved: Vec::new(),
+                    summary_ids: BTreeMap::new(),
+                    live_summary_ids: BTreeMap::new(),
                     fresh_carried: None,
                 });
             }
@@ -6834,12 +8961,485 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 token: state.publication_token(),
                 _charge: charge,
             };
+            // `publish_ready_carried` can publish or replace a summary for a
+            // carried unit that is not a wave output. Its scheduler slot must
+            // move too, but only the live slot: output/prior accounting and
+            // retention reporting stay scoped to the wave outputs.
+            super::rust_unit_summaries::record_carried_delta(conn, &snapshot, language, &mut state)?;
+            let mut live_summary_ids = std::mem::take(&mut state.live_refreshes);
+            live_summary_ids.retain(|key, _| !summary_ids.contains_key(key));
             Ok(SummaryBarrier {
                 state,
                 moved,
+                summary_ids,
+                live_summary_ids,
                 fresh_carried: Some(certified),
             })
         })
+    }
+
+    /// Choose the detached crate roots among the seeded candidates, retire the
+    /// live detached crates that are no longer roots, and return the roots to
+    /// derive, in path order.
+    ///
+    /// A selected Rust file that no Cargo target places is a candidate. A
+    /// candidate is a detached root unless the module walk of another detached
+    /// root places it: rustc never builds a module file as a crate root while
+    /// another crate root places it, and a non-`mod.rs` module file read as a
+    /// root resolves its out-of-line children as siblings. The roots are the
+    /// well-founded solution of "a candidate is a root exactly when no other
+    /// root places it": a candidate that no root places is a root, and one that
+    /// a root places is not. Candidates that stay undecided place each other
+    /// in a cycle that no decided root breaks, as `#[path]` cycles do. They all
+    /// stay roots, so their files belong to more than one crate and answers
+    /// about them fail closed. The solution is unique, so it does not depend on
+    /// the order candidates are visited in, and it reads only the placements of
+    /// roots and of the candidates being decided.
+    ///
+    /// The full pass seeds every candidate. A scoped pass decides a closed
+    /// region and keeps every other decision. The region starts from the
+    /// seeds: created files, the previous placements of reached crates and of
+    /// detached crates that a reached Cargo crate absorbs, and recovered roots.
+    /// It takes in each live detached root that a region candidate's walk
+    /// places, with that root's placements. A live root outside the region
+    /// therefore has no placer in the region and keeps its decision; when it
+    /// places a region candidate, that root decides the candidate if no other
+    /// live root places it, and is undecided otherwise. A candidate outside the
+    /// region that is not a root is placed by a decided root outside the
+    /// region. The cost follows the region: one placement lookup, live rows
+    /// read by key, and one module walk or member read for each region
+    /// candidate, and none for unrelated detached crates. Derivation reuses
+    /// the candidate walks. Returns `None` when the request is cancelled.
+    #[allow(clippy::too_many_arguments)]
+    fn select_detached_roots(
+        &self,
+        schedule: &Connection,
+        source: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        paths: &[(String, String)],
+        seeds: Vec<String>,
+        target_map: &package_routes::TargetMap,
+        recipe_repairs: &mut BTreeMap<String, CrateKey>,
+        retired: &mut Vec<CrateKey>,
+        prepare_detached: &dyn Fn(&str) -> Result<PreparedCrate>,
+        module_walks: &ModuleWalkMemo,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<Option<Vec<String>>> {
+        // A detached root whose recorded walk inputs are unknown is decided
+        // and derived again: its old topology neither places files nor
+        // carries its root.
+        let repairing: HashSet<CrateKey> = recipe_repairs.values().copied().collect();
+        // Live rows are read by key, so the selection never visits the live
+        // crates that its region does not reach.
+        let live_reads = std::cell::Cell::new(0u64);
+        // A live crate's admitted summary, and whether this pass produced it.
+        let live = |key: &CrateKey| -> Result<Option<(Option<i64>, bool)>> {
+            live_reads.set(live_reads.get() + 1);
+            if repairing.contains(key) {
+                return Ok(None);
+            }
+            Ok(schedule
+                .prepare_cached(
+                    "SELECT live.summary_id, EXISTS(SELECT 1 FROM temp.rust_schedule_reached reached
+                       WHERE reached.crate_key=live.crate_key)
+                     FROM temp.rust_schedule_live live WHERE live.crate_key=?1",
+                )?
+                .query_row([key.as_slice()], |row| {
+                    Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, bool>(1)?))
+                })
+                .optional()?)
+        };
+        let members = |key: &CrateKey,
+                       summary: Option<i64>,
+                       produced: bool|
+         -> Result<Vec<String>> {
+            if let Some(summary) = summary {
+                return Ok(source
+                    .prepare_cached("SELECT DISTINCT rel_path FROM main.resolution_unit_summary_members WHERE summary_id=?1")?
+                    .query_map([summary], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?);
+            }
+            if !produced {
+                return Err(StoreError::stale_resolution(
+                    "carried Rust unit has no admitted summary",
+                ));
+            }
+            // An unavailable summary cannot prove that the staged walk has
+            // no placements. Rewalk the pass's structured target instead.
+            let unit_id: i64 = schedule
+                .prepare_cached(
+                    "SELECT unit_id FROM temp.rust_schedule_targets WHERE crate_key=?1",
+                )?
+                .query_row([key.as_slice()], |row| row.get(0))?;
+            let item = read_staged_crate(schedule, unit_id, false)?;
+            let atoms = brokk_bifrost_rust::selected_context::merge_rust_configuration_atoms(
+                &item.target.cfg_atoms,
+                &item.target.features,
+            );
+            let cfg = serde_json::to_string(&atoms).expect("cfg strings serialize");
+            let walk = if let Some(walk) = module_walks.0.get(key) {
+                BudgetedValue::Retained(walk)
+            } else {
+                source.execute_batch(derivation::source_declaration_scopes_schema_sql())?;
+                let walk =
+                    self.walk_crate_modules(source, stable_path(&item.target.root_path), &cfg)?;
+                module_walks.0.insert(*key, walk)
+            };
+            let counts =
+                active_placement_counts(&walk.rows, &walk.enum_claims, &walk.rejected_paths);
+            Ok(walk
+                .rows
+                .iter()
+                .filter(|row| row.frontier && row.placement_gap(&counts).is_none())
+                .map(|row| row.path.clone().expect("placed module has path"))
+                .collect())
+        };
+        // The placements of this pass's own products, the reached live crates,
+        // by path: (crate, detached, crate name). A detached crate's name is
+        // its root path.
+        let mut produced: HashMap<String, Vec<(CrateKey, bool, String)>> = HashMap::new();
+        let reached = schedule
+            .prepare_cached(
+                "SELECT live.crate_key, live.summary_id, target.target_kind, target.crate_name
+                 FROM temp.rust_schedule_reached reached
+                 JOIN temp.rust_schedule_live live USING(crate_key)
+                 LEFT JOIN temp.rust_schedule_targets target USING(crate_key)",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, CrateKey>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        live_reads.set(live_reads.get() + reached.len() as u64);
+        for (key, summary, kind, name) in reached {
+            if repairing.contains(&key) {
+                continue;
+            }
+            let (kind, name) = match (kind, name) {
+                (Some(kind), Some(name)) => (kind, name),
+                _ => source.prepare_cached("SELECT target_kind,crate_name FROM main.rust_resolution_unit_summary_contexts WHERE summary_id=?1")?
+                    .query_row([summary], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?,
+            };
+            for path in members(&key, summary, true)? {
+                produced
+                    .entry(path)
+                    .or_default()
+                    .push((key, kind == "detached", name.clone()));
+            }
+        }
+        // The live crates that place one path.
+        let placers = |path: &str| -> Result<Vec<(CrateKey, bool, String)>> {
+            let mut placing = produced.get(path).cloned().unwrap_or_default();
+            for row in source
+                .prepare_cached(SELECTED_UNITS_AT_PATH_SQL)?
+                .query_map(
+                    params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.get(),
+                        path,
+                        derivation_identity()
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, CrateKey>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )?
+            {
+                let (key, kind, name) = row?;
+                if live(&key)?.is_some_and(|(_, own)| !own) {
+                    placing.push((key, kind == "detached", name));
+                }
+            }
+            Ok(placing)
+        };
+        struct Candidate {
+            /// The files its walk places, including itself.
+            placements: BTreeSet<String>,
+            /// Its live detached crate, when it is a carried root.
+            carried: Option<CrateKey>,
+            /// The roots of the live detached crates, other than its own,
+            /// that place it.
+            placed_by: Vec<String>,
+            /// An uncertain Cargo claim prevents this detached root.
+            blocked: bool,
+        }
+        let mut candidates: BTreeMap<String, Candidate> = BTreeMap::new();
+        let mut blocked_roots = HashSet::new();
+        let mut visited = HashSet::new();
+        let mut work = seeds;
+        while let Some(path) = work.pop() {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            if !visited.insert(path.clone())
+                || target_map.suppresses_detached(Path::new(&path))
+                || paths
+                    .binary_search_by(|(selected, _)| selected.as_str().cmp(&path))
+                    .is_err()
+            {
+                // A deleted file has no topology to derive; retiring its old
+                // version is enough.
+                continue;
+            }
+            let own = detached_key(Path::new(&path));
+            let uncertain_cargo_claim: bool = source
+                .prepare_cached(DETACHED_UNCERTAIN_CARGO_CLAIM_SQL)?
+                .query_row(
+                    params![
+                        path,
+                        brokk_bifrost_rust::cargo_routes::rust_case_fold_key(&path)
+                    ],
+                    |row| row.get(0),
+                )?;
+            if uncertain_cargo_claim {
+                // A rejected Cargo walk row is not an absence of a claim.
+                // Decide its former members before retiring this root.
+                blocked_roots.insert(path.clone());
+            }
+            let placing = placers(&path)?;
+            if !uncertain_cargo_claim && placing.iter().any(|(_, detached, _)| !detached) {
+                // Cargo placement absorbs a root whose walk recipe is
+                // being repaired.
+                if let Some(key) = recipe_repairs.remove(&path) {
+                    retired.push(key);
+                }
+                continue;
+            }
+            let carried = live(&own)?;
+            let placed_by = placing
+                .into_iter()
+                .filter(|(key, _, _)| *key != own)
+                .map(|(_, _, name)| name)
+                .collect();
+            let placements: BTreeSet<String> = match carried {
+                // An unreached root's walk is unchanged. If it stops being a
+                // root, its placements are decided again.
+                Some((id, produced)) => {
+                    let placements = members(&own, id, produced)?;
+                    work.extend(placements.iter().cloned());
+                    placements.into_iter().collect()
+                }
+                None => {
+                    // A no-longer-carried root may have placed files that its
+                    // next walk no longer reaches, including when an unknown
+                    // Cargo claim prevents a new detached walk entirely.
+                    live_reads.set(live_reads.get() + 1);
+                    if let Some(previous) = schedule
+                        .prepare_cached(
+                            "SELECT summary_id FROM temp.rust_schedule_previous WHERE crate_key=?1 AND summary_id IS NOT NULL",
+                        )?
+                        .query_row([own.as_slice()], |row| row.get::<_, i64>(0))
+                        .optional()?
+                    {
+                        work.extend(members(&own, Some(previous), false)?);
+                    }
+                    if uncertain_cargo_claim {
+                        BTreeSet::new()
+                    } else {
+                        let item = prepare_detached(&path)?;
+                        let atoms =
+                            brokk_bifrost_rust::selected_context::merge_rust_configuration_atoms(
+                                &item.target.cfg_atoms,
+                                &item.target.features,
+                            );
+                        let cfg = serde_json::to_string(&atoms).expect("cfg strings serialize");
+                        let walk = {
+                            let _timing = crate::profiling::scope_with(|| {
+                                format!(
+                                    "rust_crates.module_walk name={} kind={}",
+                                    item.target.name,
+                                    target_kind(item.target.kind)
+                                )
+                            });
+                            // The walk reads this view for enum claims. This
+                            // connection has not prepared the derivation tables.
+                            source
+                                .execute_batch(derivation::source_declaration_scopes_schema_sql())?;
+                            self.walk_crate_modules(
+                                source,
+                                stable_path(&item.target.root_path),
+                                &cfg,
+                            )?
+                        };
+                        // Derivation reuses this walk when the candidate is a root.
+                        let walk = module_walks.0.insert(item.key, walk);
+                        // The members `derive_rust_crate` records for this walk.
+                        let counts = active_placement_counts(
+                            &walk.rows,
+                            &walk.enum_claims,
+                            &walk.rejected_paths,
+                        );
+                        let placements = walk
+                            .rows
+                            .iter()
+                            .filter(|row| row.frontier && row.placement_gap(&counts).is_none())
+                            .map(|row| row.path.clone().expect("placed module has path"))
+                            .collect::<BTreeSet<_>>();
+                        for placed in &placements {
+                            if *placed != path && live(&detached_key(Path::new(placed)))?.is_some()
+                            {
+                                work.push(placed.clone());
+                            }
+                        }
+                        placements
+                    }
+                }
+            };
+            candidates.insert(
+                path,
+                Candidate {
+                    placements,
+                    carried: carried.map(|_| own),
+                    placed_by,
+                    blocked: uncertain_cargo_claim,
+                },
+            );
+        }
+        // Candidates may have collected placers before the blocked root was
+        // visited. Its old placements must not decide any other candidate.
+        for candidate in candidates.values_mut() {
+            candidate
+                .placed_by
+                .retain(|root| !blocked_roots.contains(root));
+        }
+        // A live root outside the region is undecided exactly when another live
+        // root places it: no root places a decided root.
+        let mut outside_undecided = HashMap::new();
+        for candidate in candidates.values() {
+            for root in &candidate.placed_by {
+                if !candidates.contains_key(root) && !outside_undecided.contains_key(root) {
+                    let key = detached_key(Path::new(root));
+                    let undecided = placers(root)?.iter().any(|(placer, detached, name)| {
+                        *detached && *placer != key && !blocked_roots.contains(name)
+                    });
+                    outside_undecided.insert(root.clone(), undecided);
+                }
+            }
+        }
+        // The region candidates each candidate places, and how many region
+        // candidates place each one.
+        let mut places: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut placers_left: HashMap<&str, usize> = HashMap::new();
+        for (root, candidate) in &candidates {
+            for placed in &candidate.placements {
+                if placed != root && candidates.contains_key(placed) {
+                    places
+                        .entry(root.as_str())
+                        .or_default()
+                        .push(placed.as_str());
+                    *placers_left.entry(placed.as_str()).or_default() += 1;
+                }
+            }
+        }
+        // `true` is a root, `false` is not; an absent entry is undecided.
+        let mut decided: HashMap<&str, bool> = HashMap::new();
+        let mut capped = HashSet::new();
+        for (path, candidate) in &candidates {
+            if candidate.blocked {
+                decided.insert(path.as_str(), false);
+            }
+            for root in candidate
+                .placed_by
+                .iter()
+                .filter(|root| !candidates.contains_key(*root))
+            {
+                if outside_undecided[root] {
+                    capped.insert(path.as_str());
+                } else {
+                    decided.insert(path.as_str(), false);
+                }
+            }
+        }
+        // A candidate that a root places is not a root; one whose region
+        // placers are all non-roots, and that no undecided outside root
+        // places, is a root. Each decision is queued once and visits the
+        // candidates it places once, so the cost follows the candidates and
+        // their placements, whatever order a placement chain has.
+        let mut queue: Vec<&str> = decided.keys().copied().collect();
+        for path in candidates.keys() {
+            let path = path.as_str();
+            if !decided.contains_key(path)
+                && !capped.contains(path)
+                && !placers_left.contains_key(path)
+            {
+                decided.insert(path, true);
+                queue.push(path);
+            }
+        }
+        while let Some(root) = queue.pop() {
+            let is_root = decided[root];
+            for &placed in places.get(root).map(Vec::as_slice).unwrap_or_default() {
+                if decided.contains_key(placed) {
+                    continue;
+                }
+                if is_root {
+                    decided.insert(placed, false);
+                    queue.push(placed);
+                    continue;
+                }
+                let left = placers_left
+                    .get_mut(placed)
+                    .expect("a placed candidate counts its placers");
+                *left -= 1;
+                if *left == 0 && !capped.contains(placed) {
+                    decided.insert(placed, true);
+                    queue.push(placed);
+                }
+            }
+        }
+        let mut derive = Vec::new();
+        for (path, candidate) in &candidates {
+            let root = decided.get(path.as_str()) != Some(&false);
+            // A carried root, or a root under recipe repair, that is no longer
+            // a root leaves the live set; the caller retires its staging.
+            let retire = match (root, candidate.carried) {
+                (true, None) => {
+                    derive.push(path.clone());
+                    None
+                }
+                (false, Some(key)) => Some(key),
+                (false, None) => recipe_repairs.get(path).copied(),
+                (true, Some(_)) => None,
+            };
+            if let Some(key) = retire {
+                schedule
+                    .prepare_cached("DELETE FROM temp.rust_schedule_live WHERE crate_key=?1")?
+                    .execute([key.as_slice()])?;
+                if candidate.blocked && recipe_repairs.remove(path).is_some() {
+                    retired.push(key);
+                }
+            }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        note_warm_path_stat(
+            snapshot.workspace_id.as_str(),
+            WARM_DETACHED_CANDIDATES,
+            candidates.len() as u64,
+        );
+        #[cfg(any(test, feature = "test-support"))]
+        note_warm_path_stat(
+            snapshot.workspace_id.as_str(),
+            WARM_DETACHED_LIVE_READS,
+            live_reads.get(),
+        );
+        crate::profiling::note_with(|| {
+            format!(
+                "rust_crates.reconcile.detached: {} candidates, derive={derive:?}, undecided={:?}",
+                candidates.len(),
+                candidates
+                    .keys()
+                    .filter(|path| !decided.contains_key(path.as_str()))
+                    .collect::<Vec<_>>()
+            )
+        });
+        Ok(Some(derive))
     }
 
     /// Run the module walk to a fixpoint over its item-position macro
@@ -6866,26 +9466,31 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         cfg: &str,
         mut observe: impl FnMut(&[WalkRow]),
     ) -> Result<PreparedModuleWalk> {
+        let _admitted_guard = ModuleWalkAdmittedGuard(conn);
         let mut decisions: Vec<ItemMacroDecision> = Vec::new();
+        let mut rejected_paths = BTreeMap::new();
         loop {
-            let admitted = serde_json::Value::Array(
-                decisions
-                    .iter()
-                    .map(|decision| {
-                        serde_json::json!([
-                            decision.blob_id,
-                            decision.invocation_occurrence_id,
-                            decision.decoration_cfg,
-                            decision.no_route
-                        ])
-                    })
-                    .collect(),
-            )
-            .to_string();
+            stage_module_walk_admitted(
+                conn,
+                decisions.iter().map(|decision| {
+                    (
+                        decision.blob_id,
+                        decision.invocation_occurrence_id,
+                        decision.decoration_cfg.as_str(),
+                    )
+                }),
+            )?;
             let mut grouper = WalkGrouper::default();
-            let mut statement = conn.prepare_cached(MODULE_WALK_SQL)?;
-            let mut walked = statement.query(params![root_path, cfg, admitted])?;
+            let mut statement = conn.prepare_cached(&MODULE_WALK_SQL)?;
+            let mut walked = statement.query(params![root_path, cfg])?;
+            let mut enum_claims = Vec::new();
             while let Some(row) = walked.next()? {
+                let claims: String = row.get(15)?;
+                enum_claims.extend(
+                    serde_json::from_str::<Vec<(String, i64, i64, String)>>(&claims).map_err(
+                        |error| StoreError::corrupt(format!("Rust enum walk claims: {error}")),
+                    )?,
+                );
                 grouper.push(row)?;
             }
             drop(walked);
@@ -6896,7 +9501,12 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             // left inactive, duplicated or undecided is not a member, so its
             // file neither inherits the mounting file's `macro_rules!` nor
             // offers its own invocations for decision.
-            let counts = active_placement_counts(&rows);
+            let counts = active_placement_counts(&rows, &enum_claims, &rejected_paths);
+            let newly_rejected =
+                newly_rejected_sources(&rows, &enum_claims, &rejected_paths, &counts);
+            // `counts` already marks every descendant of a newly rejected path
+            // and is read only as `count > 1`, so recounting after recording
+            // the rejections would answer every placement the same way.
             let mounted = rows
                 .iter()
                 .filter(|row| row.frontier && row.placement_gap(&counts).is_none());
@@ -6920,21 +9530,36 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     .collect(),
             )
             .to_string();
-            let decided = conn
-                .prepare_cached(ITEM_MACRO_DECISIONS_SQL)?
+            drop(counts);
+            rejected_paths.extend(newly_rejected);
+            let evaluated = conn
+                .prepare_cached(&ITEM_MACRO_DECISIONS_SQL)?
                 .query_map(params![mounts, members, cfg], |row| {
                     Ok(ItemMacroDecision {
                         blob_id: row.get(0)?,
                         invocation_occurrence_id: row.get(1)?,
                         decoration_cfg: row.get(2)?,
-                        no_route: row.get(3)?,
+                        kind: match row.get::<_, i64>(3)? {
+                            0 => ItemMacroDecisionKind::Passthrough,
+                            1 => ItemMacroDecisionKind::NoRoute,
+                            2 => ItemMacroDecisionKind::UnprovenActivation,
+                            other => unreachable!("invalid item macro decision kind {other}"),
+                        },
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            let (mut decided, unknown): (Vec<_>, Vec<_>) = evaluated
+                .into_iter()
+                .partition(|decision| decision.kind != ItemMacroDecisionKind::UnprovenActivation);
             if decided == decisions {
+                // Uncertainty does not change the module walk. Only the final
+                // pass's markers are needed by the inventory producer.
+                decided.extend(unknown);
                 return Ok(PreparedModuleWalk {
                     rows,
                     gates: decided,
+                    enum_claims,
+                    rejected_paths,
                     occurrences,
                 });
             }
@@ -6953,9 +9578,10 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         item: &PreparedCrate,
         selected_bindings: &S1SelectedBindings,
         selected_inputs: &declared_inputs::SelectedDeclarations<'_>,
-        topology: i64,
+        summary_id: i64,
         content: derivation::TopologyDigest,
         raw: CrateKey,
+        global_frontier: Option<i64>,
         budget: &super::cache_budget::StoreCacheBudget,
         cancellation: &crate::CancellationToken,
     ) -> Result<S1Lookup> {
@@ -6963,35 +9589,69 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled("Rust S1 lookup cancelled"));
         }
-        let frontier = conn
-            .prepare_cached(
+        let global_sql = "SELECT f.raw_input,s.summary_id,s.lookup_digest,f.publication_context,r.summary_id IS NULL
+             FROM rust_content_frontiers f
+             LEFT JOIN resolution_unit_summaries s ON s.summary_id=f.summary_id
+             LEFT JOIN rust_resolution_unit_summary_walk_receipts r ON r.summary_id=s.summary_id
+             WHERE f.frontier_id=?1 AND f.consumer_unit=?2 AND f.content_key=?3
+               AND f.summary_id=?4 AND f.attested=1 AND f.derivation_identity=?5 AND f.generation=?6";
+        let workspace_sql =
                 "SELECT f.raw_input,s.summary_id,s.lookup_digest,f.publication_context,r.summary_id IS NULL
              FROM rust_content_frontiers f
-             LEFT JOIN resolution_unit_summaries s ON s.summary_id=f.summary_id AND s.complete=1
+             LEFT JOIN resolution_unit_summaries s ON s.summary_id=f.summary_id
              LEFT JOIN rust_resolution_unit_summary_walk_receipts r ON r.summary_id=s.summary_id
              WHERE f.workspace_id=?1 AND f.generation=?2 AND f.consumer_unit=?3 AND f.content_key=?4
-               AND f.topology_id=?5 AND f.derivation_identity=?6",
-            )?
-            .query_row(
-                params![
-                    snapshot.workspace_id.as_str(),
-                    snapshot.generation.0,
-                    unit.as_slice(),
-                    content.as_slice(),
-                    topology,
-                    super::rust_frontier_evidence::producer_identity().as_slice()
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, CrateKey>(0)?,
-                        row.get::<_, Option<i64>>(1)?,
-                        row.get::<_, Option<CrateKey>>(2)?,
-                        row.get::<_, Option<CrateKey>>(3)?,
-                        row.get::<_, bool>(4)?,
-                    ))
-                },
-            )
-            .optional()?;
+               AND f.summary_id=?5 AND f.attested=1 AND f.derivation_identity=?6";
+        let mut statement = conn.prepare_cached(if global_frontier.is_some() {
+            global_sql
+        } else {
+            workspace_sql
+        })?;
+        let read_frontier = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, CrateKey>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<CrateKey>>(2)?,
+                row.get::<_, Option<CrateKey>>(3)?,
+                row.get::<_, bool>(4)?,
+            ))
+        };
+        let frontier = if let Some(frontier_id) = global_frontier {
+            match statement
+                .query_row(
+                    params![
+                        frontier_id,
+                        unit.as_slice(),
+                        content.as_slice(),
+                        summary_id,
+                        super::rust_frontier_evidence::producer_identity().as_slice(),
+                        snapshot.generation.0
+                    ],
+                    read_frontier,
+                )
+                .optional()
+            {
+                Ok(frontier) => frontier,
+                Err(error) if super::rust_frontier_evidence::is_candidate_column_error(&error) => {
+                    return Ok(S1Lookup::Refused(S1ReuseRefusal::CorruptGlobalEvidence));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            statement
+                .query_row(
+                    params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.0,
+                        unit.as_slice(),
+                        content.as_slice(),
+                        summary_id,
+                        super::rust_frontier_evidence::producer_identity().as_slice()
+                    ],
+                    read_frontier,
+                )
+                .optional()?
+        };
         let Some((recorded_raw, attested_id, attested_lookup, context, receipt_absent)) = frontier
         else {
             return Ok(S1Lookup::Refused(S1ReuseRefusal::MissingAttestation));
@@ -6999,10 +9659,15 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         if recorded_raw != raw {
             return Ok(S1Lookup::Miss);
         }
-        // The raw key admits the compatibility topology for comparison
-        // against the exact paths and blobs in the current walk.
+        // Compare the exact admitted summary's placements with the current
+        // walk. Missing witness inputs cannot certify a reuse hit.
         let declaration = selected_bindings.declaration(item.forced);
-        let placed = declared_inputs::topology_placed(conn, topology)?;
+        let Some(summary_id) = attested_id else {
+            return Ok(S1Lookup::Refused(S1ReuseRefusal::MissingAttestation));
+        };
+        let Some(placed) = declared_inputs::summary_placed(conn, snapshot, summary_id)? else {
+            return Ok(S1Lookup::Refused(S1ReuseRefusal::PlacedSourcesChanged));
+        };
         if declaration.placed != placed {
             crate::profiling::note_with(|| {
                 format!(
@@ -7012,18 +9677,68 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             });
             return Ok(S1Lookup::Refused(S1ReuseRefusal::PlacedSourcesChanged));
         }
-        let verified = derivation::verify_retained_frontier(
-            conn,
-            budget,
-            snapshot,
-            derivation::SelectedFrontier {
-                unit_key: unit,
-                content_key: content,
-            },
-            Some(&raw),
-            cancellation,
-            |key| derivation::admit_foreign_unit(conn, scheduled, key),
-        )?;
+        let selected = derivation::SelectedFrontier {
+            unit_key: unit,
+            content_key: content,
+        };
+        let acquired = if let Some(frontier_id) = global_frontier {
+            match super::rust_frontier_evidence::acquire_global(
+                conn,
+                budget,
+                snapshot,
+                selected,
+                &raw,
+                frontier_id,
+                cancellation,
+            )? {
+                super::rust_frontier_evidence::GlobalFrontierAcquisition::Acquired(candidate) => {
+                    Some(candidate)
+                }
+                super::rust_frontier_evidence::GlobalFrontierAcquisition::Missing => None,
+                super::rust_frontier_evidence::GlobalFrontierAcquisition::Corrupt => {
+                    return Ok(S1Lookup::Refused(S1ReuseRefusal::CorruptGlobalEvidence));
+                }
+            }
+        } else {
+            None
+        };
+        let verified = if global_frontier.is_some() {
+            if let Some(acquired) = &acquired {
+                let mut select = |key| derivation::admit_foreign_unit(conn, scheduled, key);
+                match derivation::verify_acquired_frontier_at(
+                    conn,
+                    budget,
+                    snapshot,
+                    acquired,
+                    Some(&raw),
+                    cancellation,
+                    derivation::FrontierSelection {
+                        identities: None,
+                        changes: None,
+                        publications_verified: false,
+                        read: &mut select,
+                    },
+                )? {
+                    Ok(verified) => Some(verified),
+                    Err(derivation::FrontierRefusal::CorruptGlobalEvidence) => {
+                        return Ok(S1Lookup::Refused(S1ReuseRefusal::CorruptGlobalEvidence));
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            derivation::verify_retained_frontier(
+                conn,
+                budget,
+                snapshot,
+                selected,
+                Some(&raw),
+                cancellation,
+                |key| derivation::admit_foreign_unit(conn, scheduled, key),
+            )?
+        };
         let Some(verified) = verified else {
             return Ok(S1Lookup::Refused(S1ReuseRefusal::UnverifiableFrontier));
         };
@@ -7033,7 +9748,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         let (Some(summary_id), Some(lookup), Some(legacy_context)) =
             (attested_id, attested_lookup, context)
         else {
-            return Ok(S1Lookup::VerifiedLegacyTopology(verified));
+            return Ok(S1Lookup::Refused(S1ReuseRefusal::MissingAttestation));
         };
         let mut declared_files = Vec::new();
         let Some(declared_reads) = declared_inputs::collect_selected_reads(
@@ -7044,38 +9759,62 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             selected_inputs,
             &stable_path(&item.target.configuration_directory),
             &mut declared_files,
+            None,
         )?
         else {
             // The ordinary summary turn can materialize a missing probe list.
-            return Ok(S1Lookup::VerifiedLegacyTopology(verified));
+            return Ok(S1Lookup::Refused(S1ReuseRefusal::MissingAttestation));
         };
         let mut check_read = conn.prepare_cached(
             "SELECT kind, digest FROM resolution_unit_summary_reads
              WHERE summary_id=?1 AND key_digest=?2",
         )?;
         for read in &declared_reads {
-            let matched = check_read
+            let matched = match check_read
                 .query_row(params![summary_id, read.key_digest.as_slice()], |row| {
                     Ok(row.get::<_, String>(0)? == read.kind
                         && row.get::<_, [u8; 32]>(1)? == read.digest)
                 })
-                .optional()?
-                .unwrap_or(false);
+                .optional()
+            {
+                Ok(matched) => matched.unwrap_or(false),
+                Err(error)
+                    if global_frontier.is_some()
+                        && super::rust_frontier_evidence::is_candidate_column_error(&error) =>
+                {
+                    return Ok(S1Lookup::Refused(S1ReuseRefusal::CorruptGlobalEvidence));
+                }
+                Err(error) => return Err(error.into()),
+            };
             if !matched {
-                return Ok(S1Lookup::VerifiedLegacyTopology(verified));
+                return Ok(S1Lookup::Refused(S1ReuseRefusal::MissingAttestation));
             }
         }
         declared_files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        if let Some(candidate) = &acquired
+            && !super::rust_frontier_evidence::validate_global_payload(
+                conn,
+                budget,
+                candidate,
+                cancellation,
+            )?
+        {
+            return Ok(S1Lookup::Refused(S1ReuseRefusal::CorruptGlobalEvidence));
+        }
+        let global_proof = global_frontier.zip(acquired);
         Ok(S1Lookup::Attested(AttestedS1Frontier {
             interior: S1InteriorIdentity {
                 summary_id,
+                source_frontier: global_frontier,
                 lookup,
                 legacy_context,
                 unit,
                 declared_reads,
                 declared_files,
             },
+            content: verified.content_key,
             reads: verified.reads,
+            global_proof,
             receipt_absent,
         }))
     }
@@ -7093,6 +9832,13 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         module_walks: &ModuleWalkMemo,
         non_rs_probe: Option<NonRsModuleProbe<'_>>,
     ) -> Result<SelectedS1Context> {
+        let _timing = crate::profiling::scope_with(|| {
+            format!(
+                "rust_inmem.prepare_selected_s1 name={} kind={}",
+                item.target.name,
+                target_kind(item.target.kind)
+            )
+        });
         let atoms = brokk_bifrost_rust::selected_context::merge_rust_configuration_atoms(
             &item.target.cfg_atoms,
             &item.target.features,
@@ -7121,7 +9867,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 walk_probes.insert(brokk_bifrost_rust::cargo_routes::rust_case_fold_key(path));
             }
         }
-        let counts = active_placement_counts(rows);
+        let counts = active_placement_counts(rows, &walk.enum_claims, &walk.rejected_paths);
         let mut modules = Vec::new();
         let mut gaps = Vec::new();
         for gap in &item.target.dropped_dev_dependencies {
@@ -7148,20 +9894,40 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 scope,
                 path,
                 placement,
+                mount_blob,
                 activation,
                 parent_path,
                 ..
             } = row;
             if let Some(kind) = row.placement_gap(&counts) {
+                // An include splices any item kind into its host module, not
+                // just a type binding owned by the parent. A cfg-unknown
+                // include therefore leaves the whole host open in every
+                // output namespace. Keep the flat module-level form without
+                // `$.activation`: a flat placement `unknown_activation` that
+                // carries an integer activation is a named route fact served
+                // by OPEN_ROUTE, whose subject is `module::name`, and an
+                // include has no declared name to put there (#16349).
+                let include_unknown = kind == "unknown_activation" && placement == "include";
+                if include_unknown {
+                    assert!(
+                        mount_blob.is_some(),
+                        "an included walk row has a mounting file: {module_path}"
+                    );
+                }
                 gaps.push(Gap {
                     kind,
                     subject: module_path.clone(),
                     inventory_owner_module: parent_path
                         .as_ref()
-                        .filter(|_| kind == "unknown_activation")
+                        .filter(|_| kind == "unknown_activation" && !include_unknown)
                         .cloned(),
-                    detail: if kind == "unknown_activation" {
+                    detail: if include_unknown {
+                        serde_json::json!({"subject_level": "module", "member_blob": mount_blob, "path": path})
+                    } else if kind == "unknown_activation" {
                         serde_json::json!({"subject_level": "binding", "namespace": "type", "path": path, "activation": activation})
+                    } else if kind == "duplicate_placement" {
+                        serde_json::json!({"namespace": "type", "path": path, "activation": activation})
                     } else {
                         serde_json::json!({"path": path, "activation": activation})
                     }.to_string(),
@@ -7179,6 +9945,26 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     rel_path: path.clone().expect("placed module has path"),
                     placement: placement.clone(),
                     parent_path: parent_path.clone(),
+                });
+            }
+        }
+        for (path, file) in walk
+            .enum_claims
+            .iter()
+            .map(|(path, _, _, file)| (path, file))
+            .chain(walk.rejected_paths.iter())
+        {
+            if counts.get(path.as_str()).copied().unwrap_or(0) > 1
+                && !gaps
+                    .iter()
+                    .any(|gap| gap.kind == "duplicate_placement" && gap.subject == *path)
+            {
+                gaps.push(Gap {
+                    kind: "duplicate_placement",
+                    subject: path.clone(),
+                    inventory_owner_module: None,
+                    detail: serde_json::json!({"namespace":"type","path":file,"activation":1})
+                        .to_string(),
                 });
             }
         }
@@ -7228,7 +10014,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         if !listing_complete {
             broad_partial_scope = broad_partial_scope.max(BroadPartialScope::Global);
         }
-        if rows.iter().any(|row| row.depth_capped) {
+        if rows.iter().any(|row| row.depth_capped || row.cycle) {
             broad_partial_scope = broad_partial_scope.max(BroadPartialScope::Global);
         }
         if !broad_target_complete || item.forced || item.inventory_error.is_some() {
@@ -7320,7 +10106,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         let broad_complete = broad_target_complete
             && listing_complete
             && published_facts
-            && rows.iter().all(|row| !row.depth_capped)
+            && rows.iter().all(|row| !row.depth_capped && !row.cycle)
             && !item.forced
             && item.inventory_error.is_none();
         let workspace_root_dir = match manifest_partial_scope {
@@ -7344,15 +10130,17 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         // published from it. The topology proof hashes both: a dependency read
         // while its summary was unpublished must not let the old proof be
         // reused once the summary is published again under the same topology.
-        let live_direct: Vec<(CrateKey, i64)> = item
+        let live_direct: Vec<(CrateKey, Option<i64>)> = item
             .dependencies
             .iter()
             .filter_map(|(_, _, key)| *key)
             .map(|key| {
                 conn.prepare_cached(LIVE_DIRECT_SELECTION_SQL)?
-                    .query_row([key.as_slice()], |row| row.get::<_, i64>(0))
+                    .query_row([key.as_slice()], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+                    })
                     .optional()
-                    .map(|topology| topology.map(|topology| (key, topology)))
+                    .map(|selection| selection.map(|(_, summary)| (key, summary)))
             })
             .filter_map(|selection| selection.transpose())
             .collect::<rusqlite::Result<_>>()?;
@@ -7361,11 +10149,13 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         } else {
             let requested: Vec<_> = live_direct
                 .iter()
-                .map(|(key, topology)| {
-                    serde_json::json!([
-                        brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(key),
-                        topology
-                    ])
+                .filter_map(|(key, summary)| {
+                    summary.map(|summary| {
+                        serde_json::json!([
+                            brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(key),
+                            summary
+                        ])
+                    })
                 })
                 .collect();
             conn.prepare_cached(derivation::PUBLISHED_SELECTIONS_SQL)?
@@ -7382,16 +10172,16 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 )?
                 .collect::<rusqlite::Result<_>>()?
         };
-        let live_direct: HashMap<CrateKey, i64> = live_direct.into_iter().collect();
+        let live_direct: HashMap<CrateKey, Option<i64>> = live_direct.into_iter().collect();
         let mut dependency_availability = Vec::with_capacity(item.dependencies.len());
         for (name, _, key) in &item.dependencies {
             let available = if let Some(key) = key {
                 // #11187: demanded canonical captures below key all foreign content.
                 // The legacy topology surface also includes function-local facts;
                 // hashing it here breaks scoped/full parity for interface-neutral edits.
-                if live_direct.contains_key(key) {
+                if let Some(summary) = live_direct.get(key) {
                     let hex = brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(key);
-                    Some(if published.contains(&hex) {
+                    Some(if summary.is_some() && published.contains(&hex) {
                         DirectDependencyAvailability::Published
                     } else {
                         DirectDependencyAvailability::Unpublished
@@ -7506,12 +10296,14 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
     fn derive_rust_crate(
         &self,
         item: &PreparedCrate,
+        pass_unit_id: PassUnitId,
         snapshots: &WorkspaceSnapshots,
         active: package_routes::ActiveAttempt,
         epoch: &str,
         schedule: Option<&Mutex<Connection>>,
         scheduled: &HashSet<CrateKey>,
         force_export: bool,
+        skip_corrupt_frontier: bool,
         naming: &brokk_bifrost_rust::crate_naming::RustSelectedCargoNaming,
         selected_inputs: &declared_inputs::SelectedDeclarations<'_>,
         broad_target_complete: bool,
@@ -7543,13 +10335,14 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                         brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(
                             &row.get::<_, [u8; 32]>(0)?
                         ),
-                        row.get::<_, i64>(1)?
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<i64>>(2)?
                     ]))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             conn.prepare_cached(
-                "INSERT INTO temp.rust_schedule_live
-                SELECT unhex(value->>0),value->>1 FROM json_each(?1)",
+                "INSERT INTO temp.rust_schedule_live(crate_key,unit_id,summary_id)
+                SELECT unhex(value->>0),value->>1,value->>2 FROM json_each(?1)",
             )?
             .execute([
                 serde_json::to_string(&visible).expect("visible topology selections serialize")
@@ -7566,6 +10359,10 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             "a crate is published only after its own derivation returns"
         );
         debug_assert_crate_functions(conn);
+        // The module walk reads `rust_source_declaration_scopes` for enum
+        // claims, and this connection has not necessarily prepared it. Create
+        // the views before the trace so the dense-edit work counters stay put.
+        conn.execute_batch(derivation::source_declaration_scopes_schema_sql())?;
         #[cfg(any(test, feature = "test-support"))]
         let trace = StatementTrace::with_memory(
             conn,
@@ -7583,6 +10380,13 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             module_walks,
             non_rs_probe,
         )?;
+        let frontier_timing = crate::profiling::scope_with(|| {
+            format!(
+                "rust_inmem.s1_frontier name={} kind={}",
+                item.target.name,
+                target_kind(item.target.kind)
+            )
+        });
         let raw_digest = context.legacy_raw_digest(conn, epoch, item)?;
         let current = conn
             .prepare_cached(super::rust_frontier_evidence::CURRENT_TOPOLOGY_SQL)?
@@ -7602,7 +10406,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 },
             )
             .optional()?;
-        let lookup = if let Some((topology_id, _, content_key)) = current.as_ref()
+        let lookup = if let Some((pass_unit_id, _, content_key)) = current.as_ref()
             && !force_export
         {
             Self::lookup_s1(
@@ -7612,20 +10416,92 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 item,
                 &context.selected,
                 selected_inputs,
-                *topology_id,
+                *pass_unit_id,
                 *content_key,
                 raw_digest,
+                None,
                 budget,
                 cancellation,
             )?
         } else {
             S1Lookup::Miss
         };
-        let forced_summary_products = require_summary_products
-            && matches!(
-                &lookup,
-                S1Lookup::Attested(_) | S1Lookup::VerifiedLegacyTopology(_)
-            );
+        // Discover up to 16 newest complete intact Rust summaries of this unit
+        // and at most 8 attested frontiers per summary (#17110). Both limits
+        // apply before filtering, so a long history cannot turn a miss into an
+        // unbounded scan. The two-layer content key is only a candidate
+        // locator: every nomination still passes lookup_s1's full attestation.
+        let mut global_current = None;
+        let lookup = if current.is_none() && !force_export && !require_summary_products {
+            let summaries = conn
+                .prepare_cached(SQL_RUST_GLOBAL_SUMMARY_CANDIDATES)?
+                .query_map(
+                    params![
+                        item.key.as_slice(),
+                        super::rust_unit_summaries::rust_unit_summary_derivation_identity()
+                            .as_slice()
+                    ],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut found = None;
+            let mut corrupt_payload = false;
+            for (summary, surface) in summaries {
+                if cancellation.is_cancelled() {
+                    return Err(StoreError::cancelled("Rust S1 lookup cancelled"));
+                }
+                if surface.len() != 32 {
+                    continue;
+                }
+                let frontiers = conn
+                    .prepare_cached(SQL_RUST_GLOBAL_SUMMARY_FRONTIERS)?
+                    .query_map(params![summary, item.key.as_slice()], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, derivation::TopologyDigest>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (frontier, topology, content) in frontiers {
+                    let candidate = Self::lookup_s1(
+                        conn,
+                        &snapshots["rust"],
+                        scheduled,
+                        item,
+                        &context.selected,
+                        selected_inputs,
+                        topology,
+                        content,
+                        raw_digest,
+                        Some(frontier),
+                        budget,
+                        cancellation,
+                    )?;
+                    if matches!(candidate, S1Lookup::Attested(_)) {
+                        global_current = Some((topology, surface, content));
+                        found = Some(candidate);
+                        break;
+                    }
+                    corrupt_payload |= matches!(
+                        candidate,
+                        S1Lookup::Refused(S1ReuseRefusal::CorruptGlobalEvidence)
+                    );
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            found.unwrap_or(if corrupt_payload {
+                S1Lookup::Refused(S1ReuseRefusal::CorruptGlobalEvidence)
+            } else {
+                lookup
+            })
+        } else {
+            lookup
+        };
+        let forced_summary_products =
+            require_summary_products && matches!(&lookup, S1Lookup::Attested(_));
         let lookup = if forced_summary_products {
             crate::profiling::note_with(|| {
                 format!(
@@ -7639,6 +10515,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         };
         let declared_state = context.selected.declared_walk(item.forced);
         let declared_probes = context.selected.declared_probes();
+        let declared_placed = context.selected.declaration(item.forced).placed;
         let SelectedS1Context {
             inputs:
                 S1SemanticInputs {
@@ -7673,23 +10550,31 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         // Every other attempt, and a hit whose summary lost its receipt, reads
         // its evidence on the pinned reader before export; a refusal only
         // stops it from sealing a new receipt.
+        drop(frontier_timing);
+        let walk_evidence_timing = crate::profiling::scope_with(|| {
+            format!(
+                "rust_inmem.walk_evidence name={} kind={}",
+                item.target.name,
+                target_kind(item.target.kind)
+            )
+        });
         let walk_evidence = match &lookup {
             S1Lookup::Attested(hit) if !hit.receipt_absent => None,
-            S1Lookup::Attested(_)
-            | S1Lookup::Miss
-            | S1Lookup::Refused(_)
-            | S1Lookup::VerifiedLegacyTopology(_) => Some(walk_evidence::walk_evidence(
-                conn,
-                item,
-                &walk,
-                &dependency_availability,
-                broad_target_complete,
-                &source_publication_reads,
-                selected_inputs,
-                listing_failures.as_deref(),
-                &naming_questions,
-            )?),
+            S1Lookup::Attested(_) | S1Lookup::Miss | S1Lookup::Refused(_) => {
+                Some(walk_evidence::walk_evidence(
+                    conn,
+                    item,
+                    &walk,
+                    &dependency_availability,
+                    broad_target_complete,
+                    &source_publication_reads,
+                    selected_inputs,
+                    listing_failures.as_deref(),
+                    &naming_questions,
+                )?)
+            }
         };
+        drop(walk_evidence_timing);
         let gate_decisions = &walk.gates;
         let prelude = if !root_placed || attributes.iter().any(|name| name == "no_core") {
             "none"
@@ -7699,52 +10584,59 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             "std"
         };
         let witness_cpu = crate::profiling::enabled().then(crate::profiling::thread_cpu_time);
-        // The enum scopes come from the crate-local census the exporter
-        // stages.
+        // Reuse needs a separate census; a fresh export already loaded it.
         let mut enum_census = None;
-        let (digest, derived, existing, outcome) = match lookup {
+        let mut lookup = lookup;
+        if matches!(lookup, S1Lookup::Attested(_))
+            && let Some(Ok(evidence)) = &walk_evidence
+        {
+            let _timing = crate::profiling::scope_with(|| {
+                format!(
+                    "rust_inmem.native_enum_scopes name={} kind={}",
+                    item.target.name,
+                    target_kind(item.target.kind)
+                )
+            });
+            enum_census = derivation::native_enum_scopes(
+                conn,
+                item,
+                &modules,
+                &gaps,
+                gate_decisions,
+                &snapshots["rust"],
+                self.retention_budget(),
+                cancellation,
+                evidence,
+            )?;
+            if enum_census.is_none() {
+                lookup = S1Lookup::Miss;
+                enum_census = Some(Err(
+                    super::rust_unit_summaries::walk_receipt::WalkEvidenceRefusal::MissingSurfaceMapping,
+                ));
+            }
+        }
+        let (digest, derived, mut outcome) = match lookup {
             S1Lookup::Attested(hit) => {
-                let (id, surface, content_key) =
-                    current.expect("an attested frontier has a selected owning topology");
-                // The restored receipt needs the exporter's enum census, which
-                // this hit stages alone, as the verified legacy turn does.
-                if let Some(Ok(evidence)) = &walk_evidence {
-                    derivation::prepare_tables(conn)?;
-                    derivation::stage_enum_census(conn, &modules, &cfg)?;
-                    enum_census = Some(walk_evidence::enum_scopes(conn, evidence)?);
-                }
+                let (_, _, content_key) = global_current
+                    .or(current.clone())
+                    .expect("an attested frontier has a selected owning summary");
                 crate::profiling::note_with(|| {
                     format!(
                         "rust_crates.cached_content_frontier crate={} reads={:?}",
                         item.target.name, hit.reads
                     )
                 });
-                (
-                    content_key,
-                    None,
-                    Some((id, surface)),
-                    S1WaveOutcome::Attested(hit),
-                )
-            }
-            S1Lookup::VerifiedLegacyTopology(verified) => {
-                let (id, surface, content_key) =
-                    current.expect("a verified legacy frontier has a selected owning topology");
-                // This turn writes a new summary without running the
-                // exporter, so it stages the exporter's census alone.
-                if let Some(Ok(evidence)) = &walk_evidence {
-                    derivation::prepare_tables(conn)?;
-                    derivation::stage_enum_census(conn, &modules, &cfg)?;
-                    enum_census = Some(walk_evidence::enum_scopes(conn, evidence)?);
-                }
-                (
-                    content_key,
-                    None,
-                    Some((id, surface)),
-                    S1WaveOutcome::VerifiedLegacyTopology(verified.reads),
-                )
+                (content_key, None, S1WaveOutcome::Attested(hit))
             }
             miss => {
-                let rows = derivation::derive_exports(
+                let receipt_evidence = if enum_census.is_none() {
+                    walk_evidence
+                        .as_ref()
+                        .and_then(|result| result.as_ref().ok())
+                } else {
+                    None
+                };
+                let rows = derivation::derive_exports_native(
                     conn,
                     item,
                     &modules,
@@ -7752,6 +10644,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     gate_decisions,
                     &cfg,
                     derivation::ExportDerivationContext {
+                        walk_evidence: receipt_evidence,
                         cancellation,
                         owner: self.retention_budget(),
                         request: budget.rust_verification.clone(),
@@ -7764,46 +10657,80 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                         derive_events: &budget.rust_derive_events,
                         #[cfg(any(test, feature = "test-support"))]
                         s1_events: &budget.rust_s1_events,
-                        seed_statements: &budget.rust_seed_statements,
                     },
                 )?;
-                if let Some(Ok(evidence)) = &walk_evidence {
-                    enum_census = Some(walk_evidence::enum_scopes(conn, evidence)?);
+                let (mut rows, verify_mismatch) = if derivation_verify::verify::sampled(
+                    &snapshots["rust"].workspace_id,
+                    &item.key,
+                ) {
+                    derivation_verify::verify::derive_verified(
+                        &derivation_verify::verify::FreshDerivation {
+                            store: self,
+                            walk_evidence: receipt_evidence,
+                            snapshots,
+                            item,
+                            modules: &modules,
+                            gaps: &gaps,
+                            gate_decisions,
+                            cfg: &cfg,
+                            scheduled,
+                            budget,
+                            cancellation,
+                        },
+                        conn,
+                        rows,
+                    )?
+                } else {
+                    (rows, derivation_verify::verify::VerifyDisposition::Equal)
+                };
+                if enum_census.is_none() {
+                    enum_census = rows.enum_census.take();
                 }
                 let digest = derivation::topology_content_key(
                     &raw_digest,
                     &rows.foreign_reads,
                     &rows.foreign_content,
                 );
-                let existing = if let Some((id, surface, content_key)) = &current
-                    && *content_key == digest
-                {
-                    Some((*id, surface.clone()))
-                } else {
-                    conn.prepare_cached(SQL_RUST_CRATE_TOPOLOGIES_9)?
-                        .query_row([digest.as_slice()], |row| {
-                            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-                        })
-                        .optional()?
-                };
+                // A sampled mismatch may only publish fresh rows when no
+                // complete summary already records this same content witness.
+                if verify_mismatch == derivation_verify::verify::VerifyDisposition::Mismatch {
+                    let already_published: bool = conn.prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM resolution_unit_summaries candidate
+                         INDEXED BY resolution_unit_summaries_unit
+                         JOIN resolution_unit_summary_reads publication ON publication.summary_id=candidate.summary_id
+                           AND publication.kind='context_publication' AND publication.digest=?2
+                         WHERE candidate.unit_key=?1 AND candidate.lang='rust'
+                           AND candidate.unit_kind='rust_crate' AND candidate.publication_state='complete')",
+                    )?.query_row(params![item.key.as_slice(), digest.as_slice()], |row| row.get(0))?;
+                    if already_published {
+                        return Err(StoreError::rust_derivation_verify_mismatch(format!(
+                            "VerifyMismatch: crate {} derived different rows for an existing content witness",
+                            item.target.name
+                        )));
+                    }
+                }
                 let reads = rows.foreign_reads.clone();
-                if let Some(start) = witness_cpu.filter(|_| existing.is_some()) {
+                if let Some(start) = witness_cpu.filter(|_| {
+                    current
+                        .as_ref()
+                        .is_some_and(|(_, _, content)| *content == digest)
+                }) {
                     let cpu = crate::profiling::thread_cpu_time() - start;
                     crate::profiling::note_with(|| {
                         format!(
-                            "rust_crates.cached_topology_witness crate={} topology={existing:?} cpu={cpu:?} reads={reads:?}",
+                            "rust_crates.cached_summary_witness crate={} cpu={cpu:?} reads={reads:?}",
                             item.target.name
                         )
                     });
                 }
                 let outcome = match miss {
-                    S1Lookup::Miss => S1WaveOutcome::StagedExport(reads),
-                    S1Lookup::Refused(reason) => S1WaveOutcome::Refused(reason, reads),
-                    S1Lookup::Attested(_) | S1Lookup::VerifiedLegacyTopology(_) => {
-                        unreachable!("verified publications are handled above")
+                    S1Lookup::Miss => S1WaveOutcome::StagedExport(digest.0, reads),
+                    S1Lookup::Refused(reason) => S1WaveOutcome::Refused(reason, digest.0, reads),
+                    S1Lookup::Attested(_) => {
+                        unreachable!("attested publications are handled above")
                     }
                 };
-                (digest, Some(rows), existing, outcome)
+                (digest, Some(rows), outcome)
             }
         };
         // The worker owns these rows. No worker TEMP table is read after cleanup.
@@ -7880,6 +10807,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             spool.append(
                 "discovery_gaps",
                 gaps.iter().map(|gap| {
+                    derivation::assert_gap_subject_level(gap.kind, &gap.detail);
                     Ok(vec![
                         scalar(gap.kind),
                         scalar(&gap.subject),
@@ -7931,6 +10859,9 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                         .unwrap_or(Value::Null),
                     manifest_bytes.map(Value::Blob).unwrap_or(Value::Null),
                     Value::Blob(public_surface_digest.to_vec()),
+                    Value::Integer(i64::from(item.target.extern_prelude_open)),
+                    scalar(broad_partial_scope.as_str()),
+                    scalar(&workspace_root_dir),
                 ])),
             )?;
             use super::unit_summaries::{
@@ -7945,7 +10876,8 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             // a Vec<UnitInputFile>. Only the (path, blob) keys are sorted and
             // deduplicated, and that backing is charged at allocator size from
             // allocation until the append ends.
-            let counts = active_placement_counts(&walk.rows);
+            let counts =
+                active_placement_counts(&walk.rows, &walk.enum_claims, &walk.rejected_paths);
             let is_inactive = |row: &&_| {
                 let row: &WalkRow = row;
                 row.path.is_some()
@@ -8043,26 +10975,20 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             }),
             "the outgoing Rust witness proof reaches publication charged"
         );
+        // The candidate's charged logical header crosses the handoff. SQLite
+        // row IDs are revalidated inside the destination write transaction.
+        let global_proof = match &mut outcome {
+            S1WaveOutcome::Attested(hit) => hit.global_proof.take(),
+            _ => None,
+        };
         #[cfg(any(test, feature = "test-support"))]
         drop(trace);
         drop(snapshot_tx);
         let reusable = dedicated.finish_read(baseline)?;
         let snapshot = snapshots["rust"].clone();
         let key = item.key;
-        let manifest_version = item.manifest_version;
-        let mut target = item.target.clone();
-        target.inventory_complete &= gaps.iter().all(|gap| {
-            matches!(
-                gap.kind,
-                "inactive_placement" | "external_dependency" | "dev_dependency_cycle_edge_dropped"
-            )
-        });
-        target.inventory_complete &= match derived.as_ref() {
-            Some(rows) => rows.inventory_complete(),
-            None => true,
-        };
-        let dependencies = item.dependencies.clone();
-        let epoch = epoch.to_string();
+        let target = item.target.clone();
+        let publication_epoch = epoch.to_string();
         // `None` stages nothing; `Some(None)` withdraws an earlier attempt's.
         let walk_evidence = walk_evidence.map(|evidence| match (evidence, enum_census) {
             (Ok(evidence), Some(Ok(scopes))) => Some((evidence, scopes)),
@@ -8081,7 +11007,11 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 super::workspace_inputs::projection_incarnation_tests::PublicationBoundary::Detached,
             );
         }
-        self.execute_selection_publication(move |conn| -> Result<DerivedCrate> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let (Some(path), Some((frontier_id, _))) = (&self.db_path, &global_proof) {
+            frontier_publication_test_hook::run(path, &key, *frontier_id);
+        }
+        let published = self.execute_selection_publication(move |conn| -> Result<std::result::Result<DerivedCrate, bool>> {
             #[cfg(any(test, feature = "test-support"))]
             crate::profiling::note_with(|| format!("rust_crates.topology_writer_job unit={key:?}"));
             let rows = &walk.rows;
@@ -8148,193 +11078,21 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     &publication_cancellation,
                 )?;
             }
-            let (topology_id, _surface) = if let Some((id, surface)) = existing {
-                if let Some(derived) = &derived {
-                    derived.repair_cascaded_children(&tx, id)?;
-                }
-                (id, surface.try_into().expect("schema checks digest length"))
-            } else {
-                tx.prepare_cached(SQL_RUST_CRATE_TOPOLOGIES_10)?
-                    .execute(params![
-                        digest.as_slice(),
-                        key.as_slice(),
-                        epoch,
-                        target_kind(target.kind),
-                        target.name,
-                        edition(target.edition),
-                        cfg,
-                        target.inventory_complete,
-                        prelude,
-                        broad_complete,
-                        target.extern_prelude_open,
-                        broad_partial_scope.as_str(),
-                        workspace_root_dir,
-                    ])?;
-                let id = tx.last_insert_rowid();
-                let mut probes = selected_path_probes(&walk_probes, &naming_probes);
-                loop {
-                    let batch = probes
-                        .by_ref()
-                        .take(64)
-                        .map(|key| (id, key))
-                        .collect::<Vec<_>>();
-                    if batch.is_empty() {
-                        break;
-                    }
-                    assert!(super::row_batch::insert_typed_rows(
-                        &tx,
-                        "INSERT INTO rust_crate_path_probes(topology_id,probe_key) VALUES",
-                        "(?, ?)",
-                        &batch,
-                        &crate::CancellationToken::default(),
-                    )?);
-                }
-                for (path, package, root) in naming_rows {
-                    tx.prepare_cached(INSERT_NAMING_SQL)?
-                        .execute(params![id, path, package, root])?;
-                }
-                let counts = active_placement_counts(rows);
-                for (row, duplicate_active) in inactive_placements(rows, &counts) {
-                    // Cargo rejects duplicate active module files. Keep each as a
-                    // possible broad member without changing selected gaps.
-                    tx.prepare_cached(INSERT_INACTIVE_PLACEMENT_SQL)?
-                        .execute(params![
-                            id,
-                            row.module_path,
-                            row.path,
-                            row.placement,
-                            row.mount_blob.unwrap_or(-1),
-                            row.mount_start.unwrap_or(-1),
-                            row.scope,
-                            row.blob,
-                            if duplicate_active { -1 } else { row.activation }
-                        ])?;
-                }
-                for member in &modules {
-                    if member.placement != "include" {
-                        tx.prepare_cached(INSERT_MODULE_SQL)?.execute(params![
-                            id,
-                            member.module_path,
-                            member.placement
-                        ])?;
-                    }
-                }
-                for member in modules {
-                    tx.prepare_cached(derivation::SQL_RUST_CRATE_MEMBER_IDENTITY)?
-                        .execute(params![id, member.module_path, member.blob_id])?;
-                    tx.prepare_cached(SQL_RUST_CRATE_MODULES_11)?
-                        .execute(params![
-                            id,
-                            member.module_path,
-                            member.blob_id,
-                            member.scope,
-                            member.rel_path,
-                            if member.placement == "include" {
-                                "include"
-                            } else {
-                                "declared"
-                            },
-                            member.parent_path
-                        ])?;
-                }
-                for (name, kind, dependency) in dependencies {
-                    tx.prepare_cached(SQL_RUST_CRATE_DEPENDENCIES_12)?
-                        .execute(params![
-                            id,
-                            name,
-                            if dependency.is_some() {
-                                "workspace"
-                            } else {
-                                "external"
-                            },
-                            dependency.map(|key| key.to_vec()),
-                            kind
-                        ])?;
-                }
-                for gap in gaps {
-                    derivation::assert_gap_subject_level(gap.kind, &gap.detail);
-                    tx.prepare_cached(SQL_RUST_CRATE_GAPS_13)?.execute(params![
-                        id,
-                        gap.kind,
-                        gap.subject,
-                        gap.detail
-                    ])?;
-                }
-                // Borrow, do not consume: the spool must outlive `tx`. Its
-                // cleanup waits for the staging ownership lock, and another
-                // process can hold that lock while it waits for this cache's
-                // write lock, so a spool dropped here would stall both passes.
-                // The captured `derived` drops after the closure body, once
-                // `tx` has committed or rolled back.
-                let surface = derived
-                    .as_ref()
-                    .expect("a new topology has derived rows")
-                    .publish(&tx, id)?;
-                tx.prepare_cached(SQL_RUST_CRATE_TOPOLOGIES_14)?
-                    .execute(params![surface.as_slice(), id])?;
-                (id, surface)
-            };
-            let open: Option<(i64, i64, Option<i64>)> = tx
-                .prepare_cached(SQL_RUST_CRATE_VERSIONS_15)?
-                .query_row(
-                    params![
-                        snapshot.workspace_id.as_str(),
-                        snapshot.generation.0,
-                        key.as_slice()
-                    ],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
-            // A manifest-only edit can preserve topology; keep its manifest link
-            // live for the route-question currentness check.
-            if open.map(|(topology, _, manifest)| (topology, manifest))
-                != Some((topology_id, manifest_version))
-            {
-                if let Some((_, opened, _)) = open {
-                    end_open_crate_version(&tx, &snapshot, key.as_slice(), opened)?;
-                }
-                tx.prepare_cached(SQL_RUST_CRATE_VERSIONS_17)?
-                    .execute(params![
-                        snapshot.workspace_id.as_str(),
-                        snapshot.generation.0,
-                        key.as_slice(),
-                        snapshot.revision,
-                        manifest_version,
-                        topology_id
-                    ])?;
-            }
             let foreign_reads = match &outcome {
                 S1WaveOutcome::Attested(hit) => &hit.reads,
-                S1WaveOutcome::StagedExport(reads)
-                | S1WaveOutcome::Refused(_, reads)
-                | S1WaveOutcome::VerifiedLegacyTopology(reads) => reads,
+                S1WaveOutcome::StagedExport(_, reads)
+                | S1WaveOutcome::Refused(_, _, reads) => reads,
             };
-            let frontier = if let Some(witnesses) = &foreign_content {
-                let evidence = super::cache_budget::RustFrontierEvidence {
-                    raw_input: raw_digest,
-                    content_key: digest,
-                    reads: foreign_reads,
-                    witnesses,
-                    identities: super::rust_frontier_evidence::publication_identities(
-                        &tx,
-                        &snapshot,
-                        foreign_reads,
-                        &publication_cache.owner,
-                    )?,
-                };
-                let persisted = super::rust_frontier_evidence::persist(
-                    &tx,
-                    &snapshot,
-                    key,
-                    topology_id,
-                    &evidence,
-                    &publication_cache,
-                    &publication_cancellation,
-                )?;
-                Some((evidence, persisted))
-            } else {
-                None
-            };
+            let corrupt_global_evidence = skip_corrupt_frontier || matches!(outcome,
+                S1WaveOutcome::Refused(S1ReuseRefusal::CorruptGlobalEvidence, _, _));
+            if corrupt_global_evidence {
+                // Damaged metadata can hide a damaged shared reader set. The
+                // exporter could derive the same key and deduplicate onto it.
+                // Publish the products, but withdraw this optional proof.
+                tx.prepare_cached("DELETE FROM rust_content_frontiers WHERE workspace_id=?1 AND generation=?2 AND consumer_unit=?3 AND content_key=?4")?
+                    .execute(params![snapshot.workspace_id.as_str(), snapshot.generation.0,
+                        key.as_slice(), digest.as_slice()])?;
+            }
             #[cfg(any(test, feature = "test-support"))]
             super::rust_unit_summaries::staged::note_temp_highwater(&tx)?;
             #[cfg(any(test, feature = "test-support"))]
@@ -8347,6 +11105,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 declared_state,
                 declared_probes,
             )?;
+            super::rust_unit_summaries::declared_inputs::stage_placed(&tx, &key, &declared_placed)?;
             if let Some(evidence) = &walk_evidence {
                 let backfill_for = match &outcome {
                     S1WaveOutcome::Attested(hit) => Some(hit.interior.summary_id),
@@ -8355,7 +11114,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 super::rust_unit_summaries::walk_receipt::stage_walk_evidence(
                     &tx,
                     &key,
-                    &epoch,
+                    &publication_epoch,
                     evidence
                         .as_ref()
                         .map(|(evidence, scopes)| (evidence, scopes.as_slice())),
@@ -8363,90 +11122,160 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     &publication_cancellation,
                 )?;
             }
-            super::rust_unit_summaries::declared_inputs::note_worker_reads(&tx, &snapshot, &key, topology_id)?;
+            super::rust_unit_summaries::declared_inputs::note_worker_reads(&tx, &snapshot, &key)?;
             tx.commit()?;
-            if let Some((evidence, persisted)) = frontier {
-                if !persisted {
-                    publication_cache.forget_rust_content_frontier(&snapshot, &key, &digest);
-                } else if let Err(cause) =
-                    publication_cache.remember_rust_content_frontier(&snapshot, key, evidence)
-                {
-                    crate::profiling::note_with(|| {
-                        format!("rust_crates.frontier_retention_refused cause={cause:?}")
-                    });
-                }
+            if global_proof.is_some() || corrupt_global_evidence {
+                // A previous workspace-local arena may describe an older
+                // retained frontier under this key; reload the copied one.
+                publication_cache.forget_rust_content_frontier(&snapshot, &key, &digest);
             }
-            drop(foreign_content_charge);
-            Ok(DerivedCrate {
+            if let Some(witnesses) = foreign_content.filter(|_| !corrupt_global_evidence) {
+                use brokk_bifrost_core::allocation_size::allocation_size;
+                use brokk_bifrost_core::retention_budget::AllocationCharge;
+                let reads = foreign_reads.to_vec();
+                let reads_charge = AllocationCharge::acquire_required(
+                    &publication_cache.owner,
+                    allocation_size(reads.capacity() * std::mem::size_of::<derivation::TopologyRead>()
+                        + 16 * (std::mem::size_of::<super::rust_unit_summaries::staged::PendingFrontier>() + 32)),
+                );
+                publication_cache.rust_staged_memory.stage_frontier(key,
+                    super::rust_unit_summaries::staged::PendingFrontier::Produced(super::rust_unit_summaries::staged::PendingProducedFrontier {
+                        raw_input: raw_digest,
+                        content_key: digest,
+                        reads,
+                        witnesses,
+                        _witness_charge: foreign_content_charge.expect("worker witness is charged"),
+                        _reads_charge: reads_charge,
+                    }));
+            }
+            if let Some((frontier_id, candidate)) = global_proof {
+                use brokk_bifrost_core::allocation_size::allocation_size;
+                use brokk_bifrost_core::retention_budget::AllocationCharge;
+                let reads = foreign_reads.to_vec();
+                let map_charge = AllocationCharge::acquire_required(&publication_cache.owner,
+                    allocation_size(reads.capacity() * std::mem::size_of::<derivation::TopologyRead>() + 16 * (std::mem::size_of::<super::rust_unit_summaries::staged::PendingFrontier>() + 32)));
+                publication_cache.rust_staged_memory.stage_frontier(key,
+                    super::rust_unit_summaries::staged::PendingFrontier::Global {
+                        raw_input: raw_digest, content_key: digest, frontier_id, reads, candidate, _map_charge: map_charge,
+                    });
+            }
+            Ok(Ok(DerivedCrate {
                 outcome,
                 key,
-                topology_id,
-            })
+                pass_unit_id,
+                content_witness: digest.0,
+            }))
         })
         .inspect(|_| {
             if let Some((dedicated, baseline)) = reusable {
                 request_connections.recycle(dedicated, baseline);
             }
-        })
+        })?;
+        match published {
+            Ok(published) => Ok(published),
+            Err(corrupt) => self.derive_rust_crate(
+                item,
+                pass_unit_id,
+                snapshots,
+                active,
+                epoch,
+                schedule,
+                scheduled,
+                true,
+                corrupt,
+                naming,
+                selected_inputs,
+                broad_target_complete,
+                manifest_partial_scope,
+                cancellation,
+                budget,
+                module_walks,
+                request_connections,
+                require_summary_products,
+                non_rs_probe,
+            ),
+        }
     }
 }
 
-/// This legacy selector names immutable capture authority by topology ID.
-/// The outward cutoff cannot certify unchanged private or absence captures.
+#[cfg(any(test, feature = "test-support"))]
+pub mod frontier_publication_test_hook {
+    use std::{
+        collections::HashMap,
+        path::{Path, PathBuf},
+        sync::{Mutex, OnceLock},
+    };
+    type Hook = ([u8; 32], Box<dyn FnOnce(i64) + Send>);
+    static HOOKS: OnceLock<Mutex<HashMap<PathBuf, Hook>>> = OnceLock::new();
+    pub struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOKS.get().unwrap().lock().unwrap().remove(&self.0);
+        }
+    }
+    pub fn arm(path: PathBuf, unit: [u8; 32], hook: impl FnOnce(i64) + Send + 'static) -> Guard {
+        assert!(
+            HOOKS
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap()
+                .insert(path.clone(), (unit, Box::new(hook)))
+                .is_none()
+        );
+        Guard(path)
+    }
+    pub(super) fn run(path: &Path, unit: &[u8; 32], id: i64) {
+        let hook = HOOKS.get().and_then(|hooks| {
+            let mut hooks = hooks.lock().unwrap();
+            if hooks
+                .get(path)
+                .is_some_and(|(expected, _)| expected == unit)
+            {
+                hooks.remove(path)
+            } else {
+                None
+            }
+        });
+        if let Some((_, hook)) = hook {
+            hook(id);
+        }
+    }
+}
+
+/// Compare content witnesses, not pass-local handles, when deciding which
+/// consumers need their capture authority rechecked.
 fn changed_s1_capture_authorities(conn: &Connection) -> Result<Vec<CrateKey>> {
     conn.prepare_cached(
         "INSERT INTO temp.rust_schedule_content_selections
-         SELECT crate_key,topology_id FROM temp.rust_schedule_outputs WHERE true
-         ON CONFLICT(crate_key) DO UPDATE SET topology_id=excluded.topology_id
-         WHERE topology_id<>excluded.topology_id RETURNING crate_key",
+         SELECT crate_key,content_witness FROM temp.rust_schedule_outputs WHERE true
+         ON CONFLICT(crate_key) DO UPDATE SET content_witness=excluded.content_witness
+         WHERE content_witness<>excluded.content_witness RETURNING crate_key",
     )?
     .query_map([], |row| row.get::<_, Vec<u8>>(0))?
     .map(|row| crate_key_from_row(row?))
     .collect()
 }
 
-/// End a crate's open version row at the revision a reconcile publishes.
-///
-/// A validity interval is closed at the revision that superseded it, so a row
-/// that opened at an earlier revision is closed at this one. A row that opened
-/// at this revision was not superseded: an earlier pass at the same revision
-/// wrote it, and this pass replaces it. That is what a derivation-version
-/// rotation on a warm store does, because an upgrade changes no file and so
-/// opens no revision. `[R, R)` is an empty interval the schema rejects, and the
-/// primary key ends in `valid_from`, so that row is withdrawn instead. A row
-/// that opened after this revision means the reconcile is publishing an older
-/// snapshot than the rows already describe; that is an error, not a row to
-/// write beside it.
-fn end_open_crate_version(
-    conn: &Connection,
-    snapshot: &WorkspaceSnapshotId,
-    key: &[u8],
-    opened: i64,
-) -> Result<()> {
-    let statement = match opened.cmp(&snapshot.revision) {
-        std::cmp::Ordering::Less => SQL_RUST_CRATE_VERSIONS_16,
-        std::cmp::Ordering::Equal => SQL_RUST_CRATE_VERSIONS_WITHDRAW,
-        std::cmp::Ordering::Greater => {
-            return Err(StoreError::new(format!(
-                "Rust crate reconcile at revision {} of workspace {} generation {} found crate {key:02x?} \
-                 open since the later revision {opened}",
-                snapshot.revision,
-                snapshot.workspace_id.as_str(),
-                snapshot.generation.0
-            )));
-        }
-    };
-    let changed = conn.prepare_cached(statement)?.execute(params![
-        snapshot.revision,
-        snapshot.workspace_id.as_str(),
-        snapshot.generation.0,
-        key
-    ])?;
-    assert_eq!(
-        changed, 1,
-        "crate {key:02x?} must have exactly one open version row"
-    );
-    Ok(())
+#[test]
+fn capture_authority_changes_follow_content_not_scheduler_handles() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TEMP TABLE rust_schedule_content_selections(crate_key BLOB PRIMARY KEY, content_witness BLOB NOT NULL) WITHOUT ROWID, STRICT;
+         CREATE TEMP TABLE rust_schedule_outputs(crate_key BLOB PRIMARY KEY, unit_id INTEGER NOT NULL, summary_id INTEGER, content_witness BLOB NOT NULL) WITHOUT ROWID, STRICT;
+         INSERT INTO rust_schedule_content_selections VALUES(zeroblob(32),zeroblob(32));
+         INSERT INTO rust_schedule_outputs VALUES(zeroblob(32),7,NULL,zeroblob(32));",
+    )
+    .unwrap();
+    assert!(changed_s1_capture_authorities(&conn).unwrap().is_empty());
+    conn.execute_batch("UPDATE rust_schedule_outputs SET unit_id=8;")
+        .unwrap();
+    assert!(changed_s1_capture_authorities(&conn).unwrap().is_empty());
+    conn.execute_batch(
+        "UPDATE rust_schedule_outputs SET content_witness=CAST(zeroblob(31)||X'01' AS BLOB);",
+    )
+    .unwrap();
+    assert_eq!(changed_s1_capture_authorities(&conn).unwrap(), [[0; 32]]);
+    assert!(changed_s1_capture_authorities(&conn).unwrap().is_empty());
 }
 
 /// A crate key as the schema guarantees it: exactly 32 bytes.
@@ -8461,26 +11290,55 @@ fn hash_cell(digest: &mut Sha256, value: &[u8]) {
     digest.update(value);
 }
 fn crate_key(target: &RustCrateTarget) -> CrateKey {
+    if target.kind == RustCallerTargetKind::Detached {
+        return detached_key(&target.root_path);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if legacy_crate_key_derivation() {
+        return legacy_crate_key_parts(
+            &target.manifest_path,
+            target_kind(target.kind),
+            &target.name,
+        );
+    }
     crate_key_parts(
         &target.manifest_path,
         target_kind(target.kind),
-        &target.name,
+        &target.target_name,
+        &target.root_path,
     )
 }
 fn detached_key(root: &Path) -> CrateKey {
-    crate_key_parts(
-        root,
+    let mut digest = Sha256::new();
+    let root = stable_path(root);
+    for value in [
+        root.as_str(),
         target_kind(RustCallerTargetKind::Detached),
-        &stable_path(root),
-    )
+        root.as_str(),
+    ] {
+        hash_cell(&mut digest, value.as_bytes());
+    }
+    digest.finalize().into()
 }
-fn crate_key_for_target(manifest: &Path, kind: RustCallerTargetKind, name: &str) -> CrateKey {
-    crate_key_parts(manifest, target_kind(kind), name)
-}
-fn crate_key_parts(manifest: &Path, kind: &str, name: &str) -> CrateKey {
+/// The unified crate key: the exact Cargo target name and the root path
+/// distinguish two targets of one package that Cargo accepts but whose crate
+/// names collide (`foo-bar` and `foo_bar`).
+fn crate_key_parts(manifest: &Path, kind: &str, target_name: &str, root_path: &Path) -> CrateKey {
     let mut digest = Sha256::new();
     let manifest = stable_path(manifest);
-    for value in [manifest.as_str(), kind, name] {
+    let root_path = stable_path(root_path);
+    for value in [manifest.as_str(), kind, target_name, root_path.as_str()] {
+        hash_cell(&mut digest, value.as_bytes());
+    }
+    digest.finalize().into()
+}
+/// The pre-#16761 key: manifest, kind and the normalized crate name. Kept only
+/// for a warm-store upgrade fixture that writes rows under the old recipe.
+#[cfg(any(test, feature = "test-support"))]
+fn legacy_crate_key_parts(manifest: &Path, kind: &str, crate_name: &str) -> CrateKey {
+    let mut digest = Sha256::new();
+    let manifest = stable_path(manifest);
+    for value in [manifest.as_str(), kind, crate_name] {
         hash_cell(&mut digest, value.as_bytes());
     }
     digest.finalize().into()
@@ -8514,10 +11372,7 @@ fn dependency_kind(kind: RustCargoDependencyKind) -> &'static str {
 }
 /// `base` joined with the relative `path`, normalizing `.` and `..`; `None`
 /// when the path is absolute or leaves the workspace.
-pub(in crate::analyzer::store::rust_crates) fn join_relative(
-    base: &str,
-    path: &str,
-) -> Option<String> {
+pub(in crate::analyzer::store) fn join_relative(base: &str, path: &str) -> Option<String> {
     let mut result = PathBuf::from(base);
     for part in Path::new(path).components() {
         match part {
@@ -8619,11 +11474,7 @@ fn detached_configuration_directory() -> PathBuf {
 
 /// The path key used by Rust topology rows.
 #[doc(hidden)]
-pub fn stable_path(path: &Path) -> String {
-    path.to_str()
-        .expect("workspace path is UTF-8")
-        .replace('\\', "/")
-}
+pub use brokk_bifrost_resolution::store_rust_go_types::stable_path;
 #[doc(hidden)]
 pub fn register_point_export_functions(conn: &Connection) -> Result<()> {
     register_functions(conn)?;
@@ -8656,6 +11507,7 @@ fn debug_assert_crate_functions(conn: &Connection) {
             ("cr_module_candidates", 4),
             ("cr_module_file_dir", 2),
             ("cr_cfg", 2),
+            ("cr_extern_prelude", 2),
             ("cr_authority_cfg", 2),
             ("cr_authority_namespace", 1),
             ("cr_lookup_digest", 2),
@@ -8679,6 +11531,29 @@ fn debug_assert_crate_functions(conn: &Connection) {
 
 pub(super) fn register_functions(conn: &Connection) -> Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("cr_extern_prelude", 2, flags, |context| {
+        use brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude;
+        let state = match context.get::<i64>(0)? {
+            0 => RustImplicitPrelude::Enabled,
+            1 => RustImplicitPrelude::Disabled,
+            2 => RustImplicitPrelude::Unknown,
+            value => {
+                return Err(rusqlite::Error::UserFunctionError(Box::new(
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid Rust implicit-prelude state {value}"),
+                    ),
+                )));
+            }
+        };
+        Ok(
+            match derivation::extern_prelude_availability(state, context.get::<bool>(1)?) {
+                RustImplicitPrelude::Enabled => 0,
+                RustImplicitPrelude::Disabled => 1,
+                RustImplicitPrelude::Unknown => 2,
+            },
+        )
+    })?;
     conn.create_scalar_function("cr_parent", 1, flags, |context| {
         let path: Option<String> = context.get(0)?;
         Ok(path.map(|path| stable_path(Path::new(&path).parent().unwrap_or(Path::new("")))))
@@ -8731,12 +11606,7 @@ pub(super) fn register_functions(conn: &Connection) -> Result<()> {
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
         let namespace =
             super::resolution_prepare::resolution_rows::namespace_from_code(context.get(0)?)
-                .map_err(|error| {
-                    rusqlite::Error::SqliteFailure(
-                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
-                        Some(error.to_string()),
-                    )
-                })?;
+                .map_err(corrupt_function_input)?;
         Ok(match namespace {
             ResolutionNamespace::Type | ResolutionNamespace::Macro => namespace.label(),
             _ => ResolutionNamespace::Value.label(),
@@ -8745,7 +11615,8 @@ pub(super) fn register_functions(conn: &Connection) -> Result<()> {
     conn.create_scalar_function("cr_authority_cfg", 2, flags, |context| {
         let encoded: String = context.get(0)?;
         let atoms: String = context.get(1)?;
-        let condition = super::resolution_prepare::rust_authority::decode_cfg(&encoded);
+        let condition = super::resolution_prepare::rust_authority::decode_cfg(&encoded)
+            .map_err(corrupt_function_input)?;
         let atoms = serde_json::from_str(&atoms)
             .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
         Ok(
@@ -8759,8 +11630,21 @@ pub(super) fn register_functions(conn: &Connection) -> Result<()> {
     conn.create_scalar_function("cr_cfg", 2, flags, |context| {
         let encoded: String = context.get(0)?;
         let atoms: String = context.get(1)?;
-        let condition =
-            decode_rust_cfg_condition(&encoded).expect("persisted cfg encoding is valid");
+        // The evaluator assumes a complete postfix program; checked here
+        // rather than in the shared text codec, whose other readers have
+        // their own fallbacks (#17386).
+        let condition = decode_rust_cfg_condition(&encoded)
+            .filter(|condition| match condition {
+                RustCfgCondition::Expression(program) => {
+                    RustCfgInstruction::is_complete_program(program)
+                }
+                _ => true,
+            })
+            .ok_or_else(|| {
+                corrupt_function_input(StoreError::corrupt(format!(
+                    "stored Rust cfg condition {encoded:?} is malformed"
+                )))
+            })?;
         let atoms = serde_json::from_str(&atoms)
             .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
         Ok(
@@ -8772,6 +11656,18 @@ pub(super) fn register_functions(conn: &Connection) -> Result<()> {
         )
     })?;
     Ok(())
+}
+
+/// A SQL function argument read from a persisted row that does not decode.
+/// SQLITE_CORRUPT makes the statement's error a `StoreError::corrupt`. The
+/// detail cannot travel with it: rusqlite reports a message through
+/// `sqlite3_result_error`, which resets the result code to SQLITE_ERROR.
+fn corrupt_function_input(error: StoreError) -> rusqlite::Error {
+    debug_assert!(error.is_corrupt(), "{error:?}");
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+        None,
+    )
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -8787,7 +11683,6 @@ impl StatementTrace {
         memory: Option<std::sync::Arc<super::rust_unit_summaries::staged::StagedMemory>>,
     ) -> Self {
         let subscription = (counter.is_some() || memory.is_some()).then(|| {
-            let path = conn.path().unwrap_or("").to_owned();
             brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
                 conn,
                 std::sync::Arc::new(move |sql| {
@@ -8797,7 +11692,6 @@ impl StatementTrace {
                     // to production reconciliation work.
                     if !sql.starts_with("/* debug-only */")
                         && !sql.starts_with(super::rust_unit_summaries::staged::owned::SQL_MARK)
-                        && !derivation::capture_equality::oracle_read_active()
                     {
                         if let Some(counter) = &counter {
                             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8805,13 +11699,40 @@ impl StatementTrace {
                         if let Some(memory) = &memory {
                             memory.note_pass_statement(sql);
                         }
-                        derivation::capture_equality::record_reconcile_statement(&path, sql);
                     }
                 }),
             )
         });
         Self {
             _subscription: subscription,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RosterFailure {
+    scope_path: String,
+    category: &'static str,
+}
+
+impl RosterFailure {
+    fn global(category: &'static str) -> Self {
+        Self {
+            scope_path: String::new(),
+            category,
+        }
+    }
+
+    fn manifest(path: &Path, category: &'static str) -> Self {
+        let directory = path.parent().unwrap_or_else(|| Path::new(""));
+        let scope_path = if directory.as_os_str().is_empty() {
+            String::new()
+        } else {
+            stable_path(directory)
+        };
+        Self {
+            scope_path,
+            category,
         }
     }
 }
@@ -8825,6 +11746,7 @@ enum CargoInventoryErrorCategory {
     #[cfg(any(test, feature = "test-support"))]
     LegacyNonManifestSyntax,
     ManifestSemantics,
+    WorkspaceManifestSemantics,
     MissingSource,
     Configuration,
     TargetInventory,
@@ -8945,10 +11867,14 @@ fn load_selected_cargo_inputs(
         let document = brokk_bifrost_rust::cargo_manifest::RustCargoManifestDocument::from_retained_source_classified(
             Oid::from_str(&oid)?, source.into_boxed_slice());
         let manifest = match document {
-            Ok(document) => {
-                RustSelectedManifestMount::from_document(PathBuf::from(&path), document)
-                    .map_err(|error| (CargoInventoryErrorCategory::ManifestSemantics, error))
-            }
+            Ok(document) => match document.validate_workspace_dependencies() {
+                Err(error) => Err((
+                    CargoInventoryErrorCategory::WorkspaceManifestSemantics,
+                    error,
+                )),
+                Ok(()) => RustSelectedManifestMount::from_document(PathBuf::from(&path), document)
+                    .map_err(|error| (CargoInventoryErrorCategory::ManifestSemantics, error)),
+            },
             Err(error) => {
                 let category = match &error {
                     brokk_bifrost_rust::cargo_manifest::RustCargoManifestError::Syntax(_) => {
@@ -9183,29 +12109,91 @@ pub(super) const SQL_WORKSPACE_FILE_CHANGES_BETWEEN: &str = "SELECT DISTINCT ver
      WHERE versions.workspace_id = ?1 AND versions.lang = 'rust' AND versions.generation = ?2
        AND ((versions.valid_from > ?3 AND versions.valid_from <= ?4)
          OR (versions.valid_until > ?3 AND versions.valid_until <= ?4))";
-pub(super) const SQL_RELINK_CRATE_MANIFESTS: &str =
-    "SELECT version.crate_key,version.valid_from,version.topology_id,current.file_version_id
-     FROM rust_crate_versions version
-     JOIN workspace_file_versions superseded ON superseded.file_version_id=version.manifest_file_version_id
-     JOIN workspace_file_versions current
+pub(super) const SQL_RELINK_SUMMARY_MANIFESTS: &str =
+    "SELECT version.unit_key,version.valid_from,version.summary_id,current.file_version_id
+     FROM resolution_unit_summary_versions version INDEXED BY resolution_unit_summary_versions_open
+     JOIN rust_resolution_unit_summary_versions attachment
+       USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
+     JOIN workspace_file_versions superseded ON superseded.file_version_id=attachment.manifest_file_version_id
+     JOIN workspace_file_versions current INDEXED BY idx_workspace_file_versions_snapshot_kind
        ON current.workspace_id=superseded.workspace_id AND current.lang=superseded.lang
       AND current.generation=superseded.generation AND current.input_kind=superseded.input_kind
-      AND current.rel_path=superseded.rel_path AND current.valid_from<=?3
+      AND current.rel_path=superseded.rel_path AND current.file_present=1 AND current.valid_from<=?3
       AND (current.valid_until IS NULL OR ?3<current.valid_until)
-     WHERE version.workspace_id=?1 AND version.generation=?2 AND version.lang='rust' AND version.valid_until IS NULL
+     WHERE version.workspace_id=?1 AND version.generation=?2 AND version.lang='rust'
+       AND version.profile_digest=zeroblob(32) AND version.valid_until IS NULL
        AND current.file_version_id<>superseded.file_version_id";
+
+pub(super) fn relink_summary_manifests(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<()> {
+    let bindings = conn
+        .prepare_cached(SQL_RELINK_SUMMARY_MANIFESTS)?
+        .query_map(
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.0,
+                snapshot.revision
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, [u8; 32]>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (key, opened, summary, manifest) in bindings {
+        relink_summary_manifest(conn, snapshot, &key, opened, summary, Some(manifest))?;
+    }
+    Ok(())
+}
+
+/// Rotate the generic interval together with its Rust attachment. Both rows
+/// refer to the same immutable summary and commit in the caller's transaction.
+pub(super) fn relink_summary_manifest(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    key: &CrateKey,
+    opened: i64,
+    summary: i64,
+    manifest: Option<i64>,
+) -> Result<()> {
+    let language = super::rust_unit_summaries::RustUnitSummaries;
+    let _owner =
+        super::sealed_families::Scope::new(conn, super::sealed_families::Owner::UnitSummary);
+    super::unit_summaries::end_open_version(conn, snapshot, &language, key, opened)?;
+    conn.prepare_cached("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
+        VALUES(?1,'rust',?2,?3,zeroblob(32),?4,?5)")?
+        .execute(params![snapshot.workspace_id.as_str(), snapshot.generation.0, key, snapshot.revision, summary])?;
+    conn.prepare_cached("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id,manifest_file_version_id)
+        VALUES(?1,'rust',?2,?3,zeroblob(32),?4,?5,?6)")?
+        .execute(params![snapshot.workspace_id.as_str(), snapshot.generation.0, key, snapshot.revision, summary, manifest])?;
+    Ok(())
+}
+
 pub(super) const SQL_ANALYSIS_EPOCHS_4: &str =
     "SELECT epoch FROM analysis_epochs WHERE lang = 'rust'";
-pub(super) const SQL_RUST_CRATE_MODULES_5: &str =
-    "SELECT rel_path FROM rust_crate_container_sources WHERE topology_id = ?1";
 // Selected topologies are scalar identities, not retained source data. The
 // previous carrier supplies unchanged units' claims; an absent projection falls
 // back to the same structured module rows used for changed units.
 const SQL_TARGET_MAP_CLAIMS: &str = "WITH live AS MATERIALIZED (
- SELECT topology.topology_id,topology.crate_key,topology.target_kind,topology.crate_name,topology.broad_complete,
-        json_extract(selected.value,'$[1]') AS carried
+ SELECT unhex(selected.value->>0) AS crate_key,selected.value->>1 AS pass_unit_id,
+        admitted.summary_id,context.target_kind,context.crate_name,context.broad_complete,
+        selected.value->>3 AS carried
  FROM json_each(?1) selected
- JOIN rust_crate_topologies topology ON topology.topology_id=json_extract(selected.value,'$[0]')
+ LEFT JOIN temp.selected_rust_roster_bindings roster
+   ON roster.unit_key=unhex(selected.value->>0) AND roster.eligible=1
+ LEFT JOIN temp.selected_rust_unit_summaries admitted
+   ON admitted.workspace_id=?2 AND admitted.generation=?3
+  AND admitted.unit_key=roster.unit_key
+  AND admitted.summary_id=selected.value->>2
+ LEFT JOIN temp.selected_rust_unverified_summaries unverified ON unverified.summary_id=admitted.summary_id
+ LEFT JOIN main.rust_resolution_unit_summary_contexts context
+   ON context.summary_id=admitted.summary_id AND unverified.summary_id IS NULL
 ), prior AS MATERIALIZED (
  SELECT claim.unit_key,claim.rel_path FROM rust_package_route_versions package
  JOIN rust_package_target_claims claim USING(route_set_id)
@@ -9219,26 +12207,201 @@ const SQL_TARGET_MAP_CLAIMS: &str = "WITH live AS MATERIALIZED (
  SELECT live.crate_key,live.target_kind,live.crate_name,prior.rel_path,live.broad_complete
  FROM live JOIN prior ON prior.unit_key=live.crate_key
  UNION ALL
- SELECT live.crate_key,live.target_kind,live.crate_name,source.rel_path,live.broad_complete
- FROM unprojected live LEFT JOIN rust_crate_container_sources source ON source.topology_id=live.topology_id
+ SELECT live.crate_key,live.target_kind,live.crate_name,member.rel_path,live.broad_complete
+ FROM unprojected live LEFT JOIN resolution_unit_summary_placements placement ON placement.summary_id=live.summary_id
+ LEFT JOIN resolution_unit_summary_members member USING(summary_id,member_ordinal)
  UNION ALL
- SELECT live.crate_key,live.target_kind,live.crate_name,NULL,live.broad_complete FROM live WHERE live.target_kind='detached'";
+ SELECT live.crate_key,live.target_kind,live.crate_name,NULL,live.broad_complete FROM live WHERE live.target_kind='detached'
+ UNION ALL
+ SELECT live.crate_key,'','',NULL,0 FROM live WHERE live.target_kind IS NULL";
 
 /// Exact selected publications restored into a scoped pass. The only retained
 /// scheduler data are the stable unit key and transitional producer locator;
 /// no legacy surface digest is read, compared or transported.
-pub(super) const SQL_RUST_CRATE_LIVE_TOPOLOGIES: &str = concat!(
-    "SELECT selected.unit_key,selected.topology_id,selected.summary_id FROM (",
-    super::rust_feature_projections::selected_summary_rows_sql!(),
-    ") selected WHERE selected.unit_key IN (SELECT unhex(value) FROM json_each(?5))"
+/// Up to 16 newest complete intact Rust summaries of one unit, for the global
+/// frontier candidate locator. A historical summary remains a candidate: the
+/// frontier it nominates still passes full barrier validation. Seeks the
+/// unit-key index, so a miss costs one bounded history scan.
+///
+/// No `(consumer_unit, content_key)` frontier index is needed: the frontiers
+/// are read through `rust_content_frontiers_summary(summary_id, consumer_unit, attested, frontier_id)` below. The
+/// existing `UNIQUE(workspace_id,generation,consumer_unit,content_key)`
+/// constraint only orders by content key, so it cannot bound "newest
+/// summaries"; the unit-key index is the one this plan needs.
+pub(super) const SQL_RUST_GLOBAL_SUMMARY_CANDIDATES: &str = concat!(
+    // Bound the indexed recency slice before any eligibility or intactness
+    // work: a long run of stale or damaged publications must not make a miss
+    // scan the unit's whole history.
+    "WITH recent AS MATERIALIZED (
+       SELECT summary_id FROM main.resolution_unit_summaries
+         INDEXED BY resolution_unit_summaries_unit
+       WHERE unit_key=?1 AND lang='rust' AND unit_kind='rust_crate'
+       ORDER BY summary_id DESC LIMIT 16)
+     SELECT candidate.summary_id,context.export_surface_digest
+     FROM recent
+     JOIN main.resolution_unit_summaries AS candidate ON candidate.summary_id=recent.summary_id
+     JOIN main.rust_resolution_unit_summary_contexts AS context
+       ON context.summary_id=candidate.summary_id
+     WHERE candidate.derivation_identity=?2
+       AND candidate.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')
+       AND context.export_surface_digest IS NOT NULL
+       AND ",
+    super::unit_summaries::summary_intact!(),
+    "
+     ORDER BY candidate.summary_id DESC"
 );
 
-// Own-worker staging still writes topology placements until M6c-1.
-const INSERT_INACTIVE_PLACEMENT_SQL: &str = "INSERT INTO rust_crate_inactive_placements(
- topology_id,module_path,rel_path,placement,mount_blob_id,mount_start_byte,scope_ordinal,blob_id,activation)
- VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
- ON CONFLICT(topology_id,module_path,rel_path,placement,mount_blob_id,mount_start_byte,scope_ordinal)
- DO UPDATE SET activation = CASE WHEN activation = -1 OR excluded.activation = -1 THEN -1 ELSE 0 END";
+/// Up to 8 newest attested frontiers of one candidate summary. The frontier's
+/// own topology and two-layer content key name the candidate; the summary id is
+/// the locator and nothing here proves reuse.
+pub(super) const SQL_RUST_GLOBAL_SUMMARY_FRONTIERS: &str = "WITH recent AS MATERIALIZED (
+       SELECT frontier_id,summary_id,content_key,publication_context
+       FROM main.rust_content_frontiers INDEXED BY rust_content_frontiers_summary
+       WHERE summary_id=?1 AND consumer_unit=?2 AND attested=1
+       ORDER BY frontier_id DESC LIMIT 8)
+     SELECT frontier_id,summary_id,content_key FROM recent
+     WHERE publication_context IS NOT NULL";
+
+// The route receipt, detached receipt and active-attempt clear commit together.
+// A completed partial pass may be scoped; a missing receipt or unfinished
+// attempt has no safe ownership boundary.
+fn previous_recovery_completed(conn: &Connection, snapshot: &WorkspaceSnapshotId) -> Result<bool> {
+    Ok(conn.prepare_cached("SELECT
+      (SELECT count(*)=2 FROM rust_unit_manifest_binding_receipts
+       WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3
+         AND roster IN ('cargo','detached') AND derivation_identity=?4)
+      AND EXISTS(SELECT 1 FROM rust_package_route_publications
+       WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3 AND derivation_identity=?4)
+      AND NOT EXISTS(SELECT 1 FROM rust_package_route_active_attempts
+       WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3)")?
+      .query_row(params![snapshot.workspace_id.as_str(),snapshot.generation.0,snapshot.revision,
+        derivation_identity()], |row| row.get(0))?)
+}
+
+#[cfg(test)]
+// Capture before the reconcile claims its active attempt or replaces a receipt.
+// Selection's cached roster bit validates bindings only; receipt completeness is
+// live and must be checked separately at the previous revision.
+fn previous_roster_receipts_certified(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<bool> {
+    Ok(conn.prepare_cached("SELECT count(*)=2 AND min(discovery_complete)=1
+      FROM rust_unit_manifest_binding_receipts WHERE workspace_id=?1 AND lang='rust'
+       AND generation=?2 AND revision=?3 AND roster IN ('cargo','detached') AND derivation_identity=?4")?
+        .query_row(params![snapshot.workspace_id.as_str(),snapshot.generation.0,snapshot.revision,
+            derivation_identity()], |row| row.get(0))?)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BROADENED_PATH_SEEDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn take_broadened_path_seed_count() -> usize {
+    BROADENED_PATH_SEEDS.with(|count| count.replace(0))
+}
+
+fn missing_summary_recovery_seeds(
+    paths: &[(String, String)],
+    missing: &[(CrateKey, Option<String>)],
+) -> Vec<String> {
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let unknown = missing.iter().any(|(_, manifest)| manifest.is_none());
+    let directories: BTreeSet<_> = missing
+        .iter()
+        .filter_map(|(_, manifest)| manifest.as_deref())
+        .filter_map(|manifest| Path::new(manifest).parent())
+        .collect();
+    let seeds: Vec<_> = paths
+        .iter()
+        .filter(|(path, _)| {
+            unknown
+                || Path::new(path)
+                    .ancestors()
+                    .any(|ancestor| directories.contains(ancestor))
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
+    #[cfg(any(test, feature = "test-support"))]
+    BROADENED_PATH_SEEDS.with(|count| count.set(count.get() + seeds.len()));
+    seeds
+}
+
+fn failure_scope_recovery_seeds(
+    paths: &[(String, String)],
+    scopes: &[Option<String>],
+) -> Vec<String> {
+    if scopes.is_empty() {
+        return Vec::new();
+    }
+    let global = scopes.iter().any(Option::is_none);
+    let directories: Vec<_> = scopes
+        .iter()
+        .flatten()
+        .map(|scope| brokk_bifrost_rust::cargo_routes::rust_case_fold_key(scope))
+        .collect();
+    let seeds: Vec<_> = paths
+        .iter()
+        .filter(|(path, _)| {
+            global || {
+                let folded = brokk_bifrost_rust::cargo_routes::rust_case_fold_key(path);
+                directories
+                    .iter()
+                    .any(|directory| Path::new(&folded).starts_with(directory))
+            }
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
+    #[cfg(any(test, feature = "test-support"))]
+    BROADENED_PATH_SEEDS.with(|count| count.set(count.get() + seeds.len()));
+    seeds
+}
+
+pub(super) const EXPECTED_RUST_SUMMARY_RETIREMENTS_SQL: &str = "SELECT version.unit_key,version.valid_from,version.summary_id
+ FROM main.resolution_unit_summary_versions version INDEXED BY resolution_unit_summary_versions_open
+ WHERE version.workspace_id=?1 AND version.lang='rust' AND version.generation=?2
+   AND version.profile_digest=zeroblob(32) AND version.valid_until IS NULL AND version.valid_from<=?3
+   AND NOT EXISTS(SELECT 1 FROM temp.unit_summary_order settled WHERE settled.unit_key=version.unit_key)";
+
+// A retained summary has one content witness even if several independently
+// captured frontiers name it. Disagreement or absence supplies no witness.
+const SQL_RETAINED_FRONTIER_WITNESS: &str = "SELECT frontier.frontier_id,frontier.content_key
+ FROM rust_content_frontiers frontier INDEXED BY rust_content_frontiers_summary
+ WHERE frontier.summary_id=?1 AND frontier.workspace_id=?2 AND frontier.generation=?3
+   AND frontier.consumer_unit=?4
+   AND NOT EXISTS (SELECT 1 FROM rust_content_frontiers other INDEXED BY rust_content_frontiers_summary
+     WHERE other.summary_id=?1 AND other.workspace_id=?2 AND other.generation=?3
+       AND other.consumer_unit=?4 AND other.content_key<>frontier.content_key)
+ LIMIT 1";
+
+pub(super) const SQL_RUST_CRATE_LIVE_TOPOLOGIES: &str = concat!(
+    "SELECT selected.unit_key,selected.summary_id,",
+    derivation::non_conflicted_active_attachment_sql!(
+        "selected.summary_id",
+        "selected.unit_key",
+        "?1",
+        "?2",
+        "(SELECT revision FROM temp.selected_workspace_revisions WHERE workspace_id=?1 AND lang='rust' AND generation=?2)"
+    ),
+    " AS non_conflicted FROM (",
+    super::rust_feature_projections::selected_summary_rows_sql!(),
+    ") selected JOIN temp.selected_rust_roster_bindings roster
+      ON roster.unit_key=selected.unit_key AND roster.eligible=1
+    JOIN temp.selected_rust_unit_summaries admitted
+      ON admitted.unit_key=selected.unit_key AND admitted.summary_id=selected.summary_id
+    JOIN main.resolution_unit_summary_reads publication
+      ON publication.summary_id=selected.summary_id AND publication.kind='context_publication'
+      WHERE NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries unverified
+        WHERE unverified.summary_id=selected.summary_id)
+        AND selected.unit_key IN (SELECT unhex(value) FROM json_each(?5))
+        AND (SELECT count(*) FROM main.resolution_unit_summary_reads read
+             WHERE read.summary_id=selected.summary_id AND read.kind='context_publication')=1"
+);
 
 #[cfg(test)]
 thread_local! { static SCOPE_PROBE_CPU_NS: std::cell::Cell<u128> = const { std::cell::Cell::new(0) }; static SCOPE_PROBE_WORK: std::cell::Cell<(usize,usize)> = const { std::cell::Cell::new((0,0)) }; }
@@ -9316,6 +12479,19 @@ pub(super) const SQL_RUST_SUMMARY_DIRECT_DEPENDENTS: &str = "SELECT DISTINCT ver
 pub(super) const SQL_RUST_PREPARED_DEPENDENTS: &str =
     "SELECT DISTINCT crate_key FROM temp.rust_schedule_dependencies WHERE dependency_key=?1";
 
+// A direct dependency is the consumer's record of the provider it observed.
+// Only an available read equal to the newly admitted interface can avoid
+// availability-only propagation.
+pub(super) const SQL_RUST_UNCHANGED_CONSUMED_PROVIDER: &str = "SELECT EXISTS(
+    SELECT 1 FROM resolution_unit_summary_dependencies consumed
+    JOIN resolution_unit_summaries current ON current.summary_id=?3
+    WHERE consumed.summary_id=?1 AND consumed.dependency_unit_key=?2
+      AND consumed.boundary='workspace'
+      AND consumed.consumed_interface_digest<>?4
+      AND current.unit_key=?2 AND current.publication_state='complete'
+      AND consumed.consumed_interface_digest=current.interface_digest
+)";
+
 pub(super) fn schedule_moved_dependents(
     source: &Connection,
     schedule: &Connection,
@@ -9347,7 +12523,39 @@ pub(super) fn schedule_moved_dependents(
     let mut insert = schedule.prepare_cached(
         "INSERT INTO temp.rust_schedule_next(crate_key,admission_reason) VALUES(?1,?2) ON CONFLICT DO NOTHING",
     )?;
+    let settled = if reason == "summary_available_dependent" {
+        schedule
+            .prepare_cached(
+                "SELECT live.summary_id FROM temp.rust_schedule_live live
+            LEFT JOIN temp.rust_schedule_targets target USING(crate_key)
+            WHERE live.crate_key=?1
+              AND COALESCE(target.pending,0)=0",
+            )?
+            .query_row([provider], |row| row.get::<_, Option<i64>>(0))
+            .optional()?
+            .flatten()
+    } else {
+        None
+    };
+    let mut owner_slot = schedule
+        .prepare_cached("SELECT summary_id FROM temp.rust_schedule_live WHERE crate_key=?1")?;
+    let mut unchanged = source.prepare_cached(SQL_RUST_UNCHANGED_CONSUMED_PROVIDER)?;
+    let unavailable = super::unit_summaries::unavailable_digest(provider);
     for owner in owners {
+        if let Some(provider_summary) = settled {
+            let owner_summary = owner_slot
+                .query_row([owner], |row| row.get::<_, Option<i64>>(0))
+                .optional()?
+                .flatten();
+            if let Some(owner_summary) = owner_summary
+                && unchanged.query_row(
+                    params![owner_summary, provider, provider_summary, unavailable],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                continue;
+            }
+        }
         insert.execute(params![owner, reason])?;
     }
     Ok(())
@@ -9424,18 +12632,80 @@ pub fn assert_rust_barrier_direct_edges_match_legacy(store: &AnalyzerStore) -> R
 const PREVIOUS_MEMBER_PATHS_SQL: &str =
     "SELECT DISTINCT rel_path FROM resolution_unit_summary_members WHERE summary_id=?1";
 
+// Candidate paths from a changed Cargo summary, including unresolved
+// placements and missing-file probes. They seed detached selection; the
+// per-path claim check decides whether each path is actually uncertain.
+pub(super) const CARGO_UNCERTAIN_CLAIM_PATHS_SQL: &str = "
+SELECT input.rel_path
+FROM rust_resolution_unit_summary_contexts context
+CROSS JOIN rust_resolution_unit_summary_inactive_placements candidate
+  ON candidate.summary_id=context.summary_id AND candidate.activation=-1
+CROSS JOIN resolution_unit_summary_input_files input
+  ON input.summary_id=candidate.summary_id AND input.input_ordinal=candidate.input_file_ordinal
+WHERE context.summary_id=?1 AND context.target_kind<>'detached'
+UNION ALL
+SELECT gap.detail ->> 'path'
+FROM rust_resolution_unit_summary_contexts context
+CROSS JOIN rust_resolution_unit_summary_gaps gap
+  ON gap.summary_id=context.summary_id AND gap.gap_kind='unplaced_module'
+WHERE context.summary_id=?1 AND context.target_kind<>'detached'
+  AND typeof(gap.detail ->> 'path')='text' AND length(gap.detail ->> 'path')>0";
+
 pub(super) const SELECTED_MEMBER_PATHS_SQL: &str = concat!(
  "SELECT DISTINCT member.rel_path FROM (",
  super::rust_feature_projections::selected_summary_rows_sql!(),
  ") selected CROSS JOIN resolution_unit_summary_members member ON member.summary_id=selected.summary_id
  WHERE selected.unit_key=?3");
 
+/// The selected crates with a member at one path: key, target kind and crate
+/// name.
+// Seek the same per-path unresolved Cargo claims used by the placement
+// reader. A rejected walk row cannot certify a detached root. The dense
+// scope check excludes an activation that belongs only to an inline scope.
+pub(super) const DETACHED_UNCERTAIN_CARGO_CLAIM_SQL: &str = concat!("
+SELECT EXISTS(
+ SELECT 1 FROM main.resolution_unit_summary_input_files input INDEXED BY resolution_unit_summary_input_files_path
+ CROSS JOIN temp.selected_rust_unit_summaries selected ON selected.summary_id=input.summary_id
+ CROSS JOIN temp.selected_rust_roster_bindings binding ON binding.unit_key=selected.unit_key AND binding.eligible=1
+ CROSS JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=selected.summary_id AND context.target_kind<>'detached'
+ CROSS JOIN main.rust_resolution_unit_summary_inactive_placements candidate
+   ON candidate.summary_id=input.summary_id AND candidate.input_file_ordinal=input.input_ordinal AND candidate.activation=-1
+ WHERE input.rel_path=?1 AND ", declaration_placements::selected_summary_verified_sql!(), "
+   AND NOT EXISTS(SELECT 1 FROM temp.selected_workspace_file_versions file
+       CROSS JOIN main.blobs blob ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
+         AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
+       CROSS JOIN main.rust_summary_coordinate_families seal
+         ON seal.summary_id=selected.summary_id AND seal.family='placement_impl'
+       CROSS JOIN main.surface_sets sets ON sets.blob_id=blob.id
+         AND sets.list_digest=seal.list_digest AND input.input_value_kind='fingerprint'
+         AND sets.fingerprint=input.input_value
+       CROSS JOIN main.surface_ids ids ON ids.set_id=sets.set_id AND ids.id_space=7
+         AND ids.surface_ordinal=candidate.module_scope_surface_ordinal AND ids.dense_id<>0
+       WHERE file.workspace_id=selected.workspace_id AND file.lang='rust'
+         AND file.generation=selected.generation AND file.rel_path=input.rel_path)
+ UNION ALL
+ SELECT 1 FROM main.rust_resolution_unit_summary_path_probes probe
+ CROSS JOIN temp.selected_rust_unit_summaries selected ON selected.summary_id=probe.summary_id
+ CROSS JOIN temp.selected_rust_roster_bindings binding ON binding.unit_key=selected.unit_key AND binding.eligible=1
+ CROSS JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=selected.summary_id AND context.target_kind<>'detached'
+ CROSS JOIN main.rust_resolution_unit_summary_gaps gap ON gap.summary_id=probe.summary_id
+ WHERE probe.probe_key=?2 AND gap.gap_kind='unplaced_module' AND gap.detail ->> 'path'=?1
+   AND ", declaration_placements::selected_summary_verified_sql!(), "
+)");
+
+pub(super) const SELECTED_UNITS_AT_PATH_SQL: &str = concat!(
+    "SELECT DISTINCT selected.unit_key, selected.target_kind, selected.crate_name FROM resolution_unit_summary_members member INDEXED BY resolution_unit_summary_members_path CROSS JOIN (",
+    super::rust_feature_projections::selected_summary_rows_sql!(),
+    ") selected ON selected.summary_id=member.summary_id
+ WHERE member.rel_path=?3"
+);
+
 pub(super) const SELECTED_DETACHED_AT_PATH_SQL: &str = concat!(
-    "SELECT selected.topology_id FROM resolution_unit_summary_members member INDEXED BY resolution_unit_summary_members_path CROSS JOIN (",
+    "SELECT selected.summary_id, selected.unit_key FROM resolution_unit_summary_members member INDEXED BY resolution_unit_summary_members_path CROSS JOIN (",
     super::rust_feature_projections::selected_summary_rows_sql!(),
     ") selected ON selected.summary_id=member.summary_id
  WHERE member.rel_path=?3 AND selected.target_kind='detached'
- AND EXISTS(SELECT 1 FROM rust_resolution_unit_summary_placement_attributes placement
+ AND EXISTS(SELECT 1 FROM rust_resolution_unit_summary_placement_attributes_surface placement
    WHERE placement.summary_id=member.summary_id AND placement.member_ordinal=member.member_ordinal
      AND placement.module_path='crate' AND placement.placement='root'
      AND placement.source_kind='declared' AND member.source_role='declared')"
@@ -9443,14 +12713,14 @@ pub(super) const SELECTED_DETACHED_AT_PATH_SQL: &str = concat!(
 
 #[cfg(any(test, feature = "test-support"))]
 pub(super) const SELECTED_DETACHED_UNITS_SQL: &str = concat!(
-    "SELECT DISTINCT selected.unit_key,selected.topology_id,member.rel_path FROM (",
+    "SELECT DISTINCT selected.unit_key,selected.summary_id,member.rel_path FROM (",
     super::rust_feature_projections::selected_summary_rows_sql!(),
     ") selected JOIN resolution_unit_summary_members member ON member.summary_id=selected.summary_id
-      JOIN rust_resolution_unit_summary_placement_attributes placement ON placement.summary_id=member.summary_id AND placement.member_ordinal=member.member_ordinal
+      JOIN rust_resolution_unit_summary_placement_attributes_surface placement ON placement.summary_id=member.summary_id AND placement.member_ordinal=member.member_ordinal
       WHERE placement.module_path='crate' AND placement.placement='root'
         AND placement.source_kind='declared' AND member.source_role='declared'
         AND selected.target_kind='detached'
-        AND selected.topology_id IN (SELECT value FROM json_each(?3))"
+        AND selected.summary_id IN (SELECT value FROM json_each(?3))"
 );
 
 #[cfg(any(test, feature = "test-support"))]
@@ -9472,8 +12742,21 @@ pub(super) const SQL_RUST_CONTENT_CONSUMERS: &str = concat!(
    ON consumed.consumed_unit_key=changed.unit_key
  CROSS JOIN selected ON selected.summary_id=consumed.summary_id
  EXCEPT SELECT unhex(value) FROM json_each(?5)");
+pub(super) const SQL_RUST_CONTENT_MISSING_FRONTIERS: &str = concat!(
+    "SELECT selected.unit_key FROM (",
+    super::rust_feature_projections::selected_summary_rows_sql!(),
+    ") selected WHERE NOT EXISTS (
+      SELECT 1 FROM main.rust_content_frontiers frontier INDEXED BY rust_content_frontiers_summary
+      WHERE frontier.workspace_id=?1
+        AND frontier.generation=?2 AND frontier.consumer_unit=selected.unit_key
+        AND frontier.summary_id=selected.summary_id
+        AND (frontier.attested=1 OR selected.complete=0)
+        AND frontier.derivation_identity=?3
+        AND frontier.content_key=(SELECT digest FROM main.resolution_unit_summary_reads
+                                  WHERE summary_id=selected.summary_id AND kind='context_publication'))"
+);
 pub(super) const SQL_RUST_CONTENT_UNSCHEDULED_OWNERS: &str = concat!(
-    "SELECT selected.unit_key,selected.topology_id,selected.target_kind,selected.crate_name FROM json_each(?3) keys CROSS JOIN (",
+    "SELECT selected.unit_key,selected.summary_id,selected.target_kind,selected.crate_name FROM json_each(?3) keys CROSS JOIN (",
     super::rust_feature_projections::selected_summary_rows_sql!(),
     ") selected ON selected.unit_key=unhex(keys.value)"
 );
@@ -9501,30 +12784,37 @@ pub const INSERT_PENDING_CRATE_SQL: &str =
 #[doc(hidden)]
 pub const SQL_RUST_CRATE_PENDING_ANCESTORS: &str = include_str!("rust_crate_pending_ancestors.sql");
 
-pub(super) const SQL_RUST_CRATE_VERSIONS_6: &str = "SELECT crate_key, valid_from FROM rust_crate_versions WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND valid_until IS NULL";
 #[doc(hidden)]
 pub const SQL_BLOBS_8: &str = "SELECT blob_oid FROM blobs WHERE id = ?1";
-pub(super) const SQL_RUST_CRATE_TOPOLOGIES_9: &str = "SELECT topology_id, export_surface_digest FROM rust_crate_topologies WHERE topology_digest = ?1 AND publication_state = 'complete'";
-pub(super) const SQL_RUST_CRATE_TOPOLOGIES_10: &str = "INSERT INTO rust_crate_topologies(topology_digest, crate_key, producer_epoch, target_kind, crate_name, edition, prelude, cfg_atoms, inventory_complete, publication_state, broad_complete, extern_prelude_open, broad_partial_scope, workspace_root_dir) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?9, jsonb(?7), ?8, 'building', ?10, ?11, ?12, ?13)";
 /// The crate root file's top-level inner attribute names, for the crate's
 /// prelude: `no_core` selects none, `no_std` selects core, and otherwise the
 /// crate uses std's.
 pub(super) const SQL_ROOT_INNER_ATTRIBUTES: &str =
     "SELECT name FROM source_rust_inner_attributes WHERE blob_id = ?1 ORDER BY ordinal";
-pub(super) const SQL_RUST_CRATE_MODULES_11: &str =
-    "INSERT INTO rust_crate_container_sources VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)";
-#[doc(hidden)]
-pub const SQL_RUST_CRATE_DEPENDENCIES_12: &str =
-    "INSERT INTO rust_crate_dependencies VALUES(?1, ?2, ?3, ?4, ?5)";
-pub(super) const SQL_RUST_CRATE_GAPS_13: &str = "INSERT INTO rust_crate_gaps VALUES(?1, ?2, ?3, jsonb(?4)) ON CONFLICT(topology_id, gap_kind, subject) DO NOTHING";
-pub(super) const SQL_RUST_CRATE_TOPOLOGIES_14: &str = "UPDATE rust_crate_topologies SET export_surface_digest = ?1, publication_state = 'complete' WHERE topology_id = ?2";
-pub(super) const SQL_RUST_CRATE_VERSIONS_15: &str = "SELECT topology_id, valid_from, manifest_file_version_id FROM rust_crate_versions WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND crate_key = ?3 AND valid_until IS NULL";
-// The two ways `end_open_crate_version` ends an open row, bound alike: close it
-// at a later revision, or withdraw the one this revision opened.
-pub(super) const SQL_RUST_CRATE_VERSIONS_16: &str = "UPDATE rust_crate_versions SET valid_until = ?1 WHERE workspace_id = ?2 AND lang = 'rust' AND generation = ?3 AND crate_key = ?4 AND valid_until IS NULL";
-pub(super) const SQL_RUST_CRATE_VERSIONS_WITHDRAW: &str = "DELETE FROM rust_crate_versions WHERE workspace_id = ?2 AND lang = 'rust' AND generation = ?3 AND crate_key = ?4 AND valid_from = ?1 AND valid_until IS NULL";
-pub(super) const SQL_RUST_CRATE_VERSIONS_17: &str =
-    "INSERT INTO rust_crate_versions VALUES(?1, 'rust', ?2, ?3, ?4, NULL, ?5, ?6)";
+// A provider is available to the barrier only through the exact summary
+// carried by the scheduler. A missing carried row remains unavailable even
+// if an older summary is still attached to the same topology.
+macro_rules! barrier_carried_publications_sql {
+    () => {
+        concat!("SELECT selected.crate_key,rust_versions.summary_id
+          FROM cr_foreign selected
+          CROSS JOIN main.rust_resolution_unit_summary_versions rust_versions
+            ON rust_versions.workspace_id=?1 AND rust_versions.lang='rust'
+            AND rust_versions.generation=?2 AND rust_versions.unit_key=selected.crate_key
+            AND rust_versions.summary_id=selected.summary_id
+          CROSS JOIN main.resolution_unit_summary_versions versions
+            ON versions.workspace_id=rust_versions.workspace_id AND versions.lang=rust_versions.lang
+            AND versions.generation=rust_versions.generation AND versions.unit_key=rust_versions.unit_key
+            AND versions.profile_digest=rust_versions.profile_digest AND versions.valid_from=rust_versions.valid_from
+          CROSS JOIN main.resolution_unit_summaries summaries ON summaries.summary_id=rust_versions.summary_id
+          WHERE ",
+          derivation::selected_publication_rows_sql!(@integrity "rust_versions", "versions", "summaries", "selected.crate_key"),
+          " AND versions.valid_from<=?3 AND (versions.valid_until IS NULL OR ?3<versions.valid_until)
+            AND summaries.publication_state='complete' AND summaries.derivation_identity=?4
+            AND summaries.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')
+")
+    };
+}
 static BARRIER_STAGE_FRONTIERS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "WITH wave_frontiers AS MATERIALIZED (
@@ -9535,32 +12825,35 @@ static BARRIER_STAGE_FRONTIERS_SQL: std::sync::LazyLock<String> = std::sync::Laz
             CROSS JOIN temp.rust_unit_summary_units units ON units.crate_key=owners.unit_key
             CROSS JOIN temp.unit_summary_order ordered ON ordered.unit_id=units.unit_id
             CROSS JOIN temp.rust_unit_summary_carried carried ON carried.unit_id=units.unit_id
-            CROSS JOIN main.rust_crate_topologies topology ON topology.topology_id=units.topology_id
             CROSS JOIN main.rust_content_frontiers frontier ON frontier.workspace_id=?1
               AND frontier.generation=?2
               AND frontier.consumer_unit=owners.unit_key
-              AND frontier.content_key=topology.topology_digest
+              AND frontier.content_key=carried.topology_digest
             WHERE units.attempted=1 AND ordered.unit_key=owners.unit_key
-              AND frontier.topology_id=topology.topology_id
+              AND units.selected_unit_id=carried.selected_unit_id
               AND frontier.summary_id=carried.summary_id
               AND frontier.derivation_identity=?5
         ),
         cr_foreign AS (
-            SELECT crate_key,topology_id FROM temp.rust_unit_summary_units
-            WHERE topology_id IS NOT NULL AND pending=0
+            SELECT units.crate_key,units.selected_unit_id,carried.summary_id
+            FROM temp.rust_unit_summary_units units
+            LEFT JOIN temp.rust_unit_summary_carried carried
+              ON carried.unit_id=units.unit_id AND carried.selected_unit_id=units.selected_unit_id
+            WHERE units.selected_unit_id IS NOT NULL AND units.pending=0
         ),
         selected_publications AS ({}),
         current_publications AS (
-            SELECT selected_publications.crate_key,candidate.summary_id,candidate.summary_digest,cr_foreign.topology_id
+            SELECT selected_publications.crate_key,candidate.summary_id,candidate.summary_digest,cr_foreign.selected_unit_id
             FROM selected_publications JOIN cr_foreign USING(crate_key)
             JOIN main.resolution_unit_summaries candidate ON candidate.summary_id=selected_publications.summary_id
-            WHERE candidate.unit_key=selected_publications.crate_key AND {}
+            WHERE candidate.summary_id=cr_foreign.summary_id
+          AND candidate.unit_key=selected_publications.crate_key AND {}
         )
         INSERT INTO temp.rust_unit_summary_barrier_frontiers(frontier_id,consumer_unit)
         SELECT frontier.frontier_id,frontier.consumer_unit
         FROM wave_frontiers frontier
         WHERE {}",
-        derivation::selected_publication_rows_sql!("cr_foreign"),
+        barrier_carried_publications_sql!(),
         super::unit_summaries::summary_intact!(),
         super::rust_frontier_evidence::frontier_member_census_sql(
             // The loader's changed set: the provider's captured
@@ -9573,19 +12866,23 @@ static BARRIER_STAGE_FRONTIERS_SQL: std::sync::LazyLock<String> = std::sync::Laz
 });
 pub(super) const BARRIER_FRONTIER_TRANSITIONS_SQL: &str = concat!(
     "WITH cr_foreign AS (
-        SELECT crate_key,topology_id FROM temp.rust_unit_summary_units
-        WHERE topology_id IS NOT NULL AND pending=0
+        SELECT units.crate_key,units.selected_unit_id,carried.summary_id
+        FROM temp.rust_unit_summary_units units
+        LEFT JOIN temp.rust_unit_summary_carried carried
+          ON carried.unit_id=units.unit_id AND carried.selected_unit_id=units.selected_unit_id
+        WHERE units.selected_unit_id IS NOT NULL AND units.pending=0
       ), selected_publications AS (",
-    derivation::selected_publication_rows_sql!("cr_foreign"),
+    barrier_carried_publications_sql!(),
     "), current_publications AS (
-        SELECT selected_publications.crate_key,candidate.summary_id,candidate.summary_digest,cr_foreign.topology_id
+        SELECT selected_publications.crate_key,candidate.summary_id,candidate.summary_digest,cr_foreign.selected_unit_id
         FROM selected_publications JOIN cr_foreign USING(crate_key)
         JOIN main.resolution_unit_summaries candidate ON candidate.summary_id=selected_publications.summary_id
-        WHERE candidate.unit_key=selected_publications.crate_key AND ",
+        WHERE candidate.summary_id=cr_foreign.summary_id
+          AND candidate.unit_key=selected_publications.crate_key AND ",
     super::unit_summaries::summary_intact!(),
     ")
     SELECT DISTINCT provider.provider_unit,provider.captured_publication_digest,
-      selected.topology_id
+      current.summary_id
     FROM temp.rust_unit_summary_barrier_frontiers frontiers
     CROSS JOIN main.rust_frontier_providers provider ON provider.frontier_id=frontiers.frontier_id
     CROSS JOIN temp.rust_unit_summary_units selected ON selected.crate_key=provider.provider_unit
@@ -9599,15 +12896,18 @@ pub(super) const BARRIER_FRONTIER_MEMBERSHIP_SQL: &str = concat!(
     FROM temp.rust_unit_summary_barrier_frontiers frontiers
     WHERE NOT EXISTS(SELECT 1 FROM main.rust_frontier_providers provider
         LEFT JOIN temp.rust_unit_summary_units selected ON selected.crate_key=provider.provider_unit
+        LEFT JOIN temp.rust_unit_summary_carried carried
+          ON carried.unit_id=selected.unit_id AND carried.selected_unit_id=selected.selected_unit_id
         LEFT JOIN main.resolution_unit_summary_versions versions
           ON versions.workspace_id=?1 AND versions.lang='rust' AND versions.generation=?2
-          AND versions.unit_key=selected.crate_key AND versions.profile_digest=zeroblob(32)
+          AND versions.unit_key=selected.crate_key AND versions.summary_id=carried.summary_id
+          AND versions.profile_digest=zeroblob(32)
           AND versions.valid_from<=?3 AND (versions.valid_until IS NULL OR versions.valid_until>?3)
         LEFT JOIN main.rust_resolution_unit_summary_versions rust_versions
           ON rust_versions.workspace_id=versions.workspace_id AND rust_versions.lang=versions.lang
           AND rust_versions.generation=versions.generation AND rust_versions.unit_key=versions.unit_key
           AND rust_versions.profile_digest=versions.profile_digest AND rust_versions.valid_from=versions.valid_from
-          AND rust_versions.summary_id=versions.summary_id AND rust_versions.topology_id=selected.topology_id
+          AND rust_versions.summary_id=versions.summary_id
         LEFT JOIN main.resolution_unit_summaries candidate
           ON candidate.summary_id=versions.summary_id AND candidate.summary_id=rust_versions.summary_id
           AND candidate.unit_key=selected.crate_key AND candidate.lang='rust' AND candidate.unit_kind='rust_crate'
@@ -9617,21 +12917,31 @@ pub(super) const BARRIER_FRONTIER_MEMBERSHIP_SQL: &str = concat!(
           AND ",
     super::unit_summaries::summary_intact!(),
     "
-        LEFT JOIN main.rust_frontier_readers reader USING(provider_id)
+        LEFT JOIN main.rust_frontier_readers_v2 reader USING(provider_id)
         WHERE provider.frontier_id=frontiers.frontier_id AND (
           provider.provider_unit=frontiers.consumer_unit OR provider.availability<>'present'
-          OR selected.topology_id IS NULL OR selected.pending<>0 OR candidate.summary_id IS NULL
+          OR selected.selected_unit_id IS NULL OR selected.pending<>0 OR candidate.summary_id IS NULL
           OR reader.reader NOT IN (SELECT value FROM json_each(?5))
           OR provider.captured_publication_digest IS NULL
           OR (provider.captured_publication_digest<>candidate.summary_digest
             AND (reader.reader IS NULL OR NOT EXISTS(SELECT 1 FROM temp.rust_unit_summary_family_certificates certificate
               WHERE certificate.provider_unit=provider.provider_unit
                 AND certificate.old_digest=provider.captured_publication_digest
-                AND certificate.topology_id=selected.topology_id)))))"
+                AND certificate.summary_id=candidate.summary_id)))))"
 );
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
     let mut pins = vec![
+        (
+            "rust_cargo_uncertain_claim_paths",
+            CARGO_UNCERTAIN_CLAIM_PATHS_SQL,
+            1,
+        ),
+        (
+            "rust_detached_uncertain_cargo_claim",
+            DETACHED_UNCERTAIN_CARGO_CLAIM_SQL,
+            2,
+        ),
         (
             "rust_crate_repair_version_candidates",
             super::rust_unit_summaries::REPAIR_VERSION_CANDIDATES_SQL,
@@ -9642,16 +12952,30 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
             PREVIOUS_MEMBER_PATHS_SQL,
             1,
         ),
-        ("rust_crate_insert_module", INSERT_MODULE_SQL, 3),
         (
             "rust_crate_selected_live_summaries",
             SQL_RUST_CRATE_LIVE_TOPOLOGIES,
             5,
         ),
         (
+            "rust_crate_retained_frontier_witness",
+            SQL_RETAINED_FRONTIER_WITNESS,
+            4,
+        ),
+        (
             "rust_crate_selected_member_paths",
             SELECTED_MEMBER_PATHS_SQL,
             4,
+        ),
+        (
+            "rust_global_summary_candidates",
+            SQL_RUST_GLOBAL_SUMMARY_CANDIDATES,
+            2,
+        ),
+        (
+            "rust_global_summary_frontiers",
+            SQL_RUST_GLOBAL_SUMMARY_FRONTIERS,
+            2,
         ),
         (
             "rust_crate_selected_detached_units",
@@ -9661,6 +12985,11 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
         (
             "rust_crate_selected_detached_at_path",
             SELECTED_DETACHED_AT_PATH_SQL,
+            4,
+        ),
+        (
+            "rust_crate_selected_units_at_path",
+            SELECTED_UNITS_AT_PATH_SQL,
             4,
         ),
         (
@@ -9694,6 +13023,11 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
             5,
         ),
         (
+            "rust_crate_content_missing_frontiers",
+            SQL_RUST_CONTENT_MISSING_FRONTIERS,
+            4,
+        ),
+        (
             "rust_crate_selected_summary_unscheduled_owners",
             SQL_RUST_CONTENT_UNSCHEDULED_OWNERS,
             4,
@@ -9713,17 +13047,11 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
             RUST_VISIBLE_TOPOLOGY_SQL.as_str(),
             2,
         ),
-        ("rust_crate_insert_naming", INSERT_NAMING_SQL, 4),
         ("rust_crate_insert_pending_key", INSERT_PENDING_CRATE_SQL, 2),
         (
             "rust_crate_pending_ancestors",
             SQL_RUST_CRATE_PENDING_ANCESTORS,
             4,
-        ),
-        (
-            "rust_crate_reconcile_sql_rust_crate_topologies_1",
-            DELETE_UNBOUND_TOPOLOGIES_SQL,
-            0,
         ),
         (
             "rust_crate_reconcile_sql_workspace_file_versions_2",
@@ -9750,82 +13078,26 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
             SQL_ANALYSIS_EPOCHS_4,
             0,
         ),
-        (
-            "rust_crate_reconcile_sql_rust_crate_containers_5",
-            SQL_RUST_CRATE_MODULES_5,
-            1,
-        ),
-        (
-            "rust_crate_reconcile_sql_rust_crate_versions_6",
-            SQL_RUST_CRATE_VERSIONS_6,
-            2,
-        ),
         ("rust_crate_replaced_blob_id", REPLACED_BLOB_ID_SQL, 4),
         ("rust_crate_reinsert_blob", REINSERT_BLOB_SQL, 5),
         ("rust_crate_reconcile_sql_blobs_8", SQL_BLOBS_8, 1),
-        (
-            "rust_crate_reconcile_sql_rust_crate_topologies_9",
-            SQL_RUST_CRATE_TOPOLOGIES_9,
-            1,
-        ),
-        (
-            "rust_crate_reconcile_sql_rust_crate_topologies_10",
-            SQL_RUST_CRATE_TOPOLOGIES_10,
-            13,
-        ),
         (
             "rust_crate_reconcile_sql_root_inner_attributes",
             SQL_ROOT_INNER_ATTRIBUTES,
             1,
         ),
-        (
-            "rust_crate_reconcile_sql_rust_crate_containers_11",
-            SQL_RUST_CRATE_MODULES_11,
-            7,
-        ),
-        (
-            "rust_crate_reconcile_sql_rust_crate_dependencies_12",
-            SQL_RUST_CRATE_DEPENDENCIES_12,
-            5,
-        ),
-        (
-            "rust_crate_reconcile_sql_rust_crate_gaps_13",
-            SQL_RUST_CRATE_GAPS_13,
-            4,
-        ),
-        (
-            "rust_crate_reconcile_sql_rust_crate_topologies_14",
-            SQL_RUST_CRATE_TOPOLOGIES_14,
-            2,
-        ),
-        (
-            "rust_crate_reconcile_sql_rust_crate_versions_15",
-            SQL_RUST_CRATE_VERSIONS_15,
-            3,
-        ),
-        (
-            "rust_crate_reconcile_sql_rust_crate_versions_16",
-            SQL_RUST_CRATE_VERSIONS_16,
-            4,
-        ),
-        (
-            "rust_crate_reconcile_sql_rust_crate_versions_withdraw",
-            SQL_RUST_CRATE_VERSIONS_WITHDRAW,
-            4,
-        ),
-        (
-            "rust_crate_reconcile_sql_rust_crate_versions_17",
-            SQL_RUST_CRATE_VERSIONS_17,
-            6,
-        ),
     ];
-    pins.extend(derivation::sql_pins());
     pins.extend(declaration_placements::sql_pins());
     pins.extend(super::rust_frontier_evidence::sql_pins());
     pins.extend(derivation::foreign_capture::family_sql_pins());
     pins.extend(package_routes::sql_pins());
     pins.extend(unit_schedule::sql_pins());
     pins.extend([
+        (
+            "rust_expected_summary_retirements",
+            EXPECTED_RUST_SUMMARY_RETIREMENTS_SQL,
+            3,
+        ),
         ("rust_crate_target_map_claims", SQL_TARGET_MAP_CLAIMS, 5),
         ("rust_crate_schedule_ready", RUST_READY_WAVE_SQL, 0),
         ("rust_crate_schedule_force", RUST_FORCE_COMPONENT_SQL, 0),
@@ -9843,22 +13115,6 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
         ),
     ]);
     pins.extend([
-        (
-            "rust_crate_export_source_edges",
-            derivation::EXPORT_SOURCES_SQL,
-            0,
-        ),
-        (
-            "rust_crate_export_declarations",
-            derivation::DECLARATIONS_SQL,
-            0,
-        ),
-        (
-            "rust_crate_import_routes",
-            derivation::ROUTES_SQL.as_str(),
-            0,
-        ),
-        ("rust_crate_export_fixpoint", derivation::FIXPOINT_SQL, 0),
         (
             "rust_barrier_stage_frontiers",
             BARRIER_STAGE_FRONTIERS_SQL.as_str(),
@@ -9880,26 +13136,662 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn prepare_pin_context(conn: &Connection) -> Result<()> {
+    conn.execute_batch(MODULE_WALK_ADMITTED_SCHEMA)?;
     conn.execute_batch(package_routes::CLAIM_STAGE_SQL)?;
     package_routes::prepare_expected_topologies_pin_context(conn)?;
     register_point_export_functions(conn)?;
     conn.execute_batch(unit_schedule::SCHEMA_SQL)?;
     conn.execute_batch(RUST_SCHEDULE_SCHEMA_SQL)?;
     conn.execute_batch(CREATE_PENDING_CRATES_SQL)?;
-    conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS rust_schedule_live(crate_key BLOB PRIMARY KEY, topology_id INTEGER NOT NULL) WITHOUT ROWID, STRICT")?;
-    derivation::prepare_tables(conn)
+    conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS rust_schedule_live(crate_key BLOB PRIMARY KEY, unit_id INTEGER NOT NULL, summary_id INTEGER) WITHOUT ROWID, STRICT")?;
+    conn.execute_batch(derivation::source_declaration_scopes_schema_sql())?;
+    Ok(())
 }
 
 #[cfg(test)]
+#[path = "rust_crates_walk_tests.rs"]
+mod walk_tests;
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17224: newly available summaries must re-export already reached component peers"
+    )]
+    fn newly_available_provider_reexports_previously_reached_component() {
+        use super::*;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(unit_schedule::SCHEMA_SQL).unwrap();
+        conn.execute_batch(RUST_SCHEDULE_SCHEMA_SQL).unwrap();
+        conn.execute_batch(
+            "INSERT INTO temp.rust_schedule_targets
+             (unit_id,crate_key,manifest_path,root_path,target_kind,crate_name,edition,cfg,features,inventory_complete,features_complete,extern_prelude_open,reached)
+             SELECT value,unhex(printf('%064x',value)),'Cargo.toml','src/lib.rs','lib','fixture','2021','[]','[]',1,1,0,1 FROM json_each('[1,2,3]');
+             INSERT INTO temp.unit_schedule_components VALUES(1,1,1),(2,1,1),(3,3,0);
+             INSERT INTO temp.rust_schedule_reached SELECT crate_key FROM temp.rust_schedule_targets;
+             INSERT INTO temp.rust_schedule_live SELECT crate_key,unit_id,unit_id FROM temp.rust_schedule_targets;
+             INSERT INTO temp.rust_schedule_next(crate_key,admission_reason)
+             SELECT crate_key,'summary_available_dependent' FROM temp.rust_schedule_targets WHERE unit_id=1;",
+        ).unwrap();
+        let mut force_exports = BTreeSet::new();
+        admit_newly_available_consumers(&conn, &mut force_exports).unwrap();
+        let keys = conn
+            .prepare(
+                "SELECT unit_id,crate_key,pending FROM temp.rust_schedule_targets ORDER BY unit_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, CrateKey>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            keys.iter().map(|row| row.2).collect::<Vec<_>>(),
+            vec![true, true, false]
+        );
+        assert_eq!(force_exports, BTreeSet::from([keys[0].1, keys[1].1]));
+        let live: i64 = conn
+            .query_row("SELECT count(*) FROM temp.rust_schedule_live", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(live, 1, "only the unrelated component remains live");
+        // Forced cycles deliberately hide peer publications, so the scheduler
+        // handoff is the observable invariant; it cannot promise complete peer exports.
+    }
+
+    #[test]
+    fn receipt_failure_scopes_bound_recovery_and_unknown_is_global() {
+        use super::*;
+        let paths = vec![
+            ("App/src/lib.rs".to_owned(), String::new()),
+            ("other/src/lib.rs".to_owned(), String::new()),
+        ];
+        assert_eq!(
+            failure_scope_recovery_seeds(&paths, &[Some("app".into())]),
+            vec!["App/src/lib.rs".to_owned()]
+        );
+        assert_eq!(failure_scope_recovery_seeds(&paths, &[None]).len(), 2);
+        assert!(failure_scope_recovery_seeds(&paths, &[]).is_empty());
+    }
+
+    #[test]
+    fn unknown_inline_without_a_walk_receipt_cannot_certify() {
+        use super::*;
+        let mut conn = Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF;
+            INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable,broad_complete)
+            VALUES(1,'detached','root','2021','std',jsonb('[]'),1,0,1);
+            INSERT INTO rust_resolution_unit_summary_gaps VALUES(1,'unknown_activation','crate::inline',jsonb('{\"activation\":-1,\"namespace\":\"type\"}'));").unwrap();
+        register_functions(&conn).unwrap();
+        assert_eq!(
+            incomplete_detached_walks(&conn, "[[1,1]]").unwrap(),
+            vec![(1, Some(1))]
+        );
+        conn.execute(
+            "UPDATE rust_resolution_unit_summary_gaps SET detail=jsonb(?1) WHERE summary_id=1",
+            [r#"{"evidence":["unknown"]}"#],
+        )
+        .unwrap();
+        assert_eq!(
+            incomplete_detached_walks(&conn, "[[1,1]]").unwrap(),
+            vec![(1, Some(1))],
+            "an unmapped evidence value must block rather than cause a SQL error"
+        );
+    }
+
+    #[test]
+    fn expected_summary_retirements_seek_open_versions_in_both_statistics_states() {
+        use super::*;
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        for state in PlannerStatisticsState::BOTH {
+            let mut conn = Connection::open_in_memory().unwrap();
+            brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
+            brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+            conn.execute_batch(super::super::unit_summaries::STAGING_SCHEMA_SQL)
+                .unwrap();
+            conn.execute_batch("WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM ids WHERE id<2000)
+                INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id)
+                SELECT printf('%064d',id),'rust',0,unhex(printf('%064x',id)),1,id FROM ids;").unwrap();
+            state.install(&conn);
+            let plan = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {EXPECTED_RUST_SUMMARY_RETIREMENTS_SQL}"
+                ))
+                .unwrap()
+                .query_map(params!["a".repeat(64), 0, 2], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("resolution_unit_summary_versions_open")),
+                "{state:?}: expected an indexed open-version seek: {plan:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detached_incomplete_walks_seek_selected_gap_rows() {
+        use super::*;
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        for state in PlannerStatisticsState::BOTH {
+            let mut conn = Connection::open_in_memory().unwrap();
+            brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
+            brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM ids WHERE id<2000)
+                INSERT INTO rust_resolution_unit_summary_gaps(summary_id,gap_kind,subject,detail)
+                SELECT id,'unknown_activation','crate::x',jsonb('{}') FROM ids;",
+            )
+            .unwrap();
+            register_functions(&conn).unwrap();
+            state.install(&conn);
+            let plan = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {DETACHED_INCOMPLETE_WALKS_SQL}"
+                ))
+                .unwrap()
+                .query_map(
+                    params![
+                        "[[1,1]]",
+                        super::super::surface_relations::surface_list_digest("rust").as_slice()
+                    ],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let gaps = plan
+                .iter()
+                .filter(|line| line.contains(" gap "))
+                .collect::<Vec<_>>();
+            assert!(
+                gaps.len() >= 2 && gaps.iter().all(|line| line.contains("SEARCH gap")),
+                "{state:?}: selected detached gaps must use indexed seeks: {plan:#?}"
+            );
+            for alias in [
+                "item",
+                "item_scope",
+                "nested",
+                "decl",
+                "child",
+                "module",
+                "edge",
+                "expansion",
+                "invocation",
+            ] {
+                assert!(
+                    plan.iter()
+                        .any(|line| line.contains(&format!("SEARCH {alias} "))),
+                    "{state:?}: {alias} must use an indexed seek: {plan:#?}"
+                );
+                assert!(
+                    plan.iter()
+                        .all(|line| !line.contains(&format!("SCAN {alias} "))),
+                    "{state:?}: {alias} must not be scanned: {plan:#?}"
+                );
+            }
+            assert!(
+                plan.iter().any(|line| line
+                    .contains("SEARCH nested USING INDEX source_rust_item_contexts_by_span")
+                    && line.contains("start_byte>?")),
+                "{state:?}: nested contexts need a bounded span seek: {plan:#?}"
+            );
+            for (alias, index, start) in [
+                ("edge", "rust_include_edges_by_span", "include_start"),
+                (
+                    "expansion",
+                    "source_rust_item_macro_expansions_by_span",
+                    "invocation_start_byte",
+                ),
+                (
+                    "invocation",
+                    "source_rust_macro_invocations_by_span",
+                    "start_byte",
+                ),
+            ] {
+                assert!(
+                    plan.iter()
+                        .any(|line| line.contains(&format!("SEARCH {alias} "))
+                            && line.contains(index)
+                            && line.contains(&format!("{start}>?"))
+                            && line.contains(&format!("{start}<?"))),
+                    "{state:?}: {alias} needs a bounded start-byte seek: {plan:#?}"
+                );
+            }
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("SEARCH module USING PRIMARY KEY (blob_id=?)")),
+                "{state:?}: child-module proof must seek modules by blob: {plan:#?}"
+            );
+            assert!(
+                plan.iter().any(|line| line
+                    .contains("SEARCH child USING PRIMARY KEY (blob_id=? AND declaration_id=?)")),
+                "{state:?}: child declarations must be primary-key lookups: {plan:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detached_uncertain_cargo_claims_seek_paths_in_both_statistics_states() {
+        use super::*;
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        for state in PlannerStatisticsState::BOTH {
+            let mut conn = Connection::open_in_memory().unwrap();
+            brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
+            brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+            super::super::ensure_revisioned_workspace_views(&conn).unwrap();
+            register_functions(&conn).unwrap();
+            state.install(&conn);
+            let query = super::super::planner_statistics::pinned_plans::pinned(
+                "rust_detached_uncertain_cargo_claim",
+            );
+            let plan = super::super::planner_statistics::pinned_plans::explain_pin(&conn, &query);
+            assert!(
+                plan.iter().any(|line| line
+                    .contains("SEARCH input USING INDEX resolution_unit_summary_input_files_path")),
+                "{state:?}: unresolved input paths must be sought: {plan:#?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("SEARCH probe USING PRIMARY KEY")),
+                "{state:?}: unresolved probe paths must be sought: {plan:#?}"
+            );
+            assert!(
+                plan.iter()
+                    .filter(|line| line.contains("SEARCH unverified USING INTEGER PRIMARY KEY"))
+                    .count()
+                    >= 2,
+                "{state:?}: both claim branches must seek the unverified-summary set: {plan:#?}"
+            );
+            let query = super::super::planner_statistics::pinned_plans::pinned(
+                "rust_cargo_uncertain_claim_paths",
+            );
+            let plan = super::super::planner_statistics::pinned_plans::explain_pin(&conn, &query);
+            assert!(
+                plan.iter().any(|line| line.contains("SEARCH candidate"))
+                    && plan.iter().any(|line| line.contains("SEARCH input"))
+                    && plan.iter().any(|line| line.contains("SEARCH gap"))
+                    && !plan
+                        .iter()
+                        .any(|line| line.contains("SCAN ") || line.contains("AUTOMATIC")),
+                "{state:?}: changed summary claims must use indexed seeks: {plan:#?}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: fixture receipt inspection"
+    )]
+    fn uncertified_previous_receipts_refuse_scoped_recovery() {
+        use super::super::{
+            RustListingInput, WorkspaceFileRow, WorkspaceId,
+            rust_source_listing_derivation_identity,
+        };
+        use super::*;
+        use crate::analyzer::Language;
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let generation = store
+            .ensure_language_epoch_value("rust", "uncertified-roster")
+            .unwrap();
+        store
+            .ensure_resolution_producer_epoch("rust", Language::Rust)
+            .unwrap();
+        let oid = publish_empty_member(&store, generation);
+        let files = vec![
+            WorkspaceFileRow {
+                rel_path: "pkg/src/lib.rs".into(),
+                blob_oid: oid,
+                decision: None,
+            },
+            WorkspaceFileRow {
+                rel_path: "other.rs".into(),
+                blob_oid: oid,
+                decision: None,
+            },
+        ];
+        let snapshot = store
+            .sync_workspace_inputs_with_rust_listing(
+                &WorkspaceId("a".repeat(64)),
+                "rust",
+                generation,
+                &files,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                Some(RustListingInput::new(
+                    rust_source_listing_derivation_identity(),
+                    Vec::new(),
+                )),
+            )
+            .unwrap();
+        let initial = store
+            .reconcile_rust_crates_unless_current(&snapshot)
+            .unwrap();
+        assert!(
+            !initial.cancelled && initial.failed.is_empty(),
+            "{initial:?}"
+        );
+        assert!(
+            previous_roster_receipts_certified(&store.read_conn().unwrap(), &snapshot).unwrap(),
+            "the initial discovery must certify its roster"
+        );
+        let fixture_snapshot = snapshot.clone();
+        store.conn.execute_fixture(move |conn| -> rusqlite::Result<()> {
+            conn.execute("UPDATE rust_unit_manifest_binding_receipts SET discovery_complete=0
+                WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3 AND roster='detached'",
+                params![fixture_snapshot.workspace_id.as_str(), generation.get(), fixture_snapshot.revision])?;
+            // Simulate interruption before the late route publication committed.
+            conn.execute("DELETE FROM rust_package_route_publications
+                WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3",
+                params![fixture_snapshot.workspace_id.as_str(), generation.get(), fixture_snapshot.revision])?;
+            Ok(())
+        }).unwrap();
+        take_broadened_path_seed_count();
+        let recovered = store
+            .reconcile_rust_crates_scoped_for_test(
+                &snapshot,
+                CrateReconcileScope::Reached {
+                    crates: HashSet::new(),
+                    from_revision: snapshot.revision,
+                    created: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(
+            !recovered.cancelled && recovered.failed.is_empty(),
+            "{recovered:?}"
+        );
+        assert!(
+            take_broadened_path_seed_count() >= files.len(),
+            "unfinished recovery seeds every selected path"
+        );
+        let conn = store.read_conn().unwrap();
+        assert!(
+            previous_roster_receipts_certified(&conn, &snapshot).unwrap(),
+            "recovery certifies both receipts"
+        );
+    }
+
+    #[test]
+    fn warm_summarized_roster_does_not_broaden_recovery_paths() {
+        use super::*;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let _fixture = super::super::sealed_families::Fixture::new(&conn);
+        let workspace = "a".repeat(64);
+        let key = [7u8; 32];
+        let identity = super::super::rust_unit_summaries::rust_unit_summary_derivation_identity();
+        conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'rust',0,1)",[&workspace]).unwrap();
+        conn.execute(
+            "INSERT INTO resolution_producer_epochs VALUES('rust','test')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,rel_path,blob_oid,input_kind,valid_from,file_present) VALUES(1,?1,'rust',0,'pkg/Cargo.toml',printf('%040x',1),'configuration',1,1)",[&workspace]).unwrap();
+        conn.execute("INSERT INTO rust_unit_manifest_bindings(workspace_id,lang,generation,unit_key,valid_from,manifest_file_version_id,eligible) VALUES(?1,'rust',0,?2,1,1,0)",params![workspace,[8u8;32].as_slice()]).unwrap();
+        conn.execute("INSERT INTO rust_unit_manifest_bindings(workspace_id,lang,generation,unit_key,valid_from,eligible) VALUES(?1,'rust',0,?2,1,1)",params![workspace,key.as_slice()]).unwrap();
+        conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state,consumed_count) VALUES(1,'rust','rust_crate',?1,zeroblob(32),'test',?2,1,zeroblob(32),'complete',0)",params![key.as_slice(),identity]).unwrap();
+        conn.execute(
+            "INSERT INTO rust_resolution_unit_summary_walk_state VALUES(1,0,0,0)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable) VALUES(1,'detached','src/lib.rs','2021','std',jsonb('[]'),1,0)",[]).unwrap();
+        conn.execute("INSERT INTO resolution_unit_summary_reads VALUES(1,0,'context_publication',zeroblob(32),zeroblob(32))",[]).unwrap();
+        conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id) VALUES(?1,'rust',0,?2,zeroblob(32),1,1)",params![workspace,key.as_slice()]).unwrap();
+        conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id) VALUES(?1,'rust',0,?2,zeroblob(32),1,1)",params![workspace,key.as_slice()]).unwrap();
+        // Keep an old complete Cargo summary visible even though discovery
+        // marks this target unavailable. Selection alone is not the roster.
+        conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state,consumed_count) VALUES(2,'rust','rust_crate',?1,?2,'test',?3,1,zeroblob(32),'complete',0)",params![[8u8;32].as_slice(),[8u8;32].as_slice(),identity]).unwrap();
+        conn.execute(
+            "INSERT INTO rust_resolution_unit_summary_walk_state VALUES(2,0,0,0)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable) VALUES(2,'lib','pkg','2021','std',jsonb('[]'),1,0)",[]).unwrap();
+        conn.execute("INSERT INTO resolution_unit_summary_reads VALUES(2,0,'context_publication',zeroblob(32),?1)",[[2u8;32].as_slice()]).unwrap();
+        conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id) VALUES(?1,'rust',0,?2,zeroblob(32),1,2)",params![workspace,[8u8;32].as_slice()]).unwrap();
+        conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id,manifest_file_version_id) VALUES(?1,'rust',0,?2,zeroblob(32),1,2,1)",params![workspace,[8u8;32].as_slice()]).unwrap();
+        conn.execute(
+            "INSERT INTO rust_summary_coordinate_families VALUES(2,'placement_impl',?1)",
+            [super::super::surface_relations::surface_list_digest("rust")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rust_summary_coordinate_families VALUES(1,'placement_impl',?1)",
+            [super::super::surface_relations::surface_list_digest("rust")],
+        )
+        .unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: super::super::WorkspaceId(workspace.clone()),
+            lang: "rust".into(),
+            generation: super::super::GenerationId::from_persisted(0),
+            revision: 1,
+        };
+        store
+            .select_writer_workspace_snapshots(
+                &conn,
+                &WorkspaceSnapshots::from_iter([("rust".into(), snapshot)]),
+            )
+            .unwrap();
+        let visible: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM temp.selected_rust_unit_summaries WHERE unit_key=?1)",
+                [[8u8; 32].as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(visible, "the unavailable unit still has a selected summary");
+        let key_json = serde_json::to_string(&[
+            brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&[8u8; 32]),
+        ])
+        .unwrap();
+        let carried: bool = conn
+            .prepare(SQL_RUST_CRATE_LIVE_TOPOLOGIES)
+            .unwrap()
+            .exists(params![
+                workspace,
+                0,
+                rusqlite::types::Null,
+                identity,
+                key_json
+            ])
+            .unwrap();
+        assert!(
+            !carried,
+            "an ineligible unit's old summary cannot enter the live scheduler"
+        );
+        super::super::rust_unit_summaries::prepare_feature_stage(&conn, None).unwrap();
+        conn.execute("INSERT INTO temp.rust_discovery_features VALUES(?1,zeroblob(32),1,NULL,'pkg/Cargo.toml','')",[[8u8;32].as_slice()]).unwrap();
+        conn.prepare(super::super::rust_unit_summaries::STAGE_UNITS_SQL)
+            .unwrap()
+            .execute(params![workspace, 0, 1, identity])
+            .unwrap();
+        let staged: (Option<i64>,Option<Vec<u8>>) = conn.query_row(
+            "SELECT selected_unit_id,selected_digest FROM temp.rust_unit_summary_units WHERE crate_key=?1",
+            [[8u8;32].as_slice()], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+        assert_eq!(
+            staged,
+            (None, None),
+            "an unavailable Cargo unit stages as unpublished"
+        );
+
+        let missing = |conn: &Connection| -> Vec<(CrateKey, Option<String>)> {
+            conn.prepare(super::super::RUST_MISSING_ELIGIBLE_SUMMARY_SQL)
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let paths = vec![
+            ("src/lib.rs".to_owned(), "oid".to_owned()),
+            ("other.rs".to_owned(), "oid".to_owned()),
+            ("pkg/src/lib.rs".to_owned(), "oid".to_owned()),
+        ];
+        take_broadened_path_seed_count();
+        assert!(missing_summary_recovery_seeds(&paths, &missing(&conn)).is_empty());
+        assert_eq!(take_broadened_path_seed_count(), 0);
+        let valid: bool = conn
+            .query_row(
+                "SELECT roster_bindings_valid FROM temp.selected_rust_roster_state",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            valid,
+            "the ineligible Cargo binding must retain a valid roster"
+        );
+        conn.execute(
+            "DELETE FROM rust_resolution_unit_summary_versions WHERE summary_id=1",
+            [],
+        )
+        .unwrap();
+        super::super::fill_selected_rust_units(&conn).unwrap();
+        let missing_units = missing(&conn);
+        assert_eq!(
+            missing_units.len(),
+            1,
+            "only the eligible detached unit needs repair"
+        );
+        assert_eq!(
+            missing_summary_recovery_seeds(&paths, &missing_units).len(),
+            3
+        );
+        assert_eq!(take_broadened_path_seed_count(), 3);
+        conn.execute(
+            "DELETE FROM rust_unit_manifest_bindings WHERE unit_key=?1",
+            [key.as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM rust_resolution_unit_summary_versions WHERE summary_id=2",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE rust_unit_manifest_bindings SET eligible=1 WHERE unit_key=?1",
+            [[8u8; 32].as_slice()],
+        )
+        .unwrap();
+        super::super::fill_selected_rust_units(&conn).unwrap();
+        assert_eq!(
+            missing_summary_recovery_seeds(&paths, &missing(&conn)),
+            vec!["pkg/src/lib.rs".to_owned()]
+        );
+        assert_eq!(take_broadened_path_seed_count(), 1);
+        // The scheduler has an eligible Cargo target but no carried summary.
+        // Its path must not be turned into a detached-root positive, and its
+        // incomplete target map must not certify route absence.
+        let payload = serde_json::json!([[
+            brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&[8u8; 32]),
+            2,
+            null,
+            false
+        ]])
+        .to_string();
+        let (kind, complete): (String, bool) = conn
+            .prepare(SQL_TARGET_MAP_CLAIMS)
+            .unwrap()
+            .query_row(
+                params![payload, workspace, 0, 1, derivation_identity()],
+                |row| Ok((row.get(1)?, row.get(4)?)),
+            )
+            .unwrap();
+        let mut targets = package_routes::TargetMap::default();
+        targets
+            .owners
+            .insert([8u8; 32], PathBuf::from("pkg/Cargo.toml"));
+        if kind.is_empty() {
+            targets.note_unknown_owner(&[8u8; 32]);
+        }
+        assert!(
+            !complete,
+            "missing Cargo ownership must keep routes incomplete"
+        );
+        assert!(
+            targets.suppresses_detached(Path::new("pkg/src/lib.rs")),
+            "an unknown Cargo owner must not become a detached positive"
+        );
+        assert!(
+            !targets.suppresses_detached(Path::new("other.rs")),
+            "known manifest scope must stay local"
+        );
+        targets.note_unknown_owner(&[99u8; 32]);
+        assert!(
+            targets.suppresses_detached(Path::new("other.rs")),
+            "an unknown owner boundary must suppress detached positives globally"
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn barrier_live_refresh_is_per_wave_not_accumulated() {
+        let mut touched: BTreeMap<CrateKey, ()> = BTreeMap::new();
+        let mut refreshed = 0_usize;
+        for index in 0..8_u8 {
+            let before: BTreeSet<CrateKey> = touched.keys().copied().collect();
+            touched.insert([index; 32], ());
+            refreshed += newly_touched_keys(&before, touched.keys()).len();
+        }
+        assert_eq!(
+            refreshed, 8,
+            "one-crate waves refresh one slot each; replaying the accumulated set is quadratic"
+        );
+    }
+
+    #[test]
+    fn pending_and_unattempted_units_do_not_reuse_a_prior_summary() {
+        assert!(!barrier_unit_ready(true, true));
+        assert!(!barrier_unit_ready(false, false));
+        assert!(!barrier_unit_ready(true, false));
+        assert!(barrier_unit_ready(false, true));
+    }
+
+    // These hand-authored module fixtures contain no enums. Supply the real
+    // scope projection and the empty declaration-to-CodeUnit mapping it reads.
+    fn prepare_module_only_enum_inputs(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE source_declaration_units(blob_id,declaration_id,unit_key);
+            CREATE TABLE code_units(blob_id,unit_key,identifier);
+            CREATE TABLE IF NOT EXISTS source_rust_macro_inputs(blob_id,invocation_occurrence_id,native_gap_site,cfg_condition TEXT DEFAULT 'always');",
+        )
+        .unwrap();
+        conn.execute_batch(derivation::source_declaration_scopes_schema_sql())
+            .unwrap();
+    }
 
     /// The legacy rows of one walk pass as `WalkGrouper` folds them, checked
     /// against the SQL grouping the walk did before it returned occurrences.
     fn walk_pass_rows(conn: &Connection, root: &str, cfg: &str, admitted: &str) -> Vec<WalkRow> {
+        prepare_module_only_enum_inputs(conn);
+        stage_module_walk_fixture(conn, admitted).unwrap();
+        let module_walk_sql = MODULE_WALK_SQL.as_str();
         let grouped = format!(
             "SELECT module_path, blob_id, scope_ordinal, rel_path, placement, mount_blob_id,
-                    mount_start_byte, activation, parent_path, frontier, depth_capped,
+                    mount_start_byte, activation, parent_path, frontier, depth_capped, cycle,
                     (SELECT json_group_array(DISTINCT candidate.value)
                      FROM json_each(walk.path_candidates) AS placed
                      CROSS JOIN json_each(placed.value) AS candidate)
@@ -9911,17 +13803,18 @@ mod tests {
                      CASE WHEN activation <> 1 THEN activation WHEN depth = 256 THEN -1
                           ELSE activation END AS activation,
                      parent_path, frontier, depth = 256 AS depth_capped,
+                     max(cycle AND activation <> 0) AS cycle,
                      json_group_array(DISTINCT json(path_candidate))
                        FILTER (WHERE path_candidate IS NOT NULL) AS path_candidates
-                   FROM ({MODULE_WALK_SQL}) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11) AS walk
+                   FROM ({module_walk_sql}) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11) AS walk
              ORDER BY 1, 4, 5, 6, 7, 8, 10, 11, 2, 3, 9"
         );
         let oracle: Vec<WalkRow> = conn
             .prepare(&grouped)
             .unwrap()
-            .query_map(params![root, cfg, admitted], |row| {
+            .query_map(params![root, cfg], |row| {
                 let mut path_candidates: Vec<String> =
-                    serde_json::from_str(&row.get::<_, String>(11)?).unwrap();
+                    serde_json::from_str(&row.get::<_, String>(12)?).unwrap();
                 path_candidates.sort();
                 Ok(WalkRow {
                     module_path: row.get(0)?,
@@ -9935,6 +13828,7 @@ mod tests {
                     parent_path: row.get(8)?,
                     frontier: row.get(9)?,
                     depth_capped: row.get(10)?,
+                    cycle: row.get(11)?,
                     path_candidates,
                 })
             })
@@ -9942,8 +13836,8 @@ mod tests {
             .map(|row| row.unwrap())
             .collect();
         let mut grouper = WalkGrouper::default();
-        let mut statement = conn.prepare(MODULE_WALK_SQL).unwrap();
-        let mut walked = statement.query(params![root, cfg, admitted]).unwrap();
+        let mut statement = conn.prepare(&MODULE_WALK_SQL).unwrap();
+        let mut walked = statement.query(params![root, cfg]).unwrap();
         while let Some(row) = walked.next().unwrap() {
             grouper.push(row).unwrap();
         }
@@ -9952,6 +13846,119 @@ mod tests {
         assert_eq!(rows, oracle, "Rust grouping must equal the SQL grouping");
         rows
     }
+    fn placed_row(module_path: &str, path: Option<&str>) -> WalkRow {
+        WalkRow {
+            module_path: module_path.to_owned(),
+            blob: path.map(|_| 1),
+            scope: 0,
+            path: path.map(str::to_owned),
+            placement: "path_attribute".to_owned(),
+            mount_blob: None,
+            mount_start: None,
+            activation: 1,
+            parent_path: None,
+            frontier: true,
+            depth_capped: false,
+            cycle: false,
+            path_candidates: Vec::new(),
+        }
+    }
+
+    /// Rejection attributes each path to the first row of the path that has a
+    /// file, else its first enum claim, else the first ancestor row in walk
+    /// order, not the nearest one; a first row without a file does not fall
+    /// back to a later row of the same path. Ancestry is the byte predicate
+    /// "followed by `::`", overlapping separators and an empty prefix included.
+    #[test]
+    fn rejected_container_attribution_and_ancestry() {
+        for path in ["crate:::x", "::a", "a::::b", "crate::m::n", "crate"] {
+            let expected: Vec<&str> = (0..path.len())
+                .filter(|&end| path[end..].starts_with("::"))
+                .map(|end| &path[..end])
+                .collect();
+            assert_eq!(
+                strict_ancestors(path).collect::<Vec<_>>(),
+                expected,
+                "{path}"
+            );
+        }
+        // Rows in `WalkGrouper::finish` order: module path, then file with
+        // absent first.
+        let rows = vec![
+            placed_row("crate", Some("src/lib.rs")),
+            placed_row("crate::a", Some("src/a.rs")),
+            placed_row("crate::a", Some("src/a/mod.rs")),
+            placed_row("crate::a::b", Some("src/a/b.rs")),
+            placed_row("crate::e", Some("src/e.rs")),
+            placed_row("crate::g", Some("src/g.rs")),
+            placed_row("crate::g::n", None),
+            placed_row("crate::g::n", Some("src/g/n/mod.rs")),
+        ];
+        let claim = |path: &str, file: &str| (path.to_owned(), 0, 0, file.to_owned());
+        let enum_claims = vec![
+            claim("crate::e", "src/lib.rs"),
+            claim("crate::f", "src/f_one.rs"),
+            claim("crate::f", "src/f_two.rs"),
+        ];
+        let rejected = BTreeMap::new();
+        let counts = active_placement_counts(&rows, &enum_claims, &rejected);
+        let rejected: BTreeMap<_, _> =
+            newly_rejected_sources(&rows, &enum_claims, &rejected, &counts)
+                .into_iter()
+                .collect();
+        let expected: BTreeMap<String, String> = [
+            ("crate::a", "src/a.rs"),
+            ("crate::a::b", "src/a/b.rs"),
+            ("crate::e", "src/e.rs"),
+            ("crate::f", "src/f_one.rs"),
+            ("crate::g::n", "src/lib.rs"),
+        ]
+        .into_iter()
+        .map(|(path, file)| (path.to_owned(), file.to_owned()))
+        .collect();
+        assert_eq!(rejected, expected);
+        // A later pass keeps the rejections and finds nothing new.
+        let counts = active_placement_counts(&rows, &enum_claims, &rejected);
+        assert_eq!(
+            newly_rejected_sources(&rows, &enum_claims, &rejected, &counts),
+            Vec::<(String, String)>::new()
+        );
+        // A row without a file is an unplaced module before it is a duplicate.
+        assert!(rows.iter().filter(|row| row.blob.is_some()).all(|row| {
+            (row.placement_gap(&counts) == Some("duplicate_placement"))
+                == rejected.contains_key(&row.module_path)
+        }));
+    }
+
+    /// Rejection work is linear in the walk: doubling the duplicated modules
+    /// doubles the collision and declaration-source lookups, where testing
+    /// every row against every collision quadrupled them.
+    #[test]
+    fn rejected_container_propagation_is_linear() {
+        fn probes(modules: usize) -> u64 {
+            let mut rows = vec![placed_row("crate", Some("src/lib.rs"))];
+            for module in 0..modules {
+                rows.push(placed_row(&format!("crate::m{module}"), Some("a.rs")));
+                rows.push(placed_row(&format!("crate::m{module}"), Some("b.rs")));
+                for child in 0..4 {
+                    let path = format!("crate::m{module}::c{child}");
+                    rows.push(placed_row(&path, Some("c.rs")));
+                }
+            }
+            COLLISION_PROBES.with(|probes| probes.set(0));
+            let rejected = BTreeMap::new();
+            let counts = active_placement_counts(&rows, &[], &rejected);
+            let sources = newly_rejected_sources(&rows, &[], &rejected, &counts);
+            assert_eq!(sources.len(), modules * 5);
+            COLLISION_PROBES.with(std::cell::Cell::get)
+        }
+        let small = probes(64);
+        // Each module path misses `crate`, each child finds its module on the
+        // second lookup, and each rejected path is one source lookup.
+        assert_eq!(small, 64 * (2 + 4 * 2 + 5));
+        assert_eq!(probes(128), 2 * small);
+    }
+
     use brokk_bifrost_test_macros::hardwon;
 
     /// Publishes one empty Rust file as a complete source blob and returns its oid.
@@ -9974,12 +13981,19 @@ mod tests {
             insert: |tx, blob, facts, cancellation| {
                 let root = facts.rust_modules.as_ref().unwrap().root;
                 let occurrence = facts.occurrences.occurrence(root);
+                let (item_logical_rows, _) = source_facts::rust_items::rust_item_source_cost(
+                    &facts.rust_items,
+                    &facts.rust_types,
+                );
                 tx.execute(
-                        "INSERT INTO source_rust_module_manifests
-                         (blob_id,facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance)
-                         VALUES(?1,1,?2,?3,?4,?5)",
+                        "INSERT INTO source_rust_manifests(
+                           blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,
+                           item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,
+                           macro_contexts_version,census_version,impl_count,boundary_count,arguments_version)
+                         VALUES(?1,1,?2,?3,?4,?5,2,?6,0,1,1,1,1,0,0,1)",
                         params![blob, root.get(), occurrence.range.start_byte, occurrence.range.end_byte,
-                            source_facts::provenance_code(occurrence.provenance)],
+                            source_facts::provenance_code(occurrence.provenance),
+                            i64::try_from(item_logical_rows).expect("fixture item rows fit SQLite INTEGER")],
                     )?;
                 tx.execute(
                     "INSERT INTO source_rust_module_scopes VALUES(?1,0,NULL,NULL,'',1,NULL)",
@@ -10026,17 +14040,17 @@ mod tests {
                       supertype_count,child_count,import_statement_count,type_identifier_count,
                       is_complete,source_facts_version,publication_witness,declaration_visibility_version)
                      VALUES(?1,'rust',0,'',0,0,0,0,0,0,0,0,1,?2,1,?3)",
-                        params![blob, source_facts::SOURCE_FACTS_VERSION,
+                        params![blob, brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(crate::analyzer::Language::Rust).facts_version,
                             brokk_bifrost_core::analyzer::source_facts::SOURCE_DECLARATION_VISIBILITY_VERSION],
                     )?;
                     let cancellation = crate::CancellationToken::default();
-                    source_facts::insert_source_facts_tx(
+                    source_facts::insert_source_facts_with_storage_tx(
                         Some(&storage),
                         &tx,
                         blob,
+                        brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(crate::analyzer::Language::Rust),
                         &facts,
-                        &[],
-                        &[],
+                        source_facts::SourceDeclarationLinks::default(),
                         &cancellation,
                     )?;
                     let bundle = resolution::PreparedResolutionBundle::new(
@@ -10056,7 +14070,7 @@ mod tests {
                         blob,
                         "rust",
                         &bundle,
-                        &cancellation
+                        &mut Default::default(), &cancellation
                     )?);
                     assert!(
                         super::super::unit_summaries::member_input_selected(
@@ -10180,9 +14194,9 @@ mod tests {
                 .conn
                 .execute(|conn| -> rusqlite::Result<_> {
                     [
-                        "rust_crate_topologies",
-                        "rust_crate_containers",
-                        "rust_crate_versions",
+                        "resolution_unit_summaries",
+                        "resolution_unit_summary_containers",
+                        "resolution_unit_summary_versions",
                     ]
                     .into_iter()
                     .map(|table| {
@@ -10276,6 +14290,7 @@ mod tests {
             unit: &super::super::unit_summaries::UnitInputs,
             dependencies: &[super::super::unit_summaries::ConsumedDependency],
             summary_id: i64,
+            outputs: &super::super::unit_summaries::UnitOutputs,
             reader: &mut super::super::unit_summaries::ForeignReader<'_>,
         ) -> Result<usize> {
             super::super::rust_unit_summaries::RustUnitSummaries.write_language_rows(
@@ -10284,6 +14299,7 @@ mod tests {
                 unit,
                 dependencies,
                 summary_id,
+                outputs,
                 reader,
             )
         }
@@ -10368,9 +14384,9 @@ mod tests {
                 .conn
                 .execute(|conn| -> rusqlite::Result<_> {
                     [
-                        "rust_crate_topologies",
-                        "rust_crate_containers",
-                        "rust_crate_versions",
+                        "resolution_unit_summaries",
+                        "resolution_unit_summary_containers",
+                        "resolution_unit_summary_versions",
                     ]
                     .into_iter()
                     .map(|table| {
@@ -10444,7 +14460,7 @@ mod tests {
             .unwrap();
         });
         store
-            .publish_manifest_bindings(&snapshot, None, move || {
+            .publish_manifest_bindings(&snapshot, None, true, Vec::new(), move || {
                 Ok((ManifestBindingRoster::Detached(BTreeSet::from([key])), ()))
             })
             .unwrap();
@@ -10457,7 +14473,7 @@ mod tests {
             .unwrap();
 
         let error = store
-            .publish_manifest_bindings(&snapshot, None, move || {
+            .publish_manifest_bindings(&snapshot, None, true, Vec::new(), move || {
                 Ok((ManifestBindingRoster::Detached(BTreeSet::from([key])), ()))
             })
             .unwrap_err();
@@ -10514,7 +14530,7 @@ mod tests {
             ..snapshot
         };
         store
-            .publish_manifest_bindings(&recreated, None, move || {
+            .publish_manifest_bindings(&recreated, None, true, Vec::new(), move || {
                 Ok((ManifestBindingRoster::Detached(BTreeSet::from([key])), ()))
             })
             .unwrap();
@@ -10567,7 +14583,7 @@ mod tests {
             .unwrap();
         });
         store
-            .publish_manifest_bindings(&snapshot(1), None, || {
+            .publish_manifest_bindings(&snapshot(1), None, true, Vec::new(), || {
                 Ok((ManifestBindingRoster::Detached(BTreeSet::new()), ()))
             })
             .unwrap();
@@ -10575,9 +14591,15 @@ mod tests {
         // a Cargo interval that the older detached pass must leave alone.
         for (revision, cargo_key) in [(2, [2; 32]), (3, [3; 32])] {
             store
-                .publish_manifest_bindings(&snapshot(revision), None, move || {
+                .publish_manifest_bindings(&snapshot(revision), None, true, Vec::new(), move || {
                     Ok((
-                        ManifestBindingRoster::Cargo(BTreeMap::from([(cargo_key, 1)])),
+                        ManifestBindingRoster::Cargo(BTreeMap::from([(
+                            cargo_key,
+                            ManifestBinding {
+                                manifest_file_version_id: Some(1),
+                                eligible: Some(true),
+                            },
+                        )])),
                         (),
                     ))
                 })
@@ -10585,7 +14607,7 @@ mod tests {
         }
         let detached_key = [4; 32];
         store
-            .publish_manifest_bindings(&snapshot(2), None, move || {
+            .publish_manifest_bindings(&snapshot(2), None, true, Vec::new(), move || {
                 Ok((
                     ManifestBindingRoster::Detached(BTreeSet::from([detached_key])),
                     (),
@@ -10594,7 +14616,7 @@ mod tests {
             .unwrap();
 
         store
-            .publish_manifest_bindings(&snapshot(2), None, || {
+            .publish_manifest_bindings(&snapshot(2), None, true, Vec::new(), || {
                 Ok((ManifestBindingRoster::Detached(BTreeSet::new()), ()))
             })
             .unwrap();
@@ -10614,7 +14636,7 @@ mod tests {
             );
         }
         store
-            .publish_manifest_bindings(&snapshot(2), None, move || {
+            .publish_manifest_bindings(&snapshot(2), None, true, Vec::new(), move || {
                 Ok((
                     ManifestBindingRoster::Detached(BTreeSet::from([detached_key])),
                     (),
@@ -10655,8 +14677,225 @@ mod tests {
             binding(&detached_key, 3, DetachedKind),
             FailClosed(Unpublished)
         );
-        assert_eq!(binding(&[2; 32], 2, Library), Bound(1));
-        assert_eq!(binding(&[3; 32], 3, Library), Bound(1));
+        assert_eq!(
+            binding(&[2; 32], 2, Library),
+            Bound {
+                manifest_file_version_id: 1,
+                eligible: true,
+            }
+        );
+        assert_eq!(
+            binding(&[3; 32], 3, Library),
+            Bound {
+                manifest_file_version_id: 1,
+                eligible: true,
+            }
+        );
+    }
+
+    #[test]
+    fn eligibility_only_change_at_the_same_revision_rotates_the_binding_interval() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = WorkspaceId("a".repeat(64));
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: workspace.clone(),
+            lang: "rust".into(),
+            generation: GenerationId::BOOTSTRAP,
+            revision: 2,
+        };
+        let key = [7; 32];
+        let id = workspace.clone();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute(
+                "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES
+                 (?1,'rust',0,1), (?1,'rust',0,2)",
+                [id.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workspace_file_versions
+                 (file_version_id, workspace_id, lang, generation, rel_path, blob_oid,
+                  input_kind, valid_from, file_present)
+                 VALUES(1,?1,'rust',0,'Cargo.toml',printf('%040x',1),'configuration',1,1)",
+                [id.as_str()],
+            )
+            .unwrap();
+        });
+        let publish = |eligible: bool| {
+            store
+                .publish_manifest_bindings(&snapshot, None, true, Vec::new(), move || {
+                    Ok((
+                        ManifestBindingRoster::Cargo(BTreeMap::from([(
+                            key,
+                            ManifestBinding {
+                                manifest_file_version_id: Some(1),
+                                eligible: Some(eligible),
+                            },
+                        )])),
+                        (),
+                    ))
+                })
+                .unwrap();
+        };
+        publish(true);
+        publish(false);
+
+        let conn = store.conn.lock().unwrap();
+        let intervals = conn
+            .prepare(
+                "SELECT valid_from, valid_until, eligible FROM rust_unit_manifest_bindings
+                 WHERE unit_key=?1 ORDER BY binding_id",
+            )
+            .unwrap()
+            .query_map([key], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<bool>>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            intervals,
+            [(2, Some(2), Some(true)), (2, None, Some(false))],
+            "an eligibility-only change at the same revision replaces the open interval"
+        );
+        assert_eq!(
+            rust_unit_manifest_binding(
+                &conn,
+                &workspace,
+                GenerationId::BOOTSTRAP,
+                &key,
+                2,
+                RustCallerTargetKind::Library,
+            )
+            .unwrap(),
+            RustUnitManifestBinding::Bound {
+                manifest_file_version_id: 1,
+                eligible: false,
+            },
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#11173: an upgraded cache could not verify a retained revision's pre-migration NULL bindings against newer history"
+    )]
+    fn manifest_binding_historical_verification_accepts_pre_migration_null_eligibility() {
+        use RustCallerTargetKind::Library;
+        use RustUnitManifestBinding::FailClosed;
+        use RustUnitManifestBindingFailure::Mismatched;
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = WorkspaceId("b".repeat(64));
+        let snapshot = |revision| WorkspaceSnapshotId {
+            workspace_id: workspace.clone(),
+            lang: "rust".into(),
+            generation: GenerationId::BOOTSTRAP,
+            revision,
+        };
+        let id = workspace.clone();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute(
+                "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES
+                     (?1,'rust',0,1), (?1,'rust',0,2)",
+                [id.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workspace_file_versions
+                     (file_version_id, workspace_id, lang, generation, rel_path, blob_oid,
+                      input_kind, valid_from, file_present, valid_until)
+                     VALUES(1,?1,'rust',0,'Cargo.toml',printf('%040x',1),'configuration',1,1,2),
+                           (2,?1,'rust',0,'Cargo.toml',printf('%040x',2),'configuration',2,1,NULL)",
+                [id.as_str()],
+            )
+            .unwrap();
+        });
+        let key = [5; 32];
+        let publish = |revision: i64, manifest: i64| -> Result<()> {
+            store.publish_manifest_bindings(
+                &snapshot(revision),
+                None,
+                true,
+                Vec::new(),
+                move || {
+                    Ok((
+                        ManifestBindingRoster::Cargo(BTreeMap::from([(
+                            key,
+                            ManifestBinding {
+                                manifest_file_version_id: Some(manifest),
+                                eligible: Some(true),
+                            },
+                        )])),
+                        (),
+                    ))
+                },
+            )
+        };
+        publish(1, 1).unwrap();
+        // The newer revision rotates the binding and leaves its own receipt.
+        publish(2, 2).unwrap();
+        // The upgrade leaves the binding the older revision retains without a
+        // recorded eligibility.
+        let id = workspace.clone();
+        store
+            .conn
+            .execute_fixture(move |conn| {
+                conn.execute(
+                    "UPDATE rust_unit_manifest_bindings SET eligible=NULL
+                     WHERE workspace_id=?1 AND generation=0
+                       AND valid_from=1 AND valid_until=2",
+                    [id.as_str()],
+                )
+            })
+            .unwrap();
+
+        // Publishing the retained older revision verifies against the newer
+        // receipt: unrecorded NULL eligibility agrees with the discovered one.
+        publish(1, 1).unwrap();
+        // It never excuses a disagreeing manifest version.
+        let error = publish(1, 2).unwrap_err();
+        assert!(error.to_string().contains("disagrees with them"), "{error}");
+
+        let conn = store.conn.lock().unwrap();
+        let intervals = conn
+            .prepare(
+                "SELECT valid_from, valid_until, manifest_file_version_id, eligible
+                 FROM rust_unit_manifest_bindings WHERE unit_key=?1 ORDER BY binding_id",
+            )
+            .unwrap()
+            .query_map([key], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<bool>>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            intervals,
+            [(1, Some(2), Some(1), None), (2, None, Some(2), Some(true))],
+            "historical verification must not rewrite the retained interval"
+        );
+        assert_eq!(
+            rust_unit_manifest_binding(
+                &conn,
+                &workspace,
+                GenerationId::BOOTSTRAP,
+                &key,
+                1,
+                Library,
+            )
+            .unwrap(),
+            FailClosed(Mismatched),
+            "NULL eligibility never certifies a reader"
+        );
     }
 
     #[test]
@@ -10698,7 +14937,7 @@ mod tests {
             "a separate unclassified missing dependency still blocks"
         );
         conn.execute(
-            "INSERT INTO temp.rust_schedule_live VALUES(?1,1)",
+            "INSERT INTO temp.rust_schedule_live VALUES(?1,1,NULL)",
             params![failed.as_slice()],
         )
         .unwrap();
@@ -10954,6 +15193,263 @@ mod tests {
             .unwrap();
     }
 
+    /// The admission of a scoped pass keeps every clause that guards against an
+    /// unfinished or superseded base, while admitting a finished partial receipt
+    /// (#15954).
+    #[test]
+    fn scoped_admission_admits_a_partial_receipt_and_refuses_an_unfinished_or_moved_base() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let generation = store
+            .ensure_language_epoch_value("rust", "scoped-admission")
+            .unwrap();
+        let version = super::super::rust_source_listing_derivation_identity();
+        let first = store
+            .sync_workspace_inputs_with_rust_listing(
+                &super::super::WorkspaceId("a".repeat(64)),
+                "rust",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                Some(crate::analyzer::store::RustListingInput::new(
+                    version,
+                    Vec::new(),
+                )),
+            )
+            .unwrap();
+        store.reconcile_rust_crates_unless_current(&first).unwrap();
+        // Only the certificate differs: no file version changed.
+        let second = store
+            .publish_rust_source_listing(
+                &first,
+                store
+                    .capture_workspace_projection_incarnation(&first)
+                    .unwrap(),
+                crate::analyzer::store::RustListingInput::new(
+                    version,
+                    vec![("src/link.rs".into(), "symlink".into())],
+                ),
+                Default::default(),
+            )
+            .unwrap();
+        let (base, moved) = (first.clone(), second);
+        store
+            .conn
+            .execute_fixture(move |conn| -> Result<()> {
+                let admitted = |from: &WorkspaceSnapshotId, to: &WorkspaceSnapshotId| {
+                    package_routes::admit_scoped_base(conn, from, to)
+                };
+                assert!(admitted(&base, &base)?, "a finished base is admitted");
+                assert!(
+                    !admitted(&base, &moved)?,
+                    "a changed listing certificate refuses a scoped pass"
+                );
+                conn.execute_batch("SAVEPOINT admission")?;
+                conn.execute(
+                    "UPDATE rust_package_route_publications SET complete=0
+                     WHERE workspace_id=?1 AND generation=?2 AND revision=?3",
+                    params![
+                        base.workspace_id.as_str(),
+                        base.generation.get(),
+                        base.revision
+                    ],
+                )?;
+                assert!(
+                    admitted(&base, &base)?,
+                    "a finished partial receipt is admitted"
+                );
+                conn.execute(
+                    "INSERT INTO rust_package_route_active_attempts(workspace_id,generation,revision,incarnation,attempt_id)
+                     VALUES(?1,?2,?3,0,zeroblob(16))",
+                    params![
+                        base.workspace_id.as_str(),
+                        base.generation.get(),
+                        base.revision
+                    ],
+                )?;
+                assert!(
+                    !admitted(&base, &base)?,
+                    "an unfinished attempt refuses a scoped pass"
+                );
+                conn.execute_batch("ROLLBACK TO admission; RELEASE admission")?;
+                conn.execute_batch("SAVEPOINT admission")?;
+                conn.execute(
+                    "DELETE FROM rust_crate_reconciliations WHERE workspace_id=?1 AND generation=?2",
+                    params![base.workspace_id.as_str(), base.generation.get()],
+                )?;
+                assert!(
+                    !admitted(&base, &base)?,
+                    "a receipt without a current reconcile marker refuses a scoped pass"
+                );
+                conn.execute_batch("ROLLBACK TO admission; RELEASE admission")?;
+                conn.execute_batch("SAVEPOINT admission")?;
+                conn.execute(
+                    "INSERT INTO rust_unit_manifest_binding_receipts(workspace_id,lang,generation,revision,roster,derivation_identity)
+                     VALUES(?1,'rust',?2,?3,'cargo',?4)",
+                    params![
+                        base.workspace_id.as_str(),
+                        base.generation.get(),
+                        moved.revision,
+                        derivation_identity().as_slice()
+                    ],
+                )?;
+                assert!(
+                    !admitted(&base, &base)?,
+                    "a later publication refuses a scoped pass"
+                );
+                conn.execute_batch("ROLLBACK TO admission; RELEASE admission")?;
+                assert!(admitted(&base, &base)?);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    #[hardwon(
+        "#17094: cancellation inside Cargo discovery must not publish a partial roster or feature receipt"
+    )]
+    fn cancelled_cargo_discovery_preserves_publications_and_retries() {
+        use super::super::{
+            RustListingInput, WorkspaceConfigurationInput, WorkspaceFileRow, WorkspaceId,
+            rust_source_listing_derivation_identity,
+        };
+        use crate::analyzer::Language;
+
+        let rows = |store: &AnalyzerStore| {
+            store
+                .conn
+                .execute(|conn| -> rusqlite::Result<_> {
+                    [
+                        "rust_resolution_unit_summary_versions",
+                        "rust_feature_discoveries",
+                        "rust_feature_projections",
+                        "resolution_unit_summary_versions",
+                        "rust_package_route_publications",
+                        "rust_unit_manifest_binding_receipts",
+                        "rust_crate_reconciliations",
+                    ]
+                    .into_iter()
+                    .map(|table| {
+                        let mut statement =
+                            conn.prepare(&format!("SELECT * FROM {table} ORDER BY 1,2,3"))?;
+                        let columns = statement.column_count();
+                        statement
+                            .query_map([], |row| {
+                                (0..columns).map(|index| row.get(index)).collect()
+                            })?
+                            .collect()
+                    })
+                    .collect::<rusqlite::Result<Vec<Vec<Vec<rusqlite::types::Value>>>>>()
+                })
+                .unwrap()
+        };
+        for phase in [CargoDiscoveryPhase::Broad, CargoDiscoveryPhase::Targets] {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let generation = store
+                .ensure_language_epoch_value("rust", "cancel-cargo-discovery")
+                .unwrap();
+            store
+                .ensure_resolution_producer_epoch("rust", Language::Rust)
+                .unwrap();
+            let oid = publish_empty_member(&store, generation);
+            let files: Vec<_> = (0..4)
+                .map(|index| WorkspaceFileRow {
+                    rel_path: format!("crate{index}/src/lib.rs"),
+                    blob_oid: oid,
+                    decision: None,
+                })
+                .collect();
+            let configuration: Vec<_> = (0..4)
+                .map(|index| {
+                    WorkspaceConfigurationInput::new(
+                        format!("crate{index}/Cargo.toml"),
+                        format!("[package]\nname='crate{index}'\nversion='0.1.0'\n")
+                            .into_bytes()
+                            .into_boxed_slice(),
+                    )
+                })
+                .collect();
+            let snapshot = store
+                .sync_workspace_inputs_with_rust_listing(
+                    &WorkspaceId("a".repeat(64)),
+                    "rust",
+                    generation,
+                    &files,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &configuration,
+                    &[],
+                    &[],
+                    &[],
+                    Some(RustListingInput::new(
+                        rust_source_listing_derivation_identity(),
+                        Vec::new(),
+                    )),
+                )
+                .unwrap();
+            store
+                .reconcile_rust_crates_unless_current(&snapshot)
+                .unwrap();
+            let before = rows(&store);
+            let cancellation = crate::CancellationToken::default();
+            // Stop after progress begins in each checked store entry point.
+            // The Rust crate separately exercises interruption in the feature loop.
+            CANCEL_CARGO_DISCOVERY_PHASE.with(|slot| slot.set(Some((phase, 3))));
+            let report = store
+                .reconcile_rust_crates_with_language(
+                    &snapshot,
+                    store
+                        .capture_workspace_projection_incarnation(&snapshot)
+                        .unwrap(),
+                    CrateReconcileScope::Everything,
+                    Box::new(super::super::rust_unit_summaries::RustUnitSummaries),
+                    cancellation.clone(),
+                    Default::default(),
+                    HashSet::new(),
+                    None,
+                )
+                .unwrap();
+            assert!(cancellation.is_cancelled() && report.cancelled);
+            assert!(
+                CANCEL_CARGO_DISCOVERY_PHASE.with(|slot| slot.get().is_none()),
+                "the selected discovery callback was not reached"
+            );
+            assert_eq!(
+                rows(&store),
+                before,
+                "cancelled discovery must not advance completed publications"
+            );
+            let report = store
+                .reconcile_rust_crates_with_language(
+                    &snapshot,
+                    store
+                        .capture_workspace_projection_incarnation(&snapshot)
+                        .unwrap(),
+                    CrateReconcileScope::Everything,
+                    Box::new(super::super::rust_unit_summaries::RustUnitSummaries),
+                    crate::CancellationToken::default(),
+                    Default::default(),
+                    HashSet::new(),
+                    None,
+                )
+                .unwrap();
+            assert!(
+                !report.cancelled && report.failed.is_empty(),
+                "retry must complete: {report:?}"
+            );
+        }
+    }
+
     #[test]
     #[hardwon(
         "#11173: a cancelled topology reconcile still retired units and moved the reconciliation marker"
@@ -11006,40 +15502,18 @@ mod tests {
                 .conn
                 .execute(move |conn| -> Result<()> {
                     let _fixture = super::super::sealed_families::Fixture::new(conn);
+                    conn.execute("INSERT OR IGNORE INTO resolution_producer_epochs VALUES('rust','cancel-finalization')", [])?;
                     conn.execute(
-                        SQL_RUST_CRATE_TOPOLOGIES_10,
-                        params![
-                            [8u8; 32].as_slice(),
-                            [9u8; 32].as_slice(),
-                            "cancel-finalization",
-                            "detached",
-                            "gone.rs",
-                            "2021",
-                            "[]",
-                            1,
-                            "std",
-                            1,
-                            0,
-                            "none",
-                            "",
-                        ],
+                        "INSERT INTO resolution_unit_summaries(lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state,consumed_count) VALUES('rust','rust_crate',?1,?2,(SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='rust'),?3,1,zeroblob(32),'complete',0)",
+                        params![[9u8;32].as_slice(),[8u8;32].as_slice(),super::super::rust_unit_summaries::rust_unit_summary_derivation_identity()],
                     )?;
-                    let topology = conn.last_insert_rowid();
-                    conn.execute(
-                        SQL_RUST_CRATE_TOPOLOGIES_14,
-                        params![[7u8; 32].as_slice(), topology],
-                    )?;
-                    conn.execute(
-                        SQL_RUST_CRATE_VERSIONS_17,
-                        params![
-                            first.workspace_id.as_str(),
-                            generation.0,
-                            [9u8; 32].as_slice(),
-                            first.revision,
-                            Option::<i64>::None,
-                            topology,
-                        ],
-                    )?;
+                    let summary = conn.last_insert_rowid();
+                    conn.execute("INSERT INTO rust_resolution_unit_summary_walk_state VALUES(?1,0,0,0)", [summary])?;
+                    conn.execute("INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable) VALUES(?1,'detached','gone.rs','2021','std',jsonb('[]'),1,0)", [summary])?;
+                    conn.execute("INSERT INTO resolution_unit_summary_reads VALUES(?1,0,'context_publication',zeroblob(32),?2)", params![summary,[8u8;32].as_slice()])?;
+                    conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(?1,'rust',?2,?3,?4,?5)", params![first.workspace_id.as_str(),generation.0,[9u8;32].as_slice(),first.revision,summary])?;
+                    conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(?1,'rust',?2,?3,?4,?5)", params![first.workspace_id.as_str(),generation.0,[9u8;32].as_slice(),first.revision,summary])?;
+                    conn.execute("INSERT INTO rust_unit_manifest_bindings(workspace_id,lang,generation,unit_key,valid_from,eligible) VALUES(?1,'rust',?2,?3,?4,1)", params![first.workspace_id.as_str(),generation.0,[9u8;32].as_slice(),first.revision])?;
                     Ok(())
                 })
                 .unwrap();
@@ -11050,7 +15524,7 @@ mod tests {
                 .conn
                 .execute(|conn| -> rusqlite::Result<_> {
                     let projections = [
-                        "rust_crate_versions",
+                        "rust_resolution_unit_summary_versions",
                         "rust_feature_discoveries",
                         "rust_feature_projections",
                         "resolution_unit_summary_versions",
@@ -11192,6 +15666,7 @@ mod tests {
                 .conn
                 .execute(|conn| -> rusqlite::Result<()> {
                     let _fixture = super::super::sealed_families::Fixture::new(conn);
+                    let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(crate::analyzer::Language::Rust);
                     conn.execute(
                         "INSERT INTO blob_meta(
                            blob_id, lang, contains_tests, content_package, stored_unit_count,
@@ -11199,26 +15674,28 @@ mod tests {
                            child_count, import_statement_count, type_identifier_count, is_complete,
                            source_facts_version, publication_witness
                          ) SELECT id, lang, 0, '', 0, 0, 0, 0, 0, 0, 0, 0, 1, ?1, id FROM blobs",
-                        [super::super::source_facts::SOURCE_FACTS_VERSION],
+                        [identity.facts_version],
                     )?;
-                    conn.execute_batch(
+                    conn.execute(
                         "INSERT INTO source_fact_manifests(
                            blob_id, facts_version, source_bytes, occurrence_count, declaration_count,
                            declaration_unit_count, node_count, role_count, occurrence_role_count,
-                           logical_rows, payload_bytes, publication_state
-                         ) SELECT blob_id, source_facts_version, 0, 1, 0, 0, 0, 0, 0, 8, 0, 'building'
-                           FROM blob_meta;
-                         INSERT INTO source_occurrence_arenas
+                           logical_rows, payload_bytes, publication_state, structural_format_identity
+                         ) SELECT blob_id, source_facts_version, 0, 1, 0, 0, 0, 0, 0, 8, 0, 'building', ?1
+                           FROM blob_meta",
+                        [identity.witness.as_ref().map(|w| w.as_slice())],
+                    )?;
+                    conn.execute_batch(
+                        "INSERT INTO source_occurrence_arenas
                            SELECT id, jsonb('[[0,0,1,1,0]]') FROM blobs;
-                         INSERT INTO source_rust_module_manifests SELECT 0, id, 1, 0, 0, 0 FROM blobs;
+                         INSERT INTO source_rust_manifests(blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,macro_contexts_version,census_version,impl_count,boundary_count,arguments_version)
+                         SELECT id,1,0,0,0,0,2,4,0,1,1,1,1,0,0,1 FROM blobs;
                          INSERT INTO source_rust_module_scopes
                            SELECT id, 0, NULL, NULL, '', 1, NULL FROM blobs;
                          INSERT INTO source_rust_module_inventory SELECT id, 0, 0, NULL, '' FROM blobs;
-                         INSERT INTO source_rust_item_manifests SELECT id, 2, 4, 0, 1, 1, 1 FROM blobs;
                          INSERT INTO source_rust_item_syntax SELECT id, 0, 0 FROM blobs;
                          INSERT INTO source_rust_item_contexts
                            SELECT id, 0, 0, NULL, NULL, 0, 0, 0, 0, NULL FROM blobs;
-                         INSERT INTO source_rust_impl_census_files SELECT id, 1, 0, 0, 1 FROM blobs;
                          UPDATE source_fact_manifests SET publication_state='complete';
                          INSERT INTO resolution_fragment_interiors(
                            blob_id, lang, semantic_language, producer_epoch, interior_digest,
@@ -11292,15 +15769,15 @@ mod tests {
                 .conn
                 .execute(|conn| {
                     let mut stmt = conn.prepare(
-                        "SELECT topology.crate_name, summary.summary_digest,
+                        "SELECT context.crate_name, summary.summary_digest,
                             summary.output_digest, summary.interface_digest
                      FROM resolution_unit_summary_versions version
                      JOIN rust_resolution_unit_summary_versions rust_version
                        USING(workspace_id, lang, generation, unit_key, profile_digest, valid_from)
                      JOIN resolution_unit_summaries summary ON summary.summary_id = version.summary_id
-                     JOIN rust_crate_topologies topology USING(topology_id)
+                     JOIN rust_resolution_unit_summary_contexts context ON context.summary_id=version.summary_id
                      WHERE version.valid_until IS NULL
-                     ORDER BY topology.crate_name",
+                     ORDER BY context.crate_name",
                     )?;
                     stmt.query_map([], |row| {
                         Ok((
@@ -11335,13 +15812,13 @@ mod tests {
         );
         store.take_rust_staged_measurements_for_test();
         // A summary-only rotation cancelled after topology commit and before
-        // the summary barrier leaves the old summary and an unattested frontier.
+        // the summary barrier leaves the old summary without a reusable frontier.
         let loose_key = store
             .conn
             .execute(|conn| -> rusqlite::Result<CrateKey> {
                 let _fixture = super::super::sealed_families::Fixture::new(conn);
                 let loose_key: CrateKey = conn.query_row(
-                    "SELECT crate_key FROM rust_crate_topologies WHERE crate_name='loose.rs'",
+                    "SELECT summary.unit_key FROM resolution_unit_summaries summary JOIN rust_resolution_unit_summary_contexts context USING(summary_id) WHERE context.crate_name='loose.rs'",
                     [],
                     |row| row.get(0),
                 )?;
@@ -11362,8 +15839,7 @@ mod tests {
                 );
                 assert_eq!(
                     conn.execute(
-                        "UPDATE rust_content_frontiers SET summary_id=NULL, publication_context=NULL
-                         WHERE consumer_unit=?1",
+                        "DELETE FROM rust_content_frontiers WHERE consumer_unit=?1",
                         [loose_key.as_slice()],
                     )?,
                     1
@@ -11384,10 +15860,7 @@ mod tests {
         // Step through cancellation checks until the late retry has entered
         // the exporter. Its entry event distinguishes this from cancelling
         // after topology reuse but before entering the drain.
-        let late_retry_events = [
-            S1Event::LegacyTopologyVerified(loose_key),
-            S1Event::ExporterStarted(loose_key),
-        ];
+        let late_retry_event = S1Event::ExporterStarted(loose_key);
         let mut cancelled_in_drain = false;
         for checks in 1..=256 {
             let token = crate::CancellationToken::cancel_after_checks_for_test(checks);
@@ -11419,16 +15892,36 @@ mod tests {
                             tested_snapshot.revision
                         ],
                     )?;
-                    assert!(package_routes::covered_base(conn, &tested_snapshot)?);
+                    // Every probe starts from the original completed base.
+                    // A cancelled attempt may leave its provisional detached
+                    // receipt uncertified, so restore the fixture's original
+                    // certified receipt along with its removed active attempt.
+                    conn.execute(
+                        "UPDATE rust_unit_manifest_binding_receipts SET discovery_complete=1
+                        WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3",
+                        params![
+                            tested_snapshot.workspace_id.as_str(),
+                            tested_snapshot.generation.get(),
+                            tested_snapshot.revision
+                        ],
+                    )?;
+                    assert!(package_routes::admit_scoped_base(
+                        conn,
+                        &tested_snapshot,
+                        &tested_snapshot
+                    )?);
                     Ok(())
                 })
                 .unwrap();
-            if events == late_retry_events {
-                eprintln!("Cancelled in late detached retry: checks={checks}, events={events:?}");
+            if events.contains(&late_retry_event) {
                 assert!(
-                    report.rust_topology_reuse_owners.contains(&loose_key)
-                        && report.rust_produced_owners.is_empty(),
-                    "cancellation must follow topology reuse and precede product publication: {report:?}"
+                    !events.contains(&S1Event::Hit(loose_key))
+                        && !events.contains(&S1Event::LegacyTopologyVerified(loose_key)),
+                    "a missing frontier must not be admitted: {events:?}"
+                );
+                assert!(
+                    report.rust_produced_owners.is_empty(),
+                    "cancellation must precede detached product publication: {report:?}"
                 );
                 cancelled_in_drain = true;
                 break;
@@ -11446,15 +15939,12 @@ mod tests {
             crate::CancellationToken::default(),
         );
         assert!(!retry.cancelled && retry.failed.is_empty(), "{retry:?}");
-        let measurements = store.take_rust_staged_measurements_for_test();
-        assert_eq!(
-            measurements
-                .iter()
-                .filter(|entry| entry.forced_summary_products)
-                .map(|entry| entry.crate_name.as_str())
-                .collect::<Vec<_>>(),
-            ["loose.rs"],
-            "{measurements:?}"
+        let retry_events = take_s1_events_for_test(&store);
+        assert!(retry_events.contains(&S1Event::ExporterStarted(loose_key)));
+        assert!(
+            !retry_events.contains(&S1Event::Hit(loose_key))
+                && !retry_events.contains(&S1Event::LegacyTopologyVerified(loose_key)),
+            "the missing frontier must not authorize reuse: {retry_events:?}"
         );
 
         let (fresh_store, fresh_snapshot) = setup();
@@ -11536,8 +16026,8 @@ mod tests {
              INSERT INTO source_rust_module_declarations VALUES
                (1,0,'inner',NULL,NULL,NULL,NULL),(2,0,'child',NULL,NULL,NULL,NULL);
              CREATE TABLE source_rust_module_scopes(blob_id,ordinal,parent_ordinal,declaration_id);
-             CREATE TABLE source_rust_declaration_properties(blob_id,declaration_id,cfg_condition);
-             INSERT INTO source_rust_declaration_properties VALUES(2,0,'always');
+             CREATE TABLE source_rust_declaration_properties(blob_id,declaration_id,cfg_condition, macro_exported DEFAULT 0, declaration_kind DEFAULT 4, nearest_declaration_boundary DEFAULT 0);
+             INSERT INTO source_rust_declaration_properties(blob_id,declaration_id,cfg_condition) VALUES(2,0,'always');
              CREATE TABLE source_rust_module_routes(blob_id,ordinal,scope_ordinal,declaration_id);
              INSERT INTO source_rust_module_routes VALUES(1,0,0,0),(2,0,0,0);
              CREATE TABLE source_rust_module_route_gates(blob_id,route_ordinal,invocation_occurrence_id);
@@ -11548,7 +16038,7 @@ mod tests {
         ).unwrap();
         let off = encode_rust_cfg_condition(&RustCfgCondition::Atom("feature = \"off\"".into()));
         conn.execute(
-            "INSERT INTO source_rust_declaration_properties VALUES(1,0,?1)",
+            "INSERT INTO source_rust_declaration_properties(blob_id,declaration_id,cfg_condition) VALUES(1,0,?1)",
             [off],
         )
         .unwrap();
@@ -11611,7 +16101,7 @@ mod tests {
                (1,2,'n',NULL,NULL,NULL,NULL),
                (2,0,'g',NULL,'gen.inc',NULL,NULL);
              CREATE TABLE source_rust_module_scopes(blob_id,ordinal,parent_ordinal,declaration_id);
-             CREATE TABLE source_rust_declaration_properties(blob_id,declaration_id,cfg_condition);
+             CREATE TABLE source_rust_declaration_properties(blob_id,declaration_id,cfg_condition, macro_exported DEFAULT 0, declaration_kind DEFAULT 4, nearest_declaration_boundary DEFAULT 0);
              CREATE TABLE source_rust_module_routes(blob_id,ordinal,scope_ordinal,declaration_id);
              INSERT INTO source_rust_module_routes VALUES(1,0,0,0),(1,1,0,1),(1,2,0,2),(2,0,0,0);
              CREATE TABLE source_rust_module_route_gates(blob_id,route_ordinal,invocation_occurrence_id);
@@ -11628,7 +16118,7 @@ mod tests {
             (2, 0, RustCfgCondition::Always),
         ] {
             conn.execute(
-                "INSERT INTO source_rust_declaration_properties VALUES(?1,?2,?3)",
+                "INSERT INTO source_rust_declaration_properties(blob_id,declaration_id,cfg_condition) VALUES(?1,?2,?3)",
                 params![blob, declaration, encode_rust_cfg_condition(&condition)],
             )
             .unwrap();
@@ -11685,6 +16175,7 @@ mod tests {
     #[hardwon(
         "4fb16a86137c: duplicate module placements leaked macro_use scope into item decisions"
     )]
+    #[hardwon("#15837: an unknown child macro shadow did not open the invocation inventory")]
     fn duplicate_module_placements_do_not_supply_macro_scope() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let conn = Connection::open_in_memory().unwrap();
@@ -11712,8 +16203,9 @@ mod tests {
                (1,0,'duplicate',NULL,'macros.rs',NULL,NULL,0),
                (1,1,'duplicate',NULL,'macros.rs',NULL,NULL,1);
              CREATE TABLE source_rust_module_scopes(blob_id, ordinal, parent_ordinal, declaration_id);
-             CREATE TABLE source_rust_declaration_properties(blob_id, declaration_id, cfg_condition, macro_exported);
-             INSERT INTO source_rust_declaration_properties VALUES(1,0,'always',0),(1,1,'always',0);
+             INSERT INTO source_rust_module_scopes VALUES(1,0,NULL,NULL),(2,0,NULL,NULL);
+             CREATE TABLE source_rust_declaration_properties(blob_id, declaration_id, cfg_condition, macro_exported, declaration_kind DEFAULT 4, nearest_declaration_boundary DEFAULT 0);
+             INSERT INTO source_rust_declaration_properties(blob_id,declaration_id,cfg_condition,macro_exported) VALUES(1,0,'always',0),(1,1,'always',0);
              CREATE TABLE source_rust_module_routes(blob_id, ordinal, scope_ordinal, declaration_id);
              INSERT INTO source_rust_module_routes VALUES(1,0,0,0),(1,1,0,1);
              CREATE TABLE source_rust_module_route_gates(blob_id, route_ordinal, invocation_occurrence_id);
@@ -11732,12 +16224,14 @@ mod tests {
              CREATE TABLE source_rust_item_contexts(
                blob_id, context_kind, parent_occurrence_id, start_byte, end_byte);
              INSERT INTO source_rust_item_contexts VALUES(2,0,NULL,0,100);
-             CREATE TABLE source_rust_macro_inputs(blob_id, invocation_occurrence_id, native_gap_site);
-             INSERT INTO source_rust_macro_inputs VALUES(1,7,7);
-             CREATE TABLE source_rust_import_targets(blob_id, bound_name, is_glob, is_macro_use);",
+             CREATE TABLE source_rust_macro_inputs(blob_id, invocation_occurrence_id, native_gap_site, cfg_condition TEXT DEFAULT 'always');
+             INSERT INTO source_rust_macro_inputs(blob_id,invocation_occurrence_id,native_gap_site) VALUES(1,7,7);
+             CREATE TABLE source_rust_import_targets(blob_id, bound_name, is_glob, is_macro_use);
+             CREATE TABLE source_rust_inner_attributes(blob_id, ordinal, name, arguments);",
         )
         .unwrap();
 
+        prepare_module_only_enum_inputs(&conn);
         let PreparedModuleWalk {
             rows,
             gates: decisions,
@@ -11761,7 +16255,268 @@ mod tests {
                     decision.blob_id,
                     decision.invocation_occurrence_id,
                     decision.decoration_cfg.as_str(),
-                    decision.no_route,
+                    decision.kind == ItemMacroDecisionKind::NoRoute,
+                )
+            })
+            .collect();
+        assert_eq!(
+            admitted,
+            vec![],
+            "rejected duplicate mounts cannot export pass!"
+        );
+
+        // A possible child shadow is an inventory marker, not an admitted
+        // gate: the walk still converges in the first pass.
+        conn.execute_batch(
+            "DELETE FROM source_rust_module_routes WHERE declaration_id=1;
+             DELETE FROM source_rust_module_declarations WHERE declaration_id=1;
+             INSERT INTO source_rust_inner_attributes VALUES(2,0,'cfg_attr','[\"macro_use\"]');
+             UPDATE source_rust_macro_inputs SET native_gap_site=NULL;
+             INSERT INTO source_rust_declaration_properties(blob_id,declaration_id,cfg_condition,macro_exported) VALUES(2,0,'always',0),(1,2,'always',0);
+             INSERT INTO rust_item_macros VALUES(1,2,'pass',1,'always',0,100,1);",
+        )
+        .unwrap();
+        let mut passes = 0;
+        let walk = store
+            .walk_crate_modules_observing(&conn, "src/lib.rs".to_string(), "[]", |_| passes += 1)
+            .unwrap();
+        assert_eq!(
+            passes, 1,
+            "an uncertainty marker must not trigger another walk"
+        );
+        assert_eq!(walk.gates.len(), 1);
+        assert_eq!(
+            walk.gates[0].kind,
+            ItemMacroDecisionKind::UnprovenActivation
+        );
+    }
+
+    #[test]
+    #[hardwon("#15837: inline macro-use chains leaked or hid child-file macros")]
+    fn item_macro_mount_scope_crosses_every_inline_module() {
+        let conn = Connection::open_in_memory().unwrap();
+        register_functions(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE source_declarations(blob_id, declaration_id, start_byte, end_byte);
+             INSERT INTO source_declarations VALUES(1,0,0,10),(2,0,50,60);
+             CREATE TABLE source_rust_module_declarations(blob_id, declaration_id, body_occurrence_id, body_start_byte, body_end_byte, macro_use);
+             INSERT INTO source_rust_module_declarations VALUES
+               (1,0,NULL,NULL,NULL,1),(2,0,NULL,NULL,NULL,0),
+               (2,1,1,20,180,0),(2,2,2,30,120,1);
+             CREATE TABLE source_rust_module_scopes(blob_id, ordinal, parent_ordinal, declaration_id);
+             INSERT INTO source_rust_module_scopes VALUES(1,0,NULL,NULL),(2,0,NULL,NULL),(2,1,0,1),(2,2,1,2);
+             CREATE TABLE source_rust_module_routes(blob_id, ordinal, scope_ordinal, declaration_id);
+             INSERT INTO source_rust_module_routes VALUES(1,0,0,0),(2,0,2,0);
+             CREATE TABLE source_rust_declaration_properties(blob_id, declaration_id, cfg_condition, macro_exported);
+             INSERT INTO source_rust_declaration_properties VALUES(3,0,'always',0);
+             CREATE TABLE rust_item_macros(blob_id, declaration_id, macro_name, passthrough, decoration_cfg, scope_start, scope_end, visible_after);
+             INSERT INTO rust_item_macros VALUES(3,0,'pass',1,'always',0,100,20);
+             CREATE TABLE source_rust_inner_attributes(blob_id, ordinal, name, arguments);
+             INSERT INTO source_rust_inner_attributes VALUES(3,0,'macro_use','[]');
+             CREATE TABLE source_rust_item_contexts(blob_id, context_kind, parent_occurrence_id, start_byte, end_byte);
+             INSERT INTO source_rust_item_contexts VALUES(3,0,NULL,0,100);
+             CREATE TABLE source_rust_item_macro_expansions(blob_id, invocation_occurrence_id, invocation_start_byte, invocation_end_byte, source_position, expansion_kind);
+             INSERT INTO source_rust_item_macro_expansions VALUES(1,1,100,110,0,0),(2,2,140,150,0,0),(2,3,200,210,0,0);
+             CREATE TABLE source_rust_macro_invocations(blob_id, occurrence_id, macro_name);
+             INSERT INTO source_rust_macro_invocations VALUES(1,1,'pass'),(2,2,'pass'),(2,3,'pass');
+             CREATE TABLE source_rust_macro_inputs(blob_id, invocation_occurrence_id, native_gap_site);
+             INSERT INTO source_rust_macro_inputs VALUES(1,1,1),(2,2,2),(2,3,3);
+             CREATE TABLE source_rust_import_targets(blob_id, bound_name, is_glob, is_macro_use);",
+        ).unwrap();
+        let decisions = || {
+            conn.prepare_cached(&ITEM_MACRO_DECISIONS_SQL)
+                .unwrap()
+                .query_map(params!["[[2,1,0],[3,2,50]]", "[1,2,3]", "[]"], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        // The inner macro-use crosses into outer, but the plain outer module
+        // stops it before the end of the file and the parent file.
+        assert_eq!(decisions(), vec![(2, 2)]);
+        conn.execute("UPDATE source_rust_module_declarations SET macro_use=1 WHERE blob_id=2 AND declaration_id=1", []).unwrap();
+        assert_eq!(decisions(), vec![(1, 1), (2, 2), (2, 3)]);
+        // A third macro-use level may not jump across the plain outer level.
+        conn.execute_batch("UPDATE source_rust_module_declarations SET macro_use=0 WHERE blob_id=2 AND declaration_id=1;
+            INSERT INTO source_rust_module_declarations VALUES(2,3,3,35,100,1);
+            INSERT INTO source_rust_module_scopes VALUES(2,3,2,3);
+            UPDATE source_rust_module_routes SET scope_ordinal=3 WHERE blob_id=2;").unwrap();
+        assert_eq!(decisions(), vec![(2, 2)]);
+    }
+
+    #[test]
+    #[hardwon("#15657: include claims follow enclosing macro decisions")]
+    fn include_walk_respects_macro_decisions() {
+        let conn = Connection::open_in_memory().unwrap();
+        register_functions(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE blobs(id,blob_oid,lang,generation,parse_variant BLOB NOT NULL DEFAULT x'');
+             INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(1,'root','rust',0),(2,'included','rust',0);
+             CREATE TABLE workspace_file_versions(file_version_id,rel_path,blob_oid,lang,generation);
+             INSERT INTO workspace_file_versions VALUES(1,'src/lib.rs','root','rust',0),(2,'src/other.rs','included','rust',0);
+             CREATE VIEW selected_workspace_file_versions AS SELECT * FROM workspace_file_versions;
+             CREATE TABLE source_declarations(blob_id,declaration_id,start_byte,end_byte);
+             INSERT INTO source_declarations VALUES(2,0,0,10);
+             CREATE TABLE source_rust_module_declarations(blob_id,declaration_id,module_name,body_occurrence_id,path_attribute,body_start_byte,body_end_byte,macro_use);
+             CREATE TABLE source_rust_module_scopes(blob_id,ordinal,parent_ordinal,declaration_id);
+             CREATE TABLE source_rust_declaration_properties(blob_id,declaration_id,cfg_condition,macro_exported,declaration_kind,nearest_declaration_boundary);
+             INSERT INTO source_rust_declaration_properties VALUES(2,0,'always',0,1,0);
+             CREATE TABLE source_rust_module_routes(blob_id,ordinal,scope_ordinal,declaration_id);
+             CREATE TABLE source_rust_module_route_gates(blob_id,route_ordinal,invocation_occurrence_id);
+             CREATE TABLE source_rust_item_macro_expansions(blob_id,invocation_occurrence_id,invocation_start_byte,invocation_end_byte);
+             INSERT INTO source_rust_item_macro_expansions VALUES(1,6,10,100),(1,7,50,70);
+             CREATE TABLE rust_include_edges(blob_id,ordinal,relative_path,include_start,invocation_occurrence_id);
+             INSERT INTO rust_include_edges VALUES(1,0,'other.rs',50,7);",
+        ).unwrap();
+        prepare_module_only_enum_inputs(&conn);
+        conn.execute_batch("INSERT INTO source_declaration_units VALUES(2,0,0); INSERT INTO code_units VALUES(2,0,'E'); INSERT INTO source_rust_macro_inputs(blob_id,invocation_occurrence_id,native_gap_site,cfg_condition) VALUES(1,7,NULL,'always');").unwrap();
+        let off = "expression [{\"Any\":0}]";
+        for (label, cfg, admitted, activation, claims) in [
+            ("undecided", "always", serde_json::json!([]), -1, 0),
+            (
+                "discarded",
+                "always",
+                serde_json::json!([[1, 6, off, true]]),
+                0,
+                0,
+            ),
+            (
+                "passthrough",
+                "always",
+                serde_json::json!([[1, 6, "always", false]]),
+                1,
+                1,
+            ),
+            (
+                "discarded_unknown",
+                "unknown",
+                serde_json::json!([[1, 6, off, true]]),
+                0,
+                0,
+            ),
+            ("disabled_undecided", off, serde_json::json!([]), 0, 0),
+        ] {
+            conn.execute(
+                "UPDATE source_rust_macro_inputs SET cfg_condition=?1",
+                [cfg],
+            )
+            .unwrap();
+            stage_module_walk_fixture(&conn, &admitted.to_string()).unwrap();
+            let mut statement = conn.prepare(&MODULE_WALK_SQL).unwrap();
+            let mut rows = statement.query(params!["src/lib.rs", "[]"]).unwrap();
+            let mut actual_activation = None;
+            let mut actual_claims = 0;
+            while let Some(row) = rows.next().unwrap() {
+                if row.get::<_, String>(4).unwrap() == "include" {
+                    actual_activation = Some(row.get::<_, i64>(7).unwrap());
+                }
+                let encoded: String = row.get(15).unwrap();
+                actual_claims += serde_json::from_str::<Vec<serde_json::Value>>(&encoded)
+                    .unwrap()
+                    .len();
+            }
+            assert_eq!(actual_activation, Some(activation), "{label}");
+            assert_eq!(actual_claims, claims, "{label}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#15657: rejecting a macro provider must not oscillate walk admission")]
+    fn macro_provider_collision_terminates() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        register_functions(&conn).unwrap();
+        // Minimal query-input projection of this two-file crate:
+        // lib.rs: #[macro_use] #[path = "macros.rs"] mod duplicate;
+        //         pass! { pub enum duplicate {} }
+        // macros.rs: macro_rules! pass { ($item:item) => { $item }; }
+        // Keep the fixture at the store boundary: both production SQL queries
+        // and the production fixed-point loop run against these source rows.
+        conn.execute_batch(
+            "CREATE TABLE blobs(id, blob_oid, lang, generation, parse_variant BLOB NOT NULL DEFAULT x'');
+             INSERT INTO blobs(id, blob_oid, lang, generation) VALUES(1,'root','rust',0),(2,'macros','rust',0);
+             CREATE TABLE workspace_file_versions(file_version_id, rel_path, blob_oid, lang, generation);
+             INSERT INTO workspace_file_versions VALUES
+               (1,'src/lib.rs','root','rust',0),(2,'src/macros.rs','macros','rust',0);
+             CREATE VIEW selected_workspace_file_versions AS SELECT * FROM workspace_file_versions;
+             CREATE TABLE source_declarations(blob_id, declaration_id, start_byte, end_byte);
+             INSERT INTO source_declarations VALUES(1,0,0,10),(1,1,20,30);
+             CREATE TABLE source_rust_module_declarations(
+               blob_id, declaration_id, module_name, body_occurrence_id,
+               path_attribute, body_start_byte, body_end_byte, macro_use);
+             INSERT INTO source_rust_module_declarations VALUES
+               (1,0,'duplicate',NULL,'macros.rs',NULL,NULL,0),
+               (1,1,'duplicate',NULL,'macros.rs',NULL,NULL,1);
+             CREATE TABLE source_rust_module_scopes(blob_id, ordinal, parent_ordinal, declaration_id);
+             INSERT INTO source_rust_module_scopes VALUES(1,0,NULL,NULL),(2,0,NULL,NULL);
+             CREATE TABLE source_rust_declaration_properties(blob_id, declaration_id, cfg_condition, macro_exported, declaration_kind DEFAULT 4, nearest_declaration_boundary DEFAULT 0);
+             INSERT INTO source_rust_declaration_properties(blob_id,declaration_id,cfg_condition,macro_exported) VALUES(1,0,'always',0),(1,1,'always',0);
+             CREATE TABLE source_rust_module_routes(blob_id, ordinal, scope_ordinal, declaration_id);
+             INSERT INTO source_rust_module_routes VALUES(1,0,0,0),(1,1,0,1);
+             CREATE TABLE source_rust_module_route_gates(blob_id, route_ordinal, invocation_occurrence_id);
+             CREATE TABLE rust_include_edges(
+               blob_id, ordinal, relative_path, include_start, invocation_occurrence_id);
+             CREATE TABLE source_rust_item_macro_expansions(
+               blob_id, invocation_occurrence_id, invocation_start_byte, invocation_end_byte,
+               source_position, expansion_kind);
+             INSERT INTO source_rust_item_macro_expansions VALUES(1,7,40,70,0,0);
+             CREATE TABLE source_rust_macro_invocations(blob_id, occurrence_id, macro_name);
+             INSERT INTO source_rust_macro_invocations VALUES(1,7,'pass');
+             CREATE TABLE rust_item_macros(
+               blob_id, declaration_id, macro_name, passthrough, decoration_cfg,
+               scope_start, scope_end, visible_after);
+             INSERT INTO rust_item_macros VALUES(2,0,'pass',1,'always',0,100,60);
+             CREATE TABLE source_rust_item_contexts(
+               blob_id, context_kind, parent_occurrence_id, start_byte, end_byte);
+             INSERT INTO source_rust_item_contexts VALUES(2,0,NULL,0,100);
+             CREATE TABLE source_rust_macro_inputs(blob_id, invocation_occurrence_id, native_gap_site, cfg_condition TEXT DEFAULT 'always');
+             INSERT INTO source_rust_macro_inputs(blob_id,invocation_occurrence_id,native_gap_site) VALUES(1,7,7);
+             CREATE TABLE source_rust_import_targets(blob_id, bound_name, is_glob, is_macro_use);
+             CREATE TABLE source_rust_inner_attributes(blob_id, ordinal, name, arguments);",
+        )
+        .unwrap();
+
+        prepare_module_only_enum_inputs(&conn);
+        conn.execute_batch("INSERT INTO source_rust_declaration_properties(blob_id,declaration_id,cfg_condition,macro_exported) VALUES(2,0,'always',0);
+            DELETE FROM source_rust_module_routes WHERE ordinal=1;
+            DELETE FROM source_rust_module_declarations WHERE declaration_id=1;
+            UPDATE source_rust_module_declarations SET macro_use=1;
+            UPDATE source_declarations SET start_byte=50,end_byte=60 WHERE declaration_id=1;
+            UPDATE source_rust_declaration_properties SET declaration_kind=1 WHERE declaration_id=1;
+            INSERT INTO source_declaration_units VALUES(1,1,1);
+            INSERT INTO code_units VALUES(1,1,'duplicate');").unwrap();
+        let mut passes = 0;
+        let walk = store
+            .walk_crate_modules_observing(&conn, "src/lib.rs".to_string(), "[]", |_| {
+                passes += 1;
+                assert!(passes <= 8, "module walk oscillated");
+            })
+            .unwrap();
+        let counts = active_placement_counts(&walk.rows, &walk.enum_claims, &walk.rejected_paths);
+        assert!(
+            walk.rows
+                .iter()
+                .any(|row| row.module_path == "crate::duplicate"
+                    && row.placement_gap(&counts) == Some("duplicate_placement"))
+        );
+        let duplicate_mounts: Vec<_> = walk
+            .rows
+            .iter()
+            .filter(|row| row.module_path == "crate::duplicate" && row.activation == 1)
+            .map(|row| (row.blob, row.mount_start))
+            .collect();
+        assert_eq!(duplicate_mounts, vec![(Some(2), Some(0))]);
+        let admitted: Vec<_> = walk
+            .gates
+            .iter()
+            .map(|decision| {
+                (
+                    decision.blob_id,
+                    decision.invocation_occurrence_id,
+                    decision.decoration_cfg.as_str(),
+                    decision.kind == ItemMacroDecisionKind::NoRoute,
                 )
             })
             .collect();
@@ -11819,9 +16574,10 @@ mod tests {
              CREATE TABLE source_rust_item_contexts(
                blob_id, context_kind, parent_occurrence_id, start_byte, end_byte);
              INSERT INTO source_rust_item_contexts VALUES(2,0,NULL,0,100);
-             CREATE TABLE source_rust_macro_inputs(blob_id, invocation_occurrence_id, native_gap_site);
-             INSERT INTO source_rust_macro_inputs VALUES(1,7,7);
-             CREATE TABLE source_rust_import_targets(blob_id, bound_name, is_glob, is_macro_use);").unwrap();
+             CREATE TABLE source_rust_macro_inputs(blob_id, invocation_occurrence_id, native_gap_site, cfg_condition TEXT DEFAULT 'always');
+             INSERT INTO source_rust_macro_inputs(blob_id,invocation_occurrence_id,native_gap_site) VALUES(1,7,7);
+             CREATE TABLE source_rust_import_targets(blob_id, bound_name, is_glob, is_macro_use);
+             CREATE TABLE source_rust_inner_attributes(blob_id, ordinal, name, arguments);").unwrap();
             conn.execute_batch("DELETE FROM rust_item_macros; DELETE FROM source_rust_declaration_properties; INSERT INTO rust_item_macros VALUES(1,2,'pass',1,'always',0,100,10),(1,3,'pass',1,'expression [{\"Any\":0}]',0,100,20);").unwrap();
             conn.execute(
                 "INSERT INTO source_rust_declaration_properties VALUES(1,2,?1,0),(1,3,?2,0)",
@@ -11835,21 +16591,23 @@ mod tests {
                 brokk_bifrost_rust::cfg::crate_activation(&Default::default(), &condition)
             });
             let expected = match selected {
-                RustMacroDefinitionOutcome::Resolved((2, _)) => vec!["always".to_owned()],
+                RustMacroDefinitionOutcome::Resolved((2, _)) => vec![("always".to_owned(), 0)],
                 RustMacroDefinitionOutcome::Resolved((3, _)) => {
-                    vec!["expression [{\"Any\":0}]".to_owned()]
+                    vec![("expression [{\"Any\":0}]".to_owned(), 0)]
                 }
                 RustMacroDefinitionOutcome::Resolved(other) => {
                     panic!("unexpected definition: {other:?}")
                 }
-                RustMacroDefinitionOutcome::Missing
-                | RustMacroDefinitionOutcome::UnprovenActivation => vec![],
+                RustMacroDefinitionOutcome::Missing { .. } => vec![],
+                RustMacroDefinitionOutcome::UnprovenActivation => vec![(String::new(), 2)],
                 RustMacroDefinitionOutcome::Ambiguous => panic!("textual fold cannot be ambiguous"),
             };
             let rows = conn
-                .prepare_cached(ITEM_MACRO_DECISIONS_SQL)
+                .prepare_cached(&ITEM_MACRO_DECISIONS_SQL)
                 .unwrap()
-                .query_map(params!["[]", "[1]", "[]"], |row| row.get::<_, String>(2))
+                .query_map(params!["[]", "[1]", "[]"], |row| {
+                    Ok((row.get::<_, String>(2)?, row.get::<_, i64>(3)?))
+                })
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
@@ -12097,36 +16855,39 @@ mod tests {
         for id in 1..=4 {
             seed_summary(&conn, &snapshot, id, [id; 32], "lib");
         }
+        for id in 1u8..=4 {
+            conn.execute("INSERT INTO rust_unit_manifest_bindings(workspace_id,lang,generation,unit_key,valid_from,eligible) VALUES(?1,'rust',0,?2,1,1)",params![snapshot.workspace_id.as_str(),[id;32].as_slice()]).unwrap();
+        }
+        for id in 1u8..=4 {
+            conn.execute(
+                "INSERT INTO rust_summary_coordinate_families VALUES(?1,'placement_impl',?2)",
+                params![
+                    id,
+                    super::super::surface_relations::surface_list_digest("rust")
+                ],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO resolution_unit_summary_reads VALUES(?1,0,'context_publication',zeroblob(32),?2)",params![id,[id+64;32].as_slice()]).unwrap();
+        }
         store
             .select_writer_workspace_snapshots(
                 &conn,
                 &WorkspaceSnapshots::from_iter([("rust".into(), snapshot.clone())]),
             )
             .unwrap();
-        let mut old=conn.prepare("SELECT version.crate_key,version.topology_id,topology.export_surface_digest
-            FROM rust_crate_versions version JOIN rust_crate_topologies topology USING(topology_id)
-            WHERE version.workspace_id=?1 AND version.generation=?2 AND version.valid_until IS NULL").unwrap();
-        let expected = old
-            .query_map(params![snapshot.workspace_id.as_str(), 0], |row| {
-                Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, i64>(1)?))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<BTreeSet<_>>>()
-            .unwrap();
+        let expected = (1u8..=4)
+            .map(|id| ([id; 32], i64::from(id)))
+            .collect::<BTreeSet<_>>();
         let mut selected = conn.prepare(SQL_RUST_CRATE_LIVE_TOPOLOGIES).unwrap();
         assert_eq!(selected.column_count(), 3);
-        assert_eq!(
-            selected.column_name(2).unwrap(),
-            "summary_id",
-            "the prior-publication witness replaces no surface meaning"
-        );
+        assert_eq!(selected.column_name(1).unwrap(), "summary_id");
         conn.execute_batch(RUST_SCHEDULE_SCHEMA_SQL).unwrap();
         assert_eq!(
             conn.prepare("SELECT * FROM temp.rust_schedule_live")
                 .unwrap()
                 .column_count(),
-            2,
-            "live worker transport has no surface slot"
+            3,
+            "live worker transport carries the barrier-selected summary id"
         );
         let actual = selected
             .query_map(
@@ -12153,6 +16914,11 @@ mod tests {
             .unwrap();
         assert_eq!(actual, expected);
         assert_eq!(actual.len(), 4);
+        // Keep unrelated open attachments populated while pinning the
+        // summary conflict lookup used by the scheduler.
+        for id in 5u8..=68 {
+            seed_summary(&conn, &snapshot, id, [id; 32], "lib");
+        }
         use rusqlite::types::Value;
         let witness = serde_json::to_string(
             &(1u8..=4)
@@ -12185,6 +16951,38 @@ mod tests {
         let partial_non_rs_sql = pinned_sql("rust_crate_selected_partial_non_rs_probed_units");
         for state in brokk_bifrost_core::cache_gc::PlannerStatisticsState::BOTH {
             state.install(&conn);
+            let witness_plan = super::super::planner_statistics::pinned_plans::plan_rows_for_sql(
+                &conn,
+                SQL_RETAINED_FRONTIER_WITNESS,
+                &[
+                    Value::Integer(1),
+                    Value::Text(snapshot.workspace_id.as_str().into()),
+                    Value::Integer(0),
+                    Value::Blob(vec![2; 32]),
+                ],
+            )
+            .unwrap();
+            assert!(
+                witness_plan
+                    .iter()
+                    .all(|line| !line.contains("SCAN ") && !line.contains("USE TEMP B-TREE")),
+                "{state}: retained frontier witness must use indexed seeks: {witness_plan:?}"
+            );
+            let scheduler_plan = super::super::planner_statistics::pinned_plans::plan_rows_for_sql(
+                &conn,
+                SQL_RUST_CRATE_LIVE_TOPOLOGIES,
+                &parameters(Value::Null)
+                    .into_iter()
+                    .chain([Value::Text("[]".into())])
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            assert!(
+                scheduler_plan
+                    .iter()
+                    .any(|line| line.contains("resolution_unit_summary_versions_summary")),
+                "{state}: scheduler must seek conflicting summary versions: {scheduler_plan:?}"
+            );
             for (sql, args, required) in [
                 (
                     SQL_RUST_CRATE_DEPENDENTS,
@@ -12275,10 +17073,10 @@ mod tests {
         let identity =
             crate::analyzer::store::rust_unit_summaries::rust_unit_summary_derivation_identity();
         conn.execute_batch(
-            "CREATE TABLE rust_crate_topologies(topology_id INTEGER PRIMARY KEY, crate_key BLOB, topology_digest BLOB);
-             CREATE TABLE rust_resolution_unit_summary_versions(workspace_id TEXT,lang TEXT,generation INTEGER,unit_key BLOB,profile_digest BLOB,valid_from INTEGER,summary_id INTEGER,topology_id INTEGER);
+            "CREATE TABLE rust_resolution_unit_summary_versions(workspace_id TEXT,lang TEXT,generation INTEGER,unit_key BLOB,profile_digest BLOB,valid_from INTEGER,summary_id INTEGER);
              CREATE TABLE resolution_unit_summary_versions(workspace_id TEXT,lang TEXT,generation INTEGER,unit_key BLOB,profile_digest BLOB,valid_from INTEGER,valid_until INTEGER,summary_id INTEGER);
              CREATE TABLE resolution_unit_summaries(summary_id INTEGER PRIMARY KEY,lang TEXT,unit_kind TEXT,unit_key BLOB,summary_digest BLOB,complete INTEGER,publication_state TEXT,derivation_identity BLOB,producer_epoch TEXT,member_count INTEGER DEFAULT 0,export_count INTEGER DEFAULT 0,import_count INTEGER DEFAULT 0,consumed_count INTEGER DEFAULT 0);
+             CREATE TABLE rust_summary_inventory_seals(summary_id INTEGER PRIMARY KEY);
              CREATE TABLE rust_resolution_unit_summary_walk_state(summary_id INTEGER PRIMARY KEY,forced INTEGER,walk_unbounded INTEGER,depth_capped INTEGER);
              CREATE TABLE resolution_unit_summary_members(summary_id INTEGER);
              CREATE TABLE resolution_unit_summary_exports(summary_id INTEGER);
@@ -12294,17 +17092,19 @@ mod tests {
                (unit_id,crate_key,manifest_path,root_path,target_kind,crate_name,edition,cfg,features,inventory_complete,features_complete,extern_prelude_open)
                SELECT id,unhex(printf('%064x',id)),'Cargo.toml','src/lib.rs','lib','fixture','2021','[]','[]',1,1,0 FROM units;
              INSERT INTO temp.rust_schedule_live
-               SELECT crate_key,unit_id FROM temp.rust_schedule_targets;
-             INSERT INTO rust_crate_topologies
-               SELECT topology_id,crate_key,crate_key FROM temp.rust_schedule_live;
+               SELECT crate_key,unit_id,NULL FROM temp.rust_schedule_targets;
              UPDATE temp.rust_schedule_targets SET pending=1 WHERE unit_id=4;
-             DELETE FROM temp.rust_schedule_live WHERE topology_id=4;
-             DELETE FROM rust_crate_topologies WHERE topology_id=4;
+             DELETE FROM temp.rust_schedule_live WHERE unit_id=4;
              INSERT INTO temp.unit_schedule_components(unit_id,component_id,cyclic) VALUES(1,1,1),(2,1,1);",
         ).unwrap();
         // Publish unit 1 and unit 3's selected topologies; leave unit 5 selected
         // without a matching complete summary so ReverificationSelections must
         // classify unit 5 as Unavailable rather than Present.
+        conn.execute(
+            "UPDATE temp.rust_schedule_live SET summary_id=unit_id WHERE unit_id IN (1,3)",
+            [],
+        )
+        .unwrap();
         for id in [1i64, 3] {
             conn.execute(
                 "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,complete,publication_state,derivation_identity,producer_epoch)
@@ -12312,6 +17112,8 @@ mod tests {
                 params![id, identity.as_slice()],
             )
             .unwrap();
+            conn.execute("INSERT INTO rust_summary_inventory_seals VALUES(?1)", [id])
+                .unwrap();
             conn.execute(
                 "INSERT INTO rust_resolution_unit_summary_walk_state VALUES(?1,0,0,0)",
                 [id],
@@ -12328,7 +17130,7 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO rust_resolution_unit_summary_versions VALUES(?1,'rust',0,unhex(printf('%064x',?2)),zeroblob(32),1,?2,?2)",
+                "INSERT INTO rust_resolution_unit_summary_versions VALUES(?1,'rust',0,unhex(printf('%064x',?2)),zeroblob(32),1,?2)",
                 params![snapshot.workspace_id.as_str(), id],
             )
             .unwrap();
@@ -12595,7 +17397,7 @@ mod tests {
             .unwrap();
         tx._transaction
             .execute(
-                "INSERT INTO temp.rust_schedule_live(crate_key, topology_id) VALUES(?1,1)",
+                "INSERT INTO temp.rust_schedule_live(crate_key, unit_id, summary_id) VALUES(?1,1,NULL)",
                 [[1u8; 32].as_slice()],
             )
             .unwrap();
@@ -12637,6 +17439,7 @@ mod tests {
                             &schedule,
                             &[[7; 32]],
                             "[]",
+                            &mut MissingFrontierCensus::default(),
                             &store.cache_budget,
                             &crate::CancellationToken::default(),
                             &pass,
@@ -12683,7 +17486,7 @@ mod tests {
         );
         next.conn
             .execute(
-                "INSERT INTO temp.rust_schedule_live VALUES(?1,1)",
+                "INSERT INTO temp.rust_schedule_live VALUES(?1,1,NULL)",
                 [[2u8; 32].as_slice()],
             )
             .unwrap();
@@ -12734,6 +17537,7 @@ mod tests {
                             &schedule,
                             &[[7; 32]],
                             "[]",
+                            &mut MissingFrontierCensus::default(),
                             &store.cache_budget,
                             &crate::CancellationToken::default(),
                             &request,
@@ -12816,6 +17620,11 @@ mod tests {
                 "dedicated connection must keep main read-only"
             );
             dedicated.prepare_pass_temp(&store).unwrap();
+            let objects = dedicated.conn.prepare(
+                    "SELECT type,name FROM temp.sqlite_schema WHERE type IN ('table','view','index','trigger') ORDER BY type,name",
+            ).unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            assert!(objects.iter().all(|(_, name)| !name.starts_with("cr_")));
             let tx = dedicated
                 .begin_pinned_snapshot_and_select(&store, &snapshots)
                 .unwrap();
@@ -13067,7 +17876,10 @@ mod tests {
                 "CREATE TEMP TABLE IF NOT EXISTS unit_summary_order(
                     ordinal INTEGER PRIMARY KEY,
                     unit_id INTEGER NOT NULL UNIQUE,
-                    unit_key BLOB UNIQUE
+                    unit_key BLOB UNIQUE,
+                    publication_available INTEGER NOT NULL DEFAULT 1 CHECK(publication_available IN (0, 1)),
+                    published_summary_id INTEGER,
+                    publication_epoch INTEGER NOT NULL DEFAULT 0
                 ) STRICT;
                 DELETE FROM temp.unit_summary_order;",
             )
@@ -13101,32 +17913,6 @@ mod tests {
                 let consumer_unit_id = (idx as i64) * 2 + 1;
                 let provider_unit_id = (idx as i64) * 2 + 2;
 
-                conn.execute(
-                    "INSERT INTO main.rust_crate_topologies(
-                        topology_id,topology_digest,crate_key,producer_epoch,target_kind,
-                        crate_name,edition,prelude,cfg_atoms,inventory_complete,
-                        export_surface_digest,publication_state)
-                     VALUES(?1,?3,?2,'1','lib','p','2021','std',jsonb('[]'),1,?3,'complete')",
-                    params![
-                        consumer_topology,
-                        consumer_key.as_slice(),
-                        consumer_digest.as_slice()
-                    ],
-                )
-                .unwrap();
-                conn.execute(
-                    "INSERT INTO main.rust_crate_topologies(
-                        topology_id,topology_digest,crate_key,producer_epoch,target_kind,
-                        crate_name,edition,prelude,cfg_atoms,inventory_complete,
-                        export_surface_digest,publication_state)
-                     VALUES(?1,?3,?2,'1','lib','dep','2021','std',jsonb('[]'),1,?3,'complete')",
-                    params![
-                        provider_topology,
-                        provider_key.as_slice(),
-                        current_provider_digest.as_slice()
-                    ],
-                )
-                .unwrap();
                 let provider_summary_id = 1_000_000 + summary_id;
                 conn.execute(
                     "INSERT OR IGNORE INTO main.resolution_producer_epochs VALUES('rust','1')",
@@ -13153,6 +17939,13 @@ mod tests {
                 )
                 .unwrap();
                 conn.execute(
+                    "INSERT INTO main.rust_resolution_unit_summary_contexts
+                     (summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable)
+                     VALUES(?1,'lib','fixture','2021','std',jsonb('[]'),1,0)",
+                    [provider_summary_id],
+                )
+                .unwrap();
+                conn.execute(
                     "INSERT INTO main.resolution_unit_summary_versions(
                         workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
                      VALUES(?1,'rust',0,?2,zeroblob(32),1,?3)",
@@ -13165,13 +17958,12 @@ mod tests {
                 .unwrap();
                 conn.execute(
                     "INSERT INTO main.rust_resolution_unit_summary_versions(
-                        workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id,topology_id)
-                     VALUES(?1,'rust',0,?2,zeroblob(32),1,?3,?4)",
+                        workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
+                     VALUES(?1,'rust',0,?2,zeroblob(32),1,?3)",
                     params![
                         workspace.as_str(),
                         provider_key.as_slice(),
                         provider_summary_id,
-                        provider_topology,
                     ],
                 )
                 .unwrap();
@@ -13191,13 +17983,12 @@ mod tests {
                     .unwrap();
                     conn.execute(
                         "INSERT INTO main.rust_resolution_unit_summary_versions(
-                            workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id,topology_id)
-                         VALUES(?1,'rust',0,?2,zeroblob(32),2,?3,?4)",
+                            workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id)
+                         VALUES(?1,'rust',0,?2,zeroblob(32),2,?3)",
                         params![
                             workspace.as_str(),
                             provider_key.as_slice(),
                             provider_summary_id,
-                            provider_topology,
                         ],
                     )
                     .unwrap();
@@ -13210,15 +18001,14 @@ mod tests {
                     };
                 conn.execute(
                     "INSERT INTO main.rust_content_frontiers(
-                        frontier_id,workspace_id,generation,consumer_unit,topology_id,summary_id,
+                        frontier_id,workspace_id,generation,consumer_unit,summary_id,attested,
                         raw_input,content_key,derivation_identity,captured_identities_digest,
                         publication_context,provider_count,reader_count,key_count,footprint_count)
-                     VALUES(?1,?2,0,?3,?4,?5,?6,?6,?7,?6,?6,1,1,?8,16)",
+                     VALUES(?1,?2,0,?3,?4,1,?5,?5,?6,?5,?5,1,1,?7,16)",
                     params![
                         frontier_id,
                         workspace.as_str(),
                         consumer_key.as_slice(),
-                        consumer_topology,
                         summary_id,
                         consumer_digest.as_slice(),
                         deriv_id.as_slice(),
@@ -13239,24 +18029,35 @@ mod tests {
                     ],
                 )
                 .unwrap();
+                // One set per reader, so every frontier carries its own
+                // payload, as frontiers with distinct keys do.
                 conn.execute(
-                    "INSERT INTO main.rust_frontier_readers(
-                        reader_id,provider_id,reader,expected_digest,key_count,footprint_complete,footprint_digest,keys)
-                     VALUES(?1,?2,?3,?4,16,1,?5,jsonb(?6))",
+                    "INSERT INTO main.rust_frontier_reader_sets(
+                        reader_set_id,key_set_digest,key_count,footprint_complete,footprint_digest,keys)
+                     VALUES(?1,unhex(printf('%064x',?1)),16,1,?2,jsonb(?3))",
                     params![
                         reader_id,
-                        provider_id,
-                        Reader::Containers.as_str(),
-                        consumer_digest.as_slice(),
                         consumer_digest.as_slice(),
                         provider_keys_json.as_str(),
                     ],
                 )
                 .unwrap();
+                conn.execute(
+                    "INSERT INTO main.rust_frontier_readers_v2(
+                        reader_id,provider_id,reader,reader_set_id,expected_digest)
+                     VALUES(?1,?2,?3,?1,?4)",
+                    params![
+                        reader_id,
+                        provider_id,
+                        Reader::Containers.as_str(),
+                        consumer_digest.as_slice(),
+                    ],
+                )
+                .unwrap();
                 for ordinal in 0..16i64 {
                     conn.execute(
-                        "INSERT INTO main.rust_frontier_footprints_v2(
-                            reader_id,family,module_any,module_path,name_any,name)
+                        "INSERT INTO main.rust_frontier_footprints_v3(
+                            reader_set_id,family,module_any,module_path,name_any,name)
                          VALUES(?1,'containers',0,?2,1,'')",
                         params![reader_id, format!("crate::m{ordinal}")],
                     )
@@ -13264,13 +18065,13 @@ mod tests {
                 }
 
                 conn.execute(
-                    "INSERT INTO temp.rust_unit_summary_units(unit_id,topology_id,crate_key,label,attempted,pending)
+                    "INSERT INTO temp.rust_unit_summary_units(unit_id,selected_unit_id,crate_key,label,attempted,pending)
                      VALUES(?1,?2,?3,'c',1,0)",
                     params![consumer_unit_id, consumer_topology, consumer_key.as_slice()],
                 )
                 .unwrap();
                 conn.execute(
-                    "INSERT INTO temp.rust_unit_summary_units(unit_id,topology_id,crate_key,label,attempted,pending)
+                    "INSERT INTO temp.rust_unit_summary_units(unit_id,selected_unit_id,crate_key,label,attempted,pending)
                      VALUES(?1,?2,?3,'dep',1,0)",
                     params![provider_unit_id, provider_topology, provider_key.as_slice()],
                 )
@@ -13281,7 +18082,7 @@ mod tests {
                 )
                 .unwrap();
                 conn.execute(
-                    "INSERT INTO temp.rust_unit_summary_carried(unit_id,summary_id,topology_digest,topology_id)
+                    "INSERT INTO temp.rust_unit_summary_carried(unit_id,summary_id,topology_digest,selected_unit_id)
                      VALUES(?1,?2,?3,?4)",
                     params![
                         consumer_unit_id,
@@ -13291,6 +18092,11 @@ mod tests {
                     ],
                 )
                 .unwrap();
+                conn.execute(
+                    "INSERT INTO temp.rust_unit_summary_carried(unit_id,summary_id,topology_digest,selected_unit_id)
+                     VALUES(?1,?2,?3,?4)",
+                    params![provider_unit_id,provider_summary_id,current_provider_digest.as_slice(),provider_topology],
+                ).unwrap();
                 // Only unit 0 belongs to this barrier's proven wave.
                 if idx == 0 {
                     conn.execute(
@@ -13315,6 +18121,32 @@ mod tests {
                 ])
                 .unwrap();
             let stage_steps = stage.get_status(rusqlite::StatementStatus::VmStep);
+            if unrelated == 64 {
+                let plan = conn
+                    .prepare(&format!(
+                        "EXPLAIN QUERY PLAN {}",
+                        BARRIER_STAGE_FRONTIERS_SQL.as_str()
+                    ))
+                    .unwrap()
+                    .query_map(
+                        params![
+                            workspace.as_str(),
+                            0i64,
+                            1i64,
+                            derivation_identity(),
+                            deriv_id.as_slice()
+                        ],
+                        |row| row.get::<_, String>(3),
+                    )
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert!(
+                    plan.iter().any(|line| line
+                        .contains("SEARCH rust_versions USING PRIMARY KEY (workspace_id=? AND lang=? AND generation=? AND unit_key=?")),
+                    "{state:?}: non-conflicted attachment must seek summary version: {plan:#?}"
+                );
+            }
 
             let transitions = conn
                 .prepare(BARRIER_FRONTIER_TRANSITIONS_SQL)
@@ -13338,7 +18170,7 @@ mod tests {
             if certify_wave {
                 for &(unit, old, new) in &transitions {
                     conn.execute(
-                        "INSERT INTO temp.rust_unit_summary_family_certificates(provider_unit,old_digest,topology_id)
+                        "INSERT INTO temp.rust_unit_summary_family_certificates(provider_unit,old_digest,summary_id)
                          VALUES(?1,?2,?3)",
                         params![unit.as_slice(), old.as_slice(), new],
                     )
@@ -13365,25 +18197,78 @@ mod tests {
                 )
                 .unwrap();
 
-            // An intact wave on an unchanged provider would pass the census
-            // even with all footprint leaves in the legacy table. Its producer
-            // domain must prevent staging before any payload is considered.
             if !provider_changed && unrelated == 1 && !historical_provider_version {
-                let legacy = super::super::rust_frontier_evidence::legacy_v3_producer_identity();
+                // LEFT JOIN exposes a NULL carried summary when the provider
+                // has no handoff, although its prior summary is
+                // still selected in the main version tables.
+                conn.execute(
+                    "DELETE FROM temp.rust_unit_summary_carried WHERE unit_id=2",
+                    [],
+                )
+                .unwrap();
+                let null_slot: Option<i64> = conn
+                    .query_row(
+                        "SELECT carried.summary_id FROM temp.rust_unit_summary_units units
+                     LEFT JOIN temp.rust_unit_summary_carried carried USING(unit_id)
+                     WHERE units.unit_id=2",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(null_slot, None);
+                let older_attachment: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM main.rust_resolution_unit_summary_versions
+                     WHERE unit_key=?1 AND summary_id=1000001",
+                        [make_key(2, 0).as_slice()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(older_attachment, 1, "the older summary remains visible");
+                let (null_keys, null_frontiers): (String, String) = conn
+                    .prepare(BARRIER_FRONTIER_MEMBERSHIP_SQL)
+                    .unwrap()
+                    .query_row(
+                        params![
+                            workspace.as_str(),
+                            0i64,
+                            1i64,
+                            derivation_identity(),
+                            known.as_str()
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (null_keys.as_str(), null_frontiers.as_str()),
+                    ("[]", "[]"),
+                    "an unavailable provider must not validate via its old same-topology summary"
+                );
+                let null_transitions: i64 = conn
+                    .query_row(
+                        &format!("SELECT count(*) FROM ({BARRIER_FRONTIER_TRANSITIONS_SQL})"),
+                        params![workspace.as_str(), 0i64, 1i64, derivation_identity()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    null_transitions, 0,
+                    "the NULL slot is not an available provider transition"
+                );
+            }
+
+            // An intact wave on an unchanged provider would pass the census.
+            // The previous producer domain must prevent staging before any
+            // payload is considered.
+            if !provider_changed && unrelated == 1 && !historical_provider_version {
+                let legacy = super::super::rust_frontier_evidence::legacy_v4_producer_identity();
                 conn.execute(
                     "UPDATE rust_content_frontiers SET derivation_identity=?1 WHERE frontier_id=1",
                     [legacy.as_slice()],
                 )
                 .unwrap();
-                conn.execute_batch(
-                    "INSERT INTO rust_frontier_footprints
-                     SELECT reader_id,row_number() OVER (PARTITION BY reader_id),family,
-                            module_any,module_path,name_any,name
-                     FROM rust_frontier_footprints_v2;
-                     DELETE FROM rust_frontier_footprints_v2;
-                     DELETE FROM temp.rust_unit_summary_barrier_frontiers;",
-                )
-                .unwrap();
+                conn.execute_batch("DELETE FROM temp.rust_unit_summary_barrier_frontiers;")
+                    .unwrap();
                 assert_eq!(
                     stage
                         .execute(params![
@@ -13395,7 +18280,7 @@ mod tests {
                         ])
                         .unwrap(),
                     0,
-                    "{state}: legacy v3 frontier entered the barrier census"
+                    "{state}: legacy v4 frontier entered the barrier census"
                 );
             }
 
@@ -13439,7 +18324,7 @@ mod tests {
                 if provider_changed {
                     assert_eq!(
                         small.transitions,
-                        vec![(make_key(2, 0), make_key(4, 0), 2)],
+                        vec![(make_key(2, 0), make_key(4, 0), 1_000_001)],
                         "{state}: changed provider reported in transitions"
                     );
                 } else {
@@ -13499,5 +18384,226 @@ mod tests {
                 "{state}: damaged wave frontier excluded from headers"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod interwave_summary_handoff_tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11173: unattested frontier history must not expand global candidate scans"
+    )]
+    fn global_frontier_attestation_index_bounds_history() {
+        use rusqlite::StatementStatus;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE rust_content_frontiers(frontier_id INTEGER PRIMARY KEY,summary_id INTEGER NOT NULL,consumer_unit BLOB NOT NULL,attested INTEGER NOT NULL,content_key BLOB NOT NULL,publication_context BLOB,workspace_id TEXT NOT NULL,generation INTEGER NOT NULL); CREATE INDEX rust_content_frontiers_summary ON rust_content_frontiers(summary_id,consumer_unit,attested,frontier_id);").unwrap();
+        let key = [1_u8; 32];
+        let plans = |conn: &Connection, state: &str| {
+            for (sql, expected, params) in [
+                (
+                    SQL_RUST_GLOBAL_SUMMARY_FRONTIERS,
+                    "rust_content_frontiers USING INDEX rust_content_frontiers_summary (summary_id=? AND consumer_unit=? AND attested=?)",
+                    vec![
+                        rusqlite::types::Value::Integer(7),
+                        rusqlite::types::Value::Blob(key.to_vec()),
+                    ],
+                ),
+                (
+                    SQL_RETAINED_FRONTIER_WITNESS,
+                    "SEARCH frontier USING INDEX rust_content_frontiers_summary (summary_id=? AND consumer_unit=?)",
+                    vec![
+                        rusqlite::types::Value::Integer(7),
+                        rusqlite::types::Value::Text("w".into()),
+                        rusqlite::types::Value::Integer(1),
+                        rusqlite::types::Value::Blob(key.to_vec()),
+                    ],
+                ),
+            ] {
+                let details = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .unwrap()
+                    .query_map(rusqlite::params_from_iter(params), |r| {
+                        r.get::<_, String>(3)
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert!(
+                    details
+                        .iter()
+                        .any(|line| line.starts_with("SEARCH ") && line.contains(expected)),
+                    "{state}: {details:?}"
+                );
+                assert!(
+                    !details
+                        .iter()
+                        .any(|line| line.contains("USE TEMP B-TREE FOR ORDER BY")),
+                    "{state}: {details:?}"
+                );
+            }
+        };
+        {
+            use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let corpus_conn = store.conn.lock().unwrap();
+            for state in PlannerStatisticsState::BOTH {
+                state.install(&corpus_conn);
+                plans(&corpus_conn, &state.to_string());
+            }
+        }
+        plans(&conn, "no statistics");
+        conn.execute_batch("ANALYZE main").unwrap();
+        plans(&conn, "empty analysis");
+        conn.execute(
+            "INSERT INTO rust_content_frontiers VALUES(1,7,?1,1,zeroblob(32),zeroblob(32),'w',1)",
+            [key.as_slice()],
+        )
+        .unwrap();
+        let run = || {
+            let mut stmt = conn.prepare(SQL_RUST_GLOBAL_SUMMARY_FRONTIERS).unwrap();
+            stmt.reset_status(StatementStatus::VmStep);
+            let count = stmt
+                .query_map(params![7, key.as_slice()], |_| Ok(()))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .len();
+            (count, stmt.get_status(StatementStatus::VmStep))
+        };
+        let (count, baseline) = run();
+        assert_eq!(count, 1);
+        conn.execute_batch("WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<10001) INSERT INTO rust_content_frontiers SELECT i,7,zeroblob(32),0,zeroblob(32),zeroblob(32),'w',1 FROM n;").unwrap();
+        // Same summary and consumer, newer rows: LIMIT must not scan refusals.
+        conn.execute(
+            "UPDATE rust_content_frontiers SET consumer_unit=?1 WHERE frontier_id>1",
+            [key.as_slice()],
+        )
+        .unwrap();
+        let (count, expanded) = run();
+        assert_eq!(count, 1);
+        assert!(
+            expanded <= baseline + 30,
+            "VM work must not follow unattested history: {baseline} -> {expanded}"
+        );
+        conn.execute_batch("ANALYZE main").unwrap();
+        plans(&conn, "populated analysis");
+    }
+
+    #[test]
+    fn retained_frontier_witness_requires_one_content_key() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE rust_content_frontiers(frontier_id INTEGER PRIMARY KEY, summary_id INTEGER NOT NULL, workspace_id TEXT NOT NULL, generation INTEGER NOT NULL, consumer_unit BLOB NOT NULL, content_key BLOB NOT NULL, attested INTEGER NOT NULL DEFAULT 1) STRICT;
+          CREATE INDEX rust_content_frontiers_summary ON rust_content_frontiers(summary_id, consumer_unit, attested, frontier_id);").unwrap();
+        let key = [1u8; 32];
+        let witness = || -> Option<(i64, Vec<u8>)> {
+            conn.query_row(
+                SQL_RETAINED_FRONTIER_WITNESS,
+                params![7, "workspace", 1, key.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .unwrap()
+        };
+        assert_eq!(witness(), None);
+        conn.execute(
+            "INSERT INTO rust_content_frontiers(frontier_id,summary_id,workspace_id,generation,consumer_unit,content_key) VALUES(1,7,'workspace',1,?1,?2)",
+            params![key.as_slice(), [2u8; 32].as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rust_content_frontiers(frontier_id,summary_id,workspace_id,generation,consumer_unit,content_key) VALUES(2,7,'workspace',1,?1,?2)",
+            params![key.as_slice(), [2u8; 32].as_slice()],
+        )
+        .unwrap();
+        assert_eq!(witness().map(|(_, key)| key), Some(vec![2u8; 32]));
+        conn.execute(
+            "INSERT INTO rust_content_frontiers(frontier_id,summary_id,workspace_id,generation,consumer_unit,content_key) VALUES(3,7,'workspace',1,?1,?2)",
+            params![key.as_slice(), [3u8; 32].as_slice()],
+        )
+        .unwrap();
+        assert_eq!(witness(), None);
+    }
+
+    #[test]
+    fn the_handoff_records_prior_availability_and_counts_unavailable_to_available() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(RUST_SCHEDULE_SCHEMA_SQL).unwrap();
+        let available = [1u8; 32];
+        let unavailable = [2u8; 32];
+        let new = [3u8; 32];
+        conn.execute_batch(
+            "INSERT INTO temp.rust_schedule_prior VALUES(X'0101010101010101010101010101010101010101010101010101010101010101',4);
+             INSERT INTO temp.rust_schedule_prior VALUES(X'0202020202020202020202020202020202020202020202020202020202020202',NULL);
+             INSERT INTO temp.rust_schedule_outputs VALUES(X'0101010101010101010101010101010101010101010101010101010101010101',7,NULL,zeroblob(32));
+             INSERT INTO temp.rust_schedule_outputs VALUES(X'0202020202020202020202020202020202020202020202020202020202020202',8,NULL,zeroblob(32));
+             INSERT INTO temp.rust_schedule_live VALUES(X'0101010101010101010101010101010101010101010101010101010101010101',7,NULL);
+             INSERT INTO temp.rust_schedule_live VALUES(X'0202020202020202020202020202020202020202020202020202020202020202',8,NULL);",
+        )
+        .unwrap();
+        assert_eq!(
+            prior_summaries(&conn, &[available, unavailable, new]).unwrap(),
+            BTreeMap::from([(available, Some(4)), (unavailable, None), (new, None)])
+        );
+
+        let admitted = BTreeMap::from([
+            (
+                available,
+                Some(super::super::rust_unit_summaries::AdmittedSummarySlot {
+                    pass_unit_id: PassUnitId(7),
+                    summary_id: 5,
+                    content_witness: [0; 32],
+                    frontier_id: None,
+                }),
+            ),
+            (
+                unavailable,
+                Some(super::super::rust_unit_summaries::AdmittedSummarySlot {
+                    pass_unit_id: PassUnitId(8),
+                    summary_id: 6,
+                    content_witness: [0; 32],
+                    frontier_id: None,
+                }),
+            ),
+            (
+                new,
+                Some(super::super::rust_unit_summaries::AdmittedSummarySlot {
+                    pass_unit_id: PassUnitId(9),
+                    summary_id: 7,
+                    content_witness: [0; 32],
+                    frontier_id: None,
+                }),
+            ),
+            ([4u8; 32], None),
+        ]);
+        apply_barrier_summary_ids(&conn, &admitted).unwrap();
+        assert_eq!(
+            prior_summaries(&conn, &[available, unavailable, new]).unwrap(),
+            BTreeMap::from([(available, Some(5)), (unavailable, Some(6)), (new, Some(7))])
+        );
+        assert_eq!(
+            conn.prepare("SELECT summary_id FROM temp.rust_schedule_outputs ORDER BY crate_key")
+                .unwrap()
+                .query_map([], |row| row.get::<_, Option<i64>>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap(),
+            vec![Some(5), Some(6)]
+        );
+        assert_eq!(
+            conn.prepare("SELECT summary_id FROM temp.rust_schedule_live ORDER BY crate_key")
+                .unwrap()
+                .query_map([], |row| row.get::<_, Option<i64>>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap(),
+            vec![Some(5), Some(6)]
+        );
+
+        assert!(summary_availability_moved(None, Some(7)));
+        assert!(!summary_availability_moved(Some(4), Some(5)));
+        assert!(!summary_availability_moved(None, None));
+        assert!(!summary_availability_moved(Some(4), None));
     }
 }

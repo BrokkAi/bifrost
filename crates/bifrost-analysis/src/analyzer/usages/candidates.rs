@@ -396,6 +396,8 @@ fn find_direct_importers_with_cancellation(
     if cancellation.is_cancelled() {
         return HashSet::default();
     }
+    // The prefetch and the walk must see the same eligible candidates.
+    files.retain(|file| !source_files.contains(file));
     files.sort();
     let import_infos = import_provider.import_infos_for_files(&files);
     // The walk below is about to ask the provider the same shape of question
@@ -406,7 +408,10 @@ fn find_direct_importers_with_cancellation(
     if cancellation.is_cancelled() {
         return HashSet::default();
     }
-    import_provider.prefetch_import_targets(&files, import_infos.as_ref(), cancellation);
+    if !source_files.is_empty() && !files.is_empty() {
+        import_provider.prefetch_import_targets(&files, import_infos.as_ref(), cancellation);
+    }
+    let walk_contexts = import_provider.import_walk_contexts(&files, cancellation);
     // Each candidate's resolution is independent (own cache entries, own store-reader-pool
     // checkout) and the pool is sized for `num_cpus` concurrent readers -- running this
     // workspace-wide loop on a single thread leaves that capacity idle. `ImportAnalysisProvider:
@@ -419,69 +424,73 @@ fn find_direct_importers_with_cancellation(
     let context = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
     let _ = files.par_iter().try_for_each(|candidate| {
         context.run(|| {
-            if cancellation.is_cancelled() {
-                return Err(());
-            }
-            if source_files.contains(candidate) {
-                return Ok(());
-            }
-            let imports = import_infos
-                .as_ref()
-                .and_then(|infos| infos.get(candidate))
-                .cloned()
-                .unwrap_or_else(|| import_provider.import_info_of(token, candidate));
-            // A single `DoesNotReach` only rules out one target, so the walk keeps
-            // asking until a target reaches or one answers `Unknown`. The backstop
-            // below is skipped only when EVERY target was proved unreachable
-            // (#1730): one undecided pair is enough to need it.
-            let mut verdict = ImportReachability::DoesNotReach;
-            for target in source_files {
-                match import_provider.import_reachability(candidate, &imports, target) {
-                    ImportReachability::Reaches => {
-                        verdict = ImportReachability::Reaches;
-                        break;
+            brokk_bifrost_core::analyzer::capabilities::with_import_walk_contexts(
+                &walk_contexts,
+                || {
+                    if cancellation.is_cancelled() {
+                        return Err(());
                     }
-                    ImportReachability::Unknown => verdict = ImportReachability::Unknown,
-                    ImportReachability::DoesNotReach => {}
-                }
-            }
-            if cancellation.is_cancelled() {
-                return Err(());
-            }
-            match verdict {
-                ImportReachability::Reaches => {
-                    if let Ok(mut sink) = importers.lock() {
+                    let imports = import_infos
+                        .as_ref()
+                        .and_then(|infos| infos.get(candidate))
+                        .cloned()
+                        .unwrap_or_else(|| import_provider.import_info_of(token, candidate));
+                    // A single `DoesNotReach` only rules out one target, so the walk keeps
+                    // asking until a target reaches or one answers `Unknown`. The backstop
+                    // below is skipped only when EVERY target was proved unreachable
+                    // (#1730): one undecided pair is enough to need it.
+                    let mut verdict = ImportReachability::DoesNotReach;
+                    for target in source_files {
+                        match import_provider.import_reachability(candidate, &imports, target) {
+                            ImportReachability::Reaches => {
+                                verdict = ImportReachability::Reaches;
+                                break;
+                            }
+                            ImportReachability::Unknown => verdict = ImportReachability::Unknown,
+                            ImportReachability::DoesNotReach => {}
+                        }
+                    }
+                    if cancellation.is_cancelled() {
+                        return Err(());
+                    }
+                    match verdict {
+                        ImportReachability::Reaches => {
+                            if let Ok(mut sink) = importers.lock() {
+                                sink.insert(candidate.clone());
+                            }
+                            return Ok(());
+                        }
+                        ImportReachability::DoesNotReach => return Ok(()),
+                        ImportReachability::Unknown => {}
+                    }
+                    let workspace_imports =
+                        import_provider.workspace_imported_units_from_infos(candidate, &imports);
+                    if cancellation.is_cancelled() {
+                        return Err(());
+                    }
+                    // An unresolved workspace import may reach the target.
+                    if !workspace_imports.gaps.is_empty() {
+                        if let Ok(mut sink) = importers.lock() {
+                            sink.insert(candidate.clone());
+                        }
+                        return Ok(());
+                    }
+                    let imported = &workspace_imports.units;
+                    if imported
+                        .iter()
+                        .any(|unit| source_files.contains(unit.source()))
+                        && let Ok(mut sink) = importers.lock()
+                    {
                         sink.insert(candidate.clone());
                     }
-                    return Ok(());
-                }
-                ImportReachability::DoesNotReach => return Ok(()),
-                ImportReachability::Unknown => {}
-            }
-            let imported_from_infos =
-                import_provider.imported_code_units_from_infos(candidate, &imports);
-            let imported_from_provider = if imported_from_infos.is_none() {
-                Some(import_provider.imported_code_units_of(candidate))
-            } else {
-                None
-            };
-            let imported: &HashSet<CodeUnit> = imported_from_infos
-                .as_deref()
-                .or_else(|| imported_from_provider.as_deref().map(|units| &**units))
-                .expect("one import source is present");
-            if cancellation.is_cancelled() {
-                return Err(());
-            }
-            if imported
-                .iter()
-                .any(|unit| source_files.contains(unit.source()))
-                && let Ok(mut sink) = importers.lock()
-            {
-                sink.insert(candidate.clone());
-            }
-            Ok(())
+                    Ok(())
+                },
+            )
         })
     });
+    if cancellation.is_cancelled() {
+        return HashSet::default();
+    }
     importers.into_inner().expect("importers set poisoned")
 }
 
@@ -493,10 +502,14 @@ pub fn find_transitive_importers_with_cancellation(
     seed_files: &HashSet<ProjectFile>,
     cancellation: &CancellationToken,
 ) -> HashSet<ProjectFile> {
+    if seed_files.is_empty() {
+        return HashSet::default();
+    }
     let mut files: Vec<_> = files.into_iter().collect();
     files.sort();
     let import_infos = import_provider.import_infos_for_files(&files);
     let mut reverse_edges: HashMap<ProjectFile, Vec<ProjectFile>> = HashMap::default();
+    let mut unknown_importers = HashSet::default();
 
     for candidate in files {
         if cancellation.is_cancelled() {
@@ -507,12 +520,11 @@ pub fn find_transitive_importers_with_cancellation(
             .and_then(|infos| infos.get(&candidate))
             .cloned()
             .unwrap_or_else(|| import_provider.import_info_of(token, &candidate));
-        let imported_files = crate::analyzer::resolve_imported_files_from_infos(
-            import_provider,
-            &candidate,
-            &imports,
-        );
-        for imported_file in imported_files {
+        let imported = import_provider.workspace_imported_files_from_infos(&candidate, &imports);
+        if !imported.gaps.is_empty() {
+            unknown_importers.insert(candidate.clone());
+        }
+        for imported_file in imported.files {
             reverse_edges
                 .entry(imported_file)
                 .or_default()
@@ -523,6 +535,12 @@ pub fn find_transitive_importers_with_cancellation(
     let mut importers = HashSet::default();
     let mut visited = seed_files.clone();
     let mut queue: VecDeque<ProjectFile> = seed_files.iter().cloned().collect();
+    for importer in unknown_importers {
+        if visited.insert(importer.clone()) {
+            importers.insert(importer.clone());
+            queue.push_back(importer);
+        }
+    }
     while let Some(imported_file) = queue.pop_front() {
         if cancellation.is_cancelled() {
             return HashSet::default();
@@ -1321,6 +1339,99 @@ pub mod tests {
             candidates.len(),
             provider.per_candidate_calls.load(Ordering::Acquire)
         );
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[hardwon("#19238: short-circuited candidate walks must not demand shared import facts")]
+    fn short_circuit_walk_does_not_demand_context() {
+        use brokk_bifrost_core::analyzer::capabilities::{
+            ImportWalkContext, current_import_walk_context,
+        };
+        struct State {
+            visited: AtomicUsize,
+            builds: AtomicUsize,
+        }
+        struct Provider(Arc<State>);
+        impl ImportAnalysisProvider for Provider {
+            fn import_walk_contexts(
+                &self,
+                _: &[ProjectFile],
+                _: &CancellationToken,
+            ) -> Vec<ImportWalkContext> {
+                vec![self.0.clone()]
+            }
+            fn imported_code_units_of(
+                &self,
+                _: &ProjectFile,
+            ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>
+            {
+                self.0.builds.fetch_add(1, Ordering::Relaxed);
+                brokk_bifrost_core::analyzer::capabilities::uncharged_imported_code_units(
+                    HashSet::default,
+                )
+            }
+            fn referencing_files_of(&self, _: &ProjectFile) -> HashSet<ProjectFile> {
+                HashSet::default()
+            }
+            fn import_reachability(
+                &self,
+                _: &ProjectFile,
+                _: &[ImportInfo],
+                _: &ProjectFile,
+            ) -> ImportReachability {
+                let state =
+                    current_import_walk_context::<State>().expect("walk context is installed");
+                state.visited.fetch_add(1, Ordering::Relaxed);
+                ImportReachability::DoesNotReach
+            }
+        }
+        let root = std::env::temp_dir();
+        let target = ProjectFile::new(root.clone(), "target.go");
+        let candidate = ProjectFile::new(root, "candidate.go");
+        let state = Arc::new(State {
+            visited: AtomicUsize::new(0),
+            builds: AtomicUsize::new(0),
+        });
+        let provider = Provider(state.clone());
+        let analyzer = scope_analyzer();
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let result = find_direct_importers_with_cancellation(
+            [candidate],
+            &provider,
+            scope.token(),
+            &[target].into_iter().collect(),
+            &CancellationToken::default(),
+        );
+        assert!(result.is_empty());
+        assert_eq!(state.visited.load(Ordering::Relaxed), 1);
+        assert_eq!(state.builds.load(Ordering::Relaxed), 0);
+        assert!(scope.captured_read_incompleteness().is_empty());
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[hardwon("#19174: prefetch included source files skipped by the importer walk")]
+    fn importer_prefetch_only_sees_candidates_the_walk_can_evaluate() {
+        let root = std::env::temp_dir();
+        let target = ProjectFile::new(root.clone(), "Target.java");
+        let candidate = ProjectFile::new(root, "Candidate.java");
+        let provider = PrefetchingImportProvider {
+            prefetched_files: Arc::new(Mutex::new(Vec::new())),
+            per_candidate_calls: Arc::new(AtomicUsize::new(0)),
+            prefetches_before_first_candidate: Arc::new(AtomicUsize::new(0)),
+        };
+        let analyzer = scope_analyzer();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        find_direct_importers_with_cancellation(
+            [target.clone(), candidate],
+            &provider,
+            scope.token(),
+            &[target].into_iter().collect(),
+            &CancellationToken::default(),
+        );
+        assert_eq!(*provider.prefetched_files.lock().unwrap(), vec![1]);
+        assert_eq!(provider.per_candidate_calls.load(Ordering::Acquire), 1);
     }
 
     #[cfg(test)]

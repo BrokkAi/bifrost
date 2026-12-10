@@ -3,6 +3,22 @@
 impl crate::analyzer::store::resolution_operation::SelectedModelAuthority
     for crate::analyzer::semantic_model::SemanticModelOverlay
 {
+    fn rust_deref_type_named(
+        &self,
+        name: &str,
+    ) -> Option<std::sync::Arc<super::SemanticModelSymbol>> {
+        self.symbols_named_in_family(name, "rust", super::SemanticModelNamespace::TypeOrModule)
+            .unique()
+    }
+    fn rust_deref_type_id(&self, id: &str) -> Option<std::sync::Arc<super::SemanticModelSymbol>> {
+        self.symbols_with_id_in_family(id, "rust").unique()
+    }
+    fn rust_deref_members(
+        &self,
+        owner_id: &str,
+    ) -> Option<Vec<std::sync::Arc<super::SemanticModelSymbol>>> {
+        rust_deref_members_from_inventory(self.members_of_in_family(owner_id, "rust"))
+    }
     fn python_runtime_bases(
         &self,
         qualified_name: &str,
@@ -18,14 +34,17 @@ impl crate::analyzer::store::resolution_operation::SelectedModelAuthority
         use crate::analyzer::usages::python_class_hierarchy::{
             PythonAncestryBasis, PythonHierarchyReason,
         };
-        use crate::hash::HashSet;
+        use crate::hash::HashMap;
 
         struct Budget<'a> {
             cancellation: &'a crate::CancellationToken,
             visits: usize,
-            retained: HashSet<(*const ActiveSemanticModelShard, *const TypeFact)>,
+            retained: HashMap<(*const ActiveSemanticModelShard, *const TypeFact), usize>,
         }
         impl PythonRuntimeClaimBudget for Budget<'_> {
+            fn cancellation(&self) -> Option<&crate::CancellationToken> {
+                Some(self.cancellation)
+            }
             fn charge(&mut self, visits: usize, work: usize) -> Result<(), PythonHierarchyReason> {
                 if self.cancellation.is_cancelled() {
                     return Err(PythonHierarchyReason::Cancelled);
@@ -36,11 +55,18 @@ impl crate::analyzer::store::resolution_operation::SelectedModelAuthority
                 }
                 Ok(())
             }
-            fn has_claim(&self, key: (*const ActiveSemanticModelShard, *const TypeFact)) -> bool {
-                self.retained.contains(&key)
+            fn claim_index(
+                &self,
+                key: (*const ActiveSemanticModelShard, *const TypeFact),
+            ) -> Option<usize> {
+                self.retained.get(&key).copied()
             }
-            fn mark_claim(&mut self, key: (*const ActiveSemanticModelShard, *const TypeFact)) {
-                self.retained.insert(key);
+            fn mark_claim(
+                &mut self,
+                key: (*const ActiveSemanticModelShard, *const TypeFact),
+                index: usize,
+            ) {
+                self.retained.insert(key, index);
             }
         }
         if cancellation.is_cancelled() {
@@ -56,7 +82,7 @@ impl crate::analyzer::store::resolution_operation::SelectedModelAuthority
         let mut budget = Budget {
             cancellation,
             visits: 0,
-            retained: HashSet::default(),
+            retained: HashMap::default(),
         };
         let result = runtime_bases(
             active,
@@ -126,6 +152,15 @@ impl crate::analyzer::store::resolution_operation::SelectedModelAuthority
         super::SemanticModelOverlayBuildError,
     > {
         self.model_type_owner(language, nominal, selection, cancellation)
+    }
+
+    fn model_canonical_ref(
+        &self,
+        contributor: &super::ModelSymbolRef,
+        selection: &super::ModelProviderSelection,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<super::ModelRefMapping, super::SemanticModelOverlayBuildError> {
+        self.model_canonical_ref(contributor, selection, cancellation)
     }
 
     fn model_member_declarations(
@@ -204,8 +239,8 @@ pub fn model_declared_external_owner(
     overlay: &crate::analyzer::semantic_model::SemanticModelOverlay,
     fqn: &str,
 ) -> Option<crate::analyzer::resolution::ExternalOwnerIdentity> {
-    // The unselected view folds same-id owners across providers; moving the JVM
-    // onto the selected composition is #7605's change, with its own identity.
+    // The unselected view folds the JVM owner; a joined authored owner must
+    // bind to the representative selected with its contributor provenance.
     let symbols = qualified_model_symbols(overlay, fqn);
     if matches!(
         symbols.disposition,
@@ -217,18 +252,65 @@ pub fn model_declared_external_owner(
         pack_type_kind(kind).is_some()
     }) {
         super::ModelTypeOwnerAnswer::Unique { declaration, .. } => {
+            let provider = if declaration.is_authored_joined_owner() {
+                let active = overlay.active_models()?;
+                let cancellation =
+                    crate::analyzer::i_analyzer::current_query_cancellation().unwrap_or_default();
+                let reference = super::ModelSymbolRef {
+                    symbol_id: declaration.id.clone(),
+                    provider: super::ModelProvider::from(&declaration.provenance),
+                };
+                match overlay.model_canonical_ref(
+                    &reference,
+                    &active.model_provider_selection(),
+                    &cancellation,
+                ) {
+                    Ok(super::ModelRefMapping::Mapped(representative)) => representative.provider,
+                    Ok(other) => {
+                        crate::analyzer::i_analyzer::record_current_query_incomplete(
+                            crate::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
+                                format!("JVM model owner mapping is unresolved: {other:?}").into(),
+                            ),
+                        );
+                        return None;
+                    }
+                    Err(super::SemanticModelOverlayBuildError::Open(open)) => {
+                        let _cause = super::SemanticModelOverlay::record_open_proof(
+                            open,
+                            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ModelOwnerDeclaration,
+                        );
+                        return None;
+                    }
+                    Err(super::SemanticModelOverlayBuildError::Cancelled) => {
+                        crate::analyzer::i_analyzer::record_current_query_incomplete(
+                            crate::analyzer::QueryReadIncomplete::Cancelled,
+                        );
+                        return None;
+                    }
+                    Err(error) => {
+                        crate::analyzer::i_analyzer::record_current_query_incomplete(
+                            crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                                format!("JVM model owner mapping failed: {error:?}").into(),
+                            ),
+                        );
+                        return None;
+                    }
+                }
+            } else {
+                super::ModelProvider::from(&declaration.provenance)
+            };
             Some(crate::analyzer::resolution::ExternalOwnerIdentity {
                 provider_id:
                     crate::analyzer::store::jvm_external_publication::jvm_external_provider_id(
-                        &declaration.provenance.pack_digest,
+                        &provider.pack_digest,
                     )
                     .into(),
                 owner_fqn: declaration.qualified_name.as_str().into(),
             })
         }
-        super::ModelTypeOwnerAnswer::Ambiguous(_) | super::ModelTypeOwnerAnswer::Unknown { .. } => {
-            None
-        }
+        super::ModelTypeOwnerAnswer::Ambiguous(_)
+        | super::ModelTypeOwnerAnswer::Conflict(_)
+        | super::ModelTypeOwnerAnswer::Unknown { .. } => None,
     }
 }
 
@@ -289,5 +371,58 @@ pub fn pack_type_kind(
         | Kind::Static
         | Kind::Macro
         | Kind::Event => None,
+    }
+}
+
+/// An open family cannot certify that the one observed member is unique.
+fn rust_deref_members_from_inventory(
+    inventory: super::SemanticModelOverlayMatch<super::SemanticModelSymbol>,
+) -> Option<Vec<std::sync::Arc<super::SemanticModelSymbol>>> {
+    if matches!(
+        inventory.disposition,
+        super::SemanticModelOverlayDisposition::Open(_)
+    ) {
+        None
+    } else {
+        Some(inventory.records)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn rust_deref_members_from_inventory_for_test(
+    inventory: super::SemanticModelOverlayMatch<super::SemanticModelSymbol>,
+) -> Option<Vec<std::sync::Arc<super::SemanticModelSymbol>>> {
+    rust_deref_members_from_inventory(inventory)
+}
+
+#[cfg(test)]
+mod rust_deref_inventory_tests {
+    use super::*;
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7415: an open Deref member inventory cannot certify a unique observed member"
+    )]
+    fn open_inventory_with_one_complete_deref_member_withholds_certificate_candidates() {
+        let mut member = super::super::test_support::class("alloc.String.deref", "rust");
+        member.name = "deref".into();
+        member.kind = super::super::SemanticModelSymbolKind::Method;
+        member.callable_surface_complete = true;
+        let member = std::sync::Arc::new(member);
+        let open = super::super::SemanticModelOverlayMatch {
+            records: vec![member.clone()],
+            disposition: super::super::SemanticModelOverlayDisposition::Open(
+                crate::analyzer::semantic_model::FamilyOpen::content_for_realm(
+                    "incomplete Deref members",
+                    "rust",
+                ),
+            ),
+        };
+        assert!(rust_deref_members_from_inventory(open).is_none());
+        let closed = super::super::SemanticModelOverlayMatch {
+            records: vec![member],
+            disposition: super::super::SemanticModelOverlayDisposition::Unique,
+        };
+        assert_eq!(rust_deref_members_from_inventory(closed).unwrap().len(), 1);
     }
 }

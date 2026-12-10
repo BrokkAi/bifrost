@@ -16,6 +16,7 @@
 use brokk_bifrost_core::allocation_size::allocation_size;
 use brokk_bifrost_core::analyzer::model::Language;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
+use brokk_bifrost_core::analyzer::rust_facts::RustMacroUseForm;
 use brokk_bifrost_core::analyzer::symbol_path::parse_symbol_path;
 use brokk_bifrost_core::analyzer::usages::model::{ExportEntry, ImportKind};
 use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
@@ -468,7 +469,11 @@ pub struct RustMacroScopeEdge {
     pub child: RustMacroScopeKey,
     pub declaration_start: usize,
     pub visibility_start: usize,
-    pub imports_macros: bool,
+    /// Whether this mount imports its child's macros: `Yes` for a certain
+    /// `macro_use` (outer attribute or the child's root `#![macro_use]`),
+    /// `Possible` when only a `cfg_attr` may add it. A possible import keeps
+    /// candidate discovery open but never selects a target.
+    pub macro_use: RustMacroUseForm,
 }
 
 /// One macro's visible byte ranges per scope, the lazy form's answer shape.
@@ -480,6 +485,14 @@ pub enum RustMacroInvocationRoute {
     /// A module declaration carrying `#[macro_use]`, with the bytes recorded
     /// by the exact scope walk.
     MacroUseModule {
+        declaration_start: usize,
+        visibility_start: usize,
+        parent: RustMacroScopeKey,
+        child: RustMacroScopeKey,
+    },
+    /// As `MacroUseModule`, but the import is only possible (a `cfg_attr` that
+    /// may add `macro_use`). It can make a candidate ambiguous, never exact.
+    PossibleMacroUseModule {
         declaration_start: usize,
         visibility_start: usize,
         parent: RustMacroScopeKey,
@@ -509,6 +522,10 @@ pub struct RustMacroInvocationCandidate {
 /// identity and the structured route/provenance that selected it; ambiguous
 /// and unresolved answers never promote a candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the common exact answer carries its route without a heap allocation"
+)]
 pub enum RustMacroInvocationResolution {
     Exact(RustMacroInvocationTarget),
     Ambiguous(Vec<RustSymbolIdentity>),
@@ -571,6 +588,7 @@ impl RustBindingSeeds {
         fn route_rank(route: &RustMacroInvocationRoute) -> u8 {
             match route {
                 RustMacroInvocationRoute::MacroUseModule { .. } => 0,
+                RustMacroInvocationRoute::PossibleMacroUseModule { .. } => 0,
                 RustMacroInvocationRoute::MacroUseExternCrate { .. } => 1,
                 RustMacroInvocationRoute::LocalModule { .. } => 2,
                 RustMacroInvocationRoute::SelectedPrelude => 3,
@@ -592,13 +610,15 @@ impl RustBindingSeeds {
         if selected.len() != candidates.len() {
             return RustMacroInvocationResolution::Unresolved;
         }
-        // A macro visible through textual/import scope shadows a same-named
-        // prelude macro. Keep distinct non-prelude routes ambiguous, but do
-        // not make ordinary lexical shadowing look like resolver uncertainty.
-        if selected
-            .iter()
-            .any(|candidate| candidate.route != RustMacroInvocationRoute::SelectedPrelude)
-        {
+        // Only a definite textual/import route shadows a prelude macro. A
+        // possible import must retain the prelude as an alternative.
+        if selected.iter().any(|candidate| {
+            !matches!(
+                candidate.route,
+                RustMacroInvocationRoute::SelectedPrelude
+                    | RustMacroInvocationRoute::PossibleMacroUseModule { .. }
+            )
+        }) {
             selected
                 .retain(|candidate| candidate.route != RustMacroInvocationRoute::SelectedPrelude);
         }
@@ -629,6 +649,16 @@ impl RustBindingSeeds {
             .map(|candidate| candidate.identity.clone())
             .collect();
         identities.dedup();
+        // A possible import may or may not bring its macro into scope, so no
+        // answer that depends on one is exact.
+        if selected.iter().any(|candidate| {
+            matches!(
+                candidate.route,
+                RustMacroInvocationRoute::PossibleMacroUseModule { .. }
+            )
+        }) {
+            return RustMacroInvocationResolution::Ambiguous(identities);
+        }
         match identities.as_slice() {
             [] => RustMacroInvocationResolution::Unresolved,
             [identity] => {
@@ -696,6 +726,8 @@ impl From<RustCargoRouteKind> for RustRouteProvenance {
         }
     }
 }
+
+type RoutedExportTargets = crate::graph_support::RustRoutedAnswer<BTreeSet<(ProjectFile, String)>>;
 
 /// The seed and reference capabilities, answered from the lazy cross-file
 /// walks.
@@ -1234,6 +1266,23 @@ impl RustUsageWalks<'_> {
         module_files: &[ProjectFile],
         export_name: &str,
     ) -> Result<Option<BTreeSet<(ProjectFile, String)>>, RustCargoRouteError> {
+        self.export_targets_from_files_answer(analyzer, module_files, export_name)?
+            .map(|answer| {
+                if answer.complete {
+                    Ok(answer.value)
+                } else {
+                    Err(RustCargoRouteError::Unavailable)
+                }
+            })
+            .transpose()
+    }
+
+    fn export_targets_from_files_answer(
+        &self,
+        analyzer: &dyn RustFactSource,
+        module_files: &[ProjectFile],
+        export_name: &str,
+    ) -> Result<Option<RoutedExportTargets>, RustCargoRouteError> {
         enum Work {
             Visit {
                 file: ProjectFile,
@@ -1354,7 +1403,12 @@ impl RustUsageWalks<'_> {
                 });
             }
         }
-        Ok(keep_going().then_some(targets))
+        Ok(
+            keep_going().then_some(crate::graph_support::RustRoutedAnswer {
+                value: targets,
+                complete: self.has_closed_reads(),
+            }),
+        )
     }
 }
 
@@ -2512,10 +2566,35 @@ pub fn exported_targets_from_files_while(
     export_name: &str,
     keep_going: &dyn Fn() -> bool,
 ) -> Result<BTreeSet<(ProjectFile, String)>, RustCargoRouteError> {
+    let answer = exported_targets_from_files_answer_while(
+        analyzer,
+        token,
+        module_files,
+        export_name,
+        keep_going,
+    )?;
+    if !answer.complete {
+        return Err(RustCargoRouteError::Unavailable);
+    }
+    Ok(answer.value)
+}
+
+pub(crate) fn exported_targets_from_files_answer_while(
+    analyzer: &dyn RustFactSource,
+    token: QueryToken<'_>,
+    module_files: &[ProjectFile],
+    export_name: &str,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<
+    crate::graph_support::RustRoutedAnswer<BTreeSet<(ProjectFile, String)>>,
+    RustCargoRouteError,
+> {
     crate::graph_support::with_usage_read_frame(analyzer, || {
-        RustUsageWalks::new_while(analyzer, token, keep_going)?
-            .export_targets_from_files(analyzer, module_files, export_name)?
-            .ok_or(RustCargoRouteError::Cancelled)
+        let walks = RustUsageWalks::new_while(analyzer, token, keep_going)?;
+        let answer = walks
+            .export_targets_from_files_answer(analyzer, module_files, export_name)?
+            .ok_or(RustCargoRouteError::Cancelled)?;
+        Ok(answer)
     })
 }
 
@@ -2981,6 +3060,35 @@ mod unnamed_guard_tests {
                 provenance: RustRouteProvenance::Local,
             }),
         );
+    }
+
+    #[test]
+    #[hardwon("#15837: a possible macro-use import dropped the prelude alternative")]
+    fn possible_macro_use_keeps_the_selected_prelude_candidate() {
+        let mut prelude = macro_candidate("assert", "std", RustRouteProvenance::CurrentLibrary);
+        prelude.route = RustMacroInvocationRoute::SelectedPrelude;
+        let mut child = macro_candidate("assert", "consumer", RustRouteProvenance::Local);
+        let scope = RustMacroScopeKey {
+            file: child.identity.file.clone(),
+            module: child.identity.module.clone(),
+        };
+        child.route = RustMacroInvocationRoute::PossibleMacroUseModule {
+            declaration_start: 0,
+            visibility_start: 1,
+            parent: scope.clone(),
+            child: scope,
+        };
+        let mut seeds = empty_seeds();
+        seeds.root_origins.insert(prelude.identity.clone());
+        seeds.root_origins.insert(child.identity.clone());
+        let RustMacroInvocationResolution::Ambiguous(actual) =
+            seeds.resolve_macro_invocation_targets(&[prelude.clone(), child.clone()])
+        else {
+            panic!("the possible import must remain ambiguous");
+        };
+        assert_eq!(actual.len(), 2, "{actual:?}");
+        assert!(actual.contains(&prelude.identity));
+        assert!(actual.contains(&child.identity));
     }
 }
 

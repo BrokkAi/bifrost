@@ -39,6 +39,12 @@
 # these counts do not match the code_units table row above exactly. All other
 # rows are unchanged from 2026-09-04.
 #
+# #15587 merged Rust source headers and items after this capture. The rows
+# below are estimates, not measurements: 342 blobs per language from the
+# captured blobs index, about 11 items per blob from code_units/blob_meta,
+# and assumed sparse type references. SQLite names a WITHOUT ROWID primary
+# key's sqlite_stat1 index row after the table itself.
+#
 # Regenerate with the `dump_pinned_plans_for_store` tool.
 analysis_epochs	analysis_epochs	5 1
 analysis_generation_sequence		1
@@ -89,6 +95,14 @@ rust_module_routes	rust_module_routes	534 5 1
 rust_module_scopes	rust_module_scopes	980 2 1
 rust_modules	rust_modules	1283 2 1
 scala_traits	scala_traits	41 2 1
+source_rust_items	source_rust_items	3762 11 3 1
+source_rust_items	source_rust_items_fk_context_occurrence_id	3762 11
+source_rust_items	source_rust_items_fk_declaration_id	3762 11 1
+source_rust_items	source_rust_items_fk_declared_type_occurrence_id	940 3
+source_rust_items	source_rust_items_fk_return_type_occurrence_id	940 3
+source_rust_items	source_rust_items_fk_target_type_occurrence_id	940 3
+source_rust_items	source_rust_items_fk_trait_type_occurrence_id	376 2
+source_rust_manifests		342
 structural_fact_manifests	structural_fact_manifests	299 1
 structural_fact_nodes	structural_fact_nodes	106036 53 1
 structural_fact_occurrence_roles	structural_fact_occurrence_roles	61608 41 1 1

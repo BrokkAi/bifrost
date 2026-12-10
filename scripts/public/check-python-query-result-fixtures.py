@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import sys
 from pathlib import Path
@@ -21,7 +22,7 @@ def _assert_result_item_rejected(row: dict, description: str) -> None:
         _decode_result_item(row)
     except models._generated_query_models.DecoderError:
         return
-    raise AssertionError(f"Python accepted invalid decorated-parameter {description}")
+    raise AssertionError(f"Python accepted invalid query-result {description}")
 
 
 def _check_decorated_parameter_contract(decorated_raw: dict, decorated: object) -> None:
@@ -187,6 +188,58 @@ def _check_pointer_source_contract(pointer_raw: dict) -> None:
 
 
 
+def _check_collapsed_branch_contract(raw: dict) -> None:
+    branch_range = {
+        "start_line": 1,
+        "start_column": 2,
+        "end_line": 1,
+        "end_column": 3,
+    }
+    with_branches = dict(raw)
+    with_branches["collapsed_branches"] = [
+        {"file": "src/a.rs", "range": branch_range},
+        {"file": "src/b.rs", "range": branch_range},
+        {"file": None, "range": branch_range},
+    ]
+    decoded = _decode_result_item(with_branches)
+    if [branch.file for branch in decoded.collapsed_branches] != [
+        "src/a.rs", "src/b.rs", None
+    ]:
+        raise AssertionError("collapsed branch source files did not survive Python decoding")
+    if any(branch.range.start_column != 2 for branch in decoded.collapsed_branches):
+        raise AssertionError("collapsed branch ranges did not survive Python decoding")
+    without_branches = dict(raw)
+    without_branches.pop("collapsed_branches", None)
+    if _decode_result_item(without_branches).collapsed_branches:
+        raise AssertionError("absent collapsed branches did not default to an empty list")
+
+
+def _check_may_prior_contract(raw: dict) -> None:
+    with_calls = dict(raw)
+    with_calls["may_prior"] = [
+        {"kind": "call", "file": "src/a.rs", "range": None, "target_or_place": "check_b"},
+    ]
+    decoded = _decode_result_item(with_calls)
+    if [call.target_or_place for call in decoded.may_prior] != ["check_b"]:
+        raise AssertionError("may_prior calls did not survive Python decoding")
+    if [call.file for call in decoded.may_prior] != ["src/a.rs"]:
+        raise AssertionError("may_prior source files did not survive Python decoding")
+    without_calls = dict(raw)
+    without_calls.pop("may_prior", None)
+    if _decode_result_item(without_calls).may_prior:
+        raise AssertionError("absent may_prior did not default to an empty list")
+
+
+def _check_arm_held_contract(raw: dict) -> None:
+    decoded = _decode_result_item(raw)
+    arms = decoded.alternatives[0].arms
+    if len(arms) != 2 or len(arms[0].held) != 1 or arms[1].held:
+        raise AssertionError("arm-local held entries did not survive Python decoding")
+    held = arms[0].held[0]
+    if held.place_id != "fixture-guard" or held.status.value != "proven":
+        raise AssertionError("arm-held identity or status did not survive Python decoding")
+
+
 def main() -> None:
     document = json.load(sys.stdin)
     decoded = models.CodeQueryResult.from_dict(document)
@@ -200,6 +253,27 @@ def main() -> None:
         )
     if len(decoded.results) != len(expected_types):
         raise AssertionError("Python did not decode exactly one instance of every result type")
+    directive = next(row for row in decoded.results if isinstance(row, models.CodeQueryDirective))
+    if (directive.directive, directive.scope, directive.enclosing_callable_ast_id) != (
+        "use server", "function", "fixture-callable"
+    ):
+        raise AssertionError("directive spelling, scope, or callable identity did not survive decoding")
+    if "directive; function; use server" not in directive.render_text():
+        raise AssertionError("directive text rendering did not preserve its content")
+
+    pair = next(row for row in decoded.results if isinstance(row, models.CodeQueryPair))
+    if not isinstance(pair.left, models.CodeQueryPair) or not isinstance(pair.left.left, models.CodeQueryFile):
+        raise AssertionError("nested Rust pair sides were not decoded recursively")
+
+    nested = pair.right
+    occurrence_tags = set()
+    while isinstance(nested, models.CodeQueryPair):
+        if not isinstance(nested.left, models.CodeQueryOccurrence):
+            raise AssertionError("occurrence variant fixture did not decode")
+        occurrence_tags.add(nested.left.target.target_kind)
+        nested = nested.right
+    if occurrence_tags != {"none", "resolved", "lexical", "unresolved", "not_derived"}:
+        raise AssertionError(f"missing occurrence variants: {occurrence_tags}")
 
     structural_match = decoded.results[0]
     if structural_match.captures != []:
@@ -236,7 +310,55 @@ def main() -> None:
     )
     _check_python_hierarchy_contract(hierarchy)
 
+    occurrence = _decode_result_item(raw_by_type["occurrence"])
+    target = occurrence.target
+    if (target.target_kind != "modeled_external" or target.id != "fixture-symbol"
+            or target.fq_name != "fixture.External" or target.kind.value != "class"
+            or target.semantic_model.pack_id != "test-only-python-runtime-bases"
+            or target.semantic_model.pack_version != "0.0.0"
+            or target.semantic_model.activation.source_id != "fixture-python-runtime-bases"):
+        raise AssertionError("modeled external occurrence lost identity or provenance")
+
     _check_pointer_source_contract(raw_by_type["rust_pointer_finding"])
+    lock = _decode_result_item(raw_by_type["lock_held"])
+    if (lock.completeness != "incomplete" or lock.hold != "unknown"
+            or lock.lock.identity.root.kind != "local-binding"
+            or lock.lock.identity.root.name != "holder"
+            or lock.cause.kind != "guard_moved_into_call"
+            or "guard_moved_into_call" not in lock.render_text()):
+        raise AssertionError("lock identity, cause, or completeness changed during decoding")
+    for field in ("mode", "hold"):
+        invalid = copy.deepcopy(raw_by_type["lock_held"])
+        invalid[field] = "not_a_lock_value"
+        _assert_result_item_rejected(invalid, f"lock {field}")
+    invalid_root = copy.deepcopy(raw_by_type["lock_held"])
+    invalid_root["lock"]["identity"]["root"]["kind"] = "unresolved"
+    _assert_result_item_rejected(invalid_root, "lock root kind")
+    invalid_identity = copy.deepcopy(raw_by_type["lock_held"])
+    invalid_identity["lock"]["identity"]["unknown_cause"] = "unrecognized"
+    _assert_result_item_rejected(invalid_identity, "lock identity cause")
+    invalid_cause = copy.deepcopy(raw_by_type["lock_held"])
+    invalid_cause["cause"]["kind"] = "unrecognized"
+    _assert_result_item_rejected(invalid_cause, "lock hold cause")
+
+    _check_collapsed_branch_contract(raw_by_type["guarded_path"])
+    _check_may_prior_contract(raw_by_type["guarded_path"])
+    _check_arm_held_contract(raw_by_type["guarded_path"])
+
+    handler_raw = raw_by_type["failure_handler_state"]
+    handler = _decode_result_item(handler_raw)
+    if handler.selection.value != "other" or handler.try_has_else.value != "not_applicable":
+        raise AssertionError("failure-handler facts did not survive Python decoding")
+    for field in ("selection", "try_has_else"):
+        unknown = _decode_result_item(dict(handler_raw, **{field: "unknown"}))
+        if getattr(unknown, field).value != "unknown":
+            raise AssertionError(f"failure handler {field} unknown did not survive decoding")
+        for invalid_value in (None, "not_a_handler_fact"):
+            invalid = dict(handler_raw, **{field: invalid_value})
+            _assert_result_item_rejected(invalid, f"failure handler {field}")
+        missing = dict(handler_raw)
+        missing.pop(field)
+        _assert_result_item_rejected(missing, f"missing failure handler {field}")
 
     configuration = raw_by_type["configuration_fact"]
     if "fact_provenance" not in configuration:

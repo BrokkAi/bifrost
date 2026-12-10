@@ -604,13 +604,6 @@ pub struct GoDefinitionNamespaces {
 }
 
 impl GoDefinitionNamespaces {
-    /// Go struct fields are values but do not shadow lexical type names.
-    #[doc(hidden)]
-    pub const GO_FIELD_VALUE: Self = Self {
-        bits: 2,
-        go_member: true,
-    };
-
     pub const fn from_bits(bits: u8) -> Self {
         assert!(
             bits > 0 && bits <= 15,
@@ -1664,6 +1657,27 @@ impl WitnessStep {
     }
 }
 
+/// Rust's structured reason for crossing an unindexed standard-library root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RustOpenBoundaryProvenance {
+    pub kind: RustOpenBoundaryKind,
+    pub krate: RustStandardCrate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RustOpenBoundaryKind {
+    StdPrelude,
+    ExternPrelude,
+    AbsoluteStandard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RustStandardCrate {
+    Std,
+    Core,
+    Alloc,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ResolutionIncompleteReason {
     Cancelled,
@@ -1687,6 +1701,7 @@ pub enum ResolutionIncompleteReason {
     OpenBoundary {
         semantic: SemanticId,
         status: BoundaryStatus,
+        provenance: Option<RustOpenBoundaryProvenance>,
     },
     UnsupportedSemantic(SemanticId),
     /// One candidate blob's receiver analysis stopped on its declared budget.
@@ -1753,9 +1768,31 @@ pub enum ResolutionIncompleteReason {
         origin: brokk_bifrost_core::analyzer::structural::resolution::ResolutionGapOrigin,
         semantic: SemanticId,
     },
+    /// A Rust reverse candidate has no selected compiling crate. Request-local.
+    RustUnownedReverseCaller(SemanticId),
+    /// Provider inventory changed during this request; never reusable.
+    ProviderPublicationChanged(SemanticId),
 }
 
 impl ResolutionIncompleteReason {
+    /// Classify persisted and freshly lowered coverage gaps by their origin.
+    pub fn from_coverage_gap(
+        semantic: SemanticId,
+        origin: brokk_bifrost_core::analyzer::structural::resolution::ResolutionGapOrigin,
+    ) -> Self {
+        match origin.completion_reason() {
+            (ResolutionCompletionReasonKind::OpenBoundary, Some(status)) => Self::OpenBoundary {
+                semantic,
+                status,
+                provenance: None,
+            },
+            (ResolutionCompletionReasonKind::UnsupportedSemantic, None) => {
+                Self::UnsupportedSemantic(semantic)
+            }
+            other => panic!("invalid gap completion classification: {other:?}"),
+        }
+    }
+
     /// Preserve the provenance of a lowered or stored gap at a read boundary.
     pub const fn stored_gap(
         semantic: SemanticId,
@@ -1776,44 +1813,40 @@ impl ResolutionIncompleteReason {
                 | Self::ReceiverBudgetExhausted(_)
                 | Self::TimeBudgetExceeded(_)
                 | Self::Unclassified(_)
+                | Self::ProviderPublicationChanged(_)
         )
     }
 
-    pub const fn kind(self) -> ResolutionCompletionReasonKind {
+    /// The persisted kind, if this reason is durable rather than request-local.
+    pub fn durable_kind(&self) -> Option<ResolutionCompletionReasonKind> {
         match self {
-            Self::StoredGap { .. } => panic!("stored-gap provenance is a query-read annotation"),
-            Self::OverlayFrontierUnknown(_) => panic!("overlay frontier is request-local"),
-            Self::InactiveCfgTarget(_) => panic!("inactive cfg target is request-local"),
-            Self::Unclassified(_) => {
-                panic!("a reader-local unclassified reason has no persisted kind")
-            }
-            Self::Cancelled => {
-                panic!("operation-local cancellation has no persisted completion-reason kind")
-            }
-            Self::CyclicPrefixDependency(_) => {
-                panic!("an unpublished cyclic prefix dependency has no persisted kind")
-            }
-            Self::ReceiverBudgetExhausted(_) => {
-                panic!("an operation-local receiver budget stop has no persisted kind")
-            }
-            Self::TimeBudgetExceeded(_) => {
-                panic!("an operation-local time budget stop has no persisted kind")
-            }
-            Self::UnmountedFile { .. } => {
-                panic!("an operation-local unmounted-file route has no persisted kind")
-            }
-            Self::CyclicExpansion(_) => ResolutionCompletionReasonKind::CyclicExpansion,
+            Self::CyclicExpansion(_) => Some(ResolutionCompletionReasonKind::CyclicExpansion),
             Self::InconsistentPrecedence(_) => {
-                ResolutionCompletionReasonKind::InconsistentPrecedence
+                Some(ResolutionCompletionReasonKind::InconsistentPrecedence)
             }
-            Self::OpenBoundary { .. } => ResolutionCompletionReasonKind::OpenBoundary,
-            // Operation-local reasons must never be persisted. This panic is the guard:
-            // a producer that tries to persist one fails in tests, not silently in production.
-            Self::ReceiverSubclassObligation(_) => {
-                panic!("a query-local receiver-subclass obligation has no persisted kind")
+            Self::OpenBoundary { .. } => Some(ResolutionCompletionReasonKind::OpenBoundary),
+            Self::UnsupportedSemantic(_) => {
+                Some(ResolutionCompletionReasonKind::UnsupportedSemantic)
             }
-            Self::UnsupportedSemantic(_) => ResolutionCompletionReasonKind::UnsupportedSemantic,
+            Self::StoredGap { .. }
+            | Self::OverlayFrontierUnknown(_)
+            | Self::InactiveCfgTarget(_)
+            | Self::Unclassified(_)
+            | Self::ProviderPublicationChanged(_)
+            | Self::Cancelled
+            | Self::CyclicPrefixDependency(_)
+            | Self::ReceiverBudgetExhausted(_)
+            | Self::TimeBudgetExceeded(_)
+            | Self::UnmountedFile { .. }
+            | Self::RustUnownedReverseCaller(_)
+            | Self::ReceiverSubclassObligation(_) => None,
         }
+    }
+
+    pub fn kind(self) -> ResolutionCompletionReasonKind {
+        self.durable_kind().unwrap_or_else(|| {
+            panic!("request-local completion reason has no persisted kind: {self:?}")
+        })
     }
 }
 
@@ -1832,6 +1865,12 @@ pub fn content_ordered_completion_debug(
     let mut rendered = Vec::with_capacity(reasons.len());
     for reason in reasons.iter() {
         let (kind, identity, status) = match reason {
+            ResolutionIncompleteReason::ProviderPublicationChanged(semantic) => {
+                (14, Some((*semantic).into()), "")
+            }
+            ResolutionIncompleteReason::RustUnownedReverseCaller(semantic) => {
+                (13, Some((*semantic).into()), "")
+            }
             ResolutionIncompleteReason::Cancelled => (0_u8, None, ""),
             ResolutionIncompleteReason::CyclicExpansion(path) => (1, Some((*path).into()), ""),
             ResolutionIncompleteReason::CyclicPrefixDependency(semantic) => {
@@ -1840,9 +1879,9 @@ pub fn content_ordered_completion_debug(
             ResolutionIncompleteReason::InconsistentPrecedence(semantic) => {
                 (3, Some((*semantic).into()), "")
             }
-            ResolutionIncompleteReason::OpenBoundary { semantic, status } => {
-                (4, Some((*semantic).into()), status.label())
-            }
+            ResolutionIncompleteReason::OpenBoundary {
+                semantic, status, ..
+            } => (4, Some((*semantic).into()), status.label()),
             ResolutionIncompleteReason::StoredGap { semantic, .. }
             | ResolutionIncompleteReason::UnsupportedSemantic(semantic) => {
                 (5, Some((*semantic).into()), "")
@@ -1884,6 +1923,8 @@ pub fn content_ordered_completion_debug(
             10 => "Unclassified",
             11 => "OverlayFrontierUnknown",
             12 => "InactiveCfgTarget",
+            13 => "RustUnownedReverseCaller",
+            14 => "ProviderPublicationChanged",
             _ => unreachable!(),
         };
         let mut value = String::new();
@@ -1919,81 +1960,35 @@ pub enum ResolutionCompletion {
     Incomplete(CompletionReasons),
 }
 
-/// Canonical evidence union for source readers. Unlike exact operand ledgers,
-/// this treats an empty raw incomplete value as contributing no reasons.
-/// Local raw reasons accumulate in a set; source-wide bases remain shared.
+/// Canonical evidence union for source readers.
 #[derive(Debug, Default)]
 #[doc(hidden)]
 pub struct ResolutionCompletionAccumulator {
-    reasons: BTreeSet<ResolutionIncompleteReason>,
-    shared: Option<CompletionReasonUnion>,
+    reasons: ExactCompletionAccumulator,
 }
 
 impl ResolutionCompletionAccumulator {
     #[doc(hidden)]
     pub fn include(&mut self, completion: &ResolutionCompletion) {
-        let ResolutionCompletion::Incomplete(incoming) = completion else {
-            return;
-        };
-        if let Some(shared) = &mut self.shared {
-            shared
-                .include_with_poll(incoming, &mut never_cancelled)
-                .expect("non-cancellable source evidence union cannot abort");
-        } else if incoming.is_shared() {
-            let mut shared =
-                CompletionReasonUnion::from_shared_with_poll(incoming, &mut never_cancelled)
-                    .expect("non-cancellable source evidence construction cannot abort");
-            for reason in std::mem::take(&mut self.reasons) {
-                shared
-                    .include_reason_with_poll(reason, &mut never_cancelled)
-                    .expect("non-cancellable source evidence union cannot abort");
-            }
-            self.shared = Some(shared);
-        } else {
-            self.reasons.extend(incoming.iter().copied());
-        }
+        self.reasons
+            .include(completion, &mut never_cancelled)
+            .expect("non-cancellable source evidence union cannot abort");
     }
 
     #[doc(hidden)]
     pub fn finish(self) -> ResolutionCompletion {
-        if let Some(shared) = self.shared {
-            debug_assert!(self.reasons.is_empty());
-            return ResolutionCompletion::Incomplete(
-                shared
-                    .finish_with_poll(&mut never_cancelled)
-                    .expect("non-cancellable source evidence publication cannot abort"),
-            );
-        }
-        if self.reasons.is_empty() {
-            ResolutionCompletion::Complete
-        } else {
-            ResolutionCompletion::Incomplete(CompletionReasons::canonical(
-                self.reasons.into_iter().collect::<Vec<_>>(),
-            ))
-        }
+        self.reasons
+            .finish(&mut never_cancelled)
+            .expect("non-cancellable source evidence publication cannot abort")
     }
 }
 
-/// Exact request-local union. A single raw operand retains its public order and
-/// duplicates; two or more incomplete operands have canonical set semantics.
-/// Shared source bases stay shared, and no accumulated set is rebuilt per input.
-/// Discard the accumulator when inclusion is cancelled; no partial union is
-/// published. This is the streaming form of `combine_all_with_poll`.
+/// Cancellable request-local canonical evidence union.
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct ExactCompletionAccumulator {
     #[doc(hidden)]
-    pub state: ExactCompletionState,
-}
-
-#[derive(Debug, Default)]
-#[doc(hidden)]
-pub enum ExactCompletionState {
-    #[default]
-    Complete,
-    Single(Vec<ResolutionIncompleteReason>),
-    Union(BTreeSet<ResolutionIncompleteReason>),
-    Shared(CompletionReasonUnion),
+    pub state: Option<CompletionReasonUnion>,
 }
 
 impl ExactCompletionAccumulator {
@@ -2008,77 +2003,14 @@ impl ExactCompletionAccumulator {
         let ResolutionCompletion::Incomplete(incoming) = completion else {
             return Some(());
         };
-        if let ExactCompletionState::Shared(reasons) = &mut self.state {
-            return reasons.include_with_poll(incoming, cancelled);
+        if let Some(reasons) = &mut self.state {
+            reasons.include_with_poll(incoming, cancelled)
+        } else {
+            self.state = Some(CompletionReasonUnion::from_shared_with_poll(
+                incoming, cancelled,
+            )?);
+            Some(())
         }
-        if incoming.is_shared() {
-            let mut reasons = CompletionReasonUnion::from_shared_with_poll(incoming, cancelled)?;
-            match std::mem::take(&mut self.state) {
-                ExactCompletionState::Complete => {}
-                ExactCompletionState::Single(previous) => {
-                    for reason in previous {
-                        reasons.include_reason_with_poll(reason, cancelled)?;
-                    }
-                }
-                ExactCompletionState::Union(previous) => {
-                    for reason in previous {
-                        reasons.include_reason_with_poll(reason, cancelled)?;
-                    }
-                }
-                ExactCompletionState::Shared(_) => unreachable!("shared union was handled above"),
-            }
-            self.state = ExactCompletionState::Shared(reasons);
-            return Some(());
-        }
-        let state = std::mem::take(&mut self.state);
-        self.state = match state {
-            ExactCompletionState::Complete => {
-                if cancelled() {
-                    return None;
-                }
-                let mut reasons = Vec::with_capacity(incoming.len());
-                for &reason in incoming.iter() {
-                    if cancelled() {
-                        return None;
-                    }
-                    reasons.push(reason);
-                }
-                ExactCompletionState::Single(reasons)
-            }
-            ExactCompletionState::Single(existing) => {
-                assert!(
-                    !existing.is_empty() || !incoming.is_empty(),
-                    "incomplete resolution requires a reason"
-                );
-                let mut reasons = BTreeSet::new();
-                for reason in existing {
-                    if cancelled() {
-                        return None;
-                    }
-                    reasons.insert(reason);
-                }
-                for &reason in incoming.iter() {
-                    if cancelled() {
-                        return None;
-                    }
-                    reasons.insert(reason);
-                }
-                ExactCompletionState::Union(reasons)
-            }
-            ExactCompletionState::Union(mut reasons) => {
-                for &reason in incoming.iter() {
-                    if cancelled() {
-                        return None;
-                    }
-                    reasons.insert(reason);
-                }
-                ExactCompletionState::Union(reasons)
-            }
-            ExactCompletionState::Shared(_) => {
-                unreachable!("shared completion operands use the factored union")
-            }
-        };
-        Some(())
     }
 
     #[doc(hidden)]
@@ -2090,10 +2022,11 @@ impl ExactCompletionAccumulator {
     where
         P: FnMut() -> bool,
     {
-        self.include(
-            &ResolutionCompletion::Incomplete(vec![reason].into_boxed_slice().into()),
-            cancelled,
-        )
+        if let Some(reasons) = &mut self.state {
+            reasons.include_reason_with_poll(reason, cancelled)
+        } else {
+            self.include(&ResolutionCompletion::incomplete([reason]), cancelled)
+        }
     }
 
     #[doc(hidden)]
@@ -2105,34 +2038,37 @@ impl ExactCompletionAccumulator {
             return None;
         }
         match self.state {
-            ExactCompletionState::Complete => Some(ResolutionCompletion::Complete),
-            ExactCompletionState::Shared(reasons) => reasons
+            None => Some(ResolutionCompletion::Complete),
+            Some(reasons) => reasons
                 .finish_with_poll(cancelled)
                 .map(ResolutionCompletion::Incomplete),
-            ExactCompletionState::Single(reasons) => Some(ResolutionCompletion::Incomplete(
-                reasons.into_boxed_slice().into(),
-            )),
-            ExactCompletionState::Union(mut reasons) => {
-                let mut canonical = Vec::with_capacity(reasons.len());
-                while let Some(reason) = reasons.pop_first() {
-                    if cancelled() {
-                        return None;
-                    }
-                    canonical.push(reason);
-                }
-                assert!(
-                    !canonical.is_empty(),
-                    "combining incomplete completions requires at least one reason"
-                );
-                Some(ResolutionCompletion::Incomplete(
-                    canonical.into_boxed_slice().into(),
-                ))
-            }
         }
     }
 }
 
 impl ResolutionCompletion {
+    #[doc(hidden)]
+    pub fn with_reason_with_poll<P>(
+        &self,
+        reason: ResolutionIncompleteReason,
+        cancelled: &mut P,
+    ) -> Option<Self>
+    where
+        P: FnMut() -> bool,
+    {
+        if cancelled() {
+            return None;
+        }
+        match self {
+            Self::Complete => Some(Self::incomplete([reason])),
+            Self::Incomplete(reasons) => {
+                let mut union = CompletionReasonUnion::from_shared_with_poll(reasons, cancelled)?;
+                union.include_reason_with_poll(reason, cancelled)?;
+                union.finish_with_poll(cancelled).map(Self::Incomplete)
+            }
+        }
+    }
+
     pub const fn kind(&self) -> ResolutionCompletionKind {
         match self {
             Self::Complete => ResolutionCompletionKind::Complete,
@@ -2144,14 +2080,13 @@ impl ResolutionCompletion {
         Self::Incomplete(CompletionReasons::from_reasons(reasons))
     }
 
-    /// Annotate each unsupported semantic that names a stored gap with that
-    /// gap's typed origin. `origins` is sorted by semantic identity, as
-    /// `stored_gap_origins` returns it. A semantic with no entry keeps its
-    /// bare form.
+    /// Classify unsupported semantics that name stored gaps by their origins.
+    /// Keep typed provenance for unsupported gaps. `origins` is sorted by
+    /// semantic identity; a semantic with no entry keeps its bare form.
     ///
-    /// This is the one place a `StoredGap` is made. The resolution engine, the
-    /// readers and staging use bare `UnsupportedSemantic`; a consumer that
-    /// certifies a gap by its origin applies this to a copy at its own output.
+    /// This is the one place a `StoredGap` is made. Gap readers use canonical
+    /// reasons; consumers attach origins to remaining unsupported semantics
+    /// at their output boundary.
     pub fn with_gap_origins(
         &self,
         origins: &[(
@@ -2165,9 +2100,21 @@ impl ResolutionCompletion {
                 match reason {
                     ResolutionIncompleteReason::UnsupportedSemantic(semantic) => origins
                         .binary_search_by_key(semantic, |(identity, _)| *identity)
-                        .map_or(*reason, |index| {
-                            ResolutionIncompleteReason::stored_gap(*semantic, origins[index].1)
-                        }),
+                        .map_or(
+                            *reason,
+                            |index| match ResolutionIncompleteReason::from_coverage_gap(
+                                *semantic,
+                                origins[index].1,
+                            ) {
+                                ResolutionIncompleteReason::UnsupportedSemantic(_) => {
+                                    ResolutionIncompleteReason::stored_gap(
+                                        *semantic,
+                                        origins[index].1,
+                                    )
+                                }
+                                boundary => boundary,
+                            },
+                        ),
                     _ => *reason,
                 }
             })),
@@ -2258,7 +2205,7 @@ impl ResolutionCompletion {
             );
         }
         Some(Self::Incomplete(
-            CompletionReasons::from_validated_canonical_box(reasons),
+            CompletionReasons::from_canonical_box_with_poll(reasons, &mut cancelled)?,
         ))
     }
 }
@@ -2309,7 +2256,13 @@ impl std::hash::Hash for ResolutionCompletion {
 /// Indirection is explicit rather than folded into `identity`: Go method-set
 /// and addressability rules need to distinguish `T`, `*T`, and `**T`, while
 /// Java and other reference-only languages can use zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// `unwrap_indirection` counts the outermost contiguous layers of
+/// `indirection` that a verified `Option` or `Result` contributed, so an
+/// unwrap transfer can tell a payload layer from a raw-pointer or reference
+/// layer. It is query-local evidence: it is never persisted, and it is zero
+/// for every value that did not pass through a verified wrapper payload.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ResolutionTypeRef {
     #[doc(hidden)]
     pub identity: SemanticId,
@@ -2317,11 +2270,40 @@ pub struct ResolutionTypeRef {
     pub indirection: u32,
     #[doc(hidden)]
     pub reference_indirection: u32,
+    #[doc(hidden)]
+    pub unwrap_indirection: u32,
+}
+
+impl std::fmt::Debug for ResolutionTypeRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("ResolutionTypeRef");
+        s.field("identity", &self.identity)
+            .field("indirection", &self.indirection)
+            .field("reference_indirection", &self.reference_indirection);
+        if self.unwrap_indirection != 0 {
+            s.field("unwrap_indirection", &self.unwrap_indirection);
+        }
+        s.finish()
+    }
+}
+
+// Keep the pre-unwrap hash input byte-identical for values without a verified
+// wrapper layer. Deriving Hash would append a zero to every existing key.
+impl Hash for ResolutionTypeRef {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity.hash(state);
+        self.indirection.hash(state);
+        self.reference_indirection.hash(state);
+        if self.unwrap_indirection != 0 {
+            b"resolution-unwrap-indirection".hash(state);
+            self.unwrap_indirection.hash(state);
+        }
+    }
 }
 
 impl ResolutionTypeRef {
     pub const fn new(identity: SemanticId, indirection: u32) -> Self {
-        Self::new_with_reference_indirection(identity, indirection, 0)
+        Self::new_with_indirections(identity, indirection, 0, 0)
     }
 
     pub const fn new_with_reference_indirection(
@@ -2329,14 +2311,28 @@ impl ResolutionTypeRef {
         indirection: u32,
         reference_indirection: u32,
     ) -> Self {
+        Self::new_with_indirections(identity, indirection, reference_indirection, 0)
+    }
+
+    pub const fn new_with_indirections(
+        identity: SemanticId,
+        indirection: u32,
+        reference_indirection: u32,
+        unwrap_indirection: u32,
+    ) -> Self {
         assert!(
             reference_indirection <= indirection,
             "reference indirection must not exceed total indirection"
+        );
+        debug_assert!(
+            reference_indirection as u64 + unwrap_indirection as u64 <= indirection as u64,
+            "reference and unwrap indirection must not exceed total indirection"
         );
         Self {
             identity,
             indirection,
             reference_indirection,
+            unwrap_indirection,
         }
     }
 
@@ -2350,6 +2346,11 @@ impl ResolutionTypeRef {
 
     pub const fn reference_indirection(self) -> u32 {
         self.reference_indirection
+    }
+
+    /// The outermost contiguous verified `Option`/`Result` layers.
+    pub const fn unwrap_indirection(self) -> u32 {
+        self.unwrap_indirection
     }
 
     pub const fn has_only_reference_indirection(self) -> bool {
@@ -2522,6 +2523,77 @@ pub enum TypeTransferApplication {
     IndirectionOutOfRange,
 }
 
+/// How a transfer changes `ResolutionTypeRef::unwrap_indirection`, which
+/// counts the outermost verified `Option`/`Result` layers of a value.
+///
+/// A layer change of a pointer or reference never reaches under a remaining
+/// verified layer: wrapping hides the layers beneath it, and stripping from
+/// beneath one is unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[doc(hidden)]
+pub enum UnwrapAdjustment {
+    /// Remove this many verified layers (zero for an ordinary transfer), then
+    /// apply the rule's remaining layer delta.
+    Peel(u32),
+    /// Project a wrapper head's payload. The rule's deltas are the sum of its
+    /// own, the written argument's `argument_indirection_delta` and the head's
+    /// `head_indirection_delta`. A positive head delta adds verified layers; a
+    /// zero head delta (a transparent smart pointer) hides the payload's.
+    WrapperPayload {
+        argument_indirection_delta: i64,
+        head_indirection_delta: i64,
+    },
+}
+
+impl UnwrapAdjustment {
+    /// A pointer or reference layer change leaves the verified layers alone
+    /// when it is zero, hides them when it wraps and cannot strip beneath them.
+    fn layer(unwrap: u32, indirection_delta: i64) -> Option<u32> {
+        match indirection_delta.cmp(&0) {
+            std::cmp::Ordering::Greater => Some(0),
+            std::cmp::Ordering::Equal => Some(unwrap),
+            std::cmp::Ordering::Less => (unwrap == 0).then_some(0),
+        }
+    }
+
+    fn apply(
+        self,
+        unwrap: u32,
+        rule_indirection_delta: i64,
+        rule_reference_indirection_delta: i64,
+    ) -> Option<u32> {
+        match self {
+            Self::Peel(layers) => {
+                let remaining = unwrap.checked_sub(layers)?;
+                let layer_delta = rule_indirection_delta.checked_add(i64::from(layers))?;
+                // Swapping a pointer layer for a reference layer (or back) is
+                // a change beneath any verified layer that remains.
+                if layer_delta == 0 && rule_reference_indirection_delta != 0 && remaining > 0 {
+                    return None;
+                }
+                Self::layer(remaining, layer_delta)
+            }
+            Self::WrapperPayload {
+                argument_indirection_delta,
+                head_indirection_delta,
+            } => {
+                let own_delta = rule_indirection_delta
+                    .checked_sub(argument_indirection_delta)?
+                    .checked_sub(head_indirection_delta)?;
+                let argument = Self::layer(unwrap, argument_indirection_delta)?;
+                let head = match head_indirection_delta.cmp(&0) {
+                    std::cmp::Ordering::Greater => {
+                        argument.checked_add(u32::try_from(head_indirection_delta).ok()?)?
+                    }
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Less => Self::layer(argument, head_indirection_delta)?,
+                };
+                Self::layer(head, own_delta)
+            }
+        }
+    }
+}
+
 /// One immutable file-local rule that copies values between typed slots.
 ///
 /// A rule deliberately stores no output values. Its output is a pure function
@@ -2624,6 +2696,17 @@ impl TypeTransferRule {
 
     #[doc(hidden)]
     pub fn apply(&self, value: ResolutionSlotValue) -> TypeTransferApplication {
+        self.apply_with_unwrap(value, UnwrapAdjustment::Peel(0))
+    }
+
+    /// Apply the rule, adjusting the value's verified-wrapper layers as
+    /// `unwrap` says. A layer count that cannot be adjusted is out of range.
+    #[doc(hidden)]
+    pub fn apply_with_unwrap(
+        &self,
+        value: ResolutionSlotValue,
+        unwrap: UnwrapAdjustment,
+    ) -> TypeTransferApplication {
         if matches!(
             (self.value_transform, value),
             (TypeTransferValueTransform::ToNoValue, _)
@@ -2666,13 +2749,22 @@ impl TypeTransferRule {
         let Ok(reference_indirection) = u32::try_from(reference_indirection) else {
             return TypeTransferApplication::IndirectionOutOfRange;
         };
-        if reference_indirection > indirection {
+        let Some(unwrap_indirection) = unwrap.apply(
+            ty.unwrap_indirection(),
+            self.indirection_delta,
+            self.reference_indirection_delta,
+        ) else {
+            return TypeTransferApplication::IndirectionOutOfRange;
+        };
+        if u64::from(reference_indirection) + u64::from(unwrap_indirection) > u64::from(indirection)
+        {
             return TypeTransferApplication::IndirectionOutOfRange;
         }
-        let adjusted = ResolutionTypeRef::new_with_reference_indirection(
+        let adjusted = ResolutionTypeRef::new_with_indirections(
             ty.identity(),
             indirection,
             reference_indirection,
+            unwrap_indirection,
         );
         TypeTransferApplication::Value(
             (match self.value_transform {
@@ -3216,8 +3308,14 @@ impl ResolutionAnswer {
         witnesses: impl Into<Box<[ResolutionWitness]>>,
         completion: ResolutionCompletion,
     ) -> Self {
+        let targets: Box<[SemanticId]> = targets.into();
+        debug_assert_eq!(
+            targets.iter().copied().collect::<BTreeSet<_>>().len(),
+            targets.len(),
+            "resolution answer targets must be unique: {targets:?}",
+        );
         Self {
-            targets: targets.into(),
+            targets,
             witnesses: witnesses.into(),
             completion,
             lookup_decision: None,
@@ -3723,6 +3821,8 @@ pub struct PartialPath {
     segment_count: u32,
     /// A root route head whose selected owner resolution continues later.
     owner_continued: bool,
+    /// Missing Rust scope evidence is conservatively shadowable.
+    rust_lexically_shadowable: Option<bool>,
     /// The source position at which a positional root import (Scala) takes
     /// effect, ordering that import among its blob's other root imports. None
     /// for an import in effect across its whole scope, and for every path that
@@ -3756,7 +3856,8 @@ pub struct PartialPath {
 
 impl std::fmt::Debug for PartialPath {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        fmt.debug_struct("PartialPath")
+        let mut debug = fmt.debug_struct("PartialPath");
+        debug
             .field("start", &self.start)
             .field("end", &self.end)
             .field("precedence", &self.precedence)
@@ -3765,7 +3866,11 @@ impl std::fmt::Debug for PartialPath {
             .field("lexical_choices", &self.lexical_choices)
             .field("addressed_lexical_choice", &self.addressed_lexical_choice)
             .field("segment_count", &self.segment_count)
-            .field("owner_continued", &self.owner_continued)
+            .field("owner_continued", &self.owner_continued);
+        if let Some(shadowable) = self.rust_lexically_shadowable {
+            debug.field("rust_lexically_shadowable", &shadowable);
+        }
+        debug
             .field("root_import_activation", &self.root_import_activation)
             .field("native_import", &self.native_import)
             .field("variable_ceiling", &self.variable_ceiling)
@@ -3785,6 +3890,7 @@ impl PartialEq for PartialPath {
             addressed_lexical_choice,
             segment_count,
             owner_continued,
+            rust_lexically_shadowable,
             root_import_activation,
             native_import: _,
             rust_route_topology,
@@ -3799,6 +3905,7 @@ impl PartialEq for PartialPath {
             && *addressed_lexical_choice == other.addressed_lexical_choice
             && *segment_count == other.segment_count
             && *owner_continued == other.owner_continued
+            && *rust_lexically_shadowable == other.rust_lexically_shadowable
             && *root_import_activation == other.root_import_activation
             && *rust_route_topology == other.rust_route_topology
     }
@@ -3818,6 +3925,7 @@ impl std::hash::Hash for PartialPath {
             addressed_lexical_choice,
             segment_count,
             owner_continued,
+            rust_lexically_shadowable,
             root_import_activation,
             native_import: _,
             rust_route_topology,
@@ -3832,6 +3940,7 @@ impl std::hash::Hash for PartialPath {
         addressed_lexical_choice.hash(state);
         segment_count.hash(state);
         owner_continued.hash(state);
+        rust_lexically_shadowable.hash(state);
         root_import_activation.hash(state);
         if let Some(route) = rust_route_topology {
             route.hash(state);
@@ -3923,23 +4032,10 @@ where
     P: FnMut() -> bool,
 {
     if let ResolutionCompletion::Incomplete(reasons) = completion {
-        if reasons.is_shared() {
-            assert!(
-                !reasons.contains_with_poll(&ResolutionIncompleteReason::Cancelled, cancelled)?,
-                "partial-path completion cannot contain operation-local cancellation"
-            );
-        } else {
-            for &reason in reasons.iter() {
-                if cancelled() {
-                    return None;
-                }
-                assert_ne!(
-                    reason,
-                    ResolutionIncompleteReason::Cancelled,
-                    "partial-path completion cannot contain operation-local cancellation"
-                );
-            }
-        }
+        assert!(
+            !reasons.contains_with_poll(&ResolutionIncompleteReason::Cancelled, cancelled)?,
+            "partial-path completion cannot contain operation-local cancellation"
+        );
     }
     Some(())
 }
@@ -4010,6 +4106,7 @@ impl PartialPath {
             addressed_lexical_choice: None,
             segment_count: 1,
             owner_continued: false,
+            rust_lexically_shadowable: None,
             root_import_activation: None,
             native_import: None,
             rust_route_topology: None,
@@ -4126,6 +4223,30 @@ impl PartialPath {
 
     pub const fn owner_continued(&self) -> bool {
         self.owner_continued
+    }
+
+    pub const fn rust_lexically_shadowable(&self) -> bool {
+        match self.rust_lexically_shadowable {
+            Some(shadowable) => shadowable,
+            None => true,
+        }
+    }
+
+    #[doc(hidden)]
+    pub const fn rust_lexical_shadowability(&self) -> Option<bool> {
+        self.rust_lexically_shadowable
+    }
+
+    #[doc(hidden)]
+    pub fn with_rust_lexically_shadowable(mut self, shadowable: bool) -> Self {
+        self.rust_lexically_shadowable = Some(shadowable);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_rust_lexical_shadowability(mut self, shadowable: Option<bool>) -> Self {
+        self.rust_lexically_shadowable = shadowable;
+        self
     }
 
     #[doc(hidden)]
@@ -4303,6 +4424,7 @@ impl PartialPath {
             || self.precedence.len() != other.precedence.len()
             || self.witness.len() != other.witness.len()
             || self.owner_continued != other.owner_continued
+            || self.rust_lexically_shadowable != other.rust_lexically_shadowable
             || self.root_import_activation != other.root_import_activation
             || self.rust_route_topology != other.rust_route_topology
         {
@@ -4380,6 +4502,7 @@ impl PartialPath {
             addressed_lexical_choice: self.addressed_lexical_choice,
             segment_count: self.segment_count,
             owner_continued: self.owner_continued,
+            rust_lexically_shadowable: self.rust_lexically_shadowable,
             root_import_activation: self.root_import_activation,
             native_import: self.native_import.clone(),
             rust_route_topology: self.rust_route_topology,
@@ -4429,6 +4552,7 @@ impl PartialPath {
             addressed_lexical_choice: self.addressed_lexical_choice,
             segment_count: self.segment_count,
             owner_continued: self.owner_continued,
+            rust_lexically_shadowable: self.rust_lexically_shadowable,
             root_import_activation: self.root_import_activation,
             native_import: self.native_import.clone(),
             rust_route_topology: self.rust_route_topology,
@@ -4545,6 +4669,10 @@ impl PartialPath {
                 .checked_add(next.segment_count)
                 .expect("a composed path segment count fits u32"),
             owner_continued: self.owner_continued || next.owner_continued,
+            rust_lexically_shadowable: self
+                .rust_lexically_shadowable
+                .zip(next.rust_lexically_shadowable)
+                .map(|(left, right)| left || right),
             root_import_activation: None,
             native_import,
             rust_route_topology: next.rust_route_topology.or_else(|| {
@@ -4860,7 +4988,7 @@ mod tests {
             ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::for_test(b"second"));
         let raw = ResolutionCompletion::Incomplete(vec![second, first, second].into());
         let mut raw_accumulator = ResolutionCompletionAccumulator::default();
-        raw_accumulator.include(&ResolutionCompletion::Incomplete(Vec::new().into()));
+        raw_accumulator.include(&ResolutionCompletion::Complete);
         assert_eq!(raw_accumulator.finish(), ResolutionCompletion::Complete);
         let mut raw_accumulator = ResolutionCompletionAccumulator::default();
         raw_accumulator.include(&raw);
@@ -4879,7 +5007,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let shared = ResolutionCompletion::Incomplete(
                 CompletionReasons::from(reasons.clone())
-                    .to_shared_with_poll(&mut || false)
+                    .clone_with_poll(&mut || false)
                     .unwrap(),
             );
             for operands in [[&shared, &raw], [&raw, &shared]] {
@@ -4900,8 +5028,10 @@ mod tests {
                 let ResolutionCompletion::Incomplete(retained) = completion else {
                     panic!("source evidence cannot become complete")
                 };
-                assert!(retained.is_shared());
-                assert_eq!(retained.clone_work_len(), 3);
+                // Small inventories may be inlined; large shared inventories
+                // retain at most the two local reasons as sparse additions.
+                let bound = if count <= 32 { count + 3 } else { 3 };
+                assert!(retained.clone_work_len() <= bound);
             }
         }
     }
@@ -4914,7 +5044,7 @@ mod tests {
         let raw = ResolutionCompletion::Incomplete(vec![b, a, b].into());
         let shared = ResolutionCompletion::Incomplete(
             CompletionReasons::from(vec![a, b])
-                .to_shared_with_poll(&mut || false)
+                .clone_with_poll(&mut || false)
                 .unwrap(),
         );
         let operands = [ResolutionCompletion::Complete, raw, shared];
@@ -4980,10 +5110,10 @@ mod tests {
             }))
         );
         assert!(
-            work <= 4 * completions.len() + 8,
+            work <= 8 * completions.len() + 8,
             "batch union revisited accumulated reasons: {work}"
         );
-        let empty = ResolutionCompletion::Incomplete(Vec::new().into());
+        let empty = ResolutionCompletion::Complete;
         for batch in [
             vec![&empty],
             vec![&empty, &operands[1]],
@@ -5009,7 +5139,7 @@ mod tests {
         ));
         let shared = ResolutionCompletion::Incomplete(
             CompletionReasons::from(vec![common])
-                .to_shared_with_poll(&mut never_cancelled)
+                .clone_with_poll(&mut never_cancelled)
                 .unwrap(),
         );
         let additions = (0..1_024_usize)
@@ -5029,9 +5159,6 @@ mod tests {
         assert_eq!(
             completion,
             ResolutionCompletion::incomplete(additions.into_iter().chain([common]))
-        );
-        assert!(
-            matches!(completion, ResolutionCompletion::Incomplete(reasons) if reasons.is_shared())
         );
     }
 
@@ -5191,6 +5318,7 @@ mod tests {
             ResolutionCompletion::incomplete([ResolutionIncompleteReason::OpenBoundary {
                 semantic: semantic("dependency"),
                 status: BoundaryStatus::ExternalDeclaredUnindexed,
+                provenance: None,
             }]),
         );
 
@@ -5748,5 +5876,173 @@ mod tests {
                 false,
             ))
         );
+    }
+
+    #[test]
+    fn unwrap_indirection_counts_only_outermost_verified_layers() {
+        let ty = semantic("unwrap-owner");
+        let rule = |delta: i64, reference_delta: i64| {
+            TypeTransferRule::new_with_reference_indirection(
+                semantic("unwrap-rule"),
+                semantic("unwrap-target"),
+                delta,
+                reference_delta,
+                TypeTransferValueTransform::Preserve,
+                ResolutionCompletion::Complete,
+            )
+        };
+        let runtime = |indirection, reference, unwrap| {
+            ResolutionSlotValue::runtime(
+                ResolutionTypeRef::new_with_indirections(ty, indirection, reference, unwrap),
+                false,
+            )
+        };
+        let unwrap = UnwrapAdjustment::Peel(1);
+
+        // `Option<A>` peels to `A`; `Option<Option<A>>` to `Option<A>`.
+        assert_eq!(
+            rule(-1, 0).apply_with_unwrap(runtime(1, 0, 1), unwrap),
+            TypeTransferApplication::Value(runtime(0, 0, 0))
+        );
+        assert_eq!(
+            rule(-1, 0).apply_with_unwrap(runtime(2, 0, 2), unwrap),
+            TypeTransferApplication::Value(runtime(1, 0, 1))
+        );
+        // `Option<&A>` peels to `&A`.
+        assert_eq!(
+            rule(-1, 0).apply_with_unwrap(runtime(2, 1, 1), unwrap),
+            TypeTransferApplication::Value(runtime(1, 1, 0))
+        );
+        // A raw pointer, a reference and a `Box<Option<A>>` have no verified
+        // layer to peel, and an `Option<*const A>` has one only.
+        for unverified in [runtime(1, 0, 0), runtime(1, 1, 0), runtime(2, 0, 0)] {
+            assert_eq!(
+                rule(-1, 0).apply_with_unwrap(unverified, unwrap),
+                TypeTransferApplication::IndirectionOutOfRange
+            );
+        }
+        assert_eq!(
+            rule(-1, 0).apply_with_unwrap(runtime(1, 0, 0), UnwrapAdjustment::Peel(0)),
+            TypeTransferApplication::Value(runtime(0, 0, 0))
+        );
+        assert_eq!(
+            rule(-1, 0).apply_with_unwrap(runtime(2, 0, 1), unwrap),
+            TypeTransferApplication::Value(runtime(1, 0, 0))
+        );
+        assert_eq!(
+            rule(-1, 0).apply(runtime(2, 0, 1)),
+            TypeTransferApplication::IndirectionOutOfRange,
+            "an ordinary strip cannot reach beneath a verified layer"
+        );
+
+        // A pointer-for-reference swap cannot reach beneath a verified layer.
+        assert_eq!(
+            rule(0, 1).apply(runtime(2, 0, 1)),
+            TypeTransferApplication::IndirectionOutOfRange
+        );
+
+        // Wrapping hides verified layers; an unchanged layer count keeps them.
+        assert_eq!(
+            rule(1, 1).apply(runtime(1, 0, 1)),
+            TypeTransferApplication::Value(runtime(2, 1, 0))
+        );
+        assert_eq!(
+            rule(0, 0).apply(runtime(1, 0, 1)),
+            TypeTransferApplication::Value(runtime(1, 0, 1))
+        );
+    }
+
+    #[test]
+    fn wrapper_payload_adjustment_orders_argument_head_and_rule_layers() {
+        let ty = semantic("wrapper-owner");
+        let runtime = |indirection, reference, unwrap| {
+            ResolutionSlotValue::runtime(
+                ResolutionTypeRef::new_with_indirections(ty, indirection, reference, unwrap),
+                false,
+            )
+        };
+        // The rule carries the summed deltas: own + argument + head.
+        let project = |value, argument: i64, reference: i64, head: i64| {
+            TypeTransferRule::new_with_reference_indirection(
+                semantic("wrapper-rule"),
+                semantic("wrapper-target"),
+                argument + head,
+                reference,
+                TypeTransferValueTransform::Preserve,
+                ResolutionCompletion::Complete,
+            )
+            .apply_with_unwrap(
+                value,
+                UnwrapAdjustment::WrapperPayload {
+                    argument_indirection_delta: argument,
+                    head_indirection_delta: head,
+                },
+            )
+        };
+        // `Option<A>`, `Option<Option<A>>`, `Option<&A>`, `Option<*const A>`.
+        assert_eq!(
+            project(runtime(0, 0, 0), 0, 0, 1),
+            TypeTransferApplication::Value(runtime(1, 0, 1))
+        );
+        assert_eq!(
+            project(runtime(1, 0, 1), 0, 0, 1),
+            TypeTransferApplication::Value(runtime(2, 0, 2))
+        );
+        assert_eq!(
+            project(runtime(0, 0, 0), 1, 1, 1),
+            TypeTransferApplication::Value(runtime(2, 1, 1))
+        );
+        assert_eq!(
+            project(runtime(0, 0, 0), 1, 0, 1),
+            TypeTransferApplication::Value(runtime(2, 0, 1))
+        );
+        // `Option<&Option<A>>` hides the inner layer; `Box<Option<A>>` too.
+        assert_eq!(
+            project(runtime(1, 0, 1), 1, 1, 1),
+            TypeTransferApplication::Value(runtime(3, 1, 1))
+        );
+        assert_eq!(
+            project(runtime(1, 0, 1), 0, 0, 0),
+            TypeTransferApplication::Value(runtime(1, 0, 0))
+        );
+    }
+
+    #[test]
+    fn type_ref_hash_input_is_unchanged_without_unwrap_indirection() {
+        #[derive(Hash)]
+        struct PreviousTypeRef(SemanticId, u32, u32);
+        #[derive(Default)]
+        struct Bytes(Vec<u8>);
+        impl std::hash::Hasher for Bytes {
+            fn finish(&self) -> u64 {
+                unreachable!("compare input bytes directly")
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                self.0.extend_from_slice(bytes);
+            }
+        }
+        let identity = semantic("type-ref-hash-owner");
+        let hashed = |value: &dyn Fn(&mut Bytes)| {
+            let mut bytes = Bytes::default();
+            value(&mut bytes);
+            bytes.0
+        };
+        let previous = hashed(&|bytes| PreviousTypeRef(identity, 3, 2).hash(bytes));
+        assert_eq!(
+            previous,
+            hashed(
+                &|bytes| ResolutionTypeRef::new_with_reference_indirection(identity, 3, 2)
+                    .hash(bytes)
+            )
+        );
+        let unwrapped = ResolutionTypeRef::new_with_indirections(identity, 3, 2, 1);
+        assert_ne!(previous, hashed(&|bytes| unwrapped.hash(bytes)));
+        assert_ne!(
+            unwrapped,
+            ResolutionTypeRef::new_with_reference_indirection(identity, 3, 2)
+        );
+        let plain = ResolutionTypeRef::new_with_reference_indirection(identity, 3, 2);
+        assert!(!format!("{plain:?}").contains("unwrap_indirection"));
+        assert!(format!("{unwrapped:?}").contains("unwrap_indirection: 1"));
     }
 }

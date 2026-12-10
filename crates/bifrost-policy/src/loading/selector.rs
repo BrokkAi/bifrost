@@ -12,17 +12,18 @@ use brokk_bifrost_analysis::schema_version::{SchemaVersionOrigin, SchemaVersionR
 use brokk_bifrost_analysis::workspace_document::{
     WorkspaceDocument, WorkspaceDocumentError, WorkspaceRoot, read_workspace_document,
 };
-use brokk_bifrost_rql::query::sexp::{
-    code_query_from_expr_with_scope, validate_policy_selector_expr,
+use brokk_bifrost_rql_api::query::CodeQuery;
+use brokk_bifrost_rql_api::query::schema::resolve_rql_schema_version;
+use brokk_bifrost_rql_api::query::sexp::{
+    code_query_from_expr_with_scope, validate_policy_selector_expr, validate_policy_selector_plan,
 };
-use brokk_bifrost_rql::schema::resolve_rql_schema_version;
-use brokk_bifrost_rql::sexp::{Expr, parse_sexp};
-use brokk_bifrost_rql::structural::CodeQuery;
+use brokk_bifrost_rql_api::sexp::{Expr, parse_sexp};
 
 use super::super::source::{
     ParsedRqlpDocument, PolicySourceDiagnostic, PolicySourceError, PolicySourceIdentity,
     PolicySourceIdentityError, PolicySourceRelatedDiagnostic, UnresolvedPolicySelectorReference,
-    source_error as policy_source_error, workspace_policy_source_identity,
+    required_policy_schema_for_selector, source_error as policy_source_error,
+    workspace_policy_source_identity,
 };
 
 const MAX_REFERENCED_RQL_BYTES: u64 = 64 * 1024;
@@ -115,6 +116,18 @@ pub(crate) fn resolve_parsed_selector(
                 path: selector_path.clone(),
             })?;
             let mut referenced = resolve_referenced_rql(root, parsed.identity(), reference)?;
+            let policy_schema = parsed.schema_resolution();
+            let required_schema = required_policy_schema_for_selector(&referenced.query);
+            if required_schema > 1
+                && (policy_schema.origin != SchemaVersionOrigin::Explicit
+                    || policy_schema.version < required_schema)
+            {
+                return Err(policy_source_error(
+                    "resolved-value-access-schema-version",
+                    reference.range.clone(),
+                    format!("referenced resolved-value access requires an explicit policy schema pin; set :schema-version {required_schema} or newer"),
+                ).into());
+            }
             let mut resolved_locators = Vec::new();
             super::super::locator::resolve_query_locators(
                 &mut referenced.query,
@@ -318,19 +331,20 @@ pub(crate) fn resolve_referenced_rql(
     )
     .map_err(|error| {
         let message = error.to_string();
-        let shared_field =
-            if error.origin == brokk_bifrost_rql::query::sexp::QueryExprErrorOrigin::SharedScope {
-                if error.path == "languages"
-                    || error.path.ends_with(".languages")
-                    || error.path.starts_with("languages[")
-                {
-                    Some(&reference.context.languages)
-                } else {
-                    Some(&reference.context.where_globs)
-                }
+        let shared_field = if error.origin
+            == brokk_bifrost_rql_api::query::sexp::QueryExprErrorOrigin::SharedScope
+        {
+            if error.path == "languages"
+                || error.path.ends_with(".languages")
+                || error.path.starts_with("languages[")
+            {
+                Some(&reference.context.languages)
             } else {
-                None
-            };
+                Some(&reference.context.where_globs)
+            }
+        } else {
+            None
+        };
         let mut error = source_error(
             "invalid-referenced-rql",
             source_identity.clone(),
@@ -350,6 +364,17 @@ pub(crate) fn resolve_referenced_rql(
             });
         }
         error
+    })?;
+
+    validate_policy_selector_plan(&query, decoded.query).map_err(|error| {
+        source_error(
+            "join-not-supported-in-policy",
+            source_identity.clone(),
+            error.range,
+            error.message,
+            referrer,
+            &reference.range,
+        )
     })?;
 
     Ok(ResolvedReferencedRql {
@@ -614,6 +639,18 @@ mod tests {
             agreeing.schema_resolution().origin,
             SchemaVersionOrigin::ReferencedDocumentExplicit
         );
+    }
+
+    #[test]
+    fn referenced_policy_selector_distinguishes_keyword_join_from_join_operator() {
+        resolve("(call :kwargs [(join (identifier))])", None).unwrap();
+        let source = "(join :kind inner :on (id id) :left (enclosing-decl (function)) :right (enclosing-decl (function)))";
+        let error = resolve(source, None).unwrap_err();
+        let ReferencedRqlError::Source { diagnostic, .. } = error else {
+            panic!("expected source diagnostic");
+        };
+        assert_eq!(diagnostic.code, "join-not-supported-in-policy");
+        assert_eq!(&source[diagnostic.range], "join");
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::analyzer::semantic_model::{
     SemanticModelActivationStatus, SemanticPackCatalog, SessionPackSource, SessionPackSourceKind,
     SourceFormat, compile_source,
 };
-pub use brokk_bifrost_semantic::analyzer::semantic_model::authoring::*;
+pub use brokk_bifrost_semantic_model::analyzer::semantic_model::authoring::*;
 use std::fs;
 use std::path::Path;
 /// Discover, compile, and register the reviewed workspace-local semantic
@@ -25,7 +25,56 @@ pub fn register_workspace_semantic_models(
     catalog: &SemanticPackCatalog,
     options: WorkspaceSemanticModelOptions,
 ) -> Result<WorkspaceSemanticModelRegistration, WorkspaceSemanticModelRegistrationError> {
-    let report = discover_workspace_semantic_models(workspace_root, options);
+    register_workspace_semantic_models_for_root(workspace_root, workspace_root, catalog, options)
+}
+
+/// Discover and read workspace-local semantic models from `disk_root`, tagging
+/// the catalog session registration with `workspace_root` (which differs from
+/// `disk_root` when a tree-backed project falls back to its host checkout root).
+pub(crate) fn register_workspace_semantic_models_for_root(
+    disk_root: &Path,
+    workspace_root: &Path,
+    catalog: &SemanticPackCatalog,
+    options: WorkspaceSemanticModelOptions,
+) -> Result<WorkspaceSemanticModelRegistration, WorkspaceSemanticModelRegistrationError> {
+    register_discovered_workspace_models(
+        workspace_root,
+        discover_workspace_semantic_models(disk_root, options),
+        |path| fs::read(disk_root.join(Path::new(path))),
+        catalog,
+        options,
+    )
+}
+
+/// [`register_workspace_semantic_models`] for a tree-backed project: the models
+/// are the tree's own `.bifrost/semantic-models/` members, discovered and read
+/// through the project, never from a directory on disk.
+pub fn register_project_semantic_models(
+    project: &dyn brokk_bifrost_core::analyzer::project::Project,
+    catalog: &SemanticPackCatalog,
+    options: WorkspaceSemanticModelOptions,
+) -> Result<WorkspaceSemanticModelRegistration, WorkspaceSemanticModelRegistrationError> {
+    register_discovered_workspace_models(
+        project.root(),
+        discover_workspace_semantic_models_in_project(project, options),
+        |path| {
+            project.read_disk_bytes(&brokk_bifrost_core::analyzer::ProjectFile::new(
+                project.root(),
+                path,
+            ))
+        },
+        catalog,
+        options,
+    )
+}
+
+fn register_discovered_workspace_models(
+    workspace_root: &Path,
+    report: WorkspaceSemanticModelReport,
+    read_source: impl Fn(&str) -> std::io::Result<Vec<u8>>,
+    catalog: &SemanticPackCatalog,
+    options: WorkspaceSemanticModelOptions,
+) -> Result<WorkspaceSemanticModelRegistration, WorkspaceSemanticModelRegistrationError> {
     if !report.complete {
         return Err(
             WorkspaceSemanticModelRegistrationError::DiscoveryIncomplete {
@@ -55,8 +104,7 @@ pub fn register_workspace_semantic_models(
                 );
             }
         };
-        let source_path = workspace_root.join(Path::new(&file.path));
-        let bytes = fs::read(&source_path).map_err(|source| {
+        let bytes = read_source(&file.path).map_err(|source| {
             WorkspaceSemanticModelRegistrationError::ReadFailed {
                 path: file.path.clone(),
                 source,
@@ -71,12 +119,13 @@ pub fn register_workspace_semantic_models(
             })?;
         let source_id = format!("workspace:{}#sha256={}", file.path, file.source_sha256);
         let manifest_digest = catalog
-            .register_session_pack(
+            .register_workspace_session_pack(
                 &compiled,
                 &SessionPackSource {
                     kind: SessionPackSourceKind::EphemeralWorkspace,
                     source_id,
                 },
+                workspace_root,
             )
             .map_err(
                 |source| WorkspaceSemanticModelRegistrationError::RegistrationFailed {
@@ -85,6 +134,7 @@ pub fn register_workspace_semantic_models(
                 },
             )?;
         registration.evidence.push(SemanticModelActivationEvidence {
+            authored_block: None,
             language: compiled.manifest.language.clone(),
             ecosystem: compiled.manifest.ecosystem.clone(),
             package: None,
@@ -172,7 +222,7 @@ pub fn semantic_model_inventory(
                     .unwrap_or_else(|| "selected by active semantic-model resolution".to_owned()),
                 matched_evidence: inventory_evidence(&shard.matched_evidence),
                 provenance: shard.manifest.provenance.clone(),
-                completeness: shard.manifest.completeness,
+                completeness: shard.completeness(),
             });
         }
         for explanation in &active.activation_report().explanations {

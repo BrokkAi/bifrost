@@ -10,14 +10,6 @@ use brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer;
 
 use crate::analyzer::java::*;
 
-use brokk_bifrost_analysis::analyzer::read_ledger::LookupKind;
-
-use brokk_bifrost_analysis::analyzer::read_ledger::LookupQuestion;
-
-use brokk_bifrost_analysis::analyzer::read_ledger::ReadKey;
-
-use brokk_bifrost_analysis::analyzer::read_ledger::declaration_set_digest;
-
 use brokk_bifrost_analysis::analyzer::usages::member_family::ExternalMemberFamilyAnswer;
 
 use brokk_bifrost_analysis::analyzer::usages::member_family::ExternalMemberFamilyIncompleteReason;
@@ -179,13 +171,7 @@ impl TypeHierarchyProvider for JavaAnalyzer {
             code_unit,
             &self.memo_caches.direct_descendant_index,
             || self.build_direct_descendant_index(scope),
-            |descendants| {
-                self.inner.record_read_key(ReadKey::lookup(
-                    LookupKind::Descendants,
-                    LookupQuestion::declaration(code_unit),
-                    declaration_set_digest(descendants),
-                ));
-            },
+            |_| {},
         )
     }
 }
@@ -204,9 +190,12 @@ pub(crate) type ExternalRootDescendantsMemo = crate::analyzer::jvm::hierarchy::D
 >;
 
 pub(crate) fn fresh_external_root_descendants(
+    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     memo_budget: u64,
 ) -> Arc<ExternalRootDescendantsMemo> {
     Arc::new(crate::analyzer::jvm::hierarchy::derived_memo(
+        budget,
+        "java-external-root-descendants",
         memo_budget / 16,
     ))
 }
@@ -502,23 +491,17 @@ impl JavaAnalyzer {
                 JavaExternalRootHierarchyIncompleteReason::UnresolvedSupertype(_)
             )
         );
-        let mut family = MemberFacts::external_descendant_family(
+        MemberFacts::external_descendant_family(
             analyzer,
-            hierarchy.descendants.clone(),
+            MemberFacts::universal_or_static_exclusion,
+            &hierarchy.descendants,
             hierarchy.visited,
+            open,
             identity.member(),
             identity.arity(),
             max_visits,
             cancellation,
-        );
-        // A supertype nothing resolves may hide another overrider: keep the
-        // proven candidates as targets, but never claim the family complete.
-        if open && family.status == ExternalMemberFamilyStatus::Complete {
-            family.status = ExternalMemberFamilyStatus::Incomplete(
-                ExternalMemberFamilyIncompleteReason::ExternalRootUnresolved,
-            );
-        }
-        family
+        )
     }
 
     /// The workspace descendants of one external root, shared by every member
@@ -543,7 +526,7 @@ impl JavaAnalyzer {
         external_root_fqn: &str,
         max_visits: usize,
         cancellation: Option<&CancellationToken>,
-    ) -> Arc<ExternalRootDescendants> {
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ExternalRootDescendants>> {
         use brokk_bifrost_analysis::analyzer::cache_weight::estimate_code_unit;
         use brokk_bifrost_analysis::analyzer::semantic::StableDigest;
         use brokk_bifrost_analysis::analyzer::workspace_authority::{
@@ -593,7 +576,7 @@ impl JavaAnalyzer {
                         if let Some(gap) = &unresolved_supertype {
                             analyzer.record_query_incomplete(
                                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
-                                    gap.clone(),
+                                    gap.clone().into(),
                                 ),
                             );
                         }
@@ -632,7 +615,7 @@ impl JavaAnalyzer {
                         .iter()
                         .map(|unit| usize::try_from(estimate_code_unit(unit)).unwrap_or(usize::MAX))
                         .sum::<usize>();
-                (Arc::new(answer), bytes, retain)
+                (answer, bytes, retain)
             },
         )
     }
@@ -731,10 +714,10 @@ impl JavaAnalyzer {
                     .unwrap_or(usize::MAX)
                     + raw.len()
                     + identity.as_ref().map_or(0, String::len);
-                (Arc::new(identity), bytes)
+                (identity, bytes)
             },
         );
-        (*identity).clone()
+        (**identity).clone()
     }
 
     fn external_root_hierarchy_with_external(
@@ -819,22 +802,18 @@ impl JavaAnalyzer {
         use brokk_bifrost_analysis::analyzer::common::{
             read_replayable_query_cache, replayable_query_cache_value,
         };
-        let entry = read_replayable_query_cache(
-            &self.memo_caches.external_root_hierarchy_index,
-            &(),
-            || {
-                let prepared = std::cell::Cell::new(false);
-                let fill = replayable_query_cache_value(self, || {
-                    let outcome = self.prepare_external_root_hierarchy_index(cancellation);
-                    prepared.set(outcome.is_ok());
-                    outcome
-                });
-                match fill {
-                    Ok(entry) if prepared.get() => Ok(entry),
-                    Ok(entry) | Err(entry) => Err(entry),
-                }
-            },
-        );
+        let entry = read_replayable_query_cache(&self.external_root_hierarchy_index, &(), || {
+            let prepared = std::cell::Cell::new(false);
+            let fill = replayable_query_cache_value(self, || {
+                let outcome = self.prepare_external_root_hierarchy_index(cancellation);
+                prepared.set(outcome.is_ok());
+                outcome
+            });
+            match fill {
+                Ok(entry) if prepared.get() => Ok(entry),
+                Ok(entry) | Err(entry) => Err(entry),
+            }
+        });
         entry.replay().clone()
     }
 
@@ -862,7 +841,13 @@ impl JavaAnalyzer {
             },
             cancellation,
         )
-        .map(Arc::new)
+        .map(|index| {
+            index.charge_to_budget_with(
+                self.inner.analyzer_store().retention_budget(),
+                crate::analyzer::java::cache::retained_hierarchy_fact_bytes,
+            );
+            Arc::new(index)
+        })
     }
 
     fn build_direct_descendant_index(
@@ -876,6 +861,7 @@ impl JavaAnalyzer {
             .hierarchy_declaration_facts_by_kind_for_descendant_lookup(CodeUnitType::Class)?;
         let hydration_complete = AtomicBool::new(true);
         let index = build_java_direct_descendant_index(
+            self,
             candidates.into_iter().map(JvmHierarchyFact).collect(),
             |batch| {
                 let complete = self
@@ -989,11 +975,12 @@ impl JavaAnalyzer {
         root: Option<&CodeUnit>,
         run: &mut dyn FnMut(&mut dyn brokk_bifrost_core::analyzer::capabilities::HierarchyQuery),
     ) {
-        use brokk_bifrost_analysis::analyzer::resolution::ClassifiedSupertypeKind;
+        use brokk_bifrost_resolution::resolution::ClassifiedSupertypeKind;
         let _scope = AnalyzerQueryScope::new(self);
         crate::analyzer::jvm::native_hierarchy::with_native_query(
             self.inner(),
             root,
+            &[Language::Java, Language::Kotlin, Language::Scala],
             &mut |_, _| {},
             &mut |owner, parents| {
                 for parent in parents.iter_mut() {
@@ -1255,6 +1242,7 @@ mod tests {
     use super::*;
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::capture_query_reads;
+    use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, LookupQuestion, ReadKey};
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::atomic::AtomicUsize;
 
@@ -1381,26 +1369,58 @@ mod tests {
         }
     }
 
+    /// A Java `static` member is not inherited, so a same-named static member
+    /// below the external root joins no family. Scala records `static` for
+    /// `object` members, which do join (`app.Single$.close` in the Scala
+    /// closure test), so the shared walk takes the exclusion from its caller.
+    #[test]
+    fn static_descendant_member_joins_no_java_external_family() {
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "app/Types.java",
+                "package app; class Instance extends java.io.InputStream { public void close() {} } class Hider extends java.io.InputStream { public static void close() {} }",
+            )
+            .build();
+        let java = JavaAnalyzer::new_with_config(project.project_dyn(), Default::default());
+        let identity = JvmExternalMemberIdentity::new(
+            Language::Java,
+            "java.io.InputStream",
+            "close",
+            0,
+            JvmReceiverSemantics::Instance,
+        );
+        let answer = java.resolve_external_member_family(&java, &identity, usize::MAX, None);
+        assert_eq!(
+            answer
+                .candidates
+                .iter()
+                .map(CodeUnit::fq_name)
+                .collect::<Vec<_>>(),
+            ["app.Instance.close"],
+            "{answer:?}"
+        );
+    }
+
     #[test]
     #[hardwon("#10497: pack hierarchy changes must reopen warm external dispatch families")]
     fn external_intermediate_pack_swap() {
         use crate::analyzer::jvm::external::{TestClassFile, write_test_class_jar};
         use brokk_bifrost_analysis::analyzer::semantic_model::CatalogCoordinate;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelResolutionOutcome, resolve_active_semantic_models,
+        };
         use brokk_bifrost_core::analyzer::config::{
             AnalyzerConfig, JvmAnalyzerConfig, JvmExternalArtifact, JvmExternalDependencies,
         };
 
         use brokk_bifrost_analysis::analyzer::semantic_model::CatalogOptions;
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::compiler::CompilerOptions;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::CompilerOptions;
 
         use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationEvidence;
 
         use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRequest;
-
-        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
-
-        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::SemanticModelResolutionOutcome;
 
         use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelRuntimeLimits;
 
@@ -1410,12 +1430,11 @@ mod tests {
 
         use brokk_bifrost_analysis::analyzer::semantic_model::SessionPackSourceKind;
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::source::SourceFormat;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::source::SourceFormat;
 
-        use brokk_bifrost_semantic::analyzer::semantic_model::compiler::compile_source;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::compile_source;
 
-        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::resolve_active_semantic_models;
-        use brokk_bifrost_semantic::analyzer::semantic_model::model::TypeRef;
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::model::TypeRef;
         for (source, root, kind) in [
             (
                 "package app; class Foo extends org.example.Base { public void close() {} }",
@@ -1570,6 +1589,7 @@ mod tests {
                     bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
                         .expect("crate version"),
                     evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
                         language: "java".into(),
                         ecosystem: "jdk".into(),
                         package: None,
@@ -1604,8 +1624,14 @@ mod tests {
                     .expect("fixture overlay"),
                 );
 
+                let read = brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                    Some(brokk_bifrost_analysis::test_support::test_snapshot_from_overlay(
+                        Arc::clone(&active), Arc::clone(&overlay),
+                    )),
+                    brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus::Ready,
+                );
                 let _scope =
-                    AnalyzerQueryScope::with_semantic_model_overlay(java, Some(overlay.clone()));
+                    AnalyzerQueryScope::with_semantic_model_activation_read(java, read.clone());
                 let answer =
                     java.external_root_hierarchy_with_external(java, root, usize::MAX, None);
                 if complete {
@@ -1629,7 +1655,8 @@ mod tests {
                         vec!["app.Foo"]
                     } else {
                         Vec::new()
-                    }
+                    },
+                    "fixture present={present} parents={parents:?} artifact_parent={artifact_parent:?} root={root}",
                 );
                 let identity = JvmExternalMemberIdentity::new(
                     Language::Java,
@@ -1656,7 +1683,7 @@ mod tests {
                     "{family:?}"
                 );
                 let _workspace_scope =
-                    AnalyzerQueryScope::with_semantic_model_overlay(workspace, Some(overlay));
+                    AnalyzerQueryScope::with_semantic_model_activation_read(workspace, read);
                 let kotlin = resolve_analyzer::<KotlinAnalyzer>(workspace).unwrap();
                 let identity = JvmExternalMemberIdentity::new(
                     Language::Kotlin,
@@ -1943,6 +1970,150 @@ mod tests {
 
     #[test]
     #[hardwon(
+        "#18221: single-candidate Java wildcard hierarchy builds must not read per-target visibility"
+    )]
+    fn wildcard_hierarchy_reads_visibility_only_for_competing_types() {
+        for competing in [false, true] {
+            let project = InlineTestProject::with_language(Language::Java)
+                .file(
+                    "p/Child.java",
+                    "package p; import q.*; import r.*; class Child extends Base {}",
+                )
+                .file("q/Base.java", "package q; public class Base {}")
+                .file(
+                    "r/Base.java",
+                    if competing {
+                        "package r; class Base {}"
+                    } else {
+                        "package r; class Other {}"
+                    },
+                )
+                .build();
+            let java = JavaAnalyzer::new(project.project_arc());
+            let base = java.get_definitions("q.Base").into_iter().next().unwrap();
+            let child = java.get_definitions("p.Child").into_iter().next().unwrap();
+            let (answer, reads) = capture_query_reads(&java, || java.get_direct_descendants(&base));
+            assert!(answer.is_complete(), "{answer:?}");
+            assert!(answer.definite().contains(&child), "{answer:?}");
+            let visibility_reads = reads
+                .keys()
+                .iter()
+                .filter(|key| {
+                    matches!(
+                        key,
+                        ReadKey::Lookup {
+                            kind: LookupKind::SignatureMetadata,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            if competing {
+                assert!(
+                    visibility_reads > 0,
+                    "tie must exercise visibility: {:?}",
+                    reads.keys()
+                );
+            } else {
+                assert_eq!(
+                    visibility_reads,
+                    0,
+                    "single binding must not read visibility: {:?}",
+                    reads.keys()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#18221: external-root wildcard proofs must retain unseen competing import routes")]
+    fn external_root_on_demand_keeps_unindexed_peer_open() {
+        for hidden in [false, true] {
+            let project = InlineTestProject::with_language(Language::Java)
+                .file(
+                    "p/User.java",
+                    "package p; import q.*; import r.*; class User extends Base {}",
+                )
+                .file(
+                    "r/Other.java",
+                    if hidden {
+                        "package r; class Base {}"
+                    } else {
+                        "package r; class Other {}"
+                    },
+                )
+                .build();
+            let java = JavaAnalyzer::new(project.project_arc());
+            let answer = java.external_root_hierarchy("q.Base", usize::MAX, None);
+            assert!(
+                matches!(
+                    answer.status,
+                    JavaExternalRootHierarchyStatus::Incomplete(
+                        JavaExternalRootHierarchyIncompleteReason::AmbiguousSupertype
+                    )
+                ),
+                "{answer:?}"
+            );
+            assert!(answer.descendants.is_empty(), "{answer:?}");
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#18221: inaccessible workspace wildcard types must not close external routes before java.lang"
+    )]
+    fn external_root_java_lang_stays_open_for_written_wildcards() {
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "p/User.java",
+                "package p; import q.*; import r.*; class User implements Runnable {}",
+            )
+            .file("q/Runnable.java", "package q; class Runnable {}")
+            .build();
+        let java = JavaAnalyzer::new(project.project_arc());
+        let answer = java.external_root_hierarchy("java.lang.Runnable", usize::MAX, None);
+        assert!(
+            matches!(
+                answer.status,
+                JavaExternalRootHierarchyStatus::Incomplete(
+                    JavaExternalRootHierarchyIncompleteReason::AmbiguousSupertype
+                )
+            ),
+            "{answer:?}"
+        );
+        assert!(answer.descendants.is_empty(), "{answer:?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#18221: a single unresolved wildcard must retain the master java.lang external-root fallback"
+    )]
+    fn external_root_java_lang_with_unresolved_wildcard_keeps_master_fallback() {
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "p/User.java",
+                "package p; import java.util.*; class User implements Runnable {}",
+            )
+            .build();
+        let java = JavaAnalyzer::new(project.project_arc());
+        let answer = java.external_root_hierarchy("java.lang.Runnable", usize::MAX, None);
+        assert_eq!(
+            answer.status,
+            JavaExternalRootHierarchyStatus::Complete,
+            "{answer:?}"
+        );
+        assert_eq!(
+            answer
+                .descendants
+                .iter()
+                .map(CodeUnit::fq_name)
+                .collect::<Vec<_>>(),
+            ["p.User"]
+        );
+    }
+
+    #[test]
+    #[hardwon(
         "#10428: every external-owner dispatch re-read all workspace hierarchy facts from SQL, so OWASP taint compilation timed out"
     )]
     fn external_roots_share_one_hierarchy_read_and_replay_its_receipt() {
@@ -2052,7 +2223,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        const HEADS_SQL: &str = "SELECT heads.lang, heads.generation, heads.revision\n             FROM workspace_heads AS heads\n             LEFT JOIN analysis_epochs AS epochs ON epochs.lang = heads.lang\n             WHERE heads.workspace_id = ?1\n               AND heads.generation = COALESCE(epochs.generation, 0)";
+        const HEADS_SQL: &str = "WITH public_heads AS (SELECT h.workspace_id, h.lang, h.generation,\n                CASE WHEN p.fence_id IS NULL THEN h.revision\n                     ELSE p.predecessor_revision END AS revision\n         FROM main.workspace_heads h\n         LEFT JOIN main.pending_candidate_revisions p\n           ON p.workspace_id=h.workspace_id AND p.lang=h.lang\n          AND p.generation=h.generation AND h.revision>=p.min_candidate_revision)\n             SELECT heads.lang, heads.generation, heads.revision\n             FROM public_heads AS heads\n             LEFT JOIN analysis_epochs AS epochs ON epochs.lang = heads.lang\n             WHERE heads.workspace_id = ?1\n               AND heads.generation = COALESCE(epochs.generation, 0)\n               AND heads.revision IS NOT NULL";
         // #10828 inventory freshness check on checkout.
         const INVENTORY_SQL: &str =
             "SELECT generation FROM jvm_external_inventory_generation WHERE id=0";

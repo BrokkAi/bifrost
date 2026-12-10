@@ -1,9 +1,11 @@
+use super::super::units::PrefixPayloadExt;
 use super::inline_project::BuiltInlineTestProject;
 use super::*;
 use crate::structural::execution::plan::StepOutputCap;
-use crate::structural::search::units::{
+use crate::structural::search::units::unit_row_key;
+use crate::structural::search::{
     CodeQueryExecutionScope, MergedUnitRows, UnitExecutionResult, execute_code_query_unit,
-    merge_unit_rows, plan_seed_files, seed_file_order, unit_row_key,
+    merge_unit_rows, plan_seed_files, seed_file_order,
 };
 use brokk_bifrost_test_macros::hardwon;
 
@@ -725,6 +727,245 @@ fn merged_nested_union_units_reproduce_full_branch_paths() {
     let files = plan_seed_files(&query.plan, &workspace.analyzer().analyzed_files());
     let whole = whole_execution(&workspace, &query);
     assert_merged_units_match_whole(&project, &workspace, &query, &files, &whole);
+}
+
+const BRANCH_UNION_SOURCE: &str = "class Example { int f(int x) { if (x == 0) { return 7; } else if (x == 1) { return 7; } else { return 7; } } }\n";
+
+fn branch_union_project(paths: &[&str]) -> BuiltInlineTestProject {
+    let mut project = InlineTestProject::with_language(Language::Java);
+    for path in paths {
+        project = project.file(*path, BRANCH_UNION_SOURCE);
+    }
+    project.build()
+}
+
+fn branch_union_query(left: Option<&str>, right: Option<&str>) -> CodeQuery {
+    let arm = |path: Option<&str>, earlier: usize, later: usize| {
+        let seed = match path {
+            Some(path) => format!(r#"(where "{path}" (language java (if)))"#),
+            None => "(language java (if))".to_owned(),
+        };
+        format!(
+            "(filter :where ((verdict eq proven) (earlier_ordinal eq {earlier}) (later_ordinal eq {later})) (branch-relations :relation [identical-bodies] {seed}))"
+        )
+    };
+    CodeQuery::from_sexp(&format!("(union {} {})", arm(left, 0, 1), arm(right, 1, 2)))
+        .expect("filtered branch-relation union")
+}
+
+#[test]
+#[hardwon("#13942: union leaf finalization must retain its shared site scan ledger")]
+fn seed_union_unit_shares_site_scan_ledger_through_projection() {
+    const SOURCE: &str = "function target(value: number) {}\ntarget(42);\n";
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file("app.ts", SOURCE)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    let arm =
+        "(call-arguments (call-argument-groups (call-shape (call :callee (name \"target\")))))";
+    let query = CodeQuery::from_sexp(&format!("(union {arm} {arm})")).unwrap();
+    assert!(crate::query::PlanPartitioning::classify(&query.plan).is_seed_union());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let result = execute_code_query_unit(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        CodeQueryExecutionLimits {
+            max_scanned_files: 1,
+            max_scanned_source_bytes: SOURCE.len(),
+            ..Default::default()
+        },
+        None,
+        CodeQueryExecutionScope::for_seed_files(&files, &files),
+    );
+    assert!(!result.truncated, "{:?}", result.diagnostics);
+    assert_eq!(result.rows.len(), 2, "{:?}", result.diagnostics);
+    assert_eq!(result.budgeted_work.admission.scanned_files, 1);
+    assert_eq!(
+        result.budgeted_work.admission.scanned_source_bytes,
+        SOURCE.len() as u64
+    );
+    assert!(result.rows.iter().any(|row| matches!(
+        row.item.field("site.value"),
+        Ok(Some(CodeQueryRowScalarRef::SiteValue(
+            results::SiteConstantRef::Int {
+                magnitude: "42",
+                negative: false
+            }
+        )))
+    )));
+}
+
+#[test]
+#[hardwon("#16205: filtered union arms over the same seed must share its source scan")]
+fn filtered_branch_relations_union_scan_budget() {
+    let project = branch_union_project(&["Example.java"]);
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    let query = branch_union_query(None, None);
+    assert!(crate::query::PlanPartitioning::classify(&query.plan).is_seed_union());
+    assert!(!crate::query::PlanPartitioning::union_has_post_merge_suffix(&query.plan));
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let run = |bytes| {
+        execute_code_query_unit(
+            workspace.analyzer(),
+            &flow,
+            Some(&workspace),
+            &query,
+            CodeQueryExecutionLimits {
+                max_scanned_source_bytes: bytes,
+                ..Default::default()
+            },
+            None,
+            CodeQueryExecutionScope::for_seed_files(&files, &files),
+        )
+    };
+    assert_eq!(files.len(), 1);
+    let exact = run(BRANCH_UNION_SOURCE.len());
+    assert!(
+        !exact.truncated,
+        "exact source bytes: {:?}",
+        exact.diagnostics
+    );
+    assert_eq!(
+        exact.budgeted_work.admission.scanned_source_bytes,
+        BRANCH_UNION_SOURCE.len() as u64
+    );
+    assert_eq!(exact.rows.len(), 2);
+    let short = run(BRANCH_UNION_SOURCE.len() - 1);
+    assert!(short.truncated, "one byte short must fail closed");
+    assert!(!short.diagnostics.is_empty());
+}
+
+#[test]
+#[hardwon("#16205: whole-plan union fair shares still bound independent file scans")]
+fn filtered_branch_relations_union_whole_plan_fair_share() {
+    let project = branch_union_project(&["A.java", "B.java"]);
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = branch_union_query(Some("A.java"), Some("B.java"));
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let run = |bytes| {
+        execute_code_query_unit(
+            workspace.analyzer(),
+            &flow,
+            Some(&workspace),
+            &query,
+            CodeQueryExecutionLimits {
+                max_scanned_source_bytes: bytes,
+                ..Default::default()
+            },
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+        )
+    };
+    let exact = run(2 * BRANCH_UNION_SOURCE.len());
+    assert!(
+        !exact.truncated,
+        "whole-plan exact budget: {:?}",
+        exact.diagnostics
+    );
+    assert_eq!(exact.rows.len(), 2);
+    assert_eq!(
+        exact.budgeted_work.admission.scanned_source_bytes,
+        (2 * BRANCH_UNION_SOURCE.len()) as u64
+    );
+    let short = run(2 * BRANCH_UNION_SOURCE.len() - 1);
+    assert!(
+        short.truncated,
+        "whole-plan one-byte-short budget must fail closed"
+    );
+    assert!(
+        short.budgeted_work.admission.scanned_source_bytes
+            <= (2 * BRANCH_UNION_SOURCE.len() - 1) as u64
+    );
+    assert!(!short.diagnostics.is_empty());
+}
+
+#[test]
+#[hardwon(
+    "#16205: shared seed scans retain each union arm's authored file scope and reuse receipt"
+)]
+fn filtered_branch_relations_union_scope_and_receipts() {
+    let project = branch_union_project(&["A.java", "B.java"]);
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    for (label, left, right, a_rows, b_rows) in [
+        ("overlap", "*.java", "A.java", 2, 1),
+        ("disjoint", "A.java", "B.java", 1, 1),
+    ] {
+        let query = branch_union_query(Some(left), Some(right));
+        assert!(crate::query::PlanPartitioning::classify(&query.plan).is_seed_union());
+        assert!(!crate::query::PlanPartitioning::union_has_post_merge_suffix(&query.plan));
+        for (path, expected_rows) in [("A.java", a_rows), ("B.java", b_rows)] {
+            let seed = project.file(path);
+            let run = || {
+                execute_code_query_unit(
+                    workspace.analyzer(),
+                    &flow,
+                    Some(&workspace),
+                    &query,
+                    CodeQueryExecutionLimits {
+                        max_scanned_source_bytes: BRANCH_UNION_SOURCE.len(),
+                        ..Default::default()
+                    },
+                    None,
+                    CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(&seed), &files),
+                )
+            };
+            let ledger = std::sync::Arc::new(crate::analyzer::read_ledger::ReadLedger::new());
+            let cold = {
+                let _scope = AnalyzerQueryScope::with_read_ledger(
+                    workspace.analyzer(),
+                    std::sync::Arc::clone(&ledger),
+                );
+                run()
+            };
+            let seed_read = workspace
+                .analyzer()
+                .structural_fact_providers()
+                .into_iter()
+                .find(|provider| provider.structural_language() == seed.language())
+                .and_then(|provider| provider.structural_file_read_key(&seed))
+                .expect("seed read key");
+            assert!(ledger.keys().contains(&seed_read), "{label} {path}");
+            assert!(!cold.truncated, "{label} {path}: {:?}", cold.diagnostics);
+            assert_eq!(cold.rows.len(), expected_rows, "{label} {path}");
+            assert_eq!(
+                cold.budgeted_work.admission.scanned_source_bytes,
+                BRANCH_UNION_SOURCE.len() as u64
+            );
+            assert!(cold.reuse.is_content(), "{label} {path}: {:?}", cold.reuse);
+            let encoded = serde_json::to_value(&cold).expect("store complete unit");
+            let replayed: UnitExecutionResult =
+                serde_json::from_value(encoded).expect("read stored unit");
+            assert_eq!(replayed.rows, cold.rows);
+            assert_eq!(replayed.completion, cold.completion);
+            assert_eq!(replayed.budgeted_work, cold.budgeted_work);
+            assert_eq!(replayed.gap_receipt, cold.gap_receipt);
+            let remaining_limits = CodeQueryExecutionLimits {
+                max_scanned_source_bytes: 2 * BRANCH_UNION_SOURCE.len(),
+                ..Default::default()
+            };
+            let remaining =
+                remaining_unit_limits(remaining_limits, &replayed.work, &replayed.budgeted_work)
+                    .expect("one independent file remains affordable");
+            assert_eq!(
+                remaining.max_scanned_source_bytes,
+                BRANCH_UNION_SOURCE.len()
+            );
+            // A second execution may use warm provider caches; it is not a policy cache hit.
+            let recomputed = run();
+            assert_eq!(recomputed.rows, cold.rows, "{label} {path}");
+            assert_eq!(
+                recomputed.budgeted_work.admission,
+                cold.budgeted_work.admission
+            );
+            assert_eq!(recomputed.gap_receipt, cold.gap_receipt);
+        }
+    }
 }
 
 /// Seven TypeScript files under `big/` and one under `small/`, so a branch's
@@ -1452,6 +1693,7 @@ fn intersect_prefix_codec_properties() {
         let mut prefix = run();
         let identity = |product: &crate::structural::search::IntersectPrefixProduct| {
             product
+                .payload()
                 .operands
                 .iter()
                 .map(|rows| {
@@ -1551,7 +1793,11 @@ fn intersect_prefix_codec_properties() {
         let encoded = prefix
             .encode_rows_json(&query.plan)
             .expect("encode raw rows");
-        prefix.operands.iter_mut().for_each(Vec::clear);
+        prefix
+            .payload_mut(crate::engine_impl::test_backend_access())
+            .operands
+            .iter_mut()
+            .for_each(Vec::clear);
         prefix
             .decode_rows_json(workspace.analyzer(), &query.plan, encoded.clone())
             .expect("hydrate exact seed blob");
@@ -1628,7 +1874,11 @@ fn rust_call_intersect_decoded_prefix_matches_whole() {
             let encoded = prefix
                 .encode_rows_json(&query.plan)
                 .expect("Rust call identity codec");
-            prefix.operands.iter_mut().for_each(Vec::clear);
+            prefix
+                .payload_mut(crate::engine_impl::test_backend_access())
+                .operands
+                .iter_mut()
+                .for_each(Vec::clear);
             prefix
                 .decode_rows_json(workspace.analyzer(), &query.plan, encoded)
                 .expect("hydrate call facts");
@@ -1730,6 +1980,7 @@ class Readers {
             .iter()
             .flat_map(
                 |prefix: &crate::structural::search::IntersectPrefixProduct| prefix
+                    .payload()
                     .operands
                     .iter()
                     .flatten()
@@ -1759,10 +2010,12 @@ class Readers {
     assert!(!detailed.result.results.is_empty());
 
     let changed_file = ProjectFile::new(project.root(), "Readers.cs");
-    let changed_source = changed_file
-        .read_to_string()
-        .expect("fixture source")
-        .replace("DtdProcessing.Parse", "DtdProcessing.Prohibit");
+    let changed_source = String::from_utf8(
+        brokk_bifrost_core::contained_read::read(changed_file.root(), changed_file.rel_path())
+            .expect("fixture source"),
+    )
+    .expect("utf8 fixture source")
+    .replace("DtdProcessing.Parse", "DtdProcessing.Prohibit");
     changed_file.write(&changed_source).expect("edit one seed");
     let changed = project.workspace_analyzer(AnalyzerConfig::default());
     let continued = decoded_intersect_execution(&changed, &query);
@@ -1849,7 +2102,7 @@ pub fn std_helper() { let _ = std::fs::read("startup-state"); }
         .iter()
         .flat_map(
             |prefix: &crate::structural::search::IntersectPrefixProduct| {
-                prefix.operands.iter().flatten()
+                prefix.payload().operands.iter().flatten()
             },
         )
         .flat_map(|row| row.traces.iter().flat_map(PipelineTrace::collect_steps))
@@ -1894,10 +2147,12 @@ pub fn std_helper() { let _ = std::fs::read("startup-state"); }
     assert!(!detailed.result.results.is_empty());
 
     let changed_file = ProjectFile::new(project.root(), "src/startup.rs");
-    let changed_source = changed_file
-        .read_to_string()
-        .expect("fixture source")
-        .replace("std::fs::read(\"startup-state\")", "libc_helper()");
+    let changed_source = String::from_utf8(
+        brokk_bifrost_core::contained_read::read(changed_file.root(), changed_file.rel_path())
+            .expect("fixture source"),
+    )
+    .expect("utf8 fixture source")
+    .replace("std::fs::read(\"startup-state\")", "libc_helper()");
     changed_file.write(&changed_source).expect("edit one seed");
     let changed = project.workspace_analyzer(AnalyzerConfig::default());
     let continued = decoded_intersect_execution(&changed, &query);
@@ -1985,7 +2240,11 @@ fn intersect_continuation_matches_whole_before_and_after_one_seed_edit() {
                 let encoded = prefix
                     .encode_rows_json(&query.plan)
                     .expect("raw structural codec");
-                prefix.operands.iter_mut().for_each(Vec::clear);
+                prefix
+                    .payload_mut(crate::engine_impl::test_backend_access())
+                    .operands
+                    .iter_mut()
+                    .for_each(Vec::clear);
                 prefix
                     .decode_rows_json(workspace.analyzer(), &query.plan, encoded)
                     .expect("hydrate the seed facts");
@@ -2171,6 +2430,7 @@ fn a_callers_unit_records_every_consulted_answer() {
         .file("other.go", "package repro\nfunc other() {}\n")
         .build();
     let base = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::ensure_test_semantic_ir(&base);
     let keys = unit_read_keys(
         &base,
         &callers_query(),
@@ -2254,6 +2514,7 @@ fn a_callers_unit_records_every_consulted_answer() {
             .write(source)
             .expect("edit caller fixture");
         let head = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::structural::search::tests::ensure_test_semantic_ir(&head);
         let changed = crate::analyzer::ChangedFacts::between(&base, &head);
         let artifact = crate::analyzer::invalidation::DerivedArtifactId::new(
             crate::analyzer::invalidation::DerivedArtifactKind::PolicyEvaluationUnit,
@@ -4135,7 +4396,7 @@ fn an_execution_exports_the_budgeted_lanes_its_public_work_drops() {
 }
 
 #[hardwon(
-    "#5294: persisted query units must preserve exact diagnostic sites and read older products"
+    "#5294: persisted query units must preserve exact diagnostic sites and optional source fields"
 )]
 #[test]
 fn python_format_diagnostic_sources_survive_persisted_unit_round_trip() {
@@ -4185,7 +4446,7 @@ fn python_format_diagnostic_sources_survive_persisted_unit_round_trip() {
         "get_template().format()"
     );
 
-    // Old row products remain readable; cache identity forces their recomputation.
+    // A diagnostic with no source remains readable in the current unit shape.
     let mut legacy = encoded;
     for diagnostic in legacy["diagnostics"].as_array_mut().unwrap() {
         diagnostic.as_object_mut().unwrap().remove("source");
@@ -4584,14 +4845,15 @@ fn conflicting_duplicate_unit_rows_merge_as_truncated_not_a_panic() {
     assert_eq!(first.rows.len(), 1, "{:?}", first.rows);
     assert_eq!(first.completion, CodeQueryCompletion::Complete);
     let mut second = first.clone();
-    second.rows[0].item.unknown_fields.push(
-        crate::structural::search::units::UnitRowUnknownField {
+    second.rows[0]
+        .item
+        .unknown_fields
+        .push(crate::structural::search::UnitRowUnknownField {
             name: "callee".into(),
             reason: crate::structural::search::CodeQueryRowFieldUnknownReason::CallConversion(
                 crate::analyzer::usages::call_conversion::ConversionUnknown::UnresolvedSignature,
             ),
-        },
-    );
+        });
     first.rows[0].item.unknown_fields.clear();
     let merged = merge_unit_rows(&query, vec![first, second]);
     assert_eq!(merged.items.len(), 1);
@@ -5094,6 +5356,7 @@ fn rust_call_sites_from_skips_macro_static_proof() {
         .file("src/lib.rs", source)
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
     let analyzer = workspace.analyzer();
     let file = project.file("src/lib.rs");
     let unit = analyzer
@@ -5105,23 +5368,29 @@ fn rust_call_sites_from_skips_macro_static_proof() {
     let declaration = DeclarationValue::new(unit, range);
     let mut cache = CallTraversalCache::default();
     let mut diagnostics = Vec::new();
-    let (expansions, _) = relations::source_call_site_expansions(
-        analyzer,
-        &declaration,
-        &CallSiteTraversalFilter::default(),
-        &mut cache,
-        &mut CodeQueryExecutionBudget::default(),
-        CodeQueryExecutionLimits::default(),
-        usize::MAX,
-        None,
-        &mut diagnostics,
-        &mut Some(SemanticQueryContext::new(
-            &workspace,
+    // The real query provides the request this call runs in; bind the direct
+    // source dispatch to one so its request-scoped carrier can be used.
+    let (expansions, _) = {
+        let _query_scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+        relations::source_call_site_expansions(
+            analyzer,
+            &declaration,
+            &CallSiteTraversalFilter::default(),
+            &mut cache,
+            &mut CodeQueryExecutionBudget::default(),
+            CodeQueryExecutionLimits::default(),
+            usize::MAX,
             None,
-            CodeQuerySemanticLimits::default(),
-        )),
-        relations::SourceCallInventoryMode::Legacy,
-    );
+            &mut diagnostics,
+            &mut Some(SemanticQueryContext::new(
+                &workspace,
+                None,
+                CodeQuerySemanticLimits::default(),
+            )),
+            relations::SourceCallInventoryMode::Legacy,
+            None,
+        )
+    };
     let [macro_row, ordinary_row] = expansions.as_slice() else {
         panic!("expected a macro and an ordinary call");
     };
@@ -5181,12 +5450,499 @@ fn rust_call_sites_from_skips_macro_static_proof() {
     cache
         .bindings
         .read(&memo_attribution(analyzer), |bindings| {
-            assert!(bindings.has_call_target_for_test(&file, ordinary_site.0.callee_range));
+            // The ordinary site's proof comes from the dispatch's own carrier;
+            // the macro site must not have run a lookup at all.
+            assert!(
+                !bindings.has_call_target_for_test(&file, ordinary_site.0.callee_range),
+                "an ordinary static proof started a second callee lookup"
+            );
             assert!(
                 !bindings.has_call_target_for_test(&file, macro_range),
                 "macro callee entered the static call-target cache: {macro_evidence:?}"
             );
         });
+}
+
+#[test]
+#[hardwon("#16074: a warm call-target cache hit must not pay the carrier source check")]
+fn rust_call_sites_from_takes_a_warm_call_target_before_the_carrier_source_check() {
+    use brokk_bifrost_analysis::analyzer::usages::call_relations::callee_binding_source_checks_for_test;
+
+    let source = "fn root() { local(); }\nfn local() {}\n";
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+    let analyzer = workspace.analyzer();
+    let file = project.file("src/lib.rs");
+    let unit = analyzer
+        .get_declarations(&file)
+        .into_iter()
+        .find(|unit| unit.fq_name() == "root")
+        .expect("root declaration");
+    let range = analyzer.ranges_of(&unit)[0];
+    let declaration = DeclarationValue::new(unit, range);
+    let mut cache = CallTraversalCache::default();
+
+    let run = |cache: &mut CallTraversalCache| {
+        let _query_scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+        let mut diagnostics = Vec::new();
+        let (expansions, _) = relations::source_call_site_expansions(
+            analyzer,
+            &declaration,
+            &CallSiteTraversalFilter::default(),
+            cache,
+            &mut CodeQueryExecutionBudget::default(),
+            CodeQueryExecutionLimits::default(),
+            usize::MAX,
+            None,
+            &mut diagnostics,
+            &mut Some(SemanticQueryContext::new(
+                &workspace,
+                None,
+                CodeQuerySemanticLimits::default(),
+            )),
+            relations::SourceCallInventoryMode::Legacy,
+            None,
+        );
+        expansions
+    };
+
+    // The old lookup path fills this capture's call-target cache.
+    let cold = relations::with_callee_binding_reuse_disabled_for_test(true, || run(&mut cache));
+    let [row] = cold.as_slice() else {
+        panic!("expected one ordinary call, got {}", cold.len());
+    };
+    let PipelineValue::CallSite(call) = &row.value else {
+        panic!("expected a call site");
+    };
+    let callee_range = call.0.callee_range;
+    assert_eq!(
+        call.6.as_ref().and_then(|evidence| evidence.static_proof),
+        Some(StaticCallProof::DirectDeclaration)
+    );
+    cache
+        .bindings
+        .read(&memo_attribution(analyzer), |bindings| {
+            assert!(
+                bindings.has_completed_call_target(&file, callee_range),
+                "the old lookup path did not fill the call-target cache"
+            );
+        });
+
+    // The second pass has both a carrier and the cached answer. It must take
+    // the existing hit path and never consult the carrier's frozen source.
+    let before = callee_binding_source_checks_for_test();
+    let warm = run(&mut cache);
+    assert_eq!(
+        before,
+        callee_binding_source_checks_for_test(),
+        "a warm cache hit consulted the carrier's source check"
+    );
+    let [row] = warm.as_slice() else {
+        panic!("expected one ordinary call, got {}", warm.len());
+    };
+    let PipelineValue::CallSite(call) = &row.value else {
+        panic!("expected a call site");
+    };
+    assert_eq!(call.0.callee_range, callee_range);
+    assert_eq!(
+        call.6.as_ref().and_then(|evidence| evidence.static_proof),
+        Some(StaticCallProof::DirectDeclaration),
+        "the warm hit lost the static proof"
+    );
+}
+
+#[hardwon(
+    "#16074: reusing the dispatch callee-token lookup must preserve every target proof and receipt"
+)]
+#[test]
+fn rust_call_sites_from_reused_callee_binding_matches_the_cold_lookup() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::test_support::resolver_batches;
+
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde_json = \"1\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            concat!(
+                "pub struct Worker;\n",
+                "impl Worker { pub fn run(&self, value: u64) -> u64 { value } }\n",
+                "pub fn direct_target(value: u64) -> u64 { value }\n",
+                "pub fn probe(worker: Worker) {\n",
+                "    let _ = serde_json::to_value(1);\n",
+                "    let _ = direct_target(2);\n",
+                "    let _ = worker.run(3);\n",
+                "    let _ = unresolved_one(4);\n",
+                "    let _ = unresolved_two(5);\n",
+                "}\n",
+            ),
+        )
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+    let analyzer = workspace.analyzer();
+    let file = project.file("src/lib.rs");
+    let declarations = analyzer.get_declarations(&file);
+    let unit = declarations
+        .iter()
+        .find(|unit| unit.fq_name().ends_with(".probe"))
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!(
+                "probe declaration; found {:?}",
+                declarations
+                    .iter()
+                    .map(|unit| unit.fq_name())
+                    .collect::<Vec<_>>()
+            )
+        });
+    let range = analyzer.ranges_of(&unit)[0];
+    let declaration = DeclarationValue::new(unit, range);
+
+    let run = |disabled: bool| {
+        let _query_scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+        let mut cache = CallTraversalCache::default();
+        let mut diagnostics = Vec::new();
+        let mut semantic = Some(SemanticQueryContext::new(
+            &workspace,
+            None,
+            CodeQuerySemanticLimits::default(),
+        ));
+        let before_batches = resolver_batches();
+        let ((expansions, causes), receipt) =
+            relations::with_callee_binding_reuse_disabled_for_test(disabled, || {
+                QueryReadReceipt::capture(analyzer, || {
+                    relations::source_call_site_expansions(
+                        analyzer,
+                        &declaration,
+                        &CallSiteTraversalFilter::default(),
+                        &mut cache,
+                        &mut CodeQueryExecutionBudget::default(),
+                        CodeQueryExecutionLimits::default(),
+                        usize::MAX,
+                        None,
+                        &mut diagnostics,
+                        &mut semantic,
+                        relations::SourceCallInventoryMode::Legacy,
+                        None,
+                    )
+                })
+            });
+        let evidence = expansions
+            .iter()
+            .filter_map(|row| match &row.value {
+                PipelineValue::CallSite(site) => Some((
+                    site.0.range.start_byte,
+                    site.0.range.end_byte,
+                    site.0.callee.fq_name(),
+                    site.6.clone(),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let diagnostics = diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.message.clone(),
+                    diagnostic.impact,
+                )
+            })
+            .collect::<Vec<_>>();
+        (
+            evidence,
+            diagnostics,
+            causes,
+            receipt,
+            resolver_batches() - before_batches,
+        )
+    };
+
+    let (reused, reused_diagnostics, reused_causes, reused_receipt, reused_batches) = run(false);
+    let (fallback, fallback_diagnostics, fallback_causes, fallback_receipt, fallback_batches) =
+        run(true);
+
+    assert!(
+        reused
+            .iter()
+            .filter_map(|(_, _, _, evidence)| evidence.as_ref())
+            .any(|evidence| evidence.static_proof.is_some()),
+        "the fixture must prove at least one static target: {reused:?}"
+    );
+    assert_eq!(
+        reused_batches, 0,
+        "a reused dispatch answer must not start a second callee lookup"
+    );
+    assert!(
+        fallback_batches > 0,
+        "the forced fallback must exercise the second lookup"
+    );
+    assert_eq!(reused, fallback, "emitted call-site target evidence");
+    assert_eq!(
+        reused_diagnostics, fallback_diagnostics,
+        "dispatch carrier changed diagnostics"
+    );
+    assert_eq!(
+        reused_causes, fallback_causes,
+        "dispatch carrier changed causes"
+    );
+    assert_eq!(
+        reused_receipt.digest(),
+        fallback_receipt.digest(),
+        "read and absence keys"
+    );
+    assert_eq!(
+        reused_receipt.channels(),
+        fallback_receipt.channels(),
+        "completion channels"
+    );
+    assert_eq!(
+        reused_receipt.incomplete_reasons(),
+        fallback_receipt.incomplete_reasons()
+    );
+}
+
+#[hardwon(
+    "#16074: a request cancelled after dispatch must withhold the retained callee proof and report the cancellation"
+)]
+#[test]
+fn rust_call_sites_from_cancelled_after_dispatch_withholds_static_proof() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "src/lib.rs",
+            concat!(
+                "pub fn local_target(value: u64) -> u64 { value }\n",
+                "pub fn probe() { let _ = local_target(1); }\n",
+            ),
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+    let analyzer = workspace.analyzer();
+    let file = project.file("src/lib.rs");
+    let unit = analyzer
+        .get_declarations(&file)
+        .into_iter()
+        .find(|unit| unit.fq_name().ends_with("probe"))
+        .expect("probe declaration");
+    let range = analyzer.ranges_of(&unit)[0];
+    let declaration = DeclarationValue::new(unit, range);
+
+    // The hook cancels the token exactly after the source dispatch answer is
+    // projected, which is the window the cold lookup still observes and the
+    // retained carrier must not paper over.
+    let run = |cancel_after_dispatch: bool| {
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let record = || {
+            let _query_scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+            let mut cache = CallTraversalCache::default();
+            let mut diagnostics = Vec::new();
+            let mut semantic = Some(SemanticQueryContext::new(
+                &workspace,
+                None,
+                CodeQuerySemanticLimits::default(),
+            ));
+            let (expansions, completion) = relations::source_call_site_expansions(
+                analyzer,
+                &declaration,
+                &CallSiteTraversalFilter::default(),
+                &mut cache,
+                &mut CodeQueryExecutionBudget::default(),
+                CodeQueryExecutionLimits::default(),
+                usize::MAX,
+                Some(&token),
+                &mut diagnostics,
+                &mut semantic,
+                relations::SourceCallInventoryMode::Legacy,
+                None,
+            );
+            (expansions, completion, diagnostics)
+        };
+        let (recorded, receipt) = QueryReadReceipt::capture(analyzer, || {
+            if cancel_after_dispatch {
+                relations::with_after_source_dispatch_hook_for_test(move || cancel.cancel(), record)
+            } else {
+                record()
+            }
+        });
+        (recorded, receipt)
+    };
+    let target_evidence = |expansions: &[PipelineExpansion]| {
+        expansions
+            .iter()
+            .filter_map(|row| match &row.value {
+                PipelineValue::CallSite(site) => site.6.clone(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let ((control_expansions, control_completion, _), _) = run(false);
+    let control = target_evidence(&control_expansions);
+    assert_eq!(control.len(), 1, "one call site");
+    assert_eq!(
+        control[0].static_proof,
+        Some(StaticCallProof::DirectDeclaration),
+        "the uncancelled control must prove the direct callee"
+    );
+    assert!(control_completion.is_ok(), "{control_completion:?}");
+
+    let ((cancelled_expansions, cancelled_completion, diagnostics), _) = run(true);
+    let cancelled = target_evidence(&cancelled_expansions);
+    assert_eq!(
+        cancelled.len(),
+        1,
+        "the already-produced dispatch row is still emitted"
+    );
+    assert_eq!(cancelled[0].proof, "proven");
+    assert_eq!(
+        cancelled[0].static_proof, None,
+        "a request cancelled after dispatch must not emit the retained static proof"
+    );
+    assert!(
+        matches!(
+            &cancelled_completion,
+            Err(causes) if causes.contains(&DiagnosticExecutionCause::Cancelled)
+        ),
+        "the cancellation must be reported as a completion cause: {cancelled_completion:?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == CodeQueryDiagnosticCode::Cancelled),
+        "the cancellation must be reported as a diagnostic: {:?}",
+        diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[hardwon(
+    "#16074: a cancellation during the carrier's source read must withhold the static proof and report the cancellation"
+)]
+#[test]
+fn rust_call_sites_from_cancelled_during_carrier_source_read_withholds_static_proof() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "src/lib.rs",
+            concat!(
+                "pub fn local_target(value: u64) -> u64 { value }\n",
+                "pub fn probe() { let _ = local_target(1); }\n",
+            ),
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+    let analyzer = workspace.analyzer();
+    let file = project.file("src/lib.rs");
+    let unit = analyzer
+        .get_declarations(&file)
+        .into_iter()
+        .find(|unit| unit.fq_name().ends_with("probe"))
+        .expect("probe declaration");
+    let range = analyzer.ranges_of(&unit)[0];
+    let declaration = DeclarationValue::new(unit, range);
+
+    // The hook cancels after the carrier has read the live source but before
+    // the consumer accepts or rejects the carrier, which is the window the
+    // cold resolver can still answer Cancelled in.
+    let run = |cancel_in_source_read: bool| {
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let record = || {
+            let _query_scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+            let mut cache = CallTraversalCache::default();
+            let mut diagnostics = Vec::new();
+            let mut semantic = Some(SemanticQueryContext::new(
+                &workspace,
+                None,
+                CodeQuerySemanticLimits::default(),
+            ));
+            let (expansions, completion) = relations::source_call_site_expansions(
+                analyzer,
+                &declaration,
+                &CallSiteTraversalFilter::default(),
+                &mut cache,
+                &mut CodeQueryExecutionBudget::default(),
+                CodeQueryExecutionLimits::default(),
+                usize::MAX,
+                Some(&token),
+                &mut diagnostics,
+                &mut semantic,
+                relations::SourceCallInventoryMode::Legacy,
+                None,
+            );
+            (expansions, completion, diagnostics)
+        };
+        let (recorded, receipt) = QueryReadReceipt::capture(analyzer, || {
+            if cancel_in_source_read {
+                brokk_bifrost_analysis::analyzer::usages::call_relations::with_after_callee_binding_source_read_hook_for_test(
+                    move || cancel.cancel(),
+                    record,
+                )
+            } else {
+                record()
+            }
+        });
+        (recorded, receipt)
+    };
+    let target_evidence = |expansions: &[PipelineExpansion]| {
+        expansions
+            .iter()
+            .filter_map(|row| match &row.value {
+                PipelineValue::CallSite(site) => site.6.clone(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let ((control_expansions, control_completion, _), _) = run(false);
+    let control = target_evidence(&control_expansions);
+    assert_eq!(control.len(), 1, "one call site");
+    assert_eq!(
+        control[0].static_proof,
+        Some(StaticCallProof::DirectDeclaration),
+        "the uncancelled control must prove the direct callee"
+    );
+    assert!(control_completion.is_ok(), "{control_completion:?}");
+
+    let ((cancelled_expansions, cancelled_completion, diagnostics), _) = run(true);
+    let cancelled = target_evidence(&cancelled_expansions);
+    assert_eq!(
+        cancelled.len(),
+        1,
+        "the already-produced dispatch row is still emitted"
+    );
+    assert_eq!(cancelled[0].proof, "proven");
+    assert_eq!(
+        cancelled[0].static_proof, None,
+        "a request cancelled during the carrier's source read must not emit the static proof"
+    );
+    assert!(
+        matches!(
+            &cancelled_completion,
+            Err(causes) if causes.contains(&DiagnosticExecutionCause::Cancelled)
+        ),
+        "the cancellation must be reported as a completion cause: {cancelled_completion:?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == CodeQueryDiagnosticCode::Cancelled),
+        "the cancellation must be reported as a diagnostic"
+    );
 }
 
 #[test]
@@ -5447,13 +6203,15 @@ fn exact_empty_set_prefix_discards_only_skipped_depth_answers() {
         )
         .file("other.rs", "pub fn unrelated() {}")
         .build();
-    // Persisted wire contract from dc6a9b891853, before the except proof field.
+    // The except proof remains omitted when disabled. The gap receipt is a
+    // required policy-product field even when depth tracking is disabled.
     #[derive(serde::Serialize)]
     struct PreviousUnitProduct<'a> {
         rows: &'a Vec<crate::structural::search::units::UnitRow>,
         work: CodeQueryExecutionWork,
         budgeted_work: &'a CodeQueryBudgetedWork,
         completion: &'a CodeQueryCompletion,
+        gap_receipt: &'a brokk_bifrost_rql_api::structural::results::GapReceipt,
         #[serde(skip_serializing_if = "Option::is_none")]
         depth_bound_status: Option<DepthBoundStatus>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -5496,6 +6254,7 @@ fn exact_empty_set_prefix_discards_only_skipped_depth_answers() {
                     work: product.work,
                     budgeted_work: &product.budgeted_work,
                     completion: &product.completion,
+                    gap_receipt: &product.gap_receipt,
                     depth_bound_status: product.depth_bound_status,
                     depth_answers: &product.depth_answers,
                     diagnostics: &product.diagnostics,
@@ -5908,10 +6667,8 @@ fn caller_answer_allowance_cuts_warm_and_cold_identically() {
         .iter()
         .find(|unit| unit.fq_name().to_string().ends_with("target"))
         .unwrap();
-    let scope = AnalyzerQueryScope::with_read_ledger(
-        analyzer,
-        std::sync::Arc::new(crate::analyzer::read_ledger::ReadLedger::new()),
-    );
+    let ledger = std::sync::Arc::new(crate::analyzer::read_ledger::ReadLedger::new());
+    let scope = AnalyzerQueryScope::with_read_ledger(analyzer, std::sync::Arc::clone(&ledger));
     let mut cache = CallTraversalCache::default();
     let limits = CodeQueryExecutionLimits {
         max_call_answers: 3,
@@ -5945,6 +6702,14 @@ fn caller_answer_allowance_cuts_warm_and_cold_identically() {
                 .any(|diagnostic| diagnostic.code
                     == CodeQueryDiagnosticCode::ExecutionBudgetExhausted)
         );
+        // A consumer joins the verdict of the diagnostics it reads.
+        for diagnostic in &diagnostics {
+            ledger.join_verdict(
+                brokk_bifrost_core::analyzer::reuse_verdict::CarriesReuseVerdict::reuse_verdict(
+                    diagnostic,
+                ),
+            );
+        }
         answers.push(format!("{:?}", answer.sites));
     }
     assert_eq!(answers[0], answers[1]);
@@ -6030,10 +6795,8 @@ fn callers_physical_allowance_memo_hits_and_retry() {
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
     let analyzer = workspace.analyzer();
     let declarations = analyzer.declarations(&project.file("target.ts"));
-    let scope = AnalyzerQueryScope::with_read_ledger(
-        analyzer,
-        std::sync::Arc::new(crate::analyzer::read_ledger::ReadLedger::new()),
-    );
+    let ledger = std::sync::Arc::new(crate::analyzer::read_ledger::ReadLedger::new());
+    let scope = AnalyzerQueryScope::with_read_ledger(analyzer, std::sync::Arc::clone(&ledger));
     let run = |cache: &mut CallTraversalCache, limits| {
         let mut budget = CodeQueryExecutionBudget::default();
         let mut diagnostics = Vec::new();
@@ -6054,6 +6817,14 @@ fn callers_physical_allowance_memo_hits_and_retry() {
                 )
             })
             .collect::<Vec<_>>();
+        // A consumer joins the verdict of the diagnostics it reads.
+        for diagnostic in &diagnostics {
+            ledger.join_verdict(
+                brokk_bifrost_core::analyzer::reuse_verdict::CarriesReuseVerdict::reuse_verdict(
+                    diagnostic,
+                ),
+            );
+        }
         (answers, budget, diagnostics)
     };
     let mut cache = CallTraversalCache::default();
@@ -6497,7 +7268,7 @@ fn assert_call_projection_cancellation(
     // cannot shift the provider's cancellation window between the two runs.
     let complete = provider(&CancellationToken::new());
     assert!(!complete.cancelled && !complete.truncated, "{complete:?}");
-    assert_eq!(complete.sites.len(), 3);
+    assert_eq!(complete.sites.len(), 3, "{complete:?}");
     let warm = query(
         &CancellationToken::new(),
         &mut CallTraversalCache::default(),
@@ -6736,13 +7507,14 @@ fn inherited_suffix_step_diagnostics_rebase_to_the_ancestor_that_owns_the_step()
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
+        undecided_call_sites: Default::default(),
         uses_omissions: Vec::new(),
         incompleteness: Incompleteness::Content,
         code: CodeQueryDiagnosticCode::SemanticResultsOmitted,
         impact: CodeQueryDiagnosticImpact::Advisory,
         branch: branch.to_vec(),
         language: "workspace",
-        message: String::new(),
+        message: brokk_bifrost_core::bounded_output::BoundedProse::fixed(""),
         source: None,
         related: Vec::new(),
         exhausted_roots: Vec::new(),
@@ -6834,6 +7606,136 @@ fn projected_union_over_except_keeps_its_representative_in_whole_and_seed_units(
 }
 
 #[test]
+fn reserved_stable_sort_keeps_stable_order_and_owns_its_scratch() {
+    use crate::structural::search::{stable_sort_scratch_bytes, stable_sort_with_reserved_scratch};
+    use brokk_bifrost_core::execution_memory_budget::{ExecutionMemoryBudget, MemoryReservation};
+
+    // Empty and single-item inputs take the same path and need no bytes,
+    // even under a zero budget; two items already need admitted scratch.
+    let zero = ExecutionMemoryBudget::new(0, None);
+    for len in [0usize, 1] {
+        let mut items = vec![7u8; len];
+        let mut scratch = MemoryReservation::new(Arc::clone(&zero));
+        scratch.reserve(stable_sort_scratch_bytes(len)).unwrap();
+        stable_sort_with_reserved_scratch(&mut items, &scratch, Ord::cmp);
+        assert_eq!(items, vec![7u8; len]);
+    }
+    let mut refused = MemoryReservation::new(Arc::clone(&zero));
+    assert!(refused.reserve(stable_sort_scratch_bytes(2)).is_err());
+    assert_eq!(zero.local_live_bytes(), 0);
+
+    // Many duplicate keys: ties must keep their input order, exactly as the
+    // standard stable sort does, with a budget sized to the scratch alone.
+    let items = (0..257usize)
+        .map(|index| (((index * 37) % 11) as u8, index))
+        .collect::<Vec<_>>();
+    let mut expected = items.clone();
+    expected.sort_by_key(|item| item.0);
+    let budget = ExecutionMemoryBudget::new(stable_sort_scratch_bytes(items.len()), None);
+    let mut actual = items;
+    let mut scratch = MemoryReservation::new(Arc::clone(&budget));
+    scratch
+        .reserve(stable_sort_scratch_bytes(actual.len()))
+        .unwrap();
+    stable_sort_with_reserved_scratch(&mut actual, &scratch, |left, right| left.0.cmp(&right.0));
+    assert_eq!(actual, expected);
+    assert_eq!(
+        budget.local_peak_bytes(),
+        stable_sort_scratch_bytes(actual.len())
+    );
+    drop(scratch);
+    assert_eq!(budget.local_live_bytes(), 0);
+}
+
+#[test]
+fn call_bindings_sort_scratch_refusal_is_incomplete_and_released() {
+    let mut source = String::from("pub fn target(value: i32) -> i32 { value }\n");
+    for index in 0..48 {
+        source.push_str(&format!(
+            "pub fn caller{index}() -> i32 {{ target({index}) }}\n"
+        ));
+    }
+    let build = || {
+        InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"sort_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/lib.rs", source.clone())
+            .build()
+    };
+    let query = CodeQuery::from_json(&json!({
+        "schema_version": 1,
+        "match": { "kind": "call", "name": "target" },
+        "steps": [{ "op": "call_shape" }, { "op": "call_bindings" }],
+        "limit": 500
+    }))
+    .expect("call bindings query");
+    let run = |workspace: &WorkspaceAnalyzer, cap: usize, receipts: CallBindingReadReceipts| {
+        let budget =
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::new(cap, None);
+        let scope = CodeQueryExecutionScope::whole_workspace()
+            .with_execution_memory_budget(Arc::clone(&budget))
+            .with_call_binding_receipts(receipts);
+        let unit = execute_code_query_unit_only_in_scope(
+            workspace.analyzer(),
+            SemanticFlowResources::from_workspace_state(
+                &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            ),
+            Some(workspace),
+            &query,
+            CodeQueryExecutionLimits {
+                max_pipeline_bytes: cap,
+                ..CodeQueryExecutionLimits::default()
+            },
+            None,
+            scope,
+        );
+        (unit, budget)
+    };
+
+    // Calibrate the production path once, then refuse exactly at the sort:
+    // the call rows fit, and one byte less than their scratch remains free.
+    let calibration_project = build();
+    let calibration_workspace = calibration_project.workspace_analyzer(AnalyzerConfig::default());
+    let calibration_receipts = CallBindingReadReceipts::default();
+    let cap = CodeQueryExecutionLimits::default().max_pipeline_bytes;
+    let (calibration, _) = run(&calibration_workspace, cap, calibration_receipts.clone());
+    assert!(!calibration.truncated, "{:?}", calibration.diagnostics);
+    assert_eq!(calibration.rows.len(), 48);
+    assert!(calibration_receipts.take().is_some());
+
+    let project = build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let receipts = CallBindingReadReceipts::default();
+    crate::structural::search::pipeline::set_call_bindings_sort_headroom(Some(
+        crate::structural::search::stable_sort_scratch_bytes(48) - 1,
+    ));
+    let (unit, budget) = run(&workspace, cap, receipts.clone());
+    crate::structural::search::pipeline::set_call_bindings_sort_headroom(None);
+    assert!(
+        unit.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted
+                && diagnostic
+                    .exhausted_roots
+                    .iter()
+                    .any(|root| root.stage.as_deref() == Some("call_bindings_sort"))
+        }),
+        "cap={cap}: the refusal must come from the sort, got {:?}",
+        unit.diagnostics
+    );
+    assert!(unit.truncated);
+    assert!(unit.rows.is_empty(), "never continue with unsorted rows");
+    assert_ne!(unit.completion, CodeQueryCompletion::Complete);
+    assert!(matches!(unit.reuse, ReuseVerdict::ExecutionDependent(_)));
+    // The split-receipt sink records the refusal as None. A consumer may only
+    // read None as an empty setup partition when the batch is complete.
+    assert!(receipts.take().is_none());
+    drop(unit);
+    assert_eq!(budget.local_live_bytes(), 0);
+}
+
+#[test]
 fn memory_budget_cuts_pipeline_expansion_and_releases_on_drop() {
     let mut source = String::from("export function hub() {\n");
     for i in 0..20 {
@@ -6879,8 +7781,8 @@ fn memory_budget_cuts_pipeline_expansion_and_releases_on_drop() {
     assert!(
         unit.diagnostics
             .iter()
-            .any(|d| d.code == CodeQueryDiagnosticCode::PipelineBudgetExhausted),
-        "must emit PipelineBudgetExhausted, got {:?}",
+            .any(|d| d.code == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted),
+        "must emit ExecutionMemoryBudgetExhausted, got {:?}",
         unit.diagnostics
     );
     assert!(
@@ -6947,7 +7849,7 @@ fn memory_budget_streaming_render_preserves_prefix() {
     assert!(
         cut.diagnostics
             .iter()
-            .any(|d| d.code == CodeQueryDiagnosticCode::PipelineBudgetExhausted)
+            .any(|d| d.code == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted)
     );
     drop(cut);
     assert_eq!(budget.local_live_bytes(), 0);
@@ -6998,7 +7900,7 @@ fn memory_budget_except_right_exhaustion_clears_difference_rows() {
     assert!(
         unit.diagnostics
             .iter()
-            .any(|d| d.code == CodeQueryDiagnosticCode::PipelineBudgetExhausted)
+            .any(|d| d.code == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted)
     );
 }
 
@@ -7048,9 +7950,9 @@ fn run_byte_budget_plan(
     state.memory_budget = budget.clone();
     let plan = select_physical_plan(query, UnionExecutionStrategy::Sequential, 1, 0).unwrap();
     state.step_outputs = vec![0; plan.node_count()];
-    let scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+    let scope = AnalyzerQueryScope::with_semantic_model_input(
         state.analyzer,
-        state.analyzer.active_semantic_model_snapshot(),
+        SemanticModelInput::capture(state.analyzer),
     );
     let mut diagnostics = Vec::new();
     let result = execute_plan(
@@ -7208,8 +8110,8 @@ fn memory_budget_keeps_prepared_reachability_rows_charged_until_drop() {
     assert_eq!(product.result.completion, CodeQueryCompletion::Complete);
     let mut prepared = CallReachabilityOperands::default();
     prepared.insert_source(&query.plan, product);
-    let source = prepared.sources.values().next().unwrap();
-    let (native, result) = (&source.execution, &source.result);
+    let source = prepared.sources().values().next().unwrap();
+    let (native, result) = (source.plan_execution(), &source.result);
     let charge = &native.reservation;
     assert_eq!(native.rows.len(), 1);
     assert!(charge.bytes() > 0);
@@ -7538,9 +8440,9 @@ fn downstream_pressure_evicts_seed_memo_at_the_larger_grant() {
             max_pipeline_bytes: cap,
             ..CodeQueryExecutionLimits::default()
         };
-        let scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let scope = AnalyzerQueryScope::with_semantic_model_input(
             state.analyzer,
-            state.analyzer.active_semantic_model_snapshot(),
+            SemanticModelInput::capture(state.analyzer),
         );
         let mut diagnostics = Vec::new();
         let input = execute_seed(seed, None, &mut state, limits, &mut diagnostics);
@@ -7548,6 +8450,10 @@ fn downstream_pressure_evicts_seed_memo_at_the_larger_grant() {
         assert_eq!(state.seed_cache.account(HashMap::len), 1);
         let output = apply_plan_step(
             &step,
+            false,
+            false,
+            PythonReceiverDemand::Full,
+            None,
             scope.token(),
             None,
             &[],
@@ -7594,9 +8500,9 @@ fn one_to_one_expansion_releases_consumed_rows() {
             max_pipeline_bytes: cap,
             ..CodeQueryExecutionLimits::default()
         };
-        let scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let scope = AnalyzerQueryScope::with_semantic_model_input(
             state.analyzer,
-            state.analyzer.active_semantic_model_snapshot(),
+            SemanticModelInput::capture(state.analyzer),
         );
         let mut diagnostics = Vec::new();
         let input = execute_seed(
@@ -7609,8 +8515,13 @@ fn one_to_one_expansion_releases_consumed_rows() {
         assert_eq!(input.rows.len(), 8, "{diagnostics:?}");
         state.evict_seed_cache();
         let input_bytes = state.memory_budget.local_live_bytes();
+        let input_reservation_bytes = input.reservation.bytes();
         let output = apply_plan_step(
             &QueryStep::FileOf,
+            false,
+            false,
+            PythonReceiverDemand::Full,
+            None,
             scope.token(),
             None,
             &[],
@@ -7628,15 +8539,163 @@ fn one_to_one_expansion_releases_consumed_rows() {
         assert!(!output.is_truncated(), "{diagnostics:?}");
         assert_eq!(output.rows.len(), 8);
         let output_bytes = state.memory_budget.local_live_bytes();
+        let keys: usize = output
+            .rows
+            .iter()
+            .map(|row| {
+                assert!(matches!(row.value, PipelineValue::File(_)));
+                super::super::memory_accounting::pipeline_key_bytes(&row.value.key())
+            })
+            .sum();
         (
             input_bytes,
+            input_reservation_bytes,
             output_bytes,
             state.memory_budget.local_peak_bytes(),
+            keys,
         )
     };
-    let (input, output, peak) = run(usize::MAX);
-    assert!(peak < input + output);
-    assert_eq!(run(peak), (input, output, peak));
+    let (input, input_reservation, output, peak, keys) = run(usize::MAX);
+    // FileOf holds its dedup index until the step returns, charging each
+    // distinct output key including its absolute project root. Holding every
+    // consumed input row reservation until the last insertion would peak at
+    // exactly output + input_reservation + keys. This strict bound proves
+    // per-row release with a margin independent of the temp-dir path.
+    assert!(peak < output + input_reservation + keys);
+    assert_eq!(run(peak), (input, input_reservation, output, peak, keys));
+}
+
+#[test]
+#[hardwon("d88e50e1519a+ef2cf841388f+c78dc640e43b: dropped call rows kept their input charge")]
+fn dropped_call_sites_release_input_charge_before_valid_sites() {
+    struct CaptureRows;
+    impl QueryRowsFinalizer for CaptureRows {
+        type Output = Vec<PipelineRow>;
+        fn unexecuted(self, result: DetailedCodeQueryResult) -> Self::Output {
+            panic!("fixture did not execute: {result:?}")
+        }
+        fn finish(
+            self,
+            rows: ExecutedQueryRows<'_>,
+            _: QueryFinalizationContext<'_, '_>,
+        ) -> Self::Output {
+            rows.execution.rows
+        }
+    }
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file("app.ts", "function target(value: number) { return value; }\nfunction run() { target(1); target(2); }\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let query = CodeQuery::from_sexp("(call-sites-from (enclosing-decl (function :name \"run\")))")
+        .unwrap();
+    let scope = AnalyzerQueryScope::new(workspace.analyzer());
+    let original = execute_query_rows_with_finalizer(
+        workspace.analyzer(),
+        scope.token(),
+        None,
+        Some(&workspace),
+        Some((&flow).into()),
+        None,
+        0,
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        None,
+        false,
+        UnionExecutionStrategy::Auto,
+        CODE_QUERY_SCHEDULER_WORKERS,
+        eager_structural_access_mode(),
+        OccurrenceDerivationOptions::IDENTITY_ONLY,
+        None,
+        None,
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+        None,
+        None,
+        EdgeTraversalCache::default(),
+        OwnerProofEligibility::QueryResult,
+        CaptureRows,
+    );
+    assert_eq!(original.len(), 2);
+    let input_query = CodeQuery::from_sexp("(call-input :parameter-index 0 (call-sites-from (enclosing-decl (function :name \"run\"))))").unwrap();
+    for mode in 0..3 {
+        let mut fixture = original.clone();
+        let PipelineValue::CallSite(site) = &mut fixture[0].value else {
+            panic!("call site")
+        };
+        let step = if mode == 0 {
+            site.8 = CallerRevision::Missing;
+            QueryStep::CallShape
+        } else {
+            site.6 = Some(CallSiteTargetEvidence {
+                static_proof: None,
+                target_id: None,
+                target_fq_name: None,
+                boundary_kind: Some(if mode == 1 { "unresolved" } else { "external" }),
+                proof: "unknown",
+                completeness: "partial",
+                coverage: "open",
+                reason: None,
+            });
+            input_query.plan.steps.last().unwrap().clone()
+        };
+        // A large real projection makes the skipped row's reservation the
+        // difference between admitting and refusing the following output.
+        fixture[0].row_projection = vec![QueryRowProjectionColumn {
+            source: "id".into(),
+            name: "x".repeat(256 * 1024),
+        }];
+        fixture[0].tracked_bytes +=
+            memory_accounting::pipeline_row_projection_bytes(&fixture[0].row_projection);
+        let run = |cap| {
+            let mut state = super::semantic_inventory_limits::retention_query_state(&workspace);
+            let memory = ExecutionMemoryBudget::new(cap, None);
+            state.memory_budget = memory.clone();
+            let (mut bound, reservation) =
+                super::super::units::bind_pipeline_rows_to_budget(&[fixture.clone()], &memory)
+                    .unwrap();
+            let before = memory.local_live_bytes();
+            let scope = AnalyzerQueryScope::with_semantic_model_input(
+                state.analyzer,
+                SemanticModelInput::capture(state.analyzer),
+            );
+            let mut diagnostics = Vec::new();
+            let output = apply_plan_step(
+                &step,
+                false,
+                false,
+                PythonReceiverDemand::Full,
+                None,
+                scope.token(),
+                None,
+                &[],
+                true,
+                bound.pop().unwrap(),
+                false,
+                reservation,
+                &mut state,
+                CodeQueryExecutionLimits {
+                    max_pipeline_bytes: cap,
+                    ..Default::default()
+                },
+                StepOutputCap::PipelineRows,
+                &mut diagnostics,
+                None,
+                None,
+            );
+            assert!(!output.is_truncated(), "mode={mode}, {diagnostics:?}");
+            assert_eq!(output.rows.len(), 1, "mode={mode}, {diagnostics:?}");
+            (before, memory.local_peak_bytes())
+        };
+        let (input_bytes, peak) = run(usize::MAX);
+        assert!(input_bytes >= 256 * 1024);
+        assert_eq!(
+            peak, input_bytes,
+            "mode={mode}: consumed input must fund the next output"
+        );
+        run(input_bytes);
+    }
 }
 
 #[test]
@@ -7700,13 +8759,17 @@ fn filter_in_list_charges_each_distinct_retained_step() {
             &mut Vec::new(),
         );
         state.evict_seed_cache();
-        let scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        let scope = AnalyzerQueryScope::with_semantic_model_input(
             state.analyzer,
-            state.analyzer.active_semantic_model_snapshot(),
+            SemanticModelInput::capture(state.analyzer),
         );
         let mut diagnostics = Vec::new();
         let output = apply_plan_step(
             &step,
+            false,
+            false,
+            PythonReceiverDemand::Full,
+            None,
             scope.token(),
             None,
             &[],
@@ -7950,6 +9013,7 @@ fn bind_pipeline_rows_to_budget_admits_semantic_intermediate_provenance() {
         )
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
     let query = CodeQuery::from_sexp(
         "(result-detail full (occurrence-target (occurrences-in :class reference :role callee_position (file-of (procedure-of (language rust (call)))))))",
     )
@@ -8045,14 +9109,19 @@ fn reaches_demand_is_sparse_and_scope_independent() {
     assert!(oracle.rows.len() > 400);
     let limits = CodeQueryExecutionLimits {
         max_pipeline_rows: 2048,
-        max_pipeline_bytes: 192 * 1024,
+        // Include the semantic artifact as well as sparse relation state.
+        max_pipeline_bytes: 1024 * 1024,
         ..CodeQueryExecutionLimits::default()
     };
     let cut = run(limits, CodeQueryExecutionScope::whole_workspace());
     assert!(cut.truncated || cut.completion != CodeQueryCompletion::Complete);
     assert!(
         cut.diagnostics.iter().any(|diagnostic| {
-            diagnostic.code == CodeQueryDiagnosticCode::PipelineBudgetExhausted
+            matches!(
+                diagnostic.code,
+                CodeQueryDiagnosticCode::PipelineBudgetExhausted
+                    | CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted
+            )
         }),
         "{:?}",
         cut.diagnostics
@@ -8213,4 +9282,1779 @@ fn empty_reaches_demand_preserves_recovered_syntax_coverage() {
         "{:?}",
         result.diagnostics
     );
+}
+
+#[test]
+#[hardwon("#16074: a warm shared call-target peek must do no workspace identity work")]
+fn rust_call_sites_from_takes_a_warm_shared_call_target_without_identity_work() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::workspace_content_identity_calls_for_test;
+    use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+        CallBindingCache, CallTargetOutcomeCache, callee_binding_source_checks_for_test,
+    };
+
+    let source = "fn root() { local(); }\nfn local() {}\n";
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+    let analyzer = workspace.analyzer();
+    let file = project.file("src/lib.rs");
+    let unit = analyzer
+        .get_declarations(&file)
+        .into_iter()
+        .find(|unit| unit.fq_name() == "root")
+        .expect("root declaration");
+    let range = analyzer.ranges_of(&unit)[0];
+    let declaration = DeclarationValue::new(unit, range);
+
+    let run = |cache: &mut CallTraversalCache| {
+        let _query_scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+        let mut diagnostics = Vec::new();
+        relations::source_call_site_expansions(
+            analyzer,
+            &declaration,
+            &CallSiteTraversalFilter::default(),
+            cache,
+            &mut CodeQueryExecutionBudget::default(),
+            CodeQueryExecutionLimits::default(),
+            usize::MAX,
+            None,
+            &mut diagnostics,
+            &mut Some(SemanticQueryContext::new(
+                &workspace,
+                None,
+                CodeQuerySemanticLimits::default(),
+            )),
+            relations::SourceCallInventoryMode::Legacy,
+            None,
+        )
+        .0
+    };
+
+    // Learn the exact callee range from a probe expansion.
+    let mut probe_cache = CallTraversalCache::default();
+    let probe =
+        relations::with_callee_binding_reuse_disabled_for_test(true, || run(&mut probe_cache));
+    let [row] = probe.as_slice() else {
+        panic!("expected one ordinary call, got {}", probe.len());
+    };
+    let PipelineValue::CallSite(call) = &row.value else {
+        panic!("expected a call site");
+    };
+    let callee_range = call.0.callee_range;
+
+    // Admit and seed a shared prefetch through the old lookup path, then move
+    // it onto the tested traversal cache so only the shared answer is warm.
+    let shared = CallTargetOutcomeCache::for_policy_compilation(
+        analyzer,
+        ExecutionMemoryBudget::new(16 * 1024 * 1024, None),
+    )
+    .expect("workspace identity for the shared cache");
+    let mut seed = CallBindingCache::default().with_shared_call_target_outcomes(Some(shared));
+    seed.resolved_call_target(analyzer, &file, callee_range, None)
+        .expect("seeded scalar call target");
+    assert!(
+        seed.has_completed_call_target(&file, callee_range),
+        "the seed prefetch did not contain the callee"
+    );
+    let shared = seed
+        .take_shared_call_targets_for_test()
+        .expect("seeded shared prefetch");
+    let mut cache = CallTraversalCache::default();
+    cache
+        .bindings
+        .read_mut(&memo_attribution(analyzer), |bindings| {
+            let local = std::mem::take(bindings);
+            *bindings = local.with_shared_call_target_outcomes(Some(shared));
+        });
+
+    let before_identity = workspace_content_identity_calls_for_test();
+    let before_source = callee_binding_source_checks_for_test();
+    let warm = run(&mut cache);
+    assert_eq!(
+        before_identity,
+        workspace_content_identity_calls_for_test(),
+        "a shared call-target peek recomputed the workspace identity"
+    );
+    assert_eq!(
+        before_source,
+        callee_binding_source_checks_for_test(),
+        "a warm shared call target consulted the carrier source check"
+    );
+    let [row] = warm.as_slice() else {
+        panic!("expected one ordinary call, got {}", warm.len());
+    };
+    let PipelineValue::CallSite(call) = &row.value else {
+        panic!("expected a call site");
+    };
+    assert_eq!(call.0.callee_range, callee_range);
+    assert_eq!(
+        call.6.as_ref().and_then(|evidence| evidence.static_proof),
+        Some(StaticCallProof::DirectDeclaration),
+        "the warm shared target lost the static proof"
+    );
+}
+
+/// Phase 1's open and proven JavaScript branches, evaluated as an ordinary
+/// per-file unit. The unfiltered relation gives the owner identity independent
+/// of the receipt the filtered relation is meant to publish.
+fn branch_owner_receipt_unit() -> (UnitExecutionResult, String) {
+    let project = InlineTestProject::with_language(Language::JavaScript)
+        .file(
+            "sample.js",
+            "function identical(x) { if (x === 1) return 7; else return 7; }\n\
+             function open(x) { if (x === 1) return () => x; else return () => x; }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    let relations = CodeQuery::from_sexp(
+        "(branch-relations :relation [identical-bodies] (language javascript (if)))",
+    )
+    .expect("branch relation query");
+    let [all]: [UnitExecutionResult; 1] = units(&workspace, &relations, &files)
+        .try_into()
+        .expect("one relation unit");
+    let open = all
+        .rows
+        .iter()
+        .find(|row| {
+            row.item.field("verdict").unwrap()
+                == Some(CodeQueryRowScalarRef::ConstrainedEnum("open"))
+        })
+        .expect("an open relation");
+    let Some(CodeQueryRowScalarRef::StableId(owner)) = open.item.field("owner_id").unwrap() else {
+        panic!("open relation must identify its owner");
+    };
+    let owner = owner.to_owned();
+    let filtered = CodeQuery::from_sexp(
+        "(filter :where ((verdict eq proven)) (branch-relations :relation [identical-bodies] (language javascript (if))))",
+    )
+    .expect("filtered relation query");
+    let [unit]: [UnitExecutionResult; 1] = units(&workspace, &filtered, &files)
+        .try_into()
+        .expect("one filtered unit");
+    (unit, owner)
+}
+
+fn encoded_owner_causes(wire: &mut serde_json::Value) -> &mut serde_json::Value {
+    let gap = &mut wire["gap_receipt"]["receipt"]["gap"];
+    if gap.get("files_with_causes").is_some() {
+        &mut gap["files_with_causes"]["causes"]
+    } else {
+        &mut gap["unknown_with_causes"]
+    }
+}
+
+#[test]
+#[hardwon("#16204: pressure-degraded owner receipts must not enter the unit cache")]
+fn owner_receipt_budget_refusals_block_publication_and_retry_precisely() {
+    use crate::analyzer::read_ledger::ReadLedger;
+    use crate::analyzer::semantic::SemanticArtifactLeaseSet;
+    use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use brokk_bifrost_rql_api::engine::wrappers::execute_code_query_selector_unit;
+    use brokk_bifrost_rql_api::structural::search::root_allotment::CodeQueryRootAllotment;
+
+    let project = InlineTestProject::with_language(Language::JavaScript)
+        .file(
+            "sample.js",
+            "function open(x) { if (x === 1) return () => x; else return () => x; }",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let query = CodeQuery::from_sexp(
+        "(filter :where ((verdict eq proven)) (branch-relations :relation [identical-bodies] (language javascript (if))))",
+    )
+    .unwrap();
+    let limits = CodeQueryExecutionLimits::default();
+
+    for site in [
+        OwnerProofPressureSite::Capture,
+        OwnerProofPressureSite::SelectorCopy,
+    ] {
+        let memory = ExecutionMemoryBudget::new(16 * 1024 * 1024, None);
+        let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let run = || {
+            let scope = CodeQueryExecutionScope::for_seed_files(&files, &files)
+                .with_execution_memory_budget(memory.clone());
+            match site {
+                OwnerProofPressureSite::Capture => {
+                    let unit = execute_code_query_unit(
+                        workspace.analyzer(),
+                        &flow,
+                        Some(&workspace),
+                        &query,
+                        limits,
+                        None,
+                        scope,
+                    );
+                    (unit, None)
+                }
+                OwnerProofPressureSite::SelectorCopy => {
+                    let semantic = SemanticBudget::default();
+                    let execution = SemanticExecutionBudget::new(usize::MAX);
+                    let leases = SemanticArtifactLeaseSet::new(usize::MAX);
+                    let result = execute_code_query_selector_unit(
+                        &workspace,
+                        &flow,
+                        &query,
+                        limits,
+                        CodeQueryRootAllotment::from_execution_limits(&limits),
+                        None,
+                        &semantic,
+                        &execution,
+                        leases.snapshot(),
+                        scope,
+                    );
+                    (result.unit, Some(result.detailed))
+                }
+            }
+        };
+
+        let ledger = Arc::new(ReadLedger::new());
+        let read_scope = AnalyzerQueryScope::with_read_ledger(workspace.analyzer(), ledger.clone());
+        OWNER_PROOF_PRESSURE.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some(OwnerProofPressure {
+                site,
+                budget: memory.clone(),
+                hits: hits.clone(),
+            });
+        });
+        let (degraded, detailed) = run();
+        OWNER_PROOF_PRESSURE.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(hits.get(), 1, "{site:?}");
+        assert!(!degraded.truncated, "{site:?}: {degraded:?}");
+        assert!(degraded.gap_receipt.affected_branch_owners().is_none());
+        let degraded_files = degraded.gap_receipt.file_paths().cloned();
+        assert_eq!(
+            degraded.reuse,
+            ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal),
+            "{site:?}: {degraded:?}"
+        );
+        if let Some(detailed) = &detailed {
+            assert_eq!(detailed.reuse, degraded.reuse);
+            assert!(detailed.gap_receipt.affected_branch_owners().is_none());
+        }
+        assert!(ledger.budget_dependences() > 0, "{site:?}");
+        assert!(ledger.publishable_keys().is_none(), "{site:?}");
+        drop(read_scope);
+        drop(detailed);
+        drop(degraded);
+        assert_eq!(memory.local_live_bytes(), 0, "{site:?}");
+
+        // The same workspace and query regain the proof when the pressure is
+        // gone; the incomplete run above must not become a warm cache hit.
+        let (retry, detailed) = run();
+        assert!(!retry.truncated, "{site:?}: {retry:?}");
+        assert!(
+            retry.gap_receipt.affected_branch_owners().is_some(),
+            "{site:?}: {retry:?}"
+        );
+        assert_eq!(retry.gap_receipt.file_paths(), degraded_files.as_ref());
+        assert_eq!(retry.reuse, ReuseVerdict::Content, "{site:?}");
+        if let Some(detailed) = &detailed {
+            assert_eq!(detailed.reuse, ReuseVerdict::Content);
+            assert!(detailed.gap_receipt.affected_branch_owners().is_some());
+        }
+    }
+}
+
+#[test]
+#[hardwon("#16204: optional owner evidence must not displace a retained result")]
+fn finalizers_retry_rows_after_discarding_owner_proof() {
+    use crate::analyzer::read_ledger::ReadLedger;
+    use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use brokk_bifrost_rql_api::engine::wrappers::execute_code_query_detailed_eager_index_workspace_in_scope;
+
+    // Long portable paths make the real retained row larger than the one
+    // owner reservation, so the negative case can still fail after release.
+    // 32 segments are 800 bytes, 809 with `sample.js`, leaving room under the
+    // 1024-byte macOS PATH_MAX for a `/private/var` temp root.
+    let long_path = format!("{}sample.js", "directory_name0123456789/".repeat(32));
+    let project = InlineTestProject::with_language(Language::JavaScript)
+        .file(
+            &long_path,
+            "function open(x) { if (x === 1) return () => x; else return () => x; }\n\
+             function proven(x) { if (x === 1) return 7; else return 7; }",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let query = CodeQuery::from_sexp(
+        "(filter :where ((verdict eq proven)) (branch-relations :relation [identical-bodies] (language javascript (if))))",
+    )
+    .unwrap();
+
+    // Whole presentation, policy's unit-only path, and selector/unit
+    // projection all have separate finalizers sharing this admission rule.
+    for route in 0..4 {
+        for recoverable in [true, false] {
+            let memory = ExecutionMemoryBudget::new(16 * 1024 * 1024, None);
+            let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+            let ledger = Arc::new(ReadLedger::new());
+            let read_scope =
+                AnalyzerQueryScope::with_read_ledger(workspace.analyzer(), ledger.clone());
+            OWNER_OUTPUT_PRESSURE.with(|slot| {
+                assert!(slot.borrow().is_none());
+                *slot.borrow_mut() = Some(OwnerOutputPressure {
+                    budget: memory.clone(),
+                    recoverable,
+                    metadata: route == 3,
+                    observed: observed.clone(),
+                });
+            });
+            let scope = if route == 0 || route == 3 {
+                CodeQueryExecutionScope::whole_workspace()
+            } else {
+                CodeQueryExecutionScope::for_seed_files(&files, &files)
+            }
+            .with_execution_memory_budget(memory.clone());
+            let (rows, truncated, receipt, has_owners, reuse, budget_diagnostic) =
+                if route == 0 || route == 3 {
+                    let detailed = execute_code_query_detailed_eager_index_workspace_in_scope(
+                        &workspace,
+                        &flow,
+                        &query,
+                        CodeQueryExecutionLimits::default(),
+                        None,
+                        scope,
+                    );
+                    let budget_diagnostic = detailed
+                        .result
+                        .diagnostics
+                        .semantic()
+                        .iter()
+                        .any(is_pipeline_byte_refusal);
+                    (
+                        detailed.result.results.len(),
+                        detailed.result.truncated,
+                        detailed.gap_receipt.clone_without_branch_owners(),
+                        detailed.gap_receipt.affected_branch_owners().is_some(),
+                        detailed.reuse,
+                        budget_diagnostic,
+                    )
+                } else {
+                    let unit = if route == 1 {
+                        execute_code_query_unit_only_in_scope(
+                            workspace.analyzer(),
+                            &flow,
+                            Some(&workspace),
+                            &query,
+                            CodeQueryExecutionLimits::default(),
+                            None,
+                            scope,
+                        )
+                    } else {
+                        execute_code_query_unit(
+                            workspace.analyzer(),
+                            &flow,
+                            Some(&workspace),
+                            &query,
+                            CodeQueryExecutionLimits::default(),
+                            None,
+                            scope,
+                        )
+                    };
+                    let budget_diagnostic = unit.diagnostics.iter().any(is_pipeline_byte_refusal);
+                    (
+                        unit.rows.len(),
+                        unit.truncated,
+                        unit.gap_receipt.clone_without_branch_owners(),
+                        unit.gap_receipt.affected_branch_owners().is_some(),
+                        unit.reuse,
+                        budget_diagnostic,
+                    )
+                };
+            OWNER_OUTPUT_PRESSURE.with(|slot| *slot.borrow_mut() = None);
+            let (row_bytes, owner_bytes) = observed.get().expect("output pressure reached");
+            assert!(
+                row_bytes > owner_bytes,
+                "route={route} row={row_bytes} owner={owner_bytes}"
+            );
+            assert_eq!(rows, usize::from(recoverable), "route={route}");
+            assert_eq!(truncated, !recoverable, "route={route}");
+            assert_eq!(budget_diagnostic, !recoverable, "route={route}");
+            assert!(!has_owners);
+            if recoverable {
+                assert!(receipt.file_paths().is_some(), "route={route}: {receipt:?}");
+            } else {
+                assert!(receipt.is_unknown(), "route={route}: {receipt:?}");
+            }
+            if recoverable {
+                assert_eq!(
+                    reuse,
+                    ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+                );
+            } else {
+                assert!(!reuse.is_content());
+            }
+            assert!(ledger.budget_dependences() > 0);
+            assert!(ledger.publishable_keys().is_none());
+            drop(read_scope);
+            assert_eq!(memory.local_live_bytes(), 0, "route={route}");
+        }
+    }
+}
+
+#[test]
+#[hardwon("#16204: owner evidence must not crowd out branch pipeline rows")]
+fn branch_pipeline_reclaims_owner_evidence_for_mandatory_admission() {
+    use crate::analyzer::read_ledger::ReadLedger;
+    use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use brokk_bifrost_rql_api::engine::wrappers::execute_code_query_detailed_eager_index_workspace_in_scope;
+
+    // 32 segments are 800 bytes, 809 with `sample.js`: under the 1024-byte
+    // macOS PATH_MAX after the temp root, and still larger than the fixed
+    // roughly 800-byte owner reservation.
+    let long_path = format!("{}sample.js", "directory_name0123456789/".repeat(32));
+    let project = InlineTestProject::with_language(Language::JavaScript)
+        .file(
+            &long_path,
+            "function open(x) { if (x === 1) return () => x; else return () => x; }\n\
+             function proven(x) { if (x === 1) return 7; else return 7; }",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let query = CodeQuery::from_sexp(
+        "(filter :where ((verdict eq proven)) (branch-relations :relation [identical-bodies] (language javascript (if))))",
+    )
+    .unwrap();
+
+    for site in [
+        OwnerPipelinePressureSite::Preflight,
+        OwnerPipelinePressureSite::Row,
+    ] {
+        for sliced in [false, true] {
+            for recoverable in [true, false] {
+                let memory = ExecutionMemoryBudget::new(16 * 1024 * 1024, None);
+                let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+                let ledger = Arc::new(ReadLedger::new());
+                let read_scope =
+                    AnalyzerQueryScope::with_read_ledger(workspace.analyzer(), ledger.clone());
+                OWNER_PIPELINE_PRESSURE.with(|slot| {
+                    assert!(slot.borrow().is_none());
+                    *slot.borrow_mut() = Some(OwnerPipelinePressure {
+                        budget: memory.clone(),
+                        site,
+                        recoverable,
+                        observed: observed.clone(),
+                        competing_reservation: None,
+                    });
+                });
+                let scope = if sliced {
+                    CodeQueryExecutionScope::for_seed_files(&files, &files)
+                } else {
+                    CodeQueryExecutionScope::whole_workspace()
+                }
+                .with_execution_memory_budget(memory.clone());
+                let (rows, truncated, receipt, has_owners, reuse, budget_diagnostic) = if sliced {
+                    let unit = execute_code_query_unit_only_in_scope(
+                        workspace.analyzer(),
+                        &flow,
+                        Some(&workspace),
+                        &query,
+                        CodeQueryExecutionLimits::default(),
+                        None,
+                        scope,
+                    );
+                    let budget_diagnostic = unit.diagnostics.iter().any(is_pipeline_byte_refusal);
+                    (
+                        unit.rows.len(),
+                        unit.truncated,
+                        unit.gap_receipt.clone_without_branch_owners(),
+                        unit.gap_receipt.affected_branch_owners().is_some(),
+                        unit.reuse,
+                        budget_diagnostic,
+                    )
+                } else {
+                    let detailed = execute_code_query_detailed_eager_index_workspace_in_scope(
+                        &workspace,
+                        &flow,
+                        &query,
+                        CodeQueryExecutionLimits::default(),
+                        None,
+                        scope,
+                    );
+                    let budget_diagnostic = detailed
+                        .result
+                        .diagnostics
+                        .semantic()
+                        .iter()
+                        .any(is_pipeline_byte_refusal);
+                    (
+                        detailed.result.results.len(),
+                        detailed.result.truncated,
+                        detailed.gap_receipt.clone_without_branch_owners(),
+                        detailed.gap_receipt.affected_branch_owners().is_some(),
+                        detailed.reuse,
+                        budget_diagnostic,
+                    )
+                };
+                OWNER_PIPELINE_PRESSURE.with(|slot| *slot.borrow_mut() = None);
+                let (bytes, owners) = observed.get().expect("branch admission was pressured");
+                assert!(
+                    bytes > 0 && owners > 0,
+                    "site={site:?} row={bytes} owner={owners}"
+                );
+                assert_eq!(
+                    rows,
+                    usize::from(recoverable),
+                    "site={site:?} sliced={sliced}"
+                );
+                assert_eq!(truncated, !recoverable, "site={site:?} sliced={sliced}");
+                assert_eq!(
+                    budget_diagnostic, !recoverable,
+                    "site={site:?} sliced={sliced}"
+                );
+                assert!(!has_owners);
+                if recoverable {
+                    assert!(receipt.file_paths().is_some(), "{receipt:?}");
+                    assert_eq!(
+                        reuse,
+                        ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+                    );
+                } else {
+                    assert!(receipt.is_unknown(), "{receipt:?}");
+                    assert!(!reuse.is_content());
+                }
+                assert!(ledger.budget_dependences() > 0);
+                assert!(ledger.publishable_keys().is_none());
+                drop(read_scope);
+                assert_eq!(memory.local_live_bytes(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#16204: synthetic union operands must not allocate discarded owner proofs")]
+fn synthetic_operands_do_not_capture_owner_proofs_under_pressure() {
+    use crate::analyzer::read_ledger::ReadLedger;
+    use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use brokk_bifrost_rql_api::engine::wrappers::{
+        execute_call_reachability_sink, execute_call_reachability_source,
+    };
+
+    let source = (0..32)
+        .map(|index| {
+            format!("function f{index}(x) {{ if (x) return () => x; else return () => x; }}\n")
+        })
+        .collect::<String>();
+    let project = InlineTestProject::with_language(Language::JavaScript)
+        .file("sample.js", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let leaf = "(filter :where ((verdict eq proven)) (branch-relations :relation [identical-bodies] (language javascript (if))))";
+    let root = CodeQuery::from_sexp(leaf).unwrap();
+    let union = CodeQuery::from_sexp(&format!("(union {leaf} {leaf})")).unwrap();
+    assert!(crate::query::PlanPartitioning::classify(&union.plan).is_seed_union());
+    let limits = CodeQueryExecutionLimits::default();
+
+    // Without pressure, the same leaf is an admitted top-level query and
+    // retains all affected owners. It is not generally disabled.
+    let root_result = execute_code_query_unit(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &root,
+        limits,
+        None,
+        CodeQueryExecutionScope::for_seed_files(&files, &files),
+    );
+    assert_eq!(
+        root_result
+            .gap_receipt
+            .affected_branch_owners()
+            .unwrap()
+            .len(),
+        32
+    );
+    assert_eq!(root_result.reuse, ReuseVerdict::Content);
+    drop(root_result);
+
+    let mut outcomes = Vec::new();
+    for sliced in [false, true] {
+        let mut baseline_publishable = None;
+        for pressured in [false, true] {
+            let memory = ExecutionMemoryBudget::new(32 * 1024 * 1024, None);
+            let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+            let ledger = Arc::new(ReadLedger::new());
+            let read_scope =
+                AnalyzerQueryScope::with_read_ledger(workspace.analyzer(), ledger.clone());
+            if pressured {
+                OWNER_PROOF_PRESSURE.with(|slot| {
+                    assert!(slot.borrow().is_none());
+                    *slot.borrow_mut() = Some(OwnerProofPressure {
+                        site: OwnerProofPressureSite::Capture,
+                        budget: memory.clone(),
+                        hits: hits.clone(),
+                    });
+                });
+            }
+            let scope = if sliced {
+                CodeQueryExecutionScope::for_seed_files(&files, &files)
+            } else {
+                CodeQueryExecutionScope::whole_workspace()
+            }
+            .with_execution_memory_budget(memory.clone());
+            let result = execute_code_query_unit(
+                workspace.analyzer(),
+                &flow,
+                Some(&workspace),
+                &union,
+                limits,
+                None,
+                scope,
+            );
+            OWNER_PROOF_PRESSURE.with(|slot| *slot.borrow_mut() = None);
+            assert_eq!(hits.get(), 0, "synthetic owner capture: sliced={sliced}");
+            assert_eq!(ledger.budget_dependences(), 0, "sliced={sliced}");
+            assert_eq!(
+                result.reuse,
+                ReuseVerdict::Content,
+                "sliced={sliced}: {result:?}"
+            );
+            assert!(!result.truncated && result.rows.is_empty(), "{result:?}");
+            assert!(result.gap_receipt.affected_branch_owners().is_none());
+            let publishable = ledger.publishable_keys().is_some();
+            if pressured {
+                assert_eq!(
+                    Some(publishable),
+                    baseline_publishable,
+                    "pressure changed publication"
+                );
+                outcomes.push((result.completion.clone(), result.reuse));
+            } else {
+                baseline_publishable = Some(publishable);
+            }
+            drop(read_scope);
+            drop(result);
+            assert_eq!(memory.local_live_bytes(), 0);
+        }
+    }
+    assert_eq!(outcomes[0], outcomes[1], "whole and sliced union diverged");
+
+    // Prepared reachability operands are also folded into another domain and
+    // must not start a standalone owner ledger.
+    for source_operand in [true, false] {
+        let memory = ExecutionMemoryBudget::new(32 * 1024 * 1024, None);
+        let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+        OWNER_PROOF_PRESSURE.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some(OwnerProofPressure {
+                site: OwnerProofPressureSite::Capture,
+                budget: memory.clone(),
+                hits: hits.clone(),
+            });
+        });
+        let scope = CodeQueryExecutionScope::for_seed_files(&files, &files)
+            .with_execution_memory_budget(memory.clone());
+        let result = if source_operand {
+            execute_call_reachability_source(
+                workspace.analyzer(),
+                &flow,
+                Some(&workspace),
+                &root,
+                limits,
+                None,
+                scope,
+            )
+            .result
+        } else {
+            execute_call_reachability_sink(
+                workspace.analyzer(),
+                &flow,
+                Some(&workspace),
+                &root,
+                limits,
+                None,
+                scope,
+            )
+            .result
+        };
+        OWNER_PROOF_PRESSURE.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(hits.get(), 0, "source_operand={source_operand}");
+        assert_eq!(result.reuse, ReuseVerdict::Content);
+        assert!(result.gap_receipt.affected_branch_owners().is_none());
+    }
+
+    // Positive pressure control: an admitted root still attempts the owner
+    // charge and returns an execution-dependent result if it is refused.
+    let memory = ExecutionMemoryBudget::new(32 * 1024 * 1024, None);
+    let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+    OWNER_PROOF_PRESSURE.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some(OwnerProofPressure {
+            site: OwnerProofPressureSite::Capture,
+            budget: memory.clone(),
+            hits: hits.clone(),
+        });
+    });
+    let pressured = execute_code_query_unit(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &root,
+        limits,
+        None,
+        CodeQueryExecutionScope::for_seed_files(&files, &files)
+            .with_execution_memory_budget(memory),
+    );
+    OWNER_PROOF_PRESSURE.with(|slot| *slot.borrow_mut() = None);
+    assert_eq!(hits.get(), 1);
+    assert_eq!(
+        pressured.reuse,
+        ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+    );
+}
+
+#[test]
+#[hardwon("#16204: unit replay must retain the exact affected branch-owner proof")]
+fn branch_owner_receipt_survives_unit_product_round_trip() {
+    let (unit, owner) = branch_owner_receipt_unit();
+    assert!(
+        !unit.rows.is_empty(),
+        "the proven sibling must survive: {unit:#?}"
+    );
+    let owners = unit
+        .gap_receipt
+        .affected_branch_owners()
+        .expect("owner proof");
+    assert_eq!(owners.len(), 1, "{owners:?}");
+    assert!(owners.contains(&owner), "{owners:?} vs {owner}");
+    let mut wire = serde_json::to_value(&unit).expect("encode unit product");
+    assert_eq!(wire["gap_receipt"]["version"], 3);
+    let query = CodeQuery::from_sexp(
+        "(filter :where ((verdict eq proven)) (branch-relations :relation [identical-bodies] (language javascript (if))))",
+    ).unwrap();
+    assert_eq!(
+        encoded_owner_causes(&mut wire)["branch_owners"]["limit"],
+        query.limit
+    );
+    let replayed: UnitExecutionResult = serde_json::from_value(wire.clone()).expect("replay unit");
+    assert_eq!(replayed.gap_receipt, unit.gap_receipt);
+    assert_eq!(replayed.gap_receipt.affected_branch_owners(), Some(owners));
+    assert_eq!(serde_json::to_value(&replayed).unwrap(), wire);
+}
+
+#[test]
+#[hardwon("#16204: old receipt semantics must not replay a unit as if they proved owner coverage")]
+fn unit_product_rejects_v2_receipts_before_reuse() {
+    let (unit, _) = branch_owner_receipt_unit();
+    let wire = serde_json::to_value(&unit).unwrap();
+    // Use genuine v2 variants, including a formerly complete receipt, rather
+    // than an otherwise-new payload with its version number changed.
+    for receipt in [
+        json!("no_gap"),
+        json!({"gap": "unknown"}),
+        json!({"gap": {"files": ["sample.js"]}}),
+    ] {
+        let mut old = wire.clone();
+        old["gap_receipt"] = json!({"version": 2, "receipt": receipt});
+        assert!(
+            serde_json::from_value::<UnitExecutionResult>(old).is_err(),
+            "v2 must miss"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#16204: malformed owner proof cannot narrow an incomplete unit")]
+fn unit_product_rejects_malformed_branch_owner_proofs() {
+    let (unit, owner) = branch_owner_receipt_unit();
+    let mut wire = serde_json::to_value(&unit).unwrap();
+    let receipt = encoded_owner_causes(&mut wire);
+    let valid = receipt["branch_owners"].clone();
+    assert!(valid.is_object(), "{wire}");
+    let valid_limit = valid["limit"].as_u64().expect("owner limit");
+    assert!(valid_limit >= 1, "{valid}");
+
+    let other = if owner == "0".repeat(64) {
+        "1".repeat(64)
+    } else {
+        "0".repeat(64)
+    };
+    for malformed in [
+        json!(null),
+        json!([]),
+        json!({"limit": 1, "owners": []}),
+        json!({"limit": 0, "owners": [owner]}),
+        json!({"limit": 1, "owners": [owner, other]}),
+        json!({"limit": 1, "owners": [""]}),
+        json!({"limit": 1, "owners": ["not-a-hash"]}),
+        json!({"limit": 1, "owners": ["A".repeat(64)]}),
+        json!({"limit": 1}),
+        json!({"owners": [owner]}),
+        json!({"limit": 1, "owners": [owner], "unexpected": true}),
+    ] {
+        let mut corrupt = wire.clone();
+        encoded_owner_causes(&mut corrupt)["branch_owners"] = malformed.clone();
+        assert!(
+            serde_json::from_value::<UnitExecutionResult>(corrupt).is_err(),
+            "accepted malformed proof: {malformed}"
+        );
+    }
+
+    // A mixed-cause claim cannot carry an owner-only proof; removing the
+    // proof instead preserves a valid but unlocalized gap.
+    let mut mixed = wire.clone();
+    let causes = encoded_owner_causes(&mut mixed);
+    causes["codes"] = json!(["unclassified", "environment"]);
+    assert!(serde_json::from_value::<UnitExecutionResult>(mixed.clone()).is_err());
+    encoded_owner_causes(&mut mixed)
+        .as_object_mut()
+        .unwrap()
+        .remove("branch_owners");
+    let replayed: UnitExecutionResult = serde_json::from_value(mixed).unwrap();
+    assert!(replayed.gap_receipt.affected_branch_owners().is_none());
+}
+
+fn empty_owner_unit(
+    template: &UnitExecutionResult,
+    owner: &str,
+    limit: usize,
+    memory: Option<&Arc<ExecutionMemoryBudget>>,
+) -> UnitExecutionResult {
+    let mut wire = serde_json::to_value(template).unwrap();
+    wire["rows"] = json!([]);
+    encoded_owner_causes(&mut wire)["branch_owners"] = json!({"limit": limit, "owners": [owner]});
+    let mut unit: UnitExecutionResult = serde_json::from_value(wire).unwrap();
+    if let Some(memory) = memory {
+        unit.memory_reservation = Some(Arc::new(
+            memory
+                .try_reserve(unit.gap_receipt.estimated_branch_owner_bytes())
+                .unwrap(),
+        ));
+    }
+    unit
+}
+
+fn file_scoped_owner_unit(template: &UnitExecutionResult, owner: &str) -> UnitExecutionResult {
+    let unit = empty_owner_unit(template, owner, 2, None);
+    let mut wire = serde_json::to_value(unit).unwrap();
+    let causes = encoded_owner_causes(&mut wire).clone();
+    wire["gap_receipt"]["receipt"]["gap"] = json!({
+        "files_with_causes": {"files": ["sample.js"], "causes": causes}
+    });
+    serde_json::from_value(wire).unwrap()
+}
+
+#[test]
+#[hardwon("#16204: merging empty units dropped the live owner receipt's memory charge")]
+fn merged_empty_owner_receipts_keep_and_release_their_charge() {
+    let (template, _) = branch_owner_receipt_unit();
+    let one = "1".repeat(64);
+    let two = "2".repeat(64);
+    let per_owner = empty_owner_unit(&template, &"1".repeat(64), 2, None)
+        .gap_receipt
+        .estimated_branch_owner_bytes();
+    assert!(per_owner > 0);
+    for (second, limit, retained) in [(&two, 2, 2), (&one, 2, 1), (&two, 1, 0)] {
+        let mut query = function_query();
+        query.limit = limit;
+        let memory = ExecutionMemoryBudget::new(2 * per_owner, None);
+        let first = empty_owner_unit(&template, &one, limit, Some(&memory));
+        let second = empty_owner_unit(&template, second, limit, Some(&memory));
+        assert_eq!(memory.local_live_bytes(), 2 * per_owner);
+        let merged = merge_unit_rows_in_scope(
+            &query,
+            [first, second],
+            CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(memory.clone()),
+        );
+        assert!(merged.items.is_empty());
+        assert_eq!(
+            merged
+                .gap_receipt
+                .affected_branch_owners()
+                .map_or(0, |owners| owners.len()),
+            retained
+        );
+        assert_eq!(
+            merged.gap_receipt.estimated_branch_owner_bytes(),
+            retained * per_owner
+        );
+        assert_eq!(memory.local_live_bytes(), retained * per_owner);
+        assert_eq!(
+            merged
+                .owner_reservation
+                .as_ref()
+                .map_or(0, |charge| charge.bytes()),
+            retained * per_owner
+        );
+        drop(merged);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+}
+
+#[test]
+#[hardwon("#16204: cached owner proofs must use the current query limit")]
+fn merged_owner_receipts_rebind_cached_limits() {
+    use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+
+    let (template, _) = branch_owner_receipt_unit();
+    let one = "1".repeat(64);
+    let two = "2".repeat(64);
+    let mut query = function_query();
+
+    // A proof captured under a smaller allowance is exhaustive and can be
+    // combined under a larger current allowance after a cache round trip.
+    query.limit = 2;
+    let small = empty_owner_unit(&template, &one, 1, None);
+    let large = empty_owner_unit(&template, &two, 2, None);
+    let merged = merge_unit_rows(&query, [small, large]);
+    assert_eq!(
+        merged.gap_receipt.affected_branch_owners().unwrap().len(),
+        2
+    );
+    assert_eq!(merged.reuse, ReuseVerdict::Content);
+
+    // The reverse replay must enforce the current global union cap, even
+    // though both separately cached proofs fit it.
+    query.limit = 1;
+    let large_one = empty_owner_unit(&template, &one, 2, None);
+    let large_two = empty_owner_unit(&template, &two, 2, None);
+    let merged = merge_unit_rows(&query, [large_one, large_two]);
+    assert!(merged.gap_receipt.affected_branch_owners().is_none());
+    assert_eq!(
+        merged.reuse,
+        ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+    );
+
+    // A single cached certificate larger than the current grant also fails
+    // closed, without depending on there being a second unit to merge.
+    let first = empty_owner_unit(&template, &one, 2, None);
+    let second = empty_owner_unit(&template, &two, 2, None);
+    query.limit = 2;
+    let combined = merge_unit_rows(&query, [first, second]);
+    let mut single = empty_owner_unit(&template, &one, 2, None);
+    single.gap_receipt = combined.gap_receipt;
+    query.limit = 1;
+    let merged = merge_unit_rows(&query, [single]);
+    assert!(merged.gap_receipt.affected_branch_owners().is_none());
+    assert_eq!(
+        merged.reuse,
+        ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+    );
+}
+
+#[test]
+#[hardwon("#16204: failed merge receipt admission must not publish an uncharged owner proof")]
+fn merged_empty_owner_receipts_fail_closed_on_memory_refusal() {
+    let (template, _) = branch_owner_receipt_unit();
+    let per_owner = empty_owner_unit(&template, &"1".repeat(64), 2, None)
+        .gap_receipt
+        .estimated_branch_owner_bytes();
+    assert!(per_owner > 0);
+    let one = "1".repeat(64);
+    let two = "2".repeat(64);
+    // Deserialized units have no reservation; a grant for one owner cannot
+    // admit the second. Both the partially merged proof and its charge go.
+    let first = file_scoped_owner_unit(&template, &one);
+    let second = file_scoped_owner_unit(&template, &two);
+    let memory = ExecutionMemoryBudget::new(per_owner, None);
+    let merged = merge_unit_rows_in_scope(
+        &function_query(),
+        [first, second],
+        CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(memory.clone()),
+    );
+    assert!(merged.items.is_empty());
+    assert!(merged.gap_receipt.affected_branch_owners().is_none());
+    assert!(merged.gap_receipt.file_paths().is_some());
+    assert!(matches!(&merged.gap_receipt, GapReceipt::Gap(_)));
+    assert!(matches!(
+        merged.reuse,
+        ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
+    ));
+    assert_eq!(memory.local_live_bytes(), 0);
+    assert!(merged.owner_reservation.is_none());
+    drop(merged);
+    assert_eq!(memory.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#16204: shared unit reservations must not be stolen from another live owner")]
+fn merged_owner_receipt_copies_charge_when_input_is_shared() {
+    let (template, _) = branch_owner_receipt_unit();
+    let per_owner = empty_owner_unit(&template, &"1".repeat(64), 2, None)
+        .gap_receipt
+        .estimated_branch_owner_bytes();
+    let memory = ExecutionMemoryBudget::new(2 * per_owner, None);
+    let unit = empty_owner_unit(&template, &"1".repeat(64), 2, Some(&memory));
+    let retained_input = Arc::clone(unit.memory_reservation.as_ref().unwrap());
+    let merged = merge_unit_rows_in_scope(
+        &function_query(),
+        [unit],
+        CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(memory.clone()),
+    );
+    assert!(merged.gap_receipt.affected_branch_owners().is_some());
+    assert_eq!(memory.local_live_bytes(), 2 * per_owner);
+    drop(merged);
+    assert_eq!(memory.local_live_bytes(), per_owner);
+    drop(retained_input);
+    assert_eq!(memory.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#16204: widening a merged owner receipt kept its discarded memory charge")]
+fn merged_owner_receipt_widening_releases_its_charge() {
+    let (template, _) = branch_owner_receipt_unit();
+    let per_owner = empty_owner_unit(&template, &"1".repeat(64), 2, None)
+        .gap_receipt
+        .estimated_branch_owner_bytes();
+    let one = "1".repeat(64);
+    for exact_limit in [false, true] {
+        let memory = ExecutionMemoryBudget::new(per_owner, None);
+        let unit = empty_owner_unit(&template, &one, 2, Some(&memory));
+        let mut merged = merge_unit_rows_in_scope(
+            &function_query(),
+            [unit],
+            CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(memory.clone()),
+        );
+        assert_eq!(memory.local_live_bytes(), per_owner);
+        if exact_limit {
+            merged.apply_result_limit(0);
+            assert!(merged.truncated, "the exact boundary widens the result");
+        } else {
+            merged.mark_truncated();
+            assert!(merged.truncated);
+        }
+        assert!(merged.gap_receipt.affected_branch_owners().is_none());
+        assert_eq!(memory.local_live_bytes(), 0);
+        drop(merged);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+}
+
+#[test]
+#[hardwon(
+    "#15952: reused source operands must retain native undecided sites and their query charge"
+)]
+fn prepared_reachability_source_keeps_undecided_sites_charged() {
+    let source = "def take(wanted):\n    pass\ntake(1)\ndef run(target):\n    target(11, 22)\n";
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("sample.py", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let query = CodeQuery::from_source(
+        "(call-reachability :sources (language python (call)) :sinks (language python (call)))",
+    )
+    .unwrap();
+    let CodeQueryPlanSource::CallReachability(operator) = &query.plan.source else {
+        panic!("call reachability");
+    };
+    let source_query = CodeQuery {
+        plan: operator.sources.clone(),
+        limit: usize::MAX,
+        ..query.clone()
+    };
+    let limits = CodeQueryExecutionLimits::default();
+    let memory = ExecutionMemoryBudget::new(limits.max_pipeline_bytes, None);
+    // Selector rows cannot themselves be reachability sources. Exercise the
+    // reuse boundary with a real selector diagnostic attached to a valid source.
+    let selector = CodeQuery::from_source("(call-argument :formal-name \"wanted\" (call-bindings (call-shape (language python (call)))))").unwrap();
+    let selected = execute_code_query_detailed_eager_index_workspace_in_scope(
+        &workspace,
+        &flow,
+        &selector,
+        limits,
+        None,
+        CodeQueryExecutionScope::for_seed_files(&files, &files)
+            .with_execution_memory_budget(memory.clone()),
+    )
+    .result;
+    let diagnostic = selected
+        .diagnostics
+        .iter()
+        .map(semantic_diagnostic)
+        .find(|d| d.code == CodeQueryDiagnosticCode::CallBindingSelectorRejected)
+        .expect("selector produces witnessed diagnostic")
+        .clone();
+    drop(selected);
+    let mut product = execute_call_reachability_source(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &source_query,
+        limits,
+        None,
+        CodeQueryExecutionScope::for_seed_files(&files, &files)
+            .with_execution_memory_budget(memory.clone()),
+    );
+    product.result.diagnostics.push(diagnostic);
+    let mut operands = CallReachabilityOperands::default();
+    operands.insert_source(&operator.sources, product);
+    let prepared = std::sync::Arc::new(operands);
+    let reused = execute_code_query_unit(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        limits,
+        None,
+        CodeQueryExecutionScope::for_seed_files(&files, &files)
+            .with_execution_memory_budget(memory.clone())
+            .with_call_reachability_operands(prepared.clone()),
+    );
+    let evidence = reused
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == CodeQueryDiagnosticCode::CallBindingSelectorRejected)
+        .expect("reused source retains selector diagnostic")
+        .undecided_call_sites
+        .clone();
+    assert_eq!(evidence.sites().len(), 2, "{evidence:?}");
+    assert!(!evidence.lost_sites);
+    let call_start = source.find("target(11, 22)").unwrap();
+    assert!(evidence.sites().iter().all(|site| site.file == files[0]
+        && site.call_range == (call_start, call_start + "target(11, 22)".len())));
+    drop(reused);
+    drop(prepared);
+    assert!(
+        memory.local_live_bytes() > 0,
+        "cloned evidence retains its grant"
+    );
+    assert_eq!(evidence.sites().len(), 2);
+    drop(evidence);
+    assert_eq!(
+        memory.local_live_bytes(),
+        0,
+        "final evidence clone releases its grant"
+    );
+}
+
+fn java_shared_parse_project() -> BuiltInlineTestProject {
+    InlineTestProject::with_language(Language::Java)
+        .file("Target.java", "class Target { static void first() {} static void second() {} static void third() {} static void fourth() {} static void fifth() {} static void sixth() {} }\n")
+        .file("One.java", "class One { void run() { Target.first(); Target.second(); Target.third(); Target.fourth(); Target.fifth(); Target.sixth(); } }\n")
+        .file("Two.java", "class Two { void run() { Target.first(); Target.second(); Target.third(); Target.fourth(); Target.fifth(); Target.sixth(); } }\n")
+        .build()
+}
+
+#[test]
+fn java_callers_shared_parse_request_isolation() {
+    let project = java_shared_parse_project();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["java"],
+        "match": {"kind": "callable", "name": {"regex": "^(first|second|third)$"}},
+        "steps": [{"op": "enclosing_decl"}, {"op": "callers"}],
+        "limit": 100
+    }))
+    .unwrap();
+    let files = analyzer.analyzed_files();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let run = |query: &CodeQuery| {
+        execute_code_query_unit(
+            analyzer,
+            &flow,
+            Some(&workspace),
+            query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            CodeQueryExecutionScope::for_seed_files(&[project.file("Target.java")], &files),
+        )
+    };
+    let java = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+        brokk_bifrost_jvm_analysis::analyzer::java::JavaAnalyzer,
+    >(analyzer)
+    .unwrap();
+    let before = java.inner().shared_usage_parse_counts();
+    let ledger = std::sync::Arc::new(crate::analyzer::read_ledger::ReadLedger::new());
+    let first = {
+        let _scope = AnalyzerQueryScope::with_read_ledger(analyzer, ledger.clone());
+        run(&query)
+    };
+    let after = java.inner().shared_usage_parse_counts();
+    assert_eq!(first.completion, CodeQueryCompletion::Complete, "{first:?}");
+    assert!(!first.rows.is_empty(), "{first:?}");
+    assert_eq!(after.0 - before.0, 3, "each candidate file is parsed once");
+    assert!(
+        after.1 > before.1,
+        "overlapping declarations must hit the memo"
+    );
+    let mut baseline_rows = Vec::new();
+    for name in ["first", "second", "third"] {
+        let fresh = project.workspace_analyzer(AnalyzerConfig::default());
+        let singleton = CodeQuery::from_json(&json!({
+            "languages": ["java"],
+            "match": {"kind": "callable", "name": {"regex": format!("^{name}$")}},
+            "steps": [{"op": "enclosing_decl"}, {"op": "callers"}],
+            "limit": 100
+        }))
+        .unwrap();
+        let baseline_ledger = std::sync::Arc::new(crate::analyzer::read_ledger::ReadLedger::new());
+        let result = {
+            let _scope =
+                AnalyzerQueryScope::with_read_ledger(fresh.analyzer(), baseline_ledger.clone());
+            execute_code_query_unit(
+                fresh.analyzer(),
+                &flow,
+                Some(&fresh),
+                &singleton,
+                CodeQueryExecutionLimits::default(),
+                None,
+                CodeQueryExecutionScope::for_seed_files(&[project.file("Target.java")], &files),
+            )
+        };
+        assert_eq!(
+            result.completion,
+            CodeQueryCompletion::Complete,
+            "{result:?}"
+        );
+        assert_eq!(result.truncated, first.truncated);
+        assert_eq!(
+            format!("{:?}", result.diagnostics),
+            format!("{:?}", first.diagnostics)
+        );
+        assert!(baseline_ledger.keys().iter().any(|key| matches!(key,
+            crate::analyzer::ReadKey::File { rel_path, .. } if rel_path.as_ref() == "One.java"
+        )));
+        for row in result.rows {
+            if !baseline_rows
+                .iter()
+                .any(|existing: &UnitRow| existing.key == row.key)
+            {
+                baseline_rows.push(row);
+            }
+        }
+    }
+    assert_eq!(first.rows.len(), baseline_rows.len());
+    for row in &baseline_rows {
+        assert!(
+            first.rows.iter().any(|actual| actual.key == row.key),
+            "missing singleton row {row:?}"
+        );
+    }
+    assert!(ledger.keys().iter().any(|key| matches!(key,
+        crate::analyzer::ReadKey::File { rel_path, .. } if rel_path.as_ref() == "One.java"
+    )));
+
+    // Compare each native answer produced under one request with an isolated
+    // singleton. The later answers reuse the candidate-file parse.
+    let shared = project.workspace_analyzer(AnalyzerConfig::default());
+    let shared_analyzer = shared.analyzer();
+    let shared_ledger = std::sync::Arc::new(crate::analyzer::read_ledger::ReadLedger::new());
+    let shared_scope = AnalyzerQueryScope::with_read_ledger(shared_analyzer, shared_ledger.clone());
+    let declarations = shared_analyzer.declarations(&project.file("Target.java"));
+    let mut traversal = CallTraversalCache::default();
+    let mut budget = CodeQueryExecutionBudget::default();
+    for name in ["first", "second", "third"] {
+        let unit = declarations
+            .iter()
+            .find(|unit| unit.fq_name().to_string().ends_with(name))
+            .unwrap();
+        let answer = cached_call_relation(
+            shared_analyzer,
+            shared_scope.token(),
+            unit,
+            true,
+            &mut traversal,
+            &mut budget,
+            CodeQueryExecutionLimits::default(),
+            None,
+            &mut Vec::new(),
+            &mut None,
+        );
+        let fresh = project.workspace_analyzer(AnalyzerConfig::default());
+        let fresh_analyzer = fresh.analyzer();
+        let fresh_ledger = std::sync::Arc::new(crate::analyzer::read_ledger::ReadLedger::new());
+        let scope = AnalyzerQueryScope::with_read_ledger(fresh_analyzer, fresh_ledger.clone());
+        let fresh_declarations = fresh_analyzer.declarations(&project.file("Target.java"));
+        let fresh_unit = fresh_declarations
+            .iter()
+            .find(|unit| unit.fq_name().to_string().ends_with(name))
+            .unwrap();
+        let expected = cached_call_relation(
+            fresh_analyzer,
+            scope.token(),
+            fresh_unit,
+            true,
+            &mut CallTraversalCache::default(),
+            &mut CodeQueryExecutionBudget::default(),
+            CodeQueryExecutionLimits::default(),
+            None,
+            &mut Vec::new(),
+            &mut None,
+        );
+        assert_eq!(answer.sites, expected.sites);
+        assert_eq!(answer.truncated, expected.truncated);
+        assert_eq!(answer.diagnostics, expected.diagnostics);
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::call_relation_answer_digest;
+        assert_eq!(
+            call_relation_answer_digest(&answer),
+            call_relation_answer_digest(&expected)
+        );
+        let matching_keys: Vec<_> = fresh_ledger.keys().into_iter().filter(|key| {
+            matches!(key,
+                crate::analyzer::ReadKey::File { rel_path, .. } if rel_path.as_ref() == "One.java"
+            )
+        }).collect();
+        assert!(!matching_keys.is_empty(), "singleton must record One.java");
+        for key in matching_keys {
+            assert!(
+                shared_ledger.keys().contains(&key),
+                "missing source read {key:?}"
+            );
+        }
+    }
+    drop(shared_scope);
+
+    let other_query = CodeQuery::from_json(&json!({
+        "languages": ["java"],
+        "match": {"kind": "callable", "name": {"regex": "^(fourth|fifth|sixth)$"}},
+        "steps": [{"op": "enclosing_decl"}, {"op": "callers"}],
+        "limit": 100
+    }))
+    .unwrap();
+    let second = run(&other_query);
+    let end = java.inner().shared_usage_parse_counts();
+    assert_eq!(
+        second.completion,
+        CodeQueryCompletion::Complete,
+        "{second:?}"
+    );
+    assert_eq!(end.0 - after.0, 3, "a new request must fill again");
+    assert!(end.1 > after.1);
+
+    let changed_file = project.file("One.java");
+    changed_file.write("class One { void run() { Target.first(); Target.second(); Target.third(); Target.fourth(); Target.fifth(); Target.sixth(); } void added() { Target.second(); } }\n").unwrap();
+    let updated = shared.update(&std::iter::once(changed_file).collect());
+    let updated_files = updated.analyzer().analyzed_files();
+    let updated_result = execute_code_query_unit(
+        updated.analyzer(),
+        &flow,
+        Some(&updated),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::for_seed_files(&[project.file("Target.java")], &updated_files),
+    );
+    assert_eq!(updated_result.completion, CodeQueryCompletion::Complete);
+    assert!(
+        updated_result.rows.len() > first.rows.len(),
+        "new caller must appear: {updated_result:?}"
+    );
+}
+
+#[test]
+fn java_callers_shared_parse_cancellation_retry() {
+    let project = java_shared_parse_project();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let declarations = analyzer.declarations(&project.file("Target.java"));
+    let first = declarations
+        .iter()
+        .find(|unit| unit.fq_name().to_string().ends_with("first"))
+        .unwrap();
+    let second = declarations
+        .iter()
+        .find(|unit| unit.fq_name().to_string().ends_with("second"))
+        .unwrap();
+    let scope = AnalyzerQueryScope::with_read_ledger(
+        analyzer,
+        std::sync::Arc::new(crate::analyzer::read_ledger::ReadLedger::new()),
+    );
+    let mut traversal = CallTraversalCache::default();
+    let mut budget = CodeQueryExecutionBudget::default();
+    let run = |unit: &_,
+               traversal: &mut CallTraversalCache,
+               budget: &mut CodeQueryExecutionBudget,
+               token: Option<&CancellationToken>| {
+        cached_call_relation(
+            analyzer,
+            scope.token(),
+            unit,
+            true,
+            traversal,
+            budget,
+            CodeQueryExecutionLimits::default(),
+            token,
+            &mut Vec::new(),
+            &mut None,
+        )
+    };
+    let initial = run(first, &mut traversal, &mut budget, None);
+    assert!(!initial.cancelled && !initial.sites.is_empty());
+    let token = CancellationToken::new();
+    token.cancel();
+    let stopped = run(second, &mut traversal, &mut budget, Some(&token));
+    assert!(stopped.cancelled, "{stopped:?}");
+    drop(scope);
+    let retry_scope = AnalyzerQueryScope::with_read_ledger(
+        analyzer,
+        std::sync::Arc::new(crate::analyzer::read_ledger::ReadLedger::new()),
+    );
+    let retry = cached_call_relation(
+        analyzer,
+        retry_scope.token(),
+        second,
+        true,
+        &mut CallTraversalCache::default(),
+        &mut CodeQueryExecutionBudget::default(),
+        CodeQueryExecutionLimits::default(),
+        Some(&CancellationToken::new()),
+        &mut Vec::new(),
+        &mut None,
+    );
+    assert!(!retry.cancelled && !retry.truncated);
+    drop(retry_scope);
+    let expected_scope = AnalyzerQueryScope::with_read_ledger(
+        analyzer,
+        std::sync::Arc::new(crate::analyzer::read_ledger::ReadLedger::new()),
+    );
+    let expected = cached_call_relation(
+        analyzer,
+        expected_scope.token(),
+        second,
+        true,
+        &mut CallTraversalCache::default(),
+        &mut CodeQueryExecutionBudget::default(),
+        CodeQueryExecutionLimits::default(),
+        None,
+        &mut Vec::new(),
+        &mut None,
+    );
+    assert_eq!(retry.sites, expected.sites);
+    assert_eq!(retry.diagnostics, expected.diagnostics);
+    assert_eq!(retry.truncated, expected.truncated);
+}
+
+fn assert_e1a_stage_refuses(workspace: &WorkspaceAnalyzer, query: &CodeQuery, stage: &'static str) {
+    let cap = CodeQueryExecutionLimits::default().max_pipeline_bytes;
+    let memory = ExecutionMemoryBudget::new(cap, None);
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    crate::structural::search::pipeline::set_e1a_pressure_stage(Some(stage));
+    let unit = execute_code_query_unit_only_in_scope(
+        workspace.analyzer(),
+        SemanticFlowResources::from_workspace_state(&flow),
+        Some(workspace),
+        query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace()
+            .with_execution_memory_budget(Arc::clone(&memory)),
+    );
+    crate::structural::search::pipeline::set_e1a_pressure_stage(None);
+    assert!(
+        unit.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted
+                && diagnostic
+                    .exhausted_roots
+                    .iter()
+                    .any(|root| root.stage.as_deref() == Some(stage))
+        }),
+        "{stage}: {:?}",
+        unit.diagnostics
+    );
+    assert!(unit.rows.is_empty());
+    assert!(unit.truncated);
+    assert_ne!(unit.completion, CodeQueryCompletion::Complete);
+    assert!(matches!(unit.reuse, ReuseVerdict::ExecutionDependent(_)));
+    drop(unit);
+    assert_eq!(memory.local_live_bytes(), 0);
+}
+
+#[test]
+fn call_bindings_selection_memory_refusal_is_incomplete_and_released() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname='binding_memory'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "src/lib.rs",
+            "fn target(x: i32) -> i32 { x }\nfn caller() { target(1); }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "match": {"kind": "call", "name": "target"},
+        "steps": [{"op": "call_shape"}, {"op": "call_bindings"}],
+        "limit": 100
+    }))
+    .unwrap();
+    assert_e1a_stage_refuses(&workspace, &query, "call_bindings_selection");
+}
+
+#[test]
+fn procedure_order_memory_refusal_is_incomplete_and_released() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("main.py", "def run():\n    marker()\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "match": {"kind": "call", "name": "marker"},
+        "steps": [{"op": "procedure_of"}]
+    }))
+    .unwrap();
+    assert_e1a_stage_refuses(&workspace, &query, "pipeline_input_order");
+}
+
+#[test]
+fn predicate_sites_memory_refusal_is_incomplete_and_released() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("formatting.py", "message = get_template().format()\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(
+        "(filter :where ((relation eq str_format_mixed_fields) (outcome eq issue)) (python-format-issues (language python (call))))",
+    ).unwrap();
+    assert_e1a_stage_refuses(&workspace, &query, "pipeline_predicate_sites");
+}
+
+#[test]
+#[hardwon("#9440: output-order refusal left an artifact window open")]
+fn output_order_refusal_closes_artifact_window() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("main.py", "def run():\n    marker()\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "match": {"kind": "call", "name": "marker"},
+        "steps": [{"op": "procedure_of"}]
+    }))
+    .unwrap();
+    assert_e1a_stage_refuses(&workspace, &query, "pipeline_output_order");
+    assert_eq!(
+        crate::structural::search::pipeline::take_e1a_window_cleanup(),
+        (true, true)
+    );
+}
+
+#[test]
+#[hardwon(
+    "#17741: Ruby attached blocks lost callback provenance when removed from positional arguments"
+)]
+fn ruby_literal_block_callback_provenance() {
+    let source = "def root(items)\n  items.each { |i| sink(i) }\n  (-> { sink(1) }).call\nend\n";
+    let project = InlineTestProject::with_language(Language::Ruby)
+        .file("app.rb", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let file = project.file("app.rb");
+    let facts = analyzer
+        .structural_fact_providers()
+        .into_iter()
+        .find(|provider| provider.structural_language() == Language::Ruby)
+        .and_then(|provider| provider.structural_facts(&file))
+        .expect("Ruby structural facts");
+    let closures: Vec<_> = facts
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.kind == NormalizedKind::Lambda)
+        .map(|(index, _)| {
+            relations::closure_provenance(&facts, u32::try_from(index).unwrap()).callback
+        })
+        .collect();
+    assert_eq!(closures, [true, false]);
+}
+
+#[test]
+fn identical_captures_group_scratch_refusal_is_incomplete_and_released() {
+    let project = InlineTestProject::with_language(Language::CSharp)
+        .file("Cases.cs", "class C { int F(int a) { int? x = M(a) ?? M(a); return a; } int? M(int a) { return a; } }")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "match": {"kind": "binary_expression", "operator": {"text": {"regex": "^\\?\\?$"}},
+            "left": {"each": {"kind": "identifier", "capture": "left"}},
+            "right": {"each": {"kind": "identifier", "capture": "right"}}},
+        "steps": [{"op": "identical_captures", "left": "left", "right": "right"}]
+    }))
+    .unwrap();
+    for stage in [
+        "identical_captures_scratch",
+        "identical_captures_groups",
+        "identical_captures_group_indices",
+        "identical_captures_decisions",
+        "identical_captures_filtered_indices",
+    ] {
+        let memory = ExecutionMemoryBudget::new(
+            CodeQueryExecutionLimits::default().max_pipeline_bytes,
+            None,
+        );
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        super::super::pipeline::set_e1a_pressure_stage(Some(stage));
+        let unit = execute_code_query_unit_only_in_scope(
+            workspace.analyzer(),
+            SemanticFlowResources::from_workspace_state(&flow),
+            Some(&workspace),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(memory.clone()),
+        );
+        super::super::pipeline::set_e1a_pressure_stage(None);
+        assert!(
+            unit.diagnostics.iter().any(|d| d.code
+                == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted
+                && d.exhausted_roots
+                    .iter()
+                    .any(|r| r.stage.as_deref() == Some("identical_captures_scratch"))),
+            "{stage}: {:?}",
+            unit.diagnostics
+        );
+        assert!(unit.rows.is_empty() && unit.truncated);
+        assert_ne!(unit.completion, CodeQueryCompletion::Complete);
+        assert!(matches!(unit.reuse, ReuseVerdict::ExecutionDependent(_)));
+        drop(unit);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
+}
+
+#[test]
+fn unit_merge_raw_rows_refusal_is_incomplete_and_released() {
+    let project = eight_file_project();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = function_query();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let mut unit = execute_code_query_unit_only_in_scope(
+        workspace.analyzer(),
+        SemanticFlowResources::from_workspace_state(&flow),
+        Some(&workspace),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    assert!(!unit.rows.is_empty());
+    unit.memory_reservation = None;
+    let memory =
+        ExecutionMemoryBudget::new(CodeQueryExecutionLimits::default().max_pipeline_bytes, None);
+    super::super::pipeline::set_e1a_pressure_stage(Some("unit_merge_raw_rows"));
+    let merged = merge_unit_rows_in_scope(
+        &query,
+        [unit],
+        CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(memory.clone()),
+    );
+    super::super::pipeline::set_e1a_pressure_stage(None);
+    assert!(merged.diagnostics.iter().any(|d| {
+        d.code == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted
+            && d.exhausted_roots
+                .iter()
+                .any(|r| r.stage.as_deref() == Some("unit_merge_raw_rows"))
+    }));
+    assert!(merged.items.is_empty());
+    assert!(merged.truncated);
+    assert!(matches!(merged.reuse, ReuseVerdict::ExecutionDependent(_)));
+    drop(merged);
+    assert_eq!(memory.local_live_bytes(), 0);
+}
+
+#[test]
+fn prepared_filter_decisions_refusal_is_incomplete_and_released() {
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file(
+            "app.ts",
+            "function target(value: number) {}\nfunction run() { target(42); }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp("(filter :where ((site.value is-not-null)) (call-arguments (call-argument-groups (call-shape (call :callee (name \"target\"))))))").unwrap();
+    assert_e1a_stage_refuses(&workspace, &query, "pipeline_filter_decisions");
+}
+
+#[test]
+#[hardwon("#9440: duplicate unit rows released the live raw drain backing charge")]
+fn unit_merge_keeps_raw_backing_charged_through_duplicate_drain() {
+    let project = eight_file_project();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = function_query();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let mut unit = execute_code_query_unit_only_in_scope(
+        workspace.analyzer(),
+        SemanticFlowResources::from_workspace_state(&flow),
+        Some(&workspace),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    let rows = unit.rows.len();
+    assert!(rows > 0);
+    unit.memory_reservation = None;
+    let other = unit.clone();
+    let memory =
+        ExecutionMemoryBudget::new(CodeQueryExecutionLimits::default().max_pipeline_bytes, None);
+    let merged = merge_unit_rows_in_scope(
+        &query,
+        [unit, other],
+        CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(memory.clone()),
+    );
+    assert!(!merged.truncated, "{:?}", merged.diagnostics);
+    assert_eq!(merged.items.len(), rows);
+    let (capacity_bytes, min_charge, min_live, visited) =
+        super::super::units::take_raw_drain_observation().expect("drain ran");
+    assert_eq!(visited, rows * 2);
+    assert!(capacity_bytes > 0 && min_charge >= capacity_bytes && min_live >= capacity_bytes);
+    drop(merged);
+    assert_eq!(memory.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#9440: optional branch-owner evidence blocked mandatory merge vector admission")]
+fn unit_merge_reclaims_owners_for_vector_admission() {
+    let (template, _) = branch_owner_receipt_unit();
+    assert!(!template.rows.is_empty());
+    let mut query = CodeQuery::from_sexp(
+        "(filter :where ((verdict eq proven)) (branch-relations :relation [identical-bodies] (language javascript (if))))",
+    ).unwrap();
+    query.limit = 100;
+    let owners: Vec<_> = (0..64).map(|index| format!("{index:064x}")).collect();
+    for stage in ["unit_merge_source_retry", "unit_merge_raw_rows"] {
+        let mut wire = serde_json::to_value(&template).unwrap();
+        encoded_owner_causes(&mut wire)["branch_owners"] =
+            json!({"limit": query.limit, "owners": owners});
+        let unit: UnitExecutionResult = serde_json::from_value(wire).unwrap();
+        let rows = unit.rows.len();
+        let owner_bytes = unit.gap_receipt.estimated_branch_owner_bytes();
+        let row_bytes = std::mem::size_of_val(&unit.rows[0]);
+        assert!(owner_bytes >= unit.rows.capacity().max(4) * row_bytes);
+        assert!(unit.gap_receipt.affected_branch_owners().is_some());
+        let memory = ExecutionMemoryBudget::new(16 * 1024 * 1024, None);
+        super::super::pipeline::set_e1a_pressure_stage(Some(stage));
+        let merged = merge_unit_rows_in_scope(
+            &query,
+            [unit],
+            CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(memory.clone()),
+        );
+        super::super::pipeline::set_e1a_pressure_stage(None);
+        assert_eq!(
+            merged.items.len(),
+            rows,
+            "{stage}: {:?}",
+            merged.diagnostics
+        );
+        assert!(!merged.truncated, "{stage}: {:?}", merged.diagnostics);
+        assert!(
+            merged.gap_receipt.affected_branch_owners().is_none(),
+            "{stage}"
+        );
+        assert!(matches!(merged.reuse, ReuseVerdict::ExecutionDependent(_)));
+        assert!(
+            !merged.diagnostics.iter().any(is_pipeline_byte_refusal),
+            "{stage}: {:?}",
+            merged.diagnostics
+        );
+        drop(merged);
+        assert_eq!(memory.local_live_bytes(), 0);
+    }
 }

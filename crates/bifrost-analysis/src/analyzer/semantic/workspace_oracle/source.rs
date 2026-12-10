@@ -47,9 +47,27 @@ pub struct PreparedSourceDispatchSession<'a> {
     scalar_definitions:
         Option<crate::analyzer::usages::get_definition::ScalarCallTargetSession<'a>>,
     calls: Option<PreparedWorkspaceDispatchSession<'a>>,
+    cpp_batch_loss: Option<crate::analyzer::usages::call_relations::CppDispatchBatchLoss>,
+    /// The next dispatch retains its callee-token answer for a consumer of the
+    /// static proof. One-shot: each demand states whether it needs the
+    /// carrier, so unrelated operators on the same file window never pay for
+    /// it or drop a deferred receipt.
+    capture_callee_binding: bool,
 }
 
 impl<'a> PreparedSourceDispatchSession<'a> {
+    /// Track discarded automatic batches for this request's retention owner.
+    #[doc(hidden)]
+    pub fn track_cpp_batch_loss(
+        &mut self,
+        loss: crate::analyzer::usages::call_relations::CppDispatchBatchLoss,
+    ) {
+        if let Some(calls) = &mut self.calls {
+            calls.track_cpp_batch_loss(loss.clone());
+        }
+        self.cpp_batch_loss = Some(loss);
+    }
+
     /// Initialize this file window's scalar definition session. The
     /// resolver itself remains unopened until an uncached callee is demanded.
     #[doc(hidden)]
@@ -71,6 +89,13 @@ impl<'a> PreparedSourceDispatchSession<'a> {
     #[doc(hidden)]
     pub fn release_definition_operation(&mut self) {
         self.scalar_definitions = None;
+    }
+
+    /// Have the next dispatch retain the exact callee-token answer and its
+    /// lookup receipt beside its `DispatchResult`.
+    #[doc(hidden)]
+    pub fn capture_callee_binding(&mut self) {
+        self.capture_callee_binding = true;
     }
 
     /// Let a dependent read borrow the selected definition operation.
@@ -106,6 +131,14 @@ impl<'a> PreparedSourceDispatchSession<'a> {
     pub fn discard_optional_special_memos(&mut self) {
         if let Some(calls) = self.calls.as_mut() {
             calls.discard_optional_special_memos();
+        }
+    }
+
+    /// Release optional accelerators while keeping the paid syntax resident.
+    #[doc(hidden)]
+    pub fn discard_optional_retention(&mut self) {
+        if let Some(calls) = self.calls.as_mut() {
+            calls.discard_optional_retention();
         }
     }
 
@@ -218,6 +251,7 @@ impl<'a> PreparedSourceDispatchSession<'a> {
         range: Range,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<SourceDispatchResult>, SemanticProviderError> {
+        let capture_callee_binding = std::mem::take(&mut self.capture_callee_binding);
         if !request.cancellation.is_cancelled() {
             match &self.budget_scope {
                 Some(scope) if !request.budget.shares_scope_with(scope) => {
@@ -337,10 +371,22 @@ impl<'a> PreparedSourceDispatchSession<'a> {
                 .as_ref()
                 .is_some_and(|session| Arc::ptr_eq(&session.artifact, call.procedure().artifact()))
             {
-                self.calls = Some(
+                let artifact = Arc::clone(call.procedure().artifact());
+                let mut calls = if self
+                    .calls
+                    .as_ref()
+                    .is_some_and(PreparedWorkspaceDispatchSession::is_for_one_call)
+                {
                     self.oracle
-                        .prepare_call_dispatch_session(Arc::clone(call.procedure().artifact())),
-                );
+                        .prepare_call_dispatch_session_for_one_call(artifact)
+                } else {
+                    self.oracle
+                        .prepare_call_dispatch_session_retained_across_calls(artifact)
+                };
+                if let Some(loss) = &self.cpp_batch_loss {
+                    calls.track_cpp_batch_loss(loss.clone());
+                }
+                self.calls = Some(calls);
             }
             let outcome = self
                 .calls
@@ -349,17 +395,29 @@ impl<'a> PreparedSourceDispatchSession<'a> {
                 .resolve_call_with_definition_session(
                     &call,
                     request,
-                    self.scalar_definitions.as_mut(),
+                    self.scalar_definitions.as_mut().map(|session| session as &mut dyn crate::analyzer::usages::get_definition::DefinitionDispatchSession),
+                    None,
+                    capture_callee_binding,
                 )?;
             work = work.conservative_add(outcome.work());
             quality.absorb(SourceOutcomeQuality::from_outcome(&outcome));
+            let callee_binding = self
+                .calls
+                .as_mut()
+                .and_then(|session| session.callee_binding.as_mut())
+                .and_then(|capture| capture.binding.take());
             if let Some(result) = outcome.available_value() {
                 all_results_exhaustive &= result.coverage().is_exhaustive();
                 any_result_truncated |= result.coverage().is_truncated();
+                let dispatch = result.clone();
                 observations.push(SourceDispatchObservation {
                     call,
                     quality: SourceOutcomeQuality::from_outcome(&outcome),
-                    dispatch: result.clone(),
+                    dispatch,
+                    callee_binding:
+                        crate::analyzer::semantic::oracle::dispatch::DispatchCalleeBinding(
+                            callee_binding,
+                        ),
                 });
             } else {
                 all_results_exhaustive = false;
@@ -400,10 +458,13 @@ impl<'a> WorkspaceSemanticOracle<'a> {
         materialized: SemanticOutcome<Arc<SemanticArtifact>>,
     ) -> PreparedSourceDispatchSession<'a> {
         let pending_materialization_work = materialized.work();
-        let calls = materialized
-            .available_value()
-            .cloned()
-            .map(|artifact| self.prepare_call_dispatch_session(artifact));
+        let cpp_batch_loss =
+            crate::analyzer::usages::call_relations::CppDispatchBatchLoss::default();
+        let calls = materialized.available_value().cloned().map(|artifact| {
+            let mut calls = self.prepare_call_dispatch_session_retained_across_calls(artifact);
+            calls.track_cpp_batch_loss(cpp_batch_loss.clone());
+            calls
+        });
         PreparedSourceDispatchSession {
             oracle: self.clone(),
             materialized,
@@ -411,6 +472,8 @@ impl<'a> WorkspaceSemanticOracle<'a> {
             budget_scope: None,
             scalar_definitions: None,
             calls,
+            cpp_batch_loss: Some(cpp_batch_loss),
+            capture_callee_binding: false,
         }
     }
 
@@ -1052,8 +1115,11 @@ impl<'a> WorkspaceSemanticOracle<'a> {
         range: Range,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<SourceDispatchResult>, SemanticProviderError> {
-        self.prepare_source_dispatch_session_in_artifact(materialized)
-            .resolve_at_source_recorded(range, request)
+        let mut session = self.prepare_source_dispatch_session_in_artifact(materialized);
+        if let Some(calls) = &mut session.calls {
+            calls.disable_automatic_cpp_prefetch();
+        }
+        session.resolve_at_source_recorded(range, request)
     }
 }
 
@@ -1089,6 +1155,7 @@ pub fn one_call_dispatch_answer_digest(
                 call: call.clone(),
                 quality,
                 dispatch: dispatch.clone(),
+                callee_binding: Default::default(),
             }]),
             coverage,
         }),
@@ -1144,13 +1211,66 @@ pub(crate) fn procedure_dispatch_observation_digest(dispatch: &DispatchResult) -
         .iter()
         .map(procedure_dispatch_boundary_digest)
         .collect::<Vec<_>>();
-    procedure_dispatch_components_digest(
+    let mut family_premises = dispatch_family_premises_digest(dispatch.family());
+    if dispatch.family_excludes_sam_implementation() {
+        // The premise decides whether the capture seam may prove a one-arm
+        // family's sole target; bind it so a changed premise cannot replay an
+        // older answer.
+        let mut premise = LengthDelimitedDigest::new(
+            b"bifrost-read-ledger:dispatch-family-excludes-sam-implementation:v1",
+        );
+        premise.push(family_premises.as_bytes());
+        premise.push(b"sam-implementation-excluded");
+        family_premises = premise.finish();
+    }
+    let components = procedure_dispatch_components_digest(
         dispatch.coverage(),
         dispatch.complete_receiver_hint_refinable(),
-        dispatch_family_premises_digest(dispatch.family()),
+        family_premises,
         &mut candidates,
         &mut boundaries,
+    );
+    // The declared receiver is read from the selected member's declaration,
+    // which can sit in a file no candidate names (a trait item with open
+    // implementors). Folding it in makes an edit to the declaration change
+    // this answer. Absent, the digest is the components digest unchanged.
+    receiver_evidence_digest(
+        components,
+        dispatch.declared_receiver(),
+        dispatch.external_receiver_passing_record(),
     )
+}
+
+fn receiver_evidence_digest(
+    components: StableDigest,
+    declared: Option<crate::analyzer::semantic::DeclaredReceiver>,
+    external_record: Option<&crate::analyzer::semantic::ReceiverOnlyRecord>,
+) -> StableDigest {
+    if declared.is_none() && external_record.is_none() {
+        return components;
+    }
+    let mut digest =
+        LengthDelimitedDigest::new(b"bifrost-read-ledger:procedure-dispatch-declared-receiver:v1");
+    digest.push(components.as_bytes());
+    if let Some(declared) = declared {
+        digest.push(&[match declared.mode {
+            crate::analyzer::semantic::ReceiverPassingMode::Shared => 0,
+            crate::analyzer::semantic::ReceiverPassingMode::Mutable => 1,
+            crate::analyzer::semantic::ReceiverPassingMode::Owned => 2,
+        }]);
+        digest.push(&[declared.deref_steps]);
+    }
+    if let Some(record) = external_record {
+        digest.push(b"external-receiver-record");
+        digest.push(record.pack_digest.as_bytes());
+        digest.push(record.record_id.as_bytes());
+        digest.push(&[match record.mode {
+            crate::analyzer::semantic::ReceiverPassingMode::Shared => 0,
+            crate::analyzer::semantic::ReceiverPassingMode::Mutable => 1,
+            crate::analyzer::semantic::ReceiverPassingMode::Owned => 2,
+        }]);
+    }
+    digest.finish()
 }
 
 pub(in crate::analyzer::semantic) fn dispatch_family_membership_digest(
@@ -1262,7 +1382,7 @@ pub(in crate::analyzer::semantic) fn dispatch_family_premises_digest(
 #[doc(hidden)]
 pub fn procedure_dispatch_boundary_digest(boundary: &DispatchBoundary) -> StableDigest {
     let mut digest =
-        LengthDelimitedDigest::new(b"bifrost-read-ledger:procedure-dispatch-boundary:v2");
+        LengthDelimitedDigest::new(b"bifrost-read-ledger:procedure-dispatch-boundary:v3");
     digest.push(boundary.kind.label().as_bytes());
     match &boundary.kind {
         DispatchBoundaryKind::External(target) => {
@@ -1341,6 +1461,12 @@ pub fn procedure_dispatch_boundary_digest(boundary: &DispatchBoundary) -> Stable
             digest.push(&[u8::from(target.has_receiver())]);
             digest.push(&[u8::from(target.has_resolver_owned_call_shape())]);
             digest.push(&[u8::from(target.is_target_identity_only())]);
+            if target.language().language() == Language::Rust {
+                digest.push(&[u8::from(matches!(
+                    target.rust_member_applicability(),
+                    brokk_bifrost_resolution_api::active_models::RustExternalMemberApplicability::Applies
+                ))]);
+            }
             digest.push(&[u8::from(target.implicit_receiver)]);
             push_optional_bytes(
                 &mut digest,
@@ -1348,6 +1474,47 @@ pub fn procedure_dispatch_boundary_digest(boundary: &DispatchBoundary) -> Stable
             );
         }
         None => digest.push(b"no-unmaterialized-external-target"),
+    }
+    match boundary.executed_external_target() {
+        Some(target) => {
+            digest.push(b"executed-external-target");
+            digest.push(target.closed_call_applicability_identity().as_bytes());
+            if let Some(evidence) = target.selected_jdk_artifact() {
+                digest.push(b"selected-jdk");
+                evidence.push_call_applicability_identity(&mut digest);
+            } else {
+                digest.push(b"no-selected-jdk");
+            }
+            if let Some(descriptor) = &target.selected_external_descriptor {
+                push_optional_bytes(
+                    &mut digest,
+                    descriptor
+                        .hidden_owner_record_id
+                        .as_deref()
+                        .map(str::as_bytes),
+                );
+                if let Some(lookup) = &descriptor.hidden_visible_lookup {
+                    digest.push(b"hidden-visible-lookup");
+                    digest.push(lookup.receiver_owner.as_bytes());
+                    digest.push(lookup.receiver_record_id.as_bytes());
+                    digest.push(lookup.receiver_pack_digest.as_bytes());
+                    digest.push(lookup.member.as_bytes());
+                    digest.push(&lookup.parameter_count.to_le_bytes());
+                } else {
+                    digest.push(b"no-hidden-visible-lookup");
+                }
+            }
+            if let Some(bindings) = &target.type_argument_bindings {
+                digest.push(b"owner-bindings");
+                for (name, term) in bindings {
+                    digest.push(name.as_bytes());
+                    digest.push(&serde_json::to_vec(term).expect("type references serialize"));
+                }
+            } else {
+                digest.push(b"no-owner-bindings");
+            }
+        }
+        None => digest.push(b"no-executed-external-target"),
     }
     // The call-scoped routing key is not answer content (it contains the
     // caller's artifact revision). The ordered selected summaries are: they
@@ -1370,6 +1537,10 @@ pub fn procedure_dispatch_boundary_digest(boundary: &DispatchBoundary) -> Stable
     }
     push_proof_status(&mut digest, &boundary.proof);
     push_evidence_completeness(&mut digest, &boundary.completeness);
+    push_optional_bytes(
+        &mut digest,
+        boundary.partial_cause.map(|cause| cause.label().as_bytes()),
+    );
     digest.finish()
 }
 
@@ -1385,6 +1556,8 @@ pub struct SourceDispatchObservation {
     pub quality: SourceOutcomeQuality,
     #[doc(hidden)]
     pub dispatch: DispatchResult,
+    #[doc(hidden)]
+    pub callee_binding: crate::analyzer::semantic::oracle::dispatch::DispatchCalleeBinding,
 }
 
 impl SourceDispatchObservation {
@@ -1394,6 +1567,13 @@ impl SourceDispatchObservation {
 
     pub const fn dispatch(&self) -> &DispatchResult {
         &self.dispatch
+    }
+
+    /// Mutable dispatch answer, for the producer-side publication stamp that
+    /// must be recorded before the carrier is consumed.
+    #[doc(hidden)]
+    pub fn dispatch_mut(&mut self) -> &mut DispatchResult {
+        &mut self.dispatch
     }
 }
 
@@ -1410,6 +1590,11 @@ impl SourceDispatchResult {
     /// Exact call-site dispatch answers retained for the source range.
     pub fn observations(&self) -> &[SourceDispatchObservation] {
         &self.observations
+    }
+
+    #[doc(hidden)]
+    pub fn observations_mut(&mut self) -> &mut [SourceDispatchObservation] {
+        &mut self.observations
     }
 
     /// Coverage across both the located call sites and their target sets.
@@ -1443,6 +1628,28 @@ mod tests {
     use brokk_bifrost_analysis::analyzer::semantic::ids::StableDigest;
 
     use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::source::procedure_dispatch_components_digest;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16061: two modeled records can declare the same receiver form"
+    )]
+    fn receiver_evidence_digest_distinguishes_same_mode_records() {
+        use super::receiver_evidence_digest;
+        use crate::analyzer::semantic::{ReceiverOnlyRecord, ReceiverPassingMode};
+        let base = StableDigest::sha256(b"components");
+        let record = ReceiverOnlyRecord {
+            pack_digest: "pack-a".into(),
+            record_id: "member-a".into(),
+            mode: ReceiverPassingMode::Shared,
+        };
+        let digest = receiver_evidence_digest(base, None, Some(&record));
+        let mut other = record.clone();
+        other.record_id = "member-b".into();
+        assert_ne!(digest, receiver_evidence_digest(base, None, Some(&other)));
+        other = record;
+        other.pack_digest = "pack-b".into();
+        assert_ne!(digest, receiver_evidence_digest(base, None, Some(&other)));
+    }
 
     #[test]
     fn procedure_dispatch_is_order_independent_and_rotates_published_premises() {

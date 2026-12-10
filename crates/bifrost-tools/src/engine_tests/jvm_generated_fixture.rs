@@ -11,16 +11,16 @@ use brokk_bifrost_analysis::analyzer::resolution::{
     BindingNodeId, CandidatePathIdentity, PartialPath, SemanticId,
 };
 
-use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountRecord;
+use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountRecord;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_stage::lexical_readers;
+use brokk_bifrost_store::analyzer::store::resolution_stage::lexical_readers;
 use rusqlite::Connection;
 
 use brokk_bifrost_analysis::analyzer::resolution::local_identity::{
     ResolutionLookupSemanticRecipe, SelectedResolutionMountOrdinal,
 };
 
-use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory;
+use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionMountInventory;
 
 use brokk_bifrost_core::analyzer::resolution_facts::{ResolutionNamespace, ResolutionScopeId};
 use brokk_bifrost_core::analyzer::rust_facts::{
@@ -78,7 +78,7 @@ pub fn snapshot(connection: &Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>
 // the allocation ceiling is derived metadata, not part of that behavior.
 #[doc(hidden)]
 pub fn assert_path_body(actual: &PartialPath, expected: &PartialPath) {
-    brokk_bifrost_analysis::analyzer::store::resolution_stage::assert_partial_path_bodies_equal(
+    brokk_bifrost_store::analyzer::store::resolution_stage::assert_partial_path_bodies_equal(
         actual, expected,
     );
 }

@@ -245,27 +245,20 @@ impl MemoCompletionReceipt {
         heap.total()
     }
 
-    fn capture_partial_flows<'request, E>(
+    fn capture_partial_flows<'request, E, V>(
         _owner: QueryMemoOwner,
         analyzer: &dyn IAnalyzer,
         request: &mut crate::analyzer::semantic::SemanticRequest<'request>,
-        build: impl FnOnce(
-            &mut crate::analyzer::semantic::SemanticRequest<'request>,
-        ) -> Result<
-            std::sync::Arc<crate::analyzer::semantic::partial_flow::ProcedurePartialFlows>,
-            E,
-        >,
-    ) -> (
-        Result<std::sync::Arc<crate::analyzer::semantic::partial_flow::ProcedurePartialFlows>, E>,
-        Self,
-    ) {
+        build: impl FnOnce(&mut crate::analyzer::semantic::SemanticRequest<'request>) -> Result<V, E>,
+        flow_of: impl Fn(&V) -> &crate::analyzer::semantic::partial_flow::ProcedurePartialFlows,
+    ) -> (Result<V, E>, Self) {
         let (value, mut receipt) =
             Self::capture_for_owner(Some(_owner), analyzer, || build(request));
         use crate::analyzer::semantic::partial_flow::PartialFlowOutcome;
         receipt.operational |= request.stop_observed()
             || value.as_ref().is_ok_and(|flows| {
                 matches!(
-                    flows.outcome,
+                    flow_of(flows).outcome,
                     PartialFlowOutcome::ExceededBudget
                         | PartialFlowOutcome::Truncated
                         | PartialFlowOutcome::Error
@@ -311,7 +304,8 @@ fn complete_request_local_memo_entry<V>(entry: CompletedValueEntry<V>) -> Comple
     // A query-owned memo may reuse a value whose proof refused product reuse:
     // every hit replays that refusal, so no consumer can retain the value as a
     // product. An execution dependence or store failure still describes this
-    // run and must not be memoized.
+    // run and must not be memoized. This deliberately rejects configured-cap
+    // dependence too, so the broader Run retention predicate is not equivalent.
     let execution_dependent = entry.bound_to_execution();
     let (mut value, reads) = entry.into_parts();
     value.receipt.operational |= execution_dependent;
@@ -386,6 +380,37 @@ where
             Key = crate::analyzer::ReadKey,
         >,
 {
+    try_capture_partial_flow_product_memo_entry(
+        owner,
+        analyzer,
+        capture,
+        request,
+        build,
+        |flows| flows.as_ref(),
+        weight,
+        discard,
+    )
+}
+
+/// The same partial-flow completion admission with query-only metadata
+/// retained atomically alongside the flow product.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)] // The memo admission inputs plus the product's flow projection.
+pub fn try_capture_partial_flow_product_memo_entry<'request, A, E, V>(
+    owner: QueryMemoOwner,
+    analyzer: &dyn IAnalyzer,
+    capture: &brokk_bifrost_core::analyzer::memo_attribution::MemoReadCapture<'_, A>,
+    request: &mut crate::analyzer::semantic::SemanticRequest<'request>,
+    build: impl FnOnce(&mut crate::analyzer::semantic::SemanticRequest<'request>) -> Result<V, E>,
+    flow_of: impl Fn(&V) -> &crate::analyzer::semantic::partial_flow::ProcedurePartialFlows,
+    weight: impl FnOnce(&V) -> usize,
+    discard: impl FnOnce(),
+) -> Result<MemoValueAdmission<V>, E>
+where
+    A: brokk_bifrost_core::analyzer::memo_attribution::MemoAttribution<
+            Key = crate::analyzer::ReadKey,
+        >,
+{
     // Register rollback before a producer can mutate its request-local inputs.
     struct DiscardRejectedFill<F: FnOnce()>(Option<F>);
     impl<F: FnOnce()> Drop for DiscardRejectedFill<F> {
@@ -399,7 +424,7 @@ where
     let mut value_bytes = 0;
     let entry = capture.try_build_weighted(|| {
         let (value, receipt) =
-            MemoCompletionReceipt::capture_partial_flows(owner, analyzer, request, build);
+            MemoCompletionReceipt::capture_partial_flows(owner, analyzer, request, build, flow_of);
         let value = value?;
         value_bytes = weight(&value)
             .saturating_add(std::mem::size_of::<MemoCompletionReceipt>())
@@ -447,6 +472,90 @@ pub(crate) fn query_read_memo<K, V>() -> QueryReadMemo<K, V> {
     crate::analyzer::workspace_authority::ReplayingMemo::new(std::sync::Mutex::new(
         crate::hash::HashMap::default(),
     ))
+}
+
+// The evidence belongs to this exact immutable projection allocation, rather
+// than to a unit ledger. Never expose mutable access to the projection Arc.
+#[derive(Clone)]
+pub(crate) struct MemoizedPayloadProjection {
+    projection: std::sync::Arc<crate::analyzer::semantic::SelectedPayloadProjection>,
+    evidence: std::sync::Arc<std::sync::OnceLock<PayloadProjectionEvidence>>,
+}
+
+type PayloadProjectionEvidence = (
+    crate::analyzer::semantic::StableDigest,
+    std::sync::Arc<Vec<std::sync::Weak<crate::analyzer::semantic::SemanticArtifact>>>,
+    std::sync::Arc<Vec<std::sync::Weak<crate::analyzer::semantic::OracleRelationArena>>>,
+    std::sync::Arc<Vec<crate::analyzer::semantic::StableDigest>>,
+);
+
+impl MemoizedPayloadProjection {
+    pub(crate) fn new(projection: crate::analyzer::semantic::SelectedPayloadProjection) -> Self {
+        Self {
+            projection: std::sync::Arc::new(projection),
+            evidence: Default::default(),
+        }
+    }
+
+    pub(crate) fn projection(
+        &self,
+    ) -> &std::sync::Arc<crate::analyzer::semantic::SelectedPayloadProjection> {
+        &self.projection
+    }
+
+    pub(crate) fn evidence(
+        &self,
+        artifact: &std::sync::Arc<crate::analyzer::semantic::SemanticArtifact>,
+    ) -> &PayloadProjectionEvidence {
+        self.evidence.get_or_init(|| {
+            let (artifacts, arenas, provenance) = self.projection.resident_owners(artifact);
+            (
+                self.projection.resident_fingerprint(),
+                artifacts.into(),
+                arenas.into(),
+                provenance.into(),
+            )
+        })
+    }
+}
+
+/// Find an already materialized projection without replaying its answer.
+/// Admission subsequently requires this exact allocation to be resident in
+/// the caller's budget, where its normal lookup already replayed its reads.
+pub(crate) fn peek_resident_payload_projection(
+    memo: &QueryReadMemo<
+        crate::analyzer::semantic::ProcedureHandle,
+        Result<
+            crate::analyzer::semantic::SemanticOutcome<MemoizedPayloadProjection>,
+            crate::analyzer::semantic::SemanticProviderError,
+        >,
+    >,
+    procedure: &crate::analyzer::semantic::DurableProcedureKey,
+    artifact: &std::sync::Weak<crate::analyzer::semantic::SemanticArtifact>,
+) -> Option<std::sync::Weak<crate::analyzer::semantic::SelectedPayloadProjection>> {
+    use crate::analyzer::semantic::ProcedureInterpretation;
+    let artifact = artifact.upgrade()?;
+    if artifact.key() != &procedure.0 {
+        return None;
+    }
+    let key = match procedure.2 {
+        ProcedureInterpretation::Base => artifact.procedure_handle(procedure.1),
+        ProcedureInterpretation::CandidateAlternate => {
+            artifact.candidate_alternate_handle(procedure.1)
+        }
+        ProcedureInterpretation::ExecutableAlternate => {
+            artifact.executable_alternate_handle(procedure.1)
+        }
+    }?;
+    memo.peek_resident(|entries| {
+        let entries = entries.lock().expect("usage read memo poisoned");
+        let Ok(crate::analyzer::semantic::SemanticOutcome::Complete { value, .. }) =
+            &entries.get(&key)?.value().value
+        else {
+            return None;
+        };
+        Some(std::sync::Arc::downgrade(value.projection()))
+    })
 }
 
 // Recursive expression proofs can ask this same memo about a child. Build
@@ -583,6 +692,17 @@ pub struct QueryMemoReads {
 }
 
 impl QueryMemoReads {
+    pub(crate) fn append_gap_sweep(
+        &self,
+        groups: &mut crate::analyzer::i_analyzer::gap_sweep_receipts::GapSweepReceipts,
+    ) {
+        self.memo.account(|slot| {
+            let entry = slot.as_ref().expect("admitted memo inputs initialized");
+            groups.push_content(entry.captured_reads(), &entry.value().receipt.completion);
+            0
+        });
+    }
+
     pub(crate) fn is_complete(&self, analyzer: &dyn crate::analyzer::IAnalyzer) -> bool {
         let entry = self
             .memo
@@ -640,6 +760,7 @@ memo_owners!(
     DispatchSession,
     CallTransfer,
     ExitProfile,
+    ReceiverPassing,
     RustOperator,
     GoFileContext,
     GoDefinition,
@@ -672,7 +793,7 @@ impl QueryMemoOwner {
             Self::DispatchSession => {
                 "crates/bifrost-analysis/src/analyzer/semantic/workspace_oracle/owner_memo_tests.rs::concrete_dispatch_memo_completion"
             }
-            Self::CallTransfer | Self::ExitProfile => {
+            Self::CallTransfer | Self::ExitProfile | Self::ReceiverPassing => {
                 "crates/bifrost-analysis/src/analyzer/semantic/icfg.rs::icfg_outcome_memo_completion_conformance"
             }
             Self::RustOperator => {
@@ -685,7 +806,7 @@ impl QueryMemoOwner {
                 "crates/bifrost-go-analysis/src/analyzer/usages/get_definition/go.rs::go_definition_memo_completion_conformance"
             }
             Self::NonreturnDiscovery => {
-                "crates/bifrost-flow/src/flow_state.rs::nonreturn_memo_completion_conformance"
+                "crates/bifrost-flow-lib/src/flow_state.rs::nonreturn_memo_completion_conformance"
             }
             Self::PythonDefinition => {
                 "crates/bifrost-python-analysis/src/analyzer/usages/get_definition/python.rs::native_definition_batch_memo_completion_conformance"
@@ -697,7 +818,7 @@ impl QueryMemoOwner {
                 "crates/bifrost-python-analysis/src/analyzer/python/type_flow.rs::native_type_request_memo_completion_conformance"
             }
             Self::CompositionPartialFlow => {
-                "crates/bifrost-flow/src/composition/mod.rs::unit_partial_flow_memo_completion_conformance"
+                "crates/bifrost-flow-lib/src/composition/mod.rs::unit_partial_flow_memo_completion_conformance"
             }
             Self::InertDropProof => {
                 "tests/suite_semantic/summary_reuse_contracts.rs::rust_drop_query_memo_admits_inventory_at_cold_boundary"
@@ -718,6 +839,7 @@ impl QueryMemoOwner {
             | Self::DispatchSession
             | Self::CallTransfer
             | Self::ExitProfile
+            | Self::ReceiverPassing
             | Self::RustOperator
             | Self::GoFileContext
             | Self::GoDefinition
@@ -866,7 +988,6 @@ pub fn assert_memo_owner_conformance_for_test<S, V: std::fmt::Debug + PartialEq>
     query: impl Fn(&mut S) -> V,
     retained: impl Fn(&S) -> bool,
 ) {
-    use crate::analyzer::read_ledger::DerivationExecutionCause;
     use crate::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
     for (reason, keep) in [
         (
@@ -876,15 +997,19 @@ pub fn assert_memo_owner_conformance_for_test<S, V: std::fmt::Debug + PartialEq>
         (QueryReadIncomplete::Cancelled, false),
         (
             QueryReadIncomplete::ProofStopped {
-                reason: "memo conformance budget",
-                cause: Some(DerivationExecutionCause::Budget),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                    "memo conformance budget",
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             },
             false,
         ),
         (
             QueryReadIncomplete::ProofStopped {
-                reason: "memo conformance deadline",
-                cause: Some(DerivationExecutionCause::Budget),
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                    "memo conformance deadline",
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             },
             false,
         ),
@@ -990,9 +1115,36 @@ pub fn assert_memo_owner_conformance_for_test<S, V: std::fmt::Debug + PartialEq>
 #[doc(hidden)]
 pub struct RequestReadState(RequestReadDisposition);
 
+/// One request-local memo value and the complete receipt of the work that
+/// produced it. Owners that keep entries across requests must verify currency
+/// independently before replaying them.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct RequestMemoEntry<T> {
+    pub value: T,
+    pub reads: std::sync::Arc<RequestReadState>,
+}
+
+impl<T: Clone> RequestMemoEntry<T> {
+    pub fn replay(&self, analyzer: &dyn crate::analyzer::IAnalyzer) -> T {
+        self.reads.replay(analyzer);
+        self.value.clone()
+    }
+}
+
 enum RequestReadDisposition {
     Admitted(QueryMemoReads),
     Refused(QueryMemoReads),
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RequestReadState {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match &self.0 {
+                RequestReadDisposition::Admitted(reads)
+                | RequestReadDisposition::Refused(reads) => memo_read_bytes(reads),
+            }
+    }
 }
 
 impl RequestReadState {
@@ -1187,6 +1339,249 @@ mod memo_read_tests {
 
     use brokk_bifrost_test_macros::hardwon;
 
+    #[test]
+    #[hardwon(
+        "#16158: each output unit recomputed owner evidence for the same projection allocation"
+    )]
+    fn projection_evidence_is_lazy_and_shared_across_unit_ledgers() {
+        use crate::analyzer::semantic::*;
+        use std::sync::Arc;
+
+        let key = crate::test_support::semantic_artifact_key_fixture(
+            "projection-evidence",
+            "fixture.ts",
+            SemanticLanguage::Standard(crate::analyzer::Language::TypeScript),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"source"),
+            },
+            "fixture",
+            "adapter",
+            "ir",
+            "config",
+            "dependencies",
+        );
+        let artifact =
+            Arc::new(SemanticArtifact::try_new(key.clone(), Default::default(), vec![]).unwrap());
+        let procedure = (key, ProcedureId::new(0), ProcedureInterpretation::Base);
+        let projection = MemoizedPayloadProjection::new(SelectedPayloadProjection {
+            limitations: vec!["fixture".into()].into_boxed_slice(),
+            ..Default::default()
+        });
+        let next_unit = projection.clone();
+        assert!(projection.evidence.get().is_none());
+        assert!(next_unit.evidence.get().is_none());
+        let first_evidence = projection.evidence(&artifact);
+        let weak_count = Arc::weak_count(&artifact);
+        let mut first = SemanticBudget::uniform(100).unwrap();
+        let mut second = SemanticBudget::uniform(100).unwrap();
+        for (unit, memoized) in [(&mut first, &projection), (&mut second, &next_unit)] {
+            let work = memoized.projection().retained_census();
+            unit.admit(work).unwrap();
+            unit.track_replay_holder(memoized.projection(), work);
+            let (digest, artifacts, arenas, provenance) = memoized.evidence(&artifact);
+            assert!(std::ptr::eq(first_evidence, memoized.evidence(&artifact)));
+            unit.record_payload_projection_reacquisition(
+                memoized.projection(),
+                procedure.clone(),
+                *digest,
+                artifacts.clone(),
+                arenas.clone(),
+                provenance.clone(),
+            );
+        }
+        assert_eq!(Arc::weak_count(&artifact), weak_count);
+        assert_eq!(first.resident(), projection.projection().retained_census());
+        assert_eq!(second.resident(), first.resident());
+        assert_eq!(Arc::strong_count(&first_evidence.1), 3);
+        drop(first);
+        assert_eq!(second.resident(), projection.projection().retained_census());
+        assert_eq!(Arc::strong_count(&first_evidence.1), 2);
+
+        let different = MemoizedPayloadProjection::new((**projection.projection()).clone());
+        assert!(different.evidence.get().is_none());
+        let different_evidence = different.evidence(&artifact);
+        assert!(!Arc::ptr_eq(
+            projection.projection(),
+            different.projection()
+        ));
+        assert!(!Arc::ptr_eq(&first_evidence.1, &different_evidence.1));
+        assert_eq!(first_evidence.0, different_evidence.0);
+    }
+
+    #[test]
+    #[hardwon("#15461: a projection memo hit accepted different relation-arena provenance")]
+    fn projection_reanchor_refuses_different_arena_with_same_artifacts() {
+        use crate::analyzer::semantic::*;
+        use std::sync::Arc;
+
+        struct Reacquirer<'a>(
+            &'a QueryReadMemo<
+                ProcedureHandle,
+                Result<SemanticOutcome<MemoizedPayloadProjection>, SemanticProviderError>,
+            >,
+        );
+        impl MemoDependencyReacquirer for Reacquirer<'_> {
+            fn resident_payload_projection(
+                &self,
+                procedure: &DurableProcedureKey,
+                artifact: &std::sync::Weak<SemanticArtifact>,
+            ) -> Result<MemoDependencyGuard, MemoDependencyRefusal> {
+                let projection = peek_resident_payload_projection(self.0, procedure, artifact)
+                    .and_then(|projection| projection.upgrade())
+                    .ok_or(MemoDependencyRefusal::MissingDependency)?;
+                Ok(MemoDependencyGuard::new(
+                    projection,
+                    SemanticWork {
+                        nested_entries: 1,
+                        ..Default::default()
+                    },
+                    None,
+                ))
+            }
+            fn hold_source(
+                &self,
+                _: &MemoSourceDependency,
+                _: usize,
+            ) -> Result<MemoDependencyGuard, MemoDependencyRefusal> {
+                Err(MemoDependencyRefusal::MissingDependency)
+            }
+        }
+
+        let language = SemanticLanguage::Standard(crate::analyzer::Language::TypeScript);
+        let key = crate::test_support::semantic_artifact_key_fixture(
+            "projection-arena",
+            "fixture.ts",
+            language,
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"source"),
+            },
+            "fixture",
+            "adapter",
+            "ir",
+            "config",
+            "dependencies",
+        );
+        let locator = crate::test_support::named_file_function_locator(
+            &key,
+            "fixture.ts",
+            "fixture",
+            crate::test_support::source_anchor(0, 1, 0),
+            SemanticRole::Procedure,
+        );
+        let parts = crate::test_support::minimal_semantic_procedure(
+            ProcedureId::new(0),
+            locator,
+            ProcedureKind::Function,
+        );
+        let other_artifact = Arc::new(
+            SemanticArtifact::try_new(
+                key.clone(),
+                crate::test_support::complete_semantic_capabilities(&[]),
+                vec![parts.clone()],
+            )
+            .unwrap(),
+        );
+        let artifact = Arc::new(
+            SemanticArtifact::try_new(
+                key,
+                crate::test_support::complete_semantic_capabilities(&[]),
+                vec![parts],
+            )
+            .unwrap(),
+        );
+        let procedure = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
+        let arena_owner = OracleRelationOwner::ProcedureValueFlow {
+            procedure: procedure.clone(),
+            context: OracleCallContext::empty(),
+        };
+        let old_arena =
+            OracleRelationArena::new(arena_owner.clone(), vec![], OracleLimits::default()).unwrap();
+        // Empty real arenas stand in for the retained call-result provenance;
+        // the receipt comparison must refuse even when every other input agrees.
+        let old_weak = Arc::downgrade(&old_arena);
+        let work = SemanticWork {
+            nested_entries: 1,
+            ..Default::default()
+        };
+        let digest = StableDigest::sha256(b"same content identity");
+        let old = Arc::new(SelectedPayloadProjection::default());
+        let mut cold = SemanticBudget::uniform(100).unwrap();
+        cold.admit(work).unwrap();
+        cold.track_replay_holder(&old, work);
+        cold.record_payload_projection_reacquisition(
+            &old,
+            procedure.durable_key(),
+            digest,
+            vec![Arc::downgrade(&artifact)],
+            vec![old_weak.clone()],
+            vec![],
+        );
+        let before = cold.replay_snapshot();
+        assert!(cold.has_replay_holder(&old));
+        let fill = cold.capture_memo_fill(&before);
+        drop(old);
+        drop(cold);
+        drop(old_arena);
+        assert!(old_weak.upgrade().is_none());
+        let current_arena =
+            OracleRelationArena::new(arena_owner, vec![], OracleLimits::default()).unwrap();
+        assert!(!old_weak.ptr_eq(&Arc::downgrade(&current_arena)));
+
+        let current = Arc::new(SelectedPayloadProjection::default());
+        let memo = query_read_memo();
+        let analyzer = MultiAnalyzer::default();
+        let value = query_reentrant_memo_value(
+            &memo,
+            &analyzer,
+            &procedure,
+            || {
+                Ok::<_, SemanticProviderError>(SemanticOutcome::Complete {
+                    value: MemoizedPayloadProjection {
+                        projection: current.clone(),
+                        evidence: Default::default(),
+                    },
+                    work: Default::default(),
+                })
+            },
+            |_| true,
+        );
+        drop(value);
+        assert!(
+            peek_resident_payload_projection(
+                &memo,
+                &procedure.durable_key(),
+                &Arc::downgrade(&artifact),
+            )
+            .is_some()
+        );
+        assert!(
+            peek_resident_payload_projection(
+                &memo,
+                &procedure.durable_key(),
+                &Arc::downgrade(&other_artifact),
+            )
+            .is_none()
+        );
+        let mut hit = SemanticBudget::uniform(100).unwrap();
+        hit.admit(work).unwrap();
+        hit.track_replay_holder(&current, work);
+        hit.record_payload_projection_reacquisition(
+            &current,
+            procedure.durable_key(),
+            digest,
+            vec![Arc::downgrade(&artifact)],
+            vec![Arc::downgrade(&current_arena)],
+            vec![],
+        );
+        assert!(matches!(
+            hit.replay_memo_fill_with(&fill, Some(&Reacquirer(&memo))),
+            Err(SemanticMemoAdmissionMiss::MissingDependency)
+        ));
+        assert_eq!(hit.resident(), work);
+        assert_eq!(hit.refusal_count(), 0);
+        assert_eq!(hit.refusal_origins(), SemanticRefusalOrigins::default());
+    }
+
     macro_rules! memo_completion_case {
         ($name:ident, $call:ident $(, $extra:expr)*) => {
             #[test]
@@ -1201,7 +1596,7 @@ mod memo_read_tests {
                     let _scope = AnalyzerQueryScope::for_advisory_read(&analyzer);
                     let build = || {
                         fills.set(fills.get() + 1);
-                        analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped { reason: "test_stop", cause: Some(cause) });
+                        analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped { stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable, cause), scope: QueryReadIncomplete::GLOBAL_STOP });
                         fills.get()
                     };
                     assert_eq!(*$call(&memo, &analyzer, &0, build $(, $extra)*), fills.get());
@@ -1221,7 +1616,7 @@ mod memo_read_tests {
                     assert_eq!(fills.get(), before + 1, "a budget-stopped fill must retry");
                 }
                 assert_eq!(fills.get(), 6);
-                let stable = QueryReadIncomplete::ProofStopped { reason: "not_found", cause: None };
+                let stable = QueryReadIncomplete::ProofStopped { stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content("not_found"), scope: QueryReadIncomplete::GLOBAL_STOP };
                 {
                     let _scope = AnalyzerQueryScope::for_advisory_read(&analyzer);
                     let build = || { analyzer.record_query_incomplete(stable.clone()); 17 };
@@ -1665,12 +2060,44 @@ mod memo_read_tests {
     }
 
     #[test]
+    // #18681 relies on this: a heap recursion cut joins an execution
+    // dependence, and no reader in the same request may see the cut-shaped
+    // value as a plain hit.
+    fn request_local_memo_does_not_retain_an_execution_dependent_fill() {
+        let analyzer = MultiAnalyzer::default();
+        let memo = query_read_memo::<u8, usize>();
+        let fills = std::cell::Cell::new(0);
+        let read = || {
+            capture_query_reads(&analyzer, || {
+                *query_reentrant_request_local_memo_value(
+                    &memo,
+                    &analyzer,
+                    &0,
+                    || {
+                        fills.set(fills.get() + 1);
+                        crate::analyzer::i_analyzer::join_execution_dependence(&analyzer);
+                        7
+                    },
+                    |_| true,
+                )
+            })
+        };
+        // Unlike a refused reuse, the fill is not kept even for this request:
+        // the second reader rebuilds it and sees its own execution dependence.
+        for expected_fills in 1..=2 {
+            let (value, reads) = read();
+            assert_eq!(value, 7);
+            assert_eq!(fills.get(), expected_fills);
+            assert!(reads.execution_dependences() > 0);
+        }
+    }
+
+    #[test]
     #[hardwon(
         "f3fffc13b78d: a cache fill that consumed a request-local value computed under an execution failure must not be published as complete, with no reason inherited from the enclosing request"
     )]
     #[hardwon("#12288: completion-only admission treated unknown cause-less stops as stable")]
     fn cache_fill_consuming_a_failed_request_local_value_is_refused() {
-        use crate::analyzer::read_ledger::DerivationExecutionCause;
         use crate::analyzer::{AnalyzerQueryScope, QueryReadIncomplete, ReadLedger};
         let analyzer = MultiAnalyzer::default();
         let _request = AnalyzerQueryScope::new(&analyzer);
@@ -1689,8 +2116,10 @@ mod memo_read_tests {
                 && !ledger.reuse_refused()
         };
         let operational = QueryReadIncomplete::ProofStopped {
-            reason: "test_stop",
-            cause: Some(DerivationExecutionCause::Provider),
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AnalyzerUnavailable,
+            ),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
         };
         {
             let (scope, ledger) = fill();
@@ -1714,8 +2143,10 @@ mod memo_read_tests {
         // read channels have been projected into the receipt yet.
         let (_, unknown) = MemoCompletionReceipt::capture(&analyzer, || {
             analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                reason: "unregistered_proof_stop",
-                cause: None,
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                    "unregistered_proof_stop",
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
             });
         });
         assert!(
@@ -1723,8 +2154,10 @@ mod memo_read_tests {
             "an unknown cause-less stop cannot be retained"
         );
         let stable = QueryReadIncomplete::ProofStopped {
-            reason: "not_found",
-            cause: None,
+            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                "not_found",
+            ),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
         };
         {
             let (scope, ledger) = fill();
@@ -1807,15 +2240,16 @@ mod memo_read_tests {
         "#11234: refusing a receipt left operationally filled mutable products retained; #11997: explicit reuse refusal was ignored"
     )]
     fn registered_memo_owners_obey_shared_admission_and_rollback() {
-        use crate::analyzer::read_ledger::DerivationExecutionCause;
         use crate::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
         let analyzer = MultiAnalyzer::default();
         for &owner in QueryMemoOwner::ALL {
             for reason in [
                 QueryReadIncomplete::Cancelled,
                 QueryReadIncomplete::ProofStopped {
-                    reason: "budget",
-                    cause: Some(DerivationExecutionCause::Budget),
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
+                        "budget",
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
                 },
                 QueryReadIncomplete::StoreFailure(brokk_bifrost_store_api::error::StoreError::new(
                     "test store failure",

@@ -1,0 +1,8 @@
+== rust sample.rs
+root: estimate 293352 estimate/usable 1.2 estimate/jemalloc 1.1
+alternates: 2
+alternate child: estimate 158320 estimate/usable 1.1 estimate/jemalloc 1.1
+== go sample.go
+root: estimate 228992 estimate/usable 1.2 estimate/jemalloc 1.1
+== python sample.py
+materialized: estimate 282040 estimate/usable 1.2 estimate/jemalloc 1.2

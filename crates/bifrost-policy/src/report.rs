@@ -2,111 +2,72 @@
 
 use std::fmt;
 use std::mem::size_of;
-use std::ops::Range;
 
-use serde::ser::{SerializeSeq, SerializeStruct};
-use serde::{Serialize, Serializer};
-
-use brokk_bifrost_analysis::schema_version::{SchemaVersionOrigin, SchemaVersionResolution};
+#[cfg(test)]
+use brokk_bifrost_analysis::schema_version::SchemaVersionResolution;
 
 use super::baseline::PolicyBaselineReview;
 use super::budget::PolicyBatchBudget;
+use super::definition::PolicyId;
+#[cfg(test)]
+use super::definition::PolicySelectorPath;
+#[cfg(test)]
 use super::definition::{
-    CategoryPredicate, EndpointRole, EndpointTaintSemantics, MatchSetManifestHash,
-    PolicyAnalysisType, PolicyEndpointBinding, PolicyId, PolicyMessageSpec, PolicySelectorPath,
-    PolicySeveritySpec, TaintCatalogHash, TaintSourceEvidence, TaintSystemEntry,
-    TaintTrustBoundary,
+    CategoryPredicate, EndpointRole, EndpointTaintSemantics, PolicyAnalysisType,
+    PolicyEndpointBinding, PolicyMessageSpec, PolicySeveritySpec,
 };
+#[cfg(test)]
+use super::finding::PolicyDiagnostics;
+#[cfg(test)]
+use super::finding::RelatedLocationOmissions;
 use super::finding::{
-    CompletionReasonError, PolicyDiagnostic, PolicyDiagnosticSeverity, PolicyDiagnostics,
-    PolicyFinding, PolicyFindingError, PolicyIncompleteReason, PolicyRun, PolicyRunCompletion,
-    PolicyRunError, RelatedLocationOmissions, completion_allows_diagnostic,
-    normalize_policy_diagnostics_bounded,
+    CompletionReasonError, PolicyDiagnostic, PolicyDiagnosticSeverity, PolicyFinding,
+    PolicyFindingError, PolicyIncompleteReason, PolicyRun, PolicyRunCompletion, PolicyRunError,
+    completion_allows_diagnostic, normalize_policy_diagnostics_bounded,
 };
 use super::finding_identity::{FindingIdentityStability, PolicyFindingId};
 // The reuse review is a report section, so it is re-exported here beside the
 // other reviews; it lives with the units it describes.
-use super::identity::{
-    EndpointAnalysisProjectionHash, EndpointSemanticHash, EndpointSetSemanticHash,
-    PolicySemanticHash,
-};
+use super::identity::PolicySemanticHash;
+use super::resolved::LoadedPolicy;
+#[cfg(test)]
 use super::resolved::{
-    EndpointDefinitionSchemaResolution, EndpointOrigin, LoadedPolicy, PolicyPrecedenceManifest,
-    ResolvedCatalogIdentity, ResolvedEndpointDependency, ResolvedEndpointIdentity,
-    ResolvedEndpointManifestEntry, ResolvedEndpointModel, ResolvedEndpointSelectorSchemas,
-    ResolvedEndpointSetDependency, ResolvedMatchDirectoryManifest, ResolvedPrecedenceEdge,
+    EndpointDefinitionSchemaResolution, EndpointOrigin, ResolvedCatalogIdentity,
+    ResolvedEndpointDependency, ResolvedEndpointIdentity, ResolvedEndpointManifestEntry,
+    ResolvedEndpointModel, ResolvedEndpointSelectorSchemas, ResolvedMatchDirectoryManifest,
+    ResolvedPrecedenceEdge,
 };
-use super::retained::{
-    RetainedSize, retained_extra, retained_size_with_extra, retained_size_with_extras,
-    retained_size_with_field_extra, retained_vec_size_from_parts,
-};
+use super::retained::{RetainedSize, retained_extra, retained_vec_size_from_parts};
 use super::scope::{PolicyScopeReview, compare_scope_reviews};
+#[cfg(test)]
 use super::source::{PolicySourceIdentity, PolicySourceRelatedDiagnostic};
 use super::suppression::{PolicyReportEvaluationContext, PolicySuppressionReview};
-pub use super::units::{PolicyIncrementalReview, PolicyIncrementalRun};
-use crate::is_false;
+pub use super::units::PolicyIncrementalReview;
+#[allow(unused_imports)] // Preserve the report-module re-export.
+pub use super::units::PolicyIncrementalRun;
 #[cfg(test)]
 #[path = "report_wire_contract_tests.rs"]
 mod report_wire_contract_tests;
 
-const MAX_REPORT_TEXT_BYTES: usize = 4_096;
-const MAX_REPORT_RELATED_DIAGNOSTICS: usize = 64;
-const MAX_POLICY_EXECUTION_STAGES: usize = 8;
+#[cfg(test)]
+use brokk_bifrost_policy_api::MAX_REPORT_TEXT_BYTES;
+#[cfg(any(test, feature = "test-support"))]
+use brokk_bifrost_policy_api::default_test_evaluation_context;
+#[cfg(test)]
 const MAX_POLICY_EXECUTION_PROGRESS_IDS: usize = 256;
 
-/// Resolved RQL schema provenance for one selector retained by a rule.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectorSchemaVersionResolution {
-    path: PolicySelectorPath,
-    resolution: SchemaVersionResolution,
-}
+pub use brokk_bifrost_policy_api::SelectorSchemaVersionResolution;
 
 #[cfg(test)]
 #[path = "report/retention_tests.rs"]
 mod retention_tests;
 
-impl SelectorSchemaVersionResolution {
-    pub fn new(path: PolicySelectorPath, resolution: SchemaVersionResolution) -> Self {
-        Self { path, resolution }
-    }
+pub use brokk_bifrost_policy_api::PolicyRuleDescriptor;
+use brokk_bifrost_policy_api::PolicyRuleDescriptorParts;
 
-    pub const fn path(&self) -> &PolicySelectorPath {
-        &self.path
-    }
-
-    pub const fn resolution(&self) -> SchemaVersionResolution {
-        self.resolution
-    }
-}
-
-impl RetainedSize for SelectorSchemaVersionResolution {
-    fn retained_size(&self) -> usize {
-        retained_size_with_field_extra(self, &self.path)
-    }
-}
-
-/// Canonical report projection of one fully loaded executable policy.
-#[derive(Debug, Clone)]
-pub struct PolicyRuleDescriptor {
-    policy_id: PolicyId,
-    policy_hash: PolicySemanticHash,
-    analysis_type: PolicyAnalysisType,
-    policy_schema: SchemaVersionResolution,
-    selector_schemas: Vec<SelectorSchemaVersionResolution>,
-    endpoint_dependencies: Vec<ResolvedEndpointDependency>,
-    match_directory_manifests: Vec<ResolvedMatchDirectoryManifest>,
-    endpoint_set_dependencies: Vec<ResolvedEndpointSetDependency>,
-    precedence_manifest: PolicyPrecedenceManifest,
-    name: String,
-    message: PolicyMessageSpec,
-    severity: PolicySeveritySpec,
-    description: Option<String>,
-    help_uri: Option<String>,
-    tags: Vec<String>,
-}
-
-impl PolicyRuleDescriptor {
-    pub fn from_loaded(policy: &LoadedPolicy) -> Self {
+impl brokk_bifrost_policy_api::PolicyRuleDescriptorSource for LoadedPolicy {
+    fn policy_rule_descriptor(&self) -> PolicyRuleDescriptor {
+        let policy = self;
         let metadata = &policy.definition().metadata;
         let mut selector_schemas = policy
             .resolved_selectors()
@@ -116,7 +77,7 @@ impl PolicyRuleDescriptor {
                 SelectorSchemaVersionResolution::new(selector.path.clone(), *schema)
             })
             .collect::<Vec<_>>();
-        selector_schemas.sort_by(|left, right| left.path.cmp(&right.path));
+        selector_schemas.sort_by(|left, right| left.path().cmp(right.path()));
         super::finding::tighten_vec(&mut selector_schemas);
 
         let mut endpoint_dependencies = policy.endpoint_dependencies().to_vec();
@@ -137,7 +98,7 @@ impl PolicyRuleDescriptor {
         let mut tags = tags.into_iter().map(tight_string).collect::<Vec<_>>();
         super::finding::tighten_vec(&mut tags);
 
-        Self {
+        PolicyRuleDescriptor::from_parts(PolicyRuleDescriptorParts {
             policy_id: metadata.id.clone(),
             policy_hash: policy.semantic_hash(),
             analysis_type: policy.definition().analysis.analysis_type(),
@@ -153,1157 +114,15 @@ impl PolicyRuleDescriptor {
             description: metadata.description.clone().map(tight_string),
             help_uri: metadata.help_uri.clone().map(tight_string),
             tags,
-        }
-    }
-
-    pub const fn policy_id(&self) -> &PolicyId {
-        &self.policy_id
-    }
-
-    pub const fn policy_hash(&self) -> PolicySemanticHash {
-        self.policy_hash
-    }
-
-    pub const fn analysis_type(&self) -> PolicyAnalysisType {
-        self.analysis_type
-    }
-
-    pub const fn policy_schema(&self) -> SchemaVersionResolution {
-        self.policy_schema
-    }
-
-    pub fn selector_schemas(&self) -> &[SelectorSchemaVersionResolution] {
-        &self.selector_schemas
-    }
-
-    pub fn endpoint_dependencies(&self) -> &[ResolvedEndpointDependency] {
-        &self.endpoint_dependencies
-    }
-
-    pub fn match_directory_manifests(&self) -> &[ResolvedMatchDirectoryManifest] {
-        &self.match_directory_manifests
-    }
-
-    pub fn endpoint_set_dependencies(&self) -> &[ResolvedEndpointSetDependency] {
-        &self.endpoint_set_dependencies
-    }
-
-    pub const fn precedence_manifest(&self) -> &PolicyPrecedenceManifest {
-        &self.precedence_manifest
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub const fn message(&self) -> &PolicyMessageSpec {
-        &self.message
-    }
-
-    pub const fn severity(&self) -> &PolicySeveritySpec {
-        &self.severity
-    }
-
-    pub fn description(&self) -> Option<&str> {
-        self.description.as_deref()
-    }
-
-    pub fn help_uri(&self) -> Option<&str> {
-        self.help_uri.as_deref()
-    }
-
-    pub fn tags(&self) -> &[String] {
-        &self.tags
-    }
-}
-
-impl RetainedSize for PolicyRuleDescriptor {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(retained_extra(&self.policy_id))
-            .saturating_add(retained_extra(&self.selector_schemas))
-            .saturating_add(retained_extra(&self.endpoint_dependencies))
-            .saturating_add(retained_extra(&self.match_directory_manifests))
-            .saturating_add(retained_extra(&self.endpoint_set_dependencies))
-            .saturating_add(retained_extra(&self.precedence_manifest))
-            .saturating_add(self.name.capacity())
-            .saturating_add(retained_extra(&self.message))
-            .saturating_add(retained_extra(&self.severity))
-            .saturating_add(retained_extra(&self.description))
-            .saturating_add(retained_extra(&self.help_uri))
-            .saturating_add(retained_extra(&self.tags))
-    }
-}
-
-impl Serialize for SelectorSchemaVersionResolution {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("SelectorSchemaVersionResolution", 2)?;
-        state.serialize_field("path", self.path.as_str())?;
-        state.serialize_field("resolution", &SchemaResolutionWire(self.resolution))?;
-        state.end()
-    }
-}
-
-impl Serialize for PolicyRuleDescriptor {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("PolicyRuleDescriptor", 15)?;
-        state.serialize_field("policy_id", &self.policy_id)?;
-        state.serialize_field("policy_hash", &self.policy_hash)?;
-        state.serialize_field("analysis_type", &self.analysis_type)?;
-        state.serialize_field("policy_schema", &SchemaResolutionWire(self.policy_schema))?;
-        state.serialize_field("selector_schemas", &self.selector_schemas)?;
-        state.serialize_field(
-            "endpoint_dependencies",
-            &EndpointDependenciesWire(&self.endpoint_dependencies),
-        )?;
-        state.serialize_field(
-            "match_directory_manifests",
-            &MatchDirectoryManifestsWire(&self.match_directory_manifests),
-        )?;
-        state.serialize_field(
-            "endpoint_set_dependencies",
-            &EndpointSetDependenciesWire(&self.endpoint_set_dependencies),
-        )?;
-        state.serialize_field(
-            "precedence_manifest",
-            &PrecedenceManifestWire(&self.precedence_manifest),
-        )?;
-        state.serialize_field("name", &self.name)?;
-        state.serialize_field("message", &PolicyMessageWire(&self.message))?;
-        state.serialize_field("severity", &PolicySeverityWire(&self.severity))?;
-        state.serialize_field("description", &self.description)?;
-        state.serialize_field("help_uri", &self.help_uri)?;
-        state.serialize_field("tags", &self.tags)?;
-        state.end()
-    }
-}
-
-struct SchemaResolutionWire(SchemaVersionResolution);
-
-impl Serialize for SchemaResolutionWire {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("SchemaVersionResolution", 2)?;
-        state.serialize_field("version", &self.0.version)?;
-        state.serialize_field(
-            "origin",
-            match self.0.origin {
-                SchemaVersionOrigin::Explicit => "explicit",
-                SchemaVersionOrigin::ImplicitCompatible => "implicit_compatible",
-                SchemaVersionOrigin::ReferencedDocumentExplicit => "referenced_document_explicit",
-            },
-        )?;
-        state.end()
-    }
-}
-
-struct PolicyMessageWire<'a>(&'a PolicyMessageSpec);
-
-impl Serialize for PolicyMessageWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self.0 {
-            PolicyMessageSpec::Static { text } => {
-                let mut state = serializer.serialize_struct("PolicyMessageSpec", 2)?;
-                state.serialize_field("type", "static")?;
-                state.serialize_field("text", text)?;
-                state.end()
-            }
-            PolicyMessageSpec::Generated { .. } => {
-                let mut state = serializer.serialize_struct("PolicyMessageSpec", 2)?;
-                state.serialize_field("type", "generated")?;
-                state.serialize_field("relation", "can_reach")?;
-                state.end()
-            }
-        }
-    }
-}
-
-struct PolicySeverityWire<'a>(&'a PolicySeveritySpec);
-
-impl Serialize for PolicySeverityWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self.0 {
-            PolicySeveritySpec::Fixed { level } => {
-                let mut state = serializer.serialize_struct("PolicySeveritySpec", 2)?;
-                state.serialize_field("type", "fixed")?;
-                state.serialize_field("level", (*level).label())?;
-                state.end()
-            }
-            PolicySeveritySpec::Unrated => {
-                let mut state = serializer.serialize_struct("PolicySeveritySpec", 1)?;
-                state.serialize_field("type", "unrated")?;
-                state.end()
-            }
-            PolicySeveritySpec::Cvss { when_unscored } => {
-                let mut state = serializer.serialize_struct("PolicySeveritySpec", 2)?;
-                state.serialize_field("type", "cvss")?;
-                state.serialize_field("when_unscored", when_unscored)?;
-                state.end()
-            }
-        }
-    }
-}
-
-struct EndpointDependenciesWire<'a>(&'a [ResolvedEndpointDependency]);
-
-impl Serialize for EndpointDependenciesWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serialize_sequence(
-            serializer,
-            self.0.len(),
-            self.0.iter().map(EndpointDependencyWire),
-        )
-    }
-}
-
-struct EndpointDependencyWire<'a>(&'a ResolvedEndpointDependency);
-
-impl Serialize for EndpointDependencyWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let value = self.0;
-        let mut state = serializer.serialize_struct("ResolvedEndpointDependency", 8)?;
-        state.serialize_field("identity", &EndpointIdentityWire(value.identity()))?;
-        state.serialize_field(
-            "definition_schema",
-            &EndpointDefinitionSchemaWire(value.definition_schema()),
-        )?;
-        state.serialize_field("selector_path", value.selector_path().as_str())?;
-        match value.selector_schemas() {
-            ResolvedEndpointSelectorSchemas::Query(resolution) => {
-                state.serialize_field("selector_schema", &SchemaResolutionWire(*resolution))?;
-            }
-        }
-        state.serialize_field("model", &EndpointModelWire(value.model()))?;
-        state.serialize_field("semantic_hash", &DisplayWire(value.semantic_hash()))?;
-        state.serialize_field(
-            "analysis_projection_hash",
-            &DisplayWire(value.analysis_projection_hash()),
-        )?;
-        state.serialize_field("origins", &EndpointOriginsWire(value.origins()))?;
-        state.end()
-    }
-}
-
-struct EndpointDefinitionSchemaWire<'a>(&'a EndpointDefinitionSchemaResolution);
-
-impl Serialize for EndpointDefinitionSchemaWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self.0 {
-            EndpointDefinitionSchemaResolution::PolicyDocument { resolution } => {
-                let mut state =
-                    serializer.serialize_struct("EndpointDefinitionSchemaResolution", 2)?;
-                state.serialize_field("type", "policy_document")?;
-                state.serialize_field("resolution", &SchemaResolutionWire(*resolution))?;
-                state.end()
-            }
-            EndpointDefinitionSchemaResolution::CatalogDocument { schema_version } => {
-                let mut state =
-                    serializer.serialize_struct("EndpointDefinitionSchemaResolution", 2)?;
-                state.serialize_field("type", "catalog_document")?;
-                state.serialize_field("schema_version", schema_version)?;
-                state.end()
-            }
-        }
-    }
-}
-
-struct EndpointIdentityWire<'a>(&'a ResolvedEndpointIdentity);
-
-impl Serialize for EndpointIdentityWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self.0 {
-            ResolvedEndpointIdentity::Local {
-                policy_id,
-                entry_id,
-            } => {
-                let mut state = serializer.serialize_struct("ResolvedEndpointIdentity", 3)?;
-                state.serialize_field("type", "local")?;
-                state.serialize_field("policy_id", policy_id.as_str())?;
-                state.serialize_field("entry_id", entry_id.as_str())?;
-                state.end()
-            }
-            ResolvedEndpointIdentity::Catalog { catalog, entry_id } => {
-                let mut state = serializer.serialize_struct("ResolvedEndpointIdentity", 3)?;
-                state.serialize_field("type", "catalog")?;
-                state.serialize_field("catalog", &CatalogIdentityWire(catalog))?;
-                state.serialize_field("entry_id", entry_id.as_str())?;
-                state.end()
-            }
-            ResolvedEndpointIdentity::MatchEndpoint { endpoint_id } => {
-                let mut state = serializer.serialize_struct("ResolvedEndpointIdentity", 2)?;
-                state.serialize_field("type", "match_endpoint")?;
-                state.serialize_field("endpoint_id", endpoint_id.as_str())?;
-                state.end()
-            }
-        }
-    }
-}
-
-struct CatalogIdentityWire<'a>(&'a ResolvedCatalogIdentity);
-
-impl Serialize for CatalogIdentityWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("ResolvedCatalogIdentity", 3)?;
-        state.serialize_field("name", self.0.name.as_str())?;
-        state.serialize_field("version", &self.0.version)?;
-        state.serialize_field("semantic_hash", &DisplayWire(self.0.semantic_hash))?;
-        state.end()
-    }
-}
-
-struct EndpointModelWire<'a>(&'a ResolvedEndpointModel);
-
-impl Serialize for EndpointModelWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("ResolvedEndpointModel", 6)?;
-        state.serialize_field("role", (self.0.role).label())?;
-        state.serialize_field("display_name", &self.0.display_name)?;
-        state.serialize_field("categories", &IdentifierSlice(&self.0.categories))?;
-        state.serialize_field("binding", &EndpointBindingWire(&self.0.binding))?;
-        state.serialize_field("taint", &self.0.taint.as_ref().map(EndpointTaintWire))?;
-        state.serialize_field("supersedes", &EndpointIdentitiesWire(&self.0.supersedes))?;
-        state.end()
-    }
-}
-
-struct EndpointBindingWire<'a>(&'a PolicyEndpointBinding);
-
-impl Serialize for EndpointBindingWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self.0 {
-            PolicyEndpointBinding::MatchedValue => tagged_unit(serializer, "matched_value"),
-            PolicyEndpointBinding::Receiver => tagged_unit(serializer, "receiver"),
-            PolicyEndpointBinding::ReturnValue { path: None } => {
-                tagged_unit(serializer, "return_value")
-            }
-            PolicyEndpointBinding::ReturnValue { path: Some(path) } => {
-                let mut state = serializer.serialize_struct("PolicyEndpointBinding", 2)?;
-                state.serialize_field("type", "return_value")?;
-                state.serialize_field("path", path)?;
-                state.end()
-            }
-            PolicyEndpointBinding::ResultIndex { index } => {
-                let mut state = serializer.serialize_struct("PolicyEndpointBinding", 2)?;
-                state.serialize_field("type", "result_index")?;
-                state.serialize_field("index", index)?;
-                state.end()
-            }
-            PolicyEndpointBinding::ArgumentIndex { index } => {
-                let mut state = serializer.serialize_struct("PolicyEndpointBinding", 2)?;
-                state.serialize_field("type", "argument_index")?;
-                state.serialize_field("index", index)?;
-                state.end()
-            }
-            PolicyEndpointBinding::ArgumentName { name } => {
-                let mut state = serializer.serialize_struct("PolicyEndpointBinding", 2)?;
-                state.serialize_field("type", "argument_name")?;
-                state.serialize_field("name", name)?;
-                state.end()
-            }
-        }
-    }
-}
-
-fn tagged_unit<S>(serializer: S, kind: &'static str) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    let mut state = serializer.serialize_struct("TaggedValue", 1)?;
-    state.serialize_field("type", kind)?;
-    state.end()
-}
-
-struct EndpointTaintWire<'a>(&'a EndpointTaintSemantics);
-
-impl Serialize for EndpointTaintWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self.0 {
-            EndpointTaintSemantics::Source {
-                labels,
-                threat_model,
-                evidence,
-            } => {
-                let mut state = serializer.serialize_struct("EndpointTaintSemantics", 4)?;
-                state.serialize_field("type", "source")?;
-                state.serialize_field("labels", &IdentifierSlice(labels))?;
-                state.serialize_field("threat_model", &threat_model.map(|model| model.label()))?;
-                state
-                    .serialize_field("evidence", &evidence.as_ref().map(TaintSourceEvidenceWire))?;
-                state.end()
-            }
-            EndpointTaintSemantics::Sink {
-                accepts,
-                tags,
-                impacts,
-            } => {
-                let mut state = serializer.serialize_struct("EndpointTaintSemantics", 4)?;
-                state.serialize_field("type", "sink")?;
-                state.serialize_field("accepts", &IdentifierSlice(accepts))?;
-                state.serialize_field("tags", &IdentifierSlice(tags))?;
-                state.serialize_field("impacts", &IdentifierSlice(impacts))?;
-                state.end()
-            }
-        }
-    }
-}
-
-struct TaintSourceEvidenceWire<'a>(&'a TaintSourceEvidence);
-
-impl Serialize for TaintSourceEvidenceWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("TaintSourceEvidence", 2)?;
-        state.serialize_field(
-            "trust_boundary",
-            &self.0.trust_boundary.map(TaintTrustBoundary::label),
-        )?;
-        state.serialize_field(
-            "system_entry",
-            &self.0.system_entry.map(TaintSystemEntry::label),
-        )?;
-        state.end()
-    }
-}
-
-struct EndpointOriginsWire<'a>(&'a [EndpointOrigin]);
-
-impl Serialize for EndpointOriginsWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serialize_sequence(
-            serializer,
-            self.0.len(),
-            self.0.iter().map(EndpointOriginWire),
-        )
-    }
-}
-
-struct EndpointOriginWire<'a>(&'a EndpointOrigin);
-
-impl Serialize for EndpointOriginWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self.0 {
-            EndpointOrigin::PolicyLocal { path } => {
-                let mut state = serializer.serialize_struct("EndpointOrigin", 2)?;
-                state.serialize_field("type", "policy_local")?;
-                state.serialize_field("path", path.as_str())?;
-                state.end()
-            }
-            EndpointOrigin::Catalog { catalog } => {
-                let mut state = serializer.serialize_struct("EndpointOrigin", 2)?;
-                state.serialize_field("type", "catalog")?;
-                state.serialize_field("catalog", &CatalogIdentityWire(catalog))?;
-                state.end()
-            }
-            EndpointOrigin::ExactMatch { path, source } => {
-                let mut state = serializer.serialize_struct("EndpointOrigin", 3)?;
-                state.serialize_field("type", "exact_match")?;
-                state.serialize_field("path", path.as_str())?;
-                state.serialize_field("source", source)?;
-                state.end()
-            }
-            EndpointOrigin::MatchDirectory { path, source } => {
-                let mut state = serializer.serialize_struct("EndpointOrigin", 3)?;
-                state.serialize_field("type", "match_directory")?;
-                state.serialize_field("path", path.as_str())?;
-                state.serialize_field("source", source)?;
-                state.end()
-            }
-            EndpointOrigin::EndpointSetFile { path, source } => {
-                let mut state = serializer.serialize_struct("EndpointOrigin", 3)?;
-                state.serialize_field("type", "endpoint_set_file")?;
-                state.serialize_field("path", path.as_str())?;
-                state.serialize_field("source", source)?;
-                state.end()
-            }
-        }
-    }
-}
-
-struct MatchDirectoryManifestsWire<'a>(&'a [ResolvedMatchDirectoryManifest]);
-
-struct EndpointSetDependenciesWire<'a>(&'a [ResolvedEndpointSetDependency]);
-
-impl Serialize for EndpointSetDependenciesWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serialize_sequence(
-            serializer,
-            self.0.len(),
-            self.0.iter().map(EndpointSetDependencyWire),
-        )
-    }
-}
-
-struct EndpointSetDependencyWire<'a>(&'a ResolvedEndpointSetDependency);
-
-impl Serialize for EndpointSetDependencyWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("ResolvedEndpointSetDependency", 3)?;
-        state.serialize_field("source", self.0.source())?;
-        state.serialize_field("semantic_hash", &DisplayWire(self.0.semantic_hash()))?;
-        state.serialize_field("entries", &DependencyPathsWire(self.0.entries()))?;
-        state.end()
-    }
-}
-
-struct DependencyPathsWire<'a>(&'a [super::resolved::PolicyDependencyPath]);
-
-impl Serialize for DependencyPathsWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serialize_sequence(
-            serializer,
-            self.0.len(),
-            self.0.iter().map(|path| path.as_str()),
-        )
-    }
-}
-
-impl Serialize for MatchDirectoryManifestsWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serialize_sequence(
-            serializer,
-            self.0.len(),
-            self.0.iter().map(MatchDirectoryManifestWire),
-        )
-    }
-}
-
-struct MatchDirectoryManifestWire<'a>(&'a ResolvedMatchDirectoryManifest);
-
-impl Serialize for MatchDirectoryManifestWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("ResolvedMatchDirectoryManifest", 7)?;
-        state.serialize_field("path", self.0.path().as_str())?;
-        state.serialize_field("directory", self.0.directory().as_str())?;
-        state.serialize_field("scope", self.0.scope().label())?;
-        state.serialize_field("role", &self.0.role().map(EndpointRole::label))?;
-        state.serialize_field("categories", &CategoryPredicateWire(self.0.categories()))?;
-        state.serialize_field("selected", &ManifestEntriesWire(self.0.selected()))?;
-        state.serialize_field("semantic_hash", &DisplayWire(self.0.semantic_hash()))?;
-        state.end()
-    }
-}
-
-struct CategoryPredicateWire<'a>(&'a CategoryPredicate);
-
-impl Serialize for CategoryPredicateWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self.0 {
-            CategoryPredicate::Any { categories } => {
-                let mut state = serializer.serialize_struct("CategoryPredicate", 2)?;
-                state.serialize_field("type", "any")?;
-                state.serialize_field("categories", &IdentifierSlice(categories))?;
-                state.end()
-            }
-            CategoryPredicate::All { categories } => {
-                let mut state = serializer.serialize_struct("CategoryPredicate", 2)?;
-                state.serialize_field("type", "all")?;
-                state.serialize_field("categories", &IdentifierSlice(categories))?;
-                state.end()
-            }
-        }
-    }
-}
-
-struct ManifestEntriesWire<'a>(&'a [ResolvedEndpointManifestEntry]);
-
-impl Serialize for ManifestEntriesWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serialize_sequence(
-            serializer,
-            self.0.len(),
-            self.0.iter().map(ManifestEntryWire),
-        )
-    }
-}
-
-struct ManifestEntryWire<'a>(&'a ResolvedEndpointManifestEntry);
-
-impl Serialize for ManifestEntryWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("ResolvedEndpointManifestEntry", 5)?;
-        state.serialize_field("identity", &EndpointIdentityWire(&self.0.identity))?;
-        state.serialize_field(
-            "definition_schema",
-            &EndpointDefinitionSchemaWire(&self.0.definition_schema),
-        )?;
-        match &self.0.selector_schemas {
-            ResolvedEndpointSelectorSchemas::Query(resolution) => {
-                state.serialize_field("selector_schema", &SchemaResolutionWire(*resolution))?;
-            }
-        }
-        state.serialize_field("semantic_hash", &DisplayWire(self.0.semantic_hash))?;
-        state.serialize_field(
-            "analysis_projection_hash",
-            &DisplayWire(self.0.analysis_projection_hash),
-        )?;
-        state.end()
-    }
-}
-
-struct PrecedenceManifestWire<'a>(&'a PolicyPrecedenceManifest);
-
-impl Serialize for PrecedenceManifestWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("PolicyPrecedenceManifest", 1)?;
-        state.serialize_field("edges", &PrecedenceEdgesWire(&self.0.edges))?;
-        state.end()
-    }
-}
-
-struct PrecedenceEdgesWire<'a>(&'a [ResolvedPrecedenceEdge]);
-
-impl Serialize for PrecedenceEdgesWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serialize_sequence(
-            serializer,
-            self.0.len(),
-            self.0.iter().map(PrecedenceEdgeWire),
-        )
-    }
-}
-
-struct PrecedenceEdgeWire<'a>(&'a ResolvedPrecedenceEdge);
-
-impl Serialize for PrecedenceEdgeWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self.0 {
-            ResolvedPrecedenceEdge::Endpoint {
-                dominant,
-                dominated,
-            } => precedence_endpoint(serializer, "endpoint", dominant, dominated),
-            ResolvedPrecedenceEdge::FindingCombination {
-                dominant,
-                dominated,
-            } => precedence_ids(
-                serializer,
-                "finding_combination",
-                dominant.as_str(),
-                dominated.as_str(),
-            ),
-            ResolvedPrecedenceEdge::TypestateEvent {
-                dominant,
-                dominated,
-            } => precedence_ids(
-                serializer,
-                "typestate_event",
-                dominant.as_str(),
-                dominated.as_str(),
-            ),
-            ResolvedPrecedenceEdge::TypestateExpectation {
-                dominant,
-                dominated,
-            } => precedence_ids(
-                serializer,
-                "typestate_expectation",
-                dominant.as_str(),
-                dominated.as_str(),
-            ),
-        }
-    }
-}
-
-fn precedence_endpoint<S>(
-    serializer: S,
-    kind: &'static str,
-    dominant: &ResolvedEndpointIdentity,
-    dominated: &ResolvedEndpointIdentity,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    serialize_precedence_edge(
-        serializer,
-        kind,
-        &EndpointIdentityWire(dominant),
-        &EndpointIdentityWire(dominated),
-    )
-}
-
-fn precedence_ids<S>(
-    serializer: S,
-    kind: &'static str,
-    dominant: &str,
-    dominated: &str,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    serialize_precedence_edge(serializer, kind, dominant, dominated)
-}
-
-fn serialize_precedence_edge<S, D, O>(
-    serializer: S,
-    kind: &'static str,
-    dominant: &D,
-    dominated: &O,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-    D: Serialize + ?Sized,
-    O: Serialize + ?Sized,
-{
-    let mut state = serializer.serialize_struct("ResolvedPrecedenceEdge", 3)?;
-    state.serialize_field("type", kind)?;
-    state.serialize_field("dominant", dominant)?;
-    state.serialize_field("dominated", dominated)?;
-    state.end()
-}
-
-struct EndpointIdentitiesWire<'a>(&'a [ResolvedEndpointIdentity]);
-
-impl Serialize for EndpointIdentitiesWire<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serialize_sequence(
-            serializer,
-            self.0.len(),
-            self.0.iter().map(EndpointIdentityWire),
-        )
-    }
-}
-
-struct IdentifierSlice<'a, T>(&'a [T]);
-
-impl<T: AsRef<str>> Serialize for IdentifierSlice<'_, T> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serialize_sequence(
-            serializer,
-            self.0.len(),
-            self.0.iter().map(|value| value.as_ref()),
-        )
-    }
-}
-
-fn serialize_sequence<S, I>(serializer: S, len: usize, values: I) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-    I: IntoIterator,
-    I::Item: Serialize,
-{
-    let mut sequence = serializer.serialize_seq(Some(len))?;
-    for value in values {
-        sequence.serialize_element(&value)?;
-    }
-    sequence.end()
-}
-
-struct DisplayWire<T>(T);
-
-impl<T: fmt::Display> Serialize for DisplayWire<T> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.collect_str(&self.0)
-    }
-}
-
-/// Stable byte range in one policy source identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-pub struct PolicySourceRange {
-    start: u64,
-    end: u64,
-}
-
-impl PolicySourceRange {
-    pub fn new(start: u64, end: u64) -> Result<Self, PolicyReportValueError> {
-        if start > end {
-            return Err(PolicyReportValueError::ReversedSourceRange { start, end });
-        }
-        Ok(Self { start, end })
-    }
-
-    pub const fn start(&self) -> u64 {
-        self.start
-    }
-
-    pub const fn end(&self) -> u64 {
-        self.end
-    }
-}
-
-impl TryFrom<Range<usize>> for PolicySourceRange {
-    type Error = PolicyReportValueError;
-
-    fn try_from(range: Range<usize>) -> Result<Self, Self::Error> {
-        Self::new(
-            u64::try_from(range.start).map_err(|_| PolicyReportValueError::SourceRangeOverflow)?,
-            u64::try_from(range.end).map_err(|_| PolicyReportValueError::SourceRangeOverflow)?,
-        )
-    }
-}
-
-/// One load/coordinator diagnostic in the canonical report document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyReportDiagnostic {
-    code: PolicyReportDiagnosticCode,
-    severity: PolicyDiagnosticSeverity,
-    message: String,
-    source: Option<PolicySourceIdentity>,
-    byte_range: Option<PolicySourceRange>,
-    related: Vec<PolicySourceRelatedDiagnostic>,
-    omitted_related_locations_lower_bound: RelatedLocationOmissions,
-}
-
-impl PolicyReportDiagnostic {
-    pub fn try_new(
-        code: PolicyReportDiagnosticCode,
-        severity: PolicyDiagnosticSeverity,
-        message: impl Into<String>,
-        source: Option<PolicySourceIdentity>,
-        byte_range: Option<PolicySourceRange>,
-        mut related: Vec<PolicySourceRelatedDiagnostic>,
-        omitted_related_locations_lower_bound: RelatedLocationOmissions,
-    ) -> Result<Self, PolicyReportValueError> {
-        let message = validate_and_tighten_text(message.into(), "report diagnostic message")?;
-        if source.is_none() && byte_range.is_some() {
-            return Err(PolicyReportValueError::RangeWithoutSource);
-        }
-        if related.len() > MAX_REPORT_RELATED_DIAGNOSTICS {
-            return Err(PolicyReportValueError::TooManyRelatedDiagnostics {
-                max: MAX_REPORT_RELATED_DIAGNOSTICS,
-            });
-        }
-        for item in &mut related {
-            item.message = validate_and_tighten_text(
-                std::mem::take(&mut item.message),
-                "related diagnostic message",
-            )?;
-            if item.range.start > item.range.end {
-                return Err(PolicyReportValueError::ReversedSourceRange {
-                    start: u64::try_from(item.range.start).unwrap_or(u64::MAX),
-                    end: u64::try_from(item.range.end).unwrap_or(u64::MAX),
-                });
-            }
-        }
-        related.sort_by(|left, right| {
-            (
-                left.source.as_str(),
-                left.range.start,
-                left.range.end,
-                left.message.as_str(),
-            )
-                .cmp(&(
-                    right.source.as_str(),
-                    right.range.start,
-                    right.range.end,
-                    right.message.as_str(),
-                ))
-        });
-        related.dedup();
-        super::finding::tighten_vec(&mut related);
-        Ok(Self {
-            code,
-            severity,
-            message,
-            source,
-            byte_range,
-            related,
-            omitted_related_locations_lower_bound,
         })
     }
-
-    pub const fn code(&self) -> PolicyReportDiagnosticCode {
-        self.code
-    }
-
-    pub const fn severity(&self) -> PolicyDiagnosticSeverity {
-        self.severity
-    }
-
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-
-    pub const fn source(&self) -> Option<&PolicySourceIdentity> {
-        self.source.as_ref()
-    }
-
-    pub const fn byte_range(&self) -> Option<PolicySourceRange> {
-        self.byte_range
-    }
-
-    pub fn related(&self) -> &[PolicySourceRelatedDiagnostic] {
-        &self.related
-    }
-
-    pub const fn omitted_related_locations_lower_bound(&self) -> RelatedLocationOmissions {
-        self.omitted_related_locations_lower_bound
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PolicyReportDiagnosticCode {
-    WorkspaceSnapshotDeadlineExceeded,
-    DiffBaseDeadlineExceeded,
-    DiffBaseUnreliable,
-    DiffBasePolicyUnqualified,
-    SuppressionLoadFailed,
-    SuppressionAuditRetentionExceeded,
-    ScopeLoadFailed,
-    ScopeAuditRetentionExceeded,
-    BaselineLoadFailed,
-    BaselineAuditRetentionExceeded,
-    PacksLoadFailed,
-    PackActivationFailed,
-    /// The built-in policy catalog rejected a configured pack (#10941). An
-    /// error when the batch's built-in selection may be missing its policies,
-    /// otherwise a warning.
-    BuiltinPolicyPackRejected,
-    /// The built-in policy catalog rejected one policy of a loaded pack, such
-    /// as one whose pinned identity is stale (#10941). An error when the
-    /// batch's built-in selection would have included it, otherwise a
-    /// warning.
-    BuiltinPolicyRejected,
-    /// A policy that reads the identifier typo table ran while the built-in
-    /// catalog's table may be incomplete (#10941).
-    IdentifierTyposIncomplete,
-    /// A policy that reads every registered catalog ran while the built-in
-    /// catalog failed or rejected a pack that may have supplied catalogs
-    /// (#10941).
-    PackCatalogsIncomplete,
-    /// A reviewed model under `.bifrost/semantic-models/` could not be
-    /// discovered, compiled, registered, or activated (#2493).
-    WorkspaceModelLoadFailed,
-    /// A reviewed workspace model is registered but held back by its own
-    /// review gate, so it contributes nothing to this run (#2493).
-    WorkspaceModelInert,
-    /// A standard-library pack selected without an exact project toolchain.
-    ApproximateStandardLibrary,
-    /// A selected Rust dependency declaration pack uses a recorded nearby
-    /// rustdoc artifact or feature superset.
-    ApproximateDependencyArtifact,
-    PolicyLoadFailed,
-    PolicyParseFailed,
-    PolicyValidationFailed,
-    NotExecutableEndpoint,
-    DuplicatePolicyId,
-    DuplicateEndpointId,
-    PolicyCountLimit,
-    EndpointCountLimit,
-    MatchDirectoryLimit,
-    MatchDirectoryManifestMismatch,
-    UnsupportedPolicySchemaVersion,
-    UnsupportedRqlSchemaVersion,
-    ConflictingRqlSchemaVersion,
-    ExplicitPolicySchemaVersionRequired,
-    ExplicitRqlSchemaVersionRequired,
-}
+pub use brokk_bifrost_policy_api::{
+    PolicyReportDiagnosticCode, PolicyReportValueError, PolicySourceRange,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PolicyReportValueError {
-    EmptyText {
-        field: &'static str,
-    },
-    TextTooLong {
-        field: &'static str,
-        max_bytes: usize,
-    },
-    UnsafeText {
-        field: &'static str,
-    },
-    ReversedSourceRange {
-        start: u64,
-        end: u64,
-    },
-    SourceRangeOverflow,
-    RangeWithoutSource,
-    TooManyRelatedDiagnostics {
-        max: usize,
-    },
-}
-
-impl fmt::Display for PolicyReportValueError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyText { field } => write!(formatter, "{field} must not be empty"),
-            Self::TextTooLong { field, max_bytes } => {
-                write!(formatter, "{field} must be at most {max_bytes} bytes")
-            }
-            Self::UnsafeText { field } => {
-                write!(
-                    formatter,
-                    "{field} must not contain control or bidi characters"
-                )
-            }
-            Self::ReversedSourceRange { start, end } => {
-                write!(formatter, "source range start {start} exceeds end {end}")
-            }
-            Self::SourceRangeOverflow => formatter.write_str("source range does not fit in u64"),
-            Self::RangeWithoutSource => {
-                formatter.write_str("a report diagnostic byte range requires a source identity")
-            }
-            Self::TooManyRelatedDiagnostics { max } => {
-                write!(
-                    formatter,
-                    "a report diagnostic accepts at most {max} related diagnostics"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for PolicyReportValueError {}
-
-impl RetainedSize for PolicyReportDiagnostic {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.message.capacity())
-            .saturating_add(retained_extra(&self.source))
-            .saturating_add(retained_extra(&self.related))
-    }
-}
-
-impl RetainedSize for PolicySourceRelatedDiagnostic {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(retained_extra(&self.source))
-            .saturating_add(self.message.capacity())
-    }
-}
-
-impl Serialize for PolicySourceIdentity {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl Serialize for PolicySourceRelatedDiagnostic {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("PolicySourceRelatedDiagnostic", 3)?;
-        state.serialize_field("source", &self.source)?;
-        state.serialize_field("byte_range", &SerializableRange(&self.range))?;
-        state.serialize_field("message", &self.message)?;
-        state.end()
-    }
-}
-
-struct SerializableRange<'a>(&'a Range<usize>);
-
-impl Serialize for SerializableRange<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("PolicySourceRange", 2)?;
-        state.serialize_field("start", &self.0.start)?;
-        state.serialize_field("end", &self.0.end)?;
-        state.end()
-    }
-}
-
-fn validate_and_tighten_text(
-    value: String,
-    field: &'static str,
-) -> Result<String, PolicyReportValueError> {
-    if value.is_empty() {
-        return Err(PolicyReportValueError::EmptyText { field });
-    }
-    if value.len() > MAX_REPORT_TEXT_BYTES {
-        return Err(PolicyReportValueError::TextTooLong {
-            field,
-            max_bytes: MAX_REPORT_TEXT_BYTES,
-        });
-    }
-    if value
-        .chars()
-        .any(crate::render::should_escape_text_character)
-    {
-        return Err(PolicyReportValueError::UnsafeText { field });
-    }
-    Ok(tight_string(value))
-}
+pub use brokk_bifrost_policy_api::PolicyReportDiagnostic;
 
 fn tight_string(value: String) -> String {
     let mut value = value;
@@ -1315,1616 +134,35 @@ fn tight_string(value: String) -> String {
 // a report descriptor owns. These deliberately count the cloned typed values,
 // not a serialized approximation.
 
-impl RetainedSize for PolicyMessageSpec {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>().saturating_add(match self {
-            Self::Static { text } => text.capacity(),
-            Self::Generated { .. } => 0,
-        })
-    }
-}
-
-impl RetainedSize for PolicySeveritySpec {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-    }
-}
-
-impl RetainedSize for ResolvedCatalogIdentity {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>().saturating_add(retained_extra(&self.name))
-    }
-}
-
-impl RetainedSize for ResolvedEndpointIdentity {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>().saturating_add(match self {
-            Self::Local {
-                policy_id,
-                entry_id,
-            } => retained_extra(policy_id).saturating_add(retained_extra(entry_id)),
-            Self::Catalog { catalog, entry_id } => {
-                retained_extra(catalog).saturating_add(retained_extra(entry_id))
-            }
-            Self::MatchEndpoint { endpoint_id } => retained_extra(endpoint_id),
-        })
-    }
-}
-
-impl RetainedSize for PolicyEndpointBinding {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>().saturating_add(match self {
-            Self::ArgumentName { name } => name.capacity(),
-            Self::ReturnValue { path: Some(path) } => {
-                use brokk_bifrost_analysis::analyzer::semantic::PatternProjectionStep;
-                std::mem::size_of_val(path.as_ref()).saturating_add(
-                    path.iter()
-                        .map(|step| match step {
-                            PatternProjectionStep::Tuple(_) | PatternProjectionStep::Element => 0,
-                            PatternProjectionStep::Named(name) => name.len(),
-                            PatternProjectionStep::Variant { declaration } => declaration.len(),
-                        })
-                        .sum::<usize>(),
-                )
-            }
-            _ => 0,
-        })
-    }
-}
-
-impl RetainedSize for EndpointTaintSemantics {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>().saturating_add(match self {
-            Self::Source { labels, .. } => retained_extra(labels),
-            Self::Sink {
-                accepts,
-                tags,
-                impacts,
-            } => retained_extra(accepts)
-                .saturating_add(retained_extra(tags))
-                .saturating_add(retained_extra(impacts)),
-        })
-    }
-}
-
-impl RetainedSize for ResolvedEndpointModel {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.display_name.capacity())
-            .saturating_add(retained_extra(&self.categories))
-            .saturating_add(retained_extra(&self.binding))
-            .saturating_add(retained_extra(&self.taint))
-            .saturating_add(retained_extra(&self.supersedes))
-    }
-}
-
-impl RetainedSize for EndpointOrigin {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>().saturating_add(match self {
-            Self::PolicyLocal { path } => retained_extra(path),
-            Self::Catalog { catalog } => retained_extra(catalog),
-            Self::ExactMatch { path, source }
-            | Self::MatchDirectory { path, source }
-            | Self::EndpointSetFile { path, source } => {
-                retained_extra(path).saturating_add(retained_extra(source))
-            }
-        })
-    }
-}
-
-impl RetainedSize for ResolvedEndpointDependency {
-    fn retained_size(&self) -> usize {
-        let origins_extra = retained_vec_size_from_parts(self.origins(), self.origins_capacity())
-            .saturating_sub(size_of::<Vec<EndpointOrigin>>());
-        size_of::<Self>()
-            .saturating_add(retained_extra(self.identity()))
-            .saturating_add(retained_extra(self.selector_path()))
-            .saturating_add(retained_extra(self.model()))
-            .saturating_add(origins_extra)
-    }
-}
-
-impl RetainedSize for ResolvedEndpointSetDependency {
-    fn retained_size(&self) -> usize {
-        let entries_extra = retained_vec_size_from_parts(self.entries(), self.entries_capacity())
-            .saturating_sub(size_of::<Vec<super::resolved::PolicyDependencyPath>>());
-        size_of::<Self>()
-            .saturating_add(retained_extra(self.source()))
-            .saturating_add(entries_extra)
-    }
-}
-
-impl RetainedSize for ResolvedEndpointManifestEntry {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>().saturating_add(retained_extra(&self.identity))
-    }
-}
-
-impl RetainedSize for CategoryPredicate {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>().saturating_add(match self {
-            Self::Any { categories } | Self::All { categories } => retained_extra(categories),
-        })
-    }
-}
-
-impl RetainedSize for ResolvedMatchDirectoryManifest {
-    fn retained_size(&self) -> usize {
-        let selected_extra =
-            retained_vec_size_from_parts(self.selected(), self.selected_capacity())
-                .saturating_sub(size_of::<Vec<ResolvedEndpointManifestEntry>>());
-        size_of::<Self>()
-            .saturating_add(retained_extra(self.path()))
-            .saturating_add(retained_extra(self.directory()))
-            .saturating_add(retained_extra(self.categories()))
-            .saturating_add(selected_extra)
-    }
-}
-
-impl RetainedSize for ResolvedPrecedenceEdge {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>().saturating_add(match self {
-            Self::Endpoint {
-                dominant,
-                dominated,
-            } => retained_extra(dominant).saturating_add(retained_extra(dominated)),
-            Self::FindingCombination {
-                dominant,
-                dominated,
-            } => retained_extra(dominant).saturating_add(retained_extra(dominated)),
-            Self::TypestateEvent {
-                dominant,
-                dominated,
-            } => retained_extra(dominant).saturating_add(retained_extra(dominated)),
-            Self::TypestateExpectation {
-                dominant,
-                dominated,
-            } => retained_extra(dominant).saturating_add(retained_extra(dominated)),
-        })
-    }
-}
-
-impl RetainedSize for PolicyPrecedenceManifest {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>().saturating_add(retained_extra(&self.edges))
-    }
-}
-
-macro_rules! fixed_report_type_retained_size {
-    ($($type:ty),+ $(,)?) => {
-        $(
-            impl RetainedSize for $type {
-                fn retained_size(&self) -> usize {
-                    size_of::<Self>()
-                }
-            }
-        )+
-    };
-}
-
-fixed_report_type_retained_size!(
-    SchemaVersionResolution,
-    EndpointDefinitionSchemaResolution,
-    EndpointSemanticHash,
-    EndpointAnalysisProjectionHash,
-    EndpointSetSemanticHash,
-    MatchSetManifestHash,
-    TaintCatalogHash,
-    EndpointRole,
-    PolicyReportDiagnosticCode,
-    PolicySourceRange,
-    PolicyStageTiming,
-    PolicyDependencyPackActivationMode,
-);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PolicyExecutionStage {
-    PolicySelection,
-    SuppressionPreflight,
-    WorkspaceSnapshot,
-    PolicyRegistration,
-    PolicyPreparation,
-    DiffBase,
-    PolicyEvaluation,
-    ReportConstruction,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PolicyExecutionTermination {
-    DeadlineExceeded,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct PolicyStageTiming {
-    stage: PolicyExecutionStage,
-    elapsed_ms: u64,
-}
-
-impl PolicyStageTiming {
-    pub const fn new(stage: PolicyExecutionStage, elapsed_ms: u64) -> Self {
-        Self { stage, elapsed_ms }
-    }
-
-    pub fn from_duration(stage: PolicyExecutionStage, elapsed: std::time::Duration) -> Self {
-        Self::new(
-            stage,
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-        )
-    }
-
-    pub const fn stage(&self) -> PolicyExecutionStage {
-        self.stage
-    }
-
-    pub const fn elapsed_ms(&self) -> u64 {
-        self.elapsed_ms
-    }
-}
-
-/// Where each policy of a batch stood when the batch ended.
-///
-/// The lists are disjoint and say what happened to each policy, not where it
-/// sat in policy order: a parallel batch can finish a later policy before an
-/// earlier one, and a policy dispatched after the batch deadline can still
-/// finish when its work was already cached (#7557).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PolicyExecutionProgress {
-    /// Policies whose evaluation ended on its own, whatever its verdict.
-    pub completed: Vec<PolicyId>,
-    /// Policies the batch deadline stopped while they were running.
-    pub interrupted: Vec<PolicyId>,
-    /// Policies their own deadline stopped while the batch went on.
-    pub timed_out: Vec<PolicyId>,
-    /// Policies that had not started when the batch deadline passed.
-    pub pending: Vec<PolicyId>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct PolicyExecutionMetadata {
-    total_elapsed_ms: u64,
-    stage_timings: Vec<PolicyStageTiming>,
-    termination: Option<PolicyExecutionTermination>,
-    terminal_stage: Option<PolicyExecutionStage>,
-    /// The first interrupted policy in policy order, kept for readers of the
-    /// single-policy field that predates `interrupted_policy_ids`.
-    active_policy_id: Option<PolicyId>,
-    completed_policy_ids: Vec<PolicyId>,
-    pending_policy_ids: Vec<PolicyId>,
-    // Omitted when empty, so a report that ran to completion stays
-    // byte-identical to one written before these lists existed.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    interrupted_policy_ids: Vec<PolicyId>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    timed_out_policy_ids: Vec<PolicyId>,
-}
-
-impl PolicyExecutionMetadata {
-    fn maximum_retained_size(policy_count: usize) -> usize {
-        size_of::<Self>()
-            .saturating_add(
-                MAX_POLICY_EXECUTION_STAGES.saturating_mul(size_of::<PolicyStageTiming>()),
-            )
-            .saturating_add(
-                // The active policy is also one of the interrupted ones.
-                policy_count
-                    .min(MAX_POLICY_EXECUTION_PROGRESS_IDS)
-                    .saturating_add(1)
-                    .saturating_mul(size_of::<PolicyId>().saturating_add(200)),
-            )
-    }
-
-    pub fn try_new(
-        total_elapsed_ms: u64,
-        mut stage_timings: Vec<PolicyStageTiming>,
-        termination: Option<PolicyExecutionTermination>,
-        terminal_stage: Option<PolicyExecutionStage>,
-        active_policy_id: Option<PolicyId>,
-        progress: PolicyExecutionProgress,
-    ) -> Result<Self, PolicyExecutionMetadataError> {
-        let PolicyExecutionProgress {
-            completed: mut completed_policy_ids,
-            interrupted: mut interrupted_policy_ids,
-            timed_out: mut timed_out_policy_ids,
-            pending: mut pending_policy_ids,
-        } = progress;
-        if stage_timings.len() > MAX_POLICY_EXECUTION_STAGES {
-            return Err(PolicyExecutionMetadataError::TooManyStageTimings {
-                max: MAX_POLICY_EXECUTION_STAGES,
-            });
-        }
-        stage_timings.sort_by_key(PolicyStageTiming::stage);
-        if stage_timings
-            .windows(2)
-            .any(|pair| pair[0].stage == pair[1].stage)
-        {
-            return Err(PolicyExecutionMetadataError::DuplicateStageTiming);
-        }
-        if termination.is_some() != terminal_stage.is_some() {
-            return Err(PolicyExecutionMetadataError::InconsistentTermination);
-        }
-        if termination.is_none()
-            && (!interrupted_policy_ids.is_empty() || !pending_policy_ids.is_empty())
-        {
-            return Err(PolicyExecutionMetadataError::IncompleteProgressWithoutTermination);
-        }
-        if active_policy_id
-            .as_ref()
-            .is_some_and(|policy_id| !interrupted_policy_ids.contains(policy_id))
-            || (active_policy_id.is_none() && !interrupted_policy_ids.is_empty())
-        {
-            return Err(PolicyExecutionMetadataError::ActivePolicyNotInterrupted);
-        }
-
-        let mut all = Vec::with_capacity(
-            completed_policy_ids.len()
-                + interrupted_policy_ids.len()
-                + timed_out_policy_ids.len()
-                + pending_policy_ids.len(),
-        );
-        for ids in [
-            &mut completed_policy_ids,
-            &mut interrupted_policy_ids,
-            &mut timed_out_policy_ids,
-            &mut pending_policy_ids,
-        ] {
-            ids.sort();
-            if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-                return Err(PolicyExecutionMetadataError::DuplicatePolicyProgress);
-            }
-            all.extend(ids.iter());
-        }
-        if all.len() > MAX_POLICY_EXECUTION_PROGRESS_IDS {
-            return Err(PolicyExecutionMetadataError::TooManyPolicyProgressIds {
-                max: MAX_POLICY_EXECUTION_PROGRESS_IDS,
-            });
-        }
-        all.sort();
-        if all.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(PolicyExecutionMetadataError::OverlappingPolicyProgress);
-        }
-
-        super::finding::tighten_vec(&mut stage_timings);
-        super::finding::tighten_vec(&mut completed_policy_ids);
-        super::finding::tighten_vec(&mut interrupted_policy_ids);
-        super::finding::tighten_vec(&mut timed_out_policy_ids);
-        super::finding::tighten_vec(&mut pending_policy_ids);
-        Ok(Self {
-            total_elapsed_ms,
-            stage_timings,
-            termination,
-            terminal_stage,
-            active_policy_id,
-            completed_policy_ids,
-            pending_policy_ids,
-            interrupted_policy_ids,
-            timed_out_policy_ids,
-        })
-    }
-
-    pub const fn total_elapsed_ms(&self) -> u64 {
-        self.total_elapsed_ms
-    }
-
-    pub fn stage_timings(&self) -> &[PolicyStageTiming] {
-        &self.stage_timings
-    }
-
-    pub const fn termination(&self) -> Option<PolicyExecutionTermination> {
-        self.termination
-    }
-
-    pub const fn terminal_stage(&self) -> Option<PolicyExecutionStage> {
-        self.terminal_stage
-    }
-
-    pub const fn active_policy_id(&self) -> Option<&PolicyId> {
-        self.active_policy_id.as_ref()
-    }
-
-    pub fn completed_policy_ids(&self) -> &[PolicyId] {
-        &self.completed_policy_ids
-    }
-
-    pub fn pending_policy_ids(&self) -> &[PolicyId] {
-        &self.pending_policy_ids
-    }
-
-    pub fn interrupted_policy_ids(&self) -> &[PolicyId] {
-        &self.interrupted_policy_ids
-    }
-
-    pub fn timed_out_policy_ids(&self) -> &[PolicyId] {
-        &self.timed_out_policy_ids
-    }
-
-    /// Every list of policy progress, for a caller that rebuilds the metadata.
-    pub fn progress(&self) -> PolicyExecutionProgress {
-        PolicyExecutionProgress {
-            completed: self.completed_policy_ids.clone(),
-            interrupted: self.interrupted_policy_ids.clone(),
-            timed_out: self.timed_out_policy_ids.clone(),
-            pending: self.pending_policy_ids.clone(),
-        }
-    }
-}
-
-impl RetainedSize for PolicyExecutionMetadata {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(retained_extra(&self.active_policy_id))
-            .saturating_add(retained_extra(&self.stage_timings))
-            .saturating_add(retained_extra(&self.completed_policy_ids))
-            .saturating_add(retained_extra(&self.pending_policy_ids))
-            .saturating_add(retained_extra(&self.interrupted_policy_ids))
-            .saturating_add(retained_extra(&self.timed_out_policy_ids))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolicyExecutionMetadataError {
-    TooManyStageTimings { max: usize },
-    DuplicateStageTiming,
-    InconsistentTermination,
-    IncompleteProgressWithoutTermination,
-    ActivePolicyNotInterrupted,
-    DuplicatePolicyProgress,
-    TooManyPolicyProgressIds { max: usize },
-    OverlappingPolicyProgress,
-}
-
-impl fmt::Display for PolicyExecutionMetadataError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooManyStageTimings { max } => {
-                write!(
-                    formatter,
-                    "policy execution accepts at most {max} stage timings"
-                )
-            }
-            Self::DuplicateStageTiming => {
-                formatter.write_str("policy execution stage timings must be unique")
-            }
-            Self::InconsistentTermination => formatter.write_str(
-                "policy execution termination and terminal stage must be present together",
-            ),
-            Self::IncompleteProgressWithoutTermination => formatter.write_str(
-                "interrupted or pending policy progress requires an execution termination",
-            ),
-            Self::ActivePolicyNotInterrupted => formatter.write_str(
-                "the active policy must be interrupted, and interrupted policies need an active one",
-            ),
-            Self::DuplicatePolicyProgress => {
-                formatter.write_str("policy execution progress IDs must be unique")
-            }
-            Self::TooManyPolicyProgressIds { max } => write!(
-                formatter,
-                "policy execution accepts at most {max} progress policy IDs"
-            ),
-            Self::OverlappingPolicyProgress => formatter.write_str(
-                "policy execution completed, interrupted, timed-out, and pending policy IDs must not overlap",
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PolicyExecutionMetadataError {}
-
-/// Upper bound on retained fixed-finding entries in one diff review.
-///
-/// The counts always stay exact; only the entry list truncates, mirroring the
-/// report's other bounded collections.
-pub(crate) const MAX_DIFF_FIXED_FINDINGS: usize = 256;
-
-/// One base-revision finding identity that no head finding matched.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyDiffFixedFinding {
-    policy_id: PolicyId,
-    finding_id: PolicyFindingId,
-}
-
-impl PolicyDiffFixedFinding {
-    pub(crate) const fn new(policy_id: PolicyId, finding_id: PolicyFindingId) -> Self {
-        Self {
-            policy_id,
-            finding_id,
-        }
-    }
-
-    pub const fn policy_id(&self) -> &PolicyId {
-        &self.policy_id
-    }
-
-    pub const fn finding_id(&self) -> PolicyFindingId {
-        self.finding_id
-    }
-}
-
-impl RetainedSize for PolicyDiffFixedFinding {
-    fn retained_size(&self) -> usize {
-        retained_size_with_extra(self, retained_extra(&self.policy_id))
-    }
-}
-
-/// Top-level audit of one diff-aware evaluation against a base revision.
-///
-/// `unqualified_policies` records why each policy's base evidence was absent,
-/// incomplete, or stale. Their findings carry no diff decision and use the
-/// ordinary full gate. Other policies may still carry classifications from
-/// independently verified complete base evidence. `degraded` records an
-/// unreliable aggregate base verdict and keeps the overall scan fail-closed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyDiffUnqualifiedPolicy {
-    policy_id: PolicyId,
-    completion: String,
-    completion_detail: String,
-    diagnostics: Vec<String>,
-}
-
-impl PolicyDiffUnqualifiedPolicy {
-    pub(crate) fn new(
-        policy_id: PolicyId,
-        completion: impl Into<String>,
-        completion_detail: impl Into<String>,
-        mut diagnostics: Vec<String>,
-    ) -> Self {
-        diagnostics.sort_unstable();
-        diagnostics.dedup();
-        super::finding::tighten_vec(&mut diagnostics);
-        let mut completion = completion.into();
-        let mut completion_detail = completion_detail.into();
-        completion = tight_string(completion);
-        completion_detail = tight_string(completion_detail);
-        Self {
-            policy_id,
-            completion,
-            completion_detail,
-            diagnostics,
-        }
-    }
-
-    pub fn policy_id(&self) -> &PolicyId {
-        &self.policy_id
-    }
-
-    pub fn completion(&self) -> &str {
-        &self.completion
-    }
-
-    pub fn completion_detail(&self) -> &str {
-        &self.completion_detail
-    }
-
-    pub fn diagnostics(&self) -> &[String] {
-        &self.diagnostics
-    }
-}
-
-impl RetainedSize for PolicyDiffUnqualifiedPolicy {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.policy_id.as_str().len())
-            .saturating_add(self.completion.capacity())
-            .saturating_add(self.completion_detail.capacity())
-            .saturating_add(retained_extra(&self.diagnostics))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyDiffReview {
-    base_revision: String,
-    base_commit: String,
-    degraded: bool,
-    unqualified_policies: Vec<PolicyDiffUnqualifiedPolicy>,
-    new_count: u64,
-    persisting_count: u64,
-    fixed_count: u64,
-    fixed: Vec<PolicyDiffFixedFinding>,
-    fixed_truncated: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PolicyDiffCounts {
-    pub new: u64,
-    pub persisting: u64,
-    pub fixed: u64,
-}
-
-impl PolicyDiffReview {
-    pub(crate) fn new(
-        base_revision: String,
-        base_commit: String,
-        degraded: bool,
-        mut unqualified_policies: Vec<PolicyDiffUnqualifiedPolicy>,
-        counts: PolicyDiffCounts,
-        mut fixed: Vec<PolicyDiffFixedFinding>,
-    ) -> Self {
-        assert!(
-            fixed.len() <= MAX_DIFF_FIXED_FINDINGS,
-            "diff review retains at most {MAX_DIFF_FIXED_FINDINGS} fixed findings, got {}",
-            fixed.len()
-        );
-        assert!(
-            counts.fixed >= u64::try_from(fixed.len()).expect("bounded list length fits u64"),
-            "diff review fixed_count {} is below the retained list length {}",
-            counts.fixed,
-            fixed.len()
-        );
-        unqualified_policies.sort_by(|left, right| left.policy_id.cmp(&right.policy_id));
-        assert!(
-            unqualified_policies
-                .windows(2)
-                .all(|pair| pair[0].policy_id != pair[1].policy_id),
-            "diff review contains at most one unqualified entry per policy"
-        );
-        // Sorted by the caller, not here: the caller truncates to
-        // `MAX_DIFF_FIXED_FINDINGS`, so ordering the list after truncation
-        // would leave the retained subset itself dependent on the order the
-        // caller enumerated its identities in.
-        debug_assert!(
-            fixed.is_sorted_by(|left, right| (left.policy_id.as_str(), left.finding_id)
-                <= (right.policy_id.as_str(), right.finding_id)),
-            "diff review fixed findings arrive sorted by (policy_id, finding_id), got {fixed:?}"
-        );
-        super::finding::tighten_vec(&mut fixed);
-        let fixed_truncated =
-            counts.fixed > u64::try_from(fixed.len()).expect("bounded list length fits u64");
-        Self {
-            base_revision,
-            base_commit,
-            degraded,
-            unqualified_policies,
-            new_count: counts.new,
-            persisting_count: counts.persisting,
-            fixed_count: counts.fixed,
-            fixed,
-            fixed_truncated,
-        }
-    }
-
-    pub fn base_revision(&self) -> &str {
-        &self.base_revision
-    }
-
-    pub fn base_commit(&self) -> &str {
-        &self.base_commit
-    }
-
-    pub const fn degraded(&self) -> bool {
-        self.degraded
-    }
-
-    pub fn unqualified_policies(&self) -> &[PolicyDiffUnqualifiedPolicy] {
-        &self.unqualified_policies
-    }
-
-    pub fn policy_is_qualified(&self, policy_id: &PolicyId) -> bool {
-        self.unqualified_policies
-            .binary_search_by(|unqualified| unqualified.policy_id.cmp(policy_id))
-            .is_err()
-    }
-
-    pub const fn new_count(&self) -> u64 {
-        self.new_count
-    }
-
-    pub const fn persisting_count(&self) -> u64 {
-        self.persisting_count
-    }
-
-    pub const fn fixed_count(&self) -> u64 {
-        self.fixed_count
-    }
-
-    pub fn fixed(&self) -> &[PolicyDiffFixedFinding] {
-        &self.fixed
-    }
-
-    pub const fn fixed_truncated(&self) -> bool {
-        self.fixed_truncated
-    }
-}
-
-impl RetainedSize for PolicyIncrementalRun {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.policy_id.as_str().len())
-            .saturating_add(
-                self.output_refusals.len()
-                    * std::mem::size_of::<(crate::units::OutputRefusalCause, u64)>(),
-            )
-            .saturating_add(
-                self.discarded_source_inventory
-                    .as_deref()
-                    .map_or(0, discarded_source_inventory_bytes),
-            )
-    }
-}
-
-fn discarded_source_inventory_bytes(inventory: &crate::finding::DiscardedSourceInventory) -> usize {
-    let gap = |gap: &crate::finding::DiscardedSelectorGap| {
-        size_of::<crate::finding::DiscardedSelectorGap>()
-            + gap.selector.capacity()
-            + gap.message.capacity()
-            + gap
-                .original_locator_refusal_code
-                .as_ref()
-                .map_or(0, String::capacity)
-            + gap.attributed_file.as_ref().map_or(0, String::capacity)
-    };
-    size_of::<crate::finding::DiscardedSourceInventory>()
-        + [
-            &inventory.locator_restored,
-            &inventory.lost_attributed,
-            &inventory.lost_unattributed,
-        ]
-        .into_iter()
-        .flatten()
-        .map(gap)
-        .sum::<usize>()
-        + inventory
-            .row_refusals_by_kind
-            .keys()
-            .map(|kind| size_of::<(String, u64)>() + kind.capacity())
-            .sum::<usize>()
-}
-
-impl RetainedSize for PolicyIncrementalReview {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>().saturating_add(retained_vec_size_from_parts(
-            self.policies(),
-            self.policies().len(),
-        ))
-    }
-}
-
-impl RetainedSize for PolicyDiffReview {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.base_revision.capacity())
-            .saturating_add(self.base_commit.capacity())
-            .saturating_add(retained_vec_size_from_parts(
-                &self.unqualified_policies,
-                self.unqualified_policies.len(),
-            ))
-            .saturating_add(retained_extra(&self.fixed))
-    }
-}
-
-/// Upper bound on retained pack-activation decisions in one review.
-///
-/// The truncation flag stays exact; only the entry list truncates, mirroring
-/// the report's other bounded collections.
-pub(crate) const MAX_PACK_ACTIVATION_DECISIONS: usize = 128;
-/// Upper bound on per-pack procedure-summary evidence retained in one
-/// activation decision. The count remains exact when this list truncates.
-pub(crate) const MAX_PACK_PROCEDURE_SUMMARY_EVIDENCE: usize = 128;
-
-/// How one pack or discovered dependency fared at activation (#1868, #1884).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PolicyPackDecisionStatus {
-    /// The pack activated for this run.
-    Selected,
-    /// A pack names the dependency but pins another exact version; the
-    /// reason names the installed and required versions.
-    VersionMismatch,
-    /// No pack exists for the dependency.
-    Missing,
-    /// A pack was found but its compatibility or selector rejected the
-    /// workspace evidence.
-    Incompatible,
-    /// A pack was rejected for another stated reason, for example a disable
-    /// control or a required review.
-    Rejected,
-}
-
-/// How dependency semantic-pack activation was selected for one policy run.
-///
-/// This is separate from individual pack decisions: a host can own
-/// activation without a workspace document, and a configured document can be
-/// deliberately empty while still needing an auditable report state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PolicyDependencyPackActivationMode {
-    /// The host used compatible discovered-pack defaults.
-    Default,
-    /// The workspace supplied explicit dependency-pack configuration.
-    Configured,
-    /// Dependency-pack activation was configured but no ecosystems were
-    /// selected for this workspace.
-    Disabled,
-}
-
-/// One activated procedure summary's reachability evidence.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct PolicyPackProcedureSummaryEvidence {
-    summary_id: String,
-    symbol: String,
-    match_count: u64,
-}
-
-impl PolicyPackProcedureSummaryEvidence {
-    pub(crate) fn new(summary_id: String, symbol: String, match_count: u64) -> Self {
-        Self {
-            summary_id,
-            symbol,
-            match_count,
-        }
-    }
-
-    pub fn summary_id(&self) -> &str {
-        &self.summary_id
-    }
-
-    pub fn symbol(&self) -> &str {
-        &self.symbol
-    }
-
-    pub const fn match_count(&self) -> u64 {
-        self.match_count
-    }
-}
-
-impl RetainedSize for PolicyPackProcedureSummaryEvidence {
-    fn retained_size(&self) -> usize {
-        retained_size_with_extras(self, [self.summary_id.capacity(), self.symbol.capacity()])
-    }
-}
-
-/// One pack-activation decision retained for attribution.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct PolicyPackDecision {
-    pack: String,
-    status: PolicyPackDecisionStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    summary_matches: Vec<PolicyPackProcedureSummaryEvidence>,
-    #[serde(skip_serializing_if = "is_false")]
-    summary_matches_truncated: bool,
-}
-
-impl PolicyPackDecision {
-    pub(crate) const fn new(
-        pack: String,
-        status: PolicyPackDecisionStatus,
-        reason: Option<String>,
-    ) -> Self {
-        Self {
-            pack,
-            status,
-            reason,
-            summary_matches: Vec::new(),
-            summary_matches_truncated: false,
-        }
-    }
-
-    pub(crate) fn with_summary_matches(
-        mut self,
-        mut summary_matches: Vec<PolicyPackProcedureSummaryEvidence>,
-    ) -> Self {
-        summary_matches.sort();
-        summary_matches.dedup();
-        self.summary_matches_truncated =
-            summary_matches.len() > MAX_PACK_PROCEDURE_SUMMARY_EVIDENCE;
-        summary_matches.truncate(MAX_PACK_PROCEDURE_SUMMARY_EVIDENCE);
-        super::finding::tighten_vec(&mut summary_matches);
-        self.summary_matches = summary_matches;
-        self
-    }
-
-    pub fn pack(&self) -> &str {
-        &self.pack
-    }
-
-    pub const fn status(&self) -> PolicyPackDecisionStatus {
-        self.status
-    }
-
-    pub fn reason(&self) -> Option<&str> {
-        self.reason.as_deref()
-    }
-
-    pub fn summary_matches(&self) -> &[PolicyPackProcedureSummaryEvidence] {
-        &self.summary_matches
-    }
-
-    pub const fn summary_matches_truncated(&self) -> bool {
-        self.summary_matches_truncated
-    }
-}
-
-impl RetainedSize for PolicyPackDecision {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.pack.capacity())
-            .saturating_add(self.reason.as_ref().map_or(0, String::capacity))
-            .saturating_add(retained_extra(&self.summary_matches))
-    }
-}
-
-/// Top-level audit of semantic-pack activation for one evaluation (#1868).
-/// Records whether dependency packs used the absent-document default, an
-/// explicit ecosystem configuration, or explicit disablement, and includes
-/// reviewed models under `.bifrost/semantic-models/` when that route ran.
-/// Intrinsic shipped models alone do not add this optional review (#2493).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyPackActivationReview {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    host_activation:
-        Option<brokk_bifrost_analysis::analyzer::semantic_model::HostActivationMetadata>,
-    document_path: String,
-    dependency_mode: PolicyDependencyPackActivationMode,
-    ecosystems: Vec<String>,
-    complete: bool,
-    decisions: Vec<PolicyPackDecision>,
-    decisions_truncated: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    catalogs: Vec<PolicyCatalogIdentity>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct PolicyCatalogIdentity {
-    name: String,
-    version: u32,
-    sha256: String,
-}
-
-impl PolicyPackActivationReview {
-    pub(crate) fn set_host_activation(
-        &mut self,
-        metadata: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationMetadata,
-    ) {
-        self.host_activation = Some(metadata);
-    }
-    pub(crate) fn set_catalogs(&mut self, catalogs: Vec<ResolvedCatalogIdentity>) {
-        self.catalogs = catalogs
-            .into_iter()
-            .map(|catalog| PolicyCatalogIdentity {
-                name: catalog.name.to_string(),
-                version: catalog.version,
-                sha256: catalog.semantic_hash.to_string(),
-            })
-            .collect();
-        super::finding::tighten_vec(&mut self.catalogs);
-    }
-
-    pub(crate) fn new_with_mode(
-        document_path: String,
-        dependency_mode: PolicyDependencyPackActivationMode,
-        ecosystems: Vec<String>,
-        complete: bool,
-        mut decisions: Vec<PolicyPackDecision>,
-    ) -> Self {
-        decisions.sort();
-        decisions.dedup();
-        let decisions_truncated = decisions.len() > MAX_PACK_ACTIVATION_DECISIONS;
-        decisions.truncate(MAX_PACK_ACTIVATION_DECISIONS);
-        super::finding::tighten_vec(&mut decisions);
-        Self {
-            host_activation: None,
-            document_path,
-            dependency_mode,
-            ecosystems,
-            complete,
-            decisions,
-            decisions_truncated,
-            catalogs: Vec::new(),
-        }
-    }
-
-    pub fn document_path(&self) -> &str {
-        &self.document_path
-    }
-
-    pub const fn dependency_mode(&self) -> PolicyDependencyPackActivationMode {
-        self.dependency_mode
-    }
-
-    /// The activated ecosystem labels, in stable order.
-    pub fn ecosystems(&self) -> &[String] {
-        &self.ecosystems
-    }
-
-    /// Whether discovery, preparation, and publication all completed.
-    pub const fn complete(&self) -> bool {
-        self.complete
-    }
-
-    pub fn decisions(&self) -> &[PolicyPackDecision] {
-        &self.decisions
-    }
-
-    pub const fn decisions_truncated(&self) -> bool {
-        self.decisions_truncated
-    }
-}
-
-impl RetainedSize for PolicyPackActivationReview {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.host_activation.as_ref().map_or(0, |host| {
-                host.inventory_sha256.capacity() + host.approval_identity.capacity()
-            }))
-            .saturating_add(self.document_path.capacity())
-            .saturating_add(
-                self.ecosystems
-                    .iter()
-                    .map(|ecosystem| size_of::<String>().saturating_add(ecosystem.capacity()))
-                    .fold(0_usize, usize::saturating_add),
-            )
-            .saturating_add(retained_extra(&self.decisions))
-            .saturating_add(self.catalogs.capacity() * size_of::<PolicyCatalogIdentity>())
-            .saturating_add(
-                self.catalogs
-                    .iter()
-                    .map(|catalog| catalog.name.capacity() + catalog.sha256.capacity())
-                    .sum::<usize>(),
-            )
-    }
-}
-
-/// The optional top-level reviews a report attaches when the matching input
-/// (a diff base, workspace pack configuration, or a baseline document) is
-/// present. Each review is emitted only when its corresponding input is
-/// present; otherwise the report omits these optional fields (#1880, #1868,
-/// #1881, #2493).
-///
-/// Folding the three into one collection gives them a single retained-size
-/// accounting site (the `RetainedSize` impl below) instead of a bespoke
-/// helper and bespoke arithmetic per field spread across every builder fit
-/// path (#1890). A fourth optional review joins by adding a field here, one
-/// line to `retained_size`, one accessor, and one typed `set_*` method on
-/// `PolicyReportBuilder` -- no other fit path changes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct PolicyOptionalReviews {
-    diff: Option<PolicyDiffReview>,
-    incremental: Option<PolicyIncrementalReview>,
-    packs: Option<PolicyPackActivationReview>,
-    baseline: Option<PolicyBaselineReview>,
-    inline_suppressions: Option<super::inline_suppression::PolicyInlineSuppressionReview>,
-}
-
-impl PolicyOptionalReviews {
-    const fn diff(&self) -> Option<&PolicyDiffReview> {
-        self.diff.as_ref()
-    }
-
-    const fn incremental(&self) -> Option<&PolicyIncrementalReview> {
-        self.incremental.as_ref()
-    }
-
-    const fn packs(&self) -> Option<&PolicyPackActivationReview> {
-        self.packs.as_ref()
-    }
-
-    const fn baseline(&self) -> Option<&PolicyBaselineReview> {
-        self.baseline.as_ref()
-    }
-
-    const fn inline_suppressions(
-        &self,
-    ) -> Option<&super::inline_suppression::PolicyInlineSuppressionReview> {
-        self.inline_suppressions.as_ref()
-    }
-
-    /// Count of the reviews that are present, for the additive field count
-    /// in [`PolicyReportDocument`]'s manual `Serialize` impl.
-    fn present_count(&self) -> usize {
-        usize::from(self.diff.is_some())
-            + usize::from(self.incremental.is_some())
-            + usize::from(self.packs.is_some())
-            + usize::from(self.baseline.is_some())
-            + usize::from(self.inline_suppressions.is_some())
-    }
-}
-
-impl RetainedSize for PolicyOptionalReviews {
-    fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(retained_extra(&self.diff))
-            .saturating_add(retained_extra(&self.incremental))
-            .saturating_add(retained_extra(&self.packs))
-            .saturating_add(retained_extra(&self.baseline))
-            .saturating_add(retained_extra(&self.inline_suppressions))
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn default_test_evaluation_context() -> PolicyReportEvaluationContext {
-    let options = super::coordinator::PolicyEvaluationOptions::new(
-        super::suppression::PolicyEvaluationDate::from_ymd(2026, 7, 27)
-            .expect("fixed test date is valid"),
-    );
-    PolicyReportEvaluationContext::new(
-        options.evaluation_date(),
-        options
-            .suppressions()
-            .source_states(super::suppression::PolicySuppressionDocumentState::NotFound),
-        options.scope(),
-        super::scope::PolicyScopeDocumentState::NotFound,
-    )
-}
-
-/// The sole canonical input to every policy-report renderer.
-#[derive(Debug, Clone)]
-pub struct PolicyReportDocument {
-    schema_version: u32,
-    evaluation: PolicyReportEvaluationContext,
-    execution: PolicyExecutionMetadata,
-    rules: Vec<PolicyRuleDescriptor>,
-    runs: Vec<PolicyRun>,
-    suppressions: Vec<PolicySuppressionReview>,
-    scope: Vec<PolicyScopeReview>,
-    reviews: PolicyOptionalReviews,
-    diagnostics: Vec<PolicyReportDiagnostic>,
-    diagnostics_truncated: bool,
-    omitted_diagnostics_lower_bound: u64,
-    worst_omitted_diagnostic_severity: Option<PolicyDiagnosticSeverity>,
-}
+pub use brokk_bifrost_policy_api::{
+    PolicyExecutionStage, PolicyExecutionTermination, PolicyStageTiming,
+};
+
+pub use brokk_bifrost_policy_api::{
+    PolicyExecutionMetadata, PolicyExecutionMetadataError, PolicyExecutionProgress,
+};
+
+pub use brokk_bifrost_policy_api::{
+    MAX_DIFF_FIXED_FINDINGS, PolicyDiffCounts, PolicyDiffFixedFinding, PolicyDiffReview,
+    PolicyDiffUnqualifiedPolicy,
+};
+
+pub use brokk_bifrost_policy_api::{
+    MAX_PACK_ACTIVATION_DECISIONS, MAX_PACK_PROCEDURE_SUMMARY_EVIDENCE,
+    PolicyDependencyPackActivationMode, PolicyPackActivationReview, PolicyPackDecision,
+    PolicyPackDecisionStatus, PolicyPackProcedureSummaryEvidence,
+};
+
+pub use brokk_bifrost_policy_api::{PolicyIndexLanguage, PolicyIndexReview};
+
+pub(crate) use brokk_bifrost_policy_api::PolicyOptionalReviews;
 
 #[cfg(test)]
 mod render_contract_tests;
 
-impl PolicyReportDocument {
-    // #11266: optional evaluation_location separates evidence from suppression coverage.
-    // #11466: allocated version 17 adds optional typed return-value paths above master 13.
-    // #10985: subject bounds and explicit root/evaluation diagnostic scope.
-    // #11266 introduced optional evaluation_location in version 8.
-    // #10984 adds required related-location omission knowledge in version 12.
-    // #11267: carry source omission count exactness through findings and report projections.
-    // #11420 introduced version 9; typed pointer evidence uses master + 1.
-    // #10941: version 13 adds the report diagnostic codes
-    // builtin-policy-pack-rejected, builtin-policy-rejected,
-    // identifier-typos-incomplete and pack-catalogs-incomplete.
-    // #11534: typed internal_error diagnostics for a policy whose store read failed; 15 as the
-    // coordinator assigned (master 13 after #10941; 14 and 16 are held by #11615 and #11658).
-    // #11466: allocated version 17 adds optional projected return-value source paths.
-    // #11949: allocated version 18 adds the environment_bounded_work_limit diagnostic code.
-    // #11321: effective grants, census, budget refusals and typed diagnostic_causes.
-    // #12105: master schema 20.
-    // #11532: FINAL 21, assigned above master b56a4fbf3a schema 20.
-    // #12111: schema 22 adds typed retention omission dimensions and removes the batch finding cap.
-    // #12936: refusal omissions exclude native non-UTF-8 sites, declared by a flag.
-    // #11997 assigned schema 24 above #13037's 23. The endpoint-role
-    // inconclusive/unresolved reporting in this batch is the next change, so
-    // it keeps schema 25, strictly above every landed version.
-    // #13095 Slice 2: additive runs[].scope.kind = "selected-roots" (seed_files)
-    // and typed resident-fallback attribution on workspace scope. Coordinator
-    // assigns the final number on the final base before integration.
-    pub const SCHEMA_VERSION: u32 = 26;
+pub use brokk_bifrost_policy_api::PolicyReportDocument;
 
-    #[cfg(test)]
-    pub(crate) fn try_new(
-        rules: Vec<PolicyRuleDescriptor>,
-        runs: Vec<PolicyRun>,
-        diagnostics: Vec<PolicyReportDiagnostic>,
-        diagnostics_truncated: bool,
-        omitted_diagnostics_lower_bound: u64,
-        worst_omitted_diagnostic_severity: Option<PolicyDiagnosticSeverity>,
-    ) -> Result<Self, PolicyReportDocumentError> {
-        Self::try_new_with_suppression_audit(
-            default_test_evaluation_context(),
-            rules,
-            runs,
-            Vec::new(),
-            diagnostics,
-            diagnostics_truncated,
-            omitted_diagnostics_lower_bound,
-            worst_omitted_diagnostic_severity,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
-    pub(crate) fn try_new_with_suppression_audit(
-        evaluation: PolicyReportEvaluationContext,
-        rules: Vec<PolicyRuleDescriptor>,
-        runs: Vec<PolicyRun>,
-        suppressions: Vec<PolicySuppressionReview>,
-        diagnostics: Vec<PolicyReportDiagnostic>,
-        diagnostics_truncated: bool,
-        omitted_diagnostics_lower_bound: u64,
-        worst_omitted_diagnostic_severity: Option<PolicyDiagnosticSeverity>,
-    ) -> Result<Self, PolicyReportDocumentError> {
-        Self::try_new_with_execution(
-            evaluation,
-            PolicyExecutionMetadata::default(),
-            rules,
-            runs,
-            suppressions,
-            Vec::new(),
-            PolicyOptionalReviews::default(),
-            diagnostics,
-            diagnostics_truncated,
-            omitted_diagnostics_lower_bound,
-            worst_omitted_diagnostic_severity,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn try_new_with_execution(
-        mut evaluation: PolicyReportEvaluationContext,
-        execution: PolicyExecutionMetadata,
-        mut rules: Vec<PolicyRuleDescriptor>,
-        mut runs: Vec<PolicyRun>,
-        mut suppressions: Vec<PolicySuppressionReview>,
-        mut scope: Vec<PolicyScopeReview>,
-        reviews: PolicyOptionalReviews,
-        mut diagnostics: Vec<PolicyReportDiagnostic>,
-        diagnostics_truncated: bool,
-        omitted_diagnostics_lower_bound: u64,
-        worst_omitted_diagnostic_severity: Option<PolicyDiagnosticSeverity>,
-    ) -> Result<Self, PolicyReportDocumentError> {
-        if diagnostics_truncated != (omitted_diagnostics_lower_bound > 0)
-            || diagnostics_truncated != worst_omitted_diagnostic_severity.is_some()
-        {
-            return Err(PolicyReportDocumentError::InconsistentDiagnosticTruncation);
-        }
-
-        if execution.termination() == Some(PolicyExecutionTermination::DeadlineExceeded) {
-            evaluation.record_batch_deadline_refusal();
-        }
-        for dimension in runs.iter().flat_map(PolicyRun::budget_refusals) {
-            match dimension.as_str() {
-                "batch/retained_report_bytes" => evaluation.record_batch_report_byte_refusal(),
-                "time/batch_deadline_ms" => evaluation.record_batch_deadline_refusal(),
-                _ => {}
-            }
-        }
-        rules.sort_by(compare_rule_descriptors);
-        runs.sort_by(compare_policy_runs);
-        suppressions.sort_by(compare_suppression_reviews);
-        scope.sort_by(compare_scope_reviews);
-        diagnostics.sort_by(compare_report_diagnostics);
-        super::finding::tighten_vec(&mut rules);
-        super::finding::tighten_vec(&mut runs);
-        super::finding::tighten_vec(&mut suppressions);
-        super::finding::tighten_vec(&mut scope);
-        super::finding::tighten_vec(&mut diagnostics);
-        validate_rule_run_joins(&rules, &runs)?;
-        validate_suppression_joins(&runs, &suppressions)?;
-        validate_scope_joins(&runs, &scope)?;
-        validate_diff_joins(&runs, reviews.diff())?;
-        validate_baseline_joins(&runs, reviews.baseline())?;
-
-        Ok(Self {
-            schema_version: Self::SCHEMA_VERSION,
-            evaluation,
-            execution,
-            rules,
-            runs,
-            suppressions,
-            scope,
-            reviews,
-            diagnostics,
-            diagnostics_truncated,
-            omitted_diagnostics_lower_bound,
-            worst_omitted_diagnostic_severity,
-        })
-    }
-
-    pub const fn schema_version(&self) -> u32 {
-        self.schema_version
-    }
-
-    pub const fn evaluation(&self) -> &PolicyReportEvaluationContext {
-        &self.evaluation
-    }
-
-    pub const fn execution(&self) -> &PolicyExecutionMetadata {
-        &self.execution
-    }
-
-    pub(crate) fn replace_execution(&mut self, execution: PolicyExecutionMetadata) {
-        if execution.termination() == Some(PolicyExecutionTermination::DeadlineExceeded) {
-            self.evaluation.record_batch_deadline_refusal();
-        }
-        self.execution = execution;
-    }
-
-    pub fn rules(&self) -> &[PolicyRuleDescriptor] {
-        &self.rules
-    }
-
-    pub fn runs(&self) -> &[PolicyRun] {
-        &self.runs
-    }
-
-    pub fn suppressions(&self) -> &[PolicySuppressionReview] {
-        &self.suppressions
-    }
-
-    pub fn scope(&self) -> &[PolicyScopeReview] {
-        &self.scope
-    }
-
-    pub const fn diff(&self) -> Option<&PolicyDiffReview> {
-        self.reviews.diff()
-    }
-
-    /// What this run reused instead of recomputing, when it could reuse
-    /// anything at all.
-    ///
-    /// Additive, like the other reviews: a run without a diff base or with
-    /// `--no-incremental` omits this optional field. Nothing here is a
-    /// statement about the workspace -- it is a measurement of the run,
-    /// which is why it is not a diagnostic, not a work metric, and not part of
-    /// what two runs of the same workspace must agree on.
-    pub const fn incremental(&self) -> Option<&PolicyIncrementalReview> {
-        self.reviews.incremental()
-    }
-
-    pub const fn packs(&self) -> Option<&PolicyPackActivationReview> {
-        self.reviews.packs()
-    }
-
-    /// The audit of inline comment directives, present when a file with a
-    /// finding held at least one directive.
-    pub const fn inline_suppressions(
-        &self,
-    ) -> Option<&super::inline_suppression::PolicyInlineSuppressionReview> {
-        self.reviews.inline_suppressions()
-    }
-
-    pub const fn baseline(&self) -> Option<&PolicyBaselineReview> {
-        self.reviews.baseline()
-    }
-
-    pub fn diagnostics(&self) -> &[PolicyReportDiagnostic] {
-        &self.diagnostics
-    }
-
-    pub const fn diagnostics_truncated(&self) -> bool {
-        self.diagnostics_truncated
-    }
-
-    pub const fn omitted_diagnostics_lower_bound(&self) -> u64 {
-        self.omitted_diagnostics_lower_bound
-    }
-
-    pub const fn worst_omitted_diagnostic_severity(&self) -> Option<PolicyDiagnosticSeverity> {
-        self.worst_omitted_diagnostic_severity
-    }
-}
-
-impl Serialize for PolicyReportDocument {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        // Optional review fields are serialized only when present.
-        let field_count = 11 + self.reviews.present_count();
-        let mut state = serializer.serialize_struct("PolicyReportDocument", field_count)?;
-        state.serialize_field("schema_version", &self.schema_version)?;
-        state.serialize_field("evaluation", &self.evaluation)?;
-        state.serialize_field("execution", &self.execution)?;
-        state.serialize_field("rules", &self.rules)?;
-        state.serialize_field("runs", &self.runs)?;
-        state.serialize_field("suppressions", &self.suppressions)?;
-        state.serialize_field("scope", &self.scope)?;
-        if let Some(diff) = self.reviews.diff() {
-            state.serialize_field("diff", diff)?;
-        }
-        if let Some(incremental) = self.reviews.incremental() {
-            state.serialize_field("incremental", incremental)?;
-        }
-        if let Some(packs) = self.reviews.packs() {
-            state.serialize_field("packs", packs)?;
-        }
-        if let Some(baseline) = self.reviews.baseline() {
-            state.serialize_field("baseline", baseline)?;
-        }
-        if let Some(inline_suppressions) = self.reviews.inline_suppressions() {
-            state.serialize_field("inline_suppressions", inline_suppressions)?;
-        }
-        state.serialize_field("diagnostics", &self.diagnostics)?;
-        state.serialize_field("diagnostics_truncated", &self.diagnostics_truncated)?;
-        state.serialize_field(
-            "omitted_diagnostics_lower_bound",
-            &self.omitted_diagnostics_lower_bound,
-        )?;
-        state.serialize_field(
-            "worst_omitted_diagnostic_severity",
-            &self.worst_omitted_diagnostic_severity,
-        )?;
-        state.end()
-    }
-}
-
-impl RetainedSize for PolicyReportDocument {
-    fn retained_size(&self) -> usize {
-        retained_size_with_extras(
-            self,
-            [
-                retained_extra(&self.evaluation),
-                retained_extra(&self.execution),
-                retained_extra(&self.rules),
-                retained_extra(&self.runs),
-                retained_extra(&self.suppressions),
-                retained_extra(&self.scope),
-                retained_extra(&self.reviews),
-                retained_extra(&self.diagnostics),
-            ],
-        )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PolicyReportDocumentError {
-    InvalidSubjectVerdicts(PolicyRunError),
-    InconsistentDiagnosticTruncation,
-    AmbiguousRuleJoin {
-        policy_id: PolicyId,
-        policy_hash: PolicySemanticHash,
-    },
-    AmbiguousRunJoin {
-        policy_id: PolicyId,
-        policy_hash: PolicySemanticHash,
-    },
-    MissingRun {
-        policy_id: PolicyId,
-        policy_hash: PolicySemanticHash,
-    },
-    MissingRule {
-        policy_id: PolicyId,
-        policy_hash: PolicySemanticHash,
-    },
-    DuplicatePolicyId {
-        policy_id: PolicyId,
-    },
-    AnalysisTypeMismatch {
-        policy_id: PolicyId,
-        policy_hash: PolicySemanticHash,
-        rule_analysis_type: PolicyAnalysisType,
-        run_analysis_type: PolicyAnalysisType,
-    },
-    DuplicateSuppressionReview {
-        policy_id: PolicyId,
-        finding_id: PolicyFindingId,
-    },
-    MissingSuppressedFinding {
-        policy_id: PolicyId,
-        finding_id: PolicyFindingId,
-    },
-    SuppressedFindingWithoutReview {
-        policy_id: PolicyId,
-        finding_id: PolicyFindingId,
-    },
-    ScopedFindingWithoutReview {
-        policy_id: PolicyId,
-        finding_id: PolicyFindingId,
-    },
-    DiffFindingWithoutReview {
-        policy_id: PolicyId,
-        finding_id: PolicyFindingId,
-    },
-    MissingDiffFindingDecision {
-        policy_id: PolicyId,
-        finding_id: PolicyFindingId,
-    },
-    BaselineFindingWithoutReview {
-        policy_id: PolicyId,
-        finding_id: PolicyFindingId,
-    },
-    BaselineAppliedJoinMismatch {
-        attached: u64,
-        applied_count: u64,
-        result_omitted_count: u64,
-    },
-}
-
-impl fmt::Display for PolicyReportDocumentError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidSubjectVerdicts(error) => error.fmt(formatter),
-            Self::InconsistentDiagnosticTruncation => formatter.write_str(
-                "report diagnostic truncation, omitted count, and worst severity are inconsistent",
-            ),
-            Self::AmbiguousRuleJoin {
-                policy_id,
-                policy_hash,
-            } => write!(
-                formatter,
-                "report has multiple rule descriptors for {policy_id}@{policy_hash}"
-            ),
-            Self::AmbiguousRunJoin {
-                policy_id,
-                policy_hash,
-            } => write!(
-                formatter,
-                "report has multiple policy runs for {policy_id}@{policy_hash}"
-            ),
-            Self::MissingRun {
-                policy_id,
-                policy_hash,
-            } => write!(
-                formatter,
-                "report rule {policy_id}@{policy_hash} has no matching run"
-            ),
-            Self::MissingRule {
-                policy_id,
-                policy_hash,
-            } => write!(
-                formatter,
-                "report run {policy_id}@{policy_hash} has no matching rule"
-            ),
-            Self::DuplicatePolicyId { policy_id } => {
-                write!(formatter, "report contains duplicate policy ID {policy_id}")
-            }
-            Self::AnalysisTypeMismatch {
-                policy_id,
-                policy_hash,
-                rule_analysis_type,
-                run_analysis_type,
-            } => write!(
-                formatter,
-                "report rule and run {policy_id}@{policy_hash} disagree on analysis type: rule {rule_analysis_type:?}, run {run_analysis_type:?}"
-            ),
-            Self::DuplicateSuppressionReview {
-                policy_id,
-                finding_id,
-            } => write!(
-                formatter,
-                "report has duplicate suppression reviews for {policy_id} finding {finding_id}"
-            ),
-            Self::MissingSuppressedFinding {
-                policy_id,
-                finding_id,
-            } => write!(
-                formatter,
-                "applied suppression for {policy_id} finding {finding_id} has no retained result"
-            ),
-            Self::SuppressedFindingWithoutReview {
-                policy_id,
-                finding_id,
-            } => write!(
-                formatter,
-                "suppressed finding {policy_id} finding {finding_id} has no applied review"
-            ),
-            Self::ScopedFindingWithoutReview {
-                policy_id,
-                finding_id,
-            } => write!(
-                formatter,
-                "scoped finding {policy_id} finding {finding_id} has no applied scope review"
-            ),
-            Self::DiffFindingWithoutReview {
-                policy_id,
-                finding_id,
-            } => write!(
-                formatter,
-                "finding {policy_id} finding {finding_id} carries a diff decision without a classifying top-level diff review"
-            ),
-            Self::MissingDiffFindingDecision {
-                policy_id,
-                finding_id,
-            } => write!(
-                formatter,
-                "diff review classified the report but finding {policy_id} finding {finding_id} has no diff decision"
-            ),
-            Self::BaselineFindingWithoutReview {
-                policy_id,
-                finding_id,
-            } => write!(
-                formatter,
-                "finding {policy_id} finding {finding_id} carries a baseline decision without a top-level baseline review"
-            ),
-            Self::BaselineAppliedJoinMismatch {
-                attached,
-                applied_count,
-                result_omitted_count,
-            } => write!(
-                formatter,
-                "report retains {attached} baselined findings but the baseline review applied {applied_count} entries with {result_omitted_count} results omitted"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PolicyReportDocumentError {}
+pub use brokk_bifrost_policy_api::PolicyReportDocumentError;
 
 const SKELETON_ALLOWANCE_PER_INPUT: usize = 8 * 1024;
 const EMERGENCY_DIAGNOSTIC_ALLOWANCE: usize = 4 * 1024;
@@ -3117,6 +355,7 @@ impl PolicyReportBuilder {
             .map_err(PolicyReportBuilderError::RunBudgetViolation)?;
         let descriptor = PolicyRuleDescriptor::from_loaded(policy);
         let run = PolicyRun::try_new(
+            None,
             descriptor.policy_id().clone(),
             descriptor.policy_hash(),
             descriptor.analysis_type(),
@@ -3156,11 +395,24 @@ impl PolicyReportBuilder {
         &mut self,
         mut register: impl FnMut(&mut Self) -> Result<(), PolicyReportBuilderError>,
     ) -> Result<(), PolicyReportBuilderError> {
+        self.with_sample_transaction(|builder, samples| {
+            builder.register_resident_input_candidate(&mut register, samples)
+        })
+    }
+
+    fn register_resident_input_candidate(
+        &mut self,
+        register: &mut impl FnMut(&mut Self) -> Result<(), PolicyReportBuilderError>,
+        samples: &mut brokk_bifrost_policy_api::GapSiteTransaction,
+    ) -> Result<(), PolicyReportBuilderError> {
         let mut trim_index = self.runs.len();
         loop {
             match register(self) {
                 Err(error @ PolicyReportBuilderError::BatchRetentionExceeded { .. }) => {
-                    while trim_index > 0 && !self.omit_resident_subject(trim_index - 1) {
+                    if self.omit_batch_gap_site(samples) {
+                        continue;
+                    }
+                    while trim_index > 0 && !self.omit_resident_subject(trim_index - 1, samples) {
                         trim_index -= 1;
                     }
                     if trim_index == 0 {
@@ -3172,7 +424,44 @@ impl PolicyReportBuilder {
         }
     }
 
-    fn omit_resident_subject(&mut self, index: usize) -> bool {
+    /// Snapshot each run before its first admission mutation; restore on refusal.
+    fn with_sample_transaction<T>(
+        &mut self,
+        admit: impl FnOnce(
+            &mut Self,
+            &mut brokk_bifrost_policy_api::GapSiteTransaction,
+        ) -> Result<T, PolicyReportBuilderError>,
+    ) -> Result<T, PolicyReportBuilderError> {
+        let mut samples = brokk_bifrost_policy_api::GapSiteTransaction::default();
+        match admit(self, &mut samples) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                samples.rollback(&mut self.runs);
+                Err(error)
+            }
+        }
+    }
+
+    /// Samples across the batch yield before any existing report content.
+    fn omit_batch_gap_site(
+        &mut self,
+        samples: &mut brokk_bifrost_policy_api::GapSiteTransaction,
+    ) -> bool {
+        (0..self.runs.len()).any(|index| samples.omit(&mut self.runs, index))
+    }
+
+    fn omit_resident_subject(
+        &mut self,
+        index: usize,
+        samples: &mut brokk_bifrost_policy_api::GapSiteTransaction,
+    ) -> bool {
+        if self.runs[index]
+            .subjects()
+            .is_none_or(|subjects| subjects.entries.is_empty())
+        {
+            return false;
+        }
+        samples.snapshot_run(&self.runs, index);
         if !self.runs[index].omit_last_subject() {
             return false;
         }
@@ -3197,6 +486,7 @@ impl PolicyReportBuilder {
         if !run.findings().is_empty() {
             return Err(PolicyReportBuilderError::NonMinimalRunSkeleton);
         }
+        run.fit_gap_sites_to_bytes(self.budget.per_policy().max_retained_report_bytes());
         run.validate_against_budget(self.budget.per_policy())
             .map_err(PolicyReportBuilderError::RunBudgetViolation)?;
         let key = (descriptor.policy_id(), descriptor.policy_hash());
@@ -3262,11 +552,19 @@ impl PolicyReportBuilder {
             .saturating_add(self.reviews_extra())
             .saturating_add(next_reserved)
             .saturating_add(self.emergency_allowance);
-            if (policy_bytes.saturating_add(PER_POLICY_INCOMPLETE_REASON_ALLOWANCE)
-                <= self.budget.per_policy().max_retained_report_bytes()
-                && batch_bytes <= self.budget.max_retained_report_bytes())
-                || !runs[run_index].omit_last_subject()
-            {
+            let policy_fits = policy_bytes.saturating_add(PER_POLICY_INCOMPLETE_REASON_ALLOWANCE)
+                <= self.budget.per_policy().max_retained_report_bytes();
+            let batch_fits = batch_bytes <= self.budget.max_retained_report_bytes();
+            if policy_fits && batch_fits {
+                break;
+            }
+            if runs[run_index].omit_last_gap_site() {
+                continue;
+            }
+            if !batch_fits && runs.iter_mut().rev().any(PolicyRun::omit_last_gap_site) {
+                continue;
+            }
+            if !runs[run_index].omit_last_subject() {
                 break;
             }
         }
@@ -3316,7 +614,23 @@ impl PolicyReportBuilder {
         let next_reserved = self
             .outstanding_skeleton_allowance
             .saturating_sub(self.input_skeleton_allowance);
-        self.ensure_batch_fit(&self.rules, &self.runs, &diagnostics, next_reserved, true)?;
+        self.with_sample_transaction(|builder, samples| {
+            loop {
+                match builder.ensure_batch_fit(
+                    &builder.rules,
+                    &builder.runs,
+                    &diagnostics,
+                    next_reserved,
+                    true,
+                ) {
+                    Err(PolicyReportBuilderError::BatchRetentionExceeded { .. })
+                        if (0..builder.runs.len())
+                            .rev()
+                            .any(|index| samples.omit(&mut builder.runs, index)) => {}
+                    result => return result,
+                }
+            }
+        })?;
         self.diagnostics = diagnostics;
         self.consume_input_slot();
         Ok(())
@@ -3333,16 +647,9 @@ impl PolicyReportBuilder {
         if !completion_allows_diagnostic(self.runs[run_index].completion(), &diagnostic) {
             return Err(PolicyReportBuilderError::DiagnosticCompletionMismatch);
         }
-        if self.runs[run_index].diagnostics().contains(&diagnostic) {
-            let mut incoming = PolicyDiagnostics::default();
-            incoming.record_diagnostic(&diagnostic);
-            self.runs[run_index].merge_diagnostic_causes(incoming.causes());
-            return Ok(PolicyRetentionOutcome::Retained);
-        }
         let incoming_severity = diagnostic.severity();
         let mut candidate_runs = self.runs.clone();
-        let mut diagnostics =
-            PolicyDiagnostics::from(candidate_runs[run_index].diagnostics().to_vec());
+        let mut diagnostics = candidate_runs[run_index].diagnostics_for_assembly();
         diagnostics.push(diagnostic);
         // Past the per-policy cap the list is folded to one entry per reason
         // family with the count of the diagnostics it covers, rather than
@@ -3354,8 +661,7 @@ impl PolicyReportBuilder {
         candidate_runs[run_index].replace_diagnostics(diagnostics, condensed);
         if condensed {
             candidate_runs[run_index].record_budget_refusal("policy/diagnostics");
-            candidate_runs[run_index]
-                .mark_inconclusive(PolicyIncompleteReason::ReportRetentionBudget);
+            candidate_runs[run_index].reflect_truncated_diagnostics();
         }
         let refused_dimensions = self.candidate_run_budget_refusals(&mut candidate_runs, run_index);
         if refused_dimensions.iter().any(Option::is_some) {
@@ -3363,18 +669,21 @@ impl PolicyReportBuilder {
             for dimension in refused_dimensions.into_iter().flatten() {
                 omitted_runs[run_index].record_budget_refusal(dimension);
             }
-            omitted_runs[run_index]
-                .merge_diagnostic_causes(candidate_runs[run_index].diagnostic_causes());
+            omitted_runs[run_index].merge_diagnostic_inventory(&candidate_runs[run_index]);
             for lane in candidate_runs[run_index].budget_refusals() {
                 omitted_runs[run_index].record_budget_refusal(lane);
             }
             omitted_runs[run_index].record_omitted_diagnostic_severity(incoming_severity);
-            let retained = omitted_runs[run_index].diagnostics().to_vec();
+            let mut retained = omitted_runs[run_index].diagnostics_for_assembly();
+            normalize_policy_diagnostics_bounded(
+                &mut retained,
+                self.budget.per_policy().max_diagnostics(),
+            );
             omitted_runs[run_index].replace_diagnostics(retained, true);
             omitted_runs[run_index]
                 .mark_inconclusive(PolicyIncompleteReason::ReportRetentionBudget);
             self.refresh_candidate_policy_bytes(&mut omitted_runs, run_index);
-            self.ensure_emergency_update_fits(&omitted_runs, run_index)?;
+            self.ensure_emergency_update_fits(&mut omitted_runs, run_index)?;
             self.runs = omitted_runs;
             return Ok(PolicyRetentionOutcome::DiagnosticOmitted);
         }
@@ -3395,17 +704,21 @@ impl PolicyReportBuilder {
         diagnostics.push(diagnostic);
         diagnostics.sort_by(compare_report_diagnostics);
         super::finding::tighten_vec(&mut diagnostics);
-        let fits = report_storage_size(
-            &self.evaluation,
-            &self.rules,
-            &self.runs,
-            &self.suppressions,
-            &self.scope,
-            &diagnostics,
-        )
-        .checked_add(self.reviews_extra())
-        .and_then(|bytes| bytes.checked_add(self.emergency_allowance))
-        .is_some_and(|bytes| bytes <= self.budget.max_retained_report_bytes());
+        let fits = self
+            .admit_with_sample_trim(|builder, runs| {
+                report_storage_size(
+                    &builder.evaluation,
+                    &builder.rules,
+                    runs,
+                    &builder.suppressions,
+                    &builder.scope,
+                    &diagnostics,
+                )
+                .checked_add(builder.reviews_extra())
+                .and_then(|bytes| bytes.checked_add(builder.emergency_allowance))
+                .unwrap_or(usize::MAX)
+            })
+            .is_ok();
         if !fits {
             self.evaluation.record_batch_report_byte_refusal();
             self.diagnostics_truncated = true;
@@ -3495,22 +808,10 @@ impl PolicyReportBuilder {
         &mut self,
         execution: PolicyExecutionMetadata,
     ) -> Result<(), PolicyReportBuilderError> {
-        let retained = report_storage_size(
-            &self.evaluation,
-            &self.rules,
-            &self.runs,
-            &self.suppressions,
-            &self.scope,
-            &self.diagnostics,
-        )
-        .saturating_add(self.reviews_extra())
-        .saturating_add(retained_extra(&execution));
-        if retained > self.budget.max_retained_report_bytes() {
-            return Err(PolicyReportBuilderError::BatchRetentionExceeded {
-                retained_bytes: retained,
-                max_bytes: self.budget.max_retained_report_bytes(),
-            });
-        }
+        self.fit_metadata_with_optional_samples(
+            self.reviews_extra()
+                .saturating_add(retained_extra(&execution)),
+        )?;
         self.execution = execution;
         Ok(())
     }
@@ -3522,7 +823,7 @@ impl PolicyReportBuilder {
     pub fn set_diff(&mut self, diff: PolicyDiffReview) -> Result<(), PolicyReportBuilderError> {
         self.set_review(
             diff,
-            |reviews| &mut reviews.diff,
+            PolicyOptionalReviews::diff_slot,
             "diff review is set at most once",
         )
     }
@@ -3538,7 +839,7 @@ impl PolicyReportBuilder {
     ) -> Result<(), PolicyReportBuilderError> {
         self.set_review(
             incremental,
-            |reviews| &mut reviews.incremental,
+            PolicyOptionalReviews::incremental_slot,
             "incremental review is set at most once",
         )
     }
@@ -3553,7 +854,7 @@ impl PolicyReportBuilder {
     ) -> Result<(), PolicyReportBuilderError> {
         self.set_review(
             packs,
-            |reviews| &mut reviews.packs,
+            PolicyOptionalReviews::packs_slot,
             "pack-activation review is set at most once",
         )
     }
@@ -3568,7 +869,7 @@ impl PolicyReportBuilder {
     ) -> Result<(), PolicyReportBuilderError> {
         self.set_review(
             baseline,
-            |reviews| &mut reviews.baseline,
+            PolicyOptionalReviews::baseline_slot,
             "baseline review is set at most once",
         )
     }
@@ -3580,8 +881,17 @@ impl PolicyReportBuilder {
     ) -> Result<(), PolicyReportBuilderError> {
         self.set_review(
             review,
-            |reviews| &mut reviews.inline_suppressions,
+            PolicyOptionalReviews::inline_suppressions_slot,
             "inline suppression review is set at most once",
+        )
+    }
+
+    /// Retain the size of the index the run read.
+    pub fn set_index(&mut self, index: PolicyIndexReview) -> Result<(), PolicyReportBuilderError> {
+        self.set_review(
+            index,
+            PolicyOptionalReviews::index_slot,
+            "index review is set at most once",
         )
     }
 
@@ -3594,7 +904,7 @@ impl PolicyReportBuilder {
     ) -> Result<(), PolicyReportBuilderError> {
         let baseline = self
             .reviews
-            .baseline
+            .baseline_slot()
             .as_mut()
             .ok_or(PolicyReportBuilderError::UnknownBaselineReview)?;
         baseline.mark_result_omitted(policy_id, finding_id);
@@ -3610,23 +920,53 @@ impl PolicyReportBuilder {
         retained_extra(&self.reviews)
     }
 
-    /// Single accounting site for attaching one of the optional top-level
-    /// reviews: the shared budget arithmetic every `set_*` review method
-    /// uses to charge its already-attached siblings plus the new review's
-    /// own bytes against the batch budget (#1890).
-    fn ensure_review_fits(&self, new_review_extra: usize) -> Result<(), PolicyReportBuilderError> {
-        let retained = report_storage_size(
-            &self.evaluation,
-            &self.rules,
-            &self.runs,
-            &self.suppressions,
-            &self.scope,
-            &self.diagnostics,
+    /// Install trimmed samples only when the proposed content fits.
+    fn admit_with_sample_trim(
+        &mut self,
+        retained: impl Fn(&Self, &Vec<PolicyRun>) -> usize,
+    ) -> Result<(), usize> {
+        let original = retained(self, &self.runs);
+        if original <= self.budget.max_retained_report_bytes() {
+            return Ok(());
+        }
+        let mut samples = brokk_bifrost_policy_api::GapSiteTransaction::default();
+        loop {
+            if !(0..self.runs.len())
+                .rev()
+                .any(|index| samples.omit(&mut self.runs, index))
+            {
+                let bytes = retained(self, &self.runs);
+                samples.rollback(&mut self.runs);
+                return Err(bytes);
+            }
+            let bytes = retained(self, &self.runs);
+            if bytes <= self.budget.max_retained_report_bytes() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn fit_metadata_with_optional_samples(
+        &mut self,
+        extra: usize,
+    ) -> Result<(), PolicyReportBuilderError> {
+        self.admit_with_sample_trim(|builder, runs| {
+            report_storage_size(
+                &builder.evaluation,
+                &builder.rules,
+                runs,
+                &builder.suppressions,
+                &builder.scope,
+                &builder.diagnostics,
+            )
+            .saturating_add(extra)
+        })
+        .map_err(
+            |retained_bytes| PolicyReportBuilderError::BatchRetentionExceeded {
+                retained_bytes,
+                max_bytes: self.budget.max_retained_report_bytes(),
+            },
         )
-        .saturating_add(retained_extra(&self.execution))
-        .saturating_add(self.reviews_extra())
-        .saturating_add(new_review_extra);
-        self.ensure_retained_report_fits(retained)
     }
 
     fn set_review<T: RetainedSize>(
@@ -3636,7 +976,10 @@ impl PolicyReportBuilder {
         already_set: &'static str,
     ) -> Result<(), PolicyReportBuilderError> {
         assert!(slot(&mut self.reviews).is_none(), "{already_set}");
-        self.ensure_review_fits(retained_extra(&review))?;
+        let extra = retained_extra(&self.execution)
+            .saturating_add(self.reviews_extra())
+            .saturating_add(retained_extra(&review));
+        self.fit_metadata_with_optional_samples(extra)?;
         *slot(&mut self.reviews) = Some(review);
         Ok(())
     }
@@ -3720,9 +1063,26 @@ impl PolicyReportBuilder {
 
     fn ensure_emergency_update_fits(
         &mut self,
-        runs: &Vec<PolicyRun>,
+        runs: &mut Vec<PolicyRun>,
         run_index: usize,
     ) -> Result<(), PolicyReportBuilderError> {
+        while self.policy_retained_bytes(runs, run_index)
+            > self.budget.per_policy().max_retained_report_bytes()
+            && runs[run_index].omit_last_gap_site()
+        {}
+        while report_storage_size(
+            &self.evaluation,
+            &self.rules,
+            runs,
+            &self.suppressions,
+            &self.scope,
+            &self.diagnostics,
+        )
+        .saturating_add(self.reviews_extra())
+            > self.budget.max_retained_report_bytes()
+            && runs.iter_mut().rev().any(PolicyRun::omit_last_gap_site)
+        {}
+        self.refresh_candidate_policy_bytes(runs, run_index);
         let policy_bytes = self.policy_retained_bytes(runs, run_index);
         if policy_bytes > self.budget.per_policy().max_retained_report_bytes() {
             return Err(PolicyReportBuilderError::EmergencyReservationInvariant);
@@ -3754,10 +1114,9 @@ impl PolicyReportBuilder {
                 rule.policy_id() == runs[run_index].policy_id()
                     && rule.policy_hash() == runs[run_index].policy_hash()
             })
-            .map_or(usize::MAX, |rule| {
-                rule.retained_size()
-                    .saturating_add(runs[run_index].retained_size())
-            })
+            .expect("every registered run has a descriptor")
+            .retained_size()
+            .saturating_add(runs[run_index].retained_size())
     }
 
     fn refresh_candidate_policy_bytes(&self, runs: &mut [PolicyRun], run_index: usize) {
@@ -3770,6 +1129,25 @@ impl PolicyReportBuilder {
         runs: &mut Vec<PolicyRun>,
         run_index: usize,
     ) -> [Option<&'static str>; 2] {
+        while self
+            .policy_retained_bytes(runs, run_index)
+            .saturating_add(PER_POLICY_INCOMPLETE_REASON_ALLOWANCE)
+            > self.budget.per_policy().max_retained_report_bytes()
+            && runs[run_index].omit_last_gap_site()
+        {}
+        while report_storage_size(
+            &self.evaluation,
+            &self.rules,
+            runs,
+            &self.suppressions,
+            &self.scope,
+            &self.diagnostics,
+        )
+        .saturating_add(self.reviews_extra())
+        .saturating_add(self.emergency_allowance)
+            > self.budget.max_retained_report_bytes()
+            && runs.iter_mut().rev().any(PolicyRun::omit_last_gap_site)
+        {}
         self.refresh_candidate_policy_bytes(runs, run_index);
         let policy_fits = self
             .policy_retained_bytes(runs, run_index)
@@ -3793,11 +1171,7 @@ impl PolicyReportBuilder {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolicyRetentionOutcome {
-    Retained,
-    DiagnosticOmitted,
-}
+pub use brokk_bifrost_policy_api::PolicyRetentionOutcome;
 
 #[derive(Debug)]
 pub enum PolicyReportBuilderError {
@@ -3997,324 +1371,10 @@ impl fmt::Display for PolicyReportBuilderError {
 
 impl std::error::Error for PolicyReportBuilderError {}
 
-fn compare_rule_descriptors(
-    left: &PolicyRuleDescriptor,
-    right: &PolicyRuleDescriptor,
-) -> std::cmp::Ordering {
-    compare_policy_identity(
-        left.policy_id(),
-        left.policy_hash(),
-        right.policy_id(),
-        right.policy_hash(),
-    )
-}
-
-fn compare_policy_runs(left: &PolicyRun, right: &PolicyRun) -> std::cmp::Ordering {
-    compare_policy_identity(
-        left.policy_id(),
-        left.policy_hash(),
-        right.policy_id(),
-        right.policy_hash(),
-    )
-}
-
-fn compare_policy_identity(
-    left_policy_id: &PolicyId,
-    left_policy_hash: PolicySemanticHash,
-    right_policy_id: &PolicyId,
-    right_policy_hash: PolicySemanticHash,
-) -> std::cmp::Ordering {
-    (left_policy_id.as_str(), left_policy_hash).cmp(&(right_policy_id.as_str(), right_policy_hash))
-}
-
-fn compare_suppression_reviews(
-    left: &PolicySuppressionReview,
-    right: &PolicySuppressionReview,
-) -> std::cmp::Ordering {
-    compare_suppression_identity(
-        left.policy_id(),
-        left.finding_id(),
-        right.policy_id(),
-        right.finding_id(),
-    )
-}
-
-pub(super) fn compare_suppression_identity(
-    left_policy_id: &PolicyId,
-    left_finding_id: PolicyFindingId,
-    right_policy_id: &PolicyId,
-    right_finding_id: PolicyFindingId,
-) -> std::cmp::Ordering {
-    (left_policy_id, left_finding_id).cmp(&(right_policy_id, right_finding_id))
-}
-
-fn compare_report_diagnostics(
-    left: &PolicyReportDiagnostic,
-    right: &PolicyReportDiagnostic,
-) -> std::cmp::Ordering {
-    (
-        left.code,
-        left.severity,
-        &left.source,
-        &left.byte_range,
-        &left.message,
-    )
-        .cmp(&(
-            right.code,
-            right.severity,
-            &right.source,
-            &right.byte_range,
-            &right.message,
-        ))
-        .then_with(|| compare_related_diagnostics(&left.related, &right.related))
-}
-
-fn compare_related_diagnostics(
-    left: &[PolicySourceRelatedDiagnostic],
-    right: &[PolicySourceRelatedDiagnostic],
-) -> std::cmp::Ordering {
-    for (left, right) in left.iter().zip(right) {
-        let ordering = (
-            left.source.as_str(),
-            left.range.start,
-            left.range.end,
-            left.message.as_str(),
-        )
-            .cmp(&(
-                right.source.as_str(),
-                right.range.start,
-                right.range.end,
-                right.message.as_str(),
-            ));
-        if !ordering.is_eq() {
-            return ordering;
-        }
-    }
-    left.len().cmp(&right.len())
-}
-
-fn validate_rule_run_joins(
-    rules: &[PolicyRuleDescriptor],
-    runs: &[PolicyRun],
-) -> Result<(), PolicyReportDocumentError> {
-    for run in runs {
-        run.validate_subjects()
-            .map_err(PolicyReportDocumentError::InvalidSubjectVerdicts)?;
-    }
-    for pair in rules.windows(2) {
-        if pair[0].policy_id() == pair[1].policy_id()
-            && pair[0].policy_hash() != pair[1].policy_hash()
-        {
-            return Err(PolicyReportDocumentError::DuplicatePolicyId {
-                policy_id: pair[0].policy_id().clone(),
-            });
-        }
-        if compare_rule_descriptors(&pair[0], &pair[1]).is_eq() {
-            return Err(PolicyReportDocumentError::AmbiguousRuleJoin {
-                policy_id: pair[0].policy_id().clone(),
-                policy_hash: pair[0].policy_hash(),
-            });
-        }
-    }
-    for pair in runs.windows(2) {
-        if pair[0].policy_id() == pair[1].policy_id()
-            && pair[0].policy_hash() != pair[1].policy_hash()
-        {
-            return Err(PolicyReportDocumentError::DuplicatePolicyId {
-                policy_id: pair[0].policy_id().clone(),
-            });
-        }
-        if compare_policy_runs(&pair[0], &pair[1]).is_eq() {
-            return Err(PolicyReportDocumentError::AmbiguousRunJoin {
-                policy_id: pair[0].policy_id().clone(),
-                policy_hash: pair[0].policy_hash(),
-            });
-        }
-    }
-    let mut rule_index = 0;
-    let mut run_index = 0;
-    while rule_index < rules.len() || run_index < runs.len() {
-        match (rules.get(rule_index), runs.get(run_index)) {
-            (Some(rule), Some(run)) => match (rule.policy_id().as_str(), rule.policy_hash())
-                .cmp(&(run.policy_id().as_str(), run.policy_hash()))
-            {
-                std::cmp::Ordering::Less => {
-                    return Err(PolicyReportDocumentError::MissingRun {
-                        policy_id: rule.policy_id().clone(),
-                        policy_hash: rule.policy_hash(),
-                    });
-                }
-                std::cmp::Ordering::Greater => {
-                    return Err(PolicyReportDocumentError::MissingRule {
-                        policy_id: run.policy_id().clone(),
-                        policy_hash: run.policy_hash(),
-                    });
-                }
-                std::cmp::Ordering::Equal => {
-                    if rule.analysis_type() != run.analysis_type() {
-                        return Err(PolicyReportDocumentError::AnalysisTypeMismatch {
-                            policy_id: rule.policy_id().clone(),
-                            policy_hash: rule.policy_hash(),
-                            rule_analysis_type: rule.analysis_type(),
-                            run_analysis_type: run.analysis_type(),
-                        });
-                    }
-                    rule_index += 1;
-                    run_index += 1;
-                }
-            },
-            (Some(rule), None) => {
-                return Err(PolicyReportDocumentError::MissingRun {
-                    policy_id: rule.policy_id().clone(),
-                    policy_hash: rule.policy_hash(),
-                });
-            }
-            (None, Some(run)) => {
-                return Err(PolicyReportDocumentError::MissingRule {
-                    policy_id: run.policy_id().clone(),
-                    policy_hash: run.policy_hash(),
-                });
-            }
-            (None, None) => break,
-        }
-    }
-    Ok(())
-}
-
-fn validate_suppression_joins(
-    runs: &[PolicyRun],
-    suppressions: &[PolicySuppressionReview],
-) -> Result<(), PolicyReportDocumentError> {
-    for pair in suppressions.windows(2) {
-        if compare_suppression_reviews(&pair[0], &pair[1]).is_eq() {
-            return Err(PolicyReportDocumentError::DuplicateSuppressionReview {
-                policy_id: pair[0].policy_id().clone(),
-                finding_id: pair[0].finding_id(),
-            });
-        }
-    }
-
-    for review in suppressions {
-        if review.applied() && !review.result_omitted() {
-            let retained = runs
-                .iter()
-                .filter(|run| run.policy_id() == review.policy_id())
-                .flat_map(PolicyRun::findings)
-                .any(|finding| {
-                    finding.id() == review.finding_id() && finding.suppression().is_some()
-                });
-            if !retained {
-                return Err(PolicyReportDocumentError::MissingSuppressedFinding {
-                    policy_id: review.policy_id().clone(),
-                    finding_id: review.finding_id(),
-                });
-            }
-        }
-    }
-
-    for run in runs {
-        let has_omission = run.work().omitted_findings_lower_bound() > 0;
-        for finding in run.findings() {
-            if finding.suppression().is_some()
-                && !suppressions.iter().any(|review| {
-                    review.policy_id() == finding.policy_id()
-                        && review.finding_id() == finding.id()
-                        && review.applied()
-                        && (!review.result_omitted() || has_omission)
-                })
-            {
-                return Err(PolicyReportDocumentError::SuppressedFindingWithoutReview {
-                    policy_id: finding.policy_id().clone(),
-                    finding_id: finding.id(),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A finding carries a diff decision exactly when its policy has qualified
-/// base evidence. Partial reviews can therefore classify trustworthy policy
-/// rows without inventing decisions for unqualified policies.
-fn validate_diff_joins(
-    runs: &[PolicyRun],
-    diff: Option<&PolicyDiffReview>,
-) -> Result<(), PolicyReportDocumentError> {
-    for finding in runs.iter().flat_map(PolicyRun::findings) {
-        let qualified = diff.is_some_and(|review| review.policy_is_qualified(finding.policy_id()));
-        match (qualified, finding.diff()) {
-            (true, None) => {
-                return Err(PolicyReportDocumentError::MissingDiffFindingDecision {
-                    policy_id: finding.policy_id().clone(),
-                    finding_id: finding.id(),
-                });
-            }
-            (false, Some(_)) => {
-                return Err(PolicyReportDocumentError::DiffFindingWithoutReview {
-                    policy_id: finding.policy_id().clone(),
-                    finding_id: finding.id(),
-                });
-            }
-            (true, Some(_)) | (false, None) => {}
-        }
-    }
-    Ok(())
-}
-
-/// A baseline review and per-finding baseline decisions exist exactly
-/// together: without the review no finding carries a decision, and with it the
-/// retained decision count equals the applied entries minus omitted results.
-fn validate_baseline_joins(
-    runs: &[PolicyRun],
-    baseline: Option<&PolicyBaselineReview>,
-) -> Result<(), PolicyReportDocumentError> {
-    let mut attached = 0_u64;
-    for finding in runs.iter().flat_map(PolicyRun::findings) {
-        if finding.baseline().is_none() {
-            continue;
-        }
-        if baseline.is_none() {
-            return Err(PolicyReportDocumentError::BaselineFindingWithoutReview {
-                policy_id: finding.policy_id().clone(),
-                finding_id: finding.id(),
-            });
-        }
-        attached = attached.saturating_add(1);
-    }
-    if let Some(review) = baseline
-        && attached
-            != review
-                .applied_count()
-                .saturating_sub(review.result_omitted_count())
-    {
-        return Err(PolicyReportDocumentError::BaselineAppliedJoinMismatch {
-            attached,
-            applied_count: review.applied_count(),
-            result_omitted_count: review.result_omitted_count(),
-        });
-    }
-    Ok(())
-}
-
-fn validate_scope_joins(
-    runs: &[PolicyRun],
-    scope: &[PolicyScopeReview],
-) -> Result<(), PolicyReportDocumentError> {
-    for finding in runs.iter().flat_map(PolicyRun::findings) {
-        if let Some(finding_scope) = finding.scope() {
-            let covered = scope
-                .iter()
-                .any(|review| review.applied() && review.covers(finding_scope));
-            if !covered {
-                return Err(PolicyReportDocumentError::ScopedFindingWithoutReview {
-                    policy_id: finding.policy_id().clone(),
-                    finding_id: finding.id(),
-                });
-            }
-        }
-    }
-    Ok(())
-}
+use brokk_bifrost_policy_api::{
+    compare_policy_runs, compare_report_diagnostics, compare_rule_descriptors,
+    compare_suppression_reviews,
+};
 
 fn report_storage_size(
     evaluation: &PolicyReportEvaluationContext,
@@ -4401,6 +1461,7 @@ mod tests {
         completion: PolicyRunCompletion,
     ) -> PolicyRun {
         PolicyRun::try_new(
+            None,
             loaded.definition().metadata.id.clone(),
             loaded.semantic_hash(),
             analysis_type,
@@ -4673,6 +1734,7 @@ mod tests {
         let loaded = loaded_match_policy();
         let descriptor = PolicyRuleDescriptor::from_loaded(&loaded);
         let run = PolicyRun::try_new(
+            None,
             loaded.definition().metadata.id.clone(),
             loaded.semantic_hash(),
             super::super::definition::PolicyAnalysisType::Match,
@@ -4735,6 +1797,86 @@ mod tests {
             PolicyRunCompletion::Inconclusive { reasons, .. }
                 if reasons.contains(&PolicyIncompleteReason::ReportRetentionBudget)
         ));
+        assert!(
+            matches!(run.completion(), PolicyRunCompletion::Inconclusive { gap_sites: Some(sites), .. } if sites.items.is_empty() && sites.omitted_count > 0)
+        );
+    }
+
+    #[test]
+    fn gap_sites_do_not_displace_findings_at_a_tight_budget() {
+        let loaded = loaded_match_policy();
+        let descriptor = PolicyRuleDescriptor::from_loaded(&loaded);
+        let completion = PolicyRunCompletion::inconclusive_with_gap_sites(
+            vec![PolicyIncompleteReason::PartialDiscovery],
+            brokk_bifrost_policy_api::InconclusiveScope::Run,
+            (0..32)
+                .map(|i| brokk_bifrost_policy_api::PolicyGapSite::Site {
+                    reason: PolicyIncompleteReason::PartialDiscovery,
+                    file: format!("src/{i:02}.rs"),
+                    location: None,
+                    cause: "x".repeat(240),
+                    occurrences: 1,
+                })
+                .collect(),
+            0,
+        )
+        .unwrap();
+        let run = PolicyRun::try_new(
+            None,
+            loaded.definition().metadata.id.clone(),
+            loaded.semantic_hash(),
+            super::super::definition::PolicyAnalysisType::Match,
+            completion,
+            Vec::new(),
+            Vec::new(),
+            false,
+            PolicyWorkReport::default(),
+            &super::super::budget::PolicyBudget::default(),
+        )
+        .unwrap();
+        let mut no_sample = run.clone();
+        assert!(no_sample.omit_last_gap_site());
+        while no_sample.omit_last_gap_site() {}
+        let finding = report_finding(&loaded);
+        let minimum = descriptor.retained_size()
+            + no_sample.retained_size()
+            + PER_POLICY_INCOMPLETE_REASON_ALLOWANCE;
+        let mut checked = false;
+        for limit in minimum..minimum + 4096 {
+            let policy_budget = super::super::budget::PolicyBudget::builder()
+                .with_max_retained_report_bytes(limit)
+                .unwrap()
+                .build()
+                .unwrap();
+            let budget = PolicyBatchBudget::builder()
+                .with_per_policy(policy_budget)
+                .unwrap()
+                .build()
+                .unwrap();
+            let evaluate = |run: PolicyRun| -> Result<PolicyRun, PolicyReportBuilderError> {
+                let mut builder = PolicyReportBuilder::new(budget, 1)?;
+                builder.register_policy(descriptor.clone(), run)?;
+                builder.retain_policy_findings(vec![vec![finding.clone()]])?;
+                Ok(builder.finish()?.runs()[0].clone())
+            };
+            let Ok(baseline) = evaluate(no_sample.clone()) else {
+                continue;
+            };
+            if baseline.findings().is_empty() {
+                continue;
+            }
+            let sampled = evaluate(run.clone()).expect("sample cannot cause a refusal");
+            if matches!(sampled.completion(), PolicyRunCompletion::Inconclusive { gap_sites: Some(sites), .. } if sites.omitted_count > 0)
+            {
+                assert_eq!(sampled.findings(), baseline.findings());
+                checked = true;
+                break;
+            }
+        }
+        assert!(
+            checked,
+            "a tight budget should retain the finding and trim the sample"
+        );
     }
 
     #[test]
@@ -5095,6 +2237,48 @@ mod tests {
     }
 
     #[test]
+    fn refused_secondary_diagnostic_preserves_gap_sites() {
+        let loaded = loaded_match_policy();
+        let completion =
+            PolicyRunCompletion::inconclusive(vec![PolicyIncompleteReason::PartialDiscovery])
+                .unwrap();
+        let run = report_run(&loaded, PolicyAnalysisType::Match, completion);
+        let mut builder = PolicyReportBuilder::new(PolicyBatchBudget::default(), 1).unwrap();
+        builder
+            .register_policy(PolicyRuleDescriptor::from_loaded(&loaded), run)
+            .unwrap();
+        let before = builder.runs[0].completion().clone();
+        let current = report_storage_size(
+            &builder.evaluation,
+            &builder.rules,
+            &builder.runs,
+            &builder.suppressions,
+            &builder.scope,
+            &builder.diagnostics,
+        )
+        .saturating_add(builder.reviews_extra())
+        .saturating_add(builder.emergency_allowance);
+        builder.budget = batch_budget_capped_at(current);
+        let diagnostic = PolicyReportDiagnostic::try_new(
+            PolicyReportDiagnosticCode::PolicyLoadFailed,
+            PolicyDiagnosticSeverity::Error,
+            "x".repeat(4_000),
+            None,
+            None,
+            Vec::new(),
+            crate::RelatedLocationOmissions::Known(0),
+        )
+        .unwrap();
+        assert_eq!(
+            builder.retain_report_diagnostic(diagnostic).unwrap(),
+            PolicyRetentionOutcome::DiagnosticOmitted
+        );
+        assert_eq!(builder.runs[0].completion(), &before);
+        assert!(builder.diagnostics_truncated);
+        assert_eq!(builder.omitted_diagnostics_lower_bound, 1);
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#12029: two findings with one id aborted the run instead of keeping both"
     )]
@@ -5120,6 +2304,7 @@ mod tests {
 
         // An evaluator assembles the run directly.
         let run = PolicyRun::try_new(
+            None,
             loaded.definition().metadata.id.clone(),
             loaded.semantic_hash(),
             PolicyAnalysisType::Match,
@@ -5174,6 +2359,7 @@ mod tests {
         let loaded = loaded_match_policy();
         let descriptor = PolicyRuleDescriptor::from_loaded(&loaded);
         let run = PolicyRun::try_new(
+            None,
             loaded.definition().metadata.id.clone(),
             loaded.semantic_hash(),
             super::super::definition::PolicyAnalysisType::Match,
@@ -5218,9 +2404,61 @@ mod tests {
         ));
     }
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13204: the report builder downgraded a Complete run on detail-only diagnostic folding"
+    )]
+    fn builder_folding_advisory_diagnostics_keeps_a_complete_run_complete() {
+        let loaded = loaded_match_policy();
+        let run = PolicyRun::try_new(
+            None,
+            loaded.definition().metadata.id.clone(),
+            loaded.semantic_hash(),
+            super::super::definition::PolicyAnalysisType::Match,
+            PolicyRunCompletion::Complete,
+            Vec::new(),
+            Vec::new(),
+            false,
+            PolicyWorkReport::default(),
+            &super::super::budget::PolicyBudget::default(),
+        )
+        .unwrap();
+        let mut builder = PolicyReportBuilder::new(PolicyBatchBudget::default(), 1).unwrap();
+        builder
+            .register_policy(PolicyRuleDescriptor::from_loaded(&loaded), run)
+            .unwrap();
+        let max = super::super::budget::PolicyBudget::default().max_diagnostics();
+        for site in 0..=u64::try_from(max).unwrap() {
+            let family = ["alpha", "beta", "gamma"][usize::try_from(site % 3).unwrap()];
+            let diagnostic = PolicyDiagnostic::try_new_in_family(
+                PolicyDiagnosticCode::EvaluationFailure,
+                PolicyDiagnosticSeverity::Note,
+                PolicyDiagnosticImpact::Advisory,
+                family,
+                format!("{family} at site {site}"),
+                None,
+                Vec::new(),
+                crate::RelatedLocationOmissions::Known(0),
+            )
+            .unwrap();
+            builder
+                .retain_run_diagnostic(
+                    &loaded.definition().metadata.id,
+                    loaded.semantic_hash(),
+                    diagnostic,
+                )
+                .unwrap();
+        }
+        let document = builder.finish().unwrap();
+        let run = &document.runs()[0];
+        assert!(run.diagnostics_truncated());
+        assert_eq!(run.diagnostics().len(), 3);
+        assert!(matches!(run.completion(), PolicyRunCompletion::Complete));
+    }
+
     // The next three tests pin the single-accounting-site property from
     // #1890: each optional review (diff, packs, baseline) is charged through
-    // the same `ensure_review_fits`/`reviews_extra` pair, so a review whose
+    // the same metadata admission and `reviews_extra` accounting, so a review whose
     // own bytes alone exceed the batch budget is rejected the same way -- a
     // `BatchRetentionExceeded` naming exactly the empty-report bytes plus the
     // review's own bytes -- regardless of which review kind pushed it over.
@@ -5252,6 +2490,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(PolicyReportDiagnosticCode::PacksLoadFailed).unwrap(),
             json!("packs-load-failed")
+        );
+        assert_eq!(
+            serde_json::to_value(PolicyReportDiagnosticCode::StdlibModelsUnavailable).unwrap(),
+            json!("stdlib-models-unavailable")
         );
         assert_eq!(
             serde_json::to_value(PolicyReportDiagnosticCode::PackActivationFailed).unwrap(),
@@ -5577,9 +2819,9 @@ mod tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#11321: duplicate presentation details lost contextual execution causes"
+        "#13204: distinct execution causes need separate diagnostic representatives"
     )]
-    fn retaining_an_identical_diagnostic_at_cap_is_a_no_growth_success() {
+    fn exact_details_join_execution_causes_and_keep_inventory() {
         let loaded = loaded_match_policy();
         let descriptor = PolicyRuleDescriptor::from_loaded(&loaded);
         let diagnostic = PolicyDiagnostic::try_new(
@@ -5594,11 +2836,12 @@ mod tests {
         .unwrap()
         .with_execution_cause(None);
         let per_policy = super::super::budget::PolicyBudget::builder()
-            .with_max_diagnostics(1)
+            .with_max_diagnostics(2)
             .unwrap()
             .build()
             .unwrap();
         let run = PolicyRun::try_new(
+            None,
             loaded.definition().metadata.id.clone(),
             loaded.semantic_hash(),
             PolicyAnalysisType::Match,
@@ -5624,7 +2867,7 @@ mod tests {
                     &loaded.definition().metadata.id,
                     loaded.semantic_hash(),
                     diagnostic.with_execution_cause(Some(
-                        brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
+                        brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Provider,
                     )),
                 )
                 .unwrap(),
@@ -5717,6 +2960,129 @@ mod tests {
             Vec::new(),
         );
         assert_review_over_budget(review, |builder, review| builder.set_packs(review));
+    }
+
+    #[test]
+    fn fitting_primary_diagnostic_preserves_run_and_sample_allocations() {
+        use brokk_bifrost_policy_api::PolicyGapSite;
+
+        let loaded = loaded_match_policy();
+        let run = report_run(
+            &loaded,
+            PolicyAnalysisType::Match,
+            PolicyRunCompletion::inconclusive(vec![PolicyIncompleteReason::PartialDiscovery])
+                .unwrap(),
+        );
+        let mut builder = PolicyReportBuilder::new(PolicyBatchBudget::default(), 2).unwrap();
+        builder
+            .register_policy(PolicyRuleDescriptor::from_loaded(&loaded), run)
+            .unwrap();
+        let sample_address = |run: &PolicyRun| match run.completion() {
+            PolicyRunCompletion::Inconclusive {
+                gap_sites: Some(sites),
+                ..
+            } => match &sites.items[0] {
+                PolicyGapSite::Run { cause, .. } | PolicyGapSite::Site { cause, .. } => {
+                    cause.as_ptr()
+                }
+            },
+            _ => panic!("expected a gap sample"),
+        };
+        let runs_address = builder.runs.as_ptr();
+        let cause_address = sample_address(&builder.runs[0]);
+        let diagnostic = PolicyReportDiagnostic::try_new(
+            PolicyReportDiagnosticCode::PolicyLoadFailed,
+            PolicyDiagnosticSeverity::Error,
+            "invalid policy",
+            Some(PolicySourceIdentity::new("invalid.rqlp")),
+            None,
+            Vec::new(),
+            RelatedLocationOmissions::Known(0),
+        )
+        .unwrap();
+        builder
+            .register_resident_primary_diagnostic(diagnostic)
+            .unwrap();
+        assert_eq!(builder.runs.as_ptr(), runs_address);
+        assert_eq!(sample_address(&builder.runs[0]), cause_address);
+    }
+
+    #[test]
+    fn refused_review_preserves_samples_before_a_smaller_review_trims_them() {
+        use brokk_bifrost_policy_api::{InconclusiveScope, PolicyGapSite};
+        let loaded = loaded_match_policy();
+        let completion = PolicyRunCompletion::inconclusive_with_gap_sites(
+            vec![PolicyIncompleteReason::PartialDiscovery],
+            InconclusiveScope::Run,
+            ["a.rs", "b.rs"]
+                .into_iter()
+                .map(|file| PolicyGapSite::Site {
+                    reason: PolicyIncompleteReason::PartialDiscovery,
+                    file: file.to_owned(),
+                    location: None,
+                    cause: "analysis stopped".to_owned(),
+                    occurrences: 1,
+                })
+                .collect(),
+            0,
+        )
+        .unwrap();
+        let run = report_run(&loaded, PolicyAnalysisType::Match, completion);
+        let mut builder = PolicyReportBuilder::new(PolicyBatchBudget::default(), 1).unwrap();
+        builder
+            .register_policy(PolicyRuleDescriptor::from_loaded(&loaded), run)
+            .unwrap();
+        let review = |path: String| {
+            PolicyPackActivationReview::new_with_mode(
+                path,
+                PolicyDependencyPackActivationMode::Default,
+                Vec::new(),
+                true,
+                Vec::new(),
+            )
+        };
+        let small = review("packs.json".to_owned());
+        let current = report_storage_size(
+            &builder.evaluation,
+            &builder.rules,
+            &builder.runs,
+            &builder.suppressions,
+            &builder.scope,
+            &builder.diagnostics,
+        )
+        .saturating_add(builder.reviews_extra());
+        builder.budget = batch_budget_capped_at(current + retained_extra(&small) - 1);
+        let before = builder.runs[0].completion().clone();
+        let execution = PolicyExecutionMetadata::try_new(
+            1,
+            Vec::new(),
+            None,
+            None,
+            None,
+            PolicyExecutionProgress {
+                completed: (0..100)
+                    .map(|i| {
+                        PolicyId::new(format!("test.policy{i:03}.{}", "x".repeat(100))).unwrap()
+                    })
+                    .collect(),
+                ..PolicyExecutionProgress::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            builder.set_execution(execution),
+            Err(PolicyReportBuilderError::BatchRetentionExceeded { .. })
+        ));
+        assert_eq!(builder.runs[0].completion(), &before);
+        assert!(matches!(
+            builder.set_packs(review("x".repeat(10_000))),
+            Err(PolicyReportBuilderError::BatchRetentionExceeded { .. })
+        ));
+        assert_eq!(builder.runs[0].completion(), &before);
+        builder.set_packs(small).unwrap();
+        assert!(
+            matches!(builder.runs[0].completion(), PolicyRunCompletion::Inconclusive { gap_sites: Some(sites), .. } if sites.items.len() == 1 && sites.omitted_count == 1)
+        );
     }
 
     #[test]

@@ -6,6 +6,8 @@
 //! identities, selected package identities, workspace paths, or revision
 //! context.
 
+pub(crate) use crate::analyzer::resolution::vocabulary_codes::resolution_family_applies;
+use brokk_bifrost_resolution::operation::publication::sparse_extension_family;
 use std::cell::RefCell;
 
 use std::cmp::Ordering;
@@ -55,7 +57,7 @@ pub(crate) const NODE_CATALOG_PAYLOAD_BY_KEY_SQL: &str =
     "SELECT kind,semantic_local_key,semantic_shared_identity,target_local_key,target_boundary_key
      FROM resolution_node_catalog WHERE blob_id=?1 AND local_key=?2";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(super) enum PreparedResolutionValue {
     Null,
     Integer(i64),
@@ -324,63 +326,7 @@ impl TypedFactRelation {
 // Keep the storage family, manifest count column, and count-array order in one
 // declaration. Consumers use the generated names instead of positional
 // constants so adding a family cannot silently shift a reader's meaning.
-macro_rules! resolution_bundle_families {
-    ($macro:ident) => {
-        $macro! {
-            root_imports => ("root_imports", "resolution_root_imports", "expected_root_import_count", "import_site, root_scope, anchor, position, kind, bound_name", 6, 1),
-            root_import_segments => ("root_import_segments", "resolution_root_import_segments", "expected_root_import_segment_count", "import_site, position, segment", 3, 2),
-            root_import_demands => ("root_import_demands", "resolution_root_import_demands", "expected_root_import_demand_count", "import_site, namespace, name, target_kind, target_reference, target_name", 6, 3),
-            rust_reference_contexts => ("rust_reference_contexts", "resolution_rust_reference_contexts", "expected_rust_reference_context_count", "semantic_key, source_site, source_occurrence, module_context, module_declaration, cfg_condition", 6, 1),
-            rust_impl_declarations => ("rust_impl_declarations", "resolution_rust_impl_declarations", "expected_rust_impl_declaration_count", "declaration, enclosing_scope", 2, 1),
-            rust_declaration_authorities => ("rust_declaration_authorities", "resolution_rust_declaration_authorities", "expected_rust_declaration_authority_count", "semantic_key, source_site, declaration, visibility, module_context, module_declaration, cfg_condition, activation_reason", 8, 1),
-            semantic_catalog => ("semantic_catalog", "resolution_semantic_catalog", "expected_semantic_catalog_count", "local_key, identity_digest, shared_identity, import_source_site, import_start_byte, import_end_byte, import_route_kind", 7, 1),
-            node_catalog => ("node_catalog", "resolution_node_catalog", "expected_node_catalog_count", "local_key, identity_digest, source_scope, kind, semantic_local_key, semantic_shared_identity, target_local_key, target_boundary_key", 8, 1),
-            package_references => ("package_references", "resolution_package_references", "expected_package_reference_count", "token_key, reference_key, domain_key, choice_key, source_site, root_scope_key, namespace, lookup_key", 8, 2),
-            package_members => ("package_members", "resolution_package_members", "expected_package_member_count", "token_key, definition_key, domain_key, source_site, root_scope_key, namespace, lookup_key", 7, 2),
-            go_package_imports => ("go_package_imports", "resolution_go_package_imports", "expected_go_package_import_count", "definition_key, source_site, file_scope_key, spelling_choice_key, start_byte, end_byte, kind", 7, 1),
-            contract_references => ("contract_references", "resolution_contract_references", "expected_contract_reference_count", "definition, member_kind, position, reference_site", 4, 3),
-            path_endpoint_headers => ("path_endpoint_headers", "resolution_path_endpoint_headers", "expected_path_endpoint_header_count", "direction, identity_id, symbol_fixed_count, open_tail", 4, 4),
-            path_terminal_headers => ("path_terminal_headers", "resolution_path_terminal_headers", "expected_path_terminal_header_count", "direction, identity_id, symbol_fixed_count", 3, 3),
-            reference_lookup_identities => ("reference_lookup_identities", "resolution_reference_lookup_identities", "expected_reference_lookup_identity_count", "semantic_key, identity_id", 2, 1),
-            root_route_segments => ("root_route_segments", "resolution_root_route_segments", "expected_root_route_segment_count", "path_key, position, segment, terminal_spelling, reference_source_site, reference_start_byte, reference_end_byte", 7, 2),
-            rust_reverse_gap_candidates => ("rust_reverse_gap_candidates", "resolution_rust_reverse_gap_candidates", "expected_rust_reverse_gap_candidate_count", "site, candidate_name, namespace", 3, 3),
-            semantic_sites => ("semantic_sites", "resolution_semantic_sites", "expected_semantic_site_count", "source_site, namespace, semantic_role, semantic_key", 4, 1),
-            additional_definition_namespaces => ("additional_definition_namespaces", "resolution_additional_definition_namespaces", "expected_additional_definition_namespace_count", "definition_semantic_key, namespace, hoisting", 3, 2),
-            definition_unit_crosswalks => ("definition_unit_crosswalks", "resolution_definition_unit_crosswalks", "expected_definition_unit_crosswalk_count", "definition_semantic_key, unit_key, identity_digest", 3, 1),
-            declaration_visibility_properties => ("declaration_visibility_properties", "resolution_declaration_visibility_properties", "expected_declaration_visibility_property_count", "definition_semantic_key, visibility", 2, 1),
-            declaration_access_boundaries => ("declaration_access_boundaries", "resolution_declaration_access_boundaries", "expected_declaration_access_boundary_count", "definition_semantic_key, boundary_kind, package_region, template_semantic_key", 4, 1),
-            member_scope_properties => ("member_scope_properties", "resolution_member_scope_properties", "expected_member_scope_property_count", "definition_semantic_key, scope_head_node_key, scope_kind", 3, 2),
-            member_owner_properties => ("member_owner_properties", "resolution_member_owner_properties", "expected_member_owner_property_count", "definition_semantic_key, owner_definition_semantic_key, owner_scope_head_node_key, member_name, member_kind, member_access, qualifier_compatibility", 7, 7),
-            structural_trait_impls => ("structural_trait_impls", "resolution_rust_structural_trait_impls", "expected_structural_trait_impl_count", "relation_key, trait_terminal_spelling, impl_site, impl_start_byte, impl_end_byte", 5, 1),
-            trait_implementations => ("trait_implementations", "resolution_trait_implementations", "expected_trait_implementation_count", "relation_key, side, position, segment, terminal_spelling, impl_site, impl_start_byte, impl_end_byte", 8, 3),
-            inherent_implementations => ("inherent_implementations", "resolution_inherent_implementations", "expected_inherent_implementation_count", "relation_key, position, segment, terminal_spelling, impl_site, impl_start_byte, impl_end_byte, impl_declaration_id", 8, 2),
-            typed_fact_lookups => ("typed_fact_lookups", "resolution_typed_fact_lookups", "expected_typed_fact_lookup_count", "relation, identity_id", 2, 2),
-            call_argument_lists => ("call_argument_lists", "resolution_call_argument_lists", "expected_call_argument_list_count", "call_site, list_ordinal", 2, 2),
-            call_arguments => ("call_arguments", "resolution_call_arguments", "expected_call_argument_count", "call_site, list_ordinal, ordinal, value_semantic_key, label", 5, 3),
-            named_argument_labels => ("named_argument_labels", "resolution_named_argument_labels", "expected_named_argument_label_count", "call_site, reference_site, label", 3, 2),
-            callable_parameter_lists => ("callable_parameter_lists", "resolution_callable_parameter_lists", "expected_callable_parameter_list_count", "callable_site, list_ordinal, contextual", 3, 2),
-            callable_parameter_semantics => ("callable_parameter_semantics", "resolution_callable_parameter_semantics", "expected_callable_parameter_semantics_count", "callable_site, parameter_site, list_ordinal, ordinal, label, has_default", 6, 3),
-            extension_receivers => ("extension_receivers", "resolution_extension_receivers", "expected_extension_receiver_count", "callable_site, receiver_type_semantic_key", 2, 1),
-            import_selectors => ("import_selectors", "resolution_import_selectors", "expected_import_selector_count", "site, kind, source_name, local_name", 4, 1),
-            invocation_roles => ("invocation_roles", "resolution_invocation_roles", "expected_invocation_role_count", "site, role, receiver_semantic_key, result_semantic_key", 4, 1),
-            jvm_aliases => ("jvm_aliases", "resolution_jvm_aliases", "expected_jvm_alias_count", "alias, declaration_site, member_name, kind, is_static, parameter_count, status", 7, 1),
-            jvm_alias_owner_segments => ("jvm_alias_owner_segments", "resolution_jvm_alias_owner_segments", "expected_jvm_alias_owner_segment_count", "alias, ordinal, spelling", 3, 2),
-            package_object_exports => ("package_object_exports", "resolution_package_object_exports", "expected_package_object_export_count", "package_object_site, member_site, package_scope_node_key", 3, 2),
-            package_routes => ("package_routes", "resolution_package_routes", "expected_package_route_count", "package_scope_node_key, declaration_site, placement_gap_site", 3, 1),
-            package_route_segments => ("package_route_segments", "resolution_package_route_segments", "expected_package_route_segment_count", "package_scope_node_key, ordinal, spelling", 3, 2),
-            singleton_relations => ("singleton_relations", "resolution_singleton_relations", "expected_singleton_relation_count", "declaration_site, enclosing_type_site, kind", 3, 1),
-            csharp_friend_attributes => ("csharp_friend_attributes", "resolution_csharp_friend_attributes", "expected_csharp_friend_attribute_count", "site, scope, name_segments, identity_state, argument, parse_state, friend_name, has_public_key", 8, 1),
-            extern_aliases => ("extern_aliases", "resolution_extern_aliases", "expected_extern_alias_count", "site, scope, name", 3, 1),
-            compilation_imports => ("compilation_imports", "resolution_compilation_imports", "expected_compilation_import_count", "import_site", 1, 1),
-            reference_package_contexts => ("reference_package_contexts", "resolution_reference_package_contexts", "expected_reference_package_context_count", "reference_site, prefixes", 2, 1),
-            member_type_coverage => ("member_type_coverage", "resolution_member_type_coverage", "expected_member_type_coverage_count", "definition_semantic_key, scope_head_node_key, coverage, open_reason", 4, 1),
-            reference_execution_contexts => ("reference_execution_contexts", "resolution_reference_execution_contexts", "expected_reference_execution_context_count", "site, disposition, procedure_kind, initializer_is_static, callable_site", 5, 1),
-            implicit_root_candidates => ("implicit_root_candidates", "resolution_implicit_root_candidates", "expected_implicit_root_candidate_count", "definition, reference, frontier", 3, 1),
-            declaration_modifiers => ("declaration_modifiers", "resolution_declaration_modifiers", "expected_declaration_modifier_count", "definition, partial", 2, 1),
-        }
-    };
-}
-
+use brokk_bifrost_resolution::resolution_bundle_families;
 macro_rules! define_bundle_rows {
     ($($field:ident => ($name:literal, $table:literal, $count_column:literal, $columns:literal, $arity:literal, $key_arity:literal),)*) => {
         #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -414,155 +360,11 @@ macro_rules! define_bundle_rows {
 
 resolution_bundle_families!(define_bundle_rows);
 
-macro_rules! define_manifest_counts {
-    ($($field:ident => ($name:literal, $table:literal, $count_column:literal, $columns:literal, $arity:literal, $key_arity:literal),)*) => {
-        #[doc(hidden)]
-        pub const RESOLUTION_MANIFEST_COUNT_COLUMNS: &[&str] = &{
-            let header_count = ResolutionManifestFamilyIndex::reference_execution_contexts as usize;
-            let mut columns = [""; ResolutionManifestFamilyIndex::FamilyCount as usize
-                + resolution_manifest::BODY_MANIFEST_COLUMNS.len()];
-            $(columns[family_count_position(ResolutionManifestFamilyIndex::$field as usize)] = $count_column;)*
-            let mut index = 0;
-            while index < resolution_manifest::BODY_MANIFEST_COLUMNS.len() {
-                columns[header_count + index] = resolution_manifest::BODY_MANIFEST_COLUMNS[index];
-                index += 1;
-            }
-            columns
-        };
-
-        #[allow(non_camel_case_types)]
-        #[repr(usize)]
-        #[derive(Clone, Copy)]
-        enum ResolutionManifestFamilyIndex {
-            $($field,)*
-            FamilyCount,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq)]
-        #[doc(hidden)]
-        pub struct ResolutionManifestCounts(
-            [u64; RESOLUTION_MANIFEST_COUNT_COLUMNS.len()],
-        );
-
-        impl ResolutionManifestCounts {
-            #[doc(hidden)]
-            pub const fn from_array(
-                counts: [u64; RESOLUTION_MANIFEST_COUNT_COLUMNS.len()],
-            ) -> Self {
-                Self(counts)
-            }
-
-            #[doc(hidden)]
-            pub const fn get(&self, family_index: usize) -> u64 {
-                self.0[family_index]
-            }
-
-            pub(crate) const fn values(&self) -> &[u64] {
-                &self.0
-            }
-
-        }
-    };
-}
-
-resolution_bundle_families!(define_manifest_counts);
-
-/// A single applicability rule for canonical family and count encodings.
-pub(crate) fn resolution_family_applies(language: Language, family: &str) -> bool {
-    match family {
-        "reference_package_contexts" => language == Language::Scala,
-        "binary_operations" | "structural_trait_impls" | "rust_impl_declarations" => {
-            language == Language::Rust
-        }
-        "csharp_friend_attributes" => language == Language::CSharp,
-        // #9546: only the JVM producers claim member-type coverage, so other
-        // languages keep their earlier bundle and count encodings.
-        "member_type_coverage" => matches!(
-            language,
-            Language::Java | Language::Kotlin | Language::Scala
-        ),
-        "reference_execution_contexts" => language == Language::Java,
-        _ => true,
-    }
-}
-
-fn sparse_extension_family(name: &str) -> bool {
-    matches!(name, "implicit_root_candidates" | "declaration_modifiers")
-}
-
-pub(crate) fn sparse_extension_count(index: usize) -> bool {
-    index == family_count_position(ResolutionManifestFamilyIndex::implicit_root_candidates as usize)
-        || index
-            == family_count_position(ResolutionManifestFamilyIndex::declaration_modifiers as usize)
-}
-
-pub(crate) fn resolution_count_is_encoded(language: Language, index: usize, count: u64) -> bool {
-    resolution_count_applies(language, index) && (!sparse_extension_count(index) || count != 0)
-}
-
-pub(crate) fn hash_manifest_count(
-    hash: &mut brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher,
-    label: &str,
-    language: Language,
-    index: usize,
-    count: u64,
-) {
-    if resolution_count_is_encoded(language, index, count) {
-        if sparse_extension_count(index) {
-            hash.field("count_family", &(index as u64).to_be_bytes());
-        }
-        hash.field(label, &count.to_be_bytes());
-    } else {
-        assert_eq!(count, 0, "inapplicable resolution count");
-    }
-}
-
-const fn family_count_position(index: usize) -> usize {
-    let body_start = ResolutionManifestFamilyIndex::reference_execution_contexts as usize;
-    if index < body_start {
-        index
-    } else {
-        index + resolution_manifest::BODY_MANIFEST_COLUMNS.len()
-    }
-}
-
-pub(crate) fn resolution_count_applies(language: Language, index: usize) -> bool {
-    if RESOLUTION_MANIFEST_COUNT_COLUMNS[index] == "expected_binary_operation_count" {
-        return resolution_family_applies(language, "binary_operations");
-    }
-    let body_start = ResolutionManifestFamilyIndex::reference_execution_contexts as usize;
-    let body_end = body_start + resolution_manifest::BODY_MANIFEST_COLUMNS.len();
-    if (body_start..body_end).contains(&index) {
-        return true;
-    }
-    let family_index = if index < body_start {
-        index
-    } else {
-        index - resolution_manifest::BODY_MANIFEST_COLUMNS.len()
-    };
-    PreparedResolutionBundleRows::family_specs()
-        .get(family_index)
-        .is_none_or(|family| resolution_family_applies(language, family.name))
-}
-
-// Expose the count questions selected readers actually ask; family order is
-// owned solely by the descriptor above, not by this reader API inventory.
-macro_rules! manifest_count_accessors {
-    ($($field:ident),* $(,)?) => {
-        impl ResolutionManifestCounts {
-            $(#[doc(hidden)]
-            pub const fn $field(&self) -> u64 {
-                self.get(family_count_position(ResolutionManifestFamilyIndex::$field as usize))
-            })*
-        }
-    };
-}
-
-manifest_count_accessors!(
-    path_endpoint_headers,
-    semantic_sites,
-    member_scope_properties,
-);
+pub use brokk_bifrost_resolution::operation::publication::{
+    RESOLUTION_MANIFEST_COUNT_COLUMNS, ResolutionManifestCounts, ResolutionManifestFamilyIndex,
+    family_count_position, hash_manifest_count, resolution_count_applies,
+    resolution_count_is_encoded, sparse_extension_count,
+};
 impl PreparedResolutionBundleRows {
     fn canonicalize(&mut self, cancellation: &CancellationToken) -> bool {
         for (spec, rows) in Self::family_specs().into_iter().zip(self.families_mut()) {
@@ -592,6 +394,121 @@ impl PreparedResolutionBundleRows {
                     pair[1].values[..spec.key_arity],
                     "{} rows repeat a SQL primary key",
                     spec.name
+                );
+            }
+        }
+        true
+    }
+
+    fn assert_family_references(
+        &self,
+        site_rows: &[resolution_rows::PreparedSiteRow],
+        cancellation: &CancellationToken,
+    ) -> bool {
+        use std::collections::hash_map::Entry;
+        use std::collections::{HashMap, HashSet};
+        let mut sites = HashSet::with_capacity(site_rows.len());
+        for row in site_rows {
+            if cancellation.is_cancelled() {
+                return false;
+            }
+            sites.insert(row.site);
+        }
+        let specs = Self::family_specs();
+        let families = self.families();
+        let mut parent_sets = HashMap::new();
+        for edge in super::resolution_intra_blob_check::EDGES {
+            if cancellation.is_cancelled() {
+                return false;
+            }
+            let Some(child_index) = specs.iter().position(|spec| spec.table == edge.child) else {
+                continue;
+            };
+            if families[child_index].is_empty() {
+                continue;
+            }
+            if edge.parent == "resolution_sites" {
+                let name = edge
+                    .child_columns
+                    .iter()
+                    .find(|&&name| name != "blob_id")
+                    .expect("site edge has a key");
+                let position = specs[child_index]
+                    .columns
+                    .split(',')
+                    .map(str::trim)
+                    .position(|column| column == *name)
+                    .expect("site key is in its prepared family");
+                for row in families[child_index] {
+                    if cancellation.is_cancelled() {
+                        return false;
+                    }
+                    match &row.values[position] {
+                        PreparedResolutionValue::Null => {}
+                        PreparedResolutionValue::Integer(site) => assert!(
+                            sites.contains(site),
+                            "{} -> resolution_sites: missing site {}",
+                            edge.child,
+                            site
+                        ),
+                        other => panic!("{} site key is not an integer: {other:?}", edge.child),
+                    }
+                }
+                continue;
+            }
+            let Some(parent_index) = specs.iter().position(|spec| spec.table == edge.parent) else {
+                continue;
+            };
+            let positions = |index: usize, columns: &[&str]| -> Vec<usize> {
+                let names: Vec<_> = specs[index].columns.split(',').map(str::trim).collect();
+                columns
+                    .iter()
+                    .filter(|&&name| name != "blob_id")
+                    .map(|name| {
+                        names
+                            .iter()
+                            .position(|column| column == name)
+                            .expect("edge column is in its prepared family")
+                    })
+                    .collect()
+            };
+            let child_positions = positions(child_index, edge.child_columns);
+            let parent_positions = positions(parent_index, edge.parent_columns);
+            let parents = match parent_sets.entry((parent_index, parent_positions.clone())) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let mut parents = HashSet::with_capacity(families[parent_index].len());
+                    for row in families[parent_index] {
+                        if cancellation.is_cancelled() {
+                            return false;
+                        }
+                        parents.insert(
+                            parent_positions
+                                .iter()
+                                .map(|&index| &row.values[index])
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                    entry.insert(parents)
+                }
+            };
+            for row in families[child_index] {
+                if cancellation.is_cancelled() {
+                    return false;
+                }
+                let key: Vec<_> = child_positions
+                    .iter()
+                    .map(|&index| &row.values[index])
+                    .collect();
+                if key.contains(&&PreparedResolutionValue::Null) {
+                    continue;
+                }
+                assert!(
+                    parents.contains(&key),
+                    "{} -> {}: missing parent for {:?}",
+                    edge.child,
+                    edge.parent,
+                    key
                 );
             }
         }
@@ -805,7 +722,6 @@ pub const PERSISTED_RESOLUTION_TABLES: &[&str] = &[
     "resolution_jvm_alias_owner_segments",
     "resolution_member_owner_properties",
     "resolution_member_scope_properties",
-    "resolution_member_type_coverage",
     "resolution_named_argument_labels",
     "resolution_node_catalog",
     "resolution_package_members",
@@ -1045,11 +961,25 @@ pub const MEMBER_TYPE_COVERAGE_HISTORY: &[MemberTypeCoverageHistoryEntry] = &[
         census_digest: "5ab89965b3b3ca528f0f9a568bceb8d863386ff9cbda3eb1ed8450391e7709e0",
         golden_digest: "75b9d0721528c4fcaf343e7ec48411a8c40d2d007fa61446f0aaa8924f09e66e",
     },
+    // #17165 changes expression lowering; member-type coverage is unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Kotlin,
+        bundle_epoch: "resolution-bundle-kotlin-v75-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10",
+        census_digest: "5ab89965b3b3ca528f0f9a568bceb8d863386ff9cbda3eb1ed8450391e7709e0",
+        golden_digest: "75b9d0721528c4fcaf343e7ec48411a8c40d2d007fa61446f0aaa8924f09e66e",
+    },
     // #13587 changes protected external member resolution only; this merged
     // v107 also keeps #13460's Java-interface redeclaration; coverage is unchanged.
     MemberTypeCoverageHistoryEntry {
         language: Language::Scala,
         bundle_epoch: "resolution-bundle-scala-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "0e40f56ce6d48fbd37976fdf944f0f054bb85fb9016e6608bee10f81de6cd76c",
+        golden_digest: "506545827e2ddccb2e81261a36646c6e4adf72e2c27e47eea31267e11b29388b",
+    },
+    // #6763 changes infix operator calls only; member-type coverage is unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v108-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
         census_digest: "0e40f56ce6d48fbd37976fdf944f0f054bb85fb9016e6608bee10f81de6cd76c",
         golden_digest: "506545827e2ddccb2e81261a36646c6e4adf72e2c27e47eea31267e11b29388b",
     },
@@ -1089,6 +1019,99 @@ pub const MEMBER_TYPE_COVERAGE_HISTORY: &[MemberTypeCoverageHistoryEntry] = &[
         bundle_epoch: "resolution-bundle-java-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
         census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
         golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
+    // #17040 corrects creation receiver lowering; the classified grammar and
+    // member-type coverage golden are unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v88-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
+    // #17096 changes comment-extra handling only; member-type coverage is unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v89-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
+    // #15587: fold the claim onto member scope properties.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
+    // #15587: fold the claim onto member scope properties.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Kotlin,
+        bundle_epoch: "resolution-bundle-kotlin-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10",
+        census_digest: "5ab89965b3b3ca528f0f9a568bceb8d863386ff9cbda3eb1ed8450391e7709e0",
+        golden_digest: "75b9d0721528c4fcaf343e7ec48411a8c40d2d007fa61446f0aaa8924f09e66e",
+    },
+    // #15587: fold the claim onto member scope properties.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "0e40f56ce6d48fbd37976fdf944f0f054bb85fb9016e6608bee10f81de6cd76c",
+        golden_digest: "506545827e2ddccb2e81261a36646c6e4adf72e2c27e47eea31267e11b29388b",
+    },
+    // #8380: canonical completion reasons change stored body identity.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v91-8380-canonical-completion-reasons-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
+    // #8380: canonical completion reasons change stored body identity.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Kotlin,
+        bundle_epoch: "resolution-bundle-kotlin-v77-8380-canonical-completion-reasons-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10",
+        census_digest: "5ab89965b3b3ca528f0f9a568bceb8d863386ff9cbda3eb1ed8450391e7709e0",
+        golden_digest: "75b9d0721528c4fcaf343e7ec48411a8c40d2d007fa61446f0aaa8924f09e66e",
+    },
+    // #8380: canonical completion reasons change stored body identity.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "0e40f56ce6d48fbd37976fdf944f0f054bb85fb9016e6608bee10f81de6cd76c",
+        golden_digest: "506545827e2ddccb2e81261a36646c6e4adf72e2c27e47eea31267e11b29388b",
+    },
+    // #17416 changes Java call evidence, not member-type grammar coverage.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v91-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
+    // #8380 + #17416: canonical completion reasons and the JDK release
+    // identity both change the Java bundle; the v92 literal keeps both tokens.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v92-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
+    // #12640 publishes Java lambda closure binders; member-type coverage is unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
+    // #19158: parenthesized expression targets skip comment extras; member-type coverage is unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "0e40f56ce6d48fbd37976fdf944f0f054bb85fb9016e6608bee10f81de6cd76c",
+        golden_digest: "506545827e2ddccb2e81261a36646c6e4adf72e2c27e47eea31267e11b29388b",
+    },
+    // #15754: infix argument publication changes; member-type coverage is unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "0e40f56ce6d48fbd37976fdf944f0f054bb85fb9016e6608bee10f81de6cd76c",
+        golden_digest: "506545827e2ddccb2e81261a36646c6e4adf72e2c27e47eea31267e11b29388b",
     },
 ];
 
@@ -1139,6 +1162,7 @@ impl Drop for RustBundleEpochOverride {
 }
 
 /// Override the shared Rust producer owner in a subprocess-isolated test.
+/// Drop stores before changing this override: their connection-local views retain their creation epoch.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn override_rust_bundle_epoch(epoch: &'static str) -> RustBundleEpochOverride {
@@ -1152,6 +1176,9 @@ pub fn override_rust_bundle_epoch(epoch: &'static str) -> RustBundleEpochOverrid
     *value = Some(epoch);
     RustBundleEpochOverride
 }
+
+#[doc(hidden)]
+pub use brokk_bifrost_resolution::backend::resolution_producer_epoch;
 
 #[doc(hidden)]
 pub fn resolution_bundle_epoch(language: Language) -> &'static str {
@@ -1217,8 +1244,10 @@ pub fn resolution_bundle_epoch(language: Language) -> &'static str {
         // v87 (#14133): a partial JDK pack proves member-type absence for a
         // type no extraction gap names, so names inside classes whose closure
         // reaches the JDK resolve instead of stopping as inherited_unresolved.
+        // v88 (#17040): creation comments no longer become enclosing receivers.
+        // v89 (#17096): resolution walks skip Java comment extras.
         Language::Java => {
-            "resolution-bundle-java-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10"
+            "resolution-bundle-java-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10"
         }
         Language::Go => lever_label!("resolution-bundle-go", "resolution-bundle-go.tokens"),
         Language::Cpp => lever_label!("resolution-bundle-cpp", "resolution-bundle-cpp.tokens"),
@@ -1280,8 +1309,13 @@ pub fn resolution_bundle_epoch(language: Language) -> &'static str {
         // v107 combines #13587's protected external member candidates with
         // v106's Java-interface redeclaration (#13460); Scala keeps target and
         // gap likewise.
+        // #6763 v108: an infix operator is a call whose receiver is its
+        // receiver operand, so operator references and call facts change for
+        // unchanged source; older bundles must be relowered.
+        // v112 (#15754): Scala infix argument lists and adaptation evidence change.
+        // v111 (#19158): parenthesized expression targets skip comment extras.
         Language::Scala => {
-            "resolution-bundle-scala-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10"
+            "resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10"
         }
         Language::CSharp => csharp_bundle_epoch(),
         Language::Ruby => lever_label!("resolution-bundle-ruby", "resolution-bundle-ruby.tokens"),
@@ -1295,7 +1329,7 @@ pub fn resolution_bundle_epoch(language: Language) -> &'static str {
         // v74 (#13587): protected external members are hierarchy candidates;
         // Kotlin keeps target and gap until a declaring origin is recorded.
         Language::Kotlin => {
-            "resolution-bundle-kotlin-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10"
+            "resolution-bundle-kotlin-v77-8380-canonical-completion-reasons-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10"
         }
         Language::None => panic!("a resolution bundle needs an analyzable language"),
     }
@@ -1323,6 +1357,7 @@ pub struct PreparedResolutionBundle {
     recipe_rows: Vec<resolution_rows::PreparedLookupRecipeRow>,
     gap_rows: resolution_rows::PreparedGapRows,
     shared_name_digests: Vec<[u8; 32]>,
+    capsule_payload_bytes: usize,
 }
 
 impl PreparedResolutionBundle {
@@ -1333,6 +1368,7 @@ impl PreparedResolutionBundle {
         references: usize,
         presentation_payload_bytes: usize,
     ) {
+        self.capsule_payload_bytes = presentation_payload_bytes;
         // The capsule counts close the body columns; the Java-only reference
         // execution context count follows them and stays untouched.
         let body_end = family_count_position(
@@ -1398,19 +1434,29 @@ impl PreparedResolutionBundle {
             let _canonicalize_timing = crate::profiling::scope_with(|| {
                 format!("store.resolution_bundle.canonicalize[{semantic_language:?}]")
             });
-            if !rows.canonicalize(cancellation) {
+            if !rows.canonicalize(cancellation)
+                || !rows.assert_family_references(&site_rows, cancellation)
+            {
                 return None;
             }
         }
         assert!(
-            semantic_language == Language::Rust || typed_fact_rows.binary_operations.is_empty(),
+            matches!(semantic_language, Language::Rust | Language::Kotlin)
+                || typed_fact_rows.binary_operations.is_empty(),
             "{semantic_language:?} must rotate its resolution-bundle token before emitting binary operations: {:?}",
             typed_fact_rows.binary_operations
         );
         assert!(semantic_language == Language::Scala || rows.reference_package_contexts.is_empty());
+        // #9546: only the JVM producers claim member-type coverage, so every
+        // other language's scope rows carry a NULL claim column.
         assert!(
-            resolution_family_applies(semantic_language, "member_type_coverage")
-                || rows.member_type_coverage.is_empty()
+            matches!(
+                semantic_language,
+                Language::Java | Language::Kotlin | Language::Scala
+            ) || rows
+                .member_scope_properties
+                .iter()
+                .all(|row| row.values[3] == PreparedResolutionValue::Null)
         );
         assert!(
             semantic_language == Language::Java || rows.reference_execution_contexts.is_empty()
@@ -1475,6 +1521,7 @@ impl PreparedResolutionBundle {
             recipe_rows,
             gap_rows,
             shared_name_digests,
+            capsule_payload_bytes: 0,
         })
     }
 
@@ -1594,29 +1641,54 @@ impl AnalyzerStore {
         );
         assert!(!storage_language.is_empty());
         let storage_language = storage_language.to_owned();
+        let reconciled = self.conn.reconciled_resolution_epochs();
         self.execute_selection_publication(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let previous = tx
-                .query_row(
+            let read_epoch = |conn: &rusqlite::Connection| {
+                conn.prepare_cached(
                     "SELECT producer_epoch FROM resolution_producer_epochs WHERE lang = ?1",
-                    [&storage_language],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            if previous.as_deref() == Some(producer_epoch) {
+                )?
+                .query_row([&storage_language], |row| row.get::<_, String>(0))
+                .optional()
+            };
+            if super::candidate_isolation::writer_has_active_candidate(conn) {
+                return if read_epoch(conn)?.as_deref() == Some(producer_epoch) {
+                    Ok(false)
+                } else {
+                    Err(StoreError::incompatible_epoch())
+                };
+            }
+            let is_current = read_epoch(conn)?.as_deref() == Some(producer_epoch);
+            if is_current {
+                if reconciled.is_resolution_epoch_reconciled(&storage_language, producer_epoch) {
+                    return Ok(false);
+                }
+                if !has_obsolete_epoch_accounting(conn, &storage_language, producer_epoch)? {
+                    reconciled.mark_resolution_epoch_reconciled(storage_language, producer_epoch);
+                    return Ok(false);
+                }
+            }
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if read_epoch(&tx)?.as_deref() == Some(producer_epoch) {
+                if has_obsolete_epoch_accounting(&tx, &storage_language, producer_epoch)? {
+                    retire_obsolete_epoch_accounting(&tx, &storage_language, producer_epoch)?;
+                }
                 tx.commit()?;
+                reconciled.mark_resolution_epoch_reconciled(storage_language, producer_epoch);
                 return Ok(false);
             }
-            // Install the new epoch before retiring its obsolete products.
+            // Retire the language's surface sets first: the epoch triggers
+            // recompute admission for every admitted set, and none of these
+            // can survive the change.
+            tx.execute(
+                "DELETE FROM surface_sets WHERE blob_id IN (SELECT id FROM blobs WHERE lang=?1)",
+                [&storage_language],
+            )?;
+            // Install the new epoch before retiring its other obsolete products.
             tx.execute(
                 "INSERT INTO resolution_producer_epochs(lang, producer_epoch)
                  VALUES(?1, ?2)
                  ON CONFLICT(lang) DO UPDATE SET producer_epoch = excluded.producer_epoch",
                 params![storage_language, producer_epoch],
-            )?;
-            tx.execute(
-                "DELETE FROM surface_sets WHERE blob_id IN (SELECT id FROM blobs WHERE lang=?1)",
-                [&storage_language],
             )?;
             // Every summary of this language was derived from bundles of the old
             // epoch; withdraw them so no reader finds one before the next
@@ -1626,12 +1698,62 @@ impl AnalyzerStore {
                 super::unit_summaries::DELETE_LANGUAGE_VERSIONS_SQL,
                 [&storage_language],
             )?;
+            if storage_language == "csharp" {
+                super::csharp_compilation::extent::retire_obsolete_epoch(&tx, producer_epoch)?;
+            } else if storage_language == "rust" {
+                tx.execute(
+                    "DELETE FROM rust_placement_root_route_publications WHERE lang='rust'",
+                    [],
+                )?;
+                tx.execute("DELETE FROM rust_placement_root_route_seals", [])?;
+            }
             #[cfg(any(test, debug_assertions, feature = "test-support"))]
             drop(_cascade);
             tx.commit()?;
+            reconciled.mark_resolution_epoch_reconciled(storage_language, producer_epoch);
             Ok(true)
         })
     }
+}
+
+const OBSOLETE_RUST_SUMMARIES_SQL: &str = "SELECT s.summary_id FROM (SELECT DISTINCT summary_id FROM rust_placement_root_route_seals) s WHERE NOT EXISTS(SELECT 1 FROM resolution_unit_summary_versions v WHERE v.summary_id=s.summary_id) OR EXISTS(SELECT 1 FROM resolution_unit_summary_members m WHERE m.summary_id=s.summary_id AND m.blob_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM resolution_fragment_interiors i WHERE i.blob_id=m.blob_id AND i.lang='rust' AND i.publication_state='complete' AND i.producer_epoch=?1))";
+
+pub(super) fn obsolete_rust_authorities_probe_sql() -> &'static str {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SQL.get_or_init(|| format!("SELECT EXISTS(SELECT 1 FROM rust_placement_root_route_seals s WHERE NOT EXISTS(SELECT 1 FROM resolution_fragment_interiors i WHERE i.blob_id=s.blob_id AND i.lang='rust' AND i.publication_state='complete' AND i.producer_epoch=?1)) OR EXISTS({OBSOLETE_RUST_SUMMARIES_SQL})"))
+}
+
+pub(super) fn retire_obsolete_rust_authorities_sql() -> &'static str {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SQL.get_or_init(|| format!("WITH obsolete_summaries AS MATERIALIZED ({OBSOLETE_RUST_SUMMARIES_SQL}) DELETE FROM rust_placement_root_route_seals WHERE summary_id IN (SELECT summary_id FROM obsolete_summaries) OR NOT EXISTS(SELECT 1 FROM resolution_fragment_interiors i WHERE i.blob_id=rust_placement_root_route_seals.blob_id AND i.lang='rust' AND i.publication_state='complete' AND i.producer_epoch=?1)"))
+}
+
+fn has_obsolete_rust_authorities(conn: &Connection, epoch: &str) -> Result<bool> {
+    Ok(conn.query_row(obsolete_rust_authorities_probe_sql(), [epoch], |r| r.get(0))?)
+}
+
+fn has_obsolete_epoch_accounting(conn: &Connection, language: &str, epoch: &str) -> Result<bool> {
+    match language {
+        "csharp" => super::csharp_compilation::extent::has_obsolete_epoch_accounting(conn, epoch),
+        "rust" => has_obsolete_rust_authorities(conn, epoch),
+        _ => Ok(false),
+    }
+}
+
+fn retire_obsolete_epoch_accounting(
+    tx: &Transaction<'_>,
+    language: &str,
+    epoch: &str,
+) -> Result<()> {
+    match language {
+        "csharp" => super::csharp_compilation::extent::retire_obsolete_epoch(tx, epoch)?,
+        "rust" => {
+            let _cascade = super::sealed_families::CascadeDelete::new(tx);
+            tx.execute(retire_obsolete_rust_authorities_sql(), [epoch])?;
+        }
+        _ => (),
+    }
+    Ok(())
 }
 
 const RESOLUTION_SQLITE_PROGRESS_QUANTUM: i32 = 1_000;
@@ -2016,6 +2138,7 @@ pub(super) fn insert_prepared_bundle_tx(
     blob_id: i64,
     storage_language: &str,
     bundle: &PreparedResolutionBundle,
+    interner: &mut IdentityInterner,
     cancellation: &CancellationToken,
 ) -> Result<bool> {
     let _owner = super::sealed_families::Scope::new(tx, super::sealed_families::Owner::Resolution);
@@ -2055,7 +2178,9 @@ pub(super) fn insert_prepared_bundle_tx(
     super::sealed_families::prepare_cached(tx, &manifest_sql)?
         .execute(params_from_iter(&manifest_values))?;
 
-    let mut interner = IdentityInterner::default();
+    if !interner.intern_bundle_identities(tx, bundle, cancellation)? {
+        return Ok(false);
+    }
     for (spec, rows) in PreparedResolutionBundleRows::family_specs()
         .into_iter()
         .zip(bundle.rows.families())
@@ -2073,7 +2198,7 @@ pub(super) fn insert_prepared_bundle_tx(
                 spec,
                 digest_column,
                 rows,
-                &mut interner,
+                interner,
                 cancellation,
             )? {
                 return Ok(false);
@@ -2087,13 +2212,21 @@ pub(super) fn insert_prepared_bundle_tx(
     if cancellation.is_cancelled() {
         return Ok(false);
     }
-    if !insert_row_families(tx, blob_id, bundle, &mut interner, cancellation)? {
+    let mut path_key_bytes = 0usize;
+    if !insert_row_families(
+        tx,
+        blob_id,
+        bundle,
+        interner,
+        &mut path_key_bytes,
+        cancellation,
+    )? {
         return Ok(false);
     }
-    if !insert_gap_rows(tx, blob_id, bundle, &mut interner, cancellation)? {
+    if !insert_gap_rows(tx, blob_id, bundle, interner, cancellation)? {
         return Ok(false);
     }
-    if !insert_typed_fact_rows(tx, blob_id, bundle, &mut interner, cancellation)? {
+    if !insert_typed_fact_rows(tx, blob_id, bundle, interner, cancellation)? {
         return Ok(false);
     }
     let boundary_spec = PreparedResolutionBundleRows::family_specs()
@@ -2110,34 +2243,194 @@ pub(super) fn insert_prepared_bundle_tx(
     if reference_execution_context_capability(bundle.semantic_language) {
         validate_reference_execution_contexts(tx, blob_id)?;
     }
-    if crate::cache_db::seal_validates(blob_id) {
-        tx.prepare_cached(resolution_manifest::COMPLETE_PUBLICATION_COUNTS_SQL)?
-            .query_row([blob_id], |row| {
-                for (index, expected) in bundle.family_counts.iter().enumerate() {
-                    let actual: usize = row.get(index)?;
-                    assert_eq!(
-                        actual, *expected,
-                        "complete resolution family {}",
-                        RESOLUTION_MANIFEST_COUNT_COLUMNS[index]
-                    );
-                }
-                Ok(())
-            })?;
+    let Some(payload_bytes) = complete_publication_payload_bytes(
+        tx,
+        blob_id,
+        storage_language,
+        bundle,
+        path_key_bytes,
+        cancellation,
+    )?
+    else {
+        return Ok(false);
+    };
+    #[cfg(debug_assertions)]
+    {
+        let expected: i64 = tx
+            .prepare_cached(resolution_manifest::COMPLETE_PUBLICATION_PAYLOAD_BYTES_SQL)?
+            .query_row([blob_id], |row| row.get(0))?;
+        assert_eq!(
+            payload_bytes, expected,
+            "resolution payload bytes for blob {blob_id}"
+        );
     }
-    let payload_bytes: i64 = tx
-        .prepare_cached(resolution_manifest::COMPLETE_PUBLICATION_PAYLOAD_BYTES_SQL)?
-        .query_row([blob_id], |row| row.get(0))?;
     super::sealed_families::prepare_cached(
         tx,
         "UPDATE resolution_fragment_interiors SET payload_bytes = ?2 WHERE blob_id = ?1",
     )?
     .execute(params![blob_id, payload_bytes])?;
+    crate::cache_db::seal_validation::validate_resolution_fragment_seal(tx, blob_id)?;
+    if crate::cache_db::seal_validates(blob_id) {
+        let actual = tx
+            .prepare_cached(resolution_manifest::COMPLETE_PUBLICATION_COUNTS_SQL)?
+            .query_row([blob_id], |row| {
+                (0..bundle.family_counts.len())
+                    .map(|index| row.get::<_, usize>(index))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })?;
+        for (index, (actual, expected)) in
+            actual.iter().zip(bundle.family_counts.iter()).enumerate()
+        {
+            if actual != expected {
+                return Err(StoreError::corrupt(format!(
+                    "complete resolution family {} count mismatch: expected {expected}, actual {actual}",
+                    RESOLUTION_MANIFEST_COUNT_COLUMNS[index]
+                )));
+            }
+        }
+    }
     super::publication::seal(tx, "resolution_fragment_interiors", "blob_id", blob_id, &[])?;
     Ok(true)
 }
 
-/// Write the blob's `resolution_paths` and `resolution_sites` rows and fill
-/// the recipe columns of every shared lookup identity it interns (milestone
+/// Plain byte columns in COMPLETE_PUBLICATION_PAYLOAD_BYTES_SQL, indexed in
+/// the prepared family (without blob_id). JSONB columns are measured after
+/// encoding; digests replaced by interned integers are deliberately absent.
+fn plain_payload_columns(family: &str) -> &'static [usize] {
+    match family {
+        "root_imports" => &[2, 4, 5],
+        "root_import_segments" => &[2],
+        "root_import_demands" => &[2, 3, 5],
+        "semantic_catalog" => &[1, 6],
+        "node_catalog" => &[1],
+        "package_references" => &[6],
+        "package_members" => &[5],
+        "go_package_imports" => &[6],
+        "path_endpoint_headers" => &[0],
+        "path_terminal_headers" => &[0],
+        "root_route_segments" => &[2, 3],
+        "rust_reverse_gap_candidates" => &[1, 2],
+        "semantic_sites" => &[1, 2],
+        "additional_definition_namespaces" => &[1, 2],
+        "definition_unit_crosswalks" => &[2],
+        "declaration_visibility_properties" => &[1],
+        "declaration_access_boundaries" => &[2],
+        "member_scope_properties" => &[2, 3, 4],
+        "member_owner_properties" => &[3, 4, 5, 6],
+        "structural_trait_impls" => &[1],
+        "trait_implementations" => &[1, 3, 4],
+        "inherent_implementations" => &[2, 3],
+        "call_arguments" => &[4],
+        "named_argument_labels" => &[2],
+        "callable_parameter_semantics" => &[4],
+        "import_selectors" => &[1, 2, 3],
+        "invocation_roles" => &[1],
+        "jvm_aliases" => &[2, 3, 6],
+        "jvm_alias_owner_segments" => &[2],
+        "package_route_segments" => &[2],
+        "singleton_relations" => &[2],
+        "reference_execution_contexts" => &[1, 2],
+        _ => &[],
+    }
+}
+
+fn complete_publication_payload_bytes(
+    tx: &Transaction<'_>,
+    blob_id: i64,
+    storage_language: &str,
+    bundle: &PreparedResolutionBundle,
+    path_key_bytes: usize,
+    cancellation: &CancellationToken,
+) -> Result<Option<i64>> {
+    let mut bytes = storage_language.len()
+        + bundle.semantic_language.config_label().len()
+        + bundle.producer_epoch.len()
+        + bundle.interior_digest.len()
+        + bundle.capsule_payload_bytes
+        + path_key_bytes;
+    for (spec, rows) in PreparedResolutionBundleRows::family_specs()
+        .into_iter()
+        .zip(bundle.rows.families())
+    {
+        let columns = plain_payload_columns(spec.name);
+        for row in rows {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            for &column in columns {
+                bytes += row.values[column].payload_bytes();
+            }
+        }
+    }
+    for row in &bundle.typed_fact_rows.type_productions {
+        bytes += row.length_token.as_ref().map_or(0, String::len);
+    }
+    for row in &bundle.typed_fact_rows.intrinsic_seeds {
+        bytes += row.spelling.len();
+    }
+    let present = |rows: &[PreparedResolutionRow], cols: &[usize]| {
+        rows.iter().any(|row| {
+            cols.iter()
+                .any(|&col| !matches!(row.values[col], PreparedResolutionValue::Null))
+        })
+    };
+    let typed = &bundle.typed_fact_rows;
+    // Every query measures only JSONB, never unrelated scalar columns. Empty
+    // or all-NULL JSONB families issue no statement.
+    let jsonb = [
+        (
+            present(&bundle.rows.rust_reference_contexts, &[5]),
+            "SELECT COALESCE(SUM(COALESCE(length(cfg_condition),0)),0) FROM resolution_rust_reference_contexts WHERE blob_id=?1",
+        ),
+        (
+            present(&bundle.rows.rust_declaration_authorities, &[3, 6]),
+            "SELECT COALESCE(SUM(COALESCE(length(visibility),0)+COALESCE(length(cfg_condition),0)),0) FROM resolution_rust_declaration_authorities WHERE blob_id=?1",
+        ),
+        (
+            present(&bundle.rows.reference_package_contexts, &[1]),
+            "SELECT COALESCE(SUM(length(prefixes)),0) FROM resolution_reference_package_contexts WHERE blob_id=?1",
+        ),
+        (
+            !bundle.path_rows.rows.is_empty(),
+            "SELECT COALESCE(SUM(length(body)),0) FROM resolution_paths WHERE blob_id=?1",
+        ),
+        (
+            typed.type_transfers.iter().any(|r| r.completion.is_some()),
+            "SELECT COALESCE(SUM(COALESCE(length(completion),0)),0) FROM resolution_type_transfers WHERE blob_id=?1",
+        ),
+        (
+            !typed.intrinsic_seeds.is_empty(),
+            "SELECT COALESCE(SUM(COALESCE(length(possible_values),0)+COALESCE(length(completion),0)),0) FROM resolution_intrinsic_seeds WHERE blob_id=?1",
+        ),
+        (
+            !typed.deferred_member_owners.is_empty(),
+            "SELECT COALESCE(SUM(length(body)),0) FROM resolution_deferred_member_owners WHERE blob_id=?1",
+        ),
+        (
+            !typed.call_obligations.is_empty(),
+            "SELECT COALESCE(SUM(COALESCE(length(argument_slots),0)+COALESCE(length(type_argument_slots),0)+COALESCE(length(eligible_rules),0)+COALESCE(length(completion),0)),0) FROM resolution_call_obligations WHERE blob_id=?1",
+        ),
+        (
+            !typed.callable_signatures.is_empty(),
+            "SELECT COALESCE(SUM(length(body)),0) FROM resolution_callable_signatures WHERE blob_id=?1",
+        ),
+    ];
+    let mut total = usize_to_i64(bytes)?;
+    for (has_values, sql) in jsonb {
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        if has_values {
+            total += tx
+                .prepare_cached(sql)?
+                .query_row([blob_id], |row| row.get::<_, i64>(0))?;
+        }
+    }
+    Ok(Some(total))
+}
+
+/// Write the blob's `resolution_paths` and `resolution_sites` using the
+/// shared lookup identities already interned by the transaction (milestone
 /// 6's checkpoint, lane PK; the sites are port block 2, lane CM).
 ///
 /// Interning is what makes this a write-time job rather than a preparation
@@ -2153,51 +2446,9 @@ fn insert_row_families(
     blob_id: i64,
     bundle: &PreparedResolutionBundle,
     interner: &mut IdentityInterner,
+    path_key_bytes: &mut usize,
     cancellation: &CancellationToken,
 ) -> Result<bool> {
-    // Every shared name of the blob's catalog, not only the ones a header
-    // family or a path body names. An interior produced for this blob later
-    // asserts that each of its shared ids is one of these rows.
-    for digest in &bundle.shared_name_digests {
-        if cancellation.is_cancelled() {
-            return Ok(false);
-        }
-        interner.intern(tx, digest)?;
-    }
-    {
-        // One statement, no read: a name's recipe is the same wherever it is
-        // seen, so the first blob that interns it fills the columns and every
-        // later blob's write is a no-op the `WHERE` clause drops. Tract has
-        // 484,527 recipe entries over 183 interiors and 22,206 distinct shared
-        // names, so an unconditional UPDATE would be twenty-two writes per
-        // name that change nothing. A name the interner has already seen
-        // filled, in the store or by an earlier recipe row of this blob, is
-        // one of those no-ops and is not even sent.
-        let mut recipes = tx.prepare_cached(
-            "INSERT INTO resolution_identities(
-               identity_digest, semantic_language, namespace, spelling
-             ) VALUES(?1, ?2, ?3, ?4)
-             ON CONFLICT(identity_digest) DO UPDATE
-               SET semantic_language = excluded.semantic_language,
-                   namespace = excluded.namespace,
-                   spelling = excluded.spelling
-               WHERE resolution_identities.semantic_language IS NULL",
-        )?;
-        for recipe in &bundle.recipe_rows {
-            if cancellation.is_cancelled() {
-                return Ok(false);
-            }
-            if !interner.recipes_filled.insert(recipe.identity_digest) {
-                continue;
-            }
-            recipes.execute(rusqlite::params![
-                recipe.identity_digest.as_slice(),
-                recipe.semantic_language,
-                recipe.namespace,
-                recipe.spelling,
-            ])?;
-        }
-    }
     let mut shared_ids = Vec::with_capacity(bundle.path_rows.shared.len());
     for digest in &bundle.path_rows.shared {
         if cancellation.is_cancelled() {
@@ -2205,28 +2456,13 @@ fn insert_row_families(
         }
         shared_ids.push(interner.intern(tx, digest)?);
     }
-    if !insert_json_rows(
+    if !super::row_batch::insert_typed_rows_iter(
         tx,
-        "resolution_sites",
-        "insert_resolution_sites",
         "INSERT INTO resolution_sites(
            blob_id, site, role, namespace, site_kind, start_byte, end_byte,
            unqualified, owner, receiver_origin, go_spelling_namespace, go_definition_namespaces, go_package_qualifier, prefix
-         ) SELECT json_extract(value, '$[0]'),
-                json_extract(value, '$[1]'),
-                json_extract(value, '$[2]'),
-                json_extract(value, '$[3]'),
-                json_extract(value, '$[4]'),
-                json_extract(value, '$[5]'),
-                json_extract(value, '$[6]'),
-                json_extract(value, '$[7]'),
-                json_extract(value, '$[8]'),
-                json_extract(value, '$[9]'),
-                json_extract(value, '$[10]'),
-                json_extract(value, '$[11]'),
-                json_extract(value, '$[12]'),
-                json_extract(value, '$[13]')
-         FROM json_each(?1)",
+         ) VALUES",
+        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         bundle.site_rows.iter().map(|row| (
             blob_id,
             row.site,
@@ -2250,31 +2486,17 @@ fn insert_row_families(
     let shared_id = |slot: Option<u32>| {
         slot.map(|slot| shared_ids[usize::try_from(slot).expect("a slot fits usize")])
     };
-    if !insert_json_rows(
+    if !super::row_batch::insert_typed_rows_iter_bounded(
         tx,
-        "resolution_paths",
-        "insert_resolution_paths",
         "INSERT INTO resolution_paths(
            blob_id, path, start_node, start_lead_local, start_lead_identity,
            start_lead_scoped, end_node, end_lead_local, end_lead_identity,
            end_lead_scoped, root_terminal, body, end_fixed_key, end_open_tail,
            activation_ordinal
-         ) SELECT json_extract(value, '$[0]'),
-                json_extract(value, '$[1]'),
-                json_extract(value, '$[2]'),
-                json_extract(value, '$[3]'),
-                json_extract(value, '$[4]'),
-                json_extract(value, '$[5]'),
-                json_extract(value, '$[6]'),
-                json_extract(value, '$[7]'),
-                json_extract(value, '$[8]'),
-                json_extract(value, '$[9]'),
-                json_extract(value, '$[10]'),
-                jsonb(json_extract(value, '$[11]')),
-                json_extract(value, '$[12]'),
-                json_extract(value, '$[13]'),
-                json_extract(value, '$[14]')
-         FROM json_each(?1)",
+         ) VALUES",
+        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, jsonb(?), ?, ?, ?)",
+        super::WRITER_JSON_ARRAY_BATCH_TARGET_BYTES,
+        |row| row.11.len() + row.12.as_ref().map_or(0, String::len),
         bundle.path_rows.rows.iter().map(|row| {
             let root = row.root_endpoint.as_ref().map(|endpoint| {
                 let mut key = resolution_rows::RootKeyBuilder::default();
@@ -2293,6 +2515,7 @@ fn insert_row_families(
             });
             debug_assert_eq!(root.is_some(), row.end_node == -1);
             let (root_key, root_tail) = root.unzip();
+            *path_key_bytes += root_key.as_ref().map_or(0, String::len);
             (
                 blob_id,
                 row.path,
@@ -2316,40 +2539,6 @@ fn insert_row_families(
         return Ok(false);
     }
     Ok(true)
-}
-
-/// Transport one table's rows in insertion order using the writer chunk
-/// target and SQLite's connection length limit. Path bodies and spellings
-/// have variable encoded lengths. Nothing survives this publication.
-fn insert_json_rows<R: serde::Serialize>(
-    tx: &Transaction<'_>,
-    table: &str,
-    statement_name: &str,
-    sql: &str,
-    rows: impl Iterator<Item = R>,
-    cancellation: &CancellationToken,
-) -> Result<bool> {
-    if cancellation.is_cancelled() {
-        return Ok(false);
-    }
-    let mut statement = super::sealed_families::prepare_cached(tx, sql)?;
-    if !super::for_each_json_array_batch_with_target(
-        tx,
-        table,
-        statement_name,
-        super::WRITER_JSON_ARRAY_BATCH_TARGET_BYTES,
-        rows,
-        |batch| {
-            if cancellation.is_cancelled() {
-                return Ok(false);
-            }
-            statement.execute([batch])?;
-            Ok(true)
-        },
-    )? {
-        return Ok(false);
-    }
-    Ok(!cancellation.is_cancelled())
 }
 
 /// Write the blob's `resolution_gaps` and `resolution_gap_reasons` rows
@@ -2377,15 +2566,10 @@ fn insert_gap_rows(
         }
         lookup_ids.push(interner.intern(tx, digest)?);
     }
-    if !insert_json_rows(
+    if !super::row_batch::insert_typed_rows_iter(
         tx,
-        "resolution_gap_reasons",
-        "insert_resolution_gap_reasons",
-        "INSERT INTO resolution_gap_reasons(blob_id, reason, site, origin) SELECT json_extract(value, '$[0]'),
-                json_extract(value, '$[1]'),
-                json_extract(value, '$[2]'),
-                json_extract(value, '$[3]')
-         FROM json_each(?1)",
+        "INSERT INTO resolution_gap_reasons(blob_id, reason, site, origin) VALUES",
+        "(?, ?, ?, ?)",
         bundle
             .gap_rows
             .reasons
@@ -2395,26 +2579,20 @@ fn insert_gap_rows(
     )? {
         return Ok(false);
     }
-    if !insert_json_rows(
+    if !super::row_batch::insert_typed_rows_iter(
         tx,
-        "resolution_gaps",
-        "insert_resolution_gaps",
-        "INSERT INTO resolution_gaps(blob_id, covers, subject, lookup, gap, reason) SELECT json_extract(value, '$[0]'),
-                json_extract(value, '$[1]'),
-                json_extract(value, '$[2]'),
-                json_extract(value, '$[3]'),
-                json_extract(value, '$[4]'),
-                json_extract(value, '$[5]')
-         FROM json_each(?1)",
+        "INSERT INTO resolution_gaps(blob_id, covers, subject, lookup, gap, reason) VALUES",
+        "(?, ?, ?, ?, ?, ?)",
         bundle.gap_rows.rows.iter().map(|row| {
             (
                 blob_id,
                 row.covers,
                 row.subject,
-                row.lookup.map_or(0, |slot| lookup_ids
-                    [usize::try_from(slot).expect("a slot fits usize")]),
+                row.lookup.map_or(0, |slot| {
+                    lookup_ids[usize::try_from(slot).expect("a slot fits usize")]
+                }),
                 row.gap,
-                row.reason
+                row.reason,
             )
         }),
         cancellation,
@@ -2458,15 +2636,10 @@ fn insert_typed_fact_rows(
         tokens.as_ref().map(|tokens| body(tokens))
     };
 
-    if !insert_json_rows(
+    if !super::row_batch::insert_typed_rows_iter(
         tx,
-        "resolution_type_frontiers",
-        "insert_resolution_type_frontiers",
-        "INSERT INTO resolution_type_frontiers(blob_id, slot, role, identity_reference) SELECT json_extract(value, '$[0]'),
-                json_extract(value, '$[1]'),
-                json_extract(value, '$[2]'),
-                json_extract(value, '$[3]')
-         FROM json_each(?1)",
+        "INSERT INTO resolution_type_frontiers(blob_id, slot, role, identity_reference) VALUES",
+        "(?, ?, ?, ?)",
         rows.type_frontiers
             .iter()
             .map(|row| (blob_id, row.slot, row.role, row.identity_reference)),
@@ -2938,13 +3111,13 @@ const fn interned_identity_column(family: &str) -> Option<usize> {
     }
 }
 
-/// The shared identities one bundle's write names, each read from the store
+/// The shared identities one publication transaction names, each read from the store
 /// once. The identity table is workspace-wide and immutable: a digest keeps
 /// its id for the life of the cache, so the first read is the authority for
 /// every later cell, path body, gap or typed row of the bundle that names the
-/// same digest. The map lives for one bundle's write and is dropped with it.
+/// same digest. The map is dropped with the transaction, including rollback.
 #[derive(Default)]
-struct IdentityInterner {
+pub(super) struct IdentityInterner {
     ids: HashMap<[u8; 32], i64>,
     /// Names whose lookup recipe is filled: in the store when the name was
     /// read, or by a recipe row of this bundle.
@@ -2952,6 +3125,134 @@ struct IdentityInterner {
 }
 
 impl IdentityInterner {
+    /// Resolve the bundle's names once per transaction, filling new recipes in
+    /// their first INSERT rather than writing an empty row and updating it.
+    fn intern_bundle_identities(
+        &mut self,
+        tx: &Transaction<'_>,
+        bundle: &PreparedResolutionBundle,
+        cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        let mut recipes = HashMap::default();
+        for recipe in &bundle.recipe_rows {
+            recipes.entry(&recipe.identity_digest).or_insert(recipe);
+        }
+        let mut seen = HashSet::default();
+        let mut unseen = Vec::new();
+        for digest in bundle
+            .shared_name_digests
+            .iter()
+            .chain(bundle.recipe_rows.iter().map(|r| &r.identity_digest))
+        {
+            if cancellation.is_cancelled() {
+                return Ok(false);
+            }
+            if !self.ids.contains_key(digest) && seen.insert(*digest) {
+                unseen.push(*digest);
+            }
+        }
+        let mut rest = unseen.as_slice();
+        for width in super::row_batch::ROWS_PER_STATEMENT {
+            if rest.len() < width {
+                continue;
+            }
+            let sql = format!(
+                "SELECT identity_digest,id,semantic_language IS NOT NULL FROM resolution_identities WHERE identity_digest IN ({})",
+                vec!["?"; width].join(",")
+            );
+            let mut statement = tx.prepare_cached(&sql)?;
+            while rest.len() >= width {
+                if cancellation.is_cancelled() {
+                    return Ok(false);
+                }
+                let (chunk, tail) = rest.split_at(width);
+                rest = tail;
+                let found = statement.query_map(params_from_iter(chunk.iter()), |row| {
+                    Ok((
+                        row.get::<_, [u8; 32]>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                })?;
+                for row in found {
+                    let (digest, id, filled) = row?;
+                    self.ids.insert(digest, id);
+                    if filled {
+                        self.recipes_filled.insert(digest);
+                    }
+                }
+            }
+        }
+        unseen.retain(|digest| !self.ids.contains_key(digest));
+        let mut rest = unseen.as_slice();
+        for width in super::row_batch::ROWS_PER_STATEMENT {
+            if rest.len() < width {
+                continue;
+            }
+            let sql = format!(
+                "INSERT INTO resolution_identities(identity_digest,semantic_language,namespace,spelling) VALUES {} RETURNING identity_digest,id",
+                vec!["(?,?,?,?)"; width].join(",")
+            );
+            let mut statement = tx.prepare_cached(&sql)?;
+            while rest.len() >= width {
+                if cancellation.is_cancelled() {
+                    return Ok(false);
+                }
+                let (chunk, tail) = rest.split_at(width);
+                rest = tail;
+                let rows = chunk
+                    .iter()
+                    .map(|digest| {
+                        let recipe = recipes.get(digest);
+                        (
+                            digest,
+                            recipe.map(|r| r.semantic_language),
+                            recipe.map(|r| r.namespace),
+                            recipe.map(|r| r.spelling.as_str()),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let mut values = Vec::with_capacity(width * 4);
+                for row in &rows {
+                    super::row_batch::RowBindings::append_values(row, &mut values);
+                }
+                let inserted = statement.query_map(params_from_iter(values), |row| {
+                    Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                for row in inserted {
+                    let (digest, id) = row?;
+                    self.ids.insert(digest, id);
+                    if recipes.contains_key(&digest) {
+                        self.recipes_filled.insert(digest);
+                    }
+                }
+            }
+        }
+        let mut update = None;
+        for recipe in &bundle.recipe_rows {
+            if cancellation.is_cancelled() {
+                return Ok(false);
+            }
+            if self.recipes_filled.insert(recipe.identity_digest) {
+                let stmt = match update.as_mut() {
+                    Some(stmt) => stmt,
+                    None => update.insert(tx.prepare_cached(
+                        "UPDATE resolution_identities
+                         SET semantic_language = ?2, namespace = ?3, spelling = ?4
+                         WHERE id = ?1 AND semantic_language IS NULL",
+                    )?),
+                };
+                stmt.execute(params![
+                    self.ids[&recipe.identity_digest],
+                    recipe.semantic_language,
+                    recipe.namespace,
+                    recipe.spelling
+                ])?;
+            }
+        }
+        Ok(true)
+    }
+
     fn intern(&mut self, tx: &Transaction<'_>, digest: &[u8; 32]) -> Result<i64> {
         if let Some(id) = self.ids.get(digest) {
             return Ok(*id);
@@ -3086,6 +3387,570 @@ fn insert_resolution_family(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_current_epochs_do_not_reserve_or_scan_authorities() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&recorded);
+        let subscription = store.conn.execute(move |conn| {
+            brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+                conn,
+                Arc::new(move |sql| sink.lock().unwrap().push(sql.to_owned())),
+            )
+        });
+        for language in [Language::CSharp, Language::Rust] {
+            let label = language.config_label();
+            store
+                .ensure_resolution_producer_epoch(label, language)
+                .unwrap();
+        }
+        recorded.lock().unwrap().clear();
+        for language in [Language::CSharp, Language::Rust] {
+            assert!(
+                !store
+                    .ensure_resolution_producer_epoch(language.config_label(), language)
+                    .unwrap()
+            );
+        }
+        let statements = recorded.lock().unwrap();
+        assert!(
+            statements
+                .iter()
+                .any(|sql| sql.contains("resolution_producer_epochs")),
+            "the repeated checks must execute: {statements:?}"
+        );
+        for sql in statements.iter() {
+            assert!(
+                !sql.to_ascii_uppercase().contains("BEGIN IMMEDIATE")
+                    && !sql.contains("csharp_using_publications")
+                    && !sql.contains("csharp_global_using_extent")
+                    && !sql.contains("rust_placement_root_route_seals"),
+                "unexpected repeated-check SQL: {statements:?}"
+            );
+        }
+        drop(statements);
+        drop(subscription);
+    }
+
+    #[test]
+    fn persistent_handles_share_and_fixture_clears_epoch_reconciliation() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("cache.db");
+        let first = AnalyzerStore::open_persistent(&db).unwrap();
+        let second = AnalyzerStore::open_persistent(&db).unwrap();
+        let a = first.conn.reconciled_resolution_epochs();
+        let b = second.conn.reconciled_resolution_epochs();
+        assert!(Arc::ptr_eq(&a, &b));
+        let epoch = resolution_bundle_epoch(Language::CSharp);
+        first
+            .ensure_resolution_producer_epoch("csharp", Language::CSharp)
+            .unwrap();
+        assert!(b.is_resolution_epoch_reconciled("csharp", epoch));
+        second.conn.execute_fixture(|_| ());
+        assert!(!a.is_resolution_epoch_reconciled("csharp", epoch));
+        assert!(
+            !second
+                .ensure_resolution_producer_epoch("csharp", Language::CSharp)
+                .unwrap()
+        );
+        assert!(a.is_resolution_epoch_reconciled("csharp", epoch));
+    }
+
+    #[test]
+    fn obsolete_rust_authority_plans_visit_members_per_distinct_summary() {
+        use super::super::planner_statistics::pinned_plans::{explain_pin, pinned};
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            for name in [
+                "rust_obsolete_authorities_probe",
+                "rust_obsolete_authorities_retire",
+            ] {
+                let plan = explain_pin(&conn, &pinned(name));
+                assert_eq!(
+                    plan.iter()
+                        .filter(|line| line.contains("SEARCH m USING PRIMARY KEY (summary_id=?)"))
+                        .count(),
+                    1,
+                    "{state} {name}: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|line| line.contains("CO-ROUTINE s")),
+                    "{state} {name}: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+                    "{state} {name}: {plan:?}"
+                );
+                if name.ends_with("retire") {
+                    assert!(
+                        plan.iter()
+                            .any(|line| line.contains("MATERIALIZE obsolete_summaries")),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_rust_epoch_retires_only_obsolete_placement_authorities() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let repo = git2::Repository::init(&root).unwrap();
+        let db = root.join("cache.db");
+        let store = AnalyzerStore::open_persistent(&db).unwrap();
+        let epoch = resolution_bundle_epoch(Language::Rust);
+        store
+            .ensure_resolution_producer_epoch("rust", Language::Rust)
+            .unwrap();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute_batch("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(1,printf('%040x',1),'rust',0),(2,printf('%040x',2),'rust',0);
+              INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(printf('%064x',1),'rust',0,1),(printf('%064x',2),'rust',0,1);
+              INSERT INTO workspace_heads(workspace_id,lang,generation,revision) VALUES(printf('%064x',1),'rust',0,1),(printf('%064x',2),'rust',0,1);
+              INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,input_kind,projection_digest,valid_from) VALUES(printf('%064x',1),'rust',0,'old.rs',printf('%040x',1),'source',printf('%064x',1),1),(printf('%064x',2),'rust',0,'valid.rs',printf('%040x',2),'source',printf('%064x',2),1);
+              INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'old',zeroblob(32),1,zeroblob(32),'complete'),(2,'rust','rust_crate',CAST(printf('%032d',2) AS BLOB),CAST(printf('%032d',2) AS BLOB),'current',zeroblob(32),1,zeroblob(32),'complete');
+              INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,0,1,'old.rs','source'),(2,0,2,'valid.rs','source');
+              INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(printf('%064x',2),'rust',0,CAST(printf('%032d',2) AS BLOB),1,2);
+              INSERT INTO rust_placement_root_route_publications SELECT workspace_id,lang,generation,revision,incarnation,zeroblob(32),zeroblob(32),1 FROM workspace_revision_incarnations WHERE workspace_id IN (printf('%064x',1),printf('%064x',2));
+              INSERT INTO rust_placement_root_route_seals VALUES(1,'old.rs',1,zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,0,0,0),(2,'valid.rs',2,zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,0,0,0);
+              INSERT INTO rust_placement_root_route_selections(workspace_id,lang,generation,unit_key,rel_path,valid_from,summary_id,blob_id,product_digest) VALUES(printf('%064x',1),'rust',0,zeroblob(32),'old.rs',1,1,1,zeroblob(32)),(printf('%064x',2),'rust',0,zeroblob(32),'valid.rs',1,2,2,zeroblob(32));")?;
+            conn.execute_batch("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES(3,'rust','rust_crate',CAST(printf('%032d',3) AS BLOB),CAST(printf('%032d',3) AS BLOB),'current',zeroblob(32),1,zeroblob(32),'complete');
+              INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(3,0,1,'old.rs','source'),(3,1,2,'valid.rs','source');
+              INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(printf('%064x',1),'rust',0,CAST(printf('%032d',3) AS BLOB),1,3);
+              INSERT INTO rust_placement_root_route_seals VALUES(3,'a.rs',2,zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,0,0,0),(3,'b.rs',2,zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,0,0,0);
+              INSERT INTO rust_placement_root_route_selections(workspace_id,lang,generation,unit_key,rel_path,valid_from,summary_id,blob_id,product_digest) VALUES(printf('%064x',1),'rust',0,zeroblob(32),'a.rs',1,3,2,zeroblob(32)),(printf('%064x',1),'rust',0,zeroblob(32),'b.rs',1,3,2,zeroblob(32));")?;
+            conn.execute("INSERT INTO resolution_fragment_interiors(blob_id,lang,semantic_language,producer_epoch,interior_digest,expected_semantic_site_count,logical_rows,payload_bytes,publication_state) VALUES(1,'rust','rust','old',zeroblob(32),0,1,0,'complete'),(2,'rust','rust',?1,zeroblob(32),0,1,0,'complete')", [epoch])?;
+            Ok::<_, rusqlite::Error>(())
+        }).unwrap();
+        assert!(
+            !store
+                .ensure_resolution_producer_epoch("rust", Language::Rust)
+                .unwrap()
+        );
+        store.conn.execute(move |conn| {
+            assert!(!has_obsolete_rust_authorities(conn, epoch).unwrap());
+            for table in [
+                "rust_placement_root_route_publications",
+                "rust_placement_root_route_selections",
+                "rust_placement_root_route_seals",
+            ] {
+                let count: i64 = conn
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(count, 1, "{table}");
+            }
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+                0
+            );
+        });
+        // The version still roots its stale member until independently retired.
+        store
+            .conn
+            .execute_fixture(|conn| {
+                conn.execute(
+                    "DELETE FROM resolution_unit_summary_versions WHERE summary_id=3",
+                    [],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        brokk_bifrost_core::cache_gc::force_gc(&db, &repo, &root).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM resolution_fragment_interiors WHERE blob_id=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM resolution_fragment_interiors WHERE blob_id=2",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: merged payload accounting omitted folded member coverage and reason bytes"
+    )]
+    fn payload_accounting_matches_sql_for_every_oracle_table() {
+        use resolution_rows::PathBodyToken;
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut prepared = bundle(Language::Rust, Default::default());
+        let json_columns = |name: &str| -> &[usize] {
+            match name {
+                "rust_reference_contexts" => &[5],
+                "rust_declaration_authorities" => &[3, 6],
+                "reference_package_contexts" => &[1],
+                _ => &[],
+            }
+        };
+        // The SQL oracle runs against an unconstrained accounting fixture:
+        // every generic column exists, but only the explicitly summed columns
+        // contribute. This exercises NULL, UTF-8, raw digests and interned IDs
+        // independently of language lowering and constructor invariants.
+        for (spec, rows) in PreparedResolutionBundleRows::family_specs()
+            .into_iter()
+            .zip(prepared.rows.families_mut())
+        {
+            tx.execute_batch(&format!(
+                "CREATE TABLE {}(blob_id INTEGER, {})",
+                spec.table, spec.columns
+            ))
+            .unwrap();
+            let mut values = vec![PreparedResolutionValue::Text("excluded".into()); spec.arity];
+            for &column in plain_payload_columns(spec.name) {
+                values[column] = if spec.columns.split(", ").nth(column) == Some("identity_digest")
+                {
+                    PreparedResolutionValue::Digest([7; 32])
+                } else {
+                    PreparedResolutionValue::Text("\u{e9}\u{3bb}".into())
+                };
+            }
+            for &column in json_columns(spec.name) {
+                values[column] = PreparedResolutionValue::Text("[null,\"\u{e9}\",42]".into());
+            }
+            if let Some(column) = interned_identity_column(spec.name) {
+                values[column] = PreparedResolutionValue::Digest([9; 32]);
+            }
+            let stored = values
+                .iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    if interned_identity_column(spec.name) == Some(i) {
+                        PreparedResolutionValue::Integer(123)
+                    } else {
+                        value.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            let row_sql = (0..spec.arity)
+                .map(|i| {
+                    if json_columns(spec.name).contains(&i) {
+                        "jsonb(?)"
+                    } else {
+                        "?"
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            tx.execute(
+                &format!("INSERT INTO {} VALUES (1,{row_sql})", spec.table),
+                params_from_iter(&stored),
+            )
+            .unwrap();
+            rows.push(PreparedResolutionRow::new(values));
+            tx.execute(
+                &format!(
+                    "INSERT INTO {} VALUES (1,{})",
+                    spec.table,
+                    vec!["NULL"; spec.arity].join(",")
+                ),
+                [],
+            )
+            .unwrap();
+            rows.push(PreparedResolutionRow::new(
+                vec![PreparedResolutionValue::Null; spec.arity],
+            ));
+        }
+        let body = vec![
+            PathBodyToken::Open,
+            PathBodyToken::Text("\u{e9}".into()),
+            PathBodyToken::Null,
+            PathBodyToken::Close,
+        ];
+        let encoded = resolution_rows::render_path_body(&body, &[]);
+        prepared
+            .path_rows
+            .rows
+            .push(resolution_rows::PreparedPathRow {
+                path: 0,
+                start_node: 0,
+                start_lead_local: None,
+                start_lead_shared: None,
+                start_lead_scoped: false,
+                end_node: -1,
+                end_lead_local: None,
+                end_lead_shared: None,
+                end_lead_scoped: false,
+                root_terminal: None,
+                root_endpoint: None,
+                body: body.clone(),
+                root_import_activation: None,
+            });
+        let fixed_key = "[[42,null,0],[null,123,0]]";
+        tx.execute_batch("CREATE TABLE resolution_paths(blob_id INTEGER,body BLOB,end_fixed_key TEXT);
+            CREATE TABLE resolution_type_productions(blob_id INTEGER,length_token TEXT);
+            CREATE TABLE resolution_type_transfers(blob_id INTEGER,completion BLOB);
+            CREATE TABLE resolution_intrinsic_seeds(blob_id INTEGER,spelling TEXT,possible_values BLOB,completion BLOB);
+            CREATE TABLE resolution_deferred_member_owners(blob_id INTEGER,body BLOB);
+            CREATE TABLE resolution_call_obligations(blob_id INTEGER,argument_slots BLOB,type_argument_slots BLOB,eligible_rules BLOB,completion BLOB);
+            CREATE TABLE resolution_callable_signatures(blob_id INTEGER,body BLOB);
+            CREATE TABLE resolution_capsule_inputs(blob_id INTEGER,host_content_oid TEXT,definition_content_oid TEXT,producer_epoch TEXT,derivation_digest BLOB,checkpoint_digest BLOB);
+            CREATE TABLE resolution_capsule_declarations(blob_id INTEGER,identifier TEXT,kind TEXT);
+            CREATE TABLE resolution_fragment_interiors(blob_id INTEGER,lang TEXT,semantic_language TEXT,producer_epoch TEXT,interior_digest BLOB);").unwrap();
+        tx.execute(
+            "INSERT INTO resolution_paths VALUES(1,jsonb(?1),?2)",
+            params![encoded, fixed_key],
+        )
+        .unwrap();
+        prepared
+            .typed_fact_rows
+            .type_productions
+            .push(typed_rows::PreparedTypeProductionRow {
+                output_slot: 0,
+                constructor: 0,
+                length_token: Some("\u{e9}".into()),
+                element_slot: 0,
+            });
+        tx.execute(
+            "INSERT INTO resolution_type_productions VALUES(1,?1)",
+            ["\u{e9}"],
+        )
+        .unwrap();
+        prepared
+            .typed_fact_rows
+            .type_transfers
+            .push(typed_rows::PreparedTypeTransferRow {
+                source_slot: 0,
+                rule: 0,
+                target_slot: 0,
+                kind: 0,
+                indirection_delta: 0,
+                reference_indirection_delta: 0,
+                value_transform: 0,
+                completion: Some(body.clone()),
+            });
+        tx.execute(
+            "INSERT INTO resolution_type_transfers VALUES(1,jsonb(?1))",
+            [&encoded],
+        )
+        .unwrap();
+        prepared
+            .typed_fact_rows
+            .intrinsic_seeds
+            .push(typed_rows::PreparedIntrinsicSeedRow {
+                slot: 0,
+                kind: 0,
+                spelling: "\u{3bb}".into(),
+                possible_values: body.clone(),
+                completion: None,
+            });
+        tx.execute(
+            "INSERT INTO resolution_intrinsic_seeds VALUES(1,?1,jsonb(?2),NULL)",
+            params!["\u{3bb}", encoded],
+        )
+        .unwrap();
+        prepared.typed_fact_rows.deferred_member_owners.push(
+            typed_rows::PreparedDeferredMemberOwnerRow {
+                definition: 0,
+                seq: 0,
+                lookup: 0,
+                body: body.clone(),
+            },
+        );
+        tx.execute(
+            "INSERT INTO resolution_deferred_member_owners VALUES(1,jsonb(?1))",
+            [&encoded],
+        )
+        .unwrap();
+        prepared
+            .typed_fact_rows
+            .call_obligations
+            .push(typed_rows::PreparedCallObligationRow {
+                callee_reference: 0,
+                call: 0,
+                receiver_slot: None,
+                result_slot: 0,
+                explicit_type_argument_count: 0,
+                applicability_reason: 0,
+                argument_slots: body.clone(),
+                type_argument_slots: body.clone(),
+                eligible_rules: body.clone(),
+                completion: Some(body.clone()),
+            });
+        tx.execute("INSERT INTO resolution_call_obligations VALUES(1,jsonb(?1),jsonb(?1),jsonb(?1),jsonb(?1))",[&encoded]).unwrap();
+        prepared.typed_fact_rows.callable_signatures.push(
+            typed_rows::PreparedCallableSignatureRow {
+                definition: 0,
+                body,
+            },
+        );
+        tx.execute(
+            "INSERT INTO resolution_callable_signatures VALUES(1,jsonb(?1))",
+            [&encoded],
+        )
+        .unwrap();
+        prepared.capsule_payload_bytes =
+            80 + 64 + "epoch".len() + "\u{e9}".len() + "function".len();
+        tx.execute(
+            "INSERT INTO resolution_capsule_inputs VALUES(1,?1,?1,'epoch',?2,?2)",
+            params!["a".repeat(40), [8u8; 32]],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO resolution_capsule_declarations VALUES(1,?1,'function')",
+            ["\u{e9}"],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO resolution_fragment_interiors VALUES(1,'rust',?1,?2,?3)",
+            params![
+                prepared.semantic_language.config_label(),
+                prepared.producer_epoch,
+                prepared.interior_digest
+            ],
+        )
+        .unwrap();
+        let expected: i64 = tx
+            .query_row(
+                resolution_manifest::COMPLETE_PUBLICATION_PAYLOAD_BYTES_SQL,
+                [1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            complete_publication_payload_bytes(
+                &tx,
+                1,
+                "rust",
+                &prepared,
+                fixed_key.len(),
+                &CancellationToken::new()
+            )
+            .unwrap(),
+            Some(expected)
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            complete_publication_payload_bytes(
+                &tx,
+                1,
+                "rust",
+                &prepared,
+                fixed_key.len(),
+                &cancelled
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn batched_interner_fills_only_missing_recipes_and_reuses_across_blobs() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE resolution_identities(id INTEGER PRIMARY KEY, identity_digest BLOB UNIQUE, semantic_language INTEGER, namespace INTEGER, spelling TEXT);
+            CREATE TABLE updates(id INTEGER);
+            CREATE TRIGGER count_updates AFTER UPDATE ON resolution_identities BEGIN INSERT INTO updates VALUES(NEW.id); END;").unwrap();
+        conn.execute(
+            "INSERT INTO resolution_identities(identity_digest) VALUES(?1)",
+            [[2u8; 32]],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO resolution_identities(identity_digest,semantic_language,namespace,spelling) VALUES(?1,7,8,'existing')",[[3u8;32]]).unwrap();
+        let mut prepared = bundle(Language::Rust, Default::default());
+        prepared.shared_name_digests = vec![[1; 32], [2; 32], [3; 32]];
+        prepared.recipe_rows = (1u8..=137)
+            .map(|n| resolution_rows::PreparedLookupRecipeRow {
+                identity_digest: [n; 32],
+                semantic_language: 1,
+                namespace: 2,
+                spelling: format!("name{n}"),
+            })
+            .collect();
+        let tx = conn.transaction().unwrap();
+        let mut interner = IdentityInterner::default();
+        assert!(
+            interner
+                .intern_bundle_identities(&tx, &prepared, &CancellationToken::new())
+                .unwrap()
+        );
+        assert_eq!(interner.ids.len(), 137);
+        let ids = interner.ids.clone();
+        assert!(
+            interner
+                .intern_bundle_identities(&tx, &prepared, &CancellationToken::new())
+                .unwrap()
+        );
+        assert_eq!(interner.ids, ids, "second blob reuses transaction names");
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM updates", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let rows=tx.prepare("SELECT hex(identity_digest),spelling FROM resolution_identities ORDER BY identity_digest").unwrap().query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            rows.iter()
+                .take(4)
+                .map(|r| r.1.as_str())
+                .collect::<Vec<_>>(),
+            ["name1", "name2", "existing", "name4"]
+        );
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn aborted_transaction_drops_interned_ids_and_recipe_state() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE resolution_identities(id INTEGER PRIMARY KEY,identity_digest BLOB UNIQUE,semantic_language INTEGER,namespace INTEGER,spelling TEXT)").unwrap();
+        let mut prepared = bundle(Language::Rust, Default::default());
+        prepared.shared_name_digests = vec![[9; 32]];
+        prepared.recipe_rows = vec![resolution_rows::PreparedLookupRecipeRow {
+            identity_digest: [9; 32],
+            semantic_language: 1,
+            namespace: 2,
+            spelling: "rollback".into(),
+        }];
+        {
+            let tx = conn.transaction().unwrap();
+            let mut interner = IdentityInterner::default();
+            assert!(
+                interner
+                    .intern_bundle_identities(&tx, &prepared, &CancellationToken::new())
+                    .unwrap()
+            );
+            tx.rollback().unwrap();
+        }
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM resolution_identities", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let tx = conn.transaction().unwrap();
+        let mut interner = IdentityInterner::default();
+        assert!(
+            interner
+                .intern_bundle_identities(&tx, &prepared, &CancellationToken::new())
+                .unwrap()
+        );
+        assert_eq!(
+            tx.query_row("SELECT spelling FROM resolution_identities", [], |r| r
+                .get::<_, String>(
+                0
+            ))
+            .unwrap(),
+            "rollback"
+        );
+        tx.commit().unwrap();
+    }
+
     #[test]
     fn recipe_generation_reader_refuses_missing_or_corrupt_rows() {
         let connection = Connection::open_in_memory().unwrap();
@@ -3269,13 +4134,20 @@ mod tests {
         });
         let publish = |rows: &[(i32, &String, Option<String>, bool)],
                        cancellation: &CancellationToken| {
-            insert_json_rows(
+            let mut statement = tx.prepare_cached(INSERT)?;
+            super::super::for_each_json_array_batch_with_target(
                 &tx,
                 "batched",
                 "insert_batched",
-                INSERT,
+                TARGET,
                 rows.iter(),
-                cancellation,
+                |batch| {
+                    if cancellation.is_cancelled() {
+                        return Ok(false);
+                    }
+                    statement.execute([batch])?;
+                    Ok(true)
+                },
             )
         };
         assert!(publish(&[], &CancellationToken::new()).unwrap());
@@ -3329,7 +4201,6 @@ mod tests {
     fn shared_name_connection() -> Connection {
         let mut connection =
             rusqlite::Connection::open_in_memory().expect("shared-name store connection");
-        crate::cache_db::register_seal_validation(&connection).unwrap();
         crate::cache_db::configure_connection(&mut connection).expect("configure store");
         crate::cache_db::migrate(&mut connection).expect("migrate store");
         connection
@@ -3525,12 +4396,98 @@ mod tests {
         rows
     }
 
-    fn bundle(language: Language, rows: PreparedResolutionBundleRows) -> PreparedResolutionBundle {
+    fn test_site(site: i64) -> resolution_rows::PreparedSiteRow {
+        resolution_rows::PreparedSiteRow {
+            site,
+            role: 0,
+            namespace: 0,
+            site_kind: None,
+            start_byte: None,
+            end_byte: None,
+            unqualified: None,
+            owner: None,
+            prefix: None,
+            receiver_origin: None,
+            go_spelling_namespace: None,
+            go_definition_namespaces: None,
+            go_package_qualifier: false,
+        }
+    }
+
+    // Digest tests isolate one arbitrary family. Supply its referenced parent
+    // keys so those fixtures obey the same publication invariant as producers.
+    fn bundle(
+        language: Language,
+        mut rows: PreparedResolutionBundleRows,
+    ) -> PreparedResolutionBundle {
+        let specs = PreparedResolutionBundleRows::family_specs();
+        let mut sites = HashSet::default();
+        loop {
+            let mut changed = false;
+            for edge in super::super::resolution_intra_blob_check::EDGES {
+                let Some(child) = specs.iter().position(|spec| spec.table == edge.child) else {
+                    continue;
+                };
+                let positions = |index: usize, columns: &[&str]| -> Vec<usize> {
+                    let names: Vec<_> = specs[index].columns.split(',').map(str::trim).collect();
+                    columns
+                        .iter()
+                        .filter(|&&name| name != "blob_id")
+                        .map(|name| names.iter().position(|column| column == name).unwrap())
+                        .collect()
+                };
+                let child_positions = positions(child, edge.child_columns);
+                let keys: Vec<Vec<PreparedResolutionValue>> = rows.families()[child]
+                    .iter()
+                    .map(|row| {
+                        child_positions
+                            .iter()
+                            .map(|&index| row.values[index].clone())
+                            .collect()
+                    })
+                    .filter(|key: &Vec<_>| !key.contains(&PreparedResolutionValue::Null))
+                    .collect();
+                if edge.parent == "resolution_sites" {
+                    for key in keys {
+                        let PreparedResolutionValue::Integer(site) = key[0] else {
+                            panic!("site key")
+                        };
+                        changed |= sites.insert(site);
+                    }
+                    continue;
+                }
+                let Some(parent) = specs.iter().position(|spec| spec.table == edge.parent) else {
+                    continue;
+                };
+                let parent_positions = positions(parent, edge.parent_columns);
+                for key in keys {
+                    if rows.families()[parent].iter().any(|row| {
+                        parent_positions
+                            .iter()
+                            .zip(&key)
+                            .all(|(&index, value)| row.values[index] == *value)
+                    }) {
+                        continue;
+                    }
+                    let mut values = vec![PreparedResolutionValue::Integer(0); specs[parent].arity];
+                    for (&index, value) in parent_positions.iter().zip(key) {
+                        values[index] = value;
+                    }
+                    rows.families_mut()[parent].push(PreparedResolutionRow::new(values));
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut sites: Vec<_> = sites.into_iter().map(test_site).collect();
+        sites.sort_by_key(|row| row.site);
         PreparedResolutionBundle::new(
             language,
             rows,
             resolution_rows::PreparedPathRows::default(),
-            Vec::new(),
+            sites,
             typed_rows::PreparedTypedRows::default(),
             Vec::new(),
             resolution_rows::PreparedGapRows::default(),
@@ -3538,6 +4495,42 @@ mod tests {
             &CancellationToken::default(),
         )
         .expect("uncancelled bundle construction")
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: resolution writer must reject injected corruption without panic"
+    )]
+    fn resolution_seal_writer_fault_rolls_back() {
+        for (fault, expected_error) in [
+            (
+                "CREATE TRIGGER inject_bad_catalog AFTER INSERT ON resolution_fragment_interiors BEGIN UPDATE resolution_fragment_interiors SET expected_node_catalog_count=1 WHERE blob_id=NEW.blob_id; END;",
+                "resolution catalog authority is incomplete",
+            ),
+            (
+                "CREATE TRIGGER inject_complete_manifest AFTER INSERT ON resolution_fragment_interiors BEGIN UPDATE resolution_fragment_interiors SET publication_state='complete' WHERE blob_id=NEW.blob_id; END;",
+                "resolution_fragment_interiors missing or invalid building manifest",
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let store =
+                super::super::AnalyzerStore::open_persistent(&directory.path().join("fault.db"))
+                    .unwrap();
+            let bundle = bundle(Language::Rust, PreparedResolutionBundleRows::default());
+            store.conn.execute(move |conn| {
+            conn.execute_batch(fault).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO blobs(blob_oid,lang) VALUES('1111111111111111111111111111111111111111','rust')", []).unwrap();
+            let blob_id=tx.last_insert_rowid();
+            tx.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete) VALUES(?1,'rust',0,'',0,0,0,0,0,0,0,0,1)", [blob_id]).unwrap();
+            let error = insert_prepared_bundle_tx(&tx, blob_id, "rust", &bundle, &mut Default::default(), &CancellationToken::new()).unwrap_err();
+            assert_eq!(error.kind, brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Corrupt);
+            assert!(error.to_string().contains(expected_error), "{error}");
+            tx.rollback().unwrap();
+            let count: i64 = conn.query_row("SELECT count(*) FROM resolution_fragment_interiors", [], |r|r.get(0)).unwrap();
+            assert_eq!(count, 0);
+        });
+        }
     }
 
     #[test]
@@ -3857,6 +4850,45 @@ mod tests {
     }
 
     #[test]
+    fn prepared_reference_validation_polls_cancellation() {
+        let rows = PreparedResolutionBundleRows::default();
+        let sites: Vec<_> = (0..1_000).map(test_site).collect();
+        let cancellation = CancellationToken::cancel_after_checks_for_test(20);
+        assert!(!rows.assert_family_references(&sites, &cancellation));
+        assert!(cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn read_statement_interrupts_during_sql_step() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entries(value INTEGER PRIMARY KEY);
+             WITH RECURSIVE numbers(value) AS (
+                 VALUES(0) UNION ALL SELECT value + 1 FROM numbers WHERE value < 10000
+             ) INSERT INTO entries SELECT value FROM numbers;",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let cancellation = CancellationToken::cancel_after_checks_for_test(3);
+        let mut entered = false;
+        let mut completed = false;
+        let result = read_resolution_statement(&tx, &cancellation, |conn| {
+            entered = true;
+            let mut statement =
+                conn.prepare_cached("SELECT SUM(value) FROM entries WHERE value >= 0")?;
+            let value: i64 = statement.query_row([], |row| row.get(0))?;
+            completed = true;
+            Ok(Some(value))
+        })
+        .unwrap();
+        assert!(entered);
+        assert!(!completed);
+        assert_eq!(result, None);
+        assert!(cancellation.is_cancelled());
+        tx.commit().unwrap();
+    }
+
+    #[test]
     fn progress_handler_is_cleared_on_success_error_and_panic() {
         fn assert_connection_usable(conn: &Connection) {
             let total = conn
@@ -4034,9 +5066,8 @@ pub(crate) struct MintedSharedNames {
 }
 
 impl MintedSharedNames {
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn first_digest_for_test(&self) -> [u8; 32] {
-        self.names.first().expect("fixture minted a shared name").1
+    pub(crate) fn first_digest(&self) -> Option<[u8; 32]> {
+        self.names.first().map(|(_, digest)| *digest)
     }
     pub(crate) fn estimated_heap_bytes(&self) -> usize {
         self.names.capacity() * std::mem::size_of::<(u32, [u8; 32])>()

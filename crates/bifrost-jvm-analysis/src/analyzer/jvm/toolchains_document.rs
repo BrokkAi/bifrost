@@ -6,11 +6,9 @@ use serde::Deserialize;
 
 use brokk_bifrost_core::analyzer::config::JvmSourceToolchainBinding;
 
-use brokk_bifrost_analysis::workspace_document::WorkspaceDocumentError;
+use brokk_bifrost_analysis::analyzer::Project;
 
-use brokk_bifrost_analysis::workspace_document::WorkspaceRoot;
-
-use brokk_bifrost_analysis::workspace_document::read_workspace_document;
+use brokk_bifrost_analysis::workspace_document::read_project_config_document;
 
 use brokk_bifrost_analysis::workspace_document::validate_workspace_relative_path;
 
@@ -33,21 +31,16 @@ struct SourceToolchain {
 }
 
 pub(crate) fn load_source_toolchains(
-    workspace_root: &Path,
+    project: &dyn Project,
 ) -> Result<Vec<JvmSourceToolchainBinding>, String> {
-    let root = WorkspaceRoot::open(workspace_root).map_err(|error| error.to_string())?;
-    let document = match read_workspace_document(
-        &root,
+    let document = match read_project_config_document(
+        project,
         Path::new(DOCUMENT_PATH),
         &["json"],
         MAX_DOCUMENT_BYTES as u64,
     ) {
-        Ok(document) => document,
-        Err(WorkspaceDocumentError::OpenFile { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            return Ok(Vec::new());
-        }
+        Ok(Some(document)) => document,
+        Ok(None) => return Ok(Vec::new()),
         Err(error) => return Err(error.to_string()),
     };
     parse_source_toolchains_bytes(document.source().as_bytes())

@@ -626,9 +626,11 @@ mod tests {
         use brokk_bifrost_analysis::analyzer::common::{
             QueryCacheCell, ReplayableQueryCacheValue, replayable_query_cache_cell,
         };
-        use brokk_bifrost_analysis::analyzer::resolution::{FactResolutionAnswer, QueryObligation, QueryObligations};
-        use brokk_bifrost_analysis::analyzer::resolution::query_obligations::replay_observations::{
+        use brokk_bifrost_resolution::resolution::query_obligations::replay_observations::{
             answer_for_cache_test, read_closed_answer_for_cache_test,
+        };
+        use brokk_bifrost_resolution::resolution::{
+            FactResolutionAnswer, QueryObligation, QueryObligations,
         };
         let project = fixture();
         let java = JavaAnalyzer::new(project.project_arc());
@@ -672,11 +674,13 @@ mod tests {
         use brokk_bifrost_analysis::analyzer::common::{
             build_replayable_query_cache, read_replayable_query_cache, replayable_query_cache_value,
         };
-        use brokk_bifrost_analysis::analyzer::resolution::{FactResolutionAnswer, QueryObligation, QueryObligations};
-        use brokk_bifrost_analysis::analyzer::resolution::query_obligations::replay_observations::{
+        use brokk_bifrost_core::analyzer::config::JvmSourceToolchainBinding;
+        use brokk_bifrost_resolution::resolution::query_obligations::replay_observations::{
             answer_for_cache_test, read_closed_answer_for_cache_test,
         };
-        use brokk_bifrost_core::analyzer::config::JvmSourceToolchainBinding;
+        use brokk_bifrost_resolution::resolution::{
+            FactResolutionAnswer, QueryObligation, QueryObligations,
+        };
         use std::path::PathBuf;
         use std::sync::Arc;
         let project = fixture();
@@ -697,9 +701,11 @@ mod tests {
         assert_ne!(keys[0], keys[1]);
         // A cell owner fixes an environment. A cache shared across selections
         // must key it explicitly, even if the two unacquired answers coincide.
-        let cache = build_replayable_query_cache(|_: &Arc<FactResolutionAnswer>| {
-            std::mem::size_of::<FactResolutionAnswer>()
-        });
+        let cache = build_replayable_query_cache(
+            selected[0].inner.analyzer_store().retention_budget(),
+            "java-test-selection",
+            |_: &Arc<FactResolutionAnswer>| std::mem::size_of::<FactResolutionAnswer>(),
+        );
         let builds = std::cell::Cell::new(0);
         let mut expected = QueryObligations::empty();
         expected.insert(QueryObligation::new(
@@ -1372,11 +1378,7 @@ mod external_receipt_budget_tests {
             .file("App.java", "class App {}")
             .file("pom.xml", "<project/>")
             .build();
-        let config = brokk_bifrost_analysis::analyzer::AnalyzerConfig {
-            retention_budget_bytes: Some(4 * (8)),
-            ..Default::default()
-        };
-        let analyzer = JavaAnalyzer::new_with_config(project.project_arc(), config);
+        let analyzer = JavaAnalyzer::new(project.project_arc());
         crate::analyzer::jvm::authority::assert_receipt_loss_refuses_live_index(
             &analyzer,
             &analyzer.external_index,
@@ -1384,6 +1386,15 @@ mod external_receipt_budget_tests {
                 analyzer.external_declaration_index();
             },
         );
+        let tiny = JavaAnalyzer::new_with_config(
+            project.project_arc(),
+            brokk_bifrost_analysis::analyzer::AnalyzerConfig {
+                retention_budget_bytes: Some(4 * 8),
+                ..Default::default()
+            },
+        );
+        let _ = tiny.external_declaration_index();
+        assert!(!tiny.external_index.is_built());
     }
 }
 

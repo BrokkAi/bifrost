@@ -154,17 +154,6 @@ Accepted kinds are `method_call`, `constructor_call`, `field_read`, `field_write
       "message": "uses omitted 2 candidate reference sites in User.java because the structured usage analyzer did not confirm every exact edge",
       "step_index": 1,
       "step_op": "uses"
-    },
-    {
-      "code": "uses_definition_projection_missing",
-      "impact": "incomplete",
-      "incompleteness": {
-        "operational": "provider"
-      },
-      "language": "java",
-      "message": "uses omitted 2 candidate reference sites in User.java because the structured usage analyzer did not confirm every exact edge",
-      "step_index": 1,
-      "step_op": "uses"
     }
   ],
   "results": [
@@ -335,17 +324,6 @@ To inspect all direct members of a type without attributing nested member bodies
       "message": "uses omitted 2 candidate reference sites in User.java because the structured usage analyzer did not confirm every exact edge",
       "step_index": 2,
       "step_op": "uses"
-    },
-    {
-      "code": "uses_definition_projection_missing",
-      "impact": "incomplete",
-      "incompleteness": {
-        "operational": "provider"
-      },
-      "language": "java",
-      "message": "uses omitted 2 candidate reference sites in User.java because the structured usage analyzer did not confirm every exact edge",
-      "step_index": 2,
-      "step_op": "uses"
     }
   ],
   "results": [
@@ -453,14 +431,48 @@ The default external surface removes `this.target()` because it is self-receiver
 {
   "diagnostics": [
     {
+      "code": "reference_analysis_failed",
+      "impact": "incomplete",
+      "incompleteness": {
+        "operational": "provider"
+      },
+      "language": "javascript",
+      "message": "references_of analysis is incomplete for Surface.caller: [UsageAnalysisDiagnostic { fq_name: \"Surface.caller\", strategy: \"JsTsExportUsageGraphStrategy\", reason_kind: \"global_usage_coverage_incomplete\", reason: \"JS/TS global declaration usages may be missing\" }]",
+      "step_index": 2,
+      "step_op": "references_of"
+    },
+    {
+      "code": "reference_analysis_failed",
+      "impact": "incomplete",
+      "incompleteness": {
+        "operational": "provider"
+      },
+      "language": "javascript",
+      "message": "references_of analysis is incomplete for Surface.target: [UsageAnalysisDiagnostic { fq_name: \"Surface.target\", strategy: \"JsTsExportUsageGraphStrategy\", reason_kind: \"global_usage_coverage_incomplete\", reason: \"JS/TS global declaration usages may be missing\" }]",
+      "step_index": 2,
+      "step_op": "references_of"
+    },
+    {
+      "cause_codes": [
+        "reference_analysis_failed"
+      ],
       "code": "step_produced_no_rows",
       "impact": "advisory",
       "incompleteness": "content",
       "language": "workspace",
-      "message": "step `references_of` found no rows for 2 input row(s)",
-      "no_rows_reason": "no_matching_rows",
+      "message": "step `references_of` produced 0 rows from 2 input row(s) after incomplete step execution",
+      "no_rows_reason": "incomplete",
       "step_index": 2,
       "step_op": "references_of"
+    },
+    {
+      "code": "semantic_analysis_partial",
+      "impact": "incomplete",
+      "incompleteness": {
+        "operational": "provider"
+      },
+      "language": "workspace",
+      "message": "JS/TS global declaration usages may be missing"
     }
   ],
   "results": [],
@@ -484,7 +496,7 @@ The LSP surface retains that same exact site:
 
 <!-- code-query-case:lsp-surface:expected -->
 ```json
-{"results":[{"enclosing_declaration":{"end_line":1,"fq_name":"Surface.caller","kind":"function","language":"javascript","path":"Surface.js","signature":"function caller() ...","start_line":1},"language":"javascript","path":"Surface.js","proof":"proven","provenance":[{"seed":{"end_line":1,"kind":"class","path":"Surface.js","result_type":"structural_match","start_line":1},"steps":[{"op":"enclosing_decl","result":{"end_line":1,"fq_name":"Surface","kind":"class","path":"Surface.js","result_type":"declaration","start_line":1}},{"op":"members","result":{"end_line":1,"fq_name":"Surface.target","kind":"function","path":"Surface.js","result_type":"declaration","start_line":1}},{"op":"references_of","result":{"path":"Surface.js","proof":"proven","range":{"end_column":51,"end_line":1,"start_column":45,"start_line":1},"reference_facets":{"known":["method_call"],"undecided":["static_reference"]},"result_type":"reference_site","target_fq_name":"Surface.target","usage_kind":"self_receiver"}}]}],"range":{"end_column":51,"end_line":1,"start_column":45,"start_line":1},"reference_facets":{"known":["method_call"],"undecided":["static_reference"]},"result_type":"reference_site","target":{"end_line":1,"fq_name":"Surface.target","kind":"function","language":"javascript","path":"Surface.js","signature":"function target() ...","start_line":1},"usage_kind":"self_receiver"}],"truncated":false}
+{"diagnostics":[{"code":"reference_analysis_failed","impact":"incomplete","incompleteness":{"operational":"provider"},"language":"javascript","message":"references_of analysis is incomplete for Surface.caller: [UsageAnalysisDiagnostic { fq_name: \"Surface.caller\", strategy: \"JsTsExportUsageGraphStrategy\", reason_kind: \"global_usage_coverage_incomplete\", reason: \"JS/TS global declaration usages may be missing\" }]","step_index":2,"step_op":"references_of"},{"code":"reference_analysis_failed","impact":"incomplete","incompleteness":{"operational":"provider"},"language":"javascript","message":"references_of analysis is incomplete for Surface.target: [UsageAnalysisDiagnostic { fq_name: \"Surface.target\", strategy: \"JsTsExportUsageGraphStrategy\", reason_kind: \"global_usage_coverage_incomplete\", reason: \"JS/TS global declaration usages may be missing\" }]","step_index":2,"step_op":"references_of"},{"code":"semantic_analysis_partial","impact":"incomplete","incompleteness":{"operational":"provider"},"language":"workspace","message":"JS/TS global declaration usages may be missing"}],"results":[{"enclosing_declaration":{"end_line":1,"fq_name":"Surface.caller","kind":"function","language":"javascript","path":"Surface.js","signature":"function caller() ...","start_line":1},"language":"javascript","path":"Surface.js","proof":"proven","provenance":[{"seed":{"end_line":1,"kind":"class","path":"Surface.js","result_type":"structural_match","start_line":1},"steps":[{"op":"enclosing_decl","result":{"end_line":1,"fq_name":"Surface","kind":"class","path":"Surface.js","result_type":"declaration","start_line":1}},{"op":"members","result":{"end_line":1,"fq_name":"Surface.target","kind":"function","path":"Surface.js","result_type":"declaration","start_line":1}},{"op":"references_of","result":{"path":"Surface.js","proof":"proven","range":{"end_column":51,"end_line":1,"start_column":45,"start_line":1},"reference_facets":{"known":["method_call"],"undecided":["static_reference"]},"result_type":"reference_site","target_fq_name":"Surface.target","usage_kind":"self_receiver"}}]}],"range":{"end_column":51,"end_line":1,"start_column":45,"start_line":1},"reference_facets":{"known":["method_call"],"undecided":["static_reference"]},"result_type":"reference_site","target":{"end_line":1,"fq_name":"Surface.target","kind":"function","language":"javascript","path":"Surface.js","signature":"function target() ...","start_line":1},"usage_kind":"self_receiver"}],"truncated":false}
 ```
 
 ## Compose References With Imports

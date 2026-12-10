@@ -20,7 +20,11 @@
 //! | evidence | R | not a row: needs a source judged with unknown points-to evidence, which no Rust fixture here reaches | |
 
 use super::*;
-use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead;
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
+#[cfg(test)]
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus;
 use std::sync::Arc;
 type PolicyFlowSignature = Vec<(
     bool,
@@ -147,7 +151,10 @@ fn with_composed_batches(
     with_composed_project(
         &project,
         &workspace,
-        None,
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::NoModels,
+        )),
         policies,
         rows_for,
         compose_fixture,
@@ -157,7 +164,7 @@ fn with_composed_batches(
 fn with_composed_project<Signature>(
     project: &BuiltInlineTestProject,
     workspace: &WorkspaceAnalyzer,
-    active_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    activation_read: SemanticModelInput,
     policies: &[&str],
     rows_for: impl FnOnce(
         &mut Rows<'_>,
@@ -170,15 +177,16 @@ fn with_composed_project<Signature>(
         &mut SemanticRequest<'_>,
     ) -> Signature,
 ) {
+    crate::test_support::ensure_test_semantic_ir(workspace);
     use crate::registry::test_registry_for_workspace;
     use crate::taint_compose_provider::PolicyCompositionProvider;
     use brokk_bifrost_analysis::analyzer::semantic::SemanticExecutionBudget;
 
-    let _models = active_snapshot.as_ref().map(|snapshot| {
-        brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
-            workspace.analyzer(), Some(std::sync::Arc::clone(snapshot)),
-        )
-    });
+    let _models = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+        workspace.analyzer(),
+        activation_read.clone(),
+    );
+    let active_snapshot = activation_read.snapshot().cloned();
     let cancellation = CancellationToken::default();
     let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
     let mut registries: Vec<_> = policies
@@ -209,7 +217,7 @@ fn with_composed_project<Signature>(
                 64,
                 &cancellation,
             )
-            .with_active_semantic_model_snapshot(active_snapshot.clone())
+            .with_semantic_model_input(activation_read.clone())
             .compile(policy, spec, None)
             .unwrap_or_else(|failure| panic!("the policy compiles: {:?}", failure.error)) else {
                 panic!("the policy compiles to analysis plans");
@@ -245,7 +253,7 @@ fn with_composed_project<Signature>(
                     64,
                     &cancellation,
                 )
-                .with_active_semantic_model_snapshot(active_snapshot.clone()),
+                .with_semantic_model_input(activation_read.clone()),
                 policy,
                 spec,
                 plan.universe().clone(),
@@ -379,6 +387,584 @@ fn composition_partial_flow_hit_replays_admission_reads() {
 }
 
 #[test]
+fn optional_head_receipt_refusal_preserves_lenient_finding() {
+    use brokk_bifrost_flow::taint::compose::{
+        BudgetLane, CompositionBudget, IncompleteCause, OperationalCause, compose_taint_batch,
+    };
+
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", COMPOSED_SOURCE)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig {
+        parallelism: Some(1),
+        ..AnalyzerConfig::default()
+    });
+    let run = std::cell::Cell::new(0);
+    with_composed_project(
+        &project,
+        &workspace,
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::NoModels,
+        )),
+        &[COMPOSED_POLICY],
+        |_rows, batch, _| {
+            let memo = CompositionMemo::default();
+            let (refused, (attempts, consults)): (
+                brokk_bifrost_flow::taint::compose::ComposeOutcome,
+                (usize, usize),
+            ) = batch(&memo);
+            let (accepted, _) = batch(&memo);
+            let (fresh, _) = batch(&CompositionMemo::default());
+            assert!(
+                attempts > 0 && consults > 0,
+                "the refused witness must be consumed"
+            );
+            let before = accepted.report.findings();
+            let after = refused.report.findings();
+            assert!(!before.is_empty(), "the control reaches the sink");
+            assert_eq!(
+                before.len(),
+                after.len(),
+                "optional refusal must retain every finding"
+            );
+            for (before, after) in before.iter().zip(after) {
+                assert_eq!(before.key(), after.key());
+                assert_eq!(before.classes(), after.classes());
+            }
+            assert!(
+                after
+                    .iter()
+                    .any(|finding| finding.origins().witness_unavailable()),
+                "the refused receipt must not fabricate witness evidence"
+            );
+            let receipt_budget =
+                |reasons: &[brokk_bifrost_flow::taint::compose::Incompleteness]| {
+                    reasons.iter().any(|reason| {
+                        reason.cause()
+                            == IncompleteCause::Operational(OperationalCause::Budget(
+                                BudgetLane::Semantic,
+                            ))
+                    })
+                };
+            assert!(
+                receipt_budget(&refused.finding_incompleteness),
+                "consumed witness refusal must be a finding-level operational budget: {:?}",
+                refused.finding_incompleteness
+            );
+            assert!(
+                !receipt_budget(&accepted.finding_incompleteness),
+                "a larger-budget query must retry the receipt"
+            );
+            assert_eq!(
+                refused.incompleteness, accepted.incompleteness,
+                "a report-only receipt refusal must not change search reasons"
+            );
+            assert!(super::super::composition_reasons_budget_stopped(
+                &refused.incompleteness,
+                &refused.finding_incompleteness
+            ));
+            assert_eq!(
+                accepted.report, fresh.report,
+                "the prior refusal must not poison memo reuse"
+            );
+        },
+        |provider, plan, request| {
+            if run.replace(run.get() + 1) == 0 {
+                provider.refuse_head_receipts_for_test();
+            }
+            let outcome = compose_taint_batch(
+                plan,
+                provider,
+                CompositionBudget {
+                    max_procedures: 64,
+                    max_hops: 4096,
+                    max_callers_per_procedure: 64,
+                },
+                request,
+            )
+            .expect("composition runs");
+            (outcome, provider.refused_receipt_counts_for_test())
+        },
+    );
+}
+
+#[test]
+fn ordinary_stored_interior_reuses_file_local_relations() {
+    use brokk_bifrost_analysis::analyzer::semantic::partial_flow::PartialFlowPort;
+    use brokk_bifrost_flow::taint::compose::{
+        CompositionProvider, InteriorObservation, InteriorSeed,
+    };
+
+    let direct = COMPOSED_SOURCE.replace("let moved = pass_through(raw);", "let moved = raw;");
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", direct)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig {
+        parallelism: Some(1),
+        ..AnalyzerConfig::default()
+    });
+    with_composed_project(
+        &project,
+        &workspace,
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::NoModels,
+        )),
+        &[COMPOSED_POLICY],
+        |_rows, batch, _| {
+            let memo = CompositionMemo::default();
+            let cold = batch(&memo);
+            let warm = batch(&memo);
+            assert_eq!(cold, warm, "stored and warm witness inputs agree");
+        },
+        |provider, plan, request| {
+            let (_, sink) = plan.value_flow().sinks().next().expect("bound sink");
+            let handle = sink.point().procedure();
+            assert!(handle.semantics().certified_calls().is_empty());
+            let source_call = handle
+                .semantics()
+                .call_sites()
+                .iter()
+                .find(|call| call.result.is_some())
+                .expect("source call has a result");
+            let seeds = [InteriorSeed::Port(PartialFlowPort::CallResult {
+                call: source_call.id,
+                ordinal: None,
+            })];
+            let observations = [InteriorObservation::Sink {
+                point: sink.point().id(),
+                phase: sink.phase(),
+                carrier: sink.carrier().clone(),
+            }];
+            let key = handle.durable_key();
+            let cold_status = provider
+                .local_witness_outcome_for_test(handle, request)
+                .expect("cold file-local snapshot");
+            assert_ne!(
+                cold_status,
+                brokk_bifrost_flow_api::dataflow::input::SemanticInputStatus::Complete,
+                "this control exercises stable content-partial replay"
+            );
+            let stored = provider
+                .stored_interior_flows(&key, &seeds, &observations, true, request)
+                .expect("stored interior");
+            assert_eq!(provider.local_witness_materializations_for_test(), 1);
+            let workspace = provider
+                .interior_flows(&key, &seeds, &observations, true, request)
+                .expect("workspace interior");
+            assert!(
+                !stored.flows.is_empty(),
+                "the native source port reaches an output"
+            );
+            assert_eq!(stored.flows, workspace.flows, "flow and witness evidence");
+            assert_eq!(stored.completeness, workspace.completeness);
+            let observed = stored
+                .flows
+                .iter()
+                .find(|flow| {
+                    flow.seed == 0
+                        && matches!(
+                            flow.target,
+                            brokk_bifrost_flow::taint::compose::InteriorTarget::Observation(0)
+                        )
+                })
+                .expect("the requested sink observation is reached");
+            assert!(
+                observed.witness.is_some(),
+                "the requested observation has witness evidence"
+            );
+            assert!(!observed.uncertain, "the requested observation is certain");
+            let warm = provider
+                .stored_interior_flows(&key, &seeds, &observations, true, request)
+                .expect("repeated stored interior");
+            assert_eq!(provider.local_witness_materializations_for_test(), 1);
+            assert_eq!(stored.flows, warm.flows);
+            assert_eq!(
+                stored.completeness, warm.completeness,
+                "content gaps survive the memo hit"
+            );
+            assert_eq!(
+                cold_status,
+                provider
+                    .local_witness_outcome_for_test(handle, request)
+                    .expect("warm file-local snapshot")
+            );
+
+            let other_row = handle
+                .artifact()
+                .procedures()
+                .iter()
+                .find(|row| row.locator().declaration().last_segment_name() == Some("pass_through"))
+                .expect("distinct procedure");
+            let other = handle.artifact().procedure_handle(other_row.id()).unwrap();
+            provider
+                .local_witness_outcome_for_test(&other, request)
+                .expect("separate selection");
+            assert_eq!(
+                provider.local_witness_materializations_for_test(),
+                2,
+                "a different selected procedure cannot reuse this snapshot"
+            );
+
+            let mut tiny = SemanticBudget::new(
+                brokk_bifrost_analysis::analyzer::semantic::SemanticWork::uniform(1),
+            )
+            .unwrap();
+            let still_live = CancellationToken::default();
+            let limited = provider
+                .local_witness_outcome_for_test(
+                    handle,
+                    &mut SemanticRequest::new(&mut tiny, &still_live),
+                )
+                .expect("admission refusal returns a typed verdict");
+            assert!(
+                matches!(
+                    limited,
+                    brokk_bifrost_flow_api::dataflow::input::SemanticInputStatus::ExceededBudget { .. }
+                ),
+                "a tight request must not reuse an inadmissible snapshot: {limited:?}"
+            );
+
+            let cancelled = CancellationToken::default();
+            cancelled.cancel();
+            let mut cancelled_budget = SemanticBudget::default();
+            let cancelled_status = provider
+                .local_witness_outcome_for_test(
+                    handle,
+                    &mut SemanticRequest::new(&mut cancelled_budget, &cancelled),
+                )
+                .expect("cancelled snapshot returns a typed verdict");
+            assert_eq!(
+                cancelled_status,
+                brokk_bifrost_flow_api::dataflow::input::SemanticInputStatus::Cancelled
+            );
+            (stored.flows, stored.completeness)
+        },
+    );
+}
+
+#[test]
+fn ordinary_stored_port_replays_the_selected_head_edge() {
+    use brokk_bifrost_analysis::analyzer::semantic::partial_flow::PartialFlowPort;
+    use brokk_bifrost_flow::taint::compose::{CompositionProvider, InteriorSeed, InteriorTarget};
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", COMPOSED_SOURCE)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig {
+        parallelism: Some(1),
+        ..AnalyzerConfig::default()
+    });
+    with_composed_project(
+        &project,
+        &workspace,
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::NoModels,
+        )),
+        &[COMPOSED_POLICY],
+        |_rows, batch, _| {
+            batch(&CompositionMemo::default());
+        },
+        |provider, plan, request| {
+            let (_, sink) = plan.value_flow().sinks().next().expect("bound sink");
+            let artifact = sink.point().procedure().artifact();
+            let row = artifact
+                .procedures()
+                .iter()
+                .find(|row| row.locator().declaration().last_segment_name() == Some("pass_through"))
+                .expect("pass_through procedure");
+            let handle = artifact.procedure_handle(row.id()).expect("live procedure");
+            let key = handle.durable_key();
+            let from = PartialFlowPort::Parameter { ordinal: 0 };
+            let to = PartialFlowPort::NormalReturn;
+            let before_reads = provider.partial_flow_counts().0;
+            let head = provider
+                .partial_flows(&key, request)
+                .expect("selected head");
+            assert!(
+                provider.partial_flow_counts().0 > before_reads,
+                "the selected head must be an actual stored-row hit"
+            );
+            assert!(
+                head.flows
+                    .iter()
+                    .any(|flow| head.ports[flow.from.index()] == from
+                        && head.ports[flow.to.index()] == to),
+                "selected head must contain the exact stored port edge"
+            );
+            let replay = provider
+                .stored_interior_flows(&key, &[InteriorSeed::Port(from)], &[], true, request)
+                .expect("stored replay");
+            let flow = replay
+                .flows
+                .iter()
+                .find(|flow| flow.seed == 0 && flow.target == InteriorTarget::Port(to.clone()))
+                .expect("the requested stored output is reached");
+            assert!(
+                flow.witness.is_some(),
+                "the stored port edge has witness evidence"
+            );
+            assert!(!flow.uncertain, "the stored port edge is certain");
+        },
+    );
+}
+
+#[test]
+fn native_overwrites_have_distinct_local_and_workspace_flows() {
+    use brokk_bifrost_analysis::analyzer::semantic::partial_flow::file_local_procedure_relations;
+    use brokk_bifrost_analysis::analyzer::semantic::*;
+    for (language, filename, source) in [
+        (
+            Language::Rust,
+            "main.rs",
+            "fn run(x: i32) -> i32 { let mut values = [0i32; 2]; values[0] = x; values[0] = 0; values[0] }",
+        ),
+        (
+            Language::JavaScript,
+            "main.js",
+            "function run(x) { const values = {}; values.value = x; values.value = 0; return values.value; }",
+        ),
+        (
+            Language::Go,
+            "main.go",
+            "package main\nfunc run(x int) int { values := [2]int{}; values[0] = x; values[0] = 0; return values[0] }",
+        ),
+    ] {
+        let project = InlineTestProject::with_language(language)
+            .file(filename, source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file(filename),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .expect("artifact");
+        let row = artifact
+            .procedures()
+            .iter()
+            .find(|row| row.locator().declaration().last_segment_name() == Some("run"))
+            .expect("run");
+        let handle = artifact.procedure_handle(row.id()).expect("handle");
+        assert!(handle.semantics().certified_indexed_writes().is_empty());
+        assert!(handle.semantics().certified_calls().is_empty());
+        let local = file_local_procedure_relations(
+            &handle,
+            &OracleCallContext::empty(),
+            &mut SemanticRequest::new(&mut budget, &cancellation),
+        )
+        .expect("local relations");
+        let workspace_outcome = workspace
+            .semantic_oracle_provider()
+            .procedure_relations(
+                &handle,
+                &OracleCallContext::empty(),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("workspace relations");
+        let local = local.available_value().expect("local snapshot");
+        let global = workspace_outcome
+            .available_value()
+            .expect("workspace snapshot");
+        let local_flows =
+            brokk_bifrost_analysis::analyzer::semantic::partial_flow::compute_partial_flows(
+                &handle,
+                local,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            );
+        let workspace_flows =
+            brokk_bifrost_analysis::analyzer::semantic::partial_flow::compute_partial_flows(
+                &handle,
+                global,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            );
+        let reaches_return = |flows: &brokk_bifrost_analysis::analyzer::semantic::partial_flow::ProcedurePartialFlows| {
+            use brokk_bifrost_analysis::analyzer::semantic::partial_flow::PartialFlowPort;
+            flows.flows.iter().any(|flow| matches!(flows.ports[flow.from.index()], PartialFlowPort::Parameter { ordinal: 0 })
+                && flows.ports[flow.to.index()] == PartialFlowPort::NormalReturn)
+        };
+        assert!(
+            reaches_return(&local_flows),
+            "{language:?}: file-local retained the old value"
+        );
+        assert!(
+            !reaches_return(&workspace_flows),
+            "{language:?}: workspace applied the strong overwrite"
+        );
+    }
+}
+
+#[test]
+fn native_stored_overwrite_replays_its_requested_head_edge() {
+    use brokk_bifrost_analysis::analyzer::semantic::partial_flow::PartialFlowPort;
+    use brokk_bifrost_analysis::analyzer::semantic::service::PartialFlowOrigin;
+    use brokk_bifrost_flow::taint::compose::{CompositionProvider, InteriorSeed, InteriorTarget};
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", r#"
+            fn source() -> i32 { 1 }
+            fn overwrite(x: i32) -> i32 { let mut values = [0i32; 2]; values[0] = x; values[0] = 0; values[0] }
+            fn sink(x: i32) { let _ = x; }
+            pub fn run() { let raw = source(); sink(overwrite(raw)); }
+        "#)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig {
+        parallelism: Some(1),
+        ..AnalyzerConfig::default()
+    });
+    with_composed_project(
+        &project,
+        &workspace,
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::NoModels,
+        )),
+        &[COMPOSED_POLICY],
+        |_rows, batch, _| {
+            batch(&CompositionMemo::default());
+        },
+        |provider, plan, request| {
+            let (_, sink) = plan.value_flow().sinks().next().unwrap();
+            let artifact = sink.point().procedure().artifact();
+            let row = artifact
+                .procedures()
+                .iter()
+                .find(|row| row.locator().declaration().last_segment_name() == Some("overwrite"))
+                .unwrap();
+            let handle = artifact.procedure_handle(row.id()).unwrap();
+            assert!(handle.semantics().certified_indexed_writes().is_empty());
+            let key = handle.durable_key();
+            let before = provider.partial_flow_counts().0;
+            let products = provider.projected_partial_flows(&key, request).unwrap();
+            assert!(
+                provider.partial_flow_counts().0 > before,
+                "selected head came from stored rows"
+            );
+            let from = PartialFlowPort::Parameter { ordinal: 0 };
+            let to = PartialFlowPort::NormalReturn;
+            let (ordinal, (function, _head, origin, receipt)) = products
+                .iter()
+                .enumerate()
+                .find(|(_, (_, head, _, _))| {
+                    head.flows.iter().any(|flow| {
+                        head.ports[flow.from.index()] == from && head.ports[flow.to.index()] == to
+                    })
+                })
+                .expect("stored head contains the old-value edge");
+            assert_eq!(*origin, PartialFlowOrigin::FileLocal);
+            let replay = provider
+                .projected_head_witness_flows(
+                    &key,
+                    &[InteriorSeed::Port(from.clone())],
+                    &[],
+                    *origin,
+                    *receipt,
+                    ordinal,
+                    function.as_ref(),
+                    None,
+                    request,
+                )
+                .unwrap()
+                .expect("selected receipt remains available");
+            let (_, flows) = replay.partitions.into_iter().next().unwrap();
+            let flow = flows
+                .flows
+                .iter()
+                .find(|flow| flow.seed == 0 && flow.target == InteriorTarget::Port(to.clone()))
+                .expect("the exact stored output is reached");
+            assert!(
+                flow.witness.is_some(),
+                "the requested stored edge has a witness"
+            );
+            assert!(!flow.uncertain, "the stored witness is certain");
+            let workspace = provider
+                .interior_flows(&key, &[InteriorSeed::Port(from)], &[], true, request)
+                .unwrap();
+            assert!(
+                !workspace
+                    .flows
+                    .iter()
+                    .any(|flow| flow.target == InteriorTarget::Port(to.clone())),
+                "the workspace strong update removes the old value"
+            );
+        },
+    );
+}
+
+#[test]
+fn certified_write_without_exact_call_keeps_stored_interior() {
+    use brokk_bifrost_analysis::analyzer::semantic::partial_flow::PartialFlowPort;
+    use brokk_bifrost_flow::taint::compose::{
+        CompositionProvider, InteriorObservation, InteriorSeed,
+    };
+
+    let project = InlineTestProject::with_language(Language::Python)
+        .file(
+            "app.py",
+            "def source():\n    return 'raw'\n\ndef sink(value):\n    pass\n\ndef run():\n    param = source()\n    values = ['old']\n    values[0] = param\n    result = values[0]\n    sink(result)\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig {
+        parallelism: Some(1),
+        ..AnalyzerConfig::default()
+    });
+    let policy = COMPOSED_POLICY.replace("language rust", "language python");
+    with_composed_project(
+        &project,
+        &workspace,
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::NoModels,
+        )),
+        &[&policy],
+        |_rows, batch, _| {
+            let memo = CompositionMemo::default();
+            let cold = batch(&memo);
+            let warm = batch(&memo);
+            assert_eq!(cold, warm, "write-only stored witness is stable");
+        },
+        |provider, plan, request| {
+            let (_, sink) = plan.value_flow().sinks().next().expect("bound sink");
+            let handle = sink.point().procedure();
+            assert_eq!(handle.semantics().certified_indexed_writes().len(), 1);
+            assert!(handle.semantics().certified_calls().is_empty());
+            let source_call = handle
+                .semantics()
+                .call_sites()
+                .iter()
+                .find(|call| call.result.is_some())
+                .expect("source call has a result");
+            let seeds = [InteriorSeed::Port(PartialFlowPort::CallResult {
+                call: source_call.id,
+                ordinal: None,
+            })];
+            let observations = [InteriorObservation::Sink {
+                point: sink.point().id(),
+                phase: sink.phase(),
+                carrier: sink.carrier().clone(),
+            }];
+            let stored = provider
+                .stored_interior_flows(&handle.durable_key(), &seeds, &observations, true, request)
+                .expect("certified-write stored interior");
+            assert_eq!(provider.local_witness_materializations_for_test(), 1);
+            assert!(
+                stored.flows.iter().any(|flow| flow.witness.is_some()),
+                "the write-only path retains witness evidence"
+            );
+            (stored.flows, stored.completeness)
+        },
+    );
+}
+
+#[test]
 fn composition_partial_flow_manifest_edit_warm_equals_cold() {
     const ORIGINAL: &str = "[package]\nname=\"memo-fixture\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
     let source =
@@ -413,7 +999,10 @@ fn composition_partial_flow_manifest_edit_warm_equals_cold() {
             with_composed_project(
                 &project,
                 workspace,
-                None,
+                SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+                    None,
+                    SemanticModelOverlayStatus::NoModels,
+                )),
                 &[COMPOSED_POLICY],
                 |_rows, batch, _analyzer| {
                     signature = Some(batch(&CompositionMemo::default()));
@@ -500,7 +1089,10 @@ fn composition_openness_sweep_interpretations() {
     with_composed_project(
         &project,
         &workspace,
-        None,
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::NoModels,
+        )),
         &[COMPOSED_POLICY],
         |_rows, batch, _| {
             batch(&CompositionMemo::default());
@@ -576,6 +1168,7 @@ fn model_content_certificate_records_hits_and_invalidates_after_pack_content_cha
     };
     use brokk_bifrost_flow::taint::compose::{CompositionProvider, IncompleteCause};
     let evidence = SemanticModelActivationEvidence {
+        authored_block: None,
         language: "rust".into(),
         ecosystem: "cargo".into(),
         package: Some(CatalogCoordinate {
@@ -600,12 +1193,6 @@ fn model_content_certificate_records_hits_and_invalidates_after_pack_content_cha
         evidence,
         CatalogPackSourceKind::EphemeralWorkspace,
     );
-    let digest = |snapshot: &brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot| {
-        brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_digest(Some(snapshot.active_models().active_model_set_hash()))
-    };
-    let before_digest = digest(&before);
-    let after_digest = digest(&after);
-    assert_ne!(before_digest, after_digest);
     let project = InlineTestProject::with_language(Language::Rust)
         .file(
             "Cargo.toml",
@@ -614,14 +1201,41 @@ fn model_content_certificate_records_hits_and_invalidates_after_pack_content_cha
         .file("src/lib.rs", COMPOSED_SOURCE)
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let before_unpublished = Arc::clone(&before);
+    let before_unpublished_digest = workspace
+        .analyzer()
+        .model_snapshot_digest(Some(&before_unpublished));
+    let publish_overlay = |snapshot: Arc<
+        brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot,
+    >| {
+        let overlay =
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlay::build(
+                workspace.analyzer(),
+                snapshot.active_models(),
+                &CancellationToken::default(),
+                u64::MAX,
+                workspace.retention_budget(),
+            )
+            .unwrap();
+        snapshot.test_with_overlay(Arc::new(overlay))
+    };
+    let before = publish_overlay(before);
+    let after = publish_overlay(after);
+    let before_digest = workspace.analyzer().model_snapshot_digest(Some(&before));
+    let after_digest = workspace.analyzer().model_snapshot_digest(Some(&after));
+    assert_ne!(before_digest, after_digest);
     with_composed_project(
         &project,
         &workspace,
-        Some(Arc::clone(&before)),
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            Some(Arc::clone(&before)),
+            SemanticModelOverlayStatus::Ready,
+        )),
         &[COMPOSED_POLICY],
         |_rows, batch, analyzer| {
             let memo = CompositionMemo::default();
             let (_, fill) = capture_query_reads(analyzer, || batch(&memo));
+            memo.assert_content_dispatches_for_test();
             let hits = hit_counter(&memo, "dispatches")();
             let (_, replay) = capture_query_reads(analyzer, || batch(&memo));
             assert!(
@@ -670,6 +1284,7 @@ fn model_content_certificate_records_hits_and_invalidates_after_pack_content_cha
             // dispatch memo hit. Isolate the certificate's own receipt: model
             // lookups made elsewhere cannot stand in for this consult's read.
             let signature = compose_fixture(provider, plan, request);
+            provider.assert_content_partial_flows_for_test();
             let (cause, proof) = capture_query_reads(workspace.analyzer(), || {
                 provider.certify_model_content_refusal(request)
             });
@@ -680,7 +1295,7 @@ fn model_content_certificate_records_hits_and_invalidates_after_pack_content_cha
     );
     // This snapshot deliberately has no overlay, so the actual projected
     // source consult must stay Provider. Its model-set read must nevertheless
-    // reach each consumer when the frontier match is replayed from the memo.
+    // reach each consumer when the unit retains and replays the entry.
     let projected = COMPOSED_POLICY
         .replace(
             ":schema-version 1\n      :id",
@@ -693,27 +1308,39 @@ fn model_content_certificate_records_hits_and_invalidates_after_pack_content_cha
     with_composed_project(
         &project,
         &workspace,
-        Some(before),
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            Some(before_unpublished),
+            SemanticModelOverlayStatus::Ready,
+        )),
         &[&projected],
         |_rows, batch, analyzer| {
             let memo = CompositionMemo::default();
             let (_, fill) = capture_query_reads(analyzer, || batch(&memo));
-            let hits = hit_counter(&memo, "matches")();
             let (_, replay) = capture_query_reads(analyzer, || batch(&memo));
-            assert!(
-                hit_counter(&memo, "matches")() > hits,
-                "exercise the actual projected-source frontier memo hit"
-            );
             for receipt in [&fill, &replay] {
                 assert!(
-                    receipt.keys().contains(&ReadKey::Models(before_digest)),
+                    receipt
+                        .keys()
+                        .contains(&ReadKey::Models(before_unpublished_digest)),
                     "the projection's creation read must reach the consuming unit on fill and replay: {:?}",
                     receipt.keys()
                 );
             }
         },
         |provider, plan, request| {
-            let signature = compose_fixture(provider, plan, request);
+            use brokk_bifrost_flow::taint::compose::{CompositionBudget, compose_taint_batch};
+            compose_taint_batch(
+                plan,
+                provider,
+                CompositionBudget {
+                    max_procedures: 64,
+                    max_hops: 4096,
+                    max_callers_per_procedure: 64,
+                },
+                request,
+            )
+            .expect("the composition runs");
+            let signature = provider.assert_retained_partial_receipts_for_test(request);
             assert!(
                 provider
                     .consulted_refusal_messages()
@@ -743,8 +1370,7 @@ fn returned_member_certainty_and_reason_survive_dispatch_memo_hit() {
         SemanticModelActivationEvidence, SemanticModelActivationRequest,
         SemanticModelControlAction, SemanticModelControlScope, SemanticModelPackSelector,
         SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome, SemanticPackCatalog,
-        SessionPackSource, SessionPackSourceKind, SourceFormat, acquire_active_semantic_models,
-        compile_source,
+        SessionPackSource, SessionPackSourceKind, SourceFormat, compile_source,
     };
     use brokk_bifrost_flow::taint::compose::{
         CompositionBudget, Incompleteness, compose_taint_batch,
@@ -814,6 +1440,7 @@ fn returned_member_certainty_and_reason_survive_dispatch_memo_hit() {
         approximate_standard_libraries: Vec::new(),
         bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
         evidence: vec![SemanticModelActivationEvidence {
+            authored_block: None,
             language: "rust".into(),
             ecosystem: "cargo".into(),
             package: None,
@@ -865,13 +1492,15 @@ fn returned_member_certainty_and_reason_survive_dispatch_memo_hit() {
         .file("src/lib.rs", "use std::memo_fixture::{Api, Outcome};\nfn source() -> Outcome { Api::factory() }\npub fn run(c: bool) { let t = source(); let mut out = Api::factory(); if c { out = t; } sink(out.unwrap().0); }\nfn sink(value:u64) {}\n")
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-    let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = acquire_active_semantic_models(
-        workspace.analyzer(),
-        &catalog,
-        None,
-        &activation,
-        &CancellationToken::default(),
-    ) else {
+    let (outcome, activation_read) =
+        brokk_bifrost_analysis::analyzer::semantic_model::acquire_active_semantic_models_with_read(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &activation,
+            &CancellationToken::default(),
+        );
+    let SemanticModelRuntimeOutcome::Ready { .. } = outcome else {
         panic!("synthetic models activate")
     };
 
@@ -891,7 +1520,7 @@ fn returned_member_certainty_and_reason_survive_dispatch_memo_hit() {
     with_composed_project(
         &project,
         &workspace,
-        Some(snapshot),
+        SemanticModelInput::Activation(activation_read),
         &[&policy],
         |_rows, batch, _| {
             let memo = CompositionMemo::default();
@@ -948,7 +1577,10 @@ fn first_initialization_keeps_policy_execution_inventory_complete() {
     with_composed_project(
         &project,
         &workspace,
-        None,
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::NoModels,
+        )),
         &[COMPOSED_POLICY],
         |_rows, batch, _| {
             batch(&CompositionMemo::default());
@@ -977,6 +1609,116 @@ fn first_initialization_keeps_policy_execution_inventory_complete() {
                 "{inventory:?}"
             );
             assert!(inventory.sites.is_empty());
+        },
+    );
+}
+
+#[test]
+#[hardwon("#18181: Run gate dropped run-constant Other / unit-owned stores mislabelled")]
+fn refused_dispatch_budget_is_local_to_its_unit() {
+    use brokk_bifrost_analysis::analyzer::semantic::SemanticWork;
+    use brokk_bifrost_flow::taint::compose::CompositionProvider;
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", COMPOSED_SOURCE)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig {
+        parallelism: Some(1),
+        ..AnalyzerConfig::default()
+    });
+    let units = std::cell::Cell::new(0);
+    with_composed_project(
+        &project,
+        &workspace,
+        SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::NoModels,
+        )),
+        &[COMPOSED_POLICY],
+        |_rows, batch, _| {
+            let memo = CompositionMemo::default();
+            batch(&memo);
+            assert_eq!(
+                memo.dispatch_count_for_test(),
+                0,
+                "the run must not retain A's budget-dependent dispatch"
+            );
+            batch(&memo);
+            assert_eq!(units.get(), 2);
+        },
+        |provider, plan, request| {
+            let unit = units.get();
+            units.set(unit + 1);
+            let (_, sink) = plan.value_flow().sinks().next().expect("bound sink");
+            let handle = sink.point().procedure();
+            let call = handle
+                .semantics()
+                .call_sites()
+                .iter()
+                .find(|call| call.result.is_some())
+                .expect("source call");
+            let key = (handle.durable_key(), call.id);
+            if unit == 0 {
+                provider.force_dispatch_budget_stop_for_test();
+                let cancellation = CancellationToken::default();
+                let mut budget = SemanticBudget::new(SemanticWork::uniform(12000)).unwrap();
+                let (first, _) = provider
+                    .dispatch(&key, &mut SemanticRequest::new(&mut budget, &cancellation))
+                    .expect("the budget-stopped build returns its partial dispatch");
+                assert!(matches!(
+                    first.completeness,
+                    brokk_bifrost_flow::taint::compose::Completeness::Incomplete { .. }
+                ));
+                assert!(
+                    budget.refusal_count() > 0,
+                    "the fill recorded a semantic budget refusal"
+                );
+                assert_eq!(provider.dispatch_builds_for_test(), 1);
+                assert_eq!(
+                    provider.retained_dispatches_for_test(),
+                    0,
+                    "the successful budget-dependent dispatch must not enter the run memo"
+                );
+                // Model the exhausted lane after the partial result: a second
+                // read must stop before it can repeat charged inner work.
+                let before_fill = budget.performed();
+                assert!(
+                    before_fill.program_points > 0,
+                    "the first build must perform real work"
+                );
+                budget
+                    .admit(budget.remaining())
+                    .expect("fill the remaining semantic lanes");
+                let first_work = budget.performed();
+                assert!(
+                    first_work.program_points > 0,
+                    "the first build must perform real work"
+                );
+                let _second =
+                    provider.dispatch(&key, &mut SemanticRequest::new(&mut budget, &cancellation));
+                assert_eq!(
+                    budget.performed(),
+                    first_work,
+                    "a repeated refusal must not repeat charged inner work"
+                );
+            } else {
+                let before = provider.dispatches_made();
+                let (answer, _) = provider
+                    .dispatch(&key, request)
+                    .expect("larger-budget dispatch completes");
+                assert!(matches!(
+                    answer.completeness,
+                    brokk_bifrost_flow::taint::compose::Completeness::Complete
+                ));
+                assert!(
+                    provider.dispatches_made() > before,
+                    "unit B builds its own dispatch"
+                );
+                assert_eq!(
+                    request.budget.refusal_count(),
+                    0,
+                    "unit B must not inherit A's refusal"
+                );
+            }
         },
     );
 }

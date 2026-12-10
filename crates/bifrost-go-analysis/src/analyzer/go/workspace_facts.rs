@@ -17,58 +17,69 @@ pub(super) fn stable_completion(
 ) -> Vec<brokk_bifrost_go::packages::GoReadGap> {
     use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
     use brokk_bifrost_go::packages::{GoReadGap, GoReadGapKind};
-    let mut completion = reasons
-        .into_iter()
-        .filter_map(|reason| {
-            if matches!(reason, QueryReadIncomplete::Attributed(_)) {
-                // Both callers run inside the cache fill's nested read captures,
-                // before receipt admission and authority publication. Refuse reuse
-                // while keeping the typed reason in the failed-wave receipt.
-                // Only the base stable gap belongs in this position-free projection.
-                analyzer.refuse_read_reuse();
-            }
-            match reason.base_cause() {
-                QueryReadIncomplete::StructureUnavailable(file) => Some(GoReadGap {
-                    kind: GoReadGapKind::StructureUnavailable,
-                    detail: brokk_bifrost_core::path_utils::rel_path_string(file),
-                }),
-                QueryReadIncomplete::ArtifactUnavailable(detail) => Some(GoReadGap {
-                    kind: GoReadGapKind::ArtifactUnavailable,
-                    detail: detail.to_string(),
-                }),
-                QueryReadIncomplete::SemanticEvidenceGap(detail) => Some(GoReadGap {
-                    kind: GoReadGapKind::SemanticEvidenceGap,
-                    detail: detail.to_string(),
-                }),
-                // Execution-dependent reasons make the fill refuse, so a retained
-                // value never carries one. Listing them keeps a new variant from
-                // silently escaping the certificate.
-                QueryReadIncomplete::ProofStopped {
-                    reason,
-                    cause: None,
-                } => Some(GoReadGap {
-                    kind: GoReadGapKind::SemanticEvidenceGap,
-                    detail: (*reason).into(),
-                }),
-                QueryReadIncomplete::ProofStopped { cause: Some(_), .. } => None,
-                QueryReadIncomplete::GapOrigin(origin) if reason.execution_cause().is_none() => {
-                    Some(GoReadGap {
+    let mut completion =
+        reasons
+            .into_iter()
+            .filter_map(|reason| {
+                if matches!(reason, QueryReadIncomplete::Attributed(_)) {
+                    // Both callers run inside the cache fill's nested read captures,
+                    // before receipt admission and authority publication. Refuse reuse
+                    // while keeping the typed reason in the failed-wave receipt.
+                    // Only the base stable gap belongs in this position-free projection.
+                    analyzer.refuse_read_reuse();
+                }
+                match reason.base_cause() {
+                    QueryReadIncomplete::StructureUnavailable(file) => Some(GoReadGap {
+                        kind: GoReadGapKind::StructureUnavailable,
+                        detail: brokk_bifrost_core::path_utils::rel_path_string(file),
+                    }),
+                    QueryReadIncomplete::ArtifactUnavailable(detail) => Some(GoReadGap {
+                        kind: GoReadGapKind::ArtifactUnavailable,
+                        detail: detail.to_string(),
+                    }),
+                    QueryReadIncomplete::SemanticEvidenceGap(detail) => Some(GoReadGap {
                         kind: GoReadGapKind::SemanticEvidenceGap,
-                        detail: format!("gap-origin {origin:?}"),
-                    })
+                        detail: detail.to_string(),
+                    }),
+                    QueryReadIncomplete::RouteEvidenceGap(gap) => Some(GoReadGap {
+                        kind: GoReadGapKind::SemanticEvidenceGap,
+                        detail: gap.render(),
+                    }),
+                    // Execution-dependent reasons make the fill refuse, so a retained
+                    // value never carries one. Listing them keeps a new variant from
+                    // silently escaping the certificate.
+                    QueryReadIncomplete::ProofStopped {
+                        stop:
+                            brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                                reason,
+                            ),
+                        ..
+                    } => Some(GoReadGap {
+                        kind: GoReadGapKind::SemanticEvidenceGap,
+                        detail: (*reason).into(),
+                    }),
+                    QueryReadIncomplete::ProofStopped { .. } => None,
+                    QueryReadIncomplete::GapOrigin(origin)
+                        if reason.execution_cause().is_none() =>
+                    {
+                        Some(GoReadGap {
+                            kind: GoReadGapKind::SemanticEvidenceGap,
+                            detail: format!("gap-origin {origin:?}"),
+                        })
+                    }
+                    QueryReadIncomplete::GapOrigin(_) => None,
+                    QueryReadIncomplete::SemanticModelsPending
+                    | QueryReadIncomplete::Cancelled
+                    | QueryReadIncomplete::BudgetRefusal
+                    | QueryReadIncomplete::SemanticEvidenceUnavailable(_)
+                    | QueryReadIncomplete::StoreFailure(_)
+                    | QueryReadIncomplete::InternalInvariant(_) => None,
+                    QueryReadIncomplete::Attributed(_) => {
+                        unreachable!("base cause cannot be attributed")
+                    }
                 }
-                QueryReadIncomplete::GapOrigin(_) => None,
-                QueryReadIncomplete::SemanticModelsPending
-                | QueryReadIncomplete::Cancelled
-                | QueryReadIncomplete::SemanticEvidenceUnavailable(_)
-                | QueryReadIncomplete::StoreFailure(_)
-                | QueryReadIncomplete::InternalInvariant(_) => None,
-                QueryReadIncomplete::Attributed(_) => {
-                    unreachable!("base cause cannot be attributed")
-                }
-            }
-        })
-        .collect::<Vec<_>>();
+            })
+            .collect::<Vec<_>>();
     completion.sort();
     completion.dedup();
     completion
@@ -334,7 +345,12 @@ pub(super) fn selected_domain_membership_answer(
 /// The request's authorities for provider reads under profile `base`: the
 /// checkout, and the host roots of that profile's hardened discovery capture.
 fn provider_access(go: &GoAnalyzer, base: &[u8; 32]) -> ProviderAccess {
-    ProviderAccess::new(go.inner.project().root(), go.host_roots(base).as_ref())
+    ProviderAccess::new(
+        brokk_bifrost_analysis::analyzer::dependency_support::host_external_root(
+            go.inner.project(),
+        ),
+        go.host_roots(base).as_ref(),
+    )
 }
 
 /// The membership answer and the environment part it needs for replay. The
@@ -365,7 +381,15 @@ fn selected_domain_evidence(
     match &directives {
         Ok(directives) => {
             for directive in directives {
-                match access.check_local_path_directive(directive) {
+                let checked = if go.inner.project().host_external_context().is_some() {
+                    super::provider_reads::check_local_path_directive_in_project(
+                        go.inner.project(),
+                        directive,
+                    )
+                } else {
+                    access.check_local_path_directive(directive)
+                };
+                match checked {
                     Ok(()) => {}
                     Err(ProviderReadError::Refused(refusal)) => refusals.push(refusal),
                     Err(ProviderReadError::Unavailable(reason)) => unavailable.push(reason),
@@ -726,7 +750,14 @@ fn domain_local_paths_hold(
     };
     let access = provider_access(go, base);
     directives.iter().all(|directive| {
-        let held = access.check_local_path_directive(directive);
+        let held = if go.inner.project().host_external_context().is_some() {
+            super::provider_reads::check_local_path_directive_in_project(
+                go.inner.project(),
+                directive,
+            )
+        } else {
+            access.check_local_path_directive(directive)
+        };
         if let Err(error) = &held {
             brokk_bifrost_core::profiling::note_with(|| {
                 format!(
@@ -795,7 +826,9 @@ pub(super) fn answer(
         (WorkspaceFactFamily::GoWorkspacePaths, FactSubject::Whole) => Some(
             StableDigest::from_array(go.workspace_path_index().read_answer()),
         ),
-        (WorkspaceFactFamily::GoImportFacts, FactSubject::Whole) => Some(go.import_facts().answer),
+        (WorkspaceFactFamily::GoImportFacts, FactSubject::Whole) => {
+            go.try_import_facts().map(|facts| facts.answer)
+        }
         (WorkspaceFactFamily::GoReverseImports, FactSubject::Whole) => {
             go.reverse_import_index().answer
         }
@@ -1110,7 +1143,11 @@ mod tests {
             "UPDATE go_package_instances SET provider_module_version=coalesce(provider_module_version,'')||'v9'",
             "UPDATE go_context_publications SET complete=1-complete",
         ] {
-            go.inner.analyzer_store().conn.execute(move |conn| {
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                go.inner.analyzer_store().as_ref(),
+            )
+            .conn
+            .execute(move |conn| {
                 assert!(conn.execute(change, []).unwrap() > 0, "{change}");
             });
             let next = answer();
@@ -2327,16 +2364,16 @@ mod tests {
         // Go snapshot reaches the same unnamed fallback; every GoAnalyzer a
         // unit test can build selects one.
         go.set_profile(Some(base));
-        workspace
-            .store()
-            .unwrap()
-            .conn
-            .execute(|conn| {
-                let _fixture =
-                    brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(conn);
-                conn.execute_batch("DROP TABLE go_context_selections")
-            })
-            .unwrap();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        )
+        .conn
+        .execute(|conn| {
+            let _fixture =
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
+            conn.execute_batch("DROP TABLE go_context_selections")
+        })
+        .unwrap();
         assert!(unattributed(go) > 0);
     }
 
@@ -2392,7 +2429,6 @@ mod tests {
                     token: scope.token(),
                     index: &go,
                     imports: &go,
-                    type_aliases: &go,
                     workspace_paths: &go.workspace_path_index(),
                     package_clauses: &go,
                     source_facts: &go,
@@ -2519,6 +2555,18 @@ mod tests {
         let go = GoAnalyzer::new(project.project_dyn());
         let main = project.file("main.go");
         let target = project.file("pkg/target.go");
+        let metadata_answers = |reads: &brokk_bifrost_analysis::analyzer::ReadLedger| {
+            reads
+                .keys()
+                .into_iter()
+                .filter_map(|key| {
+                    brokk_bifrost_analysis::analyzer::read_ledger::workspace_metadata_read_path(
+                        &key,
+                    )
+                    .map(|(_, path)| path.to_string())
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
         for _ in 0..2 {
             let (_, reads) = capture_query_reads(&go, || {
                 let units = go.imported_code_units_of(&main);
@@ -2526,13 +2574,34 @@ mod tests {
                 go.referencing_files_of(&target)
             });
             assert_eq!(reads.unattributed_reads(), 0);
-            assert!(reads.keys().iter().any(|key| matches!(key, ReadKey::File { rel_path, .. } if rel_path.as_ref() == "go.mod")), "{:?}", reads.keys());
-            assert!(reads.keys().iter().any(|key| matches!(key, ReadKey::PathAbsent { rel_path, .. } if rel_path.as_ref() == "pkg/go.mod")), "{:?}", reads.keys());
+            let files = metadata_answers(&reads);
+            assert!(files.contains("go.mod"), "{:?}", reads.keys());
+            assert!(files.contains("pkg/go.mod"), "{:?}", reads.keys());
+            // The identity walk names the build authority. The project-read
+            // channel separately names the same read through the analyzer's
+            // own view with the file's workspace language, which is no
+            // language for a manifest; the delegate-language key would mean
+            // the walk fell back to an untagged receipt.
+            assert!(
+                reads.keys().iter().all(|key| !matches!(
+                    key,
+                    ReadKey::File { language, rel_path, .. }
+                        | ReadKey::PathAbsent { language, rel_path, .. }
+                        if *language == Language::Go
+                            && matches!(rel_path.as_ref(), "go.mod" | "pkg/go.mod")
+                )),
+                "manifest probes carry the build authority: {:?}",
+                reads.keys()
+            );
         }
         // A retained source-fact hit also uses the identity-input hook.
         for _ in 0..2 {
             let (_, reads) = capture_query_reads(&go, || go.declarations(&target));
-            assert!(reads.keys().iter().any(|key| matches!(key, ReadKey::PathAbsent { rel_path, .. } if rel_path.as_ref() == "pkg/go.mod")));
+            assert!(
+                metadata_answers(&reads).contains("pkg/go.mod"),
+                "{:?}",
+                reads.keys()
+            );
         }
     }
 }

@@ -29,8 +29,6 @@ pub(crate) mod tests {
 
     use brokk_bifrost_analysis::analyzer::semantic::leases::SemanticArtifactLeaseError;
 
-    use brokk_bifrost_analysis::analyzer::semantic::leases::SemanticArtifactLeaseScope;
-
     use brokk_bifrost_analysis::analyzer::semantic::leases::SemanticArtifactLeaseSet;
 
     use brokk_bifrost_analysis::analyzer::semantic::leases::retained_artifact_bytes;
@@ -394,7 +392,7 @@ pub(crate) mod tests {
                 Ok(true)
             );
             SemanticArtifactLeaseCharge {
-                scope: Arc::new(SemanticArtifactLeaseScope),
+                scope: SemanticArtifactLeaseSet::new(usize::MAX).scope,
                 expected_generation: 0,
                 additions,
             }

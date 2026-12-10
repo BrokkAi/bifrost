@@ -11,17 +11,16 @@ use crate::analyzer::semantic::{ContentIdentity, StableDigest};
 use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
 use brokk_bifrost_analysis::analyzer::read_ledger::reason as derivation_reason;
 use brokk_bifrost_analysis::analyzer::structural::failure_handlers::{
-    HandlerBodyShape, HandlerBodyState, HandlerIdentityProof, NativeFailureBranch,
-    ScalaCatchBodyShape, cpp_catch_body_shape, java_catch_body_shape, js_ts_catch_body_shape,
-    kotlin_catch_body_shape, php_catch_body_shape, python_except_body_shape,
-    ruby_rescue_body_shape, scala_catch_body_shapes,
+    FailureSelection, HandlerBodyShape, HandlerBodyState, HandlerIdentityProof,
+    NativeFailureBranch, ScalaCatchBodyShape, cpp_catch_body_shape, java_catch_body_shape,
+    js_ts_catch_body_shape, kotlin_catch_body_shape, php_catch_body_shape,
+    python_except_body_shape, ruby_rescue_body_shape, scala_catch_body_shapes,
 };
 use brokk_bifrost_analysis::analyzer::workspace_authority::{CaptureScopedMemo, memo_attribution};
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 
-use brokk_bifrost_rust_analysis::analyzer::{
-    RustFailureIdentities, rust_failure_handler_body_shapes, rust_failure_handler_identities,
-};
+use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+use brokk_bifrost_analysis::analyzer::i_analyzer::RustFailureIdentities;
 
 const MAX_HANDLER_SOURCE_BYTES: usize = 1024 * 1024;
 
@@ -73,12 +72,37 @@ impl FailureHandlerStateValue {
     }
 }
 
+#[derive(Clone, Copy)]
+struct HandlerFacts {
+    selection: &'static str,
+    try_has_else: &'static str,
+}
+
+impl HandlerFacts {
+    fn uninspected(language: Language) -> Self {
+        Self {
+            selection: if matches!(language, Language::Rust | Language::Go) {
+                "unknown"
+            } else {
+                "not_applicable"
+            },
+            try_has_else: if matches!(language, Language::Python | Language::Ruby) {
+                "unknown"
+            } else {
+                "not_applicable"
+            },
+        }
+    }
+}
+
 struct ExpansionSpec {
+    handler_facts: HandlerFacts,
     anchor: Range,
     catch_ast_id: String,
     body: Option<Range>,
     verdict: &'static str,
     reason: Option<&'static str>,
+    cause: Option<DerivationExecutionCause>,
     csharp_facts: Option<brokk_bifrost_analysis::analyzer::i_analyzer::CatchFacts>,
 }
 
@@ -103,52 +127,62 @@ pub(super) fn supports_language(language: Language) -> bool {
     )
 }
 
-fn make_value(
-    seed: &SeedMatch,
-    anchor: Range,
-    catch_ast_id: String,
-    body: Option<Range>,
-    verdict: &'static str,
-    reason: Option<&'static str>,
-    csharp_facts: Option<&brokk_bifrost_analysis::analyzer::i_analyzer::CatchFacts>,
-) -> FailureHandlerStateValue {
+fn make_value(seed: &SeedMatch, spec: &ExpansionSpec) -> FailureHandlerStateValue {
     let is_throw = seed.facts.node(seed.fact_match.node).kind == NormalizedKind::Throw;
     let id = format!(
-        "failure_handler_state:{}:{catch_ast_id}",
-        rel_path_string(&seed.file)
+        "failure_handler_state:{}:{}",
+        rel_path_string(&seed.file),
+        spec.catch_ast_id
     );
     // An identity gap cannot affect the nonempty verdict. Keep its inexact
     // handler proof, but do not publish it as an unfinished body search.
-    let incomplete =
-        reason.is_some() && !(verdict == "nonempty" && reason == HandlerIdentityProof::Open.gap());
+    let incomplete = spec.reason.is_some()
+        && !(spec.verdict == "nonempty" && spec.reason == HandlerIdentityProof::Open.gap());
     FailureHandlerStateValue {
         row: CodeQueryFailureHandlerState {
+            selection: spec.handler_facts.selection,
+            try_has_else: spec.handler_facts.try_has_else,
             id,
             path: rel_path_string(&seed.file),
             language: seed.language.config_label(),
-            range: super::render::public_range(&seed.facts, anchor),
+            range: super::render::public_range(&seed.facts, spec.anchor),
             catch_ast_id: if is_throw {
                 String::new()
             } else {
-                catch_ast_id
+                spec.catch_ast_id.clone()
             },
-            body_range: body.map(|body| super::render::public_range(&seed.facts, body)),
-            verdict,
-            proof: if reason.is_some() { "unknown" } else { "exact" },
+            body_range: spec
+                .body
+                .map(|body| super::render::public_range(&seed.facts, body)),
+            verdict: spec.verdict,
+            proof: if spec.reason.is_some() {
+                "unknown"
+            } else {
+                "exact"
+            },
             coverage: if incomplete {
                 "incomplete"
             } else {
                 "exhaustive"
             },
-            reason,
-            caught_type: csharp_facts.and_then(|facts| facts.caught_type.clone()),
-            caught_type_relation: csharp_facts.map(|facts| facts.caught_type_relation.label()),
-            has_filter: csharp_facts.map(|facts| facts.has_filter),
-            rethrow_kind: csharp_facts.map(|facts| facts.rethrow.label()),
+            reason: spec.reason,
+            caught_type: spec
+                .csharp_facts
+                .as_ref()
+                .and_then(|facts| facts.caught_type.clone()),
+            caught_type_relation: spec
+                .csharp_facts
+                .as_ref()
+                .map(|facts| facts.caught_type_relation.label()),
+            has_filter: spec.csharp_facts.as_ref().map(|facts| facts.has_filter),
+            rethrow_kind: spec
+                .csharp_facts
+                .as_ref()
+                .map(|facts| facts.rethrow.label()),
             throw_relation: (seed.language == Language::CSharp && is_throw).then_some("unknown"),
         },
         file: seed.file.clone(),
-        anchor,
+        anchor: spec.anchor,
     }
 }
 
@@ -161,6 +195,31 @@ fn expansion(
     reason: Option<&'static str>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
+    expansion_with_facts(
+        analyzer,
+        cache,
+        seed,
+        body,
+        verdict,
+        reason,
+        HandlerFacts::uninspected(seed.language),
+        None,
+        diagnostics,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expansion_with_facts(
+    analyzer: &dyn IAnalyzer,
+    cache: &mut FailureHandlerStateCache,
+    seed: &SeedMatch,
+    body: Option<Range>,
+    verdict: &'static str,
+    reason: Option<&'static str>,
+    handler_facts: HandlerFacts,
+    cause: Option<DerivationExecutionCause>,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+) -> Vec<PipelineExpansion> {
     let anchor = seed.facts.node(seed.fact_match.node).range;
     let catch_ast_id = crate::analyzer::structural::occurrence_rows::ast_id(
         seed.facts.source_identity(),
@@ -171,31 +230,20 @@ fn expansion(
         cache,
         seed,
         ExpansionSpec {
+            handler_facts,
             anchor,
             catch_ast_id,
             body,
             verdict,
             reason,
+            cause,
             csharp_facts: None,
         },
         diagnostics,
     )
 }
 
-pub(super) fn is_syntax_local_catch_language(language: Language) -> bool {
-    matches!(
-        language,
-        Language::Java
-            | Language::JavaScript
-            | Language::TypeScript
-            | Language::Python
-            | Language::Php
-            | Language::Cpp
-            | Language::Kotlin
-            | Language::Scala
-            | Language::Ruby
-    )
-}
+pub(super) use brokk_bifrost_rql_api::structural::search::is_syntax_local_catch_language;
 
 fn expansion_at(
     analyzer: &dyn IAnalyzer,
@@ -204,15 +252,7 @@ fn expansion_at(
     spec: ExpansionSpec,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
-    let value = make_value(
-        seed,
-        spec.anchor,
-        spec.catch_ast_id,
-        spec.body,
-        spec.verdict,
-        spec.reason,
-        spec.csharp_facts.as_ref(),
-    );
+    let value = make_value(seed, &spec);
     if value.row.coverage == "incomplete"
         && let Some(reason) = spec.reason
         && cache
@@ -220,7 +260,32 @@ fn expansion_at(
             .reported
             .insert((value.file.clone(), value.row.id.clone(), reason))
     {
-        let cause = DerivationExecutionCause::from_reason(reason);
+        let cause = spec
+            .cause
+            .or_else(|| DerivationExecutionCause::from_reason(reason));
+        if cause.is_none() && is_syntax_local_catch_language(seed.language) {
+            GapCapture::record_gap_site(
+                CodeQueryDiagnosticCode::FailureHandlerDerivationIncomplete,
+                WorkspaceRelativePath::try_from_path(value.file.rel_path())
+                    .ok()
+                    .and_then(|path| {
+                        GapSite::site(
+                            path,
+                            None,
+                            &format!("Failure handler is incomplete: {reason}"),
+                        )
+                    }),
+            );
+        }
+        // Only syntax-local handlers with content gaps are confined to the
+        // handler's file; cross-file and execution causes remain unknown.
+        let _proof =
+            (cause.is_none() && is_syntax_local_catch_language(seed.language)).then(|| {
+                GapCapture::local_diagnostic_proof(
+                    CodeQueryDiagnosticCode::FailureHandlerDerivationIncomplete,
+                    WorkspaceRelativePath::try_from_path(value.file.rel_path()).ok(),
+                )
+            });
         diagnostics.push(super::QueryExecutionState::diagnostic(
             analyzer,
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
@@ -232,6 +297,7 @@ fn expansion_at(
                 ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
+                undecided_call_sites: Default::default(),
                 call_relation_facts: None,
                 uses_omissions: Vec::new(),
                 incompleteness: brokk_bifrost_rql::Incompleteness::Content,
@@ -241,9 +307,10 @@ fn expansion_at(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
                 language: seed.language.config_label(),
-                message: format!(
+                message: brokk_bifrost_core::bounded_prose!(
                     "failure handler {} in {} is incomplete: {reason}",
-                    value.row.catch_ast_id, value.row.path
+                    value.row.catch_ast_id,
+                    value.row.path
                 ),
                 exhausted_roots: Vec::new(),
                 withheld_rows_path: if cause.is_none()
@@ -382,14 +449,25 @@ pub(super) fn failure_handler_state_expansions(
             }
             syntax.clone_prepared()
         }
-        StructuralSyntaxLimitedOutcome::Exceeded { .. } => {
-            return expansion(
+        outcome @ (StructuralSyntaxLimitedOutcome::Exceeded { .. }
+        | StructuralSyntaxLimitedOutcome::Stopped(_)) => {
+            return expansion_with_facts(
                 analyzer,
                 cache,
                 seed,
                 None,
                 "unknown",
-                Some(derivation_reason::SOURCE_LIMIT),
+                Some(
+                    outcome
+                        .stop_reason()
+                        .unwrap_or(derivation_reason::SOURCE_LIMIT),
+                ),
+                HandlerFacts::uninspected(seed.language),
+                Some(
+                    outcome
+                        .stop_cause()
+                        .unwrap_or(DerivationExecutionCause::Budget),
+                ),
                 diagnostics,
             );
         }
@@ -486,16 +564,20 @@ pub(super) fn failure_handler_state_expansions(
         // Without an owner, body state is unknown while ownership proof stays exact.
         let mut value = make_value(
             seed,
-            handler_seed,
-            throw_ast_id,
-            body,
-            if owner.is_some() {
-                "nonempty"
-            } else {
-                "unknown"
+            &ExpansionSpec {
+                handler_facts: HandlerFacts::uninspected(seed.language),
+                anchor: handler_seed,
+                catch_ast_id: throw_ast_id,
+                body,
+                verdict: if owner.is_some() {
+                    "nonempty"
+                } else {
+                    "unknown"
+                },
+                reason: None,
+                cause: None,
+                csharp_facts: None,
             },
-            None,
-            None,
         );
         value.row.throw_relation = Some(relation.label());
         value.row.catch_ast_id = catch_ast_id;
@@ -542,12 +624,31 @@ pub(super) fn failure_handler_state_expansions(
                 .read_mut(&memo_attribution(analyzer), |rust_identities| {
                     let identities =
                         rust_identities.entry(seed.file.clone()).or_insert_with(|| {
-                            let identities =
-                                rust_failure_handler_identities(workspace, &seed.file, &syntax);
+                            let identities = analyzer
+                                .rust_failure_identities(workspace, &seed.file, &syntax)
+                                .unwrap_or_else(|| {
+                                    analyzer.mark_execution_dependent();
+                                    analyzer.record_query_incomplete(
+                                        QueryReadIncomplete::SemanticEvidenceUnavailable(
+                                            "Rust failure provider unavailable".into(),
+                                        ),
+                                    );
+                                    Default::default()
+                                });
                             reuse.join_in(identities.reuse_verdict());
                             identities
                         });
-                    rust_failure_handler_body_shapes(identities, &syntax, handler_seed)
+                    analyzer
+                        .rust_failure_shapes(&seed.file, identities, &syntax, handler_seed)
+                        .unwrap_or_else(|| {
+                            analyzer.mark_execution_dependent();
+                            analyzer.record_query_incomplete(
+                                QueryReadIncomplete::SemanticEvidenceUnavailable(
+                                    "Rust failure provider unavailable".into(),
+                                ),
+                            );
+                            Default::default()
+                        })
                 })
         };
         let callable_ast_id = crate::analyzer::structural::occurrence_rows::ast_id(
@@ -576,11 +677,20 @@ pub(super) fn failure_handler_state_expansions(
                 cache,
                 seed,
                 ExpansionSpec {
+                    handler_facts: HandlerFacts {
+                        selection: match branch.selection {
+                            FailureSelection::Narrowed => "narrowed",
+                            FailureSelection::Other => "other",
+                            FailureSelection::Unknown => "unknown",
+                        },
+                        try_has_else: "not_applicable",
+                    },
                     anchor: branch.handler,
                     catch_ast_id,
                     body: branch.shape.body,
                     verdict,
                     reason,
+                    cause: None,
                     csharp_facts: None,
                 },
                 diagnostics,
@@ -628,11 +738,13 @@ pub(super) fn failure_handler_state_expansions(
                 cache,
                 seed,
                 ExpansionSpec {
+                    handler_facts: HandlerFacts::uninspected(seed.language),
                     anchor: handler,
                     catch_ast_id,
                     body: shape.body,
                     verdict,
                     reason,
+                    cause: None,
                     csharp_facts: None,
                 },
                 diagnostics,
@@ -679,49 +791,78 @@ pub(super) fn failure_handler_state_expansions(
             cache,
             seed,
             ExpansionSpec {
+                handler_facts: HandlerFacts::uninspected(seed.language),
                 anchor,
                 catch_ast_id,
                 body: facts.body.body,
                 verdict,
                 reason,
+                cause: None,
                 csharp_facts: Some(facts),
             },
             diagnostics,
         );
     }
     let shape = classify.expect("catch language has a classifier")(&syntax, handler_seed);
-    match shape.state {
-        HandlerBodyState::Open(gap) => {
-            let reason = handler_gap_label(analyzer, &mut cache.reuse, gap);
-            expansion(
-                analyzer,
-                cache,
-                seed,
-                shape.body,
-                "unknown",
-                Some(reason),
-                diagnostics,
-            )
-        }
-        HandlerBodyState::Nonempty => expansion(
-            analyzer,
-            cache,
-            seed,
-            shape.body,
-            "nonempty",
-            None,
-            diagnostics,
+    let (verdict, reason) = match shape.state {
+        HandlerBodyState::Open(gap) => (
+            "unknown",
+            Some(handler_gap_label(analyzer, &mut cache.reuse, gap)),
         ),
-        HandlerBodyState::Empty => expansion(
-            analyzer,
-            cache,
-            seed,
-            shape.body,
-            "empty",
-            None,
-            diagnostics,
-        ),
+        HandlerBodyState::Nonempty => ("nonempty", None),
+        HandlerBodyState::Empty => ("empty", None),
+    };
+    let mut handler_facts = HandlerFacts::uninspected(seed.language);
+    if matches!(seed.language, Language::Python | Language::Ruby) {
+        handler_facts.try_has_else = match try_has_else(&syntax, handler_seed, seed.language) {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        };
     }
+    expansion_with_facts(
+        analyzer,
+        cache,
+        seed,
+        shape.body,
+        verdict,
+        reason,
+        handler_facts,
+        None,
+        diagnostics,
+    )
+}
+
+fn try_has_else(syntax: &PreparedSyntaxTree, range: Range, language: Language) -> Option<bool> {
+    let node = syntax
+        .tree()
+        .root_node()
+        .named_descendant_for_byte_range(range.start_byte, range.end_byte)?;
+    if node.start_byte() != range.start_byte
+        || node.end_byte() != range.end_byte
+        || node.has_error()
+    {
+        return None;
+    }
+    let parent = node.parent()?;
+    let (handler, owner, else_kind) = match language {
+        Language::Python => ("except_clause", &["try_statement"][..], "else_clause"),
+        Language::Ruby => ("rescue", &["begin", "body_statement"][..], "else"),
+        _ => return None,
+    };
+    if node.kind() != handler
+        || !owner.contains(&parent.kind())
+        || parent.has_error()
+        || brokk_bifrost_analysis::analyzer::structural::failure_handlers::has_error_ancestor(node)
+    {
+        return None;
+    }
+    let mut cursor = parent.walk();
+    Some(
+        parent
+            .named_children(&mut cursor)
+            .any(|child| child.kind() == else_kind),
+    )
 }
 
 pub(super) fn detailed_key(value: &FailureHandlerStateValue) -> DetailedCodeQueryKey {

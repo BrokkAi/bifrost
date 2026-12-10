@@ -372,6 +372,38 @@ impl<K: Eq + Hash> ContextRegistrationMemo<K> {
     }
 }
 
+impl SelectedResolutionOperation<'_, '_> {
+    /// Admit a language-prepared provider context: validate it against this
+    /// request's exact mounts, then publish it through the request blueprint
+    /// memo. The language charges its own provider-ledger delta in `register`;
+    /// cancellation at either boundary publishes nothing.
+    pub(super) fn publish_provider_context(
+        &self,
+        context: SelectedResolutionContextSet,
+        cancellation: &CancellationToken,
+        session: &ResolutionSession,
+        register: impl FnOnce(&SelectedFactOperationBlueprint) -> Result<ContextRegistrationOutcome>,
+    ) -> Result<Option<SelectedFactOperationBlueprint>> {
+        let SelectedResolutionContextValidationOutcome::Ready(context) = context
+            .validate_exact_mounts_in_session(
+                self.mount_table().mount_count(),
+                &selected_mount_lookup(self.mount_table()),
+                cancellation,
+                session,
+            )?
+        else {
+            return Ok(None);
+        };
+        self.ready.publish_prepared_context(
+            context,
+            cancellation,
+            session,
+            Some(&self.jvm_context_blueprints),
+            register,
+        )
+    }
+}
+
 #[cfg(test)]
 mod completion_tests {
     use super::*;

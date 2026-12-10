@@ -30,6 +30,7 @@
 //! Ordinary evaluation never calls this module, and nothing it builds outlives
 //! the question it answers.
 
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -43,14 +44,15 @@ use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
 use brokk_bifrost_analysis::analyzer::semantic::{
     ProgramPointHandle, SemanticLocator, WorkspaceIcfgProvider, WorkspaceRelativePath,
 };
-use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
 use brokk_bifrost_analysis::analyzer::store::cache_budget::RetainedHeap;
-use brokk_bifrost_flow::dataflow::{SemanticInputStatus, SolverTermination, SummaryWitness};
-use brokk_bifrost_flow::taint::{
+use brokk_bifrost_flow_api::dataflow::budget::SolverTermination;
+use brokk_bifrost_flow_api::dataflow::input::SemanticInputStatus;
+use brokk_bifrost_flow_api::dataflow::witness::SummaryWitness;
+use brokk_bifrost_flow_lib::taint::{
     ProductionTaintAnalysisResult, TaintAnalysisPlan, TaintBatch, TaintFindingReport,
 };
-use brokk_bifrost_flow::value_flow::{ValueFlowEventKind, ValueFlowIncompleteCause};
-use brokk_bifrost_rql::structural::CodeQueryCompletion;
+use brokk_bifrost_flow_lib::value_flow::{ValueFlowEventKind, ValueFlowIncompleteCause};
+use brokk_bifrost_rql_api::structural::results::CodeQueryCompletion;
 
 use super::{
     BatchMerge, BoundEndpoint, BoundStoreEnd, CompiledTaintEndpoint, CompiledTaintPolicyPlan,
@@ -113,6 +115,8 @@ pub(crate) enum CandidateBinding {
 pub(crate) enum CandidateBoundaryKind {
     /// A selector or a semantic discovery query did not finish exhaustively.
     DiscoveryIncomplete,
+    /// The selected pair lies in distinct disconnected fallback regions.
+    DisconnectedFallback,
     /// A selector row named no single call site or formal, so it bound nothing.
     RefusedSite,
     /// An analysis region outgrew its discovery budget and was skipped.
@@ -149,6 +153,7 @@ impl CandidateBoundaryKind {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::DiscoveryIncomplete => "discovery_incomplete",
+            Self::DisconnectedFallback => "disconnected_fallback",
             Self::RefusedSite => "refused_site",
             Self::RegionBudget => "region_budget",
             Self::UnresolvedCall => "unresolved_call",
@@ -251,7 +256,11 @@ impl CandidatePass {
             solve.store_crossings = Vec::new();
         }
     }
-    pub(crate) fn collective_kill_dependence(&self, relaxed: &Self) -> Result<(), &'static str> {
+    pub(crate) fn collective_kill_dependence(
+        &self,
+        relaxed: &Self,
+        receipt_budget: &std::cell::Cell<bool>,
+    ) -> Result<(), &'static str> {
         if !self.selection_gaps.is_empty() || !relaxed.selection_gaps.is_empty() {
             return Err("the authored or counterfactual selector coverage is incomplete");
         }
@@ -266,7 +275,7 @@ impl CandidatePass {
         if strict.kills.is_empty() {
             return Err("the authored candidate has no bound declared kill set");
         }
-        strict.collective_kill_dependence(loose)
+        strict.collective_kill_dependence(loose, receipt_budget)
     }
 
     fn stopped(boundary: CandidateBoundary) -> Self {
@@ -330,9 +339,13 @@ impl CandidateSolve {
     /// Complete strict absence and a corresponding relaxed meeting establish
     /// dependence on the collective bound kill set, independently of display
     /// path retention. No result's IDs or admission are used in the other run.
-    fn collective_kill_dependence(&self, relaxed: &Self) -> Result<(), &'static str> {
+    fn collective_kill_dependence(
+        &self,
+        relaxed: &Self,
+        receipt_budget: &std::cell::Cell<bool>,
+    ) -> Result<(), &'static str> {
         if matches!(&self.inputs, CandidateInputs::Composed { .. }) {
-            return self.composed_kill_dependence(relaxed);
+            return self.composed_kill_dependence(relaxed, receipt_budget);
         }
         let CandidateInputs::Native {
             analyses: strict,
@@ -462,7 +475,11 @@ impl CandidateSolve {
         Ok(())
     }
 
-    fn composed_kill_dependence(&self, relaxed: &Self) -> Result<(), &'static str> {
+    fn composed_kill_dependence(
+        &self,
+        relaxed: &Self,
+        receipt_budget: &std::cell::Cell<bool>,
+    ) -> Result<(), &'static str> {
         let (
             CandidateInputs::Composed {
                 batches,
@@ -525,10 +542,19 @@ impl CandidateSolve {
             let (Some(inputs), Some(other_inputs)) = (&strict.inputs, &loose.inputs) else {
                 return Err("an actual composed execution did not retain its input domain");
             };
-            if !inputs.shared.has_same_nonkill_inputs(&other_inputs.shared)
+            if !inputs
+                .shared
+                .has_same_nonkill_inputs_by(&other_inputs.shared, |left, right| {
+                    inputs.provider.compare_head_receipts(
+                        left,
+                        &other_inputs.provider,
+                        right,
+                        receipt_budget,
+                    )
+                })
                 || !inputs
                     .provider
-                    .has_same_nonkill_inputs(&other_inputs.provider)
+                    .has_same_nonkill_inputs_with(&other_inputs.provider, receipt_budget)
                 || !inputs
                     .discovery
                     .has_same_inputs(&other_inputs.discovery, root)
@@ -824,10 +850,12 @@ impl Resolution {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_flow_candidate(
     policy: &LoadedPolicy,
-    flow_state: impl Into<brokk_bifrost_rql::SemanticFlowResources> + Clone,
+    flow_state: impl Into<
+        brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
+    > + Clone,
     spec: &ResolvedTaintPolicySpec,
     workspace: &WorkspaceAnalyzer,
-    active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: SemanticModelInput,
     cancellation: Option<&CancellationToken>,
     budget: &PolicyBudget,
     candidate: &FlowExplanationCandidate,
@@ -843,14 +871,14 @@ pub(crate) fn solve_flow_candidate(
     let compilation = TaintPolicyCompiler::new(
         workspace,
         &flow_state,
-        active_semantic_model_snapshot
-            .as_ref()
+        semantic_model_input
+            .snapshot()
             .map(|snapshot| Arc::clone(snapshot.active_models())),
         budget.query_limits(),
         budget.max_selector_results(),
         cancellation,
     )
-    .with_active_semantic_model_snapshot(active_semantic_model_snapshot.clone())
+    .with_semantic_model_input(semantic_model_input.clone())
     .with_candidate_probe(&mut probe)
     .compile(policy, spec, None);
     let compilation_elapsed = compilation_started.elapsed();
@@ -916,6 +944,7 @@ pub(crate) fn solve_flow_candidate(
             incomplete_selectors,
             authored_selector_summary,
             skipped_region_roots,
+            ..
         }) => {
             let gaps = selection_gaps(&refusals, &incomplete_selectors, skipped_region_roots);
             let (origin_key, origin_sites, observation_key, observation_sites) =
@@ -944,7 +973,7 @@ pub(crate) fn solve_flow_candidate(
                 spec,
                 &flow_state,
                 workspace,
-                active_semantic_model_snapshot,
+                semantic_model_input,
                 cancellation,
                 budget,
                 (origin_key, origin_sites),
@@ -976,9 +1005,11 @@ fn invalid_plan(message: String) -> CandidateBoundary {
 fn solve_candidate_regions(
     policy: &LoadedPolicy,
     spec: &ResolvedTaintPolicySpec,
-    flow_state: impl Into<brokk_bifrost_rql::SemanticFlowResources> + Clone,
+    flow_state: impl Into<
+        brokk_bifrost_rql_api::structural::search::flow_resources::SemanticFlowResources,
+    > + Clone,
     workspace: &WorkspaceAnalyzer,
-    active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+    semantic_model_input: SemanticModelInput,
     cancellation: &CancellationToken,
     budget: &PolicyBudget,
     (origin_key, origin_sites): (SiteKey, Vec<CandidateSite>),
@@ -986,7 +1017,7 @@ fn solve_candidate_regions(
     roots: Vec<CompiledTaintPolicyPlan>,
     selection_answer: super::StableDigest,
     payload: crate::projection::TaintProjectionPayload,
-    selection_gaps: Vec<CandidateBoundary>,
+    mut selection_gaps: Vec<CandidateBoundary>,
     compilation_elapsed: std::time::Duration,
     mut input_retention: Option<&mut RetainedHeap>,
 ) -> Result<CandidatePass, String> {
@@ -998,13 +1029,14 @@ fn solve_candidate_regions(
         matches!(root.engine, super::TaintEngine::Icfg { .. }) && !root.store_reads.is_empty()
     });
     let policy_id = policy.definition().metadata.id.clone();
-    let icfg_provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot(
-        workspace,
-        active_semantic_model_snapshot.clone(),
-    );
+    let icfg_provider =
+        WorkspaceIcfgProvider::with_semantic_model_input(workspace, semantic_model_input.clone());
     let mut metadata = HashMap::new();
     let mut plans = Vec::new();
     let mut kills = Vec::new();
+    let mut fallback_origin = false;
+    let mut fallback_observation = false;
+    let mut fallback_joint = false;
     // Policy-wide, as an ordinary run states it, so a candidate pass reports
     // the same scope for the same gap.
     let sink_files = policy_sink_files(&roots);
@@ -1014,14 +1046,20 @@ fn solve_candidate_regions(
                 .iter()
                 .any(|endpoint| SiteKey::of(endpoint.event.site()) == *key)
         };
+        let binds_origin = binds(&root.sources, &origin_key);
+        let binds_observation = binds(&root.sinks, &observation_key);
+        if root.disconnected_fallback {
+            fallback_origin |= binds_origin;
+            fallback_observation |= binds_observation;
+        }
         let composed_store_root =
             matches!(root.engine, super::TaintEngine::Composition) && !root.store_reads.is_empty();
         if (!store_channel_search || matches!(root.engine, super::TaintEngine::Composition))
-            && ((!binds(&root.sources, &origin_key) && !composed_store_root)
-                || !binds(&root.sinks, &observation_key))
+            && ((!binds_origin && !composed_store_root) || !binds_observation)
         {
             continue;
         }
+        fallback_joint |= root.disconnected_fallback && binds_origin && binds_observation;
         for kill in root.kills.iter() {
             kills.push(CandidateKill {
                 site: CandidateSite {
@@ -1034,6 +1072,10 @@ fn solve_candidate_regions(
         metadata.insert(
             root.internal_policy_id,
             PreparedTaintPlan {
+                disconnected_fallback: root.disconnected_fallback,
+                fallback_isolation_certified: root.fallback_isolation_certified,
+                selector_gap_affects_region: root.selector_gap_affects_region,
+                kill_selector_gap_affects_region: root.kill_selector_gap_affects_region,
                 selected_entry_scope: root.selected_entry_scope,
                 selection_answer,
                 policy_id: policy_id.clone(),
@@ -1042,11 +1084,13 @@ fn solve_candidate_regions(
                 admitted_pattern_sites: root.admitted_pattern_sites,
                 admission_stopped_sites: root.admission_stopped_sites,
                 entry_points: root.entry_points,
+                execution_roots: root.execution_roots,
                 sinks: root.sinks,
                 store_writes: root.store_writes,
                 store_reads: root.store_reads,
                 call_resolution_evidence: root.call_resolution_evidence,
                 sanitizer_declines: root.sanitizer_declines,
+                stale_summary_calls: root.stale_summary_calls,
                 external_models: root.external_models,
                 secondary: root.secondary,
                 model_receipts: root.model_receipts,
@@ -1058,6 +1102,16 @@ fn solve_candidate_regions(
         plans.push((root.engine, root.plan));
     }
     let candidate_regions = plans.len();
+    // Store searches can keep both separate plans. The fallback marker, not
+    // whether any plan was kept, determines whether their pair is covered.
+    if fallback_origin && fallback_observation && !fallback_joint {
+        selection_gaps.push(CandidateBoundary::new(
+            CandidateBoundaryKind::DisconnectedFallback,
+            vec![PolicyIncompleteReason::PartialDiscovery],
+            None,
+            "source and sink lie in disconnected fallback regions; call-path coverage is incomplete".to_owned(),
+        ));
+    }
     if plans.is_empty() {
         return Ok(CandidatePass {
             origin: CandidateBinding::Bound(origin_sites),
@@ -1187,7 +1241,7 @@ fn solve_candidate_regions(
             &mut retained_analyses,
             &mut retained_output_rows,
             batch_planning_elapsed,
-            active_semantic_model_snapshot.clone(),
+            semantic_model_input.clone(),
             &icfg_provider,
             &store_write_evidence,
             &composition_memo,
@@ -1520,12 +1574,14 @@ fn read_candidate_reaches(
     report: &TaintFindingReport,
     origin_key: &SiteKey,
     observation_key: &SiteKey,
-    store_crossings: &[brokk_bifrost_flow::taint::compose::ComposedStoreCrossing],
+    store_crossings: &[brokk_bifrost_flow_lib::taint::compose::ComposedStoreCrossing],
     store_batch: Option<(&super::TaintBatch, &[StoreReadSeed])>,
     origin_sites: &[CandidateSite],
     boundaries: &mut Vec<CandidateBoundary>,
     witnesses: &mut Vec<Arc<SummaryWitness>>,
-    matched_store_crossings: &mut Vec<brokk_bifrost_flow::taint::compose::ComposedStoreCrossing>,
+    matched_store_crossings: &mut Vec<
+        brokk_bifrost_flow_lib::taint::compose::ComposedStoreCrossing,
+    >,
     matched_seed_crossings: &mut Vec<(Arc<SummaryWitness>, Option<usize>, StoreCrossingProvenance)>,
 ) -> Result<bool, String> {
     let mut reached = false;
@@ -1713,7 +1769,8 @@ fn selection_gaps(
                 format_args!("selector rows bound no single site: {incomplete_refusals:?}"),
                 format_args!("selector rows bound no single site"),
                 incomplete_refusals.iter(),
-            ),
+            )
+            .into_string(),
         ));
     }
     if skipped_region_roots > 0 {
@@ -1747,6 +1804,10 @@ fn compile_boundary(error: &TaintPolicyCompileError) -> CandidateBoundary {
         TaintPolicyCompileError::QueryIncomplete { completion, .. } => (
             CandidateBoundaryKind::DiscoveryIncomplete,
             absence_reasons(completion),
+        ),
+        TaintPolicyCompileError::SemanticOperational(error) => (
+            if error.execution_cause() == Some(brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Budget) { CandidateBoundaryKind::AnalysisBudget } else { CandidateBoundaryKind::SemanticUnavailable },
+            vec![PolicyIncompleteReason::PartialDiscovery],
         ),
         // Untranslated retained identities are a content limitation.
         TaintPolicyCompileError::CandidateLocatorRefusal(_)
@@ -1826,9 +1887,13 @@ fn solve_boundary(
         (ValueFlowIncompleteCause::CallResolution { .. }, _) => {
             CandidateBoundaryKind::UnresolvedCall
         }
+        (ValueFlowIncompleteCause::OutputWritebackUnproven { .. }, _) => {
+            CandidateBoundaryKind::OpenCoverage
+        }
         (
             ValueFlowIncompleteCause::CallBinding { .. }
-            | ValueFlowIncompleteCause::CallBindingCoverage { .. },
+            | ValueFlowIncompleteCause::CallBindingCoverage { .. }
+            | ValueFlowIncompleteCause::CallBindingPort { .. },
             _,
         ) => CandidateBoundaryKind::CallBinding,
         (
@@ -1868,7 +1933,8 @@ fn solve_boundary(
              applicable complete external model",
         ),
         ValueFlowIncompleteCause::CallBinding { call, .. }
-        | ValueFlowIncompleteCause::CallBindingCoverage { call, .. } => (
+        | ValueFlowIncompleteCause::CallBindingCoverage { call, .. }
+        | ValueFlowIncompleteCause::CallBindingPort { call, .. } => (
             call_site_locator(call),
             "; this exact call binding is not completely covered by executable code or an \
              applicable complete external model",

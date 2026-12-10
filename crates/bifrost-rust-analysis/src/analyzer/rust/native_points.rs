@@ -3,6 +3,9 @@
 //! Source authority, canonical binding identity, and typed completion are
 //! established inside the selected operation before public result projection.
 
+use brokk_bifrost_analysis::analyzer::native_points::NativePointOpen;
+use brokk_bifrost_analysis::analyzer::operation::RustSelectedOperation;
+use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause as StopCause;
 use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelNamespace;
 
 use crate::analyzer::rust::RustAnalyzer;
@@ -14,28 +17,26 @@ use brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery;
 
 use brokk_bifrost_analysis::analyzer::lexical_definitions::LexicalDefinition;
 
-use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::FactResolutionAnswer;
+use brokk_bifrost_resolution::resolution::fact_resolution::FactResolutionAnswer;
 
-use brokk_bifrost_analysis::analyzer::resolution::batch::ResolutionBatchMetrics;
+use brokk_bifrost_resolution::resolution::batch::ResolutionBatchMetrics;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionSlotValue;
+use brokk_bifrost_resolution::resolution::model::ResolutionSlotValue;
 
-use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
+use brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator;
 
-use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
+use brokk_bifrost_resolution::resolution::model::SemanticId;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation;
-
 #[cfg(test)]
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
+use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
@@ -95,6 +96,7 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
 };
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisWork;
 use brokk_bifrost_core::path_utils::rel_path_string;
+use brokk_bifrost_core::sorted_json::key_sorted_json;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -103,32 +105,102 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[path = "native_points/tests.rs"]
 mod tests;
 
+/// Classifies each completion reason before a Rust consumer applies its own
+/// boundary or surface policy. A surface is content only when its semantic is
+/// in the caller's certified set; unknown evidence remains open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RustIncompleteReasonClass {
+    ExternalBoundary(crate::analyzer::structural::BoundaryStatus),
+    ContentSurface,
+    Other,
+}
+
+pub(crate) fn classify_rust_incomplete_reason(
+    reason: &crate::analyzer::resolution::ResolutionIncompleteReason,
+    std_derive_surfaces: &[SemanticId],
+) -> RustIncompleteReasonClass {
+    use crate::analyzer::resolution::ResolutionIncompleteReason as Reason;
+    use crate::analyzer::structural::BoundaryStatus;
+
+    match reason {
+        Reason::OpenBoundary { status, .. } => match status {
+            BoundaryStatus::ExternalDeclaredUnindexed | BoundaryStatus::ExternalUnknown => {
+                RustIncompleteReasonClass::ExternalBoundary(*status)
+            }
+            BoundaryStatus::WorkspaceLocal | BoundaryStatus::ExternalIndexed => {
+                RustIncompleteReasonClass::Other
+            }
+        },
+        Reason::UnsupportedSemantic(semantic) if std_derive_surfaces.contains(semantic) => {
+            RustIncompleteReasonClass::ContentSurface
+        }
+        Reason::Cancelled
+        | Reason::CyclicExpansion(_)
+        | Reason::CyclicPrefixDependency(_)
+        | Reason::ProviderPublicationChanged(_)
+        | Reason::InconsistentPrecedence(_)
+        | Reason::UnsupportedSemantic(_)
+        | Reason::RustUnownedReverseCaller(_)
+        | Reason::ReceiverBudgetExhausted(_)
+        | Reason::TimeBudgetExceeded(_)
+        | Reason::UnmountedFile { .. }
+        | Reason::ReceiverSubclassObligation(_)
+        | Reason::Unclassified(_)
+        | Reason::OverlayFrontierUnknown(_)
+        | Reason::InactiveCfgTarget(_)
+        | Reason::StoredGap { .. } => RustIncompleteReasonClass::Other,
+    }
+}
+
 /// Query-only native result and the call proof derived during its selection.
-pub(crate) type RustDefinitionLookup = (BoundedResolution<DefinitionLookupOutcome>, CallEvidence);
+pub(crate) type RustBoundaryCoordinates =
+    Vec<Vec<brokk_bifrost_resolution::operation::rust::SelectedRustBoundaryImport>>;
+pub(crate) type RustDefinitionLookup = (
+    BoundedResolution<DefinitionLookupOutcome>,
+    CallEvidence,
+    Option<RustBoundaryCoordinates>,
+);
 
 /// Operation-scoped key for Rust modeled-member import memos.
-/// Bound to one selected inventory fingerprint, active scope, staged read epoch,
-/// and caller file path, and dropped with the owning factory.
+/// Bound to one open selected operation via its pure in-memory
+/// [`OperationLocalMemoStamp`] plus project generation, analyzer input epoch,
+/// active model set hash, and caller file path, and dropped with the owning
+/// factory. Zero SQLite statements are needed to build or compare this key, so
+/// repeated calls on the same unchanged operation hit in memory without running
+/// SQLite freshness PRAGMAs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ModeledOperationFileKey {
-    pub(crate) inventory_fingerprint: [u8; 32],
-    pub(crate) scope_identity: [u8; 32],
-    pub(crate) staged_read_epoch: (u64, u64),
+    pub(crate) stamp:
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::OperationLocalMemoStamp,
+    pub(crate) project_analysis_generation: u64,
+    pub(crate) analyzer_input_epoch: u64,
+    pub(crate) active_model_set_hash: String,
     pub(crate) rel_path: String,
 }
 
 impl ModeledOperationFileKey {
     pub(crate) fn from_operation(
-        operation: &SelectedResolutionOperation<'_, '_>,
+        operation: &dyn RustSelectedOperation<'_>,
+        project_analysis_generation: u64,
+        analyzer_input_epoch: u64,
+        active_model_set_hash: &str,
         rel_path: &str,
-    ) -> Self {
-        let inventory = &operation.ready().inventory;
-        Self {
-            inventory_fingerprint: inventory.fingerprint(),
-            scope_identity: inventory.scope_identity(),
-            staged_read_epoch: inventory.staged_read_epoch(),
+    ) -> Option<Self> {
+        let stamp = operation.operation_local_memo_stamp(project_analysis_generation)?;
+        Some(Self {
+            stamp,
+            project_analysis_generation,
+            analyzer_input_epoch,
+            active_model_set_hash: active_model_set_hash.to_owned(),
             rel_path: rel_path.to_owned(),
-        }
+        })
+    }
+
+    pub(crate) fn retained_heap_bytes(&self) -> usize {
+        brokk_bifrost_core::allocation_size::allocation_size(self.active_model_set_hash.capacity())
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                self.rel_path.capacity(),
+            ))
     }
 }
 
@@ -149,11 +221,315 @@ pub(crate) struct CachedVisibleImportResolutions {
     pub(crate) receipt: brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
 }
 
+/// Request-scoped key for Rust modeled-member file imports & prelude when the
+/// selected operation has clean single-caller macro/workspace TEMP state
+/// (`request_memo_caller_macro_stage_state(caller).is_some()`).
+/// `main_data_version` is connection-local (`PRAGMA main.data_version`), so it
+/// is scoped to `(store_identity, reader_serial)` so two distinct pooled SQLite
+/// readers can never collide across a mid-request publication write.
+/// `operation_analysis_generation`, `project_analysis_generation`, and
+/// `overlay_oids_digest` cover configuration/overlay edits (such as
+/// `Cargo.toml`) even when no parsed Rust mount changed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RequestModeledFileKey {
+    pub(crate) inventory_fingerprint: [u8; 32],
+    pub(crate) routing_digest: [u8; 32],
+    pub(crate) overlay_oids_digest: [u8; 32],
+    pub(crate) scope_identity: [u8; 32],
+    pub(crate) store_identity: usize,
+    pub(crate) reader_serial: u64,
+    pub(crate) main_data_version: i64,
+    pub(crate) analyzer_input_epoch: u64,
+    pub(crate) operation_analysis_generation: u64,
+    pub(crate) project_analysis_generation: u64,
+    pub(crate) canonical_caller_path: String,
+    pub(crate) source_oid: [u8; 20],
+    pub(crate) active_model_set_hash: String,
+    pub(crate) caller_macro_staged: bool,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RequestModeledFileKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                self.canonical_caller_path.capacity(),
+            ))
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                self.active_model_set_hash.capacity(),
+            ))
+    }
+}
+
+/// Request-scoped key for batched visible-import resolutions when the selected
+/// operation has clean single-caller macro/workspace TEMP state
+/// (`request_memo_caller_macro_stage_state(caller).is_some()`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RequestVisibleImportsKey {
+    pub(crate) file: RequestModeledFileKey,
+    pub(crate) visible_indices: Vec<usize>,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RequestVisibleImportsKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                self.file.canonical_caller_path.capacity(),
+            ))
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                self.file.active_model_set_hash.capacity(),
+            ))
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                self.visible_indices.capacity() * std::mem::size_of::<usize>(),
+            ))
+    }
+}
+
+fn retained_import_info_bytes(import: &brokk_bifrost_core::analyzer::model::ImportInfo) -> usize {
+    use brokk_bifrost_core::allocation_size::allocation_size;
+    let mut bytes = allocation_size(import.raw_snippet.capacity());
+    if let Some(id) = &import.identifier {
+        bytes = bytes.saturating_add(allocation_size(id.capacity()));
+    }
+    if let Some(alias) = &import.alias {
+        bytes = bytes.saturating_add(allocation_size(alias.capacity()));
+    }
+    if let Some(path) = &import.path {
+        bytes = bytes.saturating_add(allocation_size(
+            path.segments.capacity() * std::mem::size_of::<String>(),
+        ));
+        for seg in &path.segments {
+            bytes = bytes.saturating_add(allocation_size(seg.capacity()));
+        }
+        bytes = bytes.saturating_add(allocation_size(
+            path.lexical_prefixes.capacity() * std::mem::size_of::<String>(),
+        ));
+        for prefix in &path.lexical_prefixes {
+            bytes = bytes.saturating_add(allocation_size(prefix.capacity()));
+        }
+        bytes = bytes.saturating_add(allocation_size(
+            path.lexical_scopes.capacity()
+                * std::mem::size_of::<brokk_bifrost_core::analyzer::model::StructuredImportScope>(),
+        ));
+    }
+    bytes
+}
+
+fn retained_file_prelude_and_imports_heap_bytes(
+    prelude: &(String, String),
+    imports: &[brokk_bifrost_core::analyzer::model::ImportInfo],
+    imports_capacity: usize,
+    receipt: &brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
+) -> usize {
+    use brokk_bifrost_core::allocation_size::allocation_size;
+    let mut bytes = allocation_size(prelude.0.capacity())
+        .saturating_add(allocation_size(prelude.1.capacity()))
+        .saturating_add(allocation_size(
+            imports_capacity
+                * std::mem::size_of::<brokk_bifrost_core::analyzer::model::ImportInfo>(),
+        ));
+    for import in imports {
+        bytes = bytes.saturating_add(retained_import_info_bytes(import));
+    }
+    bytes.saturating_add(receipt.retained_bytes())
+}
+
+fn retained_visible_import_resolutions_heap_bytes(
+    entries: &[CachedVisibleImportEntry],
+    entries_capacity: usize,
+    receipt: &brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
+) -> usize {
+    use brokk_bifrost_core::allocation_size::allocation_size;
+    let mut bytes =
+        allocation_size(entries_capacity * std::mem::size_of::<CachedVisibleImportEntry>());
+    for entry in entries {
+        bytes = bytes.saturating_add(entry.import_outcome.retained_heap_bytes());
+        if let Some((root_name, root_outcome)) = &entry.root_outcome {
+            bytes = bytes
+                .saturating_add(allocation_size(root_name.capacity()))
+                .saturating_add(root_outcome.retained_heap_bytes());
+        }
+    }
+    bytes.saturating_add(receipt.retained_bytes())
+}
+
+impl CachedFilePreludeAndImports {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        allocation_size(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
+            .saturating_add(allocation_size(
+                std::mem::size_of::<Vec<brokk_bifrost_core::analyzer::model::ImportInfo>>()
+                    + 2 * std::mem::size_of::<usize>(),
+            ))
+            .saturating_add(retained_file_prelude_and_imports_heap_bytes(
+                &self.prelude,
+                &self.imports,
+                self.imports.capacity(),
+                &self.receipt,
+            ))
+    }
+}
+
+impl CachedVisibleImportResolutions {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        allocation_size(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
+            .saturating_add(retained_visible_import_resolutions_heap_bytes(
+                &self.entries,
+                self.entries.capacity(),
+                &self.receipt,
+            ))
+    }
+}
+
+/// Request-retained file prelude & imports stored directly (no `Arc` escape
+/// hatches) inside a sealed `ReplayingRegion`.
+pub(crate) struct RetainedFilePreludeAndImports {
+    pub(crate) prelude: (String, String),
+    pub(crate) imports: Vec<brokk_bifrost_core::analyzer::model::ImportInfo>,
+    pub(crate) receipt: brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
+}
+
+pub(crate) struct RetainedSelectedImports {
+    pub(crate) imports: Vec<brokk_bifrost_core::analyzer::model::ImportInfo>,
+    pub(crate) receipt: brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(crate) struct RequestSelectedImportsKey {
+    pub(crate) inventory_fingerprint: [u8; 32],
+    pub(crate) routing_digest: [u8; 32],
+    pub(crate) overlay_oids_digest: [u8; 32],
+    pub(crate) scope_identity: [u8; 32],
+    pub(crate) store_identity: usize,
+    pub(crate) reader_serial: u64,
+    pub(crate) main_data_version: i64,
+    pub(crate) analyzer_input_epoch: u64,
+    pub(crate) operation_analysis_generation: u64,
+    pub(crate) project_analysis_generation: u64,
+    pub(crate) canonical_caller_path: String,
+    pub(crate) active_model_set_hash: String,
+    pub(crate) caller_macro_staged: bool,
+    pub(crate) non_derive_content_epoch: u64,
+    pub(crate) read_snapshot_epochs: (u64, u64),
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RequestSelectedImportsKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                self.canonical_caller_path.capacity(),
+            ))
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                self.active_model_set_hash.capacity(),
+            ))
+    }
+}
+
+impl brokk_bifrost_core::domain_memo::ReplayEntry for RetainedSelectedImports {}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RetainedSelectedImports {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(retained_file_prelude_and_imports_heap_bytes(
+            &(String::new(), String::new()),
+            &self.imports,
+            self.imports.capacity(),
+            &self.receipt,
+        ))
+    }
+}
+
+impl brokk_bifrost_core::domain_memo::ReplayEntry for RetainedFilePreludeAndImports {}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RetainedFilePreludeAndImports {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(retained_file_prelude_and_imports_heap_bytes(
+            &self.prelude,
+            &self.imports,
+            self.imports.capacity(),
+            &self.receipt,
+        ))
+    }
+}
+
+/// Request-retained visible-import outcomes stored directly (no `Arc` escape
+/// hatches) inside a sealed `ReplayingRegion`.
+pub(crate) struct RetainedVisibleImportResolutions {
+    pub(crate) entries: Vec<CachedVisibleImportEntry>,
+    pub(crate) receipt: brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
+}
+
+impl brokk_bifrost_core::domain_memo::ReplayEntry for RetainedVisibleImportResolutions {}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RetainedVisibleImportResolutions {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(retained_visible_import_resolutions_heap_bytes(
+            &self.entries,
+            self.entries.capacity(),
+            &self.receipt,
+        ))
+    }
+}
+
+brokk_bifrost_core::domain_memo_set! {
+    /// Request-scoped memo reusing Rust modeled-member file-import and batched
+    /// visible-import resolutions across short-lived `RustDefinitionOperationFactory`
+    /// instances within one active query domain. Charged to `RetentionBudget` and
+    /// retired wholesale with the request.
+    pub(crate) struct ModeledImportScopeRequestMemo {
+        pub(crate) selected_imports: brokk_bifrost_core::domain_memo::ReplayingRegion<
+            RequestSelectedImportsKey,
+            RetainedSelectedImports,
+        >,
+        pub(crate) selected_import_hits: brokk_bifrost_core::domain_memo::Counter<std::sync::atomic::AtomicUsize>,
+        pub(crate) file_imports: brokk_bifrost_core::domain_memo::ReplayingRegion<
+            RequestModeledFileKey,
+            RetainedFilePreludeAndImports,
+        >,
+        pub(crate) visible_imports: brokk_bifrost_core::domain_memo::ReplayingRegion<
+            RequestVisibleImportsKey,
+            RetainedVisibleImportResolutions,
+        >,
+        pub(crate) file_import_hits: brokk_bifrost_core::domain_memo::Counter<std::sync::atomic::AtomicUsize>,
+        pub(crate) file_import_misses: brokk_bifrost_core::domain_memo::Counter<std::sync::atomic::AtomicUsize>,
+        pub(crate) visible_import_hits: brokk_bifrost_core::domain_memo::Counter<std::sync::atomic::AtomicUsize>,
+        pub(crate) visible_import_misses: brokk_bifrost_core::domain_memo::Counter<std::sync::atomic::AtomicUsize>,
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum FactoryFileImportsEntry {
+    Factory {
+        entry: Arc<CachedFilePreludeAndImports>,
+        _entry_charge: Option<Arc<brokk_bifrost_core::retention_budget::AllocationCharge>>,
+    },
+    Request {
+        retained: brokk_bifrost_core::retention_budget::Retained<RetainedFilePreludeAndImports>,
+        main_data_version: i64,
+        read_snapshot_epochs: (u64, u64),
+        _entry_charge: Arc<brokk_bifrost_core::retention_budget::AllocationCharge>,
+    },
+}
+
+#[derive(Clone)]
+pub(crate) enum FactoryVisibleImportsEntry {
+    Factory {
+        entry: Arc<CachedVisibleImportResolutions>,
+        _entry_charge: Option<Arc<brokk_bifrost_core::retention_budget::AllocationCharge>>,
+    },
+    Request {
+        retained: brokk_bifrost_core::retention_budget::Retained<RetainedVisibleImportResolutions>,
+        prep_receipt: Option<Arc<brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt>>,
+        main_data_version: i64,
+        read_snapshot_epochs: (u64, u64),
+        _entry_charge: Arc<brokk_bifrost_core::retention_budget::AllocationCharge>,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct ModeledImportScopeMemo {
-    pub(crate) file_imports: HashMap<ModeledOperationFileKey, Arc<CachedFilePreludeAndImports>>,
+    pub(crate) file_imports: HashMap<ModeledOperationFileKey, FactoryFileImportsEntry>,
     pub(crate) visible_import_resolutions:
-        HashMap<(ModeledOperationFileKey, Vec<usize>), Arc<CachedVisibleImportResolutions>>,
+        HashMap<(ModeledOperationFileKey, Vec<usize>), FactoryVisibleImportsEntry>,
     #[cfg(test)]
     pub(crate) visible_import_hits: usize,
     #[cfg(test)]
@@ -161,18 +537,164 @@ pub(crate) struct ModeledImportScopeMemo {
 }
 
 impl ModeledImportScopeMemo {
-    pub(crate) fn get_visible_import_resolutions(
+    fn allocation_charge_arc_bytes() -> usize {
+        brokk_bifrost_core::allocation_size::allocation_size(
+            std::mem::size_of::<brokk_bifrost_core::retention_budget::AllocationCharge>()
+                + 2 * std::mem::size_of::<usize>(),
+        )
+    }
+
+    pub(crate) fn insert_factory_file_imports(
         &mut self,
-        key: &(ModeledOperationFileKey, Vec<usize>),
-    ) -> Option<Arc<CachedVisibleImportResolutions>> {
-        let hit = self.visible_import_resolutions.get(key).cloned();
+        budget: Option<&brokk_bifrost_core::retention_budget::RetentionBudget>,
+        key: ModeledOperationFileKey,
+        entry: Arc<CachedFilePreludeAndImports>,
+    ) {
+        let _ = self.file_imports.remove(&key);
+        let entry_charge = match budget {
+            Some(budget) => {
+                let bytes =
+                    std::mem::size_of::<(ModeledOperationFileKey, FactoryFileImportsEntry)>()
+                        .saturating_add(key.retained_heap_bytes())
+                        .saturating_add(entry.retained_bytes())
+                        .saturating_add(Self::allocation_charge_arc_bytes());
+                let charge =
+                    brokk_bifrost_core::retention_budget::AllocationCharge::acquire(budget, bytes);
+                if !charge.is_charged() {
+                    return;
+                }
+                Some(Arc::new(charge))
+            }
+            None => None,
+        };
+        self.file_imports.insert(
+            key,
+            FactoryFileImportsEntry::Factory {
+                entry,
+                _entry_charge: entry_charge,
+            },
+        );
+    }
+
+    pub(crate) fn insert_factory_visible_imports(
+        &mut self,
+        budget: Option<&brokk_bifrost_core::retention_budget::RetentionBudget>,
+        key: (ModeledOperationFileKey, Vec<usize>),
+        entry: Arc<CachedVisibleImportResolutions>,
+    ) {
+        let _ = self.visible_import_resolutions.remove(&key);
+        let entry_charge = match budget {
+            Some(budget) => {
+                let bytes = std::mem::size_of::<(
+                    (ModeledOperationFileKey, Vec<usize>),
+                    FactoryVisibleImportsEntry,
+                )>()
+                .saturating_add(key.0.retained_heap_bytes())
+                .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                    key.1.capacity() * std::mem::size_of::<usize>(),
+                ))
+                .saturating_add(entry.retained_bytes())
+                .saturating_add(Self::allocation_charge_arc_bytes());
+                let charge =
+                    brokk_bifrost_core::retention_budget::AllocationCharge::acquire(budget, bytes);
+                if !charge.is_charged() {
+                    return;
+                }
+                Some(Arc::new(charge))
+            }
+            None => None,
+        };
+        self.visible_import_resolutions.insert(
+            key,
+            FactoryVisibleImportsEntry::Factory {
+                entry,
+                _entry_charge: entry_charge,
+            },
+        );
+    }
+
+    pub(crate) fn insert_promoted_file_imports(
+        &mut self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        key: ModeledOperationFileKey,
+        retained: brokk_bifrost_core::retention_budget::Retained<RetainedFilePreludeAndImports>,
+        main_data_version: i64,
+        read_snapshot_epochs: (u64, u64),
+    ) {
+        let _ = self.file_imports.remove(&key);
+        let bytes = std::mem::size_of::<(ModeledOperationFileKey, FactoryFileImportsEntry)>()
+            .saturating_add(key.retained_heap_bytes())
+            .saturating_add(Self::allocation_charge_arc_bytes());
+        let charge = brokk_bifrost_core::retention_budget::AllocationCharge::acquire(budget, bytes);
+        if !charge.is_charged() {
+            return;
+        }
+        self.file_imports.insert(
+            key,
+            FactoryFileImportsEntry::Request {
+                retained,
+                main_data_version,
+                read_snapshot_epochs,
+                _entry_charge: Arc::new(charge),
+            },
+        );
+    }
+
+    pub(crate) fn insert_promoted_visible_imports(
+        &mut self,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        key: (ModeledOperationFileKey, Vec<usize>),
+        retained: brokk_bifrost_core::retention_budget::Retained<RetainedVisibleImportResolutions>,
+        prep_receipt: Option<Arc<brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt>>,
+        main_data_version: i64,
+        read_snapshot_epochs: (u64, u64),
+    ) {
+        let _ = self.visible_import_resolutions.remove(&key);
+        let prep_bytes = prep_receipt.as_ref().map_or(0, |receipt| {
+            brokk_bifrost_core::allocation_size::allocation_size(
+                std::mem::size_of::<brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt>(
+                ) + 2 * std::mem::size_of::<usize>(),
+            )
+            .saturating_add(receipt.retained_bytes())
+        });
+        let bytes = std::mem::size_of::<(
+            (ModeledOperationFileKey, Vec<usize>),
+            FactoryVisibleImportsEntry,
+        )>()
+        .saturating_add(key.0.retained_heap_bytes())
+        .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+            key.1.capacity() * std::mem::size_of::<usize>(),
+        ))
+        .saturating_add(prep_bytes)
+        .saturating_add(Self::allocation_charge_arc_bytes());
+        let charge = brokk_bifrost_core::retention_budget::AllocationCharge::acquire(budget, bytes);
+        if !charge.is_charged() {
+            return;
+        }
+        self.visible_import_resolutions.insert(
+            key,
+            FactoryVisibleImportsEntry::Request {
+                retained,
+                prep_receipt,
+                main_data_version,
+                read_snapshot_epochs,
+                _entry_charge: Arc::new(charge),
+            },
+        );
+    }
+
+    pub(crate) fn note_visible_import_hit(&mut self) {
         #[cfg(test)]
-        if hit.is_some() {
+        {
             self.visible_import_hits += 1;
-        } else {
+        }
+    }
+
+    pub(crate) fn note_visible_import_miss(&mut self) {
+        #[cfg(test)]
+        {
             self.visible_import_misses += 1;
         }
-        hit
     }
 }
 
@@ -185,6 +707,320 @@ type CachedReceiverFactsEntry = (
 struct RustFactoryOperationCaches {
     receiver_facts: Mutex<HashMap<PathBuf, CachedReceiverFactsEntry>>,
     modeled_import_scope_memo: Mutex<ModeledImportScopeMemo>,
+}
+
+/// This producer runs only after the selected evaluator has yielded. Source
+/// identity is certified by the selected operation before this call.
+struct RustSelectedCallContextProducer<'a> {
+    analyzer: &'a dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+}
+
+/// The per-reference derivation returns only source-proved structural facts.
+#[derive(Clone, Debug)]
+pub(super) struct RustCallContextValue(
+    brokk_bifrost_resolution::resolution::selected_type_reads::SelectedLanguageCallContext,
+);
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RustCallContextValue {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_resolution::resolution::selected_type_reads::{
+            SelectedContextFact, SelectedLanguageCallContext,
+        };
+        let mut bytes = std::mem::size_of::<Self>();
+        if let SelectedLanguageCallContext::Rust(context) = &self.0 {
+            bytes += std::mem::size_of_val(context.as_ref());
+            if let SelectedContextFact::Known(name) = &context.method_name {
+                bytes += name.capacity();
+            }
+            if let SelectedContextFact::Known(args) = &context.argument_types {
+                bytes += args.capacity()
+                    * std::mem::size_of::<
+                        SelectedContextFact<
+                            brokk_bifrost_semantic_model::analyzer::semantic_model::TypeRef,
+                        >,
+                    >();
+            }
+        }
+        bytes
+    }
+}
+
+pub(super) struct RustCallContextDerivation;
+#[cfg(test)]
+thread_local! {
+    static CANCEL_CALL_CONTEXT_EXTRACTION_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static UNAVAILABLE_CALL_CONTEXT_SYNTAX_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+impl brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKind
+    for RustCallContextDerivation
+{
+    type Key = (String, String);
+    type Output = RustCallContextValue;
+    const ID: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId =
+        brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId(
+            "derivation:rust_call_context:v1",
+        );
+    const QUESTION_SHAPE:
+        brokk_bifrost_semantic::analyzer::semantic::read_ledger::PersistedDerivationFamily =
+        brokk_bifrost_semantic::analyzer::semantic::read_ledger::PersistedDerivationFamily::new(
+            Self::ID,
+            true,
+            false,
+            true,
+            true,
+        );
+    const STRATUM: u16 = 0;
+    const VERIFY: brokk_bifrost_semantic::analyzer::semantic::derivation::Verification =
+        brokk_bifrost_semantic::analyzer::semantic::derivation::Verification::BaseInputs;
+    const CHILDREN: &'static [(
+        brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
+        u16,
+    )] = &[];
+    fn question(
+        key: &Self::Key,
+    ) -> brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationQuestion {
+        brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationQuestion {
+            language: Some(brokk_bifrost_core::analyzer::model::Language::Rust),
+            subject: None,
+            rel_path: Some(key.0.clone().into()),
+            name: Some(key.1.clone().into()),
+        }
+    }
+    fn key_from_question(
+        q: &brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationQuestion,
+    ) -> Option<Self::Key> {
+        if q.language != Some(brokk_bifrost_core::analyzer::model::Language::Rust)
+            || q.subject.is_some()
+        {
+            return None;
+        }
+        Some((q.rel_path.as_deref()?.into(), q.name.as_deref()?.into()))
+    }
+    fn compute<
+        R: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationRevision,
+        A: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationAuthority,
+    >(
+        &self,
+        _: &mut brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationFrame<'_, R, A>,
+        key: &Self::Key,
+    ) -> brokk_bifrost_semantic::analyzer::semantic::derivation::Computed<Self::Output> {
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::{Computed, UnavailableCause};
+        let Ok((start, end, oid)) = serde_json::from_str::<(usize, usize, String)>(&key.1) else {
+            return Computed::Unavailable(UnavailableCause::ValidationFailed);
+        };
+        brokk_bifrost_analysis::analyzer::derivation_host::with_current_analyzer(|analyzer| {
+            let Some(rust) = resolve_analyzer::<RustAnalyzer>(analyzer) else {
+                return Computed::Unavailable(UnavailableCause::ValidationFailed);
+            };
+            let file = brokk_bifrost_core::analyzer::model::ProjectFile::new(
+                analyzer.project().root(),
+                &key.0,
+            );
+            let cancellation = analyzer.active_query_cancellation().unwrap_or_default();
+            if cancellation.is_cancelled() {
+                return Computed::Unavailable(UnavailableCause::Cancelled);
+            }
+            brokk_bifrost_analysis::analyzer::i_analyzer::record_position_read(analyzer, &file);
+            let Ok(oid) = git2::Oid::from_str(&oid) else {
+                return Computed::Unavailable(UnavailableCause::ValidationFailed);
+            };
+            match extract_rust_call_context(analyzer, rust, &file, oid, start, end, &cancellation) {
+                Ok(None) => Computed::Unavailable(UnavailableCause::ValidationFailed),
+                Ok(Some(inspected)) => {
+                    publish_inspected_rust_call_context(inspected, &cancellation)
+                }
+                Err(error) => {
+                    Computed::Unavailable(UnavailableCause::Failed(error.to_string().into()))
+                }
+            }
+        })
+    }
+    fn output_projection(
+        value: &Self::Output,
+        hash: &mut brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher,
+    ) {
+        hash.value(format!("{:?}", value.0).as_bytes());
+    }
+}
+
+// Constructed only after acquiring syntax whose bytes match the certified OID.
+// Retention is permitted only through the publication gate below.
+struct InspectedRustCallContext {
+    _syntax: Arc<brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree>,
+    context: brokk_bifrost_resolution::resolution::selected_type_reads::SelectedLanguageCallContext,
+}
+
+fn publish_inspected_rust_call_context(
+    inspected: InspectedRustCallContext,
+    cancellation: &CancellationToken,
+) -> brokk_bifrost_semantic::analyzer::semantic::derivation::Computed<RustCallContextValue> {
+    use brokk_bifrost_semantic::analyzer::semantic::derivation::{
+        Computed, ReuseValidity, UnavailableCause,
+    };
+    if cancellation.is_cancelled() {
+        return Computed::Unavailable(UnavailableCause::Cancelled);
+    }
+    Computed::Available {
+        value: RustCallContextValue(inspected.context),
+        complete: true,
+        validity: ReuseValidity::Reusable,
+        reuse: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::Content,
+    }
+}
+
+fn extract_rust_call_context(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+    rust: &RustAnalyzer,
+    file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+    expected_oid: git2::Oid,
+    start: usize,
+    end: usize,
+    cancellation: &CancellationToken,
+) -> brokk_bifrost_analysis::analyzer::store::Result<Option<InspectedRustCallContext>> {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_core::analyzer::query_token::QueryScope;
+    if cancellation.is_cancelled() {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    if CANCEL_CALL_CONTEXT_EXTRACTION_ONCE.with(|flag| flag.replace(false)) {
+        cancellation.cancel();
+    }
+    if cancellation.is_cancelled() {
+        return Ok(None);
+    }
+    let scope = AnalyzerQueryScope::new(analyzer);
+    #[cfg(test)]
+    let prepared = if UNAVAILABLE_CALL_CONTEXT_SYNTAX_ONCE.with(|flag| flag.replace(false)) {
+        None
+    } else {
+        rust.prepared_syntax(scope.token(), file)
+    };
+    #[cfg(not(test))]
+    let prepared = rust.prepared_syntax(scope.token(), file);
+    let Some(prepared) = prepared else {
+        return Ok(None);
+    };
+    if prepared.source_oid() != expected_oid {
+        return Ok(None);
+    }
+    let context = inspect_certified_rust_call_syntax(&prepared, start, end);
+    Ok(Some(InspectedRustCallContext {
+        _syntax: prepared,
+        context,
+    }))
+}
+
+fn inspect_certified_rust_call_syntax(
+    prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    start: usize,
+    end: usize,
+) -> brokk_bifrost_resolution::resolution::selected_type_reads::SelectedLanguageCallContext {
+    use brokk_bifrost_resolution::resolution::selected_type_reads::{
+        RustModelCallContext, RustModelCallForm, SelectedContextFact as Fact,
+        SelectedLanguageCallContext as Context,
+    };
+    let tree = prepared.tree();
+    let source = prepared.source();
+    let Some(mut node) = tree.root_node().named_descendant_for_byte_range(start, end) else {
+        return Context::Unknown;
+    };
+    let (call, function) = loop {
+        if node.kind() == "call_expression"
+            && let Some(function) = node.child_by_field_name("function")
+            && function.start_byte() <= start
+            && end <= function.end_byte()
+        {
+            break (node, function);
+        }
+        let Some(parent) = node.parent() else {
+            return Context::Unknown;
+        };
+        node = parent;
+    };
+    // Tree-sitter propagates ERROR and MISSING descendants through has_error.
+    // A recovered call cannot certify any of its syntax-derived facts.
+    if call.has_error() || call.is_missing() {
+        return Context::Unknown;
+    }
+    let Some((receiver, member)) = brokk_bifrost_rust::structural::rust_method_call_parts(function)
+    else {
+        return Context::Unknown;
+    };
+    if member.start_byte() != start || member.end_byte() != end {
+        return Context::Unknown;
+    }
+    let Some(arguments) = call.child_by_field_name("arguments") else {
+        return Context::Unknown;
+    };
+    let Some(arguments) = brokk_bifrost_rust::structural::rust_call_arguments(arguments) else {
+        return Context::Unknown;
+    };
+    let count = arguments.len();
+    let Ok(arity) = u32::try_from(count) else {
+        return Context::Unknown;
+    };
+    let (positional_arity, argument_types) =
+        (Fact::Known(arity), Fact::Known(vec![Fact::Unknown; count]));
+    let mut inner = receiver;
+    while inner.kind() == "parenthesized_expression" {
+        let mut cursor = inner.walk();
+        let Some(child) = inner
+            .named_children(&mut cursor)
+            .find(brokk_bifrost_rust::structural::rust_non_extra_node)
+        else {
+            return Context::Unknown;
+        };
+        inner = child;
+    }
+    let borrowed = if inner.kind() == "reference_expression" {
+        Fact::Known(!brokk_bifrost_rust::structural::rust_reference_is_raw(
+            inner,
+        ))
+    } else {
+        Fact::Unknown
+    };
+    Context::Rust(Box::new(RustModelCallContext {
+        method_name: Fact::Known(
+            brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+                brokk_bifrost_rust::declarations::rust_node_text(member, source),
+            )
+            .to_owned(),
+        ),
+        positional_arity,
+        form: Fact::Known(RustModelCallForm::Method),
+        written_receiver: Fact::Unknown,
+        receiver_is_borrowed: borrowed,
+        exact_shared_reference: Fact::Unknown,
+        bare_qualifier: Fact::Unknown,
+        explicit_self: Fact::Unknown,
+        named_trait: Fact::Unknown,
+        argument_types,
+    }))
+}
+
+impl brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedLanguageCallContextProducer for RustSelectedCallContextProducer<'_> {
+    fn produce(&self, file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+        source_oid: git2::Oid,
+        site: brokk_bifrost_resolution::resolution::FactReferenceSiteMetadata,
+        inventory: &dyn brokk_bifrost_resolution::inventory::SelectedMountInventory,
+        cancellation: &CancellationToken,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<brokk_bifrost_resolution::resolution::selected_type_reads::SelectedLanguageCallContext>> {
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::{Demanded, UnavailableCause};
+        if cancellation.is_cancelled() { return Ok(None); }
+        let Some(host) = self.analyzer.derivations() else { return Ok(None) };
+        let key = (brokk_bifrost_core::path_utils::workspace_relative_slash_path(file.rel_path()),
+                   serde_json::to_string(&(site.start_byte(), site.end_byte(), source_oid.to_string())).expect("byte range serializes"));
+        let _scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::with_cancellation(self.analyzer, cancellation);
+        let result = host.demand::<RustCallContextDerivation>(self.analyzer, inventory, &key);
+        if cancellation.is_cancelled() { return Ok(None); }
+        Ok(match result {
+            Demanded::Available { value, .. } => Some(value.0.clone()),
+            Demanded::Unavailable(UnavailableCause::ValidationFailed) => None,
+            Demanded::Unavailable(UnavailableCause::Failed(message)) => return Err(brokk_bifrost_analysis::analyzer::store::StoreError::new(message.to_string())),
+            Demanded::Unavailable(UnavailableCause::StoreFailure) => return Err(brokk_bifrost_analysis::analyzer::store::StoreError::new("Rust call context derivation encountered a store failure")),
+            Demanded::Unavailable(_) => None,
+        })
+    }
 }
 
 /// Inputs for selected Rust point operations in one source-definition batch.
@@ -222,20 +1058,11 @@ struct RustDefinitionOverlayInputs {
     content_mounts: Vec<SelectedResolutionContentMountRequest>,
 }
 
-fn diagnostic_json(mut value: serde_json::Value) -> String {
-    value.sort_all_objects();
-    value.to_string()
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum RustDefinitionOperationOpenFailure {
-    Unavailable(String),
-    Stale(String),
-    Cancelled,
-    StoreError(String),
-}
-
 impl<'analyzer> RustDefinitionOperationFactory<'analyzer> {
+    pub(crate) fn rust_analyzer(&self) -> &'analyzer RustAnalyzer {
+        self.rust
+    }
+
     pub(crate) fn new(
         analyzer: &'analyzer dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
         cancellation: &CancellationToken,
@@ -309,19 +1136,24 @@ impl<'analyzer> RustDefinitionOperationFactory<'analyzer> {
         &self.caches.modeled_import_scope_memo
     }
 
-    pub(crate) fn operation_read_frame<'store>(
+    pub(crate) fn retention_budget(
         &self,
-        operation: &SelectedResolutionOperation<'store, '_>,
-    ) -> brokk_bifrost_analysis::analyzer::store::Result<OperationReadFrame<'store>> {
+    ) -> &brokk_bifrost_core::retention_budget::RetentionBudget {
+        self.rust.inner.analyzer_store().retention_budget()
+    }
+
+    pub(crate) fn operation_read_frame<'input>(
+        &self,
+        operation: &dyn RustSelectedOperation<'input>,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<OperationReadFrame<'input>> {
         self.rust.operation_read_frame(operation)
     }
 
     pub(crate) fn open(
         &self,
         cancellation: &CancellationToken,
-    ) -> brokk_bifrost_analysis::analyzer::store::Result<
-        SelectedResolutionOperationOpenOutcome<'analyzer, 'analyzer>,
-    > {
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<SelectedOperationOpenOutcome<'analyzer>>
+    {
         self.open_with_frame(cancellation, None)
     }
 
@@ -334,10 +1166,9 @@ impl<'analyzer> RustDefinitionOperationFactory<'analyzer> {
     pub(crate) fn open_with_frame(
         &self,
         cancellation: &CancellationToken,
-        frame: Option<&brokk_bifrost_analysis::analyzer::store::resolution_operation::RetainedRustOperationFrame>,
-    ) -> brokk_bifrost_analysis::analyzer::store::Result<
-        SelectedResolutionOperationOpenOutcome<'analyzer, 'analyzer>,
-    > {
+        frame: Option<&dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::RetainedRustOperationFrame>,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<SelectedOperationOpenOutcome<'analyzer>>
+    {
         let _perf_open = brokk_bifrost_core::profiling::scope("perf_dispatch::factory_open");
         if self.overlay_inputs.get().is_none() {
             note_rust_definition_overlay_preparation();
@@ -357,13 +1188,13 @@ impl<'analyzer> RustDefinitionOperationFactory<'analyzer> {
                     content_mounts,
                 },
                 SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
-                    return Ok(SelectedResolutionOperationOpenOutcome::Unavailable(reason));
+                    return Ok(SelectedOperationOpenOutcome::Unavailable(reason));
                 }
                 SelectedResolutionOverlayInputsOutcome::Stale(reason) => {
-                    return Ok(SelectedResolutionOperationOpenOutcome::Stale(reason));
+                    return Ok(SelectedOperationOpenOutcome::Stale(reason));
                 }
                 SelectedResolutionOverlayInputsOutcome::Cancelled => {
-                    return Ok(SelectedResolutionOperationOpenOutcome::Cancelled);
+                    return Ok(SelectedOperationOpenOutcome::Cancelled);
                 }
             };
             assert!(
@@ -385,25 +1216,32 @@ impl<'analyzer> RustDefinitionOperationFactory<'analyzer> {
                 &overlay_inputs.masks,
             )
             .with_content_mounts(overlay_inputs.content_mounts.clone())
+            .with_language_call_context(
+                Arc::new(RustSelectedCallContextProducer {
+                    analyzer: self.analyzer,
+                }),
+                Arc::new(brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(self.analyzer)),
+                Arc::new(brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(&self.rust.inner)),
+            )
+            .with_rust_deref_models(brokk_bifrost_analysis::analyzer::store::resolution_operation::RustDerefModelCapability {
+                snapshot: brokk_bifrost_analysis::analyzer::i_analyzer::rust_deref_model_snapshot(self.analyzer),
+                recorder: Arc::new(brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(self.analyzer)),
+            })
             .with_classification_models(
                 brokk_bifrost_analysis::analyzer::i_analyzer::request_classification_models(
                     self.analyzer,
                 ),
             );
         match frame {
-            Some(frame) => frame.open_deferred(store, input, cancellation),
-            None => store.open_selected_resolution_operation(input, cancellation),
+            Some(frame) => frame.open_deferred(store.as_ref(), input, cancellation),
+            None => store.open_selected_operation(input, cancellation),
         }
         .map(|outcome| match outcome {
-            SelectedResolutionOperationOpenOutcome::Ready(operation) => {
-                let operation = *operation;
-                SelectedResolutionOperationOpenOutcome::Ready(Box::new(
-                    if macro_frontier_cache_enabled() {
-                        operation.with_macro_frontier_reads(Box::new(self.analyzer))
-                    } else {
-                        operation
-                    },
-                ))
+            SelectedOperationOpenOutcome::Ready(mut operation) => {
+                if macro_frontier_cache_enabled() {
+                    operation.install_macro_frontier_reads(Box::new(self.analyzer));
+                }
+                SelectedOperationOpenOutcome::Ready(operation)
             }
             other => other,
         })
@@ -411,46 +1249,80 @@ impl<'analyzer> RustDefinitionOperationFactory<'analyzer> {
 
     pub(crate) fn resolve(
         &self,
-        operation: &mut SelectedResolutionOperation<'_, '_>,
+        operation: &mut dyn RustSelectedOperation<'_>,
         query: BoundedReceiverQuery<'_>,
     ) -> BoundedResolution<DefinitionLookupOutcome> {
-        resolve_rust_definition_in_operation(query, operation)
+        let _operation_frame = operation.enter_retained_rust_operation_frame_if_released();
+        let result = resolve_rust_definition_in_operation(query, operation);
+        operation.observe_macro_retention_result(macro_retention_allowed(&result));
+        result
+    }
+
+    /// Resolve native definition facts without the call-evidence projection.
+    pub(crate) fn resolve_definition_only(
+        &self,
+        operation: &mut dyn RustSelectedOperation<'_>,
+        query: BoundedReceiverQuery<'_>,
+    ) -> BoundedResolution<DefinitionLookupOutcome> {
+        let _operation_frame = operation.enter_retained_rust_operation_frame_if_released();
+        let cancellation = query.cancellation.cloned().unwrap_or_default();
+        let result = resolve_rust_definition_with_operation(
+            query,
+            self.rust,
+            operation,
+            &cancellation,
+            &mut DefinitionOnly,
+        );
+        operation.observe_macro_retention_result(macro_retention_allowed(&result));
+        result
     }
 
     pub(crate) fn resolve_with_evidence(
         &self,
-        operation: &mut SelectedResolutionOperation<'_, '_>,
+        operation: &mut dyn RustSelectedOperation<'_>,
         query: BoundedReceiverQuery<'_>,
     ) -> RustDefinitionLookup {
+        let _operation_frame = operation.enter_retained_rust_operation_frame_if_released();
         let mut evidence = CallEvidence::default();
-        let outcome =
-            resolve_rust_definition_in_operation_with_evidence(query, operation, &mut evidence);
+        let mut coordinates = None;
+        let outcome = resolve_rust_definition_in_operation_with_evidence(
+            query,
+            operation,
+            &mut evidence,
+            &mut coordinates,
+        );
         operation.observe_macro_retention_result(macro_retention_allowed(&outcome));
-        (outcome, evidence)
+        (outcome, evidence, coordinates)
     }
 
     pub(crate) fn resolve_many(
         &self,
-        operation: &mut SelectedResolutionOperation<'_, '_>,
+        operation: &mut dyn RustSelectedOperation<'_>,
         queries: &[BoundedReceiverQuery<'_>],
         cancellation: &CancellationToken,
     ) -> Vec<Option<RustDefinitionLookup>> {
+        let _operation_frame = operation.enter_retained_rust_operation_frame_if_released();
         let mut evidence = vec![CallEvidence::default(); queries.len()];
+        let mut coordinates = vec![None; queries.len()];
         let results = resolve_rust_definitions_in_operation(
             self.rust,
             operation,
             queries,
             cancellation,
             &mut evidence,
+            &mut coordinates,
         )
         .into_iter()
         .zip(evidence)
-        .map(|(outcome, evidence)| outcome.map(|outcome| (outcome, evidence)))
+        .zip(coordinates)
+        .map(|((outcome, evidence), coordinates)| {
+            outcome.map(|outcome| (outcome, evidence, coordinates))
+        })
         .collect::<Vec<_>>();
         operation.observe_macro_retention_result(results.iter().all(|result| {
             result
                 .as_ref()
-                .is_some_and(|(outcome, _)| macro_retention_allowed(outcome))
+                .is_some_and(|(outcome, _, _)| macro_retention_allowed(outcome))
         }));
         results
     }
@@ -460,7 +1332,7 @@ impl<'analyzer> RustDefinitionOperationFactory<'analyzer> {
     /// Deduplicates identical reference spans within the batch.
     pub(crate) fn resolve_points_batched(
         &self,
-        operation: &mut SelectedResolutionOperation<'_, '_>,
+        operation: &mut dyn RustSelectedOperation<'_>,
         queries: &[BoundedReceiverQuery<'_>],
         cancellation: &CancellationToken,
     ) -> Vec<BoundedResolution<DefinitionLookupOutcome>> {
@@ -474,80 +1346,83 @@ impl<'analyzer> RustDefinitionOperationFactory<'analyzer> {
     }
 }
 
-impl RustDefinitionOperationOpenFailure {
-    pub(crate) fn from_open_outcome(
-        outcome: brokk_bifrost_analysis::analyzer::store::Result<
-            SelectedResolutionOperationOpenOutcome<'_, '_>,
-        >,
-    ) -> Self {
-        match outcome {
-            Ok(SelectedResolutionOperationOpenOutcome::Unavailable(reason)) => {
-                Self::Unavailable(format!("{reason:?}"))
-            }
-            Ok(SelectedResolutionOperationOpenOutcome::Stale(reason)) => {
-                Self::Stale(format!("{reason:?}"))
-            }
-            Ok(SelectedResolutionOperationOpenOutcome::Cancelled) => Self::Cancelled,
-            Ok(SelectedResolutionOperationOpenOutcome::Ready(_)) => {
-                unreachable!("ready selected Rust operation is not an open failure")
-            }
-            Err(error) => Self::StoreError(error.to_string()),
+// Rust deliberately classifies every store error as native_store_error, even
+// typed stale errors. Do not use NativePointOpen::from_result here.
+fn rust_point_open<T>(
+    result: brokk_bifrost_analysis::analyzer::store::Result<NativePointOpen<T>>,
+) -> NativePointOpen<T> {
+    result.unwrap_or_else(|error| NativePointOpen::Unavailable {
+        kind: "native_store_error",
+        message: error.to_string(),
+    })
+}
+
+pub(crate) fn rust_definition_operation_open_failure(
+    outcome: brokk_bifrost_analysis::analyzer::store::Result<SelectedOperationOpenOutcome<'_>>,
+) -> NativePointOpen<std::convert::Infallible> {
+    rust_point_open(outcome.map(NativePointOpen::from))
+        .map(|_| unreachable!("ready selected Rust operation is not an open failure"))
+}
+
+fn rust_open_failure_cause(kind: &str) -> StopCause {
+    match kind {
+        "native_stale" => StopCause::Snapshot,
+        "native_unavailable" | "native_store_error" => StopCause::Provider,
+        _ => unreachable!("unexpected Rust open failure kind: {kind}"),
+    }
+}
+
+fn rust_point_open_message(kind: &str, message: &str, operation: &str) -> String {
+    match kind {
+        "native_unavailable" => {
+            format!("selected Rust {operation} operation is unavailable: {message}")
         }
+        "native_stale" => format!("selected Rust {operation} operation is stale: {message}"),
+        "native_store_error" => {
+            format!("selected Rust {operation} operation failed to open: {message}")
+        }
+        _ => unreachable!("unexpected Rust open failure kind: {kind}"),
     }
 }
 
 pub(crate) fn resolve_rust_definition_open_failure(
     query: BoundedReceiverQuery<'_>,
-    outcome: brokk_bifrost_analysis::analyzer::store::Result<
-        SelectedResolutionOperationOpenOutcome<'_, '_>,
-    >,
+    outcome: brokk_bifrost_analysis::analyzer::store::Result<SelectedOperationOpenOutcome<'_>>,
 ) -> BoundedResolution<DefinitionLookupOutcome> {
     resolve_rust_definition_open_failure_for_batch(
         query,
-        &RustDefinitionOperationOpenFailure::from_open_outcome(outcome),
+        &rust_definition_operation_open_failure(outcome),
     )
 }
 
 pub(crate) fn resolve_rust_definition_open_failure_for_batch(
     query: BoundedReceiverQuery<'_>,
-    failure: &RustDefinitionOperationOpenFailure,
+    failure: &NativePointOpen<std::convert::Infallible>,
 ) -> BoundedResolution<DefinitionLookupOutcome> {
     match failure {
-        RustDefinitionOperationOpenFailure::Unavailable(reason) => complete_definition(
+        NativePointOpen::Unavailable { kind, message } => unavailable_definition(
+            rust_open_failure_cause(kind),
             query.site,
-            DefinitionLookupStatus::Unavailable,
-            "native_unavailable",
-            format!("selected Rust point operation is unavailable: {reason}"),
+            *kind,
+            rust_point_open_message(kind, message, "point"),
         )
         .into_complete_resolution(),
-        RustDefinitionOperationOpenFailure::Stale(reason) => complete_definition(
-            query.site,
-            DefinitionLookupStatus::Unavailable,
-            "native_stale",
-            format!("selected Rust point operation is stale: {reason}"),
-        )
-        .into_complete_resolution(),
-        RustDefinitionOperationOpenFailure::Cancelled => BoundedResolution::Cancelled {
+        NativePointOpen::Cancelled => BoundedResolution::Cancelled {
             work: ReceiverAnalysisWork::default(),
         },
-        RustDefinitionOperationOpenFailure::StoreError(error) => complete_definition(
-            query.site,
-            DefinitionLookupStatus::Unavailable,
-            "native_store_error",
-            format!("selected Rust point operation failed to open: {error}"),
-        )
-        .into_complete_resolution(),
+        NativePointOpen::Ready(never) => match *never {},
     }
 }
 
 pub(crate) fn resolve_rust_definition_in_operation(
     query: BoundedReceiverQuery<'_>,
-    operation: &mut SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
 ) -> BoundedResolution<DefinitionLookupOutcome> {
     let result = resolve_rust_definition_in_operation_with_evidence(
         query,
         operation,
         &mut CallEvidence::default(),
+        &mut None,
     );
     // Nominal proofs also enter here directly, without a factory observer.
     operation.observe_macro_retention_result(macro_retention_allowed(&result));
@@ -556,20 +1431,28 @@ pub(crate) fn resolve_rust_definition_in_operation(
 
 fn resolve_rust_definition_in_operation_with_evidence(
     query: BoundedReceiverQuery<'_>,
-    operation: &mut SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     evidence: &mut CallEvidence,
+    coordinates: &mut Option<RustBoundaryCoordinates>,
 ) -> BoundedResolution<DefinitionLookupOutcome> {
     let cancellation = query.cancellation.cloned().unwrap_or_default();
     let Some(rust) = resolve_analyzer::<RustAnalyzer>(query.analyzer) else {
-        return complete_definition(
+        return unavailable_definition(
+            StopCause::Provider,
             query.site,
-            DefinitionLookupStatus::Unavailable,
             "rust_analyzer_unavailable",
             "Rust analyzer is unavailable for the selected native point operation",
         )
         .into_complete_resolution();
     };
-    resolve_rust_definition_with_operation(query, rust, operation, &cancellation, evidence)
+    let prover = BatchVariantProver::new(query);
+    resolve_rust_definition_with_operation(
+        query,
+        rust,
+        operation,
+        &cancellation,
+        &mut WithCallEvidence(evidence, coordinates, &prover),
+    )
 }
 
 #[cfg(test)]
@@ -617,6 +1500,46 @@ pub fn resolve_rust_definition_bounded(
     resolve_rust_definition_bounded_with_after_open(query, || {})
 }
 
+pub(crate) fn resolve_rust_definition_only_bounded(
+    query: BoundedReceiverQuery<'_>,
+) -> BoundedResolution<DefinitionLookupOutcome> {
+    let cancellation = query.cancellation.cloned().unwrap_or_default();
+    let Some(rust) = resolve_analyzer::<RustAnalyzer>(query.analyzer) else {
+        return unavailable_definition(
+            StopCause::Provider,
+            query.site,
+            "rust_analyzer_unavailable",
+            "Rust analyzer is unavailable for the selected native point operation",
+        )
+        .into_complete_resolution();
+    };
+    if cancellation.is_cancelled() {
+        return BoundedResolution::Cancelled {
+            work: ReceiverAnalysisWork::default(),
+        };
+    }
+    if !rust.inner.workspace_declaration_identities_authoritative() {
+        return RUST_IDENTITY_AUTHORITY_UNAVAILABLE.definition(query.site);
+    }
+    let Some(factory) = RustDefinitionOperationFactory::new(query.analyzer, &cancellation) else {
+        return if cancellation.is_cancelled() {
+            BoundedResolution::Cancelled {
+                work: ReceiverAnalysisWork::default(),
+            }
+        } else {
+            RUST_IDENTITY_AUTHORITY_UNAVAILABLE.definition(query.site)
+        };
+    };
+    match factory.open(&cancellation) {
+        Ok(SelectedOperationOpenOutcome::Ready(mut operation)) => {
+            factory.resolve_definition_only(&mut *operation, query).map(
+                brokk_bifrost_analysis::analyzer::usages::get_definition::hold_rust_answer_to_its_proof,
+            )
+        }
+        other => resolve_rust_definition_open_failure(query, other),
+    }
+}
+
 /// Variant used by stale/cancellation fixtures to observe the operation after
 /// opening the selected snapshot but before reading the focused reference.
 pub(crate) fn resolve_rust_definition_bounded_with_after_open(
@@ -627,6 +1550,7 @@ pub(crate) fn resolve_rust_definition_bounded_with_after_open(
         query,
         after_open,
         &mut CallEvidence::default(),
+        &mut None,
     )
 }
 
@@ -634,21 +1558,27 @@ pub(crate) fn resolve_rust_definition_bounded_with_evidence(
     query: BoundedReceiverQuery<'_>,
 ) -> RustDefinitionLookup {
     let mut evidence = CallEvidence::default();
-    let outcome =
-        resolve_rust_definition_bounded_with_after_open_and_evidence(query, || {}, &mut evidence);
-    (outcome, evidence)
+    let mut coordinates = None;
+    let outcome = resolve_rust_definition_bounded_with_after_open_and_evidence(
+        query,
+        || {},
+        &mut evidence,
+        &mut coordinates,
+    );
+    (outcome, evidence, coordinates)
 }
 
 fn resolve_rust_definition_bounded_with_after_open_and_evidence(
     query: BoundedReceiverQuery<'_>,
     after_open: impl FnOnce(),
     evidence: &mut CallEvidence,
+    coordinates: &mut Option<RustBoundaryCoordinates>,
 ) -> BoundedResolution<DefinitionLookupOutcome> {
     let cancellation = query.cancellation.cloned().unwrap_or_default();
     let Some(rust) = resolve_analyzer::<RustAnalyzer>(query.analyzer) else {
-        return complete_definition(
+        return unavailable_definition(
+            StopCause::Provider,
             query.site,
-            DefinitionLookupStatus::Unavailable,
             "rust_analyzer_unavailable",
             "Rust analyzer is unavailable for the selected native point operation",
         )
@@ -656,13 +1586,7 @@ fn resolve_rust_definition_bounded_with_after_open_and_evidence(
     };
     if !cancellation.is_cancelled() && !rust.inner.workspace_declaration_identities_authoritative()
     {
-        return complete_definition(
-            query.site,
-            DefinitionLookupStatus::Unavailable,
-            "native_identity_authority_unavailable",
-            "selected Rust declaration identity inputs are not authoritative",
-        )
-        .into_complete_resolution();
+        return RUST_IDENTITY_AUTHORITY_UNAVAILABLE.definition(query.site);
     }
 
     let report = rust.open_selected_rust_operation(&cancellation);
@@ -672,58 +1596,38 @@ fn resolve_rust_definition_bounded_with_after_open_and_evidence(
     if report.store_open_attempted {
         note_rust_definition_operation_open();
     }
-    let mut operation = match report.outcome {
-        Ok(SelectedResolutionOperationOpenOutcome::Ready(operation)) => {
-            if macro_frontier_cache_enabled() {
-                (*operation).with_macro_frontier_reads(Box::new(query.analyzer))
-            } else {
-                *operation
+    let mut operation: Box<dyn RustSelectedOperation<'_> + '_> =
+        match rust_point_open(report.outcome.map(NativePointOpen::from)) {
+            NativePointOpen::Ready(mut operation) => {
+                if macro_frontier_cache_enabled() {
+                    operation.install_macro_frontier_reads(Box::new(query.analyzer));
+                }
+                operation
             }
-        }
-        Ok(SelectedResolutionOperationOpenOutcome::Unavailable(reason)) => {
-            return complete_definition(
-                query.site,
-                DefinitionLookupStatus::Unavailable,
-                "native_unavailable",
-                format!("selected Rust point operation is unavailable: {reason:?}"),
-            )
-            .with_reason(DefinitionLookupReason::Execution(
-                brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider,
-            ))
-            .into_complete_resolution();
-        }
-        Ok(SelectedResolutionOperationOpenOutcome::Stale(reason)) => {
-            return complete_definition(
-                query.site,
-                DefinitionLookupStatus::Unavailable,
-                "native_stale",
-                format!("selected Rust point operation is stale: {reason:?}"),
-            )
-            .into_complete_resolution();
-        }
-        Ok(SelectedResolutionOperationOpenOutcome::Cancelled) => {
-            return BoundedResolution::Cancelled {
-                work: ReceiverAnalysisWork::default(),
-            };
-        }
-        Err(error) => {
-            return complete_definition(
-                query.site,
-                DefinitionLookupStatus::Unavailable,
-                "native_store_error",
-                format!("selected Rust point operation failed to open: {error}"),
-            )
-            .into_complete_resolution();
-        }
-    };
+            NativePointOpen::Unavailable { kind, message } => {
+                return unavailable_definition(
+                    rust_open_failure_cause(kind),
+                    query.site,
+                    kind,
+                    rust_point_open_message(kind, &message, "point"),
+                )
+                .into_complete_resolution();
+            }
+            NativePointOpen::Cancelled => {
+                return BoundedResolution::Cancelled {
+                    work: ReceiverAnalysisWork::default(),
+                };
+            }
+        };
     after_open();
 
+    let prover = BatchVariantProver::new(query);
     let result = resolve_rust_definition_with_operation(
         query,
         rust,
-        &mut operation,
+        &mut *operation,
         &cancellation,
-        evidence,
+        &mut WithCallEvidence(evidence, coordinates, &prover),
     );
     operation.observe_macro_retention_result(macro_retention_allowed(&result));
     result
@@ -737,33 +1641,12 @@ fn macro_retention_allowed(outcome: &BoundedResolution<DefinitionLookupOutcome>)
         }))
 }
 
-/// Rust's projection for the shared declaration-at-range lookup.
-fn project_rust_declarations(
-    ready: &brokk_bifrost_analysis::analyzer::store::resolution_operation::ReadySelectedResolution<
-        '_,
-        '_,
-    >,
-    definitions: &[brokk_bifrost_analysis::analyzer::resolution::model::SemanticId],
-    cancellation: &CancellationToken,
-    session: &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
-) -> brokk_bifrost_analysis::analyzer::store::Result<SelectedRustSourceDefinitionProjection> {
-    brokk_bifrost_analysis::analyzer::store::resolution_operation::project_rust_source_definitions(
-        ready,
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedMountTable::new(
-            &ready.inventory,
-        ),
-        definitions,
-        cancellation,
-        session,
-    )
-}
-
-fn resolve_rust_definition_with_operation(
+fn resolve_rust_definition_with_operation<P: DefinitionProjection>(
     query: BoundedReceiverQuery<'_>,
     rust: &RustAnalyzer,
-    operation: &mut SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     cancellation: &CancellationToken,
-    evidence: &mut CallEvidence,
+    projection: &mut P,
 ) -> BoundedResolution<DefinitionLookupOutcome> {
     let source_matches = rust
         .inner
@@ -774,13 +1657,7 @@ fn resolve_rust_definition_with_operation(
         };
     }
     if !source_matches {
-        return complete_definition(
-            query.site,
-            DefinitionLookupStatus::Unavailable,
-            "native_source_mismatch",
-            "supplied Rust reference text is not backed by the admitted selected source",
-        )
-        .into_complete_resolution();
+        return RUST_SOURCE_MISMATCH.definition(query.site);
     }
 
     // Rust's wildcard token, inferred type, and unnamed import alias have no
@@ -934,9 +1811,9 @@ fn resolve_rust_definition_with_operation(
             };
         }
         Err(error) => {
-            return complete_definition(
+            return unavailable_definition(
+                StopCause::Provider,
                 query.site,
-                DefinitionLookupStatus::Unavailable,
                 "native_store_error",
                 format!("selected Rust cfg lookup failed: {error}"),
             )
@@ -975,9 +1852,9 @@ fn resolve_rust_definition_with_operation(
             ) {
                 Ok(matched) => matched,
                 Err(error) => {
-                    return complete_definition(
+                    return unavailable_definition(
+                        StopCause::Provider,
                         query.site,
-                        DefinitionLookupStatus::Unavailable,
                         "native_store_error",
                         format!("selected macro replay failed: {error}"),
                     )
@@ -1087,7 +1964,7 @@ fn resolve_rust_definition_with_operation(
     // Declaration identifiers denote themselves, even when there is no
     // reference row at the focused range. The selected lookup serves both
     // persisted source bridges and transient native declaration facts.
-    let declaration = operation.declaration_at_range_bounded(
+    let declaration = operation.rust_declaration_at_range_bounded(
         &SelectedSemanticLocator::for_declaration_range(
             "rust",
             rel_path_string(query.file),
@@ -1096,8 +1973,6 @@ fn resolve_rust_definition_with_operation(
         ),
         query.budget,
         cancellation,
-        project_rust_declarations,
-        SelectedRustSourceDefinitionProjection::Cancelled,
     );
     match declaration {
         Ok(None) => {}
@@ -1125,9 +2000,9 @@ fn resolve_rust_definition_with_operation(
             };
         }
         Err(error) => {
-            return complete_definition(
+            return unavailable_definition(
+                StopCause::Provider,
                 query.site,
-                DefinitionLookupStatus::Unavailable,
                 "native_store_error",
                 format!("selected Rust declaration lookup failed: {error}"),
             )
@@ -1154,9 +2029,9 @@ fn resolve_rust_definition_with_operation(
     let result = match result {
         Ok(result) => result,
         Err(error) => {
-            return complete_definition(
+            return unavailable_definition(
+                StopCause::Provider,
                 query.site,
-                DefinitionLookupStatus::Unavailable,
                 "native_store_error",
                 format!("selected Rust point operation failed: {error}"),
             )
@@ -1167,7 +2042,7 @@ fn resolve_rust_definition_with_operation(
     finish_rust_reference_resolution(
         &query,
         result,
-        evidence,
+        projection,
         cancellation,
         operation,
         matcher_namespace_undecided,
@@ -1177,12 +2052,12 @@ fn resolve_rust_definition_with_operation(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_rust_reference_resolution(
+fn finish_rust_reference_resolution<P: DefinitionProjection>(
     query: &BoundedReceiverQuery<'_>,
     result: BoundedResolution<SelectedRustCallerReferenceOutcome>,
-    evidence: &mut CallEvidence,
+    projection: &mut P,
     cancellation: &CancellationToken,
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     matcher_namespace_undecided: bool,
     conditional_site_cfg: Option<&brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition>,
     matcher_diagnostic: Option<DefinitionLookupDiagnostic>,
@@ -1194,8 +2069,7 @@ fn finish_rust_reference_resolution(
         }
         BoundedResolution::Cancelled { work } => BoundedResolution::Cancelled { work },
         BoundedResolution::Complete { value, work } => {
-            let mut outcome =
-                adapt_definition_value(query, value, evidence, cancellation, operation);
+            let mut outcome = projection.adapt(query, value, cancellation, operation);
             if matcher_namespace_undecided
                 && outcome
                     .diagnostics
@@ -1252,7 +2126,7 @@ fn clone_bounded_definition(
 
 fn resolve_rust_points_batched_in_operation(
     rust: &RustAnalyzer,
-    operation: &mut SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     queries: &[BoundedReceiverQuery<'_>],
     cancellation: &CancellationToken,
 ) -> Vec<BoundedResolution<DefinitionLookupOutcome>> {
@@ -1371,7 +2245,7 @@ fn resolve_rust_points_batched_in_operation(
                 }
             };
 
-        let declaration = operation.declaration_at_range_bounded(
+        let declaration = operation.rust_declaration_at_range_bounded(
             &SelectedSemanticLocator::for_declaration_range(
                 "rust",
                 rel_path_string(query.file),
@@ -1380,8 +2254,6 @@ fn resolve_rust_points_batched_in_operation(
             ),
             query.budget,
             cancellation,
-            project_rust_declarations,
-            SelectedRustSourceDefinitionProjection::Cancelled,
         );
         match declaration {
             Ok(None) => {}
@@ -1408,6 +2280,7 @@ fn resolve_rust_points_batched_in_operation(
         });
     }
 
+    let prover = BatchVariantProver::new(*first);
     if !unique_items.is_empty() {
         let locator_refs = unique_items
             .iter()
@@ -1424,9 +2297,9 @@ fn resolve_rust_points_batched_in_operation(
                 for item in &unique_items {
                     for &query_index in &item.query_indices {
                         results[query_index] = Some(
-                            complete_definition(
+                            unavailable_definition(
+                                StopCause::Provider,
                                 queries[query_index].site,
-                                DefinitionLookupStatus::Unavailable,
                                 "native_store_error",
                                 format!("selected Rust point operation failed: {error}"),
                             )
@@ -1443,7 +2316,7 @@ fn resolve_rust_points_batched_in_operation(
                 let resolved = finish_rust_reference_resolution(
                     &queries[item.representative_query],
                     outcome,
-                    &mut evidence,
+                    &mut WithCallEvidence(&mut evidence, &mut None, &prover),
                     cancellation,
                     operation,
                     false,
@@ -1498,7 +2371,7 @@ impl RustForwardQuery {
 }
 
 fn prepare_rust_forward_query(
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
     query: &BoundedReceiverQuery<'_>,
     cancellation: &CancellationToken,
 ) -> RustForwardQuery {
@@ -1557,9 +2430,9 @@ fn prepare_rust_forward_query(
                 }
                 Err(error) => {
                     return RustForwardQuery::answered(
-                        complete_definition(
+                        unavailable_definition(
+                            StopCause::Provider,
                             query.site,
-                            DefinitionLookupStatus::Unavailable,
                             "native_store_error",
                             format!("selected Rust cfg lookup failed: {error}"),
                         )
@@ -1594,10 +2467,11 @@ fn prepare_rust_forward_query(
 
 fn resolve_rust_definitions_in_operation(
     rust: &RustAnalyzer,
-    operation: &mut SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     queries: &[BoundedReceiverQuery<'_>],
     cancellation: &CancellationToken,
     evidence: &mut [CallEvidence],
+    coordinates: &mut [Option<RustBoundaryCoordinates>],
 ) -> Vec<Option<BoundedResolution<DefinitionLookupOutcome>>> {
     let mut results = std::iter::repeat_with(|| None)
         .take(queries.len())
@@ -1637,13 +2511,8 @@ fn resolve_rust_definitions_in_operation(
                     conditional_cfg,
                 } => (declaration, reference, conditional_cfg),
             };
-        match operation.declaration_at_range_bounded(
-            &declaration,
-            query.budget,
-            cancellation,
-            project_rust_declarations,
-            SelectedRustSourceDefinitionProjection::Cancelled,
-        ) {
+        match operation.rust_declaration_at_range_bounded(&declaration, query.budget, cancellation)
+        {
             Ok(None) => {}
             Ok(Some(_)) | Err(_) => continue,
         }
@@ -1671,9 +2540,9 @@ fn resolve_rust_definitions_in_operation(
         Err(error) => {
             for &index in &positions {
                 results[index] = Some(
-                    complete_definition(
+                    unavailable_definition(
+                        StopCause::Provider,
                         queries[index].site,
-                        DefinitionLookupStatus::Unavailable,
                         "native_store_error",
                         format!("selected Rust point operation failed: {error}"),
                     )
@@ -1686,7 +2555,10 @@ fn resolve_rust_definitions_in_operation(
     convert_rust_reference_projections(
         operation,
         queries,
-        evidence,
+        RustProjectionOutputs {
+            evidence,
+            coordinates,
+        },
         cancellation,
         &mut results,
         positions.into_iter().zip(conditional_cfgs),
@@ -1695,12 +2567,17 @@ fn resolve_rust_definitions_in_operation(
     results
 }
 
+struct RustProjectionOutputs<'a> {
+    evidence: &'a mut [CallEvidence],
+    coordinates: &'a mut [Option<RustBoundaryCoordinates>],
+}
+
 /// Convert selected-store projections for both the ordinary operation and a
 /// certified lent window. Neither caller changes the definition adapter.
 fn convert_rust_reference_projections(
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     queries: &[BoundedReceiverQuery<'_>],
-    evidence: &mut [CallEvidence],
+    outputs: RustProjectionOutputs<'_>,
     cancellation: &CancellationToken,
     results: &mut [Option<BoundedResolution<DefinitionLookupOutcome>>],
     positions: impl ExactSizeIterator<
@@ -1711,7 +2588,12 @@ fn convert_rust_reference_projections(
     >,
     references: Vec<BoundedResolution<SelectedRustCallerReferenceOutcome>>,
 ) {
+    let RustProjectionOutputs {
+        evidence,
+        coordinates,
+    } = outputs;
     assert_eq!(references.len(), positions.len());
+    let prover = BatchVariantProver::new(queries[0]);
     for ((index, conditional_cfg), query_result) in positions.zip(references) {
         let query = &queries[index];
         results[index] = Some(match query_result {
@@ -1723,13 +2605,12 @@ fn convert_rust_reference_projections(
             }
             BoundedResolution::Cancelled { work } => BoundedResolution::Cancelled { work },
             BoundedResolution::Complete { value, work } => {
-                let mut outcome = adapt_definition_value(
-                    query,
-                    value,
+                let mut outcome = WithCallEvidence(
                     &mut evidence[index],
-                    cancellation,
-                    operation,
-                );
+                    &mut coordinates[index],
+                    &prover,
+                )
+                .adapt(query, value, cancellation, operation);
                 if let Some(condition) = &conditional_cfg {
                     outcome
                         .diagnostics
@@ -1854,6 +2735,73 @@ fn focused_route_head(query: &BoundedReceiverQuery<'_>) -> bool {
                 ) && path.child_by_field_name("path").map(|head| head.id()) == Some(token.id())
                     && !matches!(token.kind(), "crate" | "self" | "super" | "metavariable")
             })
+    })
+}
+
+// Suppress root diagnostics only when structure proves a later path segment.
+// Unknown shapes keep them, so a new syntax form fails closed.
+fn focused_later_route_segment(query: &BoundedReceiverQuery<'_>) -> bool {
+    query.tree.is_some_and(|tree| {
+        let Some(mut child) = tree
+            .root_node()
+            .descendant_for_byte_range(query.site.focus_start_byte, query.site.focus_end_byte)
+        else {
+            return false;
+        };
+        // A grouped `self` names the enclosing use path, which can itself
+        // select a member. The import projection supplies its full segments.
+        if child.kind() == "self" {
+            let Some(mut list) = child.parent() else {
+                return false;
+            };
+            if list.kind() == "use_as_clause" {
+                if list.child_by_field_name("path") != Some(child) {
+                    return false;
+                }
+                let Some(parent) = list.parent() else {
+                    return false;
+                };
+                list = parent;
+            }
+            if list.kind() != "use_list"
+                || !list.parent().is_some_and(|parent| {
+                    parent.kind() == "scoped_use_list"
+                        && parent.child_by_field_name("list") == Some(list)
+                })
+            {
+                return false;
+            }
+            return brokk_bifrost_rust::imports::rust_focused_use_path(child, query.source)
+                .is_some_and(|path| path.segments.len() > 1);
+        }
+        while let Some(parent) = child.parent() {
+            match parent.kind() {
+                "scoped_identifier" | "scoped_type_identifier" => {
+                    if parent.child_by_field_name("name") == Some(child) {
+                        return true;
+                    }
+                    if parent.child_by_field_name("path") != Some(child) {
+                        return false;
+                    }
+                }
+                "scoped_use_list" => {
+                    if parent.child_by_field_name("list") == Some(child)
+                        && parent.child_by_field_name("path").is_some()
+                    {
+                        return true;
+                    }
+                    if parent.child_by_field_name("path") != Some(child) {
+                        return false;
+                    }
+                }
+                "use_list" => {}
+                "use_as_clause" if parent.child_by_field_name("path") == Some(child) => {}
+                "use_wildcard" if parent.named_child(0) == Some(child) => {}
+                _ => return false,
+            }
+            child = parent;
+        }
+        false
     })
 }
 
@@ -1995,27 +2943,27 @@ fn adapt_declaration_value(
         SelectedResolutionOperationOutcome::Native(
             SelectedRustSourceDefinitionProjection::Unavailable(_),
         ) => {
-            return complete_definition(
+            return unavailable_definition(
+                StopCause::Provider,
                 site,
-                DefinitionLookupStatus::Unavailable,
                 "native_definition_projection_unavailable",
                 "selected Rust declaration has no source projection",
             )
             .0;
         }
         SelectedResolutionOperationOutcome::Unavailable(reason) => {
-            return complete_definition(
+            return unavailable_definition(
+                StopCause::Provider,
                 site,
-                DefinitionLookupStatus::Unavailable,
                 "native_unavailable",
                 format!("selected Rust declaration lookup is unavailable: {reason:?}"),
             )
             .0;
         }
         SelectedResolutionOperationOutcome::Stale(reason) => {
-            return complete_definition(
+            return unavailable_definition(
+                StopCause::Snapshot,
                 site,
-                DefinitionLookupStatus::Unavailable,
                 "native_stale",
                 format!("selected Rust declaration lookup is stale: {reason:?}"),
             )
@@ -2061,9 +3009,9 @@ fn adapt_declaration_value(
             withdrawn > 0,
             "a complete Rust declaration projection publishes at least one alternative"
         );
-        return complete_definition(
+        return unavailable_definition(
+            StopCause::Provider,
             site,
-            DefinitionLookupStatus::Unavailable,
             "native_definition_projection_unavailable",
             "selected Rust declaration has no source projection",
         )
@@ -2117,105 +3065,57 @@ pub(crate) fn resolve_rust_type_bounded(
     };
     if !cancellation.is_cancelled() && !rust.inner.workspace_declaration_identities_authoritative()
     {
-        return complete_type(
-            query.site,
-            TypeLookupStatus::Unavailable,
-            "native_identity_authority_unavailable",
-            "selected Rust declaration identity inputs are not authoritative",
-            TypeLookupTargetKind::ValueExpression,
-        )
-        .into_complete_resolution();
+        return RUST_IDENTITY_AUTHORITY_UNAVAILABLE.value_type(query.site);
     }
 
     let snapshots = rust.inner.selected_workspace_snapshots();
     let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
-    let (masks, content_mounts) = match rust
-        .inner
-        .selected_rust_resolution_overlay_inputs(snapshots.as_ref(), &cancellation)
-    {
-        Ok(SelectedResolutionOverlayInputsOutcome::Ready {
-            masks,
-            content_mounts,
-        }) => (masks, content_mounts),
-        Ok(SelectedResolutionOverlayInputsOutcome::Unavailable(reason)) => {
+    let (masks, content_mounts) = match rust_point_open(
+        rust.inner
+            .selected_rust_resolution_overlay_inputs(snapshots.as_ref(), &cancellation)
+            .map(NativePointOpen::from),
+    ) {
+        NativePointOpen::Ready((masks, content_mounts)) => (masks, content_mounts),
+        NativePointOpen::Unavailable { kind, message } => {
             return complete_type(
                 query.site,
                 TypeLookupStatus::Unavailable,
-                "native_unavailable",
-                format!("selected Rust type operation is unavailable: {reason:?}"),
+                kind,
+                rust_point_open_message(kind, &message, "type"),
                 TypeLookupTargetKind::ValueExpression,
             )
             .into_complete_resolution();
         }
-        Ok(SelectedResolutionOverlayInputsOutcome::Stale(reason)) => {
-            return complete_type(
-                query.site,
-                TypeLookupStatus::Unavailable,
-                "native_stale",
-                format!("selected Rust type operation is stale: {reason:?}"),
-                TypeLookupTargetKind::ValueExpression,
-            )
-            .into_complete_resolution();
-        }
-        Ok(SelectedResolutionOverlayInputsOutcome::Cancelled) => {
+        NativePointOpen::Cancelled => {
             return BoundedResolution::Cancelled {
                 work: ReceiverAnalysisWork::default(),
             };
-        }
-        Err(error) => {
-            return complete_type(
-                query.site,
-                TypeLookupStatus::Unavailable,
-                "native_store_error",
-                format!("selected Rust type operation failed to open: {error}"),
-                TypeLookupTargetKind::ValueExpression,
-            )
-            .into_complete_resolution();
         }
     };
     let input = rust
         .selected_resolution_operation_input(snapshots.as_ref(), &languages, &masks)
         .with_content_mounts(content_mounts);
-    let mut operation = match rust
-        .inner
-        .analyzer_store()
-        .open_selected_resolution_operation(input, &cancellation)
-    {
-        Ok(SelectedResolutionOperationOpenOutcome::Ready(operation)) => *operation,
-        Ok(SelectedResolutionOperationOpenOutcome::Unavailable(reason)) => {
+    let mut operation: Box<dyn RustSelectedOperation<'_> + '_> = match rust_point_open(
+        rust.inner
+            .analyzer_store()
+            .open_selected_operation(input, &cancellation)
+            .map(NativePointOpen::from),
+    ) {
+        NativePointOpen::Ready(operation) => operation,
+        NativePointOpen::Unavailable { kind, message } => {
             return complete_type(
                 query.site,
                 TypeLookupStatus::Unavailable,
-                "native_unavailable",
-                format!("selected Rust type operation is unavailable: {reason:?}"),
+                kind,
+                rust_point_open_message(kind, &message, "type"),
                 TypeLookupTargetKind::ValueExpression,
             )
             .into_complete_resolution();
         }
-        Ok(SelectedResolutionOperationOpenOutcome::Stale(reason)) => {
-            return complete_type(
-                query.site,
-                TypeLookupStatus::Unavailable,
-                "native_stale",
-                format!("selected Rust type operation is stale: {reason:?}"),
-                TypeLookupTargetKind::ValueExpression,
-            )
-            .into_complete_resolution();
-        }
-        Ok(SelectedResolutionOperationOpenOutcome::Cancelled) => {
+        NativePointOpen::Cancelled => {
             return BoundedResolution::Cancelled {
                 work: ReceiverAnalysisWork::default(),
             };
-        }
-        Err(error) => {
-            return complete_type(
-                query.site,
-                TypeLookupStatus::Unavailable,
-                "native_store_error",
-                format!("selected Rust type operation failed to open: {error}"),
-                TypeLookupTargetKind::ValueExpression,
-            )
-            .into_complete_resolution();
         }
     };
 
@@ -2228,14 +3128,7 @@ pub(crate) fn resolve_rust_type_bounded(
         };
     }
     if !source_matches {
-        return complete_type(
-            query.site,
-            TypeLookupStatus::Unavailable,
-            "native_source_mismatch",
-            "supplied Rust reference text is not backed by the admitted selected source",
-            TypeLookupTargetKind::ValueExpression,
-        )
-        .into_complete_resolution();
+        return RUST_SOURCE_MISMATCH.value_type(query.site);
     }
 
     let mut conditional_site_cfg = None;
@@ -2343,12 +3236,12 @@ pub(crate) fn resolve_rust_type_bounded(
         }
         BoundedResolution::Cancelled { work } => BoundedResolution::Cancelled { work },
         BoundedResolution::Complete { value, work } => {
-            let mut value = adapt_type_value(query, rust, value, &mut operation);
+            let mut value = adapt_type_value(query, rust, value, &mut *operation);
             if value.status == TypeLookupStatus::Incomplete
                 && let Some(factory) =
                     RustDefinitionOperationFactory::new(query.analyzer, &cancellation)
                 && let Some(modeled) = expression.and_then(|expression| {
-                    modeled_expression_type(&query, expression, &factory, &mut operation)
+                    modeled_expression_type(&query, expression, &factory, &mut *operation)
                 })
             {
                 value = modeled;
@@ -2380,7 +3273,7 @@ fn modeled_expression_type<'analyzer>(
     query: &BoundedReceiverQuery<'analyzer>,
     expression: tree_sitter::Node<'_>,
     factory: &RustDefinitionOperationFactory<'analyzer>,
-    operation: &mut SelectedResolutionOperation<'analyzer, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
 ) -> Option<TypeLookupOutcome> {
     use crate::analyzer::rust::std_types::RustReceiverOwner;
     use crate::analyzer::semantic_model::SemanticModelSymbolKind;
@@ -2419,6 +3312,26 @@ fn modeled_expression_type<'analyzer>(
         )?;
     outcome.reference = Some(query.site.clone());
     Some(outcome)
+}
+
+/// The receiver form the selected member declares. `Reference` and
+/// `MutableReference` are `&self` and `&mut self`; a typed self has no form.
+/// The member is the trait's own item for a trait call, so the form covers
+/// every implementor. An unknown deref count leaves the form undeclared.
+fn declared_receiver(
+    selected: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustMemberAttribution,
+) -> Option<brokk_bifrost_analysis::analyzer::semantic::DeclaredReceiver> {
+    use brokk_bifrost_analysis::analyzer::semantic::{DeclaredReceiver, ReceiverPassingMode};
+    use brokk_bifrost_core::analyzer::resolution_facts::ResolutionCallableReceiverForm as Form;
+    let mode = match selected.receiver_form? {
+        Form::Reference => ReceiverPassingMode::Shared,
+        Form::MutableReference => ReceiverPassingMode::Mutable,
+        Form::Value => ReceiverPassingMode::Owned,
+    };
+    Some(DeclaredReceiver {
+        mode,
+        deref_steps: selected.receiver_user_deref_steps?,
+    })
 }
 
 /// Read the category of the receiver selected by native member lookup.
@@ -2507,6 +3420,7 @@ fn selected_member_call_evidence(
                 method_owner_is_interface: None,
                 receiver_preparation: preparation,
                 receiver_owner_relation: relation,
+                declared_receiver: declared_receiver(selected),
                 field_anchor: None,
             },
         );
@@ -2542,6 +3456,9 @@ fn certify_glob_name_absence(
         RustGlobNameAbsence::Incomplete => Err(PrimitiveUniverseRefusal::ShadowSurface),
         RustGlobNameAbsence::ExternalGlobInventoryUnavailable => {
             Err(PrimitiveUniverseRefusal::ExternalGlobInventoryUnavailable)
+        }
+        RustGlobNameAbsence::SelectedGlobRouteMissing => {
+            Err(PrimitiveUniverseRefusal::SelectedGlobRouteMissing)
         }
     }
 }
@@ -2590,7 +3507,7 @@ fn primitive_glob_is_visible(
 fn primitive_shadow_surface_is_closed(
     rust: &RustAnalyzer,
     file: &brokk_bifrost_core::analyzer::model::ProjectFile,
-    root: tree_sitter::Node<'_>,
+    tree: &tree_sitter::Tree,
     source: &str,
     spelling: &str,
     glob_site: Option<usize>,
@@ -2603,6 +3520,7 @@ fn primitive_shadow_surface_is_closed(
         standard_macro_identity,
     };
     use brokk_bifrost_rust::usage_walks::RustUsageWalks;
+    let root = tree.root_node();
     let scope = AnalyzerQueryScope::new(rust);
     let keep_going = || !cancellation.is_cancelled();
     let walks = RustUsageWalks::new_certified_while(rust, scope.token(), &keep_going)
@@ -2718,10 +3636,12 @@ fn primitive_shadow_surface_is_closed(
                         .ok_or(PrimitiveUniverseRefusal::Syntax)?;
                     let identity = standard_macro_identity(
                         rust,
-                        &walks,
+                        walks.token(),
+                        &keep_going,
                         file,
                         node,
                         source,
+                        tree,
                         Some(&exported),
                         lexical_context,
                         &fragments,
@@ -2752,7 +3672,14 @@ fn primitive_shadow_surface_is_closed(
                                 return Err(PrimitiveUniverseRefusal::MacroIdentity);
                             }
                         }
-                        _ => return Err(PrimitiveUniverseRefusal::MacroIdentity),
+                        StandardMacroIdentity::Standard { .. }
+                        | StandardMacroIdentity::NotStandard
+                        | StandardMacroIdentity::LocallyBound
+                        | StandardMacroIdentity::SourceDefinition { .. }
+                        | StandardMacroIdentity::Shadowed
+                        | StandardMacroIdentity::Unknown(_) => {
+                            return Err(PrimitiveUniverseRefusal::MacroIdentity);
+                        }
                     }
                     // A standard macro cannot introduce a caller-visible item,
                     // but an operand block can contain declarations. Parse each
@@ -2812,18 +3739,17 @@ fn primitive_shadow_surface_is_closed(
 /// A concurrent edit cannot supply the negative half of an older selection.
 fn primitive_source_is_selected(
     rust: &RustAnalyzer,
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
     file: &brokk_bifrost_core::analyzer::model::ProjectFile,
     source: &str,
 ) -> bool {
-    let Some(oid) = rust.inner.content_oid_of(file, source) else {
-        return false;
-    };
     match operation
         .mount_table()
         .blob_oid_for_path("rust", &rel_path_string(file))
     {
-        Ok(selected) => selected == Some(oid),
+        Ok(selected) => {
+            selected.is_some_and(|oid| rust.inner.source_matches_blob_oid(file, source, oid))
+        }
         Err(error) => {
             rust.inner.record_store_error(error);
             false
@@ -2840,6 +3766,7 @@ enum PrimitiveUniverseRefusal {
     Imports,
     ShadowSurface,
     ExternalGlobInventoryUnavailable,
+    SelectedGlobRouteMissing,
     MacroIdentity,
     MacroOperands,
     Routes,
@@ -2856,16 +3783,72 @@ enum PrimitiveUniverseRefusal {
     ExternPrelude,
 }
 
+fn primitive_extern_configuration(
+    rust: &RustAnalyzer,
+    operation: &dyn RustSelectedOperation<'_>,
+    file: &brokk_bifrost_core::analyzer::ProjectFile,
+    spelling: &str,
+    cancellation: &CancellationToken,
+) -> Result<(bool, bool), PrimitiveUniverseRefusal> {
+    use super::configuration_kinds::{RustUnitConfiguration, RustUnitConfigurationKey};
+    use brokk_bifrost_analysis::analyzer::IAnalyzer;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::RustCfgAuthority;
+    use brokk_bifrost_semantic::analyzer::semantic::derivation::Demanded;
+    let targets = operation
+        .rust_file_configuration_targets(file.rel_path(), cancellation)
+        .map_err(|error| rust.inner.record_store_error(error))
+        .map_err(|_| PrimitiveUniverseRefusal::Targets)?;
+    // The caller separately decides whether route membership is complete.
+    if targets.targets.is_empty() {
+        return Err(PrimitiveUniverseRefusal::Targets);
+    }
+    let host = rust.inner.derivations().expect("Rust owns derivations");
+    let mut rustflags_extern = false;
+    let mut matching_extern = false;
+    for target in targets.targets {
+        if target.cfg_authority != RustCfgAuthority::Configuration {
+            return Err(PrimitiveUniverseRefusal::ConfigurationUnavailable(
+                brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause::ChildUnavailable,
+            ));
+        }
+        let key = RustUnitConfigurationKey {
+            manifest_path: target.manifest_path,
+            target_kind: target.target_kind,
+            target_name: target.target_name,
+        };
+        let value = match host.demand_in_operation::<RustUnitConfiguration>(rust, operation, &key) {
+            Demanded::Available { value, .. } => value,
+            Demanded::Unavailable(cause) => {
+                return Err(PrimitiveUniverseRefusal::ConfigurationUnavailable(cause));
+            }
+        };
+        // extern_names includes optional and target-specific dependencies
+        // independently of feature activation. Unknown dependency feature
+        // requests cannot enlarge this root-declared superset. The caller
+        // separately checks route membership and source closure.
+        // Authority is workspace-only: process RUSTFLAGS and
+        // CARGO_ENCODED_RUSTFLAGS are intentionally unread, as documented in
+        // bifrost-rust/src/cargo_config.rs:11-13.
+        rustflags_extern |= value.0.rustflags_extern;
+        matching_extern |= value
+            .0
+            .extern_names
+            .iter()
+            .any(|name| brokk_bifrost_rust::imports::rust_binding_name_matches(name, spelling));
+    }
+    Ok((rustflags_extern, matching_extern))
+}
+
 /// Certify only a source-free universe projection with a closed shadow surface.
 /// This walk deliberately checks the entire referencing file (including nested
 /// blocks), a conservative superset of the module and its enclosing scopes.
 fn primitive_universe_reason(
     query: &BoundedReceiverQuery<'_>,
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
     cancellation: &CancellationToken,
 ) -> Result<DefinitionLookupReason, PrimitiveUniverseRefusal> {
+    use brokk_bifrost_analysis::analyzer::QueryScope;
     use brokk_bifrost_analysis::analyzer::usages::get_definition::record_definition_probe_reads;
-    use brokk_bifrost_analysis::analyzer::{IAnalyzer, QueryScope};
     let tree = query.tree.ok_or(PrimitiveUniverseRefusal::Syntax)?;
     let root = tree.root_node();
     if cancellation.is_cancelled() {
@@ -2922,7 +3905,7 @@ fn primitive_universe_reason(
     primitive_shadow_surface_is_closed(
         rust,
         query.file,
-        root,
+        tree,
         query.source,
         spelling,
         Some(site),
@@ -2931,8 +3914,17 @@ fn primitive_universe_reason(
     let routes = rust
         .file_routes(query.file, Some(&|| !cancellation.is_cancelled()))
         .map_err(|_| PrimitiveUniverseRefusal::Routes)?;
-    if routes.has_available_declared_dependency(query.file, spelling) != Some(false) {
-        return Err(PrimitiveUniverseRefusal::Membership);
+    match routes.has_available_declared_dependency(query.file, spelling) {
+        Some(false) => {}
+        Some(true) => return Err(PrimitiveUniverseRefusal::Membership),
+        None => {
+            if primitive_extern_configuration(rust, operation, query.file, spelling, cancellation)
+                .is_ok_and(|(rustflags_extern, _)| rustflags_extern)
+            {
+                return Err(PrimitiveUniverseRefusal::ExternPrelude);
+            }
+            return Err(PrimitiveUniverseRefusal::Membership);
+        }
     }
     let roots = routes.target_roots(query.file);
     // A detached file has no Cargo authority for the negative extern lookup.
@@ -2948,7 +3940,10 @@ fn primitive_universe_reason(
         let prepared = rust
             .inner
             .prepared_syntax_limited(scope.token(), root, usize::MAX)
-            .map_err(|_| PrimitiveUniverseRefusal::RootSyntax)?
+            .map_err(|stop| match stop {
+                brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedStop::Exceeded(_)
+                | brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedStop::Stopped(_) => PrimitiveUniverseRefusal::RootSyntax,
+            })?
             .ok_or(PrimitiveUniverseRefusal::RootSyntax)?
             .1;
         if !primitive_source_is_selected(rust, operation, root, prepared.source()) {
@@ -2957,7 +3952,7 @@ fn primitive_universe_reason(
         primitive_shadow_surface_is_closed(
             rust,
             root,
-            prepared.tree().root_node(),
+            prepared.tree(),
             prepared.source(),
             spelling,
             (root == query.file).then_some(site),
@@ -2975,54 +3970,10 @@ fn primitive_universe_reason(
         }
     }
     // Membership was certified by file_routes in this operation's read frame.
-    // Configuration is demanded in the original narrowed operation, rather
-    // than borrowing Main's topology inputs from the route bridge.
-    use super::configuration_kinds::{RustUnitConfiguration, RustUnitConfigurationKey};
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::RustCfgAuthority;
-    use brokk_bifrost_semantic::analyzer::semantic::derivation::Demanded;
-    let targets = operation
-        .rust_file_configuration_targets(query.file.rel_path(), cancellation)
-        .map_err(|error| rust.inner.record_store_error(error))
-        .map_err(|_| PrimitiveUniverseRefusal::Targets)?;
-    // Do not use membership_complete here: its literal overlay predicate is
-    // superseded by the route bridge's selected-content certification above.
-    if targets.targets.is_empty() {
-        return Err(PrimitiveUniverseRefusal::Targets);
-    }
-    let host = rust.inner.derivations().expect("Rust owns derivations");
-    for target in targets.targets {
-        if target.cfg_authority != RustCfgAuthority::Configuration {
-            return Err(PrimitiveUniverseRefusal::ConfigurationUnavailable(
-                brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause::ChildUnavailable,
-            ));
-        }
-        let key = RustUnitConfigurationKey {
-            manifest_path: target.manifest_path,
-            target_kind: target.target_kind,
-            target_name: target.target_name,
-        };
-        let value = match host.demand_in_operation::<RustUnitConfiguration>(rust, operation, &key) {
-            Demanded::Available { value, .. } => value,
-            Demanded::Unavailable(cause) => {
-                return Err(PrimitiveUniverseRefusal::ConfigurationUnavailable(cause));
-            }
-        };
-        // extern_names includes optional and target-specific dependencies
-        // independently of feature activation. Unknown dependency feature
-        // requests cannot enlarge this root-declared superset. The route and
-        // AST guards above separately prove membership and source closure.
-        // Authority is workspace-only: process RUSTFLAGS and
-        // CARGO_ENCODED_RUSTFLAGS are intentionally unread, as documented in
-        // bifrost-rust/src/cargo_config.rs:11-13.
-        if value.0.rustflags_extern
-            || value
-                .0
-                .extern_names
-                .iter()
-                .any(|name| brokk_bifrost_rust::imports::rust_binding_name_matches(name, spelling))
-        {
-            return Err(PrimitiveUniverseRefusal::ExternPrelude);
-        }
+    let (rustflags_extern, matching_extern) =
+        primitive_extern_configuration(rust, operation, query.file, spelling, cancellation)?;
+    if rustflags_extern || matching_extern {
+        return Err(PrimitiveUniverseRefusal::ExternPrelude);
     }
     Ok(DefinitionLookupReason::UnprojectedDefinition {
         target_files: Vec::new(),
@@ -3032,20 +3983,109 @@ fn primitive_universe_reason(
 enum ExternalCalleeLookupFailure {
     Cancelled,
     StoreError(String),
+    ProofIncomplete {
+        reason: &'static str,
+        cause: Option<brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause>,
+    },
+}
+
+/// The selected batch owns this cache, so the prover cannot cross a snapshot.
+/// Its source acquisition receipt is replayed on reuse, just as the prover's
+/// file-level module-chain memo replays its own receipt.
+struct BatchVariantProver<'a> {
+    query: BoundedReceiverQuery<'a>,
+    cached: std::cell::OnceCell<(
+        crate::analyzer::rust::std_types::SelectedRustStdVariantProver<'a>,
+        brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
+    )>,
+}
+
+impl<'a> BatchVariantProver<'a> {
+    fn new(query: BoundedReceiverQuery<'a>) -> Self {
+        Self {
+            query,
+            cached: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn variant(
+        &self,
+        member: tree_sitter::Node<'_>,
+        outcome: &DefinitionLookupOutcome,
+        operation: &mut dyn RustSelectedOperation<'_>,
+        cancellation: &CancellationToken,
+    ) -> Option<brokk_bifrost_analysis::analyzer::i_analyzer::RustStdVariant> {
+        use crate::analyzer::rust::std_types::SelectedRustStdVariantProver;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        if let Some((prover, receipt)) = self.cached.get() {
+            receipt.replay(self.query.analyzer);
+            return prover.variant_for_selected(
+                operation,
+                cancellation,
+                member.byte_range(),
+                outcome,
+            );
+        }
+        let (prover, receipt) = QueryReadReceipt::capture(self.query.analyzer, || {
+            SelectedRustStdVariantProver::new(
+                self.query.analyzer,
+                self.query.file,
+                self.query.source,
+                operation,
+                cancellation,
+            )
+        });
+        let prover = prover?;
+        if receipt.reusable_closed_component() {
+            assert!(self.cached.set((prover, receipt)).is_ok());
+            self.cached
+                .get()
+                .expect("prover just stored")
+                .0
+                .variant_for_selected(operation, cancellation, member.byte_range(), outcome)
+        } else {
+            prover.variant_for_selected(operation, cancellation, member.byte_range(), outcome)
+        }
+    }
+}
+
+fn selected_std_variant_proved(
+    query: &BoundedReceiverQuery<'_>,
+    member: tree_sitter::Node<'_>,
+    outcome: &DefinitionLookupOutcome,
+    cancellation: &CancellationToken,
+    prover: &BatchVariantProver<'_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
+) -> Result<bool, ExternalCalleeLookupFailure> {
+    use crate::analyzer::rust::std_types::{RustProofAttempt, completed_proof};
+    use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
+    match completed_proof(query.analyzer, Some(cancellation), || {
+        prover.variant(member, outcome, operation, cancellation)
+    }) {
+        RustProofAttempt::Complete(value) => Ok(value.is_some()),
+        RustProofAttempt::Incomplete {
+            cause: Some(DerivationExecutionCause::Cancelled),
+            ..
+        } => Err(ExternalCalleeLookupFailure::Cancelled),
+        RustProofAttempt::Incomplete { reason, cause, .. } => {
+            Err(ExternalCalleeLookupFailure::ProofIncomplete { reason, cause })
+        }
+    }
 }
 
 fn rust_unmodeled_external_callee_identity(
     query: &BoundedReceiverQuery<'_>,
     tree: &tree_sitter::Tree,
-    site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
     outcome: &DefinitionLookupOutcome,
     boundary_import_witnesses: &[(Vec<String>, String)],
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     cancellation: &CancellationToken,
+    prover: &BatchVariantProver<'_>,
 ) -> Result<
     Option<brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity>,
     ExternalCalleeLookupFailure,
 >{
+    let site = query.site;
     if outcome.status != DefinitionLookupStatus::UnresolvableImportBoundary
         || !outcome.definitions.is_empty()
         || outcome.lexical_definition.is_some()
@@ -3109,17 +4149,30 @@ fn rust_unmodeled_external_callee_identity(
         if text(*member_node) != name {
             return Ok(None);
         }
+        let is_constructor =
+            brokk_bifrost_rust::prelude::rust_std_constructor_fact(&name).is_some();
         let Some(owner) = brokk_bifrost_rust::prelude::rust_prelude_value_owner(&crate_name, &name)
         else {
             return Ok(None);
         };
-        return Ok(admit_identity(
+        let Some(identity) = admit_identity(
             brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity::new(
-                Language::Rust,
-                owner,
-                name,
+                Language::Rust, owner, name,
             ),
-        ));
+        ) else { return Ok(None); };
+        if is_constructor
+            && !selected_std_variant_proved(
+                query,
+                *member_node,
+                outcome,
+                cancellation,
+                prover,
+                operation,
+            )?
+        {
+            return Ok(None);
+        }
+        return Ok(Some(identity));
     }
     let head_node = owner_nodes[0];
     let head_text = text(head_node);
@@ -3133,13 +4186,24 @@ fn rust_unmodeled_external_callee_identity(
             brokk_bifrost_rust::prelude::rust_prelude_type_path(&crate_name, &name)
     {
         owners.extend(owner_nodes[1..].iter().map(|node| text(*node).to_owned()));
-        return Ok(admit_identity(
+        let Some(identity) = admit_identity(
             brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity::new(
-                Language::Rust,
-                owners.join("."),
-                member_text,
+                Language::Rust, owners.join("."), member_text,
             ),
-        ));
+        ) else { return Ok(None); };
+        if brokk_bifrost_rust::prelude::rust_std_constructor_fact(member_text).is_some()
+            && !selected_std_variant_proved(
+                query,
+                *member_node,
+                outcome,
+                cancellation,
+                prover,
+                operation,
+            )?
+        {
+            return Ok(None);
+        }
+        return Ok(Some(identity));
     }
     if matches!(head_text, "crate" | "self" | "super" | "Self") || has_type_identity {
         return Ok(None);
@@ -3216,6 +4280,20 @@ fn rust_unmodeled_external_callee_identity(
                     )
                 })
         }) {
+            return Ok(None);
+        }
+        if !crate::analyzer::rust::external_calls::selected_relative_extern_root_survives_globs(
+            query.analyzer,
+            operation,
+            query.file,
+            tree,
+            query.source,
+            head_node,
+            head_text,
+        ) {
+            if cancellation.is_cancelled() {
+                return Err(ExternalCalleeLookupFailure::Cancelled);
+            }
             return Ok(None);
         }
     }
@@ -3337,27 +4415,416 @@ fn rust_enclosing_scopes_declare_type_name(
     false
 }
 
-fn adapt_definition_value(
+// The two implementations are private and statically dispatched. The
+// definition-only specialization has no call-evidence capability or edge.
+trait DefinitionProjection {
+    fn adapt(
+        &mut self,
+        query: &BoundedReceiverQuery<'_>,
+        value: SelectedRustCallerReferenceOutcome,
+        cancellation: &CancellationToken,
+        operation: &mut dyn RustSelectedOperation<'_>,
+    ) -> DefinitionLookupOutcome;
+}
+
+struct DefinitionOnly;
+struct WithCallEvidence<'a, 'b, 'query>(
+    &'a mut CallEvidence,
+    &'a mut Option<RustBoundaryCoordinates>,
+    &'b BatchVariantProver<'query>,
+);
+
+#[cfg(test)]
+thread_local! {
+    static CANCEL_DURING_DEFINITION_ADAPTATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CANCEL_DURING_EXTERNAL_CALLEE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CANCEL_SELECTED_EXTERNAL_PROOF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Preserve whether this was a native answer as well as the selected-site
+// metadata, which is consumed by adaptation before the final outcome is known.
+fn definition_trace_site(
+    value: &SelectedRustCallerReferenceOutcome,
+) -> Option<Option<brokk_bifrost_resolution::resolution::batch::FactReferenceSiteMetadata>> {
+    let SelectedRustCallerReferenceOutcome::Operation(SelectedResolutionOperationOutcome::Native(
+        SelectedResolutionLocated::Found(answers),
+    )) = value
+    else {
+        return None;
+    };
+    Some(
+        answers
+            .first()
+            .and_then(|answer| answer.resolution.site_metadata())
+            .filter(|site| {
+                answers.iter().all(|answer| {
+                    answer.resolution.site_metadata().is_some_and(|other| {
+                        other.namespace() == site.namespace()
+                            && other.unqualified() == site.unqualified()
+                    })
+                })
+            }),
+    )
+}
+
+fn record_final_definition_trace(
+    query: &BoundedReceiverQuery<'_>,
+    outcome: &DefinitionLookupOutcome,
+    trace_site: Option<
+        Option<brokk_bifrost_resolution::resolution::batch::FactReferenceSiteMetadata>,
+    >,
+) {
+    let Some(selected_site) = trace_site else {
+        return;
+    };
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::trace;
+    trace::record_selected_units(outcome);
+    if outcome.status == DefinitionLookupStatus::Resolved {
+        trace::record_selected_lexical(outcome);
+    }
+    if !outcome.modeled_definitions.is_empty() {
+        trace::record_selected_modeled(outcome);
+    }
+    record_selected_external_boundary(query, outcome, selected_site);
+}
+
+impl DefinitionProjection for DefinitionOnly {
+    fn adapt(
+        &mut self,
+        query: &BoundedReceiverQuery<'_>,
+        value: SelectedRustCallerReferenceOutcome,
+        cancellation: &CancellationToken,
+        operation: &mut dyn RustSelectedOperation<'_>,
+    ) -> DefinitionLookupOutcome {
+        // A completed unique source declaration is already selected without
+        // call evidence. Refuse other resolved callables, while retaining
+        // ambiguity, incompleteness, and operational outcomes as reported.
+        let callable = matches!(
+            &value,
+            SelectedRustCallerReferenceOutcome::Operation(
+                SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(answers)),
+            ) if answers.iter().any(|answer| answer.resolution.site_metadata().is_some_and(|site| matches!(
+                site.site_kind(), ResolutionSiteKind::MemberReference | ResolutionSiteKind::CallableReference
+            )))
+        );
+        let trace_site = definition_trace_site(&value);
+        let mut outcome = adapt_definition_step(query, value, cancellation, operation);
+        let source_only = outcome.definitions.len() == 1
+            && outcome.modeled_definitions.is_empty()
+            && outcome.lexical_definition.is_none();
+        if callable && outcome.status == DefinitionLookupStatus::Resolved && !source_only {
+            outcome = unavailable_definition(
+                StopCause::Provider,
+                query.site,
+                "call_evidence_required",
+                "the selected reference requires call evidence",
+            )
+            .into_complete_value();
+        }
+        record_final_definition_trace(query, &outcome, trace_site);
+        outcome
+    }
+}
+
+pub(crate) fn prove_selected_external_import(
+    query: &BoundedReceiverQuery<'_>,
+    groups: &[Vec<brokk_bifrost_resolution::operation::rust::SelectedRustBoundaryImport>],
+    operation: &mut dyn RustSelectedOperation<'_>,
+    cancellation: &CancellationToken,
+    evaluated: &[(
+        brokk_bifrost_core::analyzer::ProjectFile,
+        brokk_bifrost_core::analyzer::structural::facts::Span,
+    )],
+) -> Option<crate::analyzer::usages::get_definition::rust::RustExactProof> {
+    use brokk_bifrost_analysis::analyzer::QueryScope;
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    let tree = query.tree?;
+    let callee = crate::analyzer::rust::external_calls::call_path_for_site(tree, query.site)?;
+    let segments = brokk_bifrost_rust::graph_support::rust_path_segments(callee)?;
+    let arity =
+        crate::analyzer::rust::external_calls::rust_call_written_arity(tree, callee.start_byte())?;
+    let scope = AnalyzerQueryScope::new(query.analyzer);
+    let rust = resolve_analyzer::<RustAnalyzer>(query.analyzer)?;
+    let factory = RustDefinitionOperationFactory::new(query.analyzer, cancellation)?;
+    let _frame = factory.operation_read_frame(operation).ok()?;
+    let mut selected = None;
+    let mut selected_suffix: Option<Vec<String>> = None;
+    for group in groups {
+        if group.is_empty() {
+            return None;
+        }
+        for terminal in group {
+            let suffix = if segments.len() == 1 {
+                Vec::new()
+            } else {
+                let hits = segments
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, node)| {
+                        let name =
+                            brokk_bifrost_rust::declarations::rust_node_text(**node, query.source);
+                        brokk_bifrost_rust::imports::rust_binding_name_matches(
+                            &terminal.bound_name,
+                            name,
+                        )
+                    })
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>();
+                let [index] = hits.as_slice() else {
+                    return None;
+                };
+                segments[index + 1..]
+                    .iter()
+                    .map(|node| {
+                        brokk_bifrost_rust::declarations::rust_node_text(*node, query.source)
+                            .to_owned()
+                    })
+                    .collect()
+            };
+            if selected_suffix
+                .as_ref()
+                .is_some_and(|prior| *prior != suffix)
+            {
+                return None;
+            }
+            selected_suffix = Some(suffix.clone());
+            let file = query.file.with_rel_path(&terminal.relative_path);
+            if evaluated.iter().any(|(evaluated_file, span)| {
+                *evaluated_file == file
+                    && span.start_byte == terminal.binder_start
+                    && span.end_byte == terminal.binder_end
+            }) {
+                return None;
+            }
+            let prepared = rust.prepared_syntax(scope.token(), &file)?;
+            if !rust
+                .inner
+                .source_matches_selected_native_content(&file, prepared.source())
+            {
+                return None;
+            }
+            let imports = crate::analyzer::rust::std_types::selected_import_infos(
+                query.analyzer,
+                operation,
+                &file,
+                cancellation,
+            )?;
+            let matched = imports
+                .iter()
+                .filter(|import| {
+                    import.binder_span.is_some_and(|span| {
+                        span.start_byte == terminal.binder_start
+                            && span.end_byte == terminal.binder_end
+                    })
+                })
+                .collect::<Vec<_>>();
+            let [import] = matched.as_slice() else {
+                return None;
+            };
+            let path = import.path.as_ref()?;
+            let (owner, member) = if suffix.is_empty() {
+                let (member, owner) = path.segments.split_last()?;
+                (owner.to_vec(), member.clone())
+            } else {
+                let (member, middle) = suffix.split_last()?;
+                (
+                    path.segments
+                        .iter()
+                        .cloned()
+                        .chain(middle.iter().cloned())
+                        .collect(),
+                    member.clone(),
+                )
+            };
+            let proof = crate::analyzer::rust::external_calls::rust_import_binder_external_callee(
+                query.analyzer,
+                scope.token(),
+                &file,
+                prepared.source(),
+                prepared.tree(),
+                arity,
+                import,
+                &imports,
+                &member,
+                &owner,
+                &factory,
+                operation,
+                Some(cancellation),
+            )?;
+            if selected.as_ref().is_some_and(|prior| *prior != proof) {
+                return None;
+            }
+            selected = Some(proof);
+        }
+    }
+    #[cfg(test)]
+    if selected.is_some() {
+        CANCEL_SELECTED_EXTERNAL_PROOF.with(|cancel| {
+            if cancel.replace(false) {
+                cancellation.cancel();
+            }
+        });
+    }
+    selected
+}
+
+impl DefinitionProjection for WithCallEvidence<'_, '_, '_> {
+    fn adapt(
+        &mut self,
+        query: &BoundedReceiverQuery<'_>,
+        value: SelectedRustCallerReferenceOutcome,
+        cancellation: &CancellationToken,
+        operation: &mut dyn RustSelectedOperation<'_>,
+    ) -> DefinitionLookupOutcome {
+        let call_input = match &value {
+            SelectedRustCallerReferenceOutcome::Operation(
+                SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(
+                    answer,
+                )),
+            ) => {
+                *self.0 = selected_member_call_evidence(query, answer);
+                let coordinates = answer
+                    .iter()
+                    .flat_map(|answer| answer.boundary_import_coordinates.iter().cloned())
+                    .collect::<Vec<_>>();
+                let all_coordinates = !answer.is_empty()
+                    && answer
+                        .iter()
+                        .all(|answer| !answer.boundary_import_coordinates.is_empty());
+                let mut witnesses = answer
+                    .iter()
+                    .flat_map(|answer| answer.boundary_import_witnesses.iter().cloned())
+                    .collect::<Vec<_>>();
+                witnesses.sort_unstable();
+                witnesses.dedup();
+                Some((witnesses, all_coordinates.then_some(coordinates)))
+            }
+            _ => None,
+        };
+        let trace_site = definition_trace_site(&value);
+        let mut outcome = adapt_definition_step(query, value, cancellation, operation);
+        if let Some((boundary_import_witnesses, coordinates)) = call_input {
+            let boundary_only = outcome.status
+                == DefinitionLookupStatus::UnresolvableImportBoundary
+                && outcome.definitions.is_empty()
+                && outcome.lexical_definition.is_none()
+                && matches!(outcome.incomplete_evidence.as_ref().map(|e| &e.completion), Some(ResolutionCompletion::Incomplete(reasons)) if !reasons.is_empty() && reasons.iter().all(|reason| matches!(classify_rust_incomplete_reason(reason, &[]), RustIncompleteReasonClass::ExternalBoundary(_))));
+            if boundary_only {
+                *self.1 = coordinates;
+            }
+            apply_call_evidence(
+                query,
+                &mut outcome,
+                self,
+                &boundary_import_witnesses,
+                operation,
+                cancellation,
+            );
+        }
+        record_final_definition_trace(query, &outcome, trace_site);
+        outcome
+    }
+}
+
+fn apply_call_evidence(
+    query: &BoundedReceiverQuery<'_>,
+    outcome: &mut DefinitionLookupOutcome,
+    mode: &mut WithCallEvidence<'_, '_, '_>,
+    boundary_import_witnesses: &[(Vec<String>, String)],
+    operation: &mut dyn RustSelectedOperation<'_>,
+    cancellation: &CancellationToken,
+) {
+    let evidence = &mut *mode.0;
+    let site = query.site;
+    if evidence.external_callee_identity.is_none()
+        && let Some(tree) = query.tree
+    {
+        #[cfg(test)]
+        CANCEL_DURING_EXTERNAL_CALLEE.with(|cancel| {
+            if outcome.status == DefinitionLookupStatus::UnresolvableImportBoundary
+                && cancel.replace(false)
+            {
+                cancellation.cancel();
+            }
+        });
+        match rust_unmodeled_external_callee_identity(
+            query,
+            tree,
+            outcome,
+            boundary_import_witnesses,
+            operation,
+            cancellation,
+            mode.2,
+        ) {
+            Ok(identity) => evidence.external_callee_identity = identity,
+            Err(ExternalCalleeLookupFailure::Cancelled) => {
+                *outcome = complete_definition(
+                                site,
+                                DefinitionLookupStatus::Cancelled,
+                                "native_cancelled",
+                                "selected Rust external callee lookup was cancelled",
+                            )
+                            .with_reason(DefinitionLookupReason::Execution(
+                                brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Cancelled,
+                            ))
+                            .into_complete_value();
+            }
+            Err(ExternalCalleeLookupFailure::ProofIncomplete { reason, cause }) => {
+                let incomplete = complete_definition(
+                    site,
+                    DefinitionLookupStatus::Incomplete,
+                    "rust_variant_proof_incomplete",
+                    format!("Rust standard variant proof was incomplete: {reason}"),
+                );
+                *outcome = if let Some(cause) = cause {
+                    incomplete
+                        .with_reason(DefinitionLookupReason::Execution(cause))
+                        .into_complete_value()
+                } else {
+                    incomplete.into_complete_value()
+                };
+            }
+            Err(ExternalCalleeLookupFailure::StoreError(error)) => {
+                *outcome = unavailable_definition(StopCause::Provider,
+                                site,
+
+                                "native_store_error",
+                                format!("selected Rust external callee lookup failed: {error}"),
+                            )
+                            .with_reason(DefinitionLookupReason::Execution(
+                                brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider,
+                            ))
+                            .into_complete_value();
+            }
+        }
+    }
+}
+
+fn adapt_definition_step(
     query: &BoundedReceiverQuery<'_>,
     value: SelectedRustCallerReferenceOutcome,
-    evidence: &mut CallEvidence,
     cancellation: &CancellationToken,
-    operation: &SelectedResolutionOperation<'_, '_>,
+    operation: &dyn RustSelectedOperation<'_>,
 ) -> DefinitionLookupOutcome {
     let site = query.site;
     match value {
+        // No selected Cargo target compiles the caller (it is outside the Rust
+        // mount or owns no crate key). That is a deterministic property of the
+        // workspace, not an operational stop: the site's activation is unknown,
+        // so the lookup is an incomplete content gap that dispatch can reuse.
         SelectedRustCallerReferenceOutcome::UnsupportedCallerProfile => complete_definition(
             site,
-            DefinitionLookupStatus::Unavailable,
+            DefinitionLookupStatus::Incomplete,
             "unsupported_caller_profile",
             "the selected Rust caller profile is not supported by native resolution",
         )
+        .with_reason(DefinitionLookupReason::UnknownActivation)
         .into_complete_value(),
         SelectedRustCallerReferenceOutcome::Operation(outcome) => match outcome {
             SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Missing(_)) => {
-                complete_definition(
+                unavailable_definition(
+                    StopCause::Provider,
                     site,
-                    DefinitionLookupStatus::Unavailable,
                     "native_reference_missing",
                     "the structured Rust reference site is absent from selected native facts",
                 )
@@ -3366,7 +4833,12 @@ fn adapt_definition_value(
             SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(
                 answer,
             )) => {
-                *evidence = selected_member_call_evidence(query, &answer);
+                #[cfg(test)]
+                CANCEL_DURING_DEFINITION_ADAPTATION.with(|cancel| {
+                    if cancel.replace(false) {
+                        cancellation.cancel();
+                    }
+                });
                 let Some(completion) = ResolutionCompletion::combine_all_with_poll(
                     answer
                         .iter()
@@ -3381,6 +4853,11 @@ fn adapt_definition_value(
                     )
                     .into_complete_value();
                 };
+                brokk_bifrost_analysis::analyzer::native_points::join_selected_binding_stop(
+                    query.analyzer,
+                    &completion,
+                    &[],
+                );
                 // Native resolution has released its writer loan. Only model projection
                 // asks route questions here; keep its frame out of native resolution.
                 let modeled = (|| {
@@ -3394,29 +4871,12 @@ fn adapt_definition_value(
                             })?;
                     modeled_macro_definitions(query, &answer)
                 })();
-                let mut boundary_import_witnesses = answer
-                    .iter()
-                    .flat_map(|answer| answer.boundary_import_witnesses.iter().cloned())
-                    .collect::<Vec<_>>();
-                boundary_import_witnesses.sort_unstable();
-                boundary_import_witnesses.dedup();
-                let selected_site = answer
-                    .first()
-                    .and_then(|answer| answer.resolution.site_metadata())
-                    .filter(|site| {
-                        answer.iter().all(|answer| {
-                            answer.resolution.site_metadata().is_some_and(|other| {
-                                other.namespace() == site.namespace()
-                                    && other.unqualified() == site.unqualified()
-                            })
-                        })
-                    });
                 let mut outcome = adapt_definition_answer(
                     site,
                     answer,
                     completion,
                     focused_qualified_type_route(query),
-                    focused_route_head(query),
+                    !focused_later_route_segment(query),
                     rust_module_import_decides_route_head(query),
                 );
                 match modeled {
@@ -3432,9 +4892,6 @@ fn adapt_definition_value(
                             .retain(|diagnostic| diagnostic.kind != "incomplete_binding");
                         outcome.incomplete_evidence = None;
                         outcome.modeled_definitions = definitions;
-                        brokk_bifrost_analysis::analyzer::usages::get_definition::trace::record_selected_modeled(
-                            &outcome,
-                        );
                     }
                     Ok(_) => {}
                     Err(error) => outcome.diagnostics.push(DefinitionLookupDiagnostic {
@@ -3443,46 +4900,6 @@ fn adapt_definition_value(
                         message: format!("Rust generated declaration route failed: {error:?}"),
                     }),
                 }
-                if evidence.external_callee_identity.is_none()
-                    && let Some(tree) = query.tree
-                {
-                    match rust_unmodeled_external_callee_identity(
-                        query,
-                        tree,
-                        site,
-                        &outcome,
-                        &boundary_import_witnesses,
-                        operation,
-                        cancellation,
-                    ) {
-                        Ok(identity) => evidence.external_callee_identity = identity,
-                        Err(ExternalCalleeLookupFailure::Cancelled) => {
-                            outcome = complete_definition(
-                                site,
-                                DefinitionLookupStatus::Cancelled,
-                                "native_cancelled",
-                                "selected Rust external callee lookup was cancelled",
-                            )
-                            .with_reason(DefinitionLookupReason::Execution(
-                                brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Cancelled,
-                            ))
-                            .into_complete_value();
-                        }
-                        Err(ExternalCalleeLookupFailure::StoreError(error)) => {
-                            outcome = complete_definition(
-                                site,
-                                DefinitionLookupStatus::Unavailable,
-                                "native_store_error",
-                                format!("selected Rust external callee lookup failed: {error}"),
-                            )
-                            .with_reason(DefinitionLookupReason::Execution(
-                                brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider,
-                            ))
-                            .into_complete_value();
-                        }
-                    }
-                }
-                record_selected_external_boundary(query, &outcome, selected_site);
                 outcome
             }
             SelectedResolutionOperationOutcome::Unavailable(reason) => {
@@ -3506,15 +4923,15 @@ fn adapt_definition_value(
                                     } else {
                                         brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider
                                     };
+                                    let selected_route_missing = matches!(refusal, PrimitiveUniverseRefusal::SelectedGlobRouteMissing);
                                     primitive_refusal = Some(refusal);
-                                    DefinitionLookupReason::Execution(cause)
+                                    if selected_route_missing { DefinitionLookupReason::SelectedGlobRouteMissing } else { DefinitionLookupReason::Execution(cause) }
                                 }),
                             MissingDefinitionReason::RustPlacementUnpublished => {
                                 use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
                                 use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
                                 query.analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                                    reason: "rust_placement_unpublished",
-                                    cause: Some(DerivationExecutionCause::Provider),
+                                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementUnpublished), scope: QueryReadIncomplete::GLOBAL_STOP,
                                 });
                                 DefinitionLookupReason::Execution(DerivationExecutionCause::Provider)
                             }
@@ -3536,14 +4953,14 @@ fn adapt_definition_value(
                     outcome.diagnostics.push(DefinitionLookupDiagnostic {
                         claim: None,
                         kind: "primitive_universe_refused".to_owned(),
-                        message: format!("primitive universe certification refused: {refusal:?}"),
+                        message: if matches!(refusal, PrimitiveUniverseRefusal::SelectedGlobRouteMissing) { "primitive universe certification refused: ExternalGlobInventoryUnavailable".to_owned() } else { format!("primitive universe certification refused: {refusal:?}") },
                     });
                 }
                 outcome
             }
-            SelectedResolutionOperationOutcome::Stale(reason) => complete_definition(
+            SelectedResolutionOperationOutcome::Stale(reason) => unavailable_definition(
+                StopCause::Snapshot,
                 site,
-                DefinitionLookupStatus::Unavailable,
                 "native_stale",
                 format!("selected Rust point operation is stale: {reason:?}"),
             )
@@ -3601,7 +5018,7 @@ fn describe_incomplete_binding(
     names: &std::collections::BTreeMap<SemanticId, String>,
     identities: &std::collections::BTreeMap<SemanticId, String>,
 ) -> String {
-    use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionIncompleteReason as Reason;
+    use brokk_bifrost_resolution::resolution::model::ResolutionIncompleteReason as Reason;
     let ResolutionCompletion::Incomplete(reasons) = completion else {
         unreachable!("an incomplete binding diagnostic requires an incomplete completion")
     };
@@ -3617,23 +5034,39 @@ fn describe_incomplete_binding(
         }
     };
     let mut described = Vec::with_capacity(reasons.len());
+    let mut described_boundaries = std::collections::BTreeSet::new();
     for reason in reasons.iter() {
+        if let Reason::OpenBoundary {
+            semantic, status, ..
+        } = reason
+            && !described_boundaries.insert((*semantic, *status))
+        {
+            continue;
+        }
         described.push(match reason {
             Reason::Cancelled => "cancelled".to_owned(),
             Reason::CyclicExpansion(path) => format!("cyclic_expansion({path})"),
+            Reason::ProviderPublicationChanged(semantic) => {
+                format!("jvm_provider_publication_changed({})", named(semantic))
+            }
             Reason::CyclicPrefixDependency(semantic) => {
                 format!("cyclic_prefix_dependency({})", named(semantic))
             }
             Reason::InconsistentPrecedence(semantic) => {
                 format!("inconsistent_precedence({})", named(semantic))
             }
-            Reason::OpenBoundary { semantic, status } => {
+            Reason::OpenBoundary {
+                semantic, status, ..
+            } => {
                 format!("open_boundary({}, {})", status.label(), named(semantic))
             }
             Reason::StoredGap { semantic, .. }
             | Reason::UnsupportedSemantic(semantic)
             | Reason::ReceiverSubclassObligation(semantic) => {
                 format!("unsupported_semantic({})", named(semantic))
+            }
+            Reason::RustUnownedReverseCaller(semantic) => {
+                format!("rust_unowned_reverse_caller({})", named(semantic))
             }
             Reason::ReceiverBudgetExhausted(semantic) => {
                 format!("receiver_budget_exhausted({})", named(semantic))
@@ -3663,9 +5096,7 @@ fn describe_incomplete_binding(
 fn record_selected_external_boundary(
     query: &BoundedReceiverQuery<'_>,
     outcome: &DefinitionLookupOutcome,
-    selected_site: Option<
-        brokk_bifrost_analysis::analyzer::resolution::batch::FactReferenceSiteMetadata,
-    >,
+    selected_site: Option<brokk_bifrost_resolution::resolution::batch::FactReferenceSiteMetadata>,
 ) {
     use crate::analyzer::rust::crate_identity::RustOverlayCrates;
     use crate::analyzer::semantic_model::SemanticModelSymbolKind;
@@ -3678,11 +5109,10 @@ fn record_selected_external_boundary(
         outcome.incomplete_evidence.as_ref().map(|evidence| &evidence.completion),
         Some(ResolutionCompletion::Incomplete(reasons))
             if !reasons.is_empty() && reasons.iter().all(|reason| matches!(
-                reason,
-                crate::analyzer::resolution::ResolutionIncompleteReason::OpenBoundary {
-                    status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
-                    ..
-                }
+                classify_rust_incomplete_reason(reason, &[]),
+                RustIncompleteReasonClass::ExternalBoundary(
+                    crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed
+                )
             ))
     ) {
         return;
@@ -3720,7 +5150,7 @@ fn record_selected_external_boundary(
                             brokk_bifrost_rust::declarations::rust_node_text(*part, query.source)).to_owned()
                     ).collect::<Vec<_>>())
                 }).or_else(|| site.unqualified().then(Vec::new))?;
-                let path = super::external_calls::expand_import_reference(name, &suffix)?;
+                let path = super::crate_identity::expand_import_reference(name, &suffix)?;
                 let namespace = site.namespace();
                 let model_namespace = match namespace {
                     ResolutionNamespace::Type => RustReexportNamespace::TypeOrModule,
@@ -3883,7 +5313,7 @@ fn modeled_macro_definitions(
     brokk_bifrost_rust::graph_support::RustCargoRouteError,
 > {
     use crate::analyzer::semantic_model::SemanticModelLocation;
-    use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionIncompleteReason;
+    use brokk_bifrost_resolution::resolution::model::ResolutionIncompleteReason;
     if answers.is_empty()
         || answers.iter().any(|answer| {
             !answer.resolution.binding().targets().is_empty()
@@ -3896,7 +5326,7 @@ fn modeled_macro_definitions(
                         | ResolutionIncompleteReason::OpenBoundary {
                             semantic,
                             status: crate::analyzer::structural::BoundaryStatus::WorkspaceLocal,
-                        }
+                         ..}
                         if answer.macro_expansion_gaps.iter().any(|gap| gap.semantic == *semantic))
                 }))
         })
@@ -4080,12 +5510,14 @@ fn rust_explicit_external_import_frontiers(
     let mut external_boundary = false;
     let mut frontiers = Vec::new();
     for reason in reasons.iter() {
-        match reason {
-            ResolutionIncompleteReason::OpenBoundary {
-                status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
-                ..
-            } => external_boundary = true,
-            ResolutionIncompleteReason::UnsupportedSemantic(semantic) => {
+        match (classify_rust_incomplete_reason(reason, &[]), reason) {
+            (
+                RustIncompleteReasonClass::ExternalBoundary(
+                    crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                ),
+                _,
+            ) => external_boundary = true,
+            (_, ResolutionIncompleteReason::UnsupportedSemantic(semantic)) => {
                 let frontier = retained_gap_frontiers
                     .iter()
                     .find(|frontier| frontier.semantic == *semantic)?;
@@ -4232,7 +5664,7 @@ fn rust_external_macro_frontiers(
         .collect::<Vec<_>>();
     let mut frontiers = Vec::new();
     for reason in reasons.iter() {
-        let brokk_bifrost_analysis::analyzer::resolution::model::ResolutionIncompleteReason::UnsupportedSemantic(semantic) =
+        let brokk_bifrost_resolution::resolution::model::ResolutionIncompleteReason::UnsupportedSemantic(semantic) =
             reason
         else {
             return None;
@@ -4334,6 +5766,23 @@ fn adapt_definition_answer(
             evidence
                 .iter()
                 .any(|item| item["reason"] == "GeneratedItemSurface")
+        })
+    });
+    let has_inventory_import_conflict = inventory_details.iter().any(|detail| {
+        let parsed: serde_json::Value =
+            serde_json::from_str(detail).expect("an open inventory detail is JSON");
+        parsed["evidence"].as_array().is_some_and(|evidence| {
+            evidence.iter().any(|item| match item["reason"].as_str() {
+                Some(
+                    "InconsistentPrecedence"
+                    | "CyclicExpansion"
+                    | "UnsupportedImportTarget"
+                    | "UnsupportedGlobConflictVisibility"
+                    | "AmbiguousGlobSource",
+                ) => true,
+                Some("UnknownActivation") => item["import_ordinal"].is_i64(),
+                _ => false,
+            })
         })
     });
     let macro_generated_surface = macro_expansion_gaps
@@ -4464,7 +5913,7 @@ fn adapt_definition_answer(
         diagnostics.push(DefinitionLookupDiagnostic {
             claim: None,
             kind: "UnsupportedMacroGeneratedSurface".to_owned(),
-            message: diagnostic_json(serde_json::json!({
+            message: key_sorted_json(serde_json::json!({
                 "evidence": [{
                     "reason": "UnexpandedMacroBoundary",
                     "macro": gap.macro_name,
@@ -4484,7 +5933,7 @@ fn adapt_definition_answer(
         diagnostics.push(DefinitionLookupDiagnostic {
             claim: None,
             kind: "GeneratedItemSurface".to_owned(),
-            message: diagnostic_json(serde_json::json!({
+            message: key_sorted_json(serde_json::json!({
                 "evidence": [{
                     "reason": "GeneratedItemSurface",
                     "semantic": semantic,
@@ -4536,6 +5985,10 @@ fn adapt_definition_answer(
     // A value member reached through a named Rust prelude item is still an
     // open member lookup. The prelude boundary does not establish that the
     // selected member belongs to std.
+    let has_unresolved_consulted_import = answers
+        .iter()
+        .flat_map(|answer| answer.named_reasons.iter())
+        .any(|(name, _)| *name == "UnresolvedConsultedImport");
     let external_boundary = !prelude_value_member_reference
         && canonical_target_count == 0
         && lexical_definition.is_none()
@@ -4543,12 +5996,9 @@ fn adapt_definition_answer(
             attribute_frontier_closure,
             Some(AttributeFrontierClosure::ExplicitExternalImport(_))
         ) || matches!(&completion, ResolutionCompletion::Incomplete(reasons)
-        if reasons.iter().all(|reason| matches!(reason,
-            crate::analyzer::resolution::ResolutionIncompleteReason::OpenBoundary {
-                status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed
-                    | crate::analyzer::structural::BoundaryStatus::ExternalUnknown,
-                ..
-            }
+        if reasons.iter().all(|reason| matches!(
+            classify_rust_incomplete_reason(reason, &[]),
+            RustIncompleteReasonClass::ExternalBoundary(_)
         ))));
     // A selected source or lexical candidate can be only the authored side of
     // an unexpanded generated surface. When the completion contains no other
@@ -4623,11 +6073,10 @@ fn adapt_definition_answer(
         &completion,
         ResolutionCompletion::Incomplete(reasons)
             if reasons.iter().any(|reason| matches!(
-                reason,
-                crate::analyzer::resolution::ResolutionIncompleteReason::OpenBoundary {
-                    status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
-                    ..
-                }
+                classify_rust_incomplete_reason(reason, &[]),
+                RustIncompleteReasonClass::ExternalBoundary(
+                    crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed
+                )
             ))
     );
     let generated_surface_boundary = generated_surface_evidence
@@ -4659,7 +6108,10 @@ fn adapt_definition_answer(
         .iter()
         .any(|diagnostic| diagnostic.kind == "InactiveCfgPlacement");
     if inactive_cfg_boundary {
-        diagnostics.retain(|diagnostic| diagnostic.kind != "UnplacedRoutePrefix");
+        diagnostics.retain(|diagnostic| {
+            diagnostic.kind != "UnplacedRoutePrefix"
+                && diagnostic.kind != "UnresolvedConsultedImport"
+        });
     }
     if !route_head {
         // The resolver classifies the root of a whole route for every segment
@@ -4853,7 +6305,7 @@ fn adapt_definition_answer(
                 claim: None,
                 kind: "GeneratedItemSurface".to_owned(),
                 // #6112: diagnostic JSON keys stay stable across feature unification.
-                message: diagnostic_json(serde_json::json!({
+                message: key_sorted_json(serde_json::json!({
                     "evidence": [{
                         "gap_kind": frontier.kind.evidence_name(),
                         "native_macro_invocation": false,
@@ -4891,7 +6343,7 @@ fn adapt_definition_answer(
         diagnostics.push(DefinitionLookupDiagnostic {
             claim: None,
             kind: kind.to_owned(),
-            message: diagnostic_json(serde_json::json!({
+            message: key_sorted_json(serde_json::json!({
                 "evidence": frontiers.iter().map(|frontier| serde_json::json!({
                     "gap_kind": frontier.kind.evidence_name(),
                     "semantic": project_identity(&frontier.semantic),
@@ -4926,6 +6378,60 @@ fn adapt_definition_answer(
         .collect::<Vec<_>>();
     snapshot_stops.sort_unstable();
     snapshot_stops.dedup();
+    let mut frozen_reasons = answers
+        .iter()
+        .flat_map(|answer| answer.frozen_reasons.iter().copied())
+        .collect::<Vec<_>>();
+    frozen_reasons.sort_unstable_by_key(|entry| entry.semantic);
+    frozen_reasons.dedup();
+    assert!(
+        frozen_reasons
+            .windows(2)
+            .all(|pair| pair[0].semantic != pair[1].semantic),
+        "one semantic cannot have conflicting frozen labels"
+    );
+    let consulted_import_gap = matches!(
+        status,
+        DefinitionLookupStatus::Incomplete | DefinitionLookupStatus::Ambiguous
+    ) && (has_unresolved_consulted_import
+        || has_inventory_import_conflict
+        || answers
+            .iter()
+            .any(|answer| answer.has_rust_import_precedence_conflict)
+        || matches!(
+            &completion,
+            ResolutionCompletion::Incomplete(reasons)
+                if reasons.iter().any(|reason| matches!(
+                    reason,
+                    crate::analyzer::resolution::ResolutionIncompleteReason::CyclicExpansion(_)
+                ))
+        )
+        || diagnostics
+            .iter()
+            .any(|diagnostic| match diagnostic.kind.as_str() {
+                "UnsupportedImportTarget" | "UnsupportedGlobConflictVisibility" => true,
+                "UnknownActivation" => {
+                    serde_json::from_str::<serde_json::Value>(&diagnostic.message)
+                        .ok()
+                        .and_then(|value| value["evidence"].as_array().cloned())
+                        .is_some_and(|evidence| {
+                            evidence.iter().any(|item| item["import_ordinal"].is_i64())
+                        })
+                }
+                _ => false,
+            }));
+    let mut lookup_reasons = Vec::new();
+    if macro_module_head_unbound {
+        lookup_reasons.push(DefinitionLookupReason::MacroModuleHeadUnbound);
+    } else if binding_complete
+        && examined_answers == 0
+        && status == DefinitionLookupStatus::Incomplete
+    {
+        lookup_reasons.push(DefinitionLookupReason::UnprojectedTypeFrontier);
+    }
+    if consulted_import_gap {
+        lookup_reasons.push(DefinitionLookupReason::ConsultedImportGap);
+    }
     // Every helper above reads the bare completion. The typed origin of a
     // stored gap is attached only to the evidence the lookup publishes, where
     // `incomplete_reads` certifies a gap by it.
@@ -4935,22 +6441,14 @@ fn adapt_definition_answer(
         .collect::<Vec<_>>();
     gap_origins.sort_unstable();
     gap_origins.dedup();
-    let outcome = DefinitionLookupOutcome {
+    DefinitionLookupOutcome {
         selected_sites,
         inventory_evidence: None,
         incomplete_evidence: Some(DefinitionLookupEvidence {
             completion: completion.with_gap_origins(&gap_origins),
             snapshot_stops,
-            reasons: if macro_module_head_unbound {
-                vec![DefinitionLookupReason::MacroModuleHeadUnbound]
-            } else if binding_complete
-                && examined_answers == 0
-                && status == DefinitionLookupStatus::Incomplete
-            {
-                vec![DefinitionLookupReason::UnprojectedTypeFrontier]
-            } else {
-                Vec::new()
-            },
+            frozen_reasons,
+            reasons: lookup_reasons,
         }),
         modeled_definitions: Vec::new(),
         status,
@@ -4958,28 +6456,14 @@ fn adapt_definition_answer(
         definitions,
         lexical_definition,
         diagnostics,
-    };
-    brokk_bifrost_analysis::analyzer::usages::get_definition::trace::record_selected_units(
-        &outcome,
-    );
-    // A lexical binding is the answer, so the trace has to carry it as the
-    // selection. The shared lexical constructor records this row for every
-    // other language; the selected Rust operation builds its own outcome and
-    // reached the trace with no selected candidate at all, which let a
-    // consumer read a complete trace whose only row was a rejected peer.
-    if outcome.status == DefinitionLookupStatus::Resolved {
-        brokk_bifrost_analysis::analyzer::usages::get_definition::trace::record_selected_lexical(
-            &outcome,
-        );
     }
-    outcome
 }
 
 fn adapt_type_value(
     query: BoundedReceiverQuery<'_>,
     rust: &RustAnalyzer,
     value: SelectedRustCallerReferenceOutcome<SelectedRustTypeProjection>,
-    operation: &mut SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
 ) -> TypeLookupOutcome {
     let site = query.site;
     match value {
@@ -5037,8 +6521,15 @@ fn adapt_type_answer(
     query: BoundedReceiverQuery<'_>,
     rust: &RustAnalyzer,
     answers: Vec<SelectedRustReferenceAnswer<SelectedRustTypeProjection>>,
-    operation: &mut SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
 ) -> TypeLookupOutcome {
+    for answer in &answers {
+        brokk_bifrost_analysis::analyzer::native_points::join_selected_binding_stop(
+            query.analyzer,
+            answer.resolution.binding().completion(),
+            &[],
+        );
+    }
     let site = query.site;
     let diagnostic_identities = answers
         .iter()
@@ -5168,7 +6659,7 @@ fn adapt_type_answer(
             }
             let generic_shape = answer.resolution.projected_type_shapes().iter().find(|shape| {
                 shape.output_slot() == output_slot && shape.nodes().iter().any(|node| {
-                    matches!(node.form(), brokk_bifrost_analysis::analyzer::resolution::FactProjectedTypeNodeForm::Applied(_))
+                    matches!(node.form(), brokk_bifrost_resolution::resolution::FactProjectedTypeNodeForm::Applied(_))
                 })
             });
             if let Some(shape) = generic_shape {
@@ -5176,7 +6667,7 @@ fn adapt_type_answer(
                     brokk_bifrost_analysis::analyzer::native_points::render_type_shape_with(
                         shape,
                         |node, rendered| {
-                            use brokk_bifrost_analysis::analyzer::resolution::FactProjectedTypeNodeForm;
+                            use brokk_bifrost_resolution::resolution::FactProjectedTypeNodeForm;
                             let head = || {
                                 answer
                                     .projection
@@ -5405,7 +6896,7 @@ fn rust_local_type_alias_display_fqn(
     query: BoundedReceiverQuery<'_>,
     rust: &RustAnalyzer,
     definition: &brokk_bifrost_analysis::analyzer::lexical_definitions::LexicalDefinition,
-    operation: &mut SelectedResolutionOperation<'_, '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
 ) -> Option<String> {
     assert!(
         definition
@@ -5508,13 +6999,78 @@ impl CompleteOutcome<DefinitionLookupOutcome> {
     }
 }
 
+// Predicates stay at their lifecycle sites: these constructors share only
+// the stop diagnostic and projection, never the ordering of authority reads.
+struct RustPointPreflightStop {
+    kind: &'static str,
+    message: &'static str,
+}
+
+const RUST_IDENTITY_AUTHORITY_UNAVAILABLE: RustPointPreflightStop = RustPointPreflightStop {
+    kind: "native_identity_authority_unavailable",
+    message: "selected Rust declaration identity inputs are not authoritative",
+};
+const RUST_SOURCE_MISMATCH: RustPointPreflightStop = RustPointPreflightStop {
+    kind: "native_source_mismatch",
+    message: "supplied Rust reference text is not backed by the admitted selected source",
+};
+
+impl RustPointPreflightStop {
+    fn definition(
+        &self,
+        site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
+    ) -> BoundedResolution<DefinitionLookupOutcome> {
+        unavailable_definition(StopCause::Provider, site, self.kind, self.message)
+            .into_complete_resolution()
+    }
+
+    fn value_type(
+        &self,
+        site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
+    ) -> BoundedResolution<TypeLookupOutcome> {
+        complete_type(
+            site,
+            TypeLookupStatus::Unavailable,
+            self.kind,
+            self.message,
+            TypeLookupTargetKind::ValueExpression,
+        )
+        .into_complete_resolution()
+    }
+}
+
+fn unavailable_definition(
+    cause: StopCause,
+    site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
+    kind: impl Into<String>,
+    message: impl Into<String>,
+) -> CompleteOutcome<DefinitionLookupOutcome> {
+    definition_with_cause(
+        site,
+        DefinitionLookupStatus::Unavailable,
+        kind,
+        message,
+        cause,
+    )
+}
+
 fn complete_definition(
     site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
     status: DefinitionLookupStatus,
     kind: impl Into<String>,
     message: impl Into<String>,
 ) -> CompleteOutcome<DefinitionLookupOutcome> {
-    CompleteOutcome(DefinitionLookupOutcome {
+    definition_with_cause(site, status, kind, message, StopCause::Provider)
+}
+
+fn definition_with_cause(
+    site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
+    status: DefinitionLookupStatus,
+    kind: impl Into<String>,
+    message: impl Into<String>,
+    cause: StopCause,
+) -> CompleteOutcome<DefinitionLookupOutcome> {
+    let mut outcome = DefinitionLookupOutcome {
         selected_sites: Vec::new(),
         inventory_evidence: None,
         incomplete_evidence: None,
@@ -5528,7 +7084,19 @@ fn complete_definition(
             kind: kind.into(),
             message: message.into(),
         }],
-    })
+    };
+    if status == DefinitionLookupStatus::Unavailable {
+        outcome.add_incomplete_reason(DefinitionLookupReason::Execution(cause));
+    }
+    assert!(
+        status != DefinitionLookupStatus::Unavailable
+            || outcome
+                .incomplete_evidence
+                .as_ref()
+                .and_then(|e| e.execution_cause())
+                .is_some()
+    );
+    CompleteOutcome(outcome)
 }
 
 fn complete_type(
@@ -5548,4 +7116,252 @@ fn complete_type(
         }],
         target_kind,
     })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl<'analyzer> RustDefinitionOperationFactory<'analyzer> {
+    pub(crate) fn open_for_test(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome<
+            'analyzer,
+        >,
+    > {
+        Ok(
+            match self.open_concrete_for_test(cancellation)? {
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => {
+                    brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome::Ready(operation)
+                }
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Unavailable(reason) => {
+                    brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome::Unavailable(reason)
+                }
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Stale(reason) => {
+                    brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome::Stale(reason)
+                }
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Cancelled => {
+                    brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome::Cancelled
+                }
+            },
+        )
+    }
+    /// The same operation the factory opens for production callers, with the
+    /// concrete outcome master's tests drive `ready` and macro state through.
+    pub(crate) fn open_concrete_for_test(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome<
+            'analyzer,
+            'analyzer,
+        >,
+    >{
+        self.open_concrete_for_test_with_producer(
+            cancellation,
+            Arc::new(RustSelectedCallContextProducer {
+                analyzer: self.analyzer,
+            }),
+        )
+    }
+
+    fn open_concrete_for_test_with_producer(
+        &self,
+        cancellation: &CancellationToken,
+        producer: Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedLanguageCallContextProducer + 'analyzer>,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome<'analyzer, 'analyzer>,
+    >{
+        self.open_concrete_for_test_with_certifier(
+            cancellation,
+            producer,
+            Arc::new(
+                brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(
+                    &self.rust.inner,
+                ),
+            ),
+        )
+    }
+
+    fn open_concrete_for_test_with_certifier(
+        &self,
+        cancellation: &CancellationToken,
+        producer: Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedLanguageCallContextProducer + 'analyzer>,
+        certifier: Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedAnalyzerServices + 'analyzer>,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome<'analyzer, 'analyzer>,
+    >{
+        let _perf_open = brokk_bifrost_core::profiling::scope("perf_dispatch::factory_open");
+        if self.overlay_inputs.get().is_none() {
+            note_rust_definition_overlay_preparation();
+            let inputs = match self
+                .rust
+                .inner
+                .selected_rust_resolution_overlay_inputs(self.snapshots.as_ref(), cancellation)?
+            {
+                SelectedResolutionOverlayInputsOutcome::Ready {
+                    masks,
+                    content_mounts,
+                } => RustDefinitionOverlayInputs {
+                    masks,
+                    content_mounts,
+                },
+                SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
+                    return Ok(brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Unavailable(reason));
+                }
+                SelectedResolutionOverlayInputsOutcome::Stale(reason) => {
+                    return Ok(brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Stale(reason));
+                }
+                SelectedResolutionOverlayInputsOutcome::Cancelled => {
+                    return Ok(brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Cancelled);
+                }
+            };
+            assert!(
+                self.overlay_inputs.set(inputs).is_ok(),
+                "selected Rust batch overlay inputs initialize once"
+            );
+        }
+        let overlay_inputs = self
+            .overlay_inputs
+            .get()
+            .expect("selected Rust batch overlay inputs were initialized");
+        note_rust_definition_operation_open();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            self.rust.inner.analyzer_store().as_ref(),
+        );
+        let input = self
+            .rust
+            .selected_resolution_operation_input(
+                self.snapshots.as_ref(),
+                &self.languages,
+                &overlay_inputs.masks,
+            )
+            .with_content_mounts(overlay_inputs.content_mounts.clone())
+            .with_language_call_context(
+                producer,
+                Arc::new(
+                    brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(
+                        self.analyzer,
+                    ),
+                ),
+                certifier,
+            )
+            .with_classification_models(
+                brokk_bifrost_analysis::analyzer::i_analyzer::request_classification_models(
+                    self.analyzer,
+                ),
+            );
+        store.open_selected_resolution_operation(input, cancellation).map(
+            |outcome| match outcome {
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(mut operation) => {
+                if macro_frontier_cache_enabled() { operation.install_macro_frontier_reads(Box::new(self.analyzer)); }
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation)
+            }
+            other => other,
+        })
+    }
+}
+
+#[cfg(test)]
+mod definition_only_outcome_tests {
+    use super::CANCEL_DURING_DEFINITION_ADAPTATION;
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+        DefinitionLookupOutcome, DefinitionLookupRequest, DefinitionLookupStatus,
+        resolve_definition_only_batch_with_source_tree,
+    };
+    use brokk_bifrost_core::cancellation::CancellationToken;
+    use std::sync::Arc;
+
+    fn lookup(
+        source: &str,
+        name: &str,
+        cancellation: Option<&CancellationToken>,
+    ) -> DefinitionLookupOutcome {
+        let (fixture, rust) =
+            super::super::test_support::inline_source_project("callable_outcome", source);
+        let file = fixture.file("src/lib.rs");
+        let start = source.rfind(name).unwrap();
+        resolve_definition_only_batch_with_source_tree(
+            &rust,
+            vec![DefinitionLookupRequest {
+                file: file.clone(),
+                line: None,
+                column: None,
+                start_byte: Some(start),
+                end_byte: Some(start + name.len()),
+            }],
+            file,
+            Arc::from(source),
+            None,
+            cancellation,
+        )
+        .pop()
+        .unwrap()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16329: cancellation during callable adaptation was erased"
+    )]
+    fn definition_only_callable_preserves_mid_adaptation_cancellation() {
+        let token = CancellationToken::new();
+        CANCEL_DURING_DEFINITION_ADAPTATION.with(|cancel| cancel.set(true));
+        let result = lookup(
+            "struct S; impl S { fn run(&self) {} } fn f(x: S) { x.run(); }",
+            "run",
+            Some(&token),
+        );
+        assert!(token.is_cancelled(), "adaptation hook must run");
+        assert_eq!(
+            result.status,
+            DefinitionLookupStatus::Cancelled,
+            "{result:#?}"
+        );
+        assert!(
+            result.diagnostics.iter().any(|d| d.kind == "cancelled"),
+            "{result:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16329: ambiguous trait methods lost candidates in definition-only mode"
+    )]
+    fn definition_only_callable_preserves_ambiguous_trait_candidates() {
+        let source = "struct S; trait A { fn run(&self); } trait B { fn run(&self); } impl A for S { fn run(&self) {} } impl B for S { fn run(&self) {} } fn f(x: S) { x.run(); }";
+        let result = lookup(source, "run", None);
+        assert_eq!(
+            result.status,
+            DefinitionLookupStatus::Ambiguous,
+            "{result:#?}"
+        );
+        assert!(result.definitions.len() >= 2, "{result:#?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == "unordered_candidates"),
+            "{result:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16329: incomplete callable binding lost its structured reason"
+    )]
+    fn definition_only_callable_preserves_incomplete_reason() {
+        let source = "pub trait Base { fn base() -> Self; } pub trait Sub: Base + external::Unknown {} pub fn made<T: Sub>() -> T { T::base() }";
+        let result = lookup(source, "base", None);
+        assert_eq!(
+            result.status,
+            DefinitionLookupStatus::Incomplete,
+            "{result:#?}"
+        );
+        assert!(
+            result
+                .incomplete_evidence
+                .as_ref()
+                .is_some_and(|e| matches!(&e.completion, super::ResolutionCompletion::Incomplete(reasons) if !reasons.is_empty())),
+            "{result:#?}"
+        );
+    }
 }

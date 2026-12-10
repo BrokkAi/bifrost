@@ -10,7 +10,7 @@
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
 fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
-    use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned_queries;
+    use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned_queries;
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
     use std::collections::BTreeMap;
     use std::sync::{
@@ -25,7 +25,7 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
-    fn summaries(store: &AnalyzerStore) -> BTreeMap<String, Vec<u8>> {
+    fn summaries(store: &ConcreteAnalyzerStore) -> BTreeMap<String, Vec<u8>> {
         store
             .read_conn()
             .unwrap()
@@ -47,15 +47,16 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
-    fn topologies(store: &AnalyzerStore) -> BTreeMap<String, Vec<u8>> {
+    fn topologies(store: &ConcreteAnalyzerStore) -> BTreeMap<String, Vec<u8>> {
         store
             .read_conn()
             .unwrap()
             .prepare(
-                "SELECT topology.crate_name,topology.topology_digest
-             FROM rust_crate_versions version JOIN rust_crate_topologies topology USING(topology_id)
-             WHERE version.valid_until IS NULL AND topology.target_kind='lib'
-               AND topology.crate_name IN ('a','b','c','d') ORDER BY 1",
+                "SELECT context.crate_name,publication.digest
+             FROM resolution_unit_summary_versions version JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+             JOIN resolution_unit_summary_reads publication USING(summary_id)
+             WHERE version.lang='rust' AND version.valid_until IS NULL AND context.target_kind='lib'
+               AND context.crate_name IN ('a','b','c','d') AND publication.kind='context_publication' ORDER BY 1",
             )
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -67,14 +68,16 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
-    fn published_references(store: &AnalyzerStore) -> (i64, String) {
+    fn published_references(store: &ConcreteAnalyzerStore) -> (i64, String) {
         let conn = store.read_conn().unwrap();
         let expected:BTreeMap<(String,String),(i64,i64)>=conn.prepare(
-            "SELECT exports.namespace,exports.name,exports.declaration_blob_id,exports.declaration_site
-             FROM rust_crate_versions version JOIN rust_crate_topologies topology USING(topology_id)
-             JOIN rust_crate_exports exports USING(topology_id)
-             WHERE version.valid_until IS NULL AND topology.crate_name='a' AND topology.target_kind='lib'
-               AND exports.module_path='crate' AND exports.name IN ('Token','Service','value')"
+            "SELECT alternative.namespace,alternative.name,member.blob_id,alternative.target_site
+             FROM resolution_unit_summary_versions version JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+             JOIN rust_resolution_unit_summary_binding_owners owner USING(summary_id)
+             JOIN rust_resolution_unit_summary_binding_alternatives alternative USING(summary_id,owner_handle)
+             JOIN resolution_unit_summary_members member ON member.summary_id=alternative.summary_id AND member.member_ordinal=alternative.target_member_ordinal
+             WHERE version.lang='rust' AND version.valid_until IS NULL AND context.crate_name='a' AND context.target_kind='lib'
+               AND owner.module_path='crate' AND alternative.origin='declaration' AND alternative.name IN ('Token','Service','value')"
         ).unwrap().query_map([],|row|Ok(((row.get(0)?,row.get(1)?),(row.get(2)?,row.get(3)?))))
             .unwrap().collect::<rusqlite::Result<_>>().unwrap();
         assert!(
@@ -84,12 +87,12 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
         let expected_symbols: BTreeSet<_> = expected.keys().cloned().collect();
         type BindingCoordinates = (String, String, String, Option<i64>, Option<i64>);
         let exports:Vec<BindingCoordinates>=conn.prepare(
-            "SELECT topology.crate_name,exports.namespace,exports.name,exports.declaration_blob_id,exports.declaration_site
-             FROM rust_crate_versions version JOIN rust_crate_topologies topology USING(topology_id)
-             JOIN rust_crate_exports exports USING(topology_id)
-             WHERE version.valid_until IS NULL AND topology.crate_name IN ('b','c','d') AND topology.target_kind='lib'
+            "SELECT context.crate_name,exports.namespace,exports.name,exports.declaration_member_ordinal,exports.declaration_site_surface_ordinal
+             FROM resolution_unit_summary_versions version JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+             JOIN rust_resolution_unit_summary_exports_surface exports USING(summary_id)
+             WHERE version.lang='rust' AND version.valid_until IS NULL AND context.crate_name IN ('b','c','d') AND context.target_kind='lib'
                AND exports.module_path='crate' AND exports.name IN ('Token','Service','value')
-               AND exports.target_crate_key=(SELECT t.crate_key FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id) WHERE v.valid_until IS NULL AND t.crate_name='a' AND t.target_kind='lib')
+               AND exports.target_unit_key=(SELECT v.unit_key FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND t.crate_name='a' AND t.target_kind='lib')
                AND exports.target_module_path='crate' AND exports.target_name=exports.name ORDER BY 1,2,3"
         ).unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
             .unwrap().collect::<rusqlite::Result<_>>().unwrap();
@@ -112,16 +115,16 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
             assert_eq!(symbols, expected_symbols, "{unit} export inventory");
         }
         let bindings:Vec<BindingCoordinates>=conn.prepare(
-            "SELECT topology.crate_name,alternative.namespace,alternative.name,alternative.declaration_blob_id,alternative.declaration_site
-             FROM rust_crate_versions version JOIN rust_crate_topologies topology USING(topology_id)
-             JOIN rust_crate_binding_owners owner USING(topology_id)
-             JOIN rust_crate_binding_alternatives alternative USING(owner_id)
-             WHERE version.valid_until IS NULL AND topology.crate_name IN ('b','c','d') AND topology.target_kind='lib'
+            "SELECT context.crate_name,alternative.namespace,alternative.name,alternative.target_member_ordinal,alternative.target_site
+             FROM resolution_unit_summary_versions version JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+             JOIN rust_resolution_unit_summary_binding_owners owner USING(summary_id)
+             JOIN rust_resolution_unit_summary_binding_alternatives alternative USING(summary_id,owner_handle)
+             WHERE version.lang='rust' AND version.valid_until IS NULL AND context.crate_name IN ('b','c','d') AND context.target_kind='lib'
                AND owner.kind='module' AND owner.module_path='crate'
                AND alternative.name IN ('Token','Service','value') AND alternative.origin='named_import'
-               AND alternative.target_crate_key=(SELECT t.crate_key FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id) WHERE v.valid_until IS NULL AND t.crate_name='a' AND t.target_kind='lib')
+               AND alternative.target_unit_key=(SELECT v.unit_key FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND t.crate_name='a' AND t.target_kind='lib')
                AND alternative.target_module_path='crate' AND alternative.target_name=alternative.name
-               AND alternative.target_kind='declaration' ORDER BY 1,2,3"
+               AND alternative.target_form='foreign' ORDER BY 1,2,3"
         ).unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
             .unwrap().collect::<rusqlite::Result<_>>().unwrap();
         let mut dense = BTreeMap::<String, BTreeSet<(String, String)>>::new();
@@ -148,25 +151,20 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
                 "{bindings:?}"
             );
         }
-        type ImplReference = (
-            String,
-            Option<i64>,
-            Option<i64>,
-            Option<String>,
-            String,
-            String,
-        );
+        type ImplReference = (String, Option<i64>, String, String);
         let implementations:Vec<ImplReference>=conn.prepare(
-            "SELECT topology.crate_name,impl.trait_declaration_blob_id,impl.trait_declaration_site,impl.trait_rel_path,
-             impl.trait_declaring_module_path,impl.trait_declaring_name
-             FROM rust_crate_versions version JOIN rust_crate_topologies topology USING(topology_id)
-             JOIN rust_crate_trait_impls impl USING(topology_id)
-             WHERE version.valid_until IS NULL AND topology.crate_name IN ('c','d') AND topology.target_kind='lib'
-             AND impl.trait_declaring_crate_key=(SELECT t.crate_key FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id) WHERE v.valid_until IS NULL AND t.crate_name='a' AND t.target_kind='lib')
-             AND impl.subject_declaring_crate_key=topology.crate_key
-             AND impl.subject_declaration_blob_id IS NOT NULL AND impl.subject_declaration_site IS NOT NULL
+            "SELECT context.crate_name,trait.local_target_member_ordinal,trait.target_module_path,identity.spelling
+             FROM resolution_unit_summary_versions version JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+             JOIN rust_resolution_unit_summary_trait_endpoints_surface trait USING(summary_id)
+             JOIN rust_resolution_unit_summary_trait_endpoints_surface subject USING(summary_id,member_ordinal,owner_module_path,relation_surface_ordinal)
+             JOIN resolution_identities identity ON identity.id=trait.target_identity_id
+             WHERE version.lang='rust' AND version.valid_until IS NULL AND context.crate_name IN ('c','d') AND context.target_kind='lib'
+             AND trait.endpoint_role='trait' AND trait.endpoint_state='resolved'
+             AND subject.endpoint_role='subject' AND subject.endpoint_state='resolved'
+             AND trait.target_unit_key=(SELECT v.unit_key FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND t.crate_name='a' AND t.target_kind='lib')
+             AND subject.target_unit_key=version.unit_key AND subject.local_target_member_ordinal IS NOT NULL
              ORDER BY 1"
-        ).unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)))
+        ).unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))
             .unwrap().collect::<rusqlite::Result<_>>().unwrap();
         assert_eq!(
             implementations
@@ -176,9 +174,9 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
             ["c", "d"],
             "{implementations:?}"
         );
-        for (_, blob, site, path, module, name) in &implementations {
+        for (_, member, module, name) in &implementations {
             assert!(
-                blob.is_none() && site.is_none() && path.is_none(),
+                member.is_none(),
                 "foreign impl coordinate: {implementations:?}"
             );
             assert_eq!((module.as_str(), name.as_str()), ("crate", "Service"));
@@ -195,7 +193,7 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
-    fn reverse_consumers(store: &AnalyzerStore) -> BTreeMap<String, Vec<u8>> {
+    fn reverse_consumers(store: &ConcreteAnalyzerStore) -> BTreeMap<String, Vec<u8>> {
         let mut conn = store.read_conn().unwrap();
         let (workspace, generation, revision): (String, i64, i64) = conn
             .query_row(
@@ -205,16 +203,21 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
             )
             .unwrap();
         let snapshot = WorkspaceSnapshotId {
-            workspace_id: brokk_bifrost_analysis::analyzer::store::WorkspaceId(workspace.clone()),
+            workspace_id: brokk_bifrost_store::analyzer::store::WorkspaceId(workspace.clone()),
             lang: "rust".into(),
-            generation: brokk_bifrost_analysis::analyzer::store::GenerationId::from_persisted(generation),
+            generation: brokk_bifrost_store::analyzer::store::GenerationId::from_persisted(generation),
             revision,
         };
-        store.select_workspace_snapshots(&mut conn, &WorkspaceSnapshots::from_iter([("rust".into(), snapshot)])).unwrap();
+        store
+            .select_workspace_snapshots(
+                &mut conn,
+                &WorkspaceSnapshots::from_iter([("rust".into(), snapshot)]),
+            )
+            .unwrap();
         let units:BTreeMap<String,Vec<u8>>=conn.prepare(
-            "SELECT topology.crate_name,topology.crate_key FROM rust_crate_versions version
-             JOIN rust_crate_topologies topology USING(topology_id)
-             WHERE version.valid_until IS NULL AND topology.target_kind='lib' AND topology.crate_name IN ('a','b','c','d')"
+            "SELECT context.crate_name,version.unit_key FROM resolution_unit_summary_versions version
+             JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+             WHERE version.lang='rust' AND version.valid_until IS NULL AND context.target_kind='lib' AND context.crate_name IN ('a','b','c','d')"
         ).unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
         let pin = pinned_queries()
             .into_iter()
@@ -236,7 +239,7 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
                         )
                     ])
                     .unwrap(),
-                    brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::rust_unit_summary_derivation_identity(),
+                    brokk_bifrost_store::analyzer::store::rust_unit_summaries::rust_unit_summary_derivation_identity(),
                     "[]"
                 ],
                 |row| row.get(0),
@@ -255,10 +258,10 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
             "direct and foreign readers include all three consumer units: {consumers:?}"
         );
         let direct:BTreeSet<String>=conn.prepare(
-            "SELECT DISTINCT topology.crate_name FROM rust_crate_versions version JOIN rust_crate_topologies topology USING(topology_id)
-             JOIN rust_crate_dependencies dependency USING(topology_id)
-             WHERE version.valid_until IS NULL AND topology.crate_name IN ('b','c','d') AND topology.target_kind='lib'
-               AND dependency.dependency_crate_key=?1"
+            "SELECT DISTINCT context.crate_name FROM resolution_unit_summary_versions version JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+             JOIN resolution_unit_summary_dependencies dependency USING(summary_id)
+             WHERE version.lang='rust' AND version.valid_until IS NULL AND context.crate_name IN ('b','c','d') AND context.target_kind='lib'
+               AND dependency.dependency_unit_key=?1"
         ).unwrap().query_map([&units["a"]],|row|row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
         assert_eq!(
             direct,
@@ -278,18 +281,50 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
     ) {
         let fresh = project.certified_workspace_analyzer(config);
         assert_eq!(
-            topologies(warm.store().unwrap().as_ref()),
-            topologies(fresh.store().unwrap().as_ref())
+            topologies(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    warm.store().unwrap().as_ref()
+                )
+            ),
+            topologies(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    fresh.store().unwrap().as_ref()
+                )
+            )
         );
         assert_eq!(
-            summaries(warm.store().unwrap().as_ref()),
-            summaries(fresh.store().unwrap().as_ref())
+            summaries(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    warm.store().unwrap().as_ref()
+                )
+            ),
+            summaries(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    fresh.store().unwrap().as_ref()
+                )
+            )
         );
         assert_eq!(
-            live_crate_rows(&warm.store().unwrap().read_conn().unwrap()),
-            live_crate_rows(&fresh.store().unwrap().read_conn().unwrap())
+            live_crate_rows(
+                &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    warm.store().unwrap().as_ref()
+                )
+                .read_conn()
+                .unwrap()
+            ),
+            live_crate_rows(
+                &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    fresh.store().unwrap().as_ref()
+                )
+                .read_conn()
+                .unwrap()
+            )
         );
-        published_references(fresh.store().unwrap().as_ref());
+        published_references(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                fresh.store().unwrap().as_ref(),
+            ),
+        );
         let paths = [
             "a/src/lib.rs",
             "b/src/lib.rs",
@@ -334,18 +369,38 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
             config.clone(),
         )
         .unwrap();
-        let initial = topologies(warm.store().unwrap().as_ref());
+        let initial = topologies(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                warm.store().unwrap().as_ref(),
+            ),
+        );
         assert_eq!(
             initial.keys().map(String::as_str).collect::<Vec<_>>(),
             ["a", "b", "c", "d"]
         );
         let mut previous_keys = initial;
-        let a_output = summaries(warm.store().unwrap().as_ref())["a"].clone();
-        let mut previous = published_references(warm.store().unwrap().as_ref());
-        let keys = reverse_consumers(warm.store().unwrap().as_ref());
+        let a_output = summaries(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                warm.store().unwrap().as_ref(),
+            ),
+        )["a"]
+            .clone();
+        let mut previous = published_references(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                warm.store().unwrap().as_ref(),
+            ),
+        );
+        let keys = reverse_consumers(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                warm.store().unwrap().as_ref(),
+            ),
+        );
         let mut case_counts = Vec::new();
         for literal in [2, 3] {
-            let store = warm.store().unwrap().clone();
+            let store_owner = std::sync::Arc::clone(warm.store().unwrap());
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                store_owner.as_ref(),
+            );
             if capacity.is_none() && literal == 2 {
                 store.observe_rust_content_consumer_queries_for_test();
             }
@@ -358,11 +413,19 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
             assert!(statements > 0);
             case_counts.push(statements);
             assert_eq!(
-                summaries(warm.store().unwrap().as_ref())["a"],
+                summaries(
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                        warm.store().unwrap().as_ref()
+                    )
+                )["a"],
                 a_output,
                 "literal edits keep A's symbolic output"
             );
-            let current = published_references(warm.store().unwrap().as_ref());
+            let current = published_references(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    warm.store().unwrap().as_ref(),
+                ),
+            );
             assert_ne!(
                 current.0, previous.0,
                 "the defining blob coordinate changed"
@@ -373,7 +436,11 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
                     .unwrap()
                     .to_string()
             );
-            let moved = topologies(warm.store().unwrap().as_ref());
+            let moved = topologies(
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    warm.store().unwrap().as_ref(),
+                ),
+            );
             assert_ne!(moved["a"], previous_keys["a"], "the defining unit changed");
             for unit in ["b", "c", "d"] {
                 assert_eq!(
@@ -407,13 +474,26 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
                     "certified B must be excluded by the consumer query: {certificate:?}"
                 );
             }
-            drop(store);
+            drop(store_owner);
             previous_keys = moved;
-            assert_eq!(reverse_consumers(warm.store().unwrap().as_ref()), keys);
+            assert_eq!(
+                reverse_consumers(
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                        warm.store().unwrap().as_ref()
+                    )
+                ),
+                keys
+            );
             compare_fresh(&project, &warm, config.clone());
             previous = current;
             if literal == 2 {
-                let before = live_crate_rows(&warm.store().unwrap().read_conn().unwrap());
+                let before = live_crate_rows(
+                    &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                        warm.store().unwrap().as_ref(),
+                    )
+                    .read_conn()
+                    .unwrap(),
+                );
                 drop(warm);
                 // Keep the same no-GC contract across the reopen and next update.
                 warm = WorkspaceAnalyzer::build_persisted_without_automatic_gc(
@@ -422,11 +502,21 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
                 )
                 .unwrap();
                 assert_eq!(
-                    live_crate_rows(&warm.store().unwrap().read_conn().unwrap()),
+                    live_crate_rows(
+                        &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                            warm.store().unwrap().as_ref()
+                        )
+                        .read_conn()
+                        .unwrap()
+                    ),
                     before,
                     "reopening cannot revive stale retained evidence"
                 );
-                published_references(warm.store().unwrap().as_ref());
+                published_references(
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                        warm.store().unwrap().as_ref(),
+                    ),
+                );
             }
         }
         counts.push((capacity, case_counts));
@@ -450,7 +540,11 @@ fn dirty_frontier_chains_compare_current_pass_outputs_before_cutoff() {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn summaries(workspace: &WorkspaceAnalyzer) -> BTreeMap<String, (i64, Vec<u8>)> {
-        let conn = workspace.store().unwrap().read_conn().unwrap();
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
         conn.prepare(
             "SELECT context.crate_name,summary.summary_id,summary.output_digest
           FROM resolution_unit_summary_versions version
@@ -499,8 +593,20 @@ fn dirty_frontier_chains_compare_current_pass_outputs_before_cutoff() {
         );
         let fresh = project.certified_workspace_analyzer(config);
         assert_eq!(
-            live_crate_rows(&updated.store().unwrap().read_conn().unwrap()),
-            live_crate_rows(&fresh.store().unwrap().read_conn().unwrap())
+            live_crate_rows(
+                &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    updated.store().unwrap().as_ref()
+                )
+                .read_conn()
+                .unwrap()
+            ),
+            live_crate_rows(
+                &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    fresh.store().unwrap().as_ref()
+                )
+                .read_conn()
+                .unwrap()
+            )
         );
         assert_eq!(
             after
@@ -528,10 +634,10 @@ fn body_edits_reuse_symbolic_consumers_in_read_and_unread_files() {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn selected_b(workspace: &WorkspaceAnalyzer) -> (i64, Vec<u8>) {
-        workspace.store().unwrap().read_conn().unwrap().query_row(
-            "SELECT topology.topology_id,topology.crate_key FROM rust_crate_versions version
-             JOIN rust_crate_topologies topology USING(topology_id)
-             WHERE version.valid_until IS NULL AND topology.crate_name='b' AND topology.target_kind='lib'",
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(workspace.store().unwrap().as_ref()).read_conn().unwrap().query_row(
+            "SELECT version.summary_id,version.unit_key FROM resolution_unit_summary_versions version
+             JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+             WHERE version.lang='rust' AND version.valid_until IS NULL AND context.crate_name='b' AND context.target_kind='lib'",
             [], |row|Ok((row.get(0)?,row.get(1)?))).unwrap()
     }
     for changed_file in ["unread", "read"] {
@@ -575,8 +681,20 @@ fn body_edits_reuse_symbolic_consumers_in_read_and_unread_files() {
             "{changed_file}: warm and fresh answers, byte ranges and completion"
         );
         assert_eq!(
-            live_crate_rows(&updated.store().unwrap().read_conn().unwrap()),
-            live_crate_rows(&fresh.store().unwrap().read_conn().unwrap())
+            live_crate_rows(
+                &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    updated.store().unwrap().as_ref()
+                )
+                .read_conn()
+                .unwrap()
+            ),
+            live_crate_rows(
+                &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    fresh.store().unwrap().as_ref()
+                )
+                .read_conn()
+                .unwrap()
+            )
         );
     }
 }
@@ -590,23 +708,35 @@ fn body_edits_reuse_symbolic_consumers_in_read_and_unread_files() {
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
 fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
-    fn refuse_consumed_count(conn: &Connection, key: &[u8;32]) -> usize {
+    fn refuse_consumed_count(conn: &Connection, key: &[u8; 32]) -> usize {
         // The M6-0 trigger invalidates own walk state on any header update.
         // Preserve that independent witness so this mutation isolates the
         // consumed-proof refusal rather than forcing an unknown-input walk.
-        let walk: (i64,i64,i64,i64) = conn.query_row(
-            "SELECT state.summary_id,state.forced,state.walk_unbounded,state.depth_capped
+        let walk: (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT state.summary_id,state.forced,state.walk_unbounded,state.depth_capped
              FROM rust_resolution_unit_summary_walk_state state
              JOIN resolution_unit_summary_versions version USING(summary_id)
              WHERE version.unit_key=?1 AND version.valid_until IS NULL",
-            [key.as_slice()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))
-        ).unwrap();
-        let changed = conn.execute("UPDATE resolution_unit_summaries SET consumed_count=NULL WHERE summary_id=?1", [walk.0]).unwrap();
-        conn.execute("INSERT INTO rust_resolution_unit_summary_walk_state VALUES(?1,?2,?3,?4)",params![walk.0,walk.1,walk.2,walk.3]).unwrap();
+                [key.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE resolution_unit_summaries SET consumed_count=NULL WHERE summary_id=?1",
+                [walk.0],
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO rust_resolution_unit_summary_walk_state VALUES(?1,?2,?3,?4)",
+            params![walk.0, walk.1, walk.2, walk.3],
+        )
+        .unwrap();
         changed
     }
     for retention_bytes in [1, 256 * 1024 * 1024] {
-        use brokk_bifrost_analysis::analyzer::store::rust_crates::derivation::take_selected_publication_events_for_test;
+        use brokk_bifrost_store::analyzer::store::rust_crates::derivation::take_selected_publication_events_for_test;
         use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
         use std::collections::BTreeMap;
         let original = "pub struct Token;\npub fn value(input:u8)->u8 { input }\n";
@@ -630,9 +760,11 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         let workspace =
             WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
                 .unwrap();
-        let store = workspace.store().unwrap();
-        let keys:BTreeMap<String,[u8;32]>=store.read_conn().unwrap().prepare("SELECT t.crate_name,t.crate_key FROM rust_crate_topologies t JOIN rust_crate_versions v USING(topology_id) WHERE v.valid_until IS NULL").unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
-        let rows=store.read_conn().unwrap().query_row("SELECT (SELECT count(*) FROM rust_content_frontiers),(SELECT count(*) FROM rust_frontier_providers),(SELECT count(*) FROM rust_frontier_readers),(SELECT count(*) FROM rust_frontier_footprints_v2)",[],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?))).unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let keys:BTreeMap<String,[u8;32]>=store.read_conn().unwrap().prepare("SELECT t.crate_name,v.unit_key FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL").unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        let rows=store.read_conn().unwrap().query_row("SELECT (SELECT count(*) FROM rust_content_frontiers),(SELECT count(*) FROM rust_frontier_providers),(SELECT count(*) FROM rust_frontier_readers_v2),(SELECT count(*) FROM rust_frontier_footprints_v3)",[],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?))).unwrap();
         assert!(
             rows.0 > 0 && rows.1 > 0 && rows.2 > 0 && rows.3 > 0,
             "seed rows {rows:?}"
@@ -642,10 +774,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         // A real populated store at the prior schema has no key proofs. Rotate
         // its currency certificate back too, so the first upgraded derivation
         // must seed evidence even when its immutable topology already exists.
-        let mut conn = Connection::open(&database).unwrap();
-        let previous =
-            brokk_bifrost_core::cache_db::test_pre_reloadable_frontier_evidence_migration_version();
-        brokk_bifrost_core::cache_db::test_rewind_schema_to_migration(&mut conn, previous);
+        let conn = Connection::open(&database).unwrap();
         conn.execute(
             "UPDATE rust_crate_reconciliations SET derivation_identity=?1",
             [derivation_identity_before_last_token().as_slice()],
@@ -656,14 +785,14 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
             WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
                 .unwrap();
         assert!(
-            upgraded
-                .store()
-                .unwrap()
-                .read_conn()
-                .unwrap()
-                .query_row("SELECT count(*) FROM rust_content_frontiers", [], |row| row
-                    .get::<_, i64>(0))
-                .unwrap()
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                upgraded.store().unwrap().as_ref()
+            )
+            .read_conn()
+            .unwrap()
+            .query_row("SELECT count(*) FROM rust_content_frontiers", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap()
                 > 0,
             "first upgraded derivation must seed"
         );
@@ -699,41 +828,41 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
             WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
                 .unwrap();
         assert!(
-            recovered
-                .store()
-                .unwrap()
-                .cache_budget
-                .rust_frontier_counts_for_test()[0]
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                recovered.store().unwrap().as_ref()
+            )
+            .cache_budget
+            .rust_frontier_counts_for_test()[0]
                 <= 1,
             "only A can need recovery; B/C must wait then batch after its equal interface: {:?}",
-            recovered
-                .store()
-                .unwrap()
-                .cache_budget
-                .rust_frontier_counts_for_test()
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                recovered.store().unwrap().as_ref()
+            )
+            .cache_budget
+            .rust_frontier_counts_for_test()
         );
-        let recovered_headers = recovered
-            .store()
-            .unwrap()
-            .read_conn()
-            .unwrap()
-            .prepare(
-                "SELECT versions.unit_key, versions.summary_id, summaries.interface_digest
+        let recovered_headers = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            recovered.store().unwrap().as_ref(),
+        )
+        .read_conn()
+        .unwrap()
+        .prepare(
+            "SELECT versions.unit_key, versions.summary_id, summaries.interface_digest
              FROM resolution_unit_summary_versions versions
              JOIN resolution_unit_summaries summaries USING(summary_id)
              WHERE versions.valid_until IS NULL ORDER BY versions.unit_key",
-            )
-            .unwrap()
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
         assert_eq!(
             old_headers, recovered_headers,
             "A's repair keeps its interface and the carried B/C headers"
@@ -781,7 +910,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
             let repaired =
                 WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
                     .unwrap();
-            let actual: Vec<u8> = repaired.store().unwrap().read_conn().unwrap().query_row(
+            let actual: Vec<u8> = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(repaired.store().unwrap().as_ref()).read_conn().unwrap().query_row(
                 "SELECT consumed.consumed_interface_digest FROM resolution_unit_summary_versions version
                  JOIN resolution_unit_summary_consumed_units consumed USING(summary_id)
                  WHERE version.unit_key=?1 AND version.valid_until IS NULL AND consumed.consumed_unit_key=?2",
@@ -797,29 +926,37 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         let workspace =
             WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
                 .unwrap();
-        let before = workspace
-            .store()
-            .unwrap()
-            .cache_budget
-            .rust_frontier_counts_for_test();
+        let before = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        )
+        .cache_budget
+        .rust_frontier_counts_for_test();
         assert_eq!(before[0], 0, "proven unchanged reopen must not load proofs");
-        take_selected_publication_events_for_test(workspace.store().unwrap());
-        workspace
-            .store()
-            .unwrap()
-            .cache_budget
-            .reset_rust_frontier_acquisition_peak_for_test();
+        take_selected_publication_events_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            ),
+        );
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        )
+        .cache_budget
+        .reset_rust_frontier_acquisition_peak_for_test();
         let source = format!("fn private_helper() {{\n}}\n{original}");
         let file = project.file("a/src/lib.rs");
         file.write(&source).unwrap();
         let updated = workspace.update(&BTreeSet::from([file.clone()]));
-        let events = take_selected_publication_events_for_test(updated.store().unwrap());
+        let events = take_selected_publication_events_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref(),
+            ),
+        );
         assert_eq!(
-            updated
-                .store()
-                .unwrap()
-                .cache_budget
-                .rust_frontier_acquisition_peak_for_test(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+            .cache_budget
+            .rust_frontier_acquisition_peak_for_test(),
             1,
             "independent capture families must verify with at most one live arena"
         );
@@ -837,11 +974,11 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
                 "dependent derive_exports runs once after private edit: {name}: {events:?}"
             );
         }
-        let after = updated
-            .store()
-            .unwrap()
-            .cache_budget
-            .rust_frontier_counts_for_test();
+        let after = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.store().unwrap().as_ref(),
+        )
+        .cache_budget
+        .rust_frontier_counts_for_test();
         assert!(
             after[0] > before[0] && after[1] > before[1],
             "independent capture families must reload and verify: {before:?}->{after:?}"
@@ -855,32 +992,60 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
             crate::engine_tests::rust_unit_summaries::tests::rendered_rust_answers(&fresh, &paths)
         );
         // Refuse ordinary reuse explicitly, after the same private helper
-        // insertion. The unknown B header must recover its durable foreign
-        // proof, verify the complete keys, and seal the header again. The
-        // consumer C still waits for B and then uses its equal interface.
+        // insertion. The damaged B summary must be replaced before a frontier
+        // can authorize reuse. C still waits for B and uses its equal interface.
         drop(workspace);
         drop(updated);
         let conn = Connection::open(&database).unwrap();
+        let damaged_summary: i64 = conn.query_row(
+            "SELECT summary_id FROM resolution_unit_summary_versions WHERE unit_key=?1 AND valid_until IS NULL",
+            [keys["b"].as_slice()], |row| row.get(0),
+        ).unwrap();
         assert_eq!(refuse_consumed_count(&conn, &keys["b"]), 1);
         drop(conn);
         let updated =
             WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
                 .unwrap();
-        let recovered = updated
-            .store()
-            .unwrap()
-            .cache_budget
-            .rust_frontier_counts_for_test();
-        assert!(
-            recovered[0] > 0 && recovered[1] > 0,
-            "unknown header must reload and verify durable evidence: {after:?}->{recovered:?}"
+        let recovered = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.store().unwrap().as_ref(),
+        )
+        .cache_budget
+        .rust_frontier_counts_for_test();
+        let (replacement, intact): (i64, bool) = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.store().unwrap().as_ref(),
+        ).read_conn().unwrap().query_row(
+            "SELECT v.summary_id, s.publication_state='complete'
+               AND s.member_count=(SELECT count(*) FROM resolution_unit_summary_members WHERE summary_id=s.summary_id)
+               AND s.export_count=(SELECT count(*) FROM resolution_unit_summary_exports WHERE summary_id=s.summary_id)
+               AND s.import_count=(SELECT count(*) FROM resolution_unit_summary_imports WHERE summary_id=s.summary_id)
+               AND s.consumed_count IS NOT NULL
+               AND s.consumed_count=(SELECT count(*) FROM resolution_unit_summary_consumed_units WHERE summary_id=s.summary_id)
+               AND EXISTS(SELECT 1 FROM rust_resolution_unit_summary_walk_state WHERE summary_id=s.summary_id)
+               AND EXISTS(SELECT 1 FROM rust_resolution_unit_summary_contexts WHERE summary_id=s.summary_id)
+             FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id)
+             WHERE v.unit_key=?1 AND v.valid_until IS NULL",
+            [keys["b"].as_slice()], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).unwrap();
+        let events = brokk_bifrost_store::analyzer::store::rust_crates::take_s1_events_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref(),
+            ),
         );
+        use brokk_bifrost_store::analyzer::store::rust_crates::S1Event;
+        let fresh_event_index = events.iter().position(|event| matches!(event,
+            S1Event::ExporterStarted(key) | S1Event::SummaryDeriveStarted(key) if *key == keys["b"]
+        )).expect("damaged B must be freshly derived");
+        assert!(!events[..fresh_event_index].iter().any(|event| matches!(event,
+            S1Event::Hit(key) | S1Event::LegacyTopologyVerified(key) if *key == keys["b"]
+        )), "the damaged summary must not authorize a frontier: {events:?}");
+        // The writer may repair a damaged summary in place after fresh derivation.
+        assert!(intact, "damaged={damaged_summary}, replacement={replacement}");
         assert_eq!(
-            updated
-                .store()
-                .unwrap()
-                .cache_budget
-                .rust_frontier_acquisition_peak_for_test(),
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                updated.store().unwrap().as_ref()
+            )
+            .cache_budget
+            .rust_frontier_acquisition_peak_for_test(),
             1
         );
         assert_eq!(
@@ -898,7 +1063,11 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         let public_source = source.replace("input:u8)->u8", "input:u64)->u64");
         file.write(&public_source).unwrap();
         let public = updated.update(&BTreeSet::from([file.clone()]));
-        let events = take_selected_publication_events_for_test(public.store().unwrap());
+        let events = take_selected_publication_events_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                public.store().unwrap().as_ref(),
+            ),
+        );
         assert!(
             events.iter().any(|event| event.consumer == keys["a"]),
             "signature control did not re-derive the edited provider: {events:?}"
@@ -911,43 +1080,47 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         // Reopen after replacing the durable producer so a retained v2 proof
         // cannot satisfy this control at either retention budget.
         let legacy =
-            brokk_bifrost_analysis::analyzer::store::rust_crates::legacy_crate_identity_for_test();
+            brokk_bifrost_store::analyzer::store::rust_crates::legacy_crate_identity_for_test();
         let dependent = keys["b"];
-        public
-            .store()
-            .unwrap()
-            .conn
-            .execute_fixture(move |conn| {
-                conn.execute(
-                    "UPDATE rust_content_frontiers SET derivation_identity=?1",
-                    [legacy.as_slice()],
-                )?;
-                assert!(conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM rust_content_frontiers
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            public.store().unwrap().as_ref(),
+        )
+        .conn
+        .execute_fixture(move |conn| {
+            conn.execute(
+                "UPDATE rust_content_frontiers SET derivation_identity=?1",
+                [legacy.as_slice()],
+            )?;
+            assert!(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM rust_content_frontiers
                      WHERE consumer_unit=?1 AND derivation_identity=?2)",
-                    rusqlite::params![dependent.as_slice(), legacy.as_slice()],
-                    |row| row.get::<_, bool>(0),
-                )?);
-                Ok::<_, rusqlite::Error>(())
-            })
-            .unwrap();
+                rusqlite::params![dependent.as_slice(), legacy.as_slice()],
+                |row| row.get::<_, bool>(0),
+            )?);
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
         drop(public);
         drop(updated);
         let public =
             WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
                 .unwrap();
-        take_selected_publication_events_for_test(public.store().unwrap());
-        public
-            .store()
-            .unwrap()
-            .observe_rust_content_consumer_queries_for_test();
+        take_selected_publication_events_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                public.store().unwrap().as_ref(),
+            ),
+        );
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            public.store().unwrap().as_ref(),
+        )
+        .observe_rust_content_consumer_queries_for_test();
         file.write(format!("fn another_private_helper() {{}}\n{public_source}"))
             .unwrap();
         let rebuilt = public.update(&BTreeSet::from([file.clone()]));
-        let consumer_queries = rebuilt
-            .store()
-            .unwrap()
-            .take_rust_content_consumer_queries_for_test();
+        let consumer_queries = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            rebuilt.store().unwrap().as_ref(),
+        )
+        .take_rust_content_consumer_queries_for_test();
         let legacy_certificate = consumer_queries
             .iter()
             .find(|event| event.changed.contains(&keys["a"]))
@@ -960,7 +1133,11 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
             legacy_certificate.candidates.contains(&keys["b"]),
             "uncertified B must remain a real fallback candidate: {legacy_certificate:?}"
         );
-        let events = take_selected_publication_events_for_test(rebuilt.store().unwrap());
+        let events = take_selected_publication_events_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                rebuilt.store().unwrap().as_ref(),
+            ),
+        );
         assert!(
             events.iter().any(|event| event.consumer == keys["b"]),
             "old frontier recipe authorized dependent reuse instead of full derivation: {events:?}"
@@ -976,7 +1153,11 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         file.write(public_source.replace("pub struct Token;", "pub struct RenamedToken;"))
             .unwrap();
         let renamed = rebuilt.update(&BTreeSet::from([file]));
-        let events = take_selected_publication_events_for_test(renamed.store().unwrap());
+        let events = take_selected_publication_events_for_test(
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                renamed.store().unwrap().as_ref(),
+            ),
+        );
         assert!(
             events.iter().any(|event| event.consumer == keys["b"]),
             "renamed imported item did not re-solve its dependent: {events:?}"
@@ -991,11 +1172,9 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
     }
 }
 
-// A provider's topology obligations (open-inventory gaps, module name coverage)
-// are read by a consumer's frontier proof, which is keyed on the provider's
-// summary digest. That is sound only if equal inputs always derive equal
-// obligations (so an equal topology digest means equal obligations) and the
-// summary identity moves with the topology it read.
+// A provider's obligations (open-inventory gaps, module name coverage) are read
+// by a consumer's frontier proof. Equal inputs must derive equal obligations
+// and equal summary identities in independent stores.
 fn obligation_project() -> BuiltInlineTestProject {
     InlineTestProject::new().with_git()
         .file("Cargo.toml","[workspace]\nmembers=['a','b']\nresolver='2'\n")
@@ -1025,22 +1204,36 @@ fn identical_inputs_derive_identical_obligations_in_independent_stores() {
     let mut observed = Vec::new();
     for _ in 0..2 {
         let analyzer = project.certified_workspace_analyzer(AnalyzerConfig::default());
-        let conn = analyzer.store().unwrap().read_conn().unwrap();
-        let gaps = rows(&conn, "SELECT t.crate_name,t.target_kind,g.gap_kind,g.subject,hex(g.detail)
-            FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id)
-            JOIN rust_crate_gaps g USING(topology_id) WHERE v.valid_until IS NULL
-            ORDER BY 1,2,3,4,5");
-        let names = rows(&conn, "SELECT t.crate_name,t.target_kind,o.module_path,o.kind,n.namespace,n.name,n.complete,
-              (SELECT sum(a.target_occurrences) FROM rust_crate_binding_alternatives a
-               WHERE a.owner_id=o.owner_id AND a.namespace=n.namespace AND a.name=n.name
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
+        let gaps = rows(
+            &conn,
+            "SELECT t.crate_name,t.target_kind,g.gap_kind,g.subject,hex(g.detail)
+            FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
+            JOIN rust_resolution_unit_summary_gaps g USING(summary_id) WHERE v.valid_until IS NULL
+            ORDER BY 1,2,3,4,5",
+        );
+        let names = rows(
+            &conn,
+            "SELECT t.crate_name,t.target_kind,o.module_path,o.kind,n.namespace,n.name,n.complete,
+              (SELECT count(*) FROM rust_resolution_unit_summary_binding_alternatives a
+               WHERE a.summary_id=o.summary_id AND a.owner_handle=o.owner_handle AND a.namespace=n.namespace AND a.name=n.name
                  AND a.origin IN ('declaration','named_import'))
-            FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id)
-            JOIN rust_crate_binding_owners o USING(topology_id)
-            JOIN rust_crate_binding_names n USING(owner_id) WHERE v.valid_until IS NULL
-            ORDER BY 1,2,3,4,5,6,7");
-        let digests = rows(&conn, "SELECT t.crate_name,t.target_kind,t.topology_digest
-            FROM rust_crate_versions v JOIN rust_crate_topologies t USING(topology_id)
-            WHERE v.valid_until IS NULL ORDER BY 1,2");
+            FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
+            JOIN rust_resolution_unit_summary_binding_owners o USING(summary_id)
+            JOIN rust_resolution_unit_summary_binding_names n USING(summary_id,owner_handle) WHERE v.valid_until IS NULL
+            ORDER BY 1,2,3,4,5,6,7",
+        );
+        let digests = rows(
+            &conn,
+            "SELECT t.crate_name,t.target_kind,s.summary_digest
+            FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
+            JOIN resolution_unit_summaries s USING(summary_id)
+            WHERE v.valid_until IS NULL ORDER BY 1,2",
+        );
         observed.push((gaps, names, digests, live_crate_rows(&conn)));
     }
     assert!(
@@ -1048,10 +1241,19 @@ fn identical_inputs_derive_identical_obligations_in_independent_stores() {
         "the fixture owes name coverage: {:?}",
         observed[0]
     );
-    assert_eq!(observed[0].2, observed[1].2, "equal inputs, equal topology digests");
+    assert_eq!(
+        observed[0].2, observed[1].2,
+        "equal inputs, equal summary digests"
+    );
     assert_eq!(observed[0].0, observed[1].0, "equal inputs, equal gap rows");
-    assert_eq!(observed[0].1, observed[1].1, "equal inputs, equal name coverage");
-    assert_eq!(observed[0].3, observed[1].3, "equal inputs, equal topology rows");
+    assert_eq!(
+        observed[0].1, observed[1].1,
+        "equal inputs, equal name coverage"
+    );
+    assert_eq!(
+        observed[0].3, observed[1].3,
+        "equal inputs, equal summary rows"
+    );
 }
 
 type ProviderIdentity = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
@@ -1075,18 +1277,17 @@ struct ObligationEdit {
 fn obligation_only_edit(project: &BuiltInlineTestProject, edited: &str) -> ObligationEdit {
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
     use std::collections::BTreeMap;
-    fn identities(store: &AnalyzerStore) -> BTreeMap<String, ProviderIdentity> {
+    fn identities(store: &ConcreteAnalyzerStore) -> BTreeMap<String, ProviderIdentity> {
         store
             .read_conn()
             .unwrap()
             .prepare(
-                "SELECT t.crate_name,t.topology_digest,s.summary_digest,s.interface_digest,s.summary_id
+                "SELECT t.crate_name,publication.digest,s.summary_digest,s.interface_digest,s.summary_id
                  FROM resolution_unit_summary_versions v
                  JOIN resolution_unit_summaries s USING(summary_id)
-                 JOIN rust_resolution_unit_summary_versions r ON r.summary_id=s.summary_id
-                  AND r.valid_from=v.valid_from AND r.unit_key=v.unit_key
-                 JOIN rust_crate_topologies t ON t.topology_id=r.topology_id
-                 WHERE v.valid_until IS NULL AND t.target_kind='lib' ORDER BY 1",
+                 JOIN resolution_unit_summary_reads publication USING(summary_id)
+                 JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
+                 WHERE v.lang='rust' AND v.valid_until IS NULL AND publication.kind='context_publication' AND t.target_kind='lib' ORDER BY 1",
             )
             .unwrap()
             .query_map([], |row| {
@@ -1102,30 +1303,44 @@ fn obligation_only_edit(project: &BuiltInlineTestProject, edited: &str) -> Oblig
         AnalyzerConfig::default(),
     )
     .unwrap();
-    let before = identities(warm.store().unwrap().as_ref());
-    assert_eq!(before.keys().map(String::as_str).collect::<Vec<_>>(), ["a", "b"]);
-    let keys: BTreeMap<String, Vec<u8>> = warm
-        .store()
-        .unwrap()
+    let before = identities(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm.store().unwrap().as_ref(),
+        ),
+    );
+    assert_eq!(
+        before.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    let keys: BTreeMap<String, Vec<u8>> =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm.store().unwrap().as_ref(),
+        )
         .read_conn()
         .unwrap()
         .prepare(
-            "SELECT t.crate_name,t.crate_key FROM rust_crate_versions v
-             JOIN rust_crate_topologies t USING(topology_id)
-             WHERE v.valid_until IS NULL AND t.target_kind='lib' ORDER BY 1",
+            "SELECT t.crate_name,v.unit_key FROM resolution_unit_summary_versions v
+             JOIN rust_resolution_unit_summary_contexts t USING(summary_id)
+             WHERE v.lang='rust' AND v.valid_until IS NULL AND t.target_kind='lib' ORDER BY 1",
         )
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    let store = warm.store().unwrap().clone();
+    let store_owner = std::sync::Arc::clone(warm.store().unwrap());
+    let store =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store_owner.as_ref());
     store.observe_rust_content_consumer_queries_for_test();
     file.write(edited).unwrap();
     warm = warm.update(&BTreeSet::from([file.clone()]));
     let queries = store.take_rust_content_consumer_queries_for_test();
-    drop(store);
-    let after = identities(warm.store().unwrap().as_ref());
+    drop(store_owner);
+    let after = identities(
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm.store().unwrap().as_ref(),
+        ),
+    );
     let event = queries
         .into_iter()
         .find(|event| {
@@ -1197,7 +1412,10 @@ fn an_obligation_only_edit_refuses_the_old_capture_but_keeps_interface_and_consu
         .build();
     // A private unresolved import is invisible to dependents: the provider's
     // topology obligations change, nothing a consumer can see does.
-    let edit = obligation_only_edit(&project, "use unknown_dep::Thing;\npub fn item() -> u8 { 1 }\n");
+    let edit = obligation_only_edit(
+        &project,
+        "use unknown_dep::Thing;\npub fn item() -> u8 { 1 }\n",
+    );
     assert_old_capture_refused(&edit);
     assert_eq!(
         edit.before["a"].2, edit.after["a"].2,
@@ -1253,11 +1471,11 @@ fn scheduled_targets_are_read_once_per_pass_and_answers_match_fresh() {
         let project = star(crates);
         let config = AnalyzerConfig::default();
         let warm = project.certified_workspace_analyzer(config.clone());
-        let rows = warm
-            .store()
-            .unwrap()
-            .cache_budget
-            .rust_scheduled_unit_rows_for_test();
+        let rows = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            warm.store().unwrap().as_ref(),
+        )
+        .cache_budget
+        .rust_scheduled_unit_rows_for_test();
         assert!(
             rows > 0 && rows.is_multiple_of(crates as u64),
             "each pass reads every scheduled target once: crates={crates} rows={rows}"
@@ -1281,8 +1499,20 @@ fn scheduled_targets_are_read_once_per_pass_and_answers_match_fresh() {
             "crates={crates}: warm and fresh answers"
         );
         assert_eq!(
-            live_crate_rows(&updated.store().unwrap().read_conn().unwrap()),
-            live_crate_rows(&fresh.store().unwrap().read_conn().unwrap()),
+            live_crate_rows(
+                &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    updated.store().unwrap().as_ref()
+                )
+                .read_conn()
+                .unwrap()
+            ),
+            live_crate_rows(
+                &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    fresh.store().unwrap().as_ref()
+                )
+                .read_conn()
+                .unwrap()
+            ),
             "crates={crates}: warm and fresh crate rows"
         );
     }

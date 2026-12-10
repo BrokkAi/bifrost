@@ -351,3 +351,322 @@ class QueryLeaf extends QueryRoot {
   "truncated": false
 }
 ```
+
+## Match arms and control-flow roles
+
+The match expression exposes its subject and body. Each arm exposes its ordered conditions as `elements` and its result as `value`; the default arm has no conditions. A counted `for` is a `loop`, while `foreach` is a `for_loop` with an iterable and binding. A reference binding is a unary expression wrapping the bound variable.
+
+<!-- code-query-fixture:php/structural.php -->
+```php
+<?php
+function classify($status, $items) {
+    $label = match ($status) { 1, 2 => 'small', default => 'other' };
+    $lookup = ['status' => $status];
+    include $label;
+    echo $status, $label;
+    $command = `printf $label`;
+    foreach ($items as &$item) { echo $item; }
+    exit($label);
+    return $label;
+}
+```
+
+<!-- code-query-case:match-subject:rql -->
+```lisp
+(language php (match :test (identifier :name "status" :capture "subject")))
+```
+
+<!-- code-query-case:match-subject:json -->
+```json
+{"languages":["php"],"match":{"kind":"match","test":{"kind":"identifier","name":"status","capture":"subject"}}}
+```
+
+<!-- code-query-case:match-subject:expected -->
+```json
+{
+  "results": [
+    {
+      "captures": [
+        {
+          "name": "subject",
+          "start_line": 3,
+          "text": "$status"
+        }
+      ],
+      "enclosing_symbol": "classify",
+      "end_line": 3,
+      "kind": "match",
+      "language": "php",
+      "path": "php/structural.php",
+      "result_type": "structural_match",
+      "start_line": 3,
+      "text": "match ($status) { 1, 2 => 'small', default => 'other' }"
+    }
+  ],
+  "truncated": false
+}
+```
+
+<!-- code-query-case:match-arm-conditions:rql -->
+```lisp
+(language php (match_arm :elements [(numeric_literal (text/regex "^1$")) (numeric_literal (text/regex "^2$"))] :value (string_literal :capture "result")))
+```
+
+<!-- code-query-case:match-arm-conditions:json -->
+```json
+{"languages":["php"],"match":{"kind":"match_arm","elements":[{"kind":"numeric_literal","text":{"regex":"^1$"}},{"kind":"numeric_literal","text":{"regex":"^2$"}}],"value":{"kind":"string_literal","capture":"result"}}}
+```
+
+<!-- code-query-case:match-arm-conditions:expected -->
+```json
+{
+  "results": [
+    {
+      "captures": [
+        {
+          "name": "result",
+          "start_line": 3,
+          "text": "'small'"
+        }
+      ],
+      "enclosing_symbol": "classify",
+      "end_line": 3,
+      "kind": "match_arm",
+      "language": "php",
+      "path": "php/structural.php",
+      "result_type": "structural_match",
+      "start_line": 3,
+      "text": "1, 2 => 'small'"
+    }
+  ],
+  "truncated": false
+}
+```
+
+<!-- code-query-case:foreach-reference:rql -->
+```lisp
+(language php (for_loop :iterable (identifier :name "items") :binding (unary_expression :operand (identifier :name "item" :capture "item"))))
+```
+
+<!-- code-query-case:foreach-reference:json -->
+```json
+{"languages":["php"],"match":{"kind":"for_loop","iterable":{"kind":"identifier","name":"items"},"binding":{"kind":"unary_expression","operand":{"kind":"identifier","name":"item","capture":"item"}}}}
+```
+
+<!-- code-query-case:foreach-reference:expected -->
+```json
+{
+  "results": [
+    {
+      "captures": [
+        {
+          "name": "item",
+          "start_line": 8,
+          "text": "$item"
+        }
+      ],
+      "enclosing_symbol": "classify",
+      "end_line": 8,
+      "kind": "for_loop",
+      "language": "php",
+      "path": "php/structural.php",
+      "result_type": "structural_match",
+      "start_line": 8,
+      "text": "foreach ($items as &$item) { echo $item; }"
+    }
+  ],
+  "truncated": false
+}
+```
+
+The following queries select an array entry, an included operand, output arguments, a shell command part, and an exit value. These roles identify the syntax directly.
+
+<!-- code-query-case:collection-entry:rql -->
+```lisp
+(language php (collection_entry :key (string_literal :capture "key") :value (identifier :name "status" :capture "value")))
+```
+
+<!-- code-query-case:collection-entry:json -->
+```json
+{"languages":["php"],"match":{"kind":"collection_entry","key":{"kind":"string_literal","capture":"key"},"value":{"kind":"identifier","name":"status","capture":"value"}}}
+```
+
+<!-- code-query-case:collection-entry:expected -->
+```json
+{
+  "results": [
+    {
+      "captures": [
+        {
+          "name": "value",
+          "start_line": 4,
+          "text": "$status"
+        },
+        {
+          "name": "key",
+          "start_line": 4,
+          "text": "'status'"
+        }
+      ],
+      "enclosing_symbol": "classify",
+      "end_line": 4,
+      "kind": "collection_entry",
+      "language": "php",
+      "path": "php/structural.php",
+      "result_type": "structural_match",
+      "start_line": 4,
+      "text": "'status' => $status"
+    }
+  ],
+  "truncated": false
+}
+```
+
+<!-- code-query-case:include-operand:rql -->
+```lisp
+(language php (include :operator (text/regex "^include$") :operand (identifier :name "label" :capture "path")))
+```
+
+<!-- code-query-case:include-operand:json -->
+```json
+{"languages":["php"],"match":{"kind":"include","operator":{"text":{"regex":"^include$"}},"operand":{"kind":"identifier","name":"label","capture":"path"}}}
+```
+
+<!-- code-query-case:include-operand:expected -->
+```json
+{
+  "results": [
+    {
+      "captures": [
+        {
+          "name": "path",
+          "start_line": 5,
+          "text": "$label"
+        }
+      ],
+      "enclosing_symbol": "classify",
+      "end_line": 5,
+      "kind": "include",
+      "language": "php",
+      "path": "php/structural.php",
+      "result_type": "structural_match",
+      "start_line": 5,
+      "text": "include $label"
+    }
+  ],
+  "truncated": false
+}
+```
+
+<!-- code-query-case:output-arguments:rql -->
+```lisp
+(language php (output :operator (text/regex "^echo$") :args [(identifier :name "status" :capture "first") (identifier :name "label" :capture "second")]))
+```
+
+<!-- code-query-case:output-arguments:json -->
+```json
+{"languages":["php"],"match":{"kind":"output","operator":{"text":{"regex":"^echo$"}},"args":[{"kind":"identifier","name":"status","capture":"first"},{"kind":"identifier","name":"label","capture":"second"}]}}
+```
+
+<!-- code-query-case:output-arguments:expected -->
+```json
+{
+  "results": [
+    {
+      "captures": [
+        {
+          "name": "first",
+          "start_line": 6,
+          "text": "$status"
+        },
+        {
+          "name": "second",
+          "start_line": 6,
+          "text": "$label"
+        }
+      ],
+      "enclosing_symbol": "classify",
+      "end_line": 6,
+      "kind": "output",
+      "language": "php",
+      "path": "php/structural.php",
+      "result_type": "structural_match",
+      "start_line": 6,
+      "text": "echo $status, $label;"
+    }
+  ],
+  "truncated": false
+}
+```
+
+<!-- code-query-case:shell-parts:rql -->
+```lisp
+(language php (shell_command :parts [(identifier :name "label" :capture "argument")]))
+```
+
+<!-- code-query-case:shell-parts:json -->
+```json
+{"languages":["php"],"match":{"kind":"shell_command","parts":[{"kind":"identifier","name":"label","capture":"argument"}]}}
+```
+
+<!-- code-query-case:shell-parts:expected -->
+```json
+{
+  "results": [
+    {
+      "captures": [
+        {
+          "name": "argument",
+          "start_line": 7,
+          "text": "$label"
+        }
+      ],
+      "enclosing_symbol": "classify",
+      "end_line": 7,
+      "kind": "shell_command",
+      "language": "php",
+      "path": "php/structural.php",
+      "result_type": "structural_match",
+      "start_line": 7,
+      "text": "`printf $label`"
+    }
+  ],
+  "truncated": false
+}
+```
+
+<!-- code-query-case:exit-value:rql -->
+```lisp
+(language php (exit :value (identifier :name "label" :capture "value")))
+```
+
+<!-- code-query-case:exit-value:json -->
+```json
+{"languages":["php"],"match":{"kind":"exit","value":{"kind":"identifier","name":"label","capture":"value"}}}
+```
+
+<!-- code-query-case:exit-value:expected -->
+```json
+{
+  "results": [
+    {
+      "captures": [
+        {
+          "name": "value",
+          "start_line": 9,
+          "text": "$label"
+        }
+      ],
+      "enclosing_symbol": "classify",
+      "end_line": 9,
+      "kind": "exit",
+      "language": "php",
+      "path": "php/structural.php",
+      "result_type": "structural_match",
+      "start_line": 9,
+      "text": "exit($label);"
+    }
+  ],
+  "truncated": false
+}
+```
